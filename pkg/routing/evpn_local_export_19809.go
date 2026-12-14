@@ -20,11 +20,12 @@ import (
 
 const (
 	// EVPNMaxLocalExportMACs caps how many locally learned AF_XDP bridge MACs
-	// are exported in a single reconciliation pass (#19809).
+	// are queried per bridge domain in a single reconciliation pass (#19809).
 	EVPNMaxLocalExportMACs = 4096
 
 	defaultEVPNLocalExportInterval = 2 * time.Second
 	evpnLocalTwinAliasPrefix       = "xpf-evpn:"
+	evpnTruncWarnMinInterval       = 30 * time.Second
 )
 
 // EVPNLocalMAC represents one locally learned AF_XDP bridge MAC eligible for
@@ -50,6 +51,7 @@ type EVPNLocalExportDomain struct {
 	BridgeDomain string
 	VNI          uint32
 	UnderlayRG   int
+	MemberRGs    []int
 }
 
 // EVPNLocalFDBEntry is one Linux AF_BRIDGE FDB row observed on a local bridge port.
@@ -58,6 +60,7 @@ type EVPNLocalFDBEntry struct {
 	MAC       [6]byte
 	Flags     int
 	State     int
+	Vlan      int
 }
 
 // EVPNLocalFDBTarget identifies the kernel bridge and non-VXLAN local-MAC port
@@ -69,6 +72,11 @@ type EVPNLocalFDBTarget struct {
 	VxlanIfindex  int
 	LocalIfindex  int
 	LocalPortName string
+	// DedicatedPort is true when LocalIfindex is an EVPN local-export dummy/twin
+	// port (`bdl<vni>`, alias `xpf-evpn:<bd>`, or a dummy port). Only dedicated
+	// ports sweep unowned static FDB rows; fallback bridge ports withdraw only
+	// MACs this exporter tracked so foreign static FDB entries are never deleted.
+	DedicatedPort bool
 }
 
 // EVPNLocalFDBBackend abstracts Linux netlink bridge FDB operations for local MAC export
@@ -81,7 +89,7 @@ type EVPNLocalFDBBackend interface {
 }
 
 // IsExportedLocalFDBEntry reports whether an AF_BRIDGE FDB entry is a bridge-side
-// static local entry (`bridge fdb add ... master static`: NUD_NOARP, not NUD_PERMANENT,
+// static local entry (`bridge fdb replace ... master static`: NUD_NOARP, not NUD_PERMANENT,
 // not NTF_SELF) owned by local-MAC export and therefore safe to withdraw on retirement.
 func IsExportedLocalFDBEntry(flags, state, macLen int) bool {
 	return flags&unix.NTF_SELF == 0 &&
@@ -145,7 +153,7 @@ func (NetlinkEVPNLocalFDBBackend) ResolveTargets(
 		dom := wantByVNI[vni]
 		brIdx := vx.Attrs().MasterIndex
 		vxIdx := vx.Attrs().Index
-		loc := selectLocalExportPort19809(portsByBridge[brIdx], vxIdx, dom)
+		loc, dedicated := selectLocalExportPort19809(portsByBridge[brIdx], vxIdx, dom)
 		if loc == nil {
 			continue
 		}
@@ -156,12 +164,13 @@ func (NetlinkEVPNLocalFDBBackend) ResolveTargets(
 			VxlanIfindex:  vxIdx,
 			LocalIfindex:  loc.Attrs().Index,
 			LocalPortName: loc.Attrs().Name,
+			DedicatedPort: dedicated,
 		}
 	}
 	return targets, nil
 }
 
-func selectLocalExportPort19809(ports []netlink.Link, vxlanIfindex int, dom EVPNLocalExportDomain) netlink.Link {
+func selectLocalExportPort19809(ports []netlink.Link, vxlanIfindex int, dom EVPNLocalExportDomain) (netlink.Link, bool) {
 	wantName := fmt.Sprintf("bdl%d", dom.VNI)
 	wantAlias := evpnLocalTwinAliasPrefix + dom.BridgeDomain
 	var best netlink.Link
@@ -189,10 +198,10 @@ func selectLocalExportPort19809(ports []netlink.Link, vxlanIfindex int, dom EVPN
 			bestRank = rank
 		}
 	}
-	return best
+	return best, bestRank >= 2
 }
 
-// ListBridgeFDB dumps Linux AF_BRIDGE FDB entries.
+// ListBridgeFDB dumps untagged (Vlan == 0) Linux AF_BRIDGE FDB entries.
 func (NetlinkEVPNLocalFDBBackend) ListBridgeFDB(ctx context.Context) ([]EVPNLocalFDBEntry, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -203,7 +212,7 @@ func (NetlinkEVPNLocalFDBBackend) ListBridgeFDB(ctx context.Context) ([]EVPNLoca
 	}
 	out := make([]EVPNLocalFDBEntry, 0, len(fdb))
 	for i := range fdb {
-		if len(fdb[i].HardwareAddr) != 6 {
+		if len(fdb[i].HardwareAddr) != 6 || fdb[i].Vlan != 0 {
 			continue
 		}
 		var mac [6]byte
@@ -213,12 +222,16 @@ func (NetlinkEVPNLocalFDBBackend) ListBridgeFDB(ctx context.Context) ([]EVPNLoca
 			MAC:       mac,
 			Flags:     fdb[i].Flags,
 			State:     fdb[i].State,
+			Vlan:      fdb[i].Vlan,
 		})
 	}
 	return out, nil
 }
 
-// ProgramLocalMAC adds a `master static` (NUD_NOARP) bridge FDB entry on target.LocalIfindex.
+// ProgramLocalMAC installs or replaces a `master static` (NUD_NOARP) bridge FDB
+// entry on target.LocalIfindex using NeighSet (`NLM_F_CREATE | NLM_F_REPLACE`)
+// so remote->local MAC mobility overwrites an existing remote/extern_learn FDB row
+// instead of failing with EEXIST (#19809).
 func (NetlinkEVPNLocalFDBBackend) ProgramLocalMAC(ctx context.Context, target EVPNLocalFDBTarget, mac [6]byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -226,7 +239,7 @@ func (NetlinkEVPNLocalFDBBackend) ProgramLocalMAC(ctx context.Context, target EV
 	if target.LocalIfindex <= 0 {
 		return fmt.Errorf("evpn local export target for vni %d has no local port ifindex", target.VNI)
 	}
-	return netlink.NeighAppend(&netlink.Neigh{
+	return netlink.NeighSet(&netlink.Neigh{
 		LinkIndex:    target.LocalIfindex,
 		Family:       unix.AF_BRIDGE,
 		State:        unix.NUD_NOARP,
@@ -235,7 +248,8 @@ func (NetlinkEVPNLocalFDBBackend) ProgramLocalMAC(ctx context.Context, target EV
 	})
 }
 
-// WithdrawLocalMAC deletes a previously programmed local bridge FDB entry (ENOENT-safe).
+// WithdrawLocalMAC deletes a previously programmed local bridge FDB entry
+// (ENOENT/ENODEV-safe).
 func (NetlinkEVPNLocalFDBBackend) WithdrawLocalMAC(ctx context.Context, target EVPNLocalFDBTarget, mac [6]byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -250,7 +264,7 @@ func (NetlinkEVPNLocalFDBBackend) WithdrawLocalMAC(ctx context.Context, target E
 		Flags:        unix.NTF_MASTER,
 		HardwareAddr: net.HardwareAddr(mac[:]),
 	})
-	if errors.Is(err, unix.ENOENT) {
+	if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENODEV) {
 		return nil
 	}
 	return err
@@ -258,7 +272,8 @@ func (NetlinkEVPNLocalFDBBackend) WithdrawLocalMAC(ctx context.Context, target E
 
 type exportedVNIRecord19809 struct {
 	target EVPNLocalFDBTarget
-	macs   map[[6]byte]bool
+	// macs maps each exported local MAC to its effective redundancy group (<=0 = RG0/standalone).
+	macs map[[6]byte]int
 }
 
 // EVPNLocalMACExporter reconciles locally learned AF_XDP bridge FDB MACs onto
@@ -273,10 +288,13 @@ type EVPNLocalMACExporter struct {
 	onExportedChange func(map[uint32]map[string]bool)
 	nudgeCh          chan struct{}
 
+	lifecycleMu  sync.Mutex // serializes Apply/Stop (outer to mu)
 	mu           sync.Mutex
+	stopped      bool
 	desired      map[uint32]EVPNLocalExportDomain
 	exported     map[uint32]*exportedVNIRecord19809
 	lastNotified map[uint32]map[string]bool
+	lastTruncLog map[uint32]time.Time
 	cancel       context.CancelFunc
 	wg           sync.WaitGroup
 	running      atomic.Bool
@@ -306,6 +324,7 @@ func NewEVPNLocalMACExporter(
 		nudgeCh:          make(chan struct{}, 1),
 		desired:          make(map[uint32]EVPNLocalExportDomain),
 		exported:         make(map[uint32]*exportedVNIRecord19809),
+		lastTruncLog:     make(map[uint32]time.Time),
 	}
 }
 
@@ -322,6 +341,21 @@ func (e *EVPNLocalMACExporter) Nudge() {
 	select {
 	case e.nudgeCh <- struct{}{}:
 	default:
+	}
+}
+
+// Cancel non-blockingly latches shutdown and cancels any active export loop
+// (Tier 0 shutdown, #19108/#19809).
+func (e *EVPNLocalMACExporter) Cancel() {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.stopped = true
+	cancel := e.cancel
+	e.mu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }
 
@@ -359,9 +393,15 @@ func (e *EVPNLocalMACExporter) Apply(parentCtx context.Context, cfg *config.Conf
 	if e == nil {
 		return
 	}
-	desired := extractEVPNLocalExportDomains19809(cfg)
+	e.lifecycleMu.Lock()
+	defer e.lifecycleMu.Unlock()
 
 	e.mu.Lock()
+	if e.stopped {
+		e.mu.Unlock()
+		return
+	}
+	desired := extractEVPNLocalExportDomains19809(cfg)
 	e.desired = desired
 	if len(desired) == 0 {
 		cancel := e.cancel
@@ -371,7 +411,7 @@ func (e *EVPNLocalMACExporter) Apply(parentCtx context.Context, cfg *config.Conf
 			cancel()
 			e.wg.Wait()
 		}
-		e.retireAll(context.Background())
+		_ = e.retireAll(context.Background())
 		return
 	}
 	needStart := e.cancel == nil
@@ -400,7 +440,11 @@ func (e *EVPNLocalMACExporter) Stop() {
 	if e == nil {
 		return
 	}
+	e.lifecycleMu.Lock()
+	defer e.lifecycleMu.Unlock()
+
 	e.mu.Lock()
+	e.stopped = true
 	cancel := e.cancel
 	e.cancel = nil
 	e.mu.Unlock()
@@ -408,7 +452,9 @@ func (e *EVPNLocalMACExporter) Stop() {
 		cancel()
 		e.wg.Wait()
 	}
-	e.retireAll(context.Background())
+	if err := e.retireAll(context.Background()); err != nil {
+		slog.Debug("evpn local mac retireAll on Stop returned error", "err", err)
+	}
 }
 
 func (e *EVPNLocalMACExporter) runLoop(ctx context.Context) {
@@ -448,7 +494,18 @@ func (e *EVPNLocalMACExporter) isDomainActive(d EVPNLocalExportDomain) bool {
 	if d.UnderlayRG > 0 {
 		return e.isRGActive(d.UnderlayRG)
 	}
-	return e.isRGActive(0)
+	if e.isRGActive(0) {
+		return true
+	}
+	// Asymmetric HA (e.g. RG0-Secondary / RG1-Primary): allow domain polling if
+	// any member port's redundancy group is active locally; per-MAC filtering
+	// ensures only active-RG MACs are exported (#19809).
+	for _, rg := range d.MemberRGs {
+		if rg > 0 && e.isRGActive(rg) {
+			return true
+		}
+	}
+	return false
 }
 
 // ExportOnce executes one declarative mark-and-sweep pass exporting locally
@@ -475,7 +532,7 @@ func (e *EVPNLocalMACExporter) ExportOnce(ctx context.Context) error {
 
 	if len(desired) == 0 {
 		if hadExported {
-			e.retireAll(ctx)
+			return e.retireAll(ctx)
 		}
 		return nil
 	}
@@ -494,51 +551,71 @@ func (e *EVPNLocalMACExporter) ExportOnce(ctx context.Context) error {
 
 	// HA standby fast-path: if zero EVPN domains are active on this node, never
 	// mutate kernel bridge FDB when nothing was previously exported; if we were
-	// previously active and just demoted, retire cleanly and stop mutating.
+	// previously active and just demoted, retire cleanly and retry on error.
 	if len(activeDomains) == 0 {
 		if hadExported {
-			e.retireAll(ctx)
+			return e.retireAll(ctx)
 		}
 		return nil
 	}
 
-	// Retire any previously exported VNI that was removed or demoted to standby
-	// BEFORE polling the dataplane so demotion retirement succeeds even if the
-	// helper is restarting.
-	e.retireInactiveVNIs(ctx, activeByVNI)
+	// Retire any previously exported VNI or member-RG MAC that was removed or
+	// demoted to standby BEFORE polling the dataplane so demotion retirement
+	// succeeds even if the helper is restarting (#19809).
+	retireErr := e.retireInactiveEntries(ctx, activeByVNI)
 
 	if e.source == nil {
-		return nil
-	}
-	rows, _, err := e.source.ExportLocalBridgeMACs(ctx, "", EVPNMaxLocalExportMACs)
-	if err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
+		return retireErr
 	}
 
-	wantByVNI := make(map[uint32]map[[6]byte]bool, len(activeDomains))
-	for _, d := range activeDomains {
-		wantByVNI[d.VNI] = make(map[[6]byte]bool)
+	// Query per active bridge domain so one busy domain cannot truncate another
+	// domain's export; if a domain hits EVPNMaxLocalExportMACs, suppress sweeping
+	// on that domain so live MACs beyond the cap are never withdrawn (#19809).
+	wantByVNI := make(map[uint32]map[[6]byte]int, len(activeDomains))
+	truncatedVNIs := make(map[uint32]bool)
+	var sourceErr error
+	succeededBDs := 0
+	for _, dom := range activeDomains {
+		rows, truncated, err := e.source.ExportLocalBridgeMACs(ctx, dom.BridgeDomain, EVPNMaxLocalExportMACs)
+		if err != nil {
+			if sourceErr == nil {
+				sourceErr = err
+			}
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		succeededBDs++
+		if truncated {
+			truncatedVNIs[dom.VNI] = true
+			e.logTruncationRateLimited(dom.BridgeDomain, dom.VNI, len(rows))
+		}
+		want := make(map[[6]byte]int, len(rows))
+		for _, row := range rows {
+			if row.VNI != dom.VNI {
+				continue
+			}
+			rg := int(row.RedundancyGroup)
+			if rg <= 0 {
+				rg = dom.UnderlayRG
+			}
+			if rg > 0 && !e.isRGActive(rg) {
+				continue
+			}
+			if rg <= 0 && !e.isRGActive(0) {
+				continue
+			}
+			mac, ok := parseUnicastMAC19809(row.MAC)
+			if !ok {
+				continue
+			}
+			want[mac] = rg
+		}
+		wantByVNI[dom.VNI] = want
 	}
-	for _, row := range rows {
-		dom, ok := activeByVNI[row.VNI]
-		if !ok {
-			continue
-		}
-		rg := int(row.RedundancyGroup)
-		if rg <= 0 {
-			rg = dom.UnderlayRG
-		}
-		if rg > 0 && !e.isRGActive(rg) {
-			continue
-		}
-		mac, ok := parseUnicastMAC19809(row.MAC)
-		if !ok {
-			continue
-		}
-		wantByVNI[row.VNI][mac] = true
+	if succeededBDs == 0 && sourceErr != nil {
+		return sourceErr
 	}
 
 	targets, err := e.backend.ResolveTargets(ctx, activeDomains)
@@ -566,7 +643,7 @@ func (e *EVPNLocalMACExporter) ExportOnce(ctx context.Context) error {
 	publishedByVNI := make(map[uint32]map[[6]byte]bool, len(targets))
 	for _, row := range fdbRows {
 		t, ok := targetByLocIf[row.LinkIndex]
-		if !ok {
+		if !ok || row.Vlan != 0 {
 			continue
 		}
 		if !IsExportedLocalFDBEntry(row.Flags, row.State, len(row.MAC)) {
@@ -579,46 +656,73 @@ func (e *EVPNLocalMACExporter) ExportOnce(ctx context.Context) error {
 	}
 
 	e.mu.Lock()
-	prevExported := make(map[uint32]*exportedVNIRecord19809, len(e.exported))
-	for vni, rec := range e.exported {
-		cp := make(map[[6]byte]bool, len(rec.macs))
-		for m := range rec.macs {
-			cp[m] = true
-		}
-		prevExported[vni] = &exportedVNIRecord19809{target: rec.target, macs: cp}
-	}
+	prevExported := cloneExportedMap19809(e.exported)
 	e.mu.Unlock()
 
-	nextExported := make(map[uint32]*exportedVNIRecord19809, len(targets))
-	var firstErr error
+	// Pre-arm loop-prevention (prev U want) BEFORE programming kernel FDB so
+	// EVPNFDBMirror never races a newly programmed local MAC (#19809).
+	e.notifyExportedChanged(buildPreArmExportedSet19809(prevExported, wantByVNI))
+
+	nextExported := make(map[uint32]*exportedVNIRecord19809, len(prevExported)+len(targets))
+	// Carry forward any inactive VNI whose earlier retirement failed so next pass retries.
+	for vni, rec := range prevExported {
+		if _, isActive := activeByVNI[vni]; !isActive && len(rec.macs) > 0 {
+			nextExported[vni] = rec
+		}
+	}
+
+	firstErr := retireErr
+	if firstErr == nil {
+		firstErr = sourceErr
+	}
+
 	for _, dom := range activeDomains {
 		vni := dom.VNI
+		want, polledOK := wantByVNI[vni]
+		if !polledOK {
+			// Retain previous tracking across transient per-BD source read failure.
+			if prev := prevExported[vni]; prev != nil && len(prev.macs) > 0 {
+				nextExported[vni] = prev
+			}
+			continue
+		}
+
 		target, hasTarget := targets[vni]
 		if !hasTarget {
-			// If a twin disappeared for a previously exported VNI, attempt cleanup on old target.
-			if prev := prevExported[vni]; prev != nil {
-				for mac := range prev.macs {
-					_ = e.backend.WithdrawLocalMAC(ctx, prev.target, mac)
+			// Twin disappeared: retire previously exported MACs on old target, retaining failures.
+			if prev := prevExported[vni]; prev != nil && len(prev.macs) > 0 {
+				surviving := make(map[[6]byte]int)
+				for _, mac := range sortedMACKeys19809(prev.macs) {
+					if err := e.backend.WithdrawLocalMAC(ctx, prev.target, mac); err != nil {
+						if firstErr == nil {
+							firstErr = err
+						}
+						surviving[mac] = prev.macs[mac]
+					}
+				}
+				if len(surviving) > 0 {
+					nextExported[vni] = &exportedVNIRecord19809{target: prev.target, macs: surviving}
 				}
 			}
 			continue
 		}
-		// If the target port ifindex changed (twin rebuilt), retire stale port entries.
+
+		// Target port ifindex changed (twin rebuilt): retire stale old-port entries.
 		if prev := prevExported[vni]; prev != nil && prev.target.LocalIfindex != target.LocalIfindex {
-			for mac := range prev.macs {
-				_ = e.backend.WithdrawLocalMAC(ctx, prev.target, mac)
+			for _, mac := range sortedMACKeys19809(prev.macs) {
+				if err := e.backend.WithdrawLocalMAC(ctx, prev.target, mac); err != nil && firstErr == nil {
+					firstErr = err
+				}
 			}
 		}
 
-		want := wantByVNI[vni]
 		have := publishedByVNI[vni]
-		nowPublished := make(map[[6]byte]bool, len(want))
+		nowPublished := make(map[[6]byte]int, len(want))
 
-		// Deterministic sorted MAC order for adds/withdrawals.
-		wantSorted := sortedMACs19809(want)
-		for _, mac := range wantSorted {
+		for _, mac := range sortedMACKeys19809(want) {
+			rg := want[mac]
 			if have[mac] {
-				nowPublished[mac] = true
+				nowPublished[mac] = rg
 				continue
 			}
 			if err := e.backend.ProgramLocalMAC(ctx, target, mac); err != nil {
@@ -627,32 +731,45 @@ func (e *EVPNLocalMACExporter) ExportOnce(ctx context.Context) error {
 				}
 				continue
 			}
-			nowPublished[mac] = true
+			nowPublished[mac] = rg
 		}
 
-		// Sweep any entry present in kernel FDB or previously tracked that is no longer desired.
-		toWithdraw := make(map[[6]byte]bool)
-		for mac := range have {
-			if !want[mac] {
-				toWithdraw[mac] = true
+		if truncatedVNIs[vni] {
+			// Truncation guard (#19809): do not sweep live MACs beyond the export cap.
+			if prev := prevExported[vni]; prev != nil && prev.target.LocalIfindex == target.LocalIfindex {
+				for mac, rg := range prev.macs {
+					if _, present := nowPublished[mac]; !present {
+						nowPublished[mac] = rg
+					}
+				}
 			}
-		}
-		if prev := prevExported[vni]; prev != nil && prev.target.LocalIfindex == target.LocalIfindex {
-			for mac := range prev.macs {
-				if !want[mac] {
-					toWithdraw[mac] = true
+		} else {
+			toWithdraw := make(map[[6]byte]int)
+			if target.DedicatedPort {
+				for mac := range have {
+					if _, desired := want[mac]; !desired {
+						toWithdraw[mac] = dom.UnderlayRG
+					}
+				}
+			}
+			if prev := prevExported[vni]; prev != nil && prev.target.LocalIfindex == target.LocalIfindex {
+				for mac, rg := range prev.macs {
+					if _, desired := want[mac]; !desired {
+						toWithdraw[mac] = rg
+					}
+				}
+			}
+			for _, mac := range sortedMACKeys19809(toWithdraw) {
+				if err := e.backend.WithdrawLocalMAC(ctx, target, mac); err != nil {
+					if firstErr == nil {
+						firstErr = err
+					}
+					// Keep in nowPublished if withdrawal failed so next pass retries.
+					nowPublished[mac] = toWithdraw[mac]
 				}
 			}
 		}
-		for _, mac := range sortedMACs19809(toWithdraw) {
-			if err := e.backend.WithdrawLocalMAC(ctx, target, mac); err != nil {
-				if firstErr == nil {
-					firstErr = err
-				}
-				// Keep in nowPublished if withdrawal failed so next pass retries.
-				nowPublished[mac] = true
-			}
-		}
+
 		if len(nowPublished) > 0 {
 			nextExported[vni] = &exportedVNIRecord19809{
 				target: target,
@@ -665,31 +782,86 @@ func (e *EVPNLocalMACExporter) ExportOnce(ctx context.Context) error {
 	return firstErr
 }
 
-func (e *EVPNLocalMACExporter) retireInactiveVNIs(ctx context.Context, activeByVNI map[uint32]EVPNLocalExportDomain) {
+func (e *EVPNLocalMACExporter) logTruncationRateLimited(bd string, vni uint32, count int) {
+	now := time.Now()
 	e.mu.Lock()
-	var retire []*exportedVNIRecord19809
-	for vni, rec := range e.exported {
-		if _, ok := activeByVNI[vni]; !ok {
-			retire = append(retire, rec)
-			delete(e.exported, vni)
-		}
+	last := e.lastTruncLog[vni]
+	shouldLog := last.IsZero() || now.Sub(last) >= evpnTruncWarnMinInterval
+	if shouldLog {
+		e.lastTruncLog[vni] = now
 	}
 	e.mu.Unlock()
-	if len(retire) == 0 {
-		return
+	if shouldLog {
+		slog.Warn("evpn local mac export truncated at cap; suppressing stale-MAC sweep for domain",
+			"bridge_domain", bd, "vni", vni, "exported", count, "cap", EVPNMaxLocalExportMACs)
 	}
-	for _, rec := range retire {
-		for _, mac := range sortedMACs19809(rec.macs) {
-			_ = e.backend.WithdrawLocalMAC(ctx, rec.target, mac)
-		}
-	}
-	e.mu.Lock()
-	snapshot := cloneExportedRecords19809(e.exported)
-	e.mu.Unlock()
-	e.notifyExportedChanged(snapshot)
 }
 
-func (e *EVPNLocalMACExporter) retireAll(ctx context.Context) {
+// retireInactiveEntries withdraws exported MACs for any VNI no longer active
+// OR any individual MAC whose redundancy group became standby, retaining any
+// MAC whose WithdrawLocalMAC fails so subsequent passes retry cleanly (#19809).
+func (e *EVPNLocalMACExporter) retireInactiveEntries(
+	ctx context.Context,
+	activeByVNI map[uint32]EVPNLocalExportDomain,
+) error {
+	e.mu.Lock()
+	snapshot := cloneExportedMap19809(e.exported)
+	e.mu.Unlock()
+
+	type withdrawOp struct {
+		vni    uint32
+		target EVPNLocalFDBTarget
+		mac    [6]byte
+		rg     int
+	}
+	var ops []withdrawOp
+	for vni, rec := range snapshot {
+		if rec == nil || len(rec.macs) == 0 {
+			continue
+		}
+		_, vniActive := activeByVNI[vni]
+		for _, mac := range sortedMACKeys19809(rec.macs) {
+			rg := rec.macs[mac]
+			macActive := vniActive && ((rg > 0 && e.isRGActive(rg)) || (rg <= 0 && e.isRGActive(0)))
+			if !macActive {
+				ops = append(ops, withdrawOp{vni: vni, target: rec.target, mac: mac, rg: rg})
+			}
+		}
+	}
+	if len(ops) == 0 {
+		return nil
+	}
+
+	var firstErr error
+	var succeeded []withdrawOp
+	for _, op := range ops {
+		if err := e.backend.WithdrawLocalMAC(ctx, op.target, op.mac); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		succeeded = append(succeeded, op)
+	}
+
+	e.mu.Lock()
+	for _, op := range succeeded {
+		if rec := e.exported[op.vni]; rec != nil {
+			delete(rec.macs, op.mac)
+			if len(rec.macs) == 0 {
+				delete(e.exported, op.vni)
+			}
+		}
+	}
+	surviving := cloneExportedRecords19809(e.exported)
+	e.mu.Unlock()
+	e.notifyExportedChanged(surviving)
+	return firstErr
+}
+
+// retireAll withdraws every tracked exported local MAC, retaining any entry
+// whose WithdrawLocalMAC fails so the next pass retries withdrawal (#19809).
+func (e *EVPNLocalMACExporter) retireAll(ctx context.Context) error {
 	e.mu.Lock()
 	if len(e.exported) == 0 {
 		hasNotified := len(e.lastNotified) > 0
@@ -697,21 +869,46 @@ func (e *EVPNLocalMACExporter) retireAll(ctx context.Context) {
 		if hasNotified {
 			e.notifyExportedChanged(nil)
 		}
-		return
+		return nil
 	}
-	retire := make([]*exportedVNIRecord19809, 0, len(e.exported))
-	for _, rec := range e.exported {
-		retire = append(retire, rec)
-	}
-	e.exported = make(map[uint32]*exportedVNIRecord19809)
+	snapshot := cloneExportedMap19809(e.exported)
 	e.mu.Unlock()
 
-	for _, rec := range retire {
-		for _, mac := range sortedMACs19809(rec.macs) {
-			_ = e.backend.WithdrawLocalMAC(ctx, rec.target, mac)
+	var firstErr error
+	surviving := make(map[uint32]*exportedVNIRecord19809)
+	vnis := make([]uint32, 0, len(snapshot))
+	for vni := range snapshot {
+		vnis = append(vnis, vni)
+	}
+	sort.Slice(vnis, func(i, j int) bool { return vnis[i] < vnis[j] })
+	for _, vni := range vnis {
+		rec := snapshot[vni]
+		if rec == nil {
+			continue
+		}
+		failed := make(map[[6]byte]int)
+		for _, mac := range sortedMACKeys19809(rec.macs) {
+			if err := e.backend.WithdrawLocalMAC(ctx, rec.target, mac); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				failed[mac] = rec.macs[mac]
+			}
+		}
+		if len(failed) > 0 {
+			surviving[vni] = &exportedVNIRecord19809{
+				target: rec.target,
+				macs:   failed,
+			}
 		}
 	}
-	e.notifyExportedChanged(nil)
+
+	e.mu.Lock()
+	e.exported = surviving
+	notified := cloneExportedRecords19809(surviving)
+	e.mu.Unlock()
+	e.notifyExportedChanged(notified)
+	return firstErr
 }
 
 func (e *EVPNLocalMACExporter) commitExportedAndNotify(next map[uint32]*exportedVNIRecord19809) {
@@ -735,6 +932,21 @@ func (e *EVPNLocalMACExporter) notifyExportedChanged(byVNI map[uint32]map[string
 	}
 }
 
+func cloneExportedMap19809(in map[uint32]*exportedVNIRecord19809) map[uint32]*exportedVNIRecord19809 {
+	out := make(map[uint32]*exportedVNIRecord19809, len(in))
+	for vni, rec := range in {
+		if rec == nil {
+			continue
+		}
+		cp := make(map[[6]byte]int, len(rec.macs))
+		for mac, rg := range rec.macs {
+			cp[mac] = rg
+		}
+		out[vni] = &exportedVNIRecord19809{target: rec.target, macs: cp}
+	}
+	return out
+}
+
 func cloneExportedRecords19809(recs map[uint32]*exportedVNIRecord19809) map[uint32]map[string]bool {
 	if len(recs) == 0 {
 		return nil
@@ -749,6 +961,31 @@ func cloneExportedRecords19809(recs map[uint32]*exportedVNIRecord19809) map[uint
 			m[formatMAC19809(mac)] = true
 		}
 		out[vni] = m
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func buildPreArmExportedSet19809(
+	prev map[uint32]*exportedVNIRecord19809,
+	want map[uint32]map[[6]byte]int,
+) map[uint32]map[string]bool {
+	out := cloneExportedRecords19809(prev)
+	if out == nil && len(want) > 0 {
+		out = make(map[uint32]map[string]bool, len(want))
+	}
+	for vni, macs := range want {
+		if len(macs) == 0 {
+			continue
+		}
+		if out[vni] == nil {
+			out[vni] = make(map[string]bool, len(macs))
+		}
+		for mac := range macs {
+			out[vni][formatMAC19809(mac)] = true
+		}
 	}
 	if len(out) == 0 {
 		return nil
@@ -772,6 +1009,7 @@ func extractEVPNLocalExportDomains19809(cfg *config.Config) map[uint32]EVPNLocal
 			BridgeDomain: bd.Name,
 			VNI:          bd.VXLAN.VNI,
 			UnderlayRG:   resolveEVPNUnderlayRG19809(cfg, bd.VXLAN),
+			MemberRGs:    collectEVPNMemberRGs19809(cfg, bd),
 		}
 	}
 	return out
@@ -791,6 +1029,58 @@ func resolveEVPNUnderlayRG19809(cfg *config.Config, vx *config.BridgeVXLANConfig
 	return 0
 }
 
+func collectEVPNMemberRGs19809(cfg *config.Config, bd *config.BridgeDomainConfig) []int {
+	if cfg == nil || bd == nil || len(cfg.Interfaces.Interfaces) == 0 {
+		return nil
+	}
+	rgSet := make(map[int]bool)
+	addBase := func(unitRef string) {
+		base := unitRef
+		if b, _, ok := strings.Cut(unitRef, "."); ok {
+			base = b
+		}
+		if ifc := cfg.Interfaces.Interfaces[base]; ifc != nil && !ifc.Disable && ifc.RedundancyGroup > 0 {
+			rgSet[ifc.RedundancyGroup] = true
+		}
+	}
+	for _, m := range bd.Members {
+		if m != "" {
+			addBase(m)
+		}
+	}
+	if len(bd.VlanIDs) > 0 {
+		bdVlanSet := make(map[int]bool, len(bd.VlanIDs))
+		for _, v := range bd.VlanIDs {
+			bdVlanSet[v] = true
+		}
+		for _, ifc := range cfg.Interfaces.Interfaces {
+			if ifc == nil || ifc.Disable || ifc.RedundancyGroup <= 0 {
+				continue
+			}
+			for _, u := range ifc.Units {
+				if u == nil || u.Disable || !u.FamilyBridge {
+					continue
+				}
+				for _, vid := range u.BridgeVLANMembers {
+					if bdVlanSet[vid] {
+						rgSet[ifc.RedundancyGroup] = true
+						break
+					}
+				}
+			}
+		}
+	}
+	if len(rgSet) == 0 {
+		return nil
+	}
+	out := make([]int, 0, len(rgSet))
+	for rg := range rgSet {
+		out = append(out, rg)
+	}
+	sort.Ints(out)
+	return out
+}
+
 func parseUnicastMAC19809(raw string) ([6]byte, bool) {
 	hw, err := net.ParseMAC(strings.TrimSpace(raw))
 	if err != nil || len(hw) != 6 || hw[0]&0x01 != 0 || isAllZeroMAC19576(hw) {
@@ -805,7 +1095,7 @@ func formatMAC19809(mac [6]byte) string {
 	return strings.ToLower(net.HardwareAddr(mac[:]).String())
 }
 
-func sortedMACs19809(set map[[6]byte]bool) [][6]byte {
+func sortedMACKeys19809(set map[[6]byte]int) [][6]byte {
 	out := make([][6]byte, 0, len(set))
 	for m := range set {
 		out = append(out, m)

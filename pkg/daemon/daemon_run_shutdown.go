@@ -398,6 +398,15 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 	d.cancelInFlightArchives()
 	d.cancelFlowSteering()
 	d.cancelBMPNonBlocking()
+	if d.evpnExporter != nil {
+		d.evpnExporter.Cancel()
+	}
+	if d.evpnMirror != nil {
+		d.evpnMirror.Cancel()
+	}
+	if d.mplsWatcher != nil {
+		d.mplsWatcher.Cancel()
+	}
 
 	if d.applyCancel != nil {
 		d.applyCancel()
@@ -640,6 +649,14 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 			d.lb.Stop()
 		})
 	}
+	// #19809: retire exported local EVPN FDBs in Tier 2 BEFORE frr-stop so FRR
+	// withdraws EVPN Type-2 routes cleanly before exiting and no export loop
+	// contends with dataplane-stop.
+	if d.evpnExporter != nil {
+		budget.runStep("evpn-exporter-stop", shutdownLLDPStopCap, 0, func() {
+			d.evpnExporter.Stop()
+		})
+	}
 	if d.frr != nil {
 		d.clearClusterNull0Verifier19081()
 		frrBudget := budget.stepBudget(shutdownFRRStopCap, 0)
@@ -829,19 +846,13 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 			d.lldpMgr.Stop()
 		})
 	}
-	// Clean up EVPN local MAC exporter before mirror stop so exported local FDB entries retire cleanly (#19809).
-	if d.evpnExporter != nil {
-		budget.runStep("evpn-exporter-stop", shutdownLLDPStopCap, 0, func() {
-			d.evpnExporter.Stop()
-		})
-	}
-	// Clean up EVPN FDB mirror (#19576).
+	// Clean up EVPN FDB mirror (#19576; loop already cancelled in Tier 0).
 	if d.evpnMirror != nil {
 		budget.runStep("evpn-mirror-stop", shutdownLLDPStopCap, 0, func() {
 			d.evpnMirror.Stop()
 		})
 	}
-	// Clean up live AF_MPLS netlink route watcher (#19810).
+	// Clean up live AF_MPLS netlink route watcher (#19810; loop already cancelled in Tier 0).
 	if d.mplsWatcher != nil {
 		budget.runStep("mpls-watcher-stop", shutdownLLDPStopCap, 0, func() {
 			d.mplsWatcher.Stop()

@@ -227,18 +227,21 @@ func (m *Manager) mergeCachedEVPNIntoSnapshotLocked(snap *ConfigSnapshot) {
 	for _, d := range m.lastEvpnDomains {
 		byBD[d.BridgeDomain] = d
 	}
-	for i := range snap.BridgeDomains {
-		vx := snap.BridgeDomains[i].VXLAN
+	bds := append([]BridgeDomainSnapshot(nil), snap.BridgeDomains...)
+	mutated := false
+	for i := range bds {
+		vx := bds[i].VXLAN
 		if vx == nil || !vx.EVPNEnabled {
 			continue
 		}
-		cached, ok := byBD[snap.BridgeDomains[i].Name]
+		cached, ok := byBD[bds[i].Name]
 		// Bind cached EVPN rows to both bridge-domain name and VNI (#19662) so a
 		// same-name VNI change never stamps old-overlay peers onto the new VNI.
 		if !ok || cached.VNI != vx.VNI {
 			continue
 		}
-		vx.EVPNRemoteVteps = append([]string(nil), cached.RemoteVteps...)
+		vxCopy := *vx
+		vxCopy.EVPNRemoteVteps = append([]string(nil), cached.RemoteVteps...)
 		macs := make([]EvpnRemoteMacSnapshot, 0, len(cached.RemoteMACs))
 		for _, rm := range cached.RemoteMACs {
 			if rm.VNI != 0 && rm.VNI != vx.VNI {
@@ -246,7 +249,12 @@ func (m *Manager) mergeCachedEVPNIntoSnapshotLocked(snap *ConfigSnapshot) {
 			}
 			macs = append(macs, rm)
 		}
-		vx.EVPNRemoteMACs = macs
+		vxCopy.EVPNRemoteMACs = macs
+		bds[i].VXLAN = &vxCopy
+		mutated = true
+	}
+	if mutated {
+		snap.BridgeDomains = bds
 	}
 }
 

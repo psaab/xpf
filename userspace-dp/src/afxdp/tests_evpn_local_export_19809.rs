@@ -128,7 +128,11 @@ fn export_local_evpn_fdb_scopes_to_evpn_domains_19809() {
 
     let (exported, truncated) = coord.export_local_evpn_fdb(None, 0);
     assert!(!truncated);
-    assert_eq!(exported.len(), 2, "must export only dynamic local MACs on EVPN domains");
+    assert_eq!(
+        exported.len(),
+        2,
+        "must export only dynamic local MACs on EVPN domains"
+    );
     assert_eq!(exported[0].bridge_domain, "bd-evpn");
     assert_eq!(exported[0].vni, 10100);
     assert_eq!(exported[0].mac, "02:aa:00:00:00:01");

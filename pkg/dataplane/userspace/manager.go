@@ -226,6 +226,7 @@ type Manager struct {
 	// so snapshot rebuilds and helper restarts preserve dynamic LFIB state. Guarded by mu.
 	lastMPLSDynamicRoutes []MplsLabelRouteSnapshot
 	mplsSyncPending       bool
+	mplsDynamicSynced     bool
 	// sessionInventoryDebtGen is the helper process generation whose complete
 	// peer-owned session inventory has not yet been replayed. A helper restart
 	// starts with an empty table even when the cluster sync transport survives.

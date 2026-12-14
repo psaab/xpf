@@ -73,6 +73,7 @@ func (m *Manager) SyncMPLSRoutes(routes []routing.MPLSLabelRoute) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.lastMPLSDynamicRoutes = wire
+	m.mplsDynamicSynced = true
 	m.mplsSyncPending = true
 	if m.proc == nil {
 		return ErrUserspaceHelperNotRunning
@@ -109,10 +110,12 @@ func (m *Manager) replayCachedMPLSLocked() {
 
 // mergeCachedMPLSIntoSnapshotLocked overlays cached dynamic kernel MPLS routes
 // into snap.MPLS while preserving deterministic static-over-dynamic precedence:
-// configured static MPLS routes always win over dynamic routes on identical InLabel (#19810).
+// configured static MPLS routes always win over dynamic routes on identical InLabel,
+// and an authoritative empty live sync (`mplsDynamicSynced == true`, empty slice)
+// strips stale dynamic routes without mutating any aliased `m.lastSnapshot.MPLS` (#19810).
 // Caller holds m.mu.
 func (m *Manager) mergeCachedMPLSIntoSnapshotLocked(snap *ConfigSnapshot) {
-	if snap == nil || snap.MPLS == nil || len(m.lastMPLSDynamicRoutes) == 0 {
+	if snap == nil || snap.MPLS == nil || !m.mplsDynamicSynced {
 		return
 	}
 	staticByIn := make(map[uint32]MplsLabelRouteSnapshot, len(snap.MPLS.LabelRoutes))
@@ -141,7 +144,10 @@ func (m *Manager) mergeCachedMPLSIntoSnapshotLocked(snap *ConfigSnapshot) {
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].InLabel < out[j].InLabel
 	})
-	snap.MPLS.LabelRoutes = out
+	// Deep-copy *snap.MPLS so callers sharing m.lastSnapshot.MPLS are never mutated in place.
+	cp := *snap.MPLS
+	cp.LabelRoutes = out
+	snap.MPLS = &cp
 }
 
 // SyncMPLSRoutes forwards through LegacyDataPlaneAdapter (#19810).

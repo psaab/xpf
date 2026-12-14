@@ -40,6 +40,9 @@ func (m *Manager) cloneRetainedSnapshotLocked() (ConfigSnapshot, bool) {
 	if !m.pendingFullSnapshotMetadata {
 		stripSingleUseCommitMetadata(&next)
 	}
+	// Preserve live dynamic AF_MPLS routes (and authoritative empty withdrawals)
+	// across all partial publishes before snapshotContentHash runs (#19810).
+	m.mergeCachedMPLSIntoSnapshotLocked(&next)
 	return next, true
 }
 

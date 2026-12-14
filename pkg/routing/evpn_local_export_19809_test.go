@@ -54,6 +54,7 @@ type fakeEVPNLocalFDBBackend19809 struct {
 	mu           sync.Mutex
 	targets      map[uint32]EVPNLocalFDBTarget
 	fdb          map[int]map[[6]byte]EVPNLocalFDBEntry
+	withdrawErr  error
 	programCalls int
 	withdrawCall int
 	listCalls    int
@@ -121,6 +122,9 @@ func (b *fakeEVPNLocalFDBBackend19809) WithdrawLocalMAC(_ context.Context, targe
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.withdrawCall++
+	if b.withdrawErr != nil {
+		return b.withdrawErr
+	}
 	if perLink := b.fdb[target.LocalIfindex]; perLink != nil {
 		delete(perLink, mac)
 	}
@@ -186,7 +190,7 @@ func TestEVPNLocalMACExportAndRetirement19809(t *testing.T) {
 		},
 	}
 	backend := newFakeEVPNLocalFDBBackend19809(map[uint32]EVPNLocalFDBTarget{
-		10100: {VNI: 10100, BridgeDomain: "bd100", BridgeIfindex: 100, VxlanIfindex: 101, LocalIfindex: 102, LocalPortName: "bdl10100"},
+		10100: {VNI: 10100, BridgeDomain: "bd100", BridgeIfindex: 100, VxlanIfindex: 101, LocalIfindex: 102, LocalPortName: "bdl10100", DedicatedPort: true},
 	})
 	// Pre-populate a kernel PERMANENT entry on bdl10100 (port's own MAC); must NEVER be swept!
 	permMAC := [6]byte{0x02, 0xff, 0xff, 0x00, 0x00, 0x01}
@@ -250,16 +254,16 @@ func TestEVPNLocalMACLoopPrevention19809(t *testing.T) {
 	cfg := testEVPNExportConfig19809(10100, 0)
 
 	// Fake EVPNFDBProvider that returns:
-	// - our own locally learned MAC reflected back via a remote VTEP (must be blocked!),
-	// - a genuine remote MAC behind a remote VTEP (must be imported!),
-	// - a self-VTEP entry (already blocked by localAddrs/localVTEP).
+	// - a stale/reflected non-bestpath (Bestpath=false) Type-2 entry for our exported local MAC (must be blocked!),
+	// - a self-VTEP entry (blocked by localAddrs/localVTEP even if Bestpath=true),
+	// - a genuine remote MAC behind a remote VTEP (must be imported!).
 	remoteVTEP := netip.MustParseAddr("10.255.0.2")
 	reflectedVTEP := netip.MustParseAddr("10.255.0.9")
 	localVTEP := netip.MustParseAddr("10.255.0.1")
 
 	prov := &fakeEVPNProvider19576{
 		entries: []EVPNFDBEntry{
-			{VNI: 10100, MAC: "02:aa:bb:cc:dd:01", RemoteVTEP: reflectedVTEP, Bestpath: true},
+			{VNI: 10100, MAC: "02:aa:bb:cc:dd:01", RemoteVTEP: reflectedVTEP, Bestpath: false},
 			{VNI: 10100, MAC: "02:aa:bb:cc:dd:01", RemoteVTEP: localVTEP, Bestpath: true},
 			{VNI: 10100, MAC: "02:bb:cc:dd:ee:02", RemoteVTEP: remoteVTEP, Bestpath: true},
 		},
@@ -280,7 +284,7 @@ func TestEVPNLocalMACLoopPrevention19809(t *testing.T) {
 		},
 	}
 	backend := newFakeEVPNLocalFDBBackend19809(map[uint32]EVPNLocalFDBTarget{
-		10100: {VNI: 10100, BridgeDomain: "bd100", BridgeIfindex: 100, VxlanIfindex: 101, LocalIfindex: 102, LocalPortName: "bdl10100"},
+		10100: {VNI: 10100, BridgeDomain: "bd100", BridgeIfindex: 100, VxlanIfindex: 101, LocalIfindex: 102, LocalPortName: "bdl10100", DedicatedPort: true},
 	})
 	exp := NewEVPNLocalMACExporter(src, backend, time.Hour, nil, mirror.SetExportedLocalMACs)
 	exp.mu.Lock()
@@ -291,7 +295,7 @@ func TestEVPNLocalMACLoopPrevention19809(t *testing.T) {
 	if err := exp.ExportOnce(context.Background()); err != nil {
 		t.Fatalf("ExportOnce: %v", err)
 	}
-	// Step 2: Run mirror SyncOnce -> exported local MAC must NOT be imported, and reflectedVTEP must NOT pollute VTEPs.
+	// Step 2: Run mirror SyncOnce -> non-best reflected entry must NOT be imported, and reflectedVTEP must NOT pollute VTEPs.
 	if err := mirror.SyncOnce(context.Background()); err != nil {
 		t.Fatalf("mirror SyncOnce: %v", err)
 	}
@@ -302,19 +306,125 @@ func TestEVPNLocalMACLoopPrevention19809(t *testing.T) {
 		t.Fatalf("loop-prevention failed: RemoteMACs = %+v, want only 02:bb:cc:dd:ee:02", latest[0].RemoteMACs)
 	}
 	if !slices.Equal(latest[0].LearnedRemoteVTEPs, []string{"10.255.0.2"}) {
-		t.Fatalf("reflected Type-2 for exported local MAC polluted LearnedRemoteVTEPs: %v", latest[0].LearnedRemoteVTEPs)
+		t.Fatalf("reflected non-best Type-2 for exported local MAC polluted LearnedRemoteVTEPs: %v", latest[0].LearnedRemoteVTEPs)
 	}
 
-	// Step 3: Station 02:aa:bb:cc:dd:01 moves off local port -> retires from exporter -> mirror may now import it as remote!
+	// Step 3 (Local -> Remote EVPN MAC mobility, #19809): host 02:aa:bb:cc:dd:01 physically moves
+	// to remote PE 10.255.0.9 and FRR promotes that remote Type-2 route to Bestpath=true.
+	// Mirror MUST accept the authoritative remote bestpath even while exportedLocalMACs still holds it,
+	// so sync_evpn_fdb moves the FIB slot to RemoteVtep and triggers local export retirement!
+	prov.entries = []EVPNFDBEntry{
+		{VNI: 10100, MAC: "02:aa:bb:cc:dd:01", RemoteVTEP: reflectedVTEP, Bestpath: true},
+		{VNI: 10100, MAC: "02:bb:cc:dd:ee:02", RemoteVTEP: remoteVTEP, Bestpath: true},
+	}
+	if err := mirror.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("local->remote bestpath mirror SyncOnce: %v", err)
+	}
+	if len(latest[0].RemoteMACs) != 2 {
+		t.Fatalf("expected authoritative remote bestpath to override exported local MAC on mobility, got %+v", latest[0].RemoteMACs)
+	}
+	// After sync_evpn_fdb moves the FIB slot to RemoteVtep, export_local_fdb stops returning it and exporter retires it.
 	src.setRows(nil, nil)
 	if err := exp.ExportOnce(context.Background()); err != nil {
 		t.Fatalf("retire ExportOnce: %v", err)
 	}
-	if err := mirror.SyncOnce(context.Background()); err != nil {
-		t.Fatalf("post-move mirror SyncOnce: %v", err)
+	if got := backend.macsOnLink(102); len(got) != 0 {
+		t.Fatalf("expected moved local MAC retired from kernel FDB, got %v", got)
 	}
-	if len(latest[0].RemoteMACs) != 2 {
-		t.Fatalf("expected moved station to become importable after local retirement, got %+v", latest[0].RemoteMACs)
+}
+
+func TestEVPNLocalMACExportWithdrawErrorRetriedAndGuards19809(t *testing.T) {
+	cfg := testEVPNExportConfig19809(10100, 0)
+	// Configure an RG1 bridge member port so asymmetric RG0-Secondary / RG1-Primary works.
+	cfg.Interfaces.Interfaces["reth1"] = &config.InterfaceConfig{
+		RedundancyGroup: 1,
+		Units: map[int]*config.InterfaceUnit{
+			0: {Number: 0, FamilyBridge: true, BridgeVLANMembers: []int{100}},
+		},
+	}
+	cfg.BridgeDomains[0].VlanIDs = []int{100}
+	cfg.BridgeDomains[0].Members = []string{"reth1.0"}
+
+	var rg0Active, rg1Active atomic.Bool
+	rg0Active.Store(false) // Asymmetric HA: RG0 secondary, RG1 primary!
+	rg1Active.Store(true)
+
+	src := &fakeEVPNLocalMACSource19809{
+		rows: []EVPNLocalMAC{
+			{BridgeDomain: "bd100", VNI: 10100, MAC: "02:aa:00:00:00:11", RedundancyGroup: 1},
+			{BridgeDomain: "bd100", VNI: 10100, MAC: "02:aa:00:00:00:10", RedundancyGroup: 0}, // RG0 standby -> suppressed
+		},
+	}
+	// Use a fallback non-dedicated port with a pre-existing foreign static FDB entry that must NOT be swept.
+	backend := newFakeEVPNLocalFDBBackend19809(map[uint32]EVPNLocalFDBTarget{
+		10100: {VNI: 10100, BridgeDomain: "bd100", BridgeIfindex: 100, VxlanIfindex: 101, LocalIfindex: 102, LocalPortName: "eth-member", DedicatedPort: false},
+	})
+	foreignMAC := [6]byte{0x02, 0xde, 0xad, 0xbe, 0xef, 0x01}
+	backend.fdb[102][foreignMAC] = EVPNLocalFDBEntry{
+		LinkIndex: 102,
+		MAC:       foreignMAC,
+		Flags:     0,
+		State:     unix.NUD_NOARP,
+	}
+
+	exp := NewEVPNLocalMACExporter(src, backend, time.Hour, func(rg int) bool {
+		if rg == 1 {
+			return rg1Active.Load()
+		}
+		return rg0Active.Load()
+	}, nil)
+	exp.mu.Lock()
+	exp.desired = extractEVPNLocalExportDomains19809(cfg)
+	exp.mu.Unlock()
+
+	// 1. Asymmetric HA (RG0 secondary, RG1 primary): RG1 MAC exports; RG0 MAC suppressed; foreign static untouched.
+	if err := exp.ExportOnce(context.Background()); err != nil {
+		t.Fatalf("asymmetric ExportOnce: %v", err)
+	}
+	wantExported := []string{"02:aa:00:00:00:11"}
+	if got := exp.ExportedSnapshot()[10100]; !slices.Equal(got, wantExported) {
+		t.Fatalf("asymmetric HA exported = %v, want %v", got, wantExported)
+	}
+	if _, ok := backend.fdb[102][foreignMAC]; !ok {
+		t.Fatalf("fallback port erroneously deleted foreign static FDB entry")
+	}
+
+	// 2. Truncation guard: when source reports truncated=true with empty/partial rows, do NOT sweep live MACs!
+	src.mu.Lock()
+	src.rows = nil
+	src.truncated = true
+	src.mu.Unlock()
+	if err := exp.ExportOnce(context.Background()); err != nil {
+		t.Fatalf("truncated ExportOnce: %v", err)
+	}
+	if got := exp.ExportedSnapshot()[10100]; !slices.Equal(got, wantExported) {
+		t.Fatalf("truncated response swept live exported MAC: %v", got)
+	}
+
+	// 3. Demote RG1 while WithdrawLocalMAC fails transiently -> MUST return error and retain entry for retry!
+	rg1Active.Store(false)
+	backend.mu.Lock()
+	backend.withdrawErr = errors.New("netlink EBUSY")
+	backend.mu.Unlock()
+	if err := exp.ExportOnce(context.Background()); err == nil {
+		t.Fatalf("expected non-nil error when WithdrawLocalMAC fails on demotion")
+	}
+	if got := exp.ExportedSnapshot()[10100]; !slices.Equal(got, wantExported) {
+		t.Fatalf("failed demotion withdrawal dropped entry from tracking (would orphan standby FDB): %v", got)
+	}
+
+	// 4. Clear transient error -> next pass retries and cleanly retires the orphaned MAC!
+	backend.mu.Lock()
+	backend.withdrawErr = nil
+	backend.mu.Unlock()
+	if err := exp.ExportOnce(context.Background()); err != nil {
+		t.Fatalf("retry demotion ExportOnce: %v", err)
+	}
+	if got := exp.ExportedSnapshot(); len(got) != 0 {
+		t.Fatalf("expected retry demotion to retire all MACs, got %v", got)
+	}
+	if _, ok := backend.fdb[102][foreignMAC]; !ok {
+		t.Fatalf("demotion erroneously deleted foreign static FDB entry")
 	}
 }
 
@@ -552,7 +662,45 @@ func evpnLocalExportNetnsChild19809(t *testing.T) {
 		t.Fatalf("unexpected mirror state in real netns: %+v", mirrorStates)
 	}
 
-	// Retire local MAC and verify kernel bdl10100 FDB no longer carries it.
+	// Remote -> local MAC mobility in real Linux kernel bridge FDB (#19809):
+	// pre-install 02:aa:bb:cc:dd:55 on vx10100 (`master extern_learn`, as FRR zebra does
+	// for a remote EVPN Type-2 MAC), then export it locally onto bdl10100. NeighSet
+	// (NLM_F_CREATE|NLM_F_REPLACE) MUST move it cleanly to bdl10100 without EEXIST!
+	moveMAC, _ := net.ParseMAC("02:aa:bb:cc:dd:55")
+	if err := netlink.NeighSet(&netlink.Neigh{
+		LinkIndex:    vxLink.Attrs().Index,
+		Family:       unix.AF_BRIDGE,
+		State:        unix.NUD_NOARP,
+		Flags:        unix.NTF_MASTER | unix.NTF_EXT_LEARNED,
+		HardwareAddr: moveMAC,
+	}); err != nil {
+		t.Fatalf("seed remote extern_learn bridge FDB row on vx10100: %v", err)
+	}
+	src.setRows([]EVPNLocalMAC{
+		{BridgeDomain: "bd100", VNI: 10100, MAC: "02:aa:bb:cc:dd:01", Interface: "ge-0/0/1.0"},
+		{BridgeDomain: "bd100", VNI: 10100, MAC: "02:aa:bb:cc:dd:55", Interface: "ge-0/0/1.0"},
+	}, nil)
+	if err := exp.ExportOnce(context.Background()); err != nil {
+		t.Fatalf("real-netns remote->local move ExportOnce (must replace extern_learn without EEXIST): %v", err)
+	}
+	fdbMoved, err := NetlinkEVPNLocalFDBBackend{}.ListBridgeFDB(context.Background())
+	if err != nil {
+		t.Fatalf("ListBridgeFDB after move: %v", err)
+	}
+	foundMoved := false
+	for _, r := range fdbMoved {
+		if r.LinkIndex == locLink.Attrs().Index &&
+			IsExportedLocalFDBEntry(r.Flags, r.State, len(r.MAC)) &&
+			formatMAC19809(r.MAC) == "02:aa:bb:cc:dd:55" {
+			foundMoved = true
+			break
+		}
+	}
+	if !foundMoved {
+		t.Fatalf("remote->local moved MAC 02:aa:bb:cc:dd:55 not found on bdl10100 FDB: %+v", fdbMoved)
+	}
+
+	// Retire local MACs and verify kernel bdl10100 FDB no longer carries them.
 	src.setRows(nil, nil)
 	if err := exp.ExportOnce(context.Background()); err != nil {
 		t.Fatalf("real-netns retire ExportOnce: %v", err)
@@ -564,8 +712,8 @@ func evpnLocalExportNetnsChild19809(t *testing.T) {
 	for _, r := range fdbAfter {
 		if r.LinkIndex == locLink.Attrs().Index &&
 			IsExportedLocalFDBEntry(r.Flags, r.State, len(r.MAC)) &&
-			formatMAC19809(r.MAC) == "02:aa:bb:cc:dd:01" {
-			t.Fatalf("exported local MAC remained on kernel bdl10100 after retirement")
+			(formatMAC19809(r.MAC) == "02:aa:bb:cc:dd:01" || formatMAC19809(r.MAC) == "02:aa:bb:cc:dd:55") {
+			t.Fatalf("exported local MAC %s remained on kernel bdl10100 after retirement", formatMAC19809(r.MAC))
 		}
 	}
 

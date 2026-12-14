@@ -1346,6 +1346,7 @@ func (d *Daemon) applyRG0OwnershipTransition(newState cluster.NodeState, demotio
 		if cc := d.clusterConfig(); cc != nil && cc.DHCPLeaseSync && d.dhcpServer != nil && d.getSessionSync() != nil {
 			d.nudgeDHCPLeaseSync()
 		}
+		d.nudgeEVPNLocalExport()
 
 	case cluster.StateSecondary, cluster.StateSecondaryHold:
 		// #18648: leaving RG0 primary forces any future re-promotion on this
@@ -1393,6 +1394,7 @@ func (d *Daemon) applyRG0OwnershipTransition(newState cluster.NodeState, demotio
 			}()
 		}
 		d.store.SetClusterReadOnly(true)
+		d.nudgeEVPNLocalExport()
 	}
 }
 

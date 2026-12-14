@@ -105,26 +105,33 @@ func TestSyncMPLSRoutesControlRPCAndHelperRestartReplay19810(t *testing.T) {
 
 func TestMergeCachedMPLSStaticOverDynamicPrecedence19810(t *testing.T) {
 	m := New()
+	m.mplsDynamicSynced = true
 	m.lastMPLSDynamicRoutes = []MplsLabelRouteSnapshot{
 		{InLabel: 100, Action: "swap", OutLabels: []uint32{999}, NextHops: []string{"10.0.1.2"}, Source: "ldp"},
 		{InLabel: 700, Action: "swap", OutLabels: []uint32{701}, NextHops: []string{"10.0.0.2"}, Source: "ldp"},
 	}
 
 	// Case 1: Static label 100 exists -> static 100 (200) MUST win over dynamic 100 (999); dynamic 700 is merged.
-	snapWithStatic := &ConfigSnapshot{
-		MPLS: &MplsConfigSnapshot{
-			EnabledInterfaces: []string{"ge-0/0/0.0"},
-			LabelRoutes: []MplsLabelRouteSnapshot{
-				{InLabel: 100, Action: "swap", OutLabels: []uint32{200}, NextHops: []string{"10.0.0.2"}, Source: "static"},
-				// Stale dynamic label 650 from an older build must be replaced by current cached dynamic set.
-				{InLabel: 650, Action: "php", NextHops: []string{"10.0.0.9"}, Source: "ldp"},
-			},
+	origMPLS := &MplsConfigSnapshot{
+		EnabledInterfaces: []string{"ge-0/0/0.0"},
+		LabelRoutes: []MplsLabelRouteSnapshot{
+			{InLabel: 100, Action: "swap", OutLabels: []uint32{200}, NextHops: []string{"10.0.0.2"}, Source: "static"},
+			// Stale dynamic label 650 from an older build must be replaced by current cached dynamic set.
+			{InLabel: 650, Action: "php", NextHops: []string{"10.0.0.9"}, Source: "ldp"},
 		},
 	}
+	snapWithStatic := &ConfigSnapshot{MPLS: origMPLS}
 	m.mu.Lock()
 	m.mergeCachedMPLSIntoSnapshotLocked(snapWithStatic)
 	m.mu.Unlock()
 
+	// Original *MplsConfigSnapshot pointer MUST NOT be mutated in place!
+	if snapWithStatic.MPLS == origMPLS {
+		t.Fatalf("mergeCachedMPLSIntoSnapshotLocked mutated aliased MPLS pointer in place")
+	}
+	if len(origMPLS.LabelRoutes) != 2 || origMPLS.LabelRoutes[1].InLabel != 650 {
+		t.Fatalf("aliased original MPLS.LabelRoutes was mutated: %+v", origMPLS.LabelRoutes)
+	}
 	if len(snapWithStatic.MPLS.LabelRoutes) != 2 {
 		t.Fatalf("expected 2 merged routes (static 100 + dynamic 700), got %+v", snapWithStatic.MPLS.LabelRoutes)
 	}
@@ -150,5 +157,30 @@ func TestMergeCachedMPLSStaticOverDynamicPrecedence19810(t *testing.T) {
 	if len(snapNoStatic.MPLS.LabelRoutes) != 2 || snapNoStatic.MPLS.LabelRoutes[0].InLabel != 100 ||
 		!slices.Equal(snapNoStatic.MPLS.LabelRoutes[0].OutLabels, []uint32{999}) {
 		t.Fatalf("expected dynamic label 100 to surface after static removal, got %+v", snapNoStatic.MPLS.LabelRoutes)
+	}
+
+	// Case 3: Authoritative empty SyncMPLSRoutes(nil) MUST strip stale dynamic routes on snapshot merge/clone
+	// without mutating m.lastSnapshot.MPLS (#19810 withdrawal resurrection guard).
+	_ = m.SyncMPLSRoutes(nil)
+	m.lastSnapshot = &ConfigSnapshot{
+		MPLS: &MplsConfigSnapshot{
+			EnabledInterfaces: []string{"ge-0/0/0.0"},
+			LabelRoutes: []MplsLabelRouteSnapshot{
+				{InLabel: 100, Action: "swap", OutLabels: []uint32{200}, NextHops: []string{"10.0.0.2"}, Source: "static"},
+				{InLabel: 700, Action: "swap", OutLabels: []uint32{701}, NextHops: []string{"10.0.0.2"}, Source: "ldp"},
+			},
+		},
+	}
+	m.mu.Lock()
+	cloned, ok := m.cloneRetainedSnapshotLocked()
+	m.mu.Unlock()
+	if !ok || cloned.MPLS == nil {
+		t.Fatalf("cloneRetainedSnapshotLocked returned empty")
+	}
+	if len(cloned.MPLS.LabelRoutes) != 1 || cloned.MPLS.LabelRoutes[0].InLabel != 100 {
+		t.Fatalf("authoritative empty sync failed to strip withdrawn dynamic route 700: %+v", cloned.MPLS.LabelRoutes)
+	}
+	if len(m.lastSnapshot.MPLS.LabelRoutes) != 2 {
+		t.Fatalf("cloneRetainedSnapshotLocked mutated m.lastSnapshot.MPLS in place: %+v", m.lastSnapshot.MPLS.LabelRoutes)
 	}
 }

@@ -671,15 +671,17 @@ type EVPNFDBMirror struct {
 	onUpdate       func([]EVPNDomainState) error
 	nudgeCh        chan struct{}
 
+	lifecycleMu       sync.Mutex // serializes Apply/Stop/Cancel (outer to mu)
+	stopped           bool
 	mu                sync.RWMutex
 	desired           map[string]evpnDomainDesired // bdName -> desired config
 	localAddrs        map[netip.Addr]bool          // all local router IPs (self-VTEP loop guard)
 	exportedLocalMACs map[uint32]map[string]bool   // VNI -> lowercase MAC actively exported locally (#19809)
 	state             []EVPNDomainState            // last successfully pushed sorted snapshot
-	lastSyncErr error                        // non-nil when latest provider poll failed completely
-	cancel      context.CancelFunc
-	wg          sync.WaitGroup
-	running     atomic.Bool
+	lastSyncErr       error                        // non-nil when latest provider poll failed completely
+	cancel            context.CancelFunc
+	wg                sync.WaitGroup
+	running           atomic.Bool
 }
 
 // NewEVPNFDBMirror creates a new idle EVPN FDB mirror. No goroutines are spawned
@@ -817,6 +819,11 @@ func (m *EVPNFDBMirror) Apply(parentCtx context.Context, cfg *config.Config) {
 	if m == nil {
 		return
 	}
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+	if m.stopped {
+		return
+	}
 	desired, localAddrs, hasEVPN := extractDesiredEVPNDomains19576(cfg)
 
 	m.mu.Lock()
@@ -892,12 +899,29 @@ func (m *EVPNFDBMirror) Apply(parentCtx context.Context, cfg *config.Config) {
 	}
 }
 
+// Cancel non-blockingly latches shutdown and cancels any active poll loop (Tier 0 shutdown, #19108/#19809).
+func (m *EVPNFDBMirror) Cancel() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.stopped = true
+	cancel := m.cancel
+	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 // Stop cancels any active EVPN FDB poll loop and waits for it to exit.
 func (m *EVPNFDBMirror) Stop() {
 	if m == nil {
 		return
 	}
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
 	m.mu.Lock()
+	m.stopped = true
 	cancel := m.cancel
 	m.cancel = nil
 	m.mu.Unlock()
@@ -1060,10 +1084,10 @@ func (m *EVPNFDBMirror) mergeLocked(entries []EVPNFDBEntry) []EVPNDomainState {
 		if d.localVTEP.IsValid() && addr.Is4() != d.localVTEP.Is4() {
 			continue
 		}
-		// Loop-prevention (#19809): never re-import a MAC we are actively
-		// exporting from AF_XDP as a remote VTEP entry (nor let a reflected
-		// Type-2 row for that MAC pollute learnedVTEPs).
-		if !e.IsIMET && e.MAC != "" {
+		// Loop-prevention (#19809): suppress stale/reflected non-best Type-2 entries
+		// for MACs actively exported locally, without blocking an authoritative
+		// remote Bestpath=true MAC-mobility update (local -> remote move).
+		if !e.IsIMET && !e.Bestpath && e.MAC != "" {
 			if hw, err := net.ParseMAC(strings.TrimSpace(e.MAC)); err == nil && len(hw) == 6 {
 				if m.exportedLocalMACs[e.VNI][strings.ToLower(hw.String())] {
 					continue

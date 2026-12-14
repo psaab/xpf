@@ -488,8 +488,12 @@ impl super::Coordinator {
             (limit as usize).min(EVPN_MAX_LOCAL_FDB_EXPORT)
         };
         let now_ns = monotonic_nanos();
-        let (raw, _) = rt.fib.snapshot_local_dynamic_entries(bd_id_filter, now_ns, 0);
-        let mut out = Vec::with_capacity(raw.len().min(cap));
+        let (raw, _) = rt
+            .fib
+            .snapshot_local_dynamic_entries(bd_id_filter, now_ns, 0);
+        // Filter, sort by raw key, and truncate BEFORE formatting MAC/interface strings (#19809).
+        let mut filtered: Vec<(&str, u32, i32, [u8; 6], i32, u16, i32, u64)> =
+            Vec::with_capacity(raw.len());
         for e in raw {
             let Some(&(bd_name, vni, underlay_rg)) = evpn_bds.get(&e.bd_id) else {
                 continue;
@@ -503,6 +507,32 @@ impl super::Coordinator {
             else {
                 continue;
             };
+            filtered.push((
+                bd_name,
+                vni,
+                underlay_rg,
+                e.mac,
+                ifindex,
+                vlan_id,
+                redundancy_group,
+                e.age_secs,
+            ));
+        }
+        filtered.sort_by(|a, b| {
+            a.0.cmp(b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+        let truncated = if filtered.len() > cap {
+            filtered.truncate(cap);
+            true
+        } else {
+            false
+        };
+        let mut out = Vec::with_capacity(filtered.len());
+        for (bd_name, vni, underlay_rg, mac, ifindex, vlan_id, redundancy_group, age_secs) in
+            filtered
+        {
             let iface = l2
                 .member_name_by_ifindex
                 .get(&ifindex)
@@ -516,26 +546,42 @@ impl super::Coordinator {
             out.push(EvpnLocalMacExportStatus {
                 bridge_domain: bd_name.to_string(),
                 vni,
-                mac: format_mac(e.mac),
+                mac: format_mac(mac),
                 interface: iface,
                 ifindex,
                 vlan_id,
                 redundancy_group: effective_rg,
-                age_seconds: e.age_secs,
+                age_seconds: age_secs,
             });
         }
-        out.sort_by(|a, b| {
-            a.bridge_domain
-                .cmp(&b.bridge_domain)
-                .then_with(|| a.vni.cmp(&b.vni))
-                .then_with(|| a.mac.cmp(&b.mac))
-        });
-        let truncated = if out.len() > cap {
-            out.truncate(cap);
-            true
-        } else {
-            false
-        };
         (out, truncated)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn learn_local_l2_mac_for_test(
+        &self,
+        bd_name: &str,
+        mac: [u8; 6],
+        ifindex: i32,
+        vlan_id: u16,
+        redundancy_group: i32,
+    ) -> bool {
+        let Some(bd_id) = self.forwarding.l2.domain_id_by_name(bd_name) else {
+            return false;
+        };
+        let now_ns = super::super::monotonic_nanos();
+        self.forwarding.l2_runtime.fib.learn(
+            bd_id,
+            mac,
+            crate::l2::L2Endpoint::LocalPort {
+                ifindex,
+                bind_ifindex: ifindex,
+                vlan_id,
+                redundancy_group,
+                split_horizon_group: 0,
+            },
+            now_ns,
+        );
+        true
     }
 }

@@ -289,4 +289,77 @@ func TestConvertNetlinkMPLSRoute19810(t *testing.T) {
 	if _, ok := convertNetlinkMPLSRoute19810(netlink.Route{MPLSDst: &in500, Table: 999}, vrfMap, lookup); ok {
 		t.Fatalf("expected unknown non-main table MPLS route to fail closed")
 	}
+
+	// Non-unicast route types (RTN_BLACKHOLE/UNREACHABLE/PROHIBIT) must fail closed (never "pop").
+	for _, rtype := range []int{unix.RTN_BLACKHOLE, unix.RTN_UNREACHABLE, unix.RTN_PROHIBIT} {
+		inBH := 510
+		if got, ok := convertNetlinkMPLSRoute19810(netlink.Route{MPLSDst: &inBH, Type: rtype}, vrfMap, lookup); ok {
+			t.Fatalf("expected non-unicast route type %d to be rejected, got %+v", rtype, got)
+		}
+	}
+
+	// Illegal outgoing wire labels (router-alert 1, reserved 5, implicit-null 3 inside multi-label stack)
+	// must fail closed instead of downgrading to PHP.
+	for _, badLabels := range [][]int{{1}, {5}, {200, 3}} {
+		inBad := 520
+		if got, ok := convertNetlinkMPLSRoute19810(netlink.Route{
+			MPLSDst:   &inBad,
+			LinkIndex: 10,
+			Gw:        net.ParseIP("10.0.0.2"),
+			NewDst:    &netlink.MPLSDestination{Labels: badLabels},
+		}, vrfMap, lookup); ok {
+			t.Fatalf("expected illegal NewDst labels %v to be rejected, got %+v", badLabels, got)
+		}
+	}
+
+	// Multipath with ONLY dead/linkdown/VRF legs must fail closed (never emit empty PHP).
+	inDead := 530
+	if got, ok := convertNetlinkMPLSRoute19810(netlink.Route{
+		MPLSDst: &inDead,
+		MultiPath: []*netlink.NexthopInfo{
+			{LinkIndex: 10, Flags: unix.RTNH_F_DEAD, Gw: net.ParseIP("10.0.0.2")},
+			{LinkIndex: 11, Flags: unix.RTNH_F_LINKDOWN, Gw: net.ParseIP("10.0.1.2")},
+			{LinkIndex: 99, Gw: net.ParseIP("10.0.2.2")}, // VRF link
+		},
+	}, vrfMap, lookup); ok {
+		t.Fatalf("expected all-dead/VRF multipath route to be rejected, got %+v", got)
+	}
+
+	// FRR ISIS/OSPF/SRTE protocol provenance mapping.
+	if got := kernelMPLSRouteSource19810(netlink.RouteProtocol(rtprotFRRISIS19810)); got != "isis" {
+		t.Fatalf("RTPROT_ISIS = %q, want isis", got)
+	}
+	if got := kernelMPLSRouteSource19810(netlink.RouteProtocol(rtprotFRROSPF19810)); got != "ospf" {
+		t.Fatalf("RTPROT_OSPF = %q, want ospf", got)
+	}
+	if got := kernelMPLSRouteSource19810(netlink.RouteProtocol(rtprotFRRSRTE19810)); got != "sr-mpls" {
+		t.Fatalf("RTPROT_SRTE = %q, want sr-mpls", got)
+	}
+}
+
+func TestMPLSWatcherTransientSyncErrorRetriesAutomatically19810(t *testing.T) {
+	prov := &fakeMPLSProvider19810{
+		routes: []MPLSLabelRoute{
+			{InLabel: 900, Action: "swap", OutLabels: []uint32{901}, NextHops: []string{"10.0.0.2"}, Source: "ldp"},
+		},
+	}
+	sub := &fakeMPLSSubscriber19810{}
+	var failFirst atomic.Bool
+	failFirst.Store(true)
+
+	w := NewMPLSWatcher(prov, sub, 10*time.Millisecond, time.Hour, func(_ []MPLSLabelRoute) error {
+		if failFirst.Swap(false) {
+			return errors.New("helper warming up")
+		}
+		return nil
+	})
+	w.retryInitial = 25 * time.Millisecond
+	defer w.Stop()
+
+	// Without sending any netlink event, the bounded retry backoff must recover automatically!
+	w.Apply(context.Background(), testMPLSConfig19810())
+	waitForCondition19810(t, 2*time.Second, func() bool {
+		snap := w.Snapshot()
+		return len(snap) == 1 && snap[0].InLabel == 900
+	}, "automatic retry recovery without waiting for 1h resync ticker")
 }

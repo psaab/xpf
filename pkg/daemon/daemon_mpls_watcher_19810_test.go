@@ -105,9 +105,14 @@ func TestDaemonMPLSWatcherLifecycleAndPush19810(t *testing.T) {
 	}
 	dp.mu.Unlock()
 
-	// Remove MPLS config -> stops watcher cleanly and withdraws dynamic routes.
+	// Remove MPLS config -> stops watcher cleanly and withdraws dynamic routes via empty push.
 	d.reconcileMPLSWatcher(&config.Config{})
 	if d.mplsWatcher.Running() {
 		t.Fatalf("mplsWatcher must stop when MPLS config is removed")
+	}
+	dp.mu.Lock()
+	defer dp.mu.Unlock()
+	if len(dp.pushed) != 2 || len(dp.pushed[1]) != 0 {
+		t.Fatalf("expected teardown withdrawal empty push (len=2, pushed[1]=empty), got %+v", dp.pushed)
 	}
 }

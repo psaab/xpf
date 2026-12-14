@@ -9,17 +9,19 @@ use smallvec::SmallVec;
 use super::*;
 use crate::mpls::lfib::compute_total_weight;
 use crate::mpls::{
-    is_dynamic_mpls_source, is_valid_unicast_mac, is_valid_wire_label, MplsAction,
-    MplsImpositionEntry, MplsLfib, MplsLfibBuilder, MplsNexthop, MplsPayloadHint, MplsStaticBase,
-    MplsTtlMode, MPLS_LABEL_IMPLICIT_NULL, MPLS_MAX_STACK_DEPTH,
+    MPLS_LABEL_IMPLICIT_NULL, MPLS_MAX_STACK_DEPTH, MplsAction, MplsImpositionEntry, MplsLfib,
+    MplsLfibBuilder, MplsNexthop, MplsPayloadHint, MplsStaticBase, MplsTtlMode,
+    is_dynamic_mpls_source, is_valid_unicast_mac, is_valid_wire_label,
 };
 use crate::protocol::{MplsImpositionRouteSnapshot, MplsLabelRouteSnapshot};
 
 /// Build the immutable `MplsLfib` for `state` from `snapshot`, carrying forward
 /// aggregate and per-label atomic counters from `previous`.
 /// Partitions configured static routes from dynamic kernel routes so static config
-/// deterministically overrides dynamic kernel routes on the same `in_label`, and
-/// retains `MplsStaticBase` for incremental `sync_mpls_routes` rebuilds (#19810).
+/// deterministically overrides dynamic kernel routes on the same `in_label` (even
+/// when a static route is unresolved or Pop/VrfPop), retains `MplsStaticBase`, and
+/// preserves live `sync_mpls_routes` dynamic entries across partial/full `apply_snapshot`
+/// rebuilds while MPLS remains configured (#19810).
 pub(super) fn build_mpls_lfib(
     snapshot: &ConfigSnapshot,
     state: &ForwardingState,
@@ -28,7 +30,7 @@ pub(super) fn build_mpls_lfib(
     let mut builder = MplsLfibBuilder::with_previous(previous.map(|p| p.mpls.as_ref()));
     let (name_to_ifindex, mut enabled_interfaces) = collect_mpls_interfaces(snapshot, &mut builder);
     let mut static_label_routes = Vec::new();
-    let mut dynamic_label_routes = Vec::new();
+    let mut snapshot_dynamic_routes = Vec::new();
     let mut imposition_routes = Vec::new();
 
     if let Some(mpls_cfg) = &snapshot.mpls {
@@ -37,57 +39,96 @@ pub(super) fn build_mpls_lfib(
                 && ifindex > 0
             {
                 builder.add_enabled_interface(ifindex, if_name.clone());
-                if !enabled_interfaces.iter().any(|(i, n)| *i == ifindex && n == if_name) {
+                if !enabled_interfaces
+                    .iter()
+                    .any(|(i, n)| *i == ifindex && n == if_name)
+                {
                     enabled_interfaces.push((ifindex, if_name.clone()));
                 }
             }
         }
         for lr in &mpls_cfg.label_routes {
             if is_dynamic_mpls_source(&lr.source) {
-                dynamic_label_routes.push(lr.clone());
+                snapshot_dynamic_routes.push(lr.clone());
             } else {
                 static_label_routes.push(lr.clone());
             }
         }
-        for lr in &dynamic_label_routes {
-            install_label_route(lr, state, &name_to_ifindex, &mut builder);
-        }
-        // Static config installed AFTER dynamic kernel routes => static wins on collision.
-        for lr in &static_label_routes {
-            install_label_route(lr, state, &name_to_ifindex, &mut builder);
-        }
-        for imp in &mpls_cfg.imposition_routes {
-            install_imposition_route(imp, state, &name_to_ifindex, &mut builder);
-        }
         imposition_routes = mpls_cfg.imposition_routes.clone();
     }
 
-    if !enabled_interfaces.is_empty()
+    let mpls_configured = snapshot.mpls.is_some()
+        || !enabled_interfaces.is_empty()
         || !static_label_routes.is_empty()
-        || !dynamic_label_routes.is_empty()
-        || !imposition_routes.is_empty()
-    {
-        builder.set_static_base(MplsStaticBase {
-            name_to_ifindex,
-            enabled_interfaces,
-            static_label_routes,
-            imposition_routes,
-        });
+        || !imposition_routes.is_empty();
+    if !mpls_configured {
+        return Arc::new(builder.build());
     }
+
+    let (has_live_dynamic_sync, live_dynamic_routes) = match previous {
+        Some(prev) if prev.mpls.static_base.has_live_dynamic_sync => {
+            (true, prev.mpls.static_base.live_dynamic_routes.clone())
+        }
+        _ => (false, Vec::new()),
+    };
+
+    let active_dynamic: &[MplsLabelRouteSnapshot] = if has_live_dynamic_sync {
+        &live_dynamic_routes
+    } else {
+        &snapshot_dynamic_routes
+    };
+
+    let static_in_labels: rustc_hash::FxHashSet<u32> =
+        static_label_routes.iter().map(|lr| lr.in_label).collect();
+    for lr in active_dynamic {
+        if static_in_labels.contains(&lr.in_label) {
+            continue;
+        }
+        install_label_route(lr, state, &name_to_ifindex, &mut builder);
+    }
+    for lr in &static_label_routes {
+        install_label_route(lr, state, &name_to_ifindex, &mut builder);
+    }
+    for imp in &imposition_routes {
+        install_imposition_route(imp, state, &name_to_ifindex, &mut builder);
+    }
+
+    builder.set_static_base(MplsStaticBase {
+        name_to_ifindex,
+        enabled_interfaces,
+        static_label_routes,
+        imposition_routes,
+        live_dynamic_routes,
+        has_live_dynamic_sync,
+    });
 
     Arc::new(builder.build())
 }
 
 /// Incrementally rebuild `MplsLfib` with updated dynamic kernel `AF_MPLS` label
 /// routes (`sync_mpls_routes`), preserving configured static routes (with static
-/// winning over dynamic on identical `in_label`), imposition routes, enabled
+/// strictly winning over dynamic on identical `in_label`), imposition routes, enabled
 /// interfaces, and monotonic per-label + aggregate atomic counters (#19810).
+/// Refuses to arm `has_mpls` when MPLS is completely unconfigured.
 pub(in crate::afxdp) fn rebuild_mpls_lfib_with_dynamic(
     snapshot: Option<&ConfigSnapshot>,
     state: &ForwardingState,
     dynamic_routes: &[MplsLabelRouteSnapshot],
 ) -> Arc<MplsLfib> {
     let prev = state.mpls.as_ref();
+    let snapshot_has_mpls = snapshot.is_some_and(|s| {
+        s.mpls.is_some()
+            || s.interfaces
+                .iter()
+                .any(|i| !i.admin_disabled && i.ifindex > 0 && i.family_mpls)
+    });
+    let base_has_mpls = !prev.static_base.enabled_interfaces.is_empty()
+        || !prev.static_base.static_label_routes.is_empty()
+        || !prev.static_base.imposition_routes.is_empty();
+    if !base_has_mpls && !snapshot_has_mpls {
+        return Arc::new(MplsLfib::empty_with_stats(Arc::clone(&prev.stats)));
+    }
+
     let mut base = prev.static_base.clone();
     if base.name_to_ifindex.is_empty()
         && let Some(snap) = snapshot
@@ -100,24 +141,39 @@ pub(in crate::afxdp) fn rebuild_mpls_lfib_with_dynamic(
         }
     }
 
-    let mut builder = MplsLfibBuilder::with_previous(Some(prev));
-    for (ifindex, name) in &base.enabled_interfaces {
-        builder.add_enabled_interface(*ifindex, name.clone());
-    }
+    let mut normalized_dynamic = Vec::with_capacity(dynamic_routes.len());
     for lr in dynamic_routes {
         let mut norm = lr.clone();
         if !is_dynamic_mpls_source(&norm.source) {
             norm.source = "kernel".to_string();
         }
-        install_label_route(&norm, state, &base.name_to_ifindex, &mut builder);
+        normalized_dynamic.push(norm);
     }
-    // Static config always overlays dynamic routes deterministically.
+
+    let static_in_labels: rustc_hash::FxHashSet<u32> = base
+        .static_label_routes
+        .iter()
+        .map(|lr| lr.in_label)
+        .collect();
+
+    let mut builder = MplsLfibBuilder::with_previous(Some(prev));
+    for (ifindex, name) in &base.enabled_interfaces {
+        builder.add_enabled_interface(*ifindex, name.clone());
+    }
+    for lr in &normalized_dynamic {
+        if static_in_labels.contains(&lr.in_label) {
+            continue;
+        }
+        install_label_route(lr, state, &base.name_to_ifindex, &mut builder);
+    }
     for lr in &base.static_label_routes {
         install_label_route(lr, state, &base.name_to_ifindex, &mut builder);
     }
     for imp in &base.imposition_routes {
         install_imposition_route(imp, state, &base.name_to_ifindex, &mut builder);
     }
+    base.live_dynamic_routes = normalized_dynamic;
+    base.has_live_dynamic_sync = true;
     builder.set_static_base(base);
     Arc::new(builder.build())
 }
@@ -257,7 +313,8 @@ fn build_egress_paths(
         } else {
             lr.out_labels.as_slice()
         };
-        let Some((out_labels, is_php)) = normalize_path_labels(raw_labels, lr.action == "php") else {
+        let Some((out_labels, is_php)) = normalize_path_labels(raw_labels, lr.action == "php")
+        else {
             continue;
         };
         let weight = lr.next_hop_weights.get(idx).copied().unwrap_or(1).max(1);
@@ -419,7 +476,8 @@ fn lookup_connected_ifindex_lpm(
                 .iter()
                 .filter(|c| {
                     c.prefix.contains(v4)
-                        && (c.table == target_table || (table_hint.is_empty() && c.table.is_empty()))
+                        && (c.table == target_table
+                            || (table_hint.is_empty() && c.table.is_empty()))
                 })
                 .max_by_key(|c| c.prefix.prefix_len())
                 .map(|c| c.ifindex)
@@ -436,7 +494,8 @@ fn lookup_connected_ifindex_lpm(
                 .iter()
                 .filter(|c| {
                     c.prefix.contains(v6)
-                        && (c.table == target_table || (table_hint.is_empty() && c.table.is_empty()))
+                        && (c.table == target_table
+                            || (table_hint.is_empty() && c.table.is_empty()))
                 })
                 .max_by_key(|c| c.prefix.prefix_len())
                 .map(|c| c.ifindex)
@@ -494,10 +553,7 @@ fn parse_mpls_nexthop_ip(raw: &str) -> Option<IpAddr> {
     token.parse::<IpAddr>().ok()
 }
 
-fn parse_mpls_nexthop_ifindex(
-    raw: &str,
-    name_to_ifindex: &FxHashMap<String, i32>,
-) -> Option<i32> {
+fn parse_mpls_nexthop_ifindex(raw: &str, name_to_ifindex: &FxHashMap<String, i32>) -> Option<i32> {
     let (_, if_name) = raw.split_once('@')?;
     name_to_ifindex.get(if_name.trim()).copied()
 }

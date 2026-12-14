@@ -24,10 +24,20 @@ const (
 	defaultMPLSDebounceWindow = 50 * time.Millisecond
 	defaultMPLSResyncInterval = 15 * time.Second
 	defaultMPLSErrorBackoff   = 200 * time.Millisecond
+	defaultMPLSRetryInitial   = 200 * time.Millisecond
+	defaultMPLSRetryMax       = 1 * time.Second
+	mplsDumpInterruptedTries  = 3
+	mplsMaxStackDepth19810    = 12
+
+	// FRR RTPROT_* assignments (linux/rtnetlink.h / frr/zebra/rt_netlink.h).
+	rtprotFRRISIS19810 = 187
+	rtprotFRROSPF19810 = 188
+	rtprotFRRZebraAlt  = 196
+	rtprotFRRSRTE19810 = 197
 )
 
 // MPLSLabelRoute represents one dynamic kernel AF_MPLS LFIB route observed via
-// netlink (e.g. programmed by FRR ldpd/bgpd/isisd/staticd) (#19810).
+// netlink (e.g. programmed by FRR ldpd/bgpd/isisd/ospfd/staticd) (#19810).
 type MPLSLabelRoute struct {
 	InLabel          uint32     `json:"in_label"`
 	Action           string     `json:"action"`
@@ -67,8 +77,8 @@ type mplsLinkInfo19810 struct {
 	Table uint32
 }
 
-// ListMPLSLabelRoutes dumps all Linux AF_MPLS routes and converts them into
-// canonical MPLSLabelRoute records.
+// ListMPLSLabelRoutes dumps all Linux AF_MPLS routes (retrying NLM_F_DUMP_INTR
+// up to 3 times) and converts them into canonical MPLSLabelRoute records.
 func (NetlinkMPLSRouteProvider) ListMPLSLabelRoutes(
 	ctx context.Context,
 	vrfByTableID map[uint32]string,
@@ -76,7 +86,19 @@ func (NetlinkMPLSRouteProvider) ListMPLSLabelRoutes(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	routes, err := netlink.RouteListFiltered(unix.AF_MPLS, &netlink.Route{}, 0)
+	var (
+		routes []netlink.Route
+		err    error
+	)
+	for attempt := 0; attempt < mplsDumpInterruptedTries; attempt++ {
+		if err = ctx.Err(); err != nil {
+			return nil, err
+		}
+		routes, err = netlink.RouteListFiltered(unix.AF_MPLS, &netlink.Route{}, 0)
+		if err == nil || !errors.Is(err, netlink.ErrDumpInterrupted) {
+			break
+		}
+	}
 	if err != nil {
 		// Gracefully treat absent mpls_router kernel module / unsupported family as empty.
 		if errors.Is(err, unix.EAFNOSUPPORT) || errors.Is(err, unix.EOPNOTSUPP) {
@@ -123,6 +145,11 @@ func convertNetlinkMPLSRoute19810(
 	if r.MPLSDst == nil {
 		return MPLSLabelRoute{}, false
 	}
+	// Reject non-unicast route types (RTN_BLACKHOLE/UNREACHABLE/PROHIBIT/etc.)
+	// fail-closed so blackhole labels never fall through to "pop" into inet.0 (#19810).
+	if r.Type != 0 && r.Type != unix.RTN_UNICAST {
+		return MPLSLabelRoute{}, false
+	}
 	inLabel := uint32(*r.MPLSDst)
 	if inLabel < config.MinMPLSLocalLabel || inLabel > config.MaxMPLSLabel {
 		return MPLSLabelRoute{}, false
@@ -132,11 +159,16 @@ func convertNetlinkMPLSRoute19810(
 		Source:  kernelMPLSRouteSource19810(r.Protocol),
 	}
 	if len(r.MultiPath) > 0 {
-		populateMPLSMultiPath19810(&entry, r.MultiPath, lookupLink)
+		if !populateMPLSMultiPath19810(&entry, r.MultiPath, lookupLink) {
+			return MPLSLabelRoute{}, false
+		}
 		return entry, true
 	}
 
-	outLabels, isImplicitNull := extractMPLSNewDstLabels19810(r.NewDst)
+	outLabels, isImplicitNull, validDst := extractMPLSNewDstLabels19810(r.NewDst)
+	if !validDst {
+		return MPLSLabelRoute{}, false
+	}
 	linkInfo := lookupLink(r.LinkIndex)
 	nhStr := extractMPLSNextHopAddr19810(r.Gw, r.Via)
 	if nhStr != "" {
@@ -177,15 +209,25 @@ func populateMPLSMultiPath19810(
 	entry *MPLSLabelRoute,
 	mps []*netlink.NexthopInfo,
 	lookupLink func(int) mplsLinkInfo19810,
-) {
+) bool {
 	anySwap := false
 	anyEgressIface := false
 	for _, mp := range mps {
 		if mp == nil {
 			continue
 		}
+		if mp.Flags&(unix.RTNH_F_DEAD|unix.RTNH_F_LINKDOWN) != 0 {
+			continue
+		}
+		labels, isImpNull, validDst := extractMPLSNewDstLabels19810(mp.NewDst)
+		if !validDst {
+			continue
+		}
 		nhStr := extractMPLSNextHopAddr19810(mp.Gw, mp.Via)
 		linkInfo := lookupLink(mp.LinkIndex)
+		if linkInfo.IsVRF {
+			continue
+		}
 		if nhStr == "" && linkInfo.Name == "" {
 			continue
 		}
@@ -195,7 +237,6 @@ func populateMPLSMultiPath19810(
 			anyEgressIface = true
 		}
 		entry.NextHopWeights = append(entry.NextHopWeights, clampMPLSWeight19810(mp.Hops))
-		labels, isImpNull := extractMPLSNewDstLabels19810(mp.NewDst)
 		if len(labels) > 0 {
 			anySwap = true
 			entry.PathOutLabels = append(entry.PathOutLabels, labels)
@@ -208,6 +249,9 @@ func populateMPLSMultiPath19810(
 			entry.PathOutLabels = append(entry.PathOutLabels, []uint32{})
 		}
 	}
+	if len(entry.NextHops) == 0 {
+		return false
+	}
 	if !anyEgressIface {
 		entry.EgressInterfaces = nil
 	}
@@ -217,26 +261,36 @@ func populateMPLSMultiPath19810(
 		entry.Action = "php"
 		entry.PathOutLabels = nil
 	}
+	return true
 }
 
-func extractMPLSNewDstLabels19810(dst netlink.Destination) ([]uint32, bool) {
+// extractMPLSNewDstLabels19810 decodes RTA_NEWDST for an AF_MPLS route.
+// Returns (labels, isImplicitNull, valid). Any illegal wire label (1, 4..15,
+// >MaxMPLSLabel, or implicit-null 3 inside a multi-label stack) returns valid=false
+// so the caller rejects the malformed route fail-closed instead of downgrading to PHP.
+func extractMPLSNewDstLabels19810(dst netlink.Destination) ([]uint32, bool, bool) {
 	if dst == nil {
-		return nil, false
+		return nil, false, true
 	}
 	mplsDst, ok := dst.(*netlink.MPLSDestination)
-	if !ok || len(mplsDst.Labels) == 0 {
-		return nil, false
+	if !ok || mplsDst == nil || len(mplsDst.Labels) == 0 {
+		return nil, false, false
 	}
 	if len(mplsDst.Labels) == 1 && mplsDst.Labels[0] == 3 {
-		return nil, true
+		return nil, true, true
 	}
-	var out []uint32
+	if len(mplsDst.Labels) > mplsMaxStackDepth19810 {
+		return nil, false, false
+	}
+	out := make([]uint32, 0, len(mplsDst.Labels))
 	for _, l := range mplsDst.Labels {
 		if l == 0 || l == 2 || (l >= config.MinMPLSLocalLabel && l <= config.MaxMPLSLabel) {
 			out = append(out, uint32(l))
+			continue
 		}
+		return nil, false, false
 	}
-	return out, false
+	return out, false, true
 }
 
 func extractMPLSNextHopAddr19810(gw interface{ String() string }, via netlink.Destination) string {
@@ -270,7 +324,13 @@ func kernelMPLSRouteSource19810(proto netlink.RouteProtocol) string {
 		return "kernel-static"
 	case unix.RTPROT_BGP:
 		return "bgp"
-	case unix.RTPROT_ZEBRA, 196:
+	case rtprotFRRISIS19810:
+		return "isis"
+	case rtprotFRROSPF19810:
+		return "ospf"
+	case rtprotFRRSRTE19810:
+		return "sr-mpls"
+	case unix.RTPROT_ZEBRA, rtprotFRRZebraAlt:
 		return "ldp"
 	default:
 		return "kernel"
@@ -283,13 +343,35 @@ type NetlinkMPLSRouteSubscriber struct {
 }
 
 // Subscribe opens a NETLINK_ROUTE socket joined to RTNLGRP_MPLS_ROUTE and emits
-// coalesced trigger events until ctx is cancelled.
+// coalesced trigger events until ctx is cancelled. Uses a wake pipe + unix.Poll
+// so ctx cancellation unblocks immediately with zero fd-reuse races or goroutine leaks.
 func (s NetlinkMPLSRouteSubscriber) Subscribe(ctx context.Context) (<-chan MPLSRouteEvent, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	sock, err := nl.Subscribe(unix.NETLINK_ROUTE, nlGroupMPLSRoute)
 	if err != nil {
 		return nil, err
 	}
-	_ = sock.SetReceiveTimeout(&unix.Timeval{Sec: 1})
+	// Set a non-blocking/short receive timeout as a belt-and-suspenders guard on top of poll.
+	if err := sock.SetReceiveTimeout(&unix.Timeval{Usec: 50_000}); err != nil {
+		sock.Close()
+		return nil, err
+	}
+	var pipeFDs [2]int
+	if err := unix.Pipe2(pipeFDs[:], unix.O_CLOEXEC|unix.O_NONBLOCK); err != nil {
+		sock.Close()
+		return nil, err
+	}
+	wakeRd, wakeWr := pipeFDs[0], pipeFDs[1]
+	var closeWakeWrOnce sync.Once
+	closeWakeWr := func() {
+		closeWakeWrOnce.Do(func() {
+			_ = unix.Close(wakeWr)
+		})
+	}
+	stopAfter := context.AfterFunc(ctx, closeWakeWr)
+
 	backoff := s.ErrorBackoff
 	if backoff <= 0 {
 		backoff = defaultMPLSErrorBackoff
@@ -297,12 +379,60 @@ func (s NetlinkMPLSRouteSubscriber) Subscribe(ctx context.Context) (<-chan MPLSR
 	ch := make(chan MPLSRouteEvent, 1)
 	go func() {
 		defer close(ch)
-		defer sock.Close()
+		defer func() {
+			stopAfter()
+			closeWakeWr()
+			_ = unix.Close(wakeRd)
+			sock.Close()
+		}()
+		sockFD := int32(sock.GetFd())
+		pollFDs := []unix.PollFd{
+			{Fd: sockFD, Events: unix.POLLIN},
+			{Fd: int32(wakeRd), Events: unix.POLLIN},
+		}
 		for {
-			select {
-			case <-ctx.Done():
+			if ctx.Err() != nil {
 				return
-			default:
+			}
+			pollFDs[0].Revents = 0
+			pollFDs[1].Revents = 0
+			n, perr := unix.Poll(pollFDs, -1)
+			if perr != nil {
+				if errors.Is(perr, unix.EINTR) {
+					continue
+				}
+				slog.Debug("mpls netlink poll error; ending subscription", "err", perr)
+				return
+			}
+			if ctx.Err() != nil || pollFDs[1].Revents != 0 {
+				return
+			}
+			if n <= 0 {
+				continue
+			}
+			if pollFDs[0].Revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 &&
+				pollFDs[0].Revents&unix.POLLIN == 0 {
+				// Socket error/ENOBUFS: attempt one Receive to classify ENOBUFS vs fatal error.
+				_, _, rerr := sock.Receive()
+				if errors.Is(rerr, unix.ENOBUFS) {
+					select {
+					case ch <- MPLSRouteEvent{Overflow: true}:
+					default:
+					}
+					timer := time.NewTimer(backoff)
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						return
+					case <-timer.C:
+					}
+					continue
+				}
+				if rerr != nil && !errors.Is(rerr, unix.EAGAIN) && !errors.Is(rerr, unix.EWOULDBLOCK) && !errors.Is(rerr, unix.EINTR) {
+					slog.Debug("mpls netlink fatal socket error; falling back to periodic resync", "err", rerr)
+					return
+				}
+				continue
 			}
 			msgs, _, rerr := sock.Receive()
 			if rerr != nil {
@@ -312,19 +442,23 @@ func (s NetlinkMPLSRouteSubscriber) Subscribe(ctx context.Context) (<-chan MPLSR
 				if ctx.Err() != nil {
 					return
 				}
-				slog.Debug("mpls netlink route receive error; scheduling resync", "err", rerr)
-				select {
-				case ch <- MPLSRouteEvent{Overflow: true}:
-				default:
+				if errors.Is(rerr, unix.ENOBUFS) {
+					slog.Debug("mpls netlink receive ENOBUFS; scheduling overflow resync")
+					select {
+					case ch <- MPLSRouteEvent{Overflow: true}:
+					default:
+					}
+					timer := time.NewTimer(backoff)
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						return
+					case <-timer.C:
+					}
+					continue
 				}
-				timer := time.NewTimer(backoff)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					return
-				case <-timer.C:
-				}
-				continue
+				slog.Debug("mpls netlink fatal receive error; falling back to periodic resync", "err", rerr)
+				return
 			}
 			relevant := false
 			for _, msg := range msgs {
@@ -353,10 +487,13 @@ type MPLSWatcher struct {
 	subscriber     MPLSRouteSubscriber
 	debounceWindow time.Duration
 	resyncInterval time.Duration
+	retryInitial   time.Duration
 	onUpdate       func([]MPLSLabelRoute) error
 	nudgeCh        chan struct{}
 
+	lifecycleMu  sync.Mutex // serializes Apply/Stop (outer to mu)
 	mu           sync.RWMutex
+	stopped      bool
 	vrfByTableID map[uint32]string
 	state        []MPLSLabelRoute
 	hasSynced    bool
@@ -391,6 +528,7 @@ func NewMPLSWatcher(
 		subscriber:     subscriber,
 		debounceWindow: debounceWindow,
 		resyncInterval: resyncInterval,
+		retryInitial:   defaultMPLSRetryInitial,
 		onUpdate:       onUpdate,
 		nudgeCh:        make(chan struct{}, 1),
 		vrfByTableID:   make(map[uint32]string),
@@ -400,6 +538,21 @@ func NewMPLSWatcher(
 // Running reports whether the AF_MPLS watcher loop is active.
 func (w *MPLSWatcher) Running() bool {
 	return w != nil && w.running.Load()
+}
+
+// Cancel non-blockingly latches shutdown and cancels any active watcher loop
+// (Tier 0 shutdown, #19108/#19810).
+func (w *MPLSWatcher) Cancel() {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.stopped = true
+	cancel := w.cancel
+	w.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 // Snapshot returns a deep copy of the last successfully synced dynamic MPLS routes.
@@ -418,10 +571,16 @@ func (w *MPLSWatcher) Apply(parentCtx context.Context, cfg *config.Config) {
 	if w == nil {
 		return
 	}
-	hasMPLS := cfgHasMPLS19810(cfg)
-	vrfMap := buildMPLSVRFTableMap19810(cfg)
+	w.lifecycleMu.Lock()
+	defer w.lifecycleMu.Unlock()
 
 	w.mu.Lock()
+	if w.stopped {
+		w.mu.Unlock()
+		return
+	}
+	hasMPLS := cfgHasMPLS19810(cfg)
+	vrfMap := buildMPLSVRFTableMap19810(cfg)
 	w.vrfByTableID = vrfMap
 	if !hasMPLS {
 		cancel := w.cancel
@@ -470,12 +629,17 @@ func (w *MPLSWatcher) Apply(parentCtx context.Context, cfg *config.Config) {
 	}
 }
 
-// Stop cancels any active AF_MPLS route watcher loop and waits for clean exit.
+// Stop cancels any active AF_MPLS route watcher loop and waits for clean exit
+// (including draining the subscriber channel so zero goroutines/FDs leak).
 func (w *MPLSWatcher) Stop() {
 	if w == nil {
 		return
 	}
+	w.lifecycleMu.Lock()
+	defer w.lifecycleMu.Unlock()
+
 	w.mu.Lock()
+	w.stopped = true
 	cancel := w.cancel
 	w.cancel = nil
 	w.mu.Unlock()
@@ -489,11 +653,6 @@ func (w *MPLSWatcher) Stop() {
 }
 
 func (w *MPLSWatcher) runLoop(ctx context.Context) {
-	defer func() {
-		w.running.Store(false)
-		w.wg.Done()
-	}()
-
 	var eventCh <-chan MPLSRouteEvent
 	if w.subscriber != nil {
 		ch, err := w.subscriber.Subscribe(ctx)
@@ -503,11 +662,27 @@ func (w *MPLSWatcher) runLoop(ctx context.Context) {
 			eventCh = ch
 		}
 	}
-
-	// Initial dump runs AFTER subscription is open so no add/delete falls in the gap.
-	if err := w.SyncOnce(ctx); err != nil && ctx.Err() == nil {
-		slog.Debug("mpls watcher initial sync failed (will retry)", "err", err)
-	}
+	defer func() {
+		// Wait for subscriber goroutine to close eventCh (bounded to avoid blocking
+		// on misbehaving test stubs) so Stop() guarantees zero leaked netlink FDs.
+		if eventCh != nil {
+			drainTimer := time.NewTimer(500 * time.Millisecond)
+			defer drainTimer.Stop()
+		drain:
+			for {
+				select {
+				case _, ok := <-eventCh:
+					if !ok {
+						break drain
+					}
+				case <-drainTimer.C:
+					break drain
+				}
+			}
+		}
+		w.running.Store(false)
+		w.wg.Done()
+	}()
 
 	resyncTicker := time.NewTicker(w.resyncInterval)
 	defer resyncTicker.Stop()
@@ -534,6 +709,55 @@ func (w *MPLSWatcher) runLoop(ctx context.Context) {
 	}
 	defer stopDebounce()
 
+	retryBackoff := w.retryInitial
+	if retryBackoff <= 0 {
+		retryBackoff = defaultMPLSRetryInitial
+	}
+	var retryTimer *time.Timer
+	var retryCh <-chan time.Time
+	stopRetry := func() {
+		if retryTimer != nil {
+			if !retryTimer.Stop() {
+				select {
+				case <-retryTimer.C:
+				default:
+				}
+			}
+			retryTimer = nil
+			retryCh = nil
+		}
+		retryBackoff = w.retryInitial
+		if retryBackoff <= 0 {
+			retryBackoff = defaultMPLSRetryInitial
+		}
+	}
+	armRetry := func() {
+		if retryTimer != nil {
+			return
+		}
+		d := retryBackoff
+		retryTimer = time.NewTimer(d)
+		retryCh = retryTimer.C
+		next := retryBackoff * 2
+		if next > defaultMPLSRetryMax {
+			next = defaultMPLSRetryMax
+		}
+		retryBackoff = next
+	}
+	defer stopRetry()
+
+	runSync := func(label string) {
+		if err := w.SyncOnce(ctx); err != nil && ctx.Err() == nil {
+			slog.Debug(label, "err", err)
+			armRetry()
+			return
+		}
+		stopRetry()
+	}
+
+	// Initial dump runs AFTER subscription is open so no add/delete falls in the gap.
+	runSync("mpls watcher initial sync failed (will retry)")
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -548,18 +772,16 @@ func (w *MPLSWatcher) runLoop(ctx context.Context) {
 		case <-debounceCh:
 			debounceTimer = nil
 			debounceCh = nil
-			if err := w.SyncOnce(ctx); err != nil && ctx.Err() == nil {
-				slog.Debug("mpls watcher debounced sync failed (will retry)", "err", err)
-			}
+			runSync("mpls watcher debounced sync failed (will retry)")
+		case <-retryCh:
+			retryTimer = nil
+			retryCh = nil
+			runSync("mpls watcher retry sync failed (will retry)")
 		case <-w.nudgeCh:
 			stopDebounce()
-			if err := w.SyncOnce(ctx); err != nil && ctx.Err() == nil {
-				slog.Debug("mpls watcher nudged sync failed (will retry)", "err", err)
-			}
+			runSync("mpls watcher nudged sync failed (will retry)")
 		case <-resyncTicker.C:
-			if err := w.SyncOnce(ctx); err != nil && ctx.Err() == nil {
-				slog.Debug("mpls watcher periodic resync failed", "err", err)
-			}
+			runSync("mpls watcher periodic resync failed")
 		}
 	}
 }

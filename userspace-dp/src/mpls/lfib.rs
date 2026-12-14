@@ -11,15 +11,15 @@
 //!   `routing_domain: u32` (0 = global `inet.0`/`inet6.0`) with zero per-packet allocations.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use super::{
-    is_valid_wire_label, lfib_key, MPLS_LABEL_FIRST_UNRESERVED, MPLS_LABEL_IPV4_EXPLICIT_NULL,
-    MPLS_LABEL_IPV6_EXPLICIT_NULL, MPLS_LABEL_MAX, MPLS_LABEL_ROUTER_ALERT, MPLS_MAX_STACK_DEPTH,
+    MPLS_LABEL_FIRST_UNRESERVED, MPLS_LABEL_IPV4_EXPLICIT_NULL, MPLS_LABEL_IPV6_EXPLICIT_NULL,
+    MPLS_LABEL_MAX, MPLS_LABEL_ROUTER_ALERT, MPLS_MAX_STACK_DEPTH, is_valid_wire_label, lfib_key,
 };
 
 const LFIB_CHUNK_BITS: u32 = 12;
@@ -266,6 +266,10 @@ pub(crate) struct MplsStaticBase {
     pub(crate) enabled_interfaces: Vec<(i32, String)>,
     pub(crate) static_label_routes: Vec<crate::protocol::MplsLabelRouteSnapshot>,
     pub(crate) imposition_routes: Vec<crate::protocol::MplsImpositionRouteSnapshot>,
+    /// Latest dynamic routes applied by `sync_mpls_routes`, retained across partial
+    /// or full `apply_snapshot` rebuilds while MPLS remains configured (#19810).
+    pub(crate) live_dynamic_routes: Vec<crate::protocol::MplsLabelRouteSnapshot>,
+    pub(crate) has_live_dynamic_sync: bool,
 }
 
 /// Returns true when a label route provenance tag represents a dynamic kernel/FRR
@@ -273,7 +277,15 @@ pub(crate) struct MplsStaticBase {
 pub(crate) fn is_dynamic_mpls_source(source: &str) -> bool {
     matches!(
         source.trim().to_ascii_lowercase().as_str(),
-        "kernel" | "kernel-static" | "ldp" | "bgp" | "sr-mpls" | "isis" | "ospf" | "zebra" | "dynamic"
+        "kernel"
+            | "kernel-static"
+            | "ldp"
+            | "bgp"
+            | "sr-mpls"
+            | "isis"
+            | "ospf"
+            | "zebra"
+            | "dynamic"
     )
 }
 
@@ -313,6 +325,11 @@ impl Default for MplsLfib {
 impl MplsLfib {
     /// Zero-allocation empty LFIB used when MPLS is not configured.
     pub(crate) fn empty() -> Self {
+        Self::empty_with_stats(Arc::new(MplsAggregateCounters::default()))
+    }
+
+    /// Zero-allocation empty LFIB preserving existing aggregate stats counters.
+    pub(crate) fn empty_with_stats(stats: Arc<MplsAggregateCounters>) -> Self {
         Self {
             has_mpls: false,
             has_imposition: false,
@@ -323,7 +340,7 @@ impl MplsLfib {
             imposition_v4: FxHashMap::default(),
             imposition_v6: FxHashMap::default(),
             label_meta: Vec::new(),
-            stats: Arc::new(MplsAggregateCounters::default()),
+            stats,
             static_base: MplsStaticBase::default(),
         }
     }
@@ -627,7 +644,8 @@ impl MplsLfibBuilder {
         let key = lfib_key(label, bos) as usize;
         let chunk_idx = key >> LFIB_CHUNK_BITS;
         let slot_idx = key & LFIB_CHUNK_MASK;
-        let chunk = self.chunks[chunk_idx].get_or_insert_with(|| Box::new([EMPTY_SLOT; LFIB_CHUNK_SIZE]));
+        let chunk =
+            self.chunks[chunk_idx].get_or_insert_with(|| Box::new([EMPTY_SLOT; LFIB_CHUNK_SIZE]));
 
         let counters = self
             .prev_counters
@@ -729,6 +747,9 @@ impl MplsLfibBuilder {
 
         match &action {
             MplsAction::Pop { .. } | MplsAction::VrfPop { .. } => {
+                // Clear any stale BoS=0 slot for this label (e.g. when a static Pop/VrfPop
+                // overrides an earlier Swap/Php entry) for defense in depth (#19810).
+                self.clear_slot(in_label, false);
                 let counters = self.insert_raw(in_label, true, action);
                 self.record_metadata(
                     in_label,
@@ -769,6 +790,18 @@ impl MplsLfibBuilder {
         Ok(())
     }
 
+    fn clear_slot(&mut self, label: u32, bos: bool) {
+        if self.chunks.is_empty() {
+            return;
+        }
+        let key = lfib_key(label, bos) as usize;
+        let chunk_idx = key >> LFIB_CHUNK_BITS;
+        let slot_idx = key & LFIB_CHUNK_MASK;
+        if let Some(Some(chunk)) = self.chunks.get_mut(chunk_idx) {
+            chunk[slot_idx] = EMPTY_SLOT;
+        }
+    }
+
     fn insert_raw_with_counters(
         &mut self,
         label: u32,
@@ -780,7 +813,8 @@ impl MplsLfibBuilder {
         let key = lfib_key(label, bos) as usize;
         let chunk_idx = key >> LFIB_CHUNK_BITS;
         let slot_idx = key & LFIB_CHUNK_MASK;
-        let chunk = self.chunks[chunk_idx].get_or_insert_with(|| Box::new([EMPTY_SLOT; LFIB_CHUNK_SIZE]));
+        let chunk =
+            self.chunks[chunk_idx].get_or_insert_with(|| Box::new([EMPTY_SLOT; LFIB_CHUNK_SIZE]));
         let existing_slot = chunk[slot_idx];
         if existing_slot != EMPTY_SLOT {
             let entry = &mut self.entries[existing_slot as usize];
@@ -916,8 +950,7 @@ impl MplsLfibBuilder {
         }
         self.ensure_chunks();
         self.enabled_interfaces.sort();
-        self.label_meta
-            .sort_by_key(|m| (m.in_label, m.bos as u8));
+        self.label_meta.sort_by_key(|m| (m.in_label, m.bos as u8));
         // Sort imposition tables longest-prefix-first (and most-specific nexthop/ifindex first).
         for rules in self.imposition_v4.values_mut() {
             rules.sort_by(|a, b| {

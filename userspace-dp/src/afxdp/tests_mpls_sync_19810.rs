@@ -203,3 +203,132 @@ fn sync_mpls_routes_add_replace_withdraw_precedence_and_counters_19810() {
     assert_eq!(status3.labels[0].bytes, 128);
     assert_eq!(status3.switched_packets, 5);
 }
+
+#[test]
+fn sync_mpls_routes_survives_partial_snapshot_and_strict_static_precedence_19810() {
+    use super::forwarding_build::build_forwarding_state_with_policy_counters_and_previous;
+    use crate::policy::PolicyCounterStore;
+
+    let mut coord = Coordinator::new();
+    let mut snap = test_mpls_snapshot_19810();
+    // Add a static Pop label 200 (BoS=1 only) AND an unresolved static Swap label 300.
+    snap.mpls
+        .as_mut()
+        .unwrap()
+        .label_routes
+        .push(MplsLabelRouteSnapshot {
+            in_label: 200,
+            action: "pop".into(),
+            payload: "ipv4".into(),
+            source: "static".into(),
+            ..Default::default()
+        });
+    snap.mpls
+        .as_mut()
+        .unwrap()
+        .label_routes
+        .push(MplsLabelRouteSnapshot {
+            in_label: 300,
+            action: "swap".into(),
+            out_labels: vec![301],
+            next_hops: vec!["192.0.2.99".into()],
+            egress_interfaces: vec!["ge-0/0/9.0".into()], // intentionally unresolved
+            source: "static".into(),
+            ..Default::default()
+        });
+
+    coord.forwarding = build_forwarding_state(&snap);
+    coord.publish_runtime_view();
+
+    // Sync dynamic routes colliding with static Pop 200, unresolved static 300, and fresh dynamic 750.
+    coord.sync_mpls_routes(
+        Some(&snap),
+        &[
+            MplsLabelRouteSnapshot {
+                in_label: 200,
+                action: "swap".into(),
+                out_labels: vec![299],
+                next_hops: vec!["10.0.0.2".into()],
+                egress_interfaces: vec!["ge-0/0/0.0".into()],
+                source: "ldp".into(),
+                ..Default::default()
+            },
+            MplsLabelRouteSnapshot {
+                in_label: 300,
+                action: "swap".into(),
+                out_labels: vec![399],
+                next_hops: vec!["10.0.0.2".into()],
+                egress_interfaces: vec!["ge-0/0/0.0".into()],
+                source: "ldp".into(),
+                ..Default::default()
+            },
+            MplsLabelRouteSnapshot {
+                in_label: 750,
+                action: "swap".into(),
+                out_labels: vec![751],
+                next_hops: vec!["10.0.0.2".into()],
+                egress_interfaces: vec!["ge-0/0/0.0".into()],
+                source: "ldp".into(),
+                ..Default::default()
+            },
+        ],
+    );
+
+    // 1. Static Pop 200 must NOT leave stale BoS=0 Swap entry from dynamic 200.
+    assert!(matches!(
+        coord.forwarding.mpls.lookup(200, true).map(|e| &e.action),
+        Some(MplsAction::Pop { .. })
+    ));
+    assert!(
+        coord.forwarding.mpls.lookup(200, false).is_none(),
+        "static Pop 200 must not leak BoS=0 slot from colliding dynamic Swap"
+    );
+
+    // 2. Unresolved static label 300 must NOT be defeated by dynamic label 300.
+    assert!(
+        coord.forwarding.mpls.lookup(300, true).is_none(),
+        "unresolved static label 300 must block dynamic takeover"
+    );
+
+    // 3. Subsequent partial apply_snapshot (without dynamic 750 in snap.mpls) MUST retain live dynamic 750!
+    let rebuilt = build_forwarding_state_with_policy_counters_and_previous(
+        &snap,
+        &PolicyCounterStore::default(),
+        &crate::nat::NatCounterStore::default(),
+        Some(&coord.forwarding),
+    )
+    .expect("rebuild forwarding state");
+    assert!(
+        rebuilt.mpls.lookup(750, true).is_some(),
+        "apply_snapshot after sync_mpls_routes must preserve live dynamic label 750"
+    );
+    assert!(rebuilt.mpls.lookup(200, false).is_none());
+    assert!(rebuilt.mpls.lookup(300, true).is_none());
+
+    // 4. Unconfigured MPLS snapshot clears live dynamic routes and refuses sync_mpls_routes activation.
+    let non_mpls_snap = ConfigSnapshot::default();
+    let cleared = build_forwarding_state_with_policy_counters_and_previous(
+        &non_mpls_snap,
+        &PolicyCounterStore::default(),
+        &crate::nat::NatCounterStore::default(),
+        Some(&rebuilt),
+    )
+    .expect("rebuild non-mpls forwarding state");
+    assert!(!cleared.has_mpls);
+    coord.forwarding = cleared;
+    coord.publish_runtime_view();
+    coord.sync_mpls_routes(
+        Some(&non_mpls_snap),
+        &[MplsLabelRouteSnapshot {
+            in_label: 888,
+            action: "pop".into(),
+            source: "ldp".into(),
+            ..Default::default()
+        }],
+    );
+    assert!(
+        !coord.forwarding.has_mpls,
+        "sync_mpls_routes must not arm has_mpls when MPLS is unconfigured"
+    );
+    assert!(coord.forwarding.mpls.lookup(888, true).is_none());
+}

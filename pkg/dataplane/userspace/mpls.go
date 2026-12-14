@@ -363,6 +363,9 @@ func convertKernelMPLSRoute(
 	if r.MPLSDst == nil {
 		return MplsLabelRouteSnapshot{}, false
 	}
+	if r.Type != 0 && r.Type != unix.RTN_UNICAST {
+		return MplsLabelRouteSnapshot{}, false
+	}
 	inLabel := uint32(*r.MPLSDst)
 	if inLabel < config.MinMPLSLocalLabel || inLabel > config.MaxMPLSLabel {
 		return MplsLabelRouteSnapshot{}, false
@@ -374,11 +377,16 @@ func convertKernelMPLSRoute(
 	}
 
 	if len(r.MultiPath) > 0 {
-		populateKernelMPLSMultiPath(&entry, r.MultiPath, lookupLink)
+		if !populateKernelMPLSMultiPath(&entry, r.MultiPath, lookupLink) {
+			return MplsLabelRouteSnapshot{}, false
+		}
 		return entry, true
 	}
 
-	outLabels, isImplicitNull := extractKernelNewDstLabels(r.NewDst)
+	outLabels, isImplicitNull, validDst := extractKernelNewDstLabels(r.NewDst)
+	if !validDst {
+		return MplsLabelRouteSnapshot{}, false
+	}
 	linkInfo := lookupLink(r.LinkIndex)
 	nhStr := extractKernelNextHopAddr(r.Gw, r.Via)
 
@@ -420,15 +428,25 @@ func populateKernelMPLSMultiPath(
 	entry *MplsLabelRouteSnapshot,
 	mps []*netlink.NexthopInfo,
 	lookupLink func(int) kernelMPLSLinkInfo,
-) {
+) bool {
 	anySwap := false
 	anyEgressIface := false
 	for _, mp := range mps {
 		if mp == nil {
 			continue
 		}
+		if mp.Flags&(unix.RTNH_F_DEAD|unix.RTNH_F_LINKDOWN) != 0 {
+			continue
+		}
+		labels, isImpNull, validDst := extractKernelNewDstLabels(mp.NewDst)
+		if !validDst {
+			continue
+		}
 		nhStr := extractKernelNextHopAddr(mp.Gw, mp.Via)
 		linkInfo := lookupLink(mp.LinkIndex)
+		if linkInfo.IsVRF {
+			continue
+		}
 		if nhStr == "" && linkInfo.Name == "" {
 			continue
 		}
@@ -441,7 +459,6 @@ func populateKernelMPLSMultiPath(
 		}
 		entry.NextHopWeights = append(entry.NextHopWeights, clampKernelMPWeight(mp.Hops))
 
-		labels, isImpNull := extractKernelNewDstLabels(mp.NewDst)
 		if len(labels) > 0 {
 			anySwap = true
 			entry.PathOutLabels = append(entry.PathOutLabels, labels)
@@ -456,6 +473,9 @@ func populateKernelMPLSMultiPath(
 			entry.PathOutLabels = append(entry.PathOutLabels, []uint32{})
 		}
 	}
+	if len(entry.NextHops) == 0 {
+		return false
+	}
 	if !anyEgressIface {
 		entry.EgressInterfaces = nil
 	}
@@ -465,26 +485,32 @@ func populateKernelMPLSMultiPath(
 		entry.Action = "php"
 		entry.PathOutLabels = nil
 	}
+	return true
 }
 
-func extractKernelNewDstLabels(dst netlink.Destination) ([]uint32, bool) {
+func extractKernelNewDstLabels(dst netlink.Destination) ([]uint32, bool, bool) {
 	if dst == nil {
-		return nil, false
+		return nil, false, true
 	}
 	mplsDst, ok := dst.(*netlink.MPLSDestination)
-	if !ok || len(mplsDst.Labels) == 0 {
-		return nil, false
+	if !ok || mplsDst == nil || len(mplsDst.Labels) == 0 {
+		return nil, false, false
 	}
 	if len(mplsDst.Labels) == 1 && mplsDst.Labels[0] == 3 {
-		return nil, true
+		return nil, true, true
 	}
-	var out []uint32
+	if len(mplsDst.Labels) > 12 {
+		return nil, false, false
+	}
+	out := make([]uint32, 0, len(mplsDst.Labels))
 	for _, l := range mplsDst.Labels {
 		if l == 0 || l == 2 || (l >= config.MinMPLSLocalLabel && l <= config.MaxMPLSLabel) {
 			out = append(out, uint32(l))
+			continue
 		}
+		return nil, false, false
 	}
-	return out, false
+	return out, false, true
 }
 
 func extractKernelNextHopAddr(gw interface{ String() string }, via netlink.Destination) string {
@@ -518,6 +544,12 @@ func kernelMPLSProtocolSource(proto netlink.RouteProtocol) string {
 		return "kernel-static"
 	case unix.RTPROT_BGP:
 		return "bgp"
+	case 187: // FRR RTPROT_ISIS
+		return "isis"
+	case 188: // FRR RTPROT_OSPF
+		return "ospf"
+	case 197: // FRR RTPROT_SRTE
+		return "sr-mpls"
 	case unix.RTPROT_ZEBRA, 196:
 		return "ldp"
 	default:

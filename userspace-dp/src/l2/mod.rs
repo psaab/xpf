@@ -726,7 +726,7 @@ impl SharedL2Runtime {
                     };
                     if !self
                         .fib
-                        .insert_static_with_epoch(bd.bd_id, mac, ep, now_ns, epoch)
+                        .insert_evpn_with_epoch(bd.bd_id, mac, ep, now_ns, epoch)
                     {
                         deferred_evpn.push((bd.bd_id, mac, ep));
                     }
@@ -776,6 +776,7 @@ impl SharedL2Runtime {
                 mac,
                 endpoint,
                 high_priority: true,
+                evpn_imported: false,
             });
         }
         for (bd_id, mac, endpoint) in deferred_static {
@@ -787,6 +788,7 @@ impl SharedL2Runtime {
                 mac,
                 endpoint,
                 high_priority: true,
+                evpn_imported: false,
             });
         }
         for (bd_id, mac, endpoint) in deferred_evpn {
@@ -798,6 +800,7 @@ impl SharedL2Runtime {
                 mac,
                 endpoint,
                 high_priority: false,
+                evpn_imported: true,
             });
         }
         let (_, failures) = self

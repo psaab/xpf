@@ -131,13 +131,25 @@ func TestDaemonEVPNLocalExportLifecycle19809(t *testing.T) {
 	if snap := d.evpnExporter.ExportedSnapshot(); len(snap[10100]) != 1 {
 		t.Fatalf("expected exported local MAC in daemon snapshot, got %+v", snap)
 	}
+	backend.mu.Lock()
+	progCount := len(backend.programmed)
+	backend.mu.Unlock()
+	if progCount != 1 {
+		t.Fatalf("expected 1 MAC programmed on backend, got %d", progCount)
+	}
 
-	// Remove EVPN config -> stops exporter and retires exported MAC.
+	// Remove EVPN config -> stops exporter and retires exported MAC from backend.
 	d.reconcileEVPNMirror(&config.Config{})
 	if d.evpnExporter.Running() {
 		t.Fatalf("evpnExporter must stop when EVPN config is removed")
 	}
 	if snap := d.evpnExporter.ExportedSnapshot(); len(snap) != 0 {
 		t.Fatalf("expected all exported local MACs retired on EVPN disable, got %+v", snap)
+	}
+	backend.mu.Lock()
+	progAfter := len(backend.programmed)
+	backend.mu.Unlock()
+	if progAfter != 0 {
+		t.Fatalf("expected backend programmed MACs retired on EVPN disable, got %d", progAfter)
 	}
 }

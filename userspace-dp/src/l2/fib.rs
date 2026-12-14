@@ -119,6 +119,9 @@ pub(crate) struct L2FibEntry {
 
 /// One open-addressed slot inside a shard.
 /// `key == 0` marks an empty slot (`bd_id` is 1-based, so valid keys are always non-zero).
+/// `evpn_imported` distinguishes EVPN control-plane Type-2 remote MACs (which may be
+/// preempted by a dynamic `LocalPort` learn on remote->local station mobility, #19809)
+/// from operator static MACs and BVI MACs (which remain strictly `StaticProtected`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct L2Slot {
     key: u64,
@@ -126,6 +129,7 @@ pub(crate) struct L2Slot {
     last_seen_ns: u64,
     static_epoch: u64,
     is_static: bool,
+    evpn_imported: bool,
 }
 
 impl Default for L2Slot {
@@ -136,6 +140,7 @@ impl Default for L2Slot {
             last_seen_ns: 0,
             static_epoch: 0,
             is_static: false,
+            evpn_imported: false,
         }
     }
 }
@@ -332,6 +337,28 @@ impl L2FibShard {
             let slot = &mut self.slots[slot_idx];
             if slot.key == key {
                 if slot.is_static {
+                    // Remote->local EVPN MAC mobility (#19809): a dynamic learn on a
+                    // local bridge port preempts an EVPN-imported RemoteVtep entry so
+                    // local traffic is switched locally and exported to FRR for Type-2
+                    // mobility origination. Operator static MACs and BVIs remain strictly
+                    // StaticProtected.
+                    if slot.evpn_imported && matches!(endpoint, L2Endpoint::LocalPort { .. }) {
+                        if let Some(lim) = limits
+                            && !lim.try_reserve_dynamic()
+                        {
+                            return L2LearnOutcome::TableFull;
+                        }
+                        if let Some(lim) = limits {
+                            lim.dec_static();
+                        }
+                        let prev = slot.endpoint;
+                        slot.endpoint = endpoint;
+                        slot.is_static = false;
+                        slot.evpn_imported = false;
+                        slot.static_epoch = 0;
+                        slot.last_seen_ns = now_ns;
+                        return L2LearnOutcome::Moved { previous: prev };
+                    }
                     return L2LearnOutcome::StaticProtected;
                 }
                 let prev = slot.endpoint;
@@ -357,6 +384,7 @@ impl L2FibShard {
                     last_seen_ns: now_ns,
                     static_epoch: 0,
                     is_static: false,
+                    evpn_imported: false,
                 };
                 self.count += 1;
                 return L2LearnOutcome::Learned;
@@ -372,6 +400,7 @@ impl L2FibShard {
         endpoint: L2Endpoint,
         now_ns: u64,
         epoch: u64,
+        evpn_imported: bool,
         limits: Option<&DomainLimitsEntry>,
     ) -> bool {
         let mut idx = fibonacci_slot(key, self.slot_seed);
@@ -387,6 +416,7 @@ impl L2FibShard {
                 }
                 slot.endpoint = endpoint;
                 slot.is_static = true;
+                slot.evpn_imported = evpn_imported;
                 slot.static_epoch = epoch;
                 slot.last_seen_ns = now_ns;
                 return true;
@@ -401,6 +431,7 @@ impl L2FibShard {
                     last_seen_ns: now_ns,
                     static_epoch: epoch,
                     is_static: true,
+                    evpn_imported,
                 };
                 self.count += 1;
                 if let Some(lim) = limits {
@@ -565,6 +596,8 @@ pub(crate) struct DeferredStaticUpsert {
     /// if the shard is still full after sweeping stale static entries, and
     /// counted as a failure if the shard is full of active static entries.
     pub(crate) high_priority: bool,
+    /// True for EVPN Type-2 imported remote MACs (preemptable by local dynamic learn, #19809).
+    pub(crate) evpn_imported: bool,
 }
 
 impl ShardedL2Fib {
@@ -671,9 +704,12 @@ impl ShardedL2Fib {
             let guard = shard.lock.read().unwrap_or_else(|e| e.into_inner());
             if let Some(slot) = guard.lookup_slot(key) {
                 if slot.is_static {
-                    return L2LearnOutcome::StaticProtected;
-                }
-                if slot.endpoint == endpoint
+                    // Fall through to write lock when a local port preempts an
+                    // EVPN-imported RemoteVtep entry (#19809).
+                    if !(slot.evpn_imported && matches!(endpoint, L2Endpoint::LocalPort { .. })) {
+                        return L2LearnOutcome::StaticProtected;
+                    }
+                } else if slot.endpoint == endpoint
                     && now_ns.saturating_sub(slot.last_seen_ns) < MAC_REFRESH_DEBOUNCE_NS
                 {
                     return L2LearnOutcome::Refreshed;
@@ -701,6 +737,33 @@ impl ShardedL2Fib {
         now_ns: u64,
         epoch: u64,
     ) -> bool {
+        self.insert_static_with_epoch_kind(bd_id, mac, endpoint, now_ns, epoch, false)
+    }
+
+    /// Install an EVPN Type-2 imported remote MAC entry with explicit generation epoch.
+    /// Marked `evpn_imported = true` so a local dynamic `LocalPort` learn can preempt
+    /// it on remote->local station mobility (#19809) while remaining protected from
+    /// aging and data-plane remote-VTEP overwrites.
+    pub(crate) fn insert_evpn_with_epoch(
+        &self,
+        bd_id: u16,
+        mac: [u8; 6],
+        endpoint: L2Endpoint,
+        now_ns: u64,
+        epoch: u64,
+    ) -> bool {
+        self.insert_static_with_epoch_kind(bd_id, mac, endpoint, now_ns, epoch, true)
+    }
+
+    fn insert_static_with_epoch_kind(
+        &self,
+        bd_id: u16,
+        mac: [u8; 6],
+        endpoint: L2Endpoint,
+        now_ns: u64,
+        epoch: u64,
+        evpn_imported: bool,
+    ) -> bool {
         if bd_id == 0 {
             return false;
         }
@@ -708,7 +771,7 @@ impl ShardedL2Fib {
         let key = pack_l2_key(bd_id, mac);
         let shard = &self.shards[shard_for_key(key, self.hash_seed)];
         let mut guard = shard.lock.write().unwrap_or_else(|e| e.into_inner());
-        guard.insert_static(key, endpoint, now_ns, epoch, Some(&entry))
+        guard.insert_static(key, endpoint, now_ns, epoch, evpn_imported, Some(&entry))
     }
 
     /// Install a permanent static (or BVI) MAC entry using the current epoch.
@@ -775,9 +838,23 @@ impl ShardedL2Fib {
                 let item = &deferred[idx];
                 let key = pack_l2_key(item.bd_id, item.mac);
                 let lim = limits_map.get(&item.bd_id).map(|e| e.as_ref());
-                let mut ok = guard.insert_static(key, item.endpoint, now_ns, active_epoch, lim);
+                let mut ok = guard.insert_static(
+                    key,
+                    item.endpoint,
+                    now_ns,
+                    active_epoch,
+                    item.evpn_imported,
+                    lim,
+                );
                 if !ok && item.high_priority && guard.evict_one_dynamic(&limits_map) {
-                    ok = guard.insert_static(key, item.endpoint, now_ns, active_epoch, lim);
+                    ok = guard.insert_static(
+                        key,
+                        item.endpoint,
+                        now_ns,
+                        active_epoch,
+                        item.evpn_imported,
+                        lim,
+                    );
                 }
                 if !ok && item.high_priority {
                     high_priority_failures += 1;
@@ -1013,13 +1090,15 @@ impl ShardedL2Fib {
                 });
             }
         }
-        out.sort_by(|a, b| a.bd_id.cmp(&b.bd_id).then_with(|| a.mac.cmp(&b.mac)));
-        let truncated = if max_entries > 0 && out.len() > max_entries {
-            out.truncate(max_entries);
-            true
-        } else {
-            false
-        };
-        (out, truncated)
+        // Skip sorting when caller requests an unbounded scan (`max_entries == 0`)
+        // and performs its own post-filter sort + cap (#19809).
+        if max_entries > 0 {
+            out.sort_by(|a, b| a.bd_id.cmp(&b.bd_id).then_with(|| a.mac.cmp(&b.mac)));
+            if out.len() > max_entries {
+                out.truncate(max_entries);
+                return (out, true);
+            }
+        }
+        (out, false)
     }
 }

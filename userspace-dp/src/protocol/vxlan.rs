@@ -43,11 +43,7 @@ pub(crate) struct BridgeVxlanSnapshot {
         skip_serializing_if = "u32_is_zero"
     )]
     pub underlay_routing_domain: u32,
-    #[serde(
-        rename = "underlay_rg",
-        default,
-        skip_serializing_if = "i32_is_zero"
-    )]
+    #[serde(rename = "underlay_rg", default, skip_serializing_if = "i32_is_zero")]
     pub underlay_rg: i32,
     #[serde(
         rename = "ingress_node_replication",

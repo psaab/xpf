@@ -19,6 +19,8 @@ pub(crate) mod state;
 #[cfg(test)]
 #[allow(unused_must_use)] // #17144: fixture setup discards; dedicated cells assert outcomes.
 mod tests;
+#[cfg(test)]
+mod tests_evpn_mpls_19809_19810;
 
 pub(crate) use handlers::{handle_stream, SocketMode};
 pub(crate) use state::{Args, PollMode, ServerState};

@@ -251,6 +251,10 @@ func (m *Manager) syncSnapshotLocked() error {
 	// postPublishHash recomputes once over the spent struct when needed.
 	publishSnap := retained
 	publishSnap.Neighbors = filterPublishableNeighbors(retained.Neighbors)
+	// Merge cached dynamic EVPN/MPLS state into publishSnap BEFORE computing
+	// publishHash so ContentDigest matches the exact wire snapshot (#15955/#19810).
+	m.mergeCachedEVPNIntoSnapshotLocked(&publishSnap)
+	m.mergeCachedMPLSIntoSnapshotLocked(&publishSnap)
 	if retained.fullBuild {
 		// #19349: re-mark each authorized-clear marker ONLY when the
 		// original Manager.Compile full build recorded build-origin
@@ -306,10 +310,6 @@ func (m *Manager) syncSnapshotLocked() error {
 	// branch, which ALWAYS mutated the classifier maps in place first. So a
 	// failed disarm here must also drive ctrl to 0 rather than leave the shim
 	// running maps a generation ahead of the applied snapshot.
-	// Merge any cached dynamic EVPN FDB into publishSnap so a restarted helper
-	// receives live Type-2/Type-3 state atomically inside apply_snapshot (#19576).
-	m.mergeCachedEVPNIntoSnapshotLocked(&publishSnap)
-	m.mergeCachedMPLSIntoSnapshotLocked(&publishSnap)
 	if err := m.ensureRequiredSnapshotProtocolLocked(&publishSnap); err != nil {
 		return m.disarmSnapshotProtocolFailClosedLocked(&publishSnap, err, true)
 	}

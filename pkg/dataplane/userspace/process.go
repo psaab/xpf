@@ -616,9 +616,11 @@ func (m *Manager) ensureProcessLocked(cfg config.UserspaceConfig) (retErr error)
 					m.evpnSyncPending = true
 					m.replayCachedEVPNLocked()
 				}
-				if len(m.lastMPLSDynamicRoutes) > 0 {
+				// Arm deferred MPLS replay on helper restart (#19810): do NOT replay
+				// before apply_snapshot populates self.forwarding.egress, or swap/php
+				// routes would resolve against empty egress and clear mplsSyncPending.
+				if m.mplsDynamicSynced {
 					m.mplsSyncPending = true
-					m.replayCachedMPLSLocked()
 				}
 				return nil
 			}
