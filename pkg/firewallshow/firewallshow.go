@@ -26,6 +26,7 @@ package firewallshow
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/psaab/xpf/pkg/config"
@@ -146,6 +147,39 @@ func WriteTerm(buf *strings.Builder, term *config.FirewallFilterTerm, leadingBla
 	if len(term.TCPFlags) > 0 {
 		fmt.Fprintf(buf, "    from tcp-flags %s\n", strings.Join(term.TCPFlags, ", "))
 	}
+	if len(term.PacketLengths) > 0 {
+		fmt.Fprintf(buf, "    from packet-length %s\n", strings.Join(term.PacketLengths, ", "))
+	}
+	if len(term.DynamicApplications) > 0 {
+		fmt.Fprintf(buf, "    from dynamic-application %s\n", strings.Join(term.DynamicApplications, ", "))
+	}
+	if len(term.ApplicationCategories) > 0 {
+		fmt.Fprintf(buf, "    from application-category %s\n", strings.Join(term.ApplicationCategories, ", "))
+	}
+	if len(term.SourceCountries) > 0 {
+		fmt.Fprintf(buf, "    from source-country %s\n", strings.Join(term.SourceCountries, ", "))
+	}
+	if len(term.DestCountries) > 0 {
+		fmt.Fprintf(buf, "    from destination-country %s\n", strings.Join(term.DestCountries, ", "))
+	}
+	if len(term.SourceCountriesExcept) > 0 {
+		fmt.Fprintf(buf, "    from source-country-except %s\n", strings.Join(term.SourceCountriesExcept, ", "))
+	}
+	if len(term.DestCountriesExcept) > 0 {
+		fmt.Fprintf(buf, "    from destination-country-except %s\n", strings.Join(term.DestCountriesExcept, ", "))
+	}
+	if len(term.SourceASNs) > 0 {
+		fmt.Fprintf(buf, "    from source-asn %s\n", joinUint32s(term.SourceASNs))
+	}
+	if len(term.DestASNs) > 0 {
+		fmt.Fprintf(buf, "    from destination-asn %s\n", joinUint32s(term.DestASNs))
+	}
+	if len(term.SourceASNsExcept) > 0 {
+		fmt.Fprintf(buf, "    from source-asn-except %s\n", joinUint32s(term.SourceASNsExcept))
+	}
+	if len(term.DestASNsExcept) > 0 {
+		fmt.Fprintf(buf, "    from destination-asn-except %s\n", joinUint32s(term.DestASNsExcept))
+	}
 	if term.IsFragment {
 		buf.WriteString("    from is-fragment\n")
 	}
@@ -238,4 +272,12 @@ func WriteAllFilters(buf *strings.Builder, cfg *config.Config) {
 	}
 	writeFamily("inet", cfg.Firewall.FiltersInet)
 	writeFamily("inet6", cfg.Firewall.FiltersInet6)
+}
+
+func joinUint32s(vals []uint32) string {
+	parts := make([]string, len(vals))
+	for i, v := range vals {
+		parts[i] = strconv.FormatUint(uint64(v), 10)
+	}
+	return strings.Join(parts, ", ")
 }
