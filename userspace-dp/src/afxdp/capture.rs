@@ -15,7 +15,7 @@
 //!   drainer heartbeat (client disconnect lease), so forgotten captures never
 //!   linger.
 
-use arc_swap::ArcSwapOption;
+use arc_swap::ArcSwap;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{
@@ -812,10 +812,20 @@ pub(in crate::afxdp) fn sync_observability_mask_bit(
 /// session so trailing session-scoped drains return an idempotent terminal
 /// response and stale preempted callers can never overwrite newer sessions
 /// backward (#19680).
+#[derive(Clone, Copy)]
 struct CompletedCaptureSummary {
     session_id: u64,
     captured_total: u64,
     dropped_total: u64,
+}
+
+/// Linearizable capture lifecycle state stored in a single `ArcSwap` so the
+/// `Active -> Completed` transition is atomic with zero `Empty` race window
+/// and stale preempted callers can never clobber a newer capture (#19680).
+enum CaptureState {
+    Empty,
+    Active(Arc<ActiveCapture>),
+    Completed(CompletedCaptureSummary),
 }
 
 /// Shared coordinator-owned packet capture hub.
@@ -824,8 +834,7 @@ pub(crate) struct CaptureHub {
     /// `0` when disarmed; active `session_id` (> 0) when armed.
     armed_session: AtomicU64,
     generation: AtomicU64,
-    active: ArcSwapOption<ActiveCapture>,
-    completed: ArcSwapOption<CompletedCaptureSummary>,
+    state: ArcSwap<CaptureState>,
 }
 
 impl std::fmt::Debug for CaptureHub {
@@ -842,8 +851,15 @@ impl CaptureHub {
         Self {
             armed_session: AtomicU64::new(0),
             generation: AtomicU64::new(0),
-            active: ArcSwapOption::empty(),
-            completed: ArcSwapOption::empty(),
+            state: ArcSwap::from_pointee(CaptureState::Empty),
+        }
+    }
+
+    #[inline]
+    fn load_active(&self) -> Option<Arc<ActiveCapture>> {
+        match self.state.load().as_ref() {
+            CaptureState::Active(active) => Some(Arc::clone(active)),
+            CaptureState::Empty | CaptureState::Completed(_) => None,
         }
     }
 
@@ -876,8 +892,10 @@ impl CaptureHub {
         won
     }
 
-    /// Release `self.active` capture rings once disarmed and all pending packets
-    /// have been drained so multi-MB rings are not pinned in RAM indefinitely.
+    /// Atomically transition `Active(expected)` -> `Completed(summary)` (or
+    /// `Empty` when `force_if_disarmed`) via a single `ArcSwap::rcu` once
+    /// disarmed and idle so multi-MB rings are freed with zero `Empty` gap and
+    /// stale preempted workers can never clobber a newer capture (#19680).
     fn release_active_if_idle(&self, expected: &Arc<ActiveCapture>, force_if_disarmed: bool) {
         if self.armed_session.load(Ordering::Acquire) != 0 {
             return;
@@ -885,26 +903,23 @@ impl CaptureHub {
         if !force_if_disarmed && expected.rings.iter().any(|r| r.pending() > 0) {
             return;
         }
-        let prev = self
-            .active
-            .compare_and_swap(expected, None::<Arc<ActiveCapture>>);
-        let won = prev.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, expected));
-        if !won {
-            return;
-        }
-        if force_if_disarmed {
-            self.completed.store(None);
+        let next = if force_if_disarmed {
+            Arc::new(CaptureState::Empty)
         } else {
             let mut dropped_total = expected.dropped_unmapped.load(Ordering::Relaxed);
             for ring in &expected.rings {
                 dropped_total = dropped_total.saturating_add(ring.dropped());
             }
-            self.completed.store(Some(Arc::new(CompletedCaptureSummary {
+            Arc::new(CaptureState::Completed(CompletedCaptureSummary {
                 session_id: expected.session_id,
                 captured_total: expected.captured_total.load(Ordering::Acquire),
                 dropped_total,
-            })));
-        }
+            }))
+        };
+        self.state.rcu(|cur| match cur.as_ref() {
+            CaptureState::Active(a) if Arc::ptr_eq(a, expected) => Arc::clone(&next),
+            _ => Arc::clone(cur),
+        });
     }
 
     /// Arm a new capture session, pre-allocating one bounded SPSC ring per worker.
@@ -974,8 +989,7 @@ impl CaptureHub {
             drain_cursor: AtomicUsize::new(0),
             rings,
         });
-        self.completed.store(None);
-        self.active.store(Some(active));
+        self.state.store(Arc::new(CaptureState::Active(active)));
         self.armed_session.store(session_id, Ordering::SeqCst);
         sync_observability_mask_bit(
             &self.armed_session,
@@ -1010,7 +1024,7 @@ impl CaptureHub {
             if cur == expected {
                 self.disarm_if_session(expected, shared_mask);
             }
-            if let Some(active) = self.active.load_full()
+            if let Some(active) = self.load_active()
                 && active.session_id == expected
             {
                 self.release_active_if_idle(&active, true);
@@ -1020,7 +1034,7 @@ impl CaptureHub {
         if cur != 0 {
             self.disarm_if_session(cur, shared_mask);
         }
-        if let Some(active) = self.active.load_full() {
+        if let Some(active) = self.load_active() {
             self.release_active_if_idle(&active, true);
         }
         true
@@ -1042,7 +1056,7 @@ impl CaptureHub {
         if sid == 0 {
             return false;
         }
-        let Some(active) = self.active.load_full() else {
+        let Some(active) = self.load_active() else {
             self.disarm_if_session(sid, shared_mask);
             return false;
         };
@@ -1083,8 +1097,8 @@ impl CaptureHub {
         if sid == 0 {
             return false;
         }
-        let guard = self.active.load();
-        let Some(active) = guard.as_ref() else {
+        let guard = self.state.load();
+        let CaptureState::Active(active) = guard.as_ref() else {
             self.disarm_if_session(sid, shared_mask);
             return false;
         };
@@ -1181,28 +1195,39 @@ impl CaptureHub {
         now_ns: u64,
         shared_mask: Option<&AtomicU8>,
     ) -> Result<CaptureDrainResult, String> {
-        let Some(active) = self.active.load_full() else {
-            if let Some(exp) = expected_session_id
-                && exp != 0
-            {
-                if let Some(done) = self.completed.load_full()
-                    && done.session_id == exp
+        let active = match self.state.load().as_ref() {
+            CaptureState::Active(active) => Arc::clone(active),
+            CaptureState::Completed(done) => {
+                if let Some(exp) = expected_session_id
+                    && exp != 0
                 {
-                    return Ok(CaptureDrainResult {
-                        session_id: exp,
-                        armed: false,
-                        captured_total: done.captured_total,
-                        dropped_total: done.dropped_total,
-                        pending_packets: 0,
-                        remaining_ms: 0,
-                        packets: Vec::new(),
-                    });
+                    if done.session_id == exp {
+                        return Ok(CaptureDrainResult {
+                            session_id: exp,
+                            armed: false,
+                            captured_total: done.captured_total,
+                            dropped_total: done.dropped_total,
+                            pending_packets: 0,
+                            remaining_ms: 0,
+                            packets: Vec::new(),
+                        });
+                    }
+                    return Err(format!(
+                        "capture session {exp} is not active or has already been released"
+                    ));
                 }
-                return Err(format!(
-                    "capture session {exp} is not active or has already been released"
-                ));
+                return Ok(CaptureDrainResult::default());
             }
-            return Ok(CaptureDrainResult::default());
+            CaptureState::Empty => {
+                if let Some(exp) = expected_session_id
+                    && exp != 0
+                {
+                    return Err(format!(
+                        "capture session {exp} is not active or has already been released"
+                    ));
+                }
+                return Ok(CaptureDrainResult::default());
+            }
         };
         if let Some(exp) = expected_session_id
             && exp != 0
@@ -1287,7 +1312,7 @@ impl CaptureHub {
         now_ns: u64,
         shared_mask: Option<&AtomicU8>,
     ) -> CaptureStatusSnapshot {
-        let Some(active) = self.active.load_full() else {
+        let Some(active) = self.load_active() else {
             return CaptureStatusSnapshot::default();
         };
         let armed = self.check_expiry_with_mask(now_ns, shared_mask);

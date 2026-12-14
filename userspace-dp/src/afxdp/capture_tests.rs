@@ -697,6 +697,79 @@ fn capture_timeout_final_nonempty_drain_is_idempotent_and_preserves_backlog_1968
 }
 
 #[test]
+fn capture_state_transition_is_linearizable_and_ignores_stale_release_19680() {
+    use std::sync::{Arc, Barrier};
+
+    let hub = Arc::new(CaptureHub::new());
+    let pkt = build_eth_ipv4_udp(None, [10, 1, 1, 1], [10, 2, 2, 2], 1234, 5678, b"lin");
+
+    // 1. Stale preempted worker holding Arc<ActiveCapture> from capture 1 must NOT
+    //    clobber capture 2's active state or capture 2's completed tombstone.
+    let mut cfg = CaptureSessionConfig::default();
+    cfg.max_packets = 10;
+    cfg.timeout_secs = 1;
+    let sid1 = hub.arm(cfg.clone(), 1, 1_000_000_000).expect("arm 1");
+    let stale_s1 = hub.load_active().expect("active 1");
+    assert!(hub.capture_packet(0, 7, 0, CAP_DIR_RX, LINKTYPE_ETHERNET, &pkt, 1_100_000_000));
+    let d1 = hub
+        .drain_with_mask(Some(sid1), 16, 2_500_000_000, None)
+        .expect("drain 1");
+    assert!(!d1.armed);
+    assert_eq!(d1.packets.len(), 1);
+
+    // Arm capture 2, then simulate stale worker finishing release on capture 1.
+    let sid2 = hub.arm(cfg.clone(), 1, 3_000_000_000).expect("arm 2");
+    assert!(hub.capture_packet(0, 7, 0, CAP_DIR_RX, LINKTYPE_ETHERNET, &pkt, 3_100_000_000));
+    assert!(hub.capture_packet(0, 7, 0, CAP_DIR_RX, LINKTYPE_ETHERNET, &pkt, 3_200_000_000));
+    hub.release_active_if_idle(&stale_s1, false);
+    hub.release_active_if_idle(&stale_s1, true);
+
+    // Capture 2 must still be intact and drain both packets cleanly.
+    let d2 = hub
+        .drain_with_mask(Some(sid2), 16, 4_500_000_000, None)
+        .expect("drain 2");
+    assert!(!d2.armed);
+    assert_eq!(d2.packets.len(), 2);
+    assert_eq!(d2.captured_total, 2);
+
+    // Even AFTER capture 2 is completed (disarmed), stale release of capture 1
+    // must NOT clobber capture 2's completed tombstone.
+    hub.release_active_if_idle(&stale_s1, false);
+    hub.release_active_if_idle(&stale_s1, true);
+    let d2_term = hub
+        .drain_with_mask(Some(sid2), 16, 4_600_000_000, None)
+        .expect("capture 2 tombstone must survive stale release of capture 1");
+    assert!(!d2_term.armed);
+    assert!(d2_term.packets.is_empty());
+    assert_eq!(d2_term.captured_total, 2);
+    assert!(
+        hub.drain_with_mask(Some(sid1), 16, 4_600_000_000, None)
+            .is_err(),
+        "stale capture 1 must NOT overwrite capture 2 tombstone"
+    );
+
+    // 2. Concurrent expiry release + scoped drain must NEVER observe an Empty gap.
+    for iter in 0..64u64 {
+        let base_ns = (10 + iter * 5) * 1_000_000_000;
+        let sid = hub.arm(cfg.clone(), 1, base_ns).expect("arm race");
+        let barrier = Arc::new(Barrier::new(2));
+        let hub_w = Arc::clone(&hub);
+        let b_w = Arc::clone(&barrier);
+        let exp_ns = base_ns + 2_000_000_000;
+        let worker = std::thread::spawn(move || {
+            b_w.wait();
+            hub_w.check_expiry_with_mask(exp_ns, None);
+        });
+        barrier.wait();
+        let res = hub.drain_with_mask(Some(sid), 16, exp_ns, None);
+        worker.join().expect("worker join");
+        let drained = res.expect("Active -> Completed must never expose an Empty gap");
+        assert!(!drained.armed);
+        assert_eq!(drained.session_id, sid);
+    }
+}
+
+#[test]
 fn outbound_tunnel_inner_capture_gre_and_wireguard_19679() {
     use crate::afxdp::forwarding_build::build_forwarding_state;
     use crate::afxdp::stage_profile::ObservabilityHub;
