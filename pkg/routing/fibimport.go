@@ -355,6 +355,7 @@ var learnedRouteProtocols = map[int]bool{
 	unix.RTPROT_OSPF:   true, // 188
 	unix.RTPROT_RIP:    true, // 189
 	rtprotZStatic:      true, // 196 — FRR staticd
+	RTProtoEphemeral:   true, // 0x59 — TTL-leased ephemeral RIB (#19593)
 }
 
 // ImportLearnedRoutes reads the given kernel routing tables and returns the
@@ -457,7 +458,7 @@ func importableRouteScoped(r netlink.Route, family, tableID int, linkName func(i
 	if r.Type != unix.RTN_UNICAST && !blackhole && !reject {
 		return LearnedRoute{}, false
 	}
-	if (blackhole || reject) && r.Priority == haInactiveBlackholePriority {
+	if (blackhole || reject) && r.Priority == haInactiveBlackholePriority && int(r.Protocol) != RTProtoEphemeral {
 		return LearnedRoute{}, false
 	}
 	if !learnedRouteProtocols[int(r.Protocol)] {

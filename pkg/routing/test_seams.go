@@ -118,3 +118,14 @@ func NewManagerWithLinkTermAndRuleOpsForTest(ops linkOps, term vrfMissTerminator
 	m.pbr = &pbrManager{ops: rules}
 	return m
 }
+
+// NewManagerWithEphemeralRIBForTest builds a *Manager backed by the supplied
+// EphemeralRIB and optional closeHandle callback so cross-package tests in
+// pkg/daemon and pkg/api can exercise ephemeral RIB wiring and Manager.Close
+// ordering without a real netlink handle (#19593, #19596, #19597).
+func NewManagerWithEphemeralRIBForTest(rib *EphemeralRIB, closeHandle func()) *Manager {
+	return &Manager{
+		ephemeral:     rib,
+		closeHandleFn: closeHandle,
+	}
+}

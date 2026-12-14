@@ -348,6 +348,17 @@ func EphemeralRoutePriority(preference int, metric uint32) int {
 	return preference*1000 + m
 }
 
+// EphemeralPreferenceFromPriority decodes the Junos-style route preference
+// (1..255) encoded by EphemeralRoutePriority into a Linux kernel route priority
+// (preference*1000 + metric). Returns (0, false) when priority lies outside the
+// [1000, 255999] ephemeral priority band.
+func EphemeralPreferenceFromPriority(priority int) (int, bool) {
+	if priority < 1000 || priority > 255999 {
+		return 0, false
+	}
+	return priority / 1000, true
+}
+
 // SetFIBApplier replaces the FIB applier callback.
 func (r *EphemeralRIB) SetFIBApplier(applier EphemeralFIBApplier) {
 	r.applyMu.Lock()

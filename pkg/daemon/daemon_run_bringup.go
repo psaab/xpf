@@ -80,9 +80,7 @@ func (d *Daemon) initManagers(failClosed bool) error {
 			slog.Warn("failed to create routing manager", "err", err)
 		} else {
 			d.routing = rm
-			rm.SetTunnelLivenessChangeCallback(func(string, bool) {
-				d.markRouteListenerImmediately()
-			})
+			d.attachRoutingManagerCallbacks(rm)
 			// #10765: probe-pin tables and priorities are shared with host
 			// policy routing until xpf owns the host. Sweep only while the
 			// host-routing ownership gate is active.
@@ -368,6 +366,26 @@ func (d *Daemon) clearStaleProbePinsAtStartup() error {
 		return nil
 	}
 	return d.routing.ClearProbePins()
+}
+
+// attachRoutingManagerCallbacks connects routing-manager change signals
+// (tunnel keepalive transitions and ephemeral RIB FIB mutations) to the
+// route-listener coalescer so helper FIB snapshots converge immediately (#19593).
+func (d *Daemon) attachRoutingManagerCallbacks(rm *routing.Manager) {
+	if rm == nil {
+		return
+	}
+	rm.SetTunnelLivenessChangeCallback(func(string, bool) {
+		d.markRouteListenerImmediately()
+	})
+	if eph := rm.EphemeralRIB(); eph != nil {
+		eph.SetOnChange(func(source string, ops []routing.EphemeralFIBOp) {
+			if source == "shutdown" || len(ops) == 0 {
+				return
+			}
+			d.markRouteListenerImmediately()
+		})
+	}
 }
 
 // configlessHANodeStartupDiagnostic explains how to recover a node that has

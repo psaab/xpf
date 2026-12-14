@@ -1874,9 +1874,18 @@ func addLearnedRouteSnapshots(cfg *config.Config, existing []RouteSnapshot, addS
 			haveMetricKey = true
 		}
 		learnedPreference := routing.LearnedRouteImportPreference
+		ephemeralPref, isEphemeralPref := 0, false
+		if lr.Protocol == "ephemeral" {
+			if pref, ok := routing.EphemeralPreferenceFromPriority(lr.Metric); ok {
+				learnedPreference = pref
+				ephemeralPref, isEphemeralPref = pref, true
+			}
+		}
 		if best, ok := configuredPreference[key]; ok {
 			comparisonPreference := routing.LearnedRouteImportPreference
-			if protocolDistance, ok := learnedRouteProtocolDistance(lr.Protocol); ok {
+			if isEphemeralPref {
+				comparisonPreference = ephemeralPref
+			} else if protocolDistance, ok := learnedRouteProtocolDistance(lr.Protocol); ok {
 				comparisonPreference = protocolDistance
 				// Preserve the legacy 200 tier for fallbacks already worse
 				// than 200; only nearer configured routes need a stamped
