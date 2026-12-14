@@ -85,9 +85,8 @@ impl ForwardingGroupEngine {
         table: Option<Arc<EligTable>>,
         state: EligState,
     ) {
-        self.elig.rcu(move |cur| {
-            cur.with_updated(tab, EligView::new(table.clone(), state))
-        });
+        self.elig
+            .rcu(move |cur| cur.with_updated(tab, EligView::new(table.clone(), state)));
     }
 
     /// Hot-path packet/flow evaluation. Returns `None` at near-zero cost when
@@ -107,6 +106,25 @@ impl ForwardingGroupEngine {
         let prog = prog_guard.as_ref().as_ref()?;
         let elig_guard = self.elig.load();
         Some(prog.evaluate_packet(pkt, pkt_bytes, standing, app_final, elig_guard.as_ref()))
+    }
+
+    /// Accounts one successfully forwarded packet/frame against the selected
+    /// member's worker-sharded counters (#19648). Fast-pathed to a single
+    /// branch when `member_id < MEMBER_BASE_ID`.
+    #[inline]
+    pub(crate) fn record_member_forwarded(
+        &self,
+        worker_idx: usize,
+        member_id: u16,
+        pkt_bytes: u64,
+    ) {
+        if member_id < policy::MEMBER_BASE_ID || !self.configured.load(Ordering::Acquire) {
+            return;
+        }
+        let prog_guard = self.program.load();
+        if let Some(prog) = prog_guard.as_ref().as_ref() {
+            prog.record_member_forwarded(worker_idx, member_id, pkt_bytes);
+        }
     }
 
     /// Snapshot current dataplane counters for control-socket reporting.

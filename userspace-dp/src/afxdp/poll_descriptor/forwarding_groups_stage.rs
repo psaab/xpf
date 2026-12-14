@@ -8,6 +8,26 @@ pub(super) enum ForwardingGroupMissOutcome {
     Drop,
 }
 
+/// Accounts one successfully forwarded packet/frame against the selected
+/// forwarding-group member's worker-sharded counters (#19648).
+///
+/// Called ONLY after all ingress, policy, neighbor, output-filter, and CoS
+/// policer checks have admitted the frame to TX, on session miss, session hit,
+/// and flow-cache hit paths.
+#[inline]
+pub(super) fn account_forwarding_group_tx(
+    forwarding: &ForwardingState,
+    worker_idx: usize,
+    decision: FwdDecision,
+    pkt_bytes: u64,
+) {
+    if let Some(member_id) = decision.member_id() {
+        forwarding
+            .forwarding_groups
+            .record_member_forwarded(worker_idx, member_id, pkt_bytes);
+    }
+}
+
 /// Resolves egress for a selected forwarding-group member (#19646).
 ///
 /// - When `egress_ifindex > 0`, resolution is strictly constrained to that
@@ -85,10 +105,10 @@ pub(super) fn resolve_member_egress(
 }
 
 /// Evaluates intent-based forwarding groups on a transit session-miss FIB
-/// resolution using the resolved `logical_ingress_ifindex` (so tagged VLAN
-/// units and BVI interfaces match their own attached policies independently
-/// of the raw parent AF_XDP bind, #19647) and enforcing explicit member egress
-/// resolution (#19646).
+/// resolution using the resolved `logical_ingress_ifindex` (#19647) and
+/// enforcing explicit member egress resolution (#19646). Returns both the
+/// miss disposition and the pinned `FwdDecision` for session/TX accounting
+/// (#19648).
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_forwarding_groups_on_miss(
@@ -102,9 +122,9 @@ pub(super) fn apply_forwarding_groups_on_miss(
     protocol: u8,
     pkt_bytes: u64,
     resolution: &mut ForwardingResolution,
-) -> ForwardingGroupMissOutcome {
+) -> (ForwardingGroupMissOutcome, FwdDecision) {
     if !forwarding.forwarding_groups.is_configured() {
-        return ForwardingGroupMissOutcome::Continue;
+        return (ForwardingGroupMissOutcome::Continue, FwdDecision::UNDECIDED);
     }
     let fg_pkt = PacketTuple {
         ingress_ifindex: logical_ingress_ifindex,
@@ -121,10 +141,10 @@ pub(super) fn apply_forwarding_groups_on_miss(
         FwdDecision::UNDECIDED,
         true,
     ) else {
-        return ForwardingGroupMissOutcome::Continue;
+        return (ForwardingGroupMissOutcome::Continue, FwdDecision::UNDECIDED);
     };
     match out.verdict {
-        ForwardingVerdict::Drop => ForwardingGroupMissOutcome::Drop,
+        ForwardingVerdict::Drop => (ForwardingGroupMissOutcome::Drop, out.decision),
         ForwardingVerdict::Member {
             egress_ifindex,
             next_hop,
@@ -139,8 +159,8 @@ pub(super) fn apply_forwarding_groups_on_miss(
                 next_hop,
                 effective_resolution_target,
             );
-            ForwardingGroupMissOutcome::Continue
+            (ForwardingGroupMissOutcome::Continue, out.decision)
         }
-        ForwardingVerdict::Fib => ForwardingGroupMissOutcome::Continue,
+        ForwardingVerdict::Fib => (ForwardingGroupMissOutcome::Continue, out.decision),
     }
 }

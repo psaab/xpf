@@ -12,14 +12,14 @@
 //! - Flow-pinned decisions fit in a single 2-byte `FwdDecision` (`u16`), with
 //!   bit 15 carrying the late-DPI `APP_BOUND` flag.
 
+use super::elig::EligTableStore;
 #[cfg(test)]
 use super::elig::{EligReason, EligState};
-use super::elig::EligTableStore;
 use ipnet::IpNet;
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) const DECISION_UNDECIDED: u16 = 0;
 pub(crate) const DECISION_USE_FIB: u16 = 1;
@@ -54,19 +54,50 @@ impl PaddedAtomicU64 {
     }
 }
 
-/// Cache-line-isolated member packet/byte counters preserved across reloads.
+const MEMBER_COUNTER_SHARDS: usize = 16;
+
+/// One cache-line-isolated worker shard for member forwarded traffic counters (#19648).
 #[repr(align(64))]
 #[derive(Debug, Default)]
+struct MemberCounterShard {
+    pkts: AtomicU64,
+    bytes: AtomicU64,
+}
+
+/// Worker-sharded, cache-line-isolated member packet/byte counters preserved
+/// across program reloads (#19648). Each worker updates only its own 64-byte
+/// aligned shard directly inside the `Arc<MemberCounters>` allocation (zero
+/// extra pointer indirection, zero cross-worker cache-line contention).
+#[repr(align(64))]
+#[derive(Debug)]
 pub(crate) struct MemberCounters {
-    pub(crate) pkts: AtomicU64,
-    pub(crate) bytes: AtomicU64,
+    shards: [MemberCounterShard; MEMBER_COUNTER_SHARDS],
+}
+
+impl Default for MemberCounters {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| MemberCounterShard::default()),
+        }
+    }
 }
 
 impl MemberCounters {
     #[inline]
-    fn add(&self, bytes: u64) {
-        self.pkts.fetch_add(1, Ordering::Relaxed);
-        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+    fn add_shard(&self, worker_idx: usize, bytes: u64) {
+        let shard = &self.shards[worker_idx & (MEMBER_COUNTER_SHARDS - 1)];
+        shard.pkts.fetch_add(1, Ordering::Relaxed);
+        shard.bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> (u64, u64) {
+        let mut pkts = 0u64;
+        let mut bytes = 0u64;
+        for shard in self.shards.iter() {
+            pkts = pkts.saturating_add(shard.pkts.load(Ordering::Relaxed));
+            bytes = bytes.saturating_add(shard.bytes.load(Ordering::Relaxed));
+        }
+        (pkts, bytes)
     }
 }
 
@@ -118,7 +149,7 @@ pub(crate) struct MemberStatsSnapshot {
 /// Low 15 bits = decision/member ID; bit 15 = `APP_BOUND` flag.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct FwdDecision(u16);
+pub(crate) struct FwdDecision(pub(crate) u16);
 
 impl FwdDecision {
     pub(crate) const UNDECIDED: Self = Self(DECISION_UNDECIDED);
@@ -161,11 +192,7 @@ impl FwdDecision {
     #[inline]
     pub(crate) const fn member_id(self) -> Option<u16> {
         let d = self.decision();
-        if d >= MEMBER_BASE_ID {
-            Some(d)
-        } else {
-            None
-        }
+        if d >= MEMBER_BASE_ID { Some(d) } else { None }
     }
 }
 
@@ -274,12 +301,22 @@ impl PacketTuple {
     pub(crate) fn flow_hash(&self) -> u32 {
         let has_l4 = self.has_l4();
         match (self.src_ip, self.dst_ip) {
-            (IpAddr::V4(s), IpAddr::V4(d)) => {
-                flow_hash4(u32::from(s), u32::from(d), self.proto, has_l4, self.src_port, self.dst_port)
-            }
-            (IpAddr::V6(s), IpAddr::V6(d)) => {
-                flow_hash6(s.octets(), d.octets(), self.proto, has_l4, self.src_port, self.dst_port)
-            }
+            (IpAddr::V4(s), IpAddr::V4(d)) => flow_hash4(
+                u32::from(s),
+                u32::from(d),
+                self.proto,
+                has_l4,
+                self.src_port,
+                self.dst_port,
+            ),
+            (IpAddr::V6(s), IpAddr::V6(d)) => flow_hash6(
+                s.octets(),
+                d.octets(),
+                self.proto,
+                has_l4,
+                self.src_port,
+                self.dst_port,
+            ),
             _ => 0,
         }
     }
@@ -872,7 +909,11 @@ impl CompiledForwardingProgram {
     }
 
     #[inline]
-    fn match_term<'a>(&self, pol: &'a CompiledPolicy, pkt: &PacketTuple) -> Option<&'a CompiledTerm> {
+    fn match_term<'a>(
+        &self,
+        pol: &'a CompiledPolicy,
+        pkt: &PacketTuple,
+    ) -> Option<&'a CompiledTerm> {
         pol.terms.iter().find(|term| term.matches(pkt))
     }
 
@@ -917,12 +958,7 @@ impl CompiledForwardingProgram {
     }
 
     #[inline]
-    fn walk_policy(
-        &self,
-        pol: &CompiledPolicy,
-        pkt: &PacketTuple,
-        elig: &EligTableStore,
-    ) -> u16 {
+    fn walk_policy(&self, pol: &CompiledPolicy, pkt: &PacketTuple, elig: &EligTableStore) -> u16 {
         let Some(term) = self.match_term(pol, pkt) else {
             return DECISION_USE_FIB;
         };
@@ -930,29 +966,33 @@ impl CompiledForwardingProgram {
     }
 
     #[inline]
-    fn verdict_for(&self, dec: FwdDecision, pkt_bytes: u64) -> ForwardingVerdict {
+    fn verdict_for(&self, dec: FwdDecision) -> ForwardingVerdict {
         match dec.decision() {
             DECISION_USE_DROP => ForwardingVerdict::Drop,
             DECISION_UNDECIDED | DECISION_USE_FIB | DECISION_FALLBACK_FIB => ForwardingVerdict::Fib,
             id => match self.member(id) {
-                Some(m) if m.live => {
-                    // AF_XDP session-miss steering resolves egress via member
-                    // next-hop IP; interface-only members (`next_hop: None`)
-                    // fall back to the FIB without incrementing steered member
-                    // packet/byte counters to avoid false/double counting.
-                    if m.next_hop.is_some() {
-                        if let Some(Some(ctr)) = self.member_counters.get(id as usize) {
-                            ctr.add(pkt_bytes);
-                        }
-                    }
-                    ForwardingVerdict::Member {
-                        member_id: m.id,
-                        egress_ifindex: m.egress_ifindex,
-                        next_hop: m.next_hop,
-                    }
-                }
+                Some(m) if m.live => ForwardingVerdict::Member {
+                    member_id: m.id,
+                    egress_ifindex: m.egress_ifindex,
+                    next_hop: m.next_hop,
+                },
                 _ => ForwardingVerdict::Fib,
             },
+        }
+    }
+
+    /// Account one successfully forwarded packet/frame against the selected
+    /// member's worker-local counter shard (#19648). Never called at policy
+    /// selection time so unresolved gateways or dropped frames add zero volume.
+    #[inline]
+    pub(crate) fn record_member_forwarded(
+        &self,
+        worker_idx: usize,
+        member_id: u16,
+        pkt_bytes: u64,
+    ) {
+        if let Some(Some(ctr)) = self.member_counters.get(member_id as usize) {
+            ctr.add_shard(worker_idx, pkt_bytes);
         }
     }
 
@@ -961,7 +1001,7 @@ impl CompiledForwardingProgram {
     pub(crate) fn evaluate_packet(
         &self,
         pkt: &PacketTuple,
-        pkt_bytes: u64,
+        _pkt_bytes: u64,
         standing: FwdDecision,
         app_final: bool,
         elig: &EligTableStore,
@@ -996,7 +1036,7 @@ impl CompiledForwardingProgram {
                             self.counters.app_resteered.add(1);
                         }
                         return EvalOutcome {
-                            verdict: self.verdict_for(next, pkt_bytes),
+                            verdict: self.verdict_for(next),
                             decision: next,
                             updated_pin: true,
                         };
@@ -1005,7 +1045,7 @@ impl CompiledForwardingProgram {
                 // No app-matching term applied: keep standing decision and mark APP_BOUND.
                 let next = FwdDecision::pack(standing.decision(), true);
                 return EvalOutcome {
-                    verdict: self.verdict_for(next, pkt_bytes),
+                    verdict: self.verdict_for(next),
                     decision: next,
                     updated_pin: true,
                 };
@@ -1016,7 +1056,7 @@ impl CompiledForwardingProgram {
             let raw = self.walk_policy(pol, pkt, elig);
             let next = FwdDecision::pack(raw, true);
             return EvalOutcome {
-                verdict: self.verdict_for(next, pkt_bytes),
+                verdict: self.verdict_for(next),
                 decision: next,
                 updated_pin: true,
             };
@@ -1025,7 +1065,7 @@ impl CompiledForwardingProgram {
         // 2. Established pinned flow whose member is still usable (including draining).
         if !standing.is_undecided() && self.member_usable(standing, pkt.dst_ip, elig) {
             return EvalOutcome {
-                verdict: self.verdict_for(standing, pkt_bytes),
+                verdict: self.verdict_for(standing),
                 decision: standing,
                 updated_pin: false,
             };
@@ -1039,7 +1079,7 @@ impl CompiledForwardingProgram {
         let raw = self.walk_policy(pol, pkt, elig);
         let next = FwdDecision::pack(raw, !pol.has_apps || app_final);
         EvalOutcome {
-            verdict: self.verdict_for(next, pkt_bytes),
+            verdict: self.verdict_for(next),
             decision: next,
             updated_pin: true,
         }
@@ -1066,10 +1106,11 @@ impl CompiledForwardingProgram {
         }
         for (id, ctr_opt) in self.member_counters.iter().enumerate() {
             if let Some(ctr) = ctr_opt {
+                let (pkts, bytes) = ctr.snapshot();
                 out.members.push(MemberStatsSnapshot {
                     id: id as u16,
-                    pkts: ctr.pkts.load(Ordering::Relaxed),
-                    bytes: ctr.bytes.load(Ordering::Relaxed),
+                    pkts,
+                    bytes,
                 });
             }
         }
@@ -1195,10 +1236,7 @@ impl CompiledForwardingProgram {
     #[cfg(test)]
     pub(crate) fn member_stats(&self, member_id: u16) -> Option<(u64, u64)> {
         let ctr = self.member_counters.get(member_id as usize)?.as_ref()?;
-        Some((
-            ctr.pkts.load(Ordering::Relaxed),
-            ctr.bytes.load(Ordering::Relaxed),
-        ))
+        Some(ctr.snapshot())
     }
 
     #[cfg(test)]

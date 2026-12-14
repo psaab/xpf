@@ -3373,6 +3373,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 // reply is dropped / an ICMP error cannot be translated). `None`
                 // for every non-NAT64 flow, so the common path stays untouched.
                 let mut session_nat64_reverse: Option<Nat64ReverseInfo> = None;
+                let mut session_fwd_group_decision =
+                    crate::forwarding_groups::FwdDecision::UNDECIDED;
                 let mut flow_cache_owner_rg_id = 0i32;
                 let mut demotion_window_non_forwarding_drop = false;
                 // #3073: the admitting policy rule's 1-based hit-counter handle
@@ -4350,6 +4352,11 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         // below translates a v4->v6 reply back to IPv6. Set for
                         // the reverse companion of a NAT64 flow; `None` otherwise.
                         session_nat64_reverse = resolved.metadata.nat64_reverse;
+                        if !resolved.metadata.is_reverse {
+                            session_fwd_group_decision = crate::forwarding_groups::FwdDecision(
+                                sessions.fwd_group_decision_for(&flow.forward_key),
+                            );
+                        }
                         flow_cache_owner_rg_id = resolved.metadata.owner_rg_id;
                         // #3073: carry the admitting rule's hit-counter handle
                         // to the flow-cache entry populated below.
@@ -6514,21 +6521,26 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         // zero cost and zero allocations when unconfigured.
                         if resolved_in_table
                             && resolution.disposition != ForwardingDisposition::LocalDelivery
-                            && forwarding_groups_stage::apply_forwarding_groups_on_miss(
-                                worker_ctx.forwarding,
-                                worker_ctx.ha_state,
-                                worker_ctx.dynamic_neighbors,
-                                now_secs,
-                                logical_ingress_ifindex,
-                                &flow.forward_key,
-                                effective_resolution_target,
-                                meta.protocol,
-                                packet_frame.len() as u64,
-                                &mut resolution,
-                            ) == forwarding_groups_stage::ForwardingGroupMissOutcome::Drop
                         {
-                            binding.scratch.scratch_recycle.push(desc.addr);
-                            continue;
+                            let (fg_outcome, fg_dec) =
+                                forwarding_groups_stage::apply_forwarding_groups_on_miss(
+                                    worker_ctx.forwarding,
+                                    worker_ctx.ha_state,
+                                    worker_ctx.dynamic_neighbors,
+                                    now_secs,
+                                    logical_ingress_ifindex,
+                                    &flow.forward_key,
+                                    effective_resolution_target,
+                                    meta.protocol,
+                                    packet_frame.len() as u64,
+                                    &mut resolution,
+                                );
+                            session_fwd_group_decision = fg_dec;
+                            if fg_outcome == forwarding_groups_stage::ForwardingGroupMissOutcome::Drop
+                            {
+                                binding.scratch.scratch_recycle.push(desc.addr);
+                                continue;
+                            }
                         }
                         // #10685: NAT64 targeting a firewall-owned IPv4 is not
                         // a valid helper LocalDelivery. This disposition hands
@@ -9018,6 +9030,12 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             sessions.stamp_leak_incarnation(
                                                 &flow.forward_key,
                                                 incarnation,
+                                            );
+                                        }
+                                        if !session_fwd_group_decision.is_undecided() {
+                                            sessions.set_fwd_group_decision(
+                                                &flow.forward_key,
+                                                session_fwd_group_decision.0,
                                             );
                                         }
                                     }
@@ -12602,6 +12620,20 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 );
                             }
                         }
+                        // #19648: account forwarded member traffic only after
+                        // resolution, policy, output-filter, and CoS policer
+                        // admission succeeded on miss or session hit.
+                        let fg_fwd_bytes = if meta.pkt_len > 0 {
+                            meta.pkt_len as u64
+                        } else {
+                            packet_frame.len() as u64
+                        };
+                        forwarding_groups_stage::account_forwarding_group_tx(
+                            worker_ctx.forwarding,
+                            worker_id as usize,
+                            session_fwd_group_decision,
+                            fg_fwd_bytes,
+                        );
                         // #19476: gate transit rst-invalidate-session teardown on
                         // session-hit revocation authority (`session_hit_may_revoke`),
                         // matching the #15947 LocalDelivery/lladdrless tail. A

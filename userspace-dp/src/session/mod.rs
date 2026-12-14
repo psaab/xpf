@@ -3338,6 +3338,10 @@ pub(crate) struct SessionTable {
     /// #19583: sparse worker-local late-binding CoS overrides keyed by
     /// `session_id` (empty unless a dynamic-application policy overrides CoS).
     dpi_cos_overrides: FxHashMap<u64, (Option<u8>, Option<u8>)>,
+    /// #19648/#19645: sparse worker-local pinned forwarding-group `FwdDecision`
+    /// (`u16`) keyed by `session_id` (empty when forwarding groups are unused;
+    /// keeps `SessionEntry` pinned at 648 B and `SessionDecision` at 120 B).
+    fwd_group_decisions: FxHashMap<u64, u16>,
 }
 
 /// #17083: the caller-specific half of an in-place refresh, handed to
@@ -3586,6 +3590,7 @@ impl SessionTable {
             dpi: crate::dpi::DpiWorkerState::default(),
             dpi_app_ids: FxHashMap::default(),
             dpi_cos_overrides: FxHashMap::default(),
+            fwd_group_decisions: FxHashMap::default(),
         }
     }
 
@@ -10644,6 +10649,9 @@ impl SessionTable {
         if !self.dpi_cos_overrides.is_empty() {
             self.dpi_cos_overrides.remove(&removed_session_id);
         }
+        if !self.fwd_group_decisions.is_empty() {
+            self.fwd_group_decisions.remove(&removed_session_id);
+        }
         let record = self.entries.remove(handle as usize);
         // #2134/#3122/#10310/#10985: decrement the matching zone/IP count
         // for a removed counted session (success path ONLY — the two early
@@ -10706,6 +10714,38 @@ impl SessionTable {
             return 0;
         }
         self.dpi_app_ids.get(&session_id).copied().unwrap_or(0)
+    }
+
+    /// #19648/#19645: read the pinned forwarding-group `FwdDecision` (`u16`) for
+    /// a session key (0 = undecided/none). Fast-pathed by `is_empty()`.
+    #[inline]
+    pub(crate) fn fwd_group_decision_for(&self, key: &SessionKey) -> u16 {
+        if self.fwd_group_decisions.is_empty() {
+            return 0;
+        }
+        self.entry_by_key(key)
+            .and_then(|e| self.fwd_group_decisions.get(&e.session_id).copied())
+            .unwrap_or(0)
+    }
+
+    /// #19648/#19645: record or clear the pinned forwarding-group `FwdDecision`
+    /// (`u16`) for a session key.
+    #[inline]
+    pub(crate) fn set_fwd_group_decision(&mut self, key: &SessionKey, dec: u16) {
+        if dec == 0 && self.fwd_group_decisions.is_empty() {
+            return;
+        }
+        let Some(session_id) = self.entry_by_key(key).map(|e| e.session_id) else {
+            return;
+        };
+        if session_id == 0 {
+            return;
+        }
+        if dec == 0 {
+            self.fwd_group_decisions.remove(&session_id);
+        } else {
+            self.fwd_group_decisions.insert(session_id, dec);
+        }
     }
 
     /// #19583: read authoritative per-session DPI state `(app_id, finalized, pending_appid)`.

@@ -1,10 +1,11 @@
-use super::elig::{EligBuilder, EligCoverage, EligReason, EligState, ELIG_MAX_TARGETS};
-use super::policy::{
-    build_buckets, flow_hash4, flow_hash6, FallbackAction, ForwardingVerdict, FwdDecision,
-    GroupCounters, GroupSpec, MemberCounters, MemberSpec, PacketTuple, PaddedAtomicU64, PolicySpec,
-    PortRange, ProgramSpec, TermSpec, DECISION_FALLBACK_FIB, DECISION_USE_DROP, MEMBER_BASE_ID,
-};
 use super::ForwardingGroupEngine;
+use super::elig::{ELIG_MAX_TARGETS, EligBuilder, EligCoverage, EligReason, EligState};
+use super::policy::{
+    DECISION_FALLBACK_FIB, DECISION_USE_DROP, FallbackAction, ForwardingVerdict, FwdDecision,
+    GroupCounters, GroupSpec, MEMBER_BASE_ID, MemberCounters, MemberSpec, PacketTuple,
+    PaddedAtomicU64, PolicySpec, PortRange, ProgramSpec, TermSpec, build_buckets, flow_hash4,
+    flow_hash6,
+};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -71,9 +72,18 @@ fn elig_trie_v4_v6_covering_or_pruning_and_zero_mask_default() {
     assert_eq!(tab.coverage_of(0b10, true), EligCoverage::Partial);
 
     assert_eq!(tab.lookup_ip(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))), 0b01);
-    assert_eq!(tab.lookup_ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5))), 0b11);
-    assert_eq!(tab.lookup_ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 200))), 0b111);
-    assert_eq!(tab.lookup_ip(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))), top_bit | 0b01);
+    assert_eq!(
+        tab.lookup_ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5))),
+        0b11
+    );
+    assert_eq!(
+        tab.lookup_ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 200))),
+        0b111
+    );
+    assert_eq!(
+        tab.lookup_ip(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))),
+        top_bit | 0b01
+    );
     assert_eq!(
         tab.lookup_ip(IpAddr::V6("2001:db8:abcd::1".parse().unwrap())),
         0b11
@@ -93,7 +103,10 @@ fn elig_trie_v4_v6_covering_or_pruning_and_zero_mask_default() {
     assert_eq!(ztab.all_mask4, 0, "zero-mask /0 must not set all_mask4");
     assert_eq!(ztab.all_mask6, 0, "zero-mask /0 must not set all_mask6");
     assert_eq!(ztab.lookup_ip(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))), 0);
-    assert_eq!(ztab.lookup_ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1))), 0b01);
+    assert_eq!(
+        ztab.lookup_ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1))),
+        0b01
+    );
 }
 
 #[test]
@@ -115,7 +128,10 @@ fn weighted_apportionment_and_large_equal_group() {
         *seen.entry(id).or_default() += 1;
     }
     for &id in &ids {
-        assert!(seen.get(&id).copied().unwrap_or(0) > 0, "member {id} missing");
+        assert!(
+            seen.get(&id).copied().unwrap_or(0) > 0,
+            "member {id} missing"
+        );
     }
 }
 
@@ -151,7 +167,7 @@ fn drain_preserves_pinned_flows_and_steers_new_flows_elsewhere() {
                     next_hop: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
                     egress_ifindex: 20,
                     weight: 50,
-                    live: true,     // draining stays live for pinned flows
+                    live: true,      // draining stays live for pinned flows
                     eligible: false, // excluded from new flows
                     elig_tab: 0,
                     elig_bit: 0,
@@ -193,7 +209,9 @@ fn drain_preserves_pinned_flows_and_steers_new_flows_elsewhere() {
     // 1. Existing flow already pinned to draining isp-a (id=4) stays on isp-a.
     let pinned_a = FwdDecision::pack(4, true);
     let (out_pinned, allocs_pinned) = crate::test_alloc::count_allocs(|| {
-        engine.evaluate_packet(&sample_pkt, 1200, pinned_a, true).unwrap()
+        engine
+            .evaluate_packet(&sample_pkt, 1200, pinned_a, true)
+            .unwrap()
     });
     assert_eq!(allocs_pinned, 0, "pinned hot path must perform 0 allocs");
     assert!(!out_pinned.updated_pin);
@@ -213,7 +231,9 @@ fn drain_preserves_pinned_flows_and_steers_new_flows_elsewhere() {
             ..sample_pkt
         };
         let (out, allocs_new) = crate::test_alloc::count_allocs(|| {
-            engine.evaluate_packet(&pkt, 100, FwdDecision::UNDECIDED, true).unwrap()
+            engine
+                .evaluate_packet(&pkt, 100, FwdDecision::UNDECIDED, true)
+                .unwrap()
         });
         assert_eq!(allocs_new, 0, "new-flow hot path must perform 0 allocs");
         assert!(out.updated_pin);
@@ -283,7 +303,9 @@ fn eligibility_withdrawal_failover_and_provisional_fallback_recovery() {
 
     // Pending (no eligibility table yet) -> fallback drop (provisional).
     engine.install_eligibility(0, None, EligState::Pending);
-    let out0 = engine.evaluate_packet(&pkt, 64, FwdDecision::UNDECIDED, true).unwrap();
+    let out0 = engine
+        .evaluate_packet(&pkt, 64, FwdDecision::UNDECIDED, true)
+        .unwrap();
     assert_eq!(out0.verdict, ForwardingVerdict::Drop);
     assert_eq!(out0.decision.decision(), DECISION_USE_DROP);
     assert!(out0.decision.is_provisional());
@@ -297,7 +319,9 @@ fn eligibility_withdrawal_failover_and_provisional_fallback_recovery() {
     let mut b1 = EligBuilder::with_capacity(1);
     b1.add_v4("203.0.113.0/24".parse().unwrap(), 0b01);
     engine.install_eligibility(0, Some(Arc::new(b1.build())), EligState::Fresh);
-    let out1 = engine.evaluate_packet(&pkt, 64, out0.decision, true).unwrap();
+    let out1 = engine
+        .evaluate_packet(&pkt, 64, out0.decision, true)
+        .unwrap();
     assert_eq!(out1.decision.member_id(), Some(4));
     assert!(out1.updated_pin);
 
@@ -307,7 +331,9 @@ fn eligibility_withdrawal_failover_and_provisional_fallback_recovery() {
     b2.add_v4("203.0.113.0/24".parse().unwrap(), 0b10);
     engine.install_eligibility(0, Some(Arc::new(b2.build())), EligState::Fresh);
     let (out2, allocs) = crate::test_alloc::count_allocs(|| {
-        engine.evaluate_packet(&pkt, 64, out1.decision, true).unwrap()
+        engine
+            .evaluate_packet(&pkt, 64, out1.decision, true)
+            .unwrap()
     });
     assert_eq!(allocs, 0);
     assert_eq!(out2.decision.member_id(), Some(5));
@@ -320,9 +346,14 @@ fn eligibility_withdrawal_failover_and_provisional_fallback_recovery() {
     // Withdraw from BOTH -> drops again.
     let b3 = EligBuilder::with_capacity(0);
     engine.install_eligibility(0, Some(Arc::new(b3.build())), EligState::Expired);
-    let out3 = engine.evaluate_packet(&pkt, 64, out2.decision, true).unwrap();
+    let out3 = engine
+        .evaluate_packet(&pkt, 64, out2.decision, true)
+        .unwrap();
     assert_eq!(out3.verdict, ForwardingVerdict::Drop);
-    assert_eq!(engine.explain(&pkt).unwrap().members[0].elig_reason, EligReason::Expired);
+    assert_eq!(
+        engine.explain(&pkt).unwrap().members[0].elig_reason,
+        EligReason::Expired
+    );
 }
 
 #[test]
@@ -373,7 +404,10 @@ fn late_dpi_application_rebinding_executes_once() {
                     dst_prefixes: vec![],
                     protocols: vec![17],
                     src_ports: vec![],
-                    dst_ports: vec![PortRange { min: 443, max: 8801 }],
+                    dst_ports: vec![PortRange {
+                        min: 443,
+                        max: 8801,
+                    }],
                     app_ids: vec![42], // Zoom
                     group_index: Some(1),
                 },
@@ -402,21 +436,41 @@ fn late_dpi_application_rebinding_executes_once() {
         dst_port: 8801,
         app_id: 0,
     };
-    let out1 = engine.evaluate_packet(&pkt, 200, FwdDecision::UNDECIDED, false).unwrap();
+    let out1 = engine
+        .evaluate_packet(&pkt, 200, FwdDecision::UNDECIDED, false)
+        .unwrap();
     assert_eq!(out1.decision.member_id(), Some(4));
     assert!(!out1.decision.app_bound());
+    // #19648: selection alone must not increment forwarded member volume counters.
+    assert_eq!(
+        engine
+            .program
+            .load()
+            .as_ref()
+            .as_ref()
+            .unwrap()
+            .member_stats(4),
+        Some((0, 0))
+    );
+    engine.record_member_forwarded(0, 4, 200);
 
     // Packet 2: DPI settles as app_id=42 (app_final=true) -> re-steered to voice-wan (id=5), APP_BOUND=true.
     pkt.app_id = 42;
-    let out2 = engine.evaluate_packet(&pkt, 200, out1.decision, true).unwrap();
+    let out2 = engine
+        .evaluate_packet(&pkt, 200, out1.decision, true)
+        .unwrap();
     assert_eq!(out2.decision.member_id(), Some(5));
     assert!(out2.decision.app_bound());
     assert!(out2.updated_pin);
+    engine.record_member_forwarded(1, 5, 200);
 
     // Packet 3: already APP_BOUND -> stays pinned without re-walking.
-    let out3 = engine.evaluate_packet(&pkt, 200, out2.decision, true).unwrap();
+    let out3 = engine
+        .evaluate_packet(&pkt, 200, out2.decision, true)
+        .unwrap();
     assert_eq!(out3.decision.member_id(), Some(5));
     assert!(!out3.updated_pin);
+    engine.record_member_forwarded(2, 5, 200);
 
     let prog_guard = engine.program.load();
     let prog = prog_guard.as_ref().as_ref().unwrap();
@@ -505,8 +559,15 @@ fn equal_weight_no_skew_reload_preserves_counters_and_dpi_preserves_draining() {
         dst_port: 443,
         app_id: 0,
     };
-    let out1 = engine.evaluate_packet(&pkt, 128, FwdDecision::UNDECIDED, false).unwrap();
-    assert_eq!(out1.decision.member_id(), Some(5), "non-live member 4 must not be selected");
+    let out1 = engine
+        .evaluate_packet(&pkt, 128, FwdDecision::UNDECIDED, false)
+        .unwrap();
+    assert_eq!(
+        out1.decision.member_id(),
+        Some(5),
+        "non-live member 4 must not be selected"
+    );
+    engine.record_member_forwarded(0, 5, 128);
 
     // 3. Reload program marking member 5 draining (live=true, eligible=false) and
     //    member 4 healthy: counters on member 5 MUST survive reload, AND late DPI
@@ -517,16 +578,25 @@ fn equal_weight_no_skew_reload_preserves_counters_and_dpi_preserves_draining() {
     spec.groups[0].members[1].eligible = false;
     engine.install_program(&spec);
 
-    let out2 = engine.evaluate_packet(&pkt, 256, out1.decision, true).unwrap();
+    let out2 = engine
+        .evaluate_packet(&pkt, 256, out1.decision, true)
+        .unwrap();
     assert_eq!(
         out2.decision.member_id(),
         Some(5),
         "late DPI with no matching app term must not eject draining flow"
     );
     assert!(out2.decision.app_bound());
+    engine.record_member_forwarded(1, 5, 256);
 
     let snap = engine.stats_snapshot();
     let m5 = snap.members.iter().find(|m| m.id == 5).unwrap();
-    assert_eq!(m5.pkts, 2, "member 5 packet counter must survive program reload");
-    assert_eq!(m5.bytes, 384, "member 5 byte counter must survive program reload");
+    assert_eq!(
+        m5.pkts, 2,
+        "member 5 packet counter must survive program reload"
+    );
+    assert_eq!(
+        m5.bytes, 384,
+        "member 5 byte counter must survive program reload"
+    );
 }

@@ -1,4 +1,6 @@
-use super::forwarding_groups_stage::{ForwardingGroupMissOutcome, apply_forwarding_groups_on_miss};
+use super::forwarding_groups_stage::{
+    ForwardingGroupMissOutcome, account_forwarding_group_tx, apply_forwarding_groups_on_miss,
+};
 use super::*;
 use crate::forwarding_groups::policy::{
     FallbackAction, GroupSpec, MemberSpec, PolicySpec, ProgramSpec, TermSpec,
@@ -171,7 +173,7 @@ fn vlan_units_match_distinct_forwarding_policies_independently_of_parent_19647()
     let logical_80 = resolve_ingress_logical_ifindex(&forwarding, 6, 80).unwrap_or(6);
     assert_eq!(logical_80, 20080);
     let mut res80 = default_fib_resolution_19647();
-    let out80 = apply_forwarding_groups_on_miss(
+    let (out80, _) = apply_forwarding_groups_on_miss(
         &forwarding,
         &ha_state,
         &dynamic_neighbors,
@@ -193,7 +195,7 @@ fn vlan_units_match_distinct_forwarding_policies_independently_of_parent_19647()
     let logical_90 = resolve_ingress_logical_ifindex(&forwarding, 6, 90).unwrap_or(6);
     assert_eq!(logical_90, 20090);
     let mut res90 = default_fib_resolution_19647();
-    let out90 = apply_forwarding_groups_on_miss(
+    let (out90, _) = apply_forwarding_groups_on_miss(
         &forwarding,
         &ha_state,
         &dynamic_neighbors,
@@ -215,7 +217,7 @@ fn vlan_units_match_distinct_forwarding_policies_independently_of_parent_19647()
     let logical_parent = resolve_ingress_logical_ifindex(&forwarding, 6, 0).unwrap_or(6);
     assert_eq!(logical_parent, 6);
     let mut res_parent = default_fib_resolution_19647();
-    let out_parent = apply_forwarding_groups_on_miss(
+    let (out_parent, _) = apply_forwarding_groups_on_miss(
         &forwarding,
         &ha_state,
         &dynamic_neighbors,
@@ -357,7 +359,7 @@ fn interface_only_and_next_hop_plus_interface_members_enforce_selected_egress_19
     });
 
     let mut res_iface_only = default_fib_resolution_19647();
-    let out = apply_forwarding_groups_on_miss(
+    let (out, _) = apply_forwarding_groups_on_miss(
         &forwarding,
         &ha_state,
         &dynamic_neighbors,
@@ -502,7 +504,7 @@ fn interface_only_and_next_hop_plus_interface_members_enforce_selected_egress_19
         }],
     });
     let mut res_drop = default_fib_resolution_19647();
-    let out_drop = apply_forwarding_groups_on_miss(
+    let (out_drop, _) = apply_forwarding_groups_on_miss(
         &forwarding,
         &ha_state,
         &dynamic_neighbors,
@@ -515,4 +517,178 @@ fn interface_only_and_next_hop_plus_interface_members_enforce_selected_egress_19
         &mut res_drop,
     );
     assert_eq!(out_drop, ForwardingGroupMissOutcome::Drop);
+}
+
+#[test]
+fn member_counters_account_only_forwarded_miss_and_hit_traffic_across_shards_19648() {
+    let mut forwarding = seed_two_uplink_forwarding_state_19647();
+    let ha_state = BTreeMap::new();
+    let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
+    let dst = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 50));
+    forwarding.neighbors.insert(
+        (11, dst),
+        NeighborEntry {
+            mac: [0x02, 0xde, 0xad, 0xbe, 0xef, 0x11],
+        },
+    );
+
+    let flow = SessionKey {
+        addr_family: libc::AF_INET as u8,
+        protocol: 6,
+        src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 1, 10)),
+        dst_ip: dst,
+        src_port: 51000,
+        dst_port: 443,
+        discriminator: Default::default(),
+        routing_domain: 0,
+    };
+
+    // 1. Unresolved next-hop gateway: selection succeeds, resolution returns
+    //    MissingNeighbor (not forwarded) -> member counters MUST remain (0, 0).
+    let unresolved_gw = IpAddr::V4(Ipv4Addr::new(198, 51, 101, 250));
+    forwarding.forwarding_groups.install_program(&ProgramSpec {
+        groups: vec![GroupSpec {
+            name: "g-unres".to_string(),
+            fallback: FallbackAction::Fib,
+            gated: false,
+            members: vec![MemberSpec {
+                id: 4,
+                name: "unres-gw".to_string(),
+                next_hop: Some(unresolved_gw),
+                egress_ifindex: 11,
+                weight: 100,
+                live: true,
+                eligible: true,
+                elig_tab: 0,
+                elig_bit: 0,
+            }],
+        }],
+        policies: vec![PolicySpec {
+            name: "p".to_string(),
+            ingress_ifindexes: vec![6],
+            terms: vec![TermSpec {
+                name: "t".to_string(),
+                src_prefixes: vec![],
+                dst_prefixes: vec![],
+                protocols: vec![],
+                src_ports: vec![],
+                dst_ports: vec![],
+                app_ids: vec![],
+                group_index: Some(0),
+            }],
+        }],
+    });
+    let mut res_unres = default_fib_resolution_19647();
+    let (outcome_unres, dec_unres) = apply_forwarding_groups_on_miss(
+        &forwarding,
+        &ha_state,
+        &dynamic_neighbors,
+        10,
+        6,
+        &flow,
+        dst,
+        6,
+        512,
+        &mut res_unres,
+    );
+    assert_eq!(outcome_unres, ForwardingGroupMissOutcome::Continue);
+    assert_eq!(
+        res_unres.disposition,
+        ForwardingDisposition::MissingNeighbor
+    );
+    assert_eq!(dec_unres.member_id(), Some(4));
+    // Not forwarded -> do NOT call account_forwarding_group_tx.
+    let snap_unres = forwarding.forwarding_groups.stats_snapshot();
+    let m4 = snap_unres.members.iter().find(|m| m.id == 4).unwrap();
+    assert_eq!(
+        (m4.pkts, m4.bytes),
+        (0, 0),
+        "unresolved gateway must add zero forwarded packets/bytes"
+    );
+
+    // 2. Resolved interface-only member (id 5): miss + N=10 subsequent hit
+    //    packets forwarded across distinct worker shards must sum to exact
+    //    (11, 11 * 150) bytes.
+    forwarding.forwarding_groups.install_program(&ProgramSpec {
+        groups: vec![GroupSpec {
+            name: "g-iface".to_string(),
+            fallback: FallbackAction::Fib,
+            gated: false,
+            members: vec![MemberSpec {
+                id: 5,
+                name: "wan11".to_string(),
+                next_hop: None,
+                egress_ifindex: 11,
+                weight: 100,
+                live: true,
+                eligible: true,
+                elig_tab: 0,
+                elig_bit: 0,
+            }],
+        }],
+        policies: vec![PolicySpec {
+            name: "p".to_string(),
+            ingress_ifindexes: vec![6],
+            terms: vec![TermSpec {
+                name: "t".to_string(),
+                src_prefixes: vec![],
+                dst_prefixes: vec![],
+                protocols: vec![],
+                src_ports: vec![],
+                dst_ports: vec![],
+                app_ids: vec![],
+                group_index: Some(0),
+            }],
+        }],
+    });
+    let mut res_ok = default_fib_resolution_19647();
+    let (outcome_ok, dec_ok) = apply_forwarding_groups_on_miss(
+        &forwarding,
+        &ha_state,
+        &dynamic_neighbors,
+        10,
+        6,
+        &flow,
+        dst,
+        6,
+        150,
+        &mut res_ok,
+    );
+    assert_eq!(outcome_ok, ForwardingGroupMissOutcome::Continue);
+    assert_eq!(res_ok.disposition, ForwardingDisposition::ForwardCandidate);
+    assert_eq!(dec_ok.member_id(), Some(5));
+
+    // Persist pinned decision on SessionTable and verify hit-path lookup.
+    let mut sessions = SessionTable::new();
+    let _ = sessions.install_with_protocol_with_origin(
+        flow.clone(),
+        SessionDecision {
+            resolution: res_ok,
+            nat: NatDecision::default(),
+            install_table_domain: 0,
+            install_table_check: 0,
+        },
+        crate::afxdp::testfx::test_metadata(),
+        SessionOrigin::ForwardFlow,
+        100,
+        6,
+        0,
+    );
+    sessions.set_fwd_group_decision(&flow, dec_ok.0);
+    assert_eq!(sessions.fwd_group_decision_for(&flow), dec_ok.0);
+
+    // Miss packet forwarded on worker 0 + 10 subsequent hit packets across workers 0..10.
+    account_forwarding_group_tx(&forwarding, 0, dec_ok, 150);
+    for hit_idx in 0..10usize {
+        let pinned = crate::forwarding_groups::FwdDecision(sessions.fwd_group_decision_for(&flow));
+        account_forwarding_group_tx(&forwarding, hit_idx, pinned, 150);
+    }
+
+    let snap_ok = forwarding.forwarding_groups.stats_snapshot();
+    let m5 = snap_ok.members.iter().find(|m| m.id == 5).unwrap();
+    assert_eq!(
+        (m5.pkts, m5.bytes),
+        (11, 11 * 150),
+        "N+1 forwarded frames across miss and hits must add exact N+1 packets and bytes"
+    );
 }
