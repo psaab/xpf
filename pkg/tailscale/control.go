@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"crypto/tls"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -237,6 +238,126 @@ func (c *HTTPControlClient) postMap(ctx context.Context, path string, payload an
 	return &m, nil
 }
 
+// DERPTransport returns a bidirectional HTTP DERP relay transport bound to this
+// coordination server (#19619).
+func (c *HTTPControlClient) DERPTransport() DERPTransport {
+	return &httpDERPTransport{client: c}
+}
+
+type httpDERPTransport struct {
+	client *HTTPControlClient
+	ready  atomic.Bool
+}
+
+func (t *httpDERPTransport) Ready() bool {
+	if t == nil || t.client == nil || t.client.initErr != nil {
+		return false
+	}
+	return t.ready.Load()
+}
+
+func (t *httpDERPTransport) SetReady(v bool) {
+	if t != nil {
+		t.ready.Store(v)
+	}
+}
+
+func (t *httpDERPTransport) Send(ctx context.Context, srcPubHex, dstPubHex string, payload []byte) error {
+	if t == nil || t.client == nil {
+		return errors.New("tailscale derp: no relay client configured")
+	}
+	if t.client.initErr != nil {
+		return t.client.initErr
+	}
+	body, err := json.Marshal(struct {
+		SrcPubHex  string `json:"src_pub_hex"`
+		DstPubHex  string `json:"dst_pub_hex"`
+		PayloadHex string `json:"payload_hex"`
+	}{
+		SrcPubHex:  srcPubHex,
+		DstPubHex:  dstPubHex,
+		PayloadHex: hex.EncodeToString(payload),
+	})
+	if err != nil {
+		return err
+	}
+	hreq, err := http.NewRequestWithContext(ctx, http.MethodPost, t.client.baseURL+"/api/v1/derp/send", bytes.NewReader(body))
+	if err != nil {
+		t.ready.Store(false)
+		return fmt.Errorf("tailscale derp send request: %s", SanitizeError(err.Error()))
+	}
+	hreq.Header.Set("Content-Type", "application/json")
+	if authKey := t.client.getAuthKey(); authKey != "" {
+		hreq.Header.Set("Authorization", "Bearer "+authKey)
+	}
+	resp, err := t.client.client.Do(hreq)
+	if err != nil {
+		t.ready.Store(false)
+		return fmt.Errorf("tailscale derp send: %s", SanitizeError(err.Error()))
+	}
+	defer drainAndCloseBody(resp.Body)
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+		if resp.StatusCode >= 500 {
+			t.ready.Store(false)
+		}
+		return fmt.Errorf("tailscale derp send HTTP %d", resp.StatusCode)
+	}
+	t.ready.Store(true)
+	return nil
+}
+
+func (t *httpDERPTransport) Recv(ctx context.Context, pubKeyHex string, max int) ([]QueuedDatagram, error) {
+	if t == nil || t.client == nil {
+		return nil, errors.New("tailscale derp: no relay client configured")
+	}
+	if t.client.initErr != nil {
+		return nil, t.client.initErr
+	}
+	if max <= 0 {
+		max = 64
+	}
+	u := fmt.Sprintf("%s/api/v1/derp/recv?node=%s&max=%d", t.client.baseURL, url.QueryEscape(pubKeyHex), max)
+	hreq, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		t.ready.Store(false)
+		return nil, fmt.Errorf("tailscale derp recv request: %s", SanitizeError(err.Error()))
+	}
+	if authKey := t.client.getAuthKey(); authKey != "" {
+		hreq.Header.Set("Authorization", "Bearer "+authKey)
+	}
+	resp, err := t.client.client.Do(hreq)
+	if err != nil {
+		t.ready.Store(false)
+		return nil, fmt.Errorf("tailscale derp recv: %s", SanitizeError(err.Error()))
+	}
+	defer drainAndCloseBody(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode >= 500 {
+			t.ready.Store(false)
+		}
+		return nil, fmt.Errorf("tailscale derp recv HTTP %d", resp.StatusCode)
+	}
+	var wire struct {
+		Frames []DERPFrame `json:"frames"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxControlResponseBytes)).Decode(&wire); err != nil {
+		return nil, err
+	}
+	t.ready.Store(true)
+	out := make([]QueuedDatagram, 0, len(wire.Frames))
+	for _, f := range wire.Frames {
+		raw, err := hex.DecodeString(f.PayloadHex)
+		if err != nil {
+			continue
+		}
+		out = append(out, QueuedDatagram{
+			Payload: raw,
+			IsDERP:  true,
+		})
+	}
+	return out, nil
+}
+
 func drainAndCloseBody(body io.ReadCloser) {
 	if body == nil {
 		return
@@ -283,6 +404,8 @@ func NewLocalControlServer(requiredAuthKey string) *LocalControlServer {
 	mux.HandleFunc("/api/v1/map", s.handleMap)
 	mux.HandleFunc("/api/v1/routes", s.handleRoutes)
 	mux.HandleFunc("/api/v1/deregister", s.handleDeregister)
+	mux.HandleFunc("/api/v1/derp/send", s.handleDERPSend)
+	mux.HandleFunc("/api/v1/derp/recv", s.handleDERPRecv)
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err == nil {
@@ -515,6 +638,64 @@ func (s *LocalControlServer) handleDeregister(w http.ResponseWriter, r *http.Req
 	s.derp.Unregister(body.PublicKeyHex)
 	s.mu.Unlock()
 	w.WriteHeader(http.StatusOK)
+}
+
+func (s *LocalControlServer) handleDERPSend(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.checkAuth(r, "") {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxControlRequestBytes)
+	var body struct {
+		SrcPubHex  string `json:"src_pub_hex"`
+		DstPubHex  string `json:"dst_pub_hex"`
+		PayloadHex string `json:"payload_hex"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	payload, err := hex.DecodeString(body.PayloadHex)
+	if err != nil {
+		http.Error(w, "invalid payload_hex", http.StatusBadRequest)
+		return
+	}
+	if err := s.derp.Send(body.SrcPubHex, body.DstPubHex, payload); err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func (s *LocalControlServer) handleDERPRecv(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.checkAuth(r, "") {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	pub := r.URL.Query().Get("node")
+	if pub == "" {
+		http.Error(w, "missing node", http.StatusBadRequest)
+		return
+	}
+	drained := s.derp.Recv(pub, 64)
+	frames := make([]DERPFrame, 0, len(drained))
+	for _, d := range drained {
+		frames = append(frames, DERPFrame{
+			PayloadHex: hex.EncodeToString(d.Payload),
+		})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(struct {
+		Frames []DERPFrame `json:"frames"`
+	}{Frames: frames})
 }
 
 func (s *LocalControlServer) buildMapLocked(selfPub string) MapResponse {

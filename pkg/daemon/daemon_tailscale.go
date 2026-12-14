@@ -332,6 +332,9 @@ func (d *Daemon) ensureTailscaleLoopLocked(ctrl *tailscale.Controller) {
 				}
 			case <-puntTicker.C:
 				_, _ = ctrl.DrainAndProcessPunts(128)
+				derpCtx, derpCancel := context.WithTimeout(loopCtx, 2*time.Second)
+				_, _ = ctrl.DrainDERPRelay(derpCtx, 64)
+				derpCancel()
 				pubCtx, pubCancel := context.WithTimeout(loopCtx, 3*time.Second)
 				_ = ctrl.RepublishEndpointsIfChanged(pubCtx)
 				pubCancel()

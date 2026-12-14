@@ -668,3 +668,87 @@ func TestDaemonTailscaleSTUNProbeDiscoversAndPublishesReflexiveEndpoint19618(t *
 	m, _ := obsClient.FetchMap(ctx, obsPub.Hex())
 	t.Fatalf("wildcard daemon did not discover+publish STUN reflexive endpoint: reflexive=%v peerMap=%+v", discovered, m)
 }
+
+func TestDaemonTailscaleDERPRelayBidirectionalDeliveryAndReadiness19619(t *testing.T) {
+	origPunt := tailscalePuntPollInterval
+	tailscalePuntPollInterval = 25 * time.Millisecond
+	defer func() { tailscalePuntPollInterval = origPunt }()
+
+	ctx := context.Background()
+	ctrlSrv := tailscale.NewLocalControlServer("tskey-derp")
+	defer ctrlSrv.Close()
+
+	// Two real daemon instances talking ONLY over LoginServer (no shared in-memory DERP pointer),
+	// with neither advertising a direct endpoint (relay-only peers).
+	dA := &Daemon{}
+	defer dA.stopTailscale(500 * time.Millisecond)
+	dB := &Daemon{}
+	defer dB.stopTailscale(500 * time.Millisecond)
+
+	cfgA := &config.Config{
+		Services: config.ServicesConfig{
+			Tailscale: &config.TailscaleConfig{
+				Interface:   "ts0",
+				Hostname:    "relay-node-a",
+				AuthKey:     config.NewSecret("tskey-derp"),
+				LoginServer: ctrlSrv.URL(),
+				Ephemeral:   true,
+				ListenPort:  41641,
+			},
+		},
+	}
+	cfgB := &config.Config{
+		Services: config.ServicesConfig{
+			Tailscale: &config.TailscaleConfig{
+				Interface:   "ts0",
+				Hostname:    "relay-node-b",
+				AuthKey:     config.NewSecret("tskey-derp"),
+				LoginServer: ctrlSrv.URL(),
+				Ephemeral:   true,
+				ListenPort:  41641,
+			},
+		},
+	}
+	dA.reconcileTailscale(ctx, cfgA)
+	dB.reconcileTailscale(ctx, cfgB)
+
+	dA.tailscaleMu.Lock()
+	ctrlA := dA.tailscale
+	dA.tailscaleMu.Unlock()
+	dB.tailscaleMu.Lock()
+	ctrlB := dB.tailscale
+	dB.tailscaleMu.Unlock()
+
+	if !ctrlA.Status().DERPReady || !ctrlB.Status().DERPReady {
+		t.Fatalf("expected DERPReady=true on coordinator-backed daemons: A=%v B=%v", ctrlA.Status().DERPReady, ctrlB.Status().DERPReady)
+	}
+
+	receivedB := make(chan []byte, 4)
+	ctrlB.SetDERPRecvHandler(func(payload []byte) {
+		receivedB <- append([]byte(nil), payload...)
+	})
+
+	pubB, _ := ctrlB.IdentityKeys()
+	wantPayload := []byte("relay-only-payload-from-A-to-B")
+	if err := ctrlA.RelayViaDERP(pubB.Hex(), wantPayload); err != nil {
+		t.Fatalf("RelayViaDERP A->B: %v", err)
+	}
+
+	select {
+	case got := <-receivedB:
+		if string(got) != string(wantPayload) {
+			t.Fatalf("DERP payload mismatch: got %q, want %q", string(got), string(wantPayload))
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for daemon B to receive relayed DERP payload from daemon A")
+	}
+
+	// Explicit failure status when relay is unavailable (shutdown coordinator).
+	ctrlSrv.Close()
+	if err := ctrlA.RelayViaDERP(pubB.Hex(), []byte("after-relay-down")); err == nil {
+		t.Fatal("expected RelayViaDERP to fail when relay is unavailable")
+	}
+	if ctrlA.Status().DERPReady {
+		t.Fatal("expected DERPReady=false after relay transport failure")
+	}
+}

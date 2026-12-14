@@ -94,7 +94,10 @@ type Controller struct {
 	control          ControlClient
 	controlServerURL string
 	derp             *DERPRelay
-	controlNewFn func(loginServer string) ControlClient
+	derpTransport    DERPTransport
+	derpExplicit     bool
+	derpRecvFn       DERPRecvHandler
+	controlNewFn     func(loginServer string) ControlClient
 	discoSendFn  DiscoSender
 	nowFn        func() time.Time
 
@@ -122,12 +125,14 @@ type Controller struct {
 	derpRegions      []DERPRegion
 	learnedEndpoints map[string]learnedEndpoint
 	mapEndpoints     map[string]netip.AddrPort
+	peerDERPActive   map[string]time.Time
 	acceptedRoutes   []netip.Prefix
-	advertised     []netip.Prefix
-	lastDPStatus   *dpuserspace.TailscaleStatusWire
-	lastErr        string
-	discoResponses uint64
-	derpFallbacks  uint64
+	advertised       []netip.Prefix
+	lastDPStatus     *dpuserspace.TailscaleStatusWire
+	lastErr          string
+	discoResponses   uint64
+	derpFallbacks    uint64
+	derpRxPackets    uint64
 }
 
 // ControllerOption customizes a Controller (for tests or custom control clients).
@@ -164,6 +169,7 @@ func NewController(opts ...ControllerOption) *Controller {
 		pendingSTUN:      make(map[[12]byte]time.Time),
 		learnedEndpoints: make(map[string]learnedEndpoint),
 		mapEndpoints:     make(map[string]netip.AddrPort),
+		peerDERPActive:   make(map[string]time.Time),
 		controlNewFn: func(loginServer string) ControlClient {
 			return NewHTTPControlClient(loginServer)
 		},
@@ -410,10 +416,14 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 		c.selfIPs = nil
 		c.peers = nil
 		c.derpRegions = nil
+		if !c.derpExplicit {
+			c.derpTransport = nil
+		}
 		c.reflexiveAddr = netip.AddrPort{}
 		clear(c.pendingSTUN)
 		clear(c.learnedEndpoints)
 		clear(c.mapEndpoints)
+		clear(c.peerDERPActive)
 		clear(c.lastAuthKeyHash[:])
 		if c.haGen == curHAGen {
 			if (needWithdraw || needDeregister) && cleanupCtrl != nil && !cleanupPub.IsZero() {
@@ -487,6 +497,9 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 		c.mu.Lock()
 		c.control = ctrl
 		c.controlServerURL = nextCfg.LoginServer
+		if !c.derpExplicit {
+			c.derpTransport = nil
+		}
 		c.registered = false
 		c.ackedRegCfg = nil
 		c.ackedNodePub.Zero()
@@ -663,6 +676,11 @@ func (c *Controller) DrainAndProcessPunts(max uint32) (int, error) {
 			}
 		case "stun":
 			c.HandleInboundSTUN(raw)
+		case "derp":
+			if err := c.handlePuntedDERP(raw); err != nil {
+				sendErrs = append(sendErrs, err)
+				continue
+			}
 		}
 		processed++
 	}
@@ -799,29 +817,6 @@ func (c *Controller) EvaluateForwarding(src, dst netip.Addr, egressZone string) 
 	return true, exitNodeSNAT
 }
 
-// RelayViaDERP sends a payload to peerPubHex through the configured DERP relay
-// fallback when direct UDP connectivity is unavailable. Refused on HA standby.
-func (c *Controller) RelayViaDERP(peerPubHex string, payload []byte) error {
-	c.mu.Lock()
-	derp := c.derp
-	haActive := c.haActive
-	selfPub := c.nodePub.Hex()
-	c.mu.Unlock()
-	if !haActive {
-		return errors.New("tailscale: DERP relay refused on HA standby")
-	}
-	if derp == nil {
-		return errors.New("tailscale: no DERP relay configured")
-	}
-	err := derp.Send(selfPub, peerPubHex, payload)
-	if err == nil {
-		c.mu.Lock()
-		c.derpFallbacks++
-		c.mu.Unlock()
-	}
-	return err
-}
-
 // HasPendingStandbyCleanup reports whether an earlier HA demotion left remote
 // coordinator route withdrawal or deregistration incomplete (#19625).
 func (c *Controller) HasPendingStandbyCleanup() bool {
@@ -953,10 +948,14 @@ func (c *Controller) stopOp(ctx context.Context) error {
 	c.cfg = nil
 	c.control = nil
 	c.controlServerURL = ""
+	if !c.derpExplicit {
+		c.derpTransport = nil
+	}
 	c.peers = nil
 	c.derpRegions = nil
 	clear(c.learnedEndpoints)
 	clear(c.mapEndpoints)
+	clear(c.peerDERPActive)
 	c.selfIPs = nil
 	c.advertised = nil
 	c.acceptedRoutes = nil
@@ -992,6 +991,7 @@ func (c *Controller) Status() Status {
 	accepted := append([]netip.Prefix(nil), c.acceptedRoutes...)
 	lastErr := c.lastErr
 	dpStatus := c.lastDPStatus
+	_, derpReady := c.activeDERPTransportLocked()
 	c.mu.Unlock()
 
 	if cfg == nil {
@@ -1032,6 +1032,7 @@ func (c *Controller) Status() Status {
 		NoTransportChecksum: cfg.NoTransportChecksum,
 		AdvertiseExitNode:   cfg.AdvertiseExitNode,
 		AcceptRoutes:        cfg.AcceptRoutes,
+		DERPReady:           derpReady,
 		DERPBulkShed:        true,
 		LastError:           SanitizeError(lastErr),
 	}
@@ -1190,6 +1191,7 @@ func (c *Controller) applyMapOp(cfg *config.TailscaleConfig, m *MapResponse, fro
 	c.peers = mergedPeers
 	if fromExternalMap && len(m.DERPRegions) > 0 {
 		c.derpRegions = append([]DERPRegion(nil), m.DERPRegions...)
+		c.attachControlDERPLocked(c.control, c.derpRegions)
 	}
 	c.acceptedRoutes = accepted
 	c.mu.Unlock()
@@ -1271,22 +1273,29 @@ func (c *Controller) processAuthenticatedDisco(from netip.AddrPort, raw []byte, 
 	for i := range c.peers {
 		if c.peers[i].DiscoKeyHex == senderHex {
 			pub := c.peers[i].PublicKeyHex
-			baseline := c.mapEndpoints[pub]
-			if !baseline.IsValid() {
-				if c.peers[i].ActiveEndpoint.IsValid() {
-					baseline = c.peers[i].ActiveEndpoint
-				} else if len(c.peers[i].Endpoints) > 0 {
-					baseline = c.peers[i].Endpoints[0]
+			if from.IsValid() {
+				baseline := c.mapEndpoints[pub]
+				if !baseline.IsValid() {
+					if c.peers[i].ActiveEndpoint.IsValid() {
+						baseline = c.peers[i].ActiveEndpoint
+					} else if len(c.peers[i].Endpoints) > 0 {
+						baseline = c.peers[i].Endpoints[0]
+					}
 				}
-			}
-			c.learnedEndpoints[pub] = learnedEndpoint{
-				ep:          from,
-				learnedAt:   now,
-				mapBaseline: baseline,
-			}
-			if c.peers[i].ActiveEndpoint != from {
-				c.peers[i].ActiveEndpoint = from
-				updated = true
+				c.learnedEndpoints[pub] = learnedEndpoint{
+					ep:          from,
+					learnedAt:   now,
+					mapBaseline: baseline,
+				}
+				if c.peers[i].ActiveEndpoint != from {
+					c.peers[i].ActiveEndpoint = from
+					updated = true
+				}
+			} else {
+				if c.peerDERPActive == nil {
+					c.peerDERPActive = make(map[string]time.Time)
+				}
+				c.peerDERPActive[pub] = now
 			}
 			c.peers[i].LastSeen = now.UTC()
 			c.discoResponses++

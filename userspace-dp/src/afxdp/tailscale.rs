@@ -1029,7 +1029,33 @@ impl TailscaleRuntime {
 
         let inner_dst = inner_dst_ip(inner_packet, inner_meta.addr_family)?;
         let (peer_pubkey, peer_endpoint) = engine.peer_for_dest(inner_dst)?;
-        let peer_endpoint = peer_endpoint?;
+        let Some(peer_endpoint) = peer_endpoint else {
+            // Relay-only peer (no direct UDP endpoint): if a DERP region is
+            // assigned, encrypt and enqueue onto the DERP punt path so the Go
+            // controller relays it via DERPTransport (#19619).
+            let derp_region = self
+                .peers
+                .load()
+                .get(&peer_pubkey)
+                .map(|p| p.derp_region)
+                .unwrap_or(0);
+            if derp_region > 0 {
+                let mut wg_buf = [0u8; 1984];
+                if let Ok(outcome) = engine.try_encap_capped(
+                    &peer_pubkey,
+                    inner_packet,
+                    &mut wg_buf,
+                    1420,
+                ) {
+                    engine.note_encap_sent(&peer_pubkey, outcome);
+                    let _ = self
+                        .punt_queue
+                        .enqueue_derp_egress_fallback(&peer_pubkey, &wg_buf[..outcome.len]);
+                    self.bump_peer_tx(&peer_pubkey, 1);
+                }
+            }
+            return None;
+        };
         let outer_tos = inner_tos_byte(inner_packet, inner_meta.addr_family);
 
         let outer_v6 = peer_endpoint.is_ipv6();

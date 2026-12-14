@@ -468,6 +468,31 @@ impl DiscoPriorityPuntQueue {
     pub(super) fn depth(&self) -> u32 {
         self.depth.load(Ordering::Relaxed)
     }
+
+    /// Enqueue a `"DERP" || peer_pubkey[32] || wg_payload` egress relay fallback
+    /// frame for a peer that has a DERP region but no direct UDP endpoint (#19619).
+    pub(super) fn enqueue_derp_egress_fallback(
+        &self,
+        peer_pubkey: &[u8; 32],
+        wg_payload: &[u8],
+    ) -> Result<TailscaleDatagramClass, bool> {
+        let total_len = DERP_FRAME_MAGIC.len() + 32 + wg_payload.len();
+        if total_len > MAX_PUNT_PAYLOAD_BYTES {
+            return Err(false);
+        }
+        let mut buf = [0u8; MAX_PUNT_PAYLOAD_BYTES];
+        buf[..4].copy_from_slice(&DERP_FRAME_MAGIC);
+        buf[4..36].copy_from_slice(peer_pubkey);
+        buf[36..total_len].copy_from_slice(wg_payload);
+        self.enqueue_slice(
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            0,
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            0,
+            TailscaleDatagramClass::Derp,
+            &buf[..total_len],
+        )
+    }
 }
 
 /// Write outer Ethernet(+optional 802.1Q VLAN) + IPv4/IPv6 + UDP headers around

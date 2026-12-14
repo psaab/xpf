@@ -1,11 +1,49 @@
 package tailscale
 
 import (
+	"context"
 	"errors"
 	"net/netip"
 	"sync"
 	"sync/atomic"
 )
+
+// DERPTransport abstracts bidirectional DERP relay delivery (satisfied by both
+// in-process *DERPRelay and coordinator-backed HTTP DERP relays, #19619).
+type DERPTransport interface {
+	Send(ctx context.Context, srcPubHex, dstPubHex string, payload []byte) error
+	Recv(ctx context.Context, pubKeyHex string, max int) ([]QueuedDatagram, error)
+	Ready() bool
+}
+
+// DERPFrame is one relayed payload tagged with the sender's public key hex.
+type DERPFrame struct {
+	FromPubHex string `json:"from_pub_hex"`
+	PayloadHex string `json:"payload_hex"`
+}
+
+// inProcessDERPTransport adapts an in-process *DERPRelay to DERPTransport.
+type inProcessDERPTransport struct {
+	relay *DERPRelay
+}
+
+func (t inProcessDERPTransport) Send(_ context.Context, srcPubHex, dstPubHex string, payload []byte) error {
+	if t.relay == nil {
+		return errors.New("tailscale: no DERP relay configured")
+	}
+	return t.relay.Send(srcPubHex, dstPubHex, payload)
+}
+
+func (t inProcessDERPTransport) Recv(_ context.Context, pubKeyHex string, max int) ([]QueuedDatagram, error) {
+	if t.relay == nil {
+		return nil, errors.New("tailscale: no DERP relay configured")
+	}
+	return t.relay.Recv(pubKeyHex, max), nil
+}
+
+func (t inProcessDERPTransport) Ready() bool {
+	return t.relay != nil
+}
 
 // DefaultMaxDERPPeers caps total peer mailboxes held by an in-process DERPRelay.
 const DefaultMaxDERPPeers = 4096

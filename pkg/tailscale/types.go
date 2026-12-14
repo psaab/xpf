@@ -296,6 +296,7 @@ type Status struct {
 	AdvertisedRoutes    []string     `json:"advertised_routes,omitempty"`
 	AcceptedRoutes      []string     `json:"accepted_routes,omitempty"`
 	DataplaneClaimed    bool         `json:"dataplane_claimed"`
+	DERPReady           bool         `json:"derp_ready"`
 	DERPBulkShed        bool         `json:"derp_bulk_shed"`
 	DirectPeers         int          `json:"direct_peers"`
 	DERPPeers           int          `json:"derp_peers"`
