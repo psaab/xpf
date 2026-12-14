@@ -794,7 +794,7 @@ func (m *Manager) renderConfigDetailed(
 		if gc.localAddr != "" {
 			fmt.Fprintf(&b, "    local_addrs = %s\n", sanitizeSwanctlValue(gc.localAddr))
 		}
-		orderedRemoteAddrs := orderRemoteAddrs(gc.remoteAddrs, m.effectiveRemotePeer(gc.name, peerOverrides))
+		orderedRemoteAddrs := orderRemoteAddrsForLocal(gc.remoteAddrs, gc.localAddr, m.effectiveRemotePeer(gc.name, peerOverrides))
 		if joined := joinNonEmptyRemoteAddrs(orderedRemoteAddrs); joined != "" {
 			fmt.Fprintf(&b, "    remote_addrs = %s\n", sanitizeSwanctlValue(joined))
 		}

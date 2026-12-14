@@ -545,6 +545,26 @@ func extractMultiAddrTargets(groups map[string]*gatewayConn, groupOrder []string
 	return targets, validPeers
 }
 
+// orderRemoteAddrsForLocal rotates the effective compatible initiator peer to
+// index 0 of addrs while preserving every authored address for responder
+// matching (#19368, #19628). When preferred is compatible with localAddr it is
+// placed first; otherwise the first compatible candidate in authored order is
+// placed first (including single-compatible-peer lists and local-family edits).
+func orderRemoteAddrsForLocal(addrs []string, localAddr, preferred string) []string {
+	if len(addrs) <= 1 {
+		return addrs
+	}
+	dialable := dialableRemoteAddrsForLocal(addrs, localAddr)
+	if len(dialable) == 0 {
+		return orderRemoteAddrs(addrs, preferred)
+	}
+	preferred = strings.TrimSpace(preferred)
+	if preferred != "" && slices.Contains(dialable, preferred) {
+		return orderRemoteAddrs(addrs, preferred)
+	}
+	return orderRemoteAddrs(addrs, dialable[0])
+}
+
 // orderRemoteAddrs rotates preferred to index 0 of addrs while preserving all
 // configured addresses in cyclic order (#19368). Because charon dials only
 // remote_addrs[0] as initiator while matching any entry as responder, moving
