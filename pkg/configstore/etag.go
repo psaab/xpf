@@ -230,6 +230,16 @@ func (s *Store) ActiveETag() string {
 	return s.activeETagLocked()
 }
 
+// ActiveConfigAndETag atomically captures the compiled active configuration
+// and the strong ETag derived from its active AST tree under one read lock
+// (#19603), so a concurrent commit or rollback cannot pair generation A's ETag
+// with generation B's compiled body.
+func (s *Store) ActiveConfigAndETag() (*config.Config, string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.compiled, s.activeETagLocked()
+}
+
 // CandidateETag returns the strong ETag for the candidate configuration tree,
 // falling back to the active tree when not in configuration mode.
 func (s *Store) CandidateETag() string {

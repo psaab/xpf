@@ -17,9 +17,10 @@ import (
 type restConfigReadSnapshotsKey struct{}
 
 type restConfigReadSnapshots struct {
-	Primary *config.ConfigTree
-	Other   *config.ConfigTree
-	NodeID  int
+	Primary   *config.ConfigTree
+	Other     *config.ConfigTree
+	ActiveCfg *config.Config
+	NodeID    int
 	// Present: gate captured a snapshot; nil Primary = priced absence.
 	Present bool
 	// Renders records that the gated route's handler renders FROM
@@ -333,6 +334,7 @@ func (s *Server) activeWholeSnap15994(cfg *config.Config) (restConfigReadSnapsho
 		}
 		snaps.NodeID = nid
 		snaps.Primary = tree
+		snaps.ActiveCfg = scfg
 	}
 	return snaps, priceCfg
 }

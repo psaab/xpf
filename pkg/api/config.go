@@ -195,12 +195,24 @@ func writeConfigMutationError(w http.ResponseWriter, err error) {
 }
 
 func (s *Server) configHandler(w http.ResponseWriter, r *http.Request) {
-	etag := s.activeETag()
+	// #19603: capture the compiled active body and its tree-derived strong
+	// ETag from ONE immutable store snapshot before evaluating If-None-Match,
+	// so a concurrent commit or rollback cannot pair generation A's ETag with
+	// generation B's body.
+	var cfg *config.Config
+	var etag string
+	if snaps, has := restConfigReadSnapshotsFrom(r); has && snaps.Present {
+		cfg = snaps.ActiveCfg
+		etag = configstore.ConfigTreeETag(snaps.Primary)
+	} else if s.store != nil {
+		cfg, etag = s.store.ActiveConfigAndETag()
+	} else {
+		etag = configstore.ConfigTreeETag(nil)
+	}
 	if checkIfNoneMatch(w, r, etag) {
 		return
 	}
 	setConfigETag(w, etag)
-	cfg := s.store.ActiveConfig()
 	if cfg == nil {
 		writeOK(w, nil)
 		return
