@@ -88,3 +88,54 @@ fn stage_profile_stride_overhead_subtraction_and_timeout_auto_disarm() {
     assert!(hub.maybe_begin_batch(8, 12_000_000_000).is_none());
     assert!(!hub.is_armed());
 }
+
+#[test]
+fn stage_profile_cpu_share_and_total_use_corrected_cycles_weighted_by_ingress_19690() {
+    let hub = StageProfileHub::new();
+    hub.publish_calibration(TimerCalibration {
+        clock_source: ClockSource::Tsc,
+        // 2.0 GHz -> 0.5 ns per cycle -> Q32 = 2^31
+        ns_per_tick_q32: 1u64 << 31,
+        bracket_overhead_ticks: 20,
+    });
+    hub.arm(1, 10, true, 1_000_000_000);
+
+    // 100 packets hit Parse at 10 corrected cycles/pkt (1000 corrected cycles).
+    // Only 1 cold-miss packet hits Fib at 100 corrected cycles/pkt (100 corrected cycles).
+    hub.record_stage(0, ProfileStage::Parse, 100, 1020);
+    hub.record_stage(0, ProfileStage::Fib, 1, 120);
+
+    let snap = hub.snapshot(1_500_000_000);
+    let parse = snap.stages.iter().find(|r| r.stage == "parse").unwrap();
+    let fib = snap.stages.iter().find(|r| r.stage == "fib").unwrap();
+
+    assert_eq!(parse.corrected_cycles, 1000);
+    assert_eq!(fib.corrected_cycles, 100);
+    assert!((parse.cycles_per_pkt - 10.0).abs() < 1e-6);
+    assert!((fib.cycles_per_pkt - 100.0).abs() < 1e-6);
+
+    // CPU share must weight by total corrected cycles (1000/1100 vs 100/1100),
+    // NOT raw cycles_per_pkt (which would falsely give Fib ~90.9%).
+    let expected_parse_share = (1000.0 * 100.0) / 1100.0;
+    let expected_fib_share = (100.0 * 100.0) / 1100.0;
+    assert!((parse.cpu_share_pct - expected_parse_share).abs() < 1e-6);
+    assert!((fib.cpu_share_pct - expected_fib_share).abs() < 1e-6);
+
+    // Total cycles/pkt must be normalized by sampled ingress population (100 Parse packets),
+    // giving 1100 / 100 = 11.0 cycles/pkt (5.5 ns/pkt), NOT 10 + 100 = 110.0.
+    assert!((snap.total_cycles_per_pkt - 11.0).abs() < 1e-6);
+    assert!((snap.total_ns_per_pkt - 5.5).abs() < 1e-6);
+
+    // Parse consumes 10x more total CPU than Fib, so Parse must rank first.
+    assert_eq!(snap.stages[0].stage, "parse");
+    assert_eq!(snap.stages[1].stage, "fib");
+
+    // Fallback when Parse has 0 packets: use RxPoll as common ingress population.
+    hub.reset();
+    hub.record_stage(0, ProfileStage::RxPoll, 50, 520);
+    hub.record_stage(0, ProfileStage::Fib, 2, 220);
+    let rx_snap = hub.snapshot(1_600_000_000);
+    // total_corrected = 500 + 200 = 700 across 50 RxPoll packets -> 14.0 cyc/pkt.
+    assert!((rx_snap.total_cycles_per_pkt - 14.0).abs() < 1e-6);
+    assert_eq!(rx_snap.stages[0].stage, "rx_poll");
+}

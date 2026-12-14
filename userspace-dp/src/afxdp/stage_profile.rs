@@ -608,8 +608,8 @@ impl StageProfileHub {
     }
 
     /// Aggregate per-stage stats across all workers with calibrated overhead
-    /// subtraction and per-packet CPU-share percentages (accurate regardless of
-    /// stride or per-stage packet counts).
+    /// subtraction, total-CPU share weighted by `corrected_cycles`, and
+    /// ingress-normalized total cycles/ns per packet.
     pub(crate) fn snapshot_with_mask(
         &self,
         now_ns: u64,
@@ -620,8 +620,10 @@ impl StageProfileHub {
         let overhead = cal.bracket_overhead_ticks;
 
         let mut rows = Vec::with_capacity(ProfileStage::COUNT);
-        let mut total_cycles_per_pkt = 0.0;
-        let mut total_ns_per_pkt = 0.0;
+        let mut total_corrected: u64 = 0;
+        let mut parse_packets: u64 = 0;
+        let mut rx_poll_packets: u64 = 0;
+        let mut max_stage_packets: u64 = 0;
 
         for stage in ProfileStage::ALL {
             let idx = stage as usize;
@@ -641,8 +643,15 @@ impl StageProfileHub {
                 0.0
             };
             let ns_per_pkt = cal.ticks_to_ns(cycles_per_pkt);
-            total_cycles_per_pkt += cycles_per_pkt;
-            total_ns_per_pkt += ns_per_pkt;
+            total_corrected = total_corrected.saturating_add(corrected);
+            if stage == ProfileStage::Parse {
+                parse_packets = packets;
+            } else if stage == ProfileStage::RxPoll {
+                rx_poll_packets = packets;
+            }
+            if packets > max_stage_packets {
+                max_stage_packets = packets;
+            }
             rows.push(StageProfileRow {
                 stage: stage.as_str(),
                 calls,
@@ -655,15 +664,31 @@ impl StageProfileHub {
             });
         }
 
-        if total_cycles_per_pkt > 0.0 {
+        if total_corrected > 0 {
+            let denom = total_corrected as f64;
             for row in &mut rows {
-                row.cpu_share_pct = (row.cycles_per_pkt * 100.0) / total_cycles_per_pkt;
+                row.cpu_share_pct = ((row.corrected_cycles as f64) * 100.0) / denom;
             }
         }
+        let base_packets = if parse_packets > 0 {
+            parse_packets
+        } else if rx_poll_packets > 0 {
+            rx_poll_packets
+        } else {
+            max_stage_packets
+        };
+        let total_cycles_per_pkt = if base_packets > 0 {
+            (total_corrected as f64) / (base_packets as f64)
+        } else {
+            0.0
+        };
+        let total_ns_per_pkt = cal.ticks_to_ns(total_cycles_per_pkt);
         rows.sort_by(|a, b| {
-            b.cycles_per_pkt
-                .partial_cmp(&a.cycles_per_pkt)
-                .unwrap_or(std::cmp::Ordering::Equal)
+            b.corrected_cycles.cmp(&a.corrected_cycles).then_with(|| {
+                b.cycles_per_pkt
+                    .partial_cmp(&a.cycles_per_pkt)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
         });
 
         let unit = if cal.clock_source == ClockSource::Tsc {
