@@ -53,6 +53,41 @@ case "$MODE" in
 			fi
 			echo "PASS  runlab.sh preserves SKIP (rc=77) when unprivileged"
 		fi
+		# Verify make clean only deletes stray xpf-e2e-* namespaces and never
+		# touches unrelated host interfaces such as xe0 / xe0.100 / xe0foo.
+		tmp_clean=$(mktemp -d)
+		trap 'rm -rf "$tmp_clean"' EXIT
+		mkdir -p "$tmp_clean/bin"
+		cat >"$tmp_clean/bin/ip" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_IP_LOG"
+case "$*" in
+	"netns list")
+		printf 'xpf-e2e-99999-cli (id: 1)\nunrelated-ns (id: 2)\n'
+		;;
+	"-o link show")
+		printf '1: lo: <LOOPBACK,UP>\n2: xe0: <BROADCAST,UP>\n3: xe0.100@xe0: <BROADCAST,UP>\n4: xe0foo: <BROADCAST,UP>\n'
+		;;
+esac
+EOF
+		chmod +x "$tmp_clean/bin/ip"
+		FAKE_IP_LOG="$tmp_clean/ip.log" PATH="$tmp_clean/bin:$PATH" make -s -C "$HERE" clean >/dev/null
+		if ! grep -qx 'netns del xpf-e2e-99999-cli' "$tmp_clean/ip.log"; then
+			echo "FAIL  make clean did not delete owned xpf-e2e-* namespace" >&2
+			exit 1
+		fi
+		if grep -q 'unrelated-ns' "$tmp_clean/ip.log"; then
+			echo "FAIL  make clean touched unrelated namespace" >&2
+			exit 1
+		fi
+		if grep -Eq 'link del|xe0' "$tmp_clean/ip.log"; then
+			echo "FAIL  make clean attempted to delete host interface(s): $(cat "$tmp_clean/ip.log")" >&2
+			exit 1
+		fi
+		rm -rf "$tmp_clean"
+		trap - EXIT
+		echo "PASS  make clean scopes deletion strictly to xpf-e2e-* namespaces"
+
 		echo "synthetic-e2e selftest: ALL CHECKS PASSED"
 		;;
 	all)

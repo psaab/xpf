@@ -3,7 +3,7 @@
 #   make selftest     Run unprivileged harness & packet-crafter self-tests (<5s)
 #   sudo make         Run every live netns/veth forwarding scenario (<60s)
 #   make list         List all scenarios
-#   sudo make clean   Remove any stray xpf-e2e-* namespaces or veth links
+#   sudo make clean   Remove any stray xpf-e2e-* namespaces
 
 TESTS := $(sort $(dir $(wildcard [0-9][0-9]-*/run.sh)))
 TESTS := $(TESTS:/=)
@@ -38,10 +38,7 @@ $(TESTS):
 	@$(RUN) "$@"
 
 clean:
-	@echo "cleaning stray xpf-e2e-* namespaces and links"
+	@echo "cleaning stray xpf-e2e-* namespaces"
 	@for ns in $$(ip netns list 2>/dev/null | awk '{print $$1}' | grep -E '^xpf-e2e-' || true); do \
 	  ip netns del "$$ns" 2>/dev/null || true; \
-	done
-	@for l in $$(ip -o link show 2>/dev/null | awk -F': ' '{print $$2}' | sed 's/@.*//' | grep -E '^xe[0-9]' || true); do \
-	  ip link del "$$l" 2>/dev/null || true; \
 	done
