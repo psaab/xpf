@@ -52,8 +52,9 @@ func (m *Manager) PBAImportSyncLeases(records []PBABlockSyncWire) (uint64, error
 	} else {
 		m.lastPBASyncLeases = nil
 	}
+	m.pbaSyncHasSnapshot = true
 	if m.proc == nil {
-		m.pbaSyncPending = len(m.lastPBASyncLeases) > 0
+		m.pbaSyncPending = true
 		return 0, errors.New("userspace dataplane helper not running")
 	}
 	imported, err := m.sendPBASyncImportLocked(records)
@@ -99,13 +100,15 @@ func (m *Manager) sendPBASyncImportLocked(records []PBABlockSyncWire) (uint64, e
 	return total, nil
 }
 
-// replayCachedPBALeasesLocked replays cached HA PBA leases after a helper
-// respawn once the config snapshot has been published (#19581).
+// replayCachedPBALeasesLocked replays the cached authoritative HA PBA lease
+// snapshot (including an authoritative empty flush, #19745) after a transient
+// RPC failure or helper respawn once the config snapshot has been published
+// (#19581).
 func (m *Manager) replayCachedPBALeasesLocked() {
 	if m.proc == nil {
 		return
 	}
-	if len(m.lastPBASyncLeases) == 0 {
+	if !m.pbaSyncHasSnapshot {
 		m.pbaSyncPending = false
 		return
 	}

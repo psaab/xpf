@@ -219,9 +219,12 @@ type Manager struct {
 	lastLBSync    *LBSyncRequest
 	lbSyncPending bool
 	// lastPBASyncLeases caches the most recent HA-replicated CGNAT PBA block
-	// lease set (#19581) so helper restarts automatically replay it. Guarded by mu.
-	lastPBASyncLeases []PBABlockSyncWire
-	pbaSyncPending    bool
+	// lease set (#19581) so helper restarts automatically replay it.
+	// pbaSyncHasSnapshot distinguishes an authoritative empty full-set flush
+	// from never having received a snapshot (#19745). Guarded by mu.
+	lastPBASyncLeases  []PBABlockSyncWire
+	pbaSyncHasSnapshot bool
+	pbaSyncPending     bool
 	// lastEvpnDomains caches the most recent EVPN Type-2/Type-3 FDB push (#19576)
 	// so snapshot rebuilds and helper crash-restarts replay it automatically. Guarded by mu.
 	lastEvpnDomains []EvpnDomainSyncSnapshot
