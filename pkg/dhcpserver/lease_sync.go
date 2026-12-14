@@ -723,7 +723,7 @@ func (m *Manager) getSyncLeasesWithSource(ctx context.Context, family int, now t
 	if family == 6 {
 		unit = kea6Svc
 	}
-	active, stateErr := m.unitActive(unit)
+	active, stateErr := m.queryUnitActiveForStop(unit)
 	if stateErr != nil {
 		return nil, false, fmt.Errorf("kea v%d lease read: socket=%v; query %s state: %w", family, socketErr, unit, stateErr)
 	}
@@ -1058,7 +1058,7 @@ func (m *Manager) withQuiescedPreSeedForGen(ctx context.Context, applyGen uint64
 		if family == 6 {
 			unit = kea6Svc
 		}
-		active, err := m.unitActive(unit)
+		active, err := m.queryUnitActiveForStop(unit)
 		if err != nil {
 			return fmt.Errorf("pre-seed v%d: check Kea state after dhcp-disable failure: %w", family, err)
 		}

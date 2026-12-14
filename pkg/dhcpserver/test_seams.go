@@ -48,6 +48,14 @@ func (m *Manager) SetUnitActiveForTesting(fn func(unit string) (bool, error)) {
 	m.unitActive = fn
 }
 
+// SetUnitStateForTesting overrides the raw systemd unit-state query seam so
+// tests can exercise distinct states such as "active" vs "deactivating" vs
+// "inactive" (#19760).
+func (m *Manager) SetUnitStateForTesting(fn func(unit string) (string, error)) {
+	m.unitActive = nil
+	m.unitState = fn
+}
+
 // SetLeaseSyncSeamsForTesting injects the #2239 lease-sync test seams: a
 // fake control-socket dialer (a stub Kea server can implement the lease_cmds
 // wire), per-family control-socket paths, and per-family memfile paths. Any

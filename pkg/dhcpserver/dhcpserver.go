@@ -54,22 +54,12 @@ func runSystemctl(args ...string) error {
 	return nil
 }
 
-// unitIsActive reports whether a systemd unit is active (or on its way
-// up) by querying `systemctl is-active`. It returns (active, err):
-//
-//   - A recognized state string on stdout is an authoritative answer,
-//     regardless of exit code. `systemctl is-active` exits non-zero for
-//     an inactive/failed/unknown unit but still prints the state, so
-//     that expected ExitError is NOT a query failure — active is
-//     reported (true/false) with a nil error.
-//   - No recognized state string (empty/garbled output, a missing
-//     systemctl binary, a context timeout/kill) means the query could
-//     NOT determine the unit's state. That is returned as a non-nil
-//     error so callers fail CLOSED (#4870) instead of silently mapping
-//     the uncertainty to "inactive" — which let a transient is-active
-//     failure skip a restart/stop and report the commit as successful
-//     while stale/removed Kea policy kept being served.
-func unitIsActive(unit string) (bool, error) {
+// queryUnitState runs `systemctl is-active <unit>` and returns the recognized
+// systemd unit state string ("active", "activating", "reloading",
+// "deactivating", "inactive", "failed", "unknown", "maintenance"). An
+// unrecognized/empty output, missing binary, or timeout returns a non-nil error
+// so callers fail closed (#4870, #19760).
+func queryUnitState(unit string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), systemctlTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "systemctl", "is-active", unit)
@@ -77,26 +67,55 @@ func unitIsActive(unit string) (bool, error) {
 	out, runErr := cmd.Output()
 	state := strings.TrimSpace(string(out))
 	switch state {
-	case "active", "activating", "reloading", "deactivating":
-		// "deactivating" counts as active-for-stop (Codex review on PR
-		// #1835): a previous daemon or external restart job can be
-		// mid-stop with a queued start behind it — skipping the stop
-		// here would let that queued start resurrect Kea after this
-		// commit removed its config. An extra stop on a unit that was
-		// going down anyway is harmless.
-		return true, nil
-	case "inactive", "failed", "unknown", "maintenance":
-		// A definitive not-active answer. `systemctl is-active` prints
-		// these to stdout and exits non-zero, so runErr here is the
-		// expected ExitError, not a query failure — discard it.
-		return false, nil
+	case "active", "activating", "reloading", "deactivating",
+		"inactive", "failed", "unknown", "maintenance":
+		// A recognized state string on stdout is authoritative regardless of
+		// systemctl's non-zero exit code for non-active states.
+		return state, nil
 	}
-	// No recognized state: the query itself failed. Surface the reason
-	// so the caller can fail closed rather than assume "inactive".
 	if runErr == nil {
 		runErr = fmt.Errorf("unrecognized output %q", state)
 	}
-	return false, fmt.Errorf("systemctl is-active %s: %w", unit, runErr)
+	return "", fmt.Errorf("systemctl is-active %s: %w", unit, runErr)
+}
+
+func unitStateActiveForStop(state string) (bool, error) {
+	switch state {
+	case "active", "activating", "reloading", "deactivating":
+		// "deactivating" counts as active-for-stop (Codex review on PR #1835):
+		// a previous daemon or external restart job can be mid-stop with a
+		// queued start behind it — skipping stop here could let that queued
+		// start resurrect Kea after config removal.
+		return true, nil
+	case "inactive", "failed", "unknown", "maintenance":
+		return false, nil
+	default:
+		return false, fmt.Errorf("unrecognized systemd unit state %q", state)
+	}
+}
+
+func unitStateHealthyForDesired(state string) (bool, error) {
+	switch state {
+	case "active", "activating", "reloading":
+		return true, nil
+	case "deactivating", "inactive", "failed", "unknown", "maintenance":
+		// #19760: a "deactivating" unit is stopping and has no guaranteed
+		// start behind it. Desired-service reconciliation must NOT skip
+		// restart or publish healthy lease authority for a stopping unit.
+		return false, nil
+	default:
+		return false, fmt.Errorf("unrecognized systemd unit state %q", state)
+	}
+}
+
+// unitIsActive reports whether a systemd unit is active-for-stop (including
+// "deactivating") by querying `systemctl is-active` (#4870, #19760).
+func unitIsActive(unit string) (bool, error) {
+	state, err := queryUnitState(unit)
+	if err != nil {
+		return false, err
+	}
+	return unitStateActiveForStop(state)
 }
 
 const (
@@ -151,6 +170,7 @@ type Manager struct {
 	// Seams for tests (see test_seams.go). Production instances get
 	// the package-level implementations from New().
 	runSystemctl func(args ...string) error
+	unitState    func(unit string) (string, error)
 	unitActive   func(unit string) (bool, error)
 	warn         func(msg string, args ...any)
 
@@ -348,9 +368,39 @@ func New() *Manager {
 		confPath4:    kea4Config,
 		confPath6:    kea6Config,
 		runSystemctl: runSystemctl,
-		unitActive:   unitIsActive,
+		unitState:    queryUnitState,
 		warn:         slog.Warn,
 	}
+}
+
+func (m *Manager) queryUnitActiveForStop(unit string) (bool, error) {
+	if m.unitActive != nil {
+		return m.unitActive(unit)
+	}
+	fn := m.unitState
+	if fn == nil {
+		fn = queryUnitState
+	}
+	state, err := fn(unit)
+	if err != nil {
+		return false, err
+	}
+	return unitStateActiveForStop(state)
+}
+
+func (m *Manager) queryUnitHealthyForDesired(unit string) (bool, error) {
+	if m.unitActive != nil {
+		return m.unitActive(unit)
+	}
+	fn := m.unitState
+	if fn == nil {
+		fn = queryUnitState
+	}
+	state, err := fn(unit)
+	if err != nil {
+		return false, err
+	}
+	return unitStateHealthyForDesired(state)
 }
 
 // Apply reconciles the Kea DHCP servers with the xpf DHCP server
@@ -884,7 +934,7 @@ func (m *Manager) applyAsyncWorker() {
 // unverified enforcement.
 func (m *Manager) reconcileFamilyRestart(svc string, rendered []byte, appliedConfig *[]byte) (error, bool) {
 	var errs []error
-	active, qerr := m.unitActive(svc)
+	healthy, qerr := m.queryUnitHealthyForDesired(svc)
 	if qerr != nil {
 		errs = append(errs, fmt.Errorf("query %s active state: %w", svc, qerr))
 		slog.Warn("could not query Kea unit state; restarting to enforce config",
@@ -892,11 +942,11 @@ func (m *Manager) reconcileFamilyRestart(svc string, rendered []byte, appliedCon
 	}
 
 	// A sibling family's apply failure can cause the converger to retry this
-	// family too, and an unchanged commit on an active unit needs no churn.
-	// Do not restart an active unit when its exact rendered config was already
-	// loaded successfully; an inactive, failed, or uncertain unit still follows
-	// the enforcement path.
-	if qerr == nil && active && bytes.Equal(rendered, *appliedConfig) {
+	// family too, and an unchanged commit on a healthy active unit needs no
+	// churn. Do not restart a healthy unit when its exact rendered config was
+	// already loaded successfully; a deactivating, inactive, failed, or
+	// uncertain unit still follows the enforcement path (#19385, #19760).
+	if qerr == nil && healthy && bytes.Equal(rendered, *appliedConfig) {
 		return nil, true
 	}
 	if err := m.restartClearingStartLimit(svc); err != nil {
@@ -960,7 +1010,7 @@ func (m *Manager) clearFamilyLocked(svc, confPath string) error {
 		m.appliedConfig6 = nil
 	}
 	var errs []error
-	active, qerr := m.unitActive(svc)
+	active, qerr := m.queryUnitActiveForStop(svc)
 	if qerr != nil {
 		errs = append(errs, fmt.Errorf("query %s active state: %w", svc, qerr))
 		slog.Warn("could not query Kea unit state; stopping to enforce removal",
@@ -1002,8 +1052,8 @@ func (m *Manager) IsRunning() bool {
 	// A query error is treated as not-running for this status reporter: a
 	// unit whose state cannot be determined must not be reported as an
 	// active DHCP server (#4870).
-	a4, _ := m.unitActive(kea4Svc)
-	a6, _ := m.unitActive(kea6Svc)
+	a4, _ := m.queryUnitHealthyForDesired(kea4Svc)
+	a6, _ := m.queryUnitHealthyForDesired(kea6Svc)
 	return a4 || a6
 }
 
