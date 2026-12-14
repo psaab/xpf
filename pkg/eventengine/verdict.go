@@ -32,9 +32,13 @@ type probeVerdictKey struct {
 
 // probeVerdictState records the latest monotonic sequence numbers for
 // opposing test-level verdicts observed on one RPM probe (#19381).
+// evictedBeforeSeq records the highest evicted verdict sequence at the moment
+// this map entry was created, so re-creating an evicted key cannot revive an
+// action stamped at or before the eviction boundary (#19754).
 type probeVerdictState struct {
 	lastFailedSeq    uint64
 	lastCompletedSeq uint64
+	evictedBeforeSeq uint64
 }
 
 // maxSeq returns the most recent verdict sequence recorded for this probe.
@@ -60,8 +64,9 @@ type parkedDirection struct {
 // commit cannot erase the failure verdict that supersedes a restore policy's
 // parked ping_test_completed edge.
 type probeVerdictTracker struct {
-	seq     uint64
-	byProbe map[probeVerdictKey]probeVerdictState
+	seq           uint64
+	evictedMaxSeq uint64
+	byProbe       map[probeVerdictKey]probeVerdictState
 }
 
 // opposingVerdictEvent returns the opposing RPM test-level verdict event for
@@ -90,12 +95,16 @@ func (e *Engine) recordProbeVerdictLocked(ev rpm.Event) uint64 {
 		e.verdicts.byProbe = make(map[probeVerdictKey]probeVerdictState)
 	}
 	key := probeVerdictKey{owner: ev.TestOwner, test: ev.TestName}
-	if _, exists := e.verdicts.byProbe[key]; !exists && len(e.verdicts.byProbe) >= maxTrackedProbeVerdicts {
+	_, exists := e.verdicts.byProbe[key]
+	if !exists && len(e.verdicts.byProbe) >= maxTrackedProbeVerdicts {
 		e.evictOldestProbeVerdictLocked()
 	}
 	e.verdicts.seq++
 	seq := e.verdicts.seq
 	st := e.verdicts.byProbe[key]
+	if !exists {
+		st.evictedBeforeSeq = e.verdicts.evictedMaxSeq
+	}
 	if ev.Name == "ping_test_failed" {
 		st.lastFailedSeq = seq
 	} else {
@@ -120,13 +129,17 @@ func (e *Engine) evictOldestProbeVerdictLocked() {
 		}
 	}
 	if !first {
+		if oldestSeq > e.verdicts.evictedMaxSeq {
+			e.verdicts.evictedMaxSeq = oldestSeq
+		}
 		delete(e.verdicts.byProbe, oldestKey)
 	}
 }
 
 // isVerdictSupersededLocked reports whether an action triggered by evName on
 // (owner, test) at verdictSeq has been superseded by a newer opposing verdict
-// for the same probe (#19381). Caller must hold e.mu.
+// for the same probe (#19381), or invalidated because its verdict record was
+// evicted from the bounded tracker (#19754). Caller must hold e.mu.
 func (e *Engine) isVerdictSupersededLocked(evName, owner, test string, verdictSeq uint64) bool {
 	if verdictSeq == 0 {
 		return false
@@ -137,7 +150,14 @@ func (e *Engine) isVerdictSupersededLocked(evName, owner, test string, verdictSe
 	}
 	st, ok := e.verdicts.byProbe[probeVerdictKey{owner: owner, test: test}]
 	if !ok {
-		return false
+		// verdictSeq > 0 always created an entry in byProbe; its absence means
+		// the entry was evicted while this action was pending. Fail closed so
+		// eviction cannot erase an opposing-verdict proof and revive stale work.
+		return true
+	}
+	if verdictSeq <= st.evictedBeforeSeq {
+		// Entry was re-created after an eviction that covered verdictSeq.
+		return true
 	}
 	if opp == "ping_test_failed" {
 		return st.lastFailedSeq > verdictSeq
