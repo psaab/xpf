@@ -395,6 +395,7 @@ func buildRouteSnapshotsWithRGPrimary(cfg *config.Config, interfaces []Interface
 	staticNHIfaces := newStaticNextHopInterfaceIndex19366(cfg, interfaces)
 	// helperRefused selects the partition this call publishes: false for the
 	// ordinary pass below, true for the #12507 pass after applyRouteOverlay.
+	var skippedRecursiveWCMP map[string][]skippedRecursiveStaticWCMP
 	addRoutes := func(table, family string, routes []*config.StaticRoute, instanceName, instanceType string, helperRefused bool) {
 		for _, route := range routes {
 			if route == nil {
@@ -428,6 +429,9 @@ func buildRouteSnapshotsWithRGPrimary(cfg *config.Config, interfaces []Interface
 				// resolve with ifindex 0 and suppress the kernel's resolved
 				// copy in the learned-route gap fill (#11317). Mixed rows stay:
 				// Rust's live selection can still use a resolvable member.
+				// #19730: retain weighted tiers so addLearnedRouteSnapshots
+				// preserves authored WCMP weights on FRR's resolved legs.
+				recordSkippedRecursiveWCMP(&skippedRecursiveWCMP, tableName, familyName, route)
 				continue
 			}
 			base := RouteSnapshot{
@@ -706,7 +710,7 @@ func buildRouteSnapshotsWithRGPrimary(cfg *config.Config, interfaces []Interface
 	// Do not restate the position as a safety property: it is not one, and a
 	// comment claiming a guarantee the code does not depend on is how the
 	// next reader stops looking for the guarantee that matters.
-	capped, suppressedMTUs, err := addLearnedRouteSnapshots(cfg, out, addSnapshot)
+	capped, suppressedMTUs, err := addLearnedRouteSnapshotsWithRecursiveWCMP(cfg, out, skippedRecursiveWCMP, addSnapshot)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1751,6 +1755,10 @@ func routeNextHopsMatchByMeaning(cfg *config.Config, a, b []string) bool {
 // identifies existing snapshots whose forwarding path matched a suppressed
 // learned route; callers apply it after additions.
 func addLearnedRouteSnapshots(cfg *config.Config, existing []RouteSnapshot, addSnapshot func(RouteSnapshot)) (bool, map[int]int, error) {
+	return addLearnedRouteSnapshotsWithRecursiveWCMP(cfg, existing, nil, addSnapshot)
+}
+
+func addLearnedRouteSnapshotsWithRecursiveWCMP(cfg *config.Config, existing []RouteSnapshot, skippedRecursiveWCMP map[string][]skippedRecursiveStaticWCMP, addSnapshot func(RouteSnapshot)) (bool, map[int]int, error) {
 	if learnedRouteImportFn == nil {
 		return false, nil, nil
 	}
@@ -1937,6 +1945,17 @@ func addLearnedRouteSnapshots(cfg *config.Config, existing []RouteSnapshot, addS
 				continue
 			}
 		}
+		weights := nonDefaultRouteWeights(lr.NextHopWeights)
+		if len(skippedRecursiveWCMP) > 0 && lr.Protocol == "static" &&
+			!lr.Discard && !lr.Reject && len(lr.NextHops) > 1 {
+			if candidates := skippedRecursiveWCMP[key]; len(candidates) > 0 {
+				if joined := joinRecursiveStaticWCMPWeights(
+					cfg, table, family, dest, lr.NextHops, candidates, existing, sorted, instByTableID,
+				); len(joined) == len(lr.NextHops) {
+					weights = nonDefaultRouteWeights(joined)
+				}
+			}
+		}
 		addSnapshot(RouteSnapshot{
 			Table:           table,
 			Family:          family,
@@ -1945,7 +1964,7 @@ func addLearnedRouteSnapshots(cfg *config.Config, existing []RouteSnapshot, addS
 			Reject:          lr.Reject,
 			ClusterTerminal: allowClusterTerminalSnapshot19081(cfg, lr, family),
 			NextHops:        lr.NextHops,
-			NextHopWeights:  nonDefaultRouteWeights(lr.NextHopWeights),
+			NextHopWeights:  weights,
 			Preference:      learnedPreference,
 			MTU:             lr.MTU,
 		})
