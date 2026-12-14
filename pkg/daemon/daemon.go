@@ -711,6 +711,10 @@ type Daemon struct {
 	// flowStateMu linearizes callback/open decision-state access with
 	// carry+publish so a close cannot mutate only the pre-swap copy.
 	flowStateMu sync.Mutex
+	// flowRoutingSnap caches a bounded forwarding/routing snapshot for IPFIX
+	// metadata enrichment (next-hop, ingress VRF ID, local AS) without hot-path
+	// netlink syscalls (#19701).
+	flowRoutingSnap atomic.Pointer[flowRoutingSnapshot]
 	// #9166: single-flight lifecycle of the autonomous flow-exporter build
 	// retry. reconcileFlowExporters runs only from the apply tail and the boot
 	// block, so before this the retry cadence was "the next commit" — which on

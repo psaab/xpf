@@ -88,6 +88,10 @@ type routeMaskCache struct {
 	// deterministic resolver without touching the kernel routing table. The
 	// ifindex scopes the lookup to that interface's VRF table (#3744).
 	lookup func(ip net.IP, ifindex int) (uint8, bool)
+	// lookupMeta is the production FIB query returning mask plus next-hop and
+	// VRF table ID from the same background RTM_GETROUTE (#19701). Ignored
+	// when a test injects lookup directly.
+	lookupMeta func(ip net.IP, ifindex int) (routeMeta, bool)
 
 	// maxInflight bounds concurrent background FIB lookups (#3743). 0 selects
 	// defaultRouteMaskInflight. See scheduleLookupLocked.
@@ -109,8 +113,16 @@ type routeMaskCache struct {
 	afterPopulate func()
 }
 
+type routeMeta struct {
+	mask    uint8
+	nextHop net.IP
+	vrfID   uint32
+}
+
 type routeMaskEntry struct {
 	mask    uint8
+	nextHop net.IP
+	vrfID   uint32
 	ok      bool
 	expires time.Time
 }
@@ -169,10 +181,40 @@ func newRouteMaskCache(ttl time.Duration) *routeMaskCache {
 		ttl:         ttl,
 		maxSize:     routeMaskCacheMax,
 		maxInflight: defaultRouteMaskInflight,
-		lookup:      fibMatchMask,
+		lookupMeta:  fibMatchMeta,
 		entries:     make(map[routeMaskKey]routeMaskEntry),
 		pending:     make(map[routeMaskKey]struct{}),
 	}
+}
+
+// RouteMetaLookup returns cached next-hop IP and ingress VRF table ID for
+// (ip, ifindex) from the shared bounded FIB cache without performing any
+// synchronous netlink syscall on the calling goroutine (#19701). On a cache
+// miss it schedules a bounded background lookup and returns (nil, 0, false).
+func RouteMetaLookup(ip net.IP, ifindex int) (nextHop net.IP, vrfID uint32, ok bool) {
+	return routeMaskCacheFor(defaultRouteMaskTTL).resolveMeta(ip, ifindex)
+}
+
+func (c *routeMaskCache) resolveMeta(ip net.IP, ifindex int) (net.IP, uint32, bool) {
+	if ip == nil {
+		return nil, 0, false
+	}
+	ip16 := ip.To16()
+	if ip16 == nil {
+		return nil, 0, false
+	}
+	key := routeMaskKey{ifindex: uint32(ifindex), ip: string(ip16)}
+	now := time.Now()
+
+	c.mu.Lock()
+	if e, found := c.entries[key]; found && now.Before(e.expires) {
+		nh, vrf, ok := e.nextHop, e.vrfID, e.ok
+		c.mu.Unlock()
+		return nh, vrf, ok
+	}
+	c.scheduleLookupLocked(key, ip16, ifindex)
+	c.mu.Unlock()
+	return nil, 0, false
 }
 
 // RouteMaskCacheStats returns a snapshot of activity for the process-wide
@@ -238,7 +280,7 @@ func (c *routeMaskCache) resolve(ip net.IP, ifindex int) (uint8, bool) {
 // slice may be reused after resolve() returns. ifindex scopes the FIB lookup to
 // the flow's VRF table (#3744). The caller holds c.mu. #3743.
 func (c *routeMaskCache) scheduleLookupLocked(key routeMaskKey, ip16 net.IP, ifindex int) {
-	if c.lookup == nil {
+	if c.lookup == nil && c.lookupMeta == nil {
 		return
 	}
 	if c.pending == nil {
@@ -266,13 +308,19 @@ func (c *routeMaskCache) scheduleLookupLocked(key routeMaskKey, ip16 net.IP, ifi
 // the goroutine body scheduled by scheduleLookupLocked; the netlink round-trip
 // happens here, entirely off the EventReader callback path. #3743.
 func (c *routeMaskCache) populate(key routeMaskKey, ip net.IP, ifindex int) {
-	mask, ok := c.lookup(ip, ifindex)
+	var meta routeMeta
+	var ok bool
+	if c.lookup != nil {
+		meta.mask, ok = c.lookup(ip, ifindex)
+	} else if c.lookupMeta != nil {
+		meta, ok = c.lookupMeta(ip, ifindex)
+	}
 	if !ok {
 		c.lookupErrors.Add(1)
 	}
 	now := time.Now()
 	c.mu.Lock()
-	c.storeLocked(key, mask, ok, now)
+	c.storeMetaLocked(key, meta, ok, now)
 	delete(c.pending, key)
 	if c.inflight > 0 {
 		c.inflight--
@@ -287,8 +335,18 @@ func (c *routeMaskCache) populate(key routeMaskKey, ip net.IP, ifindex int) {
 // storeLocked bounds the cache then inserts a resolved entry. The caller holds
 // c.mu.
 func (c *routeMaskCache) storeLocked(key routeMaskKey, mask uint8, ok bool, now time.Time) {
+	c.storeMetaLocked(key, routeMeta{mask: mask}, ok, now)
+}
+
+func (c *routeMaskCache) storeMetaLocked(key routeMaskKey, meta routeMeta, ok bool, now time.Time) {
 	c.evictLocked(key, now)
-	c.entries[key] = routeMaskEntry{mask: mask, ok: ok, expires: now.Add(c.ttl)}
+	c.entries[key] = routeMaskEntry{
+		mask:    meta.mask,
+		nextHop: meta.nextHop,
+		vrfID:   meta.vrfID,
+		ok:      ok,
+		expires: now.Add(c.ttl),
+	}
 }
 
 // evictLocked bounds the cache before an insert. It is a no-op until the map is
@@ -408,25 +466,51 @@ func vrfOifForIfindex(ifindex int) int {
 // the main-table lookup, bit-identical for single-VRF/default deployments.
 // ifindex==0 omits RTA_OIF as well (pre-#3744 main-table behaviour).
 func fibMatchMask(ip net.IP, ifindex int) (uint8, bool) {
+	meta, ok := fibMatchMeta(ip, ifindex)
+	return meta.mask, ok
+}
+
+func fibMatchMeta(ip net.IP, ifindex int) (routeMeta, bool) {
 	opts := &netlink.RouteGetOptions{FIBMatch: true}
-	if oif := vrfOifForIfindex(ifindex); oif > 0 {
+	oif := vrfOifForIfindex(ifindex)
+	if oif > 0 {
 		opts.OifIndex = oif
 	}
 	routes, err := routeLookupWithOptions(ip, opts)
 	if err != nil || len(routes) == 0 {
-		return 0, false
+		return routeMeta{}, false
+	}
+	r0 := routes[0]
+	var meta routeMeta
+	// Extract next-hop gateway from the primary route or first ECMP path.
+	if len(r0.Gw) > 0 {
+		meta.nextHop = append(net.IP(nil), r0.Gw...)
+	} else if len(r0.MultiPath) > 0 && len(r0.MultiPath[0].Gw) > 0 {
+		meta.nextHop = append(net.IP(nil), r0.MultiPath[0].Gw...)
+	}
+	// Extract VRF table ID: ignore main (254) and local (255) tables so default
+	// routing-instance traffic reports VRF 0.
+	if r0.Table > 0 && r0.Table != 254 && r0.Table != 255 {
+		meta.vrfID = uint32(r0.Table)
+	} else if oif > 0 {
+		if master, err := routeMasterLinkByIndex(oif); err == nil {
+			if vrf, ok := master.(*netlink.Vrf); ok && vrf.Table > 0 && vrf.Table != 254 && vrf.Table != 255 {
+				meta.vrfID = vrf.Table
+			}
+		}
 	}
 	// RouteGet may return multiple ECMP nexthops for ONE matched prefix; they
 	// all share the same Dst, so the first entry's Dst is authoritative.
-	dst := routes[0].Dst
+	dst := r0.Dst
 	if dst == nil {
 		// No Dst reported (kernel without FIB_MATCH support, or a cache route):
 		// the route covers the whole family — treat as default (/0).
-		return 0, true
+		return meta, true
 	}
 	ones, _ := dst.Mask.Size()
 	if ones < 0 || ones > 128 {
-		return 0, false
+		return routeMeta{}, false
 	}
-	return uint8(ones), true
+	meta.mask = uint8(ones)
+	return meta, true
 }

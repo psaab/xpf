@@ -507,6 +507,9 @@ func (ff *flowFamily) newExporter(ec *flowexport.ExportConfig) (flowExporter, er
 	if ec.IfNameProvider == nil {
 		ec.IfNameProvider = flowexport.DefaultIfNameProvider
 	}
+	if ec.MetadataEnricher == nil && ff.d != nil {
+		ec.MetadataEnricher = ff.d.enrichFlowRoutingMetadata
+	}
 	e, err := flowexport.NewIPFIXExporter(ec)
 	if err != nil {
 		return nil, err
@@ -560,7 +563,11 @@ func flowFailedKey(family string, ec *flowexport.ExportConfig) string {
 // post-EventReader boot block is what first starts the exporters; the
 // apply-path call handles every later commit.
 func (d *Daemon) reconcileFlowExporters(cfg *config.Config) bool {
-	if cfg == nil || d.eventReader == nil || d.daemonCtx == nil {
+	if cfg == nil {
+		return false
+	}
+	d.updateFlowRoutingSnapshot(cfg)
+	if d.eventReader == nil || d.daemonCtx == nil {
 		return false
 	}
 	changed := false
