@@ -957,9 +957,13 @@ pub(crate) fn handle_stream(
                 request.pba_sync_limit,
                 &mut response,
             ),
-            "pba_sync_import" => {
-                cgnat::pba_sync_import(&mut guard, &request.pba_sync_import, &mut response)
-            }
+            "pba_sync_import" => cgnat::pba_sync_import(
+                &mut guard,
+                &request.pba_sync_import,
+                request.pba_sync_snapshot_begin,
+                request.pba_sync_snapshot_end,
+                &mut response,
+            ),
             "nat_log_drain" => {
                 cgnat::nat_log_drain(&mut guard, request.nat_log_drain_max, &mut response)
             }

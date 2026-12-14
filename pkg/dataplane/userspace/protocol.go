@@ -914,10 +914,12 @@ type ControlRequest struct {
 	// #19575: optional bridge-domain filter for L2 control verbs.
 	BridgeDomain *string `json:"bridge_domain,omitempty"`
 	// #19581: CGNAT PBA HA block lease sync (paged) and attribution log drain verbs.
-	PBASyncImport  []PBABlockSyncWire `json:"pba_sync_import,omitempty"`
-	PBASyncCursor  uint32             `json:"pba_sync_cursor,omitempty"`
-	PBASyncLimit   uint32             `json:"pba_sync_limit,omitempty"`
-	NATLogDrainMax uint32             `json:"nat_log_drain_max,omitempty"`
+	PBASyncImport        []PBABlockSyncWire `json:"pba_sync_import,omitempty"`
+	PBASyncCursor        uint32             `json:"pba_sync_cursor,omitempty"`
+	PBASyncLimit         uint32             `json:"pba_sync_limit,omitempty"`
+	PBASyncSnapshotBegin bool               `json:"pba_sync_snapshot_begin,omitempty"`
+	PBASyncSnapshotEnd   bool               `json:"pba_sync_snapshot_end,omitempty"`
+	NATLogDrainMax       uint32             `json:"nat_log_drain_max,omitempty"`
 	// #19576: dynamic EVPN domain state pushed by `sync_evpn_fdb`.
 	EvpnDomains []EvpnDomainSyncSnapshot `json:"evpn_domains,omitempty"`
 	// #19809: optional entry cap for `export_local_fdb` (0 uses default bounded cap).

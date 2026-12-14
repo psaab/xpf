@@ -527,6 +527,10 @@ pub struct Coordinator {
     /// #19743: bounded-lifetime snapshot for multi-page `pba_sync_export` so
     /// lower-key expirations or insertions between pages never shift cursors.
     pub(in crate::afxdp) pba_export_snapshot: Option<cgnat::PbaExportSnapshot>,
+    /// #19744: accumulated keys for an in-flight multi-chunk authoritative
+    /// `pba_sync_import` full-set snapshot, pruned only when `snapshot_end`
+    /// arrives.
+    pub(in crate::afxdp) pba_import_snapshot_seen: Option<cgnat::PbaImportSnapshotSeen>,
     pub(crate) reconcile_calls: u64,
     /// #2522: count of teardowns that paid the 500ms mlx5 zero-copy
     /// EBUSY quiesce. Bumped only when live workers were torn down AND a
@@ -863,6 +867,7 @@ impl Coordinator {
             geoip_epoch_counter: 0,
             forwarding_publish_epoch_counter: 0,
             pba_export_snapshot: None,
+            pba_import_snapshot_seen: None,
             reconcile_calls: 0,
             reconcile_quiesce_count: 0,
             last_bind_failures: BTreeMap::new(),

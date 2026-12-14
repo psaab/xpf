@@ -1530,6 +1530,8 @@
       }
     ],
     "pba_sync_limit": 512,
+    "pba_sync_snapshot_begin": true,
+    "pba_sync_snapshot_end": true,
     "pcp_pin": {
       "filters": [
         {

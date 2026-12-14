@@ -705,6 +705,18 @@ pub(crate) struct ControlRequest {
     )]
     pub pba_sync_limit: u32,
     #[serde(
+        rename = "pba_sync_snapshot_begin",
+        default,
+        skip_serializing_if = "is_false"
+    )]
+    pub pba_sync_snapshot_begin: bool,
+    #[serde(
+        rename = "pba_sync_snapshot_end",
+        default,
+        skip_serializing_if = "is_false"
+    )]
+    pub pba_sync_snapshot_end: bool,
+    #[serde(
         rename = "nat_log_drain_max",
         default,
         skip_serializing_if = "is_zero_u32"

@@ -68,8 +68,10 @@ func (m *Manager) PBAImportSyncLeases(records []PBABlockSyncWire) (uint64, error
 func (m *Manager) sendPBASyncImportLocked(records []PBABlockSyncWire) (uint64, error) {
 	if len(records) == 0 {
 		resp, err := m.requestDetailedLocked(ControlRequest{
-			Type:           "pba_sync_import",
-			SuppressStatus: true,
+			Type:                 "pba_sync_import",
+			SuppressStatus:       true,
+			PBASyncSnapshotBegin: true,
+			PBASyncSnapshotEnd:   true,
 		})
 		if err != nil {
 			return 0, err
@@ -83,9 +85,11 @@ func (m *Manager) sendPBASyncImportLocked(records []PBABlockSyncWire) (uint64, e
 			end = len(records)
 		}
 		resp, err := m.requestDetailedLocked(ControlRequest{
-			Type:           "pba_sync_import",
-			SuppressStatus: true,
-			PBASyncImport:  records[start:end],
+			Type:                 "pba_sync_import",
+			SuppressStatus:       true,
+			PBASyncImport:        records[start:end],
+			PBASyncSnapshotBegin: start == 0,
+			PBASyncSnapshotEnd:   end == len(records),
 		})
 		if err != nil {
 			return total, err

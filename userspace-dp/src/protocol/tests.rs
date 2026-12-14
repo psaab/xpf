@@ -4329,6 +4329,8 @@ fn wire_invariant_default_specimens() {
             }],
             pba_sync_cursor: 1,
             pba_sync_limit: 512,
+            pba_sync_snapshot_begin: true,
+            pba_sync_snapshot_end: true,
             nat_log_drain_max: 256,
             evpn_domains: vec![populated_evpn_domain_sync.clone()],
             evpn_local_fdb_limit: 512,

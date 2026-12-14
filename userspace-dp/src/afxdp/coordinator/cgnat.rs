@@ -7,7 +7,8 @@ use super::super::monotonic_nanos;
 use super::Coordinator;
 use crate::nat::{NatLogEvent, PbaBlockSyncRecord, SourceNatRule};
 use crate::protocol::{NatConsistencyReportWire, NatConsistencyViolationWire};
-use std::collections::{BTreeSet, HashSet};
+use rustc_hash::FxHashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 
 /// Default per-page limit for paged `pba_sync_export` so control-socket JSON
@@ -21,6 +22,9 @@ pub(in crate::afxdp) struct PbaExportSnapshot {
     created_at_ns: u64,
     records: Vec<(String, PbaBlockSyncRecord)>,
 }
+
+pub(in crate::afxdp) type PbaImportKey = (IpAddr, u16, u16, IpAddr, u32);
+pub(in crate::afxdp) type PbaImportSnapshotSeen = HashMap<String, FxHashSet<PbaImportKey>>;
 
 fn is_cgnat_pool_rule(r: &SourceNatRule) -> bool {
     r.pool_mode && r.pool_failure.is_none() && !r.off && !r.lenient_match_dropped
@@ -116,12 +120,23 @@ impl Coordinator {
     }
 
     /// Import HA-replicated PBA block leases onto the standby dataplane. When
-    /// `records` is empty, clears stale `imported == true` leases on every PBA
-    /// pool so last-block frees on the primary cannot resurrect zombie leases
-    /// on the standby (Seat 2 #10).
-    pub(crate) fn import_pba_leases(&self, records: &[(String, PbaBlockSyncRecord)]) -> u64 {
+    /// `snapshot_begin`/`snapshot_end` bracket a full-set import (possibly
+    /// spanning multiple 2048-record chunks), omitted idle `imported == true`
+    /// leases across all PBA pools are pruned ONLY after the final chunk
+    /// arrives (#19744). Legacy callers omitting both flags retain empty-flush
+    /// + nonempty-upsert compatibility.
+    pub(crate) fn import_pba_leases(
+        &mut self,
+        records: &[(String, PbaBlockSyncRecord)],
+        snapshot_begin: bool,
+        snapshot_end: bool,
+    ) -> u64 {
         let now_ns = monotonic_nanos();
-        if records.is_empty() {
+        if snapshot_begin {
+            self.pba_import_snapshot_seen = Some(HashMap::new());
+        }
+        if records.is_empty() && !snapshot_begin && !snapshot_end {
+            self.pba_import_snapshot_seen = None;
             let mut seen = HashSet::new();
             let mut cleared = 0u64;
             for rule in &self.forwarding.source_nat_rules {
@@ -137,6 +152,15 @@ impl Coordinator {
         }
         let mut imported = 0u64;
         for (pool_name, rec) in records {
+            if let Some(ref mut seen_map) = self.pba_import_snapshot_seen {
+                seen_map.entry(pool_name.clone()).or_default().insert((
+                    rec.external_ip,
+                    rec.port_low,
+                    rec.port_high,
+                    rec.subscriber_ip,
+                    rec.routing_scope,
+                ));
+            }
             let Some(rule) = self
                 .forwarding
                 .source_nat_rules
@@ -148,6 +172,22 @@ impl Coordinator {
             imported += rule
                 .pool_allocator
                 .import_pba_leases(std::slice::from_ref(rec), now_ns);
+        }
+        if snapshot_end {
+            if let Some(seen_map) = self.pba_import_snapshot_seen.take() {
+                let empty_set: FxHashSet<PbaImportKey> = FxHashSet::default();
+                let mut visited_allocs = HashSet::new();
+                for rule in &self.forwarding.source_nat_rules {
+                    if !is_cgnat_pool_rule(rule) || !rule.pool_allocator.is_pba_enabled() {
+                        continue;
+                    }
+                    if !visited_allocs.insert(rule.pool_allocator.debug_shared_identity()) {
+                        continue;
+                    }
+                    let keep = seen_map.get(&rule.pool_name).unwrap_or(&empty_set);
+                    let _ = rule.pool_allocator.prune_imported_pba_leases_not_in(keep);
+                }
+            }
         }
         imported
     }
@@ -473,5 +513,119 @@ mod tests {
         );
         assert!(after_ttl.is_empty() && !more_after);
         assert!(coord.pba_export_snapshot.is_none());
+    }
+
+    #[test]
+    fn pba_full_set_snapshot_prunes_vanished_blocks_across_chunks_and_pools_19744() {
+        let mut standby = Coordinator::new();
+        let snaps = vec![
+            SourceNATRuleSnapshot {
+                rule_set: "rs-cgnat".into(),
+                name: "r-pool-a".into(),
+                from_zone: "trust".into(),
+                to_zone: "untrust".into(),
+                pool_name: "pool-a".into(),
+                pool_addresses: vec!["203.0.113.10/32".into()],
+                port_low: 1024,
+                port_high: 1151,
+                pba_block_size: 64,
+                pba_max_blocks_per_host: 2,
+                pba_active_block_timeout_secs: 0,
+                pba_block_hold_down_secs: 0,
+                ..Default::default()
+            },
+            SourceNATRuleSnapshot {
+                rule_set: "rs-cgnat".into(),
+                name: "r-pool-b".into(),
+                from_zone: "trust".into(),
+                to_zone: "untrust".into(),
+                pool_name: "pool-b".into(),
+                pool_addresses: vec!["203.0.113.20/32".into()],
+                port_low: 1024,
+                port_high: 1151,
+                pba_block_size: 64,
+                pba_max_blocks_per_host: 2,
+                pba_active_block_timeout_secs: 0,
+                pba_block_hold_down_secs: 0,
+                ..Default::default()
+            },
+        ];
+        standby.forwarding.source_nat_rules = parse_source_nat_rules(&snaps);
+
+        let rec = |pool: &str, sub_d: u8, ext_d: u8, lo: u16, hi: u16, generation: u64| {
+            (
+                pool.to_string(),
+                PbaBlockSyncRecord {
+                    subscriber_ip: IpAddr::V4(Ipv4Addr::new(100, 64, 0, sub_d)),
+                    routing_scope: 0,
+                    external_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, ext_d)),
+                    port_low: lo,
+                    port_high: hi,
+                    generation,
+                    remaining_active_ns: 0,
+                    remaining_hold_down_ns: 0,
+                    state: 1,
+                },
+            )
+        };
+
+        let a1 = rec("pool-a", 1, 10, 1024, 1087, 1);
+        let a2 = rec("pool-a", 2, 10, 1088, 1151, 2);
+        let b1 = rec("pool-b", 3, 20, 1024, 1087, 1);
+
+        // Initial full snapshot installs 2 blocks in pool-a and 1 block in pool-b.
+        assert_eq!(
+            standby.import_pba_leases(&[a1.clone(), a2.clone(), b1.clone()], true, true),
+            3
+        );
+        assert_eq!(
+            standby.forwarding.source_nat_rules[0]
+                .pool_allocator
+                .pba_snapshot()
+                .pba_active_blocks,
+            2
+        );
+        assert_eq!(
+            standby.forwarding.source_nat_rules[1]
+                .pool_allocator
+                .pba_snapshot()
+                .pba_active_blocks,
+            1
+        );
+
+        // Nonempty full-set transition (2->1 in pool-a, 1->0 in pool-b):
+        // a1 and b1 vanished on the primary with hold_down=0 and active_timeout=0.
+        // Multi-chunk import: chunk 1 begins snapshot (no prune yet), chunk 2 ends it.
+        assert_eq!(standby.import_pba_leases(&[a2.clone()], true, false), 1);
+        // Before snapshot_end, vanished blocks are NOT pruned yet.
+        assert_eq!(
+            standby.forwarding.source_nat_rules[0]
+                .pool_allocator
+                .pba_snapshot()
+                .pba_active_blocks,
+            2,
+            "mid-snapshot must not prune before snapshot_end"
+        );
+        // Final chunk completes snapshot -> vanished a1 AND vanished b1 are pruned!
+        assert_eq!(standby.import_pba_leases(&[], false, true), 0);
+        let snap_a = standby.forwarding.source_nat_rules[0]
+            .pool_allocator
+            .pba_snapshot();
+        let snap_b = standby.forwarding.source_nat_rules[1]
+            .pool_allocator
+            .pba_snapshot();
+        assert_eq!(snap_a.pba_active_blocks, 1, "vanished a1 must be pruned");
+        assert_eq!(
+            snap_a.pba_subscribers, 1,
+            "vanished a1 subscriber must be pruned"
+        );
+        assert_eq!(
+            snap_b.pba_active_blocks, 0,
+            "vanished b1 across pool-b must be pruned"
+        );
+        assert_eq!(
+            snap_b.pba_subscribers, 0,
+            "vanished b1 subscriber must be pruned"
+        );
     }
 }

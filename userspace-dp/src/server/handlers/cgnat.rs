@@ -57,6 +57,8 @@ pub(super) fn pba_sync_export(
 pub(super) fn pba_sync_import(
     guard: &mut ServerState,
     wire: &[PbaBlockSyncWire],
+    snapshot_begin: bool,
+    snapshot_end: bool,
     response: &mut ControlResponse,
 ) {
     let mut records = Vec::with_capacity(wire.len());
@@ -82,14 +84,13 @@ pub(super) fn pba_sync_import(
             },
         ));
     }
-    response.pba_sync_imported = guard.afxdp.import_pba_leases(&records);
+    response.pba_sync_imported =
+        guard
+            .afxdp
+            .import_pba_leases(&records, snapshot_begin, snapshot_end);
 }
 
-pub(super) fn nat_log_drain(
-    guard: &mut ServerState,
-    max: u32,
-    response: &mut ControlResponse,
-) {
+pub(super) fn nat_log_drain(guard: &mut ServerState, max: u32, response: &mut ControlResponse) {
     let (events, emitted, dropped) = guard.afxdp.drain_nat_logs(max as usize);
     response.nat_log_events = events
         .into_iter()

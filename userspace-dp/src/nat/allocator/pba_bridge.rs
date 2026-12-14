@@ -198,6 +198,13 @@ impl PortAllocator {
         self.shared.pba.clear_imported_leases()
     }
 
+    pub(crate) fn prune_imported_pba_leases_not_in(
+        &self,
+        keep: &rustc_hash::FxHashSet<(IpAddr, u16, u16, IpAddr, u32)>,
+    ) -> u64 {
+        self.shared.pba.prune_imported_leases_not_in(keep)
+    }
+
     #[inline]
     pub(super) fn has_pba_or_overload(&self) -> bool {
         self.shared.pba.is_enabled() || self.shared.pba.config().effective_overload_factor() > 1

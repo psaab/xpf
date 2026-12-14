@@ -312,7 +312,8 @@ impl PbaEngine {
             };
             // R2-3: advance local generation floor so post-failover local
             // transitions always outrank imported generations.
-            self.next_generation.fetch_max(rec.generation, Ordering::Relaxed);
+            self.next_generation
+                .fetch_max(rec.generation, Ordering::Relaxed);
             // Prune displaced prior owner FIRST (no nested shard locks).
             if let Some(prev_owner) = displaced {
                 self.prune_subscriber_block(prev_owner, ai, block_idx, None);
@@ -406,6 +407,52 @@ impl PbaEngine {
             }
         }
         cleared
+    }
+
+    /// Reconcile a completed authoritative full-set PBA snapshot on the standby
+    /// (#19744): remove any idle (`active_ports == 0`) `imported == true` block
+    /// absent from `keep`, releasing both its grid slot and subscriber record
+    /// while preserving surviving imports, locally owned blocks, and locally
+    /// active reservations.
+    pub(crate) fn prune_imported_leases_not_in(
+        &self,
+        keep: &rustc_hash::FxHashSet<(IpAddr, u16, u16, IpAddr, u32)>,
+    ) -> u64 {
+        if !self.config.enabled() {
+            return 0;
+        }
+        let mut pruned = 0u64;
+        for shard in self.shards.iter() {
+            let mut subs = shard.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+            let mut empty_keys = Vec::new();
+            for (&sub_key, sub) in subs.iter_mut() {
+                sub.blocks.retain(|blk| {
+                    let key = (
+                        blk.external_ip,
+                        blk.port_low,
+                        blk.port_high,
+                        sub_key.ip,
+                        sub_key.routing_scope,
+                    );
+                    if blk.imported && blk.active_ports == 0 && !keep.contains(&key) {
+                        if let Some(grid) = self.grids.get(blk.addr_index) {
+                            grid.clear_imported_slot(blk.block_idx, sub_key);
+                        }
+                        pruned += 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if sub.is_empty() {
+                    empty_keys.push(sub_key);
+                }
+            }
+            for k in empty_keys {
+                subs.remove(&k);
+            }
+        }
+        pruned
     }
 
     /// Snapshot PBA / quota / hairpin / attribution log telemetry for `SourceNatPoolStatus`.
