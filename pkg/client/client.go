@@ -29,7 +29,6 @@ import (
 	"time"
 
 	"github.com/psaab/xpf/pkg/api"
-	"github.com/psaab/xpf/pkg/config"
 )
 
 const (
@@ -384,14 +383,21 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any,
 
 // --- Configuration CRUD, ETag & Diff Impact ---------------------------------
 
-// GetConfig fetches the compiled active configuration and its strong ETag.
-func (c *Client) GetConfig(ctx context.Context, opts ...ReqOption) (*config.Config, string, error) {
-	var out config.Config
-	hdr, err := c.do(ctx, http.MethodGet, "/api/v1/config", nil, &out, opts...)
+// GetConfig fetches the compiled active configuration as a read-only typed
+// ActiveConfig projection and its strong ETag (#19602). Populated credentials
+// redacted by the server to config.SecretRedacted remain zero-valued in the
+// embedded *config.Config and are recorded in ActiveConfig.RedactedSecrets.
+func (c *Client) GetConfig(ctx context.Context, opts ...ReqOption) (*ActiveConfig, string, error) {
+	var raw json.RawMessage
+	hdr, err := c.do(ctx, http.MethodGet, "/api/v1/config", nil, &raw, opts...)
 	if err != nil {
 		return nil, hdr.Get("ETag"), err
 	}
-	return &out, hdr.Get("ETag"), nil
+	cfg, err := decodeActiveConfig(raw)
+	if err != nil {
+		return nil, hdr.Get("ETag"), fmt.Errorf("decode response data: %w", err)
+	}
+	return cfg, hdr.Get("ETag"), nil
 }
 
 // ShowConfig fetches the redacted configuration text (target: "active" or
