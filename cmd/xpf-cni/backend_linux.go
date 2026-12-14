@@ -60,7 +60,7 @@ func (b *LinuxBackend) withIPAMLock(conf *NetConf, fn func(statePath string) err
 	return fn(statePath)
 }
 
-func (b *LinuxBackend) AllocateIP(conf *NetConf, containerID string) (netip.Prefix, error) {
+func (b *LinuxBackend) AllocateIP(conf *NetConf, args CmdArgs) (netip.Prefix, error) {
 	if conf.IPAM.StaticIP != "" {
 		pfx, err := netip.ParsePrefix(conf.IPAM.StaticIP)
 		if err != nil {
@@ -72,13 +72,14 @@ func (b *LinuxBackend) AllocateIP(conf *NetConf, containerID string) (netip.Pref
 	if err != nil {
 		return netip.Prefix{}, err
 	}
+	leaseKey := AttachmentKey(args.ContainerID, args.IfName)
 	var assigned netip.Prefix
 	err = b.withIPAMLock(conf, func(statePath string) error {
 		st, err := loadIPAMStateStrict(statePath)
 		if err != nil {
 			return err
 		}
-		if existing, ok := st.Allocations[containerID]; ok {
+		if existing, ok := st.Allocations[leaseKey]; ok {
 			if pfx, err := netip.ParsePrefix(existing); err == nil {
 				assigned = pfx
 				return nil
@@ -94,7 +95,7 @@ func (b *LinuxBackend) AllocateIP(conf *NetConf, containerID string) (netip.Pref
 		for subnet.Contains(cand) {
 			if !isIPv4Broadcast(subnet, cand) && !used[cand] {
 				pfx := netip.PrefixFrom(cand, subnet.Bits())
-				st.Allocations[containerID] = pfx.String()
+				st.Allocations[leaseKey] = pfx.String()
 				if err := saveIPAMStateAtomic(statePath, st); err != nil {
 					return err
 				}
@@ -108,19 +109,20 @@ func (b *LinuxBackend) AllocateIP(conf *NetConf, containerID string) (netip.Pref
 	return assigned, err
 }
 
-func (b *LinuxBackend) ReleaseIP(conf *NetConf, containerID string) error {
+func (b *LinuxBackend) ReleaseIP(conf *NetConf, args CmdArgs) error {
 	if conf.IPAM.StaticIP != "" {
 		return nil
 	}
+	leaseKey := AttachmentKey(args.ContainerID, args.IfName)
 	return b.withIPAMLock(conf, func(statePath string) error {
 		st, err := loadIPAMStateStrict(statePath)
 		if err != nil {
 			return err
 		}
-		if _, ok := st.Allocations[containerID]; !ok {
+		if _, ok := st.Allocations[leaseKey]; !ok {
 			return nil
 		}
-		delete(st.Allocations, containerID)
+		delete(st.Allocations, leaseKey)
 		return saveIPAMStateAtomic(statePath, st)
 	})
 }
@@ -154,7 +156,7 @@ func isIPv4Broadcast(subnet netip.Prefix, addr netip.Addr) bool {
 }
 
 func (b *LinuxBackend) WirePod(conf *NetConf, args CmdArgs, podIP netip.Prefix) (PodWireResult, error) {
-	hostIf := HostIfName(args.ContainerID)
+	hostIf := HostIfName(conf.Name, args.ContainerID, args.IfName)
 	if conf.Mode == "memif" {
 		return wireMemifPod(conf, hostIf)
 	}
@@ -311,7 +313,7 @@ func configureHostVeth(hostIf string) error {
 }
 
 func (b *LinuxBackend) CheckPod(conf *NetConf, args CmdArgs) error {
-	hostIf := HostIfName(args.ContainerID)
+	hostIf := HostIfName(conf.Name, args.ContainerID, args.IfName)
 	if conf.Mode == "memif" {
 		sock := filepath.Join(conf.MemifDir, hostIf+".sock")
 		if _, err := os.Stat(sock); err != nil {
@@ -351,7 +353,7 @@ func (b *LinuxBackend) CheckPod(conf *NetConf, args CmdArgs) error {
 }
 
 func (b *LinuxBackend) TeardownPod(conf *NetConf, args CmdArgs) error {
-	hostIf := HostIfName(args.ContainerID)
+	hostIf := HostIfName(conf.Name, args.ContainerID, args.IfName)
 	if conf.Mode == "memif" {
 		err := os.Remove(filepath.Join(conf.MemifDir, hostIf+".sock"))
 		if errors.Is(err, os.ErrNotExist) {

@@ -32,50 +32,53 @@ func newFakeCNIBackend() *fakeCNIBackend {
 	}
 }
 
-func (f *fakeCNIBackend) AllocateIP(conf *NetConf, containerID string) (netip.Prefix, error) {
+func (f *fakeCNIBackend) AllocateIP(conf *NetConf, args CmdArgs) (netip.Prefix, error) {
+	key := HostIfName(conf.Name, args.ContainerID, args.IfName)
 	if f.ipamBackend != nil {
-		pfx, err := f.ipamBackend.AllocateIP(conf, containerID)
+		pfx, err := f.ipamBackend.AllocateIP(conf, args)
 		if err == nil {
-			f.allocs[containerID] = pfx
+			f.allocs[key] = pfx
 		}
 		return pfx, err
 	}
 	if f.fixedPrefix.IsValid() {
-		f.allocs[containerID] = f.fixedPrefix
+		f.allocs[key] = f.fixedPrefix
 		return f.fixedPrefix, nil
 	}
 	ip := netip.AddrFrom4([4]byte{10, 42, 0, f.nextOctet})
 	f.nextOctet++
 	pfx := netip.PrefixFrom(ip, 24)
-	f.allocs[containerID] = pfx
+	f.allocs[key] = pfx
 	return pfx, nil
 }
 
-func (f *fakeCNIBackend) ReleaseIP(conf *NetConf, containerID string) error {
+func (f *fakeCNIBackend) ReleaseIP(conf *NetConf, args CmdArgs) error {
 	if f.ipamBackend != nil {
-		if err := f.ipamBackend.ReleaseIP(conf, containerID); err != nil {
+		if err := f.ipamBackend.ReleaseIP(conf, args); err != nil {
 			return err
 		}
 	}
-	delete(f.allocs, containerID)
+	delete(f.allocs, HostIfName(conf.Name, args.ContainerID, args.IfName))
 	return nil
 }
 
 func (f *fakeCNIBackend) WirePod(conf *NetConf, args CmdArgs, podIP netip.Prefix) (PodWireResult, error) {
+	hostIf := HostIfName(conf.Name, args.ContainerID, args.IfName)
 	w := PodWireResult{
-		HostIfName: HostIfName(args.ContainerID),
+		HostIfName: hostIf,
 		HostMAC:    "02:00:00:00:00:01",
 		PodMAC:     "02:00:00:00:00:02",
 	}
 	if conf.Mode == "memif" {
 		w.MemifSock = conf.MemifDir + "/" + w.HostIfName + ".sock"
 	}
-	f.wired[args.ContainerID] = w
+	f.wired[hostIf] = w
 	return w, nil
 }
 
 func (f *fakeCNIBackend) CheckPod(conf *NetConf, args CmdArgs) error {
-	if _, ok := f.wired[args.ContainerID]; !ok {
+	hostIf := HostIfName(conf.Name, args.ContainerID, args.IfName)
+	if _, ok := f.wired[hostIf]; !ok {
 		return errors.New("pod not wired")
 	}
 	return nil
@@ -86,7 +89,7 @@ func (f *fakeCNIBackend) TeardownPod(conf *NetConf, args CmdArgs) error {
 	if f.failTeardown {
 		return errors.New("simulated link deletion EBUSY")
 	}
-	delete(f.wired, args.ContainerID)
+	delete(f.wired, HostIfName(conf.Name, args.ContainerID, args.IfName))
 	return nil
 }
 
@@ -120,8 +123,8 @@ func TestCNIVersionAddCheckDelLegacy031AndRollback(t *testing.T) {
 	}
 
 	// HostIfName must be collision-resistant (hash-derived) and <= 15 chars.
-	h1 := HostIfName("sameprefix123456-a")
-	h2 := HostIfName("sameprefix123456-b")
+	h1 := HostIfName("xpf-k8s", "sameprefix123456-a", "eth0")
+	h2 := HostIfName("xpf-k8s", "sameprefix123456-b", "eth0")
 	if len(h1) > 15 || h1 == h2 || !strings.HasPrefix(h1, "xpf") {
 		t.Fatalf("HostIfName failed uniqueness/length: %q vs %q", h1, h2)
 	}
@@ -226,22 +229,22 @@ func TestLinuxBackendFileIPAMBroadcastExclusionAndCorruptStateFailClosed(t *test
 			DataDir: dir,
 		},
 	}
-	p1, err := b.AllocateIP(conf, "pod-1")
+	p1, err := b.AllocateIP(conf, CmdArgs{ContainerID: "pod-1", IfName: "eth0"})
 	if err != nil || p1 != netip.MustParsePrefix("10.88.0.2/30") {
 		t.Fatalf("expected 10.88.0.2/30, got %v err=%v", p1, err)
 	}
 	// Second pod must exhaust rather than allocating broadcast 10.88.0.3!
-	if p2, err := b.AllocateIP(conf, "pod-2"); err == nil {
+	if p2, err := b.AllocateIP(conf, CmdArgs{ContainerID: "pod-2", IfName: "eth0"}); err == nil {
 		t.Fatalf("expected subnet exhausted (broadcast .3 excluded), got %s", p2)
 	}
-	if err := b.ReleaseIP(conf, "pod-1"); err != nil {
+	if err := b.ReleaseIP(conf, CmdArgs{ContainerID: "pod-1", IfName: "eth0"}); err != nil {
 		t.Fatalf("ReleaseIP: %v", err)
 	}
 	// Corrupt IPAM state file must fail closed rather than wiping state.
 	if err := os.WriteFile(filepath.Join(dir, "tiny-net.json"), []byte("{corrupt"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.AllocateIP(conf, "pod-3"); err == nil {
+	if _, err := b.AllocateIP(conf, CmdArgs{ContainerID: "pod-3", IfName: "eth0"}); err == nil {
 		t.Fatalf("expected corrupt IPAM state to fail closed")
 	}
 }
@@ -454,6 +457,139 @@ func TestCNIFailedTeardownRetainsIPUntilRetrySucceeds19671(t *testing.T) {
 		}
 		if res.IPs[0].Address != "10.91.0.2/32" {
 			t.Fatalf("expected pod-reuse to receive freed 10.91.0.2/32, got %s", res.IPs[0].Address)
+		}
+	})
+}
+
+func TestCNIMultiAttachmentIndependentIdentityAndLifecycle19672(t *testing.T) {
+	// Distinct (network, container, ifname) tuples in the same sandbox MUST
+	// produce distinct Linux-valid host link names without framing ambiguity.
+	hNetA := HostIfName("net-a", "sandbox-1", "eth0")
+	hNetB := HostIfName("net-b", "sandbox-1", "eth0")
+	hIf1 := HostIfName("net-a", "sandbox-1", "eth1")
+	hFrame1 := HostIfName("a", "bc", "d")
+	hFrame2 := HostIfName("ab", "c", "d")
+	for _, h := range []string{hNetA, hNetB, hIf1, hFrame1, hFrame2} {
+		if len(h) > 15 || !strings.HasPrefix(h, "xpf") {
+			t.Fatalf("invalid HostIfName %q", h)
+		}
+	}
+	if hNetA == hNetB {
+		t.Fatalf("distinct networks in same sandbox collided on HostIfName %q", hNetA)
+	}
+	if hNetA == hIf1 {
+		t.Fatalf("distinct interfaces in same sandbox+network collided on HostIfName %q", hNetA)
+	}
+	if hFrame1 == hFrame2 {
+		t.Fatalf("tuple framing ambiguity collided on HostIfName %q", hFrame1)
+	}
+
+	// Two networks attached to one sandbox must coexist (veth and memif) and
+	// DEL of one must leave the other's host link, memif socket, and lease intact.
+	for _, mode := range []string{"veth", "memif"} {
+		t.Run("two_networks_one_sandbox_"+mode, func(t *testing.T) {
+			ipamDir := t.TempDir()
+			memifDir := t.TempDir()
+			fb := newFakeCNIBackend()
+			fb.ipamBackend = NewLinuxBackend()
+
+			confA := `{
+				"cniVersion": "1.0.0",
+				"name": "net-alpha",
+				"type": "xpf-cni",
+				"mode": "` + mode + `",
+				"memifDir": "` + memifDir + `",
+				"gateway": "169.254.1.1",
+				"ipam": {"type": "host-local", "subnet": "10.100.1.0/24", "dataDir": "` + ipamDir + `"}
+			}`
+			confB := `{
+				"cniVersion": "1.0.0",
+				"name": "net-beta",
+				"type": "xpf-cni",
+				"mode": "` + mode + `",
+				"memifDir": "` + memifDir + `",
+				"gateway": "169.254.1.1",
+				"ipam": {"type": "host-local", "subnet": "10.100.2.0/24", "dataDir": "` + ipamDir + `"}
+			}`
+			argsA := CmdArgs{Command: "ADD", ContainerID: "shared-sandbox", Netns: "/var/run/netns/sb1", IfName: "eth0"}
+			argsB := CmdArgs{Command: "ADD", ContainerID: "shared-sandbox", Netns: "/var/run/netns/sb1", IfName: "net1"}
+
+			var outA, outB bytes.Buffer
+			if err := Dispatch(argsA, strings.NewReader(confA), &outA, fb); err != nil {
+				t.Fatalf("ADD net-alpha: %v", err)
+			}
+			if err := Dispatch(argsB, strings.NewReader(confB), &outB, fb); err != nil {
+				t.Fatalf("ADD net-beta: %v", err)
+			}
+			var resA, resB CNIResult
+			if err := json.Unmarshal(outA.Bytes(), &resA); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(outB.Bytes(), &resB); err != nil {
+				t.Fatal(err)
+			}
+			hostA, hostB := resA.Interfaces[0].Name, resB.Interfaces[0].Name
+			if hostA == hostB {
+				t.Fatalf("two networks in one sandbox got identical host interface %q", hostA)
+			}
+			if mode == "memif" && fb.wired[hostA].MemifSock == fb.wired[hostB].MemifSock {
+				t.Fatalf("two memif attachments collided on socket %q", fb.wired[hostA].MemifSock)
+			}
+
+			// DEL net-beta must NOT disturb net-alpha's link, attachment, CHECK, or lease.
+			delB := argsB
+			delB.Command = "DEL"
+			if err := Dispatch(delB, strings.NewReader(confB), &bytes.Buffer{}, fb); err != nil {
+				t.Fatalf("DEL net-beta: %v", err)
+			}
+			chkA := argsA
+			chkA.Command = "CHECK"
+			if err := Dispatch(chkA, strings.NewReader(confA), &bytes.Buffer{}, fb); err != nil {
+				t.Fatalf("CHECK net-alpha failed after DEL net-beta: %v", err)
+			}
+			if _, ok := fb.attached[hostA]; !ok {
+				t.Fatalf("net-alpha dataplane attachment %q lost after DEL net-beta", hostA)
+			}
+			if _, ok := fb.attached[hostB]; ok {
+				t.Fatalf("net-beta dataplane attachment %q still present after DEL", hostB)
+			}
+		})
+	}
+
+	// Two interfaces in the SAME network and sandbox must hold independent leases.
+	t.Run("two_interfaces_same_network_independent_leases", func(t *testing.T) {
+		ipamDir := t.TempDir()
+		b := NewLinuxBackend()
+		conf := &NetConf{
+			CNIVersion: "1.0.0",
+			Name:       "shared-net",
+			Mode:       "veth",
+			Gateway:    "169.254.1.1",
+			IPAM:       IPAMConfig{Type: "host-local", Subnet: "10.101.0.0/24", DataDir: ipamDir},
+		}
+		a0 := CmdArgs{ContainerID: "sandbox-multi", IfName: "eth0"}
+		a1 := CmdArgs{ContainerID: "sandbox-multi", IfName: "eth1"}
+		p0, err := b.AllocateIP(conf, a0)
+		if err != nil {
+			t.Fatalf("AllocateIP eth0: %v", err)
+		}
+		p1, err := b.AllocateIP(conf, a1)
+		if err != nil {
+			t.Fatalf("AllocateIP eth1: %v", err)
+		}
+		if p0.Addr() == p1.Addr() {
+			t.Fatalf("two interfaces in same sandbox+network received duplicate IP %s", p0.Addr())
+		}
+		if err := b.ReleaseIP(conf, a1); err != nil {
+			t.Fatalf("ReleaseIP eth1: %v", err)
+		}
+		// eth0 lease must still be preserved (next pod must NOT get p0!).
+		pOther, err := b.AllocateIP(conf, CmdArgs{ContainerID: "other-pod", IfName: "eth0"})
+		if err != nil {
+			t.Fatalf("AllocateIP other-pod: %v", err)
+		}
+		if pOther.Addr() == p0.Addr() {
+			t.Fatalf("releasing eth1 freed eth0's IP %s", p0.Addr())
 		}
 	})
 }

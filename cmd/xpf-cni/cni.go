@@ -133,8 +133,8 @@ type PodWireResult struct {
 
 // Backend abstracts Linux netns/netlink/memif/IPAM/xpfd operations.
 type Backend interface {
-	AllocateIP(conf *NetConf, containerID string) (netip.Prefix, error)
-	ReleaseIP(conf *NetConf, containerID string) error
+	AllocateIP(conf *NetConf, args CmdArgs) (netip.Prefix, error)
+	ReleaseIP(conf *NetConf, args CmdArgs) error
 	WirePod(conf *NetConf, args CmdArgs, podIP netip.Prefix) (PodWireResult, error)
 	CheckPod(conf *NetConf, args CmdArgs) error
 	TeardownPod(conf *NetConf, args CmdArgs) error
@@ -208,10 +208,18 @@ func LoadNetConf(raw []byte) (*NetConf, error) {
 }
 
 // HostIfName derives a collision-resistant, Linux-valid (15 chars <= IFNAMSIZ)
-// host interface name from a Kubernetes pod sandbox container ID via SHA-256.
-func HostIfName(containerID string) string {
-	sum := sha256.Sum256([]byte(containerID))
+// host interface name from the CNI attachment tuple (network, containerID, ifName).
+func HostIfName(network, containerID, ifName string) string {
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "%d:%s\x00%d:%s\x00%d:%s", len(network), network, len(containerID), containerID, len(ifName), ifName)
+	sum := h.Sum(nil)
 	return "xpf" + hex.EncodeToString(sum[:6])
+}
+
+// AttachmentKey returns the unambiguous IPAM lease key for one container
+// interface within a network's IPAM state file.
+func AttachmentKey(containerID, ifName string) string {
+	return fmt.Sprintf("%d:%s/%s", len(containerID), containerID, ifName)
 }
 
 // Dispatch executes one CNI invocation (VERSION, ADD, DEL, CHECK).
@@ -252,14 +260,14 @@ func dispatchAdd(conf *NetConf, args CmdArgs, stdout io.Writer, backend Backend)
 	if err := validateCleanAbsPath("CNI_NETNS", args.Netns); err != nil {
 		return &CNIError{CNIVersion: conf.CNIVersion, Code: 4, Msg: err.Error()}
 	}
-	podIP, err := backend.AllocateIP(conf, args.ContainerID)
+	podIP, err := backend.AllocateIP(conf, args)
 	if err != nil {
 		return &CNIError{CNIVersion: conf.CNIVersion, Code: 100, Msg: fmt.Sprintf("ipam allocate: %v", err)}
 	}
 	wired := false
 	attached := false
 	retainIPOnRollback := false
-	hostIf := HostIfName(args.ContainerID)
+	hostIf := HostIfName(conf.Name, args.ContainerID, args.IfName)
 	success := false
 	defer func() {
 		if success {
@@ -277,7 +285,7 @@ func dispatchAdd(conf *NetConf, args CmdArgs, stdout io.Writer, backend Backend)
 		} else if retainIPOnRollback {
 			return
 		}
-		_ = backend.ReleaseIP(conf, args.ContainerID)
+		_ = backend.ReleaseIP(conf, args)
 	}()
 
 	wire, err := backend.WirePod(conf, args, podIP)
@@ -331,10 +339,10 @@ func dispatchAdd(conf *NetConf, args CmdArgs, stdout io.Writer, backend Backend)
 }
 
 func dispatchDel(conf *NetConf, args CmdArgs, backend Backend) error {
-	if args.ContainerID == "" {
-		return &CNIError{CNIVersion: conf.CNIVersion, Code: 4, Msg: "DEL requires CNI_CONTAINERID"}
+	if args.ContainerID == "" || args.IfName == "" {
+		return &CNIError{CNIVersion: conf.CNIVersion, Code: 4, Msg: "DEL requires CNI_CONTAINERID and CNI_IFNAME"}
 	}
-	hostIf := HostIfName(args.ContainerID)
+	hostIf := HostIfName(conf.Name, args.ContainerID, args.IfName)
 	detachErr := backend.DetachDataplane(conf, hostIf)
 	// Detach is best-effort if xpfd is already down; teardown & IPAM errors surface.
 	_ = detachErr
@@ -343,7 +351,7 @@ func dispatchDel(conf *NetConf, args CmdArgs, backend Backend) error {
 		// so a subsequent ADD cannot reuse an address still in use.
 		return &CNIError{CNIVersion: conf.CNIVersion, Code: 100, Msg: err.Error()}
 	}
-	if err := backend.ReleaseIP(conf, args.ContainerID); err != nil {
+	if err := backend.ReleaseIP(conf, args); err != nil {
 		return &CNIError{CNIVersion: conf.CNIVersion, Code: 100, Msg: err.Error()}
 	}
 	return nil
