@@ -100,6 +100,9 @@ func validateGeoIPStrict(cfg *Config) error {
 			return fmt.Errorf("services geoip auto-update provider: unknown provider %q (expected dbip, ipinfo, maxmind, or custom)", au.Provider)
 		}
 	}
+	if au.Provider == "custom" && au.URL == "" && au.ASNURL == "" {
+		return fmt.Errorf("services geoip auto-update: provider \"custom\" requires at least one of url or asn-url")
+	}
 	if au.URL != "" {
 		if err := validateGeoIPHTTPURL(au.URL); err != nil {
 			return fmt.Errorf("services geoip auto-update url: %w", err)

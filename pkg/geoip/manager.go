@@ -486,6 +486,11 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 	if !cfg.AutoUpdate {
 		return nil
 	}
+	if cfg.Provider == ProviderCustom && cfg.URL == "" && cfg.ASNURL == "" {
+		err := fmt.Errorf("custom provider requires at least one of url or asn-url")
+		m.recordError(err)
+		return err
+	}
 	if cfg.Provider == "" && cfg.URL == "" && cfg.ASNURL == "" {
 		return nil
 	}
