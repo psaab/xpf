@@ -119,6 +119,7 @@ type Controller struct {
 
 	selfIPs          []netip.Addr
 	peers            []PeerInfo
+	derpRegions      []DERPRegion
 	learnedEndpoints map[string]learnedEndpoint
 	mapEndpoints     map[string]netip.AddrPort
 	acceptedRoutes   []netip.Prefix
@@ -319,6 +320,7 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 	ackedRegCfg := cloneTailscaleConfig(c.ackedRegCfg)
 	ackedNodePub := c.ackedNodePub
 	ackedEndpoints := append([]netip.AddrPort(nil), c.ackedEndpoints...)
+	reflexiveAddr := c.reflexiveAddr
 	prevAuthKeyHash := c.lastAuthKeyHash
 	prevAdvertised := append([]netip.Prefix(nil), c.advertised...)
 	nodePriv, nodePub := c.nodePriv, c.nodePub
@@ -407,6 +409,9 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 		c.acceptedRoutes = nil
 		c.selfIPs = nil
 		c.peers = nil
+		c.derpRegions = nil
+		c.reflexiveAddr = netip.AddrPort{}
+		clear(c.pendingSTUN)
 		clear(c.learnedEndpoints)
 		clear(c.mapEndpoints)
 		clear(c.lastAuthKeyHash[:])
@@ -497,7 +502,7 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 	authKeyHash := sha256.Sum256([]byte(authKey))
 
 	advertised := nextCfg.EffectiveAdvertisePrefixes()
-	endpoints := configuredEndpoints(nextCfg)
+	endpoints := effectiveEndpoints(nextCfg, reflexiveAddr)
 
 	// Compare desired registration fields against the last ACKNOWLEDGED
 	// registration config (not the speculatively stored c.cfg) so a transient
@@ -657,9 +662,7 @@ func (c *Controller) DrainAndProcessPunts(max uint32) (int, error) {
 				}
 			}
 		case "stun":
-			if txID, mapped, ok := ParseSTUNBindingResponse(raw); ok && mapped.IsValid() {
-				c.acceptVerifiedSTUN(txID, mapped)
-			}
+			c.HandleInboundSTUN(raw)
 		}
 		processed++
 	}
@@ -682,6 +685,88 @@ func (c *Controller) DrainAndProcessPunts(max uint32) (int, error) {
 		c.opMu.Unlock()
 	}
 	return processed, errors.Join(sendErrs...)
+}
+
+// HandleInboundSTUN validates an RFC 5389 STUN Binding Response against pending
+// transaction IDs and records any verified reflexive endpoint change (#19618).
+func (c *Controller) HandleInboundSTUN(raw []byte) bool {
+	txID, mapped, ok := ParseSTUNBindingResponse(raw)
+	if !ok || !mapped.IsValid() {
+		return false
+	}
+	return c.acceptVerifiedSTUN(txID, mapped)
+}
+
+// ProbeSTUN sends bounded RFC 5389 STUN Binding Requests from an active node to
+// coordinator-advertised STUN services over the active UDP transport (#19618).
+func (c *Controller) ProbeSTUN(ctx context.Context) error {
+	c.mu.Lock()
+	cfg := cloneTailscaleConfig(c.cfg)
+	haActive := c.haActive
+	registered := c.registered
+	sendFn := c.discoSendFn
+	regions := append([]DERPRegion(nil), c.derpRegions...)
+	c.mu.Unlock()
+
+	if cfg == nil || !haActive || !registered || sendFn == nil || len(regions) == 0 {
+		return nil
+	}
+
+	const maxSTUNProbesPerPass = 4
+	sent := 0
+	var errs []error
+	for _, r := range regions {
+		if sent >= maxSTUNProbesPerPass {
+			break
+		}
+		if r.HostName == "" || r.STUNPort == 0 {
+			continue
+		}
+		var targetIP netip.Addr
+		if parsed, err := netip.ParseAddr(strings.TrimSpace(r.HostName)); err == nil {
+			targetIP = parsed.Unmap()
+		} else {
+			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", r.HostName)
+			if err != nil || len(ips) == 0 {
+				continue
+			}
+			targetIP = ips[0].Unmap()
+		}
+		_, probeBytes, err := c.NewSTUNProbe()
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		target := netip.AddrPortFrom(targetIP, r.STUNPort)
+		if err := sendFn(target, probeBytes); err != nil {
+			errs = append(errs, fmt.Errorf("tailscale stun probe to %s: %w", target, err))
+			continue
+		}
+		sent++
+	}
+	return errors.Join(errs...)
+}
+
+// RepublishEndpointsIfChanged re-registers with the coordination server when a
+// verified STUN reflexive endpoint changed the node's advertised endpoint list (#19618).
+func (c *Controller) RepublishEndpointsIfChanged(ctx context.Context) error {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+
+	c.mu.Lock()
+	if c.cfg == nil || !c.haActive || !c.registered || !c.reflexiveAddr.IsValid() {
+		c.mu.Unlock()
+		return nil
+	}
+	cfg := cloneTailscaleConfig(c.cfg)
+	want := effectiveEndpoints(cfg, c.reflexiveAddr)
+	if endpointsEqual(c.ackedEndpoints, want) {
+		c.mu.Unlock()
+		return nil
+	}
+	c.mu.Unlock()
+
+	return c.reconcileOp(ctx, cfg, true)
 }
 
 // EvaluateForwarding checks zone security policy and whether exit-node SNAT
@@ -869,6 +954,7 @@ func (c *Controller) stopOp(ctx context.Context) error {
 	c.control = nil
 	c.controlServerURL = ""
 	c.peers = nil
+	c.derpRegions = nil
 	clear(c.learnedEndpoints)
 	clear(c.mapEndpoints)
 	c.selfIPs = nil
@@ -1102,6 +1188,9 @@ func (c *Controller) applyMapOp(cfg *config.TailscaleConfig, m *MapResponse, fro
 
 	c.selfIPs = append([]netip.Addr(nil), m.Self.TailnetIPs...)
 	c.peers = mergedPeers
+	if fromExternalMap && len(m.DERPRegions) > 0 {
+		c.derpRegions = append([]DERPRegion(nil), m.DERPRegions...)
+	}
 	c.acceptedRoutes = accepted
 	c.mu.Unlock()
 
@@ -1214,17 +1303,20 @@ func (c *Controller) processAuthenticatedDisco(from netip.AddrPort, raw []byte, 
 	return updated, pong
 }
 
-func (c *Controller) acceptVerifiedSTUN(txID [12]byte, mapped netip.AddrPort) {
+func (c *Controller) acceptVerifiedSTUN(txID [12]byte, mapped netip.AddrPort) bool {
 	now := c.nowFn()
+	changed := false
 	c.mu.Lock()
 	ts, ok := c.pendingSTUN[txID]
 	if ok {
 		delete(c.pendingSTUN, txID)
-		if now.Sub(ts) <= stunProbeTTL {
+		if now.Sub(ts) <= stunProbeTTL && c.reflexiveAddr != mapped {
 			c.reflexiveAddr = mapped
+			changed = true
 		}
 	}
 	c.mu.Unlock()
+	return changed
 }
 
 func (c *Controller) recordError(err error) {
@@ -1292,6 +1384,23 @@ func endpointsEqual(a, b []netip.AddrPort) bool {
 		}
 	}
 	return true
+}
+
+func effectiveEndpoints(cfg *config.TailscaleConfig, reflexive netip.AddrPort) []netip.AddrPort {
+	out := configuredEndpoints(cfg)
+	if reflexive.IsValid() {
+		exists := false
+		for _, ep := range out {
+			if ep == reflexive {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			out = append(out, reflexive)
+		}
+	}
+	return out
 }
 
 func configuredEndpoints(cfg *config.TailscaleConfig) []netip.AddrPort {

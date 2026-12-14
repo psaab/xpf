@@ -602,3 +602,69 @@ func TestDaemonTailscaleSendsAuthenticatedDiscoPongAndSurfacesErrors19617(t *tes
 		t.Fatalf("expected Status().LastError to record DISCO send error, got %q", lastErr)
 	}
 }
+
+func TestDaemonTailscaleSTUNProbeDiscoversAndPublishesReflexiveEndpoint19618(t *testing.T) {
+	origPunt := tailscalePuntPollInterval
+	origSTUN := tailscaleSTUNProbeInterval
+	tailscalePuntPollInterval = 30 * time.Millisecond
+	tailscaleSTUNProbeInterval = 50 * time.Millisecond
+	defer func() {
+		tailscalePuntPollInterval = origPunt
+		tailscaleSTUNProbeInterval = origSTUN
+	}()
+
+	ctx := context.Background()
+	ctrlSrv := tailscale.NewLocalControlServer("")
+	defer ctrlSrv.Close()
+
+	// Register an observer peer to inspect what endpoint the wildcard daemon publishes.
+	_, obsPub, err := tailscale.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	obsClient := tailscale.NewHTTPControlClient(ctrlSrv.URL())
+	if _, err := obsClient.Register(ctx, tailscale.RegisterRequest{
+		Hostname:     "observer-stun",
+		PublicKeyHex: obsPub.Hex(),
+		Ephemeral:    true,
+	}); err != nil {
+		t.Fatalf("register observer: %v", err)
+	}
+
+	d := &Daemon{}
+	defer d.stopTailscale(500 * time.Millisecond)
+
+	// Wildcard transport (no TransportAddress / TransportAddress6 configured).
+	cfg := &config.Config{
+		Services: config.ServicesConfig{
+			Tailscale: &config.TailscaleConfig{
+				Interface:   "ts0",
+				Hostname:    "wildcard-stun-gw",
+				LoginServer: ctrlSrv.URL(),
+				Ephemeral:   true,
+				ListenPort:  41641,
+			},
+		},
+	}
+	d.reconcileTailscale(ctx, cfg)
+
+	d.tailscaleMu.Lock()
+	ctrl := d.tailscale
+	d.tailscaleMu.Unlock()
+
+	var discovered netip.AddrPort
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if ep := ctrl.ReflexiveEndpoint(); ep.IsValid() {
+			discovered = ep
+			m, err := obsClient.FetchMap(ctx, obsPub.Hex())
+			if err == nil && len(m.Peers) == 1 && m.Peers[0].ActiveEndpoint == discovered {
+				return
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	m, _ := obsClient.FetchMap(ctx, obsPub.Hex())
+	t.Fatalf("wildcard daemon did not discover+publish STUN reflexive endpoint: reflexive=%v peerMap=%+v", discovered, m)
+}

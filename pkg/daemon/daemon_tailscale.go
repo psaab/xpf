@@ -19,6 +19,7 @@ import (
 var (
 	tailscalePuntPollInterval  = 200 * time.Millisecond
 	tailscaleMapSyncInterval   = 5 * time.Second
+	tailscaleSTUNProbeInterval = 15 * time.Second
 	tailscaleRetryBaseInterval = 1 * time.Second
 	tailscaleRetryMaxInterval  = 30 * time.Second
 
@@ -128,6 +129,11 @@ func (d *Daemon) reconcileTailscale(ctx context.Context, cfg *config.Config) {
 	}
 	ctrl := d.tailscale
 	d.tailscaleMu.Unlock()
+	transport.SetRecvHandler(func(_ netip.AddrPort, payload []byte) {
+		if tailscale.IsSTUN(payload) {
+			ctrl.HandleInboundSTUN(payload)
+		}
+	})
 
 	if dp, ok := d.dataplane().(tailscale.DataplaneClient); ok {
 		ctrl.SetDataplane(dp)
@@ -247,8 +253,14 @@ func (d *Daemon) ensureTailscaleLoopLocked(ctrl *tailscale.Controller) {
 		defer close(done)
 		puntTicker := time.NewTicker(tailscalePuntPollInterval)
 		mapTicker := time.NewTicker(tailscaleMapSyncInterval)
+		stunInterval := tailscaleSTUNProbeInterval
+		if stunInterval <= 0 {
+			stunInterval = 15 * time.Second
+		}
+		stunTicker := time.NewTicker(stunInterval)
 		defer puntTicker.Stop()
 		defer mapTicker.Stop()
+		defer stunTicker.Stop()
 
 		retryDelay := tailscaleRetryBaseInterval
 		if retryDelay <= 0 {
@@ -280,8 +292,16 @@ func (d *Daemon) ensureTailscaleLoopLocked(ctrl *tailscale.Controller) {
 			}
 		}()
 
+		probeSTUN := func() {
+			probeCtx, probeCancel := context.WithTimeout(loopCtx, 2*time.Second)
+			_ = ctrl.ProbeSTUN(probeCtx)
+			probeCancel()
+		}
+
 		if ctrl.NeedsActiveReconcile() {
 			armRetry(retryDelay)
+		} else {
+			probeSTUN()
 		}
 
 		for {
@@ -308,9 +328,17 @@ func (d *Daemon) ensureTailscaleLoopLocked(ctrl *tailscale.Controller) {
 					armRetry(retryDelay)
 				} else {
 					retryDelay = tailscaleRetryBaseInterval
+					probeSTUN()
 				}
 			case <-puntTicker.C:
 				_, _ = ctrl.DrainAndProcessPunts(128)
+				pubCtx, pubCancel := context.WithTimeout(loopCtx, 3*time.Second)
+				_ = ctrl.RepublishEndpointsIfChanged(pubCtx)
+				pubCancel()
+			case <-stunTicker.C:
+				if !ctrl.NeedsActiveReconcile() {
+					probeSTUN()
+				}
 			case <-mapTicker.C:
 				if ctrl.NeedsActiveReconcile() {
 					if retryCh == nil {
@@ -319,6 +347,7 @@ func (d *Daemon) ensureTailscaleLoopLocked(ctrl *tailscale.Controller) {
 					continue
 				}
 				syncCtx, syncCancel := context.WithTimeout(loopCtx, 3*time.Second)
+				_ = ctrl.RepublishEndpointsIfChanged(syncCtx)
 				_ = ctrl.SyncMap(syncCtx)
 				syncCancel()
 			}
