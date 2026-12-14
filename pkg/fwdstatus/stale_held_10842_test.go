@@ -150,3 +150,147 @@ func TestFormatAnnotatesApproximateSchedulerRate10842(t *testing.T) {
 		t.Errorf("fallback scheduler rate must be labeled approximate:\n%s", out)
 	}
 }
+
+type advancingProcReader struct {
+	ticks uint64
+}
+
+func (p *advancingProcReader) ReadSelfStat() (ProcSelfStat, error) {
+	p.ticks += 10
+	return ProcSelfStat{UtimeTicks: p.ticks, StimeTicks: 0, StartTimeTicks: 1000}, nil
+}
+func (*advancingProcReader) ReadSelfStatm() (ProcSelfStatm, error) { return ProcSelfStatm{}, nil }
+func (*advancingProcReader) ReadStat() (ProcStat, error)           { return ProcStat{BootTime: 1}, nil }
+func (*advancingProcReader) ReadMemInfo() (ProcMemInfo, error) {
+	return ProcMemInfo{MemTotalBytes: 1 << 30}, nil
+}
+func (*advancingProcReader) ReadCgroupMemoryMax() (uint64, error) { return 0, nil }
+
+// #19699: When CachedStatus returns ok=true with HelperStatusStale=true
+// (e.g. helper status publication failed past 30s), the sampler must mark
+// worker samples held without issuing a Status() RPC. Any worker CPU
+// window intersecting the stale span (including a 1m window with earlier
+// advancing observations) must be invalid, while daemon CPU windows stay
+// valid. Once fresh publication resumes and fills a full window, worker
+// CPU windows recover cleanly without resetting or fabricating counters.
+func TestComputeCPUWindows_HelperStatusStaleInvalidatesWorkerAndRecovers19699(t *testing.T) {
+	base := time.Unix(2_000_000, 0)
+	acc := &countingAccessor{cachedHasVal: true}
+	proc := &advancingProcReader{}
+	s := NewSampler(acc, proc)
+
+	var threadNs, wallNs uint64
+	tick := 0
+	// Phase 1: 65s of warm, healthy advancing telemetry (5s and 1m valid).
+	for i := 0; i < 65; i++ {
+		threadNs += 500_000_000
+		wallNs += 1_000_000_000
+		acc.status = userspace.ProcessStatus{
+			PID:               4242,
+			HelperStatusStale: false,
+			WorkerRuntime:     []userspace.WorkerRuntimeStatus{{ThreadCPUNS: threadNs, WallNS: wallNs}},
+		}
+		s.sample(base.Add(time.Duration(tick) * time.Second))
+		tick++
+	}
+
+	snapWarm := s.Snapshot()
+	snapWarm.Now = base.Add(time.Duration(tick-1) * time.Second)
+	_, wPctWarm, dValidWarm, wValidWarm := computeCPUWindows(snapWarm)
+	if !dValidWarm[CPUWindow5s] || !dValidWarm[CPUWindow1m] {
+		t.Fatalf("warm daemon windows should be valid: %+v", dValidWarm)
+	}
+	if !wValidWarm[CPUWindow5s] || !wValidWarm[CPUWindow1m] {
+		t.Fatalf("warm worker windows should be valid: %+v", wValidWarm)
+	}
+	if wPctWarm[CPUWindow1m] < 49.0 || wPctWarm[CPUWindow1m] > 51.0 {
+		t.Fatalf("warm worker 1m = %v%%, want ~50%%", wPctWarm[CPUWindow1m])
+	}
+
+	// Phase 2: 35s of HelperStatusStale=true with CachedStatus ok=true and
+	// frozen counters. The 1m window still spans 25s of pre-stall advancing
+	// counters, so without marking stale samples held, 1m would falsely
+	// remain valid with the pre-stall rate.
+	for i := 0; i < 35; i++ {
+		acc.status = userspace.ProcessStatus{
+			PID:               4242,
+			HelperStatusStale: true,
+			WorkerRuntime:     []userspace.WorkerRuntimeStatus{{ThreadCPUNS: threadNs, WallNS: wallNs}},
+		}
+		s.sample(base.Add(time.Duration(tick) * time.Second))
+		tick++
+	}
+
+	if acc.statusCalls != 0 {
+		t.Fatalf("Sampler must never call Status() RPC (#3970); got %d calls", acc.statusCalls)
+	}
+
+	snapStale := s.Snapshot()
+	snapStale.Now = base.Add(time.Duration(tick-1) * time.Second)
+	_, _, dValidStale, wValidStale := computeCPUWindows(snapStale)
+	if !dValidStale[CPUWindow5s] || !dValidStale[CPUWindow1m] {
+		t.Fatalf("daemon windows must remain valid during helper staleness: %+v", dValidStale)
+	}
+	if wValidStale[CPUWindow5s] || wValidStale[CPUWindow1m] || wValidStale[CPUWindow5m] {
+		t.Fatalf("worker windows spanning HelperStatusStale must be invalid: %+v", wValidStale)
+	}
+	fsStale, err := Build(nil, freshProcReader(), base, snapStale)
+	if err != nil {
+		t.Fatalf("Build during stale phase: %v", err)
+	}
+	if fsStale.WorkerCPUWindowValid[CPUWindow1m] {
+		t.Fatal("Build reported worker 1m window valid while HelperStatusStale was inside the window")
+	}
+	if !fsStale.DaemonCPUWindowValid[CPUWindow1m] {
+		t.Fatal("Build invalidated daemon 1m window during HelperStatusStale")
+	}
+
+	// Phase 3: Fresh publication resumes with advancing counters (25% worker CPU).
+	// After 6 fresh samples (spanning 5s), 5s recovers while 1m still intersects
+	// the stale period and stays invalid.
+	for i := 0; i < 6; i++ {
+		threadNs += 250_000_000
+		wallNs += 1_000_000_000
+		acc.status = userspace.ProcessStatus{
+			PID:               4242,
+			HelperStatusStale: false,
+			WorkerRuntime:     []userspace.WorkerRuntimeStatus{{ThreadCPUNS: threadNs, WallNS: wallNs}},
+		}
+		s.sample(base.Add(time.Duration(tick) * time.Second))
+		tick++
+	}
+	snapRecover5s := s.Snapshot()
+	snapRecover5s.Now = base.Add(time.Duration(tick-1) * time.Second)
+	_, wPct5s, _, wValid5s := computeCPUWindows(snapRecover5s)
+	if !wValid5s[CPUWindow5s] {
+		t.Fatal("worker 5s should recover after 5s of fresh unheld samples")
+	}
+	if wPct5s[CPUWindow5s] < 24.0 || wPct5s[CPUWindow5s] > 26.0 {
+		t.Fatalf("recovered worker 5s = %v%%, want ~25%%", wPct5s[CPUWindow5s])
+	}
+	if wValid5s[CPUWindow1m] {
+		t.Fatal("worker 1m must remain invalid while it still intersects stale samples")
+	}
+
+	// Continue fresh samples until a full 1m window is clear of stale samples.
+	for i := 0; i < 55; i++ {
+		threadNs += 250_000_000
+		wallNs += 1_000_000_000
+		acc.status = userspace.ProcessStatus{
+			PID:               4242,
+			HelperStatusStale: false,
+			WorkerRuntime:     []userspace.WorkerRuntimeStatus{{ThreadCPUNS: threadNs, WallNS: wallNs}},
+		}
+		s.sample(base.Add(time.Duration(tick) * time.Second))
+		tick++
+	}
+	snapRecover1m := s.Snapshot()
+	snapRecover1m.Now = base.Add(time.Duration(tick-1) * time.Second)
+	_, wPct1m, _, wValid1m := computeCPUWindows(snapRecover1m)
+	if !wValid1m[CPUWindow1m] {
+		t.Fatal("worker 1m should recover after 60s of fresh unheld samples")
+	}
+	if wPct1m[CPUWindow1m] < 24.0 || wPct1m[CPUWindow1m] > 26.0 {
+		t.Fatalf("recovered worker 1m = %v%%, want ~25%%", wPct1m[CPUWindow1m])
+	}
+}

@@ -31,7 +31,7 @@ type cpuSample struct {
 	daemonCPUNs    uint64 // /proc/self/stat utime+stime, converted to ns
 	workerThreadNs uint64 // Σ WorkerRuntimeStatus.thread_cpu_ns across workers
 	workerWallNs   uint64 // Σ WorkerRuntimeStatus.wall_ns across workers
-	workerHeld     bool   // CachedStatus miss: worker counters are stale, not zero.
+	workerHeld     bool   // CachedStatus miss or HelperStatusStale: worker counters are stale, not zero.
 }
 
 // Sampler maintains a ring of cumulative CPU counters.  One
@@ -117,15 +117,16 @@ func (s *Sampler) sample(now time.Time) {
 	// independent 1 Hz "status" requests doubled the shared
 	// control-socket rate and starved session installs during bulk
 	// sync (CLAUDE.md "Control socket contention"). CachedStatus()
-	// MUST NOT touch the control socket; a cache miss holds prior values.
-	// on a cache miss, saved counters are reused under the ring lock,
-	// preserving series monotonicity as the old Status() error path did.
+	// MUST NOT touch the control socket; a cache miss or a cached
+	// snapshot explicitly flagged HelperStatusStale (#19699) holds
+	// prior values under the ring lock, preserving series monotonicity
+	// while invalidating worker CPU windows spanning the stale period.
 	// #2114: the provider IS a CachedStatusProvider now — the per-tick
 	// type assertion is gone.
 	var workerThread, workerWall uint64
 	workerHeld := false
 	if s.dp != nil {
-		if st, ok := s.dp.CachedStatus(); ok {
+		if st, ok := s.dp.CachedStatus(); ok && !st.HelperStatusStale {
 			var tc, w uint64
 			for _, wr := range st.WorkerRuntime {
 				tc += wr.ThreadCPUNS
@@ -196,7 +197,8 @@ func (s *Sampler) Snapshot() SamplerSnapshot {
 // Worker thread CPU% for the three windows, plus parallel validity
 // flags. A window is valid iff the snapshot is fresh and contains a
 // sample with wall ≤ newest.wall − W. Worker windows also require that
-// no counter in the interval was held after a cached-status miss.
+// no counter in the interval was held after a cached-status miss or a
+// HelperStatusStale cached snapshot (#19699).
 //
 // Daemon %: (Δdaemon_cpu_ns / Δwall_ns) × 100 — per-core percent;
 //
