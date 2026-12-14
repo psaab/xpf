@@ -45,6 +45,9 @@ pub(in crate::afxdp) use embedded_icmp::restamp_embedded_fabric_redirect;
 pub(in crate::afxdp) mod filter;
 mod flow_cache_hit;
 mod flow_cache_seed;
+mod forwarding_groups_stage;
+#[cfg(test)]
+mod forwarding_groups_stage_tests;
 mod lb_stage;
 mod observability;
 mod flowless_verdict;
@@ -6511,63 +6514,21 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         // zero cost and zero allocations when unconfigured.
                         if resolved_in_table
                             && resolution.disposition != ForwardingDisposition::LocalDelivery
-                            && worker_ctx
-                                .forwarding
-                                .forwarding_groups
-                                .is_configured()
+                            && forwarding_groups_stage::apply_forwarding_groups_on_miss(
+                                worker_ctx.forwarding,
+                                worker_ctx.ha_state,
+                                worker_ctx.dynamic_neighbors,
+                                now_secs,
+                                logical_ingress_ifindex,
+                                &flow.forward_key,
+                                effective_resolution_target,
+                                meta.protocol,
+                                packet_frame.len() as u64,
+                                &mut resolution,
+                            ) == forwarding_groups_stage::ForwardingGroupMissOutcome::Drop
                         {
-                            let fg_pkt = crate::forwarding_groups::PacketTuple {
-                                ingress_ifindex: meta.ingress_ifindex as i32,
-                                src_ip: flow.forward_key.src_ip,
-                                dst_ip: effective_resolution_target,
-                                proto: meta.protocol,
-                                src_port: flow.forward_key.src_port,
-                                dst_port: flow.forward_key.dst_port,
-                                app_id: 0,
-                            };
-                            if let Some(out) = worker_ctx
-                                .forwarding
-                                .forwarding_groups
-                                .evaluate_packet(
-                                    &fg_pkt,
-                                    packet_frame.len() as u64,
-                                    crate::forwarding_groups::FwdDecision::UNDECIDED,
-                                    true,
-                                )
-                            {
-                                match out.verdict {
-                                    crate::forwarding_groups::policy::ForwardingVerdict::Drop => {
-                                        binding.scratch.scratch_recycle.push(desc.addr);
-                                        continue;
-                                    }
-                                    crate::forwarding_groups::policy::ForwardingVerdict::Member {
-                                        next_hop: Some(fg_nh),
-                                        ..
-                                    } => {
-                                        resolution = enforce_ha_resolution_snapshot(
-                                            worker_ctx.forwarding,
-                                            worker_ctx.ha_state,
-                                            now_secs,
-                                            lookup_forwarding_resolution_with_dynamic(
-                                                worker_ctx.forwarding,
-                                                worker_ctx.dynamic_neighbors,
-                                                fg_nh,
-                                            )
-                                            .resolution,
-                                        );
-                                    }
-                                    // Interface-only (`next_hop: None`) members
-                                    // and `Fib` verdicts keep the transit FIB
-                                    // resolution without double-counting member
-                                    // packets (`verdict_for` skips member counter
-                                    // updates when `next_hop` is `None`).
-                                    crate::forwarding_groups::policy::ForwardingVerdict::Member {
-                                        next_hop: None,
-                                        ..
-                                    }
-                                    | crate::forwarding_groups::policy::ForwardingVerdict::Fib => {}
-                                }
-                            }
+                            binding.scratch.scratch_recycle.push(desc.addr);
+                            continue;
                         }
                         // #10685: NAT64 targeting a firewall-owned IPv4 is not
                         // a valid helper LocalDelivery. This disposition hands

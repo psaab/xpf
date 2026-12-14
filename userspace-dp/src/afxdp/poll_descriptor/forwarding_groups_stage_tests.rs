@@ -1,0 +1,286 @@
+use super::forwarding_groups_stage::{ForwardingGroupMissOutcome, apply_forwarding_groups_on_miss};
+use super::*;
+use crate::forwarding_groups::policy::{
+    FallbackAction, GroupSpec, MemberSpec, PolicySpec, ProgramSpec, TermSpec,
+};
+use std::net::{IpAddr, Ipv4Addr};
+
+fn seed_two_uplink_forwarding_state_19647() -> ForwardingState {
+    let mut forwarding = ForwardingState::default();
+    // Parent AF_XDP bind ifindex 6 with two tagged logical VLAN units:
+    // VLAN 80 -> logical 20080 (reth0.80), VLAN 90 -> logical 20090 (reth0.90).
+    forwarding.ingress_logical_ifindex.insert((6, 80), 20080);
+    forwarding.ingress_logical_ifindex.insert((6, 90), 20090);
+    forwarding
+        .ifindex_to_config_name
+        .insert(6, "reth0.0".to_string());
+    forwarding
+        .ifindex_to_config_name
+        .insert(20080, "reth0.80".to_string());
+    forwarding
+        .ifindex_to_config_name
+        .insert(20090, "reth0.90".to_string());
+
+    // Three connected egress links:
+    // - default FIB egress: ifindex 10, gw 198.51.100.1
+    // - uplink 1 (VLAN 80 policy): ifindex 11, gw 198.51.101.1
+    // - uplink 2 (VLAN 90 policy): ifindex 12, gw 198.51.102.1
+    for (ifindex, subnet_third, gw_ip, mac_last) in [
+        (10, 100u8, Ipv4Addr::new(198, 51, 100, 1), 0x10u8),
+        (11, 101u8, Ipv4Addr::new(198, 51, 101, 1), 0x11u8),
+        (12, 102u8, Ipv4Addr::new(198, 51, 102, 1), 0x12u8),
+    ] {
+        let local_ip = Ipv4Addr::new(198, 51, subnet_third, 2);
+        forwarding.egress.insert(
+            ifindex,
+            EgressInterface {
+                bind_ifindex: ifindex,
+                vlan_id: 0,
+                mtu: 1500,
+                src_mac: [0x02, 0x00, 0x00, 0x00, 0x00, mac_last],
+                zone_id: 2,
+                redundancy_group: 0,
+                primary_v4: Some(local_ip),
+                primary_v6: None,
+            },
+        );
+        forwarding.connected_v4.push(ConnectedRouteV4 {
+            prefix: PrefixV4::from_net(
+                ipnet::Ipv4Net::new(Ipv4Addr::new(198, 51, subnet_third, 0), 24).unwrap(),
+            ),
+            host: local_ip,
+            ifindex,
+            tunnel_endpoint_id: 0,
+            table: "inet.0".to_string(),
+        });
+        forwarding.neighbors.insert(
+            (ifindex, IpAddr::V4(gw_ip)),
+            NeighborEntry {
+                mac: [0x02, 0xaa, 0xbb, 0xcc, 0xdd, mac_last],
+            },
+        );
+    }
+    forwarding
+}
+
+fn default_fib_resolution_19647() -> ForwardingResolution {
+    ForwardingResolution {
+        disposition: ForwardingDisposition::ForwardCandidate,
+        local_ifindex: 0,
+        egress_ifindex: 10,
+        tx_ifindex: 10,
+        tunnel_endpoint_id: 0,
+        next_hop: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))),
+        neighbor_mac: Some([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x10]),
+        src_mac: Some([0x02, 0x00, 0x00, 0x00, 0x00, 0x10]),
+        tx_vlan_id: 0,
+        source_ifindex: 0,
+        route_mtu: 0,
+        transport_route_mtu: 0,
+        outer_egress_ifindex: 0,
+    }
+}
+
+#[test]
+fn vlan_units_match_distinct_forwarding_policies_independently_of_parent_19647() {
+    let forwarding = seed_two_uplink_forwarding_state_19647();
+    let ha_state = BTreeMap::new();
+    let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
+
+    // Attach P80 to reth0.80 (logical 20080 -> uplink 11) and P90 to reth0.90
+    // (logical 20090 -> uplink 12). Parent ifindex 6 has no attached policy.
+    forwarding.forwarding_groups.install_program(&ProgramSpec {
+        groups: vec![
+            GroupSpec {
+                name: "grp-80".to_string(),
+                fallback: FallbackAction::Fib,
+                gated: false,
+                members: vec![MemberSpec {
+                    id: 4,
+                    name: "m80".to_string(),
+                    next_hop: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 101, 1))),
+                    egress_ifindex: 11,
+                    weight: 100,
+                    live: true,
+                    eligible: true,
+                    elig_tab: 0,
+                    elig_bit: 0,
+                }],
+            },
+            GroupSpec {
+                name: "grp-90".to_string(),
+                fallback: FallbackAction::Fib,
+                gated: false,
+                members: vec![MemberSpec {
+                    id: 5,
+                    name: "m90".to_string(),
+                    next_hop: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 102, 1))),
+                    egress_ifindex: 12,
+                    weight: 100,
+                    live: true,
+                    eligible: true,
+                    elig_tab: 0,
+                    elig_bit: 0,
+                }],
+            },
+        ],
+        policies: vec![
+            PolicySpec {
+                name: "pol-80".to_string(),
+                ingress_ifindexes: vec![20080],
+                terms: vec![TermSpec {
+                    name: "t80".to_string(),
+                    src_prefixes: vec![],
+                    dst_prefixes: vec![],
+                    protocols: vec![],
+                    src_ports: vec![],
+                    dst_ports: vec![],
+                    app_ids: vec![],
+                    group_index: Some(0),
+                }],
+            },
+            PolicySpec {
+                name: "pol-90".to_string(),
+                ingress_ifindexes: vec![20090],
+                terms: vec![TermSpec {
+                    name: "t90".to_string(),
+                    src_prefixes: vec![],
+                    dst_prefixes: vec![],
+                    protocols: vec![],
+                    src_ports: vec![],
+                    dst_ports: vec![],
+                    app_ids: vec![],
+                    group_index: Some(1),
+                }],
+            },
+        ],
+    });
+
+    let flow = SessionKey {
+        addr_family: libc::AF_INET as u8,
+        protocol: 6,
+        src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 1, 10)),
+        dst_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 50)),
+        src_port: 44444,
+        dst_port: 443,
+        discriminator: Default::default(),
+        routing_domain: 0,
+    };
+
+    // 1. VLAN 80 on parent 6 resolves to logical 20080 -> must steer to uplink 11.
+    let logical_80 = resolve_ingress_logical_ifindex(&forwarding, 6, 80).unwrap_or(6);
+    assert_eq!(logical_80, 20080);
+    let mut res80 = default_fib_resolution_19647();
+    let out80 = apply_forwarding_groups_on_miss(
+        &forwarding,
+        &ha_state,
+        &dynamic_neighbors,
+        10,
+        logical_80,
+        &flow,
+        flow.dst_ip,
+        flow.protocol,
+        100,
+        &mut res80,
+    );
+    assert_eq!(out80, ForwardingGroupMissOutcome::Continue);
+    assert_eq!(
+        res80.egress_ifindex, 11,
+        "VLAN 80 logical ingress must select pol-80 -> uplink 11"
+    );
+
+    // 2. VLAN 90 on parent 6 resolves to logical 20090 -> must steer to uplink 12.
+    let logical_90 = resolve_ingress_logical_ifindex(&forwarding, 6, 90).unwrap_or(6);
+    assert_eq!(logical_90, 20090);
+    let mut res90 = default_fib_resolution_19647();
+    let out90 = apply_forwarding_groups_on_miss(
+        &forwarding,
+        &ha_state,
+        &dynamic_neighbors,
+        10,
+        logical_90,
+        &flow,
+        flow.dst_ip,
+        flow.protocol,
+        100,
+        &mut res90,
+    );
+    assert_eq!(out90, ForwardingGroupMissOutcome::Continue);
+    assert_eq!(
+        res90.egress_ifindex, 12,
+        "VLAN 90 logical ingress must select pol-90 -> uplink 12"
+    );
+
+    // 3. Untagged parent 6 (vlan 0) -> must keep ordinary FIB uplink 10.
+    let logical_parent = resolve_ingress_logical_ifindex(&forwarding, 6, 0).unwrap_or(6);
+    assert_eq!(logical_parent, 6);
+    let mut res_parent = default_fib_resolution_19647();
+    let out_parent = apply_forwarding_groups_on_miss(
+        &forwarding,
+        &ha_state,
+        &dynamic_neighbors,
+        10,
+        logical_parent,
+        &flow,
+        flow.dst_ip,
+        flow.protocol,
+        100,
+        &mut res_parent,
+    );
+    assert_eq!(out_parent, ForwardingGroupMissOutcome::Continue);
+    assert_eq!(
+        res_parent.egress_ifindex, 10,
+        "untagged parent ingress must not match tagged VLAN policies"
+    );
+
+    // 4. Reverse direction: attach a policy ONLY to parent 6 -> VLAN 80 must NOT match it.
+    forwarding.forwarding_groups.install_program(&ProgramSpec {
+        groups: vec![GroupSpec {
+            name: "grp-parent".to_string(),
+            fallback: FallbackAction::Fib,
+            gated: false,
+            members: vec![MemberSpec {
+                id: 6,
+                name: "mparent".to_string(),
+                next_hop: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 101, 1))),
+                egress_ifindex: 11,
+                weight: 100,
+                live: true,
+                eligible: true,
+                elig_tab: 0,
+                elig_bit: 0,
+            }],
+        }],
+        policies: vec![PolicySpec {
+            name: "pol-parent".to_string(),
+            ingress_ifindexes: vec![6],
+            terms: vec![TermSpec {
+                name: "tp".to_string(),
+                src_prefixes: vec![],
+                dst_prefixes: vec![],
+                protocols: vec![],
+                src_ports: vec![],
+                dst_ports: vec![],
+                app_ids: vec![],
+                group_index: Some(0),
+            }],
+        }],
+    });
+    let mut res80_parent_only = default_fib_resolution_19647();
+    apply_forwarding_groups_on_miss(
+        &forwarding,
+        &ha_state,
+        &dynamic_neighbors,
+        10,
+        logical_80,
+        &flow,
+        flow.dst_ip,
+        flow.protocol,
+        100,
+        &mut res80_parent_only,
+    );
+    assert_eq!(
+        res80_parent_only.egress_ifindex, 10,
+        "policy attached only to parent 6 must not over-match tagged VLAN 80"
+    );
+}
