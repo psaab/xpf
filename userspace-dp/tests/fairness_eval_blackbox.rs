@@ -1293,6 +1293,101 @@ fn truncated_intervals_below_min_window_rejected() {
 }
 
 #[test]
+fn subsecond_60_intervals_covering_6s_rejected_vs_60s_control_19785() {
+    // #19785 (SYS-49): a declared 70s run with 60 non-omitted 0.1s intervals
+    // after 5s warmup covers only 6s of steady state. It must be rejected
+    // (exit 2, no verdict), while the paired 60 x 1s control PASSes (exit 0).
+    let tmp_bad = TempGuard::new("subsecond_6s_19785");
+    let sockets: Vec<u64> = (5..11).collect();
+    let mut subsec_intervals = Vec::new();
+    for i in 0..60u64 {
+        let start = 5.0 + (i as f64) * 0.1;
+        let mut iv = Vec::new();
+        for &sock in &sockets {
+            iv.push(StreamSample {
+                socket: sock,
+                start,
+                end: start + 0.1,
+                bits_per_second: 1.0e9,
+            });
+        }
+        subsec_intervals.push(iv);
+    }
+    let bad_json = synth_iperf3_json(70, &sockets, subsec_intervals);
+    let tsv_str = make_balanced_tsv(6, &timestamps_for(70), "ge-0-0-2");
+    let (bad_out, _) = run_with_inputs(
+        &tmp_bad,
+        &bad_json,
+        &tsv_str,
+        &[
+            "--iface",
+            "ge-0-0-2",
+            "--n-workers",
+            "6",
+            "--warmup-secs",
+            "5",
+            "--final-burst-secs",
+            "1",
+        ],
+    );
+    assert_eq!(
+        bad_out.status.code(),
+        Some(2),
+        "60 x 0.1s (= 6s) must be rejected with exit 2; stderr={}\nstdout={}",
+        String::from_utf8_lossy(&bad_out.stderr),
+        String::from_utf8_lossy(&bad_out.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(
+        stderr.contains("6.00s") && stderr.contains("buckets"),
+        "stderr must report 6.00s observed coverage: {stderr}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&bad_out.stdout).contains('{'),
+        "rejected run must not emit verdict JSON"
+    );
+
+    // Paired 60 x 1.0s control after 5s warmup must PASS cleanly.
+    let tmp_ok = TempGuard::new("control_60s_19785");
+    let mut ctrl_intervals = Vec::new();
+    for i in 5..65u64 {
+        let mut iv = Vec::new();
+        for &sock in &sockets {
+            iv.push(StreamSample {
+                socket: sock,
+                start: i as f64,
+                end: (i + 1) as f64,
+                bits_per_second: 1.0e9,
+            });
+        }
+        ctrl_intervals.push(iv);
+    }
+    let ok_json = synth_iperf3_json(70, &sockets, ctrl_intervals);
+    let (ok_out, ok_verdict) = run_with_inputs(
+        &tmp_ok,
+        &ok_json,
+        &tsv_str,
+        &[
+            "--iface",
+            "ge-0-0-2",
+            "--n-workers",
+            "6",
+            "--warmup-secs",
+            "5",
+            "--final-burst-secs",
+            "1",
+        ],
+    );
+    assert_eq!(
+        ok_out.status.code(),
+        Some(0),
+        "complete 60 x 1s control must PASS; stderr={}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    assert_eq!(ok_verdict.expect("verdict JSON")["verdict"], "PASS");
+}
+
+#[test]
 fn verdict_emits_doc_mandated_required_metrics() {
     let tmp = TempGuard::new("required_metrics");
     // V-9: per-flow quantiles (item 1), steady-state window timestamps

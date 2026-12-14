@@ -61,10 +61,13 @@ pub(crate) fn extract_window(
     // data after warmup are silently invisible — Codex round-1+round-2
     // finding #1.
     let mut per_stream_buckets: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    let mut per_stream_total_bytes: BTreeMap<u64, f64> = BTreeMap::new();
     for c in &iperf.start.connected {
         per_stream_buckets.entry(c.socket).or_default();
+        per_stream_total_bytes.entry(c.socket).or_default();
     }
     let mut aggregate_buckets_bps: Vec<u64> = Vec::new();
+    let mut accepted_spans: Vec<(f64, f64)> = Vec::new();
 
     for interval in &iperf.intervals {
         // Skip iperf3 `-O` omitted (warmup) intervals; they are not
@@ -74,10 +77,25 @@ pub(crate) fn extract_window(
         if interval.sum.omitted {
             continue;
         }
+        if interval.streams.is_empty() {
+            continue;
+        }
         let mut iv_start = f64::INFINITY;
         let mut iv_end = f64::NEG_INFINITY;
         let mut iv_total_bps = 0.0_f64;
         for s in &interval.streams {
+            if !s.start.is_finite() || !s.end.is_finite() || s.end <= s.start {
+                return Err(format!(
+                    "invalid iperf3 stream interval bounds [{}, {}] for socket {}",
+                    s.start, s.end, s.socket
+                ));
+            }
+            if !s.bits_per_second.is_finite() || s.bits_per_second < 0.0 {
+                return Err(format!(
+                    "invalid iperf3 stream bits_per_second {} for socket {}",
+                    s.bits_per_second, s.socket
+                ));
+            }
             iv_start = iv_start.min(s.start);
             iv_end = iv_end.max(s.end);
             iv_total_bps += s.bits_per_second;
@@ -86,79 +104,115 @@ pub(crate) fn extract_window(
         if mid < ss_start || mid >= ss_end {
             continue;
         }
+        let clipped_start = iv_start.max(ss_start);
+        let clipped_end = iv_end.min(ss_end);
+        if clipped_end <= clipped_start {
+            continue;
+        }
+        accepted_spans.push((clipped_start, clipped_end));
         for s in &interval.streams {
-            let bytes = (s.bits_per_second / 8.0) as u64;
-            per_stream_buckets.entry(s.socket).or_default().push(bytes);
+            let bytes_per_sec = (s.bits_per_second / 8.0) as u64;
+            per_stream_buckets
+                .entry(s.socket)
+                .or_default()
+                .push(bytes_per_sec);
+            let s_clipped_dur = (s.end.min(ss_end) - s.start.max(ss_start)).max(0.0);
+            *per_stream_total_bytes.entry(s.socket).or_default() +=
+                (s.bits_per_second / 8.0) * s_clipped_dur;
         }
         aggregate_buckets_bps.push(iv_total_bps as u64);
     }
 
-    // Reject on OBSERVED sample coverage, not the self-reported duration
-    // (V-7). A truncated JSON that DECLARES a long run but carries only a
-    // handful of non-omitted intervals would otherwise pass the
-    // declared-duration gate above and produce a CoV from a few buckets.
-    // The contract requires such runs be rejected with an explicit error.
-    let observed_buckets = aggregate_buckets_bps.len() as u64;
-    if observed_buckets + STEADY_STATE_SAMPLE_SLACK_SECS < MIN_STEADY_STATE_SECS {
+    // Reject on OBSERVED disjoint elapsed coverage, not self-reported
+    // duration or raw interval object count (V-7, #19785 / SYS-49).
+    // Sixty 0.1s intervals span only 6.0s of steady-state coverage and
+    // must be rejected regardless of object count; duplicate or heavily
+    // overlapping ranges must neither inflate coverage nor double-count
+    // throughput; conversely, a complete lower-frequency series covering
+    // >=60s (e.g. six 10s intervals) passes elapsed coverage.
+    accepted_spans.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    let mut observed_secs = 0.0_f64;
+    let mut overlap_err: Option<String> = None;
+    if let Some(&(mut cur_start, mut cur_end)) = accepted_spans.first() {
+        let mut prev_dur = cur_end - cur_start;
+        for &(s, e) in &accepted_spans[1..] {
+            let dur = e - s;
+            if s < cur_end {
+                let overlap = (cur_end - s).min(dur);
+                // Tolerate tiny multi-stream iperf3 timestamp jitter
+                // (<=5% of the shorter interval, capped at 0.1s), but
+                // reject duplicate or substantively overlapping ranges.
+                let allowed_jitter = (0.05 * dur.min(prev_dur)).min(0.1);
+                if overlap > allowed_jitter + 1e-6 && overlap_err.is_none() {
+                    overlap_err = Some(format!(
+                        "overlapping or duplicate steady-state intervals detected \
+                         (overlap {overlap:.3}s between [{cur_start:.3}, {cur_end:.3}] and \
+                         [{s:.3}, {e:.3}]); steady-state intervals must be disjoint"
+                    ));
+                }
+                cur_end = cur_end.max(e);
+                prev_dur = dur;
+            } else {
+                observed_secs += cur_end - cur_start;
+                cur_start = s;
+                cur_end = e;
+                prev_dur = dur;
+            }
+        }
+        observed_secs += cur_end - cur_start;
+    }
+
+    let min_required_secs = (MIN_STEADY_STATE_SECS - STEADY_STATE_SAMPLE_SLACK_SECS) as f64;
+    if observed_secs + 1e-6 < min_required_secs {
+        let overlap_note = if overlap_err.is_some() {
+            " (with overlapping/duplicate ranges deduplicated)"
+        } else {
+            ""
+        };
         return Err(format!(
-            "observed {observed_buckets} in-window 1s buckets < {MIN_STEADY_STATE_SECS}s minimum \
-             (declared duration {total_dur}s, but the iperf JSON carries too few non-omitted \
-             intervals — truncated or heavily-omitted run); a meaningful CoV needs a full \
-             steady-state window"
+            "observed {observed_secs:.2}s of steady-state coverage across {} in-window intervals{overlap_note} \
+             < {MIN_STEADY_STATE_SECS}s minimum 1s buckets (slack {STEADY_STATE_SAMPLE_SLACK_SECS}s; \
+             declared duration {total_dur}s, but the iperf JSON carries insufficient non-omitted \
+             steady-state coverage — truncated, sub-second, or heavily-omitted run); a meaningful \
+             CoV needs a full steady-state window",
+            aggregate_buckets_bps.len()
         ));
+    }
+    if let Some(err) = overlap_err {
+        return Err(err);
     }
 
     // Per-stream window-mean throughput for the per-flow CoV input.
     //
-    // #7206 A1-b5-F3: the divisor is the WINDOW's accepted-interval count, not
-    // the count of intervals THIS stream happened to appear in.
+    // #7206 A1-b5-F3 & #19785 SYS-49: the divisor is the WINDOW's actual
+    // measured steady-state duration (`observed_secs`), not the count of
+    // intervals THIS stream happened to appear in, with each stream's
+    // interval contribution weighted by its actual in-window duration.
     //
-    // Dividing by `v.len()` scored a stream present in 1 of 60 accepted
-    // intervals at its FULL instantaneous rate, because its single sample was
-    // its own mean. A near-total outage therefore produced per-flow
-    // throughputs that all looked equal, a CoV near 0, and a PASS on the CoS
-    // fairness gate -- a false PASS that can carry a merge decision, which is
-    // the reason this row is worth more than its LOW severity label.
-    //
-    // Dividing by the window count makes an absent interval contribute 0 to
-    // that stream's mean, which is the same "absent == 0, don't drop"
-    // principle `per_flow_throughputs_all` below applies to fully-absent
-    // streams. The two are now consistent about what absence means; they
-    // differ only in WHICH absence they cover, which is the documented V-9
-    // split.
-    //
-    // The `!v.is_empty()` filter is deliberately KEPT. A stream absent from
-    // EVERY accepted interval is `per_flow_throughputs_all`'s case by the V-9
-    // contract, and folding it in here would change the per-flow CoV
-    // population as well as the divisor -- two changes wearing one commit.
-    //
-    // observed_buckets is >= 1 here: the coverage gate above returns Err when
-    // it is below MIN_STEADY_STATE_SECS - STEADY_STATE_SAMPLE_SLACK_SECS, so
-    // this cannot divide by zero.
+    // observed_secs is >= min_required_secs (> 0) here, so this cannot
+    // divide by zero.
     let per_flow_throughputs: Vec<u64> = per_stream_buckets
-        .values()
-        .filter(|v| !v.is_empty())
-        .map(|v| {
-            let sum: u64 = v.iter().sum();
-            sum / observed_buckets
+        .iter()
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(sock, _)| {
+            let total_bytes = per_stream_total_bytes.get(sock).copied().unwrap_or(0.0);
+            (total_bytes / observed_secs).round() as u64
         })
         .collect();
 
     // Full-stream-set variant for the V-9 required metric: every seeded
     // stream contributes, with an empty (absent-from-window) stream
     // counted as 0 rather than dropped, and every partially-present
-    // stream normalized by the same `observed_buckets` window divisor
-    // as `per_flow_throughputs` above (#19784 / SYS-48). Dividing by
-    // `v.len()` instead of `observed_buckets` reported a 1-of-60 stream
-    // at its full instantaneous rate in the JSON quantiles, hiding a
-    // 59-second outage.
+    // stream normalized by the same `observed_secs` window duration
+    // as `per_flow_throughputs` above (#19784 / SYS-48, #19785 / SYS-49).
     let per_flow_throughputs_all: Vec<u64> = per_stream_buckets
-        .values()
-        .map(|v| {
+        .iter()
+        .map(|(sock, v)| {
             if v.is_empty() {
                 0
             } else {
-                v.iter().sum::<u64>() / observed_buckets
+                let total_bytes = per_stream_total_bytes.get(sock).copied().unwrap_or(0.0);
+                (total_bytes / observed_secs).round() as u64
             }
         })
         .collect();
@@ -399,6 +453,100 @@ mod tests {
         assert_eq!(
             all[2], expected_dense,
             "continuous stream must remain at full rate"
+        );
+    }
+
+    fn interval_span(socket: u64, start: f64, end: f64, bps: f64, omitted: bool) -> Iperf3Interval {
+        Iperf3Interval {
+            streams: vec![Iperf3StreamInterval {
+                socket,
+                start,
+                end,
+                bits_per_second: bps,
+            }],
+            sum: Iperf3IntervalSum { omitted },
+        }
+    }
+
+    /// #19785 (SYS-49): 60 non-omitted 0.1s intervals after warmup span only
+    /// 6.0 measured seconds and must be rejected regardless of object count.
+    #[test]
+    fn extract_window_rejects_subsecond_high_frequency_truncation_19785() {
+        let mut intervals = Vec::new();
+        for i in 0..60u64 {
+            let start = 5.0 + (i as f64) * 0.1;
+            intervals.push(interval_span(5, start, start + 0.1, 1.0e9, false));
+        }
+        let iperf = output(70, intervals);
+        let err = extract_window(&iperf, 5, 1)
+            .expect_err("60 x 0.1s (= 6s) must not satisfy 60s coverage");
+        assert!(
+            err.contains("6.00s") && err.contains("buckets"),
+            "error must report measured elapsed seconds and buckets: {err}"
+        );
+    }
+
+    /// #19785 (SYS-49): duplicate/overlapping ranges must not inflate elapsed
+    /// coverage or double-count throughput.
+    #[test]
+    fn extract_window_rejects_duplicate_and_overlapping_ranges_19785() {
+        // 60 duplicate copies of [5.0, 6.0) cover only 1.0s of disjoint time.
+        let dups: Vec<Iperf3Interval> = (0..60)
+            .map(|_| interval_span(5, 5.0, 6.0, 1.0e9, false))
+            .collect();
+        let err = extract_window(&output(70, dups), 5, 1)
+            .expect_err("60 duplicate [5,6) intervals cover 1s and must fail");
+        assert!(
+            err.contains("1.00s"),
+            "duplicate ranges must deduplicate to 1.00s: {err}"
+        );
+
+        // 60 real 1s intervals plus 5 overlapping duplicates must also reject.
+        let mut with_extra_dups: Vec<Iperf3Interval> = (5..65u64)
+            .map(|i| interval_span(5, i as f64, (i + 1) as f64, 1.0e9, false))
+            .collect();
+        for i in 5..10u64 {
+            with_extra_dups.push(interval_span(5, i as f64, (i + 1) as f64, 1.0e9, false));
+        }
+        let err = extract_window(&output(70, with_extra_dups), 5, 1)
+            .expect_err("overlapping duplicate intervals must be rejected");
+        assert!(
+            err.contains("overlapping or duplicate"),
+            "expected overlap rejection: {err}"
+        );
+    }
+
+    /// #19785 (SYS-49): complete lower-frequency series (6 x 10s = 60s) and
+    /// standard 1s intervals with minor multi-stream timestamp jitter pass.
+    #[test]
+    fn extract_window_accepts_complete_low_freq_and_jittered_1s_controls_19785() {
+        // Complete 10s-cadence series covering [5.0, 65.0) = 60s.
+        let low_freq: Vec<Iperf3Interval> = (0..6u64)
+            .map(|i| {
+                let start = 5.0 + (i as f64) * 10.0;
+                interval_span(5, start, start + 10.0, 1.0e9, false)
+            })
+            .collect();
+        let w = extract_window(&output(70, low_freq), 5, 1)
+            .expect("complete 6 x 10s = 60s series must pass extraction");
+        assert_eq!(w.per_flow_throughputs, vec![125_000_000]);
+        assert_eq!(w.per_flow_throughputs_all, vec![125_000_000]);
+
+        // Standard 1s series with 1ms multi-stream overlap jitter must pass.
+        let jittered: Vec<Iperf3Interval> = (5..65u64)
+            .map(|i| interval_span(5, i as f64, i as f64 + 1.001, 1.0e9, false))
+            .collect();
+        let w_jit = extract_window(&output(70, jittered), 5, 1)
+            .expect("1ms timestamp jitter on 1s intervals must pass");
+        assert_eq!(w_jit.aggregate_buckets_bps.len(), 60);
+
+        // Zero-length or reversed interval bounds must be rejected.
+        let bad = vec![interval_span(5, 6.0, 6.0, 1.0e9, false)];
+        let err = extract_window(&output(70, bad), 5, 1)
+            .expect_err("zero-duration interval must be rejected");
+        assert!(
+            err.contains("invalid iperf3 stream interval bounds"),
+            "{err}"
         );
     }
 }
