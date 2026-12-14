@@ -11,7 +11,7 @@ use crate::afxdp::stage_profile::{
     BatchStageAccumulator, OBS_BIT_CAPTURE, OBS_BIT_PROFILE, OBS_BIT_TRACE, ObservabilityHub,
     ProfileStage,
 };
-use crate::afxdp::trace::{PacketTraceBuilder, TraceDropReason, TraceVerdict};
+use crate::afxdp::trace::{PacketTraceBuilder, TraceDropReason, TraceStageOutcome, TraceVerdict};
 use crate::afxdp::types::{ForwardingState, SessionFlow, UserspaceDpMeta};
 use crate::afxdp::worker::BindingWorker;
 use crate::session::{SessionDecision, SessionTable};
@@ -194,9 +194,19 @@ impl<'a> PollBatchObs<'a> {
         flow: Option<&SessionFlow>,
         sessions: &SessionTable,
         session_hit: bool,
+        policy_trace: Option<(TraceStageOutcome, u32, u16)>,
     ) {
         if let (Some(t), Some(obs)) = (pkt_trace.take(), self.obs) {
-            trace_decision_cold(obs, t, decision, flow, sessions, session_hit, self.now_ns);
+            trace_decision_cold(
+                obs,
+                t,
+                decision,
+                flow,
+                sessions,
+                session_hit,
+                policy_trace,
+                self.now_ns,
+            );
         }
     }
 
@@ -309,33 +319,68 @@ fn trace_flow_cache_hit_cold(
     let sid = flow
         .map(|f| sessions.session_id_for(&f.forward_key))
         .unwrap_or(0);
+    let saved_session_meta = flow.and_then(|f| sessions.synced_entry_for(&f.forward_key));
+    let (saved_policy_id, saved_egress_zone) = saved_session_meta
+        .as_ref()
+        .map(|e| (e.metadata.policy_id, e.metadata.egress_zone as u16))
+        .unwrap_or((0, 0));
     t.record_session(true, sid, true);
     if let Some(f) = flow
-        && let Some((decision, cos_queue, is_drop)) = flow_cache.peek_trace_info(
+        && let Some(info) = flow_cache.peek_trace_info(
             &f.forward_key,
             physical_ingress_ifindex,
             logical_ingress_ifindex,
         )
     {
-        if is_drop {
+        let policy_id = if info.policy_id != 0 {
+            info.policy_id
+        } else {
+            saved_policy_id
+        };
+        let egress_zone = if info.egress_zone != 0 {
+            info.egress_zone
+        } else {
+            saved_egress_zone
+        };
+        if policy_id != 0 || egress_zone != 0 {
+            let outcome = if info.policy_deny {
+                if info.policy_deny_reject {
+                    TraceStageOutcome::Reject
+                } else {
+                    TraceStageOutcome::Deny
+                }
+            } else {
+                TraceStageOutcome::Permit
+            };
+            t.record_policy(outcome, policy_id, egress_zone);
+        }
+        if info.is_drop {
             t.record_drop(TraceDropReason::PolicyDeny);
         } else {
             t.record_decision(
-                &decision,
+                &info.decision,
                 f.src_ip,
                 f.dst_ip,
                 f.forward_key.src_port,
                 f.forward_key.dst_port,
-                cos_queue,
+                info.cos_queue,
             );
         }
     } else {
+        if saved_policy_id != 0 || saved_egress_zone != 0 {
+            t.record_policy(
+                TraceStageOutcome::Permit,
+                saved_policy_id,
+                saved_egress_zone,
+            );
+        }
         t.record_egress(TraceVerdict::Forward, 0, 0);
     }
     obs.commit_trace(t, now_ns);
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn trace_decision_cold(
     obs: &ObservabilityHub,
     mut t: PacketTraceBuilder,
@@ -343,6 +388,7 @@ fn trace_decision_cold(
     flow: Option<&SessionFlow>,
     sessions: &SessionTable,
     session_hit: bool,
+    policy_trace: Option<(TraceStageOutcome, u32, u16)>,
     now_ns: u64,
 ) {
     let Some(f) = flow else {
@@ -351,6 +397,19 @@ fn trace_decision_cold(
     let sid = sessions.session_id_for(&f.forward_key);
     if session_hit || sid != 0 {
         t.record_session(session_hit, sid, false);
+    }
+    if let Some((outcome, policy_id, egress_zone_id)) = policy_trace
+        && (policy_id != 0 || egress_zone_id != 0)
+    {
+        t.record_policy(outcome, policy_id, egress_zone_id);
+    } else if let Some(synced) = sessions.synced_entry_for(&f.forward_key)
+        && (synced.metadata.policy_id != 0 || synced.metadata.egress_zone != 0)
+    {
+        t.record_policy(
+            TraceStageOutcome::Permit,
+            synced.metadata.policy_id,
+            synced.metadata.egress_zone as u16,
+        );
     }
     t.record_decision(
         decision,
@@ -490,6 +549,7 @@ mod tests {
             Some(&flow),
             &sessions,
             false,
+            None,
             1_000_000_300,
         );
 
@@ -515,6 +575,7 @@ mod tests {
             Some(&flow),
             &sessions,
             true,
+            None,
             1_000_000_500,
         );
 
@@ -544,5 +605,119 @@ mod tests {
             .find(|s| s.stage == TraceStageKind::SessionLookup)
             .expect("SessionLookup stage present on warm packet");
         assert_eq!(warm_stage.outcome, TraceStageOutcome::Hit);
+    }
+
+    #[test]
+    fn live_trace_records_policy_id_and_egress_zone_on_cold_and_cached_hits_19682() {
+        let obs = ObservabilityHub::new();
+        obs.arm_trace(TraceSessionConfig::default(), 1_000_000_000);
+
+        let src = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 5));
+        let dst = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+        let key = SessionKey {
+            addr_family: libc::AF_INET as u8,
+            protocol: 6,
+            src_ip: src,
+            dst_ip: dst,
+            src_port: 41000,
+            dst_port: 443,
+            routing_domain: 0,
+            discriminator: TunnelDiscriminator::None,
+        };
+        let flow = SessionFlow {
+            src_ip: src,
+            dst_ip: dst,
+            forward_key: key.clone(),
+        };
+        let decision = test_forward_decision(20);
+        let sess_meta = test_session_metadata(77, 4);
+
+        let mut sessions = SessionTable::new();
+        assert!(sessions.install_with_protocol_with_origin_and_source_nat(
+            key.clone(),
+            decision,
+            sess_meta,
+            SessionOrigin::ForwardFlow,
+            1_000_000_100,
+            6,
+            0x02,
+            None,
+        ));
+
+        let fwd = ForwardingState::default();
+        let meta = UserspaceDpMeta {
+            ingress_ifindex: 10,
+            protocol: 6,
+            pkt_len: 128,
+            ..UserspaceDpMeta::default()
+        };
+
+        // 1. Cold new-flow trace carrying evaluated policy_id=77, egress_zone=4.
+        let b_cold = PacketTraceBuilder::start_from_flow(
+            &obs,
+            1_000_000_200,
+            0,
+            10,
+            10,
+            0,
+            meta,
+            &fwd,
+            None,
+            Some(&flow),
+            false,
+        )
+        .expect("start cold");
+        trace_decision_cold(
+            &obs,
+            b_cold,
+            &decision,
+            Some(&flow),
+            &sessions,
+            false,
+            Some((TraceStageOutcome::Permit, 77, 4)),
+            1_000_000_300,
+        );
+
+        // 2. Flow-cache hit trace recovers saved policy_id=77 and egress_zone=4
+        // from session metadata without reevaluating policy.
+        let cache = FlowCache::new();
+        let b_cached = PacketTraceBuilder::start_from_flow(
+            &obs,
+            1_000_000_400,
+            0,
+            10,
+            10,
+            0,
+            meta,
+            &fwd,
+            None,
+            Some(&flow),
+            false,
+        )
+        .expect("start cached");
+        trace_flow_cache_hit_cold(
+            &obs,
+            b_cached,
+            &cache,
+            10,
+            &sessions,
+            10,
+            Some(&flow),
+            1_000_000_500,
+        );
+
+        let snap = obs.trace_snapshot(1_000_000_600);
+        assert_eq!(snap.records.len(), 2);
+        for (idx, rec) in snap.records.iter().enumerate() {
+            assert_eq!(rec.policy_id, 77, "record {idx} missing policy_id");
+            assert_eq!(rec.egress_zone_id, 4, "record {idx} missing egress_zone_id");
+            let pstage = rec.stages[..rec.stage_count as usize]
+                .iter()
+                .find(|s| s.stage == TraceStageKind::Policy)
+                .expect("Policy stage must be recorded");
+            assert_eq!(pstage.outcome, TraceStageOutcome::Permit);
+            assert_eq!(pstage.detail_a, 77);
+            assert_eq!(pstage.detail_c, 4);
+        }
     }
 }

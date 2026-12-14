@@ -1502,6 +1502,18 @@ pub(super) struct FlowCache {
     hash_state: crate::hot_hash_seed::HotPathSeededState,
 }
 
+/// Saved metadata read by armed packet stage tracing on flow-cache hits (#19682).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FlowCacheTraceInfo {
+    pub decision: SessionDecision,
+    pub cos_queue: u8,
+    pub is_drop: bool,
+    pub policy_id: u32,
+    pub egress_zone: u16,
+    pub policy_deny: bool,
+    pub policy_deny_reject: bool,
+}
+
 impl FlowCache {
     pub(super) fn new() -> Self {
         Self::new_for_binding(0)
@@ -1834,16 +1846,17 @@ impl FlowCache {
         row[FLOW_CACHE_WAYS - 1] = way;
     }
 
-    /// Read-only peek for armed packet stage tracing (#19586): returns
-    /// `(decision, cos_queue_id, is_drop)` for a flow-cache hit without
-    /// mutating LRU or counters. Called only when tracing is armed.
+    /// Read-only peek for armed packet stage tracing (#19586, #19682): returns
+    /// cached decision, CoS queue, static drop flag, and saved policy/zone
+    /// attribution without mutating LRU or counters. Called only when tracing
+    /// is armed.
     #[inline(never)]
     pub(super) fn peek_trace_info(
         &self,
         key: &crate::session::SessionKey,
         physical_ingress_ifindex: i32,
         logical_ingress_ifindex: i32,
-    ) -> Option<(SessionDecision, u8, bool)> {
+    ) -> Option<FlowCacheTraceInfo> {
         let ingress_ifindex = if self.binding_ifindex != 0 {
             self.binding_ifindex
         } else {
@@ -1857,11 +1870,23 @@ impl FlowCache {
                 && entry.ingress_ifindex == ingress_ifindex
                 && entry.logical_ingress_ifindex == logical_ingress_ifindex
             {
-                return Some((
-                    entry.decision,
-                    entry.descriptor.tx_selection.queue_id.unwrap_or(0),
-                    entry.descriptor.tx_selection.drop,
-                ));
+                let (policy_id, policy_deny_reject) = if let Some(deny) = entry.policy_deny {
+                    (
+                        deny.policy_id,
+                        matches!(deny.action, crate::policy::PolicyAction::Reject),
+                    )
+                } else {
+                    (entry.metadata.policy_id, false)
+                };
+                return Some(FlowCacheTraceInfo {
+                    decision: entry.decision,
+                    cos_queue: entry.descriptor.tx_selection.queue_id.unwrap_or(0),
+                    is_drop: entry.descriptor.tx_selection.drop,
+                    policy_id,
+                    egress_zone: entry.metadata.egress_zone as u16,
+                    policy_deny: entry.policy_deny.is_some(),
+                    policy_deny_reject,
+                });
             }
         }
         None

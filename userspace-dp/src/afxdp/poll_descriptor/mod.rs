@@ -3667,6 +3667,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     None
                 };
                 let mut trace_session_hit = false;
+                let mut trace_policy: Option<(crate::afxdp::trace::TraceStageOutcome, u32, u16)> =
+                    None;
                 let mut decision = if let Some(flow) = flow.as_ref() {
                     if !owner_syn_reuse
                         && let Some(mut resolved) =
@@ -3707,6 +3709,13 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             )
                     {
                         trace_session_hit = true;
+                        if resolved.metadata.policy_id != 0 || resolved.metadata.egress_zone != 0 {
+                            trace_policy = Some((
+                                crate::afxdp::trace::TraceStageOutcome::Permit,
+                                resolved.metadata.policy_id,
+                                resolved.metadata.egress_zone as u16,
+                            ));
+                        }
                         // #10597 G5: a queued WireGuard record may only enter
                         // the worker's local-delivery path. Use the pipeline's
                         // final FIB result here (not the ingress interface's
@@ -5621,6 +5630,15 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         };
                         if let Some(resolved) = adopted {
                             trace_session_hit = true;
+                            if resolved.metadata.policy_id != 0
+                                || resolved.metadata.egress_zone != 0
+                            {
+                                trace_policy = Some((
+                                    crate::afxdp::trace::TraceStageOutcome::Permit,
+                                    resolved.metadata.policy_id,
+                                    resolved.metadata.egress_zone as u16,
+                                ));
+                            }
                             telemetry.counters.session_misses += 1;
                             dbg_count!(telemetry.dbg.session_miss += 1);
                             // #16217: mark the session fabric-established at
@@ -8086,6 +8104,21 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     ),
                                     meta.pkt_len as u64,
                                 );
+                                trace_policy = Some((
+                                    match policy_result.action {
+                                        PolicyAction::Permit => {
+                                            crate::afxdp::trace::TraceStageOutcome::Permit
+                                        }
+                                        PolicyAction::Deny => {
+                                            crate::afxdp::trace::TraceStageOutcome::Deny
+                                        }
+                                        PolicyAction::Reject => {
+                                            crate::afxdp::trace::TraceStageOutcome::Reject
+                                        }
+                                    },
+                                    policy_result.policy_id,
+                                    to_zone_id as u16,
+                                ));
                             // #1620: cold-path latency histogram post-eval record.
                             // q32-skip + wrapper_underflow_count per plan v4 §4.4.
                             if cp_sample_tag {
@@ -12015,6 +12048,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     flow.as_ref(),
                     sessions,
                     trace_session_hit,
+                    trace_policy,
                 );
                 // #10683: apply the immutable selector fence only to transit
                 // candidates, before overlap/session/egress accounting. It is
