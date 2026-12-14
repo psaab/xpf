@@ -796,13 +796,27 @@ pub(super) fn stage_parse_flow_and_learn(
         // Epoch/key changes are not visible to this gate — the dedup leg
         // inside the learn remains the authority on those, and the first
         // packet after the interval (or after any key change) runs it.
+        let qinq_logical_override = if !worker_ctx.forwarding.parity.qinq_to_logical.is_empty() {
+            crate::afxdp::frame::qinq::parse_ethernet_tags(packet_frame)
+                .filter(|tags| tags.inner_vlan_id > 0)
+                .and_then(|tags| {
+                    worker_ctx.forwarding.parity.resolve_qinq_logical(
+                        meta.ingress_ifindex as i32,
+                        tags.outer_vlan_id,
+                        tags.inner_vlan_id,
+                    )
+                })
+        } else {
+            None
+        };
+        let dedup_ingress_ifindex = qinq_logical_override.unwrap_or(meta.ingress_ifindex as i32);
         let src_mac: Option<[u8; 6]> = packet_frame
             .get(6..12)
             .and_then(|bytes| bytes.try_into().ok());
         let dedup_hit = src_mac.is_some_and(|src_mac| {
             last_learned_neighbor.key
                 == Some(super::LearnedNeighborKey {
-                    ingress_ifindex: meta.ingress_ifindex as i32,
+                    ingress_ifindex: dedup_ingress_ifindex,
                     ingress_vlan_id: meta.ingress_vlan_id,
                     src_ip: flow.src_ip,
                     src_mac,
@@ -811,10 +825,11 @@ pub(super) fn stage_parse_flow_and_learn(
                     < super::sharded_neighbor::RX_LEARNED_NEIGHBOR_REFRESH_INTERVAL_NS
         });
         if !dedup_hit {
-            learn_dynamic_neighbor_from_packet(
+            learn_dynamic_neighbor_from_packet_with_logical(
                 area,
                 desc,
                 meta,
+                qinq_logical_override,
                 flow.src_ip,
                 now_ns,
                 last_learned_neighbor,

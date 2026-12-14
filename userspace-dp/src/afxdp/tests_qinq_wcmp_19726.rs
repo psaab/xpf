@@ -637,3 +637,269 @@ fn gre_decap_over_vrf_scoped_qinq_whole_and_fragmented_19727() {
         crate::afxdp::poll_stages::GreDecapStage::NotGre(_)
     ));
 }
+
+#[test]
+fn qinq_admitted_rx_learns_independent_synthetic_unit_neighbors_19728() {
+    // Unnumbered physical trunk (ifindex 10) carrying two numbered stacked QinQ
+    // units sharing outer VID 100:
+    //   - ge-0/0/0.100 (synthetic 100001, outer 100 / inner 200, vrf-a, 10.1.0.1/24)
+    //   - ge-0/0/0.101 (synthetic 100002, outer 100 / inner 201, vrf-b, 10.1.0.1/24)
+    // No preconfigured static or dynamic neighbors exist.
+    let snapshot = ConfigSnapshot {
+        zones: vec![
+            ZoneSnapshot {
+                name: "zone-a".to_string(),
+                id: 1,
+                ..Default::default()
+            },
+            ZoneSnapshot {
+                name: "zone-b".to_string(),
+                id: 2,
+                ..Default::default()
+            },
+        ],
+        interfaces: vec![
+            InterfaceSnapshot {
+                name: "ge-0/0/0".to_string(),
+                linux_name: "ge-0-0-0".to_string(),
+                ifindex: 10,
+                mtu: 1500,
+                hardware_addr: "02:00:00:00:00:10".to_string(),
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "ge-0/0/0.100".to_string(),
+                is_unit: Some(true),
+                zone: "zone-a".to_string(),
+                routing_instance: "vrf-a".to_string(),
+                routing_domain: 201,
+                linux_name: "ge-0-0-0.100".to_string(),
+                parent_linux_name: "ge-0-0-0".to_string(),
+                ifindex: 100001,
+                parent_ifindex: 10,
+                vlan_id: 100,
+                inner_vlan_id: 200,
+                outer_tpid: ETHERTYPE_8021AD,
+                mtu: 1500,
+                hardware_addr: "02:00:00:00:00:10".to_string(),
+                addresses: vec![InterfaceAddressSnapshot {
+                    family: "inet".to_string(),
+                    address: "10.1.0.1/24".to_string(),
+                    scope: 0,
+                    primary: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "ge-0/0/0.101".to_string(),
+                is_unit: Some(true),
+                zone: "zone-b".to_string(),
+                routing_instance: "vrf-b".to_string(),
+                routing_domain: 202,
+                linux_name: "ge-0-0-0.101".to_string(),
+                parent_linux_name: "ge-0-0-0".to_string(),
+                ifindex: 100002,
+                parent_ifindex: 10,
+                vlan_id: 100,
+                inner_vlan_id: 201,
+                outer_tpid: ETHERTYPE_8021AD,
+                mtu: 1500,
+                hardware_addr: "02:00:00:00:00:10".to_string(),
+                addresses: vec![InterfaceAddressSnapshot {
+                    family: "inet".to_string(),
+                    address: "10.1.0.1/24".to_string(),
+                    scope: 0,
+                    primary: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let mut state = build_forwarding_state(&snapshot);
+    state.publish_epoch = 1;
+    let dynamic_neighbors = std::sync::Arc::new(ShardedNeighborMap::new());
+    let host_ip = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 50));
+    let off_link_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99));
+    let mac_a = [0x00, 0x11, 0x22, 0x33, 0x44, 0xa1];
+    let mac_b = [0x00, 0x11, 0x22, 0x33, 0x44, 0xb2];
+
+    // Before learning: both VRF return lookups must be MissingNeighbor.
+    let pre_a = lookup_forwarding_resolution_in_table_with_dynamic(
+        &state,
+        &dynamic_neighbors,
+        host_ip,
+        Some("vrf-a.inet.0"),
+    );
+    assert_eq!(
+        pre_a.resolution.disposition,
+        ForwardingDisposition::MissingNeighbor
+    );
+    let pre_b = lookup_forwarding_resolution_in_table_with_dynamic(
+        &state,
+        &dynamic_neighbors,
+        host_ip,
+        Some("vrf-b.inet.0"),
+    );
+    assert_eq!(
+        pre_b.resolution.disposition,
+        ForwardingDisposition::MissingNeighbor
+    );
+
+    let meta = UserspaceDpMeta {
+        ingress_ifindex: 10,
+        ingress_vlan_id: 100,
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_TCP,
+        l3_offset: 22,
+        l4_offset: 42,
+        ..Default::default()
+    };
+    let mut dedup = LearnedNeighborDedup::default();
+
+    // Post-admission learn on inner 200 (synthetic 100001) teaches (100001, 10.1.0.50) -> mac_a.
+    let out_a =
+        crate::afxdp::neighbor_dispatch::learn_dynamic_neighbor_after_admission_ref_with_logical(
+            &meta,
+            Some(100001),
+            host_ip,
+            mac_a,
+            1_000_000,
+            &mut dedup,
+            &state,
+            &dynamic_neighbors,
+        );
+    assert_eq!(
+        out_a,
+        crate::afxdp::neighbor_dispatch::PostAdmissionNeighborLearnOutcome::Learned
+    );
+
+    // Post-admission learn on inner 201 (synthetic 100002) with the SAME outer VID 100 and
+    // overlapping host IP must NOT collide in dedup or on parent ifindex 10.
+    let out_b =
+        crate::afxdp::neighbor_dispatch::learn_dynamic_neighbor_after_admission_ref_with_logical(
+            &meta,
+            Some(100002),
+            host_ip,
+            mac_b,
+            1_000_001,
+            &mut dedup,
+            &state,
+            &dynamic_neighbors,
+        );
+    assert_eq!(
+        out_b,
+        crate::afxdp::neighbor_dispatch::PostAdmissionNeighborLearnOutcome::Learned
+    );
+
+    // Off-link source arriving on inner 200 must be rejected as OffLink.
+    let out_off =
+        crate::afxdp::neighbor_dispatch::learn_dynamic_neighbor_after_admission_ref_with_logical(
+            &meta,
+            Some(100001),
+            off_link_ip,
+            [0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0x01],
+            1_000_002,
+            &mut dedup,
+            &state,
+            &dynamic_neighbors,
+        );
+    assert_eq!(
+        out_off,
+        crate::afxdp::neighbor_dispatch::PostAdmissionNeighborLearnOutcome::OffLink
+    );
+
+    // Parent key (10, host_ip) must NOT be populated; each synthetic unit holds its own MAC.
+    assert!(
+        dynamic_neighbors.get(&(10, host_ip)).is_none(),
+        "physical parent key must remain unpopulated for QinQ units"
+    );
+    assert_eq!(
+        dynamic_neighbors.get(&(100001, host_ip)).map(|e| e.mac),
+        Some(mac_a)
+    );
+    assert_eq!(
+        dynamic_neighbors.get(&(100002, host_ip)).map(|e| e.mac),
+        Some(mac_b)
+    );
+
+    // Connected return lookups resolve independently to ForwardCandidate with distinct MACs.
+    let post_a = lookup_forwarding_resolution_in_table_with_dynamic(
+        &state,
+        &dynamic_neighbors,
+        host_ip,
+        Some("vrf-a.inet.0"),
+    );
+    assert_eq!(
+        post_a.resolution.disposition,
+        ForwardingDisposition::ForwardCandidate
+    );
+    assert_eq!(post_a.resolution.egress_ifindex, 100001);
+    assert_eq!(post_a.resolution.neighbor_mac, Some(mac_a));
+
+    let post_b = lookup_forwarding_resolution_in_table_with_dynamic(
+        &state,
+        &dynamic_neighbors,
+        host_ip,
+        Some("vrf-b.inet.0"),
+    );
+    assert_eq!(
+        post_b.resolution.disposition,
+        ForwardingDisposition::ForwardCandidate
+    );
+    assert_eq!(post_b.resolution.egress_ifindex, 100002);
+    assert_eq!(post_b.resolution.neighbor_mac, Some(mac_b));
+
+    // Also verify the pre-policy live-frame path (`learn_dynamic_neighbor_from_packet_with_logical`)
+    // teaches a second host IP on inner 201 from raw QinQ frame bytes.
+    let host_ip_2 = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 60));
+    let mac_b2 = [0x00, 0x11, 0x22, 0x33, 0x44, 0xb9];
+    let (frame_b2, l3_b2) = make_ipv4_tcp_frame_19726(
+        [0x02, 0, 0, 0, 0, 0x10],
+        mac_b2,
+        Some((ETHERTYPE_8021AD, 100)),
+        Some(201),
+        Ipv4Addr::new(10, 1, 0, 60),
+        Ipv4Addr::new(10, 2, 0, 10),
+        40000,
+        443,
+        64,
+    );
+    let mut area = MmapArea::new(4096).expect("mmap");
+    area.slice_mut(0, frame_b2.len())
+        .expect("umem slice")
+        .copy_from_slice(&frame_b2);
+    let desc = XdpDesc {
+        addr: 0,
+        len: frame_b2.len() as u32,
+        options: 0,
+    };
+    let meta_b2 = UserspaceDpMeta {
+        ingress_ifindex: 10,
+        ingress_vlan_id: 100,
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_TCP,
+        l3_offset: l3_b2 as u16,
+        l4_offset: (l3_b2 + 20) as u16,
+        pkt_len: frame_b2.len() as u16,
+        ..Default::default()
+    };
+    learn_dynamic_neighbor_from_packet_with_logical(
+        &area,
+        desc,
+        meta_b2,
+        Some(100002),
+        host_ip_2,
+        2_000_000,
+        &mut dedup,
+        &state,
+        &dynamic_neighbors,
+    );
+    assert_eq!(
+        dynamic_neighbors.get(&(100002, host_ip_2)).map(|e| e.mac),
+        Some(mac_b2)
+    );
+    assert!(dynamic_neighbors.get(&(10, host_ip_2)).is_none());
+}

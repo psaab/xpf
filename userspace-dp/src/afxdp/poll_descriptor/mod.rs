@@ -3210,6 +3210,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         telemetry,
                         FlowCacheHitHints {
                             logical_ingress_ifindex: Some(logical_ingress_ifindex),
+                            qinq_logical_override,
                             stamped_routing_domain: Some(flow.forward_key.routing_domain),
                             batch_ha: Some(&batch_ha),
                             policy_hit_coalescer: Some(&mut policy_hit_coalescer),
@@ -12727,8 +12728,9 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             && let Some(flow) = flow.as_ref()
                             && let Some(src_mac) = packet_source_mac
                         {
-                            learn_dynamic_neighbor_after_admission(
+                            learn_dynamic_neighbor_after_admission_with_logical(
                                 meta,
+                                qinq_logical_override,
                                 flow.src_ip,
                                 src_mac,
                                 now_ns,

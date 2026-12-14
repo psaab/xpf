@@ -180,6 +180,7 @@ impl InlineTxBindings<'_> {
 #[derive(Default)]
 pub(super) struct FlowCacheHitHints<'a> {
     pub(super) logical_ingress_ifindex: Option<i32>,
+    pub(super) qinq_logical_override: Option<i32>,
     pub(super) stamped_routing_domain: Option<u32>,
     pub(super) batch_ha: Option<&'a super::BatchHaTable<'a>>,
     pub(super) policy_hit_coalescer: Option<&'a mut crate::policy::PolicyHitCoalescer>,
@@ -1400,8 +1401,18 @@ pub(super) fn stage_flow_cache_hit(
             // Per-flow neighbor-learn memo: skip post-admission neighbor
             // learning when this flow is known off-link or freshly learned
             // with unchanged ingress ifindex, VLAN, MAC, refresh window, and
-            // shard_mac_epoch (#18533).
-            let ingress_ifindex = meta.ingress_ifindex as i32;
+            // shard_mac_epoch (#18533). For stacked QinQ units (#19728), key
+            // memo, on-link validation, and insertion on the synthetic unit.
+            let qinq_override = hints.qinq_logical_override.or_else(|| {
+                if !worker_ctx.forwarding.parity.qinq_egress.is_empty() {
+                    hints
+                        .logical_ingress_ifindex
+                        .filter(|&ifx| worker_ctx.forwarding.parity.qinq_egress_tag(ifx).is_some())
+                } else {
+                    None
+                }
+            });
+            let ingress_ifindex = qinq_override.unwrap_or(meta.ingress_ifindex as i32);
             if !cached.neighbor_learn_memo_hit(
                 worker_ctx.forwarding,
                 worker_ctx.dynamic_neighbors,
@@ -1410,8 +1421,9 @@ pub(super) fn stage_flow_cache_hit(
                 src_mac,
                 now_ns,
             ) {
-                match crate::afxdp::neighbor_dispatch::learn_dynamic_neighbor_after_admission_ref(
+                match crate::afxdp::neighbor_dispatch::learn_dynamic_neighbor_after_admission_ref_with_logical(
                     &meta,
+                    qinq_override,
                     flow.src_ip,
                     src_mac,
                     now_ns,
