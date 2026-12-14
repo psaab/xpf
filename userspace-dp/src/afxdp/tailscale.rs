@@ -492,8 +492,19 @@ impl TailscaleRuntime {
         }
 
         let current_peers = self.peers.load();
-        let mut next_peers: FxHashMap<[u8; 32], Arc<TailscalePeerMeta>> =
-            (**current_peers).clone();
+        let has_explicit_removes = ops
+            .iter()
+            .any(|op| matches!(op, ValidatedOp::Remove(_)));
+        // Full-snapshot replacement semantics (#19610): when the request carries
+        // no explicit incremental `remove: true` ops (all production Go map syncs
+        // and HA demotion clears with empty `peers`), rebuild `next_peers` from
+        // only the supplied identities so departed peers are evicted from both
+        // `self.peers` and `WgEngine` while preserving counters for survivors.
+        let mut next_peers: FxHashMap<[u8; 32], Arc<TailscalePeerMeta>> = if has_explicit_removes {
+            (**current_peers).clone()
+        } else {
+            FxHashMap::with_capacity_and_hasher(ops.len(), Default::default())
+        };
         let mut installs: Vec<SessionInstallSpec> = Vec::new();
 
         for op in ops {
@@ -508,8 +519,10 @@ impl TailscaleRuntime {
                     derp_region,
                     install,
                 } => {
-                    let (prev_has_session, rx_packets, tx_packets) = next_peers
+                    let existing = next_peers
                         .get(&pubkey)
+                        .or_else(|| current_peers.get(&pubkey));
+                    let (prev_has_session, rx_packets, tx_packets) = existing
                         .map(|p| {
                             (
                                 p.has_session,

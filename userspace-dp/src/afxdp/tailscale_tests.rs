@@ -1138,3 +1138,104 @@ fn live_afxdp_egress_target_and_l3_encap_to_decap_roundtrip() {
         _ => panic!("expected Decapped on RX node"),
     }
 }
+
+#[test]
+fn sync_peers_snapshot_replaces_and_evicts_departed_peers_19610() {
+    let rt = TailscaleRuntime::default();
+    rt.apply_claim(&TailscaleClaimRequest {
+        interface: "ts0".into(),
+        listen_port: 41641,
+        ha_active: true,
+        tailscale_local_privkey_hex: sample_privkey_hex(0xc1).into(),
+        ..Default::default()
+    })
+    .expect("claim");
+
+    let pk_a = [0x11u8; 32];
+    let pk_b = [0x22u8; 32];
+    let pk_c = [0x33u8; 32];
+
+    let mk_peer = |pk: [u8; 32], oct: u8| TailscalePeerWire {
+        public_key_hex: encode_hex(&pk),
+        endpoint: format!("198.51.100.{oct}:41641"),
+        allowed_ips: vec![format!("100.64.0.{oct}/32")],
+        ..Default::default()
+    };
+
+    // 1. A + B
+    rt.sync_peers(&TailscalePeerSyncRequest {
+        interface: "ts0".into(),
+        peers: vec![mk_peer(pk_a, 1), mk_peer(pk_b, 2)],
+    })
+    .expect("sync A+B");
+    rt.bump_peer_rx(&pk_a);
+    rt.bump_peer_rx(&pk_b);
+    rt.bump_peer_rx(&pk_b);
+
+    // 2. B only -> A MUST be evicted from status and WgEngine; B keeps rx_packets == 2.
+    let st_b = rt
+        .sync_peers(&TailscalePeerSyncRequest {
+            interface: "ts0".into(),
+            peers: vec![mk_peer(pk_b, 2)],
+        })
+        .expect("sync B");
+    assert_eq!(st_b.peer_count, 1);
+    assert_eq!(st_b.peers.len(), 1);
+    assert_eq!(st_b.peers[0].public_key_hex, encode_hex(&pk_b));
+    assert_eq!(st_b.peers[0].rx_packets, 2);
+    let eng = rt.wg_engine.load_full().expect("engine");
+    assert!(
+        eng.peer_for_dest(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)))
+            .is_none(),
+        "departed peer A must be evicted from WgEngine"
+    );
+
+    // 3. Empty snapshot (HA demotion clear) -> 0 peers in status and WgEngine.
+    let st_empty = rt
+        .sync_peers(&TailscalePeerSyncRequest {
+            interface: "ts0".into(),
+            peers: vec![],
+        })
+        .expect("sync empty");
+    assert_eq!(st_empty.peer_count, 0);
+    assert!(st_empty.peers.is_empty());
+    assert!(
+        eng.peer_for_dest(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2)))
+            .is_none(),
+        "empty demotion snapshot must clear peer B from WgEngine"
+    );
+
+    // 4. Re-add A + C -> A starts fresh with 0 counters (no ghost state).
+    let st_ac = rt
+        .sync_peers(&TailscalePeerSyncRequest {
+            interface: "ts0".into(),
+            peers: vec![mk_peer(pk_a, 1), mk_peer(pk_c, 3)],
+        })
+        .expect("sync A+C");
+    assert_eq!(st_ac.peer_count, 2);
+    let pa = st_ac
+        .peers
+        .iter()
+        .find(|p| p.public_key_hex == encode_hex(&pk_a))
+        .expect("A present");
+    assert_eq!(pa.rx_packets, 0);
+
+    // 5. Historical churn exceeding MAX_TAILSCALE_PEERS (4096) must never trip cap.
+    for i in 0..4200u32 {
+        let mut pk = [0u8; 32];
+        pk[0..4].copy_from_slice(&(i + 1).to_be_bytes());
+        pk[31] = 0x55;
+        let st = rt
+            .sync_peers(&TailscalePeerSyncRequest {
+                interface: "ts0".into(),
+                peers: vec![TailscalePeerWire {
+                    public_key_hex: encode_hex(&pk),
+                    endpoint: "198.51.100.99:41641".into(),
+                    allowed_ips: vec!["100.64.9.9/32".into()],
+                    ..Default::default()
+                }],
+            })
+            .expect("churn sync must not hit cumulative 4096 cap");
+        assert_eq!(st.peer_count, 1);
+    }
+}
