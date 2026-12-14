@@ -127,6 +127,7 @@ type ActiveAlarm struct {
 	PoolName       string
 	CurrentPct     uint64
 	RaiseThreshold int
+	ClearThreshold int
 	FirstSeen      time.Time
 	// LastSample is the last fresh coherent sample for this pool (#10902).
 	LastSample time.Time
@@ -155,6 +156,7 @@ type ActiveExhaustionAlarm struct {
 type alarmState struct {
 	pct        uint64
 	raiseThr   int
+	clearThr   int
 	firstSeen  time.Time
 	lastSample time.Time
 }
@@ -487,12 +489,12 @@ func (m *Monitor) evaluate() {
 		raised := m.isRaised(poolName)
 		switch {
 		case !raised && pct >= uint64(alarmCfg.RaiseThreshold):
-			m.raise(poolName, pct, alarmCfg.RaiseThreshold)
+			m.raise(poolName, pct, alarmCfg.RaiseThreshold, alarmCfg.ClearThreshold)
 		case raised && pct < uint64(alarmCfg.ClearThreshold):
 			m.clear(poolName, "utilization below clear-threshold", &pct)
 		case raised:
-			// Held above clear: refresh the displayed pct only, no syslog.
-			m.updatePct(poolName, pct)
+			// Held above clear: refresh the displayed pct and thresholds only, no syslog.
+			m.updatePct(poolName, pct, alarmCfg.RaiseThreshold, alarmCfg.ClearThreshold)
 		}
 	}
 
@@ -567,18 +569,26 @@ func (m *Monitor) activeKeys() []string {
 }
 
 // raise records a new active alarm and emits one raise syslog line.
-func (m *Monitor) raise(poolName string, pct uint64, raiseThr int) {
+func (m *Monitor) raise(poolName string, pct uint64, raiseThr, clearThr int) {
 	m.mu.Lock()
 	if _, ok := m.active[poolName]; ok {
 		// Already raised — should not happen (caller gates on !raised), but
 		// keep idempotent: refresh pct, no duplicate syslog.
 		m.active[poolName].pct = pct
+		m.active[poolName].raiseThr = raiseThr
+		m.active[poolName].clearThr = clearThr
 		m.active[poolName].lastSample = m.nowFn()
 		m.mu.Unlock()
 		return
 	}
 	now := m.nowFn()
-	m.active[poolName] = &alarmState{pct: pct, raiseThr: raiseThr, firstSeen: now, lastSample: now}
+	m.active[poolName] = &alarmState{
+		pct:        pct,
+		raiseThr:   raiseThr,
+		clearThr:   clearThr,
+		firstSeen:  now,
+		lastSample: now,
+	}
 	m.mu.Unlock()
 
 	m.emitLine(severityRaise, fmt.Sprintf(
@@ -630,13 +640,15 @@ func (m *Monitor) clearAll(reason string) {
 	m.mu.Unlock()
 }
 
-// updatePct refreshes the displayed pct for an already-raised pool that stays
-// above the clear threshold. No transition → no syslog.
-func (m *Monitor) updatePct(poolName string, pct uint64) {
+// updatePct refreshes the displayed pct and thresholds for an already-raised
+// pool that stays above the clear threshold. No transition → no syslog.
+func (m *Monitor) updatePct(poolName string, pct uint64, raiseThr, clearThr int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if st, ok := m.active[poolName]; ok {
 		st.pct = pct
+		st.raiseThr = raiseThr
+		st.clearThr = clearThr
 		st.lastSample = m.nowFn()
 	}
 }
@@ -822,6 +834,7 @@ func (m *Monitor) ActiveAlarms() []ActiveAlarm {
 			PoolName:       name,
 			CurrentPct:     st.pct,
 			RaiseThreshold: st.raiseThr,
+			ClearThreshold: st.clearThr,
 			FirstSeen:      st.firstSeen,
 			LastSample:     st.lastSample,
 			Stale:          m.stale,

@@ -23,9 +23,19 @@ func RenderAlarms(w io.Writer, alarms []ActiveAlarm, startCount int, detail bool
 	for _, a := range alarms {
 		count++
 		if detail {
-			fmt.Fprintf(w,
-				"Alarm %d:\n  Class: NAT\n  Severity: Minor\n  Description: NAT source pool %s utilization %d%% exceeds raise-threshold %d%%\n",
-				count, a.PoolName, a.CurrentPct, a.RaiseThreshold)
+			state := "active"
+			if a.RaiseThreshold > 0 && a.CurrentPct < uint64(a.RaiseThreshold) {
+				state = "held"
+			}
+			if a.ClearThreshold > 0 {
+				fmt.Fprintf(w,
+					"Alarm %d:\n  Class: NAT\n  Severity: Minor\n  Description: NAT source pool %s utilization alarm %s: current %d%% (raise-threshold %d%%, clear-threshold %d%%)\n",
+					count, a.PoolName, state, a.CurrentPct, a.RaiseThreshold, a.ClearThreshold)
+			} else {
+				fmt.Fprintf(w,
+					"Alarm %d:\n  Class: NAT\n  Severity: Minor\n  Description: NAT source pool %s utilization alarm %s: current %d%% (raise-threshold %d%%)\n",
+					count, a.PoolName, state, a.CurrentPct, a.RaiseThreshold)
+			}
 			if !a.FirstSeen.IsZero() {
 				fmt.Fprintf(w, "  First seen: %s\n", a.FirstSeen.Format("2006-01-02 15:04:05"))
 			}
