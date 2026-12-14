@@ -17,7 +17,7 @@ func (c *xpfCollector) initTailscaleDescriptors() {
 	)
 	c.tailscalePeers = prometheus.NewDesc(
 		"xpf_tailscale_peers",
-		"Current number of Tailscale peers by connectivity state (direct | derp | offline) (#19578).",
+		"Current number of Tailscale peers by connectivity state (direct | derp | unconfirmed | offline) (#19578).",
 		[]string{"interface", "state"}, nil,
 	)
 	c.tailscaleFastPathPacketsTotal = prometheus.NewDesc(
@@ -87,6 +87,7 @@ func (c *xpfCollector) emitTailscaleMetrics(ch chan<- prometheus.Metric) {
 	c.emitConstMetric(ch, c.tailscaleHAActive, prometheus.GaugeValue, haActive, iface)
 	c.emitConstMetric(ch, c.tailscalePeers, prometheus.GaugeValue, float64(st.DirectPeers), iface, "direct")
 	c.emitConstMetric(ch, c.tailscalePeers, prometheus.GaugeValue, float64(st.DERPPeers), iface, "derp")
+	c.emitConstMetric(ch, c.tailscalePeers, prometheus.GaugeValue, float64(st.UnconfirmedPeers), iface, "unconfirmed")
 	c.emitConstMetric(ch, c.tailscalePeers, prometheus.GaugeValue, float64(st.OfflinePeers), iface, "offline")
 	c.emitConstMetric(ch, c.tailscaleFastPathPacketsTotal, prometheus.CounterValue, float64(st.FastPathRxPackets), iface, "rx")
 	c.emitConstMetric(ch, c.tailscaleFastPathPacketsTotal, prometheus.CounterValue, float64(st.FastPathTxPackets), iface, "tx")

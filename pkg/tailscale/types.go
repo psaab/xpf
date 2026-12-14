@@ -265,9 +265,10 @@ type PeerStatus struct {
 	PublicKeyHex string   `json:"public_key_hex"`
 	TailnetIPs   []string `json:"tailnet_ips,omitempty"`
 	Endpoint     string   `json:"endpoint,omitempty"`
-	DERPRegion   uint16   `json:"derp_region,omitempty"`
-	Direct       bool     `json:"direct"`
-	Online       bool     `json:"online"`
+	DERPRegion        uint16   `json:"derp_region,omitempty"`
+	Direct            bool     `json:"direct"`
+	ConnectivityState string   `json:"connectivity_state,omitempty"`
+	Online            bool     `json:"online"`
 	HasSession   bool     `json:"has_session"`
 	AllowedIPs   []string `json:"allowed_ips,omitempty"`
 	RxPackets    uint64   `json:"rx_packets"`
@@ -300,6 +301,7 @@ type Status struct {
 	DERPBulkShed        bool         `json:"derp_bulk_shed"`
 	DirectPeers         int          `json:"direct_peers"`
 	DERPPeers           int          `json:"derp_peers"`
+	UnconfirmedPeers    int          `json:"unconfirmed_peers"`
 	OfflinePeers        int          `json:"offline_peers"`
 	FastPathRxPackets   uint64       `json:"fastpath_rx_packets"`
 	FastPathRxBytes     uint64       `json:"fastpath_rx_bytes"`
@@ -404,16 +406,22 @@ func RenderStatus(st Status) string {
 	fmt.Fprintf(&b, "  Control/DISCO/DERP: disco-admitted=%d disco-evictions=%d stun=%d handshakes=%d derp-shed=%d (bulk-shed=%v) punt-depth=%d punt-drops=%d\n",
 		st.DiscoAdmitted, st.DiscoEvictions, st.StunPunted, st.HandshakePunted,
 		st.DERPShed, st.DERPBulkShed, st.PuntQueueDepth, st.PuntQueueDrops)
-	fmt.Fprintf(&b, "  Peers:              %d total (direct=%d derp=%d offline=%d)\n",
-		len(st.Peers), st.DirectPeers, st.DERPPeers, st.OfflinePeers)
+	fmt.Fprintf(&b, "  Peers:              %d total (direct=%d derp=%d unconfirmed=%d offline=%d)\n",
+		len(st.Peers), st.DirectPeers, st.DERPPeers, st.UnconfirmedPeers, st.OfflinePeers)
 	for _, p := range st.Peers {
-		mode := "offline"
-		if p.Online {
-			if p.Direct {
-				mode = "direct"
-			} else {
-				mode = fmt.Sprintf("derp:%d", p.DERPRegion)
+		mode := p.ConnectivityState
+		if mode == "" {
+			mode = "offline"
+			if p.Online {
+				if p.Direct {
+					mode = "direct"
+				} else {
+					mode = "unconfirmed"
+				}
 			}
+		}
+		if mode == "derp" && p.DERPRegion > 0 {
+			mode = fmt.Sprintf("derp:%d", p.DERPRegion)
 		}
 		fmt.Fprintf(&b, "    - %-16s ips=%-18s mode=%-8s ep=%-21s session=%v rx=%d tx=%d\n",
 			emptyDash(termsafe.SanitizeForDisplay(p.Hostname)),

@@ -65,3 +65,57 @@ func TestTailscalePrometheusMetrics(t *testing.T) {
 		}
 	}
 }
+
+func TestTailscalePeersMetricConnectivityStates19626(t *testing.T) {
+	srv := NewServer(Config{
+		TailscaleStatusFn: func() tailscale.Status {
+			return tailscale.Status{
+				Enabled:          true,
+				State:            "running",
+				Interface:        "ts0",
+				HAActive:         true,
+				DirectPeers:      0,
+				DERPPeers:        1,
+				UnconfirmedPeers: 2,
+				OfflinePeers:     3,
+			}
+		},
+	})
+	reg := prometheus.NewPedanticRegistry()
+	if err := reg.Register(newCollector(srv)); err != nil {
+		t.Fatalf("Register collector: %v", err)
+	}
+	mfs, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	got := map[string]float64{}
+	for _, mf := range mfs {
+		if mf.GetName() != "xpf_tailscale_peers" {
+			continue
+		}
+		for _, m := range mf.GetMetric() {
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == "state" {
+					got[lp.GetValue()] = m.GetGauge().GetValue()
+				}
+			}
+		}
+	}
+	want := map[string]float64{
+		"direct":      0,
+		"derp":        1,
+		"unconfirmed": 2,
+		"offline":     3,
+	}
+	for state, wantVal := range want {
+		val, ok := got[state]
+		if !ok {
+			t.Errorf("missing xpf_tailscale_peers{state=%q}", state)
+			continue
+		}
+		if val != wantVal {
+			t.Errorf("xpf_tailscale_peers{state=%q} = %v, want %v", state, val, wantVal)
+		}
+	}
+}

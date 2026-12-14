@@ -333,6 +333,91 @@ func TestDiscoLearnedRoamingEndpointSurvivesStaleMapRefreshAndExpires19621(t *te
 	}
 }
 
+func TestPeerConnectivityClassificationDirectDERPUnconfirmedAndSessionLoss19626(t *testing.T) {
+	ctx := context.Background()
+	srv := NewLocalControlServer("")
+	defer srv.Close()
+
+	_, peerPub, err := GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerClient := NewHTTPControlClient(srv.URL())
+	if _, err := peerClient.Register(ctx, RegisterRequest{
+		Hostname:     "untested-peer",
+		PublicKeyHex: peerPub.Hex(),
+		Ephemeral:    true,
+		Endpoints:    []netip.AddrPort{netip.MustParseAddrPort("198.51.100.50:41641")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 14, 21, 0, 0, 0, time.UTC)
+	dp := &fakeDataplane{}
+	ctrl := NewController(
+		WithDataplane(dp),
+		WithDERPRelay(srv.DERP()),
+	)
+	ctrl.nowFn = func() time.Time { return now }
+
+	cfg := &config.TailscaleConfig{
+		Interface:   "ts0",
+		Hostname:    "metrics-gw",
+		LoginServer: srv.URL(),
+		Ephemeral:   true,
+		ListenPort:  41641,
+	}
+	if err := ctrl.Reconcile(ctx, cfg, true); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+
+	// 1. Newly registered endpoint-bearing peer with NO session must be unconfirmed (NOT direct!).
+	st1 := ctrl.Status()
+	if st1.DirectPeers != 0 || st1.DERPPeers != 0 || st1.UnconfirmedPeers != 1 {
+		t.Fatalf("untested peer misclassified: direct=%d derp=%d unconfirmed=%d", st1.DirectPeers, st1.DERPPeers, st1.UnconfirmedPeers)
+	}
+	if st1.Peers[0].Direct || st1.Peers[0].ConnectivityState != "unconfirmed" {
+		t.Fatalf("untested peer row misclassified: %+v", st1.Peers[0])
+	}
+	if rendered := RenderStatus(st1); !strings.Contains(rendered, "direct=0 derp=0 unconfirmed=1 offline=0") {
+		t.Fatalf("RenderStatus missing unconfirmed total:\n%s", rendered)
+	}
+
+	// 2. Confirmed direct session in dataplane -> direct=1.
+	dp.mu.Lock()
+	dp.status.Peers[0].HasSession = true
+	dp.mu.Unlock()
+	st2 := ctrl.Status()
+	if st2.DirectPeers != 1 || st2.UnconfirmedPeers != 0 || !st2.Peers[0].Direct || st2.Peers[0].ConnectivityState != "direct" {
+		t.Fatalf("confirmed direct peer misclassified: %+v", st2)
+	}
+
+	// 3. Session loss -> returns to unconfirmed (direct=0).
+	dp.mu.Lock()
+	dp.status.Peers[0].HasSession = false
+	dp.mu.Unlock()
+	st3 := ctrl.Status()
+	if st3.DirectPeers != 0 || st3.UnconfirmedPeers != 1 || st3.Peers[0].Direct || st3.Peers[0].ConnectivityState != "unconfirmed" {
+		t.Fatalf("post-session-loss peer misclassified: %+v", st3)
+	}
+
+	// 4. Validated DERP relay exchange -> derp=1.
+	if err := ctrl.RelayViaDERP(peerPub.Hex(), []byte("relay-frame")); err != nil {
+		t.Fatalf("RelayViaDERP: %v", err)
+	}
+	st4 := ctrl.Status()
+	if st4.DirectPeers != 0 || st4.DERPPeers != 1 || st4.UnconfirmedPeers != 0 || st4.Peers[0].ConnectivityState != "derp" {
+		t.Fatalf("relay-active peer misclassified: %+v", st4)
+	}
+
+	// 5. After relay observation expires -> back to unconfirmed.
+	now = now.Add(discoEndpointTTL + time.Second)
+	st5 := ctrl.Status()
+	if st5.DERPPeers != 0 || st5.UnconfirmedPeers != 1 || st5.Peers[0].ConnectivityState != "unconfirmed" {
+		t.Fatalf("expired relay peer misclassified: %+v", st5)
+	}
+}
+
 type faultControlClient struct {
 	inner             ControlClient
 	failNextRegister  atomic.Int32
