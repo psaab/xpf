@@ -847,18 +847,17 @@ type Server struct {
 	// across the store holder transition so bind/unbind are generation-checked
 	// against the same lock. Lazily allocated so &Server{store: ...} test
 	// fixtures need no setup.
-	restSessionsMu    sync.Mutex
-	restSessions      map[string]restSessionBinding
-	dp                apiRuntimeDataPlane
-	fwdSampler        *fwdstatus.Sampler
-	eventBuf          *logging.EventBuffer
-	routing           *routing.Manager
-	ephemeralRIB      *routing.EphemeralRIB
-	ephemeralRIBOwned bool
-	frr               *frr.Manager
-	ipsec             *ipsec.Manager
-	dhcp              *dhcp.Manager
-	vrrpMgr           *vrrp.Manager
+	restSessionsMu sync.Mutex
+	restSessions   map[string]restSessionBinding
+	dp             apiRuntimeDataPlane
+	fwdSampler     *fwdstatus.Sampler
+	eventBuf       *logging.EventBuffer
+	routing        *routing.Manager
+	ephemeralRIB   *routing.EphemeralRIB
+	frr            *frr.Manager
+	ipsec          *ipsec.Manager
+	dhcp           *dhcp.Manager
+	vrrpMgr        *vrrp.Manager
 	// #8321 finding 15: see Config.VRRPLocalPrioritiesFn.
 	vrrpLocalPrioritiesFn func() map[int]int
 	commitFn              func(ctx context.Context, authority configstore.CommitAuthority, comment string) (*config.Config, error)
@@ -1134,16 +1133,15 @@ func NewServer(cfg Config) *Server {
 	s.peerLocalityFn = cfg.PeerLocalityFn
 	s.allowedHosts, s.allowedHostIPs = normalizeAllowedHosts(cfg.AllowedHosts)
 
+	// #19597: never fabricate an applier-less in-memory fallback RIB when
+	// cfg.Routing is nil or lacks a live FIB applier. Explicit cfg.EphemeralRIB
+	// injection remains supported for tests, while degraded production servers
+	// leave s.ephemeralRIB nil so ephemeral REST endpoints fail closed with 503.
 	switch {
 	case cfg.EphemeralRIB != nil:
 		s.ephemeralRIB = cfg.EphemeralRIB
-	case cfg.Routing != nil && cfg.Routing.EphemeralRIB() != nil:
+	case cfg.Routing != nil && cfg.Routing.EphemeralRIB() != nil && cfg.Routing.EphemeralRIB().HasApplier():
 		s.ephemeralRIB = cfg.Routing.EphemeralRIB()
-	default:
-		s.ephemeralRIB = routing.NewEphemeralRIB(routing.EphemeralRIBOptions{
-			TableResolver: s.ephemeralRIBTableResolver,
-		})
-		s.ephemeralRIBOwned = true
 	}
 	if cfg.EphemeralRIB == nil && s.ephemeralRIB != nil {
 		s.ephemeralRIB.SetTableResolver(s.ephemeralRIBTableResolver)
@@ -1868,9 +1866,6 @@ func (s *Server) Run(ctx context.Context) error {
 		cancel()
 		s.tlsMonitorWG.Wait()
 		s.rateSamplerWG.Wait()
-		if s.ephemeralRIBOwned && s.ephemeralRIB != nil {
-			s.ephemeralRIB.Close()
-		}
 	}()
 	return s.serveBound(ctx, httpLn, httpsLn)
 }

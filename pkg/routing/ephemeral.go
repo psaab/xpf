@@ -378,6 +378,17 @@ func (r *EphemeralRIB) SetFIBApplier(applier EphemeralFIBApplier) {
 	r.mu.Unlock()
 }
 
+// HasApplier reports whether the ephemeral RIB is backed by a non-nil FIB
+// applier (#19597).
+func (r *EphemeralRIB) HasApplier() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.applier != nil
+}
+
 // SetTableResolver replaces the VRF/table-name to Linux table-ID resolver.
 func (r *EphemeralRIB) SetTableResolver(resolver EphemeralTableResolver) {
 	r.mu.Lock()
@@ -1163,7 +1174,7 @@ type netlinkEphemeralApplier struct {
 
 func (a *netlinkEphemeralApplier) ApplyEphemeralRoute(op EphemeralFIBOp) error {
 	if a == nil || a.handle == nil {
-		return nil
+		return fmt.Errorf("%w: netlink handle unavailable", ErrEphemeralFIBApply)
 	}
 	dst := prefixToIPNet(op.Route.Prefix)
 	nlRoute := &netlink.Route{
