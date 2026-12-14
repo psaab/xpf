@@ -1356,6 +1356,15 @@ func compileExpanded(tree *ConfigTree, opts compileOpts) (*Config, error) {
 		cfg.Warnings = append(cfg.Warnings, appIDWarns...)
 	}
 
+	// #19722/#19723: validate `services load-balancer` VIP tuple uniqueness and
+	// completeness across all merged roots (fail-closed on strict commit; warn
+	// on tolerant load so partial spelling-gate probes and legacy loads stay green).
+	if lbWarns, err := validateServicesLoadBalancer(cfg, opts.tolerant); err != nil {
+		return nil, err
+	} else if len(lbWarns) > 0 {
+		cfg.Warnings = append(cfg.Warnings, lbWarns...)
+	}
+
 	// #1539: the structural invariant `cfg.System.DPDKDataplane = nil`
 	// was added on master (PR #1553) as a runtime safeguard against
 	// AST leakage of retired DPDK sub-tree fields. After this PR

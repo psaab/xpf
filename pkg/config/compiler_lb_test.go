@@ -159,3 +159,116 @@ services {
 		t.Fatalf("expected encap-source required error, got %v", err)
 	}
 }
+
+func TestCompileLoadBalancerRejectsDuplicateServiceTuples19722(t *testing.T) {
+	// 1. Duplicate IPv4 tuple in braced hierarchical spelling is rejected at strict compile.
+	dupV4 := `
+services {
+	load-balancer {
+		vip web-a {
+			address 203.0.113.10;
+			protocol tcp;
+			port 443;
+		}
+		vip web-b {
+			address 203.0.113.10;
+			protocol tcp;
+			port 443;
+		}
+	}
+}
+`
+	pt, errs := NewParser(dupV4).Parse()
+	if len(errs) > 0 {
+		t.Fatalf("parse dupV4: %v", errs)
+	}
+	if _, err := CompileConfig(pt); err == nil || !strings.Contains(err.Error(), "duplicate service tuple") {
+		t.Fatalf("expected duplicate service tuple error for dupV4, got %v", err)
+	}
+	// Tolerant compile warns instead of aborting (#1960 no-brick).
+	lenientCfg, err := CompileConfigLenient(pt)
+	if err != nil {
+		t.Fatalf("CompileConfigLenient(dupV4) must not abort: %v", err)
+	}
+	foundWarn := false
+	for _, w := range lenientCfg.Warnings {
+		if strings.Contains(w, "duplicate service tuple") {
+			foundWarn = true
+		}
+	}
+	if !foundWarn {
+		t.Fatalf("expected lenient warning for duplicate service tuple, got %v", lenientCfg.Warnings)
+	}
+
+	// 2. Equivalent IPv6 spellings (uncompressed vs compressed) collide on canonical tuple.
+	dupV6 := `
+services {
+	load-balancer {
+		vip v6-a {
+			address 2001:0db8:0000:0000::1;
+			protocol tcp;
+			port 443;
+		}
+		vip v6-b {
+			address 2001:db8::1;
+			protocol tcp;
+			port 443;
+		}
+	}
+}
+`
+	ptV6, errs := NewParser(dupV6).Parse()
+	if len(errs) > 0 {
+		t.Fatalf("parse dupV6: %v", errs)
+	}
+	if _, err := CompileConfig(ptV6); err == nil || !strings.Contains(err.Error(), "duplicate service tuple") {
+		t.Fatalf("expected duplicate service tuple error for equivalent IPv6 spellings, got %v", err)
+	}
+
+	// 3. IPv4-mapped IPv6 alias collides with IPv4 spelling in flat set format.
+	treeMapped := &ConfigTree{}
+	for _, line := range []string{
+		"services load-balancer vip a address 203.0.113.10",
+		"services load-balancer vip a protocol tcp",
+		"services load-balancer vip a port 80",
+		"services load-balancer vip b address ::ffff:203.0.113.10",
+		"services load-balancer vip b protocol tcp",
+		"services load-balancer vip b port 80",
+	} {
+		if err := treeMapped.SetPath(strings.Fields(line)); err != nil {
+			t.Fatalf("SetPath(%q): %v", line, err)
+		}
+	}
+	if _, err := CompileConfig(treeMapped); err == nil || !strings.Contains(err.Error(), "duplicate service tuple") {
+		t.Fatalf("expected duplicate service tuple error for IPv4-mapped alias, got %v", err)
+	}
+
+	// 4. Same address and port with distinct protocols (TCP vs UDP) MUST remain allowed.
+	distinctProto := `
+services {
+	load-balancer {
+		vip dns-tcp {
+			address 203.0.113.53;
+			protocol tcp;
+			port 53;
+		}
+		vip dns-udp {
+			address 203.0.113.53;
+			protocol udp;
+			port 53;
+		}
+	}
+}
+`
+	ptOK, errs := NewParser(distinctProto).Parse()
+	if len(errs) > 0 {
+		t.Fatalf("parse distinctProto: %v", errs)
+	}
+	cfgOK, err := CompileConfig(ptOK)
+	if err != nil {
+		t.Fatalf("distinct TCP/UDP services on same address+port must be allowed, got: %v", err)
+	}
+	if cfgOK.Services.LoadBalancer == nil || len(cfgOK.Services.LoadBalancer.VIPs) != 2 {
+		t.Fatalf("expected both TCP and UDP VIPs compiled, got %+v", cfgOK.Services.LoadBalancer)
+	}
+}

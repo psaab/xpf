@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -266,6 +267,60 @@ func validateCompiledLoadBalancerVIP(name string, vip *LoadBalancerVIP) error {
 		be.Address = beAddr.String()
 	}
 	return nil
+}
+
+type lbServiceTuple struct {
+	address  string
+	protocol string
+	port     int
+}
+
+// validateServicesLoadBalancer enforces final-commit load-balancer invariants
+// across all merged `services load-balancer` roots. Strict compile rejects
+// violations; tolerant loads warn and continue (#1960 no-brick / #7484 spelling gate).
+func validateServicesLoadBalancer(cfg *Config, tolerant bool) ([]string, error) {
+	if cfg == nil || cfg.Services.LoadBalancer == nil || len(cfg.Services.LoadBalancer.VIPs) == 0 {
+		return nil, nil
+	}
+	vips := cfg.Services.LoadBalancer.VIPs
+	names := make([]string, 0, len(vips))
+	for name := range vips {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	var warnings []string
+	seenTuples := make(map[lbServiceTuple]string, len(names))
+	for _, name := range names {
+		vip := vips[name]
+		if vip == nil {
+			continue
+		}
+		if vip.Address != "" && vip.Protocol != "" && vip.Port >= 1 && vip.Port <= 65535 {
+			canonAddr := vip.Address
+			if parsed, err := parseLBAddr(vip.Address); err == nil {
+				canonAddr = parsed.String()
+			}
+			key := lbServiceTuple{
+				address:  canonAddr,
+				protocol: strings.ToLower(vip.Protocol),
+				port:     vip.Port,
+			}
+			if prev, dup := seenTuples[key]; dup {
+				msg := fmt.Sprintf(
+					"services load-balancer vip %q: duplicate service tuple (%s, %s, %d) already defined by vip %q",
+					name, key.address, key.protocol, key.port, prev,
+				)
+				if !tolerant {
+					return nil, fmt.Errorf("%s", msg)
+				}
+				warnings = append(warnings, msg)
+			} else {
+				seenTuples[key] = name
+			}
+		}
+	}
+	return warnings, nil
 }
 
 func parseLBAddr(raw string) (netip.Addr, error) {
