@@ -184,7 +184,7 @@ fn trace_hub_auto_disarms_on_cap_and_timeout_and_records_drop_reason() {
 }
 
 #[test]
-fn trace_nat64_preserves_independent_post_nat_address_families_19686() {
+fn trace_xlate64_preserves_independent_post_xlate_addr_families_19686() {
     let hub = TraceHub::new();
     let mut cfg = TraceSessionConfig::default();
     cfg.max_packets = 4;
@@ -451,7 +451,7 @@ fn trace_physical_trunk_filter_captures_tagged_children_and_child_stays_selectiv
 }
 
 #[test]
-fn trace_zone_filter_resolves_native_afxdp_ingress_zone_and_preserves_overrides_19683() {
+fn trace_zone_filter_resolves_afxdp_ingress_zone_and_preserves_overrides_19683() {
     use crate::afxdp::stage_profile::ObservabilityHub;
     use crate::afxdp::types::{ForwardingState, SessionFlow, UserspaceDpMeta};
     use crate::session::{SessionKey, TunnelDiscriminator};

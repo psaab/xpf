@@ -1444,8 +1444,9 @@ pub(super) fn stage_flow_cache_hit(
         }
         if recycle_now {
             scratch.scratch_recycle.push(desc.addr);
+        } else {
+            hints.set_trace_outcome(super::observability::FlowCacheTraceOutcome::Forwarded);
         }
-        hints.set_trace_outcome(super::observability::FlowCacheTraceOutcome::Forwarded);
         return FlowCacheOutcome::Consumed;
     }
     FlowCacheOutcome::FallThrough

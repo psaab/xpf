@@ -2010,7 +2010,11 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     worker_ctx,
                     Some(&mut parsed_l3_info),
                 );
-                obs_batch.end_stage(crate::afxdp::stage_profile::ProfileStage::Parse, parse_t0, 1);
+                obs_batch.end_stage(
+                    crate::afxdp::stage_profile::ProfileStage::Parse,
+                    parse_t0,
+                    1,
+                );
                 let trace_physical_ifindex = if owned_packet_frame.is_some() {
                     logical_ingress_ifindex
                 } else {
@@ -3175,8 +3179,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         left,
                         right,
                     };
-                    let mut fc_trace_outcome =
-                        observability::FlowCacheTraceOutcome::Unknown;
+                    let mut fc_trace_outcome = observability::FlowCacheTraceOutcome::Unknown;
                     let fc_out = stage_flow_cache_hit(
                         &mut binding.flow,
                         &mut inline_tx,
@@ -3212,9 +3215,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             policy_hit_coalescer: Some(&mut policy_hit_coalescer),
                             zone_traffic_coalescer: Some(&mut zone_traffic_coalescer),
                             parsed_l3_info,
-                            trace_outcome: pkt_trace
-                                .is_some()
-                                .then_some(&mut fc_trace_outcome),
+                            trace_outcome: pkt_trace.is_some().then_some(&mut fc_trace_outcome),
                             profile_acc: obs_batch.profile_acc_mut(),
                         },
                     );
@@ -4575,6 +4576,9 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     // `resolved.key`, which is the WIRE tuple
                                     // and, on the NAT reverse-translated alias
                                     // path, names no entry in the primary index.
+                                    let pre_revoke_trace_sid = pkt_trace
+                                        .as_ref()
+                                        .map(|_| sessions.session_id_for(&flow.forward_key));
                                     delete_terminal_filtered_session(
                                         sessions,
                                         binding.bpf_maps.session_map.handle(),
@@ -4606,13 +4610,21 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         &mut binding.scratch.scratch_filter_revoked_keys,
                                     );
                                     dbg_count!(telemetry.dbg.filter_revoked_sessions += 1);
+                                    obs_batch.trace_input_filter_drop(
+                                        &mut pkt_trace,
+                                        input_filter_eval.action,
+                                        pre_revoke_trace_sid,
+                                    );
+                                } else {
+                                    let hit_trace_sid = pkt_trace
+                                        .as_ref()
+                                        .map(|_| sessions.session_id_for(&flow.forward_key));
+                                    obs_batch.trace_input_filter_drop(
+                                        &mut pkt_trace,
+                                        input_filter_eval.action,
+                                        hit_trace_sid,
+                                    );
                                 }
-                                obs_batch.trace_input_filter_drop(
-                                    &mut pkt_trace,
-                                    input_filter_eval.action,
-                                    Some(sessions),
-                                    Some(flow),
-                                );
                                 binding.scratch.scratch_recycle.push(desc.addr);
                                 continue;
                             }
@@ -5604,20 +5616,22 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 worker_ctx.dynamic_neighbors,
                             ) {
                             let sess_t0 = obs_batch.start_stage();
-                            let adopted_res = resolve_flow_session_decision_with_conntrack_and_payload_and_ack(
+                            let adopted_res =
+                                resolve_flow_session_decision_with_conntrack_and_payload_and_ack(
                                     sessions,
                                     binding.bpf_maps.session_map.handle(),
                                     crate::afxdp::session_glue::SharedSessionRefs {
                                         sessions: worker_ctx.shared_sessions,
                                         nat_sessions: worker_ctx.shared_nat_sessions,
-                                        forward_wire_sessions: worker_ctx.shared_forward_wire_sessions,
+                                        forward_wire_sessions: worker_ctx
+                                            .shared_forward_wire_sessions,
                                         owner_rg_indexes: &worker_ctx.shared_owner_rg_indexes,
                                         peer_worker_commands: worker_ctx.peer_worker_commands,
                                         worker_commands_by_id: worker_ctx.worker_commands_by_id,
-                                    conntrack: crate::afxdp::session_glue::ConntrackFds {
-                                        v4: conntrack_v4_fd,
-                                        v6: conntrack_v6_fd,
-                                    },
+                                        conntrack: crate::afxdp::session_glue::ConntrackFds {
+                                            v4: conntrack_v4_fd,
+                                            v6: conntrack_v6_fd,
+                                        },
                                         tick: crate::afxdp::session_glue::Tick::from_ns(now_ns),
                                     },
                                     worker_ctx.forwarding,
@@ -5648,12 +5662,12 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     true,
                                     adopted_recovery,
                                 )
-                            .filter(|resolved| {
-                                matches!(
-                                    resolved.decision.resolution.disposition,
-                                    ForwardingDisposition::ForwardCandidate
-                                )
-                            });
+                                .filter(|resolved| {
+                                    matches!(
+                                        resolved.decision.resolution.disposition,
+                                        ForwardingDisposition::ForwardCandidate
+                                    )
+                                });
                             obs_batch.end_stage(
                                 crate::afxdp::stage_profile::ProfileStage::SessionLookup,
                                 sess_t0,
@@ -6268,7 +6282,6 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 &mut pkt_trace,
                                 input_filter_eval.action,
                                 None,
-                                Some(flow),
                             );
                             binding.scratch.scratch_recycle.push(desc.addr);
                             continue;
@@ -6337,7 +6350,6 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     &mut pkt_trace,
                                     crate::filter::FilterAction::Discard,
                                     None,
-                                    Some(flow),
                                 );
                                 binding.scratch.scratch_recycle.push(desc.addr);
                                 continue;
