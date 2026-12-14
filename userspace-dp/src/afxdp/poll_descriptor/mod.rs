@@ -4586,9 +4586,16 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     );
                                     dbg_count!(telemetry.dbg.filter_revoked_sessions += 1);
                                 }
+                                obs_batch.trace_input_filter_drop(
+                                    &mut pkt_trace,
+                                    input_filter_eval.action,
+                                    Some(sessions),
+                                    Some(flow),
+                                );
                                 binding.scratch.scratch_recycle.push(desc.addr);
                                 continue;
                             }
+                            observability::PollBatchObs::trace_input_filter_pass(&mut pkt_trace);
                         }
                         // #15947 (H29-02 arm 3) / #19226: TCP sequence/window
                         // state is deferred alongside `replay_owner_hit` until
@@ -6229,6 +6236,12 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     now_ns,
                                 );
                             }
+                            obs_batch.trace_input_filter_drop(
+                                &mut pkt_trace,
+                                input_filter_eval.action,
+                                None,
+                                Some(flow),
+                            );
                             binding.scratch.scratch_recycle.push(desc.addr);
                             continue;
                         }
@@ -6292,6 +6305,12 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 {
                                     telemetry.counters.record_ambiguous_fabric_zone_drop();
                                 }
+                                obs_batch.trace_input_filter_drop(
+                                    &mut pkt_trace,
+                                    crate::filter::FilterAction::Discard,
+                                    None,
+                                    Some(flow),
+                                );
                                 binding.scratch.scratch_recycle.push(desc.addr);
                                 continue;
                             }
@@ -6302,6 +6321,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             } => (Some(table), Some((domain, check))),
                             RouteOverride::None => (None, None),
                         };
+                        observability::PollBatchObs::trace_input_filter_pass(&mut pkt_trace);
                         // #19581: enforce source-NAT pool `routing-instance <vrf>`
                         // cross-VRF egress FIB lookup when no explicit PBR override
                         // already selected a table (zero heap allocation via Cow::Borrowed).

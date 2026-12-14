@@ -155,6 +155,41 @@ impl<'a> PollBatchObs<'a> {
     }
 
     #[inline]
+    pub(super) fn trace_input_filter_pass(pkt_trace: &mut Option<PacketTraceBuilder>) {
+        if let Some(t) = pkt_trace.as_mut() {
+            t.record_input_filter(TraceStageOutcome::Permit, 0, 0);
+        }
+    }
+
+    #[inline]
+    pub(super) fn trace_input_filter_drop(
+        &self,
+        pkt_trace: &mut Option<PacketTraceBuilder>,
+        action: crate::filter::FilterAction,
+        sessions: Option<&SessionTable>,
+        flow: Option<&SessionFlow>,
+    ) {
+        if let (Some(mut t), Some(obs)) = (pkt_trace.take(), self.obs) {
+            if let (Some(sessions), Some(f)) = (sessions, flow) {
+                let sid = sessions.session_id_for(&f.forward_key);
+                t.record_session(true, sid, false);
+            }
+            let (outcome, reason) = match action {
+                crate::filter::FilterAction::Reject(_) => (
+                    TraceStageOutcome::Reject,
+                    TraceDropReason::InputFilterReject,
+                ),
+                crate::filter::FilterAction::Discard | crate::filter::FilterAction::Accept => {
+                    (TraceStageOutcome::Deny, TraceDropReason::InputFilterDiscard)
+                }
+            };
+            t.record_input_filter(outcome, 0, 0);
+            t.record_drop(reason);
+            obs.commit_trace(t, self.now_ns);
+        }
+    }
+
+    #[inline]
     pub(super) fn trace_martian_drop(&self, pkt_trace: &mut Option<PacketTraceBuilder>) {
         if let (Some(mut t), Some(obs)) = (pkt_trace.take(), self.obs) {
             t.record_drop(TraceDropReason::MartianDrop);
@@ -719,5 +754,116 @@ mod tests {
             assert_eq!(pstage.detail_a, 77);
             assert_eq!(pstage.detail_c, 4);
         }
+    }
+
+    #[test]
+    fn input_filter_accept_discard_and_reject_commit_exact_trace_verdicts_19684() {
+        let obs = ObservabilityHub::new();
+        obs.arm_trace(TraceSessionConfig::default(), 1_000_000_000);
+
+        let src = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 5));
+        let dst = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+        let key = SessionKey {
+            addr_family: libc::AF_INET as u8,
+            protocol: 6,
+            src_ip: src,
+            dst_ip: dst,
+            src_port: 42000,
+            dst_port: 443,
+            routing_domain: 0,
+            discriminator: TunnelDiscriminator::None,
+        };
+        let flow = SessionFlow {
+            src_ip: src,
+            dst_ip: dst,
+            forward_key: key.clone(),
+        };
+        let decision = test_forward_decision(20);
+        let mut sessions = SessionTable::new();
+        assert!(sessions.install_with_protocol_with_origin_and_source_nat(
+            key.clone(),
+            decision,
+            test_session_metadata(0, 0),
+            SessionOrigin::ForwardFlow,
+            1_000_000_050,
+            6,
+            0x02,
+            None,
+        ));
+        let sid = sessions.session_id_for(&key);
+        let fwd = ForwardingState::default();
+        let meta = UserspaceDpMeta {
+            ingress_ifindex: 10,
+            protocol: 6,
+            pkt_len: 128,
+            ..UserspaceDpMeta::default()
+        };
+        let batch = PollBatchObs {
+            obs: Some(&obs),
+            mask: OBS_BIT_TRACE,
+            prof: None,
+            worker_id: 0,
+            now_ns: 1_000_000_200,
+        };
+
+        // 1. Cold-path discard commits exactly once with InputFilter:Deny + InputFilterDiscard.
+        let mut t1 = batch.start_trace(10, 10, 0, meta, &fwd, None, Some(&flow), false);
+        batch.trace_input_filter_drop(
+            &mut t1,
+            crate::filter::FilterAction::Discard,
+            None,
+            Some(&flow),
+        );
+        assert!(t1.is_none(), "builder must be consumed after drop commit");
+
+        // 2. Established-path reject commits with SessionLookup:Hit + InputFilter:Reject + InputFilterReject.
+        let mut t2 = batch.start_trace(10, 10, 0, meta, &fwd, None, Some(&flow), false);
+        batch.trace_input_filter_drop(
+            &mut t2,
+            crate::filter::FilterAction::Reject(crate::filter::RejectMessage::ADMIN_PROHIBITED),
+            Some(&sessions),
+            Some(&flow),
+        );
+        assert!(t2.is_none());
+
+        // 3. Accepted input filter records InputFilter:Permit and continues to trace_decision.
+        let mut t3 = batch.start_trace(10, 10, 0, meta, &fwd, None, Some(&flow), false);
+        PollBatchObs::trace_input_filter_pass(&mut t3);
+        batch.trace_decision(&mut t3, &decision, Some(&flow), &sessions, true, None);
+        assert!(t3.is_none());
+
+        let snap = obs.trace_snapshot(1_000_000_300);
+        assert_eq!(snap.records.len(), 3);
+
+        // Verify cold discard
+        let r1 = &snap.records[0];
+        assert_eq!(r1.verdict, TraceVerdict::Drop);
+        assert_eq!(r1.drop_reason, TraceDropReason::InputFilterDiscard);
+        let s1 = r1.stages[..r1.stage_count as usize]
+            .iter()
+            .find(|s| s.stage == TraceStageKind::InputFilter)
+            .expect("InputFilter stage on cold discard");
+        assert_eq!(s1.outcome, TraceStageOutcome::Deny);
+
+        // Verify established reject
+        let r2 = &snap.records[1];
+        assert_eq!(r2.verdict, TraceVerdict::Drop);
+        assert_eq!(r2.drop_reason, TraceDropReason::InputFilterReject);
+        assert!(r2.session_hit);
+        assert_eq!(r2.session_id, sid);
+        let s2 = r2.stages[..r2.stage_count as usize]
+            .iter()
+            .find(|s| s.stage == TraceStageKind::InputFilter)
+            .expect("InputFilter stage on established reject");
+        assert_eq!(s2.outcome, TraceStageOutcome::Reject);
+
+        // Verify accepted packet includes InputFilter:Permit and Forward verdict
+        let r3 = &snap.records[2];
+        assert_eq!(r3.verdict, TraceVerdict::Forward);
+        let s3 = r3.stages[..r3.stage_count as usize]
+            .iter()
+            .find(|s| s.stage == TraceStageKind::InputFilter)
+            .expect("InputFilter stage on accepted packet");
+        assert_eq!(s3.outcome, TraceStageOutcome::Permit);
     }
 }
