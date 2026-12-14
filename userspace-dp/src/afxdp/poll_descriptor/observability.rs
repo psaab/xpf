@@ -89,6 +89,11 @@ impl<'a> PollBatchObs<'a> {
     }
 
     #[inline]
+    pub(super) fn profile_acc_mut(&mut self) -> Option<&mut BatchStageAccumulator> {
+        self.prof.as_mut()
+    }
+
+    #[inline]
     pub(super) fn capture_rx(&self, ifindex: i32, queue_id: u32, raw_frame: &[u8]) {
         if (self.mask & OBS_BIT_CAPTURE) != 0
             && let Some(obs) = self.obs

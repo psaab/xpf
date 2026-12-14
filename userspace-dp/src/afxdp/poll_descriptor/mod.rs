@@ -3216,6 +3216,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             trace_outcome: pkt_trace
                                 .is_some()
                                 .then_some(&mut fc_trace_outcome),
+                            profile_acc: obs_batch.profile_acc_mut(),
                         },
                     );
                     obs_batch.end_stage(crate::afxdp::stage_profile::ProfileStage::SessionLookup, sess_t0, 1);

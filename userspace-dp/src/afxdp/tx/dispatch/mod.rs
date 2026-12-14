@@ -1084,6 +1084,11 @@ fn enqueue_copy_fallback_frame(
     let mut build_failed = false;
     let mut fallback_to_slow_path = false;
     let mut enqueued_any = false;
+    let rewrite_span = crate::afxdp::stage_profile::start_binding_stage_span(
+        target_binding,
+        crate::afxdp::stage_profile::ProfileStage::Rewrite,
+        inputs.now_ns,
+    );
     let built_frames = if is_nat64 {
         let (v4_egress_mtu, v6_egress_mtu) = if request.meta.addr_family as i32 == libc::AF_INET6 {
             (
@@ -1146,6 +1151,12 @@ fn enqueue_copy_fallback_frame(
             frames
         })
     };
+    crate::afxdp::stage_profile::end_binding_stage_span(
+        target_binding,
+        crate::afxdp::stage_profile::ProfileStage::Rewrite,
+        rewrite_span,
+        built_frames.as_ref().map_or(0, |f| f.len() as u64),
+    );
     match built_frames {
         Some(frames) => {
             // #15947 (H26-04): pre-validate every built frame BEFORE any
@@ -2004,24 +2015,34 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                 forwarding,
             );
             if tcp_segmentation_needed {
-                if let Some((segments, bytes, max_frame)) =
-                    segment_forwarded_tcp_frames_into_prepared(
-                        target_binding,
-                        source_frame,
-                        request.meta,
-                        &request.decision,
-                        forwarding,
-                        request.apply_nat_on_fabric,
-                        expected_ports,
-                        flow_key.clone(),
-                        request.cos_queue_id,
-                        request.dscp_rewrite,
-                        now_ns,
-                        post_recycles,
-                        worker_id,
-                        worker_commands_by_id,
-                    )
-                {
+                let seg_prep_span = crate::afxdp::stage_profile::start_binding_stage_span(
+                    target_binding,
+                    crate::afxdp::stage_profile::ProfileStage::Rewrite,
+                    now_ns,
+                );
+                let seg_prepared = segment_forwarded_tcp_frames_into_prepared(
+                    target_binding,
+                    source_frame,
+                    request.meta,
+                    &request.decision,
+                    forwarding,
+                    request.apply_nat_on_fabric,
+                    expected_ports,
+                    flow_key.clone(),
+                    request.cos_queue_id,
+                    request.dscp_rewrite,
+                    now_ns,
+                    post_recycles,
+                    worker_id,
+                    worker_commands_by_id,
+                );
+                crate::afxdp::stage_profile::end_binding_stage_span(
+                    target_binding,
+                    crate::afxdp::stage_profile::ProfileStage::Rewrite,
+                    seg_prep_span,
+                    seg_prepared.map_or(0, |(segments, _, _)| segments as u64),
+                );
+                if let Some((segments, bytes, max_frame)) = seg_prepared {
                     #[cfg(not(any(test, feature = "debug-log")))]
                     let _ = (bytes, max_frame);
                     target_binding.tx_counters.pending_direct_tx_packets += segments as u64;
@@ -2057,16 +2078,29 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                             worker_commands_by_id,
                         );
                     }
-                } else if let Some(segmented) = segment_forwarded_tcp_frames_from_frame_with_dscp(
-                    source_frame,
-                    request.meta,
-                    &request.decision,
-                    forwarding,
-                    request.apply_nat_on_fabric,
-                    expected_ports,
-                    dynamic_neighbors,
-                    request.dscp_rewrite,
-                ) {
+                } else {
+                    let seg_copy_span = crate::afxdp::stage_profile::start_binding_stage_span(
+                        target_binding,
+                        crate::afxdp::stage_profile::ProfileStage::Rewrite,
+                        now_ns,
+                    );
+                    let segmented = segment_forwarded_tcp_frames_from_frame_with_dscp(
+                        source_frame,
+                        request.meta,
+                        &request.decision,
+                        forwarding,
+                        request.apply_nat_on_fabric,
+                        expected_ports,
+                        dynamic_neighbors,
+                        request.dscp_rewrite,
+                    );
+                    crate::afxdp::stage_profile::end_binding_stage_span(
+                        target_binding,
+                        crate::afxdp::stage_profile::ProfileStage::Rewrite,
+                        seg_copy_span,
+                        segmented.as_ref().map_or(0, |s| s.len() as u64),
+                    );
+                    if let Some(segmented) = segmented {
                     // #14661: segmented copies ride TxRequest with
                     // overlap_admissions: None below, so the taken tokens
                     // have no queue-service owner. Commit explicitly —
@@ -2183,6 +2217,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                         );
                     }
                 }
+                }
             }
             // Track when segmentation was needed but both builders returned None.
             if count_forwarded_tcp_segmentation_miss_if_needed(
@@ -2287,7 +2322,12 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                         if let Some(staged) = staged_mirror.as_mut() {
                             snapshot_staged_mirror_clone(staged, source_frame);
                         }
-                        match rewrite_forwarded_frame_in_place(
+                        let rewrite_span = crate::afxdp::stage_profile::start_binding_stage_span(
+                            target_binding,
+                            crate::afxdp::stage_profile::ProfileStage::Rewrite,
+                            now_ns,
+                        );
+                        let rewrite_res = rewrite_forwarded_frame_in_place(
                             ingress_area.area(),
                             request.desc,
                             request.meta,
@@ -2295,7 +2335,14 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                             request.apply_nat_on_fabric,
                             expected_ports,
                             selected_tcp_mss,
-                        ) {
+                        );
+                        crate::afxdp::stage_profile::end_binding_stage_span(
+                            target_binding,
+                            crate::afxdp::stage_profile::ProfileStage::Rewrite,
+                            rewrite_span,
+                            u64::from(rewrite_res.is_some()),
+                        );
+                        match rewrite_res {
                             Some(rewrite_result) => {
                                 target_binding.tx_pipeline.pending_tx_prepared.push_back(
                                     PreparedTxRequest {

@@ -187,9 +187,25 @@ pub(super) struct FlowCacheHitHints<'a> {
         Option<&'a mut crate::afxdp::zone_counters::BatchZoneTrafficCoalescer>,
     pub(super) parsed_l3_info: crate::afxdp::frame::ParsedPacketL3Info,
     pub(super) trace_outcome: Option<&'a mut super::observability::FlowCacheTraceOutcome>,
+    pub(super) profile_acc: Option<&'a mut crate::afxdp::stage_profile::BatchStageAccumulator>,
 }
 
 impl<'a> FlowCacheHitHints<'a> {
+    #[inline]
+    fn start_stage(&self) -> u64 {
+        self.profile_acc.as_deref().map_or(0, |p| p.start_span())
+    }
+    #[inline]
+    fn end_stage(
+        &mut self,
+        stage: crate::afxdp::stage_profile::ProfileStage,
+        start_tick: u64,
+        packets: u64,
+    ) {
+        if let Some(p) = self.profile_acc.as_deref_mut() {
+            p.end_span(stage, start_tick, packets);
+        }
+    }
     #[inline]
     fn set_trace_outcome(&mut self, outcome: super::observability::FlowCacheTraceOutcome) {
         if let Some(slot) = self.trace_outcome.as_deref_mut() {
@@ -1223,6 +1239,7 @@ pub(super) fn stage_flow_cache_hit(
                 // Try descriptor-based straight-line rewrite first (no branches
                 // for AF, NAT type, or checksum recomputation). Falls back to
                 // generic rewrite on port mismatch, NAT64, or NPTv6.
+                let rw_t0 = hints.start_stage();
                 let rewrite_result = crate::afxdp::frame::apply_rewrite_descriptor_with_l3_info(
                     area.area(),
                     desc,
@@ -1242,6 +1259,9 @@ pub(super) fn stage_flow_cache_hit(
                         worker_ctx.forwarding,
                     )
                 });
+                if rewrite_result.is_some() {
+                    hints.end_stage(crate::afxdp::stage_profile::ProfileStage::Rewrite, rw_t0, 1);
+                }
                 if let Some(rewrite_result) = rewrite_result {
                     if let Some(state) = mirror_state.take() {
                         finish_cache_hit_mirror_clone(

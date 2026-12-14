@@ -250,3 +250,172 @@ fn stage_profile_per_stage_span_sequences_prevent_stride_aliasing_19692() {
     );
     assert_eq!(cos_tx.packets, 4);
 }
+
+#[test]
+fn stage_profile_rewrite_covers_copy_fallback_and_direct_without_double_count_19693() {
+    use crate::afxdp::tx::dispatch::enqueue_pending_forwards;
+    use crate::afxdp::types::{
+        ForwardingDisposition, ForwardingResolution, ForwardingState, MirrorTargetMap,
+        PendingForwardFrame, PendingForwardRequest, UserspaceDpMeta, WorkerBindingLookup,
+    };
+    use crate::afxdp::worker::BindingWorker;
+    use crate::afxdp::{
+        BatchCounters, DebugPollCounters, ExceptionEventRing, LocalTunnelDelivery,
+        USERSPACE_META_MAGIC, USERSPACE_META_VERSION,
+    };
+    use crate::nat::NatDecision;
+    use crate::session::SessionDecision;
+    use crate::xsk_ffi::xdp::XdpDesc;
+    use arc_swap::ArcSwap;
+    use std::collections::BTreeMap;
+    use std::net::Ipv4Addr;
+    use std::sync::Mutex;
+
+    // Minimal valid Ethernet + IPv4 + UDP frame (14 + 20 + 8 + 4 = 46 bytes).
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&[0x02, 0xbf, 0x72, 0x00, 0x11, 0x01]);
+    frame.extend_from_slice(&[0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]);
+    frame.extend_from_slice(&0x0800u16.to_be_bytes());
+    let total_len = (20 + 8 + 4) as u16;
+    let mut ip = [0u8; 20];
+    ip[0] = 0x45;
+    ip[2..4].copy_from_slice(&total_len.to_be_bytes());
+    ip[8] = 64;
+    ip[9] = 17;
+    ip[12..16].copy_from_slice(&[10, 0, 1, 5]);
+    ip[16..20].copy_from_slice(&[198, 51, 100, 10]);
+    let mut sum = 0u32;
+    for chunk in ip.chunks_exact(2) {
+        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    ip[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+    frame.extend_from_slice(&ip);
+    frame.extend_from_slice(&41234u16.to_be_bytes());
+    frame.extend_from_slice(&53u16.to_be_bytes());
+    frame.extend_from_slice(&12u16.to_be_bytes());
+    frame.extend_from_slice(&0u16.to_be_bytes());
+    frame.extend_from_slice(b"test");
+
+    let obs = Arc::new(ObservabilityHub::new());
+    obs.profile.publish_calibration(TimerCalibration {
+        clock_source: ClockSource::ClockGettime,
+        ns_per_tick_q32: 1u64 << 32,
+        bracket_overhead_ticks: 0,
+    });
+    obs.arm_profile(1, 10, true, 1_000_000_000);
+
+    let mut b_in = BindingWorker::new_for_mirror_test(0, 0, 10, 0);
+    let mut b_out = BindingWorker::new_for_mirror_test(1, 0, 20, 0);
+    b_in.telemetry.observability = Some(Arc::clone(&obs));
+    b_out.telemetry.observability = Some(Arc::clone(&obs));
+    // Ensure copy-fallback path executes (no free direct TX frame on target).
+    b_out.tx_pipeline.free_tx_frames.clear();
+
+    let mut bindings = vec![b_in, b_out];
+    let lookup = WorkerBindingLookup::from_bindings(&bindings);
+    let mirror_targets = MirrorTargetMap::default();
+    let forwarding = ForwardingState::default();
+    let decision = SessionDecision {
+        resolution: ForwardingResolution {
+            disposition: ForwardingDisposition::ForwardCandidate,
+            local_ifindex: 0,
+            egress_ifindex: 20,
+            tx_ifindex: 20,
+            tunnel_endpoint_id: 0,
+            next_hop: Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))),
+            neighbor_mac: Some([0x00, 0x11, 0x22, 0x33, 0x44, 0x55]),
+            src_mac: Some([0x02, 0xbf, 0x72, 0x00, 0x20, 0x01]),
+            tx_vlan_id: 0,
+            source_ifindex: 0,
+            route_mtu: 1500,
+            transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
+        },
+        nat: NatDecision::default(),
+        install_table_domain: 0,
+        install_table_check: 0,
+    };
+    let mut meta = UserspaceDpMeta {
+        magic: USERSPACE_META_MAGIC,
+        version: USERSPACE_META_VERSION,
+        length: std::mem::size_of::<UserspaceDpMeta>() as u16,
+        l3_offset: 14,
+        l4_offset: 34,
+        addr_family: libc::AF_INET as u8,
+        protocol: 17,
+        pkt_len: frame.len() as u16,
+        ingress_ifindex: 10,
+        flow_src_port: 41234,
+        flow_dst_port: 53,
+        ..UserspaceDpMeta::default()
+    };
+    meta.flow_src_addr[..4].copy_from_slice(&[10, 0, 1, 5]);
+    meta.flow_dst_addr[..4].copy_from_slice(&[198, 51, 100, 10]);
+
+    let mut pending = vec![PendingForwardRequest {
+        target_ifindex: 20,
+        target_binding_index: None,
+        ingress_queue_id: 0,
+        desc: XdpDesc {
+            addr: 0,
+            len: frame.len() as u32,
+            options: 0,
+        },
+        frame: PendingForwardFrame::Owned(frame),
+        meta: meta.into(),
+        decision,
+        apply_nat_on_fabric: false,
+        expected_ports: Some((41234, 53)),
+        flow_key: None,
+        overlap_admissions: None,
+        nat64_reverse: None,
+        cos_queue_id: None,
+        dscp_rewrite: None,
+        cos_tx_selection_resolved: false,
+    }];
+    let mut post_recycles = Vec::new();
+    let ingress_ident = bindings[0].identity();
+    let ingress_live = Arc::clone(&bindings[0].live);
+    let local_tunnel_deliveries: Arc<ArcSwap<BTreeMap<i32, LocalTunnelDelivery>>> =
+        Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
+    let recent_exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
+    let worker_commands_by_id = BTreeMap::new();
+    let mut dbg = DebugPollCounters::default();
+    let (left, rest) = bindings.split_at_mut(0);
+    let (ingress, right) = rest.split_first_mut().expect("ingress");
+
+    enqueue_pending_forwards(
+        left,
+        0,
+        ingress,
+        right,
+        &lookup,
+        &mirror_targets,
+        &mut pending,
+        &mut post_recycles,
+        1_000_000_100,
+        &forwarding,
+        None,
+        &ingress_ident,
+        &ingress_live,
+        None,
+        &local_tunnel_deliveries,
+        &recent_exceptions,
+        &mut dbg,
+        &mut BatchCounters::default(),
+        0,
+        &worker_commands_by_id,
+    );
+
+    assert_eq!(bindings[1].tx_pipeline.pending_tx_local.len(), 1);
+    let snap = obs.profile_snapshot(1_000_000_200);
+    let rw = snap.stages.iter().find(|r| r.stage == "rewrite").unwrap();
+    assert_eq!(
+        rw.calls, 1,
+        "copy-fallback rewrite must record exactly 1 Rewrite call (no double-count)"
+    );
+    assert_eq!(rw.packets, 1);
+}
