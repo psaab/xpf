@@ -458,3 +458,123 @@ fn capture_ipv6_extension_header_protocol_and_port_filters_19687() {
     assert!(!proto_f.matches_inner_ip(&non_first_v6_frag));
     assert!(addr_only.matches_inner_ip(&non_first_v6_frag));
 }
+
+#[test]
+fn capture_vlan_unit_scope_excludes_sibling_units_and_preserves_budget_19697() {
+    let pkt_v10 = build_eth_ipv4_udp(Some(10), [10, 0, 10, 1], [10, 0, 10, 2], 40000, 80, b"v10");
+    let pkt_v20 = build_eth_ipv4_udp(Some(20), [10, 0, 20, 1], [10, 0, 20, 2], 40000, 80, b"v20");
+    let pkt_untagged = build_eth_ipv4_udp(None, [10, 0, 0, 1], [10, 0, 0, 2], 40000, 80, b"plain");
+
+    // Build QinQ frames (0x88a8/100 + 0x8100/200 vs sibling 0x88a8/100 + 0x8100/201).
+    let build_qinq = |outer: u16, inner: u16| {
+        let mut p = Vec::new();
+        p.extend_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+        p.extend_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
+        p.extend_from_slice(&0x88a8u16.to_be_bytes());
+        p.extend_from_slice(&outer.to_be_bytes());
+        p.extend_from_slice(&0x8100u16.to_be_bytes());
+        p.extend_from_slice(&inner.to_be_bytes());
+        p.extend_from_slice(&pkt_untagged[12..]);
+        p
+    };
+    let pkt_qinq_200 = build_qinq(100, 200);
+    let pkt_qinq_201 = build_qinq(100, 201);
+
+    // Arm a count-limited (max_packets=2) RX capture scoped to VLAN 10 on shared parent ifindex 5.
+    let hub = CaptureHub::new();
+    let mut cfg = CaptureSessionConfig::default();
+    cfg.max_packets = 2;
+    cfg.timeout_secs = 30;
+    cfg.filter.direction_mask = CAP_DIR_RX;
+    cfg.filter.ifindexes[0] = 10;
+    cfg.filter.ifindexes[1] = 5;
+    cfg.filter.ifindex_count = 2;
+    cfg.filter.vlan = CaptureVlanFilter {
+        active: true,
+        outer_vid: 10,
+        inner_vid: 0,
+        outer_tpid: 0,
+        accept_untagged: false,
+    };
+    let sid = hub.arm(cfg, 1, 1_000_000_000).expect("arm vlan 10");
+
+    // Flood sibling VLAN 20 and untagged frames on parent binding 5: none may match or consume budget.
+    for i in 0..5u64 {
+        assert!(!hub.capture_packet(
+            0,
+            5,
+            0,
+            CAP_DIR_RX,
+            LINKTYPE_ETHERNET,
+            &pkt_v20,
+            1_000_000_000 + i
+        ));
+        assert!(!hub.capture_packet(
+            0,
+            5,
+            0,
+            CAP_DIR_RX,
+            LINKTYPE_ETHERNET,
+            &pkt_untagged,
+            1_000_000_100 + i
+        ));
+    }
+    assert!(
+        hub.is_armed(),
+        "sibling traffic must not exhaust VLAN 10 capture budget"
+    );
+
+    // Now VLAN 10 frames arrive on parent binding 5 and are captured cleanly.
+    assert!(hub.capture_packet(
+        0,
+        5,
+        0,
+        CAP_DIR_RX,
+        LINKTYPE_ETHERNET,
+        &pkt_v10,
+        1_000_000_200
+    ));
+    assert!(hub.capture_packet(
+        0,
+        5,
+        0,
+        CAP_DIR_RX,
+        LINKTYPE_ETHERNET,
+        &pkt_v10,
+        1_000_000_300
+    ));
+    let drained = hub
+        .drain_with_mask(Some(sid), 16, 1_000_000_400, None)
+        .expect("drain");
+    assert_eq!(drained.packets.len(), 2);
+    assert!(drained.packets.iter().all(|p| p.data == pkt_v10));
+
+    // QinQ unit filter selects only (0x88a8/100, 0x8100/200) and rejects (100, 201) and single-tag 100.
+    let mut qf = CaptureFilter::default();
+    qf.vlan = CaptureVlanFilter {
+        active: true,
+        outer_vid: 100,
+        inner_vid: 200,
+        outer_tpid: 0x88a8,
+        accept_untagged: false,
+    };
+    assert!(qf.matches_l2(&pkt_qinq_200));
+    assert!(!qf.matches_l2(&pkt_qinq_201));
+    assert!(!qf.matches_l2(&build_eth_ipv4_udp(
+        Some(100),
+        [10, 0, 0, 1],
+        [10, 0, 0, 2],
+        1,
+        2,
+        b"x"
+    )));
+
+    // Physical-port control (vlan.active == false) captures all units on parent ifindex 5.
+    let mut phys = CaptureFilter::default();
+    phys.ifindexes[0] = 5;
+    phys.ifindex_count = 1;
+    assert!(phys.matches_l2(&pkt_v10));
+    assert!(phys.matches_l2(&pkt_v20));
+    assert!(phys.matches_l2(&pkt_untagged));
+    assert!(phys.matches_l2(&pkt_qinq_200));
+}

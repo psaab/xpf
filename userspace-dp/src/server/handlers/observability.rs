@@ -6,11 +6,10 @@
 use super::super::ServerState;
 use crate::afxdp::capture::{
     CaptureFilter, CapturePrefixFilter, CaptureSessionConfig, CaptureStatusSnapshot,
-    MAX_CAPTURE_IFINDEXES, direction_label, parse_capture_direction, parse_proto_filter,
+    CaptureVlanFilter, MAX_CAPTURE_IFINDEXES, direction_label, parse_capture_direction,
+    parse_proto_filter,
 };
-use crate::afxdp::trace::{
-    TraceFilter, TraceSessionConfig, ip_bytes_to_string, nat_kind_label,
-};
+use crate::afxdp::trace::{TraceFilter, TraceSessionConfig, ip_bytes_to_string, nat_kind_label};
 use crate::protocol::{
     CaptureControlRequest, CaptureControlResponse, CapturePacketWire, ControlResponse,
     ObservabilityControlRequest, ObservabilityControlResponse, ProfileControlResponse,
@@ -29,6 +28,93 @@ fn bytes_to_hex(data: &[u8]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+fn resolve_capture_interface_scope_from_rows(
+    interfaces: &[crate::protocol::InterfaceSnapshot],
+    bindings: &[crate::protocol::BindingStatus],
+    iface: &str,
+) -> (Vec<i32>, CaptureVlanFilter) {
+    let trimmed = iface.trim();
+    if trimmed.is_empty() {
+        return (Vec::new(), CaptureVlanFilter::default());
+    }
+    let mut out = Vec::new();
+    let mut vlan = CaptureVlanFilter::default();
+    if !interfaces.is_empty() {
+        let mut direct_rows = Vec::new();
+        let mut has_child_match = false;
+        for row in interfaces {
+            if row.name == trimmed || row.linux_name == trimmed {
+                direct_rows.push(row);
+            } else if row.parent_linux_name == trimmed {
+                has_child_match = true;
+            }
+        }
+        // Preserve unit-level VLAN/QinQ scope when the request names a single
+        // logical VLAN unit so raw RX/TX frames on the shared parent AF_XDP
+        // binding exclude sibling units (#19697).
+        if !has_child_match && !direct_rows.is_empty() {
+            let first = direct_rows[0];
+            if first.vlan_id > 0
+                && direct_rows.iter().all(|r| {
+                    r.vlan_id == first.vlan_id
+                        && r.inner_vlan_id == first.inner_vlan_id
+                        && r.outer_tpid == first.outer_tpid
+                })
+            {
+                let accept_untagged = first.inner_vlan_id <= 0
+                    && interfaces.iter().any(|parent| {
+                        parent.native_vlan_id == first.vlan_id
+                            && ((first.parent_ifindex > 0
+                                && parent.ifindex == first.parent_ifindex)
+                                || (!first.parent_linux_name.is_empty()
+                                    && (parent.linux_name == first.parent_linux_name
+                                        || parent.name == first.parent_linux_name)))
+                    });
+                vlan = CaptureVlanFilter {
+                    active: true,
+                    outer_vid: first.vlan_id as u16,
+                    inner_vid: first.inner_vlan_id.max(0) as u16,
+                    outer_tpid: first.outer_tpid,
+                    accept_untagged,
+                };
+            }
+        }
+        for row in interfaces {
+            let matches = row.name == trimmed
+                || row.linux_name == trimmed
+                || row.parent_linux_name == trimmed;
+            if matches {
+                if row.ifindex > 0 && !out.contains(&row.ifindex) {
+                    out.push(row.ifindex);
+                }
+                if row.parent_ifindex > 0 && !out.contains(&row.parent_ifindex) {
+                    out.push(row.parent_ifindex);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        for b in bindings {
+            if b.interface == trimmed && b.ifindex > 0 && !out.contains(&b.ifindex) {
+                out.push(b.ifindex);
+            }
+        }
+    }
+    (out, vlan)
+}
+
+fn resolve_capture_interface_scope(
+    guard: &ServerState,
+    iface: &str,
+) -> (Vec<i32>, CaptureVlanFilter) {
+    let interfaces = guard
+        .snapshot
+        .as_ref()
+        .map(|s| s.interfaces.as_slice())
+        .unwrap_or(&[]);
+    resolve_capture_interface_scope_from_rows(interfaces, &guard.status.bindings, iface)
 }
 
 fn resolve_ifindexes_by_name(guard: &ServerState, iface: &str) -> Vec<i32> {
@@ -133,7 +219,10 @@ fn active_capture_worker_slots(guard: &ServerState) -> usize {
     slots.min(crate::nat::MAX_NAT_HOLDER_WORKERS as usize)
 }
 
-fn capture_status_wire(st: CaptureStatusSnapshot, session_override: Option<u64>) -> CaptureControlResponse {
+fn capture_status_wire(
+    st: CaptureStatusSnapshot,
+    session_override: Option<u64>,
+) -> CaptureControlResponse {
     CaptureControlResponse {
         session_id: session_override.unwrap_or(st.session_id),
         armed: st.armed,
@@ -159,6 +248,7 @@ fn build_capture_filter(
 
     let mut ifindexes = [0i32; MAX_CAPTURE_IFINDEXES];
     let mut ifindex_count = 0usize;
+    let mut vlan = CaptureVlanFilter::default();
     let iface_requested = !cap_req.ifindexes.is_empty() || !cap_req.interface.trim().is_empty();
     for &idx in &cap_req.ifindexes {
         if idx > 0 && ifindex_count < MAX_CAPTURE_IFINDEXES {
@@ -166,11 +256,16 @@ fn build_capture_filter(
             ifindex_count += 1;
         }
     }
-    if ifindex_count == 0 && !cap_req.interface.trim().is_empty() {
-        for idx in resolve_ifindexes_by_name(guard, &cap_req.interface) {
-            if idx > 0 && ifindex_count < MAX_CAPTURE_IFINDEXES {
-                ifindexes[ifindex_count] = idx;
-                ifindex_count += 1;
+    if !cap_req.interface.trim().is_empty() {
+        let (resolved_ifindexes, resolved_vlan) =
+            resolve_capture_interface_scope(guard, &cap_req.interface);
+        vlan = resolved_vlan;
+        if ifindex_count == 0 {
+            for idx in resolved_ifindexes {
+                if idx > 0 && ifindex_count < MAX_CAPTURE_IFINDEXES {
+                    ifindexes[ifindex_count] = idx;
+                    ifindex_count += 1;
+                }
             }
         }
     }
@@ -186,6 +281,7 @@ fn build_capture_filter(
         direction_mask: dir_mask,
         ifindexes,
         ifindex_count: ifindex_count as u8,
+        vlan,
         proto,
         arp_only,
         host,
@@ -587,4 +683,78 @@ fn attach_profile_snapshot(guard: &ServerState, now_ns: u64, response: &mut Cont
         }),
         ..Default::default()
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::InterfaceSnapshot;
+
+    #[test]
+    fn capture_interface_scope_preserves_vlan_unit_and_physical_parent_19697() {
+        let rows = vec![
+            InterfaceSnapshot {
+                name: "ge-0/0/0".to_string(),
+                linux_name: "ge-0-0-0".to_string(),
+                ifindex: 5,
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "ge-0/0/0.10".to_string(),
+                linux_name: "ge-0-0-0.10".to_string(),
+                parent_linux_name: "ge-0-0-0".to_string(),
+                ifindex: 10,
+                parent_ifindex: 5,
+                vlan_id: 10,
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "ge-0/0/0.20".to_string(),
+                linux_name: "ge-0-0-0.20".to_string(),
+                parent_linux_name: "ge-0-0-0".to_string(),
+                ifindex: 20,
+                parent_ifindex: 5,
+                vlan_id: 20,
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "ge-0/0/0.100".to_string(),
+                linux_name: "ge-0-0-0.100".to_string(),
+                parent_linux_name: "ge-0-0-0".to_string(),
+                ifindex: 100_001,
+                parent_ifindex: 5,
+                vlan_id: 100,
+                inner_vlan_id: 200,
+                outer_tpid: 0x88a8,
+                ..Default::default()
+            },
+        ];
+
+        // Named VLAN 10 unit keeps parent binding ifindex 5 (for raw AF_XDP RX)
+        // AND sets VLAN filter outer_vid=10 so VLAN 20 siblings are excluded.
+        let (ifindexes, vlan) =
+            resolve_capture_interface_scope_from_rows(&rows, &[], "ge-0-0-0.10");
+        assert!(ifindexes.contains(&10) && ifindexes.contains(&5));
+        assert!(vlan.active);
+        assert_eq!(vlan.outer_vid, 10);
+        assert_eq!(vlan.inner_vid, 0);
+        assert!(!vlan.accept_untagged);
+
+        // Named QinQ unit captures exact (0x88a8, 100, 200) tuple.
+        let (q_ifindexes, q_vlan) =
+            resolve_capture_interface_scope_from_rows(&rows, &[], "ge-0/0/0.100");
+        assert!(q_ifindexes.contains(&100_001) && q_ifindexes.contains(&5));
+        assert!(q_vlan.active);
+        assert_eq!(q_vlan.outer_vid, 100);
+        assert_eq!(q_vlan.inner_vid, 200);
+        assert_eq!(q_vlan.outer_tpid, 0x88a8);
+
+        // Physical parent port leaves VLAN filter inactive so all child units pass.
+        let (p_ifindexes, p_vlan) =
+            resolve_capture_interface_scope_from_rows(&rows, &[], "ge-0-0-0");
+        assert!(p_ifindexes.contains(&5));
+        assert!(p_ifindexes.contains(&10));
+        assert!(p_ifindexes.contains(&20));
+        assert!(!p_vlan.active);
+    }
 }

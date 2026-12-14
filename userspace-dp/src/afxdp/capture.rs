@@ -205,6 +205,58 @@ impl CapturePrefixFilter {
     }
 }
 
+/// Optional VLAN / QinQ unit scope enforced on raw parent-binding L2 frames
+/// when a capture is requested on a named logical VLAN unit (#19697).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CaptureVlanFilter {
+    pub active: bool,
+    pub outer_vid: u16,
+    /// Inner C-TAG VID (`0` = single-tag 802.1Q; `> 0` = QinQ).
+    pub inner_vid: u16,
+    /// Outer S-TAG TPID (`0` = default `0x88a8` for QinQ or any 802.1Q/802.1ad for single-tag).
+    pub outer_tpid: u16,
+    /// True when the named single-tag VLAN unit is also the parent's `native_vlan_id`.
+    pub accept_untagged: bool,
+}
+
+impl CaptureVlanFilter {
+    #[inline]
+    fn matches_tags(
+        self,
+        tag0: Option<(u16, u16)>,
+        tag1: Option<(u16, u16)>,
+        extra_tags: bool,
+    ) -> bool {
+        if !self.active {
+            return true;
+        }
+        if extra_tags {
+            return false;
+        }
+        if self.inner_vid > 0 {
+            let (Some((t0, v0)), Some((t1, v1))) = (tag0, tag1) else {
+                return false;
+            };
+            let exp_outer_tpid = if self.outer_tpid != 0 {
+                self.outer_tpid
+            } else {
+                0x88a8
+            };
+            return t0 == exp_outer_tpid
+                && v0 == self.outer_vid
+                && t1 == 0x8100
+                && v1 == self.inner_vid;
+        }
+        match (tag0, tag1) {
+            (None, None) => self.accept_untagged,
+            (Some((t0, v0)), None) => {
+                (self.outer_tpid == 0 || t0 == self.outer_tpid) && v0 == self.outer_vid
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Lightweight fast-path match filter for AF_XDP packet capture.
 /// Zero-allocation and `Copy` so it lives inline in worker-hot config.
 #[derive(Clone, Copy, Debug)]
@@ -212,6 +264,7 @@ pub(crate) struct CaptureFilter {
     pub direction_mask: u8,
     pub ifindexes: [i32; MAX_CAPTURE_IFINDEXES],
     pub ifindex_count: u8,
+    pub vlan: CaptureVlanFilter,
     pub proto: u8,
     pub arp_only: bool,
     pub host: CapturePrefixFilter,
@@ -228,6 +281,7 @@ impl Default for CaptureFilter {
             direction_mask: CAP_DIR_BOTH,
             ifindexes: [0; MAX_CAPTURE_IFINDEXES],
             ifindex_count: 0,
+            vlan: CaptureVlanFilter::default(),
             proto: 0,
             arp_only: false,
             host: CapturePrefixFilter::default(),
@@ -267,10 +321,11 @@ impl CaptureFilter {
             && self.dst_port == 0
     }
 
-    /// Match a full L2 Ethernet frame (skipping 802.1Q / QinQ VLAN tags).
+    /// Match a full L2 Ethernet frame (enforcing optional VLAN/QinQ unit scope
+    /// and skipping 802.1Q / QinQ VLAN tags for L3/L4 matching).
     #[inline]
     pub(crate) fn matches_l2(&self, data: &[u8]) -> bool {
-        if self.pass_all_l3_l4() {
+        if !self.vlan.active && self.pass_all_l3_l4() {
             return true;
         }
         if data.len() < 14 {
@@ -278,12 +333,29 @@ impl CaptureFilter {
         }
         let mut et = u16::from_be_bytes([data[12], data[13]]);
         let mut off = 14usize;
+        let mut tag0: Option<(u16, u16)> = None;
+        let mut tag1: Option<(u16, u16)> = None;
+        let mut extra_tags = false;
         while et == 0x8100 || et == 0x88a8 {
             if data.len() < off + 4 {
                 return false;
             }
+            let vid = u16::from_be_bytes([data[off], data[off + 1]]) & 0x0fff;
+            if tag0.is_none() {
+                tag0 = Some((et, vid));
+            } else if tag1.is_none() {
+                tag1 = Some((et, vid));
+            } else {
+                extra_tags = true;
+            }
             et = u16::from_be_bytes([data[off + 2], data[off + 3]]);
             off += 4;
+        }
+        if !self.vlan.matches_tags(tag0, tag1, extra_tags) {
+            return false;
+        }
+        if self.pass_all_l3_l4() {
+            return true;
         }
         if self.arp_only {
             return et == 0x0806;
