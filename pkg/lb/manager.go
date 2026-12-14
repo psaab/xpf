@@ -146,7 +146,7 @@ func (m *Manager) Start(ctx context.Context) {
 			case <-stopCh:
 				return
 			case <-ticker.C:
-				m.ExpireAt(m.now())
+				m.expireNow()
 			}
 		}
 	}()
@@ -242,15 +242,30 @@ func (m *Manager) RegisterAgent(name string, ttlSeconds int) error {
 	if ttlSeconds == 0 {
 		ttlSeconds = DefaultAgentTTLSeconds
 	}
-	now := m.now()
-
 	m.mu.Lock()
+	now := m.now()
 	a := m.agents[name]
 	reconcileExpired := false
 	if a == nil {
 		if len(m.agents) >= MaxAgents {
-			m.mu.Unlock()
-			return fmt.Errorf("maximum number of load-balancer health agents (%d) reached", MaxAgents)
+			for expName, expAgent := range m.agents {
+				if !expAgent.deadline.IsZero() && now.After(expAgent.deadline) {
+					if len(expAgent.backends) > 0 {
+						reconcileExpired = true
+					}
+					delete(m.agents, expName)
+				}
+			}
+			if reconcileExpired {
+				m.syncPending = true
+			}
+			if len(m.agents) >= MaxAgents {
+				m.mu.Unlock()
+				if reconcileExpired {
+					_ = m.syncProgram(false)
+				}
+				return fmt.Errorf("maximum number of load-balancer health agents (%d) reached", MaxAgents)
+			}
 		}
 		a = &agentEntry{backends: make(map[string][]agentBackendSpec)}
 		m.agents[name] = a
@@ -302,9 +317,8 @@ func (m *Manager) SyncBackends(agentName, vipName string, backends []BackendInpu
 	if len(backends) > MaxBackendsPerVIP {
 		return fmt.Errorf("too many backends (%d > max %d)", len(backends), MaxBackendsPerVIP)
 	}
-	now := m.now()
-
 	m.mu.Lock()
+	now := m.now()
 	a := m.agents[agentName]
 	if a == nil {
 		m.mu.Unlock()
@@ -391,6 +405,29 @@ func (m *Manager) SyncBackends(agentName, vipName string, backends []BackendInpu
 // previously failed expiry push. Returns the number of expired agents.
 func (m *Manager) ExpireAt(now time.Time) int {
 	m.mu.Lock()
+	expired, needSync := m.expireLocked(now)
+	m.mu.Unlock()
+
+	if needSync {
+		_ = m.syncProgram(false)
+	}
+	return expired
+}
+
+// expireNow samples the manager clock while holding m.mu so background reaper
+// ticks serialize strictly against RegisterAgent / SyncBackends (#19721).
+func (m *Manager) expireNow() int {
+	m.mu.Lock()
+	expired, needSync := m.expireLocked(m.now())
+	m.mu.Unlock()
+
+	if needSync {
+		_ = m.syncProgram(false)
+	}
+	return expired
+}
+
+func (m *Manager) expireLocked(now time.Time) (int, bool) {
 	expired := 0
 	for name, a := range m.agents {
 		if !a.deadline.IsZero() && now.After(a.deadline) {
@@ -401,13 +438,7 @@ func (m *Manager) ExpireAt(now time.Time) int {
 	if expired > 0 {
 		m.syncPending = true
 	}
-	needSync := m.syncPending
-	m.mu.Unlock()
-
-	if needSync {
-		_ = m.syncProgram(false)
-	}
-	return expired
+	return expired, m.syncPending
 }
 
 // Agents returns a sorted snapshot of registered health agents.
@@ -445,7 +476,14 @@ func (m *Manager) EffectiveProgram() Program {
 func (m *Manager) State() StateSnapshot {
 	prog, sources := m.snapshotEffectiveProgram()
 	m.mu.Lock()
-	agentCount := len(m.agents)
+	now := m.now()
+	agentCount := 0
+	for _, a := range m.agents {
+		if !a.deadline.IsZero() && now.After(a.deadline) {
+			continue
+		}
+		agentCount++
+	}
 	statsFn := m.statsFn
 	m.mu.Unlock()
 
@@ -523,14 +561,12 @@ func (m *Manager) syncProgram(force bool) error {
 	m.mu.Lock()
 	pushFn := m.pushFn
 	changed := force || digest != m.lastDigest
-	m.mu.Unlock()
-
 	if !changed {
-		m.mu.Lock()
 		m.syncPending = false
 		m.mu.Unlock()
 		return nil
 	}
+	m.mu.Unlock()
 	if pushFn != nil {
 		if err := pushFn(prog); err != nil {
 			m.mu.Lock()
@@ -556,10 +592,14 @@ func (m *Manager) syncProgram(force bool) error {
 // lastDigest) and resolves any configured backend interface names OUTSIDE m.mu.
 func (m *Manager) snapshotEffectiveProgram() (Program, map[string]string) {
 	m.mu.Lock()
+	now := m.now()
 	cfgCopy := cloneConfig(m.cfg)
 	agentCopies := make(map[string]map[string][]agentBackendSpec, len(m.agents))
 	ifaceSet := make(map[string]struct{})
 	for name, a := range m.agents {
+		if !a.deadline.IsZero() && now.After(a.deadline) {
+			continue
+		}
 		mcopy := make(map[string][]agentBackendSpec, len(a.backends))
 		for vipName, bes := range a.backends {
 			mcopy[vipName] = append([]agentBackendSpec(nil), bes...)
@@ -608,6 +648,13 @@ func buildProgramPure(
 	}
 	sort.Strings(vipNames)
 
+	type vipTupleKey struct {
+		addr  string
+		proto string
+		port  uint16
+	}
+	seenTuples := make(map[vipTupleKey]struct{}, len(vipNames))
+
 	prog := Program{
 		VIPs: make([]ProgramVIP, 0, len(vipNames)),
 	}
@@ -616,12 +663,24 @@ func buildProgramPure(
 		if vip == nil || vip.Address == "" || vip.Protocol == "" || vip.Port < 1 || vip.Port > 65535 {
 			continue
 		}
+		canonAddr := strings.TrimSpace(vip.Address)
+		if parsed, err := netip.ParseAddr(canonAddr); err == nil {
+			canonAddr = parsed.Unmap().String()
+		}
+		canonProto := strings.ToLower(strings.TrimSpace(vip.Protocol))
+		tk := vipTupleKey{addr: canonAddr, proto: canonProto, port: uint16(vip.Port)}
+		if _, dup := seenTuples[tk]; dup {
+			// Skip duplicate canonical service tuples (e.g. from lenient config loads)
+			// so userspace-dp does not reject the entire LbSyncRequest (#19722).
+			continue
+		}
+		seenTuples[tk] = struct{}{}
 		merged, src := effectiveBackendsForVIPPure(name, vip, agents, ifIndexes)
 		sources[name] = src
 		prog.VIPs = append(prog.VIPs, ProgramVIP{
 			Name:            vip.Name,
-			Address:         vip.Address,
-			Protocol:        vip.Protocol,
+			Address:         canonAddr,
+			Protocol:        canonProto,
 			Port:            uint16(vip.Port),
 			Mode:            vip.Mode,
 			EncapSource:     vip.EncapSource,

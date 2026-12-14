@@ -2,7 +2,9 @@ package lb
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
@@ -738,6 +740,170 @@ func TestManagerRegisterBetweenExpiryAndSweepDiscardsStaleOverlay19721(t *testin
 	agentsBefore := mgrBefore.Agents()
 	if len(agentsBefore) != 1 || agentsBefore[0].VIPs != 0 || agentsBefore[0].Backends != 0 || agentsBefore[0].TTLSeconds != 30 {
 		t.Fatalf("expected clean new agent incarnation with 0 stale backends, got %+v", agentsBefore)
+	}
+}
+
+func TestManagerExpiredAgentSnapshotMaxAgentsReapAndRace19721(t *testing.T) {
+	now := time.Date(2026, 12, 14, 21, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	curNow := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	var pushes []Program
+	mgr := New(func(p Program) error {
+		pushes = append(pushes, p)
+		return nil
+	}, nil)
+	mgr.nowFn = curNow
+
+	if err := mgr.SetConfig(testLBConfig()); err != nil {
+		t.Fatalf("SetConfig: %v", err)
+	}
+
+	// 1. Register MaxAgents (64) agents: agent-00 has 5s TTL + overlay, others have 60s TTL.
+	for i := 0; i < MaxAgents; i++ {
+		ttl := 60
+		if i == 0 {
+			ttl = 5
+		}
+		if err := mgr.RegisterAgent(fmt.Sprintf("agent-%02d", i), ttl); err != nil {
+			t.Fatalf("RegisterAgent(%d): %v", i, err)
+		}
+	}
+	if err := mgr.SyncBackends("agent-00", "web", []BackendInput{
+		{Address: "10.0.1.77", Weight: 100},
+	}); err != nil {
+		t.Fatalf("SyncBackends(agent-00): %v", err)
+	}
+
+	// While all 64 are live, registering a 65th agent must fail with MaxAgents error.
+	if err := mgr.RegisterAgent("agent-new", 30); err == nil {
+		t.Fatalf("expected MaxAgents rejection while all 64 agents are live")
+	}
+
+	// Advance past agent-00's 5s TTL WITHOUT running ExpireAt:
+	// snapshotEffectiveProgram / State must immediately ignore expired agent-00.
+	mu.Lock()
+	now = now.Add(6 * time.Second)
+	mu.Unlock()
+
+	st := mgr.State()
+	if st.AgentsActive != MaxAgents-1 {
+		t.Fatalf("expected %d live agents before sweep, got %d", MaxAgents-1, st.AgentsActive)
+	}
+	web := findVIP(t, st, "web")
+	if web.Source != "static-seed" || len(web.Backends) != 2 {
+		t.Fatalf("expired agent must not govern EffectiveProgram/State before sweep, got %+v", web)
+	}
+
+	// Registering a 65th agent now must reap expired agent-00 inline, succeed, and reconcile!
+	pushesBefore := len(pushes)
+	if err := mgr.RegisterAgent("agent-new", 30); err != nil {
+		t.Fatalf("RegisterAgent after 1 agent expired must reap inline and succeed, got: %v", err)
+	}
+	if len(pushes) != pushesBefore+1 {
+		t.Fatalf("inline reap of expired overlay must trigger reconciliation push, pushes=%d->%d", pushesBefore, len(pushes))
+	}
+
+	// 2. Concurrent expireNow / RegisterAgent / SyncBackends under -race (clock sampled under m.mu).
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			mgr.expireNow()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			_ = mgr.RegisterAgent("agent-new", 30)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			_ = mgr.SyncBackends("agent-new", "web", []BackendInput{{Address: "10.0.1.11", Weight: 100}})
+		}
+	}()
+	wg.Wait()
+}
+
+func TestManagerBuildProgramDeduplicatesCanonicalVIPTuples19722(t *testing.T) {
+	mgr := New(nil, nil)
+	// Simulate a tolerant-loaded config containing duplicate canonical service tuples
+	// (equivalent IPv6 spellings and IPv4-mapped IPv6 alias) plus distinct TCP/UDP services.
+	err := mgr.SetConfig(&config.LoadBalancerConfig{
+		VIPs: map[string]*config.LoadBalancerVIP{
+			"a-v6": {
+				Name:     "a-v6",
+				Address:  "2001:0db8:0000::1",
+				Protocol: "TCP",
+				Port:     443,
+				Mode:     "dnat",
+				Backends: []*config.LoadBalancerBackend{{Address: "2001:db8:be::1", Weight: 100, HasWeight: true}},
+			},
+			"b-v6-dup": {
+				Name:     "b-v6-dup",
+				Address:  "2001:db8::1",
+				Protocol: "tcp",
+				Port:     443,
+				Mode:     "dnat",
+				Backends: []*config.LoadBalancerBackend{{Address: "2001:db8:be::2", Weight: 100, HasWeight: true}},
+			},
+			"c-v4": {
+				Name:     "c-v4",
+				Address:  "::ffff:203.0.113.10",
+				Protocol: "tcp",
+				Port:     80,
+				Mode:     "dnat",
+				Backends: []*config.LoadBalancerBackend{{Address: "10.0.1.11", Weight: 100, HasWeight: true}},
+			},
+			"d-v4-dup": {
+				Name:     "d-v4-dup",
+				Address:  "203.0.113.10",
+				Protocol: "tcp",
+				Port:     80,
+				Mode:     "dnat",
+				Backends: []*config.LoadBalancerBackend{{Address: "10.0.1.12", Weight: 100, HasWeight: true}},
+			},
+			"e-dns-tcp": {
+				Name:     "e-dns-tcp",
+				Address:  "203.0.113.53",
+				Protocol: "tcp",
+				Port:     53,
+				Mode:     "dnat",
+			},
+			"f-dns-udp": {
+				Name:     "f-dns-udp",
+				Address:  "203.0.113.53",
+				Protocol: "udp",
+				Port:     53,
+				Mode:     "dnat",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SetConfig: %v", err)
+	}
+
+	prog := mgr.EffectiveProgram()
+	if len(prog.VIPs) != 4 {
+		t.Fatalf("expected 4 deduplicated VIPs (a-v6, c-v4, e-dns-tcp, f-dns-udp), got %d: %+v", len(prog.VIPs), prog.VIPs)
+	}
+	wantNames := []string{"a-v6", "c-v4", "e-dns-tcp", "f-dns-udp"}
+	for i, want := range wantNames {
+		if prog.VIPs[i].Name != want {
+			t.Fatalf("prog.VIPs[%d].Name = %q, want %q (all=%+v)", i, prog.VIPs[i].Name, want, prog.VIPs)
+		}
+	}
+	if prog.VIPs[0].Address != "2001:db8::1" || prog.VIPs[0].Protocol != "tcp" {
+		t.Fatalf("expected canonicalized IPv6/protocol on a-v6, got %+v", prog.VIPs[0])
+	}
+	if prog.VIPs[1].Address != "203.0.113.10" {
+		t.Fatalf("expected unmapped IPv4 on c-v4, got %+v", prog.VIPs[1])
 	}
 }
 
