@@ -275,6 +275,18 @@ func validateSourceNATCGNATStrict(cfg *Config) error {
 			}
 		}
 	}
+	// #19741: NAT64 uses persistent BIB port allocation and does not enforce
+	// dynamic PBA per-subscriber block quotas or block lifecycle accounting.
+	// Reject NAT64 references to dynamic-PBA pools at strict commit instead of
+	// silently ignoring block-size / maximum-blocks-per-host.
+	for _, rs := range cfg.Security.NAT.NAT64 {
+		if rs == nil || rs.SourcePool == "" {
+			continue
+		}
+		if pool := pools[rs.SourcePool]; pool != nil && pool.BlockAllocation != nil {
+			return fmt.Errorf("security nat nat64 rule-set %q references source-pool %q with port block-allocation (#19741): dynamic PBA is not supported for NAT64; use a non-PBA source pool or deterministic NAPT64", rs.Name, rs.SourcePool)
+		}
+	}
 	return nil
 }
 

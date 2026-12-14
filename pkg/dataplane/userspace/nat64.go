@@ -149,6 +149,13 @@ func buildNAT64SnapshotsWithFeeds(cfg *config.Config, feedOverlay map[string][]s
 				if reason := config.SourceNATPoolUnusableReason(pool); reason != "" {
 					poolUnusable = true
 					poolUnusableReason = reason
+				} else if pool.BlockAllocation != nil {
+					// #19741: lenient-load defense in depth — NAT64 does not
+					// enforce dynamic PBA subscriber block limits; fail closed
+					// instead of silently ignoring configured block caps.
+					poolAddresses = []string{}
+					poolUnusable = true
+					poolUnusableReason = "nat64_pba_unsupported"
 				} else if len(pool.ExcludeAddresses) > 0 {
 					// #19740: apply source-pool address exclusions before
 					// publishing NAT64 pool members so NAT64 never mints
