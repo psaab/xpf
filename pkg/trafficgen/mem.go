@@ -31,6 +31,7 @@ type MemBackend struct {
 	closed       bool
 	seq          uint64
 	held         *memItem
+	heldReady    bool
 	flushHeld    bool
 	hasFlushHeld uint32 // atomic mirror of (flushHeld && held != nil) for lock-free Recv fast path
 }
@@ -57,9 +58,22 @@ func (m *MemBackend) SendBatch(frames [][]byte) (int, error) {
 	}
 	sent := 0
 	for _, f := range frames {
-		m.seq++
-		n := m.seq
+		// If a previously held reorder frame already had its 1-slot delay
+		// satisfied by an earlier enqueued frame, emit it before accepting
+		// any newer frame so tight channels preserve exact reorder order.
+		if m.held != nil && m.heldReady {
+			if !m.enqueue(*m.held) {
+				return sent, nil
+			}
+			m.held = nil
+			m.heldReady = false
+		}
+		// Candidate 1-based ordinal for this frame; committed to m.seq only
+		// once the frame is actually accepted by the backend so caller retries
+		// after transient backpressure never shift deterministic fault positions.
+		n := m.seq + 1
 		if m.fault.DropEvery > 0 && n%m.fault.DropEvery == 0 {
+			m.seq = n
 			sent++
 			continue
 		}
@@ -76,15 +90,21 @@ func (m *MemBackend) SendBatch(frames [][]byte) (int, error) {
 
 		if m.fault.ReorderEvery > 0 && n%m.fault.ReorderEvery == 0 && m.held == nil {
 			m.held = &item
+			m.heldReady = false
+			m.seq = n
 			sent++
 			continue
 		}
 		if !m.enqueue(item) {
 			return sent, nil
 		}
+		m.seq = n
 		if m.held != nil {
 			if m.enqueue(*m.held) {
 				m.held = nil
+				m.heldReady = false
+			} else {
+				m.heldReady = true
 			}
 		}
 		if m.fault.DupEvery > 0 && n%m.fault.DupEvery == 0 {
@@ -122,6 +142,7 @@ func (m *MemBackend) flushLocked() {
 	}
 	if m.enqueue(*m.held) {
 		m.held = nil
+		m.heldReady = false
 		m.flushHeld = false
 		atomic.StoreUint32(&m.hasFlushHeld, 0)
 		return
@@ -159,6 +180,7 @@ func (m *MemBackend) Recv(fn func(frame []byte, rxNanos int64)) int {
 			}
 			item := *m.held
 			m.held = nil
+			m.heldReady = false
 			m.flushHeld = false
 			atomic.StoreUint32(&m.hasFlushHeld, 0)
 			m.mu.Unlock()

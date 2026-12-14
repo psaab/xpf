@@ -837,3 +837,96 @@ func TestSinkSequenceWrapAround(t *testing.T) {
 		}
 	})
 }
+
+func TestMemBackendRetryPreservesDeterministicFaultPositions(t *testing.T) {
+	tmpl := buildTemplateV4(ProtoUDP, 64, [6]byte{}, [6]byte{}, 0x0a000002, 64, 1234, 5201, 0)
+	makeFrames := func(count int) [][]byte {
+		out := make([][]byte, count)
+		for i := 0; i < count; i++ {
+			b := make([]byte, len(tmpl))
+			stampPacketV4(b, tmpl, 0, uint32(i), 0x0a000001, 0x0a000002, 1234, 0, true)
+			out[i] = b
+		}
+		return out
+	}
+
+	type frameObs struct {
+		valid bool
+		seq   uint32
+	}
+	collect := func(mem *MemBackend) []frameObs {
+		var obs []frameObs
+		for mem.Recv(func(frame []byte, _ int64) {
+			p := ParsePacket(frame)
+			obs = append(obs, frameObs{valid: p.Valid, seq: p.Seq})
+		}) > 0 {
+		}
+		return obs
+	}
+
+	cases := []struct {
+		name  string
+		fault FaultInjector
+		count int
+	}{
+		{"corrupt_every_3", FaultInjector{CorruptEvery: 3}, 9},
+		{"drop_every_3", FaultInjector{DropEvery: 3}, 9},
+		{"reorder_every_3", FaultInjector{ReorderEvery: 3}, 9},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			frames := makeFrames(tc.count)
+
+			// Baseline: uncontended queue with zero short-write retries.
+			baseMem := NewMemBackend(64, tc.fault)
+			defer baseMem.Close()
+			if n, err := baseMem.SendBatch(frames); err != nil || n != len(frames) {
+				t.Fatalf("baseline SendBatch=(%d, %v) want (%d, nil)", n, err, len(frames))
+			}
+			baseMem.Flush()
+			want := collect(baseMem)
+
+			// Contended: capacity-1 queue forcing multiple failed retries on every step.
+			retryMem := NewMemBackend(1, tc.fault)
+			defer retryMem.Close()
+			var got []frameObs
+			shortWrites := 0
+			for off := 0; off < len(frames); {
+				n, err := retryMem.SendBatch(frames[off:])
+				if err != nil {
+					t.Fatalf("retry SendBatch: %v", err)
+				}
+				off += n
+				if off < len(frames) {
+					// Force an additional zero-progress retry while queue is full.
+					z, err := retryMem.SendBatch(frames[off:])
+					if err != nil {
+						t.Fatalf("forced full retry SendBatch: %v", err)
+					}
+					if z == 0 {
+						shortWrites++
+					} else {
+						off += z
+					}
+					got = append(got, collect(retryMem)...)
+				}
+			}
+			retryMem.Flush()
+			got = append(got, collect(retryMem)...)
+
+			if shortWrites == 0 {
+				t.Fatal("test did not exercise any zero-progress backpressure retries")
+			}
+			if len(got) != len(want) {
+				t.Fatalf("obs len=%d want %d (got=%v want=%v)", len(got), len(want), got, want)
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Fatalf("position %d mismatch: got=%+v want=%+v\nfull got=%v\nfull want=%v",
+						i, got[i], want[i], got, want)
+				}
+			}
+		})
+	}
+}
