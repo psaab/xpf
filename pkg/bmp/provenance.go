@@ -228,6 +228,9 @@ func (t *Tracker) Snapshot() Snapshot {
 // State returns the current freshness state.
 func (t *Tracker) State() forwarding.EligState { return t.state }
 
+// Building reports whether a replacement side-rebuild is currently in progress.
+func (t *Tracker) Building() bool { return t.building != nil }
+
 // Table returns the currently published table (nil if none). Never a partial rebuild.
 func (t *Tracker) Table() *forwarding.EligTable { return t.published }
 

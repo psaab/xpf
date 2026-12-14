@@ -122,6 +122,8 @@ type Server struct {
 	stats   Stats
 	targets map[netip.Addr]uint32
 	peers   map[netip.Addr]PeerInfo
+	peerGen map[netip.Addr]uint64
+	connGen uint64
 	conn    net.Conn
 
 	stop      chan struct{}
@@ -185,6 +187,7 @@ func Listen(cfg Config) (*Server, error) {
 		stop:    make(chan struct{}),
 		targets: targets,
 		peers:   make(map[netip.Addr]PeerInfo),
+		peerGen: make(map[netip.Addr]uint64),
 	}
 	// Only adopt a snapshot from the SAME routing table, clearing any bits whose
 	// target assignment changed so reused bits can never alias.
@@ -302,7 +305,7 @@ func (s *Server) Peers() []PeerInfo {
 func (s *Server) peersLocked() []PeerInfo {
 	out := make([]PeerInfo, 0, len(s.peers))
 	for _, p := range s.peers {
-		p.Stale = !s.stats.Connected
+		p.Stale = !s.stats.Connected || s.peerGen[p.Addr] != s.connGen
 		p.Bit = s.targets[p.Addr]
 		p.Bound = p.Bit != 0
 		p.Prefixes = s.tracker.PeerPrefixCount(p.Bit)
@@ -455,6 +458,7 @@ func (s *Server) serve(c net.Conn) {
 	}
 	now := time.Now()
 	s.mu.Lock()
+	s.connGen++
 	s.stats.Connects++
 	s.stats.Connected = true
 	s.stats.LastError = ""
@@ -475,6 +479,7 @@ func (s *Server) serve(c net.Conn) {
 	for a, p := range s.peers {
 		if !p.Up && s.targets[a] == 0 {
 			delete(s.peers, a)
+			delete(s.peerGen, a)
 		}
 	}
 	s.tracker.Disconnected(time.Now())
@@ -700,12 +705,17 @@ func (s *Server) dispatch(h Header, body []byte) (terminate bool, parseErr bool)
 
 func (s *Server) setPeerLocked(a netip.Addr, asn uint32, up bool, now time.Time) {
 	if p, ok := s.peers[a]; ok {
-		if p.Up == up {
-			if asn != 0 && p.AS == 0 {
+		prevGen := s.peerGen[a]
+		s.peerGen[a] = s.connGen
+		if prevGen == s.connGen && p.Up == up {
+			if asn != 0 && p.AS != asn {
 				p.AS = asn
 				s.peers[a] = p
 			}
 			return
+		}
+		if asn == 0 {
+			asn = p.AS
 		}
 		s.peers[a] = PeerInfo{Addr: a, AS: asn, Up: up, Since: now}
 		return
@@ -718,6 +728,7 @@ func (s *Server) setPeerLocked(a netip.Addr, asn uint32, up bool, now time.Time)
 			for ua, upInfo := range s.peers {
 				if s.targets[ua] == 0 && !upInfo.Up {
 					delete(s.peers, ua)
+					delete(s.peerGen, ua)
 					evicted = true
 					break
 				}
@@ -726,6 +737,7 @@ func (s *Server) setPeerLocked(a netip.Addr, asn uint32, up bool, now time.Time)
 				for ua := range s.peers {
 					if s.targets[ua] == 0 {
 						delete(s.peers, ua)
+						delete(s.peerGen, ua)
 						evicted = true
 						break
 					}
@@ -740,6 +752,7 @@ func (s *Server) setPeerLocked(a netip.Addr, asn uint32, up bool, now time.Time)
 			return
 		}
 	}
+	s.peerGen[a] = s.connGen
 	s.peers[a] = PeerInfo{Addr: a, AS: asn, Up: up, Since: now}
 }
 
@@ -753,7 +766,18 @@ func (s *Server) tick() {
 			return
 		case <-t.C:
 			s.mu.Lock()
+			wasBuilding := s.tracker.Building()
 			changed := s.tracker.Tick(time.Now())
+			if wasBuilding && !s.tracker.Building() && s.tracker.State() == forwarding.EligFresh {
+				// Replacement dump settled on the current connection: retire
+				// any prior-generation peers omitted by the new sender (#19650).
+				for a := range s.peers {
+					if s.peerGen[a] != s.connGen {
+						delete(s.peers, a)
+						delete(s.peerGen, a)
+					}
+				}
+			}
 			s.mu.Unlock()
 			if changed {
 				s.publish()
