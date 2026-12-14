@@ -446,6 +446,11 @@ func validateMPLSConfig(cfg *Config) error {
 		if len(lsp.OutLabels) > MaxMPLSStackDepth {
 			return fmt.Errorf("label-switched-path %s: label stack depth %d exceeds maximum %d", lsp.Name, len(lsp.OutLabels), MaxMPLSStackDepth)
 		}
+		if lsp.To != "" {
+			if err := ValidateMPLSLSPDestination(lsp.To); err != nil {
+				return fmt.Errorf("label-switched-path %s: %w", lsp.Name, err)
+			}
+		}
 		if lsp.NextHop != "" {
 			if err := ValidateMPLSNextHop(lsp.NextHop); err != nil {
 				return fmt.Errorf("label-switched-path %s: %w", lsp.Name, err)

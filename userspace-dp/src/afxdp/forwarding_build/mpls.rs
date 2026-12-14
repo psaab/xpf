@@ -714,4 +714,69 @@ mod tests {
             }
         }
     }
+
+
+    #[test]
+    fn mpls_lsp_prefix_imposition_v4_24_and_v6_64_match_inside_miss_outside_19668() {
+        let snap = ConfigSnapshot {
+            interfaces: vec![InterfaceSnapshot {
+                name: "ge-0/0/0.0".into(),
+                linux_name: "ge-0-0-0".into(),
+                ifindex: 10,
+                hardware_addr: "02:00:00:00:00:0a".into(),
+                mtu: 1500,
+                family_mpls: true,
+                ..Default::default()
+            }],
+            mpls: Some(MplsConfigSnapshot {
+                enabled_interfaces: vec!["ge-0/0/0.0".into()],
+                imposition_routes: vec![
+                    MplsImpositionRouteSnapshot {
+                        table: "inet.0".into(),
+                        destination: "198.51.100.0/24".into(),
+                        next_hop: "10.0.0.2".into(),
+                        out_labels: vec![1002],
+                        ..Default::default()
+                    },
+                    MplsImpositionRouteSnapshot {
+                        table: "inet6.0".into(),
+                        destination: "2001:db8:cafe::/64".into(),
+                        next_hop: "2001:db8:1::2".into(),
+                        out_labels: vec![1004],
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let fwd = build_forwarding_state(&snap);
+        let nh4 = Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
+        let nh6 = Some(IpAddr::V6("2001:db8:1::2".parse().unwrap()));
+
+        let inside4 = fwd
+            .mpls
+            .lookup_imposition(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42)), 0, 10, nh4)
+            .expect("inside /24 must match LSP imposition");
+        assert_eq!(inside4.out_labels.as_slice(), &[1002]);
+        assert!(
+            fwd.mpls
+                .lookup_imposition(IpAddr::V4(Ipv4Addr::new(198, 51, 101, 1)), 0, 10, nh4)
+                .is_none(),
+            "outside /24 must not match LSP imposition"
+        );
+
+        let inside6 = fwd
+            .mpls
+            .lookup_imposition(IpAddr::V6("2001:db8:cafe::99".parse().unwrap()), 0, 10, nh6)
+            .expect("inside /64 must match LSP imposition");
+        assert_eq!(inside6.out_labels.as_slice(), &[1004]);
+        assert!(
+            fwd.mpls
+                .lookup_imposition(IpAddr::V6("2001:db8:beef::99".parse().unwrap()), 0, 10, nh6)
+                .is_none(),
+            "outside /64 must not match LSP imposition"
+        );
+    }
 }

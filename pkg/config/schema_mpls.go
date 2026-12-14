@@ -77,6 +77,34 @@ func ValidateMPLSNextHop(val string) error {
 	return nil
 }
 
+// ValidateMPLSLSPDestination validates an LSP `to` target as either a bare
+// IPv4/IPv6 host address or a valid IPv4/IPv6 CIDR prefix, matching Rust
+// prefix-bound LPM imposition parsing (parse_cidr_v4/parse_cidr_v6, #19668).
+func ValidateMPLSLSPDestination(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fmt.Errorf("missing value (expected an IP address or CIDR prefix, e.g. 10.0.0.2 or 10.0.0.0/24)")
+	}
+	if strings.Contains(trimmed, "/") {
+		p, err := netip.ParsePrefix(trimmed)
+		if err != nil {
+			return fmt.Errorf("invalid LSP destination prefix %q: %w", raw, err)
+		}
+		if p.Addr().Zone() != "" {
+			return fmt.Errorf("invalid LSP destination prefix %q: IPv6 zone is not allowed", raw)
+		}
+		return nil
+	}
+	a, err := netip.ParseAddr(trimmed)
+	if err != nil {
+		return fmt.Errorf("invalid LSP destination address %q: %w", raw, err)
+	}
+	if a.Zone() != "" {
+		return fmt.Errorf("invalid LSP destination address %q: IPv6 zone is not allowed", raw)
+	}
+	return nil
+}
+
 // schemaMPLS defines the configuration hierarchy shared by `protocols mpls`
 // and top-level `mpls`.
 var schemaMPLS = &schemaNode{
@@ -99,10 +127,10 @@ var schemaMPLS = &schemaNode{
 				"to": {
 					desc:          "LSP egress destination address or prefix",
 					args:          1,
-					placeholder:   "<address>",
+					placeholder:   "<address-or-prefix>",
 					valueType:     ValueIPAddress,
-					valueExamples: []string{"10.0.0.2", "2001:db8::2"},
-					validator:     ValidateIPAddress,
+					valueExamples: []string{"10.0.0.2", "10.0.0.0/24", "2001:db8::2", "2001:db8:1::/64"},
+					validator:     ValidateMPLSLSPDestination,
 					children:      nil,
 				},
 				"next-hop": {

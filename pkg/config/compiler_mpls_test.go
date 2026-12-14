@@ -184,3 +184,45 @@ func TestCompileMPLSValidationGuards19577(t *testing.T) {
 		})
 	}
 }
+
+func TestMPLSLSPDestinationPrefixStrictValidation19668(t *testing.T) {
+	validSets := []string{
+		"set protocols mpls label-switched-path lsp-v4-host to 10.255.0.2",
+		"set protocols mpls label-switched-path lsp-v4-host next-hop 10.0.0.2",
+		"set protocols mpls label-switched-path lsp-v4-host label 1001",
+		"set protocols mpls label-switched-path lsp-v4-net to 198.51.100.0/24",
+		"set protocols mpls label-switched-path lsp-v4-net next-hop 10.0.0.2",
+		"set protocols mpls label-switched-path lsp-v4-net label 1002",
+		"set protocols mpls label-switched-path lsp-v6-host to 2001:db8::2",
+		"set protocols mpls label-switched-path lsp-v6-host next-hop 2001:db8:1::2",
+		"set protocols mpls label-switched-path lsp-v6-host label 1003",
+		"set protocols mpls label-switched-path lsp-v6-net to 2001:db8:cafe::/64",
+		"set protocols mpls label-switched-path lsp-v6-net next-hop 2001:db8:1::2",
+		"set protocols mpls label-switched-path lsp-v6-net label 1004",
+	}
+	tree := flatTreeFromSets(t, validSets...)
+	if err := SchemaValidate(tree); err != nil {
+		t.Fatalf("SchemaValidate rejected valid LSP host/prefix destinations: %v", err)
+	}
+	cfg, err := CompileConfig(tree)
+	if err != nil {
+		t.Fatalf("CompileConfig rejected valid LSP host/prefix destinations: %v", err)
+	}
+	if cfg.Protocols.MPLS == nil || len(cfg.Protocols.MPLS.LSPs) != 4 {
+		t.Fatalf("expected 4 compiled LSPs, got %+v", cfg.Protocols.MPLS)
+	}
+
+	for _, bad := range []string{"not-an-ip", "198.51.100.0/33", "2001:db8::/129", "fe80::1%eth0"} {
+		badTree := flatTreeFromSets(t,
+			"set protocols mpls label-switched-path lsp-bad to "+bad,
+			"set protocols mpls label-switched-path lsp-bad next-hop 10.0.0.2",
+			"set protocols mpls label-switched-path lsp-bad label 1005",
+		)
+		if err := SchemaValidate(badTree); err == nil {
+			t.Fatalf("SchemaValidate unexpectedly accepted invalid LSP destination %q", bad)
+		}
+		if _, err := CompileConfig(badTree); err == nil {
+			t.Fatalf("CompileConfig unexpectedly accepted invalid LSP destination %q", bad)
+		}
+	}
+}
