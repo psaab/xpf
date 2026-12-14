@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
-	"io"
 	"math"
 	"net"
 	"sort"
@@ -297,18 +296,31 @@ func RunSwarm(ctx context.Context, cfg SwarmConfig) (*SwarmResult, error) {
 		return nil, fmt.Errorf("tsswarm aborted (every node must come up): %w", firstErr)
 	}
 
-	// Start barrier so all N peers stream concurrently over the exact same window.
+	// Start barrier so all N peers initialize AEAD before the clock starts and
+	// stream concurrently over the exact same window. Any unexpected stream exit
+	// (AEAD error, premature EOF, permanent write failure) cancels the run and
+	// fails closed rather than publishing a fabricated fairness report (#19622).
 	startBarrier := make(chan struct{})
-	streamCtx, cancel := context.WithTimeout(ctx, cfg.Duration)
-	defer cancel()
+	streamCtx, cancelStream := context.WithCancel(ctx)
+	defer cancelStream()
 
-	var streamWG sync.WaitGroup
+	var (
+		readyWG         sync.WaitGroup
+		streamWG        sync.WaitGroup
+		streamErrMu     sync.Mutex
+		streamErr       error
+		deadlineExpired atomic.Bool
+	)
 	for _, p := range peers {
+		readyWG.Add(1)
 		streamWG.Add(1)
 		go func(lp *livePeer) {
 			defer streamWG.Done()
 			aead, err := chacha20poly1305.New(lp.sendKey[:])
 			if err != nil {
+				recordErr(&streamErrMu, &streamErr, fmt.Errorf("node %s aead init: %w", lp.hostname, err))
+				cancelStream()
+				readyWG.Done()
 				return
 			}
 			plain := make([]byte, cfg.PayloadBytes)
@@ -316,6 +328,7 @@ func RunSwarm(ctx context.Context, cfg SwarmConfig) (*SwarmResult, error) {
 			out := make([]byte, 0, cfg.PayloadBytes+aead.Overhead())
 			var seq uint64
 
+			readyWG.Done()
 			<-startBarrier
 			for {
 				select {
@@ -332,20 +345,35 @@ func RunSwarm(ctx context.Context, cfg SwarmConfig) (*SwarmResult, error) {
 					lp.bytes.Add(uint64(n))
 				}
 				if err != nil {
-					if streamCtx.Err() != nil {
+					if deadlineExpired.Load() || ctx.Err() != nil {
 						return
 					}
 					if ne, ok := err.(net.Error); ok && ne.Timeout() {
 						continue
 					}
-					if err == io.EOF {
+					if streamCtx.Err() != nil {
 						return
 					}
+					recordErr(&streamErrMu, &streamErr, fmt.Errorf("node %s stream write: %w", lp.hostname, err))
+					cancelStream()
 					return
 				}
 			}
 		}(p)
 	}
+
+	readyWG.Wait()
+	if streamErr != nil {
+		close(startBarrier)
+		streamWG.Wait()
+		return nil, fmt.Errorf("tsswarm aborted (stream init failed): %w", streamErr)
+	}
+
+	timer := time.AfterFunc(cfg.Duration, func() {
+		deadlineExpired.Store(true)
+		cancelStream()
+	})
+	defer timer.Stop()
 
 	t0 := time.Now()
 	close(startBarrier)
@@ -353,6 +381,12 @@ func RunSwarm(ctx context.Context, cfg SwarmConfig) (*SwarmResult, error) {
 	elapsed := time.Since(t0).Seconds()
 	if elapsed <= 0 {
 		elapsed = 1e-6
+	}
+	if streamErr != nil {
+		return nil, fmt.Errorf("tsswarm aborted (incomplete stream): %w", streamErr)
+	}
+	if !deadlineExpired.Load() && ctx.Err() != nil {
+		return nil, fmt.Errorf("tsswarm aborted: %w", ctx.Err())
 	}
 
 	perNode := make([]SwarmNodeResult, 0, len(peers))
