@@ -230,6 +230,116 @@ func TestManagerPushFailureRetryExpiredLeaseAndStatsError(t *testing.T) {
 	}
 }
 
+func TestManagerFailedUpdateWithdrawalReplaysOnlyA19717(t *testing.T) {
+	now := time.Date(2026, 12, 14, 21, 0, 0, 0, time.UTC)
+
+	// Simulate userspace.Manager.SyncLB caching the latest payload BEFORE helper I/O
+	// and replaying it on status-poll retry or helper restart.
+	var (
+		failRPC      bool
+		cachedProg   *Program
+		cachePending bool
+		applied      []Program
+		syncCalls    []Program
+	)
+	pushFn := func(p Program) error {
+		cp := p
+		syncCalls = append(syncCalls, cp)
+		cachedProg = &cp
+		cachePending = true
+		if failRPC {
+			return errors.New("helper rpc timeout")
+		}
+		cachePending = false
+		applied = append(applied, cp)
+		return nil
+	}
+	statusRetry := func() {
+		if cachePending && cachedProg != nil && !failRPC {
+			cachePending = false
+			applied = append(applied, *cachedProg)
+		}
+	}
+	helperRestartReplay := func() {
+		if cachedProg != nil && !failRPC {
+			cachePending = false
+			applied = append(applied, *cachedProg)
+		}
+	}
+
+	mgr := New(pushFn, nil)
+	mgr.nowFn = func() time.Time { return now }
+
+	// 1. Acknowledge initial static-seed program A.
+	if err := mgr.SetConfig(testLBConfig()); err != nil {
+		t.Fatalf("SetConfig(A): %v", err)
+	}
+	digestA := programDigest(mgr.EffectiveProgram())
+	if len(syncCalls) != 1 || len(applied) != 1 {
+		t.Fatalf("expected 1 initial push/apply, got sync=%d applied=%d", len(syncCalls), len(applied))
+	}
+
+	// 2. Register agent and attempt update B which fails at helper RPC (leaving B cached).
+	if err := mgr.RegisterAgent("hc-1", 30); err != nil {
+		t.Fatalf("RegisterAgent: %v", err)
+	}
+	failRPC = true
+	err := mgr.SyncBackends("hc-1", "web", []BackendInput{
+		{Address: "10.0.1.99", Weight: 100},
+	})
+	var pushErr *DataplanePushError
+	if !errors.As(err, &pushErr) {
+		t.Fatalf("expected DataplanePushError on failed B push, got %v", err)
+	}
+	if cachedProg == nil || programDigest(*cachedProg) == digestA || !cachePending {
+		t.Fatalf("expected downstream cache to hold pending B after failed push")
+	}
+
+	// 3. Withdraw B (restoring desired program A) after helper recovers.
+	//    Manager MUST push A despite A matching the pre-B acknowledged digest.
+	failRPC = false
+	if err := mgr.SyncBackends("hc-1", "web", nil); err != nil {
+		t.Fatalf("withdraw B -> A: %v", err)
+	}
+	if len(syncCalls) != 3 {
+		t.Fatalf("expected withdrawal to force SyncLB(A) (3 total calls), got %d", len(syncCalls))
+	}
+	if got := programDigest(*cachedProg); got != digestA {
+		t.Fatalf("downstream cache must hold A after withdrawal, got %s", got)
+	}
+	statusRetry()
+	helperRestartReplay()
+	for i, p := range applied {
+		if programDigest(p) != digestA {
+			t.Fatalf("applied[%d] replayed withdrawn program B instead of A: %+v", i, p)
+		}
+	}
+
+	// 4. Repeat when withdrawal A ALSO fails at RPC: downstream cache must still
+	//    be overwritten with A so status retry / restart / ExpireAt replay ONLY A.
+	failRPC = true
+	if err := mgr.SyncBackends("hc-1", "web", []BackendInput{
+		{Address: "10.0.1.88", Weight: 100},
+	}); !errors.As(err, &pushErr) {
+		t.Fatalf("expected DataplanePushError on second B push, got %v", err)
+	}
+	if err := mgr.SyncBackends("hc-1", "web", nil); !errors.As(err, &pushErr) {
+		t.Fatalf("expected DataplanePushError on failing withdrawal A, got %v", err)
+	}
+	if got := programDigest(*cachedProg); got != digestA {
+		t.Fatalf("failing withdrawal must still overwrite downstream cache with A, got %s", got)
+	}
+	failRPC = false
+	statusRetry()
+	helperRestartReplay()
+	mgr.ExpireAt(now)
+	for i, p := range applied {
+		if programDigest(p) != digestA {
+			t.Fatalf("post-recovery applied[%d] replayed withdrawn B instead of A: %+v", i, p)
+		}
+	}
+}
+
 func findVIP(t *testing.T, st StateSnapshot, name string) VIPState {
 	t.Helper()
 	for _, v := range st.VIPs {

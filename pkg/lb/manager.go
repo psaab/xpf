@@ -511,6 +511,11 @@ func (m *Manager) syncProgram(force bool) error {
 	if pushFn != nil {
 		if err := pushFn(prog); err != nil {
 			m.mu.Lock()
+			// Invalidate lastDigest because the dataplane/userspace cache state is
+			// uncertain after a failed push (userspace.Manager.SyncLB caches `prog`
+			// before I/O). Reverting desired state back to the previously acknowledged
+			// program MUST still push so withdrawn updates are never replayed (#19717).
+			m.lastDigest = ""
 			m.syncPending = true
 			m.mu.Unlock()
 			return &DataplanePushError{Err: err}
