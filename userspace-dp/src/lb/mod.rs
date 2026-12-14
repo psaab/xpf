@@ -777,7 +777,15 @@ impl LbEngine {
         }
 
         let cache = flow_cache.v4_mut();
-        if plan.flow_key.proto == PROTO_TCP && (tcp_flags & (TCP_FLAG_FIN | TCP_FLAG_RST)) != 0 {
+        // For stateful DNAT, keep flow-cache affinity across TCP FIN so 4-way
+        // graceful close and half-closed (SHUT_WR) streams finish on the same
+        // backend (bare SYN always bypasses affinity); invalidate immediately on RST (#19724).
+        let invalidate_flags = if plan.mode == LbMode::Dnat {
+            TCP_FLAG_RST
+        } else {
+            TCP_FLAG_FIN | TCP_FLAG_RST
+        };
+        if plan.flow_key.proto == PROTO_TCP && (tcp_flags & invalidate_flags) != 0 {
             cache.invalidate(plan.flow_key, plan.flow_hash);
         } else {
             cache.insert(plan.flow_key, plan.flow_hash, plan.backend_ip, now_ns);
@@ -1050,7 +1058,12 @@ impl LbEngine {
         }
 
         let cache = flow_cache.v6_mut();
-        if plan.flow_key.proto == PROTO_TCP && (tcp_flags & (TCP_FLAG_FIN | TCP_FLAG_RST)) != 0 {
+        let invalidate_flags = if plan.mode == LbMode::Dnat {
+            TCP_FLAG_RST
+        } else {
+            TCP_FLAG_FIN | TCP_FLAG_RST
+        };
+        if plan.flow_key.proto == PROTO_TCP && (tcp_flags & invalidate_flags) != 0 {
             cache.invalidate(plan.flow_key, plan.flow_hash);
         } else {
             cache.insert(plan.flow_key, plan.flow_hash, plan.backend_ip, now_ns);

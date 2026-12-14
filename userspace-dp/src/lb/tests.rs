@@ -1896,7 +1896,8 @@ fn graceful_drain_preserves_established_tcp_affinity_after_idle_19724() {
         );
         assert!(!fresh_syn.from_cache);
 
-        // Forward FIN-ACK delivers to `chosen_be` and invalidates forward affinity (Closing).
+        // Forward FIN-ACK delivers to `chosen_be` and keeps Closing affinity (120s)
+        // so 4-way graceful close and half-closed (SHUT_WR) streams finish cleanly on `chosen_be`.
         let fin = engine
             .select_forward_v4(
                 table,
@@ -1914,7 +1915,61 @@ fn graceful_drain_preserves_established_tcp_affinity_after_idle_19724() {
             .expect("FIN-ACK");
         assert_eq!(fin.backend_ip, chosen_be);
 
-        let after_fin = engine
+        // Post-client-FIN ACK (both warm cache and cold worker cache) MUST stay on `chosen_be`.
+        let after_client_fin = engine
+            .plan_forward_v4(
+                table,
+                &cold_fc,
+                0,
+                client_v4,
+                vip_v4,
+                sport,
+                443,
+                PROTO_TCP,
+                0x10, // final ACK
+                t_after_121s + 4_000_000,
+            )
+            .expect("post-client-FIN ACK");
+        assert_eq!(
+            after_client_fin.backend_ip, chosen_be,
+            "post-FIN ACK must stay pinned to chosen_be for 4-way TCP graceful close"
+        );
+        assert!(after_client_fin.from_cache);
+
+        // Server-initiated FIN (reverse path) ALSO keeps Closing affinity for client's final ACK.
+        let _ = engine
+            .lookup_reverse_dnat_v4(
+                0,
+                chosen_be,
+                snat_v4,
+                8443,
+                sport,
+                PROTO_TCP,
+                0x11, // server FIN-ACK
+                t_after_121s + 5_000_000,
+            )
+            .expect("server FIN-ACK reverse");
+        let after_server_fin = engine
+            .plan_forward_v4(
+                table,
+                &cold_fc,
+                0,
+                client_v4,
+                vip_v4,
+                sport,
+                443,
+                PROTO_TCP,
+                0x10, // client ACK of server FIN
+                t_after_121s + 6_000_000,
+            )
+            .expect("post-server-FIN ACK");
+        assert_eq!(
+            after_server_fin.backend_ip, chosen_be,
+            "server-initiated FIN must preserve forward affinity for client's closing ACK"
+        );
+
+        // Post-FIN bare SYN on recycled 5-tuple MUST bypass Closing affinity and select `active_be`.
+        let post_fin_syn = engine
             .plan_forward_v4(
                 table,
                 &fc,
@@ -1924,15 +1979,139 @@ fn graceful_drain_preserves_established_tcp_affinity_after_idle_19724() {
                 sport,
                 443,
                 PROTO_TCP,
-                0x10, // ACK after FIN invalidation
-                t_after_121s + 4_000_000,
+                0x02, // bare SYN
+                t_after_121s + 7_000_000,
             )
-            .expect("post-FIN reselect");
+            .expect("post-FIN bare SYN");
+        assert_eq!(post_fin_syn.backend_ip, active_be);
+        assert!(!post_fin_syn.from_cache);
+
+        // TCP RST delivers to `chosen_be` and IMMEDIATELY invalidates forward affinity.
+        let rst = engine
+            .select_forward_v4(
+                table,
+                &mut fc,
+                0,
+                client_v4,
+                vip_v4,
+                sport,
+                443,
+                PROTO_TCP,
+                0x04, // RST
+                40,
+                t_after_121s + 8_000_000,
+            )
+            .expect("RST");
+        assert_eq!(rst.backend_ip, chosen_be);
+
+        let after_rst = engine
+            .plan_forward_v4(
+                table,
+                &fc,
+                0,
+                client_v4,
+                vip_v4,
+                sport,
+                443,
+                PROTO_TCP,
+                0x10, // ACK after RST invalidation
+                t_after_121s + 9_000_000,
+            )
+            .expect("post-RST reselect");
         assert_eq!(
-            after_fin.backend_ip, active_be,
-            "FIN/RST must invalidate forward affinity so stale state is not reused"
+            after_rst.backend_ip, active_be,
+            "RST must immediately invalidate forward affinity"
         );
-        assert!(!after_fin.from_cache);
+        assert!(!after_rst.from_cache);
+
+        // Warm active_be's reverse shard once via a fresh bare SYN, then assert:
+        // (a) a subsequent expired-slot overwrite in that shard performs 0 heap allocs, and
+        // (b) a subsequent new-flow insert in the same warmed shard performs 0 heap allocs.
+        let t_warm = t_after_121s + 10_000_000;
+        let warmed = engine
+            .select_forward_v4(
+                table, &mut fc, 0, client_v4, vip_v4, sport, 443, PROTO_TCP, 0x02, 60, t_warm,
+            )
+            .expect("warm active_be shard");
+        assert_eq!(warmed.backend_ip, active_be);
+
+        // Find a distinct client port whose reverse key hashes to the exact same warmed shard.
+        let warmed_shard = DnatReverseKeyV4 {
+            routing_domain: 0,
+            proto: PROTO_TCP,
+            backend_ip: u32::from(active_be),
+            client_ip: u32::from(snat_v4),
+            backend_port: 8443,
+            client_port: sport,
+        }
+        .shard_idx();
+        let sport_same_shard = ((sport + 1)..=65000)
+            .find(|&p| {
+                DnatReverseKeyV4 {
+                    routing_domain: 0,
+                    proto: PROTO_TCP,
+                    backend_ip: u32::from(active_be),
+                    client_ip: u32::from(snat_v4),
+                    backend_port: 8443,
+                    client_port: p,
+                }
+                .shard_idx()
+                    == warmed_shard
+            })
+            .expect("peer port in same reverse shard");
+
+        let (new_flow_rec, new_flow_allocs) = crate::test_alloc::count_allocs(|| {
+            engine.select_forward_v4(
+                table,
+                &mut fc,
+                0,
+                client_v4,
+                vip_v4,
+                sport_same_shard,
+                443,
+                PROTO_TCP,
+                0x02,
+                60,
+                t_warm + 1_000_000,
+            )
+        });
+        assert_eq!(new_flow_rec.expect("new flow insert").backend_ip, active_be);
+        assert_eq!(
+            new_flow_allocs, 0,
+            "post-warmup new-flow insertion must perform 0 heap allocations"
+        );
+
+        let t_expired_overwrite = t_warm + LB_DNAT_IDLE_NS + 1_000_000_000;
+        let (reclaimed, reclaim_allocs) = crate::test_alloc::count_allocs(|| {
+            engine.select_forward_v4(
+                table,
+                &mut fc,
+                0,
+                client_v4,
+                vip_v4,
+                sport,
+                443,
+                PROTO_TCP,
+                0x02,
+                60,
+                t_expired_overwrite,
+            )
+        });
+        assert_eq!(reclaimed.expect("reclaimed slot").backend_ip, active_be);
+        assert_eq!(
+            reclaim_allocs, 0,
+            "expired-slot overwrite must perform 0 heap allocations"
+        );
+
+        let ((), sweep_allocs) = crate::test_alloc::count_allocs(|| {
+            for _ in 0..8 {
+                engine.housekeeping_tick(t_expired_overwrite + 1_000_000);
+            }
+        });
+        assert_eq!(
+            sweep_allocs, 0,
+            "housekeeping_tick (reverse shard + forward bucket sweep) must perform 0 heap allocs"
+        );
     }
 
     // 4. Symmetric IPv6 check: established TCP stays pinned after 121s idle on drained backend.
@@ -2044,8 +2223,8 @@ fn graceful_drain_preserves_established_tcp_affinity_after_idle_19724() {
     {
         let guard = engine.load_table();
         let table = guard.as_deref().unwrap();
-        let resumed_v6 = engine
-            .select_forward_v6(
+        let (resumed_v6, v6_allocs) = crate::test_alloc::count_allocs(|| {
+            engine.select_forward_v6(
                 table,
                 &mut fc,
                 0,
@@ -2058,9 +2237,14 @@ fn graceful_drain_preserves_established_tcp_affinity_after_idle_19724() {
                 128,
                 t_after_121s,
             )
-            .expect("v6 resumed after 121s idle");
+        });
+        let resumed_v6 = resumed_v6.expect("v6 resumed after 121s idle");
         assert_eq!(resumed_v6.backend_ip, chosen_v6);
         assert!(resumed_v6.from_cache);
+        assert_eq!(
+            v6_allocs, 0,
+            "IPv6 resumed established forward lookup+commit must perform 0 heap allocations"
+        );
 
         let syn_v6 = engine
             .plan_forward_v6(
@@ -2080,7 +2264,95 @@ fn graceful_drain_preserves_established_tcp_affinity_after_idle_19724() {
         assert!(!syn_v6.from_cache);
     }
 
-    // 5. After sweep past established TTL and VIP removal, has_vips() returns false (zero-cost bypass).
+    // 5. IPv6 bucket hash folds full /64 prefix (not just low 32 bits).
+    let k6_a = DnatForwardKeyV6 {
+        routing_domain: 0,
+        proto: PROTO_TCP,
+        client_ip: "2001:db8:aaaa::1".parse::<Ipv6Addr>().unwrap().octets(),
+        vip_ip: vip_v6.octets(),
+        client_port: 44444,
+        vip_port: 443,
+    };
+    let k6_b = DnatForwardKeyV6 {
+        client_ip: "2001:db8:bbbb::1".parse::<Ipv6Addr>().unwrap().octets(),
+        ..k6_a
+    };
+    assert_ne!(
+        k6_a.bucket_idx(),
+        k6_b.bucket_idx(),
+        "IPv6 forward bucket hash must fold upper prefix words"
+    );
+
+    // 6. Capacity-reap zero-alloc invariant on a full shard of expired entries.
+    {
+        let cap_store = LbDnatStore::new();
+        let vip_cap = Ipv4Addr::new(203, 0, 113, 200);
+        let be_cap = Ipv4Addr::new(10, 0, 200, 1);
+        let mut target_shard = None;
+        let mut inserted = 0usize;
+        let mut port_idx = 0u32;
+        while inserted < dnat::LB_DNAT_MAX_PER_SHARD {
+            let cip = Ipv4Addr::new(
+                192,
+                0,
+                ((port_idx >> 16) & 0xff) as u8,
+                ((port_idx >> 8) & 0xff) as u8,
+            );
+            let sport_c = 1024 + (port_idx as u16 % 60000);
+            let rkey = DnatReverseKeyV4 {
+                routing_domain: 0,
+                proto: PROTO_UDP,
+                backend_ip: u32::from(be_cap),
+                client_ip: u32::from(cip),
+                backend_port: 53,
+                client_port: sport_c,
+            };
+            let sidx = rkey.shard_idx();
+            let want = *target_shard.get_or_insert(sidx);
+            if sidx == want {
+                let rec = cap_store.record_forward_v4(rkey, vip_cap, 0, None, 0, 0, t0);
+                assert!(rec.is_some());
+                inserted += 1;
+            }
+            port_idx += 1;
+        }
+        // Find one more key landing in the exact same full shard and insert after expiry:
+        // triggers capacity reap inside record_forward_v4 with 0 heap allocations.
+        let want = target_shard.unwrap();
+        let next_key = loop {
+            let cip = Ipv4Addr::new(
+                198,
+                51,
+                ((port_idx >> 8) & 0xff) as u8,
+                (port_idx & 0xff) as u8,
+            );
+            let sport_c = 1024 + (port_idx as u16 % 60000);
+            let rkey = DnatReverseKeyV4 {
+                routing_domain: 0,
+                proto: PROTO_UDP,
+                backend_ip: u32::from(be_cap),
+                client_ip: u32::from(cip),
+                backend_port: 53,
+                client_port: sport_c,
+            };
+            port_idx += 1;
+            if rkey.shard_idx() == want {
+                break rkey;
+            }
+        };
+        let t_reap = t0 + LB_DNAT_IDLE_NS + 1_000_000_000;
+        let (reap_rec, cap_reap_allocs) = crate::test_alloc::count_allocs(|| {
+            cap_store.record_forward_v4(next_key, vip_cap, 0, None, 0, 0, t_reap)
+        });
+        assert!(reap_rec.is_some());
+        assert_eq!(
+            cap_reap_allocs, 0,
+            "capacity reap inside record_forward_v4 must perform 0 heap allocations"
+        );
+    }
+
+    // 7. After sweep past established TTL and VIP removal, has_vips() returns false
+    //    and both forward tables have 0 leaked entries.
     engine.update_program(LbProgram {
         vips: vec![],
         table_size: MAGLEV_M,
@@ -2089,6 +2361,8 @@ fn graceful_drain_preserves_established_tcp_affinity_after_idle_19724() {
         .dnat_store()
         .sweep_now(t_after_121s + LB_DNAT_TCP_ESTABLISHED_IDLE_NS + 10_000_000_000);
     assert_eq!(engine.dnat_store().active_count(), 0);
+    assert_eq!(engine.dnat_store().fwd_live_count_v4(), 0);
+    assert_eq!(engine.dnat_store().fwd_live_count_v6(), 0);
     assert!(!engine.has_vips());
 }
 
@@ -2097,8 +2371,8 @@ fn cache_line_alignment_and_isolation_invariants() {
     assert_eq!(std::mem::align_of::<CounterSlot>(), 64);
     assert_eq!(std::mem::align_of::<dnat::DnatShardV4>(), 64);
     assert_eq!(std::mem::align_of::<dnat::DnatShardV6>(), 64);
-    assert_eq!(std::mem::align_of::<dnat::DnatForwardShardV4>(), 64);
-    assert_eq!(std::mem::align_of::<dnat::DnatForwardShardV6>(), 64);
+    assert_eq!(std::mem::align_of::<dnat::DnatFwdBucketV4>(), 64);
+    assert_eq!(std::mem::align_of::<dnat::DnatFwdBucketV6>(), 64);
     assert_eq!(std::mem::align_of::<LbEngine>(), 64);
     assert!(
         std::mem::offset_of!(LbEngine, update_state) >= 64,
