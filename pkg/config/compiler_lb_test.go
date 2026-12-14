@@ -272,3 +272,120 @@ services {
 		t.Fatalf("expected both TCP and UDP VIPs compiled, got %+v", cfgOK.Services.LoadBalancer)
 	}
 }
+
+func TestCompileLoadBalancerRejectsIncompleteVIP19723(t *testing.T) {
+	cases := []struct {
+		name        string
+		hier        string
+		setLines    []string
+		wantMissing []string
+	}{
+		{
+			name: "missing-port",
+			hier: `
+services {
+	load-balancer {
+		vip web {
+			address 203.0.113.10;
+			protocol tcp;
+		}
+	}
+}
+`,
+			setLines: []string{
+				"services load-balancer vip web address 203.0.113.10",
+				"services load-balancer vip web protocol tcp",
+			},
+			wantMissing: []string{"port"},
+		},
+		{
+			name: "missing-address",
+			hier: `
+services {
+	load-balancer {
+		vip web {
+			protocol tcp;
+			port 443;
+		}
+	}
+}
+`,
+			setLines: []string{
+				"services load-balancer vip web protocol tcp",
+				"services load-balancer vip web port 443",
+			},
+			wantMissing: []string{"address"},
+		},
+		{
+			name: "missing-protocol",
+			hier: `
+services {
+	load-balancer {
+		vip web {
+			address 203.0.113.10;
+			port 443;
+		}
+	}
+}
+`,
+			setLines: []string{
+				"services load-balancer vip web address 203.0.113.10",
+				"services load-balancer vip web port 443",
+			},
+			wantMissing: []string{"protocol"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ptHier, errs := NewParser(tc.hier).Parse()
+			if len(errs) > 0 {
+				t.Fatalf("parse hier: %v", errs)
+			}
+			ptSet := &ConfigTree{}
+			for _, line := range tc.setLines {
+				if err := ptSet.SetPath(strings.Fields(line)); err != nil {
+					t.Fatalf("SetPath(%q): %v", line, err)
+				}
+			}
+
+			for label, tree := range map[string]*ConfigTree{"hier": ptHier, "set": ptSet} {
+				_, err := CompileConfig(tree)
+				if err == nil {
+					t.Fatalf("%s: strict CompileConfig must reject incomplete VIP", label)
+				}
+				if !strings.Contains(err.Error(), "incomplete service key") {
+					t.Fatalf("%s: expected incomplete service key error, got %v", label, err)
+				}
+				for _, field := range tc.wantMissing {
+					if !strings.Contains(err.Error(), field) {
+						t.Fatalf("%s: error %q must name missing field %q", label, err.Error(), field)
+					}
+				}
+
+				lenientCfg, lerr := CompileConfigLenient(tree)
+				if lerr != nil {
+					t.Fatalf("%s: CompileConfigLenient must warn rather than abort: %v", label, lerr)
+				}
+				found := false
+				for _, w := range lenientCfg.Warnings {
+					if strings.Contains(w, "incomplete service key") {
+						allFields := true
+						for _, field := range tc.wantMissing {
+							if !strings.Contains(w, field) {
+								allFields = false
+							}
+						}
+						if allFields {
+							found = true
+						}
+					}
+				}
+				if !found {
+					t.Fatalf("%s: expected lenient diagnostic warning naming %v, got %v",
+						label, tc.wantMissing, lenientCfg.Warnings)
+				}
+			}
+		})
+	}
+}

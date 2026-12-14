@@ -296,28 +296,47 @@ func validateServicesLoadBalancer(cfg *Config, tolerant bool) ([]string, error) 
 		if vip == nil {
 			continue
 		}
-		if vip.Address != "" && vip.Protocol != "" && vip.Port >= 1 && vip.Port <= 65535 {
-			canonAddr := vip.Address
-			if parsed, err := parseLBAddr(vip.Address); err == nil {
-				canonAddr = parsed.String()
+		var missing []string
+		if strings.TrimSpace(vip.Address) == "" {
+			missing = append(missing, "address")
+		}
+		if strings.TrimSpace(vip.Protocol) == "" {
+			missing = append(missing, "protocol")
+		}
+		if vip.Port < 1 || vip.Port > 65535 {
+			missing = append(missing, "port")
+		}
+		if len(missing) > 0 {
+			msg := fmt.Sprintf(
+				"services load-balancer vip %q: incomplete service key (missing %s)",
+				name, strings.Join(missing, ", "),
+			)
+			if !tolerant {
+				return nil, fmt.Errorf("%s", msg)
 			}
-			key := lbServiceTuple{
-				address:  canonAddr,
-				protocol: strings.ToLower(vip.Protocol),
-				port:     vip.Port,
+			warnings = append(warnings, msg+" — VIP will remain inactive until complete")
+			continue
+		}
+		canonAddr := vip.Address
+		if parsed, err := parseLBAddr(vip.Address); err == nil {
+			canonAddr = parsed.String()
+		}
+		key := lbServiceTuple{
+			address:  canonAddr,
+			protocol: strings.ToLower(vip.Protocol),
+			port:     vip.Port,
+		}
+		if prev, dup := seenTuples[key]; dup {
+			msg := fmt.Sprintf(
+				"services load-balancer vip %q: duplicate service tuple (%s, %s, %d) already defined by vip %q",
+				name, key.address, key.protocol, key.port, prev,
+			)
+			if !tolerant {
+				return nil, fmt.Errorf("%s", msg)
 			}
-			if prev, dup := seenTuples[key]; dup {
-				msg := fmt.Sprintf(
-					"services load-balancer vip %q: duplicate service tuple (%s, %s, %d) already defined by vip %q",
-					name, key.address, key.protocol, key.port, prev,
-				)
-				if !tolerant {
-					return nil, fmt.Errorf("%s", msg)
-				}
-				warnings = append(warnings, msg)
-			} else {
-				seenTuples[key] = name
-			}
+			warnings = append(warnings, msg)
+		} else {
+			seenTuples[key] = name
 		}
 	}
 	return warnings, nil
