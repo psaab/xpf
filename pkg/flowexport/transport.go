@@ -217,9 +217,45 @@ type CollectorHealth struct {
 // connection-management code: the dial loop, the per-packet fan-out
 // write, and teardown are identical between the two protocols.
 type collectorConns struct {
+	// writeMu serializes concurrent writeAll fanouts. close() NEVER acquires
+	// writeMu so teardown cannot stall behind blocked collector writes (#19703).
 	writeMu sync.Mutex
+	// stateMu fences closed state and socket capture/installation. It is held
+	// only for brief in-memory transitions, NEVER across blocking Write or
+	// redialCollector calls (#19703).
+	stateMu sync.Mutex
 	closed  bool
 	conns   []*collectorConn
+}
+
+func (cc *collectorConns) isClosed() bool {
+	cc.stateMu.Lock()
+	closed := cc.closed
+	cc.stateMu.Unlock()
+	return closed
+}
+
+// swapConnIfOpen atomically installs nc on c when cc is still open, returning
+// (old, true). If cc was closed concurrently, nc is closed immediately and
+// (nil, false) is returned so no post-close socket can leak (#19703).
+func (cc *collectorConns) swapConnIfOpen(c *collectorConn, nc net.Conn, onInstall func()) (net.Conn, bool) {
+	cc.stateMu.Lock()
+	if cc.closed {
+		cc.stateMu.Unlock()
+		if nc != nil {
+			_ = nc.Close()
+		}
+		return nil, false
+	}
+	c.mu.Lock()
+	old := c.conn
+	c.conn = nc
+	if onInstall != nil {
+		onInstall()
+	}
+	c.mu.Unlock()
+	cc.stateMu.Unlock()
+	return old, true
 }
 
 // Context-aware indirection seams let tests inject resolver and dial failures
@@ -505,10 +541,15 @@ func (cc *collectorConns) writeAllDetailed(pkt []byte, errMsg string) []collecto
 	for i, c := range cc.conns {
 		outcomes[i].addr = c.addr
 	}
-	if cc.closed {
-		for i := range outcomes {
-			outcomes[i].err = "exporter closed"
+	markRemainingClosed := func(from int) {
+		for j := from; j < len(outcomes); j++ {
+			if !outcomes[j].sent && outcomes[j].err == "" {
+				outcomes[j].err = "exporter closed"
+			}
 		}
+	}
+	if cc.isClosed() {
+		markRemainingClosed(0)
 		return outcomes
 	}
 	// #15073: a still-healthy collector whose implicit source was
@@ -520,6 +561,10 @@ func (cc *collectorConns) writeAllDetailed(pkt []byte, errMsg string) []collecto
 	// the removed address. Unhealthy/probing sockets are handled by
 	// the write-failure redial below, so the canary stays off them.
 	for i, c := range cc.conns {
+		if cc.isClosed() {
+			markRemainingClosed(0)
+			return outcomes
+		}
 		c.mu.RLock()
 		healthy := c.healthy
 		c.mu.RUnlock()
@@ -530,6 +575,10 @@ func (cc *collectorConns) writeAllDetailed(pkt []byte, errMsg string) []collecto
 			continue
 		}
 		if nc, rerr := c.redialCollector(); rerr != nil {
+			if cc.isClosed() {
+				markRemainingClosed(0)
+				return outcomes
+			}
 			now := time.Now()
 			c.failures.Add(1)
 			outcomes[i].err = rerr.Error()
@@ -549,12 +598,14 @@ func (cc *collectorConns) writeAllDetailed(pkt []byte, errMsg string) []collecto
 					"collector", c.addr, "err", rerr)
 			}
 		} else {
-			c.mu.Lock()
-			old := c.conn
-			c.conn = nc
-			c.dialedAt = time.Now()
-			c.mu.Unlock()
-			if old != nil {
+			old, installed := cc.swapConnIfOpen(c, nc, func() {
+				c.dialedAt = time.Now()
+			})
+			if !installed {
+				markRemainingClosed(0)
+				return outcomes
+			}
+			if old != nil && old != nc {
 				_ = old.Close()
 			}
 			slog.Info("flow-export collector re-dialed after source renumbering",
@@ -562,6 +613,10 @@ func (cc *collectorConns) writeAllDetailed(pkt []byte, errMsg string) []collecto
 		}
 	}
 	for i, c := range cc.conns {
+		if cc.isClosed() {
+			markRemainingClosed(i)
+			return outcomes
+		}
 		// Backoff gate: an unhealthy collector still inside its probe window is
 		// SKIPPED, so a persistently-blocked collector does not cost a fresh
 		// collectorWriteTimeout stall on every flush (#4423 H07 follow-up).
@@ -578,6 +633,10 @@ func (cc *collectorConns) writeAllDetailed(pkt []byte, errMsg string) []collecto
 		c.mu.RLock()
 		conn := c.conn
 		c.mu.RUnlock()
+		if conn == nil {
+			outcomes[i].err = "collector socket closed"
+			continue
+		}
 		// Bound the write so a full send buffer on one collector cannot park
 		// the shared goroutine indefinitely (#4423 H07). A write that trips
 		// the deadline returns a timeout error handled by the failure branch
@@ -587,6 +646,10 @@ func (cc *collectorConns) writeAllDetailed(pkt []byte, errMsg string) []collecto
 		c.attempts.Add(1)
 		now := time.Now()
 		if err != nil {
+			if cc.isClosed() {
+				markRemainingClosed(i)
+				return outcomes
+			}
 			// #15073: a write failure on a proven-healthy socket may
 			// mean its implicit source was renumbered away (IPv4
 			// EADDRNOTAVAIL / ENETUNREACH). Re-dial once — re-resolving
@@ -598,21 +661,29 @@ func (cc *collectorConns) writeAllDetailed(pkt []byte, errMsg string) []collecto
 			c.mu.RLock()
 			wasHealthyForRedial := c.healthy
 			c.mu.RUnlock()
-			if wasHealthyForRedial && c.sourceStale() {
+			if wasHealthyForRedial && c.sourceStale() && !cc.isClosed() {
 				if nc, rerr := c.redialCollector(); rerr == nil {
+					if cc.isClosed() {
+						_ = nc.Close()
+						markRemainingClosed(i)
+						return outcomes
+					}
 					_ = nc.SetWriteDeadline(time.Now().Add(collectorWriteTimeout))
 					if _, werr := nc.Write(pkt); werr == nil {
-						c.mu.Lock()
-						old := c.conn
-						c.conn = nc
-						c.dialedAt = time.Now()
-						c.lastSuccessTime = now
-						c.nextRetryAt = time.Time{}
-						wasUnhealthy := !c.healthy
-						c.healthy = true
-						c.stale = false
-						c.consecFail = 0
-						c.mu.Unlock()
+						var wasUnhealthy bool
+						old, installed := cc.swapConnIfOpen(c, nc, func() {
+							c.dialedAt = time.Now()
+							c.lastSuccessTime = now
+							c.nextRetryAt = time.Time{}
+							wasUnhealthy = !c.healthy
+							c.healthy = true
+							c.stale = false
+							c.consecFail = 0
+						})
+						if !installed {
+							markRemainingClosed(i)
+							return outcomes
+						}
 						if old != nil && old != nc {
 							_ = old.Close()
 						}
@@ -628,6 +699,10 @@ func (cc *collectorConns) writeAllDetailed(pkt []byte, errMsg string) []collecto
 			}
 			if recovered {
 				continue
+			}
+			if cc.isClosed() {
+				markRemainingClosed(i)
+				return outcomes
 			}
 			c.failures.Add(1)
 			outcomes[i].err = err.Error()
@@ -701,25 +776,30 @@ func (cc *collectorConns) health() []CollectorHealth {
 	return out
 }
 
-// close shuts down all collector connections and prevents any further writes
-// or stale-source redials after teardown (#19588).
+// close shuts down all collector connections immediately without waiting behind
+// in-flight writeAll fanouts, interrupting blocked sockets and fencing further
+// writes or stale-source redials (#19588, #19703).
 func (cc *collectorConns) close() {
 	if cc == nil {
 		return
 	}
-	cc.writeMu.Lock()
-	defer cc.writeMu.Unlock()
+	cc.stateMu.Lock()
 	if cc.closed {
+		cc.stateMu.Unlock()
 		return
 	}
 	cc.closed = true
+	toClose := make([]net.Conn, 0, len(cc.conns))
 	for _, c := range cc.conns {
-		c.mu.RLock()
-		conn := c.conn
-		c.mu.RUnlock()
-		if conn != nil {
-			_ = conn.Close()
+		c.mu.Lock()
+		if c.conn != nil {
+			toClose = append(toClose, c.conn)
 		}
+		c.mu.Unlock()
+	}
+	cc.stateMu.Unlock()
+	for _, conn := range toClose {
+		_ = conn.Close()
 	}
 }
 
