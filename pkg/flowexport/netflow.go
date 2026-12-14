@@ -750,10 +750,14 @@ func (e *Exporter) packetClock() (now, boot time.Time) {
 }
 
 func (e *Exporter) sendTemplates() {
+	_ = e.sendTemplatesOutcomes()
+}
+
+func (e *Exporter) sendTemplatesOutcomes() []collectorWriteOutcome {
 	e.sendMu.Lock()
 	defer e.sendMu.Unlock()
 	if e.conns == nil {
-		return
+		return nil
 	}
 	e.mu.Lock()
 	seq := e.seq
@@ -773,7 +777,7 @@ func (e *Exporter) sendTemplates() {
 	pkt := make([]byte, 20+len(e.templateFlowSet))
 	encodeHeaderInto(pkt[:20], hdr)
 	copy(pkt[20:], e.templateFlowSet)
-	e.conns.writeAll(pkt, "netflow template send failed")
+	return e.conns.writeAllDetailed(pkt, "netflow template send failed")
 }
 
 func (e *Exporter) flushBatches() {
@@ -805,17 +809,15 @@ func (e *Exporter) TestExport() TestExportResult {
 		res.Collectors = len(e.conns.conns)
 	}
 	if res.Collectors == 0 {
+		res.Status = "failed"
 		res.Error = "no collectors configured"
 		return res
 	}
-	e.sendTemplates()
+	tmplOutcomes := e.sendTemplatesOutcomes()
 	isV6 := e.cfg != nil && e.cfg.GroupIsV6
 	rec := syntheticTestRecord(isV6, time.Now())
-	if e.sendRecordsStatus([]FlowRecord{rec}) {
-		res.Sent = true
-	} else {
-		res.Error = "collector write failed"
-	}
+	dataOutcomes := e.sendRecordsOutcomes([]FlowRecord{rec})
+	finalizeTestExportResult(&res, combineTestExportTargets(tmplOutcomes, dataOutcomes))
 	return res
 }
 
@@ -824,8 +826,18 @@ func (e *Exporter) sendRecords(records []FlowRecord) {
 }
 
 func (e *Exporter) sendRecordsStatus(records []FlowRecord) bool {
+	outcomes := e.sendRecordsOutcomes(records)
+	for _, o := range outcomes {
+		if o.sent {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Exporter) sendRecordsOutcomes(records []FlowRecord) []collectorWriteOutcome {
 	if len(records) == 0 || e.conns == nil {
-		return false
+		return nil
 	}
 	e.sendMu.Lock()
 	defer e.sendMu.Unlock()
@@ -858,7 +870,7 @@ func (e *Exporter) sendRecordsStatus(records []FlowRecord) bool {
 		maxRecords = 1
 	}
 
-	anySent := false
+	var combined []collectorWriteOutcome
 	for i := 0; i < len(records); i += maxRecords {
 		end := i + maxRecords
 		if end > len(records) {
@@ -886,11 +898,33 @@ func (e *Exporter) sendRecordsStatus(records []FlowRecord) bool {
 		encodeHeaderInto(pkt[:20], hdr)
 		encodeDataFlowSetInto(pkt[20:], batch, boot, now,
 			tmplID, fields, recSize, includeDir)
-		if e.conns.writeAll(pkt, "netflow data send failed") {
+		outcomes := e.conns.writeAllDetailed(pkt, "netflow data send failed")
+		batchSent := false
+		for _, o := range outcomes {
+			if o.sent {
+				batchSent = true
+				break
+			}
+		}
+		if batchSent {
 			e.exportedFlows.Add(uint64(len(batch)))
 			e.exportedPkts.Add(1)
-			anySent = true
+		}
+		if combined == nil {
+			combined = outcomes
+		} else {
+			for idx := 0; idx < len(combined) && idx < len(outcomes); idx++ {
+				if !outcomes[idx].sent {
+					combined[idx].sent = false
+					if combined[idx].err == "" {
+						combined[idx].err = outcomes[idx].err
+					}
+				}
+				if outcomes[idx].skipped {
+					combined[idx].skipped = true
+				}
+			}
 		}
 	}
-	return anySent
+	return combined
 }

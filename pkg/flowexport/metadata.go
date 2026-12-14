@@ -1,8 +1,10 @@
 package flowexport
 
 import (
+	"fmt"
 	"net"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -49,17 +51,165 @@ func DefaultIfNameProvider() []InterfaceNameMapping {
 	return out
 }
 
+// TestExportTargetResult reports the local template and data write outcomes for
+// a single configured collector during an on-demand diagnostic export (#19702).
+type TestExportTargetResult struct {
+	Collector    string `json:"collector"`
+	TemplateSent bool   `json:"template_sent"`
+	DataSent     bool   `json:"data_sent"`
+	Skipped      bool   `json:"skipped,omitempty"`
+	Error        string `json:"error,omitempty"`
+}
+
 // TestExportResult reports the outcome of an on-demand diagnostic flow export
 // triggered via `request services flow-monitoring test-export` or
-// `POST /api/v1/flows/export/test` (#19588).
+// `POST /api/v1/flows/export/test` (#19588, #19702, #19706).
 type TestExportResult struct {
-	Protocol   string `json:"protocol"`
-	Instance   string `json:"instance,omitempty"`
-	Template   string `json:"template,omitempty"`
-	Family     string `json:"family"`
-	Collectors int    `json:"collectors"`
-	Sent       bool   `json:"sent"`
-	Error      string `json:"error,omitempty"`
+	Protocol   string                   `json:"protocol"`
+	Instance   string                   `json:"instance,omitempty"`
+	Template   string                   `json:"template,omitempty"`
+	Family     string                   `json:"family"`
+	Collectors int                      `json:"collectors"`
+	Sent       bool                     `json:"sent"`
+	Partial    bool                     `json:"partial,omitempty"`
+	Status     string                   `json:"status,omitempty"`
+	Error      string                   `json:"error,omitempty"`
+	Targets    []TestExportTargetResult `json:"targets,omitempty"`
+}
+
+// EffectiveStatus returns the normalized status label ("sent", "partial", or
+// "failed") for a TestExportResult.
+func (r TestExportResult) EffectiveStatus() string {
+	if r.Status != "" {
+		return r.Status
+	}
+	if r.Sent {
+		return "sent"
+	}
+	if r.Partial {
+		return "partial"
+	}
+	return "failed"
+}
+
+// FormatTestExportResultLine formats one TestExportResult consistently across
+// local CLI and remote gRPC SystemAction outputs (#19702, #19706).
+func FormatTestExportResultLine(r TestExportResult) string {
+	st := r.EffectiveStatus()
+	if st != "sent" && r.Error != "" {
+		st += " (" + r.Error + ")"
+	}
+	inst := r.Instance
+	if inst == "" {
+		inst = "default"
+	}
+	return fmt.Sprintf("Flow test-export: protocol=%s family=%s instance=%s collectors=%d status=%s",
+		r.Protocol, r.Family, inst, r.Collectors, st)
+}
+
+func combineTestExportTargets(tmpl, data []collectorWriteOutcome) []TestExportTargetResult {
+	n := len(tmpl)
+	if len(data) > n {
+		n = len(data)
+	}
+	if n == 0 {
+		return nil
+	}
+	targets := make([]TestExportTargetResult, n)
+	for i := 0; i < n; i++ {
+		var tOut, dOut collectorWriteOutcome
+		if i < len(tmpl) {
+			tOut = tmpl[i]
+		}
+		if i < len(data) {
+			dOut = data[i]
+		}
+		addr := tOut.addr
+		if addr == "" {
+			addr = dOut.addr
+		}
+		errMsg := tOut.err
+		if errMsg == "" {
+			errMsg = dOut.err
+		}
+		targets[i] = TestExportTargetResult{
+			Collector:    addr,
+			TemplateSent: tOut.sent,
+			DataSent:     dOut.sent,
+			Skipped:      tOut.skipped || dOut.skipped,
+			Error:        errMsg,
+		}
+	}
+	return targets
+}
+
+func finalizeTestExportResult(res *TestExportResult, targets []TestExportTargetResult) {
+	res.Targets = targets
+	if len(targets) == 0 {
+		res.Sent = false
+		res.Partial = false
+		res.Status = "failed"
+		if res.Error == "" {
+			res.Error = "collector write failed"
+		}
+		return
+	}
+	var fullOK, anyOK, skipped, tmplFailed, dataFailed int
+	var firstErr string
+	for _, t := range targets {
+		if t.TemplateSent && t.DataSent {
+			fullOK++
+		}
+		if t.TemplateSent || t.DataSent {
+			anyOK++
+		}
+		if t.Skipped {
+			skipped++
+		}
+		if !t.TemplateSent {
+			tmplFailed++
+		}
+		if !t.DataSent {
+			dataFailed++
+		}
+		if firstErr == "" && t.Error != "" {
+			firstErr = t.Error
+		}
+	}
+	if fullOK == len(targets) {
+		res.Sent = true
+		res.Partial = false
+		res.Status = "sent"
+		res.Error = ""
+		return
+	}
+	res.Sent = false
+	var parts []string
+	if anyOK > 0 {
+		res.Partial = true
+		res.Status = "partial"
+		parts = append(parts, fmt.Sprintf("%d/%d collectors delivered", fullOK, len(targets)))
+		if skipped > 0 {
+			parts = append(parts, fmt.Sprintf("%d skipped", skipped))
+		}
+		if tmplFailed > 0 && fullOK < len(targets) {
+			parts = append(parts, fmt.Sprintf("%d template failed", tmplFailed))
+		}
+		if dataFailed > 0 && dataFailed != skipped {
+			parts = append(parts, fmt.Sprintf("%d data failed", dataFailed))
+		}
+	} else {
+		res.Partial = false
+		res.Status = "failed"
+		if skipped == len(targets) {
+			parts = append(parts, fmt.Sprintf("all %d collectors skipped in backoff", skipped))
+		} else if firstErr != "" {
+			parts = append(parts, firstErr)
+		} else {
+			parts = append(parts, "collector write failed")
+		}
+	}
+	res.Error = strings.Join(parts, "; ")
 }
 
 // syntheticTestRecord constructs a deterministic RFC 5737 / RFC 3849

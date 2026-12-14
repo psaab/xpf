@@ -1082,10 +1082,14 @@ func (e *IPFIXExporter) AbsorbSampledInto(dst *IPFIXExporter) {
 }
 
 func (e *IPFIXExporter) sendTemplates() {
+	_ = e.sendTemplatesOutcomes()
+}
+
+func (e *IPFIXExporter) sendTemplatesOutcomes() []collectorWriteOutcome {
 	e.sendMu.Lock()
 	defer e.sendMu.Unlock()
 	if e.conns == nil {
-		return
+		return nil
 	}
 
 	// RFC 7011 §3.1 / §10.3.2: the IPFIX Sequence Number is the cumulative
@@ -1113,7 +1117,7 @@ func (e *IPFIXExporter) sendTemplates() {
 	pkt := make([]byte, 16+len(e.templateSet))
 	encodeIPFIXHeaderInto(pkt[:16], hdr)
 	copy(pkt[16:], e.templateSet)
-	e.conns.writeAll(pkt, "ipfix template send failed")
+	outcomes := e.conns.writeAllDetailed(pkt, "ipfix template send failed")
 
 	// #3748: on the same refresh cadence, advertise the 1-in-N sampling
 	// configuration (Options Template + Options Data Record) for sampled groups.
@@ -1126,6 +1130,7 @@ func (e *IPFIXExporter) sendTemplates() {
 	// Always invoked via sendIfNameOptionsLocked (which reads e.ifNameProvider
 	// under e.mu) to avoid an unlocked field read racing SetIfNameProvider.
 	e.sendIfNameOptionsLocked()
+	return outcomes
 }
 
 // SetIfNameProvider installs or replaces the interface-name lookup callback
@@ -1227,17 +1232,15 @@ func (e *IPFIXExporter) TestExport() TestExportResult {
 		res.Collectors = len(e.conns.conns)
 	}
 	if res.Collectors == 0 {
+		res.Status = "failed"
 		res.Error = "no collectors configured"
 		return res
 	}
-	e.sendTemplates()
+	tmplOutcomes := e.sendTemplatesOutcomes()
 	isV6 := e.cfg != nil && e.cfg.GroupIsV6
 	rec := syntheticTestRecord(isV6, time.Now())
-	if e.sendRecordsStatus([]FlowRecord{rec}) {
-		res.Sent = true
-	} else {
-		res.Error = "collector write failed"
-	}
+	dataOutcomes := e.sendRecordsOutcomes([]FlowRecord{rec})
+	finalizeTestExportResult(&res, combineTestExportTargets(tmplOutcomes, dataOutcomes))
 	return res
 }
 
@@ -1307,8 +1310,18 @@ func (e *IPFIXExporter) sendRecords(records []FlowRecord) {
 }
 
 func (e *IPFIXExporter) sendRecordsStatus(records []FlowRecord) bool {
+	outcomes := e.sendRecordsOutcomes(records)
+	for _, o := range outcomes {
+		if o.sent {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *IPFIXExporter) sendRecordsOutcomes(records []FlowRecord) []collectorWriteOutcome {
 	if len(records) == 0 || e.conns == nil {
-		return false
+		return nil
 	}
 
 	e.sendMu.Lock()
@@ -1329,7 +1342,7 @@ func (e *IPFIXExporter) sendRecordsStatus(records []FlowRecord) bool {
 		maxRecords = 1
 	}
 
-	anySent := false
+	var combined []collectorWriteOutcome
 	for i := 0; i < len(records); i += maxRecords {
 		end := i + maxRecords
 		if end > len(records) {
@@ -1355,11 +1368,33 @@ func (e *IPFIXExporter) sendRecordsStatus(records []FlowRecord) bool {
 		pkt := make([]byte, 16+dataLen)
 		encodeIPFIXHeaderInto(pkt[:16], hdr)
 		encodeIPFIXDataSetInto(pkt[16:], batch, tmplID, recSize, e.includeDir)
-		if e.conns.writeAll(pkt, "ipfix data send failed") {
+		outcomes := e.conns.writeAllDetailed(pkt, "ipfix data send failed")
+		batchSent := false
+		for _, o := range outcomes {
+			if o.sent {
+				batchSent = true
+				break
+			}
+		}
+		if batchSent {
 			e.exportedFlows.Add(uint64(len(batch)))
 			e.exportedPkts.Add(1)
-			anySent = true
+		}
+		if combined == nil {
+			combined = outcomes
+		} else {
+			for idx := 0; idx < len(combined) && idx < len(outcomes); idx++ {
+				if !outcomes[idx].sent {
+					combined[idx].sent = false
+					if combined[idx].err == "" {
+						combined[idx].err = outcomes[idx].err
+					}
+				}
+				if outcomes[idx].skipped {
+					combined[idx].skipped = true
+				}
+			}
 		}
 	}
-	return anySent
+	return combined
 }

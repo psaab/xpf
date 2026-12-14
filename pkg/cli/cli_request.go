@@ -24,6 +24,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/psaab/xpf/pkg/flowexport"
 	"github.com/psaab/xpf/pkg/termsafe"
 )
 
@@ -196,19 +197,7 @@ func (c *CLI) handleRequestServices(args []string) error {
 			return nil
 		}
 		for _, r := range results {
-			status := "sent"
-			if !r.Sent {
-				status = "failed"
-				if r.Error != "" {
-					status += " (" + r.Error + ")"
-				}
-			}
-			inst := r.Instance
-			if inst == "" {
-				inst = "default"
-			}
-			fmt.Printf("Flow test-export: protocol=%s family=%s instance=%s collectors=%d status=%s\n",
-				r.Protocol, r.Family, inst, r.Collectors, status)
+			fmt.Println(flowexport.FormatTestExportResultLine(r))
 		}
 		return nil
 	default:

@@ -18,6 +18,7 @@ import (
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	dpformat "github.com/psaab/xpf/pkg/dataplane/userspace/format"
 	"github.com/psaab/xpf/pkg/factoryreset"
+	"github.com/psaab/xpf/pkg/flowexport"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
 	"github.com/psaab/xpf/pkg/peerclient"
 	"google.golang.org/grpc/codes"
@@ -1171,19 +1172,7 @@ func (s *Server) SystemAction(ctx context.Context, req *pb.SystemActionRequest) 
 		}
 		lines := make([]string, 0, len(results))
 		for _, r := range results {
-			st := "sent"
-			if !r.Sent {
-				st = "failed"
-				if r.Error != "" {
-					st += " (" + r.Error + ")"
-				}
-			}
-			inst := r.Instance
-			if inst == "" {
-				inst = "default"
-			}
-			lines = append(lines, fmt.Sprintf("Flow test-export: protocol=%s family=%s instance=%s collectors=%d status=%s",
-				r.Protocol, r.Family, inst, r.Collectors, st))
+			lines = append(lines, flowexport.FormatTestExportResultLine(r))
 		}
 		return &pb.SystemActionResponse{Message: strings.Join(lines, "\n")}, nil
 

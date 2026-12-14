@@ -476,14 +476,40 @@ func templateRefreshInterval(d time.Duration) time.Duration {
 // transition log fires once when a healthy collector starts failing and
 // once when it recovers. errMsg disambiguates the protocol/path
 // (template vs data) in the debug line kept for deep tracing.
+// collectorWriteOutcome records the local write result for one collector in
+// collectorConns.writeAllDetailed (#19702).
+type collectorWriteOutcome struct {
+	addr    string
+	sent    bool
+	skipped bool
+	err     string
+}
+
 func (cc *collectorConns) writeAll(pkt []byte, errMsg string) bool {
+	outcomes := cc.writeAllDetailed(pkt, errMsg)
+	for _, o := range outcomes {
+		if o.sent {
+			return true
+		}
+	}
+	return false
+}
+
+func (cc *collectorConns) writeAllDetailed(pkt []byte, errMsg string) []collectorWriteOutcome {
 	if cc == nil {
-		return false
+		return nil
 	}
 	cc.writeMu.Lock()
 	defer cc.writeMu.Unlock()
+	outcomes := make([]collectorWriteOutcome, len(cc.conns))
+	for i, c := range cc.conns {
+		outcomes[i].addr = c.addr
+	}
 	if cc.closed {
-		return false
+		for i := range outcomes {
+			outcomes[i].err = "exporter closed"
+		}
+		return outcomes
 	}
 	// #15073: a still-healthy collector whose implicit source was
 	// renumbered away keeps succeeding on IPv6 (and counts exported
@@ -493,7 +519,7 @@ func (cc *collectorConns) writeAll(pkt []byte, errMsg string) bool {
 	// re-dial parks the collector unhealthy instead of writing from
 	// the removed address. Unhealthy/probing sockets are handled by
 	// the write-failure redial below, so the canary stays off them.
-	for _, c := range cc.conns {
+	for i, c := range cc.conns {
 		c.mu.RLock()
 		healthy := c.healthy
 		c.mu.RUnlock()
@@ -506,6 +532,7 @@ func (cc *collectorConns) writeAll(pkt []byte, errMsg string) bool {
 		if nc, rerr := c.redialCollector(); rerr != nil {
 			now := time.Now()
 			c.failures.Add(1)
+			outcomes[i].err = rerr.Error()
 			c.mu.Lock()
 			wasHealthy := c.healthy
 			c.healthy = false
@@ -534,8 +561,7 @@ func (cc *collectorConns) writeAll(pkt []byte, errMsg string) bool {
 				"collector", c.addr)
 		}
 	}
-	succeeded := false
-	for _, c := range cc.conns {
+	for i, c := range cc.conns {
 		// Backoff gate: an unhealthy collector still inside its probe window is
 		// SKIPPED, so a persistently-blocked collector does not cost a fresh
 		// collectorWriteTimeout stall on every flush (#4423 H07 follow-up).
@@ -543,6 +569,8 @@ func (cc *collectorConns) writeAll(pkt []byte, errMsg string) bool {
 		if !c.healthy && time.Now().Before(c.nextRetryAt) {
 			c.mu.Unlock()
 			c.skipped.Add(1)
+			outcomes[i].skipped = true
+			outcomes[i].err = "in unhealthy backoff"
 			continue
 		}
 		c.mu.Unlock()
@@ -588,7 +616,7 @@ func (cc *collectorConns) writeAll(pkt []byte, errMsg string) bool {
 						if old != nil && old != nc {
 							_ = old.Close()
 						}
-						succeeded = true
+						outcomes[i].sent = true
 						recovered = true
 						if wasUnhealthy {
 							slog.Info("flow-export collector recovered", "collector", c.addr)
@@ -602,6 +630,7 @@ func (cc *collectorConns) writeAll(pkt []byte, errMsg string) bool {
 				continue
 			}
 			c.failures.Add(1)
+			outcomes[i].err = err.Error()
 			c.mu.Lock()
 			c.lastError = err.Error()
 			c.lastErrorTime = now
@@ -630,13 +659,13 @@ func (cc *collectorConns) writeAll(pkt []byte, errMsg string) bool {
 		c.healthy = true
 		c.stale = false
 		c.consecFail = 0
-		succeeded = true
+		outcomes[i].sent = true
 		c.mu.Unlock()
 		if wasUnhealthy {
 			slog.Info("flow-export collector recovered", "collector", c.addr)
 		}
 	}
-	return succeeded
+	return outcomes
 }
 
 // health returns an immutable snapshot of every collector's write-health
