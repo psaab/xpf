@@ -83,11 +83,11 @@ class DebRecipeMarkerTests(unittest.TestCase):
         # dpkg-buildpackage writes packages to the source PARENT; keep that
         # parent private to the test.
         self.root = base / "src"
-        for rel in ("cmd/xpfd", "cmd/cli", "pkg", "debian", "scripts/image"):
+        for rel in ("cmd/xpfd", "cmd/cli", "cmd/xpf-cni", "pkg", "debian", "scripts/image"):
             (self.root / rel).mkdir(parents=True)
         (self.root / "go.mod").write_text("module fixture.local/xpf\n\ngo 1.24\n")
         (self.root / "pkg/app.go").write_text("package pkg\nvar Value = 1\n")
-        for name in ("xpfd", "cli"):
+        for name in ("xpfd", "cli", "xpf-cni"):
             (self.root / "cmd" / name / "main.go").write_text(
                 'package main\nimport "fixture.local/xpf/pkg"\n'
                 "func main() { _ = pkg.Value }\n")
