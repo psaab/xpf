@@ -65,6 +65,7 @@ var grpcConfigFuncWiring = map[string]string{
 	"SurfaceADDNSForceFn":         "SetSurfaceADDNSForceFn",
 	"GeoIPStatusFn":               "SetGeoIPFns",
 	"GeoIPLookupFn":               "SetGeoIPFns",
+	"GeoIPViewFn":                 "SetGeoIPViewFn",
 	"FlowCollectorHealthFn":       "SetFlowCollectorHealthFn",
 	"FlowExportTestFn":            "SetFlowExportTestFn",
 	"RatesFn":                     "SetRatesFn",

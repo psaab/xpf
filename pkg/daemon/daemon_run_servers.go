@@ -275,6 +275,7 @@ func (d *Daemon) grpcServerConfig(eventBuf *logging.EventBuffer, fwdSampler *fwd
 		SurfaceADDNSForceFn:  d.ForceDDNSUpdate,
 		GeoIPStatusFn:        d.GeoIPStatus,
 		GeoIPLookupFn:        d.GeoIPLookup,
+		GeoIPViewFn:          d.GeoIPView,
 		DDNSOwnedRecordsFn:   d.OwnedDDNSRecords,
 		// #2464: per-collector NetFlow v9 / IPFIX write-health for
 		// `show services flow-monitoring statistics`.
@@ -677,6 +678,7 @@ func (d *Daemon) apiServerConfig(eventBuf *logging.EventBuffer) api.Config {
 			return srv.FabricConnStats()
 		},
 		GeoIPStatusFn: d.GeoIPStatus,
+		GeoIPViewFn:   d.GeoIPView,
 		// #5054: HTTP/REST commits sync to the peer on the SAME
 		// RG0-ownership policy as gRPC/local-shell. Peer convergence
 		// is transport-independent (decided in commitAndApplyOperator),

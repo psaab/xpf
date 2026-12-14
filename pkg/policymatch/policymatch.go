@@ -2648,13 +2648,10 @@ func ruleMatchOutcomeWithMemo(cfg *config.Config, q Query, pol *config.Policy, d
 	}
 	// #19639 (PM02): GeoIP country and ASN evaluation against the immutable
 	// GeoIP snapshot (mirrors policy.rs:5185 before late-binding DPI).
-	geoOutcome, geoConsulted, geoReason := evalGeoMatch(pol, q)
+	geoOutcome, geoConsulted, geoReason := evalGeoMatchWithMemo(pol, q, addressMemo)
 	if addressMemo != nil {
 		if geoConsulted {
 			addressMemo.geoConsulted = true
-		}
-		if geoOutcome == ruleMatchGeoUnresolved && addressMemo.geoUnresolvedReason == "" {
-			addressMemo.geoUnresolvedReason = geoReason
 		}
 	}
 	if geoOutcome == ruleMatchNo {
@@ -2662,17 +2659,22 @@ func ruleMatchOutcomeWithMemo(cfg *config.Config, q Query, pol *config.Policy, d
 		dstMemo.adoptCache()
 		return ruleMatchNo
 	}
-	if geoOutcome == ruleMatchGeoUnresolved {
-		srcMemo.commitTo(addressMemo)
-		dstMemo.commitTo(addressMemo)
-		return ruleMatchGeoUnresolved
-	}
 	// #19638 (PM01): L7 dynamic-application / application-category evaluation.
+	// Evaluate L7 even when geoOutcome is unresolved so a definite L7 mismatch
+	// on the same rule still eliminates it instead of returning GeoIPUnresolved.
 	dynOutcome := evalDynamicAppMatch(cfg, pol, q.DynamicApplication, q.ApplicationCategory)
 	if dynOutcome == ruleMatchNo {
 		srcMemo.adoptCache()
 		dstMemo.adoptCache()
 		return ruleMatchNo
+	}
+	if geoOutcome == ruleMatchGeoUnresolved {
+		if addressMemo != nil && addressMemo.geoUnresolvedReason == "" {
+			addressMemo.geoUnresolvedReason = geoReason
+		}
+		srcMemo.commitTo(addressMemo)
+		dstMemo.commitTo(addressMemo)
+		return ruleMatchGeoUnresolved
 	}
 	// The rule matched (or is L7-indeterminate): every consulted debt-bearing
 	// token could have changed the verdict, so commit both sides.
@@ -2697,9 +2699,11 @@ type addressExpansionMemo struct {
 	// parent is set only on a per-rule scope (#14337); commitTo/adoptCache
 	// write through it. Nil on the query-global memo.
 	parent *addressExpansionMemo
-	// #19639 (PM02): query-level GeoIP consultation tracking.
+	// #19639 (PM02): query-level GeoIP consultation & memoized src/dst lookups.
 	geoConsulted        bool
 	geoUnresolvedReason string
+	srcGeo              cachedGeoLookup
+	dstGeo              cachedGeoLookup
 }
 
 // ruleScope returns a per-rule child memo (#14337): it shares the parent's
@@ -3497,11 +3501,13 @@ func fragDenyResult(ids map[[2]uint32]uint32, c fragDenyCandidate) Result {
 // For an ordinary L4 query q.NonFirstFragment is false, so every method is
 // inert and both walks are byte-identical to before.
 type fragDenyTracker struct {
-	cfg         *config.Config
-	q           Query
-	ids         map[[2]uint32]uint32
-	addressMemo *addressExpansionMemo
-	cand        *fragDenyCandidate
+	cfg                 *config.Config
+	q                   Query
+	ids                 map[[2]uint32]uint32
+	addressMemo         *addressExpansionMemo
+	cand                *fragDenyCandidate
+	unresolvedGeoPol    string
+	unresolvedGeoReason string
 }
 
 func newFragDenyTrackerWithMemo(
@@ -3520,19 +3526,38 @@ func (f *fragDenyTracker) note(pol *config.Policy, dq dpuserspace.PolicyDNSQuara
 	if !f.q.NonFirstFragment || f.cand != nil || pol == nil {
 		return
 	}
-	if isSkippedFragDenyWithMemo(f.cfg, f.q, pol, dq, f.addressMemo) {
+	outcome, geoReason := skippedFragDenyOutcomeWithMemo(f.cfg, f.q, pol, dq, f.addressMemo)
+	switch outcome {
+	case ruleMatchYes:
 		f.cand = &fragDenyCandidate{
 			pol: pol, dq: dq, global: global, fromZone: fromZone, toZone: toZone,
 			setIdx: setIdx, sliceIdx: sliceIdx,
+		}
+	case ruleMatchGeoUnresolved:
+		if f.unresolvedGeoPol == "" {
+			f.unresolvedGeoPol = pol.Name
+			f.unresolvedGeoReason = geoReason
 		}
 	}
 }
 
 // override converts a matched PERMIT into the remembered deny —
-// apply_frag_deny_override.
+// apply_frag_deny_override. If an earlier skipped port-bearing deny had
+// unresolved GeoIP and no definite deny override was recorded, a permit
+// verdict cannot be certified and returns GeoIPUnresolved instead (#19639).
 func (f *fragDenyTracker) override(res Result) Result {
-	if f.q.NonFirstFragment && f.cand != nil && res.Action == config.PolicyPermit {
-		return fragDenyResult(f.ids, *f.cand)
+	if f.q.NonFirstFragment && res.Action == config.PolicyPermit {
+		if f.cand != nil {
+			return fragDenyResult(f.ids, *f.cand)
+		}
+		if f.unresolvedGeoPol != "" {
+			return Result{
+				GeoIPUnresolved:         true,
+				GeoIPUnresolvedPolicies: []string{f.unresolvedGeoPol},
+				GeoIPUnresolvedReason:   f.unresolvedGeoReason,
+				Action:                  config.PolicyDeny,
+			}
+		}
 	}
 	return res
 }
@@ -3547,8 +3572,18 @@ func (f *fragDenyTracker) override(res Result) Result {
 // Some(frag_associated_deny_result(deny)) }`). Inert when no deny was skipped,
 // and the L4 path never records one — so the lifeline is unchanged there.
 func (f *fragDenyTracker) overridePermissiveTerminal(res Result) Result {
-	if f.q.NonFirstFragment && f.cand != nil {
-		return fragDenyResult(f.ids, *f.cand)
+	if f.q.NonFirstFragment {
+		if f.cand != nil {
+			return fragDenyResult(f.ids, *f.cand)
+		}
+		if f.unresolvedGeoPol != "" {
+			return Result{
+				GeoIPUnresolved:         true,
+				GeoIPUnresolvedPolicies: []string{f.unresolvedGeoPol},
+				GeoIPUnresolvedReason:   f.unresolvedGeoReason,
+				Action:                  config.PolicyDeny,
+			}
+		}
 	}
 	return res
 }
@@ -3568,28 +3603,28 @@ func (f *fragDenyTracker) overridePermissiveTerminal(res Result) Result {
 //
 // A non-overlapping deny, a different-protocol deny, or a permit therefore leaves
 // the fragment on its normal (forward) path.
-func isSkippedFragDenyWithMemo(
+func skippedFragDenyOutcomeWithMemo(
 	cfg *config.Config,
 	q Query,
 	pol *config.Policy,
 	dq dpuserspace.PolicyDNSQuarantine,
 	addressMemo *addressExpansionMemo,
-) bool {
+) (ruleMatchOutcome, string) {
 	if q.policyInactive(pol) {
-		return false
+		return ruleMatchNo, ""
 	}
 	quarantined := dq.NeutralizeSource || dq.NeutralizeDestination
 	if !quarantined && pol.Action != config.PolicyDeny && pol.Action != config.PolicyReject {
-		return false
+		return ruleMatchNo, ""
 	}
 	if !hasL4ConstrainedTerm(cfg, pol.Match.Applications, q.Protocol) {
-		return false
+		return ruleMatchNo, ""
 	}
 	// A protocol-only / `any` term would match flowlessly → the rule is a real
 	// deny handled directly by the tier walk, not a skip. Fail-closed ports pass
 	// nil ports and l4Present == false so port/icmp terms cannot match.
 	if matchApp(cfg, pol.Match.Applications, q.Protocol, nil, nil, nil, nil, false) {
-		return false
+		return ruleMatchNo, ""
 	}
 	// L3 overlap: the zone is fixed by the tier bucket, so only source +
 	// destination address overlap is checked (the same matchAddr the runtime uses
@@ -3600,14 +3635,29 @@ func isSkippedFragDenyWithMemo(
 	scope := addressMemo.ruleScope()
 	if !dq.NeutralizeSource && !matchPolicyAddrSideWithMemo(cfg, q.FeedOverlay, pol.Action, pol.Match.SourceAddresses, pol.Match.SourceAddressExcluded, q.SrcIP, q.SrcFamily, scope) {
 		scope.adoptCache()
-		return false
+		return ruleMatchNo, ""
 	}
 	if !dq.NeutralizeDestination && !matchPolicyAddrSideWithMemo(cfg, q.FeedOverlay, pol.Action, pol.Match.DestinationAddresses, pol.Match.DestinationAddressExcluded, q.DstIP, q.DstFamily, scope) {
 		scope.adoptCache()
-		return false
+		return ruleMatchNo, ""
+	}
+	// #19639: consult GeoIP/ASN constraints so a non-first fragment whose IP
+	// misses a GeoIP-constrained deny is not falsely overridden to
+	// FragmentAssociatedDeny (and unresolved GeoIP does not fabricate a
+	// definite fragment-deny override or permit).
+	geoOutcome, geoConsulted, geoReason := evalGeoMatchWithMemo(pol, q, addressMemo)
+	if addressMemo != nil && geoConsulted {
+		addressMemo.geoConsulted = true
+	}
+	if geoOutcome == ruleMatchNo {
+		scope.adoptCache()
+		return ruleMatchNo, ""
 	}
 	scope.commitTo(addressMemo)
-	return true
+	if geoOutcome == ruleMatchGeoUnresolved {
+		return ruleMatchGeoUnresolved, geoReason
+	}
+	return ruleMatchYes, ""
 }
 
 // portMatches reports whether port falls in the application port spec, which

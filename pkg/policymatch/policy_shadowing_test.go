@@ -625,4 +625,16 @@ func TestAnalyzePolicyShadowingConstrainedDimensions19640(t *testing.T) {
 			}
 		}
 	})
+
+	// Leniently-loaded UnknownCountries / UnknownASNs conservatively decline containment.
+	mUnkC := baseMatch()
+	mUnkC.UnknownCountries = []string{"ZZ"}
+	checkNoFindings(t, "unknown-countries-declines-containment",
+		&config.Policy{Name: "p1", Action: config.PolicyPermit, Match: mUnkC},
+		&config.Policy{Name: "p2", Action: config.PolicyPermit, Match: mUnkC})
+	mUnkA := baseMatch()
+	mUnkA.UnknownASNs = []string{"bogus"}
+	checkNoFindings(t, "unknown-asns-declines-containment",
+		&config.Policy{Name: "p1", Action: config.PolicyPermit, Match: mUnkA},
+		&config.Policy{Name: "p2", Action: config.PolicyDeny, Match: mUnkA})
 }

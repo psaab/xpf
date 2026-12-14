@@ -1065,6 +1065,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 				return geoip.LookupResult{IP: ip}
 			},
 		)
+		shell.SetGeoIPViewFn(d.GeoIPView)
 		shell.SetTailscaleStatusFn(d.tailscaleStatus)
 		// #2079: active NAT pool-utilization alarms for `show security alarms`.
 		shell.SetNATPoolAlarmsFn(d.natPoolAlarms)

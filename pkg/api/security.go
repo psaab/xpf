@@ -817,7 +817,11 @@ func (s *Server) matchLive(cfg *config.Config) policymatch.Live {
 	} else if s.policySchedActiveFn != nil {
 		schedState, _ = s.policySchedActiveFn()
 	}
-	live := policymatch.Live{FeedOverlay: overlay, PolicyInactiveForFn: dpuserspace.PolicyInactiveFnWithLatch(cfg, schedState, failClosed)}
+	live := policymatch.Live{
+		FeedOverlay:         overlay,
+		PolicyInactiveForFn: dpuserspace.PolicyInactiveFnWithLatch(cfg, schedState, failClosed),
+		GeoIP:               policymatch.NewGeoIPSnapshotFromView(s.geoIPViewFn),
+	}
 	if s.feedsFn != nil {
 		live.Feeds = policymatch.FeedInfos(s.feedsFn(), func(i feeds.FeedInfo) bool { return i.PublicationDebt })
 	}

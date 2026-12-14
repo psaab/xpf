@@ -81,6 +81,7 @@ type CLI struct {
 	forwardingMgrFn   func() *forwarding.Manager
 	geoipStatusFn     func() geoip.Status
 	geoipLookupFn     func(netip.Addr) geoip.LookupResult
+	geoipViewFn       func() geoip.LookupView
 	tailscaleStatusFn func() tailscale.Status
 	natPoolAlarmsFn   func() []natpoolalarm.ActiveAlarm
 	// natPoolExhaustionAlarmsFn returns the active NAT pool-exhaustion
@@ -402,6 +403,12 @@ func (c *CLI) SetGeoIPFns(statusFn func() geoip.Status, lookupFn func(netip.Addr
 	c.geoipLookupFn = lookupFn
 }
 
+// SetGeoIPViewFn sets the atomic GeoIP LookupView callback for local CLI
+// policy simulation (`show security match-policies` and `test policy`, #19639).
+func (c *CLI) SetGeoIPViewFn(fn func() geoip.LookupView) {
+	c.geoipViewFn = fn
+}
+
 // SetNATPoolAlarmsFn sets a callback for retrieving the active NAT
 // pool-utilization alarms surfaced by `show security alarms` (#2079).
 func (c *CLI) SetNATPoolAlarmsFn(fn func() []natpoolalarm.ActiveAlarm) {
@@ -473,8 +480,15 @@ func (c *CLI) feedOverlay() map[string][]string {
 // matchLive assembles shared Live inputs (#17198).
 func (c *CLI) matchLive(cfg *config.Config) policymatch.Live {
 	live := policymatch.Live{FeedOverlay: c.feedOverlay(), PolicyInactiveForFn: c.policyInactiveForFn(cfg)}
-	if c != nil && c.feedsFn != nil {
-		live.Feeds = policymatch.FeedInfos(c.feedsFn(), func(i feeds.FeedInfo) bool { return i.PublicationDebt })
+	if c != nil {
+		if c.feedsFn != nil {
+			live.Feeds = policymatch.FeedInfos(c.feedsFn(), func(i feeds.FeedInfo) bool { return i.PublicationDebt })
+		}
+		if c.geoipViewFn != nil {
+			live.GeoIP = policymatch.NewGeoIPSnapshotFromView(c.geoipViewFn)
+		} else {
+			live.GeoIP = policymatch.NewGeoIPSnapshotFromLive(c.geoipStatusFn, c.geoipLookupFn)
+		}
 	}
 	return live
 }

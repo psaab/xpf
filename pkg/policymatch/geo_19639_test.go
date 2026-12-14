@@ -232,4 +232,201 @@ func TestMatchGeoIPAndASNConstraints19639(t *testing.T) {
 	if !rDstUS.Matched || rDstUS.PolicyName != "permit-not-asn-65000-dst" {
 		t.Fatalf("dst=US/AS13335 verdict = %+v, want permit-not-asn-65000-dst", rDstUS)
 	}
+
+	// 10. IPv6 LPM, transition ranges (6to4 / Teredo), deterministic last-wins
+	//     tie-breaking, orphan-exclude, multi-dim short-circuiting, memoization,
+	//     non-first-fragment GeoIP deny, and junos-host GeoIP rule.
+	t.Run("v6-lpm-transition-ties-orphan-memo-frag-host", func(t *testing.T) {
+		tbl := NewGeoIPSnapshotFromTable(&geoip.TableSnapshot{
+			Generation: 55,
+			CountryV4: []geoip.CountryPrefixEntry{
+				{Prefix: "198.51.100.0/24", Country: "US"},
+				{Prefix: "198.51.100.0/24", Country: "CA"}, // equal-length last-wins -> CA
+			},
+			CountryV6: []geoip.CountryPrefixEntry{
+				{Prefix: "2001:db8::/32", Country: "DE"},
+				{Prefix: "2001:db8:1::/48", Country: "FR"}, // more specific LPM -> FR
+			},
+			ASNV4: []geoip.ASNPrefixEntry{
+				{Prefix: "198.51.100.0/24", ASN: 111},
+				{Prefix: "198.51.100.0/24", ASN: 222}, // last-wins -> 222
+			},
+			ASNV6: []geoip.ASNPrefixEntry{
+				{Prefix: "2001:db8::/32", ASN: 64512},
+			},
+		})
+		// Equal-length tie-break last-wins: 198.51.100.5 -> CA, AS222.
+		if cc, okC, asn, okA := tbl.Lookup(net.ParseIP("198.51.100.5")); !okC || cc != "CA" || !okA || asn != 222 {
+			t.Fatalf("tie-break = (%q,%v,%d,%v), want (CA,true,222,true)", cc, okC, asn, okA)
+		}
+		// IPv6 LPM: 2001:db8:1::1 -> FR, AS64512.
+		if cc, okC, asn, okA := tbl.Lookup(net.ParseIP("2001:db8:1::1")); !okC || cc != "FR" || !okA || asn != 64512 {
+			t.Fatalf("v6 LPM = (%q,%v,%d,%v), want (FR,true,64512,true)", cc, okC, asn, okA)
+		}
+		// 6to4 transition (2002:c633:6405::1 embeds 198.51.100.5) -> CA, AS222.
+		if cc, okC, asn, okA := tbl.Lookup(net.ParseIP("2002:c633:6405::1")); !okC || cc != "CA" || !okA || asn != 222 {
+			t.Fatalf("6to4 transition = (%q,%v,%d,%v), want (CA,true,222,true)", cc, okC, asn, okA)
+		}
+		// Teredo transition (2001:0000:c633:6405::1 embeds 198.51.100.5) -> CA, AS222.
+		if cc, okC, asn, okA := tbl.Lookup(net.ParseIP("2001:0000:c633:6405::1")); !okC || cc != "CA" || !okA || asn != 222 {
+			t.Fatalf("Teredo transition = (%q,%v,%d,%v), want (CA,true,222,true)", cc, okC, asn, okA)
+		}
+
+		// Orphan-exclude (empty country list with excluded=true) fails closed
+		// deterministically even without a DB (NOT GeoIPUnresolved).
+		cfgOrphan := &config.Config{}
+		cfgOrphan.Security.Zones = cfg.Security.Zones
+		cfgOrphan.Security.DefaultPolicy = config.PolicyPermit
+		cfgOrphan.Security.Policies = []*config.ZonePairPolicies{{
+			FromZone: "trust", ToZone: "untrust",
+			Policies: []*config.Policy{{
+				Name:   "orphan-ex",
+				Action: config.PolicyDeny,
+				Match: config.PolicyMatch{
+					SourceAddresses:       []string{"any"},
+					DestinationAddresses:  []string{"any"},
+					Applications:          []string{"any"},
+					SourceCountryExcluded: true,
+				},
+			}},
+		}}
+		if r := Match(cfgOrphan, q("198.51.100.1", "192.0.2.1", nil)); r.GeoIPUnresolved || !r.DefaultUsed || r.Action != config.PolicyPermit {
+			t.Fatalf("orphan exclude should fail closed and fall through to default permit: %+v", r)
+		}
+
+		// Same-rule multi-dimension short-circuit: country-only DB + rule with
+		// source-country RU AND destination-asn 13335; srcIP is DE -> definite miss!
+		cfgMulti := &config.Config{}
+		cfgMulti.Security.Zones = cfg.Security.Zones
+		cfgMulti.Security.DefaultPolicy = config.PolicyPermit
+		cfgMulti.Security.Policies = []*config.ZonePairPolicies{{
+			FromZone: "trust", ToZone: "untrust",
+			Policies: []*config.Policy{{
+				Name:   "ru-and-asn",
+				Action: config.PolicyDeny,
+				Match: config.PolicyMatch{
+					SourceAddresses:      []string{"any"},
+					DestinationAddresses: []string{"any"},
+					Applications:         []string{"any"},
+					SourceCountries:      []string{"RU"},
+					DestinationASNs:      []uint32{13335},
+				},
+			}},
+		}}
+		if r := Match(cfgMulti, q("192.0.2.10", "198.51.100.5", countryOnly)); r.GeoIPUnresolved || !r.DefaultUsed {
+			t.Fatalf("same-rule definite country miss must override missing ASN DB, got %+v", r)
+		}
+
+		// Memoization: 50 GeoIP rules must invoke Lookup at most 2 times (once src, once dst).
+		var calls int
+		countingSnap := &GeoIPSnapshot{
+			Generation: 99,
+			HasCountry: true,
+			HasASN:     true,
+			Lookup: func(ip net.IP) (string, bool, uint32, bool) {
+				calls++
+				return "US", true, 13335, true
+			},
+		}
+		manyPols := make([]*config.Policy, 0, 50)
+		for i := 0; i < 50; i++ {
+			manyPols = append(manyPols, &config.Policy{
+				Name:   "ru-only",
+				Action: config.PolicyDeny,
+				Match: config.PolicyMatch{
+					SourceAddresses:      []string{"any"},
+					DestinationAddresses: []string{"any"},
+					Applications:         []string{"any"},
+					SourceCountries:      []string{"RU"},
+					DestinationCountries: []string{"RU"},
+				},
+			})
+		}
+		cfgMany := &config.Config{}
+		cfgMany.Security.Zones = cfg.Security.Zones
+		cfgMany.Security.DefaultPolicy = config.PolicyPermit
+		cfgMany.Security.Policies = []*config.ZonePairPolicies{{FromZone: "trust", ToZone: "untrust", Policies: manyPols}}
+		_ = Match(cfgMany, q("198.51.100.1", "192.0.2.1", countingSnap))
+		if calls > 2 {
+			t.Fatalf("GeoIP Lookup called %d times across 50 rules, want <= 2 (memoized)", calls)
+		}
+
+		// Non-first-fragment against port-bearing GeoIP deny:
+		//   - src=DE (misses deny-ru-http) -> later permit MUST NOT be overridden!
+		//   - src=RU (matches deny-ru-http) -> later permit IS overridden to FragmentAssociatedDeny!
+		//   - GeoIP=nil -> returns GeoIPUnresolved (never fabricated permit or override)!
+		cfgFrag := &config.Config{}
+		cfgFrag.Security.Zones = cfg.Security.Zones
+		cfgFrag.Security.DefaultPolicy = config.PolicyDeny
+		cfgFrag.Security.Policies = []*config.ZonePairPolicies{{
+			FromZone: "trust", ToZone: "untrust",
+			Policies: []*config.Policy{
+				{
+					Name:   "deny-ru-http",
+					Action: config.PolicyDeny,
+					Match: config.PolicyMatch{
+						SourceAddresses:      []string{"any"},
+						DestinationAddresses: []string{"any"},
+						Applications:         []string{"junos-http"},
+						SourceCountries:      []string{"RU"},
+					},
+				},
+				{
+					Name:   "permit-all",
+					Action: config.PolicyPermit,
+					Match: config.PolicyMatch{
+						SourceAddresses:      []string{"any"},
+						DestinationAddresses: []string{"any"},
+						Applications:         []string{"any"},
+					},
+				},
+			},
+		}}
+		fragDE := q("192.0.2.10", "198.51.100.5", snapV1)
+		fragDE.NonFirstFragment = true
+		if r := Match(cfgFrag, fragDE); !r.Matched || r.PolicyName != "permit-all" || r.FragmentAssociatedDeny {
+			t.Fatalf("non-first-frag DE must not be overridden by RU deny: %+v", r)
+		}
+		fragRU := q("203.0.113.5", "198.51.100.5", snapV1)
+		fragRU.NonFirstFragment = true
+		if r := Match(cfgFrag, fragRU); !r.Matched || !r.FragmentAssociatedDeny || r.PolicyName != "deny-ru-http" {
+			t.Fatalf("non-first-frag RU must override to deny-ru-http: %+v", r)
+		}
+		fragNoDB := q("203.0.113.5", "198.51.100.5", nil)
+		fragNoDB.NonFirstFragment = true
+		if r := Match(cfgFrag, fragNoDB); r.Matched || !r.GeoIPUnresolved {
+			t.Fatalf("non-first-frag with nil GeoIP must return GeoIPUnresolved: %+v", r)
+		}
+
+		// to-zone junos-host GeoIP rule: RU -> deny, DE -> HostInboundUnmatched, nil -> GeoIPUnresolved.
+		cfgHost := &config.Config{}
+		cfgHost.Security.Zones = cfg.Security.Zones
+		cfgHost.Security.Policies = []*config.ZonePairPolicies{{
+			FromZone: "trust", ToZone: JunosHostZone,
+			Policies: []*config.Policy{{
+				Name:   "host-deny-ru",
+				Action: config.PolicyDeny,
+				Match: config.PolicyMatch{
+					SourceAddresses:      []string{"any"},
+					DestinationAddresses: []string{"any"},
+					Applications:         []string{"any"},
+					SourceCountries:      []string{"RU"},
+				},
+			}},
+		}}
+		qHostRU := Query{FromZone: "trust", ToZone: JunosHostZone, SrcIP: net.ParseIP("203.0.113.5"), DstIP: net.ParseIP("10.0.0.1"), Protocol: "tcp", GeoIP: snapV1}
+		if r := Match(cfgHost, qHostRU); !r.Matched || r.PolicyName != "host-deny-ru" || r.GeoIPGeneration != 7 {
+			t.Fatalf("junos-host RU = %+v, want host-deny-ru gen=7", r)
+		}
+		qHostDE := qHostRU
+		qHostDE.SrcIP = net.ParseIP("192.0.2.10")
+		if r := Match(cfgHost, qHostDE); r.Matched || !r.HostInboundUnmatched || r.GeoIPGeneration != 7 {
+			t.Fatalf("junos-host DE = %+v, want HostInboundUnmatched gen=7", r)
+		}
+		qHostNil := qHostRU
+		qHostNil.GeoIP = nil
+		if r := Match(cfgHost, qHostNil); r.Matched || r.HostInboundUnmatched || !r.GeoIPUnresolved {
+			t.Fatalf("junos-host nil GeoIP = %+v, want GeoIPUnresolved", r)
+		}
+	})
 }

@@ -614,6 +614,9 @@ type Config struct {
 	// GeoIPStatusFn surfaces GeoIP database status for xpf_geoip_* Prometheus
 	// telemetry (#19584). Optional; if nil, the family is omitted.
 	GeoIPStatusFn func() geoip.Status
+	// GeoIPViewFn captures an atomic, generation-identified GeoIP LookupView
+	// for REST /api/v1/security/match-policies simulation (#19639).
+	GeoIPViewFn func() geoip.LookupView
 	// DDNSStatsFn surfaces the DHCP dynamic-DNS counter snapshot for the
 	// xpf_dhcp_ddns_* metric family (#1387 inc-2). The daemon owns the
 	// always-on DDNS manager; the API reads it through this function so the
@@ -919,6 +922,7 @@ type Server struct {
 	snmpServeBudgetStatsFn               func() (shed, evictions, trackedSources uint64)
 	fabricConnStatsFn                    func() (uint64, int64)
 	geoIPStatusFn                        func() geoip.Status
+	geoIPViewFn                          func() geoip.LookupView
 	ddnsStatsFn                          func() *dhcpserver.DDNSStats
 	surfaceAStatsFn                      func() *ddns.SurfaceAStats
 	pcpStatsFn                           func() *pcp.Stats
@@ -1075,6 +1079,7 @@ func NewServer(cfg Config) *Server {
 		snmpServeBudgetStatsFn:               cfg.SNMPServeBudgetStatsFn,
 		fabricConnStatsFn:                    cfg.FabricConnStatsFn,
 		geoIPStatusFn:                        cfg.GeoIPStatusFn,
+		geoIPViewFn:                          cfg.GeoIPViewFn,
 		ddnsStatsFn:                          cfg.DDNSStatsFn,
 		surfaceAStatsFn:                      cfg.SurfaceAStatsFn,
 		pcpStatsFn:                           cfg.PCPStatsFn,

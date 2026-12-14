@@ -170,6 +170,8 @@ type Config struct {
 	// `show services geoip status` and `show services geoip lookup <ip>`.
 	GeoIPStatusFn func() geoip.Status
 	GeoIPLookupFn func(netip.Addr) geoip.LookupResult
+	// #19639: atomic generation-identified GeoIP LookupView for MatchPolicies.
+	GeoIPViewFn func() geoip.LookupView
 	// #2464: per-collector NetFlow v9 / IPFIX write-health for
 	// `show services flow-monitoring statistics`. nil when no flow export
 	// is wired — the show renders "no flow export configured".
@@ -305,6 +307,7 @@ type Server struct {
 	surfaceADDNSForceFn         func(force bool) (bool, string)
 	geoIPStatusFn               func() geoip.Status
 	geoIPLookupFn               func(netip.Addr) geoip.LookupResult
+	geoIPViewFn                 func() geoip.LookupView
 	flowCollectorHealthFn       func() []flowexport.ExporterCollectorHealth
 	flowExportTestFn            func() ([]flowexport.TestExportResult, error)
 	ratesFn                     func(window time.Duration, iface string) RatesSnapshot
@@ -490,6 +493,7 @@ func NewServer(addr string, cfg Config) *Server {
 		surfaceADDNSForceFn:         cfg.SurfaceADDNSForceFn,
 		geoIPStatusFn:               cfg.GeoIPStatusFn,
 		geoIPLookupFn:               cfg.GeoIPLookupFn,
+		geoIPViewFn:                 cfg.GeoIPViewFn,
 		flowCollectorHealthFn:       cfg.FlowCollectorHealthFn,
 		flowExportTestFn:            cfg.FlowExportTestFn,
 		ratesFn:                     cfg.RatesFn,

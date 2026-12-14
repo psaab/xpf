@@ -618,9 +618,7 @@ func (c *CLI) showMatchPolicies(cfg *config.Config, args []string) error {
 	if err := req17198.Validate(cfg); err != nil {
 		return err
 	}
-	live := c.matchLive(cfg)
-	live.GeoIP = policymatch.NewGeoIPSnapshotFromLive(c.geoipStatusFn, c.geoipLookupFn)
-	res, err := policymatch.Evaluate(cfg, req17198, live)
+	res, err := policymatch.Evaluate(cfg, req17198, c.matchLive(cfg))
 	if err != nil {
 		return err
 	}

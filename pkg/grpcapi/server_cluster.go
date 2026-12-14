@@ -249,10 +249,16 @@ func (s *Server) matchLive(cfg *config.Config) policymatch.Live {
 	if s.feedOverlayFn != nil {
 		overlay = s.feedOverlayFn()
 	}
+	var geoSnap *policymatch.GeoIPSnapshot
+	if s.geoIPViewFn != nil {
+		geoSnap = policymatch.NewGeoIPSnapshotFromView(s.geoIPViewFn)
+	} else {
+		geoSnap = policymatch.NewGeoIPSnapshotFromLive(s.geoIPStatusFn, s.geoIPLookupFn)
+	}
 	live := policymatch.Live{
 		FeedOverlay:         overlay,
 		PolicyInactiveForFn: s.policyInactiveForFn(cfg),
-		GeoIP:               policymatch.NewGeoIPSnapshotFromLive(s.geoIPStatusFn, s.geoIPLookupFn),
+		GeoIP:               geoSnap,
 	}
 	if s.feedsFn != nil {
 		live.Feeds = policymatch.FeedInfos(s.feedsFn(), func(i feeds.FeedInfo) bool { return i.PublicationDebt })
