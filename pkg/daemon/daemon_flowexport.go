@@ -657,11 +657,13 @@ func (ff *flowFamily) reconcile(cfg *config.Config) bool {
 	}
 	retainedGroups, retainedExps := ff.retainedLocked(failedInstances, desiredKeys, oldByKey)
 	if len(newGroups) == 0 && len(retainedGroups) == 0 {
-		if !wasRunning {
-			d.flowStateMu.Lock()
-			ff.bundle.Store(&flowBundle{})
-			d.flowStateMu.Unlock()
+		d.flowStateMu.Lock()
+		ff.bundle.Store(&flowBundle{})
+		d.flowStateMu.Unlock()
+		if len(oldByKey) > 0 {
+			ff.retireGroups(oldByKey, nil)
 		}
+		ff.exporters = nil
 		ff.hasSet = false
 		ff.err = failedErr
 		ff.failedGroups = failed
