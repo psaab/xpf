@@ -1022,3 +1022,63 @@ fn dpi_duplicate_normalized_custom_name_quarantined_19631() {
     assert_ne!(v_lower.app_id, 60102);
     assert!(!v_lower.custom_match);
 }
+
+#[test]
+fn dpi_transport_only_tcp_and_udp_custom_rules_classify_19632() {
+    let cat = DpiCatalog::from_snapshot(&DpiConfigSnapshot {
+        enabled: true,
+        custom_signatures: vec![
+            DpiCustomSignatureSnapshot {
+                app_id: 60110,
+                name: "tcp-only".to_string(),
+                ip_proto: PROTO_TCP,
+                ..Default::default()
+            },
+            DpiCustomSignatureSnapshot {
+                app_id: 60111,
+                name: "udp-only".to_string(),
+                ip_proto: PROTO_UDP,
+                ..Default::default()
+            },
+            DpiCustomSignatureSnapshot {
+                app_id: 60120,
+                name: "tcp-port-8080".to_string(),
+                ip_proto: PROTO_TCP,
+                dst_port_low: 8080,
+                dst_port_high: 8080,
+                ..Default::default()
+            },
+            DpiCustomSignatureSnapshot {
+                app_id: 60112,
+                name: "empty-rule".to_string(),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+
+    let opaque = b"\xde\xad\xbe\xef\x01\x02\x03\x04";
+    // TCP-only matches generic TCP payload on non-8080 port.
+    let d_tcp = inspect_l4_payload(PROTO_TCP, 40000, 9000, opaque);
+    let v_tcp = cat.resolve_verdict(&d_tcp, PROTO_TCP, 9000, opaque);
+    assert_eq!(v_tcp.app_id, 60110);
+    assert!(v_tcp.custom_match);
+
+    // UDP-only matches UDP payload, never TCP.
+    let d_udp = inspect_l4_payload(PROTO_UDP, 40000, 9000, opaque);
+    let v_udp = cat.resolve_verdict(&d_udp, PROTO_UDP, 9000, opaque);
+    assert_eq!(v_udp.app_id, 60111);
+    assert!(v_udp.custom_match);
+
+    // Nonmatching transport (ICMP=1) matches neither TCP-only, UDP-only, nor empty-rule.
+    let d_icmp = inspect_l4_payload(1, 0, 0, opaque);
+    let v_icmp = cat.resolve_verdict(&d_icmp, 1, 0, opaque);
+    assert_eq!(v_icmp.app_id, 0);
+    assert!(!v_icmp.custom_match);
+
+    // More-specific TCP+port rule takes precedence over TCP-only even with higher app_id.
+    let d_tcp_8080 = inspect_l4_payload(PROTO_TCP, 40000, 8080, opaque);
+    let v_tcp_8080 = cat.resolve_verdict(&d_tcp_8080, PROTO_TCP, 8080, opaque);
+    assert_eq!(v_tcp_8080.app_id, 60120);
+    assert!(v_tcp_8080.custom_match);
+}

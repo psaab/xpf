@@ -123,7 +123,7 @@ pub(crate) struct DpiCustomRule {
 }
 
 impl DpiCustomRule {
-    fn sort_key(&self) -> (u8, usize, usize, u16) {
+    fn sort_key(&self) -> (u8, usize, usize, u8, u8, u8, u16) {
         let best_host = self
             .host_patterns
             .iter()
@@ -131,7 +131,18 @@ impl DpiCustomRule {
             .max()
             .unwrap_or((0, 0));
         let prefix_len = self.payload_prefix.len();
-        (best_host.0, best_host.1, prefix_len, self.app_id)
+        let has_base_proto = u8::from(self.base_proto.is_some());
+        let has_dst_port = u8::from(self.dst_port_low != 0 || self.dst_port_high != 0);
+        let has_ip_proto = u8::from(self.ip_proto != 0);
+        (
+            best_host.0,
+            best_host.1,
+            prefix_len,
+            has_base_proto,
+            has_dst_port,
+            has_ip_proto,
+            self.app_id,
+        )
     }
 
     #[inline]
@@ -177,11 +188,12 @@ impl DpiCustomRule {
                 return false;
             }
         }
-        // A custom rule must carry at least one L7 or port/prefix constraint.
+        // A custom rule must carry at least one L7, transport, port, or prefix constraint (#19632).
         !self.host_patterns.is_empty()
             || !self.payload_prefix.is_empty()
             || self.base_proto.is_some()
             || self.dst_port_low != 0
+            || self.ip_proto != 0
     }
 }
 
@@ -330,14 +342,17 @@ impl DpiCatalog {
             });
         }
 
-        // Sort custom rules: highest specificity first (exact > longest suffix > prefix).
+        // Sort custom rules: highest specificity first (exact > longest suffix > prefix > L7 proto > port > transport).
         cat.custom_rules.sort_by(|a, b| {
             let ka = a.sort_key();
             let kb = b.sort_key();
             kb.0.cmp(&ka.0)
                 .then_with(|| kb.1.cmp(&ka.1))
                 .then_with(|| kb.2.cmp(&ka.2))
-                .then_with(|| ka.3.cmp(&kb.3))
+                .then_with(|| kb.3.cmp(&ka.3))
+                .then_with(|| kb.4.cmp(&ka.4))
+                .then_with(|| kb.5.cmp(&ka.5))
+                .then_with(|| ka.6.cmp(&kb.6))
         });
 
         cat
@@ -361,7 +376,10 @@ impl DpiCatalog {
             kb.0.cmp(&ka.0)
                 .then_with(|| kb.1.cmp(&ka.1))
                 .then_with(|| kb.2.cmp(&ka.2))
-                .then_with(|| ka.3.cmp(&kb.3))
+                .then_with(|| kb.3.cmp(&ka.3))
+                .then_with(|| kb.4.cmp(&ka.4))
+                .then_with(|| kb.5.cmp(&ka.5))
+                .then_with(|| ka.6.cmp(&kb.6))
         });
     }
 
