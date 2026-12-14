@@ -723,10 +723,16 @@ type Manager struct {
 	// sampled under m.mu only when something may have sent the helper newer
 	// section content in between.
 	partialUpdateEpoch atomic.Uint64
-	// #19584: retained latest compiled GeoIP prefix table so full Compile()
-	// snapshots and helper restarts replay it without persisting a large JSON
-	// blob inside lastSnapshot / state.json.
-	lastGeoIP *GeoIPTableSnapshot
+	// #19584/#19715: retained latest compiled GeoIP prefix table plus
+	// helper-acknowledged generation and bounded retry backoff so a transient
+	// update_geoip RPC error converges in steady state without storms (#3970).
+	lastGeoIP          *GeoIPTableSnapshot
+	geoIPDesiredGen    uint64
+	geoIPAckedGen      uint64
+	geoIPSyncPending   bool
+	geoIPRetryAttempts int
+	geoIPNextRetryAt   time.Time
+	geoIPNowFn         func() time.Time
 	// #1866 D3: canonical summary of the WG endpoint set in the last
 	// successfully published snapshot, for publish-boundary transition
 	// logging (logWgEndpointSetTransitionLocked).

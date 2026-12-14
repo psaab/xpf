@@ -2,8 +2,14 @@ package userspace
 
 import (
 	"log/slog"
+	"time"
 
 	"github.com/psaab/xpf/pkg/geoip"
+)
+
+const (
+	geoIPRetryBaseBackoff = 2 * time.Second
+	geoIPRetryMaxBackoff  = 30 * time.Second
 )
 
 // GeoIPSnapshotFromTable converts a pkg/geoip TableSnapshot into the
@@ -42,11 +48,64 @@ func GeoIPSnapshotFromTable(src *geoip.TableSnapshot) *GeoIPTableSnapshot {
 	return out
 }
 
+func (m *Manager) geoIPNow() time.Time {
+	if m.geoIPNowFn != nil {
+		return m.geoIPNowFn()
+	}
+	return time.Now()
+}
+
+func geoIPRetryDelay(attempts int) time.Duration {
+	if attempts <= 1 {
+		return geoIPRetryBaseBackoff
+	}
+	d := geoIPRetryBaseBackoff
+	for i := 1; i < attempts && d < geoIPRetryMaxBackoff; i++ {
+		d *= 2
+		if d > geoIPRetryMaxBackoff {
+			return geoIPRetryMaxBackoff
+		}
+	}
+	return d
+}
+
+// GeoIPSyncGenerations reports the latest loaded GeoIP generation, the latest
+// generation acknowledged by the live helper, and whether a replay is pending
+// (#19715).
+func (m *Manager) GeoIPSyncGenerations() (desired, acked uint64, pending bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.geoIPDesiredGen, m.geoIPAckedGen, m.geoIPSyncPending
+}
+
+func (m *Manager) markGeoIPAckedLocked(gen uint64) {
+	m.geoIPAckedGen = gen
+	if m.lastGeoIP == nil || m.geoIPDesiredGen == gen {
+		m.geoIPSyncPending = false
+		m.geoIPRetryAttempts = 0
+		m.geoIPNextRetryAt = time.Time{}
+	}
+}
+
+func (m *Manager) noteSnapshotGeoIPAckedLocked(sent *GeoIPTableSnapshot) {
+	if sent == nil {
+		return
+	}
+	m.markGeoIPAckedLocked(sent.Generation)
+}
+
+func (m *Manager) resetGeoIPHelperAckLocked() {
+	m.geoIPAckedGen = 0
+	m.geoIPRetryAttempts = 0
+	m.geoIPNextRetryAt = time.Time{}
+	m.geoIPSyncPending = m.lastGeoIP != nil
+}
+
 // UpdateGeoIP atomically pushes a newly compiled GeoIP table to the running
 // Rust helper via the `update_geoip` control verb (zero locks, zero packet
 // drops, zero session resets). Retains the table on m.lastGeoIP so subsequent
-// full Compile() snapshots or helper restarts replay it without bloating
-// m.lastSnapshot / state.json.
+// full Compile() snapshots, helper restarts, and bounded steady-state retries
+// replay it until the helper acknowledges the generation (#19584, #19715).
 func (m *Manager) UpdateGeoIP(src *geoip.TableSnapshot) error {
 	wire := GeoIPSnapshotFromTable(src)
 	if wire == nil {
@@ -55,6 +114,10 @@ func (m *Manager) UpdateGeoIP(src *geoip.TableSnapshot) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.lastGeoIP = wire
+	m.geoIPDesiredGen = wire.Generation
+	m.geoIPSyncPending = true
+	m.geoIPRetryAttempts = 0
+	m.geoIPNextRetryAt = time.Time{}
 	if m.lastSnapshot != nil {
 		// #9520: out-of-band partial update invalidates prior snapshot digest.
 		m.lastSnapshot.ContentDigest = ""
@@ -68,8 +131,39 @@ func (m *Manager) UpdateGeoIP(src *geoip.TableSnapshot) error {
 		GeoIP: wire,
 	}
 	if err := m.requestLocked(req, &status); err != nil {
+		m.geoIPRetryAttempts = 1
+		m.geoIPNextRetryAt = m.geoIPNow().Add(geoIPRetryDelay(m.geoIPRetryAttempts))
 		slog.Debug("userspace: failed to push geoip table update", "err", err)
 		return err
 	}
+	m.markGeoIPAckedLocked(wire.Generation)
 	return nil
+}
+
+// replayPendingGeoIPLocked retries an unacknowledged GeoIP table push in steady
+// state using bounded exponential backoff so a transient helper error converges
+// automatically without causing a control-socket storm (#19715, #3970).
+// Caller holds m.mu.
+func (m *Manager) replayPendingGeoIPLocked() {
+	if !m.geoIPSyncPending || m.lastGeoIP == nil || m.proc == nil || m.proc.Process == nil {
+		return
+	}
+	now := m.geoIPNow()
+	if !m.geoIPNextRetryAt.IsZero() && now.Before(m.geoIPNextRetryAt) {
+		return
+	}
+	wire := m.lastGeoIP
+	var status ProcessStatus
+	req := ControlRequest{
+		Type:  "update_geoip",
+		GeoIP: wire,
+	}
+	if err := m.requestLocked(req, &status); err != nil {
+		m.geoIPRetryAttempts++
+		m.geoIPNextRetryAt = now.Add(geoIPRetryDelay(m.geoIPRetryAttempts))
+		slog.Debug("userspace: retry geoip table update failed",
+			"generation", wire.Generation, "attempt", m.geoIPRetryAttempts, "err", err)
+		return
+	}
+	m.markGeoIPAckedLocked(wire.Generation)
 }

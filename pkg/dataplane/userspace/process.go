@@ -1314,6 +1314,7 @@ func (m *Manager) resetAfterHelperGoneLocked() {
 	m.sessionRepairOverflowReplayOverflow = false
 
 	m.publishedSnapshot = 0
+	m.resetGeoIPHelperAckLocked()
 	m.publishXSKLivenessProvenLocked()
 	// #19167 fold 2: the dedup hash describes what the GONE helper acknowledged.
 	// Kept, a rebuilt snapshot equal to it would be skipped as "unchanged" for

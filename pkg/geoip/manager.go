@@ -118,7 +118,9 @@ type Manager struct {
 	asnETag          string
 	asnETagScope     etagScope
 
-	onUpdate func(*TableSnapshot)
+	onUpdate    func(*TableSnapshot)
+	onUpdateErr func(*TableSnapshot) error
+	ackedGen    uint64
 
 	// newTicker is an injectable timer seam for deterministic scheduler tests
 	// (#19708); nil uses time.NewTicker.
@@ -174,7 +176,56 @@ func NewManager(onUpdate func(*TableSnapshot)) *Manager {
 func (m *Manager) SetOnUpdate(fn func(*TableSnapshot)) {
 	m.mu.Lock()
 	m.onUpdate = fn
+	m.onUpdateErr = nil
 	m.mu.Unlock()
+}
+
+// SetOnUpdateChecked installs an error-returning reload callback so the manager
+// tracks helper-acknowledged versus loaded generations and retries an
+// unacknowledged snapshot on subsequent unchanged refresh cycles (#19715).
+func (m *Manager) SetOnUpdateChecked(fn func(*TableSnapshot) error) {
+	m.mu.Lock()
+	m.onUpdateErr = fn
+	m.mu.Unlock()
+}
+
+// AcknowledgedGeneration returns the latest TableSnapshot generation
+// acknowledged by the onUpdateChecked callback (or equal to loaded Generation
+// when only an unchecked callback is installed) (#19715).
+func (m *Manager) AcknowledgedGeneration() uint64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.ackedGen
+}
+
+func (m *Manager) dispatchSnapshot(snap *TableSnapshot) error {
+	if snap == nil {
+		return nil
+	}
+	m.mu.RLock()
+	cbErr := m.onUpdateErr
+	cb := m.onUpdate
+	m.mu.RUnlock()
+	if cbErr != nil {
+		if err := cbErr(snap); err != nil {
+			return err
+		}
+		m.mu.Lock()
+		if snap.Generation > m.ackedGen {
+			m.ackedGen = snap.Generation
+		}
+		m.mu.Unlock()
+		return nil
+	}
+	if cb != nil {
+		cb(snap)
+	}
+	m.mu.Lock()
+	if snap.Generation > m.ackedGen {
+		m.ackedGen = snap.Generation
+	}
+	m.mu.Unlock()
+	return nil
 }
 
 // ApplyConfig reconciles the Manager against cfg: loads configured local DB
@@ -247,16 +298,14 @@ func (m *Manager) ApplyConfig(cfg ManagerConfig) error {
 		m.status.NetsASNV4 = 0
 		m.status.NetsASNV6 = 0
 		var empty *TableSnapshot
-		var cb func(*TableSnapshot)
 		if hadData {
 			m.status.Generation++
 			empty = &TableSnapshot{Generation: m.status.Generation}
 			m.snapshot = empty
-			cb = m.onUpdate
 		}
 		m.mu.Unlock()
-		if cb != nil && empty != nil {
-			cb(empty)
+		if empty != nil {
+			_ = m.dispatchSnapshot(empty)
 		}
 	}
 
@@ -463,12 +512,9 @@ func (m *Manager) ReloadFromDisk() error {
 	} else {
 		m.status.ASNDB = nil
 	}
-	cb := m.onUpdate
 	m.mu.Unlock()
 
-	if cb != nil {
-		cb(snap)
-	}
+	_ = m.dispatchSnapshot(snap)
 	return nil
 }
 
@@ -590,6 +636,18 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 		m.recordError(firstErr)
 		return firstErr
 	} else {
+		// #19715: even when disk/HTTP bytes are unchanged, retry pushing the
+		// latest snapshot if the dataplane has not yet acknowledged it.
+		m.mu.RLock()
+		pendingSnap := m.snapshot
+		needsAck := pendingSnap != nil && m.ackedGen < pendingSnap.Generation
+		m.mu.RUnlock()
+		if needsAck {
+			if err := m.dispatchSnapshot(pendingSnap); err != nil {
+				m.recordError(err)
+				return err
+			}
+		}
 		m.mu.Lock()
 		m.status.LastRefresh = time.Now().UTC()
 		m.status.LastRefreshStatus = "up-to-date"

@@ -20,21 +20,26 @@ func (d *Daemon) initGeoIP() {
 	if d.geoip != nil {
 		return
 	}
-	d.geoip = geoip.NewManager(func(snap *geoip.TableSnapshot) {
-		d.pushGeoIPSnapshot(snap)
-	})
+	d.geoip = geoip.NewManager(nil)
+	d.geoip.SetOnUpdateChecked(d.pushGeoIPSnapshotErr)
 }
 
 func (d *Daemon) pushGeoIPSnapshot(snap *geoip.TableSnapshot) {
+	_ = d.pushGeoIPSnapshotErr(snap)
+}
+
+func (d *Daemon) pushGeoIPSnapshotErr(snap *geoip.TableSnapshot) error {
 	dp := d.dataplane()
 	if dp == nil {
-		return
+		return nil
 	}
 	if up, ok := dp.(geoIPUpdater); ok {
 		if err := up.UpdateGeoIP(snap); err != nil {
 			slog.Warn("geoip: failed to push table update to userspace dataplane", "err", err)
+			return err
 		}
 	}
+	return nil
 }
 
 // reconcileGeoIP applies the committed `services geoip` stanza to the live

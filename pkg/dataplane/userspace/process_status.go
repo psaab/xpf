@@ -85,6 +85,9 @@ func (m *Manager) syncSnapshotLocked() error {
 		if m.evpnSyncPending {
 			m.replayCachedEVPNLocked()
 		}
+		if m.geoIPSyncPending {
+			m.replayPendingGeoIPLocked()
+		}
 		return nil
 	}
 	// #8597 K82: the catch-up below presupposes the helper is holding a snapshot
@@ -379,6 +382,7 @@ func (m *Manager) syncSnapshotLocked() error {
 	m.rebuildMonitoredIfindexes()
 	freshHelperPublish := m.publishedSnapshot == 0
 	m.publishedSnapshot = m.lastSnapshot.Generation
+	m.noteSnapshotGeoIPAckedLocked(publishSnap.GeoIP)
 	m.publishXSKLivenessProvenLocked()
 	m.publishedPlanKey = snapshotBindingPlanKey(&publishSnap)
 	// #2079: deferred full apply_snapshot succeeded — record applied.
