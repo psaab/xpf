@@ -10,6 +10,7 @@ type PCPFilterWire struct {
 // PCPPinControlRequest mirrors userspace-dp's PcpPinControlRequest (#19582).
 type PCPPinControlRequest struct {
 	PoolName      string           `json:"pool_name"`
+	RuleName      string           `json:"rule_name,omitempty"`
 	Protocol      uint8            `json:"protocol"`
 	InternalIP    string           `json:"internal_ip"`
 	InternalPort  uint16           `json:"internal_port"`
@@ -50,6 +51,7 @@ type PCPUnpinControlRequest struct {
 // PCPSyncWire mirrors userspace-dp's PcpSyncWire (#19582).
 type PCPSyncWire struct {
 	PoolName       string           `json:"pool_name"`
+	RuleName       string           `json:"rule_name,omitempty"`
 	Protocol       uint8            `json:"protocol"`
 	InternalIP     string           `json:"internal_ip"`
 	InternalPort   uint16           `json:"internal_port"`

@@ -117,7 +117,10 @@ pub(super) fn pin(
         opcode: req.opcode,
         filters,
     };
-    match guard.afxdp.pcp_pin(&req.pool_name, &pin_req) {
+    match guard
+        .afxdp
+        .pcp_pin(&req.pool_name, &req.rule_name, &pin_req)
+    {
         Ok((pool_name, grant)) => {
             response.pcp_pin_result = Some(PcpPinControlResponse {
                 status: "ok".to_string(),
@@ -186,6 +189,7 @@ pub(super) fn sync_export(guard: &mut ServerState, response: &mut ControlRespons
             };
             PcpSyncWire {
                 pool_name,
+                rule_name: rec.rule_name,
                 protocol: rec.protocol,
                 internal_ip: rec.internal_ip.to_string(),
                 internal_port: rec.internal_port,
@@ -234,6 +238,7 @@ pub(super) fn sync_import(
         records.push((
             w.pool_name.clone(),
             PcpSyncRecord {
+                rule_name: w.rule_name.clone(),
                 protocol: w.protocol,
                 internal_ip,
                 internal_port: w.internal_port,

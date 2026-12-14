@@ -71,6 +71,7 @@ type PinReq struct {
 	InPort        uint16
 	VRF           uint32
 	InIf          uint16
+	Rule          string // originating source-NAT rule selector (#19734)
 	Pool          string
 	ExtAddr       netip.Addr // rule-fixed external address, if any
 	SuggestedIP   netip.Addr // client-suggested external IP, if valid
@@ -90,6 +91,7 @@ type PinRenewReq struct {
 	InAddr      netip.Addr
 	InPort      uint16
 	VRF         uint32
+	Rule        string // originating source-NAT rule selector (#19734)
 	Pool        string
 	LifetimeSec uint32
 	Nonce       Nonce
@@ -246,6 +248,7 @@ type leaseKey struct {
 type lease struct {
 	key         leaseKey
 	opcode      uint8
+	rule        string
 	pool        string
 	nonce       Nonce
 	client      netip.Addr
@@ -1138,6 +1141,7 @@ func (s *Server) handleMapping(now time.Time, req *Request, client netip.Addr, c
 			}
 		}
 		grant := existing.grant
+		rule := existing.rule
 		pool := existing.pool
 		s.mu.Unlock()
 
@@ -1147,6 +1151,7 @@ func (s *Server) handleMapping(now time.Time, req *Request, client netip.Addr, c
 			InAddr:      target,
 			InPort:      req.InternalPort,
 			VRF:         sub.VRF,
+			Rule:        rule,
 			Pool:        pool,
 			LifetimeSec: lifetime,
 			Nonce:       req.Nonce,
@@ -1218,6 +1223,7 @@ func (s *Server) handleMapping(now time.Time, req *Request, client netip.Addr, c
 		InPort:        req.InternalPort,
 		VRF:           sub.VRF,
 		InIf:          inIf,
+		Rule:          sub.Rule,
 		Pool:          sub.Pool,
 		ExtAddr:       sub.ExtAddr,
 		SuggestedIP:   suggestedIP,
@@ -1258,6 +1264,7 @@ func (s *Server) handleMapping(now time.Time, req *Request, client netip.Addr, c
 	l := &lease{
 		key:         key,
 		opcode:      req.Opcode,
+		rule:        sub.Rule,
 		pool:        grant.Pool,
 		nonce:       req.Nonce,
 		client:      client,

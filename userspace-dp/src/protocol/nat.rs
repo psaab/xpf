@@ -36,6 +36,10 @@ pub(crate) struct NatAppTermWire {
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub(crate) struct SourceNATRuleSnapshot {
+    /// #19734: enclosing source-NAT rule-set name so PCP pins on shared pools
+    /// bind to the exact originating `<rule_set>/<name>` rule selector.
+    #[serde(rename = "rule_set", default)]
+    pub rule_set: String,
     pub name: String,
     /// #2218: compiler-assigned per-rule translation hit-counter id (non-zero;
     /// 0 = no per-rule counter). Mirrors the policy rule_id -> PolicyRuleCounter

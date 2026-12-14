@@ -4204,6 +4204,7 @@ fn wire_invariant_default_specimens() {
             standby_neighbor_rg_ids: vec![1],
             pcp_pin: Some(PcpPinControlRequest {
                 pool_name: "pool1".into(),
+                rule_name: "rs1/r1".into(),
                 protocol: 17,
                 internal_ip: "100.64.0.10".into(),
                 internal_port: 5060,
@@ -4234,6 +4235,7 @@ fn wire_invariant_default_specimens() {
             }),
             pcp_sync_import: vec![PcpSyncWire {
                 pool_name: "pool1".into(),
+                rule_name: "rs1/r1".into(),
                 protocol: 17,
                 internal_ip: "100.64.0.10".into(),
                 internal_port: 5060,
@@ -4392,6 +4394,7 @@ fn wire_invariant_default_specimens() {
     s.insert(
         "source_nat_rule_snapshot_populated".into(),
         dump(&SourceNATRuleSnapshot {
+            rule_set: "rs-pba".into(),
             pool_name: "cgnat-pba".into(),
             pool_addresses: vec!["203.0.113.0/28".into()],
             pool_exclude_addresses: vec!["203.0.113.0/32".into()],
@@ -4488,6 +4491,7 @@ fn wire_invariant_default_specimens() {
         "pcp_pin_control_request".into(),
         dump(&PcpPinControlRequest {
             pool_name: "pool1".into(),
+            rule_name: "rs1/r1".into(),
             protocol: 17,
             internal_ip: "100.64.0.10".into(),
             internal_port: 5060,
@@ -4535,6 +4539,7 @@ fn wire_invariant_default_specimens() {
         "pcp_sync_wire".into(),
         dump(&PcpSyncWire {
             pool_name: "pool1".into(),
+            rule_name: "rs1/r1".into(),
             protocol: 17,
             internal_ip: "100.64.0.10".into(),
             internal_port: 5060,
@@ -4632,6 +4637,7 @@ fn wire_invariant_default_specimens() {
             pcp_unpinned: true,
             pcp_sync_leases: vec![PcpSyncWire {
                 pool_name: "pool1".into(),
+                rule_name: "rs1/r1".into(),
                 protocol: 17,
                 internal_ip: "100.64.0.10".into(),
                 internal_port: 5060,

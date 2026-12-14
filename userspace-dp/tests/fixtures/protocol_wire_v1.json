@@ -1562,6 +1562,7 @@
       "remote_ip": "198.51.100.20",
       "remote_port": 443,
       "routing_scope": 0,
+      "rule_name": "rs1/r1",
       "suggested_ip": "203.0.113.10",
       "suggested_port": 45000
     },
@@ -1597,6 +1598,7 @@
         "remote_ip": "198.51.100.20",
         "remote_port": 443,
         "routing_scope": 0,
+        "rule_name": "rs1/r1",
         "translated_ip": "203.0.113.10",
         "translated_port": 45000
       }
@@ -2100,6 +2102,7 @@
         "remote_ip": "198.51.100.20",
         "remote_port": 443,
         "routing_scope": 0,
+        "rule_name": "rs1/r1",
         "translated_ip": "203.0.113.10",
         "translated_port": 45000
       }
@@ -4598,6 +4601,7 @@
     "remote_ip": "198.51.100.20",
     "remote_port": 443,
     "routing_scope": 0,
+    "rule_name": "rs1/r1",
     "suggested_ip": "203.0.113.10",
     "suggested_port": 45000
   },
@@ -4640,6 +4644,7 @@
     "remote_ip": "198.51.100.20",
     "remote_port": 443,
     "routing_scope": 0,
+    "rule_name": "rs1/r1",
     "translated_ip": "203.0.113.10",
     "translated_port": 45000
   },
@@ -7309,6 +7314,7 @@
     "port_high": 0,
     "port_low": 0,
     "port_overloading_factor": 0,
+    "rule_set": "",
     "source_addresses": [],
     "to_interface": "",
     "to_routing_instance": "",
@@ -7354,6 +7360,7 @@
     "port_high": 0,
     "port_low": 0,
     "port_overloading_factor": 4,
+    "rule_set": "rs-pba",
     "source_addresses": [],
     "to_interface": "",
     "to_routing_instance": "",

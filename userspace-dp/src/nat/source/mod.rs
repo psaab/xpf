@@ -182,6 +182,7 @@ pub(crate) struct SourceNatAppTerm {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SourceNatRule {
+    pub(crate) rule_set: String,
     pub(crate) name: String,
     pub(crate) from_zone: String,
     pub(crate) to_zone: String,
@@ -453,6 +454,32 @@ impl SourceNatRule {
                 .get(&v6)
                 .map(|index| self.pool_addresses_v4.len() + index),
         }
+    }
+
+    /// #19734: stable selector (`"<rule_set>/<name>"`, or `"<name>"` when
+    /// `rule_set` is empty) matching `pcp.Subscriber.Rule`.
+    pub(crate) fn pcp_rule_selector(&self) -> String {
+        if self.rule_set.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}/{}", self.rule_set, self.name)
+        }
+    }
+
+    /// #19734: zero-allocation fast-path match against a PCP originating rule
+    /// selector (`"<rule_set>/<name>"`, or `"<name>"` when `rule_set` is empty).
+    #[inline]
+    pub(crate) fn matches_pcp_rule_selector(&self, selector: &str) -> bool {
+        if selector.is_empty() {
+            return true;
+        }
+        if self.rule_set.is_empty() {
+            return self.name == selector;
+        }
+        selector
+            .strip_prefix(self.rule_set.as_str())
+            .and_then(|rest| rest.strip_prefix('/'))
+            == Some(self.name.as_str())
     }
 
     /// #19582: does this source-NAT rule admit an inbound packet arriving on
@@ -2556,6 +2583,7 @@ fn parse_source_nat_rules_inner(
             DEFAULT_PERSISTENT_NAT_TIMEOUT_SECS
         };
         let mut rule = SourceNatRule {
+            rule_set: snap.rule_set.clone(),
             name: snap.name.clone(),
             from_zone: snap.from_zone.clone(),
             to_zone: snap.to_zone.clone(),

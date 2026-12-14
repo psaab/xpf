@@ -2947,6 +2947,7 @@ impl PortAllocator {
                     // Enforce rule/zone/source-prefix/scope isolation so a PCP
                     // pin cannot be hijacked from another zone, rule, or tenant.
                     if !rule.matches_pcp_inbound_rule(ingress_zone, key.src_ip)
+                        || !meta.permits_rule(rule)
                         || !meta.permits_scope(arrival_scope, ingress_zone)
                     {
                         continue;

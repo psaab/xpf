@@ -2346,6 +2346,8 @@ pub(crate) struct PcpFilterWire {
 pub(crate) struct PcpPinControlRequest {
     #[serde(default)]
     pub pool_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rule_name: String,
     #[serde(default)]
     pub protocol: u8,
     #[serde(default)]
@@ -2417,6 +2419,8 @@ pub(crate) struct PcpUnpinControlRequest {
 pub(crate) struct PcpSyncWire {
     #[serde(default)]
     pub pool_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rule_name: String,
     #[serde(default)]
     pub protocol: u8,
     #[serde(default)]

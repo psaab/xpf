@@ -82,6 +82,9 @@ pub(crate) struct PcpLeaseMeta {
     pub(crate) allowed_egress_scope: Option<u32>,
     /// Optional external arrival zone restricting inbound admission.
     pub(crate) allowed_to_zone: Option<String>,
+    /// Optional originating source-NAT rule selector (`"<rule_set>/<name>"`)
+    /// restricting inbound admission when multiple rules share a pool (#19734).
+    pub(crate) allowed_rule: Option<String>,
 }
 
 impl PcpLeaseMeta {
@@ -93,6 +96,14 @@ impl PcpLeaseMeta {
         self.filters
             .iter()
             .any(|f| f.matches(remote_ip, remote_port))
+    }
+
+    #[inline]
+    pub(crate) fn permits_rule(&self, rule: &super::super::source::SourceNatRule) -> bool {
+        match self.allowed_rule.as_deref() {
+            Some(sel) if !sel.is_empty() => rule.matches_pcp_rule_selector(sel),
+            _ => true,
+        }
     }
 
     #[inline]
@@ -156,6 +167,7 @@ pub(crate) enum PcpPinError {
 /// node-local monotonic deadline or pool address index).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PcpSyncRecord {
+    pub(crate) rule_name: String,
     pub(crate) protocol: u8,
     pub(crate) internal_ip: IpAddr,
     pub(crate) internal_port: u16,
@@ -247,7 +259,7 @@ impl PortAllocator {
         req: &PcpPinRequest,
         now_ns: u64,
     ) -> Result<PcpPinGrant, PcpPinError> {
-        self.pin_pcp_mapping_scoped(pool_ips, req, now_ns, None, None, None)
+        self.pin_pcp_mapping_scoped(pool_ips, req, now_ns, None, None, None, None)
     }
 
     /// Scoped, overlap-aware production entry point for `Coordinator::pcp_pin`.
@@ -260,6 +272,7 @@ impl PortAllocator {
     /// - Shares per-subscriber (`MAX_PERSISTENT_LEASES_PER_SOURCE`) and pool
     ///   (`max_tracked_flows`) quotas with CGNAT/persistent-NAT, running
     ///   pressure GC before refusing.
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn pin_pcp_mapping_scoped(
         &self,
         pool_ips: &[IpAddr],
@@ -267,6 +280,7 @@ impl PortAllocator {
         now_ns: u64,
         allowed_egress_scope: Option<u32>,
         allowed_to_zone: Option<String>,
+        allowed_rule: Option<String>,
         external_excluded: Option<&dyn Fn(IpAddr, u16) -> bool>,
     ) -> Result<PcpPinGrant, PcpPinError> {
         self.pin_pcp_mapping_inner(
@@ -276,6 +290,7 @@ impl PortAllocator {
             false,
             allowed_egress_scope,
             allowed_to_zone,
+            allowed_rule,
             external_excluded,
         )
     }
@@ -289,6 +304,7 @@ impl PortAllocator {
         imported: bool,
         allowed_egress_scope: Option<u32>,
         allowed_to_zone: Option<String>,
+        allowed_rule: Option<String>,
         external_excluded: Option<&dyn Fn(IpAddr, u16) -> bool>,
     ) -> Result<PcpPinGrant, PcpPinError> {
         if pool_ips.is_empty()
@@ -362,6 +378,7 @@ impl PortAllocator {
                         imported,
                         allowed_egress_scope,
                         allowed_to_zone,
+                        allowed_rule,
                     );
                 }
                 return Err(PcpPinError::NoResources);
@@ -485,6 +502,7 @@ impl PortAllocator {
                         imported,
                         allowed_egress_scope,
                         allowed_to_zone,
+                        allowed_rule,
                     );
                     drop(live);
                     let _ = self.shared.occupancy[addr_index]
@@ -570,6 +588,7 @@ impl PortAllocator {
                     expires_at_ns,
                     allowed_egress_scope,
                     allowed_to_zone,
+                    allowed_rule,
                 },
             );
             self.sync_pcp_pinned_count_locked(&live);
@@ -674,6 +693,7 @@ impl PortAllocator {
         imported: bool,
         allowed_egress_scope: Option<u32>,
         allowed_to_zone: Option<String>,
+        allowed_rule: Option<String>,
     ) -> Result<PcpPinGrant, PcpPinError> {
         if existing.pcp_pinned {
             if let Some(meta) = live.pcp_metadata.get(&key) {
@@ -725,6 +745,10 @@ impl PortAllocator {
             .pcp_metadata
             .get(&key)
             .and_then(|m| m.allowed_to_zone.clone());
+        let prev_rule = live
+            .pcp_metadata
+            .get(&key)
+            .and_then(|m| m.allowed_rule.clone());
         live.pcp_metadata.insert(
             key,
             PcpLeaseMeta {
@@ -734,6 +758,7 @@ impl PortAllocator {
                 expires_at_ns: new_expires,
                 allowed_egress_scope: allowed_egress_scope.or(prev_scope),
                 allowed_to_zone: allowed_to_zone.or(prev_zone),
+                allowed_rule: allowed_rule.or(prev_rule),
             },
         );
         self.sync_pcp_pinned_count_locked(live);
@@ -811,6 +836,7 @@ impl PortAllocator {
                 continue;
             }
             out.push(PcpSyncRecord {
+                rule_name: meta.allowed_rule.clone().unwrap_or_default(),
                 protocol: key.protocol,
                 internal_ip: key.src_ip,
                 internal_port: key.src_port,
@@ -831,6 +857,7 @@ impl PortAllocator {
     /// external IP:port, 96-bit nonce, and FILTER list. Marks the lease
     /// `imported: true`, honors persistent-NAT clear fences, and never shortens
     /// an unexpired local deadline.
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn import_pcp_lease_scoped(
         &self,
         pool_ips: &[IpAddr],
@@ -838,6 +865,7 @@ impl PortAllocator {
         now_ns: u64,
         allowed_egress_scope: Option<u32>,
         allowed_to_zone: Option<String>,
+        allowed_rule: Option<String>,
         external_excluded: Option<&dyn Fn(IpAddr, u16) -> bool>,
     ) -> Result<PcpPinGrant, PcpPinError> {
         if rec.remaining_ns == 0 {
@@ -863,6 +891,7 @@ impl PortAllocator {
             true,
             allowed_egress_scope,
             allowed_to_zone,
+            allowed_rule,
             external_excluded,
         )
     }
@@ -874,7 +903,7 @@ impl PortAllocator {
         rec: &PcpSyncRecord,
         now_ns: u64,
     ) -> Result<PcpPinGrant, PcpPinError> {
-        self.import_pcp_lease_scoped(pool_ips, rec, now_ns, None, None, None)
+        self.import_pcp_lease_scoped(pool_ips, rec, now_ns, None, None, None, None)
     }
 
     fn reclaim_expired_pcp_key_locked(
@@ -1306,6 +1335,7 @@ mod tests {
                 t0,
                 None,
                 Some("untrust".to_string()),
+                None,
                 None,
             )
             .expect("pin with filter");

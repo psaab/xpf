@@ -405,6 +405,7 @@ func (b *daemonPCPBackend) Pin(req pcp.PinReq) (pcp.PinGrant, pcp.PinStatus) {
 	}
 	resp, err := dp.PCPPin(dpuserspace.PCPPinControlRequest{
 		PoolName:      req.Pool,
+		RuleName:      req.Rule,
 		Protocol:      req.Proto,
 		InternalIP:    req.InAddr.Unmap().String(),
 		InternalPort:  req.InPort,
@@ -468,6 +469,7 @@ func (b *daemonPCPBackend) Renew(req pcp.PinRenewReq) pcp.PinStatus {
 	}
 	resp, err := dp.PCPPin(dpuserspace.PCPPinControlRequest{
 		PoolName:      req.Pool,
+		RuleName:      req.Rule,
 		Protocol:      req.Proto,
 		InternalIP:    req.InAddr.Unmap().String(),
 		InternalPort:  req.InPort,
