@@ -499,8 +499,12 @@ func (c *Client) RollbackConfig(ctx context.Context, n int, opts ...ReqOption) (
 }
 
 // CompareConfig returns the redacted hierarchical diff comparing active (or
-// rollback N when rollback > 0) against candidate.
+// rollback N when rollback > 0) against candidate. Negative rollback selectors
+// are rejected before issuing a request (#19604).
 func (c *Client) CompareConfig(ctx context.Context, rollback int) (string, error) {
+	if rollback < 0 {
+		return "", fmt.Errorf("invalid rollback %d: must be non-negative (0 = active)", rollback)
+	}
 	u := "/api/v1/config/compare"
 	if rollback > 0 {
 		u += "?rollback=" + strconv.Itoa(rollback)
