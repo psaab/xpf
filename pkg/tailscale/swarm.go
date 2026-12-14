@@ -3,6 +3,7 @@ package tailscale
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"math"
 	"net"
@@ -44,6 +45,35 @@ type SwarmResult struct {
 	FastestGbps   float64           `json:"fastest_gbps"`
 	Spread        float64           `json:"spread"`
 	PerNode       []SwarmNodeResult `json:"per_node"`
+}
+
+// MarshalJSON encodes SwarmResult safely even when Spread is non-finite (+Inf/NaN),
+// emitting JSON null for undefined spread instead of failing encoding/json (#19623).
+func (r SwarmResult) MarshalJSON() ([]byte, error) {
+	type wire struct {
+		Nodes         int               `json:"nodes"`
+		DurationSec   float64           `json:"duration_sec"`
+		AggregateGbps float64           `json:"aggregate_gbps"`
+		SlowestGbps   float64           `json:"slowest_gbps"`
+		MedianGbps    float64           `json:"median_gbps"`
+		FastestGbps   float64           `json:"fastest_gbps"`
+		Spread        *float64          `json:"spread"`
+		PerNode       []SwarmNodeResult `json:"per_node"`
+	}
+	w := wire{
+		Nodes:         r.Nodes,
+		DurationSec:   r.DurationSec,
+		AggregateGbps: r.AggregateGbps,
+		SlowestGbps:   r.SlowestGbps,
+		MedianGbps:    r.MedianGbps,
+		FastestGbps:   r.FastestGbps,
+		PerNode:       r.PerNode,
+	}
+	if !math.IsInf(r.Spread, 0) && !math.IsNaN(r.Spread) {
+		s := r.Spread
+		w.Spread = &s
+	}
+	return json.Marshal(w)
 }
 
 // RunCountingSink runs a minimal byte-counting TCP sink (deliberately avoiding
@@ -394,6 +424,9 @@ func RunSwarm(ctx context.Context, cfg SwarmConfig) (*SwarmResult, error) {
 	var aggGbps float64
 	for _, p := range peers {
 		sent := p.bytes.Load()
+		if sent == 0 {
+			return nil, fmt.Errorf("tsswarm aborted (unmeasurable run): node %s sent 0 bytes", p.hostname)
+		}
 		gbps := (float64(sent) * 8.0) / (elapsed * 1e9)
 		aggGbps += gbps
 		rates = append(rates, gbps)

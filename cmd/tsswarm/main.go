@@ -72,19 +72,10 @@ func main() {
 			fmt.Fprintf(os.Stderr, "tsswarm: %v\n", err)
 			os.Exit(1)
 		}
-		if *asJSON {
-			enc := json.NewEncoder(os.Stdout)
-			enc.SetIndent("", "  ")
-			_ = enc.Encode(res)
-			return
+		if err := emitSwarmResult(os.Stdout, res, *asJSON); err != nil {
+			fmt.Fprintf(os.Stderr, "tsswarm output: %v\n", err)
+			os.Exit(1)
 		}
-		fmt.Printf("%-16s %-18s %8s\n", "node", "tailnet addr", "Gbit/s")
-		for _, n := range res.PerNode {
-			fmt.Printf("%-16s %-18s %8.3f\n", n.Hostname, n.TailnetAddr, n.Gbps)
-		}
-		fmt.Printf("aggregate %.3f Gbit/s across %d nodes (%.2fs)\n", res.AggregateGbps, res.Nodes, res.DurationSec)
-		fmt.Printf("per node  slowest %.3f  median %.3f  fastest %.3f  (spread %.2fx)\n",
-			res.SlowestGbps, res.MedianGbps, res.FastestGbps, res.Spread)
 
 	default:
 		usage()
@@ -120,6 +111,28 @@ func resolveSwarmAuthKey(filePath, flagVal string) (string, error) {
 		return strings.TrimSpace(flagVal), nil
 	}
 	return strings.TrimSpace(os.Getenv("XPF_TAILSCALE_AUTH_KEY")), nil
+}
+
+func emitSwarmResult(w io.Writer, res *tailscale.SwarmResult, asJSON bool) error {
+	if asJSON {
+		enc := json.NewEncoder(w)
+		enc.SetIndent("", "  ")
+		return enc.Encode(res)
+	}
+	if _, err := fmt.Fprintf(w, "%-16s %-18s %8s\n", "node", "tailnet addr", "Gbit/s"); err != nil {
+		return err
+	}
+	for _, n := range res.PerNode {
+		if _, err := fmt.Fprintf(w, "%-16s %-18s %8.3f\n", n.Hostname, n.TailnetAddr, n.Gbps); err != nil {
+			return err
+		}
+	}
+	if _, err := fmt.Fprintf(w, "aggregate %.3f Gbit/s across %d nodes (%.2fs)\n", res.AggregateGbps, res.Nodes, res.DurationSec); err != nil {
+		return err
+	}
+	_, err := fmt.Fprintf(w, "per node  slowest %.3f  median %.3f  fastest %.3f  (spread %.2fx)\n",
+		res.SlowestGbps, res.MedianGbps, res.FastestGbps, res.Spread)
+	return err
 }
 
 func usage() {

@@ -2,12 +2,69 @@ package tailscale
 
 import (
 	"context"
+	"encoding/json"
+	"math"
 	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestSwarmResultMarshalJSONHandlesNonFiniteSpread19623(t *testing.T) {
+	res := &SwarmResult{
+		Nodes:       2,
+		DurationSec: 0.1,
+		SlowestGbps: 0,
+		FastestGbps: 1.5,
+		Spread:      math.Inf(1),
+		PerNode: []SwarmNodeResult{
+			{Hostname: "swarm-0", BytesSent: 0, Gbps: 0},
+			{Hostname: "swarm-1", BytesSent: 1000, Gbps: 1.5},
+		},
+	}
+	raw, err := json.Marshal(res)
+	if err != nil {
+		t.Fatalf("Marshal(SwarmResult with +Inf spread) failed: %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("Unmarshal encoded JSON failed: %v (raw=%s)", err, string(raw))
+	}
+	if v, ok := decoded["spread"]; !ok || v != nil {
+		t.Fatalf("expected JSON spread=null for +Inf, got present=%v val=%v (raw=%s)", ok, v, string(raw))
+	}
+
+	finite := &SwarmResult{Nodes: 1, Spread: 1.25}
+	rawFinite, err := json.Marshal(finite)
+	if err != nil {
+		t.Fatalf("Marshal(finite) failed: %v", err)
+	}
+	var decodedFinite map[string]any
+	if err := json.Unmarshal(rawFinite, &decodedFinite); err != nil {
+		t.Fatalf("Unmarshal finite failed: %v", err)
+	}
+	if got, ok := decodedFinite["spread"].(float64); !ok || got != 1.25 {
+		t.Fatalf("expected JSON spread=1.25, got %v", decodedFinite["spread"])
+	}
+}
+
+func TestRunSwarmRejectsZeroByteParticipant19623(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// 1ns measurement window expires before streaming writes can complete.
+	res, err := RunSwarm(ctx, SwarmConfig{
+		Nodes:         2,
+		Prefix:        "zerobyte",
+		Duration:      time.Nanosecond,
+		UpConcurrency: 2,
+		PayloadBytes:  1024,
+	})
+	if err == nil && res != nil && res.SlowestGbps == 0 {
+		t.Fatalf("RunSwarm returned zero-rate participant without error: %+v", res)
+	}
+}
 
 func TestRunSwarmFailsClosedOnEarlyStreamTermination19622(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
