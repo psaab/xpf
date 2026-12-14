@@ -142,21 +142,60 @@ func surfaceAPass2Reserve(rem time.Duration, pass1Work, pass2Work int, minBudget
 	return reserve
 }
 
+// surfaceAScopeKeyCompare compares two Surface A scope keys in the exact
+// canonical (Interface, Unit, Family, PolicyID, FQDN) order produced by
+// daemon_ddns_surface_a.go (#19763).
+func surfaceAScopeKeyCompare(a, b ScopeKey) int {
+	if a.Interface != b.Interface {
+		return strings.Compare(a.Interface, b.Interface)
+	}
+	if a.Unit != b.Unit {
+		if a.Unit < b.Unit {
+			return -1
+		}
+		return 1
+	}
+	if a.Family != b.Family {
+		if a.Family < b.Family {
+			return -1
+		}
+		return 1
+	}
+	if a.PolicyID != b.PolicyID {
+		return strings.Compare(a.PolicyID, b.PolicyID)
+	}
+	if a.FQDN != b.FQDN {
+		return strings.Compare(a.FQDN, b.FQDN)
+	}
+	if a.RoutingInstance != b.RoutingInstance {
+		return strings.Compare(a.RoutingInstance, b.RoutingInstance)
+	}
+	if a.RGOwner != b.RGOwner {
+		if a.RGOwner < b.RGOwner {
+			return -1
+		}
+		return 1
+	}
+	return 0
+}
+
 // surfaceAPass1StartIndex finds the starting slice index for Pass 1 from the
 // persisted continuation cursor (#19763). Exact match wins; if the cursor's
-// scope was removed, advances to the first lexicographically greater scopeID,
-// wrapping to 0 when past the end.
-func surfaceAPass1StartIndex(scopes []SurfaceAScope, cursor string) int {
-	if cursor == "" || len(scopes) == 0 {
+// scope was removed, advances to the first greater ScopeKey under the daemon's
+// canonical (Interface, Unit, Family, PolicyID, FQDN) sort order, wrapping to 0
+// when past the end.
+func surfaceAPass1StartIndex(scopes []SurfaceAScope, cursor ScopeKey, hasCursor bool) int {
+	if !hasCursor || len(scopes) == 0 {
 		return 0
 	}
 	firstGreater := -1
 	for i, sc := range scopes {
-		id := sc.scopeID()
-		if id == cursor {
+		k := sc.effectiveKey()
+		cmp := surfaceAScopeKeyCompare(k, cursor)
+		if cmp == 0 {
 			return i
 		}
-		if firstGreater < 0 && id > cursor {
+		if firstGreater < 0 && cmp > 0 {
 			firstGreater = i
 		}
 	}

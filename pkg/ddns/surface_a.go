@@ -433,8 +433,9 @@ type SurfaceAManager struct {
 	// pass1Cursor / pass2Cursor persist fair continuation cursors across
 	// bounded passes so numerous slow-but-succeeding early scopes cannot starve
 	// later publications or Pass 2 withdrawals (#19763). Guarded by mu.
-	pass1Cursor string
-	pass2Cursor string
+	pass1Cursor    ScopeKey
+	hasPass1Cursor bool
+	pass2Cursor    string
 
 	// newBackend resolves the live Backend for a provider at reconcile time
 	// (resolve-per-Reconcile, plan §6 fork 1). When nil (tests injecting a fixed
@@ -1052,14 +1053,15 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 
 	// Pass 1 — publish / refresh / withdraw-on-address-loss each configured
 	// scope, starting at m.pass1Cursor and wrapping around (#19763).
-	pass1Start := surfaceAPass1StartIndex(scopes, m.pass1Cursor)
+	pass1Start := surfaceAPass1StartIndex(scopes, m.pass1Cursor, m.hasPass1Cursor)
 	pass1CutShort := false
 	pass1Attempted := 0
 	for off := 0; off < len(scopes); off++ {
 		sc := scopes[(pass1Start+off)%len(scopes)]
 		sid := sc.scopeID()
 		if pass1Ctx.Err() != nil {
-			m.pass1Cursor = sid
+			m.pass1Cursor = sc.effectiveKey()
+			m.hasPass1Cursor = true
 			pass1CutShort = true
 			break
 		}
@@ -1086,34 +1088,50 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 			// has dropped below minBudget, stop cleanly instead of starting
 			// another scope with a truncated budget that would halve check-IP
 			// observe time and falsely arm observe backoff on healthy endpoints.
-			m.pass1Cursor = sid
+			m.pass1Cursor = sc.effectiveKey()
+			m.hasPass1Cursor = true
 			pass1CutShort = true
 			break
 		}
+		truncatedBudget := budget < minBudget
 		pass1Attempted++
 		if remainingPass1 > 1 {
 			remainingPass1--
 		}
 		_, scopeForce := m.forceRefreshPending[sid]
 		scopeCtx, scopeCancel := context.WithTimeout(pass1Ctx, budget)
-		err := m.reconcileScopeLocked(pass1Ctx, scopeCtx, sc, observe, scopeForce)
+		// Pass outer ctx (not pass1Ctx) as parentCtx so the Pass-1-to-Pass-2
+		// handoff deadline does not masquerade as daemon shutdown and suppress
+		// genuine check-IP observe/publish backoff (#19763).
+		err := m.reconcileScopeLocked(ctx, scopeCtx, sc, observe, scopeForce, truncatedBudget)
 		scopeExpiredByPass := pass1Ctx.Err() != nil
+		scopeTimedOut := scopeCtx.Err() != nil
 		scopeCancel()
 		noteErr(err)
 		if scopeExpiredByPass {
-			// Cut short by the Pass 1 deadline / Pass 2 handoff: resume right
-			// at this scope next pass and retain its forced-refresh intent.
-			m.pass1Cursor = sid
+			// Cut short by the Pass 1 deadline / Pass 2 handoff: retain
+			// forced-refresh intent. If this cursor scope alone exhausted the
+			// entire Pass 1 window (pass1Attempted == 1), advance past it so
+			// one slow/hung scope cannot wedge pass1Cursor forever (#19763).
+			if pass1Attempted == 1 && len(scopes) > 1 {
+				m.pass1Cursor = scopes[(pass1Start+off+1)%len(scopes)].effectiveKey()
+			} else {
+				m.pass1Cursor = sc.effectiveKey()
+			}
+			m.hasPass1Cursor = true
 			pass1CutShort = true
 			break
 		}
-		delete(m.forceRefreshPending, sid)
+		if !(truncatedBudget && scopeTimedOut) {
+			delete(m.forceRefreshPending, sid)
+		}
 	}
 	if pass1Cancel != nil {
 		pass1Cancel()
 	}
 	if !pass1CutShort {
-		m.pass1Cursor = ""
+		m.pass1Cursor = ScopeKey{}
+		m.hasPass1Cursor = false
 	}
 	if len(m.forceRefreshPending) == 0 {
 		m.forceRefreshPending = nil
@@ -1286,6 +1304,11 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 		werr := m.withdrawScopeLocked(ctx, scopeCtx, owned, backend, rt, sid, owned.FQDN, 0)
 		scopeCancel()
 		noteErr(werr)
+		if ctx.Err() != nil {
+			m.pass2Cursor = okey
+			pass2CutShort = true
+			break
+		}
 	}
 	if !pass2CutShort {
 		m.pass2Cursor = ""
@@ -1345,7 +1368,7 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 // m.mu. parentCtx is the pass context (used to distinguish daemon shutdown /
 // pass exhaustion from this scope's own sub-deadline); scopeCtx carries this
 // scope's bounded sub-deadline (#19517).
-func (m *SurfaceAManager) reconcileScopeLocked(parentCtx, scopeCtx context.Context, sc SurfaceAScope, observe AddressObserver, force bool) error {
+func (m *SurfaceAManager) reconcileScopeLocked(parentCtx, scopeCtx context.Context, sc SurfaceAScope, observe AddressObserver, force, truncatedBudget bool) error {
 	sid := sc.scopeID()
 	rt := m.runtime[sid]
 	if rt == nil {
@@ -1395,6 +1418,11 @@ func (m *SurfaceAManager) reconcileScopeLocked(parentCtx, scopeCtx context.Conte
 		if parentCtx.Err() != nil {
 			// Pass expired or daemon shutting down (#19517): do not record a
 			// spurious observation failure or arm observe backoff.
+			return nil
+		}
+		if obsTimedOut && truncatedBudget {
+			// Scope began with less than minBudget remaining (#19763): do not
+			// falsely record observe failure or arm backoff on a truncated window.
 			return nil
 		}
 		m.recordObserveFailureLocked(rt, sc, obs, obsTimedOut, now)
