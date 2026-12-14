@@ -360,10 +360,6 @@ impl CaptureFilter {
         if data.len() < off + 40 {
             return false;
         }
-        let proto = data[off + 6];
-        if self.proto != 0 && proto != self.proto {
-            return false;
-        }
         let mut src_bytes = [0u8; 16];
         let mut dst_bytes = [0u8; 16];
         src_bytes.copy_from_slice(&data[off + 8..off + 24]);
@@ -379,7 +375,25 @@ impl CaptureFilter {
         if self.dst.active && !self.dst.matches_v6(dst) {
             return false;
         }
-        self.matches_l4_ports(data, off + 40, proto)
+        // Only walk IPv6 extension headers when armed filtering needs transport
+        // protocol or L4 port inspection (#19687). Address-only filters exit
+        // without walking extension chains.
+        if self.proto == 0 && !self.has_port_filter() {
+            return true;
+        }
+        let walk = super::walk_ipv6_ext_chain(data, off);
+        match walk.outcome {
+            super::ExtChainOutcome::L4(l4_off, proto) => {
+                if self.proto != 0 && proto != self.proto {
+                    return false;
+                }
+                self.matches_l4_ports(data, l4_off, proto)
+            }
+            super::ExtChainOutcome::NoNextHeader => self.proto == 59 && !self.has_port_filter(),
+            super::ExtChainOutcome::NonFirstFragment
+            | super::ExtChainOutcome::Truncated
+            | super::ExtChainOutcome::OverLimit => false,
+        }
     }
 
     #[inline]

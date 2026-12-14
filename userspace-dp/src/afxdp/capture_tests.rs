@@ -356,3 +356,105 @@ fn capture_port_filter_rejects_non_initial_ipv4_fragments_19688() {
     assert!(proto_only.matches_l2(&first_frag));
     assert!(proto_only.matches_l2(&later_frag));
 }
+
+fn build_ipv6_udp_with_dest_opts(
+    vlan_id: Option<u16>,
+    include_eth: bool,
+    src: [u8; 16],
+    dst: [u8; 16],
+    sport: u16,
+    dport: u16,
+    with_dest_opts: bool,
+) -> Vec<u8> {
+    let mut pkt = Vec::new();
+    if include_eth {
+        pkt.extend_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+        pkt.extend_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
+        if let Some(vid) = vlan_id {
+            pkt.extend_from_slice(&0x8100u16.to_be_bytes());
+            pkt.extend_from_slice(&vid.to_be_bytes());
+        }
+        pkt.extend_from_slice(&0x86ddu16.to_be_bytes());
+    }
+    let payload_len: u16 = if with_dest_opts { 8 + 12 } else { 12 };
+    pkt.extend_from_slice(&[0x60, 0, 0, 0]);
+    pkt.extend_from_slice(&payload_len.to_be_bytes());
+    pkt.push(if with_dest_opts { 60 } else { 17 }); // DestOpts (60) or UDP (17)
+    pkt.push(64);
+    pkt.extend_from_slice(&src);
+    pkt.extend_from_slice(&dst);
+    if with_dest_opts {
+        // Destination Options (8 bytes): NextHeader=17 (UDP), HdrExtLen=0 (8 bytes), PadN
+        pkt.extend_from_slice(&[17, 0, 1, 4, 0, 0, 0, 0]);
+    }
+    pkt.extend_from_slice(&sport.to_be_bytes());
+    pkt.extend_from_slice(&dport.to_be_bytes());
+    pkt.extend_from_slice(&12u16.to_be_bytes());
+    pkt.extend_from_slice(&[0, 0]);
+    pkt.extend_from_slice(b"test");
+    pkt
+}
+
+#[test]
+fn capture_ipv6_extension_header_protocol_and_port_filters_19687() {
+    let src = Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 1).octets();
+    let dst = Ipv6Addr::new(0x2001, 0xdb8, 2, 0, 0, 0, 0, 2).octets();
+
+    let untagged_ext = build_ipv6_udp_with_dest_opts(None, true, src, dst, 41000, 5353, true);
+    let tagged_ext = build_ipv6_udp_with_dest_opts(Some(200), true, src, dst, 41000, 5353, true);
+    let raw_ext = build_ipv6_udp_with_dest_opts(None, false, src, dst, 41000, 5353, true);
+    let plain_udp = build_ipv6_udp_with_dest_opts(None, true, src, dst, 41000, 5353, false);
+
+    // Protocol-only filter (UDP=17) must match across untagged, tagged, RAW, and headerless.
+    let mut proto_f = CaptureFilter::default();
+    proto_f.proto = 17;
+    assert!(proto_f.matches_l2(&untagged_ext));
+    assert!(proto_f.matches_l2(&tagged_ext));
+    assert!(proto_f.matches_inner_ip(&raw_ext));
+    assert!(proto_f.matches_l2(&plain_udp));
+
+    // Port-only filter (proto=0, dst_port=5353) must resolve UDP past DestOpts.
+    let mut port_only = CaptureFilter::default();
+    port_only.dst_port = 5353;
+    assert!(port_only.matches_l2(&untagged_ext));
+    assert!(port_only.matches_l2(&tagged_ext));
+    assert!(port_only.matches_inner_ip(&raw_ext));
+    assert!(port_only.matches_l2(&plain_udp));
+
+    // Wrong-port control must be rejected.
+    let mut wrong_port = CaptureFilter::default();
+    wrong_port.proto = 17;
+    wrong_port.dst_port = 9999;
+    assert!(!wrong_port.matches_l2(&untagged_ext));
+    assert!(!wrong_port.matches_l2(&tagged_ext));
+    assert!(!wrong_port.matches_inner_ip(&raw_ext));
+
+    // Truncated DestOpts header must fail closed on proto/port filters,
+    // while address-only filters still match the base IPv6 header.
+    let truncated = &untagged_ext[..14 + 40 + 4];
+    assert!(!proto_f.matches_l2(truncated));
+    assert!(!port_only.matches_l2(truncated));
+
+    let mut addr_only = CaptureFilter::default();
+    addr_only.host = CapturePrefixFilter::parse("2001:db8:2::/48").unwrap();
+    assert!(addr_only.matches_l2(truncated));
+
+    // Non-initial IPv6 fragment whose payload begins with port 5353 must be rejected
+    // by port filters, while address-only filter still matches.
+    let mut non_first_v6_frag = Vec::new();
+    non_first_v6_frag.extend_from_slice(&[0x60, 0, 0, 0]);
+    non_first_v6_frag.extend_from_slice(&16u16.to_be_bytes());
+    non_first_v6_frag.push(44); // Fragment header
+    non_first_v6_frag.push(64);
+    non_first_v6_frag.extend_from_slice(&src);
+    non_first_v6_frag.extend_from_slice(&dst);
+    // Fragment header: NH=17 (UDP), res=0, frag_off=100 (0x0320), id=1
+    non_first_v6_frag.extend_from_slice(&[17, 0, 0x03, 0x20, 0, 0, 0, 1]);
+    // Payload bytes mimicking sport=41000, dport=5353
+    non_first_v6_frag.extend_from_slice(&41000u16.to_be_bytes());
+    non_first_v6_frag.extend_from_slice(&5353u16.to_be_bytes());
+    non_first_v6_frag.extend_from_slice(&[0, 0, 0, 0]);
+    assert!(!port_only.matches_inner_ip(&non_first_v6_frag));
+    assert!(!proto_f.matches_inner_ip(&non_first_v6_frag));
+    assert!(addr_only.matches_inner_ip(&non_first_v6_frag));
+}
