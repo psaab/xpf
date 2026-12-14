@@ -2259,3 +2259,196 @@ fn qinq_mirror_output_emits_stacked_tags_and_enforces_tx_frame_capacity_19695() 
     assert_eq!(single_parsed.inner_vlan_id, 0);
     assert_eq!(&drained[1].bytes[18..], l3_payload);
 }
+
+#[test]
+fn qinq_mirror_source_disambiguates_same_outer_vid_siblings_on_dispatch_and_cached_paths_19696() {
+    use crate::afxdp::frame::qinq::{ETHERTYPE_8021AD, ETHERTYPE_8021Q};
+    use crate::afxdp::types::QinqEgressTag;
+
+    const PARENT_IFINDEX: i32 = 12;
+    const OUTER_VID: u16 = 100;
+    const QINQ_UNIT_200_IFINDEX: i32 = 12200;
+    const QINQ_UNIT_201_IFINDEX: i32 = 12201;
+    const ANALYZER_IFINDEX: i32 = 400;
+
+    let build_qinq = |outer: u16, inner: u16| -> Vec<u8> {
+        let mut f = Vec::new();
+        f.extend_from_slice(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        f.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
+        f.extend_from_slice(&ETHERTYPE_8021AD.to_be_bytes());
+        f.extend_from_slice(&outer.to_be_bytes());
+        f.extend_from_slice(&ETHERTYPE_8021Q.to_be_bytes());
+        f.extend_from_slice(&inner.to_be_bytes());
+        f.extend_from_slice(&0x0800u16.to_be_bytes());
+        f.extend_from_slice(&[0x45, 0x00, 0x00, 0x14, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 1, 1, 10, 0, 2, 2]);
+        f
+    };
+
+    let frame_200 = build_qinq(OUTER_VID, 200);
+    let frame_201 = build_qinq(OUTER_VID, 201);
+    let meta = ForwardPacketMeta::default();
+
+    // Two QinQ units share `(PARENT_IFINDEX, OUTER_VID)` with distinct inner C-TAGs
+    // (200 vs 201). Only unit 200 is configured as a mirror source (rate 1).
+    let cfg_200 = MirrorRuntimeConfig {
+        output_ifindex: ANALYZER_IFINDEX,
+        rate: 1,
+    };
+
+    // Case A: Logical-keyed `mirror_configs` entry on unit 200 only.
+    let mut fwd_logical = ForwardingState::default();
+    fwd_logical
+        .parity
+        .qinq_to_logical
+        .insert((PARENT_IFINDEX, OUTER_VID, 200), QINQ_UNIT_200_IFINDEX);
+    fwd_logical
+        .parity
+        .qinq_to_logical
+        .insert((PARENT_IFINDEX, OUTER_VID, 201), QINQ_UNIT_201_IFINDEX);
+    fwd_logical.parity.qinq_egress.insert(
+        QINQ_UNIT_200_IFINDEX,
+        QinqEgressTag {
+            outer_tpid: ETHERTYPE_8021AD,
+            outer_vlan_id: OUTER_VID,
+            inner_vlan_id: 200,
+        },
+    );
+    fwd_logical.parity.qinq_egress.insert(
+        QINQ_UNIT_201_IFINDEX,
+        QinqEgressTag {
+            outer_tpid: ETHERTYPE_8021AD,
+            outer_vlan_id: OUTER_VID,
+            inner_vlan_id: 201,
+        },
+    );
+    fwd_logical.mirror_configs.insert(QINQ_UNIT_200_IFINDEX, cfg_200);
+
+    // Normal TX dispatch (`stage_sampled_mirror_clone`): unit 200 selects cfg_200, sibling 201 gets None.
+    assert!(
+        stage_sampled_mirror_clone(
+            &fwd_logical,
+            PARENT_IFINDEX,
+            OUTER_VID,
+            0,
+            &frame_200,
+            meta,
+            None,
+        )
+        .is_some(),
+        "QinQ unit 200 must resolve mirror config on dispatch path"
+    );
+    assert!(
+        stage_sampled_mirror_clone(
+            &fwd_logical,
+            PARENT_IFINDEX,
+            OUTER_VID,
+            0,
+            &frame_201,
+            meta,
+            None,
+        )
+        .is_none(),
+        "sibling QinQ unit 201 must NOT inherit unit 200 mirror config"
+    );
+
+    // Cached path (`resolve_mirror_config_with_logical`): same exact isolation.
+    assert_eq!(
+        resolve_mirror_config_with_logical(
+            &fwd_logical,
+            PARENT_IFINDEX,
+            OUTER_VID,
+            QINQ_UNIT_200_IFINDEX,
+        ),
+        Some(cfg_200)
+    );
+    assert_eq!(
+        resolve_mirror_config_with_logical(
+            &fwd_logical,
+            PARENT_IFINDEX,
+            OUTER_VID,
+            QINQ_UNIT_201_IFINDEX,
+        ),
+        None
+    );
+
+    // Case B: Unit-scoped `mirror_configs_scoped` keyed on QinQ logical ifindex
+    // (where `ingress_unit_by_logical` omits both siblings due to shared `(parent, outer_vid)`).
+    let mut fwd_scoped = fwd_logical.clone();
+    fwd_scoped.mirror_configs.clear();
+    fwd_scoped
+        .mirror_configs_scoped
+        .insert((QINQ_UNIT_200_IFINDEX, OUTER_VID, 200), cfg_200);
+
+    // Works both when `ingress_vlan_id == OUTER_VID` and when `ingress_vlan_id == 0` (in-band S-TAG).
+    assert!(
+        stage_sampled_mirror_clone(
+            &fwd_scoped,
+            PARENT_IFINDEX,
+            OUTER_VID,
+            0,
+            &frame_200,
+            meta,
+            None,
+        )
+        .is_some()
+    );
+    assert!(
+        stage_sampled_mirror_clone(&fwd_scoped, PARENT_IFINDEX, 0, 0, &frame_200, meta, None)
+            .is_some()
+    );
+    assert!(
+        stage_sampled_mirror_clone(
+            &fwd_scoped,
+            PARENT_IFINDEX,
+            OUTER_VID,
+            0,
+            &frame_201,
+            meta,
+            None,
+        )
+        .is_none()
+    );
+    assert_eq!(
+        resolve_mirror_config_with_logical(
+            &fwd_scoped,
+            PARENT_IFINDEX,
+            OUTER_VID,
+            QINQ_UNIT_200_IFINDEX,
+        ),
+        Some(cfg_200)
+    );
+    assert_eq!(
+        resolve_mirror_config_with_logical(
+            &fwd_scoped,
+            PARENT_IFINDEX,
+            OUTER_VID,
+            QINQ_UNIT_201_IFINDEX,
+        ),
+        None
+    );
+
+    // Case C: Bare-parent mirror fallback remains intact when parent itself is configured.
+    let parent_cfg = MirrorRuntimeConfig {
+        output_ifindex: ANALYZER_IFINDEX + 1,
+        rate: 2,
+    };
+    fwd_scoped.mirror_configs.insert(PARENT_IFINDEX, parent_cfg);
+    assert_eq!(
+        resolve_mirror_config_with_logical(
+            &fwd_scoped,
+            PARENT_IFINDEX,
+            OUTER_VID,
+            QINQ_UNIT_201_IFINDEX,
+        ),
+        Some(parent_cfg)
+    );
+    assert_eq!(
+        resolve_mirror_config_with_logical(
+            &fwd_scoped,
+            PARENT_IFINDEX,
+            OUTER_VID,
+            QINQ_UNIT_200_IFINDEX,
+        ),
+        Some(cfg_200)
+    );
+}

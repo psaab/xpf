@@ -151,7 +151,8 @@ pub(in crate::afxdp) fn stage_sampled_mirror_clone(
     meta: ForwardPacketMeta,
     flow_key: Option<&SessionKey>,
 ) -> Option<StagedMirrorClone> {
-    let config = resolve_mirror_config(forwarding, ingress_ifindex, ingress_vlan_id)?;
+    let config =
+        resolve_mirror_config_with_frame(forwarding, ingress_ifindex, ingress_vlan_id, frame)?;
     let mut next_sample_counter = sample_counter;
     let selected = mirror_sample_allows(config.rate, &mut next_sample_counter);
     Some(StagedMirrorClone {
@@ -290,7 +291,8 @@ pub(in crate::afxdp) fn enqueue_sampled_mirror_clone(
     flow_key: Option<&SessionKey>,
     now_ns: u64,
 ) -> Option<MirrorCloneResult> {
-    let config = resolve_mirror_config(forwarding, ingress_ifindex, ingress_vlan_id)?;
+    let config =
+        resolve_mirror_config_with_frame(forwarding, ingress_ifindex, ingress_vlan_id, frame)?;
     let mirror_tx_ifindex = resolve_tx_binding_ifindex(forwarding, config.output_ifindex);
     let target_binding_index = mirror_target_binding_index(
         binding_lookup,
@@ -543,7 +545,8 @@ pub(in crate::afxdp) fn enqueue_sampled_mirror_clone_to_live(
     flow_key: Option<&SessionKey>,
     now_ns: u64,
 ) -> Option<MirrorCloneResult> {
-    let config = resolve_mirror_config(forwarding, ingress_ifindex, ingress_vlan_id)?;
+    let config =
+        resolve_mirror_config_with_frame(forwarding, ingress_ifindex, ingress_vlan_id, frame)?;
     // #6114: sample BEFORE reserving the contended cross-worker clone queue
     // (see `sample_then_admit_mirror_clone`). A non-sampled packet returns
     // `None` having touched nothing shared — no reservation, no copy, no
