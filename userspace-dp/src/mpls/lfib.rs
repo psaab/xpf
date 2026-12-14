@@ -358,10 +358,7 @@ impl MplsLfib {
                     {
                         continue;
                     }
-                    if rule.egress_ifindex > 0
-                        && egress_ifindex > 0
-                        && rule.egress_ifindex != egress_ifindex
-                    {
+                    if rule.egress_ifindex > 0 && rule.egress_ifindex != egress_ifindex {
                         continue;
                     }
                     return Some(&rule.entry);
@@ -384,10 +381,7 @@ impl MplsLfib {
                     {
                         continue;
                     }
-                    if rule.egress_ifindex > 0
-                        && egress_ifindex > 0
-                        && rule.egress_ifindex != egress_ifindex
-                    {
+                    if rule.egress_ifindex > 0 && rule.egress_ifindex != egress_ifindex {
                         continue;
                     }
                     return Some(&rule.entry);

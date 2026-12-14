@@ -227,10 +227,28 @@ fn install_imposition_route(
     }
     let domain = resolve_vrf_domain(state, &imp.table, imp.table_id);
     let nh_ip = parse_mpls_nexthop_ip(&imp.next_hop);
-    let egress_ifindex = if !imp.egress_interface.is_empty() {
-        name_to_ifindex.get(&imp.egress_interface).copied().unwrap_or(0)
+    // Reserve egress_ifindex == 0 strictly for genuinely unspecified interfaces (#19669).
+    // Keep an explicitly interface-bound imposition inactive when its named interface
+    // is absent or admin-disabled rather than turning it into a wildcard selector.
+    let explicit_if_name = if !imp.egress_interface.trim().is_empty() {
+        Some(imp.egress_interface.trim())
     } else {
-        parse_mpls_nexthop_ifindex(&imp.next_hop, name_to_ifindex).unwrap_or(0)
+        imp.next_hop
+            .split_once('@')
+            .map(|(_, if_name)| if_name.trim())
+            .filter(|s| !s.is_empty())
+    };
+    let egress_ifindex = match explicit_if_name {
+        Some(if_name) => {
+            let Some(&ifindex) = name_to_ifindex.get(if_name) else {
+                return;
+            };
+            if ifindex <= 0 {
+                return;
+            }
+            ifindex
+        }
+        None => 0,
     };
     let entry = MplsImpositionEntry {
         out_labels: imp.out_labels.iter().copied().collect(),
@@ -610,7 +628,6 @@ mod tests {
         }
     }
 
-
     #[test]
     fn mpls_interface_only_path_without_nexthop_omitted_while_gateway_forwards_19665() {
         let snap = ConfigSnapshot {
@@ -715,7 +732,6 @@ mod tests {
         }
     }
 
-
     #[test]
     fn mpls_lsp_prefix_imposition_v4_24_and_v6_64_match_inside_miss_outside_19668() {
         let snap = ConfigSnapshot {
@@ -777,6 +793,121 @@ mod tests {
                 .lookup_imposition(IpAddr::V6("2001:db8:beef::99".parse().unwrap()), 0, 10, nh6)
                 .is_none(),
             "outside /64 must not match LSP imposition"
+        );
+    }
+
+    #[test]
+    fn mpls_unresolved_explicit_imposition_interface_stays_inactive_19669() {
+        let dst_v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+        let alt_nh = Some(IpAddr::V4(Ipv4Addr::new(10, 0, 99, 2)));
+
+        let snap_absent = ConfigSnapshot {
+            interfaces: vec![
+                InterfaceSnapshot {
+                    name: "ge-0/0/1.0".into(),
+                    linux_name: "ge-0-0-1".into(),
+                    ifindex: 10,
+                    hardware_addr: "02:00:00:00:00:0a".into(),
+                    mtu: 1500,
+                    admin_disabled: true,
+                    family_mpls: true,
+                    ..Default::default()
+                },
+                InterfaceSnapshot {
+                    name: "ge-0/0/2.0".into(),
+                    linux_name: "ge-0-0-2".into(),
+                    ifindex: 20,
+                    hardware_addr: "02:00:00:00:00:0b".into(),
+                    mtu: 1500,
+                    family_mpls: true,
+                    ..Default::default()
+                },
+            ],
+            mpls: Some(MplsConfigSnapshot {
+                enabled_interfaces: vec!["ge-0/0/1.0".into(), "ge-0/0/2.0".into()],
+                imposition_routes: vec![
+                    MplsImpositionRouteSnapshot {
+                        table: "inet.0".into(),
+                        destination: "192.0.2.0/24".into(),
+                        egress_interface: "ge-0/0/1.0".into(),
+                        out_labels: vec![1000],
+                        ..Default::default()
+                    },
+                    MplsImpositionRouteSnapshot {
+                        table: "inet.0".into(),
+                        destination: "198.51.100.0/24".into(),
+                        next_hop: "10.0.0.2@ge-0/0/1.0".into(),
+                        out_labels: vec![1001],
+                        ..Default::default()
+                    },
+                    MplsImpositionRouteSnapshot {
+                        table: "inet.0".into(),
+                        destination: "203.0.113.0/24".into(),
+                        next_hop: "10.0.99.2".into(),
+                        out_labels: vec![1002],
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let fwd_absent = build_forwarding_state(&snap_absent);
+        assert!(
+            fwd_absent
+                .mpls
+                .lookup_imposition(dst_v4, 0, 20, alt_nh)
+                .is_none(),
+            "unresolved explicit egress_interface must stay inactive and never match alternate egress 20"
+        );
+        assert!(
+            fwd_absent
+                .mpls
+                .lookup_imposition(
+                    IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
+                    0,
+                    20,
+                    Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
+                )
+                .is_none(),
+            "unresolved @interface suffix must stay inactive and never match alternate egress 20"
+        );
+        assert_eq!(
+            fwd_absent
+                .mpls
+                .lookup_imposition(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), 0, 20, alt_nh)
+                .expect("genuinely unspecified egress_interface remains active")
+                .out_labels
+                .as_slice(),
+            &[1002]
+        );
+
+        let mut snap_restored = snap_absent;
+        snap_restored.interfaces[0].admin_disabled = false;
+        let fwd_restored = build_forwarding_state(&snap_restored);
+        assert_eq!(
+            fwd_restored
+                .mpls
+                .lookup_imposition(dst_v4, 0, 10, alt_nh)
+                .expect("restored ge-0/0/1.0 must resume labeling")
+                .out_labels
+                .as_slice(),
+            &[1000]
+        );
+        assert!(
+            fwd_restored
+                .mpls
+                .lookup_imposition(dst_v4, 0, 20, alt_nh)
+                .is_none(),
+            "restored ge-0/0/1.0 rule must still not impose on alternate egress 20"
+        );
+        assert!(
+            fwd_restored
+                .mpls
+                .lookup_imposition(dst_v4, 0, 0, alt_nh)
+                .is_none(),
+            "egress_ifindex=0 must not match a positive rule.egress_ifindex"
         );
     }
 }
