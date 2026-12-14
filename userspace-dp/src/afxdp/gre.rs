@@ -1706,10 +1706,33 @@ fn encapsulate_native_gre_frame_inner(
     let dst_mac = decision.resolution.neighbor_mac?;
     let src_mac = decision.resolution.src_mac?;
     let vlan_id = decision.resolution.tx_vlan_id;
-    let qinq_tag = forwarding
-        .parity
-        .qinq_egress_tag(decision.resolution.egress_ifindex)
-        .or_else(|| forwarding.parity.qinq_egress_tag(decision.resolution.tx_ifindex));
+    let qinq_tag = if forwarding.parity.qinq_egress.is_empty() {
+        None
+    } else {
+        // #19726: GRE over a stacked QinQ unit records the tunnel logical
+        // ifindex in `egress_ifindex`, the physical parent in `tx_ifindex`,
+        // and the QinQ synthetic transport unit in `outer_egress_ifindex`.
+        // Query the resolved outer L3 egress first so the stacked S+C tag
+        // entry keyed by the QinQ unit is always found.
+        let outer_ifx = if decision.resolution.outer_egress_ifindex > 0 {
+            decision.resolution.outer_egress_ifindex
+        } else {
+            crate::afxdp::forwarding::outer_neighbor_ifindex(forwarding, None, &decision.resolution)
+        };
+        forwarding
+            .parity
+            .qinq_egress_tag(outer_ifx)
+            .or_else(|| {
+                forwarding
+                    .parity
+                    .qinq_egress_tag(decision.resolution.egress_ifindex)
+            })
+            .or_else(|| {
+                forwarding
+                    .parity
+                    .qinq_egress_tag(decision.resolution.tx_ifindex)
+            })
+    };
     let outer_eth_len = crate::afxdp::frame::qinq::eth_header_len_with_qinq(vlan_id, qinq_tag);
     let inner_l3 = frame_l3_offset(inner_frame).or_else(|| {
         crate::afxdp::frame::nibble_trusted_stamp(

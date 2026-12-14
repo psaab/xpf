@@ -2052,3 +2052,6 @@ mod tests_evpn_local_export_19809;
 #[cfg(test)]
 #[path = "tests_mpls_sync_19810.rs"]
 mod tests_mpls_sync_19810;
+#[cfg(test)]
+#[path = "tests_qinq_wcmp_19726.rs"]
+mod tests_qinq_wcmp_19726;
