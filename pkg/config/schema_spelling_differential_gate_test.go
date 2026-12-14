@@ -705,6 +705,8 @@ var gateLBLeafPairs19580 = map[string][]gateValuePair{
 	"services load-balancer vip <*> protocol":        {{"lbproto", "tcp", "udp"}},
 	"services load-balancer vip <*> mode":            {{"lbmode", "dnat", "dsr-l2"}},
 	"services load-balancer vip <*> backend <*> mac": {{"lbmac", "02:00:00:00:00:11", "02:00:00:00:00:12"}},
+	"services tailscale control-protocol":            {{"tsproto", "ts2021", "http"}},
+	"interfaces <*> tailscale control-protocol":      {{"tsproto", "ts2021", "http"}},
 }
 
 // gateValuePairsForLeaf returns the value pairs the gate probes g with.

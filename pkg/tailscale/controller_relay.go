@@ -123,8 +123,24 @@ type idleConnCloser interface {
 	CloseIdleConnections()
 }
 
+func closeIdleControlClient(ctrl ControlClient) {
+	if ctrl == nil {
+		return
+	}
+	if closer, ok := ctrl.(idleConnCloser); ok {
+		closer.CloseIdleConnections()
+	}
+}
+
 func closeControlClient(ctrl ControlClient) {
-	if closer, ok := ctrl.(idleConnCloser); ok && ctrl != nil {
+	if ctrl == nil {
+		return
+	}
+	if closer, ok := ctrl.(io.Closer); ok {
+		_ = closer.Close()
+		return
+	}
+	if closer, ok := ctrl.(idleConnCloser); ok {
 		closer.CloseIdleConnections()
 	}
 }
@@ -141,62 +157,90 @@ func (c *Controller) activeDERPTransportLocked() (DERPTransport, bool) {
 	return nil, false
 }
 
-// attachControlDERPLocked binds a coordinator-provided DERP transport when no
-// explicit DERPRelay/DERPTransport was injected and DERPRegions are advertised.
-// Returns any replaced transport that the caller MUST close after releasing c.mu.
-// Caller holds c.mu.
-func (c *Controller) attachControlDERPLocked(ctrl ControlClient, regions []DERPRegion) DERPTransport {
-	if c.derp != nil || c.derpExplicit {
-		return nil
+// syncControlDERP binds or updates a coordinator-provided DERP transport outside
+// c.mu (serialized by c.opMu) so NetworkDERPClient lifecycle and control-client
+// locks never nest inside c.mu.
+func (c *Controller) syncControlDERP(ctrl ControlClient, regions []DERPRegion) {
+	c.mu.Lock()
+	if c.derp != nil || c.derpExplicit || !c.haActive || c.control != ctrl {
+		c.mu.Unlock()
+		return
 	}
+	existingTr := c.derpTransport
+	nodePriv := c.nodePriv
+	nodePub := c.nodePub
+	derpTLS := c.derpTLSConfig
+	c.mu.Unlock()
+
+	var (
+		nextTr     DERPTransport
+		replaceTr  bool
+		closeStale DERPTransport
+	)
+
 	if len(regions) == 0 || ctrl == nil {
-		old := c.derpTransport
-		c.derpTransport = nil
-		return old
-	}
-	if ind, ok := ctrl.(networkDERPIndicator); ok && ind.UsesNetworkDERP() {
-		if _, usable := SelectHomeDERPRegion(regions, 0); usable && !c.nodePriv.IsZero() && !c.nodePub.IsZero() {
-			if existing, ok := c.derpTransport.(*NetworkDERPClient); ok && existing != nil && existing.nodePub == c.nodePub {
+		replaceTr = true
+		nextTr = nil
+	} else if ind, ok := ctrl.(networkDERPIndicator); ok && ind.UsesNetworkDERP() {
+		home, usable := SelectHomeDERPRegion(regions, 0)
+		if usable {
+			if pd, ok := ctrl.(interface{ SetPreferredDERP(uint16) }); ok {
+				pd.SetPreferredDERP(home.RegionID)
+			}
+			if existing, ok := existingTr.(*NetworkDERPClient); ok && existing != nil && existing.nodePub == nodePub {
 				existing.UpdateRegions(regions)
-				return nil
+				return
 			}
-			nc, err := NewNetworkDERPClient(DERPClientConfig{
-				NodePriv:  c.nodePriv,
-				NodePub:   c.nodePub,
-				Regions:   regions,
-				TLSConfig: c.derpTLSConfig,
-			})
-			if err != nil {
-				c.lastErr = SanitizeError(err.Error())
-				return nil
+			if !nodePriv.IsZero() && !nodePub.IsZero() {
+				nc, err := NewNetworkDERPClient(DERPClientConfig{
+					NodePriv:  nodePriv,
+					NodePub:   nodePub,
+					Regions:   regions,
+					TLSConfig: derpTLS,
+				})
+				if err != nil {
+					c.recordError(err)
+					return
+				}
+				replaceTr = true
+				nextTr = nc
 			}
-			old := c.derpTransport
-			c.derpTransport = nc
-			return old
+		} else {
+			// All regions avoided or no usable DERP endpoints: tear down network DERP.
+			if existing, ok := existingTr.(*NetworkDERPClient); ok && existing != nil {
+				existing.UpdateRegions(regions)
+			}
+			replaceTr = true
+			nextTr = nil
 		}
-		return nil
-	}
-	if provider, ok := ctrl.(derpTransportProvider); ok {
-		if _, isNet := c.derpTransport.(*NetworkDERPClient); isNet {
-			old := c.derpTransport
+	} else if provider, ok := ctrl.(derpTransportProvider); ok {
+		if _, isNet := existingTr.(*NetworkDERPClient); isNet || existingTr == nil {
 			tr := provider.DERPTransport()
 			if ht, ok := tr.(*httpDERPTransport); ok {
 				ht.SetReady(true)
 			}
-			c.derpTransport = tr
-			return old
-		}
-		if c.derpTransport == nil {
-			tr := provider.DERPTransport()
-			if ht, ok := tr.(*httpDERPTransport); ok {
-				ht.SetReady(true)
-			}
-			c.derpTransport = tr
-		} else if ht, ok := c.derpTransport.(*httpDERPTransport); ok {
+			replaceTr = true
+			nextTr = tr
+		} else if ht, ok := existingTr.(*httpDERPTransport); ok {
 			ht.SetReady(true)
 		}
 	}
-	return nil
+
+	if !replaceTr {
+		return
+	}
+	c.mu.Lock()
+	if c.derp != nil || c.derpExplicit || !c.haActive || c.control != ctrl {
+		c.mu.Unlock()
+		closeDERPTransport(nextTr)
+		return
+	}
+	closeStale = c.derpTransport
+	c.derpTransport = nextTr
+	c.mu.Unlock()
+	if closeStale != nextTr {
+		closeDERPTransport(closeStale)
+	}
 }
 
 // recordPeerDERPActiveLocked stamps recent DERP traffic for peerPubHex while
@@ -319,7 +363,7 @@ func (c *Controller) DrainDERPRelay(ctx context.Context, max int) (int, error) {
 		if len(f.Payload) == 0 {
 			continue
 		}
-		if f.FromPubHex != "" {
+		if f.FromPubHex != "" && c.isKnownPeer(f.FromPubHex) {
 			c.mu.Lock()
 			c.recordPeerDERPActiveLocked(f.FromPubHex, now)
 			c.mu.Unlock()

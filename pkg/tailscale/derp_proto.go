@@ -35,10 +35,10 @@ const (
 	DERPFrameNotePreferred byte = 0x07 // 1B: 0x01 preferred (home), 0x00 non-home
 	DERPFramePeerGone      byte = 0x08 // 32B peer pubkey (+ optional 1B reason)
 	DERPFramePeerPresent   byte = 0x09 // 32B peer pubkey (+ optional metadata)
-	DERPFrameHealth        byte = 0x10 // UTF-8 health message
-	DERPFrameRestarting    byte = 0x11 // 4B BE reconnectInMs + 4B BE tryForMs
 	DERPFramePing          byte = 0x12 // 8B opaque ping token
 	DERPFramePong          byte = 0x13 // 8B echoed pong token
+	DERPFrameHealth        byte = 0x14 // UTF-8 health message
+	DERPFrameRestarting    byte = 0x15 // 4B BE reconnectInMs + 4B BE tryForMs
 )
 
 // DERPClientInfo is encrypted inside FrameClientInfo via NaCl box.
@@ -244,6 +244,9 @@ func ParseDERPSendPacket(payload []byte) (Key, []byte, error) {
 	}
 	var dst Key
 	copy(dst[:], payload[:32])
+	if dst.IsZero() {
+		return Key{}, nil, errors.New("tailscale derp: zero destination public key in FrameSendPacket")
+	}
 	return dst, payload[32:], nil
 }
 
@@ -265,6 +268,9 @@ func ParseDERPRecvPacket(payload []byte) (Key, []byte, error) {
 	}
 	var src Key
 	copy(src[:], payload[:32])
+	if src.IsZero() {
+		return Key{}, nil, errors.New("tailscale derp: zero source public key in FrameRecvPacket")
+	}
 	return src, payload[32:], nil
 }
 

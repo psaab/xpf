@@ -10,10 +10,11 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"net"
 	"net/http"
@@ -28,6 +29,7 @@ import (
 	"time"
 
 	"github.com/psaab/xpf/pkg/config"
+	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/net/http2"
 )
 
@@ -90,16 +92,17 @@ func (s *mockTS2021Stream) closeKill() {
 }
 
 type mockTS2021Server struct {
-	serverPriv   Key
-	serverPub    Key
-	requiredAuth string
-	useTLS       bool
-	srvTLS       *tls.Config
-	clientTLS    *tls.Config
-	ln           net.Listener
-	httpSrv      *http.Server
-	url          string
-	wg           sync.WaitGroup
+	serverPriv     Key
+	serverPub      Key
+	requiredAuth   string
+	useTLS         bool
+	sendEarlyNoise atomic.Bool
+	srvTLS         *tls.Config
+	clientTLS      *tls.Config
+	ln             net.Listener
+	httpSrv        *http.Server
+	url            string
+	wg             sync.WaitGroup
 
 	mu              sync.Mutex
 	nextNodeID      uint64
@@ -224,6 +227,12 @@ func (s *mockTS2021Server) DropAllStreams() {
 	s.mu.Unlock()
 }
 
+func (s *mockTS2021Server) ActiveStreamCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.streams)
+}
+
 func (s *mockTS2021Server) handleKey(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -298,6 +307,13 @@ func (s *mockTS2021Server) handleTS2021Upgrade(w http.ResponseWriter, r *http.Re
 			s.mu.Unlock()
 			_ = noiseConn.Close()
 		}()
+		if s.sendEarlyNoise.Load() {
+			if err := writeTS2021EarlyNoise(noiseConn, map[string]any{
+				"NodeKeyChallengeComplete": true,
+			}); err != nil {
+				return
+			}
+		}
 		h2Srv := &http2.Server{}
 		h2Srv.ServeConn(noiseConn, &http2.ServeConnOpts{Handler: h2Mux})
 	}()
@@ -559,8 +575,10 @@ func TestTS2021NoiseHandshakeRecordFramingAndTamperRejection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln2.Close()
+	var ln2WG sync.WaitGroup
+	ln2WG.Add(1)
 	go func() {
+		defer ln2WG.Done()
 		raw, err := ln2.Accept()
 		if err != nil {
 			return
@@ -578,8 +596,11 @@ func TestTS2021NoiseHandshakeRecordFramingAndTamperRejection(t *testing.T) {
 	if _, err := dialTS2021Noise(ctx, "http://"+ln2.Addr().String(), wrongPub, cliPriv, cliPub, 107, nil); err == nil {
 		t.Fatal("expected Noise IK handshake failure with wrong server static key")
 	}
+	_ = ln2.Close()
+	ln2WG.Wait()
 
-	// Tampered ciphertext byte inside a transport record MUST fail AEAD decryption.
+	// Tampered ciphertext byte inside a transport record MUST fail AEAD decryption
+	// AND permanently poison the rxCipher so subsequent reads fail too.
 	c1, c2 := net.Pipe()
 	defer c1.Close()
 	defer c2.Close()
@@ -598,39 +619,86 @@ func TestTS2021NoiseHandshakeRecordFramingAndTamperRejection(t *testing.T) {
 		acceptConn = ac
 		acceptDone <- err
 	}()
-	// Perform Noise IK client handshake over pipe via a quick helper write.
-	hsCli, err := dialTS2021OverPipe(c1, srvPub, cliPriv, cliPub, 100)
+	hsCli, err := dialTS2021OverPipe(c1, srvPub, cliPriv, cliPub, 106)
 	if err != nil {
 		t.Fatalf("dialTS2021OverPipe: %v", err)
 	}
 	if err := <-acceptDone; err != nil {
 		t.Fatalf("acceptTS2021Noise over pipe: %v", err)
 	}
-	// Send a tampered record directly to hsCli.conn by flipping a byte in raw ciphertext.
 	tamperDone := make(chan error, 1)
 	go func() {
 		buf := make([]byte, 64)
 		_, rerr := acceptConn.Read(buf)
 		tamperDone <- rerr
 	}()
-	// Encrypt one valid frame, flip a byte in its ciphertext, and write raw bytes.
-	rawFrame := make([]byte, 3, 3+5+16)
+	rawFrame := make([]byte, ts2021HeaderSize, ts2021HeaderSize+5+chacha20poly1305.Overhead)
 	rawFrame[0] = ts2021MsgRecord
-	ct, err := hsCli.sendCS.Encrypt(rawFrame, nil, []byte("hello"))
+	ct, err := hsCli.txCipher.seal(rawFrame, []byte("hello"))
 	if err != nil {
-		t.Fatalf("encrypt for tamper test: %v", err)
+		t.Fatalf("seal for tamper test: %v", err)
 	}
-	ct[1] = byte((len(ct) - 3) >> 8)
-	ct[2] = byte(len(ct) - 3)
+	ct[1] = byte((len(ct) - ts2021HeaderSize) >> 8)
+	ct[2] = byte(len(ct) - ts2021HeaderSize)
 	ct[len(ct)-1] ^= 0xff // corrupt Poly1305 tag
 	_, _ = hsCli.conn.Write(ct)
 	if err := <-tamperDone; err == nil {
 		t.Fatal("expected AEAD decryption failure on tampered Noise transport record")
 	}
+	// Permanent cipher poisoning: subsequent Read must still fail immediately.
+	if _, err := acceptConn.Read(make([]byte, 8)); err == nil {
+		t.Fatal("expected poisoned rxCipher to reject subsequent reads")
+	}
+}
+
+func TestTS2021BigEndianNonceWireVectorAndKeyPrefixValidation(t *testing.T) {
+	// Pin real Tailscale controlbase big-endian nonce wire format:
+	// record #1 uses nonce [0..0], record #2 (n=1) MUST use 000000000000000000000001.
+	var key [32]byte
+	for i := range key {
+		key[i] = byte(0x10 + i)
+	}
+	aead, err := chacha20poly1305.New(key[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := &ts2021Cipher{aead: aead, nonce: 0}
+	if _, err := tx.seal(nil, []byte("rec0")); err != nil {
+		t.Fatalf("seal rec0: %v", err)
+	}
+	ct1, err := tx.seal(nil, []byte("rec1"))
+	if err != nil {
+		t.Fatalf("seal rec1: %v", err)
+	}
+	wantBE, _ := hex.DecodeString("000000000000000000000001")
+	plain, err := aead.Open(nil, wantBE, ct1, nil)
+	if err != nil || string(plain) != "rec1" {
+		t.Fatalf("record #2 did not authenticate under BE nonce 000000000000000000000001: plain=%q err=%v", plain, err)
+	}
+	wrongLE, _ := hex.DecodeString("000000000100000000000000")
+	if _, err := aead.Open(nil, wrongLE, ct1, nil); err == nil {
+		t.Fatal("record #2 unexpectedly authenticated under little-endian nonce")
+	}
+	// Nonce exhaustion at math.MaxUint64 fails closed.
+	tx.nonce = math.MaxUint64
+	if _, err := tx.seal(nil, []byte("overflow")); err == nil {
+		t.Fatal("expected nonce exhaustion error at MaxUint64")
+	}
+
+	// Strict key prefix validation: reject privkey: and mismatched public prefixes.
+	_, pub, _ := GenerateKeypair()
+	if _, err := parseTypedKeyWithPrefix("privkey:"+pub.Hex(), ""); err == nil {
+		t.Fatal("expected privkey: to be rejected")
+	}
+	if _, err := parseTypedKeyWithPrefix("nodekey:"+pub.Hex(), "mkey:"); err == nil {
+		t.Fatal("expected mismatched prefix nodekey: when expecting mkey:")
+	}
+	if got, err := parseTypedKeyWithPrefix("mkey:"+pub.Hex(), "mkey:"); err != nil || got != pub {
+		t.Fatalf("valid mkey: rejected: err=%v", err)
+	}
 }
 
 func dialTS2021OverPipe(conn net.Conn, srvPub, cliPriv, cliPub Key, capVer uint16) (*ts2021Conn, error) {
-	// Start a tiny local listener isn't needed; craft the exact HTTP upgrade + Noise IK init over conn.
 	privCopy := append([]byte(nil), cliPriv[:]...)
 	pubCopy := append([]byte(nil), cliPub[:]...)
 	defer clear(privCopy)
@@ -672,17 +740,29 @@ func dialTS2021OverPipe(conn net.Conn, srvPub, cliPriv, cliPub Key, capVer uint1
 	if err != nil {
 		return nil, err
 	}
-	return &ts2021Conn{conn: conn, br: br, peerStatic: srvPub, capVer: capVer, sendCS: csSend, recvCS: csRecv}, nil
+	txC, err := newTS2021CipherFromNoise(csSend)
+	if err != nil {
+		return nil, err
+	}
+	rxC, err := newTS2021CipherFromNoise(csRecv)
+	if err != nil {
+		return nil, err
+	}
+	return &ts2021Conn{conn: conn, br: br, peerStatic: srvPub, capVer: capVer, txCipher: txC, rxCipher: rxC}, nil
 }
 
 func TestTS2021ControlClientRegisterStreamDeltasRoutesAndDeregister(t *testing.T) {
+	// Run against EarlyNoise-enabled server (matching real Tailscale SaaS & Headscale).
 	srv := newMockTS2021Server(t, "tskey-real-secret", true)
+	srv.sendEarlyNoise.Store(true)
 	defer srv.Close()
 
-	// Seed an initial DERPMap and one existing peer.
+	// Seed DERPMap with IPv4="none" IPv6-only region + normal region, and peers including an expired KeyExpiry peer.
 	_, peer1Pub, _ := GenerateKeypair()
 	_, peer1Disco, _ := GenerateKeypair()
+	_, expiredPeerPub, _ := GenerateKeypair()
 	onlineTrue := true
+	pastExpiry := time.Now().Add(-time.Hour)
 	srv.SetDERPMap(&ts2021DERPMap{
 		Regions: map[int]*ts2021DERPRegion{
 			1: {
@@ -694,6 +774,20 @@ func TestTS2021ControlClientRegisterStreamDeltasRoutesAndDeregister(t *testing.T
 					RegionID: 1,
 					HostName: "derp1.example.com",
 					IPv4:     "198.51.100.1",
+					DERPPort: 443,
+					STUNPort: 3478,
+				}},
+			},
+			2: {
+				RegionID:   2,
+				RegionCode: "v6only",
+				RegionName: "IPv6 Only",
+				Nodes: []*ts2021DERPNode{{
+					Name:     "2a",
+					RegionID: 2,
+					HostName: "derp2.example.com",
+					IPv4:     "none",
+					IPv6:     "2001:db8::2",
 					DERPPort: 443,
 					STUNPort: 3478,
 				}},
@@ -710,6 +804,14 @@ func TestTS2021ControlClientRegisterStreamDeltasRoutesAndDeregister(t *testing.T
 		Endpoints:  []netip.AddrPort{netip.MustParseAddrPort("203.0.113.100:41641")},
 		DERP:       "127.3.3.40:1",
 		Online:     &onlineTrue,
+	})
+	srv.AddPeer(&ts2021Node{
+		ID:        101,
+		Name:      "expired-peer.tailnet.ts.net.",
+		Key:       formatTypedKey("nodekey:", expiredPeerPub),
+		Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.101/32")},
+		KeyExpiry: &pastExpiry,
+		Online:    &onlineTrue,
 	})
 
 	machPriv, machPub, _ := GenerateKeypair()
@@ -762,10 +864,13 @@ func TestTS2021ControlClientRegisterStreamDeltasRoutesAndDeregister(t *testing.T
 		t.Fatalf("Self.TailnetIPs = %v, want 2", m.Self.TailnetIPs)
 	}
 	if len(m.Peers) != 1 || m.Peers[0].PublicKeyHex != peer1Pub.Hex() || m.Peers[0].DERPRegion != 1 {
-		t.Fatalf("unexpected initial peers: %+v", m.Peers)
+		t.Fatalf("unexpected initial peers (expired KeyExpiry peer must be skipped): %+v", m.Peers)
 	}
-	if len(m.DERPRegions) != 1 || m.DERPRegions[0].RegionID != 1 || m.DERPRegions[0].DERPPort != 443 {
+	if len(m.DERPRegions) != 2 || m.DERPRegions[0].RegionID != 1 || m.DERPRegions[0].DERPPort != 443 {
 		t.Fatalf("unexpected DERPRegions: %+v", m.DERPRegions)
+	}
+	if m.DERPRegions[1].IPv4 != "" || m.DERPRegions[1].IPv6 != "2001:db8::2" {
+		t.Fatalf("expected IPv4=\"none\" sentinel cleared and IPv6 preserved: %+v", m.DERPRegions[1])
 	}
 
 	srv.mu.Lock()
@@ -1047,6 +1152,125 @@ func TestAutoControlClientProtocolDetectionAndOverrides(t *testing.T) {
 	if forcedHTTP.ResolvedProtocol() != "http" {
 		t.Fatalf("forcedHTTP ResolvedProtocol = %q, want http", forcedHTTP.ResolvedProtocol())
 	}
+
+	// 5. Explicit override: "ts2021" against lab LocalControlServer fails closed!
+	forcedTS := NewAutoControlClientWithProtocol(labSrv.URL(), "ts2021")
+	defer forcedTS.CloseIdleConnections()
+	if _, err := forcedTS.Register(ctx, RegisterRequest{
+		Hostname:     "forced-ts",
+		PublicKeyHex: nodePub.Hex(),
+		AuthKey:      "lab-secret",
+	}); err == nil {
+		t.Fatal("expected forced ts2021 mode to fail closed against lab HTTP server")
+	}
+
+	// 6. Non-loopback plaintext http:// MUST be refused by TS2021ControlClient.
+	if _, err := NewTS2021ControlClient("http://example.com").Register(ctx, RegisterRequest{
+		Hostname:     "non-loopback",
+		PublicKeyHex: nodePub.Hex(),
+	}); err == nil {
+		t.Fatal("expected non-loopback plaintext http:// to be refused")
+	}
+
+	// 7. Auto mode must NOT downgrade to lab HTTP (and replay Bearer AuthKey) on HTTP 401/403 from /key.
+	authWall := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/register" {
+			t.Errorf("auto mode downgraded and replayed request to %s after 401 on /key", r.URL.Path)
+		}
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	}))
+	defer authWall.Close()
+	autoWall := NewAutoControlClient(authWall.URL)
+	defer autoWall.CloseIdleConnections()
+	if _, err := autoWall.Register(ctx, RegisterRequest{
+		Hostname:     "wall-gw",
+		PublicKeyHex: nodePub.Hex(),
+		AuthKey:      "never-replay-secret",
+	}); err == nil {
+		t.Fatal("expected error against 401 /key server")
+	}
+	if autoWall.ResolvedProtocol() != "" {
+		t.Fatalf("expected unresolved protocol after 401 on /key, got %q", autoWall.ResolvedProtocol())
+	}
+}
+
+func TestControllerPersistentHADemotionClosesTS2021StreamAndSignalsMapUpdate(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	srv := newMockTS2021Server(t, "tskey-ha-persist", false)
+	defer srv.Close()
+
+	stateDir := filepath.Join(t.TempDir(), "ha-persist-state")
+	cfg := &config.TailscaleConfig{
+		Interface:       "ts0",
+		Hostname:        "ha-persist-gw",
+		LoginServer:     srv.url,
+		ControlProtocol: "ts2021",
+		AuthKey:         config.NewSecret("tskey-ha-persist"),
+		StateDir:        stateDir,
+		Ephemeral:       false,
+		ListenPort:      41641,
+	}
+
+	ctrl := NewController()
+	defer ctrl.Stop(context.Background())
+
+	if err := ctrl.Reconcile(ctx, cfg, true); err != nil {
+		t.Fatalf("active Reconcile: %v", err)
+	}
+	machBefore := ctrl.MachineKey()
+	if srv.ActiveStreamCount() != 1 {
+		t.Fatalf("active streams = %d, want 1", srv.ActiveStreamCount())
+	}
+
+	// Push streaming delta and verify Controller.MapUpdateCh() wakes immediately.
+	_, peerPub, _ := GenerateKeypair()
+	online := true
+	srv.PushMapDelta(&ts2021MapResponse{
+		PeersChanged: []*ts2021Node{{
+			ID:        888,
+			Name:      "wakeup-peer",
+			Key:       formatTypedKey("nodekey:", peerPub),
+			Addresses: []netip.Prefix{netip.MustParsePrefix("100.64.0.88/32")},
+			Online:    &online,
+		}},
+	})
+	select {
+	case <-ctrl.MapUpdateCh():
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Controller.MapUpdateCh() wakeup")
+	}
+	if err := ctrl.SyncMap(ctx); err != nil {
+		t.Fatalf("SyncMap after wakeup: %v", err)
+	}
+	if len(ctrl.Status().Peers) != 1 || ctrl.Status().Peers[0].PublicKeyHex != peerPub.Hex() {
+		t.Fatalf("expected peer 888 after SyncMap, got %+v", ctrl.Status().Peers)
+	}
+
+	// HA active -> standby demotion on persistent node MUST close the ts2021 /machine/map stream!
+	if err := ctrl.Reconcile(ctx, cfg, false); err != nil {
+		t.Fatalf("standby demotion Reconcile: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if srv.ActiveStreamCount() == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if srv.ActiveStreamCount() != 0 {
+		t.Fatalf("expected 0 active ts2021 streams on HA standby, got %d", srv.ActiveStreamCount())
+	}
+
+	// Re-promotion back to active reuses exact same MachineKey and reopens the stream cleanly.
+	if err := ctrl.Reconcile(ctx, cfg, true); err != nil {
+		t.Fatalf("re-promotion Reconcile: %v", err)
+	}
+	if ctrl.MachineKey() != machBefore || srv.ActiveStreamCount() != 1 {
+		t.Fatalf("re-promotion state mismatch: sameMach=%v streams=%d",
+			ctrl.MachineKey() == machBefore, srv.ActiveStreamCount())
+	}
 }
 
 func TestPersistentMachineKeyAcrossRestartsAndLegacyUpgrade(t *testing.T) {
@@ -1138,5 +1362,4 @@ func TestPersistentMachineKeyAcrossRestartsAndLegacyUpgrade(t *testing.T) {
 	if err != nil || string(after) != badRaw {
 		t.Fatalf("corrupt identity file was overwritten: err=%v", err)
 	}
-	_ = errors.New // keep import tidy
 }

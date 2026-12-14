@@ -2,6 +2,7 @@ package tailscale
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/binary"
@@ -59,6 +60,7 @@ type mockDERPServer struct {
 	keepAlivesRx atomic.Uint64
 	pingsRx      atomic.Uint64
 	packetsFwd   atomic.Uint64
+	dropPings    atomic.Bool
 }
 
 func newMockDERPServer(t *testing.T) *mockDERPServer {
@@ -231,7 +233,7 @@ func (s *mockDERPServer) serveConn(conn net.Conn) {
 			s.keepAlivesRx.Add(1)
 		case DERPFramePing:
 			s.pingsRx.Add(1)
-			if len(payload) == 8 {
+			if !s.dropPings.Load() && len(payload) == 8 {
 				_ = peer.writeFrame(DERPFramePong, payload)
 			}
 		case DERPFramePong:
@@ -460,6 +462,103 @@ func TestNetworkDERPClientKeepAlivePingPongRestartingAndReconnect(t *testing.T) 
 	if cli.Stats().Reconnects <= prevReconn || !cli.Ready() {
 		t.Fatalf("expected reconnect after abrupt drop: prev=%d cur=%+v", prevReconn, cli.Stats())
 	}
+
+	// Ping-timeout watchdog: when server stops answering FramePing, client must
+	// close the wedged session after PingTimeout and reconnect cleanly.
+	srv.dropPings.Store(true)
+	prevReconn = cli.Stats().Reconnects
+	prevHandshakes := srv.handshakes.Load()
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if srv.handshakes.Load() > prevHandshakes {
+			srv.dropPings.Store(false)
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	srv.dropPings.Store(false)
+	if srv.handshakes.Load() <= prevHandshakes {
+		t.Fatalf("ping watchdog did not force reconnect: handshakes=%d prev=%d stats=%+v",
+			srv.handshakes.Load(), prevHandshakes, cli.Stats())
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cli.Ready() && cli.Stats().Reconnects > prevReconn {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !cli.Ready() || cli.Stats().Reconnects <= prevReconn {
+		t.Fatalf("client did not recover after ping watchdog reconnect: stats=%+v", cli.Stats())
+	}
+}
+
+func TestDERPProtoMalformedAndTamperRejection(t *testing.T) {
+	// Pin real Tailscale DERP v2 opcodes (0x14 Health, 0x15 Restarting).
+	if DERPFrameHealth != 0x14 || DERPFrameRestarting != 0x15 {
+		t.Fatalf("DERP v2 opcodes mismatch: Health=0x%02x Restarting=0x%02x, want 0x14/0x15",
+			DERPFrameHealth, DERPFrameRestarting)
+	}
+
+	// Bad magic and zero key in FrameServerKey.
+	if _, err := ParseDERPServerKey(append([]byte("BADMAGIC"), make([]byte, 32)...)); err == nil {
+		t.Fatal("expected ParseDERPServerKey to reject bad magic")
+	}
+	if _, err := ParseDERPServerKey(append([]byte(DERPMagic), make([]byte, 32)...)); err == nil {
+		t.Fatal("expected ParseDERPServerKey to reject zero server key")
+	}
+
+	// Zero keys in Send/Recv packets.
+	if _, _, err := ParseDERPRecvPacket(make([]byte, 40)); err == nil {
+		t.Fatal("expected ParseDERPRecvPacket to reject zero src key")
+	}
+	if _, _, err := ParseDERPSendPacket(make([]byte, 40)); err == nil {
+		t.Fatal("expected ParseDERPSendPacket to reject zero dst key")
+	}
+
+	// Tampered NaCl box in FrameClientInfo & FrameServerInfo.
+	srvPriv, srvPub, _ := GenerateKeypair()
+	cliPriv, cliPub, _ := GenerateKeypair()
+	defer srvPriv.Zero()
+	defer cliPriv.Zero()
+
+	var buf bytes.Buffer
+	if err := WriteDERPClientInfo(&buf, cliPriv, cliPub, srvPub, DERPClientInfo{Version: DERPProtocolVersion}); err != nil {
+		t.Fatal(err)
+	}
+	_, payload, err := ReadDERPFrame(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload[len(payload)-1] ^= 0xff
+	if _, _, err := OpenDERPClientInfo(payload, srvPriv); err == nil {
+		t.Fatal("expected OpenDERPClientInfo to reject tampered NaCl box")
+	}
+
+	buf.Reset()
+	if err := WriteDERPServerInfo(&buf, srvPriv, cliPub, DERPServerInfo{Version: DERPProtocolVersion}); err != nil {
+		t.Fatal(err)
+	}
+	_, payload, err = ReadDERPFrame(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload[len(payload)-1] ^= 0xff
+	if _, err := OpenDERPServerInfo(payload, cliPriv, srvPub); err == nil {
+		t.Fatal("expected OpenDERPServerInfo to reject tampered NaCl box")
+	}
+
+	// Oversized frame header (> DERPMaxFrameSize) and truncated frame must fail.
+	var hdr [5]byte
+	hdr[0] = DERPFrameRecvPacket
+	binary.BigEndian.PutUint32(hdr[1:5], DERPMaxFrameSize+1)
+	if _, _, err := ReadDERPFrame(bytes.NewReader(hdr[:])); err == nil {
+		t.Fatal("expected ReadDERPFrame to reject oversized frame length")
+	}
+	binary.BigEndian.PutUint32(hdr[1:5], 100)
+	if _, _, err := ReadDERPFrame(bytes.NewReader(append(hdr[:], make([]byte, 10)...))); err == nil {
+		t.Fatal("expected ReadDERPFrame to reject truncated frame")
+	}
 }
 
 func TestNetworkDERPClientHomeRegionSelectionAndFailover(t *testing.T) {
@@ -482,8 +581,6 @@ func TestNetworkDERPClientHomeRegionSelectionAndFailover(t *testing.T) {
 	// Live failover: region 10 is dead/closed port, region 20 is healthy mockDERPServer.
 	srv20 := newMockDERPServer(t)
 	defer srv20.Close()
-	srv30 := newMockDERPServer(t)
-	defer srv30.Close()
 
 	// Allocate a guaranteed-closed loopback port for dead region 10.
 	deadLn, err := net.Listen("tcp", "127.0.0.1:0")
@@ -567,6 +664,26 @@ func TestNetworkDERPClientSendQueueBulkSheddingAndDiscoPriority(t *testing.T) {
 	}
 	if q.discoEvictions.Load() != 2 {
 		t.Fatalf("discoEvictions = %d, want 2", q.discoEvictions.Load())
+	}
+
+	// pop() MUST dequeue DISCO frames BEFORE older queued bulk frames!
+	first, ok := q.pop()
+	if !ok || !first.isDisco {
+		t.Fatalf("expected pop() to prioritize DISCO frame first, got ok=%v isDisco=%v", ok, first.isDisco)
+	}
+
+	// Fill all 8 slots with DISCO; a 9th DISCO must fail cleanly and increment droppedPackets.
+	qFull := newDERPSendQueue(8, true)
+	for i := range 8 {
+		if err := qFull.enqueue(dst, discoPayload); err != nil {
+			t.Fatalf("DISCO slot %d failed: %v", i, err)
+		}
+	}
+	if err := qFull.enqueue(dst, discoPayload); err == nil {
+		t.Fatal("expected 9th DISCO on full all-DISCO queue to fail")
+	}
+	if qFull.droppedPackets.Load() != 1 {
+		t.Fatalf("droppedPackets = %d, want 1", qFull.droppedPackets.Load())
 	}
 }
 
@@ -751,5 +868,4 @@ func TestControllerEndToEndTS2021AndNetworkDERPWithUserspaceDP(t *testing.T) {
 	if err := ctrl.RelayViaDERPContext(ctx, peerPub.Hex(), wgOut); err == nil {
 		t.Fatal("expected RelayViaDERPContext to fail on HA standby")
 	}
-	_ = netip.Addr{} // keep import tidy
 }

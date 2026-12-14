@@ -42,13 +42,19 @@ type ts2021RegisterAuth struct {
 	AuthKey   string `json:"AuthKey,omitempty"`
 }
 
-// ts2021Hostinfo carries node identity and advertised subnet routes.
+// ts2021NetInfo reports node DERP preference inside Hostinfo.
+type ts2021NetInfo struct {
+	PreferredDERP int `json:"PreferredDERP,omitempty"`
+}
+
+// ts2021Hostinfo carries node identity, preferred DERP, and advertised subnet routes.
 type ts2021Hostinfo struct {
 	Hostname    string         `json:"Hostname,omitempty"`
 	OS          string         `json:"OS,omitempty"`
 	OSVersion   string         `json:"OSVersion,omitempty"`
 	IPNVersion  string         `json:"IPNVersion,omitempty"`
 	RoutableIPs []netip.Prefix `json:"RoutableIPs,omitempty"`
+	NetInfo     *ts2021NetInfo `json:"NetInfo,omitempty"`
 }
 
 // ts2021RegisterRequest matches tailcfg.RegisterRequest sent to POST /machine/register.
@@ -98,6 +104,7 @@ type ts2021Node struct {
 	Hostinfo   *ts2021Hostinfo  `json:"Hostinfo,omitempty"`
 	Online     *bool            `json:"Online,omitempty"`
 	LastSeen   *time.Time       `json:"LastSeen,omitempty"`
+	KeyExpiry  *time.Time       `json:"KeyExpiry,omitempty"`
 	Expired    bool             `json:"Expired,omitempty"`
 }
 
@@ -110,6 +117,7 @@ type ts2021PeerChange struct {
 	Endpoints  []netip.AddrPort `json:"Endpoints,omitempty"`
 	DERPRegion int              `json:"DERPRegion,omitempty"`
 	LastSeen   *time.Time       `json:"LastSeen,omitempty"`
+	KeyExpiry  *time.Time       `json:"KeyExpiry,omitempty"`
 }
 
 // ts2021DERPMap matches tailcfg.DERPMap in MapResponse.
@@ -209,6 +217,13 @@ type ts2021NetmapState struct {
 	mapVersion  uint64
 }
 
+func isTS2021NodeExpired(expired bool, keyExpiry *time.Time, now time.Time) bool {
+	if expired {
+		return true
+	}
+	return keyExpiry != nil && !keyExpiry.IsZero() && !keyExpiry.After(now)
+}
+
 func (s *ts2021NetmapState) applyDelta(resp *ts2021MapResponse) bool {
 	if resp == nil {
 		return false
@@ -222,6 +237,7 @@ func (s *ts2021NetmapState) applyDelta(resp *ts2021MapResponse) bool {
 		len(resp.PeersChangedPatch) == 0 {
 		return false
 	}
+	now := time.Now()
 	if s.peersByID == nil {
 		s.peersByID = make(map[uint64]PeerInfo)
 	}
@@ -231,7 +247,7 @@ func (s *ts2021NetmapState) applyDelta(resp *ts2021MapResponse) bool {
 	if resp.Peers != nil {
 		next := make(map[uint64]PeerInfo, len(resp.Peers))
 		for _, n := range resp.Peers {
-			if n == nil || n.Expired {
+			if n == nil || isTS2021NodeExpired(n.Expired, n.KeyExpiry, now) {
 				continue
 			}
 			p := ts2021NodeToPeerInfo(n)
@@ -246,7 +262,7 @@ func (s *ts2021NetmapState) applyDelta(resp *ts2021MapResponse) bool {
 		if n == nil {
 			continue
 		}
-		if n.Expired {
+		if isTS2021NodeExpired(n.Expired, n.KeyExpiry, now) {
 			delete(s.peersByID, n.ID)
 			continue
 		}
@@ -263,17 +279,21 @@ func (s *ts2021NetmapState) applyDelta(resp *ts2021MapResponse) bool {
 		if patch == nil {
 			continue
 		}
+		if isTS2021NodeExpired(false, patch.KeyExpiry, now) {
+			delete(s.peersByID, patch.NodeID)
+			continue
+		}
 		p, ok := s.peersByID[patch.NodeID]
 		if !ok {
 			continue
 		}
 		if patch.Key != "" {
-			if k, err := parseTypedKey(patch.Key); err == nil {
+			if k, err := parseTypedKeyWithPrefix(patch.Key, "nodekey:"); err == nil {
 				p.PublicKeyHex = k.Hex()
 			}
 		}
 		if patch.DiscoKey != "" {
-			if k, err := parseTypedKey(patch.DiscoKey); err == nil {
+			if k, err := parseTypedKeyWithPrefix(patch.DiscoKey, "discokey:"); err == nil {
 				p.DiscoKeyHex = k.Hex()
 			}
 		}
@@ -354,17 +374,38 @@ type TS2021ControlClient struct {
 	noiseConn *ts2021Conn
 	h2Conn    *http2.ClientConn
 
-	mu          sync.RWMutex
-	machinePriv Key
-	machinePub  Key
-	serverPub   Key
-	lastReg     RegisterRequest
-	netmap      ts2021NetmapState
-	onMapUpdate func()
-	stream      ts2021StreamState
+	mu            sync.RWMutex
+	machinePriv   Key
+	machinePub    Key
+	serverPub     Key
+	preferredDERP uint16
+	lastReg       RegisterRequest
+	netmap        ts2021NetmapState
+	onMapUpdate   func()
+	stream        ts2021StreamState
 
 	reconnects atomic.Uint64
 	keepAlives atomic.Uint64
+}
+
+func newTS2021KeyHTTPClient(tlsCfg *tls.Config) *http.Client {
+	tr := &http.Transport{
+		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
+	}
+	if tlsCfg != nil {
+		cloned := tlsCfg.Clone()
+		if cloned.MinVersion < tls.VersionTLS12 {
+			cloned.MinVersion = tls.VersionTLS12
+		}
+		tr.TLSClientConfig = cloned
+	}
+	return &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 // NewTS2021ControlClient creates a ts2021 Noise+HTTP/2 control client.
@@ -381,32 +422,47 @@ func NewTS2021ControlClient(loginServer string, opts ...TS2021Option) *TS2021Con
 		capVer:        ts2021DefaultCapVer,
 		reconnectBase: defaultTS2021ReconnectBase,
 		reconnectMax:  defaultTS2021ReconnectMax,
-		h2Transport:   &http2.Transport{AllowHTTP: true},
+		h2Transport: &http2.Transport{
+			AllowHTTP:       true,
+			ReadIdleTimeout: 30 * time.Second,
+			PingTimeout:     15 * time.Second,
+		},
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(c)
 		}
 	}
-
-	tr := &http.Transport{
-		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
-	}
-	if c.tlsCfg != nil {
-		cloned := c.tlsCfg.Clone()
-		if cloned.MinVersion < tls.VersionTLS12 {
-			cloned.MinVersion = tls.VersionTLS12
-		}
-		tr.TLSClientConfig = cloned
-	}
-	c.keyClient = &http.Client{
-		Timeout:   10 * time.Second,
-		Transport: tr,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	c.keyClient = newTS2021KeyHTTPClient(c.tlsCfg)
 	return c
+}
+
+// SetTLSConfig atomically swaps the TLS config and key-fetch HTTP client without
+// mutating any in-use http.Transport.
+func (c *TS2021ControlClient) SetTLSConfig(cfg *tls.Config) {
+	if c == nil || cfg == nil {
+		return
+	}
+	cloned := cfg.Clone()
+	nextKeyClient := newTS2021KeyHTTPClient(cloned)
+	c.mu.Lock()
+	oldKeyClient := c.keyClient
+	c.tlsCfg = cloned
+	c.keyClient = nextKeyClient
+	c.mu.Unlock()
+	if oldKeyClient != nil {
+		oldKeyClient.CloseIdleConnections()
+	}
+}
+
+// SetPreferredDERP sets the preferred home DERP region advertised in Hostinfo.NetInfo.
+func (c *TS2021ControlClient) SetPreferredDERP(regionID uint16) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.preferredDERP = regionID
+	c.mu.Unlock()
 }
 
 // SetMachineKey binds the node's persistent MachineKey for Noise IK handshakes.
@@ -420,7 +476,7 @@ func (c *TS2021ControlClient) SetMachineKey(priv, pub Key) {
 	c.machinePub = pub
 	c.mu.Unlock()
 	if changed {
-		c.closeActiveConn()
+		c.stopMapStreamAndCloseConn()
 	}
 }
 
@@ -457,7 +513,10 @@ func (c *TS2021ControlClient) fetchServerKey(ctx context.Context) (Key, int, err
 	if err != nil {
 		return Key{}, 0, fmt.Errorf("tailscale ts2021 key request: %s", SanitizeError(err.Error()))
 	}
-	resp, err := c.keyClient.Do(req)
+	c.mu.RLock()
+	keyClient := c.keyClient
+	c.mu.RUnlock()
+	resp, err := keyClient.Do(req)
 	if err != nil {
 		return Key{}, 0, fmt.Errorf("tailscale ts2021 key fetch: %s", SanitizeError(err.Error()))
 	}
@@ -469,7 +528,7 @@ func (c *TS2021ControlClient) fetchServerKey(ctx context.Context) (Key, int, err
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&wire); err != nil {
 		return Key{}, resp.StatusCode, fmt.Errorf("tailscale ts2021 /key decode: %w", err)
 	}
-	pub, err := parseTypedKey(wire.PublicKey)
+	pub, err := parseTypedKeyWithPrefix(wire.PublicKey, "mkey:")
 	if err != nil || pub.IsZero() {
 		return Key{}, resp.StatusCode, errors.New("tailscale ts2021 /key: invalid server PublicKey")
 	}
@@ -512,6 +571,10 @@ func (c *TS2021ControlClient) ensureH2Conn(ctx context.Context) (*http2.ClientCo
 	}
 	c.mu.RLock()
 	srvPub := c.serverPub
+	var tlsCfg *tls.Config
+	if c.tlsCfg != nil {
+		tlsCfg = c.tlsCfg.Clone()
+	}
 	c.mu.RUnlock()
 	if srvPub.IsZero() {
 		srvPub, _, err = c.fetchServerKey(ctx)
@@ -520,7 +583,7 @@ func (c *TS2021ControlClient) ensureH2Conn(ctx context.Context) (*http2.ClientCo
 		}
 	}
 
-	nc, err := dialTS2021Noise(ctx, c.baseURL, srvPub, mPriv, mPub, c.capVer, c.tlsCfg)
+	nc, err := dialTS2021Noise(ctx, c.baseURL, srvPub, mPriv, mPub, c.capVer, tlsCfg)
 	if err != nil {
 		// Server key may have rotated; clear cached key so next attempt re-fetches /key.
 		c.mu.Lock()
@@ -528,7 +591,7 @@ func (c *TS2021ControlClient) ensureH2Conn(ctx context.Context) (*http2.ClientCo
 		c.mu.Unlock()
 		return nil, err
 	}
-	cc, err := c.h2Transport.NewClientConn(nc)
+	cc, err := c.h2Transport.NewClientConn(newEarlyNoiseConn(nc))
 	if err != nil {
 		_ = nc.Close()
 		return nil, fmt.Errorf("tailscale ts2021 http2 init: %w", err)
@@ -583,7 +646,9 @@ func (c *TS2021ControlClient) postJSON(ctx context.Context, path string, reqPayl
 		hreq.Header.Set("Content-Type", "application/json")
 		resp, err := cc.RoundTrip(hreq)
 		if err != nil {
-			c.dropH2Conn(cc)
+			if ctx.Err() == nil || !cc.CanTakeNewRequest() {
+				c.dropH2Conn(cc)
+			}
 			lastErr = fmt.Errorf("tailscale ts2021 %s: %s", path, SanitizeError(err.Error()))
 			if attempt == 0 && ctx.Err() == nil {
 				continue
@@ -679,13 +744,33 @@ func (c *TS2021ControlClient) startMapStreamAndWaitInitial(ctx context.Context, 
 	select {
 	case res := <-firstCh:
 		if res.err != nil {
-			c.stopMapStream()
+			c.stopMapStreamGen(gen)
 			return nil, res.err
 		}
 		return res.snap, nil
 	case <-ctx.Done():
-		c.stopMapStream()
+		c.stopMapStreamGen(gen)
 		return nil, ctx.Err()
+	}
+}
+
+func (c *TS2021ControlClient) stopMapStreamGen(gen uint64) {
+	c.mu.Lock()
+	if c.stream.gen != gen {
+		c.mu.Unlock()
+		return
+	}
+	cancel := c.stream.cancel
+	done := c.stream.done
+	c.stream.cancel = nil
+	c.stream.done = nil
+	c.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
 	}
 }
 
@@ -705,10 +790,47 @@ func (c *TS2021ControlClient) stopMapStream() {
 	}
 }
 
+func (c *TS2021ControlClient) stopMapStreamAndCloseConn() {
+	c.mu.Lock()
+	cancel := c.stream.cancel
+	done := c.stream.done
+	c.stream.cancel = nil
+	c.stream.done = nil
+	c.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	// Close the active Noise/HTTP2 connection BEFORE waiting on done so any
+	// wedged half-open TCP read aborts immediately.
+	c.closeActiveConn()
+	if done != nil {
+		<-done
+	}
+}
+
 func (c *TS2021ControlClient) buildMapRequest(req RegisterRequest, stream, omitPeers bool) (ts2021MapRequest, error) {
 	nodePub, err := ParseKeyHex(req.PublicKeyHex)
 	if err != nil {
 		return ts2021MapRequest{}, err
+	}
+	c.mu.RLock()
+	prefDERP := c.preferredDERP
+	if prefDERP == 0 && len(c.netmap.derpRegions) > 0 {
+		if home, ok := SelectHomeDERPRegion(c.netmap.derpRegions, 0); ok {
+			prefDERP = home.RegionID
+		}
+	}
+	c.mu.RUnlock()
+
+	hi := &ts2021Hostinfo{
+		Hostname:    req.Hostname,
+		OS:          "linux",
+		IPNVersion:  "xpf-ts2021",
+		RoutableIPs: normalizePrefixes(req.AdvertisedRoutes),
+	}
+	if prefDERP > 0 {
+		hi.NetInfo = &ts2021NetInfo{PreferredDERP: int(prefDERP)}
 	}
 	mr := ts2021MapRequest{
 		Version:   int(c.capVer),
@@ -718,12 +840,7 @@ func (c *TS2021ControlClient) buildMapRequest(req RegisterRequest, stream, omitP
 		Endpoints: append([]netip.AddrPort(nil), req.Endpoints...),
 		Stream:    stream,
 		OmitPeers: omitPeers,
-		Hostinfo: &ts2021Hostinfo{
-			Hostname:    req.Hostname,
-			OS:          "linux",
-			IPNVersion:  "xpf-ts2021",
-			RoutableIPs: normalizePrefixes(req.AdvertisedRoutes),
-		},
+		Hostinfo:  hi,
 	}
 	if req.DiscoKeyHex != "" {
 		if dk, err := ParseKeyHex(req.DiscoKeyHex); err == nil {
@@ -838,14 +955,17 @@ func (c *TS2021ControlClient) streamMapOnce(
 		return fmt.Errorf("tailscale ts2021 /machine/map HTTP %d", resp.StatusCode)
 	}
 
-	// Reset reconnect backoff once a map stream opens cleanly.
-	*backoff = c.reconnectBase
-
+	gotFrame := false
 	for {
 		frame, err := readTS2021MapFrame(resp.Body)
 		if err != nil {
 			c.dropH2Conn(cc)
 			return err
+		}
+		if !gotFrame {
+			gotFrame = true
+			// Reset reconnect backoff only after receiving at least one valid frame.
+			*backoff = c.reconnectBase
 		}
 		if frame.KeepAlive && frame.Node == nil && frame.DERPMap == nil &&
 			frame.Peers == nil && len(frame.PeersChanged) == 0 &&
@@ -914,7 +1034,9 @@ func (c *TS2021ControlClient) fetchMapOneShot(ctx context.Context, req RegisterR
 	hreq.Header.Set("Content-Type", "application/json")
 	resp, err := cc.RoundTrip(hreq)
 	if err != nil {
-		c.dropH2Conn(cc)
+		if ctx.Err() == nil || !cc.CanTakeNewRequest() {
+			c.dropH2Conn(cc)
+		}
 		return nil, fmt.Errorf("tailscale ts2021 /machine/map one-shot: %s", SanitizeError(err.Error()))
 	}
 	defer resp.Body.Close()
@@ -981,16 +1103,32 @@ func (c *TS2021ControlClient) Deregister(ctx context.Context, pubKeyHex string) 
 }
 
 // CloseIdleConnections stops the streaming map goroutine and closes active
-// Noise/HTTP2 and key-fetch connections cleanly.
+// Noise/HTTP2 and key-fetch connections cleanly while preserving MachineKey
+// for subsequent re-promotion or standby cleanup retries.
 func (c *TS2021ControlClient) CloseIdleConnections() {
 	if c == nil {
 		return
 	}
-	c.stopMapStream()
-	c.closeActiveConn()
-	if c.keyClient != nil {
-		c.keyClient.CloseIdleConnections()
+	c.stopMapStreamAndCloseConn()
+	c.mu.RLock()
+	kc := c.keyClient
+	c.mu.RUnlock()
+	if kc != nil {
+		kc.CloseIdleConnections()
 	}
+}
+
+// Close permanently shuts down the client, closing active streams/connections
+// and zeroizing the in-memory MachineKey.
+func (c *TS2021ControlClient) Close() error {
+	if c == nil {
+		return nil
+	}
+	c.CloseIdleConnections()
+	c.mu.Lock()
+	c.machinePriv.Zero()
+	c.mu.Unlock()
+	return nil
 }
 
 // readTS2021MapFrame reads one 4-byte little-endian length-prefixed JSON
@@ -1052,11 +1190,11 @@ func ts2021NodeToPeerInfo(n *ts2021Node) PeerInfo {
 	} else if n.Name != "" {
 		p.Hostname = strings.Split(strings.TrimSuffix(n.Name, "."), ".")[0]
 	}
-	if k, err := parseTypedKey(n.Key); err == nil {
+	if k, err := parseTypedKeyWithPrefix(n.Key, "nodekey:"); err == nil {
 		p.PublicKeyHex = k.Hex()
 	}
 	if n.DiscoKey != "" {
-		if k, err := parseTypedKey(n.DiscoKey); err == nil {
+		if k, err := parseTypedKeyWithPrefix(n.DiscoKey, "discokey:"); err == nil {
 			p.DiscoKeyHex = k.Hex()
 		}
 	}
@@ -1129,9 +1267,13 @@ func ts2021DERPMapToRegions(dm *ts2021DERPMap) []DERPRegion {
 			}
 		}
 		if chosen != nil {
-			dr.HostName = chosen.HostName
-			dr.IPv4 = chosen.IPv4
-			dr.IPv6 = chosen.IPv6
+			dr.HostName = strings.TrimSpace(chosen.HostName)
+			if ip4, err := netip.ParseAddr(strings.TrimSpace(chosen.IPv4)); err == nil && ip4.Is4() {
+				dr.IPv4 = ip4.String()
+			}
+			if ip6, err := netip.ParseAddr(strings.TrimSpace(chosen.IPv6)); err == nil && ip6.Is6() && !ip6.Is4In6() {
+				dr.IPv6 = ip6.String()
+			}
 			if !chosen.STUNOnly {
 				if chosen.DERPPort > 0 && chosen.DERPPort <= 65535 {
 					dr.DERPPort = uint16(chosen.DERPPort)

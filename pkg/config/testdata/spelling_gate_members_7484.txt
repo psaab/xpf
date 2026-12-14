@@ -406,6 +406,7 @@ flag (read, but value-less)	interfaces <*> tailscale advertise-exit-node
 COMPARED	interfaces <*> tailscale advertise-routes
 COMPARED	interfaces <*> tailscale auth-key
 COMPARED	interfaces <*> tailscale auth-key-file
+COMPARED	interfaces <*> tailscale control-protocol
 flag (read, but value-less)	interfaces <*> tailscale ephemeral
 COMPARED	interfaces <*> tailscale hostname
 COMPARED	interfaces <*> tailscale interface
@@ -1516,6 +1517,7 @@ flag (read, but value-less)	services tailscale advertise-exit-node
 COMPARED	services tailscale advertise-routes
 COMPARED	services tailscale auth-key
 COMPARED	services tailscale auth-key-file
+COMPARED	services tailscale control-protocol
 flag (read, but value-less)	services tailscale ephemeral
 COMPARED	services tailscale hostname
 COMPARED	services tailscale interface

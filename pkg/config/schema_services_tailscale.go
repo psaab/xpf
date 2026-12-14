@@ -63,7 +63,6 @@ func tailscaleSchema() *schemaNode {
 			"control-protocol": {
 				desc:          "Coordination control protocol (auto, ts2021, http)",
 				args:          1,
-				scalar:        true,
 				placeholder:   "<auto|ts2021|http>",
 				valueType:     ValueString,
 				valueDesc:     "Control protocol mode (auto, ts2021, or http)",

@@ -480,10 +480,12 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 			c.lastErr = SanitizeError(strings.Join(demoteErrs, "; "))
 			c.mu.Unlock()
 			closeDERPTransport(oldDERP)
+			closeIdleControlClient(ctrl)
 			return fmt.Errorf("tailscale standby demotion incomplete: %s", strings.Join(demoteErrs, "; "))
 		}
 		c.mu.Unlock()
 		closeDERPTransport(oldDERP)
+		closeIdleControlClient(ctrl)
 		return nil
 	}
 
@@ -970,6 +972,7 @@ func (c *Controller) RetryPendingStandbyCleanup(ctx context.Context) error {
 			pending.deregister = false
 		}
 	}
+	closeIdleControlClient(pending.ctrl)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1186,14 +1189,22 @@ func (c *Controller) applyMapOp(cfg *config.TailscaleConfig, m *MapResponse, fro
 
 	c.selfIPs = append([]netip.Addr(nil), m.Self.TailnetIPs...)
 	c.peers = mergedPeers
-	var staleDERP DERPTransport
+	var (
+		syncDERP    bool
+		ctrlForDERP ControlClient
+		derpRegions []DERPRegion
+	)
 	if fromExternalMap && len(m.DERPRegions) > 0 {
 		c.derpRegions = append([]DERPRegion(nil), m.DERPRegions...)
-		staleDERP = c.attachControlDERPLocked(c.control, c.derpRegions)
+		syncDERP = true
+		ctrlForDERP = c.control
+		derpRegions = append([]DERPRegion(nil), c.derpRegions...)
 	}
 	c.acceptedRoutes = accepted
 	c.mu.Unlock()
-	closeDERPTransport(staleDERP)
+	if syncDERP {
+		c.syncControlDERP(ctrlForDERP, derpRegions)
+	}
 
 	var routeErr error
 	if routes != nil {

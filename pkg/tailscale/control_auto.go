@@ -84,18 +84,26 @@ func normalizeControlProtocol(p string) string {
 	}
 }
 
-// SetProtocol updates the desired protocol mode before resolution.
+// SetProtocol updates the desired protocol mode before resolution and stops any
+// active ts2021 stream when switching away from ts2021.
 func (c *AutoControlClient) SetProtocol(proto string) {
 	if c == nil {
 		return
 	}
 	norm := normalizeControlProtocol(proto)
 	c.mu.Lock()
+	var stopTS *TS2021ControlClient
 	if c.protocol != norm {
+		if norm == "http" && c.ts2021 != nil {
+			stopTS = c.ts2021
+		}
 		c.protocol = norm
 		c.resolved = nil
 	}
 	c.mu.Unlock()
+	if stopTS != nil {
+		stopTS.CloseIdleConnections()
+	}
 }
 
 // SetTLSConfig configures TLS parameters used for ts2021 key probes and upgrades.
@@ -105,17 +113,11 @@ func (c *AutoControlClient) SetTLSConfig(cfg *tls.Config) {
 	}
 	c.mu.Lock()
 	c.tlsCfg = cfg.Clone()
-	if c.ts2021 != nil {
-		c.ts2021.tlsCfg = cfg.Clone()
-		if tr, ok := c.ts2021.keyClient.Transport.(*http.Transport); ok && tr != nil {
-			cloned := cfg.Clone()
-			if cloned.MinVersion < tls.VersionTLS12 {
-				cloned.MinVersion = tls.VersionTLS12
-			}
-			tr.TLSClientConfig = cloned
-		}
-	}
+	ts := c.ts2021
 	c.mu.Unlock()
+	if ts != nil {
+		ts.SetTLSConfig(cfg)
+	}
 }
 
 // SetMachineKey propagates persistent MachineKey identity into the ts2021 client.
@@ -279,10 +281,7 @@ func (c *AutoControlClient) resolve(ctx context.Context) (ControlClient, error) 
 
 func isHTTPProbeUnsupported(status int) bool {
 	switch status {
-	case http.StatusBadRequest,
-		http.StatusUnauthorized,
-		http.StatusForbidden,
-		http.StatusNotFound,
+	case http.StatusNotFound,
 		http.StatusMethodNotAllowed,
 		http.StatusNotImplemented:
 		return true
@@ -323,7 +322,8 @@ func (c *AutoControlClient) Deregister(ctx context.Context, pubKeyHex string) er
 	return cli.Deregister(ctx, pubKeyHex)
 }
 
-// CloseIdleConnections releases resources for whichever underlying clients were created.
+// CloseIdleConnections releases active streams and idle connections while
+// preserving configured keys for re-promotion or standby cleanup retries.
 func (c *AutoControlClient) CloseIdleConnections() {
 	if c == nil {
 		return
@@ -337,5 +337,38 @@ func (c *AutoControlClient) CloseIdleConnections() {
 	}
 	if hc != nil {
 		hc.CloseIdleConnections()
+	}
+}
+
+// Close permanently shuts down underlying clients and zeroizes retained keys.
+func (c *AutoControlClient) Close() error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	ts := c.ts2021
+	hc := c.httpLab
+	c.machinePriv.Zero()
+	c.nodePriv.Zero()
+	c.mu.Unlock()
+	if ts != nil {
+		_ = ts.Close()
+	}
+	if hc != nil {
+		hc.CloseIdleConnections()
+	}
+	return nil
+}
+
+// SetPreferredDERP propagates preferred home DERP region to the ts2021 client.
+func (c *AutoControlClient) SetPreferredDERP(regionID uint16) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	ts := c.ts2021
+	c.mu.Unlock()
+	if ts != nil {
+		ts.SetPreferredDERP(regionID)
 	}
 }
