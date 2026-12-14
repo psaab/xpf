@@ -91,20 +91,25 @@ func (d *Daemon) reconcileClusterRAServices(reason string) {
 	// interface stayed silent until an unrelated config change moved the hash.
 	// Re-drive the apply while any sender is dead; ra.Apply's #2865 branch does
 	// the rebuild and is a no-op for every healthy sender in the same set.
-	if newHash == d.lastRAReconcileHash && !d.raHasDeadSenders() {
+	pdDirty := d.pdAddrDirty.Load()
+	if newHash == d.lastRAReconcileHash && !d.raHasDeadSenders() && !pdDirty {
 		return
 	}
 
 	if d.directVIPShuttingDown.Load() {
 		return
 	}
-	// #19359: converge RG-owned PD LAN IPv6 addresses on promotion/demotion
-	// and refresh kernel lifetimes on PD renewal before applying RA. Keep
-	// lastRAReconcileHash unlatched on transient netlink errors so the 2s
-	// cluster reconcile retries automatically.
+	// #19359/#19761: converge RG-owned PD LAN IPv6 addresses on promotion/demotion,
+	// refresh kernel lifetimes on PD renewal before applying RA, and retry any
+	// outstanding PD address debt (pdAddrDirty) even when the RA digest is
+	// unchanged. Keep lastRAReconcileHash unlatched on transient netlink errors
+	// so the 2s cluster reconcile retries automatically.
 	pdConverged := true
-	if newHash != d.lastRAReconcileHash {
+	if newHash != d.lastRAReconcileHash || pdDirty {
 		pdConverged = d.reconcileDHCPv6PDAddresses(cfg)
+	}
+	if newHash == d.lastRAReconcileHash && !d.raHasDeadSenders() {
+		return
 	}
 	if err := apply(desired); err != nil {
 		slog.Warn("ra: cluster RA reconcile failed; will retry",
@@ -122,18 +127,21 @@ func (d *Daemon) reconcileClusterRAServices(reason string) {
 	}
 }
 
-// syncStandaloneRAHash records the digest of a standalone desired set that
-// applyServicesReconcile just applied successfully (#16773), so the renew
-// reconcile's gate compares against the state the sender actually holds.
-// The input is cloned before sorting: buildRAConfigs returns fresh configs,
-// but the caller keeps using the slice after this call (ra.Apply already
-// consumed it), and sortRAPrefixes mutates prefix order in place.
+// clearStandaloneRAHash clears the cached standalone RA desired-set digest
+// under raReconcileMu so the standalone renew/retry loop will re-reconcile
+// even when the desired RA config is unchanged (#19761).
 func (d *Daemon) clearStandaloneRAHash() {
 	d.raReconcileMu.Lock()
 	d.lastStandaloneRAHash = ""
 	d.raReconcileMu.Unlock()
 }
 
+// syncStandaloneRAHash records the digest of a standalone desired set that
+// applyServicesReconcile just applied successfully (#16773), so the renew
+// reconcile's gate compares against the state the sender actually holds.
+// The input is cloned before sorting: buildRAConfigs returns fresh configs,
+// but the caller keeps using the slice after this call (ra.Apply already
+// consumed it), and sortRAPrefixes mutates prefix order in place.
 func (d *Daemon) syncStandaloneRAHash(desired []*config.RAInterfaceConfig) {
 	// #19761: if DHCPv6-PD LAN address reconciliation has outstanding debt on
 	// this standalone apply, refuse to latch lastStandaloneRAHash (clearing any
