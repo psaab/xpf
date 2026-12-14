@@ -131,6 +131,8 @@ type Snapshot struct {
 	TableName   string
 	Targets     map[netip.Addr]uint32
 	CompletedAt time.Time
+	StaleSince  time.Time
+	State       forwarding.EligState
 }
 
 // ProvenanceEntry summarizes one prefix and the peer addresses holding it.
@@ -159,6 +161,7 @@ type Tracker struct {
 	published   *forwarding.EligTable
 	state       forwarding.EligState
 	completedAt time.Time
+	staleSince  time.Time
 	dirty       bool
 	dirtySince  time.Time
 
@@ -192,17 +195,34 @@ func NewTracker(settle, expiry time.Duration, maxRoutesPerPeer int) *Tracker {
 // Adopt inherits a previously published table and its completion timestamp
 // across a receiver restart, marking it STALE so its expiry timer continues.
 func (t *Tracker) Adopt(tab *forwarding.EligTable, completedAt time.Time) {
+	t.AdoptWithStaleSince(tab, completedAt, completedAt)
+}
+
+// AdoptWithStaleSince inherits a previously published table across a receiver
+// restart while preserving the first disconnect timestamp (staleSince) rather
+// than measuring stale expiry from completedAt (#19649).
+func (t *Tracker) AdoptWithStaleSince(tab *forwarding.EligTable, completedAt, staleSince time.Time) {
 	if tab == nil {
 		return
 	}
 	t.published = tab
 	t.state = forwarding.EligStale
 	t.completedAt = completedAt
+	if !staleSince.IsZero() {
+		t.staleSince = staleSince
+	} else {
+		t.staleSince = completedAt
+	}
 }
 
-// Snapshot returns the currently published table and its age for Adopt.
+// Snapshot returns the currently published table and its timestamps for Adopt.
 func (t *Tracker) Snapshot() Snapshot {
-	return Snapshot{Table: t.published, CompletedAt: t.completedAt}
+	return Snapshot{
+		Table:       t.published,
+		CompletedAt: t.completedAt,
+		StaleSince:  t.staleSince,
+		State:       t.state,
+	}
 }
 
 // State returns the current freshness state.
@@ -295,13 +315,18 @@ func (t *Tracker) hint() int {
 }
 
 // Disconnected discards any in-progress partial rebuild and marks any published
-// table STALE.
+// table STALE, recording the first stale-transition timestamp so expiry is
+// measured from feed disconnect and incomplete reconnects cannot extend it
+// (#19649).
 func (t *Tracker) Disconnected(now time.Time) {
 	t.building = nil
 	t.sawPeerUp = false
 	t.dirty = false
 	t.dirtySince = time.Time{}
 	if t.published != nil && t.state != forwarding.EligExpired {
+		if t.state != forwarding.EligStale || t.staleSince.IsZero() {
+			t.staleSince = now
+		}
 		t.state = forwarding.EligStale
 	}
 }
@@ -404,11 +429,17 @@ func (t *Tracker) Tick(now time.Time) bool {
 		t.publish(now)
 		return true
 	}
-	if t.state == forwarding.EligStale && now.Sub(t.completedAt) >= t.expiry {
-		t.state = forwarding.EligExpired
-		t.published = forwarding.NewEligBuilder(0).Build()
-		t.live = nil
-		return true
+	if t.state == forwarding.EligStale {
+		staleBase := t.staleSince
+		if staleBase.IsZero() {
+			staleBase = t.completedAt
+		}
+		if now.Sub(staleBase) >= t.expiry {
+			t.state = forwarding.EligExpired
+			t.published = forwarding.NewEligBuilder(0).Build()
+			t.live = nil
+			return true
+		}
 	}
 	return false
 }
@@ -417,6 +448,7 @@ func (t *Tracker) publish(now time.Time) {
 	t.published = t.live.compile()
 	t.state = forwarding.EligFresh
 	t.completedAt = now
+	t.staleSince = time.Time{}
 	t.dirty = false
 	t.dirtySince = time.Time{}
 }

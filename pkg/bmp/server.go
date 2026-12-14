@@ -189,6 +189,7 @@ func Listen(cfg Config) (*Server, error) {
 	// Only adopt a snapshot from the SAME routing table, clearing any bits whose
 	// target assignment changed so reused bits can never alias.
 	if cfg.Adopt != nil && cfg.Adopt.Table != nil &&
+		cfg.Adopt.State != forwarding.EligExpired &&
 		(cfg.Adopt.TableName == "" || cfg.Adopt.TableName == cfg.Table) {
 		adopted := cfg.Adopt.Table
 		if len(cfg.Adopt.Targets) > 0 {
@@ -202,7 +203,11 @@ func Listen(cfg Config) (*Server, error) {
 				adopted = adopted.ClearBits(removed)
 			}
 		}
-		s.tracker.Adopt(adopted, cfg.Adopt.CompletedAt)
+		staleSince := cfg.Adopt.StaleSince
+		if staleSince.IsZero() && cfg.Adopt.State == forwarding.EligFresh {
+			staleSince = time.Now()
+		}
+		s.tracker.AdoptWithStaleSince(adopted, cfg.Adopt.CompletedAt, staleSince)
 	}
 	s.wg.Add(2)
 	go s.accept()
