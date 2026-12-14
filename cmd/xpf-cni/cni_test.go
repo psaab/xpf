@@ -12,13 +12,15 @@ import (
 )
 
 type fakeCNIBackend struct {
-	allocs      map[string]netip.Prefix
-	wired       map[string]PodWireResult
-	attached    map[string]netip.Prefix
-	failAttach  bool
-	nextOctet   byte
-	fixedPrefix netip.Prefix
-	tornDownCnt int
+	allocs       map[string]netip.Prefix
+	wired        map[string]PodWireResult
+	attached     map[string]netip.Prefix
+	ipamBackend  *LinuxBackend
+	failAttach   bool
+	failTeardown bool
+	nextOctet    byte
+	fixedPrefix  netip.Prefix
+	tornDownCnt  int
 }
 
 func newFakeCNIBackend() *fakeCNIBackend {
@@ -31,6 +33,13 @@ func newFakeCNIBackend() *fakeCNIBackend {
 }
 
 func (f *fakeCNIBackend) AllocateIP(conf *NetConf, containerID string) (netip.Prefix, error) {
+	if f.ipamBackend != nil {
+		pfx, err := f.ipamBackend.AllocateIP(conf, containerID)
+		if err == nil {
+			f.allocs[containerID] = pfx
+		}
+		return pfx, err
+	}
 	if f.fixedPrefix.IsValid() {
 		f.allocs[containerID] = f.fixedPrefix
 		return f.fixedPrefix, nil
@@ -43,6 +52,11 @@ func (f *fakeCNIBackend) AllocateIP(conf *NetConf, containerID string) (netip.Pr
 }
 
 func (f *fakeCNIBackend) ReleaseIP(conf *NetConf, containerID string) error {
+	if f.ipamBackend != nil {
+		if err := f.ipamBackend.ReleaseIP(conf, containerID); err != nil {
+			return err
+		}
+	}
 	delete(f.allocs, containerID)
 	return nil
 }
@@ -69,6 +83,9 @@ func (f *fakeCNIBackend) CheckPod(conf *NetConf, args CmdArgs) error {
 
 func (f *fakeCNIBackend) TeardownPod(conf *NetConf, args CmdArgs) error {
 	f.tornDownCnt++
+	if f.failTeardown {
+		return errors.New("simulated link deletion EBUSY")
+	}
 	delete(f.wired, args.ContainerID)
 	return nil
 }
@@ -319,4 +336,124 @@ func TestCNIAddResultMatchesInstalledPodPrefixAndRoutes19670(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCNIFailedTeardownRetainsIPUntilRetrySucceeds19671(t *testing.T) {
+	t.Run("del_teardown_failure_retains_ip_until_retry", func(t *testing.T) {
+		dir := t.TempDir()
+		fb := newFakeCNIBackend()
+		fb.ipamBackend = NewLinuxBackend()
+		confJSON := `{
+			"cniVersion": "1.0.0",
+			"name": "teardown-net",
+			"type": "xpf-cni",
+			"mode": "veth",
+			"gateway": "169.254.1.1",
+			"ipam": {"type": "host-local", "subnet": "10.90.0.0/29", "dataDir": "` + dir + `"}
+		}`
+		addPod := func(cid string) string {
+			t.Helper()
+			var out bytes.Buffer
+			err := Dispatch(CmdArgs{
+				Command:     "ADD",
+				ContainerID: cid,
+				Netns:       "/var/run/netns/" + cid,
+				IfName:      "eth0",
+			}, strings.NewReader(confJSON), &out, fb)
+			if err != nil {
+				t.Fatalf("ADD %s: %v", cid, err)
+			}
+			var res CNIResult
+			if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+				t.Fatalf("decode ADD %s: %v", cid, err)
+			}
+			return res.IPs[0].Address
+		}
+
+		ip1 := addPod("pod-1")
+		if ip1 != "10.90.0.2/32" {
+			t.Fatalf("expected 10.90.0.2/32 for pod-1, got %s", ip1)
+		}
+
+		// Simulate transient LinkDel failure on DEL: error must surface and
+		// pod-1's lease MUST NOT be released while its link may remain present.
+		fb.failTeardown = true
+		var out bytes.Buffer
+		del1 := CmdArgs{Command: "DEL", ContainerID: "pod-1", Netns: "/var/run/netns/pod-1", IfName: "eth0"}
+		if err := Dispatch(del1, strings.NewReader(confJSON), &out, fb); err == nil {
+			t.Fatalf("expected DEL to fail when TeardownPod fails")
+		}
+
+		// Subsequent ADD for pod-2 must NOT reuse pod-1's 10.90.0.2.
+		ip2 := addPod("pod-2")
+		if ip2 == ip1 || ip2 != "10.90.0.3/32" {
+			t.Fatalf("pod-2 received %s while pod-1 (%s) teardown had failed", ip2, ip1)
+		}
+
+		// Retry DEL once LinkDel recovers: now lease is released and reusable.
+		fb.failTeardown = false
+		if err := Dispatch(del1, strings.NewReader(confJSON), &out, fb); err != nil {
+			t.Fatalf("retry DEL pod-1: %v", err)
+		}
+		ip3 := addPod("pod-3")
+		if ip3 != ip1 {
+			t.Fatalf("expected pod-3 to reuse released %s after successful DEL retry, got %s", ip1, ip3)
+		}
+	})
+
+	t.Run("add_rollback_teardown_failure_retains_ip", func(t *testing.T) {
+		dir := t.TempDir()
+		fb := newFakeCNIBackend()
+		fb.ipamBackend = NewLinuxBackend()
+		confJSON := `{
+			"cniVersion": "1.0.0",
+			"name": "rollback-net",
+			"type": "xpf-cni",
+			"mode": "veth",
+			"gateway": "169.254.1.1",
+			"ipam": {"type": "host-local", "subnet": "10.91.0.0/29", "dataDir": "` + dir + `"}
+		}`
+		fb.failAttach = true
+		fb.failTeardown = true
+		var out bytes.Buffer
+		stuckArgs := CmdArgs{Command: "ADD", ContainerID: "pod-stuck", Netns: "/var/run/netns/pod-stuck", IfName: "eth0"}
+		if err := Dispatch(stuckArgs, strings.NewReader(confJSON), &out, fb); err == nil {
+			t.Fatalf("expected ADD to fail on attach failure")
+		}
+
+		// Next pod must NOT receive 10.91.0.2 because pod-stuck's teardown failed.
+		fb.failAttach = false
+		out.Reset()
+		otherArgs := CmdArgs{Command: "ADD", ContainerID: "pod-other", Netns: "/var/run/netns/pod-other", IfName: "eth0"}
+		if err := Dispatch(otherArgs, strings.NewReader(confJSON), &out, fb); err != nil {
+			t.Fatalf("ADD pod-other: %v", err)
+		}
+		var res CNIResult
+		if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+			t.Fatal(err)
+		}
+		if res.IPs[0].Address != "10.91.0.3/32" {
+			t.Fatalf("expected pod-other to get 10.91.0.3/32 (preserving 10.91.0.2), got %s", res.IPs[0].Address)
+		}
+
+		// Once teardown succeeds on DEL, the quarantined lease releases cleanly.
+		fb.failTeardown = false
+		delStuck := stuckArgs
+		delStuck.Command = "DEL"
+		if err := Dispatch(delStuck, strings.NewReader(confJSON), &out, fb); err != nil {
+			t.Fatalf("DEL pod-stuck: %v", err)
+		}
+		out.Reset()
+		reuseArgs := CmdArgs{Command: "ADD", ContainerID: "pod-reuse", Netns: "/var/run/netns/pod-reuse", IfName: "eth0"}
+		if err := Dispatch(reuseArgs, strings.NewReader(confJSON), &out, fb); err != nil {
+			t.Fatalf("ADD pod-reuse: %v", err)
+		}
+		res = CNIResult{}
+		if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+			t.Fatal(err)
+		}
+		if res.IPs[0].Address != "10.91.0.2/32" {
+			t.Fatalf("expected pod-reuse to receive freed 10.91.0.2/32, got %s", res.IPs[0].Address)
+		}
+	})
 }

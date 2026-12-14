@@ -26,6 +26,10 @@ const (
 
 var supportedCNIVersions = []string{"0.3.1", "0.4.0", "1.0.0"}
 
+// errHostLinkRetained indicates WirePod failed after creating/configuring a
+// pod/host link and could not confirm deletion during rollback.
+var errHostLinkRetained = errors.New("host link retained after rollback failure")
+
 // CNIError carries a spec-compliant CNI error code and version.
 type CNIError struct {
 	CNIVersion string
@@ -254,6 +258,7 @@ func dispatchAdd(conf *NetConf, args CmdArgs, stdout io.Writer, backend Backend)
 	}
 	wired := false
 	attached := false
+	retainIPOnRollback := false
 	hostIf := HostIfName(args.ContainerID)
 	success := false
 	defer func() {
@@ -264,13 +269,22 @@ func dispatchAdd(conf *NetConf, args CmdArgs, stdout io.Writer, backend Backend)
 			_ = backend.DetachDataplane(conf, hostIf)
 		}
 		if wired {
-			_ = backend.TeardownPod(conf, args)
+			if err := backend.TeardownPod(conf, args); err != nil {
+				// Retain IPAM ownership while teardown fails so another pod
+				// cannot reuse an address whose link may still be present.
+				return
+			}
+		} else if retainIPOnRollback {
+			return
 		}
 		_ = backend.ReleaseIP(conf, args.ContainerID)
 	}()
 
 	wire, err := backend.WirePod(conf, args, podIP)
 	if err != nil {
+		if errors.Is(err, errHostLinkRetained) {
+			retainIPOnRollback = true
+		}
 		return &CNIError{CNIVersion: conf.CNIVersion, Code: 100, Msg: fmt.Sprintf("wire pod (%s): %v", conf.Mode, err)}
 	}
 	wired = true
@@ -322,11 +336,14 @@ func dispatchDel(conf *NetConf, args CmdArgs, backend Backend) error {
 	}
 	hostIf := HostIfName(args.ContainerID)
 	detachErr := backend.DetachDataplane(conf, hostIf)
-	teardownErr := backend.TeardownPod(conf, args)
-	releaseErr := backend.ReleaseIP(conf, args.ContainerID)
 	// Detach is best-effort if xpfd is already down; teardown & IPAM errors surface.
 	_ = detachErr
-	if err := errors.Join(teardownErr, releaseErr); err != nil {
+	if err := backend.TeardownPod(conf, args); err != nil {
+		// Retain the IPAM lease until teardown succeeds or confirms absence
+		// so a subsequent ADD cannot reuse an address still in use.
+		return &CNIError{CNIVersion: conf.CNIVersion, Code: 100, Msg: err.Error()}
+	}
+	if err := backend.ReleaseIP(conf, args.ContainerID); err != nil {
 		return &CNIError{CNIVersion: conf.CNIVersion, Code: 100, Msg: err.Error()}
 	}
 	return nil

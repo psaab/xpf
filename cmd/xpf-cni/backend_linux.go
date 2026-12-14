@@ -171,7 +171,9 @@ func (b *LinuxBackend) WirePod(conf *NetConf, args CmdArgs, podIP netip.Prefix) 
 	}
 	if err := configureHostVeth(hostIf); err != nil {
 		if hl, lerr := netlink.LinkByName(hostIf); lerr == nil {
-			_ = netlink.LinkDel(hl)
+			if delErr := netlink.LinkDel(hl); delErr != nil {
+				return PodWireResult{}, errors.Join(err, errHostLinkRetained, fmt.Errorf("rollback host veth %q: %w", hostIf, delErr))
+			}
 		}
 		return PodWireResult{}, err
 	}
