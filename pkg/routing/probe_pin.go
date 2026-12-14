@@ -33,10 +33,35 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// ProbeTestKey returns an injective canonical string key for a
+// (probeName, testName) pair (#19752). Literal '\' and '/' characters inside
+// either component are escaped as '\\' and '\/' before joining with a single
+// unescaped '/', so pairs like ("west/core", "http") and ("west", "core/http")
+// never alias while names without '/' or '\' retain the readable "probe/test"
+// form.
+func ProbeTestKey(probeName, testName string) string {
+	return escapeProbeTestKeyPart(probeName) + "/" + escapeProbeTestKeyPart(testName)
+}
+
+func escapeProbeTestKeyPart(s string) string {
+	if !strings.ContainsAny(s, `\/`) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 4)
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' || s[i] == '/' {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
 // ProbePin describes one RPM test's next-hop pin: the fwmark rule plus
 // the pinned host route in the per-test probe table.
 type ProbePin struct {
-	TestKey   string // "probe/test" — matches the pkg/rpm results key
+	TestKey   string // ProbeTestKey(probe, test) — matches the pkg/rpm results key
 	Index     int    // deterministic index in sorted probe/test order
 	Mark      uint32 // fwmark (config.ProbeFwmarkBase + Index)
 	Table     int    // kernel routing table (config.ProbeTableBase + Index)
@@ -107,7 +132,7 @@ func BuildProbePinsWith(rpmCfg *config.RPMConfig, rethMap map[string]string, cfg
 				return pins
 			}
 			pins = append(pins, ProbePin{
-				TestKey:   pn + "/" + tn,
+				TestKey:   ProbeTestKey(pn, tn),
 				Index:     idx,
 				Mark:      uint32(config.ProbeFwmarkBase + idx),
 				Table:     config.ProbeTableBase + idx,

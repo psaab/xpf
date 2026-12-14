@@ -210,19 +210,19 @@ type Manager struct {
 	// falls back to legacy rethMap-only resolution in unit tests.
 	cfg *config.Config
 
-	// marks maps "probe/test" to the probe fwmark for next-hop-pinned
-	// tests, derived in Apply from the same deterministic assignment
-	// pkg/routing programs (routing.BuildProbePins).
+	// marks maps routing.ProbeTestKey(probe, test) to the probe fwmark for
+	// next-hop-pinned tests, derived in Apply from the same deterministic
+	// assignment pkg/routing programs (routing.BuildProbePins).
 	marks map[string]uint32
 
-	// pinFailed maps "probe/test" to the cause for a pin hold: install or
-	// readback failure, an unknown/missing egress, no installer, or a pin-band
-	// reprogram. The daemon releases the hold only when LinkByName confirms
-	// admin-down (except for the unconditional no-installer hold). A failed pin
-	// never probes (executeProbe returns ErrProbeSetup before any socket is
-	// opened) — an unbacked SO_MARK would fall through to the main table and
-	// measure the default path, turning a dead pinned uplink into a false PASS
-	// that suppresses ip-monitoring failover.
+	// pinFailed maps routing.ProbeTestKey(probe, test) to the cause for a pin
+	// hold: install or readback failure, an unknown/missing egress, no installer,
+	// or a pin-band reprogram. The daemon releases the hold only when LinkByName
+	// confirms admin-down (except for the unconditional no-installer hold). A
+	// failed pin never probes (executeProbe returns ErrProbeSetup before any
+	// socket is opened) — an unbacked SO_MARK would fall through to the main
+	// table and measure the default path, turning a dead pinned uplink into a
+	// false PASS that suppresses ip-monitoring failover.
 	pinFailed map[string]error
 
 	// icmpListen is the injectable raw-socket seam for the ICMP echo
@@ -429,7 +429,7 @@ func (m *Manager) fireEvent(name, owner string, test *config.RPMTest) {
 
 func (m *Manager) prepareTransition(owner, testName, status string) (Transition, TransitionCallback) {
 	m.mu.Lock()
-	if r := m.results[owner+"/"+testName]; r != nil {
+	if r := m.results[routing.ProbeTestKey(owner, testName)]; r != nil {
 		r.LastStatus = status
 	}
 	m.transitionGeneration++
@@ -560,7 +560,7 @@ func (m *Manager) apply(ctx context.Context, cfg *config.RPMConfig, burstProbeNa
 
 	for _, probe := range cfg.Probes {
 		for _, test := range probe.Tests {
-			key := probe.Name + "/" + test.Name
+			key := routing.ProbeTestKey(probe.Name, test.Name)
 			res := &ProbeResult{
 				ProbeName:  probe.Name,
 				TestName:   test.Name,
@@ -638,17 +638,17 @@ func (m *Manager) ResultsVersioned() ([]*ProbeResult, uint64) {
 // resultsLocked returns a sorted deep-enough snapshot. The caller must hold
 // m.mu (for reading or writing).
 func (m *Manager) resultsLocked() []*ProbeResult {
-	keys := make([]string, 0, len(m.results))
-	for k := range m.results {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
-	out := make([]*ProbeResult, 0, len(keys))
-	for _, k := range keys {
-		cp := *m.results[k]
+	out := make([]*ProbeResult, 0, len(m.results))
+	for _, r := range m.results {
+		cp := *r
 		out = append(out, &cp)
 	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ProbeName != out[j].ProbeName {
+			return out[i].ProbeName < out[j].ProbeName
+		}
+		return out[i].TestName < out[j].TestName
+	})
 	return out
 }
 
