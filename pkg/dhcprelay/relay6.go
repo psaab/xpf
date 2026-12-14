@@ -1396,17 +1396,16 @@ func (m *dhcpV6Manager) runDHCPV6ClientLoop(ctx context.Context, relay *dhcpV6Re
 			continue
 		}
 
-		key, ok := pending6KeyFor(packet)
-		if !ok {
+		// Insert before sending; the server read loop can receive a fast reply
+		// concurrently with this client loop. Confirm/Release/Decline also
+		// record an IA-less alias binding (#14599), and Release/Decline retain
+		// their bounded requested-IA set so subset NoBinding replies forward
+		// cleanly (#19764). Record Option 14 (Rapid Commit) on Solicit so a
+		// Rapid-Commit Reply can be admitted (#19387).
+		if !insertPending6Packet(relay.pending, packet, peer) {
 			relay.requestsDroppedBuild.Add(1)
 			continue
 		}
-		// Insert before sending; the server read loop can receive a fast reply
-		// concurrently with this client loop. Confirm/Release/Decline also
-		// record an IA-less alias binding (#14599, see insertPending6). Record
-		// Option 14 (Rapid Commit) on Solicit so a Rapid-Commit Reply can be
-		// admitted (#19387).
-		insertPending6(relay.pending, key, packet.Type(), dhcpv6HasRapidCommit(packet), peer)
 		data := forward.ToBytes()
 		for _, destination := range servers {
 			if _, err := server.WriteTo(data, destination); err == nil {
@@ -1513,12 +1512,7 @@ func processDHCPV6ServerPacket(relay *dhcpV6Relay, client net.PacketConn, packet
 	// RECONFIGURE or another client-direction type). Entries with no
 	// recorded client/request (only constructible by mis-wired callers)
 	// fail closed.
-	key, ok := pending6KeyFor(inner)
-	if !ok {
-		relay.repliesDroppedNoRequest.Add(1)
-		return
-	}
-	entry, bound := relay.pending.lookup(key)
+	entry, bound := lookupPending6Reply(relay.pending, inner)
 	if !bound || !entry.hasClientAddr {
 		relay.repliesDroppedNoRequest.Add(1)
 		if !relay.warnedNoRequest.Swap(true) {
