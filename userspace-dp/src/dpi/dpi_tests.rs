@@ -1192,3 +1192,68 @@ fn dpi_sni_and_hostname_preserve_protocol_source_19634() {
     let v_http_wrong = cat.resolve_verdict(&inspect_l4_payload(PROTO_TCP, 50005, 80, http_wrong), PROTO_TCP, 80, http_wrong);
     assert!(!v_http_wrong.custom_match);
 }
+
+#[test]
+fn dpi_unrelated_exact_alias_does_not_beat_longer_matching_suffix_19635() {
+    let build_cat = |with_unrelated_alias: bool| {
+        let mut rule_a_snis = vec!["*.example.com".to_string()];
+        let mut rule_a_hosts = vec!["*.example.com".to_string()];
+        if with_unrelated_alias {
+            rule_a_snis.push("unrelated.exact.alias.org".to_string());
+            rule_a_hosts.push("unrelated.exact.alias.org".to_string());
+        }
+        DpiCatalog::from_snapshot(&DpiConfigSnapshot {
+            enabled: true,
+            custom_signatures: vec![
+                DpiCustomSignatureSnapshot {
+                    app_id: 60150,
+                    name: "broad-with-alias".to_string(),
+                    sni_patterns: rule_a_snis,
+                    hostnames: rule_a_hosts,
+                    ..Default::default()
+                },
+                DpiCustomSignatureSnapshot {
+                    app_id: 60151,
+                    name: "specific-sub".to_string(),
+                    sni_patterns: vec!["*.sub.example.com".to_string()],
+                    hostnames: vec!["*.sub.example.com".to_string()],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        })
+    };
+
+    let tls_sub = build_tls_client_hello("api.sub.example.com");
+    let d_tls_sub = inspect_l4_payload(PROTO_TCP, 50000, 443, &tls_sub);
+    let http_sub = b"GET / HTTP/1.1\r\nHost: api.sub.example.com\r\n\r\n";
+    let d_http_sub = inspect_l4_payload(PROTO_TCP, 50001, 80, http_sub);
+
+    for with_alias in [false, true] {
+        let cat = build_cat(with_alias);
+        let (v_tls, allocs) = crate::test_alloc::count_allocs(|| {
+            cat.resolve_verdict(&d_tls_sub, PROTO_TCP, 443, &tls_sub)
+        });
+        assert_eq!(allocs, 0, "per-match specificity ranking must not heap allocate");
+        assert_eq!(
+            v_tls.app_id, 60151,
+            "longer matching suffix *.sub.example.com must win (with_alias={with_alias})"
+        );
+        let v_http = cat.resolve_verdict(&d_http_sub, PROTO_TCP, 80, http_sub);
+        assert_eq!(
+            v_http.app_id, 60151,
+            "HTTP longer matching suffix *.sub.example.com must win (with_alias={with_alias})"
+        );
+    }
+
+    // The exact alias itself still wins when it actually matches.
+    let cat = build_cat(true);
+    let tls_exact = build_tls_client_hello("unrelated.exact.alias.org");
+    let v_exact = cat.resolve_verdict(
+        &inspect_l4_payload(PROTO_TCP, 50002, 443, &tls_exact),
+        PROTO_TCP,
+        443,
+        &tls_exact,
+    );
+    assert_eq!(v_exact.app_id, 60150);
+}

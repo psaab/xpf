@@ -11,6 +11,8 @@ use super::{DissectResult, DpiPendingAction, DpiVerdict, HostSource, InlineHostB
 pub(crate) const DEFAULT_DPI_MAX_PACKETS: u8 = 12;
 pub(crate) const MAX_DPI_MAX_PACKETS: u8 = 64;
 pub(crate) const DEFAULT_DPI_MAX_BYTES: u32 = 65_536;
+/// Matches Go's `config.MaxDPICustomApps` (`60064..=60489`).
+pub(crate) const MAX_DPI_CUSTOM_APPS: usize = 426;
 
 /// Snapshot binding mapping one built-in L7 protocol key (e.g. `"tls"`) to its
 /// Go-assigned stable `app_id` and category name.
@@ -125,46 +127,125 @@ pub(crate) struct DpiCustomRule {
     pub(crate) payload_prefix: Vec<u8>,
 }
 
-impl DpiCustomRule {
-    fn sort_key(&self) -> (u8, usize, usize, u8, u8, u8, u16) {
-        let best_host = self
-            .host_patterns
-            .iter()
-            .chain(self.sni_patterns.iter())
-            .map(HostPattern::specificity_score)
-            .max()
-            .unwrap_or((0, 0));
-        let prefix_len = self.payload_prefix.len();
-        let has_base_proto = u8::from(self.base_proto.is_some());
-        let has_dst_port = u8::from(self.dst_port_low != 0 || self.dst_port_high != 0);
-        let has_ip_proto = u8::from(self.ip_proto != 0);
-        (
-            best_host.0,
-            best_host.1,
-            prefix_len,
-            has_base_proto,
-            has_dst_port,
-            has_ip_proto,
-            self.app_id,
-        )
+/// Specificity rank of the criteria that actually matched a packet (#19635).
+/// Computed per packet without heap allocation so unrelated aliases on a rule
+/// never promote its shorter matching suffix ahead of a more-specific rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RuleMatchRank {
+    host_kind: u8,
+    host_len: usize,
+    prefix_len: usize,
+    has_base_proto: u8,
+    has_dst_port: u8,
+    port_span_inv: u16,
+    has_ip_proto: u8,
+    app_id: u16,
+}
+
+impl RuleMatchRank {
+    #[inline]
+    fn cmp_desc(&self, other: &Self) -> std::cmp::Ordering {
+        let lhs = (
+            self.host_kind,
+            self.host_len,
+            self.prefix_len,
+            self.has_base_proto,
+            self.has_dst_port,
+            self.port_span_inv,
+            self.has_ip_proto,
+        );
+        let rhs = (
+            other.host_kind,
+            other.host_len,
+            other.prefix_len,
+            other.has_base_proto,
+            other.has_dst_port,
+            other.port_span_inv,
+            other.has_ip_proto,
+        );
+        rhs.cmp(&lhs).then_with(|| self.app_id.cmp(&other.app_id))
     }
 
     #[inline]
-    fn matches(
+    fn is_better_than(&self, other: &Self) -> bool {
+        self.cmp_desc(other) == std::cmp::Ordering::Less
+    }
+}
+
+/// Pre-compiled custom rule pairing pre-sorted host/SNI pattern vectors with a
+/// cached upper-bound [`RuleMatchRank`] for O(1) sort comparisons and fast-path
+/// early-break in [`DpiCatalog::resolve_verdict`] (#19635).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CompiledCustomRule {
+    rule: DpiCustomRule,
+    max_rank: RuleMatchRank,
+}
+
+impl CompiledCustomRule {
+    fn new(mut rule: DpiCustomRule) -> Self {
+        rule.host_patterns
+            .sort_by(|a, b| b.specificity_score().cmp(&a.specificity_score()));
+        rule.sni_patterns
+            .sort_by(|a, b| b.specificity_score().cmp(&a.specificity_score()));
+        let max_rank = rule.compute_max_rank();
+        Self { rule, max_rank }
+    }
+}
+
+impl DpiCustomRule {
+    fn compute_max_rank(&self) -> RuleMatchRank {
+        let best_host = self
+            .host_patterns
+            .first()
+            .map(HostPattern::specificity_score)
+            .into_iter()
+            .chain(
+                self.sni_patterns
+                    .first()
+                    .map(HostPattern::specificity_score),
+            )
+            .max()
+            .unwrap_or((0, 0));
+        let (has_dst_port, port_span_inv) = if self.dst_port_low != 0 || self.dst_port_high != 0 {
+            let hi = if self.dst_port_high == 0 {
+                self.dst_port_low
+            } else {
+                self.dst_port_high
+            };
+            (1u8, u16::MAX - hi.saturating_sub(self.dst_port_low))
+        } else {
+            (0u8, 0u16)
+        };
+        RuleMatchRank {
+            host_kind: best_host.0,
+            host_len: best_host.1,
+            prefix_len: self.payload_prefix.len(),
+            has_base_proto: u8::from(self.base_proto.is_some()),
+            has_dst_port,
+            port_span_inv,
+            has_ip_proto: u8::from(self.ip_proto != 0),
+            app_id: self.app_id,
+        }
+    }
+
+    #[inline]
+    fn match_rank(
         &self,
         dissected: &DissectResult,
         ip_proto: u8,
         dst_port: u16,
         payload: &[u8],
-    ) -> bool {
+    ) -> Option<RuleMatchRank> {
         if self.ip_proto != 0 && self.ip_proto != ip_proto {
-            return false;
+            return None;
         }
         if let Some(req_proto) = self.base_proto {
             if dissected.proto != req_proto {
-                return false;
+                return None;
             }
         }
+        let mut has_dst_port = 0u8;
+        let mut port_span_inv = 0u16;
         if self.dst_port_low != 0 || self.dst_port_high != 0 {
             let hi = if self.dst_port_high == 0 {
                 self.dst_port_low
@@ -172,35 +253,56 @@ impl DpiCustomRule {
                 self.dst_port_high
             };
             if dst_port < self.dst_port_low || dst_port > hi {
-                return false;
+                return None;
             }
+            has_dst_port = 1;
+            port_span_inv = u16::MAX - hi.saturating_sub(self.dst_port_low);
         }
+        let mut matched_host = (0u8, 0usize);
         if !self.host_patterns.is_empty() || !self.sni_patterns.is_empty() {
             let candidates = match dissected.host_source() {
                 HostSource::Hostname => &self.host_patterns,
                 HostSource::Sni => &self.sni_patterns,
-                HostSource::None => return false,
+                HostSource::None => return None,
             };
-            if candidates.is_empty()
-                || !candidates.iter().any(|p| p.matches_host_buf(&dissected.host))
-            {
-                return false;
+            // Patterns are pre-sorted by descending specificity_score() at catalog
+            // build time, so the first match is guaranteed highest specificity.
+            let mut found = None;
+            for p in candidates {
+                if p.matches_host_buf(&dissected.host) {
+                    found = Some(p.specificity_score());
+                    break;
+                }
             }
+            matched_host = found?;
         }
         if !self.payload_prefix.is_empty() {
             if payload.len() < self.payload_prefix.len()
                 || &payload[..self.payload_prefix.len()] != self.payload_prefix.as_slice()
             {
-                return false;
+                return None;
             }
         }
         // A custom rule must carry at least one L7, transport, port, or prefix constraint (#19632).
-        !self.host_patterns.is_empty()
+        let has_positive = !self.host_patterns.is_empty()
             || !self.sni_patterns.is_empty()
             || !self.payload_prefix.is_empty()
             || self.base_proto.is_some()
-            || self.dst_port_low != 0
-            || self.ip_proto != 0
+            || has_dst_port != 0
+            || self.ip_proto != 0;
+        if !has_positive {
+            return None;
+        }
+        Some(RuleMatchRank {
+            host_kind: matched_host.0,
+            host_len: matched_host.1,
+            prefix_len: self.payload_prefix.len(),
+            has_base_proto: u8::from(self.base_proto.is_some()),
+            has_dst_port,
+            port_span_inv,
+            has_ip_proto: u8::from(self.ip_proto != 0),
+            app_id: self.app_id,
+        })
     }
 }
 
@@ -216,7 +318,7 @@ pub(crate) struct DpiCatalog {
     category_id_by_name: FxHashMap<String, u16>,
     app_id_to_category: FxHashMap<u16, u16>,
     app_id_by_name: FxHashMap<String, u16>,
-    custom_rules: Vec<DpiCustomRule>,
+    custom_rules: Vec<CompiledCustomRule>,
 }
 
 impl Default for DpiCatalog {
@@ -298,9 +400,12 @@ impl DpiCatalog {
             }
         }
 
-        // Compile custom signatures.
+        // Compile custom signatures (defensively capped at MAX_DPI_CUSTOM_APPS).
         for sig in &snap.custom_signatures {
-            if sig.app_id == 0 {
+            if cat.custom_rules.len() >= MAX_DPI_CUSTOM_APPS {
+                break;
+            }
+            if sig.app_id == 0 || cat.app_id_to_category.contains_key(&sig.app_id) {
                 continue;
             }
             // #19631: Quarantine duplicate case-folded custom names (or built-in
@@ -309,10 +414,21 @@ impl DpiCatalog {
             if !norm_name.is_empty() && cat.app_id_by_name.contains_key(&norm_name) {
                 continue;
             }
-            let cat_name = if sig.category.is_empty() {
+            // #19633: Fail closed on unknown non-empty base_protocol BEFORE
+            // interning categories or registering names/app_ids.
+            let base_proto = if sig.base_protocol.is_empty() {
+                None
+            } else {
+                match L7Proto::from_name(&sig.base_protocol) {
+                    Some(p) => Some(p),
+                    None => continue,
+                }
+            };
+            let trimmed_cat = sig.category.trim();
+            let cat_name = if trimmed_cat.is_empty() {
                 "custom"
             } else {
-                sig.category.as_str()
+                trimmed_cat
             };
             let cat_id = cat.intern_category(cat_name);
             let mut host_patterns = Vec::new();
@@ -327,74 +443,49 @@ impl DpiCatalog {
                     sni_patterns.push(parsed);
                 }
             }
-            // #19633: Fail closed on unknown non-empty base_protocol instead of
-            // dropping the protocol constraint and widening other criteria.
-            let base_proto = if sig.base_protocol.is_empty() {
-                None
-            } else {
-                match L7Proto::from_name(&sig.base_protocol) {
-                    Some(p) => Some(p),
-                    None => continue,
-                }
-            };
             let payload_prefix = decode_hex_prefix(&sig.payload_prefix_hex);
             cat.app_id_to_category.insert(sig.app_id, cat_id);
             if !sig.name.is_empty() {
                 cat.register_name(&sig.name, sig.app_id);
             }
-            cat.custom_rules.push(DpiCustomRule {
-                app_id: sig.app_id,
-                category_id: cat_id,
-                name: sig.name.clone(),
-                base_proto,
-                ip_proto: sig.ip_proto,
-                dst_port_low: sig.dst_port_low,
-                dst_port_high: sig.dst_port_high,
-                host_patterns,
-                sni_patterns,
-                payload_prefix,
-            });
+            cat.custom_rules
+                .push(CompiledCustomRule::new(DpiCustomRule {
+                    app_id: sig.app_id,
+                    category_id: cat_id,
+                    name: sig.name.clone(),
+                    base_proto,
+                    ip_proto: sig.ip_proto,
+                    dst_port_low: sig.dst_port_low,
+                    dst_port_high: sig.dst_port_high,
+                    host_patterns,
+                    sni_patterns,
+                    payload_prefix,
+                }));
         }
 
-        // Sort custom rules: highest specificity first (exact > longest suffix > prefix > L7 proto > port > transport).
-        cat.custom_rules.sort_by(|a, b| {
-            let ka = a.sort_key();
-            let kb = b.sort_key();
-            kb.0.cmp(&ka.0)
-                .then_with(|| kb.1.cmp(&ka.1))
-                .then_with(|| kb.2.cmp(&ka.2))
-                .then_with(|| kb.3.cmp(&ka.3))
-                .then_with(|| kb.4.cmp(&ka.4))
-                .then_with(|| kb.5.cmp(&ka.5))
-                .then_with(|| ka.6.cmp(&kb.6))
-        });
+        // Sort custom rules by cached upper-bound max_rank (descending specificity,
+        // ascending app_id) so resolve_verdict can break early once best beats max_rank.
+        cat.custom_rules
+            .sort_by(|a, b| a.max_rank.cmp_desc(&b.max_rank));
 
         cat
     }
 
     pub(crate) fn add_custom_rule(&mut self, mut rule: DpiCustomRule, category_name: &str) {
-        let cat_id = self.intern_category(if category_name.is_empty() {
+        let trimmed_cat = category_name.trim();
+        let cat_id = self.intern_category(if trimmed_cat.is_empty() {
             "custom"
         } else {
-            category_name
+            trimmed_cat
         });
         rule.category_id = cat_id;
         self.app_id_to_category.insert(rule.app_id, cat_id);
         if !rule.name.is_empty() {
             self.register_name(&rule.name, rule.app_id);
         }
-        self.custom_rules.push(rule);
-        self.custom_rules.sort_by(|a, b| {
-            let ka = a.sort_key();
-            let kb = b.sort_key();
-            kb.0.cmp(&ka.0)
-                .then_with(|| kb.1.cmp(&ka.1))
-                .then_with(|| kb.2.cmp(&ka.2))
-                .then_with(|| kb.3.cmp(&ka.3))
-                .then_with(|| kb.4.cmp(&ka.4))
-                .then_with(|| kb.5.cmp(&ka.5))
-                .then_with(|| ka.6.cmp(&kb.6))
-        });
+        self.custom_rules.push(CompiledCustomRule::new(rule));
+        self.custom_rules
+            .sort_by(|a, b| a.max_rank.cmp_desc(&b.max_rank));
     }
 
     fn intern_category(&mut self, name: &str) -> u16 {
@@ -463,17 +554,38 @@ impl DpiCatalog {
         payload: &[u8],
     ) -> DpiVerdict {
         // 1. Custom signature overlays take precedence over generic L7 proto.
-        for rule in &self.custom_rules {
-            if rule.matches(dissected, ip_proto, dst_port, payload) {
-                return DpiVerdict {
-                    proto: dissected.proto,
-                    app_id: rule.app_id,
-                    category_id: rule.category_id,
-                    finalized: true,
-                    custom_match: true,
-                    host: dissected.host,
-                };
+        // Rank matching alternatives per packet so an unrelated exact alias on
+        // one rule cannot outrank another rule's longer matching suffix (#19635).
+        // Because custom_rules is sorted by descending max_rank, once best_rank
+        // strictly beats compiled.max_rank no remaining rule can beat best_rank.
+        let mut best: Option<(&DpiCustomRule, RuleMatchRank)> = None;
+        for compiled in &self.custom_rules {
+            if let Some((_, best_rank)) = best {
+                if best_rank.is_better_than(&compiled.max_rank) {
+                    break;
+                }
             }
+            if let Some(rank) = compiled
+                .rule
+                .match_rank(dissected, ip_proto, dst_port, payload)
+            {
+                if best
+                    .as_ref()
+                    .is_none_or(|(_, best_rank)| rank.is_better_than(best_rank))
+                {
+                    best = Some((&compiled.rule, rank));
+                }
+            }
+        }
+        if let Some((rule, _)) = best {
+            return DpiVerdict {
+                proto: dissected.proto,
+                app_id: rule.app_id,
+                category_id: rule.category_id,
+                finalized: true,
+                custom_match: true,
+                host: dissected.host,
+            };
         }
         // 2. Built-in L7 protocol classification.
         if dissected.proto != L7Proto::Unknown {
