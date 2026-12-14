@@ -561,6 +561,17 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 		if err := m.ReloadFromDisk(); err != nil {
 			return err
 		}
+		// #19711: ReloadFromDisk succeeded for the updated dataset, but if the
+		// companion product's download failed, preserve the partial failure in
+		// published status so scheduled refreshes never mask a stale product as
+		// "ok" (and Prometheus xpf_geoip_last_refresh_success reports 0).
+		if firstErr != nil {
+			m.mu.Lock()
+			m.status.LastRefresh = time.Now().UTC()
+			m.status.LastRefreshStatus = "partial"
+			m.status.LastError = RedactURL(firstErr.Error())
+			m.mu.Unlock()
+		}
 	} else if firstErr != nil {
 		m.recordError(firstErr)
 		return firstErr

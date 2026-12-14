@@ -65,7 +65,7 @@ func (c *xpfCollector) emitGeoIPMetrics(ch chan<- prometheus.Metric) {
 	c.emitConstMetric(ch, c.geoIPLastRefreshTimestampSeconds, prometheus.GaugeValue, lastTS)
 
 	success := 0.0
-	if st.LastRefreshStatus == "ok" || st.LastRefreshStatus == "up-to-date" {
+	if (st.LastRefreshStatus == "ok" || st.LastRefreshStatus == "up-to-date") && st.LastError == "" {
 		success = 1.0
 	}
 	c.emitConstMetric(ch, c.geoIPLastRefreshSuccess, prometheus.GaugeValue, success)

@@ -47,3 +47,40 @@ func TestGeoIPMetrics19584(t *testing.T) {
 		t.Fatalf("expected 4 distinct GeoIP metric descriptors, got %d: %v", len(seen), seen)
 	}
 }
+
+func TestGeoIPMetricsReportsZeroOnPartialFailure_19711(t *testing.T) {
+	s := NewServer(Config{
+		Addr: "127.0.0.1:0",
+		GeoIPStatusFn: func() geoip.Status {
+			return geoip.Status{
+				Configured:        true,
+				Generation:        3,
+				LastRefresh:       time.Now().UTC(),
+				LastRefreshStatus: "partial",
+				LastError:         "fetch geoip.example.com: status 503",
+			}
+		},
+	})
+	c := newCollector(s)
+	ch := make(chan prometheus.Metric, 16)
+	c.emitGeoIPMetrics(ch)
+	close(ch)
+
+	found := false
+	for m := range ch {
+		if m.Desc() != c.geoIPLastRefreshSuccess {
+			continue
+		}
+		found = true
+		var pb dto.Metric
+		if err := m.Write(&pb); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		if got := pb.GetGauge().GetValue(); got != 0 {
+			t.Fatalf("xpf_geoip_last_refresh_success on partial failure = %v, want 0", got)
+		}
+	}
+	if !found {
+		t.Fatal("xpf_geoip_last_refresh_success metric not emitted")
+	}
+}
