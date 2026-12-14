@@ -441,6 +441,63 @@ EOF
 		fail=1
 	fi
 
+	# Test 8 (#19788 / ND02): PDR ceiling with tolerated loss is NOT lossless.
+	cat >"$tmp/pdr_loss_sink.sh" <<'EOF'
+#!/usr/bin/env bash
+state_dir=$1; shift
+drop=$1; shift
+for _ in $(seq 1 40); do
+	[ -f "$state_dir/probe" ] && break
+	sleep 0.02
+done
+read -r _size pps < "$state_dir/probe"
+rm -f "$state_dir/probe"
+valid=$((pps - drop))
+printf '{"recvPackets":%d,"validPackets":%d,"dup":0,"corrupt":0,"reorder":0,"loss":%d,"latency":{"count":%d,"negative":0,"p50Ns":10000,"p99Ns":20000,"p999Ns":30000}}\n' \
+	"$valid" "$valid" "$drop" "$valid"
+EOF
+	chmod +x "$tmp/pdr_loss_sink.sh"
+
+	"$self" \
+		--sink "$tmp/pdr_loss_sink.sh $tmp 1 -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" \
+		--targets "0.1" \
+		--max 1000 \
+		--max-iterations 1 \
+		--settle 0 \
+		--json-out "$tmp/out8a.json" \
+		--md-out "$tmp/out8a.md" \
+		--quiet
+	if jq -e '.results[0] | .ceiling_met == true and .lossless_ceiling == false and .best_loss_pct == 0.1' "$tmp/out8a.json" >/dev/null \
+		&& grep -q "| tolerated-loss-ceiling |" "$tmp/out8a.md" \
+		&& ! grep -q "lossless-ceiling" "$tmp/out8a.md"; then
+		printf "PASS  %-42s tolerated-loss-ceiling\n" "ND02 PDR 999/1000 not marked lossless"
+	else
+		echo "FAIL  ND02 PDR 999/1000 wrongly marked lossless" >&2
+		fail=1
+	fi
+
+	# Control: 1000/1000 at 0.1% PDR target IS genuinely lossless.
+	"$self" \
+		--sink "$tmp/pdr_loss_sink.sh $tmp 0 -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" \
+		--targets "0.1" \
+		--max 1000 \
+		--max-iterations 1 \
+		--settle 0 \
+		--json-out "$tmp/out8b.json" \
+		--md-out "$tmp/out8b.md" \
+		--quiet
+	if jq -e '.results[0] | .ceiling_met == true and .lossless_ceiling == true and .best_loss_pct == 0' "$tmp/out8b.json" >/dev/null \
+		&& grep -q "| lossless-ceiling |" "$tmp/out8b.md"; then
+		printf "PASS  %-42s lossless-ceiling\n" "ND02 PDR 1000/1000 remains lossless"
+	else
+		echo "FAIL  ND02 PDR 1000/1000 control failed" >&2
+		fail=1
+	fi
+
 	if [ "$fail" -eq 0 ]; then
 		echo "ndr-bench selftest: ALL CHECKS PASSED"
 	else
@@ -578,7 +635,7 @@ RATE_OUT=""
 run_search() {
 	local profile=$1 tol=$2
 	local lo=$LO_INIT hi=$HI_INIT best=0
-	local gen_bound=false lossless_ceiling=false floor_failed=false
+	local gen_bound=false ceiling_met=false lossless_ceiling=false floor_failed=false
 	local iter=0
 	local best_p50=0 best_p99=0 best_p999=0 best_loss_pct="0"
 	local probes_file="$TMP/probes_${profile}_${tol}.jsonl"
@@ -588,10 +645,13 @@ run_search() {
 		local rate=$1 cur_iter=$2
 		local worst="clean" t
 		local verdict lossPct achieved sent valid loss corrupt reorder p50 p99 p999
-		local rep_ach=0 rep_p50=0 rep_p99=0 rep_p999=0 rep_loss="-1"
+		local rep_ach=0 rep_p50=0 rep_p99=0 rep_p999=0 rep_loss="-1" rep_zero_loss=1
 		for ((t = 1; t <= REPEAT; t++)); do
 			probe_once "$profile" "$tol" "$rate"
 			read -r verdict lossPct achieved sent valid loss corrupt reorder p50 p99 p999 <<<"$PROBE_OUT"
+			if [ "$loss" != "0" ] || [ "$corrupt" != "0" ]; then
+				rep_zero_loss=0
+			fi
 			log "$(printf "  [profile=%-4s tol=%-5s iter=%2d] %9d pps trial %d/%d got=%-9s valid=%-9s loss=%-7s (%7.4f%%) p99=%sns [%s]" \
 				"$profile" "$tol" "$cur_iter" "$rate" "$t" "$REPEAT" "$achieved" "$valid" "$loss" "$lossPct" "$p99" "$verdict")"
 			if [ -n "$CSV_OUT" ]; then
@@ -631,16 +691,16 @@ run_search() {
 				rep_ach=$achieved; rep_p50=$p50; rep_p99=$p99; rep_p999=$p999; rep_loss=$lossPct
 			fi
 		done
-		RATE_OUT="$worst $rep_ach $rep_p50 $rep_p99 $rep_p999 $rep_loss"
+		RATE_OUT="$worst $rep_ach $rep_p50 $rep_p99 $rep_p999 $rep_loss $rep_zero_loss"
 	}
 
-	local verdict achieved p50 p99 p999 loss_pct
+	local verdict achieved p50 p99 p999 loss_pct zero_loss
 
 	# If --min > 0, verify the floor rate actually passes before bisecting.
 	if [ "$lo" -gt 0 ]; then
 		iter=1
 		run_rate "$lo" "$iter"
-		read -r verdict achieved p50 p99 p999 loss_pct <<<"$RATE_OUT"
+		read -r verdict achieved p50 p99 p999 loss_pct zero_loss <<<"$RATE_OUT"
 		if [ "$verdict" = "clean" ]; then
 			best=$lo
 			best_p50=$p50; best_p99=$p99; best_p999=$p999; best_loss_pct=$loss_pct
@@ -654,11 +714,14 @@ run_search() {
 	if [ "$floor_failed" = "false" ] && [ "$iter" -lt "$MAX_ITERATIONS" ]; then
 		iter=$((iter + 1))
 		run_rate "$hi" "$iter"
-		read -r verdict achieved p50 p99 p999 loss_pct <<<"$RATE_OUT"
+		read -r verdict achieved p50 p99 p999 loss_pct zero_loss <<<"$RATE_OUT"
 		case $verdict in
 			clean)
 				best=$hi
-				lossless_ceiling=true
+				ceiling_met=true
+				if [ "$zero_loss" = "1" ]; then
+					lossless_ceiling=true
+				fi
 				best_p50=$p50; best_p99=$p99; best_p999=$p999; best_loss_pct=$loss_pct
 				;;
 			gen-limited)
@@ -672,7 +735,7 @@ run_search() {
 		esac
 	fi
 
-	if [ "$floor_failed" = "false" ] && [ "$lossless_ceiling" = "false" ]; then
+	if [ "$floor_failed" = "false" ] && [ "$ceiling_met" = "false" ]; then
 		while [ "$iter" -lt "$MAX_ITERATIONS" ]; do
 			local span done_yet mid
 			if [ "$hi" -le "$lo" ] || [ "$hi" -le 0 ]; then
@@ -685,7 +748,7 @@ run_search() {
 			[ "$mid" -le "$lo" ] && break
 			iter=$((iter + 1))
 			run_rate "$mid" "$iter"
-			read -r verdict achieved p50 p99 p999 loss_pct <<<"$RATE_OUT"
+			read -r verdict achieved p50 p99 p999 loss_pct zero_loss <<<"$RATE_OUT"
 			case $verdict in
 				clean)
 					lo=$mid
@@ -713,6 +776,7 @@ run_search() {
 		--argjson mpps "$mpps" \
 		--argjson iters "$iter" \
 		--argjson gen_bound "$gen_bound" \
+		--argjson ceiling_met "$ceiling_met" \
 		--argjson lossless "$lossless_ceiling" \
 		--argjson floor_failed "$floor_failed" \
 		--argjson p50 "$best_p50" \
@@ -728,6 +792,7 @@ run_search() {
 			rate_mpps: $mpps,
 			iterations: $iters,
 			generator_bound: $gen_bound,
+			ceiling_met: $ceiling_met,
 			lossless_ceiling: $lossless,
 			floor_failed: $floor_failed,
 			best_loss_pct: $loss_pct,
@@ -780,7 +845,7 @@ SUMMARY_MD="$TMP/summary.md"
 			(.latency_p50_ns | tostring),
 			(.latency_p99_ns | tostring),
 			(.latency_p999_ns | tostring),
-			(if .floor_failed then "floor-failed" elif .lossless_ceiling then "lossless-ceiling" elif .generator_bound then "generator-bound" else "converged" end)
+			(if .floor_failed then "floor-failed" elif .lossless_ceiling then "lossless-ceiling" elif .ceiling_met then "tolerated-loss-ceiling" elif .generator_bound then "generator-bound" else "converged" end)
 		] | "| " + join(" | ") + " |"' "$SUMMARY_JSON"
 } >"$SUMMARY_MD"
 
