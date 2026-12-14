@@ -193,9 +193,10 @@ impl<'a> PollBatchObs<'a> {
         decision: &SessionDecision,
         flow: Option<&SessionFlow>,
         sessions: &SessionTable,
+        session_hit: bool,
     ) {
         if let (Some(t), Some(obs)) = (pkt_trace.take(), self.obs) {
-            trace_decision_cold(obs, t, decision, flow, sessions, self.now_ns);
+            trace_decision_cold(obs, t, decision, flow, sessions, session_hit, self.now_ns);
         }
     }
 
@@ -341,14 +342,15 @@ fn trace_decision_cold(
     decision: &SessionDecision,
     flow: Option<&SessionFlow>,
     sessions: &SessionTable,
+    session_hit: bool,
     now_ns: u64,
 ) {
     let Some(f) = flow else {
         return;
     };
     let sid = sessions.session_id_for(&f.forward_key);
-    if sid != 0 {
-        t.record_session(true, sid, false);
+    if session_hit || sid != 0 {
+        t.record_session(session_hit, sid, false);
     }
     t.record_decision(
         decision,
@@ -359,4 +361,188 @@ fn trace_decision_cold(
         0,
     );
     obs.commit_trace(t, now_ns);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::afxdp::trace::{TraceSessionConfig, TraceStageKind, TraceStageOutcome};
+    use crate::afxdp::types::{ForwardingDisposition, ForwardingResolution, ForwardingState};
+    use crate::nat::NatDecision;
+    use crate::session::{SessionKey, SessionMetadata, SessionOrigin, TunnelDiscriminator};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn test_forward_decision(egress_ifindex: i32) -> SessionDecision {
+        SessionDecision {
+            resolution: ForwardingResolution {
+                disposition: ForwardingDisposition::ForwardCandidate,
+                local_ifindex: 0,
+                egress_ifindex,
+                tx_ifindex: egress_ifindex,
+                tunnel_endpoint_id: 0,
+                next_hop: None,
+                neighbor_mac: None,
+                src_mac: None,
+                tx_vlan_id: 0,
+                source_ifindex: 0,
+                route_mtu: 0,
+                transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
+            },
+            nat: NatDecision::default(),
+            install_table_domain: 0,
+            install_table_check: 0,
+        }
+    }
+
+    fn test_session_metadata(policy_id: u32, egress_zone: u32) -> SessionMetadata {
+        SessionMetadata {
+            peer_egress_ifindex: None,
+            forward_wire_alias_origin: false,
+            ingress_zone: 1,
+            egress_zone,
+            ingress_zone_check: 0,
+            egress_zone_check: 0,
+            ingress_ifindex: 10,
+            ingress_vlan_id: 0,
+            forward_ingress_vlan_id: None,
+            owner_rg_id: 0,
+            fabric_ingress: false,
+            is_reverse: false,
+            nat64_reverse: None,
+            log_session_init: false,
+            log_session_close: false,
+            policy_id,
+            inactivity_timeout_ns: None,
+            policy_counter_idx: 0,
+            policy_counter: None,
+            nat_scope_ifindex: None,
+        }
+    }
+
+    #[test]
+    fn trace_decision_cold_reports_miss_on_newly_installed_session_then_hit_on_warm_19681() {
+        let obs = ObservabilityHub::new();
+        obs.arm_trace(TraceSessionConfig::default(), 1_000_000_000);
+
+        let src = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 5));
+        let dst = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+        let key = SessionKey {
+            addr_family: libc::AF_INET as u8,
+            protocol: 6,
+            src_ip: src,
+            dst_ip: dst,
+            src_port: 40000,
+            dst_port: 443,
+            routing_domain: 0,
+            discriminator: TunnelDiscriminator::None,
+        };
+        let flow = SessionFlow {
+            src_ip: src,
+            dst_ip: dst,
+            forward_key: key.clone(),
+        };
+        let decision = test_forward_decision(20);
+
+        // Simulate the cold-miss path: session is installed in SessionTable BEFORE
+        // trace_decision_cold runs, while pre-install lookup returned Miss.
+        let mut sessions = SessionTable::new();
+        assert!(sessions.install_with_protocol_with_origin_and_source_nat(
+            key.clone(),
+            decision,
+            test_session_metadata(0, 0),
+            SessionOrigin::ForwardFlow,
+            1_000_000_100,
+            6,
+            0x02,
+            None,
+        ));
+        let installed_sid = sessions.session_id_for(&key);
+        assert_ne!(installed_sid, 0);
+
+        let fwd = ForwardingState::default();
+        let meta = UserspaceDpMeta {
+            ingress_ifindex: 10,
+            protocol: 6,
+            pkt_len: 128,
+            ..UserspaceDpMeta::default()
+        };
+
+        // Packet 1 (cold miss + install): must record SessionLookup::Miss with installed_sid.
+        let b1 = PacketTraceBuilder::start_from_flow(
+            &obs,
+            1_000_000_200,
+            0,
+            10,
+            10,
+            0,
+            meta,
+            &fwd,
+            None,
+            Some(&flow),
+            false,
+        )
+        .expect("start trace 1");
+        trace_decision_cold(
+            &obs,
+            b1,
+            &decision,
+            Some(&flow),
+            &sessions,
+            false,
+            1_000_000_300,
+        );
+
+        // Packet 2 (warm session hit): must record SessionLookup::Hit with the same installed_sid.
+        let b2 = PacketTraceBuilder::start_from_flow(
+            &obs,
+            1_000_000_400,
+            0,
+            10,
+            10,
+            0,
+            meta,
+            &fwd,
+            None,
+            Some(&flow),
+            false,
+        )
+        .expect("start trace 2");
+        trace_decision_cold(
+            &obs,
+            b2,
+            &decision,
+            Some(&flow),
+            &sessions,
+            true,
+            1_000_000_500,
+        );
+
+        let snap = obs.trace_snapshot(1_000_000_600);
+        assert_eq!(snap.records.len(), 2);
+
+        let cold = &snap.records[0];
+        assert!(
+            !cold.session_hit,
+            "first packet must NOT be labeled session_hit=true"
+        );
+        assert_eq!(cold.session_id, installed_sid);
+        let cold_stage = cold.stages[..cold.stage_count as usize]
+            .iter()
+            .find(|s| s.stage == TraceStageKind::SessionLookup)
+            .expect("SessionLookup stage present on cold packet");
+        assert_eq!(cold_stage.outcome, TraceStageOutcome::Miss);
+
+        let warm = &snap.records[1];
+        assert!(
+            warm.session_hit,
+            "warm table-hit packet must be session_hit=true"
+        );
+        assert_eq!(warm.session_id, installed_sid);
+        let warm_stage = warm.stages[..warm.stage_count as usize]
+            .iter()
+            .find(|s| s.stage == TraceStageKind::SessionLookup)
+            .expect("SessionLookup stage present on warm packet");
+        assert_eq!(warm_stage.outcome, TraceStageOutcome::Hit);
+    }
 }

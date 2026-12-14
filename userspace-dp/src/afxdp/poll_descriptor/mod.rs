@@ -3666,6 +3666,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 } else {
                     None
                 };
+                let mut trace_session_hit = false;
                 let mut decision = if let Some(flow) = flow.as_ref() {
                     if !owner_syn_reuse
                         && let Some(mut resolved) =
@@ -3705,6 +3706,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 session_hit_adopted_recovery,
                             )
                     {
+                        trace_session_hit = true;
                         // #10597 G5: a queued WireGuard record may only enter
                         // the worker's local-delivery path. Use the pipeline's
                         // final FIB result here (not the ingress interface's
@@ -5618,6 +5620,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             None
                         };
                         if let Some(resolved) = adopted {
+                            trace_session_hit = true;
                             telemetry.counters.session_misses += 1;
                             dbg_count!(telemetry.dbg.session_miss += 1);
                             // #16217: mark the session fabric-established at
@@ -12006,7 +12009,13 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     binding.scratch.scratch_recycle.push(desc.addr);
                     continue;
                 }
-                obs_batch.trace_decision(&mut pkt_trace, &decision, flow.as_ref(), sessions);
+                obs_batch.trace_decision(
+                    &mut pkt_trace,
+                    &decision,
+                    flow.as_ref(),
+                    sessions,
+                    trace_session_hit,
+                );
                 // #10683: apply the immutable selector fence only to transit
                 // candidates, before overlap/session/egress accounting. It is
                 // intentionally independent of the kernel SA monitor.
