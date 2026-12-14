@@ -90,6 +90,14 @@ func (m *Manager) runDHCPv4(ctx context.Context, ifaceName string) {
 			if !m.runV4RenewalCycle(ctx, ifaceName, key, &committed, &leaseExpiryAt, &leaseExpiryPending, forceDiscover) {
 				return
 			}
+		} else if exp := adopted.ExpiresAt(); !exp.IsZero() {
+			// #19757: force-discover skips runV4RenewalCycle to run full DORA
+			// immediately, so arm the adopted finite lease's absolute expiry
+			// deadline here (monotonic-anchored via anchoredRenewalDeadlines).
+			// Repeated DORA failures past ExpiresAt then abandon the adopted
+			// lease, clear persisted/manager state, and notify consumers.
+			_, _, leaseExpiryAt = anchoredRenewalDeadlines(adopted.Obtained, m.now(), 0, 0, adopted.LeaseTime)
+			leaseExpiryPending = true
 		}
 	}
 
