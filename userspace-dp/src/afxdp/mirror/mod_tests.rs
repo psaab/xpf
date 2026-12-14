@@ -1986,8 +1986,10 @@ fn resolve_mirror_config_with_logical_fast_exits_when_empty_and_matches_full_loo
 }
 
 #[test]
-fn qinq_mirror_output_emits_stacked_tags_and_enforces_tx_frame_capacity_19695() {
-    use crate::afxdp::frame::qinq::{ETHERTYPE_8021AD, ETHERTYPE_8021Q, parse_ethernet_tags};
+fn qinq_mirror_output_emits_stacked_tags_and_enforces_tx_mtu_cap_19695() {
+    use crate::afxdp::frame::qinq::{
+        ETHERTYPE_8021AD, ETHERTYPE_8021Q, ETHERTYPE_QINQ_LEGACY, parse_ethernet_tags,
+    };
     use crate::afxdp::types::QinqEgressTag;
 
     const ANALYZER_QINQ_IFINDEX: i32 = 300;
@@ -2049,7 +2051,8 @@ fn qinq_mirror_output_emits_stacked_tags_and_enforces_tx_frame_capacity_19695() 
     untagged.extend_from_slice(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
     untagged.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
     untagged.extend_from_slice(&0x0800u16.to_be_bytes());
-    let l3_payload = b"\x45\x00\x00\x18\x00\x00\x00\x00\x40\x11\x00\x00\x0a\x00\x01\x01\x0a\x00\x02\x02test";
+    let l3_payload =
+        b"\x45\x00\x00\x18\x00\x00\x00\x00\x40\x11\x00\x00\x0a\x00\x01\x01\x0a\x00\x02\x02test";
     untagged.extend_from_slice(l3_payload);
 
     // Build single-tagged ingress frame (VID 50).
@@ -2258,6 +2261,50 @@ fn qinq_mirror_output_emits_stacked_tags_and_enforces_tx_frame_capacity_19695() 
     assert_eq!(single_parsed.outer_vlan_id, 77);
     assert_eq!(single_parsed.inner_vlan_id, 0);
     assert_eq!(&drained[1].bytes[18..], l3_payload);
+
+    // 5. Legacy 0x9100 outer TPID QinQ ingress -> untagged & single-tag analyzers strip/rewrite cleanly,
+    //    and truncated 18..=21 byte double-tagged frames fail closed (NoFrame) on all analyzer outputs.
+    let mut qinq_9100 = qinq_in.clone();
+    qinq_9100[12..14].copy_from_slice(&ETHERTYPE_QINQ_LEGACY.to_be_bytes());
+    assert_eq!(
+        enqueue_mirror_clone_to_live(
+            &mirror_targets,
+            &forwarding,
+            untag_cfg,
+            ANALYZER_BIND_IFINDEX,
+            0,
+            &qinq_9100,
+            meta,
+            None,
+            None,
+            1_000,
+        ),
+        MirrorCloneResult::Enqueued
+    );
+    drained.clear();
+    unsafe { target_live.take_pending_tx_into(&mut drained) };
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].bytes.as_slice(), untagged.as_slice());
+
+    let truncated_qinq = &qinq_in[..20]; // 18..=21B truncated double-tag
+    for cfg in [qinq_cfg, untag_cfg, single_cfg] {
+        assert_eq!(
+            enqueue_mirror_clone_to_live(
+                &mirror_targets,
+                &forwarding,
+                cfg,
+                ANALYZER_BIND_IFINDEX,
+                0,
+                truncated_qinq,
+                meta,
+                None,
+                None,
+                1_000,
+            ),
+            MirrorCloneResult::NoFrame,
+            "truncated 20B QinQ frame must fail closed"
+        );
+    }
 }
 
 #[test]
@@ -2280,7 +2327,9 @@ fn qinq_mirror_source_disambiguates_same_outer_vid_siblings_on_dispatch_and_cach
         f.extend_from_slice(&ETHERTYPE_8021Q.to_be_bytes());
         f.extend_from_slice(&inner.to_be_bytes());
         f.extend_from_slice(&0x0800u16.to_be_bytes());
-        f.extend_from_slice(&[0x45, 0x00, 0x00, 0x14, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 1, 1, 10, 0, 2, 2]);
+        f.extend_from_slice(&[
+            0x45, 0x00, 0x00, 0x14, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 1, 1, 10, 0, 2, 2,
+        ]);
         f
     };
 
@@ -2321,7 +2370,9 @@ fn qinq_mirror_source_disambiguates_same_outer_vid_siblings_on_dispatch_and_cach
             inner_vlan_id: 201,
         },
     );
-    fwd_logical.mirror_configs.insert(QINQ_UNIT_200_IFINDEX, cfg_200);
+    fwd_logical
+        .mirror_configs
+        .insert(QINQ_UNIT_200_IFINDEX, cfg_200);
 
     // Normal TX dispatch (`stage_sampled_mirror_clone`): unit 200 selects cfg_200, sibling 201 gets None.
     assert!(
@@ -2449,6 +2500,38 @@ fn qinq_mirror_source_disambiguates_same_outer_vid_siblings_on_dispatch_and_cach
             OUTER_VID,
             QINQ_UNIT_200_IFINDEX,
         ),
+        Some(cfg_200)
+    );
+
+    // Case D: Lone QinQ unit on a parent (present in `ingress_unit_by_logical`)
+    // arriving with in-band S-TAG (`ingress_vlan_id == 0`) must still match its
+    // unit-scoped `mirror_configs_scoped` entry.
+    let mut fwd_lone = ForwardingState::default();
+    fwd_lone
+        .parity
+        .qinq_to_logical
+        .insert((PARENT_IFINDEX, OUTER_VID, 200), QINQ_UNIT_200_IFINDEX);
+    fwd_lone.parity.qinq_egress.insert(
+        QINQ_UNIT_200_IFINDEX,
+        QinqEgressTag {
+            outer_tpid: ETHERTYPE_8021AD,
+            outer_vlan_id: OUTER_VID,
+            inner_vlan_id: 200,
+        },
+    );
+    fwd_lone
+        .ingress_unit_by_logical
+        .insert(QINQ_UNIT_200_IFINDEX, 200);
+    fwd_lone
+        .mirror_configs_scoped
+        .insert((QINQ_UNIT_200_IFINDEX, OUTER_VID, 200), cfg_200);
+    assert!(
+        stage_sampled_mirror_clone(&fwd_lone, PARENT_IFINDEX, 0, 0, &frame_200, meta, None)
+            .is_some(),
+        "lone QinQ unit with ingress_vlan_id==0 must match unit-scoped mirror config"
+    );
+    assert_eq!(
+        resolve_mirror_config_with_logical(&fwd_lone, PARENT_IFINDEX, 0, QINQ_UNIT_200_IFINDEX),
         Some(cfg_200)
     );
 }

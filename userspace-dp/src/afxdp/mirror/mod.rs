@@ -69,7 +69,12 @@ pub(in crate::afxdp) fn resolve_mirror_config(
         resolve_ingress_logical_ifindex(forwarding, ingress_ifindex, ingress_vlan_id)
             .filter(|ifindex| *ifindex > 0)
             .unwrap_or(ingress_ifindex);
-    resolve_mirror_config_with_logical(forwarding, ingress_ifindex, ingress_vlan_id, logical_ifindex)
+    resolve_mirror_config_with_logical(
+        forwarding,
+        ingress_ifindex,
+        ingress_vlan_id,
+        logical_ifindex,
+    )
 }
 
 /// #19696: frame-aware mirror-config lookup that resolves stacked 802.1ad QinQ
@@ -93,7 +98,12 @@ pub(in crate::afxdp) fn resolve_mirror_config_with_frame(
     )
     .filter(|ifindex| *ifindex > 0)
     .unwrap_or(ingress_ifindex);
-    resolve_mirror_config_with_logical(forwarding, ingress_ifindex, ingress_vlan_id, logical_ifindex)
+    resolve_mirror_config_with_logical(
+        forwarding,
+        ingress_ifindex,
+        ingress_vlan_id,
+        logical_ifindex,
+    )
 }
 
 #[inline]
@@ -127,19 +137,19 @@ pub(in crate::afxdp) fn resolve_mirror_config_with_logical(
         {
             return Some(*cfg);
         }
-    } else if let Some(qinq) = forwarding.parity.qinq_egress_tag(logical_ifindex) {
-        // #19696: sibling QinQ units sharing `(parent, outer_vid)` with distinct
-        // inner C-TAGs are omitted from `ingress_unit_by_logical` (ambiguous by
-        // `(parent, outer_vid)` alone), while `logical_ifindex` is unique per
-        // `(parent, outer_vid, inner_vid)`. Match unit-scoped mirror entries
-        // keyed directly on this QinQ logical ifindex without leaking across
-        // sibling C-TAG units.
+    }
+    if let Some(qinq) = forwarding.parity.qinq_egress_tag(logical_ifindex) {
+        // #19696: QinQ units either lack an `ingress_unit_by_logical` entry
+        // (when siblings share `(parent, outer_vid)`) or arrive with in-band
+        // S-TAGs (`ingress_vlan_id == 0`), while `logical_ifindex` is unique
+        // per `(parent, outer_vid, inner_vid)`. Match unit-scoped mirror
+        // entries keyed directly on this QinQ logical ifindex without leaking
+        // across sibling C-TAG units.
         if let Some((_, cfg)) = forwarding
             .mirror_configs_scoped
             .iter()
             .find(|&(&(ifidx, vid, _unit), _)| {
-                ifidx == logical_ifindex
-                    && (vid == ingress_vlan_id || vid == qinq.outer_vlan_id)
+                ifidx == logical_ifindex && (vid == ingress_vlan_id || vid == qinq.outer_vlan_id)
             })
         {
             return Some(*cfg);

@@ -16,13 +16,10 @@ fn mirror_output_frame<'a>(
     output_ifindex: i32,
     frame: &'a [u8],
 ) -> Option<std::borrow::Cow<'a, [u8]>> {
-    use crate::afxdp::ethernet::{ETHERTYPE_VLAN, ETHERTYPE_VLAN_8021AD};
-    if frame.len() < 14 {
-        return None;
-    }
+    use crate::afxdp::ethernet::ETHERTYPE_VLAN;
+    let tags = crate::afxdp::frame::qinq::parse_ethernet_tags(frame)?;
     if let Some(qinq) = forwarding.parity.qinq_egress_tag(output_ifindex) {
         if qinq.outer_vlan_id > 0 && qinq.inner_vlan_id > 0 {
-            let tags = crate::afxdp::frame::qinq::parse_ethernet_tags(frame)?;
             if tags.l3_offset == 14 && !matches!(tags.inner_ethertype, 0x0800 | 0x86dd | 0x0806) {
                 return None;
             }
@@ -42,52 +39,36 @@ fn mirror_output_frame<'a>(
         }
     }
     let target_vid = forwarding.egress_tx_vlan_id(output_ifindex) & 0x0fff;
-    let ether_type = u16::from_be_bytes([frame[12], frame[13]]);
-    let tagged = matches!(ether_type, ETHERTYPE_VLAN | ETHERTYPE_VLAN_8021AD);
-    if tagged && frame.len() < 18 {
-        return None;
-    }
-    let double_tagged =
-        tagged && frame.len() >= 22 && u16::from_be_bytes([frame[16], frame[17]]) == ETHERTYPE_VLAN;
+    let tagged = tags.l3_offset > 14;
     // A tag push must splice before a real Ethernet payload; frames that do
-    // not parse as IPv4/IPv6/ARP after any single tag are refused rather than
+    // not parse as IPv4/IPv6/ARP after any tag stack are refused rather than
     // mutated into the output VLAN. VID rewrites, strips, and the
     // untagged-to-untagged copy-the-sample case relocate no payload bytes
     // and are untouched.
-    if target_vid > 0 && !tagged && !matches!(ether_type, 0x0800 | 0x86dd | 0x0806) {
+    if target_vid > 0 && !tagged && !matches!(tags.inner_ethertype, 0x0800 | 0x86dd | 0x0806) {
         return None;
     }
-    match (tagged, double_tagged, target_vid) {
-        (false, _, 0) => Some(std::borrow::Cow::Borrowed(frame)),
-        (true, true, 0) => {
-            let mut out = Vec::with_capacity(frame.len() - 8);
+    match (tagged, target_vid) {
+        (false, 0) => Some(std::borrow::Cow::Borrowed(frame)),
+        (true, 0) => {
+            let tail_start = tags.l3_offset - 2;
+            let mut out = Vec::with_capacity(12 + (frame.len() - tail_start));
             out.extend_from_slice(&frame[..12]);
-            out.extend_from_slice(&frame[20..]);
+            out.extend_from_slice(&frame[tail_start..]);
             Some(std::borrow::Cow::Owned(out))
         }
-        (true, true, vid) => {
-            let mut out = Vec::with_capacity(frame.len() - 4);
+        (true, vid) => {
+            let tail_start = tags.l3_offset - 2;
+            let pcp_dei = u16::from_be_bytes([frame[14], frame[15]]) & 0xf000;
+            let tci = pcp_dei | vid;
+            let mut out = Vec::with_capacity(16 + (frame.len() - tail_start));
             out.extend_from_slice(&frame[..12]);
             out.extend_from_slice(&ETHERTYPE_VLAN.to_be_bytes());
-            let tci = (u16::from_be_bytes([frame[14], frame[15]]) & 0xf000) | vid;
             out.extend_from_slice(&tci.to_be_bytes());
-            out.extend_from_slice(&frame[20..]);
+            out.extend_from_slice(&frame[tail_start..]);
             Some(std::borrow::Cow::Owned(out))
         }
-        (true, false, 0) => {
-            let mut out = Vec::with_capacity(frame.len() - 4);
-            out.extend_from_slice(&frame[..12]);
-            out.extend_from_slice(&frame[16..]);
-            Some(std::borrow::Cow::Owned(out))
-        }
-        (true, false, vid) => {
-            let mut out = frame.to_vec();
-            out[12..14].copy_from_slice(&ETHERTYPE_VLAN.to_be_bytes());
-            let tci = (u16::from_be_bytes([out[14], out[15]]) & 0xf000) | vid;
-            out[14..16].copy_from_slice(&tci.to_be_bytes());
-            Some(std::borrow::Cow::Owned(out))
-        }
-        (false, _, vid) => {
+        (false, vid) => {
             let mut out = Vec::with_capacity(frame.len() + 4);
             out.extend_from_slice(&frame[..12]);
             out.extend_from_slice(&ETHERTYPE_VLAN.to_be_bytes());
