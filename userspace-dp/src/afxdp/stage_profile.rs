@@ -297,6 +297,15 @@ pub(in crate::afxdp) struct BindingStageSpan {
     epoch: u64,
 }
 
+impl BindingStageSpan {
+    /// Restart the start timestamp on a fallback rewrite attempt for the SAME
+    /// packet without re-advancing `profile_stage_span_seq` (#19692/#19693).
+    #[inline]
+    pub(in crate::afxdp) fn restart(&mut self) {
+        self.start_tick = stage_timer_start(self.clock_source);
+    }
+}
+
 /// Aggregated per-stage profile statistics returned to control/CLI/REST.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct StageProfileRow {
@@ -566,8 +575,16 @@ impl StageProfileHub {
                 .fetch_add(1, Ordering::AcqRel)
                 .wrapping_add(1);
         }
-        self.bank
-            .store(Arc::new(ProfileCounterBank::new(new_epoch)));
+        let fresh = Arc::new(ProfileCounterBank::new(new_epoch));
+        // Guard against out-of-order concurrent reset() calls replacing a newer
+        // bank with an older epoch.
+        self.bank.rcu(|cur| {
+            if new_epoch != cur.epoch && new_epoch.wrapping_sub(cur.epoch) < (1u64 << 63) {
+                Arc::clone(&fresh)
+            } else {
+                Arc::clone(cur)
+            }
+        });
     }
 
     #[inline]
@@ -684,7 +701,7 @@ impl StageProfileHub {
 
         let bank = self.bank.load();
         let mut rows = Vec::with_capacity(ProfileStage::COUNT);
-        let mut total_corrected: u64 = 0;
+        let mut total_corrected: u128 = 0;
         let mut parse_packets: u64 = 0;
         let mut rx_poll_packets: u64 = 0;
         let mut max_stage_packets: u64 = 0;
@@ -707,7 +724,7 @@ impl StageProfileHub {
                 0.0
             };
             let ns_per_pkt = cal.ticks_to_ns(cycles_per_pkt);
-            total_corrected = total_corrected.saturating_add(corrected);
+            total_corrected = total_corrected.saturating_add(u128::from(corrected));
             if stage == ProfileStage::Parse {
                 parse_packets = packets;
             } else if stage == ProfileStage::RxPoll {

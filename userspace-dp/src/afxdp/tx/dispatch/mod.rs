@@ -915,6 +915,11 @@ struct CopyFallbackInputs<'a> {
     ingress_ident: &'a BindingIdentity,
     recent_exceptions: &'a Arc<Mutex<ExceptionEventRing>>,
     now_ns: u64,
+    /// Optional rewrite span decision inherited from a failed primary rewrite
+    /// attempt on this SAME packet (`None` = no prior attempt, start fresh;
+    /// `Some(span)` = reuse prior sampled/unsampled decision without
+    /// re-advancing `profile_stage_span_seq` to avoid stride aliasing).
+    inherited_rewrite_span: Option<Option<crate::afxdp::stage_profile::BindingStageSpan>>,
 }
 
 #[inline]
@@ -1156,11 +1161,18 @@ fn enqueue_copy_fallback_frame(
     let mut build_failed = false;
     let mut fallback_to_slow_path = false;
     let mut enqueued_any = false;
-    let rewrite_span = crate::afxdp::stage_profile::start_binding_stage_span(
-        target_binding,
-        crate::afxdp::stage_profile::ProfileStage::Rewrite,
-        inputs.now_ns,
-    );
+    let rewrite_span = match inputs.inherited_rewrite_span.take() {
+        Some(Some(mut span)) => {
+            span.restart();
+            Some(span)
+        }
+        Some(None) => None,
+        None => crate::afxdp::stage_profile::start_binding_stage_span(
+            target_binding,
+            crate::afxdp::stage_profile::ProfileStage::Rewrite,
+            inputs.now_ns,
+        ),
+    };
     let built_frames = if is_nat64 {
         let (v4_egress_mtu, v6_egress_mtu) = if request.meta.addr_family as i32 == libc::AF_INET6 {
             (
@@ -2109,13 +2121,13 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                     worker_id,
                     worker_commands_by_id,
                 );
-                crate::afxdp::stage_profile::end_binding_stage_span(
-                    target_binding,
-                    crate::afxdp::stage_profile::ProfileStage::Rewrite,
-                    seg_prep_span,
-                    seg_prepared.map_or(0, |(segments, _, _)| segments as u64),
-                );
                 if let Some((segments, bytes, max_frame)) = seg_prepared {
+                    crate::afxdp::stage_profile::end_binding_stage_span(
+                        target_binding,
+                        crate::afxdp::stage_profile::ProfileStage::Rewrite,
+                        seg_prep_span,
+                        segments as u64,
+                    );
                     #[cfg(not(any(test, feature = "debug-log")))]
                     let _ = (bytes, max_frame);
                     target_binding.tx_counters.pending_direct_tx_packets += segments as u64;
@@ -2153,11 +2165,10 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                         );
                     }
                 } else {
-                    let seg_copy_span = crate::afxdp::stage_profile::start_binding_stage_span(
-                        target_binding,
-                        crate::afxdp::stage_profile::ProfileStage::Rewrite,
-                        now_ns,
-                    );
+                    let seg_copy_span = seg_prep_span.map(|mut s| {
+                        s.restart();
+                        s
+                    });
                     let segmented = segment_forwarded_tcp_frames_from_frame_with_dscp(
                         source_frame,
                         request.meta,
@@ -2175,123 +2186,124 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                         segmented.as_ref().map_or(0, |s| s.len() as u64),
                     );
                     if let Some(segmented) = segmented {
-                    // #14661: segmented copies ride TxRequest with
-                    // overlap_admissions: None below, so the taken tokens
-                    // have no queue-service owner. Commit explicitly —
-                    // dropping them invoked the RAII fail() guard and
-                    // pinned a transmitted datagram as failed until TTL.
-                    if let Some(mut admissions) = overlap_admissions.take() {
-                        admissions.commit();
-                    }
-                    let mut seg_iter = segmented.into_iter();
-                    while let Some((frame, wg_commit)) = seg_iter.next() {
-                        if cfg!(feature = "debug-log") {
-                            let source_ports =
-                                live_frame_ports_from_meta_bytes(source_frame, request.meta);
-                            // #9782: compare against the POST-NAT tuple (see
-                            // the copy-fallback site above for the gate).
-                            let nat_applied = request.decision.resolution.disposition
-                                != ForwardingDisposition::FabricRedirect
-                                || request.apply_nat_on_fabric;
-                            if let Some(reason) = forward_tuple_mismatch_reason(
-                                source_ports,
-                                post_nat_expected_ports(
-                                    expected_ports,
+                        // #14661: segmented copies ride TxRequest with
+                        // overlap_admissions: None below, so the taken tokens
+                        // have no queue-service owner. Commit explicitly —
+                        // dropping them invoked the RAII fail() guard and
+                        // pinned a transmitted datagram as failed until TTL.
+                        if let Some(mut admissions) = overlap_admissions.take() {
+                            admissions.commit();
+                        }
+                        let mut seg_iter = segmented.into_iter();
+                        while let Some((frame, wg_commit)) = seg_iter.next() {
+                            if cfg!(feature = "debug-log") {
+                                let source_ports =
+                                    live_frame_ports_from_meta_bytes(source_frame, request.meta);
+                                // #9782: compare against the POST-NAT tuple (see
+                                // the copy-fallback site above for the gate).
+                                let nat_applied = request.decision.resolution.disposition
+                                    != ForwardingDisposition::FabricRedirect
+                                    || request.apply_nat_on_fabric;
+                                if let Some(reason) = forward_tuple_mismatch_reason(
                                     source_ports,
-                                    request.decision.nat,
-                                    nat_applied,
-                                ),
-                                live_frame_ports_bytes(
-                                    &frame,
-                                    request.meta.addr_family,
-                                    request.meta.protocol,
-                                ),
-                            ) {
-                                record_exception_owned(
-                                    recent_exceptions,
-                                    ingress_ident,
-                                    &reason,
-                                    frame.len() as u32,
-                                    Some(request.meta.into()),
-                                    None,
-                                );
-                                crate::afxdp::cos::redirect_pool::recycle(frame);
-                                for (rem, _) in seg_iter {
-                                    crate::afxdp::cos::redirect_pool::recycle(rem);
+                                    post_nat_expected_ports(
+                                        expected_ports,
+                                        source_ports,
+                                        request.decision.nat,
+                                        nat_applied,
+                                    ),
+                                    live_frame_ports_bytes(
+                                        &frame,
+                                        request.meta.addr_family,
+                                        request.meta.protocol,
+                                    ),
+                                ) {
+                                    record_exception_owned(
+                                        recent_exceptions,
+                                        ingress_ident,
+                                        &reason,
+                                        frame.len() as u32,
+                                        Some(request.meta.into()),
+                                        None,
+                                    );
+                                    crate::afxdp::cos::redirect_pool::recycle(frame);
+                                    for (rem, _) in seg_iter {
+                                        crate::afxdp::cos::redirect_pool::recycle(rem);
+                                    }
+                                    build_failed = true;
+                                    break;
                                 }
-                                build_failed = true;
-                                break;
+                            }
+                            #[cfg(any(test, feature = "debug-log"))]
+                            let seg_frame_len = frame.len();
+                            target_binding
+                                .tx_pipeline
+                                .pending_tx_local
+                                .push_back(TxRequest {
+                                    bytes: frame,
+                                    expected_ports,
+                                    expected_addr_family: request.meta.addr_family,
+                                    expected_protocol: request.meta.protocol,
+                                    flow_key: flow_key.clone(),
+                                    egress_ifindex: request.decision.resolution.egress_ifindex,
+                                    cos_queue_id: request.cos_queue_id,
+                                    dscp_rewrite: if request.decision.resolution.tunnel_endpoint_id
+                                        != 0
+                                        || forwarding.tailscale.matches_egress_ifindex_in(
+                                            forwarding,
+                                            request.decision.resolution.egress_ifindex,
+                                        ) {
+                                        None
+                                    } else {
+                                        request.dscp_rewrite
+                                    },
+                                    mirror_clone: false,
+                                    overlap_admissions: None,
+                                    enqueue_ns: 0,
+                                });
+                            if let Some(commit) = wg_commit {
+                                if let Some(engine) = forwarding
+                                    .wg_engines
+                                    .get(&request.decision.resolution.tunnel_endpoint_id)
+                                {
+                                    engine.note_encap_sent(&commit.peer_pubkey, commit.outcome);
+                                }
+                            }
+                            bound_pending_tx_local(target_binding);
+                            target_binding.tx_counters.pending_copy_tx_packets += 1;
+                            enqueued_any = true;
+                            dbg_count! {
+                                dbg.enqueue_ok += 1;
+                                dbg.enqueue_copy += 1;
+                                dbg.tx_bytes_total += seg_frame_len as u64;
+                                if (seg_frame_len as u32) > dbg.tx_max_frame {
+                                    dbg.tx_max_frame = seg_frame_len as u32;
+                                }
                             }
                         }
-                        #[cfg(any(test, feature = "debug-log"))]
-                        let seg_frame_len = frame.len();
-                        target_binding
-                            .tx_pipeline
-                            .pending_tx_local
-                            .push_back(TxRequest {
-                                bytes: frame,
+                        if enqueued_any && !build_failed {
+                            maybe_capture_outbound_tunnel_inner(
+                                target_binding,
+                                source_frame,
+                                request,
                                 expected_ports,
-                                expected_addr_family: request.meta.addr_family,
-                                expected_protocol: request.meta.protocol,
-                                flow_key: flow_key.clone(),
-                                egress_ifindex: request.decision.resolution.egress_ifindex,
-                                cos_queue_id: request.cos_queue_id,
-                                dscp_rewrite: if request.decision.resolution.tunnel_endpoint_id != 0
-                                    || forwarding.tailscale.matches_egress_ifindex_in(
-                                        forwarding,
-                                        request.decision.resolution.egress_ifindex,
-                                    ) {
-                                    None
-                                } else {
-                                    request.dscp_rewrite
-                                },
-                                mirror_clone: false,
-                                overlap_admissions: None,
-                                enqueue_ns: 0,
-                            });
-                        if let Some(commit) = wg_commit {
-                            if let Some(engine) = forwarding
-                                .wg_engines
-                                .get(&request.decision.resolution.tunnel_endpoint_id)
-                            {
-                                engine.note_encap_sent(&commit.peer_pubkey, commit.outcome);
-                            }
+                                forwarding,
+                                dynamic_neighbors,
+                                now_ns,
+                            );
                         }
-                        bound_pending_tx_local(target_binding);
-                        target_binding.tx_counters.pending_copy_tx_packets += 1;
-                        enqueued_any = true;
-                        dbg_count! {
-                            dbg.enqueue_ok += 1;
-                            dbg.enqueue_copy += 1;
-                            dbg.tx_bytes_total += seg_frame_len as u64;
-                            if (seg_frame_len as u32) > dbg.tx_max_frame {
-                                dbg.tx_max_frame = seg_frame_len as u32;
-                            }
+                        copied_source_frame = true;
+                        if target_binding.tx_pipeline.pending_tx_local.len() >= TX_BATCH_SIZE {
+                            let _ = drain_pending_tx(
+                                target_binding,
+                                now_ns,
+                                post_recycles,
+                                forwarding,
+                                worker_id,
+                                worker_commands_by_id,
+                            );
                         }
                     }
-                    if enqueued_any && !build_failed {
-                        maybe_capture_outbound_tunnel_inner(
-                            target_binding,
-                            source_frame,
-                            request,
-                            expected_ports,
-                            forwarding,
-                            dynamic_neighbors,
-                            now_ns,
-                        );
-                    }
-                    copied_source_frame = true;
-                    if target_binding.tx_pipeline.pending_tx_local.len() >= TX_BATCH_SIZE {
-                        let _ = drain_pending_tx(
-                            target_binding,
-                            now_ns,
-                            post_recycles,
-                            forwarding,
-                            worker_id,
-                            worker_commands_by_id,
-                        );
-                    }
-                }
                 }
             }
             // Track when segmentation was needed but both builders returned None.
@@ -2411,14 +2423,14 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                             expected_ports,
                             selected_tcp_mss,
                         );
-                        crate::afxdp::stage_profile::end_binding_stage_span(
-                            target_binding,
-                            crate::afxdp::stage_profile::ProfileStage::Rewrite,
-                            rewrite_span,
-                            u64::from(rewrite_res.is_some()),
-                        );
                         match rewrite_res {
                             Some(rewrite_result) => {
+                                crate::afxdp::stage_profile::end_binding_stage_span(
+                                    target_binding,
+                                    crate::afxdp::stage_profile::ProfileStage::Rewrite,
+                                    rewrite_span,
+                                    1,
+                                );
                                 target_binding.tx_pipeline.pending_tx_prepared.push_back(
                                     PreparedTxRequest {
                                         offset: rewrite_result.offset,
@@ -2468,6 +2480,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                                     ingress_ident,
                                     recent_exceptions,
                                     now_ns,
+                                    inherited_rewrite_span: Some(rewrite_span),
                                 };
                                 let (bf, fs, eq) = enqueue_copy_fallback_frame(
                                     &mut fallback_inputs,
@@ -2511,6 +2524,9 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                                 target_binding.tx_pipeline.free_tx_frames.pop_front();
                         }
                         let mut direct_tx_fallback_reason = None;
+                        let mut attempted_direct_rewrite_span: Option<
+                            Option<crate::afxdp::stage_profile::BindingStageSpan>,
+                        > = None;
                         let direct_built = if is_nat64 || uses_native_tunnel {
                             // NAT64 can't use direct TX — return the frame if we popped one.
                             if let Some(off) = direct_tx_offset {
@@ -2573,13 +2589,13 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                                     expected_ports,
                                 )
                             });
-                            crate::afxdp::stage_profile::end_binding_stage_span(
-                                target_binding,
-                                crate::afxdp::stage_profile::ProfileStage::Rewrite,
-                                rewrite_span,
-                                u64::from(written.is_some()),
-                            );
                             if let Some(written) = written {
+                                crate::afxdp::stage_profile::end_binding_stage_span(
+                                    target_binding,
+                                    crate::afxdp::stage_profile::ProfileStage::Rewrite,
+                                    rewrite_span,
+                                    1,
+                                );
                                 // Debug-only: validate built frame ports match the
                                 // POST-NAT expectation (a correct translation must
                                 // match after #9782 moved enforcement pre-NAT);
@@ -2693,6 +2709,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                                     true
                                 }
                             } else {
+                                attempted_direct_rewrite_span = Some(rewrite_span);
                                 target_binding
                                     .tx_pipeline
                                     .free_tx_frames
@@ -2736,6 +2753,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                                 ingress_ident,
                                 recent_exceptions,
                                 now_ns,
+                                inherited_rewrite_span: attempted_direct_rewrite_span,
                             };
                             let (bf, fs, eq) = enqueue_copy_fallback_frame(
                                 &mut fallback_inputs,

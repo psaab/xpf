@@ -418,4 +418,157 @@ fn stage_profile_rewrite_covers_copy_fallback_and_direct_without_double_count_19
         "copy-fallback rewrite must record exactly 1 Rewrite call (no double-count)"
     );
     assert_eq!(rw.packets, 1);
+
+    // Sub-case 2: Direct-TX path (non-empty free_tx_frames on target binding)
+    // must record exactly 1 Rewrite call and 1 packet into pending_tx_prepared.
+    obs.reset_profile();
+    let mut b_in2 = BindingWorker::new_for_mirror_test(0, 0, 10, 0);
+    let mut b_out2 = BindingWorker::new_for_mirror_test(1, 0, 20, 0);
+    b_in2.telemetry.observability = Some(Arc::clone(&obs));
+    b_out2.telemetry.observability = Some(Arc::clone(&obs));
+    let mut bindings2 = vec![b_in2, b_out2];
+    let lookup2 = WorkerBindingLookup::from_bindings(&bindings2);
+    let mut frame2 = Vec::new();
+    frame2.extend_from_slice(&[0x02, 0xbf, 0x72, 0x00, 0x11, 0x01]);
+    frame2.extend_from_slice(&[0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]);
+    frame2.extend_from_slice(&0x0800u16.to_be_bytes());
+    frame2.extend_from_slice(&ip);
+    frame2.extend_from_slice(&41234u16.to_be_bytes());
+    frame2.extend_from_slice(&53u16.to_be_bytes());
+    frame2.extend_from_slice(&12u16.to_be_bytes());
+    frame2.extend_from_slice(&0u16.to_be_bytes());
+    frame2.extend_from_slice(b"test");
+    let mut pending2 = vec![PendingForwardRequest {
+        target_ifindex: 20,
+        target_binding_index: None,
+        ingress_queue_id: 0,
+        desc: XdpDesc {
+            addr: 0,
+            len: frame2.len() as u32,
+            options: 0,
+        },
+        frame: PendingForwardFrame::Owned(frame2.clone()),
+        meta: meta.into(),
+        decision,
+        apply_nat_on_fabric: false,
+        expected_ports: Some((41234, 53)),
+        flow_key: None,
+        overlap_admissions: None,
+        nat64_reverse: None,
+        cos_queue_id: None,
+        dscp_rewrite: None,
+        cos_tx_selection_resolved: false,
+    }];
+    let ingress_ident2 = bindings2[0].identity();
+    let ingress_live2 = Arc::clone(&bindings2[0].live);
+    let (left2, rest2) = bindings2.split_at_mut(0);
+    let (ingress2, right2) = rest2.split_first_mut().expect("ingress2");
+    enqueue_pending_forwards(
+        left2,
+        0,
+        ingress2,
+        right2,
+        &lookup2,
+        &mirror_targets,
+        &mut pending2,
+        &mut post_recycles,
+        1_000_000_300,
+        &forwarding,
+        None,
+        &ingress_ident2,
+        &ingress_live2,
+        None,
+        &local_tunnel_deliveries,
+        &recent_exceptions,
+        &mut dbg,
+        &mut BatchCounters::default(),
+        0,
+        &worker_commands_by_id,
+    );
+    assert_eq!(bindings2[1].tx_pipeline.pending_tx_prepared.len(), 1);
+    let snap2 = obs.profile_snapshot(1_000_000_400);
+    let rw2 = snap2.stages.iter().find(|r| r.stage == "rewrite").unwrap();
+    assert_eq!(
+        rw2.calls, 1,
+        "direct-TX rewrite must record exactly 1 Rewrite call"
+    );
+    assert_eq!(rw2.packets, 1);
+
+    // Sub-case 3: In-place primary fails (untagged live packet at offset 0 needs
+    // 4-byte VLAN push -> rewrite_forwarded_frame_in_place returns None) and falls
+    // back to copy-fallback: must record exactly 1 packet (no double-count) AND
+    // must NOT suffer power-of-two stride aliasing at stride = 16!
+    obs.arm_profile(16, 10, true, 1_000_000_500);
+    let mut b_hp = BindingWorker::new_for_mirror_test(0, 0, 10, 0);
+    b_hp.telemetry.observability = Some(Arc::clone(&obs));
+    unsafe {
+        b_hp.umem
+            .area()
+            .slice_mut_unchecked(0, frame2.len())
+            .expect("umem")
+            .copy_from_slice(&frame2);
+    }
+    let mut hp_bindings = vec![b_hp];
+    let hp_lookup = WorkerBindingLookup::from_bindings(&hp_bindings);
+    let mut hp_decision = decision;
+    hp_decision.resolution.egress_ifindex = 10;
+    hp_decision.resolution.tx_ifindex = 10;
+    hp_decision.resolution.tx_vlan_id = 80;
+    let hp_ident = hp_bindings[0].identity();
+    let hp_live = Arc::clone(&hp_bindings[0].live);
+    for i in 0..64u64 {
+        let mut hp_pending = vec![PendingForwardRequest {
+            target_ifindex: 10,
+            target_binding_index: None,
+            ingress_queue_id: 0,
+            desc: XdpDesc {
+                addr: 0,
+                len: frame2.len() as u32,
+                options: 0,
+            },
+            frame: PendingForwardFrame::Live,
+            meta: meta.into(),
+            decision: hp_decision,
+            apply_nat_on_fabric: false,
+            expected_ports: Some((41234, 53)),
+            flow_key: None,
+            overlap_admissions: None,
+            nat64_reverse: None,
+            cos_queue_id: None,
+            dscp_rewrite: None,
+            cos_tx_selection_resolved: false,
+        }];
+        let (left_hp, rest_hp) = hp_bindings.split_at_mut(0);
+        let (ing_hp, right_hp) = rest_hp.split_first_mut().expect("hp");
+        enqueue_pending_forwards(
+            left_hp,
+            0,
+            ing_hp,
+            right_hp,
+            &hp_lookup,
+            &mirror_targets,
+            &mut hp_pending,
+            &mut post_recycles,
+            1_000_000_600 + i * 10,
+            &forwarding,
+            None,
+            &hp_ident,
+            &hp_live,
+            None,
+            &local_tunnel_deliveries,
+            &recent_exceptions,
+            &mut dbg,
+            &mut BatchCounters::default(),
+            0,
+            &worker_commands_by_id,
+        );
+        hp_bindings[0].tx_pipeline.pending_tx_local.clear();
+    }
+    let snap3 = obs.profile_snapshot(1_000_010_000);
+    let rw3 = snap3.stages.iter().find(|r| r.stage == "rewrite").unwrap();
+    assert_eq!(
+        rw3.calls, 4,
+        "64 primary-None -> copy-fallback packets at stride=16 must record exactly 4 calls (no stride starvation)"
+    );
+    assert_eq!(rw3.packets, 4);
 }
