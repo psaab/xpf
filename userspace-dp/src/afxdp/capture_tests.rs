@@ -664,3 +664,354 @@ fn capture_timeout_final_nonempty_drain_is_idempotent_and_preserves_backlog_1968
     assert!(b4.packets.is_empty());
     assert_eq!(b4.captured_total, 5);
 }
+
+#[test]
+fn outbound_tunnel_inner_capture_gre_and_wireguard_19679() {
+    use crate::afxdp::forwarding_build::build_forwarding_state;
+    use crate::afxdp::stage_profile::ObservabilityHub;
+    use crate::afxdp::test_fixtures::{native_gre_snapshot, wg_outer_mtu_snapshot};
+    use crate::afxdp::tx::dispatch::enqueue_pending_forwards;
+    use crate::afxdp::types::{
+        DebugPollCounters, ForwardingDisposition, ForwardingResolution, MirrorTargetMap,
+        PendingForwardFrame, PendingForwardRequest, UserspaceDpMeta, WorkerBindingLookup,
+    };
+    use crate::afxdp::wg::session::{SessionRole, WgSession};
+    use crate::afxdp::wg::{WgEngine, WgEngineConfig, WgPeerConfig};
+    use crate::afxdp::worker::BindingWorker;
+    use crate::afxdp::{
+        BatchCounters, BindingLiveState, ExceptionEventRing, LocalTunnelDelivery,
+        USERSPACE_META_MAGIC, USERSPACE_META_VERSION,
+    };
+    use crate::nat::NatDecision;
+    use crate::protocol::{InterfaceSnapshot, NeighborSnapshot};
+    use crate::session::SessionDecision;
+    use crate::xsk_ffi::XdpDesc;
+    use arc_swap::ArcSwap;
+    use std::collections::BTreeMap;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::{Arc, Mutex};
+
+    const INGRESS_IFINDEX: i32 = 11;
+    const GRE_IFINDEX: i32 = 362;
+    const WG_IFINDEX: i32 = 400;
+    const UNDERLAY_BIND_IFINDEX: i32 = 6;
+
+    let inner_pkt = build_eth_ipv4_udp(
+        None,
+        [10, 0, 1, 5],
+        [10, 123, 0, 10],
+        41234,
+        8443,
+        b"inner-payload",
+    );
+    let mut meta = UserspaceDpMeta {
+        magic: USERSPACE_META_MAGIC,
+        version: USERSPACE_META_VERSION,
+        length: std::mem::size_of::<UserspaceDpMeta>() as u16,
+        ingress_ifindex: INGRESS_IFINDEX as u32,
+        l3_offset: 14,
+        l4_offset: 34,
+        payload_offset: 42,
+        pkt_len: inner_pkt.len() as u16,
+        addr_family: libc::AF_INET as u8,
+        protocol: 17,
+        flow_src_port: 41234,
+        flow_dst_port: 8443,
+        ..UserspaceDpMeta::default()
+    };
+    meta.flow_src_addr[..4].copy_from_slice(&[10, 0, 1, 5]);
+    meta.flow_dst_addr[..4].copy_from_slice(&[10, 123, 0, 10]);
+
+    let run_tunnel_dispatch = |forwarding: &crate::afxdp::types::ForwardingState,
+                               decision: SessionDecision,
+                               dir_mask: u8,
+                               capture_ifindex: i32| {
+        let obs = Arc::new(ObservabilityHub::new());
+        let mut cfg = CaptureSessionConfig::default();
+        cfg.max_packets = 16;
+        cfg.timeout_secs = 30;
+        cfg.filter.direction_mask = dir_mask;
+        cfg.filter.ifindexes[0] = capture_ifindex;
+        cfg.filter.ifindex_count = 1;
+        let sid = obs.arm_capture(cfg, 2, 1_000_000_000).expect("arm");
+
+        let mut bindings = vec![
+            BindingWorker::new_for_mirror_test(0, 0, INGRESS_IFINDEX, 0),
+            BindingWorker::new_for_mirror_test(1, 0, UNDERLAY_BIND_IFINDEX, 0),
+        ];
+        bindings[0].telemetry.observability = Some(Arc::clone(&obs));
+        bindings[1].telemetry.observability = Some(Arc::clone(&obs));
+        unsafe {
+            bindings[0]
+                .umem
+                .area()
+                .slice_mut_unchecked(0, inner_pkt.len())
+        }
+        .expect("umem")
+        .copy_from_slice(&inner_pkt);
+
+        let lookup = WorkerBindingLookup::from_bindings(&bindings);
+        let mirror_targets = MirrorTargetMap::default();
+        let req = PendingForwardRequest {
+            target_ifindex: UNDERLAY_BIND_IFINDEX,
+            target_binding_index: None,
+            ingress_queue_id: 0,
+            desc: XdpDesc {
+                addr: 0,
+                len: inner_pkt.len() as u32,
+                options: 0,
+            },
+            meta: meta.into(),
+            decision,
+            nat64_reverse: None,
+            apply_nat_on_fabric: false,
+            expected_ports: Some((41234, 8443)),
+            flow_key: None,
+            cos_queue_id: None,
+            cos_tx_selection_resolved: false,
+            dscp_rewrite: None,
+            frame: PendingForwardFrame::Live,
+            overlap_admissions: None,
+        };
+        let mut pending = vec![req];
+        let mut post_recycles = Vec::new();
+        let ingress_ident = bindings[0].identity();
+        let ingress_live = &*bindings[0].live as *const BindingLiveState;
+        let local_tunnel_deliveries: Arc<ArcSwap<BTreeMap<i32, LocalTunnelDelivery>>> =
+            Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
+        let recent_exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
+        let worker_commands_by_id = BTreeMap::new();
+        let mut dbg = DebugPollCounters::default();
+        let (left, rest) = bindings.split_at_mut(0);
+        let (ingress, right) = rest.split_first_mut().expect("ingress");
+
+        enqueue_pending_forwards(
+            left,
+            0,
+            ingress,
+            right,
+            &lookup,
+            &mirror_targets,
+            &mut pending,
+            &mut post_recycles,
+            1_000_000_100,
+            forwarding,
+            None,
+            &ingress_ident,
+            unsafe { &*ingress_live },
+            None,
+            &local_tunnel_deliveries,
+            &recent_exceptions,
+            &mut dbg,
+            &mut BatchCounters::default(),
+            0,
+            &worker_commands_by_id,
+        );
+        let outer_frames: Vec<Vec<u8>> = bindings[1]
+            .tx_pipeline
+            .pending_tx_local
+            .drain(..)
+            .map(|r| r.bytes.to_vec())
+            .collect();
+        let drained = obs
+            .drain_capture(Some(sid), 16, 1_000_000_200)
+            .expect("drain");
+        (drained.packets, outer_frames)
+    };
+
+    // 1. GRE native tunnel with SNAT on inner packet (10.0.1.5:41234 -> 10.99.0.1:50001).
+    let mut gre_snap = native_gre_snapshot(true);
+    gre_snap.interfaces.push(InterfaceSnapshot {
+        name: "ge-0/0/1.0".to_string(),
+        zone: "wan".to_string(),
+        linux_name: "ge-0-0-1".to_string(),
+        ifindex: INGRESS_IFINDEX,
+        mtu: 1500,
+        hardware_addr: "02:bf:72:00:11:01".to_string(),
+        ..Default::default()
+    });
+    let gre_fwd = build_forwarding_state(&gre_snap);
+    let gre_dec = SessionDecision {
+        resolution: ForwardingResolution {
+            disposition: ForwardingDisposition::ForwardCandidate,
+            local_ifindex: 0,
+            egress_ifindex: GRE_IFINDEX,
+            tx_ifindex: UNDERLAY_BIND_IFINDEX,
+            tunnel_endpoint_id: 1,
+            next_hop: None,
+            neighbor_mac: Some([0x00, 0x11, 0x22, 0x33, 0x44, 0x55]),
+            src_mac: Some([0x02, 0xbf, 0x72, 0x00, 0x50, 0x08]),
+            tx_vlan_id: 80,
+            source_ifindex: 0,
+            route_mtu: 0,
+            transport_route_mtu: 0,
+            outer_egress_ifindex: 12,
+        },
+        nat: NatDecision {
+            rewrite_src: Some(IpAddr::V4(Ipv4Addr::new(10, 99, 0, 1))),
+            rewrite_src_port: Some(50001),
+            ..NatDecision::default()
+        },
+        install_table_domain: 0,
+        install_table_check: 0,
+    };
+    let (gre_inner_caps, gre_outer) =
+        run_tunnel_dispatch(&gre_fwd, gre_dec, CAP_DIR_TUNNEL_OUT, GRE_IFINDEX);
+    assert_eq!(gre_outer.len(), 1, "expected 1 outer GRE Ethernet frame");
+    assert_eq!(
+        gre_inner_caps.len(),
+        1,
+        "outbound GRE tunnel-inner capture must emit exactly 1 RAW inner packet"
+    );
+    let cap_gre = &gre_inner_caps[0];
+    assert_eq!(cap_gre.direction, CAP_DIR_TUNNEL_OUT);
+    assert_eq!(cap_gre.link_type, LINKTYPE_RAW);
+    assert_eq!(cap_gre.ifindex, GRE_IFINDEX);
+    assert_eq!(cap_gre.data[0] >> 4, 4, "inner packet must be RAW IPv4");
+    assert_eq!(
+        &cap_gre.data[12..16],
+        &[10, 99, 0, 1],
+        "inner src IP must carry post-NAT tuple"
+    );
+    assert_eq!(&cap_gre.data[16..20], &[10, 123, 0, 10]);
+    assert_eq!(
+        u16::from_be_bytes([cap_gre.data[20], cap_gre.data[21]]),
+        50001
+    );
+    assert_eq!(
+        u16::from_be_bytes([cap_gre.data[22], cap_gre.data[23]]),
+        8443
+    );
+    // Outer Ethernet frame carries outer VLAN/IPv6+GRE, distinct from RAW inner.
+    assert_ne!(gre_outer[0], cap_gre.data);
+
+    // 2. WireGuard native tunnel outbound inner capture.
+    let mut wg_snap = wg_outer_mtu_snapshot();
+    wg_snap.interfaces.push(InterfaceSnapshot {
+        name: "ge-0/0/1.0".to_string(),
+        zone: "wan".to_string(),
+        linux_name: "ge-0-0-1".to_string(),
+        ifindex: INGRESS_IFINDEX,
+        mtu: 1500,
+        hardware_addr: "02:bf:72:00:11:01".to_string(),
+        ..Default::default()
+    });
+    wg_snap.neighbors = vec![NeighborSnapshot {
+        interface: "ge-0-0-2.80".to_string(),
+        ifindex: 12,
+        family: "inet".to_string(),
+        ip: "172.16.80.1".to_string(),
+        mac: "00:11:22:33:44:55".to_string(),
+        state: "reachable".to_string(),
+        router: true,
+        ..Default::default()
+    }];
+    let mut wg_fwd = build_forwarding_state(&wg_snap);
+    let kp_init = snow::Builder::new(crate::afxdp::wg::WG_NOISE_PATTERN.parse().unwrap())
+        .generate_keypair()
+        .unwrap();
+    let kp_resp = snow::Builder::new(crate::afxdp::wg::WG_NOISE_PATTERN.parse().unwrap())
+        .generate_keypair()
+        .unwrap();
+    let mut init_priv = [0u8; 32];
+    let mut init_pub = [0u8; 32];
+    let mut resp_priv = [0u8; 32];
+    let mut resp_pub = [0u8; 32];
+    init_priv.copy_from_slice(&kp_init.private);
+    init_pub.copy_from_slice(&kp_init.public);
+    resp_priv.copy_from_slice(&kp_resp.private);
+    resp_pub.copy_from_slice(&kp_resp.public);
+    let peer_ep: SocketAddr = "203.0.113.7:51820".parse().unwrap();
+    let init_engine = WgEngine::new(WgEngineConfig {
+        local_private_key: init_priv.into(),
+        listen_port: 51820,
+        peers: vec![WgPeerConfig {
+            pubkey: resp_pub,
+            endpoint: Some(peer_ep),
+            endpoint_host: None,
+            persistent_keepalive: 0,
+            allowed_ips: vec!["10.123.0.0/24".parse().unwrap()],
+            preshared_key: [0u8; 32].into(),
+        }],
+    });
+    let resp_engine = WgEngine::new(WgEngineConfig {
+        local_private_key: resp_priv.into(),
+        listen_port: 51820,
+        peers: vec![WgPeerConfig {
+            pubkey: init_pub,
+            endpoint: None,
+            endpoint_host: None,
+            persistent_keepalive: 0,
+            allowed_ips: vec!["0.0.0.0/0".parse().unwrap()],
+            preshared_key: [0u8; 32].into(),
+        }],
+    });
+    let mut init_hs = init_engine.build_initiator_handshake(&resp_pub).unwrap();
+    let mut resp_hs = resp_engine.build_responder_handshake().unwrap();
+    let mut hs_buf = [0u8; 1024];
+    let mut hs_sink = [0u8; 1024];
+    let n1 = init_hs.write_message(&[], &mut hs_buf).unwrap();
+    resp_hs.read_message(&hs_buf[..n1], &mut hs_sink).unwrap();
+    let n2 = resp_hs.write_message(&[], &mut hs_buf).unwrap();
+    init_hs.read_message(&hs_buf[..n2], &mut hs_sink).unwrap();
+    let init_xport = init_hs.into_stateless_transport_mode().unwrap();
+    let wg_now = crate::afxdp::wg::counters::monotonic_now_ns();
+    init_engine
+        .install_session(
+            &resp_pub,
+            Arc::new(WgSession::new_with_role(
+                init_xport,
+                0x1111_2222,
+                0x3333_4444,
+                resp_pub,
+                SessionRole::Initiator,
+                wg_now,
+            )),
+        )
+        .unwrap();
+    wg_fwd.wg_engines.insert(1, Arc::new(init_engine));
+
+    let wg_dec = SessionDecision {
+        resolution: ForwardingResolution {
+            disposition: ForwardingDisposition::ForwardCandidate,
+            local_ifindex: 0,
+            egress_ifindex: WG_IFINDEX,
+            tx_ifindex: UNDERLAY_BIND_IFINDEX,
+            tunnel_endpoint_id: 1,
+            next_hop: None,
+            neighbor_mac: Some([0x00, 0x11, 0x22, 0x33, 0x44, 0x55]),
+            src_mac: Some([0x02, 0xbf, 0x72, 0x00, 0x50, 0x08]),
+            tx_vlan_id: 80,
+            source_ifindex: 0,
+            route_mtu: 0,
+            transport_route_mtu: 0,
+            outer_egress_ifindex: 12,
+        },
+        nat: NatDecision::default(),
+        install_table_domain: 0,
+        install_table_check: 0,
+    };
+    let (wg_inner_caps, wg_outer) =
+        run_tunnel_dispatch(&wg_fwd, wg_dec, CAP_DIR_TUNNEL_INNER, WG_IFINDEX);
+    assert_eq!(
+        wg_outer.len(),
+        1,
+        "expected 1 outer WireGuard Ethernet frame"
+    );
+    assert_eq!(
+        wg_inner_caps.len(),
+        1,
+        "bidirectional tunnel-inner capture must include outbound WireGuard RAW inner packet"
+    );
+    let cap_wg = &wg_inner_caps[0];
+    assert_eq!(cap_wg.direction, CAP_DIR_TUNNEL_OUT);
+    assert_eq!(cap_wg.link_type, LINKTYPE_RAW);
+    assert_eq!(cap_wg.ifindex, WG_IFINDEX);
+    assert_eq!(&cap_wg.data[12..16], &[10, 0, 1, 5]);
+    assert_eq!(&cap_wg.data[16..20], &[10, 123, 0, 10]);
+    assert_eq!(
+        u16::from_be_bytes([cap_wg.data[20], cap_wg.data[21]]),
+        41234
+    );
+    assert_eq!(u16::from_be_bytes([cap_wg.data[22], cap_wg.data[23]]), 8443);
+}

@@ -914,6 +914,120 @@ struct CopyFallbackInputs<'a> {
     dynamic_neighbors: Option<&'a Arc<ShardedNeighborMap>>,
     ingress_ident: &'a BindingIdentity,
     recent_exceptions: &'a Arc<Mutex<ExceptionEventRing>>,
+    now_ns: u64,
+}
+
+#[inline]
+fn is_native_tunnel_request(request: &PendingForwardRequest, forwarding: &ForwardingState) -> bool {
+    request.decision.resolution.tunnel_endpoint_id != 0
+        || forwarding
+            .tailscale
+            .matches_egress_ifindex_in(forwarding, request.decision.resolution.egress_ifindex)
+}
+
+/// Capture the exact pre-encapsulation inner L3 packet (`CAP_DIR_TUNNEL_OUT`,
+/// `LINKTYPE_RAW`) when capture is armed on a native tunnel egress path (#19679).
+/// Disarmed workers execute only the inline `any_armed_mask()` load.
+#[inline]
+fn maybe_capture_outbound_tunnel_inner(
+    target_binding: &BindingWorker,
+    source_frame: &[u8],
+    request: &PendingForwardRequest,
+    expected_ports: Option<(u16, u16)>,
+    forwarding: &ForwardingState,
+    now_ns: u64,
+) {
+    if !is_native_tunnel_request(request, forwarding) {
+        return;
+    }
+    let Some(obs) = target_binding.telemetry.observability.as_ref() else {
+        return;
+    };
+    if (obs.any_armed_mask() & crate::afxdp::stage_profile::OBS_BIT_CAPTURE) == 0 {
+        return;
+    }
+    capture_outbound_tunnel_inner_cold(
+        target_binding,
+        source_frame,
+        request,
+        expected_ports,
+        forwarding,
+        now_ns,
+    );
+}
+
+#[inline(never)]
+fn capture_outbound_tunnel_inner_cold(
+    target_binding: &BindingWorker,
+    source_frame: &[u8],
+    request: &PendingForwardRequest,
+    expected_ports: Option<(u16, u16)>,
+    forwarding: &ForwardingState,
+    now_ns: u64,
+) {
+    let tunnel_ifindex = request.decision.resolution.egress_ifindex;
+    if !request.decision.nat.nat64 {
+        let mut decision_owned;
+        let decision_ref = if request.decision.resolution.tunnel_endpoint_id == 0
+            && (request.decision.resolution.neighbor_mac.is_none()
+                || request.decision.resolution.src_mac.is_none())
+        {
+            decision_owned = request.decision.clone();
+            if decision_owned.resolution.neighbor_mac.is_none() {
+                decision_owned.resolution.neighbor_mac = Some([0u8; 6]);
+            }
+            if decision_owned.resolution.src_mac.is_none() {
+                decision_owned.resolution.src_mac = Some([0u8; 6]);
+            }
+            decision_owned.resolution.tx_vlan_id = 0;
+            &decision_owned
+        } else {
+            &request.decision
+        };
+        let capacity = source_frame.len().saturating_add(4);
+        let captured =
+            crate::afxdp::cos::redirect_pool::with_ephemeral_build_buf(capacity, |out| {
+                let written = crate::afxdp::frame::build_forwarded_frame_into_from_frame(
+                    out,
+                    source_frame,
+                    request.meta,
+                    decision_ref,
+                    forwarding,
+                    request.apply_nat_on_fabric,
+                    expected_ports,
+                )?;
+                let inner = &mut out[..written];
+                if let Some(dscp) = request.dscp_rewrite {
+                    let _ = crate::afxdp::frame::apply_dscp_rewrite_to_frame(inner, dscp);
+                }
+                let l3_off = frame_l3_offset(inner).unwrap_or(request.meta.l3_offset as usize);
+                if l3_off < inner.len() {
+                    crate::afxdp::capture::capture_tunnel_inner_out(
+                        target_binding,
+                        tunnel_ifindex,
+                        &inner[l3_off..],
+                        now_ns,
+                    );
+                    Some(())
+                } else {
+                    None
+                }
+            });
+        if captured.is_some() {
+            return;
+        }
+    }
+    let l3_off = frame_l3_offset(source_frame)
+        .unwrap_or(request.meta.l3_offset as usize)
+        .min(source_frame.len());
+    if l3_off < source_frame.len() {
+        crate::afxdp::capture::capture_tunnel_inner_out(
+            target_binding,
+            tunnel_ifindex,
+            &source_frame[l3_off..],
+            now_ns,
+        );
+    }
 }
 
 /// Build the forwarded frame into a `Vec` and enqueue it, returning
@@ -1194,6 +1308,16 @@ fn enqueue_copy_fallback_frame(
             // #15947 (H26-04): fire WireGuard commits once, only after
             // every fragment of the datagram has enqueued.
             if !build_failed {
+                if enqueued_any {
+                    maybe_capture_outbound_tunnel_inner(
+                        target_binding,
+                        source_frame,
+                        request,
+                        expected_ports,
+                        forwarding,
+                        inputs.now_ns,
+                    );
+                }
                 for commit in pending_wg_commits {
                     if let Some(engine) = forwarding
                         .wg_engines
@@ -1912,6 +2036,16 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                             dbg.tx_max_frame = max_frame;
                         }
                     }
+                    if enqueued_any && !build_failed {
+                        maybe_capture_outbound_tunnel_inner(
+                            target_binding,
+                            source_frame,
+                            request,
+                            expected_ports,
+                            forwarding,
+                            now_ns,
+                        );
+                    }
                     copied_source_frame = true;
                     if target_binding.tx_pipeline.pending_tx_prepared.len() >= TX_BATCH_SIZE {
                         let _ = drain_pending_tx(
@@ -2026,6 +2160,16 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                                 dbg.tx_max_frame = seg_frame_len as u32;
                             }
                         }
+                    }
+                    if enqueued_any && !build_failed {
+                        maybe_capture_outbound_tunnel_inner(
+                            target_binding,
+                            source_frame,
+                            request,
+                            expected_ports,
+                            forwarding,
+                            now_ns,
+                        );
                     }
                     copied_source_frame = true;
                     if target_binding.tx_pipeline.pending_tx_local.len() >= TX_BATCH_SIZE {
@@ -2201,6 +2345,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                                     dynamic_neighbors,
                                     ingress_ident,
                                     recent_exceptions,
+                                    now_ns,
                                 };
                                 let (bf, fs, eq) = enqueue_copy_fallback_frame(
                                     &mut fallback_inputs,
@@ -2263,18 +2408,6 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                                 Some(DirectTxFallbackReason::DisallowedByRewriteMode);
                             false
                         } else if let Some(tx_offset) = direct_tx_offset {
-                            if request.decision.resolution.tunnel_endpoint_id != 0 {
-                                let l3_off =
-                                    (request.meta.l3_offset as usize).min(source_frame.len());
-                                if l3_off < source_frame.len() {
-                                    crate::afxdp::capture::capture_tunnel_inner_out(
-                                        target_binding,
-                                        request.decision.resolution.egress_ifindex,
-                                        &source_frame[l3_off..],
-                                        now_ns,
-                                    );
-                                }
-                            }
                             let rewrite_span =
                                 crate::afxdp::stage_profile::start_binding_stage_span(
                                     target_binding,
@@ -2479,6 +2612,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                                 dynamic_neighbors,
                                 ingress_ident,
                                 recent_exceptions,
+                                now_ns,
                             };
                             let (bf, fs, eq) = enqueue_copy_fallback_frame(
                                 &mut fallback_inputs,
@@ -2584,6 +2718,14 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                     }
                 }
                 if enqueued_all {
+                    maybe_capture_outbound_tunnel_inner(
+                        target_binding,
+                        source_frame,
+                        request,
+                        expected_ports,
+                        forwarding,
+                        now_ns,
+                    );
                     if let Some(commit) = outer_wg_commit.take() {
                         if let Some(engine) = forwarding
                             .wg_engines
