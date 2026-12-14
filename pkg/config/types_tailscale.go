@@ -23,6 +23,10 @@ type TailscaleConfig struct {
 	// LoginServer is the coordination server URL (empty = Tailscale SaaS, or a
 	// self-hosted Headscale / local lab control server URL).
 	LoginServer string
+	// ControlProtocol selects the coordination wire protocol: "" / "auto"
+	// (default, auto-detects ts2021 vs lab HTTP), "ts2021" (Tailscale/Headscale
+	// Noise IK + HTTP/2), or "http" (legacy lab JSON endpoints).
+	ControlProtocol string
 	// Ephemeral registers a throwaway node (in-memory state; deregistered on stop).
 	Ephemeral bool
 	// AdvertiseRoutes are CIDR prefixes this node advertises as a subnet router.

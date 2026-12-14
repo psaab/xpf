@@ -1,0 +1,882 @@
+package tailscale
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/netip"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	defaultDERPSendQueueCap      = 256
+	defaultDERPRecvQueueCap      = 256
+	defaultDERPKeepAliveInterval = 30 * time.Second
+	defaultDERPPingInterval      = 45 * time.Second
+	defaultDERPPingTimeout       = 15 * time.Second
+	defaultDERPReconnectBase     = 200 * time.Millisecond
+	defaultDERPReconnectMax      = 30 * time.Second
+	defaultDERPDialTimeout       = 10 * time.Second
+)
+
+// DERPClientConfig configures a real network DERP v2 relay client.
+type DERPClientConfig struct {
+	NodePriv               Key
+	NodePub                Key
+	Regions                []DERPRegion
+	PreferredRegion        uint16
+	TLSConfig              *tls.Config
+	AllowPlaintextLoopback bool
+	SendQueueCap           int
+	RecvQueueCap           int
+	BulkShed               *bool // defaults to true
+	KeepAliveInterval      time.Duration
+	PingInterval           time.Duration
+	PingTimeout            time.Duration
+	ReconnectBase          time.Duration
+	ReconnectMax           time.Duration
+	DialTimeout            time.Duration
+	OnPacket               func(srcPubHex string, payload []byte)
+}
+
+// DERPClientStats captures operational counters for a NetworkDERPClient.
+type DERPClientStats struct {
+	HomeRegion       uint16
+	Ready            bool
+	TxPackets        uint64
+	RxPackets        uint64
+	SendShed         uint64
+	SendDrops        uint64
+	DiscoEvictions   uint64
+	KeepAlives       uint64
+	PingsSent        uint64
+	PongsReceived    uint64
+	Reconnects       uint64
+	PeerGoneEvents   uint64
+	PeerPresentCount uint64
+	LastHealth       string
+}
+
+type derpOutFrame struct {
+	dst     Key
+	payload []byte
+	isDisco bool
+}
+
+type derpCtrlFrame struct {
+	frameType byte
+	payload   []byte
+}
+
+// derpSendQueue is a bounded outbound DERP send queue enforcing DISCO priority
+// admission and bulk DERP shedding under congestion.
+type derpSendQueue struct {
+	mu       sync.Mutex
+	capacity int
+	bulkShed bool
+	items    []derpOutFrame
+	notifyCh chan struct{}
+
+	shedPackets    atomic.Uint64
+	droppedPackets atomic.Uint64
+	discoEvictions atomic.Uint64
+}
+
+func newDERPSendQueue(capacity int, bulkShed bool) *derpSendQueue {
+	if capacity < 4 {
+		capacity = defaultDERPSendQueueCap
+	}
+	return &derpSendQueue{
+		capacity: capacity,
+		bulkShed: bulkShed,
+		items:    make([]derpOutFrame, 0, capacity),
+		notifyCh: make(chan struct{}, 1),
+	}
+}
+
+func (q *derpSendQueue) enqueue(dst Key, payload []byte) error {
+	if len(payload) == 0 || len(payload) > DERPMaxPacketSize {
+		return fmt.Errorf("tailscale derp: invalid packet size %d", len(payload))
+	}
+	isDisco := IsDisco(payload)
+	buf := append([]byte(nil), payload...)
+
+	q.mu.Lock()
+	// Bulk-shed non-DISCO traffic at >= 75% queue occupancy to protect DISCO liveness.
+	if !isDisco && q.bulkShed && len(q.items)*4 >= q.capacity*3 {
+		q.mu.Unlock()
+		q.shedPackets.Add(1)
+		return ErrDERPBulkShed
+	}
+	if len(q.items) >= q.capacity {
+		if isDisco {
+			victim := -1
+			for i := range q.items {
+				if !q.items[i].isDisco {
+					victim = i
+					break
+				}
+			}
+			if victim < 0 {
+				q.mu.Unlock()
+				q.droppedPackets.Add(1)
+				return errors.New("tailscale derp: send queue full")
+			}
+			copy(q.items[victim:], q.items[victim+1:])
+			q.items[len(q.items)-1] = derpOutFrame{}
+			q.items = q.items[:len(q.items)-1]
+			q.discoEvictions.Add(1)
+		} else {
+			q.mu.Unlock()
+			q.droppedPackets.Add(1)
+			return ErrDERPBulkShed
+		}
+	}
+	q.items = append(q.items, derpOutFrame{dst: dst, payload: buf, isDisco: isDisco})
+	q.mu.Unlock()
+
+	select {
+	case q.notifyCh <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (q *derpSendQueue) pop() (derpOutFrame, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.items) == 0 {
+		return derpOutFrame{}, false
+	}
+	item := q.items[0]
+	copy(q.items, q.items[1:])
+	q.items[len(q.items)-1] = derpOutFrame{}
+	q.items = q.items[:len(q.items)-1]
+	return item, true
+}
+
+func (q *derpSendQueue) depth() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.items)
+}
+
+// SelectHomeDERPRegion selects the best usable home DERP region from regions,
+// skipping Avoid regions and regions without a reachable DERP endpoint.
+func SelectHomeDERPRegion(regions []DERPRegion, preferred uint16) (DERPRegion, bool) {
+	candidates := usableDERPRegions(regions)
+	if len(candidates) == 0 {
+		return DERPRegion{}, false
+	}
+	if preferred > 0 {
+		for _, r := range candidates {
+			if r.RegionID == preferred {
+				return r, true
+			}
+		}
+	}
+	return candidates[0], true
+}
+
+func usableDERPRegions(regions []DERPRegion) []DERPRegion {
+	out := make([]DERPRegion, 0, len(regions))
+	for _, r := range regions {
+		if r.Avoid || r.RegionID == 0 || r.DERPPort == 0 {
+			continue
+		}
+		if strings.TrimSpace(r.HostName) == "" && strings.TrimSpace(r.IPv4) == "" && strings.TrimSpace(r.IPv6) == "" {
+			continue
+		}
+		out = append(out, r)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].RegionID < out[j].RegionID })
+	return out
+}
+
+type derpClientTiming struct {
+	keepAliveInterval time.Duration
+	pingInterval      time.Duration
+	pingTimeout       time.Duration
+	reconnectBase     time.Duration
+	reconnectMax      time.Duration
+	dialTimeout       time.Duration
+}
+
+type derpPingState struct {
+	token   [8]byte
+	pending bool
+	sentAt  time.Time
+}
+
+type derpClientCounters struct {
+	ready            atomic.Bool
+	closed           atomic.Bool
+	homeRegionID     atomic.Uint32
+	txPackets        atomic.Uint64
+	rxPackets        atomic.Uint64
+	keepAlives       atomic.Uint64
+	pingsSent        atomic.Uint64
+	pongsReceived    atomic.Uint64
+	reconnects       atomic.Uint64
+	peerGoneEvents   atomic.Uint64
+	peerPresentCount atomic.Uint64
+}
+
+// NetworkDERPClient is a real Tailscale DERP v2 client over TLS/HTTP Upgrade: DERP
+// implementing DERPTransport with home-region selection, NaCl-box authentication,
+// keepalive/ping liveness, bounded bulk-shedding send queue, and backoff reconnect.
+type NetworkDERPClient struct {
+	nodePriv               Key
+	nodePub                Key
+	tlsCfg                 *tls.Config
+	allowPlaintextLoopback bool
+	timing                 derpClientTiming
+	onPacket               func(srcPubHex string, payload []byte)
+
+	sendQ  *derpSendQueue
+	recvQ  *TransportQueue
+	ctrlCh chan derpCtrlFrame
+
+	ctx       context.Context
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	closeOnce sync.Once
+
+	mu              sync.Mutex
+	regions         []DERPRegion
+	activeRegion    DERPRegion
+	preferredRegion uint16
+	activeConn      net.Conn
+	regionChangedCh chan struct{}
+	ping            derpPingState
+	lastHealth      string
+
+	counters derpClientCounters
+}
+
+var _ DERPTransport = (*NetworkDERPClient)(nil)
+
+// NewNetworkDERPClient constructs and starts a NetworkDERPClient supervisor loop.
+func NewNetworkDERPClient(cfg DERPClientConfig) (*NetworkDERPClient, error) {
+	if cfg.NodePriv.IsZero() || cfg.NodePub.IsZero() {
+		return nil, errors.New("tailscale derp client: missing node keypair")
+	}
+	bulkShed := true
+	if cfg.BulkShed != nil {
+		bulkShed = *cfg.BulkShed
+	}
+	sendCap := cfg.SendQueueCap
+	if sendCap <= 0 {
+		sendCap = defaultDERPSendQueueCap
+	}
+	recvCap := cfg.RecvQueueCap
+	if recvCap <= 0 {
+		recvCap = defaultDERPRecvQueueCap
+	}
+	ka := cfg.KeepAliveInterval
+	if ka <= 0 {
+		ka = defaultDERPKeepAliveInterval
+	}
+	pi := cfg.PingInterval
+	if pi <= 0 {
+		pi = defaultDERPPingInterval
+	}
+	pt := cfg.PingTimeout
+	if pt <= 0 {
+		pt = defaultDERPPingTimeout
+	}
+	rb := cfg.ReconnectBase
+	if rb <= 0 {
+		rb = defaultDERPReconnectBase
+	}
+	rm := cfg.ReconnectMax
+	if rm < rb {
+		rm = defaultDERPReconnectMax
+		if rm < rb {
+			rm = rb
+		}
+	}
+	dt := cfg.DialTimeout
+	if dt <= 0 {
+		dt = defaultDERPDialTimeout
+	}
+
+	var tlsCopy *tls.Config
+	if cfg.TLSConfig != nil {
+		tlsCopy = cfg.TLSConfig.Clone()
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &NetworkDERPClient{
+		nodePriv:               cfg.NodePriv,
+		nodePub:                cfg.NodePub,
+		tlsCfg:                 tlsCopy,
+		allowPlaintextLoopback: cfg.AllowPlaintextLoopback,
+		timing: derpClientTiming{
+			keepAliveInterval: ka,
+			pingInterval:      pi,
+			pingTimeout:       pt,
+			reconnectBase:     rb,
+			reconnectMax:      rm,
+			dialTimeout:       dt,
+		},
+		onPacket:        cfg.OnPacket,
+		sendQ:           newDERPSendQueue(sendCap, bulkShed),
+		recvQ:           NewTransportQueue(recvCap, bulkShed),
+		ctrlCh:          make(chan derpCtrlFrame, 16),
+		ctx:             ctx,
+		cancel:          cancel,
+		regions:         append([]DERPRegion(nil), cfg.Regions...),
+		preferredRegion: cfg.PreferredRegion,
+		regionChangedCh: make(chan struct{}, 1),
+	}
+
+	c.wg.Add(1)
+	go c.runSupervisor()
+	return c, nil
+}
+
+// Ready reports whether the DERP session has completed its handshake and is live.
+func (c *NetworkDERPClient) Ready() bool {
+	if c == nil || c.counters.closed.Load() {
+		return false
+	}
+	return c.counters.ready.Load()
+}
+
+// HomeRegion returns the currently connected home DERP region ID (0 if disconnected).
+func (c *NetworkDERPClient) HomeRegion() uint16 {
+	if c == nil {
+		return 0
+	}
+	return uint16(c.counters.homeRegionID.Load())
+}
+
+// Stats returns operational counters for this DERP client.
+func (c *NetworkDERPClient) Stats() DERPClientStats {
+	if c == nil {
+		return DERPClientStats{}
+	}
+	c.mu.Lock()
+	health := c.lastHealth
+	c.mu.Unlock()
+	return DERPClientStats{
+		HomeRegion:       c.HomeRegion(),
+		Ready:            c.Ready(),
+		TxPackets:        c.counters.txPackets.Load(),
+		RxPackets:        c.counters.rxPackets.Load(),
+		SendShed:         c.sendQ.shedPackets.Load(),
+		SendDrops:        c.sendQ.droppedPackets.Load(),
+		DiscoEvictions:   c.sendQ.discoEvictions.Load(),
+		KeepAlives:       c.counters.keepAlives.Load(),
+		PingsSent:        c.counters.pingsSent.Load(),
+		PongsReceived:    c.counters.pongsReceived.Load(),
+		Reconnects:       c.counters.reconnects.Load(),
+		PeerGoneEvents:   c.counters.peerGoneEvents.Load(),
+		PeerPresentCount: c.counters.peerPresentCount.Load(),
+		LastHealth:       health,
+	}
+}
+
+// UpdateRegions updates the DERPMap regions and triggers failover if the current
+// home region was removed or marked Avoid.
+func (c *NetworkDERPClient) UpdateRegions(regions []DERPRegion) {
+	if c == nil || c.counters.closed.Load() {
+		return
+	}
+	curHome := c.HomeRegion()
+	c.mu.Lock()
+	c.regions = append([]DERPRegion(nil), regions...)
+	nextHome, hasNext := SelectHomeDERPRegion(c.regions, curHome)
+	needSwitch := curHome == 0 || !hasNext || nextHome != c.activeRegion
+	var connToClose net.Conn
+	if needSwitch && curHome != 0 {
+		connToClose = c.activeConn
+	}
+	c.mu.Unlock()
+
+	if connToClose != nil {
+		_ = connToClose.Close()
+	}
+	if needSwitch {
+		select {
+		case c.regionChangedCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// Send enqueues a packet to dstPubHex on the active DERP session, enforcing
+// bounded queuing with bulk DERP shedding and DISCO priority admission.
+func (c *NetworkDERPClient) Send(ctx context.Context, _, dstPubHex string, payload []byte) error {
+	if c == nil || c.counters.closed.Load() {
+		return errors.New("tailscale derp: client closed")
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if !c.Ready() {
+		return errors.New("tailscale derp: relay session not connected")
+	}
+	dst, err := ParseKeyHex(dstPubHex)
+	if err != nil || dst.IsZero() {
+		return fmt.Errorf("tailscale derp: invalid destination key %q", dstPubHex)
+	}
+	return c.sendQ.enqueue(dst, payload)
+}
+
+// Recv drains up to max received DERP datagrams from the bounded receive queue.
+func (c *NetworkDERPClient) Recv(ctx context.Context, _ string, max int) ([]QueuedDatagram, error) {
+	if c == nil || c.counters.closed.Load() {
+		return nil, errors.New("tailscale derp: client closed")
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if max <= 0 {
+		max = 64
+	}
+	return c.recvQ.Drain(max), nil
+}
+
+// Close shuts down the DERP client cleanly and waits for all goroutines to exit.
+func (c *NetworkDERPClient) Close() error {
+	if c == nil {
+		return nil
+	}
+	c.closeOnce.Do(func() {
+		c.counters.closed.Store(true)
+		c.counters.ready.Store(false)
+		c.counters.homeRegionID.Store(0)
+		c.cancel()
+		c.mu.Lock()
+		conn := c.activeConn
+		c.activeConn = nil
+		c.mu.Unlock()
+		if conn != nil {
+			_ = conn.Close()
+		}
+		c.wg.Wait()
+	})
+	return nil
+}
+
+func (c *NetworkDERPClient) runSupervisor() {
+	defer c.wg.Done()
+
+	backoff := c.timing.reconnectBase
+	attemptIdx := 0
+	everConnected := false
+
+	for {
+		if c.ctx.Err() != nil {
+			return
+		}
+		c.mu.Lock()
+		candidates := usableDERPRegions(c.regions)
+		preferred := c.preferredRegion
+		c.mu.Unlock()
+
+		if len(candidates) == 0 {
+			c.counters.ready.Store(false)
+			c.counters.homeRegionID.Store(0)
+			select {
+			case <-c.ctx.Done():
+				return
+			case <-c.regionChangedCh:
+				continue
+			}
+		}
+
+		// Order candidates with preferred/home first, then rotate on repeated failures.
+		ordered := orderDERPCandidates(candidates, preferred)
+		region := ordered[attemptIdx%len(ordered)]
+
+		dialCtx, dialCancel := context.WithTimeout(c.ctx, c.timing.dialTimeout)
+		conn, br, err := c.dialAndHandshake(dialCtx, region)
+		dialCancel()
+		if err != nil {
+			attemptIdx++
+			if !c.waitBackoff(backoff) {
+				return
+			}
+			backoff *= 2
+			if backoff > c.timing.reconnectMax {
+				backoff = c.timing.reconnectMax
+			}
+			continue
+		}
+
+		if everConnected {
+			c.counters.reconnects.Add(1)
+		}
+		everConnected = true
+		backoff = c.timing.reconnectBase
+		attemptIdx = 0
+
+		c.mu.Lock()
+		if c.counters.closed.Load() {
+			c.mu.Unlock()
+			_ = conn.Close()
+			return
+		}
+		c.activeConn = conn
+		c.activeRegion = region
+		c.ping.pending = false
+		c.mu.Unlock()
+
+		c.counters.homeRegionID.Store(uint32(region.RegionID))
+		c.counters.ready.Store(true)
+
+		restartDelay := c.serveSession(conn, br)
+
+		c.counters.ready.Store(false)
+		c.counters.homeRegionID.Store(0)
+		c.mu.Lock()
+		if c.activeConn == conn {
+			c.activeConn = nil
+			c.activeRegion = DERPRegion{}
+		}
+		c.ping.pending = false
+		c.mu.Unlock()
+		_ = conn.Close()
+
+		if c.ctx.Err() != nil {
+			return
+		}
+
+		waitDur := backoff
+		if restartDelay > 0 {
+			if restartDelay > c.timing.reconnectMax {
+				restartDelay = c.timing.reconnectMax
+			}
+			waitDur = restartDelay
+		}
+		if !c.waitBackoff(waitDur) {
+			return
+		}
+		backoff *= 2
+		if backoff > c.timing.reconnectMax {
+			backoff = c.timing.reconnectMax
+		}
+	}
+}
+
+func (c *NetworkDERPClient) waitBackoff(d time.Duration) bool {
+	if d <= 0 {
+		return c.ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-c.ctx.Done():
+		return false
+	case <-c.regionChangedCh:
+		return true
+	case <-timer.C:
+		return true
+	}
+}
+
+func orderDERPCandidates(candidates []DERPRegion, preferred uint16) []DERPRegion {
+	if preferred == 0 || len(candidates) <= 1 {
+		return candidates
+	}
+	out := make([]DERPRegion, 0, len(candidates))
+	for _, r := range candidates {
+		if r.RegionID == preferred {
+			out = append(out, r)
+		}
+	}
+	for _, r := range candidates {
+		if r.RegionID != preferred {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func (c *NetworkDERPClient) dialAndHandshake(ctx context.Context, region DERPRegion) (net.Conn, *bufio.Reader, error) {
+	dialHost := strings.TrimSpace(region.IPv4)
+	if dialHost == "" {
+		dialHost = strings.TrimSpace(region.HostName)
+	}
+	if dialHost == "" {
+		dialHost = strings.TrimSpace(region.IPv6)
+	}
+	sniHost := strings.TrimSpace(region.HostName)
+	if sniHost == "" {
+		sniHost = dialHost
+	}
+	port := region.DERPPort
+	if port == 0 {
+		port = 443
+	}
+	dialAddr := net.JoinHostPort(dialHost, strconv.Itoa(int(port)))
+
+	dialer := &net.Dialer{Timeout: c.timing.dialTimeout, KeepAlive: 30 * time.Second}
+	var (
+		conn net.Conn
+		err  error
+	)
+	if c.allowPlaintextLoopback && isLoopbackHost(dialHost) && c.tlsCfg == nil {
+		conn, err = dialer.DialContext(ctx, "tcp", dialAddr)
+	} else {
+		tlsCfg := cloneTS2021TLSConfig(c.tlsCfg, sniHost)
+		tlsDialer := &tls.Dialer{NetDialer: dialer, Config: tlsCfg}
+		conn, err = tlsDialer.DialContext(ctx, "tcp", dialAddr)
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("tailscale derp dial %s: %w", dialAddr, err)
+	}
+
+	if dl, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	} else {
+		_ = conn.SetDeadline(time.Now().Add(c.timing.dialTimeout))
+	}
+
+	// Send HTTP/1.1 Upgrade: DERP request.
+	hostHeader := sniHost
+	if port != 443 {
+		hostHeader = net.JoinHostPort(sniHost, strconv.Itoa(int(port)))
+	}
+	var reqBuf bytes.Buffer
+	reqBuf.WriteString("GET /derp HTTP/1.1\r\n")
+	fmt.Fprintf(&reqBuf, "Host: %s\r\n", hostHeader)
+	reqBuf.WriteString("Connection: Upgrade\r\n")
+	reqBuf.WriteString("Upgrade: DERP\r\n")
+	reqBuf.WriteString("User-Agent: xpf-tailscale-derp/1\r\n\r\n")
+	if _, err := conn.Write(reqBuf.Bytes()); err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
+
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("tailscale derp upgrade response: %w", err)
+	}
+	if resp.StatusCode != http.StatusSwitchingProtocols || !strings.EqualFold(strings.TrimSpace(resp.Header.Get("Upgrade")), "DERP") {
+		drainAndCloseBody(resp.Body)
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("tailscale derp upgrade rejected: HTTP %d (Upgrade=%q)", resp.StatusCode, resp.Header.Get("Upgrade"))
+	}
+
+	// 1. Read FrameServerKey (0x01).
+	ft, payload, err := ReadDERPFrame(br)
+	if err != nil {
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("tailscale derp read FrameServerKey: %w", err)
+	}
+	if ft != DERPFrameServerKey {
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("tailscale derp: expected FrameServerKey (0x01), got 0x%02x", ft)
+	}
+	serverPub, err := ParseDERPServerKey(payload)
+	if err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
+
+	// 2. Send FrameClientInfo (0x02) encrypted with NaCl box.
+	if err := WriteDERPClientInfo(conn, c.nodePriv, c.nodePub, serverPub, DERPClientInfo{
+		Version:     DERPProtocolVersion,
+		CanAckPings: true,
+		AppName:     "xpf",
+	}); err != nil {
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("tailscale derp write FrameClientInfo: %w", err)
+	}
+
+	// 3. Read FrameServerInfo (0x03) and authenticate server via NaCl box.
+	ft, payload, err = ReadDERPFrame(br)
+	if err != nil {
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("tailscale derp read FrameServerInfo: %w", err)
+	}
+	if ft != DERPFrameServerInfo {
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("tailscale derp: expected FrameServerInfo (0x03), got 0x%02x", ft)
+	}
+	if _, err := OpenDERPServerInfo(payload, c.nodePriv, serverPub); err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
+
+	// 4. Mark this home region as preferred via FrameNotePreferred (0x07).
+	if err := WriteDERPNotePreferred(conn, true); err != nil {
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("tailscale derp write FrameNotePreferred: %w", err)
+	}
+
+	// Clear handshake deadline so idle DERP sessions live cleanly across keepalives.
+	_ = conn.SetDeadline(time.Time{})
+	return conn, br, nil
+}
+
+func (c *NetworkDERPClient) serveSession(conn net.Conn, br *bufio.Reader) time.Duration {
+	sessCtx, sessCancel := context.WithCancel(c.ctx)
+	var writerWG sync.WaitGroup
+	writerWG.Add(1)
+	go func() {
+		defer writerWG.Done()
+		c.runWriter(sessCtx, conn)
+	}()
+
+	var restartDelay time.Duration
+	for {
+		ft, payload, err := ReadDERPFrame(br)
+		if err != nil {
+			break
+		}
+		switch ft {
+		case DERPFrameRecvPacket:
+			srcPub, pkt, err := ParseDERPRecvPacket(payload)
+			if err != nil {
+				continue
+			}
+			c.counters.rxPackets.Add(1)
+			srcHex := srcPub.Hex()
+			c.recvQ.EnqueueWithSender(netip.AddrPort{}, srcHex, pkt, true)
+			if c.onPacket != nil {
+				c.onPacket(srcHex, append([]byte(nil), pkt...))
+			}
+		case DERPFrameKeepAlive:
+			c.counters.keepAlives.Add(1)
+		case DERPFramePing:
+			if len(payload) == 8 {
+				echo := append([]byte(nil), payload...)
+				select {
+				case c.ctrlCh <- derpCtrlFrame{frameType: DERPFramePong, payload: echo}:
+				default:
+				}
+			}
+		case DERPFramePong:
+			if len(payload) == 8 {
+				c.mu.Lock()
+				if c.ping.pending && bytes.Equal(c.ping.token[:], payload) {
+					c.ping.pending = false
+				}
+				c.mu.Unlock()
+				c.counters.pongsReceived.Add(1)
+			}
+		case DERPFramePeerGone:
+			c.counters.peerGoneEvents.Add(1)
+		case DERPFramePeerPresent:
+			c.counters.peerPresentCount.Add(1)
+		case DERPFrameHealth:
+			c.mu.Lock()
+			c.lastHealth = SanitizeError(string(payload))
+			c.mu.Unlock()
+		case DERPFrameRestarting:
+			if recIn, _, ok := ParseDERPRestarting(payload); ok {
+				restartDelay = recIn
+			}
+			sessCancel()
+			_ = conn.Close()
+			writerWG.Wait()
+			return restartDelay
+		}
+	}
+
+	sessCancel()
+	_ = conn.Close()
+	writerWG.Wait()
+	return restartDelay
+}
+
+func (c *NetworkDERPClient) runWriter(sessCtx context.Context, conn net.Conn) {
+	kaTicker := time.NewTicker(c.timing.keepAliveInterval)
+	pingTicker := time.NewTicker(c.timing.pingInterval)
+	defer kaTicker.Stop()
+	defer pingTicker.Stop()
+
+	writeCtrl := func(cf derpCtrlFrame) error {
+		return WriteDERPFrame(conn, cf.frameType, cf.payload)
+	}
+
+	drainSendQ := func() error {
+		for {
+			// Always service high-priority control frames (Pong/KeepAlive) first.
+			select {
+			case cf := <-c.ctrlCh:
+				if err := writeCtrl(cf); err != nil {
+					return err
+				}
+				continue
+			default:
+			}
+			item, ok := c.sendQ.pop()
+			if !ok {
+				return nil
+			}
+			if err := WriteDERPSendPacket(conn, item.dst, item.payload); err != nil {
+				return err
+			}
+			c.counters.txPackets.Add(1)
+		}
+	}
+
+	// Drain anything already queued before entering select loop.
+	if err := drainSendQ(); err != nil {
+		_ = conn.Close()
+		return
+	}
+
+	for {
+		select {
+		case <-sessCtx.Done():
+			return
+		case cf := <-c.ctrlCh:
+			if err := writeCtrl(cf); err != nil {
+				_ = conn.Close()
+				return
+			}
+		case <-c.sendQ.notifyCh:
+			if err := drainSendQ(); err != nil {
+				_ = conn.Close()
+				return
+			}
+		case <-kaTicker.C:
+			if err := WriteDERPKeepAlive(conn); err != nil {
+				_ = conn.Close()
+				return
+			}
+		case <-pingTicker.C:
+			c.mu.Lock()
+			timedOut := c.ping.pending && time.Since(c.ping.sentAt) >= c.timing.pingTimeout
+			c.mu.Unlock()
+			if timedOut {
+				_ = conn.Close()
+				return
+			}
+			var token [8]byte
+			if _, err := rand.Read(token[:]); err != nil {
+				continue
+			}
+			c.mu.Lock()
+			c.ping.token = token
+			c.ping.pending = true
+			c.ping.sentAt = time.Now()
+			c.mu.Unlock()
+			if err := WriteDERPPing(conn, token); err != nil {
+				_ = conn.Close()
+				return
+			}
+			c.counters.pingsSent.Add(1)
+		}
+	}
+}

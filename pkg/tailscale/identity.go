@@ -16,60 +16,130 @@ import (
 )
 
 type persistedIdentity struct {
-	NodePrivHex  string `json:"node_priv_hex"`
-	DiscoPrivHex string `json:"disco_priv_hex"`
+	MachinePrivHex string `json:"machine_priv_hex,omitempty"`
+	NodePrivHex    string `json:"node_priv_hex"`
+	DiscoPrivHex   string `json:"disco_priv_hex"`
+}
+
+type nodeIdentity struct {
+	machinePriv Key
+	machinePub  Key
+	nodePriv    Key
+	nodePub     Key
+	discoPriv   Key
+	discoPub    Key
+}
+
+func (id nodeIdentity) isComplete() bool {
+	return !id.machinePriv.IsZero() && !id.nodePriv.IsZero() && !id.discoPriv.IsZero()
+}
+
+func (id *nodeIdentity) zero() {
+	if id == nil {
+		return
+	}
+	id.machinePriv.Zero()
+	id.machinePub.Zero()
+	id.nodePriv.Zero()
+	id.nodePub.Zero()
+	id.discoPriv.Zero()
+	id.discoPub.Zero()
 }
 
 // loadIdentityIfExists reads and validates stateDir/node-identity.json if it exists.
 // Returns (found=false, err=nil) when the file does not exist; fails closed on
-// symlinks, permissive modes, or corrupt contents.
-func loadIdentityIfExists(stateDir string) (nodePriv, nodePub, discoPriv, discoPub Key, found bool, err error) {
+// symlinks, permissive modes, or corrupt contents. Upgrades legacy 2-key identity
+// files (missing machine_priv_hex) by minting and persisting a MachineKey.
+func loadIdentityIfExists(stateDir string) (id nodeIdentity, found bool, err error) {
 	if err := validateStateDir(stateDir); err != nil {
-		return Key{}, Key{}, Key{}, Key{}, false, err
+		return nodeIdentity{}, false, err
 	}
 	statePath := filepath.Join(stateDir, "node-identity.json")
 	fi, statErr := os.Lstat(statePath)
 	if statErr != nil {
 		if errors.Is(statErr, os.ErrNotExist) {
-			return Key{}, Key{}, Key{}, Key{}, false, nil
+			return nodeIdentity{}, false, nil
 		}
-		return Key{}, Key{}, Key{}, Key{}, false, fmt.Errorf("tailscale state-dir stat %q: %w", statePath, statErr)
+		return nodeIdentity{}, false, fmt.Errorf("tailscale state-dir stat %q: %w", statePath, statErr)
 	}
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-		return Key{}, Key{}, Key{}, Key{}, false, fmt.Errorf("tailscale state-dir: %q must be a regular non-symlink file", statePath)
+		return nodeIdentity{}, false, fmt.Errorf("tailscale state-dir: %q must be a regular non-symlink file", statePath)
 	}
 	if fi.Mode().Perm()&0o077 != 0 {
-		return Key{}, Key{}, Key{}, Key{}, false, fmt.Errorf("tailscale state-dir: %q permissions %04o are too permissive (require <= 0600)", statePath, fi.Mode().Perm())
+		return nodeIdentity{}, false, fmt.Errorf("tailscale state-dir: %q permissions %04o are too permissive (require <= 0600)", statePath, fi.Mode().Perm())
 	}
 	raw, readErr := readRegularFileBounded(statePath, maxIdentityFileBytes)
 	if readErr != nil {
-		return Key{}, Key{}, Key{}, Key{}, false, fmt.Errorf("tailscale state-dir read %q: %w", statePath, readErr)
+		return nodeIdentity{}, false, fmt.Errorf("tailscale state-dir read %q: %w", statePath, readErr)
 	}
 	defer clear(raw)
-	var id persistedIdentity
-	if err := json.Unmarshal(raw, &id); err != nil {
-		return Key{}, Key{}, Key{}, Key{}, false, fmt.Errorf("tailscale state-dir corrupt identity %q (refusing to overwrite): %w", statePath, err)
+	var wire persistedIdentity
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return nodeIdentity{}, false, fmt.Errorf("tailscale state-dir corrupt identity %q (refusing to overwrite): %w", statePath, err)
 	}
-	np, err1 := ParseKeyHex(id.NodePrivHex)
-	dp, err2 := ParseKeyHex(id.DiscoPrivHex)
+	np, err1 := ParseKeyHex(wire.NodePrivHex)
+	dp, err2 := ParseKeyHex(wire.DiscoPrivHex)
 	if err1 != nil || err2 != nil || np.IsZero() || dp.IsZero() {
-		return Key{}, Key{}, Key{}, Key{}, false, fmt.Errorf("tailscale state-dir invalid keys in %q (refusing to overwrite)", statePath)
+		return nodeIdentity{}, false, fmt.Errorf("tailscale state-dir invalid keys in %q (refusing to overwrite)", statePath)
 	}
 	np = ClampPrivateKey(np)
 	dp = ClampPrivateKey(dp)
-	pub, err3 := PublicFromPrivate(np)
+	npub, err3 := PublicFromPrivate(np)
 	dpub, err4 := PublicFromPrivate(dp)
 	if err3 != nil || err4 != nil {
 		np.Zero()
 		dp.Zero()
-		return Key{}, Key{}, Key{}, Key{}, false, fmt.Errorf("tailscale state-dir key derivation failed for %q", statePath)
+		return nodeIdentity{}, false, fmt.Errorf("tailscale state-dir key derivation failed for %q", statePath)
 	}
-	return np, pub, dp, dpub, true, nil
+
+	var mp, mpub Key
+	upgraded := false
+	if strings.TrimSpace(wire.MachinePrivHex) == "" {
+		mp, mpub, err = GenerateKeypair()
+		if err != nil {
+			np.Zero()
+			dp.Zero()
+			return nodeIdentity{}, false, err
+		}
+		upgraded = true
+	} else {
+		mp, err = ParseKeyHex(wire.MachinePrivHex)
+		if err != nil || mp.IsZero() {
+			np.Zero()
+			dp.Zero()
+			return nodeIdentity{}, false, fmt.Errorf("tailscale state-dir invalid machine key in %q (refusing to overwrite)", statePath)
+		}
+		mp = ClampPrivateKey(mp)
+		mpub, err = PublicFromPrivate(mp)
+		if err != nil {
+			mp.Zero()
+			np.Zero()
+			dp.Zero()
+			return nodeIdentity{}, false, fmt.Errorf("tailscale state-dir machine key derivation failed for %q", statePath)
+		}
+	}
+
+	out := nodeIdentity{
+		machinePriv: mp,
+		machinePub:  mpub,
+		nodePriv:    np,
+		nodePub:     npub,
+		discoPriv:   dp,
+		discoPub:    dpub,
+	}
+	if upgraded {
+		if err := persistIdentity(stateDir, out); err != nil {
+			out.zero()
+			return nodeIdentity{}, false, err
+		}
+	}
+	return out, true, nil
 }
 
-// persistIdentity atomically persists (nodePriv, discoPriv) into stateDir/node-identity.json
-// with 0700 directory and 0600 temp-file permissions + fsync + rename.
-func persistIdentity(stateDir string, nodePriv, discoPriv Key) error {
+// persistIdentity atomically persists (machinePriv, nodePriv, discoPriv) into
+// stateDir/node-identity.json with 0700 directory and 0600 temp-file permissions
+// + fsync + rename.
+func persistIdentity(stateDir string, id nodeIdentity) error {
 	if err := validateStateDir(stateDir); err != nil {
 		return err
 	}
@@ -80,8 +150,9 @@ func persistIdentity(stateDir string, nodePriv, discoPriv Key) error {
 		return err
 	}
 	raw, err := json.Marshal(persistedIdentity{
-		NodePrivHex:  nodePriv.Hex(),
-		DiscoPrivHex: discoPriv.Hex(),
+		MachinePrivHex: id.machinePriv.Hex(),
+		NodePrivHex:    id.nodePriv.Hex(),
+		DiscoPrivHex:   id.discoPriv.Hex(),
 	})
 	if err != nil {
 		return fmt.Errorf("tailscale marshal identity: %w", err)
@@ -90,8 +161,8 @@ func persistIdentity(stateDir string, nodePriv, discoPriv Key) error {
 	return writeFileAtomicNoFollow(stateDir, filepath.Join(stateDir, "node-identity.json"), raw)
 }
 
-// loadOrCreateIdentity loads a persisted Tailscale identity from state-dir or
-// generates a fresh keypair and persists it atomically.
+// loadOrCreateNodeIdentity loads a persisted Tailscale identity from state-dir or
+// generates fresh keypairs (MachineKey, NodeKey, DiscoKey) and persists them atomically.
 //
 // Security hardening:
 //   - Rejects symlinks on stateDir and node-identity.json.
@@ -99,36 +170,60 @@ func persistIdentity(stateDir string, nodePriv, discoPriv Key) error {
 //   - Fails closed on corrupt node-identity.json (NEVER silently overwrites it!).
 //   - Persists atomically via temp file (O_CREATE|O_EXCL|O_NOFOLLOW, 0600) +
 //     fsync + rename + directory fsync, zeroizing serialized secret bytes.
-func loadOrCreateIdentity(cfg *config.TailscaleConfig) (nodePriv, nodePub, discoPriv, discoPub Key, err error) {
+func loadOrCreateNodeIdentity(cfg *config.TailscaleConfig) (nodeIdentity, error) {
 	persistent := !cfg.Ephemeral && cfg.StateDir != ""
 	if persistent {
-		np, pub, dp, dpub, found, err := loadIdentityIfExists(cfg.StateDir)
+		id, found, err := loadIdentityIfExists(cfg.StateDir)
 		if err != nil {
-			return Key{}, Key{}, Key{}, Key{}, err
+			return nodeIdentity{}, err
 		}
 		if found {
-			return np, pub, dp, dpub, nil
+			return id, nil
 		}
 	}
 
-	np, pub, err := GenerateKeypair()
+	mp, mpub, err := GenerateKeypair()
 	if err != nil {
-		return Key{}, Key{}, Key{}, Key{}, err
+		return nodeIdentity{}, err
+	}
+	np, npub, err := GenerateKeypair()
+	if err != nil {
+		mp.Zero()
+		return nodeIdentity{}, err
 	}
 	dp, dpub, err := GenerateKeypair()
 	if err != nil {
+		mp.Zero()
 		np.Zero()
-		return Key{}, Key{}, Key{}, Key{}, err
+		return nodeIdentity{}, err
+	}
+	out := nodeIdentity{
+		machinePriv: mp,
+		machinePub:  mpub,
+		nodePriv:    np,
+		nodePub:     npub,
+		discoPriv:   dp,
+		discoPub:    dpub,
 	}
 
 	if persistent {
-		if err := persistIdentity(cfg.StateDir, np, dp); err != nil {
-			np.Zero()
-			dp.Zero()
-			return Key{}, Key{}, Key{}, Key{}, err
+		if err := persistIdentity(cfg.StateDir, out); err != nil {
+			out.zero()
+			return nodeIdentity{}, err
 		}
 	}
-	return np, pub, dp, dpub, nil
+	return out, nil
+}
+
+// loadOrCreateIdentity preserves the 5-return helper signature for callers/tests
+// inspecting only (nodePriv, nodePub, discoPriv, discoPub).
+func loadOrCreateIdentity(cfg *config.TailscaleConfig) (nodePriv, nodePub, discoPriv, discoPub Key, err error) {
+	id, err := loadOrCreateNodeIdentity(cfg)
+	if err != nil {
+		return Key{}, Key{}, Key{}, Key{}, err
+	}
+	id.machinePriv.Zero()
+	return id.nodePriv, id.nodePub, id.discoPriv, id.discoPub, nil
 }
 
 // reconcileIdentity aligns the active node's in-memory identity with cfg's
@@ -137,10 +232,10 @@ func loadOrCreateIdentity(cfg *config.TailscaleConfig) (nodePriv, nodePub, disco
 // StateDir switches (#19614).
 func reconcileIdentity(
 	cfg *config.TailscaleConfig,
-	curNodePriv, curNodePub, curDiscoPriv, curDiscoPub Key,
+	cur nodeIdentity,
 	wasPersisted bool,
 	prevStateDir string,
-) (nodePriv, nodePub, discoPriv, discoPub Key, persisted bool, stateDir string, changed bool, err error) {
+) (next nodeIdentity, persisted bool, stateDir string, changed bool, err error) {
 	wantPersistent := !cfg.Ephemeral && cfg.StateDir != ""
 	wantDir := ""
 	if wantPersistent {
@@ -148,52 +243,52 @@ func reconcileIdentity(
 	}
 
 	// Cold start or uninitialized identity.
-	if curNodePriv.IsZero() || curDiscoPriv.IsZero() {
-		np, npub, dp, dpub, err := loadOrCreateIdentity(cfg)
+	if !cur.isComplete() {
+		id, err := loadOrCreateNodeIdentity(cfg)
 		if err != nil {
-			return Key{}, Key{}, Key{}, Key{}, false, "", false, err
+			return nodeIdentity{}, false, "", false, err
 		}
-		return np, npub, dp, dpub, wantPersistent, wantDir, true, nil
+		return id, wantPersistent, wantDir, true, nil
 	}
 
 	// Persistent -> ephemeral (or no state-dir): stop tracking a state-dir.
 	if !wantPersistent {
-		return curNodePriv, curNodePub, curDiscoPriv, curDiscoPub, false, "", false, nil
+		return cur, false, "", false, nil
 	}
 
 	// Already persisted to the exact same directory: no change needed.
 	if wasPersisted && prevStateDir == wantDir {
-		return curNodePriv, curNodePub, curDiscoPriv, curDiscoPub, true, wantDir, false, nil
+		return cur, true, wantDir, false, nil
 	}
 
 	// Ephemeral -> persistent OR persistent StateDir A -> B:
 	// If target directory already contains a valid identity file, switch to it.
-	np, npub, dp, dpub, found, err := loadIdentityIfExists(wantDir)
+	id, found, err := loadIdentityIfExists(wantDir)
 	if err != nil {
-		return Key{}, Key{}, Key{}, Key{}, false, "", false, err
+		return nodeIdentity{}, false, "", false, err
 	}
 	if found {
-		keyChanged := npub != curNodePub || dpub != curDiscoPub
-		return np, npub, dp, dpub, true, wantDir, keyChanged, nil
+		keyChanged := id.machinePub != cur.machinePub || id.nodePub != cur.nodePub || id.discoPub != cur.discoPub
+		return id, true, wantDir, keyChanged, nil
 	}
 
 	// Target directory has no identity file yet:
 	// - Ephemeral -> persistent: persist the currently running identity so
-	//   restarting preserves the exact same node keys and tailnet IPs.
+	//   restarting preserves the exact same keys and tailnet IPs.
 	// - Persistent A -> B: create and persist a fresh identity for B so B
 	//   never silently aliases A's keys.
 	if !wasPersisted {
-		if err := persistIdentity(wantDir, curNodePriv, curDiscoPriv); err != nil {
-			return Key{}, Key{}, Key{}, Key{}, false, "", false, err
+		if err := persistIdentity(wantDir, cur); err != nil {
+			return nodeIdentity{}, false, "", false, err
 		}
-		return curNodePriv, curNodePub, curDiscoPriv, curDiscoPub, true, wantDir, false, nil
+		return cur, true, wantDir, false, nil
 	}
 
-	np, npub, dp, dpub, err = loadOrCreateIdentity(cfg)
+	id, err = loadOrCreateNodeIdentity(cfg)
 	if err != nil {
-		return Key{}, Key{}, Key{}, Key{}, false, "", false, err
+		return nodeIdentity{}, false, "", false, err
 	}
-	return np, npub, dp, dpub, true, wantDir, true, nil
+	return id, true, wantDir, true, nil
 }
 
 func validateStateDir(dir string) error {

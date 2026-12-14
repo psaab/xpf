@@ -60,6 +60,17 @@ func tailscaleSchema() *schemaNode {
 				validator:     validateTailscaleLoginServer,
 				children:      nil,
 			},
+			"control-protocol": {
+				desc:          "Coordination control protocol (auto, ts2021, http)",
+				args:          1,
+				scalar:        true,
+				placeholder:   "<auto|ts2021|http>",
+				valueType:     ValueString,
+				valueDesc:     "Control protocol mode (auto, ts2021, or http)",
+				valueExamples: []string{"auto", "ts2021", "http"},
+				validator:     validateTailscaleControlProtocol,
+				children:      nil,
+			},
 			"ephemeral": {
 				desc:     "Register an ephemeral node (in-memory state; deregistered on exit)",
 				children: nil,
@@ -142,6 +153,15 @@ func tailscaleSchema() *schemaNode {
 				children:      nil,
 			},
 		},
+	}
+}
+
+func validateTailscaleControlProtocol(raw string) error {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "auto", "ts2021", "http":
+		return nil
+	default:
+		return fmt.Errorf("invalid control-protocol %q (expected auto, ts2021, or http)", raw)
 	}
 }
 

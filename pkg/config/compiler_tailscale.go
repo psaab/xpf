@@ -71,6 +71,12 @@ func compileTailscale(node *Node, dst **TailscaleConfig, defaultIface string) er
 				return fmt.Errorf("tailscale login-server: %w", err)
 			}
 			tc.LoginServer = v
+		case "control-protocol":
+			v := strings.ToLower(strings.TrimSpace(nodeVal(c)))
+			if err := validateTailscaleControlProtocol(v); err != nil {
+				return fmt.Errorf("tailscale control-protocol: %w", err)
+			}
+			tc.ControlProtocol = v
 		case "ephemeral":
 			tc.Ephemeral = true
 		case "advertise-routes":

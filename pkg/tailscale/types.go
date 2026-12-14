@@ -230,8 +230,11 @@ type DERPRegion struct {
 	RegionCode string `json:"region_code"`
 	RegionName string `json:"region_name"`
 	HostName   string `json:"host_name,omitempty"`
+	IPv4       string `json:"ipv4,omitempty"`
+	IPv6       string `json:"ipv6,omitempty"`
 	DERPPort   uint16 `json:"derp_port,omitempty"`
 	STUNPort   uint16 `json:"stun_port,omitempty"`
+	Avoid      bool   `json:"avoid,omitempty"`
 }
 
 // PeerInfo describes a tailnet peer learned from coordination.

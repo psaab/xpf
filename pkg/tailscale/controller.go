@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -93,14 +94,20 @@ type Controller struct {
 	policy           PolicyChecker
 	control          ControlClient
 	controlServerURL string
+	controlProto     string
+	controlTLSConfig *tls.Config
 	derp             *DERPRelay
 	derpTransport    DERPTransport
 	derpExplicit     bool
+	derpTLSConfig    *tls.Config
 	derpRecvFn       DERPRecvHandler
+	mapUpdateCh      chan struct{}
 	controlNewFn     func(loginServer string) ControlClient
 	discoSendFn      DiscoSender
 	nowFn            func() time.Time
 
+	machinePriv       Key
+	machinePub        Key
 	nodePriv          Key
 	nodePub           Key
 	discoPriv         Key
@@ -171,8 +178,9 @@ func NewController(opts ...ControllerOption) *Controller {
 		learnedEndpoints: make(map[string]learnedEndpoint),
 		mapEndpoints:     make(map[string]netip.AddrPort),
 		peerDERPActive:   make(map[string]time.Time),
+		mapUpdateCh:      make(chan struct{}, 1),
 		controlNewFn: func(loginServer string) ControlClient {
-			return NewHTTPControlClient(loginServer)
+			return NewAutoControlClient(loginServer)
 		},
 	}
 	for _, opt := range opts {
@@ -216,6 +224,13 @@ func (c *Controller) IdentityKeys() (nodePub Key, discoPub Key) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.nodePub, c.discoPub
+}
+
+// MachineKey returns the node's persistent ts2021 MachineKey public key.
+func (c *Controller) MachineKey() Key {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.machinePub
 }
 
 // NewSTUNProbe mints a crypto/rand STUN transaction ID, records it in the
@@ -322,6 +337,8 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 	routes := c.routes
 	ctrl := c.control
 	ctrlURL := c.controlServerURL
+	ctrlProto := c.controlProto
+	ctrlTLS := c.controlTLSConfig
 	wasRegistered := c.registered
 	wasDPActive := c.dataplaneActive
 	wasHAActive := c.haActive
@@ -341,8 +358,11 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 	reflexiveAddr := c.reflexiveAddr
 	prevAuthKeyHash := c.lastAuthKeyHash
 	prevAdvertised := append([]netip.Prefix(nil), c.advertised...)
-	nodePriv, nodePub := c.nodePriv, c.nodePub
-	discoPriv, discoPub := c.discoPriv, c.discoPub
+	curID := nodeIdentity{
+		machinePriv: c.machinePriv, machinePub: c.machinePub,
+		nodePriv: c.nodePriv, nodePub: c.nodePub,
+		discoPriv: c.discoPriv, discoPub: c.discoPub,
+	}
 	identityPersisted := c.identityPersisted
 	identityStateDir := c.identityStateDir
 	controlNewFn := c.controlNewFn
@@ -360,9 +380,9 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 			needWithdraw   bool
 			needDeregister bool
 		)
-		if wasRegistered && ctrl != nil && !nodePub.IsZero() {
+		if wasRegistered && ctrl != nil && !curID.nodePub.IsZero() {
 			cleanupCtrl = ctrl
-			cleanupPub = nodePub
+			cleanupPub = curID.nodePub
 			needWithdraw = len(prevAdvertised) > 0
 			needDeregister = nextCfg.Ephemeral || (ackedRegCfg != nil && ackedRegCfg.Ephemeral)
 		} else if existingPending != nil && existingPending.ctrl != nil && !existingPending.nodePub.IsZero() {
@@ -394,7 +414,7 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 			}
 		}
 		var dpStatus *dpuserspace.TailscaleStatusWire
-		if dp != nil && (wasDPActive || !nodePriv.IsZero()) {
+		if dp != nil && (wasDPActive || !curID.nodePriv.IsZero()) {
 			// Clear active peer sessions on demotion and fence dataplane standby.
 			if _, err := dp.TailscaleSyncPeers(dpuserspace.TailscalePeerSyncRequest{
 				Interface: nextCfg.Interface,
@@ -402,8 +422,8 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 			}); err != nil {
 				demoteErrs = append(demoteErrs, fmt.Sprintf("clear dataplane peers: %s", SanitizeError(err.Error())))
 			}
-			if !nodePriv.IsZero() {
-				claimReq := buildClaimRequest(nextCfg, false, nodePriv)
+			if !curID.nodePriv.IsZero() {
+				claimReq := buildClaimRequest(nextCfg, false, curID.nodePriv)
 				st, err := dp.TailscaleClaim(claimReq)
 				if err != nil {
 					demoteErrs = append(demoteErrs, fmt.Sprintf("standby claim: %s", SanitizeError(err.Error())))
@@ -429,7 +449,9 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 		c.selfIPs = nil
 		c.peers = nil
 		c.derpRegions = nil
+		var oldDERP DERPTransport
 		if !c.derpExplicit {
+			oldDERP = c.derpTransport
 			c.derpTransport = nil
 		}
 		c.reflexiveAddr = netip.AddrPort{}
@@ -457,16 +479,18 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 		if len(demoteErrs) > 0 {
 			c.lastErr = SanitizeError(strings.Join(demoteErrs, "; "))
 			c.mu.Unlock()
+			closeDERPTransport(oldDERP)
 			return fmt.Errorf("tailscale standby demotion incomplete: %s", strings.Join(demoteErrs, "; "))
 		}
 		c.mu.Unlock()
+		closeDERPTransport(oldDERP)
 		return nil
 	}
 
 	// Active node: reconcile identity storage explicitly across cold start,
 	// ephemeral->persistent transitions, and StateDir switches (#19614).
-	np, npub, dpKey, dpub, nextPersisted, nextStateDir, identityChanged, err := reconcileIdentity(
-		nextCfg, nodePriv, nodePub, discoPriv, discoPub, identityPersisted, identityStateDir,
+	nextID, nextPersisted, nextStateDir, identityChanged, err := reconcileIdentity(
+		nextCfg, curID, identityPersisted, identityStateDir,
 	)
 	if err != nil {
 		c.recordError(err)
@@ -475,10 +499,13 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 	if identityChanged || nextPersisted != identityPersisted || nextStateDir != identityStateDir {
 		c.mu.Lock()
 		if identityChanged {
-			if c.nodePriv != np {
+			if c.machinePriv != nextID.machinePriv {
+				c.machinePriv.Zero()
+			}
+			if c.nodePriv != nextID.nodePriv {
 				c.nodePriv.Zero()
 			}
-			if c.discoPriv != dpKey {
+			if c.discoPriv != nextID.discoPriv {
 				c.discoPriv.Zero()
 			}
 			c.registered = false
@@ -486,32 +513,33 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 			c.ackedNodePub.Zero()
 			c.ackedEndpoints = nil
 		}
-		c.nodePriv, c.nodePub = np, npub
-		c.discoPriv, c.discoPub = dpKey, dpub
+		c.machinePriv, c.machinePub = nextID.machinePriv, nextID.machinePub
+		c.nodePriv, c.nodePub = nextID.nodePriv, nextID.nodePub
+		c.discoPriv, c.discoPub = nextID.discoPriv, nextID.discoPub
 		c.identityPersisted = nextPersisted
 		c.identityStateDir = nextStateDir
 		c.mu.Unlock()
-		nodePriv, nodePub = np, npub
-		discoPriv, discoPub = dpKey, dpub
+		curID = nextID
 		if identityChanged {
 			wasRegistered = false
 		}
 	}
 
-	// Active node: initialize control client if login-server changed or unset.
-	// Compare against controlServerURL independently of prevCfg so a Stop/re-enable
-	// cycle onto a different server can never reuse the previous client (#19613).
-	if ctrl == nil || ctrlURL != nextCfg.LoginServer {
+	// Active node: initialize control client if login-server or protocol changed.
+	if ctrl == nil || ctrlURL != nextCfg.LoginServer || ctrlProto != nextCfg.ControlProtocol {
 		oldCtrl := ctrl
 		ctrl = controlNewFn(nextCfg.LoginServer)
 		wasRegistered = false
 		ackedRegCfg = nil
 		ackedNodePub = Key{}
 		ackedEndpoints = nil
+		var oldDERP DERPTransport
 		c.mu.Lock()
 		c.control = ctrl
 		c.controlServerURL = nextCfg.LoginServer
+		c.controlProto = nextCfg.ControlProtocol
 		if !c.derpExplicit {
+			oldDERP = c.derpTransport
 			c.derpTransport = nil
 		}
 		c.registered = false
@@ -519,10 +547,12 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 		c.ackedNodePub.Zero()
 		c.ackedEndpoints = nil
 		c.mu.Unlock()
+		closeDERPTransport(oldDERP)
 		if oldCtrl != nil && oldCtrl != ctrl {
 			closeControlClient(oldCtrl)
 		}
 	}
+	configureControlClient(ctrl, nextCfg.ControlProtocol, curID, ctrlTLS, c.signalMapUpdate)
 
 	authKey, err := resolveAuthKey(nextCfg)
 	if err != nil {
@@ -539,7 +569,7 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 	// same-server Register failure forces Register again on retry (#19616).
 	needReregister := !wasRegistered ||
 		ackedRegCfg == nil ||
-		ackedNodePub != nodePub ||
+		ackedNodePub != curID.nodePub ||
 		registrationConfigChanged(ackedRegCfg, nextCfg) ||
 		!endpointsEqual(ackedEndpoints, endpoints) ||
 		(wasRegistered && authKeyHash != prevAuthKeyHash)
@@ -548,8 +578,8 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 	if needReregister {
 		mapResp, err = ctrl.Register(ctx, RegisterRequest{
 			Hostname:         nextCfg.Hostname,
-			PublicKeyHex:     nodePub.Hex(),
-			DiscoKeyHex:      discoPub.Hex(),
+			PublicKeyHex:     curID.nodePub.Hex(),
+			DiscoKeyHex:      curID.discoPub.Hex(),
 			AuthKey:          authKey,
 			Ephemeral:        nextCfg.Ephemeral,
 			Endpoints:        endpoints,
@@ -561,7 +591,7 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 		}
 	} else {
 		mapResp, err = ctrl.UpdateRoutes(ctx, RouteUpdateRequest{
-			PublicKeyHex:     nodePub.Hex(),
+			PublicKeyHex:     curID.nodePub.Hex(),
 			AdvertisedRoutes: advertised,
 		})
 		if err != nil {
@@ -577,7 +607,7 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 	c.registered = true
 	if needReregister {
 		c.ackedRegCfg = cloneTailscaleConfig(nextCfg)
-		c.ackedNodePub = nodePub
+		c.ackedNodePub = curID.nodePub
 		c.ackedEndpoints = append([]netip.AddrPort(nil), endpoints...)
 	}
 	c.lastAuthKeyHash = authKeyHash
@@ -588,7 +618,7 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 	var dpStatus *dpuserspace.TailscaleStatusWire
 	var claimedLogicalIdx int32
 	if dp != nil {
-		claimReq := buildClaimRequest(nextCfg, true, nodePriv)
+		claimReq := buildClaimRequest(nextCfg, true, curID.nodePriv)
 		claimedLogicalIdx = claimReq.LogicalIfindex
 		st, err := dp.TailscaleClaim(claimReq)
 		if err != nil {
@@ -1028,7 +1058,10 @@ func (c *Controller) stopOp(ctx context.Context) error {
 	c.cfg = nil
 	c.control = nil
 	c.controlServerURL = ""
+	c.controlProto = ""
+	var oldDERP DERPTransport
 	if !c.derpExplicit {
+		oldDERP = c.derpTransport
 		c.derpTransport = nil
 	}
 	c.peers = nil
@@ -1041,6 +1074,8 @@ func (c *Controller) stopOp(ctx context.Context) error {
 	c.acceptedRoutes = nil
 	c.lastDPStatus = nil
 	c.reflexiveAddr = netip.AddrPort{}
+	c.machinePriv.Zero()
+	c.machinePub.Zero()
 	c.nodePriv.Zero()
 	c.discoPriv.Zero()
 	c.nodePub.Zero()
@@ -1050,6 +1085,7 @@ func (c *Controller) stopOp(ctx context.Context) error {
 	clear(c.lastAuthKeyHash[:])
 	clear(c.pendingSTUN)
 	c.mu.Unlock()
+	closeDERPTransport(oldDERP)
 	if ctrl != nil {
 		closeControlClient(ctrl)
 	}
@@ -1150,12 +1186,14 @@ func (c *Controller) applyMapOp(cfg *config.TailscaleConfig, m *MapResponse, fro
 
 	c.selfIPs = append([]netip.Addr(nil), m.Self.TailnetIPs...)
 	c.peers = mergedPeers
+	var staleDERP DERPTransport
 	if fromExternalMap && len(m.DERPRegions) > 0 {
 		c.derpRegions = append([]DERPRegion(nil), m.DERPRegions...)
-		c.attachControlDERPLocked(c.control, c.derpRegions)
+		staleDERP = c.attachControlDERPLocked(c.control, c.derpRegions)
 	}
 	c.acceptedRoutes = accepted
 	c.mu.Unlock()
+	closeDERPTransport(staleDERP)
 
 	var routeErr error
 	if routes != nil {
@@ -1333,6 +1371,7 @@ func registrationConfigChanged(prev, next *config.TailscaleConfig) bool {
 		return true
 	}
 	return prev.LoginServer != next.LoginServer ||
+		prev.ControlProtocol != next.ControlProtocol ||
 		prev.Hostname != next.Hostname ||
 		prev.ListenPort != next.ListenPort ||
 		prev.TransportAddress != next.TransportAddress ||

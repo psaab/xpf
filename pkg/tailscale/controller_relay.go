@@ -2,9 +2,11 @@ package tailscale
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"time"
 
@@ -35,6 +37,71 @@ func WithDERPTransport(t DERPTransport) ControllerOption {
 // WithDERPRecvHandler installs an optional callback for inbound relayed DERP payloads (#19619).
 func WithDERPRecvHandler(fn DERPRecvHandler) ControllerOption {
 	return func(c *Controller) { c.derpRecvFn = fn }
+}
+
+// WithControlTLSConfig sets a custom TLS config for ts2021 control-plane connections.
+func WithControlTLSConfig(cfg *tls.Config) ControllerOption {
+	return func(c *Controller) {
+		if cfg != nil {
+			c.controlTLSConfig = cfg.Clone()
+		}
+	}
+}
+
+// WithDERPTLSConfig sets a custom TLS config for network DERP client connections.
+func WithDERPTLSConfig(cfg *tls.Config) ControllerOption {
+	return func(c *Controller) {
+		if cfg != nil {
+			c.derpTLSConfig = cfg.Clone()
+		}
+	}
+}
+
+// MapUpdateCh returns a channel signaled whenever a streaming ts2021 control
+// client delivers an asynchronous netmap delta.
+func (c *Controller) MapUpdateCh() <-chan struct{} {
+	if c == nil {
+		return nil
+	}
+	return c.mapUpdateCh
+}
+
+func (c *Controller) signalMapUpdate() {
+	if c == nil || c.mapUpdateCh == nil {
+		return
+	}
+	select {
+	case c.mapUpdateCh <- struct{}{}:
+	default:
+	}
+}
+
+func configureControlClient(ctrl ControlClient, proto string, id nodeIdentity, tlsCfg *tls.Config, onMapUpdate func()) {
+	if ctrl == nil {
+		return
+	}
+	if p, ok := ctrl.(controlProtocolConfigurator); ok {
+		p.SetProtocol(proto)
+	}
+	if tc, ok := ctrl.(interface{ SetTLSConfig(*tls.Config) }); ok && tlsCfg != nil {
+		tc.SetTLSConfig(tlsCfg)
+	}
+	if kc, ok := ctrl.(controlKeyConfigurator); ok {
+		kc.SetMachineKey(id.machinePriv, id.machinePub)
+		kc.SetNodeKey(id.nodePriv, id.nodePub)
+	}
+	if mr, ok := ctrl.(mapUpdateRegistrar); ok && onMapUpdate != nil {
+		mr.SetMapUpdateCallback(onMapUpdate)
+	}
+}
+
+func closeDERPTransport(tr DERPTransport) {
+	if tr == nil {
+		return
+	}
+	if closer, ok := tr.(io.Closer); ok {
+		_ = closer.Close()
+	}
 }
 
 // SetDERPRecvHandler binds or replaces the inbound DERP payload callback.
@@ -76,16 +143,49 @@ func (c *Controller) activeDERPTransportLocked() (DERPTransport, bool) {
 
 // attachControlDERPLocked binds a coordinator-provided DERP transport when no
 // explicit DERPRelay/DERPTransport was injected and DERPRegions are advertised.
+// Returns any replaced transport that the caller MUST close after releasing c.mu.
 // Caller holds c.mu.
-func (c *Controller) attachControlDERPLocked(ctrl ControlClient, regions []DERPRegion) {
+func (c *Controller) attachControlDERPLocked(ctrl ControlClient, regions []DERPRegion) DERPTransport {
 	if c.derp != nil || c.derpExplicit {
-		return
+		return nil
 	}
 	if len(regions) == 0 || ctrl == nil {
+		old := c.derpTransport
 		c.derpTransport = nil
-		return
+		return old
+	}
+	if ind, ok := ctrl.(networkDERPIndicator); ok && ind.UsesNetworkDERP() {
+		if _, usable := SelectHomeDERPRegion(regions, 0); usable && !c.nodePriv.IsZero() && !c.nodePub.IsZero() {
+			if existing, ok := c.derpTransport.(*NetworkDERPClient); ok && existing != nil && existing.nodePub == c.nodePub {
+				existing.UpdateRegions(regions)
+				return nil
+			}
+			nc, err := NewNetworkDERPClient(DERPClientConfig{
+				NodePriv:  c.nodePriv,
+				NodePub:   c.nodePub,
+				Regions:   regions,
+				TLSConfig: c.derpTLSConfig,
+			})
+			if err != nil {
+				c.lastErr = SanitizeError(err.Error())
+				return nil
+			}
+			old := c.derpTransport
+			c.derpTransport = nc
+			return old
+		}
+		return nil
 	}
 	if provider, ok := ctrl.(derpTransportProvider); ok {
+		if _, isNet := c.derpTransport.(*NetworkDERPClient); isNet {
+			old := c.derpTransport
+			tr := provider.DERPTransport()
+			if ht, ok := tr.(*httpDERPTransport); ok {
+				ht.SetReady(true)
+			}
+			c.derpTransport = tr
+			return old
+		}
 		if c.derpTransport == nil {
 			tr := provider.DERPTransport()
 			if ht, ok := tr.(*httpDERPTransport); ok {
@@ -96,6 +196,7 @@ func (c *Controller) attachControlDERPLocked(ctrl ControlClient, regions []DERPR
 			ht.SetReady(true)
 		}
 	}
+	return nil
 }
 
 // recordPeerDERPActiveLocked stamps recent DERP traffic for peerPubHex while

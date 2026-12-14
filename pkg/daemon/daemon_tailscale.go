@@ -439,6 +439,12 @@ func (d *Daemon) ensureTailscaleLoopLocked(ctrl *tailscale.Controller) {
 				if !ctrl.NeedsActiveReconcile() {
 					probeSTUN()
 				}
+			case <-ctrl.MapUpdateCh():
+				if !ctrl.NeedsActiveReconcile() {
+					syncCtx, syncCancel := context.WithTimeout(loopCtx, 3*time.Second)
+					_ = ctrl.SyncMap(syncCtx)
+					syncCancel()
+				}
 			case <-mapTicker.C:
 				if ctrl.NeedsActiveReconcile() {
 					if retryCh == nil {

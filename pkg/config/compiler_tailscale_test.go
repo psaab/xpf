@@ -14,6 +14,7 @@ func TestCompileServicesTailscale(t *testing.T) {
 		"set services tailscale auth-key tskey-auth-super-secret-value",
 		"set services tailscale state-dir /var/lib/xpf/tailscale",
 		"set services tailscale login-server https://headscale.example.com",
+		"set services tailscale control-protocol ts2021",
 		"set services tailscale ephemeral",
 		"set services tailscale advertise-routes 10.77.0.0/24",
 		"set services tailscale advertise-routes fd00:77::/48",
@@ -66,6 +67,9 @@ func TestCompileServicesTailscale(t *testing.T) {
 	if tc.RoutingInstance != "vr-edge" || tc.Zone != "tailscale" {
 		t.Fatalf("ri=%q zone=%q", tc.RoutingInstance, tc.Zone)
 	}
+	if tc.ControlProtocol != "ts2021" {
+		t.Fatalf("ControlProtocol = %q, want ts2021", tc.ControlProtocol)
+	}
 	pfxs := tc.EffectiveAdvertisePrefixes()
 	if len(pfxs) != 4 {
 		t.Fatalf("EffectiveAdvertisePrefixes() len = %d (%v), want 4 (2 routes + v4/v6 exit)", len(pfxs), pfxs)
@@ -109,6 +113,7 @@ func TestTailscaleSchemaValidationRejectsInvalid(t *testing.T) {
 		`set services tailscale login-server "https://headscale.example.com?token=secretquery"`,
 		"set services tailscale transport-address 2001:db8::1",
 		"set services tailscale transport-address6 192.0.2.1",
+		"set services tailscale control-protocol bogus",
 	}
 	for _, line := range cases {
 		tree := parseSetCommands(t, line)
