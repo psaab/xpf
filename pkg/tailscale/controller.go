@@ -108,9 +108,10 @@ type Controller struct {
 	identityPersisted bool
 	identityStateDir  string
 
-	registered      bool
-	dataplaneActive bool
-	haActive        bool
+	registered           bool
+	dataplaneActive      bool
+	claimedLogicalIdx    int32
+	haActive             bool
 	haGen           uint64
 	pendingCleanup  *pendingStandbyCleanup
 	ackedRegCfg     *config.TailscaleConfig
@@ -408,6 +409,7 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 		c.mu.Lock()
 		c.registered = false
 		c.dataplaneActive = false
+		c.claimedLogicalIdx = 0
 		c.ackedRegCfg = nil
 		c.ackedNodePub.Zero()
 		c.ackedEndpoints = nil
@@ -569,8 +571,10 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 
 	// Registration succeeded: NOW claim active AF_XDP fast path (never before auth!).
 	var dpStatus *dpuserspace.TailscaleStatusWire
+	var claimedLogicalIdx int32
 	if dp != nil {
 		claimReq := buildClaimRequest(nextCfg, true, nodePriv)
+		claimedLogicalIdx = claimReq.LogicalIfindex
 		st, err := dp.TailscaleClaim(claimReq)
 		if err != nil {
 			c.recordError(err)
@@ -581,6 +585,7 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 
 	c.mu.Lock()
 	c.dataplaneActive = dp != nil
+	c.claimedLogicalIdx = claimedLogicalIdx
 	if dpStatus != nil {
 		c.lastDPStatus = dpStatus
 	}
@@ -600,11 +605,30 @@ func (c *Controller) SyncMap(ctx context.Context) error {
 	haActive := c.haActive
 	registered := c.registered
 	ctrl := c.control
+	dp := c.dp
+	dpActive := c.dataplaneActive
+	claimedLogicalIdx := c.claimedLogicalIdx
+	nodePriv := c.nodePriv
 	nodePub := c.nodePub
 	c.mu.Unlock()
 
 	if cfg == nil || !haActive || !registered || ctrl == nil || nodePub.IsZero() {
 		return nil
+	}
+	// If the logical interface was absent during initial claim (logical_ifindex == 0)
+	// and has since appeared in the OS, re-issue the claim to bind its exact ifindex (#19611).
+	if dp != nil && dpActive && claimedLogicalIdx == 0 && !nodePriv.IsZero() && cfg.Interface != "" {
+		if iface, err := net.InterfaceByName(cfg.Interface); err == nil && iface != nil && iface.Index > 0 {
+			claimReq := buildClaimRequest(cfg, true, nodePriv)
+			if st, err := dp.TailscaleClaim(claimReq); err == nil {
+				c.mu.Lock()
+				c.claimedLogicalIdx = claimReq.LogicalIfindex
+				if st != nil {
+					c.lastDPStatus = st
+				}
+				c.mu.Unlock()
+			}
+		}
 	}
 	mapResp, err := ctrl.FetchMap(ctx, nodePub.Hex())
 	if err != nil {
@@ -939,6 +963,7 @@ func (c *Controller) stopOp(ctx context.Context) error {
 	c.mu.Lock()
 	c.registered = false
 	c.dataplaneActive = false
+	c.claimedLogicalIdx = 0
 	c.haActive = false
 	c.haGen++
 	c.pendingCleanup = nil

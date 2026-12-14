@@ -988,12 +988,13 @@ fn live_afxdp_egress_target_and_l3_encap_to_decap_roundtrip() {
         .expect("sync rx");
 
     // Populate TX ForwardingState:
-    // - Logical interface 77 in zone "tailscale" (matches logical_ifindex == 0 via zone SSOT)
+    // - Logical interface 77 named "ts0" in zone "tailscale" (matches logical_ifindex == 0 by exact name)
     // - Physical underlay NIC 5 with route 198.51.100.0/24 + neighbor MAC for 198.51.100.2
     let mut fwd_tx = ForwardingState::default();
     fwd_tx.tailscale = Arc::clone(&ts_tx);
     fwd_tx.zone_name_to_id.insert("tailscale".into(), 9);
     fwd_tx.ifindex_to_zone_id.insert(77, 9);
+    fwd_tx.ifindex_to_name.insert(77, "ts0".into());
     fwd_tx.egress.insert(
         5,
         crate::afxdp::EgressInterface {
@@ -1238,4 +1239,44 @@ fn sync_peers_snapshot_replaces_and_evicts_departed_peers_19610() {
             .expect("churn sync must not hit cumulative 4096 cap");
         assert_eq!(st.peer_count, 1);
     }
+}
+
+#[test]
+fn unresolved_logical_ifindex_never_matches_unrelated_zone_member_19611() {
+    let ts = Arc::new(TailscaleRuntime::default());
+    ts.apply_claim(&TailscaleClaimRequest {
+        interface: "ts0".into(),
+        listen_port: 41641,
+        zone: "tailscale".into(),
+        logical_ifindex: 0, // ts0 does not yet exist in OS
+        ha_active: true,
+        tailscale_local_privkey_hex: sample_privkey_hex(0xd1).into(),
+        ..Default::default()
+    })
+    .expect("claim");
+
+    let mut fwd = ForwardingState::default();
+    fwd.tailscale = Arc::clone(&ts);
+    fwd.zone_name_to_id.insert("tailscale".into(), 9);
+    // Two unrelated interfaces in the same zone "tailscale", NO "ts0".
+    fwd.ifindex_to_zone_id.insert(11, 9);
+    fwd.ifindex_to_name.insert(11, "ge-0/0/1".into());
+    fwd.ifindex_to_zone_id.insert(12, 9);
+    fwd.ifindex_to_name.insert(12, "ge-0/0/2".into());
+
+    assert!(
+        !ts.matches_egress_ifindex_in(&fwd, 11),
+        "unrelated same-zone interface 11 must NEVER match absent ts0 claim"
+    );
+    assert!(
+        !ts.matches_egress_ifindex_in(&fwd, 12),
+        "unrelated same-zone interface 12 must NEVER match absent ts0 claim"
+    );
+
+    // Late appearance of "ts0" binds ONLY ts0 (ifindex 77), never 11 or 12.
+    fwd.ifindex_to_zone_id.insert(77, 9);
+    fwd.ifindex_to_name.insert(77, "ts0".into());
+    assert!(!ts.matches_egress_ifindex_in(&fwd, 11));
+    assert!(!ts.matches_egress_ifindex_in(&fwd, 12));
+    assert!(ts.matches_egress_ifindex_in(&fwd, 77));
 }

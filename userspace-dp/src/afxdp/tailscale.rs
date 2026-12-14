@@ -1424,14 +1424,19 @@ fn resolve_tailscale_logical_ifindex(
     if claim.logical_ifindex > 0 {
         return Some(claim.logical_ifindex);
     }
-    if !claim.zone.is_empty() {
-        let zone_id = *forwarding.zone_name_to_id.get(&claim.zone)?;
-        if zone_id != 0 {
-            for (&ifidx, &zid) in &forwarding.ifindex_to_zone_id {
-                if ifidx > 0 && zid == zone_id {
-                    return Some(ifidx);
-                }
-            }
+    if claim.interface.is_empty() {
+        return None;
+    }
+    // Resolve strictly by exact configured logical interface name from the
+    // forwarding snapshot; NEVER substitute an arbitrary same-zone interface (#19611).
+    for (&ifidx, name) in &forwarding.ifindex_to_name {
+        if ifidx > 0 && name == &claim.interface {
+            return Some(ifidx);
+        }
+    }
+    for (&ifidx, cfg_name) in &forwarding.ifindex_to_config_name {
+        if ifidx > 0 && cfg_name == &claim.interface {
+            return Some(ifidx);
         }
     }
     None
