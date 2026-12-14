@@ -122,13 +122,13 @@ func TestWriteAllDetailedStaleRedialFailureNotOverwrittenByBackoff_19702(t *test
 // the #19700 and #19702 review refinements.
 func TestDeriveFlowEndReasonZeroAllocAndTestExportSummarySymmetry_19700_19702(t *testing.T) {
 	cases := map[string]uint8{
-		"ACTIVE_TIMEOUT":  FlowEndReasonActive,
-		"Idle_Aged":       FlowEndReasonIdle,
-		"Admin_Clear":     FlowEndReasonForcedEnd,
-		"Resource_Full":   FlowEndReasonLackOfResources,
-		"Tcp_Fin_Close":   FlowEndReasonEndOfFlow,
-		"Tcp_Rst":         FlowEndReasonEndOfFlow,
-		"unrecognized":    0,
+		"ACTIVE_TIMEOUT": FlowEndReasonActive,
+		"Idle_Aged":      FlowEndReasonIdle,
+		"Admin_Clear":    FlowEndReasonForcedEnd,
+		"Resource_Full":  FlowEndReasonLackOfResources,
+		"Tcp_Fin_Close":  FlowEndReasonEndOfFlow,
+		"Tcp_Rst":        FlowEndReasonEndOfFlow,
+		"unrecognized":   0,
 	}
 	for in, want := range cases {
 		if got := deriveFlowEndReasonFromString(in); got != want {
