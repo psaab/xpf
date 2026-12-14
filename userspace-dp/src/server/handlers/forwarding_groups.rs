@@ -2,6 +2,7 @@
 //! (`forwarding_groups_install`, `forwarding_groups_elig`, `forwarding_groups_stats`)
 //! (#19579).
 
+use crate::ServerState;
 use crate::forwarding_groups::elig::{EligBuilder, EligState};
 use crate::forwarding_groups::policy::{
     FallbackAction, GroupSpec, MemberSpec, PolicySpec, PortRange, ProgramSpec, TermSpec,
@@ -10,7 +11,6 @@ use crate::protocol::{
     ControlResponse, ForwardingGroupMemberStatsWire, ForwardingGroupStatsWire,
     ForwardingGroupsEligRequest, ForwardingGroupsInstallRequest, ForwardingGroupsStatsResponse,
 };
-use crate::ServerState;
 use ipnet::IpNet;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -63,14 +63,23 @@ pub(crate) fn install(
                 .afxdp
                 .resolve_forwarding_ifindex(&m.interface)
                 .unwrap_or(0);
+            // #19646: a member configured with an interface that did not
+            // resolve in the helper (or with neither interface nor next-hop)
+            // cannot drive egress; mark it non-live so group fallback (FIB or
+            // Drop) runs instead of selecting an unusable member.
+            let has_usable_egress = if !m.interface.is_empty() {
+                egress_ifindex > 0
+            } else {
+                next_hop.is_some()
+            };
             members.push(MemberSpec {
                 id: m.id,
                 name: m.name.clone(),
                 next_hop,
                 egress_ifindex,
                 weight: m.weight,
-                live: m.live,
-                eligible: m.eligible,
+                live: m.live && has_usable_egress,
+                eligible: m.eligible && has_usable_egress,
                 elig_tab: m.elig_tab,
                 elig_bit: m.elig_bit,
             });

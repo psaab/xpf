@@ -284,3 +284,235 @@ fn vlan_units_match_distinct_forwarding_policies_independently_of_parent_19647()
         "policy attached only to parent 6 must not over-match tagged VLAN 80"
     );
 }
+
+#[test]
+fn interface_only_and_next_hop_plus_interface_members_enforce_selected_egress_19646() {
+    let mut forwarding = seed_two_uplink_forwarding_state_19647();
+    let ha_state = BTreeMap::new();
+    let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
+
+    // Connected destination 203.0.113.50 has a neighbor on uplink 11 (MAC ..:11),
+    // while the ordinary FIB resolution points to uplink 10.
+    let dst = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 50));
+    forwarding.neighbors.insert(
+        (11, dst),
+        NeighborEntry {
+            mac: [0x02, 0xde, 0xad, 0xbe, 0xef, 0x11],
+        },
+    );
+    // Also place a neighbor for 198.51.100.1 on uplink 11 (distinct MAC ..:bb)
+    // even though the global connected route for 198.51.100.0/24 is on uplink 10.
+    let contested_gw = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+    forwarding.neighbors.insert(
+        (11, contested_gw),
+        NeighborEntry {
+            mac: [0x02, 0xca, 0xfe, 0xba, 0xbe, 0xbb],
+        },
+    );
+
+    let flow = SessionKey {
+        addr_family: libc::AF_INET as u8,
+        protocol: 6,
+        src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 1, 10)),
+        dst_ip: dst,
+        src_port: 50000,
+        dst_port: 443,
+        discriminator: Default::default(),
+        routing_domain: 0,
+    };
+
+    // 1. Interface-only member (next_hop: None, egress_ifindex: 11) must override
+    //    conflicting FIB resolution (ifindex 10) and transmit via ifindex 11.
+    forwarding.forwarding_groups.install_program(&ProgramSpec {
+        groups: vec![GroupSpec {
+            name: "iface-only".to_string(),
+            fallback: FallbackAction::Drop,
+            gated: false,
+            members: vec![MemberSpec {
+                id: 4,
+                name: "wan11".to_string(),
+                next_hop: None,
+                egress_ifindex: 11,
+                weight: 100,
+                live: true,
+                eligible: true,
+                elig_tab: 0,
+                elig_bit: 0,
+            }],
+        }],
+        policies: vec![PolicySpec {
+            name: "pol".to_string(),
+            ingress_ifindexes: vec![6],
+            terms: vec![TermSpec {
+                name: "t1".to_string(),
+                src_prefixes: vec![],
+                dst_prefixes: vec![],
+                protocols: vec![],
+                src_ports: vec![],
+                dst_ports: vec![],
+                app_ids: vec![],
+                group_index: Some(0),
+            }],
+        }],
+    });
+
+    let mut res_iface_only = default_fib_resolution_19647();
+    let out = apply_forwarding_groups_on_miss(
+        &forwarding,
+        &ha_state,
+        &dynamic_neighbors,
+        10,
+        6,
+        &flow,
+        dst,
+        6,
+        120,
+        &mut res_iface_only,
+    );
+    assert_eq!(out, ForwardingGroupMissOutcome::Continue);
+    assert_eq!(
+        res_iface_only.disposition,
+        ForwardingDisposition::ForwardCandidate
+    );
+    assert_eq!(
+        res_iface_only.egress_ifindex, 11,
+        "interface-only member must transmit on selected egress 11, not FIB 10"
+    );
+    assert_eq!(res_iface_only.tx_ifindex, 11);
+    assert_eq!(
+        res_iface_only.neighbor_mac,
+        Some([0x02, 0xde, 0xad, 0xbe, 0xef, 0x11])
+    );
+
+    // 2. Interface-only member with unresolved neighbor must return MissingNeighbor
+    //    on egress 11 (never silently keep FIB egress 10).
+    let unresolved_dst = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99));
+    let mut res_missing = default_fib_resolution_19647();
+    apply_forwarding_groups_on_miss(
+        &forwarding,
+        &ha_state,
+        &dynamic_neighbors,
+        10,
+        6,
+        &flow,
+        unresolved_dst,
+        6,
+        120,
+        &mut res_missing,
+    );
+    assert_eq!(
+        res_missing.disposition,
+        ForwardingDisposition::MissingNeighbor,
+        "unresolved destination on interface-only member must not silently keep FIB"
+    );
+    assert_eq!(res_missing.egress_ifindex, 11);
+    assert_eq!(res_missing.next_hop, Some(unresolved_dst));
+
+    // 3. Next-hop + interface member constrains gateway resolution to egress 11
+    //    even though the global FIB routes 198.51.100.1 via egress 10.
+    forwarding.forwarding_groups.install_program(&ProgramSpec {
+        groups: vec![GroupSpec {
+            name: "nh-plus-iface".to_string(),
+            fallback: FallbackAction::Fib,
+            gated: false,
+            members: vec![MemberSpec {
+                id: 5,
+                name: "wan11-gw".to_string(),
+                next_hop: Some(contested_gw),
+                egress_ifindex: 11,
+                weight: 100,
+                live: true,
+                eligible: true,
+                elig_tab: 0,
+                elig_bit: 0,
+            }],
+        }],
+        policies: vec![PolicySpec {
+            name: "pol".to_string(),
+            ingress_ifindexes: vec![6],
+            terms: vec![TermSpec {
+                name: "t1".to_string(),
+                src_prefixes: vec![],
+                dst_prefixes: vec![],
+                protocols: vec![],
+                src_ports: vec![],
+                dst_ports: vec![],
+                app_ids: vec![],
+                group_index: Some(0),
+            }],
+        }],
+    });
+    let mut res_constrained = default_fib_resolution_19647();
+    apply_forwarding_groups_on_miss(
+        &forwarding,
+        &ha_state,
+        &dynamic_neighbors,
+        10,
+        6,
+        &flow,
+        dst,
+        6,
+        120,
+        &mut res_constrained,
+    );
+    assert_eq!(
+        res_constrained.disposition,
+        ForwardingDisposition::ForwardCandidate
+    );
+    assert_eq!(
+        res_constrained.egress_ifindex, 11,
+        "next-hop+interface member must constrain resolution to egress 11"
+    );
+    assert_eq!(
+        res_constrained.neighbor_mac,
+        Some([0x02, 0xca, 0xfe, 0xba, 0xbe, 0xbb])
+    );
+
+    // 4. Unresolvable interface member (marked non-live by handler) triggers fallback Drop.
+    forwarding.forwarding_groups.install_program(&ProgramSpec {
+        groups: vec![GroupSpec {
+            name: "drop-fallback".to_string(),
+            fallback: FallbackAction::Drop,
+            gated: false,
+            members: vec![MemberSpec {
+                id: 6,
+                name: "dead-iface".to_string(),
+                next_hop: None,
+                egress_ifindex: 0,
+                weight: 100,
+                live: false,
+                eligible: false,
+                elig_tab: 0,
+                elig_bit: 0,
+            }],
+        }],
+        policies: vec![PolicySpec {
+            name: "pol".to_string(),
+            ingress_ifindexes: vec![6],
+            terms: vec![TermSpec {
+                name: "t1".to_string(),
+                src_prefixes: vec![],
+                dst_prefixes: vec![],
+                protocols: vec![],
+                src_ports: vec![],
+                dst_ports: vec![],
+                app_ids: vec![],
+                group_index: Some(0),
+            }],
+        }],
+    });
+    let mut res_drop = default_fib_resolution_19647();
+    let out_drop = apply_forwarding_groups_on_miss(
+        &forwarding,
+        &ha_state,
+        &dynamic_neighbors,
+        10,
+        6,
+        &flow,
+        dst,
+        6,
+        120,
+        &mut res_drop,
+    );
+    assert_eq!(out_drop, ForwardingGroupMissOutcome::Drop);
+}

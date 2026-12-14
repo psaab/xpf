@@ -8,10 +8,87 @@ pub(super) enum ForwardingGroupMissOutcome {
     Drop,
 }
 
+/// Resolves egress for a selected forwarding-group member (#19646).
+///
+/// - When `egress_ifindex > 0`, resolution is strictly constrained to that
+///   logical egress interface (both for interface-only members targeting
+///   `dst_ip` and for next-hop+interface members targeting `fg_nh`), including
+///   native tunnel endpoints and unresolved-neighbor `MissingNeighbor` output.
+/// - When only `next_hop` is configured (`egress_ifindex <= 0`), resolves the
+///   gateway through the dynamic FIB.
+#[inline]
+pub(super) fn resolve_member_egress(
+    forwarding: &ForwardingState,
+    ha_state: &BTreeMap<i32, HAGroupRuntime>,
+    dynamic_neighbors: &Arc<ShardedNeighborMap>,
+    now_secs: u64,
+    egress_ifindex: i32,
+    next_hop: Option<IpAddr>,
+    dst_ip: IpAddr,
+) -> ForwardingResolution {
+    if egress_ifindex > 0 {
+        if let Some(&tunnel_endpoint_id) =
+            forwarding.tunnel_endpoint_by_ifindex.get(&egress_ifindex)
+        {
+            return enforce_ha_resolution_snapshot(
+                forwarding,
+                ha_state,
+                now_secs,
+                resolve_tunnel_forwarding_resolution(
+                    forwarding,
+                    Some(dynamic_neighbors),
+                    tunnel_endpoint_id,
+                    0,
+                ),
+            );
+        }
+        let target = next_hop.unwrap_or(dst_ip);
+        if !forwarding.egress.contains_key(&egress_ifindex) {
+            return no_route_resolution(Some(target));
+        }
+        let neighbor =
+            lookup_neighbor_entry(forwarding, Some(dynamic_neighbors), egress_ifindex, target);
+        let mut resolution = ForwardingResolution {
+            disposition: if neighbor.is_some() {
+                ForwardingDisposition::ForwardCandidate
+            } else {
+                ForwardingDisposition::MissingNeighbor
+            },
+            local_ifindex: 0,
+            egress_ifindex,
+            tx_ifindex: egress_ifindex,
+            tunnel_endpoint_id: 0,
+            next_hop: Some(target),
+            neighbor_mac: neighbor.map(|entry| entry.mac),
+            src_mac: None,
+            tx_vlan_id: 0,
+            source_ifindex: 0,
+            route_mtu: 0,
+            transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
+        };
+        populate_egress_resolution(forwarding, egress_ifindex, &mut resolution);
+        return enforce_ha_resolution_snapshot(forwarding, ha_state, now_secs, resolution);
+    }
+
+    if let Some(fg_nh) = next_hop {
+        return enforce_ha_resolution_snapshot(
+            forwarding,
+            ha_state,
+            now_secs,
+            lookup_forwarding_resolution_with_dynamic(forwarding, dynamic_neighbors, fg_nh)
+                .resolution,
+        );
+    }
+
+    no_route_resolution(Some(dst_ip))
+}
+
 /// Evaluates intent-based forwarding groups on a transit session-miss FIB
 /// resolution using the resolved `logical_ingress_ifindex` (so tagged VLAN
 /// units and BVI interfaces match their own attached policies independently
-/// of the raw parent AF_XDP bind, #19647).
+/// of the raw parent AF_XDP bind, #19647) and enforcing explicit member egress
+/// resolution (#19646).
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_forwarding_groups_on_miss(
@@ -49,20 +126,21 @@ pub(super) fn apply_forwarding_groups_on_miss(
     match out.verdict {
         ForwardingVerdict::Drop => ForwardingGroupMissOutcome::Drop,
         ForwardingVerdict::Member {
-            next_hop: Some(fg_nh),
+            egress_ifindex,
+            next_hop,
             ..
         } => {
-            *resolution = enforce_ha_resolution_snapshot(
+            *resolution = resolve_member_egress(
                 forwarding,
                 ha_state,
+                dynamic_neighbors,
                 now_secs,
-                lookup_forwarding_resolution_with_dynamic(forwarding, dynamic_neighbors, fg_nh)
-                    .resolution,
+                egress_ifindex,
+                next_hop,
+                effective_resolution_target,
             );
             ForwardingGroupMissOutcome::Continue
         }
-        ForwardingVerdict::Member { next_hop: None, .. } | ForwardingVerdict::Fib => {
-            ForwardingGroupMissOutcome::Continue
-        }
+        ForwardingVerdict::Fib => ForwardingGroupMissOutcome::Continue,
     }
 }
