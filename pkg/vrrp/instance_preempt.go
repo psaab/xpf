@@ -26,6 +26,16 @@ func (vi *vrrpInstance) setDesiredPreempt(preempt bool) {
 	vi.mu.Unlock()
 }
 
+// preemptSnapshot returns both the current effective cfg.Preempt and the
+// configured desiredPreempt under vi.mu.RLock (#19654).
+func (vi *vrrpInstance) preemptSnapshot() (effective, desired bool) {
+	vi.mu.RLock()
+	effective = vi.cfg.Preempt
+	desired = vi.desiredPreempt
+	vi.mu.RUnlock()
+	return effective, desired
+}
+
 // restorePreempt sets cfg.Preempt to the configured (desired) value.
 // Called when sync hold is released to re-enable preemption.
 func (vi *vrrpInstance) restorePreempt() {

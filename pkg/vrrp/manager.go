@@ -802,9 +802,12 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 			if !ifindexChanged && (!vipSetChanged || vipUpdateBlocked) {
 				m.refreshExistingInstanceMTU(existing, key, probeMTU, buildFailReason)
 			}
+			existingPreempt, existingDesiredPreempt := existing.preemptSnapshot()
+			expectedEffectivePreempt := inst.Preempt && !m.syncHold
 			if !ifindexChanged &&
 				existing.cfg.Priority == inst.Priority &&
-				existing.cfg.Preempt == inst.Preempt &&
+				existingPreempt == expectedEffectivePreempt &&
+				existingDesiredPreempt == inst.Preempt &&
 				existing.cfg.PreemptHoldTime == inst.PreemptHoldTime &&
 				existing.cfg.AdvertiseInterval == inst.AdvertiseInterval &&
 				existing.cfg.GARPCount == inst.GARPCount &&
