@@ -788,6 +788,95 @@ EOF
 		fail=1
 	fi
 
+	# Test 13 (#19793 / ND07): unmeasurable/skewed latency never reported as measured 0 ns.
+	# 13a: Omitted .latency object => null percentiles & unavailable in Markdown.
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":1000,\"validPackets\":1000,\"dup\":0,\"corrupt\":0,\"reorder\":0,\"loss\":0}' -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" \
+		--targets "0" \
+		--max 1000 \
+		--max-iterations 1 \
+		--settle 0 \
+		--json-out "$tmp/out13a.json" \
+		--md-out "$tmp/out13a.md" \
+		--quiet
+	if jq -e '.results[0] | .latency_available == false and .latency_skewed == false and .latency_samples == 0 and .latency_negative == 0 and .latency_p50_ns == null and .latency_p99_ns == null and .latency_p999_ns == null' "$tmp/out13a.json" >/dev/null \
+		&& grep -q "| unavailable | unavailable | unavailable |" "$tmp/out13a.md"; then
+		printf "PASS  %-42s null / unavailable\n" "ND07 omitted latency is unavailable"
+	else
+		echo "FAIL  ND07 omitted latency misreported as 0 ns" >&2
+		fail=1
+	fi
+
+	# 13b: Native timestamp-disabled sink (count=0, negative=0, p*Ns=0) => unavailable.
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":1000,\"validPackets\":1000,\"dup\":0,\"corrupt\":0,\"reorder\":0,\"loss\":0,\"latency\":{\"count\":0,\"negative\":0,\"p50Ns\":0,\"p99Ns\":0,\"p999Ns\":0}}' -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" \
+		--targets "0" \
+		--max 1000 \
+		--max-iterations 1 \
+		--settle 0 \
+		--json-out "$tmp/out13b.json" \
+		--md-out "$tmp/out13b.md" \
+		--quiet
+	if jq -e '.results[0] | .latency_available == false and .latency_skewed == false and .latency_p50_ns == null and .latency_p99_ns == null and .latency_p999_ns == null' "$tmp/out13b.json" >/dev/null \
+		&& grep -q "| unavailable | unavailable | unavailable |" "$tmp/out13b.md"; then
+		printf "PASS  %-42s null / unavailable\n" "ND07 unstamped count=0 is unavailable"
+	else
+		echo "FAIL  ND07 unstamped count=0 misreported as 0 ns" >&2
+		fail=1
+	fi
+
+	# 13c: Native all-negative clock-skew sink (count=1000, negative=1000) => unavailable + skewed.
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":1000,\"validPackets\":1000,\"dup\":0,\"corrupt\":0,\"reorder\":0,\"loss\":0,\"latency\":{\"count\":1000,\"negative\":1000,\"p50Ns\":0,\"p99Ns\":0,\"p999Ns\":0}}' -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" \
+		--targets "0" \
+		--max 1000 \
+		--max-iterations 1 \
+		--settle 0 \
+		--json-out "$tmp/out13c.json" \
+		--md-out "$tmp/out13c.md" \
+		--quiet
+	if jq -e '.results[0] | .latency_available == false and .latency_skewed == true and .latency_samples == 1000 and .latency_negative == 1000 and .latency_p50_ns == null and .latency_p99_ns == null and .latency_p999_ns == null' "$tmp/out13c.json" >/dev/null \
+		&& grep -q "| unavailable (skewed) |" "$tmp/out13c.md"; then
+		printf "PASS  %-42s null / unavailable (skewed)\n" "ND07 all-negative skew is unavailable"
+	else
+		echo "FAIL  ND07 all-negative skew misreported as 0 ns" >&2
+		fail=1
+	fi
+
+	# 13d: Partially skewed sink surfaces skew while retaining numeric percentiles.
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":1000,\"validPackets\":1000,\"dup\":0,\"corrupt\":0,\"reorder\":0,\"loss\":0,\"latency\":{\"count\":1000,\"negative\":5,\"p50Ns\":12000,\"p99Ns\":28000,\"p999Ns\":45000}}' -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" \
+		--targets "0" \
+		--max 1000 \
+		--max-iterations 1 \
+		--settle 0 \
+		--json-out "$tmp/out13d.json" \
+		--md-out "$tmp/out13d.md" \
+		--quiet
+	if jq -e '.results[0] | .latency_available == true and .latency_skewed == true and .latency_samples == 1000 and .latency_negative == 5 and .latency_p50_ns == 12000 and .latency_p99_ns == 28000 and .latency_p999_ns == 45000' "$tmp/out13d.json" >/dev/null \
+		&& grep -q "| 12000 (skewed) |" "$tmp/out13d.md"; then
+		printf "PASS  %-42s 12000 (skewed)\n" "ND07 partial skew surfaced explicitly"
+	else
+		echo "FAIL  ND07 partial skew check failed" >&2
+		fail=1
+	fi
+
+	# 13e: Populated non-negative control retains numeric percentiles and skewed=false.
+	if jq -e '.results[0] | .latency_available == true and .latency_skewed == false and .latency_samples == 1000 and .latency_negative == 0 and .latency_p50_ns == 10000 and .latency_p99_ns == 20000 and .latency_p999_ns == 30000' "$tmp/out8b.json" >/dev/null; then
+		printf "PASS  %-42s 10000/20000/30000 ok\n" "ND07 healthy latency control preserved"
+	else
+		echo "FAIL  ND07 healthy latency control failed" >&2
+		fail=1
+	fi
+
 	if [ "$fail" -eq 0 ]; then
 		echo "ndr-bench selftest: ALL CHECKS PASSED"
 	else
@@ -896,7 +985,8 @@ RATE_OUT=""
 		fi
 	fi
 
-	local sent secs valid dup corrupt foreign reorder loss p50 p99 p999
+	local sent secs valid dup corrupt foreign reorder loss
+	local lat_present lat_cnt lat_neg p50 p99 p999
 	sent=$(jq -r '.sentPackets // 0' "$TMP/gen.json")
 	secs=$(jq -r '.seconds // 0' "$TMP/gen.json")
 	dup=$(jq -r '.dup // 0' "$TMP/sink.json")
@@ -922,15 +1012,28 @@ RATE_OUT=""
 	else
 		die "sink JSON at ${pps} pps missing validPackets and recvPackets"
 	fi
-	p50=$(jq -r '.latency.p50Ns // 0' "$TMP/sink.json")
-	p99=$(jq -r '.latency.p99Ns // 0' "$TMP/sink.json")
-	p999=$(jq -r '.latency.p999Ns // 0' "$TMP/sink.json")
+	if jq -e '.latency != null and (.latency | type) == "object"' "$TMP/sink.json" >/dev/null 2>&1; then
+		lat_present=1
+		lat_cnt=$(jq -r '.latency.count // 0' "$TMP/sink.json")
+		lat_neg=$(jq -r '.latency.negative // 0' "$TMP/sink.json")
+		p50=$(jq -r '.latency.p50Ns // 0' "$TMP/sink.json")
+		p99=$(jq -r '.latency.p99Ns // 0' "$TMP/sink.json")
+		p999=$(jq -r '.latency.p999Ns // 0' "$TMP/sink.json")
+	else
+		lat_present=0
+		lat_cnt=0
+		lat_neg=0
+		p50=0
+		p99=0
+		p999=0
+	fi
 
 	local count_err
 	count_err=$(awk -v sent="$sent" -v secs="$secs" -v valid="$valid" -v dup="$dup" \
-	    -v corrupt="$corrupt" -v foreign="$foreign" -v reorder="$reorder" -v loss="$loss" '
+	    -v corrupt="$corrupt" -v foreign="$foreign" -v reorder="$reorder" -v loss="$loss" \
+	    -v lat_cnt="$lat_cnt" -v lat_neg="$lat_neg" '
 	BEGIN {
-		if (sent < 0 || secs < 0 || valid < 0 || dup < 0 || corrupt < 0 || foreign < 0 || reorder < 0 || loss < 0) {
+		if (sent < 0 || secs < 0 || valid < 0 || dup < 0 || corrupt < 0 || foreign < 0 || reorder < 0 || loss < 0 || lat_cnt < 0 || lat_neg < 0) {
 			printf "negative counter(s) in probe report"
 			exit 0
 		}
@@ -952,6 +1055,7 @@ RATE_OUT=""
 	PROBE_OUT=$(awk -v sent="$sent" -v secs="$secs" -v valid="$valid" -v dup="$dup" \
 	    -v corrupt="$corrupt" -v reorder="$reorder" -v loss="$loss" \
 	    -v pps="$pps" -v tol="$tol" -v gtol="$GEN_TOLERANCE" \
+	    -v lat_present="$lat_present" -v lat_cnt="$lat_cnt" -v lat_neg="$lat_neg" \
 	    -v p50="$p50" -v p99="$p99" -v p999="$p999" '
 	BEGIN {
 		unique_valid = valid - dup
@@ -963,8 +1067,21 @@ RATE_OUT=""
 		if (achieved < pps * (1.0 - gtol/100.0)) verdict = "gen-limited"
 		else if (corrupt > 0 || lossPct > tol)   verdict = "lossy"
 		else                                     verdict = "clean"
-		printf "%s %.6f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f\n",
-			verdict, lossPct, achieved, sent, valid, total_loss, corrupt, reorder, p50, p99, p999
+		lat_skew = (lat_neg > 0) ? "true" : "false"
+		if (lat_present == 1 && lat_cnt > 0 && lat_neg < lat_cnt) {
+			lat_avail = "true"
+			p50_s = sprintf("%.0f", p50)
+			p99_s = sprintf("%.0f", p99)
+			p999_s = sprintf("%.0f", p999)
+		} else {
+			lat_avail = "false"
+			p50_s = "null"
+			p99_s = "null"
+			p999_s = "null"
+		}
+		printf "%s %.6f %.0f %.0f %.0f %.0f %.0f %.0f %s %s %s %.0f %.0f %s %s\n",
+			verdict, lossPct, achieved, sent, valid, total_loss, corrupt, reorder,
+			p50_s, p99_s, p999_s, lat_cnt, lat_neg, lat_avail, lat_skew
 	}')
 }
 
@@ -974,7 +1091,8 @@ run_search() {
 	local gen_bound=false ceiling_met=false lossless_ceiling=false floor_failed=false
 	local has_passing_probe=false converged=false stop_reason=""
 	local iter=0
-	local best_p50=0 best_p99=0 best_p999=0 best_loss_pct="0"
+	local best_p50="null" best_p99="null" best_p999="null" best_loss_pct="0"
+	local best_lat_cnt=0 best_lat_neg=0 best_lat_avail=false best_lat_skew=false
 	local probes_file="$TMP/probes_${profile}_${tol}.jsonl"
 	: >"$probes_file"
 
@@ -982,20 +1100,36 @@ run_search() {
 		local rate=$1 cur_iter=$2
 		local worst="clean" t
 		local verdict lossPct achieved sent valid loss corrupt reorder p50 p99 p999
-		local rep_ach=0 rep_min_ach="" rep_p50=0 rep_p99=0 rep_p999=0 rep_loss="-1" rep_zero_loss=1
+		local lat_cnt lat_neg lat_avail lat_skew
+		local rep_ach=0 rep_min_ach="" rep_p50="null" rep_p99="null" rep_p999="null" rep_loss="-1" rep_zero_loss=1
+		local rep_lat_cnt=0 rep_lat_neg=0 rep_lat_avail=false rep_lat_skew=false rep_any_skew=false
 		for ((t = 1; t <= REPEAT; t++)); do
 			probe_once "$profile" "$tol" "$rate"
-			read -r verdict lossPct achieved sent valid loss corrupt reorder p50 p99 p999 <<<"$PROBE_OUT"
+			read -r verdict lossPct achieved sent valid loss corrupt reorder p50 p99 p999 lat_cnt lat_neg lat_avail lat_skew <<<"$PROBE_OUT"
 			if [ "$loss" != "0" ] || [ "$corrupt" != "0" ]; then
 				rep_zero_loss=0
+			fi
+			if [ "$lat_skew" = "true" ]; then
+				rep_any_skew=true
 			fi
 			if [ -z "$rep_min_ach" ] || [ "$achieved" -lt "$rep_min_ach" ]; then
 				rep_min_ach=$achieved
 			fi
-			log "$(printf "  [profile=%-4s tol=%-5s iter=%2d] %9d pps trial %d/%d got=%-9s valid=%-9s loss=%-7s (%7.4f%%) p99=%sns [%s]" \
-				"$profile" "$tol" "$cur_iter" "$rate" "$t" "$REPEAT" "$achieved" "$valid" "$loss" "$lossPct" "$p99" "$verdict")"
+			local p99_disp
+			if [ "$lat_avail" = "true" ]; then
+				p99_disp="${p99}ns"
+			else
+				p99_disp="unavailable"
+			fi
+			[ "$lat_skew" = "true" ] && p99_disp="${p99_disp}(skewed)"
+			log "$(printf "  [profile=%-4s tol=%-5s iter=%2d] %9d pps trial %d/%d got=%-9s valid=%-9s loss=%-7s (%7.4f%%) p99=%s [%s]" \
+				"$profile" "$tol" "$cur_iter" "$rate" "$t" "$REPEAT" "$achieved" "$valid" "$loss" "$lossPct" "$p99_disp" "$verdict")"
 			if [ -n "$CSV_OUT" ]; then
-				echo "${profile},${tol},${cur_iter},${rate},${t},${achieved},${sent},${valid},${loss},${corrupt},${reorder},${lossPct},${p50},${p99},${p999},${verdict}" >>"$CSV_OUT"
+				local csv_p50="$p50" csv_p99="$p99" csv_p999="$p999"
+				if [ "$lat_avail" != "true" ]; then
+					csv_p50="unavailable"; csv_p99="unavailable"; csv_p999="unavailable"
+				fi
+				echo "${profile},${tol},${cur_iter},${rate},${t},${achieved},${sent},${valid},${loss},${corrupt},${reorder},${lossPct},${csv_p50},${csv_p99},${csv_p999},${verdict}" >>"$CSV_OUT"
 			fi
 			jq -nc \
 				--argjson iter "$cur_iter" \
@@ -1011,8 +1145,12 @@ run_search() {
 				--argjson p50Ns "$p50" \
 				--argjson p99Ns "$p99" \
 				--argjson p999Ns "$p999" \
+				--argjson latCount "$lat_cnt" \
+				--argjson latNegative "$lat_neg" \
+				--argjson latAvailable "$lat_avail" \
+				--argjson latSkewed "$lat_skew" \
 				--arg verdict "$verdict" \
-				'{iteration:$iter,pps:$pps,trial:$trial,achievedPps:$achievedPps,sentPackets:$sentPackets,validPackets:$validPackets,loss:$loss,corrupt:$corrupt,reorder:$reorder,lossPct:$lossPct,p50Ns:$p50Ns,p99Ns:$p99Ns,p999Ns:$p999Ns,verdict:$verdict}' >>"$probes_file"
+				'{iteration:$iter,pps:$pps,trial:$trial,achievedPps:$achievedPps,sentPackets:$sentPackets,validPackets:$validPackets,loss:$loss,corrupt:$corrupt,reorder:$reorder,lossPct:$lossPct,p50Ns:$p50Ns,p99Ns:$p99Ns,p999Ns:$p999Ns,latencyCount:$latCount,latencyNegative:$latNegative,latencyAvailable:$latAvailable,latencySkewed:$latSkewed,verdict:$verdict}' >>"$probes_file"
 			local take=0
 			if [ "$verdict" = "gen-limited" ]; then
 				worst="gen-limited"
@@ -1029,26 +1167,31 @@ run_search() {
 			fi
 			if [ "$take" -eq 1 ]; then
 				rep_ach=$achieved; rep_p50=$p50; rep_p99=$p99; rep_p999=$p999; rep_loss=$lossPct
+				rep_lat_cnt=$lat_cnt; rep_lat_neg=$lat_neg; rep_lat_avail=$lat_avail; rep_lat_skew=$lat_skew
 			fi
 		done
 		if [ "$worst" = "clean" ] && [ -n "$rep_min_ach" ]; then
 			rep_ach=$rep_min_ach
 		fi
-		RATE_OUT="$worst $rep_ach $rep_p50 $rep_p99 $rep_p999 $rep_loss $rep_zero_loss"
+		if [ "$rep_any_skew" = "true" ]; then
+			rep_lat_skew=true
+		fi
+		RATE_OUT="$worst $rep_ach $rep_p50 $rep_p99 $rep_p999 $rep_loss $rep_zero_loss $rep_lat_cnt $rep_lat_neg $rep_lat_avail $rep_lat_skew"
 	}
 
-	local verdict achieved p50 p99 p999 loss_pct zero_loss
+	local verdict achieved p50 p99 p999 loss_pct zero_loss lat_cnt lat_neg lat_avail lat_skew
 
 	# If --min > 0, verify the floor rate actually passes before bisecting.
 	if [ "$lo" -gt 0 ]; then
 		iter=1
 		run_rate "$lo" "$iter"
-		read -r verdict achieved p50 p99 p999 loss_pct zero_loss <<<"$RATE_OUT"
+		read -r verdict achieved p50 p99 p999 loss_pct zero_loss lat_cnt lat_neg lat_avail lat_skew <<<"$RATE_OUT"
 		if [ "$verdict" = "clean" ]; then
 			best_req=$lo
 			best_ach=$achieved
 			has_passing_probe=true
 			best_p50=$p50; best_p99=$p99; best_p999=$p999; best_loss_pct=$loss_pct
+			best_lat_cnt=$lat_cnt; best_lat_neg=$lat_neg; best_lat_avail=$lat_avail; best_lat_skew=$lat_skew
 		else
 			floor_failed=true
 			[ "$verdict" = "gen-limited" ] && gen_bound=true
@@ -1059,7 +1202,7 @@ run_search() {
 	if [ "$floor_failed" = "false" ] && [ "$iter" -lt "$MAX_ITERATIONS" ]; then
 		iter=$((iter + 1))
 		run_rate "$hi" "$iter"
-		read -r verdict achieved p50 p99 p999 loss_pct zero_loss <<<"$RATE_OUT"
+		read -r verdict achieved p50 p99 p999 loss_pct zero_loss lat_cnt lat_neg lat_avail lat_skew <<<"$RATE_OUT"
 		case $verdict in
 			clean)
 				best_req=$hi
@@ -1071,6 +1214,7 @@ run_search() {
 					lossless_ceiling=true
 				fi
 				best_p50=$p50; best_p99=$p99; best_p999=$p999; best_loss_pct=$loss_pct
+				best_lat_cnt=$lat_cnt; best_lat_neg=$lat_neg; best_lat_avail=$lat_avail; best_lat_skew=$lat_skew
 				;;
 			gen-limited)
 				gen_bound=true
@@ -1096,7 +1240,7 @@ run_search() {
 			[ "$mid" -le "$lo" ] && break
 			iter=$((iter + 1))
 			run_rate "$mid" "$iter"
-			read -r verdict achieved p50 p99 p999 loss_pct zero_loss <<<"$RATE_OUT"
+			read -r verdict achieved p50 p99 p999 loss_pct zero_loss lat_cnt lat_neg lat_avail lat_skew <<<"$RATE_OUT"
 			case $verdict in
 				clean)
 					lo=$mid
@@ -1104,6 +1248,7 @@ run_search() {
 					best_ach=$achieved
 					has_passing_probe=true
 					best_p50=$p50; best_p99=$p99; best_p999=$p999; best_loss_pct=$loss_pct
+					best_lat_cnt=$lat_cnt; best_lat_neg=$lat_neg; best_lat_avail=$lat_avail; best_lat_skew=$lat_skew
 					;;
 				gen-limited)
 					hi=$mid
@@ -1168,6 +1313,10 @@ run_search() {
 		--argjson p50 "$best_p50" \
 		--argjson p99 "$best_p99" \
 		--argjson p999 "$best_p999" \
+		--argjson lat_cnt "$best_lat_cnt" \
+		--argjson lat_neg "$best_lat_neg" \
+		--argjson lat_avail "$best_lat_avail" \
+		--argjson lat_skew "$best_lat_skew" \
 		--argjson loss_pct "$best_loss_pct" \
 		--slurpfile probes "$probes_file" \
 		'{
@@ -1193,6 +1342,10 @@ run_search() {
 			latency_p50_ns: $p50,
 			latency_p99_ns: $p99,
 			latency_p999_ns: $p999,
+			latency_samples: $lat_cnt,
+			latency_negative: $lat_neg,
+			latency_available: $lat_avail,
+			latency_skewed: $lat_skew,
 			probes: $probes
 		}'
 }
@@ -1228,7 +1381,16 @@ SUMMARY_MD="$TMP/summary.md"
 	echo ""
 	echo "| Profile | Metric | Loss Tol (%) | Req (pps) | Achieved (pps) | Achieved (Mpps) | Iters | p50 (ns) | p99 (ns) | p99.9 (ns) | Status |"
 	echo "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |"
-	jq -r '.results[] |
+	jq -r '
+		def fmt_lat(v):
+			if (.latency_available | not) then
+				(if .latency_skewed then "unavailable (skewed)" else "unavailable" end)
+			elif .latency_skewed then
+				"\(v) (skewed)"
+			else
+				(v | tostring)
+			end;
+		.results[] |
 		[
 			.profile,
 			.metric,
@@ -1237,9 +1399,9 @@ SUMMARY_MD="$TMP/summary.md"
 			(.achieved_rate_pps | tostring),
 			(.rate_mpps | tostring),
 			(.iterations | tostring),
-			(.latency_p50_ns | tostring),
-			(.latency_p99_ns | tostring),
-			(.latency_p999_ns | tostring),
+			fmt_lat(.latency_p50_ns),
+			fmt_lat(.latency_p99_ns),
+			fmt_lat(.latency_p999_ns),
 			.stop_reason
 		] | "| " + join(" | ") + " |"' "$SUMMARY_JSON"
 } >"$SUMMARY_MD"
