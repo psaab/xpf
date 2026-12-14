@@ -499,6 +499,15 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 	var firstErr error
 
 	countryDest, asnDest := resolveAutoPaths(cfg)
+	willDownloadCountry := countryDest != "" && (cfg.Provider != ProviderCustom || cfg.URL != "")
+	willDownloadASN := cfg.Provider != ProviderIPinfo && asnDest != "" && (cfg.Provider != ProviderCustom || cfg.ASNURL != "")
+	// #19714: refuse before network/file mutation if two independent downloads
+	// resolve to the same destination path.
+	if willDownloadCountry && willDownloadASN && filepath.Clean(countryDest) == filepath.Clean(asnDest) {
+		err := fmt.Errorf("country-db and asn-db resolve to the same download destination %q", filepath.Clean(countryDest))
+		m.recordError(err)
+		return err
+	}
 	cScope := etagScope{provider: cfg.Provider, url: cfg.URL, dest: countryDest}
 	if cETagScope != cScope || !statFileStamp(countryDest).valid {
 		cETag = ""
@@ -507,7 +516,7 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 	if aETagScope != aScope || !statFileStamp(asnDest).valid {
 		aETag = ""
 	}
-	if countryDest != "" && (cfg.Provider != ProviderCustom || cfg.URL != "") {
+	if willDownloadCountry {
 		res, err := DownloadWithFallback(ctx, DownloadRequest{
 			Provider:       cfg.Provider,
 			URL:            cfg.URL,

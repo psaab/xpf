@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -126,7 +127,59 @@ func validateGeoIPStrict(cfg *Config) error {
 			return fmt.Errorf("services geoip auto-update asn-sha256: %w", err)
 		}
 	}
+	if err := validateGeoIPDownloadDestinations(cfg.Services.GeoIP); err != nil {
+		return err
+	}
 	return nil
+}
+
+// validateGeoIPDownloadDestinations rejects configurations where two separate
+// auto-updated GeoIP products (country and ASN) resolve to the same destination
+// path (#19714). Combined local files (no dual download) and IPinfo combined
+// downloads remain permitted.
+func validateGeoIPDownloadDestinations(g *GeoIPConfig) error {
+	if g == nil || g.AutoUpdate == nil {
+		return nil
+	}
+	au := g.AutoUpdate
+	if au.Provider == "ipinfo" {
+		return nil
+	}
+	willDownloadCountry := au.Provider != "custom" || au.URL != ""
+	willDownloadASN := au.Provider != "custom" || au.ASNURL != ""
+	if !willDownloadCountry || !willDownloadASN {
+		return nil
+	}
+	const defaultStateDir = "/var/lib/xpf/geoip"
+	cDest := g.CountryDB
+	if cDest == "" {
+		cDest = filepath.Join(defaultStateDir, defaultGeoIPFileName(au.Provider, false))
+	}
+	aDest := g.ASNDB
+	if aDest == "" {
+		aDest = filepath.Join(defaultStateDir, defaultGeoIPFileName(au.Provider, true))
+	}
+	if filepath.Clean(cDest) == filepath.Clean(aDest) {
+		return fmt.Errorf("services geoip: country-db and asn-db resolve to the same download destination %q (separate country and ASN downloads must use distinct paths)", filepath.Clean(cDest))
+	}
+	return nil
+}
+
+func defaultGeoIPFileName(provider string, asn bool) string {
+	switch provider {
+	case "ipinfo":
+		return "ipinfo-lite.mmdb"
+	case "maxmind":
+		if asn {
+			return "GeoLite2-ASN.mmdb"
+		}
+		return "GeoLite2-Country.mmdb"
+	default:
+		if asn {
+			return "dbip-asn-lite.mmdb"
+		}
+		return "dbip-country-lite.mmdb"
+	}
 }
 
 func isValidSHA256Hex(s string) bool {
