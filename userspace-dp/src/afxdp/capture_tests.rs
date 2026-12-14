@@ -35,12 +35,7 @@ fn build_eth_ipv4_udp(
     pkt
 }
 
-fn build_raw_ipv6_tcp(
-    src: [u8; 16],
-    dst: [u8; 16],
-    sport: u16,
-    dport: u16,
-) -> Vec<u8> {
+fn build_raw_ipv6_tcp(src: [u8; 16], dst: [u8; 16], sport: u16, dport: u16) -> Vec<u8> {
     let mut pkt = Vec::with_capacity(60);
     pkt.extend_from_slice(&[0x60, 0, 0, 0]);
     pkt.extend_from_slice(&20u16.to_be_bytes());
@@ -61,7 +56,16 @@ fn spsc_ring_preserves_order_bounds_and_drop_accounting() {
 
     for i in 0..10u32 {
         let payload = vec![i as u8; 64];
-        let pushed = ring.push(1_700_000_000, i * 1000, 12, 1, CAP_DIR_RX, LINKTYPE_ETHERNET, 64, &payload);
+        let pushed = ring.push(
+            1_700_000_000,
+            i * 1000,
+            12,
+            1,
+            CAP_DIR_RX,
+            LINKTYPE_ETHERNET,
+            64,
+            &payload,
+        );
         if i < 8 {
             assert!(pushed, "slot {i} should fit");
         } else {
@@ -83,7 +87,16 @@ fn spsc_ring_preserves_order_bounds_and_drop_accounting() {
     }
 
     // Wrap-around push after partial drain.
-    assert!(ring.push(1_700_000_001, 99, 12, 1, CAP_DIR_TX, LINKTYPE_ETHERNET, 13, &[0xab; 13]));
+    assert!(ring.push(
+        1_700_000_001,
+        99,
+        12,
+        1,
+        CAP_DIR_TX,
+        LINKTYPE_ETHERNET,
+        13,
+        &[0xab; 13]
+    ));
     drained.clear();
     let got2 = ring.drain_into(&mut drained, 16);
     assert_eq!(got2, 4);
@@ -93,7 +106,14 @@ fn spsc_ring_preserves_order_bounds_and_drop_accounting() {
 
 #[test]
 fn capture_filter_matches_vlan_ipv4_ipv6_and_tunnel_inner() {
-    let vlan_pkt = build_eth_ipv4_udp(Some(100), [10, 0, 1, 10], [198, 51, 100, 20], 40000, 443, b"hello");
+    let vlan_pkt = build_eth_ipv4_udp(
+        Some(100),
+        [10, 0, 1, 10],
+        [198, 51, 100, 20],
+        40000,
+        443,
+        b"hello",
+    );
 
     let mut f = CaptureFilter::default();
     f.proto = 17;
@@ -126,7 +146,9 @@ fn capture_hub_auto_disarms_on_budget_timeout_and_lease_expiry() {
     cfg.max_packets = 2;
     cfg.timeout_secs = 10;
     cfg.snaplen = 64;
-    let id = hub.arm(cfg, 2, 1_000_000_000).expect("initial arm succeeds");
+    let id = hub
+        .arm(cfg, 2, 1_000_000_000)
+        .expect("initial arm succeeds");
     assert!(id > 0);
     assert!(hub.is_armed());
     // Concurrent arm while active and unexpired must fail closed.
@@ -146,7 +168,10 @@ fn capture_hub_auto_disarms_on_budget_timeout_and_lease_expiry() {
     assert!(!hub.capture_packet(0, 7, 0, CAP_DIR_RX, LINKTYPE_ETHERNET, &pkt, 1_300_000_000));
 
     // Wrong session_id must fail closed on drain.
-    assert!(hub.drain_with_mask(Some(id + 99), 16, 1_400_000_000, None).is_err());
+    assert!(
+        hub.drain_with_mask(Some(id + 99), 16, 1_400_000_000, None)
+            .is_err()
+    );
 
     let drained = hub
         .drain_with_mask(Some(id), 16, 1_400_000_000, None)
@@ -160,7 +185,8 @@ fn capture_hub_auto_disarms_on_budget_timeout_and_lease_expiry() {
     cfg2.max_packets = 100;
     cfg2.timeout_secs = 60;
     cfg2.lease_timeout_ns = 2_000_000_000;
-    hub.arm(cfg2, 1, 10_000_000_000).expect("second arm after disarm");
+    hub.arm(cfg2, 1, 10_000_000_000)
+        .expect("second arm after disarm");
     assert!(hub.is_armed());
     assert!(!hub.capture_packet(0, 7, 0, CAP_DIR_RX, LINKTYPE_ETHERNET, &pkt, 12_500_000_000));
     assert!(!hub.is_armed());
@@ -176,10 +202,26 @@ fn capture_drain_is_fair_round_robin_across_workers() {
     let pkt = build_eth_ipv4_udp(None, [10, 1, 1, 1], [10, 2, 2, 2], 1234, 5678, b"fair");
     // Flood worker 0 with 20 packets and worker 1 with 4 packets.
     for i in 0..20u64 {
-        assert!(hub.capture_packet(0, 7, 0, CAP_DIR_RX, LINKTYPE_ETHERNET, &pkt, 1_000_000_000 + i));
+        assert!(hub.capture_packet(
+            0,
+            7,
+            0,
+            CAP_DIR_RX,
+            LINKTYPE_ETHERNET,
+            &pkt,
+            1_000_000_000 + i
+        ));
     }
     for i in 0..4u64 {
-        assert!(hub.capture_packet(1, 8, 1, CAP_DIR_RX, LINKTYPE_ETHERNET, &pkt, 1_000_000_100 + i));
+        assert!(hub.capture_packet(
+            1,
+            8,
+            1,
+            CAP_DIR_RX,
+            LINKTYPE_ETHERNET,
+            &pkt,
+            1_000_000_100 + i
+        ));
     }
     // Drain only 4 packets: fair quota must include packets from BOTH worker 0 (ifindex 7) and worker 1 (ifindex 8).
     let drained = hub
@@ -213,7 +255,9 @@ fn pcapng_and_pcap_encoders_emit_valid_blocks() {
         data: vec![0x45; 40],
     };
 
-    let ng = encode_pcapng(&[pkt1.clone(), pkt2.clone()], 2048, |ifidx| format!("if{ifidx}"));
+    let ng = encode_pcapng(&[pkt1.clone(), pkt2.clone()], 2048, |ifidx| {
+        format!("if{ifidx}")
+    });
     // Walk every PCAPNG block and verify block_type, alignment, and matching trailing length.
     let mut off = 0usize;
     let mut block_types = Vec::new();
@@ -223,22 +267,92 @@ fn pcapng_and_pcap_encoders_emit_valid_blocks() {
         let blen = u32::from_le_bytes(ng[off + 4..off + 8].try_into().unwrap()) as usize;
         assert!(blen >= 12 && blen % 4 == 0, "invalid block len {blen}");
         assert!(off + blen <= ng.len(), "block exceeds buffer");
-        let trailer = u32::from_le_bytes(ng[off + blen - 4..off + blen].try_into().unwrap()) as usize;
-        assert_eq!(blen, trailer, "leading and trailing block lengths must match");
+        let trailer =
+            u32::from_le_bytes(ng[off + blen - 4..off + blen].try_into().unwrap()) as usize;
+        assert_eq!(
+            blen, trailer,
+            "leading and trailing block lengths must match"
+        );
         block_types.push(btype);
         off += blen;
     }
     // SHB, IDB(if5), EPB(pkt1), IDB(if9), EPB(pkt2)
     assert_eq!(
         block_types,
-        vec![0x0a0d_0d0a, 0x0000_0001, 0x0000_0006, 0x0000_0001, 0x0000_0006]
+        vec![
+            0x0a0d_0d0a,
+            0x0000_0001,
+            0x0000_0006,
+            0x0000_0001,
+            0x0000_0006
+        ]
     );
     // Comment string is embedded in EPB options.
-    assert!(ng.windows(b"iface=if5 dir=rx queue=2".len()).any(|w| w == b"iface=if5 dir=rx queue=2"));
-    assert!(ng.windows(b"iface=if9 dir=tunnel-in queue=0".len()).any(|w| w == b"iface=if9 dir=tunnel-in queue=0"));
+    assert!(
+        ng.windows(b"iface=if5 dir=rx queue=2".len())
+            .any(|w| w == b"iface=if5 dir=rx queue=2")
+    );
+    assert!(
+        ng.windows(b"iface=if9 dir=tunnel-in queue=0".len())
+            .any(|w| w == b"iface=if9 dir=tunnel-in queue=0")
+    );
 
     // Standard nanosecond PCAP header + record check.
     let pcap = encode_pcap(&[pkt1], 2048, LINKTYPE_ETHERNET as u32);
     assert_eq!(&pcap[0..4], &0xa1b2_3c4du32.to_le_bytes());
     assert_eq!(pcap.len(), 24 + 16 + 64);
+}
+
+#[test]
+fn capture_port_filter_rejects_non_initial_ipv4_fragments_19688() {
+    // Initial fragment (MF=1, frag_offset=0) carrying a real UDP header (51820 -> 51820).
+    let mut first_frag = build_eth_ipv4_udp(
+        None,
+        [198, 51, 100, 1],
+        [198, 51, 100, 2],
+        51820,
+        51820,
+        b"first-frag-payload",
+    );
+    // Set MF flag (0x2000) with fragment offset 0 at IPv4 bytes [6..8] (Eth off 14+6=20).
+    first_frag[20..22].copy_from_slice(&0x2000u16.to_be_bytes());
+
+    // Non-initial fragment (frag_offset=185) whose first 4 payload bytes happen
+    // to encode the filtered ports 51820 / 51820.
+    let mut later_frag = build_eth_ipv4_udp(
+        None,
+        [198, 51, 100, 1],
+        [198, 51, 100, 2],
+        51820,
+        51820,
+        b"later-frag-payload",
+    );
+    later_frag[20..22].copy_from_slice(&0x00b9u16.to_be_bytes());
+
+    let mut port_filter = CaptureFilter::default();
+    port_filter.proto = 17;
+    port_filter.port = 51820;
+    assert!(
+        port_filter.matches_l2(&first_frag),
+        "initial IPv4 fragment carries real L4 header and must match"
+    );
+    assert!(
+        !port_filter.matches_l2(&later_frag),
+        "non-initial IPv4 fragment payload must not be read as UDP ports"
+    );
+    // Same check on raw tunnel-inner IPv4.
+    assert!(port_filter.matches_inner_ip(&first_frag[14..]));
+    assert!(!port_filter.matches_inner_ip(&later_frag[14..]));
+
+    // src_port / dst_port variants must also reject non-initial fragments.
+    let mut dport_filter = CaptureFilter::default();
+    dport_filter.dst_port = 51820;
+    assert!(!dport_filter.matches_l2(&later_frag));
+
+    // Port-free IP + protocol capture still matches both initial and later fragments.
+    let mut proto_only = CaptureFilter::default();
+    proto_only.proto = 17;
+    proto_only.host = CapturePrefixFilter::parse("198.51.100.2/32").unwrap();
+    assert!(proto_only.matches_l2(&first_frag));
+    assert!(proto_only.matches_l2(&later_frag));
 }

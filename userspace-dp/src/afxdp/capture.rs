@@ -345,6 +345,13 @@ impl CaptureFilter {
         if self.dst.active && !self.dst.matches_v4(dst) {
             return false;
         }
+        // Non-initial IPv4 fragments carry payload bytes rather than an L4
+        // header (#19688). Keep IP/protocol-only captures intact, but never
+        // interpret fragment payload bytes as TCP/UDP ports.
+        let frag_offset = u16::from_be_bytes([data[off + 6], data[off + 7]]) & 0x1fff;
+        if frag_offset != 0 {
+            return !self.has_port_filter();
+        }
         self.matches_l4_ports(data, off + ihl, proto)
     }
 
@@ -376,8 +383,13 @@ impl CaptureFilter {
     }
 
     #[inline]
+    fn has_port_filter(&self) -> bool {
+        self.port != 0 || self.src_port != 0 || self.dst_port != 0
+    }
+
+    #[inline]
     fn matches_l4_ports(&self, data: &[u8], l4_off: usize, proto: u8) -> bool {
-        if self.port == 0 && self.src_port == 0 && self.dst_port == 0 {
+        if !self.has_port_filter() {
             return true;
         }
         if proto != 6 && proto != 17 {
@@ -819,9 +831,15 @@ impl CaptureHub {
         for _ in 0..workers {
             rings.push(Arc::new(CaptureWorkerRing::new(ring_capacity)));
         }
-        let mut session_id = self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let mut session_id = self
+            .generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
         if session_id == 0 {
-            session_id = self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            session_id = self
+                .generation
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
         }
         let active = Arc::new(ActiveCapture {
             session_id,
@@ -1168,12 +1186,12 @@ fn wall_clock_unix_ns() -> (u64, u32) {
 #[path = "capture_encode.rs"]
 mod encode;
 
-#[allow(unused_imports)]
-pub(crate) use encode::{encode_pcap, encode_pcapng, format_ip_bytes, parse_proto_filter};
 pub(in crate::afxdp) use encode::{
     capture_tunnel_inner_out, capture_tx_exact_local_batch, capture_tx_exact_prepared_batch,
     capture_tx_local_batch, capture_tx_prepared_batch,
 };
+#[allow(unused_imports)]
+pub(crate) use encode::{encode_pcap, encode_pcapng, format_ip_bytes, parse_proto_filter};
 
 #[cfg(test)]
 #[path = "capture_tests.rs"]
