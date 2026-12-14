@@ -39,8 +39,18 @@ type ipsecPeerFailoverState struct {
 // sole arm/disarm authority so background ticks never race arm/disarm on HA RG
 // transitions.
 func (d *Daemon) syncIPsecPeerFailoverLoop(prepared *config.IPsecConfig, passive map[string]bool) {
-	if d.ipsec == nil || d.isResetting() || d.applyFencedForBackground() || d.inBootstrap() ||
-		len(d.ipsec.MultiAddrTargets(prepared, passive)) == 0 {
+	if d.ipsec == nil {
+		d.disarmIPsecPeerFailoverLoop()
+		return
+	}
+	if d.isResetting() || d.applyFencedForBackground() || d.inBootstrap() {
+		d.ipsec.PrunePeerFailoverTargets(nil)
+		d.disarmIPsecPeerFailoverLoop()
+		return
+	}
+	targets := d.ipsec.MultiAddrTargets(prepared, passive)
+	d.ipsec.PrunePeerFailoverTargets(targets)
+	if len(targets) == 0 {
 		d.disarmIPsecPeerFailoverLoop()
 		return
 	}
@@ -66,6 +76,7 @@ func (d *Daemon) resyncIPsecPeerFailoverAfterFailedReset() {
 		cfg = d.ipsecLoadedCfg.Load()
 	}
 	if cfg == nil || len(cfg.Security.IPsec.VPNs) == 0 {
+		d.ipsec.PrunePeerFailoverTargets(nil)
 		d.disarmIPsecPeerFailoverLoop()
 		return
 	}
@@ -214,6 +225,7 @@ func (d *Daemon) tryIPsecPeerFailoverTick(ctx context.Context) {
 		cfg = d.ipsecLoadedCfg.Load()
 	}
 	if cfg == nil || len(cfg.Security.IPsec.VPNs) == 0 {
+		d.ipsec.PrunePeerFailoverTargets(nil)
 		return
 	}
 	prepared := d.ipsecPeerFailover.lastAppliedPrepared
@@ -222,6 +234,7 @@ func (d *Daemon) tryIPsecPeerFailoverTick(ctx context.Context) {
 	}
 	passive := d.passiveIPsecVPNs(cfg)
 	if len(d.ipsec.MultiAddrTargets(prepared, passive)) == 0 {
+		d.ipsec.PrunePeerFailoverTargets(nil)
 		return
 	}
 

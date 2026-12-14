@@ -492,6 +492,7 @@ func (m *Manager) settleAfterReloadWithResult(out reloadOutcome, cfg *config.IPs
 	} else {
 		removed, changed, promotedPeers = m.promoteConnNames(out.names, out.hashes, out.passiveConns, out.generation, out.appliedPeers, out.validMultiAddrPeers)
 	}
+	m.reconcileFailoverTrackerAfterPromotion(out, changed)
 	isCommitted := out.err != nil && !out.partial
 	// Persist deferred-start debt BEFORE termination on committed
 	// candidates too: a crash between terminateRemovedConns and any

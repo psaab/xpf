@@ -41,6 +41,7 @@ type PeerFailoverConfig struct {
 // swanctl connection eligible for backup-peer failover (#19368).
 type MultiAddrTarget struct {
 	ConnName          string
+	LocalAddr         string
 	Addrs             []string
 	HasImmediate      bool
 	ChildNames        []string
@@ -58,6 +59,7 @@ type PeerFailoverDecision struct {
 }
 
 type peerFailoverEntry struct {
+	targetIdentity   string
 	unhealthySince   time.Time
 	sawConnecting    bool
 	lastFailoverAt   time.Time
@@ -241,6 +243,106 @@ func (t *peerFailoverTracker) nowTime() time.Time {
 	return time.Now()
 }
 
+// PrunePeerFailoverTargets drops tracked failover health for any connection
+// no longer present in targets or whose effective target identity changed
+// (#19627). Purely in-memory with zero swanctl overhead, preserving #19368
+// zero-polling on disarmed or single-address configurations.
+func (m *Manager) PrunePeerFailoverTargets(targets []MultiAddrTarget) {
+	t := m.existingFailoverTracker()
+	if t == nil {
+		return
+	}
+	t.pruneTargets(targets)
+}
+
+func (m *Manager) existingFailoverTracker() *peerFailoverTracker {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	t := m.failover
+	m.mu.Unlock()
+	return t
+}
+
+func (m *Manager) reconcileFailoverTrackerAfterPromotion(out reloadOutcome, changed []string) {
+	t := m.existingFailoverTracker()
+	if t == nil {
+		return
+	}
+	keep := make(map[string]bool, len(out.names))
+	for name := range out.names {
+		if out.passiveConns[name] {
+			continue
+		}
+		if out.validMultiAddrPeers != nil && len(out.validMultiAddrPeers[name]) < 2 {
+			continue
+		}
+		keep[name] = true
+	}
+	for _, name := range changed {
+		if strings.TrimSpace(out.appliedPeers[name]) == "" {
+			delete(keep, name)
+		}
+	}
+	t.prune(keep)
+}
+
+func (t *peerFailoverTracker) pruneTargets(targets []MultiAddrTarget) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.entries) == 0 {
+		return
+	}
+	if len(targets) == 0 {
+		clear(t.entries)
+		return
+	}
+	keepIDs := make(map[string]string, len(targets))
+	for _, target := range targets {
+		keepIDs[target.ConnName] = peerFailoverTargetIdentity(target)
+	}
+	for name, entry := range t.entries {
+		id, ok := keepIDs[name]
+		if !ok || entry == nil || entry.targetIdentity != id {
+			delete(t.entries, name)
+		}
+	}
+}
+
+func peerFailoverTargetIdentity(target MultiAddrTarget) string {
+	var b strings.Builder
+	b.WriteString(strings.TrimSpace(target.LocalAddr))
+	b.WriteByte('\x00')
+	if target.HasImmediate {
+		b.WriteByte('1')
+	} else {
+		b.WriteByte('0')
+	}
+	b.WriteByte('\x00')
+	for i, a := range target.Addrs {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strings.TrimSpace(a))
+	}
+	b.WriteByte('\x00')
+	for i, c := range target.ChildNames {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(c)
+	}
+	b.WriteByte('\x00')
+	for i, c := range target.ImmediateChildren {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(c)
+	}
+	return b.String()
+}
+
 func (t *peerFailoverTracker) prune(keep map[string]bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -307,9 +409,10 @@ func (m *Manager) evaluatePeerFailoverWithSAs(now time.Time, targets []MultiAddr
 		if len(target.Addrs) < 2 {
 			continue
 		}
+		targetID := peerFailoverTargetIdentity(target)
 		entry := t.entries[target.ConnName]
-		if entry == nil {
-			entry = &peerFailoverEntry{}
+		if entry == nil || entry.targetIdentity != targetID {
+			entry = &peerFailoverEntry{targetIdentity: targetID}
 			t.entries[target.ConnName] = entry
 		}
 
@@ -432,6 +535,7 @@ func extractMultiAddrTargets(groups map[string]*gatewayConn, groupOrder []string
 		sort.Strings(immChildren)
 		targets = append(targets, MultiAddrTarget{
 			ConnName:          gc.name,
+			LocalAddr:         gc.localAddr,
 			Addrs:             addrs,
 			HasImmediate:      gc.hasImmediate,
 			ChildNames:        childNames,
