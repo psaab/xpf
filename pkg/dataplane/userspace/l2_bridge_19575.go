@@ -173,8 +173,8 @@ func collectBridgeDomainMembers19575(
 	seenUnit := make(map[string]int) // unitRef -> index in members (for non-trunk or explicit)
 	seenKey := make(map[string]bool)
 
-	addMember := func(unitRef string, explicitVlan int) {
-		mem := buildBridgeMemberSnapshot19575(cfg, unitRef, explicitVlan, ifaceByName)
+	addMember := func(unitRef string, explicitVlan int, forceAccess bool) {
+		mem := buildBridgeMemberSnapshot19575(cfg, unitRef, explicitVlan, forceAccess, ifaceByName)
 		key := fmt.Sprintf("%s@%d", unitRef, mem.VlanID)
 		if seenKey[key] {
 			return
@@ -195,7 +195,7 @@ func collectBridgeDomainMembers19575(
 
 	for _, m := range bd.Members {
 		if m != "" {
-			addMember(m, 0)
+			addMember(m, 0, false)
 		}
 	}
 	if cfg.Interfaces.Interfaces == nil || len(bdVlanSet) == 0 {
@@ -227,9 +227,9 @@ func collectBridgeDomainMembers19575(
 					continue
 				}
 				if u.BridgeMode == "access" {
-					addMember(ref, 0)
+					addMember(ref, 0, true)
 				} else {
-					addMember(ref, vid)
+					addMember(ref, vid, false)
 				}
 			}
 		}
@@ -241,6 +241,7 @@ func buildBridgeMemberSnapshot19575(
 	cfg *config.Config,
 	unitRef string,
 	explicitVlan int,
+	forceAccess bool,
 	ifaceByName map[string]InterfaceSnapshot,
 ) BridgeMemberSnapshot {
 	baseName, unitNum := splitUnitRef19575(unitRef)
@@ -272,20 +273,29 @@ func buildBridgeMemberSnapshot19575(
 		ifindex = bindIfindex
 	}
 
+	// Preserve explicit access-port intent (#19658): access members always carry
+	// untagged wire frames (VlanID 0, NativeVlanID 0) and must never inherit a
+	// tagged logical unit's VlanID or kernel VLAN subinterface row.VLANID.
+	isAccess := forceAccess || (unitCfg != nil && unitCfg.FamilyBridge && unitCfg.BridgeMode == "access")
 	vid := explicitVlan
-	if vid <= 0 {
+	if isAccess {
+		vid = 0
+	} else if vid <= 0 {
 		if row.VLANID > 0 {
 			vid = row.VLANID
 		} else if unitCfg != nil && unitCfg.VlanID > 0 {
 			vid = unitCfg.VlanID
 		}
 	}
-	nativeVID := row.NativeVLANID
-	if nativeVID <= 0 && unitCfg != nil && unitCfg.BridgeNativeVLAN > 0 {
-		nativeVID = unitCfg.BridgeNativeVLAN
-	}
-	if nativeVID <= 0 && ifCfg != nil && ifCfg.NativeVlanID > 0 {
-		nativeVID = ifCfg.NativeVlanID
+	nativeVID := 0
+	if !isAccess {
+		nativeVID = row.NativeVLANID
+		if nativeVID <= 0 && unitCfg != nil && unitCfg.BridgeNativeVLAN > 0 {
+			nativeVID = unitCfg.BridgeNativeVLAN
+		}
+		if nativeVID <= 0 && ifCfg != nil && ifCfg.NativeVlanID > 0 {
+			nativeVID = ifCfg.NativeVlanID
+		}
 	}
 
 	parentLinux := row.ParentLinuxName

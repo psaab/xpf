@@ -236,3 +236,69 @@ func TestVirtualIRBSurvivalDedupAndFallbackParity19575(t *testing.T) {
 		t.Fatalf("buildUserspaceBridgeDomainIngressIfindexes = %v, want 77", bdIfs)
 	}
 }
+
+func TestBridgeAccessPortIgnoresOuterUnitVlanID19658(t *testing.T) {
+	cfg := &config.Config{
+		Interfaces: config.InterfacesConfig{
+			Interfaces: map[string]*config.InterfaceConfig{
+				"ge-0/0/1": {
+					Name:         "ge-0/0/1",
+					VlanTagging:  true,
+					NativeVlanID: 100,
+					Units: map[int]*config.InterfaceUnit{
+						100: {
+							Number:            100,
+							VlanID:            100,
+							FamilyBridge:      true,
+							BridgeMode:        "access",
+							BridgeVLANMembers: []int{100},
+						},
+					},
+				},
+				"ge-0/0/2": {
+					Name:        "ge-0/0/2",
+					VlanTagging: true,
+					Units: map[int]*config.InterfaceUnit{
+						100: {
+							Number:            100,
+							VlanID:            100,
+							FamilyBridge:      true,
+							BridgeMode:        "trunk",
+							BridgeVLANMembers: []int{100},
+						},
+					},
+				},
+			},
+		},
+		BridgeDomains: []*config.BridgeDomainConfig{
+			{
+				Name:    "bd100",
+				VlanIDs: []int{100},
+			},
+		},
+	}
+
+	ifaces := []InterfaceSnapshot{
+		{Name: "ge-0/0/1", LinuxName: "ge-0-0-1", Ifindex: 10, NativeVLANID: 100},
+		{Name: "ge-0/0/1.100", LinuxName: "ge-0-0-1.100", ParentLinuxName: "ge-0-0-1", Ifindex: 110, ParentIfindex: 10, VLANID: 100, NativeVLANID: 100},
+		{Name: "ge-0/0/2", LinuxName: "ge-0-0-2", Ifindex: 20},
+		{Name: "ge-0/0/2.100", LinuxName: "ge-0-0-2.100", ParentLinuxName: "ge-0-0-2", Ifindex: 120, ParentIfindex: 20, VLANID: 100},
+	}
+
+	bds := buildBridgeDomainSnapshots(cfg, ifaces)
+	if len(bds) != 1 || len(bds[0].Members) != 2 {
+		t.Fatalf("expected 1 BD with 2 members, got %+v", bds)
+	}
+	byName := make(map[string]BridgeMemberSnapshot, len(bds[0].Members))
+	for _, m := range bds[0].Members {
+		byName[m.Name] = m
+	}
+	accessMem := byName["ge-0/0/1.100"]
+	if accessMem.VlanID != 0 || accessMem.NativeVlanID != 0 {
+		t.Fatalf("access member must carry wire VlanID=0 and NativeVlanID=0 despite outer unit VlanID=100, got %+v", accessMem)
+	}
+	trunkMem := byName["ge-0/0/2.100"]
+	if trunkMem.VlanID != 100 {
+		t.Fatalf("trunk control member must carry wire VlanID=100, got %+v", trunkMem)
+	}
+}

@@ -865,3 +865,72 @@ fn xdp_shim_early_filter_bridge_domain_port_steers_bum_to_userspace() {
     assert!(shim_early_filter::ipv6_early_pass_to_kernel_for_port(sn_mcast, false, non_bd_flags));
     assert!(!shim_early_filter::ipv6_early_pass_to_kernel_for_port(sn_mcast, false, bd_flags));
 }
+
+#[test]
+fn l2_access_port_untagged_ingress_and_egress_with_trunk_peer_19658() {
+    use super::build::build_l2_state;
+    use crate::protocol::{BridgeDomainSnapshot, BridgeMemberSnapshot, ConfigSnapshot};
+    let mut snap = ConfigSnapshot::default();
+    snap.bridge_domains.push(BridgeDomainSnapshot {
+        name: "bd100".to_string(),
+        vlan_ids: vec![100],
+        members: vec![
+            BridgeMemberSnapshot {
+                name: "ge-0/0/1.100".to_string(),
+                ifindex: 110,
+                bind_ifindex: 10,
+                vlan_id: 0, // access member preserved as untagged (#19658)
+                mtu: 1500,
+                ..Default::default()
+            },
+            BridgeMemberSnapshot {
+                name: "ge-0/0/2.100".to_string(),
+                ifindex: 120,
+                bind_ifindex: 20,
+                vlan_id: 100, // trunk control member tagged VLAN 100
+                mtu: 1500,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    let runtime = SharedL2Runtime::new();
+    let state = build_l2_state(&snap, &runtime);
+    runtime.reconcile_state(&state, 1_000);
+
+    let host_a = [0x02, 0xaa, 0x00, 0x00, 0x00, 0x01];
+    let host_b = [0x02, 0xbb, 0x00, 0x00, 0x00, 0x02];
+
+    // 1. Untagged frame arriving on access port ge-0/0/1.100 matches ingress and floods tagged 100 to trunk.
+    let untagged_a = make_eth_frame(host_b, host_a, None, None, 0x0800, &[0u8; 46]);
+    match evaluate_l2_ingress(&state, &runtime, 10, 0, &untagged_a, 2_000, |_| true) {
+        L2IngressAction::FloodTx { targets, .. } => {
+            assert_eq!(targets.len(), 1);
+            assert_eq!(targets[0].bind_ifindex, 20);
+            assert_eq!(targets[0].vlan_id, 100);
+            assert_eq!(
+                u16::from_be_bytes([targets[0].frame_bytes[12], targets[0].frame_bytes[13]]),
+                0x8100,
+                "trunk egress must carry 802.1Q tag"
+            );
+        }
+        other => panic!("expected untagged access ingress to flood to trunk, got {other:?}"),
+    }
+
+    // 2. Tagged VLAN 100 reply arriving on trunk port unicasts untagged out the access port.
+    let tagged_b = make_eth_frame(host_a, host_b, Some((100, 0)), None, 0x0800, &[0u8; 46]);
+    match evaluate_l2_ingress(&state, &runtime, 20, 100, &tagged_b, 3_000, |_| true) {
+        L2IngressAction::UnicastTx(target) => {
+            assert_eq!(target.bind_ifindex, 10);
+            assert_eq!(target.vlan_id, 0);
+            assert_eq!(
+                u16::from_be_bytes([target.frame_bytes[12], target.frame_bytes[13]]),
+                0x0800,
+                "access egress must be untagged"
+            );
+        }
+        other => {
+            panic!("expected tagged trunk reply to unicast untagged to access port, got {other:?}")
+        }
+    }
+}
