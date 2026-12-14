@@ -43,6 +43,7 @@ type EVPNFDBEntry struct {
 	MAC        string
 	RemoteVTEP netip.Addr
 	IsIMET     bool
+	Bestpath   bool
 }
 
 // EVPNRemoteMAC represents a Type-2 EVPN learned MAC behind a remote VTEP.
@@ -206,9 +207,32 @@ func defaultRunFRRVtysh19576(ctx context.Context, args ...string) ([]byte, error
 	return exec.CommandContext(ctx, "vtysh", args...).Output()
 }
 
+type frrBestpathFlag bool
+
+func (f *frrBestpathFlag) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*f = false
+		return nil
+	}
+	var b bool
+	if err := json.Unmarshal(data, &b); err == nil {
+		*f = frrBestpathFlag(b)
+		return nil
+	}
+	var obj struct {
+		Overall bool `json:"overall"`
+	}
+	if err := json.Unmarshal(data, &obj); err == nil {
+		*f = frrBestpathFlag(obj.Overall)
+		return nil
+	}
+	return fmt.Errorf("invalid frr bestpath flag: %s", trimmed)
+}
+
 type frrEVPNRoutePath19576 struct {
 	Valid    bool             `json:"valid"`
-	Bestpath bool             `json:"bestpath"`
+	Bestpath frrBestpathFlag  `json:"bestpath"`
 	Local    bool             `json:"local"`
 	Nexthops []frrEVPNNextHop `json:"nexthops"`
 	ExtComm  string           `json:"extendedCommunity"`
@@ -234,6 +258,18 @@ func parseFRREVPNRoutesJSON19576(raw []byte, wantVNI map[uint32]bool) ([]EVPNFDB
 		return nil, fmt.Errorf("parse frr evpn route json: %w", err)
 	}
 	var out []EVPNFDBEntry
+	type type2MacKey struct {
+		vni uint32
+		mac string
+	}
+	type type2Key struct {
+		vni  uint32
+		mac  string
+		isV4 bool
+	}
+	type2Candidates := make(map[type2Key][]EVPNFDBEntry)
+	type2HasBest := make(map[type2Key]bool)
+	type2LocalBest := make(map[type2MacKey]bool)
 	for key, val := range top {
 		if !strings.Contains(key, ":") {
 			// Skip metadata keys like "numPrefix", "numPaths", "vni", etc.
@@ -249,7 +285,22 @@ func parseFRREVPNRoutesJSON19576(raw []byte, wantVNI map[uint32]bool) ([]EVPNFDB
 			}
 			paths := decodeFRREVPNPaths19576(pRaw)
 			for _, path := range paths {
-				if path.Local || (!path.Valid && !path.Bestpath) {
+				isBest := bool(path.Bestpath)
+				if path.Local {
+					// Record local bestpath for Type-2 MACs so a stale non-best remote
+					// backup cannot hijack a locally-owned MAC during mobility (#19660).
+					if isBest && strings.HasPrefix(prefix, "[2]:") {
+						if mac, ok := extractFRREVPNType2MAC19576(prefix); ok {
+							for _, vni := range extractFRREVPNVNIs19576(path) {
+								if wantVNI[vni] {
+									type2LocalBest[type2MacKey{vni: vni, mac: mac}] = true
+								}
+							}
+						}
+					}
+					continue
+				}
+				if !path.Valid && !isBest {
 					continue
 				}
 				vtep := extractFRREVPNNextHop19576(path)
@@ -269,6 +320,7 @@ func parseFRREVPNRoutesJSON19576(raw []byte, wantVNI map[uint32]bool) ([]EVPNFDB
 								MAC:        "00:00:00:00:00:00",
 								RemoteVTEP: vtep,
 								IsIMET:     true,
+								Bestpath:   isBest,
 							})
 						}
 					}
@@ -281,15 +333,33 @@ func parseFRREVPNRoutesJSON19576(raw []byte, wantVNI map[uint32]bool) ([]EVPNFDB
 				}
 				for _, vni := range routeVNIs {
 					if wantVNI[vni] {
-						out = append(out, EVPNFDBEntry{
+						k := type2Key{vni: vni, mac: mac, isV4: vtep.Is4()}
+						if isBest {
+							type2HasBest[k] = true
+						}
+						type2Candidates[k] = append(type2Candidates[k], EVPNFDBEntry{
 							VNI:        vni,
 							MAC:        mac,
 							RemoteVTEP: vtep,
 							IsIMET:     false,
+							Bestpath:   isBest,
 						})
 					}
 				}
 			}
+		}
+	}
+	// Preserve FRR bestpath selection per (VNI, MAC, family) before flattening (#19660):
+	// when any accepted same-family path or a local path for a Type-2 MAC is marked
+	// bestpath, drop valid non-best remote backup paths so they never displace FRR's
+	// selected VTEP or hijack a locally-owned MAC.
+	for k, cands := range type2Candidates {
+		preferBest := type2HasBest[k] || type2LocalBest[type2MacKey{vni: k.vni, mac: k.mac}]
+		for _, c := range cands {
+			if preferBest && !c.Bestpath {
+				continue
+			}
+			out = append(out, c)
 		}
 	}
 	return out, nil
@@ -689,13 +759,18 @@ func (m *EVPNFDBMirror) mergeLocked(entries []EVPNFDBEntry) []EVPNDomainState {
 
 	learnedVTEPs := make(map[string]map[netip.Addr]bool)
 	learnedMACs := make(map[string]map[string]netip.Addr)
+	learnedMACBest := make(map[string]map[string]bool)
 	refusedVTEPs := make(map[string]map[netip.Addr]bool)
 
-	// Sort incoming entries deterministically so cap enforcement is deterministic.
+	// Sort incoming entries deterministically with bestpath preferred first (#19660)
+	// so cap enforcement and per-MAC selection always favor FRR's bestpath.
 	sortedEntries := append([]EVPNFDBEntry(nil), entries...)
 	sort.Slice(sortedEntries, func(i, j int) bool {
 		if sortedEntries[i].VNI != sortedEntries[j].VNI {
 			return sortedEntries[i].VNI < sortedEntries[j].VNI
+		}
+		if sortedEntries[i].Bestpath != sortedEntries[j].Bestpath {
+			return sortedEntries[i].Bestpath
 		}
 		if sortedEntries[i].RemoteVTEP != sortedEntries[j].RemoteVTEP {
 			return sortedEntries[i].RemoteVTEP.Less(sortedEntries[j].RemoteVTEP)
@@ -748,11 +823,22 @@ func (m *EVPNFDBMirror) mergeLocked(entries []EVPNFDBEntry) []EVPNDomainState {
 				mset = make(map[string]netip.Addr)
 				learnedMACs[bdName] = mset
 			}
-			macKey := strings.ToLower(hw.String())
-			if _, exists := mset[macKey]; !exists && len(mset) >= EVPNMaxRemoteMACs {
-				continue
+			mbest := learnedMACBest[bdName]
+			if mbest == nil {
+				mbest = make(map[string]bool)
+				learnedMACBest[bdName] = mbest
 			}
-			mset[macKey] = addr
+			macKey := strings.ToLower(hw.String())
+			if _, exists := mset[macKey]; !exists {
+				if len(mset) >= EVPNMaxRemoteMACs {
+					continue
+				}
+				mset[macKey] = addr
+				mbest[macKey] = e.Bestpath
+			} else if e.Bestpath && !mbest[macKey] {
+				mset[macKey] = addr
+				mbest[macKey] = true
+			}
 		}
 	}
 

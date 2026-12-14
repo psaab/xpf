@@ -274,3 +274,152 @@ func TestEVPNFDBMirrorRetriesFailedOnUpdateAndFRRProvider19576(t *testing.T) {
 		t.Fatalf("RefusedVTEPs = %d, want 1 distinct refused VTEP", merged[0].RefusedVTEPs)
 	}
 }
+
+func TestEVPNType2BestpathWinsOverValidBackup19660(t *testing.T) {
+	cases := []struct {
+		name      string
+		firstIP   string
+		firstBest bool
+		secondIP  string
+		secBest   bool
+		wantVTEP  string
+	}{
+		{
+			name:      "bestpath lower IP listed first",
+			firstIP:   "10.255.0.2",
+			firstBest: true,
+			secondIP:  "10.255.0.9",
+			secBest:   false,
+			wantVTEP:  "10.255.0.2",
+		},
+		{
+			name:      "bestpath lower IP listed second",
+			firstIP:   "10.255.0.9",
+			firstBest: false,
+			secondIP:  "10.255.0.2",
+			secBest:   true,
+			wantVTEP:  "10.255.0.2",
+		},
+		{
+			name:      "bestpath higher IP listed first",
+			firstIP:   "10.255.0.9",
+			firstBest: true,
+			secondIP:  "10.255.0.2",
+			secBest:   false,
+			wantVTEP:  "10.255.0.9",
+		},
+		{
+			name:      "bestpath higher IP listed second",
+			firstIP:   "10.255.0.2",
+			firstBest: false,
+			secondIP:  "10.255.0.9",
+			secBest:   true,
+			wantVTEP:  "10.255.0.9",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			frrJSON := fmt.Sprintf(`{
+				"10.255.0.2:2": {
+					"[2]:[0]:[48]:[02:11:22:33:44:55]": [
+						[
+							{"valid": true, "bestpath": %t, "vni": 10100, "nexthops": [{"ip": %q}]},
+							{"valid": true, "bestpath": %t, "vni": 10100, "nexthops": [{"ip": %q}]}
+						]
+					]
+				}
+			}`, tc.firstBest, tc.firstIP, tc.secBest, tc.secondIP)
+
+			frrProv := FRREVPNFDBProvider{
+				RunVtysh: func(ctx context.Context, args ...string) ([]byte, error) {
+					return []byte(frrJSON), nil
+				},
+			}
+			m := NewEVPNFDBMirror(frrProv, time.Hour, nil)
+			m.mu.Lock()
+			m.desired, m.localAddrs, _ = extractDesiredEVPNDomains19576(testEVPNConfig19576(true))
+			m.mu.Unlock()
+
+			if err := m.SyncOnce(context.Background()); err != nil {
+				t.Fatalf("SyncOnce: %v", err)
+			}
+			snap := m.Snapshot()
+			if len(snap) != 1 || len(snap[0].RemoteMACs) != 1 {
+				t.Fatalf("expected 1 remote MAC, got %+v", snap)
+			}
+			if snap[0].RemoteMACs[0].RemoteVTEP != tc.wantVTEP {
+				t.Fatalf("selected RemoteVTEP = %q, want bestpath %q", snap[0].RemoteMACs[0].RemoteVTEP, tc.wantVTEP)
+			}
+		})
+	}
+
+	// Also verify mergeLocked directly preserves Bestpath=true over a higher-IP non-best entry
+	// (e.g. FRR bestpath vs netlink/non-best duplicate).
+	m := NewEVPNFDBMirror(&fakeEVPNProvider19576{}, time.Hour, nil)
+	m.mu.Lock()
+	m.desired, m.localAddrs, _ = extractDesiredEVPNDomains19576(testEVPNConfig19576(true))
+	merged := m.mergeLocked([]EVPNFDBEntry{
+		{VNI: 10100, MAC: "02:aa:bb:cc:dd:01", RemoteVTEP: netip.MustParseAddr("10.255.0.2"), Bestpath: true},
+		{VNI: 10100, MAC: "02:aa:bb:cc:dd:01", RemoteVTEP: netip.MustParseAddr("10.255.0.9"), Bestpath: false},
+	})
+	m.mu.Unlock()
+	if len(merged) != 1 || len(merged[0].RemoteMACs) != 1 || merged[0].RemoteMACs[0].RemoteVTEP != "10.255.0.2" {
+		t.Fatalf("mergeLocked must retain Bestpath=true VTEP 10.255.0.2, got %+v", merged)
+	}
+
+	// #19660: (a) local bestpath suppresses stale valid non-best remote backup during MAC mobility;
+	// (b) mismatched-family IPv6 bestpath does not discard a valid IPv4 path for an IPv4 underlay;
+	// (c) FRR structured `{"overall": true}` bestpath JSON object is decoded identically to bool.
+	frrEdgeJSON := `{
+		"10.255.0.2:2": {
+			"[2]:[0]:[48]:[02:11:11:11:11:11]": [
+				[
+					{"valid": true, "bestpath": true, "local": true, "vni": 10100, "nexthops": [{"ip": "10.255.0.1"}]},
+					{"valid": true, "bestpath": false, "vni": 10100, "nexthops": [{"ip": "10.255.0.9"}]}
+				]
+			],
+			"[2]:[0]:[48]:[02:22:22:22:22:22]": [
+				[
+					{"valid": true, "bestpath": true, "vni": 10100, "nexthops": [{"ip": "2001:db8::9"}]},
+					{"valid": true, "bestpath": false, "vni": 10100, "nexthops": [{"ip": "10.255.0.4"}]}
+				]
+			],
+			"[2]:[0]:[48]:[02:33:33:33:33:33]": [
+				[
+					{"valid": true, "bestpath": {"overall": true}, "vni": 10100, "nexthops": [{"ip": "10.255.0.2"}]},
+					{"valid": true, "bestpath": {"overall": false}, "vni": 10100, "nexthops": [{"ip": "10.255.0.9"}]}
+				]
+			]
+		}
+	}`
+	edgeProv := FRREVPNFDBProvider{
+		RunVtysh: func(ctx context.Context, args ...string) ([]byte, error) {
+			return []byte(frrEdgeJSON), nil
+		},
+	}
+	mEdge := NewEVPNFDBMirror(edgeProv, time.Hour, nil)
+	mEdge.mu.Lock()
+	mEdge.desired, mEdge.localAddrs, _ = extractDesiredEVPNDomains19576(testEVPNConfig19576(true))
+	mEdge.mu.Unlock()
+	if err := mEdge.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("SyncOnce edge cases: %v", err)
+	}
+	edgeSnap := mEdge.Snapshot()
+	if len(edgeSnap) != 1 {
+		t.Fatalf("expected 1 domain, got %+v", edgeSnap)
+	}
+	macToVTEP := make(map[string]string, len(edgeSnap[0].RemoteMACs))
+	for _, rm := range edgeSnap[0].RemoteMACs {
+		macToVTEP[rm.MAC] = rm.RemoteVTEP
+	}
+	if v, exists := macToVTEP["02:11:11:11:11:11"]; exists {
+		t.Fatalf("local-bestpath MAC must not be hijacked by non-best remote backup %q", v)
+	}
+	if macToVTEP["02:22:22:22:22:22"] != "10.255.0.4" {
+		t.Fatalf("IPv4 valid path must survive mismatched-family IPv6 bestpath, got %q", macToVTEP["02:22:22:22:22:22"])
+	}
+	if macToVTEP["02:33:33:33:33:33"] != "10.255.0.2" {
+		t.Fatalf("object bestpath {overall:true} must win over {overall:false}, got %q", macToVTEP["02:33:33:33:33:33"])
+	}
+}
