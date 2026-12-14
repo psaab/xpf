@@ -126,7 +126,7 @@ type deferredCooldownPark struct {
 // Deferred actions check again at commit if the worker waits on the config
 // lock while more events arrive (#17696); neither check changes the recorded
 // trigger-on verdict, and revision and liveness are checked as well.
-func (e *Engine) captureDeferCooldownLocked(pol *config.EventPolicy, rt *policyRuntime, ev rpm.Event, now time.Time, matched bool, verdictSeq uint64, measID string) *deferredCooldownPark {
+func (e *Engine) captureDeferCooldownLocked(pol *config.EventPolicy, rt *policyRuntime, ev rpm.Event, now time.Time, matched bool, verdictSeq uint64, measID string, measGen uint64) *deferredCooldownPark {
 	e.counters.cooldownSuppressed.Add(1)
 	if rt.suppressedDirection == nil {
 		rt.suppressedDirection = make(map[string]parkedDirection)
@@ -136,6 +136,7 @@ func (e *Engine) captureDeferCooldownLocked(pol *config.EventPolicy, rt *policyR
 		test:                ev.TestName,
 		verdictSeq:          verdictSeq,
 		measurementIdentity: measID,
+		measurementGen:      measGen,
 	}
 	if rt.pendingTrigger.IsZero() {
 		rt.pendingTrigger = now
@@ -155,6 +156,7 @@ func (e *Engine) captureDeferCooldownLocked(pol *config.EventPolicy, rt *policyR
 		testName:                 ev.TestName,
 		verdictSeq:               verdictSeq,
 		measurementIdentity:      measID,
+		measurementGen:           measGen,
 		ops:                      ops,
 		checkTriggerUntilCeiling: policyHasTriggerUntil(pol),
 	}
@@ -183,23 +185,39 @@ func (e *Engine) insertDeferredCooldownParks(parks []*deferredCooldownPark) {
 		old, exists := e.pending.cooldown[p.key]
 		e.mu.Lock()
 		liveRev, live := e.semRev[p.edge.action.policyName]
-		oldSuperseded := exists && old.action.semRev == p.edge.action.semRev &&
-			(e.isActionMeasurementStaleLocked(old.action.testOwner, old.action.testName, old.action.measurementIdentity) ||
-				e.isVerdictSupersededLocked(old.action.event, old.action.testOwner, old.action.testName, old.action.verdictSeq))
+		newStaleReason := e.deferredStaleReasonLocked(
+			p.edge.action.event, p.edge.action.testOwner, p.edge.action.testName,
+			p.edge.action.verdictSeq, p.edge.action.measurementIdentity, p.edge.action.measurementGen,
+		)
+		var oldStaleReason string
+		if exists && old.action.semRev == p.edge.action.semRev {
+			oldStaleReason = e.deferredStaleReasonLocked(
+				old.action.event, old.action.testOwner, old.action.testName,
+				old.action.verdictSeq, old.action.measurementIdentity, old.action.measurementGen,
+			)
+		}
 		e.mu.Unlock()
 		if !live || liveRev != p.edge.action.semRev {
 			continue
 		}
+		if newStaleReason != "" {
+			e.counters.droppedStale.Add(1)
+			slog.Info("event-options: deferred remediation dropped",
+				"policy", p.edge.action.policyName, "event", p.edge.action.event,
+				"test-owner", p.edge.action.testOwner, "test-name", p.edge.action.testName,
+				"reason", newStaleReason)
+			continue
+		}
 		if exists {
-			if old.action.semRev == p.edge.action.semRev && !oldSuperseded {
+			if old.action.semRev == p.edge.action.semRev && oldStaleReason == "" {
 				continue
 			}
-			if oldSuperseded {
+			if oldStaleReason != "" {
 				e.counters.droppedStale.Add(1)
 				slog.Info("event-options: deferred remediation dropped",
 					"policy", old.action.policyName, "event", old.action.event,
 					"test-owner", old.action.testOwner, "test-name", old.action.testName,
-					"reason", staleReasonSupersededVerdict)
+					"reason", oldStaleReason)
 			}
 		} else {
 			e.counters.pendingDeferred.Add(1)
@@ -253,16 +271,19 @@ func (e *Engine) evaluateEventLocked(ev rpm.Event, live bool) ([]triggeredPolicy
 	var parks []*deferredCooldownPark
 	now := e.now()
 	measID := ev.MeasurementIdentity
+	var measGen uint64
 	if e.hasProbeIdentities {
-		liveID, exists := e.probeIdentities[probeVerdictKey{owner: ev.TestOwner, test: ev.TestName}]
+		liveEntry, exists := e.probeIdentities[probeVerdictKey{owner: ev.TestOwner, test: ev.TestName}]
 		if measID != "" {
-			if !exists || liveID != measID {
+			if !exists || liveEntry.identity != measID {
 				// Event originated from an RPM measurement that was already
 				// replaced or removed in the committed config (#19756).
 				return nil, nil
 			}
+			measGen = liveEntry.gen
 		} else if exists {
-			measID = liveID
+			measID = liveEntry.identity
+			measGen = liveEntry.gen
 		}
 	}
 	verdictSeq := e.recordProbeVerdictLocked(ev)
@@ -294,8 +315,7 @@ func (e *Engine) evaluateEventLocked(ev rpm.Event, live bool) ([]triggeredPolicy
 		// (or post-re-failure) edge can evaluate and replace it.
 		parked := false
 		if pd, isParked := rt.suppressedDirection[ev.Name]; isParked {
-			if e.isActionMeasurementStaleLocked(pd.owner, pd.test, pd.measurementIdentity) ||
-				e.isVerdictSupersededLocked(ev.Name, pd.owner, pd.test, pd.verdictSeq) {
+			if e.deferredStaleReasonLocked(ev.Name, pd.owner, pd.test, pd.verdictSeq, pd.measurementIdentity, pd.measurementGen) != "" {
 				delete(rt.suppressedDirection, ev.Name)
 			} else {
 				parked = true
@@ -326,8 +346,7 @@ func (e *Engine) evaluateEventLocked(ev rpm.Event, live bool) ([]triggeredPolicy
 		// stale uncommitted latch before withinMatches so a fresh live edge
 		// (e.g. re-failure after recovery) is not silently suppressed.
 		if pl, hasPending := rt.pendingLatch[ev.Name]; hasPending &&
-			(e.isActionMeasurementStaleLocked(pl.owner, pl.test, pl.measurementIdentity) ||
-				e.isVerdictSupersededLocked(ev.Name, pl.owner, pl.test, pl.verdictSeq)) {
+			e.deferredStaleReasonLocked(ev.Name, pl.owner, pl.test, pl.verdictSeq, pl.measurementIdentity, pl.measurementGen) != "" {
 			rt.onLatched[ev.Name] = false
 			delete(rt.pendingLatch, ev.Name)
 		}
@@ -348,7 +367,7 @@ func (e *Engine) evaluateEventLocked(ev rpm.Event, live bool) ([]triggeredPolicy
 				// level). Only a genuine crossing is deferred.
 				continue
 			}
-			if park := e.captureDeferCooldownLocked(pol, rt, ev, now, matched, verdictSeq, measID); park != nil {
+			if park := e.captureDeferCooldownLocked(pol, rt, ev, now, matched, verdictSeq, measID, measGen); park != nil {
 				parks = append(parks, park)
 			}
 			continue
@@ -365,7 +384,7 @@ func (e *Engine) evaluateEventLocked(ev rpm.Event, live bool) ([]triggeredPolicy
 		// drops back below the trigger-on threshold (re-arm, #15020).
 		if policyHasTriggerOn(pol) {
 			rt.onLatched[ev.Name] = true
-			if verdictSeq > 0 {
+			if verdictSeq > 0 || measID != "" || measGen > 0 {
 				if rt.pendingLatch == nil {
 					rt.pendingLatch = make(map[string]parkedDirection)
 				}
@@ -374,6 +393,7 @@ func (e *Engine) evaluateEventLocked(ev rpm.Event, live bool) ([]triggeredPolicy
 					test:                ev.TestName,
 					verdictSeq:          verdictSeq,
 					measurementIdentity: measID,
+					measurementGen:      measGen,
 				}
 			}
 		}
@@ -383,7 +403,12 @@ func (e *Engine) evaluateEventLocked(ev rpm.Event, live bool) ([]triggeredPolicy
 			"test-owner", ev.TestOwner,
 			"test-name", ev.TestName)
 		triggered = append(triggered, triggeredPolicy{
-			pol: pol, semRev: e.semRev[pol.Name], order: e.policyOrder[pol.Name], verdictSeq: verdictSeq, measurementIdentity: measID,
+			pol:                 pol,
+			semRev:              e.semRev[pol.Name],
+			order:               e.policyOrder[pol.Name],
+			verdictSeq:          verdictSeq,
+			measurementIdentity: measID,
+			measurementGen:      measGen,
 		})
 	}
 	return triggered, parks

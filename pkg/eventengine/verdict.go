@@ -58,14 +58,24 @@ func (s probeVerdictState) maxSeq() uint64 {
 	return s.lastCompletedSeq
 }
 
-// parkedDirection records the probe identity and verdict sequence of the
-// currently parked cooldown edge for one (policy, event) direction under
-// e.mu (#19381).
+// probeMeasurementEntry pairs a configured RPM test's resolved measurement
+// identity with a monotonic engine-local generation (#19756). Carrying gen
+// forward only while (owner, test) keeps an unchanged identity prevents ABA
+// revival across V1 -> V2 -> V1 or remove/re-add transitions.
+type probeMeasurementEntry struct {
+	identity string
+	gen      uint64
+}
+
+// parkedDirection records the probe identity, verdict sequence, and bound RPM
+// measurement generation of the currently parked cooldown edge or uncommitted
+// edge latch for one (policy, event) direction under e.mu (#19381, #19756).
 type parkedDirection struct {
 	owner               string
 	test                string
 	verdictSeq          uint64
 	measurementIdentity string
+	measurementGen      uint64
 }
 
 // probeVerdictTracker holds the engine-wide monotonic verdict counter and
@@ -187,15 +197,19 @@ func (e *Engine) isActionVerdictSuperseded(a plannedAction) bool {
 }
 
 // buildProbeMeasurementIdentities computes the resolved RPM measurement
-// identity for every configured (probe, test) pair in cfg (#19756), matching
-// pkg/rpm's probeMeasurementIdentityWith verbatim.
-func buildProbeMeasurementIdentities(cfg *config.Config) map[probeVerdictKey]string {
+// identity and monotonic generation for every configured (probe, test) pair in
+// cfg (#19756), matching pkg/rpm's probeMeasurementIdentityWith verbatim.
+// Existing entries keep their generation ONLY when (owner, test) remained
+// present with an identical measurement identity; any change or re-addition
+// allocates a strictly newer generation so ABA reverts (V1 -> V2 -> V1) cannot
+// revive actions captured under an earlier incarnation.
+func buildProbeMeasurementIdentities(cfg *config.Config, prev map[probeVerdictKey]probeMeasurementEntry, nextGen *uint64) map[probeVerdictKey]probeMeasurementEntry {
 	if cfg == nil || cfg.Services.RPM == nil || len(cfg.Services.RPM.Probes) == 0 {
-		return map[probeVerdictKey]string{}
+		return map[probeVerdictKey]probeMeasurementEntry{}
 	}
 	rethMap := cfg.RethToPhysical()
 	tunMap := cfg.TunnelNameMap()
-	out := make(map[probeVerdictKey]string)
+	out := make(map[probeVerdictKey]probeMeasurementEntry)
 	for probeName, probe := range cfg.Services.RPM.Probes {
 		if probe == nil {
 			continue
@@ -204,37 +218,67 @@ func buildProbeMeasurementIdentities(cfg *config.Config) map[probeVerdictKey]str
 			if test == nil {
 				continue
 			}
-			out[probeVerdictKey{owner: probeName, test: testName}] = rpm.ProbeMeasurementIdentityWith(test, rethMap, cfg, tunMap)
+			key := probeVerdictKey{owner: probeName, test: testName}
+			id := rpm.ProbeMeasurementIdentityWith(test, rethMap, cfg, tunMap)
+			if old, existed := prev[key]; existed && old.identity == id && old.gen > 0 {
+				out[key] = old
+				continue
+			}
+			*nextGen++
+			out[key] = probeMeasurementEntry{identity: id, gen: *nextGen}
 		}
 	}
 	return out
 }
 
-func isMeasurementStaleMap(identities map[probeVerdictKey]string, owner, test, measID string) bool {
-	if measID == "" {
+func isMeasurementStaleMap(identities map[probeVerdictKey]probeMeasurementEntry, owner, test, measID string, measGen uint64) bool {
+	if measID == "" && measGen == 0 {
 		return false
 	}
 	cur, ok := identities[probeVerdictKey{owner: owner, test: test}]
-	return !ok || cur != measID
+	if !ok {
+		return true
+	}
+	if measID != "" && cur.identity != measID {
+		return true
+	}
+	if measGen > 0 && cur.gen != measGen {
+		return true
+	}
+	return false
 }
 
-// isActionMeasurementStaleLocked reports whether an action bound to measID for
-// (owner, test) no longer matches the live configured RPM measurement (#19756).
-// Caller must hold e.mu.
-func (e *Engine) isActionMeasurementStaleLocked(owner, test, measID string) bool {
-	if measID == "" || !e.hasProbeIdentities {
+// isActionMeasurementStaleLocked reports whether an action bound to (measID,
+// measGen) for (owner, test) no longer matches the live configured RPM
+// measurement (#19756). Caller must hold e.mu.
+func (e *Engine) isActionMeasurementStaleLocked(owner, test, measID string, measGen uint64) bool {
+	if (measID == "" && measGen == 0) || !e.hasProbeIdentities {
 		return false
 	}
-	return isMeasurementStaleMap(e.probeIdentities, owner, test, measID)
+	return isMeasurementStaleMap(e.probeIdentities, owner, test, measID, measGen)
 }
 
 // isActionMeasurementStale reports whether a's bound RPM measurement was
 // changed or removed, acquiring e.mu (#19756).
 func (e *Engine) isActionMeasurementStale(a plannedAction) bool {
-	if a.measurementIdentity == "" {
+	if a.measurementIdentity == "" && a.measurementGen == 0 {
 		return false
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.isActionMeasurementStaleLocked(a.testOwner, a.testName, a.measurementIdentity)
+	return e.isActionMeasurementStaleLocked(a.testOwner, a.testName, a.measurementIdentity, a.measurementGen)
+}
+
+// deferredStaleReasonLocked returns the matching stale-drop reason when a
+// deferred or parked action's bound RPM measurement changed or its triggering
+// probe verdict was superseded, or "" when still live (#19381, #19756). Caller
+// must hold e.mu.
+func (e *Engine) deferredStaleReasonLocked(evName, owner, test string, verdictSeq uint64, measID string, measGen uint64) string {
+	if e.isActionMeasurementStaleLocked(owner, test, measID, measGen) {
+		return staleReasonMeasurementChanged
+	}
+	if e.isVerdictSupersededLocked(evName, owner, test, verdictSeq) {
+		return staleReasonSupersededVerdict
+	}
+	return ""
 }

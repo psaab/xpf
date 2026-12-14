@@ -146,14 +146,92 @@ func TestRPMTargetChangeOrRemovalInvalidatesQueuedAction19756(t *testing.T) {
 
 		ev := probeEvent19381("ping_test_failed", "wan", "primary")
 		ev.MeasurementIdentity = oldID
-		e.HandleEvent(ev)
 
-		// Must be ignored immediately without queueing or committing.
+		// Synchronously verify evaluation rejects the stale-measurement event
+		// before recording a probe verdict or triggering any policy (no worker
+		// race that could yield a false PASS on revert).
+		if triggered := e.evaluateEvent(ev); len(triggered) != 0 {
+			t.Fatalf("evaluateEvent triggered %d policies for stale MeasurementIdentity, want 0", len(triggered))
+		}
+		e.mu.Lock()
+		verdictSeq := e.verdicts.seq
+		e.mu.Unlock()
+		if verdictSeq != 0 {
+			t.Fatalf("verdicts.seq = %d after stale-measurement event, want 0", verdictSeq)
+		}
+
+		e.HandleEvent(ev)
 		if st := e.Stats(); st.Committed != 0 || st.QueueDepth != 0 {
 			t.Fatalf("stale-measurement event was not ignored: stats=%+v", st)
 		}
 		if hasStaticRoute19381(s, "198.51.100.0/24") {
 			t.Fatal("stale-measurement event committed route")
+		}
+	})
+
+	t.Run("ABARevivalTargetV1ToV2ToV1DropsOldAction", func(t *testing.T) {
+		e, s, _ := newEngineWithApplyCallback19381(t, []*config.EventPolicy{failoverPol})
+		defer e.Close()
+
+		cfgV1 := testRPMConfig19756("198.51.100.1", "")
+		e.apply([]*config.EventPolicy{failoverPol}, cfgV1, false)
+
+		if err := s.EnterConfigureSession("operator"); err != nil {
+			t.Fatalf("EnterConfigureSession: %v", err)
+		}
+		e.HandleEvent(probeEvent19381("ping_test_failed", "wan", "primary"))
+		waitFor(t, "action retrying on operator config lock", func() bool {
+			return e.Stats().Retried >= 1
+		})
+
+		// Change target V1 -> V2, then revert V2 -> V1 before releasing lock.
+		// Monotonic measurement generation must prevent ABA revival of the
+		// pre-change V1 action.
+		cfgV2 := testRPMConfig19756("198.51.100.2", "")
+		e.apply([]*config.EventPolicy{failoverPol}, cfgV2, false)
+		e.apply([]*config.EventPolicy{failoverPol}, cfgV1, false)
+		s.ExitConfigureSession("operator")
+
+		waitFor(t, "ABA V1 action dropped stale", func() bool {
+			return e.Stats().DroppedStale >= 1
+		})
+		if st := e.Stats(); st.Committed != 0 {
+			t.Fatalf("ABA V1->V2->V1 revived old action: stats=%+v", st)
+		}
+		if hasStaticRoute19381(s, "198.51.100.0/24") {
+			t.Fatal("route committed from pre-ABA V1 measurement")
+		}
+	})
+
+	t.Run("ABARevivalRemoveAndReaddSameTargetDropsOldAction", func(t *testing.T) {
+		e, s, _ := newEngineWithApplyCallback19381(t, []*config.EventPolicy{failoverPol})
+		defer e.Close()
+
+		cfgV1 := testRPMConfig19756("198.51.100.1", "")
+		e.apply([]*config.EventPolicy{failoverPol}, cfgV1, false)
+
+		if err := s.EnterConfigureSession("operator"); err != nil {
+			t.Fatalf("EnterConfigureSession: %v", err)
+		}
+		e.HandleEvent(probeEvent19381("ping_test_failed", "wan", "primary"))
+		waitFor(t, "action retrying on operator config lock", func() bool {
+			return e.Stats().Retried >= 1
+		})
+
+		// Delete probe then re-add identical target before releasing lock.
+		cfgRemoved := testRPMConfig19756("", "")
+		e.apply([]*config.EventPolicy{failoverPol}, cfgRemoved, false)
+		e.apply([]*config.EventPolicy{failoverPol}, cfgV1, false)
+		s.ExitConfigureSession("operator")
+
+		waitFor(t, "removed/re-added action dropped stale", func() bool {
+			return e.Stats().DroppedStale >= 1
+		})
+		if st := e.Stats(); st.Committed != 0 {
+			t.Fatalf("remove+readd revived old action: stats=%+v", st)
+		}
+		if hasStaticRoute19381(s, "198.51.100.0/24") {
+			t.Fatal("route committed from pre-removal measurement")
 		}
 	})
 }

@@ -220,11 +220,10 @@ func (e *Engine) drainDeferred() {
 				// recorded verdict (hasMatched=false, test-only) keep the
 				// full #15945 live-window re-check.
 				replay := false
-				superseded := false
+				staleReason := ""
 				if rt != nil && e.semRev[de.action.policyName] == de.action.semRev {
-					if e.isActionMeasurementStaleLocked(de.action.testOwner, de.action.testName, de.action.measurementIdentity) ||
-						e.isVerdictSupersededLocked(de.action.event, de.action.testOwner, de.action.testName, de.action.verdictSeq) {
-						superseded = true
+					if r := e.deferredStaleReasonLocked(de.action.event, de.action.testOwner, de.action.testName, de.action.verdictSeq, de.action.measurementIdentity, de.action.measurementGen); r != "" {
+						staleReason = r
 					} else if pol := e.policyByNameLocked(de.action.policyName); pol != nil {
 						if de.hasMatched {
 							replay = de.matched && e.withinUntilCeilingsMatch(pol, rt, de.evName, now)
@@ -242,31 +241,34 @@ func (e *Engine) drainDeferred() {
 						rt.onLatched = make(map[string]bool)
 					}
 					rt.onLatched[de.evName] = true
-					if de.action.verdictSeq > 0 {
+					if de.action.verdictSeq > 0 || de.action.measurementIdentity != "" || de.action.measurementGen > 0 {
 						if rt.pendingLatch == nil {
 							rt.pendingLatch = make(map[string]parkedDirection)
 						}
-						if cur, ok := rt.pendingLatch[de.evName]; !ok || cur.verdictSeq <= de.action.verdictSeq {
+						if cur, ok := rt.pendingLatch[de.evName]; !ok ||
+							(de.action.verdictSeq > 0 && cur.verdictSeq <= de.action.verdictSeq) ||
+							(de.action.verdictSeq == 0 && cur.measurementGen <= de.action.measurementGen) {
 							rt.pendingLatch[de.evName] = parkedDirection{
 								owner:               de.action.testOwner,
 								test:                de.action.testName,
 								verdictSeq:          de.action.verdictSeq,
 								measurementIdentity: de.action.measurementIdentity,
+								measurementGen:      de.action.measurementGen,
 							}
 						}
 					}
 				}
 				e.mu.Unlock()
 				drained = true
-				if superseded {
+				if staleReason != "" {
 					e.counters.droppedStale.Add(1)
 					slog.Info("event-options: deferred remediation dropped",
 						"policy", de.action.policyName, "event", de.action.event,
 						"test-owner", de.action.testOwner, "test-name", de.action.testName,
-						"reason", staleReasonSupersededVerdict)
+						"reason", staleReason)
 				} else if replay {
 					if !e.enqueue(de.action) {
-						e.releaseEdgeLatch(de.action.policyName, de.action.event, de.action.semRev, de.action.verdictSeq)
+						e.releaseActionEdgeLatch(de.action)
 					}
 				}
 				e.mu.Lock()
@@ -316,31 +318,34 @@ func (e *Engine) drainBudgetDeferred() bool {
 	// budget slot, matching cooldown drain's checks (#19382).
 	e.mu.Lock()
 	var purged int64
-	var superseded []plannedAction
+	type staleDrop struct {
+		action plannedAction
+		reason string
+	}
+	var superseded []staleDrop
 	for key, a := range e.pending.budget {
 		if rev, ok := e.semRev[a.policyName]; !ok || rev != a.semRev {
 			delete(e.pending.budget, key)
 			purged++
 			continue
 		}
-		if e.isActionMeasurementStaleLocked(a.testOwner, a.testName, a.measurementIdentity) ||
-			e.isVerdictSupersededLocked(a.event, a.testOwner, a.testName, a.verdictSeq) {
+		if reason := e.deferredStaleReasonLocked(a.event, a.testOwner, a.testName, a.verdictSeq, a.measurementIdentity, a.measurementGen); reason != "" {
 			delete(e.pending.budget, key)
-			e.releaseEdgeLatchLocked(a.policyName, a.event, a.semRev, a.verdictSeq)
+			e.releaseActionEdgeLatchLocked(a)
 			purged++
-			superseded = append(superseded, a)
+			superseded = append(superseded, staleDrop{action: a, reason: reason})
 		}
 	}
 	e.mu.Unlock()
 	if purged > 0 {
 		e.counters.pendingDeferred.Add(-purged)
 	}
-	for _, a := range superseded {
+	for _, s := range superseded {
 		e.counters.droppedStale.Add(1)
 		slog.Info("event-options: deferred remediation dropped",
-			"policy", a.policyName, "event", a.event,
-			"test-owner", a.testOwner, "test-name", a.testName,
-			"reason", staleReasonSupersededVerdict)
+			"policy", s.action.policyName, "event", s.action.event,
+			"test-owner", s.action.testOwner, "test-name", s.action.testName,
+			"reason", s.reason)
 	}
 	if len(e.pending.budget) == 0 {
 		e.pendingMu.Unlock()
@@ -414,7 +419,7 @@ func (e *Engine) drainBudgetDeferred() bool {
 		case <-e.stopCh:
 			e.counters.droppedShutdown.Add(1)
 		default:
-			e.releaseEdgeLatch(cur.policyName, cur.event, cur.semRev, cur.verdictSeq)
+			e.releaseActionEdgeLatch(cur)
 		}
 	}
 	return enqueued > 0
@@ -422,7 +427,7 @@ func (e *Engine) drainBudgetDeferred() bool {
 
 func (e *Engine) dropGlobalBudget(a plannedAction) {
 	e.counters.droppedGlobalBudget.Add(1)
-	e.releaseEdgeLatch(a.policyName, a.event, a.semRev, a.verdictSeq)
+	e.releaseActionEdgeLatch(a)
 }
 
 // deferBudget parks a pre-commit budget-denied action until the oldest slot
@@ -436,6 +441,7 @@ func (e *Engine) deferBudget(a plannedAction) bool {
 	e.pendingMu.Lock()
 	replacingStale := false
 	var supersededOld *plannedAction
+	var supersededReason string
 	if existing, ok := e.pending.budget[a.policyName]; ok {
 		// #17709 parity / #19381 superseded verdict: during Apply's
 		// unlock-before-purge window, a successor generation's budget denial
@@ -446,24 +452,29 @@ func (e *Engine) deferBudget(a plannedAction) bool {
 		// duplicates within the same live non-superseded revision.
 		e.mu.Lock()
 		liveRev, live := e.semRev[a.policyName]
-		existingSuperseded := live && existing.semRev == liveRev &&
-			(e.isActionMeasurementStaleLocked(existing.testOwner, existing.testName, existing.measurementIdentity) ||
-				e.isVerdictSupersededLocked(existing.event, existing.testOwner, existing.testName, existing.verdictSeq))
-		if !live || a.semRev != liveRev || (existing.semRev == liveRev && !existingSuperseded) {
+		var existingStaleReason string
+		if live && existing.semRev == liveRev {
+			existingStaleReason = e.deferredStaleReasonLocked(
+				existing.event, existing.testOwner, existing.testName,
+				existing.verdictSeq, existing.measurementIdentity, existing.measurementGen,
+			)
+		}
+		if !live || a.semRev != liveRev || (existing.semRev == liveRev && existingStaleReason == "") {
 			e.mu.Unlock()
 			e.pendingMu.Unlock()
 			return false
 		}
-		if existingSuperseded && existing.event != a.event {
+		if existingStaleReason != "" && existing.event != a.event {
 			// #19381: multi-event policy replacing a superseded budget entry
 			// for a different event must release the replaced event's latch.
-			e.releaseEdgeLatchLocked(existing.policyName, existing.event, existing.semRev, existing.verdictSeq)
+			e.releaseActionEdgeLatchLocked(existing)
 		}
 		e.mu.Unlock()
 		replacingStale = true
-		if existingSuperseded {
+		if existingStaleReason != "" {
 			oldCopy := existing
 			supersededOld = &oldCopy
+			supersededReason = existingStaleReason
 		}
 	}
 	if e.budgetWakeAtFn != nil {
@@ -482,7 +493,7 @@ func (e *Engine) deferBudget(a plannedAction) bool {
 		slog.Info("event-options: deferred remediation dropped",
 			"policy", supersededOld.policyName, "event", supersededOld.event,
 			"test-owner", supersededOld.testOwner, "test-name", supersededOld.testName,
-			"reason", staleReasonSupersededVerdict)
+			"reason", supersededReason)
 	}
 	e.startDeferredWorker()
 	e.nudgePending()

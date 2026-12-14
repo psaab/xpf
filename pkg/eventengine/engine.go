@@ -233,10 +233,11 @@ type plannedAction struct {
 	// triggering ping_test_failed or ping_test_completed event at evaluate time
 	// (#19381); 0 for non-verdict events or synthetic actions.
 	verdictSeq uint64
-	// measurementIdentity is the resolved RPM measurement identity of the
-	// triggering (testOwner, testName) at evaluate time (#19756); empty when
-	// the event was not bound to a configured RPM test.
+	// measurementIdentity and measurementGen bind this action to the resolved
+	// RPM measurement identity and engine-local monotonic generation of
+	// (testOwner, testName) at evaluate time (#19756); empty/0 when unbound.
 	measurementIdentity string
+	measurementGen      uint64
 	ops                 []plannedOp
 	// checkTriggerUntilCeiling marks a cooldown replay that must recheck its
 	// trigger-until ceiling under staleReason immediately before commit (#17696).
@@ -264,6 +265,7 @@ type triggeredPolicy struct {
 	order               int
 	verdictSeq          uint64
 	measurementIdentity string
+	measurementGen      uint64
 }
 
 // policyRuntime is the per-policy temporal/cooldown state. It is split from the
@@ -397,9 +399,10 @@ type Engine struct {
 	verdicts probeVerdictTracker
 
 	// probeIdentities maps each currently configured RPM (probe, test) to its
-	// resolved measurement identity (rpm.ProbeMeasurementIdentityWith) under
-	// e.mu (#19756). Populated whenever ApplyWithConfig receives a non-nil cfg.
-	probeIdentities    map[probeVerdictKey]string
+	// resolved measurement identity and monotonic generation under e.mu
+	// (#19756). Populated whenever ApplyWithConfig receives a non-nil cfg.
+	probeIdentities    map[probeVerdictKey]probeMeasurementEntry
+	probeIdentityGen   uint64
 	hasProbeIdentities bool
 
 	counters engineCounters
@@ -836,9 +839,9 @@ func (e *Engine) apply(policies []*config.EventPolicy, cfg *config.Config, enfor
 	e.policyOrder = nextPolicyOrder
 	e.regexCache = nextRegexCache
 
-	var nextProbeIdentities map[probeVerdictKey]string
+	var nextProbeIdentities map[probeVerdictKey]probeMeasurementEntry
 	if cfg != nil {
-		nextProbeIdentities = buildProbeMeasurementIdentities(cfg)
+		nextProbeIdentities = buildProbeMeasurementIdentities(cfg, e.probeIdentities, &e.probeIdentityGen)
 		e.probeIdentities = nextProbeIdentities
 		e.hasProbeIdentities = true
 		for _, rt := range nextRuntime {
@@ -846,12 +849,12 @@ func (e *Engine) apply(policies []*config.EventPolicy, cfg *config.Config, enfor
 				continue
 			}
 			for evName, pd := range rt.suppressedDirection {
-				if isMeasurementStaleMap(nextProbeIdentities, pd.owner, pd.test, pd.measurementIdentity) {
+				if isMeasurementStaleMap(nextProbeIdentities, pd.owner, pd.test, pd.measurementIdentity, pd.measurementGen) {
 					delete(rt.suppressedDirection, evName)
 				}
 			}
 			for evName, pl := range rt.pendingLatch {
-				if isMeasurementStaleMap(nextProbeIdentities, pl.owner, pl.test, pl.measurementIdentity) {
+				if isMeasurementStaleMap(nextProbeIdentities, pl.owner, pl.test, pl.measurementIdentity, pl.measurementGen) {
 					rt.onLatched[evName] = false
 					delete(rt.pendingLatch, evName)
 				}
@@ -889,14 +892,14 @@ func (e *Engine) apply(policies []*config.EventPolicy, cfg *config.Config, enfor
 		var purged int64
 		for key, de := range e.pending.cooldown {
 			if rev, ok := nextRev[de.action.policyName]; !ok || rev != de.action.semRev ||
-				(nextProbeIdentities != nil && isMeasurementStaleMap(nextProbeIdentities, de.action.testOwner, de.action.testName, de.action.measurementIdentity)) {
+				(nextProbeIdentities != nil && isMeasurementStaleMap(nextProbeIdentities, de.action.testOwner, de.action.testName, de.action.measurementIdentity, de.action.measurementGen)) {
 				delete(e.pending.cooldown, key)
 				purged++
 			}
 		}
 		for name, a := range e.pending.budget {
 			if rev, ok := nextRev[name]; !ok || rev != a.semRev ||
-				(nextProbeIdentities != nil && isMeasurementStaleMap(nextProbeIdentities, a.testOwner, a.testName, a.measurementIdentity)) {
+				(nextProbeIdentities != nil && isMeasurementStaleMap(nextProbeIdentities, a.testOwner, a.testName, a.measurementIdentity, a.measurementGen)) {
 				delete(e.pending.budget, name)
 				purged++
 			}
@@ -1011,12 +1014,12 @@ func (e *Engine) HandleEvent(ev rpm.Event) {
 			// take a queue slot or a lock (#2139 pre-classify). #14724: the
 			// crossing produced no remediation, so release its edge latch.
 			e.counters.rejected.Add(1)
-			e.releaseEdgeLatch(tp.pol.Name, ev.Name, tp.semRev, tp.verdictSeq)
+			e.releaseEdgeLatchWithMeas(tp.pol.Name, ev.Name, tp.semRev, tp.verdictSeq, tp.measurementGen)
 			continue
 		}
 		if len(ops) == 0 {
 			// Nothing to do, and nothing fired: release the latch (#14724).
-			e.releaseEdgeLatch(tp.pol.Name, ev.Name, tp.semRev, tp.verdictSeq)
+			e.releaseEdgeLatchWithMeas(tp.pol.Name, ev.Name, tp.semRev, tp.verdictSeq, tp.measurementGen)
 			continue
 		}
 		// Stamp the action with the policy's semantic revision as of this
@@ -1033,6 +1036,7 @@ func (e *Engine) HandleEvent(ev rpm.Event) {
 			testName:            ev.TestName,
 			verdictSeq:          tp.verdictSeq,
 			measurementIdentity: tp.measurementIdentity,
+			measurementGen:      tp.measurementGen,
 			ops:                 ops,
 		}) {
 			// fire. evaluateEvent already armed the edge latch for it; leaving
@@ -1040,7 +1044,7 @@ func (e *Engine) HandleEvent(ev rpm.Event) {
 			// threshold event until some clause drops below its threshold —
 			// which, for the sustained fault the remediation exists to fix,
 			// never happens. Roll it back so the next event retries.
-			e.releaseEdgeLatch(tp.pol.Name, ev.Name, tp.semRev, tp.verdictSeq)
+			e.releaseEdgeLatchWithMeas(tp.pol.Name, ev.Name, tp.semRev, tp.verdictSeq, tp.measurementGen)
 		}
 	}
 }
@@ -1203,7 +1207,7 @@ func (e *Engine) runAction(a plannedAction) {
 		}
 		if e.isActionMeasurementStale(a) {
 			e.counters.droppedStale.Add(1)
-			e.releaseEdgeLatch(a.policyName, a.event, a.semRev, a.verdictSeq)
+			e.releaseActionEdgeLatch(a)
 			slog.Info("event-options: remediation dropped (stale queued action)",
 				"policy", a.policyName, "event", a.event,
 				"test-owner", a.testOwner, "test-name", a.testName,
@@ -1215,7 +1219,7 @@ func (e *Engine) runAction(a plannedAction) {
 			// before budget deferral so a stale action neither consumes a
 			// pending.budget slot nor enters configure mode.
 			e.counters.droppedStale.Add(1)
-			e.releaseEdgeLatch(a.policyName, a.event, a.semRev, a.verdictSeq)
+			e.releaseActionEdgeLatch(a)
 			slog.Info("event-options: remediation dropped (stale queued action)",
 				"policy", a.policyName, "event", a.event,
 				"test-owner", a.testOwner, "test-name", a.testName,
@@ -1246,7 +1250,7 @@ func (e *Engine) runAction(a plannedAction) {
 			// it still matched live state at commit time. Passing it lets
 			// armCooldown skip the stamp if this action's OWN commit redefined
 			// the policy (R1 -> R2), which reconciled a fresh re-armed runtime.
-			e.armCooldownForEvent(a.policyName, a.semRev, a.event, a.verdictSeq)
+			e.armCooldownForAction(a)
 			slog.Info("event-options: configuration committed",
 				"policy", a.policyName, "commands", len(a.ops))
 			return
@@ -1263,7 +1267,7 @@ func (e *Engine) runAction(a plannedAction) {
 		if errors.As(err, &debt) {
 			e.counters.committed.Add(1)
 			e.counters.committedWithDebt.Add(1)
-			e.armCooldownForEvent(a.policyName, a.semRev, a.event, a.verdictSeq)
+			e.armCooldownForAction(a)
 			slog.Warn("event-options: configuration committed with apply debt",
 				"policy", a.policyName, "commands", len(a.ops), "err", debt.err)
 			return
@@ -1278,7 +1282,7 @@ func (e *Engine) runAction(a plannedAction) {
 			// (not this crossing) armed the cooldown, which still throttles
 			// re-fire until it expires.
 			e.counters.droppedStale.Add(1)
-			e.releaseEdgeLatch(a.policyName, a.event, a.semRev, a.verdictSeq)
+			e.releaseActionEdgeLatch(a)
 			slog.Info("event-options: remediation dropped (stale queued action)",
 				"policy", a.policyName, "err", err)
 			return
@@ -1319,7 +1323,7 @@ func (e *Engine) runAction(a plannedAction) {
 			// of discarding it as a permanent CommitCheck reject.
 			if e.now().After(deadline) {
 				e.counters.droppedLockHeld.Add(1)
-				e.releaseEdgeLatch(a.policyName, a.event, a.semRev, a.verdictSeq)
+				e.releaseActionEdgeLatch(a)
 				slog.Warn("event-options: remediation dropped (config lock held past deadline)",
 					"policy", a.policyName, "err", err)
 				return
@@ -1360,7 +1364,7 @@ func (e *Engine) runAction(a plannedAction) {
 		// re-attempting a full commit per edge; pre-reservation failures
 		// (bad apply / CommitCheck reject) keep the per-event re-count.
 		e.counters.rejected.Add(1)
-		e.releaseEdgeLatch(a.policyName, a.event, a.semRev, a.verdictSeq)
+		e.releaseActionEdgeLatch(a)
 		slog.Warn("event-options: remediation rejected",
 			"policy", a.policyName, "err", err)
 		return
@@ -1717,7 +1721,7 @@ func (e *Engine) staleReason(a plannedAction) string {
 	if rev != a.semRev {
 		return "policy redefined"
 	}
-	if e.isActionMeasurementStaleLocked(a.testOwner, a.testName, a.measurementIdentity) {
+	if e.isActionMeasurementStaleLocked(a.testOwner, a.testName, a.measurementIdentity, a.measurementGen) {
 		return staleReasonMeasurementChanged
 	}
 	if e.isVerdictSupersededLocked(a.event, a.testOwner, a.testName, a.verdictSeq) {
@@ -1755,7 +1759,13 @@ func (e *Engine) staleReason(a plannedAction) string {
 // The identity check and the stamp are performed under e.mu in one critical
 // section so a concurrent Apply cannot swap the runtime between them (no TOCTOU).
 func (e *Engine) armCooldown(name, authRev string) {
-	e.armCooldownForEvent(name, authRev, "", 0)
+	e.armCooldownForEventWithMeas(name, authRev, "", 0, 0)
+}
+
+// armCooldownForAction records a successful commit for a and clears its
+// uncommitted pendingLatch entry (#19381, #19756).
+func (e *Engine) armCooldownForAction(a plannedAction) {
+	e.armCooldownForEventWithMeas(a.policyName, a.semRev, a.event, a.verdictSeq, a.measurementGen)
 }
 
 // armCooldownForEvent records a successful-commit timestamp under e.mu (#5311)
@@ -1763,6 +1773,10 @@ func (e *Engine) armCooldown(name, authRev string) {
 // so a promoted #3756 M1 edge latch stays intact and cannot be cleared by a
 // superseded predecessor action's delayed releaseEdgeLatch call.
 func (e *Engine) armCooldownForEvent(name, authRev, eventName string, verdictSeq uint64) {
+	e.armCooldownForEventWithMeas(name, authRev, eventName, verdictSeq, 0)
+}
+
+func (e *Engine) armCooldownForEventWithMeas(name, authRev, eventName string, verdictSeq, measGen uint64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.semRev[name] != authRev {
@@ -1778,7 +1792,9 @@ func (e *Engine) armCooldownForEvent(name, authRev, eventName string, verdictSeq
 			rt.pendingTrigger = time.Time{}
 		}
 		if eventName != "" {
-			if pl, ok := rt.pendingLatch[eventName]; ok && (verdictSeq == 0 || pl.verdictSeq <= verdictSeq) {
+			if pl, ok := rt.pendingLatch[eventName]; ok &&
+				(verdictSeq == 0 || pl.verdictSeq <= verdictSeq) &&
+				(measGen == 0 || pl.measurementGen <= measGen) {
 				delete(rt.pendingLatch, eventName)
 			}
 		}

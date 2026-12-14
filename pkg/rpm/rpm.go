@@ -1393,8 +1393,9 @@ func drainProbeBody(body io.Reader) error {
 	return err
 }
 
-// probeMeasurementIdentity renders the RESOLVED measurement a verdict is about
-// (#6561): everything that determines WHAT is being probed and BY WHICH PATH.
+// ProbeMeasurementIdentity renders the RESOLVED measurement a verdict is about
+// (#6561, #19756): everything that determines WHAT is being probed and BY WHICH
+// PATH.
 //
 // The destination interface is resolved through routing.ResolveProbeInterface
 // with the live RETH map — the same call BuildProbePins makes — so a RETH remap
@@ -1409,8 +1410,6 @@ func drainProbeBody(body io.Reader) error {
 // POSITION in the pin band. It does not move when a RETH remap changes the
 // resolved interface, and it DOES move when an unrelated test is added earlier
 // in sort order. Both directions are wrong.
-// ProbeMeasurementIdentity renders the RESOLVED measurement a verdict is about
-// (#6561, #19756): everything that determines WHAT is being probed and BY WHICH PATH.
 func ProbeMeasurementIdentity(test *config.RPMTest, rethMap map[string]string, cfg *config.Config) string {
 	return ProbeMeasurementIdentityWith(test, rethMap, cfg, nil)
 }
@@ -1421,6 +1420,8 @@ func ProbeMeasurementIdentityWith(test *config.RPMTest, rethMap map[string]strin
 	return probeMeasurementIdentityWith(test, rethMap, cfg, tunMap)
 }
 
+// probeMeasurementIdentity returns the resolved measurement identity for test
+// using the default tunnel map lookup.
 func probeMeasurementIdentity(test *config.RPMTest, rethMap map[string]string, cfg *config.Config) string {
 	return probeMeasurementIdentityWith(test, rethMap, cfg, nil)
 }

@@ -71,7 +71,7 @@ func (e *Engine) enqueue(a plannedAction) bool {
 		e.finishBudgetReplays(droppedReplays)
 	}
 	if hasEvicted {
-		e.releaseEdgeLatch(evicted.policyName, evicted.event, evicted.semRev, evicted.verdictSeq)
+		e.releaseActionEdgeLatch(evicted)
 		slog.Warn("event-options: critical remediation displaced queued action",
 			"policy", evicted.policyName, "critical-policy", a.policyName)
 	}
@@ -116,9 +116,26 @@ func (e *Engine) enqueue(a plannedAction) bool {
 // crossing costs at most a delay to the next event rather than being consumed
 // outright, which is the whole of the defect.
 func (e *Engine) releaseEdgeLatch(name, eventName, authRev string, verdictSeq uint64) {
+	e.releaseEdgeLatchWithMeas(name, eventName, authRev, verdictSeq, 0)
+}
+
+// releaseEdgeLatchWithMeas acquires e.mu and delegates to
+// releaseEdgeLatchWithMeasLocked (#19381, #19756).
+func (e *Engine) releaseEdgeLatchWithMeas(name, eventName, authRev string, verdictSeq, measGen uint64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.releaseEdgeLatchLocked(name, eventName, authRev, verdictSeq)
+	e.releaseEdgeLatchWithMeasLocked(name, eventName, authRev, verdictSeq, measGen)
+}
+
+// releaseActionEdgeLatch releases the uncommitted edge latch owned by a,
+// guarded by semantic revision, verdictSeq, and measurementGen (#19381, #19756).
+func (e *Engine) releaseActionEdgeLatch(a plannedAction) {
+	e.releaseEdgeLatchWithMeas(a.policyName, a.event, a.semRev, a.verdictSeq, a.measurementGen)
+}
+
+// releaseActionEdgeLatchLocked is releaseActionEdgeLatch with e.mu already held.
+func (e *Engine) releaseActionEdgeLatchLocked(a plannedAction) {
+	e.releaseEdgeLatchWithMeasLocked(a.policyName, a.event, a.semRev, a.verdictSeq, a.measurementGen)
 }
 
 // releaseEdgeLatchLocked clears the edge latch under e.mu when authRev still
@@ -127,6 +144,13 @@ func (e *Engine) releaseEdgeLatch(name, eventName, authRev string, verdictSeq ui
 // belongs to this action rather than a newer crossing or a promoted commit
 // (#19381). Caller must hold e.mu.
 func (e *Engine) releaseEdgeLatchLocked(name, eventName, authRev string, verdictSeq uint64) {
+	e.releaseEdgeLatchWithMeasLocked(name, eventName, authRev, verdictSeq, 0)
+}
+
+// releaseEdgeLatchWithMeasLocked implements releaseEdgeLatchLocked with
+// measurement-generation ABA protection for both verdict and non-verdict RPM
+// events (#19381, #19756). Caller must hold e.mu.
+func (e *Engine) releaseEdgeLatchWithMeasLocked(name, eventName, authRev string, verdictSeq, measGen uint64) {
 	if e.semRev[name] != authRev {
 		// Successor generation installed, or the policy removed, while this
 		// action was rejected. Its latch is not ours to clear.
@@ -136,12 +160,14 @@ func (e *Engine) releaseEdgeLatchLocked(name, eventName, authRev string, verdict
 	if rt == nil {
 		return
 	}
-	if verdictSeq > 0 {
+	if verdictSeq > 0 || measGen > 0 {
 		pl, hasPending := rt.pendingLatch[eventName]
-		if !hasPending || pl.verdictSeq > verdictSeq {
+		if !hasPending ||
+			(verdictSeq > 0 && pl.verdictSeq > verdictSeq) ||
+			(measGen > 0 && pl.measurementGen > measGen) {
 			// Either a commit already promoted and claimed this latch
 			// (clearing pendingLatch in armCooldownForEvent), or a newer
-			// crossing replaced it after this verdict was superseded (#19381).
+			// crossing/measurement replaced it after this one went stale.
 			return
 		}
 		delete(rt.pendingLatch, eventName)
