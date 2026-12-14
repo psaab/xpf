@@ -1049,16 +1049,24 @@ func (c *ctl) showVRRP() error {
 		fmt.Println(resp.ServiceStatus)
 	}
 
-	fmt.Printf("%-14s %-6s %-8s %-10s %-16s %-8s\n",
-		"Interface", "Group", "State", "Priority", "VIP", "Preempt")
+	fmt.Printf("%-14s %-6s %-8s %-10s %-10s %-8s %-16s %-8s\n",
+		"Interface", "Group", "State", "EffPrio", "CfgPrio", "Track", "VIP", "Preempt")
 	for _, inst := range resp.Instances {
+		eff := inst.EffectivePriority
+		if eff == 0 && !inst.TrackDown && inst.Priority > 0 {
+			eff = inst.Priority
+		}
+		track := "ok"
+		if inst.TrackDown {
+			track = "down"
+		}
 		preempt := "no"
 		if inst.Preempt {
 			preempt = "yes"
 		}
 		vip := strings.Join(inst.VirtualAddresses, ",")
-		fmt.Printf("%-14s %-6d %-8s %-10d %-16s %-8s\n",
-			inst.Interface, inst.GroupId, inst.State, inst.Priority, vip, preempt)
+		fmt.Printf("%-14s %-6d %-8s %-10d %-10d %-8s %-16s %-8s\n",
+			inst.Interface, inst.GroupId, inst.State, eff, inst.Priority, track, vip, preempt)
 	}
 	return nil
 }

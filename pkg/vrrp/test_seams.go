@@ -44,6 +44,20 @@ func (m *Manager) SeedInstanceForTesting(inst Instance, state VRRPState) {
 	}
 }
 
+// SetTrackDownForTesting flips the tracked-link down flag on a seeded or
+// running instance so external status-surface tests (REST/gRPC/CLI) can verify
+// effective-priority demotion and recovery without host netlink events (#19655).
+func (m *Manager) SetTrackDownForTesting(iface string, groupID int, family string, down bool) bool {
+	m.mu.RLock()
+	vi := m.instances[instanceKey{iface: iface, groupID: groupID, family: family}]
+	m.mu.RUnlock()
+	if vi == nil {
+		return false
+	}
+	vi.setTrackDown(down)
+	return true
+}
+
 // Test seams for the #17052 mode-parity cell (pkg/cluster/test_seams.go
 // precedent): the daemon parity test must observe the REAL VRRP VIP leg
 // (CollectRethInstances -> sendGARPReservedMode), which needs the

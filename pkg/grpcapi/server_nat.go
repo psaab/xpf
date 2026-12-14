@@ -573,23 +573,29 @@ func (s *Server) GetVRRPStatus(_ context.Context, _ *pb.GetVRRPStatusRequest) (*
 		if s.cluster != nil {
 			instances = append(instances, vrrp.CollectRethInstances(cfg, s.cluster.LocalPriorities())...)
 		}
-		var runtimeStates map[string]string
+		var runtimeByKey map[string]vrrp.VRRPEvent
 		if s.vrrpMgr != nil {
-			runtimeStates = s.vrrpMgr.States()
+			runtimeByKey = s.vrrpMgr.InstanceStatesByKey()
 		}
 		for _, inst := range instances {
 			key := vrrp.StateKey(inst.Interface, inst.GroupID, inst.Family)
 			state := "INIT"
-			if s, ok := runtimeStates[key]; ok {
-				state = s
+			effectivePriority := inst.Priority
+			trackDown := false
+			if ev, ok := runtimeByKey[key]; ok {
+				state = ev.State.String()
+				effectivePriority = ev.EffectivePriority
+				trackDown = ev.TrackDown
 			}
 			resp.Instances = append(resp.Instances, &pb.VRRPInstanceInfo{
-				Interface:        inst.Interface,
-				GroupId:          int32(inst.GroupID),
-				State:            state,
-				Priority:         int32(inst.Priority),
-				VirtualAddresses: inst.VirtualAddresses,
-				Preempt:          inst.Preempt,
+				Interface:         inst.Interface,
+				GroupId:           int32(inst.GroupID),
+				State:             state,
+				Priority:          int32(inst.Priority),
+				EffectivePriority: int32(effectivePriority),
+				TrackDown:         trackDown,
+				VirtualAddresses:  inst.VirtualAddresses,
+				Preempt:           inst.Preempt,
 			})
 		}
 	}

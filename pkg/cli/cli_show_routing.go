@@ -631,28 +631,36 @@ func (c *CLI) showVRRP() error {
 		return nil
 	}
 
-	// Get runtime states from VRRP manager.
-	var states map[string]string
+	// Get runtime states and effective tracked priorities from one VRRP snapshot (#19655).
+	var runtimeByKey map[string]vrrp.VRRPEvent
 	if c.vrrpMgr != nil {
-		states = c.vrrpMgr.States()
+		runtimeByKey = c.vrrpMgr.InstanceStatesByKey()
 		fmt.Println(c.vrrpMgr.Status())
 	}
 
-	fmt.Printf("%-14s %-6s %-8s %-10s %-16s %-8s\n",
-		"Interface", "Group", "State", "Priority", "VIP", "Preempt")
+	fmt.Printf("%-14s %-6s %-8s %-10s %-10s %-8s %-16s %-8s\n",
+		"Interface", "Group", "State", "EffPrio", "CfgPrio", "Track", "VIP", "Preempt")
 	for _, inst := range instances {
 		key := vrrp.StateKey(inst.Interface, inst.GroupID, inst.Family)
 		state := "INIT"
-		if s, ok := states[key]; ok {
-			state = s
+		effectivePriority := inst.Priority
+		trackDown := false
+		if ev, ok := runtimeByKey[key]; ok {
+			state = ev.State.String()
+			effectivePriority = ev.EffectivePriority
+			trackDown = ev.TrackDown
+		}
+		track := "ok"
+		if trackDown {
+			track = "down"
 		}
 		preempt := "no"
 		if inst.Preempt {
 			preempt = "yes"
 		}
 		vip := strings.Join(inst.VirtualAddresses, ",")
-		fmt.Printf("%-14s %-6d %-8s %-10d %-16s %-8s\n",
-			inst.Interface, inst.GroupID, state, inst.Priority, vip, preempt)
+		fmt.Printf("%-14s %-6d %-8s %-10d %-10d %-8s %-16s %-8s\n",
+			inst.Interface, inst.GroupID, state, effectivePriority, inst.Priority, track, vip, preempt)
 	}
 	return nil
 }

@@ -813,12 +813,14 @@ type NATRuleStatsInfo struct {
 
 // VRRPInstanceInfo holds VRRP instance information.
 type VRRPInstanceInfo struct {
-	Interface        string   `json:"interface"`
-	GroupID          int      `json:"group_id"`
-	State            string   `json:"state"`
-	Priority         int      `json:"priority"`
-	VirtualAddresses []string `json:"virtual_addresses"`
-	Preempt          bool     `json:"preempt"`
+	Interface         string   `json:"interface"`
+	GroupID           int      `json:"group_id"`
+	State             string   `json:"state"`
+	Priority          int      `json:"priority"`
+	EffectivePriority int      `json:"effective_priority"`
+	TrackDown         bool     `json:"track_down,omitempty"`
+	VirtualAddresses  []string `json:"virtual_addresses"`
+	Preempt           bool     `json:"preempt"`
 }
 
 // VRRPStatusResponse holds VRRP status.

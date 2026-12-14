@@ -8230,15 +8230,17 @@ func (x *GetVRRPStatusResponse) GetServiceStatus() string {
 }
 
 type VRRPInstanceInfo struct {
-	state            protoimpl.MessageState `protogen:"open.v1"`
-	Interface        string                 `protobuf:"bytes,1,opt,name=interface,proto3" json:"interface,omitempty"`
-	GroupId          int32                  `protobuf:"varint,2,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`
-	State            string                 `protobuf:"bytes,3,opt,name=state,proto3" json:"state,omitempty"`
-	Priority         int32                  `protobuf:"varint,4,opt,name=priority,proto3" json:"priority,omitempty"`
-	VirtualAddresses []string               `protobuf:"bytes,5,rep,name=virtual_addresses,json=virtualAddresses,proto3" json:"virtual_addresses,omitempty"`
-	Preempt          bool                   `protobuf:"varint,6,opt,name=preempt,proto3" json:"preempt,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	Interface         string                 `protobuf:"bytes,1,opt,name=interface,proto3" json:"interface,omitempty"`
+	GroupId           int32                  `protobuf:"varint,2,opt,name=group_id,json=groupId,proto3" json:"group_id,omitempty"`
+	State             string                 `protobuf:"bytes,3,opt,name=state,proto3" json:"state,omitempty"`
+	Priority          int32                  `protobuf:"varint,4,opt,name=priority,proto3" json:"priority,omitempty"`
+	VirtualAddresses  []string               `protobuf:"bytes,5,rep,name=virtual_addresses,json=virtualAddresses,proto3" json:"virtual_addresses,omitempty"`
+	Preempt           bool                   `protobuf:"varint,6,opt,name=preempt,proto3" json:"preempt,omitempty"`
+	EffectivePriority int32                  `protobuf:"varint,7,opt,name=effective_priority,json=effectivePriority,proto3" json:"effective_priority,omitempty"`
+	TrackDown         bool                   `protobuf:"varint,8,opt,name=track_down,json=trackDown,proto3" json:"track_down,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *VRRPInstanceInfo) Reset() {
@@ -8309,6 +8311,20 @@ func (x *VRRPInstanceInfo) GetVirtualAddresses() []string {
 func (x *VRRPInstanceInfo) GetPreempt() bool {
 	if x != nil {
 		return x.Preempt
+	}
+	return false
+}
+
+func (x *VRRPInstanceInfo) GetEffectivePriority() int32 {
+	if x != nil {
+		return x.EffectivePriority
+	}
+	return 0
+}
+
+func (x *VRRPInstanceInfo) GetTrackDown() bool {
+	if x != nil {
+		return x.TrackDown
 	}
 	return false
 }
@@ -11618,14 +11634,17 @@ const file_xpf_proto_rawDesc = "" +
 	"\x14GetVRRPStatusRequest\"v\n" +
 	"\x15GetVRRPStatusResponse\x126\n" +
 	"\tinstances\x18\x01 \x03(\v2\x18.xpf.v1.VRRPInstanceInfoR\tinstances\x12%\n" +
-	"\x0eservice_status\x18\x02 \x01(\tR\rserviceStatus\"\xc4\x01\n" +
+	"\x0eservice_status\x18\x02 \x01(\tR\rserviceStatus\"\x92\x02\n" +
 	"\x10VRRPInstanceInfo\x12\x1c\n" +
 	"\tinterface\x18\x01 \x01(\tR\tinterface\x12\x19\n" +
 	"\bgroup_id\x18\x02 \x01(\x05R\agroupId\x12\x14\n" +
 	"\x05state\x18\x03 \x01(\tR\x05state\x12\x1a\n" +
 	"\bpriority\x18\x04 \x01(\x05R\bpriority\x12+\n" +
 	"\x11virtual_addresses\x18\x05 \x03(\tR\x10virtualAddresses\x12\x18\n" +
-	"\apreempt\x18\x06 \x01(\bR\apreempt\"\xc6\x04\n" +
+	"\apreempt\x18\x06 \x01(\bR\apreempt\x12-\n" +
+	"\x12effective_priority\x18\a \x01(\x05R\x11effectivePriority\x12\x1d\n" +
+	"\n" +
+	"track_down\x18\b \x01(\bR\ttrackDown\"\xc6\x04\n" +
 	"\x14MatchPoliciesRequest\x12\x1b\n" +
 	"\tfrom_zone\x18\x01 \x01(\tR\bfromZone\x12\x17\n" +
 	"\ato_zone\x18\x02 \x01(\tR\x06toZone\x12\x1b\n" +

@@ -1122,6 +1122,8 @@ message VRRPInstanceInfo {
   int32 priority = 4;
   repeated string virtual_addresses = 5;
   bool preempt = 6;
+  int32 effective_priority = 7;
+  bool track_down = 8;
 }
 
 // --- Policy match ---

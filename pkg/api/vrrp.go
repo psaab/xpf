@@ -26,9 +26,9 @@ func (s *Server) vrrpHandler(w http.ResponseWriter, _ *http.Request) {
 		if s.vrrpLocalPrioritiesFn != nil {
 			instances = append(instances, vrrp.CollectRethInstances(cfg, s.vrrpLocalPrioritiesFn())...)
 		}
-		var states map[string]string
+		var runtimeByKey map[string]vrrp.VRRPEvent
 		if s.vrrpMgr != nil {
-			states = s.vrrpMgr.States()
+			runtimeByKey = s.vrrpMgr.InstanceStatesByKey()
 		}
 		for _, inst := range instances {
 			addrs := inst.VirtualAddresses
@@ -37,16 +37,22 @@ func (s *Server) vrrpHandler(w http.ResponseWriter, _ *http.Request) {
 			}
 			key := vrrp.StateKey(inst.Interface, inst.GroupID, inst.Family)
 			state := "INIT"
-			if st, ok := states[key]; ok {
-				state = st
+			effectivePriority := inst.Priority
+			trackDown := false
+			if ev, ok := runtimeByKey[key]; ok {
+				state = ev.State.String()
+				effectivePriority = ev.EffectivePriority
+				trackDown = ev.TrackDown
 			}
 			resp.Instances = append(resp.Instances, VRRPInstanceInfo{
-				Interface:        inst.Interface,
-				GroupID:          inst.GroupID,
-				State:            state,
-				Priority:         inst.Priority,
-				VirtualAddresses: addrs,
-				Preempt:          inst.Preempt,
+				Interface:         inst.Interface,
+				GroupID:           inst.GroupID,
+				State:             state,
+				Priority:          inst.Priority,
+				EffectivePriority: effectivePriority,
+				TrackDown:         trackDown,
+				VirtualAddresses:  addrs,
+				Preempt:           inst.Preempt,
 			})
 		}
 	}
