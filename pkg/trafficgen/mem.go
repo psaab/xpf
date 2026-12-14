@@ -25,15 +25,14 @@ type memItem struct {
 // MemBackend is an unprivileged in-memory TxBackend + RxBackend pair suitable
 // for unit tests and single-process loopback self-validation.
 type MemBackend struct {
-	ch           chan memItem
-	fault        FaultInjector
-	mu           sync.Mutex
-	closed       bool
-	seq          uint64
-	held         *memItem
-	heldReady    bool
-	flushHeld    bool
-	hasFlushHeld uint32 // atomic mirror of (flushHeld && held != nil) for lock-free Recv fast path
+	ch         chan memItem
+	fault      FaultInjector
+	mu         sync.Mutex
+	closed     bool
+	seq        uint64
+	held       *memItem
+	pending    []memItem // committed overflow FIFO (satisfied reorder holds, dups, flushed tails)
+	hasPending uint32    // atomic mirror of len(pending) > 0 for lock-free Recv fast path
 }
 
 func NewMemBackend(capacity int, fault FaultInjector) *MemBackend {
@@ -46,27 +45,49 @@ func NewMemBackend(capacity int, fault FaultInjector) *MemBackend {
 	}
 }
 
+func (m *MemBackend) pushPendingLocked(item memItem) {
+	m.pending = append(m.pending, item)
+	atomic.StoreUint32(&m.hasPending, 1)
+}
+
+func (m *MemBackend) drainPendingLocked() bool {
+	for len(m.pending) > 0 {
+		if !m.enqueue(m.pending[0]) {
+			return false
+		}
+		m.pending[0] = memItem{}
+		m.pending = m.pending[1:]
+	}
+	if m.pending != nil {
+		m.pending = nil
+	}
+	atomic.StoreUint32(&m.hasPending, 0)
+	return true
+}
+
+func (m *MemBackend) emitOrQueueLocked(item memItem) {
+	if len(m.pending) == 0 && m.enqueue(item) {
+		return
+	}
+	m.pushPendingLocked(item)
+}
+
 func (m *MemBackend) SendBatch(frames [][]byte) (int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
 		return 0, errors.New("trafficgen: mem backend closed")
 	}
-	if m.flushHeld {
-		m.flushHeld = false
-		atomic.StoreUint32(&m.hasFlushHeld, 0)
+	if len(frames) == 0 {
+		return 0, nil
 	}
 	sent := 0
 	for _, f := range frames {
-		// If a previously held reorder frame already had its 1-slot delay
-		// satisfied by an earlier enqueued frame, emit it before accepting
-		// any newer frame so tight channels preserve exact reorder order.
-		if m.held != nil && m.heldReady {
-			if !m.enqueue(*m.held) {
-				return sent, nil
-			}
-			m.held = nil
-			m.heldReady = false
+		// Drain committed overflow frames (satisfied reorder holds, dups, or
+		// previously flushed tails) into m.ch before accepting a new frame so
+		// tight channels preserve exact FIFO order without shifting m.seq.
+		if !m.drainPendingLocked() {
+			return sent, nil
 		}
 		// Candidate 1-based ordinal for this frame; committed to m.seq only
 		// once the frame is actually accepted by the backend so caller retries
@@ -90,7 +111,6 @@ func (m *MemBackend) SendBatch(frames [][]byte) (int, error) {
 
 		if m.fault.ReorderEvery > 0 && n%m.fault.ReorderEvery == 0 && m.held == nil {
 			m.held = &item
-			m.heldReady = false
 			m.seq = n
 			sent++
 			continue
@@ -100,17 +120,14 @@ func (m *MemBackend) SendBatch(frames [][]byte) (int, error) {
 		}
 		m.seq = n
 		if m.held != nil {
-			if m.enqueue(*m.held) {
-				m.held = nil
-				m.heldReady = false
-			} else {
-				m.heldReady = true
-			}
+			h := *m.held
+			m.held = nil
+			m.emitOrQueueLocked(h)
 		}
 		if m.fault.DupEvery > 0 && n%m.fault.DupEvery == 0 {
 			dup := make([]byte, len(cp))
 			copy(dup, cp)
-			_ = m.enqueue(memItem{frame: dup, rxNanos: ts})
+			m.emitOrQueueLocked(memItem{frame: dup, rxNanos: ts})
 		}
 		sent++
 	}
@@ -135,21 +152,11 @@ func (m *MemBackend) Flush() {
 }
 
 func (m *MemBackend) flushLocked() {
-	if m.held == nil {
-		m.flushHeld = false
-		atomic.StoreUint32(&m.hasFlushHeld, 0)
-		return
-	}
-	if m.enqueue(*m.held) {
+	if m.held != nil {
+		m.pushPendingLocked(*m.held)
 		m.held = nil
-		m.heldReady = false
-		m.flushHeld = false
-		atomic.StoreUint32(&m.hasFlushHeld, 0)
-		return
 	}
-	// Channel is full; Recv will drain m.ch first and then deliver m.held.
-	m.flushHeld = true
-	atomic.StoreUint32(&m.hasFlushHeld, 1)
+	_ = m.drainPendingLocked()
 }
 
 func (m *MemBackend) Recv(fn func(frame []byte, rxNanos int64)) int {
@@ -160,7 +167,7 @@ func (m *MemBackend) Recv(fn func(frame []byte, rxNanos int64)) int {
 			fn(item.frame, item.rxNanos)
 			n++
 		default:
-			if atomic.LoadUint32(&m.hasFlushHeld) == 0 {
+			if atomic.LoadUint32(&m.hasPending) == 0 {
 				return n
 			}
 			m.mu.Lock()
@@ -172,21 +179,21 @@ func (m *MemBackend) Recv(fn func(frame []byte, rxNanos int64)) int {
 				continue
 			default:
 			}
-			if !m.flushHeld || m.held == nil {
-				m.flushHeld = false
-				atomic.StoreUint32(&m.hasFlushHeld, 0)
+			if len(m.pending) == 0 {
+				atomic.StoreUint32(&m.hasPending, 0)
 				m.mu.Unlock()
 				return n
 			}
-			item := *m.held
-			m.held = nil
-			m.heldReady = false
-			m.flushHeld = false
-			atomic.StoreUint32(&m.hasFlushHeld, 0)
+			item := m.pending[0]
+			m.pending[0] = memItem{}
+			m.pending = m.pending[1:]
+			if len(m.pending) == 0 {
+				m.pending = nil
+				atomic.StoreUint32(&m.hasPending, 0)
+			}
 			m.mu.Unlock()
 			fn(item.frame, item.rxNanos)
 			n++
-			return n
 		}
 	}
 	return n

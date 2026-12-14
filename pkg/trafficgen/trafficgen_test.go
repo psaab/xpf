@@ -325,8 +325,16 @@ func TestFaultDetectionLossDupReorderCorrupt(t *testing.T) {
 		if err != nil || n != 2 {
 			t.Fatalf("SendBatch=(%d, %v) want (2, nil)", n, err)
 		}
-		// Flush must not block when channel is full, and Recv must deliver both f0 and f1.
+		// Flush must not block when channel is full; subsequent SendBatch(nil)
+		// or zero-progress SendBatch must not lose the flushed frame, and Recv
+		// must deliver both f0 and f1.
 		mem.Flush()
+		if n, err := mem.SendBatch(nil); err != nil || n != 0 {
+			t.Fatalf("SendBatch(nil)=(%d, %v) want (0, nil)", n, err)
+		}
+		if n, err := mem.SendBatch([][]byte{f0}); err != nil || n != 0 {
+			t.Fatalf("full SendBatch after Flush=(%d, %v) want (0, nil)", n, err)
+		}
 
 		var gotSeqs []uint32
 		for mem.Recv(func(frame []byte, _ int64) {
@@ -924,6 +932,8 @@ func TestMemBackendRetryPreservesDeterministicFaultPositions(t *testing.T) {
 		{"corrupt_every_3", FaultInjector{CorruptEvery: 3}, 9},
 		{"drop_every_3", FaultInjector{DropEvery: 3}, 9},
 		{"reorder_every_3", FaultInjector{ReorderEvery: 3}, 9},
+		{"dup_every_3", FaultInjector{DupEvery: 3}, 9},
+		{"reorder_and_dup", FaultInjector{ReorderEvery: 3, DupEvery: 2}, 10},
 	}
 
 	for _, tc := range cases {
