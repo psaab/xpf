@@ -1387,6 +1387,126 @@ fn per_flow_metric_includes_starved_zero_streams() {
 }
 
 #[test]
+fn partial_window_stream_quantiles_normalized_by_window_19784() {
+    // #19784 (SYS-48): 1-of-60 stream at 1 Gb/s alongside a 60-of-60
+    // stream at 1 Gb/s must report min_mbps ~16.67 Mb/s (1000 / 60),
+    // NOT 1000 Mb/s, in the emitted JSON distribution, while Gate 2
+    // still fails on the high CoV.
+    let tmp = TempGuard::new("partial_window_quantiles_19784");
+    let sockets = [5u64, 7];
+    let mut intervals: Vec<Vec<StreamSample>> = Vec::new();
+    for i in 0..60u64 {
+        let mut iv = vec![StreamSample {
+            socket: 5,
+            start: i as f64,
+            end: i as f64 + 1.0,
+            bits_per_second: 1.0e9,
+        }];
+        if i == 0 {
+            iv.push(StreamSample {
+                socket: 7,
+                start: 0.0,
+                end: 1.0,
+                bits_per_second: 1.0e9,
+            });
+        }
+        intervals.push(iv);
+    }
+    let json_str = synth_iperf3_json(60, &sockets, intervals);
+    let tsv_str = make_distribution_tsv(&[2], &timestamps_for(60), "ge-0-0-2");
+    let (output, verdict) = run_with_inputs(
+        &tmp,
+        &json_str,
+        &tsv_str,
+        &[
+            "--iface",
+            "ge-0-0-2",
+            "--n-workers",
+            "1",
+            "--warmup-secs",
+            "0",
+            "--final-burst-secs",
+            "0",
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "1-of-60 stream must fail Gate 2; stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let v = verdict.expect("verdict JSON");
+    assert_eq!(v["verdict"], "FAIL");
+    let q = &v["per_flow_throughput_mbps"];
+    assert_eq!(q["stream_count"], 2);
+    let min_mbps = q["min_mbps"].as_f64().expect("min_mbps f64");
+    let max_mbps = q["max_mbps"].as_f64().expect("max_mbps f64");
+    assert!(
+        (min_mbps - (1000.0 / 60.0)).abs() < 0.05,
+        "1-of-60 stream min_mbps must be ~16.67 Mb/s, not instantaneous 1000 Mb/s: {v}"
+    );
+    assert!(
+        (max_mbps - 1000.0).abs() < 0.05,
+        "continuous stream max_mbps must be ~1000 Mb/s: {v}"
+    );
+    assert!(
+        v["observed_cov"].as_f64().unwrap_or(0.0) > 0.9,
+        "Gate 2 CoV must still capture the 1-of-60 imbalance: {v}"
+    );
+
+    // Three-stream case: wholly absent (0/60) + partial (1/60) + continuous (60/60).
+    let tmp3 = TempGuard::new("partial_and_absent_quantiles_19784");
+    let sockets3 = [5u64, 7, 9];
+    let mut intervals3: Vec<Vec<StreamSample>> = Vec::new();
+    for i in 0..60u64 {
+        let mut iv = vec![StreamSample {
+            socket: 5,
+            start: i as f64,
+            end: i as f64 + 1.0,
+            bits_per_second: 1.0e9,
+        }];
+        if i == 0 {
+            iv.push(StreamSample {
+                socket: 7,
+                start: 0.0,
+                end: 1.0,
+                bits_per_second: 1.0e9,
+            });
+        }
+        intervals3.push(iv);
+    }
+    let json_str3 = synth_iperf3_json(60, &sockets3, intervals3);
+    let tsv_str3 = make_distribution_tsv(&[2], &timestamps_for(60), "ge-0-0-2");
+    let (output3, verdict3) = run_with_inputs(
+        &tmp3,
+        &json_str3,
+        &tsv_str3,
+        &[
+            "--iface",
+            "ge-0-0-2",
+            "--n-workers",
+            "1",
+            "--warmup-secs",
+            "0",
+            "--final-burst-secs",
+            "0",
+        ],
+    );
+    assert_eq!(output3.status.code(), Some(1));
+    let v3 = verdict3.expect("verdict JSON");
+    assert_eq!(v3["starved_flow_count"], 1);
+    let q3 = &v3["per_flow_throughput_mbps"];
+    assert_eq!(q3["stream_count"], 3);
+    assert_eq!(q3["min_mbps"].as_f64(), Some(0.0));
+    let med_mbps = q3["median_mbps"].as_f64().expect("median_mbps f64");
+    assert!(
+        (med_mbps - (1000.0 / 60.0)).abs() < 0.05,
+        "median (1-of-60 stream) must be ~16.67 Mb/s: {v3}"
+    );
+    assert!((q3["max_mbps"].as_f64().unwrap() - 1000.0).abs() < 0.05);
+}
+
+#[test]
 fn expect_saturation_without_shaper_rate_is_arg_error() {
     let tmp = TempGuard::new("expect_sat_no_shaper");
     // Copilot #2: --expect-saturation without --shaper-rate-bps is an

@@ -146,16 +146,19 @@ pub(crate) fn extract_window(
 
     // Full-stream-set variant for the V-9 required metric: every seeded
     // stream contributes, with an empty (absent-from-window) stream
-    // counted as 0 rather than dropped. Mirrors the V-5 "absent == 0,
-    // don't drop" principle so the per-flow quantiles + stream_count
-    // reflect the true iperf stream set including starved flows.
+    // counted as 0 rather than dropped, and every partially-present
+    // stream normalized by the same `observed_buckets` window divisor
+    // as `per_flow_throughputs` above (#19784 / SYS-48). Dividing by
+    // `v.len()` instead of `observed_buckets` reported a 1-of-60 stream
+    // at its full instantaneous rate in the JSON quantiles, hiding a
+    // 59-second outage.
     let per_flow_throughputs_all: Vec<u64> = per_stream_buckets
         .values()
         .map(|v| {
             if v.is_empty() {
                 0
             } else {
-                v.iter().sum::<u64>() / v.len() as u64
+                v.iter().sum::<u64>() / observed_buckets
             }
         })
         .collect();
@@ -336,6 +339,66 @@ mod tests {
             w.per_flow_throughputs[0], w.per_flow_throughputs[1],
             "two continuously-present streams at the same rate must score equally; \
              a divisor change must not perturb the ordinary case"
+        );
+        assert_eq!(
+            w.per_flow_throughputs_all, w.per_flow_throughputs,
+            "when all streams are continuously present, both populations must match"
+        );
+    }
+
+    /// #19784 (SYS-48): `per_flow_throughputs_all` (feeding the V-9 JSON
+    /// quantiles) must normalize partially-present streams against the full
+    /// observed window, matching `per_flow_throughputs`, while retaining 0
+    /// for wholly absent connected streams.
+    #[test]
+    fn extract_window_normalizes_per_flow_throughputs_all_by_window_19784() {
+        use super::super::inputs::Iperf3Connected;
+
+        const RATE: f64 = 1.0e9;
+        let mut intervals = Vec::new();
+        for i in 0..60u64 {
+            if i == 0 {
+                // Socket 5: continuous (60/60), socket 7: sparse (1/60),
+                // socket 9: wholly absent (0/60, connected only).
+                intervals.push(multi_interval(&[(5, RATE), (7, RATE)], i as f64, false));
+            } else {
+                intervals.push(multi_interval(&[(5, RATE)], i as f64, false));
+            }
+        }
+        let mut iperf = output(60, intervals);
+        iperf.start.connected = vec![
+            Iperf3Connected {
+                socket: 5,
+                local_port: 50000,
+            },
+            Iperf3Connected {
+                socket: 7,
+                local_port: 50001,
+            },
+            Iperf3Connected {
+                socket: 9,
+                local_port: 50002,
+            },
+        ];
+        iperf.start.test_start.num_streams = 3;
+
+        let w = extract_window(&iperf, 0, 0).expect("window");
+        assert_eq!(w.per_flow_throughputs.len(), 2, "active-only set");
+        assert_eq!(w.per_flow_throughputs_all.len(), 3, "full seeded set");
+
+        let mut all = w.per_flow_throughputs_all.clone();
+        all.sort_unstable();
+        let expected_dense: u64 = (RATE / 8.0) as u64; // 125_000_000 bytes/s (1000 Mb/s)
+        let expected_sparse: u64 = expected_dense / 60; // ~2_083_333 bytes/s (~16.67 Mb/s)
+        assert_eq!(all[0], 0, "wholly absent stream must remain 0");
+        assert_eq!(
+            all[1], expected_sparse,
+            "1-of-60 stream must be normalized by window (not own sample count): got {}, want {}",
+            all[1], expected_sparse
+        );
+        assert_eq!(
+            all[2], expected_dense,
+            "continuous stream must remain at full rate"
         );
     }
 }
