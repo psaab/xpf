@@ -903,3 +903,119 @@ fn qinq_admitted_rx_learns_independent_synthetic_unit_neighbors_19728() {
     );
     assert!(dynamic_neighbors.get(&(10, host_ip_2)).is_none());
 }
+
+#[test]
+fn wcmp_256_and_512_member_weighted_routes_preserve_shares_19732() {
+    let make_candidates = |n: usize, heavy_weight: u32| -> Vec<RouteNextHopV4> {
+        (0..n)
+            .map(|i| RouteNextHopV4 {
+                ifindex: 10,
+                tunnel_endpoint_id: 0,
+                next_hop: Some(Ipv4Addr::new(
+                    10,
+                    ((i >> 16) & 0xff) as u8,
+                    ((i >> 8) & 0xff) as u8,
+                    (i & 0xff) as u8,
+                )),
+                weight: if i == 0 { heavy_weight } else { 1 },
+                link_down: false,
+                logical_interface_id: 0,
+            })
+            .collect()
+    };
+
+    // 1. 256-way weighted route: member 0 weight 255, members 1..255 weight 1 (total 510).
+    //    Pre-fix: sized to 256 buckets and collapsed every member to 1/256 (0.39%).
+    //    Post-fix: sized to 512 buckets; heavy member gets 256/512 (50.0%) and every
+    //    lightweight member retains >= 1 bucket.
+    let c256 = make_candidates(256, 255);
+    let table256 = crate::afxdp::forwarding::build_wcmp_buckets_v4(&c256);
+    assert_eq!(
+        table256.len(),
+        512,
+        "256-way 255:1x255 must grow to 512 buckets"
+    );
+    let mut bucket_hits = vec![0usize; 256];
+    for &idx in table256.as_slice() {
+        bucket_hits[idx as usize] += 1;
+    }
+    assert_eq!(
+        bucket_hits[0], 256,
+        "heavy 255-weight member must receive 256/512 (50%) buckets, got {}",
+        bucket_hits[0]
+    );
+    for (i, &cnt) in bucket_hits.iter().enumerate().skip(1) {
+        assert!(cnt >= 1, "light member {i} must retain >= 1 bucket");
+    }
+
+    // End-to-end selection distribution across 8,192 distinct flow hashes.
+    let mut heavy_selected = 0usize;
+    let mut light_selected = 0usize;
+    for h in 0..8192u64 {
+        let (picked, live) = crate::afxdp::forwarding::select_route_next_hop_with_buckets(
+            &c256,
+            Some(&table256),
+            h.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            |nh| u64::from(u32::from(nh.next_hop.unwrap())),
+            |nh| nh.weight,
+            |_| true,
+            |_| true,
+        )
+        .expect("live member selected");
+        assert!(live);
+        if picked.next_hop == c256[0].next_hop {
+            heavy_selected += 1;
+        } else {
+            light_selected += 1;
+        }
+    }
+    assert!(
+        (3600..=4600).contains(&heavy_selected) && light_selected > 3500,
+        "256-way selection must split ~50/50 (heavy={heavy_selected}, light={light_selected})"
+    );
+
+    // 2. 512-way weighted route (255 + 511x1 = 766) must grow to 1024 buckets (~33.3% heavy).
+    let c512 = make_candidates(512, 255);
+    let table512 = crate::afxdp::forwarding::build_wcmp_buckets_v4(&c512);
+    assert_eq!(table512.len(), 1024);
+    let heavy_512 = table512.as_slice().iter().filter(|&&idx| idx == 0).count();
+    assert!(
+        (335..=347).contains(&heavy_512),
+        "512-way heavy bucket count = {heavy_512}, want ~341/1024 (33.3%)"
+    );
+
+    // 3. Equal-weight 256-way control stays compact at 256 buckets (1 each).
+    let c256_eq = make_candidates(256, 1);
+    let table256_eq = crate::afxdp::forwarding::build_wcmp_buckets_v4(&c256_eq);
+    assert_eq!(table256_eq.len(), 256);
+
+    // 4. Beyond WCMP_MAX_BUCKETS distortion guard: 4096-way 255:1x4095 returns an empty
+    //    bucket table so selection falls back to weighted rendezvous rather than equalizing.
+    let c4096 = make_candidates(4096, 255);
+    let table4096 = crate::afxdp::forwarding::build_wcmp_buckets_v4(&c4096);
+    assert!(
+        table4096.is_empty(),
+        "4096-way 255:1x4095 must bypass distorted bucket table for weighted rendezvous"
+    );
+    let mut heavy_rv = 0usize;
+    for h in 0..500u64 {
+        let (picked, live) = crate::afxdp::forwarding::select_route_next_hop_with_buckets(
+            &c4096,
+            None,
+            h.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            |nh| u64::from(u32::from(nh.next_hop.unwrap())),
+            |nh| nh.weight,
+            |_| true,
+            |_| true,
+        )
+        .expect("rendezvous fallback selects live member");
+        assert!(live);
+        if picked.next_hop == c4096[0].next_hop {
+            heavy_rv += 1;
+        }
+    }
+    assert!(
+        heavy_rv >= 10,
+        "weighted rendezvous fallback must preserve heavy share (~5.86% => ~29/500), got {heavy_rv}"
+    );
+}
