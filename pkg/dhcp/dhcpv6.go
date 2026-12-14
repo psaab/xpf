@@ -196,6 +196,53 @@ acquireLoop:
 			expiryDone = acquireCtx.Done()
 		}
 		result, err := m.v6Exchange(acquireCtx, ifaceName, exchangeAcquire, nil, nil)
+		commitFailed := false
+		var reconciledPDs []DelegatedPrefix
+		if err == nil {
+			if ctx.Err() != nil {
+				if cancelAcquire != nil {
+					cancelAcquire()
+				}
+				m.cleanupV6OnCancel(key, ifaceName, committed)
+				return
+			}
+			if !stateless && leaseExpiryPending &&
+				(acquireCtx.Err() != nil || !time.Now().Before(leaseExpiryAt)) {
+				if cancelAcquire != nil {
+					cancelAcquire()
+				}
+				m.abandonLeaseAfterExpiry(key, committed)
+				committed = nil
+				committedPDs = nil
+				leaseExpiryPending = false
+				continue
+			}
+			// #1715: DNS install is not done here. lease.DNS is stored by
+			// commitLease and the daemon's reconcileDNS reads it from
+			// Leases(); the debounced onAddressChange callback (fired by
+			// commitLease when lease content changed) drives the reconcile.
+			// Reconcile the delegated-prefix set: store live prefixes, remove
+			// explicitly-withdrawn (valid-lifetime 0) ones, retain the held set
+			// on an absent/empty IA_PD (#4874 B, #1844 anti-outage).
+			var applyPDs bool
+			reconciledPDs, applyPDs = reconcileDelegatedPDs(committedPDs, result.prefixes, result.withdrawnPDs)
+			if result.pdRefused {
+				reconciledPDs, applyPDs = nil, true
+			}
+			if cerr := m.commitLease(key, result.lease, committed, reconciledPDs, committedPDs, applyPDs); cerr != nil {
+				commitFailed = true
+				err = cerr
+				committed = m.currentLease(key)
+				if committed == nil {
+					leaseExpiryPending = false
+					if cancelAcquire != nil {
+						cancelAcquire()
+						cancelAcquire = nil
+						expiryDone = nil
+					}
+				}
+			}
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				if cancelAcquire != nil {
@@ -213,7 +260,11 @@ acquireLoop:
 				leaseExpiryPending = false
 				continue
 			}
-			slog.Warn("DHCPv6: solicit failed, retrying",
+			retryMsg := "DHCPv6: solicit failed, retrying"
+			if commitFailed {
+				retryMsg = "DHCPv6: failed to apply address, retrying"
+			}
+			slog.Warn(retryMsg,
 				"interface", ifaceName, "err", err, "backoff", backoff)
 			// Keep reacquisition backoff on the production timer: unlike T1/T2,
 			// it is also the pacing boundary that lets an expiring held lease
@@ -280,49 +331,11 @@ acquireLoop:
 			continue
 		}
 
-		if ctx.Err() != nil {
-			if cancelAcquire != nil {
-				cancelAcquire()
-			}
-			m.cleanupV6OnCancel(key, ifaceName, committed)
-			return
-		}
-		if !stateless && leaseExpiryPending &&
-			(acquireCtx.Err() != nil || !time.Now().Before(leaseExpiryAt)) {
-			if cancelAcquire != nil {
-				cancelAcquire()
-			}
-			m.abandonLeaseAfterExpiry(key, committed)
-			committed = nil
-			committedPDs = nil
-			leaseExpiryPending = false
-			continue
-		}
 		if cancelAcquire != nil {
 			cancelAcquire()
 		}
+		// #19759: reset backoff only after commitLease succeeds.
 		backoff = time.Second
-
-		// #1715: DNS install is not done here. lease.DNS is stored by
-		// commitLease and the daemon's reconcileDNS reads it from
-		// Leases(); the debounced onAddressChange callback (fired by
-		// commitLease when lease content changed) drives the reconcile.
-		// Reconcile the delegated-prefix set: store live prefixes, remove
-		// explicitly-withdrawn (valid-lifetime 0) ones, retain the held set
-		// on an absent/empty IA_PD (#4874 B, #1844 anti-outage).
-		reconciledPDs, applyPDs := reconcileDelegatedPDs(committedPDs, result.prefixes, result.withdrawnPDs)
-		if result.pdRefused {
-			reconciledPDs, applyPDs = nil, true
-		}
-		if err := m.commitLease(key, result.lease, committed, reconciledPDs, committedPDs, applyPDs); err != nil {
-			slog.Warn("DHCPv6: failed to apply address",
-				"interface", ifaceName, "err", err)
-			committed = m.currentLease(key)
-			if committed == nil {
-				leaseExpiryPending = false
-			}
-			continue
-		}
 		committed = result.lease
 		committedPDs = reconciledPDs
 		leaseExpiryPending = false

@@ -123,6 +123,28 @@ func (m *Manager) runDHCPv4(ctx context.Context, ifaceName string) {
 			expiryDone = acquireCtx.Done()
 		}
 		lease, err := m.v4Exchange(acquireCtx, ifaceName, exchangeAcquire, nil)
+		commitFailed := false
+		if err == nil {
+			if ctx.Err() != nil {
+				if cancelAcquire != nil {
+					cancelAcquire()
+				}
+				return
+			}
+			if cerr := m.commitLease(key, lease, committed, nil, nil, false); cerr != nil {
+				commitFailed = true
+				err = cerr
+				committed = m.currentLease(key)
+				if committed == nil {
+					leaseExpiryPending = false
+					if cancelAcquire != nil {
+						cancelAcquire()
+						cancelAcquire = nil
+						expiryDone = nil
+					}
+				}
+			}
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				if cancelAcquire != nil {
@@ -179,7 +201,11 @@ func (m *Manager) runDHCPv4(ctx context.Context, ifaceName string) {
 				backoff = baseBackoff
 				continue
 			}
-			slog.Warn("DHCPv4: discovery failed, retrying",
+			retryMsg := "DHCPv4: discovery failed, retrying"
+			if commitFailed {
+				retryMsg = "DHCPv4: failed to apply address, retrying"
+			}
+			slog.Warn(retryMsg,
 				"interface", ifaceName, "err", err, "backoff", backoff,
 				"attempt", attempt)
 			select {
@@ -214,18 +240,11 @@ func (m *Manager) runDHCPv4(ctx context.Context, ifaceName string) {
 		if cancelAcquire != nil {
 			cancelAcquire()
 		}
-		backoff = baseBackoff // reset on success
+		// #19759: reset acquisition backoff and attempt budget only after
+		// commitLease succeeds so persistent local install failures honor the
+		// configured retry/terminal backoff schedule.
+		backoff = baseBackoff
 		attempt = 0
-
-		if err := m.commitLease(key, lease, committed, nil, nil, false); err != nil {
-			slog.Warn("DHCPv4: failed to apply address",
-				"interface", ifaceName, "err", err)
-			committed = m.currentLease(key)
-			if committed == nil {
-				leaseExpiryPending = false
-			}
-			continue
-		}
 		committed = lease
 		leaseExpiryPending = false
 
