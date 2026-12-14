@@ -256,6 +256,10 @@ type Journal struct {
 	// openFile is the append open seam. It lets tests inject a failure after a
 	// rotation and prove that the rotated namespace still gets fsynced.
 	openFile func(string, int, os.FileMode) (*os.File, error)
+	// readTailByte reads the final byte of a non-empty segment for the torn-tail
+	// guard (#19601). Nil in production (defaults to f.ReadAt at size-1); seam
+	// lets tests inject a transient tail-read failure after a partial line.
+	readTailByte func(*os.File, int64) (byte, error)
 	// inflight counts appends whose bytes are written but whose fsync has
 	// not completed yet, keyed by the INODE they were written to (#7174
 	// C06). Guarded by j.mu. Key 0 is the sentinel for "inode could not be
@@ -902,14 +906,16 @@ func (j *Journal) appendLocked(data []byte) (f *os.File, ino uint64, needDirGen 
 	// will not destroy it while the fsync is outstanding.
 	ino = inodeOf(fi)
 
-	// Torn-tail self-heal: a crash between a previous write and its
-	// fsync can leave a partial final line. Starting this record on a
-	// fresh line confines the damage to that one record (which the
-	// tail reader's parse-or-skip rule already drops).
+	// Torn-tail self-heal (#19601): a crash between a previous write and its
+	// fsync can leave a partial final line. Starting this record on a fresh
+	// line confines the damage to that one record (which parseLine skips).
+	// If the non-empty segment's final byte cannot be observed transiently,
+	// conservatively prepend '\n' so the new record can never fuse onto a
+	// partial trailing line (blank lines are skipped by parseLine).
 	buf := make([]byte, 0, len(data)+2)
-	if tail, tailErr := f.Stat(); tailErr == nil && tail.Size() > 0 {
-		last := make([]byte, 1)
-		if _, readErr := f.ReadAt(last, tail.Size()-1); readErr == nil && last[0] != '\n' {
+	if fi.Size() > 0 {
+		lastByte, readErr := j.readFinalByte(f, fi.Size())
+		if readErr != nil || lastByte != '\n' {
 			buf = append(buf, '\n')
 		}
 	}
