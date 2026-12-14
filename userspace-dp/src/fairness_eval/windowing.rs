@@ -4,7 +4,10 @@ use super::inputs::Iperf3Output;
 
 #[cfg_attr(test, derive(Debug))]
 pub(crate) struct Window {
-    pub(crate) per_stream_buckets: BTreeMap<u64, Vec<u64>>,
+    /// Per-stream steady-state bucket throughput vectors (bytes/sec),
+    /// covering every connected/observed stream plus any declared-but-
+    /// unobserved streams (empty vecs) when `start.connected` is absent.
+    pub(crate) per_stream_buckets: Vec<Vec<u64>>,
     pub(crate) aggregate_buckets_bps: Vec<u64>,
     /// Per-stream window-mean throughput (bytes/sec) over the ACTIVE flow
     /// set only — streams that produced no steady-state samples are
@@ -12,14 +15,17 @@ pub(crate) struct Window {
     /// contract is defined over the active flow set (a starved flow is
     /// caught by Gate 1, not folded into the CoV).
     pub(crate) per_flow_throughputs: Vec<u64>,
-    /// Per-stream window-mean throughput (bytes/sec) over EVERY seeded
-    /// stream, mapping a stream absent from the steady window to 0. This
-    /// is the FULL iperf stream set (seeded from `start.connected[]`),
-    /// so the V-9 required per-flow quantiles + stream_count include
-    /// starved-at-0 flows rather than silently undercounting them — a
-    /// starved flow at 0 Mb/s is exactly the fairness violation a failing
-    /// run's per-flow distribution must surface.
+    /// Per-stream window-mean throughput (bytes/sec) over EVERY stream
+    /// in the run's full stream population, mapping a stream absent from
+    /// the steady window to 0. Seeded from `start.connected[]` when
+    /// present, or extended to `test_start.num_streams` when `connected`
+    /// is absent (#19786 / SYS-50), so Gate 1, the V-9 required per-flow
+    /// quantiles + stream_count, and the `a_i` sum guard all agree on
+    /// one stream population.
     pub(crate) per_flow_throughputs_all: Vec<u64>,
+    /// Total stream population shared consistently across Gate 1,
+    /// `per_flow_throughputs_all`, and the `a_i` sum guard.
+    pub(crate) stream_population: u32,
 }
 
 pub(crate) fn extract_window(
@@ -200,12 +206,27 @@ pub(crate) fn extract_window(
         })
         .collect();
 
-    // Full-stream-set variant for the V-9 required metric: every seeded
-    // stream contributes, with an empty (absent-from-window) stream
-    // counted as 0 rather than dropped, and every partially-present
-    // stream normalized by the same `observed_secs` window duration
-    // as `per_flow_throughputs` above (#19784 / SYS-48, #19785 / SYS-49).
-    let per_flow_throughputs_all: Vec<u64> = per_stream_buckets
+    // Full-stream-set variant for the V-9 required metric: every stream
+    // in the population contributes, with an empty (absent-from-window)
+    // stream counted as 0 rather than dropped, and every partially-
+    // present stream normalized by the same `observed_secs` window
+    // duration as `per_flow_throughputs` above (#19784 / SYS-48,
+    // #19785 / SYS-49).
+    //
+    // #19786 (SYS-50): when `start.connected` is absent (legacy/synthetic
+    // JSON), `test_start.num_streams` is the declared stream population.
+    // Any declared stream that never appeared in steady-state intervals
+    // must be explicitly represented as an unobserved zero-throughput
+    // stream in BOTH `per_stream_buckets` (Gate 1) and
+    // `per_flow_throughputs_all` (V-9 quantiles + stream_count), so
+    // Gate 1, the report, and the `a_i` sum guard share one consistent
+    // stream population instead of allowing a missing stream to PASS.
+    let missing_declared = if iperf.start.connected.is_empty() {
+        (iperf.start.test_start.num_streams as usize).saturating_sub(per_stream_buckets.len())
+    } else {
+        0
+    };
+    let mut per_flow_throughputs_all: Vec<u64> = per_stream_buckets
         .iter()
         .map(|(sock, v)| {
             if v.is_empty() {
@@ -216,12 +237,18 @@ pub(crate) fn extract_window(
             }
         })
         .collect();
+    per_flow_throughputs_all.resize(per_flow_throughputs_all.len() + missing_declared, 0);
+
+    let mut per_stream_buckets_vec: Vec<Vec<u64>> = per_stream_buckets.into_values().collect();
+    per_stream_buckets_vec.resize_with(per_stream_buckets_vec.len() + missing_declared, Vec::new);
+    let stream_population = per_stream_buckets_vec.len() as u32;
 
     Ok(Window {
-        per_stream_buckets,
+        per_stream_buckets: per_stream_buckets_vec,
         aggregate_buckets_bps,
         per_flow_throughputs,
         per_flow_throughputs_all,
+        stream_population,
     })
 }
 
@@ -548,5 +575,32 @@ mod tests {
             err.contains("invalid iperf3 stream interval bounds"),
             "{err}"
         );
+    }
+
+    /// #19786 (SYS-50): when `start.connected` is absent (legacy JSON),
+    /// declared `num_streams` exceeding observed unique sockets must produce
+    /// zero-throughput / empty-bucket entries so Gate 1 and V-9 quantiles
+    /// agree with the declared stream population.
+    #[test]
+    fn extract_window_represents_missing_declared_streams_without_connected_19786() {
+        let intervals: Vec<Iperf3Interval> = (0..60u64)
+            .map(|i| interval(5, i as f64, 1.0e9, false))
+            .collect();
+        let mut iperf = output(60, intervals);
+        assert!(iperf.start.connected.is_empty());
+        iperf.start.test_start.num_streams = 2;
+
+        let w = extract_window(&iperf, 0, 0).expect("window");
+        assert_eq!(w.stream_population, 2);
+        assert_eq!(w.per_stream_buckets.len(), 2);
+        assert_eq!(
+            w.per_stream_buckets.iter().filter(|v| v.is_empty()).count(),
+            1,
+            "missing declared stream must have an empty bucket vec for Gate 1"
+        );
+        assert_eq!(w.per_flow_throughputs.len(), 1, "active-only CoV input");
+        let mut all = w.per_flow_throughputs_all.clone();
+        all.sort_unstable();
+        assert_eq!(all, vec![0, 125_000_000]);
     }
 }

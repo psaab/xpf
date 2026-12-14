@@ -31,13 +31,7 @@ pub(crate) fn run_evaluation(args: &Args, inputs: Inputs) -> Result<Report, Stri
 
     let observed_cov = compute_observed_cov(&window.per_flow_throughputs);
 
-    let starved = starved_flow_count(
-        &window
-            .per_stream_buckets
-            .values()
-            .cloned()
-            .collect::<Vec<_>>(),
-    );
+    let starved = starved_flow_count(&window.per_stream_buckets);
 
     // {a_i}: per-WORKER active flow count for the test's data-
     // direction interface. The TSV has 6 columns (timestamp,
@@ -152,17 +146,12 @@ pub(crate) fn run_evaluation(args: &Args, inputs: Inputs) -> Result<Report, Stri
         (None, None, None, None, None, None, None, None, None)
     };
 
-    // Stream count: prefer start.connected[].len() (concrete stream
-    // sockets observed at iperf3 setup time) over test_start.num_streams
-    // (a self-reported integer). The seeded map sees every connected
-    // socket; any not present in steady-state intervals are starved
-    // candidates. Codex round-2 finding: don't trust interval presence
-    // alone — derive expected count from connected[].
-    let n_iperf_streams = if inputs.iperf.start.connected.is_empty() {
-        inputs.iperf.start.test_start.num_streams
-    } else {
-        inputs.iperf.start.connected.len() as u32
-    };
+    // Stream count: unified with extract_window's stream population
+    // (seeded from start.connected[] when present, or extended to
+    // declared test_start.num_streams when connected is absent — #19786)
+    // so Gate 1, V-9 per_flow_throughput_mbps, and the a_i sum guard
+    // always agree on the exact same stream population.
+    let n_iperf_streams = window.stream_population;
 
     let decision = evaluate(VerdictInput {
         observed_cov,

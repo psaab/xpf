@@ -1602,6 +1602,138 @@ fn partial_window_stream_quantiles_normalized_by_window_19784() {
 }
 
 #[test]
+fn missing_stream_without_connected_metadata_fails_gate1_19786() {
+    // #19786 (SYS-50): legacy JSON omitting `start.connected` with declared
+    // num_streams=2, only socket 5 observed at 1 Gb/s, and telemetry count 2
+    // on one worker must FAIL Gate 1 with starved_flow_count=1 and
+    // per_flow_throughput_mbps.stream_count=2 (min_mbps=0.0), matching the
+    // paired connected-present fixture. A complete 2-stream legacy control
+    // must still PASS.
+    let one_stream_intervals: Vec<Value> = (0..60u64)
+        .map(|i| {
+            serde_json::json!({
+                "streams": [{
+                    "socket": 5,
+                    "start": i as f64,
+                    "end": (i + 1) as f64,
+                    "bits_per_second": 1.0e9,
+                }]
+            })
+        })
+        .collect();
+    let legacy_missing_json = serde_json::to_string(&serde_json::json!({
+        "start": {
+            "test_start": {
+                "duration": 60,
+                "num_streams": 2,
+            }
+        },
+        "intervals": one_stream_intervals,
+    }))
+    .expect("serialize legacy missing-stream json");
+
+    let connected_missing_json = serde_json::to_string(&serde_json::json!({
+        "start": {
+            "connected": [
+                {"socket": 5, "local_port": 50000},
+                {"socket": 6, "local_port": 50001}
+            ],
+            "test_start": {
+                "duration": 60,
+                "num_streams": 2,
+            }
+        },
+        "intervals": one_stream_intervals,
+    }))
+    .expect("serialize connected missing-stream json");
+
+    let tsv_str = make_distribution_tsv(&[2], &timestamps_for(60), "ge-0-0-2");
+    let args = [
+        "--iface",
+        "ge-0-0-2",
+        "--n-workers",
+        "1",
+        "--warmup-secs",
+        "0",
+        "--final-burst-secs",
+        "0",
+    ];
+
+    for (label, iperf_json) in [
+        ("legacy_no_connected", &legacy_missing_json),
+        ("connected_present", &connected_missing_json),
+    ] {
+        let tmp = TempGuard::new(&format!("missing_stream_19786_{label}"));
+        let (output, verdict) = run_with_inputs(&tmp, iperf_json, &tsv_str, &args);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{label}: missing declared stream must FAIL (exit 1), not PASS; stderr={}\nstdout={}",
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout),
+        );
+        let v = verdict.expect("verdict JSON");
+        assert_eq!(v["verdict"], "FAIL", "{label}: {v}");
+        assert_eq!(v["starved_flow_count"], 1, "{label}: {v}");
+        let q = &v["per_flow_throughput_mbps"];
+        assert_eq!(q["stream_count"], 2, "{label}: {v}");
+        assert_eq!(q["min_mbps"].as_f64(), Some(0.0), "{label}: {v}");
+        assert!((q["max_mbps"].as_f64().unwrap() - 1000.0).abs() < 0.05);
+        let reasons = v["failure_reasons"].as_array().expect("failure_reasons");
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r.as_str().unwrap_or("").contains("Gate 1")),
+            "{label}: must fail Gate 1: {reasons:?}"
+        );
+    }
+
+    // Complete legacy control (connected absent, num_streams=2, both streams present) -> PASS.
+    let two_stream_intervals: Vec<Value> = (0..60u64)
+        .map(|i| {
+            serde_json::json!({
+                "streams": [
+                    {
+                        "socket": 5,
+                        "start": i as f64,
+                        "end": (i + 1) as f64,
+                        "bits_per_second": 1.0e9,
+                    },
+                    {
+                        "socket": 6,
+                        "start": i as f64,
+                        "end": (i + 1) as f64,
+                        "bits_per_second": 1.0e9,
+                    }
+                ]
+            })
+        })
+        .collect();
+    let legacy_complete_json = serde_json::to_string(&serde_json::json!({
+        "start": {
+            "test_start": {
+                "duration": 60,
+                "num_streams": 2,
+            }
+        },
+        "intervals": two_stream_intervals,
+    }))
+    .expect("serialize complete legacy json");
+    let tmp_ok = TempGuard::new("complete_legacy_19786");
+    let (ok_out, ok_verdict) = run_with_inputs(&tmp_ok, &legacy_complete_json, &tsv_str, &args);
+    assert_eq!(
+        ok_out.status.code(),
+        Some(0),
+        "complete legacy 2-stream artifact must PASS; stderr={}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let v_ok = ok_verdict.expect("verdict JSON");
+    assert_eq!(v_ok["verdict"], "PASS");
+    assert_eq!(v_ok["starved_flow_count"], 0);
+    assert_eq!(v_ok["per_flow_throughput_mbps"]["stream_count"], 2);
+}
+
+#[test]
 fn expect_saturation_without_shaper_rate_is_arg_error() {
     let tmp = TempGuard::new("expect_sat_no_shaper");
     // Copilot #2: --expect-saturation without --shaper-rate-bps is an
