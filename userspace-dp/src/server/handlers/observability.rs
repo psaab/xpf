@@ -375,7 +375,7 @@ fn handle_capture_drain(
             armed: drained.armed,
             captured_total: drained.captured_total,
             dropped_total: drained.dropped_total,
-            pending_packets: 0,
+            pending_packets: drained.pending_packets,
             max_packets: 0,
             snaplen: 0,
             remaining_ms: drained.remaining_ms,

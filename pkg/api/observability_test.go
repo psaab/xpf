@@ -293,3 +293,52 @@ func TestTraceAndProfileRESTHandlers(t *testing.T) {
 		t.Fatalf("GET /api/v1/dataplane/profile status = %d, body = %s", w.Code, w.Body.String())
 	}
 }
+
+type backlogObsDP struct {
+	*fakeObsDP
+	drains []*dpuserspace.CaptureControlResponse
+}
+
+func (b *backlogObsDP) CaptureDrain(sessionID uint64, drainMax uint32) (*dpuserspace.CaptureControlResponse, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.drainCalls++
+	b.drainSessIDs = append(b.drainSessIDs, sessionID)
+	if b.drainCalls > len(b.drains) {
+		return nil, errors.New("session already released")
+	}
+	return b.drains[b.drainCalls-1], nil
+}
+
+func TestCaptureHandlerDrainsMultiBatchTimeoutBacklogWithoutExtraPoll19680(t *testing.T) {
+	pkt := dpuserspace.CapturePacketWire{
+		TsSec:     1700000000,
+		TsNsec:    100,
+		Ifindex:   5,
+		Interface: "ge-0/0/0",
+		QueueID:   0,
+		Direction: "rx",
+		LinkType:  dpuserspace.LinkTypeEthernet,
+		OrigLen:   64,
+		DataHex:   hex.EncodeToString(bytes.Repeat([]byte{0x55}, 64)),
+	}
+	base := &fakeObsDP{Manager: dataplane.New()}
+	dp := &backlogObsDP{
+		fakeObsDP: base,
+		drains: []*dpuserspace.CaptureControlResponse{
+			{SessionID: 77, Armed: false, CapturedTotal: 2, PendingPackets: 1, Packets: []dpuserspace.CapturePacketWire{pkt}},
+			{SessionID: 77, Armed: false, CapturedTotal: 2, PendingPackets: 0, Packets: []dpuserspace.CapturePacketWire{pkt}},
+		},
+	}
+	s := &Server{dp: dp}
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/capture?direction=rx&count=10&timeout=5", nil)
+	w := httptest.NewRecorder()
+	s.captureHandler(w, r)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", w.Code, w.Body.String())
+	}
+	if dp.drainCalls != 2 {
+		t.Fatalf("drainCalls = %d, want 2 (must drain backlog then stop cleanly when PendingPackets==0)", dp.drainCalls)
+	}
+}

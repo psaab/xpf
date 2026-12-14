@@ -344,7 +344,7 @@ func streamDataplaneCaptureLoop(
 				return nil
 			}
 		}
-		if !drained.Armed && len(drained.Packets) == 0 {
+		if !drained.Armed && (len(drained.Packets) == 0 || drained.PendingPackets == 0) {
 			if parsed.format == "text" {
 				fmt.Printf("\n%d packets captured (%d dropped in worker rings)\n", drained.CapturedTotal, drained.DroppedTotal)
 			}

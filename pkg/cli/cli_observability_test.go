@@ -2,6 +2,8 @@ package cli
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -178,5 +180,94 @@ func TestHasDataplaneMonitorFlagAndCmdtreeOperationalGate(t *testing.T) {
 		if err := cmdtree.ValidateOperationalGate(words); err != nil {
 			t.Errorf("ValidateOperationalGate(%v) unexpected error: %v", words, err)
 		}
+	}
+}
+
+type scriptedDrainObsDP struct {
+	fakeCLIObsDP
+	responses []*dpuserspace.CaptureControlResponse
+	calls     int
+}
+
+func (s *scriptedDrainObsDP) CaptureDrain(sessionID uint64, drainMax uint32) (*dpuserspace.CaptureControlResponse, error) {
+	s.calls++
+	if s.calls > len(s.responses) {
+		return nil, errors.New("capture session already released")
+	}
+	return s.responses[s.calls-1], nil
+}
+
+func TestStreamDataplaneCaptureLoopFinalNonemptyTimeoutAndBacklog19680(t *testing.T) {
+	pkt := dpuserspace.CapturePacketWire{
+		TsSec: 1700000000, TsNsec: 1, Ifindex: 5, Interface: "ge-0/0/0",
+		Direction: "rx", LinkType: dpuserspace.LinkTypeEthernet, OrigLen: 64, DataHex: "00",
+	}
+
+	// Case 1: Timeout below count=10 delivers final 1-packet batch with
+	// Armed=false and PendingPackets=0. Loop must terminate cleanly without
+	// issuing a second poll into the released session.
+	dp1 := &scriptedDrainObsDP{
+		responses: []*dpuserspace.CaptureControlResponse{{
+			SessionID:      5,
+			Armed:          false,
+			CapturedTotal:  1,
+			PendingPackets: 0,
+			Packets:        []dpuserspace.CapturePacketWire{pkt},
+		}},
+	}
+	written := 0
+	err := streamDataplaneCaptureLoop(
+		context.Background(),
+		dp1,
+		5,
+		dataplaneCaptureArgs{count: 10, format: "pcapng"},
+		func(dpuserspace.CapturePacketWire) error {
+			written++
+			return nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("final nonempty timeout drain failed: %v", err)
+	}
+	if written != 1 || dp1.calls != 1 {
+		t.Fatalf("got written=%d calls=%d, want 1, 1", written, dp1.calls)
+	}
+
+	// Case 2: Multi-drain backlog after timeout (PendingPackets > 0 on batch 1,
+	// 0 on batch 2) must drain all packets without truncating or failing.
+	dp2 := &scriptedDrainObsDP{
+		responses: []*dpuserspace.CaptureControlResponse{
+			{
+				SessionID:      6,
+				Armed:          false,
+				CapturedTotal:  3,
+				PendingPackets: 1,
+				Packets:        []dpuserspace.CapturePacketWire{pkt, pkt},
+			},
+			{
+				SessionID:      6,
+				Armed:          false,
+				CapturedTotal:  3,
+				PendingPackets: 0,
+				Packets:        []dpuserspace.CapturePacketWire{pkt},
+			},
+		},
+	}
+	written = 0
+	err = streamDataplaneCaptureLoop(
+		context.Background(),
+		dp2,
+		6,
+		dataplaneCaptureArgs{count: 10, format: "pcapng"},
+		func(dpuserspace.CapturePacketWire) error {
+			written++
+			return nil
+		},
+	)
+	if err != nil {
+		t.Fatalf("multi-drain timeout backlog failed: %v", err)
+	}
+	if written != 3 || dp2.calls != 2 {
+		t.Fatalf("got written=%d calls=%d, want 3, 2", written, dp2.calls)
 	}
 }

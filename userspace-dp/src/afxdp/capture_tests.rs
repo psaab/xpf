@@ -578,3 +578,89 @@ fn capture_vlan_unit_scope_excludes_sibling_units_and_preserves_budget_19697() {
     assert!(phys.matches_l2(&pkt_untagged));
     assert!(phys.matches_l2(&pkt_qinq_200));
 }
+
+#[test]
+fn capture_timeout_final_nonempty_drain_is_idempotent_and_preserves_backlog_19680() {
+    let hub = CaptureHub::new();
+    let pkt = build_eth_ipv4_udp(None, [10, 1, 1, 1], [10, 2, 2, 2], 1234, 5678, b"tail");
+
+    // Case 1: Single packet arrives just before timeout below max_packets=10.
+    let mut cfg = CaptureSessionConfig::default();
+    cfg.max_packets = 10;
+    cfg.timeout_secs = 1;
+    let sid1 = hub.arm(cfg.clone(), 1, 1_000_000_000).expect("arm 1");
+    assert!(hub.capture_packet(0, 7, 0, CAP_DIR_RX, LINKTYPE_ETHERNET, &pkt, 1_900_000_000));
+
+    // Poll after timeout expiry (t = 2.5s): drains the final packet, reports
+    // armed=false and pending_packets=0, and releases ring storage.
+    let d1 = hub
+        .drain_with_mask(Some(sid1), 16, 2_500_000_000, None)
+        .expect("final nonempty timeout drain");
+    assert!(!d1.armed);
+    assert_eq!(d1.packets.len(), 1);
+    assert_eq!(d1.pending_packets, 0);
+    assert_eq!(d1.captured_total, 1);
+
+    // A follow-up session-scoped poll for sid1 must succeed with an empty
+    // terminal response instead of failing with session-released error.
+    let d1_term = hub
+        .drain_with_mask(Some(sid1), 16, 2_600_000_000, None)
+        .expect("idempotent terminal drain for completed session");
+    assert!(!d1_term.armed);
+    assert!(d1_term.packets.is_empty());
+    assert_eq!(d1_term.pending_packets, 0);
+    assert_eq!(d1_term.captured_total, 1);
+
+    // Unrelated session IDs must still fail closed.
+    assert!(
+        hub.drain_with_mask(Some(sid1 + 99), 16, 2_600_000_000, None)
+            .is_err()
+    );
+
+    // Case 2: Backlog of 5 packets exceeds drain budget of 2 after timeout.
+    let sid2 = hub.arm(cfg, 1, 10_000_000_000).expect("arm 2");
+    for i in 0..5u64 {
+        assert!(hub.capture_packet(
+            0,
+            7,
+            0,
+            CAP_DIR_RX,
+            LINKTYPE_ETHERNET,
+            &pkt,
+            10_500_000_000 + i
+        ));
+    }
+    // Stale sid1 must now fail closed once sid2 is active.
+    assert!(
+        hub.drain_with_mask(Some(sid1), 16, 11_500_000_000, None)
+            .is_err()
+    );
+
+    let b1 = hub
+        .drain_with_mask(Some(sid2), 2, 11_500_000_000, None)
+        .expect("backlog drain 1");
+    assert!(!b1.armed);
+    assert_eq!(b1.packets.len(), 2);
+    assert_eq!(b1.pending_packets, 3);
+
+    let b2 = hub
+        .drain_with_mask(Some(sid2), 2, 11_600_000_000, None)
+        .expect("backlog drain 2");
+    assert!(!b2.armed);
+    assert_eq!(b2.packets.len(), 2);
+    assert_eq!(b2.pending_packets, 1);
+
+    let b3 = hub
+        .drain_with_mask(Some(sid2), 2, 11_700_000_000, None)
+        .expect("backlog drain 3");
+    assert!(!b3.armed);
+    assert_eq!(b3.packets.len(), 1);
+    assert_eq!(b3.pending_packets, 0);
+
+    let b4 = hub
+        .drain_with_mask(Some(sid2), 2, 11_800_000_000, None)
+        .expect("backlog terminal drain 4");
+    assert!(!b4.armed);
+    assert!(b4.packets.is_empty());
+    assert_eq!(b4.captured_total, 5);
+}
