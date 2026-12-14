@@ -637,13 +637,25 @@ func effectiveBackendsForVIPPure(
 		}
 	}
 	if len(fromAgents) > 0 {
+		// Impose a total order across every effective ProgramBackend field so
+		// randomized Go map iteration over agents can never flip metadata or
+		// flap programDigest when two agents tie on (Address, Weight) (#19718).
 		sort.Slice(fromAgents, func(i, j int) bool {
 			ai, _ := netip.ParseAddr(fromAgents[i].Address)
 			aj, _ := netip.ParseAddr(fromAgents[j].Address)
 			if ai != aj {
 				return ai.Less(aj)
 			}
-			return fromAgents[i].Weight < fromAgents[j].Weight
+			if fromAgents[i].Weight != fromAgents[j].Weight {
+				return fromAgents[i].Weight < fromAgents[j].Weight
+			}
+			if fromAgents[i].TargetPort != fromAgents[j].TargetPort {
+				return fromAgents[i].TargetPort < fromAgents[j].TargetPort
+			}
+			if fromAgents[i].MAC != fromAgents[j].MAC {
+				return fromAgents[i].MAC < fromAgents[j].MAC
+			}
+			return fromAgents[i].EgressIfIndex < fromAgents[j].EgressIfIndex
 		})
 		deduped := make([]ProgramBackend, 0, len(fromAgents))
 		seen := make(map[string]struct{}, len(fromAgents))

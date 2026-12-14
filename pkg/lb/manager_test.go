@@ -340,6 +340,91 @@ func TestManagerFailedUpdateWithdrawalReplaysOnlyA19717(t *testing.T) {
 	}
 }
 
+func TestManagerTiedAgentWeightsDeterministicMetadata19718(t *testing.T) {
+	setup := func(reverse bool) (*Manager, *int) {
+		pushes := 0
+		mgr := New(func(Program) error {
+			pushes++
+			return nil
+		}, nil)
+		if err := mgr.SetConfig(testLBConfig()); err != nil {
+			t.Fatalf("SetConfig: %v", err)
+		}
+		type spec struct {
+			name string
+			in   BackendInput
+		}
+		agents := []spec{
+			{
+				name: "agent-a",
+				in:   BackendInput{Address: "10.0.1.50", Weight: 100, TargetPort: 9443, MAC: "02:00:00:00:00:22"},
+			},
+			{
+				name: "agent-b",
+				in:   BackendInput{Address: "10.0.1.50", Weight: 100, TargetPort: 8443, MAC: "02:00:00:00:00:11"},
+			},
+			{
+				name: "agent-c",
+				in:   BackendInput{Address: "10.0.1.50", Weight: 100, TargetPort: 8443, MAC: "02:00:00:00:00:09"},
+			},
+		}
+		if reverse {
+			for i, j := 0, len(agents)-1; i < j; i, j = i+1, j-1 {
+				agents[i], agents[j] = agents[j], agents[i]
+			}
+		}
+		for _, a := range agents {
+			if err := mgr.RegisterAgent(a.name, 30); err != nil {
+				t.Fatalf("RegisterAgent(%s): %v", a.name, err)
+			}
+			if err := mgr.SyncBackends(a.name, "web", []BackendInput{a.in}); err != nil {
+				t.Fatalf("SyncBackends(%s): %v", a.name, err)
+			}
+		}
+		return mgr, &pushes
+	}
+
+	mgrFwd, pushesFwd := setup(false)
+	mgrRev, _ := setup(true)
+
+	wantProg := mgrFwd.EffectiveProgram()
+	wantDigest := programDigest(wantProg)
+	if wantDigest != programDigest(mgrRev.EffectiveProgram()) {
+		t.Fatalf("reversed agent insertion produced different program:\nfwd=%s\nrev=%s",
+			wantDigest, programDigest(mgrRev.EffectiveProgram()))
+	}
+
+	// Verify canonical tie-break winner: lowest TargetPort (8443), then lowest MAC (02:00:00:00:00:09).
+	var gotBackend ProgramBackend
+	for _, v := range wantProg.VIPs {
+		if v.Name == "web" && len(v.Backends) == 1 {
+			gotBackend = v.Backends[0]
+		}
+	}
+	if gotBackend.TargetPort != 8443 || gotBackend.MAC != "02:00:00:00:00:09" {
+		t.Fatalf("unexpected canonical tie-break winner: %+v", gotBackend)
+	}
+
+	// Repeat 50 reads across Program, State, and no-op syncs to catch map-order flapping.
+	beforePushes := *pushesFwd
+	for i := 0; i < 50; i++ {
+		if d := programDigest(mgrFwd.EffectiveProgram()); d != wantDigest {
+			t.Fatalf("iteration %d: EffectiveProgram digest drifted:\nwant=%s\ngot =%s", i, wantDigest, d)
+		}
+		st := mgrFwd.State()
+		web := findVIP(t, st, "web")
+		if len(web.Backends) != 1 || web.Backends[0].TargetPort != 8443 {
+			t.Fatalf("iteration %d: State() disagreed with EffectiveProgram: %+v", i, web.Backends)
+		}
+		if err := mgrFwd.syncProgram(false); err != nil {
+			t.Fatalf("iteration %d: syncProgram: %v", i, err)
+		}
+	}
+	if *pushesFwd != beforePushes {
+		t.Fatalf("expected 0 redundant pushes on unchanged tied agents, got %d", *pushesFwd-beforePushes)
+	}
+}
+
 func findVIP(t *testing.T, st StateSnapshot, name string) VIPState {
 	t.Helper()
 	for _, v := range st.VIPs {
