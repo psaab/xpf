@@ -259,7 +259,11 @@ func Download(ctx context.Context, req DownloadRequest) (DownloadResult, error) 
 	if err := validateTargetURL(hreq.URL, req.AllowLoopbackForTest); err != nil {
 		return DownloadResult{URL: redacted}, fmt.Errorf("fetch %s: %w", providerHost(rawURL), err)
 	}
-	if req.ETag != "" {
+	destExists := false
+	if st, serr := os.Stat(req.Dest); serr == nil && st.Mode().IsRegular() {
+		destExists = true
+	}
+	if req.ETag != "" && destExists {
 		hreq.Header.Set("If-None-Match", req.ETag)
 	}
 
@@ -275,6 +279,10 @@ func Download(ctx context.Context, req DownloadRequest) (DownloadResult, error) 
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotModified {
+		if !destExists {
+			return DownloadResult{URL: redacted}, fmt.Errorf("fetch %s: received 304 Not Modified while destination %s is missing",
+				providerHost(rawURL), req.Dest)
+		}
 		return DownloadResult{
 			URL:         redacted,
 			ETag:        req.ETag,

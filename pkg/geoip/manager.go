@@ -71,6 +71,12 @@ type Status struct {
 	ReloadCount       uint64
 }
 
+type etagScope struct {
+	provider Provider
+	url      string
+	dest     string
+}
+
 type fileStamp struct {
 	path    string
 	size    int64
@@ -107,8 +113,10 @@ type Manager struct {
 	snapshot     *TableSnapshot
 	status       Status
 
-	countryETag string
-	asnETag     string
+	countryETag      string
+	countryETagScope etagScope
+	asnETag          string
+	asnETagScope     etagScope
 
 	onUpdate func(*TableSnapshot)
 
@@ -189,8 +197,19 @@ func (m *Manager) ApplyConfig(cfg ManagerConfig) error {
 		m.stopLoop()
 	}
 
+	newCPath, newAPath := resolveAutoPaths(cfg)
+	newCScope := etagScope{provider: cfg.Provider, url: cfg.URL, dest: newCPath}
+	newAScope := etagScope{provider: cfg.Provider, url: cfg.ASNURL, dest: newAPath}
 	m.mu.Lock()
 	m.cfg = cfg
+	if m.countryETagScope != newCScope {
+		m.countryETag = ""
+		m.countryETagScope = etagScope{}
+	}
+	if m.asnETagScope != newAScope {
+		m.asnETag = ""
+		m.asnETagScope = etagScope{}
+	}
 	m.status.Configured = cfg.CountryDBPath != "" || cfg.ASNDBPath != "" || cfg.AutoUpdate
 	m.status.AutoUpdateEnabled = cfg.AutoUpdate
 	m.status.Provider = string(cfg.Provider)
@@ -459,7 +478,9 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 	m.mu.RLock()
 	cfg := m.cfg
 	cETag := m.countryETag
+	cETagScope := m.countryETagScope
 	aETag := m.asnETag
+	aETagScope := m.asnETagScope
 	m.mu.RUnlock()
 
 	if !cfg.AutoUpdate {
@@ -473,6 +494,14 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 	var firstErr error
 
 	countryDest, asnDest := resolveAutoPaths(cfg)
+	cScope := etagScope{provider: cfg.Provider, url: cfg.URL, dest: countryDest}
+	if cETagScope != cScope || !statFileStamp(countryDest).valid {
+		cETag = ""
+	}
+	aScope := etagScope{provider: cfg.Provider, url: cfg.ASNURL, dest: asnDest}
+	if aETagScope != aScope || !statFileStamp(asnDest).valid {
+		aETag = ""
+	}
 	if countryDest != "" && (cfg.Provider != ProviderCustom || cfg.URL != "") {
 		res, err := DownloadWithFallback(ctx, DownloadRequest{
 			Provider:       cfg.Provider,
@@ -489,6 +518,7 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 			m.mu.Lock()
 			if res.ETag != "" {
 				m.countryETag = res.ETag
+				m.countryETagScope = cScope
 			}
 			m.mu.Unlock()
 			if !res.NotModified {
@@ -517,6 +547,7 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 				m.mu.Lock()
 				if res.ETag != "" {
 					m.asnETag = res.ETag
+					m.asnETagScope = aScope
 				}
 				m.mu.Unlock()
 				if !res.NotModified {
