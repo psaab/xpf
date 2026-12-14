@@ -91,6 +91,14 @@ func (c *CLI) testPolicy(args []string) error {
 		fmt.Println(res.FeedPublicationDebtNote())
 		return nil
 	}
+	if res.GeoIPUnresolved {
+		fmt.Println(res.GeoIPUnresolvedNote())
+		return nil
+	}
+	if res.DynamicAppIndeterminate {
+		fmt.Println(res.DynamicAppNote())
+		return nil
+	}
 	if res.ContentRejected {
 		// #3727: the dataplane fails this config closed (unexpandable
 		// application-set) and enforces none of its policies — do NOT print a

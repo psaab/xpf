@@ -30,6 +30,10 @@ func policyHasDynamicApp(pol *config.Policy) bool {
 // application-category constraints against optional query classification
 // evidence (#19638 / PM01), mirroring userspace-dp/src/policy_dpi.rs and
 // userspace-dp/src/dpi/mod.rs.
+//
+// Multi-dimension soundness: evaluates both DynamicApplications and
+// ApplicationCategories so a definite mismatch (ruleMatchNo) on one dimension
+// overrides an indeterminate outcome on the other within the same rule.
 func evalDynamicAppMatch(cfg *config.Config, pol *config.Policy, qApp, qCat string) ruleMatchOutcome {
 	if !policyHasDynamicApp(pol) {
 		return ruleMatchYes
@@ -37,35 +41,49 @@ func evalDynamicAppMatch(cfg *config.Config, pol *config.Policy, qApp, qCat stri
 	qApp = strings.TrimSpace(qApp)
 	qCat = strings.TrimSpace(qCat)
 
-	// 1. Dynamic-application list constraint.
-	if len(pol.Match.DynamicApplications) > 0 {
-		if !dynamicListContainsAny(pol.Match.DynamicApplications) {
-			if qApp == "" {
-				return ruleMatchDynamicIndeterminate
-			}
+	appOutcome := ruleMatchYes
+	if len(pol.Match.DynamicApplications) > 0 && !dynamicListContainsAny(pol.Match.DynamicApplications) {
+		if qApp == "" {
+			appOutcome = ruleMatchDynamicIndeterminate
+		} else {
 			matched := false
+			hostIndeterminate := false
+			qIsHostEvidence := false
+			if _, ok := stripHostPrefix(qApp); ok {
+				qIsHostEvidence = true
+			}
+			qProtoOnly := !qIsHostEvidence && canonicalL7Proto(qApp) != ""
 			for _, pat := range pol.Match.DynamicApplications {
 				if dynamicAppTokenMatches(pat, qApp) {
 					matched = true
 					break
 				}
+				if _, isHostPat := stripHostPrefix(strings.TrimSpace(pat)); isHostPat && qProtoOnly {
+					// A protocol-only token (e.g. junos:TLS) carries no SNI/Host
+					// evidence, so an sni:/host: pattern cannot be ruled out.
+					hostIndeterminate = true
+				}
 			}
-			if !matched {
-				return ruleMatchNo
+			switch {
+			case matched:
+				appOutcome = ruleMatchYes
+			case hostIndeterminate:
+				appOutcome = ruleMatchDynamicIndeterminate
+			default:
+				appOutcome = ruleMatchNo
 			}
 		}
 	}
 
-	// 2. Application-category list constraint.
-	if len(pol.Match.ApplicationCategories) > 0 {
-		if !dynamicListContainsAny(pol.Match.ApplicationCategories) {
-			effCat := qCat
-			if effCat == "" && qApp != "" {
-				effCat = resolveDynamicAppCategory(cfg, qApp)
-			}
-			if effCat == "" {
-				return ruleMatchDynamicIndeterminate
-			}
+	catOutcome := ruleMatchYes
+	if len(pol.Match.ApplicationCategories) > 0 && !dynamicListContainsAny(pol.Match.ApplicationCategories) {
+		effCat := qCat
+		if effCat == "" && qApp != "" {
+			effCat = resolveDynamicAppCategory(cfg, qApp)
+		}
+		if effCat == "" {
+			catOutcome = ruleMatchDynamicIndeterminate
+		} else {
 			matched := false
 			for _, cat := range pol.Match.ApplicationCategories {
 				if strings.EqualFold(strings.TrimSpace(cat), effCat) {
@@ -74,11 +92,17 @@ func evalDynamicAppMatch(cfg *config.Config, pol *config.Policy, qApp, qCat stri
 				}
 			}
 			if !matched {
-				return ruleMatchNo
+				catOutcome = ruleMatchNo
 			}
 		}
 	}
 
+	if appOutcome == ruleMatchNo || catOutcome == ruleMatchNo {
+		return ruleMatchNo
+	}
+	if appOutcome == ruleMatchDynamicIndeterminate || catOutcome == ruleMatchDynamicIndeterminate {
+		return ruleMatchDynamicIndeterminate
+	}
 	return ruleMatchYes
 }
 

@@ -112,4 +112,18 @@ func TestMatchPoliciesDynamicApp19638(t *testing.T) {
 	if !strings.Contains(txtQuic.Output, "deny-quic") {
 		t.Fatalf("ShowText QUIC expected deny-quic:\n%s", txtQuic.Output)
 	}
+
+	// Alias duplicate-selector rejection (dynapp + dynamic-application; appcat + application-category).
+	for _, dupTopic := range []string{
+		"test-policy:from=trust,to=untrust,dynapp=junos:TLS,dynamic-application=junos:QUIC",
+		"test-policy:from=trust,to=untrust,appcat=web,application-category=mail",
+	} {
+		dupResp, err := srv.ShowText(context.Background(), &pb.ShowTextRequest{Topic: dupTopic})
+		if err != nil {
+			t.Fatalf("ShowText(%q): %v", dupTopic, err)
+		}
+		if !strings.Contains(dupResp.Output, "specified more than once") {
+			t.Fatalf("ShowText(%q) must reject alias duplicate, got:\n%s", dupTopic, dupResp.Output)
+		}
+	}
 }

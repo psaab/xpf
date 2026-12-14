@@ -351,17 +351,19 @@ func interfaceNames(cfg *config.Config) []string {
 // A fresh map per call site keeps the two subtrees independent.
 func policySelectorChildren() map[string]*Node {
 	return map[string]*Node{
-		"from-zone":          {Desc: "Source security zone", RequiresValue: true, DynamicFn: zoneNames},
-		"to-zone":            {Desc: "Destination security zone", RequiresValue: true, DynamicFn: zoneNames},
-		"source-ip":          {Desc: "Source IP address", ValueType: ValueIPAddress},
-		"destination-ip":     {Desc: "Destination IP address", ValueType: ValueIPAddress},
-		"source-port":        {Desc: "Source port (1..65535)", ValueType: ValueInteger},
-		"destination-port":   {Desc: "Destination port (1..65535)", ValueType: ValueInteger},
-		"protocol":           {Desc: "IP protocol (tcp, udp, icmp, or number)", ValueType: ValueIdentifier},
-		"icmp-type":          {Desc: "ICMP type (0..255)", ValueType: ValueInteger},
-		"icmp-code":          {Desc: "ICMP code (0..255)", ValueType: ValueInteger},
-		"ingress-interface":  {Desc: "Ingress interface name", RequiresValue: true, DynamicFn: interfaceNames},
-		"non-first-fragment": {Desc: "Simulate non-first IPv4 fragment"},
+		"from-zone":            {Desc: "Source security zone", RequiresValue: true, DynamicFn: zoneNames},
+		"to-zone":              {Desc: "Destination security zone", RequiresValue: true, DynamicFn: zoneNames},
+		"source-ip":            {Desc: "Source IP address", ValueType: ValueIPAddress},
+		"destination-ip":       {Desc: "Destination IP address", ValueType: ValueIPAddress},
+		"source-port":          {Desc: "Source port (1..65535)", ValueType: ValueInteger},
+		"destination-port":     {Desc: "Destination port (1..65535)", ValueType: ValueInteger},
+		"protocol":             {Desc: "IP protocol (tcp, udp, icmp, or number)", ValueType: ValueIdentifier},
+		"icmp-type":            {Desc: "ICMP type (0..255)", ValueType: ValueInteger},
+		"icmp-code":            {Desc: "ICMP code (0..255)", ValueType: ValueInteger},
+		"dynamic-application":  {Desc: "L7 dynamic application (e.g. junos:TLS)", ValueType: ValueIdentifier},
+		"application-category": {Desc: "L7 application category (e.g. web)", ValueType: ValueIdentifier},
+		"ingress-interface":    {Desc: "Ingress interface name", RequiresValue: true, DynamicFn: interfaceNames},
+		"non-first-fragment":   {Desc: "Simulate non-first IPv4 fragment"},
 	}
 }
 

@@ -200,4 +200,117 @@ func TestMatchDynamicAppAndCategory19638(t *testing.T) {
 	if sel.DynamicApplication != "junos:TLS" || sel.ApplicationCategory != "encrypted" {
 		t.Fatalf("parsed L7 selectors = %+v", sel)
 	}
+
+	// 11. Multi-dimension same-rule short-circuiting, sni:/host: wildcards vs
+	// protocol-only token, any/none/unknown, and to-zone junos-host L7 rules.
+	t.Run("multi-dim-and-sni-host-and-any-none-and-junos-host", func(t *testing.T) {
+		cfgExtra := &config.Config{}
+		cfgExtra.Services.ApplicationIdentification = true
+		cfgExtra.Security.Zones = cfg.Security.Zones
+		cfgExtra.Security.DefaultPolicy = config.PolicyDeny
+		cfgExtra.Security.Policies = []*config.ZonePairPolicies{
+			{
+				FromZone: "trust", ToZone: "untrust",
+				Policies: []*config.Policy{
+					{
+						Name:   "sni-rule",
+						Action: config.PolicyPermit,
+						Match: config.PolicyMatch{
+							SourceAddresses:       []string{"any"},
+							DestinationAddresses:  []string{"any"},
+							Applications:          []string{"any"},
+							DynamicApplications:   []string{"sni:*.example.com"},
+							ApplicationCategories: []string{"web"},
+						},
+					},
+					{
+						Name:   "unknown-app-rule",
+						Action: config.PolicyReject,
+						Match: config.PolicyMatch{
+							SourceAddresses:      []string{"any"},
+							DestinationAddresses: []string{"any"},
+							Applications:         []string{"any"},
+							DynamicApplications:  []string{"none"},
+						},
+					},
+					{
+						Name:   "any-dyn-rule",
+						Action: config.PolicyPermit,
+						Match: config.PolicyMatch{
+							SourceAddresses:      []string{"any"},
+							DestinationAddresses: []string{"any"},
+							Applications:         []string{"any"},
+							DynamicApplications:  []string{"any"},
+						},
+					},
+				},
+			},
+			{
+				FromZone: "trust", ToZone: JunosHostZone,
+				Policies: []*config.Policy{
+					{
+						Name:   "host-deny-ssh",
+						Action: config.PolicyDeny,
+						Match: config.PolicyMatch{
+							SourceAddresses:      []string{"any"},
+							DestinationAddresses: []string{"any"},
+							Applications:         []string{"any"},
+							DynamicApplications:  []string{"junos:SSH"},
+						},
+					},
+				},
+			},
+		}
+
+		// Category "mail" definitely fails sni-rule's category=["web"] even though
+		// DynamicApplication is empty -> skips sni-rule, then unknown-app-rule is
+		// indeterminate on DynamicApplication (NOT sni-rule!).
+		qCatFail := baseQ
+		qCatFail.ApplicationCategory = "mail"
+		rCatFail := Match(cfgExtra, qCatFail)
+		if !rCatFail.DynamicAppIndeterminate || !reflect.DeepEqual(rCatFail.DynamicAppCandidatePolicies, []string{"unknown-app-rule"}) {
+			t.Fatalf("same-rule category mismatch should eliminate sni-rule, got %+v", rCatFail)
+		}
+
+		// Explicit SNI match + category web -> matches sni-rule.
+		qSNIOk := baseQ
+		qSNIOk.DynamicApplication = "sni:api.example.com"
+		qSNIOk.ApplicationCategory = "web"
+		if r := Match(cfgExtra, qSNIOk); !r.Matched || r.PolicyName != "sni-rule" {
+			t.Fatalf("sni match verdict = %+v, want sni-rule", r)
+		}
+
+		// Protocol-only junos:HTTP (category web) against sni:*.example.com -> indeterminate (no SNI evidence).
+		qProtoOnly := baseQ
+		qProtoOnly.DynamicApplication = "junos:HTTP"
+		if r := Match(cfgExtra, qProtoOnly); r.Matched || !r.DynamicAppIndeterminate || !reflect.DeepEqual(r.DynamicAppCandidatePolicies, []string{"sni-rule"}) {
+			t.Fatalf("protocol-only vs sni pattern must be indeterminate on sni-rule, got %+v", r)
+		}
+
+		// Explicit mismatching SNI + none/unknown token -> matches unknown-app-rule.
+		qUnknown := baseQ
+		qUnknown.DynamicApplication = "unknown"
+		qUnknown.ApplicationCategory = "mail"
+		if r := Match(cfgExtra, qUnknown); !r.Matched || r.PolicyName != "unknown-app-rule" {
+			t.Fatalf("unknown token verdict = %+v, want unknown-app-rule", r)
+		}
+
+		// Mismatching explicit SNI -> skips sni-rule and unknown-app-rule, hits dynamic-application any!
+		qSNIMiss := baseQ
+		qSNIMiss.DynamicApplication = "sni:other.org"
+		qSNIMiss.ApplicationCategory = "web"
+		if r := Match(cfgExtra, qSNIMiss); !r.Matched || r.PolicyName != "any-dyn-rule" {
+			t.Fatalf("sni miss + any fallback = %+v, want any-dyn-rule", r)
+		}
+
+		// to-zone junos-host L7 rule: unclassified -> indeterminate, SSH -> deny host-deny-ssh.
+		qHost := Query{FromZone: "trust", ToZone: JunosHostZone, SrcIP: net.ParseIP("10.0.1.1"), DstIP: net.ParseIP("10.0.1.254"), Protocol: "tcp", DstPort: PortPtr(22)}
+		if r := Match(cfgExtra, qHost); r.Matched || r.HostInboundUnmatched || !r.DynamicAppIndeterminate {
+			t.Fatalf("junos-host unclassified L7 = %+v, want DynamicAppIndeterminate", r)
+		}
+		qHost.DynamicApplication = "junos:SSH"
+		if r := Match(cfgExtra, qHost); !r.Matched || r.PolicyName != "host-deny-ssh" || r.Action != config.PolicyDeny {
+			t.Fatalf("junos-host SSH = %+v, want host-deny-ssh", r)
+		}
+	})
 }

@@ -484,12 +484,14 @@ func eventsFormsFromQuery(cfg *config.Config, r *http.Request, base string) ([]s
 func matchFormsFromQuery(r *http.Request, base string) ([]string, bool) {
 	q := r.URL.Query()
 	req := &pb.MatchPoliciesRequest{
-		FromZone:         q.Get("from_zone"),
-		ToZone:           q.Get("to_zone"),
-		SourceIp:         q.Get("src_ip"),
-		DestinationIp:    q.Get("dst_ip"),
-		Protocol:         q.Get("protocol"),
-		IngressInterface: q.Get("ingress_interface"),
+		FromZone:            q.Get("from_zone"),
+		ToZone:              q.Get("to_zone"),
+		SourceIp:            q.Get("src_ip"),
+		DestinationIp:       q.Get("dst_ip"),
+		Protocol:            q.Get("protocol"),
+		IngressInterface:    q.Get("ingress_interface"),
+		DynamicApplication:  q.Get("dynamic_application"),
+		ApplicationCategory: q.Get("application_category"),
 	}
 	intPtr := func(key string) (*int32, bool) {
 		vals, present := q[key]

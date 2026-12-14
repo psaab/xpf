@@ -309,7 +309,14 @@ func (s *Server) showTestPolicy(req *pb.ShowTextRequest, cfg *config.Config, buf
 				}
 				continue
 			}
-			if seen[parts[0]] {
+			canonKey := parts[0]
+			switch canonKey {
+			case "dynapp":
+				canonKey = "dynamic-application"
+			case "appcat":
+				canonKey = "application-category"
+			}
+			if seen[canonKey] {
 				// A duplicate KNOWN key last-wins below; a duplicate UNKNOWN key
 				// already recorded an "unknown selector" error on its first
 				// occurrence (parseErr is set-once), so this only overrides when
@@ -319,7 +326,7 @@ func (s *Server) showTestPolicy(req *pb.ShowTextRequest, cfg *config.Config, buf
 				}
 				continue
 			}
-			seen[parts[0]] = true
+			seen[canonKey] = true
 			switch parts[0] {
 			case "from":
 				fromZone = parts[1]

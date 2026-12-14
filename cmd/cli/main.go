@@ -849,7 +849,12 @@ func (c *ctl) testPolicy(args []string) error {
 	// error pointing the operator at `show security match-policies`, which uses
 	// the typed MatchPolicies RPC and has no delimiter fragility. The local
 	// `test policy` (pkg/cli) evaluates such a zone directly and is unaffected.
-	for _, z := range []struct{ label, val string }{{"from-zone", fromZone}, {"to-zone", toZone}} {
+	for _, z := range []struct{ label, val string }{
+		{"from-zone", fromZone},
+		{"to-zone", toZone},
+		{"dynamic-application", sel.DynamicApplication},
+		{"application-category", sel.ApplicationCategory},
+	} {
 		if strings.ContainsAny(z.val, ",=") {
 			return fmt.Errorf("%s %q contains a comma or equals, which the 'test policy' topic cannot carry; use 'show security match-policies' instead", z.label, z.val)
 		}
@@ -889,6 +894,12 @@ func (c *ctl) testPolicy(args []string) error {
 	// round-trips through the delimiter-based topic; the server validates it.
 	if sel.IngressInterface != "" {
 		topic += ",iif=" + sel.IngressInterface
+	}
+	if sel.DynamicApplication != "" {
+		topic += ",dynapp=" + sel.DynamicApplication
+	}
+	if sel.ApplicationCategory != "" {
+		topic += ",appcat=" + sel.ApplicationCategory
 	}
 	return c.showText(topic)
 }

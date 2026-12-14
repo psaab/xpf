@@ -831,6 +831,9 @@ func (c *ctl) showMatchPolicies(args []string) error {
 		// host-inbound classifier to one interface's effective view (the server
 		// validates zone membership + lifeline reject). "" = zone-scoped.
 		IngressInterface: sel.IngressInterface,
+		// #19638: forward optional L7 DPI classification selectors.
+		DynamicApplication:  sel.DynamicApplication,
+		ApplicationCategory: sel.ApplicationCategory,
 	}
 	// #17081: forward port presence via proto3 optional — present 0 is
 	// literal, absent stays omitted.
@@ -860,6 +863,14 @@ func (c *ctl) showMatchPolicies(args []string) error {
 	}
 	if resp.FeedPublicationDebt {
 		fmt.Println(resp.FeedPublicationDebtNote)
+		return nil
+	}
+	if resp.GetGeoipUnresolved() {
+		fmt.Println(resp.GetGeoipUnresolvedNote())
+		return nil
+	}
+	if resp.GetDynamicAppIndeterminate() {
+		fmt.Println(resp.GetDynamicAppNote())
 		return nil
 	}
 	// #14362: typed fail-closed verdicts the server now carries (proto fields

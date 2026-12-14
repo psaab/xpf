@@ -587,8 +587,18 @@ func TestPolicyForms(topic, base string) ([]string, bool) {
 		"from": true, "to": true, "src": true, "dst": true,
 		"srcport": true, "port": true, "proto": true,
 		"ictype": true, "iccode": true, "frag": true, "iif": true,
+		"dynapp": true, "dynamic-application": true,
+		"appcat": true, "application-category": true,
 	})
 	if !ok || sel["from"] == "" || sel["to"] == "" {
+		return nil, false
+	}
+	// Reject alias duplicates so `dynapp=a,dynamic-application=b` cannot bypass
+	// duplicate-selector checks (#19638).
+	if sel["dynapp"] != "" && sel["dynamic-application"] != "" {
+		return nil, false
+	}
+	if sel["appcat"] != "" && sel["application-category"] != "" {
 		return nil, false
 	}
 	full := base + " from-zone " + sel["from"] + " to-zone " + sel["to"]
@@ -618,6 +628,16 @@ func TestPolicyForms(topic, base string) ([]string, bool) {
 	}
 	if v := sel["iif"]; v != "" {
 		full += " ingress-interface " + v
+	}
+	if v := sel["dynapp"]; v != "" {
+		full += " dynamic-application " + v
+	} else if v := sel["dynamic-application"]; v != "" {
+		full += " dynamic-application " + v
+	}
+	if v := sel["appcat"]; v != "" {
+		full += " application-category " + v
+	} else if v := sel["application-category"]; v != "" {
+		full += " application-category " + v
 	}
 	return CanonicalForms(full, base)
 }
@@ -737,6 +757,12 @@ func MatchForms(mp *pb.MatchPoliciesRequest, base string) ([]string, bool) {
 	}
 	if v := mp.GetIngressInterface(); v != "" {
 		full += " ingress-interface " + v
+	}
+	if v := mp.GetDynamicApplication(); v != "" {
+		full += " dynamic-application " + v
+	}
+	if v := mp.GetApplicationCategory(); v != "" {
+		full += " application-category " + v
 	}
 	if full == base {
 		return ChargeForms(base), true
