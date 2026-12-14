@@ -110,6 +110,7 @@ struct SwarmSession {
     replay: Mutex<ReplayFilter>,
     rx_packets: AlignedAtomicU64,
     rx_bytes: AlignedAtomicU64,
+    completion_ns: AlignedAtomicU64,
     replay_drops: AtomicU64,
     crypto_drops: AtomicU64,
 }
@@ -143,6 +144,7 @@ struct PeerStatsJson {
     peer_id: usize,
     rx_packets: u64,
     rx_bytes: u64,
+    elapsed_secs: f64,
     gbps: f64,
     replay_drops: u64,
     crypto_drops: u64,
@@ -468,6 +470,7 @@ fn run_bench(cfg: BenchConfig, hooks: &BenchHooks) -> Result<SwarmReportJson, St
             replay: Mutex::new(ReplayFilter::default()),
             rx_packets: AlignedAtomicU64(AtomicU64::new(0)),
             rx_bytes: AlignedAtomicU64(AtomicU64::new(0)),
+            completion_ns: AlignedAtomicU64(AtomicU64::new(0)),
             replay_drops: AtomicU64::new(0),
             crypto_drops: AtomicU64::new(0),
         });
@@ -480,6 +483,7 @@ fn run_bench(cfg: BenchConfig, hooks: &BenchHooks) -> Result<SwarmReportJson, St
             replay: Mutex::new(ReplayFilter::default()),
             rx_packets: AlignedAtomicU64(AtomicU64::new(0)),
             rx_bytes: AlignedAtomicU64(AtomicU64::new(0)),
+            completion_ns: AlignedAtomicU64(AtomicU64::new(0)),
             replay_drops: AtomicU64::new(0),
             crypto_drops: AtomicU64::new(0),
         });
@@ -635,6 +639,13 @@ fn run_bench(cfg: BenchConfig, hooks: &BenchHooks) -> Result<SwarmReportJson, St
                             .0
                             .fetch_add(payload_bytes as u64, Ordering::Relaxed);
                     }
+                    // #19779: record this peer's latest batch completion time
+                    // relative to `t0` so per-peer throughput reflects actual
+                    // per-peer service completion instead of a common constant.
+                    if let Some(rx) = table.get(&tx.peer_index) {
+                        let done_ns = t0.elapsed().as_nanos().min(u64::MAX as u128).max(1) as u64;
+                        rx.completion_ns.0.fetch_max(done_ns, Ordering::Release);
+                    }
                     break;
                 }
                 if !did_work {
@@ -676,8 +687,15 @@ fn run_bench(cfg: BenchConfig, hooks: &BenchHooks) -> Result<SwarmReportJson, St
         let bytes = rx.rx_bytes.0.load(Ordering::Relaxed);
         let rdrops = rx.replay_drops.load(Ordering::Relaxed);
         let cdrops = rx.crypto_drops.load(Ordering::Relaxed);
-        // Full encap+decap duplex throughput = 2 * payload bytes per round-trip packet.
-        let gbps = (bytes as f64 * 8.0 * 2.0) / elapsed_secs / 1e9;
+        let completed_ns = rx.completion_ns.0.load(Ordering::Acquire);
+        let peer_elapsed_secs = if completed_ns > 0 {
+            (completed_ns as f64 / 1e9).min(elapsed_secs).max(1e-9)
+        } else {
+            elapsed_secs
+        };
+        // Full encap+decap duplex throughput = 2 * payload bytes per round-trip packet,
+        // measured over each peer's own completion interval from `t0` (#19779).
+        let gbps = (bytes as f64 * 8.0 * 2.0) / peer_elapsed_secs / 1e9;
         min_gbps = min_gbps.min(gbps);
         max_gbps = max_gbps.max(gbps);
         total_packets += pkts;
@@ -688,6 +706,7 @@ fn run_bench(cfg: BenchConfig, hooks: &BenchHooks) -> Result<SwarmReportJson, St
             peer_id: rx.peer_id,
             rx_packets: pkts,
             rx_bytes: bytes,
+            elapsed_secs: peer_elapsed_secs,
             gbps,
             replay_drops: rdrops,
             crypto_drops: cdrops,
@@ -921,5 +940,93 @@ mod tests {
         assert_eq!(report_plain.total_packets, 64);
         assert!(report_plain.elapsed_secs > 0.0);
         assert!(report_plain.aggregate_gbps.is_finite() && report_plain.aggregate_gbps > 0.0);
+    }
+
+    #[test]
+    fn wgswarm_per_peer_spread_reflects_delayed_peer_19779() {
+        use std::time::Duration;
+
+        // Delayed-peer lossless workload: both peers deliver identical packet
+        // and byte totals with zero drops, while peer 1 is delayed by 50ms.
+        // Per-peer completion timing must report unequal per-peer Gbps and a
+        // spread ratio strictly > 1.0.
+        let delayed_cfg = BenchConfig {
+            num_peers: 2,
+            num_workers: 2,
+            packets_per_peer: 64,
+            payload_bytes: 256,
+            batch_size: 64,
+            reorder_depth: 16,
+        };
+        let delayed_hooks = BenchHooks {
+            worker_batch_delay: Some(Arc::new(|peer_id| {
+                if peer_id == 1 {
+                    Duration::from_millis(50)
+                } else {
+                    Duration::ZERO
+                }
+            })),
+            ..BenchHooks::default()
+        };
+        let delayed = run_bench(delayed_cfg, &delayed_hooks).expect("delayed peer bench succeeds");
+        assert_eq!(delayed.total_replay_drops, 0);
+        assert_eq!(delayed.total_crypto_drops, 0);
+        assert_eq!(delayed.total_packets, 128);
+        assert_eq!(delayed.total_bytes, 128 * 256);
+        assert_eq!(delayed.per_peer.len(), 2);
+        assert_eq!(delayed.per_peer[0].rx_packets, 64);
+        assert_eq!(delayed.per_peer[1].rx_packets, 64);
+        assert_eq!(delayed.per_peer[0].rx_bytes, 64 * 256);
+        assert_eq!(delayed.per_peer[1].rx_bytes, 64 * 256);
+        assert!(
+            delayed.per_peer[1].elapsed_secs >= 0.045,
+            "delayed peer elapsed ({:.4}s) must reflect the 50ms service delay",
+            delayed.per_peer[1].elapsed_secs
+        );
+        assert!(
+            delayed.per_peer[0].elapsed_secs * 2.0 < delayed.per_peer[1].elapsed_secs,
+            "fast peer ({:.4}s) must finish significantly earlier than delayed peer ({:.4}s)",
+            delayed.per_peer[0].elapsed_secs,
+            delayed.per_peer[1].elapsed_secs
+        );
+        assert!(
+            delayed.per_peer[0].gbps > delayed.per_peer[1].gbps * 2.0,
+            "fast peer ({:.4} Gbps) must exceed delayed peer ({:.4} Gbps)",
+            delayed.per_peer[0].gbps,
+            delayed.per_peer[1].gbps
+        );
+        assert!(
+            delayed.peer_spread_ratio > 2.0,
+            "lossless delayed-peer run must report non-unit spread ratio, got {:.4}x",
+            delayed.peer_spread_ratio
+        );
+
+        // Equal-service control: no artificial delay, lossless delivery, and
+        // coherent finite spread strictly smaller than the delayed-peer run.
+        let equal_cfg = BenchConfig {
+            num_peers: 2,
+            num_workers: 2,
+            packets_per_peer: 512,
+            payload_bytes: 256,
+            batch_size: 64,
+            reorder_depth: 16,
+        };
+        let equal =
+            run_bench(equal_cfg, &BenchHooks::default()).expect("equal-service control succeeds");
+        assert_eq!(equal.total_replay_drops, 0);
+        assert_eq!(equal.total_crypto_drops, 0);
+        assert_eq!(equal.total_packets, 1024);
+        assert_eq!(equal.total_bytes, 1024 * 256);
+        assert!(
+            equal.peer_spread_ratio.is_finite() && equal.peer_spread_ratio >= 1.0,
+            "equal-service spread must be finite and >= 1.0, got {:.4}x",
+            equal.peer_spread_ratio
+        );
+        assert!(
+            equal.peer_spread_ratio < delayed.peer_spread_ratio,
+            "equal-service spread ({:.4}x) should be below delayed-peer spread ({:.4}x)",
+            equal.peer_spread_ratio,
+            delayed.peer_spread_ratio
+        );
     }
 }
