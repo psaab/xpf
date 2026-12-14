@@ -554,6 +554,7 @@ func (s *Server) showPoliciesDetail(filter string, buf *strings.Builder) {
 				// #15652: expand predefined/set/term apps like CLI printAppDetail.
 				printResolvedAppDetail15652(buf, cfg, app, "          ")
 			}
+			policymatch.WritePolicyExtraMatchDetails(buf, "      ", pol.Match)
 			fmt.Fprintf(buf, "    Then:\n")
 			fmt.Fprintf(buf, "      %s\n", action)
 			// #3667 (H04): surface the independent at-create/at-close session-log
@@ -631,6 +632,7 @@ func (s *Server) showPoliciesDetail(filter string, buf *strings.Builder) {
 				fmt.Fprintf(buf, "        %s\n", app)
 				printResolvedAppDetail15652(buf, cfg, app, "          ")
 			}
+			policymatch.WritePolicyExtraMatchDetails(buf, "      ", pol.Match)
 			fmt.Fprintf(buf, "    Then:\n")
 			fmt.Fprintf(buf, "      %s\n", action)
 			// #3667 (H04): surface the independent at-create/at-close session-log
