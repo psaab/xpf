@@ -3801,3 +3801,262 @@ fn seed_live_endpoints_preserves_roams_and_excludes_edited_19782() {
         None
     );
 }
+
+/// #19783: fleet-scale (1024-peer) convergence, slot-full rekey turnover, and
+/// peer-removal drain must scale linearly (O(1) amortized copies per install
+/// and eviction) rather than cloning the entire demux table on each transition.
+#[test]
+fn demux_table_scaling_subquadratic_19783() {
+    use super::super::session::SessionRole;
+
+    let (local_priv, _) = keypair();
+    const PEERS: usize = 1024;
+    let mut configs = Vec::with_capacity(PEERS);
+    let mut pubkeys = Vec::with_capacity(PEERS);
+    for i in 0..PEERS {
+        let mut pk = [0u8; 32];
+        pk[0] = 0x55;
+        pk[1..5].copy_from_slice(&(i as u32 + 1).to_le_bytes());
+        pk[31] = 0x22;
+        pubkeys.push(pk);
+        configs.push(WgPeerConfig {
+            pubkey: pk,
+            endpoint: None,
+            endpoint_host: None,
+            persistent_keepalive: 0,
+            allowed_ips: vec![
+                format!("10.{}.{}.0/24", (i >> 8) & 0xff, i & 0xff)
+                    .parse()
+                    .unwrap(),
+            ],
+            preshared_key: [0u8; 32].into(),
+        });
+    }
+
+    let engine = WgEngine::new(WgEngineConfig {
+        local_private_key: local_priv.into(),
+        listen_port: 51820,
+        peers: configs,
+    });
+    let k_send = [0x11u8; 32];
+    let k_recv = [0x22u8; 32];
+
+    // Phase 1: 1024-peer fresh convergence (1024 installs).
+    // Flat CoW FxHashMap copied P*(P-1)/2 = 523,776 entries here.
+    engine.sessions_by_local_index.reset_stats_for_test();
+    for (i, pk) in pubkeys.iter().enumerate() {
+        let idx = 0x1000_0000u32 + i as u32;
+        engine
+            .install_raw_session(pk, &k_send, &k_recv, idx, idx + 1, SessionRole::Initiator)
+            .expect("initial install must succeed");
+    }
+    let (conv_copied, _conv_writes, conv_resizes, conv_shards) =
+        engine.sessions_by_local_index.stats_for_test();
+    assert!(
+        conv_copied < (PEERS as u64) * 4,
+        "1024-peer convergence must copy O(P) entries (< 4096), copied {conv_copied}"
+    );
+    assert!(
+        conv_resizes > 0 && conv_shards >= PEERS,
+        "directory must grow dynamically to keep load factor <= 1.0 (shards={conv_shards})"
+    );
+    assert_eq!(engine.sessions_by_local_index.load().len(), PEERS);
+
+    // Collision rejection must remain intact across shards.
+    let collision_err = engine
+        .install_raw_session(
+            &pubkeys[1],
+            &k_send,
+            &k_recv,
+            0x1000_0000u32,
+            99,
+            SessionRole::Initiator,
+        )
+        .unwrap_err();
+    assert_eq!(collision_err, InstallSessionError::LocalIndexCollision);
+
+    // Phase 2: rotate once (fills previous + current = 2048 live entries),
+    // then rotate a second time to exercise slot-full eviction on all 1024 peers.
+    for (i, pk) in pubkeys.iter().enumerate() {
+        let idx = 0x2000_0000u32 + i as u32;
+        engine
+            .install_raw_session(pk, &k_send, &k_recv, idx, idx + 1, SessionRole::Initiator)
+            .expect("first rekey must succeed");
+    }
+    assert_eq!(engine.sessions_by_local_index.load().len(), PEERS * 2);
+
+    engine.sessions_by_local_index.reset_stats_for_test();
+    for (i, pk) in pubkeys.iter().enumerate() {
+        let idx = 0x3000_0000u32 + i as u32;
+        engine
+            .install_raw_session(pk, &k_send, &k_recv, idx, idx + 1, SessionRole::Initiator)
+            .expect("second rekey (with eviction) must succeed");
+    }
+    let (rekey_copied, _rekey_writes, _rekey_resizes, _rekey_shards) =
+        engine.sessions_by_local_index.stats_for_test();
+    // Flat CoW FxHashMap copied ~4,194,304 entries (2 full copies * 2048 * 1024) here.
+    assert!(
+        rekey_copied < (PEERS as u64) * 6,
+        "1024 slot-full rotations must copy O(1) per rotation (< 6144 total), copied {rekey_copied}"
+    );
+    assert_eq!(engine.sessions_by_local_index.load().len(), PEERS * 2);
+    for i in [0usize, 511, 1023] {
+        assert!(!engine.has_live_session(0x1000_0000u32 + i as u32));
+        assert!(engine.has_live_session(0x2000_0000u32 + i as u32));
+        assert!(engine.has_live_session(0x3000_0000u32 + i as u32));
+    }
+
+    // Phase 3: drain all peers via reconcile and confirm directory shrinks cleanly.
+    engine.sessions_by_local_index.reset_stats_for_test();
+    engine.reconcile_peers(&[]);
+    let (drain_copied, _drain_writes, _drain_resizes, post_drain_shards) =
+        engine.sessions_by_local_index.stats_for_test();
+    assert!(engine.sessions_by_local_index.load().is_empty());
+    assert_eq!(
+        post_drain_shards, 16,
+        "directory must shrink back to MIN_SHARDS after draining all peers"
+    );
+    assert!(
+        drain_copied < (PEERS as u64) * 2,
+        "draining 2048 entries must stay linear, copied {drain_copied}"
+    );
+}
+
+/// #19783: lock-free readers on a stable anchor peer must never observe
+/// `UnknownSession` or failed decap while the demux directory dynamically
+/// grows (16 -> 512 shards), rotates peer slots, and shrinks back (512 -> 16).
+#[test]
+fn demux_table_concurrent_resize_and_rotation_19783() {
+    use super::super::session::SessionRole;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let (a_priv, a_pub) = keypair();
+    let (b_priv, b_pub) = keypair();
+
+    const CHURN_PEERS: usize = 300;
+    let mut churn_configs = Vec::with_capacity(CHURN_PEERS + 1);
+    let mut churn_pubkeys = Vec::with_capacity(CHURN_PEERS);
+    churn_configs.push(WgPeerConfig {
+        pubkey: a_pub,
+        endpoint: None,
+        endpoint_host: None,
+        persistent_keepalive: 0,
+        allowed_ips: vec!["10.0.0.0/24".parse().unwrap()],
+        preshared_key: [0u8; 32].into(),
+    });
+    for i in 0..CHURN_PEERS {
+        let mut pk = [0u8; 32];
+        pk[0] = 0x77;
+        pk[1..5].copy_from_slice(&(i as u32 + 1).to_le_bytes());
+        pk[31] = 0x33;
+        churn_pubkeys.push(pk);
+        churn_configs.push(WgPeerConfig {
+            pubkey: pk,
+            endpoint: None,
+            endpoint_host: None,
+            persistent_keepalive: 0,
+            allowed_ips: vec![
+                format!("10.{}.{}.0/24", 1 + (i >> 8), i & 0xff)
+                    .parse()
+                    .unwrap(),
+            ],
+            preshared_key: [0u8; 32].into(),
+        });
+    }
+
+    let sender = Arc::new(WgEngine::new(WgEngineConfig {
+        local_private_key: a_priv.into(),
+        listen_port: 51820,
+        peers: vec![WgPeerConfig {
+            pubkey: b_pub,
+            endpoint: None,
+            endpoint_host: None,
+            persistent_keepalive: 0,
+            allowed_ips: vec!["10.0.0.0/24".parse().unwrap()],
+            preshared_key: [0u8; 32].into(),
+        }],
+    }));
+    let receiver = Arc::new(WgEngine::new(WgEngineConfig {
+        local_private_key: b_priv.into(),
+        listen_port: 51821,
+        peers: churn_configs.clone(),
+    }));
+
+    let k_ab = [0x31u8; 32];
+    let k_ba = [0x42u8; 32];
+    sender
+        .install_raw_session(
+            &b_pub,
+            &k_ab,
+            &k_ba,
+            0x0001_0001,
+            0x0002_0001,
+            SessionRole::Initiator,
+        )
+        .unwrap();
+    receiver
+        .install_raw_session(
+            &a_pub,
+            &k_ba,
+            &k_ab,
+            0x0002_0001,
+            0x0001_0001,
+            SessionRole::Initiator,
+        )
+        .unwrap();
+
+    const READERS: usize = 4;
+    let stop = Arc::new(AtomicBool::new(false));
+    let start = Arc::new(Barrier::new(READERS + 1));
+    let mut handles = Vec::with_capacity(READERS);
+    for r in 0..READERS {
+        let sender = sender.clone();
+        let receiver = receiver.clone();
+        let stop = stop.clone();
+        let start = start.clone();
+        handles.push(thread::spawn(move || {
+            let inner = [
+                0x45, 0x00, 0x00, 0x20, 0, r as u8, 0, 0, 64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2,
+                0, 1, 0, 2, 0, 12, 0, 0, 1, 2, 3, 4,
+            ];
+            let mut wire = [0u8; 256];
+            let mut plain = [0u8; 256];
+            let mut ok = 0u64;
+            start.wait();
+            while !stop.load(Ordering::Relaxed) {
+                let enc = sender
+                    .try_encap(&b_pub, &inner, &mut wire)
+                    .expect("anchor encap must succeed");
+                let dec = receiver
+                    .try_decap(&wire[..enc.len], &mut plain)
+                    .expect("anchor decap must never miss across directory growth/shrink");
+                assert_eq!(dec.peer_pubkey, a_pub);
+                assert_eq!(&plain[..dec.len], &inner[..]);
+                ok += 1;
+            }
+            ok
+        }));
+    }
+
+    start.wait();
+    // Grow from 16 -> 512 shards, rotate every churn peer twice, then shrink back to 16.
+    for round in 0..3u32 {
+        for (i, pk) in churn_pubkeys.iter().enumerate() {
+            let idx = 0x5000_0000u32 + (round << 16) + i as u32;
+            receiver
+                .install_raw_session(pk, &k_ba, &k_ab, idx, idx + 1, SessionRole::Initiator)
+                .expect("churn install must succeed");
+        }
+    }
+    receiver.reconcile_peers(&churn_configs[..1]);
+    stop.store(true, Ordering::Relaxed);
+    let total_ok: u64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
+    assert!(
+        total_ok > 0,
+        "concurrent lock-free readers must complete packets across resize/shrink"
+    );
+    assert!(receiver.has_live_session(0x0002_0001));
+    assert_eq!(receiver.sessions_by_local_index.load().len(), 1);
+}

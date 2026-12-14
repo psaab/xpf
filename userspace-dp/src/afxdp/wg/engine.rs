@@ -50,6 +50,7 @@
 
 use super::allowed_ips::AllowedIps;
 use super::counters::WgCounters;
+use super::demux::{DemuxDirectory, DemuxTable};
 use super::framing::{encode_data_header, parse_data_header};
 // PendingHandshake is defined alongside the handshake orchestration in
 // handshake_session.rs (same `wg` module); the engine struct holds a map of
@@ -520,12 +521,13 @@ pub(crate) struct WgEngine {
     /// does NOT take this lock — readers only touch `table` via
     /// `.load()`.
     pub(in crate::afxdp::wg) reconcile_lock: std::sync::Mutex<()>,
-    /// Lock-free demux map: receiver_index → session (#19592). Published via
-    /// copy-on-write `ArcSwap` on handshake install/promotion/expiry/reconcile
-    /// (all serialized by `reconcile_lock`) so `try_decap` and
-    /// `has_live_session` take ZERO `RwLock` acquisitions and ZERO per-packet
-    /// `Arc` refcount bounces.
-    pub(in crate::afxdp::wg) sessions_by_local_index: ArcSwap<FxHashMap<u32, Arc<WgSession>>>,
+    /// Lock-free dynamically sharded demux table: receiver_index → session
+    /// (#19592, #19783). Slow-path writers (serialized by `reconcile_lock`)
+    /// update only the affected shard bucket (O(1) expected copies, O(P)
+    /// total across P-peer convergence via power-of-two directory growth) so
+    /// `try_decap` and `has_live_session` take ZERO `RwLock` acquisitions and
+    /// ZERO per-packet `Arc` refcount bounces.
+    pub(in crate::afxdp::wg) sessions_by_local_index: DemuxTable,
     /// #5164: the "please initiate a handshake" (NoSession) and "rekey"
     /// worker→control edges are now PER-PEER, stored on each `Peer`
     /// (`handshake_request_pending` / `handshake_request_last_ns` /
@@ -613,7 +615,7 @@ impl WgEngine {
             table: ArcSwap::from_pointee(PeerTable::empty()),
             endpoint_peers_by_ip: ArcSwap::from_pointee(FxHashMap::default()),
             reconcile_lock: std::sync::Mutex::new(()),
-            sessions_by_local_index: ArcSwap::from_pointee(FxHashMap::default()),
+            sessions_by_local_index: DemuxTable::new(),
             counters: WgCounters::default(),
             cookie: super::cookie::CookieChecker::new(&local_public_key),
             cookie_gen: std::sync::Mutex::new(FxHashMap::default()),
@@ -1561,11 +1563,8 @@ impl WgEngine {
             }
         }
         if !dropped_indices.is_empty() {
-            self.update_sessions_locked(|by_index| {
-                for li in &dropped_indices {
-                    by_index.remove(li);
-                }
-            });
+            self.sessions_by_local_index
+                .remove_batch_locked(dropped_indices.iter().copied());
         }
         // Drain in-flight HANDSHAKE RESERVATIONS for removed peers too
         // (Copilot code-review finding). A peer with a pending (not-yet-
@@ -1709,23 +1708,9 @@ impl WgEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let peer = self.peer_arc(pubkey).expect("peer exists");
-        self.update_sessions_locked(|by_index| {
-            by_index.insert(session.local_index, session.clone());
-        });
+        self.sessions_by_local_index
+            .insert_locked(session.local_index, session.clone());
         peer.current.store(Some(session));
-    }
-
-    /// Copy-on-write update of `sessions_by_local_index` (#19592).
-    /// Caller MUST hold `reconcile_lock` so concurrent slow-path writers
-    /// cannot clobber each other's snapshot.
-    #[inline]
-    pub(in crate::afxdp::wg) fn update_sessions_locked<F>(&self, mutate: F)
-    where
-        F: FnOnce(&mut FxHashMap<u32, Arc<WgSession>>),
-    {
-        let mut next = (**self.sessions_by_local_index.load()).clone();
-        mutate(&mut next);
-        self.sessions_by_local_index.store(Arc::new(next));
     }
 
     /// Long-lived session/timer state for a peer (NOT its config).
@@ -1830,28 +1815,22 @@ impl WgEngine {
         // pattern keeps the (demux, current, previous, next) tuple
         // visible together to any subsequent decap.
         let new_local_index = session.local_index;
-        if self
-            .sessions_by_local_index
-            .load()
-            .contains_key(&new_local_index)
-        {
+        if self.sessions_by_local_index.contains_key(new_local_index) {
             return Err(InstallSessionError::LocalIndexCollision);
         }
-        // Publish the new session into the lock-free demux table BEFORE
+        // Publish the new session into the lock-free sharded demux table BEFORE
         // rotating it into `peer.current`/`next`, so any inbound reply on
         // `new_local_index` is immediately demuxable. Then drain any evicted
-        // prior keypair(s) from the demux snapshot.
-        self.update_sessions_locked(|by_index| {
-            by_index.insert(new_local_index, session.clone());
-        });
+        // prior keypair(s) from their affected shard(s) only (#19783).
+        self.sessions_by_local_index
+            .insert_locked(new_local_index, session.clone());
         let evicted = peer.install_new_session(session);
         if !evicted.is_empty() {
-            self.update_sessions_locked(|by_index| {
-                for old in &evicted {
+            self.sessions_by_local_index
+                .remove_batch_locked(evicted.iter().map(|old| {
                     debug_assert_ne!(old.local_index, new_local_index);
-                    by_index.remove(&old.local_index);
-                }
-            });
+                    old.local_index
+                }));
         }
         Ok(())
     }
@@ -1871,9 +1850,10 @@ impl WgEngine {
     /// `pubkey` in the demux table (allows idempotent peer sync without
     /// hitting `LocalIndexCollision`).
     pub(crate) fn peer_has_local_index(&self, pubkey: &[u8; 32], local_index: u32) -> bool {
-        self.sessions_by_local_index
-            .load()
-            .get(&local_index)
+        let dir = self.sessions_by_local_index.load_dir();
+        let bucket = dir.load_bucket(local_index);
+        bucket
+            .get(local_index)
             .is_some_and(|s| s.peer_pubkey == *pubkey)
     }
 
@@ -1881,9 +1861,10 @@ impl WgEngine {
     /// a different peer in the demux table so `sync_peers` can fail closed
     /// before mutating `WgEngine`.
     pub(crate) fn has_foreign_local_index(&self, pubkey: &[u8; 32], local_index: u32) -> bool {
-        self.sessions_by_local_index
-            .load()
-            .get(&local_index)
+        let dir = self.sessions_by_local_index.load_dir();
+        let bucket = dir.load_bucket(local_index);
+        bucket
+            .get(local_index)
             .is_some_and(|s| s.peer_pubkey != *pubkey)
     }
 
@@ -1956,9 +1937,8 @@ impl WgEngine {
         if role == super::session::SessionRole::Responder {
             if let Some(peer) = self.peer_arc(pubkey) {
                 if let Some(dropped_previous) = peer.promote_next(&session) {
-                    self.update_sessions_locked(|by_index| {
-                        by_index.remove(&dropped_previous.local_index);
-                    });
+                    self.sessions_by_local_index
+                        .remove_locked(dropped_previous.local_index);
                 }
             }
         }
@@ -1986,9 +1966,8 @@ impl WgEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(dropped_previous) = peer.promote_next(session) {
-            self.update_sessions_locked(|by_index| {
-                by_index.remove(&dropped_previous.local_index);
-            });
+            self.sessions_by_local_index
+                .remove_locked(dropped_previous.local_index);
         }
     }
 
@@ -2228,20 +2207,21 @@ impl WgEngine {
         }
     }
 
-    /// #19529 / #19592: lock-free check whether `receiver_index` names a live
-    /// (non-expired) session on this engine.
+    /// #19529 / #19592 / #19783: lock-free check whether `receiver_index` names
+    /// a live (non-expired) session on this engine.
     #[inline]
     pub(crate) fn has_live_session(&self, receiver_index: u32) -> bool {
         let now_ns = self.now_ns();
-        self.sessions_by_local_index
-            .load()
-            .get(&receiver_index)
+        let dir = self.sessions_by_local_index.load_dir();
+        let bucket = dir.load_bucket(receiver_index);
+        bucket
+            .get(receiver_index)
             .is_some_and(|session| !session.expired_at(now_ns))
     }
 
-    /// Hot-path decap (#19592: zero `RwLock` acquisitions, zero per-packet
-    /// `Arc` refcount bounces, zero pre-AEAD `Mutex` acquisitions, and single
-    /// post-AEAD replay lock over the 131,008-counter window).
+    /// Hot-path decap (#19592 / #19783: zero `RwLock` acquisitions, zero
+    /// per-packet `Arc` refcount bounces, zero pre-AEAD `Mutex` acquisitions,
+    /// and single post-AEAD replay lock over the 131,008-counter window).
     ///
     /// Defers `now_ns()` until after session demux + `ShortRecord` check and
     /// defers `table.load()` until post-AEAD (matching `try_decap_in_place`) so
@@ -2258,9 +2238,10 @@ impl WgEngine {
                 .counters
                 .count_decap_err(DecapError::CounterRejectAfterMessages));
         }
-        let sessions = self.sessions_by_local_index.load();
-        let session = sessions
-            .get(&hdr.receiver_index)
+        let dir = self.sessions_by_local_index.load_dir();
+        let bucket = dir.load_bucket(hdr.receiver_index);
+        let session = bucket
+            .get(hdr.receiver_index)
             .ok_or_else(|| self.counters.count_decap_err(DecapError::UnknownSession))?;
         if hdr.ciphertext.len() < POLY1305_TAG_LEN {
             return Err(self.counters.count_decap_err(DecapError::ShortRecord));
@@ -2287,8 +2268,9 @@ impl WgEngine {
         self.finish_decap_post_aead(session, &table, now_ns, hdr.counter, &mut out[..n])
     }
 
-    /// #19592: batched hot-path decap over a worker RX burst. Loads the
-    /// lock-free demux table, peer table, and clock ONCE for the entire burst.
+    /// #19592 / #19783: batched hot-path decap over a worker RX burst. Loads
+    /// the lock-free demux directory, peer table, and clock ONCE for the
+    /// entire burst.
     #[allow(dead_code)] // #19592: shared batched RX fast-path hook for worker bursts & Tailscale (#19578)
     pub(crate) fn try_decap_batch_into(
         &self,
@@ -2300,7 +2282,7 @@ impl WgEngine {
         if count == 0 {
             return 0;
         }
-        let sessions = self.sessions_by_local_index.load();
+        let sessions = self.sessions_by_local_index.load_dir();
         let table = self.table.load();
         let now_ns = self.now_ns();
         for i in 0..count {
@@ -2309,9 +2291,9 @@ impl WgEngine {
         count
     }
 
-    /// #19592: zero-copy in-place decap for host/zero-TUN AF_XDP fast paths
-    /// and Tailscale (#19578). On `Ok(outcome)`, the authenticated unpadded
-    /// inner IP packet lives at
+    /// #19592 / #19783: zero-copy in-place decap for host/zero-TUN AF_XDP fast
+    /// paths and Tailscale (#19578). On `Ok(outcome)`, the authenticated
+    /// unpadded inner IP packet lives at
     /// `wg_record[WG_DATA_HEADER_LEN..WG_DATA_HEADER_LEN + outcome.len]`.
     /// On any post-AEAD error, the payload slice is zeroized before returning.
     #[allow(dead_code)] // #19592: shared zero-copy decap hook for zero-TUN host path & Tailscale (#19578)
@@ -2329,9 +2311,10 @@ impl WgEngine {
                 .counters
                 .count_decap_err(DecapError::CounterRejectAfterMessages));
         }
-        let sessions = self.sessions_by_local_index.load();
-        let session = sessions
-            .get(&receiver_index)
+        let dir = self.sessions_by_local_index.load_dir();
+        let bucket = dir.load_bucket(receiver_index);
+        let session = bucket
+            .get(receiver_index)
             .ok_or_else(|| self.counters.count_decap_err(DecapError::UnknownSession))?;
         if ciphertext_len < POLY1305_TAG_LEN {
             return Err(self.counters.count_decap_err(DecapError::ShortRecord));
@@ -2359,7 +2342,7 @@ impl WgEngine {
     #[inline]
     fn decap_with_snapshots(
         &self,
-        sessions: &FxHashMap<u32, Arc<WgSession>>,
+        sessions: &DemuxDirectory,
         table: &PeerTable,
         now_ns: u64,
         wg_record: &[u8],
@@ -2372,8 +2355,9 @@ impl WgEngine {
                 .counters
                 .count_decap_err(DecapError::CounterRejectAfterMessages));
         }
-        let session = sessions
-            .get(&hdr.receiver_index)
+        let bucket = sessions.load_bucket(hdr.receiver_index);
+        let session = bucket
+            .get(hdr.receiver_index)
             .ok_or_else(|| self.counters.count_decap_err(DecapError::UnknownSession))?;
         if hdr.ciphertext.len() < POLY1305_TAG_LEN {
             return Err(self.counters.count_decap_err(DecapError::ShortRecord));

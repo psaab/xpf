@@ -87,6 +87,9 @@ pub(crate) mod cookie;
 // #19592: hardware-accelerated SIMD ChaCha20-Poly1305 transport & Noise cipher
 // resolver backed by ring::aead::LessSafeKey (BoringSSL AVX2/NEON asm).
 pub(crate) mod crypto;
+// #19783: lock-free dynamically sharded receiver-index demux table (O(1)
+// amortized installs/evictions, zero Mutex/RwLock/Arc refcount bounces on RX).
+pub(crate) mod demux;
 pub(crate) mod dscp;
 pub(crate) mod endpoint_resolver;
 pub(crate) mod engine;
@@ -121,14 +124,14 @@ pub(crate) mod tai64n;
 pub(crate) mod timers;
 
 #[cfg(test)]
-#[path = "tests.rs"]
-pub(crate) mod tests;
-#[cfg(test)]
 #[path = "decap_tests.rs"]
 mod decap_tests;
 #[cfg(test)]
 #[path = "roam_snapshot_tests.rs"]
 mod roam_snapshot_tests;
+#[cfg(test)]
+#[path = "tests.rs"]
+pub(crate) mod tests;
 
 // #6422: lock poison-recovery regressions. A sibling of `tests` (not a
 // child of any one production file) because the sites it pins are spread
@@ -139,8 +142,8 @@ mod roam_snapshot_tests;
 mod poison_tests;
 
 pub(crate) use engine::{
-    DecapError, EncapError, EncapOutcome, InitiationAction,
-    PeerTable, WgEngine, WgEngineConfig, WgPeerConfig,
+    DecapError, EncapError, EncapOutcome, InitiationAction, PeerTable, WgEngine, WgEngineConfig,
+    WgPeerConfig,
 };
 pub(crate) use scratch::WgWorkerScratch;
 
@@ -376,7 +379,11 @@ pub(crate) const fn pad_to_16(n: usize) -> usize {
 #[inline]
 pub(crate) const fn padded_len_capped(len: usize, mtu: usize) -> usize {
     let padded = pad_to_16(len);
-    if padded > mtu && len <= mtu { mtu } else { padded }
+    if padded > mtu && len <= mtu {
+        mtu
+    } else {
+        padded
+    }
 }
 
 /// Total per-packet WG overhead for IPv4 outer:

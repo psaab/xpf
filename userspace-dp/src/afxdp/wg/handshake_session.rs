@@ -136,7 +136,10 @@ pub(in crate::afxdp::wg) struct PendingHandshake {
     peer_pubkey: [u8; WG_KEY_LEN],
     /// Our locally-chosen index (the reservation key). The peer echoes
     /// it as the `receiver_index` of the message it sends back.
-    #[expect(dead_code, reason = "reservation key duplicated as the pending map key (#17212)")]
+    #[expect(
+        dead_code,
+        reason = "reservation key duplicated as the pending map key (#17212)"
+    )]
     local_index: u32,
     /// Initiator or responder — determines the session-confirmation gate
     /// (see `WgSession`). The peer's index is NOT stored here: both
@@ -208,9 +211,12 @@ impl WgEngine {
         if self.peer_arc(&peer_pubkey).is_none() {
             return Err(HandshakeError::UnknownPeer);
         }
-        let by_index = self.sessions_by_local_index.load();
+        let by_index = self.sessions_by_local_index.load_dir();
         let mut pending = self.pending.write().unwrap_or_else(|e| e.into_inner());
-        let mut by_peer = self.pending_by_peer.write().unwrap_or_else(|e| e.into_inner());
+        let mut by_peer = self
+            .pending_by_peer
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
 
         // Abort any prior PENDING (not-yet-completed) handshake for this
         // peer (DoS bound: at most one pending reservation per peer). The
@@ -240,7 +246,7 @@ impl WgEngine {
         let mut found = false;
         for _ in 0..8 {
             let cand = rand_u32_nonzero();
-            if !by_index.contains_key(&cand) && !pending.contains_key(&cand) {
+            if !by_index.contains_key(cand) && !pending.contains_key(&cand) {
                 local_index = cand;
                 found = true;
                 break;
@@ -300,7 +306,10 @@ impl WgEngine {
         let _guard = lock_recover(&self.reconcile_lock);
         let mut pending = self.pending.write().unwrap_or_else(|e| e.into_inner());
         if let Some(ph) = pending.remove(&local_index) {
-            let mut by_peer = self.pending_by_peer.write().unwrap_or_else(|e| e.into_inner());
+            let mut by_peer = self
+                .pending_by_peer
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             // Only clear the peer→index map if it still points at us.
             if by_peer.get(&ph.peer_pubkey) == Some(&local_index) {
                 by_peer.remove(&ph.peer_pubkey);
@@ -344,8 +353,7 @@ impl WgEngine {
         // stashed (as `Some`) after we write msg1 (which mutates it) so it
         // can resume in `consume_response`; the peer's index is learned from
         // msg2 at that point.
-        let local_index =
-            self.reserve_pending(*peer_pubkey, None, SessionRole::Initiator)?;
+        let local_index = self.reserve_pending(*peer_pubkey, None, SessionRole::Initiator)?;
 
         // Build the snow msg1 body with the TAI64N as the Noise payload.
         let tai64n = self.tai64n_clock.now();
@@ -576,7 +584,10 @@ impl WgEngine {
     fn clear_reservation_locked(&self, local_index: u32, peer_pubkey: &[u8; WG_KEY_LEN]) {
         let mut pending = self.pending.write().unwrap_or_else(|e| e.into_inner());
         pending.remove(&local_index);
-        let mut by_peer = self.pending_by_peer.write().unwrap_or_else(|e| e.into_inner());
+        let mut by_peer = self
+            .pending_by_peer
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         if by_peer.get(peer_pubkey) == Some(&local_index) {
             by_peer.remove(peer_pubkey);
         }
@@ -665,8 +676,7 @@ impl WgEngine {
         // synchronously in this single call, so the pending entry is a bare
         // reservation marker (state = None).
         let _guard = lock_recover(&self.reconcile_lock);
-        let local_index =
-            self.reserve_pending_locked(peer_pubkey, None, SessionRole::Responder)?;
+        let local_index = self.reserve_pending_locked(peer_pubkey, None, SessionRole::Responder)?;
 
         // Build the snow msg2 body (empty Noise payload).
         let mut noise_body = [0u8; MSG_RESPONSE_NOISE_LEN];
@@ -729,7 +739,6 @@ impl WgEngine {
         install?;
         Ok((peer_pubkey, local_index))
     }
-
 }
 
 // ===================================================================
@@ -756,9 +765,9 @@ impl WgEngine {
         let res = self.create_initiation_inner(peer_pubkey, out);
         match &res {
             Ok(_) => super::counters::WgCounters::bump(&self.counters.hs_initiations_created),
-            Err(_) => super::counters::WgCounters::bump(
-                &self.counters.hs_initiation_build_failures,
-            ),
+            Err(_) => {
+                super::counters::WgCounters::bump(&self.counters.hs_initiation_build_failures)
+            }
         }
         res
     }

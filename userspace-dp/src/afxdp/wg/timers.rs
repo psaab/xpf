@@ -168,7 +168,8 @@ impl WgEngine {
     /// loop cannot spin on a past-due timer (AGY r3 G1).
     pub(crate) fn pace_passive_keepalive_skip(&self, pubkey: &[u8; 32], now_ns: u64) {
         if let Some(peer) = self.peer_arc(pubkey) {
-            peer.t6_armed_recv_ns.store(now_ns.max(1), Ordering::Relaxed);
+            peer.t6_armed_recv_ns
+                .store(now_ns.max(1), Ordering::Relaxed);
         }
     }
 
@@ -182,7 +183,8 @@ impl WgEngine {
     /// window every tick.
     pub(crate) fn note_t8_attempt(&self, pubkey: &[u8; 32], now_ns: u64) {
         if let Some(peer) = self.peer_arc(pubkey) {
-            peer.t8_last_attempt_ns.store(now_ns.max(1), Ordering::Relaxed);
+            peer.t8_last_attempt_ns
+                .store(now_ns.max(1), Ordering::Relaxed);
         }
     }
 
@@ -206,7 +208,10 @@ impl WgEngine {
     /// pinning a demux entry (#3882). Returns the number of sessions
     /// dropped; each bumps `sessions_expired`.
     pub(crate) fn expire_sessions(&self, now_ns: u64) -> usize {
-        let _guard = self.reconcile_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self
+            .reconcile_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let table = self.load_table();
         let mut dropped_indices: Vec<u32> = Vec::new();
         for entry in table.peers.iter() {
@@ -226,11 +231,8 @@ impl WgEngine {
         if dropped_indices.is_empty() {
             return 0;
         }
-        self.update_sessions_locked(|by_index| {
-            for li in &dropped_indices {
-                by_index.remove(li);
-            }
-        });
+        self.sessions_by_local_index
+            .remove_batch_locked(dropped_indices.iter().copied());
         for _ in &dropped_indices {
             WgCounters::bump(&self.counters().sessions_expired);
         }
@@ -243,10 +245,19 @@ impl WgEngine {
     /// Under `reconcile_lock`, consistent with reserve/release. Bumps
     /// `pending_aborted_attempt_window` when a reservation existed.
     pub(crate) fn abort_pending_for_peer(&self, pubkey: &[u8; 32]) {
-        let _guard = self.reconcile_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut by_peer = self.pending_by_peer.write().unwrap_or_else(|e| e.into_inner());
+        let _guard = self
+            .reconcile_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut by_peer = self
+            .pending_by_peer
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(reserved_idx) = by_peer.remove(pubkey) {
-            self.pending.write().unwrap_or_else(|e| e.into_inner()).remove(&reserved_idx);
+            self.pending
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&reserved_idx);
             WgCounters::bump(&self.counters().pending_aborted_attempt_window);
         }
     }
