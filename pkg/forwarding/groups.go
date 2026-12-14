@@ -571,6 +571,7 @@ type Manager struct {
 	cfg          ProgramConfig
 	nextMemberID uint16
 	memberIDs    map[string]uint16
+	tableIDs     map[string]uint8
 
 	adminOverrides map[MemberRef]adminOverride
 	linkHealth     map[string]bool
@@ -597,6 +598,7 @@ func NewManager() *Manager {
 	m := &Manager{
 		nextMemberID:   MemberBaseID,
 		memberIDs:      make(map[string]uint16),
+		tableIDs:       make(map[string]uint8),
 		adminOverrides: make(map[MemberRef]adminOverride),
 		linkHealth:     make(map[string]bool),
 		eligViews:      make(map[string]*EligView),
@@ -636,26 +638,109 @@ func (m *Manager) SetDataplaneHooks(
 	m.mu.Unlock()
 }
 
+type eligSyncItem struct {
+	tabIdx  uint8
+	table   string
+	entries []EligPrefixEntry
+	state   EligState
+}
+
+// allocTableIDLocked returns a stable uint8 slot for table within nextTableIDs,
+// never shifting an existing table's slot when lexically earlier tables are
+// added or removed (#19651). If all 256 slots were historically allocated, a
+// slot no longer present in activeTables is recycled and reported via recycled.
+func allocTableIDLocked(table string, nextTableIDs map[string]uint8, activeTables map[string]struct{}) (uint8, bool, error) {
+	if id, ok := nextTableIDs[table]; ok {
+		return id, false, nil
+	}
+	var used [256]bool
+	for _, id := range nextTableIDs {
+		used[id] = true
+	}
+	for i := 0; i < 256; i++ {
+		if !used[i] {
+			nextTableIDs[table] = uint8(i)
+			return uint8(i), false, nil
+		}
+	}
+	// Recycle the lowest slot owned by a table not in the new active set.
+	var evictName string
+	var evictSlot uint8
+	found := false
+	for name, id := range nextTableIDs {
+		if _, active := activeTables[name]; active {
+			continue
+		}
+		if !found || id < evictSlot {
+			found = true
+			evictName = name
+			evictSlot = id
+		}
+	}
+	if !found {
+		return 0, false, fmt.Errorf("forwarding groups reference more than 256 routing tables")
+	}
+	delete(nextTableIDs, evictName)
+	nextTableIDs[table] = evictSlot
+	return evictSlot, true, nil
+}
+
 // ApplyConfig validates and compiles cfg atomically; on error the existing
 // committed configuration and compiled program remain completely untouched.
 func (m *Manager) ApplyConfig(cfg ProgramConfig) error {
 	m.mu.Lock()
-	prog, err := m.compileWithConfigLocked(cfg)
+	nextTableIDs := make(map[string]uint8, len(m.tableIDs)+4)
+	for k, v := range m.tableIDs {
+		nextTableIDs[k] = v
+	}
+	prog, recycledSlots, err := m.compileWithConfigLocked(cfg, nextTableIDs)
 	if err != nil {
 		m.mu.Unlock()
 		return err
 	}
 	m.cfg = cfg
+	m.tableIDs = nextTableIDs
 	m.program.Store(prog)
 	cbTargets := m.onTargetsChanged
 	cbProg := m.onProgramChanged
+	cbElig := m.onEligChanged
 	targetsCopy := cloneAllTargets(prog.EligTargets)
 	dpSpec := buildProgramDataplaneSpec(prog)
+	var eligSync []eligSyncItem
+	if cbElig != nil {
+		tables := make([]string, 0, len(prog.TableIndex))
+		for tbl := range prog.TableIndex {
+			tables = append(tables, tbl)
+		}
+		sort.Strings(tables)
+		for _, tbl := range tables {
+			tabIdx := prog.TableIndex[tbl]
+			if v, ok := m.eligViews[tbl]; ok && v != nil {
+				eligSync = append(eligSync, eligSyncItem{
+					tabIdx:  tabIdx,
+					table:   tbl,
+					entries: v.Table.Entries(),
+					state:   v.State,
+				})
+			} else if recycledSlots[tabIdx] {
+				eligSync = append(eligSync, eligSyncItem{
+					tabIdx: tabIdx,
+					table:  tbl,
+					state:  EligOff,
+				})
+			}
+		}
+	}
 	m.mu.Unlock()
 
 	if cbTargets != nil {
 		for table, bits := range targetsCopy {
 			cbTargets(table, bits)
+		}
+	}
+	if cbElig != nil {
+		for _, es := range eligSync {
+			cbElig(es.tabIdx, es.table, es.entries, es.state)
 		}
 	}
 	if cbProg != nil {
@@ -673,7 +758,7 @@ func (m *Manager) SetLinkHealth(iface string, up bool) {
 		return
 	}
 	m.linkHealth[iface] = up
-	prog, err := m.compileWithConfigLocked(m.cfg)
+	prog, _, err := m.compileWithConfigLocked(m.cfg, m.tableIDs)
 	var cbProg func(ProgramDataplaneSpec)
 	var dpSpec ProgramDataplaneSpec
 	if err == nil {
@@ -701,14 +786,16 @@ func (m *Manager) SetEligibility(table string, tab *EligTable, state EligState) 
 	m.mu.Lock()
 	m.eligViews[table] = v
 	cbElig := m.onEligChanged
-	prog := m.program.Load()
-	tabIdx := uint8(0)
-	if prog != nil {
-		tabIdx = prog.TableIndex[table]
+	tabIdx, ok := m.tableIDs[table]
+	if !ok {
+		if id, _, err := allocTableIDLocked(table, m.tableIDs, nil); err == nil {
+			tabIdx = id
+			ok = true
+		}
 	}
 	m.mu.Unlock()
 
-	if cbElig != nil {
+	if cbElig != nil && ok {
 		cbElig(tabIdx, table, tab.Entries(), state)
 	}
 }
@@ -735,14 +822,16 @@ func (m *Manager) SetEligibilityState(table string, state EligState) {
 		m.eligViews[table] = &cp
 	}
 	cbElig := m.onEligChanged
-	prog := m.program.Load()
-	tabIdx := uint8(0)
-	if prog != nil {
-		tabIdx = prog.TableIndex[table]
+	tabIdx, ok := m.tableIDs[table]
+	if !ok {
+		if id, _, err := allocTableIDLocked(table, m.tableIDs, nil); err == nil {
+			tabIdx = id
+			ok = true
+		}
 	}
 	m.mu.Unlock()
 
-	if cbElig != nil {
+	if cbElig != nil && ok {
 		cbElig(tabIdx, table, tab.Entries(), state)
 	}
 }
@@ -826,7 +915,7 @@ func (m *Manager) UpdateMemberRuntime(
 
 	var cbProg func(ProgramDataplaneSpec)
 	var dpSpec ProgramDataplaneSpec
-	if prog, err := m.compileWithConfigLocked(m.cfg); err == nil {
+	if prog, _, err := m.compileWithConfigLocked(m.cfg, m.tableIDs); err == nil {
 		m.program.Store(prog)
 		cbProg = m.onProgramChanged
 		dpSpec = buildProgramDataplaneSpec(prog)
@@ -874,7 +963,7 @@ func (m *Manager) allocMemberIDLocked(group string, ms MemberSpec) (uint16, erro
 	return id, nil
 }
 
-func (m *Manager) compileWithConfigLocked(cfg ProgramConfig) (*compiledProgram, error) {
+func (m *Manager) compileWithConfigLocked(cfg ProgramConfig, nextTableIDs map[string]uint8) (*compiledProgram, map[uint8]bool, error) {
 	prog := &compiledProgram{
 		GroupByName: make(map[string]int, len(cfg.Groups)),
 		MemberByID:  make(map[uint16]*compiledMember),
@@ -883,7 +972,8 @@ func (m *Manager) compileWithConfigLocked(cfg ProgramConfig) (*compiledProgram, 
 		TableIndex:  make(map[string]uint8),
 	}
 
-	// Deterministic table -> index mapping (0..255).
+	// Stable table -> index mapping (0..255) that never renumbers an existing
+	// table when unrelated lexically earlier tables are added or removed (#19651).
 	tableNamesSet := make(map[string]struct{})
 	tableTargets := make(map[string]map[netip.Addr]struct{})
 	for _, g := range cfg.Groups {
@@ -914,15 +1004,23 @@ func (m *Manager) compileWithConfigLocked(cfg ProgramConfig) (*compiledProgram, 
 	}
 	sort.Strings(tableNames)
 	if len(tableNames) > 256 {
-		return nil, fmt.Errorf("forwarding groups reference more than 256 routing tables")
+		return nil, nil, fmt.Errorf("forwarding groups reference more than 256 routing tables")
 	}
-	for i, tbl := range tableNames {
-		prog.TableIndex[tbl] = uint8(i)
+	recycledSlots := make(map[uint8]bool)
+	for _, tbl := range tableNames {
+		slot, recycled, err := allocTableIDLocked(tbl, nextTableIDs, tableNamesSet)
+		if err != nil {
+			return nil, nil, err
+		}
+		prog.TableIndex[tbl] = slot
+		if recycled {
+			recycledSlots[slot] = true
+		}
 	}
 
 	for tbl, addrs := range tableTargets {
 		if len(addrs) > EligMaxTargets {
-			return nil, fmt.Errorf("routing table %q exceeds maximum %d BGP eligibility targets (%d)",
+			return nil, nil, fmt.Errorf("routing table %q exceeds maximum %d BGP eligibility targets (%d)",
 				tbl, EligMaxTargets, len(addrs))
 		}
 		sorted := make([]netip.Addr, 0, len(addrs))
@@ -963,7 +1061,7 @@ func (m *Manager) compileWithConfigLocked(cfg ProgramConfig) (*compiledProgram, 
 		for _, ms := range g.Members {
 			id, err := m.allocMemberIDLocked(g.Name, ms)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if _, ok := m.memberCnt[id]; !ok {
 				m.memberCnt[id] = &memberCounters{}
@@ -1112,7 +1210,7 @@ func (m *Manager) compileWithConfigLocked(cfg ProgramConfig) (*compiledProgram, 
 	for _, p := range cfg.Policies {
 		for _, iface := range p.Interfaces {
 			if prev, dup := seenAttach[iface]; dup {
-				return nil, fmt.Errorf("interface %q is attached to multiple forwarding policies (%q and %q)",
+				return nil, nil, fmt.Errorf("interface %q is attached to multiple forwarding policies (%q and %q)",
 					iface, prev, p.Name)
 			}
 			seenAttach[iface] = p.Name
@@ -1126,7 +1224,7 @@ func (m *Manager) compileWithConfigLocked(cfg ProgramConfig) (*compiledProgram, 
 			if term.Group != "" {
 				idx, ok := prog.GroupByName[term.Group]
 				if !ok {
-					return nil, fmt.Errorf("forwarding policy %q term %q references unknown forwarding group %q",
+					return nil, nil, fmt.Errorf("forwarding policy %q term %q references unknown forwarding group %q",
 						p.Name, term.Name, term.Group)
 				}
 				gi = idx
@@ -1169,7 +1267,7 @@ func (m *Manager) compileWithConfigLocked(cfg ProgramConfig) (*compiledProgram, 
 		}
 	}
 
-	return prog, nil
+	return prog, recycledSlots, nil
 }
 
 // SelectMember evaluates the policy for a packet/flow, updates counters, and
