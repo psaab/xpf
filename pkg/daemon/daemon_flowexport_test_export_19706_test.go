@@ -16,6 +16,7 @@ import (
 //   - zero configured groups returns empty results (CLI/gRPC say "No flow export collectors configured")
 //   - cold all-failed constructor returns failed group result(s) with constructor error
 //   - mixed live + failed groups returns both the live test result and the unbuilt failure
+//
 // Verified across Daemon.TestFlowExport, REST, gRPC, and shared CLI formatter.
 func TestDaemonTestFlowExportDistinguishesUnconfiguredColdFailedAndMixed_19706(t *testing.T) {
 	d := newFlowTestDaemon()
@@ -52,8 +53,8 @@ func TestDaemonTestFlowExportDistinguishesUnconfiguredColdFailedAndMixed_19706(t
 						FamilyInet: &config.SamplingFamily{
 							FlowServers: []*config.FlowServer{
 								{
-									Address:         "127.0.0.1",
-									Port:            4739,
+									Address:              "127.0.0.1",
+									Port:                 4739,
 									Version:              config.FlowServerVersionIPFIX,
 									VersionIPFIXTemplate: "t-fail",
 									SourceAddress:        "203.0.113.250", // not local -> bind failure
@@ -126,8 +127,8 @@ func TestDaemonTestFlowExportDistinguishesUnconfiguredColdFailedAndMixed_19706(t
 						FamilyInet: &config.SamplingFamily{
 							FlowServers: []*config.FlowServer{
 								{
-									Address:      "127.0.0.1",
-									Port:         port,
+									Address:              "127.0.0.1",
+									Port:                 port,
 									Version:              config.FlowServerVersionIPFIX,
 									VersionIPFIXTemplate: "t-ok",
 								},

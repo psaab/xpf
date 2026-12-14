@@ -25,13 +25,13 @@ func (c *scriptedWriteConn) Write(b []byte) (int, error) {
 	}
 	return len(b), nil
 }
-func (c *scriptedWriteConn) Read([]byte) (int, error)          { return 0, nil }
-func (c *scriptedWriteConn) Close() error                      { return nil }
-func (c *scriptedWriteConn) LocalAddr() net.Addr               { return nil }
-func (c *scriptedWriteConn) RemoteAddr() net.Addr              { return nil }
-func (c *scriptedWriteConn) SetDeadline(time.Time) error       { return nil }
-func (c *scriptedWriteConn) SetReadDeadline(time.Time) error   { return nil }
-func (c *scriptedWriteConn) SetWriteDeadline(time.Time) error  { return nil }
+func (c *scriptedWriteConn) Read([]byte) (int, error)         { return 0, nil }
+func (c *scriptedWriteConn) Close() error                     { return nil }
+func (c *scriptedWriteConn) LocalAddr() net.Addr              { return nil }
+func (c *scriptedWriteConn) RemoteAddr() net.Addr             { return nil }
+func (c *scriptedWriteConn) SetDeadline(time.Time) error      { return nil }
+func (c *scriptedWriteConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *scriptedWriteConn) SetWriteDeadline(time.Time) error { return nil }
 
 func newScriptedCollectorConns(entries []struct {
 	addr    string
@@ -54,11 +54,12 @@ func newScriptedCollectorConns(entries []struct {
 }
 
 // TestTestExportPartialBackoffAndTemplateFailure_19702 pins #19702:
-// 1) A two-collector group with one healthy target and one target in unhealthy
-//    write backoff must report Sent=false, Partial=true, Status="partial" with
-//    per-target skipped/sent details (never full Sent=true / status=sent).
-// 2) A template-only write failure followed by a data write success must never
-//    report full Sent=true.
+//  1. A two-collector group with one healthy target and one target in unhealthy
+//     write backoff must report Sent=false, Partial=true, Status="partial" with
+//     per-target skipped/sent details (never full Sent=true / status=sent).
+//  2. A template-only write failure followed by a data write success must never
+//     report full Sent=true.
+//
 // Applies symmetrically to both IPFIXExporter and NetFlow v9 Exporter.
 func TestTestExportPartialBackoffAndTemplateFailure_19702(t *testing.T) {
 	t.Run("ipfix_one_healthy_one_backed_off", func(t *testing.T) {

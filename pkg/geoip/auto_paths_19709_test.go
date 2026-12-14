@@ -13,13 +13,13 @@ import (
 // TestAutoUpdateRetainsAndLoadsDefaultStateDirAcrossReapplyRestartAnd304_19709
 // pins #19709: an auto-update-only deployment (empty CountryDBPath/ASNDBPath,
 // non-empty StateDir) must:
-//   1. Survive unrelated ApplyConfig reapplies without wiping m.country/m.asn
-//      or pushing an empty TableSnapshot to the dataplane.
-//   2. Load retained default files from StateDir immediately on cold restart
-//      without waiting for provider bytes to change.
-//   3. Reload on-disk data even when RefreshNow receives HTTP 304 or HTTP 200
-//      with identical bytes (NotModified=true) while in-memory state was empty.
-//   4. Still clear tables and push an empty snapshot when GeoIP is removed.
+//  1. Survive unrelated ApplyConfig reapplies without wiping m.country/m.asn
+//     or pushing an empty TableSnapshot to the dataplane.
+//  2. Load retained default files from StateDir immediately on cold restart
+//     without waiting for provider bytes to change.
+//  3. Reload on-disk data even when RefreshNow receives HTTP 304 or HTTP 200
+//     with identical bytes (NotModified=true) while in-memory state was empty.
+//  4. Still clear tables and push an empty snapshot when GeoIP is removed.
 func TestAutoUpdateRetainsAndLoadsDefaultStateDirAcrossReapplyRestartAnd304_19709(t *testing.T) {
 	fixtures := handBuiltFixtures()
 	countryBytes := fixtures["country4_24"]

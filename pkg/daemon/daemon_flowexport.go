@@ -309,7 +309,7 @@ func (w v9Exporter) AbsorbSampledInto(dst flowExporter) {
 		w.e.AbsorbSampledInto(d.e)
 	}
 }
-func (w v9Exporter) SetSamplingRate(int)                      {}
+func (w v9Exporter) SetSamplingRate(int)                     {}
 func (w v9Exporter) TestExport() flowexport.TestExportResult { return w.e.TestExport() }
 
 type ipfixExporter struct{ e *flowexport.IPFIXExporter }

@@ -11,14 +11,14 @@ import (
 )
 
 // TestGeoIPUpdateRetryBackoffAndAckConvergence_19715 pins #19715:
-//   1. A failed update_geoip RPC leaves geoIPSyncPending=true and does NOT
-//      advance geoIPAckedGen.
-//   2. Steady-state syncSnapshotLocked replays m.lastGeoIP with bounded
-//      exponential backoff (2s -> 4s -> ... -> 30s cap), preventing a #3970
-//      control-socket storm on rapid status ticks.
-//   3. A subsequent successful retry advances geoIPAckedGen and clears pending.
-//   4. Full-snapshot replay ack and helper-restart reset keep acked generation
-//      accurate across compiles and restarts.
+//  1. A failed update_geoip RPC leaves geoIPSyncPending=true and does NOT
+//     advance geoIPAckedGen.
+//  2. Steady-state syncSnapshotLocked replays m.lastGeoIP with bounded
+//     exponential backoff (2s -> 4s -> ... -> 30s cap), preventing a #3970
+//     control-socket storm on rapid status ticks.
+//  3. A subsequent successful retry advances geoIPAckedGen and clears pending.
+//  4. Full-snapshot replay ack and helper-restart reset keep acked generation
+//     accurate across compiles and restarts.
 func TestGeoIPUpdateRetryBackoffAndAckConvergence_19715(t *testing.T) {
 	now := time.Unix(1_730_000_000, 0)
 	var failCalls int
