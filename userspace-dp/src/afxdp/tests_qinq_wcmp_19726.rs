@@ -866,6 +866,188 @@ fn gre_fragment_reassembly_isolates_qinq_inner_vlans_19727() {
 }
 
 #[test]
+fn gre_decap_over_qinq_underlay_clears_outer_logical_override_for_inner_policy_19727() {
+    // Outer GRE arrives on stacked QinQ underlay unit ge-0/0/0.100 (zone "wan-blue",
+    // vrf-blue) and decapsulates onto gr-0/0/0.0 (zone "trust"). Default policy is
+    // DENY and ONLY trust -> egress is permitted (wan-blue -> egress is denied).
+    // After Stage 6 decap rebinds `owned_packet_frame`, `qinq_logical_override` MUST
+    // be cleared so inner prerouting scope and zone-pair policy attribute to
+    // gr-0/0/0.0 ("trust") rather than the stale outer QinQ unit ("wan-blue").
+    let mut snapshot = build_vrf_gre_over_qinq_snapshot_19727();
+    snapshot.default_policy = "deny".to_string();
+    snapshot.zones.push(ZoneSnapshot {
+        name: "egress".to_string(),
+        id: 4,
+        ..Default::default()
+    });
+    snapshot.interfaces[1].egress_zone = "wan-blue".to_string();
+    snapshot.interfaces[2].egress_zone = "wan-red".to_string();
+    snapshot.interfaces[3].egress_zone = "trust".to_string();
+    snapshot.interfaces.push(InterfaceSnapshot {
+        name: "ge-0/0/1.0".to_string(),
+        is_unit: Some(true),
+        zone: "egress".to_string(),
+        egress_zone: "egress".to_string(),
+        linux_name: "ge-0-0-1".to_string(),
+        ifindex: 20,
+        mtu: 1500,
+        hardware_addr: "02:00:00:00:00:20".to_string(),
+        addresses: vec![InterfaceAddressSnapshot {
+            family: "inet".to_string(),
+            address: "10.1.1.254/24".to_string(),
+            scope: 0,
+            primary: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    snapshot.neighbors.push(NeighborSnapshot {
+        interface: "ge-0-0-1".to_string(),
+        ifindex: 20,
+        family: "inet".to_string(),
+        ip: "10.1.1.1".to_string(),
+        mac: "00:55:66:77:88:99".to_string(),
+        state: "permanent".to_string(),
+        ..Default::default()
+    });
+    snapshot.policies.push(crate::PolicyRuleSnapshot {
+        name: "allow-gre-trust-to-egress".to_string(),
+        from_zone: "trust".to_string(),
+        to_zone: "egress".to_string(),
+        source_addresses: vec!["any".to_string()],
+        destination_addresses: vec!["any".to_string()],
+        applications: vec!["any".to_string()],
+        action: "permit".to_string(),
+        ..Default::default()
+    });
+
+    let mut state = build_forwarding_state(&snapshot);
+    state.publish_epoch = 1;
+
+    let (rx_blue, mut meta_blue) = build_qinq_gre_rx_frame_19727(
+        100,
+        200,
+        Ipv4Addr::new(192, 0, 2, 2),
+        Ipv4Addr::new(192, 0, 2, 1),
+        0x1234,
+    );
+    meta_blue.magic = USERSPACE_META_MAGIC;
+    meta_blue.version = USERSPACE_META_VERSION;
+    meta_blue.length = std::mem::size_of::<UserspaceDpMeta>() as u16;
+    meta_blue.ingress_vlan_present = 1;
+    meta_blue.config_generation = 7;
+    meta_blue.fib_generation = 9;
+
+    let mut bindings = vec![
+        BindingWorker::new_for_mirror_test(0, 0, 10, 0),
+        BindingWorker::new_for_mirror_test(1, 0, 20, 0),
+    ];
+    bindings[0].interface = std::sync::Arc::<str>::from("ge-0/0/0");
+    bindings[1].interface = std::sync::Arc::<str>::from("ge-0/0/1");
+    let binding_lookup = WorkerBindingLookup::from_bindings(&bindings);
+    let mirror_targets = MirrorTargetMap::default();
+    let dynamic_neighbors = std::sync::Arc::new(ShardedNeighborMap::new());
+    let shared_sessions = std::sync::Arc::new(crate::afxdp::ShardedSharedSessions::new());
+    let shared_nat_sessions = std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+    let shared_forward_wire_sessions =
+        std::sync::Arc::new(std::sync::Mutex::new(FastMap::default()));
+    let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
+    let ike_exchanges = std::sync::Arc::new(crate::afxdp::forwarding::IkeExchangeTable::new());
+    let local_tunnel_deliveries = std::sync::Arc::new(arc_swap::ArcSwap::from_pointee(
+        std::collections::BTreeMap::new(),
+    ));
+    let recent_exceptions = std::sync::Arc::new(std::sync::Mutex::new(ExceptionEventRing::new()));
+    let last_resolution = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let pptp_control =
+        std::sync::Arc::new(crate::session::pptp_control::PptpControlInbox::default());
+    let peer_worker_commands = Vec::new();
+    let rg_epochs = std::array::from_fn(|_| std::sync::atomic::AtomicU32::new(0));
+    let ha_state = std::collections::BTreeMap::new();
+    let mut sessions = SessionTable::new();
+    let mut screen = ScreenState::new();
+
+    crate::afxdp::tests_support::LiveTunnelAllocHarness::stage(
+        &mut bindings,
+        0,
+        &rx_blue,
+        meta_blue,
+    );
+    let (left, rest) = bindings.split_at_mut(0);
+    let (binding, right) = rest.split_first_mut().unwrap();
+    let ident = binding.identity();
+    let area_handle = UmemAreaHandle::from_umem(&binding.umem);
+    let ctx = WorkerContext {
+        ident: &ident,
+        forwarding: &state,
+        binding_lookup: &binding_lookup,
+        mirror_targets: &mirror_targets,
+        ha_state: &ha_state,
+        forwarding_active_rgs: &*crate::afxdp::EMPTY_FWD_ACTIVE_RGS_16217,
+        dynamic_neighbors: &dynamic_neighbors,
+        neighbor_resolver: None,
+        pptp_control: &pptp_control,
+        shared_sessions: &shared_sessions,
+        shared_nat_sessions: &shared_nat_sessions,
+        shared_forward_wire_sessions: &shared_forward_wire_sessions,
+        shared_owner_rg_indexes: &shared_owner_rg_indexes,
+        ike_exchanges: &ike_exchanges,
+        slow_path: None,
+        event_stream: None,
+        local_tunnel_deliveries: &local_tunnel_deliveries,
+        recent_exceptions: &recent_exceptions,
+        last_resolution: &last_resolution,
+        peer_worker_commands: &peer_worker_commands,
+        worker_commands_by_id: crate::afxdp::empty_worker_commands_by_id(),
+        rg_epochs: &rg_epochs,
+        cold_path_sample_mask: 0xff,
+    };
+    let mut batch = BatchCounters::default();
+    let mut dbg = DebugPollCounters::default();
+    let mut telemetry = TelemetryContext {
+        dbg: &mut dbg,
+        counters: &mut batch,
+    };
+    crate::afxdp::poll_descriptor::poll_binding_process_descriptor_with_injection(
+        binding,
+        0,
+        left,
+        right,
+        &area_handle,
+        1,
+        None,
+        &mut sessions,
+        &mut screen,
+        ValidationState {
+            snapshot_installed: true,
+            config_generation: 7,
+            fib_generation: 9,
+            neighbor_generation: 0,
+        },
+        123_000_000_000,
+        123,
+        0,
+        0,
+        -1,
+        -1,
+        &ctx,
+        &mut telemetry,
+    );
+    assert_eq!(batch.validated_packets, 1, "outer GRE packet must validate");
+    assert_eq!(
+        dbg.policy_deny, 0,
+        "decapped inner packet must not be denied under stale outer QinQ zone wan-blue"
+    );
+    assert_eq!(
+        dbg.forward, 1,
+        "decapped inner packet must be permitted and forwarded under gr-0/0/0.0 (trust -> egress)"
+    );
+    assert!(
+        dbg.session_create >= 1,
+        "decapped inner flow must be admitted under gr-0/0/0.0 (trust -> egress)"
+    );
+}
+
+#[test]
 fn qinq_admitted_rx_learns_independent_synthetic_unit_neighbors_19728() {
     // Unnumbered physical trunk (ifindex 10) carrying two numbered stacked QinQ
     // units sharing outer VID 100:

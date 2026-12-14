@@ -680,8 +680,10 @@ use cookie_reply::{
 };
 use nat_exception::record_source_nat_failure;
 use prerouting_dnat::{PreroutingDnatVerdict, prerouting_dnat_verdict};
+#[cfg(test)]
+use prerouting_scope::prerouting_ingress_scope_ambiguous;
 use prerouting_scope::{
-    PreroutingIngressScope, prerouting_ingress_scope, prerouting_ingress_scope_ambiguous,
+    PreroutingIngressScope, prerouting_ingress_scope,
     prerouting_ingress_scope_ambiguous_with_logical, prerouting_ingress_scope_with_logical,
 };
 pub(in crate::afxdp) use prerouting_dnat::PreroutingDnatVerdict as PreroutingDnatVerdictForStage11;
@@ -1516,7 +1518,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     && (meta.meta_flags
                         & crate::afxdp::loopback_pair::LOOPBACK_REINJECT_INGRESS_FLAG)
                         == 0;
-                let (qinq_has_inner, qinq_logical_override) = if !is_injected
+                let (qinq_has_inner, mut qinq_logical_override) = if !is_injected
                     && bvi_ingress_ifindex.is_none()
                     && !worker_ctx.forwarding.parity.qinq_to_logical.is_empty()
                 {
@@ -1894,6 +1896,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     tunnel_outer_filter_accepted = false;
                     tunnel_outer_filter_charged = false;
                     tunnel_outer_pbr_route_override = None;
+                    qinq_logical_override = None;
                     logical_ingress_ifindex = resolve_ingress_logical_ifindex(
                         worker_ctx.forwarding,
                         meta.ingress_ifindex as i32,
