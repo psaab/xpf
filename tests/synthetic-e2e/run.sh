@@ -162,6 +162,54 @@ EOF
 		trap - EXIT
 		echo "PASS  runlab.sh enforces hard timeout and fails closed when timeout is missing"
 
+		# Verify make all fails closed when zero scenarios are discovered, while
+		# preserving all-skipped failure when scenarios exist and skip.
+		tmp_empty=$(mktemp -d)
+		trap 'rm -rf "$tmp_empty"' EXIT
+		cp "$HERE/Makefile" "$tmp_empty/Makefile"
+		set +e
+		empty_out=$(make -s -C "$tmp_empty" all 2>&1)
+		empty_rc=$?
+		set -e
+		if [ "$empty_rc" -eq 0 ]; then
+			echo "FAIL  make all succeeded with zero discovered scenarios" >&2
+			exit 1
+		fi
+		case "$empty_out" in
+			*"NO SCENARIOS FOUND"*) ;;
+			*)
+				echo "FAIL  unexpected output for zero-scenario make all: $empty_out" >&2
+				exit 1
+				;;
+		esac
+		mkdir -p "$tmp_empty/lib" "$tmp_empty/99-skip"
+		cp "$HERE/lib/runlab.sh" "$tmp_empty/lib/runlab.sh"
+		printf '#!/usr/bin/env bash\nexit 77\n' >"$tmp_empty/99-skip/run.sh"
+		chmod +x "$tmp_empty/99-skip/run.sh"
+		set +e
+		skip_out=$(make -s -C "$tmp_empty" all 2>&1)
+		skip_rc=$?
+		set -e
+		if [ "$skip_rc" -eq 0 ]; then
+			echo "FAIL  make all succeeded when every scenario skipped" >&2
+			exit 1
+		fi
+		case "$skip_out" in
+			*"NOTHING RAN"*) ;;
+			*)
+				echo "FAIL  unexpected output for all-skipped make all: $skip_out" >&2
+				exit 1
+				;;
+		esac
+		listed_count=$(make -s -C "$HERE" list | grep -c '^[[:space:]]*[0-9][0-9]-')
+		if [ "$listed_count" -lt 6 ]; then
+			echo "FAIL  expected at least 6 scenarios in checkout, found $listed_count" >&2
+			exit 1
+		fi
+		rm -rf "$tmp_empty"
+		trap - EXIT
+		echo "PASS  make all fails closed on zero selected or all-skipped scenarios"
+
 		echo "synthetic-e2e selftest: ALL CHECKS PASSED"
 		;;
 	all)

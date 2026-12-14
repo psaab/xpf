@@ -14,6 +14,10 @@ RUN := bash lib/runlab.sh $(TEST_TIMEOUT)
 .PHONY: all list selftest clean $(TESTS)
 
 all:
+	@if [ -z "$(strip $(TESTS))" ]; then \
+	  echo "  NO SCENARIOS FOUND: wildcard [0-9][0-9]-*/run.sh matched nothing." >&2; \
+	  exit 1; \
+	fi
 	@fail=0; npass=0; nskip=0; nfail=0; res=""; \
 	for t in $(TESTS); do \
 	  printf '\n########## %s ##########\n' "$$t"; \
