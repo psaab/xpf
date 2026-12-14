@@ -386,9 +386,119 @@ func policyMatchIsSuperset(a, b *config.Policy) bool {
 	if a.SchedulerName != "" {
 		return false
 	}
+	// #19640 (PM03): conservatively decline containment when either rule has
+	// unresolved lenient-path GeoIP/ASN tokens.
+	if len(a.Match.UnknownCountries) > 0 || len(a.Match.UnknownASNs) > 0 ||
+		len(b.Match.UnknownCountries) > 0 || len(b.Match.UnknownASNs) > 0 {
+		return false
+	}
 	return nameSetSuperset(a.Match.SourceAddresses, b.Match.SourceAddresses) &&
 		nameSetSuperset(a.Match.DestinationAddresses, b.Match.DestinationAddresses) &&
-		nameSetSuperset(a.Match.Applications, b.Match.Applications)
+		nameSetSuperset(a.Match.Applications, b.Match.Applications) &&
+		dynamicSelectorSuperset(a.Match.DynamicApplications, b.Match.DynamicApplications) &&
+		dynamicSelectorSuperset(a.Match.ApplicationCategories, b.Match.ApplicationCategories) &&
+		geoCountrySuperset(a.Match.SourceCountries, b.Match.SourceCountries, a.Match.SourceCountryExcluded, b.Match.SourceCountryExcluded) &&
+		geoCountrySuperset(a.Match.DestinationCountries, b.Match.DestinationCountries, a.Match.DestinationCountryExcluded, b.Match.DestinationCountryExcluded) &&
+		geoASNSuperset(a.Match.SourceASNs, b.Match.SourceASNs, a.Match.SourceASNExcluded, b.Match.SourceASNExcluded) &&
+		geoASNSuperset(a.Match.DestinationASNs, b.Match.DestinationASNs, a.Match.DestinationASNExcluded, b.Match.DestinationASNExcluded)
+}
+
+// dynamicSelectorSuperset reports whether L7 dynamic-application or
+// application-category selector set super provably covers sub (#19640 / PM03).
+// An empty super is unconstrained at L3/L4 and covers any sub. A non-empty
+// super requires sub to also be non-empty and either super contains "any" or
+// every normalized token of sub is present in super.
+func dynamicSelectorSuperset(super, sub []string) bool {
+	if len(super) == 0 {
+		return true
+	}
+	if len(sub) == 0 {
+		return false
+	}
+	superSet := make(map[string]struct{}, len(super))
+	for _, s := range super {
+		norm := strings.ToLower(strings.TrimSpace(s))
+		if norm == "any" {
+			return true
+		}
+		if norm != "" {
+			superSet[norm] = struct{}{}
+		}
+	}
+	for _, s := range sub {
+		norm := strings.ToLower(strings.TrimSpace(s))
+		if norm == "any" {
+			return false
+		}
+		if _, ok := superSet[norm]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// geoCountrySuperset reports whether country constraint (aVals, aExcl) provably
+// covers (bVals, bExcl) (#19640 / PM03). Mirrors policy_geo.rs / geoip/mod.rs:
+// unconstrained a covers all b; positive containment requires b ⊆ a; excluded
+// containment reverses (U \ a ⊇ U \ b iff a ⊆ b); mixed positive/excluded or
+// orphan-exclude empty sets conservatively decline containment.
+func geoCountrySuperset(aVals, bVals []string, aExcl, bExcl bool) bool {
+	aConstrained := len(aVals) > 0 || aExcl
+	if !aConstrained {
+		return true
+	}
+	bConstrained := len(bVals) > 0 || bExcl
+	if !bConstrained || aExcl != bExcl || len(aVals) == 0 || len(bVals) == 0 {
+		return false
+	}
+	if aExcl {
+		return foldedStringSetContainsAll(bVals, aVals)
+	}
+	return foldedStringSetContainsAll(aVals, bVals)
+}
+
+// geoASNSuperset reports whether ASN constraint (aVals, aExcl) provably covers
+// (bVals, bExcl) (#19640 / PM03), with the same positive/excluded containment
+// rules as geoCountrySuperset.
+func geoASNSuperset(aVals, bVals []uint32, aExcl, bExcl bool) bool {
+	aConstrained := len(aVals) > 0 || aExcl
+	if !aConstrained {
+		return true
+	}
+	bConstrained := len(bVals) > 0 || bExcl
+	if !bConstrained || aExcl != bExcl || len(aVals) == 0 || len(bVals) == 0 {
+		return false
+	}
+	if aExcl {
+		return uint32SetContainsAll(bVals, aVals)
+	}
+	return uint32SetContainsAll(aVals, bVals)
+}
+
+func foldedStringSetContainsAll(super, sub []string) bool {
+	set := make(map[string]struct{}, len(super))
+	for _, s := range super {
+		set[strings.ToUpper(strings.TrimSpace(s))] = struct{}{}
+	}
+	for _, s := range sub {
+		if _, ok := set[strings.ToUpper(strings.TrimSpace(s))]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func uint32SetContainsAll(super, sub []uint32) bool {
+	set := make(map[uint32]struct{}, len(super))
+	for _, v := range super {
+		set[v] = struct{}{}
+	}
+	for _, v := range sub {
+		if _, ok := set[v]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // nameSetSuperset reports whether super is a superset of sub as Junos match

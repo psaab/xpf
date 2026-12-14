@@ -467,3 +467,162 @@ func TestAnalyzeCrossTierGlobalShadowing11088(t *testing.T) {
 		}
 	}
 }
+
+// #19640 (PM03): Policy lint must prove containment across EVERY enforced
+// dimension (dynamic-application, application-category, source/destination
+// countries and ASNs, and their exclusion flags) before emitting REDUNDANT or
+// SHADOWED/UNREACHABLE findings.
+func TestAnalyzePolicyShadowingConstrainedDimensions19640(t *testing.T) {
+	baseMatch := func() config.PolicyMatch {
+		return config.PolicyMatch{
+			SourceAddresses:      []string{"any"},
+			DestinationAddresses: []string{"any"},
+			Applications:         []string{"any"},
+		}
+	}
+	checkNoFindings := func(t *testing.T, name string, p1, p2 *config.Policy) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			cfg := &config.Config{}
+			cfg.Security.Policies = []*config.ZonePairPolicies{{
+				FromZone: "trust", ToZone: "untrust",
+				Policies: []*config.Policy{p1, p2},
+			}}
+			if findings := AnalyzePolicyShadowing(cfg); len(findings) != 0 {
+				t.Fatalf("disjoint/incomparable rules must produce zero findings, got: %v", findings)
+			}
+		})
+	}
+
+	// Disjoint source countries (same action -> NOT redundant; diff action -> NOT shadowed).
+	mUS, mRU := baseMatch(), baseMatch()
+	mUS.SourceCountries, mRU.SourceCountries = []string{"US"}, []string{"RU"}
+	checkNoFindings(t, "disjoint-src-country-same-action",
+		&config.Policy{Name: "p1", Action: config.PolicyPermit, Match: mUS},
+		&config.Policy{Name: "p2", Action: config.PolicyPermit, Match: mRU})
+	checkNoFindings(t, "disjoint-src-country-diff-action",
+		&config.Policy{Name: "p1", Action: config.PolicyPermit, Match: mUS},
+		&config.Policy{Name: "p2", Action: config.PolicyDeny, Match: mRU})
+
+	// Disjoint destination countries.
+	mDstUS, mDstCN := baseMatch(), baseMatch()
+	mDstUS.DestinationCountries, mDstCN.DestinationCountries = []string{"US"}, []string{"CN"}
+	checkNoFindings(t, "disjoint-dst-country",
+		&config.Policy{Name: "p1", Action: config.PolicyPermit, Match: mDstUS},
+		&config.Policy{Name: "p2", Action: config.PolicyDeny, Match: mDstCN})
+
+	// Same country, positive vs excluded (disjoint complements).
+	mUSEx := mUS
+	mUSEx.SourceCountryExcluded = true
+	checkNoFindings(t, "src-country-positive-vs-excluded",
+		&config.Policy{Name: "p1", Action: config.PolicyPermit, Match: mUS},
+		&config.Policy{Name: "p2", Action: config.PolicyDeny, Match: mUSEx})
+	checkNoFindings(t, "src-country-excluded-vs-positive",
+		&config.Policy{Name: "p1", Action: config.PolicyPermit, Match: mUSEx},
+		&config.Policy{Name: "p2", Action: config.PolicyPermit, Match: mUS})
+
+	// Disjoint excluded countries.
+	mRUEx := mRU
+	mRUEx.SourceCountryExcluded = true
+	checkNoFindings(t, "src-country-excluded-disjoint",
+		&config.Policy{Name: "p1", Action: config.PolicyPermit, Match: mUSEx},
+		&config.Policy{Name: "p2", Action: config.PolicyPermit, Match: mRUEx})
+
+	// Earlier excluded larger set does NOT cover later excluded smaller set.
+	mUSCAEx := baseMatch()
+	mUSCAEx.SourceCountries = []string{"US", "CA"}
+	mUSCAEx.SourceCountryExcluded = true
+	checkNoFindings(t, "src-country-excluded-narrower-earlier",
+		&config.Policy{Name: "p1", Action: config.PolicyPermit, Match: mUSCAEx},
+		&config.Policy{Name: "p2", Action: config.PolicyDeny, Match: mUSEx})
+
+	// Disjoint source/destination ASNs and exclusion mismatch.
+	mASN1, mASN2 := baseMatch(), baseMatch()
+	mASN1.SourceASNs, mASN2.SourceASNs = []uint32{64512}, []uint32{64513}
+	checkNoFindings(t, "disjoint-src-asn",
+		&config.Policy{Name: "p1", Action: config.PolicyPermit, Match: mASN1},
+		&config.Policy{Name: "p2", Action: config.PolicyPermit, Match: mASN2})
+	mASN1Ex := mASN1
+	mASN1Ex.SourceASNExcluded = true
+	checkNoFindings(t, "src-asn-positive-vs-excluded",
+		&config.Policy{Name: "p1", Action: config.PolicyPermit, Match: mASN1},
+		&config.Policy{Name: "p2", Action: config.PolicyDeny, Match: mASN1Ex})
+	mDstASN1, mDstASN2 := baseMatch(), baseMatch()
+	mDstASN1.DestinationASNs, mDstASN2.DestinationASNs = []uint32{13335}, []uint32{15169}
+	checkNoFindings(t, "disjoint-dst-asn",
+		&config.Policy{Name: "p1", Action: config.PolicyDeny, Match: mDstASN1},
+		&config.Policy{Name: "p2", Action: config.PolicyPermit, Match: mDstASN2})
+
+	// Disjoint dynamic-application and application-category.
+	mTLS, mQUIC := baseMatch(), baseMatch()
+	mTLS.DynamicApplications, mQUIC.DynamicApplications = []string{"junos:TLS"}, []string{"junos:QUIC"}
+	checkNoFindings(t, "disjoint-dynamic-app-same-action",
+		&config.Policy{Name: "p1", Action: config.PolicyPermit, Match: mTLS},
+		&config.Policy{Name: "p2", Action: config.PolicyPermit, Match: mQUIC})
+	checkNoFindings(t, "disjoint-dynamic-app-diff-action",
+		&config.Policy{Name: "p1", Action: config.PolicyPermit, Match: mTLS},
+		&config.Policy{Name: "p2", Action: config.PolicyDeny, Match: mQUIC})
+
+	mWeb, mEmail := baseMatch(), baseMatch()
+	mWeb.ApplicationCategories, mEmail.ApplicationCategories = []string{"web"}, []string{"email"}
+	checkNoFindings(t, "disjoint-app-category",
+		&config.Policy{Name: "p1", Action: config.PolicyPermit, Match: mWeb},
+		&config.Policy{Name: "p2", Action: config.PolicyPermit, Match: mEmail})
+
+	// Constrained earlier rule must NOT shadow unconstrained later fallback.
+	checkNoFindings(t, "constrained-geo-earlier-unconstrained-later",
+		&config.Policy{Name: "p1", Action: config.PolicyPermit, Match: mUS},
+		&config.Policy{Name: "p2", Action: config.PolicyDeny, Match: baseMatch()})
+	checkNoFindings(t, "constrained-dynapp-earlier-unconstrained-later",
+		&config.Policy{Name: "p1", Action: config.PolicyPermit, Match: mTLS},
+		&config.Policy{Name: "p2", Action: config.PolicyDeny, Match: baseMatch()})
+
+	// Cross-tier global shadowing: constrained zone-pair rule must NOT falsely
+	// claim to shadow a global rule with a different country.
+	t.Run("cross-tier-global-not-falsely-shadowed", func(t *testing.T) {
+		cfg := &config.Config{}
+		cfg.Security.Zones = map[string]*config.ZoneConfig{"trust": {Name: "trust"}, "untrust": {Name: "untrust"}}
+		cfg.Security.Policies = []*config.ZonePairPolicies{{
+			FromZone: "trust", ToZone: "untrust",
+			Policies: []*config.Policy{{Name: "zp-us", Action: config.PolicyPermit, Match: mUS}},
+		}}
+		cfg.Security.GlobalPolicies = []*config.Policy{
+			{Name: "gl-ru", Action: config.PolicyDeny, Match: mRU},
+		}
+		if findings := AnalyzePolicyShadowing(cfg); len(findings) != 0 {
+			t.Fatalf("disjoint country zone-pair rule must not shadow global rule, got: %v", findings)
+		}
+	})
+
+	// Controls: genuine unrestricted superset and identical constrained rules
+	// MUST still be reported.
+	t.Run("genuine-unrestricted-superset-and-identical-controls", func(t *testing.T) {
+		cfg := &config.Config{}
+		cfg.Security.Policies = []*config.ZonePairPolicies{
+			{
+				FromZone: "trust", ToZone: "untrust",
+				Policies: []*config.Policy{
+					{Name: "permit-all", Action: config.PolicyPermit, Match: baseMatch()},
+					{Name: "deny-ru", Action: config.PolicyDeny, Match: mRU},
+					{Name: "deny-tls", Action: config.PolicyDeny, Match: mTLS},
+				},
+			},
+			{
+				FromZone: "trust", ToZone: "dmz",
+				Policies: []*config.Policy{
+					{Name: "allow-us-1", Action: config.PolicyPermit, Match: mUS},
+					{Name: "allow-us-2", Action: config.PolicyPermit, Match: mUS},
+					{Name: "allow-not-us-1", Action: config.PolicyPermit, Match: mUSEx},
+					{Name: "allow-not-us-ca", Action: config.PolicyPermit, Match: mUSCAEx},
+				},
+			},
+		}
+		findings := AnalyzePolicyShadowing(cfg)
+		joined := strings.Join(findings, "\n")
+		for _, want := range []string{"deny-ru", "deny-tls", "allow-us-2", "allow-not-us-ca"} {
+			if !strings.Contains(joined, want) {
+				t.Fatalf("expected genuine finding for %q, got:\n%s", want, joined)
+			}
+		}
+	})
+}
