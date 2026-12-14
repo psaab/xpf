@@ -40,10 +40,11 @@ type GenConfig struct {
 
 // Generator builds and transmits self-validating Ethernet frames.
 type Generator struct {
-	cfg   GenConfig
-	tx    TxBackend
-	sent  uint64
-	bytes uint64
+	cfg      GenConfig
+	tx       TxBackend
+	sent     uint64
+	bytes    uint64
+	pacerNew func(rate float64) *pacer // test seam; defaults to newPacer
 }
 
 // NewGenerator normalizes cfg and returns a ready Generator.
@@ -162,11 +163,24 @@ func (g *Generator) Run(ctx context.Context) error {
 
 	var pc *pacer
 	perPacket := false
+	effBatch := c.Batch
+	mkPacer := g.pacerNew
+	if mkPacer == nil {
+		mkPacer = newPacer
+	}
 	switch {
 	case c.PPS > 0:
-		pc, perPacket = newPacer(float64(c.PPS)), true
+		pc, perPacket = mkPacer(float64(c.PPS)), true
+		effBatch = pacedBatchLimit(c.Batch, float64(c.PPS), c.Duration)
 	case c.BPS > 0:
-		pc = newPacer(float64(c.BPS) / 8)
+		bytesPerSec := float64(c.BPS) / 8
+		pc = mkPacer(bytesPerSec)
+		totalTmplBytes := 0
+		for _, t := range tmpls {
+			totalTmplBytes += len(t)
+		}
+		avgFrameBytes := float64(totalTmplBytes) / float64(len(tmpls))
+		effBatch = pacedBatchLimit(c.Batch, bytesPerSec/avgFrameBytes, c.Duration)
 	}
 
 	flows := uint64(c.Flows)
@@ -186,7 +200,7 @@ func (g *Generator) Run(ctx context.Context) error {
 		}
 
 		bn, batchBytes := 0, 0
-		for bn < c.Batch {
+		for bn < effBatch {
 			if c.MaxPackets > 0 && idx >= c.MaxPackets {
 				break
 			}
@@ -268,6 +282,24 @@ func (g *Generator) Run(ctx context.Context) error {
 			return nil
 		}
 	}
+}
+
+func pacedBatchLimit(configuredBatch int, pps float64, dur time.Duration) int {
+	if configuredBatch <= 1 || pps <= 0 {
+		return configuredBatch
+	}
+	quantum := 10 * time.Millisecond
+	if dur > 0 && dur/10 < quantum {
+		quantum = dur / 10
+	}
+	maxByRate := int(pps * quantum.Seconds())
+	if maxByRate < 1 {
+		maxByRate = 1
+	}
+	if maxByRate < configuredBatch {
+		return maxByRate
+	}
+	return configuredBatch
 }
 
 func tcpCadence(seq uint32) byte {
