@@ -86,6 +86,7 @@ func NewGenerator(cfg GenConfig, tx TxBackend) *Generator {
 
 func (g *Generator) Sent() uint64  { return atomic.LoadUint64(&g.sent) }
 func (g *Generator) Bytes() uint64 { return atomic.LoadUint64(&g.bytes) }
+func (g *Generator) Flows() int    { return g.cfg.Flows }
 
 // EffectiveSizes validates and returns the exact constructed frame size
 // schedule for this generator configuration. Fixed or custom sizes below

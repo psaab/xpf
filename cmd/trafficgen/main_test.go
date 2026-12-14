@@ -150,3 +150,55 @@ func TestCLISizeValidationAndEffectiveMetadata(t *testing.T) {
 		})
 	}
 }
+
+func TestCLIFlowCountValidationAndAgreement(t *testing.T) {
+	for _, cmd := range []string{"gen", "loopback"} {
+		for _, bad := range []string{"-1", "0", "65536", "70000"} {
+			t.Run("reject_"+cmd+"_"+bad, func(t *testing.T) {
+				var out, errBuf bytes.Buffer
+				args := []string{cmd, "-flows", bad}
+				if cmd == "gen" {
+					args = append(args, "-backend", "afpacket")
+				}
+				if rc := run(args, &out, &errBuf); rc == 0 {
+					t.Fatalf("expected %v to fail, got rc=0 stdout=%s", args, out.String())
+				}
+			})
+		}
+	}
+
+	// Verify endpoints 1 and 65535 agree between reported Flows and observed FlowsSeen.
+	for _, tc := range []struct {
+		flows string
+		count string
+		want  int
+	}{
+		{"1", "8", 1},
+		{"65535", "65535", 65535},
+	} {
+		t.Run("accept_loopback_"+tc.flows, func(t *testing.T) {
+			var out, errBuf bytes.Buffer
+			rc := run([]string{
+				"loopback",
+				"-backend", "mem",
+				"-flows", tc.flows,
+				"-count", tc.count,
+				"-pps", "0",
+				"-json",
+			}, &out, &errBuf)
+			if rc != 0 {
+				t.Fatalf("rc=%d stderr=%s", rc, errBuf.String())
+			}
+			var rep loopbackReport
+			if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+				t.Fatalf("json decode: %v", err)
+			}
+			if rep.Gen.Flows != tc.want {
+				t.Fatalf("gen.flows=%d want %d", rep.Gen.Flows, tc.want)
+			}
+			if rep.Sink.FlowsSeen != uint64(tc.want) {
+				t.Fatalf("sink.flowsSeen=%d want %d", rep.Sink.FlowsSeen, tc.want)
+			}
+		})
+	}
+}

@@ -176,6 +176,9 @@ func runGen(ctx context.Context, args []string, stdout io.Writer) error {
 	if *vlan > 4095 {
 		return fmt.Errorf("invalid -vlan %d (want 0..4095)", *vlan)
 	}
+	if *flows < 1 || *flows > 65535 {
+		return fmt.Errorf("invalid -flows %d (want 1..65535)", *flows)
+	}
 	proto, err := trafficgen.ProtoNumber(*protoName)
 	if err != nil {
 		return err
@@ -250,7 +253,7 @@ func runGen(ctx context.Context, args []string, stdout io.Writer) error {
 		Proto:          trafficgen.ProtoName(proto),
 		Size:           sizeLabel,
 		EffectiveSizes: effectiveSizes,
-		Flows:          *flows,
+		Flows:          gen.Flows(),
 		SentPackets:    gen.Sent(),
 		SentBytes:      gen.Bytes(),
 		Seconds:        secs,
@@ -321,6 +324,9 @@ func runLoopback(ctx context.Context, args []string, stdout io.Writer) error {
 
 	if *vlan > 4095 {
 		return fmt.Errorf("invalid -vlan %d (want 0..4095)", *vlan)
+	}
+	if *flows < 1 || *flows > 65535 {
+		return fmt.Errorf("invalid -flows %d (want 1..65535)", *flows)
 	}
 	proto, err := trafficgen.ProtoNumber(*protoName)
 	if err != nil {
@@ -399,7 +405,7 @@ func runLoopback(ctx context.Context, args []string, stdout io.Writer) error {
 			Proto:          trafficgen.ProtoName(proto),
 			Size:           sizeLabel,
 			EffectiveSizes: effectiveSizes,
-			Flows:          *flows,
+			Flows:          gen.Flows(),
 			SentPackets:    gen.Sent(),
 			SentBytes:      gen.Bytes(),
 			Seconds:        secs,
