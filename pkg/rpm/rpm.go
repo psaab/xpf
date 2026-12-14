@@ -898,8 +898,9 @@ func (m *Manager) runSingleTestWithOptions(ctx context.Context, probeName string
 		}
 	}
 
-	// Fire test completed if all probes passed
-	if failures == 0 && successes > 0 {
+	// Fire test completed only when every configured probe in the cycle
+	// succeeded with no failures and no setup holds (#19753).
+	if failures == 0 && successes == probeCount && probeCount > 0 {
 		m.fireEvent("ping_test_completed", probeName, test)
 	}
 }
