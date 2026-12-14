@@ -303,7 +303,6 @@ struct BenchHooks {
     coordinator_pre_t0_delay: Option<std::time::Duration>,
     coordinator_post_release_delay: Option<std::time::Duration>,
     worker_batch_delay: Option<Arc<dyn Fn(usize) -> std::time::Duration + Send + Sync>>,
-    work_preceded_t0: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(not(test))]
@@ -546,10 +545,6 @@ fn run_bench(cfg: BenchConfig, hooks: &BenchHooks) -> Result<SwarmReportJson, St
                 started_at.checked_duration_since(t0).is_some(),
                 "worker released before benchmark start timestamp t0"
             );
-            #[cfg(test)]
-            if started_at.checked_duration_since(t0).is_none() {
-                worker_hooks.work_preceded_t0.store(true, Ordering::Relaxed);
-            }
 
             let mut cursor = w % num_peers;
             loop {
@@ -985,8 +980,8 @@ mod tests {
         // Delayed-coordinator one-batch control: even when the coordinator is
         // delayed between worker-ready and t0, workers stay parked behind the
         // release gate so zero packets can execute before t0, and the timed
-        // interval contains the entire 35ms batch while excluding the 50ms
-        // worker-init and 40ms pre-t0 delays.
+        // interval contains the entire 35ms batch while excluding the 120ms
+        // worker-init and 100ms pre-t0 delays.
         let cfg = BenchConfig {
             num_peers: 1,
             num_workers: 1,
@@ -1000,13 +995,8 @@ mod tests {
             coordinator_pre_t0_delay: Some(Duration::from_millis(100)),
             coordinator_post_release_delay: None,
             worker_batch_delay: Some(Arc::new(|_| Duration::from_millis(35))),
-            work_preceded_t0: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         let report = run_bench(cfg, &hooks).expect("delayed-coordinator bench succeeds");
-        assert!(
-            !hooks.work_preceded_t0.load(Ordering::Relaxed),
-            "no worker work may precede t0"
-        );
         assert_eq!(report.total_packets, 64);
         assert_eq!(report.total_replay_drops, 0);
         assert_eq!(report.total_crypto_drops, 0);
@@ -1021,18 +1011,17 @@ mod tests {
             report.elapsed_secs
         );
 
-        // Post-release coordinator deschedule control: because t0 is captured
-        // BEFORE release_barrier.wait(), descheduling the coordinator after
-        // releasing workers still keeps every unit of work inside [t0, end].
+        // Post-release coordinator deschedule control: delay exceeds the 35ms
+        // worker batch (50ms > 35ms), so capturing t0 after release would miss
+        // the entire batch; because t0 is captured BEFORE release_barrier.wait(),
+        // every unit of work remains inside [t0, end].
         let hooks_post = BenchHooks {
             worker_init_delay: None,
             coordinator_pre_t0_delay: None,
-            coordinator_post_release_delay: Some(Duration::from_millis(20)),
+            coordinator_post_release_delay: Some(Duration::from_millis(50)),
             worker_batch_delay: Some(Arc::new(|_| Duration::from_millis(35))),
-            work_preceded_t0: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         let report_post = run_bench(cfg, &hooks_post).expect("post-release delay bench succeeds");
-        assert!(!hooks_post.work_preceded_t0.load(Ordering::Relaxed));
         assert_eq!(report_post.total_packets, 64);
         assert!(
             report_post.elapsed_secs >= 0.030,
