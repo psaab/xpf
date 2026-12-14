@@ -230,3 +230,57 @@ func TestRatesAndFlowExportTestHandlers_19588(t *testing.T) {
 		t.Fatalf("unexpected flow export test body: %s", rec.Body.String())
 	}
 }
+
+func TestFlowExportTestHandlerDistinguishesFailedAndPartial_19706(t *testing.T) {
+	srv := &Server{
+		rateHistory: NewRateHistory(),
+		flowExportTestFn: func() ([]flowexport.TestExportResult, error) {
+			return []flowexport.TestExportResult{
+				{
+					Protocol:   "ipfix",
+					Instance:   "ha-sec",
+					Template:   "t-fail",
+					Family:     "inet",
+					Collectors: 1,
+					Sent:       false,
+					Status:     "failed",
+					Error:      "bind: cannot assign requested address",
+				},
+				{
+					Protocol:   "ipfix",
+					Instance:   "ha-sec",
+					Template:   "t-mix",
+					Family:     "inet",
+					Collectors: 2,
+					Sent:       false,
+					Partial:    true,
+					Status:     "partial",
+					Error:      "1/2 collectors delivered; 1 skipped",
+				},
+			}, nil
+		},
+	}
+	rec := httptest.NewRecorder()
+	srv.flowExportTestHandler(rec, httptest.NewRequest(http.MethodPost, "/api/v1/flows/export/test", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	var env struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Results []flowexport.TestExportResult `json:"results"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if !env.Success || len(env.Data.Results) != 2 {
+		t.Fatalf("unexpected results: %+v", env.Data.Results)
+	}
+	if env.Data.Results[0].Status != "failed" || env.Data.Results[0].Error == "" {
+		t.Fatalf("result[0] = %+v, want failed with constructor error", env.Data.Results[0])
+	}
+	if env.Data.Results[1].Status != "partial" || !env.Data.Results[1].Partial {
+		t.Fatalf("result[1] = %+v, want partial", env.Data.Results[1])
+	}
+}

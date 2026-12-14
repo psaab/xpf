@@ -418,6 +418,7 @@ type flowFamily struct {
 	excluded       atomic.Int64
 	handoffDropped atomic.Uint64
 	failedGroups   map[string]bool
+	failedDetails  []flowexport.TestExportResult
 
 	stateCarryTestHook func()
 }
@@ -605,6 +606,7 @@ func (ff *flowFamily) reconcile(cfg *config.Config) bool {
 		ff.hash, ff.hasSet = h, true
 		ff.err = nil
 		ff.failedGroups = nil
+		ff.failedDetails = nil
 		if !wasRunning {
 			return false
 		}
@@ -621,6 +623,7 @@ func (ff *flowFamily) reconcile(cfg *config.Config) bool {
 	var newExps []flowExporter
 	var failedErr error
 	failed := make(map[string]bool)
+	failedByKey := make(map[string]flowexport.TestExportResult)
 	failedInstances := make(map[string]bool)
 	desiredKeys := make(map[string]bool)
 	for _, ec := range ecs {
@@ -632,6 +635,16 @@ func (ff *flowFamily) reconcile(cfg *config.Config) bool {
 			slog.Warn("failed to create flow exporter group; other groups continue",
 				"family", ff.name, "template", ec.TemplateName, "instance", ec.InstanceName, "err", err)
 			failed[flowFailedKey(ff.name, ec)] = true
+			failedByKey[flowGroupKey(ec)] = flowexport.TestExportResult{
+				Protocol:   ff.name,
+				Instance:   ec.InstanceName,
+				Template:   ec.TemplateName,
+				Family:     flowExportAddressFamily(ec.GroupIsV6),
+				Collectors: len(ec.Collectors),
+				Sent:       false,
+				Status:     "failed",
+				Error:      err.Error(),
+			}
 			failedInstances[ec.InstanceName] = true
 			if failedErr == nil {
 				failedErr = err
@@ -652,6 +665,7 @@ func (ff *flowFamily) reconcile(cfg *config.Config) bool {
 		ff.hasSet = false
 		ff.err = failedErr
 		ff.failedGroups = failed
+		ff.failedDetails = unbuiltFailedDetails(ecs, failedByKey, nil)
 		return true
 	}
 	d.ensureFlowExportOpenCallback()
@@ -708,10 +722,16 @@ func (ff *flowFamily) reconcile(cfg *config.Config) bool {
 		ff.hasSet = false
 		ff.err = failedErr
 		ff.failedGroups = failed
+		publishedKeys := make(map[string]bool, len(published))
+		for _, g := range published {
+			publishedKeys[flowGroupKey(g.ec)] = true
+		}
+		ff.failedDetails = unbuiltFailedDetails(ecs, failedByKey, publishedKeys)
 	} else {
 		ff.hash, ff.hasSet = h, true
 		ff.err = nil
 		ff.failedGroups = nil
+		ff.failedDetails = nil
 	}
 	slog.Info("flow exporter reconciled", "family", ff.name,
 		"template_groups", len(published),
@@ -1297,17 +1317,49 @@ func (d *Daemon) FlowCollectorHealth() []flowexport.ExporterCollectorHealth {
 }
 
 // TestFlowExport triggers an on-demand synthetic template + test flow record
-// export across every live NetFlow v9 / IPFIX exporter group (#19588).
+// export across every live NetFlow v9 / IPFIX exporter group and includes
+// configured-but-unbuilt groups with their constructor errors (#19588, #19706).
 func (d *Daemon) TestFlowExport() ([]flowexport.TestExportResult, error) {
 	var out []flowexport.TestExportResult
 	for _, ff := range d.flowFamiliesOrNil() {
-		if b := ff.bundle.Load(); b != nil {
-			for _, g := range b.groups {
-				out = append(out, g.exp.TestExport())
-			}
+		ff.mu.Lock()
+		var liveGroups []flowGroup
+		if b := ff.bundle.Load(); b != nil && len(b.groups) > 0 {
+			liveGroups = append([]flowGroup(nil), b.groups...)
 		}
+		var unbuilt []flowexport.TestExportResult
+		if len(ff.failedDetails) > 0 {
+			unbuilt = append([]flowexport.TestExportResult(nil), ff.failedDetails...)
+		}
+		ff.mu.Unlock()
+
+		for _, g := range liveGroups {
+			out = append(out, g.exp.TestExport())
+		}
+		out = append(out, unbuilt...)
 	}
 	return out, nil
+}
+
+func unbuiltFailedDetails(
+	ecs []*flowexport.ExportConfig,
+	failedByKey map[string]flowexport.TestExportResult,
+	publishedKeys map[string]bool,
+) []flowexport.TestExportResult {
+	if len(failedByKey) == 0 {
+		return nil
+	}
+	var out []flowexport.TestExportResult
+	for _, ec := range ecs {
+		k := flowGroupKey(ec)
+		if publishedKeys[k] {
+			continue
+		}
+		if res, ok := failedByKey[k]; ok {
+			out = append(out, res)
+		}
+	}
+	return out
 }
 
 // FlowExportBatchStats returns pending-batch queue and flow-record data-quality
