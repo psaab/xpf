@@ -561,6 +561,12 @@ pub(crate) struct WgEngine {
     /// deterministically testable. Compiled out of release builds.
     #[cfg(test)]
     pub(in crate::afxdp::wg) mock_now_ns: std::sync::atomic::AtomicU64,
+    /// #19782 test-only counters tracking endpoint-index publications and
+    /// indexed entries constructed/cloned, compiled out of release builds.
+    #[cfg(test)]
+    endpoint_index_publications: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    endpoint_index_entries_copied: std::sync::atomic::AtomicU64,
 }
 
 /// Minimum spacing between worker-driven "please initiate" edges
@@ -613,6 +619,10 @@ impl WgEngine {
             cookie_gen: std::sync::Mutex::new(FxHashMap::default()),
             #[cfg(test)]
             mock_now_ns: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            endpoint_index_publications: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            endpoint_index_entries_copied: std::sync::atomic::AtomicU64::new(0),
         };
         engine.reconcile_peers(&config.peers);
         engine
@@ -1071,7 +1081,10 @@ impl WgEngine {
         let old_canonical = old_endpoint.map(super::canonicalize_endpoint);
         let new_canonical = super::canonicalize_endpoint(endpoint);
         if old_canonical != Some(new_canonical) {
-            let mut endpoints = (**self.endpoint_peers_by_ip.load()).clone();
+            let current = self.endpoint_peers_by_ip.load();
+            #[cfg(test)]
+            let copied_entries: usize = current.values().map(Vec::len).sum::<usize>() + 1;
+            let mut endpoints = (**current).clone();
             if let Some(old) = old_canonical {
                 let remove_key = if let Some(peers) = endpoints.get_mut(&old.ip()) {
                     peers.retain(|candidate| candidate.peer.pubkey != *peer_pubkey);
@@ -1094,6 +1107,8 @@ impl WgEngine {
                 },
             );
             peer.adopt_live_endpoint(endpoint);
+            #[cfg(test)]
+            self.record_endpoint_index_publish(copied_entries);
             self.endpoint_peers_by_ip.store(Arc::new(endpoints));
         } else {
             peer.adopt_live_endpoint(endpoint);
@@ -1313,12 +1328,17 @@ impl WgEngine {
             .collect()
     }
 
-    /// #14640: seed this engine's per-peer live endpoints from a prior
+    /// #14640 / #19782: seed this engine's per-peer live endpoints from a prior
     /// engine's snapshot across an identity-change rebuild. A pubkey
     /// present in BOTH engines carries its live endpoint forward ONLY
     /// if its configured endpoint AND endpoint_host are unchanged; if the
     /// operator edited either, the new configured value wins and the
-    /// stale live endpoint is dropped. Build-time only.
+    /// stale live endpoint is dropped.
+    ///
+    /// Applies all eligible live endpoints under `reconcile_lock` first and
+    /// constructs/publishes `endpoint_peers_by_ip` at most ONCE (O(P + K))
+    /// instead of cloning the full index once per roamed peer (O(P * K)).
+    /// Build-time only.
     pub(crate) fn seed_live_endpoints(
         &self,
         snapshot: &[(
@@ -1328,18 +1348,94 @@ impl WgEngine {
             std::net::SocketAddr,
         )],
     ) {
+        if snapshot.is_empty() {
+            return;
+        }
+        let _guard = self
+            .reconcile_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let table = self.load_table();
+        let mut any_index_change = false;
         for (pubkey, prev_configured, prev_host, live) in snapshot {
             if let Some(&idx) = table.peer_index_by_pubkey.get(pubkey) {
                 if let Some(entry) = table.peers.get(idx as usize) {
                     if entry.config.endpoint == *prev_configured
                         && entry.config.endpoint_host == *prev_host
                     {
-                        self.adopt_live_endpoint(pubkey, *live);
+                        let old_canonical = entry
+                            .peer
+                            .live_endpoint()
+                            .or(entry.config.endpoint)
+                            .map(super::canonicalize_endpoint);
+                        let new_canonical = super::canonicalize_endpoint(*live);
+                        entry.peer.adopt_live_endpoint(*live);
+                        if old_canonical != Some(new_canonical) {
+                            any_index_change = true;
+                        }
                     }
                 }
             }
         }
+        if any_index_change {
+            let (endpoint_peers_by_ip, entries_written) = Self::build_endpoint_index(&table.peers);
+            #[cfg(test)]
+            self.record_endpoint_index_publish(entries_written);
+            #[cfg(not(test))]
+            let _ = entries_written;
+            self.endpoint_peers_by_ip
+                .store(Arc::new(endpoint_peers_by_ip));
+        }
+    }
+
+    /// Build the canonical underlay-IP -> peer index from `peers` in ascending
+    /// table order in a single O(P) pass (#19782).
+    fn build_endpoint_index(
+        peers: &[PeerEntry],
+    ) -> (FxHashMap<IpAddr, Vec<EndpointPeerIndexEntry>>, usize) {
+        let mut endpoint_peers_by_ip: FxHashMap<IpAddr, Vec<EndpointPeerIndexEntry>> =
+            FxHashMap::default();
+        let mut entries_written = 0usize;
+        for (table_index, entry) in peers.iter().enumerate() {
+            if let Some(endpoint) = entry.peer.live_endpoint().or(entry.config.endpoint) {
+                let endpoint = super::canonicalize_endpoint(endpoint);
+                endpoint_peers_by_ip.entry(endpoint.ip()).or_default().push(
+                    EndpointPeerIndexEntry {
+                        table_index: table_index as u32,
+                        endpoint,
+                        peer: entry.peer.clone(),
+                    },
+                );
+                entries_written += 1;
+            }
+        }
+        (endpoint_peers_by_ip, entries_written)
+    }
+
+    #[cfg(test)]
+    fn record_endpoint_index_publish(&self, entries_copied: usize) {
+        use std::sync::atomic::Ordering;
+        self.endpoint_index_publications
+            .fetch_add(1, Ordering::Relaxed);
+        self.endpoint_index_entries_copied
+            .fetch_add(entries_copied as u64, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(in crate::afxdp::wg) fn endpoint_index_stats_for_test(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering;
+        (
+            self.endpoint_index_publications.load(Ordering::Relaxed),
+            self.endpoint_index_entries_copied.load(Ordering::Relaxed),
+        )
+    }
+
+    #[cfg(test)]
+    pub(in crate::afxdp::wg) fn reset_endpoint_index_stats_for_test(&self) {
+        use std::sync::atomic::Ordering;
+        self.endpoint_index_publications.store(0, Ordering::Relaxed);
+        self.endpoint_index_entries_copied
+            .store(0, Ordering::Relaxed);
     }
 
     /// Reconcile the engine's peer table against a new config
@@ -1517,20 +1613,11 @@ impl WgEngine {
                 cg.remove(pubkey);
             }
         }
-        let mut endpoint_peers_by_ip: FxHashMap<IpAddr, Vec<EndpointPeerIndexEntry>> =
-            FxHashMap::default();
-        for (table_index, entry) in new_peers.iter().enumerate() {
-            if let Some(endpoint) = entry.peer.live_endpoint().or(entry.config.endpoint) {
-                let endpoint = super::canonicalize_endpoint(endpoint);
-                endpoint_peers_by_ip.entry(endpoint.ip()).or_default().push(
-                    EndpointPeerIndexEntry {
-                        table_index: table_index as u32,
-                        endpoint,
-                        peer: entry.peer.clone(),
-                    },
-                );
-            }
-        }
+        let (endpoint_peers_by_ip, entries_written) = Self::build_endpoint_index(&new_peers);
+        #[cfg(test)]
+        self.record_endpoint_index_publish(entries_written);
+        #[cfg(not(test))]
+        let _ = entries_written;
         self.endpoint_peers_by_ip
             .store(Arc::new(endpoint_peers_by_ip));
         // Publish the new table. Atomic release-store; any reader

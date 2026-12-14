@@ -1060,8 +1060,7 @@ fn reconcile_churn_until(
 /// reddened master twice. Sixty seconds against a microsecond operation is
 /// six orders of magnitude of headroom. If a future red lands here, do not
 /// raise this constant — go find the stall.
-const RECONCILE_CYCLE_LIVENESS_DEADLINE: std::time::Duration =
-    std::time::Duration::from_secs(60);
+const RECONCILE_CYCLE_LIVENESS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// #6989/#6985/#6945: block until the reconciler thread has published at least
 /// one COMPLETED remove/re-add cycle, and return the count observed.
@@ -1270,8 +1269,8 @@ fn run_bounded<F>(what: &str, f: F)
 where
     F: FnOnce() + Send + 'static,
 {
-    use std::sync::atomic::{AtomicBool, Ordering as AOrd};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering as AOrd};
     use std::thread;
     use std::time::{Duration, Instant};
     let done = Arc::new(AtomicBool::new(false));
@@ -1340,7 +1339,9 @@ fn assert_no_orphan_demux_entries(engine: &WgEngine, cfg_with_peer: &[WgPeerConf
         let by_index = engine.sessions_by_local_index.load();
         for (local_index, session) in by_index.iter() {
             assert!(
-                table.peer_index_by_pubkey.contains_key(&session.peer_pubkey),
+                table
+                    .peer_index_by_pubkey
+                    .contains_key(&session.peer_pubkey),
                 "demux entry {local_index:#x} references unknown peer pubkey \
                  — orphan from install/reconcile race"
             );
@@ -1819,7 +1820,7 @@ fn peer_for_dest_prefers_live_roamed_and_resolved_endpoint_13664() {
     let a_roamed: std::net::SocketAddr = "198.51.100.77:33445".parse().unwrap();
     let a_ddns: std::net::SocketAddr = "192.0.2.9:51820".parse().unwrap();
     let cfg = |endpoint: Option<std::net::SocketAddr>| WgPeerConfig {
-    endpoint_host: None,
+        endpoint_host: None,
         pubkey: a_pub,
         endpoint,
         persistent_keepalive: 0,
@@ -1903,7 +1904,10 @@ fn peer_for_dest_prefers_live_roamed_and_resolved_endpoint_13664() {
         .peer_for_dest("10.2.0.1".parse().unwrap())
         .expect("B covers 10.2.0.1");
     assert_eq!(pk, b_pub);
-    assert_eq!(ep, None, "responder-only peer has no egress target until heard from");
+    assert_eq!(
+        ep, None,
+        "responder-only peer has no egress target until heard from"
+    );
 }
 
 /// #1434 B2: a per-peer preshared key must round-trip through a real
@@ -2303,9 +2307,7 @@ fn classify_initiation_bad_mac1_under_load_no_reflection() {
 /// junk costs ~1 keyed hash (precomputed MAC1 key), not 4-6.
 #[test]
 fn classify_skips_mac2_for_bad_mac1_9918() {
-    use crate::afxdp::wg::cookie::{
-        INITIATIONS_UNDER_LOAD_THRESHOLD, stamp_initiation_mac2,
-    };
+    use crate::afxdp::wg::cookie::{INITIATIONS_UNDER_LOAD_THRESHOLD, stamp_initiation_mac2};
     use std::net::SocketAddr;
     let (engine, _our_pub, good) = under_load_fixture();
     let now = 22_000_000_000u64;
@@ -2904,8 +2906,7 @@ fn peer_for_dest_at_1024_peer_scale_15250() {
     // load-once path frame/PTB/dispatch callers share).
     let table = engine.table_snapshot();
     assert_eq!(
-        WgEngine::peer_for_dest_in(&table, "10.3.255.7".parse().unwrap())
-            .map(|r| r.0),
+        WgEngine::peer_for_dest_in(&table, "10.3.255.7".parse().unwrap()).map(|r| r.0),
         Some(pubs[1024])
     );
 }
@@ -2914,9 +2915,9 @@ fn peer_for_dest_at_1024_peer_scale_15250() {
 /// index, not enumerate `peer_endpoints` and probe every peer's PMTU.
 #[test]
 fn wg_pmtu_endpoint_lookup_is_indexed_17774() {
-    let frame = crate::test_support::source_scan::blank_comments_and_strings(
-        include_str!("../frame/wg.rs"),
-    );
+    let frame = crate::test_support::source_scan::blank_comments_and_strings(include_str!(
+        "../frame/wg.rs"
+    ));
     let start = frame
         .find("fn wg_learned_pmtu_for_endpoint(")
         .expect("the PMTU helper is present");
@@ -2941,9 +2942,8 @@ fn wg_pmtu_endpoint_lookup_is_indexed_17774() {
         "PTB quote matching must use the endpoint index instead of collecting all peers"
     );
 
-    let engine_src = crate::test_support::source_scan::blank_comments_and_strings(
-        include_str!("engine.rs"),
-    );
+    let engine_src =
+        crate::test_support::source_scan::blank_comments_and_strings(include_str!("engine.rs"));
     let start = engine_src
         .find("pub(crate) fn learned_pmtu_for_endpoint_ip(")
         .expect("the indexed engine accessor is present");
@@ -3223,10 +3223,11 @@ fn expired_concurrent_peer_pmtu_notes_keep_minimum_17774() {
         );
     }
     for worker in workers {
-        worker.join().expect("expired PMTU note writer must not panic");
+        worker
+            .join()
+            .expect("expired PMTU note writer must not panic");
     }
 }
-
 
 // === #19592 WireGuard high-throughput parity tests ===
 
@@ -3343,18 +3344,16 @@ fn simd_direct_vs_snow_default_wire_compatibility_19592() {
     let init_idx = init_engine.create_initiation(&resp_pub, &mut msg1).unwrap();
     let parsed1 = super::super::handshake::parse_initiation(&msg1, &resp_pub).unwrap();
 
-    let mut resp_hs = snow::Builder::with_resolver(
-        WG_NOISE_PATTERN.parse().unwrap(),
-        Box::new(DefaultResolver),
-    )
-    .prologue(WG_PROTOCOL_ID_BYTES)
-    .unwrap()
-    .local_private_key(&resp_priv)
-    .unwrap()
-    .psk(2, &psk)
-    .unwrap()
-    .build_responder()
-    .unwrap();
+    let mut resp_hs =
+        snow::Builder::with_resolver(WG_NOISE_PATTERN.parse().unwrap(), Box::new(DefaultResolver))
+            .prologue(WG_PROTOCOL_ID_BYTES)
+            .unwrap()
+            .local_private_key(&resp_priv)
+            .unwrap()
+            .psk(2, &psk)
+            .unwrap()
+            .build_responder()
+            .unwrap();
     let mut ts = [0u8; 12];
     resp_hs.read_message(parsed1.noise_body, &mut ts).unwrap();
     let mut resp_body = [0u8; 48];
@@ -3371,12 +3370,12 @@ fn simd_direct_vs_snow_default_wire_compatibility_19592() {
 
     // 1. Batched encap on DirectAeadPair -> decrypt on stock pure-Rust snow!
     let pkt0 = [
-        0x45, 0x00, 0x00, 0x20, 0, 1, 0, 0, 64, 17, 0, 0, 10, 1, 0, 1, 10, 2, 0, 1, 1, 2, 3, 4,
-        0, 12, 0, 0, 0xde, 0xad, 0xbe, 0xef,
+        0x45, 0x00, 0x00, 0x20, 0, 1, 0, 0, 64, 17, 0, 0, 10, 1, 0, 1, 10, 2, 0, 1, 1, 2, 3, 4, 0,
+        12, 0, 0, 0xde, 0xad, 0xbe, 0xef,
     ];
     let pkt1 = [
-        0x45, 0x00, 0x00, 0x1c, 0, 2, 0, 0, 64, 17, 0, 0, 10, 1, 0, 2, 10, 2, 0, 2, 5, 6, 7, 8,
-        0, 8, 0, 0,
+        0x45, 0x00, 0x00, 0x1c, 0, 2, 0, 0, 64, 17, 0, 0, 10, 1, 0, 2, 10, 2, 0, 2, 5, 6, 7, 8, 0,
+        8, 0, 0,
     ];
     let mut out0 = [0u8; 256];
     let mut out1 = [0u8; 256];
@@ -3572,5 +3571,233 @@ fn lock_free_demux_and_endpoint_index_concurrent_stress_19592() {
     assert!(
         total_ok > 0,
         "concurrent lock-free encap/decap workers must make forward progress under live swaps"
+    );
+}
+
+/// #19782: seeding K roamed live endpoints during an identity-change rebuild
+/// must build and publish `endpoint_peers_by_ip` at most once (O(P + K)), not
+/// clone the full P-entry index once per roamed peer (O(P * K)).
+#[test]
+fn seed_live_endpoints_linear_index_build_19782() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    let (local_priv, _) = keypair();
+
+    let run_scale = |peer_count: usize| -> (u64, u64, u64, u64) {
+        let mut peers = Vec::with_capacity(peer_count);
+        let mut snapshot = Vec::with_capacity(peer_count);
+        for i in 0..peer_count {
+            let mut pk = [0u8; 32];
+            pk[0] = 0x42;
+            pk[1..5].copy_from_slice(&(i as u32 + 1).to_le_bytes());
+            pk[31] = 0x11;
+            let cfg_ip = Ipv4Addr::new(198, 51, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8);
+            let cfg_ep = SocketAddr::new(IpAddr::V4(cfg_ip), 51820);
+            let roam_ip = Ipv4Addr::new(203, 0, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8);
+            let roam_ep = SocketAddr::new(IpAddr::V4(roam_ip), 51821);
+            let inner_net: ipnet::IpNet = format!("10.{}.{}.0/24", (i >> 8) & 0xff, i & 0xff)
+                .parse()
+                .unwrap();
+            peers.push(WgPeerConfig {
+                pubkey: pk,
+                endpoint: Some(cfg_ep),
+                endpoint_host: None,
+                persistent_keepalive: 0,
+                allowed_ips: vec![inner_net],
+                preshared_key: [0u8; 32].into(),
+            });
+            snapshot.push((pk, Some(cfg_ep), None, roam_ep));
+        }
+
+        let engine = WgEngine::new(WgEngineConfig {
+            local_private_key: local_priv.into(),
+            listen_port: 51820,
+            peers,
+        });
+        let (init_pubs, init_entries) = engine.endpoint_index_stats_for_test();
+        assert_eq!(init_pubs, 1);
+        assert_eq!(init_entries, peer_count as u64);
+
+        engine.reset_endpoint_index_stats_for_test();
+        engine.seed_live_endpoints(&snapshot);
+        let (seed_pubs, seed_entries) = engine.endpoint_index_stats_for_test();
+
+        // Spot-check first, middle, and last peers resolved at their roamed address
+        // and no longer indexed at their stale configured address.
+        for idx in [0usize, peer_count / 2, peer_count - 1] {
+            let (pk, Some(cfg_ep), _, roam_ep) = &snapshot[idx] else {
+                unreachable!()
+            };
+            assert_eq!(
+                engine.peer_for_endpoint_ip_port(roam_ep.ip(), roam_ep.port()),
+                Some(*pk),
+                "peer {idx} must be indexed at its carried roamed endpoint"
+            );
+            assert_eq!(
+                engine.peer_for_endpoint_ip_port(cfg_ep.ip(), cfg_ep.port()),
+                None,
+                "peer {idx} stale configured endpoint must be replaced in the index"
+            );
+        }
+
+        // Re-seeding identical live endpoints must be a zero-publication no-op.
+        engine.reset_endpoint_index_stats_for_test();
+        engine.seed_live_endpoints(&snapshot);
+        let (noop_pubs, noop_entries) = engine.endpoint_index_stats_for_test();
+        (seed_pubs, seed_entries, noop_pubs, noop_entries)
+    };
+
+    let (pubs_64, entries_64, noop_pubs_64, noop_entries_64) = run_scale(64);
+    assert_eq!(
+        pubs_64, 1,
+        "64 roamed peers must publish endpoint index once"
+    );
+    assert_eq!(
+        entries_64, 64,
+        "64 roamed peers must write exactly 64 entries"
+    );
+    assert_eq!(noop_pubs_64, 0);
+    assert_eq!(noop_entries_64, 0);
+
+    let (pubs_1024, entries_1024, noop_pubs_1024, noop_entries_1024) = run_scale(1024);
+    assert_eq!(
+        pubs_1024, 1,
+        "1024 roamed peers must publish endpoint index once, not 1024 times"
+    );
+    assert_eq!(
+        entries_1024, 1024,
+        "1024 roamed peers must scale linearly (1024 entries), not quadratically (1M+)"
+    );
+    assert_eq!(noop_pubs_1024, 0);
+    assert_eq!(noop_entries_1024, 0);
+}
+
+/// #19782: batched `seed_live_endpoints` must preserve #14640/#15950/#17774
+/// semantics: unchanged configured endpoints carry roams (including v4-mapped
+/// canonicalization and shared-underlay table ordering/min PMTU), while edited
+/// configured endpoints or hostnames drop stale live endpoints.
+#[test]
+fn seed_live_endpoints_preserves_roams_and_excludes_edited_19782() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    let (local_priv, _) = keypair();
+    let (_, a_pub) = keypair();
+    let (_, b_pub) = keypair();
+    let (_, c_pub) = keypair();
+    let (_, d_pub) = keypair();
+
+    let shared_roam: SocketAddr = "203.0.113.50:51820".parse().unwrap();
+    let a_cfg: SocketAddr = "198.51.100.1:51820".parse().unwrap();
+    let b_cfg: SocketAddr = "198.51.100.2:51820".parse().unwrap();
+    let c_old_cfg: SocketAddr = "198.51.100.3:51820".parse().unwrap();
+    let c_new_cfg: SocketAddr = "198.51.100.33:51820".parse().unwrap();
+    let c_stale_roam: SocketAddr = "203.0.113.99:51820".parse().unwrap();
+    let d_stale_roam: SocketAddr = "203.0.113.100:51820".parse().unwrap();
+
+    // Build fresh engine after an identity edit (C's configured endpoint changed;
+    // D's endpoint_host changed; A and B unchanged).
+    let engine = WgEngine::new(WgEngineConfig {
+        local_private_key: local_priv.into(),
+        listen_port: 51820,
+        peers: vec![
+            WgPeerConfig {
+                pubkey: a_pub,
+                endpoint: Some(a_cfg),
+                endpoint_host: None,
+                persistent_keepalive: 0,
+                allowed_ips: vec!["10.0.1.0/24".parse().unwrap()],
+                preshared_key: [0u8; 32].into(),
+            },
+            WgPeerConfig {
+                pubkey: b_pub,
+                endpoint: Some(b_cfg),
+                endpoint_host: None,
+                persistent_keepalive: 0,
+                allowed_ips: vec!["10.0.2.0/24".parse().unwrap()],
+                preshared_key: [0u8; 32].into(),
+            },
+            WgPeerConfig {
+                pubkey: c_pub,
+                endpoint: Some(c_new_cfg),
+                endpoint_host: None,
+                persistent_keepalive: 0,
+                allowed_ips: vec!["10.0.3.0/24".parse().unwrap()],
+                preshared_key: [0u8; 32].into(),
+            },
+            WgPeerConfig {
+                pubkey: d_pub,
+                endpoint: None,
+                endpoint_host: Some("new.example.test:51820".to_string()),
+                persistent_keepalive: 0,
+                allowed_ips: vec!["10.0.4.0/24".parse().unwrap()],
+                preshared_key: [0u8; 32].into(),
+            },
+        ],
+    });
+    engine.reset_endpoint_index_stats_for_test();
+
+    // Feed B before A (reversed snapshot order) and use v4-mapped IPv6 for A
+    // to prove canonicalization + ascending table_index preservation.
+    let a_mapped_roam: SocketAddr = "[::ffff:203.0.113.50]:51820".parse().unwrap();
+    engine.seed_live_endpoints(&[
+        (b_pub, Some(b_cfg), None, shared_roam),
+        (a_pub, Some(a_cfg), None, a_mapped_roam),
+        (c_pub, Some(c_old_cfg), None, c_stale_roam),
+        (
+            d_pub,
+            None,
+            Some("old.example.test:51820".to_string()),
+            d_stale_roam,
+        ),
+    ]);
+
+    let (pubs, entries) = engine.endpoint_index_stats_for_test();
+    assert_eq!(pubs, 1);
+    assert_eq!(entries, 3, "only A, B, and C have effective endpoints");
+
+    // A precedes B in PeerTable, so shared_roam quote lookup must resolve A first.
+    assert_eq!(
+        engine.peer_for_endpoint_ip_port(shared_roam.ip(), shared_roam.port()),
+        Some(a_pub)
+    );
+    assert_eq!(
+        engine.peer_for_dest(IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1))),
+        Some((a_pub, Some(a_mapped_roam)))
+    );
+    assert_eq!(
+        engine.peer_for_dest(IpAddr::V4(Ipv4Addr::new(10, 0, 2, 1))),
+        Some((b_pub, Some(shared_roam)))
+    );
+
+    // Shared underlay IP PMTU returns the minimum across both A and B.
+    engine.note_peer_pmtu(&a_pub, 1420, false, 1500, 1_000);
+    engine.note_peer_pmtu(&b_pub, 1380, false, 1500, 1_000);
+    assert_eq!(
+        engine.learned_pmtu_for_endpoint_ip(shared_roam.ip(), 2_000),
+        Some(1380)
+    );
+
+    // Edited configured endpoint C keeps c_new_cfg, dropping c_stale_roam.
+    assert_eq!(
+        engine.peer_for_dest(IpAddr::V4(Ipv4Addr::new(10, 0, 3, 1))),
+        Some((c_pub, Some(c_new_cfg)))
+    );
+    assert_eq!(
+        engine.peer_for_endpoint_ip_port(c_new_cfg.ip(), c_new_cfg.port()),
+        Some(c_pub)
+    );
+    assert_eq!(
+        engine.peer_for_endpoint_ip_port(c_stale_roam.ip(), c_stale_roam.port()),
+        None
+    );
+
+    // Edited hostname D drops d_stale_roam.
+    assert_eq!(
+        engine.peer_for_dest(IpAddr::V4(Ipv4Addr::new(10, 0, 4, 1))),
+        Some((d_pub, None))
+    );
+    assert_eq!(
+        engine.peer_for_endpoint_ip_port(d_stale_roam.ip(), d_stale_roam.port()),
+        None
     );
 }
