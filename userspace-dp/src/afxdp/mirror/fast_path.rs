@@ -1,13 +1,14 @@
 use super::*;
 
-/// #15114: put a mirror clone on the OUTPUT unit's VLAN, not the ingress one.
-/// The clone is transmitted on the analyzer parent binding
-/// (`resolve_tx_binding_ifindex(output_ifindex)`), so its outer 802.1Q tag
-/// must carry `forwarding.egress_tx_vlan_id(output_ifindex)` — the same VID
-/// the forward-path frame builder stamps for that egress. VID 0 (untagged
-/// or native-VLAN output) strips any ingress tag; a tagged output rewrites
-/// the VID of an existing single tag (preserving PCP/DEI) or pushes one onto
-/// an untagged frame. Returns `None` for a frame too short to hold the L2
+/// #15114/#19695: put a mirror clone on the OUTPUT unit's VLAN (or stacked
+/// 802.1ad QinQ tag pair), not the ingress one. The clone is transmitted on
+/// the analyzer parent binding (`resolve_tx_binding_ifindex(output_ifindex)`),
+/// so its L2 tags must match either `forwarding.parity.qinq_egress_tag(output_ifindex)`
+/// (stacked 22-byte S-TAG + C-TAG header) or `forwarding.egress_tx_vlan_id(output_ifindex)`
+/// — the same L2 framing the forward-path builder stamps for that egress.
+/// VID 0 (untagged or native-VLAN output) strips any ingress single or double
+/// tag; a tagged output rewrites/replaces any existing tag(s) or pushes one
+/// onto an untagged frame. Returns `None` for a frame too short to hold the L2
 /// header the rewrite needs — the caller drops it (`NoFrame`) rather than
 /// emitting it on the wrong VLAN.
 fn mirror_output_frame<'a>(
@@ -16,15 +17,38 @@ fn mirror_output_frame<'a>(
     frame: &'a [u8],
 ) -> Option<std::borrow::Cow<'a, [u8]>> {
     use crate::afxdp::ethernet::{ETHERTYPE_VLAN, ETHERTYPE_VLAN_8021AD};
-    let target_vid = forwarding.egress_tx_vlan_id(output_ifindex) & 0x0fff;
     if frame.len() < 14 {
         return None;
     }
+    if let Some(qinq) = forwarding.parity.qinq_egress_tag(output_ifindex) {
+        if qinq.outer_vlan_id > 0 && qinq.inner_vlan_id > 0 {
+            let tags = crate::afxdp::frame::qinq::parse_ethernet_tags(frame)?;
+            if tags.l3_offset == 14 && !matches!(tags.inner_ethertype, 0x0800 | 0x86dd | 0x0806) {
+                return None;
+            }
+            let payload = &frame[tags.l3_offset..];
+            let mut out = vec![0u8; 22 + payload.len()];
+            let dst_mac: [u8; 6] = frame[0..6].try_into().ok()?;
+            let src_mac: [u8; 6] = frame[6..12].try_into().ok()?;
+            crate::afxdp::frame::qinq::write_eth_header_qinq_slice(
+                &mut out[..22],
+                dst_mac,
+                src_mac,
+                qinq,
+                tags.inner_ethertype,
+            )?;
+            out[22..].copy_from_slice(payload);
+            return Some(std::borrow::Cow::Owned(out));
+        }
+    }
+    let target_vid = forwarding.egress_tx_vlan_id(output_ifindex) & 0x0fff;
     let ether_type = u16::from_be_bytes([frame[12], frame[13]]);
     let tagged = matches!(ether_type, ETHERTYPE_VLAN | ETHERTYPE_VLAN_8021AD);
     if tagged && frame.len() < 18 {
         return None;
     }
+    let double_tagged =
+        tagged && frame.len() >= 22 && u16::from_be_bytes([frame[16], frame[17]]) == ETHERTYPE_VLAN;
     // A tag push must splice before a real Ethernet payload; frames that do
     // not parse as IPv4/IPv6/ARP after any single tag are refused rather than
     // mutated into the output VLAN. VID rewrites, strips, and the
@@ -33,22 +57,37 @@ fn mirror_output_frame<'a>(
     if target_vid > 0 && !tagged && !matches!(ether_type, 0x0800 | 0x86dd | 0x0806) {
         return None;
     }
-    match (tagged, target_vid) {
-        (false, 0) => Some(std::borrow::Cow::Borrowed(frame)),
-        (true, 0) => {
+    match (tagged, double_tagged, target_vid) {
+        (false, _, 0) => Some(std::borrow::Cow::Borrowed(frame)),
+        (true, true, 0) => {
+            let mut out = Vec::with_capacity(frame.len() - 8);
+            out.extend_from_slice(&frame[..12]);
+            out.extend_from_slice(&frame[20..]);
+            Some(std::borrow::Cow::Owned(out))
+        }
+        (true, true, vid) => {
+            let mut out = Vec::with_capacity(frame.len() - 4);
+            out.extend_from_slice(&frame[..12]);
+            out.extend_from_slice(&ETHERTYPE_VLAN.to_be_bytes());
+            let tci = (u16::from_be_bytes([frame[14], frame[15]]) & 0xf000) | vid;
+            out.extend_from_slice(&tci.to_be_bytes());
+            out.extend_from_slice(&frame[20..]);
+            Some(std::borrow::Cow::Owned(out))
+        }
+        (true, false, 0) => {
             let mut out = Vec::with_capacity(frame.len() - 4);
             out.extend_from_slice(&frame[..12]);
             out.extend_from_slice(&frame[16..]);
             Some(std::borrow::Cow::Owned(out))
         }
-        (true, vid) => {
+        (true, false, vid) => {
             let mut out = frame.to_vec();
             out[12..14].copy_from_slice(&ETHERTYPE_VLAN.to_be_bytes());
             let tci = (u16::from_be_bytes([out[14], out[15]]) & 0xf000) | vid;
             out[14..16].copy_from_slice(&tci.to_be_bytes());
             Some(std::borrow::Cow::Owned(out))
         }
-        (false, vid) => {
+        (false, _, vid) => {
             let mut out = Vec::with_capacity(frame.len() + 4);
             out.extend_from_slice(&frame[..12]);
             out.extend_from_slice(&ETHERTYPE_VLAN.to_be_bytes());

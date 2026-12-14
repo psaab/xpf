@@ -1984,3 +1984,278 @@ fn resolve_mirror_config_with_logical_fast_exits_when_empty_and_matches_full_loo
         Some(cfg)
     );
 }
+
+#[test]
+fn qinq_mirror_output_emits_stacked_tags_and_enforces_tx_frame_capacity_19695() {
+    use crate::afxdp::frame::qinq::{ETHERTYPE_8021AD, ETHERTYPE_8021Q, parse_ethernet_tags};
+    use crate::afxdp::types::QinqEgressTag;
+
+    const ANALYZER_QINQ_IFINDEX: i32 = 300;
+    const ANALYZER_BIND_IFINDEX: i32 = 30;
+    const ANALYZER_UNTAGGED_IFINDEX: i32 = 301;
+    const ANALYZER_SINGLE_IFINDEX: i32 = 302;
+
+    let mut forwarding = ForwardingState::default();
+    forwarding.egress.insert(
+        ANALYZER_QINQ_IFINDEX,
+        EgressInterface {
+            bind_ifindex: ANALYZER_BIND_IFINDEX,
+            vlan_id: 100,
+            mtu: 1500,
+            src_mac: [0x02, 0xbf, 0x72, 0x00, 0x30, 0x01],
+            zone_id: 1,
+            redundancy_group: 0,
+            primary_v4: None,
+            primary_v6: None,
+        },
+    );
+    forwarding.parity.qinq_egress.insert(
+        ANALYZER_QINQ_IFINDEX,
+        QinqEgressTag {
+            outer_tpid: ETHERTYPE_8021AD,
+            outer_vlan_id: 100,
+            inner_vlan_id: 200,
+        },
+    );
+    forwarding.egress.insert(
+        ANALYZER_UNTAGGED_IFINDEX,
+        EgressInterface {
+            bind_ifindex: ANALYZER_BIND_IFINDEX,
+            vlan_id: 0,
+            mtu: 1500,
+            src_mac: [0x02, 0xbf, 0x72, 0x00, 0x30, 0x01],
+            zone_id: 1,
+            redundancy_group: 0,
+            primary_v4: None,
+            primary_v6: None,
+        },
+    );
+    forwarding.egress.insert(
+        ANALYZER_SINGLE_IFINDEX,
+        EgressInterface {
+            bind_ifindex: ANALYZER_BIND_IFINDEX,
+            vlan_id: 77,
+            mtu: 1500,
+            src_mac: [0x02, 0xbf, 0x72, 0x00, 0x30, 0x01],
+            zone_id: 1,
+            redundancy_group: 0,
+            primary_v4: None,
+            primary_v6: None,
+        },
+    );
+
+    // Build untagged IPv4 frame (14B L2 + 24B L3/payload).
+    let mut untagged = Vec::new();
+    untagged.extend_from_slice(&[0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    untagged.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
+    untagged.extend_from_slice(&0x0800u16.to_be_bytes());
+    let l3_payload = b"\x45\x00\x00\x18\x00\x00\x00\x00\x40\x11\x00\x00\x0a\x00\x01\x01\x0a\x00\x02\x02test";
+    untagged.extend_from_slice(l3_payload);
+
+    // Build single-tagged ingress frame (VID 50).
+    let mut single_in = Vec::new();
+    single_in.extend_from_slice(&untagged[..12]);
+    single_in.extend_from_slice(&ETHERTYPE_8021Q.to_be_bytes());
+    single_in.extend_from_slice(&50u16.to_be_bytes());
+    single_in.extend_from_slice(&untagged[12..]);
+
+    // Build QinQ ingress frame (S-TAG 0x88a8/500, C-TAG 0x8100/600).
+    let mut qinq_in = Vec::new();
+    qinq_in.extend_from_slice(&untagged[..12]);
+    qinq_in.extend_from_slice(&ETHERTYPE_8021AD.to_be_bytes());
+    qinq_in.extend_from_slice(&500u16.to_be_bytes());
+    qinq_in.extend_from_slice(&ETHERTYPE_8021Q.to_be_bytes());
+    qinq_in.extend_from_slice(&600u16.to_be_bytes());
+    qinq_in.extend_from_slice(&untagged[12..]);
+
+    let meta = ForwardPacketMeta::default();
+    let qinq_cfg = MirrorRuntimeConfig {
+        output_ifindex: ANALYZER_QINQ_IFINDEX,
+        rate: 1,
+    };
+
+    // 1. Same-worker path emits exact 22-byte QinQ stacked header for untagged, single-tag, and QinQ ingress.
+    for (label, input) in [
+        ("untagged", &untagged),
+        ("single", &single_in),
+        ("qinq", &qinq_in),
+    ] {
+        let mut b_in = BindingWorker::new_for_mirror_test(0, 0, 10, 0);
+        let mut b_out = BindingWorker::new_for_mirror_test(1, 0, ANALYZER_BIND_IFINDEX, 0);
+        let mut right = vec![b_out];
+        let lookup = WorkerBindingLookup::from_bindings(&[
+            BindingWorker::new_for_mirror_test(0, 0, 10, 0),
+            BindingWorker::new_for_mirror_test(1, 0, ANALYZER_BIND_IFINDEX, 0),
+        ]);
+        let res = enqueue_mirror_clone(
+            &mut [],
+            0,
+            &mut b_in,
+            &mut right,
+            &lookup,
+            &MirrorTargetMap::default(),
+            &forwarding,
+            qinq_cfg,
+            0,
+            input,
+            meta,
+            None,
+            1_000,
+        );
+        assert_eq!(res, MirrorCloneResult::Enqueued, "same-worker {label}");
+        b_out = right.pop().unwrap();
+        let prep = b_out
+            .tx_pipeline
+            .pending_tx_prepared
+            .pop_front()
+            .expect("prepared clone");
+        let bytes = b_out
+            .umem
+            .area()
+            .slice(prep.offset as usize, prep.len as usize)
+            .expect("umem bytes");
+        assert_eq!(bytes.len(), 22 + l3_payload.len(), "{label} length");
+        let parsed = parse_ethernet_tags(bytes).expect("valid QinQ tags");
+        assert_eq!(parsed.l3_offset, 22);
+        assert_eq!(parsed.outer_tpid, ETHERTYPE_8021AD);
+        assert_eq!(parsed.outer_vlan_id, 100);
+        assert_eq!(parsed.inner_vlan_id, 200);
+        assert_eq!(parsed.inner_ethertype, 0x0800);
+        assert_eq!(&bytes[22..], l3_payload);
+    }
+
+    // 2. Cross-worker path emits exact 22-byte QinQ stacked header.
+    let target_live = Arc::new(BindingLiveState::new());
+    let mut mirror_targets = MirrorTargetMap::default();
+    mirror_targets.insert(
+        &BindingIdentity {
+            slot: 2,
+            queue_id: 0,
+            worker_id: 1,
+            interface: Arc::<str>::from("mirror-qinq"),
+            ifindex: ANALYZER_BIND_IFINDEX,
+        },
+        Arc::clone(&target_live),
+    );
+    let xw_res = enqueue_mirror_clone_to_live(
+        &mirror_targets,
+        &forwarding,
+        qinq_cfg,
+        ANALYZER_BIND_IFINDEX,
+        0,
+        &untagged,
+        meta,
+        None,
+        None,
+        1_000,
+    );
+    assert_eq!(xw_res, MirrorCloneResult::Enqueued);
+    let mut drained = std::collections::VecDeque::new();
+    unsafe { target_live.take_pending_tx_into(&mut drained) };
+    assert_eq!(drained.len(), 1);
+    let xw_bytes = &drained[0].bytes;
+    let parsed = parse_ethernet_tags(xw_bytes).expect("valid cross-worker QinQ tags");
+    assert_eq!(parsed.l3_offset, 22);
+    assert_eq!(parsed.outer_tpid, ETHERTYPE_8021AD);
+    assert_eq!(parsed.outer_vlan_id, 100);
+    assert_eq!(parsed.inner_vlan_id, 200);
+    assert_eq!(&xw_bytes[22..], l3_payload);
+
+    // 3. Near-MTU untagged frame (tx_frame_capacity() - 4) grows by +8 on QinQ output
+    //    and MUST be rejected cleanly as NoFrame on both same-worker and cross-worker paths.
+    let mut near_mtu = vec![0u8; tx_frame_capacity() - 4];
+    near_mtu[0..14].copy_from_slice(&untagged[0..14]);
+    let mut b_in = BindingWorker::new_for_mirror_test(0, 0, 10, 0);
+    let mut right = vec![BindingWorker::new_for_mirror_test(
+        1,
+        0,
+        ANALYZER_BIND_IFINDEX,
+        0,
+    )];
+    let lookup = WorkerBindingLookup::from_bindings(&[
+        BindingWorker::new_for_mirror_test(0, 0, 10, 0),
+        BindingWorker::new_for_mirror_test(1, 0, ANALYZER_BIND_IFINDEX, 0),
+    ]);
+    assert_eq!(
+        enqueue_mirror_clone(
+            &mut [],
+            0,
+            &mut b_in,
+            &mut right,
+            &lookup,
+            &MirrorTargetMap::default(),
+            &forwarding,
+            qinq_cfg,
+            0,
+            &near_mtu,
+            meta,
+            None,
+            1_000,
+        ),
+        MirrorCloneResult::NoFrame
+    );
+    assert_eq!(
+        enqueue_mirror_clone_to_live(
+            &mirror_targets,
+            &forwarding,
+            qinq_cfg,
+            ANALYZER_BIND_IFINDEX,
+            0,
+            &near_mtu,
+            meta,
+            None,
+            None,
+            1_000,
+        ),
+        MirrorCloneResult::NoFrame
+    );
+
+    // 4. QinQ ingress -> untagged / single-tag analyzer strips/replaces both tags cleanly.
+    let untag_cfg = MirrorRuntimeConfig {
+        output_ifindex: ANALYZER_UNTAGGED_IFINDEX,
+        rate: 1,
+    };
+    assert_eq!(
+        enqueue_mirror_clone_to_live(
+            &mirror_targets,
+            &forwarding,
+            untag_cfg,
+            ANALYZER_BIND_IFINDEX,
+            0,
+            &qinq_in,
+            meta,
+            None,
+            None,
+            1_000,
+        ),
+        MirrorCloneResult::Enqueued
+    );
+    let single_cfg = MirrorRuntimeConfig {
+        output_ifindex: ANALYZER_SINGLE_IFINDEX,
+        rate: 1,
+    };
+    assert_eq!(
+        enqueue_mirror_clone_to_live(
+            &mirror_targets,
+            &forwarding,
+            single_cfg,
+            ANALYZER_BIND_IFINDEX,
+            0,
+            &qinq_in,
+            meta,
+            None,
+            None,
+            1_000,
+        ),
+        MirrorCloneResult::Enqueued
+    );
+    drained.clear();
+    unsafe { target_live.take_pending_tx_into(&mut drained) };
+    assert_eq!(drained.len(), 2);
+    assert_eq!(drained[0].bytes.as_slice(), untagged.as_slice());
+    let single_parsed = parse_ethernet_tags(&drained[1].bytes).expect("single tag");
+    assert_eq!(single_parsed.l3_offset, 18);
+    assert_eq!(single_parsed.outer_vlan_id, 77);
+    assert_eq!(single_parsed.inner_vlan_id, 0);
+    assert_eq!(&drained[1].bytes[18..], l3_payload);
+}
