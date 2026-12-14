@@ -526,8 +526,85 @@ func poolPortRangeV4(pool *config.NATPool) (uint16, uint16, bool) {
 // of each address, so BOTH modes dedupe first-occurrence. IPv6 entries are
 // skipped in both modes; membership comes from config.SourceNATPoolMembers,
 // preserving the singular-then-repeated order shipped to the dataplane.
+type v4ExcludeRange struct {
+	lo, hi uint32
+}
+
+// parseV4ExcludeRanges parses pool.ExcludeAddresses using the same grammar as
+// userspace-dp/src/nat/source/cgnat.rs (single IP, canonical CIDR prefix, or
+// "lo to hi" range). Returns an error if any exclusion entry is malformed so
+// lookups fail closed in parity with Rust's InvalidPool verdict (#19739).
+func parseV4ExcludeRanges(excludeAddrs []string) ([]v4ExcludeRange, *LookupError) {
+	if len(excludeAddrs) == 0 {
+		return nil, nil
+	}
+	v4ToU32 := func(a netip.Addr) uint32 {
+		b := a.As4()
+		return uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
+	}
+	var out []v4ExcludeRange
+	for _, raw := range excludeAddrs {
+		s := strings.TrimSpace(raw)
+		if loStr, hiStr, ok := strings.Cut(s, " to "); ok {
+			lo, e1 := netip.ParseAddr(strings.TrimSpace(loStr))
+			hi, e2 := netip.ParseAddr(strings.TrimSpace(hiStr))
+			if e1 != nil || e2 != nil || lo.Is4() != hi.Is4() || lo.Compare(hi) > 0 {
+				return nil, lerrf(ErrCodeNotDeterministic, "invalid pool exclude range %q", raw)
+			}
+			if lo.Is4() {
+				out = append(out, v4ExcludeRange{lo: v4ToU32(lo), hi: v4ToU32(hi)})
+			}
+			continue
+		}
+		if strings.Contains(s, "/") {
+			p, err := netip.ParsePrefix(s)
+			if err != nil {
+				return nil, lerrf(ErrCodeNotDeterministic, "invalid pool exclude prefix %q", raw)
+			}
+			if p.Addr().Is4() {
+				bits := p.Bits()
+				lo := v4ToU32(p.Masked().Addr())
+				var hostMask uint32
+				if bits == 0 {
+					hostMask = ^uint32(0)
+				} else {
+					hostMask = (uint32(1) << (32 - bits)) - 1
+				}
+				out = append(out, v4ExcludeRange{lo: lo, hi: lo | hostMask})
+			}
+			continue
+		}
+		a, err := netip.ParseAddr(s)
+		if err != nil {
+			return nil, lerrf(ErrCodeNotDeterministic, "invalid pool exclude address %q", raw)
+		}
+		if a.Is4() {
+			v := v4ToU32(a)
+			out = append(out, v4ExcludeRange{lo: v, hi: v})
+		}
+	}
+	return out, nil
+}
+
+func isV4Excluded(v uint32, ranges []v4ExcludeRange) bool {
+	for _, r := range ranges {
+		if v >= r.lo && v <= r.hi {
+			return true
+		}
+	}
+	return false
+}
+
 func expandPoolV4(pool *config.NATPool, mode Mode) ([]net.IP, *LookupError) {
 	addrs := config.SourceNATPoolMembers(pool)
+	var exclRanges []v4ExcludeRange
+	if mode == ModeV4 && pool != nil && len(pool.ExcludeAddresses) > 0 {
+		var lerr *LookupError
+		exclRanges, lerr = parseV4ExcludeRanges(pool.ExcludeAddresses)
+		if lerr != nil {
+			return nil, lerr
+		}
+	}
 
 	var out []net.IP
 	// #14623/#14624: first-occurrence dedupe in BOTH modes — mode 1 mirrors
@@ -543,6 +620,9 @@ func expandPoolV4(pool *config.NATPool, mode Mode) ([]net.IP, *LookupError) {
 			return
 		}
 		seen[v] = struct{}{}
+		if isV4Excluded(v, exclRanges) {
+			return
+		}
 		out = append(out, bigEndianPoolUint32ToIP(v))
 	}
 	for _, a := range addrs {
