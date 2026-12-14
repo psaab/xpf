@@ -74,12 +74,13 @@ type Controller struct {
 	opMu sync.Mutex
 	mu   sync.Mutex
 
-	cfg          *config.TailscaleConfig
-	dp           DataplaneClient
-	routes       RouteManager
-	policy       PolicyChecker
-	control      ControlClient
-	derp         *DERPRelay
+	cfg              *config.TailscaleConfig
+	dp               DataplaneClient
+	routes           RouteManager
+	policy           PolicyChecker
+	control          ControlClient
+	controlServerURL string
+	derp             *DERPRelay
 	controlNewFn func(loginServer string) ControlClient
 	discoSendFn  DiscoSender
 	nowFn        func() time.Time
@@ -241,6 +242,7 @@ func (c *Controller) Reconcile(ctx context.Context, cfg *config.TailscaleConfig,
 	dp := c.dp
 	routes := c.routes
 	ctrl := c.control
+	ctrlURL := c.controlServerURL
 	wasRegistered := c.registered
 	wasDPActive := c.dataplaneActive
 	prevAuthKeyHash := c.lastAuthKeyHash
@@ -332,12 +334,15 @@ func (c *Controller) Reconcile(ctx context.Context, cfg *config.TailscaleConfig,
 	}
 
 	// Active node: initialize control client if login-server changed or unset.
+	// Compare against controlServerURL independently of prevCfg so a Stop/re-enable
+	// cycle onto a different server can never reuse the previous client (#19613).
 	needReregister := !wasRegistered || prevCfg == nil || registrationConfigChanged(prevCfg, nextCfg)
-	if ctrl == nil || (prevCfg != nil && prevCfg.LoginServer != nextCfg.LoginServer) {
+	if ctrl == nil || ctrlURL != nextCfg.LoginServer {
 		ctrl = controlNewFn(nextCfg.LoginServer)
 		needReregister = true
 		c.mu.Lock()
 		c.control = ctrl
+		c.controlServerURL = nextCfg.LoginServer
 		c.registered = false
 		c.mu.Unlock()
 	}
@@ -598,6 +603,8 @@ func (c *Controller) stopOp(ctx context.Context) error {
 	c.dataplaneActive = false
 	c.haActive = false
 	c.cfg = nil
+	c.control = nil
+	c.controlServerURL = ""
 	c.peers = nil
 	c.selfIPs = nil
 	c.advertised = nil
