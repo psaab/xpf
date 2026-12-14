@@ -2,6 +2,7 @@ package lb
 
 import (
 	"errors"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -538,6 +539,128 @@ func TestManagerCommittedSeedChangesReflectUnderLiveAgent19719(t *testing.T) {
 	be11After := mgr.EffectiveProgram().VIPs[0].Backends[0]
 	if be11After.TargetPort != 0 || be11After.MAC != "" || be11After.EgressIfIndex != 0 {
 		t.Fatalf("removing static seed must clear previously inherited fields, got %+v", be11After)
+	}
+}
+
+func TestManagerVIPFamilyChangePrunesIncompatibleOverlay19720(t *testing.T) {
+	// Enforce the exact userspace-dp whole-program family-match invariant.
+	var lastPushed Program
+	mgr := New(func(p Program) error {
+		for _, v := range p.VIPs {
+			va, err := netip.ParseAddr(v.Address)
+			if err != nil {
+				return err
+			}
+			va = va.Unmap()
+			for _, b := range v.Backends {
+				ba, err := netip.ParseAddr(b.Address)
+				if err != nil {
+					return err
+				}
+				if ba.Unmap().Is4() != va.Is4() {
+					return errors.New("VIP backend family mismatch")
+				}
+			}
+		}
+		lastPushed = p
+		return nil
+	}, nil)
+
+	cfgV4 := &config.LoadBalancerConfig{
+		VIPs: map[string]*config.LoadBalancerVIP{
+			"web": {
+				Name:     "web",
+				Address:  "203.0.113.10",
+				Protocol: "tcp",
+				Port:     443,
+				Mode:     "dnat",
+				Backends: []*config.LoadBalancerBackend{
+					{Address: "10.0.1.11", Weight: 100, HasWeight: true},
+				},
+			},
+			"api": {
+				Name:     "api",
+				Address:  "203.0.113.20",
+				Protocol: "tcp",
+				Port:     8080,
+				Mode:     "dnat",
+				Backends: []*config.LoadBalancerBackend{
+					{Address: "10.0.2.21", Weight: 100, HasWeight: true},
+				},
+			},
+		},
+	}
+	if err := mgr.SetConfig(cfgV4); err != nil {
+		t.Fatalf("SetConfig(v4): %v", err)
+	}
+	if err := mgr.RegisterAgent("hc-1", 30); err != nil {
+		t.Fatalf("RegisterAgent: %v", err)
+	}
+	if err := mgr.SyncBackends("hc-1", "web", []BackendInput{
+		{Address: "10.0.1.50", Weight: 100},
+	}); err != nil {
+		t.Fatalf("SyncBackends(v4): %v", err)
+	}
+
+	// Change "web" from IPv4 -> IPv6 alongside an unrelated update to "api".
+	// Incompatible IPv4 overlay on "web" MUST be pruned so the full program applies immediately.
+	cfgV6 := &config.LoadBalancerConfig{
+		VIPs: map[string]*config.LoadBalancerVIP{
+			"web": {
+				Name:     "web",
+				Address:  "2001:db8:2::443",
+				Protocol: "tcp",
+				Port:     443,
+				Mode:     "dnat",
+				Backends: []*config.LoadBalancerBackend{
+					{Address: "2001:db8:be::11", Weight: 100, HasWeight: true},
+				},
+			},
+			"api": {
+				Name:     "api",
+				Address:  "203.0.113.20",
+				Protocol: "tcp",
+				Port:     8443,
+				Mode:     "dnat",
+				Backends: []*config.LoadBalancerBackend{
+					{Address: "10.0.2.22", Weight: 100, HasWeight: true},
+				},
+			},
+		},
+	}
+	if err := mgr.SetConfig(cfgV6); err != nil {
+		t.Fatalf("SetConfig(v4->v6) must prune incompatible overlay and apply: %v", err)
+	}
+
+	st := mgr.State()
+	web := findVIP(t, st, "web")
+	if web.Address != "2001:db8:2::443" || web.Source != "static-seed" || len(web.Backends) != 1 || web.Backends[0].Address != "2001:db8:be::11" {
+		t.Fatalf("expected web to fall back to IPv6 static seed, got %+v", web)
+	}
+	api := findVIP(t, st, "api")
+	if api.Port != 8443 || len(api.Backends) != 1 || api.Backends[0].Address != "10.0.2.22" {
+		t.Fatalf("expected unrelated api VIP update to apply, got %+v", api)
+	}
+	agents := mgr.Agents()
+	if len(agents) != 1 || agents[0].VIPs != 0 || agents[0].Backends != 0 {
+		t.Fatalf("expected incompatible overlay pruned from agent accounting, got %+v", agents)
+	}
+	if len(lastPushed.VIPs) != 2 {
+		t.Fatalf("expected full 2-VIP program pushed, got %+v", lastPushed)
+	}
+
+	// Reverse direction: sync IPv6 overlay on "web", then flip back to IPv4.
+	if err := mgr.SyncBackends("hc-1", "web", []BackendInput{
+		{Address: "2001:db8:be::99", Weight: 100},
+	}); err != nil {
+		t.Fatalf("SyncBackends(v6): %v", err)
+	}
+	if err := mgr.SetConfig(cfgV4); err != nil {
+		t.Fatalf("SetConfig(v6->v4) must prune incompatible overlay and apply: %v", err)
+	}
+	webBack := findVIP(t, mgr.State(), "web")
+	if webBack.Address != "203.0.113.10" || webBack.Source != "static-seed" || len(webBack.Backends) != 1 || webBack.Backends[0].Address != "10.0.1.11" {
+		t.Fatalf("expected web to fall back to IPv4 static seed, got %+v", webBack)
 	}
 }
 

@@ -180,16 +180,41 @@ func (m *Manager) now() time.Time {
 func (m *Manager) SetConfig(cfg *config.LoadBalancerConfig) error {
 	m.mu.Lock()
 	m.cfg = cloneConfig(cfg)
-	// Prune agent entries for VIPs that were deleted from config.
+	// Prune agent entries for VIPs that were deleted from config or whose
+	// address family changed so incompatible overlays never poison the whole
+	// dataplane program (#19720).
 	if m.cfg == nil || len(m.cfg.VIPs) == 0 {
 		for _, a := range m.agents {
 			clear(a.backends)
 		}
 	} else {
 		for _, a := range m.agents {
-			for vipName := range a.backends {
-				if _, ok := m.cfg.VIPs[vipName]; !ok {
+			for vipName, bes := range a.backends {
+				vip, ok := m.cfg.VIPs[vipName]
+				if !ok || vip == nil {
 					delete(a.backends, vipName)
+					continue
+				}
+				vipAddr, err := netip.ParseAddr(strings.TrimSpace(vip.Address))
+				if err != nil {
+					delete(a.backends, vipName)
+					continue
+				}
+				vipAddr = vipAddr.Unmap()
+				var kept []agentBackendSpec
+				for _, b := range bes {
+					beAddr, err := netip.ParseAddr(strings.TrimSpace(b.Address))
+					if err != nil {
+						continue
+					}
+					if beAddr.Unmap().Is4() == vipAddr.Is4() {
+						kept = append(kept, b)
+					}
+				}
+				if len(kept) == 0 {
+					delete(a.backends, vipName)
+				} else if len(kept) != len(bes) {
+					a.backends[vipName] = kept
 				}
 			}
 		}
@@ -599,6 +624,11 @@ func effectiveBackendsForVIPPure(
 	agents map[string]map[string][]agentBackendSpec,
 	ifIndexes map[string]int32,
 ) ([]ProgramBackend, string) {
+	vipAddr, vipAddrErr := netip.ParseAddr(strings.TrimSpace(vip.Address))
+	if vipAddrErr == nil {
+		vipAddr = vipAddr.Unmap()
+	}
+
 	seedByAddr := make(map[string]*config.LoadBalancerBackend, len(vip.Backends))
 	for _, sb := range vip.Backends {
 		if sb != nil {
@@ -610,6 +640,12 @@ func effectiveBackendsForVIPPure(
 	for _, aBackends := range agents {
 		if bes := aBackends[vipName]; len(bes) > 0 {
 			for _, b := range bes {
+				if vipAddrErr == nil {
+					beAddr, err := netip.ParseAddr(strings.TrimSpace(b.Address))
+					if err != nil || beAddr.Unmap().Is4() != vipAddr.Is4() {
+						continue
+					}
+				}
 				tp := b.TargetPort
 				mac := b.MAC
 				var iface string
