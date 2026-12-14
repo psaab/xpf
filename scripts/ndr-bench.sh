@@ -46,7 +46,7 @@ usage() {
 
 Options:
   --sink CMD             Sink command (must include -json)
-  --gen CMD              Generator command (must include {PPS} and -json; optional {SIZE})
+  --gen CMD              Generator command (must include {PPS} and -json; {SIZE} required for multiple --profiles)
   --profiles LIST        Comma-separated frame profiles (default: 64; e.g. 64,512,1500,imix)
   --targets LIST         Comma-separated loss % tolerances (default: 0; e.g. 0,0.001,0.1)
   --tolerance PCT        Alias for single --targets PCT
@@ -136,7 +136,7 @@ echo "${size} ${pps}" > "$state_dir/probe"
 gen_ceil=1200000
 secs=1
 sent=$(awk -v p="$pps" -v c="$gen_ceil" -v s="$secs" 'BEGIN{printf "%.0f", (p<c?p:c)*s}')
-printf '{"sentPackets":%s,"seconds":%s}\n' "$sent" "$secs"
+printf '{"size":"%s","sentPackets":%s,"seconds":%s}\n' "$size" "$sent" "$secs"
 EOF
 
 	cat >"$tmp/sink.sh" <<'EOF'
@@ -344,6 +344,103 @@ EOF
 		fail=1
 	fi
 
+	# Test 7 (#19787 / ND01): profile-to-generator size binding.
+	cat >"$tmp/fixed64_gen.sh" <<'EOF'
+#!/usr/bin/env bash
+state_dir=$1; shift
+pps=0
+while [ $# -gt 0 ]; do
+	case $1 in
+		-pps) pps=$2; shift 2 ;;
+		*)    shift ;;
+	esac
+done
+echo "64 ${pps}" > "$state_dir/probe"
+printf '{"size":"64","sentPackets":%s,"seconds":1}\n' "$pps"
+EOF
+	chmod +x "$tmp/fixed64_gen.sh"
+
+	# 7a: Multi-profile without {SIZE} must fail before writing results.
+	set +e
+	"$self" \
+		--sink "$tmp/sink.sh $tmp -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64,1500" \
+		--targets "0" \
+		--max 1000 \
+		--max-iterations 1 \
+		--settle 0 \
+		--json-out "$tmp/out7a.json" \
+		--quiet >/dev/null 2>&1
+	local rc7a=$?
+	set -e
+	if [ "$rc7a" -ne 0 ] && [ ! -f "$tmp/out7a.json" ]; then
+		printf "PASS  %-42s rc=%d\n" "ND01 multi-profile without {SIZE} rejected" "$rc7a"
+	else
+		echo "FAIL  ND01 multi-profile without {SIZE} not rejected: rc=$rc7a" >&2
+		fail=1
+	fi
+
+	# 7b: Multi-profile WITH {SIZE} where generator echoes wrong .size must fail.
+	set +e
+	"$self" \
+		--sink "$tmp/sink.sh $tmp -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -size {SIZE} -pps {PPS} -json" \
+		--profiles "64,1500" \
+		--targets "0" \
+		--max 1000 \
+		--max-iterations 1 \
+		--settle 0 \
+		--json-out "$tmp/out7b.json" \
+		--quiet >/dev/null 2>&1
+	local rc7b=$?
+	set -e
+	if [ "$rc7b" -ne 0 ] && [ ! -f "$tmp/out7b.json" ]; then
+		printf "PASS  %-42s rc=%d\n" "ND01 mismatched generator .size rejected" "$rc7b"
+	else
+		echo "FAIL  ND01 mismatched generator .size not rejected: rc=$rc7b" >&2
+		fail=1
+	fi
+
+	# 7c: Single-profile matching fixed-64 generator (without {SIZE}) passes.
+	"$self" \
+		--sink "$tmp/sink.sh $tmp -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" \
+		--targets "0" \
+		--max 1000 \
+		--max-iterations 1 \
+		--settle 0 \
+		--json-out "$tmp/out7c.json" \
+		--quiet
+	if jq -e '.results | length == 1 and .[0].profile == "64"' "$tmp/out7c.json" >/dev/null; then
+		printf "PASS  %-42s ok\n" "ND01 matching fixed-64 single-profile ok"
+	else
+		echo "FAIL  ND01 matching fixed-64 single-profile failed" >&2
+		fail=1
+	fi
+
+	# 7d: Single-profile 1500 with fixed-64 generator echoing size=64 must fail.
+	set +e
+	"$self" \
+		--sink "$tmp/sink.sh $tmp -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "1500" \
+		--targets "0" \
+		--max 1000 \
+		--max-iterations 1 \
+		--settle 0 \
+		--json-out "$tmp/out7d.json" \
+		--quiet >/dev/null 2>&1
+	local rc7d=$?
+	set -e
+	if [ "$rc7d" -ne 0 ] && [ ! -f "$tmp/out7d.json" ]; then
+		printf "PASS  %-42s rc=%d\n" "ND01 single-profile size mismatch rejected" "$rc7d"
+	else
+		echo "FAIL  ND01 single-profile size mismatch not rejected: rc=$rc7d" >&2
+		fail=1
+	fi
+
 	if [ "$fail" -eq 0 ]; then
 		echo "ndr-bench selftest: ALL CHECKS PASSED"
 	else
@@ -373,6 +470,9 @@ IFS=',' read -r -a PROFILE_ARR <<<"$PROFILES"
 IFS=',' read -r -a TARGET_ARR <<<"$TARGETS"
 for prof in "${PROFILE_ARR[@]}"; do validate_profile "$prof"; done
 for tol in "${TARGET_ARR[@]}"; do validate_tol "$tol"; done
+if [ "${#PROFILE_ARR[@]}" -gt 1 ] && [[ $GEN_CMD != *"{SIZE}"* ]]; then
+	die "--gen must include {SIZE} when multiple --profiles are requested"
+fi
 
 TMP=$(mktemp -d)
 cleanup() {
@@ -434,6 +534,14 @@ RATE_OUT=""
 
 	jq -e . "$TMP/gen.json"  >/dev/null 2>&1 || { cat "$TMP/gen.err" >&2; die "generator produced invalid JSON"; }
 	jq -e . "$TMP/sink.json" >/dev/null 2>&1 || { cat "$TMP/sink.err" >&2; die "sink produced invalid JSON"; }
+
+	if jq -e 'has("size")' "$TMP/gen.json" >/dev/null 2>&1; then
+		local gen_size
+		gen_size=$(jq -r 'if .size == null then "" else (.size | tostring) end' "$TMP/gen.json")
+		if [ "${gen_size,,}" != "${profile,,}" ]; then
+			die "generator reported size '${gen_size}' for requested profile '${profile}'"
+		fi
+	fi
 
 	local sent secs valid dup corrupt reorder loss p50 p99 p999
 	sent=$(jq -r '.sentPackets // 0' "$TMP/gen.json")
