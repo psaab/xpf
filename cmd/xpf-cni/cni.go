@@ -77,6 +77,7 @@ type NetConf struct {
 	Gateway    string     `json:"gateway,omitempty"`
 	MTU        int        `json:"mtu,omitempty"`
 	IPAM       IPAMConfig `json:"ipam,omitempty"`
+	PrevResult *CNIResult `json:"prevResult,omitempty"`
 }
 
 // CNIInterface is one interface entry in a CNI Result.
@@ -545,6 +546,105 @@ func defaultRouteDst(ip netip.Addr) string {
 		return "::/0"
 	}
 	return "0.0.0.0/0"
+}
+
+type expectedPodState struct {
+	PodIP   netip.Prefix
+	Gateway netip.Addr
+}
+
+func resolveExpectedPodState(conf *NetConf, args CmdArgs, lease *netip.Prefix) (expectedPodState, error) {
+	if conf.PrevResult != nil {
+		return resolveExpectedStateFromPrevResult(conf, args, conf.PrevResult)
+	}
+	var base netip.Prefix
+	if lease != nil && lease.IsValid() {
+		base = *lease
+	} else if conf.IPAM.StaticIP != "" {
+		pfx, err := netip.ParsePrefix(conf.IPAM.StaticIP)
+		if err != nil {
+			return expectedPodState{}, fmt.Errorf("parse static ip %q: %w", conf.IPAM.StaticIP, err)
+		}
+		base = pfx
+	} else {
+		return expectedPodState{}, errors.New("CHECK requires prevResult or a retained IPAM lease")
+	}
+	installed := installedPodPrefix(base)
+	gw, err := effectiveGateway(conf, installed.Addr())
+	if err != nil {
+		return expectedPodState{}, err
+	}
+	if installed.Addr().Is6() != gw.Is6() {
+		return expectedPodState{}, fmt.Errorf("pod IP %s and gateway %s address family mismatch", installed.Addr(), gw)
+	}
+	return expectedPodState{PodIP: installed, Gateway: gw}, nil
+}
+
+func resolveExpectedStateFromPrevResult(conf *NetConf, args CmdArgs, prev *CNIResult) (expectedPodState, error) {
+	if len(prev.IPs) == 0 {
+		return expectedPodState{}, errors.New("prevResult has no IPs")
+	}
+	var matched *CNIIPConfig
+	for i := range prev.IPs {
+		ipCfg := &prev.IPs[i]
+		if ipCfg.Interface != nil {
+			idx := *ipCfg.Interface
+			if idx < 0 || idx >= len(prev.Interfaces) {
+				return expectedPodState{}, fmt.Errorf("prevResult IP[%d] interface index %d out of range", i, idx)
+			}
+			iface := prev.Interfaces[idx]
+			if iface.Name != args.IfName {
+				continue
+			}
+			if iface.Sandbox != "" && iface.Sandbox != args.Netns {
+				continue
+			}
+			matched = ipCfg
+			break
+		}
+	}
+	if matched == nil && len(prev.IPs) == 1 && prev.IPs[0].Interface == nil {
+		matched = &prev.IPs[0]
+	}
+	if matched == nil {
+		return expectedPodState{}, fmt.Errorf("prevResult has no IP entry for interface %q", args.IfName)
+	}
+	pfx, err := netip.ParsePrefix(matched.Address)
+	if err != nil {
+		return expectedPodState{}, fmt.Errorf("parse prevResult address %q: %w", matched.Address, err)
+	}
+	pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits())
+
+	var gw netip.Addr
+	if matched.Gateway != "" {
+		gw, err = netip.ParseAddr(matched.Gateway)
+		if err != nil {
+			return expectedPodState{}, fmt.Errorf("parse prevResult gateway %q: %w", matched.Gateway, err)
+		}
+		gw = gw.Unmap()
+	} else {
+		wantDef := defaultRouteDst(pfx.Addr())
+		for _, r := range prev.Routes {
+			if r.Dst == wantDef && r.GW != "" {
+				gw, err = netip.ParseAddr(r.GW)
+				if err != nil {
+					return expectedPodState{}, fmt.Errorf("parse prevResult route gw %q: %w", r.GW, err)
+				}
+				gw = gw.Unmap()
+				break
+			}
+		}
+	}
+	if !gw.IsValid() {
+		gw, err = effectiveGateway(conf, pfx.Addr())
+		if err != nil {
+			return expectedPodState{}, err
+		}
+	}
+	if pfx.Addr().Is6() != gw.Is6() {
+		return expectedPodState{}, fmt.Errorf("prevResult IP %s and gateway %s address family mismatch", pfx.Addr(), gw)
+	}
+	return expectedPodState{PodIP: pfx, Gateway: gw}, nil
 }
 
 func argsFromEnv() CmdArgs {

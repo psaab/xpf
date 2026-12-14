@@ -324,6 +324,115 @@ func configureHostVeth(hostIf string) error {
 	return nil
 }
 
+func (b *LinuxBackend) lookupLease(conf *NetConf, args CmdArgs) (*netip.Prefix, error) {
+	if conf.IPAM.StaticIP != "" {
+		pfx, err := netip.ParsePrefix(conf.IPAM.StaticIP)
+		if err != nil {
+			return nil, fmt.Errorf("parse static ip %q: %w", conf.IPAM.StaticIP, err)
+		}
+		return &pfx, nil
+	}
+	leaseKey := AttachmentKey(args.ContainerID, args.IfName)
+	var found *netip.Prefix
+	err := b.withIPAMLock(conf, func(statePath string) error {
+		st, err := loadIPAMStateStrict(statePath)
+		if err != nil {
+			return err
+		}
+		raw, ok := st.Allocations[leaseKey]
+		if !ok {
+			return nil
+		}
+		pfx, err := netip.ParsePrefix(raw)
+		if err != nil {
+			return fmt.Errorf("parse retained lease %q: %w", raw, err)
+		}
+		found = &pfx
+		return nil
+	})
+	return found, err
+}
+
+func ipNetToPrefix(n *net.IPNet) (netip.Prefix, bool) {
+	if n == nil {
+		return netip.Prefix{}, false
+	}
+	addr, ok := netip.AddrFromSlice(n.IP)
+	if !ok {
+		return netip.Prefix{}, false
+	}
+	ones, bits := n.Mask.Size()
+	if bits == 0 {
+		return netip.Prefix{}, false
+	}
+	addr = addr.Unmap()
+	if addr.Is4() && bits == 128 && ones >= 96 {
+		ones -= 96
+		bits = 32
+	}
+	if bits != addr.BitLen() {
+		return netip.Prefix{}, false
+	}
+	return netip.PrefixFrom(addr, ones), true
+}
+
+func routeIsDefault(r netlink.Route, isV6 bool) bool {
+	if r.Dst == nil {
+		return true
+	}
+	ones, bits := r.Dst.Mask.Size()
+	wantBits := 32
+	if isV6 {
+		wantBits = 128
+	}
+	if ones != 0 || bits != wantBits {
+		return false
+	}
+	return r.Dst.IP == nil || r.Dst.IP.IsUnspecified()
+}
+
+func verifyPodLinkState(linkIndex int, addrs []netlink.Addr, routes []netlink.Route, want expectedPodState) error {
+	hasAddr := false
+	for _, a := range addrs {
+		if pfx, ok := ipNetToPrefix(a.IPNet); ok && pfx == want.PodIP {
+			hasAddr = true
+			break
+		}
+	}
+	if !hasAddr {
+		return fmt.Errorf("pod interface missing expected address %s", want.PodIP)
+	}
+
+	gwHost := netip.PrefixFrom(want.Gateway, want.Gateway.BitLen())
+	isV6 := want.PodIP.Addr().Is6()
+	hasGWRoute := false
+	hasDefaultRoute := false
+	for _, r := range routes {
+		if r.LinkIndex != linkIndex {
+			continue
+		}
+		if r.Dst != nil {
+			if dstPfx, ok := ipNetToPrefix(r.Dst); ok && dstPfx == gwHost {
+				if r.Gw == nil || r.Gw.IsUnspecified() {
+					hasGWRoute = true
+				}
+			}
+		}
+		if routeIsDefault(r, isV6) && len(r.Gw) > 0 {
+			if gw, ok := netip.AddrFromSlice(r.Gw); ok && gw.Unmap() == want.Gateway {
+				hasDefaultRoute = true
+			}
+		}
+	}
+	if !hasGWRoute {
+		return fmt.Errorf("pod interface missing on-link gateway route %s", gwHost)
+	}
+	if !hasDefaultRoute {
+		return fmt.Errorf("pod interface missing default route via %s", want.Gateway)
+	}
+	return nil
+}
+
 func (b *LinuxBackend) CheckPod(conf *NetConf, args CmdArgs) error {
 	hostIf := HostIfName(conf.Name, args.ContainerID, args.IfName)
 	if conf.Mode == "memif" {
@@ -332,6 +441,18 @@ func (b *LinuxBackend) CheckPod(conf *NetConf, args CmdArgs) error {
 			return fmt.Errorf("memif socket %q missing: %w", sock, err)
 		}
 		return nil
+	}
+	var lease *netip.Prefix
+	if conf.PrevResult == nil {
+		var err error
+		lease, err = b.lookupLease(conf, args)
+		if err != nil {
+			return fmt.Errorf("lookup ipam lease: %w", err)
+		}
+	}
+	want, err := resolveExpectedPodState(conf, args, lease)
+	if err != nil {
+		return err
 	}
 	if _, err := netlink.LinkByName(hostIf); err != nil {
 		return fmt.Errorf("host veth %q missing: %w", hostIf, err)
@@ -361,7 +482,19 @@ func (b *LinuxBackend) CheckPod(conf *NetConf, args CmdArgs) error {
 	if pl.Attrs().Flags&net.FlagUp == 0 {
 		return fmt.Errorf("pod interface %q is not UP", args.IfName)
 	}
-	return nil
+	family := netlink.FAMILY_V4
+	if want.PodIP.Addr().Is6() {
+		family = netlink.FAMILY_V6
+	}
+	addrs, err := netlink.AddrList(pl, family)
+	if err != nil {
+		return fmt.Errorf("list pod addresses: %w", err)
+	}
+	routes, err := netlink.RouteList(pl, family)
+	if err != nil {
+		return fmt.Errorf("list pod routes: %w", err)
+	}
+	return verifyPodLinkState(pl.Attrs().Index, addrs, routes, want)
 }
 
 func (b *LinuxBackend) TeardownPod(conf *NetConf, args CmdArgs) error {

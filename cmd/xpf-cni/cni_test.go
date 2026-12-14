@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -12,8 +14,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netns"
+	"golang.org/x/sys/unix"
 )
 
 type fakeCNIBackend struct {
@@ -996,6 +1003,279 @@ func TestCNIIPAMExcludesConfiguredGatewayAndRejectsStaticConflict19675(t *testin
 			if _, err := b.WirePod(conf, CmdArgs{ContainerID: "p", IfName: "eth0", Netns: "/nonexistent"}, netip.MustParsePrefix(tc.ip)); err == nil || !strings.Contains(err.Error(), "conflicts with configured gateway") {
 				t.Fatalf("WirePod must reject pod IP == gateway (%s), got err=%v", tc.ip, err)
 			}
+		}
+	})
+}
+
+func TestCNICheckValidatesPrevResultAddressAndRoutes19676(t *testing.T) {
+	t.Run("prevResult_unmarshal_and_lease_fallback", func(t *testing.T) {
+		raw := `{
+			"cniVersion": "1.0.0",
+			"name": "chk-net",
+			"type": "xpf-cni",
+			"mode": "veth",
+			"gateway": "169.254.1.1",
+			"ipam": {"type": "host-local", "subnet": "10.42.0.0/24"},
+			"prevResult": {
+				"cniVersion": "1.0.0",
+				"interfaces": [
+					{"name": "xpf1234567890ab"},
+					{"name": "eth0", "sandbox": "/var/run/netns/pod1"}
+				],
+				"ips": [
+					{"interface": 1, "address": "10.42.0.10/32", "gateway": "169.254.1.1"}
+				],
+				"routes": [
+					{"dst": "169.254.1.1/32"},
+					{"dst": "0.0.0.0/0", "gw": "169.254.1.1"}
+				]
+			}
+		}`
+		conf, err := LoadNetConf([]byte(raw))
+		if err != nil {
+			t.Fatalf("LoadNetConf with prevResult: %v", err)
+		}
+		if conf.PrevResult == nil || len(conf.PrevResult.IPs) != 1 {
+			t.Fatalf("prevResult was not unmarshaled into NetConf: %+v", conf.PrevResult)
+		}
+		args := CmdArgs{ContainerID: "c1", Netns: "/var/run/netns/pod1", IfName: "eth0"}
+		want, err := resolveExpectedPodState(conf, args, nil)
+		if err != nil {
+			t.Fatalf("resolveExpectedPodState(prevResult): %v", err)
+		}
+		if want.PodIP != netip.MustParsePrefix("10.42.0.10/32") || want.Gateway != netip.MustParseAddr("169.254.1.1") {
+			t.Fatalf("unexpected resolved state: %+v", want)
+		}
+
+		// Without prevResult, falls back to retained lease with installed host mask.
+		conf.PrevResult = nil
+		lease := netip.MustParsePrefix("fd00:42::10/64")
+		conf.Gateway = "fe80::1"
+		wantV6, err := resolveExpectedPodState(conf, args, &lease)
+		if err != nil {
+			t.Fatalf("resolveExpectedPodState(lease): %v", err)
+		}
+		if wantV6.PodIP != netip.MustParsePrefix("fd00:42::10/128") || wantV6.Gateway != netip.MustParseAddr("fe80::1") {
+			t.Fatalf("unexpected lease-derived v6 state: %+v", wantV6)
+		}
+
+		// Neither prevResult nor lease -> fail closed.
+		if _, err := resolveExpectedPodState(conf, args, nil); err == nil {
+			t.Fatalf("expected error when neither prevResult nor lease is available")
+		}
+	})
+
+	t.Run("verifyPodLinkState_ipv4_and_ipv6_mutations", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			podIP     netip.Prefix
+			wrongMask netip.Prefix
+			gateway   netip.Addr
+			wrongGW   netip.Addr
+		}{
+			{
+				name:      "ipv4",
+				podIP:     netip.MustParsePrefix("10.42.0.10/32"),
+				wrongMask: netip.MustParsePrefix("10.42.0.10/24"),
+				gateway:   netip.MustParseAddr("169.254.1.1"),
+				wrongGW:   netip.MustParseAddr("169.254.1.2"),
+			},
+			{
+				name:      "ipv6",
+				podIP:     netip.MustParsePrefix("fd00:42::10/128"),
+				wrongMask: netip.MustParsePrefix("fd00:42::10/64"),
+				gateway:   netip.MustParseAddr("fe80::1"),
+				wrongGW:   netip.MustParseAddr("fe80::2"),
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				const linkIdx = 5
+				want := expectedPodState{PodIP: tc.podIP, Gateway: tc.gateway}
+				goodAddr := *podLinkNetlinkAddr(tc.podIP)
+				gwRoute, defRoute := podLinkNetlinkRoutes(linkIdx, tc.gateway)
+				// Kernel RouteList returns Dst==nil for default routes; verify BOTH forms.
+				defRouteNilDst := *defRoute
+				defRouteNilDst.Dst = nil
+
+				if err := verifyPodLinkState(linkIdx, []netlink.Addr{goodAddr}, []netlink.Route{*gwRoute, *defRoute}, want); err != nil {
+					t.Fatalf("intact explicit-dst state must pass: %v", err)
+				}
+				if err := verifyPodLinkState(linkIdx, []netlink.Addr{goodAddr}, []netlink.Route{*gwRoute, defRouteNilDst}, want); err != nil {
+					t.Fatalf("intact nil-dst kernel default route must pass: %v", err)
+				}
+				// Missing address must fail.
+				if err := verifyPodLinkState(linkIdx, nil, []netlink.Route{*gwRoute, defRouteNilDst}, want); err == nil {
+					t.Fatalf("CHECK must fail when pod address is removed")
+				}
+				// Wrong address mask must fail.
+				wrongAddr := netlink.Addr{
+					IPNet: &net.IPNet{
+						IP:   tc.wrongMask.Addr().AsSlice(),
+						Mask: net.CIDRMask(tc.wrongMask.Bits(), tc.wrongMask.Addr().BitLen()),
+					},
+				}
+				if err := verifyPodLinkState(linkIdx, []netlink.Addr{wrongAddr}, []netlink.Route{*gwRoute, defRouteNilDst}, want); err == nil {
+					t.Fatalf("CHECK must fail when pod address mask (%s) disagrees with expected (%s)", tc.wrongMask, tc.podIP)
+				}
+				// Missing on-link gateway route must fail.
+				if err := verifyPodLinkState(linkIdx, []netlink.Addr{goodAddr}, []netlink.Route{defRouteNilDst}, want); err == nil {
+					t.Fatalf("CHECK must fail when on-link gateway route is removed")
+				}
+				// Missing default route must fail.
+				if err := verifyPodLinkState(linkIdx, []netlink.Addr{goodAddr}, []netlink.Route{*gwRoute}, want); err == nil {
+					t.Fatalf("CHECK must fail when default route is removed")
+				}
+				// Default route pointing to wrong gateway must fail.
+				badDef := defRouteNilDst
+				badDef.Gw = net.IP(tc.wrongGW.AsSlice())
+				if err := verifyPodLinkState(linkIdx, []netlink.Addr{goodAddr}, []netlink.Route{*gwRoute, badDef}, want); err == nil {
+					t.Fatalf("CHECK must fail when default route gateway disagrees")
+				}
+			})
+		}
+	})
+
+	t.Run("real_netns_checkpod_ipv4_and_ipv6", func(t *testing.T) {
+		if os.Geteuid() != 0 {
+			t.Skip("real netns CHECK test requires root/CAP_NET_ADMIN")
+		}
+		for _, tc := range []struct {
+			name    string
+			allocIP netip.Prefix
+			gateway string
+		}{
+			{"ipv4", netip.MustParsePrefix("10.203.0.10/24"), "169.254.1.1"},
+			{"ipv6", netip.MustParsePrefix("fd00:203::10/64"), "fe80::1"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				runtime.LockOSThread()
+				defer runtime.UnlockOSThread()
+
+				origNS, err := netns.Get()
+				if err != nil {
+					t.Fatalf("netns.Get: %v", err)
+				}
+				defer func() {
+					_ = netns.Set(origNS)
+					_ = origNS.Close()
+				}()
+
+				podNS, err := netns.New()
+				if err != nil {
+					t.Skipf("cannot create netns: %v", err)
+				}
+				// netns.New switches the current thread into podNS; immediately return to origNS.
+				if err := netns.Set(origNS); err != nil {
+					_ = podNS.Close()
+					t.Fatalf("restore origNS: %v", err)
+				}
+				defer func() { _ = podNS.Close() }()
+
+				nsPath := fmt.Sprintf("/proc/%d/fd/%d", os.Getpid(), int(podNS))
+				b := NewLinuxBackend()
+				b.DefaultIPAMDir = t.TempDir()
+				installed := installedPodPrefix(tc.allocIP)
+				gwAddr := netip.MustParseAddr(tc.gateway)
+				podIdx := 1
+				conf := &NetConf{
+					CNIVersion: "1.0.0",
+					Name:       "nschk-" + tc.name,
+					Mode:       "veth",
+					Gateway:    tc.gateway,
+					MTU:        1500,
+					PrevResult: &CNIResult{
+						CNIVersion: "1.0.0",
+						Interfaces: []CNIInterface{
+							{Name: HostIfName("nschk-"+tc.name, "cid-"+tc.name, "eth0")},
+							{Name: "eth0", Sandbox: nsPath},
+						},
+						IPs:    []CNIIPConfig{{Interface: &podIdx, Address: installed.String(), Gateway: tc.gateway}},
+						Routes: installedPodRoutes(installed.Addr(), gwAddr),
+					},
+				}
+				args := CmdArgs{ContainerID: "cid-" + tc.name, Netns: nsPath, IfName: "eth0"}
+
+				if _, err := b.WirePod(conf, args, tc.allocIP); err != nil {
+					t.Fatalf("WirePod: %v", err)
+				}
+				defer func() { _ = b.TeardownPod(conf, args) }()
+
+				// 1. Intact pod interface passes CHECK.
+				if err := b.CheckPod(conf, args); err != nil {
+					t.Fatalf("CheckPod failed on intact %s pod: %v", tc.name, err)
+				}
+
+				inPodNS := func(fn func(pl netlink.Link) error) {
+					t.Helper()
+					if err := netns.Set(podNS); err != nil {
+						t.Fatalf("enter podNS: %v", err)
+					}
+					defer func() { _ = netns.Set(origNS) }()
+					pl, err := netlink.LinkByName("eth0")
+					if err != nil {
+						t.Fatalf("LinkByName eth0: %v", err)
+					}
+					if err := fn(pl); err != nil {
+						t.Fatalf("mutate podNS: %v", err)
+					}
+				}
+
+				// 2. Remove default route (interface stays UP) -> CHECK must fail.
+				inPodNS(func(pl netlink.Link) error {
+					_, defR := podLinkNetlinkRoutes(pl.Attrs().Index, gwAddr)
+					return netlink.RouteDel(defR)
+				})
+				if err := b.CheckPod(conf, args); err == nil {
+					t.Fatalf("CheckPod passed after removing default route (%s)", tc.name)
+				}
+				inPodNS(func(pl netlink.Link) error {
+					_, defR := podLinkNetlinkRoutes(pl.Attrs().Index, gwAddr)
+					return netlink.RouteAdd(defR)
+				})
+
+				// 3. Remove on-link gateway route (interface stays UP) -> CHECK must fail.
+				inPodNS(func(pl netlink.Link) error {
+					gwR, defR := podLinkNetlinkRoutes(pl.Attrs().Index, gwAddr)
+					_ = netlink.RouteDel(defR)
+					return netlink.RouteDel(gwR)
+				})
+				if err := b.CheckPod(conf, args); err == nil {
+					t.Fatalf("CheckPod passed after removing on-link gateway route (%s)", tc.name)
+				}
+				inPodNS(func(pl netlink.Link) error {
+					gwR, defR := podLinkNetlinkRoutes(pl.Attrs().Index, gwAddr)
+					if err := netlink.RouteAdd(gwR); err != nil {
+						return err
+					}
+					return netlink.RouteAdd(defR)
+				})
+
+				// 4. Remove pod IP address (interface stays UP) -> CHECK must fail.
+				inPodNS(func(pl netlink.Link) error {
+					return netlink.AddrDel(pl, podLinkNetlinkAddr(tc.allocIP))
+				})
+				if err := b.CheckPod(conf, args); err == nil {
+					t.Fatalf("CheckPod passed after removing pod IP address (%s)", tc.name)
+				}
+				// Restore address & routes -> CHECK must pass again.
+				inPodNS(func(pl netlink.Link) error {
+					if err := netlink.AddrAdd(pl, podLinkNetlinkAddr(tc.allocIP)); err != nil {
+						return err
+					}
+					gwR, defR := podLinkNetlinkRoutes(pl.Attrs().Index, gwAddr)
+					if err := netlink.RouteAdd(gwR); err != nil && !errors.Is(err, unix.EEXIST) {
+						return err
+					}
+					if err := netlink.RouteAdd(defR); err != nil && !errors.Is(err, unix.EEXIST) {
+						return err
+					}
+					return nil
+				})
+				if err := b.CheckPod(conf, args); err != nil {
+					t.Fatalf("CheckPod failed after restoring %s pod state: %v", tc.name, err)
+				}
+			})
 		}
 	})
 }
