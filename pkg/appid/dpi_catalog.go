@@ -96,15 +96,21 @@ func CustomL7Assignments(cfg *config.Config) []CustomAppAssignment {
 	}
 	sort.Strings(names)
 	taken := make(map[config.AssignedAppID]bool, len(names))
+	seenNorm := make(map[string]bool, len(names))
 	out := make([]CustomAppAssignment, 0, len(names))
 	for _, name := range names {
 		if len(out) >= MaxDPICustomApps {
 			break
 		}
+		lower := strings.ToLower(strings.TrimSpace(name))
+		if lower == "" || seenNorm[lower] {
+			continue
+		}
 		id := config.CustomL7CandidateID(name)
 		if taken[id] {
 			continue
 		}
+		seenNorm[lower] = true
 		taken[id] = true
 		out = append(out, CustomAppAssignment{
 			Name:  name,

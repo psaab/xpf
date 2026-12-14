@@ -284,6 +284,12 @@ impl DpiCatalog {
             if sig.app_id == 0 {
                 continue;
             }
+            // #19631: Quarantine duplicate case-folded custom names (or built-in
+            // collisions) instead of silently overwriting app_id_by_name.
+            let norm_name = sig.name.trim().to_ascii_lowercase();
+            if !norm_name.is_empty() && cat.app_id_by_name.contains_key(&norm_name) {
+                continue;
+            }
             let cat_name = if sig.category.is_empty() {
                 "custom"
             } else {

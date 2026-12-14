@@ -55,3 +55,30 @@ func TestCustomAppIDCollisionRejectedAtStrictCompile19630(t *testing.T) {
 		t.Fatalf("non-colliding gen2 CompileConfig failed: %v", err)
 	}
 }
+
+func TestDuplicateNormalizedCustomAppNamesRejected19631(t *testing.T) {
+	tree := buildTree(t, []string{
+		"set services application-identification application Svc sni a.example.com",
+		"set services application-identification application svc sni b.example.com",
+	})
+	if _, err := CompileConfig(tree); err == nil {
+		t.Fatal("expected strict CompileConfig to reject case-folded duplicate custom apps Svc and svc")
+	} else if !strings.Contains(err.Error(), "duplicates") || !strings.Contains(err.Error(), "Svc") || !strings.Contains(err.Error(), "svc") {
+		t.Fatalf("unexpected duplicate error: %v", err)
+	}
+
+	tolCfg, err := CompileConfigLenient(tree)
+	if err != nil {
+		t.Fatalf("CompileConfigLenient unexpected err: %v", err)
+	}
+	foundWarn := false
+	for _, w := range tolCfg.Warnings {
+		if strings.Contains(w, "duplicates") && strings.Contains(w, "Svc") {
+			foundWarn = true
+			break
+		}
+	}
+	if !foundWarn {
+		t.Fatalf("expected tolerant-load duplicate custom app warning, got %v", tolCfg.Warnings)
+	}
+}

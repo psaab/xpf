@@ -982,3 +982,43 @@ fn dpi_reverse_direction_filter_visibility_and_close_delta_app_id() {
         .expect("close delta emitted");
     assert_eq!(close.app_id, tls_id, "SESSION_CLOSE delta must preserve finalized L7 app_id");
 }
+
+#[test]
+fn dpi_duplicate_normalized_custom_name_quarantined_19631() {
+    let cat = DpiCatalog::from_snapshot(&DpiConfigSnapshot {
+        enabled: true,
+        custom_signatures: vec![
+            DpiCustomSignatureSnapshot {
+                app_id: 60101,
+                name: "Svc".to_string(),
+                sni_patterns: vec!["upper.example.com".to_string()],
+                ..Default::default()
+            },
+            DpiCustomSignatureSnapshot {
+                app_id: 60102,
+                name: "svc".to_string(),
+                sni_patterns: vec!["lower.example.com".to_string()],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+
+    // Mixed-case dynamic-application references resolve unambiguously to the first survivor.
+    assert_eq!(cat.resolve_app_id_by_name("SVC"), Some(60101));
+    assert_eq!(cat.resolve_app_id_by_name("svc"), Some(60101));
+    assert_eq!(cat.resolve_app_id_by_name("Svc"), Some(60101));
+
+    // Surviving rule matches its SNI; quarantined duplicate does not classify as 60102.
+    let tls_upper = build_tls_client_hello("upper.example.com");
+    let d_upper = inspect_l4_payload(PROTO_TCP, 50000, 443, &tls_upper);
+    let v_upper = cat.resolve_verdict(&d_upper, PROTO_TCP, 443, &tls_upper);
+    assert_eq!(v_upper.app_id, 60101);
+    assert!(v_upper.custom_match);
+
+    let tls_lower = build_tls_client_hello("lower.example.com");
+    let d_lower = inspect_l4_payload(PROTO_TCP, 50001, 443, &tls_lower);
+    let v_lower = cat.resolve_verdict(&d_lower, PROTO_TCP, 443, &tls_lower);
+    assert_ne!(v_lower.app_id, 60102);
+    assert!(!v_lower.custom_match);
+}

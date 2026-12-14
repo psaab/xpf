@@ -88,3 +88,24 @@ func TestCustomL7AppIDStabilityAndCollisionQuarantine19630(t *testing.T) {
 		}
 	}
 }
+
+func TestDuplicateNormalizedCustomNameQuarantined19631(t *testing.T) {
+	cfg := &config.Config{
+		Services: config.ServicesConfig{
+			ApplicationIdentification: true,
+			AppID: &config.AppIDConfig{
+				CustomApps: map[string]*config.AppIDCustomApp{
+					"Svc": {Name: "Svc", SNIs: []string{"upper.example.com"}},
+					"svc": {Name: "svc", SNIs: []string{"lower.example.com"}},
+				},
+			},
+		},
+	}
+	assignments := CustomL7Assignments(cfg)
+	if len(assignments) != 1 {
+		t.Fatalf("expected duplicate normalized custom app to be quarantined, got %+v", assignments)
+	}
+	if assignments[0].Name != "Svc" {
+		t.Fatalf("expected sorted-first survivor Svc, got %q", assignments[0].Name)
+	}
+}

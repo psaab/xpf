@@ -322,6 +322,7 @@ func validateAppIDConfigBlock(appCfg *AppIDConfig, customNames, customCats map[s
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	seenNorm := make(map[string]string, len(names))
 	seenAppID := make(map[AssignedAppID]string, len(names))
 	for _, name := range names {
 		app := appCfg.CustomApps[name]
@@ -329,11 +330,16 @@ func validateAppIDConfigBlock(appCfg *AppIDConfig, customNames, customCats map[s
 		if builtinL7DPIProtocolNames[lower] {
 			issues = append(issues, fmt.Sprintf("services application-identification application %q collides with built-in L7 protocol name", name))
 		}
-		candID := CustomL7CandidateID(name)
-		if prev, dup := seenAppID[candID]; dup {
-			issues = append(issues, fmt.Sprintf("services application-identification application %q collides with %q on custom L7 AppID %d; rename one application to preserve stable AppIDs", name, prev, candID))
+		if prev, dup := seenNorm[lower]; dup {
+			issues = append(issues, fmt.Sprintf("services application-identification application %q duplicates %q after case-folding", name, prev))
 		} else {
-			seenAppID[candID] = name
+			seenNorm[lower] = name
+			candID := CustomL7CandidateID(name)
+			if prev, dup := seenAppID[candID]; dup {
+				issues = append(issues, fmt.Sprintf("services application-identification application %q collides with %q on custom L7 AppID %d; rename one application to preserve stable AppIDs", name, prev, candID))
+			} else {
+				seenAppID[candID] = name
+			}
 		}
 		customNames[lower] = true
 		if app == nil {
