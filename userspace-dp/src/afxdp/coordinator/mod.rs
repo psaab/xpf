@@ -531,6 +531,9 @@ pub struct Coordinator {
     /// `pba_sync_import` full-set snapshot, pruned only when `snapshot_end`
     /// arrives.
     pub(in crate::afxdp) pba_import_snapshot_seen: Option<cgnat::PbaImportSnapshotSeen>,
+    /// #19748: rotating start index across deduplicated CGNAT pool allocators
+    /// for `drain_nat_logs` so a busy first pool cannot starve later pools.
+    pub(in crate::afxdp) nat_log_drain_cursor: usize,
     pub(crate) reconcile_calls: u64,
     /// #2522: count of teardowns that paid the 500ms mlx5 zero-copy
     /// EBUSY quiesce. Bumped only when live workers were torn down AND a
@@ -868,6 +871,7 @@ impl Coordinator {
             forwarding_publish_epoch_counter: 0,
             pba_export_snapshot: None,
             pba_import_snapshot_seen: None,
+            nat_log_drain_cursor: 0,
             reconcile_calls: 0,
             reconcile_quiesce_count: 0,
             last_bind_failures: BTreeMap::new(),

@@ -194,14 +194,19 @@ impl Coordinator {
 
     /// Drain non-blocking RFC 8158 attribution events from every distinct pool
     /// allocator's sharded event ring, returning `(events, emitted_total, dropped_total)`.
-    pub(crate) fn drain_nat_logs(&self, max: usize) -> (Vec<(String, NatLogEvent)>, u64, u64) {
+    ///
+    /// Uses a rotating start pool cursor plus a two-pass fair-share +
+    /// work-conserving remainder budget so a continuously busy first pool can
+    /// never starve another pool's attribution events while preserving the
+    /// overall `limit` response cap (#19748).
+    pub(crate) fn drain_nat_logs(&mut self, max: usize) -> (Vec<(String, NatLogEvent)>, u64, u64) {
         let now_ns = monotonic_nanos();
         let limit = if max == 0 { 2048 } else { max };
         let mut seen = HashSet::new();
-        let mut events = Vec::new();
+        let mut eligible = Vec::new();
         let mut emitted = 0u64;
         let mut dropped = 0u64;
-        for rule in &self.forwarding.source_nat_rules {
+        for (idx, rule) in self.forwarding.source_nat_rules.iter().enumerate() {
             if !is_cgnat_pool_rule(rule) {
                 continue;
             }
@@ -212,13 +217,45 @@ impl Coordinator {
             let snap = rule.pool_allocator.pba_snapshot();
             emitted = emitted.saturating_add(snap.natlog_events_emitted_total);
             dropped = dropped.saturating_add(snap.natlog_events_dropped_total);
-            if events.len() < limit {
+            eligible.push(idx);
+        }
+        if eligible.is_empty() {
+            return (Vec::new(), emitted, dropped);
+        }
+
+        let start = self.nat_log_drain_cursor % eligible.len();
+        self.nat_log_drain_cursor = self.nat_log_drain_cursor.wrapping_add(1);
+        let fair_share = (limit / eligible.len()).max(1);
+        let mut events = Vec::with_capacity(limit.min(512));
+
+        // Pass 1: fair bounded share per pool in rotated order.
+        for offset in 0..eligible.len() {
+            if events.len() >= limit {
+                break;
+            }
+            let rule =
+                &self.forwarding.source_nat_rules[eligible[(start + offset) % eligible.len()]];
+            let budget = fair_share.min(limit - events.len());
+            for ev in rule.pool_allocator.drain_nat_logs(budget) {
+                events.push((rule.pool_name.clone(), ev));
+            }
+        }
+
+        // Pass 2: work-conserving remainder across pools in rotated order.
+        if events.len() < limit {
+            for offset in 0..eligible.len() {
+                if events.len() >= limit {
+                    break;
+                }
+                let rule =
+                    &self.forwarding.source_nat_rules[eligible[(start + offset) % eligible.len()]];
                 let remaining = limit - events.len();
                 for ev in rule.pool_allocator.drain_nat_logs(remaining) {
                     events.push((rule.pool_name.clone(), ev));
                 }
             }
         }
+
         (events, emitted, dropped)
     }
 
@@ -249,7 +286,7 @@ impl Coordinator {
 
     /// Emit one synthetic attribution log event on the first active pool (or
     /// synthetic fallback) for `request security nat test-logging` (#19581).
-    pub(crate) fn emit_nat_test_log(&self) -> (Vec<(String, NatLogEvent)>, u64, u64) {
+    pub(crate) fn emit_nat_test_log(&mut self) -> (Vec<(String, NatLogEvent)>, u64, u64) {
         let now_ns = monotonic_nanos();
         for rule in &self.forwarding.source_nat_rules {
             if !is_cgnat_pool_rule(rule) {
@@ -627,5 +664,84 @@ mod tests {
             snap_b.pba_subscribers, 0,
             "vanished b1 subscriber must be pruned"
         );
+    }
+
+    #[test]
+    fn drain_nat_logs_fair_across_pools_without_starvation_19748() {
+        let mut coord = Coordinator::new();
+        let snaps = vec![
+            SourceNATRuleSnapshot {
+                rule_set: "rs-cgnat".into(),
+                name: "r-pool-a".into(),
+                from_zone: "trust".into(),
+                to_zone: "untrust".into(),
+                pool_name: "pool-a".into(),
+                pool_addresses: vec!["198.51.100.1/32".into()],
+                port_low: 1024,
+                port_high: 2047,
+                pba_block_size: 64,
+                pba_max_blocks_per_host: 2,
+                ..Default::default()
+            },
+            SourceNATRuleSnapshot {
+                rule_set: "rs-cgnat".into(),
+                name: "r-pool-b".into(),
+                from_zone: "trust".into(),
+                to_zone: "untrust".into(),
+                pool_name: "pool-b".into(),
+                pool_addresses: vec!["198.51.101.1/32".into()],
+                port_low: 1024,
+                port_high: 2047,
+                pba_block_size: 64,
+                pba_max_blocks_per_host: 2,
+                ..Default::default()
+            },
+        ];
+        coord.forwarding.source_nat_rules = parse_source_nat_rules(&snaps);
+
+        // Queue >512 events in pool-a and 1 event in pool-b.
+        let now = monotonic_nanos();
+        for _ in 0..600 {
+            let _ = coord.forwarding.source_nat_rules[0]
+                .pool_allocator
+                .emit_test_nat_log(now);
+        }
+        let _ = coord.forwarding.source_nat_rules[1]
+            .pool_allocator
+            .emit_test_nat_log(now);
+
+        let (batch1, _, _) = coord.drain_nat_logs(512);
+        assert_eq!(batch1.len(), 512, "work-conserving fill up to 512 cap");
+        let pool_a_count = batch1.iter().filter(|(p, _)| p == "pool-a").count();
+        let pool_b_count = batch1.iter().filter(|(p, _)| p == "pool-b").count();
+        assert_eq!(
+            pool_b_count, 1,
+            "pool-b event must drain immediately without starvation"
+        );
+        assert_eq!(
+            pool_a_count, 511,
+            "pool-a uses remaining work-conserving budget"
+        );
+
+        // Sustained replenishment of pool-a (>512 events every tick) while pool-b
+        // gets 1 event per tick: pool-b must continue draining every tick within
+        // the 512 response cap.
+        for tick in 0..3 {
+            for _ in 0..600 {
+                let _ = coord.forwarding.source_nat_rules[0]
+                    .pool_allocator
+                    .emit_test_nat_log(now);
+            }
+            let _ = coord.forwarding.source_nat_rules[1]
+                .pool_allocator
+                .emit_test_nat_log(now);
+            let (batch, _, _) = coord.drain_nat_logs(512);
+            assert!(batch.len() <= 512, "tick {tick}: response cap exceeded");
+            assert_eq!(
+                batch.iter().filter(|(p, _)| p == "pool-b").count(),
+                1,
+                "tick {tick}: pool-b must drain every tick despite saturated pool-a"
+            );
+        }
     }
 }
