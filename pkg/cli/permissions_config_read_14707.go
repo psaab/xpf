@@ -61,14 +61,17 @@ func (c *CLI) checkConfigShowRegex(args []string) error {
 			comparePath = append(comparePath, args[:i]...)
 			var trees []*config.ConfigTree
 			priceCfg := cfg
+			nodeID := -1
+			rest := args[i+1:]
+			isImpact := len(rest) == 2 && rest[1] == "impact"
 			if c.store != nil {
-				rest := args[i+1:]
 				if len(rest) == 3 && rest[1] == "rollback" {
 					if n, err := strconv.Atoi(rest[2]); err == nil && n >= 0 {
 						cap := c.store.CaptureRollback(n, false)
 						if cap.Cfg != nil {
 							priceCfg = cap.Cfg
 						}
+						nodeID = cap.NodeID
 						trees = []*config.ConfigTree{cap.Slot, cap.Other}
 						c.setRenderSnapshots16613(cap)
 						if cap.Err != nil {
@@ -79,16 +82,20 @@ func (c *CLI) checkConfigShowRegex(args []string) error {
 						}
 					}
 				} else {
-					scfg, active, candidate, _ := c.store.CompareSnapshot()
+					scfg, active, candidate, nid, _ := c.store.CompareSnapshotWithNode()
 					if scfg != nil {
 						priceCfg = scfg
 					}
+					nodeID = nid
 					trees = []*config.ConfigTree{active, candidate}
 					c.setCompareSnapshots15995(active, candidate)
 				}
 			}
 			// Fold 3 PATH-TOCTOU: carry the priced compare path.
 			c.renderComparePath15995 = append([]string(nil), comparePath...)
+			if isImpact && len(comparePath) > 0 {
+				return config.AuthorizeExpandedConfigShowPathRendered(priceCfg, c.UserClass(), comparePath, "", nodeID, trees)
+			}
 			return config.AuthorizeConfigShowCompareAtPathRendered(priceCfg, c.UserClass(), comparePath, trees)
 		}
 		if a != "|" {

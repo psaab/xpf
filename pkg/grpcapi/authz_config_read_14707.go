@@ -235,6 +235,9 @@ func (s *Server) authorizeRPCConfigReadWithContext(ctx context.Context, cfg *con
 				snaps.Primary, snaps.Other = active, candidate
 			}
 		}
+		if r.GetImpact() {
+			return snaps, config.AuthorizeExpandedConfigShowPathRendered(priceCfg, class, r.GetPath(), "", snaps.NodeID, trees)
+		}
 		return snaps, config.AuthorizeConfigShowCompareAtPathRendered(priceCfg, class, r.GetPath(), trees)
 	case "ShowRollback":
 		r, okReq := req.(*pb.ShowRollbackRequest)
