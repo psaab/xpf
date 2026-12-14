@@ -67,6 +67,7 @@ type ImpactPlan struct {
 	Ports       []string       `json:"ports,omitempty"`
 	Services    []string       `json:"services,omitempty"`
 	RestartCost string         `json:"restart_cost,omitempty"`
+	Warnings    []string       `json:"warnings,omitempty"`
 	Changes     []ImpactChange `json:"changes"`
 	Summary     string         `json:"summary"`
 }
@@ -124,7 +125,11 @@ var dataplaneSystemAttrs = map[string]bool{
 // restarts, while toggling `inactive:` on an active stanza is observed as an
 // add or delete of that effective subtree.
 func PlanConfigImpact(oldTree, newTree *ConfigTree) *ImpactPlan {
-	return planConfigImpactEffective(effectiveTreeForImpact(oldTree), effectiveTreeForImpact(newTree))
+	oldEff, oldErr := effectiveTreeForImpact(oldTree)
+	newEff, newErr := effectiveTreeForImpact(newTree)
+	plan := planConfigImpactEffective(oldEff, newEff)
+	plan.Warnings = appendExpansionWarningsForImpact(oldTree == newTree, oldErr, newErr)
+	return plan
 }
 
 // PlanConfigImpactAtPath computes a restart-impact plan strictly scoped to the
@@ -135,11 +140,26 @@ func PlanConfigImpactAtPath(oldTree, newTree *ConfigTree, path []string) *Impact
 	if len(path) == 0 {
 		return PlanConfigImpact(oldTree, newTree)
 	}
-	oldEff := effectiveTreeForImpact(oldTree)
-	newEff := effectiveTreeForImpact(newTree)
+	oldEff, oldErr := effectiveTreeForImpact(oldTree)
+	newEff, newErr := effectiveTreeForImpact(newTree)
 	oldScoped := wrapScopedSelectionForImpact(selectScoped(oldEff, path, scopedCleartext))
 	newScoped := wrapScopedSelectionForImpact(selectScoped(newEff, path, scopedCleartext))
-	return planConfigImpactEffective(oldScoped, newScoped)
+	plan := planConfigImpactEffective(oldScoped, newScoped)
+	plan.Warnings = appendExpansionWarningsForImpact(oldTree == newTree, oldErr, newErr)
+	return plan
+}
+
+func appendExpansionWarningsForImpact(sameTree bool, oldErr, newErr error) []string {
+	var warnings []string
+	if oldErr != nil {
+		warnings = append(warnings, fmt.Sprintf(
+			"group expansion unresolved in base config: %v; impact plan evaluated without full group inheritance", oldErr))
+	}
+	if newErr != nil && !(sameTree && oldErr != nil && newErr.Error() == oldErr.Error()) {
+		warnings = append(warnings, fmt.Sprintf(
+			"group expansion unresolved in candidate config: %v; impact plan evaluated without full group inheritance", newErr))
+	}
+	return warnings
 }
 
 func wrapScopedSelectionForImpact(sel scopedSelection) *ConfigTree {
@@ -313,13 +333,22 @@ func finalizeImpactPlan(changes []ImpactChange) *ImpactPlan {
 // RenderImpactPlan formats an ImpactPlan as concise human-readable text for
 // CLI `show | compare impact` and `commit check --impact`.
 func RenderImpactPlan(plan *ImpactPlan) string {
-	if plan == nil || len(plan.Changes) == 0 {
-		return "No configuration changes (impact: none)\n"
-	}
 	var b strings.Builder
+	if plan == nil || len(plan.Changes) == 0 {
+		if plan != nil {
+			for _, w := range plan.Warnings {
+				fmt.Fprintf(&b, "Warning: %s\n", w)
+			}
+		}
+		b.WriteString("No configuration changes (impact: none)\n")
+		return b.String()
+	}
 	fmt.Fprintf(&b, "Commit impact plan: %s\n", plan.Summary)
 	if plan.RestartCost != "" {
 		fmt.Fprintf(&b, "Estimated blast radius: %s\n", plan.RestartCost)
+	}
+	for _, w := range plan.Warnings {
+		fmt.Fprintf(&b, "Warning: %s\n", w)
 	}
 	for _, ch := range plan.Changes {
 		var sym string
@@ -345,17 +374,23 @@ func RenderImpactPlan(plan *ImpactPlan) string {
 	return b.String()
 }
 
-func effectiveTreeForImpact(t *ConfigTree) *ConfigTree {
+func effectiveTreeForImpact(t *ConfigTree) (*ConfigTree, error) {
 	if t == nil {
-		return &ConfigTree{}
+		return &ConfigTree{}, nil
 	}
-	eff := t.WithoutInactive()
+	// #19599: always operate on an owned deep copy so an all-active tree that
+	// falls back on group-expansion failure never aliases the caller's tree
+	// when annotations are stripped.
+	eff := t.cloneForExpansion()
 	expanded := eff.Clone()
+	var expandErr error
 	if _, err := expanded.ExpandGroupsNodeFallback15031(false); err == nil {
 		eff = expanded
+	} else {
+		expandErr = err
 	}
 	stripAnnotationsForImpact(eff.Children)
-	return eff
+	return eff, expandErr
 }
 
 func stripAnnotationsForImpact(nodes []*Node) {

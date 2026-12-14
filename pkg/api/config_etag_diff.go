@@ -153,12 +153,12 @@ func (s *Server) configDiffGetHandler(w http.ResponseWriter, r *http.Request) {
 	if target == nil {
 		target = base
 	}
-	plan := config.PlanConfigImpact(base, target)
 	etag := configstore.ConfigTreeETagDiff(base, target)
 	setConfigETag(w, etag)
 	if checkIfNoneMatch(w, r, etag) {
 		return
 	}
+	plan := config.PlanConfigImpact(base, target)
 	writeOK(w, ConfigDiffResponse{
 		Diff:   diffText,
 		Impact: plan,
@@ -237,8 +237,8 @@ func (s *Server) configDiffPostHandler(w http.ResponseWriter, r *http.Request) {
 	if target == nil {
 		target = base
 	}
-	plan := config.PlanConfigImpact(base, target)
 	etag := configstore.ConfigTreeETagDiff(base, target)
+	plan := config.PlanConfigImpact(base, target)
 	setConfigETag(w, etag)
 	writeOK(w, ConfigDiffResponse{
 		Diff:   diffText,
