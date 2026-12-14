@@ -3,6 +3,7 @@ package trafficgen
 import (
 	"context"
 	"encoding/binary"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -703,6 +704,87 @@ func TestSinkReconcileLossTailAndAbsentFlow(t *testing.T) {
 		loss, lossPct := sink.ReconcileLoss(40)
 		if loss != 10 || lossPct != 25.0 {
 			t.Fatalf("ReconcileLoss=(%d, %.4f%%) want (10, 25.0000%%)", loss, lossPct)
+		}
+	})
+}
+
+func TestSinkSequenceWrapAround(t *testing.T) {
+	tmpl := buildTemplateV4(ProtoUDP, 64, [6]byte{}, [6]byte{}, 0x0a000002, 64, 1234, 5201, 0)
+	deliver := func(sink *Sink, flow uint16, seq uint32) {
+		buf := make([]byte, len(tmpl))
+		stampPacketV4(buf, tmpl, flow, seq, 0x0a000001, 0x0a000002, 1234, 0, true)
+		sink.HandleFrame(buf, 0)
+	}
+
+	t.Run("contiguous_wrap_no_false_reorder_or_loss", func(t *testing.T) {
+		sink := NewSink(nil)
+		sink.flowState[0] = flowSeqState{
+			last:        math.MaxUint32 - 2,
+			seenMask:    1,
+			initialized: true,
+		}
+		for _, seq := range []uint32{math.MaxUint32 - 1, math.MaxUint32, 0, 1, 2} {
+			deliver(sink, 0, seq)
+		}
+		if sink.Loss() != 0 || sink.Reorder() != 0 || sink.Dup() != 0 {
+			t.Fatalf("contiguous wrap got loss=%d reorder=%d dup=%d want 0,0,0",
+				sink.Loss(), sink.Reorder(), sink.Dup())
+		}
+		if sink.flowState[0].last != 2 {
+			t.Fatalf("last=%d want 2", sink.flowState[0].last)
+		}
+	})
+
+	t.Run("missing_and_late_zero_plus_duplicates_across_wrap", func(t *testing.T) {
+		sink := NewSink(nil)
+		sink.flowState[0] = flowSeqState{
+			last:        math.MaxUint32 - 2,
+			seenMask:    1,
+			initialized: true,
+		}
+		deliver(sink, 0, math.MaxUint32-1)
+		deliver(sink, 0, math.MaxUint32)
+		// Skip 0 and deliver 1: must detect 1 gap across wrap.
+		deliver(sink, 0, 1)
+		if sink.Loss() != 1 || sink.Reorder() != 0 || sink.Dup() != 0 {
+			t.Fatalf("after missing 0: loss=%d reorder=%d dup=%d want 1,0,0",
+				sink.Loss(), sink.Reorder(), sink.Dup())
+		}
+		// Late arrival of 0 reconciles loss back to 0 and counts 1 reorder.
+		deliver(sink, 0, 0)
+		if sink.Loss() != 0 || sink.Reorder() != 1 || sink.Dup() != 0 {
+			t.Fatalf("after late 0: loss=%d reorder=%d dup=%d want 0,1,0",
+				sink.Loss(), sink.Reorder(), sink.Dup())
+		}
+		// Duplicates straddling wrap (MaxUint32, 0, 1) must all register as dup.
+		deliver(sink, 0, math.MaxUint32)
+		deliver(sink, 0, 0)
+		deliver(sink, 0, 1)
+		if sink.Dup() != 3 || sink.Loss() != 0 || sink.Reorder() != 1 {
+			t.Fatalf("after wrap dups: dup=%d loss=%d reorder=%d want 3,0,1",
+				sink.Dup(), sink.Loss(), sink.Reorder())
+		}
+		// Post-wrap genuine gap (skip 2, deliver 3) must still be detected.
+		deliver(sink, 0, 3)
+		if sink.Loss() != 1 {
+			t.Fatalf("post-wrap gap loss=%d want 1", sink.Loss())
+		}
+	})
+
+	t.Run("ambiguity_bound_half_space_no_overflow", func(t *testing.T) {
+		sink := NewSink(nil)
+		sink.flowState[0] = flowSeqState{
+			last:        100,
+			seenMask:    1,
+			initialized: true,
+		}
+		// Exactly 2^31 ahead/behind (diff == math.MinInt32): treated as out-of-window reorder, no loss spike.
+		deliver(sink, 0, 100+uint32(1<<31))
+		if sink.Loss() != 0 || sink.Reorder() != 1 {
+			t.Fatalf("half-space bound: loss=%d reorder=%d want 0,1", sink.Loss(), sink.Reorder())
+		}
+		if sink.flowState[0].last != 100 {
+			t.Fatalf("half-space bound mutated last=%d want 100", sink.flowState[0].last)
 		}
 	})
 }

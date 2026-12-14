@@ -9,8 +9,9 @@ import (
 )
 
 type flowSeqState struct {
-	last     int64  // highest sequence number seen (-1 before first packet)
-	seenMask uint64 // bit i corresponds to seq == last - i (window size 64)
+	last        uint32 // highest modular 32-bit sequence number seen (RFC 1982 half-space)
+	seenMask    uint64 // bit i corresponds to seq == last - i (mod 2^32, window size 64)
+	initialized bool
 }
 
 // Sink receives frames, validates integrity (XPFT magic + IEEE CRC32), tracks
@@ -41,11 +42,7 @@ type Sink struct {
 }
 
 func NewSink(rx RxBackend) *Sink {
-	s := &Sink{rx: rx, flowState: make([]flowSeqState, 1<<16)}
-	for i := range s.flowState {
-		s.flowState[i].last = -1
-	}
-	return s
+	return &Sink{rx: rx, flowState: make([]flowSeqState, 1<<16)}
 }
 
 func (s *Sink) Received() uint64  { return atomic.LoadUint64(&s.recv) }
@@ -90,35 +87,38 @@ func (s *Sink) HandleFrame(frame []byte, rxNanos int64) {
 	}
 
 	st := &s.flowState[parsed.Flow]
-	sq := int64(parsed.Seq)
-	if st.last == -1 {
+	sq := parsed.Seq
+	if !st.initialized {
 		atomic.AddUint64(&s.flows, 1)
 		if sq > 0 {
 			atomic.AddUint64(&s.loss, uint64(sq))
 		}
 		st.last = sq
 		st.seenMask = 1
+		st.initialized = true
 		return
 	}
 
-	exp := st.last + 1
+	// RFC 1982 32-bit modular ordering: forward jumps lie in [1, 2^31-1];
+	// older/late packets lie in [-2^31, -1] (ambiguity bound 2^31).
+	diff := int32(sq - st.last)
 	switch {
-	case sq == exp:
+	case diff == 1:
 		st.seenMask = (st.seenMask << 1) | 1
 		st.last = sq
-	case sq > exp:
-		gap := uint64(sq - exp)
+	case diff > 1:
+		gap := uint64(diff - 1)
 		atomic.AddUint64(&s.loss, gap)
-		shift := uint64(sq - st.last)
+		shift := uint64(diff)
 		if shift >= 64 {
 			st.seenMask = 1
 		} else {
 			st.seenMask = (st.seenMask << shift) | 1
 		}
 		st.last = sq
-	case sq == st.last:
+	case diff == 0:
 		atomic.AddUint64(&s.dup, 1)
-	default: // sq < st.last
+	default: // diff < 0: older sequence (including wrap-around)
 		delta := uint64(st.last - sq)
 		if delta < 64 {
 			bit := uint64(1) << delta
