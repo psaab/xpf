@@ -231,3 +231,65 @@ func TestBridgeDomainsAndL2ACLStrictValidation19575(t *testing.T) {
 		t.Fatal("cloneFirewallFilter16001 aliased L2 slice backing storage")
 	}
 }
+
+func TestBridgeStaticMACMemberVlanTupleValidation19657(t *testing.T) {
+	// Tagged logical unit ge-0/0/1.10 carries only VLAN 10 while ge-0/0/2.20 carries VLAN 20.
+	// A static-mac naming ge-0/0/1.10 with vlan-id 20 must be rejected (#19657).
+	rejectTagged := parseSetCommands(t,
+		"set interfaces ge-0/0/1 vlan-tagging",
+		"set interfaces ge-0/0/1 unit 10 vlan-id 10",
+		"set interfaces ge-0/0/2 vlan-tagging",
+		"set interfaces ge-0/0/2 unit 20 vlan-id 20",
+		"set bridge-domains bd-multi vlan-id-list 10",
+		"set bridge-domains bd-multi vlan-id-list 20",
+		"set bridge-domains bd-multi interface ge-0/0/1.10",
+		"set bridge-domains bd-multi interface ge-0/0/2.20",
+		"set bridge-domains bd-multi bridge-options static-mac 02:aa:bb:cc:dd:01 interface ge-0/0/1.10",
+		"set bridge-domains bd-multi bridge-options static-mac 02:aa:bb:cc:dd:01 vlan-id 20",
+	)
+	if _, err := CompileConfig(rejectTagged); err == nil || !strings.Contains(err.Error(), "not carried by member interface") {
+		t.Fatalf("expected tagged unit ge-0/0/1.10 mismatch error, got %v", err)
+	}
+
+	// Trunk member ge-0/0/1.0 carries only VLAN 10 while ge-0/0/2.0 carries VLAN 20.
+	// Static-mac naming ge-0/0/1.0 with vlan-id 20 must be rejected.
+	rejectTrunk := parseSetCommands(t,
+		"set interfaces ge-0/0/1 unit 0 family bridge interface-mode trunk",
+		"set interfaces ge-0/0/1 unit 0 family bridge vlan-id-list 10",
+		"set interfaces ge-0/0/2 unit 0 family bridge interface-mode trunk",
+		"set interfaces ge-0/0/2 unit 0 family bridge vlan-id-list 20",
+		"set bridge-domains bd-multi vlan-id-list 10",
+		"set bridge-domains bd-multi vlan-id-list 20",
+		"set bridge-domains bd-multi bridge-options static-mac 02:aa:bb:cc:dd:01 interface ge-0/0/1.0",
+		"set bridge-domains bd-multi bridge-options static-mac 02:aa:bb:cc:dd:01 vlan-id 20",
+	)
+	if _, err := CompileConfig(rejectTrunk); err == nil || !strings.Contains(err.Error(), "not carried by member interface") {
+		t.Fatalf("expected trunk member ge-0/0/1.0 mismatch error, got %v", err)
+	}
+
+	// Matching tagged tuple (ge-0/0/1.10 + vlan-id 10) and access-port domain-VLAN fallback
+	// (ge-0/0/3.0 access in VLAN 10 + vlan-id 10) must both be accepted.
+	acceptValid := parseSetCommands(t,
+		"set interfaces ge-0/0/1 vlan-tagging",
+		"set interfaces ge-0/0/1 unit 10 vlan-id 10",
+		"set interfaces ge-0/0/2 vlan-tagging",
+		"set interfaces ge-0/0/2 unit 20 vlan-id 20",
+		"set interfaces ge-0/0/3 unit 0 family bridge interface-mode access",
+		"set interfaces ge-0/0/3 unit 0 family bridge vlan-id-list 10",
+		"set bridge-domains bd-multi vlan-id-list 10",
+		"set bridge-domains bd-multi vlan-id-list 20",
+		"set bridge-domains bd-multi interface ge-0/0/1.10",
+		"set bridge-domains bd-multi interface ge-0/0/2.20",
+		"set bridge-domains bd-multi bridge-options static-mac 02:aa:bb:cc:dd:01 interface ge-0/0/1.10",
+		"set bridge-domains bd-multi bridge-options static-mac 02:aa:bb:cc:dd:01 vlan-id 10",
+		"set bridge-domains bd-multi bridge-options static-mac 02:aa:bb:cc:dd:02 interface ge-0/0/3.0",
+		"set bridge-domains bd-multi bridge-options static-mac 02:aa:bb:cc:dd:02 vlan-id 10",
+	)
+	cfg, err := CompileConfig(acceptValid)
+	if err != nil {
+		t.Fatalf("expected valid tagged and access static-mac tuples to pass, got: %v", err)
+	}
+	if len(cfg.BridgeDomains) != 1 || len(cfg.BridgeDomains[0].StaticMACs) != 2 {
+		t.Fatalf("unexpected compiled static MACs: %+v", cfg.BridgeDomains)
+	}
+}

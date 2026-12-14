@@ -621,7 +621,7 @@ func validateOneBridgeDomainOptions19575(cfg *Config, bd *BridgeDomainConfig) er
 	if len(bd.StaticMACs) == 0 {
 		return nil
 	}
-	memberSet := bridgeDomainConfiguredMembers19575(cfg, bd)
+	memberVLANs := bridgeDomainConfiguredMemberVLANs19575(cfg, bd)
 	bdVlanSet := make(map[int]bool, len(bd.VlanIDs))
 	for _, v := range bd.VlanIDs {
 		bdVlanSet[v] = true
@@ -633,7 +633,8 @@ func validateOneBridgeDomainOptions19575(cfg *Config, bd *BridgeDomainConfig) er
 		if sm.Interface == "" {
 			return fmt.Errorf("bridge-domain %s: static-mac %q requires a target member interface", bd.Name, sm.MAC)
 		}
-		if !memberSet[sm.Interface] {
+		vset, isMember := memberVLANs[sm.Interface]
+		if !isMember {
 			return fmt.Errorf("bridge-domain %s: static-mac %q references interface %q which is not a member of this bridge domain",
 				bd.Name, sm.MAC, sm.Interface)
 		}
@@ -644,20 +645,72 @@ func validateOneBridgeDomainOptions19575(cfg *Config, bd *BridgeDomainConfig) er
 			if len(bdVlanSet) > 0 && !bdVlanSet[sm.VlanID] {
 				return fmt.Errorf("bridge-domain %s: static-mac %q vlan-id %d is not in bridge-domain vlan-id-list", bd.Name, sm.MAC, sm.VlanID)
 			}
+			// Mirror Rust compile_bd_static_macs (#19657): tagged/trunk members must
+			// carry sm.VlanID on the same effective member row; untagged/access
+			// members (effective wire VLAN 0) accept any domain VLAN.
+			if !vset[sm.VlanID] && !vset[0] {
+				return fmt.Errorf("bridge-domain %s: static-mac %q vlan-id %d is not carried by member interface %q",
+					bd.Name, sm.MAC, sm.VlanID, sm.Interface)
+			}
 		}
 	}
 	return nil
 }
 
-func bridgeDomainConfiguredMembers19575(cfg *Config, bd *BridgeDomainConfig) map[string]bool {
-	members := make(map[string]bool, len(bd.Members))
+func bridgeDomainConfiguredMemberVLANs19575(cfg *Config, bd *BridgeDomainConfig) map[string]map[int]bool {
+	memberVLANs := make(map[string]map[int]bool, len(bd.Members))
+	addTuple := func(ref string, vid int) {
+		if ref == "" {
+			return
+		}
+		vset := memberVLANs[ref]
+		if vset == nil {
+			vset = make(map[int]bool)
+			memberVLANs[ref] = vset
+		}
+		if vid > 0 && vset[0] {
+			delete(vset, 0)
+		}
+		if vid == 0 && len(vset) > 0 && !vset[0] {
+			return
+		}
+		vset[vid] = true
+	}
+	lookupUnit := func(ref string) *InterfaceUnit {
+		if cfg.Interfaces.Interfaces == nil {
+			return nil
+		}
+		base, unitStr, ok := strings.Cut(ref, ".")
+		unitNum := 0
+		if ok {
+			n, err := strconv.Atoi(unitStr)
+			if err != nil {
+				return nil
+			}
+			unitNum = n
+		}
+		ifc := cfg.Interfaces.Interfaces[base]
+		if ifc == nil || ifc.Units == nil {
+			return nil
+		}
+		return ifc.Units[unitNum]
+	}
+
 	for _, m := range bd.Members {
-		if m != "" {
-			members[m] = true
+		if m == "" {
+			continue
+		}
+		u := lookupUnit(m)
+		if u != nil && u.FamilyBridge && u.BridgeMode == "access" {
+			addTuple(m, 0)
+		} else if u != nil && u.VlanID > 0 {
+			addTuple(m, u.VlanID)
+		} else {
+			addTuple(m, 0)
 		}
 	}
 	if cfg.Interfaces.Interfaces == nil || len(bd.VlanIDs) == 0 {
-		return members
+		return memberVLANs
 	}
 	bdVlanSet := make(map[int]bool, len(bd.VlanIDs))
 	for _, v := range bd.VlanIDs {
@@ -671,15 +724,20 @@ func bridgeDomainConfiguredMembers19575(cfg *Config, bd *BridgeDomainConfig) map
 			if u == nil || !u.FamilyBridge {
 				continue
 			}
+			ref := fmt.Sprintf("%s.%d", ifName, num)
 			for _, vid := range u.BridgeVLANMembers {
-				if bdVlanSet[vid] {
-					members[fmt.Sprintf("%s.%d", ifName, num)] = true
-					break
+				if !bdVlanSet[vid] {
+					continue
+				}
+				if u.BridgeMode == "access" {
+					addTuple(ref, 0)
+				} else {
+					addTuple(ref, vid)
 				}
 			}
 		}
 	}
-	return members
+	return memberVLANs
 }
 
 func validateInterfaceL2Unit19575(ifName string, unitNum int, u *InterfaceUnit) error {
