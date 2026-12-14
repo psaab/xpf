@@ -36,13 +36,13 @@ func TestIfTableServesErrorDiscardUcastLastChange15232(t *testing.T) {
 		{9, 12345, tagTimeTicks, "ifLastChange"},
 		{11, 111, tagCounter32, "ifInUcastPkts"},
 		{12, 22, tagCounter32, "ifInNUcastPkts"},
-		{13, 3, tagCounter32, "ifInErrors"},
-		{14, 4, tagCounter32, "ifInDiscards"},
+		{13, 4, tagCounter32, "ifInDiscards"},
+		{14, 3, tagCounter32, "ifInErrors"},
 		{15, 5, tagCounter32, "ifInUnknownProtos"},
 		{17, 222, tagCounter32, "ifOutUcastPkts"},
 		{18, 33, tagCounter32, "ifOutNUcastPkts"},
-		{19, 6, tagCounter32, "ifOutErrors"},
-		{20, 7, tagCounter32, "ifOutDiscards"},
+		{19, 7, tagCounter32, "ifOutDiscards"},
+		{20, 6, tagCounter32, "ifOutErrors"},
 	}
 	for _, tc := range cases {
 		val, tag := a.getOIDValue(ifTableOID15232(tc.col, 7))

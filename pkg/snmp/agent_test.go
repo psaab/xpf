@@ -864,7 +864,7 @@ func TestIfXTable_GETNEXTWalk(t *testing.T) {
 	a.SetIfDataFn(testIfXData)
 
 	// GETNEXT from last ifTable entry should reach ifXTable
-	// Last ifTable entry is ifOutDiscards (col 20) for ifIndex 3 (#15232)
+	// Last ifTable entry is ifOutErrors (col 20) for ifIndex 3 (#15232, #19750)
 	lastIfTable := append(append([]int{}, oidIfTablePrefix...), 20, 3)
 	next := a.findNextOID(lastIfTable)
 	if next == nil {

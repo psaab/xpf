@@ -139,9 +139,9 @@ var (
 	// Columns: 1=ifIndex, 2=ifDescr, 3=ifType, 4=ifMtu, 5=ifSpeed,
 	//          7=ifAdminStatus, 8=ifOperStatus, 9=ifLastChange,
 	//          10=ifInOctets, 11=ifInUcastPkts, 12=ifInNUcastPkts,
-	//          13=ifInErrors, 14=ifInDiscards, 15=ifInUnknownProtos,
+	//          13=ifInDiscards, 14=ifInErrors, 15=ifInUnknownProtos,
 	//          16=ifOutOctets, 17=ifOutUcastPkts, 18=ifOutNUcastPkts,
-	//          19=ifOutErrors, 20=ifOutDiscards (#15232 A48-02)
+	//          19=ifOutDiscards, 20=ifOutErrors (RFC 2863 §6; #15232, #19750)
 	oidIfTablePrefix = []int{1, 3, 6, 1, 2, 1, 2, 2, 1}
 
 	// ifXTable column OIDs: 1.3.6.1.2.1.31.1.1.1.<col>.<ifIndex>
@@ -190,13 +190,13 @@ type IfData struct {
 	LastChange      uint32 // TimeTicks hundredths since agent start of last oper change; 0 = never changed
 	InUcastPkts     uint32 // Counter32 (ifTable.11)
 	InNonUcastPkts  uint32 // Counter32 (ifTable.12)
-	InErrors        uint32 // Counter32 (ifTable.13)
-	InDiscards      uint32 // Counter32 (ifTable.14)
+	InDiscards      uint32 // Counter32 (ifTable.13, ifInDiscards)
+	InErrors        uint32 // Counter32 (ifTable.14, ifInErrors)
 	InUnknownProtos uint32 // Counter32 (ifTable.15)
 	OutUcastPkts    uint32 // Counter32 (ifTable.17)
 	OutNonUcastPkts uint32 // Counter32 (ifTable.18)
-	OutErrors       uint32 // Counter32 (ifTable.19)
-	OutDiscards     uint32 // Counter32 (ifTable.20)
+	OutDiscards     uint32 // Counter32 (ifTable.19, ifOutDiscards)
+	OutErrors       uint32 // Counter32 (ifTable.20, ifOutErrors)
 
 	// ifXTable fields (64-bit high-capacity counters).
 	IfName           string // interface name (ifXTable.1)
@@ -2149,10 +2149,10 @@ func getIfTableValue(col, ifIdx int, ifaces []IfData) ([]byte, byte) {
 		return berEncodeCounter32(iface.InUcastPkts), tagCounter32
 	case 12: // ifInNUcastPkts
 		return berEncodeCounter32(iface.InNonUcastPkts), tagCounter32
-	case 13: // ifInErrors
-		return berEncodeCounter32(iface.InErrors), tagCounter32
-	case 14: // ifInDiscards
+	case 13: // ifInDiscards (RFC 2863 §6)
 		return berEncodeCounter32(iface.InDiscards), tagCounter32
+	case 14: // ifInErrors (RFC 2863 §6)
+		return berEncodeCounter32(iface.InErrors), tagCounter32
 	case 15: // ifInUnknownProtos
 		return berEncodeCounter32(iface.InUnknownProtos), tagCounter32
 	case 16: // ifOutOctets
@@ -2161,10 +2161,10 @@ func getIfTableValue(col, ifIdx int, ifaces []IfData) ([]byte, byte) {
 		return berEncodeCounter32(iface.OutUcastPkts), tagCounter32
 	case 18: // ifOutNUcastPkts
 		return berEncodeCounter32(iface.OutNonUcastPkts), tagCounter32
-	case 19: // ifOutErrors
-		return berEncodeCounter32(iface.OutErrors), tagCounter32
-	case 20: // ifOutDiscards
+	case 19: // ifOutDiscards (RFC 2863 §6)
 		return berEncodeCounter32(iface.OutDiscards), tagCounter32
+	case 20: // ifOutErrors (RFC 2863 §6)
+		return berEncodeCounter32(iface.OutErrors), tagCounter32
 	}
 	return nil, 0
 }

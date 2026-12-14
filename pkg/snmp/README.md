@@ -668,8 +668,8 @@ snapshot-recorded logical child with a distinct AF_XDP-bound parent — with
 
 - **Suppressed columns:** traffic, error, and discard counter columns in
   `ifTable` (cols 10–20: `ifInOctets`, `ifInUcastPkts`, `ifInNUcastPkts`,
-  `ifInErrors`, `ifInDiscards`, `ifInUnknownProtos`, `ifOutOctets`,
-  `ifOutUcastPkts`, `ifOutNUcastPkts`, `ifOutErrors`, `ifOutDiscards`) and
+  `ifInDiscards`, `ifInErrors`, `ifInUnknownProtos`, `ifOutOctets`,
+  `ifOutUcastPkts`, `ifOutNUcastPkts`, `ifOutDiscards`, `ifOutErrors`) and
   `ifXTable` (cols 2–7, 10–11: `ifInMulticastPkts`, `ifInBroadcastPkts`,
   `ifOutMulticastPkts`, `ifOutBroadcastPkts`, `ifHCInOctets`,
   `ifHCInUcastPkts`, `ifHCOutOctets`, `ifHCOutUcastPkts`) are omitted from the
@@ -690,9 +690,9 @@ snapshot-recorded logical child with a distinct AF_XDP-bound parent — with
 ### ifTable error/discard/unicast columns, ifLastChange, trap-only enable, reth rows (#15232)
 
 - ifTable now also serves cols 9 (`ifLastChange`, TimeTicks), 11/12
-  (`ifInUcastPkts`/`ifInNUcastPkts`), 13/14/15 (`ifInErrors`/
-  `ifInDiscards`/`ifInUnknownProtos`), 17/18 (`ifOutUcastPkts`/
-  `ifOutNUcastPkts`) and 19/20 (`ifOutErrors`/`ifOutDiscards`) as
+  (`ifInUcastPkts`/`ifInNUcastPkts`), 13/14/15 (`ifInDiscards`/
+  `ifInErrors`/`ifInUnknownProtos`), 17/18 (`ifOutUcastPkts`/
+  `ifOutNUcastPkts`) and 19/20 (`ifOutDiscards`/`ifOutErrors`) as
   Counter32. `deriveIfCounters` maps them from `rtnl_link_stats`
   (`RxErrors/RxDropped/TxErrors/TxDropped`); IN non-unicast is the RX
   `Multicast` sub-count, OUT non-unicast and `ifInUnknownProtos` are
