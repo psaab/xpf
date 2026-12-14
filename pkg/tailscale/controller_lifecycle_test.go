@@ -85,6 +85,119 @@ func TestRegisterSuccessThenClaimFailureStillDeregistersOnStop19624(t *testing.T
 	}
 }
 
+func TestDemotionFailedRouteWithdrawalRetriesAndPromotionCancelsStale19625(t *testing.T) {
+	ctx := context.Background()
+	srv := NewLocalControlServer("")
+	defer srv.Close()
+
+	_, obsPub, err := GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	obsClient := NewHTTPControlClient(srv.URL())
+	if _, err := obsClient.Register(ctx, RegisterRequest{
+		Hostname:     "observer",
+		PublicKeyHex: obsPub.Hex(),
+		Ephemeral:    true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	fc := &faultControlClient{inner: NewHTTPControlClient(srv.URL())}
+	dp := &fakeDataplane{}
+	rm := &fakeRouteMgr{}
+	ctrl := NewController(
+		WithDataplane(dp),
+		WithRouteManager(rm),
+		WithControlFactory(func(string) ControlClient { return fc }),
+	)
+
+	cfg := &config.TailscaleConfig{
+		Interface:       "ts0",
+		Hostname:        "ha-persistent-gw",
+		LoginServer:     srv.URL(),
+		StateDir:        filepath.Join(t.TempDir(), "state"),
+		Ephemeral:       false,
+		AdvertiseRoutes: []string{"10.77.0.0/24"},
+		ListenPort:      41641,
+		RedundancyGroup: 1,
+	}
+	if err := ctrl.Reconcile(ctx, cfg, true); err != nil {
+		t.Fatalf("active Reconcile: %v", err)
+	}
+
+	// 1. Demote while coordinator UpdateRoutes fails transiently.
+	fc.failNextRoutes.Store(1)
+	if err := ctrl.Reconcile(ctx, cfg, false); err == nil {
+		t.Fatal("expected demotion to surface failed UpdateRoutes withdrawal error")
+	}
+	if !ctrl.HasPendingStandbyCleanup() {
+		t.Fatal("expected pending standby cleanup to remain owned after failed withdrawal")
+	}
+	if ctrl.Status().LastError == "" {
+		t.Fatal("expected LastError to remain visible after failed withdrawal")
+	}
+	// Coordinator still has the advertised route until retry succeeds.
+	mStale, err := obsClient.FetchMap(ctx, obsPub.Hex())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mStale.Peers) != 1 || len(mStale.Peers[0].AdvertisedRoutes) != 1 {
+		t.Fatalf("expected coordinator to still hold 1 route before retry, got %+v", mStale.Peers)
+	}
+
+	// 2. Coordinator recovers; standby reconcile retries the owed withdrawal and clears error.
+	if err := ctrl.Reconcile(ctx, cfg, false); err != nil {
+		t.Fatalf("standby retry Reconcile: %v", err)
+	}
+	if ctrl.HasPendingStandbyCleanup() {
+		t.Fatal("expected pending standby cleanup cleared after successful retry")
+	}
+	if ctrl.Status().LastError != "" {
+		t.Fatalf("expected LastError cleared after successful retry, got %q", ctrl.Status().LastError)
+	}
+	mCleared, err := obsClient.FetchMap(ctx, obsPub.Hex())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mCleared.Peers) != 1 || len(mCleared.Peers[0].AdvertisedRoutes) != 0 {
+		t.Fatalf("expected advertised routes withdrawn on coordinator after standby retry, got %+v", mCleared.Peers)
+	}
+
+	// 3. Re-promote, then fail demotion again, then PROMOTE before standby retry:
+	//    promotion MUST cancel the stale pending withdrawal so RetryPendingStandbyCleanup is a no-op!
+	if err := ctrl.Reconcile(ctx, cfg, true); err != nil {
+		t.Fatalf("re-promote Reconcile: %v", err)
+	}
+	fc.failNextRoutes.Store(1)
+	if err := ctrl.Reconcile(ctx, cfg, false); err == nil {
+		t.Fatal("expected second demotion withdrawal failure")
+	}
+	if !ctrl.HasPendingStandbyCleanup() {
+		t.Fatal("expected pending standby cleanup")
+	}
+	if err := ctrl.Reconcile(ctx, cfg, true); err != nil {
+		t.Fatalf("conflicting promotion Reconcile: %v", err)
+	}
+	if ctrl.HasPendingStandbyCleanup() {
+		t.Fatal("promotion must cancel stale pending standby cleanup")
+	}
+	routesBeforeStale := fc.routesCallCount.Load()
+	if err := ctrl.RetryPendingStandbyCleanup(ctx); err != nil {
+		t.Fatalf("RetryPendingStandbyCleanup after promotion: %v", err)
+	}
+	if fc.routesCallCount.Load() != routesBeforeStale {
+		t.Fatal("stale standby retry must not send UpdateRoutes after promotion")
+	}
+	mActive, err := obsClient.FetchMap(ctx, obsPub.Hex())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mActive.Peers) != 1 || len(mActive.Peers[0].AdvertisedRoutes) != 1 {
+		t.Fatalf("promoted node routes must stay advertised, got %+v", mActive.Peers)
+	}
+}
+
 type faultControlClient struct {
 	inner             ControlClient
 	failNextRegister  atomic.Int32

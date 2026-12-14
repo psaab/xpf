@@ -58,6 +58,14 @@ type PolicyChecker interface {
 // DiscoSender sends outbound authenticated DISCO control frames (e.g. pongs).
 type DiscoSender func(to netip.AddrPort, payload []byte) error
 
+type pendingStandbyCleanup struct {
+	gen            uint64
+	ctrl           ControlClient
+	nodePub        Key
+	withdrawRoutes bool
+	deregister     bool
+}
+
 // Controller manages native Tailscale node coordination, HA standby gating,
 // peer WireGuard config sync into xpf-userspace-dp's #19592 lock-free WgEngine
 // (for real Noise IK session negotiation), subnet-router route advertisement
@@ -90,6 +98,8 @@ type Controller struct {
 	registered      bool
 	dataplaneActive bool
 	haActive        bool
+	haGen           uint64
+	pendingCleanup  *pendingStandbyCleanup
 	ackedRegCfg     *config.TailscaleConfig
 	ackedNodePub    Key
 	ackedEndpoints  []netip.AddrPort
@@ -244,6 +254,17 @@ func (c *Controller) Reconcile(ctx context.Context, cfg *config.TailscaleConfig,
 	ctrlURL := c.controlServerURL
 	wasRegistered := c.registered
 	wasDPActive := c.dataplaneActive
+	wasHAActive := c.haActive
+	if haActive && (!wasHAActive || c.pendingCleanup != nil) {
+		c.haGen++
+		c.pendingCleanup = nil
+	}
+	curHAGen := c.haGen
+	var existingPending *pendingStandbyCleanup
+	if !haActive && c.pendingCleanup != nil && c.pendingCleanup.gen == curHAGen {
+		cp := *c.pendingCleanup
+		existingPending = &cp
+	}
 	ackedRegCfg := cloneTailscaleConfig(c.ackedRegCfg)
 	ackedNodePub := c.ackedNodePub
 	ackedEndpoints := append([]netip.AddrPort(nil), c.ackedEndpoints...)
@@ -262,21 +283,42 @@ func (c *Controller) Reconcile(ctx context.Context, cfg *config.TailscaleConfig,
 	// HA STANDBY GATE: never write state-dir, register, or advertise routes from standby!
 	if !haActive {
 		var demoteErrs []string
+		var (
+			cleanupCtrl    ControlClient
+			cleanupPub     Key
+			needWithdraw   bool
+			needDeregister bool
+		)
 		if wasRegistered && ctrl != nil && !nodePub.IsZero() {
-			if len(prevAdvertised) > 0 {
-				if _, err := ctrl.UpdateRoutes(ctx, RouteUpdateRequest{
-					PublicKeyHex:     nodePub.Hex(),
+			cleanupCtrl = ctrl
+			cleanupPub = nodePub
+			needWithdraw = len(prevAdvertised) > 0
+			needDeregister = nextCfg.Ephemeral
+		} else if existingPending != nil && existingPending.ctrl != nil && !existingPending.nodePub.IsZero() {
+			cleanupCtrl = existingPending.ctrl
+			cleanupPub = existingPending.nodePub
+			needWithdraw = existingPending.withdrawRoutes
+			needDeregister = existingPending.deregister
+		}
+		if cleanupCtrl != nil && !cleanupPub.IsZero() {
+			if needWithdraw {
+				if _, err := cleanupCtrl.UpdateRoutes(ctx, RouteUpdateRequest{
+					PublicKeyHex:     cleanupPub.Hex(),
 					AdvertisedRoutes: nil,
 				}); err != nil {
 					demoteErrs = append(demoteErrs, fmt.Sprintf("withdraw routes: %s", SanitizeError(err.Error())))
+				} else {
+					needWithdraw = false
 				}
 			}
-			if nextCfg.Ephemeral {
+			if needDeregister {
 				dctx, dcancel := boundedContext(ctx, stopDeregisterTimeout)
-				err := ctrl.Deregister(dctx, nodePub.Hex())
+				err := cleanupCtrl.Deregister(dctx, cleanupPub.Hex())
 				dcancel()
 				if err != nil {
 					demoteErrs = append(demoteErrs, fmt.Sprintf("deregister: %s", SanitizeError(err.Error())))
+				} else {
+					needDeregister = false
 				}
 			}
 		}
@@ -315,11 +357,26 @@ func (c *Controller) Reconcile(ctx context.Context, cfg *config.TailscaleConfig,
 		c.selfIPs = nil
 		c.peers = nil
 		clear(c.lastAuthKeyHash[:])
+		if c.haGen == curHAGen {
+			if (needWithdraw || needDeregister) && cleanupCtrl != nil && !cleanupPub.IsZero() {
+				c.pendingCleanup = &pendingStandbyCleanup{
+					gen:            curHAGen,
+					ctrl:           cleanupCtrl,
+					nodePub:        cleanupPub,
+					withdrawRoutes: needWithdraw,
+					deregister:     needDeregister,
+				}
+			} else {
+				c.pendingCleanup = nil
+			}
+		}
 		if dpStatus != nil {
 			c.lastDPStatus = dpStatus
 		}
 		if len(demoteErrs) > 0 {
 			c.lastErr = SanitizeError(strings.Join(demoteErrs, "; "))
+			c.mu.Unlock()
+			return fmt.Errorf("tailscale standby demotion incomplete: %s", strings.Join(demoteErrs, "; "))
 		}
 		c.mu.Unlock()
 		return nil
@@ -615,6 +672,67 @@ func (c *Controller) RelayViaDERP(peerPubHex string, payload []byte) error {
 	return err
 }
 
+// HasPendingStandbyCleanup reports whether an earlier HA demotion left remote
+// coordinator route withdrawal or deregistration incomplete (#19625).
+func (c *Controller) HasPendingStandbyCleanup() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.haActive && c.pendingCleanup != nil && c.pendingCleanup.gen == c.haGen
+}
+
+// RetryPendingStandbyCleanup retries generation-bound remote standby cleanup
+// owed from an earlier failed HA demotion, refusing to run if the node has
+// since promoted to a newer HA epoch (#19625).
+func (c *Controller) RetryPendingStandbyCleanup(ctx context.Context) error {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+
+	c.mu.Lock()
+	if c.haActive || c.pendingCleanup == nil || c.pendingCleanup.gen != c.haGen {
+		c.mu.Unlock()
+		return nil
+	}
+	pending := *c.pendingCleanup
+	c.mu.Unlock()
+
+	var errs []string
+	if pending.withdrawRoutes && pending.ctrl != nil && !pending.nodePub.IsZero() {
+		if _, err := pending.ctrl.UpdateRoutes(ctx, RouteUpdateRequest{
+			PublicKeyHex:     pending.nodePub.Hex(),
+			AdvertisedRoutes: nil,
+		}); err != nil {
+			errs = append(errs, fmt.Sprintf("withdraw routes: %s", SanitizeError(err.Error())))
+		} else {
+			pending.withdrawRoutes = false
+		}
+	}
+	if pending.deregister && pending.ctrl != nil && !pending.nodePub.IsZero() {
+		dctx, dcancel := boundedContext(ctx, stopDeregisterTimeout)
+		err := pending.ctrl.Deregister(dctx, pending.nodePub.Hex())
+		dcancel()
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("deregister: %s", SanitizeError(err.Error())))
+		} else {
+			pending.deregister = false
+		}
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.haActive || c.haGen != pending.gen {
+		return nil
+	}
+	if pending.withdrawRoutes || pending.deregister {
+		cp := pending
+		c.pendingCleanup = &cp
+		c.lastErr = SanitizeError(strings.Join(errs, "; "))
+		return fmt.Errorf("tailscale standby cleanup retry incomplete: %s", strings.Join(errs, "; "))
+	}
+	c.pendingCleanup = nil
+	c.lastErr = ""
+	return nil
+}
+
 // Stop shuts down the Tailscale controller, releases the AF_XDP UDP claim,
 // deregisters ephemeral nodes with a bounded context, and zeroizes key material.
 func (c *Controller) Stop(ctx context.Context) error {
@@ -632,6 +750,11 @@ func (c *Controller) stopOp(ctx context.Context) error {
 	registered := c.registered
 	nodePub := c.nodePub
 	advertised := append([]netip.Prefix(nil), c.advertised...)
+	var pending *pendingStandbyCleanup
+	if c.pendingCleanup != nil {
+		cp := *c.pendingCleanup
+		pending = &cp
+	}
 	c.mu.Unlock()
 
 	if registered && ctrl != nil && cfg != nil && !nodePub.IsZero() {
@@ -643,6 +766,18 @@ func (c *Controller) stopOp(ctx context.Context) error {
 				PublicKeyHex:     nodePub.Hex(),
 				AdvertisedRoutes: nil,
 			})
+		}
+		dcancel()
+	} else if pending != nil && pending.ctrl != nil && !pending.nodePub.IsZero() {
+		dctx, dcancel := boundedContext(ctx, stopDeregisterTimeout)
+		if pending.withdrawRoutes {
+			_, _ = pending.ctrl.UpdateRoutes(dctx, RouteUpdateRequest{
+				PublicKeyHex:     pending.nodePub.Hex(),
+				AdvertisedRoutes: nil,
+			})
+		}
+		if pending.deregister {
+			_ = pending.ctrl.Deregister(dctx, pending.nodePub.Hex())
 		}
 		dcancel()
 	}
@@ -660,6 +795,8 @@ func (c *Controller) stopOp(ctx context.Context) error {
 	c.registered = false
 	c.dataplaneActive = false
 	c.haActive = false
+	c.haGen++
+	c.pendingCleanup = nil
 	c.ackedRegCfg = nil
 	c.ackedNodePub.Zero()
 	c.ackedEndpoints = nil
