@@ -96,26 +96,18 @@ func unitStateActiveForStop(state string) (bool, error) {
 
 func unitStateHealthyForDesired(state string) (bool, error) {
 	switch state {
-	case "active", "activating", "reloading":
+	case "active", "reloading":
 		return true, nil
-	case "deactivating", "inactive", "failed", "unknown", "maintenance":
-		// #19760: a "deactivating" unit is stopping and has no guaranteed
-		// start behind it. Desired-service reconciliation must NOT skip
-		// restart or publish healthy lease authority for a stopping unit.
+	case "activating", "deactivating", "inactive", "failed", "unknown", "maintenance":
+		// #19760: a "deactivating" unit is stopping with no guaranteed start
+		// behind it, and an "activating" unit has not finished starting (and
+		// includes crashed SubState=auto-restart units). Desired-service
+		// reconciliation must NOT skip restart or publish healthy lease
+		// authority unless the unit is actually "active" or "reloading".
 		return false, nil
 	default:
 		return false, fmt.Errorf("unrecognized systemd unit state %q", state)
 	}
-}
-
-// unitIsActive reports whether a systemd unit is active-for-stop (including
-// "deactivating") by querying `systemctl is-active` (#4870, #19760).
-func unitIsActive(unit string) (bool, error) {
-	state, err := queryUnitState(unit)
-	if err != nil {
-		return false, err
-	}
-	return unitStateActiveForStop(state)
 }
 
 const (

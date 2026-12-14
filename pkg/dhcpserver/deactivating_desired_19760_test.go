@@ -135,6 +135,26 @@ func TestDeactivatingDesiredUnitNotTreatedHealthy19760(t *testing.T) {
 	}
 	mu.Unlock()
 
+	// Scenario C: an "activating" unit (including crashed SubState=auto-restart)
+	// must NOT be treated as healthy on desired apply or by IsRunning().
+	mu.Lock()
+	states[kea4Svc] = "activating"
+	states[kea6Svc] = "activating"
+	calls = nil
+	mu.Unlock()
+	if m.IsRunning() {
+		t.Fatal("IsRunning() returned true when both units are activating")
+	}
+	if err := m.ApplyWithLeaseAuthority(cfg, LeaseApplyAuthority{Generation: 6}); err != nil {
+		t.Fatalf("activating desired ApplyWithLeaseAuthority: %v", err)
+	}
+	mu.Lock()
+	activatingCalls := append([]string(nil), calls...)
+	mu.Unlock()
+	if len(activatingCalls) != 2 || activatingCalls[0] != "restart "+kea4Svc || activatingCalls[1] != "restart "+kea6Svc {
+		t.Fatalf("activating desired apply calls = %v, want restarts for both units", activatingCalls)
+	}
+
 	// Control 2: removal fencing still treats "deactivating" as active-for-stop.
 	mu.Lock()
 	states[kea4Svc] = "deactivating"
