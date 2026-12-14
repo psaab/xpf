@@ -24,6 +24,7 @@ use super::cold_path_hist::{
 };
 use super::neighbor::monotonic_nanos;
 use super::trace::{PacketTraceBuilder, TraceHub, TraceSessionConfig, TraceSnapshot};
+use arc_swap::ArcSwap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -239,12 +240,6 @@ impl AtomicStageCounter {
         self.raw_ticks.fetch_add(raw_ticks, Ordering::Relaxed);
     }
 
-    fn reset(&self) {
-        self.calls.store(0, Ordering::Relaxed);
-        self.packets.store(0, Ordering::Relaxed);
-        self.raw_ticks.store(0, Ordering::Relaxed);
-    }
-
     fn load(&self) -> (u64, u64, u64) {
         (
             self.calls.load(Ordering::Relaxed),
@@ -267,12 +262,39 @@ impl WorkerStageCounters {
             stages: std::array::from_fn(|_| AtomicStageCounter::new()),
         }
     }
+}
 
-    fn reset(&self) {
-        for s in &self.stages {
-            s.reset();
+/// Epoch-tagged bank of cache-line-isolated per-worker stage counters.
+///
+/// `StageProfileHub::reset()` swaps in a fresh zeroed `ProfileCounterBank`
+/// under a strictly newer `epoch` via `ArcSwap::store` so paused workers
+/// holding pre-reset `BatchStageAccumulator` or `BindingStageSpan` tokens
+/// cannot flush pre-reset cycles into the new epoch (and any concurrent
+/// in-flight atomic adds only touch the discarded prior bank).
+struct ProfileCounterBank {
+    epoch: u64,
+    workers: Box<[WorkerStageCounters]>,
+}
+
+impl ProfileCounterBank {
+    fn new(epoch: u64) -> Self {
+        let mut workers = Vec::with_capacity(MAX_PROFILE_WORKERS);
+        for _ in 0..MAX_PROFILE_WORKERS {
+            workers.push(WorkerStageCounters::new());
+        }
+        Self {
+            epoch,
+            workers: workers.into_boxed_slice(),
         }
     }
+}
+
+/// Opaque span token for standalone TX / rewrite / CoS stage timing.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::afxdp) struct BindingStageSpan {
+    clock_source: ClockSource,
+    start_tick: u64,
+    epoch: u64,
 }
 
 /// Aggregated per-stage profile statistics returned to control/CLI/REST.
@@ -309,6 +331,7 @@ pub(crate) struct StageProfileSnapshot {
 /// stack initialization happens on idle batches).
 pub(crate) struct BatchStageAccumulator {
     clock_source: ClockSource,
+    epoch: u64,
     calls: [u64; ProfileStage::COUNT],
     packets: [u64; ProfileStage::COUNT],
     raw_ticks: [u64; ProfileStage::COUNT],
@@ -316,9 +339,10 @@ pub(crate) struct BatchStageAccumulator {
 
 impl BatchStageAccumulator {
     #[inline]
-    pub(in crate::afxdp) fn begin(clock_source: ClockSource) -> Self {
+    pub(in crate::afxdp) fn begin(clock_source: ClockSource, epoch: u64) -> Self {
         Self {
             clock_source,
+            epoch,
             calls: [0; ProfileStage::COUNT],
             packets: [0; ProfileStage::COUNT],
             raw_ticks: [0; ProfileStage::COUNT],
@@ -345,7 +369,11 @@ impl BatchStageAccumulator {
 
     #[inline]
     pub(crate) fn flush(self, hub: &StageProfileHub, worker_id: u32) {
-        let Some(slot) = hub.workers.get(worker_id as usize) else {
+        let bank = hub.bank.load();
+        if bank.epoch != self.epoch {
+            return;
+        }
+        let Some(slot) = bank.workers.get(worker_id as usize) else {
             return;
         };
         for i in 0..ProfileStage::COUNT {
@@ -362,13 +390,14 @@ pub(crate) struct StageProfileHub {
     /// `0` when disarmed; active `generation` (> 0) when armed.
     armed_session: AtomicU64,
     generation: AtomicU64,
+    reset_epoch: AtomicU64,
     stride_mask: AtomicU32,
     deadline_ns: AtomicU64,
     clock_source: AtomicU8,
     calibration_published: AtomicBool,
     ns_per_tick_q32: AtomicU64,
     bracket_overhead_ticks: AtomicU64,
-    workers: Box<[WorkerStageCounters]>,
+    bank: ArcSwap<ProfileCounterBank>,
 }
 
 impl std::fmt::Debug for StageProfileHub {
@@ -376,6 +405,7 @@ impl std::fmt::Debug for StageProfileHub {
         f.debug_struct("StageProfileHub")
             .field("armed_session", &self.armed_session.load(Ordering::Relaxed))
             .field("generation", &self.generation.load(Ordering::Relaxed))
+            .field("reset_epoch", &self.reset_epoch.load(Ordering::Relaxed))
             .field("stride", &(self.stride_mask.load(Ordering::Relaxed) + 1))
             .finish()
     }
@@ -383,20 +413,17 @@ impl std::fmt::Debug for StageProfileHub {
 
 impl StageProfileHub {
     pub(crate) fn new() -> Self {
-        let mut workers = Vec::with_capacity(MAX_PROFILE_WORKERS);
-        for _ in 0..MAX_PROFILE_WORKERS {
-            workers.push(WorkerStageCounters::new());
-        }
         Self {
             armed_session: AtomicU64::new(0),
             generation: AtomicU64::new(0),
+            reset_epoch: AtomicU64::new(1),
             stride_mask: AtomicU32::new(DEFAULT_PROFILE_STRIDE - 1),
             deadline_ns: AtomicU64::new(0),
             clock_source: AtomicU8::new(ClockSource::Unset as u8),
             calibration_published: AtomicBool::new(false),
             ns_per_tick_q32: AtomicU64::new(1u64 << 32),
             bracket_overhead_ticks: AtomicU64::new(0),
-            workers: workers.into_boxed_slice(),
+            bank: ArcSwap::from_pointee(ProfileCounterBank::new(1)),
         }
     }
 
@@ -529,9 +556,18 @@ impl StageProfileHub {
     }
 
     pub(crate) fn reset(&self) {
-        for w in self.workers.iter() {
-            w.reset();
+        let mut new_epoch = self
+            .reset_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        if new_epoch == 0 {
+            new_epoch = self
+                .reset_epoch
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
         }
+        self.bank
+            .store(Arc::new(ProfileCounterBank::new(new_epoch)));
     }
 
     #[inline]
@@ -577,7 +613,8 @@ impl StageProfileHub {
             1 => ClockSource::Tsc,
             _ => ClockSource::ClockGettime,
         };
-        Some(BatchStageAccumulator::begin(cs))
+        let epoch = self.bank.load().epoch;
+        Some(BatchStageAccumulator::begin(cs, epoch))
     }
 
     #[cfg(test)]
@@ -589,7 +626,8 @@ impl StageProfileHub {
         self.maybe_begin_batch_with_mask(batch_seq, now_ns, None)
     }
 
-    /// Directly record a single sampled stage span (used for standalone TX / CoS hooks).
+    /// Directly record a single sampled stage span into the current counter bank.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn record_stage(
         &self,
@@ -601,7 +639,32 @@ impl StageProfileHub {
         if packets == 0 {
             return;
         }
-        let Some(slot) = self.workers.get(worker_id as usize) else {
+        let bank = self.bank.load();
+        let Some(slot) = bank.workers.get(worker_id as usize) else {
+            return;
+        };
+        slot.stages[stage as usize].add(1, packets, raw_ticks);
+    }
+
+    /// Directly record a single sampled stage span only if `epoch` still matches
+    /// the active counter bank (discarding pre-reset TX/CoS spans lock-free).
+    #[inline]
+    pub(crate) fn record_stage_for_epoch(
+        &self,
+        worker_id: u32,
+        stage: ProfileStage,
+        packets: u64,
+        raw_ticks: u64,
+        epoch: u64,
+    ) {
+        if packets == 0 {
+            return;
+        }
+        let bank = self.bank.load();
+        if bank.epoch != epoch {
+            return;
+        }
+        let Some(slot) = bank.workers.get(worker_id as usize) else {
             return;
         };
         slot.stages[stage as usize].add(1, packets, raw_ticks);
@@ -619,6 +682,7 @@ impl StageProfileHub {
         let cal = self.calibration();
         let overhead = cal.bracket_overhead_ticks;
 
+        let bank = self.bank.load();
         let mut rows = Vec::with_capacity(ProfileStage::COUNT);
         let mut total_corrected: u64 = 0;
         let mut parse_packets: u64 = 0;
@@ -630,7 +694,7 @@ impl StageProfileHub {
             let mut calls = 0u64;
             let mut packets = 0u64;
             let mut raw = 0u64;
-            for w in self.workers.iter() {
+            for w in bank.workers.iter() {
                 let (c, p, r) = w.stages[idx].load();
                 calls = calls.saturating_add(c);
                 packets = packets.saturating_add(p);
@@ -930,15 +994,16 @@ impl ObservabilityHub {
     }
 
     #[inline]
-    pub(crate) fn record_profile_stage(
+    pub(crate) fn record_profile_stage_for_epoch(
         &self,
         worker_id: u32,
         stage: ProfileStage,
         packets: u64,
         raw_ticks: u64,
+        epoch: u64,
     ) {
         self.profile
-            .record_stage(worker_id, stage, packets, raw_ticks);
+            .record_stage_for_epoch(worker_id, stage, packets, raw_ticks, epoch);
     }
 
     pub(crate) fn profile_snapshot(&self, now_ns: u64) -> StageProfileSnapshot {
@@ -1000,7 +1065,7 @@ pub(in crate::afxdp) fn attach_worker_observability(
 pub(in crate::afxdp) fn start_binding_stage_span(
     binding: &mut super::worker::BindingWorker,
     now_ns: u64,
-) -> Option<(ClockSource, u64)> {
+) -> Option<BindingStageSpan> {
     let obs = binding.telemetry.observability.as_ref()?;
     if (obs.any_armed_mask() & OBS_BIT_PROFILE) == 0 {
         return None;
@@ -1013,7 +1078,7 @@ fn start_binding_stage_span_cold(
     obs: &ObservabilityHub,
     span_seq: &mut u64,
     now_ns: u64,
-) -> Option<(ClockSource, u64)> {
+) -> Option<BindingStageSpan> {
     let sid = obs.profile.armed_session.load(Ordering::Acquire);
     if sid == 0 {
         return None;
@@ -1037,17 +1102,22 @@ fn start_binding_stage_span_cold(
         1 => ClockSource::Tsc,
         _ => ClockSource::ClockGettime,
     };
-    Some((cs, stage_timer_start(cs)))
+    let epoch = obs.profile.bank.load().epoch;
+    Some(BindingStageSpan {
+        clock_source: cs,
+        start_tick: stage_timer_start(cs),
+        epoch,
+    })
 }
 
 #[inline]
 pub(in crate::afxdp) fn end_binding_stage_span(
     binding: &super::worker::BindingWorker,
     stage: ProfileStage,
-    started: Option<(ClockSource, u64)>,
+    started: Option<BindingStageSpan>,
     packets: u64,
 ) {
-    let Some((cs, t0)) = started else {
+    let Some(span) = started else {
         return;
     };
     if packets == 0 {
@@ -1056,8 +1126,8 @@ pub(in crate::afxdp) fn end_binding_stage_span(
     let Some(obs) = binding.telemetry.observability.as_ref() else {
         return;
     };
-    let dt = stage_timer_end(cs).saturating_sub(t0);
-    obs.record_profile_stage(binding.worker_id, stage, packets, dt);
+    let dt = stage_timer_end(span.clock_source).saturating_sub(span.start_tick);
+    obs.record_profile_stage_for_epoch(binding.worker_id, stage, packets, dt, span.epoch);
 }
 
 #[cfg(test)]

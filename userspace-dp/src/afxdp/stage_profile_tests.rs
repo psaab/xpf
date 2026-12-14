@@ -139,3 +139,74 @@ fn stage_profile_cpu_share_and_total_use_corrected_cycles_weighted_by_ingress_19
     assert!((rx_snap.total_cycles_per_pkt - 14.0).abs() < 1e-6);
     assert_eq!(rx_snap.stages[0].stage, "rx_poll");
 }
+
+#[test]
+fn stage_profile_reset_epoch_discards_paused_pre_reset_rx_and_tx_spans_19691() {
+    let obs = Arc::new(ObservabilityHub::new());
+    obs.profile.publish_calibration(TimerCalibration {
+        clock_source: ClockSource::ClockGettime,
+        ns_per_tick_q32: 1u64 << 32,
+        bracket_overhead_ticks: 0,
+    });
+    obs.arm_profile(1, 10, true, 1_000_000_000);
+
+    let mut binding = super::super::worker::BindingWorker::new_for_mirror_test(0, 0, 10, 0);
+    binding.telemetry.observability = Some(Arc::clone(&obs));
+
+    // Start BOTH an RX batch accumulator and a standalone TX binding span in epoch 1.
+    let mut pre_reset_batch = obs
+        .maybe_begin_profile_batch(0, 1_000_000_100)
+        .expect("begin pre-reset RX batch");
+    let t0 = pre_reset_batch.start_span();
+    pre_reset_batch.end_span(ProfileStage::Parse, t0, 32);
+
+    let pre_reset_tx = start_binding_stage_span(&mut binding, 1_000_000_150)
+        .expect("start pre-reset TX span");
+
+    // Control plane resets (or re-arms with reset=true) while the worker is mid-batch / mid-TX.
+    obs.arm_profile(1, 10, true, 1_000_000_200);
+
+    // Paused worker now completes and flushes its pre-reset RX batch and TX span.
+    obs.flush_profile_batch(pre_reset_batch, 0);
+    end_binding_stage_span(&binding, ProfileStage::Rewrite, Some(pre_reset_tx), 16);
+
+    // The new epoch MUST be completely clean (zero calls/packets/cycles leaked from epoch 1).
+    let snap_after_stale = obs.profile_snapshot(1_000_000_300);
+    for row in &snap_after_stale.stages {
+        assert_eq!(row.calls, 0, "stale calls leaked into stage {}", row.stage);
+        assert_eq!(
+            row.packets, 0,
+            "stale packets leaked into stage {}",
+            row.stage
+        );
+        assert_eq!(
+            row.raw_cycles, 0,
+            "stale cycles leaked into stage {}",
+            row.stage
+        );
+    }
+
+    // New-epoch RX batch and TX span MUST record normally.
+    let mut post_reset_batch = obs
+        .maybe_begin_profile_batch(1, 1_000_000_400)
+        .expect("begin post-reset RX batch");
+    let t1 = post_reset_batch.start_span();
+    post_reset_batch.end_span(ProfileStage::Parse, t1, 8);
+    obs.flush_profile_batch(post_reset_batch, 0);
+
+    let post_reset_tx = start_binding_stage_span(&mut binding, 1_000_000_450)
+        .expect("start post-reset TX span");
+    end_binding_stage_span(&binding, ProfileStage::Rewrite, Some(post_reset_tx), 4);
+
+    let snap_new = obs.profile_snapshot(1_000_000_500);
+    let parse = snap_new.stages.iter().find(|r| r.stage == "parse").unwrap();
+    let rewrite = snap_new
+        .stages
+        .iter()
+        .find(|r| r.stage == "rewrite")
+        .unwrap();
+    assert_eq!(parse.calls, 1);
+    assert_eq!(parse.packets, 8);
+    assert_eq!(rewrite.calls, 1);
+    assert_eq!(rewrite.packets, 4);
+}
