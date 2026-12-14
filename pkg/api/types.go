@@ -407,6 +407,19 @@ type PolicyRule struct {
 	// change.
 	SchedulerName string `json:"scheduler_name,omitempty"`
 	Inactive      bool   `json:"inactive,omitempty"`
+	// #19641 (PM04): active L7 dynamic-application/category and GeoIP
+	// country/ASN match selectors and exclusion flags enforced by the dataplane.
+	// Omitted when unset so rules without these selectors serialize identically.
+	DynamicApplications        []string `json:"dynamic_applications,omitempty"`
+	ApplicationCategories      []string `json:"application_categories,omitempty"`
+	SourceCountries            []string `json:"source_countries,omitempty"`
+	DestinationCountries       []string `json:"destination_countries,omitempty"`
+	SourceCountryExcluded      bool     `json:"source_country_excluded,omitempty"`
+	DestinationCountryExcluded bool     `json:"destination_country_excluded,omitempty"`
+	SourceASNs                 []uint32 `json:"source_asns,omitempty"`
+	DestinationASNs            []uint32 `json:"destination_asns,omitempty"`
+	SourceASNExcluded          bool     `json:"source_asn_excluded,omitempty"`
+	DestinationASNExcluded     bool     `json:"destination_asn_excluded,omitempty"`
 }
 
 // SessionEntry holds a single session table entry.

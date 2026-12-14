@@ -6,6 +6,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"slices"
 	"sort"
 	"strings"
 
@@ -333,6 +334,17 @@ func (s *Server) GetPolicies(_ context.Context, _ *pb.GetPoliciesRequest) (*pb.G
 				// the #3062 text detail (State: inactive, Scheduler: <name>).
 				SchedulerName: rule.SchedulerName,
 				Inactive:      haveSched && dpuserspace.PolicyInactive(rule.SchedulerName, schedActive),
+				// #19641 (PM04): active L7 dynamic-app/category and GeoIP/ASN selectors.
+				DynamicApplications:        slices.Clone(rule.Match.DynamicApplications),
+				ApplicationCategories:      slices.Clone(rule.Match.ApplicationCategories),
+				SourceCountries:            slices.Clone(rule.Match.SourceCountries),
+				DestinationCountries:       slices.Clone(rule.Match.DestinationCountries),
+				SourceCountryExcluded:      rule.Match.SourceCountryExcluded,
+				DestinationCountryExcluded: rule.Match.DestinationCountryExcluded,
+				SourceAsns:                 slices.Clone(rule.Match.SourceASNs),
+				DestinationAsns:            slices.Clone(rule.Match.DestinationASNs),
+				SourceAsnExcluded:          rule.Match.SourceASNExcluded,
+				DestinationAsnExcluded:     rule.Match.DestinationASNExcluded,
 			}
 			if pr.SrcAddresses == nil {
 				pr.SrcAddresses = []string{}
@@ -446,6 +458,17 @@ func (s *Server) GetPolicies(_ context.Context, _ *pb.GetPoliciesRequest) (*pb.G
 				// #3624: scheduler binding + runtime scheduler state (see above).
 				SchedulerName: rule.SchedulerName,
 				Inactive:      haveSched && dpuserspace.PolicyInactive(rule.SchedulerName, schedActive),
+				// #19641 (PM04): active L7 dynamic-app/category and GeoIP/ASN selectors.
+				DynamicApplications:        slices.Clone(rule.Match.DynamicApplications),
+				ApplicationCategories:      slices.Clone(rule.Match.ApplicationCategories),
+				SourceCountries:            slices.Clone(rule.Match.SourceCountries),
+				DestinationCountries:       slices.Clone(rule.Match.DestinationCountries),
+				SourceCountryExcluded:      rule.Match.SourceCountryExcluded,
+				DestinationCountryExcluded: rule.Match.DestinationCountryExcluded,
+				SourceAsns:                 slices.Clone(rule.Match.SourceASNs),
+				DestinationAsns:            slices.Clone(rule.Match.DestinationASNs),
+				SourceAsnExcluded:          rule.Match.SourceASNExcluded,
+				DestinationAsnExcluded:     rule.Match.DestinationASNExcluded,
 			}
 			if pr.SrcAddresses == nil {
 				pr.SrcAddresses = []string{}

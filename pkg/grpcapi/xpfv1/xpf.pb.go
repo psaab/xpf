@@ -3690,9 +3690,22 @@ type PolicyRule struct {
 	// by quarantine (the rule is dropped); a mixed scope keeps the rule
 	// enforced for its surviving zones, reads false, and carries live counters.
 	// Additive; false (omitted) for unquarantined scope.
-	Quarantined   bool `protobuf:"varint,24,opt,name=quarantined,proto3" json:"quarantined,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Quarantined bool `protobuf:"varint,24,opt,name=quarantined,proto3" json:"quarantined,omitempty"`
+	// #19641 (PM04): active L7 dynamic-application/category and GeoIP
+	// country/ASN match selectors and exclusion flags enforced by the dataplane.
+	// Additive; empty/false when unset so existing consumers see no change.
+	DynamicApplications        []string `protobuf:"bytes,25,rep,name=dynamic_applications,json=dynamicApplications,proto3" json:"dynamic_applications,omitempty"`
+	ApplicationCategories      []string `protobuf:"bytes,26,rep,name=application_categories,json=applicationCategories,proto3" json:"application_categories,omitempty"`
+	SourceCountries            []string `protobuf:"bytes,27,rep,name=source_countries,json=sourceCountries,proto3" json:"source_countries,omitempty"`
+	DestinationCountries       []string `protobuf:"bytes,28,rep,name=destination_countries,json=destinationCountries,proto3" json:"destination_countries,omitempty"`
+	SourceCountryExcluded      bool     `protobuf:"varint,29,opt,name=source_country_excluded,json=sourceCountryExcluded,proto3" json:"source_country_excluded,omitempty"`
+	DestinationCountryExcluded bool     `protobuf:"varint,30,opt,name=destination_country_excluded,json=destinationCountryExcluded,proto3" json:"destination_country_excluded,omitempty"`
+	SourceAsns                 []uint32 `protobuf:"varint,31,rep,packed,name=source_asns,json=sourceAsns,proto3" json:"source_asns,omitempty"`
+	DestinationAsns            []uint32 `protobuf:"varint,32,rep,packed,name=destination_asns,json=destinationAsns,proto3" json:"destination_asns,omitempty"`
+	SourceAsnExcluded          bool     `protobuf:"varint,33,opt,name=source_asn_excluded,json=sourceAsnExcluded,proto3" json:"source_asn_excluded,omitempty"`
+	DestinationAsnExcluded     bool     `protobuf:"varint,34,opt,name=destination_asn_excluded,json=destinationAsnExcluded,proto3" json:"destination_asn_excluded,omitempty"`
+	unknownFields              protoimpl.UnknownFields
+	sizeCache                  protoimpl.SizeCache
 }
 
 func (x *PolicyRule) Reset() {
@@ -3889,6 +3902,76 @@ func (x *PolicyRule) GetHitCountersUnavailable() bool {
 func (x *PolicyRule) GetQuarantined() bool {
 	if x != nil {
 		return x.Quarantined
+	}
+	return false
+}
+
+func (x *PolicyRule) GetDynamicApplications() []string {
+	if x != nil {
+		return x.DynamicApplications
+	}
+	return nil
+}
+
+func (x *PolicyRule) GetApplicationCategories() []string {
+	if x != nil {
+		return x.ApplicationCategories
+	}
+	return nil
+}
+
+func (x *PolicyRule) GetSourceCountries() []string {
+	if x != nil {
+		return x.SourceCountries
+	}
+	return nil
+}
+
+func (x *PolicyRule) GetDestinationCountries() []string {
+	if x != nil {
+		return x.DestinationCountries
+	}
+	return nil
+}
+
+func (x *PolicyRule) GetSourceCountryExcluded() bool {
+	if x != nil {
+		return x.SourceCountryExcluded
+	}
+	return false
+}
+
+func (x *PolicyRule) GetDestinationCountryExcluded() bool {
+	if x != nil {
+		return x.DestinationCountryExcluded
+	}
+	return false
+}
+
+func (x *PolicyRule) GetSourceAsns() []uint32 {
+	if x != nil {
+		return x.SourceAsns
+	}
+	return nil
+}
+
+func (x *PolicyRule) GetDestinationAsns() []uint32 {
+	if x != nil {
+		return x.DestinationAsns
+	}
+	return nil
+}
+
+func (x *PolicyRule) GetSourceAsnExcluded() bool {
+	if x != nil {
+		return x.SourceAsnExcluded
+	}
+	return false
+}
+
+func (x *PolicyRule) GetDestinationAsnExcluded() bool {
+	if x != nil {
+		return x.DestinationAsnExcluded
 	}
 	return false
 }
@@ -11055,7 +11138,8 @@ const file_xpf_proto_rawDesc = "" +
 	"PolicyInfo\x12\x1b\n" +
 	"\tfrom_zone\x18\x01 \x01(\tR\bfromZone\x12\x17\n" +
 	"\ato_zone\x18\x02 \x01(\tR\x06toZone\x12(\n" +
-	"\x05rules\x18\x03 \x03(\v2\x12.xpf.v1.PolicyRuleR\x05rules\"\x82\a\n" +
+	"\x05rules\x18\x03 \x03(\v2\x12.xpf.v1.PolicyRuleR\x05rules\"\xfc\n" +
+	"\n" +
 	"\n" +
 	"PolicyRule\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x16\n" +
@@ -11083,7 +11167,18 @@ const file_xpf_proto_rawDesc = "" +
 	"\x10match_from_zones\x18\x15 \x03(\tR\x0ematchFromZones\x12$\n" +
 	"\x0ematch_to_zones\x18\x16 \x03(\tR\fmatchToZones\x128\n" +
 	"\x18hit_counters_unavailable\x18\x17 \x01(\bR\x16hitCountersUnavailable\x12 \n" +
-	"\vquarantined\x18\x18 \x01(\bR\vquarantinedB\f\n" +
+	"\vquarantined\x18\x18 \x01(\bR\vquarantined\x121\n" +
+	"\x14dynamic_applications\x18\x19 \x03(\tR\x13dynamicApplications\x125\n" +
+	"\x16application_categories\x18\x1a \x03(\tR\x15applicationCategories\x12)\n" +
+	"\x10source_countries\x18\x1b \x03(\tR\x0fsourceCountries\x123\n" +
+	"\x15destination_countries\x18\x1c \x03(\tR\x14destinationCountries\x126\n" +
+	"\x17source_country_excluded\x18\x1d \x01(\bR\x15sourceCountryExcluded\x12@\n" +
+	"\x1cdestination_country_excluded\x18\x1e \x01(\bR\x1adestinationCountryExcluded\x12\x1f\n" +
+	"\vsource_asns\x18\x1f \x03(\rR\n" +
+	"sourceAsns\x12)\n" +
+	"\x10destination_asns\x18  \x03(\rR\x0fdestinationAsns\x12.\n" +
+	"\x13source_asn_excluded\x18! \x01(\bR\x11sourceAsnExcluded\x128\n" +
+	"\x18destination_asn_excluded\x18\" \x01(\bR\x16destinationAsnExcludedB\f\n" +
 	"\n" +
 	"_policy_id\"\x9e\x04\n" +
 	"\x12GetSessionsRequest\x12\x14\n" +

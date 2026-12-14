@@ -580,6 +580,19 @@ message PolicyRule {
   // enforced for its surviving zones, reads false, and carries live counters.
   // Additive; false (omitted) for unquarantined scope.
   bool quarantined = 24;
+  // #19641 (PM04): active L7 dynamic-application/category and GeoIP
+  // country/ASN match selectors and exclusion flags enforced by the dataplane.
+  // Additive; empty/false when unset so existing consumers see no change.
+  repeated string dynamic_applications = 25;
+  repeated string application_categories = 26;
+  repeated string source_countries = 27;
+  repeated string destination_countries = 28;
+  bool source_country_excluded = 29;
+  bool destination_country_excluded = 30;
+  repeated uint32 source_asns = 31;
+  repeated uint32 destination_asns = 32;
+  bool source_asn_excluded = 33;
+  bool destination_asn_excluded = 34;
 }
 
 message GetSessionsRequest {
