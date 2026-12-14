@@ -361,14 +361,25 @@ func Download(ctx context.Context, req DownloadRequest) (DownloadResult, error) 
 		return DownloadResult{URL: redacted}, fmt.Errorf("downloaded file is not a valid geoip database: %w", err)
 	}
 	meta := db.Meta()
-	wantKind := KindCountry
-	if req.ASN {
-		wantKind = KindASN
-	}
-	if req.Provider != ProviderIPinfo && !meta.Kind.Answers(wantKind) {
-		_ = db.Close()
-		return DownloadResult{URL: redacted}, fmt.Errorf("downloaded database %q answers %s, expected %s",
-			meta.Type, meta.Kind, wantKind)
+	if req.Provider == ProviderIPinfo {
+		// #19713: IPinfo combined mode skips separate ASN download and relies on
+		// one KindBoth MMDB for both country and ASN lookups. Reject single-kind
+		// replacements before os.Rename so a working combined file is preserved.
+		if meta.Kind != KindBoth {
+			_ = db.Close()
+			return DownloadResult{URL: redacted}, fmt.Errorf("downloaded ipinfo database %q answers %s, expected %s",
+				meta.Type, meta.Kind, KindBoth)
+		}
+	} else {
+		wantKind := KindCountry
+		if req.ASN {
+			wantKind = KindASN
+		}
+		if !meta.Kind.Answers(wantKind) {
+			_ = db.Close()
+			return DownloadResult{URL: redacted}, fmt.Errorf("downloaded database %q answers %s, expected %s",
+				meta.Type, meta.Kind, wantKind)
+		}
 	}
 	_ = db.Close()
 
