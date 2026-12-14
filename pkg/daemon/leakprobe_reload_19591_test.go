@@ -2,9 +2,11 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,11 +17,46 @@ import (
 	"github.com/psaab/xpf/pkg/vrrp"
 )
 
+func validateReloadFDBaseline(base testutil.Snapshot) error {
+	if base.FDReadErr != nil {
+		return fmt.Errorf("reload leak probe requires valid FD baseline: %w", base.FDReadErr)
+	}
+	if base.OpenFDs < 0 {
+		return fmt.Errorf("reload leak probe requires valid FD baseline: OpenFDs=%d", base.OpenFDs)
+	}
+	return nil
+}
+
+func validateFDPositiveControl(rep testutil.LeakReport) error {
+	if !rep.Leaked {
+		return fmt.Errorf("FD-only positive control did not trigger Leaked: %s", rep.Detail())
+	}
+	if rep.Delta.FDProbeErr != nil {
+		return fmt.Errorf("FD-only positive control hit FD probe error: %v", rep.Delta.FDProbeErr)
+	}
+	if rep.Delta.OpenFDs < 1 {
+		return fmt.Errorf("FD-only positive control missing positive OpenFDs delta (got %d): %s",
+			rep.Delta.OpenFDs, rep.Detail())
+	}
+	return nil
+}
+
+func validateGoroutinePositiveControl(rep testutil.LeakReport) error {
+	if !rep.Leaked {
+		return fmt.Errorf("goroutine-only positive control did not trigger Leaked: %s", rep.Detail())
+	}
+	if rep.Delta.Goroutines < 1 {
+		return fmt.Errorf("goroutine-only positive control missing positive Goroutines delta (got %d): %s",
+			rep.Delta.Goroutines, rep.Detail())
+	}
+	return nil
+}
+
 // TestConfigReloadCyclesNoResourceLeak_19591 wires pkg/testutil.LeakProbe into
 // REAL configstore promotion (SyncApply) + production applyConfigLocked +
 // networkctlReload cycles (with no stubbing of applyBodyForTest) to assert zero
 // goroutine or file-descriptor leaks across repeated config commits/reloads,
-// plus a negative control proving an injected leak fails the probe.
+// plus independent FD-only and goroutine-only positive controls.
 func TestConfigReloadCyclesNoResourceLeak_19591(t *testing.T) {
 	networkd.ResetReloadDebtForTest()
 	t.Cleanup(networkd.ResetReloadDebtForTest)
@@ -58,6 +95,9 @@ func TestConfigReloadCyclesNoResourceLeak_19591(t *testing.T) {
 		SettleTimeout:  500 * time.Millisecond,
 		SettleInterval: 10 * time.Millisecond,
 	})
+	if err := validateReloadFDBaseline(probe.Baseline()); err != nil {
+		t.Fatalf("initial baseline check failed: %v", err)
+	}
 
 	const cycles = 12
 	for i := 1; i <= cycles; i++ {
@@ -65,13 +105,26 @@ func TestConfigReloadCyclesNoResourceLeak_19591(t *testing.T) {
 	}
 	probe.AssertNoLeak(t)
 
-	// Positive control: an intentional FD + goroutine leak during a reload
-	// cycle MUST be caught by the same probe.
+	// Positive control 1 (FD-only): an intentional descriptor leak alone MUST
+	// trigger a positive OpenFDs delta without any goroutine leak masking it.
 	leakedFD, err := os.Open(os.DevNull)
 	if err != nil {
 		t.Fatalf("open %s: %v", os.DevNull, err)
 	}
 	defer leakedFD.Close()
+
+	fdRep := probe.Check()
+	_ = leakedFD.Close()
+	if err := validateFDPositiveControl(fdRep); err != nil {
+		t.Fatalf("FD positive control failed: %v", err)
+	}
+	if !strings.Contains(fdRep.Detail(), os.DevNull) {
+		t.Fatalf("FD positive control detail missing %q:\n%s", os.DevNull, fdRep.Detail())
+	}
+	probe.AssertNoLeak(t)
+
+	// Positive control 2 (goroutine-only): an intentional goroutine leak alone
+	// MUST trigger a positive Goroutines delta.
 	block := make(chan struct{})
 	started := make(chan struct{})
 	go func() {
@@ -80,11 +133,67 @@ func TestConfigReloadCyclesNoResourceLeak_19591(t *testing.T) {
 	}()
 	<-started
 
-	rep := probe.Check()
+	gRep := probe.Check()
 	close(block)
-	_ = leakedFD.Close()
-	if !rep.Leaked {
-		t.Fatalf("positive control failed: probe did not catch injected FD+goroutine leak: %s", rep.Detail())
+	if err := validateGoroutinePositiveControl(gRep); err != nil {
+		t.Fatalf("goroutine positive control failed: %v", err)
 	}
 	probe.AssertNoLeak(t)
+}
+
+func TestConfigReloadLeakGateRejectsMissingFDBaseline_19795(t *testing.T) {
+	badErrBase := testutil.Snapshot{
+		Goroutines: 8,
+		OpenFDs:    -1,
+		FDReadErr:  errors.New("open /proc/self/fd: permission denied"),
+	}
+	if err := validateReloadFDBaseline(badErrBase); err == nil {
+		t.Fatal("expected unavailable FD baseline with FDReadErr to fail")
+	}
+
+	badNegBase := testutil.Snapshot{
+		Goroutines: 8,
+		OpenFDs:    -1,
+	}
+	if err := validateReloadFDBaseline(badNegBase); err == nil {
+		t.Fatal("expected unavailable FD baseline with OpenFDs=-1 to fail")
+	}
+
+	partialErrBase := testutil.Snapshot{
+		Goroutines: 8,
+		OpenFDs:    12,
+		FDReadErr:  errors.New("partial /proc/self/fd read error"),
+	}
+	if err := validateReloadFDBaseline(partialErrBase); err == nil {
+		t.Fatal("expected FD baseline with non-nil FDReadErr to fail")
+	}
+
+	validBase := testutil.Snapshot{
+		Goroutines: 8,
+		OpenFDs:    12,
+	}
+	if err := validateReloadFDBaseline(validBase); err != nil {
+		t.Fatalf("unexpected error for valid baseline: %v", err)
+	}
+
+	// Simulate an unavailable initial FD baseline where a goroutine leak still
+	// sets Leaked=true while FD delta stays 0: the FD-only control validator
+	// MUST reject it rather than passing on the goroutine signal.
+	afterWithGoroutineAndFD := testutil.Snapshot{
+		Goroutines: 9,
+		OpenFDs:    13,
+	}
+	maskedDelta := afterWithGoroutineAndFD.Since(badErrBase)
+	maskedRep := testutil.LeakReport{
+		Before: badErrBase,
+		After:  afterWithGoroutineAndFD,
+		Delta:  maskedDelta,
+		Leaked: maskedDelta.Leaked(testutil.DefaultLeakOptions()),
+	}
+	if !maskedRep.Leaked {
+		t.Fatal("expected simulated goroutine delta to mark maskedRep.Leaked=true")
+	}
+	if err := validateFDPositiveControl(maskedRep); err == nil {
+		t.Fatal("expected FD positive control validator to reject report with zero FD delta")
+	}
 }
