@@ -87,6 +87,70 @@ func TestLiveIdentityPersistenceAndStateDirSwitch19614(t *testing.T) {
 	}
 }
 
+func TestPersistentServiceStopWithdrawsAdvertisedRoutes19615(t *testing.T) {
+	ctx := context.Background()
+	srv := NewLocalControlServer("")
+	defer srv.Close()
+
+	// Register a persistent subnet + exit-node router.
+	router := NewController()
+	cfgRouter := &config.TailscaleConfig{
+		Interface:         "ts0",
+		Hostname:          "persistent-router",
+		LoginServer:       srv.URL(),
+		StateDir:          filepath.Join(t.TempDir(), "state"),
+		Ephemeral:         false,
+		AdvertiseRoutes:   []string{"10.77.0.0/24"},
+		AdvertiseExitNode: true,
+		ListenPort:        41641,
+	}
+	if err := router.Reconcile(ctx, cfgRouter, true); err != nil {
+		t.Fatalf("router Reconcile: %v", err)
+	}
+	routerPub, _ := router.IdentityKeys()
+
+	// Register a survivor peer and verify it initially sees the advertised routes.
+	_, peerPub, err := GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerClient := NewHTTPControlClient(srv.URL())
+	mBefore, err := peerClient.Register(ctx, RegisterRequest{
+		Hostname:     "survivor",
+		PublicKeyHex: peerPub.Hex(),
+		Ephemeral:    true,
+	})
+	if err != nil {
+		t.Fatalf("survivor Register: %v", err)
+	}
+	if len(mBefore.Peers) != 1 || len(mBefore.Peers[0].AdvertisedRoutes) != 3 {
+		t.Fatalf("expected survivor to see 3 advertised routes (10.77.0.0/24, 0.0.0.0/0, ::/0), got %+v", mBefore.Peers)
+	}
+
+	// Remove/Stop the persistent router service.
+	if err := router.Stop(ctx); err != nil {
+		t.Fatalf("router Stop: %v", err)
+	}
+
+	// Survivor's next map MUST retain persistent node identity (not deregistered)
+	// while showing zero advertised routes and no subnet/default AllowedIPs.
+	mAfter, err := peerClient.FetchMap(ctx, peerPub.Hex())
+	if err != nil {
+		t.Fatalf("survivor FetchMap: %v", err)
+	}
+	if len(mAfter.Peers) != 1 || mAfter.Peers[0].PublicKeyHex != routerPub.Hex() {
+		t.Fatalf("expected persistent node identity retained on coordinator, got %+v", mAfter.Peers)
+	}
+	if len(mAfter.Peers[0].AdvertisedRoutes) != 0 {
+		t.Fatalf("persistent router Stop left advertised routes active: %+v", mAfter.Peers[0].AdvertisedRoutes)
+	}
+	for _, a := range mAfter.Peers[0].AllowedIPs {
+		if a.String() == "10.77.0.0/24" || a.String() == "0.0.0.0/0" || a.String() == "::/0" {
+			t.Fatalf("persistent router Stop left subnet/default route %s in AllowedIPs: %+v", a, mAfter.Peers[0].AllowedIPs)
+		}
+	}
+}
+
 func TestReenableOnDifferentLoginServerDoesNotReuseOldClientOrLeakAuthKey19613(t *testing.T) {
 	ctx := context.Background()
 

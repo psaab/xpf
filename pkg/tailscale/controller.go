@@ -597,11 +597,19 @@ func (c *Controller) stopOp(ctx context.Context) error {
 	routes := c.routes
 	registered := c.registered
 	nodePub := c.nodePub
+	advertised := append([]netip.Prefix(nil), c.advertised...)
 	c.mu.Unlock()
 
-	if registered && ctrl != nil && cfg != nil && cfg.Ephemeral && !nodePub.IsZero() {
+	if registered && ctrl != nil && cfg != nil && !nodePub.IsZero() {
 		dctx, dcancel := boundedContext(ctx, stopDeregisterTimeout)
-		_ = ctrl.Deregister(dctx, nodePub.Hex())
+		if cfg.Ephemeral {
+			_ = ctrl.Deregister(dctx, nodePub.Hex())
+		} else if len(advertised) > 0 || len(cfg.EffectiveAdvertisePrefixes()) > 0 {
+			_, _ = ctrl.UpdateRoutes(dctx, RouteUpdateRequest{
+				PublicKeyHex:     nodePub.Hex(),
+				AdvertisedRoutes: nil,
+			})
+		}
 		dcancel()
 	}
 	if dp != nil && cfg != nil {
