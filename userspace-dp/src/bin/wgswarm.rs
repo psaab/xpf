@@ -39,7 +39,7 @@ use rustc_hash::FxHashMap;
 use serde::Serialize;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Barrier, Mutex, OnceLock};
 use std::thread;
 use std::time::Instant;
 
@@ -283,6 +283,30 @@ fn cmd_keys(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct BenchConfig {
+    num_peers: usize,
+    num_workers: usize,
+    packets_per_peer: u64,
+    payload_bytes: usize,
+    batch_size: usize,
+    reorder_depth: usize,
+}
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+struct BenchHooks {
+    worker_init_delay: Option<std::time::Duration>,
+    coordinator_pre_t0_delay: Option<std::time::Duration>,
+    coordinator_post_release_delay: Option<std::time::Duration>,
+    worker_batch_delay: Option<Arc<dyn Fn(usize) -> std::time::Duration + Send + Sync>>,
+    work_preceded_t0: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(not(test))]
+#[derive(Clone, Copy, Default)]
+struct BenchHooks;
+
 fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mut num_peers = 16usize;
     let mut num_workers = 4usize;
@@ -348,6 +372,76 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         }
         i += 1;
     }
+    let cfg = BenchConfig {
+        num_peers,
+        num_workers,
+        packets_per_peer,
+        payload_bytes,
+        batch_size,
+        reorder_depth,
+    };
+    let report = run_bench(cfg, &BenchHooks::default())?;
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "wgswarm: peers={} workers={} payload={}B batch={} elapsed={:.3}s",
+            report.peers,
+            report.workers,
+            report.payload_bytes,
+            report.batch_size,
+            report.elapsed_secs
+        );
+        println!(
+            "  aggregate: {:.2} Gbps (enc+dec), {:.3} Mpps ({} packets)",
+            report.aggregate_gbps, report.aggregate_mpps, report.total_packets
+        );
+        println!(
+            "  per-peer spread: min={:.2} Gbps max={:.2} Gbps ratio={:.4}x",
+            report.min_peer_gbps, report.max_peer_gbps, report.peer_spread_ratio
+        );
+        println!(
+            "  drops: replay={} crypto={} | nonce-interleave(depth={}): max_disp={} dups={} oow={}",
+            report.total_replay_drops,
+            report.total_crypto_drops,
+            report.reorder_depth,
+            report.nonce_interleave_max_displacement,
+            report.nonce_interleave_duplicates,
+            report.nonce_interleave_out_of_window
+        );
+    }
+
+    if report.total_replay_drops != 0
+        || report.total_crypto_drops != 0
+        || report.nonce_interleave_duplicates != 0
+        || report.nonce_interleave_out_of_window != 0
+    {
+        return Err(format!(
+            "wgswarm integrity failure: replay_drops={} crypto_drops={} dup_nonces={} oow_nonces={}",
+            report.total_replay_drops,
+            report.total_crypto_drops,
+            report.nonce_interleave_duplicates,
+            report.nonce_interleave_out_of_window
+        ));
+    }
+    Ok(())
+}
+
+fn run_bench(cfg: BenchConfig, hooks: &BenchHooks) -> Result<SwarmReportJson, String> {
+    let BenchConfig {
+        num_peers,
+        num_workers,
+        packets_per_peer,
+        payload_bytes,
+        batch_size,
+        reorder_depth,
+    } = cfg;
+    #[cfg(not(test))]
+    let _ = hooks;
     if num_peers == 0 || num_workers == 0 || batch_size == 0 || packets_per_peer == 0 {
         return Err("peers, workers, batch, and packets-per-peer must be > 0".to_string());
     }
@@ -410,25 +504,48 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let padded_len = pad_to_16(payload_bytes);
     let wire_len = WG_DATA_HEADER_LEN + padded_len + crypto::AEAD_TAG_LEN;
     let total_batches_per_peer = (packets_per_peer as usize).div_ceil(batch_size);
-    let peer_next_batch: Arc<Vec<AtomicU64>> = Arc::new(
-        (0..num_peers)
-            .map(|_| AtomicU64::new(0))
-            .collect(),
-    );
+    let peer_next_batch: Arc<Vec<AtomicU64>> =
+        Arc::new((0..num_peers).map(|_| AtomicU64::new(0)).collect());
 
-    let barrier = Arc::new(Barrier::new(num_workers + 1));
+    // #19780: separate worker-ready and worker-release gates so thread creation
+    // and arena allocation stay outside the timed interval while `t0` is
+    // strictly ordered BEFORE any worker is released to process packets.
+    let ready_barrier = Arc::new(Barrier::new(num_workers + 1));
+    let release_barrier = Arc::new(Barrier::new(num_workers + 1));
+    let start_instant: Arc<OnceLock<Instant>> = Arc::new(OnceLock::new());
     let mut handles = Vec::with_capacity(num_workers);
     for w in 0..num_workers {
         let demux = demux.clone();
         let tx_sessions = tx_sessions.clone();
         let peer_next_batch = peer_next_batch.clone();
-        let barrier = barrier.clone();
+        let ready_barrier = ready_barrier.clone();
+        let release_barrier = release_barrier.clone();
+        let start_instant = start_instant.clone();
+        #[cfg(test)]
+        let worker_hooks = hooks.clone();
         handles.push(thread::spawn(move || {
             let mut plain_src = vec![0x45u8; payload_bytes];
             plain_src[0] = 0x45;
             plain_src[2..4].copy_from_slice(&(payload_bytes as u16).to_be_bytes());
             let mut arena = vec![0u8; wire_len * batch_size];
-            barrier.wait();
+            #[cfg(test)]
+            if let Some(d) = worker_hooks.worker_init_delay {
+                thread::sleep(d);
+            }
+            ready_barrier.wait();
+            release_barrier.wait();
+            let t0 = *start_instant
+                .get()
+                .expect("coordinator must record t0 before releasing workers");
+            let started_at = Instant::now();
+            assert!(
+                started_at.checked_duration_since(t0).is_some(),
+                "worker released before benchmark start timestamp t0"
+            );
+            #[cfg(test)]
+            if started_at.checked_duration_since(t0).is_none() {
+                worker_hooks.work_preceded_t0.store(true, Ordering::Relaxed);
+            }
 
             let mut cursor = w % num_peers;
             loop {
@@ -441,6 +558,14 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                     }
                     did_work = true;
                     cursor = (p + 1) % num_peers;
+
+                    #[cfg(test)]
+                    if let Some(ref delay_fn) = worker_hooks.worker_batch_delay {
+                        let d = delay_fn(p);
+                        if !d.is_zero() {
+                            thread::sleep(d);
+                        }
+                    }
 
                     let tx = &tx_sessions[p];
                     let rem = packets_per_peer.saturating_sub(b_idx * batch_size as u64);
@@ -496,9 +621,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
                         let accepted = {
                             let mut rf = rx.replay.lock().unwrap_or_else(|e| e.into_inner());
                             let res = rf.check_and_update(counter);
-                            if res.is_ok()
-                                && rf.counter > rx.highest_rx.0.load(Ordering::Relaxed)
-                            {
+                            if res.is_ok() && rf.counter > rx.highest_rx.0.load(Ordering::Relaxed) {
                                 rx.highest_rx.0.store(rf.counter, Ordering::Relaxed);
                             }
                             res.is_ok()
@@ -521,12 +644,24 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         }));
     }
 
-    barrier.wait();
+    ready_barrier.wait();
+    #[cfg(test)]
+    if let Some(d) = hooks.coordinator_pre_t0_delay {
+        thread::sleep(d);
+    }
     let t0 = Instant::now();
+    start_instant
+        .set(t0)
+        .expect("start_instant initialized once");
+    release_barrier.wait();
+    #[cfg(test)]
+    if let Some(d) = hooks.coordinator_post_release_delay {
+        thread::sleep(d);
+    }
     for h in handles {
         h.join().map_err(|_| "worker thread panicked".to_string())?;
     }
-    let elapsed_secs = t0.elapsed().as_secs_f64();
+    let elapsed_secs = t0.elapsed().as_secs_f64().max(1e-9);
 
     let mut per_peer = Vec::with_capacity(num_peers);
     let mut total_packets = 0u64;
@@ -567,7 +702,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         f64::INFINITY
     };
 
-    let report = SwarmReportJson {
+    Ok(SwarmReportJson {
         peers: num_peers,
         workers: num_workers,
         payload_bytes,
@@ -588,55 +723,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         nonce_interleave_duplicates: dup_nonces,
         nonce_interleave_out_of_window: oow_nonces,
         per_peer,
-    };
-
-    if as_json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-        );
-    } else {
-        println!(
-            "wgswarm: peers={} workers={} payload={}B batch={} elapsed={:.3}s",
-            report.peers,
-            report.workers,
-            report.payload_bytes,
-            report.batch_size,
-            report.elapsed_secs
-        );
-        println!(
-            "  aggregate: {:.2} Gbps (enc+dec), {:.3} Mpps ({} packets)",
-            report.aggregate_gbps, report.aggregate_mpps, report.total_packets
-        );
-        println!(
-            "  per-peer spread: min={:.2} Gbps max={:.2} Gbps ratio={:.4}x",
-            report.min_peer_gbps, report.max_peer_gbps, report.peer_spread_ratio
-        );
-        println!(
-            "  drops: replay={} crypto={} | nonce-interleave(depth={}): max_disp={} dups={} oow={}",
-            report.total_replay_drops,
-            report.total_crypto_drops,
-            report.reorder_depth,
-            report.nonce_interleave_max_displacement,
-            report.nonce_interleave_duplicates,
-            report.nonce_interleave_out_of_window
-        );
-    }
-
-    if report.total_replay_drops != 0
-        || report.total_crypto_drops != 0
-        || report.nonce_interleave_duplicates != 0
-        || report.nonce_interleave_out_of_window != 0
-    {
-        return Err(format!(
-            "wgswarm integrity failure: replay_drops={} crypto_drops={} dup_nonces={} oow_nonces={}",
-            report.total_replay_drops,
-            report.total_crypto_drops,
-            report.nonce_interleave_duplicates,
-            report.nonce_interleave_out_of_window
-        ));
-    }
-    Ok(())
+    })
 }
 
 /// Verify concurrent multi-worker batched nonce reservation + deep reorder
@@ -727,14 +814,26 @@ mod tests {
     fn wgswarm_nonce_interleave_deep_reorder_passes_131k_window() {
         let (max_disp, dups, oow) = verify_nonce_interleave(4, 64, 32_768);
         assert_eq!(dups, 0, "no duplicate nonces may ever be reserved");
-        assert_eq!(oow, 0, "deep reorder inside 131,008 window must not drop out-of-window");
-        assert!(max_disp > 8_128, "must exercise reorder deeper than legacy 8,128 window");
+        assert_eq!(
+            oow, 0,
+            "deep reorder inside 131,008 window must not drop out-of-window"
+        );
+        assert!(
+            max_disp > 8_128,
+            "must exercise reorder deeper than legacy 8,128 window"
+        );
         assert!(max_disp <= REPLAY_WINDOW);
 
         // Oversized reorder_depth (> 131,008) clamps cleanly without false duplicates.
         let (max_disp2, dups2, oow2) = verify_nonce_interleave(4, 64, 250_000);
-        assert_eq!(dups2, 0, "clamped oversized reorder_depth must report zero duplicates");
-        assert_eq!(oow2, 0, "clamped oversized reorder_depth must stay within 131,008 window");
+        assert_eq!(
+            dups2, 0,
+            "clamped oversized reorder_depth must report zero duplicates"
+        );
+        assert_eq!(
+            oow2, 0,
+            "clamped oversized reorder_depth must stay within 131,008 window"
+        );
         assert!(max_disp2 <= REPLAY_WINDOW);
     }
 
@@ -752,5 +851,75 @@ mod tests {
         let m = resp_aead.open_in_place(7, &mut buf[..n]).unwrap();
         assert_eq!(m, 64);
         assert_eq!(&buf[..64], &[0x33u8; 64]);
+    }
+
+    #[test]
+    fn wgswarm_start_gate_captures_t0_before_worker_release_19780() {
+        use std::time::Duration;
+
+        // Delayed-coordinator one-batch control: even when the coordinator is
+        // delayed between worker-ready and t0, workers stay parked behind the
+        // release gate so zero packets can execute before t0, and the timed
+        // interval contains the entire 35ms batch while excluding the 50ms
+        // worker-init and 40ms pre-t0 delays.
+        let cfg = BenchConfig {
+            num_peers: 1,
+            num_workers: 1,
+            packets_per_peer: 64,
+            payload_bytes: 128,
+            batch_size: 64,
+            reorder_depth: 16,
+        };
+        let hooks = BenchHooks {
+            worker_init_delay: Some(Duration::from_millis(120)),
+            coordinator_pre_t0_delay: Some(Duration::from_millis(100)),
+            coordinator_post_release_delay: None,
+            worker_batch_delay: Some(Arc::new(|_| Duration::from_millis(35))),
+            work_preceded_t0: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let report = run_bench(cfg, &hooks).expect("delayed-coordinator bench succeeds");
+        assert!(
+            !hooks.work_preceded_t0.load(Ordering::Relaxed),
+            "no worker work may precede t0"
+        );
+        assert_eq!(report.total_packets, 64);
+        assert_eq!(report.total_replay_drops, 0);
+        assert_eq!(report.total_crypto_drops, 0);
+        assert!(
+            report.elapsed_secs >= 0.030,
+            "elapsed_secs ({:.4}s) must include the 35ms batch workload",
+            report.elapsed_secs
+        );
+        assert!(
+            report.elapsed_secs < 0.180,
+            "elapsed_secs ({:.4}s) must exclude 120ms worker init and 100ms pre-t0 coordinator wait",
+            report.elapsed_secs
+        );
+
+        // Post-release coordinator deschedule control: because t0 is captured
+        // BEFORE release_barrier.wait(), descheduling the coordinator after
+        // releasing workers still keeps every unit of work inside [t0, end].
+        let hooks_post = BenchHooks {
+            worker_init_delay: None,
+            coordinator_pre_t0_delay: None,
+            coordinator_post_release_delay: Some(Duration::from_millis(20)),
+            worker_batch_delay: Some(Arc::new(|_| Duration::from_millis(35))),
+            work_preceded_t0: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let report_post = run_bench(cfg, &hooks_post).expect("post-release delay bench succeeds");
+        assert!(!hooks_post.work_preceded_t0.load(Ordering::Relaxed));
+        assert_eq!(report_post.total_packets, 64);
+        assert!(
+            report_post.elapsed_secs >= 0.030,
+            "elapsed_secs ({:.4}s) must cover the full 35ms workload",
+            report_post.elapsed_secs
+        );
+
+        // Ordinary control: fast lossless run with coherent positive elapsed interval.
+        let report_plain =
+            run_bench(cfg, &BenchHooks::default()).expect("ordinary bench control succeeds");
+        assert_eq!(report_plain.total_packets, 64);
+        assert!(report_plain.elapsed_secs > 0.0);
+        assert!(report_plain.aggregate_gbps.is_finite() && report_plain.aggregate_gbps > 0.0);
     }
 }
