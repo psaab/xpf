@@ -267,3 +267,152 @@ func TestEphemeralCloseWithdrawsForgottenFailedExpiryRoute19595(t *testing.T) {
 		t.Fatalf("Close() failed to withdraw orphaned failed-expiry route: kernel count=%d", fake.count())
 	}
 }
+
+// TestEphemeralExpiryRetryDoesNotDoubleDeleteReinstalledPrefix19595 proves that
+// when a prefix with a failed expiry withdrawal is re-installed before the next
+// reaper sweep (either by a new source/priority or the same source/priority),
+// the subsequent sweep does NOT delete the newly installed route.
+func TestEphemeralExpiryRetryDoesNotDoubleDeleteReinstalledPrefix19595(t *testing.T) {
+	for _, sameSource := range []bool{false, true} {
+		name := "new-source-priority"
+		if sameSource {
+			name = "same-source-priority"
+		}
+		t.Run(name, func(t *testing.T) {
+			now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+			getNow := func() time.Time { return now }
+
+			fake := newStatefulFakeNetlink(map[string]int{"eth0": 7})
+			rib := NewEphemeralRIB(EphemeralRIBOptions{
+				MinTTL:        time.Second,
+				MaxTTL:        time.Hour,
+				SweepInterval: time.Second,
+				Now:           getNow,
+				Applier:       &netlinkEphemeralApplier{handle: fake},
+			})
+			defer rib.Close()
+
+			pfx := netip.MustParsePrefix("198.51.100.40/32")
+			if _, err := rib.RegisterSource("anycast", 120, 10*time.Second); err != nil {
+				t.Fatalf("RegisterSource: %v", err)
+			}
+			if _, err := rib.UpsertRoutes("anycast", []EphemeralRoute{{
+				Prefix:   pfx,
+				NextHops: []EphemeralNextHop{{Address: netip.MustParseAddr("10.0.0.2"), Interface: "eth0"}},
+			}}); err != nil {
+				t.Fatalf("UpsertRoutes: %v", err)
+			}
+
+			// Fail expiry withdrawal so pfx enters r.dirty.
+			fake.mu.Lock()
+			fake.onDel = func(*netlink.Route) error { return unix.ENOBUFS }
+			fake.mu.Unlock()
+
+			now = now.Add(11 * time.Second)
+			rib.ExpireNow(now)
+			if len(rib.PendingRepairs()) != 1 {
+				t.Fatalf("expected 1 pending repair, got %+v", rib.PendingRepairs())
+			}
+
+			// Clear fault and re-install pfx before the retry sweep fires.
+			fake.mu.Lock()
+			fake.onDel = nil
+			fake.mu.Unlock()
+
+			wantPrio := 150000
+			src := "sdn"
+			pref := 150
+			if sameSource {
+				wantPrio = 120000
+				src = "anycast"
+				pref = 120
+			}
+			if _, err := rib.RegisterSource(src, pref, 60*time.Second); err != nil {
+				t.Fatalf("RegisterSource %s: %v", src, err)
+			}
+			if _, err := rib.UpsertRoutes(src, []EphemeralRoute{{
+				Prefix:   pfx,
+				NextHops: []EphemeralNextHop{{Address: netip.MustParseAddr("10.0.0.2"), Interface: "eth0"}},
+			}}); err != nil {
+				t.Fatalf("re-install %s: %v", src, err)
+			}
+			if len(rib.PendingRepairs()) != 0 {
+				t.Fatalf("PendingRepairs not cleared after re-install: %+v", rib.PendingRepairs())
+			}
+
+			// Next sweep after backoff must NOT delete the newly installed route.
+			now = now.Add(5 * time.Second)
+			rib.ExpireNow(now)
+			if fake.count() != 1 {
+				t.Fatalf("re-installed route was double-deleted on retry sweep; kernel count=%d", fake.count())
+			}
+			if _, ok := fake.get(mainTableID, "198.51.100.40/32", wantPrio); !ok {
+				t.Fatalf("expected route at priority %d to remain installed", wantPrio)
+			}
+		})
+	}
+}
+
+// TestEphemeralReaperTickBoundedWork19595 proves that a single ExpireNow sweep
+// retries at most maxEphemeralRepairsPerSweep dirty keys so large failure
+// bursts cannot starve applyMu, and subsequent sweeps drain the remainder.
+func TestEphemeralReaperTickBoundedWork19595(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	getNow := func() time.Time { return now }
+
+	total := maxEphemeralRepairsPerSweep + 10
+	fake := newStatefulFakeNetlink(map[string]int{"eth0": 7})
+	rib := NewEphemeralRIB(EphemeralRIBOptions{
+		MinTTL:        time.Second,
+		MaxTTL:        time.Hour,
+		MaxRoutes:     total + 10,
+		SweepInterval: time.Second,
+		Now:           getNow,
+		Applier:       &netlinkEphemeralApplier{handle: fake},
+	})
+	defer rib.Close()
+
+	if _, err := rib.RegisterSource("burst", 120, 10*time.Second); err != nil {
+		t.Fatalf("RegisterSource: %v", err)
+	}
+	routes := make([]EphemeralRoute, 0, total)
+	base := netip.MustParseAddr("198.18.0.0").As4()
+	for i := 0; i < total; i++ {
+		addr := base
+		addr[2] = byte(i >> 8)
+		addr[3] = byte(i & 0xff)
+		routes = append(routes, EphemeralRoute{
+			Prefix:   netip.PrefixFrom(netip.AddrFrom4(addr), 32),
+			NextHops: []EphemeralNextHop{{Address: netip.MustParseAddr("10.0.0.1"), Interface: "eth0"}},
+		})
+	}
+	if _, err := rib.UpsertRoutes("burst", routes); err != nil {
+		t.Fatalf("UpsertRoutes burst: %v", err)
+	}
+
+	fake.mu.Lock()
+	fake.onDel = func(*netlink.Route) error { return unix.ENOBUFS }
+	fake.mu.Unlock()
+
+	now = now.Add(11 * time.Second)
+	rib.ExpireNow(now)
+	if got := len(rib.PendingRepairs()); got != total {
+		t.Fatalf("PendingRepairs = %d, want %d", got, total)
+	}
+
+	fake.mu.Lock()
+	fake.onDel = nil
+	fake.mu.Unlock()
+
+	// First retry sweep must cap work at maxEphemeralRepairsPerSweep.
+	now = now.Add(time.Second)
+	rib.ExpireNow(now)
+	if remaining := len(rib.PendingRepairs()); remaining != 10 {
+		t.Fatalf("PendingRepairs after 1st bounded sweep = %d, want 10", remaining)
+	}
+	// Second sweep drains the remaining 10.
+	rib.ExpireNow(now)
+	if remaining := len(rib.PendingRepairs()); remaining != 0 || fake.count() != 0 {
+		t.Fatalf("PendingRepairs=%d kernel=%d after 2nd sweep, want 0/0", remaining, fake.count())
+	}
+}

@@ -1384,6 +1384,10 @@ func (d *Daemon) runStartupOrAbort(ctx context.Context, phases []startupPhase, t
 			"initialized subset before exit (partial-init safe)", "err", err)
 		return teardown(err)
 	}
+	if d.routing != nil {
+		_ = d.routing.Close()
+		d.routing = nil
+	}
 	return err
 }
 

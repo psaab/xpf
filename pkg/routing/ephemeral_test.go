@@ -368,3 +368,28 @@ func TestNetlinkEphemeralApplierProgramsProtocolAndPriority(t *testing.T) {
 		t.Fatalf("withdraw ESRCH should succeed, got %v", err)
 	}
 }
+
+func TestNetlinkEphemeralApplierNilHandleAndHasApplier19597(t *testing.T) {
+	op := EphemeralFIBOp{
+		Kind:    EphemeralOpInstall,
+		Table:   "main",
+		TableID: 254,
+		Route:   EphemeralRouteCandidate{Prefix: netip.MustParsePrefix("198.51.100.10/32"), Discard: true},
+	}
+	if err := (&netlinkEphemeralApplier{}).ApplyEphemeralRoute(op); !errors.Is(err, ErrEphemeralFIBApply) {
+		t.Fatalf("nil-handle applier error = %v, want ErrEphemeralFIBApply", err)
+	}
+	var nilApplier *netlinkEphemeralApplier
+	if err := nilApplier.ApplyEphemeralRoute(op); !errors.Is(err, ErrEphemeralFIBApply) {
+		t.Fatalf("typed-nil applier error = %v, want ErrEphemeralFIBApply", err)
+	}
+
+	ribNilHandle := NewEphemeralRIB(EphemeralRIBOptions{Applier: &netlinkEphemeralApplier{}})
+	if ribNilHandle.HasApplier() {
+		t.Fatal("HasApplier() = true for nil-handle netlinkEphemeralApplier, want false")
+	}
+	ribTypedNil := NewEphemeralRIB(EphemeralRIBOptions{Applier: nilApplier})
+	if ribTypedNil.HasApplier() {
+		t.Fatal("HasApplier() = true for typed-nil netlinkEphemeralApplier, want false")
+	}
+}

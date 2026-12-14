@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"sort"
 	"strconv"
 	"time"
 
@@ -12,7 +13,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const maxEphemeralRepairBackoff = 30 * time.Second
+const (
+	maxEphemeralRepairBackoff   = 30 * time.Second
+	maxEphemeralRepairsPerSweep = 256
+)
 
 // EphemeralRepairDebt describes one destination key whose kernel FIB state has
 // diverged from desired RIB state after a failed FIB operation and is retained
@@ -21,6 +25,7 @@ type EphemeralRepairDebt struct {
 	Table       string
 	TableID     int
 	Prefix      netip.Prefix
+	Priority    int
 	PendingOp   EphemeralOpKind
 	Source      string
 	Attempts    int
@@ -35,12 +40,18 @@ type ephRepairEntry struct {
 	nextRetryAt  time.Time
 }
 
-// PendingRepairs returns a deterministic sorted snapshot of all keys currently
-// carrying unreconciled FIB repair debt.
+type ephResidualKey struct {
+	tableID  int
+	prefix   netip.Prefix
+	priority int
+}
+
+// PendingRepairs returns a deterministic sorted snapshot of all keys and
+// startup residuals currently carrying unreconciled FIB repair debt.
 func (r *EphemeralRIB) PendingRepairs() []EphemeralRepairDebt {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(r.dirty) == 0 {
+	if len(r.dirty) == 0 && len(r.residualDirty) == 0 {
 		return nil
 	}
 	keys := make([]ephRouteKey, 0, len(r.dirty))
@@ -49,7 +60,7 @@ func (r *EphemeralRIB) PendingRepairs() []EphemeralRepairDebt {
 	}
 	sortRouteKeys(keys)
 
-	out := make([]EphemeralRepairDebt, 0, len(keys))
+	out := make([]EphemeralRepairDebt, 0, len(keys)+len(r.residualDirty))
 	for _, k := range keys {
 		entry := r.dirty[k]
 		desired := r.desiredBestLocked(k)
@@ -57,26 +68,52 @@ func (r *EphemeralRIB) PendingRepairs() []EphemeralRepairDebt {
 		table := ""
 		source := entry.originSource
 		pendingOp := EphemeralOpWithdraw
+		priority := 0
 		if desired != nil {
 			pendingOp = EphemeralOpInstall
 			table = desired.Table
 			source = desired.Source
+			priority = EphemeralRoutePriority(desired.Preference, desired.Metric)
 		} else if hasProg {
 			table = prog.Table
 			if prog.Source != "" {
 				source = prog.Source
 			}
+			priority = EphemeralRoutePriority(prog.Preference, prog.Metric)
 		}
 		out = append(out, EphemeralRepairDebt{
 			Table:       table,
 			TableID:     k.tableID,
 			Prefix:      k.prefix,
+			Priority:    priority,
 			PendingOp:   pendingOp,
 			Source:      source,
 			Attempts:    entry.attempts,
 			LastError:   entry.lastErr,
 			NextRetryAt: entry.nextRetryAt,
 		})
+	}
+
+	if len(r.residualDirty) > 0 {
+		rkeys := make([]ephResidualKey, 0, len(r.residualDirty))
+		for rk := range r.residualDirty {
+			rkeys = append(rkeys, rk)
+		}
+		sortResidualKeys(rkeys)
+		for _, rk := range rkeys {
+			entry := r.residualDirty[rk]
+			out = append(out, EphemeralRepairDebt{
+				Table:       residualTableName(rk.tableID),
+				TableID:     rk.tableID,
+				Prefix:      rk.prefix,
+				Priority:    rk.priority,
+				PendingOp:   EphemeralOpWithdraw,
+				Source:      entry.originSource,
+				Attempts:    entry.attempts,
+				LastError:   entry.lastErr,
+				NextRetryAt: entry.nextRetryAt,
+			})
+		}
 	}
 	return out
 }
@@ -179,14 +216,16 @@ func (r *EphemeralRIB) syncKeyActiveLocked(k ephRouteKey) {
 	delete(r.winners, k)
 }
 
-func (r *EphemeralRIB) collectTxKeysLocked(touched []ephRouteKey, source string) []ephRouteKey {
+func (r *EphemeralRIB) collectTxKeysLocked(touched []ephRouteKey, source string, includeSourceDirty bool) []ephRouteKey {
 	seen := make(map[ephRouteKey]struct{}, len(touched)+len(r.dirty))
 	for _, k := range touched {
 		seen[k] = struct{}{}
 	}
-	for k, entry := range r.dirty {
-		if entry.originSource == source {
-			seen[k] = struct{}{}
+	if includeSourceDirty {
+		for k, entry := range r.dirty {
+			if entry.originSource == source {
+				seen[k] = struct{}{}
+			}
 		}
 	}
 	if len(seen) == 0 {
@@ -200,13 +239,31 @@ func (r *EphemeralRIB) collectTxKeysLocked(touched []ephRouteKey, source string)
 	return out
 }
 
+// resolveDirtyOwnerLocked derives repair-debt ownership from the restored
+// desired winner or programmed route rather than blindly attributing a failed
+// multi-source mutation to an unrelated caller.
+func (r *EphemeralRIB) resolveDirtyOwnerLocked(k ephRouteKey, fallback string) string {
+	if desired := r.desiredBestLocked(k); desired != nil && desired.Source != "" {
+		return desired.Source
+	}
+	if prog, hasProg := r.programmed[k]; hasProg && prog.Source != "" {
+		return prog.Source
+	}
+	return fallback
+}
+
 func (r *EphemeralRIB) recordDirtyLocked(k ephRouteKey, originSource string, now time.Time, err error) {
 	entry := r.dirty[k]
 	if entry == nil {
 		entry = &ephRepairEntry{originSource: originSource}
 		r.dirty[k] = entry
 	} else if originSource != "" {
-		entry.originSource = originSource
+		// Never clobber a still-registered owner's repair debt with an
+		// unrelated caller; update ownership only when the prior owner is
+		// empty or no longer registered.
+		if entry.originSource == "" || r.sources[entry.originSource] == nil {
+			entry.originSource = originSource
+		}
 	}
 	entry.attempts++
 	if err != nil {
@@ -234,26 +291,37 @@ func (r *EphemeralRIB) applyOpUpdateProgrammed(applier EphemeralFIBApplier, op E
 
 // executeTransaction applies planned FIB deltas for a transactional RIB
 // mutation (RegisterSource, UnregisterSource, UpsertRoutes, SyncRoutes,
-// DeleteRoute). Caller MUST hold r.applyMu and MUST NOT hold r.mu.
+// DeleteRoute). Caller MUST hold r.applyMu and MUST NOT hold r.mu, and MUST
+// invoke onChange with the returned ops AFTER releasing r.applyMu.
 //
 // Operations execute sequentially and stop on the first applier error. On
 // failure, desired RIB maps are restored from rollback and every diverged key
 // is compensated back toward the restored desired state by diffing r.programmed
-// against the restored RIB. Any key whose compensation fails is retained in
-// r.dirty for mandatory reconciliation on subsequent mutations and sweeps.
+// against the restored RIB. Returned ops reflect the exact net kernel state
+// transition (empty when compensation fully restored pre-transaction kernel
+// state, non-empty whenever kernel state changed relative to entry).
 func (r *EphemeralRIB) executeTransaction(
 	source string,
 	touched []ephRouteKey,
+	includeSourceDirty bool,
 	rollback *ribStateSnapshot,
 	now time.Time,
 ) ([]EphemeralFIBOp, error) {
+	type preProgState struct {
+		cand EphemeralRouteCandidate
+		ok   bool
+	}
+
 	r.mu.Lock()
-	allKeys := r.collectTxKeysLocked(touched, source)
+	allKeys := r.collectTxKeysLocked(touched, source, includeSourceDirty)
 	applier := r.applier
-	onChange := r.onChange
+	preProg := make(map[ephRouteKey]preProgState, len(allKeys))
 	var planned []EphemeralFIBOp
 	for _, k := range allKeys {
 		prog, hasProg := r.programmed[k]
+		if hasProg {
+			preProg[k] = preProgState{cand: cloneCandidate(prog), ok: true}
+		}
 		planned = append(planned, computeKeyDelta(prog, hasProg, r.desiredBestLocked(k))...)
 	}
 	r.mu.Unlock()
@@ -311,6 +379,7 @@ func (r *EphemeralRIB) executeTransaction(
 
 	r.mu.Lock()
 	leftDirty := false
+	var netOps []EphemeralFIBOp
 	for _, k := range allKeys {
 		r.syncKeyActiveLocked(k)
 		prog, hasProg := r.programmed[k]
@@ -319,43 +388,43 @@ func (r *EphemeralRIB) executeTransaction(
 			if errForKey == nil {
 				errForKey = applyErr
 			}
-			r.recordDirtyLocked(k, source, now, errForKey)
+			owner := r.resolveDirtyOwnerLocked(k, source)
+			r.recordDirtyLocked(k, owner, now, errForKey)
 			leftDirty = true
 		} else {
 			delete(r.dirty, k)
 		}
+		// Compute exact net kernel transition from preProg[k] to current
+		// r.programmed[k] so onChange never misses a partial withdrawal or
+		// emits a cancelled install+withdraw pair.
+		pre := preProg[k]
+		var postPtr *EphemeralRouteCandidate
+		if hasProg {
+			cp := cloneCandidate(prog)
+			postPtr = &cp
+		}
+		netOps = append(netOps, computeKeyDelta(pre.cand, pre.ok, postPtr)...)
 	}
 	if leftDirty {
 		r.ensureReaperLocked()
 	}
 	r.mu.Unlock()
 
-	// If compensation could not undo every acknowledged kernel mutation, notify
-	// onChange with the ops that took effect so downstream FIB snapshots do not
-	// remain stale while repair debt is pending.
-	if leftDirty && onChange != nil && len(executed) > 0 {
-		onChange(source, executed)
-	}
 	if compErrs != nil {
-		return nil, errors.Join(applyErr, compErrs)
+		return netOps, errors.Join(applyErr, compErrs)
 	}
-	return nil, applyErr
+	return netOps, applyErr
 }
 
 // reconcileExpiryAndDirty executes FIB reconciliation for newly expired keys
-// plus any keys in r.dirty whose bounded backoff deadline has elapsed at now.
-// Caller MUST hold r.applyMu and MUST NOT hold r.mu.
-//
-// Unlike transactional mutations, expired sources remain removed from r.sources
-// even if a kernel withdrawal or fallback install fails transiently: the
-// diverged key is retained in r.programmed + r.dirty and retried with bounded
-// exponential backoff on subsequent sweeps (and withdrawn on Close). Active
-// route state and onChange notifications reflect only confirmed FIB operations.
+// plus a bounded slice of due r.dirty and r.residualDirty entries whose backoff
+// deadline has elapsed at now. Caller MUST hold r.applyMu and MUST NOT hold
+// r.mu; caller invokes the returned onChange callback AFTER releasing applyMu.
 func (r *EphemeralRIB) reconcileExpiryAndDirty(
 	now time.Time,
 	expiredNames []string,
 	expiredKeyOrigin map[ephRouteKey]string,
-) {
+) (func(string, []EphemeralFIBOp), string, []EphemeralFIBOp) {
 	type keyWork struct {
 		key          ephRouteKey
 		originSource string
@@ -363,25 +432,75 @@ func (r *EphemeralRIB) reconcileExpiryAndDirty(
 	}
 
 	r.mu.Lock()
-	if r.closed {
+	if r.closed || r.shuttingDown {
 		r.mu.Unlock()
-		return
+		return nil, "", nil
 	}
-	keyOrigins := make(map[ephRouteKey]string, len(expiredKeyOrigin)+len(r.dirty))
+	keyOrigins := make(map[ephRouteKey]string, len(expiredKeyOrigin)+maxEphemeralRepairsPerSweep)
 	for k, src := range expiredKeyOrigin {
 		keyOrigins[k] = src
 	}
+
+	// Select at most maxEphemeralRepairsPerSweep due dirty keys ordered by
+	// earliest nextRetryAt so large failure bursts cannot starve applyMu or
+	// indefinitely delay older dirty keys.
+	type dueDirty struct {
+		key         ephRouteKey
+		origin      string
+		nextRetryAt time.Time
+	}
+	var due []dueDirty
 	for k, entry := range r.dirty {
 		if _, already := keyOrigins[k]; already {
 			continue
 		}
 		if entry.nextRetryAt.IsZero() || !now.Before(entry.nextRetryAt) {
-			keyOrigins[k] = entry.originSource
+			due = append(due, dueDirty{key: k, origin: entry.originSource, nextRetryAt: entry.nextRetryAt})
 		}
 	}
-	if len(keyOrigins) == 0 {
+	sort.Slice(due, func(i, j int) bool {
+		if !due[i].nextRetryAt.Equal(due[j].nextRetryAt) {
+			return due[i].nextRetryAt.Before(due[j].nextRetryAt)
+		}
+		if due[i].key.tableID != due[j].key.tableID {
+			return due[i].key.tableID < due[j].key.tableID
+		}
+		return due[i].key.prefix.String() < due[j].key.prefix.String()
+	})
+	dirtyBudget := maxEphemeralRepairsPerSweep
+	if len(due) > dirtyBudget {
+		due = due[:dirtyBudget]
+	}
+	for _, d := range due {
+		keyOrigins[d.key] = d.origin
+	}
+	dirtyBudget -= len(due)
+
+	type dueResidual struct {
+		key         ephResidualKey
+		nextRetryAt time.Time
+	}
+	var dueRes []dueResidual
+	if dirtyBudget > 0 && len(r.residualDirty) > 0 {
+		for rk, entry := range r.residualDirty {
+			if entry.nextRetryAt.IsZero() || !now.Before(entry.nextRetryAt) {
+				dueRes = append(dueRes, dueResidual{key: rk, nextRetryAt: entry.nextRetryAt})
+			}
+		}
+		sort.Slice(dueRes, func(i, j int) bool {
+			if !dueRes[i].nextRetryAt.Equal(dueRes[j].nextRetryAt) {
+				return dueRes[i].nextRetryAt.Before(dueRes[j].nextRetryAt)
+			}
+			return residualKeyLess(dueRes[i].key, dueRes[j].key)
+		})
+		if len(dueRes) > dirtyBudget {
+			dueRes = dueRes[:dirtyBudget]
+		}
+	}
+
+	if len(keyOrigins) == 0 && len(dueRes) == 0 {
 		r.mu.Unlock()
-		return
+		return nil, "", nil
 	}
 
 	keys := make([]ephRouteKey, 0, len(keyOrigins))
@@ -407,6 +526,13 @@ func (r *EphemeralRIB) reconcileExpiryAndDirty(
 
 	var succeededOps []EphemeralFIBOp
 	for _, kw := range work {
+		r.mu.Lock()
+		stopping := r.closed || r.shuttingDown
+		r.mu.Unlock()
+		if stopping {
+			return nil, "", nil
+		}
+
 		var keyErr error
 		for _, op := range kw.ops {
 			if err := r.applyOpUpdateProgrammed(applier, op); err != nil {
@@ -423,7 +549,8 @@ func (r *EphemeralRIB) reconcileExpiryAndDirty(
 		r.syncKeyActiveLocked(kw.key)
 		prog, hasProg := r.programmed[kw.key]
 		if len(computeKeyDelta(prog, hasProg, r.desiredBestLocked(kw.key))) > 0 {
-			r.recordDirtyLocked(kw.key, kw.originSource, now, keyErr)
+			owner := r.resolveDirtyOwnerLocked(kw.key, kw.originSource)
+			r.recordDirtyLocked(kw.key, owner, now, keyErr)
 			r.ensureReaperLocked()
 		} else {
 			delete(r.dirty, kw.key)
@@ -431,15 +558,54 @@ func (r *EphemeralRIB) reconcileExpiryAndDirty(
 		r.mu.Unlock()
 	}
 
-	if onChange != nil && len(succeededOps) > 0 {
-		changeSource := "reconcile"
-		if len(expiredNames) == 1 {
-			changeSource = expiredNames[0]
-		} else if len(expiredNames) > 1 {
-			changeSource = "expire"
+	if residualApplier, ok := applier.(ephemeralResidualApplier); ok && len(dueRes) > 0 {
+		for _, dr := range dueRes {
+			r.mu.Lock()
+			stopping := r.closed || r.shuttingDown
+			k := ephRouteKey{tableID: dr.key.tableID, prefix: dr.key.prefix}
+			prog, owned := r.programmed[k]
+			adopted := owned && EphemeralRoutePriority(prog.Preference, prog.Metric) == dr.key.priority
+			if adopted {
+				delete(r.residualDirty, dr.key)
+			}
+			r.mu.Unlock()
+			if stopping {
+				return nil, "", nil
+			}
+			if adopted {
+				continue
+			}
+
+			rt := ephemeralResidualRoute{tableID: dr.key.tableID, prefix: dr.key.prefix, priority: dr.key.priority}
+			if err := residualApplier.deleteResidualEphemeralRoute(rt); err != nil {
+				slog.Warn("ephemeral RIB startup residual withdrawal retry failed; retaining debt (#19596)",
+					"table_id", rt.tableID, "prefix", rt.prefix.String(), "priority", rt.priority, "err", err)
+				r.mu.Lock()
+				r.recordResidualDirtyLocked(dr.key, now, err)
+				r.ensureReaperLocked()
+				r.mu.Unlock()
+				continue
+			}
+			r.mu.Lock()
+			delete(r.residualDirty, dr.key)
+			r.mu.Unlock()
+			succeededOps = append(succeededOps, residualWithdrawOp(rt))
 		}
-		onChange(changeSource, succeededOps)
 	}
+
+	r.mu.Lock()
+	stopping := r.closed || r.shuttingDown
+	r.mu.Unlock()
+	if stopping || onChange == nil || len(succeededOps) == 0 {
+		return nil, "", nil
+	}
+	changeSource := "reconcile"
+	if len(expiredNames) == 1 {
+		changeSource = expiredNames[0]
+	} else if len(expiredNames) > 1 {
+		changeSource = "expire"
+	}
+	return onChange, changeSource, succeededOps
 }
 
 type ephemeralResidualRoute struct {
@@ -451,6 +617,71 @@ type ephemeralResidualRoute struct {
 type ephemeralResidualApplier interface {
 	listResidualEphemeralRoutes() ([]ephemeralResidualRoute, error)
 	deleteResidualEphemeralRoute(rt ephemeralResidualRoute) error
+}
+
+func residualKeyLess(a, b ephResidualKey) bool {
+	if a.tableID != b.tableID {
+		return a.tableID < b.tableID
+	}
+	if a.prefix != b.prefix {
+		return a.prefix.String() < b.prefix.String()
+	}
+	return a.priority < b.priority
+}
+
+func sortResidualKeys(keys []ephResidualKey) {
+	sort.Slice(keys, func(i, j int) bool { return residualKeyLess(keys[i], keys[j]) })
+}
+
+func sortResidualRoutes(routes []ephemeralResidualRoute) {
+	sort.Slice(routes, func(i, j int) bool {
+		return residualKeyLess(
+			ephResidualKey{tableID: routes[i].tableID, prefix: routes[i].prefix, priority: routes[i].priority},
+			ephResidualKey{tableID: routes[j].tableID, prefix: routes[j].prefix, priority: routes[j].priority},
+		)
+	})
+}
+
+func residualTableName(tableID int) string {
+	if tableID == unix.RT_TABLE_MAIN {
+		return "main"
+	}
+	return strconv.Itoa(tableID)
+}
+
+func residualWithdrawOp(rt ephemeralResidualRoute) EphemeralFIBOp {
+	pref, metric := DefaultEphemeralPreference, uint32(0)
+	if p, ok := EphemeralPreferenceFromPriority(rt.priority); ok {
+		pref = p
+		metric = uint32(rt.priority % 1000)
+	}
+	tableName := residualTableName(rt.tableID)
+	return EphemeralFIBOp{
+		Kind:    EphemeralOpWithdraw,
+		Table:   tableName,
+		TableID: rt.tableID,
+		Route: EphemeralRouteCandidate{
+			Source:     "startup-residual",
+			Table:      tableName,
+			TableID:    rt.tableID,
+			Prefix:     rt.prefix,
+			Preference: pref,
+			Metric:     metric,
+		},
+	}
+}
+
+func (r *EphemeralRIB) recordResidualDirtyLocked(rk ephResidualKey, now time.Time, err error) {
+	entry := r.residualDirty[rk]
+	if entry == nil {
+		entry = &ephRepairEntry{originSource: "startup-residual"}
+		r.residualDirty[rk] = entry
+	}
+	entry.attempts++
+	if err != nil {
+		entry.lastErr = err.Error()
+	}
+	entry.nextRetryAt = now.Add(r.repairBackoff(entry.attempts))
 }
 
 func residualRoutePrefix(r netlink.Route, family int) (netip.Prefix, bool) {
@@ -502,6 +733,7 @@ func (a *netlinkEphemeralApplier) listResidualEphemeralRoutes() ([]ephemeralResi
 			})
 		}
 	}
+	sortResidualRoutes(out)
 	return out, errs
 }
 
@@ -525,12 +757,23 @@ func (a *netlinkEphemeralApplier) deleteResidualEphemeralRoute(rt ephemeralResid
 // RTProtoEphemeral (0x59) left over from a prior daemon lifetime (crash or
 // failed shutdown cleanup) that are not tracked in r.programmed (#19596).
 // Foreign protocols and reserved kernel tables are never touched. Any
-// transiently failed deletion is seeded into r.programmed + r.dirty so the
-// background reaper continues retrying withdrawal until Linux converges.
+// transiently failed deletion is retained with its exact (table, prefix,
+// priority) in r.residualDirty so the background reaper and CloseWithError
+// continue retrying withdrawal until Linux converges.
 func (r *EphemeralRIB) ReconcileResidualRoutes() (int, error) {
 	if r == nil {
 		return 0, nil
 	}
+	var (
+		notifyFn     func(string, []EphemeralFIBOp)
+		withdrawnOps []EphemeralFIBOp
+	)
+	defer func() {
+		if notifyFn != nil && len(withdrawnOps) > 0 {
+			notifyFn("startup-reconcile", withdrawnOps)
+		}
+	}()
+
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
 
@@ -540,7 +783,7 @@ func (r *EphemeralRIB) ReconcileResidualRoutes() (int, error) {
 		return 0, ErrEphemeralClosed
 	}
 	applier := r.applier
-	onChange := r.onChange
+	notifyFn = r.onChange
 	now := r.nowFn()
 	r.mu.Unlock()
 
@@ -555,7 +798,6 @@ func (r *EphemeralRIB) ReconcileResidualRoutes() (int, error) {
 	if listErr != nil {
 		errs = errors.Join(errs, listErr)
 	}
-	var withdrawnOps []EphemeralFIBOp
 
 	for _, rt := range residuals {
 		k := ephRouteKey{tableID: rt.tableID, prefix: rt.prefix}
@@ -567,46 +809,21 @@ func (r *EphemeralRIB) ReconcileResidualRoutes() (int, error) {
 		}
 		r.mu.Unlock()
 
-		pref, metric := DefaultEphemeralPreference, uint32(0)
-		if p, ok := EphemeralPreferenceFromPriority(rt.priority); ok {
-			pref = p
-			metric = uint32(rt.priority % 1000)
-		}
-		tableName := strconv.Itoa(rt.tableID)
-		if rt.tableID == unix.RT_TABLE_MAIN {
-			tableName = "main"
-		}
-		cand := EphemeralRouteCandidate{
-			Source:     "startup-residual",
-			Table:      tableName,
-			TableID:    rt.tableID,
-			Prefix:     rt.prefix,
-			Preference: pref,
-			Metric:     metric,
-		}
-
+		rk := ephResidualKey{tableID: rt.tableID, prefix: rt.prefix, priority: rt.priority}
 		if err := residualApplier.deleteResidualEphemeralRoute(rt); err != nil {
 			errs = errors.Join(errs, err)
 			r.mu.Lock()
-			if _, exists := r.programmed[k]; !exists {
-				r.programmed[k] = cand
-			}
-			r.recordDirtyLocked(k, "startup-residual", now, err)
+			r.recordResidualDirtyLocked(rk, now, err)
 			r.ensureReaperLocked()
 			r.mu.Unlock()
 			continue
 		}
+		r.mu.Lock()
+		delete(r.residualDirty, rk)
+		r.mu.Unlock()
 		removed++
-		withdrawnOps = append(withdrawnOps, EphemeralFIBOp{
-			Kind:    EphemeralOpWithdraw,
-			Table:   tableName,
-			TableID: rt.tableID,
-			Route:   cand,
-		})
+		withdrawnOps = append(withdrawnOps, residualWithdrawOp(rt))
 	}
 
-	if onChange != nil && len(withdrawnOps) > 0 {
-		onChange("startup-reconcile", withdrawnOps)
-	}
 	return removed, errs
 }

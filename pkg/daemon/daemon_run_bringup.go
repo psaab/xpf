@@ -215,6 +215,10 @@ func (d *Daemon) initManagers(failClosed bool) error {
 			}
 		})
 		if err != nil {
+			if d.routing != nil {
+				_ = d.routing.Close()
+				d.routing = nil
+			}
 			return fmt.Errorf("create DHCP manager: %w", err)
 		}
 		d.dhcp = dm

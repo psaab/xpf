@@ -163,3 +163,199 @@ func TestEphemeralReconcileResidualRoutesPreservesForeignAndRetriesFailures19596
 		t.Fatalf("remaining kernel routes = %d, want 3 (static + BGP + table 999)", fake.count())
 	}
 }
+
+// TestEphemeralBeginShutdownFencesExpireNowAndConcurrentCloseBarrier19596
+// proves:
+//  1. BeginShutdown() immediately fences ExpireNow() so no fallback
+//     RouteReplace or onChange executes once shutdown begins.
+//  2. Concurrent CloseWithError() calls wait on a shared completion barrier so
+//     the second caller never returns before withdrawals complete.
+func TestEphemeralBeginShutdownFencesExpireNowAndConcurrentCloseBarrier19596(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	getNow := func() time.Time { return now }
+
+	fake := newStatefulFakeNetlink(map[string]int{"eth0": 7})
+	var fallbackInstalled atomic.Bool
+	var onChangeFired atomic.Bool
+
+	rib := NewEphemeralRIB(EphemeralRIBOptions{
+		MinTTL:        time.Second,
+		MaxTTL:        time.Hour,
+		SweepInterval: time.Minute,
+		Now:           getNow,
+		Applier:       &netlinkEphemeralApplier{handle: fake},
+		OnChange: func(source string, _ []EphemeralFIBOp) {
+			if source != "shutdown" {
+				onChangeFired.Store(true)
+			}
+		},
+	})
+
+	pfx := netip.MustParsePrefix("198.51.100.70/32")
+	if _, err := rib.RegisterSource("sdn", 150, 60*time.Second); err != nil {
+		t.Fatalf("RegisterSource sdn: %v", err)
+	}
+	if _, err := rib.RegisterSource("anycast", 120, 10*time.Second); err != nil {
+		t.Fatalf("RegisterSource anycast: %v", err)
+	}
+	if _, err := rib.UpsertRoutes("sdn", []EphemeralRoute{{
+		Prefix:   pfx,
+		NextHops: []EphemeralNextHop{{Address: netip.MustParseAddr("10.0.0.1"), Interface: "eth0"}},
+	}}); err != nil {
+		t.Fatalf("UpsertRoutes sdn: %v", err)
+	}
+	if _, err := rib.UpsertRoutes("anycast", []EphemeralRoute{{
+		Prefix:   pfx,
+		NextHops: []EphemeralNextHop{{Address: netip.MustParseAddr("10.0.0.2"), Interface: "eth0"}},
+	}}); err != nil {
+		t.Fatalf("UpsertRoutes anycast: %v", err)
+	}
+	onChangeFired.Store(false)
+
+	fake.mu.Lock()
+	fake.onAdd = func(*netlink.Route) error {
+		fallbackInstalled.Store(true)
+		return nil
+	}
+	fake.mu.Unlock()
+
+	// Latch BeginShutdown and advance past anycast TTL: ExpireNow MUST be a no-op.
+	rib.BeginShutdown()
+	now = now.Add(15 * time.Second)
+	if expired := rib.ExpireNow(now); len(expired) != 0 {
+		t.Fatalf("ExpireNow after BeginShutdown = %v, want nil", expired)
+	}
+	if fallbackInstalled.Load() || onChangeFired.Load() {
+		t.Fatalf("ExpireNow ran fallback/onChange after BeginShutdown: fallback=%v onChange=%v",
+			fallbackInstalled.Load(), onChangeFired.Load())
+	}
+
+	// Concurrent CloseWithError() barrier: block the first RouteDel until we
+	// verify the second caller is parked waiting on closeDone.
+	delEntered := make(chan struct{})
+	releaseDel := make(chan struct{})
+	fake.mu.Lock()
+	fake.onDel = func(*netlink.Route) error {
+		close(delEntered)
+		<-releaseDel
+		return nil
+	}
+	fake.mu.Unlock()
+
+	errCh1 := make(chan error, 1)
+	go func() { errCh1 <- rib.CloseWithError() }()
+	<-delEntered
+
+	errCh2 := make(chan error, 1)
+	go func() { errCh2 <- rib.CloseWithError() }()
+
+	select {
+	case <-errCh2:
+		t.Fatal("concurrent CloseWithError returned before withdrawals finished")
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(releaseDel)
+	if err := <-errCh1; err != nil {
+		t.Fatalf("CloseWithError #1: %v", err)
+	}
+	if err := <-errCh2; err != nil {
+		t.Fatalf("CloseWithError #2: %v", err)
+	}
+	if fake.count() != 0 {
+		t.Fatalf("route survived CloseWithError: count=%d", fake.count())
+	}
+}
+
+// TestEphemeralReconcileResidualMultiPriorityAndOutOfBand19596 proves that
+// ReconcileResidualRoutes preserves exact (table, prefix, priority) tuples in
+// residualDirty when multiple priorities exist for one prefix or when a
+// residual carries an out-of-band priority outside [1000, 255999], retrying
+// every one accurately on subsequent sweeps and on CloseWithError().
+func TestEphemeralReconcileResidualMultiPriorityAndOutOfBand19596(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	getNow := func() time.Time { return now }
+
+	fake := newStatefulFakeNetlink(map[string]int{"eth0": 7})
+	seed := func(table int, cidr string, prio int) {
+		_, dst, err := net.ParseCIDR(cidr)
+		if err != nil {
+			t.Fatalf("parse %q: %v", cidr, err)
+		}
+		_ = fake.RouteReplace(&netlink.Route{
+			Table:    table,
+			Dst:      dst,
+			Protocol: netlink.RouteProtocol(RTProtoEphemeral),
+			Priority: prio,
+			Gw:       net.ParseIP("10.0.0.1"),
+		})
+	}
+
+	// Same prefix at TWO priorities + one out-of-band priority (500).
+	seed(mainTableID, "198.51.100.80/32", 120000)
+	seed(mainTableID, "198.51.100.80/32", 150000)
+	seed(mainTableID, "198.51.100.81/32", 500)
+
+	fake.mu.Lock()
+	fake.onDel = func(*netlink.Route) error { return unix.ENOBUFS }
+	fake.mu.Unlock()
+
+	rib := NewEphemeralRIB(EphemeralRIBOptions{
+		MinTTL:        time.Second,
+		MaxTTL:        time.Hour,
+		SweepInterval: time.Second,
+		Now:           getNow,
+		Applier:       &netlinkEphemeralApplier{handle: fake},
+	})
+	defer rib.Close()
+
+	if removed, err := rib.ReconcileResidualRoutes(); err == nil || removed != 0 {
+		t.Fatalf("ReconcileResidualRoutes = (%d, %v), want (0, non-nil)", removed, err)
+	}
+
+	debts := rib.PendingRepairs()
+	if len(debts) != 3 {
+		t.Fatalf("PendingRepairs = %+v, want 3 distinct residual debts", debts)
+	}
+	wantPrios := map[int]bool{500: true, 120000: true, 150000: true}
+	for _, d := range debts {
+		if !wantPrios[d.Priority] {
+			t.Errorf("unexpected residual debt priority: %+v", d)
+		}
+		delete(wantPrios, d.Priority)
+	}
+	if len(wantPrios) != 0 {
+		t.Fatalf("missing residual priorities in PendingRepairs: %v", wantPrios)
+	}
+
+	// Clear fault and advance past backoff: all three exact priorities deleted!
+	fake.mu.Lock()
+	fake.onDel = nil
+	fake.mu.Unlock()
+
+	now = now.Add(time.Second)
+	rib.ExpireNow(now)
+	if fake.count() != 0 {
+		t.Fatalf("failed multi-priority/out-of-band residuals survived retry: count=%d", fake.count())
+	}
+	if debts := rib.PendingRepairs(); len(debts) != 0 {
+		t.Fatalf("PendingRepairs after retry = %+v, want empty", debts)
+	}
+
+	// Also verify CloseWithError drains lingering residualDirty entries directly.
+	seed(mainTableID, "198.51.100.82/32", 300000)
+	fake.mu.Lock()
+	fake.onDel = func(*netlink.Route) error { return unix.ENOBUFS }
+	fake.mu.Unlock()
+	_, _ = rib.ReconcileResidualRoutes()
+
+	fake.mu.Lock()
+	fake.onDel = nil
+	fake.mu.Unlock()
+	if err := rib.CloseWithError(); err != nil {
+		t.Fatalf("CloseWithError: %v", err)
+	}
+	if fake.count() != 0 {
+		t.Fatalf("out-of-band residual survived CloseWithError: count=%d", fake.count())
+	}
+}

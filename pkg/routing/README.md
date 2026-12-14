@@ -1234,8 +1234,12 @@ which paths a prefix load-balances over.
 - `vrfManager` holds its own lock for the entire netlink reconciliation;
   `ReconcileVRFs` isn't re-entrant.
 - `Manager.Close()` is not safe to call concurrently with the public
-  apply/read methods (single-threaded-shutdown contract; no daemon
-  caller of `Close` today). It IS safe to call on a PARTIAL Manager
+  apply/read methods (single-threaded-shutdown contract; daemon shutdown
+  fences ephemeral mutations via `BeginEphemeralShutdown()` in Tier 0 and
+  calls `d.routing.Close()` in Tier 3 after `run-wg`, `pin-retry-stop`, and
+  `dataplane-stop` complete, #19596). Startup also sweeps orphaned
+  `RTProtoEphemeral` (0x59) residuals via `ClearStaleEphemeralRoutes()`.
+  It IS safe to call `Close()` on a PARTIAL Manager
   (#5718 A7-b02-C01): the `*ForTest` constructors in `test_seams.go`
   wire only the domains their callers exercise, so `Close` nil-guards
   the tunnel domain exactly as it does `nlHandle` — an unguarded
@@ -1335,7 +1339,7 @@ toward such a destination therefore either:
 
 | predicate | why |
 |---|---|
-| `Type == RTN_UNICAST` or `RTN_BLACKHOLE` | unicast routes add an exact forwarding path; blackholes add the kernel's explicit discard prefix with no next hop, preserving longest-prefix drop behavior. The HA inactive-RG blackhole sentinel (`RTN_BLACKHOLE`, priority 4242) remains excluded |
+| `Type == RTN_UNICAST` or `RTN_BLACKHOLE` | unicast routes add an exact forwarding path; blackholes add the kernel's explicit discard prefix with no next hop, preserving longest-prefix drop behavior. The HA inactive-RG blackhole sentinel (`RTN_BLACKHOLE`, priority 4242, non-ephemeral protocol) remains excluded; `RTProtoEphemeral` (0x59) blackholes at priority 4242 are admitted (#19593) |
 | protocol in `learnedRouteProtocols` | keyed on the same RTPROT constants `rtProtoName` maps, including FRR's `RTPROT_ZSTATIC` (196) and the ephemeral RIB's `RTProtoEphemeral` (0x59, #19593). `RTPROT_REDIRECT` is deliberately excluded |
 | unicast route has a next-hop gateway | a gateway-less unicast route is directly connected and already reaches the FIB from the interface snapshot; requiring one also keeps clear of the Rust side's bare-gateway ifindex inference. Blackhole routes are gateway-less by design |
 | every unicast ECMP leg has a gateway | an ECMP set is imported **whole or not at all** — a half-imported set is the same defect class as an ECMP half-override |
@@ -1375,7 +1379,12 @@ better is ordered behind the learned route by stamping the learned row with
 its Junos-scale preference; a fallback above 200 already follows the learned
 route at preference 200. Static and other learned routes keep the existing
 rule: config at 200 or better remains sole, while a worse configured fallback
-stays beside the import at preference 200. The Rust FIB selects the first live
+stays beside the import at preference 200. Owned ephemeral routes
+(`protocol == "ephemeral"`, `RTProtoEphemeral = 0x59`, #19593) decode their
+explicit Junos-style preference `[1, 255]` from `RTA_PRIORITY`
+(`preference*1000 + metric`) via `EphemeralPreferenceFromPriority` and use that
+decoded preference both for same-prefix arbitration against configured routes
+and on the emitted snapshot row. The Rust FIB selects the first live
 tier by preference, and a later live configured backup remains usable if an
 earlier tier is unresolved (#11316). If no tier is live, the preferred tier's
 existing drivable-member fallback preserves neighbor resolution.

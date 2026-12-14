@@ -23,12 +23,10 @@ type daemonFakeEphemeralRouteKey struct {
 }
 
 type daemonFakeEphemeralNetlink struct {
-	mu      sync.Mutex
-	routes  map[daemonFakeEphemeralRouteKey]netlink.Route
-	links   map[string]int
-	onDel   func(*netlink.Route) error
-	closed  atomic.Bool
-	delFail atomic.Bool
+	mu     sync.Mutex
+	routes map[daemonFakeEphemeralRouteKey]netlink.Route
+	links  map[string]int
+	closed atomic.Bool
 }
 
 func newDaemonFakeEphemeralNetlink() *daemonFakeEphemeralNetlink {
@@ -50,16 +48,8 @@ func (f *daemonFakeEphemeralNetlink) RouteDel(r *netlink.Route) error {
 	if f.closed.Load() {
 		return errors.New("use-after-close: RouteDel after handle closed")
 	}
-	if f.delFail.Load() {
-		return unix.ENOBUFS
-	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.onDel != nil {
-		if err := f.onDel(r); err != nil {
-			return err
-		}
-	}
 	k := daemonFakeEphemeralRouteKey{table: r.Table, dst: r.Dst.String(), priority: r.Priority}
 	if _, ok := f.routes[k]; !ok {
 		return unix.ESRCH
@@ -162,8 +152,21 @@ func TestDaemonShutdownClosesRoutingManagerAndWithdrawsEphemeralRoutes19596(t *t
 		routing: rm,
 	}
 
+	// Fail-on-revert for Tier-0 BeginEphemeralShutdown(): mutations attempted
+	// during Tier-1 stop (before Tier-3 routing-close runs) must already fail
+	// closed with ErrEphemeralClosed.
+	var tier1MutErr error
 	var wg sync.WaitGroup
-	_ = d.runShutdownSequence(context.Background(), &wg, func() {}, nil)
+	_ = d.runShutdownSequence(context.Background(), &wg, func() {
+		_, tier1MutErr = rib.UpsertRoutes("anycast", []routing.EphemeralRoute{{
+			Prefix:  netip.MustParsePrefix("198.51.100.11/32"),
+			Discard: true,
+		}})
+	}, nil)
+
+	if !errors.Is(tier1MutErr, routing.ErrEphemeralClosed) {
+		t.Fatalf("Tier-1 mutation during shutdown = %v, want ErrEphemeralClosed", tier1MutErr)
+	}
 
 	if fake.hasRoute(unix.RT_TABLE_MAIN, "198.51.100.10/32", 120000) {
 		t.Fatal("leased ephemeral route survived normal daemon shutdown")
@@ -205,5 +208,22 @@ func TestDaemonShutdownClosesRoutingManagerAndWithdrawsEphemeralRoutes19596(t *t
 	}
 	if !fake.hasRoute(unix.RT_TABLE_MAIN, "192.0.2.0/24", 10) {
 		t.Fatal("foreign static route was wrongly removed at startup")
+	}
+
+	// Verify early startup phase failure (non-signal) closes d.routing so its
+	// netlink handle does not leak.
+	fake3 := newDaemonFakeEphemeralNetlink()
+	d3 := &Daemon{
+		store:   store,
+		routing: routing.NewManagerWithEphemeralNetlinkForTest(fake3, func() { fake3.closed.Store(true) }),
+	}
+	boom := errors.New("simulated startup failure")
+	if err := d3.runStartupOrAbort(context.Background(), []startupPhase{
+		{name: "fail", run: func(context.Context) error { return boom }},
+	}, func(e error) error { return e }); !errors.Is(err, boom) {
+		t.Fatalf("runStartupOrAbort = %v, want %v", err, boom)
+	}
+	if !fake3.closed.Load() || d3.routing != nil {
+		t.Fatalf("early startup failure leaked routing manager: closed=%v routing=%v", fake3.closed.Load(), d3.routing)
 	}
 }

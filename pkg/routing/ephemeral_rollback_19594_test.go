@@ -391,3 +391,169 @@ func TestEphemeralRollbackFailedCompensationRetainsRepairDebt19594(t *testing.T)
 		}
 	})
 }
+
+// TestEphemeralMultiSourceDirtyOwnershipAndLeaseRenewalIsolation19594 proves:
+//  1. A failed cross-source override attributes repair debt to the restored
+//     owner (srcA), never hijacking ownership onto the failing caller (srcB).
+//  2. Pure lease renewals (RegisterSource with unchanged preference) and
+//     unrelated DeleteRoute calls are not poisoned by an unrelated dirty key.
+func TestEphemeralMultiSourceDirtyOwnershipAndLeaseRenewalIsolation19594(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	getNow := func() time.Time { return now }
+
+	fake := newStatefulFakeNetlink(map[string]int{"eth0": 7})
+	rib := NewEphemeralRIB(EphemeralRIBOptions{
+		MinTTL:        time.Second,
+		MaxTTL:        time.Hour,
+		SweepInterval: time.Minute,
+		Now:           getNow,
+		Applier:       &netlinkEphemeralApplier{handle: fake},
+	})
+	defer rib.Close()
+
+	if _, err := rib.RegisterSource("srcA", 150, 30*time.Second); err != nil {
+		t.Fatalf("RegisterSource srcA: %v", err)
+	}
+	if _, err := rib.RegisterSource("srcB", 120, 30*time.Second); err != nil {
+		t.Fatalf("RegisterSource srcB: %v", err)
+	}
+
+	k1 := netip.MustParsePrefix("198.51.100.10/32")
+	k2 := netip.MustParsePrefix("198.51.100.20/32")
+	if _, err := rib.UpsertRoutes("srcA", []EphemeralRoute{
+		{Prefix: k1, NextHops: []EphemeralNextHop{{Address: netip.MustParseAddr("10.0.0.1"), Interface: "eth0"}}},
+		{Prefix: k2, NextHops: []EphemeralNextHop{{Address: netip.MustParseAddr("10.0.0.1"), Interface: "eth0"}}},
+	}); err != nil {
+		t.Fatalf("seed srcA: %v", err)
+	}
+
+	// Fail all RouteReplace calls so srcB overriding k1 withdraws srcA(150000),
+	// fails Install(srcB 120000), AND fails compensating Install(srcA 150000).
+	fake.mu.Lock()
+	fake.onAdd = func(*netlink.Route) error { return unix.ENOBUFS }
+	fake.mu.Unlock()
+
+	if _, err := rib.UpsertRoutes("srcB", []EphemeralRoute{
+		{Prefix: k1, NextHops: []EphemeralNextHop{{Address: netip.MustParseAddr("10.0.0.2"), Interface: "eth0"}}},
+	}); !errors.Is(err, ErrEphemeralFIBApply) {
+		t.Fatalf("srcB override = %v, want ErrEphemeralFIBApply", err)
+	}
+
+	// Repair debt owner must be the restored winner srcA, NOT srcB.
+	debts := rib.PendingRepairs()
+	if len(debts) != 1 || debts[0].Prefix != k1 || debts[0].Source != "srcA" {
+		t.Fatalf("PendingRepairs = %+v, want owner srcA for %s", debts, k1)
+	}
+
+	// srcB is NOT poisoned by srcA's dirty k1: srcB's SyncRoutes(nil) succeeds.
+	if _, err := rib.SyncRoutes("srcB", nil); err != nil {
+		t.Fatalf("srcB SyncRoutes(nil) poisoned by srcA dirty key: %v", err)
+	}
+
+	// srcA pure lease renewal (same preference) MUST succeed despite dirty k1!
+	now = now.Add(10 * time.Second)
+	renewed, err := rib.RegisterSource("srcA", 150, 45*time.Second)
+	if err != nil {
+		t.Fatalf("srcA pure lease renewal poisoned by dirty k1: %v", err)
+	}
+	if !renewed.ExpiresAt.Equal(now.Add(45 * time.Second)) {
+		t.Fatalf("renewed ExpiresAt = %v, want %v", renewed.ExpiresAt, now.Add(45*time.Second))
+	}
+
+	// srcA deleting unrelated healthy k2 MUST succeed despite dirty k1!
+	if err := rib.DeleteRoute("srcA", "main", k2); err != nil {
+		t.Fatalf("srcA DeleteRoute(k2) poisoned by unrelated dirty k1: %v", err)
+	}
+	if _, ok := fake.get(mainTableID, "198.51.100.20/32", 150000); ok {
+		t.Fatal("k2 still present in fake kernel after DeleteRoute")
+	}
+}
+
+// TestEphemeralCapacityBoundsOrphansAndOnChangeReleasesApplyMu19594 proves:
+//  1. Orphaned programmed keys count against maxRoutes so failed withdrawals
+//     cannot grow dirty/programmed unboundedly past maxRoutes.
+//  2. onChange receives exact net kernel deltas on failure (no phantom ops
+//     when compensation restored kernel state; exact Withdraw when kernel
+//     changed) and runs AFTER applyMu is released (re-entrant safe).
+func TestEphemeralCapacityBoundsOrphansAndOnChangeReleasesApplyMu19594(t *testing.T) {
+	fake := newStatefulFakeNetlink(map[string]int{"eth0": 7})
+	var (
+		changeMu  sync.Mutex
+		changeOps []EphemeralFIBOp
+		reentered bool
+	)
+	var rib *EphemeralRIB
+	rib = NewEphemeralRIB(EphemeralRIBOptions{
+		MinTTL:        time.Second,
+		MaxTTL:        time.Hour,
+		MaxRoutes:     1,
+		SweepInterval: time.Minute,
+		Applier:       &netlinkEphemeralApplier{handle: fake},
+		OnChange: func(source string, ops []EphemeralFIBOp) {
+			// Re-entering a mutating method requiring applyMu proves applyMu
+			// was released BEFORE onChange ran (would deadlock otherwise).
+			if source == "sdn" {
+				_, _ = rib.RegisterSource("sdn", 150, 30*time.Second)
+				changeMu.Lock()
+				reentered = true
+				changeMu.Unlock()
+			}
+			changeMu.Lock()
+			changeOps = append(changeOps, ops...)
+			changeMu.Unlock()
+		},
+	})
+	defer rib.Close()
+
+	if _, err := rib.RegisterSource("sdn", 150, 30*time.Second); err != nil {
+		t.Fatalf("RegisterSource: %v", err)
+	}
+
+	// Install k1 (uses 1/1 capacity).
+	k1 := netip.MustParsePrefix("198.51.100.1/32")
+	k2 := netip.MustParsePrefix("198.51.100.2/32")
+	if _, err := rib.UpsertRoutes("sdn", []EphemeralRoute{
+		{Prefix: k1, NextHops: []EphemeralNextHop{{Address: netip.MustParseAddr("10.0.0.1"), Interface: "eth0"}}},
+	}); err != nil {
+		t.Fatalf("UpsertRoutes k1: %v", err)
+	}
+	changeMu.Lock()
+	if !reentered {
+		changeMu.Unlock()
+		t.Fatal("onChange did not re-enter applyMu-protected method")
+	}
+	changeOps = nil
+	changeMu.Unlock()
+
+	// Priority change where Withdraw succeeds, Install fails, and compensation
+	// SUCCEEDS -> net kernel change is empty, so onChange must NOT fire.
+	if _, err := rib.UpsertRoutes("sdn", []EphemeralRoute{
+		{Prefix: k1, Preference: 120, NextHops: []EphemeralNextHop{{Address: netip.MustParseAddr("10.0.0.2"), Interface: "eth-gone"}}},
+	}); !errors.Is(err, ErrEphemeralFIBApply) {
+		t.Fatalf("expected ErrEphemeralFIBApply, got %v", err)
+	}
+	changeMu.Lock()
+	if len(changeOps) != 0 {
+		changeMu.Unlock()
+		t.Fatalf("onChange fired despite full compensation restoring kernel state: %+v", changeOps)
+	}
+	changeMu.Unlock()
+
+	// Now fail RouteDel on expiry so k1 becomes an orphaned programmed route.
+	fake.mu.Lock()
+	fake.onDel = func(*netlink.Route) error { return unix.ENOBUFS }
+	fake.mu.Unlock()
+	rib.ExpireNow(time.Now().Add(time.Hour))
+
+	// Re-register sdn and try to install a DIFFERENT route k2: must fail with
+	// ErrEphemeralCapacityExceeded because the orphaned programmed k1 still
+	// occupies the 1-route cap!
+	if _, err := rib.RegisterSource("sdn", 150, 30*time.Second); err != nil {
+		t.Fatalf("re-register sdn: %v", err)
+	}
+	if _, err := rib.UpsertRoutes("sdn", []EphemeralRoute{
+		{Prefix: k2, NextHops: []EphemeralNextHop{{Address: netip.MustParseAddr("10.0.0.2"), Interface: "eth0"}}},
+	}); !errors.Is(err, ErrEphemeralCapacityExceeded) {
+		t.Fatalf("expected ErrEphemeralCapacityExceeded with orphan occupying cap, got %v", err)
+	}
+}

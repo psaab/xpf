@@ -246,9 +246,15 @@ type EphemeralRIB struct {
 	// dirty records keys whose programmed FIB state diverges from desired RIB
 	// state due to a failed rollback compensation or expiry reconciliation.
 	dirty map[ephRouteKey]*ephRepairEntry
+	// residualDirty tracks exact (tableID, prefix, priority) startup residual
+	// routes whose withdrawal failed transiently, preserving multiple or
+	// out-of-band priorities independently of r.programmed (#19596).
+	residualDirty map[ephResidualKey]*ephRepairEntry
 
 	closed       bool
 	shuttingDown bool
+	closeDone    chan struct{}
+	closeErr     error
 	stopCh       chan struct{}
 	loopDone     chan struct{}
 }
@@ -298,6 +304,7 @@ func NewEphemeralRIB(opts EphemeralRIBOptions) *EphemeralRIB {
 		winners:       make(map[ephRouteKey]EphemeralRouteCandidate),
 		programmed:    make(map[ephRouteKey]EphemeralRouteCandidate),
 		dirty:         make(map[ephRouteKey]*ephRepairEntry),
+		residualDirty: make(map[ephResidualKey]*ephRepairEntry),
 	}
 }
 
@@ -378,15 +385,22 @@ func (r *EphemeralRIB) SetFIBApplier(applier EphemeralFIBApplier) {
 	r.mu.Unlock()
 }
 
-// HasApplier reports whether the ephemeral RIB is backed by a non-nil FIB
-// applier (#19597).
+// HasApplier reports whether the ephemeral RIB is backed by a usable FIB
+// applier (#19597). A *netlinkEphemeralApplier with a nil handle is treated as
+// unavailable.
 func (r *EphemeralRIB) HasApplier() bool {
 	if r == nil {
 		return false
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.applier != nil
+	if r.applier == nil {
+		return false
+	}
+	if nl, ok := r.applier.(*netlinkEphemeralApplier); ok {
+		return nl != nil && nl.handle != nil
+	}
+	return true
 }
 
 // SetTableResolver replaces the VRF/table-name to Linux table-ID resolver.
@@ -408,15 +422,21 @@ func (r *EphemeralRIB) SetOnChange(fn func(source string, ops []EphemeralFIBOp))
 }
 
 // BeginShutdown non-blockingly fences all subsequent ephemeral RIB mutations
-// with ErrEphemeralClosed so no new API lease mutations can slip in while the
-// daemon drains HTTP listeners ahead of Close (#19596).
+// and lease-reaper sweeps with ErrEphemeralClosed so no new API mutations or
+// fallback installs can run while the daemon drains listeners ahead of Close
+// (#19596).
 func (r *EphemeralRIB) BeginShutdown() {
 	if r == nil {
 		return
 	}
 	r.mu.Lock()
 	r.shuttingDown = true
+	stop := r.stopCh
+	r.stopCh = nil
 	r.mu.Unlock()
+	if stop != nil {
+		close(stop)
+	}
 }
 
 // Close stops the background lease expiration goroutine and withdraws all
@@ -427,65 +447,113 @@ func (r *EphemeralRIB) Close() {
 }
 
 // CloseWithError stops the background lease expiration goroutine, withdraws all
-// programmed ephemeral FIB routes, and returns any netlink withdrawal errors
-// aggregated across keys (#19596).
+// programmed and residual ephemeral FIB routes, and returns any netlink
+// withdrawal errors aggregated across keys (#19596). Concurrent callers block
+// until the active close completes and observe the same result.
 func (r *EphemeralRIB) CloseWithError() error {
+	if r == nil {
+		return nil
+	}
 	r.mu.Lock()
 	if r.closed {
+		done := r.closeDone
 		r.mu.Unlock()
-		return nil
+		if done != nil {
+			<-done
+		}
+		r.mu.Lock()
+		err := r.closeErr
+		r.mu.Unlock()
+		return err
 	}
 	r.closed = true
 	r.shuttingDown = true
+	closeDone := make(chan struct{})
+	r.closeDone = closeDone
 	stop := r.stopCh
 	done := r.loopDone
 	r.stopCh = nil
 	r.loopDone = nil
 	r.mu.Unlock()
 
+	var closeErr error
+	defer func() {
+		r.mu.Lock()
+		r.closeErr = closeErr
+		r.mu.Unlock()
+		close(closeDone)
+	}()
+
 	if stop != nil {
 		close(stop)
+	}
+	if done != nil {
 		<-done
 	}
 
-	r.applyMu.Lock()
-	defer r.applyMu.Unlock()
+	var (
+		onChange func(string, []EphemeralFIBOp)
+		ops      []EphemeralFIBOp
+	)
+	func() {
+		r.applyMu.Lock()
+		defer r.applyMu.Unlock()
 
-	r.mu.Lock()
-	var ops []EphemeralFIBOp
-	keys := make([]ephRouteKey, 0, len(r.programmed))
-	for k := range r.programmed {
-		keys = append(keys, k)
-	}
-	sortRouteKeys(keys)
-	for _, k := range keys {
-		w := cloneCandidate(r.programmed[k])
-		w.Active = false
-		ops = append(ops, EphemeralFIBOp{
-			Kind:    EphemeralOpWithdraw,
-			Table:   w.Table,
-			TableID: w.TableID,
-			Route:   w,
-		})
-	}
-	r.sources = make(map[string]*ephSourceState)
-	r.byKey = make(map[ephRouteKey]map[string]*EphemeralRouteCandidate)
-	r.winners = make(map[ephRouteKey]EphemeralRouteCandidate)
-	r.programmed = make(map[ephRouteKey]EphemeralRouteCandidate)
-	r.dirty = make(map[ephRouteKey]*ephRepairEntry)
-	applier := r.applier
-	onChange := r.onChange
-	r.mu.Unlock()
+		r.mu.Lock()
+		keys := make([]ephRouteKey, 0, len(r.programmed))
+		for k := range r.programmed {
+			keys = append(keys, k)
+		}
+		sortRouteKeys(keys)
+		for _, k := range keys {
+			w := cloneCandidate(r.programmed[k])
+			w.Active = false
+			ops = append(ops, EphemeralFIBOp{
+				Kind:    EphemeralOpWithdraw,
+				Table:   w.Table,
+				TableID: w.TableID,
+				Route:   w,
+			})
+		}
+		residuals := make([]ephemeralResidualRoute, 0, len(r.residualDirty))
+		for rk := range r.residualDirty {
+			residuals = append(residuals, ephemeralResidualRoute{
+				tableID:  rk.tableID,
+				prefix:   rk.prefix,
+				priority: rk.priority,
+			})
+		}
+		sortResidualRoutes(residuals)
+		r.sources = make(map[string]*ephSourceState)
+		r.byKey = make(map[ephRouteKey]map[string]*EphemeralRouteCandidate)
+		r.winners = make(map[ephRouteKey]EphemeralRouteCandidate)
+		r.programmed = make(map[ephRouteKey]EphemeralRouteCandidate)
+		r.dirty = make(map[ephRouteKey]*ephRepairEntry)
+		r.residualDirty = make(map[ephResidualKey]*ephRepairEntry)
+		applier := r.applier
+		onChange = r.onChange
+		r.mu.Unlock()
 
-	err := applyFIBOps(applier, ops)
+		closeErr = applyFIBOps(applier, ops)
+		if residualApplier, ok := applier.(ephemeralResidualApplier); ok {
+			for _, rt := range residuals {
+				if err := residualApplier.deleteResidualEphemeralRoute(rt); err != nil {
+					closeErr = errors.Join(closeErr, fmt.Errorf("%w: %w", ErrEphemeralFIBApply, err))
+				} else {
+					ops = append(ops, residualWithdrawOp(rt))
+				}
+			}
+		}
+	}()
+
 	if onChange != nil && len(ops) > 0 {
 		onChange("shutdown", ops)
 	}
-	return err
+	return closeErr
 }
 
 func (r *EphemeralRIB) ensureReaperLocked() {
-	if r.closed || r.stopCh != nil {
+	if r.closed || r.shuttingDown || r.stopCh != nil {
 		return
 	}
 	stop := make(chan struct{})
@@ -558,6 +626,12 @@ func (r *EphemeralRIB) totalRouteCountLocked() int {
 	for _, s := range r.sources {
 		total += len(s.routes)
 	}
+	for k := range r.programmed {
+		if len(r.byKey[k]) == 0 {
+			total++
+		}
+	}
+	total += len(r.residualDirty)
 	return total
 }
 
@@ -578,6 +652,16 @@ func (r *EphemeralRIB) RegisterSource(name string, preference int, ttl time.Dura
 	if ttl < r.minTTL || ttl > r.maxTTL {
 		return EphemeralSource{}, fmt.Errorf("ttl %s out of range (%s..%s)", ttl, r.minTTL, r.maxTTL)
 	}
+
+	var (
+		notifyFn  func(string, []EphemeralFIBOp)
+		notifyOps []EphemeralFIBOp
+	)
+	defer func() {
+		if notifyFn != nil && len(notifyOps) > 0 {
+			notifyFn(name, notifyOps)
+		}
+	}()
 
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
@@ -627,10 +711,18 @@ func (r *EphemeralRIB) RegisterSource(name string, preference int, ttl time.Dura
 		}
 	}
 	snap := sourceSnapshotLocked(s)
-	onChange := r.onChange
+	notifyFn = r.onChange
+	if len(touched) == 0 {
+		// Pure source creation or lease renewal: never fail or stall on
+		// unrelated dirty repair debt.
+		r.ensureReaperLocked()
+		r.mu.Unlock()
+		return snap, nil
+	}
 	r.mu.Unlock()
 
-	ops, err := r.executeTransaction(name, touched, rollback, now)
+	ops, err := r.executeTransaction(name, touched, false, rollback, now)
+	notifyOps = ops
 	if err != nil {
 		return EphemeralSource{}, err
 	}
@@ -638,15 +730,21 @@ func (r *EphemeralRIB) RegisterSource(name string, preference int, ttl time.Dura
 	r.mu.Lock()
 	r.ensureReaperLocked()
 	r.mu.Unlock()
-
-	if onChange != nil && len(ops) > 0 {
-		onChange(name, ops)
-	}
 	return snap, nil
 }
 
 // UnregisterSource removes a source and withdraws all routes it installed.
 func (r *EphemeralRIB) UnregisterSource(name string) (int, error) {
+	var (
+		notifyFn  func(string, []EphemeralFIBOp)
+		notifyOps []EphemeralFIBOp
+	)
+	defer func() {
+		if notifyFn != nil && len(notifyOps) > 0 {
+			notifyFn(name, notifyOps)
+		}
+	}()
+
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
 
@@ -667,15 +765,13 @@ func (r *EphemeralRIB) UnregisterSource(name string) (int, error) {
 	}
 	now := r.nowFn()
 	count, touched := r.removeSourceKeysLocked(name, s)
-	onChange := r.onChange
+	notifyFn = r.onChange
 	r.mu.Unlock()
 
-	ops, err := r.executeTransaction(name, touched, rollback, now)
+	ops, err := r.executeTransaction(name, touched, true, rollback, now)
+	notifyOps = ops
 	if err != nil {
 		return 0, err
-	}
-	if onChange != nil && len(ops) > 0 {
-		onChange(name, ops)
 	}
 	return count, nil
 }
@@ -693,6 +789,16 @@ func (r *EphemeralRIB) SyncRoutes(source string, routes []EphemeralRoute) (Ephem
 }
 
 func (r *EphemeralRIB) applyRoutes(source string, routes []EphemeralRoute, syncAll bool) (EphemeralApplySummary, error) {
+	var (
+		notifyFn  func(string, []EphemeralFIBOp)
+		notifyOps []EphemeralFIBOp
+	)
+	defer func() {
+		if notifyFn != nil && len(notifyOps) > 0 {
+			notifyFn(source, notifyOps)
+		}
+	}()
+
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
 
@@ -718,14 +824,22 @@ func (r *EphemeralRIB) applyRoutes(source string, routes []EphemeralRoute, syncA
 		validated[key] = cand
 	}
 
-	// Enforce total route capacity cap before mutation.
+	// Enforce total route capacity cap (including orphaned programmed and
+	// startup-residual debt) before mutation.
 	projectedTotal := r.totalRouteCountLocked()
 	if syncAll {
-		projectedTotal = projectedTotal - len(s.routes) + len(validated)
+		projectedTotal -= len(s.routes)
+		for k := range validated {
+			if _, orphan := r.programmed[k]; !orphan || len(r.byKey[k]) > 0 {
+				projectedTotal++
+			}
+		}
 	} else {
 		for k := range validated {
 			if _, exists := s.routes[k]; !exists {
-				projectedTotal++
+				if _, orphan := r.programmed[k]; !orphan || len(r.byKey[k]) > 0 {
+					projectedTotal++
+				}
 			}
 		}
 	}
@@ -778,10 +892,11 @@ func (r *EphemeralRIB) applyRoutes(source string, routes []EphemeralRoute, syncA
 		RouteCount: len(s.routes),
 		ExpiresAt:  s.expiresAt,
 	}
-	onChange := r.onChange
+	notifyFn = r.onChange
 	r.mu.Unlock()
 
-	ops, err := r.executeTransaction(source, touched, rollback, now)
+	ops, err := r.executeTransaction(source, touched, syncAll, rollback, now)
+	notifyOps = ops
 	if err != nil {
 		return EphemeralApplySummary{}, err
 	}
@@ -792,9 +907,6 @@ func (r *EphemeralRIB) applyRoutes(source string, routes []EphemeralRoute, syncA
 			summary.Withdrawn++
 		}
 	}
-	if onChange != nil && len(ops) > 0 {
-		onChange(source, ops)
-	}
 	return summary, nil
 }
 
@@ -803,6 +915,16 @@ func (r *EphemeralRIB) DeleteRoute(source, table string, prefix netip.Prefix) er
 	if !prefix.IsValid() || prefix.Addr().Is4In6() {
 		return errors.New("valid IPv4 or IPv6 prefix is required")
 	}
+
+	var (
+		notifyFn  func(string, []EphemeralFIBOp)
+		notifyOps []EphemeralFIBOp
+	)
+	defer func() {
+		if notifyFn != nil && len(notifyOps) > 0 {
+			notifyFn(source, notifyOps)
+		}
+	}()
 
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
@@ -845,18 +967,19 @@ func (r *EphemeralRIB) DeleteRoute(source, table string, prefix netip.Prefix) er
 			}
 		}
 		touched = []ephRouteKey{key}
+	} else if entry, dirty := r.dirty[key]; dirty && entry.originSource == source {
+		touched = []ephRouteKey{key}
 	}
-	onChange := r.onChange
+	notifyFn = r.onChange
+	if len(touched) == 0 {
+		r.mu.Unlock()
+		return nil
+	}
 	r.mu.Unlock()
 
-	ops, err := r.executeTransaction(source, touched, rollback, now)
-	if err != nil {
-		return err
-	}
-	if onChange != nil && len(ops) > 0 {
-		onChange(source, ops)
-	}
-	return nil
+	ops, err := r.executeTransaction(source, touched, false, rollback, now)
+	notifyOps = ops
+	return err
 }
 
 // ExpireNow sweeps all sources whose lease deadline has passed at now,
@@ -864,11 +987,22 @@ func (r *EphemeralRIB) DeleteRoute(source, table string, prefix netip.Prefix) er
 // due FIB repair debt with bounded backoff (#19595). Returns the sorted names
 // of expired sources.
 func (r *EphemeralRIB) ExpireNow(now time.Time) []string {
+	var (
+		notifyFn  func(string, []EphemeralFIBOp)
+		notifySrc string
+		notifyOps []EphemeralFIBOp
+	)
+	defer func() {
+		if notifyFn != nil && len(notifyOps) > 0 {
+			notifyFn(notifySrc, notifyOps)
+		}
+	}()
+
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
 
 	r.mu.Lock()
-	if r.closed {
+	if r.closed || r.shuttingDown {
 		r.mu.Unlock()
 		return nil
 	}
@@ -892,7 +1026,7 @@ func (r *EphemeralRIB) ExpireNow(now time.Time) []string {
 	}
 	r.mu.Unlock()
 
-	r.reconcileExpiryAndDirty(now, expiredNames, expiredKeyOrigin)
+	notifyFn, notifySrc, notifyOps = r.reconcileExpiryAndDirty(now, expiredNames, expiredKeyOrigin)
 	return expiredNames
 }
 
