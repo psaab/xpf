@@ -23,6 +23,8 @@ pub(crate) mod vxlan;
 pub(crate) mod vxlan_pmtu;
 
 #[cfg(test)]
+mod evpn_local_export_19809_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod vxlan_tests;

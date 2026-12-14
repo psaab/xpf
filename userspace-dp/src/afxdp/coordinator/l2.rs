@@ -3,9 +3,12 @@
 use super::*;
 use crate::l2::{L2Endpoint, format_mac};
 use crate::protocol::{
-    EvpnDatabaseEntryStatus, EvpnDomainSyncSnapshot, L2BridgeDomainStatus, L2MacEntryStatus,
-    L2StatsStatus, VxlanStatsStatus, VxlanVtepStatus,
+    EvpnDatabaseEntryStatus, EvpnDomainSyncSnapshot, EvpnLocalMacExportStatus,
+    L2BridgeDomainStatus, L2MacEntryStatus, L2StatsStatus, VxlanStatsStatus, VxlanVtepStatus,
 };
+
+/// Default/hard ceiling on locally learned EVPN MAC rows returned in one `export_local_fdb` RPC (#19809).
+const EVPN_MAX_LOCAL_FDB_EXPORT: usize = 4096;
 
 impl super::Coordinator {
     /// Snapshot aggregate userspace L2 counters for `ProcessStatus::l2_stats`.
@@ -429,5 +432,110 @@ impl super::Coordinator {
                 })
             })
             .collect()
+    }
+
+    /// Export a bounded, deterministic snapshot of locally learned (dynamic `LocalPort`)
+    /// AF_XDP bridge MACs on EVPN-enabled bridge domains for FRR EVPN Type-2 origination (#19809).
+    /// Excludes static MACs, BVI MACs, remote VTEP MACs, expired MACs, and non-EVPN domains.
+    pub fn export_local_evpn_fdb(
+        &self,
+        bd_filter: Option<&str>,
+        limit: u32,
+    ) -> (Vec<EvpnLocalMacExportStatus>, bool) {
+        let view = self.ha.runtime.load();
+        let fwd = view.forwarding();
+        let l2 = if fwd.l2.has_bridge_domains {
+            &fwd.l2
+        } else {
+            &self.forwarding.l2
+        };
+        let rt = if fwd.l2.has_bridge_domains {
+            &fwd.l2_runtime
+        } else {
+            &self.forwarding.l2_runtime
+        };
+
+        let bd_id_filter = match bd_filter {
+            Some(name) if !name.is_empty() => match l2.domain_id_by_name(name) {
+                Some(id) => Some(id),
+                None => return (Vec::new(), false),
+            },
+            _ => None,
+        };
+
+        let mut evpn_bds: rustc_hash::FxHashMap<u16, (&str, u32, i32)> =
+            rustc_hash::FxHashMap::default();
+        for bd in &l2.domains {
+            if let Some(want) = bd_id_filter
+                && bd.bd_id != want
+            {
+                continue;
+            }
+            if let Some(vx) = &bd.vxlan
+                && vx.evpn_enabled
+                && vx.vni > 0
+            {
+                evpn_bds.insert(bd.bd_id, (bd.name.as_str(), vx.vni, vx.underlay_rg));
+            }
+        }
+        if evpn_bds.is_empty() {
+            return (Vec::new(), false);
+        }
+
+        let cap = if limit == 0 {
+            EVPN_MAX_LOCAL_FDB_EXPORT
+        } else {
+            (limit as usize).min(EVPN_MAX_LOCAL_FDB_EXPORT)
+        };
+        let now_ns = monotonic_nanos();
+        let (raw, _) = rt.fib.snapshot_local_dynamic_entries(bd_id_filter, now_ns, 0);
+        let mut out = Vec::with_capacity(raw.len().min(cap));
+        for e in raw {
+            let Some(&(bd_name, vni, underlay_rg)) = evpn_bds.get(&e.bd_id) else {
+                continue;
+            };
+            let L2Endpoint::LocalPort {
+                ifindex,
+                vlan_id,
+                redundancy_group,
+                ..
+            } = e.endpoint
+            else {
+                continue;
+            };
+            let iface = l2
+                .member_name_by_ifindex
+                .get(&ifindex)
+                .cloned()
+                .unwrap_or_else(|| format!("ifindex:{ifindex}"));
+            let effective_rg = if redundancy_group > 0 {
+                redundancy_group
+            } else {
+                underlay_rg
+            };
+            out.push(EvpnLocalMacExportStatus {
+                bridge_domain: bd_name.to_string(),
+                vni,
+                mac: format_mac(e.mac),
+                interface: iface,
+                ifindex,
+                vlan_id,
+                redundancy_group: effective_rg,
+                age_seconds: e.age_secs,
+            });
+        }
+        out.sort_by(|a, b| {
+            a.bridge_domain
+                .cmp(&b.bridge_domain)
+                .then_with(|| a.vni.cmp(&b.vni))
+                .then_with(|| a.mac.cmp(&b.mac))
+        });
+        let truncated = if out.len() > cap {
+            out.truncate(cap);
+            true
+        } else {
+            false
+        };
+        (out, truncated)
     }
 }

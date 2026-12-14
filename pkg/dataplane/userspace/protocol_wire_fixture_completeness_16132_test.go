@@ -108,6 +108,7 @@ func wireSpecimenTypes() map[string]any {
 		"dpi_status_snapshot":                           &DpiStatusSnapshot{},
 		"evpn_database_entry_status":                    &EvpnDatabaseEntryStatus{},
 		"evpn_domain_sync_snapshot":                     &EvpnDomainSyncSnapshot{},
+		"evpn_local_mac_export_status":                  &EvpnLocalMacExportStatus{},
 		"evpn_remote_mac_snapshot":                      &EvpnRemoteMacSnapshot{},
 		"exception_status":                              &ExceptionStatus{},
 		"fabric_snapshot":                               &FabricSnapshot{},

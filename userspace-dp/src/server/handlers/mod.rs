@@ -890,6 +890,14 @@ pub(crate) fn handle_stream(
                 l2::sync_evpn_fdb(&guard, &request.evpn_domains);
                 project_status(&mut guard);
             }
+            "export_local_fdb" => {
+                l2::export_local_fdb(
+                    &guard,
+                    request.bridge_domain.as_deref(),
+                    request.evpn_local_fdb_limit,
+                    &mut response,
+                );
+            }
             "set_queue_state" => queue::set(
                 &mut guard,
                 request.queue,

@@ -2046,3 +2046,6 @@ mod tests_standby_neighbors_18621;
 #[cfg(test)]
 #[path = "tests_routing_dataplane_parity_19587.rs"]
 mod tests_routing_dataplane_parity_19587;
+#[cfg(test)]
+#[path = "tests_evpn_local_export_19809.rs"]
+mod tests_evpn_local_export_19809;

@@ -920,6 +920,8 @@ type ControlRequest struct {
 	NATLogDrainMax uint32             `json:"nat_log_drain_max,omitempty"`
 	// #19576: dynamic EVPN domain state pushed by `sync_evpn_fdb`.
 	EvpnDomains []EvpnDomainSyncSnapshot `json:"evpn_domains,omitempty"`
+	// #19809: optional entry cap for `export_local_fdb` (0 uses default bounded cap).
+	EvpnLocalFDBLimit uint32 `json:"evpn_local_fdb_limit,omitempty"`
 	// haActiveUntil carries, for an update_ha_state inventory, the deadline of
 	// every Active that only a transfer pre-activation authorized (#19103 fold
 	// 2). Unexported, so it never reaches the wire. The control primitive
@@ -1037,6 +1039,9 @@ type ControlResponse struct {
 	// #19576: live VXLAN VTEPs and EVPN database operational replies.
 	VxlanVteps  []VxlanVtepStatus         `json:"vxlan_vteps,omitempty"`
 	EvpnEntries []EvpnDatabaseEntryStatus `json:"evpn_entries,omitempty"`
+	// #19809: locally learned AF_XDP bridge MACs exported by `export_local_fdb`.
+	EvpnLocalMACs          []EvpnLocalMacExportStatus `json:"evpn_local_macs,omitempty"`
+	EvpnLocalMACsTruncated bool                       `json:"evpn_local_macs_truncated,omitempty"`
 }
 
 // QueueEpochSnapshot is one queue-number/epoch pair. It is a list rather than

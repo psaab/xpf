@@ -2626,6 +2626,7 @@ func (d *Daemon) applyRethServicesForRGWithEpoch(rgID int, expectedEpoch uint64)
 	// `fw0=0 fw1=1` — the only answerer was the node that no longer owns the
 	// address, which mis-steers pool-mode NAT return traffic for the window.
 	d.nudgeProxyARPReassert()
+	d.nudgeEVPNLocalExport()
 
 	// #9139: re-initiate the peer's IPsec SAs that belong to THIS RG.
 	//
@@ -2772,6 +2773,7 @@ func (d *Daemon) clearRethServicesForRG(rgID int) {
 	// owed, so gating the nudge behind them would drop it on exactly the
 	// config-less paths where the stale entry still sits in the kernel.
 	d.nudgeProxyARPReassert()
+	d.nudgeEVPNLocalExport()
 	if d.store == nil {
 		d.finishRethServicesEdge(rgID, generation, staleCompletions, true)
 		return

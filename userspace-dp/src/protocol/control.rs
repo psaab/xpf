@@ -706,6 +706,13 @@ pub(crate) struct ControlRequest {
         deserialize_with = "crate::protocol::null_tolerant_vec"
     )]
     pub evpn_domains: Vec<super::vxlan::EvpnDomainSyncSnapshot>,
+    /// #19809: optional entry cap for `export_local_fdb` (0 uses default bounded cap).
+    #[serde(
+        rename = "evpn_local_fdb_limit",
+        default,
+        skip_serializing_if = "is_zero_u32"
+    )]
+    pub evpn_local_fdb_limit: u32,
 }
 
 /// A wait-start loss baseline bound to one helper instance and status epoch.
@@ -1462,6 +1469,20 @@ pub(crate) struct ControlResponse {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub evpn_entries: Vec<super::vxlan::EvpnDatabaseEntryStatus>,
+    /// #19809: locally learned AF_XDP bridge MACs returned by `export_local_fdb`.
+    #[serde(
+        rename = "evpn_local_macs",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub evpn_local_macs: Vec<super::vxlan::EvpnLocalMacExportStatus>,
+    /// #19809: true when `export_local_fdb` truncated its output at the requested cap.
+    #[serde(
+        rename = "evpn_local_macs_truncated",
+        default,
+        skip_serializing_if = "crate::protocol::bool_is_false"
+    )]
+    pub evpn_local_macs_truncated: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

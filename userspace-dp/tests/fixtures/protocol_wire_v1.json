@@ -1282,6 +1282,7 @@
         "vni": 10100
       }
     ],
+    "evpn_local_fdb_limit": 512,
     "fabrics": null,
     "forwarding": null,
     "forwarding_groups_elig": {
@@ -1760,6 +1761,19 @@
         "vni": 10100
       }
     ],
+    "evpn_local_macs": [
+      {
+        "age_seconds": 7,
+        "bridge_domain": "bd-19575",
+        "ifindex": 12,
+        "interface": "ge-0/0/1.0",
+        "mac": "02:aa:bb:cc:dd:99",
+        "redundancy_group": 1,
+        "vlan_id": 100,
+        "vni": 10100
+      }
+    ],
+    "evpn_local_macs_truncated": true,
     "fib_generation": 0,
     "fib_routes": [
       {
@@ -2981,6 +2995,16 @@
     "remote_vteps": [
       "10.255.0.3"
     ],
+    "vni": 10100
+  },
+  "evpn_local_mac_export_status": {
+    "age_seconds": 7,
+    "bridge_domain": "bd-19575",
+    "ifindex": 12,
+    "interface": "ge-0/0/1.0",
+    "mac": "02:aa:bb:cc:dd:99",
+    "redundancy_group": 1,
+    "vlan_id": 100,
     "vni": 10100
   },
   "evpn_remote_mac_snapshot": {

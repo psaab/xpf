@@ -192,3 +192,27 @@ pub(crate) struct EvpnDatabaseEntryStatus {
     #[serde(rename = "age_seconds", default)]
     pub age_seconds: u64,
 }
+
+/// Locally learned AF_XDP bridge MAC exported by `export_local_fdb` for EVPN Type-2 origination (#19809).
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub(crate) struct EvpnLocalMacExportStatus {
+    #[serde(rename = "bridge_domain")]
+    pub bridge_domain: String,
+    #[serde(default)]
+    pub vni: u32,
+    pub mac: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub interface: String,
+    #[serde(default, skip_serializing_if = "i32_is_zero")]
+    pub ifindex: i32,
+    #[serde(rename = "vlan_id", default, skip_serializing_if = "u16_is_zero")]
+    pub vlan_id: u16,
+    #[serde(
+        rename = "redundancy_group",
+        default,
+        skip_serializing_if = "i32_is_zero"
+    )]
+    pub redundancy_group: i32,
+    #[serde(rename = "age_seconds", default)]
+    pub age_seconds: u64,
+}

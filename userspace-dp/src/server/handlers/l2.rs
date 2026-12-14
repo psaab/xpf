@@ -45,3 +45,14 @@ pub(super) fn sync_evpn_fdb(
 ) {
     guard.afxdp.sync_evpn_fdb(domains);
 }
+
+pub(super) fn export_local_fdb(
+    guard: &ServerState,
+    bd_filter: Option<&str>,
+    limit: u32,
+    response: &mut ControlResponse,
+) {
+    let (macs, truncated) = guard.afxdp.export_local_evpn_fdb(bd_filter, limit);
+    response.evpn_local_macs = macs;
+    response.evpn_local_macs_truncated = truncated;
+}

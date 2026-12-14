@@ -3686,6 +3686,16 @@ fn wire_invariant_default_specimens() {
         origin: "evpn-type2".into(),
         age_seconds: 15,
     };
+    let populated_evpn_local_mac = EvpnLocalMacExportStatus {
+        bridge_domain: "bd-19575".into(),
+        vni: 10100,
+        mac: "02:aa:bb:cc:dd:99".into(),
+        interface: "ge-0/0/1.0".into(),
+        ifindex: 12,
+        vlan_id: 100,
+        redundancy_group: 1,
+        age_seconds: 7,
+    };
     let populated_bridge_domain = BridgeDomainSnapshot {
         name: "bd-19575".into(),
         vlan_ids: vec![100],
@@ -3785,6 +3795,10 @@ fn wire_invariant_default_specimens() {
     s.insert(
         "evpn_database_entry_status".into(),
         dump(&populated_evpn_entry),
+    );
+    s.insert(
+        "evpn_local_mac_export_status".into(),
+        dump(&populated_evpn_local_mac),
     );
     s.insert(
         "bridge_domain_snapshot".into(),
@@ -4309,6 +4323,7 @@ fn wire_invariant_default_specimens() {
             pba_sync_limit: 512,
             nat_log_drain_max: 256,
             evpn_domains: vec![populated_evpn_domain_sync.clone()],
+            evpn_local_fdb_limit: 512,
             ..Default::default()
         }),
     );
@@ -4712,6 +4727,8 @@ fn wire_invariant_default_specimens() {
             }),
             vxlan_vteps: vec![populated_vxlan_vtep.clone()],
             evpn_entries: vec![populated_evpn_entry.clone()],
+            evpn_local_macs: vec![populated_evpn_local_mac.clone()],
+            evpn_local_macs_truncated: true,
             ..Default::default()
         }),
     );

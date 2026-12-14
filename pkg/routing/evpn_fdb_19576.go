@@ -125,6 +125,11 @@ func (NetlinkEVPNFDBProvider) ListEVPNFDB(ctx context.Context, vnis []uint32) ([
 		if fdb[i].State&(netlink.NUD_FAILED|netlink.NUD_INCOMPLETE) != 0 {
 			continue
 		}
+		// Loop-prevention (#19809): never import bridge-side local static entries
+		// (`master static` / NUD_NOARP without NUD_PERMANENT or NTF_SELF) as remote VTEPs.
+		if fdb[i].Flags&unix.NTF_SELF == 0 && fdb[i].State&unix.NUD_NOARP != 0 && fdb[i].State&unix.NUD_PERMANENT == 0 {
+			continue
+		}
 		if len(fdb[i].IP) == 0 || len(fdb[i].HardwareAddr) != 6 {
 			continue
 		}
@@ -666,10 +671,11 @@ type EVPNFDBMirror struct {
 	onUpdate       func([]EVPNDomainState) error
 	nudgeCh        chan struct{}
 
-	mu          sync.RWMutex
-	desired     map[string]evpnDomainDesired // bdName -> desired config
-	localAddrs  map[netip.Addr]bool          // all local router IPs (self-VTEP loop guard)
-	state       []EVPNDomainState            // last successfully pushed sorted snapshot
+	mu                sync.RWMutex
+	desired           map[string]evpnDomainDesired // bdName -> desired config
+	localAddrs        map[netip.Addr]bool          // all local router IPs (self-VTEP loop guard)
+	exportedLocalMACs map[uint32]map[string]bool   // VNI -> lowercase MAC actively exported locally (#19809)
+	state             []EVPNDomainState            // last successfully pushed sorted snapshot
 	lastSyncErr error                        // non-nil when latest provider poll failed completely
 	cancel      context.CancelFunc
 	wg          sync.WaitGroup
@@ -703,6 +709,44 @@ func NewEVPNFDBMirror(provider EVPNFDBProvider, resyncInterval time.Duration, on
 // Running reports whether the background EVPN FDB poll loop is active.
 func (m *EVPNFDBMirror) Running() bool {
 	return m != nil && m.running.Load()
+}
+
+// SetExportedLocalMACs updates the set of locally learned MACs currently
+// exported to Linux/FRR per VNI so mergeLocked never re-imports our own
+// exported local MACs back as remote VTEP routes (#19809).
+func (m *EVPNFDBMirror) SetExportedLocalMACs(byVNI map[uint32]map[string]bool) {
+	if m == nil {
+		return
+	}
+	norm := make(map[uint32]map[string]bool, len(byVNI))
+	for vni, macs := range byVNI {
+		if vni == 0 || len(macs) == 0 {
+			continue
+		}
+		cp := make(map[string]bool, len(macs))
+		for mac, ok := range macs {
+			if !ok {
+				continue
+			}
+			if hw, err := net.ParseMAC(strings.TrimSpace(mac)); err == nil && len(hw) == 6 {
+				cp[strings.ToLower(hw.String())] = true
+			}
+		}
+		if len(cp) > 0 {
+			norm[vni] = cp
+		}
+	}
+	m.mu.Lock()
+	changed := !reflect.DeepEqual(m.exportedLocalMACs, norm)
+	m.exportedLocalMACs = norm
+	running := m.running.Load()
+	m.mu.Unlock()
+	if changed && running {
+		select {
+		case m.nudgeCh <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // Stale reports whether the mirror is serving retained EVPN state due to a
@@ -1015,6 +1059,16 @@ func (m *EVPNFDBMirror) mergeLocked(entries []EVPNFDBEntry) []EVPNDomainState {
 		// Require address-family parity with local VTEP when local VTEP is known.
 		if d.localVTEP.IsValid() && addr.Is4() != d.localVTEP.Is4() {
 			continue
+		}
+		// Loop-prevention (#19809): never re-import a MAC we are actively
+		// exporting from AF_XDP as a remote VTEP entry (nor let a reflected
+		// Type-2 row for that MAC pollute learnedVTEPs).
+		if !e.IsIMET && e.MAC != "" {
+			if hw, err := net.ParseMAC(strings.TrimSpace(e.MAC)); err == nil && len(hw) == 6 {
+				if m.exportedLocalMACs[e.VNI][strings.ToLower(hw.String())] {
+					continue
+				}
+			}
 		}
 		vset := learnedVTEPs[bdName]
 		if vset == nil {

@@ -829,6 +829,12 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 			d.lldpMgr.Stop()
 		})
 	}
+	// Clean up EVPN local MAC exporter before mirror stop so exported local FDB entries retire cleanly (#19809).
+	if d.evpnExporter != nil {
+		budget.runStep("evpn-exporter-stop", shutdownLLDPStopCap, 0, func() {
+			d.evpnExporter.Stop()
+		})
+	}
 	// Clean up EVPN FDB mirror (#19576).
 	if d.evpnMirror != nil {
 		budget.runStep("evpn-mirror-stop", shutdownLLDPStopCap, 0, func() {

@@ -969,4 +969,57 @@ impl ShardedL2Fib {
         out.sort_by(|a, b| a.bd_id.cmp(&b.bd_id).then_with(|| a.mac.cmp(&b.mac)));
         out
     }
+
+    /// Snapshot live, non-expired, dynamically learned `LocalPort` MAC entries
+    /// (excluding static, BVI, and `RemoteVtep` entries) for EVPN Type-2 export (#19809).
+    /// Takes only per-shard shared read locks and bounds the deterministically sorted
+    /// output to `max_entries` (when `max_entries > 0`). Returns `(entries, truncated)`.
+    pub(crate) fn snapshot_local_dynamic_entries(
+        &self,
+        bd_filter: Option<u16>,
+        now_ns: u64,
+        max_entries: usize,
+    ) -> (Vec<L2FibEntry>, bool) {
+        let limits_map = self.limits.load();
+        let mut out = Vec::new();
+        for shard in self.shards.iter() {
+            let guard = shard.lock.read().unwrap_or_else(|e| e.into_inner());
+            for slot in guard.slots.iter() {
+                if slot.key == 0 || slot.is_static {
+                    continue;
+                }
+                if !matches!(slot.endpoint, L2Endpoint::LocalPort { .. }) {
+                    continue;
+                }
+                let (bd_id, mac) = unpack_l2_key(slot.key);
+                if bd_filter.is_some_and(|want| want != bd_id) {
+                    continue;
+                }
+                let aging_ns = limits_map
+                    .get(&bd_id)
+                    .map(|l| l.aging_ns.load(Ordering::Relaxed))
+                    .unwrap_or(DEFAULT_MAC_AGING_NS);
+                let elapsed_ns = now_ns.saturating_sub(slot.last_seen_ns);
+                if elapsed_ns >= aging_ns {
+                    continue;
+                }
+                out.push(L2FibEntry {
+                    bd_id,
+                    mac,
+                    endpoint: slot.endpoint,
+                    is_static: false,
+                    last_seen_ns: slot.last_seen_ns,
+                    age_secs: elapsed_ns / 1_000_000_000,
+                });
+            }
+        }
+        out.sort_by(|a, b| a.bd_id.cmp(&b.bd_id).then_with(|| a.mac.cmp(&b.mac)));
+        let truncated = if max_entries > 0 && out.len() > max_entries {
+            out.truncate(max_entries);
+            true
+        } else {
+            false
+        };
+        (out, truncated)
+    }
 }
