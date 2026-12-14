@@ -1731,6 +1731,51 @@ fn missing_stream_without_connected_metadata_fails_gate1_19786() {
     assert_eq!(v_ok["verdict"], "PASS");
     assert_eq!(v_ok["starved_flow_count"], 0);
     assert_eq!(v_ok["per_flow_throughput_mbps"]["stream_count"], 2);
+
+    // Untrusted huge num_streams must fail closed with exit 2 (no OOM).
+    let huge_json = serde_json::to_string(&serde_json::json!({
+        "start": {
+            "test_start": {
+                "duration": 60,
+                "num_streams": u32::MAX,
+            }
+        },
+        "intervals": one_stream_intervals,
+    }))
+    .expect("serialize huge num_streams json");
+    let tmp_huge = TempGuard::new("huge_num_streams_19786");
+    let (huge_out, _) = run_with_inputs(&tmp_huge, &huge_json, &tsv_str, &args);
+    assert_eq!(
+        huge_out.status.code(),
+        Some(2),
+        "huge num_streams must exit 2 without OOM; stderr={}",
+        String::from_utf8_lossy(&huge_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&huge_out.stderr).contains("exceeds maximum supported"),
+        "stderr must cite stream cap"
+    );
+
+    // Partial start.connected ([5]) with declared num_streams=2 must also fail Gate 1.
+    let partial_conn_json = serde_json::to_string(&serde_json::json!({
+        "start": {
+            "connected": [{"socket": 5, "local_port": 50000}],
+            "test_start": {
+                "duration": 60,
+                "num_streams": 2,
+            }
+        },
+        "intervals": one_stream_intervals,
+    }))
+    .expect("serialize partial connected json");
+    let tmp_partial = TempGuard::new("partial_connected_19786");
+    let (partial_out, partial_verdict) =
+        run_with_inputs(&tmp_partial, &partial_conn_json, &tsv_str, &args);
+    assert_eq!(partial_out.status.code(), Some(1));
+    let vp = partial_verdict.expect("verdict JSON");
+    assert_eq!(vp["verdict"], "FAIL");
+    assert_eq!(vp["starved_flow_count"], 1);
+    assert_eq!(vp["per_flow_throughput_mbps"]["stream_count"], 2);
 }
 
 #[test]

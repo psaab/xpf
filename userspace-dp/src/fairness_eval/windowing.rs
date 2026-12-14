@@ -1,6 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::inputs::Iperf3Output;
+
+/// Explicit upper bound on declared/connected iperf3 streams to prevent
+/// unbounded `Vec` allocation from untrusted JSON (`num_streams: u32`).
+const MAX_DECLARED_STREAMS: u32 = 65_536;
 
 #[cfg_attr(test, derive(Debug))]
 pub(crate) struct Window {
@@ -36,12 +40,13 @@ pub(crate) fn extract_window(
     // Determine the steady-state window: skip first warmup_secs and
     // last final_burst_secs of iperf3 intervals.
     let total_dur = iperf.start.test_start.duration;
-    if total_dur <= warmup_secs + final_burst_secs {
+    let excluded_dur = warmup_secs.saturating_add(final_burst_secs);
+    if total_dur <= excluded_dur {
         return Err(format!(
             "test duration {total_dur}s ≤ warmup {warmup_secs} + final-burst {final_burst_secs}"
         ));
     }
-    let ss_dur = total_dur - warmup_secs - final_burst_secs;
+    let ss_dur = total_dur.saturating_sub(excluded_dur);
     // The fairness contract requires a ≥60s steady-state window to
     // produce a statistically meaningful CoV measurement. Shorter
     // runs would give a verdict on too few per-second buckets.
@@ -57,20 +62,38 @@ pub(crate) fn extract_window(
         ));
     }
     let ss_start = warmup_secs as f64;
-    let ss_end = (total_dur - final_burst_secs) as f64;
+    let ss_end = total_dur.saturating_sub(final_burst_secs) as f64;
+
+    if iperf.start.test_start.num_streams > MAX_DECLARED_STREAMS {
+        return Err(format!(
+            "declared test_start.num_streams {} exceeds maximum supported {MAX_DECLARED_STREAMS}",
+            iperf.start.test_start.num_streams
+        ));
+    }
+    if iperf.start.connected.len() > MAX_DECLARED_STREAMS as usize {
+        return Err(format!(
+            "start.connected length {} exceeds maximum supported {MAX_DECLARED_STREAMS}",
+            iperf.start.connected.len()
+        ));
+    }
 
     // Per-stream per-bucket throughput in bytes/sec. Seed the map from
     // `start.connected[]` so streams that contributed zero throughput
     // for the entire steady-state window are still represented (with
     // an empty bucket vec) and correctly counted as starved by
-    // starved_flow_count. Without this seeding, streams that sent no
-    // data after warmup are silently invisible — Codex round-1+round-2
-    // finding #1.
+    // starved_flow_count. Reject duplicate socket IDs in `connected[]`
+    // so duplicates cannot mask missing streams.
     let mut per_stream_buckets: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     let mut per_stream_total_bytes: BTreeMap<u64, f64> = BTreeMap::new();
     for c in &iperf.start.connected {
-        per_stream_buckets.entry(c.socket).or_default();
-        per_stream_total_bytes.entry(c.socket).or_default();
+        if per_stream_buckets.contains_key(&c.socket) {
+            return Err(format!(
+                "duplicate socket {} in iperf3 start.connected",
+                c.socket
+            ));
+        }
+        per_stream_buckets.insert(c.socket, Vec::new());
+        per_stream_total_bytes.insert(c.socket, 0.0);
     }
     let mut aggregate_buckets_bps: Vec<u64> = Vec::new();
     let mut accepted_spans: Vec<(f64, f64)> = Vec::new();
@@ -88,23 +111,50 @@ pub(crate) fn extract_window(
         }
         let mut iv_start = f64::INFINITY;
         let mut iv_end = f64::NEG_INFINITY;
-        let mut iv_total_bps = 0.0_f64;
+        let mut max_s_start = f64::NEG_INFINITY;
+        let mut min_s_end = f64::INFINITY;
+        let mut min_s_dur = f64::INFINITY;
+        let mut seen_sockets: BTreeSet<u64> = BTreeSet::new();
         for s in &interval.streams {
-            if !s.start.is_finite() || !s.end.is_finite() || s.end <= s.start {
+            if !s.start.is_finite() || !s.end.is_finite() || s.start < 0.0 || s.end <= s.start {
                 return Err(format!(
                     "invalid iperf3 stream interval bounds [{}, {}] for socket {}",
                     s.start, s.end, s.socket
                 ));
             }
-            if !s.bits_per_second.is_finite() || s.bits_per_second < 0.0 {
+            if !s.bits_per_second.is_finite()
+                || s.bits_per_second < 0.0
+                || s.bits_per_second > (u64::MAX as f64)
+            {
                 return Err(format!(
                     "invalid iperf3 stream bits_per_second {} for socket {}",
                     s.bits_per_second, s.socket
                 ));
             }
+            if !seen_sockets.insert(s.socket) {
+                return Err(format!(
+                    "duplicate socket {} within a single iperf3 interval",
+                    s.socket
+                ));
+            }
             iv_start = iv_start.min(s.start);
             iv_end = iv_end.max(s.end);
-            iv_total_bps += s.bits_per_second;
+            max_s_start = max_s_start.max(s.start);
+            min_s_end = min_s_end.min(s.end);
+            min_s_dur = min_s_dur.min(s.end - s.start);
+        }
+        // All streams in a single iperf3 interval must share coherent
+        // [start, end] bounds (within multi-stream jitter tolerance),
+        // preventing a disjoint pair like [0, 1] + [59, 60] from
+        // fabricating 60s of steady-state coverage.
+        let allowed_spread = (0.05 * min_s_dur).min(0.1);
+        if (max_s_start - iv_start) > allowed_spread + 1e-6
+            || (iv_end - min_s_end) > allowed_spread + 1e-6
+        {
+            return Err(format!(
+                "incoherent stream interval bounds within a single iperf3 interval: \
+                 starts [{iv_start:.3}, {max_s_start:.3}], ends [{min_s_end:.3}, {iv_end:.3}]"
+            ));
         }
         let mid = (iv_start + iv_end) * 0.5;
         if mid < ss_start || mid >= ss_end {
@@ -115,18 +165,28 @@ pub(crate) fn extract_window(
         if clipped_end <= clipped_start {
             continue;
         }
-        accepted_spans.push((clipped_start, clipped_end));
+        let mut iv_total_bps = 0.0_f64;
+        let mut any_stream_overlap = false;
         for s in &interval.streams {
+            let s_clipped_dur = (s.end.min(ss_end) - s.start.max(ss_start)).max(0.0);
+            if s_clipped_dur <= 0.0 {
+                continue;
+            }
+            any_stream_overlap = true;
             let bytes_per_sec = (s.bits_per_second / 8.0) as u64;
             per_stream_buckets
                 .entry(s.socket)
                 .or_default()
                 .push(bytes_per_sec);
-            let s_clipped_dur = (s.end.min(ss_end) - s.start.max(ss_start)).max(0.0);
             *per_stream_total_bytes.entry(s.socket).or_default() +=
                 (s.bits_per_second / 8.0) * s_clipped_dur;
+            iv_total_bps += s.bits_per_second;
         }
-        aggregate_buckets_bps.push(iv_total_bps as u64);
+        if !any_stream_overlap {
+            continue;
+        }
+        accepted_spans.push((clipped_start, clipped_end));
+        aggregate_buckets_bps.push(iv_total_bps.min(u64::MAX as f64) as u64);
     }
 
     // Reject on OBSERVED disjoint elapsed coverage, not self-reported
@@ -213,19 +273,16 @@ pub(crate) fn extract_window(
     // duration as `per_flow_throughputs` above (#19784 / SYS-48,
     // #19785 / SYS-49).
     //
-    // #19786 (SYS-50): when `start.connected` is absent (legacy/synthetic
-    // JSON), `test_start.num_streams` is the declared stream population.
-    // Any declared stream that never appeared in steady-state intervals
-    // must be explicitly represented as an unobserved zero-throughput
+    // #19786 (SYS-50): `test_start.num_streams` declares the expected
+    // stream population. Any declared stream missing from both
+    // `start.connected` (whether absent or partial) and steady-state
+    // intervals must be represented as an unobserved zero-throughput
     // stream in BOTH `per_stream_buckets` (Gate 1) and
     // `per_flow_throughputs_all` (V-9 quantiles + stream_count), so
     // Gate 1, the report, and the `a_i` sum guard share one consistent
     // stream population instead of allowing a missing stream to PASS.
-    let missing_declared = if iperf.start.connected.is_empty() {
-        (iperf.start.test_start.num_streams as usize).saturating_sub(per_stream_buckets.len())
-    } else {
-        0
-    };
+    let missing_declared =
+        (iperf.start.test_start.num_streams as usize).saturating_sub(per_stream_buckets.len());
     let mut per_flow_throughputs_all: Vec<u64> = per_stream_buckets
         .iter()
         .map(|(sock, v)| {
@@ -602,5 +659,191 @@ mod tests {
         let mut all = w.per_flow_throughputs_all.clone();
         all.sort_unstable();
         assert_eq!(all, vec![0, 125_000_000]);
+    }
+
+    /// Review fold (#19786): reject untrusted huge `num_streams` (OOM/DoS),
+    /// reject duplicate sockets in `start.connected`, and materialize
+    /// `missing_declared` even when `start.connected` is partial (non-empty).
+    #[test]
+    fn extract_window_bounds_num_streams_and_hardens_connected_19786() {
+        use super::super::inputs::Iperf3Connected;
+
+        let make_intervals = || -> Vec<Iperf3Interval> {
+            (0..60u64)
+                .map(|i| interval(5, i as f64, 1.0e9, false))
+                .collect()
+        };
+
+        // 1. Untrusted u32::MAX num_streams must fail fast before allocation.
+        let mut huge = output(60, make_intervals());
+        huge.start.test_start.num_streams = u32::MAX;
+        let err = extract_window(&huge, 0, 0).expect_err("huge num_streams must be rejected");
+        assert!(err.contains("exceeds maximum supported"), "{err}");
+
+        // 2. Duplicate socket IDs in start.connected must be rejected.
+        let mut dup_conn = output(60, make_intervals());
+        dup_conn.start.connected = vec![
+            Iperf3Connected {
+                socket: 5,
+                local_port: 50000,
+            },
+            Iperf3Connected {
+                socket: 5,
+                local_port: 50001,
+            },
+        ];
+        dup_conn.start.test_start.num_streams = 2;
+        let err =
+            extract_window(&dup_conn, 0, 0).expect_err("duplicate connected socket must fail");
+        assert!(err.contains("duplicate socket 5"), "{err}");
+
+        // 3. Partial start.connected ([5]) with declared num_streams=2 must still
+        //    materialize the missing declared stream as starved / 0 throughput.
+        let mut partial_conn = output(60, make_intervals());
+        partial_conn.start.connected = vec![Iperf3Connected {
+            socket: 5,
+            local_port: 50000,
+        }];
+        partial_conn.start.test_start.num_streams = 2;
+        let w = extract_window(&partial_conn, 0, 0).expect("window");
+        assert_eq!(w.stream_population, 2);
+        assert_eq!(
+            w.per_stream_buckets.iter().filter(|v| v.is_empty()).count(),
+            1
+        );
+        let mut all = w.per_flow_throughputs_all.clone();
+        all.sort_unstable();
+        assert_eq!(all, vec![0, 125_000_000]);
+    }
+
+    /// Review fold (#19784/#19785): reject negative start, >u64::MAX bps,
+    /// duplicate socket in one interval, incoherent stream bounds in one
+    /// interval, overflowing warmup+final_burst, and skip zero-overlap streams.
+    #[test]
+    fn extract_window_rejects_malformed_interval_edge_cases_19785() {
+        // 1. Negative s.start rejected.
+        let neg_start = vec![interval_span(5, -1.0, 0.5, 1.0e9, false)];
+        let err = extract_window(&output(70, neg_start), 0, 0)
+            .expect_err("negative start must be rejected");
+        assert!(
+            err.contains("invalid iperf3 stream interval bounds"),
+            "{err}"
+        );
+
+        // 2. bits_per_second > u64::MAX as f64 rejected.
+        let huge_bps = vec![interval_span(5, 0.0, 1.0, 1.0e30, false)];
+        let err = extract_window(&output(70, huge_bps), 0, 0)
+            .expect_err("huge bits_per_second must be rejected");
+        assert!(
+            err.contains("invalid iperf3 stream bits_per_second"),
+            "{err}"
+        );
+
+        // 3. Duplicate socket within a single interval rejected.
+        let dup_sock = vec![Iperf3Interval {
+            streams: vec![
+                Iperf3StreamInterval {
+                    socket: 5,
+                    start: 5.0,
+                    end: 6.0,
+                    bits_per_second: 1.0e9,
+                },
+                Iperf3StreamInterval {
+                    socket: 5,
+                    start: 5.0,
+                    end: 6.0,
+                    bits_per_second: 1.0e9,
+                },
+            ],
+            sum: Iperf3IntervalSum { omitted: false },
+        }];
+        let err = extract_window(&output(70, dup_sock), 5, 1)
+            .expect_err("duplicate socket in interval must be rejected");
+        assert!(err.contains("duplicate socket 5"), "{err}");
+
+        // 4. Disjoint [0, 1] + [59, 60] inside one interval must NOT fabricate 60s coverage.
+        let disjoint = vec![Iperf3Interval {
+            streams: vec![
+                Iperf3StreamInterval {
+                    socket: 5,
+                    start: 0.0,
+                    end: 1.0,
+                    bits_per_second: 1.0e9,
+                },
+                Iperf3StreamInterval {
+                    socket: 7,
+                    start: 59.0,
+                    end: 60.0,
+                    bits_per_second: 1.0e9,
+                },
+            ],
+            sum: Iperf3IntervalSum { omitted: false },
+        }];
+        let err = extract_window(&output(60, disjoint), 0, 0)
+            .expect_err("disjoint stream bounds in one interval must be rejected");
+        assert!(err.contains("incoherent stream interval bounds"), "{err}");
+
+        // 5. Overflowing warmup_secs + final_burst_secs returns Err instead of panicking.
+        let err = extract_window(&output(70, vec![]), u64::MAX, 1)
+            .expect_err("overflowing warmup+final_burst must return Err");
+        assert!(err.contains("test duration"), "{err}");
+
+        // 6. Legitimate multi-stream jittered boundary interval passes coherence
+        //    and clips accurately, whereas an incoherent warmup+steady pair fails.
+        let incoherent_boundary = vec![Iperf3Interval {
+            streams: vec![
+                Iperf3StreamInterval {
+                    socket: 7,
+                    start: 4.0,
+                    end: 5.0,
+                    bits_per_second: 1.0e9,
+                },
+                Iperf3StreamInterval {
+                    socket: 5,
+                    start: 5.0,
+                    end: 6.0,
+                    bits_per_second: 1.0e9,
+                },
+            ],
+            sum: Iperf3IntervalSum { omitted: false },
+        }];
+        let err = extract_window(&output(70, incoherent_boundary), 5, 1)
+            .expect_err("incoherent warmup+steady pair in one interval must be rejected");
+        assert!(err.contains("incoherent stream interval bounds"), "{err}");
+
+        let mut jittered_boundary: Vec<Iperf3Interval> = vec![Iperf3Interval {
+            streams: vec![
+                Iperf3StreamInterval {
+                    socket: 5,
+                    start: 4.50,
+                    end: 5.50,
+                    bits_per_second: 1.0e9,
+                },
+                Iperf3StreamInterval {
+                    socket: 7,
+                    start: 4.51,
+                    end: 5.51,
+                    bits_per_second: 1.0e9,
+                },
+            ],
+            sum: Iperf3IntervalSum { omitted: false },
+        }];
+        for i in 0..60u64 {
+            let s = 5.51 + i as f64;
+            jittered_boundary.push(multi_interval(&[(5, 1.0e9), (7, 1.0e9)], s, false));
+        }
+        let w = extract_window(&output(70, jittered_boundary), 5, 1)
+            .expect("legitimate 10ms-jittered boundary interval must pass");
+        assert_eq!(w.stream_population, 2);
+        assert_eq!(w.per_flow_throughputs.len(), 2);
+    }
+
+    /// Review fold (#19785): large u64 throughput values must not overflow u64 sums
+    /// in starved_flow_count.
+    #[test]
+    fn starved_flow_count_does_not_overflow_u64_sum() {
+        let huge = u64::MAX / 2;
+        let buckets = vec![vec![huge, huge, huge], vec![huge, huge, huge]];
+        assert_eq!(crate::fairness::starved_flow_count(&buckets), 0);
     }
 }

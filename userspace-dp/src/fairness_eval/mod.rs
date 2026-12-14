@@ -89,9 +89,12 @@ pub(crate) fn run_evaluation(args: &Args, inputs: Inputs) -> Result<Report, Stri
     let aggregate_mbps = if window.aggregate_buckets_bps.is_empty() {
         0.0
     } else {
-        (window.aggregate_buckets_bps.iter().sum::<u64>() as f64
-            / window.aggregate_buckets_bps.len() as f64)
-            / 1_000_000.0
+        let total_bps: u128 = window
+            .aggregate_buckets_bps
+            .iter()
+            .map(|&b| b as u128)
+            .sum();
+        (total_bps as f64 / window.aggregate_buckets_bps.len() as f64) / 1_000_000.0
     };
     let iperf_retransmits = inputs
         .iperf

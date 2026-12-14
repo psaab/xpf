@@ -102,9 +102,9 @@ pub fn starved_flow_count(per_flow_buckets: &[Vec<u64>]) -> u32 {
         return 0;
     }
     let total_cells: u64 = per_flow_buckets.iter().map(|v| v.len() as u64).sum();
-    let total_bytes: u64 = per_flow_buckets
+    let total_bytes: u128 = per_flow_buckets
         .iter()
-        .flat_map(|v| v.iter().copied())
+        .flat_map(|v| v.iter().map(|&b| b as u128))
         .sum();
     if total_bytes == 0 {
         return per_flow_buckets.len() as u32;
