@@ -3,7 +3,7 @@
 set -euo pipefail
 
 E2E_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-E2E_PKTCRAFT="$E2E_ROOT/lib/pktcraft.py"
+export E2E_PKTCRAFT="$E2E_ROOT/lib/pktcraft.py"
 E2E_PREFIX="xpf-e2e-$$"
 declare -a E2E_NS_LIST=()
 declare -a E2E_BG_PIDS=()
