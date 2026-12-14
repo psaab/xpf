@@ -54,7 +54,6 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -272,6 +271,15 @@ type Journal struct {
 	// unlinked the parked writer's fsync still succeeds and Log still returns
 	// SUCCESS for an audit record that no longer exists anywhere.
 	inflight map[uint64]int
+
+	// dirSyncMu, nsGen, and nsSyncedGen track pending segment-namespace
+	// durability barriers across concurrent and subsequent writers (#19600).
+	// nsGen bumps under j.mu on create/rotate; nsSyncedGen advances only after
+	// a syncDir started at or after that generation succeeds. Lock order is
+	// strictly dirSyncMu -> j.mu so Tail never stalls behind syncDir.
+	dirSyncMu   sync.Mutex
+	nsGen       int64
+	nsSyncedGen int64
 
 	// fenced is set true by Fence at the start of a factory reset
 	// (#15281 D08-03). Once set, Log is a silent no-op instead of
@@ -729,17 +737,13 @@ func (j *Journal) Log(entry *Entry) error {
 			"shorten Detail (the commit-description cap is 4 KiB) — refusing", len(data), maxJournalEntryBytes)
 	}
 
-	f, ino, created, rotated, err := j.appendLocked(data)
+	f, ino, needDirGen, err := j.appendLocked(data)
 	if err != nil {
 		if errors.Is(err, errJournalFenced) {
 			return nil
 		}
-		if created || rotated {
-			syncdir := j.syncDir
-			if syncdir == nil {
-				syncdir = fsatomic.SyncDir
-			}
-			if dirErr := syncdir(filepath.Dir(j.path)); dirErr != nil {
+		if needDirGen > 0 {
+			if dirErr := j.ensureDirSynced(needDirGen); dirErr != nil {
 				return errors.Join(err, fmt.Errorf("sync journal dir after failed append: %w", dirErr))
 			}
 		}
@@ -760,20 +764,12 @@ func (j *Journal) Log(entry *Entry) error {
 	if sync == nil {
 		sync = (*os.File).Sync
 	}
-	// #9057: the NAMESPACE fsync runs even when the file sync failed. It used
-	// to sit after an early `return` on sync(f), so a data-sync failure also
-	// skipped the directory fsync — and those are independent durability
-	// facts. The rotation renamed x -> x.1; losing that entry across an
-	// unclean shutdown is a separate loss from losing the tail of the file,
-	// and the site knew about the helper and skipped it on an error path,
-	// which is why an outcome-only assertion could not see it.
+	// #9057 / #19600: run the namespace barrier even when file sync failed,
+	// and require every append depending on an unsynced create/rotate
+	// generation to witness a successful SyncDir before returning nil.
 	syncErr := sync(f)
-	syncdir := j.syncDir
-	if syncdir == nil {
-		syncdir = fsatomic.SyncDir
-	}
-	if created || rotated {
-		if err := syncdir(filepath.Dir(j.path)); err != nil {
+	if needDirGen > 0 {
+		if err := j.ensureDirSynced(needDirGen); err != nil {
 			if syncErr != nil {
 				return fmt.Errorf("sync journal: %w (and the journal directory fsync "+
 					"also failed: %v)", syncErr, err)
@@ -804,23 +800,38 @@ var errJournalFenced = errors.New("journal fenced by factory reset")
 // before the lock is released — any concurrent Tail that then acquires
 // j.mu sees a complete record, never a torn one.
 
-func (j *Journal) appendLocked(data []byte) (f *os.File, ino uint64, created, rotated bool, err error) {
+func (j *Journal) appendLocked(data []byte) (f *os.File, ino uint64, needDirGen int64, err error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 
 	if j.fenced {
-		return nil, 0, false, false, errJournalFenced
+		return nil, 0, 0, errJournalFenced
 	}
 
 	j.migratePermsLocked()
 
-	rotated, err = j.maybeRotateLocked()
+	rotated, err := j.maybeRotateLocked()
+	if rotated {
+		j.nsGen++
+	}
 	if err != nil {
-		return nil, 0, false, rotated, err
+		if rotated {
+			return nil, 0, j.nsGen, err
+		}
+		return nil, 0, 0, err
 	}
 
+	created := false
 	if _, statErr := os.Stat(j.path); os.IsNotExist(statErr) {
 		created = true
+		j.nsGen++
+	}
+	mutatedDir := created || rotated
+	errDirGen := func() int64 {
+		if mutatedDir {
+			return j.nsGen
+		}
+		return 0
 	}
 
 	// O_RDWR (not O_WRONLY): the torn-tail check below reads the
@@ -873,17 +884,17 @@ func (j *Journal) appendLocked(data []byte) (f *os.File, ino uint64, created, ro
 	}
 	f, err = openFile(j.path, os.O_APPEND|os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
-		return nil, 0, created, rotated, fmt.Errorf("open journal: %w", err)
+		return nil, 0, errDirGen(), fmt.Errorf("open journal: %w", err)
 	}
 	fi, statErr := f.Stat()
 	if statErr != nil {
 		f.Close()
-		return nil, 0, created, rotated, fmt.Errorf("stat journal after open: %w", statErr)
+		return nil, 0, errDirGen(), fmt.Errorf("stat journal after open: %w", statErr)
 	}
 	if !fi.Mode().IsRegular() {
 		mode := fi.Mode()
 		f.Close()
-		return nil, 0, created, rotated, fmt.Errorf(
+		return nil, 0, errDirGen(), fmt.Errorf(
 			"journal path %s is not a regular file (mode %s) — refusing to append the "+
 				"audit journal into it", j.path, mode)
 	}
@@ -907,13 +918,16 @@ func (j *Journal) appendLocked(data []byte) (f *os.File, ino uint64, created, ro
 
 	if _, writeErr := f.Write(buf); writeErr != nil {
 		f.Close()
-		return nil, 0, created, rotated, fmt.Errorf("write journal entry: %w", writeErr)
+		return nil, 0, errDirGen(), fmt.Errorf("write journal entry: %w", writeErr)
 	}
 	// #7174 C06: registered under j.mu, released by Log after the fsync. The
 	// registration has to happen HERE, before the lock is dropped, or a
 	// rotation could slip between the write and the registration.
 	j.inflight[ino]++
-	return f, ino, created, rotated, nil
+	if j.nsSyncedGen < j.nsGen {
+		needDirGen = j.nsGen
+	}
+	return f, ino, needDirGen, nil
 }
 
 // inodeOf reports fi's inode number, or 0 when it cannot be determined. 0 is a
