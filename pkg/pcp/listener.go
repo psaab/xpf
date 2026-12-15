@@ -20,19 +20,51 @@ type ListenBinding struct {
 	IfID    uint16 // logical inside interface ID handed to Server.Handle
 }
 
+type listenBindingKey struct {
+	network string
+	address string
+	device  string
+	ifID    uint16
+}
+
+func makeListenBindingKey(b ListenBinding) listenBindingKey {
+	netw := b.Network
+	if netw == "" {
+		netw = "udp"
+	}
+	return listenBindingKey{
+		network: netw,
+		address: b.Address,
+		device:  b.Device,
+		ifID:    b.IfID,
+	}
+}
+
+type activeListenBinding struct {
+	binding ListenBinding
+	conn    *net.UDPConn
+	cancel  context.CancelFunc
+	done    chan struct{}
+}
+
 // Listener serves PCP requests over one or more UDP sockets (default UDP/5351).
 // Lease expiry is owned by Server.StartExpiry so expiry continues across
 // zero-binding intervals and listener rebuilds (#19736).
+// Keyed reconciliation via NewReconcilingListener + Reconcile retains
+// unaffected healthy sockets when adding or modifying another binding (#19871).
 type Listener struct {
 	server   *Server
 	nowFn    func() time.Time
-	conns    []*net.UDPConn
-	bindings []ListenBinding
+	listenFn func(ListenBinding) (*net.UDPConn, error)
 
-	mu     sync.Mutex
-	closed bool
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	mu      sync.Mutex
+	closed  bool
+	started bool
+	runCtx  context.Context
+	cancel  context.CancelFunc
+	active  map[listenBindingKey]*activeListenBinding
+	order   []listenBindingKey
+	wg      sync.WaitGroup
 }
 
 // NewListener binds UDP sockets for the provided bindings and prepares the
@@ -48,17 +80,134 @@ func NewListener(srv *Server, bindings []ListenBinding) (*Listener, error) {
 	l := &Listener{
 		server:   srv,
 		nowFn:    time.Now,
-		bindings: append([]ListenBinding(nil), bindings...),
+		listenFn: listenUDP,
+		active:   make(map[listenBindingKey]*activeListenBinding, len(bindings)),
 	}
 	for _, b := range bindings {
-		conn, err := listenUDP(b)
+		k := makeListenBindingKey(b)
+		if _, dup := l.active[k]; dup {
+			continue
+		}
+		conn, err := l.openUDP(b)
 		if err != nil {
-			_ = l.closeConns()
+			_ = l.closeAllConnsLocked()
 			return nil, fmt.Errorf("pcp listen %s (%s dev=%q): %w", b.Address, b.Network, b.Device, err)
 		}
-		l.conns = append(l.conns, conn)
+		l.active[k] = &activeListenBinding{binding: b, conn: conn}
+		l.order = append(l.order, k)
 	}
 	return l, nil
+}
+
+// NewReconcilingListener constructs a keyed Listener whose socket set is
+// managed incrementally via Reconcile (#19871). Passing nil listenFn uses the
+// default SO_BINDTODEVICE UDP socket binder.
+func NewReconcilingListener(srv *Server, listenFn func(ListenBinding) (*net.UDPConn, error)) (*Listener, error) {
+	if srv == nil {
+		return nil, errors.New("pcp: nil server")
+	}
+	if listenFn == nil {
+		listenFn = listenUDP
+	}
+	return &Listener{
+		server:   srv,
+		nowFn:    time.Now,
+		listenFn: listenFn,
+		active:   make(map[listenBindingKey]*activeListenBinding),
+	}, nil
+}
+
+func (l *Listener) openUDP(b ListenBinding) (*net.UDPConn, error) {
+	if l.listenFn != nil {
+		return l.listenFn(b)
+	}
+	return listenUDP(b)
+}
+
+// Reconcile updates the keyed set of bound UDP sockets to match desired (#19871):
+//   - Bindings absent from desired are always closed (even when another binding fails).
+//   - Bindings already active and still desired are retained undisturbed.
+//   - Newly desired bindings are opened individually; a bind failure returns that
+//     binding in failed alongside the first error without tearing down healthy sockets.
+func (l *Listener) Reconcile(desired []ListenBinding) (failed []ListenBinding, firstErr error) {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return append([]ListenBinding(nil), desired...), errors.New("pcp: listener closed")
+	}
+	want := make(map[listenBindingKey]ListenBinding, len(desired))
+	wantOrder := make([]listenBindingKey, 0, len(desired))
+	for _, b := range desired {
+		k := makeListenBindingKey(b)
+		if _, dup := want[k]; dup {
+			continue
+		}
+		want[k] = b
+		wantOrder = append(wantOrder, k)
+	}
+
+	var toClose []*activeListenBinding
+	for k, ab := range l.active {
+		if _, keep := want[k]; !keep {
+			toClose = append(toClose, ab)
+			delete(l.active, k)
+		}
+	}
+
+	for _, k := range wantOrder {
+		if _, exists := l.active[k]; exists {
+			continue
+		}
+		b := want[k]
+		conn, err := l.openUDP(b)
+		if err != nil {
+			failed = append(failed, b)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("pcp listen %s (%s dev=%q): %w", b.Address, b.Network, b.Device, err)
+			}
+			continue
+		}
+		ab := &activeListenBinding{binding: b, conn: conn}
+		l.active[k] = ab
+		if l.started && l.runCtx != nil {
+			l.startBindingLocked(ab)
+		}
+	}
+
+	nextOrder := make([]listenBindingKey, 0, len(l.active))
+	for _, k := range wantOrder {
+		if _, ok := l.active[k]; ok {
+			nextOrder = append(nextOrder, k)
+		}
+	}
+	l.order = nextOrder
+	l.mu.Unlock()
+
+	for _, ab := range toClose {
+		if ab.cancel != nil {
+			ab.cancel()
+		}
+		if ab.conn != nil {
+			_ = ab.conn.Close()
+		}
+		if ab.done != nil {
+			<-ab.done
+		}
+	}
+	return failed, firstErr
+}
+
+// ActiveBindings returns a snapshot of the currently bound ListenBindings.
+func (l *Listener) ActiveBindings() []ListenBinding {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]ListenBinding, 0, len(l.order))
+	for _, k := range l.order {
+		if ab, ok := l.active[k]; ok {
+			out = append(out, ab.binding)
+		}
+	}
+	return out
 }
 
 // BuildBindings constructs ListenBindings from Config (listen interfaces,
@@ -138,34 +287,58 @@ func listenUDP(b ListenBinding) (*net.UDPConn, error) {
 
 // LocalAddrs returns the bound local addresses of every UDP socket.
 func (l *Listener) LocalAddrs() []netip.AddrPort {
-	out := make([]netip.AddrPort, 0, len(l.conns))
-	for _, c := range l.conns {
-		if ua, ok := c.LocalAddr().(*net.UDPAddr); ok {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]netip.AddrPort, 0, len(l.order))
+	for _, k := range l.order {
+		ab, ok := l.active[k]
+		if !ok || ab.conn == nil {
+			continue
+		}
+		if ua, ok := ab.conn.LocalAddr().(*net.UDPAddr); ok {
 			out = append(out, ua.AddrPort())
 		}
 	}
 	return out
 }
 
-// Start launches the UDP read loops.
+// Start launches the UDP read loops for all currently bound sockets and marks
+// the listener active so future Reconcile additions start immediately.
 func (l *Listener) Start(ctx context.Context) {
 	l.mu.Lock()
-	if l.closed || l.cancel != nil {
+	if l.closed || l.started {
 		l.mu.Unlock()
 		return
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	runCtx, cancel := context.WithCancel(ctx)
+	l.runCtx = runCtx
 	l.cancel = cancel
-	for i, conn := range l.conns {
-		ifID := l.bindings[i].IfID
-		l.wg.Add(1)
-		go l.serveConn(runCtx, conn, ifID)
+	l.started = true
+	for _, k := range l.order {
+		if ab, ok := l.active[k]; ok {
+			l.startBindingLocked(ab)
+		}
 	}
 	l.mu.Unlock()
 }
 
-func (l *Listener) serveConn(ctx context.Context, conn *net.UDPConn, ifID uint16) {
-	defer l.wg.Done()
+func (l *Listener) startBindingLocked(ab *activeListenBinding) {
+	bCtx, bCancel := context.WithCancel(l.runCtx)
+	done := make(chan struct{})
+	ab.cancel = bCancel
+	ab.done = done
+	l.wg.Add(1)
+	go l.serveConn(bCtx, ab.conn, ab.binding.IfID, done)
+}
+
+func (l *Listener) serveConn(ctx context.Context, conn *net.UDPConn, ifID uint16, done chan struct{}) {
+	defer func() {
+		close(done)
+		l.wg.Done()
+	}()
 	// Buffer > MaxMessage so oversized packets are detected as MALFORMED_REQUEST.
 	buf := make([]byte, MaxMessage+64)
 	for {
@@ -194,25 +367,33 @@ func (l *Listener) Close() error {
 	}
 	l.closed = true
 	cancel := l.cancel
+	err := l.closeAllConnsLocked()
 	l.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
 	}
-	err := l.closeConns()
 	l.wg.Wait()
 	return err
 }
 
-func (l *Listener) closeConns() error {
+func (l *Listener) closeAllConnsLocked() error {
 	var firstErr error
-	for _, c := range l.conns {
-		if c == nil {
+	for _, ab := range l.active {
+		if ab == nil {
 			continue
 		}
-		if err := c.Close(); err != nil && !errors.Is(err, net.ErrClosed) && firstErr == nil {
+		if ab.cancel != nil {
+			ab.cancel()
+		}
+		if ab.conn == nil {
+			continue
+		}
+		if err := ab.conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) && firstErr == nil {
 			firstErr = err
 		}
 	}
+	clear(l.active)
+	l.order = nil
 	return firstErr
 }
