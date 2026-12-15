@@ -2,10 +2,10 @@ package cli
 
 import (
 	"fmt"
-	"math"
 	"sort"
-	"strings"
 	"time"
+
+	"github.com/psaab/xpf/pkg/cliterm"
 )
 
 // RateSample mirrors api.RateSample so pkg/cli stays decoupled from pkg/api (#19588).
@@ -141,39 +141,15 @@ func formatHumanRate(v float64, unit string) string {
 	}
 }
 
-// renderRateSparkline compresses samples into a fixed-width ASCII sparkline.
+// renderRateSparkline compresses the full sample window into a fixed-width
+// ASCII sparkline using max-per-bucket aggregation (#19777).
 func renderRateSparkline(samples []RateSample, width int) string {
 	if len(samples) == 0 || width <= 0 {
 		return ""
 	}
-	const levels = "._-:=+*#"
-	n := len(samples)
-	if n > width {
-		samples = samples[n-width:]
-		n = width
+	totals := make([]float64, len(samples))
+	for i, s := range samples {
+		totals[i] = s.RxBps + s.TxBps
 	}
-	var peak float64
-	for _, s := range samples {
-		if total := s.RxBps + s.TxBps; total > peak {
-			peak = total
-		}
-	}
-	var b strings.Builder
-	b.Grow(n)
-	for _, s := range samples {
-		total := s.RxBps + s.TxBps
-		if peak <= 0 || total <= 0 {
-			b.WriteByte(levels[0])
-			continue
-		}
-		idx := int(math.Round((total / peak) * float64(len(levels)-1)))
-		if idx < 0 {
-			idx = 0
-		}
-		if idx >= len(levels) {
-			idx = len(levels) - 1
-		}
-		b.WriteByte(levels[idx])
-	}
-	return b.String()
+	return cliterm.RenderRateSparkline(totals, width)
 }

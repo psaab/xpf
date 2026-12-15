@@ -119,3 +119,44 @@ func TestWriteExtensiveHWDrops_19588(t *testing.T) {
 		t.Errorf("expected empty output for unsupported NIC, got %q", empty.String())
 	}
 }
+
+func TestShowTextInterfacesRatesMidWindowBurstVisible_19777(t *testing.T) {
+	for _, tc := range []struct {
+		topic string
+		n     int
+		step  int
+	}{
+		{topic: "interfaces-rates-1s", n: 600, step: 1},
+		{topic: "interfaces-rates-1m", n: 1440, step: 60},
+	} {
+		t.Run(tc.topic, func(t *testing.T) {
+			series := make([]RateSample, tc.n)
+			for i := range series {
+				series[i] = RateSample{Time: int64(1000 + i*tc.step)}
+			}
+			series[tc.n/2].RxBps = 50_000_000 // mid-window burst, latest remains idle 0 bps
+			s := NewServer("", Config{
+				RatesFn: func(window time.Duration, iface string) RatesSnapshot {
+					return RatesSnapshot{
+						Sampled:    true,
+						Window:     window.String(),
+						StepSec:    tc.step,
+						Total:      series,
+						Interfaces: map[string][]RateSample{"ge-0/0/0": series},
+					}
+				},
+			})
+			resp, err := s.ShowText(context.Background(), &pb.ShowTextRequest{Topic: tc.topic})
+			if err != nil {
+				t.Fatalf("ShowText(%s): %v", tc.topic, err)
+			}
+			wantGraph := "............#..........."
+			if !strings.Contains(resp.Output, wantGraph) {
+				t.Fatalf("remote CLI %s graph dropped mid-window burst; want %q in:\n%s", tc.topic, wantGraph, resp.Output)
+			}
+			if !strings.Contains(resp.Output, "0 bps") {
+				t.Fatalf("remote CLI %s lost exact latest 0 bps:\n%s", tc.topic, resp.Output)
+			}
+		})
+	}
+}
