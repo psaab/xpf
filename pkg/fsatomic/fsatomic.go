@@ -401,8 +401,8 @@ func recordPendingMkdirSync(dirs []string) uint64 {
 	for i, d := range dirs {
 		keys[i] = canonicalizeDirPath(d)
 	}
-	seq := pendingMkdirSyncSeq.Add(1)
 	pendingMkdirSyncMu.Lock()
+	seq := pendingMkdirSyncSeq.Add(1)
 	for _, k := range keys {
 		if pendingMkdirSync[k] < seq {
 			pendingMkdirSync[k] = seq
@@ -544,7 +544,7 @@ func syncMkdirChain(dirs []string) error {
 	for i, t := range ordered {
 		syncStartSeq := pendingMkdirSyncSeq.Load()
 		if err := mkdirSyncDir(t.raw); err != nil {
-			if os.IsNotExist(err) {
+			if errors.Is(err, os.ErrNotExist) {
 				clearPendingMkdirSyncIfOlder(t.key, syncStartSeq)
 			} else {
 				rem := make([]string, len(ordered)-i)
@@ -596,9 +596,12 @@ func MkdirAllDurable(dir string, perm os.FileMode) error {
 		}
 		p = parent
 	}
-	var preSeq uint64
+	var (
+		preDebt []string
+		preSeq  uint64
+	)
 	if len(created) > 0 {
-		preDebt := make([]string, 0, len(created)+1)
+		preDebt = make([]string, 0, len(created)+1)
 		preDebt = append(preDebt, created...)
 		preDebt = append(preDebt, p)
 		preSeq = recordPendingMkdirSync(preDebt)
@@ -617,6 +620,10 @@ func MkdirAllDurable(dir string, perm os.FileMode) error {
 		}
 		return syncMkdirChain(pending)
 	}
+	// Re-bump debt sequence AFTER mkdirAll completes so any concurrent SyncDir
+	// that started between pre-recording and mkdirAll completion has
+	// syncStartSeq < postMkdirSeq and cannot prematurely clear the debt (#19944).
+	recordPendingMkdirSync(preDebt)
 	// Each new level's entry lives in its parent: fsync the new levels
 	// deepest-first plus the pre-existing ancestor p and any still-pending
 	// ancestors from an earlier failed attempt (#19944).
@@ -683,9 +690,12 @@ func MkdirAllDurableFrom(durableAncestor, dir string, perm os.FileMode) error {
 		}
 		preParent = next
 	}
-	var preSeq uint64
+	var (
+		preDebt []string
+		preSeq  uint64
+	)
 	if len(created) > 0 {
-		preDebt := make([]string, 0, len(created)+1)
+		preDebt = make([]string, 0, len(created)+1)
 		preDebt = append(preDebt, created...)
 		preDebt = append(preDebt, preParent)
 		preSeq = recordPendingMkdirSync(preDebt)
@@ -694,6 +704,11 @@ func MkdirAllDurableFrom(durableAncestor, dir string, perm os.FileMode) error {
 	if err := mkdirAll(resolvedDir, perm); err != nil {
 		reconcileFailedMkdirPending(created, preParent, preSeq)
 		return err
+	}
+	if len(preDebt) > 0 {
+		// Re-bump debt sequence AFTER mkdirAll completes so a concurrent
+		// SyncDir started before mkdirAll finished cannot clear this debt (#19944).
+		recordPendingMkdirSync(preDebt)
 	}
 
 	var chain []string

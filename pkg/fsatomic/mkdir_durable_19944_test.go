@@ -524,3 +524,92 @@ func TestMkdirAllDurableFrom_FailureInjectionAndRetry_19944(t *testing.T) {
 		t.Fatalf("attempt 2 synced = %v, want ancestor %s", synced, wantRoot)
 	}
 }
+
+// TestSyncMkdirChain_WrappedENOENTEvictsDebt_19944 verifies that syncMkdirChain
+// unwraps SyncDir's wrapped ENOENT ("open dir ...: %w") via errors.Is and
+// evicts the deleted path from pendingMkdirSync.
+func TestSyncMkdirChain_WrappedENOENTEvictsDebt_19944(t *testing.T) {
+	resetSeams(t)
+	missing := filepath.Join(t.TempDir(), "vanished")
+	recordPendingMkdirSync([]string{missing})
+	if !hasPendingMkdirSync.Load() {
+		t.Fatal("expected pending sync debt before eviction")
+	}
+
+	err := syncMkdirChain([]string{missing})
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("syncMkdirChain(missing) error = %v, want wrapped os.ErrNotExist", err)
+	}
+	if hasPendingMkdirSync.Load() {
+		t.Fatal("wrapped ENOENT from SyncDir failed to evict deleted path from pendingMkdirSync")
+	}
+}
+
+// TestMkdirAllDurable_SyncStartedDuringMkdirAllDoesNotClearPostMkdirDebt_19944
+// pins the post-mkdir sequence re-bump: a concurrent SyncDir that starts AFTER
+// pre-mkdir debt recording but BEFORE mkdirAll creates the child directory must
+// not clear the post-mkdir debt when it finishes after mkdirAll completes.
+func TestMkdirAllDurable_SyncStartedDuringMkdirAllDoesNotClearPostMkdirDebt_19944(t *testing.T) {
+	resetSeams(t)
+	root := t.TempDir()
+	child := filepath.Join(root, "child")
+	wantRoot := canonicalizeDirPath(root)
+
+	syncEntered := make(chan struct{})
+	releaseSync := make(chan struct{})
+	syncErrCh := make(chan error, 1)
+
+	origSyncFile := syncFile
+	firstRootSync := true
+	rootSyncs := 0
+	syncFile = func(f *os.File) error {
+		if canonicalizeDirPath(f.Name()) == wantRoot && firstRootSync {
+			firstRootSync = false
+			close(syncEntered)
+			<-releaseSync
+		}
+		if canonicalizeDirPath(f.Name()) == wantRoot {
+			rootSyncs++
+		}
+		return origSyncFile(f)
+	}
+
+	mkdirAll = func(path string, perm os.FileMode) error {
+		// Start concurrent SyncDir(root) AFTER pre-mkdir debt was recorded,
+		// BEFORE os.MkdirAll actually creates child!
+		go func() {
+			syncErrCh <- SyncDir(root)
+		}()
+		<-syncEntered
+		return os.MkdirAll(path, perm)
+	}
+
+	injected := errors.New("post-mkdir root sync EIO")
+	mkdirSyncDir = func(dir string) error {
+		if canonicalizeDirPath(dir) == wantRoot {
+			return injected
+		}
+		return SyncDir(dir)
+	}
+	if err := MkdirAllDurable(child, 0o700); !errors.Is(err, injected) {
+		t.Fatalf("MkdirAllDurable error = %v, want %v", err, injected)
+	}
+
+	// Now release the concurrent SyncDir that started before mkdirAll finished.
+	close(releaseSync)
+	if err := <-syncErrCh; err != nil {
+		t.Fatalf("concurrent SyncDir(root) error = %v", err)
+	}
+
+	// Retry MUST still sync root because post-mkdir re-bump advanced the seq
+	// past the concurrent SyncDir's syncStartSeq.
+	mkdirAll = os.MkdirAll
+	mkdirSyncDir = SyncDir
+	before := rootSyncs
+	if err := MkdirAllDurable(child, 0o700); err != nil {
+		t.Fatalf("retry MkdirAllDurable(child) error = %v", err)
+	}
+	if rootSyncs <= before {
+		t.Fatalf("SyncDir started during mkdirAll cleared post-mkdir debt (before=%d after=%d)", before, rootSyncs)
+	}
+}
