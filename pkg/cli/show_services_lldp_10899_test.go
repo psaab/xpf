@@ -28,7 +28,9 @@ func TestShowLLDPNeighborsQuotesAndBoundsPeerFields10899(t *testing.T) {
 			LastSeen:   seen,
 		},
 	}
-	c := &CLI{lldpNeighborsFn: func() []*lldp.Neighbor { return neighbors }}
+	c := &CLI{lldpNeighborsFn: func() lldp.NeighborSnapshot {
+		return lldp.NeighborSnapshot{Running: true, Neighbors: neighbors}
+	}}
 	var showErr error
 	out := captureStdout(t, func() { showErr = c.showLLDPNeighbors() })
 	if showErr != nil {

@@ -71,8 +71,8 @@ func TestMaxTTLFloodRecoversOnNextNeighbor_10898(t *testing.T) {
 		t.Fatalf("post-flood admission changed bounded table size: got %d, want %d", len(neighbors), maxNeighborsPerInterface)
 	}
 	m.mu.RLock()
-	_, oldestStillPresent := m.neighbors[keys[0]]
-	storedLegit := m.neighbors[legitKey]
+	_, oldestStillPresent := m.neighbors["eth0"][keys[0]]
+	storedLegit := m.neighbors["eth0"][legitKey]
 	m.mu.RUnlock()
 	if oldestStillPresent {
 		t.Fatal("post-flood admission did not evict the least-recently-seen spoofed peer")

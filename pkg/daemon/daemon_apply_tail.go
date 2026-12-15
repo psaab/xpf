@@ -985,7 +985,9 @@ func (d *Daemon) reconcileLLDP(cfg *config.Config) {
 	d.lldpApplied = want
 	d.lldpUnresolved = unresolved
 	if lldp.ExpandsAllInterfaces(want) {
-		d.lldpManagedNames = lldp.ManagedInterfaceNames()
+		// #19957: record the exact expansion inventory captured inside Apply
+		// instead of resampling host interfaces after Apply returns.
+		d.lldpManagedNames = d.lldpMgr.WildcardInventory()
 	} else {
 		d.lldpManagedNames = nil
 	}
@@ -1023,22 +1025,23 @@ func (d *Daemon) lldpRecoveryDue() bool {
 			return true
 		}
 	}
-	// #14617: under `interface all`, a NIC that appears after a converged
-	// apply is not in lldpUnresolved (it was never configured by name),
-	// so compare the live inventory with the inventory the last apply
-	// expanded over. Only growth/replacement triggers a rebuild; an
-	// explicit (non-all) config never reaches this branch.
+	// #14617/#19957: under `interface all`, a NIC that appears after a
+	// converged apply is not in lldpUnresolved (it was never configured by
+	// name), so compare the live inventory (with the same disabled exclusions)
+	// against the exact inventory the last apply expanded over. An
+	// inconclusive enumeration error does not churn a healthy generation.
 	if lldp.ExpandsAllInterfaces(d.lldpApplied) {
-		cur := lldp.ManagedInterfaceNames()
-		if !slices.Equal(cur, d.lldpManagedNames) {
-			// A mere disappearance does not need a rebuild either, but
-			// Apply is idempotent and inventory change is rare; treating
-			// any change as due keeps a replaced NIC covered. Guard
-			// against churn when both are empty.
+		if cur, ok := lldp.ManagedInterfaceNamesForConfig(d.lldpApplied); ok && !slices.Equal(cur, d.lldpManagedNames) {
 			if len(cur) > 0 || len(d.lldpManagedNames) > 0 {
 				return true
 			}
 		}
+	}
+	// #19958: active LLDP sockets bind to the numeric ifindex resolved when
+	// the generation started. Reconcile if a same-name interface was replaced
+	// with a confirmed different ifindex in named or wildcard mode.
+	if d.lldpMgr != nil && d.lldpMgr.HasReplacedSessionInterface() {
+		return true
 	}
 	return false
 }

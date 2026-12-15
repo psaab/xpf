@@ -106,7 +106,7 @@ type CLI struct {
 	// daemon, or no feed manager) means no overlay — exactly the pre-#3105
 	// behavior (feed-backed names resolve to static content only).
 	feedOverlayFn      func() map[string][]string
-	lldpNeighborsFn    func() []*lldp.Neighbor
+	lldpNeighborsFn    func() lldp.NeighborSnapshot
 	ddnsStatsFn        func() *dhcpserver.DDNSStats
 	ddnsOwnedRecordsFn func() []dhcpserver.DDNSOwnedRecordView
 	pcpStatsFn         func() *pcp.Stats
@@ -493,8 +493,8 @@ func (c *CLI) matchLive(cfg *config.Config) policymatch.Live {
 	return live
 }
 
-// SetLLDPNeighborsFn sets a callback for retrieving live LLDP neighbor data.
-func (c *CLI) SetLLDPNeighborsFn(fn func() []*lldp.Neighbor) {
+// SetLLDPNeighborsFn sets a callback for retrieving live LLDP neighbor snapshots.
+func (c *CLI) SetLLDPNeighborsFn(fn func() lldp.NeighborSnapshot) {
 	c.lldpNeighborsFn = fn
 }
 

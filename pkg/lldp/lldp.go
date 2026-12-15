@@ -319,8 +319,12 @@ type Manager struct {
 	// non-reentrant lock.
 	lifecycleMu sync.Mutex
 
-	mu        sync.RWMutex
-	neighbors map[neighborKey]*Neighbor
+	mu sync.RWMutex
+	// neighbors is partitioned by receiving interface name so admitting a new
+	// neighbor on one interface never scans unrelated interfaces under the
+	// writer lock (#19961). Each inner map is bounded to
+	// maxNeighborsPerInterface entries and keyed by the full raw MSAP key.
+	neighbors map[string]map[neighborKey]*Neighbor
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
 	// sessions are the per-interface RX/TX sockets for the current Apply
@@ -328,6 +332,11 @@ type Manager struct {
 	// RX goroutine parked in ppoll, joins the goroutines, and only then
 	// closes the sockets (#16669). Guarded by mu.
 	sessions []*ifSession
+	// wildcardInventory records the exact sorted non-loopback host-interface
+	// inventory (with per-interface disable exclusions applied) that the last
+	// Apply expanded over when `interface all` was enabled (#19957). Guarded
+	// by mu and cleared by stopLocked.
+	wildcardInventory []string
 
 	// applyCount counts Apply() calls. It exists so the daemon's day-2 reconcile
 	// diff-guard (#2372) can be regression-tested — an unrelated commit must not
@@ -356,10 +365,14 @@ type Manager struct {
 // (signal → wait → close), so no recv can ever be in flight on a
 // closed or reused fd.
 type ifSession struct {
-	iface     *net.Interface
-	rx        *linuxsock.PpollRecv // RX AF_PACKET bound to ifindex, ETH_P_LLDP
-	txFD      int                  // AF_PACKET for periodic Sendto, opened once and reused
-	closeOnce sync.Once
+	iface        *net.Interface
+	kernelName   string               // resolved kernel ifname used for interfaceByNameFn (#19958)
+	boundIfIndex int                  // numeric ifindex bound at session creation (#19958)
+	rx           *linuxsock.PpollRecv // RX AF_PACKET bound to ifindex, ETH_P_LLDP
+	txFD         int                  // AF_PACKET for periodic Sendto, opened once and reused (<0 for fd-less stub)
+	closeOnce    sync.Once
+	stopCh       chan struct{} // optional wake channel for fd-less test stubs
+	stopOnce     sync.Once
 
 	// recvFn, when non-nil, replaces the real ppoll/Recvfrom-based recv. It is
 	// the test seam for exercising rxLoop's transient-error handling (EINTR /
@@ -441,7 +454,13 @@ func newIfSession(iface *net.Interface) (*ifSession, error) {
 		return nil, fmt.Errorf("lldp: tx socket: %w", err)
 	}
 
-	return &ifSession{iface: iface, rx: rx, txFD: txFD}, nil
+	return &ifSession{
+		iface:        iface,
+		kernelName:   iface.Name,
+		boundIfIndex: iface.Index,
+		rx:           rx,
+		txFD:         txFD,
+	}, nil
 }
 
 // errRecvStopped is returned by recv when signalStop has fired. rxLoop maps
@@ -481,6 +500,9 @@ func (s *ifSession) recv(buf []byte) (int, int, error) {
 // send transmits an LLDP frame to the multicast destination on the bound
 // interface over the reused TX socket.
 func (s *ifSession) send(frame []byte) error {
+	if s.txFD < 0 {
+		return nil
+	}
 	addr := &unix.SockaddrLinklayer{
 		Protocol: htons(etherTypeLLDP),
 		Ifindex:  s.iface.Index,
@@ -492,9 +514,12 @@ func (s *ifSession) send(frame []byte) error {
 
 // signalStop wakes a recv parked in ppoll on the wake eventfd. It is
 // idempotent: Stop signals once, then joins rxLoop, then closes.
-// Sessions built by tests with only a recvFn stub (rx == nil) skip the
-// write; production sessions always carry a real PpollRecv.
+// Sessions built by tests with only a recvFn stub (rx == nil) wake via stopCh
+// when provided; production sessions always carry a real PpollRecv.
 func (s *ifSession) signalStop() {
+	if s.stopCh != nil {
+		s.stopOnce.Do(func() { close(s.stopCh) })
+	}
 	if s.rx == nil {
 		return
 	}
@@ -520,7 +545,7 @@ func (s *ifSession) close() {
 			if s.txFD != rxFD {
 				unix.Close(s.txFD)
 			}
-		} else if s.txFD != 0 {
+		} else if s.txFD > 0 {
 			unix.Close(s.txFD)
 		}
 	})
@@ -529,7 +554,7 @@ func (s *ifSession) close() {
 // New creates a new LLDP manager.
 func New() *Manager {
 	return &Manager{
-		neighbors:        make(map[neighborKey]*Neighbor),
+		neighbors:        make(map[string]map[neighborKey]*Neighbor),
 		capEvictLastWarn: make(map[string]time.Time),
 	}
 }
@@ -587,10 +612,19 @@ func (m *Manager) Apply(ctx context.Context, cfg *LLDPConfig) (unresolved []stri
 	// name, never resolved, and LLDP ran nowhere with only a Warn.
 	// #15776: collapse duplicates (disable wins) before expansion so
 	// one interface never gets duplicate sessions.
-	effective, allUnresolved := expandAllInterfaces(dedupInterfaces15776(cfg.Interfaces))
+	effective, wildcardNames, allUnresolved := expandAllInterfaces(dedupInterfaces15776(cfg.Interfaces))
 	if allUnresolved {
 		unresolved = append(unresolved, "all")
 	}
+	// #19957: record the exact expansion inventory captured during this Apply
+	// generation so callers never resample host interfaces post-Apply.
+	m.mu.Lock()
+	if len(wildcardNames) > 0 {
+		m.wildcardInventory = append([]string(nil), wildcardNames...)
+	} else {
+		m.wildcardInventory = nil
+	}
+	m.mu.Unlock()
 
 	// #14618: resolve the ONE system chassis ID for this generation
 	// before spawning any TX goroutine. Two passes over the effective
@@ -600,8 +634,9 @@ func (m *Manager) Apply(ctx context.Context, cfg *LLDPConfig) (unresolved []stri
 	// resolved interfaces — deterministic and stable for a fixed
 	// interface set, regardless of config order.
 	type resolvedIface struct {
-		cfg   LLDPInterface
-		iface *net.Interface
+		cfg        LLDPInterface
+		kernelName string
+		iface      *net.Interface
 	}
 	var resolved []resolvedIface
 	var resolvedIfaces []*net.Interface
@@ -628,7 +663,7 @@ func (m *Manager) Apply(ctx context.Context, cfg *LLDPConfig) (unresolved []stri
 			unresolved = append(unresolved, lldpIf.Name)
 			continue
 		}
-		resolved = append(resolved, resolvedIface{cfg: lldpIf, iface: iface})
+		resolved = append(resolved, resolvedIface{cfg: lldpIf, kernelName: kernelName, iface: iface})
 		resolvedIfaces = append(resolvedIfaces, iface)
 	}
 	chassisMAC := resolveChassisMAC(cfg.ChassisMAC, resolvedIfaces)
@@ -644,6 +679,10 @@ func (m *Manager) Apply(ctx context.Context, cfg *LLDPConfig) (unresolved []stri
 			slog.Warn("LLDP: socket setup failed, skipping interface",
 				"interface", lldpIf.Name, "err", err)
 			continue
+		}
+		sess.kernelName = r.kernelName
+		if sess.boundIfIndex == 0 {
+			sess.boundIfIndex = iface.Index
 		}
 		m.mu.Lock()
 		m.sessions = append(m.sessions, sess)
@@ -687,7 +726,7 @@ func (m *Manager) Apply(ctx context.Context, cfg *LLDPConfig) (unresolved []stri
 // enumeration fails, allUnresolved is true so the caller reports "all"
 // as #6794 retry debt; a late-appearing interface then triggers
 // recovery through InterfaceResolvable.
-func expandAllInterfaces(ifaces []LLDPInterface) (effective []LLDPInterface, allUnresolved bool) {
+func expandAllInterfaces(ifaces []LLDPInterface) (effective []LLDPInterface, wildcardNames []string, allUnresolved bool) {
 	hasAll := false
 	for _, ifc := range ifaces {
 		if IsAllInterface(ifc.Name) && !ifc.Disable {
@@ -696,7 +735,7 @@ func expandAllInterfaces(ifaces []LLDPInterface) (effective []LLDPInterface, all
 		}
 	}
 	if !hasAll {
-		return ifaces, false
+		return ifaces, nil, false
 	}
 	disabled := make(map[string]bool)
 	enabled := make(map[string]bool)
@@ -720,23 +759,16 @@ func expandAllInterfaces(ifaces []LLDPInterface) (effective []LLDPInterface, all
 				out = append(out, ifc)
 			}
 		}
-		return out, true
+		return out, nil, true
 	}
-	seen := make(map[string]bool)
+	wildcardNames = filterWildcardHostNames(hostIfs, disabled)
 	var extra []string
-	for _, hi := range hostIfs {
-		name := hi.Name
-		if name == "" || name == "lo" || hi.Flags&net.FlagLoopback != 0 {
+	for _, name := range wildcardNames {
+		if enabled[config.LinuxIfName(name)] {
 			continue
 		}
-		k := config.LinuxIfName(name)
-		if disabled[k] || enabled[k] || seen[k] {
-			continue
-		}
-		seen[k] = true
 		extra = append(extra, name)
 	}
-	sort.Strings(extra)
 	out := make([]LLDPInterface, 0, len(ifaces)+len(extra))
 	for _, ifc := range ifaces {
 		if !IsAllInterface(ifc.Name) {
@@ -746,7 +778,124 @@ func expandAllInterfaces(ifaces []LLDPInterface) (effective []LLDPInterface, all
 	for _, name := range extra {
 		out = append(out, LLDPInterface{Name: name})
 	}
-	return out, false
+	return out, wildcardNames, false
+}
+
+func filterWildcardHostNames(hostIfs []net.Interface, disabled map[string]bool) []string {
+	seen := make(map[string]bool)
+	var names []string
+	for _, hi := range hostIfs {
+		name := hi.Name
+		if name == "" || name == "lo" || hi.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		k := config.LinuxIfName(name)
+		if disabled[k] || seen[k] {
+			continue
+		}
+		seen[k] = true
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func disabledIfNames(ifaces []LLDPInterface) map[string]bool {
+	deduped := dedupInterfaces15776(ifaces)
+	disabled := make(map[string]bool)
+	for _, ifc := range deduped {
+		if IsAllInterface(ifc.Name) {
+			continue
+		}
+		if ifc.Disable {
+			disabled[config.LinuxIfName(ifc.Name)] = true
+		}
+	}
+	return disabled
+}
+
+// ManagedInterfaceNamesForConfig returns sorted non-loopback kernel names
+// eligible for `interface all` under cfg (applying the same per-interface
+// disable exclusions as Apply). ok is false if host enumeration fails so
+// callers do not churn on an inconclusive enumeration (#19957).
+func ManagedInterfaceNamesForConfig(cfg *LLDPConfig) ([]string, bool) {
+	hostIfs, err := interfacesFn()
+	if err != nil {
+		return nil, false
+	}
+	var disabled map[string]bool
+	if cfg != nil {
+		disabled = disabledIfNames(cfg.Interfaces)
+	}
+	return filterWildcardHostNames(hostIfs, disabled), true
+}
+
+// WildcardInventory returns a copy of the exact sorted host-interface
+// inventory that the last Apply expanded over when `interface all` was
+// enabled (with per-interface disable exclusions applied). Returns nil when
+// stopped or when `all` was not enabled (#19957).
+func (m *Manager) WildcardInventory() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if len(m.wildcardInventory) == 0 {
+		return nil
+	}
+	return append([]string(nil), m.wildcardInventory...)
+}
+
+// SessionBinding records one active session's resolved kernel interface name
+// and bound numeric ifindex (#19958).
+type SessionBinding struct {
+	KernelName string
+	IfIndex    int
+}
+
+// SessionBindings returns a snapshot of active sessions' kernel names and
+// bound numeric ifindices (#19958).
+func (m *Manager) SessionBindings() []SessionBinding {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if len(m.sessions) == 0 {
+		return nil
+	}
+	out := make([]SessionBinding, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		if s == nil {
+			continue
+		}
+		name := s.kernelName
+		idx := s.boundIfIndex
+		if s.iface != nil {
+			if name == "" {
+				name = s.iface.Name
+			}
+			if idx == 0 {
+				idx = s.iface.Index
+			}
+		}
+		out = append(out, SessionBinding{KernelName: name, IfIndex: idx})
+	}
+	return out
+}
+
+// HasReplacedSessionInterface reports whether any active LLDP session's kernel
+// interface name now resolves to a confirmed different positive kernel ifindex
+// than the one its sockets are bound to (#19958). A transient lookup error or
+// non-positive index is treated as inconclusive and does not trigger a rebuild.
+func (m *Manager) HasReplacedSessionInterface() bool {
+	for _, b := range m.SessionBindings() {
+		if b.KernelName == "" || b.IfIndex <= 0 {
+			continue
+		}
+		cur, err := interfaceByNameFn(b.KernelName)
+		if err != nil || cur == nil || cur.Index <= 0 {
+			continue
+		}
+		if cur.Index != b.IfIndex {
+			return true
+		}
+	}
+	return false
 }
 
 // ExpandsAllInterfaces reports whether the enabled set contains the
@@ -837,6 +986,7 @@ func (m *Manager) stopLocked() {
 	m.mu.Lock()
 	sessions := m.sessions
 	m.sessions = nil
+	m.wildcardInventory = nil
 	m.mu.Unlock()
 
 	if m.cancel != nil {
@@ -859,7 +1009,7 @@ func (m *Manager) stopLocked() {
 	}
 
 	m.mu.Lock()
-	m.neighbors = make(map[neighborKey]*Neighbor)
+	m.neighbors = make(map[string]map[neighborKey]*Neighbor)
 	m.capEvictLastWarn = make(map[string]time.Time)
 	m.mu.Unlock()
 }
@@ -891,17 +1041,35 @@ func (m *Manager) ApplyCount() uint64 {
 func (m *Manager) Neighbors() []*Neighbor {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	return m.neighborsSnapshotLocked()
+}
 
-	keys := make([]neighborKey, 0, len(m.neighbors))
-	for k := range m.neighbors {
-		keys = append(keys, k)
+// neighborsSnapshotLocked returns a deterministic sorted copy of all neighbors.
+// Caller must hold m.mu (read or write).
+func (m *Manager) neighborsSnapshotLocked() []*Neighbor {
+	total := 0
+	for _, bucket := range m.neighbors {
+		total += len(bucket)
+	}
+	if total == 0 {
+		return nil
+	}
+	type entry struct {
+		key neighborKey
+		n   *Neighbor
+	}
+	entries := make([]entry, 0, total)
+	for _, bucket := range m.neighbors {
+		for k, n := range bucket {
+			entries = append(entries, entry{key: k, n: n})
+		}
 	}
 	// Deterministic order, field by field over the full MSAP key (interface,
 	// chassis subtype+raw bytes, port subtype+raw bytes). Sorting the fields
 	// directly keeps that without reintroducing a separator, and ordering by
 	// the raw identity keeps display-equal neighbours in a stable order.
-	sort.Slice(keys, func(i, j int) bool {
-		a, b := keys[i], keys[j]
+	sort.Slice(entries, func(i, j int) bool {
+		a, b := entries[i].key, entries[j].key
 		if a.Iface != b.Iface {
 			return a.Iface < b.Iface
 		}
@@ -917,10 +1085,9 @@ func (m *Manager) Neighbors() []*Neighbor {
 		return a.PortID < b.PortID
 	})
 
-	out := make([]*Neighbor, 0, len(keys))
-	for _, k := range keys {
-		n := m.neighbors[k]
-		cp := *n
+	out := make([]*Neighbor, 0, len(entries))
+	for _, e := range entries {
+		cp := *e.n
 		out = append(out, &cp)
 	}
 	return out
@@ -1116,35 +1283,54 @@ const capEvictWarnInterval = 60 * time.Second
 func (m *Manager) learnNeighbor(key neighborKey, n *Neighbor) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.learnNeighborLocked(key, n, nil)
+}
 
-	if _, exists := m.neighbors[key]; exists {
-		// Refresh of a known neighbor: update in place. Does not grow the map.
-		m.neighbors[key] = n
+// learnNeighborLocked installs or refreshes a neighbor in its per-interface
+// bucket (#19961). When examined != nil it records how many existing bucket
+// entries were scanned during eviction selection (0 for refreshes and non-full
+// admissions, at most maxNeighborsPerInterface when evicting). Caller must
+// hold m.mu.Lock().
+func (m *Manager) learnNeighborLocked(key neighborKey, n *Neighbor, examined *int) bool {
+	iface := key.Iface
+	if iface == "" {
+		iface = n.Interface
+	}
+	bucket := m.neighbors[iface]
+	if bucket == nil {
+		bucket = make(map[neighborKey]*Neighbor)
+		m.neighbors[iface] = bucket
+		bucket[key] = n
+		return true
+	}
+	if _, exists := bucket[key]; exists {
+		// Refresh of a known neighbor: update in place. Does not grow the bucket.
+		bucket[key] = n
 		return true
 	}
 
-	// Find the least-recently-seen neighbor on this interface while counting
-	// its bounded table. LastSeen is assigned by rxLoop on every advertisement.
-	count := 0
-	var oldestKey neighborKey
-	var oldest *Neighbor
-	for existingKey, existing := range m.neighbors {
-		if existing.Interface != n.Interface {
-			continue
+	if len(bucket) >= maxNeighborsPerInterface {
+		// Find the least-recently-seen neighbor strictly within this
+		// interface's bounded bucket (<= maxNeighborsPerInterface entries).
+		var oldestKey neighborKey
+		var oldest *Neighbor
+		for existingKey, existing := range bucket {
+			if examined != nil {
+				*examined++
+			}
+			if oldest == nil || existing.LastSeen.Before(oldest.LastSeen) {
+				oldestKey = existingKey
+				oldest = existing
+			}
 		}
-		count++
-		if oldest == nil || existing.LastSeen.Before(oldest.LastSeen) {
-			oldestKey = existingKey
-			oldest = existing
+		if oldest != nil {
+			// Replace atomically under m.mu so another receiver cannot consume
+			// the freed slot first.
+			delete(bucket, oldestKey)
+			m.warnNeighborCapEvictedLocked(iface)
 		}
 	}
-	if count >= maxNeighborsPerInterface {
-		// A full table necessarily has an oldest entry. Replace it atomically
-		// under m.mu so another receiver cannot consume the freed slot first.
-		delete(m.neighbors, oldestKey)
-		m.warnNeighborCapEvictedLocked(n.Interface)
-	}
-	m.neighbors[key] = n
+	bucket[key] = n
 	return true
 }
 
@@ -1160,7 +1346,11 @@ func (m *Manager) learnNeighbor(key neighborKey, n *Neighbor) bool {
 func (m *Manager) withdrawNeighbor(key neighborKey) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	n, ok := m.neighbors[key]
+	bucket := m.neighbors[key.Iface]
+	if bucket == nil {
+		return
+	}
+	n, ok := bucket[key]
 	if !ok {
 		return
 	}
@@ -1168,7 +1358,10 @@ func (m *Manager) withdrawNeighbor(key neighborKey) {
 		"interface", n.Interface,
 		"chassis", n.ChassisID,
 		"port", n.PortID)
-	delete(m.neighbors, key)
+	delete(bucket, key)
+	if len(bucket) == 0 {
+		delete(m.neighbors, key.Iface)
+	}
 }
 
 // warnNeighborCapEvictedLocked logs (at most once per capEvictWarnInterval per
@@ -1194,18 +1387,26 @@ func (m *Manager) expiryLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			now := time.Now()
-			m.mu.Lock()
-			for key, n := range m.neighbors {
-				if now.After(n.ExpiresAt) {
-					slog.Info("LLDP neighbor expired",
-						"interface", n.Interface,
-						"chassis", n.ChassisID,
-						"port", n.PortID)
-					delete(m.neighbors, key)
-				}
+			m.expireNeighbors(time.Now())
+		}
+	}
+}
+
+func (m *Manager) expireNeighbors(now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for iface, bucket := range m.neighbors {
+		for key, n := range bucket {
+			if now.After(n.ExpiresAt) {
+				slog.Info("LLDP neighbor expired",
+					"interface", n.Interface,
+					"chassis", n.ChassisID,
+					"port", n.PortID)
+				delete(bucket, key)
 			}
-			m.mu.Unlock()
+		}
+		if len(bucket) == 0 {
+			delete(m.neighbors, iface)
 		}
 	}
 }

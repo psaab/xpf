@@ -1102,11 +1102,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 		shell.SetFeedOverlayFn(func() map[string][]string {
 			return d.feedSnapshotsForConfig(d.store.ActiveConfig())
 		})
-		shell.SetLLDPNeighborsFn(func() []*lldp.Neighbor {
+		shell.SetLLDPNeighborsFn(func() lldp.NeighborSnapshot {
 			if d.lldpMgr != nil {
-				return d.lldpMgr.Neighbors()
+				return d.lldpMgr.Snapshot()
 			}
-			return nil
+			return lldp.NeighborSnapshot{}
 		})
 		// #1387 inc-2: DHCP dynamic-DNS status hooks for the in-process CLI.
 		shell.SetDDNSStatsFn(d.DDNSStats)

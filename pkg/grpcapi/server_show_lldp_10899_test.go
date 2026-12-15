@@ -31,8 +31,10 @@ func TestShowTextLLDPNeighborsQuotesAndBoundsPeerFields10899(t *testing.T) {
 		},
 	}
 	s := NewServer("", Config{
-		Store:           newConfigStore(t, t.TempDir()+"/xpf.conf"),
-		LLDPNeighborsFn: func() []*lldp.Neighbor { return neighbors },
+		Store: newConfigStore(t, t.TempDir()+"/xpf.conf"),
+		LLDPNeighborsFn: func() lldp.NeighborSnapshot {
+			return lldp.NeighborSnapshot{Running: true, Neighbors: neighbors}
+		},
 	})
 	resp, err := s.ShowText(context.Background(), &pb.ShowTextRequest{Topic: "lldp-neighbors"})
 	if err != nil {

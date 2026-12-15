@@ -44,3 +44,44 @@ func SetInterfacesForTesting(fn func() ([]net.Interface, error)) {
 	}
 	interfacesFn = fn
 }
+
+// StubIfSessionForTesting replaces newIfSession with an fd-less in-memory
+// stub that succeeds without CAP_NET_RAW, wakes cleanly on Stop, and invokes
+// onOpen(iface) when non-nil (#19958, #19959). Pass enable=false to restore
+// the real newIfSession.
+func StubIfSessionForTesting(enable bool, onOpen func(*net.Interface)) {
+	if !enable {
+		newIfSessionFn = newIfSession
+		return
+	}
+	newIfSessionFn = func(iface *net.Interface) (*ifSession, error) {
+		if onOpen != nil {
+			onOpen(iface)
+		}
+		cp := *iface
+		stopCh := make(chan struct{})
+		return &ifSession{
+			iface:        &cp,
+			kernelName:   cp.Name,
+			boundIfIndex: cp.Index,
+			txFD:         -1,
+			stopCh:       stopCh,
+			recvFn: func([]byte) (int, int, error) {
+				<-stopCh
+				return 0, 0, errRecvStopped
+			},
+		}, nil
+	}
+}
+
+// LearnNeighborForTesting injects a parsed neighbor into m under its real MSAP
+// key so dependent-package tests (e.g. pkg/daemon) can exercise populated
+// Manager.Snapshot() wiring without opening AF_PACKET sockets (#19959).
+func (m *Manager) LearnNeighborForTesting(iface string, n *Neighbor) {
+	if n == nil {
+		return
+	}
+	cp := *n
+	cp.Interface = iface
+	m.learnNeighbor(neighborKeyFor(iface, &cp), &cp)
+}

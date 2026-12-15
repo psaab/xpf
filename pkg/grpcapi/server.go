@@ -149,7 +149,7 @@ type Config struct {
 	// feed-backed policy address token resolves to its live feed prefixes.
 	// Optional; if nil the simulator uses static address-book content only.
 	FeedOverlayFn   func() map[string][]string
-	LLDPNeighborsFn func() []*lldp.Neighbor // returns live LLDP neighbors
+	LLDPNeighborsFn func() lldp.NeighborSnapshot // returns live LLDP running state and neighbors
 	// #1387 inc-2: DHCP dynamic-DNS status sources for
 	// `show system services dhcp-server dynamic-dns [detail]`. nil when the
 	// manager is absent (NoDataplane) — the show renders "not running".
@@ -294,7 +294,7 @@ type Server struct {
 	feedsFn                     func() map[string]feeds.FeedInfo
 	feedsAckFn                  func(name string, refusalID uint64, candidateHash, baselineHash string, oldCount, newCount int, actor, reason string) error
 	feedOverlayFn               func() map[string][]string
-	lldpNeighborsFn             func() []*lldp.Neighbor
+	lldpNeighborsFn             func() lldp.NeighborSnapshot
 	ddnsStatsFn                 func() *dhcpserver.DDNSStats
 	ddnsOwnedRecordsFn          func() []dhcpserver.DDNSOwnedRecordView
 	pcpStatsFn                  func() *pcp.Stats

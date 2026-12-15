@@ -620,30 +620,17 @@ func (s *Server) showLLDP(cfg *config.Config, buf *strings.Builder) {
 	}
 	neighbors := -1
 	if s.lldpNeighborsFn != nil {
-		neighbors = len(s.lldpNeighborsFn())
+		neighbors = len(s.lldpNeighborsFn().Neighbors)
 	}
 	lldp.RenderSummary(buf, lldpCfg, neighbors)
 }
 
-// showLLDPNeighbors renders the live LLDP neighbor table.
+// showLLDPNeighbors renders the live LLDP neighbor table via the shared
+// lldp.RenderNeighbors renderer (#19959, #19960).
 func (s *Server) showLLDPNeighbors(buf *strings.Builder) {
-	if s.lldpNeighborsFn == nil {
-		buf.WriteString("LLDP not running\n")
-		return
+	var snap lldp.NeighborSnapshot
+	if s.lldpNeighborsFn != nil {
+		snap = s.lldpNeighborsFn()
 	}
-	neighbors := s.lldpNeighborsFn()
-	if len(neighbors) == 0 {
-		buf.WriteString("No LLDP neighbors discovered\n")
-		return
-	}
-	fmt.Fprintf(buf, "%-12s %-20s %-16s %-20s %-6s %s\n",
-		"Interface", "Chassis ID", "Port ID", "System Name", "TTL", "Age")
-	for _, n := range neighbors {
-		age := time.Since(n.LastSeen).Truncate(time.Second)
-		fmt.Fprintf(buf, "%-12s %-20s %-16s %-20s %-6d %s\n",
-			termsafe.QuoteFieldForDisplay(n.Interface, 12),
-			termsafe.QuoteFieldForDisplay(n.ChassisID, 20),
-			termsafe.QuoteFieldForDisplay(n.PortID, 16),
-			termsafe.QuoteFieldForDisplay(n.SystemName, 20), n.TTL, age)
-	}
+	lldp.RenderNeighbors(buf, snap, time.Now())
 }

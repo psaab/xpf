@@ -524,24 +524,22 @@ func TestNeighborTable(t *testing.T) {
 	m := New()
 
 	// Manually add neighbors and verify.
-	m.mu.Lock()
-	m.neighbors[mkNeighborKey("eth0", "aa:bb:cc:dd:ee:ff", "port1")] = &Neighbor{
+	m.learnNeighbor(mkNeighborKey("eth0", "aa:bb:cc:dd:ee:ff", "port1"), &Neighbor{
 		ChassisID: "aa:bb:cc:dd:ee:ff",
 		PortID:    "port1",
 		TTL:       120,
 		Interface: "eth0",
 		LastSeen:  time.Now(),
 		ExpiresAt: time.Now().Add(120 * time.Second),
-	}
-	m.neighbors[mkNeighborKey("eth1", "11:22:33:44:55:66", "port2")] = &Neighbor{
+	})
+	m.learnNeighbor(mkNeighborKey("eth1", "11:22:33:44:55:66", "port2"), &Neighbor{
 		ChassisID: "11:22:33:44:55:66",
 		PortID:    "port2",
 		TTL:       60,
 		Interface: "eth1",
 		LastSeen:  time.Now(),
 		ExpiresAt: time.Now().Add(60 * time.Second),
-	}
-	m.mu.Unlock()
+	})
 
 	neighbors := m.Neighbors()
 	if len(neighbors) != 2 {
@@ -560,35 +558,26 @@ func TestNeighborExpiry(t *testing.T) {
 	m := New()
 
 	// Add an already-expired neighbor.
-	m.mu.Lock()
-	m.neighbors[mkNeighborKey("eth0", "aa:bb:cc:dd:ee:ff", "port1")] = &Neighbor{
+	m.learnNeighbor(mkNeighborKey("eth0", "aa:bb:cc:dd:ee:ff", "port1"), &Neighbor{
 		ChassisID: "aa:bb:cc:dd:ee:ff",
 		PortID:    "port1",
 		TTL:       1,
 		Interface: "eth0",
 		LastSeen:  time.Now().Add(-10 * time.Second),
 		ExpiresAt: time.Now().Add(-5 * time.Second),
-	}
+	})
 	// Add a still-valid neighbor.
-	m.neighbors[mkNeighborKey("eth1", "11:22:33:44:55:66", "port2")] = &Neighbor{
+	m.learnNeighbor(mkNeighborKey("eth1", "11:22:33:44:55:66", "port2"), &Neighbor{
 		ChassisID: "11:22:33:44:55:66",
 		PortID:    "port2",
 		TTL:       300,
 		Interface: "eth1",
 		LastSeen:  time.Now(),
 		ExpiresAt: time.Now().Add(300 * time.Second),
-	}
-	m.mu.Unlock()
+	})
 
 	// Manually run expiry check.
-	now := time.Now()
-	m.mu.Lock()
-	for key, n := range m.neighbors {
-		if now.After(n.ExpiresAt) {
-			delete(m.neighbors, key)
-		}
-	}
-	m.mu.Unlock()
+	m.expireNeighbors(time.Now())
 
 	neighbors := m.Neighbors()
 	if len(neighbors) != 1 {
@@ -685,8 +674,8 @@ func TestLearnNeighborCapPerInterface(t *testing.T) {
 		t.Fatalf("table grew past the cap: got %d, want %d", got, maxNeighborsPerInterface)
 	}
 	m.mu.RLock()
-	_, oldestPresent := m.neighbors[mkNeighborKey("eth0", "02:00:00:00:00:00", "p")]
-	_, newestPresent := m.neighbors[mkNeighborKey("eth0", "02:00:00:00:00:3f", "p")]
+	_, oldestPresent := m.neighbors["eth0"][mkNeighborKey("eth0", "02:00:00:00:00:00", "p")]
+	_, newestPresent := m.neighbors["eth0"][mkNeighborKey("eth0", "02:00:00:00:00:3f", "p")]
 	m.mu.RUnlock()
 	if oldestPresent {
 		t.Fatal("new admission at the cap must evict the least-recently-seen neighbor")
@@ -708,7 +697,7 @@ func TestLearnNeighborCapPerInterface(t *testing.T) {
 		t.Fatalf("refresh must not grow the table: got %d, want %d", got, maxNeighborsPerInterface)
 	}
 	m.mu.RLock()
-	gotTTL := m.neighbors[mkNeighborKey("eth0", refreshChassis, "p")].TTL
+	gotTTL := m.neighbors["eth0"][mkNeighborKey("eth0", refreshChassis, "p")].TTL
 	m.mu.RUnlock()
 	if gotTTL != 999 {
 		t.Fatalf("refresh did not update in place: TTL got %d, want 999", gotTTL)

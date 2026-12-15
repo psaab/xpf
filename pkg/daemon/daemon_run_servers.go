@@ -261,11 +261,11 @@ func (d *Daemon) grpcServerConfig(eventBuf *logging.EventBuffer, fwdSampler *fwd
 		FeedOverlayFn: func() map[string][]string {
 			return d.feedSnapshotsForConfig(d.store.ActiveConfig())
 		},
-		LLDPNeighborsFn: func() []*lldp.Neighbor {
+		LLDPNeighborsFn: func() lldp.NeighborSnapshot {
 			if d.lldpMgr != nil {
-				return d.lldpMgr.Neighbors()
+				return d.lldpMgr.Snapshot()
 			}
-			return nil
+			return lldp.NeighborSnapshot{}
 		},
 		// #1387 inc-2: DHCP dynamic-DNS status sources for the
 		// `show ... dhcp-server dynamic-dns` ShowText topics.
