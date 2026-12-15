@@ -110,6 +110,7 @@ func (b *daemonPCPBackend) launchUnpinRetryLoopLocked(ctx context.Context) {
 
 	go func() {
 		defer close(done)
+		defer cancel()
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
