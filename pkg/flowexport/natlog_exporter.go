@@ -61,6 +61,18 @@ func NewNATAttributionExporter(hostname string, obsDomainID uint32, queueSize in
 	}
 }
 
+// SetHostname updates the RFC 5424 HOSTNAME header field used for subsequent
+// syslog attribution records without resetting IPFIX sequence state, queued
+// events, or unchanged collector sockets (#19873).
+func (e *NATAttributionExporter) SetHostname(hostname string) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.hostname = hostname
+	e.mu.Unlock()
+}
+
 // SetSyslogHook registers an optional in-process callback invoked with each
 // formatted RFC 5424 `npblock` line (used by tests and explicit diagnostics).
 func (e *NATAttributionExporter) SetSyslogHook(fn func(string)) {

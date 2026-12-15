@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/psaab/xpf/pkg/cluster"
@@ -40,20 +42,27 @@ func (d *Daemon) userspaceManagerForCGNAT() *dpuserspace.Manager {
 }
 
 func (d *Daemon) ensureNATAttributionExporter(cfg *config.Config) *flowexport.NATAttributionExporter {
+	hostname := ""
+	if cfg != nil {
+		hostname = cfg.System.HostName
+	}
 	d.cgnatMu.Lock()
-	defer d.cgnatMu.Unlock()
-	if d.natAttrExporter == nil {
-		hostname := ""
-		if cfg != nil && cfg.System.HostName != "" {
-			hostname = cfg.System.HostName
-		}
-		d.natAttrExporter = flowexport.NewNATAttributionExporter(
+	exp := d.natAttrExporter
+	if exp == nil {
+		exp = flowexport.NewNATAttributionExporter(
 			hostname,
 			flowexport.NATLogDefaultObservationDomainID,
 			4096,
 		)
+		d.natAttrExporter = exp
+		d.cgnatMu.Unlock()
+		return exp
 	}
-	return d.natAttrExporter
+	d.cgnatMu.Unlock()
+	if cfg != nil {
+		exp.SetHostname(hostname)
+	}
+	return exp
 }
 
 // pbaImportBatch carries a coalesced full-set HA PBA lease snapshot together
@@ -212,7 +221,22 @@ func (d *Daemon) reconcileCGNAT(cfg *config.Config) {
 	exp.SetCollectors(ipfixAddrs, syslogAddrs)
 }
 
+type cgnatLoopHooks struct {
+	drainTick   <-chan time.Time
+	interimTick <-chan time.Time
+	syncTick    <-chan time.Time
+	onImport    func([]dpuserspace.PBABlockSyncWire)
+	onNudge     func()
+	onDrain     func()
+	onInterim   func(context.Context)
+	onSync      func()
+}
+
 func (d *Daemon) startCGNATLoops(ctx context.Context) {
+	d.startCGNATLoopsWithHooks(ctx, nil)
+}
+
+func (d *Daemon) startCGNATLoopsWithHooks(ctx context.Context, hooks *cgnatLoopHooks) {
 	if d == nil || d.cgnatShuttingDown.Load() {
 		return
 	}
@@ -240,34 +264,112 @@ func (d *Daemon) startCGNATLoops(ctx context.Context) {
 	d.cgnatLoopDone = done
 	d.cgnatMu.Unlock()
 
+	onImport := d.applyIncomingPBABlockLeases
+	onNudge := func() { d.syncPBABlockLeasesToPeer(true) }
+	onDrain := d.drainAndExportNATLogs
+	onInterim := d.emitInterimNATLogsCtx
+	onSync := func() { d.syncPBABlockLeasesToPeer(false) }
+	if hooks != nil {
+		if hooks.onImport != nil {
+			onImport = hooks.onImport
+		}
+		if hooks.onNudge != nil {
+			onNudge = hooks.onNudge
+		}
+		if hooks.onDrain != nil {
+			onDrain = hooks.onDrain
+		}
+		if hooks.onInterim != nil {
+			onInterim = hooks.onInterim
+		}
+		if hooks.onSync != nil {
+			onSync = hooks.onSync
+		}
+	}
+
 	go exp.Run(loopCtx)
 	go func() {
 		defer close(done)
-		drainTicker := time.NewTicker(2 * time.Second)
-		interimTicker := time.NewTicker(5 * time.Minute)
-		syncTicker := time.NewTicker(10 * time.Second)
-		defer drainTicker.Stop()
-		defer interimTicker.Stop()
-		defer syncTicker.Stop()
+
+		var drainTick, interimTick, syncTick <-chan time.Time
+		if hooks == nil || hooks.drainTick == nil {
+			t := time.NewTicker(2 * time.Second)
+			defer t.Stop()
+			drainTick = t.C
+		} else {
+			drainTick = hooks.drainTick
+		}
+		if hooks == nil || hooks.interimTick == nil {
+			t := time.NewTicker(5 * time.Minute)
+			defer t.Stop()
+			interimTick = t.C
+		} else {
+			interimTick = hooks.interimTick
+		}
+		if hooks == nil || hooks.syncTick == nil {
+			t := time.NewTicker(10 * time.Second)
+			defer t.Stop()
+			syncTick = t.C
+		} else {
+			syncTick = hooks.syncTick
+		}
+
+		// #19874: decouple multi-page interim attribution export from the HA
+		// PBA replication select loop via a dedicated cancellable single-flight
+		// worker so slow interim paging/collector writes never stall inbound
+		// lease imports, outbound nudges, periodic sync, or lifecycle drains.
+		interimTriggerCh := make(chan struct{}, 1)
+		var interimRunning atomic.Bool
+		var interimWG sync.WaitGroup
+		interimWG.Add(1)
+		go func() {
+			defer interimWG.Done()
+			for {
+				select {
+				case <-loopCtx.Done():
+					return
+				case <-interimTriggerCh:
+					func() {
+						defer interimRunning.Store(false)
+						if loopCtx.Err() != nil {
+							return
+						}
+						onInterim(loopCtx)
+					}()
+				}
+			}
+		}()
+		defer interimWG.Wait()
+
+		triggerInterim := func() {
+			if !interimRunning.CompareAndSwap(false, true) {
+				return
+			}
+			select {
+			case interimTriggerCh <- struct{}{}:
+			default:
+				interimRunning.Store(false)
+			}
+		}
 
 		for {
 			select {
 			case <-loopCtx.Done():
 				return
 			case batch := <-importCh:
-				d.applyIncomingPBABlockLeases(batch)
+				onImport(batch)
 			case <-nudgeCh:
-				d.syncPBABlockLeasesToPeer(true)
-			case <-drainTicker.C:
+				onNudge()
+			case <-drainTick:
 				if d.cgnatActivePools.Load() || exp.HasCollectors() {
-					d.drainAndExportNATLogs()
+					onDrain()
 				}
-			case <-interimTicker.C:
+			case <-interimTick:
 				if d.cgnatActivePools.Load() && exp.HasCollectors() {
-					d.emitInterimNATLogs()
+					triggerInterim()
 				}
-			case <-syncTicker.C:
-				d.syncPBABlockLeasesToPeer(false)
+			case <-syncTick:
+				onSync()
 			}
 		}
 	}()
@@ -372,15 +474,29 @@ type natLogInterimPager interface {
 }
 
 func (d *Daemon) emitInterimNATLogs() {
+	d.emitInterimNATLogsCtx(context.Background())
+}
+
+func (d *Daemon) emitInterimNATLogsCtx(ctx context.Context) {
 	mgr := d.userspaceManagerForCGNAT()
 	if mgr == nil {
 		return
 	}
-	d.emitInterimNATLogsFrom(mgr)
+	d.emitInterimNATLogsFromCtx(ctx, mgr)
 }
 
 func (d *Daemon) emitInterimNATLogsFrom(pager natLogInterimPager) {
+	d.emitInterimNATLogsFromCtx(context.Background(), pager)
+}
+
+func (d *Daemon) emitInterimNATLogsFromCtx(ctx context.Context, pager natLogInterimPager) {
 	if pager == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil || d.cgnatShuttingDown.Load() {
 		return
 	}
 	d.cgnatMu.Lock()
@@ -392,7 +508,7 @@ func (d *Daemon) emitInterimNATLogsFrom(pager natLogInterimPager) {
 	const interimFlushBatchSize = 64
 	var pages, totalEvents int
 	_, _, err := pager.EmitNATLogInterimPaged(func(page []dpuserspace.NATLogEventWire) error {
-		if d.cgnatShuttingDown.Load() {
+		if ctx.Err() != nil || d.cgnatShuttingDown.Load() {
 			return context.Canceled
 		}
 		pages++
@@ -402,7 +518,7 @@ func (d *Daemon) emitInterimNATLogsFrom(pager natLogInterimPager) {
 		// 4096-slot async lifecycle queue, preventing silent drops on large
 		// interim populations while preserving real-time lifecycle headroom (#19749).
 		for start := 0; start < len(attrs); start += interimFlushBatchSize {
-			if d.cgnatShuttingDown.Load() {
+			if ctx.Err() != nil || d.cgnatShuttingDown.Load() {
 				return context.Canceled
 			}
 			end := start + interimFlushBatchSize
