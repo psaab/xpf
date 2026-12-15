@@ -401,6 +401,18 @@ func (s *Server) getSessionsCursor(ctx context.Context, req *pb.GetSessionsReque
 	return resp, nil
 }
 
+// populateSessionsTotal records the exact filtered total on resp unless the
+// caller opted out with skip_total (#19949), in which case Total is left 0 and
+// TotalOmitted is marked true.
+func (s *Server) populateSessionsTotal(ctx context.Context, req *pb.GetSessionsRequest, resp *pb.GetSessionsResponse, f *sessionFilter) error {
+	if req.GetSkipTotal() {
+		resp.Total = 0
+		resp.TotalOmitted = true
+		return nil
+	}
+	return s.setSessionsTotal(ctx, resp, f)
+}
+
 // setSessionsTotal sets the Total field on the response to the exact count
 // of filter-matching sessions.
 //
@@ -422,15 +434,6 @@ func (s *Server) getSessionsCursor(ctx context.Context, req *pb.GetSessionsReque
 // fails the RPC rather than surfacing as a successful under-count, matching
 // the #2469 discipline for the page-iteration scans above.
 // Cancellation aborts a partial count and skips the second full-table walk.
-func (s *Server) populateSessionsTotal(ctx context.Context, req *pb.GetSessionsRequest, resp *pb.GetSessionsResponse, f *sessionFilter) error {
-	if req.GetSkipTotal() {
-		resp.Total = 0
-		resp.TotalOmitted = true
-		return nil
-	}
-	return s.setSessionsTotal(ctx, resp, f)
-}
-
 func (s *Server) setSessionsTotal(ctx context.Context, resp *pb.GetSessionsResponse, f *sessionFilter) error {
 	if err := ctx.Err(); err != nil {
 		return status.FromContextError(err).Err()
@@ -907,6 +910,23 @@ func (s *Server) fetchPeerSessions(ctx context.Context, req *pb.GetSessionsReque
 	}
 }
 
+// buildPeerSessionsRequest constructs the outbound peer GetSessionsRequest,
+// forwarding filters and pagination options (including SkipTotal) without
+// IncludePeer or node-local PageToken (#19949).
+func buildPeerSessionsRequest(req *pb.GetSessionsRequest) *pb.GetSessionsRequest {
+	// Forward all filters but NOT include_peer — prevents recursion.
+	peerReq := selectorFromSessions(req)
+	peerReq.Limit = req.Limit
+	peerReq.Offset = req.Offset
+	// Do NOT forward PageToken to peer — tokens encode local BPF map
+	// keys and are meaningless on a different node's keyspace. Peer
+	// always returns its full (first-page) result set.
+	peerReq.PageSize = req.PageSize
+	peerReq.NoEnrich = req.NoEnrich
+	peerReq.SkipTotal = req.SkipTotal
+	return peerReq
+}
+
 // attachPeerSessions sanitizes a fan-out response's policy names and attaches
 // it (#6851).
 //
@@ -927,20 +947,6 @@ func (s *Server) fetchPeerSessions(ctx context.Context, req *pb.GetSessionsReque
 // authenticated peer dial, neither of which is reachable from a unit test.
 // Replacing this call with a bare `resp.Peer = peerResp` would not be caught
 // here.
-func buildPeerSessionsRequest(req *pb.GetSessionsRequest) *pb.GetSessionsRequest {
-	// Forward all filters but NOT include_peer — prevents recursion.
-	peerReq := selectorFromSessions(req)
-	peerReq.Limit = req.Limit
-	peerReq.Offset = req.Offset
-	// Do NOT forward PageToken to peer — tokens encode local BPF map
-	// keys and are meaningless on a different node's keyspace. Peer
-	// always returns its full (first-page) result set.
-	peerReq.PageSize = req.PageSize
-	peerReq.NoEnrich = req.NoEnrich
-	peerReq.SkipTotal = req.SkipTotal
-	return peerReq
-}
-
 func attachPeerSessions(resp, peerResp *pb.GetSessionsResponse) {
 	sanitizePeerPolicyNames(peerResp)
 	resp.Peer = peerResp

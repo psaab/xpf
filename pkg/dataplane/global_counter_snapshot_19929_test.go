@@ -2,6 +2,7 @@ package dataplane
 
 import (
 	"errors"
+	"math"
 	"testing"
 )
 
@@ -87,6 +88,42 @@ func TestGlobalCounterSnapshotDerivedHelpers_19929(t *testing.T) {
 		}
 		if got := snap.FormatValue(GlobalCtrSessionsClosed); got != "0" {
 			t.Fatalf("FormatValue(closed=0) = %q, want 0", got)
+		}
+	})
+
+	t.Run("uint64 hit+miss overflow does not wrap to zero or NaN and closed>created clamps to zero", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			hits   uint64
+			misses uint64
+		}{
+			{name: "MaxUint64_plus_1", hits: math.MaxUint64, misses: 1},
+			{name: "MaxUint64_plus_2", hits: math.MaxUint64, misses: 2},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				r := &partialFailCounterReader{
+					vals: map[uint32]uint64{
+						GlobalCtrFlowCacheHit:  tc.hits,
+						GlobalCtrFlowCacheMiss: tc.misses,
+					},
+				}
+				snap := ReadGlobalCounters(r, GlobalCtrFlowCacheHit, GlobalCtrFlowCacheMiss)
+				rate, ok := snap.FlowCacheHitRate()
+				if !ok || math.IsNaN(rate) || math.IsInf(rate, 0) || rate < 99.9 || rate > 100.0 {
+					t.Fatalf("FlowCacheHitRate(%d, %d) = (%v, %v), want (~100.0, true)", tc.hits, tc.misses, rate, ok)
+				}
+			})
+		}
+
+		rUnderflow := &partialFailCounterReader{
+			vals: map[uint32]uint64{
+				GlobalCtrSessionsNew:    5,
+				GlobalCtrSessionsClosed: 12,
+			},
+		}
+		snap := ReadGlobalCounters(rUnderflow, GlobalCtrSessionsNew, GlobalCtrSessionsClosed)
+		if delta, ok := snap.LocalForwardingSessions(); !ok || delta != 0 {
+			t.Fatalf("LocalForwardingSessions(5, 12) = (%d, %v), want (0, true)", delta, ok)
 		}
 	})
 }

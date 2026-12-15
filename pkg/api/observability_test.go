@@ -24,6 +24,8 @@ type fakeObsDP struct {
 	drainSessIDs []uint64
 	drainCalls   int
 	startErr     error
+	traceErr     error
+	profileErr   error
 	traceResp    *dpuserspace.TraceControlResponse
 	profileResp  *dpuserspace.ProfileControlResponse
 }
@@ -76,6 +78,9 @@ func (f *fakeObsDP) CaptureStop(sessionID uint64) (*dpuserspace.CaptureControlRe
 func (f *fakeObsDP) TraceControl(action string, req dpuserspace.TraceControlRequest) (*dpuserspace.TraceControlResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.traceErr != nil {
+		return nil, f.traceErr
+	}
 	if f.traceResp != nil {
 		return f.traceResp, nil
 	}
@@ -101,6 +106,9 @@ func (f *fakeObsDP) TraceControl(action string, req dpuserspace.TraceControlRequ
 func (f *fakeObsDP) ProfileControl(action string, req dpuserspace.ProfileControlRequest) (*dpuserspace.ProfileControlResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.profileErr != nil {
+		return nil, f.profileErr
+	}
 	if f.profileResp != nil {
 		return f.profileResp, nil
 	}
@@ -384,5 +392,73 @@ func TestCaptureStartProtocolErrorNoFollowUp_19863(t *testing.T) {
 	}
 	if len(dp.captureStops) != 0 {
 		t.Fatalf("captureStops = %v, want empty after CaptureStart protocol error", dp.captureStops)
+	}
+}
+
+func TestObservabilityHandlersMapProtocolErrorTo502_19863(t *testing.T) {
+	traceProtoErr := &dpuserspace.ObservabilityProtocolError{
+		Verb:   "observability_trace",
+		Action: "status",
+		Reason: "helper returned OK without trace response payload",
+	}
+	profileProtoErr := &dpuserspace.ObservabilityProtocolError{
+		Verb:   "observability_profile",
+		Action: "status",
+		Reason: "helper returned OK without profile response payload",
+	}
+	dp := &fakeObsDP{
+		Manager:    dataplane.New(),
+		traceErr:   traceProtoErr,
+		profileErr: profileProtoErr,
+	}
+	s := &Server{dp: dp}
+
+	cases := []struct {
+		name    string
+		method  string
+		path    string
+		body    string
+		handler func(http.ResponseWriter, *http.Request)
+	}{
+		{
+			name:    "POST trace returns 502",
+			method:  http.MethodPost,
+			path:    "/api/v1/trace",
+			body:    `{"action":"start"}`,
+			handler: s.tracePostHandler,
+		},
+		{
+			name:    "GET trace returns 502",
+			method:  http.MethodGet,
+			path:    "/api/v1/trace",
+			handler: s.traceGetHandler,
+		},
+		{
+			name:    "POST profile returns 502",
+			method:  http.MethodPost,
+			path:    "/api/v1/dataplane/profile",
+			body:    `{"action":"start"}`,
+			handler: s.profilePostHandler,
+		},
+		{
+			name:    "GET profile returns 502",
+			method:  http.MethodGet,
+			path:    "/api/v1/dataplane/profile",
+			handler: s.profileGetHandler,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var bodyReader io.Reader
+			if tc.body != "" {
+				bodyReader = strings.NewReader(tc.body)
+			}
+			r := httptest.NewRequest(tc.method, tc.path, bodyReader)
+			w := httptest.NewRecorder()
+			tc.handler(w, r)
+			if w.Code != http.StatusBadGateway {
+				t.Fatalf("status = %d, want 502 (body=%s)", w.Code, w.Body.String())
+			}
+		})
 	}
 }

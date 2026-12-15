@@ -202,9 +202,8 @@ func (s GlobalCounterSnapshot) FlowCacheHitRate() (float64, bool) {
 	if !okHit || !okMiss {
 		return 0, false
 	}
-	total := hits + misses
-	if total == 0 {
+	if hits == 0 && misses == 0 {
 		return 0, false
 	}
-	return float64(hits) / float64(total) * 100, true
+	return float64(hits) / (float64(hits) + float64(misses)) * 100, true
 }

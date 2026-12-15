@@ -12,12 +12,20 @@ import (
 
 type walkStatsCLIDP struct {
 	dataplane.DataPlane
-	v4Entries []dataplane.SessionValue
-	v4Err     error
-	v6Entries []dataplane.SessionValueV6
-	v6Err     error
-	counters  map[uint32]uint64
-	ctrErrs   map[uint32]error
+	v4Entries  []dataplane.SessionValue
+	v4Err      error
+	v6Entries  []dataplane.SessionValueV6
+	v6Err      error
+	counters   map[uint32]uint64
+	ctrErrs    map[uint32]error
+	onMapStats func()
+}
+
+func (d *walkStatsCLIDP) GetMapStats() []dataplane.MapStats {
+	if d.onMapStats != nil {
+		d.onMapStats()
+	}
+	return nil
 }
 
 func (d *walkStatsCLIDP) IsLoaded() bool { return true }
@@ -133,6 +141,77 @@ func TestShowFlowStatisticsIncompleteWalkFailsNoCount_19928(t *testing.T) {
 			t.Fatalf("refused walk must not print Current sessions; got:\n%s", out)
 		}
 	})
+
+	t.Run("showStatistics detail fails on walk error, honors cancellation, and releases limiter before GetMapStats", func(t *testing.T) {
+		orig := cliSessionWalkLimiter
+		cliSessionWalkLimiter = diagcmd.NewLimiter(1)
+		t.Cleanup(func() { cliSessionWalkLimiter = orig })
+
+		dpErr := &walkStatsCLIDP{
+			v4Entries: []dataplane.SessionValue{{IsReverse: 0}},
+			v4Err:     errors.New("detail walk interrupted"),
+		}
+		cErr := &CLI{dp: dpErr}
+		var runErr error
+		out := captureStdout(t, func() {
+			runErr = cErr.showStatistics(true)
+		})
+		if runErr == nil || !strings.Contains(runErr.Error(), "detail walk interrupted") {
+			t.Fatalf("showStatistics(true) err = %v, want iterator error", runErr)
+		}
+		if strings.Contains(out, "Active sessions:") {
+			t.Fatalf("failed detail walk must not print Active sessions:\n%s", out)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		cCancel := &CLI{dp: &walkStatsCLIDP{v4Entries: []dataplane.SessionValue{{IsReverse: 0}}}}
+		captureStdout(t, func() {
+			runErr = cCancel.showStatisticsContext(ctx, true)
+		})
+		if !errors.Is(runErr, context.Canceled) {
+			t.Fatalf("showStatisticsContext(canceled, true) err = %v, want context.Canceled", runErr)
+		}
+
+		// Limiter slot must already be released when GetMapStats executes.
+		inFlightDuringMapStats := -1
+		dpOK := &walkStatsCLIDP{
+			v4Entries: []dataplane.SessionValue{{IsReverse: 0}},
+			onMapStats: func() {
+				inFlightDuringMapStats = cliSessionWalkLimiter.InFlight()
+			},
+		}
+		cOK := &CLI{dp: dpOK}
+		captureStdout(t, func() {
+			runErr = cOK.showStatistics(true)
+		})
+		if runErr != nil {
+			t.Fatalf("showStatistics(true) err = %v", runErr)
+		}
+		if inFlightDuringMapStats != 0 {
+			t.Fatalf("session walk limiter still held during GetMapStats (InFlight=%d, want 0)", inFlightDuringMapStats)
+		}
+	})
+
+	t.Run("cliSessionCountContext discards partial counts when SessionCountContext returns an error", func(t *testing.T) {
+		dp := &partialErrCountContextDP{}
+		v4, v6, err := cliSessionCountContext(context.Background(), dp)
+		if err == nil {
+			t.Fatal("expected error from SessionCountContext")
+		}
+		if v4 != 0 || v6 != 0 {
+			t.Fatalf("partial counts leaked on error: got (%d, %d), want (0, 0)", v4, v6)
+		}
+	})
+}
+
+type partialErrCountContextDP struct {
+	dataplane.DataPlane
+}
+
+func (d *partialErrCountContextDP) IsLoaded() bool { return true }
+func (d *partialErrCountContextDP) SessionCountContext(context.Context) (int, int, error) {
+	return 7, 3, errors.New("partial walk failed")
 }
 
 func TestShowFlowStatisticsDerivedCountersUnavailableOnError_19929(t *testing.T) {

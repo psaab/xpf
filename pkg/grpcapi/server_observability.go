@@ -2,6 +2,7 @@ package grpcapi
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -26,6 +27,13 @@ func (s *Server) userspaceObservability() (grpcObservabilityProvider, error) {
 	return p, nil
 }
 
+func observabilityStatusError(fallback codes.Code, prefix string, err error) error {
+	if errors.Is(err, dpuserspace.ErrObservabilityProtocol) {
+		return status.Errorf(codes.Internal, "%s: %v", prefix, err)
+	}
+	return status.Errorf(fallback, "%s: %v", prefix, err)
+}
+
 func (s *Server) showSecurityPacketTrace(buf *strings.Builder) error {
 	obs, err := s.userspaceObservability()
 	if err != nil {
@@ -33,7 +41,7 @@ func (s *Server) showSecurityPacketTrace(buf *strings.Builder) error {
 	}
 	resp, err := obs.TraceControl("status", dpuserspace.TraceControlRequest{})
 	if err != nil {
-		return status.Errorf(codes.FailedPrecondition, "packet-trace status: %v", err)
+		return observabilityStatusError(codes.FailedPrecondition, "packet-trace status", err)
 	}
 	dpuserspace.FormatPacketTraceOutput(buf, resp)
 	return nil
@@ -46,7 +54,7 @@ func (s *Server) showDataplaneProfile(buf *strings.Builder) error {
 	}
 	resp, err := obs.ProfileControl("status", dpuserspace.ProfileControlRequest{})
 	if err != nil {
-		return status.Errorf(codes.FailedPrecondition, "dataplane profile status: %v", err)
+		return observabilityStatusError(codes.FailedPrecondition, "dataplane profile status", err)
 	}
 	dpuserspace.FormatStageProfileOutput(buf, resp)
 	return nil
@@ -79,7 +87,7 @@ func (s *Server) handleSecurityPacketTraceAction(action, target string) (*pb.Sys
 	}
 	resp, err := obs.TraceControl(action, req)
 	if err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "packet-trace %s: %v", action, err)
+		return nil, observabilityStatusError(codes.InvalidArgument, "packet-trace "+action, err)
 	}
 	if action == "stop" {
 		return &pb.SystemActionResponse{
@@ -115,7 +123,7 @@ func (s *Server) handleDataplaneProfileAction(action, target string) (*pb.System
 	}
 	resp, err := obs.ProfileControl(action, req)
 	if err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "dataplane profile %s: %v", action, err)
+		return nil, observabilityStatusError(codes.InvalidArgument, "dataplane profile "+action, err)
 	}
 	switch action {
 	case "stop":

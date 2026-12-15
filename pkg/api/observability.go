@@ -362,11 +362,7 @@ func (s *Server) captureHandler(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, err.Error())
 			return
 		}
-		if errors.Is(err, dpuserspace.ErrObservabilityProtocol) {
-			writeError(w, http.StatusBadGateway, err.Error())
-			return
-		}
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeObservabilityError(w, http.StatusBadRequest, err)
 		return
 	}
 	sessionID := started.SessionID
@@ -439,10 +435,20 @@ func (s *Server) tracePostHandler(w http.ResponseWriter, r *http.Request) {
 		TimeoutSecs: body.TimeoutSecs,
 	})
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeObservabilityError(w, http.StatusBadRequest, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, Response{Success: true, Data: resp})
+}
+
+// writeObservabilityError maps helper observability protocol violations to
+// HTTP 502 Bad Gateway across all observability endpoints (#19863).
+func writeObservabilityError(w http.ResponseWriter, fallbackStatus int, err error) {
+	if errors.Is(err, dpuserspace.ErrObservabilityProtocol) {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeError(w, fallbackStatus, err.Error())
 }
 
 // traceGetHandler serves `GET /api/v1/trace` to fetch captured per-packet stage traces.
@@ -454,7 +460,7 @@ func (s *Server) traceGetHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := obs.TraceControl("status", dpuserspace.TraceControlRequest{})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeObservabilityError(w, http.StatusInternalServerError, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, Response{Success: true, Data: resp})
@@ -476,7 +482,7 @@ func (s *Server) profileGetHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := obs.ProfileControl("status", dpuserspace.ProfileControlRequest{})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeObservabilityError(w, http.StatusInternalServerError, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, Response{Success: true, Data: resp})
@@ -515,7 +521,7 @@ func (s *Server) profilePostHandler(w http.ResponseWriter, r *http.Request) {
 		Reset:       body.Reset,
 	})
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeObservabilityError(w, http.StatusBadRequest, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, Response{Success: true, Data: resp})

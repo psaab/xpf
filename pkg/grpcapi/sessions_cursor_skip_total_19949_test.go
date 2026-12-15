@@ -3,9 +3,12 @@ package grpcapi
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
+	"github.com/psaab/xpf/pkg/configstore"
 	"github.com/psaab/xpf/pkg/dataplane"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
 	"google.golang.org/grpc/codes"
@@ -178,6 +181,61 @@ func TestGetSessionsCursorSkipTotalOptOut_19949(t *testing.T) {
 		}
 		if out.GetPageSize() != 50 || !out.GetNoEnrich() {
 			t.Fatalf("unexpected peer pagination fields: %+v", out)
+		}
+	})
+
+	t.Run("PeerSessions forwards skip_total end-to-end to peer GetSessions", func(t *testing.T) {
+		n0, n1 := newClusterManagers19370(t, "test-fabric-psk-19949-skiptotal")
+		peerStore, err := configstore.New(filepath.Join(t.TempDir(), "peer.conf"))
+		if err != nil {
+			t.Fatalf("configstore.New peer: %v", err)
+		}
+		localStore, err := configstore.New(filepath.Join(t.TempDir(), "local.conf"))
+		if err != nil {
+			t.Fatalf("configstore.New local: %v", err)
+		}
+		peerDP := &censusCountingCursorDP19949{cursorExpiryDP19275: newCursorExpiryDP19275(3, 1)}
+		peerSrv := &Server{
+			startTime: time.Now().Add(-time.Minute),
+			cluster:   n1,
+			store:     peerStore,
+			dp:        peerDP,
+		}
+		host, _ := startRealFabricPeer19370(t, peerSrv)
+
+		localDP := &censusCountingCursorDP19949{cursorExpiryDP19275: newCursorExpiryDP19275(1, 0)}
+		localSrv := &Server{
+			startTime:        time.Now().Add(-time.Minute),
+			cluster:          n0,
+			store:            localStore,
+			dp:               localDP,
+			fabricPeerAddrFn: func() []string { return []string{host} },
+		}
+
+		resp, err := localSrv.PeerSessions(context.Background(), &pb.GetSessionsRequest{
+			PageSize:  2,
+			NoEnrich:  true,
+			SkipTotal: true,
+		})
+		if err != nil {
+			t.Fatalf("PeerSessions: %v", err)
+		}
+		if resp.GetPeerStatus() != pb.PeerFetchStatus_PEER_FETCH_STATUS_OK {
+			t.Fatalf("PeerStatus = %v (err=%q), want OK", resp.GetPeerStatus(), resp.GetPeerError())
+		}
+		peer := resp.GetPeer()
+		if peer == nil {
+			t.Fatal("expected non-nil Peer response")
+		}
+		if !peer.GetTotalOmitted() || peer.GetTotal() != 0 {
+			t.Fatalf("peer (Total=%d, TotalOmitted=%v), want (0, true)", peer.GetTotal(), peer.GetTotalOmitted())
+		}
+		if len(peer.GetSessions()) != 2 {
+			t.Fatalf("peer sessions = %d, want 2", len(peer.GetSessions()))
+		}
+		if peerDP.v4CountWalks != 0 || peerDP.v6CountWalks != 0 {
+			t.Fatalf("peer census walks = (v4=%d, v6=%d), want (0, 0) when SkipTotal=true",
+				peerDP.v4CountWalks, peerDP.v6CountWalks)
 		}
 	})
 }

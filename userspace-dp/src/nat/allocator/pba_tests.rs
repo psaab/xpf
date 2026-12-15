@@ -663,4 +663,27 @@ fn audit_consistency_excludes_address_only_flows_but_catches_missing_pat_bit_198
         NatHolder::Untracked
     ));
     assert_eq!(alloc.shared.flows.counts(), (0, 0));
+
+    // 4. Verify in-place replacement flipping address_only keeps packed counts exact.
+    let mut shard = alloc.shared.flows.get_mut_shard(&pat_flow);
+    let mut rec = super::LiveAllocation {
+        translated: pat_tuple,
+        persistent_key: None,
+        addr_index: 0,
+        deterministic: false,
+        address_only: false,
+        promotion_timeout_ns: None,
+        holders: 0,
+        shared_held: false,
+    };
+    assert!(alloc.shared.flows.try_insert_in_shard(&mut shard, pat_flow, rec, 64));
+    assert_eq!(alloc.shared.flows.counts(), (1, 1));
+    rec.address_only = true;
+    assert!(alloc.shared.flows.try_insert_in_shard(&mut shard, pat_flow, rec, 64));
+    assert_eq!(alloc.shared.flows.counts(), (1, 0));
+    rec.address_only = false;
+    assert!(alloc.shared.flows.try_insert_in_shard(&mut shard, pat_flow, rec, 64));
+    assert_eq!(alloc.shared.flows.counts(), (1, 1));
+    assert!(alloc.shared.flows.remove_in_shard(&mut shard, &pat_flow).is_some());
+    assert_eq!(alloc.shared.flows.counts(), (0, 0));
 }
