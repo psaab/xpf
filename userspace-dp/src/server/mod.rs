@@ -21,6 +21,8 @@ pub(crate) mod state;
 mod tests;
 #[cfg(test)]
 mod tests_evpn_mpls_19809_19810;
+#[cfg(test)]
+mod tests_geoip_same_plan_19849;
 
 pub(crate) use handlers::{handle_stream, SocketMode};
 #[cfg(test)]

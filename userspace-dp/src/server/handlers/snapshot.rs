@@ -583,10 +583,14 @@ pub(super) fn apply(
             {
                 snapshot.content_digest.clear();
             }
-            if let Some(table) = precompiled_geoip {
-                guard.afxdp.swap_geoip_table(table);
-            }
             guard.snapshot = Some(snapshot);
+        }
+        // #19849: commit the precompiled GeoIP table at the common post-success
+        // tail shared by BOTH same-plan arms (deferred-binding reconcile and
+        // ordinary refresh), strictly after fallible reconciliation/refresh so
+        // no refusal arm mutates the live GeoIP table or epoch.
+        if let Some(table) = precompiled_geoip {
+            guard.afxdp.swap_geoip_table(table);
         }
         project_status(guard);
         *persist_state = true;

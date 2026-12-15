@@ -43,6 +43,13 @@ func (m *Manager) cloneRetainedSnapshotLocked() (ConfigSnapshot, bool) {
 	// Preserve live dynamic AF_MPLS routes (and authoritative empty withdrawals)
 	// across all partial publishes before snapshotContentHash runs (#19810).
 	m.mergeCachedMPLSIntoSnapshotLocked(&next)
+	// Rebase live GeoIP table onto every retained partial clone before hashing
+	// or sending so a partial publish (scheduler, route overlay, link refresh,
+	// capture authority, deferred worker arm) never reinstalls a superseded
+	// GeoIP table retained in m.lastSnapshot (#19848).
+	if m.lastGeoIP != nil {
+		next.GeoIP = m.lastGeoIP
+	}
 	return next, true
 }
 
@@ -125,6 +132,7 @@ func (m *Manager) adoptPublishedSnapshotLocked(next *ConfigSnapshot, pub prehash
 	if h, ok := postPublishHash(&pub.snap, pub.hash, pub.hashOK, pub.preSendClear); ok {
 		m.lastSnapshotHash = h
 	}
+	m.noteSnapshotGeoIPAckedLocked(pub.snap.GeoIP)
 	m.resolvePartialOutcomesLocked(resampled)
 	m.armPendingHAStateReplayLocked(wasDebt || (freshHelperPublish && !m.helperHAStatePublished && len(m.haGroups) > 0))
 }
