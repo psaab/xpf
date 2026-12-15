@@ -303,14 +303,21 @@ function renderDetail() {
 
 function renderSessionsAndNAT(sess, pools, exporters) {
   if (sess) {
-    kv($('session-kv'), [
-      ['total active', count(sess.total_entries || sess.total || 0)],
+    const active = sess.forward_only !== undefined
+      ? sess.forward_only
+      : (sess.total !== undefined ? sess.total : 0);
+    const pairs = [
+      ['total active', count(active)],
       ['ipv4', count(sess.ipv4_sessions || sess.ipv4 || 0)],
       ['ipv6', count(sess.ipv6_sessions || sess.ipv6 || 0)],
       ['established', count(sess.established || 0)],
       ['snat', count(sess.snat_sessions || sess.snat || 0)],
       ['dnat', count(sess.dnat_sessions || sess.dnat || 0)],
-    ]);
+    ];
+    if (sess.total_entries !== undefined) {
+      pairs.push(['table entries', count(sess.total_entries)]);
+    }
+    kv($('session-kv'), pairs);
   }
   const natRows = [];
   const poolsAvailable = Array.isArray(pools);

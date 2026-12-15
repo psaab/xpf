@@ -96,3 +96,20 @@ func TestDashboardNATPoolOccupancyGatingContract_19767(t *testing.T) {
 		}
 	}
 }
+
+func TestDashboardSessionsForwardOnlyContract_19768(t *testing.T) {
+	js := readEmbeddedWebUI(t, "app.js")
+
+	if strings.Contains(js, "['total active', count(sess.total_entries") {
+		t.Fatalf("app.js still uses sess.total_entries as total active sessions (#19768)")
+	}
+	for _, want := range []string{
+		"sess.forward_only !== undefined",
+		"['total active', count(active)]",
+		"['table entries', count(sess.total_entries)]",
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("app.js missing #19768 forward_only session contract fragment %q", want)
+		}
+	}
+}
