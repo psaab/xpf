@@ -279,15 +279,12 @@ fn zone_id_by_name(guard: &ServerState, zone: &str) -> Option<u32> {
     if trimmed.is_empty() {
         return Some(0);
     }
-    if let Ok(id) = trimmed.parse::<u32>() {
-        return Some(id);
+    if let Some(snap) = guard.snapshot.as_ref()
+        && let Some(zone) = snap.zones.iter().find(|z| z.name == trimmed)
+    {
+        return (zone.id != 0).then_some(zone.id);
     }
-    let snap = guard.snapshot.as_ref()?;
-    snap.zones
-        .iter()
-        .find(|z| z.name == trimmed)
-        .map(|z| z.id)
-        .filter(|&id| id != 0)
+    trimmed.parse::<u32>().ok().filter(|&id| id != 0)
 }
 
 fn zone_name_by_id(guard: &ServerState, zone_id: u32) -> String {
@@ -1138,5 +1135,82 @@ mod tests {
             assert_eq!(records[0].ingress_zone, "dept772");
             assert_eq!(records[0].egress_zone, "dept5146");
         }
+    }
+
+    #[test]
+    fn trace_zone_id_lookup_prefers_named_zones_and_rejects_zero_19862() {
+        const DEPT5146: u32 = 4_065_525_760; // low16 = 0
+        const NAMED_ZERO_ID: u32 = 0x1357_9bdf;
+        const NAMED_100_ID: u32 = 0x2468_ace0;
+
+        // 1. Without a configured zone named "0", zone="0" fails closed (never wildcard).
+        let mut snap_no_zero = crate::protocol::ConfigSnapshot::default();
+        snap_no_zero.zones.push(crate::protocol::ZoneSnapshot {
+            name: "100".to_string(),
+            id: NAMED_100_ID,
+            ..Default::default()
+        });
+        let guard_no_zero = ServerState {
+            status: crate::protocol::ProcessStatus::default(),
+            snapshot: Some(snap_no_zero),
+            afxdp: crate::afxdp::Coordinator::new(),
+            state_writer: std::sync::Arc::new(crate::state_writer::StateWriter::new()),
+            quarantined_after_panic: false,
+            snapshot_policy_mismatch_total: 0,
+        };
+        assert_eq!(zone_id_by_name(&guard_no_zero, "0"), None);
+        let mut req_zero = crate::protocol::TraceControlRequest::default();
+        req_zero.zone = "0".to_string();
+        assert!(
+            build_trace_filter(&guard_no_zero, &req_zero).is_err(),
+            "explicit zone=\"0\" must fail closed rather than acting as wildcard"
+        );
+        // Configured numeric-named zone "100" resolves to its StableZoneID, not raw 100.
+        assert_eq!(zone_id_by_name(&guard_no_zero, "100"), Some(NAMED_100_ID));
+        // Explicit nonzero numeric u32 ID string (including low16 == 0) still resolves.
+        assert_eq!(
+            zone_id_by_name(&guard_no_zero, &DEPT5146.to_string()),
+            Some(DEPT5146)
+        );
+        assert_eq!(zone_id_by_name(&guard_no_zero, "42"), Some(42));
+        // Empty selector remains the sole wildcard case.
+        assert_eq!(zone_id_by_name(&guard_no_zero, ""), Some(0));
+
+        // 2. Configured zone literally named "0" resolves to its nonzero StableZoneID.
+        let mut snap_named_zero = crate::protocol::ConfigSnapshot::default();
+        snap_named_zero.zones.push(crate::protocol::ZoneSnapshot {
+            name: "0".to_string(),
+            id: NAMED_ZERO_ID,
+            ..Default::default()
+        });
+        let guard_named_zero = ServerState {
+            status: crate::protocol::ProcessStatus::default(),
+            snapshot: Some(snap_named_zero),
+            afxdp: crate::afxdp::Coordinator::new(),
+            state_writer: std::sync::Arc::new(crate::state_writer::StateWriter::new()),
+            quarantined_after_panic: false,
+            snapshot_policy_mismatch_total: 0,
+        };
+        assert_eq!(
+            zone_id_by_name(&guard_named_zero, "0"),
+            Some(NAMED_ZERO_ID)
+        );
+
+        // 3. Configured zone named "0" with malformed id==0 fails closed (never falls through).
+        let mut snap_bad_zero = crate::protocol::ConfigSnapshot::default();
+        snap_bad_zero.zones.push(crate::protocol::ZoneSnapshot {
+            name: "100".to_string(),
+            id: 0,
+            ..Default::default()
+        });
+        let guard_bad_zero = ServerState {
+            status: crate::protocol::ProcessStatus::default(),
+            snapshot: Some(snap_bad_zero),
+            afxdp: crate::afxdp::Coordinator::new(),
+            state_writer: std::sync::Arc::new(crate::state_writer::StateWriter::new()),
+            quarantined_after_panic: false,
+            snapshot_policy_mismatch_total: 0,
+        };
+        assert_eq!(zone_id_by_name(&guard_bad_zero, "100"), None);
     }
 }
