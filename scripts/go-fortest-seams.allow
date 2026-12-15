@@ -164,9 +164,11 @@ pkg/ipsec.(Manager).SetSwanctlForTesting	cross-package seam: called by tests in 
 pkg/l2announce.ExerciseBurstFollowupsForTesting	cross-package seam: called by tests in pkg/cluster (#17325/#17327)
 pkg/linuxsock.(PpollRecv).AttachPollFnForTest	called by in-package tests only (exported as-is; #17342 seeded without renames)
 pkg/linuxsock.NewPpollRecvForTest	cross-package seam: called by tests in pkg/daemon, pkg/lldp
+pkg/lldp.(Manager).LearnNeighborForTesting	cross-package seam: called by tests in pkg/daemon (#19959)
 pkg/lldp.FailIfSessionForTesting	cross-package seam: called by tests in pkg/daemon
 pkg/lldp.SetInterfaceByNameForTesting	cross-package seam: called by tests in pkg/daemon
 pkg/lldp.SetInterfacesForTesting	cross-package seam: called by tests in pkg/daemon
+pkg/lldp.StubIfSessionForTesting	cross-package seam: called by tests in pkg/daemon (#19958, #19959)
 pkg/logging.(LocalLogWriter).SyncForTest	called by in-package tests only (lw.SyncForTest in pkg/logging tests; exported as-is; #17342 seeded without renames)
 pkg/logging.(TraceWriter).SyncForTest	cross-package seam: called by tests in pkg/daemon (daemon_flowtrace_3932_test.go, on d.traceWriterPtr) and pkg/logging
 pkg/logging.SetTraceLogDirForTest	cross-package seam: called by tests in pkg/daemon

@@ -73,9 +73,10 @@ func RenderNeighbors(w io.Writer, snap NeighborSnapshot, now time.Time) {
 		port    string
 	}
 
-	rows := make([]displayRow, len(snap.Neighbors))
+	rows := make([]displayRow, 0, len(snap.Neighbors))
+	validNeighbors := make([]*Neighbor, 0, len(snap.Neighbors))
 	groups := make(map[collisionKey][]int, len(snap.Neighbors))
-	for i, n := range snap.Neighbors {
+	for _, n := range snap.Neighbors {
 		if n == nil {
 			continue
 		}
@@ -83,16 +84,22 @@ func RenderNeighbors(w io.Writer, snap NeighborSnapshot, now time.Time) {
 		qChassis := termsafe.QuoteFieldForDisplay(n.ChassisID, colWidthChassis)
 		qPort := termsafe.QuoteFieldForDisplay(n.PortID, colWidthPort)
 		qSys := termsafe.QuoteFieldForDisplay(n.SystemName, colWidthSysName)
-		rows[i] = displayRow{
+		idx := len(rows)
+		rows = append(rows, displayRow{
 			iface:   qIface,
 			chassis: qChassis,
 			port:    qPort,
 			sysName: qSys,
 			ttl:     n.TTL,
 			age:     now.Sub(n.LastSeen).Truncate(time.Second),
-		}
+		})
+		validNeighbors = append(validNeighbors, n)
 		ck := collisionKey{iface: qIface, chassis: qChassis, port: qPort}
-		groups[ck] = append(groups[ck], i)
+		groups[ck] = append(groups[ck], idx)
+	}
+	if len(rows) == 0 {
+		fmt.Fprintln(w, "No LLDP neighbors discovered")
+		return
 	}
 
 	chassisW := colWidthChassis
@@ -101,10 +108,10 @@ func RenderNeighbors(w io.Writer, snap NeighborSnapshot, now time.Time) {
 		if len(idxs) < 2 {
 			continue
 		}
-		qualifyChassis, chassisNeedHash := identityQualificationNeed(snap.Neighbors, idxs, false)
-		qualifyPort, portNeedHash := identityQualificationNeed(snap.Neighbors, idxs, true)
+		qualifyChassis, chassisNeedHash := identityQualificationNeed(validNeighbors, idxs, false)
+		qualifyPort, portNeedHash := identityQualificationNeed(validNeighbors, idxs, true)
 		for _, idx := range idxs {
-			n := snap.Neighbors[idx]
+			n := validNeighbors[idx]
 			if qualifyChassis {
 				qual := formatIdentityQualifier(chassisSubtypeLabel(n.ChassisSubtype), rawChassisBytes(n), chassisNeedHash[n.ChassisSubtype])
 				rows[idx].chassis += " " + qual

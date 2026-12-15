@@ -55,12 +55,7 @@ func TestReconcileLLDPWildcardMidApplyAppearance19957(t *testing.T) {
 		}
 		return nil, errors.New("no such interface: " + name)
 	})
-	var opened []string
-	lldp.StubIfSessionForTesting(true, func(iface *net.Interface) {
-		mu.Lock()
-		opened = append(opened, iface.Name)
-		mu.Unlock()
-	})
+	lldp.StubIfSessionForTesting(true, nil)
 	t.Cleanup(func() {
 		lldp.SetInterfacesForTesting(nil)
 		lldp.SetInterfaceByNameForTesting(nil)

@@ -1046,6 +1046,15 @@ func (d *Daemon) lldpRecoveryDue() bool {
 	return false
 }
 
+// lldpNeighborSnapshot returns the live LLDP running status and sorted
+// neighbor snapshot shared by both the console CLI and gRPC server (#19959).
+func (d *Daemon) lldpNeighborSnapshot() lldp.NeighborSnapshot {
+	if d.lldpMgr != nil {
+		return d.lldpMgr.Snapshot()
+	}
+	return lldp.NeighborSnapshot{}
+}
+
 // initEventEngine constructs the event-options engine and registers the RPM
 // event callback (#3752). Like the LLDP manager and the DHCP relay manager, it
 // is created UNCONDITIONALLY at boot — not gated on the boot config already

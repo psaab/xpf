@@ -98,14 +98,16 @@ func TestIfSnapshotIndexedLookupMatchesLinearAndLazy19962(t *testing.T) {
 
 	// 3. Complete value equivalence on every ifTable and ifXTable column,
 	// including unavailable counters, duplicate ifIndex first-match, and
-	// missing instances/columns.
-	calls = 0
-	snap := a.newIfSnapshot()
+	// missing instances/columns. Test ifTable-only and ifXTable-only snapshots
+	// independently so reverting either table's indexed lookup fails.
 	probeIndices := []int{1, 3, 19, 25, 42, 0, 2, 999}
+
+	calls = 0
+	ifTableSnap := a.newIfSnapshot()
 	for _, col := range append(append([]int(nil), ifTableColumns...), 6, 99) {
 		for _, ifIdx := range probeIndices {
 			oid := append(append([]int(nil), oidIfTablePrefix...), col, ifIdx)
-			gotVal, gotTag := a.getOIDValueSnap(oid, snap)
+			gotVal, gotTag := a.getOIDValueSnap(oid, ifTableSnap)
 			wantVal, wantTag := getIfTableValue(col, ifIdx, ifaces)
 			if wantVal == nil {
 				wantTag = oidAbsenceTag(oid)
@@ -116,10 +118,17 @@ func TestIfSnapshotIndexedLookupMatchesLinearAndLazy19962(t *testing.T) {
 			}
 		}
 	}
+	if calls != 1 || !ifTableSnap.byIndexBuilt {
+		t.Fatalf("ifTable-only snapshot should trigger 1 provider call and build row index: calls=%d byIndexBuilt=%v",
+			calls, ifTableSnap.byIndexBuilt)
+	}
+
+	calls = 0
+	ifXTableSnap := a.newIfSnapshot()
 	for _, col := range append(append([]int(nil), ifXTableColumns...), 8, 99) {
 		for _, ifIdx := range probeIndices {
 			oid := append(append([]int(nil), oidIfXTablePrefix...), col, ifIdx)
-			gotVal, gotTag := a.getOIDValueSnap(oid, snap)
+			gotVal, gotTag := a.getOIDValueSnap(oid, ifXTableSnap)
 			wantVal, wantTag := getIfXTableValue(col, ifIdx, ifaces)
 			if wantVal == nil {
 				wantTag = oidAbsenceTag(oid)
@@ -130,9 +139,9 @@ func TestIfSnapshotIndexedLookupMatchesLinearAndLazy19962(t *testing.T) {
 			}
 		}
 	}
-	if calls != 1 || !snap.byIndexBuilt {
-		t.Fatalf("all table probes should share 1 provider call and 1 index build: calls=%d byIndexBuilt=%v",
-			calls, snap.byIndexBuilt)
+	if calls != 1 || !ifXTableSnap.byIndexBuilt {
+		t.Fatalf("ifXTable-only snapshot should trigger 1 provider call and build row index: calls=%d byIndexBuilt=%v",
+			calls, ifXTableSnap.byIndexBuilt)
 	}
 
 	// 4. Complete successor-plus-value walk over unsorted interfaces.

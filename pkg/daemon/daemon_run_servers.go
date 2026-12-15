@@ -13,7 +13,6 @@ import (
 	"github.com/psaab/xpf/pkg/fwdstatus"
 	"github.com/psaab/xpf/pkg/grpcapi"
 	"github.com/psaab/xpf/pkg/ipmon"
-	"github.com/psaab/xpf/pkg/lldp"
 	"github.com/psaab/xpf/pkg/logging"
 	"github.com/psaab/xpf/pkg/nfqueue"
 	"github.com/psaab/xpf/pkg/rpm"
@@ -261,12 +260,7 @@ func (d *Daemon) grpcServerConfig(eventBuf *logging.EventBuffer, fwdSampler *fwd
 		FeedOverlayFn: func() map[string][]string {
 			return d.feedSnapshotsForConfig(d.store.ActiveConfig())
 		},
-		LLDPNeighborsFn: func() lldp.NeighborSnapshot {
-			if d.lldpMgr != nil {
-				return d.lldpMgr.Snapshot()
-			}
-			return lldp.NeighborSnapshot{}
-		},
+		LLDPNeighborsFn: d.lldpNeighborSnapshot,
 		// #1387 inc-2: DHCP dynamic-DNS status sources for the
 		// `show ... dhcp-server dynamic-dns` ShowText topics.
 		DDNSStatsFn:          d.DDNSStats,

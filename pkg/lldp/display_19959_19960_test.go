@@ -92,7 +92,12 @@ func TestSnapshotAndRenderNeighborsStates19959(t *testing.T) {
 		t.Fatalf("populated render missing neighbor fields:\n%s", buf.String())
 	}
 
-	// 5. Stop returns to stopped state.
+	// 5. Stop returns to stopped state, and nil-only slices never emit blank rows.
+	buf.Reset()
+	RenderNeighbors(&buf, NeighborSnapshot{Running: true, Neighbors: []*Neighbor{nil}}, now)
+	if buf.String() != "No LLDP neighbors discovered\n" {
+		t.Fatalf("nil-only neighbor slice render = %q, want %q", buf.String(), "No LLDP neighbors discovered\n")
+	}
 	m.Stop()
 	buf.Reset()
 	RenderNeighbors(&buf, m.Snapshot(), now)

@@ -81,14 +81,9 @@ func TestLLDPDaemonWiringStoppedUnresolvedEmptyPopulated19959(t *testing.T) {
 	}
 	srv := grpcapi.NewServer("", gcfg)
 
-	// Console CLI wired with the exact daemon_run.go callback pattern.
+	// Console CLI wired with the exact daemon_run.go callback.
 	shell := cli.New(store, nil, nil, nil, nil, nil, nil, nil, nil, nil)
-	shell.SetLLDPNeighborsFn(func() lldp.NeighborSnapshot {
-		if d.lldpMgr != nil {
-			return d.lldpMgr.Snapshot()
-		}
-		return lldp.NeighborSnapshot{}
-	})
+	shell.SetLLDPNeighborsFn(d.lldpNeighborSnapshot)
 
 	showBoth := func(t *testing.T) (cliOut, grpcOut string) {
 		t.Helper()
