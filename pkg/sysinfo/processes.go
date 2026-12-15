@@ -197,16 +197,42 @@ func WriteProcessesSummary(w io.Writer, psOutput []byte) {
 		limit = len(lines) - 1
 	}
 	for i := 1; i <= limit; i++ {
-		fields := strings.Fields(lines[i])
-		if len(fields) < 10 {
+		prefix, comm, ok := parsePSProcessRow(lines[i])
+		if !ok {
 			continue
 		}
-		vsz, _ := strconv.ParseUint(fields[4], 10, 64)
-		rss, _ := strconv.ParseUint(fields[5], 10, 64)
+		vsz, _ := strconv.ParseUint(prefix[4], 10, 64)
+		rss, _ := strconv.ParseUint(prefix[5], 10, 64)
 		fmt.Fprintf(w, "%5s %-11s %4s %4s %7s %7s %-7s %8s %6s%% %s\n",
-			fields[0], fields[1], fields[2], fields[3],
-			formatBytes(vsz*1024), formatBytes(rss*1024), fields[6], fields[7], fields[8], fields[9])
+			prefix[0], prefix[1], prefix[2], prefix[3],
+			formatBytes(vsz*1024), formatBytes(rss*1024), prefix[6], prefix[7], prefix[8], comm)
 	}
+}
+
+// parsePSProcessRow consumes the nine fixed ps prefix columns
+// (pid, user, pri, ni, vsz, rss, stat, time, pcpu) and returns the remainder of
+// the line as the full COMMAND (comm) value so multiword process names such as
+// "worker east" or "tmux: server" are never truncated (#19778).
+func parsePSProcessRow(line string) (prefix [9]string, comm string, ok bool) {
+	i, n := 0, len(line)
+	for col := range prefix {
+		for i < n && (line[i] == ' ' || line[i] == '\t') {
+			i++
+		}
+		start := i
+		for i < n && line[i] != ' ' && line[i] != '\t' {
+			i++
+		}
+		if i == start {
+			return prefix, "", false
+		}
+		prefix[col] = line[start:i]
+	}
+	comm = strings.TrimSpace(line[i:])
+	if comm == "" {
+		return prefix, "", false
+	}
+	return prefix, comm, true
 }
 
 func formatBytes(b uint64) string {
