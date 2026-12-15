@@ -82,8 +82,10 @@ func (s *Server) ImportSyncLease(now time.Time, rec SyncLease) bool {
 		if renewRule == "" {
 			renewRule = existingRule
 		}
+		refreshedGrant := existingGrant
 		if s.backend != nil {
-			st := s.backend.Renew(PinRenewReq{
+			var st PinStatus
+			refreshedGrant, st = s.backend.Renew(PinRenewReq{
 				Grant:       existingGrant,
 				Proto:       rec.Proto,
 				InAddr:      inAddr,
@@ -103,6 +105,7 @@ func (s *Server) ImportSyncLease(now time.Time, rec SyncLease) bool {
 		}
 		s.mu.Lock()
 		if cur := s.leases[key]; cur != nil && s.resetGen == startGen {
+			cur.grant = refreshedGrant
 			cur.nonce = rec.Nonce
 			cur.opcode = rec.Opcode
 			cur.rule = renewRule
@@ -123,6 +126,9 @@ func (s *Server) ImportSyncLease(now time.Time, rec SyncLease) bool {
 			return true
 		}
 		s.mu.Unlock()
+		if s.backend != nil {
+			s.backend.Unpin(refreshedGrant)
+		}
 		return false
 	}
 

@@ -129,7 +129,7 @@ type Backend interface {
 	Subscriber(addr netip.Addr, ifID uint16) (Subscriber, bool)
 	IsLocal(addr netip.Addr) bool
 	Pin(PinReq) (PinGrant, PinStatus)
-	Renew(PinRenewReq) PinStatus
+	Renew(PinRenewReq) (PinGrant, PinStatus)
 	Unpin(PinGrant)
 	// Filter enforces operator policy over (proto, inside, remote). true permits.
 	Filter(proto uint8, inside, remote netip.AddrPort) bool
@@ -583,8 +583,17 @@ func (s *Server) Expire(now time.Time) int {
 	var toLog []LeaseEvent
 	epoch := s.epochLocked(now)
 	n := 0
+	var deferred []*lease
 	for len(s.expiry) > 0 && !s.expiry.peek().expires.After(now) {
 		l := s.expiry.peek()
+		if s.inFlight[l.key] {
+			// Per-key retirement handshake (#19870): defer unlinking while an
+			// in-flight Renew/Delete/Sync RPC owns this key so expiry cannot
+			// race renewal and orphan a refreshed helper incarnation.
+			s.expiry.remove(l)
+			deferred = append(deferred, l)
+			continue
+		}
 		if s.syncHook != nil {
 			syncEvents = append(syncEvents, SyncEvent{Kind: LeaseExpired, Lease: l.syncRecord(now, epoch)})
 		}
@@ -593,6 +602,9 @@ func (s *Server) Expire(now time.Time) int {
 		toLog = append(toLog, ev)
 		delete(s.leases, l.key)
 		n++
+	}
+	for _, l := range deferred {
+		heap.Push(&s.expiry, l)
 	}
 	// Evict only idle, fully-refilled buckets from the LRU tail (never reset
 	// an actively throttled client's bucket).
@@ -1256,7 +1268,7 @@ func (s *Server) handleMapping(now time.Time, req *Request, client netip.Addr, c
 		pool := existing.pool
 		s.mu.Unlock()
 
-		st := s.backend.Renew(PinRenewReq{
+		refreshedGrant, st := s.backend.Renew(PinRenewReq{
 			Grant:       grant,
 			Proto:       req.Protocol,
 			InAddr:      target,
@@ -1274,14 +1286,40 @@ func (s *Server) handleMapping(now time.Time, req *Request, client netip.Addr, c
 		s.mu.Lock()
 		delete(s.inFlight, key)
 		if st != PinOK {
+			var expGrant *PinGrant
+			var expLog *LeaseEvent
+			var expSync *SyncEvent
+			hook := s.syncHook
+			if cur := s.leases[key]; cur != nil && s.resetGen == startGen && !cur.expires.After(now) {
+				if hook != nil {
+					ev := SyncEvent{Kind: LeaseExpired, Lease: cur.syncRecord(now, epoch)}
+					expSync = &ev
+				}
+				g, ev := s.unlinkLocked(cur, LeaseExpired)
+				expGrant = &g
+				expLog = &ev
+				delete(s.leases, key)
+			}
 			s.mu.Unlock()
+			if expGrant != nil {
+				s.backend.Unpin(*expGrant)
+				s.backend.Log(*expLog)
+				s.stats.expired.Add(1)
+				if expSync != nil && hook != nil {
+					hook(*expSync)
+				}
+			}
 			return s.pinErrorReply(req, st, epoch)
 		}
 		cur := s.leases[key]
 		if cur == nil || s.resetGen != startGen {
 			s.mu.Unlock()
+			// Lease vanished (e.g. cleared or reset) while Renew succeeded on
+			// the helper: fenced-release the refreshed incarnation (#19870).
+			s.backend.Unpin(refreshedGrant)
 			return s.errorReply(req, ResultNoResources, epoch)
 		}
+		cur.grant = refreshedGrant
 		cur.opcode = nextOpcode
 		cur.remote = nextRemote
 		cur.filters = nextFilters

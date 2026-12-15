@@ -40,11 +40,11 @@ func (b *ruleRecordingBackend19734) Pin(req PinReq) (PinGrant, PinStatus) {
 		Token:   [2]uint32{1, 1},
 	}, PinOK
 }
-func (b *ruleRecordingBackend19734) Renew(req PinRenewReq) PinStatus {
+func (b *ruleRecordingBackend19734) Renew(req PinRenewReq) (PinGrant, PinStatus) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.renewRules = append(b.renewRules, req.Rule)
-	return PinOK
+	return req.Grant, PinOK
 }
 func (b *ruleRecordingBackend19734) Unpin(PinGrant)                                    {}
 func (b *ruleRecordingBackend19734) Filter(uint8, netip.AddrPort, netip.AddrPort) bool { return true }

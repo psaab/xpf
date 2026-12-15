@@ -84,7 +84,7 @@ func TestPCPPendingUnpinIndexAvoidsFullScanAndPreservesPoolWildcard19872(t *test
 	b.mu.RUnlock()
 
 	// 2. Renew for that tuple also inspects ZERO unrelated candidates.
-	st = b.Renew(pcp.PinRenewReq{
+	grant, st = b.Renew(pcp.PinRenewReq{
 		Grant:       grant,
 		Proto:       17,
 		InAddr:      targetIP,
@@ -120,7 +120,7 @@ func TestPCPPendingUnpinIndexAvoidsFullScanAndPreservesPoolWildcard19872(t *test
 	// Renew on "cgn-pool" must inspect ONLY the 3 candidates for this tuple,
 	// retire 90001 (exact pool) + 90002 (empty-pool wildcard), and preserve
 	// 90003 (different pool) + all 4093 surviving unrelated entries!
-	st = b.Renew(pcp.PinRenewReq{
+	grant, st = b.Renew(pcp.PinRenewReq{
 		Grant:       grant,
 		Proto:       17,
 		InAddr:      targetIP,

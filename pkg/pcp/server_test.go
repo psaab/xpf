@@ -145,17 +145,17 @@ func (b *fakeBackend) Pin(req PinReq) (PinGrant, PinStatus) {
 	}, PinOK
 }
 
-func (b *fakeBackend) Renew(req PinRenewReq) PinStatus {
+func (b *fakeBackend) Renew(req PinRenewReq) (PinGrant, PinStatus) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	p, ok := b.pins[req.Grant.Token[0]]
 	if !ok {
-		return PinUnavailable
+		return PinGrant{}, PinUnavailable
 	}
 	p.filters = append([]Filter(nil), req.Filters...)
 	p.opcode = req.Opcode
 	p.ltSec = req.LifetimeSec
-	return PinOK
+	return req.Grant, PinOK
 }
 
 func (b *fakeBackend) Unpin(grant PinGrant) {

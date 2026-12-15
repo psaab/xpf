@@ -278,7 +278,7 @@ func TestDaemonPCPRenewPreventsTupleDriftAndUnpinPreservesMetaOnError19582(t *te
 
 	// Renew MUST pass SuggestedIP, SuggestedPort, and PreferFailure: true.
 	nonce2 := pcp.Nonce{9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9}
-	st = b.Renew(pcp.PinRenewReq{
+	grant, st = b.Renew(pcp.PinRenewReq{
 		Pool:        "cgnat",
 		Proto:       6,
 		InAddr:      netip.MustParseAddr("10.0.1.10"),
@@ -304,7 +304,7 @@ func TestDaemonPCPRenewPreventsTupleDriftAndUnpinPreservesMetaOnError19582(t *te
 		ExternalIP:   "198.51.100.10",
 		ExternalPort: 40001, // drifted!
 	}
-	if st := b.Renew(pcp.PinRenewReq{
+	if _, st := b.Renew(pcp.PinRenewReq{
 		Pool:        "cgnat",
 		Proto:       6,
 		InAddr:      netip.MustParseAddr("10.0.1.10"),

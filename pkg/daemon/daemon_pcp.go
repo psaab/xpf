@@ -76,8 +76,9 @@ type daemonPCPBackend struct {
 	draining      bool
 	unpinWakeCh   chan struct{}
 
-	genMu            sync.Mutex
-	trackedHelperGen atomic.Uint64
+	genMu             sync.Mutex
+	trackedHelperGen  atomic.Uint64
+	afterRenewPinHook func()
 }
 
 type pcpPinMeta struct {
@@ -555,11 +556,15 @@ func (b *daemonPCPBackend) Pin(req pcp.PinReq) (pcp.PinGrant, pcp.PinStatus) {
 	}, pcp.PinOK
 }
 
-func (b *daemonPCPBackend) Renew(req pcp.PinRenewReq) pcp.PinStatus {
+func (b *daemonPCPBackend) Renew(req pcp.PinRenewReq) (pcp.PinGrant, pcp.PinStatus) {
 	dp := b.dpClientFn()
 	if dp == nil {
-		return pcp.PinUnavailable
+		return pcp.PinGrant{}, pcp.PinUnavailable
 	}
+	b.mu.RLock()
+	startEpoch := b.resetEpoch
+	b.mu.RUnlock()
+
 	wantExt := req.Grant.ExtAddr.Unmap()
 	wantPort := req.Grant.ExtPort
 	var remoteIP string
@@ -588,29 +593,57 @@ func (b *daemonPCPBackend) Renew(req pcp.PinRenewReq) pcp.PinStatus {
 		Filters:       pcpFiltersToWire(req.Filters, req.Remote, req.Opcode),
 	})
 	if err != nil {
-		return pcp.PinUnavailable
+		return pcp.PinGrant{}, pcp.PinUnavailable
 	}
 	if st := mapWireStatus(resp.Status); st != pcp.PinOK {
-		return st
+		return pcp.PinGrant{}, st
 	}
 	gotExt, err := netip.ParseAddr(resp.ExternalIP)
 	if err != nil || gotExt.Unmap() != wantExt || resp.ExternalPort != wantPort {
 		// Never allow a Renew to silently drift external tuple identity.
-		return pcp.PinCannotProvideExternal
+		return pcp.PinGrant{}, pcp.PinCannotProvideExternal
+	}
+	if b.afterRenewPinHook != nil {
+		b.afterRenewPinHook()
+	}
+	poolName := resp.PoolName
+	if poolName == "" {
+		poolName = req.Pool
 	}
 	b.mu.Lock()
-	b.cancelPendingUnpinsForKeyLocked(resp.PoolName, req.Proto, req.InAddr, req.InPort, req.VRF, metaRemote)
-	if meta, ok := b.pinMetaByID[req.Grant.Token[0]]; ok {
-		meta.nonce = req.Nonce
-		meta.remote = metaRemote
-		if resp.Incarnation != 0 {
-			meta.incarnation = resp.Incarnation
+	if b.resetEpoch != startEpoch {
+		b.mu.Unlock()
+		return pcp.PinGrant{}, pcp.PinUnavailable
+	}
+	b.cancelPendingUnpinsForKeyLocked(poolName, req.Proto, req.InAddr, req.InPort, req.VRF, metaRemote)
+	inc := resp.Incarnation
+	if oldMeta, ok := b.pinMetaByID[req.Grant.Token[0]]; ok {
+		if inc == 0 {
+			inc = oldMeta.incarnation
 		}
-		b.pinMetaByID[req.Grant.Token[0]] = meta
+		delete(b.pinMetaByID, req.Grant.Token[0])
+	}
+	tok := b.nextTokenID
+	b.nextTokenID++
+	b.pinMetaByID[tok] = pcpPinMeta{
+		pool:        poolName,
+		proto:       req.Proto,
+		inAddr:      req.InAddr.Unmap(),
+		inPort:      req.InPort,
+		vrf:         req.VRF,
+		remote:      metaRemote,
+		nonce:       req.Nonce,
+		incarnation: inc,
 	}
 	b.mu.Unlock()
 	b.wakeUnpinRetry()
-	return pcp.PinOK
+	return pcp.PinGrant{
+		ExtAddr: gotExt.Unmap(),
+		ExtPort: resp.ExternalPort,
+		Pool:    poolName,
+		Created: resp.Created,
+		Token:   [2]uint32{tok, uint32(inc)},
+	}, pcp.PinOK
 }
 
 func (b *daemonPCPBackend) Unpin(grant pcp.PinGrant) {
