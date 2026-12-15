@@ -414,11 +414,22 @@ func runLoopback(ctx context.Context, args []string, stdout io.Writer) error {
 		},
 		Sink: buildLoopbackSinkReport(*backend, sink, gen.Sent()),
 	}
-	return emitOutput(stdout, *jsonOut, rep, fmt.Sprintf(
+	return emitOutput(stdout, *jsonOut, rep, formatLoopbackPlain(*backend, rep))
+}
+
+func formatLoopbackPlain(backend string, rep loopbackReport) string {
+	if rep.Sink.LossIndeterminate {
+		return fmt.Sprintf(
+			"loopback(%s) sent=%d valid=%d loss=%d (indeterminate) corrupt=%d foreign=%d p50=%v p99=%v p999=%v\n",
+			backend, rep.Gen.SentPackets, rep.Sink.ValidPackets, rep.Sink.Loss, rep.Sink.Corrupt, rep.Sink.Foreign,
+			rep.Sink.Latency.P50, rep.Sink.Latency.P99, rep.Sink.Latency.P999,
+		)
+	}
+	return fmt.Sprintf(
 		"loopback(%s) sent=%d valid=%d loss=%d corrupt=%d foreign=%d p50=%v p99=%v p999=%v\n",
-		*backend, rep.Gen.SentPackets, rep.Sink.ValidPackets, rep.Sink.Loss, rep.Sink.Corrupt, rep.Sink.Foreign,
+		backend, rep.Gen.SentPackets, rep.Sink.ValidPackets, rep.Sink.Loss, rep.Sink.Corrupt, rep.Sink.Foreign,
 		rep.Sink.Latency.P50, rep.Sink.Latency.P99, rep.Sink.Latency.P999,
-	))
+	)
 }
 
 func runLoopbackSession(
@@ -460,9 +471,9 @@ func runLoopbackSession(
 		cancelSink()
 		if sErr := <-sinkDone; sErr != nil {
 			if sinkExitedEarly.Load() {
-				return secs, sErr
+				return secs, fmt.Errorf("%w (gen: %w)", sErr, genErr)
 			}
-			return secs, fmt.Errorf("%w (sink: %v)", genErr, sErr)
+			return secs, fmt.Errorf("%w (sink: %w)", genErr, sErr)
 		}
 		return secs, genErr
 	}

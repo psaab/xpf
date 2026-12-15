@@ -1333,5 +1333,105 @@ func TestSinkDeepReorderBeyond64Window19833(t *testing.T) {
 			t.Fatalf("initial deep recovery: loss=%d reorder=%d dup=%d indet=%v want 0,300,0,false",
 				sink.Loss(), sink.Reorder(), sink.Dup(), sink.LossIndeterminate())
 		}
+		if sink.flowState[0].missing != nil || sink.totalMissing != 0 {
+			t.Fatalf("expected repaired flow missing map freed: missing=%v totalMissing=%d",
+				sink.flowState[0].missing, sink.totalMissing)
+		}
+	})
+
+	t.Run("sink_wide_gap_cap_and_dead_map_cleanup", func(t *testing.T) {
+		sink := NewSink(nil)
+		// Each flow creates 4000 out-of-window gaps (< per-flow cap 4096).
+		// 17 flows * 4000 = 68000 > maxTotalTrackedGaps (65536).
+		const jump = seqWindowBits + 4000
+		for flow := uint16(0); flow < 20; flow++ {
+			deliver(sink, flow, 0)
+			deliver(sink, flow, jump)
+		}
+		if !sink.LossIndeterminate() {
+			t.Fatal("expected sink-wide gap cap to set LossIndeterminate")
+		}
+		if sink.totalMissing > maxTotalTrackedGaps {
+			t.Fatalf("totalMissing=%d exceeds maxTotalTrackedGaps=%d", sink.totalMissing, maxTotalTrackedGaps)
+		}
+		// Overflowed flows must have freed their missing map.
+		if sink.flowState[19].missing != nil {
+			t.Fatalf("overflowed flow retained non-nil missing map (len=%d)", len(sink.flowState[19].missing))
+		}
+	})
+
+	t.Run("pre_epoch_sequence_never_erases_real_loss", func(t *testing.T) {
+		// Same-flow pre-epoch 0xFFFFFFFF must not erase flow 0's real gap at seq 1.
+		sink := NewSink(nil)
+		deliver(sink, 0, 0)
+		deliver(sink, 0, 2) // real gap at seq 1 -> loss=1, span=2
+		deliver(sink, 0, math.MaxUint32)
+		if sink.Loss() != 1 {
+			t.Fatalf("same-flow pre-epoch 0xFFFFFFFF corrupted loss=%d want 1", sink.Loss())
+		}
+		if !sink.LossIndeterminate() || sink.Reorder() != 1 {
+			t.Fatalf("same-flow pre-epoch: indet=%v reorder=%d want true, 1", sink.LossIndeterminate(), sink.Reorder())
+		}
+
+		// Cross-flow pre-epoch 0xFFFFFFFF on flow 1 must not erase flow 0's loss.
+		sink2 := NewSink(nil)
+		deliver(sink2, 0, 0)
+		deliver(sink2, 0, 2) // flow 0 loss=1
+		deliver(sink2, 1, 0) // flow 1 initialized at seq 0 (span=0)
+		deliver(sink2, 1, math.MaxUint32)
+		if sink2.Loss() != 1 {
+			t.Fatalf("cross-flow pre-epoch 0xFFFFFFFF corrupted loss=%d want 1", sink2.Loss())
+		}
+		if !sink2.LossIndeterminate() {
+			t.Fatal("cross-flow pre-epoch 0xFFFFFFFF must flag LossIndeterminate")
+		}
+	})
+
+	t.Run("deep_reorder_and_old_dup_after_span_reaches_half_space", func(t *testing.T) {
+		allSeen := ^uint64(0)
+
+		// Deep reorder (delta=257) on a long-lived flow after span == seqHalfSpace.
+		sinkA := NewSink(nil)
+		sinkA.flowState[0] = flowSeqState{
+			last:        1000,
+			seenMask:    allSeen,
+			seenHi:      [3]uint64{allSeen, allSeen, allSeen},
+			span:        seqHalfSpace,
+			initialized: true,
+		}
+		deliver(sinkA, 0, 1002) // skip 1001 -> loss=1
+		for seq := uint32(1003); seq <= 1258; seq++ {
+			deliver(sinkA, 0, seq)
+		}
+		if sinkA.LossIndeterminate() {
+			t.Fatal("brand-new gap after span==seqHalfSpace must not trip LossIndeterminate")
+		}
+		deliver(sinkA, 0, 1001) // delta = 1258 - 1001 = 257
+		if sinkA.Loss() != 0 || sinkA.Reorder() != 1 || sinkA.Dup() != 0 || sinkA.LossIndeterminate() {
+			t.Fatalf("post-half-space deep reorder: loss=%d reorder=%d dup=%d indet=%v want 0,1,0,false",
+				sinkA.Loss(), sinkA.Reorder(), sinkA.Dup(), sinkA.LossIndeterminate())
+		}
+		if sinkA.flowState[0].missing != nil || sinkA.totalMissing != 0 {
+			t.Fatalf("missing map not cleaned up: missing=%v totalMissing=%d",
+				sinkA.flowState[0].missing, sinkA.totalMissing)
+		}
+
+		// Old duplicate (delta=300) on a long-lived flow after span == seqHalfSpace.
+		sinkB := NewSink(nil)
+		sinkB.flowState[0] = flowSeqState{
+			last:        1000,
+			seenMask:    allSeen,
+			seenHi:      [3]uint64{allSeen, allSeen, allSeen},
+			span:        seqHalfSpace,
+			initialized: true,
+		}
+		for seq := uint32(1001); seq <= 1301; seq++ {
+			deliver(sinkB, 0, seq)
+		}
+		deliver(sinkB, 0, 1001) // delta = 300
+		if sinkB.Dup() != 1 || sinkB.Loss() != 0 || sinkB.Reorder() != 0 || sinkB.LossIndeterminate() {
+			t.Fatalf("post-half-space old dup: dup=%d loss=%d reorder=%d indet=%v want 1,0,0,false",
+				sinkB.Dup(), sinkB.Loss(), sinkB.Reorder(), sinkB.LossIndeterminate())
+		}
 	})
 }

@@ -609,5 +609,109 @@ func TestLoopbackReportDeepReorderAndIndeterminate19833(t *testing.T) {
 		if !strings.Contains(string(raw), `"lossIndeterminate":true`) {
 			t.Fatalf("expected lossIndeterminate:true in JSON, got %s", string(raw))
 		}
+		plain := formatLoopbackPlain("mem", loopbackReport{
+			Gen:  genReport{SentPackets: total},
+			Sink: rep,
+		})
+		if !strings.Contains(plain, "(indeterminate)") {
+			t.Fatalf("expected plain loopback output to include (indeterminate), got %q", plain)
+		}
+	})
+}
+
+type gatedFailingTxBackend struct {
+	ready <-chan struct{}
+	onRun func()
+	err   error
+}
+
+func (f *gatedFailingTxBackend) SendBatch([][]byte) (int, error) {
+	if f.ready != nil {
+		<-f.ready
+	}
+	if f.onRun != nil {
+		f.onRun()
+	}
+	return 0, f.err
+}
+func (f *gatedFailingTxBackend) Close() error { return nil }
+
+type gatedFailingRxBackend struct {
+	onRecv func()
+	ready  <-chan struct{}
+	err    error
+}
+
+func (f *gatedFailingRxBackend) Recv(func(frame []byte, rxNanos int64)) (int, error) {
+	if f.onRecv != nil {
+		f.onRecv()
+	}
+	if f.ready != nil {
+		<-f.ready
+	}
+	return 0, f.err
+}
+func (f *gatedFailingRxBackend) Close() error { return nil }
+
+func TestLoopbackSessionPreservesBothConcurrentErrors(t *testing.T) {
+	t.Run("gen_fails_while_sink_in_recv_returns_both", func(t *testing.T) {
+		rxEntered := make(chan struct{})
+		txFailed := make(chan struct{})
+		var rxOnce, txOnce sync.Once
+		tx := &gatedFailingTxBackend{
+			ready: rxEntered,
+			onRun: func() { txOnce.Do(func() { close(txFailed) }) },
+			err:   syscall.EPIPE,
+		}
+		rx := &gatedFailingRxBackend{
+			onRecv: func() { rxOnce.Do(func() { close(rxEntered) }) },
+			ready:  txFailed,
+			err:    syscall.ENETDOWN,
+		}
+		gen := trafficgen.NewGenerator(trafficgen.GenConfig{
+			PacketSize: 64,
+			Flows:      1,
+			Batch:      4,
+			MaxPackets: 10,
+		}, tx)
+		sink := trafficgen.NewSink(rx)
+
+		_, err := runLoopbackSession(context.Background(), gen, sink, 0, time.Second)
+		if !errors.Is(err, syscall.EPIPE) || !errors.Is(err, syscall.ENETDOWN) {
+			t.Fatalf("expected wrapped error containing both EPIPE and ENETDOWN, got %v", err)
+		}
+	})
+
+	t.Run("sink_fails_first_while_gen_in_send_returns_both", func(t *testing.T) {
+		txEntered := make(chan struct{})
+		rxFailed := make(chan struct{})
+		var txOnce, rxOnce sync.Once
+		tx := &gatedFailingTxBackend{
+			onRun: func() {
+				txOnce.Do(func() { close(txEntered) })
+				<-rxFailed
+			},
+			err: syscall.EPIPE,
+		}
+		rx := &gatedFailingRxBackend{
+			ready: txEntered,
+			onRecv: func() {
+				<-txEntered
+				rxOnce.Do(func() { close(rxFailed) })
+			},
+			err: syscall.ENETDOWN,
+		}
+		gen := trafficgen.NewGenerator(trafficgen.GenConfig{
+			PacketSize: 64,
+			Flows:      1,
+			Batch:      4,
+			MaxPackets: 10,
+		}, tx)
+		sink := trafficgen.NewSink(rx)
+
+		_, err := runLoopbackSession(context.Background(), gen, sink, 0, time.Second)
+		if !errors.Is(err, syscall.EPIPE) || !errors.Is(err, syscall.ENETDOWN) {
+			t.Fatalf("expected wrapped error containing both EPIPE and ENETDOWN, got %v", err)
+		}
 	})
 }

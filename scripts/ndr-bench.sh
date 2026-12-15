@@ -1524,6 +1524,35 @@ EOF
 		fail=1
 	fi
 
+	# Test 23 (#19833): sink lossIndeterminate=true and non-boolean lossIndeterminate fail closed.
+	set +e
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":1000,\"validPackets\":1000,\"dup\":0,\"corrupt\":0,\"loss\":0,\"lossIndeterminate\":true}' -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" --targets "0" --max 1000 --max-iterations 1 --settle 0 \
+		--json-out "$tmp/out23a.json" --quiet >/dev/null 2>"$tmp/err23a.txt"
+	local rc23a=$?
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":1000,\"validPackets\":1000,\"dup\":0,\"corrupt\":0,\"loss\":0,\"lossIndeterminate\":\"yes\"}' -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" --targets "0" --max 1000 --max-iterations 1 --settle 0 \
+		--json-out "$tmp/out23b.json" --quiet >/dev/null 2>"$tmp/err23b.txt"
+	local rc23b=$?
+	set -e
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":1000,\"validPackets\":1000,\"dup\":0,\"corrupt\":0,\"loss\":0,\"lossIndeterminate\":false}' -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" --targets "0" --max 1000 --max-iterations 1 --settle 0 \
+		--json-out "$tmp/out23c.json" --quiet
+	if [ "$rc23a" -ne 0 ] && [ ! -f "$tmp/out23a.json" ] && grep -q "indeterminate loss" "$tmp/err23a.txt" \
+		&& [ "$rc23b" -ne 0 ] && [ ! -f "$tmp/out23b.json" ] && grep -q "non-boolean lossIndeterminate" "$tmp/err23b.txt" \
+		&& jq -e '.results[0] | .lossless_ceiling == true' "$tmp/out23c.json" >/dev/null; then
+		printf "PASS  %-42s true=%d badtype=%d false=ok\n" "A35 lossIndeterminate fails closed" "$rc23a" "$rc23b"
+	else
+		echo "FAIL  A35 lossIndeterminate check failed: rc=$rc23a/$rc23b" >&2
+		fail=1
+	fi
+
 	if [ "$fail" -eq 0 ]; then
 		echo "ndr-bench selftest: ALL CHECKS PASSED"
 	else
@@ -1750,6 +1779,13 @@ probe_once() {
 
 	jq -s -e '.[0] | (.foreign == null) or (.foreignPackets == null) or (.foreign == .foreignPackets)' "$TMP/sink.json" >/dev/null 2>&1 \
 		|| die "invalid sink accounting at ${pps} pps: conflicting foreign and foreignPackets values"
+
+	jq -s -e '.[0] | (has("lossIndeterminate") | not) or (.lossIndeterminate == null) or ((.lossIndeterminate | type) == "boolean")' "$TMP/sink.json" >/dev/null 2>&1 \
+		|| die "sink JSON at ${pps} pps has non-boolean lossIndeterminate"
+
+	if jq -s -e '.[0] | .lossIndeterminate == true' "$TMP/sink.json" >/dev/null 2>&1; then
+		die "sink reported indeterminate loss at ${pps} pps (reorder/gap tracking horizon exceeded)"
+	fi
 
 	if jq -s -e '.[0] | has("size")' "$TMP/gen.json" >/dev/null 2>&1; then
 		local gen_size

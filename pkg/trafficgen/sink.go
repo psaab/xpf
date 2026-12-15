@@ -10,9 +10,10 @@ import (
 )
 
 const (
-	seqWindowBits  = 256  // 64 in seenMask + 192 in seenHi (zero-alloc reorder window)
-	maxTrackedGaps = 4096 // bounded per-flow outstanding gap map for deep reordering
-	seqHalfSpace   = uint64(1) << 31
+	seqWindowBits       = 256   // 64 in seenMask + 192 in seenHi (zero-alloc reorder window)
+	maxTrackedGaps      = 4096  // bounded per-flow outstanding gap map for deep reordering
+	maxTotalTrackedGaps = 65536 // bounded sink-wide total outstanding gaps across all flows
+	seqHalfSpace        = uint64(1) << 31
 )
 
 type flowSeqState struct {
@@ -20,8 +21,9 @@ type flowSeqState struct {
 	seenMask        uint64              // bit i (0..63) corresponds to seq == last - i (mod 2^32)
 	seenHi          [3]uint64           // bit i-64 in seenHi[(i-64)/64] corresponds to seq == last - i (64..255)
 	span            uint64              // total forward advance from flow start (capped at 2^31)
+	gapAge          uint64              // upper bound on age (last - g) of entries in missing; 0 when missing is empty
 	missing         map[uint32]struct{} // gaps that aged out of the 256-packet window (lazy, bounded)
-	horizonExceeded bool                // true if gap tracking overflowed maxTrackedGaps or ambiguity bound hit
+	horizonExceeded bool                // true if gap tracking overflowed bounds or ambiguity bound hit
 	initialized     bool
 }
 
@@ -47,25 +49,51 @@ func (st *flowSeqState) setBit(delta uint64) {
 	st.seenHi[(delta-64)/64] |= uint64(1) << ((delta - 64) % 64)
 }
 
-func (st *flowSeqState) recordMissing(seq uint32) bool {
+func (s *Sink) clearFlowMissing(st *flowSeqState) {
+	if n := len(st.missing); n > 0 {
+		s.totalMissing -= n
+		if s.totalMissing < 0 {
+			s.totalMissing = 0
+		}
+	}
+	st.missing = nil
+	st.gapAge = 0
+}
+
+func (s *Sink) tripHorizon(st *flowSeqState) {
+	st.horizonExceeded = true
+	s.clearFlowMissing(st)
+	atomic.StoreUint32(&s.lossIndeterminate, 1)
+}
+
+func (s *Sink) recordMissing(st *flowSeqState, seq uint32, age uint64) bool {
 	if st.horizonExceeded {
+		return false
+	}
+	if st.missing != nil {
+		if _, exists := st.missing[seq]; exists {
+			if age > st.gapAge {
+				st.gapAge = age
+			}
+			return true
+		}
+	}
+	if len(st.missing) >= maxTrackedGaps || s.totalMissing >= maxTotalTrackedGaps {
+		s.tripHorizon(st)
 		return false
 	}
 	if st.missing == nil {
 		st.missing = make(map[uint32]struct{}, 8)
 	}
-	if _, exists := st.missing[seq]; exists {
-		return true
-	}
-	if len(st.missing) >= maxTrackedGaps {
-		st.horizonExceeded = true
-		return false
-	}
 	st.missing[seq] = struct{}{}
+	s.totalMissing++
+	if age > st.gapAge {
+		st.gapAge = age
+	}
 	return true
 }
 
-func (st *flowSeqState) recordExpiredBits(shift uint64) bool {
+func (s *Sink) recordExpiredBits(st *flowSeqState, shift uint64) bool {
 	if shift == 0 || st.horizonExceeded {
 		return !st.horizonExceeded
 	}
@@ -102,7 +130,7 @@ func (st *flowSeqState) recordExpiredBits(shift uint64) bool {
 			b := uint64(bits.TrailingZeros64(missingBits))
 			missingBits &= missingBits - 1
 			d := wStart + b
-			if !st.recordMissing(st.last - uint32(d)) {
+			if !s.recordMissing(st, st.last-uint32(d), d+shift) {
 				return false
 			}
 		}
@@ -134,25 +162,31 @@ func (st *flowSeqState) shiftWindow(shift uint64) {
 	st.seenHi[2] = nw[3]
 }
 
-func (st *flowSeqState) advanceSpan(shift uint64) bool {
+func (s *Sink) advanceSpanAndCheckGapAge(st *flowSeqState, shift uint64) {
 	if st.span < seqHalfSpace {
 		st.span += shift
 		if st.span >= seqHalfSpace {
 			st.span = seqHalfSpace
-			if len(st.missing) > 0 {
-				// Outstanding gaps have survived a full half-space wrap and can
-				// no longer be distinguished reliably from new sequence numbers.
-				st.horizonExceeded = true
-				st.missing = nil
-				return false
-			}
 		}
-	} else if len(st.missing) > 0 {
-		st.horizonExceeded = true
-		st.missing = nil
-		return false
 	}
-	return !st.horizonExceeded
+	if len(st.missing) == 0 || st.gapAge < seqHalfSpace {
+		return
+	}
+	// Tightly recheck actual ages of remaining tracked gaps before tripping
+	// half-space ambiguity (gapAge is an upper bound that does not shrink
+	// when older entries are deleted).
+	var maxAge uint64
+	for g := range st.missing {
+		age := uint64(st.last - g)
+		if age >= seqHalfSpace {
+			s.tripHorizon(st)
+			return
+		}
+		if age > maxAge {
+			maxAge = age
+		}
+	}
+	st.gapAge = maxAge
 }
 
 // Sink receives frames, validates integrity (XPFT magic + IEEE CRC32), tracks
@@ -177,7 +211,8 @@ type Sink struct {
 	activeEnd   int64 // atomic unix nanos
 
 	// Single-goroutine sequence tracking touched only inside Run/HandleFrame.
-	flowState []flowSeqState
+	flowState    []flowSeqState
+	totalMissing int
 
 	latMu sync.Mutex
 	lat   latHist
@@ -253,13 +288,11 @@ func (s *Sink) HandleFrame(frame []byte, rxNanos int64) {
 			atomic.AddUint64(&s.loss, uint64(sq))
 			if uint64(sq) >= seqWindowBits {
 				beyond := uint64(sq) - seqWindowBits + 1
-				if beyond > maxTrackedGaps {
-					st.horizonExceeded = true
-					atomic.StoreUint32(&s.lossIndeterminate, 1)
+				if beyond > maxTrackedGaps || uint64(s.totalMissing)+beyond > maxTotalTrackedGaps {
+					s.tripHorizon(st)
 				} else {
 					for k := uint64(0); k < beyond; k++ {
-						if !st.recordMissing(uint32(k)) {
-							atomic.StoreUint32(&s.lossIndeterminate, 1)
+						if !s.recordMissing(st, uint32(k), uint64(sq)-k) {
 							break
 						}
 					}
@@ -282,35 +315,35 @@ func (s *Sink) HandleFrame(frame []byte, rxNanos int64) {
 	diff := int32(sq - st.last)
 	switch {
 	case diff == 1:
+		if len(st.missing) > 0 {
+			st.gapAge++
+		}
 		if st.span >= seqWindowBits-1 && (st.seenHi[2]>>63) == 0 {
-			if !st.recordMissing(st.last - uint32(seqWindowBits-1)) {
-				atomic.StoreUint32(&s.lossIndeterminate, 1)
-			}
+			s.recordMissing(st, st.last-uint32(seqWindowBits-1), seqWindowBits)
 		}
 		st.seenHi[2] = (st.seenHi[2] << 1) | (st.seenHi[1] >> 63)
 		st.seenHi[1] = (st.seenHi[1] << 1) | (st.seenHi[0] >> 63)
 		st.seenHi[0] = (st.seenHi[0] << 1) | (st.seenMask >> 63)
 		st.seenMask = (st.seenMask << 1) | 1
 		st.last = sq
-		if !st.advanceSpan(1) {
-			atomic.StoreUint32(&s.lossIndeterminate, 1)
-		}
+		s.advanceSpanAndCheckGapAge(st, 1)
 	case diff > 1:
 		gap := uint64(diff - 1)
 		atomic.AddUint64(&s.loss, gap)
 		shift := uint64(diff)
-		if !st.recordExpiredBits(shift) {
-			atomic.StoreUint32(&s.lossIndeterminate, 1)
+		if len(st.missing) > 0 && !st.horizonExceeded {
+			st.gapAge += shift
 		}
+		s.recordExpiredBits(st, shift)
 		if shift > seqWindowBits && !st.horizonExceeded {
 			beyond := shift - seqWindowBits
-			if beyond > maxTrackedGaps || len(st.missing)+int(beyond) > maxTrackedGaps {
-				st.horizonExceeded = true
-				atomic.StoreUint32(&s.lossIndeterminate, 1)
+			if beyond > maxTrackedGaps ||
+				uint64(len(st.missing))+beyond > maxTrackedGaps ||
+				uint64(s.totalMissing)+beyond > maxTotalTrackedGaps {
+				s.tripHorizon(st)
 			} else {
 				for k := uint64(1); k <= beyond; k++ {
-					if !st.recordMissing(st.last + uint32(k)) {
-						atomic.StoreUint32(&s.lossIndeterminate, 1)
+					if !s.recordMissing(st, st.last+uint32(k), shift-k) {
 						break
 					}
 				}
@@ -318,14 +351,12 @@ func (s *Sink) HandleFrame(frame []byte, rxNanos int64) {
 		}
 		st.shiftWindow(shift)
 		st.last = sq
-		if !st.advanceSpan(shift) {
-			atomic.StoreUint32(&s.lossIndeterminate, 1)
-		}
+		s.advanceSpanAndCheckGapAge(st, shift)
 	case diff == 0:
 		atomic.AddUint64(&s.dup, 1)
 	default: // diff < 0: older sequence (including wrap-around)
 		delta := uint64(st.last - sq)
-		if delta < seqWindowBits {
+		if delta < seqWindowBits && delta <= st.span {
 			if st.hasBit(delta) {
 				atomic.AddUint64(&s.dup, 1)
 			} else {
@@ -337,15 +368,19 @@ func (s *Sink) HandleFrame(frame []byte, rxNanos int64) {
 			}
 		} else if _, ok := st.missing[sq]; ok {
 			delete(st.missing, sq)
+			s.totalMissing--
+			if len(st.missing) == 0 {
+				st.missing = nil
+				st.gapAge = 0
+			}
 			atomic.AddUint64(&s.reorder, 1)
 			decLoss(&s.loss)
-		} else if !st.horizonExceeded && st.span < seqHalfSpace && delta <= st.span {
+		} else if !st.horizonExceeded && delta < seqHalfSpace && delta <= st.span {
 			// Sequence is within the flow's tracked history, all aged-out gaps
 			// were recorded without overflow, and sq is not missing => duplicate.
 			atomic.AddUint64(&s.dup, 1)
 		} else {
-			st.horizonExceeded = true
-			atomic.StoreUint32(&s.lossIndeterminate, 1)
+			s.tripHorizon(st)
 			atomic.AddUint64(&s.reorder, 1)
 		}
 	}
