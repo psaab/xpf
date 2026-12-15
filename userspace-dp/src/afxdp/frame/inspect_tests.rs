@@ -1914,3 +1914,220 @@ fn parse_session_flow_truncated_v4_non_first_frag_marks_frag_flags_and_returns_n
     assert!(info.is_any_frag);
     assert!(!info.valid);
 }
+
+#[test]
+fn xdp_meta_wire_decodes_narrow_zone_and_ignores_reserved_padding_19859() {
+    fn encode_wire(wire: &UserspaceDpMetaWire) -> [u8; std::mem::size_of::<UserspaceDpMetaWire>()] {
+        let mut buf = [0u8; std::mem::size_of::<UserspaceDpMetaWire>()];
+        let src = unsafe {
+            std::slice::from_raw_parts(
+                (wire as *const UserspaceDpMetaWire).cast::<u8>(),
+                std::mem::size_of::<UserspaceDpMetaWire>(),
+            )
+        };
+        buf.copy_from_slice(src);
+        buf
+    }
+
+    // Case 1: zero ingress_zone with nonzero stale padding bytes at offsets 22..24.
+    let wire_zero = UserspaceDpMetaWire {
+        magic: USERSPACE_META_MAGIC,
+        version: USERSPACE_META_VERSION,
+        length: std::mem::size_of::<UserspaceDpMetaWire>() as u16,
+        ingress_ifindex: 12,
+        rx_queue_index: 3,
+        ingress_vlan_id: 100,
+        ingress_pcp: 5,
+        ingress_vlan_present: 1,
+        ingress_zone: 0,
+        ingress_zone_reserved: 0xDEAD,
+        routing_table: 42,
+        l3_offset: 18,
+        l4_offset: 38,
+        payload_offset: 58,
+        pkt_len: 128,
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_UDP,
+        tcp_flags: 0,
+        meta_flags: 0x01,
+        dscp: 46,
+        dscp_rewrite: 0xff,
+        tcp_flags_unknown: 0,
+        reserved: 0,
+        flow_src_port: 12345,
+        flow_dst_port: 53,
+        flow_src_addr: [10, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        flow_dst_addr: [10, 0, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        config_generation: 0x1122_3344_5566_7788,
+        fib_generation: 99,
+        fabric_ingress_ifindex: 777,
+    };
+    let decoded_zero =
+        decode_xdp_meta_bytes(&encode_wire(&wire_zero)).expect("valid zero-zone wire meta");
+    assert_eq!(
+        decoded_zero.ingress_zone, 0,
+        "stale reserved padding at offsets 22..24 must not pollute zero ingress_zone"
+    );
+    assert_eq!(decoded_zero.routing_table, 42);
+    assert_eq!(decoded_zero.l3_offset, 18);
+    assert_eq!(decoded_zero.pkt_len, 128);
+    assert_eq!(decoded_zero.config_generation, 0x1122_3344_5566_7788);
+    assert_eq!(decoded_zero.fib_generation, 99);
+    assert_eq!(decoded_zero.fabric_ingress_ifindex, 777);
+
+    // Case 2: narrow nonzero ingress_zone with nonzero stale padding bytes at offsets 22..24.
+    let mut wire_narrow = wire_zero;
+    wire_narrow.ingress_zone = 0x1234;
+    wire_narrow.ingress_zone_reserved = 0xBEEF;
+    let decoded_narrow =
+        decode_xdp_meta_bytes(&encode_wire(&wire_narrow)).expect("valid narrow-zone wire meta");
+    assert_eq!(
+        decoded_narrow.ingress_zone, 0x1234,
+        "narrow wire u16 ingress_zone must widen cleanly while ignoring reserved padding"
+    );
+    assert_eq!(decoded_narrow.routing_table, 42);
+    assert_eq!(decoded_narrow.flow_src_port, 12345);
+    assert_eq!(decoded_narrow.flow_dst_port, 53);
+
+    // Case 3: synthetic worker metadata still supports full-width u32 zone IDs (> u16::MAX).
+    let synthetic = UserspaceDpMeta {
+        ingress_zone: 0x0001_0005,
+        ..decoded_narrow
+    };
+    assert_eq!(synthetic.ingress_zone, 0x0001_0005);
+}
+
+#[test]
+fn xdp_meta_wire_matches_shim_producer_offsets_and_field_widths_19859() {
+    #[derive(Debug, PartialEq, Eq)]
+    struct FieldLayout {
+        name: String,
+        offset: usize,
+        width: usize,
+    }
+
+    fn parse_repr_c_struct_layout(src: &str, struct_name: &str) -> Result<(Vec<FieldLayout>, usize), String> {
+        let header = format!("struct {struct_name} {{");
+        let after = src
+            .split_once(&header)
+            .ok_or_else(|| format!("missing `{header}`"))?
+            .1;
+        let body = after
+            .split_once("\n}")
+            .ok_or_else(|| format!("unterminated `{struct_name}`"))?
+            .0;
+
+        let mut fields = Vec::new();
+        let mut offset = 0usize;
+        let mut max_align = 1usize;
+
+        for raw_line in body.lines() {
+            let line = raw_line.split("//").next().unwrap_or("").trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let stripped = line
+                .strip_prefix("pub(in crate::afxdp) ")
+                .or_else(|| line.strip_prefix("pub(super) "))
+                .or_else(|| line.strip_prefix("pub(crate) "))
+                .or_else(|| line.strip_prefix("pub "))
+                .unwrap_or(line);
+            let Some((name, ty_raw)) = stripped.split_once(':') else {
+                continue;
+            };
+            let name = name.trim().to_string();
+            let ty = ty_raw.trim().trim_end_matches(',').trim();
+            let (width, align) = match ty {
+                "u8" | "i8" => (1, 1),
+                "u16" | "i16" => (2, 2),
+                "u32" | "i32" => (4, 4),
+                "u64" | "i64" => (8, 8),
+                "[u8; 16]" => (16, 1),
+                other => return Err(format!("unsupported field type `{other}` on `{name}`")),
+            };
+            max_align = max_align.max(align);
+            offset = (offset + align - 1) & !(align - 1);
+            fields.push(FieldLayout {
+                name,
+                offset,
+                width,
+            });
+            offset += width;
+        }
+        let total_size = (offset + max_align - 1) & !(max_align - 1);
+        Ok((fields, total_size))
+    }
+
+    fn verify_wire_parity(producer_src: &str, consumer_src: &str) -> Result<(), String> {
+        let (producer_fields, producer_size) =
+            parse_repr_c_struct_layout(producer_src, "UserspaceDpMeta")?;
+        let (consumer_fields, consumer_size) =
+            parse_repr_c_struct_layout(consumer_src, "UserspaceDpMetaWire")?;
+        if producer_size != consumer_size {
+            return Err(format!(
+                "total size mismatch: producer={producer_size}, consumer={consumer_size}"
+            ));
+        }
+        for pf in &producer_fields {
+            // The final reserved tail word in the shim (`reserved2`) is mapped to
+            // `fabric_ingress_ifindex` at the same offset and width in the consumer.
+            let consumer_name = if pf.name == "reserved2" {
+                "fabric_ingress_ifindex"
+            } else {
+                pf.name.as_str()
+            };
+            let Some(cf) = consumer_fields.iter().find(|f| f.name == consumer_name) else {
+                return Err(format!(
+                    "consumer missing field `{consumer_name}` (producer `{}`)",
+                    pf.name
+                ));
+            };
+            if pf.offset != cf.offset || pf.width != cf.width {
+                return Err(format!(
+                    "field `{}` mismatch: producer=(offset {}, width {}), consumer=(offset {}, width {})",
+                    pf.name, pf.offset, pf.width, cf.offset, cf.width
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let shim_src = std::fs::read_to_string(repo_root.join("userspace-xdp/src/lib.rs"))
+        .expect("read userspace-xdp/src/lib.rs");
+    let worker_types_src =
+        std::fs::read_to_string(repo_root.join("userspace-dp/src/afxdp/types/mod.rs"))
+            .expect("read userspace-dp/src/afxdp/types/mod.rs");
+
+    verify_wire_parity(&shim_src, &worker_types_src)
+        .expect("UserspaceDpMetaWire must match shim UserspaceDpMeta offsets and field widths");
+
+    // Negative parity fixture (#19859): widening ONLY `ingress_zone` from `u16` to `u32`
+    // while removing `ingress_zone_reserved` preserves total size (96) and `routing_table`
+    // offset (24), yet the parity check MUST reject the field-width divergence.
+    let mutated_consumer = worker_types_src
+        .replace(
+            "pub(in crate::afxdp) ingress_zone: u16,\n    pub(in crate::afxdp) ingress_zone_reserved: u16,",
+            "pub(in crate::afxdp) ingress_zone: u32,",
+        );
+    assert_ne!(mutated_consumer, worker_types_src, "fixture mutation must apply");
+    let (mut_fields, mut_size) =
+        parse_repr_c_struct_layout(&mutated_consumer, "UserspaceDpMetaWire")
+            .expect("parse mutated wire struct");
+    assert_eq!(mut_size, 96, "mutated fixture retains 96-byte total size");
+    assert_eq!(
+        mut_fields
+            .iter()
+            .find(|f| f.name == "routing_table")
+            .unwrap()
+            .offset,
+        24,
+        "mutated fixture retains routing_table offset 24"
+    );
+    let err = verify_wire_parity(&shim_src, &mutated_consumer)
+        .expect_err("parity checker must reject ingress_zone width divergence despite matching size and offsets");
+    assert!(
+        err.contains("ingress_zone") && err.contains("width 2") && err.contains("width 4"),
+        "unexpected mismatch diagnostic: {err}"
+    );
+}

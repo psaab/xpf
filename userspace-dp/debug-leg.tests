@@ -498,6 +498,8 @@ xpf-userspace-dp	afxdp::frame::inspect::inspect_iplen_tests::v6_ah_tcp_session_f
 xpf-userspace-dp	afxdp::frame::inspect::inspect_iplen_tests::v6_distrusted_l3_stamp_does_not_reuse_stale_relative_l4
 xpf-userspace-dp	afxdp::frame::inspect::inspect_iplen_tests::v6_payload_len_zero_with_fake_tcp_ports_returns_none
 xpf-userspace-dp	afxdp::frame::inspect::inspect_iplen_tests::v6_well_formed_udp_parses_ports_normally
+xpf-userspace-dp	afxdp::frame::inspect::inspect_iplen_tests::xdp_meta_wire_decodes_narrow_zone_and_ignores_reserved_padding_19859
+xpf-userspace-dp	afxdp::frame::inspect::inspect_iplen_tests::xdp_meta_wire_matches_shim_producer_offsets_and_field_widths_19859
 xpf-userspace-dp	afxdp::frame::prop_tests::inspect::parse_meta_independence
 xpf-userspace-dp	afxdp::frame::prop_tests::inspect::parse_no_panic_on_garbage
 xpf-userspace-dp	afxdp::frame::prop_tests::inspect::parse_no_panic_on_mangled_ext_chains

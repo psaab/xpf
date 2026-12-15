@@ -3371,18 +3371,14 @@ pub(in crate::afxdp) fn parse_packet_destination_from_frame(
     }
 }
 
-pub(in crate::afxdp) fn try_parse_metadata(
-    area: &MmapArea,
-    desc: XdpDesc,
-) -> Option<UserspaceDpMeta> {
-    let meta_len = std::mem::size_of::<UserspaceDpMeta>();
-    if (desc.addr as usize) < meta_len {
+#[inline]
+pub(in crate::afxdp) fn decode_xdp_meta_bytes(bytes: &[u8]) -> Option<UserspaceDpMeta> {
+    let meta_len = std::mem::size_of::<UserspaceDpMetaWire>();
+    if bytes.len() != meta_len {
         return None;
     }
-    let meta_offset = (desc.addr as usize).checked_sub(meta_len)?;
-    let bytes = area.slice(meta_offset, meta_len)?;
     // ptr::read_unaligned: bytes is &[u8] with no alignment guarantee;
-    // dereferencing as *const UserspaceDpMeta directly would be UB on
+    // dereferencing as *const UserspaceDpMetaWire directly would be UB on
     // architectures that fault on misaligned loads (the x86 host happens
     // to tolerate it but it's still UB and a portability footgun).
     //
@@ -3394,14 +3390,31 @@ pub(in crate::afxdp) fn try_parse_metadata(
     // invariant, the measurement, and the cost of making it explicit. Do not
     // "reconcile" the two by weakening this side to a plain deref — this side
     // is the one with no alignment guarantee to lose.
-    let meta = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const UserspaceDpMeta) };
-    if meta.magic != USERSPACE_META_MAGIC || meta.version != USERSPACE_META_VERSION {
+    //
+    // #19859: decode through `UserspaceDpMetaWire` (narrow `u16` `ingress_zone`
+    // plus 2 reserved bytes) and widen into `UserspaceDpMeta` so indeterminate
+    // shim padding bytes at offsets 22..24 cannot leak into `ingress_zone: u32`.
+    let wire = unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const UserspaceDpMetaWire) };
+    if wire.magic != USERSPACE_META_MAGIC || wire.version != USERSPACE_META_VERSION {
         return None;
     }
-    if meta.length as usize != meta_len {
+    if wire.length as usize != meta_len {
         return None;
     }
-    Some(meta)
+    Some(UserspaceDpMeta::from(wire))
+}
+
+pub(in crate::afxdp) fn try_parse_metadata(
+    area: &MmapArea,
+    desc: XdpDesc,
+) -> Option<UserspaceDpMeta> {
+    let meta_len = std::mem::size_of::<UserspaceDpMetaWire>();
+    if (desc.addr as usize) < meta_len {
+        return None;
+    }
+    let meta_offset = (desc.addr as usize).checked_sub(meta_len)?;
+    let bytes = area.slice(meta_offset, meta_len)?;
+    decode_xdp_meta_bytes(bytes)
 }
 
 #[cfg(test)]

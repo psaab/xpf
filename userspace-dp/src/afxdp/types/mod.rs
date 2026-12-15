@@ -249,6 +249,108 @@ const _: [(); 40] = [(); std::mem::offset_of!(UserspaceDpMeta, dscp)];
 const _: [(); 42] = [(); std::mem::offset_of!(UserspaceDpMeta, tcp_flags_unknown)];
 const _: [(); 80] = [(); std::mem::offset_of!(UserspaceDpMeta, config_generation)];
 
+/// Wire-format view of the 96-byte AF_XDP metadata prefix written by the
+/// BPF shim (`userspace-xdp/src/lib.rs::UserspaceDpMeta`) (#19859).
+///
+/// The shim writes a narrow `u16` `ingress_zone` at offset 20 followed by
+/// two padding bytes (`22..24`) before `routing_table: u32` at offset 24.
+/// Decoding wire bytes through `UserspaceDpMetaWire` and widening into
+/// [`UserspaceDpMeta`] ensures those reserved bytes can never corrupt the
+/// worker's full-width `u32` `ingress_zone` while preserving full-width
+/// synthetic metadata inside the worker.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(in crate::afxdp) struct UserspaceDpMetaWire {
+    pub(in crate::afxdp) magic: u32,
+    pub(in crate::afxdp) version: u16,
+    pub(in crate::afxdp) length: u16,
+    pub(in crate::afxdp) ingress_ifindex: u32,
+    pub(in crate::afxdp) rx_queue_index: u32,
+    pub(in crate::afxdp) ingress_vlan_id: u16,
+    pub(in crate::afxdp) ingress_pcp: u8,
+    pub(in crate::afxdp) ingress_vlan_present: u8,
+    pub(in crate::afxdp) ingress_zone: u16,
+    pub(in crate::afxdp) ingress_zone_reserved: u16,
+    pub(in crate::afxdp) routing_table: u32,
+    pub(in crate::afxdp) l3_offset: u16,
+    pub(in crate::afxdp) l4_offset: u16,
+    pub(in crate::afxdp) payload_offset: u16,
+    pub(in crate::afxdp) pkt_len: u16,
+    pub(in crate::afxdp) addr_family: u8,
+    pub(in crate::afxdp) protocol: u8,
+    pub(in crate::afxdp) tcp_flags: u8,
+    pub(in crate::afxdp) meta_flags: u8,
+    pub(in crate::afxdp) dscp: u8,
+    pub(in crate::afxdp) dscp_rewrite: u8,
+    pub(in crate::afxdp) tcp_flags_unknown: u8,
+    pub(in crate::afxdp) reserved: u8,
+    pub(in crate::afxdp) flow_src_port: u16,
+    pub(in crate::afxdp) flow_dst_port: u16,
+    pub(in crate::afxdp) flow_src_addr: [u8; 16],
+    pub(in crate::afxdp) flow_dst_addr: [u8; 16],
+    pub(in crate::afxdp) config_generation: u64,
+    pub(in crate::afxdp) fib_generation: u32,
+    pub(in crate::afxdp) fabric_ingress_ifindex: u32,
+}
+
+const fn field_width<T, F>(_: fn(&T) -> &F) -> usize {
+    std::mem::size_of::<F>()
+}
+
+const _: [(); 96] = [(); std::mem::size_of::<UserspaceDpMetaWire>()];
+const _: [(); 8] = [(); std::mem::align_of::<UserspaceDpMetaWire>()];
+const _: [(); 18] = [(); std::mem::offset_of!(UserspaceDpMetaWire, ingress_pcp)];
+const _: [(); 19] = [(); std::mem::offset_of!(UserspaceDpMetaWire, ingress_vlan_present)];
+const _: [(); 20] = [(); std::mem::offset_of!(UserspaceDpMetaWire, ingress_zone)];
+const _: [(); 22] = [(); std::mem::offset_of!(UserspaceDpMetaWire, ingress_zone_reserved)];
+const _: [(); 24] = [(); std::mem::offset_of!(UserspaceDpMetaWire, routing_table)];
+const _: [(); 36] = [(); std::mem::offset_of!(UserspaceDpMetaWire, addr_family)];
+const _: [(); 40] = [(); std::mem::offset_of!(UserspaceDpMetaWire, dscp)];
+const _: [(); 42] = [(); std::mem::offset_of!(UserspaceDpMetaWire, tcp_flags_unknown)];
+const _: [(); 80] = [(); std::mem::offset_of!(UserspaceDpMetaWire, config_generation)];
+const _: [(); 2] = [(); field_width(|m: &UserspaceDpMetaWire| &m.ingress_zone)];
+const _: [(); 2] = [(); field_width(|m: &UserspaceDpMetaWire| &m.ingress_zone_reserved)];
+const _: [(); 4] = [(); field_width(|m: &UserspaceDpMetaWire| &m.routing_table)];
+const _: [(); 4] = [(); field_width(|m: &UserspaceDpMeta| &m.ingress_zone)];
+
+impl From<UserspaceDpMetaWire> for UserspaceDpMeta {
+    #[inline]
+    fn from(wire: UserspaceDpMetaWire) -> Self {
+        Self {
+            magic: wire.magic,
+            version: wire.version,
+            length: wire.length,
+            ingress_ifindex: wire.ingress_ifindex,
+            rx_queue_index: wire.rx_queue_index,
+            ingress_vlan_id: wire.ingress_vlan_id,
+            ingress_pcp: wire.ingress_pcp,
+            ingress_vlan_present: wire.ingress_vlan_present,
+            // #19859: widen narrow wire u16 zone and ignore reserved padding bytes.
+            ingress_zone: u32::from(wire.ingress_zone),
+            routing_table: wire.routing_table,
+            l3_offset: wire.l3_offset,
+            l4_offset: wire.l4_offset,
+            payload_offset: wire.payload_offset,
+            pkt_len: wire.pkt_len,
+            addr_family: wire.addr_family,
+            protocol: wire.protocol,
+            tcp_flags: wire.tcp_flags,
+            meta_flags: wire.meta_flags,
+            dscp: wire.dscp,
+            dscp_rewrite: wire.dscp_rewrite,
+            tcp_flags_unknown: wire.tcp_flags_unknown,
+            reserved: wire.reserved,
+            flow_src_port: wire.flow_src_port,
+            flow_dst_port: wire.flow_dst_port,
+            flow_src_addr: wire.flow_src_addr,
+            flow_dst_addr: wire.flow_dst_addr,
+            config_generation: wire.config_generation,
+            fib_generation: wire.fib_generation,
+            fabric_ingress_ifindex: wire.fabric_ingress_ifindex,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct ForwardPacketMeta {
