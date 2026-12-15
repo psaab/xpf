@@ -225,7 +225,7 @@ type cgnatLoopHooks struct {
 	drainTick   <-chan time.Time
 	interimTick <-chan time.Time
 	syncTick    <-chan time.Time
-	onImport    func([]dpuserspace.PBABlockSyncWire)
+	onImport    func(pbaImportBatch)
 	onNudge     func()
 	onDrain     func()
 	onInterim   func(context.Context)

@@ -104,8 +104,8 @@ func TestCGNATInterimExportDoesNotBlockHAReplicationAndSingleFlights19874(t *tes
 		drainTick:   drainTick,
 		interimTick: interimTick,
 		syncTick:    syncTick,
-		onImport: func(leases []dpuserspace.PBABlockSyncWire) {
-			importDone <- len(leases)
+		onImport: func(batch pbaImportBatch) {
+			importDone <- len(batch.leases)
 		},
 		onNudge: func() {
 			nudgeDone <- struct{}{}
