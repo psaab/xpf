@@ -18,6 +18,37 @@ async function apiGet(path) {
   return j;
 }
 
+// fetchHealth parses structured /health payloads even on HTTP 503 so degraded
+// daemon states (compile failure, config persist failure, apply debt) reach
+// the dashboard banner instead of being discarded as transport errors (#19765).
+async function fetchHealth() {
+  try {
+    const r = await fetch('/health', { cache: 'no-store', credentials: 'same-origin' });
+    if (r.ok || r.status === 503) {
+      let j = null;
+      try { j = await r.json(); } catch (_) { j = null; }
+      if (j && typeof j === 'object') {
+        const data = Object.prototype.hasOwnProperty.call(j, 'data') ? j.data : j;
+        if (data && typeof data === 'object' && typeof data.status === 'string') {
+          return {
+            available: true,
+            httpStatus: r.status,
+            status: data.status,
+            error: typeof j.error === 'string' ? j.error : '',
+            data,
+          };
+        }
+      }
+      if (r.status === 503) {
+        return { available: true, httpStatus: 503, status: 'degraded', error: 'HTTP 503', data: null };
+      }
+    }
+    return { available: false, reason: 'HTTP ' + r.status };
+  } catch (err) {
+    return { available: false, reason: (err && err.message) ? err.message : 'request failed' };
+  }
+}
+
 function human(v, unit) {
   v = Number(v) || 0;
   if (v >= 1e9) return (v / 1e9).toFixed(2) + ' G' + unit;
@@ -145,15 +176,23 @@ function renderSystem(st, health, vrrp) {
     ]);
   }
   const deg = $('degraded');
-  if (health && health.status && health.status !== 'ok') {
+  if (!health || health.available === false) {
     deg.hidden = false;
-    deg.textContent = 'Health status: ' + health.status;
+    deg.className = 'notice';
+    deg.textContent = 'Health status: unavailable' + (health && health.reason ? ' (' + health.reason + ')' : '');
+  } else if (health.status && health.status !== 'ok') {
+    deg.hidden = false;
+    deg.className = 'notice bad';
+    deg.textContent = 'Health status: ' + health.status + (health.error ? ' — ' + health.error : '');
   } else {
     deg.hidden = true;
+    deg.className = 'notice bad';
+    deg.textContent = '';
   }
   const rows = [];
-  if (health) {
-    const rgs = health.redundancy_groups || health.cluster_rgs || [];
+  const healthData = health && health.data ? health.data : health;
+  if (healthData) {
+    const rgs = healthData.redundancy_groups || healthData.cluster_rgs || [];
     for (const rg of rgs) {
       const tr = el('tr');
       tr.appendChild(td('RG ' + (rg.id !== undefined ? rg.id : rg.rg_id), 'mono'));
@@ -314,7 +353,7 @@ function renderRouting(bgp, ospf, routes) {
 async function pollFast() {
   const [st, health, ifs, rates, vrrp] = await Promise.allSettled([
     apiGet('/api/v1/status'),
-    apiGet('/health'),
+    fetchHealth(),
     apiGet('/api/v1/interfaces'),
     apiGet('/api/v1/rates?window=' + encodeURIComponent(activeWindow)),
     apiGet('/api/v1/security/vrrp'),
@@ -324,7 +363,7 @@ async function pollFast() {
 
   renderSystem(
     st.status === 'fulfilled' ? st.value : null,
-    health.status === 'fulfilled' ? health.value : null,
+    health.status === 'fulfilled' ? health.value : { available: false, reason: 'request failed' },
     vrrp.status === 'fulfilled' ? vrrp.value : null,
   );
   if (ifs.status === 'fulfilled' && Array.isArray(ifs.value)) interfaces = ifs.value;

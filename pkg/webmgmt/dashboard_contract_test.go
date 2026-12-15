@@ -1,0 +1,55 @@
+package webmgmt
+
+import (
+	"strings"
+	"testing"
+)
+
+func readEmbeddedWebUI(t *testing.T, name string) string {
+	t.Helper()
+	b, err := webuiFS.ReadFile("webui/" + name)
+	if err != nil {
+		t.Fatalf("read embedded webui/%s: %v", name, err)
+	}
+	return string(b)
+}
+
+func TestDashboardStrictCSPSafety(t *testing.T) {
+	html := readEmbeddedWebUI(t, "index.html")
+	js := readEmbeddedWebUI(t, "app.js")
+	css := readEmbeddedWebUI(t, "style.css")
+
+	for _, bad := range []string{"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"} {
+		if strings.Contains(js, bad) {
+			t.Errorf("app.js must not use CSP/XSS-unsafe sink %q", bad)
+		}
+	}
+	for _, bad := range []string{"<style", "onclick=", "onload=", "onerror=", "javascript:"} {
+		if strings.Contains(strings.ToLower(html), bad) {
+			t.Errorf("index.html must not contain inline handler/style %q", bad)
+		}
+	}
+	for _, bad := range []string{"https://", "http://cdn", "url(http"} {
+		if strings.Contains(strings.ToLower(css), bad) {
+			t.Errorf("style.css must not reference external URL %q", bad)
+		}
+	}
+}
+
+func TestDashboardHealthDegradation503Contract_19765(t *testing.T) {
+	js := readEmbeddedWebUI(t, "app.js")
+
+	if strings.Contains(js, "apiGet('/health')") {
+		t.Fatalf("pollFast still uses apiGet('/health'), which rejects HTTP 503 degraded payloads before JSON parsing (#19765)")
+	}
+	for _, want := range []string{
+		"async function fetchHealth()",
+		"r.status === 503",
+		"Health status: unavailable",
+		"Health status: ' + health.status",
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("app.js missing #19765 health degradation contract fragment %q", want)
+		}
+	}
+}
