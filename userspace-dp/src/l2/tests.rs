@@ -708,6 +708,7 @@ fn l2_bvi_unicast_arp_refresh_reflection_guard_ndp_ns_and_untagged_pvid() {
     ucast_arp[0..6].copy_from_slice(&bvi_mac);
     match evaluate_l2_ingress(&state, &runtime, 10, 50, &ucast_arp, 2_000, |_| true) {
         L2IngressAction::BviControlReply {
+            irb_ifindex: _,
             reply,
             learned_neighbor,
         } => {

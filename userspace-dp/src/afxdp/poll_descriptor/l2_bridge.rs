@@ -22,7 +22,7 @@ use crate::l2::{
 use std::sync::atomic::Ordering;
 
 /// Outcome of inspecting an incoming descriptor against the L2 bridge-domain table.
-pub(super) enum L2PollOutcome {
+pub(in crate::afxdp) enum L2PollOutcome {
     /// Port+VLAN is not a member of any bridge domain: continue normal L3 pipeline.
     NotBridged,
     /// Frame was handled (switched, flooded, ARP/NDP-replied, or dropped): caller recycles descriptor.
@@ -128,9 +128,10 @@ pub(super) fn record_bvi_neighbor_hint(
 /// Evaluate L2 ingress on a worker binding when `forwarding.l2.has_bridge_domains` is true.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-pub(super) fn try_handle_l2_ingress(
+pub(in crate::afxdp) fn try_handle_l2_ingress(
     left: &mut [BindingWorker],
     ingress_ifindex: i32,
+    ingress_queue_id: u32,
     ingress_tx_pipeline: &mut WorkerTxPipeline,
     ingress_live: &BindingLiveState,
     right: &mut [BindingWorker],
@@ -139,6 +140,7 @@ pub(super) fn try_handle_l2_ingress(
     now_ns: u64,
     now_secs: u64,
     batch_ha: &super::batch_memo::BatchHaTable<'_>,
+    obs_batch: &super::observability::PollBatchObs<'_>,
     worker_ctx: &WorkerContext<'_>,
 ) -> L2PollOutcome {
     let ha_active = |rg: i32| -> bool {
@@ -197,9 +199,12 @@ pub(super) fn try_handle_l2_ingress(
             L2PollOutcome::Consumed
         }
         L2IngressAction::BviControlReply {
+            irb_ifindex,
             reply,
             learned_neighbor,
         } => {
+            obs_batch.capture_bvi_in(irb_ifindex, ingress_queue_id, raw_frame);
+            obs_batch.capture_bvi_out(irb_ifindex, ingress_queue_id, reply.frame_bytes.as_slice());
             if let Some(hint) = learned_neighbor {
                 record_bvi_neighbor_hint(worker_ctx, hint);
             }
@@ -220,10 +225,16 @@ pub(super) fn try_handle_l2_ingress(
             bvi_punt,
         } => {
             if let Some(punt) = bvi_punt {
+                obs_batch.capture_bvi_in(punt.irb_ifindex, ingress_queue_id, raw_frame);
                 if let Some(hint) = punt.learned_neighbor {
                     record_bvi_neighbor_hint(worker_ctx, hint);
                 }
                 if let Some(reply) = punt.control_reply {
+                    obs_batch.capture_bvi_out(
+                        punt.irb_ifindex,
+                        ingress_queue_id,
+                        reply.frame_bytes.as_slice(),
+                    );
                     let _ = enqueue_l2_tx_target_split(
                         left,
                         ingress_ifindex,
@@ -286,7 +297,11 @@ pub(super) fn try_handle_l2_ingress(
             irb_ifindex,
             untagged_frame,
             ..
-        } => handle_bvi_terminate_arp_local(worker_ctx, irb_ifindex, raw_frame, untagged_frame),
+        } => {
+            let cap_slice = untagged_frame.as_deref().unwrap_or(raw_frame);
+            obs_batch.capture_bvi_in(irb_ifindex, ingress_queue_id, cap_slice);
+            handle_bvi_terminate_arp_local(worker_ctx, irb_ifindex, raw_frame, untagged_frame)
+        }
     }
 }
 
@@ -507,6 +522,14 @@ pub(in crate::afxdp) fn dispatch_l3_to_bvi_forward(
             |rg| forwarding.l2_runtime.is_rg_active_at(rg, now_secs),
         ) {
             L3ToBviAction::UnicastTx(target) => {
+                crate::afxdp::capture::capture_bvi_out(
+                    ingress_binding.telemetry.observability.as_deref(),
+                    ingress_binding.worker_id,
+                    ingress_binding.queue_id,
+                    irb_ifindex,
+                    bytes,
+                    now_ns,
+                );
                 let _ = enqueue_l2_tx_target_split(
                     left,
                     ingress_binding.ifindex,
@@ -521,10 +544,7 @@ pub(in crate::afxdp) fn dispatch_l3_to_bvi_forward(
                 bd_id, remote_vtep, ..
             } => {
                 let ha_check = |rg: i32| forwarding.l2_runtime.is_rg_active_at(rg, now_secs);
-                if let Err(crate::l2::vxlan::VxlanEncapError::MtuExceeded {
-                    effective_inner_mtu,
-                    ..
-                }) = super::vxlan_stage::encap_and_enqueue_vxlan_target(
+                match super::vxlan_stage::encap_and_enqueue_vxlan_target(
                     left,
                     ingress_binding.ifindex,
                     &mut ingress_binding.tx_pipeline,
@@ -538,22 +558,39 @@ pub(in crate::afxdp) fn dispatch_l3_to_bvi_forward(
                     false,
                     &ha_check,
                 ) {
-                    super::vxlan_stage::emit_vxlan_pmtu_icmp(
-                        ingress_binding,
-                        ingress_area,
-                        request,
+                    Ok(()) => {
+                        crate::afxdp::capture::capture_bvi_out(
+                            ingress_binding.telemetry.observability.as_deref(),
+                            ingress_binding.worker_id,
+                            ingress_binding.queue_id,
+                            irb_ifindex,
+                            bytes,
+                            now_ns,
+                        );
+                    }
+                    Err(crate::l2::vxlan::VxlanEncapError::MtuExceeded {
                         effective_inner_mtu,
-                        forwarding,
-                        now_secs,
-                    );
+                        ..
+                    }) => {
+                        super::vxlan_stage::emit_vxlan_pmtu_icmp(
+                            ingress_binding,
+                            ingress_area,
+                            request,
+                            effective_inner_mtu,
+                            forwarding,
+                            now_secs,
+                        );
+                    }
+                    Err(_) => {}
                 }
             }
             L3ToBviAction::FloodTx {
                 targets,
                 vxlan_targets,
             } => {
+                let mut any_sent = false;
                 for target in targets {
-                    let _ = enqueue_l2_tx_target_split(
+                    if enqueue_l2_tx_target_split(
                         left,
                         ingress_binding.ifindex,
                         &mut ingress_binding.tx_pipeline,
@@ -561,7 +598,9 @@ pub(in crate::afxdp) fn dispatch_l3_to_bvi_forward(
                         right,
                         &forwarding.l2_runtime,
                         target,
-                    );
+                    ) {
+                        any_sent = true;
+                    }
                 }
                 let ha_check = |rg: i32| forwarding.l2_runtime.is_rg_active_at(rg, now_secs);
                 let mut min_vxlan_inner_mtu: Option<usize> = None;
@@ -594,9 +633,17 @@ pub(in crate::afxdp) fn dispatch_l3_to_bvi_forward(
                         Err(_) => {}
                     }
                 }
-                if !any_vxlan_sent
-                    && let Some(inner_mtu) = min_vxlan_inner_mtu
-                {
+                if any_sent || any_vxlan_sent {
+                    crate::afxdp::capture::capture_bvi_out(
+                        ingress_binding.telemetry.observability.as_deref(),
+                        ingress_binding.worker_id,
+                        ingress_binding.queue_id,
+                        irb_ifindex,
+                        bytes,
+                        now_ns,
+                    );
+                }
+                if !any_vxlan_sent && let Some(inner_mtu) = min_vxlan_inner_mtu {
                     super::vxlan_stage::emit_vxlan_pmtu_icmp(
                         ingress_binding,
                         ingress_area,

@@ -1351,8 +1351,8 @@ fn wall_clock_unix_ns() -> (u64, u32) {
 mod encode;
 
 pub(in crate::afxdp) use encode::{
-    capture_tunnel_inner_out, capture_tx_exact_local_batch, capture_tx_exact_prepared_batch,
-    capture_tx_local_batch, capture_tx_prepared_batch,
+    capture_bvi_in, capture_bvi_out, capture_tunnel_inner_out, capture_tx_exact_local_batch,
+    capture_tx_exact_prepared_batch, capture_tx_local_batch, capture_tx_prepared_batch,
 };
 #[allow(unused_imports)]
 pub(crate) use encode::{encode_pcap, encode_pcapng, format_ip_bytes, parse_proto_filter};
@@ -1360,3 +1360,7 @@ pub(crate) use encode::{encode_pcap, encode_pcapng, format_ip_bytes, parse_proto
 #[cfg(test)]
 #[path = "capture_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "capture_bvi_19812_tests.rs"]
+mod bvi_19812_tests;

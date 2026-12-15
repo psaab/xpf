@@ -49,13 +49,13 @@ mod forwarding_groups_stage;
 #[cfg(test)]
 mod forwarding_groups_stage_tests;
 mod lb_stage;
-mod observability;
+pub(in crate::afxdp) mod observability;
 mod flowless_verdict;
 pub(in crate::afxdp) mod frag_assoc;
 mod hit_policy;
 mod host_inbound_policy;
 pub(in crate::afxdp) mod l2_bridge;
-mod vxlan_stage;
+pub(in crate::afxdp) mod vxlan_stage;
 mod nat64_icmp_error;
 pub(in crate::afxdp) mod nat_exception;
 pub(in crate::afxdp) use nat_exception::source_nat_decision_for_flow;
@@ -1428,6 +1428,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     match l2_bridge::try_handle_l2_ingress(
                         left,
                         binding.ifindex,
+                        binding.queue_id,
                         &mut binding.tx_pipeline,
                         &binding.live,
                         right,
@@ -1436,6 +1437,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         now_ns,
                         now_secs,
                         &batch_ha,
+                        &obs_batch,
                         worker_ctx,
                     ) {
                         l2_bridge::L2PollOutcome::NotBridged => {}
@@ -1672,6 +1674,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     match vxlan_stage::try_handle_vxlan_ingress(
                         left,
                         binding.ifindex,
+                        binding.queue_id,
                         &mut binding.tx_pipeline,
                         &binding.live,
                         right,
@@ -1681,6 +1684,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         now_ns,
                         now_secs,
                         &batch_ha,
+                        &obs_batch,
                         worker_ctx,
                     ) {
                         l2_bridge::L2PollOutcome::NotBridged => {}

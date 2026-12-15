@@ -231,9 +231,10 @@ pub(super) fn encap_and_enqueue_vxlan_target(
 /// untouched!
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-pub(super) fn try_handle_vxlan_ingress(
+pub(in crate::afxdp) fn try_handle_vxlan_ingress(
     left: &mut [BindingWorker],
     ingress_ifindex: i32,
+    ingress_queue_id: u32,
     ingress_tx_pipeline: &mut WorkerTxPipeline,
     ingress_live: &BindingLiveState,
     right: &mut [BindingWorker],
@@ -243,6 +244,7 @@ pub(super) fn try_handle_vxlan_ingress(
     now_ns: u64,
     now_secs: u64,
     batch_ha: &super::batch_memo::BatchHaTable<'_>,
+    obs_batch: &super::observability::PollBatchObs<'_>,
     worker_ctx: &WorkerContext<'_>,
 ) -> L2PollOutcome {
     let forwarding = worker_ctx.forwarding;
@@ -282,18 +284,26 @@ pub(super) fn try_handle_vxlan_ingress(
             irb_ifindex,
             untagged_frame,
             ..
-        } => handle_bvi_terminate_arp(worker_ctx, irb_ifindex, untagged_frame),
+        } => {
+            obs_batch.capture_bvi_in(irb_ifindex, ingress_queue_id, &untagged_frame);
+            handle_bvi_terminate_arp(worker_ctx, irb_ifindex, untagged_frame)
+        }
         VxlanDecapAction::BviOverlayReply {
+            irb_ifindex,
             bd_id,
             remote_vtep,
             reply_inner_frame,
             learned_neighbor,
             ..
         } => {
+            if obs_batch.capture_armed() {
+                let inner_eth = crate::l2::vxlan::vxlan_inner_eth_slice(raw_frame);
+                obs_batch.capture_bvi_in(irb_ifindex, ingress_queue_id, inner_eth);
+            }
             if let Some(hint) = learned_neighbor {
                 record_bvi_neighbor_hint(worker_ctx, hint);
             }
-            let _ = encap_and_enqueue_vxlan_target(
+            if encap_and_enqueue_vxlan_target(
                 left,
                 ingress_ifindex,
                 ingress_tx_pipeline,
@@ -306,7 +316,11 @@ pub(super) fn try_handle_vxlan_ingress(
                 &reply_inner_frame,
                 false,
                 &ha_active,
-            );
+            )
+            .is_ok()
+            {
+                obs_batch.capture_bvi_out(irb_ifindex, ingress_queue_id, &reply_inner_frame);
+            }
             L2PollOutcome::Consumed
         }
         VxlanDecapAction::UnicastLocalTx(target) => {
@@ -326,16 +340,32 @@ pub(super) fn try_handle_vxlan_ingress(
             bvi_punt,
             bvi_overlay_reply,
         } => {
-            if let Some(punt) = bvi_punt
-                && let Some(hint) = punt.learned_neighbor
-            {
-                record_bvi_neighbor_hint(worker_ctx, hint);
+            if let Some(punt) = bvi_punt {
+                if obs_batch.capture_armed() {
+                    let inner_eth = crate::l2::vxlan::vxlan_inner_eth_slice(raw_frame);
+                    obs_batch.capture_bvi_in(punt.irb_ifindex, ingress_queue_id, inner_eth);
+                }
+                if let Some(hint) = punt.learned_neighbor {
+                    record_bvi_neighbor_hint(worker_ctx, hint);
+                }
             }
             if let Some((bd_id, _vni, remote_vtep, reply_inner_frame, hint)) = bvi_overlay_reply {
+                let overlay_irb_ifindex = forwarding
+                    .l2
+                    .domains
+                    .iter()
+                    .find(|d| d.bd_id == bd_id)
+                    .and_then(|d| d.bvi.as_ref())
+                    .map(|b| b.irb_ifindex)
+                    .unwrap_or(0);
+                if overlay_irb_ifindex > 0 && obs_batch.capture_armed() {
+                    let inner_eth = crate::l2::vxlan::vxlan_inner_eth_slice(raw_frame);
+                    obs_batch.capture_bvi_in(overlay_irb_ifindex, ingress_queue_id, inner_eth);
+                }
                 if let Some(h) = hint {
                     record_bvi_neighbor_hint(worker_ctx, h);
                 }
-                let _ = encap_and_enqueue_vxlan_target(
+                if encap_and_enqueue_vxlan_target(
                     left,
                     ingress_ifindex,
                     ingress_tx_pipeline,
@@ -348,7 +378,16 @@ pub(super) fn try_handle_vxlan_ingress(
                     &reply_inner_frame,
                     false,
                     &ha_active,
-                );
+                )
+                .is_ok()
+                    && overlay_irb_ifindex > 0
+                {
+                    obs_batch.capture_bvi_out(
+                        overlay_irb_ifindex,
+                        ingress_queue_id,
+                        &reply_inner_frame,
+                    );
+                }
             }
             for target in targets {
                 let _ = enqueue_l2_tx_target_split(
@@ -581,8 +620,7 @@ pub(super) fn build_vxlan_bvi_inner_meta(
         if ihl < 20 || inner_eth.len() < l3_off + ihl {
             return None;
         }
-        let total_len =
-            u16::from_be_bytes([inner_eth[l3_off + 2], inner_eth[l3_off + 3]]) as usize;
+        let total_len = u16::from_be_bytes([inner_eth[l3_off + 2], inner_eth[l3_off + 3]]) as usize;
         let end = l3_off.checked_add(total_len)?;
         if total_len < ihl || end > inner_eth.len() {
             return None;
@@ -602,8 +640,7 @@ pub(super) fn build_vxlan_bvi_inner_meta(
     if !is_non_first_frag && (next.protocol == 6 || next.protocol == 17) {
         if l3_end >= l4_off + 4 {
             next.flow_src_port = u16::from_be_bytes([inner_eth[l4_off], inner_eth[l4_off + 1]]);
-            next.flow_dst_port =
-                u16::from_be_bytes([inner_eth[l4_off + 2], inner_eth[l4_off + 3]]);
+            next.flow_dst_port = u16::from_be_bytes([inner_eth[l4_off + 2], inner_eth[l4_off + 3]]);
         }
         if next.protocol == 6 {
             if l3_end >= l4_off + 14 {

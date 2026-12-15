@@ -136,8 +136,10 @@ pub(crate) fn build_effective_vtep_index(
     evpn_vteps: &[IpAddr],
 ) -> (Arc<[IpAddr]>, Arc<FxHashSet<IpAddr>>) {
     let is_v4 = local_vtep.is_ipv4();
-    let mut set: FxHashSet<IpAddr> =
-        FxHashSet::with_capacity_and_hasher(static_vteps.len() + evpn_vteps.len(), Default::default());
+    let mut set: FxHashSet<IpAddr> = FxHashSet::with_capacity_and_hasher(
+        static_vteps.len() + evpn_vteps.len(),
+        Default::default(),
+    );
     let mut list: Vec<IpAddr> = Vec::with_capacity(static_vteps.len() + evpn_vteps.len());
     for &ip in static_vteps.iter().chain(evpn_vteps.iter()) {
         if ip.is_ipv4() == is_v4
@@ -350,6 +352,7 @@ pub(crate) enum VxlanDecapAction {
     },
     /// Inner frame was a BVI ARP Request or NDP NS: reply must be VXLAN-encapped back to `remote_vtep`.
     BviOverlayReply {
+        irb_ifindex: i32,
         bd_id: u16,
         vni: u32,
         remote_vtep: IpAddr,
@@ -400,7 +403,8 @@ fn fmix32(mut h: u32) -> u32 {
 
 #[inline]
 fn mix3(a: u32, b: u32, c: u32) -> u32 {
-    let mut h = a.wrapping_mul(0x9e37_79b1) ^ b.wrapping_mul(0x85eb_ca77) ^ c.wrapping_mul(0xc2b2_ae3d);
+    let mut h =
+        a.wrapping_mul(0x9e37_79b1) ^ b.wrapping_mul(0x85eb_ca77) ^ c.wrapping_mul(0xc2b2_ae3d);
     h = h.rotate_left(13).wrapping_mul(5).wrapping_add(0xe654_6b64);
     fmix32(h)
 }
@@ -458,14 +462,54 @@ pub(crate) fn vxlan_entropy_src_port(inner_frame: &[u8]) -> u16 {
                     inner_frame[l3 + 3],
                 ]);
                 let next_hdr = inner_frame[l3 + 6];
-                let s0 = u32::from_be_bytes([inner_frame[l3 + 8], inner_frame[l3 + 9], inner_frame[l3 + 10], inner_frame[l3 + 11]]);
-                let s1 = u32::from_be_bytes([inner_frame[l3 + 12], inner_frame[l3 + 13], inner_frame[l3 + 14], inner_frame[l3 + 15]]);
-                let s2 = u32::from_be_bytes([inner_frame[l3 + 16], inner_frame[l3 + 17], inner_frame[l3 + 18], inner_frame[l3 + 19]]);
-                let s3 = u32::from_be_bytes([inner_frame[l3 + 20], inner_frame[l3 + 21], inner_frame[l3 + 22], inner_frame[l3 + 23]]);
-                let d0 = u32::from_be_bytes([inner_frame[l3 + 24], inner_frame[l3 + 25], inner_frame[l3 + 26], inner_frame[l3 + 27]]);
-                let d1 = u32::from_be_bytes([inner_frame[l3 + 28], inner_frame[l3 + 29], inner_frame[l3 + 30], inner_frame[l3 + 31]]);
-                let d2 = u32::from_be_bytes([inner_frame[l3 + 32], inner_frame[l3 + 33], inner_frame[l3 + 34], inner_frame[l3 + 35]]);
-                let d3 = u32::from_be_bytes([inner_frame[l3 + 36], inner_frame[l3 + 37], inner_frame[l3 + 38], inner_frame[l3 + 39]]);
+                let s0 = u32::from_be_bytes([
+                    inner_frame[l3 + 8],
+                    inner_frame[l3 + 9],
+                    inner_frame[l3 + 10],
+                    inner_frame[l3 + 11],
+                ]);
+                let s1 = u32::from_be_bytes([
+                    inner_frame[l3 + 12],
+                    inner_frame[l3 + 13],
+                    inner_frame[l3 + 14],
+                    inner_frame[l3 + 15],
+                ]);
+                let s2 = u32::from_be_bytes([
+                    inner_frame[l3 + 16],
+                    inner_frame[l3 + 17],
+                    inner_frame[l3 + 18],
+                    inner_frame[l3 + 19],
+                ]);
+                let s3 = u32::from_be_bytes([
+                    inner_frame[l3 + 20],
+                    inner_frame[l3 + 21],
+                    inner_frame[l3 + 22],
+                    inner_frame[l3 + 23],
+                ]);
+                let d0 = u32::from_be_bytes([
+                    inner_frame[l3 + 24],
+                    inner_frame[l3 + 25],
+                    inner_frame[l3 + 26],
+                    inner_frame[l3 + 27],
+                ]);
+                let d1 = u32::from_be_bytes([
+                    inner_frame[l3 + 28],
+                    inner_frame[l3 + 29],
+                    inner_frame[l3 + 30],
+                    inner_frame[l3 + 31],
+                ]);
+                let d2 = u32::from_be_bytes([
+                    inner_frame[l3 + 32],
+                    inner_frame[l3 + 33],
+                    inner_frame[l3 + 34],
+                    inner_frame[l3 + 35],
+                ]);
+                let d3 = u32::from_be_bytes([
+                    inner_frame[l3 + 36],
+                    inner_frame[l3 + 37],
+                    inner_frame[l3 + 38],
+                    inner_frame[l3 + 39],
+                ]);
                 let src_fold = s0 ^ s1.rotate_left(7) ^ s2.rotate_left(13) ^ s3.rotate_left(19);
                 let dst_fold = d0 ^ d1.rotate_left(5) ^ d2.rotate_left(11) ^ d3.rotate_left(17);
                 let ports = if matches!(next_hdr, IPPROTO_TCP | IPPROTO_UDP | IPPROTO_SCTP)
@@ -480,12 +524,31 @@ pub(crate) fn vxlan_entropy_src_port(inner_frame: &[u8]) -> u16 {
                 } else {
                     flow_label
                 };
-                h = mix3(src_fold, dst_fold, (u32::from(next_hdr) << 16) ^ ports ^ flow_label);
+                h = mix3(
+                    src_fold,
+                    dst_fold,
+                    (u32::from(next_hdr) << 16) ^ ports ^ flow_label,
+                );
             }
             _ => {
-                let m0 = u32::from_be_bytes([inner_frame[0], inner_frame[1], inner_frame[2], inner_frame[3]]);
-                let m1 = u32::from_be_bytes([inner_frame[4], inner_frame[5], inner_frame[6], inner_frame[7]]);
-                let m2 = u32::from_be_bytes([inner_frame[8], inner_frame[9], inner_frame[10], inner_frame[11]]);
+                let m0 = u32::from_be_bytes([
+                    inner_frame[0],
+                    inner_frame[1],
+                    inner_frame[2],
+                    inner_frame[3],
+                ]);
+                let m1 = u32::from_be_bytes([
+                    inner_frame[4],
+                    inner_frame[5],
+                    inner_frame[6],
+                    inner_frame[7],
+                ]);
+                let m2 = u32::from_be_bytes([
+                    inner_frame[8],
+                    inner_frame[9],
+                    inner_frame[10],
+                    inner_frame[11],
+                ]);
                 h = mix3(m0, m1, m2);
             }
         }
@@ -561,21 +624,32 @@ pub(crate) fn encap_vxlan_into_pooled(
         _ => return Err(VxlanEncapError::FamilyMismatch),
     };
 
-    let outer_vlan_len = if underlay.tx_vlan_id > 0 { VLAN_TAG_LEN } else { 0 };
+    let outer_vlan_len = if underlay.tx_vlan_id > 0 {
+        VLAN_TAG_LEN
+    } else {
+        0
+    };
     let outer_l2_len = ETH_HDR_LEN + outer_vlan_len;
     let outer_l3_len = if is_v6 { 40 } else { 20 };
     let udp_len = 8 + VXLAN_HDR_LEN + inner_frame.len();
     let outer_ip_total_len = outer_l3_len + udp_len;
     let wire_len = outer_l2_len + outer_ip_total_len;
 
-    if wire_len > L2_MAX_FRAME_BYTES || udp_len > u16::MAX as usize || outer_ip_total_len > u16::MAX as usize {
+    if wire_len > L2_MAX_FRAME_BYTES
+        || udp_len > u16::MAX as usize
+        || outer_ip_total_len > u16::MAX as usize
+    {
         return Err(VxlanEncapError::FrameTooLarge);
     }
 
     let underlay_mtu = if underlay.mtu > 0 { underlay.mtu } else { 1500 };
     let (inner_l2_len, _) = inner_l3_offset(inner_frame);
     let inner_vlan_extra = inner_l2_len.saturating_sub(ETH_HDR_LEN);
-    let base_overhead = if is_v6 { VXLAN_IPV6_OVERHEAD } else { VXLAN_IPV4_OVERHEAD };
+    let base_overhead = if is_v6 {
+        VXLAN_IPV6_OVERHEAD
+    } else {
+        VXLAN_IPV4_OVERHEAD
+    };
     let outer_overhead = base_overhead + outer_vlan_len + inner_vlan_extra;
     let effective_inner_mtu = underlay_mtu.saturating_sub(outer_overhead);
     // Check outer IP packet length against effective underlay MTU (including outer VLAN if any).
@@ -602,7 +676,11 @@ pub(crate) fn encap_vxlan_into_pooled(
     // Outer Ethernet (+ optional 802.1Q VLAN tag).
     hdr[0..6].copy_from_slice(&underlay.dst_mac);
     hdr[6..12].copy_from_slice(&underlay.src_mac);
-    let outer_ethertype = if is_v6 { ETHERTYPE_IPV6 } else { ETHERTYPE_IPV4 };
+    let outer_ethertype = if is_v6 {
+        ETHERTYPE_IPV6
+    } else {
+        ETHERTYPE_IPV4
+    };
     if underlay.tx_vlan_id > 0 {
         hdr[12..14].copy_from_slice(&ETHERTYPE_VLAN.to_be_bytes());
         hdr[14..16].copy_from_slice(&(underlay.tx_vlan_id & 0x0FFF).to_be_bytes());
@@ -775,6 +853,16 @@ pub(crate) fn parse_outer_udp(raw_frame: &[u8]) -> Option<VxlanOuterUdp<'_>> {
     }
 }
 
+/// Extract the exact decapsulated inner Ethernet frame slice from a validated
+/// outer VXLAN Ethernet frame (honoring outer VLAN tags, IPv4/IPv6 headers,
+/// and UDP length trimming). Used on armed-only BVI capture cold paths.
+#[inline]
+pub(crate) fn vxlan_inner_eth_slice(raw_frame: &[u8]) -> &[u8] {
+    parse_outer_udp(raw_frame)
+        .and_then(|outer| outer.udp_payload.get(VXLAN_HDR_LEN..))
+        .unwrap_or(&[])
+}
+
 /// Evaluate an incoming outer Ethernet frame for RFC 7348 VXLAN decapsulation.
 ///
 /// Guarantees:
@@ -903,7 +991,8 @@ pub(crate) fn evaluate_vxlan_decap(
             .fetch_add(1, Ordering::Relaxed);
         return VxlanDecapAction::Drop(VxlanDropReason::UnauthorizedSource);
     }
-    let (_has_allowlist, vtep_allowed) = vx.check_allowed_remote_vtep(bd.bd_id, runtime, remote_vtep);
+    let (_has_allowlist, vtep_allowed) =
+        vx.check_allowed_remote_vtep(bd.bd_id, runtime, remote_vtep);
     if !vtep_allowed {
         runtime
             .vxlan_stats
@@ -959,7 +1048,10 @@ pub(crate) fn evaluate_vxlan_decap(
         split_horizon_group: VXLAN_SPLIT_HORIZON_GROUP,
         redundancy_group: overlay_rg,
     };
-    match runtime.fib.learn(bd.bd_id, fields.src_mac, overlay_ep, now_ns) {
+    match runtime
+        .fib
+        .learn(bd.bd_id, fields.src_mac, overlay_ep, now_ns)
+    {
         L2LearnOutcome::Learned => {
             runtime.stats.learned.fetch_add(1, Ordering::Relaxed);
         }
@@ -992,6 +1084,7 @@ pub(crate) fn evaluate_vxlan_decap(
                 try_build_bvi_overlay_control_reply(bvi, inner_frame, runtime)
             {
                 return VxlanDecapAction::BviOverlayReply {
+                    irb_ifindex: bvi.irb_ifindex,
                     bd_id: bd.bd_id,
                     vni,
                     remote_vtep,
@@ -1036,6 +1129,7 @@ pub(crate) fn evaluate_vxlan_decap(
                             try_build_bvi_overlay_control_reply(bvi, inner_frame, runtime)
                         {
                             return VxlanDecapAction::BviOverlayReply {
+                                irb_ifindex: bvi.irb_ifindex,
                                 bd_id: bd.bd_id,
                                 vni,
                                 remote_vtep,
@@ -1092,11 +1186,12 @@ pub(crate) fn evaluate_vxlan_decap(
         {
             bvi_overlay_reply = Some((bd.bd_id, vni, remote_vtep, reply_frame, hint));
         } else {
-            let learned_neighbor = parse_ndp_advert_for_bvi(inner_frame).map(|na| L2BviNeighborHint {
-                irb_ifindex: bvi.irb_ifindex,
-                ip: IpAddr::V6(na.target_ip),
-                mac: na.target_mac,
-            });
+            let learned_neighbor =
+                parse_ndp_advert_for_bvi(inner_frame).map(|na| L2BviNeighborHint {
+                    irb_ifindex: bvi.irb_ifindex,
+                    ip: IpAddr::V6(na.target_ip),
+                    mac: na.target_mac,
+                });
             runtime.stats.bvi_punt.fetch_add(1, Ordering::Relaxed);
             bvi_punt = Some(L2BviPunt {
                 irb_ifindex: bvi.irb_ifindex,
@@ -1110,9 +1205,7 @@ pub(crate) fn evaluate_vxlan_decap(
 
     let mut targets: SmallVec<[L2TxTarget; 8]> = SmallVec::new();
     for member in &bd.members {
-        if member.remote_vtep.is_some()
-            || member.split_horizon_group == VXLAN_SPLIT_HORIZON_GROUP
-        {
+        if member.remote_vtep.is_some() || member.split_horizon_group == VXLAN_SPLIT_HORIZON_GROUP {
             runtime
                 .vxlan_stats
                 .split_horizon_dropped
@@ -1158,7 +1251,10 @@ fn try_build_bvi_overlay_control_reply(
             return None;
         }
         let reply = build_untagged_arp_reply_for_bvi(req, bvi.mac, req.target_ip);
-        runtime.stats.bvi_arp_replied.fetch_add(1, Ordering::Relaxed);
+        runtime
+            .stats
+            .bvi_arp_replied
+            .fetch_add(1, Ordering::Relaxed);
         runtime.stats.bvi_punt.fetch_add(1, Ordering::Relaxed);
         let hint = Some(L2BviNeighborHint {
             irb_ifindex: bvi.irb_ifindex,
@@ -1171,7 +1267,10 @@ fn try_build_bvi_overlay_control_reply(
         && bvi.ipv6_addrs.contains(&ns.target_ip)
     {
         let reply = build_untagged_ndp_advert_for_bvi(ns, bvi.mac);
-        runtime.stats.bvi_arp_replied.fetch_add(1, Ordering::Relaxed);
+        runtime
+            .stats
+            .bvi_arp_replied
+            .fetch_add(1, Ordering::Relaxed);
         runtime.stats.bvi_punt.fetch_add(1, Ordering::Relaxed);
         let hint = (!ns.src_ip.is_unspecified()).then_some(L2BviNeighborHint {
             irb_ifindex: bvi.irb_ifindex,

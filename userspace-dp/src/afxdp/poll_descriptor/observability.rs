@@ -40,7 +40,7 @@ pub(super) enum FlowCacheTraceOutcome {
 /// When `obs` is `None` or `mask == 0`, every method collapses to a single
 /// predicted-not-taken branch with zero `Arc` refcount traffic and zero
 /// stack-accumulator initialization.
-pub(super) struct PollBatchObs<'a> {
+pub(in crate::afxdp) struct PollBatchObs<'a> {
     obs: Option<&'a ObservabilityHub>,
     mask: u8,
     prof: Option<BatchStageAccumulator>,
@@ -50,7 +50,7 @@ pub(super) struct PollBatchObs<'a> {
 
 impl<'a> PollBatchObs<'a> {
     #[inline]
-    pub(super) fn begin(
+    pub(in crate::afxdp) fn begin(
         obs: Option<&'a ObservabilityHub>,
         binding: &mut BindingWorker,
         worker_id: u32,
@@ -125,6 +125,43 @@ impl<'a> PollBatchObs<'a> {
                 queue_id,
                 packet_frame,
                 l3_offset,
+                self.now_ns,
+            );
+        }
+    }
+
+    /// #19812: armed-only IRB/BVI L2->L3 ingress tap using the batch-cached
+    /// `self.mask & OBS_BIT_CAPTURE` check (zero extra loads when disarmed).
+    #[inline]
+    pub(super) fn capture_bvi_in(&self, irb_ifindex: i32, queue_id: u32, eth_frame: &[u8]) {
+        if (self.mask & OBS_BIT_CAPTURE) != 0 {
+            crate::afxdp::capture::capture_bvi_in(
+                self.obs,
+                self.worker_id,
+                queue_id,
+                irb_ifindex,
+                eth_frame,
+                self.now_ns,
+            );
+        }
+    }
+
+    #[inline]
+    pub(super) fn capture_armed(&self) -> bool {
+        (self.mask & OBS_BIT_CAPTURE) != 0
+    }
+
+    /// #19812: armed-only IRB/BVI L3->L2 egress tap using the batch-cached
+    /// `self.mask & OBS_BIT_CAPTURE` check (zero extra loads when disarmed).
+    #[inline]
+    pub(super) fn capture_bvi_out(&self, irb_ifindex: i32, queue_id: u32, eth_frame: &[u8]) {
+        if (self.mask & OBS_BIT_CAPTURE) != 0 {
+            crate::afxdp::capture::capture_bvi_out(
+                self.obs,
+                self.worker_id,
+                queue_id,
+                irb_ifindex,
+                eth_frame,
                 self.now_ns,
             );
         }

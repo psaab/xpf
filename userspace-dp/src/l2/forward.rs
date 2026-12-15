@@ -80,6 +80,7 @@ pub(crate) enum L2IngressAction {
     /// Unicast ARP Request or IPv6 NDP NS addressed directly to the BVI MAC:
     /// transmit the synthesized reply back out the ingress member and learn neighbor.
     BviControlReply {
+        irb_ifindex: i32,
         reply: L2TxTarget,
         learned_neighbor: Option<L2BviNeighborHint>,
     },
@@ -219,7 +220,7 @@ pub(super) fn prepare_egress_member(
 }
 
 /// Strip one outer 802.1Q/802.1ad tag from `raw_frame` if present (for BVI L3 termination).
-pub(super) fn strip_outer_vlan_for_bvi(raw_frame: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn strip_outer_vlan_for_bvi(raw_frame: &[u8]) -> Option<Vec<u8>> {
     if raw_frame.len() < 18 {
         return None;
     }
@@ -538,6 +539,7 @@ fn handle_bvi_unicast(
         ha_active,
     ) {
         return L2IngressAction::BviControlReply {
+            irb_ifindex: bvi.irb_ifindex,
             reply,
             learned_neighbor,
         };

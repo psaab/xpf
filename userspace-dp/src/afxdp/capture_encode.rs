@@ -2,7 +2,7 @@
 //! tunnel-inner capture taps for AF_XDP in-dataplane capture (`#19586`).
 
 use super::{
-    CAP_DIR_TUNNEL_OUT, CAP_DIR_TX, CapturedPacket, LINKTYPE_ETHERNET, LINKTYPE_RAW,
+    CAP_DIR_RX, CAP_DIR_TUNNEL_OUT, CAP_DIR_TX, CapturedPacket, LINKTYPE_ETHERNET, LINKTYPE_RAW,
     direction_label, epb_direction_flags,
 };
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -382,4 +382,106 @@ pub(in crate::afxdp) fn capture_tunnel_inner_out(
         l3_slice,
         now_ns,
     );
+}
+
+/// #19812: armed-only zero-overhead capture tap for IRB/BVI L2->L3 ingress
+/// frames (`CAP_DIR_RX`, `LINKTYPE_ETHERNET`, scoped to `irb_ifindex`).
+/// Disarmed fast path executes only the inline cache-line-0 `any_armed_mask()`
+/// load and predicted-not-taken branch.
+#[inline]
+pub(in crate::afxdp) fn capture_bvi_in(
+    obs: Option<&super::super::stage_profile::ObservabilityHub>,
+    worker_id: u32,
+    queue_id: u32,
+    irb_ifindex: i32,
+    eth_frame: &[u8],
+    now_ns: u64,
+) {
+    let Some(obs) = obs else {
+        return;
+    };
+    if (obs.any_armed_mask() & super::super::stage_profile::OBS_BIT_CAPTURE) == 0
+        || irb_ifindex <= 0
+        || eth_frame.is_empty()
+    {
+        return;
+    }
+    capture_bvi_frame_cold(
+        obs,
+        worker_id,
+        queue_id,
+        irb_ifindex,
+        CAP_DIR_RX,
+        eth_frame,
+        now_ns,
+    );
+}
+
+/// #19812: armed-only zero-overhead capture tap for IRB/BVI L3->L2 egress
+/// frames (`CAP_DIR_TX`, `LINKTYPE_ETHERNET`, scoped to `irb_ifindex`).
+/// Disarmed fast path executes only the inline cache-line-0 `any_armed_mask()`
+/// load and predicted-not-taken branch.
+#[inline]
+pub(in crate::afxdp) fn capture_bvi_out(
+    obs: Option<&super::super::stage_profile::ObservabilityHub>,
+    worker_id: u32,
+    queue_id: u32,
+    irb_ifindex: i32,
+    eth_frame: &[u8],
+    now_ns: u64,
+) {
+    let Some(obs) = obs else {
+        return;
+    };
+    if (obs.any_armed_mask() & super::super::stage_profile::OBS_BIT_CAPTURE) == 0
+        || irb_ifindex <= 0
+        || eth_frame.is_empty()
+    {
+        return;
+    }
+    capture_bvi_frame_cold(
+        obs,
+        worker_id,
+        queue_id,
+        irb_ifindex,
+        CAP_DIR_TX,
+        eth_frame,
+        now_ns,
+    );
+}
+
+/// Cold path for armed BVI/IRB frame capture: normalizes any outer 802.1Q/802.1ad
+/// bridge-member tag away so captured `irb.<unit>` frames carry clean untagged
+/// Ethernet framing (`LINKTYPE_ETHERNET`), matching Teraplane BVI capture parity.
+#[inline(never)]
+fn capture_bvi_frame_cold(
+    obs: &super::super::stage_profile::ObservabilityHub,
+    worker_id: u32,
+    queue_id: u32,
+    irb_ifindex: i32,
+    direction: u8,
+    eth_frame: &[u8],
+    now_ns: u64,
+) {
+    if let Some(untagged) = crate::l2::forward::strip_outer_vlan_for_bvi(eth_frame) {
+        obs.capture_packet(
+            worker_id,
+            irb_ifindex,
+            queue_id,
+            direction,
+            LINKTYPE_ETHERNET,
+            &untagged,
+            now_ns,
+        );
+    } else {
+        obs.capture_packet(
+            worker_id,
+            irb_ifindex,
+            queue_id,
+            direction,
+            LINKTYPE_ETHERNET,
+            eth_frame,
+            now_ns,
+        );
+    }
 }

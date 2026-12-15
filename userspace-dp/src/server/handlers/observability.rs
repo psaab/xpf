@@ -127,7 +127,24 @@ fn resolve_capture_interface_scope(
         .as_ref()
         .map(|s| s.interfaces.as_slice())
         .unwrap_or(&[]);
-    resolve_capture_interface_scope_from_rows(interfaces, &guard.status.bindings, iface)
+    let (mut out, vlan) =
+        resolve_capture_interface_scope_from_rows(interfaces, &guard.status.bindings, iface);
+    // #19812: also resolve bridge-domain IRB/BVI routing interfaces (`irb.<unit>`)
+    // directly from `bridge_domains` if absent from `interfaces`.
+    if out.is_empty()
+        && let Some(snap) = guard.snapshot.as_ref()
+    {
+        let trimmed = iface.trim();
+        for bd in &snap.bridge_domains {
+            if bd.routing_interface == trimmed
+                && bd.irb_ifindex > 0
+                && !out.contains(&bd.irb_ifindex)
+            {
+                out.push(bd.irb_ifindex);
+            }
+        }
+    }
+    (out, vlan)
 }
 
 /// Resolve a trace `interface` selector into `(logical_ifindexes, parent_ifindex)`.
@@ -241,6 +258,11 @@ fn interface_name_for_ifindex(guard: &ServerState, ifindex: i32) -> String {
         for row in &snap.interfaces {
             if row.parent_ifindex == ifindex && !row.parent_linux_name.is_empty() {
                 return row.parent_linux_name.clone();
+            }
+        }
+        for bd in &snap.bridge_domains {
+            if bd.irb_ifindex == ifindex && !bd.routing_interface.is_empty() {
+                return bd.routing_interface.clone();
             }
         }
     }
@@ -913,5 +935,33 @@ mod tests {
             assert!(!cf.matches_ingress_interface(20, 5));
             assert!(!cf.matches_ingress_interface(5, 5));
         }
+    }
+
+    #[test]
+    fn capture_bvi_scope_and_name_use_bridge_domains_fallback_19812() {
+        let mut snap = crate::protocol::ConfigSnapshot::default();
+        snap.bridge_domains
+            .push(crate::protocol::BridgeDomainSnapshot {
+                name: "bd100".to_string(),
+                routing_interface: "irb.100".to_string(),
+                irb_ifindex: 60100,
+                ..Default::default()
+            });
+        let guard = ServerState {
+            status: crate::protocol::ProcessStatus::default(),
+            snapshot: Some(snap),
+            afxdp: crate::afxdp::Coordinator::new(),
+            state_writer: std::sync::Arc::new(crate::state_writer::StateWriter::new()),
+            quarantined_after_panic: false,
+            snapshot_policy_mismatch_total: 0,
+        };
+
+        let (ifindexes, vlan) = resolve_capture_interface_scope(&guard, "irb.100");
+        assert_eq!(ifindexes, vec![60100]);
+        assert!(!vlan.active);
+        assert_eq!(interface_name_for_ifindex(&guard, 60100), "irb.100");
+
+        let (missing_ifindexes, _) = resolve_capture_interface_scope(&guard, "irb.999");
+        assert!(missing_ifindexes.is_empty());
     }
 }
