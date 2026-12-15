@@ -26,6 +26,8 @@ func resetSeams(t *testing.T) {
 		closeTemp = func(f *os.File) error { return f.Close() }
 		afterRenameSyncDir = SyncDir
 		afterRemoveSyncDir = SyncDir
+		mkdirSyncDir = SyncDir
+		resetPendingMkdirSync()
 	})
 }
 

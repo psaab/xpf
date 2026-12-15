@@ -90,3 +90,20 @@ func SetAfterRemoveSyncDirForTesting(fn func(dir string) error) (restore func())
 	}
 	return func() { afterRemoveSyncDir = prev }
 }
+
+// SetMkdirSyncDirForTesting overrides the directory-fsync seam (mkdirSyncDir)
+// used by MkdirAllDurable and MkdirAllDurableFrom (#19944), and returns a func
+// that restores the previous value. It exists SOLELY so cross-package tests can
+// inject ancestor-fsync failures or observe which directories are synced during
+// directory establishment and retry.
+//
+// Passing nil is a no-op that still returns a working restore func.
+// Production code must NEVER call this; it mutates a process-global seam and
+// is not safe under t.Parallel with concurrent MkdirAllDurable callers.
+func SetMkdirSyncDirForTesting(fn func(dir string) error) (restore func()) {
+	prev := mkdirSyncDir
+	if fn != nil {
+		mkdirSyncDir = fn
+	}
+	return func() { mkdirSyncDir = prev }
+}

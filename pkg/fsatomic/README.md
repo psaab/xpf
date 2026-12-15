@@ -29,7 +29,16 @@ The project's single source of truth for replace-a-file-on-disk writes
   creates: `WriteFileDurable` persists the file's entry in its parent,
   not the parent's own entry in *its* parent, so on first boot a power
   cut could otherwise drop the whole just-created directory (PR #1900
-  code-r1). Zero fsyncs when the path already exists.
+  code-r1). Retains in-process pending sync debt when a created-level or
+  ancestor fsync fails so a retry still syncs the failed ancestor even
+  though the directory is now visible (#19944); zero fsyncs when an
+  independently established path already exists with no pending failure.
+- `MkdirAllDurableFrom(durableAncestor, dir, perm)` — cold-establishment
+  counterpart anchored at a known-durable ancestor (#19944). Always
+  fsyncs every directory from `dir` up through `durableAncestor`
+  (inclusive) even when intermediate directories already exist on disk,
+  closing the cross-restart retry window after a prior mkdir-succeeded /
+  parent-fsync-failed exit.
 
 ## Temp-file naming contract (#17293)
 
@@ -163,6 +172,11 @@ constraints: test-only, process-global, not safe under `t.Parallel`.
 (#17283) export the unlink and post-unlink directory-fsync seams of
 `RemoveDurable` for cross-package durability tests in `pkg/configstore` (e.g.,
 driving `unlink ok -> SyncDir fails -> absent retry still reaches SyncDir`).
+Same constraints: test-only, process-global, not safe under `t.Parallel`.
+
+`SetMkdirSyncDirForTesting(fn)` (#19944) exports the directory-fsync seam of
+`MkdirAllDurable` and `MkdirAllDurableFrom` so tests can inject an ancestor
+fsync failure and prove retries sync the failed ancestor before succeeding.
 Same constraints: test-only, process-global, not safe under `t.Parallel`.
 
 ## Canary (`canary_test.go`)
