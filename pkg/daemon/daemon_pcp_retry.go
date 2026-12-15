@@ -61,33 +61,101 @@ func pcpUnpinBackoff(attempts int) time.Duration {
 	return d
 }
 
+func (b *daemonPCPBackend) retryTickInterval() time.Duration {
+	if b.retryInterval > 0 {
+		return b.retryInterval
+	}
+	return pcpUnpinRetryBaseDelay
+}
+
+func (b *daemonPCPBackend) retryLoopRunning() bool {
+	b.retryMu.Lock()
+	defer b.retryMu.Unlock()
+	return b.retryCancel != nil
+}
+
 func (b *daemonPCPBackend) startUnpinRetryLoop(ctx context.Context) {
 	b.retryMu.Lock()
+	b.draining = false
 	if b.retryCancel != nil {
 		b.retryMu.Unlock()
 		return
 	}
+	b.launchUnpinRetryLoopLocked(ctx)
+	b.retryMu.Unlock()
+}
+
+// enterDrainingDisabled keeps the retry worker running while PCP is disabled
+// until all generation-fenced pending unpins drain or helper generation loss
+// confirms the old helper pins are gone (#19869).
+func (b *daemonPCPBackend) enterDrainingDisabled(ctx context.Context) {
+	b.retryMu.Lock()
+	b.draining = true
+	if b.retryCancel == nil {
+		b.launchUnpinRetryLoopLocked(ctx)
+	}
+	b.retryMu.Unlock()
+	b.wakeUnpinRetry()
+}
+
+func (b *daemonPCPBackend) launchUnpinRetryLoopLocked(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	runCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
+	interval := b.retryTickInterval()
 	b.retryCancel = cancel
 	b.retryDone = done
-	b.retryMu.Unlock()
 
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(pcpUnpinRetryBaseDelay)
+		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-runCtx.Done():
 				return
 			case <-b.unpinWakeCh:
-				b.flushPendingUnpins(b.now())
+				if b.stepUnpinRetry(done) {
+					return
+				}
 			case <-ticker.C:
-				b.flushPendingUnpins(b.now())
+				if b.stepUnpinRetry(done) {
+					return
+				}
 			}
 		}
 	}()
+}
+
+func (b *daemonPCPBackend) stepUnpinRetry(done chan struct{}) bool {
+	b.retryMu.Lock()
+	draining := b.draining
+	b.retryMu.Unlock()
+	if draining {
+		b.reconcileHelperGeneration(nil, b.now())
+	}
+	b.flushPendingUnpins(b.now())
+	b.retryMu.Lock()
+	if !b.draining || b.retryDone != done {
+		b.retryMu.Unlock()
+		return false
+	}
+	if b.pendingUnpinCount() > 0 {
+		b.retryMu.Unlock()
+		return false
+	}
+	// Drained cleanly while disabled: clear remaining pin metadata and helper
+	// generation under retryMu (outer to b.mu) before detaching so a concurrent
+	// re-enable cannot race resetPins (#19869).
+	b.resetPins()
+	b.trackedHelperGen.Store(0)
+	b.retryCancel = nil
+	b.retryDone = nil
+	b.draining = false
+	b.retryMu.Unlock()
+	return true
 }
 
 func (b *daemonPCPBackend) stopUnpinRetryLoop() {
@@ -96,6 +164,7 @@ func (b *daemonPCPBackend) stopUnpinRetryLoop() {
 	done := b.retryDone
 	b.retryCancel = nil
 	b.retryDone = nil
+	b.draining = false
 	b.retryMu.Unlock()
 	if cancel != nil {
 		cancel()

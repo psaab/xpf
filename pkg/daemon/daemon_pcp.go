@@ -69,10 +69,12 @@ type daemonPCPBackend struct {
 	resetEpoch     uint64
 	cancelScanOps  uint64
 
-	retryMu     sync.Mutex
-	retryCancel context.CancelFunc
-	retryDone   chan struct{}
-	unpinWakeCh chan struct{}
+	retryMu       sync.Mutex
+	retryCancel   context.CancelFunc
+	retryDone     chan struct{}
+	retryInterval time.Duration
+	draining      bool
+	unpinWakeCh   chan struct{}
 
 	genMu            sync.Mutex
 	trackedHelperGen atomic.Uint64
@@ -157,7 +159,7 @@ func (b *daemonPCPBackend) resetPins() {
 // Go leases and stale tokens are reset atomically so idle MAPs are never
 // advertised after dataplane store loss.
 func (b *daemonPCPBackend) reconcileHelperGeneration(srv *pcp.Server, now time.Time) {
-	if b == nil || srv == nil {
+	if b == nil {
 		return
 	}
 	dp := b.dpClientFn()
@@ -176,11 +178,18 @@ func (b *daemonPCPBackend) reconcileHelperGeneration(srv *pcp.Server, now time.T
 		return
 	}
 	if tracked == 0 {
-		b.trackedHelperGen.Store(curGen)
+		if srv != nil {
+			b.trackedHelperGen.Store(curGen)
+		}
 		return
 	}
 	slog.Warn("pcp: userspace helper generation changed; resetting leases and epoch",
 		"old_gen", tracked, "new_gen", curGen)
+	if srv == nil {
+		b.resetPins()
+		b.trackedHelperGen.Store(curGen)
+		return
+	}
 	srv.Reset(now, func() {
 		b.resetPins()
 		b.trackedHelperGen.Store(curGen)
@@ -1007,7 +1016,7 @@ func (d *Daemon) reconcilePCPHelperGenerationNow() {
 	srv := d.pcpSrv
 	backend := d.pcpBackend
 	d.pcpMu.Unlock()
-	if srv != nil && backend != nil {
+	if backend != nil {
 		backend.reconcileHelperGeneration(srv, time.Now())
 	}
 }
@@ -1038,13 +1047,21 @@ func (d *Daemon) reconcilePCP(cfg *config.Config) {
 			d.pcpSrv = nil
 		}
 		if d.pcpBackend != nil {
-			if notifier, ok := d.pcpBackend.dpClientFn().(pcpGenerationNotifier); ok {
-				notifier.SetOnHelperGenerationChanged(nil)
-			}
-			d.pcpBackend.stopUnpinRetryLoop()
-			d.pcpBackend.resetPins()
-			d.pcpBackend.trackedHelperGen.Store(0)
 			d.pcpBackend.updateConfig(cfg, nil)
+			if d.pcpBackend.pendingUnpinCount() > 0 {
+				// #19869: keep generation-fenced retirement debt and a draining
+				// retry loop alive after listener/server shutdown so transient
+				// unpin RPC failures still release helper pins on transport
+				// recovery without re-enabling PCP.
+				d.pcpBackend.enterDrainingDisabled(context.Background())
+			} else {
+				if notifier, ok := d.pcpBackend.dpClientFn().(pcpGenerationNotifier); ok {
+					notifier.SetOnHelperGenerationChanged(nil)
+				}
+				d.pcpBackend.stopUnpinRetryLoop()
+				d.pcpBackend.resetPins()
+				d.pcpBackend.trackedHelperGen.Store(0)
+			}
 		}
 		return
 	}
