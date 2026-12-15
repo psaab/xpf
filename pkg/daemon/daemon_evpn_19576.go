@@ -77,7 +77,7 @@ func (a daemonEVPNLocalMACSourceAdapter19809) RevalidateLocalBridgeMACs(
 		return nil, err
 	}
 	if a.d == nil {
-		return nil, nil
+		return nil, dpuserspace.ErrUserspaceHelperNotRunning
 	}
 	dp := a.d.dataplane()
 	if dp == nil {

@@ -67,6 +67,9 @@ func (m *Manager) RevalidateLocalBridgeMACs(
 	}
 	live := make(map[[6]byte]bool)
 	for _, row := range entries {
+		if bdFilter != "" && row.BridgeDomain != "" && row.BridgeDomain != bdFilter {
+			continue
+		}
 		if row.IsStatic || row.RemoteVtep != "" || row.VNI != 0 || row.Ifindex <= 0 {
 			continue
 		}
