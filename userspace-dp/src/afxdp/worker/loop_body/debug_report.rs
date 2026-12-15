@@ -530,15 +530,13 @@ pub(super) fn build_binding_summary(bindings: &[BindingWorker], dbg: &mut DbgCou
         if cfg!(feature = "debug-log") {
             let _ = write!(
                 binding_summary,
-                " RING:rx_nz={}/rx_max={}/fill_pend={}/dev_avail={} RX_WAKE:ok={}/err={}/errno={}",
+                " RING:rx_nz={}/rx_max={}/fill_pend={}/dev_avail={}",
                 b.telemetry.dbg_rx_avail_nonzero,
                 b.telemetry.dbg_rx_avail_max,
                 b.telemetry.dbg_fill_pending,
                 b.telemetry.dbg_device_avail,
-                b.telemetry.dbg_rx_wake_sendto_ok,
-                b.telemetry.dbg_rx_wake_sendto_err,
-                b.telemetry.dbg_rx_wake_sendto_errno,
             );
+            write_rx_wake_diag(&mut binding_summary, &b.telemetry);
             // Direct mmap diagnosis: read raw ring producer/consumer
             if let Some((rxp, rxc, frp, frc, txp, txc, crp, crc)) =
                 diagnose_raw_ring_state(b.xsk.rx.as_raw_fd())
@@ -558,6 +556,27 @@ pub(super) fn build_binding_summary(bindings: &[BindingWorker], dbg: &mut DbgCou
         binding_summary.push(']');
     }
     binding_summary
+}
+
+pub(super) fn write_rx_wake_diag(
+    out: &mut String,
+    t: &crate::afxdp::worker::WorkerTelemetry,
+) {
+    use std::fmt::Write as _;
+    let _ = write!(
+        out,
+        " RX_WAKE_POLL:to={}/rd={}/fault={}/fault_rev={:#x}/eintr={}/err={}/errno={} RX_WAKE_TX_KICK:ok={}/err={}/errno={}",
+        t.dbg_rx_wake_poll_timeout,
+        t.dbg_rx_wake_poll_readable,
+        t.dbg_rx_wake_poll_fault,
+        t.dbg_rx_wake_poll_fault_revents,
+        t.dbg_rx_wake_poll_eintr,
+        t.dbg_rx_wake_poll_err,
+        t.dbg_rx_wake_poll_errno,
+        t.dbg_rx_wake_tx_kick_ok,
+        t.dbg_rx_wake_tx_kick_err,
+        t.dbg_rx_wake_tx_kick_errno,
+    );
 }
 
 /// #10021: the debug fold must carry `policy_revoked_sessions` — the sibling
@@ -742,6 +761,112 @@ mod shared_umem_debug_report_19419_tests {
                 && !stall_lines[2].contains("umem_grp="),
             "private stall line must omit umem_grp and report leak: {}",
             stall_lines[2]
+        );
+    }
+}
+
+#[cfg(test)]
+mod rx_wake_diag_19854_tests {
+    use super::*;
+
+    #[test]
+    fn rx_wake_poll_classifier_and_rendered_diag_cover_all_outcomes_19854() {
+        use crate::afxdp::worker::telemetry::{RxWakePollOutcome, WorkerTelemetry};
+
+        // 1. Timeout (rc == 0)
+        let mut t = WorkerTelemetry::default();
+        assert_eq!(
+            t.record_rx_wake_poll_outcome(0, 0, 0),
+            RxWakePollOutcome::Timeout
+        );
+        let mut rendered = String::new();
+        write_rx_wake_diag(&mut rendered, &t);
+        assert_eq!(
+            rendered,
+            " RX_WAKE_POLL:to=1/rd=0/fault=0/fault_rev=0x0/eintr=0/err=0/errno=0 RX_WAKE_TX_KICK:ok=0/err=0/errno=0"
+        );
+
+        // 2. Readable (POLLIN only)
+        let mut t = WorkerTelemetry::default();
+        assert_eq!(
+            t.record_rx_wake_poll_outcome(1, 0, libc::POLLIN),
+            RxWakePollOutcome::Readable
+        );
+        let mut rendered = String::new();
+        write_rx_wake_diag(&mut rendered, &t);
+        assert_eq!(
+            rendered,
+            " RX_WAKE_POLL:to=0/rd=1/fault=0/fault_rev=0x0/eintr=0/err=0/errno=0 RX_WAKE_TX_KICK:ok=0/err=0/errno=0"
+        );
+
+        // 3. Fault-only outcomes (POLLERR, POLLHUP, POLLNVAL, defensive empty revents)
+        for rev in [libc::POLLERR, libc::POLLHUP, libc::POLLNVAL, 0] {
+            let mut t = WorkerTelemetry::default();
+            assert_eq!(
+                t.record_rx_wake_poll_outcome(1, 0, rev),
+                RxWakePollOutcome::Fault(rev)
+            );
+            assert_eq!(t.dbg_rx_wake_poll_timeout, 0);
+            assert_eq!(t.dbg_rx_wake_poll_readable, 0);
+            assert_eq!(t.dbg_rx_wake_poll_fault, 1);
+            assert_eq!(t.dbg_rx_wake_poll_fault_revents, rev);
+            assert_eq!(t.dbg_rx_wake_poll_err, 0);
+            let mut rendered = String::new();
+            write_rx_wake_diag(&mut rendered, &t);
+            assert_eq!(
+                rendered,
+                format!(
+                    " RX_WAKE_POLL:to=0/rd=0/fault=1/fault_rev={rev:#x}/eintr=0/err=0/errno=0 RX_WAKE_TX_KICK:ok=0/err=0/errno=0"
+                )
+            );
+        }
+
+        // 4. Mixed readable + fault (POLLIN | POLLERR)
+        let mut t = WorkerTelemetry::default();
+        assert_eq!(
+            t.record_rx_wake_poll_outcome(1, 0, libc::POLLIN | libc::POLLERR),
+            RxWakePollOutcome::ReadableWithFault(libc::POLLERR)
+        );
+        let mut rendered = String::new();
+        write_rx_wake_diag(&mut rendered, &t);
+        assert_eq!(
+            rendered,
+            format!(
+                " RX_WAKE_POLL:to=0/rd=1/fault=1/fault_rev={:#x}/eintr=0/err=0/errno=0 RX_WAKE_TX_KICK:ok=0/err=0/errno=0",
+                libc::POLLERR
+            )
+        );
+
+        // 5. EINTR vs hard poll error + distinct TX kick accounting
+        let mut t = WorkerTelemetry::default();
+        assert_eq!(
+            t.record_rx_wake_poll_outcome(-1, libc::EINTR, 0),
+            RxWakePollOutcome::Interrupted
+        );
+        assert_eq!(
+            t.record_rx_wake_poll_outcome(-1, libc::EBADF, 0),
+            RxWakePollOutcome::Error(libc::EBADF)
+        );
+        t.record_rx_wake_tx_kick_outcome(0, 0);
+        t.record_rx_wake_tx_kick_outcome(-1, libc::EAGAIN);
+        let mut rendered = String::new();
+        write_rx_wake_diag(&mut rendered, &t);
+        assert_eq!(
+            rendered,
+            format!(
+                " RX_WAKE_POLL:to=0/rd=0/fault=0/fault_rev=0x0/eintr=1/err=1/errno={} RX_WAKE_TX_KICK:ok=1/err=1/errno={}",
+                libc::EBADF,
+                libc::EAGAIN
+            )
+        );
+
+        // 6. Reset clears all RX wake diagnostic fields.
+        t.reset_rx_wake_diag();
+        let mut rendered = String::new();
+        write_rx_wake_diag(&mut rendered, &t);
+        assert_eq!(
+            rendered,
+            " RX_WAKE_POLL:to=0/rd=0/fault=0/fault_rev=0x0/eintr=0/err=0/errno=0 RX_WAKE_TX_KICK:ok=0/err=0/errno=0"
         );
     }
 }

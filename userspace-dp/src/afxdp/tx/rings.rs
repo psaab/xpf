@@ -449,18 +449,20 @@ pub(in crate::afxdp) fn maybe_wake_rx(binding: &mut BindingWorker, force: bool, 
         revents: 0,
     };
     let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
-    if rc >= 0 {
-        binding.telemetry.dbg_rx_wake_sendto_ok += 1;
+    let poll_errno = if rc < 0 {
+        unsafe { *libc::__errno_location() }
     } else {
-        binding.telemetry.dbg_rx_wake_sendto_err += 1;
-        binding.telemetry.dbg_rx_wake_sendto_errno = unsafe { *libc::__errno_location() };
-    }
+        0
+    };
+    binding
+        .telemetry
+        .record_rx_wake_poll_outcome(rc, poll_errno, pfd.revents);
     // Also sendto for TX completions (needed for copy mode, or in zerocopy
     // mode only when TX is actually outstanding and the kernel requests a wake).
     if !bind_mode.is_zerocopy()
         || (binding.tx_pipeline.outstanding_tx > 0 && binding.xsk.tx.needs_wakeup())
     {
-        unsafe {
+        let send_rc = unsafe {
             libc::sendto(
                 fd,
                 core::ptr::null_mut(),
@@ -468,8 +470,16 @@ pub(in crate::afxdp) fn maybe_wake_rx(binding: &mut BindingWorker, force: bool, 
                 libc::MSG_DONTWAIT,
                 core::ptr::null_mut(),
                 0,
-            );
-        }
+            )
+        };
+        let send_errno = if send_rc < 0 {
+            std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+        } else {
+            0
+        };
+        binding
+            .telemetry
+            .record_rx_wake_tx_kick_outcome(send_rc, send_errno);
     }
     binding.telemetry.dbg_rx_wakeups += 1;
     crate::afxdp::add_single_writer_relaxed(&binding.live.rx_wakeups, 1);
@@ -1439,3 +1449,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "rings_19854_tests.rs"]
+mod rings_19854_tests;

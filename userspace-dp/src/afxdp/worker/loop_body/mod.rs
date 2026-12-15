@@ -1811,9 +1811,7 @@ pub(crate) fn worker_loop(
                     }
                     b.telemetry.dbg_rx_avail_nonzero = 0;
                     b.telemetry.dbg_rx_avail_max = 0;
-                    b.telemetry.dbg_rx_wake_sendto_ok = 0;
-                    b.telemetry.dbg_rx_wake_sendto_err = 0;
-                    b.telemetry.dbg_rx_wake_sendto_errno = 0;
+                    b.telemetry.reset_rx_wake_diag();
                 }
             }
         }

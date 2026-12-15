@@ -42,9 +42,16 @@ pub(crate) struct WorkerTelemetry {
     pub(crate) dbg_rx_avail_max: u32,
     pub(crate) dbg_fill_pending: u32,
     pub(crate) dbg_device_avail: u32,
-    pub(crate) dbg_rx_wake_sendto_ok: u64,
-    pub(crate) dbg_rx_wake_sendto_err: u64,
-    pub(crate) dbg_rx_wake_sendto_errno: i32,
+    pub(crate) dbg_rx_wake_poll_timeout: u64,
+    pub(crate) dbg_rx_wake_poll_readable: u64,
+    pub(crate) dbg_rx_wake_poll_fault: u64,
+    pub(crate) dbg_rx_wake_poll_fault_revents: i16,
+    pub(crate) dbg_rx_wake_poll_eintr: u64,
+    pub(crate) dbg_rx_wake_poll_err: u64,
+    pub(crate) dbg_rx_wake_poll_errno: i32,
+    pub(crate) dbg_rx_wake_tx_kick_ok: u64,
+    pub(crate) dbg_rx_wake_tx_kick_err: u64,
+    pub(crate) dbg_rx_wake_tx_kick_errno: i32,
     /// #19586: coordinator-shared observability hub (capture, stage trace, profiler).
     pub(in crate::afxdp) observability: Option<std::sync::Arc<crate::afxdp::ObservabilityHub>>,
     /// #19586: monotonic batch counter for power-of-two profiler stride sampling on RX.
@@ -53,4 +60,188 @@ pub(crate) struct WorkerTelemetry {
     /// power-of-two profiler stride sampling on standalone TX/rewrite/CoS spans.
     pub(in crate::afxdp) profile_stage_span_seq:
         [u64; crate::afxdp::stage_profile::ProfileStage::COUNT],
+}
+
+/// Fault bits returned by `poll(2)` regardless of requested `events` (#19854).
+pub(in crate::afxdp) const RX_WAKE_FAULT_REVENTS: libc::c_short =
+    libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
+
+/// Classified outcome of the zero-timeout RX wakeup `poll(POLLIN)` probe (#19854).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::afxdp) enum RxWakePollOutcome {
+    Timeout,
+    Readable,
+    ReadableWithFault(libc::c_short),
+    Fault(libc::c_short),
+    Interrupted,
+    Error(i32),
+}
+
+#[inline]
+pub(in crate::afxdp) fn classify_rx_wake_poll(
+    rc: libc::c_int,
+    errno: i32,
+    revents: libc::c_short,
+) -> RxWakePollOutcome {
+    if rc < 0 {
+        return if errno == libc::EINTR {
+            RxWakePollOutcome::Interrupted
+        } else {
+            RxWakePollOutcome::Error(errno)
+        };
+    }
+    if rc == 0 {
+        return RxWakePollOutcome::Timeout;
+    }
+    let fault_bits = revents & RX_WAKE_FAULT_REVENTS;
+    if revents & libc::POLLIN != 0 {
+        if fault_bits != 0 {
+            RxWakePollOutcome::ReadableWithFault(fault_bits)
+        } else {
+            RxWakePollOutcome::Readable
+        }
+    } else {
+        RxWakePollOutcome::Fault(fault_bits)
+    }
+}
+
+impl WorkerTelemetry {
+    #[inline]
+    pub(in crate::afxdp) fn record_rx_wake_poll_outcome(
+        &mut self,
+        rc: libc::c_int,
+        errno: i32,
+        revents: libc::c_short,
+    ) -> RxWakePollOutcome {
+        let outcome = classify_rx_wake_poll(rc, errno, revents);
+        match outcome {
+            RxWakePollOutcome::Timeout => self.dbg_rx_wake_poll_timeout += 1,
+            RxWakePollOutcome::Readable => self.dbg_rx_wake_poll_readable += 1,
+            RxWakePollOutcome::ReadableWithFault(bits) => {
+                self.dbg_rx_wake_poll_readable += 1;
+                self.dbg_rx_wake_poll_fault += 1;
+                self.dbg_rx_wake_poll_fault_revents |= bits;
+            }
+            RxWakePollOutcome::Fault(bits) => {
+                self.dbg_rx_wake_poll_fault += 1;
+                self.dbg_rx_wake_poll_fault_revents |= bits;
+            }
+            RxWakePollOutcome::Interrupted => self.dbg_rx_wake_poll_eintr += 1,
+            RxWakePollOutcome::Error(err) => {
+                self.dbg_rx_wake_poll_err += 1;
+                self.dbg_rx_wake_poll_errno = err;
+            }
+        }
+        outcome
+    }
+
+    #[inline]
+    pub(in crate::afxdp) fn record_rx_wake_tx_kick_outcome(&mut self, rc: libc::ssize_t, errno: i32) {
+        if rc >= 0 {
+            self.dbg_rx_wake_tx_kick_ok += 1;
+        } else {
+            self.dbg_rx_wake_tx_kick_err += 1;
+            self.dbg_rx_wake_tx_kick_errno = errno;
+        }
+    }
+
+    #[inline]
+    pub(in crate::afxdp) fn reset_rx_wake_diag(&mut self) {
+        self.dbg_rx_wake_poll_timeout = 0;
+        self.dbg_rx_wake_poll_readable = 0;
+        self.dbg_rx_wake_poll_fault = 0;
+        self.dbg_rx_wake_poll_fault_revents = 0;
+        self.dbg_rx_wake_poll_eintr = 0;
+        self.dbg_rx_wake_poll_err = 0;
+        self.dbg_rx_wake_poll_errno = 0;
+        self.dbg_rx_wake_tx_kick_ok = 0;
+        self.dbg_rx_wake_tx_kick_err = 0;
+        self.dbg_rx_wake_tx_kick_errno = 0;
+    }
+}
+
+#[cfg(test)]
+mod rx_wake_telemetry_19854_tests {
+    use super::*;
+
+    #[test]
+    fn rx_wake_poll_classifier_and_telemetry_accounting_cover_all_outcomes_19854() {
+        // Timeout (rc == 0)
+        let mut t = WorkerTelemetry::default();
+        assert_eq!(
+            t.record_rx_wake_poll_outcome(0, 0, 0),
+            RxWakePollOutcome::Timeout
+        );
+        assert_eq!(t.dbg_rx_wake_poll_timeout, 1);
+        assert_eq!(t.dbg_rx_wake_poll_readable, 0);
+        assert_eq!(t.dbg_rx_wake_poll_fault, 0);
+
+        // Readable (POLLIN only)
+        let mut t = WorkerTelemetry::default();
+        assert_eq!(
+            t.record_rx_wake_poll_outcome(1, 0, libc::POLLIN),
+            RxWakePollOutcome::Readable
+        );
+        assert_eq!(t.dbg_rx_wake_poll_timeout, 0);
+        assert_eq!(t.dbg_rx_wake_poll_readable, 1);
+        assert_eq!(t.dbg_rx_wake_poll_fault, 0);
+
+        // Fault-only outcomes (POLLERR, POLLHUP, POLLNVAL, defensive zero revents)
+        for rev in [libc::POLLERR, libc::POLLHUP, libc::POLLNVAL, 0] {
+            let mut t = WorkerTelemetry::default();
+            assert_eq!(
+                t.record_rx_wake_poll_outcome(1, 0, rev),
+                RxWakePollOutcome::Fault(rev)
+            );
+            assert_eq!(t.dbg_rx_wake_poll_timeout, 0);
+            assert_eq!(t.dbg_rx_wake_poll_readable, 0);
+            assert_eq!(t.dbg_rx_wake_poll_fault, 1);
+            assert_eq!(t.dbg_rx_wake_poll_fault_revents, rev);
+            assert_eq!(t.dbg_rx_wake_poll_err, 0);
+        }
+
+        // Mixed readable + fault (POLLIN | POLLERR)
+        let mut t = WorkerTelemetry::default();
+        assert_eq!(
+            t.record_rx_wake_poll_outcome(1, 0, libc::POLLIN | libc::POLLERR),
+            RxWakePollOutcome::ReadableWithFault(libc::POLLERR)
+        );
+        assert_eq!(t.dbg_rx_wake_poll_readable, 1);
+        assert_eq!(t.dbg_rx_wake_poll_fault, 1);
+        assert_eq!(t.dbg_rx_wake_poll_fault_revents, libc::POLLERR);
+
+        // EINTR vs hard poll error + distinct TX kick accounting
+        let mut t = WorkerTelemetry::default();
+        assert_eq!(
+            t.record_rx_wake_poll_outcome(-1, libc::EINTR, 0),
+            RxWakePollOutcome::Interrupted
+        );
+        assert_eq!(t.dbg_rx_wake_poll_eintr, 1);
+        assert_eq!(t.dbg_rx_wake_poll_err, 0);
+
+        assert_eq!(
+            t.record_rx_wake_poll_outcome(-1, libc::EBADF, 0),
+            RxWakePollOutcome::Error(libc::EBADF)
+        );
+        assert_eq!(t.dbg_rx_wake_poll_err, 1);
+        assert_eq!(t.dbg_rx_wake_poll_errno, libc::EBADF);
+
+        t.record_rx_wake_tx_kick_outcome(0, 0);
+        t.record_rx_wake_tx_kick_outcome(-1, libc::EAGAIN);
+        assert_eq!(t.dbg_rx_wake_tx_kick_ok, 1);
+        assert_eq!(t.dbg_rx_wake_tx_kick_err, 1);
+        assert_eq!(t.dbg_rx_wake_tx_kick_errno, libc::EAGAIN);
+
+        t.reset_rx_wake_diag();
+        assert_eq!(t.dbg_rx_wake_poll_timeout, 0);
+        assert_eq!(t.dbg_rx_wake_poll_readable, 0);
+        assert_eq!(t.dbg_rx_wake_poll_fault, 0);
+        assert_eq!(t.dbg_rx_wake_poll_fault_revents, 0);
+        assert_eq!(t.dbg_rx_wake_poll_eintr, 0);
+        assert_eq!(t.dbg_rx_wake_poll_err, 0);
+        assert_eq!(t.dbg_rx_wake_poll_errno, 0);
+        assert_eq!(t.dbg_rx_wake_tx_kick_ok, 0);
+        assert_eq!(t.dbg_rx_wake_tx_kick_err, 0);
+        assert_eq!(t.dbg_rx_wake_tx_kick_errno, 0);
+    }
 }
