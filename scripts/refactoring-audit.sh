@@ -36,6 +36,13 @@
 #
 # Run from repo root or anywhere — uses `git rev-parse` to anchor.
 set -euo pipefail
+
+nul_output=no
+if [ "$#" -gt 0 ] && [ "$1" = "-z" ]; then
+    nul_output=yes
+    shift
+fi
+
 ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
 
@@ -51,11 +58,15 @@ cd "$ROOT"
 # plan retrospectives, findings docs, lockfiles).
 # shellcheck source=scripts/refactoring-audit-lib.sh
 . "$ROOT/scripts/refactoring-audit-lib.sh"
-SKIP_RE="$AUDIT_SKIP_RE"
 
 categorize() {
     local loc=$1
     if [ "$loc" -ge "$AUDIT_REFACTOR_FLOOR" ]; then echo "[REFACTOR]"; else echo "[WATCH]   "; fi
+}
+
+categorize_tag() {
+    local loc=$1
+    if [ "$loc" -ge "$AUDIT_REFACTOR_FLOOR" ]; then echo "[REFACTOR]"; else echo "[WATCH]"; fi
 }
 
 # Echo the subset of the given paths that are existing directories, one
@@ -82,6 +93,35 @@ audit_existing_dirs() {
     return 0
 }
 
+# audit_lang <ext> <root>...
+# Walk existing roots for *.<ext> using NUL-delimited output and filter
+# excluded files inside the loop via audit_is_excluded rather than piping
+# through `grep -vE`. An existing root with zero eligible files (empty or
+# excluded-only) therefore returns 0 without aborting subsequent language
+# auditors, while real `find` traversal errors and `audit_loc` measurement
+# failures remain fatal under `set -euo pipefail` (#19834, #19835).
+audit_lang() {
+    local ext="$1"
+    shift
+    local dirs f loc
+    dirs=$(audit_existing_dirs "$@")
+    [ -z "$dirs" ] && return 0
+    # shellcheck disable=SC2086 # word-split intentional: $dirs is a
+    # newline/space-separated list of validated directory paths.
+    find $dirs -name "*.${ext}" -print0 | while IFS= read -r -d '' f; do
+        audit_is_excluded "$f" && continue
+        [ -f "$f" ] || continue
+        loc=$(audit_loc "$f")
+        if [ "$loc" -ge "$AUDIT_FLOOR" ]; then
+            if [ "$nul_output" = yes ]; then
+                printf '%s\t%d\t%s\0' "$(categorize_tag "$loc")" "$loc" "$f"
+            else
+                printf "%s  %5d  %s\n" "$(categorize "$loc")" "$loc" "$f"
+            fi
+        fi
+    done
+}
+
 audit_rust() {
     # userspace-xdp/src: Aya/eBPF Rust programs (lib.rs is the sole entry point,
     # currently 1373 L but grows with each new protocol handler).
@@ -89,37 +129,14 @@ audit_rust() {
     # Build the dir list defensively (see audit_existing_dirs): a missing
     # root would make `find` exit non-zero and abort the whole script under
     # `set -e`, which is exactly the drift bug #1661 item 8 fixed.
-    local dirs
     # shellcheck disable=SC2086 # word-split intentional: AUDIT_ROOTS_RS
     # is a space-separated list of whitespace-free root names.
-    dirs=$(audit_existing_dirs $AUDIT_ROOTS_RS)
-    [ -z "$dirs" ] && return 0
-    # shellcheck disable=SC2086 # word-split intentional: $dirs is a
-    # newline/space-separated list of validated directory paths.
-    find $dirs -name '*.rs' 2>/dev/null \
-        | grep -vE "$SKIP_RE" \
-        | while read -r f; do
-            loc=$(audit_loc "$f")
-            if [ "$loc" -ge "$AUDIT_FLOOR" ]; then
-                printf "%s  %5d  %s\n" "$(categorize "$loc")" "$loc" "$f"
-            fi
-        done
+    audit_lang rs $AUDIT_ROOTS_RS
 }
 
 audit_go() {
-    local dirs
     # shellcheck disable=SC2086 # see audit_rust.
-    dirs=$(audit_existing_dirs $AUDIT_ROOTS_GO)
-    [ -z "$dirs" ] && return 0
-    # shellcheck disable=SC2086 # see audit_rust.
-    find $dirs -name '*.go' 2>/dev/null \
-        | grep -vE "$SKIP_RE" \
-        | while read -r f; do
-            loc=$(audit_loc "$f")
-            if [ "$loc" -ge "$AUDIT_FLOOR" ]; then
-                printf "%s  %5d  %s\n" "$(categorize "$loc")" "$loc" "$f"
-            fi
-        done
+    audit_lang go $AUDIT_ROOTS_GO
 }
 
 # BPF C programs only (not headers — shared headers are include-time artifacts,
@@ -135,22 +152,15 @@ audit_go() {
 # printed correct output — so regeneration was skipped and the committed
 # heatmap drifted).
 audit_bpf() {
-    local dirs
     # shellcheck disable=SC2086 # see audit_rust.
-    dirs=$(audit_existing_dirs $AUDIT_ROOTS_C)
-    [ -z "$dirs" ] && return 0
-    # shellcheck disable=SC2086 # see audit_rust.
-    find $dirs -name '*.c' 2>/dev/null \
-        | grep -vE "$SKIP_RE" \
-        | while read -r f; do
-            loc=$(audit_loc "$f")
-            if [ "$loc" -ge "$AUDIT_FLOOR" ]; then
-                printf "%s  %5d  %s\n" "$(categorize "$loc")" "$loc" "$f"
-            fi
-        done
+    audit_lang c $AUDIT_ROOTS_C
 }
 
 # LC_ALL=C + multi-key sort: descending LOC (col 2), ascending path (col 3).
 # Both reviewers flagged that bare `sort -rn` yields locale-dependent
 # tie-breakers — explicit multi-key + LC_ALL=C is reproducible.
-(audit_rust; audit_go; audit_bpf) | LC_ALL=C sort -k2,2nr -k3,3
+if [ "$nul_output" = yes ]; then
+    (audit_rust; audit_go; audit_bpf) | LC_ALL=C sort -z -t $'\t' -k2,2nr -k3
+else
+    (audit_rust; audit_go; audit_bpf) | LC_ALL=C sort -k2,2nr -k3
+fi

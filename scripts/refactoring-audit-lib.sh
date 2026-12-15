@@ -53,8 +53,12 @@ AUDIT_SKIP_RE+='|\.lock$'
 
 # audit_is_excluded <path>
 # Exit 0 (true) if the path is excluded from the heatmap, 1 otherwise.
+# Evaluated with LC_ALL=C and bash's built-in POSIX ERE matcher so raw
+# non-ASCII bytes and embedded newlines are handled deterministically
+# without spawning a subprocess per path (#19834, #19835).
 audit_is_excluded() {
-    printf '%s\n' "$1" | grep -qE "$AUDIT_SKIP_RE"
+    local LC_ALL=C
+    [[ "$1" =~ $AUDIT_SKIP_RE ]]
 }
 
 # audit_loc <path>
