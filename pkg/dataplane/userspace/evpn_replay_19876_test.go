@@ -121,9 +121,9 @@ func TestEVPNMirrorReversalAfterFailedPushReplacesPendingManagerPayload19876(t *
 	mirror.Apply(context.Background(), cfg)
 	t.Cleanup(func() { mirror.Stop() })
 
-	// 1. Wait for initial runLoop SyncOnce(A) to complete cleanly before injecting fault.
+	// 1. Wait for initial runLoop SyncOnce(A) to commit snapshot before injecting fault.
 	deadline := time.Now().Add(2 * time.Second)
-	for pushCalls.Load() == 0 {
+	for len(mirror.Snapshot()) == 0 {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for initial SyncOnce(A)")
 		}
