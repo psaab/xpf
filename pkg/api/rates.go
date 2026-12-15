@@ -2,12 +2,16 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/dataplane"
+	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	"github.com/psaab/xpf/pkg/flowexport"
 	"github.com/vishvananda/netlink"
 )
@@ -472,6 +476,152 @@ func (s *Server) startRateSampler(ctx context.Context) {
 	})
 }
 
+// rateBindingScopeProvider is the optional lock-free userspace dataplane
+// capability used by the rate sampler to distinguish AF_XDP-bound physical
+// parents and their logical children from kernel-only interfaces (#19774).
+type rateBindingScopeProvider interface {
+	BindingIfindexScope() dpuserspace.BindingIfindexScope
+}
+
+// rateLinkOwnedByAFXDP reports whether link is an AF_XDP-bound physical parent
+// or a logical child of one, meaning host-stack kernel netlink counters bypass
+// its fast-path transit domain and must never be substituted for unavailable
+// AF_XDP measurements (#19774, #19373).
+func rateLinkOwnedByAFXDP(link netlink.Link, byIndex map[int]netlink.Link, scope dpuserspace.BindingIfindexScope) bool {
+	if link == nil || len(scope.BoundParents) == 0 {
+		return false
+	}
+	attrs := link.Attrs()
+	if attrs == nil || attrs.Index <= 0 {
+		return false
+	}
+	if _, bound := scope.BoundParents[attrs.Index]; bound {
+		return true
+	}
+	if parentIdx, ok := scope.ChildParentByIfindex[attrs.Index]; ok && parentIdx > 0 && parentIdx != attrs.Index {
+		if _, bound := scope.BoundParents[parentIdx]; bound {
+			return true
+		}
+	}
+	const maxDepth = 8
+	cur := attrs.ParentIndex
+	for depth := 0; depth < maxDepth; depth++ {
+		if cur <= 0 || cur == attrs.Index {
+			return false
+		}
+		if _, bound := scope.BoundParents[cur]; bound {
+			return true
+		}
+		parent, ok := byIndex[cur]
+		if !ok || parent == nil || parent.Attrs() == nil {
+			return false
+		}
+		next := parent.Attrs().ParentIndex
+		if next <= 0 || next == cur {
+			return false
+		}
+		cur = next
+	}
+	return false
+}
+
+func (s *Server) collectRateRows(cfg *config.Config, links []netlink.Link) []RateCounters {
+	if cfg == nil {
+		return nil
+	}
+	ifMap := allInterfaceNames(cfg)
+	names := make([]string, 0, len(ifMap))
+	for ifName := range ifMap {
+		names = append(names, ifName)
+	}
+	sort.Strings(names)
+
+	linkByName := make(map[string]netlink.Link, len(links))
+	linkByIndex := make(map[int]netlink.Link, len(links))
+	for _, l := range links {
+		if l == nil || l.Attrs() == nil {
+			continue
+		}
+		attrs := l.Attrs()
+		if attrs.Name != "" {
+			linkByName[attrs.Name] = l
+		}
+		if attrs.Index > 0 {
+			linkByIndex[attrs.Index] = l
+		}
+	}
+
+	dpLoaded := s.dp != nil && s.dp.IsLoaded()
+	var bindingScope dpuserspace.BindingIfindexScope
+	if dpLoaded {
+		if p, ok := s.dpProbe().(rateBindingScopeProvider); ok {
+			bindingScope = p.BindingIfindexScope()
+		}
+	}
+
+	var rows []RateCounters
+	seenKernel := make(map[string]bool, len(names))
+	for _, ifName := range names {
+		kernel := cfg.ResolveKernelIfName(ifName)
+		if kernel == "" || seenKernel[kernel] {
+			continue
+		}
+		seenKernel[kernel] = true
+		row := RateCounters{Name: ifName}
+		if link := linkByName[kernel]; link != nil && link.Attrs() != nil {
+			attrs := link.Attrs()
+			allowNetlinkFallback := !dpLoaded
+			if dpLoaded && attrs.Index > 0 {
+				ctrs, err := s.dp.ReadInterfaceCounters(attrs.Index)
+				switch {
+				case err == nil:
+					row.Source = RateSourceDataplane
+					row.RxPackets = ctrs.RxPackets
+					row.RxBytes = ctrs.RxBytes
+					row.TxPackets = ctrs.TxPackets
+					row.TxBytes = ctrs.TxBytes
+				case rateLinkOwnedByAFXDP(link, linkByIndex, bindingScope):
+					// #19774/#19373: never substitute host-stack netlink stats
+					// for an AF_XDP-bound parent or logical VLAN child.
+					allowNetlinkFallback = false
+				case errors.Is(err, dataplane.ErrInterfaceCountersNotApplicable):
+					// Kernel-only interface (e.g. fxp0/lo0): netlink stats are
+					// the authoritative traffic domain.
+					allowNetlinkFallback = true
+				case len(bindingScope.BoundParents) > 0:
+					// Binding scope is populated and excludes this link: safe
+					// to keep sampling kernel-only interfaces even if helper
+					// status is temporarily stale.
+					allowNetlinkFallback = true
+				default:
+					// Non-sentinel DP read failure without a scope proving
+					// kernel-only ownership: fail closed as unavailable.
+					allowNetlinkFallback = false
+				}
+			}
+			if attrs.Statistics != nil {
+				st := attrs.Statistics
+				if row.Source == RateSourceUnknown && allowNetlinkFallback {
+					row.Source = RateSourceNetlink
+					row.RxPackets = st.RxPackets
+					row.RxBytes = st.RxBytes
+					row.TxPackets = st.TxPackets
+					row.TxBytes = st.TxBytes
+				}
+				if row.Source != RateSourceUnknown {
+					row.Drops = st.RxDropped + st.TxDropped
+				}
+			}
+		}
+		if hw := s.readNICStats(kernel); hw.Supported {
+			row.HWDrops = hw.Total()
+			row.HWDropsSupported = true
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
 func (s *Server) sampleRatesTick(now time.Time) {
 	if s.rateHistory == nil {
 		return
@@ -479,64 +629,10 @@ func (s *Server) sampleRatesTick(now time.Time) {
 	var rows []RateCounters
 	if s.store != nil {
 		if cfg := s.store.ActiveConfig(); cfg != nil {
-			ifMap := allInterfaceNames(cfg)
-			names := make([]string, 0, len(ifMap))
-			for ifName := range ifMap {
-				names = append(names, ifName)
-			}
-			sort.Strings(names)
-
 			// Fetch all kernel links once per tick (O(N) instead of O(N^2)
 			// per-interface net.InterfaceByName + netlink.LinkByName dumps).
-			linkByName := make(map[string]netlink.Link)
-			if links, err := netlink.LinkList(); err == nil {
-				for _, l := range links {
-					if l != nil && l.Attrs() != nil && l.Attrs().Name != "" {
-						linkByName[l.Attrs().Name] = l
-					}
-				}
-			}
-
-			dpLoaded := s.dp != nil && s.dp.IsLoaded()
-			seenKernel := make(map[string]bool, len(names))
-			for _, ifName := range names {
-				kernel := cfg.ResolveKernelIfName(ifName)
-				if kernel == "" || seenKernel[kernel] {
-					continue
-				}
-				seenKernel[kernel] = true
-				row := RateCounters{Name: ifName}
-				if link := linkByName[kernel]; link != nil && link.Attrs() != nil {
-					attrs := link.Attrs()
-					gotDP := false
-					if dpLoaded && attrs.Index > 0 {
-						if ctrs, err := s.dp.ReadInterfaceCounters(attrs.Index); err == nil {
-							row.Source = RateSourceDataplane
-							row.RxPackets = ctrs.RxPackets
-							row.RxBytes = ctrs.RxBytes
-							row.TxPackets = ctrs.TxPackets
-							row.TxBytes = ctrs.TxBytes
-							gotDP = true
-						}
-					}
-					if attrs.Statistics != nil {
-						st := attrs.Statistics
-						if !gotDP {
-							row.Source = RateSourceNetlink
-							row.RxPackets = st.RxPackets
-							row.RxBytes = st.RxBytes
-							row.TxPackets = st.TxPackets
-							row.TxBytes = st.TxBytes
-						}
-						row.Drops = st.RxDropped + st.TxDropped
-					}
-				}
-				if hw := s.readNICStats(kernel); hw.Supported {
-					row.HWDrops = hw.Total()
-					row.HWDropsSupported = true
-				}
-				rows = append(rows, row)
-			}
+			links, _ := netlink.LinkList()
+			rows = s.collectRateRows(cfg, links)
 		}
 	}
 

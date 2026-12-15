@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -10,7 +11,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/dataplane"
+	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	"github.com/psaab/xpf/pkg/flowexport"
+	"github.com/psaab/xpf/pkg/nicstats"
+	"github.com/vishvananda/netlink"
 )
 
 func TestRateHistoryRingsAndMinuteRollup_19588(t *testing.T) {
@@ -483,5 +489,121 @@ func TestRateHistoryQueryEnforcesWindowCutoff_19773(t *testing.T) {
 	res24hExpired := h.QueryAt(t0.Add(26*time.Hour), 24*time.Hour, "ge-0/0/0")
 	if len(res24hExpired.Interfaces["ge-0/0/0"]) != 0 {
 		t.Fatalf("QueryAt(+26h, 24h) returned expired minute sample: %+v", res24hExpired.Interfaces["ge-0/0/0"])
+	}
+}
+
+type rateSamplerStubDP19774 struct {
+	*dataplane.Manager
+	scope     dpuserspace.BindingIfindexScope
+	stale     bool
+	dpRxBytes map[int]uint64
+}
+
+func (*rateSamplerStubDP19774) IsLoaded() bool { return true }
+
+func (d *rateSamplerStubDP19774) BindingIfindexScope() dpuserspace.BindingIfindexScope {
+	return d.scope
+}
+
+func (d *rateSamplerStubDP19774) ReadInterfaceCounters(ifindex int) (dataplane.InterfaceCounterValue, error) {
+	if d.stale {
+		return dataplane.InterfaceCounterValue{}, errors.New("userspace interface counters unavailable: helper status stale")
+	}
+	if _, child := d.scope.ChildParentByIfindex[ifindex]; child {
+		return dataplane.InterfaceCounterValue{}, fmt.Errorf("%w: logical child ifindex %d", dataplane.ErrInterfaceCountersNotApplicable, ifindex)
+	}
+	if rx, ok := d.dpRxBytes[ifindex]; ok {
+		return dataplane.InterfaceCounterValue{RxBytes: rx, RxPackets: rx / 100}, nil
+	}
+	return dataplane.InterfaceCounterValue{}, fmt.Errorf("%w: non-AF_XDP ifindex %d", dataplane.ErrInterfaceCountersNotApplicable, ifindex)
+}
+
+func TestRateSamplerDoesNotSubstituteNetlinkForAFXDP_19774(t *testing.T) {
+	cfg := &config.Config{
+		Interfaces: config.InterfacesConfig{
+			Interfaces: map[string]*config.InterfaceConfig{
+				"ge-0/0/0":     {Name: "ge-0/0/0"},
+				"ge-0/0/0.100": {Name: "ge-0/0/0.100"},
+				"fxp0":         {Name: "fxp0"},
+			},
+		},
+	}
+	dp := &rateSamplerStubDP19774{
+		Manager: dataplane.New(),
+		scope: dpuserspace.BindingIfindexScope{
+			BoundParents:         map[int]struct{}{10: {}},
+			ChildParentByIfindex: map[int]int{11: 10},
+		},
+		dpRxBytes: map[int]uint64{10: 1000},
+	}
+	srv := &Server{
+		dp:          dp,
+		rateHistory: NewRateHistory(),
+		nicStatsFn:  func(string) nicstats.HWDrops { return nicstats.HWDrops{} },
+	}
+
+	mkLinks := func(fxpRx, childRx uint64) []netlink.Link {
+		parentName := cfg.ResolveKernelIfName("ge-0/0/0")
+		childName := cfg.ResolveKernelIfName("ge-0/0/0.100")
+		mgmtName := cfg.ResolveKernelIfName("fxp0")
+		return []netlink.Link{
+			&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{
+				Index: 10, Name: parentName,
+				Statistics: &netlink.LinkStatistics{RxBytes: 99, RxPackets: 1}, // stationary host-stack counters
+			}},
+			&netlink.Vlan{LinkAttrs: netlink.LinkAttrs{
+				Index: 11, ParentIndex: 10, Name: childName,
+				Statistics: &netlink.LinkStatistics{RxBytes: childRx, RxPackets: childRx / 100},
+			}, VlanId: 100},
+			&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{
+				Index: 20, Name: mgmtName,
+				Statistics: &netlink.LinkStatistics{RxBytes: fxpRx, RxPackets: fxpRx / 100},
+			}},
+		}
+	}
+
+	t0 := time.Unix(1_730_000_080, 0)
+	// Ticks 0..1: healthy helper. Parent uses DP (8000 bps), VLAN child stays unavailable, fxp0 uses netlink (4000 bps).
+	srv.rateHistory.Observe(t0, srv.collectRateRows(cfg, mkLinks(1000, 100)), 0)
+	dp.dpRxBytes[10] = 2000
+	srv.rateHistory.Observe(t0.Add(1*time.Second), srv.collectRateRows(cfg, mkLinks(1500, 200)), 0)
+
+	resHealthy := srv.rateHistory.Query(10*time.Minute, "")
+	if got := resHealthy.Interfaces["ge-0/0/0"]; len(got) != 1 || math.Abs(got[0].RxBps-8000) > 1e-6 {
+		t.Fatalf("healthy AF_XDP parent = %+v, want 1 sample at 8000 bps", got)
+	}
+	if got := resHealthy.Interfaces["ge-0/0/0.100"]; len(got) != 0 {
+		t.Fatalf("AF_XDP VLAN child substituted netlink counters: got %+v, want 0 samples", got)
+	}
+	if got := resHealthy.Interfaces["fxp0"]; len(got) != 1 || math.Abs(got[0].RxBps-4000) > 1e-6 {
+		t.Fatalf("kernel-only fxp0 = %+v, want 1 sample at 4000 bps", got)
+	}
+	if fmt.Sprint(resHealthy.UnavailableInterfaces) != "[ge-0/0/0.100]" {
+		t.Fatalf("healthy UnavailableInterfaces = %v, want [ge-0/0/0.100]", resHealthy.UnavailableInterfaces)
+	}
+
+	// Ticks 2..3: helper status goes STALE. Parent must NOT fall back to stationary kernel counters; fxp0 continues working.
+	dp.stale = true
+	srv.rateHistory.Observe(t0.Add(2*time.Second), srv.collectRateRows(cfg, mkLinks(2000, 300)), 0)
+	srv.rateHistory.Observe(t0.Add(3*time.Second), srv.collectRateRows(cfg, mkLinks(2500, 400)), 0)
+
+	resStale := srv.rateHistory.Query(10*time.Minute, "")
+	if got := resStale.Interfaces["ge-0/0/0"]; len(got) != 1 {
+		t.Fatalf("stale helper substituted host-stack netlink counters for AF_XDP parent: got %d samples (%+v), want 1 prior sample only", len(got), got)
+	}
+	if fmt.Sprint(resStale.UnavailableInterfaces) != "[ge-0/0/0 ge-0/0/0.100]" {
+		t.Fatalf("stale UnavailableInterfaces = %v, want [ge-0/0/0 ge-0/0/0.100]", resStale.UnavailableInterfaces)
+	}
+	if got := resStale.Interfaces["fxp0"]; len(got) != 3 || math.Abs(got[2].RxBps-4000) > 1e-6 {
+		t.Fatalf("kernel-only fxp0 during stale helper = %+v, want 3 samples at 4000 bps", got)
+	}
+
+	// Snapshot not ready (empty scope) with non-sentinel DP error must fail closed (no netlink fallback).
+	dp.scope = dpuserspace.BindingIfindexScope{}
+	rowsNoScope := srv.collectRateRows(cfg, mkLinks(3000, 500))
+	for _, r := range rowsNoScope {
+		if r.Source != RateSourceUnknown {
+			t.Errorf("without binding scope on DP read error, %s got source=%v, want RateSourceUnknown", r.Name, r.Source)
+		}
 	}
 }
