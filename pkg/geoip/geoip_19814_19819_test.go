@@ -211,9 +211,19 @@ func TestMonthlyDBIPValidatorScopedByEffectiveURLAndFallback_19817(t *testing.T)
 		}, nil
 	}
 
+	var curTimeMu sync.Mutex
 	curTime := time.Date(2026, 1, 15, 0, 0, 0, 0, time.UTC)
+	setNow := func(ts time.Time) {
+		curTimeMu.Lock()
+		curTime = ts
+		curTimeMu.Unlock()
+	}
 	mgr := NewManager(nil)
-	mgr.nowFn = func() time.Time { return curTime }
+	mgr.nowFn = func() time.Time {
+		curTimeMu.Lock()
+		defer curTimeMu.Unlock()
+		return curTime
+	}
 	t.Cleanup(mgr.Close)
 
 	cfg := ManagerConfig{
@@ -245,7 +255,7 @@ func TestMonthlyDBIPValidatorScopedByEffectiveURLAndFallback_19817(t *testing.T)
 
 	// 3. Rollover to Feb 2026: MUST send unconditional GET (no If-None-Match)
 	//    even though Feb uses the exact same opaque ETag, and install DE!
-	curTime = time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	setNow(time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC))
 	log = nil
 	if err := mgr.RefreshNow(context.Background()); err != nil {
 		t.Fatalf("Feb fetch 1: %v", err)
@@ -268,7 +278,7 @@ func TestMonthlyDBIPValidatorScopedByEffectiveURLAndFallback_19817(t *testing.T)
 
 	// 5. Rollover to Mar 2026 where Mar returns 404 -> falls back to Feb:
 	//    Mar attempt MUST be unconditional; Feb fallback matches installed URL so may be conditional.
-	curTime = time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	setNow(time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC))
 	log = nil
 	if err := mgr.RefreshNow(context.Background()); err != nil {
 		t.Fatalf("Mar 404->Feb fallback: %v", err)
@@ -285,7 +295,7 @@ func TestMonthlyDBIPValidatorScopedByEffectiveURLAndFallback_19817(t *testing.T)
 
 	// 6. Jump to May 2026 where May returns 404 -> falls back to Apr (NOT installed Feb!):
 	//    BOTH May primary AND Apr fallback MUST be unconditional, installing JP!
-	curTime = time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
+	setNow(time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC))
 	log = nil
 	if err := mgr.RefreshNow(context.Background()); err != nil {
 		t.Fatalf("May 404->Apr fallback: %v", err)

@@ -627,6 +627,7 @@ func (m *Manager) ensureProcessLocked(cfg config.UserspaceConfig) (retErr error)
 					m.replayCachedPktIOLocked()
 				}
 				m.resetForwardingGroupsHelperAckLocked()
+				m.resetGeoIPHelperAckLocked()
 				m.notifyHelperGenChangedLocked(m.procGen)
 				return nil
 			}

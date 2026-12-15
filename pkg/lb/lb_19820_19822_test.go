@@ -154,6 +154,68 @@ func TestStateJoinRejectsMismatchedVIPAndBackendTuples_19820(t *testing.T) {
 	if be3 := stMatch.VIPs[0].Backends[0]; be3.StatsUnavailable || be3.Packets != 77 || be3.Bytes != 8800 || be3.Connections != 4 {
 		t.Fatalf("matching port443 backend = %+v, want exact 77/8800/4", be3)
 	}
+
+	// Mode mismatch (dnat -> dsr-l2) under same VIP name/addr/proto/port marks unavailable.
+	curStats = &DataplaneStats{
+		DNATSessionsActive: 5,
+		VIPs: []DataplaneVIPStat{
+			{
+				Name:     "web",
+				Address:  "203.0.113.10",
+				Protocol: "tcp",
+				Port:     443,
+				Mode:     "dsr-l2",
+				Backends: []DataplaneBackendStat{
+					{Address: "10.0.1.11", TargetPort: 8443, Packets: 333, Bytes: 44400, Connections: 6},
+				},
+			},
+		},
+	}
+	stModeMismatch := mgr.State()
+	if stModeMismatch.DataplaneStatsOK || !stModeMismatch.VIPs[0].Backends[0].StatsUnavailable || stModeMismatch.VIPs[0].Backends[0].Packets != 0 {
+		t.Fatalf("mode mismatch attributed stale stats: %+v", stModeMismatch)
+	}
+
+	// IPv6 non-canonical address spelling and uppercase protocol normalize and match cleanly.
+	cfgV6 := &config.LoadBalancerConfig{
+		VIPs: map[string]*config.LoadBalancerVIP{
+			"web6": {
+				Name:     "web6",
+				Address:  "2001:0db8:0000::443",
+				Protocol: "TCP",
+				Port:     443,
+				Mode:     "DNAT",
+				Backends: []*config.LoadBalancerBackend{
+					{Address: "2001:0db8:0000:be::0001", Weight: 100, HasWeight: true, TargetPort: 8443},
+				},
+			},
+		},
+	}
+	if err := mgr.SetConfig(cfgV6); err != nil {
+		t.Fatalf("SetConfig(web6): %v", err)
+	}
+	curStats = &DataplaneStats{
+		DNATSessionsActive: 2,
+		VIPs: []DataplaneVIPStat{
+			{
+				Name:     "web6",
+				Address:  "2001:db8::443",
+				Protocol: "tcp",
+				Port:     443,
+				Mode:     "dnat",
+				Backends: []DataplaneBackendStat{
+					{Address: "2001:db8:0:be::1", TargetPort: 8443, Packets: 19, Bytes: 2048, Connections: 2},
+				},
+			},
+		},
+	}
+	stV6 := mgr.State()
+	if !stV6.DataplaneStatsOK || stV6.DNATSessionsActive != 2 {
+		t.Fatalf("canonical IPv6/protocol join failed: %+v", stV6)
+	}
+	if beV6 := stV6.VIPs[0].Backends[0]; beV6.StatsUnavailable || beV6.Packets != 19 || beV6.Bytes != 2048 || beV6.Connections != 2 {
+		t.Fatalf("canonical IPv6/protocol backend = %+v, want exact 19/2048/2", beV6)
+	}
 }
 
 // TestFormatStateRendersUnavailableOnStatsFailureAndConfigFallback_19821 pins #19821:

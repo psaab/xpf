@@ -1,12 +1,20 @@
 package daemon
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane"
+	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	"github.com/psaab/xpf/pkg/geoip"
 	"github.com/psaab/xpf/pkg/lb"
+)
+
+var (
+	_ geoIPUpdater            = (*dpuserspace.LegacyDataPlaneAdapter)(nil)
+	_ geoIPAckQuerier         = (*dpuserspace.LegacyDataPlaneAdapter)(nil)
+	_ geoIPHelperStateQuerier = (*dpuserspace.LegacyDataPlaneAdapter)(nil)
 )
 
 // TestReadLBStatsNilDataplaneReturnsError_19821 pins #19821:
@@ -93,5 +101,36 @@ func TestDaemonGeoIPHelperStateWiring_19819(t *testing.T) {
 	stAfter := d.GeoIPStatus()
 	if stAfter.AcknowledgedGeneration != 0 || stAfter.HelperNetsCountryV4 != 0 || stAfter.HelperNetsASNV4 != 0 {
 		t.Fatalf("GeoIPStatus failed to reflect helper restart invalidation: %+v", stAfter)
+	}
+}
+
+// TestDaemonGeoIPLegacyAdapterWiring_19818_19819 pins production wiring where
+// d.dataplane() is *userspace.LegacyDataPlaneAdapter: pushGeoIPSnapshotErr and
+// GeoIPStatus must both reach the underlying userspace.Manager through the
+// adapter (deferred sync before helper start, exact desired/acked/pending state,
+// and nil-manager safe fallback).
+func TestDaemonGeoIPLegacyAdapterWiring_19818_19819(t *testing.T) {
+	mgr := dpuserspace.New()
+	adapter := dpuserspace.NewLegacyDataPlaneAdapter(mgr)
+
+	d := &Daemon{}
+	d.setDataplane(adapter)
+	d.initGeoIP()
+
+	snap := &geoip.TableSnapshot{
+		Generation: 3,
+		CountryV4:  []geoip.CountryPrefixEntry{{Prefix: "1.1.1.0/24", Country: "US"}},
+		ASNV4:      []geoip.ASNPrefixEntry{{Prefix: "1.1.1.0/24", ASN: 13335}},
+	}
+	// Helper is not running yet -> adapter forwards to mgr.UpdateGeoIP and returns ErrSyncDeferred.
+	if err := d.pushGeoIPSnapshotErr(snap); !errors.Is(err, geoip.ErrSyncDeferred) {
+		t.Fatalf("pushGeoIPSnapshotErr via LegacyDataPlaneAdapter = %v, want ErrSyncDeferred", err)
+	}
+	des, ack, pending := mgr.GeoIPSyncGenerations()
+	if des != 3 || ack != 0 || !pending {
+		t.Fatalf("underlying userspace.Manager did not receive UpdateGeoIP via adapter: (%d,%d,%v), want (3,0,true)", des, ack, pending)
+	}
+	if st := d.GeoIPStatus(); st.AcknowledgedGeneration != 0 || st.HelperNetsCountryV4 != 0 {
+		t.Fatalf("GeoIPStatus before helper ack = %+v, want acked=0 counts=0", st)
 	}
 }

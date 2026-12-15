@@ -210,3 +210,46 @@ func (m *Manager) replayPendingGeoIPLocked() {
 	}
 	m.markGeoIPSnapshotAckedLocked(wire)
 }
+
+var (
+	_ interface {
+		UpdateGeoIP(*geoip.TableSnapshot) error
+		GeoIPSyncGenerations() (desired, acked uint64, pending bool)
+		GeoIPHelperState() geoip.HelperSyncState
+	} = (*Manager)(nil)
+	_ interface {
+		UpdateGeoIP(*geoip.TableSnapshot) error
+		GeoIPSyncGenerations() (desired, acked uint64, pending bool)
+		GeoIPHelperState() geoip.HelperSyncState
+	} = (*LegacyDataPlaneAdapter)(nil)
+)
+
+// UpdateGeoIP forwards live GeoIP table updates through the legacy dataplane
+// adapter used by Daemon in production userspace mode (#19818, #19819).
+func (a *LegacyDataPlaneAdapter) UpdateGeoIP(src *geoip.TableSnapshot) error {
+	m, err := a.managerOrErr()
+	if err != nil {
+		return geoip.ErrSyncDeferred
+	}
+	return m.UpdateGeoIP(src)
+}
+
+// GeoIPSyncGenerations forwards GeoIP generation queries through the legacy
+// dataplane adapter (#19819).
+func (a *LegacyDataPlaneAdapter) GeoIPSyncGenerations() (desired, acked uint64, pending bool) {
+	m, err := a.managerOrErr()
+	if err != nil {
+		return 0, 0, false
+	}
+	return m.GeoIPSyncGenerations()
+}
+
+// GeoIPHelperState forwards live helper-acknowledged GeoIP generation and
+// prefix counts through the legacy dataplane adapter (#19819).
+func (a *LegacyDataPlaneAdapter) GeoIPHelperState() geoip.HelperSyncState {
+	m, err := a.managerOrErr()
+	if err != nil {
+		return geoip.HelperSyncState{}
+	}
+	return m.GeoIPHelperState()
+}

@@ -51,10 +51,10 @@ func scrapeGeoIPMap(t *testing.T, s *Server) (map[string]float64, map[string]str
 //   - xpf_geoip_records_total help describes locally compiled desired records
 //   - xpf_geoip_dataplane_records_total and xpf_geoip_dataplane_acknowledged_generation
 //     separately report acknowledged helper state across:
-//       1. deferred helper
-//       2. failed update with older acknowledged table
-//       3. converged acknowledgement
-//       4. helper restart invalidation
+//     1. deferred helper
+//     2. failed update with older acknowledged table
+//     3. converged acknowledgement
+//     4. helper restart invalidation
 func TestGeoIPMetricsDistinguishLocalCompiledFromHelperAcked_19819(t *testing.T) {
 	var curStatus geoip.Status
 	srv := NewServer(Config{

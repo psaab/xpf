@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/psaab/xpf/pkg/dataplane"
 	"github.com/psaab/xpf/pkg/geoip"
 )
 
@@ -21,6 +22,7 @@ func TestGeoIPHelperStateTracksAckedCountsAndResetsOnRestart_19819(t *testing.T)
 	now := time.Unix(1_730_000_000, 0)
 	var failRPC bool
 	m := &Manager{
+		bpfShim:           dataplane.New(),
 		publishedSnapshot: 1,
 		lastSnapshot:      &ConfigSnapshot{Generation: 1},
 		geoIPNowFn:        func() time.Time { return now },
@@ -96,12 +98,62 @@ func TestGeoIPHelperStateTracksAckedCountsAndResetsOnRestart_19819(t *testing.T)
 		t.Fatalf("after gen2 convergence: GeoIPHelperState = %+v, want gen=2 counts=%+v", hs, wantGen2)
 	}
 
-	// 5. Helper restart immediately invalidates helper generation and counts to 0.
+	// 5. Helper restart / fresh helper startup immediately invalidates helper
+	// generation and counts to 0 while keeping replay pending.
 	m.mu.Lock()
 	m.resetGeoIPHelperAckLocked()
 	m.mu.Unlock()
 	hs = m.GeoIPHelperState()
 	if hs.AcknowledgedGeneration != 0 || hs.Counts != (geoip.RecordCounts{}) {
 		t.Fatalf("after helper restart: GeoIPHelperState = %+v, want zero", hs)
+	}
+	if _, _, pending := m.GeoIPSyncGenerations(); !pending {
+		t.Fatal("after helper restart: expected geoIPSyncPending=true for retained table")
+	}
+
+	// 6. Partial publish (cloneRetainedSnapshotLocked + adoptPublishedSnapshotLocked)
+	// rebases latest m.lastGeoIP onto a retained snapshot carrying an older GeoIP
+	// table and updates GeoIPHelperState() truthfully with gen 2 counts.
+	m.mu.Lock()
+	m.lastSnapshot = &ConfigSnapshot{
+		Generation: 1,
+		GeoIP:      GeoIPSnapshotFromTable(gen1),
+	}
+	next, ok := m.cloneRetainedSnapshotLocked()
+	if !ok {
+		m.mu.Unlock()
+		t.Fatal("cloneRetainedSnapshotLocked returned false")
+	}
+	if next.GeoIP == nil || next.GeoIP.Generation != 2 || len(next.GeoIP.CountryV4) != 3 {
+		m.mu.Unlock()
+		t.Fatalf("cloneRetainedSnapshotLocked did not rebase latest m.lastGeoIP: %+v", next.GeoIP)
+	}
+	m.bumpRetainedGenerationLocked(&next)
+	pub := preparePrehashedPublish(&next)
+	m.adoptPublishedSnapshotLocked(&next, pub, "test-partial-geoip", false, 0)
+	m.mu.Unlock()
+
+	hs = m.GeoIPHelperState()
+	if hs.AcknowledgedGeneration != 2 || hs.Counts != wantGen2 {
+		t.Fatalf("after partial publish adopt: GeoIPHelperState = %+v, want gen=2 counts=%+v", hs, wantGen2)
+	}
+	if des, ack, pending := m.GeoIPSyncGenerations(); des != 2 || ack != 2 || pending {
+		t.Fatalf("after partial publish adopt: generations=(%d,%d,%v), want (2,2,false)", des, ack, pending)
+	}
+
+	// 7. LegacyDataPlaneAdapter forwards UpdateGeoIP, GeoIPSyncGenerations, and GeoIPHelperState.
+	adapter := NewLegacyDataPlaneAdapter(m)
+	if ahs := adapter.GeoIPHelperState(); ahs != hs {
+		t.Fatalf("LegacyDataPlaneAdapter.GeoIPHelperState = %+v, want %+v", ahs, hs)
+	}
+	if d, a, p := adapter.GeoIPSyncGenerations(); d != 2 || a != 2 || p {
+		t.Fatalf("LegacyDataPlaneAdapter.GeoIPSyncGenerations = (%d,%d,%v), want (2,2,false)", d, a, p)
+	}
+	nilAdapter := NewLegacyDataPlaneAdapter(nil)
+	if err := nilAdapter.UpdateGeoIP(gen1); !errors.Is(err, geoip.ErrSyncDeferred) {
+		t.Fatalf("nil LegacyDataPlaneAdapter.UpdateGeoIP = %v, want ErrSyncDeferred", err)
+	}
+	if ahs := nilAdapter.GeoIPHelperState(); ahs != (geoip.HelperSyncState{}) {
+		t.Fatalf("nil LegacyDataPlaneAdapter.GeoIPHelperState = %+v, want zero", ahs)
 	}
 }
