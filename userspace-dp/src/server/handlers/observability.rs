@@ -274,27 +274,28 @@ fn interface_name_for_ifindex(guard: &ServerState, ifindex: i32) -> String {
     format!("ifindex:{ifindex}")
 }
 
-fn zone_id_by_name(guard: &ServerState, zone: &str) -> Option<u16> {
+fn zone_id_by_name(guard: &ServerState, zone: &str) -> Option<u32> {
     let trimmed = zone.trim();
     if trimmed.is_empty() {
         return Some(0);
     }
-    if let Ok(id) = trimmed.parse::<u16>() {
+    if let Ok(id) = trimmed.parse::<u32>() {
         return Some(id);
     }
     let snap = guard.snapshot.as_ref()?;
     snap.zones
         .iter()
         .find(|z| z.name == trimmed)
-        .map(|z| z.id as u16)
+        .map(|z| z.id)
+        .filter(|&id| id != 0)
 }
 
-fn zone_name_by_id(guard: &ServerState, zone_id: u16) -> String {
+fn zone_name_by_id(guard: &ServerState, zone_id: u32) -> String {
     if zone_id == 0 {
         return String::new();
     }
     if let Some(snap) = guard.snapshot.as_ref()
-        && let Some(z) = snap.zones.iter().find(|z| z.id as u16 == zone_id)
+        && let Some(z) = snap.zones.iter().find(|z| z.id == zone_id)
     {
         return z.name.clone();
     }
@@ -963,5 +964,179 @@ mod tests {
 
         let (missing_ifindexes, _) = resolve_capture_interface_scope(&guard, "irb.999");
         assert!(missing_ifindexes.is_empty());
+    }
+
+    #[test]
+    fn trace_zone_selection_and_labels_preserve_full_u32_in_both_orders_19862() {
+        use std::net::IpAddr;
+
+        const DEPT96: u32 = 3_747_813_571; // low16 = 6339
+        const DEPT772: u32 = 2_639_599_811; // low16 = 6339
+        const DEPT5146: u32 = 4_065_525_760; // low16 = 0
+
+        let zones_fwd = vec![
+            crate::protocol::ZoneSnapshot {
+                name: "dept96".to_string(),
+                id: DEPT96,
+                ..Default::default()
+            },
+            crate::protocol::ZoneSnapshot {
+                name: "dept772".to_string(),
+                id: DEPT772,
+                ..Default::default()
+            },
+            crate::protocol::ZoneSnapshot {
+                name: "dept5146".to_string(),
+                id: DEPT5146,
+                ..Default::default()
+            },
+        ];
+        let mut zones_rev = zones_fwd.clone();
+        zones_rev.reverse();
+
+        for zones in [&zones_fwd, &zones_rev] {
+            let mut snap = crate::protocol::ConfigSnapshot::default();
+            snap.zones = zones.clone();
+            let guard = ServerState {
+                status: crate::protocol::ProcessStatus::default(),
+                snapshot: Some(snap),
+                afxdp: crate::afxdp::Coordinator::new(),
+                state_writer: std::sync::Arc::new(crate::state_writer::StateWriter::new()),
+                quarantined_after_panic: false,
+                snapshot_policy_mismatch_total: 0,
+            };
+
+            // Full-width lookup distinguishes dept96 vs dept772 and keeps dept5146 nonzero.
+            assert_eq!(zone_id_by_name(&guard, "dept96"), Some(DEPT96));
+            assert_eq!(zone_id_by_name(&guard, "dept772"), Some(DEPT772));
+            assert_eq!(zone_id_by_name(&guard, "dept5146"), Some(DEPT5146));
+            assert_eq!(zone_id_by_name(&guard, ""), Some(0));
+
+            // Reverse name lookup labels each zone accurately regardless of snapshot order.
+            assert_eq!(zone_name_by_id(&guard, DEPT96), "dept96");
+            assert_eq!(zone_name_by_id(&guard, DEPT772), "dept772");
+            assert_eq!(zone_name_by_id(&guard, DEPT5146), "dept5146");
+            assert_eq!(zone_name_by_id(&guard, 0), "");
+
+            // Build filters and verify exact selection & wire rendering via TraceHub.
+            let mut req96 = crate::protocol::TraceControlRequest::default();
+            req96.zone = "dept96".to_string();
+            let f96 = build_trace_filter(&guard, &req96).expect("dept96 filter");
+            assert_eq!(f96.ingress_zone_id, DEPT96);
+            assert!(f96.matches(
+                10,
+                10,
+                DEPT96,
+                6,
+                IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
+                IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2)),
+                1000,
+                443,
+            ));
+            assert!(!f96.matches(
+                11,
+                11,
+                DEPT772,
+                6,
+                IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
+                IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2)),
+                1000,
+                443,
+            ));
+
+            let mut req5146 = crate::protocol::TraceControlRequest::default();
+            req5146.zone = "dept5146".to_string();
+            let f5146 = build_trace_filter(&guard, &req5146).expect("dept5146 filter");
+            assert_eq!(f5146.ingress_zone_id, DEPT5146);
+            assert!(f5146.matches(
+                12,
+                12,
+                DEPT5146,
+                6,
+                IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
+                IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2)),
+                1000,
+                443,
+            ));
+            assert!(
+                !f5146.matches(
+                    10,
+                    10,
+                    DEPT96,
+                    6,
+                    IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
+                    IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2)),
+                    1000,
+                    443,
+                ),
+                "dept5146 (low16=0) must never act as wildcard"
+            );
+
+            // Empty selector remains unrestricted match-all.
+            let f_any = build_trace_filter(
+                &guard,
+                &crate::protocol::TraceControlRequest::default(),
+            )
+            .expect("empty zone filter");
+            assert_eq!(f_any.ingress_zone_id, 0);
+            for zid in [DEPT96, DEPT772, DEPT5146] {
+                assert!(f_any.matches(
+                    10,
+                    10,
+                    zid,
+                    6,
+                    IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
+                    IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2)),
+                    1000,
+                    443,
+                ));
+            }
+
+            // End-to-end snapshot wire labels preserve distinct ingress/egress names.
+            guard.afxdp.observability.arm_trace(
+                TraceSessionConfig {
+                    filter: f_any,
+                    max_packets: 4,
+                    timeout_secs: 30,
+                },
+                10_000_000_000,
+            );
+            let mut b = guard
+                .afxdp
+                .observability
+                .maybe_start_trace_packet(
+                    10_000_001_000,
+                    0,
+                    10,
+                    10,
+                    0,
+                    0,
+                    DEPT772,
+                    6,
+                    IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
+                    IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2)),
+                    1000,
+                    443,
+                    64,
+                )
+                .expect("trace packet");
+            b.record_policy(
+                crate::afxdp::trace::TraceStageOutcome::Permit,
+                1,
+                DEPT5146,
+            );
+            assert!(guard.afxdp.observability.commit_trace(b, 10_000_002_000));
+            let mut resp = ControlResponse::default();
+            attach_trace_snapshot(&guard, 10_000_003_000, &mut resp);
+            let records = resp
+                .observability
+                .expect("observability")
+                .trace
+                .expect("trace")
+                .records;
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].ingress_zone, "dept772");
+            assert_eq!(records[0].egress_zone, "dept5146");
+        }
     }
 }

@@ -304,8 +304,8 @@ pub(crate) struct TraceRecord {
     pub ingress_ifindex: i32,
     pub ingress_queue: u32,
     pub vlan_id: u16,
-    pub ingress_zone_id: u16,
-    pub egress_zone_id: u16,
+    pub ingress_zone_id: u32,
+    pub egress_zone_id: u32,
     pub addr_family: u8,
     pub protocol: u8,
     pub pkt_len: u16,
@@ -348,7 +348,7 @@ pub(crate) struct TraceFilter {
     /// When nonzero, matches any logical unit arriving on this physical parent
     /// trunk (independent of child count or snapshot row order) (#19698).
     pub ingress_parent_ifindex: i32,
-    pub ingress_zone_id: u16, // 0 = any
+    pub ingress_zone_id: u32, // 0 = any
     pub protocol: u8,         // 0 = any
     pub src: CapturePrefixFilter,
     pub dst: CapturePrefixFilter,
@@ -403,7 +403,7 @@ impl TraceFilter {
         &self,
         ingress_ifindex: i32,
         physical_ingress_ifindex: i32,
-        ingress_zone_id: u16,
+        ingress_zone_id: u32,
         protocol: u8,
         src_ip: IpAddr,
         dst_ip: IpAddr,

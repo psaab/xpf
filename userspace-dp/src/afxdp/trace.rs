@@ -105,8 +105,8 @@ struct AtomicTraceSlot {
     ingress_ifindex: AtomicI32,
     ingress_queue: AtomicU32,
     vlan_id: AtomicU16,
-    ingress_zone_id: AtomicU16,
-    egress_zone_id: AtomicU16,
+    ingress_zone_id: AtomicU32,
+    egress_zone_id: AtomicU32,
     addr_family: AtomicU8,
     protocol: AtomicU8,
     pkt_len: AtomicU16,
@@ -152,8 +152,8 @@ impl AtomicTraceSlot {
             ingress_ifindex: AtomicI32::new(0),
             ingress_queue: AtomicU32::new(0),
             vlan_id: AtomicU16::new(0),
-            ingress_zone_id: AtomicU16::new(0),
-            egress_zone_id: AtomicU16::new(0),
+            ingress_zone_id: AtomicU32::new(0),
+            egress_zone_id: AtomicU32::new(0),
             addr_family: AtomicU8::new(0),
             protocol: AtomicU8::new(0),
             pkt_len: AtomicU16::new(0),
@@ -359,7 +359,7 @@ impl PacketTraceBuilder {
         ingress_ifindex: i32,
         ingress_queue: u32,
         vlan_id: u16,
-        ingress_zone_id: u16,
+        ingress_zone_id: u32,
         protocol: u8,
         src_ip: IpAddr,
         dst_ip: IpAddr,
@@ -399,8 +399,8 @@ impl PacketTraceBuilder {
             TraceStageKind::Ingress,
             TraceStageOutcome::Pass,
             ingress_ifindex.max(0) as u32,
-            ingress_queue,
-            ((vlan_id as u32) << 16) | (ingress_zone_id as u32),
+            ((vlan_id as u32) << 16) | (ingress_queue & 0xffff),
+            ingress_zone_id,
             None,
         );
         b
@@ -443,7 +443,7 @@ impl PacketTraceBuilder {
                 TraceStageOutcome::Drop
             },
             reason_code,
-            self.record.ingress_zone_id as u32,
+            self.record.ingress_zone_id,
             0,
             None,
         );
@@ -526,7 +526,7 @@ impl PacketTraceBuilder {
         &mut self,
         outcome: TraceStageOutcome,
         policy_id: u32,
-        egress_zone_id: u16,
+        egress_zone_id: u32,
     ) {
         self.record.policy_id = policy_id;
         self.record.egress_zone_id = egress_zone_id;
@@ -534,8 +534,8 @@ impl PacketTraceBuilder {
             TraceStageKind::Policy,
             outcome,
             policy_id,
-            self.record.ingress_zone_id as u32,
-            egress_zone_id as u32,
+            self.record.ingress_zone_id,
+            egress_zone_id,
             None,
         );
     }
@@ -791,18 +791,18 @@ impl PacketTraceBuilder {
         logical_ingress_ifindex: i32,
         meta_ingress_zone: u32,
         ingress_zone_override: Option<u32>,
-    ) -> u16 {
+    ) -> u32 {
         if let Some(z) = ingress_zone_override.filter(|&z| z != 0) {
-            return z as u16;
+            return z;
         }
         if meta_ingress_zone != 0 {
-            return meta_ingress_zone as u16;
+            return meta_ingress_zone;
         }
         forwarding
             .ifindex_to_zone_id
             .get(&logical_ingress_ifindex)
             .copied()
-            .unwrap_or(0) as u16
+            .unwrap_or(0)
     }
 
     #[inline]
@@ -1013,7 +1013,7 @@ impl TraceHub {
         physical_ingress_ifindex: i32,
         ingress_queue: u32,
         vlan_id: u16,
-        ingress_zone_id: u16,
+        ingress_zone_id: u32,
         protocol: u8,
         src_ip: IpAddr,
         dst_ip: IpAddr,
@@ -1077,7 +1077,7 @@ impl TraceHub {
         ingress_ifindex: i32,
         ingress_queue: u32,
         vlan_id: u16,
-        ingress_zone_id: u16,
+        ingress_zone_id: u32,
         protocol: u8,
         src_ip: IpAddr,
         dst_ip: IpAddr,

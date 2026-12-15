@@ -3695,7 +3695,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     None
                 };
                 let mut trace_session_hit = false;
-                let mut trace_policy: Option<(crate::afxdp::trace::TraceStageOutcome, u32, u16)> =
+                let mut trace_policy: Option<(crate::afxdp::trace::TraceStageOutcome, u32, u32)> =
                     None;
                 let mut decision = if let Some(flow) = flow.as_ref() {
                     let resolved_session = if !owner_syn_reuse {
@@ -3750,7 +3750,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             trace_policy = Some((
                                 crate::afxdp::trace::TraceStageOutcome::Permit,
                                 resolved.metadata.policy_id,
-                                resolved.metadata.egress_zone as u16,
+                                resolved.metadata.egress_zone,
                             ));
                         }
                         // #10597 G5: a queued WireGuard record may only enter
@@ -5855,7 +5855,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 trace_policy = Some((
                                     crate::afxdp::trace::TraceStageOutcome::Permit,
                                     resolved.metadata.policy_id,
-                                    resolved.metadata.egress_zone as u16,
+                                    resolved.metadata.egress_zone,
                                 ));
                             }
                             telemetry.counters.session_misses += 1;
@@ -8327,7 +8327,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         }
                                     },
                                     policy_result.policy_id,
-                                    to_zone_id as u16,
+                                    to_zone_id,
                                 ));
                             // #1620: cold-path latency histogram post-eval record.
                             // q32-skip + wrapper_underflow_count per plan v4 §4.4.

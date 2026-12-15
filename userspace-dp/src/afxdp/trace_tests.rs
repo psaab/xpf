@@ -578,3 +578,132 @@ fn trace_zone_filter_resolves_afxdp_ingress_zone_and_preserves_overrides_19683()
     .expect("decapped trace");
     assert_eq!(b_decap.record().ingress_zone_id, 15);
 }
+
+#[test]
+fn trace_preserves_full_u32_zone_ids_across_filter_record_and_stages_19862() {
+    // StableZoneID("dept96") = 3747813571 (low16 = 6339)
+    // StableZoneID("dept772") = 2639599811 (low16 = 6339)
+    // StableZoneID("dept5146") = 4065525760 (low16 = 0)
+    const DEPT96: u32 = 3_747_813_571;
+    const DEPT772: u32 = 2_639_599_811;
+    const DEPT5146: u32 = 4_065_525_760;
+    assert_eq!(DEPT96 as u16, DEPT772 as u16);
+    assert_eq!(DEPT5146 as u16, 0);
+
+    let obs = crate::afxdp::stage_profile::ObservabilityHub::new();
+    let mut forwarding = crate::afxdp::types::ForwardingState::default();
+    forwarding.ifindex_to_zone_id.insert(10, DEPT96);
+    forwarding.ifindex_to_zone_id.insert(11, DEPT772);
+    forwarding.ifindex_to_zone_id.insert(12, DEPT5146);
+
+    let meta = crate::afxdp::types::UserspaceDpMeta {
+        ingress_ifindex: 10,
+        ingress_vlan_id: 250,
+        protocol: 6,
+        pkt_len: 128,
+        ..Default::default()
+    };
+    let flow = crate::afxdp::types::SessionFlow {
+        src_ip: IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1)),
+        dst_ip: IpAddr::V4(Ipv4Addr::new(10, 2, 0, 2)),
+        forward_key: crate::session::SessionKey {
+            addr_family: libc::AF_INET as u8,
+            protocol: 6,
+            src_ip: IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1)),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(10, 2, 0, 2)),
+            src_port: 12345,
+            dst_port: 443,
+            routing_domain: 0,
+            discriminator: Default::default(),
+        },
+    };
+
+    // 1. Selecting DEPT96 matches DEPT96 only, never DEPT772 (same low16) or DEPT5146.
+    let mut cfg = TraceSessionConfig::default();
+    cfg.filter.ingress_zone_id = DEPT96;
+    obs.arm_trace(cfg, 1_000_000_000);
+    let mut b96 = PacketTraceBuilder::start_from_flow(
+        &obs,
+        1_000_001_000,
+        0,
+        10,
+        10,
+        3,
+        meta,
+        &forwarding,
+        None,
+        Some(&flow),
+        false,
+    )
+    .expect("dept96 packet must match dept96 filter");
+    assert!(
+        PacketTraceBuilder::start_from_flow(
+            &obs,
+            1_000_002_000,
+            0,
+            11,
+            11,
+            3,
+            meta,
+            &forwarding,
+            None,
+            Some(&flow),
+            false,
+        )
+        .is_none(),
+        "dept772 shares low16 with dept96 and must NOT cross-match"
+    );
+    b96.record_policy(TraceStageOutcome::Permit, 77, DEPT772);
+    assert!(obs.commit_trace(b96, 1_000_003_000));
+
+    let snap = obs.trace_snapshot(1_000_004_000);
+    assert_eq!(snap.records.len(), 1);
+    let rec = &snap.records[0];
+    assert_eq!(rec.ingress_zone_id, DEPT96);
+    assert_eq!(rec.egress_zone_id, DEPT772);
+    assert_eq!(rec.vlan_id, 250);
+    assert_eq!(rec.ingress_queue, 3);
+    assert_eq!(rec.stages[0].stage, TraceStageKind::Ingress);
+    assert_eq!(rec.stages[0].detail_b, (250u32 << 16) | 3u32);
+    assert_eq!(rec.stages[0].detail_c, DEPT96);
+    assert_eq!(rec.stages[1].stage, TraceStageKind::Policy);
+    assert_eq!(rec.stages[1].detail_b, DEPT96);
+    assert_eq!(rec.stages[1].detail_c, DEPT772);
+
+    // 2. Selecting DEPT5146 (low16 == 0) must NOT become a wildcard.
+    let mut cfg_zero_low = TraceSessionConfig::default();
+    cfg_zero_low.filter.ingress_zone_id = DEPT5146;
+    obs.arm_trace(cfg_zero_low, 2_000_000_000);
+    assert!(
+        PacketTraceBuilder::start_from_flow(
+            &obs,
+            2_000_001_000,
+            0,
+            10,
+            10,
+            0,
+            meta,
+            &forwarding,
+            None,
+            Some(&flow),
+            false,
+        )
+        .is_none(),
+        "dept5146 (low16=0) must NOT match dept96 as a wildcard"
+    );
+    let b5146 = PacketTraceBuilder::start_from_flow(
+        &obs,
+        2_000_002_000,
+        0,
+        12,
+        12,
+        0,
+        meta,
+        &forwarding,
+        None,
+        Some(&flow),
+        false,
+    )
+    .expect("dept5146 packet must match dept5146 filter");
+    assert_eq!(b5146.record().ingress_zone_id, DEPT5146);
+}

@@ -933,7 +933,7 @@ impl ObservabilityHub {
         physical_ingress_ifindex: i32,
         ingress_queue: u32,
         vlan_id: u16,
-        ingress_zone_id: u16,
+        ingress_zone_id: u32,
         protocol: u8,
         src_ip: IpAddr,
         dst_ip: IpAddr,

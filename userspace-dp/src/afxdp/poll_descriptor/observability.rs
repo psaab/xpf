@@ -291,7 +291,7 @@ impl<'a> PollBatchObs<'a> {
         flow: Option<&SessionFlow>,
         sessions: &SessionTable,
         session_hit: bool,
-        policy_trace: Option<(TraceStageOutcome, u32, u16)>,
+        policy_trace: Option<(TraceStageOutcome, u32, u32)>,
     ) {
         if let (Some(t), Some(obs)) = (pkt_trace.take(), self.obs) {
             trace_decision_cold(
@@ -420,7 +420,7 @@ fn trace_flow_cache_hit_cold(
     let saved_session_meta = flow.and_then(|f| sessions.synced_entry_for(&f.forward_key));
     let (saved_policy_id, saved_egress_zone) = saved_session_meta
         .as_ref()
-        .map(|e| (e.metadata.policy_id, e.metadata.egress_zone as u16))
+        .map(|e| (e.metadata.policy_id, e.metadata.egress_zone))
         .unwrap_or((0, 0));
     t.record_session(true, sid, true);
 
@@ -503,7 +503,7 @@ fn trace_decision_cold(
     flow: Option<&SessionFlow>,
     sessions: &SessionTable,
     session_hit: bool,
-    policy_trace: Option<(TraceStageOutcome, u32, u16)>,
+    policy_trace: Option<(TraceStageOutcome, u32, u32)>,
     now_ns: u64,
 ) {
     let Some(f) = flow else {
@@ -523,7 +523,7 @@ fn trace_decision_cold(
         t.record_policy(
             TraceStageOutcome::Permit,
             synced.metadata.policy_id,
-            synced.metadata.egress_zone as u16,
+            synced.metadata.egress_zone,
         );
     }
     if decision.resolution.disposition == crate::afxdp::types::ForwardingDisposition::PolicyDenied

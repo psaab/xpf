@@ -1516,7 +1516,7 @@ pub(super) struct FlowCacheTraceInfo {
     pub cos_queue: u8,
     pub is_drop: bool,
     pub policy_id: u32,
-    pub egress_zone: u16,
+    pub egress_zone: u32,
     pub policy_deny: bool,
     pub policy_deny_reject: bool,
 }
@@ -1890,7 +1890,7 @@ impl FlowCache {
                     cos_queue: entry.descriptor.tx_selection.queue_id.unwrap_or(0),
                     is_drop: entry.descriptor.tx_selection.drop,
                     policy_id,
-                    egress_zone: entry.metadata.egress_zone as u16,
+                    egress_zone: entry.metadata.egress_zone,
                     policy_deny: entry.policy_deny.is_some(),
                     policy_deny_reject,
                 });
