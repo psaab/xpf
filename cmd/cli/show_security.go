@@ -2,81 +2,21 @@ package main
 
 import (
 	"fmt"
+	"os"
+	"sort"
+	"strings"
+
+	"github.com/psaab/xpf/pkg/cliterm"
 	"github.com/psaab/xpf/pkg/cmdtree"
 	"github.com/psaab/xpf/pkg/config"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
 	"github.com/psaab/xpf/pkg/policymatch"
 	"github.com/psaab/xpf/pkg/zonecounters"
-	"sort"
-	"strings"
 )
 
-// policyShowQuery is the parsed tail of a `show security policies` command:
-// the from-zone/to-zone selector pair, the display keyword that selects the
-// view ("" = the standard view), whether `global` scopes the output to
-// global policies, and the selector tail in operator order — the exact
-// string forwarded to a daemon text topic.
-type policyShowQuery struct {
-	fromZone, toZone string
-	view             string // "", "brief", "detail", "hit-count"
-	globalOnly       bool
-	filterText       string
-}
-
-// parsePolicyShowQuery walks the whole argument tail in ONE
-// position-independent pass and returns everything the dispatcher must
-// honour: the selector pair, the display keyword, and `global`.
-//
-// #12902 (D9-12): the validator admitted brief/detail/hit-count/global at
-// any unconsumed position while the dispatch tested only args[1], so a
-// modifier after the zone selectors (`from-zone X to-zone Y detail`) or a
-// second keyword (`brief global`) was validated and then silently
-// DISCARDED — the wrappers below forwarded only the from-zone/to-zone
-// pair, so the operator got the standard, unscoped view and a success
-// return. One walk for admission AND dispatch removes the mismatch:
-// everything the parse admits is honoured wherever it sits, and a
-// combination no view can render — two display keywords, or a display
-// keyword with `global` — is REJECTED (fail-closed) instead of narrowed. A
-// display keyword repeated verbatim is idempotent and therefore admitted.
-// This is the local CLI's parsePolicyShowQuery twin
-// (pkg/cli/cli_show_security_dispatch.go); keep the two in lockstep.
-//
-// The token following from-zone/to-zone is consumed as its value
-// unconditionally, so a zone literally named "detail" is a selector value,
-// never a display keyword. The loop stays a classic counted for: the body
-// advances i past a consumed value, which a range loop cannot do.
-func parsePolicyShowQuery(args []string) (q policyShowQuery, err error) {
-	var filterParts []string
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "from-zone", "to-zone":
-			if i+1 >= len(args) || args[i+1] == "from-zone" || args[i+1] == "to-zone" {
-				return q, fmt.Errorf("missing zone name after %q", args[i])
-			}
-			filterParts = append(filterParts, args[i], args[i+1])
-			if args[i] == "from-zone" {
-				q.fromZone = args[i+1]
-			} else {
-				q.toZone = args[i+1]
-			}
-			i++ // skip the consumed value
-		case "brief", "detail", "hit-count":
-			if q.view != "" && q.view != args[i] {
-				return q, fmt.Errorf("conflicting display keywords %q and %q (choose one of brief, detail, hit-count)",
-					q.view, args[i])
-			}
-			q.view = args[i]
-		case "global":
-			q.globalOnly = true
-		default:
-			return q, fmt.Errorf("unrecognized filter token %q (expected from-zone/to-zone)", args[i])
-		}
-	}
-	if q.view != "" && q.globalOnly {
-		return q, fmt.Errorf("keyword %q cannot be combined with %q", q.view, "global")
-	}
-	q.filterText = strings.Join(filterParts, " ")
-	return q, nil
+// parsePolicyShowQuery delegates to the shared cliterm parser (#19923).
+func parsePolicyShowQuery(args []string) (cliterm.PolicyShowQuery, error) {
+	return cliterm.ParsePolicyShowQuery(args)
 }
 
 func (c *ctl) handleShowSecurity(args []string) error {
@@ -126,16 +66,16 @@ func (c *ctl) handleShowSecurity(args []string) error {
 		if err != nil {
 			return err
 		}
-		switch q.view {
+		switch q.View {
 		case "brief":
-			return c.showPoliciesBriefFiltered(q.fromZone, q.toZone)
+			return c.showPoliciesBriefFiltered(q.FromZone, q.ToZone)
 		case "detail":
-			return c.showTextFiltered("policies-detail", q.filterText)
+			return c.showTextFiltered("policies-detail", q.FilterText)
 		case "hit-count":
-			return c.showTextFiltered("policies-hit-count", q.filterText)
+			return c.showTextFiltered("policies-hit-count", q.FilterText)
 		}
 		// #8321 finding 10: honour `global` instead of silently widening.
-		return c.showPoliciesFiltered(q.fromZone, q.toZone, q.globalOnly)
+		return c.showPoliciesFiltered(q.FromZone, q.ToZone, q.GlobalOnly)
 	case "screen":
 		// #14687: a dangling ids-option/zone selector must error, not widen
 		// to the all-profiles / all-zones listing.
@@ -659,6 +599,7 @@ func (c *ctl) showPoliciesFiltered(fromZone, toZone string, globalOnly bool) err
 			dst += " (except)"
 		}
 		fmt.Printf("    Match: src=%s dst=%s app=%v\n", src, dst, rule.Applications)
+		policymatch.WritePolicyExtraMatchDetails(os.Stdout, "    ", policyRuleExtraMatch(rule))
 		fmt.Printf("    Action: %s\n", rule.Action)
 		// #3672 (M02): surface per-rule session logging. The wire carries the
 		// independent init/close modes (#3336); the collapsed `log` bool alone
@@ -1350,5 +1291,26 @@ func renderZoneTraffic6895(z *pb.ZoneInfo) {
 			fmt.Printf("    Input:  %d packets, %d bytes\n", z.IngressPackets, z.IngressBytes)
 			fmt.Printf("    Output: %d packets, %d bytes\n", z.EgressPackets, z.EgressBytes)
 		}
+	}
+}
+
+// policyRuleExtraMatch adapts the gRPC PolicyRule's L7/GeoIP/ASN match fields
+// to config.PolicyMatch so the remote ordinary policy presenter shares
+// policymatch.WritePolicyExtraMatchDetails with the local CLI (#19920).
+func policyRuleExtraMatch(rule *pb.PolicyRule) config.PolicyMatch {
+	if rule == nil {
+		return config.PolicyMatch{}
+	}
+	return config.PolicyMatch{
+		DynamicApplications:        rule.DynamicApplications,
+		ApplicationCategories:      rule.ApplicationCategories,
+		SourceCountries:            rule.SourceCountries,
+		DestinationCountries:       rule.DestinationCountries,
+		SourceCountryExcluded:      rule.SourceCountryExcluded,
+		DestinationCountryExcluded: rule.DestinationCountryExcluded,
+		SourceASNs:                 rule.SourceAsns,
+		DestinationASNs:            rule.DestinationAsns,
+		SourceASNExcluded:          rule.SourceAsnExcluded,
+		DestinationASNExcluded:     rule.DestinationAsnExcluded,
 	}
 }

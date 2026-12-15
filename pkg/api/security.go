@@ -332,6 +332,8 @@ func (s *Server) policiesHandler(w http.ResponseWriter, _ *http.Request) {
 				DestinationASNs:            slices.Clone(rule.Match.DestinationASNs),
 				SourceASNExcluded:          rule.Match.SourceASNExcluded,
 				DestinationASNExcluded:     rule.Match.DestinationASNExcluded,
+				ForwardingClass:            rule.CoSForwardingClass,
+				RoutingInstance:            rule.PBRRoutingInstance,
 			}
 			if pr.SrcAddresses == nil {
 				pr.SrcAddresses = []string{}
@@ -475,6 +477,8 @@ func (s *Server) policiesHandler(w http.ResponseWriter, _ *http.Request) {
 				DestinationASNs:            slices.Clone(rule.Match.DestinationASNs),
 				SourceASNExcluded:          rule.Match.SourceASNExcluded,
 				DestinationASNExcluded:     rule.Match.DestinationASNExcluded,
+				ForwardingClass:            rule.CoSForwardingClass,
+				RoutingInstance:            rule.PBRRoutingInstance,
 			}
 			if pr.SrcAddresses == nil {
 				pr.SrcAddresses = []string{}

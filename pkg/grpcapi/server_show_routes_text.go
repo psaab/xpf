@@ -361,47 +361,7 @@ func (s *Server) showRoutingOptions(cfg *config.Config, buf *strings.Builder) {
 			buf.WriteString("Static routes (inet.0):\n")
 			fmt.Fprintf(buf, "  %-24s %-20s %s\n", "Destination", "Next-Hop", "Pref")
 			for _, sr := range ro.StaticRoutes {
-				if sr.Discard {
-					fmt.Fprintf(buf, "  %-24s %-20s %s\n", sr.Destination, "discard", fmtPref(sr.Preference))
-					if reason := staticExcluded[sr]; reason != "" {
-						fmt.Fprintf(buf, "      NOT INSTALLED: %s\n", reason)
-					}
-					continue
-				}
-				if sr.Reject {
-					fmt.Fprintf(buf, "  %-24s %-20s %s\n", sr.Destination, "reject", fmtPref(sr.Preference))
-					if reason := staticExcluded[sr]; reason != "" {
-						fmt.Fprintf(buf, "      NOT INSTALLED: %s\n", reason)
-					}
-					continue
-				}
-				if sr.NextTable != "" {
-					fmt.Fprintf(buf, "  %-24s %-20s %s\n", sr.Destination, "next-table "+sr.NextTable, fmtPref(sr.Preference))
-					if reason := staticExcluded[sr]; reason != "" {
-						fmt.Fprintf(buf, "      NOT INSTALLED: %s\n", reason)
-					}
-					continue
-				}
-				tierPreferences := make(map[config.NextHopEntry]int, len(sr.NextHops))
-				for _, tier := range config.StaticRouteNextHopTiers(sr) {
-					for _, nextHop := range tier.NextHops {
-						tierPreferences[nextHop] = tier.Preference
-					}
-				}
-				for i, nh := range sr.NextHops {
-					dest := sr.Destination
-					if i > 0 {
-						dest = ""
-					}
-					nhStr := nh.Address
-					if nh.Interface != "" {
-						nhStr += " via " + nh.Interface
-					}
-					fmt.Fprintf(buf, "  %-24s %-20s %s\n", dest, nhStr, fmtPref(tierPreferences[nh]))
-				}
-				if reason := staticExcluded[sr]; reason != "" {
-					fmt.Fprintf(buf, "      NOT INSTALLED: %s\n", reason)
-				}
+				config.WriteStaticRouteTableRows(buf, sr, staticExcluded[sr], false)
 			}
 			buf.WriteString("\n")
 			hasContent = true
@@ -410,47 +370,7 @@ func (s *Server) showRoutingOptions(cfg *config.Config, buf *strings.Builder) {
 			buf.WriteString("Static routes (inet6.0):\n")
 			fmt.Fprintf(buf, "  %-40s %-30s %s\n", "Destination", "Next-Hop", "Pref")
 			for _, sr := range ro.Inet6StaticRoutes {
-				if sr.Discard {
-					fmt.Fprintf(buf, "  %-40s %-30s %s\n", sr.Destination, "discard", fmtPref(sr.Preference))
-					if reason := staticExcluded[sr]; reason != "" {
-						fmt.Fprintf(buf, "      NOT INSTALLED: %s\n", reason)
-					}
-					continue
-				}
-				if sr.Reject {
-					fmt.Fprintf(buf, "  %-40s %-30s %s\n", sr.Destination, "reject", fmtPref(sr.Preference))
-					if reason := staticExcluded[sr]; reason != "" {
-						fmt.Fprintf(buf, "      NOT INSTALLED: %s\n", reason)
-					}
-					continue
-				}
-				if sr.NextTable != "" {
-					fmt.Fprintf(buf, "  %-40s %-30s %s\n", sr.Destination, "next-table "+sr.NextTable, fmtPref(sr.Preference))
-					if reason := staticExcluded[sr]; reason != "" {
-						fmt.Fprintf(buf, "      NOT INSTALLED: %s\n", reason)
-					}
-					continue
-				}
-				tierPreferences := make(map[config.NextHopEntry]int, len(sr.NextHops))
-				for _, tier := range config.StaticRouteNextHopTiers(sr) {
-					for _, nextHop := range tier.NextHops {
-						tierPreferences[nextHop] = tier.Preference
-					}
-				}
-				for i, nh := range sr.NextHops {
-					dest := sr.Destination
-					if i > 0 {
-						dest = ""
-					}
-					nhStr := nh.Address
-					if nh.Interface != "" {
-						nhStr += " via " + nh.Interface
-					}
-					fmt.Fprintf(buf, "  %-40s %-30s %s\n", dest, nhStr, fmtPref(tierPreferences[nh]))
-				}
-				if reason := staticExcluded[sr]; reason != "" {
-					fmt.Fprintf(buf, "      NOT INSTALLED: %s\n", reason)
-				}
+				config.WriteStaticRouteTableRows(buf, sr, staticExcluded[sr], true)
 			}
 			buf.WriteString("\n")
 			hasContent = true
@@ -539,77 +459,13 @@ func (s *Server) showRoutingInstancesDetail(cfg *config.Config, buf *strings.Bui
 			if len(ri.StaticRoutes) > 0 {
 				fmt.Fprintf(buf, "  Static routes: %d\n", len(ri.StaticRoutes))
 				for _, sr := range ri.StaticRoutes {
-					if sr.Discard {
-						fmt.Fprintf(buf, "    %s -> discard\n", sr.Destination)
-						if reason := staticExcluded[sr]; reason != "" {
-							fmt.Fprintf(buf, "      NOT INSTALLED: %s\n", reason)
-						}
-						continue
-					}
-					if sr.Reject {
-						fmt.Fprintf(buf, "    %s -> reject\n", sr.Destination)
-						if reason := staticExcluded[sr]; reason != "" {
-							fmt.Fprintf(buf, "      NOT INSTALLED: %s\n", reason)
-						}
-						continue
-					}
-					// #10001: a next-table static has no NextHops, so without
-					// this arm it counted toward "Static routes: N" but emitted
-					// no row. Keep the row visible and, for a tolerant config,
-					// show why the builder refused to install it.
-					if sr.NextTable != "" {
-						fmt.Fprintf(buf, "    %s -> next-table %s\n", sr.Destination, sr.NextTable)
-						if reason := staticExcluded[sr]; reason != "" {
-							fmt.Fprintf(buf, "      NOT INSTALLED: %s\n", reason)
-						}
-						continue
-					}
-					for _, nh := range sr.NextHops {
-						nhStr := nh.Address
-						if nh.Interface != "" {
-							nhStr += " via " + nh.Interface
-						}
-						fmt.Fprintf(buf, "    %s -> %s\n", sr.Destination, nhStr)
-					}
-					if reason := staticExcluded[sr]; reason != "" {
-						fmt.Fprintf(buf, "      NOT INSTALLED: %s\n", reason)
-					}
+					config.WriteInstanceStaticRouteRows(buf, sr, staticExcluded[sr])
 				}
 			}
 			if len(ri.Inet6StaticRoutes) > 0 {
 				fmt.Fprintf(buf, "  Static routes (inet6.0): %d\n", len(ri.Inet6StaticRoutes))
 				for _, sr := range ri.Inet6StaticRoutes {
-					if sr.Discard {
-						fmt.Fprintf(buf, "    %s -> discard\n", sr.Destination)
-						if reason := staticExcluded[sr]; reason != "" {
-							fmt.Fprintf(buf, "      NOT INSTALLED: %s\n", reason)
-						}
-						continue
-					}
-					if sr.Reject {
-						fmt.Fprintf(buf, "    %s -> reject\n", sr.Destination)
-						if reason := staticExcluded[sr]; reason != "" {
-							fmt.Fprintf(buf, "      NOT INSTALLED: %s\n", reason)
-						}
-						continue
-					}
-					if sr.NextTable != "" {
-						fmt.Fprintf(buf, "    %s -> next-table %s\n", sr.Destination, sr.NextTable)
-						if reason := staticExcluded[sr]; reason != "" {
-							fmt.Fprintf(buf, "      NOT INSTALLED: %s\n", reason)
-						}
-						continue
-					}
-					for _, nh := range sr.NextHops {
-						nhStr := nh.Address
-						if nh.Interface != "" {
-							nhStr += " via " + nh.Interface
-						}
-						fmt.Fprintf(buf, "    %s -> %s\n", sr.Destination, nhStr)
-					}
-					if reason := staticExcluded[sr]; reason != "" {
-						fmt.Fprintf(buf, "      NOT INSTALLED: %s\n", reason)
-					}
+					config.WriteInstanceStaticRouteRows(buf, sr, staticExcluded[sr])
 				}
 			}
 			if ri.InterfaceRoutesRibGroup != "" {

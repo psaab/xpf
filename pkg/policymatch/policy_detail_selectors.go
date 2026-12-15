@@ -52,3 +52,20 @@ func formatDetailUint32s(vals []uint32) []string {
 	}
 	return out
 }
+
+// WritePolicyActionOverrides renders configured policy-level steering
+// overrides (forwarding-class and routing-instance) with the given line prefix
+// indent (#19921). Shared by the local CLI and gRPC policy-detail renderers so
+// plain permits remain byte-identical while steering overrides are preserved
+// for both zone-pair and global policies.
+func WritePolicyActionOverrides(w io.Writer, indent string, p *config.Policy) {
+	if p == nil {
+		return
+	}
+	if p.CoSForwardingClass != "" {
+		fmt.Fprintf(w, "%sForwarding class: %s\n", indent, p.CoSForwardingClass)
+	}
+	if p.PBRRoutingInstance != "" {
+		fmt.Fprintf(w, "%sRouting instance: %s\n", indent, p.PBRRoutingInstance)
+	}
+}

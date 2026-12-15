@@ -420,6 +420,9 @@ type PolicyRule struct {
 	DestinationASNs            []uint32 `json:"destination_asns,omitempty"`
 	SourceASNExcluded          bool     `json:"source_asn_excluded,omitempty"`
 	DestinationASNExcluded     bool     `json:"destination_asn_excluded,omitempty"`
+	// #19921: policy-level steering overrides (then forwarding-class / routing-instance).
+	ForwardingClass string `json:"forwarding_class,omitempty"`
+	RoutingInstance string `json:"routing_instance,omitempty"`
 }
 
 // SessionEntry holds a single session table entry.

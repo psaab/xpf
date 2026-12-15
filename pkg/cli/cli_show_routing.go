@@ -923,66 +923,10 @@ func (c *CLI) showPolicyOptions() error {
 					}
 					fmt.Printf("      from route-filter %s %s\n", rf.Prefix, match)
 				}
-				if t.NextTerm {
-					fmt.Println("      then next term")
-				}
-				if t.NextPolicy {
-					fmt.Println("      then next policy")
-				}
-				if t.Action != "" {
-					fmt.Printf("      then %s\n", t.Action)
-				}
-				if t.NextHop != "" {
-					fmt.Printf("      then next-hop %s\n", t.NextHop)
-				}
-				if t.LoadBalance != "" {
-					fmt.Printf("      then load-balance %s\n", t.LoadBalance)
-				}
+				config.WritePolicyTermActions(stdoutWriter{}, "      ", t, true)
 			}
 			if dt := ps.DefaultThen; dt != nil {
-				if dt.NextTerm {
-					fmt.Println("    then next term")
-				}
-				if dt.NextPolicy {
-					fmt.Println("    then next policy")
-				}
-				if dt.NextHop != "" {
-					fmt.Printf("    then next-hop %s\n", dt.NextHop)
-				}
-				if dt.LoadBalance != "" {
-					fmt.Printf("    then load-balance %s\n", dt.LoadBalance)
-				}
-				if dt.HasLocalPreference {
-					fmt.Printf("    then local-preference %d\n", dt.LocalPreference)
-				}
-				if dt.HasMetric {
-					fmt.Printf("    then metric %d\n", dt.Metric)
-				}
-				if dt.MetricType != 0 {
-					fmt.Printf("    then metric-type %d\n", dt.MetricType)
-				}
-				if dt.Origin != "" {
-					fmt.Printf("    then origin %s\n", dt.Origin)
-				}
-				if len(dt.ASPathPrepend) > 0 {
-					fmt.Printf("    then as-path-prepend %s\n", strings.Join(dt.ASPathPrepend, " "))
-				}
-				for _, comm := range dt.CommunityDelete {
-					fmt.Printf("    then community delete %s\n", comm)
-				}
-				if dt.CommunityOp == "none" {
-					fmt.Println("    then community none")
-				}
-				if dt.Community != "" {
-					if dt.CommunityOp == "set" {
-						fmt.Printf("    then community set %s\n", dt.Community)
-					} else {
-						fmt.Printf("    then community %s\n", dt.Community)
-					}
-				}
-				if dt.CommunityAdd != "" {
-					fmt.Printf("    then community add %s\n", dt.CommunityAdd)
-				}
+				config.WritePolicyTermActions(stdoutWriter{}, "    ", dt, false)
 			}
 		}
 	}
@@ -1075,39 +1019,7 @@ func (c *CLI) showRoutingOptions() error {
 		fmt.Println("Static routes (inet.0):")
 		fmt.Printf("  %-24s %-20s %-6s %s\n", "Destination", "Next-Hop", "Pref", "Flags")
 		for _, sr := range ro.StaticRoutes {
-			if sr.Discard {
-				fmt.Printf("  %-24s %-20s %-6s %s\n", sr.Destination, "discard", fmtPref(sr.Preference), "")
-				printStaticRouteNotInstalled(staticExcluded, sr)
-				continue
-			}
-			if sr.Reject {
-				fmt.Printf("  %-24s %-20s %-6s %s\n", sr.Destination, "reject", fmtPref(sr.Preference), "")
-				printStaticRouteNotInstalled(staticExcluded, sr)
-				continue
-			}
-			if sr.NextTable != "" {
-				fmt.Printf("  %-24s %-20s %-6s %s\n", sr.Destination, "next-table "+sr.NextTable, fmtPref(sr.Preference), "")
-				printStaticRouteNotInstalled(staticExcluded, sr)
-				continue
-			}
-			tierPreferences := make(map[config.NextHopEntry]int, len(sr.NextHops))
-			for _, tier := range config.StaticRouteNextHopTiers(sr) {
-				for _, nextHop := range tier.NextHops {
-					tierPreferences[nextHop] = tier.Preference
-				}
-			}
-			for i, nh := range sr.NextHops {
-				dest := sr.Destination
-				if i > 0 {
-					dest = "" // don't repeat destination for ECMP entries
-				}
-				nhStr := nh.Address
-				if nh.Interface != "" {
-					nhStr += " via " + nh.Interface
-				}
-				fmt.Printf("  %-24s %-20s %-6s %s\n", dest, nhStr, fmtPref(tierPreferences[nh]), "")
-			}
-			printStaticRouteNotInstalled(staticExcluded, sr)
+			config.WriteStaticRouteTableRows(stdoutWriter{}, sr, staticExcluded[sr], false)
 		}
 		fmt.Println()
 		hasContent = true
@@ -1117,39 +1029,7 @@ func (c *CLI) showRoutingOptions() error {
 		fmt.Println("Static routes (inet6.0):")
 		fmt.Printf("  %-40s %-30s %-6s\n", "Destination", "Next-Hop", "Pref")
 		for _, sr := range ro.Inet6StaticRoutes {
-			if sr.Discard {
-				fmt.Printf("  %-40s %-30s %-6s\n", sr.Destination, "discard", fmtPref(sr.Preference))
-				printStaticRouteNotInstalled(staticExcluded, sr)
-				continue
-			}
-			if sr.Reject {
-				fmt.Printf("  %-40s %-30s %-6s\n", sr.Destination, "reject", fmtPref(sr.Preference))
-				printStaticRouteNotInstalled(staticExcluded, sr)
-				continue
-			}
-			if sr.NextTable != "" {
-				fmt.Printf("  %-40s %-30s %-6s\n", sr.Destination, "next-table "+sr.NextTable, fmtPref(sr.Preference))
-				printStaticRouteNotInstalled(staticExcluded, sr)
-				continue
-			}
-			tierPreferences := make(map[config.NextHopEntry]int, len(sr.NextHops))
-			for _, tier := range config.StaticRouteNextHopTiers(sr) {
-				for _, nextHop := range tier.NextHops {
-					tierPreferences[nextHop] = tier.Preference
-				}
-			}
-			for i, nh := range sr.NextHops {
-				dest := sr.Destination
-				if i > 0 {
-					dest = ""
-				}
-				nhStr := nh.Address
-				if nh.Interface != "" {
-					nhStr += " via " + nh.Interface
-				}
-				fmt.Printf("  %-40s %-30s %-6s\n", dest, nhStr, fmtPref(tierPreferences[nh]))
-			}
-			printStaticRouteNotInstalled(staticExcluded, sr)
+			config.WriteStaticRouteTableRows(stdoutWriter{}, sr, staticExcluded[sr], true)
 		}
 		fmt.Println()
 		hasContent = true
@@ -1241,61 +1121,13 @@ func (c *CLI) showRoutingInstances(detail bool) error {
 		if len(ri.StaticRoutes) > 0 {
 			fmt.Printf("  Static routes: %d\n", len(ri.StaticRoutes))
 			for _, sr := range ri.StaticRoutes {
-				if sr.Discard {
-					fmt.Printf("    %s -> discard\n", sr.Destination)
-					printStaticRouteNotInstalled(staticExcluded, sr)
-					continue
-				}
-				if sr.Reject {
-					fmt.Printf("    %s -> reject\n", sr.Destination)
-					printStaticRouteNotInstalled(staticExcluded, sr)
-					continue
-				}
-				// #4908 (C175-HC-129): a next-table static route has no
-				// NextHops, so it counted toward "Static routes: N" above but
-				// emitted no row. Render it so the printed rows account for the
-				// count.
-				if sr.NextTable != "" {
-					fmt.Printf("    %s -> next-table %s\n", sr.Destination, sr.NextTable)
-					printStaticRouteNotInstalled(staticExcluded, sr)
-					continue
-				}
-				for _, nh := range sr.NextHops {
-					nhStr := nh.Address
-					if nh.Interface != "" {
-						nhStr += " via " + nh.Interface
-					}
-					fmt.Printf("    %s -> %s\n", sr.Destination, nhStr)
-				}
-				printStaticRouteNotInstalled(staticExcluded, sr)
+				config.WriteInstanceStaticRouteRows(stdoutWriter{}, sr, staticExcluded[sr])
 			}
 		}
 		if len(ri.Inet6StaticRoutes) > 0 {
 			fmt.Printf("  Static routes (inet6.0): %d\n", len(ri.Inet6StaticRoutes))
 			for _, sr := range ri.Inet6StaticRoutes {
-				if sr.Discard {
-					fmt.Printf("    %s -> discard\n", sr.Destination)
-					printStaticRouteNotInstalled(staticExcluded, sr)
-					continue
-				}
-				if sr.Reject {
-					fmt.Printf("    %s -> reject\n", sr.Destination)
-					printStaticRouteNotInstalled(staticExcluded, sr)
-					continue
-				}
-				if sr.NextTable != "" {
-					fmt.Printf("    %s -> next-table %s\n", sr.Destination, sr.NextTable)
-					printStaticRouteNotInstalled(staticExcluded, sr)
-					continue
-				}
-				for _, nh := range sr.NextHops {
-					nhStr := nh.Address
-					if nh.Interface != "" {
-						nhStr += " via " + nh.Interface
-					}
-					fmt.Printf("    %s -> %s\n", sr.Destination, nhStr)
-				}
-				printStaticRouteNotInstalled(staticExcluded, sr)
+				config.WriteInstanceStaticRouteRows(stdoutWriter{}, sr, staticExcluded[sr])
 			}
 		}
 		if ri.InterfaceRoutesRibGroup != "" {
@@ -1423,18 +1255,4 @@ func sortedInstanceNames[T any](m map[string]T) []string {
 	}
 	sort.Strings(names)
 	return names
-}
-
-// printStaticRouteNotInstalled emits the `NOT INSTALLED` line for a static
-// route buildRouteSnapshots drops, or nothing when it publishes it.
-//
-// #7357: a dropped route rendered as configured reads as an installed one —
-// the #6534 archetype, and sharpest for `next-table`, whose whole point is a
-// forwarding decision. The verdict is config.StaticRouteExclusions, the SAME
-// map the builder's predicate produces, so the renderer and the builder cannot
-// disagree about which routes are live.
-func printStaticRouteNotInstalled(excluded map[*config.StaticRoute]string, sr *config.StaticRoute) {
-	if reason := excluded[sr]; reason != "" {
-		fmt.Printf("      NOT INSTALLED: %s\n", reason)
-	}
 }

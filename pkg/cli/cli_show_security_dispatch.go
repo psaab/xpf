@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/psaab/xpf/pkg/cliterm"
 	"github.com/psaab/xpf/pkg/cmdtree"
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane"
@@ -111,70 +112,9 @@ func policyDetailState(schedulerName string, activeState map[string]bool, haveSc
 	return "enabled"
 }
 
-// policyShowQuery is the parsed tail of a `show security policies` command:
-// the from-zone/to-zone selector pair, the display keyword that selects the
-// view ("" = the standard view), whether `global` scopes the output to
-// global policies, and the selector tail in operator order for a text
-// surface.
-type policyShowQuery struct {
-	fromZone, toZone string
-	view             string // "", "brief", "detail", "hit-count"
-	globalOnly       bool
-	filterText       string
-}
-
-// parsePolicyShowQuery walks the whole argument tail in ONE
-// position-independent pass and returns everything the dispatcher must
-// honour: the selector pair, the display keyword, and `global`.
-//
-// #12902 (D9-12): the validator admitted brief/detail/hit-count/global at
-// any unconsumed position while the dispatch tested only `args[1]`**, so a
-// modifier after the zone selectors (`from-zone X to-zone Y detail`) or a
-// second keyword (`brief global`) was validated and then silently
-// DISCARDED — the operator got the standard, unscoped view and a success
-// return. One walk for admission AND dispatch removes the mismatch:
-// everything the parse admits is honoured wherever it sits, and a
-// combination no view can render — two display keywords, or a display
-// keyword with `global` — is REJECTED (fail-closed) instead of narrowed. A
-// display keyword repeated verbatim is idempotent and therefore admitted.
-//
-// The token following from-zone/to-zone is consumed as its value
-// unconditionally, so a zone literally named "detail" is a selector value,
-// never a display keyword — exactly the rule validatePolicyZoneFilter
-// applies. The loop stays a classic counted for: the body advances i past
-// a consumed value, which a range loop cannot do.
-func parsePolicyShowQuery(args []string) (q policyShowQuery, err error) {
-	var filterParts []string
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "from-zone", "to-zone":
-			if i+1 >= len(args) || args[i+1] == "from-zone" || args[i+1] == "to-zone" {
-				return q, fmt.Errorf("missing zone name after %q", args[i])
-			}
-			filterParts = append(filterParts, args[i], args[i+1])
-			if args[i] == "from-zone" {
-				q.fromZone = args[i+1]
-			} else {
-				q.toZone = args[i+1]
-			}
-			i++ // skip the consumed value
-		case "brief", "detail", "hit-count":
-			if q.view != "" && q.view != args[i] {
-				return q, fmt.Errorf("conflicting display keywords %q and %q (choose one of brief, detail, hit-count)",
-					q.view, args[i])
-			}
-			q.view = args[i]
-		case "global":
-			q.globalOnly = true
-		default:
-			return q, fmt.Errorf("unrecognized filter token %q (expected from-zone/to-zone)", args[i])
-		}
-	}
-	if q.view != "" && q.globalOnly {
-		return q, fmt.Errorf("keyword %q cannot be combined with %q", q.view, "global")
-	}
-	q.filterText = strings.Join(filterParts, " ")
-	return q, nil
+// parsePolicyShowQuery delegates to the shared cliterm parser (#19923).
+func parsePolicyShowQuery(args []string) (cliterm.PolicyShowQuery, error) {
+	return cliterm.ParsePolicyShowQuery(args)
 }
 
 // validatePolicyZoneFilter rejects BOTH a from-zone/to-zone selector missing
@@ -386,16 +326,16 @@ func (c *CLI) handleShowSecurity(args []string) error {
 		if err != nil {
 			return err
 		}
-		fromZone, toZone, globalOnly := q.fromZone, q.toZone, q.globalOnly
+		fromZone, toZone, globalOnly := q.FromZone, q.ToZone, q.GlobalOnly
 		// "show security policies hit-count" — Junos-style hit count table
-		if q.view == "hit-count" {
+		if q.View == "hit-count" {
 			return c.showPoliciesHitCount(cfg, fromZone, toZone)
 		}
 		// "show security policies detail" — expanded Junos-style detail view
-		if q.view == "detail" {
+		if q.View == "detail" {
 			return c.showPoliciesDetail(cfg, fromZone, toZone)
 		}
-		brief := q.view == "brief"
+		brief := q.View == "brief"
 		if brief {
 			// Honor `set security policy-stats system-wide enable`
 			// (#2008 M4 / #2118): the brief view's "Hits" column is
@@ -661,6 +601,7 @@ func (c *CLI) handleShowSecurity(args []string) error {
 						flatMatchAddresses(pol.Match.DestinationAddresses, pol.Match.DestinationAddressExcluded))
 					fmt.Printf("    Applications: %s\n",
 						strings.Join(pol.Match.Applications, ", "))
+					policymatch.WritePolicyExtraMatchDetails(stdoutWriter{}, "    ", pol.Match)
 					actionStr := action
 					// #12901: an EMPTY log block (a leniently-loaded bare
 					// `then log`, #3060 — the strict commit path rejects it)
@@ -731,6 +672,7 @@ func (c *CLI) handleShowSecurity(args []string) error {
 					flatMatchAddresses(pol.Match.DestinationAddresses, pol.Match.DestinationAddressExcluded))
 				fmt.Printf("    Applications: %s\n",
 					strings.Join(pol.Match.Applications, ", "))
+				policymatch.WritePolicyExtraMatchDetails(stdoutWriter{}, "    ", pol.Match)
 				actionStr := action
 				// #12901: same empty-log gate as the zone-pair branch above.
 				if len(pol.Log.SessionLogModes()) > 0 {

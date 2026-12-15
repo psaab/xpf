@@ -18,42 +18,18 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/psaab/xpf/pkg/cliterm"
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane"
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	"github.com/psaab/xpf/pkg/policymatch"
 )
 
-// parseZoneFilter parses the optional `from-zone X to-zone Y` selector
-// that gates the policies-hit-count / policies-detail views. It rejects
-// an unrecognized token (e.g. a typo'd `from-zonee`) rather than
-// silently ignoring it — an ignored key left the corresponding filter
-// dimension empty, which widened the view to ALL zones and could make an
-// operator read a narrow policy set as the whole table. Mirrors the
-// unknown-key rejection the other show surfaces adopted (#4814/#3696).
-// Both showPoliciesHitCount and showPoliciesDetail route through this one
-// parser so the two surfaces stay in lockstep (#5557).
+// parseZoneFilter delegates to the shared selectors-only cliterm parser so
+// direct ShowText callers enforce the exact same missing-value validation
+// (including rejecting `from-zone to-zone`) as both CLI walkers (#5557, #19923).
 func parseZoneFilter(filter string) (from, to string, err error) {
-	parts := strings.Fields(filter)
-	for i := 0; i < len(parts); {
-		switch parts[i] {
-		case "from-zone":
-			if i+1 >= len(parts) {
-				return "", "", fmt.Errorf("from-zone requires a zone name")
-			}
-			from = parts[i+1]
-			i += 2
-		case "to-zone":
-			if i+1 >= len(parts) {
-				return "", "", fmt.Errorf("to-zone requires a zone name")
-			}
-			to = parts[i+1]
-			i += 2
-		default:
-			return "", "", fmt.Errorf("unrecognized filter token %q (expected from-zone/to-zone)", parts[i])
-		}
-	}
-	return from, to, nil
+	return cliterm.ParsePolicyZoneFilter(filter)
 }
 
 // policySchedulerStateProvider is the optional dataplane capability the
@@ -557,6 +533,7 @@ func (s *Server) showPoliciesDetail(filter string, buf *strings.Builder) {
 			policymatch.WritePolicyExtraMatchDetails(buf, "      ", pol.Match)
 			fmt.Fprintf(buf, "    Then:\n")
 			fmt.Fprintf(buf, "      %s\n", action)
+			policymatch.WritePolicyActionOverrides(buf, "      ", pol)
 			// #3667 (H04): surface the independent at-create/at-close session-log
 			// modes instead of a bare "log" so a remote operator can tell whether
 			// session starts, closes, or both are logged (different cost + audit
@@ -635,6 +612,7 @@ func (s *Server) showPoliciesDetail(filter string, buf *strings.Builder) {
 			policymatch.WritePolicyExtraMatchDetails(buf, "      ", pol.Match)
 			fmt.Fprintf(buf, "    Then:\n")
 			fmt.Fprintf(buf, "      %s\n", action)
+			policymatch.WritePolicyActionOverrides(buf, "      ", pol)
 			// #3667 (H04): surface the independent at-create/at-close session-log
 			// modes instead of a bare "log" so a remote operator can tell whether
 			// session starts, closes, or both are logged (different cost + audit
@@ -713,60 +691,10 @@ func (s *Server) showPolicyOptions(cfg *config.Config, buf *strings.Builder) {
 					}
 					fmt.Fprintf(buf, "      from route-filter %s %s\n", rf.Prefix, match)
 				}
-				if t.Action != "" {
-					fmt.Fprintf(buf, "      then %s\n", t.Action)
-				}
-				if t.NextHop != "" {
-					fmt.Fprintf(buf, "      then next-hop %s\n", t.NextHop)
-				}
-				if t.LoadBalance != "" {
-					fmt.Fprintf(buf, "      then load-balance %s\n", t.LoadBalance)
-				}
+				config.WritePolicyTermActions(buf, "      ", t, true)
 			}
 			if dt := ps.DefaultThen; dt != nil {
-				if dt.NextTerm {
-					buf.WriteString("    then next term\n")
-				}
-				if dt.NextPolicy {
-					buf.WriteString("    then next policy\n")
-				}
-				if dt.NextHop != "" {
-					fmt.Fprintf(buf, "    then next-hop %s\n", dt.NextHop)
-				}
-				if dt.LoadBalance != "" {
-					fmt.Fprintf(buf, "    then load-balance %s\n", dt.LoadBalance)
-				}
-				if dt.HasLocalPreference {
-					fmt.Fprintf(buf, "    then local-preference %d\n", dt.LocalPreference)
-				}
-				if dt.HasMetric {
-					fmt.Fprintf(buf, "    then metric %d\n", dt.Metric)
-				}
-				if dt.MetricType != 0 {
-					fmt.Fprintf(buf, "    then metric-type %d\n", dt.MetricType)
-				}
-				if dt.Origin != "" {
-					fmt.Fprintf(buf, "    then origin %s\n", dt.Origin)
-				}
-				if len(dt.ASPathPrepend) > 0 {
-					fmt.Fprintf(buf, "    then as-path-prepend %s\n", strings.Join(dt.ASPathPrepend, " "))
-				}
-				for _, comm := range dt.CommunityDelete {
-					fmt.Fprintf(buf, "    then community delete %s\n", comm)
-				}
-				if dt.CommunityOp == "none" {
-					buf.WriteString("    then community none\n")
-				}
-				if dt.Community != "" {
-					if dt.CommunityOp == "set" {
-						fmt.Fprintf(buf, "    then community set %s\n", dt.Community)
-					} else {
-						fmt.Fprintf(buf, "    then community %s\n", dt.Community)
-					}
-				}
-				if dt.CommunityAdd != "" {
-					fmt.Fprintf(buf, "    then community add %s\n", dt.CommunityAdd)
-				}
+				config.WritePolicyTermActions(buf, "    ", dt, false)
 			}
 		}
 	}

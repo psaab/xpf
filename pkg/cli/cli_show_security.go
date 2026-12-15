@@ -487,6 +487,7 @@ func (c *CLI) showPoliciesDetail(cfg *config.Config, fromZone, toZone string) er
 				c.printAppDetail(cfg, app)
 			}
 			policymatch.WritePolicyExtraMatchDetails(stdoutWriter{}, "  ", pol.Match)
+			policymatch.WritePolicyActionOverrides(stdoutWriter{}, "  ", pol)
 			if modes := pol.Log.SessionLogModes(); len(modes) > 0 {
 				fmt.Printf("  Session log: %s\n", strings.Join(modes, ", "))
 			}
@@ -553,6 +554,7 @@ func (c *CLI) showPoliciesDetail(cfg *config.Config, fromZone, toZone string) er
 				c.printAppDetail(cfg, app)
 			}
 			policymatch.WritePolicyExtraMatchDetails(stdoutWriter{}, "  ", pol.Match)
+			policymatch.WritePolicyActionOverrides(stdoutWriter{}, "  ", pol)
 			if modes := pol.Log.SessionLogModes(); len(modes) > 0 {
 				fmt.Printf("  Session log: %s\n", strings.Join(modes, ", "))
 			}
