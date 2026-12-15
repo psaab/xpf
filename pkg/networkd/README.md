@@ -21,7 +21,7 @@ Triggers `networkctl reload` only when files actually changed.
 - `Apply(...)` — `networkd.go`. Also the TEARDOWN entry point: `Apply(nil)`
   sweeps every managed file and reloads (#2988). There is no separate `Clear`;
   see the retirement note below (#6852).
-- `FindExternallyManaged(dir string) ExternalMatchSet` — `networkd.go`. Detects non-xpf
+- `FindExternallyManaged(dir string) ExternalMatchSet` / `FindExternallyManagedErr(dir string) (ExternalMatchSet, error)` — `external_match.go`. Detects non-xpf
   network files with supported `Name=` / `MACAddress=` predicates. Name patterns
   use the tested systemd-compatible `fnmatch` forms. Systemd consumes field-level
   backslashes before matching and rejects `:` in interface names, so matcher-helper

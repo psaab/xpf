@@ -3,7 +3,6 @@
 package networkd
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -17,7 +16,6 @@ import (
 	"sync"
 	"syscall"
 	"time"
-	"unicode/utf8"
 
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/fsatomic"
@@ -222,26 +220,7 @@ func networkFileEnablesDHCP(path string) bool {
 	}
 	inNetwork := false
 	enabled := false
-	rawLines := strings.Split(string(data), "\n")
-	for i := 0; i < len(rawLines); i++ {
-		raw := strings.TrimSuffix(rawLines[i], "\r")
-		trimmedLeft := strings.TrimLeft(raw, " \t")
-		if trimmedLeft == "" || strings.HasPrefix(trimmedLeft, "#") || strings.HasPrefix(trimmedLeft, ";") {
-			continue
-		}
-		// Match systemd conf-parser.c: line continuation requires a literal
-		// trailing backslash before trimming right-side whitespace.
-		line := trimmedLeft
-		for strings.HasSuffix(line, "\\") && i+1 < len(rawLines) {
-			i++
-			nextRaw := strings.TrimSuffix(rawLines[i], "\r")
-			nextTrimmedLeft := strings.TrimLeft(nextRaw, " \t")
-			if strings.HasPrefix(nextTrimmedLeft, "#") || strings.HasPrefix(nextTrimmedLeft, ";") {
-				continue
-			}
-			line = strings.TrimSuffix(line, "\\") + " " + nextTrimmedLeft
-		}
-		line = strings.TrimSpace(line)
+	for _, line := range logicalUnitLines(data) {
 		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
 			inNetwork = line == "[Network]"
 			continue
@@ -682,16 +661,27 @@ func (m *Manager) ApplyWithPreserved(interfaces []InterfaceConfig, preserved map
 	// management interface). Configured interfaces always get xpf files
 	// even if old external files exist — xpf takes ownership.
 	external := m.findExternallyManaged()
+	if external.Incomplete() {
+		slog.Warn("networkd: external ownership scan incomplete; deferring unmanaged interface units (#19908)",
+			"dir", m.networkDir, "err", external.Err())
+	}
 
 	// Declared here, ahead of its main use below, because the #9886 belt in
 	// the filter loop already appends refusals. A refused name fails the
 	// Apply exactly like a #2987 write failure.
 	var writeErrs []error
+	var preserveOnIncomplete map[string]bool
 
 	var filtered []InterfaceConfig
 	for _, ifc := range interfaces {
 		if ifc.Unmanaged && external.MatchesForApply(ifc.Name, ifc.MACAddress) {
 			slog.Debug("skipping externally managed interface", "name", ifc.Name)
+			if external.Incomplete() {
+				if preserveOnIncomplete == nil {
+					preserveOnIncomplete = make(map[string]bool)
+				}
+				preserveOnIncomplete[ifc.Name] = true
+			}
 			continue
 		}
 		// #9886: refuse a name that is not render-safe — not exactly one
@@ -816,6 +806,15 @@ func (m *Manager) ApplyWithPreserved(interfaces []InterfaceConfig, preserved map
 		expected[filePrefix+name+".link"] = true
 		expected[filePrefix+name+".network"] = true
 	}
+	// #19908: when external ownership discovery was incomplete, defer both
+	// writing new always-down units and sweeping already-existing ones for
+	// deferred unmanaged rows until a complete scan succeeds.
+	for name := range preserveOnIncomplete {
+		if name == "" {
+			continue
+		}
+		expected[filePrefix+name+".network"] = true
+	}
 
 	changed := false
 
@@ -832,6 +831,16 @@ func (m *Manager) ApplyWithPreserved(interfaces []InterfaceConfig, preserved map
 	for _, path := range matches {
 		base := filepath.Base(path)
 		if !expected[base] {
+			// #19908: when external ownership discovery was incomplete, the
+			// compiler's stripUnmanagedInterfaces omits unmanaged interfaces
+			// from `interfaces` rather than asserting absence of an external
+			// owner. Preserve pre-existing xpf always-down .network units
+			// until a complete scan succeeds.
+			if external.Incomplete() && strings.HasSuffix(base, ".network") && isUnmanagedAlwaysDownUnitFile(path) {
+				slog.Debug("preserving existing unmanaged always-down unit while external ownership scan is incomplete (#19908)",
+					"path", path)
+				continue
+			}
 			if err := os.Remove(path); err != nil {
 				slog.Warn("failed to remove stale networkd file", "path", path, "err", err)
 				removeErrs = append(removeErrs, fmt.Errorf("remove stale %s: %w", base, err))
@@ -1370,703 +1379,6 @@ func warnIfAllRPFilterOverrides(tunName string) {
 		"so slow-path reinjected IPv4 packets will be SILENTLY DROPPED until "+
 		"'sysctl -w net.ipv4.conf.all.rp_filter=0' is set",
 		"tun", tunName, "all_rp_filter", val, "issue", 2378)
-}
-
-// ExternalMatchSet describes non-xpf networkd [Match] rules that must remain
-// outside xpf's unmanaged teardown. Apply uses a conservative supported-key
-// match when other predicates are unknown; the compiler uses Matches so it
-// never skips teardown based on an incomplete conjunction.
-type ExternalMatchSet struct {
-	rules []externalNetworkMatch
-}
-
-type externalNetworkMatch struct {
-	namePatterns []string
-	macPatterns  []string
-	typePatterns []string
-	hasName      bool
-	hasMAC       bool
-	hasType      bool
-	unsupported  bool
-}
-
-// Matches reports whether a rule can be proven to match using only Name= and
-// MACAddress=. Rules with unknown predicates are not treated as matches.
-func (m ExternalMatchSet) Matches(name, mac string) bool {
-	return m.matches(name, mac, false)
-}
-
-// MatchesForApply conservatively preserves the durable protection Apply had
-// before external matching was shared with the compiler. When supported
-// predicates match, unknown additional [Match] keys do not cause xpf to write
-// an always-down unit over a potentially-owned interface.
-func (m ExternalMatchSet) MatchesForApply(name, mac string) bool {
-	return m.matches(name, mac, true)
-}
-
-// MatchesChildByName reports whether any external rule matches VLAN childName
-// (with mac) via a child-specific positive Name= predicate (#19454). Like
-// MatchesForApply, unknown [Match] keys (e.g. Driver=8021q, Path=, Kind=vlan)
-// are tolerated conservatively so operator-managed VLANs are not deleted,
-// while Type= is evaluated against "vlan" when present. Requiring both an
-// overall Name= match (honoring !child vetoes) and at least one positive
-// pattern matching childName but not parentName accepts explicit/wildcard
-// child rules (Name=ge-0-0-1.999, Name=ge-0-0-1.*, Name=*.999,
-// Name=ge-0-0-1 ge-0-0-1.999) while rejecting negated-parent catch-alls
-// (Name=!ge-0-0-1, Name=* !ge-0-0-1) and parent-MAC-only rules.
-func (m ExternalMatchSet) MatchesChildByName(childName, parentName, mac string) bool {
-	for _, rule := range m.rules {
-		if !rule.hasName {
-			continue
-		}
-		if rule.hasType && !externalPatternListMatches(rule.typePatterns, "vlan") {
-			continue
-		}
-		if !externalPatternListMatches(rule.namePatterns, childName) {
-			continue
-		}
-		if !externalPatternListHasChildSpecificPositive(rule.namePatterns, childName, parentName) {
-			continue
-		}
-		if rule.hasMAC && !externalMACAddressListMatches(rule.macPatterns, mac) {
-			continue
-		}
-		return true
-	}
-	return false
-}
-
-func externalPatternListHasChildSpecificPositive(patterns []string, childName, parentName string) bool {
-	for _, pattern := range patterns {
-		if strings.HasPrefix(pattern, "!") {
-			continue
-		}
-		if fnmatchInterfaceName(pattern, childName) && !fnmatchInterfaceName(pattern, parentName) {
-			return true
-		}
-	}
-	return false
-}
-
-func (m ExternalMatchSet) matches(name, mac string, allowUnknown bool) bool {
-	for _, rule := range m.rules {
-		if (rule.unsupported || rule.hasType) && !allowUnknown {
-			continue
-		}
-		if !rule.hasName && !rule.hasMAC {
-			continue
-		}
-		if rule.hasName && !externalPatternListMatches(rule.namePatterns, name) {
-			continue
-		}
-		if rule.hasMAC && !externalMACAddressListMatches(rule.macPatterns, mac) {
-			continue
-		}
-		return true
-	}
-	return false
-}
-
-// FindExternallyManaged reads non-xpf .network files and retains supported
-// [Match] predicates. systemd applies all predicates in a section together;
-// Apply conservatively ignores additional unknown keys only when at least one
-// supported predicate matches, while Matches requires the complete supported
-// rule to be sufficient.
-//
-// systemd ignores a file whose effective [Match] has no valid settings
-// (#14593): an empty section, a Name=/MACAddress= reset that clears the
-// last predicate, or a MACAddress= whose words are all unparseable leaves
-// nothing to match, so the rule is dropped rather than treated as
-// match-all. The explicit match-all spelling is Name=* (a real Name
-// predicate). An all-unparsed MACAddress= is marked unsupported so
-// MatchesForApply stays conservative exactly like an unknown key.
-func FindExternallyManaged(dir string) ExternalMatchSet {
-	var result ExternalMatchSet
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return result
-	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || strings.HasPrefix(name, filePrefix) || !strings.HasSuffix(name, ".network") {
-			continue
-		}
-		data, err := os.ReadFile(filepath.Join(dir, name))
-		if err != nil {
-			continue
-		}
-		var rule externalNetworkMatch
-		inMatch := false
-		for _, rawLine := range strings.Split(string(data), "\n") {
-			line := strings.TrimSpace(rawLine)
-			if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
-				continue
-			}
-			if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
-				inMatch = line == "[Match]"
-				continue
-			}
-			if !inMatch {
-				continue
-			}
-			key, value, ok := strings.Cut(line, "=")
-			if !ok {
-				continue
-			}
-			value = strings.TrimSpace(value)
-			switch strings.TrimSpace(key) {
-			case "Name":
-				if value == "" {
-					rule.namePatterns = nil
-					rule.hasName = false
-					continue
-				}
-				lineNegated := strings.HasPrefix(value, "!")
-				if lineNegated {
-					value = value[1:]
-				}
-				for _, pattern := range strings.Fields(value) {
-					if lineNegated {
-						pattern = "!" + pattern
-					}
-					rule.namePatterns = append(rule.namePatterns, pattern)
-				}
-				rule.hasName = len(rule.namePatterns) > 0
-			case "MACAddress":
-				if value == "" {
-					rule.macPatterns = nil
-					rule.hasMAC = false
-					continue
-				}
-				// Words are filtered with the same parser systemd
-				// uses (config_parse_hw_addrs → parse_hw_addr_full
-				// with expected_len 0): unparseable words are
-				// dropped, IPv4/IPv6 literals are kept as 4/16-byte
-				// tunnel hardware addresses (#16797). The #14701
-				// per-assignment rebuild is retained: a later
-				// assignment whose words are all dropped empties
-				// macPatterns, so hasMAC clears and the reset is
-				// visible to the gates below (systemd's set only
-				// grows across non-empty assignments — its
-				// reset-by-invalid-assignment shape is xpf's
-				// conservative choice, kept and pinned).
-				rule.macPatterns = nil
-				validWords := 0
-				for _, pattern := range strings.Fields(value) {
-					if _, ok := parseExternalMACAddress(pattern); ok {
-						rule.macPatterns = append(rule.macPatterns, pattern)
-						validWords++
-					}
-				}
-				rule.hasMAC = len(rule.macPatterns) > 0
-				if validWords == 0 && !rule.hasName {
-					// No valid setting remains yet: systemd would
-					// ignore the file unless a later line adds a
-					// valid predicate (#14593). Keep the rule
-					// unsupported so Matches cannot claim it; the
-					// hasName/hasMAC gate drops it if nothing
-					// valid follows. An invalid MAC beside a valid
-					// Name stays inert, matching master.
-					rule.unsupported = true
-				}
-			case "Type":
-				if value == "" {
-					rule.typePatterns = nil
-					rule.hasType = false
-					continue
-				}
-				lineNegated := strings.HasPrefix(value, "!")
-				if lineNegated {
-					value = value[1:]
-				}
-				for _, pattern := range strings.Fields(value) {
-					if lineNegated {
-						pattern = "!" + pattern
-					}
-					rule.typePatterns = append(rule.typePatterns, pattern)
-				}
-				rule.hasType = len(rule.typePatterns) > 0
-			default:
-				rule.unsupported = true
-			}
-		}
-		// No valid supported predicate remains: systemd ignores the
-		// file, so it must not exempt any interface from teardown.
-		if rule.hasName || rule.hasMAC {
-			result.rules = append(result.rules, rule)
-		}
-	}
-	return result
-}
-
-// externalPatternListMatches implements systemd's net_condition_test_strv
-// (v262 src/shared/net-condition.c): exactly one leading "!" is the
-// negation marker (invert = *q == '!'; q += invert) — a pattern stored
-// as "!!eth1" is a NEGATED pattern "!eth1", not a veto of eth1. Any
-// matching negative pattern vetoes; otherwise a positive must match if
-// one exists, and an all-negative or empty pattern set matches by
-// default. #16797: the #14701 "run of ! collapses" rule was wrong — the
-// parser already prefixes "!" onto every word of a line-negated Name=
-// (config_parse_match_ifnames), so Name=!eth0 !eth1 is stored as
-// ["!eth0", "!!eth1"]; stripping one "!" leaves "!eth1", which fnmatches
-// no real interface name, so eth1 is NOT vetoed and (all-negative) the
-// file matches it — exactly what real networkd 262 does.
-func externalPatternListMatches(patterns []string, value string) bool {
-	hasPositive, positiveMatched := false, false
-	for _, pattern := range patterns {
-		negative := strings.HasPrefix(pattern, "!")
-		if negative {
-			pattern = pattern[1:]
-		}
-		if !negative {
-			hasPositive = true
-		}
-		if !fnmatchInterfaceName(pattern, value) {
-			continue
-		}
-		if negative {
-			return false
-		}
-		positiveMatched = true
-	}
-	return !hasPositive || positiveMatched
-}
-
-type fnmatchNameTokenKind uint8
-
-const (
-	fnmatchNameNever fnmatchNameTokenKind = iota
-	fnmatchNameLiteral
-	fnmatchNameAny
-	fnmatchNameStar
-	fnmatchNameCharClass
-)
-
-type fnmatchNameToken struct {
-	kind    fnmatchNameTokenKind
-	literal rune
-	class   fnmatchNameClass
-}
-
-type fnmatchNameClass struct {
-	pattern      string
-	contentStart int
-	end          int
-	negated      bool
-}
-
-// fnmatchInterfaceName implements libc fnmatch(..., flags=0) for interface
-// name patterns. It deliberately does not route character classes through
-// path.Match: fnmatch's first-position ] and edge-position - differ there.
-func fnmatchInterfaceName(pattern, value string) bool {
-	patternIndex, valueIndex := 0, 0
-	starPattern, starValue := -1, -1
-	for valueIndex < len(value) {
-		token, next := fnmatchNameTokenAt(pattern, patternIndex)
-		if token.kind == fnmatchNameStar {
-			starPattern, starValue = next, valueIndex
-			patternIndex = next
-			continue
-		}
-		valueRune, valueSize := utf8.DecodeRuneInString(value[valueIndex:])
-		matched := false
-		switch token.kind {
-		case fnmatchNameLiteral:
-			matched = token.literal == valueRune
-		case fnmatchNameAny:
-			matched = true
-		case fnmatchNameCharClass:
-			var valid bool
-			matched, valid = token.class.matches(valueRune)
-			if !valid {
-				return false
-			}
-		}
-		if matched {
-			patternIndex = next
-			valueIndex += valueSize
-			continue
-		}
-		if starPattern < 0 || starValue >= len(value) {
-			return false
-		}
-		_, size := utf8.DecodeRuneInString(value[starValue:])
-		starValue += size
-		valueIndex = starValue
-		patternIndex = starPattern
-	}
-	for patternIndex < len(pattern) {
-		token, next := fnmatchNameTokenAt(pattern, patternIndex)
-		if token.kind != fnmatchNameStar {
-			return false
-		}
-		patternIndex = next
-	}
-	return true
-}
-
-func fnmatchNameTokenAt(pattern string, start int) (fnmatchNameToken, int) {
-	if start >= len(pattern) {
-		return fnmatchNameToken{kind: fnmatchNameNever}, start
-	}
-	switch pattern[start] {
-	case '*':
-		next := start + 1
-		for next < len(pattern) && pattern[next] == '*' {
-			next++
-		}
-		return fnmatchNameToken{kind: fnmatchNameStar}, next
-	case '?':
-		return fnmatchNameToken{kind: fnmatchNameAny}, start + 1
-	case '\\':
-		if start+1 >= len(pattern) {
-			return fnmatchNameToken{kind: fnmatchNameNever}, len(pattern)
-		}
-		r, size := utf8.DecodeRuneInString(pattern[start+1:])
-		return fnmatchNameToken{kind: fnmatchNameLiteral, literal: r}, start + 1 + size
-	case '[':
-		class, next, ok := parseFnmatchNameClass(pattern, start)
-		if ok {
-			return fnmatchNameToken{kind: fnmatchNameCharClass, class: class}, next
-		}
-		if fnmatchUnterminatedTrailingHyphenClass(pattern, start) {
-			return fnmatchNameToken{kind: fnmatchNameNever}, len(pattern)
-		}
-		return fnmatchNameToken{kind: fnmatchNameLiteral, literal: '['}, start + 1
-	default:
-		r, size := utf8.DecodeRuneInString(pattern[start:])
-		return fnmatchNameToken{kind: fnmatchNameLiteral, literal: r}, start + size
-	}
-}
-
-func parseFnmatchNameClass(pattern string, start int) (fnmatchNameClass, int, bool) {
-	i := start + 1
-	class := fnmatchNameClass{pattern: pattern}
-	if i < len(pattern) && (pattern[i] == '!' || pattern[i] == '^') {
-		class.negated = true
-		i++
-	}
-	class.contentStart = i
-	first := true
-	for i < len(pattern) {
-		if pattern[i] == ']' {
-			if first {
-				i++
-				first = false
-				continue
-			}
-			class.end = i
-			return class, i + 1, true
-		}
-		if pattern[i] == '\\' {
-			i++
-			if i >= len(pattern) {
-				break
-			}
-			_, size := utf8.DecodeRuneInString(pattern[i:])
-			i += size
-			first = false
-			continue
-		}
-		if pattern[i] == '[' && i+1 < len(pattern) && strings.ContainsRune(":.=", rune(pattern[i+1])) {
-			if end := fnmatchBracketTermEnd(pattern, i, len(pattern), pattern[i+1]); end >= 0 {
-				i = end + 2
-				first = false
-				continue
-			}
-		}
-		_, size := utf8.DecodeRuneInString(pattern[i:])
-		i += size
-		first = false
-	}
-	return fnmatchNameClass{}, start + 1, false
-}
-
-// glibc treats an unterminated range with no upper endpoint as no-match.
-func fnmatchUnterminatedTrailingHyphenClass(pattern string, start int) bool {
-	end := len(pattern) - 1
-	if end-start < 2 || pattern[end] != '-' {
-		return false
-	}
-	backslashes := 0
-	for i := end - 1; i > start && pattern[i] == '\\'; i-- {
-		backslashes++
-	}
-	if backslashes%2 != 0 {
-		return false
-	}
-	contentStart := start + 1
-	if contentStart < end && (pattern[contentStart] == '!' || pattern[contentStart] == '^') {
-		contentStart++
-	}
-	return contentStart < end
-}
-
-func fnmatchBracketTermEnd(pattern string, start, limit int, marker byte) int {
-	for i := start + 2; i+1 < limit; i++ {
-		if pattern[i] == marker && pattern[i+1] == ']' {
-			return i
-		}
-	}
-	return -1
-}
-
-type fnmatchClassAtomKind uint8
-
-const (
-	fnmatchClassLiteral fnmatchClassAtomKind = iota
-	fnmatchClassNamed
-	fnmatchClassCollating
-)
-
-type fnmatchClassAtom struct {
-	kind    fnmatchClassAtomKind
-	value   rune
-	start   int
-	end     int
-	escaped bool
-}
-
-func (class fnmatchNameClass) matches(value rune) (bool, bool) {
-	matched := false
-	for i := class.contentStart; i < class.end; {
-		atom, next, ok := fnmatchClassAtomAt(class, i)
-		if !ok {
-			return false, false
-		}
-		if atom.kind == fnmatchClassLiteral && atom.value == '-' && !atom.escaped {
-			matched = matched || value == '-'
-			i = next
-			continue
-		}
-		if atom.kind == fnmatchClassLiteral {
-			hyphen, afterHyphen, hasHyphen := fnmatchClassAtomAt(class, next)
-			if hasHyphen && hyphen.kind == fnmatchClassLiteral && hyphen.value == '-' && !hyphen.escaped {
-				high, afterHigh, hasHigh := fnmatchClassAtomAt(class, afterHyphen)
-				if hasHigh {
-					if high.kind != fnmatchClassLiteral {
-						return false, false
-					}
-					if atom.value <= high.value {
-						matched = matched || atom.value <= value && value <= high.value
-					}
-					i = afterHigh
-					continue
-				}
-			}
-		}
-		atomMatches, valid := atom.matches(class.pattern, value)
-		if !valid {
-			return false, false
-		}
-		matched = matched || atomMatches
-		i = next
-	}
-	if class.negated {
-		return !matched, true
-	}
-	return matched, true
-}
-
-func fnmatchClassAtomAt(class fnmatchNameClass, start int) (fnmatchClassAtom, int, bool) {
-	if start >= class.end {
-		return fnmatchClassAtom{}, start, false
-	}
-	pattern := class.pattern
-	if pattern[start] == '\\' {
-		start++
-		if start >= class.end {
-			return fnmatchClassAtom{}, start, false
-		}
-		value, size := utf8.DecodeRuneInString(pattern[start:])
-		return fnmatchClassAtom{kind: fnmatchClassLiteral, value: value, escaped: true}, start + size, true
-	}
-	if pattern[start] == '[' && start+1 < class.end && strings.ContainsRune(":.=", rune(pattern[start+1])) {
-		marker := pattern[start+1]
-		if end := fnmatchBracketTermEnd(pattern, start, class.end, marker); end >= 0 {
-			kind := fnmatchClassCollating
-			if marker == ':' {
-				kind = fnmatchClassNamed
-			}
-			return fnmatchClassAtom{kind: kind, start: start + 2, end: end}, end + 2, true
-		}
-	}
-	value, size := utf8.DecodeRuneInString(pattern[start:])
-	return fnmatchClassAtom{kind: fnmatchClassLiteral, value: value}, start + size, true
-}
-
-func (atom fnmatchClassAtom) matches(pattern string, value rune) (bool, bool) {
-	switch atom.kind {
-	case fnmatchClassLiteral:
-		return atom.value == value, true
-	case fnmatchClassNamed:
-		return fnmatchPOSIXCharacterClass(pattern[atom.start:atom.end], value)
-	case fnmatchClassCollating:
-		content := pattern[atom.start:atom.end]
-		r, size := utf8.DecodeRuneInString(content)
-		if size == len(content) {
-			return r == value, true
-		}
-		return false, false
-	default:
-		return false, false
-	}
-}
-
-func fnmatchPOSIXCharacterClass(name string, value rune) (bool, bool) {
-	if value < 0 || value > 0x7f {
-		return false, true
-	}
-	c := byte(value)
-	alpha := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
-	digit := c >= '0' && c <= '9'
-	switch name {
-	case "alnum":
-		return alpha || digit, true
-	case "alpha":
-		return alpha, true
-	case "blank":
-		return c == ' ' || c == '\t', true
-	case "cntrl":
-		return c < 0x20 || c == 0x7f, true
-	case "digit":
-		return digit, true
-	case "graph":
-		return c >= 0x21 && c <= 0x7e, true
-	case "lower":
-		return c >= 'a' && c <= 'z', true
-	case "print":
-		return c >= 0x20 && c <= 0x7e, true
-	case "punct":
-		return c >= 0x21 && c <= 0x7e && !alpha && !digit, true
-	case "space":
-		return c == ' ' || c >= '\t' && c <= '\r', true
-	case "upper":
-		return c >= 'A' && c <= 'Z', true
-	case "xdigit":
-		return digit || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F', true
-	default:
-		return false, false
-	}
-}
-
-// externalMACAddressListMatches compares parsed hardware addresses.
-// Unlike Name=, systemd's MACAddress= accepts address lists, not shell
-// globs. Both the pattern words and the interface's address string go
-// through parseExternalMACAddress, so an IPv4/IPv6 literal on either
-// side compares as its raw 4/16 bytes (systemd parses MACAddress= with
-// parse_hw_addr_full(word, 0, ...) — ltype 0 — which accepts the IP
-// forms for tunnel hardware addresses, #16797).
-func externalMACAddressListMatches(patterns []string, address string) bool {
-	actual, ok := parseExternalMACAddress(address)
-	if !ok {
-		return false
-	}
-	for _, pattern := range patterns {
-		candidate, ok := parseExternalMACAddress(pattern)
-		if ok && bytes.Equal(candidate, actual) {
-			return true
-		}
-	}
-	return false
-}
-
-// parseExternalMACAddress parses one MACAddress= word (or an interface's
-// hardware-address string) the way systemd 262's parse_hw_addr_full
-// with expected_len 0 does (config_parse_hw_addrs, ltype 0): an IPv4 or
-// IPv6 literal is a 4- or 16-byte hardware address (tunnel local
-// addresses, e.g. ipgre's "192.0.2.1" shown by networkctl as
-// c0:00:02:01); otherwise exactly 4/6/16/20-byte colon/hyphen forms, or
-// the 6-byte dotted form of three variable-width 16-bit fields. Like
-// systemd, a word that parses to any other length (separator-less hex)
-// is dropped; the 8-group colon spelling is claimed by the IPv6 branch
-// below as 16 bytes, never as 8 single bytes. A mixed-separator word
-// is invalid. Negated "!" words never parse (systemd has no negation
-// for MACAddress=), so they stay inert.
-func parseExternalMACAddress(value string) ([]byte, bool) {
-	// IPv4 literals ARE hardware addresses for tunnels: parse_hw_addr_full
-	// tries in_addr_from_string(AF_INET) first when expected_len is 0,
-	// so "192.0.2.1" is the 4-byte address [192 0 2 1] — the same bytes
-	// as the colon form "c0:00:02:01" networkctl displays for gre1.
-	// IPv6 likewise: inet_pton accepts EIGHT colon-separated hex groups
-	// without "::" too — each group a 16-bit field, so
-	// "52:54:00:aa:bb:cc:dd:ee" is a 16-byte IPv6-form address, not the
-	// 8 single bytes its groups suggest. Return the 16 raw bytes; the
-	// colon-group parser below independently accepts the same bytes
-	// spelled as 16 single-byte groups, and a 6-byte caller's string
-	// can never equal either form.
-	if ip := net.ParseIP(value); ip != nil {
-		if ip4 := ip.To4(); ip4 != nil {
-			return []byte(ip4), true
-		}
-		return []byte(ip.To16()), true
-	}
-	// net.ParseMAC accepts separator-less hex and 8-byte EUI-64 values, but
-	// systemd's MACAddress= does not accept either form. Require a separator.
-	// Parse one- or two-digit colon/hyphen groups as systemd does.
-	if !strings.ContainsAny(value, ":-.") {
-		return nil, false
-	}
-	if hw, err := net.ParseMAC(value); err == nil && (len(hw) == 6 || len(hw) == 20) {
-		return []byte(hw), true
-	}
-	// The six-byte dotted form groups bytes into three variable-width 16-bit fields.
-	if strings.Contains(value, ".") {
-		groups := strings.Split(value, ".")
-		if len(groups) != 3 {
-			return nil, false
-		}
-		hw := make([]byte, 6)
-		for i, group := range groups {
-			if len(group) == 0 || len(group) > 4 {
-				return nil, false
-			}
-			for _, digit := range group {
-				if !((digit >= '0' && digit <= '9') || (digit >= 'a' && digit <= 'f') || (digit >= 'A' && digit <= 'F')) {
-					return nil, false
-				}
-			}
-			n, err := strconv.ParseUint(group, 16, 16)
-			if err != nil {
-				return nil, false
-			}
-			hw[i*2] = byte(n >> 8)
-			hw[i*2+1] = byte(n)
-		}
-		return hw, true
-	}
-	separator := byte(':')
-	if strings.Contains(value, "-") {
-		separator = '-'
-	}
-	groups := strings.Split(value, string(separator))
-	// systemd accepts exactly 4 (IPv4 tunnel colon form, e.g.
-	// c0:00:02:01), 6 (EUI-48), 16 (IPv6 tunnel colon form) or 20
-	// (IPoIB) single-byte groups; every other count is dropped.
-	if len(groups) != 4 && len(groups) != 6 && len(groups) != 16 && len(groups) != 20 {
-		return nil, false
-	}
-	hw := make([]byte, len(groups))
-	for i, group := range groups {
-		if len(group) == 0 || len(group) > 2 {
-			return nil, false
-		}
-		for _, digit := range group {
-			if !((digit >= '0' && digit <= '9') || (digit >= 'a' && digit <= 'f') || (digit >= 'A' && digit <= 'F')) {
-				return nil, false
-			}
-		}
-		n, err := strconv.ParseUint(group, 16, 8)
-		if err != nil {
-			return nil, false
-		}
-		hw[i] = byte(n)
-	}
-	return hw, true
-}
-
-func (m *Manager) findExternallyManaged() ExternalMatchSet {
-	return FindExternallyManaged(m.networkDir)
 }
 
 // sanitizeUnitValue replaces every ASCII control byte (C0 and DEL) with a
