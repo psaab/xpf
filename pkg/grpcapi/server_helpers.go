@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/psaab/xpf/pkg/appid"
@@ -262,13 +261,6 @@ func (s *Server) countNATSessions(ctx context.Context, flag uint16, zoneByID map
 // "no checks" rather than panicking on p.TCP.SynFlood (#3476).
 func screenChecks(p *config.ScreenProfile) []string {
 	return config.ScreenChecks(p)
-}
-
-func fmtPref(p int) string {
-	if p == 0 {
-		return "-"
-	}
-	return strconv.Itoa(p)
 }
 
 func boolStatus(b bool) string {

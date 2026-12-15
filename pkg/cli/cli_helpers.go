@@ -3,7 +3,6 @@ package cli
 import (
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/psaab/xpf/pkg/cluster"
@@ -298,13 +297,6 @@ func (c *CLI) userspaceDataplaneFIB() (uint32, []dpuserspace.FibRouteWire, error
 		return 0, nil, fmt.Errorf("userspace helper FIB unavailable")
 	}
 	return provider.DumpFIB()
-}
-
-func fmtPref(p int) string {
-	if p == 0 {
-		return "-"
-	}
-	return strconv.Itoa(p)
 }
 
 // The hand-written CLI policy shadow matchers (matchPolicyAddr /
