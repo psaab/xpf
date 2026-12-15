@@ -1,10 +1,11 @@
 use super::*;
 use crate::nat::{
-    InterfaceNatAllocators, NatHolder, NatScopeCtx, SourceNatLookup,
+    InterfaceNatAllocators, NatHolder, NatLogKind, NatScopeCtx, SourceNatLookup,
     match_source_nat_result_for_tuple, parse_source_nat_rules, release_source_nat_allocation,
 };
 use crate::protocol::SourceNATRuleSnapshot;
 use crate::session::SessionKey;
+use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 
 fn make_pba_coordinator(
@@ -215,7 +216,9 @@ fn pba_full_set_snapshot_prunes_vanished_blocks_across_chunks_and_pools_19744() 
 
     // Initial full snapshot installs 2 blocks in pool-a and 1 block in pool-b.
     assert_eq!(
-        standby.import_pba_leases(&[a1.clone(), a2.clone(), b1.clone()], true, true),
+        standby
+            .import_pba_leases(&[a1.clone(), a2.clone(), b1.clone()], true, true)
+            .unwrap(),
         3
     );
     assert_eq!(
@@ -236,7 +239,12 @@ fn pba_full_set_snapshot_prunes_vanished_blocks_across_chunks_and_pools_19744() 
     // Nonempty full-set transition (2->1 in pool-a, 1->0 in pool-b):
     // a1 and b1 vanished on the primary with hold_down=0 and active_timeout=0.
     // Multi-chunk import: chunk 1 begins snapshot (no prune yet), chunk 2 ends it.
-    assert_eq!(standby.import_pba_leases(&[a2.clone()], true, false), 1);
+    assert_eq!(
+        standby
+            .import_pba_leases(&[a2.clone()], true, false)
+            .unwrap(),
+        1
+    );
     // Before snapshot_end, vanished blocks are NOT pruned yet.
     assert_eq!(
         standby.forwarding.source_nat_rules[0]
@@ -247,7 +255,7 @@ fn pba_full_set_snapshot_prunes_vanished_blocks_across_chunks_and_pools_19744() 
         "mid-snapshot must not prune before snapshot_end"
     );
     // Final chunk completes snapshot -> vanished a1 AND vanished b1 are pruned!
-    assert_eq!(standby.import_pba_leases(&[], false, true), 0);
+    assert_eq!(standby.import_pba_leases(&[], false, true).unwrap(), 0);
     let snap_a = standby.forwarding.source_nat_rules[0]
         .pool_allocator
         .pba_snapshot();
@@ -432,7 +440,7 @@ fn nat_log_interim_paged_snapshot_covers_all_active_blocks_19749() {
             },
         ));
     }
-    assert_eq!(coord.import_pba_leases(&leases, true, true), 2500);
+    assert_eq!(coord.import_pba_leases(&leases, true, true).unwrap(), 2500);
 
     // Page 1: capped at 2048 events.
     let (page1, _, _, more1, cur1) = coord.snapshot_nat_log_interim_paged_at(0, 0, t0);
@@ -478,4 +486,417 @@ fn nat_log_interim_paged_snapshot_covers_all_active_blocks_19749() {
     );
     assert!(after_ttl.is_empty() && !more_after);
     assert!(coord.nat_log_interim_snapshot.is_none());
+}
+
+#[test]
+fn nat_audit_two_pass_reconciliation_symmetric_and_object_scoped_19844() {
+    let make_pass2 = |violations: Vec<NatAuditViolation>| NatAuditPassSummary {
+        pools_audited: 1,
+        active_sessions: 4,
+        allocated_ports: 8,
+        active_pba_blocks: 2,
+        quarantined_blocks: 0,
+        pcp_pins: 0,
+        violations,
+    };
+    let blk_v = |block_idx: usize, sub_last: u8| NatAuditViolation {
+        check: "pba-grid-shard-mismatch".to_string(),
+        pool_name: "pool-a".to_string(),
+        object: NatAuditObjectKey::PbaSubscriberBlock {
+            addr_index: 0,
+            block_idx,
+            subscriber_ip: IpAddr::V4(Ipv4Addr::new(100, 64, 0, sub_last)),
+            routing_scope: 0,
+        },
+        detail: format!("block {block_idx} mismatch"),
+    };
+
+    // 1. Clean -> mismatch: second-only observation MUST be transient, not confirmed.
+    let rep_clean_to_err = reconcile_nat_audit_passes(Vec::new(), make_pass2(vec![blk_v(0, 1)]));
+    assert!(rep_clean_to_err.consistent);
+    assert!(rep_clean_to_err.violations.is_empty());
+    assert_eq!(rep_clean_to_err.transient_findings, 1);
+
+    // 2. Mismatch -> clean: first-only observation MUST be transient, not confirmed.
+    let rep_err_to_clean = reconcile_nat_audit_passes(vec![blk_v(0, 1)], make_pass2(Vec::new()));
+    assert!(rep_err_to_clean.consistent);
+    assert!(rep_err_to_clean.violations.is_empty());
+    assert_eq!(rep_err_to_clean.transient_findings, 1);
+
+    // 3. Repeated identical mismatch on the same block -> confirmed, 0 transient.
+    let rep_persistent =
+        reconcile_nat_audit_passes(vec![blk_v(0, 1)], make_pass2(vec![blk_v(0, 1)]));
+    assert!(!rep_persistent.consistent);
+    assert_eq!(rep_persistent.violations.len(), 1);
+    assert_eq!(rep_persistent.violations[0].check, "pba-grid-shard-mismatch");
+    assert_eq!(rep_persistent.violations[0].pool_name, "pool-a");
+    assert_eq!(rep_persistent.transient_findings, 0);
+
+    // 4. Same check + pool on two distinct blocks -> NEITHER confirmed, both transient.
+    let rep_distinct_blocks =
+        reconcile_nat_audit_passes(vec![blk_v(0, 1)], make_pass2(vec![blk_v(1, 2)]));
+    assert!(rep_distinct_blocks.consistent);
+    assert!(rep_distinct_blocks.violations.is_empty());
+    assert_eq!(rep_distinct_blocks.transient_findings, 2);
+
+    // 5. Clean coordinator audit end-to-end reports consistent with 0 transient.
+    let coord = make_pba_coordinator("pool-a", "203.0.113.10", 1024, 1151, 64, 0, 0);
+    let live_rep = coord.audit_nat_consistency();
+    assert!(live_rep.consistent);
+    assert_eq!(live_rep.pools_audited, 1);
+    assert_eq!(live_rep.transient_findings, 0);
+    assert!(live_rep.violations.is_empty());
+}
+
+#[test]
+fn nat_test_logging_returns_synthetic_probe_without_draining_queued_events_19845() {
+    let mut coord = make_pba_coordinator("pool-a", "203.0.113.10", 1024, 1151, 64, 0, 0);
+    let t0 = 10_000_000_000u64;
+
+    // Empty ring returns exactly one synthetic probe and leaves ring empty.
+    let (empty_probe, empty_emitted, empty_dropped) = coord.emit_nat_test_log();
+    assert_eq!(empty_probe.len(), 1);
+    assert_eq!(empty_emitted, 1);
+    assert_eq!(empty_dropped, 0);
+    assert_eq!(empty_probe[0].0, "pool-a");
+    assert_eq!(empty_probe[0].1.kind_enum(), Some(NatLogKind::BlockActive));
+    assert_eq!(
+        empty_probe[0].1.subscriber_ip(),
+        IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))
+    );
+    let (after_empty, _, _) = coord.drain_nat_logs(128);
+    assert!(after_empty.is_empty());
+
+    // Preload 64 distinguishable real events into the SAME shard as the synthetic probe.
+    for i in 0..64u16 {
+        let real_ev = NatLogEvent::new(
+            NatLogKind::BlockAlloc,
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
+            0,
+            2000 + i,
+            2000 + i,
+            0,
+            t0 + u64::from(i),
+        );
+        coord.forwarding.source_nat_rules[0]
+            .pool_allocator
+            .emit_nat_log_event_for_test(real_ev);
+    }
+
+    // Test probe MUST return exactly the 1 synthetic probe without consuming real events.
+    let (probe, _, _) = coord.emit_nat_test_log();
+    assert_eq!(probe.len(), 1);
+    assert_eq!(probe[0].0, "pool-a");
+    assert_eq!(probe[0].1.kind_enum(), Some(NatLogKind::BlockActive));
+    assert_eq!(probe[0].1.port_low, 1024);
+
+    // Subsequent ordinary drain MUST yield all 64 real events in exact FIFO order.
+    let (drained, _, _) = coord.drain_nat_logs(128);
+    assert_eq!(drained.len(), 64);
+    for (idx, (pool, ev)) in drained.iter().enumerate() {
+        assert_eq!(pool, "pool-a");
+        assert_eq!(ev.kind_enum(), Some(NatLogKind::BlockAlloc));
+        assert_eq!(ev.port_low, 2000 + idx as u16);
+    }
+}
+
+#[test]
+fn pba_multipart_import_expiry_errors_without_pruning_and_recovers_on_fresh_import_19846() {
+    let mut standby = make_pba_coordinator("pool-a", "203.0.113.10", 1024, 1215, 64, 0, 0);
+    let iface_allocs = InterfaceNatAllocators::default();
+    let scope = NatScopeCtx::default();
+    let t0 = 100_000_000_000u64;
+
+    let rec = |sub_d: u8, lo: u16, hi: u16, generation: u64| {
+        (
+            "pool-a".to_string(),
+            PbaBlockSyncRecord {
+                subscriber_ip: IpAddr::V4(Ipv4Addr::new(100, 64, 0, sub_d)),
+                routing_scope: 0,
+                external_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
+                port_low: lo,
+                port_high: hi,
+                generation,
+                remaining_active_ns: 0,
+                remaining_hold_down_ns: 0,
+                state: 1,
+            },
+        )
+    };
+
+    let b1 = rec(1, 1024, 1087, 1);
+    let b2 = rec(2, 1088, 1151, 2);
+    // Initial full snapshot installs b1 and b2.
+    assert_eq!(
+        standby
+            .import_pba_leases_at(&[b1.clone(), b2.clone()], true, true, t0)
+            .unwrap(),
+        2
+    );
+    // Also create a locally active reservation (block 3: 1152..=1215) that MUST survive pruning.
+    let mut counter = None;
+    let SourceNatLookup::Matched(_) = match_source_nat_result_for_tuple(
+        &iface_allocs,
+        &standby.forwarding.source_nat_rules,
+        &scope,
+        "trust",
+        "untrust",
+        IpAddr::V4(Ipv4Addr::new(100, 64, 0, 99)),
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+        Some(17),
+        40000,
+        53,
+        None,
+        None,
+        t0,
+        false,
+        false,
+        NatHolder::Untracked,
+        &mut counter,
+    ) else {
+        panic!("expected local PBA allocation");
+    };
+    assert_eq!(
+        standby.forwarding.source_nat_rules[0]
+            .pool_allocator
+            .pba_snapshot()
+            .pba_active_blocks,
+        3
+    );
+
+    // Begin multipart import keeping only b2, then advance past 30s TTL before final chunk.
+    assert_eq!(
+        standby
+            .import_pba_leases_at(&[b2.clone()], true, false, t0 + 1_000_000_000)
+            .unwrap(),
+        1
+    );
+    let expired_t = t0 + 1_000_000_000 + PBA_IMPORT_SNAPSHOT_TTL_NS + 1;
+    let err = standby
+        .import_pba_leases_at(&[], false, true, expired_t)
+        .expect_err("expired final chunk must fail");
+    assert!(err.contains("expired"), "unexpected error: {err}");
+    assert!(standby.pba_import_snapshot_seen.is_none());
+    // Neither b1 nor local block 3 was pruned on expired failure.
+    assert_eq!(
+        standby.forwarding.source_nat_rules[0]
+            .pool_allocator
+            .pba_snapshot()
+            .pba_active_blocks,
+        3
+    );
+
+    // Missing transaction on final chunk also fails closed.
+    let err_missing = standby
+        .import_pba_leases_at(&[], false, true, expired_t + 1)
+        .expect_err("missing transaction on final chunk must fail");
+    assert!(
+        err_missing.contains("missing") || err_missing.contains("expired"),
+        "unexpected error: {err_missing}"
+    );
+
+    // Legacy standalone upsert (begin=false, end=false, no active transaction) still succeeds.
+    assert_eq!(
+        standby
+            .import_pba_leases_at(&[b2.clone()], false, false, expired_t + 2)
+            .unwrap(),
+        1
+    );
+
+    // Fresh complete multipart import within TTL prunes vanished idle b1 while keeping b2 and active local block.
+    let fresh_t = expired_t + 10_000_000_000;
+    assert_eq!(
+        standby
+            .import_pba_leases_at(&[b2.clone()], true, false, fresh_t)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        standby
+            .import_pba_leases_at(&[], false, true, fresh_t + 5_000_000_000)
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        standby.forwarding.source_nat_rules[0]
+            .pool_allocator
+            .pba_snapshot()
+            .pba_active_blocks,
+        2,
+        "vanished idle b1 must be pruned while b2 and active local reservation survive"
+    );
+}
+
+#[test]
+fn pba_import_indexes_first_eligible_pool_once_per_batch_19847() {
+    let make_rule_set = || {
+        let mut snaps = Vec::new();
+        // Skipped ineligible rules (off / interface-mode / duplicate pool name).
+        snaps.push(SourceNATRuleSnapshot {
+            rule_set: "rs".into(),
+            name: "r-off".into(),
+            from_zone: "trust".into(),
+            to_zone: "untrust".into(),
+            off: true,
+            ..Default::default()
+        });
+        snaps.push(SourceNATRuleSnapshot {
+            rule_set: "rs".into(),
+            name: "r-dup-first".into(),
+            from_zone: "trust".into(),
+            to_zone: "untrust".into(),
+            pool_name: "dup-pool".into(),
+            pool_addresses: vec!["203.0.113.1/32".into()],
+            port_low: 1024,
+            port_high: 1031,
+            pba_block_size: 1,
+            pba_max_blocks_per_host: 1,
+            ..Default::default()
+        });
+        snaps.push(SourceNATRuleSnapshot {
+            rule_set: "rs".into(),
+            name: "r-dup-second".into(),
+            from_zone: "trust".into(),
+            to_zone: "untrust".into(),
+            pool_name: "dup-pool".into(),
+            pool_addresses: vec!["203.0.113.2/32".into()],
+            port_low: 1024,
+            port_high: 1031,
+            pba_block_size: 1,
+            pba_max_blocks_per_host: 1,
+            ..Default::default()
+        });
+        for i in 0..8 {
+            snaps.push(SourceNATRuleSnapshot {
+                rule_set: "rs".into(),
+                name: format!("r-mid-{i}"),
+                from_zone: "trust".into(),
+                to_zone: "untrust".into(),
+                pool_name: format!("mid-pool-{i}"),
+                pool_addresses: vec![format!("203.0.113.{}/32", 10 + i)],
+                port_low: 1024,
+                port_high: 1031,
+                pba_block_size: 1,
+                pba_max_blocks_per_host: 1,
+                ..Default::default()
+            });
+        }
+        // Last-position eligible pool holding 2048 1-port blocks.
+        snaps.push(SourceNATRuleSnapshot {
+            rule_set: "rs".into(),
+            name: "r-last".into(),
+            from_zone: "trust".into(),
+            to_zone: "untrust".into(),
+            pool_name: "last-pool".into(),
+            pool_addresses: vec!["203.0.113.99/32".into()],
+            port_low: 1024,
+            port_high: 3071,
+            pba_block_size: 1,
+            pba_max_blocks_per_host: 1,
+            ..Default::default()
+        });
+        parse_source_nat_rules(&snaps)
+    };
+
+    let mut batched = Coordinator::new();
+    batched.forwarding.source_nat_rules = make_rule_set();
+    let rule_count = batched.forwarding.source_nat_rules.len();
+
+    let mut records = Vec::with_capacity(2049);
+    records.push((
+        "dup-pool".to_string(),
+        PbaBlockSyncRecord {
+            subscriber_ip: IpAddr::V4(Ipv4Addr::new(100, 64, 1, 1)),
+            routing_scope: 0,
+            external_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
+            port_low: 1024,
+            port_high: 1024,
+            generation: 1,
+            remaining_active_ns: 0,
+            remaining_hold_down_ns: 0,
+            state: 1,
+        },
+    ));
+    for i in 0..2048u32 {
+        records.push((
+            "last-pool".to_string(),
+            PbaBlockSyncRecord {
+                subscriber_ip: IpAddr::V4(Ipv4Addr::new(
+                    100,
+                    64,
+                    ((i >> 8) + 2) as u8,
+                    (i & 0xff) as u8,
+                )),
+                routing_scope: 0,
+                external_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99)),
+                port_low: 1024 + i as u16,
+                port_high: 1024 + i as u16,
+                generation: (i + 1) as u64,
+                remaining_active_ns: 0,
+                remaining_hold_down_ns: 0,
+                state: 1,
+            },
+        ));
+    }
+
+    let t0 = 50_000_000_000u64;
+    let mut evals = 0usize;
+    let batch_imported = batched
+        .import_pba_leases_with_predicate_at(&records, true, true, t0, |r| {
+            evals += 1;
+            is_cgnat_pool_rule(r)
+        })
+        .unwrap();
+    assert_eq!(batch_imported, 2049);
+    // Exactly one pass over source_nat_rules for the whole 2049-record batch!
+    assert_eq!(
+        evals, rule_count,
+        "expected single indexing pass ({rule_count} evals), got {evals}"
+    );
+    // Duplicate-name precedence: first eligible dup-pool rule received the block, second did not.
+    assert_eq!(
+        batched.forwarding.source_nat_rules[1]
+            .pool_allocator
+            .pba_snapshot()
+            .pba_active_blocks,
+        1
+    );
+    assert_eq!(
+        batched.forwarding.source_nat_rules[2]
+            .pool_allocator
+            .pba_snapshot()
+            .pba_active_blocks,
+        0
+    );
+    assert_eq!(
+        batched.forwarding.source_nat_rules[rule_count - 1]
+            .pool_allocator
+            .pba_snapshot()
+            .pba_active_blocks,
+        2048
+    );
+
+    // Compare against singleton imports for identical totals and target states.
+    let mut singletons = Coordinator::new();
+    singletons.forwarding.source_nat_rules = make_rule_set();
+    let mut singleton_total = 0u64;
+    for r in &records {
+        singleton_total += singletons
+            .import_pba_leases_at(std::slice::from_ref(r), false, false, t0)
+            .unwrap();
+    }
+    assert_eq!(singleton_total, batch_imported);
+    for idx in 0..rule_count {
+        assert_eq!(
+            batched.forwarding.source_nat_rules[idx]
+                .pool_allocator
+                .pba_snapshot()
+                .pba_active_blocks,
+            singletons.forwarding.source_nat_rules[idx]
+                .pool_allocator
+                .pba_snapshot()
+                .pba_active_blocks
+        );
+    }
 }

@@ -503,8 +503,9 @@ type Daemon struct {
 	natAttrExporter     *flowexport.NATAttributionExporter
 	cgnatLoopCancel     context.CancelFunc
 	cgnatLoopDone       chan struct{}
-	pbaImportCh         chan []dpuserspace.PBABlockSyncWire
+	pbaImportCh         chan pbaImportBatch
 	pbaSyncNudgeCh      chan struct{}
+	cgnatNowFn          func() time.Time
 	// ddnsReconcileNowCh nudges the DDNS reconcile loop for an immediate
 	// pass (config commit / VRRP MASTER takeover). Buffered depth 1 +
 	// non-blocking send: coalesces a burst into one pending wakeup.

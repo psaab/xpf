@@ -50,8 +50,8 @@ pub(crate) mod gap_barrier_11478;
 // sync provably cannot reach (a lease with zero flows has no session).
 mod idle_lease_sync_8121;
 pub(crate) use allocator::{
-    NatLogEvent, NatLogKind, PbaBlockSyncRecord, PcpFilter, PcpPinError, PcpPinGrant,
-    PcpPinRequest, PcpSyncRecord,
+    NatAuditObjectKey, NatAuditViolation, NatLogEvent, NatLogKind, PbaBlockSyncRecord, PcpFilter,
+    PcpPinError, PcpPinGrant, PcpPinRequest, PcpSyncRecord,
 };
 pub(crate) use idle_lease_sync_8121::{
     DeterministicPortedIdentity, DisplayLeaseRecord, IdleLeaseImport, IdleLeaseRecord,

@@ -5,7 +5,8 @@
 //! allocator consistency auditing (#19581).
 
 use super::pba::{
-    NatLogEvent, PbaAllocOutcome, PbaBlockSyncRecord, PbaConfig, PbaMetricsSnapshot,
+    NatAuditObjectKey, NatAuditViolation, NatLogEvent, PbaAllocOutcome, PbaBlockSyncRecord,
+    PbaConfig, PbaMetricsSnapshot,
     PbaSubscriberKey, RemoteEndpoint,
 };
 use super::{
@@ -67,7 +68,7 @@ pub(crate) struct AllocatorAuditSummary {
     pub(crate) active_pba_blocks: u64,
     pub(crate) quarantined_blocks: u64,
     pub(crate) pcp_pins: u64,
-    pub(crate) violations: Vec<(String, String)>,
+    pub(crate) violations: Vec<NatAuditViolation>,
 }
 
 /// Deferred PBA / overloaded-PAT release token returned by
@@ -187,8 +188,18 @@ impl PortAllocator {
         self.shared.pba.sweep_expired(now_ns)
     }
 
+    pub(crate) fn build_test_nat_log(&self, now_ns: u64) -> NatLogEvent {
+        self.shared.pba.build_test_event(now_ns)
+    }
+
+    #[cfg(test)]
     pub(crate) fn emit_test_nat_log(&self, now_ns: u64) -> NatLogEvent {
         self.shared.pba.emit_test_event(now_ns)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn emit_nat_log_event_for_test(&self, ev: NatLogEvent) {
+        self.shared.pba.emit_log_event_for_test(ev);
     }
 
     pub(crate) fn export_pba_leases(&self, now_ns: u64) -> Vec<PbaBlockSyncRecord> {
@@ -778,23 +789,22 @@ impl PortAllocator {
         }
         let pcp_pins = self.shared.pcp_pinned_count.load(Ordering::Relaxed);
         let pba_snap = self.shared.pba.snapshot();
-        let mut violations = Vec::new();
-        for (check, _pool, detail) in self.shared.pba.audit_consistency(pool_name) {
-            violations.push((check, detail));
-        }
+        let mut violations = self.shared.pba.audit_consistency(pool_name);
         let has_overload = self.shared.pba.config().effective_overload_factor() > 1;
         if !has_overload
             && !self.shared.pba.is_enabled()
             && pcp_pins == 0
             && live_flows > allocated_ports
         {
-            violations.push((
-                "allocator-live-exceeds-occupied".to_string(),
-                format!(
+            violations.push(NatAuditViolation {
+                check: "allocator-live-exceeds-occupied".to_string(),
+                pool_name: pool_name.to_string(),
+                object: NatAuditObjectKey::PoolAggregate,
+                detail: format!(
                     "live_flows={} > occupied_ports={}",
                     live_flows, allocated_ports
                 ),
-            ));
+            });
         }
         AllocatorAuditSummary {
             live_flows,

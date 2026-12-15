@@ -546,6 +546,33 @@ impl PbaAddrGrid {
     }
 }
 
+/// Structured object identity for a NAT consistency audit finding so two-pass
+/// reconciliation correlates the exact affected pool aggregate, PBA grid slot,
+/// or subscriber block rather than only `(check, pool_name)` (#19844).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum NatAuditObjectKey {
+    /// Pool-wide aggregate invariant (e.g. count drift or live > occupied).
+    PoolAggregate,
+    /// Specific PBA grid slot `(addr_index, block_idx)`.
+    PbaSlot { addr_index: usize, block_idx: usize },
+    /// Specific subscriber PBA block `(addr_index, block_idx, subscriber_ip, routing_scope)`.
+    PbaSubscriberBlock {
+        addr_index: usize,
+        block_idx: usize,
+        subscriber_ip: IpAddr,
+        routing_scope: u32,
+    },
+}
+
+/// Structured single-pass NAT consistency audit finding (#19844).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NatAuditViolation {
+    pub(crate) check: String,
+    pub(crate) pool_name: String,
+    pub(crate) object: NatAuditObjectKey,
+    pub(crate) detail: String,
+}
+
 /// HA-replicated PBA block lease record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PbaBlockSyncRecord {

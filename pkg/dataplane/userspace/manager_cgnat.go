@@ -56,8 +56,22 @@ func (m *Manager) PBAExportSyncLeases() ([]PBABlockSyncWire, error) {
 // crash/restart replay (#19581). Passing an empty slice flushes stale imported
 // leases on the standby when the primary frees its last active block.
 func (m *Manager) PBAImportSyncLeases(records []PBABlockSyncWire) (uint64, error) {
+	return m.PBAImportSyncLeasesAt(records, time.Time{})
+}
+
+// PBAImportSyncLeasesAt installs HA-replicated PBA block leases stamped with
+// their monotonic receipt time `receivedAt` (defaulting to now when zero).
+// The raw snapshot and `receivedAt` are cached together, and relative durations
+// are aged once by `now - receivedAt` before the first helper import as well as
+// on any subsequent replay so queue residence never inflates hold-down or
+// active-block deadlines and replay never double-subtracts (#19875).
+func (m *Manager) PBAImportSyncLeasesAt(records []PBABlockSyncWire, receivedAt time.Time) (uint64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	now := m.nowTime()
+	if receivedAt.IsZero() {
+		receivedAt = now
+	}
 	if len(records) > 0 {
 		cached := make([]PBABlockSyncWire, len(records))
 		copy(cached, records)
@@ -65,7 +79,7 @@ func (m *Manager) PBAImportSyncLeases(records []PBABlockSyncWire) (uint64, error
 	} else {
 		m.lastPBASyncLeases = nil
 	}
-	m.lastPBASyncAt = m.nowTime()
+	m.lastPBASyncAt = receivedAt
 	m.pbaSyncHasSnapshot = true
 	if m.proc == nil {
 		m.pbaSyncPending = true
@@ -80,7 +94,8 @@ func (m *Manager) PBAImportSyncLeases(records []PBABlockSyncWire) (uint64, error
 		m.pbaSyncPending = true
 		return 0, nil
 	}
-	imported, err := m.sendPBASyncImportLocked(records)
+	toSend := ageCachedPBALeases(m.lastPBASyncLeases, now.Sub(receivedAt))
+	imported, err := m.sendPBASyncImportLocked(toSend)
 	if err != nil {
 		m.pbaSyncPending = true
 		return imported, err

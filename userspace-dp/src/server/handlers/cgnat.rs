@@ -130,10 +130,16 @@ pub(super) fn pba_sync_import(
             },
         ));
     }
-    response.pba_sync_imported =
-        guard
-            .afxdp
-            .import_pba_leases(&records, snapshot_begin, snapshot_end);
+    match guard
+        .afxdp
+        .import_pba_leases(&records, snapshot_begin, snapshot_end)
+    {
+        Ok(imported) => response.pba_sync_imported = imported,
+        Err(err) => {
+            response.ok = false;
+            response.error = err;
+        }
+    }
 }
 
 pub(super) fn nat_log_drain(guard: &mut ServerState, max: u32, response: &mut ControlResponse) {
@@ -315,5 +321,44 @@ mod tests {
         nat_log_interim(&mut state, 0, 10, &mut after_prune);
         assert_eq!(after_prune.nat_log_events.len(), 1);
         assert_eq!(after_prune.nat_log_events[0].port_low, 1025);
+
+        // #19846: missing transaction on final chunk returns ok=false with error.
+        let mut bad_end = ok_resp();
+        pba_sync_import(&mut state, &[], false, true, &mut bad_end);
+        assert!(!bad_end.ok);
+        assert!(!bad_end.error.is_empty());
+
+        // #19845: production nat_log_test returns exactly 1 synthetic probe and
+        // preserves 64 queued ordinary events in FIFO order for nat_log_drain.
+        for i in 0..64u16 {
+            state.afxdp.emit_nat_log_event_for_test(
+                0,
+                NatLogEvent::new(
+                    NatLogKind::BlockAlloc,
+                    IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+                    IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+                    0,
+                    3000 + i,
+                    3000 + i,
+                    0,
+                    1_000_000 + u64::from(i),
+                ),
+            );
+        }
+        let mut test_resp = ok_resp();
+        nat_log_test(&mut state, &mut test_resp);
+        assert!(test_resp.ok);
+        assert_eq!(test_resp.nat_log_events.len(), 1);
+        assert_eq!(test_resp.nat_log_events[0].kind, "block-active");
+        assert_eq!(test_resp.nat_log_events[0].port_low, 1024);
+
+        let mut drain_resp = ok_resp();
+        nat_log_drain(&mut state, 128, &mut drain_resp);
+        assert!(drain_resp.ok);
+        assert_eq!(drain_resp.nat_log_events.len(), 64);
+        for (idx, ev) in drain_resp.nat_log_events.iter().enumerate() {
+            assert_eq!(ev.kind, "block-alloc");
+            assert_eq!(ev.port_low, 3000 + idx as u16);
+        }
     }
 }

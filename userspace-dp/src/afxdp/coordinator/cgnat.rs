@@ -5,10 +5,12 @@
 
 use super::super::monotonic_nanos;
 use super::Coordinator;
-use crate::nat::{NatLogEvent, PbaBlockSyncRecord, SourceNatRule};
+use crate::nat::{
+    NatAuditObjectKey, NatAuditViolation, NatLogEvent, PbaBlockSyncRecord, SourceNatRule,
+};
 use crate::protocol::{NatConsistencyReportWire, NatConsistencyViolationWire};
 use rustc_hash::FxHashSet;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
@@ -50,6 +52,82 @@ fn is_cgnat_pool_rule(r: &SourceNatRule) -> bool {
     r.pool_mode && r.pool_failure.is_none() && !r.off && !r.lenient_match_dropped
 }
 
+/// Build one borrowed `pool_name -> first eligible SourceNatRule` index per
+/// nonempty PBA import batch, preserving first-eligible duplicate-name
+/// precedence and avoiding repeated O(B * R) scans (#19847).
+fn build_first_eligible_cgnat_pool_index<'a, F>(
+    rules: &'a [SourceNatRule],
+    mut is_eligible: F,
+) -> HashMap<&'a str, &'a SourceNatRule>
+where
+    F: FnMut(&SourceNatRule) -> bool,
+{
+    let mut index = HashMap::new();
+    for rule in rules {
+        if is_eligible(rule) {
+            index.entry(rule.pool_name.as_str()).or_insert(rule);
+        }
+    }
+    index
+}
+
+struct NatAuditPassSummary {
+    pools_audited: u32,
+    active_sessions: u64,
+    allocated_ports: u64,
+    active_pba_blocks: u64,
+    quarantined_blocks: u64,
+    pcp_pins: u64,
+    violations: Vec<NatAuditViolation>,
+}
+
+/// Reconcile two consecutive consistency-audit passes under one symmetric rule:
+/// only violations observed in BOTH passes for the same structured
+/// `(check, pool_name, object)` identity are confirmed; pass-1-only and
+/// pass-2-only observations are counted as transient (#19844).
+fn reconcile_nat_audit_passes(
+    pass1_violations: Vec<NatAuditViolation>,
+    pass2: NatAuditPassSummary,
+) -> NatConsistencyReportWire {
+    let mut pass1_counts: HashMap<(String, String, NatAuditObjectKey), usize> = HashMap::new();
+    for v in pass1_violations {
+        *pass1_counts
+            .entry((v.check, v.pool_name, v.object))
+            .or_insert(0) += 1;
+    }
+    let mut persistent = Vec::new();
+    let mut transient = 0u64;
+    for v in pass2.violations {
+        let key = (v.check.clone(), v.pool_name.clone(), v.object);
+        if let Some(count) = pass1_counts.get_mut(&key)
+            && *count > 0
+        {
+            *count -= 1;
+            persistent.push(NatConsistencyViolationWire {
+                check: v.check,
+                pool_name: v.pool_name,
+                detail: v.detail,
+            });
+        } else {
+            transient = transient.saturating_add(1);
+        }
+    }
+    for remaining in pass1_counts.into_values() {
+        transient = transient.saturating_add(remaining as u64);
+    }
+    NatConsistencyReportWire {
+        consistent: persistent.is_empty(),
+        pools_audited: pass2.pools_audited as u64,
+        active_sessions: pass2.active_sessions,
+        allocated_ports: pass2.allocated_ports,
+        active_pba_blocks: pass2.active_pba_blocks,
+        quarantined_blocks: pass2.quarantined_blocks,
+        pcp_pins: pass2.pcp_pins,
+        transient_findings: transient,
+        violations: persistent,
+    }
+}
+
 impl Coordinator {
     /// Reclaim abandoned multi-page CGNAT export, interim, or import snapshots
     /// whose bounded 30s TTL has elapsed (#19743, #19744, #19749).
@@ -81,6 +159,13 @@ impl Coordinator {
     #[cfg(test)]
     pub(crate) fn install_test_source_nat_rules(&mut self, rules: Vec<SourceNatRule>) {
         self.forwarding.source_nat_rules = rules;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn emit_nat_log_event_for_test(&self, rule_idx: usize, ev: NatLogEvent) {
+        self.forwarding.source_nat_rules[rule_idx]
+            .pool_allocator
+            .emit_nat_log_event_for_test(ev);
     }
 
     /// Export active and hold-down PBA block leases across every distinct pool
@@ -184,15 +269,62 @@ impl Coordinator {
     /// `snapshot_begin`/`snapshot_end` bracket a full-set import (possibly
     /// spanning multiple 2048-record chunks), omitted idle `imported == true`
     /// leases across all PBA pools are pruned ONLY after the final chunk
-    /// arrives (#19744). Legacy callers omitting both flags retain empty-flush
-    /// + nonempty-upsert compatibility.
+    /// arrives (#19744). If a multipart transaction expires or is missing when
+    /// a continuation/final chunk arrives, return an explicit error without
+    /// upserting or pruning so the caller retains pending replay debt (#19846).
+    /// Legacy callers omitting both flags retain empty-flush + nonempty-upsert
+    /// compatibility.
     pub(crate) fn import_pba_leases(
         &mut self,
         records: &[(String, PbaBlockSyncRecord)],
         snapshot_begin: bool,
         snapshot_end: bool,
-    ) -> u64 {
-        let now_ns = monotonic_nanos();
+    ) -> Result<u64, String> {
+        self.import_pba_leases_at(records, snapshot_begin, snapshot_end, monotonic_nanos())
+    }
+
+    pub(crate) fn import_pba_leases_at(
+        &mut self,
+        records: &[(String, PbaBlockSyncRecord)],
+        snapshot_begin: bool,
+        snapshot_end: bool,
+        now_ns: u64,
+    ) -> Result<u64, String> {
+        self.import_pba_leases_with_predicate_at(
+            records,
+            snapshot_begin,
+            snapshot_end,
+            now_ns,
+            is_cgnat_pool_rule,
+        )
+    }
+
+    fn import_pba_leases_with_predicate_at<F>(
+        &mut self,
+        records: &[(String, PbaBlockSyncRecord)],
+        snapshot_begin: bool,
+        snapshot_end: bool,
+        now_ns: u64,
+        mut is_eligible: F,
+    ) -> Result<u64, String>
+    where
+        F: FnMut(&SourceNatRule) -> bool,
+    {
+        if records.is_empty() && !snapshot_begin && !snapshot_end {
+            self.pba_import_snapshot_seen = None;
+            let mut seen = HashSet::new();
+            let mut cleared = 0u64;
+            for rule in &self.forwarding.source_nat_rules {
+                if !is_eligible(rule) || !rule.pool_allocator.is_pba_enabled() {
+                    continue;
+                }
+                if !seen.insert(rule.pool_allocator.debug_shared_identity()) {
+                    continue;
+                }
+                cleared += rule.pool_allocator.clear_imported_pba_leases();
+            }
+            return Ok(cleared);
+        }
         if snapshot_begin {
             self.pba_import_snapshot_seen = Some(PbaImportSnapshot {
                 created_at_ns: now_ns,
@@ -201,63 +333,53 @@ impl Coordinator {
         } else if let Some(ref snap) = self.pba_import_snapshot_seen {
             if now_ns.saturating_sub(snap.created_at_ns) > PBA_IMPORT_SNAPSHOT_TTL_NS {
                 self.pba_import_snapshot_seen = None;
+                return Err("pba sync import snapshot transaction expired".to_string());
+            }
+        } else if snapshot_end {
+            return Err("pba sync import snapshot transaction missing or expired".to_string());
+        }
+        let mut imported = 0u64;
+        if !records.is_empty() {
+            let pool_index = build_first_eligible_cgnat_pool_index(
+                &self.forwarding.source_nat_rules,
+                &mut is_eligible,
+            );
+            for (pool_name, rec) in records {
+                if let Some(ref mut snap) = self.pba_import_snapshot_seen {
+                    snap.seen.entry(pool_name.clone()).or_default().insert((
+                        rec.external_ip,
+                        rec.port_low,
+                        rec.port_high,
+                        rec.subscriber_ip,
+                        rec.routing_scope,
+                    ));
+                }
+                let Some(rule) = pool_index.get(pool_name.as_str()).copied() else {
+                    continue;
+                };
+                imported += rule
+                    .pool_allocator
+                    .import_pba_leases(std::slice::from_ref(rec), now_ns);
             }
         }
-        if records.is_empty() && !snapshot_begin && !snapshot_end {
-            self.pba_import_snapshot_seen = None;
-            let mut seen = HashSet::new();
-            let mut cleared = 0u64;
+        if snapshot_end {
+            let Some(snap) = self.pba_import_snapshot_seen.take() else {
+                return Err("pba sync import snapshot transaction missing or expired".to_string());
+            };
+            let empty_set: FxHashSet<PbaImportKey> = FxHashSet::default();
+            let mut visited_allocs = HashSet::new();
             for rule in &self.forwarding.source_nat_rules {
                 if !is_cgnat_pool_rule(rule) || !rule.pool_allocator.is_pba_enabled() {
                     continue;
                 }
-                if !seen.insert(rule.pool_allocator.debug_shared_identity()) {
+                if !visited_allocs.insert(rule.pool_allocator.debug_shared_identity()) {
                     continue;
                 }
-                cleared += rule.pool_allocator.clear_imported_pba_leases();
-            }
-            return cleared;
-        }
-        let mut imported = 0u64;
-        for (pool_name, rec) in records {
-            if let Some(ref mut snap) = self.pba_import_snapshot_seen {
-                snap.seen.entry(pool_name.clone()).or_default().insert((
-                    rec.external_ip,
-                    rec.port_low,
-                    rec.port_high,
-                    rec.subscriber_ip,
-                    rec.routing_scope,
-                ));
-            }
-            let Some(rule) = self
-                .forwarding
-                .source_nat_rules
-                .iter()
-                .find(|r| is_cgnat_pool_rule(r) && r.pool_name == *pool_name)
-            else {
-                continue;
-            };
-            imported += rule
-                .pool_allocator
-                .import_pba_leases(std::slice::from_ref(rec), now_ns);
-        }
-        if snapshot_end {
-            if let Some(snap) = self.pba_import_snapshot_seen.take() {
-                let empty_set: FxHashSet<PbaImportKey> = FxHashSet::default();
-                let mut visited_allocs = HashSet::new();
-                for rule in &self.forwarding.source_nat_rules {
-                    if !is_cgnat_pool_rule(rule) || !rule.pool_allocator.is_pba_enabled() {
-                        continue;
-                    }
-                    if !visited_allocs.insert(rule.pool_allocator.debug_shared_identity()) {
-                        continue;
-                    }
-                    let keep = snap.seen.get(&rule.pool_name).unwrap_or(&empty_set);
-                    let _ = rule.pool_allocator.prune_imported_pba_leases_not_in(keep);
-                }
+                let keep = snap.seen.get(&rule.pool_name).unwrap_or(&empty_set);
+                let _ = rule.pool_allocator.prune_imported_pba_leases_not_in(keep);
             }
         }
-        imported
+        Ok(imported)
     }
 
     /// Drain non-blocking RFC 8158 attribution events from every distinct pool
@@ -416,14 +538,17 @@ impl Coordinator {
 
     /// Emit one synthetic attribution log event on the first active pool (or
     /// synthetic fallback) for `request security nat test-logging` (#19581).
+    /// Returns the synthetic probe directly without touching or draining the
+    /// live attribution ring so queued real events are never consumed or
+    /// miscounted as test probes (#19845).
     pub(crate) fn emit_nat_test_log(&mut self) -> (Vec<(String, NatLogEvent)>, u64, u64) {
         let now_ns = monotonic_nanos();
         for rule in &self.forwarding.source_nat_rules {
             if !is_cgnat_pool_rule(rule) {
                 continue;
             }
-            let _ = rule.pool_allocator.emit_test_nat_log(now_ns);
-            return self.drain_nat_logs(64);
+            let ev = rule.pool_allocator.build_test_nat_log(now_ns);
+            return (vec![(rule.pool_name.clone(), ev)], 1, 0);
         }
         let ev = NatLogEvent::new(
             crate::nat::NatLogKind::BlockActive,
@@ -438,88 +563,47 @@ impl Coordinator {
         (vec![("default".to_string(), ev)], 1, 0)
     }
 
+    fn run_nat_audit_pass(&self) -> NatAuditPassSummary {
+        let mut seen = HashSet::new();
+        let mut pools_audited = 0u32;
+        let mut active_sessions = 0u64;
+        let mut allocated_ports = 0u64;
+        let mut active_pba_blocks = 0u64;
+        let mut quarantined_blocks = 0u64;
+        let mut pcp_pins = 0u64;
+        let mut violations = Vec::new();
+        for rule in &self.forwarding.source_nat_rules {
+            if !is_cgnat_pool_rule(rule) {
+                continue;
+            }
+            if !seen.insert(rule.pool_allocator.debug_shared_identity()) {
+                continue;
+            }
+            pools_audited += 1;
+            let summary = rule.pool_allocator.audit_consistency(&rule.pool_name);
+            active_sessions = active_sessions.saturating_add(summary.live_flows);
+            allocated_ports = allocated_ports.saturating_add(summary.allocated_ports);
+            active_pba_blocks = active_pba_blocks.saturating_add(summary.active_pba_blocks);
+            quarantined_blocks = quarantined_blocks.saturating_add(summary.quarantined_blocks);
+            pcp_pins = pcp_pins.saturating_add(summary.pcp_pins);
+            violations.extend(summary.violations);
+        }
+        NatAuditPassSummary {
+            pools_audited,
+            active_sessions,
+            allocated_ports,
+            active_pba_blocks,
+            quarantined_blocks,
+            pcp_pins,
+            violations,
+        }
+    }
+
     /// Live two-pass NAT consistency audit (`show security nat consistency`, #19581).
     pub(crate) fn audit_nat_consistency(&self) -> NatConsistencyReportWire {
-        let run_pass = || {
-            let mut seen = HashSet::new();
-            let mut pools_audited = 0u32;
-            let mut active_sessions = 0u64;
-            let mut allocated_ports = 0u64;
-            let mut active_pba_blocks = 0u64;
-            let mut quarantined_blocks = 0u64;
-            let mut pcp_pins = 0u64;
-            let mut violations: Vec<NatConsistencyViolationWire> = Vec::new();
-            for rule in &self.forwarding.source_nat_rules {
-                if !is_cgnat_pool_rule(rule) {
-                    continue;
-                }
-                if !seen.insert(rule.pool_allocator.debug_shared_identity()) {
-                    continue;
-                }
-                pools_audited += 1;
-                let summary = rule.pool_allocator.audit_consistency(&rule.pool_name);
-                active_sessions = active_sessions.saturating_add(summary.live_flows);
-                allocated_ports = allocated_ports.saturating_add(summary.allocated_ports);
-                active_pba_blocks = active_pba_blocks.saturating_add(summary.active_pba_blocks);
-                quarantined_blocks = quarantined_blocks.saturating_add(summary.quarantined_blocks);
-                pcp_pins = pcp_pins.saturating_add(summary.pcp_pins);
-                for (check, detail) in summary.violations {
-                    violations.push(NatConsistencyViolationWire {
-                        check,
-                        pool_name: rule.pool_name.clone(),
-                        detail,
-                    });
-                }
-            }
-            (
-                pools_audited,
-                active_sessions,
-                allocated_ports,
-                active_pba_blocks,
-                quarantined_blocks,
-                pcp_pins,
-                violations,
-            )
-        };
-
-        let (_, _, _, _, _, _, pass1_violations) = run_pass();
-        if pass1_violations.is_empty() {
-            let (pools, sessions, ports, blocks, quar, pcp, v2) = run_pass();
-            return NatConsistencyReportWire {
-                consistent: v2.is_empty(),
-                pools_audited: pools as u64,
-                active_sessions: sessions,
-                allocated_ports: ports,
-                active_pba_blocks: blocks,
-                quarantined_blocks: quar,
-                pcp_pins: pcp,
-                transient_findings: 0,
-                violations: v2,
-            };
-        }
-
-        // Second pass to separate live concurrent worker churn from persistent drift.
-        let pass1_keys: BTreeSet<(String, String)> = pass1_violations
-            .iter()
-            .map(|v| (v.check.clone(), v.pool_name.clone()))
-            .collect();
-        let (pools, sessions, ports, blocks, quar, pcp, pass2_violations) = run_pass();
-        let persistent: Vec<NatConsistencyViolationWire> = pass2_violations
-            .into_iter()
-            .filter(|v| pass1_keys.contains(&(v.check.clone(), v.pool_name.clone())))
-            .collect();
-        let transient = pass1_violations.len().saturating_sub(persistent.len()) as u32;
-        NatConsistencyReportWire {
-            consistent: persistent.is_empty(),
-            pools_audited: pools as u64,
-            active_sessions: sessions,
-            allocated_ports: ports,
-            active_pba_blocks: blocks,
-            quarantined_blocks: quar,
-            pcp_pins: pcp,
-            transient_findings: transient as u64,
-            violations: persistent,
-        }
+        let pass1 = self.run_nat_audit_pass();
+        let pass2 = self.run_nat_audit_pass();
+        reconcile_nat_audit_passes(pass1.violations, pass2)
     }
 }
 

@@ -42,8 +42,12 @@ xpf-userspace-dp	afxdp::bpf_map::tests::source_nat_provenance_flags_static_dynam
 xpf-userspace-dp	afxdp::bpf_map::tests::steering_key_aliases_routing_domain_and_gre_discriminator_9517
 xpf-userspace-dp	afxdp::bpf_map::tests::tunnel_discriminators_demote_kernel_local_to_redirect_9517
 xpf-userspace-dp	afxdp::coordinator::cgnat::tests::drain_nat_logs_fair_across_pools_without_starvation_19748
+xpf-userspace-dp	afxdp::coordinator::cgnat::tests::nat_audit_two_pass_reconciliation_symmetric_and_object_scoped_19844
 xpf-userspace-dp	afxdp::coordinator::cgnat::tests::nat_log_interim_paged_snapshot_covers_all_active_blocks_19749
+xpf-userspace-dp	afxdp::coordinator::cgnat::tests::nat_test_logging_returns_synthetic_probe_without_draining_queued_events_19845
 xpf-userspace-dp	afxdp::coordinator::cgnat::tests::pba_full_set_snapshot_prunes_vanished_blocks_across_chunks_and_pools_19744
+xpf-userspace-dp	afxdp::coordinator::cgnat::tests::pba_import_indexes_first_eligible_pool_once_per_batch_19847
+xpf-userspace-dp	afxdp::coordinator::cgnat::tests::pba_multipart_import_expiry_errors_without_pruning_and_recovers_on_fresh_import_19846
 xpf-userspace-dp	afxdp::coordinator::cgnat::tests::pba_paged_export_snapshot_survives_inter_page_expiry_without_skip_19743
 xpf-userspace-dp	afxdp::coordinator::cos_backlog_dead_worker_19025_tests::dead_worker_sweep_clears_its_cos_backlog_slots_19025
 xpf-userspace-dp	afxdp::coordinator::cos_backlog_dead_worker_19025_tests::dead_worker_sweep_counts_and_clears_recent_only_exact_state_19023

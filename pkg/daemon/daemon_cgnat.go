@@ -56,11 +56,30 @@ func (d *Daemon) ensureNATAttributionExporter(cfg *config.Config) *flowexport.NA
 	return d.natAttrExporter
 }
 
-func (d *Daemon) ensureCGNATChannels() (chan []dpuserspace.PBABlockSyncWire, chan struct{}) {
+// pbaImportBatch carries a coalesced full-set HA PBA lease snapshot together
+// with the daemon's monotonic receipt timestamp so queue residence is aged out
+// before the first helper import (#19875).
+type pbaImportBatch struct {
+	leases     []dpuserspace.PBABlockSyncWire
+	receivedAt time.Time
+}
+
+type pbaLeaseImporter interface {
+	PBAImportSyncLeasesAt(records []dpuserspace.PBABlockSyncWire, receivedAt time.Time) (uint64, error)
+}
+
+func (d *Daemon) cgnatNow() time.Time {
+	if d != nil && d.cgnatNowFn != nil {
+		return d.cgnatNowFn()
+	}
+	return time.Now()
+}
+
+func (d *Daemon) ensureCGNATChannels() (chan pbaImportBatch, chan struct{}) {
 	d.cgnatMu.Lock()
 	defer d.cgnatMu.Unlock()
 	if d.pbaImportCh == nil {
-		d.pbaImportCh = make(chan []dpuserspace.PBABlockSyncWire, 1)
+		d.pbaImportCh = make(chan pbaImportBatch, 1)
 	}
 	if d.pbaSyncNudgeCh == nil {
 		d.pbaSyncNudgeCh = make(chan struct{}, 1)
@@ -81,18 +100,23 @@ func (d *Daemon) wirePBABlockLeaseCallbacks(ss *cluster.SessionSync) {
 		if d.cgnatShuttingDown.Load() {
 			return
 		}
-		// Copy slice and coalesce into the 1-slot channel (newest full snapshot wins).
+		// Copy slice and stamp monotonic receipt time before coalescing into
+		// the 1-slot channel (newest full snapshot wins, #19875).
 		snap := make([]dpuserspace.PBABlockSyncWire, len(leases))
 		copy(snap, leases)
+		batch := pbaImportBatch{
+			leases:     snap,
+			receivedAt: d.cgnatNow(),
+		}
 		select {
-		case importCh <- snap:
+		case importCh <- batch:
 		default:
 			select {
 			case <-importCh:
 			default:
 			}
 			select {
-			case importCh <- snap:
+			case importCh <- batch:
 			default:
 			}
 		}
@@ -275,7 +299,7 @@ func (d *Daemon) stopCGNAT() {
 	}
 }
 
-func (d *Daemon) applyIncomingPBABlockLeases(leases []dpuserspace.PBABlockSyncWire) {
+func (d *Daemon) applyIncomingPBABlockLeases(batch pbaImportBatch) {
 	if d.cgnatShuttingDown.Load() {
 		return
 	}
@@ -283,8 +307,15 @@ func (d *Daemon) applyIncomingPBABlockLeases(leases []dpuserspace.PBABlockSyncWi
 	if mgr == nil {
 		return
 	}
-	if _, err := mgr.PBAImportSyncLeases(leases); err != nil {
-		slog.Debug("cgnat: import HA PBA block leases failed", "count", len(leases), "err", err)
+	d.applyIncomingPBABlockLeasesTo(mgr, batch)
+}
+
+func (d *Daemon) applyIncomingPBABlockLeasesTo(importer pbaLeaseImporter, batch pbaImportBatch) {
+	if d.cgnatShuttingDown.Load() || importer == nil {
+		return
+	}
+	if _, err := importer.PBAImportSyncLeasesAt(batch.leases, batch.receivedAt); err != nil {
+		slog.Debug("cgnat: import HA PBA block leases failed", "count", len(batch.leases), "err", err)
 	}
 }
 

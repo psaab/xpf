@@ -199,8 +199,10 @@ impl PbaEngine {
         out
     }
 
-    /// Emit one synthetic RFC 8158 test event (`request security nat test-logging`).
-    pub(crate) fn emit_test_event(&self, now_ns: u64) -> NatLogEvent {
+    /// Build one synthetic RFC 8158 test event (`request security nat test-logging`)
+    /// without enqueueing into `self.log_ring` so unrelated queued events are
+    /// never displaced or miscounted as test output (#19845).
+    pub(crate) fn build_test_event(&self, now_ns: u64) -> NatLogEvent {
         let ext_ip = self
             .pool_ips
             .first()
@@ -211,7 +213,7 @@ impl PbaEngine {
         } else {
             1087
         };
-        let ev = NatLogEvent::new(
+        NatLogEvent::new(
             NatLogKind::BlockActive,
             IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
             ext_ip,
@@ -220,9 +222,21 @@ impl PbaEngine {
             hi,
             self.config.effective_max_blocks() as u32,
             now_ns,
-        );
+        )
+    }
+
+    /// Emit one synthetic RFC 8158 test event into the ring (test helper).
+    #[cfg(test)]
+    pub(crate) fn emit_test_event(&self, now_ns: u64) -> NatLogEvent {
+        let ev = self.build_test_event(now_ns);
         self.log_ring.emit(ev);
         ev
+    }
+
+    /// Emit an arbitrary attribution event directly into the ring (test helper).
+    #[cfg(test)]
+    pub(crate) fn emit_log_event_for_test(&self, ev: NatLogEvent) {
+        self.log_ring.emit(ev);
     }
 
     pub(crate) fn drain_logs(&self, max: usize) -> Vec<NatLogEvent> {
@@ -486,7 +500,7 @@ impl PbaEngine {
     }
 
     /// Audit internal PBA grid <-> subscriber shard consistency.
-    pub(crate) fn audit_consistency(&self, pool_name: &str) -> Vec<(String, String, String)> {
+    pub(crate) fn audit_consistency(&self, pool_name: &str) -> Vec<NatAuditViolation> {
         let mut violations = Vec::new();
         if !self.config.enabled() {
             return violations;
@@ -499,14 +513,18 @@ impl PbaEngine {
             for (&sub_key, sub) in subs.iter() {
                 for blk in &sub.blocks {
                     if !seen_slots.insert((blk.addr_index, blk.block_idx)) {
-                        violations.push((
-                            "pba-duplicate-block-owner".to_string(),
-                            pool_name.to_string(),
-                            format!(
+                        violations.push(NatAuditViolation {
+                            check: "pba-duplicate-block-owner".to_string(),
+                            pool_name: pool_name.to_string(),
+                            object: NatAuditObjectKey::PbaSlot {
+                                addr_index: blk.addr_index,
+                                block_idx: blk.block_idx,
+                            },
+                            detail: format!(
                                 "block ({}, {}) owned by multiple subscribers (including {})",
                                 blk.addr_index, blk.block_idx, sub_key.ip
                             ),
-                        ));
+                        });
                     }
                     if blk.state == PBA_STATE_ACTIVE {
                         shard_active_total += 1;
@@ -521,14 +539,20 @@ impl PbaEngine {
                             Some(GridSlotState::HoldDown { prev_owner, .. })
                                 if prev_owner == sub_key && blk.state == PBA_STATE_HOLD_DOWN => {}
                             other => {
-                                violations.push((
-                                    "pba-grid-shard-mismatch".to_string(),
-                                    pool_name.to_string(),
-                                    format!(
+                                violations.push(NatAuditViolation {
+                                    check: "pba-grid-shard-mismatch".to_string(),
+                                    pool_name: pool_name.to_string(),
+                                    object: NatAuditObjectKey::PbaSubscriberBlock {
+                                        addr_index: blk.addr_index,
+                                        block_idx: blk.block_idx,
+                                        subscriber_ip: sub_key.ip,
+                                        routing_scope: sub_key.routing_scope,
+                                    },
+                                    detail: format!(
                                         "subscriber {} block [{}..{}] shard_state={} grid={:?}",
                                         sub_key.ip, blk.port_low, blk.port_high, blk.state, other
                                     ),
-                                ));
+                                });
                             }
                         }
                     }
@@ -543,24 +567,26 @@ impl PbaEngine {
             grid_quarantined += g.quarantined_count;
         }
         if grid_owned != shard_active_total {
-            violations.push((
-                "pba-active-count-drift".to_string(),
-                pool_name.to_string(),
-                format!(
+            violations.push(NatAuditViolation {
+                check: "pba-active-count-drift".to_string(),
+                pool_name: pool_name.to_string(),
+                object: NatAuditObjectKey::PoolAggregate,
+                detail: format!(
                     "grid owned_count={} != subscriber shard active={}",
                     grid_owned, shard_active_total
                 ),
-            ));
+            });
         }
         if grid_quarantined != shard_quarantined_total {
-            violations.push((
-                "pba-quarantined-count-drift".to_string(),
-                pool_name.to_string(),
-                format!(
+            violations.push(NatAuditViolation {
+                check: "pba-quarantined-count-drift".to_string(),
+                pool_name: pool_name.to_string(),
+                object: NatAuditObjectKey::PoolAggregate,
+                detail: format!(
                     "grid quarantined_count={} != subscriber shard quarantined={}",
                     grid_quarantined, shard_quarantined_total
                 ),
-            ));
+            });
         }
         violations
     }

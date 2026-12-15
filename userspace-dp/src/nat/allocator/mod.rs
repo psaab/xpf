@@ -148,7 +148,9 @@ mod pba_tests;
 mod pcp;
 mod quarantine_tag;
 
-pub(crate) use pba::{NatLogEvent, NatLogKind, PbaBlockSyncRecord, PbaConfig};
+pub(crate) use pba::{
+    NatAuditObjectKey, NatAuditViolation, NatLogEvent, NatLogKind, PbaBlockSyncRecord, PbaConfig,
+};
 pub(super) use pba_bridge::LiveWriteGuard;
 pub(crate) use pcp::{
     PcpFilter, PcpLeaseMeta, PcpOutboundScope, PcpPinError, PcpPinGrant, PcpPinRequest,
