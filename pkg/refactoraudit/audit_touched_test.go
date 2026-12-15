@@ -104,16 +104,14 @@ func thresholdCrossings(files []touchedFile) []crossing {
 	return out
 }
 
-// parseTouched parses scripts/refactoring-audit-touched.sh output:
+// parseTouched parses scripts/refactoring-audit-touched.sh human-readable output:
 //
 //	<base-LOC|-> <head-LOC> <path>
 //
 // Fail-closed, like parseHeatmap: any line the script could not have
 // produced is a hard failure rather than a skipped row. A skipped row
 // reads as "this file did not cross", which is the one answer a broken
-// parse must never invent. This is also what turns an audited path
-// containing whitespace — which would arrive as four fields — into a loud
-// failure instead of a silent mis-parse.
+// parse must never invent.
 func parseTouched(t *testing.T, what, text string) []touchedFile {
 	t.Helper()
 	var out []touchedFile
@@ -143,6 +141,77 @@ func parseTouched(t *testing.T, what, text string) []touchedFile {
 		out = append(out, f)
 	}
 	return out
+}
+
+// parseTouchedNulRecords parses scripts/refactoring-audit-touched.sh -z output:
+//
+//	<base-LOC|->\t<head-LOC>\t<path>\x00
+//
+// Fail-closed (#19834): every record must be NUL-terminated with two tab
+// separators, valid LOC fields, and a non-empty path. Splitting with SplitN(..., 3)
+// preserves arbitrary path bytes (non-ASCII, spaces, tabs, quotes, newlines)
+// verbatim without quoting or whitespace splitting.
+func parseTouchedNulRecords(what, text string) ([]touchedFile, error) {
+	if text == "" {
+		return nil, nil
+	}
+	if !strings.HasSuffix(text, "\x00") {
+		return nil, fmt.Errorf("%s: NUL-framed output is not NUL-terminated: %q", what, text)
+	}
+	records := strings.Split(strings.TrimSuffix(text, "\x00"), "\x00")
+	out := make([]touchedFile, 0, len(records))
+	for i, rec := range records {
+		parts := strings.SplitN(rec, "\t", 3)
+		if len(parts) != 3 {
+			return nil, fmt.Errorf("%s record %d: want 3 tab-separated fields (baseLOC headLOC path), got %d: %q",
+				what, i+1, len(parts), rec)
+		}
+		if parts[2] == "" {
+			return nil, fmt.Errorf("%s record %d: empty path in %q", what, i+1, rec)
+		}
+		f := touchedFile{path: parts[2]}
+		if parts[0] == "-" {
+			f.isNew = true
+		} else {
+			n, err := strconv.Atoi(parts[0])
+			if err != nil {
+				return nil, fmt.Errorf("%s record %d: base LOC %q is neither an integer nor %q: %v",
+					what, i+1, parts[0], "-", err)
+			}
+			f.baseLOC = n
+		}
+		n, err := strconv.Atoi(parts[1])
+		if err != nil {
+			return nil, fmt.Errorf("%s record %d: head LOC %q is not an integer: %v",
+				what, i+1, parts[1], err)
+		}
+		f.headLOC = n
+		out = append(out, f)
+	}
+	return out, nil
+}
+
+// parseTouchedNul parses scripts/refactoring-audit-touched.sh -z output and
+// fails the test immediately on any framing or field error.
+func parseTouchedNul(t *testing.T, what, text string) []touchedFile {
+	t.Helper()
+	out, err := parseTouchedNulRecords(what, text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// formatDiagnosticPath renders a path for human diagnostics, quoting it only
+// when it contains whitespace or control characters that would be ambiguous in
+// terminal output (#19834).
+func formatDiagnosticPath(p string) string {
+	for _, r := range p {
+		if r <= 0x20 || r == 0x7f {
+			return strconv.Quote(p)
+		}
+	}
+	return p
 }
 
 // acceptedCrossing is one hand-written entry in
@@ -241,8 +310,8 @@ func readAccepted(t *testing.T, root string) []acceptedCrossing {
 func TestTouchedFileCrossedModularityThreshold(t *testing.T) {
 	root := repoRoot(t)
 	testguard.RequireGitCheckout(t, root)
-	touched := parseTouched(t, "scripts/refactoring-audit-touched.sh",
-		runScript(t, root, "scripts/refactoring-audit-touched.sh"))
+	touched := parseTouchedNul(t, "scripts/refactoring-audit-touched.sh -z",
+		runScript(t, root, "scripts/refactoring-audit-touched.sh", "-z"))
 	crossings := thresholdCrossings(touched)
 	if len(crossings) == 0 {
 		return
@@ -267,14 +336,14 @@ func TestTouchedFileCrossedModularityThreshold(t *testing.T) {
 			from = "new"
 		}
 		fmt.Fprintf(&msg, "\n  %s\n      %s -> %d LOC, crossed the %d LOC %s floor\n",
-			c.path, from, c.headLOC, c.floor, c.tier)
+			formatDiagnosticPath(c.path), from, c.headLOC, c.floor, c.tier)
 	}
 	msg.WriteString("\nSplit the file before landing (docs/engineering-style.md, " +
 		"\"Modularity discipline\"),\nor — if this is one of the documented " +
 		"\"When NOT to refactor\" cases — record the\ndecision and its reason in " +
 		"docs/refactoring-audit-accepted.txt:\n\n")
 	for _, c := range unacknowledged {
-		fmt.Fprintf(&msg, "  %s %s <why this file stays whole>\n", c.tier, c.path)
+		fmt.Fprintf(&msg, "  %s %s <why this file stays whole>\n", c.tier, formatDiagnosticPath(c.path))
 	}
 	msg.WriteString("\nThis is measured from YOUR diff against the merge base, not from\n" +
 		"docs/refactoring-audit-current.txt. Regenerating that artifact will not\n" +

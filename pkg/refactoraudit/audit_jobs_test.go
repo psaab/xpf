@@ -143,15 +143,15 @@ func (r *fixtureRepo) regenerate() {
 	}
 }
 
-// touched runs the changed-set probe and returns its parsed rows.
+// touched runs the changed-set probe in NUL-framed mode and returns its parsed rows.
 func (r *fixtureRepo) touched(baseRef string) []touchedFile {
 	r.t.Helper()
 	stdout, stderr, err := r.script([]string{"XPF_AUDIT_BASE_REF=" + baseRef},
-		"scripts/refactoring-audit-touched.sh")
+		"scripts/refactoring-audit-touched.sh", "-z")
 	if err != nil {
-		r.t.Fatalf("refactoring-audit-touched.sh: %v\n%s", err, stderr)
+		r.t.Fatalf("refactoring-audit-touched.sh -z: %v\n%s", err, stderr)
 	}
-	return parseTouched(r.t, "fixture refactoring-audit-touched.sh", stdout)
+	return parseTouchedNul(r.t, "fixture refactoring-audit-touched.sh -z", stdout)
 }
 
 // TestTouchedRenamePreservesBaseLOC10488 is the regression for #10488:

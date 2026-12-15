@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # Changed-set modularity probe (#7253).
 #
-# Prints one line per audit-eligible file THIS BRANCH changed:
+# Prints one record per audit-eligible file THIS BRANCH changed:
 #
 #     <base-LOC|-> <head-LOC> <path>
+#
+# With `-z`, prints unambiguous NUL-terminated tab-separated tuples
+# (`<base-LOC|->\t<head-LOC>\t<path>\0`) for machine consumers such as
+# pkg/refactoraudit (#19834), preserving spaces and arbitrary path bytes.
 #
 # base-LOC is the file's line count at the branch's merge base with the
 # base ref; `-` means the file did not exist there (a file the branch
@@ -33,12 +37,14 @@
 #
 # CHANGED-SET MECHANISM AND ITS FAILURE MODE
 #
-# The changed set is `git diff --name-only <merge-base> --` (plus
-# untracked files), where <merge-base> = `git merge-base <base-ref> HEAD`
-# and base-ref defaults to origin/master. For tracked renames, the probe
-# also reads `git diff --name-status --find-renames=100%` and carries
-# the old path into the merge-base lookup; `--name-only` alone would
-# lose that ancestry and measure a pure rename as a new file.
+# The changed set is `git diff -z --name-only <merge-base> --` (plus
+# `git ls-files -z --others --exclude-standard`), where <merge-base> =
+# `git merge-base <base-ref> HEAD` and base-ref defaults to origin/master.
+# For tracked renames, the probe also reads
+# `git diff -z --name-status --find-renames=100%` and carries the old path
+# into the merge-base lookup; `--name-only` alone would lose that ancestry
+# and measure a pure rename as a new file. Using `-z` keeps raw path bytes
+# lossless regardless of Git's `core.quotePath` setting (#19834).
 # Diffing against the MERGE BASE rather than the base ref tip is what
 # keeps master's own commits out of the set: a file master grew after
 # this branch forked is not in HEAD, so it is not in the diff, however
@@ -70,12 +76,19 @@
 # give. Same posture as the rest of pkg/refactoraudit's fixtures, which
 # t.Fatal when their source is unreadable.
 set -euo pipefail
+shopt -s assoc_expand_once 2>/dev/null || true
 
 prog="$(basename "$0")"
 die() {
     echo "$prog: $*" >&2
     exit 3
 }
+
+nul_output=no
+if [ "$#" -gt 0 ] && [ "$1" = "-z" ]; then
+    nul_output=yes
+    shift
+fi
 
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" ||
     die "not inside a git work tree; the changed set is undeterminable"
@@ -125,31 +138,49 @@ merge_base="$(git merge-base "$base_commit" HEAD 2>/dev/null)" ||
 # Tracked changes (merge base vs WORKING TREE, so uncommitted growth
 # counts too; --diff-filter=d drops deletions, which cannot cross a floor
 # upward) plus untracked files, which the generator already measures
-# because it walks the working tree. Keep rename ancestry separately:
-# --name-only below intentionally remains the changed-path stream, while
-# this status stream lets a destination use its source's merge-base blob.
+# because it walks the working tree. Use NUL-delimited Git streams (-z)
+# so default core.quotePath=true never C-quotes non-ASCII paths and
+# spaces/special bytes stay lossless through rename and base-blob lookup
+# (#19834).
 declare -A rename_sources=()
-while IFS=$'\t' read -r status old new; do
+while IFS= read -r -d '' status; do
     case "$status" in
-    R100*) rename_sources["$new"]="$old" ;;
+    R* | C*)
+        IFS= read -r -d '' old || break
+        IFS= read -r -d '' new || break
+        case "$status" in
+        R100*) rename_sources["$new"]="$old" ;;
+        esac
+        ;;
+    *)
+        IFS= read -r -d '' _path || break
+        ;;
     esac
-done < <(git diff --name-status --find-renames=100% --diff-filter=d "$merge_base" --)
+done < <(git diff -z --name-status --find-renames=100% --diff-filter=d "$merge_base" --)
+wait "$!"
 
 {
-    git diff --name-only --diff-filter=d "$merge_base" --
-    git ls-files --others --exclude-standard
-} | LC_ALL=C sort -u | while read -r p; do
+    git diff -z --name-only --diff-filter=d "$merge_base" --
+    git ls-files -z --others --exclude-standard
+} | LC_ALL=C sort -zu | while IFS= read -r -d '' p; do
     audit_is_audited_path "$p" || continue
     [ -f "$p" ] || continue
     base_path="$p"
-    if ! git cat-file -e "$merge_base:$base_path" 2>/dev/null; then
-        base_path="${rename_sources["$p"]-}"
-    fi
-    if [ -n "$base_path" ] &&
-        git cat-file -e "$merge_base:$base_path" 2>/dev/null; then
-        base_loc="$(git show "$merge_base:$base_path" | wc -l)"
+    if [ "$(git cat-file -t "${merge_base}:${base_path}" 2>/dev/null || true)" = "blob" ]; then
+        base_loc="$(git cat-file blob "${merge_base}:${base_path}" | wc -l)"
     else
-        base_loc='-'
+        base_path="${rename_sources["$p"]-}"
+        if [ -n "$base_path" ] &&
+            [ "$(git cat-file -t "${merge_base}:${base_path}" 2>/dev/null || true)" = "blob" ]; then
+            base_loc="$(git cat-file blob "${merge_base}:${base_path}" | wc -l)"
+        else
+            base_loc='-'
+        fi
     fi
-    printf '%s %s %s\n' "$base_loc" "$(audit_loc "$p")" "$p"
+    head_loc="$(audit_loc "$p")"
+    if [ "$nul_output" = yes ]; then
+        printf '%s\t%s\t%s\0' "$base_loc" "$head_loc" "$p"
+    else
+        printf '%s %s %s\n' "$base_loc" "$head_loc" "$p"
+    fi
 done

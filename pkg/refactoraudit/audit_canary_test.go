@@ -67,6 +67,45 @@ func parseHeatmap(t *testing.T, what, text string) []auditRow {
 	return rows
 }
 
+// parseHeatmapNul parses scripts/refactoring-audit.sh -z output:
+//
+//	<tier>\t<LOC>\t<path>\x00
+//
+// Fail-closed and lossless for arbitrary path bytes including spaces and
+// non-ASCII characters (#19834). Unlike parseHeatmap, an empty output returns
+// nil so hermetic fixtures with zero above-floor rows can inspect it cleanly.
+func parseHeatmapNul(t *testing.T, what, text string) []auditRow {
+	t.Helper()
+	if text == "" {
+		return nil
+	}
+	if !strings.HasSuffix(text, "\x00") {
+		t.Fatalf("%s: NUL-framed heatmap is not NUL-terminated: %q", what, text)
+	}
+	records := strings.Split(strings.TrimSuffix(text, "\x00"), "\x00")
+	rows := make([]auditRow, 0, len(records))
+	for i, rec := range records {
+		parts := strings.SplitN(rec, "\t", 3)
+		if len(parts) != 3 {
+			t.Fatalf("%s record %d: want 3 tab-separated fields (tier LOC path), got %d: %q",
+				what, i+1, len(parts), rec)
+		}
+		if parts[0] != tierRefactor && parts[0] != tierWatch {
+			t.Fatalf("%s record %d: unknown tier tag %q (want %q or %q)",
+				what, i+1, parts[0], tierRefactor, tierWatch)
+		}
+		loc, err := strconv.Atoi(parts[1])
+		if err != nil {
+			t.Fatalf("%s record %d: LOC field %q is not an integer: %v", what, i+1, parts[1], err)
+		}
+		if parts[2] == "" {
+			t.Fatalf("%s record %d: empty path in %q", what, i+1, rec)
+		}
+		rows = append(rows, auditRow{tier: parts[0], loc: loc, path: parts[2]})
+	}
+	return rows
+}
+
 // tierByPath projects rows onto the audit's *content*: which files are
 // audited, and at which tier. This is the merge-stable part of the
 // heatmap — it moves only when a file really crosses 1500 or 2000 LOC —
