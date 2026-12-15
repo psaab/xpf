@@ -1,21 +1,19 @@
 package userspace
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
 
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/routing"
 	"github.com/vishvananda/netlink"
-	"golang.org/x/sys/unix"
 )
 
-// kernelMPLSLinkInfo summarizes a Linux netlink link index for AF_MPLS route import.
-type kernelMPLSLinkInfo struct {
-	Name  string
-	IsVRF bool
-	Table uint32
-}
+// kernelMPLSLinkInfo aliases routing.MPLSLinkInfo so snapshot import and the
+// MPLS watcher share one canonical kernel-route decoder (#19851).
+type kernelMPLSLinkInfo = routing.MPLSLinkInfo
 
 // kernelMPLSRouteProvider is overridable in tests so pure snapshot builds never
 // touch the host kernel's netlink socket.
@@ -305,40 +303,29 @@ func resolveMPLSTargetTable(rawTable, payload string) (string, uint32) {
 }
 
 // importKernelMPLSLabelRoutes reads AF_MPLS FIB entries from Linux netlink
-// (e.g. programmed by FRR ldpd/bgpd). Gracefully returns nil when the kernel
-// has no mpls_router module or no AF_MPLS routes.
+// via the canonical routing.NetlinkMPLSRouteProvider decoder and adapts them
+// through convertRoutingMPLSRoutes19810 (#19851). Gracefully returns nil when
+// the kernel has no mpls_router module, no AF_MPLS routes, or on read error.
 func importKernelMPLSLabelRoutes(cfg *config.Config) []MplsLabelRouteSnapshot {
-	routes, err := netlink.RouteListFiltered(unix.AF_MPLS, &netlink.Route{}, 0)
-	if err != nil || len(routes) == 0 {
+	routes, err := importKernelMPLSLabelRoutesWithProvider(cfg, routing.NetlinkMPLSRouteProvider{})
+	if err != nil {
 		return nil
 	}
-	vrfByTableID := buildVRFTableIDMap(cfg)
-	linkCache := make(map[int]kernelMPLSLinkInfo)
-	lookupLink := func(idx int) kernelMPLSLinkInfo {
-		if idx <= 0 {
-			return kernelMPLSLinkInfo{}
-		}
-		if cached, ok := linkCache[idx]; ok {
-			return cached
-		}
-		var info kernelMPLSLinkInfo
-		if lnk, lerr := netlink.LinkByIndex(idx); lerr == nil && lnk != nil {
-			info.Name = lnk.Attrs().Name
-			if vrf, ok := lnk.(*netlink.Vrf); ok {
-				info.IsVRF = true
-				info.Table = vrf.Table
-			}
-		}
-		linkCache[idx] = info
-		return info
+	return routes
+}
+
+func importKernelMPLSLabelRoutesWithProvider(
+	cfg *config.Config,
+	provider routing.MPLSRouteProvider,
+) ([]MplsLabelRouteSnapshot, error) {
+	if provider == nil {
+		return nil, nil
 	}
-	var out []MplsLabelRouteSnapshot
-	for _, r := range routes {
-		if entry, ok := convertKernelMPLSRoute(r, vrfByTableID, lookupLink); ok {
-			out = append(out, entry)
-		}
+	routes, err := provider.ListMPLSLabelRoutes(context.Background(), buildVRFTableIDMap(cfg))
+	if err != nil {
+		return nil, err
 	}
-	return out
+	return convertRoutingMPLSRoutes19810(routes), nil
 }
 
 func buildVRFTableIDMap(cfg *config.Config) map[uint32]string {
@@ -360,199 +347,13 @@ func convertKernelMPLSRoute(
 	vrfByTableID map[uint32]string,
 	lookupLink func(int) kernelMPLSLinkInfo,
 ) (MplsLabelRouteSnapshot, bool) {
-	if r.MPLSDst == nil {
+	route, ok := routing.ConvertNetlinkMPLSRoute(r, vrfByTableID, lookupLink)
+	if !ok {
 		return MplsLabelRouteSnapshot{}, false
 	}
-	if r.Type != 0 && r.Type != unix.RTN_UNICAST {
+	wire := convertRoutingMPLSRoutes19810([]routing.MPLSLabelRoute{route})
+	if len(wire) == 0 {
 		return MplsLabelRouteSnapshot{}, false
 	}
-	inLabel := uint32(*r.MPLSDst)
-	if inLabel < config.MinMPLSLocalLabel || inLabel > config.MaxMPLSLabel {
-		return MplsLabelRouteSnapshot{}, false
-	}
-
-	entry := MplsLabelRouteSnapshot{
-		InLabel: inLabel,
-		Source:  kernelMPLSProtocolSource(r.Protocol),
-	}
-
-	if len(r.MultiPath) > 0 {
-		if !populateKernelMPLSMultiPath(&entry, r.MultiPath, lookupLink) {
-			return MplsLabelRouteSnapshot{}, false
-		}
-		return entry, true
-	}
-
-	outLabels, isImplicitNull, validDst := extractKernelNewDstLabels(r.NewDst)
-	if !validDst {
-		return MplsLabelRouteSnapshot{}, false
-	}
-	linkInfo := lookupLink(r.LinkIndex)
-	nhStr := extractKernelNextHopAddr(r.Gw, r.Via)
-
-	if nhStr != "" {
-		entry.NextHops = append(entry.NextHops, nhStr)
-	}
-	if linkInfo.Name != "" && !linkInfo.IsVRF {
-		entry.EgressInterfaces = append(entry.EgressInterfaces, linkInfo.Name)
-	}
-
-	switch {
-	case len(outLabels) > 0:
-		entry.Action = "swap"
-		entry.OutLabels = outLabels
-	case isImplicitNull || nhStr != "" || (linkInfo.Name != "" && !linkInfo.IsVRF):
-		entry.Action = "php"
-	case linkInfo.IsVRF:
-		vrfName := strings.TrimPrefix(linkInfo.Name, "vrf-")
-		if known, ok := vrfByTableID[linkInfo.Table]; ok {
-			vrfName = known
-		}
-		entry.Action = "vrf-pop"
-		entry.Table, entry.TableID = resolveMPLSTargetTable(vrfName, "")
-	case r.Table > 0 && r.Table != unix.RT_TABLE_MAIN:
-		if known, ok := vrfByTableID[uint32(r.Table)]; ok {
-			entry.Action = "vrf-pop"
-			entry.Table, entry.TableID = resolveMPLSTargetTable(known, "")
-		} else {
-			// Unknown non-main kernel VRF table: refuse to leak into global inet.0.
-			return MplsLabelRouteSnapshot{}, false
-		}
-	default:
-		entry.Action = "pop"
-	}
-	return entry, true
-}
-
-func populateKernelMPLSMultiPath(
-	entry *MplsLabelRouteSnapshot,
-	mps []*netlink.NexthopInfo,
-	lookupLink func(int) kernelMPLSLinkInfo,
-) bool {
-	anySwap := false
-	anyEgressIface := false
-	for _, mp := range mps {
-		if mp == nil {
-			continue
-		}
-		if mp.Flags&(unix.RTNH_F_DEAD|unix.RTNH_F_LINKDOWN) != 0 {
-			continue
-		}
-		labels, isImpNull, validDst := extractKernelNewDstLabels(mp.NewDst)
-		if !validDst {
-			continue
-		}
-		nhStr := extractKernelNextHopAddr(mp.Gw, mp.Via)
-		linkInfo := lookupLink(mp.LinkIndex)
-		if linkInfo.IsVRF {
-			continue
-		}
-		if nhStr == "" && linkInfo.Name == "" {
-			continue
-		}
-		entry.NextHops = append(entry.NextHops, nhStr)
-		// Always append (including "" placeholder on LinkByIndex miss) so
-		// EgressInterfaces[i] remains index-aligned with NextHops[i].
-		entry.EgressInterfaces = append(entry.EgressInterfaces, linkInfo.Name)
-		if linkInfo.Name != "" {
-			anyEgressIface = true
-		}
-		entry.NextHopWeights = append(entry.NextHopWeights, clampKernelMPWeight(mp.Hops))
-
-		if len(labels) > 0 {
-			anySwap = true
-			entry.PathOutLabels = append(entry.PathOutLabels, labels)
-			if len(entry.OutLabels) == 0 {
-				entry.OutLabels = append([]uint32(nil), labels...)
-			}
-		} else if isImpNull {
-			entry.PathOutLabels = append(entry.PathOutLabels, []uint32{3})
-		} else {
-			// Emit a non-nil empty inner slice so JSON encodes `[]` rather than
-			// `null` when combined with a labeled swap path (#19664).
-			entry.PathOutLabels = append(entry.PathOutLabels, []uint32{})
-		}
-	}
-	if len(entry.NextHops) == 0 {
-		return false
-	}
-	if !anyEgressIface {
-		entry.EgressInterfaces = nil
-	}
-	if anySwap {
-		entry.Action = "swap"
-	} else {
-		entry.Action = "php"
-		entry.PathOutLabels = nil
-	}
-	return true
-}
-
-func extractKernelNewDstLabels(dst netlink.Destination) ([]uint32, bool, bool) {
-	if dst == nil {
-		return nil, false, true
-	}
-	mplsDst, ok := dst.(*netlink.MPLSDestination)
-	if !ok || mplsDst == nil || len(mplsDst.Labels) == 0 {
-		return nil, false, false
-	}
-	if len(mplsDst.Labels) == 1 && mplsDst.Labels[0] == 3 {
-		return nil, true, true
-	}
-	if len(mplsDst.Labels) > 12 {
-		return nil, false, false
-	}
-	out := make([]uint32, 0, len(mplsDst.Labels))
-	for _, l := range mplsDst.Labels {
-		if l == 0 || l == 2 || (l >= config.MinMPLSLocalLabel && l <= config.MaxMPLSLabel) {
-			out = append(out, uint32(l))
-			continue
-		}
-		return nil, false, false
-	}
-	return out, false, true
-}
-
-func extractKernelNextHopAddr(gw interface{ String() string }, via netlink.Destination) string {
-	if gw != nil {
-		if s := gw.String(); s != "" && s != "<nil>" {
-			return s
-		}
-	}
-	if via != nil {
-		if v, ok := via.(*netlink.Via); ok && v.Addr != nil {
-			return v.Addr.String()
-		}
-	}
-	return ""
-}
-
-func clampKernelMPWeight(hops int) uint16 {
-	w := hops + 1
-	if w < 1 {
-		return 1
-	}
-	if w > 65535 {
-		return 65535
-	}
-	return uint16(w)
-}
-
-func kernelMPLSProtocolSource(proto netlink.RouteProtocol) string {
-	switch int(proto) {
-	case unix.RTPROT_STATIC:
-		return "kernel-static"
-	case unix.RTPROT_BGP:
-		return "bgp"
-	case 187: // FRR RTPROT_ISIS
-		return "isis"
-	case 188: // FRR RTPROT_OSPF
-		return "ospf"
-	case 197: // FRR RTPROT_SRTE
-		return "sr-mpls"
-	case unix.RTPROT_ZEBRA, 196:
-		return "ldp"
-	default:
-		return "kernel"
-	}
+	return wire[0], true
 }

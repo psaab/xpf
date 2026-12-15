@@ -69,22 +69,36 @@ type MPLSRouteSubscriber interface {
 }
 
 // NetlinkMPLSRouteProvider reads AF_MPLS routes from Linux netlink.
-type NetlinkMPLSRouteProvider struct{}
+type NetlinkMPLSRouteProvider struct {
+	RouteListFiltered func(family int, filter *netlink.Route, filterMask uint64) ([]netlink.Route, error)
+	LinkByIndex       func(index int) (netlink.Link, error)
+}
 
-type mplsLinkInfo19810 struct {
+// MPLSLinkInfo summarizes a Linux netlink link index for AF_MPLS route import (#19851).
+type MPLSLinkInfo struct {
 	Name  string
 	IsVRF bool
 	Table uint32
 }
 
+type mplsLinkInfo19810 = MPLSLinkInfo
+
 // ListMPLSLabelRoutes dumps all Linux AF_MPLS routes (retrying NLM_F_DUMP_INTR
 // up to 3 times) and converts them into canonical MPLSLabelRoute records.
-func (NetlinkMPLSRouteProvider) ListMPLSLabelRoutes(
+func (p NetlinkMPLSRouteProvider) ListMPLSLabelRoutes(
 	ctx context.Context,
 	vrfByTableID map[uint32]string,
 ) ([]MPLSLabelRoute, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	routeListFn := p.RouteListFiltered
+	if routeListFn == nil {
+		routeListFn = netlink.RouteListFiltered
+	}
+	linkByIndexFn := p.LinkByIndex
+	if linkByIndexFn == nil {
+		linkByIndexFn = netlink.LinkByIndex
 	}
 	var (
 		routes []netlink.Route
@@ -94,7 +108,7 @@ func (NetlinkMPLSRouteProvider) ListMPLSLabelRoutes(
 		if err = ctx.Err(); err != nil {
 			return nil, err
 		}
-		routes, err = netlink.RouteListFiltered(unix.AF_MPLS, &netlink.Route{}, 0)
+		routes, err = routeListFn(unix.AF_MPLS, &netlink.Route{}, 0)
 		if err == nil || !errors.Is(err, netlink.ErrDumpInterrupted) {
 			break
 		}
@@ -109,16 +123,16 @@ func (NetlinkMPLSRouteProvider) ListMPLSLabelRoutes(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	linkCache := make(map[int]mplsLinkInfo19810)
-	lookupLink := func(idx int) mplsLinkInfo19810 {
+	linkCache := make(map[int]MPLSLinkInfo)
+	lookupLink := func(idx int) MPLSLinkInfo {
 		if idx <= 0 {
-			return mplsLinkInfo19810{}
+			return MPLSLinkInfo{}
 		}
 		if cached, ok := linkCache[idx]; ok {
 			return cached
 		}
-		var info mplsLinkInfo19810
-		if lnk, lerr := netlink.LinkByIndex(idx); lerr == nil && lnk != nil {
+		var info MPLSLinkInfo
+		if lnk, lerr := linkByIndexFn(idx); lerr == nil && lnk != nil {
 			info.Name = lnk.Attrs().Name
 			if vrf, ok := lnk.(*netlink.Vrf); ok {
 				info.IsVRF = true
@@ -130,11 +144,24 @@ func (NetlinkMPLSRouteProvider) ListMPLSLabelRoutes(
 	}
 	out := make([]MPLSLabelRoute, 0, len(routes))
 	for _, r := range routes {
-		if entry, ok := convertNetlinkMPLSRoute19810(r, vrfByTableID, lookupLink); ok {
+		if entry, ok := ConvertNetlinkMPLSRoute(r, vrfByTableID, lookupLink); ok {
 			out = append(out, entry)
 		}
 	}
 	return out, nil
+}
+
+// ConvertNetlinkMPLSRoute is the canonical pure netlink AF_MPLS decoder shared
+// by both the incremental MPLS watcher and cold snapshot import (#19851).
+// Named VRFs (including a declared routing-instance literally named "default")
+// always resolve to `<name>.inet.0` and `StableRoutingInstanceTableID(name)`,
+// distinct from the operator-facing global-table alias used for static routes.
+func ConvertNetlinkMPLSRoute(
+	r netlink.Route,
+	vrfByTableID map[uint32]string,
+	lookupLink func(int) MPLSLinkInfo,
+) (MPLSLabelRoute, bool) {
+	return convertNetlinkMPLSRoute19810(r, vrfByTableID, lookupLink)
 }
 
 func convertNetlinkMPLSRoute19810(
