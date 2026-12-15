@@ -6,11 +6,13 @@
 
 use rustc_hash::FxHashMap;
 
+use super::protocols_file::IpPrefixMatch;
 use super::{DissectResult, DpiPendingAction, DpiVerdict, HostSource, InlineHostBuf, L7Proto};
 
 pub(crate) const DEFAULT_DPI_MAX_PACKETS: u8 = 12;
 pub(crate) const MAX_DPI_MAX_PACKETS: u8 = 64;
 pub(crate) const DEFAULT_DPI_MAX_BYTES: u32 = 65_536;
+
 /// Matches Go's `config.MaxDPICustomApps` (`60064..=60489`).
 pub(crate) const MAX_DPI_CUSTOM_APPS: usize = 426;
 
@@ -29,13 +31,14 @@ pub(crate) struct DpiProtocolBindingConfig {
 pub(crate) enum HostPatternKind {
     Exact,
     Suffix,
+    Substring,
 }
 
 /// One normalized hostname or SNI matcher stored inside an immutable [`DpiCustomRule`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HostPattern {
     pub(crate) kind: HostPatternKind,
-    /// Lowercase ASCII pattern (leading `*.` or `.` stripped for `Suffix`).
+    /// Lowercase ASCII pattern (leading `*.`/`.` stripped for `Suffix`, surrounding `*` stripped for `Substring`).
     pub(crate) value: String,
 }
 
@@ -44,6 +47,16 @@ impl HostPattern {
         let trimmed = raw.trim().trim_end_matches('.');
         if trimmed.is_empty() {
             return None;
+        }
+        if let Some(inner) = trimmed.strip_prefix('*').and_then(|s| s.strip_suffix('*')) {
+            let clean = inner.trim();
+            if clean.is_empty() {
+                return None;
+            }
+            return Some(Self {
+                kind: HostPatternKind::Substring,
+                value: clean.to_ascii_lowercase(),
+            });
         }
         if let Some(rest) = trimmed.strip_prefix("*.") {
             let clean = rest.trim_start_matches('.');
@@ -94,14 +107,16 @@ impl HostPattern {
                 }
                 false
             }
+            HostPatternKind::Substring => host.contains(&self.value),
         }
     }
 
     #[inline]
     fn specificity_score(&self) -> (u8, usize) {
         let kind_rank = match self.kind {
-            HostPatternKind::Exact => 2,
-            HostPatternKind::Suffix => 1,
+            HostPatternKind::Exact => 3,
+            HostPatternKind::Suffix => 2,
+            HostPatternKind::Substring => 1,
         };
         (kind_rank, self.value.len())
     }
@@ -120,6 +135,8 @@ pub(crate) struct DpiCustomRule {
     /// Optional destination port range (`0` = unconstrained).
     pub(crate) dst_port_low: u16,
     pub(crate) dst_port_high: u16,
+    /// Optional destination IP/CIDR prefix filter (from nDPI `protocols-file`, #19812).
+    pub(crate) dst_ip_prefix: Option<IpPrefixMatch>,
     /// HTTP Host / DNS QNAME patterns (`hostname` schema field, #19634).
     pub(crate) host_patterns: Vec<HostPattern>,
     /// TLS / QUIC SNI patterns (`sni` schema field, #19634).
@@ -136,6 +153,7 @@ struct RuleMatchRank {
     host_len: usize,
     prefix_len: usize,
     has_base_proto: u8,
+    ip_prefix_len: u8,
     has_dst_port: u8,
     port_span_inv: u16,
     has_ip_proto: u8,
@@ -150,6 +168,7 @@ impl RuleMatchRank {
             self.host_len,
             self.prefix_len,
             self.has_base_proto,
+            self.ip_prefix_len,
             self.has_dst_port,
             self.port_span_inv,
             self.has_ip_proto,
@@ -159,6 +178,7 @@ impl RuleMatchRank {
             other.host_len,
             other.prefix_len,
             other.has_base_proto,
+            other.ip_prefix_len,
             other.has_dst_port,
             other.port_span_inv,
             other.has_ip_proto,
@@ -221,6 +241,9 @@ impl DpiCustomRule {
             host_len: best_host.1,
             prefix_len: self.payload_prefix.len(),
             has_base_proto: u8::from(self.base_proto.is_some()),
+            ip_prefix_len: self
+                .dst_ip_prefix
+                .map_or(0, |p| p.prefix_len.saturating_add(1)),
             has_dst_port,
             port_span_inv,
             has_ip_proto: u8::from(self.ip_proto != 0),
@@ -234,6 +257,7 @@ impl DpiCustomRule {
         dissected: &DissectResult,
         ip_proto: u8,
         dst_port: u16,
+        dst_ip: Option<std::net::IpAddr>,
         payload: &[u8],
     ) -> Option<RuleMatchRank> {
         if self.ip_proto != 0 && self.ip_proto != ip_proto {
@@ -243,6 +267,14 @@ impl DpiCustomRule {
             if dissected.proto != req_proto {
                 return None;
             }
+        }
+        let mut ip_prefix_len = 0u8;
+        if let Some(prefix) = self.dst_ip_prefix {
+            let ip = dst_ip?;
+            if !prefix.matches(ip) {
+                return None;
+            }
+            ip_prefix_len = prefix.prefix_len.saturating_add(1);
         }
         let mut has_dst_port = 0u8;
         let mut port_span_inv = 0u16;
@@ -283,11 +315,12 @@ impl DpiCustomRule {
                 return None;
             }
         }
-        // A custom rule must carry at least one L7, transport, port, or prefix constraint (#19632).
+        // A custom rule must carry at least one L7, transport, port, IP, or prefix constraint (#19632).
         let has_positive = !self.host_patterns.is_empty()
             || !self.sni_patterns.is_empty()
             || !self.payload_prefix.is_empty()
             || self.base_proto.is_some()
+            || self.dst_ip_prefix.is_some()
             || has_dst_port != 0
             || self.ip_proto != 0;
         if !has_positive {
@@ -298,6 +331,7 @@ impl DpiCustomRule {
             host_len: matched_host.1,
             prefix_len: self.payload_prefix.len(),
             has_base_proto: u8::from(self.base_proto.is_some()),
+            ip_prefix_len,
             has_dst_port,
             port_span_inv,
             has_ip_proto: u8::from(self.ip_proto != 0),
@@ -401,17 +435,34 @@ impl DpiCatalog {
         }
 
         // Compile custom signatures (defensively capped at MAX_DPI_CUSTOM_APPS).
+        // Multiple signature atoms for the SAME `(app_id, norm_name)` are admitted
+        // (e.g. comma-separated or multi-line `protocols-file` rules for one app),
+        // while different-name hash collisions or built-in collisions remain quarantined.
+        let mut custom_id_owner: FxHashMap<u16, String> = FxHashMap::default();
         for sig in &snap.custom_signatures {
             if cat.custom_rules.len() >= MAX_DPI_CUSTOM_APPS {
                 break;
             }
-            if sig.app_id == 0 || cat.app_id_to_category.contains_key(&sig.app_id) {
+            if sig.app_id == 0 {
                 continue;
             }
-            // #19631: Quarantine duplicate case-folded custom names (or built-in
-            // collisions) instead of silently overwriting app_id_by_name.
             let norm_name = sig.name.trim().to_ascii_lowercase();
-            if !norm_name.is_empty() && cat.app_id_by_name.contains_key(&norm_name) {
+            // Reject built-in ID collisions or different-name custom AppID collisions.
+            if cat.app_id_to_category.contains_key(&sig.app_id) {
+                let same_custom_owner = !norm_name.is_empty()
+                    && custom_id_owner
+                        .get(&sig.app_id)
+                        .is_some_and(|owner| owner == &norm_name);
+                if !same_custom_owner {
+                    continue;
+                }
+            }
+            // #19631: Quarantine duplicate case-folded custom names mapped to a
+            // DIFFERENT AppID (or colliding with a built-in name).
+            if !norm_name.is_empty()
+                && let Some(&existing_id) = cat.app_id_by_name.get(&norm_name)
+                && existing_id != sig.app_id
+            {
                 continue;
             }
             // #19633: Fail closed on unknown non-empty base_protocol BEFORE
@@ -430,7 +481,11 @@ impl DpiCatalog {
             } else {
                 trimmed_cat
             };
-            let cat_id = cat.intern_category(cat_name);
+            let cat_id = cat
+                .app_id_to_category
+                .get(&sig.app_id)
+                .copied()
+                .unwrap_or_else(|| cat.intern_category(cat_name));
             let mut host_patterns = Vec::new();
             for pat in &sig.hostnames {
                 if let Some(parsed) = HostPattern::parse(pat) {
@@ -445,7 +500,10 @@ impl DpiCatalog {
             }
             let payload_prefix = decode_hex_prefix(&sig.payload_prefix_hex);
             cat.app_id_to_category.insert(sig.app_id, cat_id);
-            if !sig.name.is_empty() {
+            if !norm_name.is_empty() {
+                custom_id_owner
+                    .entry(sig.app_id)
+                    .or_insert_with(|| norm_name.clone());
                 cat.register_name(&sig.name, sig.app_id);
             }
             cat.custom_rules
@@ -457,6 +515,7 @@ impl DpiCatalog {
                     ip_proto: sig.ip_proto,
                     dst_port_low: sig.dst_port_low,
                     dst_port_high: sig.dst_port_high,
+                    dst_ip_prefix: None,
                     host_patterns,
                     sni_patterns,
                     payload_prefix,
@@ -486,6 +545,26 @@ impl DpiCatalog {
         self.custom_rules.push(CompiledCustomRule::new(rule));
         self.custom_rules
             .sort_by(|a, b| a.max_rank.cmp_desc(&b.max_rank));
+    }
+
+    /// #19812: parse and install rules from an nDPI-compatible `protocols-file` string.
+    #[allow(dead_code)]
+    pub(crate) fn load_protocols_file_str(&mut self, content: &str) -> Result<usize, String> {
+        super::protocols_file::apply_protocols_file_str(self, content)
+    }
+
+    /// #19812: read, parse, and install rules from an nDPI-compatible `protocols-file` path.
+    #[allow(dead_code)]
+    pub(crate) fn load_protocols_file_path(
+        &mut self,
+        path: &std::path::Path,
+    ) -> Result<usize, String> {
+        let entries = super::protocols_file::load_protocols_file_from_path(path)?;
+        let count = entries.len();
+        for entry in entries {
+            self.add_custom_rule(entry.rule, &entry.category);
+        }
+        Ok(count)
     }
 
     fn intern_category(&mut self, name: &str) -> u16 {
@@ -553,6 +632,20 @@ impl DpiCatalog {
         dst_port: u16,
         payload: &[u8],
     ) -> DpiVerdict {
+        self.resolve_verdict_with_dst_ip(dissected, ip_proto, dst_port, None, payload)
+    }
+
+    /// Resolve a dissected L7 result + custom signature overlays (including
+    /// optional destination IP/CIDR rules from `protocols-file`, #19812).
+    #[inline]
+    pub(crate) fn resolve_verdict_with_dst_ip(
+        &self,
+        dissected: &DissectResult,
+        ip_proto: u8,
+        dst_port: u16,
+        dst_ip: Option<std::net::IpAddr>,
+        payload: &[u8],
+    ) -> DpiVerdict {
         // 1. Custom signature overlays take precedence over generic L7 proto.
         // Rank matching alternatives per packet so an unrelated exact alias on
         // one rule cannot outrank another rule's longer matching suffix (#19635).
@@ -567,7 +660,7 @@ impl DpiCatalog {
             }
             if let Some(rank) = compiled
                 .rule
-                .match_rank(dissected, ip_proto, dst_port, payload)
+                .match_rank(dissected, ip_proto, dst_port, dst_ip, payload)
             {
                 if best
                     .as_ref()

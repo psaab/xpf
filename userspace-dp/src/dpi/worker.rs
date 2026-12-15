@@ -30,18 +30,16 @@ pub(crate) fn note_ha_synced_dpi_seed() {
 
 pub(crate) fn publish_worker_stats(worker_id: u32, stats: &DpiWorkerStats) {
     let hub = WORKER_DPI_TELEMETRY.get_or_init(|| Mutex::new(BTreeMap::new()));
-    if let Ok(mut guard) = hub.lock() {
-        guard.insert(worker_id, *stats);
-    }
+    let mut guard = hub.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(worker_id, *stats);
 }
 
 pub(crate) fn aggregate_worker_stats() -> DpiWorkerStats {
     let mut total = DpiWorkerStats::default();
     if let Some(hub) = WORKER_DPI_TELEMETRY.get() {
-        if let Ok(guard) = hub.lock() {
-            for stats in guard.values() {
-                total.accumulate(stats);
-            }
+        let guard = hub.lock().unwrap_or_else(|e| e.into_inner());
+        for stats in guard.values() {
+            total.accumulate(stats);
         }
     }
     total.flows_seeded_from_ha_sync = total

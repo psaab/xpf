@@ -52,7 +52,7 @@ impl DissectResult {
         }
         match self.proto {
             L7Proto::Tls | L7Proto::Quic => HostSource::Sni,
-            L7Proto::Http | L7Proto::Dns => HostSource::Hostname,
+            L7Proto::Http | L7Proto::Dns | L7Proto::Doh | L7Proto::Grpc => HostSource::Hostname,
             _ => HostSource::None,
         }
     }
@@ -119,6 +119,10 @@ fn inspect_tcp_payload(src_port: u16, dst_port: u16, payload: &[u8]) -> DissectR
     if let Some(res) = dissect_redis(src_port, dst_port, payload) {
         return res;
     }
+    // 11. Extended TCP dissectors (#19812: SMB, MQTT, LDAP, SIP, STUN, RTMP, Kafka).
+    if let Some(res) = super::dissectors_ext::inspect_tcp_extended(src_port, dst_port, payload) {
+        return res;
+    }
     DissectResult::unknown()
 }
 
@@ -137,6 +141,10 @@ fn inspect_udp_payload(src_port: u16, dst_port: u16, payload: &[u8]) -> DissectR
     }
     // 4. NTP (v1..v4).
     if let Some(res) = dissect_ntp(src_port, dst_port, payload) {
+        return res;
+    }
+    // 5. Extended UDP dissectors (#19812: STUN, SIP, SNMP).
+    if let Some(res) = super::dissectors_ext::inspect_udp_extended(src_port, dst_port, payload) {
         return res;
     }
     DissectResult::unknown()
@@ -247,12 +255,18 @@ pub(crate) fn parse_tls_client_hello_sni(body: &[u8]) -> Option<InlineHostBuf> {
     None
 }
 
-/// HTTP/2 client connection preface (RFC 9113 §3.4).
+/// HTTP/2 client connection preface (RFC 9113 §3.4), promoting coalesced
+/// `application/grpc` headers to `L7Proto::Grpc` (#19812).
 pub(crate) fn dissect_http2(payload: &[u8]) -> Option<DissectResult> {
     const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
     if payload.len() >= H2_PREFACE.len() && &payload[..H2_PREFACE.len()] == H2_PREFACE {
+        let proto = if super::dissectors_ext::http2_payload_is_grpc(&payload[H2_PREFACE.len()..]) {
+            L7Proto::Grpc
+        } else {
+            L7Proto::Http2
+        };
         return Some(DissectResult {
-            proto: L7Proto::Http2,
+            proto,
             host: InlineHostBuf::empty(),
             final_confidence: true,
         });
@@ -306,11 +320,7 @@ pub(crate) fn dissect_http1(payload: &[u8]) -> Option<DissectResult> {
         }
         pos = skip_eol(head, pos + line_len);
     }
-    Some(DissectResult {
-        proto: L7Proto::Http,
-        host,
-        final_confidence: true,
-    })
+    Some(super::dissectors_ext::refine_http1_proto(payload, host))
 }
 
 fn strip_http_host_port(raw: &[u8]) -> &[u8] {

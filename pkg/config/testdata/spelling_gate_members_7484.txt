@@ -1463,6 +1463,7 @@ COMPARED	services application-identification application <*> sni
 COMPARED	services application-identification max-bytes
 COMPARED	services application-identification max-packets
 COMPARED	services application-identification pending-action
+COMPARED	services application-identification protocols-file
 COMPARED	services flow-monitoring version-ipfix template <*> flow-active-timeout
 COMPARED	services flow-monitoring version-ipfix template <*> flow-inactive-timeout
 COMPARED	services flow-monitoring version-ipfix template <*> ipv4-template export-extension

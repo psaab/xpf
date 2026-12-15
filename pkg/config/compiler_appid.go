@@ -2,10 +2,15 @@ package config
 
 import (
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 const (
@@ -21,7 +26,7 @@ const (
 // rather than being an accepted-only Junos stub (#16079 / #19583).
 func isImplementedAppIDChild(name string) bool {
 	switch name {
-	case "max-packets", "max-bytes", "pending-action", "application":
+	case "max-packets", "max-bytes", "pending-action", "protocols-file", "application":
 		return true
 	default:
 		return false
@@ -53,6 +58,16 @@ var builtinL7DPIProtocolNames = map[string]bool{
 	"redis": true, "junos:redis": true,
 	"postgres": true, "postgresql": true, "junos:postgres": true,
 	"mysql": true, "junos:mysql": true,
+	"mqtt": true, "junos:mqtt": true,
+	"kafka": true, "junos:kafka": true,
+	"smb": true, "smb2": true, "cifs": true, "junos:smb": true,
+	"ldap": true, "junos:ldap": true,
+	"sip": true, "junos:sip": true,
+	"rtmp": true, "junos:rtmp": true,
+	"stun": true, "junos:stun": true,
+	"snmp": true, "junos:snmp": true,
+	"grpc": true, "junos:grpc": true,
+	"doh": true, "junos:doh": true,
 }
 
 var builtinL7DPIBareProtocolNames = map[string]bool{
@@ -69,6 +84,16 @@ var builtinL7DPIBareProtocolNames = map[string]bool{
 	"redis":    true,
 	"postgres": true, "postgresql": true,
 	"mysql": true,
+	"mqtt":  true,
+	"kafka": true,
+	"smb":   true, "smb2": true, "cifs": true,
+	"ldap": true,
+	"sip":  true,
+	"rtmp": true,
+	"stun": true,
+	"snmp": true,
+	"grpc": true,
+	"doh":  true,
 }
 
 // isValidCustomAppProtocolHint reports whether raw is a supported custom
@@ -92,7 +117,8 @@ func isValidCustomAppProtocolHint(raw string) bool {
 var builtinL7DPICategories = map[string]bool{
 	"any": true, "encrypted": true, "web": true, "infrastructure": true,
 	"remote-access": true, "vpn": true, "routing": true, "mail": true,
-	"database": true, "custom": true,
+	"database": true, "iot": true, "messaging": true, "file-sharing": true,
+	"directory": true, "voip": true, "media": true, "custom": true,
 }
 
 type appIDCompiler struct {
@@ -250,6 +276,13 @@ func (c *appIDCompiler) applyTokens(tokens []string) {
 			} else {
 				i++
 			}
+		case "protocols-file":
+			if i+1 < len(tokens) {
+				c.ensureCfg().ProtocolsFile = strings.TrimSpace(tokens[i+1])
+				i += 2
+			} else {
+				i++
+			}
 		case "application":
 			if i+1 < len(tokens) {
 				app := c.ensureCustomApp(tokens[i+1])
@@ -296,7 +329,7 @@ func compileServicesAppID(servicesNode *Node, svc *ServicesConfig) {
 		}
 		for _, sub := range hoistAndSplitRun8939(n.Children, appIDSchema) {
 			switch sub.Name() {
-			case "max-packets", "max-bytes", "pending-action":
+			case "max-packets", "max-bytes", "pending-action", "protocols-file":
 				if len(sub.Keys) > 2 {
 					comp.applyTokens(sub.Keys)
 				} else {
@@ -347,6 +380,15 @@ func validateAppIDConfigBlock(appCfg *AppIDConfig, customNames, customCats map[s
 	}
 	if appCfg.PendingAction != "" && appCfg.PendingAction != "permit" && appCfg.PendingAction != "deny" {
 		issues = append(issues, fmt.Sprintf("services application-identification pending-action %q must be \"permit\" or \"deny\"", appCfg.PendingAction))
+	}
+	if appCfg.ProtocolsFile != "" {
+		if strings.ContainsAny(appCfg.ProtocolsFile, "\x00\r\n") || strings.Contains(appCfg.ProtocolsFile, "..") {
+			issues = append(issues, fmt.Sprintf("services application-identification protocols-file %q contains forbidden path sequence or control character", appCfg.ProtocolsFile))
+		} else if !filepath.IsAbs(appCfg.ProtocolsFile) {
+			issues = append(issues, fmt.Sprintf("services application-identification protocols-file %q must be an absolute path", appCfg.ProtocolsFile))
+		} else {
+			issues = append(issues, validateProtocolsFileIfPresent(appCfg.ProtocolsFile, customNames, customCats)...)
+		}
 	}
 	if len(appCfg.CustomApps) > dpiMaxCustomApps {
 		issues = append(issues, fmt.Sprintf("services application-identification defines %d custom applications, exceeding limit %d", len(appCfg.CustomApps), dpiMaxCustomApps))
@@ -521,4 +563,102 @@ func validateFilterAppIDRefs(cfg *Config, customNames, customCats map[string]boo
 	checkFamily("inet", cfg.Firewall.FiltersInet)
 	checkFamily("inet6", cfg.Firewall.FiltersInet6)
 	return issues
+}
+
+const (
+	dpiProtocolsFileMaxBytes     = 256 * 1024
+	dpiProtocolsFileMaxLineBytes = 4096
+)
+
+// validateProtocolsFileIfPresent safely opens an on-disk `protocols-file`
+// (rejecting symlinks, non-regular files, and >256 KiB inputs) and registers
+// its declared `@AppName[:category]` entries into customNames/customCats so
+// dynamic-application and application-category policies validate cleanly (#19812).
+func validateProtocolsFileIfPresent(path string, customNames, customCats map[string]bool) []string {
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ENOENT) {
+			return nil
+		}
+		return []string{fmt.Sprintf("services application-identification protocols-file %q: %v", path, err)}
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return []string{fmt.Sprintf("services application-identification protocols-file %q: %v", path, err)}
+	}
+	if !info.Mode().IsRegular() {
+		return []string{fmt.Sprintf("services application-identification protocols-file %q must be a regular file", path)}
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, dpiProtocolsFileMaxBytes+1))
+	if err != nil {
+		return []string{fmt.Sprintf("services application-identification protocols-file %q: %v", path, err)}
+	}
+	if len(raw) > dpiProtocolsFileMaxBytes {
+		return []string{fmt.Sprintf("services application-identification protocols-file %q exceeds maximum size (%d bytes)", path, dpiProtocolsFileMaxBytes)}
+	}
+	var issues []string
+	for idx, rawLine := range strings.Split(string(raw), "\n") {
+		if len(rawLine) > dpiProtocolsFileMaxLineBytes {
+			issues = append(issues, fmt.Sprintf("services application-identification protocols-file %q line %d exceeds maximum line length", path, idx+1))
+			break
+		}
+		line := strings.TrimSpace(stripProtocolsFileComment(rawLine))
+		if line == "" {
+			continue
+		}
+		at := lastAtOutsideQuotes(line)
+		if at < 0 {
+			issues = append(issues, fmt.Sprintf("services application-identification protocols-file %q line %d missing '@AppName'", path, idx+1))
+			continue
+		}
+		rhs := strings.TrimSpace(line[at+1:])
+		appName, cat := rhs, ""
+		if n, c, ok := strings.Cut(rhs, ":"); ok {
+			appName = strings.TrimSpace(n)
+			cat = strings.TrimSpace(c)
+		}
+		lowerName := strings.ToLower(appName)
+		if lowerName == "" {
+			issues = append(issues, fmt.Sprintf("services application-identification protocols-file %q line %d has empty application name", path, idx+1))
+			continue
+		}
+		customNames[lowerName] = true
+		if lowerCat := strings.ToLower(cat); lowerCat != "" {
+			customCats[lowerCat] = true
+		}
+	}
+	return issues
+}
+
+func stripProtocolsFileComment(line string) string {
+	inQuotes := false
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case '"':
+			inQuotes = !inQuotes
+		case '#':
+			if !inQuotes {
+				return line[:i]
+			}
+		}
+	}
+	return line
+}
+
+func lastAtOutsideQuotes(line string) int {
+	inQuotes := false
+	last := -1
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case '"':
+			inQuotes = !inQuotes
+		case '@':
+			if !inQuotes {
+				last = i
+			}
+		}
+	}
+	return last
 }

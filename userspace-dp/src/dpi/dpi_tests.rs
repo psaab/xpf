@@ -362,6 +362,7 @@ fn dpi_custom_sni_suffix_overlay_overrides_generic_tls() {
             ip_proto: PROTO_TCP,
             dst_port_low: 0,
             dst_port_high: 0,
+            dst_ip_prefix: None,
             host_patterns: Vec::new(),
             sni_patterns: vec![HostPattern::parse("*.github.com").expect("pattern")],
             payload_prefix: Vec::new(),

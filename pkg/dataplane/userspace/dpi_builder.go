@@ -1,6 +1,7 @@
 package userspace
 
 import (
+	"log/slog"
 	"strings"
 
 	"github.com/psaab/xpf/pkg/appid"
@@ -76,6 +77,68 @@ func buildDPIConfigSnapshot(cfg *config.Config) *DpiConfigSnapshot {
 				sig.DstPortHigh = uint16(c.App.DestinationPort)
 			}
 			snap.CustomSignatures = append(snap.CustomSignatures, sig)
+		}
+	}
+
+	// #19812: lower optional nDPI-compatible `protocols-file` rules into
+	// `CustomSignatures` (additive, zero wire schema / ProtocolVersion change).
+	if cfg.Services.AppID != nil && cfg.Services.AppID.ProtocolsFile != "" {
+		pfRules, err := appid.LoadProtocolsFile(cfg.Services.AppID.ProtocolsFile)
+		if err != nil {
+			slog.Warn("dpi: failed to load protocols-file",
+				"path", cfg.Services.AppID.ProtocolsFile,
+				"err", err,
+			)
+		} else {
+			// Map each custom AppID to its normalized owner name so multiple
+			// signature atoms for the SAME app are preserved while different-name
+			// hash collisions remain quarantined.
+			idOwner := make(map[config.AssignedAppID]string, len(snap.CustomSignatures)+len(pfRules))
+			for _, s := range snap.CustomSignatures {
+				idOwner[s.AppID] = strings.ToLower(strings.TrimSpace(s.Name))
+			}
+			for _, r := range pfRules {
+				if len(snap.CustomSignatures) >= appid.MaxDPICustomApps {
+					break
+				}
+				// Fail closed on ANY rule carrying DstIPPrefix: wire
+				// DpiCustomSignatureSnapshot has no dst_ip_prefix field, so
+				// emitting `ip:<cidr>:<port>` without its IP constraint would
+				// silently broaden it into a wildcard port match (security bypass).
+				if r.DstIPPrefix != "" {
+					slog.Warn("dpi: skipping protocols-file ip/cidr rule unsupported on wire snapshot",
+						"app", r.AppName,
+						"dst_ip_prefix", r.DstIPPrefix,
+					)
+					continue
+				}
+				normName := strings.ToLower(strings.TrimSpace(r.AppName))
+				if owner, exists := idOwner[r.AppID]; exists && owner != normName {
+					slog.Warn("dpi: skipping protocols-file rule colliding on custom AppID",
+						"app", r.AppName,
+						"existing_owner", owner,
+						"app_id", r.AppID,
+					)
+					continue
+				}
+				// Skip unconstrained rules.
+				if r.IPProto == 0 && r.DstPortLow == 0 && len(r.Hostnames) == 0 &&
+					len(r.SNIPatterns) == 0 && r.PayloadPrefixHex == "" {
+					continue
+				}
+				idOwner[r.AppID] = normName
+				snap.CustomSignatures = append(snap.CustomSignatures, DpiCustomSignatureSnapshot{
+					AppID:            r.AppID,
+					Name:             r.AppName,
+					Category:         r.Category,
+					IPProto:          r.IPProto,
+					DstPortLow:       r.DstPortLow,
+					DstPortHigh:      r.DstPortHigh,
+					Hostnames:        append([]string(nil), r.Hostnames...),
+					SNIPatterns:      append([]string(nil), r.SNIPatterns...),
+					PayloadPrefixHex: r.PayloadPrefixHex,
+				})
+			}
 		}
 	}
 	return snap

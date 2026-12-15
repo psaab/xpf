@@ -18,13 +18,18 @@
 
 pub(crate) mod catalog;
 pub(crate) mod dissectors;
+pub(crate) mod dissectors_ext;
 pub(crate) mod late_binding;
 pub(crate) mod libndpi;
+pub(crate) mod protocols_file;
 pub(crate) mod worker;
 
 #[cfg(test)]
 #[path = "dpi_tests.rs"]
 mod dpi_tests;
+
+#[cfg(test)]
+mod parity_19812_tests;
 
 pub(crate) use catalog::DpiCatalog;
 pub(crate) use dissectors::{DissectResult, HostSource, inspect_l4_payload};
@@ -57,10 +62,20 @@ pub(crate) enum L7Proto {
     Redis = 11,
     Postgres = 12,
     Mysql = 13,
+    Mqtt = 14,
+    Kafka = 15,
+    Smb = 16,
+    Ldap = 17,
+    Sip = 18,
+    Rtmp = 19,
+    Stun = 20,
+    Snmp = 21,
+    Grpc = 22,
+    Doh = 23,
 }
 
 impl L7Proto {
-    pub(crate) const COUNT: usize = 14;
+    pub(crate) const COUNT: usize = 24;
 
     pub(crate) const ALL: [L7Proto; Self::COUNT] = [
         L7Proto::Unknown,
@@ -77,6 +92,16 @@ impl L7Proto {
         L7Proto::Redis,
         L7Proto::Postgres,
         L7Proto::Mysql,
+        L7Proto::Mqtt,
+        L7Proto::Kafka,
+        L7Proto::Smb,
+        L7Proto::Ldap,
+        L7Proto::Sip,
+        L7Proto::Rtmp,
+        L7Proto::Stun,
+        L7Proto::Snmp,
+        L7Proto::Grpc,
+        L7Proto::Doh,
     ];
 
     #[inline]
@@ -101,6 +126,16 @@ impl L7Proto {
             L7Proto::Redis => "junos:REDIS",
             L7Proto::Postgres => "junos:POSTGRES",
             L7Proto::Mysql => "junos:MYSQL",
+            L7Proto::Mqtt => "junos:MQTT",
+            L7Proto::Kafka => "junos:KAFKA",
+            L7Proto::Smb => "junos:SMB",
+            L7Proto::Ldap => "junos:LDAP",
+            L7Proto::Sip => "junos:SIP",
+            L7Proto::Rtmp => "junos:RTMP",
+            L7Proto::Stun => "junos:STUN",
+            L7Proto::Snmp => "junos:SNMP",
+            L7Proto::Grpc => "junos:GRPC",
+            L7Proto::Doh => "junos:DOH",
         }
     }
 
@@ -121,6 +156,16 @@ impl L7Proto {
             L7Proto::Redis => "redis",
             L7Proto::Postgres => "postgres",
             L7Proto::Mysql => "mysql",
+            L7Proto::Mqtt => "mqtt",
+            L7Proto::Kafka => "kafka",
+            L7Proto::Smb => "smb",
+            L7Proto::Ldap => "ldap",
+            L7Proto::Sip => "sip",
+            L7Proto::Rtmp => "rtmp",
+            L7Proto::Stun => "stun",
+            L7Proto::Snmp => "snmp",
+            L7Proto::Grpc => "grpc",
+            L7Proto::Doh => "doh",
         }
     }
 
@@ -129,14 +174,19 @@ impl L7Proto {
         match self {
             L7Proto::Unknown => "",
             L7Proto::Tls => "encrypted",
-            L7Proto::Http | L7Proto::Http2 | L7Proto::Quic => "web",
-            L7Proto::Dns => "infrastructure",
+            L7Proto::Http | L7Proto::Http2 | L7Proto::Quic | L7Proto::Grpc => "web",
+            L7Proto::Dns | L7Proto::Ntp | L7Proto::Snmp | L7Proto::Doh => "infrastructure",
             L7Proto::Ssh => "remote-access",
             L7Proto::WireGuard => "vpn",
-            L7Proto::Ntp => "infrastructure",
             L7Proto::Bgp => "routing",
             L7Proto::Smtp => "mail",
             L7Proto::Redis | L7Proto::Postgres | L7Proto::Mysql => "database",
+            L7Proto::Mqtt => "iot",
+            L7Proto::Kafka => "messaging",
+            L7Proto::Smb => "file-sharing",
+            L7Proto::Ldap => "directory",
+            L7Proto::Sip | L7Proto::Stun => "voip",
+            L7Proto::Rtmp => "media",
         }
     }
 
@@ -159,6 +209,16 @@ impl L7Proto {
             L7Proto::Redis => 60011,
             L7Proto::Postgres => 60012,
             L7Proto::Mysql => 60013,
+            L7Proto::Mqtt => 60014,
+            L7Proto::Kafka => 60015,
+            L7Proto::Smb => 60016,
+            L7Proto::Ldap => 60017,
+            L7Proto::Sip => 60018,
+            L7Proto::Rtmp => 60019,
+            L7Proto::Stun => 60020,
+            L7Proto::Snmp => 60021,
+            L7Proto::Grpc => 60022,
+            L7Proto::Doh => 60023,
         }
     }
 
@@ -207,6 +267,29 @@ impl L7Proto {
             Some(L7Proto::Postgres)
         } else if stripped.eq_ignore_ascii_case("mysql") {
             Some(L7Proto::Mysql)
+        } else if stripped.eq_ignore_ascii_case("mqtt") {
+            Some(L7Proto::Mqtt)
+        } else if stripped.eq_ignore_ascii_case("kafka") {
+            Some(L7Proto::Kafka)
+        } else if stripped.eq_ignore_ascii_case("smb")
+            || stripped.eq_ignore_ascii_case("smb2")
+            || stripped.eq_ignore_ascii_case("cifs")
+        {
+            Some(L7Proto::Smb)
+        } else if stripped.eq_ignore_ascii_case("ldap") {
+            Some(L7Proto::Ldap)
+        } else if stripped.eq_ignore_ascii_case("sip") {
+            Some(L7Proto::Sip)
+        } else if stripped.eq_ignore_ascii_case("rtmp") {
+            Some(L7Proto::Rtmp)
+        } else if stripped.eq_ignore_ascii_case("stun") {
+            Some(L7Proto::Stun)
+        } else if stripped.eq_ignore_ascii_case("snmp") {
+            Some(L7Proto::Snmp)
+        } else if stripped.eq_ignore_ascii_case("grpc") {
+            Some(L7Proto::Grpc)
+        } else if stripped.eq_ignore_ascii_case("doh") {
+            Some(L7Proto::Doh)
         } else {
             None
         }

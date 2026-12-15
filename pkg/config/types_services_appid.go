@@ -16,6 +16,9 @@ type AppIDConfig struct {
 	// policy flow is still within its inspection budget: "permit" (default,
 	// fail-open) or "deny" (fail-closed).
 	PendingAction string `json:",omitempty"`
+	// ProtocolsFile is an optional path to an nDPI-compatible custom protocols
+	// signature file loaded into the L7 DPI catalog (#19812).
+	ProtocolsFile string `json:",omitempty"`
 	// CustomApps holds operator-defined L7 signature overlays keyed by name.
 	CustomApps map[string]*AppIDCustomApp `json:",omitempty"`
 	// parseErrors records malformed leaf values captured during AST lowering

@@ -39,6 +39,12 @@ func servicesAppIDSchemaChildren() map[string]*schemaNode {
 			validator:     ValidateEnum([]string{"permit", "deny"}),
 			children:      nil,
 		},
+		"protocols-file": {
+			desc:        "Path to an nDPI-compatible custom L7 protocols signature file",
+			args:        1,
+			placeholder: "<path>",
+			children:    nil,
+		},
 		"application": {
 			desc:        "Custom L7 application signature overlay",
 			args:        1,
@@ -52,7 +58,7 @@ func servicesAppIDSchemaChildren() map[string]*schemaNode {
 					children:    nil,
 				},
 				"protocol": {
-					desc:        "Optional L4/L7 protocol hint (tcp, udp, tls, http, http2, quic, dns, ssh, wireguard, ntp, bgp, smtp, redis, postgres, mysql)",
+					desc:        "Optional L4/L7 protocol hint (tcp, udp, tls, http, http2, quic, dns, ssh, wireguard, ntp, bgp, smtp, redis, postgres, mysql, mqtt, kafka, smb, ldap, sip, rtmp, stun, snmp, grpc, doh)",
 					args:        1,
 					placeholder: "<protocol>",
 					children:    nil,

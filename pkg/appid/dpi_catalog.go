@@ -11,7 +11,7 @@ import (
 
 // Built-in L7 DPI protocol definitions (#19583).
 //
-// The AppIDs (`60001..60013`) match `L7Proto::default_app_id()` in
+// The AppIDs (`60001..60023`) match `L7Proto::default_app_id()` in
 // `userspace-dp/src/dpi/mod.rs` and live inside the L4-disjoint reserved range
 // `[config.DPIReservedAppIDMin..config.DPIReservedAppIDMax]` (`60000..60489`).
 // Custom L7 signatures defined under `services application-identification
@@ -61,6 +61,16 @@ var BuiltinL7Protocols = []BuiltinL7Protocol{
 	{Key: "redis", Name: "junos:REDIS", Category: "database", AppID: 60011},
 	{Key: "postgres", Name: "junos:POSTGRES", Category: "database", AppID: 60012},
 	{Key: "mysql", Name: "junos:MYSQL", Category: "database", AppID: 60013},
+	{Key: "mqtt", Name: "junos:MQTT", Category: "iot", AppID: 60014},
+	{Key: "kafka", Name: "junos:KAFKA", Category: "messaging", AppID: 60015},
+	{Key: "smb", Name: "junos:SMB", Category: "file-sharing", AppID: 60016},
+	{Key: "ldap", Name: "junos:LDAP", Category: "directory", AppID: 60017},
+	{Key: "sip", Name: "junos:SIP", Category: "voip", AppID: 60018},
+	{Key: "rtmp", Name: "junos:RTMP", Category: "media", AppID: 60019},
+	{Key: "stun", Name: "junos:STUN", Category: "voip", AppID: 60020},
+	{Key: "snmp", Name: "junos:SNMP", Category: "infrastructure", AppID: 60021},
+	{Key: "grpc", Name: "junos:GRPC", Category: "web", AppID: 60022},
+	{Key: "doh", Name: "junos:DOH", Category: "infrastructure", AppID: 60023},
 }
 
 var (
@@ -124,6 +134,18 @@ func CustomL7Assignments(cfg *config.Config) []CustomAppAssignment {
 	return out
 }
 
+// protocolsFileRulesForConfig returns validated protocols-file rules when configured.
+func protocolsFileRulesForConfig(cfg *config.Config) []ProtocolsFileRule {
+	if cfg == nil || cfg.Services.AppID == nil || cfg.Services.AppID.ProtocolsFile == "" {
+		return nil
+	}
+	rules, err := LoadProtocolsFile(cfg.Services.AppID.ProtocolsFile)
+	if err != nil {
+		return nil
+	}
+	return rules
+}
+
 // ResolveDPIAppName resolves a dataplane-stamped L7 DPI app_id (either a
 // built-in L7 protocol ID or a configured custom L7 signature ID) back to its
 // display application name. Returns "" if appID is not a DPI L7 ID.
@@ -137,6 +159,11 @@ func ResolveDPIAppName(cfg *config.Config, appID config.AssignedAppID) string {
 	for _, c := range CustomL7Assignments(cfg) {
 		if c.AppID == appID {
 			return c.Name
+		}
+	}
+	for _, r := range protocolsFileRulesForConfig(cfg) {
+		if r.AppID == appID {
+			return r.AppName
 		}
 	}
 	return ""
@@ -158,6 +185,11 @@ func ResolveAppIDByName(cfg *config.Config, name string) (config.AssignedAppID, 
 	for _, c := range CustomL7Assignments(cfg) {
 		if strings.ToLower(strings.TrimSpace(c.Name)) == lower {
 			return c.AppID, true
+		}
+	}
+	for _, r := range protocolsFileRulesForConfig(cfg) {
+		if strings.ToLower(strings.TrimSpace(r.AppName)) == lower {
+			return r.AppID, true
 		}
 	}
 	if cfg != nil {
@@ -210,12 +242,28 @@ func CategoryForApp(cfg *config.Config, appName string, appID config.AssignedApp
 				return DefaultDPICustomCategory
 			}
 		}
+		for _, r := range protocolsFileRulesForConfig(cfg) {
+			if r.AppID == appID {
+				if cat := strings.TrimSpace(r.Category); cat != "" {
+					return cat
+				}
+				return DefaultDPICustomCategory
+			}
+		}
 		return ""
 	}
 	if trimmedName != "" {
 		for _, c := range CustomL7Assignments(cfg) {
 			if c.App != nil && strings.EqualFold(strings.TrimSpace(c.Name), trimmedName) {
 				if cat := strings.TrimSpace(c.App.Category); cat != "" {
+					return cat
+				}
+				return DefaultDPICustomCategory
+			}
+		}
+		for _, r := range protocolsFileRulesForConfig(cfg) {
+			if strings.EqualFold(strings.TrimSpace(r.AppName), trimmedName) {
+				if cat := strings.TrimSpace(r.Category); cat != "" {
 					return cat
 				}
 				return DefaultDPICustomCategory

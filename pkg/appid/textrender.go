@@ -53,7 +53,7 @@ func RenderStatus(buf *strings.Builder, cfg *config.Config) {
 	} else {
 		buf.WriteString("  L7 DPI / signature engine:    inactive (enable services application-identification)\n")
 	}
-	fmt.Fprintf(buf, "  Built-in L7 protocols:        %d (TLS/SNI, HTTP, HTTP/2, QUIC, DNS, SSH, WireGuard, NTP, BGP, SMTP, Redis, Postgres, MySQL)\n", len(BuiltinL7Protocols))
+	fmt.Fprintf(buf, "  Built-in L7 protocols:        %d (TLS/SNI, HTTP, HTTP/2, QUIC, DNS, SSH, WireGuard, NTP, BGP, SMTP, Redis, Postgres, MySQL, MQTT, Kafka, SMB, LDAP, SIP, RTMP, STUN, SNMP, gRPC, DoH)\n", len(BuiltinL7Protocols))
 	fmt.Fprintf(buf, "  Inspection budget:            %d packets / %d bytes per flow\n", maxPkts, maxBytes)
 	fmt.Fprintf(buf, "  Pending policy action:        %s\n", termsafe.SanitizeForDisplay(pendingAction))
 	fmt.Fprintf(buf, "  Custom L7 signatures:         %d configured\n", customCount)
