@@ -1129,6 +1129,7 @@ impl Fixture {
         let mut wg_batch = crate::afxdp::wg_uncovered_forward::WgUncoveredInjectedBatch::new();
         let worker = &mut self.workers[w];
         let (cursor, cycle_start, last_slice, high_water, est_cursor) = &mut worker.ct;
+        let mut refresh_errors = 0u64;
         super::ct_slice::run_ct_slice(
             &mut worker.table,
             &mut forwarding,
@@ -1139,6 +1140,7 @@ impl Fixture {
             cycle_start,
             last_slice,
             high_water,
+            &mut refresh_errors,
             &fabrics,
             &wg_queues,
             &mut wg_batch,

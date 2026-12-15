@@ -486,6 +486,7 @@ pub(super) fn run_ct_slice(
     ct_cycle_start_ns: &mut u64,
     last_ct_slice_ns: &mut u64,
     session_volume_high_water: &mut u64,
+    conntrack_refresh_errors: &mut u64,
     shared_fabrics: &Arc<EpochArcSwap<Vec<FabricLink>>>,
     wg_uncovered_queues: &Arc<
         EpochArcSwap<
@@ -547,6 +548,11 @@ pub(super) fn run_ct_slice(
             // into the worker's monotonic high-water.
             *session_volume_high_water =
                 (*session_volume_high_water).max(ct_outcome.max_session_volume);
+            // #19861: aggregate unexpected (non-ENOENT) refresh update errors
+            // per bounded slice into the worker counter without retrying or
+            // logging per row.
+            *conntrack_refresh_errors =
+                conntrack_refresh_errors.saturating_add(ct_outcome.update_errors);
         }
         // #18662: worker-table traversal and stage/count lookup both resume
         // across cadence ticks. A pending stage/count pass forces resumption

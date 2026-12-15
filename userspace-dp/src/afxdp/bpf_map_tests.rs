@@ -2923,3 +2923,201 @@ fn conntrack_test_map_carries_policy_id_through_refresh_reorder_removal_and_rest
         );
     }
 }
+
+#[test]
+fn conntrack_refresh_update_classifier_and_bounded_slice_errors_19861() {
+    // 1. Direct classifier pins both libbpf 1.x (-errno) and legacy (-1 + errno) conventions.
+    assert_eq!(
+        classify_conntrack_refresh_update(0, 0),
+        ConntrackRefreshUpdateOutcome::Updated
+    );
+    assert_eq!(
+        classify_conntrack_refresh_update(-libc::ENOENT, 0),
+        ConntrackRefreshUpdateOutcome::Disappeared
+    );
+    assert_eq!(
+        classify_conntrack_refresh_update(-1, libc::ENOENT),
+        ConntrackRefreshUpdateOutcome::Disappeared
+    );
+    assert_eq!(
+        classify_conntrack_refresh_update(-libc::EIO, 0),
+        ConntrackRefreshUpdateOutcome::Error(libc::EIO)
+    );
+    assert_eq!(
+        classify_conntrack_refresh_update(-1, libc::E2BIG),
+        ConntrackRefreshUpdateOutcome::Error(libc::E2BIG)
+    );
+    assert_eq!(
+        classify_conntrack_refresh_update(-1, libc::EPERM),
+        ConntrackRefreshUpdateOutcome::Error(libc::EPERM)
+    );
+    // #19861: `-1` with cleared/zero errno must classify as Error(EPERM), never Disappeared.
+    assert_eq!(
+        classify_conntrack_refresh_update(-1, 0),
+        ConntrackRefreshUpdateOutcome::Error(libc::EPERM)
+    );
+    for err in [libc::ENOMEM, libc::EBADF, libc::EINVAL] {
+        assert_eq!(
+            classify_conntrack_refresh_update(-err, 0),
+            ConntrackRefreshUpdateOutcome::Error(err)
+        );
+        assert_eq!(
+            classify_conntrack_refresh_update(-1, err),
+            ConntrackRefreshUpdateOutcome::Error(err)
+        );
+    }
+
+    // Stale TLS errno isolation: poison TLS errno with ENOENT before calling the
+    // real non-test-map `conntrack_refresh_update` on an invalid positive fd;
+    // `conntrack_update` must clear stale ENOENT so the real kernel error (not
+    // Disappeared) is reported.
+    {
+        let mut pipe_fds = [-1 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let closed_fd = pipe_fds[0];
+        assert_eq!(unsafe { libc::close(pipe_fds[0]) }, 0);
+        assert_eq!(unsafe { libc::close(pipe_fds[1]) }, 0);
+        unsafe {
+            *libc::__errno_location() = libc::ENOENT;
+        }
+        let dummy_key = plain_key();
+        let dummy_val: BpfSessionValueV4 = unsafe { std::mem::zeroed() };
+        let outcome = conntrack_refresh_update(
+            ConntrackTarget::V4(closed_fd),
+            &dummy_key,
+            ConntrackValueRef::V4(&dummy_val),
+        );
+        assert!(
+            matches!(outcome, Some(ConntrackRefreshUpdateOutcome::Error(e)) if e != libc::ENOENT),
+            "stale TLS ENOENT must not mask kernel refresh update failure; got {outcome:?}"
+        );
+    }
+
+    // 2. Drive three outcomes (success, disappeared, repeatable error) through the real
+    //    refresh adapter over a mixed v4 + v6 table with a bounded slice budget (budget = 1).
+    let mut decision = local_delivery_decision(0);
+    decision.resolution.disposition = ForwardingDisposition::ForwardCandidate;
+    decision.resolution.egress_ifindex = 5;
+    decision.resolution.tx_ifindex = 5;
+    let meta = synced_forward_metadata();
+    let v4_key_a = SessionKey {
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_UDP,
+        src_ip: IpAddr::V4(Ipv4Addr::new(10, 61, 0, 1)),
+        dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
+        src_port: 41001,
+        dst_port: 53,
+        discriminator: crate::session::TunnelDiscriminator::None,
+        routing_domain: 0,
+    };
+    let v4_key_b = SessionKey {
+        src_port: 41002,
+        ..v4_key_a.clone()
+    };
+    let v6_key = SessionKey {
+        addr_family: libc::AF_INET6 as u8,
+        protocol: PROTO_UDP,
+        src_ip: IpAddr::V6("2001:db8:61::1".parse().unwrap()),
+        dst_ip: IpAddr::V6("2001:db8:62::1".parse().unwrap()),
+        src_port: 41003,
+        dst_port: 53,
+        discriminator: crate::session::TunnelDiscriminator::None,
+        routing_domain: 0,
+    };
+
+    let mut table = SessionTable::new();
+    for key in [&v4_key_a, &v4_key_b, &v6_key] {
+        assert!(table.install_with_protocol_with_origin(
+            key.clone(),
+            decision,
+            meta.clone(),
+            SessionOrigin::ForwardFlow,
+            1_000_000_000,
+            PROTO_UDP,
+            0,
+        ));
+    }
+    let policy = crate::policy::PolicyState::default();
+
+    let run_full_cycle = |override_rc: Option<(libc::c_int, libc::c_int)>| -> (Vec<usize>, u64, usize) {
+        clear_conntrack_rows_for_test();
+        for key in [&v4_key_a, &v4_key_b, &v6_key] {
+            let sid = table.session_id_for(key);
+            assert_eq!(
+                publish_bpf_conntrack_entry(
+                    CONNTRACK_TEST_MAP_FD,
+                    CONNTRACK_TEST_MAP_FD,
+                    key,
+                    decision,
+                    &meta,
+                    0,
+                    0,
+                    sid,
+                    300,
+                    SessionOrigin::ForwardFlow,
+                    SESS_STATE_ESTABLISHED,
+                ),
+                ConntrackPublishResult::Written
+            );
+        }
+        let _guard = override_rc.map(|(rc, err)| override_conntrack_refresh_update_for_test(rc, err));
+        let mut cursors = Vec::new();
+        let mut total_errors = 0u64;
+        let mut cursor = 0usize;
+        for step in 0..16 {
+            let outcome = refresh_bpf_conntrack_last_seen(
+                CONNTRACK_TEST_MAP_FD,
+                CONNTRACK_TEST_MAP_FD,
+                &table,
+                &policy,
+                2_000_000_000 + step * 1_000_000,
+                cursor,
+                1,
+            );
+            cursors.push(outcome.cursor);
+            total_errors = total_errors.saturating_add(outcome.update_errors);
+            cursor = outcome.cursor;
+            if cursor == 0 {
+                break;
+            }
+        }
+        assert_eq!(cursor, 0, "bounded refresh cycle must complete");
+        (cursors, total_errors, conntrack_refresh_writes_for_test())
+    };
+
+    let (ok_cursors, ok_errors, ok_writes) = run_full_cycle(None);
+    assert_eq!(ok_errors, 0);
+    assert_eq!(ok_writes, 3);
+
+    let (enoent_cursors, enoent_errors, enoent_writes) =
+        run_full_cycle(Some((-libc::ENOENT, 0)));
+    assert_eq!(
+        enoent_cursors, ok_cursors,
+        "disappeared-row outcomes must preserve exact cursor progression"
+    );
+    assert_eq!(
+        enoent_errors, 0,
+        "concurrent ENOENT disappearance must not count as an unexpected error"
+    );
+    assert_eq!(enoent_writes, 0);
+
+    let (legacy_enoent_cursors, legacy_enoent_errors, _) =
+        run_full_cycle(Some((-1, libc::ENOENT)));
+    assert_eq!(legacy_enoent_cursors, ok_cursors);
+    assert_eq!(legacy_enoent_errors, 0);
+
+    let (eio_cursors, eio_errors, eio_writes) = run_full_cycle(Some((-libc::EIO, 0)));
+    assert_eq!(
+        eio_cursors, ok_cursors,
+        "unexpected backend error must preserve exact cursor progression and slice budget"
+    );
+    assert_eq!(
+        eio_errors, 3,
+        "every failing v4/v6 row in the bounded cycle must be counted once with no retries"
+    );
+    assert_eq!(eio_writes, 0);
+
+    let (e2big_cursors, e2big_errors, _) = run_full_cycle(Some((-1, libc::E2BIG)));
+    assert_eq!(e2big_cursors, ok_cursors);
+    assert_eq!(e2big_errors, 3);
+}

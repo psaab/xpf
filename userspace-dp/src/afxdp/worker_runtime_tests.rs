@@ -16,6 +16,7 @@ fn snapshot_roundtrip() {
         thread_cpu_ns: 9_950_000_000,
         work_loops: 1_234_567,
         idle_loops: 1_234,
+        conntrack_refresh_errors: 19,
         cos_queue_lease_acquire_v8_calls: 55,
         cos_queue_lease_acquire_v8_granted_bytes: 123_456,
         cos_wheel_ticks_advanced_total: 9_000_000,
@@ -65,6 +66,7 @@ fn snapshot_roundtrip() {
     assert_eq!(s.thread_cpu_ns, c.thread_cpu_ns);
     assert_eq!(s.work_loops, c.work_loops);
     assert_eq!(s.idle_loops, c.idle_loops);
+    assert_eq!(s.conntrack_refresh_errors, c.conntrack_refresh_errors);
     assert_eq!(
         s.cos_queue_lease_acquire_v8_calls,
         c.cos_queue_lease_acquire_v8_calls

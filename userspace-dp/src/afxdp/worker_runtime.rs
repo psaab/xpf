@@ -123,6 +123,9 @@ pub(crate) struct WorkerRuntimeCounters {
     /// that slice — a zero indistinguishable from "never accounted", which is
     /// the exact confusion this is built to resolve.
     pub session_volume_high_water: u64,
+    /// #19861: cumulative unexpected (non-ENOENT) conntrack refresh `BPF_EXIST`
+    /// update errors observed across this worker's bounded refresh slices.
+    pub conntrack_refresh_errors: u64,
     pub cos_queue_lease_acquire_v8_calls: u64,
     pub cos_queue_lease_acquire_v8_granted_bytes: u64,
     /// #1782 Step-1 (§5.2 mechanism (i)): cumulative CoS timer-wheel
@@ -305,6 +308,8 @@ pub(crate) struct WorkerRuntimeAtomics {
     /// walk. Relaxed cumulative slot like the CoS counters; NOT part of the
     /// seqlock rolling-window tuple.
     pub session_volume_high_water: AtomicU64,
+    /// #19861: cumulative unexpected conntrack refresh update errors.
+    pub conntrack_refresh_errors: AtomicU64,
     pub cos_queue_lease_acquire_v8_calls: AtomicU64,
     pub cos_queue_lease_acquire_v8_granted_bytes: AtomicU64,
     /// #1782 Step-1 (i): timer-wheel tick-advance sum + single-call
@@ -429,6 +434,7 @@ impl WorkerRuntimeAtomics {
             work_loops: AtomicU64::new(0),
             idle_loops: AtomicU64::new(0),
             session_volume_high_water: AtomicU64::new(0),
+            conntrack_refresh_errors: AtomicU64::new(0),
             cos_queue_lease_acquire_v8_calls: AtomicU64::new(0),
             cos_queue_lease_acquire_v8_granted_bytes: AtomicU64::new(0),
             cos_wheel_ticks_advanced_total: AtomicU64::new(0),
@@ -501,6 +507,8 @@ impl WorkerRuntimeAtomics {
         self.idle_loops.store(c.idle_loops, Ordering::Relaxed);
         self.session_volume_high_water
             .store(c.session_volume_high_water, Ordering::Relaxed);
+        self.conntrack_refresh_errors
+            .store(c.conntrack_refresh_errors, Ordering::Relaxed);
         self.cos_queue_lease_acquire_v8_calls
             .store(c.cos_queue_lease_acquire_v8_calls, Ordering::Relaxed);
         self.cos_queue_lease_acquire_v8_granted_bytes.store(
@@ -651,6 +659,7 @@ impl WorkerRuntimeAtomics {
             work_loops: self.work_loops.load(Ordering::Relaxed),
             idle_loops: self.idle_loops.load(Ordering::Relaxed),
             session_volume_high_water: self.session_volume_high_water.load(Ordering::Relaxed),
+            conntrack_refresh_errors: self.conntrack_refresh_errors.load(Ordering::Relaxed),
             cos_queue_lease_acquire_v8_calls: self
                 .cos_queue_lease_acquire_v8_calls
                 .load(Ordering::Relaxed),

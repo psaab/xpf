@@ -100,6 +100,7 @@ fn run_slice_18655(
     let wg_queues = Arc::new(EpochArcSwap::from_pointee(std::collections::BTreeMap::new()));
     let mut wg_batch = crate::afxdp::wg_uncovered_forward::WgUncoveredInjectedBatch::new();
     let (cursor, cycle_start, last_slice, high_water, est_cursor) = clocks;
+    let mut refresh_errors = 0u64;
     run_ct_slice(
         sessions,
         &mut forwarding,
@@ -110,6 +111,7 @@ fn run_slice_18655(
         cycle_start,
         last_slice,
         high_water,
+        &mut refresh_errors,
         &shared_fabrics,
         &wg_queues,
         &mut wg_batch,
@@ -967,4 +969,95 @@ fn ct_slice_worker_row_reinsert_after_pass_is_seen_next_cycle_18662() {
         Some((99, 3)),
         "the next cycle restarts at slot zero and observes the replacement"
     );
+}
+
+#[test]
+fn ct_slice_aggregates_conntrack_refresh_errors_into_worker_counter_19861() {
+    use crate::afxdp::bpf_map::{
+        CONNTRACK_TEST_MAP_FD, ConntrackPublishResult, SESS_STATE_ESTABLISHED,
+        clear_conntrack_rows_for_test, override_conntrack_refresh_update_for_test,
+        publish_bpf_conntrack_entry,
+    };
+
+    clear_conntrack_rows_for_test();
+    let mut sessions = SessionTable::new();
+    let key = fx::key(
+        fx::v4(10, 198, 61, 1),
+        50061,
+        fx::v4(198, 51, 100, 61),
+        53,
+        crate::ip_proto::PROTO_UDP,
+    );
+    let e = fx::row(&key, NatDecision::default(), 1, 1, 0, false, 19861);
+    assert!(sessions.install_with_protocol_with_origin(
+        key.clone(),
+        e.decision,
+        e.metadata.clone(),
+        SessionOrigin::ForwardFlow,
+        1_000_000_000,
+        crate::ip_proto::PROTO_UDP,
+        0,
+    ));
+    let sid = sessions.session_id_for(&key);
+    assert_eq!(
+        publish_bpf_conntrack_entry(
+            CONNTRACK_TEST_MAP_FD,
+            CONNTRACK_TEST_MAP_FD,
+            &key,
+            e.decision,
+            &e.metadata,
+            0,
+            0,
+            sid,
+            300,
+            SessionOrigin::ForwardFlow,
+            SESS_STATE_ESTABLISHED,
+        ),
+        ConntrackPublishResult::Written
+    );
+
+    let mut forwarding = Arc::new(ForwardingState::default());
+    let shared_fabrics = Arc::new(EpochArcSwap::from_pointee(Vec::<FabricLink>::new()));
+    let wg_queues = Arc::new(EpochArcSwap::from_pointee(std::collections::BTreeMap::new()));
+    let mut wg_batch = crate::afxdp::wg_uncovered_forward::WgUncoveredInjectedBatch::new();
+    let shared = Arc::new(crate::afxdp::ShardedSharedSessions::new());
+    let wire_map = Arc::new(std::sync::Mutex::new(FastMap::default()));
+    let indexes = SharedSessionOwnerRgIndexes::default();
+
+    let mut cursor = 0usize;
+    let mut cycle_start = 0u64;
+    let mut last_slice = 0u64;
+    let mut high_water = 0u64;
+    let mut refresh_errors = 0u64;
+    let mut est_cursor = 0usize;
+    let mut pending_stage_counts = None;
+
+    let _guard = override_conntrack_refresh_update_for_test(-libc::EIO, 0);
+    // Two separate refresh cycles separated by >= CT_REFRESH_WINDOW_NS both advance
+    // the cursor cleanly to 0 and accumulate persistent backend errors into the counter.
+    for cycle in 1..=2u64 {
+        run_ct_slice(
+            &mut sessions,
+            &mut forwarding,
+            cycle * 15_000_000_000,
+            CONNTRACK_TEST_MAP_FD,
+            CONNTRACK_TEST_MAP_FD,
+            &mut cursor,
+            &mut cycle_start,
+            &mut last_slice,
+            &mut high_water,
+            &mut refresh_errors,
+            &shared_fabrics,
+            &wg_queues,
+            &mut wg_batch,
+            0,
+            &shared,
+            &wire_map,
+            &indexes,
+            &mut est_cursor,
+            &mut pending_stage_counts,
+        );
+        assert_eq!(cursor, 0);
+        assert_eq!(refresh_errors, cycle);
+    }
 }

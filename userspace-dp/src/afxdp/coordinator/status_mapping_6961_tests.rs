@@ -152,6 +152,9 @@ const DELIBERATELY_OFF_WIRE: &[&str] = &[
     "thread_cpu_ns_window_base",
     "window_base_at_ns",
     "window_gen",
+    // #19861: internal worker-level conntrack refresh error counter; kept off
+    // `WorkerRuntimeStatus` to preserve wire protocol compatibility.
+    "conntrack_refresh_errors",
 ];
 
 fn seeded_worker(coord: &mut Coordinator, worker_id: u32) -> Arc<WorkerRuntimeAtomics> {

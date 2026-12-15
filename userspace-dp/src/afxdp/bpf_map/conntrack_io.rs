@@ -253,6 +253,10 @@ pub(crate) fn conntrack_update(
                 key.protocol,
             );
             Some(unsafe {
+                // #19861: clear stale TLS errno (e.g. ENOENT from an earlier
+                // lookup miss) before calling libbpf so a `-1` return without
+                // a fresh errno cannot be misclassified as `Disappeared`.
+                *libc::__errno_location() = 0;
                 libbpf_sys::bpf_map_update_elem(
                     fd,
                     ConntrackKeyRef::V4(&bpf_key).as_ptr(),
@@ -273,6 +277,8 @@ pub(crate) fn conntrack_update(
                 key.protocol,
             );
             Some(unsafe {
+                // #19861: clear stale TLS errno before libbpf update.
+                *libc::__errno_location() = 0;
                 libbpf_sys::bpf_map_update_elem(
                     fd,
                     ConntrackKeyRef::V6(&bpf_key).as_ptr(),
@@ -285,19 +291,69 @@ pub(crate) fn conntrack_update(
     }
 }
 
-/// Refresh update wrapper: count only successful refreshes, not the other
-/// `BPF_EXIST` restamps that share the primitive.
+/// Classified outcome of a `BPF_EXIST` conntrack refresh update (#19861).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConntrackRefreshUpdateOutcome {
+    /// Update succeeded (`rc >= 0`).
+    Updated,
+    /// Concurrent row disappearance (`-ENOENT`, or `-1` with `errno == ENOENT`).
+    Disappeared,
+    /// Unexpected kernel/backend update error carrying the resolved errno.
+    Error(c_int),
+}
+
+/// Classify a `bpf_map_update_elem(..., BPF_EXIST)` return value and captured
+/// `errno`, handling both libbpf 1.x (`-errno`) and `-1` + `errno` conventions.
+#[inline]
+pub(crate) fn classify_conntrack_refresh_update(
+    rc: c_int,
+    os_errno: c_int,
+) -> ConntrackRefreshUpdateOutcome {
+    if rc >= 0 {
+        return ConntrackRefreshUpdateOutcome::Updated;
+    }
+    let err = if rc == -1 && os_errno > 0 {
+        os_errno
+    } else {
+        rc.saturating_neg()
+    };
+    if err == libc::ENOENT {
+        ConntrackRefreshUpdateOutcome::Disappeared
+    } else {
+        ConntrackRefreshUpdateOutcome::Error(err)
+    }
+}
+
+/// Refresh update wrapper: classify success, expected disappearance, and
+/// unexpected backend errors; count only successful refreshes on the test map.
 pub(crate) fn conntrack_refresh_update(
     target: ConntrackTarget,
     key: &SessionKey,
     value: ConntrackValueRef<'_>,
-) -> Option<c_int> {
-    let rc = conntrack_update(target, key, value, libbpf_sys::BPF_EXIST as u64)?;
+) -> Option<ConntrackRefreshUpdateOutcome> {
     #[cfg(test)]
-    if target.is_test_map() && rc == 0 {
-        CONNTRACK_TEST_REFRESH_WRITES.with(|writes| writes.set(writes.get() + 1));
+    if target.is_test_map() {
+        if let Some((rc, os_errno)) = CONNTRACK_TEST_REFRESH_UPDATE_OVERRIDE.with(std::cell::Cell::get) {
+            let outcome = classify_conntrack_refresh_update(rc, os_errno);
+            if outcome == ConntrackRefreshUpdateOutcome::Updated {
+                CONNTRACK_TEST_REFRESH_WRITES.with(|writes| writes.set(writes.get() + 1));
+            }
+            return Some(outcome);
+        }
+        let rc = conntrack_update(target, key, value, libbpf_sys::BPF_EXIST as u64)?;
+        let outcome = classify_conntrack_refresh_update(rc, 0);
+        if outcome == ConntrackRefreshUpdateOutcome::Updated {
+            CONNTRACK_TEST_REFRESH_WRITES.with(|writes| writes.set(writes.get() + 1));
+        }
+        return Some(outcome);
     }
-    Some(rc)
+    let rc = conntrack_update(target, key, value, libbpf_sys::BPF_EXIST as u64)?;
+    let os_errno = if rc == -1 {
+        std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+    } else {
+        0
+    };
+    Some(classify_conntrack_refresh_update(rc, os_errno))
 }
 
 /// Delete the row for `key` on `target`; an already-absent row is tolerated.
@@ -647,6 +703,8 @@ thread_local! {
         const { std::cell::Cell::new(0) };
     static CONNTRACK_TEST_REFRESH_WRITES: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+    static CONNTRACK_TEST_REFRESH_UPDATE_OVERRIDE: std::cell::Cell<Option<(c_int, c_int)>> =
+        const { std::cell::Cell::new(None) };
     static CONNTRACK_TEST_TIMEOUT_RESTAMP_CALLS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
 }
@@ -686,11 +744,31 @@ pub(crate) fn conntrack_restore_failure_for_test() -> bool {
 }
 
 #[cfg(test)]
+pub(crate) struct ConntrackRefreshUpdateOverrideGuard;
+
+#[cfg(test)]
+impl Drop for ConntrackRefreshUpdateOverrideGuard {
+    fn drop(&mut self) {
+        CONNTRACK_TEST_REFRESH_UPDATE_OVERRIDE.with(|ov| ov.set(None));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn override_conntrack_refresh_update_for_test(
+    rc: c_int,
+    os_errno: c_int,
+) -> ConntrackRefreshUpdateOverrideGuard {
+    CONNTRACK_TEST_REFRESH_UPDATE_OVERRIDE.with(|ov| ov.set(Some((rc, os_errno))));
+    ConntrackRefreshUpdateOverrideGuard
+}
+
+#[cfg(test)]
 pub(crate) fn clear_conntrack_rows_for_test() {
     CONNTRACK_TEST_ROWS.with(|rows| rows.borrow_mut().clear());
     CONNTRACK_TEST_APP_ID_RESTAMP_WRITES.with(|writes| writes.set(0));
     CONNTRACK_TEST_APP_ID_RESTAMP_LOOKUPS.with(|lookups| lookups.set(0));
     CONNTRACK_TEST_REFRESH_WRITES.with(|writes| writes.set(0));
+    CONNTRACK_TEST_REFRESH_UPDATE_OVERRIDE.with(|ov| ov.set(None));
     CONNTRACK_TEST_TIMEOUT_RESTAMP_CALLS.with(|calls| calls.set(0));
 }
 

@@ -1931,6 +1931,9 @@ pub(super) struct RefreshSliceOutcome {
     /// walked. 0 when the slice walked nothing, or nothing it walked has
     /// carried traffic.
     pub(super) max_session_volume: u64,
+    /// #19861: unexpected (non-ENOENT) conntrack `BPF_EXIST` update errors
+    /// observed during this bounded slice.
+    pub(super) update_errors: u64,
 }
 
 pub(super) fn refresh_bpf_conntrack_last_seen(
@@ -1945,6 +1948,9 @@ pub(super) fn refresh_bpf_conntrack_last_seen(
     let now_secs = now_ns / 1_000_000_000;
     // #7919: sampled on the walk below, not by a second pass.
     let mut max_session_volume: u64 = 0;
+    // #19861: aggregate unexpected update errors per bounded slice without
+    // retrying synchronously or logging per row.
+    let mut update_errors: u64 = 0;
 
     // #8125 added `expires_after_ns` to this callback; #7919 binds the walk's
     // return so the observed max can ride back with the cursor.
@@ -2088,11 +2094,12 @@ pub(super) fn refresh_bpf_conntrack_last_seen(
                         }
                         value.state = next_state;
                         value.flags = refresh_cluster_synced_flags(value.flags, origin);
-                        let _ = conntrack_refresh_update(
-                            target,
-                            key,
-                            ConntrackValueRef::V4(&value),
-                        );
+                        if matches!(
+                            conntrack_refresh_update(target, key, ConntrackValueRef::V4(&value)),
+                            Some(ConntrackRefreshUpdateOutcome::Error(_))
+                        ) {
+                            update_errors = update_errors.saturating_add(1);
+                        }
                     }
                     ConntrackTarget::V6(_) => {
                         let mut value: BpfSessionValueV6 = unsafe { std::mem::zeroed() };
@@ -2171,11 +2178,12 @@ pub(super) fn refresh_bpf_conntrack_last_seen(
                         }
                         value.state = next_state;
                         value.flags = refresh_cluster_synced_flags(value.flags, origin);
-                        let _ = conntrack_refresh_update(
-                            target,
-                            key,
-                            ConntrackValueRef::V6(&value),
-                        );
+                        if matches!(
+                            conntrack_refresh_update(target, key, ConntrackValueRef::V6(&value)),
+                            Some(ConntrackRefreshUpdateOutcome::Error(_))
+                        ) {
+                            update_errors = update_errors.saturating_add(1);
+                        }
                     }
                     ConntrackTarget::NoMap { .. } | ConntrackTarget::CrossFamily => {}
                 }
@@ -2185,6 +2193,7 @@ pub(super) fn refresh_bpf_conntrack_last_seen(
     RefreshSliceOutcome {
         cursor: next,
         max_session_volume,
+        update_errors,
     }
 }
 

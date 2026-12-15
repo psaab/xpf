@@ -1367,6 +1367,7 @@ pub(crate) fn worker_loop(
                 &mut ct_cycle_start_ns,
                 &mut last_ct_slice_ns,
                 &mut wr_counters.session_volume_high_water,
+                &mut wr_counters.conntrack_refresh_errors,
                 &shared_fabrics,
                 &wg_uncovered_queues,
                 &mut wg_uncovered_batch,
