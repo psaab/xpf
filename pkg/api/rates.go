@@ -52,11 +52,12 @@ type RateSample struct {
 
 // RatesResponse is the JSON payload returned by GET /api/v1/rates.
 type RatesResponse struct {
-	Sampled    bool                    `json:"sampled"`
-	Window     string                  `json:"window"`
-	StepSec    int                     `json:"step_sec"`
-	Total      []RateSample            `json:"total"`
-	Interfaces map[string][]RateSample `json:"interfaces"`
+	Sampled               bool                    `json:"sampled"`
+	Window                string                  `json:"window"`
+	StepSec               int                     `json:"step_sec"`
+	Total                 []RateSample            `json:"total"`
+	Interfaces            map[string][]RateSample `json:"interfaces"`
+	UnavailableInterfaces []string                `json:"unavailable_interfaces,omitempty"`
 }
 
 // RateCounters is a raw cumulative counter snapshot for one interface on a tick.
@@ -128,6 +129,7 @@ type rateSeries struct {
 	hasLastTime   bool
 	lastSample    RateSample
 	hasLastSample bool
+	unavailable   bool
 	missingTicks  int
 }
 
@@ -233,6 +235,18 @@ func (h *RateHistory) Observe(now time.Time, rows []RateCounters, activeSessions
 		}
 		seen[cur.Name] = true
 		se.missingTicks = 0
+
+		// Never compute rate deltas from an unknown counter source (missing
+		// kernel link, failed LinkList, or unavailable AF_XDP telemetry).
+		// Preserve bounded prior history, invalidate the baseline so recovery
+		// re-baselines cleanly without a spike, and flag the interface
+		// unavailable instead of fabricating authoritative zero rates (#19772).
+		if cur.Source == RateSourceUnknown {
+			se.unavailable = true
+			delete(h.prev, cur.Name)
+			continue
+		}
+		se.unavailable = false
 
 		p, ok := h.prev[cur.Name]
 		nextPrev := ratePrev{
@@ -369,7 +383,11 @@ func (h *RateHistory) Query(window time.Duration, iface string) RatesResponse {
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		out.Interfaces[name] = pick(h.ifs[name])
+		se := h.ifs[name]
+		out.Interfaces[name] = pick(se)
+		if se.unavailable {
+			out.UnavailableInterfaces = append(out.UnavailableInterfaces, name)
+		}
 	}
 	return out
 }

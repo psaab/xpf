@@ -1455,11 +1455,12 @@ func (d *Daemon) cliRatesSnapshot(window time.Duration, iface string) cli.RatesS
 		return out
 	}
 	out := cli.RatesSnapshot{
-		Sampled:    r.Sampled,
-		Window:     r.Window,
-		StepSec:    r.StepSec,
-		Total:      convert(r.Total),
-		Interfaces: make(map[string][]cli.RateSample, len(r.Interfaces)),
+		Sampled:               r.Sampled,
+		Window:                r.Window,
+		StepSec:               r.StepSec,
+		Total:                 convert(r.Total),
+		Interfaces:            make(map[string][]cli.RateSample, len(r.Interfaces)),
+		UnavailableInterfaces: append([]string(nil), r.UnavailableInterfaces...),
 	}
 	for k, v := range r.Interfaces {
 		out.Interfaces[k] = convert(v)

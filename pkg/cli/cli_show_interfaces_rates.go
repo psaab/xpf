@@ -21,11 +21,12 @@ type RateSample struct {
 
 // RatesSnapshot mirrors api.RatesResponse for `show interfaces rates` (#19588).
 type RatesSnapshot struct {
-	Sampled    bool
-	Window     string
-	StepSec    int
-	Total      []RateSample
-	Interfaces map[string][]RateSample
+	Sampled               bool
+	Window                string
+	StepSec               int
+	Total                 []RateSample
+	Interfaces            map[string][]RateSample
+	UnavailableInterfaces []string
 }
 
 func (c *CLI) showInterfacesRates(arg string) error {
@@ -62,8 +63,19 @@ func (c *CLI) showInterfacesRates(arg string) error {
 	}
 	sort.Strings(names)
 
+	unavail := make(map[string]bool, len(snap.UnavailableInterfaces))
+	for _, name := range snap.UnavailableInterfaces {
+		unavail[name] = true
+	}
+
 	for _, name := range names {
 		ss := snap.Interfaces[name]
+		if unavail[name] {
+			fmt.Printf("%-18s %12s %12s %11s %11s %10s  %s\n",
+				name, "unavailable", "unavailable", "unavailable", "unavailable", "—",
+				renderRateSparkline(ss, 24))
+			continue
+		}
 		if len(ss) == 0 {
 			continue
 		}

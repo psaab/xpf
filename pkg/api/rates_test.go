@@ -354,3 +354,78 @@ func TestRateHistoryReturningInterfaceUsesPerInterfaceDt_19771(t *testing.T) {
 		})
 	}
 }
+
+func TestRateHistoryUnknownSourceEmitsNoZeroAndMarksUnavailable_19772(t *testing.T) {
+	h := NewRateHistory()
+	t0 := time.Unix(1_730_000_080, 0)
+
+	// Tick 0: ge-0/0/0 active, ge-0/0/1 genuinely idle (valid netlink), ge-0/0/2 missing link (unknown).
+	h.Observe(t0, []RateCounters{
+		{Name: "ge-0/0/0", Source: RateSourceDataplane, RxBytes: 1000, TxBytes: 500, RxPackets: 10, TxPackets: 5},
+		{Name: "ge-0/0/1", Source: RateSourceNetlink, RxBytes: 5000, TxBytes: 5000, RxPackets: 50, TxPackets: 50},
+		{Name: "ge-0/0/2", Source: RateSourceUnknown},
+	}, 3)
+
+	// Tick 1: ge-0/0/0 active (8000 bps), ge-0/0/1 measured idle (0 bps), ge-0/0/2 still unknown.
+	h.Observe(t0.Add(1*time.Second), []RateCounters{
+		{Name: "ge-0/0/0", Source: RateSourceDataplane, RxBytes: 2000, TxBytes: 1000, RxPackets: 20, TxPackets: 10},
+		{Name: "ge-0/0/1", Source: RateSourceNetlink, RxBytes: 5000, TxBytes: 5000, RxPackets: 50, TxPackets: 50},
+		{Name: "ge-0/0/2", Source: RateSourceUnknown},
+	}, 3)
+
+	// Ticks 2 & 3: consecutive missing-link/unknown reads on ge-0/0/0 and ge-0/0/2; ge-0/0/1 stays valid idle.
+	for _, sec := range []int{2, 3} {
+		h.Observe(t0.Add(time.Duration(sec)*time.Second), []RateCounters{
+			{Name: "ge-0/0/0", Source: RateSourceUnknown},
+			{Name: "ge-0/0/1", Source: RateSourceNetlink, RxBytes: 5000, TxBytes: 5000, RxPackets: 50, TxPackets: 50},
+			{Name: "ge-0/0/2", Source: RateSourceUnknown},
+		}, 3)
+	}
+
+	res := h.Query(10*time.Minute, "")
+	// ge-0/0/0 must retain its 1 prior valid sample and MUST NOT gain bogus zero samples during unknown ticks.
+	if got := len(res.Interfaces["ge-0/0/0"]); got != 1 {
+		t.Fatalf("ge-0/0/0 samples during outage = %d, want 1 (prior history preserved, no bogus zero samples): %+v", got, res.Interfaces["ge-0/0/0"])
+	}
+	// ge-0/0/2 never had a valid read: must emit 0 samples (not measured zeros!).
+	if got := len(res.Interfaces["ge-0/0/2"]); got != 0 {
+		t.Fatalf("ge-0/0/2 samples = %d, want 0 for unknown-only interface: %+v", got, res.Interfaces["ge-0/0/2"])
+	}
+	// ge-0/0/1 is a valid idle link: must have 3 measured zero samples!
+	if got := len(res.Interfaces["ge-0/0/1"]); got != 3 {
+		t.Fatalf("ge-0/0/1 valid idle samples = %d, want 3", got)
+	}
+	for i, s := range res.Interfaces["ge-0/0/1"] {
+		if s.RxBps != 0 || s.TxBps != 0 {
+			t.Errorf("valid idle sample[%d] = %+v, want measured 0", i, s)
+		}
+	}
+	// UnavailableInterfaces must list ge-0/0/0 and ge-0/0/2 (NOT ge-0/0/1).
+	wantUnavail := []string{"ge-0/0/0", "ge-0/0/2"}
+	if fmt.Sprint(res.UnavailableInterfaces) != fmt.Sprint(wantUnavail) {
+		t.Fatalf("UnavailableInterfaces = %v, want %v", res.UnavailableInterfaces, wantUnavail)
+	}
+
+	// Tick 4: ge-0/0/0 recovers with much higher lifetime counters -> must re-baseline cleanly (no spike, leaves unavailable).
+	h.Observe(t0.Add(4*time.Second), []RateCounters{
+		{Name: "ge-0/0/0", Source: RateSourceDataplane, RxBytes: 900000, TxBytes: 400000, RxPackets: 9000, TxPackets: 4000},
+		{Name: "ge-0/0/1", Source: RateSourceNetlink, RxBytes: 5000, TxBytes: 5000, RxPackets: 50, TxPackets: 50},
+	}, 3)
+	// Tick 5: steady 1000 B/s after recovery -> exact 8000 bps.
+	h.Observe(t0.Add(5*time.Second), []RateCounters{
+		{Name: "ge-0/0/0", Source: RateSourceDataplane, RxBytes: 901000, TxBytes: 400500, RxPackets: 9010, TxPackets: 4005},
+		{Name: "ge-0/0/1", Source: RateSourceNetlink, RxBytes: 5000, TxBytes: 5000, RxPackets: 50, TxPackets: 50},
+	}, 3)
+
+	resRec := h.Query(10*time.Minute, "ge-0/0/0")
+	if len(resRec.UnavailableInterfaces) != 0 {
+		t.Fatalf("ge-0/0/0 still marked unavailable after recovery: %v", resRec.UnavailableInterfaces)
+	}
+	gotSamples := resRec.Interfaces["ge-0/0/0"]
+	if len(gotSamples) != 2 {
+		t.Fatalf("ge-0/0/0 samples after recovery = %d, want 2 (%+v)", len(gotSamples), gotSamples)
+	}
+	if math.Abs(gotSamples[1].RxBps-8000) > 1e-6 {
+		t.Fatalf("ge-0/0/0 post-recovery RxBps = %v, want 8000", gotSamples[1].RxBps)
+	}
+}

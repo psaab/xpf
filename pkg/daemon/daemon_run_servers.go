@@ -1184,11 +1184,12 @@ func (d *Daemon) grpcRatesSnapshot(window time.Duration, iface string) grpcapi.R
 		return out
 	}
 	out := grpcapi.RatesSnapshot{
-		Sampled:    r.Sampled,
-		Window:     r.Window,
-		StepSec:    r.StepSec,
-		Total:      convert(r.Total),
-		Interfaces: make(map[string][]grpcapi.RateSample, len(r.Interfaces)),
+		Sampled:               r.Sampled,
+		Window:                r.Window,
+		StepSec:               r.StepSec,
+		Total:                 convert(r.Total),
+		Interfaces:            make(map[string][]grpcapi.RateSample, len(r.Interfaces)),
+		UnavailableInterfaces: append([]string(nil), r.UnavailableInterfaces...),
 	}
 	for k, v := range r.Interfaces {
 		out.Interfaces[k] = convert(v)

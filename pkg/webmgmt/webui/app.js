@@ -233,11 +233,13 @@ function renderInterfaces() {
   }
 
   const rows = [];
+  const unavailIfs = new Set(Array.isArray(ratesData.unavailable_interfaces) ? ratesData.unavailable_interfaces : []);
   const sorted = [...interfaces].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
   for (const i of sorted) {
     const tr = el('tr', 'click' + (i.name === selected ? ' selected' : ''));
     const ss = (ratesData.interfaces && ratesData.interfaces[i.name]) || [];
     const now = latest(ss);
+    const rateUnavailable = unavailIfs.has(i.name);
     const hw = i.hw_drops || null;
     const oob = hw ? hw.rx_out_of_buffer : 0;
     const otherRx = hw ? (hw.rx_discards_phy + hw.rx_missed_errors + hw.rx_crc_errors) : 0;
@@ -245,8 +247,13 @@ function renderInterfaces() {
 
     tr.appendChild(td(i.name, 'mono'));
     tr.appendChild(td(i.zone || '—'));
-    tr.appendChild(td(now ? human(now.rx_bps, 'bps') + '  ' + human(now.rx_pps, 'pps') : '—', 'num'));
-    tr.appendChild(td(now ? human(now.tx_bps, 'bps') + '  ' + human(now.tx_pps, 'pps') : '—', 'num'));
+    if (rateUnavailable) {
+      tr.appendChild(td('unavailable', 'num muted'));
+      tr.appendChild(td('unavailable', 'num muted'));
+    } else {
+      tr.appendChild(td(now ? human(now.rx_bps, 'bps') + '  ' + human(now.rx_pps, 'pps') : '—', 'num'));
+      tr.appendChild(td(now ? human(now.tx_bps, 'bps') + '  ' + human(now.tx_pps, 'pps') : '—', 'num'));
+    }
     tr.appendChild(td(hw ? count(oob) : '—', 'num' + (oob > 0 ? ' bad' : '')));
     tr.appendChild(td(hw ? count(otherRx) : '—', 'num' + (otherRx > 0 ? ' bad' : '')));
     tr.appendChild(td(hw ? count(txDrop) : '—', 'num' + (txDrop > 0 ? ' bad' : '')));
