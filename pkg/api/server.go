@@ -277,8 +277,10 @@ type Config struct {
 	// two concurrent committers can't interleave their commit→apply
 	// pairs. Returns ctx.Err() if the request is canceled before the
 	// semaphore is acquired (handlers translate to 408/503).
-	CommitFn          func(ctx context.Context, authority configstore.CommitAuthority, comment string) (*config.Config, error)
-	CommitConfirmedFn func(ctx context.Context, authority configstore.CommitAuthority, minutes int) (*config.Config, error)
+	CommitFn                 func(ctx context.Context, authority configstore.CommitAuthority, comment string) (*config.Config, error)
+	CommitReceiptFn          func(ctx context.Context, authority configstore.CommitAuthority, comment string) (configstore.CommitReceipt, error)
+	CommitConfirmedFn        func(ctx context.Context, authority configstore.CommitAuthority, minutes int) (*config.Config, error)
+	CommitConfirmedReceiptFn func(ctx context.Context, authority configstore.CommitAuthority, minutes int) (configstore.CommitReceipt, error)
 	// CompileHealthFn surfaces dataplane compile state via /health (#758).
 	// Returning a snapshot with EverSucceeded=false and FailureCount>0
 	// makes /health return 503 so operators see the degraded state
@@ -348,14 +350,11 @@ type Config struct {
 	// reported as a non-fatal field plus the gauge for alerting. Optional;
 	// if nil, the field and gauge are omitted.
 	RollbackHistoryDegradedFn func() bool
-	// ArchiveDegradedFn reports whether the latest local auto-archive failed.
-	// The committed config remains active and durable; only its best-effort
-	// recovery copy (or archive retention) failed. Optional; non-fatal health
-	// field plus gauge are omitted when nil.
-	ArchiveDegradedFn func() bool
-	// ArchiveFailureCountFn returns the cumulative count of failed local
-	// auto-archive attempts. Optional; the counter is omitted when nil.
-	ArchiveFailureCountFn func() uint64
+	// ArchiveHealthFn returns an atomic snapshot of local auto-archive health
+	// (current degradation bit, cumulative failure count, and admission skip
+	// count) sampled under one Store read lock (#11805, #19955). Optional;
+	// non-fatal health fields and archive metrics are omitted when nil.
+	ArchiveHealthFn func() configstore.ArchiveHealth
 	// JournalPermsDegradedFn surfaces the configstore journal's
 	// permission-repair-degraded state via /health and the
 	// xpf_config_journal_perms_degraded gauge (#9898 F-113, mirrors the
@@ -865,12 +864,14 @@ type Server struct {
 	dhcp           *dhcp.Manager
 	vrrpMgr        *vrrp.Manager
 	// #8321 finding 15: see Config.VRRPLocalPrioritiesFn.
-	vrrpLocalPrioritiesFn func() map[int]int
-	commitFn              func(ctx context.Context, authority configstore.CommitAuthority, comment string) (*config.Config, error)
-	commitConfirmedFn     func(ctx context.Context, authority configstore.CommitAuthority, minutes int) (*config.Config, error)
-	compileHealthFn       func() CompileHealthSnapshot
-	bootstrapImportFn     func() BootstrapImportSnapshot
-	binaryUpgradeStatusFn func() BinaryUpgradeStatusSnapshot
+	vrrpLocalPrioritiesFn    func() map[int]int
+	commitFn                 func(ctx context.Context, authority configstore.CommitAuthority, comment string) (*config.Config, error)
+	commitReceiptFn          func(ctx context.Context, authority configstore.CommitAuthority, comment string) (configstore.CommitReceipt, error)
+	commitConfirmedFn        func(ctx context.Context, authority configstore.CommitAuthority, minutes int) (*config.Config, error)
+	commitConfirmedReceiptFn func(ctx context.Context, authority configstore.CommitAuthority, minutes int) (configstore.CommitReceipt, error)
+	compileHealthFn          func() CompileHealthSnapshot
+	bootstrapImportFn        func() BootstrapImportSnapshot
+	binaryUpgradeStatusFn    func() BinaryUpgradeStatusSnapshot
 	// #7181/#17323: applied state of the host-inbound nft surface; nil = unwired.
 	hostInboundAppliedFn                 func() hostinbound.Applied
 	configPersistDegradedFn              func() bool
@@ -879,8 +880,7 @@ type Server struct {
 	rollbackHistoryDegradedFn            func() bool
 	journalPermsDegradedFn               func() bool
 	journalLegacyScrubDegradedFn         func() bool
-	archiveDegradedFn                    func() bool
-	archiveFailureCountFn                func() uint64
+	archiveHealthFn                      func() configstore.ArchiveHealth
 	neighborPhaseAgeFn                   func() map[string]float64
 	frrReloadDegradedFn                  func() bool
 	frrQuarantinedRouteMapsFn            func() []string
@@ -1026,7 +1026,9 @@ func NewServer(cfg Config) *Server {
 		vrrpMgr:                              cfg.VRRPMgr,
 		vrrpLocalPrioritiesFn:                cfg.VRRPLocalPrioritiesFn,
 		commitFn:                             cfg.CommitFn,
+		commitReceiptFn:                      cfg.CommitReceiptFn,
 		commitConfirmedFn:                    cfg.CommitConfirmedFn,
+		commitConfirmedReceiptFn:             cfg.CommitConfirmedReceiptFn,
 		compileHealthFn:                      cfg.CompileHealthFn,
 		bootstrapImportFn:                    cfg.BootstrapImportFn,
 		binaryUpgradeStatusFn:                cfg.BinaryUpgradeStatusFn,
@@ -1034,8 +1036,7 @@ func NewServer(cfg Config) *Server {
 		configPersistDegradedFn:              cfg.ConfigPersistDegradedFn,
 		earlyInputGuardSwapFailedFn:          cfg.EarlyInputGuardSwapFailedFn,
 		rollbackHistoryDegradedFn:            cfg.RollbackHistoryDegradedFn,
-		archiveDegradedFn:                    cfg.ArchiveDegradedFn,
-		archiveFailureCountFn:                cfg.ArchiveFailureCountFn,
+		archiveHealthFn:                      cfg.ArchiveHealthFn,
 		journalPermsDegradedFn:               cfg.JournalPermsDegradedFn,
 		journalLegacyScrubDegradedFn:         cfg.JournalLegacyScrubDegradedFn,
 		configApplyDebtFn:                    cfg.ConfigApplyDebtFn,

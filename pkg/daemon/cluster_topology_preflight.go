@@ -602,8 +602,9 @@ func clusterPeerControlAddressCommitPreflight(store *configstore.Store, running 
 
 	// CandidateGateSample returns private deep copies. Normalize the active
 	// tree exactly as peer-sync ingress does before determining whether the
-	// running heartbeat address came from a rendered static address.
-	configstore.RewriteRetiredDataplaneTypeForPeerSync(activeTree)
+	// running heartbeat address came from a rendered static address, using the
+	// quiet variant so preflight never logs a received HA peer-sync warning (#19842).
+	configstore.RewriteRetiredDataplaneTypeReadOnly(activeTree)
 	runningPeerView, err := config.CompileConfigForNodeLenient(activeTree, peerNodeID)
 	if err != nil || runningPeerView == nil || runningPeerView.Chassis.Cluster == nil {
 		// Without a compiled running peer view there is no evidence that the
@@ -619,8 +620,9 @@ func clusterPeerControlAddressCommitPreflight(store *configstore.Store, running 
 	}
 
 	// Match the standby's SyncApplyGated ingress: strip retired dataplane
-	// leaves from the sampled clone before compiling the candidate for the peer.
-	configstore.RewriteRetiredDataplaneTypeForPeerSync(tree)
+	// leaves quietly from the sampled clone before compiling the candidate for
+	// the peer (#19842).
+	configstore.RewriteRetiredDataplaneTypeReadOnly(tree)
 	peerView, err := config.CompileConfigForNodeLenient(tree, peerNodeID)
 	if err != nil {
 		return fmt.Errorf("commit rejected: cannot compile candidate for peer node %d control-address preflight: %w",

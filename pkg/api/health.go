@@ -110,14 +110,14 @@ func (s *Server) healthHandler(w http.ResponseWriter, _ *http.Request) {
 		payload["rollback_history_degraded"] = s.rollbackHistoryDegradedFn()
 	}
 
-	// #11805: local auto-archive is a best-effort recovery copy, so its
-	// failure is visible to probes but does not make an otherwise-forwarding
-	// daemon unhealthy.
-	if s.archiveDegradedFn != nil {
-		payload["archive_degraded"] = s.archiveDegradedFn()
-	}
-	if s.archiveFailureCountFn != nil {
-		payload["archive_failure_count"] = s.archiveFailureCountFn()
+	// #11805, #19955: local auto-archive is a best-effort recovery copy, so its
+	// failure is visible to probes without making an otherwise-forwarding daemon
+	// unhealthy; both fields come from one atomic Store snapshot so a response
+	// never straddles a failure transition.
+	if s.archiveHealthFn != nil {
+		ah := s.archiveHealthFn()
+		payload["archive_degraded"] = ah.Degraded
+		payload["archive_failure_count"] = ah.FailureCount
 	}
 
 	// #10751: bootstrap lifeline-guard swap failure is likewise a non-fatal

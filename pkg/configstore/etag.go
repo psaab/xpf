@@ -383,3 +383,75 @@ func (s *Store) ConfirmCommitPrincipalAsIfMatch(sessionID, principal string, ifM
 	}
 	return etag, nil
 }
+
+// CommitReceipt carries the compiled result of a commit promotion together
+// with the strong active ETag captured atomically under Store.mu for that exact
+// promoted tree (#19946). Carrying this receipt across the store/daemon/API
+// boundary prevents a REST commit response from reading a later concurrent
+// promotion's ActiveETag after the daemon releases its apply permit.
+type CommitReceipt struct {
+	Compiled *config.Config
+	ETag     string
+}
+
+// CommitWithDescriptionGenReceiptAs promotes the candidate under the same
+// authority and generation checks as CommitWithDescriptionGenAs and captures
+// the promoted tree's strong active ETag under the same Store write lock
+// (#19946).
+func (s *Store) CommitWithDescriptionGenReceiptAs(
+	authority CommitAuthority, description string, expectedGen uint64,
+) (CommitReceipt, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.verifyCommitAuthorityLocked(authority); err != nil {
+		return CommitReceipt{}, err
+	}
+	if s.candidateGen != expectedGen {
+		return CommitReceipt{}, fmt.Errorf("%w (examined generation %d, current %d)",
+			ErrCandidateGenerationConflict, expectedGen, s.candidateGen)
+	}
+	compiled, err := s.commitWithDescriptionLocked(description, authority.JournalPrincipal(), authority.isBootstrapImport())
+	if err != nil {
+		return CommitReceipt{}, err
+	}
+	return CommitReceipt{
+		Compiled: compiled,
+		ETag:     s.activeETagLocked(),
+	}, nil
+}
+
+// CommitConfirmedGenAndConfirmReceiptAs promotes the candidate with an
+// auto-rollback window under the same authority and generation checks as
+// CommitConfirmedGenAndConfirmAs and captures the promoted tree's strong active
+// ETag under the same Store write lock (#19946).
+func (s *Store) CommitConfirmedGenAndConfirmReceiptAs(
+	authority CommitAuthority, minutes int, expectedCandidateGen, expectedConfirmGen uint64,
+) (CommitReceipt, error) {
+	return s.commitConfirmedGenReceiptAs(authority, minutes, expectedCandidateGen, expectedConfirmGen, true)
+}
+
+func (s *Store) commitConfirmedGenReceiptAs(
+	authority CommitAuthority, minutes int, expectedCandidateGen, expectedConfirmGen uint64, bindConfirmGen bool,
+) (CommitReceipt, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.verifyCommitAuthorityLocked(authority); err != nil {
+		return CommitReceipt{}, err
+	}
+	if s.candidateGen != expectedCandidateGen {
+		return CommitReceipt{}, fmt.Errorf("%w (examined generation %d, current %d)",
+			ErrCandidateGenerationConflict, expectedCandidateGen, s.candidateGen)
+	}
+	if bindConfirmGen && s.confirmGen != expectedConfirmGen {
+		return CommitReceipt{}, fmt.Errorf("%w (examined rollback-window generation %d, current %d)",
+			ErrRollbackTargetChanged, expectedConfirmGen, s.confirmGen)
+	}
+	compiled, err := s.commitConfirmedLocked(minutes, authority.JournalPrincipal())
+	if err != nil {
+		return CommitReceipt{}, err
+	}
+	return CommitReceipt{
+		Compiled: compiled,
+		ETag:     s.activeETagLocked(),
+	}, nil
+}

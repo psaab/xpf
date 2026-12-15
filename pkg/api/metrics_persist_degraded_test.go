@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/psaab/xpf/pkg/configstore"
 )
 
 // TestConfigPersistDegradedGauge pins #1799: the
@@ -186,9 +187,8 @@ func TestJournalLegacyScrubDegradedGauge(t *testing.T) {
 // and cumulative failed attempts.
 func TestArchiveDegradedMetrics11805(t *testing.T) {
 	s := &Server{ // dp intentionally nil — control-plane metrics must still emit
-		archiveDegradedFn: func() bool { return true },
-		archiveFailureCountFn: func() uint64 {
-			return 3
+		archiveHealthFn: func() configstore.ArchiveHealth {
+			return configstore.ArchiveHealth{Degraded: true, FailureCount: 3}
 		},
 	}
 	reg := prometheus.NewPedanticRegistry()

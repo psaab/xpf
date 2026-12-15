@@ -1427,18 +1427,18 @@ func (c *xpfCollector) collectContext(ctx context.Context, ch chan<- prometheus.
 			prometheus.GaugeValue, v)
 	}
 
-	// #11805: local archive health remains visible even when the dataplane
-	// is not loaded; the counter counts each failed scan/write/rotation attempt.
-	if c.deps.archiveDegradedFn != nil {
+	// #11805, #19955: local archive health remains visible even when the
+	// dataplane is not loaded; sample both values from one atomic Store read
+	// lock before emitting to ch so one scrape never straddles a transition.
+	if c.deps.archiveHealthFn != nil {
+		ah := c.deps.archiveHealthFn()
 		v := 0.0
-		if c.deps.archiveDegradedFn() {
+		if ah.Degraded {
 			v = 1
 		}
 		c.emitConstMetric(ch, c.archiveDegraded, prometheus.GaugeValue, v)
-	}
-	if c.deps.archiveFailureCountFn != nil {
 		c.emitConstMetric(ch, c.archiveFailures,
-			prometheus.CounterValue, float64(c.deps.archiveFailureCountFn()))
+			prometheus.CounterValue, float64(ah.FailureCount))
 	}
 
 	// #10751: bootstrap lifeline-guard swap failure. Control-plane health:

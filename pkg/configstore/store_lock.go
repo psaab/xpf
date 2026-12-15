@@ -622,3 +622,24 @@ func (s *Store) IsDirty() bool {
 	defer s.mu.RUnlock()
 	return s.dirty
 }
+
+// ModeStatus is an atomic point-in-time snapshot of configuration mode state.
+type ModeStatus struct {
+	InConfigMode   bool
+	Dirty          bool
+	ConfirmPending bool
+}
+
+// ModeStatus returns configuration mode, dirty, and pending-confirmation state
+// sampled under one Store read lock so status handlers never observe torn
+// tuples such as {InConfigMode: false, Dirty: true} across concurrent enter,
+// edit, and exit transitions (#19945).
+func (s *Store) ModeStatus() ModeStatus {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return ModeStatus{
+		InConfigMode:   s.configDir,
+		Dirty:          s.dirty,
+		ConfirmPending: s.confirmTimer != nil,
+	}
+}

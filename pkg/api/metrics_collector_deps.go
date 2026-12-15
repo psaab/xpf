@@ -65,8 +65,7 @@ type collectorDeps struct {
 
 	configPersistDegradedFn              func() bool
 	rollbackHistoryDegradedFn            func() bool
-	archiveDegradedFn                    func() bool
-	archiveFailureCountFn                func() uint64
+	archiveHealthFn                      func() configstore.ArchiveHealth
 	earlyInputGuardSwapFailedFn          func() bool
 	journalPermsDegradedFn               func() bool
 	journalLegacyScrubDegradedFn         func() bool
@@ -167,8 +166,7 @@ func collectorDepsFromServer(srv *Server) collectorDeps {
 
 		configPersistDegradedFn:              srv.configPersistDegradedFn,
 		rollbackHistoryDegradedFn:            srv.rollbackHistoryDegradedFn,
-		archiveDegradedFn:                    srv.archiveDegradedFn,
-		archiveFailureCountFn:                srv.archiveFailureCountFn,
+		archiveHealthFn:                      srv.archiveHealthFn,
 		earlyInputGuardSwapFailedFn:          srv.earlyInputGuardSwapFailedFn,
 		journalPermsDegradedFn:               srv.journalPermsDegradedFn,
 		journalLegacyScrubDegradedFn:         srv.journalLegacyScrubDegradedFn,

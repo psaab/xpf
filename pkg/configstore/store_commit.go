@@ -268,16 +268,8 @@ func (s *Store) CommitWithDescriptionGen(description string, expectedGen uint64)
 func (s *Store) CommitWithDescriptionGenAs(
 	authority CommitAuthority, description string, expectedGen uint64,
 ) (*config.Config, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.verifyCommitAuthorityLocked(authority); err != nil {
-		return nil, err
-	}
-	if s.candidateGen != expectedGen {
-		return nil, fmt.Errorf("%w (examined generation %d, current %d)",
-			ErrCandidateGenerationConflict, expectedGen, s.candidateGen)
-	}
-	return s.commitWithDescriptionLocked(description, authority.JournalPrincipal(), authority.isBootstrapImport())
+	receipt, err := s.CommitWithDescriptionGenReceiptAs(authority, description, expectedGen)
+	return receipt.Compiled, err
 }
 
 // commitWithDescriptionLocked is the shared body of CommitWithDescription and
@@ -507,61 +499,10 @@ func (s *Store) commitWithDescriptionLocked(description, principal string, boots
 	// commitWithDescriptionLocked), and QuiesceArchival sets the fence under the
 	// same lock before it Wait()s — so no Add can start after the fence, and the
 	// WaitGroup counter never rises from zero concurrently with Wait.
-	if s.archiveDir != "" && !s.archiveFenced.Load() {
-		// Each commit owns one local archive attempt. Completion is async, so
-		// the attempt number prevents an older writer from overwriting the
-		// health result of a newer commit.
-		s.archiveAttempt++
-		archiveAttempt := s.archiveAttempt
-		// #6404: re-attempt the archive-seq reseed if a prior SetArchiveConfig
-		// scan of this dir failed (archiveSeedDir != archiveDir).
-		// commitWithDescriptionLocked runs under s.mu.Lock (write), so
-		// ensureArchiveSeededLocked may safely store archiveSeedDir. Edge 1: a
-		// commit that lands in the window between a failed scan and the next
-		// SetArchiveConfig retry re-scans here instead of capturing the still-low
-		// seq. When the dir is already seeded the readiness check is a cheap
-		// string compare — no per-commit ReadDir.
-		if !s.ensureArchiveSeededLocked() {
-			// Codex round-2 MAJOR: the commit-time rescan ALSO failed
-			// (persistent scan error), so the on-disk max is unknown and the
-			// counter is unconfirmed. Writing at the low counter would drop a
-			// below-max archive that rotateArchives prunes as stale once the
-			// scan recovers, LOSING this config version's archive. Skip this
-			// commit's archive entirely — the next commit after the scan
-			// recovers archives correctly. Skipping one archive during a
-			// scan-failure window is strictly safer than writing a mis-seq'd one.
-			s.noteArchiveResultLocked(archiveAttempt, fmt.Errorf("archive sequence reseed scan failed"))
-			slog.Warn("archive seq unconfirmed after scan failure; skipping this commit's archive, will archive on the next successful commit",
-				"dir", s.archiveDir)
-		} else {
-			dir := s.archiveDir
-			max := s.archiveMax
-			if max <= 0 {
-				max = 10
-			}
-			data := s.active.Format()
-			ts := time.Now()
-			seq := s.archiveSeq.Add(1)
-			s.archiveWG.Add(1)
-			go func() {
-				defer s.archiveWG.Done()
-				// #5869: re-check the fence inside the goroutine. A writer that
-				// observes it (a factory reset began after this commit launched the
-				// writer, before it reached the write) MUST NOT recreate the archive
-				// directory the wipe is about to erase — that would resurrect the
-				// prior tenant's config secrets on a re-tenanted device.
-				if s.archiveFenced.Load() {
-					return
-				}
-				archiveWriteBarrier()
-				err := writeArchive(dir, max, data, ts, seq)
-				if err != nil {
-					slog.Warn("auto-archive failed", "err", err)
-				}
-				s.noteArchiveResult(archiveAttempt, err)
-			}()
-		}
-	}
+	// #5869, #19953: enqueue a bounded best-effort async archive writer (skipping
+	// before Format() when fenced or at in-flight capacity, and tracking every
+	// admitted writer in s.archiveWG for QuiesceArchival).
+	s.enqueueAutoArchiveLocked()
 
 	return compiled, nil
 }
@@ -674,20 +615,8 @@ func (s *Store) CommitConfirmedGenAndConfirmAs(
 func (s *Store) commitConfirmedGenAs(
 	authority CommitAuthority, minutes int, expectedCandidateGen, expectedConfirmGen uint64, bindConfirmGen bool,
 ) (*config.Config, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.verifyCommitAuthorityLocked(authority); err != nil {
-		return nil, err
-	}
-	if s.candidateGen != expectedCandidateGen {
-		return nil, fmt.Errorf("%w (examined generation %d, current %d)",
-			ErrCandidateGenerationConflict, expectedCandidateGen, s.candidateGen)
-	}
-	if bindConfirmGen && s.confirmGen != expectedConfirmGen {
-		return nil, fmt.Errorf("%w (examined rollback-window generation %d, current %d)",
-			ErrRollbackTargetChanged, expectedConfirmGen, s.confirmGen)
-	}
-	return s.commitConfirmedLocked(minutes, authority.JournalPrincipal())
+	receipt, err := s.commitConfirmedGenReceiptAs(authority, minutes, expectedCandidateGen, expectedConfirmGen, bindConfirmGen)
+	return receipt.Compiled, err
 }
 
 // commitConfirmedLocked is the shared body of CommitConfirmed and the
@@ -2196,13 +2125,24 @@ func (s *Store) CommitDiffSummary() string {
 	// are removed (old side) or added (new side). A moved line therefore
 	// counts as one removal plus one addition, duplicate lines are handled
 	// positionally, and identical order yields zero.
-	added, removed := sequenceLineDiffCounts(activeLines, candidateLines)
+	//
+	// #19956: when the differing middle section exceeds maxExactLCSCells, the
+	// helper falls back to order-insensitive multiset counts and signals that
+	// quality drop so even a 0/0 oversized reorder reports a concise notice
+	// instead of looking identical to an unchanged configuration.
+	diff := sequenceLineDiffDetails(activeLines, candidateLines)
 
-	total := added + removed
+	total := diff.Added + diff.Removed
 	if total == 0 {
+		if diff.OrderInsensitive {
+			return "statement order changed (0 added, 0 removed; order-insensitive fallback)"
+		}
 		return ""
 	}
-	return fmt.Sprintf("%d statement(s) changed (%d added, %d removed)", total, added, removed)
+	if diff.OrderInsensitive {
+		return fmt.Sprintf("%d statement(s) changed (%d added, %d removed; order-insensitive fallback)", total, diff.Added, diff.Removed)
+	}
+	return fmt.Sprintf("%d statement(s) changed (%d added, %d removed)", total, diff.Added, diff.Removed)
 }
 
 // maxExactLCSCells bounds the exact LCS work in sequenceLineDiffCounts.
@@ -2212,6 +2152,12 @@ func (s *Store) CommitDiffSummary() string {
 // preserves added/removed multiplicities but not order sensitivity for
 // that oversized middle section.
 const maxExactLCSCells = 1 << 22
+
+type lineDiffCounts struct {
+	Added            int
+	Removed          int
+	OrderInsensitive bool
+}
 
 // sequenceLineDiffCounts returns (added, removed) between two ordered line
 // lists via an LCS alignment (#15168). Lines on the LCS are unchanged;
@@ -2226,12 +2172,20 @@ const maxExactLCSCells = 1 << 22
 // only for a middle whose cell count exceeds maxExactLCSCells falls back to
 // multiset difference counts (see maxExactLCSCells).
 func sequenceLineDiffCounts(oldLines, newLines []string) (added, removed int) {
+	diff := sequenceLineDiffDetails(oldLines, newLines)
+	return diff.Added, diff.Removed
+}
+
+// sequenceLineDiffDetails returns added/removed counts along with whether the
+// bounded-work multiset fallback was taken for an oversized differing middle
+// section (#19956).
+func sequenceLineDiffDetails(oldLines, newLines []string) lineDiffCounts {
 	lo, ln := len(oldLines), len(newLines)
 	if lo == 0 {
-		return ln, 0
+		return lineDiffCounts{Added: ln}
 	}
 	if ln == 0 {
-		return 0, lo
+		return lineDiffCounts{Removed: lo}
 	}
 	start := 0
 	for start < lo && start < ln && oldLines[start] == newLines[start] {
@@ -2245,16 +2199,17 @@ func sequenceLineDiffCounts(oldLines, newLines []string) (added, removed int) {
 	oldMid := oldLines[start:endOld]
 	newMid := newLines[start:endNew]
 	if len(oldMid) == 0 {
-		return len(newMid), 0
+		return lineDiffCounts{Added: len(newMid)}
 	}
 	if len(newMid) == 0 {
-		return 0, len(oldMid)
+		return lineDiffCounts{Removed: len(oldMid)}
 	}
 	if int64(len(oldMid))*int64(len(newMid)) > maxExactLCSCells {
-		return multisetLineDiffCounts(oldMid, newMid)
+		added, removed := multisetLineDiffCounts(oldMid, newMid)
+		return lineDiffCounts{Added: added, Removed: removed, OrderInsensitive: true}
 	}
 	lcs := lcsLengthLinear(oldMid, newMid)
-	return len(newMid) - lcs, len(oldMid) - lcs
+	return lineDiffCounts{Added: len(newMid) - lcs, Removed: len(oldMid) - lcs}
 }
 
 // lcsLengthLinear returns the LCS length of a and b using two DP rows.

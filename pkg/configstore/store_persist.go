@@ -2631,14 +2631,17 @@ func (s *Store) ArchiveFailureCount() uint64 {
 	return s.archiveFailureCount
 }
 
-// noteArchiveResultLocked records the completion of the latest archive attempt.
-// The caller holds s.mu. A delayed writer from an older commit cannot override
-// the status for a newer commit.
+// noteArchiveResultLocked records the completion of an archive attempt.
+// The caller holds s.mu. Health updates are fenced against the newest SETTLED
+// attempt (archiveSettledAttempt) rather than the newest launched attempt
+// (#19954): a pending newer launch does not mask an earlier completed failure,
+// while a later completion still heals degradation and an older late completion
+// cannot regress a newer settled outcome.
 func (s *Store) noteArchiveResultLocked(attempt uint64, err error) {
 	if err != nil {
 		s.archiveFailureCount++
 	}
-	if attempt != s.archiveAttempt || attempt <= s.archiveSettledAttempt {
+	if attempt <= s.archiveSettledAttempt {
 		return
 	}
 	s.archiveSettledAttempt = attempt

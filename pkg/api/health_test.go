@@ -5,6 +5,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/psaab/xpf/pkg/configstore"
 )
 
 // TestHealthHandler_RedactsRawErrorDetail is the #5031 fail-on-revert guard.
@@ -312,9 +314,8 @@ func TestHealthHandler_ReportsRollbackHistoryDegraded(t *testing.T) {
 // still durable and the daemon can continue forwarding.
 func TestHealthHandlerReportsArchiveDegraded11805(t *testing.T) {
 	s := &Server{
-		archiveDegradedFn: func() bool { return true },
-		archiveFailureCountFn: func() uint64 {
-			return 2
+		archiveHealthFn: func() configstore.ArchiveHealth {
+			return configstore.ArchiveHealth{Degraded: true, FailureCount: 2}
 		},
 	}
 	rr := httptest.NewRecorder()

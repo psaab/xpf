@@ -668,10 +668,11 @@ type Store struct {
 	// xpf_config_archive_failures_total counter. Guarded by s.mu with the bit
 	// above so a scrape observes a consistent pair.
 	archiveFailureCount uint64
-	// archiveAttempt and archiveSettled fence async writer completions so an
-	// older commit cannot clear or overwrite the outcome of a newer archive.
+	// archiveAttempt and archiveSettledAttempt order async writer completions so
+	// an older commit cannot regress the settled outcome of a newer archive.
 	archiveAttempt        uint64
 	archiveSettledAttempt uint64
+	archiveAdmission      archiveAdmissionState
 
 	// appliedDigest is the digest of the active config TEXT that most recently
 	// completed a full apply to the dataplane/kernel (#4957). The daemon writes
@@ -1011,8 +1012,19 @@ func compileTreeStrictJudgedDrops18771(tree *config.ConfigTree, nodeID int, curr
 	// committed — the strict local path must keep rejecting it, and the
 	// peer group's leaf must survive to sync so the standby's own
 	// tolerance is what handles it.
+	// #19841: skip peer-tree cloning and retired-dataplane rewriting when no
+	// peer node exists (standalone nodeID < 0 or any non-cluster ID).
+	if _, ok := config.PeerNodeID(nodeID); !ok || tree == nil {
+		return compiled, findings, nil
+	}
+	if strictPeerPrepareHook != nil {
+		strictPeerPrepareHook()
+	}
 	peerTree := tree.Clone()
-	RewriteRetiredDataplaneTypeForPeerSync(peerTree)
+	// #19842: use the quiet rewrite on this hypothetical local peer view so
+	// local validation never logs an HA peer-sync ingestion warning before any
+	// configuration has been synchronized (SyncApplyGated still uses SyncCaller).
+	RewriteRetiredDataplaneTypeReadOnly(peerTree)
 	if err := config.ValidatePeerEffectiveStrictWithPackedTailGate18771(peerTree, nodeID, eligible); err != nil {
 		return nil, nil, err
 	}

@@ -109,9 +109,21 @@ func (d *Daemon) restCommitFn() func(context.Context, configstore.CommitAuthorit
 	}
 }
 
+func (d *Daemon) restCommitReceiptFn() func(context.Context, configstore.CommitAuthority, string) (configstore.CommitReceipt, error) {
+	return func(ctx context.Context, authority configstore.CommitAuthority, comment string) (configstore.CommitReceipt, error) {
+		return d.commitAndApplyOperatorReceipt(ctx, authority, comment)
+	}
+}
+
 func (d *Daemon) restCommitConfirmedFn() func(context.Context, configstore.CommitAuthority, int) (*config.Config, error) {
 	return func(ctx context.Context, authority configstore.CommitAuthority, minutes int) (*config.Config, error) {
 		return d.commitConfirmedAndApplyOperator(ctx, authority, minutes)
+	}
+}
+
+func (d *Daemon) restCommitConfirmedReceiptFn() func(context.Context, configstore.CommitAuthority, int) (configstore.CommitReceipt, error) {
+	return func(ctx context.Context, authority configstore.CommitAuthority, minutes int) (configstore.CommitReceipt, error) {
+		return d.commitConfirmedAndApplyOperatorReceipt(ctx, authority, minutes)
 	}
 }
 
@@ -684,8 +696,10 @@ func (d *Daemon) apiServerConfig(eventBuf *logging.EventBuffer) api.Config {
 		// until an unrelated transport-disconnect reverse-sync. Wiring
 		// lives in the restCommitFn / restCommitConfirmedFn seams so it
 		// is fail-on-revert covered (#5961).
-		CommitFn:          d.restCommitFn(),
-		CommitConfirmedFn: d.restCommitConfirmedFn(),
+		CommitFn:                 d.restCommitFn(),
+		CommitReceiptFn:          d.restCommitReceiptFn(),
+		CommitConfirmedFn:        d.restCommitConfirmedFn(),
+		CommitConfirmedReceiptFn: d.restCommitConfirmedReceiptFn(),
 		// #758: surface compile state so /health returns 503
 		// when the dataplane has never compiled successfully.
 		CompileHealthFn: func() api.CompileHealthSnapshot {
@@ -979,10 +993,9 @@ func (d *Daemon) apiServerConfig(eventBuf *logging.EventBuffer) api.Config {
 		// files. The active config is durable; this flags a degraded
 		// recovery aid, so it does not 503.
 		RollbackHistoryDegradedFn: d.store.RollbackHistoryDegraded,
-		// #11805: local auto-archive failures are non-fatal to forwarding,
-		// but must be visible in /health and the archive health/failure metrics.
-		ArchiveDegradedFn:     d.store.ArchiveDegraded,
-		ArchiveFailureCountFn: d.store.ArchiveFailureCount,
+		// #11805, #19955: local auto-archive failures are non-fatal to forwarding,
+		// but must be visible in /health and metrics as one atomic snapshot pair.
+		ArchiveHealthFn: d.store.ArchiveHealth,
 		// #10751: surface bootstrap lifeline-guard swap failure (non-fatal
 		// field + gauge; the daemon is up and fail-closed).
 		EarlyInputGuardSwapFailedFn: d.EarlyInputGuardSwapFailed,

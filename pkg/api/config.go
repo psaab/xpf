@@ -359,10 +359,11 @@ func (s *Server) configExitHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) configStatusHandler(w http.ResponseWriter, _ *http.Request) {
+	st := s.store.ModeStatus()
 	writeOK(w, ConfigModeStatus{
-		InConfigMode:   s.store.InConfigMode(),
-		Dirty:          s.store.IsDirty(),
-		ConfirmPending: s.store.IsConfirmPending(),
+		InConfigMode:   st.InConfigMode,
+		Dirty:          st.Dirty,
+		ConfirmPending: st.ConfirmPending,
 	})
 }
 
@@ -522,16 +523,32 @@ func (s *Server) configCommitHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.commitFn == nil {
+	var compiled *config.Config
+	var etag string
+	switch {
+	case s.commitReceiptFn != nil:
+		receipt, err := s.commitReceiptFn(r.Context(), authority, "")
+		if err != nil {
+			writeCommitError(w, receipt.Compiled, err)
+			return
+		}
+		compiled = receipt.Compiled
+		etag = receipt.ETag
+	case s.commitFn != nil:
+		compiled, err = s.commitFn(r.Context(), authority, "")
+		if err != nil {
+			writeCommitError(w, compiled, err)
+			return
+		}
+		etag = s.activeETag()
+	default:
 		writeError(w, http.StatusInternalServerError, "commit handler not wired")
 		return
 	}
-	compiled, err := s.commitFn(r.Context(), authority, "")
-	if err != nil {
-		writeCommitError(w, compiled, err)
-		return
+	if etag == "" {
+		etag = s.activeETag()
 	}
-	setConfigETag(w, s.activeETag())
+	setConfigETag(w, etag)
 	writeOK(w, commitResponseFromConfig(compiled))
 }
 
@@ -1006,16 +1023,32 @@ func (s *Server) configCommitConfirmedHandler(w http.ResponseWriter, r *http.Req
 		return
 	}
 	authority = s.bindCommitGate(r, authority)
-	if s.commitConfirmedFn == nil {
+	var compiled *config.Config
+	var etag string
+	switch {
+	case s.commitConfirmedReceiptFn != nil:
+		receipt, err := s.commitConfirmedReceiptFn(r.Context(), authority, req.Minutes)
+		if err != nil {
+			writeCommitError(w, receipt.Compiled, err)
+			return
+		}
+		compiled = receipt.Compiled
+		etag = receipt.ETag
+	case s.commitConfirmedFn != nil:
+		compiled, err = s.commitConfirmedFn(r.Context(), authority, req.Minutes)
+		if err != nil {
+			writeCommitError(w, compiled, err)
+			return
+		}
+		etag = s.activeETag()
+	default:
 		writeError(w, http.StatusInternalServerError, "commit-confirmed handler not wired")
 		return
 	}
-	compiled, err := s.commitConfirmedFn(r.Context(), authority, req.Minutes)
-	if err != nil {
-		writeCommitError(w, compiled, err)
-		return
+	if etag == "" {
+		etag = s.activeETag()
 	}
-	setConfigETag(w, s.activeETag())
+	setConfigETag(w, etag)
 	writeOK(w, commitResponseFromConfig(compiled))
 }
 

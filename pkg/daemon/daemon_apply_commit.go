@@ -147,18 +147,52 @@ var errCommitPreflightGenerationConflict = errors.New("commit preflight sampled 
 // what covers the shell / event-engine paths; store-minted
 // authorities are additionally refused at promotion by
 // verifyRollbackDiscardLocked.
+type commitReceiptSlotKey struct{}
+
+func withCommitReceiptSlot(ctx context.Context, etag *string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, commitReceiptSlotKey{}, etag)
+}
+
+func recordCommitReceiptETag(ctx context.Context, etag string) {
+	if ctx == nil || etag == "" {
+		return
+	}
+	if slot, ok := ctx.Value(commitReceiptSlotKey{}).(*string); ok && slot != nil {
+		*slot = etag
+	}
+}
+
 func (d *Daemon) commitWithGenBinding(
 	discardGen uint64,
 	preflight func(gen uint64, cand *config.Config) error,
 	commitFn func(expectedGen uint64) (*config.Config, error),
 ) (oldActive, compiled *config.Config, err error) {
+	oldActive, receipt, err := d.commitWithGenBindingReceipt(
+		discardGen,
+		preflight,
+		func(expectedGen uint64) (configstore.CommitReceipt, error) {
+			cfg, err := commitFn(expectedGen)
+			return configstore.CommitReceipt{Compiled: cfg}, err
+		},
+	)
+	return oldActive, receipt.Compiled, err
+}
+
+func (d *Daemon) commitWithGenBindingReceipt(
+	discardGen uint64,
+	preflight func(gen uint64, cand *config.Config) error,
+	commitFn func(expectedGen uint64) (configstore.CommitReceipt, error),
+) (oldActive *config.Config, receipt configstore.CommitReceipt, err error) {
 	for attempt := 0; ; attempt++ {
 		// #16719: refuse a commit whose examined candidate was
 		// discarded by a commit-confirmed rollback while it waited
 		// on applySem. Checked before the snapshot so the retry loop
 		// below can never re-bind the reset generation and adopt it.
 		if d.store.PromotionStale(discardGen) {
-			return nil, nil, configstore.ErrCommitConfirmedRolledBack
+			return nil, configstore.CommitReceipt{}, configstore.ErrCommitConfirmedRolledBack
 		}
 		cand, gen, cerr := d.store.CompileCandidateGen()
 		if cerr == nil {
@@ -170,7 +204,7 @@ func (d *Daemon) commitWithGenBinding(
 						"attempt", attempt+1)
 					continue
 				}
-				return nil, nil, perr
+				return nil, configstore.CommitReceipt{}, perr
 			}
 		}
 		// Capture the pre-commit active config right before the promotion so
@@ -180,7 +214,7 @@ func (d *Daemon) commitWithGenBinding(
 		// transaction.
 		oldActive = d.store.ActiveConfig()
 		d.pendingRenameMu.Lock()
-		compiled, err = commitFn(gen)
+		receipt, err = commitFn(gen)
 		if err == nil {
 			activeGen, _ := d.store.ActiveSnapshot()
 			descriptors := d.store.PendingRenameAncestryForGeneration(gen)
@@ -206,21 +240,21 @@ func (d *Daemon) commitWithGenBinding(
 				d.store.ClearPendingRenameAncestryForGeneration(gen)
 			}
 			d.pendingRenameMu.Unlock()
-			return oldActive, compiled, nil
+			return oldActive, receipt, nil
 		}
 		d.pendingRenameMu.Unlock()
 		if errors.Is(err, configstore.ErrCommitCandidateChanged) {
 			// #16611: the candidate moved after the transport gate
 			// priced it for the committing class. Retrying would
 			// adopt the changed candidate unpriced — refuse.
-			return nil, nil, err
+			return nil, configstore.CommitReceipt{}, err
 		}
 		if errors.Is(err, configstore.ErrCandidateGenerationConflict) && attempt < maxCommitPreflightRetries {
 			slog.Warn("commit: candidate configuration changed during pre-flight; re-validating on the new generation",
 				"attempt", attempt+1)
 			continue
 		}
-		return nil, nil, err
+		return nil, configstore.CommitReceipt{}, err
 	}
 }
 
@@ -343,7 +377,7 @@ func (d *Daemon) commitAndApply(ctx context.Context, authority configstore.Commi
 	// the commit conflicts and re-validates. Plain commit has no auto-rollback
 	// target, so the pre-flight passes nil.
 	var peerSnapshotAuth *peerSnapshotProtocolAuthorization
-	oldActive, compiled, err := d.commitWithGenBinding(
+	oldActive, receipt, err := d.commitWithGenBindingReceipt(
 		discardGen,
 		func(gen uint64, cand *config.Config) error {
 			if config.HasDNSNames(cand) && d.store.CandidateGeneration() != dnsRefreshGen {
@@ -417,13 +451,15 @@ func (d *Daemon) commitAndApply(ctx context.Context, authority configstore.Commi
 			peerSnapshotAuth = auth
 			return d.deviceMapCommitPreflight(cand, nil)
 		},
-		func(gen uint64) (*config.Config, error) {
-			return d.store.CommitWithDescriptionGenAs(authority, comment, gen)
+		func(gen uint64) (configstore.CommitReceipt, error) {
+			return d.store.CommitWithDescriptionGenReceiptAs(authority, comment, gen)
 		},
 	)
 	if err != nil {
 		return nil, err
 	}
+	compiled := receipt.Compiled
+	recordCommitReceiptETag(ctx, receipt.ETag)
 	d.failClosedBootstrapConfirmGen.Store(0)
 	var promotedGen uint64
 	var appliedDigest string
@@ -1150,7 +1186,7 @@ func (d *Daemon) commitConfirmedAndApply(ctx context.Context, authority configst
 	var peerSnapshotAuth *peerSnapshotProtocolAuthorization
 	var rollbackConfirmGen uint64
 	var armedFromFailClosedBootstrapNilTarget bool
-	oldActive, compiled, err := d.commitWithGenBinding(
+	oldActive, receipt, err := d.commitWithGenBindingReceipt(
 		discardGen,
 		func(gen uint64, cand *config.Config) error {
 			if config.HasDNSNames(cand) && d.store.CandidateGeneration() != dnsRefreshGen {
@@ -1281,16 +1317,18 @@ func (d *Daemon) commitConfirmedAndApply(ctx context.Context, authority configst
 			}
 			return d.deviceMapCommitPreflight(cand, targetForPreflight)
 		},
-		func(gen uint64) (*config.Config, error) {
+		func(gen uint64) (configstore.CommitReceipt, error) {
 			if d.beforeCommitConfirmedPromotionForTest != nil {
 				d.beforeCommitConfirmedPromotionForTest()
 			}
-			return d.store.CommitConfirmedGenAndConfirmAs(authority, minutes, gen, rollbackConfirmGen)
+			return d.store.CommitConfirmedGenAndConfirmReceiptAs(authority, minutes, gen, rollbackConfirmGen)
 		},
 	)
 	if err != nil {
 		return nil, err
 	}
+	compiled := receipt.Compiled
+	recordCommitReceiptETag(ctx, receipt.ETag)
 	if armedFromFailClosedBootstrapNilTarget {
 		newTarget, stillPending, newFirst, armedConfirmGen := d.store.RollbackTargetForArm()
 		if stillPending && !newFirst && newTarget == nil {
@@ -1360,11 +1398,23 @@ func (d *Daemon) commitAndApplyOperator(ctx context.Context, authority configsto
 	return d.commitAndApply(ctx, authority, comment, peerSyncIfRG0Authority)
 }
 
+func (d *Daemon) commitAndApplyOperatorReceipt(ctx context.Context, authority configstore.CommitAuthority, comment string) (configstore.CommitReceipt, error) {
+	var etag string
+	compiled, err := d.commitAndApplyOperator(withCommitReceiptSlot(ctx, &etag), authority, comment)
+	return configstore.CommitReceipt{Compiled: compiled, ETag: etag}, err
+}
+
 // commitConfirmedAndApplyOperator is the commit-confirmed analogue of
 // commitAndApplyOperator: the same transport-independent RG0-ownership peer-sync
 // policy for an operator-initiated `commit confirmed` (#5054).
 func (d *Daemon) commitConfirmedAndApplyOperator(ctx context.Context, authority configstore.CommitAuthority, minutes int) (*config.Config, error) {
 	return d.commitConfirmedAndApply(ctx, authority, minutes, peerSyncIfRG0Authority)
+}
+
+func (d *Daemon) commitConfirmedAndApplyOperatorReceipt(ctx context.Context, authority configstore.CommitAuthority, minutes int) (configstore.CommitReceipt, error) {
+	var etag string
+	compiled, err := d.commitConfirmedAndApplyOperator(withCommitReceiptSlot(ctx, &etag), authority, minutes)
+	return configstore.CommitReceipt{Compiled: compiled, ETag: etag}, err
 }
 
 // executeConfirmedRollback is the daemon-owned commit-confirmed timeout

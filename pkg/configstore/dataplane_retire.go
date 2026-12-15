@@ -134,18 +134,24 @@ func rewriteRetiredDataplaneType(tree *config.ConfigTree, caller retireRewriteCa
 	return rewrites
 }
 
+// strictPeerPrepareHook is a test-only seam invoked when strict compilation
+// prepares a cloned peer view for a real cluster peer (#19841). Production
+// leaves it nil.
+var strictPeerPrepareHook func()
+
 // RewriteRetiredDataplaneTypeForPeerSync applies the retired-backend rewrite
-// used before Store.SyncApplyGated compiles peer input. It mutates tree; a
-// caller modeling peer ingestion must pass a private clone, just as the strict
-// peer-view compile path does.
+// with HA peer-sync ingestion warnings (SyncCaller). Hypothetical local peer
+// validation and preflight callers should use RewriteRetiredDataplaneTypeReadOnly
+// on a private clone so they do not log a received-sync warning before any
+// synchronization has occurred (#19842).
 func RewriteRetiredDataplaneTypeForPeerSync(tree *config.ConfigTree) int {
 	return rewriteRetiredDataplaneType(tree, SyncCaller)
 }
 
 // RewriteRetiredDataplaneTypeReadOnly strips retired dataplane-type leaves
-// from an in-memory tree during read-only inspection probes (such as #19402
-// cluster-membership classification) without emitting Store.Load or HA
-// peer-sync warnings.
+// from an in-memory tree during read-only inspection probes and hypothetical
+// local peer validation / preflight checks (#19402, #19842) without emitting
+// Store.Load or HA peer-sync warnings.
 func RewriteRetiredDataplaneTypeReadOnly(tree *config.ConfigTree) int {
 	return rewriteRetiredDataplaneType(tree, quietProbeCaller)
 }

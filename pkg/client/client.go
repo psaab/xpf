@@ -50,6 +50,7 @@ type Client struct {
 	basicPass     string
 	sessionMu     sync.RWMutex
 	configSession string
+	sessionRev    uint64
 }
 
 // Option configures New or NewUnix.
@@ -156,6 +157,22 @@ func (c *Client) CloseIdleConnections() {
 func (c *Client) SetSession(sessionID string) {
 	c.sessionMu.Lock()
 	c.configSession = sessionID
+	c.sessionRev++
+	c.sessionMu.Unlock()
+}
+
+// clearSessionIfMatch clears the client's cached default session token only if
+// the cache still holds the exact token and revision that the completed
+// ExitConfig request carried (#19947).
+func (c *Client) clearSessionIfMatch(sessionID string, expectedRev uint64) {
+	if sessionID == "" {
+		return
+	}
+	c.sessionMu.Lock()
+	if c.configSession == sessionID && c.sessionRev == expectedRev {
+		c.configSession = ""
+		c.sessionRev++
+	}
 	c.sessionMu.Unlock()
 }
 
@@ -287,6 +304,10 @@ type rawResponseEnvelope struct {
 }
 
 func (c *Client) applyAuthHeaders(req *http.Request) {
+	_, _ = c.applyAuthHeadersWithSession(req)
+}
+
+func (c *Client) applyAuthHeadersWithSession(req *http.Request) (sentSession string, sessionRev uint64) {
 	if c.apiKey != "" {
 		req.Header.Set("X-API-Key", c.apiKey)
 	}
@@ -295,18 +316,32 @@ func (c *Client) applyAuthHeaders(req *http.Request) {
 	} else if c.basicUser != "" {
 		req.SetBasicAuth(c.basicUser, c.basicPass)
 	}
-	if sess := c.Session(); sess != "" && req.Header.Get(ConfigSessionHeader) == "" {
-		req.Header.Set(ConfigSessionHeader, sess)
+	override := req.Header.Get(ConfigSessionHeader)
+	c.sessionMu.RLock()
+	cached := c.configSession
+	rev := c.sessionRev
+	c.sessionMu.RUnlock()
+	if override != "" {
+		return override, rev
 	}
+	if cached != "" {
+		req.Header.Set(ConfigSessionHeader, cached)
+	}
+	return cached, rev
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body any, out any, opts ...ReqOption) (http.Header, error) {
+	hdr, _, _, err := c.doWithSession(ctx, method, path, body, out, opts...)
+	return hdr, err
+}
+
+func (c *Client) doWithSession(ctx context.Context, method, path string, body any, out any, opts ...ReqOption) (http.Header, string, uint64, error) {
 	var rd io.Reader
 	hasBody := false
 	if body != nil {
 		data, err := json.Marshal(body)
 		if err != nil {
-			return nil, fmt.Errorf("marshal request body: %w", err)
+			return nil, "", 0, fmt.Errorf("marshal request body: %w", err)
 		}
 		rd = bytes.NewReader(data)
 		hasBody = true
@@ -314,7 +349,7 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any,
 
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, rd)
 	if err != nil {
-		return nil, err
+		return nil, "", 0, err
 	}
 	if hasBody {
 		req.Header.Set("Content-Type", "application/json")
@@ -324,16 +359,16 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any,
 			opt(req.Header)
 		}
 	}
-	c.applyAuthHeaders(req)
+	sentSession, sessionRev := c.applyAuthHeadersWithSession(req)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, sentSession, sessionRev, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotModified {
-		return resp.Header, &APIError{
+		return resp.Header, sentSession, sessionRev, &APIError{
 			Status:  http.StatusNotModified,
 			Message: "not modified",
 			ETag:    resp.Header.Get("ETag"),
@@ -342,18 +377,18 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any,
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
-		return resp.Header, err
+		return resp.Header, sentSession, sessionRev, err
 	}
 	if len(raw) > maxResponseBytes {
-		return resp.Header, fmt.Errorf("response from %s %s exceeds %d MiB limit", method, path, maxResponseBytes>>20)
+		return resp.Header, sentSession, sessionRev, fmt.Errorf("response from %s %s exceeds %d MiB limit", method, path, maxResponseBytes>>20)
 	}
 
 	var env rawResponseEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
 		if resp.StatusCode >= 400 {
-			return resp.Header, &APIError{Status: resp.StatusCode, Message: strings.TrimSpace(string(raw)), ETag: resp.Header.Get("ETag")}
+			return resp.Header, sentSession, sessionRev, &APIError{Status: resp.StatusCode, Message: strings.TrimSpace(string(raw)), ETag: resp.Header.Get("ETag")}
 		}
-		return resp.Header, fmt.Errorf("decode response (%d): %w", resp.StatusCode, err)
+		return resp.Header, sentSession, sessionRev, fmt.Errorf("decode response (%d): %w", resp.StatusCode, err)
 	}
 
 	if resp.StatusCode >= 400 || !env.Success {
@@ -370,15 +405,15 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any,
 				ae.CurrentETag = pf.Current
 			}
 		}
-		return resp.Header, ae
+		return resp.Header, sentSession, sessionRev, ae
 	}
 
 	if out != nil && len(env.Data) > 0 && string(env.Data) != "null" {
 		if err := json.Unmarshal(env.Data, out); err != nil {
-			return resp.Header, fmt.Errorf("decode response data: %w", err)
+			return resp.Header, sentSession, sessionRev, fmt.Errorf("decode response data: %w", err)
 		}
 	}
-	return resp.Header, nil
+	return resp.Header, sentSession, sessionRev, nil
 }
 
 // --- Configuration CRUD, ETag & Diff Impact ---------------------------------
@@ -458,11 +493,12 @@ func (c *Client) EnterConfig(ctx context.Context, opts ...ReqOption) (string, er
 }
 
 // ExitConfig releases the REST configuration session lock and clears the
-// client's cached session token on success.
+// client's cached session token on success only if the cache still matches the
+// session and revision sent on the request (#19947).
 func (c *Client) ExitConfig(ctx context.Context, opts ...ReqOption) error {
-	_, err := c.do(ctx, http.MethodPost, "/api/v1/config/exit", nil, nil, opts...)
+	_, sentSession, rev, err := c.doWithSession(ctx, http.MethodPost, "/api/v1/config/exit", nil, nil, opts...)
 	if err == nil {
-		c.SetSession("")
+		c.clearSessionIfMatch(sentSession, rev)
 	}
 	return err
 }

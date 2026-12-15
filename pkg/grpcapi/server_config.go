@@ -156,10 +156,11 @@ func (s *Server) ExitConfigure(ctx context.Context, _ *pb.ExitConfigureRequest) 
 }
 
 func (s *Server) GetConfigModeStatus(_ context.Context, _ *pb.GetConfigModeStatusRequest) (*pb.GetConfigModeStatusResponse, error) {
+	st := s.store.ModeStatus()
 	return &pb.GetConfigModeStatusResponse{
-		InConfigMode:   s.store.InConfigMode(),
-		Dirty:          s.store.IsDirty(),
-		ConfirmPending: s.store.IsConfirmPending(),
+		InConfigMode:   st.InConfigMode,
+		Dirty:          st.Dirty,
+		ConfirmPending: st.ConfirmPending,
 	}, nil
 }
 
