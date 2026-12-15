@@ -284,3 +284,73 @@ func TestFlowExportTestHandlerDistinguishesFailedAndPartial_19706(t *testing.T) 
 		t.Fatalf("result[1] = %+v, want partial", env.Data.Results[1])
 	}
 }
+
+func TestRateHistoryReturningInterfaceUsesPerInterfaceDt_19771(t *testing.T) {
+	for _, missedTicks := range []int{1, rateInterfaceGraceTicks - 1} {
+		t.Run(fmt.Sprintf("missed_%d_ticks", missedTicks), func(t *testing.T) {
+			h := NewRateHistory()
+			t0 := time.Unix(1_730_000_080, 0) // :40 inside minute (1730000080 % 60 == 40)
+
+			mkRow := func(name string, sec int) RateCounters {
+				return RateCounters{
+					Name:      name,
+					Source:    RateSourceDataplane,
+					RxBytes:   uint64(1000 + sec*1000), // steady 1000 B/s = 8000 bps
+					TxBytes:   uint64(500 + sec*500),   // steady 500 B/s = 4000 bps
+					RxPackets: uint64(10 + sec*10),     // steady 10 pps
+					TxPackets: uint64(5 + sec*5),       // steady 5 pps
+					Drops:     uint64(2 + sec*2),       // steady 2 drops/s
+				}
+			}
+
+			// Baseline tick with both returning interface and continuous control.
+			h.Observe(t0, []RateCounters{mkRow("ge-0/0/0", 0), mkRow("ge-0/0/1", 0)}, 2)
+
+			// Intervening ticks where ge-0/0/0 is absent while ge-0/0/1 stays present.
+			for sec := 1; sec <= missedTicks; sec++ {
+				h.Observe(t0.Add(time.Duration(sec)*time.Second), []RateCounters{mkRow("ge-0/0/1", sec)}, 2)
+			}
+
+			// Return tick: ge-0/0/0 returns after (missedTicks+1) seconds of traffic.
+			retSec := missedTicks + 1
+			h.Observe(t0.Add(time.Duration(retSec)*time.Second), []RateCounters{
+				mkRow("ge-0/0/0", retSec),
+				mkRow("ge-0/0/1", retSec),
+			}, 2)
+
+			res := h.Query(10*time.Minute, "")
+			retSamples := res.Interfaces["ge-0/0/0"]
+			if len(retSamples) != 1 {
+				t.Fatalf("ge-0/0/0 samples = %d, want 1 (%+v)", len(retSamples), retSamples)
+			}
+			got := retSamples[0]
+			if math.Abs(got.RxBps-8000) > 1e-6 || math.Abs(got.TxBps-4000) > 1e-6 ||
+				math.Abs(got.RxPps-10) > 1e-6 || math.Abs(got.TxPps-5) > 1e-6 ||
+				math.Abs(got.DropPps-2) > 1e-6 {
+				t.Fatalf("returning sample inflated after %d missed ticks: got %+v, want rx=8000 tx=4000 rxPps=10 txPps=5 drop=2", missedTicks, got)
+			}
+
+			// Continuous control remains exact across all ticks.
+			ctrlSamples := res.Interfaces["ge-0/0/1"]
+			if len(ctrlSamples) != retSec {
+				t.Fatalf("control samples = %d, want %d", len(ctrlSamples), retSec)
+			}
+			for i, s := range ctrlSamples {
+				if math.Abs(s.RxBps-8000) > 1e-6 || math.Abs(s.DropPps-2) > 1e-6 {
+					t.Errorf("control sample[%d] = %+v, want rx=8000 drop=2", i, s)
+				}
+			}
+
+			// Flush minute rollup by advancing into the next minute and verify no inflated rollup.
+			nextMin := t0.Add(30 * time.Second)
+			h.Observe(nextMin, []RateCounters{mkRow("ge-0/0/0", 30), mkRow("ge-0/0/1", 30)}, 2)
+			mins := h.Query(24*time.Hour, "ge-0/0/0").Interfaces["ge-0/0/0"]
+			if len(mins) != 1 {
+				t.Fatalf("expected 1 flushed minute bucket, got %d", len(mins))
+			}
+			if math.Abs(mins[0].RxBps-8000) > 1e-6 || math.Abs(mins[0].DropPps-2) > 1e-6 {
+				t.Errorf("flushed 1m rollup inflated: got %+v, want rx=8000 drop=2", mins[0])
+			}
+		})
+	}
+}

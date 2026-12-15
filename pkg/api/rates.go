@@ -73,6 +73,7 @@ type RateCounters struct {
 }
 
 type ratePrev struct {
+	observedAt       time.Time
 	source           RateCounterSource
 	rxPackets        uint64
 	rxBytes          uint64
@@ -235,6 +236,7 @@ func (h *RateHistory) Observe(now time.Time, rows []RateCounters, activeSessions
 
 		p, ok := h.prev[cur.Name]
 		nextPrev := ratePrev{
+			observedAt:       now,
 			source:           cur.Source,
 			rxPackets:        cur.RxPackets,
 			rxBytes:          cur.RxBytes,
@@ -246,7 +248,15 @@ func (h *RateHistory) Observe(now time.Time, rows []RateCounters, activeSessions
 		}
 		h.prev[cur.Name] = nextPrev
 
-		if first || !ok || dt <= 0 {
+		if first || !ok || p.observedAt.IsZero() {
+			continue
+		}
+		// Compute elapsed interval against this interface's own prior baseline
+		// rather than global prevTime so an interface returning within the
+		// grace window divides its multi-tick counter delta by its actual
+		// elapsed time instead of a single tick (#19771).
+		ifDt := now.Sub(p.observedAt).Seconds()
+		if ifDt <= 0 {
 			continue
 		}
 		// Counter source switch (e.g. dataplane <-> netlink) or primary counter
@@ -277,13 +287,13 @@ func (h *RateHistory) Observe(now time.Time, rows []RateCounters, activeSessions
 
 		smp := RateSample{
 			Time:    now.Unix(),
-			RxBps:   float64(cur.RxBytes-p.rxBytes) * 8.0 / dt,
-			TxBps:   float64(cur.TxBytes-p.txBytes) * 8.0 / dt,
-			RxPps:   float64(cur.RxPackets-p.rxPackets) / dt,
-			TxPps:   float64(cur.TxPackets-p.txPackets) / dt,
-			DropPps: float64(dropDelta) / dt,
+			RxBps:   float64(cur.RxBytes-p.rxBytes) * 8.0 / ifDt,
+			TxBps:   float64(cur.TxBytes-p.txBytes) * 8.0 / ifDt,
+			RxPps:   float64(cur.RxPackets-p.rxPackets) / ifDt,
+			TxPps:   float64(cur.TxPackets-p.txPackets) / ifDt,
+			DropPps: float64(dropDelta) / ifDt,
 		}
-		se.add(smp, dt)
+		se.add(smp, ifDt)
 		validIfaces++
 		tot.RxBps += smp.RxBps
 		tot.TxBps += smp.TxBps
