@@ -149,35 +149,6 @@ func (m *Manager) syncSessionRequestResponseLocked(
 	return resp, err
 }
 
-// sendSessionSyncBatch transmits reqs through send, which performs one
-// session-socket round trip per request. It stays a named function with one
-// caller (syncSessionRequestsLocked) because the #5380 contract below is the
-// thing being described, not the loop.
-//
-// It attempts every request as long as the helper keeps answering — an
-// APPLICATION-level rejection of one request (helper alive, resp.OK=false) does
-// not stop the loop, so a bulk revocation drops as many helper sessions as it
-// can. It returns the FIRST helper IPC error encountered, or nil if all
-// succeeded.
-//
-// #5380: if a request fails at the TRANSPORT layer (dial/write/read wrapped
-// with errSessionHelperUnreachable), the helper is down or hung and every
-// remaining request would pay the full per-request deadline too. A bulk delete
-// chunk is up to sessionHelperDeleteChunk (256) requests, so looping on would
-// stall bulk session ops — and repeatedly hold sessionMu, starving live session
-// installs — for ~256 * sessionSyncRoundtripDeadline (~13 min). So the batch
-// fast-fails: it stops after the first transport failure and returns it. The
-// mirror is best-effort — the periodic sweep retries once the helper is healthy
-// again.
-func sendSessionSyncBatch(reqs []SessionSyncRequest, send func(ControlRequest) error) error {
-	for _, err := range sendSessionSyncBatchOutcomes(reqs, send) {
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // errSessionSyncNotAttempted marks a request the batch NEVER SENT (#9714 review
 // round 2, finding 1).
 //
@@ -194,10 +165,12 @@ func sendSessionSyncBatch(reqs []SessionSyncRequest, send func(ControlRequest) e
 // the session is rebuilt.
 var errSessionSyncNotAttempted = errors.New("session sync request not attempted")
 
-// sendSessionSyncBatchOutcomes is sendSessionSyncBatch keeping every request's
-// result (#9714): outcomes[i] is reqs[i]'s error, nil if the helper applied it.
-// It stops at the first transport failure exactly as sendSessionSyncBatch does
-// (#5380), and every request after that one reports errSessionSyncNotAttempted.
+// sendSessionSyncBatchOutcomes transmits reqs through send (one session-socket
+// round trip per request) and keeps every request's outcome (#9714): outcomes[i]
+// is reqs[i]'s error, or nil if the helper applied it. Application-level
+// rejections do not stop the loop, while the first transport failure
+// (errSessionHelperUnreachable) aborts the batch (#5380) and marks every
+// remaining request with errSessionSyncNotAttempted.
 //
 // That tail used to report nil, i.e. "applied". A chunk is up to
 // sessionHelperDeleteChunk (256) requests, so an unreachable helper on request 1
@@ -264,9 +237,13 @@ func foldSessionDeleteOutcomes[K any](
 	return firstErr, stopSending
 }
 
-// syncSessionRequestOutcomesLocked is syncSessionRequestsLocked keeping every
-// request's result (#9714); see sendSessionSyncBatchOutcomes. The m.mu discipline
-// is the same: one unlock around the socket I/O, reacquired before returning.
+// syncSessionRequestOutcomesLocked transmits one or more PRE-BUILT session-sync
+// requests to the Rust helper over the session socket and returns every
+// request's outcome (#9714, #19867). It drops m.mu once for socket I/O so
+// snapshot publishes are not blocked, reacquires m.mu before returning, and
+// performs at most one bounded restamp retry if the helper generation churned
+// during transmit (P12-E). Callers MUST have built every request under one
+// prior m.mu hold (#5007).
 func (m *Manager) syncSessionRequestOutcomesLocked(reqs ...SessionSyncRequest) []error {
 	if len(reqs) == 0 {
 		return nil
@@ -295,60 +272,4 @@ func (m *Manager) syncSessionRequestOutcomesLocked(reqs ...SessionSyncRequest) [
 		}
 	}
 	return outcomes
-}
-
-// syncSessionRequestsLocked transmits one or more PRE-BUILT session-sync
-// requests to the Rust helper over the session socket. Like
-// syncSessionRequestLocked it drops m.mu once for the socket I/O (so snapshot
-// publishes are not blocked by a session install) and reacquires it before
-// returning; the caller keeps the lock across the call. It performs NO
-// snapshot reads — callers MUST have built every request under a single,
-// uninterrupted prior m.mu hold so a forward/reverse companion pair is
-// resolved against one consistent snapshot (#5007).
-//
-// The single m.mu unlock buys exactly two things and NOTHING more: the
-// deliberate "socket I/O must not block snapshot publishes" property, and the
-// #5007 one-snapshot build (every request was resolved before the lock was
-// dropped). It does NOT make the transmit contiguous. This path acquires and
-// releases m.sessionMu once PER request (requestSessionSync), so m.sessionMu is
-// free between consecutive requests and an unrelated session-socket mutation —
-// an operator clear, a policy invalidation, an expiry delete, a stale-session
-// reconciliation — can land between them (#5698). That interleaving is the
-// CORRECT behaviour here: a bulk caller passes up to sessionHelperDeleteChunk
-// (256) requests, and holding sessionMu across a chunk that large would starve
-// live session installs for minutes — the exact harm the #5380 fast-fail
-// exists to avoid. Since #8015 there is no group that must not be split: the
-// local session mirror sends ONE upsert and the helper synthesizes the reverse
-// companion itself, so the contiguous pair transmit that used to sit alongside
-// this path is gone.
-//
-// It returns the FIRST helper IPC error encountered, or nil if all succeeded.
-// The bare batch callers discard the result (#5096 best-effort); the scoped
-func (m *Manager) syncSessionRequestsLocked(reqs ...SessionSyncRequest) error {
-	if len(reqs) == 0 {
-		return nil
-	}
-	for i := range reqs {
-		m.stampSessionMutationLocked(&reqs[i])
-	}
-	startGen := m.procGen
-	m.mu.Unlock()
-	err := sendSessionSyncBatch(reqs, m.requestSessionSync)
-	m.mu.Lock()
-	// P12-E: churn self-heal (Outcomes twin).
-	if m.churnedSinceLocked(startGen) {
-		restamped := false
-		for i := range reqs {
-			if reqs[i].HelperEpoch != 0 {
-				reqs[i].HelperEpoch = m.procGen
-				restamped = true
-			}
-		}
-		if restamped {
-			m.mu.Unlock()
-			err = sendSessionSyncBatch(reqs, m.requestSessionSync)
-			m.mu.Lock()
-		}
-	}
-	return err
 }

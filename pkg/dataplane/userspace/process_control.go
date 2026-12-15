@@ -73,7 +73,7 @@ const (
 
 // errSessionHelperUnreachable classifies a session-socket round-trip that
 // failed at the TRANSPORT layer (dial, write, or read) rather than being
-// rejected by the helper's handler. syncSessionRequestsLocked uses it to abort
+// rejected by the helper's handler. syncSessionRequestOutcomesLocked uses it to abort
 // a bulk batch early (#5380): if one request cannot complete a round-trip, the
 // helper is down or hung and every remaining request in the same batch would
 // pay the full per-request deadline too. A bulk delete chunk is up to

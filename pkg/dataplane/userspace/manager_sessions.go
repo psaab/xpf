@@ -980,7 +980,7 @@ func (m *Manager) syncDeleteScopedV6Locked(key dataplane.SessionKeyV6, domain ui
 // sessionHelperDeleteChunk bounds how many per-session helper "delete" IPCs the
 // batch/clear session paths transmit under a single control-socket unlock so a
 // large clear stays cooperative and cannot monopolize the shared control socket
-// (#5096). syncSessionRequestsLocked drops and reacquires m.mu once per chunk,
+// (#5096). syncSessionRequestOutcomesLocked drops and reacquires m.mu once per chunk,
 // giving a concurrent snapshot publish a window between chunks, and takes
 // m.sessionMu once per REQUEST so live session installs can interleave INSIDE a
 // chunk. A chunk this large deliberately stays interleavable: holding
