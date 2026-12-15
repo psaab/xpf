@@ -192,6 +192,10 @@ var (
 	// observe a specific ancestor fsync during directory establishment.
 	// Defaults to SyncDir; production code must never mutate it.
 	mkdirSyncDir = SyncDir
+
+	// mkdirAll is the os.MkdirAll seam for MkdirAllDurable / MkdirAllDurableFrom
+	// (#19944) so tests can deterministically inject partial mkdir failures.
+	mkdirAll = os.MkdirAll
 )
 
 // Temp file naming contract (#17293): single source of truth shared by
@@ -259,6 +263,7 @@ func WriteFileDurable(path string, data []byte, perm os.FileMode, opts ...Option
 // configstore rollback-slot rewrite + stale-slot cleanup) batch its
 // namespace durability into one fsync.
 func SyncDir(dir string) error {
+	syncStartSeq := pendingMkdirSyncSeq.Load()
 	d, err := openDir(dir)
 	if err != nil {
 		return fmt.Errorf("open dir %s: %w", dir, err)
@@ -269,7 +274,7 @@ func SyncDir(dir string) error {
 	if err := syncFile(d); err != nil {
 		return fmt.Errorf("fsync dir %s: %w", dir, err)
 	}
-	clearPendingMkdirSync(dir)
+	clearPendingMkdirSyncIfOlder(dir, syncStartSeq)
 	return nil
 }
 
@@ -301,39 +306,175 @@ func RemoveDurable(path string) (existed bool, err error) {
 
 var (
 	pendingMkdirSyncMu  sync.Mutex
-	pendingMkdirSync    = map[string]struct{}{}
+	pendingMkdirSync    = map[string]uint64{}
+	pendingMkdirSyncSeq atomic.Uint64
 	hasPendingMkdirSync atomic.Bool
 )
 
-func normDirKey(dir string) string {
+// canonicalizeDirPath normalizes dir outside pendingMkdirSyncMu by resolving
+// its absolute path and canonicalizing its deepest existing prefix through
+// filepath.EvalSymlinks (#19944). This ensures symlinked spellings (e.g.
+// /etc/xpf -> /mnt/persist) share the same pending-sync key even before the
+// target leaf exists.
+func canonicalizeDirPath(dir string) string {
 	clean := filepath.Clean(dir)
 	if abs, err := filepath.Abs(clean); err == nil {
-		return abs
+		clean = abs
 	}
-	return clean
+	cur := clean
+	var tail []string
+	for {
+		if _, err := os.Lstat(cur); err == nil {
+			if resolved, rerr := filepath.EvalSymlinks(cur); rerr == nil {
+				parts := make([]string, 0, 1+len(tail))
+				parts = append(parts, resolved)
+				for i := len(tail) - 1; i >= 0; i-- {
+					parts = append(parts, tail[i])
+				}
+				return filepath.Clean(filepath.Join(parts...))
+			}
+			return clean
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
 }
 
-func recordPendingMkdirSync(dirs []string) {
-	if len(dirs) == 0 {
-		return
+// resolvePathUnderAnchor resolves dir's deepest existing prefix through
+// filepath.EvalSymlinks and verifies that both the existing prefix and the
+// final target path stay inside cleanAnchor (#19944). Rejects dangling
+// symlinks and intermediate symlinks that escape cleanAnchor.
+func resolvePathUnderAnchor(cleanAnchor, dir string) (string, error) {
+	absDir := filepath.Clean(dir)
+	if abs, err := filepath.Abs(absDir); err == nil {
+		absDir = abs
 	}
+	cur := absDir
+	var tail []string
+	for {
+		if _, err := os.Lstat(cur); err == nil {
+			resolvedExisting, rerr := filepath.EvalSymlinks(cur)
+			if rerr != nil {
+				return "", fmt.Errorf("fsatomic: MkdirAllDurableFrom resolve existing prefix %s: %w", cur, rerr)
+			}
+			resolvedExisting = filepath.Clean(resolvedExisting)
+			if !isSameOrDescendant(cleanAnchor, resolvedExisting) {
+				return "", fmt.Errorf("fsatomic: MkdirAllDurableFrom target %s resolves via %s outside durable ancestor %s", dir, resolvedExisting, cleanAnchor)
+			}
+			parts := make([]string, 0, 1+len(tail))
+			parts = append(parts, resolvedExisting)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			resolvedDir := filepath.Clean(filepath.Join(parts...))
+			if !isSameOrDescendant(cleanAnchor, resolvedDir) {
+				return "", fmt.Errorf("fsatomic: MkdirAllDurableFrom target %s is outside durable ancestor %s", dir, cleanAnchor)
+			}
+			return resolvedDir, nil
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", fmt.Errorf("fsatomic: MkdirAllDurableFrom target %s has no existing prefix under %s", dir, cleanAnchor)
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func isSameOrDescendant(anchor, target string) bool {
+	rel, err := filepath.Rel(anchor, target)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func recordPendingMkdirSync(dirs []string) uint64 {
+	if len(dirs) == 0 {
+		return pendingMkdirSyncSeq.Load()
+	}
+	keys := make([]string, len(dirs))
+	for i, d := range dirs {
+		keys[i] = canonicalizeDirPath(d)
+	}
+	seq := pendingMkdirSyncSeq.Add(1)
 	pendingMkdirSyncMu.Lock()
-	for _, d := range dirs {
-		pendingMkdirSync[normDirKey(d)] = struct{}{}
+	for _, k := range keys {
+		if pendingMkdirSync[k] < seq {
+			pendingMkdirSync[k] = seq
+		}
 	}
 	hasPendingMkdirSync.Store(true)
 	pendingMkdirSyncMu.Unlock()
+	return seq
 }
 
-func clearPendingMkdirSync(dir string) {
+func clearPendingMkdirSyncIfOlder(dir string, maxSeq uint64) {
 	if !hasPendingMkdirSync.Load() {
 		return
 	}
-	key := normDirKey(dir)
+	key := canonicalizeDirPath(dir)
 	pendingMkdirSyncMu.Lock()
-	delete(pendingMkdirSync, key)
+	if recorded, ok := pendingMkdirSync[key]; ok && recorded <= maxSeq {
+		delete(pendingMkdirSync, key)
+		hasPendingMkdirSync.Store(len(pendingMkdirSync) > 0)
+	}
+	pendingMkdirSyncMu.Unlock()
+}
+
+func evictMissingPendingMkdirSyncs() {
+	if !hasPendingMkdirSync.Load() {
+		return
+	}
+	type entry struct {
+		key string
+		seq uint64
+	}
+	pendingMkdirSyncMu.Lock()
+	snap := make([]entry, 0, len(pendingMkdirSync))
+	for k, seq := range pendingMkdirSync {
+		snap = append(snap, entry{key: k, seq: seq})
+	}
+	pendingMkdirSyncMu.Unlock()
+
+	var missing []entry
+	for _, e := range snap {
+		if _, err := os.Stat(e.key); os.IsNotExist(err) {
+			missing = append(missing, e)
+		}
+	}
+	if len(missing) == 0 {
+		return
+	}
+	pendingMkdirSyncMu.Lock()
+	for _, e := range missing {
+		if curSeq, ok := pendingMkdirSync[e.key]; ok && curSeq == e.seq {
+			delete(pendingMkdirSync, e.key)
+		}
+	}
 	hasPendingMkdirSync.Store(len(pendingMkdirSync) > 0)
 	pendingMkdirSyncMu.Unlock()
+}
+
+func reconcileFailedMkdirPending(created []string, parent string, preSeq uint64) {
+	if len(created) == 0 {
+		return
+	}
+	anyCreated := false
+	for _, c := range created {
+		if _, err := os.Stat(c); err == nil {
+			anyCreated = true
+		} else if os.IsNotExist(err) {
+			clearPendingMkdirSyncIfOlder(c, preSeq)
+		}
+	}
+	if !anyCreated {
+		clearPendingMkdirSyncIfOlder(parent, preSeq)
+	}
 }
 
 func resetPendingMkdirSync() {
@@ -347,22 +488,37 @@ func collectPendingMkdirSyncs(cleanDir string) []string {
 	if !hasPendingMkdirSync.Load() {
 		return nil
 	}
-	pendingMkdirSyncMu.Lock()
-	defer pendingMkdirSyncMu.Unlock()
-	if len(pendingMkdirSync) == 0 {
-		return nil
-	}
-	var pending []string
-	p := normDirKey(cleanDir)
+	// Build the canonical ancestor chain OUTSIDE pendingMkdirSyncMu so we
+	// never hold the mutex across filepath.Abs / os.Getwd / EvalSymlinks.
+	var ancestors []string
+	p := canonicalizeDirPath(cleanDir)
 	for {
-		if _, ok := pendingMkdirSync[p]; ok {
-			pending = append(pending, p)
-		}
+		ancestors = append(ancestors, p)
 		parent := filepath.Dir(p)
 		if parent == p {
 			break
 		}
 		p = parent
+	}
+
+	pendingMkdirSyncMu.Lock()
+	if len(pendingMkdirSync) == 0 {
+		hasPendingMkdirSync.Store(false)
+		pendingMkdirSyncMu.Unlock()
+		return nil
+	}
+	var pending []string
+	for _, a := range ancestors {
+		if _, ok := pendingMkdirSync[a]; ok {
+			pending = append(pending, a)
+		}
+	}
+	pendingMkdirSyncMu.Unlock()
+
+	if len(pending) == 0 {
+		// Evict any deleted ephemeral entries so stale paths never pin the
+		// atomic fast-path flag open indefinitely (#19944).
+		evictMissingPendingMkdirSyncs()
 	}
 	return pending
 }
@@ -372,21 +528,34 @@ func syncMkdirChain(dirs []string) error {
 		return nil
 	}
 	seen := make(map[string]struct{}, len(dirs))
-	ordered := make([]string, 0, len(dirs))
+	type target struct {
+		raw string
+		key string
+	}
+	ordered := make([]target, 0, len(dirs))
 	for _, d := range dirs {
-		key := normDirKey(d)
+		key := canonicalizeDirPath(d)
 		if _, dup := seen[key]; dup {
 			continue
 		}
 		seen[key] = struct{}{}
-		ordered = append(ordered, d)
+		ordered = append(ordered, target{raw: d, key: key})
 	}
-	for i, d := range ordered {
-		if err := mkdirSyncDir(d); err != nil {
-			recordPendingMkdirSync(ordered[i:])
+	for i, t := range ordered {
+		syncStartSeq := pendingMkdirSyncSeq.Load()
+		if err := mkdirSyncDir(t.raw); err != nil {
+			if os.IsNotExist(err) {
+				clearPendingMkdirSyncIfOlder(t.key, syncStartSeq)
+			} else {
+				rem := make([]string, len(ordered)-i)
+				for j := i; j < len(ordered); j++ {
+					rem[j-i] = ordered[j].raw
+				}
+				recordPendingMkdirSync(rem)
+			}
 			return err
 		}
-		clearPendingMkdirSync(d)
+		clearPendingMkdirSyncIfOlder(t.key, syncStartSeq)
 	}
 	return nil
 }
@@ -400,16 +569,16 @@ func syncMkdirChain(dirs []string) error {
 // entry in that directory, not the directory's own entry in ITS parent
 // (Codex code-r1 High on PR #1900).
 //
-// When a prior MkdirAllDurable call created one or more directories and then
-// failed to fsync a created level or its pre-existing ancestor, the unsynced
-// directories remain recorded so a retry still proves their durability even
-// though the directories are now visible on disk (#19944). Independently
-// established paths with no pending failure degrade to plain MkdirAll with
-// zero fsyncs. For cold establishment across process restarts, use
-// MkdirAllDurableFrom anchored at a known-durable ancestor.
+// Pending sync debt is recorded BEFORE os.MkdirAll exposes newly created
+// directories (with a monotonic sequence guard against concurrent SyncDir
+// completion) so neither a concurrent caller nor a retry after a failed
+// SyncDir can bypass parent-entry durability via the existing-path fast path
+// (#19944). Independently established paths with no pending failure degrade
+// to plain MkdirAll with zero fsyncs. For cold establishment across process
+// restarts, use MkdirAllDurableFrom anchored at a known-durable ancestor.
 func MkdirAllDurable(dir string, perm os.FileMode) error {
 	if dir == "" {
-		return os.MkdirAll(dir, perm)
+		return mkdirAll(dir, perm)
 	}
 	// Record the levels that do not exist yet, deepest first, before
 	// creating anything. A racing creator only makes this list an
@@ -427,22 +596,18 @@ func MkdirAllDurable(dir string, perm os.FileMode) error {
 		}
 		p = parent
 	}
-	if err := os.MkdirAll(dir, perm); err != nil {
-		// If MkdirAll created shallow levels before failing on a deeper one,
-		// record the newly visible levels and pre-existing parent p so a retry
-		// still syncs them (#19944).
-		if len(created) > 0 {
-			var partial []string
-			for _, c := range created {
-				if _, serr := os.Stat(c); serr == nil {
-					partial = append(partial, c)
-				}
-			}
-			if len(partial) > 0 {
-				partial = append(partial, p)
-				recordPendingMkdirSync(partial)
-			}
-		}
+	var preSeq uint64
+	if len(created) > 0 {
+		preDebt := make([]string, 0, len(created)+1)
+		preDebt = append(preDebt, created...)
+		preDebt = append(preDebt, p)
+		preSeq = recordPendingMkdirSync(preDebt)
+	}
+	if err := mkdirAll(dir, perm); err != nil {
+		// Reconcile pre-recorded debt: drop levels that still do not exist
+		// (and p if nothing was created), while retaining any shallow levels
+		// created before mkdirAll failed plus p (#19944).
+		reconcileFailedMkdirPending(created, p, preSeq)
 		return err
 	}
 	if len(created) == 0 {
@@ -470,33 +635,69 @@ func MkdirAllDurable(dir string, perm os.FileMode) error {
 // exist. This closes the cold-establishment retry gap across process restarts
 // after a prior mkdir-succeeded / parent-fsync-failed attempt.
 //
-// Fail-closed: returns an error if durableAncestor or dir is empty, or if dir
-// is not equal to or a descendant of durableAncestor.
+// Both durableAncestor and dir's deepest existing prefix are canonicalized via
+// filepath.EvalSymlinks so legitimate symlinked parents work while
+// intermediate symlinks escaping durableAncestor are rejected fail-closed.
 func MkdirAllDurableFrom(durableAncestor, dir string, perm os.FileMode) error {
 	if durableAncestor == "" || dir == "" {
 		return fmt.Errorf("fsatomic: MkdirAllDurableFrom requires non-empty ancestor and target dir")
 	}
-	cleanAnchor := normDirKey(durableAncestor)
-	cleanDir := normDirKey(dir)
-	rel, err := filepath.Rel(cleanAnchor, cleanDir)
-	if err != nil {
-		return fmt.Errorf("fsatomic: MkdirAllDurableFrom resolve %s relative to %s: %w", dir, durableAncestor, err)
+	absAnchor := filepath.Clean(durableAncestor)
+	if abs, err := filepath.Abs(absAnchor); err == nil {
+		absAnchor = abs
 	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return fmt.Errorf("fsatomic: MkdirAllDurableFrom target %s is outside durable ancestor %s", dir, durableAncestor)
-	}
-	fi, serr := os.Stat(cleanAnchor)
+	fi, serr := os.Stat(absAnchor)
 	if serr != nil {
 		return fmt.Errorf("fsatomic: MkdirAllDurableFrom durable ancestor %s: %w", durableAncestor, serr)
 	}
 	if !fi.IsDir() {
 		return fmt.Errorf("fsatomic: MkdirAllDurableFrom durable ancestor %s is not a directory", durableAncestor)
 	}
-	if err := os.MkdirAll(cleanDir, perm); err != nil {
+	cleanAnchor, err := filepath.EvalSymlinks(absAnchor)
+	if err != nil {
+		return fmt.Errorf("fsatomic: MkdirAllDurableFrom canonicalize durable ancestor %s: %w", durableAncestor, err)
+	}
+	cleanAnchor = filepath.Clean(cleanAnchor)
+
+	resolvedDir, err := resolvePathUnderAnchor(cleanAnchor, dir)
+	if err != nil {
 		return err
 	}
+
+	// Track missing levels and pre-record sync debt BEFORE mkdirAll exposes
+	// newly created directories, matching MkdirAllDurable's concurrency and
+	// partial-failure invariants (#19944).
+	var created []string
+	preParent := resolvedDir
+	for {
+		if _, err := os.Stat(preParent); err == nil {
+			break
+		}
+		created = append(created, preParent)
+		if preParent == cleanAnchor {
+			break
+		}
+		next := filepath.Dir(preParent)
+		if next == preParent {
+			break
+		}
+		preParent = next
+	}
+	var preSeq uint64
+	if len(created) > 0 {
+		preDebt := make([]string, 0, len(created)+1)
+		preDebt = append(preDebt, created...)
+		preDebt = append(preDebt, preParent)
+		preSeq = recordPendingMkdirSync(preDebt)
+	}
+
+	if err := mkdirAll(resolvedDir, perm); err != nil {
+		reconcileFailedMkdirPending(created, preParent, preSeq)
+		return err
+	}
+
 	var chain []string
-	p := cleanDir
+	p := resolvedDir
 	for {
 		chain = append(chain, p)
 		if p == cleanAnchor {

@@ -174,10 +174,13 @@ constraints: test-only, process-global, not safe under `t.Parallel`.
 driving `unlink ok -> SyncDir fails -> absent retry still reaches SyncDir`).
 Same constraints: test-only, process-global, not safe under `t.Parallel`.
 
-`SetMkdirSyncDirForTesting(fn)` (#19944) exports the directory-fsync seam of
-`MkdirAllDurable` and `MkdirAllDurableFrom` so tests can inject an ancestor
-fsync failure and prove retries sync the failed ancestor before succeeding.
-Same constraints: test-only, process-global, not safe under `t.Parallel`.
+`SetMkdirSyncDirForTesting(fn)` and `ResetPendingMkdirSyncForTesting()`
+(#19944) export the directory-fsync seam and pending-debt reset hook of
+`MkdirAllDurable` and `MkdirAllDurableFrom` so cross-package tests (such as
+`pkg/configstore` cold-startup retry tests) can inject an ancestor fsync
+failure, model a fresh restart, and prove retries sync the failed ancestor
+before succeeding. Same constraints: test-only, process-global, not safe
+under `t.Parallel`.
 
 ## Canary (`canary_test.go`)
 

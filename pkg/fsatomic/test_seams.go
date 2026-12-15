@@ -107,3 +107,12 @@ func SetMkdirSyncDirForTesting(fn func(dir string) error) (restore func()) {
 	}
 	return func() { mkdirSyncDir = prev }
 }
+
+// ResetPendingMkdirSyncForTesting clears in-process pending directory-sync
+// debt recorded by failed MkdirAllDurable / MkdirAllDurableFrom calls (#19944).
+// It exists SOLELY so cross-package tests (e.g. pkg/configstore cold-startup
+// retry tests) can simulate a fresh process restart with empty in-memory state.
+// Production code must NEVER call this.
+func ResetPendingMkdirSyncForTesting() {
+	resetPendingMkdirSync()
+}

@@ -239,3 +239,288 @@ func TestMkdirAllDurableFrom_RejectsOutsideAncestor_19944(t *testing.T) {
 		t.Fatalf("anchor==dir synced = %v, want [%s]", synced, anchor)
 	}
 }
+
+// TestMkdirAllDurable_ConcurrentSyncDoesNotClearNewerDebt_19944 pins the
+// monotonic sequence guard: a SyncDir that began BEFORE MkdirAllDurable
+// exposed a new child must not clear the newer sync debt when it completes,
+// and a second MkdirAllDurable caller racing after os.MkdirAll must still see
+// pending debt rather than taking the zero-fsync fast path.
+func TestMkdirAllDurable_ConcurrentSyncDoesNotClearNewerDebt_19944(t *testing.T) {
+	resetSeams(t)
+	root := t.TempDir()
+	child := filepath.Join(root, "child")
+
+	syncEntered := make(chan struct{})
+	releaseSync := make(chan struct{})
+	firstRootSync := true
+	var rootSyncCount int
+
+	origSyncFile := syncFile
+	syncFile = func(f *os.File) error {
+		if filepath.Clean(f.Name()) == filepath.Clean(root) && firstRootSync {
+			firstRootSync = false
+			close(syncEntered)
+			<-releaseSync
+		}
+		if filepath.Clean(f.Name()) == filepath.Clean(root) {
+			rootSyncCount++
+		}
+		return origSyncFile(f)
+	}
+
+	// Goroutine A starts SyncDir(root) BEFORE child exists.
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- SyncDir(root)
+	}()
+	<-syncEntered
+
+	// While Goroutine A's SyncDir is paused mid-flight, simulate creator B
+	// failing right after creating child (debt recorded before mkdirAll).
+	injected := errors.New("creator B root sync EIO")
+	mkdirSyncDir = func(dir string) error {
+		if filepath.Clean(dir) == filepath.Clean(root) {
+			return injected
+		}
+		return SyncDir(dir)
+	}
+	if err := MkdirAllDurable(child, 0o700); !errors.Is(err, injected) {
+		t.Fatalf("creator B error = %v, want %v", err, injected)
+	}
+
+	// Let Goroutine A finish its stale SyncDir(root) that started BEFORE child.
+	close(releaseSync)
+	if err := <-errCh; err != nil {
+		t.Fatalf("stale SyncDir(root) error = %v", err)
+	}
+
+	// Stale SyncDir must NOT have cleared creator B's newer debt on root.
+	mkdirSyncDir = SyncDir
+	before := rootSyncCount
+	if err := MkdirAllDurable(child, 0o700); err != nil {
+		t.Fatalf("retry MkdirAllDurable(child) error = %v", err)
+	}
+	if rootSyncCount <= before {
+		t.Fatalf("stale concurrent SyncDir cleared newer debt; retry skipped SyncDir(root) (before=%d after=%d)", before, rootSyncCount)
+	}
+}
+
+// TestMkdirAllDurable_DeletedEphemeralEntryEvicted_19944 verifies that a
+// deleted directory whose earlier SyncDir failed does not permanently keep
+// hasPendingMkdirSync pinned true.
+func TestMkdirAllDurable_DeletedEphemeralEntryEvicted_19944(t *testing.T) {
+	resetSeams(t)
+	root := t.TempDir()
+	ephemeral := filepath.Join(root, "ephemeral")
+	leaf := filepath.Join(ephemeral, "leaf")
+	if err := os.Mkdir(ephemeral, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	injected := errors.New("ephemeral parent sync EIO")
+	mkdirSyncDir = func(dir string) error {
+		if filepath.Clean(dir) == filepath.Clean(ephemeral) {
+			return injected
+		}
+		return SyncDir(dir)
+	}
+	if err := MkdirAllDurable(leaf, 0o755); !errors.Is(err, injected) {
+		t.Fatalf("MkdirAllDurable(leaf) error = %v, want %v", err, injected)
+	}
+	if !hasPendingMkdirSync.Load() {
+		t.Fatal("expected pending sync debt after failure")
+	}
+
+	// Delete the ephemeral directory tree without retrying.
+	if err := os.RemoveAll(ephemeral); err != nil {
+		t.Fatal(err)
+	}
+	mkdirSyncDir = SyncDir
+	other := t.TempDir()
+	if err := MkdirAllDurable(other, 0o755); err != nil {
+		t.Fatalf("MkdirAllDurable(other) error = %v", err)
+	}
+	if hasPendingMkdirSync.Load() {
+		t.Fatal("deleted ephemeral entry remained in pendingMkdirSync, degrading fast path")
+	}
+}
+
+// TestMkdirAllDurableFrom_SymlinkCanonicalizationAndEscapeRejection_19944 pins
+// canonical symlink resolution: symlinked parents (e.g. /etc/xpf -> /mnt/persist)
+// succeed and share tracker keys with their real paths, whereas intermediate
+// symlinks escaping durableAncestor or dangling symlinks are rejected.
+func TestMkdirAllDurableFrom_SymlinkCanonicalizationAndEscapeRejection_19944(t *testing.T) {
+	resetSeams(t)
+	root := t.TempDir()
+	realParent := filepath.Join(root, "real-parent")
+	outside := filepath.Join(root, "outside")
+	if err := os.MkdirAll(realParent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkParent := filepath.Join(root, "link-parent")
+	if err := os.Symlink(realParent, linkParent); err != nil {
+		t.Fatal(err)
+	}
+
+	// Legitimate symlinked ancestor succeeds and syncs the canonical chain.
+	var synced []string
+	mkdirSyncDir = func(dir string) error {
+		synced = append(synced, canonicalizeDirPath(dir))
+		return SyncDir(dir)
+	}
+	viaLink := filepath.Join(linkParent, "nested", ".configdb")
+	if err := MkdirAllDurableFrom(linkParent, viaLink, 0o700); err != nil {
+		t.Fatalf("MkdirAllDurableFrom through symlinked parent failed: %v", err)
+	}
+	wantRealParent := canonicalizeDirPath(realParent)
+	if !slices.Contains(synced, wantRealParent) {
+		t.Fatalf("synced = %v, want canonical ancestor %s", synced, wantRealParent)
+	}
+
+	// Failed sync recorded via symlinked spelling is retried via real spelling.
+	injected := errors.New("symlink-parent sync EIO")
+	failOnce := true
+	synced = nil
+	mkdirSyncDir = func(dir string) error {
+		c := canonicalizeDirPath(dir)
+		synced = append(synced, c)
+		if c == wantRealParent && failOnce {
+			failOnce = false
+			return injected
+		}
+		return SyncDir(dir)
+	}
+	viaLink2 := filepath.Join(linkParent, "second")
+	if err := MkdirAllDurable(viaLink2, 0o700); !errors.Is(err, injected) {
+		t.Fatalf("MkdirAllDurable(viaLink2) error = %v, want %v", err, injected)
+	}
+	synced = nil
+	viaReal2 := filepath.Join(realParent, "second")
+	if err := MkdirAllDurable(viaReal2, 0o700); err != nil {
+		t.Fatalf("MkdirAllDurable(viaReal2) retry failed: %v", err)
+	}
+	if !slices.Contains(synced, wantRealParent) {
+		t.Fatalf("retry via real spelling synced = %v, want canonical ancestor %s", synced, wantRealParent)
+	}
+
+	// Intermediate symlink escaping durableAncestor must be rejected fail-closed.
+	escapeLink := filepath.Join(realParent, "escape")
+	if err := os.Symlink(outside, escapeLink); err != nil {
+		t.Fatal(err)
+	}
+	escapedChild := filepath.Join(escapeLink, "sub")
+	if err := MkdirAllDurableFrom(realParent, escapedChild, 0o700); err == nil {
+		t.Fatalf("MkdirAllDurableFrom accepted intermediate symlink escaping anchor")
+	}
+	if _, err := os.Stat(filepath.Join(outside, "sub")); !os.IsNotExist(err) {
+		t.Fatalf("escaped child directory was created outside anchor: stat err=%v", err)
+	}
+
+	// Dangling symlink inside anchor must be rejected fail-closed.
+	dangling := filepath.Join(realParent, "dangling")
+	if err := os.Symlink(filepath.Join(outside, "does-not-exist"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	if err := MkdirAllDurableFrom(realParent, filepath.Join(dangling, "child"), 0o700); err == nil {
+		t.Fatalf("MkdirAllDurableFrom accepted dangling intermediate symlink")
+	}
+}
+
+// TestMkdirAllDurable_PartialMkdirAllFailureRetainsParentDebt_19944 verifies
+// that when os.MkdirAll creates a shallow directory before failing on a deeper
+// level, both MkdirAllDurable and MkdirAllDurableFrom retain sync debt for the
+// created shallow level and its pre-existing parent so a retry syncs them.
+func TestMkdirAllDurable_PartialMkdirAllFailureRetainsParentDebt_19944(t *testing.T) {
+	for _, useAnchored := range []bool{false, true} {
+		name := "MkdirAllDurable"
+		if useAnchored {
+			name = "MkdirAllDurableFrom"
+		}
+		t.Run(name, func(t *testing.T) {
+			resetSeams(t)
+			root := t.TempDir()
+			shallow := filepath.Join(root, "a")
+			target := filepath.Join(shallow, "b")
+			partialErr := errors.New("injected partial mkdir failure on b")
+
+			failOnce := true
+			mkdirAll = func(path string, perm os.FileMode) error {
+				if failOnce {
+					failOnce = false
+					if err := os.Mkdir(shallow, perm); err != nil {
+						return err
+					}
+					return partialErr
+				}
+				return os.MkdirAll(path, perm)
+			}
+
+			var err error
+			if useAnchored {
+				err = MkdirAllDurableFrom(root, target, 0o755)
+			} else {
+				err = MkdirAllDurable(target, 0o755)
+			}
+			if !errors.Is(err, partialErr) {
+				t.Fatalf("attempt 1 error = %v, want %v", err, partialErr)
+			}
+
+			// Retry: shallow now exists, so without retained debt MkdirAllDurable
+			// would only sync b and shallow, skipping root!
+			var synced []string
+			mkdirSyncDir = func(dir string) error {
+				synced = append(synced, canonicalizeDirPath(dir))
+				return SyncDir(dir)
+			}
+			if useAnchored {
+				err = MkdirAllDurableFrom(root, target, 0o755)
+			} else {
+				err = MkdirAllDurable(target, 0o755)
+			}
+			if err != nil {
+				t.Fatalf("retry error = %v", err)
+			}
+			wantRoot := canonicalizeDirPath(root)
+			if !slices.Contains(synced, wantRoot) {
+				t.Fatalf("retry synced = %v, want pre-existing parent %s synced after partial mkdir failure", synced, wantRoot)
+			}
+		})
+	}
+}
+
+// TestMkdirAllDurableFrom_FailureInjectionAndRetry_19944 injects a final
+// ancestor SyncDir failure directly inside MkdirAllDurableFrom and verifies
+// retry syncs the ancestor before succeeding.
+func TestMkdirAllDurableFrom_FailureInjectionAndRetry_19944(t *testing.T) {
+	resetSeams(t)
+	root := t.TempDir()
+	target := filepath.Join(root, "nested", "db")
+	ancestorErr := errors.New("injected MkdirAllDurableFrom ancestor EIO")
+	wantRoot := canonicalizeDirPath(root)
+
+	failRoot := true
+	var synced []string
+	mkdirSyncDir = func(dir string) error {
+		c := canonicalizeDirPath(dir)
+		synced = append(synced, c)
+		if c == wantRoot && failRoot {
+			failRoot = false
+			return ancestorErr
+		}
+		return SyncDir(dir)
+	}
+
+	if err := MkdirAllDurableFrom(root, target, 0o700); !errors.Is(err, ancestorErr) {
+		t.Fatalf("attempt 1 error = %v, want %v", err, ancestorErr)
+	}
+	synced = nil
+	if err := MkdirAllDurableFrom(root, target, 0o700); err != nil {
+		t.Fatalf("attempt 2 error = %v", err)
+	}
+	if !slices.Contains(synced, wantRoot) {
+		t.Fatalf("attempt 2 synced = %v, want ancestor %s", synced, wantRoot)
+	}
+}

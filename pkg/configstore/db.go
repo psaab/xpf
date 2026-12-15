@@ -112,7 +112,7 @@ func NewDB(dir string) (*DB, error) {
 	if fi, lerr := os.Lstat(dir); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
 		return nil, refuseSymlinkedDBDir(dir)
 	}
-	if err := fsatomic.MkdirAllDurable(dir, 0700); err != nil {
+	if err := establishDBDirDurable(dir); err != nil {
 		return nil, fmt.Errorf("create db dir: %w", err)
 	}
 	// MkdirAllDurable does not chmod an already-existing directory, so an
@@ -161,6 +161,46 @@ func NewDB(dir string) (*DB, error) {
 		}
 	}
 	return &DB{dir: dir}, nil
+}
+
+// establishDBDirDurable ensures dir exists with parent-entry durability
+// (#19944). When active.json already exists, the DB is already established so
+// fsatomic.MkdirAllDurable preserves the zero-fsync fast path (while draining
+// any in-process pending sync debt). On cold startup — including a retry after
+// a prior mkdir-succeeded / parent-fsync-failed exit and process restart — it
+// anchors fsatomic.MkdirAllDurableFrom at the deepest existing parent
+// directory so every required directory entry up through that ancestor is
+// synced even when dir is already visible on disk.
+func establishDBDirDurable(dir string) error {
+	if dir == "" {
+		return fsatomic.MkdirAllDurable(dir, 0700)
+	}
+	if _, err := os.Stat(ActiveDBPath(dir)); err == nil {
+		return fsatomic.MkdirAllDurable(dir, 0700)
+	}
+	anchor, ok := existingDirAncestor(filepath.Dir(dir))
+	if !ok {
+		return fsatomic.MkdirAllDurable(dir, 0700)
+	}
+	return fsatomic.MkdirAllDurableFrom(anchor, dir, 0700)
+}
+
+func existingDirAncestor(start string) (string, bool) {
+	p := filepath.Clean(start)
+	for {
+		fi, err := os.Stat(p)
+		if err == nil {
+			return p, fi.IsDir()
+		}
+		if !os.IsNotExist(err) {
+			return "", false
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return "", false
+		}
+		p = parent
+	}
 }
 
 // refuseSymlinkedDBDir reports that dir's final component is a symlink (#9897
