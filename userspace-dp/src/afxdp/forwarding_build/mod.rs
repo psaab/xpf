@@ -464,6 +464,7 @@ fn build_forwarding_state_with_policy_state_and_previous(
     if let Some(previous) = previous {
         state.ipsec_sa = previous.ipsec_sa.clone();
         state.lb = previous.lb.clone();
+        state.pktio = previous.pktio.clone();
         state.forwarding_groups = previous.forwarding_groups.clone();
         state.tailscale = previous.tailscale.clone();
     }

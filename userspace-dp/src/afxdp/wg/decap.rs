@@ -738,6 +738,41 @@ pub(in crate::afxdp) fn try_wg_decap_from_frame_with_input_filter(
     })
 }
 
+/// Coalesces a burst of bare-L3 WireGuard inner payloads through a per-worker
+/// reusable `WorkerTunnelGro` when Tunnel GRO is enabled on `ForwardingState`
+/// (#19808). Pays a single relaxed atomic load when disabled (zero locks,
+/// zero heap allocations on default AF_XDP).
+#[inline(never)]
+pub(crate) fn coalesce_wg_inner_batch_with_worker(
+    forwarding: &ForwardingState,
+    worker_gro: &mut crate::pktio::runtime::WorkerTunnelGro,
+    inner_packets: Vec<crate::pktio::PktBuf>,
+    out: &mut Vec<crate::pktio::PktBuf>,
+) {
+    out.clear();
+    let Some(ref pktio) = forwarding.pktio else {
+        out.extend(inner_packets);
+        return;
+    };
+    if !pktio.tunnel_gro_enabled() {
+        out.extend(inner_packets);
+        return;
+    }
+    let _ = worker_gro.coalesce_burst(pktio, inner_packets, out);
+}
+
+/// Convenience burst-coalescing helper used by coordinator/integration callers.
+#[inline(never)]
+pub(crate) fn coalesce_wg_inner_batch(
+    forwarding: &ForwardingState,
+    inner_packets: Vec<crate::pktio::PktBuf>,
+) -> Vec<crate::pktio::PktBuf> {
+    let mut worker_gro = crate::pktio::runtime::WorkerTunnelGro::new_bare_l3(64);
+    let mut out = Vec::with_capacity(inner_packets.len());
+    coalesce_wg_inner_batch_with_worker(forwarding, &mut worker_gro, inner_packets, &mut out);
+    out
+}
+
 /// The outer datagram's SOURCE address, for the roam report.
 ///
 /// Read from the outer IP header still present in the frame — the same header

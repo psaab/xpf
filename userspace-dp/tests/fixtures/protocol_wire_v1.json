@@ -1631,6 +1631,41 @@
       "remote_port": 443,
       "routing_scope": 0
     },
+    "pktio_inject_l2": {
+      "frame_hex": "ffffffffffff02000000000108060001",
+      "port_id": 1
+    },
+    "pktio_sync": {
+      "bonds": [
+        {
+          "active_members": [
+            1,
+            2
+          ],
+          "bond_if_id": 100,
+          "members": [
+            1,
+            2
+          ],
+          "name": "ae0"
+        }
+      ],
+      "gso_enabled": true,
+      "ports": [
+        {
+          "driver": "memif",
+          "gso_enabled": true,
+          "ifindex": 12,
+          "mtu": 1500,
+          "name": "cni0",
+          "port_id": 1,
+          "socket_path": "/run/xpf/memif/cni0.sock",
+          "vnet_hdr": true
+        }
+      ],
+      "tunnel_gro_enabled": true,
+      "tunnel_gro_max_flows": 64
+    },
     "queue": null,
     "session_counter_query": {
       "dst_ip": "10.0.0.2",
@@ -2116,6 +2151,49 @@
     ],
     "pcp_unpinned": true,
     "persistent_nat_lease_count": 0,
+    "pktio_status": {
+      "active_ports": [
+        {
+          "driver": "memif",
+          "link_up": true,
+          "name": "cni0",
+          "port_id": 1,
+          "rx_bytes": 12800,
+          "rx_packets": 100,
+          "tx_bytes": 12600,
+          "tx_drops": 1,
+          "tx_packets": 99
+        }
+      ],
+      "bonds": [
+        {
+          "active_members": [
+            1,
+            2
+          ],
+          "bond_if_id": 100,
+          "members": [
+            1,
+            2
+          ],
+          "name": "ae0"
+        }
+      ],
+      "compiled_drivers": [
+        "af_xdp",
+        "af_packet",
+        "memif"
+      ],
+      "gso_enabled": true,
+      "gso_errors": 1,
+      "gso_packets_in": 10,
+      "gso_segments_out": 30,
+      "tunnel_gro_coalesced": 28,
+      "tunnel_gro_enabled": true,
+      "tunnel_gro_flushes": 5,
+      "tunnel_gro_packets_in": 40,
+      "tunnel_gro_packets_out": 12
+    },
     "policy_delete_complete": false,
     "policy_delete_errors": [
       "16132-delete"
@@ -4682,6 +4760,117 @@
   "permitted_remote_wire": {
     "ip": "8.8.8.8",
     "port": 443
+  },
+  "pkt_io_bond_wire": {
+    "active_members": [
+      1,
+      2
+    ],
+    "bond_if_id": 100,
+    "members": [
+      1,
+      2
+    ],
+    "name": "ae0"
+  },
+  "pkt_io_inject_l2_request": {
+    "frame_hex": "ffffffffffff02000000000108060001",
+    "port_id": 1
+  },
+  "pkt_io_port_status_wire": {
+    "driver": "memif",
+    "link_up": true,
+    "name": "cni0",
+    "port_id": 1,
+    "rx_bytes": 12800,
+    "rx_packets": 100,
+    "tx_bytes": 12600,
+    "tx_drops": 1,
+    "tx_packets": 99
+  },
+  "pkt_io_port_wire": {
+    "driver": "memif",
+    "gso_enabled": true,
+    "ifindex": 12,
+    "mtu": 1500,
+    "name": "cni0",
+    "port_id": 1,
+    "socket_path": "/run/xpf/memif/cni0.sock",
+    "vnet_hdr": true
+  },
+  "pkt_io_status_wire": {
+    "active_ports": [
+      {
+        "driver": "memif",
+        "link_up": true,
+        "name": "cni0",
+        "port_id": 1,
+        "rx_bytes": 12800,
+        "rx_packets": 100,
+        "tx_bytes": 12600,
+        "tx_drops": 1,
+        "tx_packets": 99
+      }
+    ],
+    "bonds": [
+      {
+        "active_members": [
+          1,
+          2
+        ],
+        "bond_if_id": 100,
+        "members": [
+          1,
+          2
+        ],
+        "name": "ae0"
+      }
+    ],
+    "compiled_drivers": [
+      "af_xdp",
+      "af_packet",
+      "memif"
+    ],
+    "gso_enabled": true,
+    "gso_errors": 1,
+    "gso_packets_in": 10,
+    "gso_segments_out": 30,
+    "tunnel_gro_coalesced": 28,
+    "tunnel_gro_enabled": true,
+    "tunnel_gro_flushes": 5,
+    "tunnel_gro_packets_in": 40,
+    "tunnel_gro_packets_out": 12
+  },
+  "pkt_io_sync_request": {
+    "bonds": [
+      {
+        "active_members": [
+          1,
+          2
+        ],
+        "bond_if_id": 100,
+        "members": [
+          1,
+          2
+        ],
+        "name": "ae0"
+      }
+    ],
+    "gso_enabled": true,
+    "ports": [
+      {
+        "driver": "memif",
+        "gso_enabled": true,
+        "ifindex": 12,
+        "mtu": 1500,
+        "name": "cni0",
+        "port_id": 1,
+        "socket_path": "/run/xpf/memif/cni0.sock",
+        "vnet_hdr": true
+      }
+    ],
+    "tunnel_gro_enabled": true,
+    "tunnel_gro_max_flows": 64
   },
   "policer_snapshot": {
     "bandwidth_bps": 0,

@@ -907,7 +907,9 @@ type ControlRequest struct {
 	PCPUnpin      *PCPUnpinControlRequest `json:"pcp_unpin,omitempty"`
 	PCPSyncImport []PCPSyncWire           `json:"pcp_sync_import,omitempty"`
 	// #19580: Maglev L4 load-balancer program for the `sync_lb` verb.
-	LBSync *LBSyncRequest `json:"lb_sync,omitempty"`
+	LBSync        *LBSyncRequest        `json:"lb_sync,omitempty"`
+	PktIOSync     *PktIOSyncRequest     `json:"pktio_sync,omitempty"`      // #19808: `sync_pktio`
+	PktIOInjectL2 *PktIOInjectL2Request `json:"pktio_inject_l2,omitempty"` // #19808: `pktio_inject_l2`
 	// #19586: in-dataplane AF_XDP capture, stage trace, and cycle profiler control.
 	Observability *ObservabilityControlRequest `json:"observability,omitempty"`
 	// #19579: intent-based weighted forwarding groups verbs (additive).
@@ -1028,7 +1030,8 @@ type ControlResponse struct {
 	PCPSyncLeases   []PCPSyncWire          `json:"pcp_sync_leases,omitempty"`
 	PCPSyncImported uint64                 `json:"pcp_sync_imported,omitempty"`
 	// #19580: Maglev L4 load-balancer counters returned by `lb_stats`.
-	LBStats *LBStatsWire `json:"lb_stats,omitempty"`
+	LBStats     *LBStatsWire     `json:"lb_stats,omitempty"`
+	PktIOStatus *PktIOStatusWire `json:"pktio_status,omitempty"` // #19808: `pktio_status`/`sync_pktio`
 	// #19586: in-dataplane AF_XDP capture, stage trace, and cycle profiler response.
 	Observability *ObservabilityControlResponse `json:"observability,omitempty"`
 	// #19579: intent-based forwarding group dataplane counters (`forwarding_groups_stats`).

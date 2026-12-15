@@ -6,6 +6,7 @@
 package nicjournal
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -91,6 +92,15 @@ type NicOps interface {
 	RestoreFeatures(ifname string, featuresOn []string) error
 	RestorePromisc(ifname string, on bool) error
 	DetachXDP(ifname string) error
+}
+
+// ContextNicOps is optionally implemented by NicOps backends that honor a
+// caller-provided context deadline/cancellation during bounded shutdown
+// restoration (#19808).
+type ContextNicOps interface {
+	RestoreChannelsContext(ctx context.Context, ifname string, ch ChannelState) error
+	RestoreRingsContext(ctx context.Context, ifname string, rings RingState) error
+	RestoreFeaturesContext(ctx context.Context, ifname string, featuresOn []string) error
 }
 
 // Journal coordinates flocked, atomic persistence and recovery of NIC mutations.
@@ -281,6 +291,15 @@ func (j *Journal) Restore(ifname string) RestoreReport {
 // RestoreAll restores every entry owned by the current process (graceful
 // shutdown). Un-restored fields on partial failure stay journaled.
 func (j *Journal) RestoreAll() []RestoreReport {
+	return j.RestoreAllContext(context.Background())
+}
+
+// RestoreAllContext restores every entry owned by the current process while
+// honoring ctx cancellation/deadlines so bounded daemon shutdown never stalls.
+func (j *Journal) RestoreAllContext(ctx context.Context) []RestoreReport {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	pid := j.pidFn()
 	var mine []NicSnapshot
 	if err := j.withFileLock(false, func() error {
@@ -300,7 +319,16 @@ func (j *Journal) RestoreAll() []RestoreReport {
 
 	reports := make([]RestoreReport, 0, len(mine))
 	for _, snap := range mine {
-		rep, remaining := j.applyRestore(snap)
+		if err := ctx.Err(); err != nil {
+			reports = append(reports, RestoreReport{
+				Ifname: snap.Ifname,
+				Action: ActionFailed,
+				Hint:   RestoreHint(snap),
+				Err:    err,
+			})
+			continue
+		}
+		rep, remaining := j.applyRestoreContext(ctx, snap)
 		if err := j.commitRemaining(snap, remaining); err != nil && rep.Err == nil {
 			rep.Action = ActionFailed
 			rep.Err = err
@@ -308,6 +336,55 @@ func (j *Journal) RestoreAll() []RestoreReport {
 		reports = append(reports, rep)
 	}
 	return reports
+}
+
+// AdoptForHitless atomically transfers ownership of journal entries left by a
+// departing daemon during a planned hitless restart (matching prevPID /
+// prevStart, or any non-alive entry if prevPID == 0) to the current process so
+// live pinned XDP links and NIC settings are preserved across restart without
+// losing future crash-recovery coverage (#19808).
+func (j *Journal) AdoptForHitless(prevPID int, prevStart uint64) (int, error) {
+	pid := j.pidFn()
+	pidStart, err := j.ops.ProcStartTime(pid)
+	if err != nil || pidStart == 0 {
+		return 0, fmt.Errorf("nicjournal: read proc starttime for pid %d: %w", pid, err)
+	}
+	adopted := 0
+	err = j.withFileLock(true, func() error {
+		if err := j.loadLocked(); err != nil {
+			return err
+		}
+		if len(j.entries) == 0 {
+			return nil
+		}
+		staged := cloneEntries(j.entries)
+		changed := false
+		for ifname, snap := range staged {
+			if prevPID > 0 && (snap.PID != prevPID || (prevStart != 0 && snap.PIDStart != prevStart)) {
+				continue
+			}
+			idx, idxErr := j.ops.Ifindex(ifname)
+			if idxErr != nil || idx != snap.Ifindex {
+				delete(staged, ifname)
+				changed = true
+				continue
+			}
+			snap.PID = pid
+			snap.PIDStart = pidStart
+			staged[ifname] = snap
+			adopted++
+			changed = true
+		}
+		if !changed {
+			return nil
+		}
+		if err := j.writeAtomic(staged); err != nil {
+			return err
+		}
+		j.entries = staged
+		return nil
+	})
+	return adopted, err
 }
 
 // RecoverStale sweeps entries left behind by dead daemons (SIGKILL/panic) and
@@ -395,6 +472,14 @@ func (j *Journal) ownerAlive(pid int, recordedStart uint64) bool {
 }
 
 func (j *Journal) applyRestore(snap NicSnapshot) (RestoreReport, *NicSnapshot) {
+	return j.applyRestoreContext(context.Background(), snap)
+}
+
+func (j *Journal) applyRestoreContext(ctx context.Context, snap NicSnapshot) (RestoreReport, *NicSnapshot) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cops, hasCtxOps := j.ops.(ContextNicOps)
 	rem := NicSnapshot{
 		Ifname:     snap.Ifname,
 		Ifindex:    snap.Ifindex,
@@ -404,33 +489,58 @@ func (j *Journal) applyRestore(snap NicSnapshot) (RestoreReport, *NicSnapshot) {
 	}
 	var errs []error
 	if snap.XDPAttached {
-		if err := j.ops.DetachXDP(snap.Ifname); err != nil {
+		if err := ctx.Err(); err != nil {
+			rem.XDPAttached = true
+			errs = append(errs, fmt.Errorf("detach xdp: %w", err))
+		} else if err := j.ops.DetachXDP(snap.Ifname); err != nil {
 			rem.XDPAttached = true
 			errs = append(errs, fmt.Errorf("detach xdp: %w", err))
 		}
 	}
 	if snap.Channels != nil {
-		if err := j.ops.RestoreChannels(snap.Ifname, *snap.Channels); err != nil {
+		var err error
+		if hasCtxOps {
+			err = cops.RestoreChannelsContext(ctx, snap.Ifname, *snap.Channels)
+		} else if err = ctx.Err(); err == nil {
+			err = j.ops.RestoreChannels(snap.Ifname, *snap.Channels)
+		}
+		if err != nil {
 			ch := *snap.Channels
 			rem.Channels = &ch
 			errs = append(errs, fmt.Errorf("restore channels: %w", err))
 		}
 	}
 	if snap.Rings != nil {
-		if err := j.ops.RestoreRings(snap.Ifname, *snap.Rings); err != nil {
+		var err error
+		if hasCtxOps {
+			err = cops.RestoreRingsContext(ctx, snap.Ifname, *snap.Rings)
+		} else if err = ctx.Err(); err == nil {
+			err = j.ops.RestoreRings(snap.Ifname, *snap.Rings)
+		}
+		if err != nil {
 			r := *snap.Rings
 			rem.Rings = &r
 			errs = append(errs, fmt.Errorf("restore rings: %w", err))
 		}
 	}
 	if len(snap.FeaturesOn) > 0 {
-		if err := j.ops.RestoreFeatures(snap.Ifname, snap.FeaturesOn); err != nil {
+		var err error
+		if hasCtxOps {
+			err = cops.RestoreFeaturesContext(ctx, snap.Ifname, snap.FeaturesOn)
+		} else if err = ctx.Err(); err == nil {
+			err = j.ops.RestoreFeatures(snap.Ifname, snap.FeaturesOn)
+		}
+		if err != nil {
 			rem.FeaturesOn = append([]string(nil), snap.FeaturesOn...)
 			errs = append(errs, fmt.Errorf("restore features: %w", err))
 		}
 	}
 	if snap.Promisc != nil {
-		if err := j.ops.RestorePromisc(snap.Ifname, *snap.Promisc); err != nil {
+		if err := ctx.Err(); err != nil {
+			p := *snap.Promisc
+			rem.Promisc = &p
+			errs = append(errs, fmt.Errorf("restore promisc: %w", err))
+		} else if err := j.ops.RestorePromisc(snap.Ifname, *snap.Promisc); err != nil {
 			p := *snap.Promisc
 			rem.Promisc = &p
 			errs = append(errs, fmt.Errorf("restore promisc: %w", err))

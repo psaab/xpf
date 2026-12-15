@@ -622,6 +622,10 @@ func (m *Manager) ensureProcessLocked(cfg config.UserspaceConfig) (retErr error)
 				if m.mplsDynamicSynced {
 					m.mplsSyncPending = true
 				}
+				if m.lastPktIOSync != nil {
+					m.pktioSyncPending = true
+					m.replayCachedPktIOLocked()
+				}
 				m.resetForwardingGroupsHelperAckLocked()
 				m.notifyHelperGenChangedLocked(m.procGen)
 				return nil

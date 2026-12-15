@@ -655,6 +655,20 @@ pub(crate) struct ControlRequest {
     /// #19580: Maglev L4 load-balancer program synced via `sync_lb`.
     #[serde(rename = "lb_sync", default, skip_serializing_if = "Option::is_none")]
     pub lb_sync: Option<super::LbSyncRequest>,
+    /// #19808: pluggable PktIo backend/LAG/GSO/Tunnel-GRO config synced via `sync_pktio`.
+    #[serde(
+        rename = "pktio_sync",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pktio_sync: Option<super::PktIoSyncRequest>,
+    /// #19808: raw L2 frame injection for mirrored LCP TAP control traffic (`pktio_inject_l2`).
+    #[serde(
+        rename = "pktio_inject_l2",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pktio_inject_l2: Option<super::PktIoInjectL2Request>,
     /// #19586: in-dataplane AF_XDP capture, stage-trace, and cycle-profiler control.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observability: Option<ObservabilityControlRequest>,
@@ -1422,6 +1436,13 @@ pub(crate) struct ControlResponse {
     /// #19580: Maglev L4 load-balancer statistics returned by `lb_stats`.
     #[serde(rename = "lb_stats", default, skip_serializing_if = "Option::is_none")]
     pub lb_stats: Option<super::LbStatsWire>,
+    /// #19808: pluggable PktIo runtime status and counters returned by `pktio_status` / `sync_pktio`.
+    #[serde(
+        rename = "pktio_status",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pktio_status: Option<super::PktIoStatusWire>,
     /// #19586: response payload for `observability_capture`, `observability_trace`,
     /// and `observability_profile` verbs.
     #[serde(default, skip_serializing_if = "Option::is_none")]

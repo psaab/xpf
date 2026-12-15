@@ -4274,6 +4274,31 @@ fn wire_invariant_default_specimens() {
                 }],
                 table_size: 65537,
             }),
+            pktio_sync: Some(PktIoSyncRequest {
+                ports: vec![PktIoPortWire {
+                    name: "cni0".into(),
+                    driver: "memif".into(),
+                    port_id: 1,
+                    ifindex: 12,
+                    socket_path: "/run/xpf/memif/cni0.sock".into(),
+                    vnet_hdr: true,
+                    gso_enabled: true,
+                    mtu: 1500,
+                }],
+                bonds: vec![PktIoBondWire {
+                    bond_if_id: 100,
+                    name: "ae0".into(),
+                    members: vec![1, 2],
+                    active_members: Some(vec![1, 2]),
+                }],
+                gso_enabled: true,
+                tunnel_gro_enabled: true,
+                tunnel_gro_max_flows: 64,
+            }),
+            pktio_inject_l2: Some(PktIoInjectL2Request {
+                port_id: 1,
+                frame_hex: "ffffffffffff02000000000108060001".into(),
+            }),
             observability: Some(populated_obs_req.clone()),
             forwarding_groups_install: Some(populated_fg_install.clone()),
             forwarding_groups_elig: Some(populated_fg_elig.clone()),
@@ -4484,6 +4509,71 @@ fn wire_invariant_default_specimens() {
     );
     s.insert("lb_vip_stat_wire".into(), dump(&populated_lb_vip_stat));
     s.insert("lb_stats_wire".into(), dump(&populated_lb_stats));
+    let populated_pktio_port = PktIoPortWire {
+        name: "cni0".into(),
+        driver: "memif".into(),
+        port_id: 1,
+        ifindex: 12,
+        socket_path: "/run/xpf/memif/cni0.sock".into(),
+        vnet_hdr: true,
+        gso_enabled: true,
+        mtu: 1500,
+    };
+    let populated_pktio_bond = PktIoBondWire {
+        bond_if_id: 100,
+        name: "ae0".into(),
+        members: vec![1, 2],
+        active_members: Some(vec![1, 2]),
+    };
+    let populated_pktio_port_status = PktIoPortStatusWire {
+        name: "cni0".into(),
+        driver: "memif".into(),
+        port_id: 1,
+        link_up: true,
+        rx_packets: 100,
+        rx_bytes: 12800,
+        tx_packets: 99,
+        tx_bytes: 12600,
+        tx_drops: 1,
+    };
+    let populated_pktio_status = PktIoStatusWire {
+        compiled_drivers: vec!["af_xdp".into(), "af_packet".into(), "memif".into()],
+        active_ports: vec![populated_pktio_port_status.clone()],
+        bonds: vec![populated_pktio_bond.clone()],
+        gso_enabled: true,
+        gso_packets_in: 10,
+        gso_segments_out: 30,
+        gso_errors: 1,
+        tunnel_gro_enabled: true,
+        tunnel_gro_packets_in: 40,
+        tunnel_gro_packets_out: 12,
+        tunnel_gro_coalesced: 28,
+        tunnel_gro_flushes: 5,
+    };
+    s.insert("pkt_io_port_wire".into(), dump(&populated_pktio_port));
+    s.insert("pkt_io_bond_wire".into(), dump(&populated_pktio_bond));
+    s.insert(
+        "pkt_io_inject_l2_request".into(),
+        dump(&PktIoInjectL2Request {
+            port_id: 1,
+            frame_hex: "ffffffffffff02000000000108060001".into(),
+        }),
+    );
+    s.insert(
+        "pkt_io_sync_request".into(),
+        dump(&PktIoSyncRequest {
+            ports: vec![populated_pktio_port],
+            bonds: vec![populated_pktio_bond],
+            gso_enabled: true,
+            tunnel_gro_enabled: true,
+            tunnel_gro_max_flows: 64,
+        }),
+    );
+    s.insert(
+        "pkt_io_port_status_wire".into(),
+        dump(&populated_pktio_port_status),
+    );
+    s.insert("pkt_io_status_wire".into(), dump(&populated_pktio_status));
     s.insert(
         "pcp_filter_wire".into(),
         dump(&PcpFilterWire {
@@ -4663,6 +4753,7 @@ fn wire_invariant_default_specimens() {
             }],
             pcp_sync_imported: 1,
             lb_stats: Some(populated_lb_stats),
+            pktio_status: Some(populated_pktio_status),
             observability: Some(populated_obs_resp.clone()),
             forwarding_groups_stats: Some(populated_fg_stats.clone()),
             tailscale: Some(TailscaleControlResponse {

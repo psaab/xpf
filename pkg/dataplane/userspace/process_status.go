@@ -92,6 +92,9 @@ func (m *Manager) syncSnapshotLocked() error {
 			m.replayPendingGeoIPLocked()
 		}
 		m.replayPendingForwardingGroupsLocked()
+		if m.pktioSyncPending && m.lastPktIOSync != nil {
+			m.replayCachedPktIOLocked()
+		}
 		return nil
 	}
 	// #8597 K82: the catch-up below presupposes the helper is holding a snapshot

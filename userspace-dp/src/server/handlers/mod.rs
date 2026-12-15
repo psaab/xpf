@@ -49,6 +49,7 @@ mod mpls;
 mod neighbors;
 mod observability;
 mod pcp;
+mod pktio;
 mod policy_list;
 mod queue;
 mod rebind;
@@ -713,6 +714,9 @@ pub(crate) fn handle_stream(
             },
             "sync_lb" => lb::sync(&mut guard, request.lb_sync, &mut response),
             "lb_stats" => lb::stats(&guard, &mut response),
+            "sync_pktio" => pktio::sync(&mut guard, request.pktio_sync, &mut response),
+            "pktio_status" => pktio::status(&guard, &mut response),
+            "pktio_inject_l2" => pktio::inject_l2(&guard, request.pktio_inject_l2, &mut response),
             "apply_snapshot" => snapshot::apply(
                 &mut guard,
                 request.snapshot,

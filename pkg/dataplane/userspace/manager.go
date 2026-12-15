@@ -240,6 +240,13 @@ type Manager struct {
 	lastMPLSDynamicRoutes []MplsLabelRouteSnapshot
 	mplsSyncPending       bool
 	mplsDynamicSynced     bool
+	// #19808: crash-recovery NIC journal controller and cached PktIo runtime config.
+	nicJournal       *NICJournalController
+	lastPktIOSync    *PktIOSyncRequest
+	pktioSyncPending bool
+	cniPorts         map[string]PktIOPortWire
+	cniPortIDs       map[string]uint16
+	nextCNIPortID    uint16
 	// sessionInventoryDebtGen is the helper process generation whose complete
 	// peer-owned session inventory has not yet been replayed. A helper restart
 	// starts with an empty table even when the cluster sync transport survives.
@@ -1592,15 +1599,24 @@ func (m *Manager) Close() error {
 func (m *Manager) Teardown() error {
 	m.cutInFlightControlIO()
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.stopLocked()
 	m.clearBindingIfindexViewLocked()
 	m.ingressFastInitialized = false
 	m.localBloomSynced = false
-	if m.bpfShim == nil {
-		return nil
+	shim := m.bpfShim
+	nj := m.nicJournal
+	m.mu.Unlock()
+
+	var err error
+	if shim != nil {
+		err = shim.Teardown()
 	}
-	return m.bpfShim.Teardown()
+	if nj != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		nj.RestoreAllOnShutdownContext(ctx)
+		cancel()
+	}
+	return err
 }
 
 // StopHelperForReset stops the helper process without releasing BPF handles,

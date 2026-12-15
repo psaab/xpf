@@ -677,6 +677,9 @@ pub(in crate::afxdp) struct ForwardingState {
     /// and carried across forwarding rebuilds so live backend syncs take effect
     /// atomically via `ArcSwapOption` without rebuilding `ForwardingState`.
     pub(in crate::afxdp) lb: Option<std::sync::Arc<crate::lb::LbEngine>>,
+    /// #19808: Shared pluggable PktIo/bond/GSO/Tunnel-GRO runtime owned by the
+    /// coordinator (zero locks/allocs on AF_XDP fast path when inactive).
+    pub(in crate::afxdp) pktio: Option<std::sync::Arc<crate::pktio::runtime::PktIoRuntime>>,
     /// #19579: lock-free intent-based weighted forwarding groups engine (shared
     /// across ForwardingState rebuilds via Arc; single Acquire load when unconfigured).
     pub(in crate::afxdp) forwarding_groups:

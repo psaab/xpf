@@ -405,12 +405,26 @@ func (o *LinuxNicOps) ProcStartTime(pid int) (uint64, error) {
 }
 
 func runEthtool(args ...string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), ethtoolTimeout)
+	return runEthtoolContext(context.Background(), args...)
+}
+
+func runEthtoolContext(parent context.Context, args ...string) error {
+	if parent == nil {
+		parent = context.Background()
+	}
+	if err := parent.Err(); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(parent, ethtoolTimeout)
 	defer cancel()
 	return exec.CommandContext(ctx, "ethtool", args...).Run()
 }
 
 func (o *LinuxNicOps) RestoreChannels(ifname string, ch ChannelState) error {
+	return o.RestoreChannelsContext(context.Background(), ifname, ch)
+}
+
+func (o *LinuxNicOps) RestoreChannelsContext(ctx context.Context, ifname string, ch ChannelState) error {
 	if err := ValidateIfname(ifname); err != nil {
 		return err
 	}
@@ -428,10 +442,14 @@ func (o *LinuxNicOps) RestoreChannels(ifname string, ch ChannelState) error {
 	if len(args) == 2 {
 		return nil
 	}
-	return runEthtool(args...)
+	return runEthtoolContext(ctx, args...)
 }
 
 func (o *LinuxNicOps) RestoreRings(ifname string, rings RingState) error {
+	return o.RestoreRingsContext(context.Background(), ifname, rings)
+}
+
+func (o *LinuxNicOps) RestoreRingsContext(ctx context.Context, ifname string, rings RingState) error {
 	if err := ValidateIfname(ifname); err != nil {
 		return err
 	}
@@ -445,10 +463,14 @@ func (o *LinuxNicOps) RestoreRings(ifname string, rings RingState) error {
 	if len(args) == 2 {
 		return nil
 	}
-	return runEthtool(args...)
+	return runEthtoolContext(ctx, args...)
 }
 
 func (o *LinuxNicOps) RestoreFeatures(ifname string, featuresOn []string) error {
+	return o.RestoreFeaturesContext(context.Background(), ifname, featuresOn)
+}
+
+func (o *LinuxNicOps) RestoreFeaturesContext(ctx context.Context, ifname string, featuresOn []string) error {
 	if err := ValidateIfname(ifname); err != nil {
 		return err
 	}
@@ -468,7 +490,7 @@ func (o *LinuxNicOps) RestoreFeatures(ifname string, featuresOn []string) error 
 	if len(args) == 2 {
 		return nil
 	}
-	return runEthtool(args...)
+	return runEthtoolContext(ctx, args...)
 }
 
 func (o *LinuxNicOps) RestorePromisc(ifname string, on bool) error {
@@ -494,4 +516,94 @@ func (o *LinuxNicOps) DetachXDP(ifname string) error {
 		return err
 	}
 	return netlink.LinkSetXdpFd(link, -1)
+}
+
+// LinuxLowerGROOps implements LowerGROOps using ethtool -k / -K on Linux.
+type LinuxLowerGROOps struct{}
+
+// NewLinuxLowerGROOps returns the live Linux LowerGROOps implementation.
+func NewLinuxLowerGROOps() *LinuxLowerGROOps {
+	return &LinuxLowerGROOps{}
+}
+
+// ParseEthtoolFeatures parses `ethtool -k <ifname>` stdout into canonical
+// receive-coalescing feature names (`rx-gro`, `rx-gro-hw`, `rx-lro`).
+func ParseEthtoolFeatures(output string) map[string]FeatureState {
+	out := make(map[string]FeatureState)
+	for _, line := range strings.Split(output, "\n") {
+		idx := strings.IndexByte(line, ':')
+		if idx <= 0 {
+			continue
+		}
+		rawName := strings.TrimSpace(line[:idx])
+		rest := strings.TrimSpace(line[idx+1:])
+		if rest == "" {
+			continue
+		}
+		canon := canonicalGROFeatureName(rawName)
+		if canon == "" {
+			continue
+		}
+		fields := strings.Fields(rest)
+		if len(fields) == 0 {
+			continue
+		}
+		active := fields[0] == "on"
+		changeable := !strings.Contains(rest, "[fixed]")
+		out[canon] = FeatureState{Active: active, Changeable: changeable}
+	}
+	return out
+}
+
+func canonicalGROFeatureName(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "rx-gro", "generic-receive-offload":
+		return "rx-gro"
+	case "rx-gro-hw":
+		return "rx-gro-hw"
+	case "rx-lro", "large-receive-offload":
+		return "rx-lro"
+	default:
+		return ""
+	}
+}
+
+func (o *LinuxLowerGROOps) GetFeatures(ifname string) (map[string]FeatureState, error) {
+	if err := ValidateIfname(ifname); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), ethtoolTimeout)
+	defer cancel()
+	raw, err := exec.CommandContext(ctx, "ethtool", "-k", ifname).Output()
+	if err != nil {
+		return nil, err
+	}
+	return ParseEthtoolFeatures(string(raw)), nil
+}
+
+func (o *LinuxLowerGROOps) SetFeatures(ifname string, features []string, enable bool) error {
+	if err := ValidateIfname(ifname); err != nil {
+		return err
+	}
+	if len(features) == 0 {
+		return nil
+	}
+	state := "off"
+	if enable {
+		state = "on"
+	}
+	args := []string{"-K", ifname}
+	for _, f := range features {
+		if flag, ok := groOffloadFlag[f]; ok {
+			f = flag
+		}
+		if err := validateFeatureName(f); err != nil {
+			continue
+		}
+		args = append(args, f, state)
+	}
+	if len(args) == 2 {
+		return nil
+	}
+	return runEthtool(args...)
 }

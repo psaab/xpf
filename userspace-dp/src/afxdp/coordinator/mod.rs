@@ -464,6 +464,8 @@ pub struct Coordinator {
     pub(crate) neighbors: NeighborManager,
     /// #19580: Shared Maglev L4 load-balancer engine.
     pub(crate) lb: Arc<crate::lb::LbEngine>,
+    /// #19808: Shared pluggable PktIo / bond / GSO / Tunnel-GRO runtime.
+    pub(crate) pktio: Arc<crate::pktio::runtime::PktIoRuntime>,
     /// #7209: shared behind one `Arc` so a session-domain handle can hold the
     /// SAME manager the coordinator mutates through, rather than a snapshot of
     /// it. Every `SessionManager` method already takes `&self` — its maps are
@@ -796,6 +798,8 @@ impl Coordinator {
         forwarding.ipsec_sa = neighbors.ipsec_sa_monitor.store.clone();
         let lb = Arc::new(crate::lb::LbEngine::new());
         forwarding.lb = Some(lb.clone());
+        let pktio = Arc::new(crate::pktio::runtime::PktIoRuntime::new());
+        forwarding.pktio = Some(pktio.clone());
         let forwarding_groups = Arc::new(crate::forwarding_groups::ForwardingGroupEngine::new());
         forwarding.forwarding_groups = forwarding_groups.clone();
         forwarding.tailscale = Arc::clone(&tailscale);
@@ -849,6 +853,7 @@ impl Coordinator {
             cos: SharedCoSState::new(),
             neighbors,
             lb,
+            pktio,
             sessions,
             forwarding,
             fabric_plan_replan_required: false,
@@ -1369,6 +1374,27 @@ impl Coordinator {
     #[inline]
     pub(crate) fn session_domain(&self) -> &crate::afxdp::SessionDomain {
         &self.session_domain
+    }
+
+    pub(crate) fn coalesce_wg_inner_batch(
+        &self,
+        inner_packets: Vec<crate::pktio::PktBuf>,
+    ) -> Vec<crate::pktio::PktBuf> {
+        crate::afxdp::wg::decap::coalesce_wg_inner_batch(&self.forwarding, inner_packets)
+    }
+
+    pub(crate) fn coalesce_wg_inner_batch_with_worker(
+        &self,
+        worker_gro: &mut crate::pktio::runtime::WorkerTunnelGro,
+        inner_packets: Vec<crate::pktio::PktBuf>,
+        out: &mut Vec<crate::pktio::PktBuf>,
+    ) {
+        crate::afxdp::wg::decap::coalesce_wg_inner_batch_with_worker(
+            &self.forwarding,
+            worker_gro,
+            inner_packets,
+            out,
+        )
     }
 
     /// #7209: the peer-synced import verbs, delegated to the session-domain
@@ -2092,6 +2118,7 @@ impl Coordinator {
         // Re-attach the shared SA store & Tailscale runtime: the default above drops them.
         self.forwarding.ipsec_sa = self.neighbors.ipsec_sa_monitor.store.clone();
         self.forwarding.lb = Some(self.lb.clone());
+        self.forwarding.pktio = Some(self.pktio.clone());
         self.forwarding.forwarding_groups = self.forwarding_groups.clone();
         self.forwarding.tailscale = Arc::clone(&self.tailscale);
         // #6592: reset BOTH halves before the single worker-visible publish.

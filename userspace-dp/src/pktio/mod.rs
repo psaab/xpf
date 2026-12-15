@@ -13,6 +13,7 @@ pub(crate) mod dpdk;
 pub(crate) mod gso;
 pub(crate) mod memif;
 pub(crate) mod mlx5;
+pub(crate) mod runtime;
 pub(crate) mod tunnel_gro;
 pub(crate) mod vhostuser;
 

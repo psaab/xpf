@@ -375,6 +375,7 @@ func (m *Manager) Compile(cfg *config.Config) (*dataplane.CompileResult, error) 
 		if protocolErr != nil {
 			return protocolErr
 		}
+		m.journalBeforeCompileAttach(preflightSnapshot)
 		snapshotPreflightDone = true
 		return nil
 	}
@@ -413,6 +414,7 @@ func (m *Manager) Compile(cfg *config.Config) (*dataplane.CompileResult, error) 
 	if err != nil {
 		return nil, fmt.Errorf("userspace: build config snapshot: %w", err)
 	}
+	m.reconcileNICJournalAfterCompile(snap)
 	stampCaptureAuthority(snap, epochProvider)
 	snap.partialUpdateEpoch = partialEpoch
 	// The daemon stages provenance immediately before this Compile call, while
@@ -1540,6 +1542,8 @@ func (m *Manager) syncInterfaceAttachments(result *dataplane.CompileResult, snap
 			detachErrs = append(detachErrs,
 				fmt.Errorf("detach XDP from obsolete ifindex %d: %w", ifindex, err))
 			failed[ifindex] = struct{}{}
+		} else {
+			m.releaseNICJournalByIfindex(ifindex)
 		}
 	}
 	tcLinks := m.bpfShim.TCLinks()
