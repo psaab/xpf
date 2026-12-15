@@ -551,3 +551,116 @@ fn pba_ha_lease_replication_preserves_ownership_hitlessly() {
     assert!(p1_after < reassigned.port_low || p1_after > reassigned.port_high);
     assert!(standby.audit_consistency("cgnat").is_empty());
 }
+
+#[test]
+fn audit_consistency_excludes_address_only_flows_but_catches_missing_pat_bit_19843() {
+    use std::sync::Arc;
+    let v4_ip = Ipv4Addr::new(203, 0, 113, 20);
+    let v4_ips = [v4_ip];
+    let pool_ip = IpAddr::V4(v4_ip);
+    let alloc = PortAllocator::new_with_pba_ips(
+        Arc::from([pool_ip]),
+        1024,
+        2047,
+        PbaConfig::default(),
+    );
+
+    // 1. Valid address-only (port no-translation) TCP flow: consumes no bitmap port.
+    let addr_only_flow = SourceNatFlowKey {
+        protocol: 6,
+        src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 1, 10)),
+        src_port: 41000,
+        dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
+        dst_port: 443,
+        routing_scope: 0,
+    };
+    let addr_only_tuple = alloc
+        .reserve_address_only_roundrobin(
+            addr_only_flow,
+            PoolAddressFamily::V4(&v4_ips),
+            0,
+            0,
+            false,
+            NatHolder::Untracked,
+        )
+        .expect("address-only allocation succeeds");
+    assert_eq!(addr_only_tuple.ip, pool_ip);
+    assert_eq!(addr_only_tuple.port, 41000);
+
+    let sum_addr_only = alloc.audit_consistency("addr-only-pool");
+    assert_eq!(sum_addr_only.live_flows, 1);
+    assert_eq!(sum_addr_only.allocated_ports, 0);
+    assert!(
+        sum_addr_only.violations.is_empty(),
+        "valid address-only flow must not report audit drift: {:?}",
+        sum_addr_only.violations
+    );
+
+    // 2. Add a normal bitmap-backed PAT flow alongside the address-only flow.
+    let pat_flow = SourceNatFlowKey {
+        protocol: 6,
+        src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 1, 11)),
+        src_port: 41001,
+        dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 11)),
+        dst_port: 443,
+        routing_scope: 0,
+    };
+    let pat_tuple = alloc
+        .allocate(&AllocRequest {
+            flow: pat_flow,
+            family_addresses: PoolAddressFamily::V4(&v4_ips),
+            family_offset: 0,
+            address_persistent: false,
+            persistent: None,
+            now_ns: 1_000_000_000,
+            holder: NatHolder::Untracked,
+            egress_scope: 0,
+            mint_from_zone: Some("trust"),
+            pcp_scope: None,
+            excluded: None,
+        })
+        .expect("PAT allocation succeeds");
+    let sum_mixed = alloc.audit_consistency("addr-only-pool");
+    assert_eq!(sum_mixed.live_flows, 2);
+    assert_eq!(sum_mixed.allocated_ports, 1);
+    assert!(
+        sum_mixed.violations.is_empty(),
+        "mixed address-only + PAT pool must be consistent: {:?}",
+        sum_mixed.violations
+    );
+
+    // 3. Corrupt the PAT flow's occupancy bit while both flows remain live:
+    //    audit MUST still detect the missing bitmap-backed PAT occupancy.
+    assert!(alloc.shared.occupancy[0].free_no_recycle(pat_tuple.port));
+    let sum_corrupt = alloc.audit_consistency("addr-only-pool");
+    assert_eq!(sum_corrupt.live_flows, 2);
+    assert_eq!(sum_corrupt.allocated_ports, 0);
+    assert_eq!(sum_corrupt.violations.len(), 1);
+    assert_eq!(
+        sum_corrupt.violations[0].check,
+        "allocator-live-exceeds-occupied"
+    );
+    assert_eq!(sum_corrupt.violations[0].pool_name, "addr-only-pool");
+    assert_eq!(
+        sum_corrupt.violations[0].object,
+        NatAuditObjectKey::PoolAggregate
+    );
+    assert!(
+        sum_corrupt.violations[0]
+            .detail
+            .contains("bitmap_backed_flows=1"),
+        "expected bitmap_backed_flows=1 in detail, got: {}",
+        sum_corrupt.violations[0].detail
+    );
+
+    // Re-reserve the bit and release both flows cleanly -> counts return to 0.
+    assert!(alloc.shared.occupancy[0].reserve(pat_tuple.port));
+    assert!(alloc.release_flow(pat_flow, pat_tuple, 1_000_000_000, NatHolder::Untracked));
+    assert!(alloc.release_flow(
+        addr_only_flow,
+        addr_only_tuple,
+        1_000_000_000,
+        NatHolder::Untracked
+    ));
+    assert_eq!(alloc.shared.flows.counts(), (0, 0));
+}

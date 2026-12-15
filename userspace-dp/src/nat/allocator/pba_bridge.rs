@@ -782,7 +782,9 @@ impl PortAllocator {
 
     /// Audit live allocator + PBA invariants (`show security nat consistency`).
     pub(crate) fn audit_consistency(&self, pool_name: &str) -> AllocatorAuditSummary {
-        let live_flows = self.shared.flows.len() as u64;
+        let (live_flows, bitmap_backed_flows) = self.shared.flows.counts();
+        let live_flows = live_flows as u64;
+        let bitmap_backed_flows = bitmap_backed_flows as u64;
         let mut allocated_ports = 0u64;
         for occ in &self.shared.occupancy {
             allocated_ports += occ.occupied_count() as u64;
@@ -791,18 +793,21 @@ impl PortAllocator {
         let pba_snap = self.shared.pba.snapshot();
         let mut violations = self.shared.pba.audit_consistency(pool_name);
         let has_overload = self.shared.pba.config().effective_overload_factor() > 1;
+        // #19843: compare only bitmap-backed PAT flow obligations against
+        // occupied bitmap ports; address-only (port no-translation) flows
+        // hold reverse-identity tokens without claiming a port bitmap bit.
         if !has_overload
             && !self.shared.pba.is_enabled()
             && pcp_pins == 0
-            && live_flows > allocated_ports
+            && bitmap_backed_flows > allocated_ports
         {
             violations.push(NatAuditViolation {
                 check: "allocator-live-exceeds-occupied".to_string(),
                 pool_name: pool_name.to_string(),
                 object: NatAuditObjectKey::PoolAggregate,
                 detail: format!(
-                    "live_flows={} > occupied_ports={}",
-                    live_flows, allocated_ports
+                    "bitmap_backed_flows={} (live_flows={}) > occupied_ports={}",
+                    bitmap_backed_flows, live_flows, allocated_ports
                 ),
             });
         }

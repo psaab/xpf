@@ -46,7 +46,7 @@ use crate::sharded::ShardedMap;
 #[cfg(test)]
 use crate::sharded::shard_index_with_seed;
 use rustc_hash::FxHashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 pub(in crate::nat::allocator) const LIVE_SHARDS: usize = 16;
@@ -73,7 +73,10 @@ pub(in crate::nat::allocator) struct LiveFlowMap {
     pub(in crate::nat::allocator) shards: ShardedMap<SourceNatFlowKey, Mutex<LiveFlowShard>, LIVE_SHARDS>,
     // Kimi #17269: the cross-worker node-wide counters get the same
     // 128-byte isolation as the shards (issue requires padding them too).
-    pub(in crate::nat::allocator) count: crate::sharded::PaddedShard<AtomicUsize>,
+    // #19843: lower 32 bits track total live flows; upper 32 bits track
+    // bitmap-backed (non-address-only) flows so `audit_consistency` reads
+    // both atomically with zero extra fast-path atomics or cache lines.
+    pub(in crate::nat::allocator) count: crate::sharded::PaddedShard<AtomicU64>,
     /// Fold 2: shared atomic admission counter (see module doc).
     /// Incremented ONLY by `admit_one`, decremented ONLY by a
     /// successful record removal (`remove_in_shard`) or an
@@ -89,12 +92,51 @@ impl Default for LiveFlowMap {
 }
 
 impl LiveFlowMap {
+    const COUNT_MASK: u64 = 0xffff_ffff;
+    const BITMAP_BACKED_UNIT: u64 = 1u64 << 32;
+
     pub(in crate::nat::allocator) fn new() -> Self {
         Self {
             shards: ShardedMap::new(),
-            count: crate::sharded::PaddedShard::new(AtomicUsize::new(0)),
+            count: crate::sharded::PaddedShard::new(AtomicU64::new(0)),
             admission: crate::sharded::PaddedShard::new(AtomicUsize::new(0)),
         }
+    }
+
+    #[inline]
+    fn record_insert(&self, prev: Option<LiveAllocation>, alloc: LiveAllocation) {
+        match prev {
+            None => {
+                let delta = if alloc.address_only {
+                    1u64
+                } else {
+                    Self::BITMAP_BACKED_UNIT | 1u64
+                };
+                self.count.get().fetch_add(delta, Ordering::Relaxed);
+            }
+            Some(old) if old.address_only != alloc.address_only => {
+                if alloc.address_only {
+                    self.count
+                        .get()
+                        .fetch_sub(Self::BITMAP_BACKED_UNIT, Ordering::Relaxed);
+                } else {
+                    self.count
+                        .get()
+                        .fetch_add(Self::BITMAP_BACKED_UNIT, Ordering::Relaxed);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    #[inline]
+    fn record_remove(&self, removed: LiveAllocation) {
+        let delta = if removed.address_only {
+            1u64
+        } else {
+            Self::BITMAP_BACKED_UNIT | 1u64
+        };
+        self.count.get().fetch_sub(delta, Ordering::Relaxed);
     }
 
     /// Current admission-counter value (test seam: proves the
@@ -149,7 +191,16 @@ impl LiveFlowMap {
     }
 
     pub(in crate::nat::allocator) fn len(&self) -> usize {
-        self.count.get().load(Ordering::Relaxed)
+        (self.count.get().load(Ordering::Relaxed) & Self::COUNT_MASK) as usize
+    }
+
+    /// Atomic snapshot of `(total_live_flows, bitmap_backed_flows)` (#19843).
+    pub(in crate::nat::allocator) fn counts(&self) -> (usize, usize) {
+        let packed = self.count.get().load(Ordering::Relaxed);
+        (
+            (packed & Self::COUNT_MASK) as usize,
+            (packed >> 32) as usize,
+        )
     }
 
     /// Exact-cap admission under a HELD shard guard (fold 2):
@@ -166,7 +217,8 @@ impl LiveFlowMap {
         max_tracked: usize,
     ) -> bool {
         if shard.map.contains_key(&flow) {
-            shard.map.insert(flow, alloc);
+            let prev = shard.map.insert(flow, alloc);
+            self.record_insert(prev, alloc);
             return true;
         }
         if !self.admit_one(max_tracked) {
@@ -191,9 +243,7 @@ impl LiveFlowMap {
     ) {
         let prev = shard.map.insert(flow, alloc);
         debug_assert!(prev.is_none(), "admitted insert must be a new key");
-        if prev.is_none() {
-            self.count.get().fetch_add(1, Ordering::Relaxed);
-        }
+        self.record_insert(prev, alloc);
     }
 
     /// Counted shard write guard for the #4800/#17036 flow-shard
@@ -225,9 +275,7 @@ impl LiveFlowMap {
         alloc: LiveAllocation,
     ) -> Option<LiveAllocation> {
         let prev = shard.map.insert(flow, alloc);
-        if prev.is_none() {
-            self.count.get().fetch_add(1, Ordering::Relaxed);
-        }
+        self.record_insert(prev, alloc);
         prev
     }
 
@@ -240,8 +288,8 @@ impl LiveFlowMap {
         flow: &SourceNatFlowKey,
     ) -> Option<LiveAllocation> {
         let prev = shard.map.remove(flow);
-        if prev.is_some() {
-            self.count.get().fetch_sub(1, Ordering::Relaxed);
+        if let Some(removed) = prev {
+            self.record_remove(removed);
             self.admission.get().fetch_sub(1, Ordering::Relaxed);
         }
         prev

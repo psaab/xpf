@@ -900,3 +900,58 @@ fn pba_import_indexes_first_eligible_pool_once_per_batch_19847() {
         );
     }
 }
+
+#[test]
+fn nat_audit_reports_consistent_for_address_only_no_translation_pool_19843() {
+    let mut coord = Coordinator::new();
+    let snap = SourceNATRuleSnapshot {
+        rule_set: "rs-notrans".into(),
+        name: "r-notrans".into(),
+        from_zone: "trust".into(),
+        to_zone: "untrust".into(),
+        pool_name: "notrans-pool".into(),
+        pool_addresses: vec!["203.0.113.30/32".into()],
+        port_low: 1024,
+        port_high: 2047,
+        pool_no_translation: true,
+        ..Default::default()
+    };
+    coord.forwarding.source_nat_rules = parse_source_nat_rules(&[snap]);
+    let iface_allocs = InterfaceNatAllocators::default();
+    let scope = NatScopeCtx::default();
+    let mut counter = None;
+    let SourceNatLookup::Matched(nat) = match_source_nat_result_for_tuple(
+        &iface_allocs,
+        &coord.forwarding.source_nat_rules,
+        &scope,
+        "trust",
+        "untrust",
+        IpAddr::V4(Ipv4Addr::new(10, 0, 2, 10)),
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+        Some(6),
+        45000,
+        443,
+        None,
+        None,
+        1_000_000_000,
+        false,
+        false,
+        NatHolder::Untracked,
+        &mut counter,
+    ) else {
+        panic!("no-translation pool SNAT lookup failed");
+    };
+    assert_eq!(nat.rewrite_src, Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 30))));
+    assert_eq!(nat.rewrite_src_port, None);
+
+    let report = coord.audit_nat_consistency();
+    assert!(
+        report.consistent,
+        "address-only no-translation pool must report consistent: {:?}",
+        report.violations
+    );
+    assert_eq!(report.pools_audited, 1);
+    assert_eq!(report.active_sessions, 1);
+    assert_eq!(report.allocated_ports, 0);
+    assert!(report.violations.is_empty());
+}
