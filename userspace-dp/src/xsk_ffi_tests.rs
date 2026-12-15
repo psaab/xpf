@@ -1666,3 +1666,114 @@ fn device_queue_fill_free_reports_available_and_exhausted_slots() {
     }
     assert_eq!(dq.fill_free(8), 2);
 }
+
+#[test]
+fn write_tx_insert_does_not_overconsume_iterator_19853() {
+    let mut tx = RingTx::new_for_test(-1, 8);
+    // Advance producer near ring end so subsequent inserts wrap around 8 slots.
+    {
+        let mut w = tx.transmit(6);
+        assert_eq!(w.insert((0..6u64).map(desc)), 6);
+        w.commit();
+    }
+    unsafe {
+        *tx.ring.consumer = (*tx.ring.consumer).wrapping_add(6);
+    }
+
+    // Partial capacity: 2-slot reservation offered 3 descriptors consumes only 2.
+    let base;
+    let mut partial_it = [desc(0x101), desc(0x102), desc(0x103)].into_iter();
+    {
+        let mut w = tx.transmit(2);
+        base = w.base_idx;
+        assert_eq!(w.reserved, 2);
+        assert_eq!(w.insert(&mut partial_it), 2);
+        assert_eq!(w.written, 2);
+        // Zero remaining capacity must consume zero elements from a fresh iterator.
+        let mut zero_it = [desc(0x201), desc(0x202)].into_iter();
+        assert_eq!(w.insert(&mut zero_it), 0);
+        assert_eq!(zero_it.next().map(|d| d.addr), Some(0x201));
+        assert_eq!(zero_it.next().map(|d| d.addr), Some(0x202));
+        w.commit();
+    }
+    // The 3rd element from the partial insert remains unconsumed for retry.
+    assert_eq!(partial_it.next().map(|d| d.addr), Some(0x103));
+    assert!(partial_it.next().is_none());
+    // Committed slots reflect wrapping indices (slots 6 and 7).
+    assert_eq!(tx_slot(&tx.ring, base).addr, 0x101);
+    assert_eq!(tx_slot(&tx.ring, base.wrapping_add(1)).addr, 0x102);
+
+    // Exact capacity + append across wrap boundary (slots 0 and 1).
+    let base2;
+    let mut exact_it = [desc(0x301), desc(0x302)].into_iter();
+    let mut append_it = [desc(0x303), desc(0x304)].into_iter();
+    {
+        let mut w = tx.transmit(3);
+        base2 = w.base_idx;
+        assert_eq!(w.insert(&mut exact_it), 2);
+        assert_eq!(w.insert(&mut append_it), 1);
+        assert_eq!(w.written, 3);
+        w.commit();
+    }
+    assert!(exact_it.next().is_none());
+    assert_eq!(append_it.next().map(|d| d.addr), Some(0x304));
+    assert_eq!(tx_slot(&tx.ring, base2).addr, 0x301);
+    assert_eq!(tx_slot(&tx.ring, base2.wrapping_add(1)).addr, 0x302);
+    assert_eq!(tx_slot(&tx.ring, base2.wrapping_add(2)).addr, 0x303);
+}
+
+#[test]
+fn write_fill_insert_does_not_overconsume_iterator_19853() {
+    let mut dq = DeviceQueue::new_for_test(-1, 8);
+    // Advance producer near ring end so subsequent inserts wrap around 8 slots.
+    {
+        let mut w = dq.fill(6);
+        assert_eq!(w.insert(0..6u64), 6);
+        w.commit();
+    }
+    unsafe {
+        let cons = dq.rings.fill_mut().consumer;
+        *cons = (*cons).wrapping_add(6);
+    }
+
+    // Partial capacity: 2-slot reservation offered 3 offsets consumes only 2.
+    let base;
+    let mut partial_it = [0x1000u64, 0x2000, 0x3000].into_iter();
+    {
+        let mut w = dq.fill(2);
+        base = w.base_idx;
+        assert_eq!(w.reserved, 2);
+        assert_eq!(w.insert(&mut partial_it), 2);
+        assert_eq!(w.written, 2);
+        // Zero remaining capacity consumes nothing.
+        let mut zero_it = [0x4000u64, 0x5000].into_iter();
+        assert_eq!(w.insert(&mut zero_it), 0);
+        assert_eq!(zero_it.next(), Some(0x4000));
+        assert_eq!(zero_it.next(), Some(0x5000));
+        w.commit();
+    }
+    assert_eq!(partial_it.next(), Some(0x3000));
+    assert_eq!(partial_it.next(), None);
+    let ring = dq.rings.fill();
+    assert_eq!(fill_slot(ring, base), 0x1000);
+    assert_eq!(fill_slot(ring, base.wrapping_add(1)), 0x2000);
+
+    // Exact capacity + append across wrap boundary.
+    let base2;
+    let mut exact_it = [0x6000u64, 0x7000].into_iter();
+    let mut append_it = [0x8000u64, 0x9000].into_iter();
+    {
+        let mut w = dq.fill(3);
+        base2 = w.base_idx;
+        assert_eq!(w.insert(&mut exact_it), 2);
+        assert_eq!(w.insert(&mut append_it), 1);
+        assert_eq!(w.written, 3);
+        w.commit();
+    }
+    assert_eq!(exact_it.next(), None);
+    assert_eq!(append_it.next(), Some(0x9000));
+    let ring = dq.rings.fill();
+    assert_eq!(fill_slot(ring, base2), 0x6000);
+    assert_eq!(fill_slot(ring, base2.wrapping_add(1)), 0x7000);
+    assert_eq!(fill_slot(ring, base2.wrapping_add(2)), 0x8000);
+}

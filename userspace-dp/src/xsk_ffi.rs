@@ -1215,10 +1215,7 @@ impl WriteTx<'_> {
     pub fn insert(&mut self, it: impl Iterator<Item = XdpDesc>) -> u32 {
         let remaining = self.reserved.saturating_sub(self.written);
         let mut n = 0u32;
-        for desc in it {
-            if n >= remaining {
-                break;
-            }
+        for desc in it.take(remaining as usize) {
             let idx = self.base_idx.wrapping_add(self.written).wrapping_add(n);
             unsafe {
                 bridge_xsk_tx_desc_set(self.ring, idx, desc.addr, desc.len, desc.options);
@@ -1287,10 +1284,7 @@ impl WriteFill<'_> {
     pub fn insert(&mut self, it: impl Iterator<Item = u64>) -> u32 {
         let remaining = self.reserved.saturating_sub(self.written);
         let mut n = 0u32;
-        for addr in it {
-            if n >= remaining {
-                break;
-            }
+        for addr in it.take(remaining as usize) {
             let idx = self.base_idx.wrapping_add(self.written).wrapping_add(n);
             unsafe { bridge_xsk_fill_addr_set(self.ring, idx, addr) };
             n += 1;
