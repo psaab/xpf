@@ -208,3 +208,142 @@ func TestRustScannerWrapped20TypeStructRetainsWatchTag19836(t *testing.T) {
 		})
 	}
 }
+
+// TestRustScannerOneTupleWithNestedGenericComma19836 pins that a 1-tuple
+// wrapping a multi-arg generic `(HashMap<u32, u64>,)` keeps its trailing comma
+// (staying distinct from `(HashMap<u32, u64>)`) while single-line and wrapped
+// forms of `(HashMap<u32, u64>,)` canonicalize identically.
+func TestRustScannerOneTupleWithNestedGenericComma19836(t *testing.T) {
+	dir := t.TempDir()
+	src := `pub struct TupleEdge {
+    pub one_tuple_single: (HashMap<u32, u64>,),
+    pub one_tuple_wrapped: (
+        HashMap<
+            u32,
+            u64,
+        >,
+    ),
+    pub paren_group: (HashMap<u32, u64>),
+    pub two_tuple_single: (HashMap<u32, u64>, HashMap<u32, u64>),
+    pub two_tuple_wrapped: (
+        HashMap<u32, u64>,
+        HashMap<u32, u64>,
+    ),
+    pub shift_one_tuple: (Option<[u8; 1 << 4]>,),
+    pub shift_paren: (Option<[u8; 1 << 4]>),
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "t.rs"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := RustStructs(dir, func(string) bool { return true })
+	if err != nil {
+		t.Fatalf("RustStructs: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("want 1 struct, got %+v", rows)
+	}
+	// 7 fields, 5 distinct types:
+	//   1. (HashMap<u32, u64>,)  [one_tuple_single + one_tuple_wrapped]
+	//   2. (HashMap<u32, u64>)   [paren_group]
+	//   3. (HashMap<u32, u64>, HashMap<u32, u64>) [two_tuple_single + two_tuple_wrapped]
+	//   4. (Option<[u8; 1<<4]>,) [shift_one_tuple]
+	//   5. (Option<[u8; 1<<4]>)  [shift_paren]
+	if rows[0].Fields != 7 || rows[0].DistinctTypes != 5 {
+		t.Fatalf("got %d fields / %d types, want 7 fields / 5 distinct types",
+			rows[0].Fields, rows[0].DistinctTypes)
+	}
+}
+
+// TestRustScannerConstGenericHeaderBlocksAndAsyncFn19836 pins that const
+// generic `{ ... }` expressions in struct headers and `where` clauses (inside
+// `<...>` or `[...]`), tuple structs with const generic blocks, preceding
+// `<` expressions in `const` items, and `AsyncFn*` trait bounds all scan
+// accurately without truncating brace structs or emitting phantom tuple rows.
+func TestRustScannerConstGenericHeaderBlocksAndAsyncFn19836(t *testing.T) {
+	dir := t.TempDir()
+	src := `const X: bool = 1 < 2;
+
+pub struct Tuple<const N: usize = { 4 }>(pub [u8; N]);
+
+pub struct Buffer<const N: usize = { 16 * 1024 }> {
+    pub data: [u8; N],
+    pub len: usize,
+}
+
+pub struct Checked<const N: usize>
+where
+    ConstAssert<{ N > 0 }>: True,
+{
+    pub value: [u8; N],
+    pub flag: bool,
+}
+
+pub struct Guarded<const N: usize>
+where
+    [u8; { N + 1 }]: Default,
+{
+    pub buf: [u8; N],
+}
+
+pub struct WithDefault<T = [u8; { 1 + 2 }]> {
+    pub inner: T,
+}
+
+pub struct AsyncCallbacks {
+    pub a_single: Box<dyn AsyncFn(u32) -> bool>,
+    pub a_wrapped: Box<
+        dyn AsyncFn(
+            u32,
+        ) -> bool,
+    >,
+    pub m_single: Box<dyn AsyncFnMut(u32) -> bool>,
+    pub m_wrapped: Box<
+        dyn AsyncFnMut(
+            u32,
+        ) -> bool,
+    >,
+    pub o_single: Box<dyn AsyncFnOnce(u32) -> bool>,
+    pub o_wrapped: Box<
+        dyn AsyncFnOnce(
+            u32,
+        ) -> bool,
+    >,
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "const_generic.rs"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := RustStructs(dir, func(string) bool { return true })
+	if err != nil {
+		t.Fatalf("RustStructs: %v", err)
+	}
+	byName := make(map[string]StructRow, len(rows))
+	for _, r := range rows {
+		byName[r.Name] = r
+	}
+	if _, leaked := byName["Tuple"]; leaked {
+		t.Fatalf("tuple struct with const-generic block leaked into rows: %+v", byName["Tuple"])
+	}
+	want := map[string]struct{ fields, types int }{
+		"Buffer":         {2, 2},
+		"Checked":        {2, 2},
+		"Guarded":        {1, 1},
+		"WithDefault":    {1, 1},
+		"AsyncCallbacks": {6, 3},
+	}
+	if len(byName) != len(want) {
+		t.Fatalf("got %d structs (%+v), want %d", len(byName), rows, len(want))
+	}
+	for name, w := range want {
+		got, ok := byName[name]
+		if !ok {
+			t.Errorf("missing struct %s", name)
+			continue
+		}
+		if got.Fields != w.fields || got.DistinctTypes != w.types {
+			t.Errorf("%s: got %d fields / %d types, want %d / %d",
+				name, got.Fields, got.DistinctTypes, w.fields, w.types)
+		}
+	}
+}

@@ -137,10 +137,11 @@ audit_is_audited_path() {
         *.c)  roots="$AUDIT_ROOTS_C" ;;
         *)    return 1 ;;
     esac
-    # Root test first: it is a shell builtin, while audit_is_excluded
-    # spawns a grep. A caller feeds this every untracked path in the tree
-    # (`git ls-files --others`), most of which live nowhere near an audit
-    # root, so the cheap test has to be the one that rejects them.
+    # Root test first: a shell `case` prefix glob is cheaper than the full
+    # ERE alternation in audit_is_excluded. A caller feeds this every
+    # untracked path in the tree (`git ls-files -z --others`), most of which
+    # live nowhere near an audit root, so the cheap prefix check rejects them
+    # first.
     for root in $roots; do
         case "$p" in
             "$root"/*)

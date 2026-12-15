@@ -62,6 +62,26 @@ func scanRustStructs(src []byte, rel string) []StructRow {
 	depth := 0
 	parenDepth := 0
 	bracketDepth := 0
+	angleDepth := 0
+	var angleStack []int
+
+	pushAngle := func() {
+		angleStack = append(angleStack, angleDepth)
+		angleDepth = 0
+	}
+	popAngle := func() {
+		if n := len(angleStack); n > 0 {
+			angleDepth = angleStack[n-1]
+			angleStack = angleStack[:n-1]
+		} else {
+			angleDepth = 0
+		}
+	}
+	resetHeader := func() {
+		headerBuf.Reset()
+		angleDepth = 0
+		angleStack = angleStack[:0]
+	}
 
 	for i := 0; i < len(src); {
 		b := src[i]
@@ -83,7 +103,7 @@ func scanRustStructs(src []byte, rel string) []StructRow {
 			continue
 		}
 		// Top-level outer/inner attributes (#[...] / #![...]).
-		if depth == 0 && parenDepth == 0 && bracketDepth == 0 && b == '#' {
+		if depth == 0 && parenDepth == 0 && bracketDepth == 0 && angleDepth == 0 && b == '#' {
 			if end, ok := skipRustAttribute(src, i); ok {
 				headerBuf.WriteByte(' ')
 				i = end
@@ -117,10 +137,20 @@ func scanRustStructs(src []byte, rel string) []StructRow {
 				continue
 			}
 		}
+		// Arrows `->` and `=>` contain `>` but are NOT closing angle brackets.
+		if (b == '-' || b == '=') && i+1 < len(src) && src[i+1] == '>' {
+			if depth == 0 {
+				headerBuf.WriteByte(b)
+				headerBuf.WriteByte('>')
+			}
+			i += 2
+			continue
+		}
 
 		switch b {
 		case '(':
 			if depth == 0 {
+				pushAngle()
 				parenDepth++
 				headerBuf.WriteByte(b)
 			}
@@ -129,12 +159,14 @@ func scanRustStructs(src []byte, rel string) []StructRow {
 			if depth == 0 {
 				if parenDepth > 0 {
 					parenDepth--
+					popAngle()
 				}
 				headerBuf.WriteByte(b)
 			}
 			i++
 		case '[':
 			if depth == 0 {
+				pushAngle()
 				bracketDepth++
 				headerBuf.WriteByte(b)
 			}
@@ -143,21 +175,36 @@ func scanRustStructs(src []byte, rel string) []StructRow {
 			if depth == 0 {
 				if bracketDepth > 0 {
 					bracketDepth--
+					popAngle()
+				}
+				headerBuf.WriteByte(b)
+			}
+			i++
+		case '<':
+			if depth == 0 {
+				angleDepth++
+				headerBuf.WriteByte(b)
+			}
+			i++
+		case '>':
+			if depth == 0 {
+				if angleDepth > 0 {
+					angleDepth--
 				}
 				headerBuf.WriteByte(b)
 			}
 			i++
 		case ';':
 			if depth == 0 && parenDepth == 0 && bracketDepth == 0 {
-				headerBuf.Reset()
+				resetHeader()
 			} else if depth == 0 {
 				headerBuf.WriteByte(b)
 			}
 			i++
 		case '{':
-			if depth == 0 && parenDepth == 0 && bracketDepth == 0 {
+			if depth == 0 && parenDepth == 0 && bracketDepth == 0 && angleDepth == 0 {
 				name, ok := rustStructHeader(headerBuf.String())
-				headerBuf.Reset()
+				resetHeader()
 				if ok {
 					nextIdx, fields, types := parseRustStructBody(src, i+1)
 					rows = append(rows, StructRow{
@@ -169,9 +216,13 @@ func scanRustStructs(src []byte, rel string) []StructRow {
 					i = nextIdx
 					continue
 				}
+				pushAngle()
 				depth++
 				i++
 			} else {
+				if depth == 0 {
+					pushAngle()
+				}
 				depth++
 				i++
 			}
@@ -179,7 +230,10 @@ func scanRustStructs(src []byte, rel string) []StructRow {
 			if depth > 0 {
 				depth--
 				if depth == 0 {
-					headerBuf.Reset()
+					popAngle()
+					if parenDepth == 0 && bracketDepth == 0 && angleDepth == 0 {
+						resetHeader()
+					}
 				}
 			}
 			i++
@@ -422,6 +476,15 @@ func rustField(decl string) (string, string, bool) {
 	return name, typ, true
 }
 
+func isRustFnKeyword(tok string) bool {
+	switch tok {
+	case "fn", "Fn", "FnMut", "FnOnce", "AsyncFn", "AsyncFnMut", "AsyncFnOnce":
+		return true
+	default:
+		return false
+	}
+}
+
 // canonicalizeRustType normalizes whitespace and formatting-only trailing
 // commas in a Rust type so single-line and rustfmt-wrapped writings of the
 // same type hash to the exact same key (#19836).
@@ -431,31 +494,52 @@ func canonicalizeRustType(raw string) string {
 		return ""
 	}
 
-	// Pass 1: drop formatting-only trailing commas before `>`, `]`, and
-	// multi-element / fn-arg `)`. A 1-tuple `(T,)` keeps its comma because
-	// removing it would conflate `(T,)` with parenthesized `T`.
-	type parenFrame struct {
+	// Pass 1: track all nested delimiters (`(`, `[`, `{`, `<`) on a unified
+	// stack so commas inside nested generics/arrays/blocks never increment an
+	// enclosing tuple's comma count. Drop formatting-only trailing commas
+	// before `>`, `]`, and multi-element / fn-arg `)`, while keeping the
+	// load-bearing comma in a 1-tuple `(T,)`.
+	type delimFrame struct {
+		open     string
 		isFnArgs bool
 		commas   int
 	}
-	var parenStack []parenFrame
+	var stack []delimFrame
+	popHard := func(open string) {
+		for j := len(stack) - 1; j >= 0; j-- {
+			if stack[j].open == open {
+				stack = stack[:j]
+				return
+			}
+			if stack[j].open != "<" {
+				return
+			}
+		}
+	}
 	kept := make([]string, 0, len(toks))
 
 	for i, tok := range toks {
 		switch tok {
 		case "(":
-			isFn := false
-			if len(kept) > 0 {
-				switch kept[len(kept)-1] {
-				case "fn", "Fn", "FnMut", "FnOnce":
-					isFn = true
-				}
-			}
-			parenStack = append(parenStack, parenFrame{isFnArgs: isFn})
+			isFn := len(kept) > 0 && isRustFnKeyword(kept[len(kept)-1])
+			stack = append(stack, delimFrame{open: "(", isFnArgs: isFn})
 			kept = append(kept, tok)
-		case ")":
-			if len(parenStack) > 0 {
-				parenStack = parenStack[:len(parenStack)-1]
+		case ")", "]", "}":
+			switch tok {
+			case ")":
+				popHard("(")
+			case "]":
+				popHard("[")
+			case "}":
+				popHard("{")
+			}
+			kept = append(kept, tok)
+		case "[", "{", "<":
+			stack = append(stack, delimFrame{open: tok})
+			kept = append(kept, tok)
+		case ">":
+			if len(stack) > 0 && stack[len(stack)-1].open == "<" {
+				stack = stack[:len(stack)-1]
 			}
 			kept = append(kept, tok)
 		case ",":
@@ -463,15 +547,20 @@ func canonicalizeRustType(raw string) string {
 			if i+1 < len(toks) {
 				next = toks[i+1]
 			}
-			if next == ">" || next == "]" {
-				continue
-			}
-			if len(parenStack) > 0 {
-				top := &parenStack[len(parenStack)-1]
+			if len(stack) > 0 {
+				top := &stack[len(stack)-1]
 				top.commas++
-				if next == ")" && (top.isFnArgs || top.commas > 1) {
+				if top.open == "<" && next == ">" {
 					continue
 				}
+				if top.open == "[" && next == "]" {
+					continue
+				}
+				if top.open == "(" && next == ")" && (top.isFnArgs || top.commas > 1) {
+					continue
+				}
+			} else if next == ">" || next == "]" {
+				continue
 			}
 			kept = append(kept, tok)
 		default:
@@ -528,11 +617,12 @@ func rustTypeNeedsSpace(prev, cur string) bool {
 			return false
 		}
 	}
-	// `(` attaches to `fn`/`Fn`/`FnMut`/`FnOnce`, otherwise separates from keywords.
+	// `(` attaches to fn/Fn* traits, otherwise separates from keywords.
 	if cur == "(" {
-		switch prev {
-		case "fn", "Fn", "FnMut", "FnOnce":
+		if isRustFnKeyword(prev) {
 			return false
+		}
+		switch prev {
 		case "mut", "const", "dyn", "impl", "as":
 			return true
 		default:
