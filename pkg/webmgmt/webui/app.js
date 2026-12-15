@@ -228,12 +228,17 @@ function renderInterfaces() {
   $('totals').replaceChildren();
   if (tot) {
     const staleTag = totFresh ? '' : ' (stale)';
-    for (const [k, v] of [
-      ['RX (total)', human(tot.rx_bps, 'bps') + ' · ' + human(tot.rx_pps, 'pps') + staleTag],
-      ['TX (total)', human(tot.tx_bps, 'bps') + ' · ' + human(tot.tx_pps, 'pps') + staleTag],
-      ['Drops (total)', human(tot.drop_pps, 'pps') + staleTag],
+    const partialTag = ratesData.partial_total ? ' (partial)' : '';
+    const totalPairs = [
+      ['RX (total' + partialTag + ')', human(tot.rx_bps, 'bps') + ' · ' + human(tot.rx_pps, 'pps') + staleTag],
+      ['TX (total' + partialTag + ')', human(tot.tx_bps, 'bps') + ' · ' + human(tot.tx_pps, 'pps') + staleTag],
+      ['Drops (total' + partialTag + ')', human(tot.drop_pps, 'pps') + staleTag],
       ['Active Sessions', tot.active_sessions_unavailable ? 'unavailable' : count(tot.active_sessions) + staleTag],
-    ]) {
+    ];
+    if (ratesData.omitted_interfaces > 0) {
+      totalPairs.push(['Omitted series', count(ratesData.omitted_interfaces)]);
+    }
+    for (const [k, v] of totalPairs) {
       const d = el('div');
       d.appendChild(el('span', 'k', k));
       d.appendChild(el('span', 'v' + (totFresh ? '' : ' muted'), v));

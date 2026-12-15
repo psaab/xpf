@@ -26,6 +26,11 @@ const (
 	// MaxRateInterfaces bounds the number of tracked interface series so
 	// dynamic/churning subinterfaces cannot grow memory without bound (#19588).
 	MaxRateInterfaces = 512
+	// MaxRateAggregateInterfaces bounds lightweight aggregate-only counter
+	// baselines beyond MaxRateInterfaces so traffic on interfaces past the
+	// detailed-history cap still enters Total without allocating 2040-sample
+	// rings per overflow interface (#19776).
+	MaxRateAggregateInterfaces = 4096
 	// rateInterfaceGraceTicks is the number of consecutive ticks an interface
 	// must be absent before its history is evicted. This prevents a transient
 	// nil/empty ActiveConfig() or netlink hiccup from wiping 24h of history.
@@ -68,6 +73,8 @@ type RatesResponse struct {
 	Total                 []RateSample            `json:"total"`
 	Interfaces            map[string][]RateSample `json:"interfaces"`
 	UnavailableInterfaces []string                `json:"unavailable_interfaces,omitempty"`
+	PartialTotal          bool                    `json:"partial_total,omitempty"`
+	OmittedInterfaces     int                     `json:"omitted_interfaces,omitempty"`
 }
 
 // RateCounters is a raw cumulative counter snapshot for one interface on a tick.
@@ -218,13 +225,17 @@ func (se *rateSeries) flushMinute() {
 // RateHistory maintains bounded fixed-size in-memory 1s (10m) and 1m (24h)
 // rolling rate histories across all interfaces plus an aggregate total.
 type RateHistory struct {
-	mu       sync.RWMutex
-	ifs      map[string]*rateSeries
-	total    *rateSeries
-	prev     map[string]ratePrev
-	prevTime time.Time
-	nowFn    func() time.Time
-	sampled  bool
+	mu                sync.RWMutex
+	ifs               map[string]*rateSeries
+	total             *rateSeries
+	prev              map[string]ratePrev
+	overflowPrev      map[string]ratePrev
+	overflowMissed    map[string]int
+	partialTotal      bool
+	omittedInterfaces int
+	prevTime          time.Time
+	nowFn             func() time.Time
+	sampled           bool
 }
 
 func (h *RateHistory) setClock(fn func() time.Time) {
@@ -236,10 +247,42 @@ func (h *RateHistory) setClock(fn func() time.Time) {
 // NewRateHistory creates an empty bounded rate history store.
 func NewRateHistory() *RateHistory {
 	return &RateHistory{
-		ifs:   make(map[string]*rateSeries),
-		total: newRateSeries(),
-		prev:  make(map[string]ratePrev),
+		ifs:            make(map[string]*rateSeries),
+		total:          newRateSeries(),
+		prev:           make(map[string]ratePrev),
+		overflowPrev:   make(map[string]ratePrev),
+		overflowMissed: make(map[string]int),
 	}
+}
+
+func computeRateSample(now time.Time, p ratePrev, cur RateCounters) (smp RateSample, ifDt float64, ok bool) {
+	if p.observedAt.IsZero() {
+		return RateSample{}, 0, false
+	}
+	ifDt = now.Sub(p.observedAt).Seconds()
+	if ifDt <= 0 {
+		return RateSample{}, 0, false
+	}
+	if p.source != cur.Source ||
+		cur.RxPackets < p.rxPackets || cur.TxPackets < p.txPackets ||
+		cur.RxBytes < p.rxBytes || cur.TxBytes < p.txBytes {
+		return RateSample{}, ifDt, false
+	}
+	var dropDelta uint64
+	if cur.Drops >= p.drops {
+		dropDelta += cur.Drops - p.drops
+	}
+	if cur.HWDropsSupported && p.hwDropsSupported && cur.HWDrops >= p.hwDrops {
+		dropDelta += cur.HWDrops - p.hwDrops
+	}
+	return RateSample{
+		Time:    now.Unix(),
+		RxBps:   float64(cur.RxBytes-p.rxBytes) * 8.0 / ifDt,
+		TxBps:   float64(cur.TxBytes-p.txBytes) * 8.0 / ifDt,
+		RxPps:   float64(cur.RxPackets-p.rxPackets) / ifDt,
+		TxPps:   float64(cur.TxPackets-p.txPackets) / ifDt,
+		DropPps: float64(dropDelta) / ifDt,
+	}, ifDt, true
 }
 
 // Observe computes deltas against the previous tick and appends samples to the
@@ -254,19 +297,73 @@ func (h *RateHistory) Observe(now time.Time, rows []RateCounters, activeSessions
 	h.prevTime = now
 	h.sampled = true
 
+	if h.overflowPrev == nil {
+		h.overflowPrev = make(map[string]ratePrev)
+		h.overflowMissed = make(map[string]int)
+	}
+
 	seen := make(map[string]bool, len(rows))
+	seenOverflow := make(map[string]bool)
 	var tot RateSample
 	validIfaces := 0
+	omittedSeries := 0
+	unaggregatedOverflow := 0
+	unknownCount := 0
 
 	for _, cur := range rows {
 		se := h.ifs[cur.Name]
-		if se == nil {
-			if len(h.ifs) >= MaxRateInterfaces {
-				continue
-			}
+		if se == nil && len(h.ifs) < MaxRateInterfaces {
 			se = newRateSeries()
 			h.ifs[cur.Name] = se
+			delete(h.overflowPrev, cur.Name)
+			delete(h.overflowMissed, cur.Name)
 		}
+		if se == nil {
+			// Beyond MaxRateInterfaces: omit the heavy per-interface ring, but
+			// track a lightweight aggregate-only baseline (up to
+			// MaxRateAggregateInterfaces) so Total still accounts for this
+			// interface's traffic and drops (#19776).
+			omittedSeries++
+			if cur.Source == RateSourceUnknown {
+				unknownCount++
+				delete(h.overflowPrev, cur.Name)
+				delete(h.overflowMissed, cur.Name)
+				continue
+			}
+			p, ok := h.overflowPrev[cur.Name]
+			if !ok && len(h.overflowPrev) >= MaxRateAggregateInterfaces {
+				unaggregatedOverflow++
+				continue
+			}
+			seenOverflow[cur.Name] = true
+			h.overflowMissed[cur.Name] = 0
+			h.overflowPrev[cur.Name] = ratePrev{
+				observedAt:       now,
+				source:           cur.Source,
+				rxPackets:        cur.RxPackets,
+				rxBytes:          cur.RxBytes,
+				txPackets:        cur.TxPackets,
+				txBytes:          cur.TxBytes,
+				drops:            cur.Drops,
+				hwDrops:          cur.HWDrops,
+				hwDropsSupported: cur.HWDropsSupported,
+			}
+			if first || !ok {
+				continue
+			}
+			smp, _, valid := computeRateSample(now, p, cur)
+			if !valid {
+				continue
+			}
+			validIfaces++
+			tot.RxBps += smp.RxBps
+			tot.TxBps += smp.TxBps
+			tot.RxPps += smp.RxPps
+			tot.TxPps += smp.TxPps
+			tot.DropPps += smp.DropPps
+			continue
+		}
+
 		seen[cur.Name] = true
 		se.missingTicks = 0
 
@@ -277,6 +374,7 @@ func (h *RateHistory) Observe(now time.Time, rows []RateCounters, activeSessions
 		// unavailable instead of fabricating authoritative zero rates (#19772).
 		if cur.Source == RateSourceUnknown {
 			se.unavailable = true
+			unknownCount++
 			delete(h.prev, cur.Name)
 			continue
 		}
@@ -303,15 +401,13 @@ func (h *RateHistory) Observe(now time.Time, rows []RateCounters, activeSessions
 		// rather than global prevTime so an interface returning within the
 		// grace window divides its multi-tick counter delta by its actual
 		// elapsed time instead of a single tick (#19771).
-		ifDt := now.Sub(p.observedAt).Seconds()
+		smp, ifDt, valid := computeRateSample(now, p, cur)
 		if ifDt <= 0 {
 			continue
 		}
-		// Counter source switch (e.g. dataplane <-> netlink) or primary counter
-		// reset: re-baseline cleanly without emitting a bogus spike.
-		if p.source != cur.Source ||
-			cur.RxPackets < p.rxPackets || cur.TxPackets < p.txPackets ||
-			cur.RxBytes < p.rxBytes || cur.TxBytes < p.txBytes {
+		if !valid {
+			// Counter source switch (e.g. dataplane <-> netlink) or primary
+			// counter reset: re-baseline cleanly without emitting a bogus spike.
 			if se.hasLastSample {
 				tot.RxBps += se.lastSample.RxBps
 				tot.TxBps += se.lastSample.TxBps
@@ -322,25 +418,6 @@ func (h *RateHistory) Observe(now time.Time, rows []RateCounters, activeSessions
 			continue
 		}
 
-		// Compute kernel/netlink and HW drop deltas independently so a transient
-		// ethtool read failure or drop counter reset never spikes or discards
-		// valid RX/TX rates.
-		var dropDelta uint64
-		if cur.Drops >= p.drops {
-			dropDelta += cur.Drops - p.drops
-		}
-		if cur.HWDropsSupported && p.hwDropsSupported && cur.HWDrops >= p.hwDrops {
-			dropDelta += cur.HWDrops - p.hwDrops
-		}
-
-		smp := RateSample{
-			Time:    now.Unix(),
-			RxBps:   float64(cur.RxBytes-p.rxBytes) * 8.0 / ifDt,
-			TxBps:   float64(cur.TxBytes-p.txBytes) * 8.0 / ifDt,
-			RxPps:   float64(cur.RxPackets-p.rxPackets) / ifDt,
-			TxPps:   float64(cur.TxPackets-p.txPackets) / ifDt,
-			DropPps: float64(dropDelta) / ifDt,
-		}
 		se.add(smp, ifDt)
 		validIfaces++
 		tot.RxBps += smp.RxBps
@@ -362,6 +439,19 @@ func (h *RateHistory) Observe(now time.Time, rows []RateCounters, activeSessions
 			delete(h.prev, name)
 		}
 	}
+	for name := range h.overflowPrev {
+		if seenOverflow[name] {
+			continue
+		}
+		h.overflowMissed[name]++
+		if h.overflowMissed[name] >= rateInterfaceGraceTicks {
+			delete(h.overflowPrev, name)
+			delete(h.overflowMissed, name)
+		}
+	}
+
+	h.omittedInterfaces = omittedSeries
+	h.partialTotal = unaggregatedOverflow > 0 || unknownCount > 0
 
 	if !first && dt > 0 && (len(rows) == 0 || validIfaces > 0) {
 		tot.Time = now.Unix()
@@ -432,12 +522,14 @@ func (h *RateHistory) QueryAt(now time.Time, window time.Duration, iface string)
 	}
 
 	out := RatesResponse{
-		Sampled:    h.sampled,
-		AsOf:       asOf,
-		Window:     window.String(),
-		StepSec:    stepSec,
-		Total:      pick(h.total),
-		Interfaces: make(map[string][]RateSample, len(h.ifs)),
+		Sampled:           h.sampled,
+		AsOf:              asOf,
+		Window:            window.String(),
+		StepSec:           stepSec,
+		Total:             pick(h.total),
+		Interfaces:        make(map[string][]RateSample, len(h.ifs)),
+		PartialTotal:      h.partialTotal,
+		OmittedInterfaces: h.omittedInterfaces,
 	}
 
 	names := make([]string, 0, len(h.ifs))

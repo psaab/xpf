@@ -746,3 +746,67 @@ func TestRateSamplerUsesSessionCountContextAndRejectsPartialScans_19775(t *testi
 		})
 	}
 }
+
+func TestRateHistoryOverflowCapAggregatesIntoTotalAndSignalsOmission_19776(t *testing.T) {
+	h := NewRateHistory()
+	t0 := time.Unix(1_730_000_080, 0)
+
+	// 513 distinct interfaces in sorted order: first 512 idle, 513th carries traffic + drops.
+	n := MaxRateInterfaces + 1
+	rows0 := make([]RateCounters, 0, n)
+	rows1 := make([]RateCounters, 0, n)
+	for i := 0; i < n; i++ {
+		name := fmt.Sprintf("vlan.%04d", i)
+		r0 := RateCounters{Name: name, Source: RateSourceNetlink, RxBytes: 100, TxBytes: 100, RxPackets: 1, TxPackets: 1, Drops: 1}
+		r1 := r0
+		if i == MaxRateInterfaces {
+			r1.RxBytes += 1000 // 8000 bps
+			r1.TxBytes += 500  // 4000 bps
+			r1.RxPackets += 10 // 10 pps
+			r1.TxPackets += 5  // 5 pps
+			r1.Drops += 3      // 3 drops/s
+		}
+		rows0 = append(rows0, r0)
+		rows1 = append(rows1, r1)
+	}
+
+	h.Observe(t0, rows0, 7)
+	h.Observe(t0.Add(time.Second), rows1, 7)
+
+	res := h.Query(10*time.Minute, "")
+	if len(res.Interfaces) != MaxRateInterfaces {
+		t.Fatalf("tracked detailed interfaces = %d, want capped at %d", len(res.Interfaces), MaxRateInterfaces)
+	}
+	if res.OmittedInterfaces != 1 {
+		t.Fatalf("OmittedInterfaces = %d, want 1", res.OmittedInterfaces)
+	}
+	if res.PartialTotal {
+		t.Fatalf("PartialTotal = true, want false when all 513 interfaces are aggregated")
+	}
+	if len(res.Total) != 1 {
+		t.Fatalf("Total len = %d, want 1", len(res.Total))
+	}
+	tot := res.Total[0]
+	if math.Abs(tot.RxBps-8000) > 1e-6 || math.Abs(tot.TxBps-4000) > 1e-6 ||
+		math.Abs(tot.RxPps-10) > 1e-6 || math.Abs(tot.TxPps-5) > 1e-6 ||
+		math.Abs(tot.DropPps-3) > 1e-6 {
+		t.Fatalf("Total dropped 513th interface traffic: got %+v, want rx=8000 tx=4000 rxPps=10 txPps=5 drop=3", tot)
+	}
+
+	// Beyond MaxRateInterfaces + MaxRateAggregateInterfaces, PartialTotal must turn true.
+	hBig := NewRateHistory()
+	capTotal := MaxRateInterfaces + MaxRateAggregateInterfaces + 1
+	bigRows := make([]RateCounters, capTotal)
+	for i := range capTotal {
+		bigRows[i] = RateCounters{Name: fmt.Sprintf("vlan.%05d", i), Source: RateSourceNetlink}
+	}
+	hBig.Observe(t0, bigRows, 0)
+	hBig.Observe(t0.Add(time.Second), bigRows, 0)
+	resBig := hBig.Query(10*time.Minute, "")
+	if !resBig.PartialTotal {
+		t.Fatalf("PartialTotal = false when exceeding aggregate cap %d, want true", MaxRateInterfaces+MaxRateAggregateInterfaces)
+	}
+	if resBig.OmittedInterfaces != MaxRateAggregateInterfaces+1 {
+		t.Fatalf("OmittedInterfaces = %d, want %d", resBig.OmittedInterfaces, MaxRateAggregateInterfaces+1)
+	}
+}

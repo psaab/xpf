@@ -29,6 +29,8 @@ type RatesSnapshot struct {
 	Total                 []RateSample
 	Interfaces            map[string][]RateSample
 	UnavailableInterfaces []string
+	PartialTotal          bool
+	OmittedInterfaces     int
 }
 
 func (c *CLI) showInterfacesRates(arg string) error {
@@ -101,8 +103,12 @@ func (c *CLI) showInterfacesRates(arg string) error {
 
 	if len(snap.Total) > 0 {
 		last := snap.Total[len(snap.Total)-1]
+		totLabel := "Total"
+		if snap.PartialTotal {
+			totLabel = "Total (partial)"
+		}
 		fmt.Printf("%-18s %12s %12s %11s %11s %10s  %s\n",
-			"Total",
+			totLabel,
 			formatHumanRate(last.RxBps, "bps"),
 			formatHumanRate(last.TxBps, "bps"),
 			formatHumanRate(last.RxPps, "pps"),
@@ -110,6 +116,9 @@ func (c *CLI) showInterfacesRates(arg string) error {
 			formatHumanRate(last.DropPps, "pps"),
 			renderRateSparkline(snap.Total, 24),
 		)
+		if snap.OmittedInterfaces > 0 {
+			fmt.Printf("Note: %d interface(s) omitted from per-interface history\n", snap.OmittedInterfaces)
+		}
 		if last.ActiveSessionsUnavailable {
 			fmt.Println("Active sessions: unavailable")
 		} else {
