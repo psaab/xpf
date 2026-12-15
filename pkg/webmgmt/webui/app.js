@@ -280,13 +280,14 @@ function renderDetail() {
   const ss = (ratesData.interfaces && ratesData.interfaces[selected]) || [];
   chart($('if-chart'), ss);
   $('if-chart-note').textContent = 'Window ' + activeWindow + ' (' + ss.length + ' samples); blue RX, amber TX';
+  const unavailable = Boolean(i.unavailable);
   const pairs = [
     ['ifindex', i.ifindex],
     ['zone', i.zone || '—'],
-    ['rx packets', count(i.rx_packets)],
-    ['rx bytes', count(i.rx_bytes)],
-    ['tx packets', count(i.tx_packets)],
-    ['tx bytes', count(i.tx_bytes)],
+    ['rx packets', unavailable ? 'unavailable' : count(i.rx_packets), unavailable ? 'muted' : ''],
+    ['rx bytes', unavailable ? 'unavailable' : count(i.rx_bytes), unavailable ? 'muted' : ''],
+    ['tx packets', unavailable ? 'unavailable' : count(i.tx_packets), unavailable ? 'muted' : ''],
+    ['tx bytes', unavailable ? 'unavailable' : count(i.tx_bytes), unavailable ? 'muted' : ''],
   ];
   if (i.hw_drops && i.hw_drops.supported) {
     pairs.push(

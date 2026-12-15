@@ -129,3 +129,19 @@ func TestDashboardRoutingStaticLabelContract_19769(t *testing.T) {
 		}
 	}
 }
+
+func TestDashboardInterfaceUnavailableCountersContract_19770(t *testing.T) {
+	js := readEmbeddedWebUI(t, "app.js")
+
+	for _, want := range []string{
+		"Boolean(i.unavailable)",
+		"['rx packets', unavailable ? 'unavailable' : count(i.rx_packets)",
+		"['rx bytes', unavailable ? 'unavailable' : count(i.rx_bytes)",
+		"['tx packets', unavailable ? 'unavailable' : count(i.tx_packets)",
+		"['tx bytes', unavailable ? 'unavailable' : count(i.tx_bytes)",
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("app.js missing #19770 unavailable interface counter contract fragment %q", want)
+		}
+	}
+}
