@@ -309,7 +309,7 @@ type EVPNLocalMACExporter struct {
 	lastNotified  map[uint32]map[string]bool
 	lastTruncLog  map[uint32]time.Time
 	cancel        context.CancelFunc
-	wg            sync.WaitGroup
+	loopDone      chan struct{}
 	running       atomic.Bool
 }
 
@@ -401,8 +401,34 @@ func (e *EVPNLocalMACExporter) ExportedSnapshot() map[uint32][]string {
 	return out
 }
 
-// Apply updates desired EVPN domains from cfg. If zero EVPN domains remain, the
-// background loop is stopped and any previously exported local MACs are retired.
+func (e *EVPNLocalMACExporter) hasRetirementDebtLocked() bool {
+	if len(e.pendingRetire) > 0 {
+		return true
+	}
+	for _, rec := range e.exported {
+		if rec != nil && len(rec.macs) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *EVPNLocalMACExporter) startLoopLocked(parentCtx context.Context) (context.Context, chan struct{}) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	loopCtx, cancel := context.WithCancel(parentCtx)
+	done := make(chan struct{})
+	e.cancel = cancel
+	e.loopDone = done
+	e.running.Store(true)
+	return loopCtx, done
+}
+
+// Apply updates desired EVPN domains from cfg. If zero EVPN domains remain,
+// previously exported local MACs are retired immediately; on healthy cleanup no
+// background worker remains, while transient withdrawal failures retain a
+// bounded draining cleanup worker until all debt retires (#19809, #19880).
 func (e *EVPNLocalMACExporter) Apply(parentCtx context.Context, cfg *config.Config) {
 	if e == nil {
 		return
@@ -419,31 +445,39 @@ func (e *EVPNLocalMACExporter) Apply(parentCtx context.Context, cfg *config.Conf
 	e.desired = desired
 	if len(desired) == 0 {
 		cancel := e.cancel
+		done := e.loopDone
 		e.cancel = nil
+		e.loopDone = nil
 		e.mu.Unlock()
 		if cancel != nil {
 			cancel()
-			e.wg.Wait()
+			if done != nil {
+				<-done
+			}
 		}
-		_ = e.retireAll(context.Background())
+		retireErr := e.retireAll(context.Background())
+		e.mu.Lock()
+		if !e.stopped && len(e.desired) == 0 && e.hasRetirementDebtLocked() {
+			slog.Warn("evpn local mac disable withdrawal failed; retaining bounded cleanup worker", "err", retireErr)
+			loopCtx, loopDone := e.startLoopLocked(parentCtx)
+			e.mu.Unlock()
+			go e.runLoop(loopCtx, loopDone, false)
+			return
+		}
+		e.running.Store(false)
+		e.mu.Unlock()
 		return
 	}
 	needStart := e.cancel == nil
 	var loopCtx context.Context
+	var loopDone chan struct{}
 	if needStart {
-		if parentCtx == nil {
-			parentCtx = context.Background()
-		}
-		var cancel context.CancelFunc
-		loopCtx, cancel = context.WithCancel(parentCtx)
-		e.cancel = cancel
-		e.running.Store(true)
-		e.wg.Add(1)
+		loopCtx, loopDone = e.startLoopLocked(parentCtx)
 	}
 	e.mu.Unlock()
 
 	if needStart {
-		go e.runLoop(loopCtx)
+		go e.runLoop(loopCtx, loopDone, true)
 	} else {
 		e.Nudge()
 	}
@@ -460,24 +494,45 @@ func (e *EVPNLocalMACExporter) Stop() {
 	e.mu.Lock()
 	e.stopped = true
 	cancel := e.cancel
+	done := e.loopDone
 	e.cancel = nil
+	e.loopDone = nil
 	e.mu.Unlock()
 	if cancel != nil {
 		cancel()
-		e.wg.Wait()
+		if done != nil {
+			<-done
+		}
 	}
 	if err := e.retireAll(context.Background()); err != nil {
 		slog.Debug("evpn local mac retireAll on Stop returned error", "err", err)
 	}
 }
 
-func (e *EVPNLocalMACExporter) runLoop(ctx context.Context) {
+func (e *EVPNLocalMACExporter) shouldStopDraining() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.desired) == 0 && !e.hasRetirementDebtLocked()
+}
+
+func (e *EVPNLocalMACExporter) runLoop(ctx context.Context, done chan struct{}, runInitial bool) {
 	defer func() {
-		e.running.Store(false)
-		e.wg.Done()
+		e.mu.Lock()
+		if e.loopDone == done {
+			e.cancel = nil
+			e.loopDone = nil
+			e.running.Store(false)
+		}
+		e.mu.Unlock()
+		close(done)
 	}()
-	if err := e.ExportOnce(ctx); err != nil && ctx.Err() == nil {
-		slog.Debug("evpn local mac initial export failed (will retry)", "err", err)
+	if runInitial {
+		if err := e.ExportOnce(ctx); err != nil && ctx.Err() == nil {
+			slog.Debug("evpn local mac initial export failed (will retry)", "err", err)
+		}
+		if e.shouldStopDraining() {
+			return
+		}
 	}
 	ticker := time.NewTicker(e.exportInterval)
 	defer ticker.Stop()
@@ -489,9 +544,15 @@ func (e *EVPNLocalMACExporter) runLoop(ctx context.Context) {
 			if err := e.ExportOnce(ctx); err != nil && ctx.Err() == nil {
 				slog.Debug("evpn local mac nudged export failed (will retry)", "err", err)
 			}
+			if e.shouldStopDraining() {
+				return
+			}
 		case <-ticker.C:
 			if err := e.ExportOnce(ctx); err != nil && ctx.Err() == nil {
 				slog.Debug("evpn local mac periodic export failed", "err", err)
+			}
+			if e.shouldStopDraining() {
+				return
 			}
 		}
 	}
