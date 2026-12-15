@@ -123,9 +123,11 @@ func TestDaemonPCPListenerReconcilePreservesHealthyAndRetriesFailed19871(t *test
 		},
 	}
 	d.reconcilePCP(cfgOnlyBNewPort)
-	for _, b := range d.pcpLn.ActiveBindings() {
-		if b.Device == "dev-a" {
-			t.Fatalf("removed binding dev-a remained active while dev-b failed")
+	if d.pcpLn != nil {
+		for _, b := range d.pcpLn.ActiveBindings() {
+			if b.Device == "dev-a" {
+				t.Fatalf("removed binding dev-a remained active while dev-b failed")
+			}
 		}
 	}
 	// Verify connA is actually closed (WriteTo / LocalAddr or Read fails with net.ErrClosed).

@@ -157,13 +157,13 @@ func (d *Daemon) reconcilePCPListenerRetry(runCtx context.Context) bool {
 	resolved := buildPCPServerConfig(cfg.Security.NAT.PCP)
 	bindings, insideMeta, bindKey, hasUnresolved := buildDaemonPCPBindingsDetailed(cfg, resolved, d.pcpIfIndexFn)
 	d.pcpBackend.updateConfig(cfg, insideMeta)
-	if len(bindings) == 0 && !hasUnresolved {
+	if len(bindings) == 0 {
 		if d.pcpLn != nil {
 			_ = d.pcpLn.Close()
 			d.pcpLn = nil
 			d.pcpBindingsKey = ""
 		}
-		return true
+		return !hasUnresolved
 	}
 	if d.pcpLn == nil {
 		ln, err := pcp.NewReconcilingListener(d.pcpSrv, d.pcpBackend.listenerListenFn())
@@ -177,6 +177,10 @@ func (d *Daemon) reconcilePCPListenerRetry(runCtx context.Context) bool {
 	failed, err := d.pcpLn.Reconcile(bindings)
 	if err != nil {
 		slog.Debug("pcp: listener rebind retry still has failed bindings", "failed", len(failed), "err", err)
+	}
+	if len(d.pcpLn.ActiveBindings()) == 0 {
+		_ = d.pcpLn.Close()
+		d.pcpLn = nil
 	}
 	if len(failed) == 0 && !hasUnresolved {
 		d.pcpBindingsKey = bindKey

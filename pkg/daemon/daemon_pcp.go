@@ -1154,12 +1154,16 @@ func (d *Daemon) reconcilePCP(cfg *config.Config) {
 	// Listener lifetime so leases expire even when zero bindings resolve.
 	d.pcpSrv.StartExpiry(context.Background(), time.Second, time.Now)
 
-	if len(bindings) == 0 && !hasUnresolved {
-		waitListenerRetry = d.pcpBackend.stopListenerRetryAsync()
+	if len(bindings) == 0 {
 		if d.pcpLn != nil {
 			_ = d.pcpLn.Close()
 			d.pcpLn = nil
 			d.pcpBindingsKey = ""
+		}
+		if hasUnresolved {
+			d.pcpBackend.ensureListenerRetry(cfg, d.reconcilePCPListenerRetry)
+		} else {
+			waitListenerRetry = d.pcpBackend.stopListenerRetryAsync()
 		}
 		slog.Warn("pcp: no inside listen-interface, listen-vrf, or source-NAT inside interfaces resolved; failing closed")
 		return
@@ -1183,6 +1187,10 @@ func (d *Daemon) reconcilePCP(cfg *config.Config) {
 	if err != nil {
 		slog.Warn("pcp: failed to bind one or more UDP listener sockets; retaining healthy sockets and scheduling retry",
 			"failed", len(failed), "err", err)
+	}
+	if len(d.pcpLn.ActiveBindings()) == 0 {
+		_ = d.pcpLn.Close()
+		d.pcpLn = nil
 	}
 	if len(failed) == 0 && !hasUnresolved {
 		d.pcpBindingsKey = bindKey
