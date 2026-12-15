@@ -3,6 +3,7 @@ package routing
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -255,12 +256,18 @@ type frrEVPNNextHop struct {
 // MAC/IP and Type-3 IMET EVPNFDBEntry records filtered to wantVNI.
 func parseFRREVPNRoutesJSON19576(raw []byte, wantVNI map[uint32]bool) ([]EVPNFDBEntry, error) {
 	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" || trimmed == "{}" {
+	if trimmed == "" {
+		return nil, errors.New("parse frr evpn route json: empty output")
+	}
+	if trimmed == "{}" {
 		return nil, nil
 	}
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &top); err != nil {
 		return nil, fmt.Errorf("parse frr evpn route json: %w", err)
+	}
+	if top == nil {
+		return nil, errors.New("parse frr evpn route json: null top-level object")
 	}
 	var out []EVPNFDBEntry
 	type type2MacKey struct {
@@ -281,14 +288,17 @@ func parseFRREVPNRoutesJSON19576(raw []byte, wantVNI map[uint32]bool) ([]EVPNFDB
 			continue
 		}
 		var rdMap map[string]json.RawMessage
-		if err := json.Unmarshal(val, &rdMap); err != nil {
-			continue
+		if err := json.Unmarshal(val, &rdMap); err != nil || rdMap == nil {
+			return nil, fmt.Errorf("parse frr evpn route json rd %q: invalid route map", key)
 		}
 		for prefix, pRaw := range rdMap {
 			if !strings.HasPrefix(prefix, "[2]:") && !strings.HasPrefix(prefix, "[3]:") {
 				continue
 			}
-			paths := decodeFRREVPNPaths19576(pRaw)
+			paths, err := decodeFRREVPNPaths19576(pRaw)
+			if err != nil {
+				return nil, fmt.Errorf("parse frr evpn route json rd %q prefix %q: %w", key, prefix, err)
+			}
 			for _, path := range paths {
 				isBest := bool(path.Bestpath)
 				if path.Local {
@@ -370,26 +380,44 @@ func parseFRREVPNRoutesJSON19576(raw []byte, wantVNI map[uint32]bool) ([]EVPNFDB
 	return out, nil
 }
 
-func decodeFRREVPNPaths19576(raw json.RawMessage) []frrEVPNRoutePath19576 {
+func decodeFRREVPNPaths19576(raw json.RawMessage) ([]frrEVPNRoutePath19576, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil, errors.New("empty or null path payload")
+	}
 	var nested [][]frrEVPNRoutePath19576
 	if err := json.Unmarshal(raw, &nested); err == nil {
 		var flat []frrEVPNRoutePath19576
 		for _, grp := range nested {
 			flat = append(flat, grp...)
 		}
-		return flat
+		return flat, nil
 	}
 	var flat []frrEVPNRoutePath19576
 	if err := json.Unmarshal(raw, &flat); err == nil {
-		return flat
+		return flat, nil
 	}
-	var obj struct {
-		Paths []frrEVPNRoutePath19576 `json:"paths"`
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err == nil && obj != nil {
+		if pathsRaw, hasPaths := obj["paths"]; hasPaths {
+			pt := strings.TrimSpace(string(pathsRaw))
+			if pt != "" && pt != "null" {
+				var nestedObj [][]frrEVPNRoutePath19576
+				if err := json.Unmarshal(pathsRaw, &nestedObj); err == nil {
+					var flatObj []frrEVPNRoutePath19576
+					for _, grp := range nestedObj {
+						flatObj = append(flatObj, grp...)
+					}
+					return flatObj, nil
+				}
+				var flatObj []frrEVPNRoutePath19576
+				if err := json.Unmarshal(pathsRaw, &flatObj); err == nil {
+					return flatObj, nil
+				}
+			}
+		}
 	}
-	if err := json.Unmarshal(raw, &obj); err == nil {
-		return obj.Paths
-	}
-	return nil
+	return nil, errors.New("unrecognized frr evpn path payload")
 }
 
 func extractFRREVPNNextHop19576(p frrEVPNRoutePath19576) netip.Addr {
