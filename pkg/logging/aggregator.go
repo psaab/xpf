@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -54,6 +55,13 @@ type SessionAggregator struct {
 	flushInterval time.Duration
 	topN          int
 	logFn         func(severity int, msg string) // where to send aggregate reports
+
+	// #19943: closed is latched true under mu atomically with the terminal
+	// final flush in Run so no late Add/HandleEvent can ever silently write
+	// into an aggregator that will never flush again. rejectedAfterClose
+	// counts SESSION_CLOSE records rejected after terminal drain.
+	closed             bool
+	rejectedAfterClose atomic.Uint64
 }
 
 // AggregateEntry is a single top-N entry returned by Flush.
@@ -212,9 +220,20 @@ func totalSessionBytes(forward, reverse uint64) uint64 {
 }
 
 // Add records a session event. Only SESSION_CLOSE events update counters.
+// Events arriving after Run's terminal drain are rejected and counted via
+// RejectedAfterClose (#19943).
 func (sa *SessionAggregator) Add(rec EventRecord) {
+	sa.TryAdd(rec)
+}
+
+// TryAdd records a SESSION_CLOSE event and reports whether it was admitted
+// into an active flush window. Non-SESSION_CLOSE events return false without
+// incrementing RejectedAfterClose. Once Run has performed its terminal drain,
+// TryAdd rejects SESSION_CLOSE events without mutating counters and increments
+// RejectedAfterClose (#19943).
+func (sa *SessionAggregator) TryAdd(rec EventRecord) bool {
 	if rec.Type != "SESSION_CLOSE" {
-		return
+		return false
 	}
 
 	srcIP, _ := splitAddrPort(rec.SrcAddr)
@@ -223,6 +242,11 @@ func (sa *SessionAggregator) Add(rec EventRecord) {
 	sa.mu.Lock()
 	defer sa.mu.Unlock()
 
+	if sa.closed {
+		sa.rejectedAfterClose.Add(1)
+		return false
+	}
+
 	// Space-Saving accounting: a key already in the set always accumulates; a
 	// new key is admitted while the set is below K, otherwise it evicts the
 	// current minimum counter (instead of being dropped). Memory stays bounded
@@ -230,6 +254,21 @@ func (sa *SessionAggregator) Add(rec EventRecord) {
 	bytes := totalSessionBytes(rec.SessionBytes, rec.RevSessionBytes)
 	sa.srcs.add(srcIP, bytes, sa.maxKeys)
 	sa.dsts.add(dstIP, bytes, sa.maxKeys)
+	return true
+}
+
+// RejectedAfterClose returns the number of SESSION_CLOSE events rejected
+// because they arrived after Run completed its terminal drain (#19943).
+func (sa *SessionAggregator) RejectedAfterClose() uint64 {
+	return sa.rejectedAfterClose.Load()
+}
+
+// IsClosed reports whether this aggregator has completed its terminal drain
+// and no longer admits events (#19943).
+func (sa *SessionAggregator) IsClosed() bool {
+	sa.mu.Lock()
+	defer sa.mu.Unlock()
+	return sa.closed
 }
 
 // Flush returns top-N sources and destinations by total (forward+reverse) bytes,
@@ -239,39 +278,48 @@ func (sa *SessionAggregator) Flush() (topSrc, topDst []AggregateEntry) {
 	return
 }
 
-// flushWithDropped is Flush plus the per-window overflow (eviction) counts. The
-// two Space-Saving sets and their overflow counters are swapped out atomically
-// under the lock so the snapshot is internally consistent and the next window
-// starts clean.
+// flushWithDropped is Flush plus the per-window overflow (eviction) counts.
 func (sa *SessionAggregator) flushWithDropped() (topSrc, topDst []AggregateEntry, droppedSrc, droppedDst uint64) {
+	return sa.flushWithDroppedWithClose(false)
+}
+
+// flushWithDroppedWithClose swaps out both Space-Saving sets and their overflow
+// counters atomically under the lock so the snapshot is internally consistent
+// and the next window starts clean. When closing is true, sa.closed is latched
+// under the same lock acquisition before releasing mu so no subsequent TryAdd
+// can slip in after the final drain, while still releasing mu before any
+// logging I/O (#19943).
+func (sa *SessionAggregator) flushWithDroppedWithClose(closing bool) (topSrc, topDst []AggregateEntry, droppedSrc, droppedDst uint64) {
 	sa.mu.Lock()
 	n := sa.topN
 	topSrc, droppedSrc = sa.srcs.topAndReset(n)
 	topDst, droppedDst = sa.dsts.topAndReset(n)
+	if closing {
+		sa.closed = true
+	}
 	sa.mu.Unlock()
 	return
 }
 
 // Run starts the periodic flush loop. Blocks until ctx is cancelled.
 //
-// On ctx cancellation Run performs a FINAL flush before returning (#5313).
-// Without it, cancelling the context — which happens on daemon shutdown AND on
-// every config-churn teardown/replace in applyAggregator — silently discarded
-// up to a full flush interval (~5 min) of accumulated SESSION_CLOSE counters:
-// the pending window was only ever emitted on ticker.C. The final flush emits
-// that window as its own (partial) report so no counters are lost. flushAndLog
-// is a no-op when there are no pending counters (empty window), so a cancel
-// that races just after a ticker flush neither double-counts nor emits an empty
-// report.
+// On ctx cancellation Run performs a FINAL flush before returning (#5313) and
+// atomically latches the aggregator closed under mu so no late callback can
+// admit events after the final drain (#19943). Logging I/O runs after mu is
+// released.
 func (sa *SessionAggregator) Run(ctx context.Context) {
 	ticker := time.NewTicker(sa.flushInterval)
 	defer ticker.Stop()
 
 	for {
+		if ctx.Err() != nil {
+			sa.flushAndLogWithClose(true)
+			return
+		}
 		select {
 		case <-ctx.Done():
 			// Graceful final flush of the pending window before teardown.
-			sa.flushAndLog()
+			sa.flushAndLogWithClose(true)
 			return
 		case <-ticker.C:
 			sa.flushAndLog()
@@ -281,11 +329,15 @@ func (sa *SessionAggregator) Run(ctx context.Context) {
 
 // HandleEvent is an EventCallback adapter for use with EventReader.AddCallback.
 func (sa *SessionAggregator) HandleEvent(rec EventRecord, _ []byte) {
-	sa.Add(rec)
+	sa.TryAdd(rec)
 }
 
 func (sa *SessionAggregator) flushAndLog() {
-	topSrc, topDst, droppedSrc, droppedDst := sa.flushWithDropped()
+	sa.flushAndLogWithClose(false)
+}
+
+func (sa *SessionAggregator) flushAndLogWithClose(closing bool) {
+	topSrc, topDst, droppedSrc, droppedDst := sa.flushWithDroppedWithClose(closing)
 
 	if len(topSrc) == 0 && len(topDst) == 0 && droppedSrc == 0 && droppedDst == 0 {
 		return

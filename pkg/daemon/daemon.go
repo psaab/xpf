@@ -1235,6 +1235,15 @@ type Daemon struct {
 	// would race aggWg.Wait). Both guarded by aggReconMu.
 	aggWg      sync.WaitGroup
 	aggStopped bool
+	// #19943: aggDispatchMu fences in-flight aggregationCallback admission
+	// against aggregator retirement so a callback that loaded aggregatorPtr
+	// before Store(nil) finishes its in-memory TryAdd before cancel() triggers
+	// Run's terminal flush. Neither aggDispatchMu nor aggReconMu is held across
+	// logging I/O. aggRejectedAfterClose counts any late SESSION_CLOSE rejected
+	// by a closed aggregator.
+	aggDispatchMu         sync.RWMutex
+	aggRejectedAfterClose atomic.Uint64
+	aggBeforeAddHook      func() // test-only hook between pointer load and TryAdd
 	vrrpMgr    *vrrp.Manager
 	startTime  time.Time // daemon start time; used to suppress stale config sync
 

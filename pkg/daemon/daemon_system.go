@@ -1024,11 +1024,22 @@ func (d *Daemon) warmSyslogClients(clients []*logging.SyslogClient) {
 // dispatched every event to all of them. A nil pointer (reporting disabled)
 // makes this a no-op.
 func (d *Daemon) aggregationCallback(rec logging.EventRecord, raw []byte) {
-	agg := d.aggregatorPtr.Load()
-	if agg == nil {
+	if rec.Type != "SESSION_CLOSE" {
 		return
 	}
-	agg.HandleEvent(rec, raw)
+	d.aggDispatchMu.RLock()
+	agg := d.aggregatorPtr.Load()
+	if agg == nil {
+		d.aggDispatchMu.RUnlock()
+		return
+	}
+	if hook := d.aggBeforeAddHook; hook != nil {
+		hook()
+	}
+	if !agg.TryAdd(rec) {
+		d.aggRejectedAfterClose.Add(1)
+	}
+	d.aggDispatchMu.RUnlock()
 }
 
 // aggregatorSig is the comparable, derived-config signature of one aggregator
@@ -1108,6 +1119,11 @@ func (d *Daemon) applyAggregator(er *logging.EventReader, cfg *config.Config) {
 	// silently dropped.
 	if d.aggCancel != nil {
 		d.aggregatorPtr.Store(nil)
+		// #19943: barrier against callbacks that loaded the old pointer before
+		// Store(nil) so their in-memory TryAdd completes before cancel()
+		// triggers Run's final flush. Never held across logging I/O.
+		d.aggDispatchMu.Lock()
+		d.aggDispatchMu.Unlock()
 		d.aggCancel()
 		d.aggCancel = nil
 		d.aggSig = aggregatorSig{}
@@ -1215,6 +1231,11 @@ func (d *Daemon) stopAggregatorWithBudget(budget time.Duration) bool {
 	d.aggSig = aggregatorSig{}
 	d.aggReconMu.Unlock()
 	if cancel != nil {
+		// #19943: fence callbacks that already loaded the retiring pointer so
+		// their in-memory TryAdd lands in the final flush window before cancel()
+		// triggers Run's terminal drain. Never held across logging I/O.
+		d.aggDispatchMu.Lock()
+		d.aggDispatchMu.Unlock()
 		cancel()
 	}
 
