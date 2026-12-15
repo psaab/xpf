@@ -127,6 +127,13 @@ func (m *Manager) EvaluatePeerFailover(ipsecCfg *config.IPsecConfig, passiveVPNs
 	return m.evaluatePeerFailoverForTargets(m.MultiAddrTargets(ipsecCfg, passiveVPNs))
 }
 
+// EvaluatePeerFailoverForTargets evaluates peer failover health for a
+// caller-computed MultiAddrTargets slice without writing xpf.conf or reloading
+// charon (#19627, #19886).
+func (m *Manager) EvaluatePeerFailoverForTargets(targets []MultiAddrTarget) ([]PeerFailoverDecision, error) {
+	return m.evaluatePeerFailoverForTargets(targets)
+}
+
 func (m *Manager) evaluatePeerFailoverForTargets(targets []MultiAddrTarget) ([]PeerFailoverDecision, error) {
 	t := m.failoverTracker()
 	if len(targets) == 0 {
@@ -157,9 +164,20 @@ func (m *Manager) ReconcilePeerFailover(ipsecCfg *config.IPsecConfig, generation
 // caller-computed MultiAddrTargets slice so periodic daemon ticks avoid
 // rendering swanctl config twice per poll (#19627, #19629).
 func (m *Manager) ReconcilePeerFailoverForTargets(ipsecCfg *config.IPsecConfig, targets []MultiAddrTarget, generation string, hooks ApplyHooks) ([]PeerFailoverDecision, error) {
-	decisions, err := m.evaluatePeerFailoverForTargets(targets)
+	decisions, err := m.EvaluatePeerFailoverForTargets(targets)
 	if err != nil || len(decisions) == 0 {
 		return decisions, err
+	}
+	return m.ApplyPeerFailoverDecisions(ipsecCfg, decisions, generation, hooks)
+}
+
+// ApplyPeerFailoverDecisions stages and applies a non-empty set of peer
+// rotation decisions through applyGenerationWithPeerOverrides (#19368, #19886).
+// Splitting evaluation from application lets callers bracket generation
+// sequence counters only when an actual rotation apply will run.
+func (m *Manager) ApplyPeerFailoverDecisions(ipsecCfg *config.IPsecConfig, decisions []PeerFailoverDecision, generation string, hooks ApplyHooks) ([]PeerFailoverDecision, error) {
+	if len(decisions) == 0 {
+		return nil, nil
 	}
 
 	overrides := make(map[string]string, len(decisions))

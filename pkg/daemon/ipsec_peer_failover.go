@@ -239,34 +239,34 @@ func (d *Daemon) tryIPsecPeerFailoverTick(ctx context.Context) {
 		return
 	}
 
-	d.ipsecApplyActive.Add(1)
-	d.ipsecApplySeq.Add(1)
-	defer func() {
-		d.ipsecApplySeq.Add(1)
-		d.ipsecApplyActive.Add(-1)
-	}()
+	// #19886: evaluate read-only SA health under ipsecApplyMu BEFORE
+	// bracketing ipsecApplyActive/ipsecApplySeq so a healthy no-decision tick
+	// never bumps the generation sequence or spuriously invalidates concurrent
+	// ipsecStableMarkedGeneration reads.
+	decisions, err := d.ipsec.EvaluatePeerFailoverForTargets(targets)
+	if err != nil {
+		slog.Warn("IPsec multi-address gateway failover pass failed", "err", err)
+		return
+	}
+	if len(decisions) == 0 {
+		return
+	}
 
-	gen := d.ipsecApplyGeneration(cfg)
-	decisions, err := d.ipsec.ReconcilePeerFailoverForTargets(prepared, targets, gen, ipsec.ApplyHooks{
-		Written: func() {
-			d.ipsecLoadedCfg.Store(nil)
-			d.rememberWrittenIPsecGeneration(gen, cfg)
-		},
-		Loaded: func() {
-			d.ipsecLoadedCfg.Store(cfg)
-			d.rememberLoadedIPsecGeneration(gen, cfg)
-		},
-		PassiveVPNs: passive,
+	var applied []ipsec.PeerFailoverDecision
+	_, err = d.withIPsecApplyGenerationLocked(cfg, passive, func(gen string, hooks ipsec.ApplyHooks) error {
+		var applyErr error
+		applied, applyErr = d.ipsec.ApplyPeerFailoverDecisions(prepared, decisions, gen, hooks)
+		return applyErr
 	})
 	if err != nil {
 		slog.Warn("IPsec multi-address gateway failover pass failed", "err", err)
-		if len(decisions) > 0 {
+		if len(applied) > 0 {
 			d.ipsecLastAppliedPassive = nil
 			d.ipsecLastAppliedValid = false
 		}
 		return
 	}
-	if len(decisions) > 0 {
+	if len(applied) > 0 {
 		d.ipsecLastAppliedCfg = cfg
 		d.ipsecPeerFailover.lastAppliedPrepared = prepared
 		d.ipsecLastAppliedPassive = maps.Clone(passive)

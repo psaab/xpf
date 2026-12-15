@@ -260,6 +260,10 @@ all files stay in `package ipsec`, so the public API is unchanged.
   xpfd restarts: the loaded set, rendered-content fingerprints and
   teardown / deferred re-initiation debt (`seedFromStateLocked` /
   `persistStateLocked`, `DefaultConnStatePath`).
+- `pending_initiate_19884.go` — per-child eager initiation retry debt
+  bookkeeping (`pendingInitiateChildNames`, `clearPendingInitiateChildren`,
+  `settlePendingInitiateChildren`, #19884), tracked and persisted
+  independently of teardown debt.
 - `crypto.go` — Junos `$9$` pre-shared-key decryption entry point
   (`normalizePSK`, delegating to `config.DecodeJunos9Secret`) and the
   swanctl secret-token rendering helpers. The

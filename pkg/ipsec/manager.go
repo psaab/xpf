@@ -157,6 +157,10 @@ type Manager struct {
 	// any teardown and remains until a proven candidate load and successful
 	// teardown discharge it.
 	pendingReinitiate map[string]bool
+	// pendingInitiateChildren persists eligible eager child SA names whose
+	// swanctl --initiate failed on a proven load so an unchanged subsequent
+	// apply retries only the failed children (#19884).
+	pendingInitiateChildren map[string]bool
 	// pendingCandidateHashes carries candidate-only connection fingerprints
 	// staged by an indeterminate apply until a later candidate load proves
 	// them; without them the staged additions would be invisible to diffs.
@@ -418,11 +422,23 @@ type reloadOutcome struct {
 	err                 error
 }
 
+// ApplyResult reports post-reload settlement metadata from
+// ApplyGenerationResult (#19883).
+type ApplyResult struct {
+	// CandidateProven is true when charon is proven to have loaded the full
+	// candidate (or full clear), either via zero-error reload or via the live
+	// post-failure probe (#17882). Partial subsets, indeterminate probes,
+	// prior-proven rollbacks, unreachable charon, and pre-reload failures
+	// leave it false.
+	CandidateProven bool
+}
+
 type applySettleResult struct {
-	promoted        bool
-	candidateProven bool
-	promotedPeers   map[string]string
-	failedTeardown  map[string]bool
+	promoted            bool
+	candidateProven     bool
+	fullCandidateProven bool
+	promotedPeers       map[string]string
+	failedTeardown      map[string]bool
 }
 
 // settleAfterReload is the single post-reload settlement shared by
@@ -520,8 +536,13 @@ func (m *Manager) settleAfterReloadWithResult(out reloadOutcome, cfg *config.IPs
 		// with its new configuration, forcing the peer to authenticate
 		// again.
 		deferred := m.pendingReinitiationNames()
-		if cfg != nil {
-			initiateErr = m.reinitiateChangedConnections(cfg, changed, terminated, deferred, failed, hooks.PassiveVPNs)
+		pendingChildren := m.pendingInitiateChildNames()
+		if cfg != nil && !out.clear {
+			initRes := m.reinitiateChangedConnections(cfg, out.names, changed, terminated, deferred, pendingChildren, failed, hooks.PassiveVPNs)
+			initiateErr = initRes.err
+			m.settlePendingInitiateChildren(initRes.succeeded, initRes.failed, initRes.eligible, true)
+		} else if out.clear {
+			m.clearPendingInitiateChildren()
 		}
 		m.clearDeferredReinitiation(failed)
 		m.resolvePendingReinitiation(out.names, failed)
@@ -531,28 +552,38 @@ func (m *Manager) settleAfterReloadWithResult(out reloadOutcome, cfg *config.IPs
 		deferred := m.pendingReinitiationNames()
 		changed = excludingConnNames(changed, deferred)
 		terminated = excludingConnNames(terminated, deferred)
-		initiateErr = m.reinitiateChangedConnections(cfg, changed, terminated, nil, nil, hooks.PassiveVPNs)
+		initRes := m.reinitiateChangedConnections(cfg, out.names, changed, terminated, nil, nil, nil, hooks.PassiveVPNs)
+		initiateErr = initRes.err
+		m.settlePendingInitiateChildren(initRes.succeeded, initRes.failed, initRes.eligible, false)
 	case isCommitted && !out.clear:
 		if out.candidateProven && cfg != nil {
 			deferred := m.pendingReinitiationNames()
-			initiateErr = m.reinitiateChangedConnections(cfg, changed, terminated, deferred, failed, hooks.PassiveVPNs)
+			pendingChildren := m.pendingInitiateChildNames()
+			initRes := m.reinitiateChangedConnections(cfg, out.names, changed, terminated, deferred, pendingChildren, failed, hooks.PassiveVPNs)
+			initiateErr = initRes.err
+			m.settlePendingInitiateChildren(initRes.succeeded, initRes.failed, initRes.eligible, true)
 			m.clearDeferredReinitiation(failed)
 			m.resolvePendingReinitiation(out.names, failed)
 		}
 	case isCommitted && out.clear:
+		m.clearPendingInitiateChildren()
 		m.clearDeferredReinitiation(failed)
 		m.resolvePendingReinitiation(out.names, failed)
 	case out.clear:
 		// Clear's partial settlement drops deferred-start debt for
 		// failed teardown; ApplyGeneration's clear partial previously
 		// left it to the next proven load (resolvePendingReinitiation).
+		if len(out.names) == 0 {
+			m.clearPendingInitiateChildren()
+		}
 		m.clearDeferredReinitiation(failed)
 	}
 	res := applySettleResult{
-		promoted:        true,
-		candidateProven: out.err == nil || out.candidateProven,
-		promotedPeers:   promotedPeers,
-		failedTeardown:  failedSet,
+		promoted:            true,
+		candidateProven:     out.err == nil || out.candidateProven,
+		fullCandidateProven: out.err == nil || (!out.partial && !out.indeterminate && out.candidateProven),
+		promotedPeers:       promotedPeers,
+		failedTeardown:      failedSet,
 	}
 	if out.err != nil {
 		return res, errors.Join(out.err, termErr, initiateErr)
@@ -561,8 +592,17 @@ func (m *Manager) settleAfterReloadWithResult(out reloadOutcome, cfg *config.IPs
 }
 
 func (m *Manager) ApplyGeneration(ipsecCfg *config.IPsecConfig, generation string, hooks ApplyHooks) error {
-	_, err := m.applyGenerationWithPeerOverrides(ipsecCfg, generation, hooks, nil)
+	_, err := m.ApplyGenerationResult(ipsecCfg, generation, hooks)
 	return err
+}
+
+// ApplyGenerationResult is ApplyGeneration and additionally returns
+// settlement metadata so callers can distinguish a proven candidate load
+// (including committedCandidateError with candidateProven=true) from
+// unproven or rolled-back failures independently of hooks.Loaded (#19883).
+func (m *Manager) ApplyGenerationResult(ipsecCfg *config.IPsecConfig, generation string, hooks ApplyHooks) (ApplyResult, error) {
+	res, err := m.applyGenerationWithPeerOverrides(ipsecCfg, generation, hooks, nil)
+	return ApplyResult{CandidateProven: res.fullCandidateProven}, err
 }
 
 func (m *Manager) applyGenerationWithPeerOverrides(ipsecCfg *config.IPsecConfig, generation string, hooks ApplyHooks, peerOverrides map[string]string) (applySettleResult, error) {
@@ -1982,9 +2022,9 @@ func (m *Manager) terminateRemovedConns(removed []string) (terminated, failed []
 // destroys every member VPN's child SAs, so re-initiation walks every
 // surviving active eager member VPN on that gateway and deduplicates by
 // child name rather than connection name (#19273).
-func (m *Manager) reinitiateChangedConnections(ipsecCfg *config.IPsecConfig, changed, terminated, deferred, failed []string, passiveVPNs map[string]bool) error {
-	if ipsecCfg == nil || (len(changed) == 0 && len(deferred) == 0) {
-		return nil
+func (m *Manager) reinitiateChangedConnections(ipsecCfg *config.IPsecConfig, targetNames map[string]bool, changed, terminated, deferred, pendingChildren, failed []string, passiveVPNs map[string]bool) reinitiateResult19884 {
+	if ipsecCfg == nil || (len(changed) == 0 && len(deferred) == 0 && len(pendingChildren) == 0) {
+		return reinitiateResult19884{}
 	}
 	changedSet := make(map[string]bool, len(changed)+len(deferred))
 	for _, name := range changed {
@@ -2004,8 +2044,12 @@ func (m *Manager) reinitiateChangedConnections(ipsecCfg *config.IPsecConfig, cha
 			terminatedSet[name] = true
 		}
 	}
-	if len(changedSet) == 0 || len(terminatedSet) == 0 {
-		return nil
+	pendingChildSet := make(map[string]bool, len(pendingChildren))
+	for _, child := range pendingChildren {
+		pendingChildSet[child] = true
+	}
+	if len(pendingChildSet) == 0 && (len(changedSet) == 0 || len(terminatedSet) == 0) {
+		return reinitiateResult19884{}
 	}
 	// Membership is per-VPN (#15989 fold): a VPN the renderer skipped
 	// (e.g. a gateway-less PSK, #10681 invalid bind-interface, or #19271
@@ -2017,6 +2061,9 @@ func (m *Manager) reinitiateChangedConnections(ipsecCfg *config.IPsecConfig, cha
 	}
 	connectionKeys := gatewayKeysFor(ipsecCfg)
 	var errs []error
+	var succeeded []string
+	var failedChildren []string
+	eligible := make(map[string]bool)
 	// #19273: terminateRemovedConns force-terminates a changed #15024
 	// gateway-grouped connection whole (`--terminate --ike <gateway> --force`),
 	// destroying every member VPN's child SAs. Deduplicate per child name
@@ -2031,24 +2078,38 @@ func (m *Manager) reinitiateChangedConnections(ipsecCfg *config.IPsecConfig, cha
 		}
 		vpn := ipsecCfg.VPNs[name]
 		connName := connectionKeys[name]
-		if !changedSet[connName] || !terminatedSet[connName] {
+		if targetNames != nil && !targetNames[connName] {
 			continue
 		}
 		if passiveVPNs[name] || !vpnEagerlyInitiates(ipsecCfg, vpn) {
 			continue
 		}
+		connTriggered := changedSet[connName] && terminatedSet[connName]
 		for _, child := range effectiveTrafficSelectors(name, vpn) {
+			eligible[child.Name] = true
+			childRetry := pendingChildSet[child.Name] && !failedSet[connName]
+			if !connTriggered && !childRetry {
+				continue
+			}
 			if doneChild[child.Name] {
 				continue
 			}
 			doneChild[child.Name] = true
 			if err := m.InitiateConnection(child.Name); err != nil {
+				failedChildren = append(failedChildren, child.Name)
 				errs = append(errs, fmt.Errorf("reinitiate changed IPsec connection %s child %s: %w",
 					connName, child.Name, err))
+			} else {
+				succeeded = append(succeeded, child.Name)
 			}
 		}
 	}
-	return errors.Join(errs...)
+	return reinitiateResult19884{
+		succeeded: sortedUniqueNames19884(succeeded),
+		failed:    sortedUniqueNames19884(failedChildren),
+		eligible:  eligible,
+		err:       errors.Join(errs...),
+	}
 }
 
 // vpnEagerlyInitiates reports whether the rendered child policy for vpn

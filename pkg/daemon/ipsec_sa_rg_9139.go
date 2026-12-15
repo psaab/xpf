@@ -127,7 +127,14 @@ func (d *Daemon) applyIPsecTracked(cfg *config.Config) error {
 	return d.applyIPsecTrackedLocked(cfg)
 }
 
-func (d *Daemon) applyIPsecTrackedLocked(cfg *config.Config) error {
+// withIPsecApplyGenerationLocked brackets an actual IPsec write/reload with
+// ipsecApplyActive/ipsecApplySeq and wires the shared Written/Loaded
+// generation hooks (#9641, #19886). Caller must hold d.ipsecApplyMu.
+func (d *Daemon) withIPsecApplyGenerationLocked(
+	cfg *config.Config,
+	passive map[string]bool,
+	fn func(gen string, hooks ipsec.ApplyHooks) error,
+) (loaded bool, err error) {
 	d.ipsecApplyActive.Add(1)
 	d.ipsecApplySeq.Add(1)
 	defer func() {
@@ -135,10 +142,7 @@ func (d *Daemon) applyIPsecTrackedLocked(cfg *config.Config) error {
 		d.ipsecApplyActive.Add(-1)
 	}()
 	gen := d.ipsecApplyGeneration(cfg)
-	passive := d.passiveIPsecVPNs(cfg)
-	prepared := ipsec.PrepareConfig(cfg)
-	loaded := false
-	err := d.ipsec.ApplyGeneration(prepared, gen, ipsec.ApplyHooks{
+	hooks := ipsec.ApplyHooks{
 		Written: func() {
 			d.ipsecLoadedCfg.Store(nil)
 			d.rememberWrittenIPsecGeneration(gen, cfg)
@@ -149,6 +153,19 @@ func (d *Daemon) applyIPsecTrackedLocked(cfg *config.Config) error {
 			d.rememberLoadedIPsecGeneration(gen, cfg)
 		},
 		PassiveVPNs: passive,
+	}
+	err = fn(gen, hooks)
+	return loaded, err
+}
+
+func (d *Daemon) applyIPsecTrackedLocked(cfg *config.Config) error {
+	passive := d.passiveIPsecVPNs(cfg)
+	prepared := ipsec.PrepareConfig(cfg)
+	var res ipsec.ApplyResult
+	loaded, err := d.withIPsecApplyGenerationLocked(cfg, passive, func(gen string, hooks ipsec.ApplyHooks) error {
+		var applyErr error
+		res, applyErr = d.ipsec.ApplyGenerationResult(prepared, gen, hooks)
+		return applyErr
 	})
 	if err == nil {
 		d.ipsecLastAppliedCfg = cfg
@@ -157,10 +174,13 @@ func (d *Daemon) applyIPsecTrackedLocked(cfg *config.Config) error {
 		d.ipsecLastAppliedValid = true
 		d.syncIPsecPeerFailoverLoop(prepared, passive)
 	} else {
-		// #19272: preserve d.ipsecLastAppliedCfg so a failed RG reconcile stays
-		// retryable without losing the already-applied config pointer; clear
-		// only the passive-state cache so the next reconcile retries.
-		if loaded {
+		// #19272, #19883: update d.ipsecLastAppliedCfg whenever the candidate
+		// loaded cleanly (loaded) OR the post-failure probe proved charon
+		// loaded the full candidate (res.CandidateProven), so subsequent HA RG
+		// reconciliation does not revert live proven B back to stale A. Keep
+		// the prior pointer when B is unproven, rolled back, or partial. Clear
+		// the passive-state cache so the next reconcile retries.
+		if loaded || res.CandidateProven {
 			d.ipsecLastAppliedCfg = cfg
 			d.ipsecPeerFailover.lastAppliedPrepared = prepared
 			d.syncIPsecPeerFailoverLoop(prepared, passive)

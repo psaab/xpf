@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"log/slog"
 	"net/netip"
 	"slices"
@@ -1714,20 +1715,72 @@ func renderedConnectionHashes(cfg string, rendered map[string]bool) (map[string]
 	connections := cfg[connectionsStart+len(connectionsHeader) : secretsStart]
 	secrets := cfg[secretsStart+len(secretsHeader):]
 
+	// #19885: index top-level anchored blocks in one linear pass per section
+	// instead of restarting strings.Index from offset 0 for every connection
+	// and secret block (previously O(C^2) prefix-scan work).
+	connEntries := indexRenderedSectionEntries(connections)
+	secretEntries := indexRenderedSectionEntries(secrets)
+
+	var zeroSep = [1]byte{0}
+	var sum [sha256.Size]byte
+	var scratch [4096]byte
+	hasher := sha256.New()
 	for name := range rendered {
-		connection, ok := renderedSectionEntry(connections, name)
+		connection, ok := connEntries[name]
 		if !ok {
 			return nil, fmt.Errorf("rendered IPsec connection %q has no connection block", name)
 		}
-		secret, _ := renderedSectionEntry(secrets, "ike-"+name)
-		content := make([]byte, 0, len(connection)+1+len(secret))
-		content = append(content, connection...)
-		content = append(content, 0)
-		content = append(content, secret...)
-		hash := sha256.Sum256(content)
-		hashes[name] = hex.EncodeToString(hash[:])
+		secret := secretEntries["ike-"+name]
+		hasher.Reset()
+		writeStringToHash(hasher, connection, scratch[:])
+		_, _ = hasher.Write(zeroSep[:])
+		writeStringToHash(hasher, secret, scratch[:])
+		hasher.Sum(sum[:0])
+		hashes[name] = hex.EncodeToString(sum[:])
 	}
 	return hashes, nil
+}
+
+// writeStringToHash feeds s into h via a caller-provided scratch buffer,
+// avoiding the []byte(s) heap copy io.WriteString performs on hash.Hash.
+func writeStringToHash(h hash.Hash, s string, scratch []byte) {
+	for len(s) > 0 {
+		n := copy(scratch, s)
+		_, _ = h.Write(scratch[:n])
+		s = s[n:]
+	}
+}
+
+// indexRenderedSectionEntries scans section once and maps every anchored
+// top-level two-space-indented block ("  <name> {\n" .. "\n  }\n") to its
+// exact slice in section (#15180, #19885). Nested four-space headers
+// ("    local {\n") never match because the third byte is a space, preserving
+// #15180 anchoring semantics in O(len(section)) time.
+func indexRenderedSectionEntries(section string) map[string]string {
+	entries := make(map[string]string)
+	for pos := 0; pos < len(section); {
+		lineEnd := strings.IndexByte(section[pos:], '\n')
+		if lineEnd < 0 {
+			break
+		}
+		line := section[pos : pos+lineEnd]
+		nextPos := pos + lineEnd + 1
+		if len(line) > 4 && strings.HasPrefix(line, "  ") && !strings.HasPrefix(line, "   ") && strings.HasSuffix(line, " {") {
+			name := line[2 : len(line)-2]
+			closeOffset := strings.Index(section[nextPos:], "\n  }\n")
+			if closeOffset < 0 {
+				break
+			}
+			end := nextPos + closeOffset + len("\n  }\n")
+			if _, exists := entries[name]; !exists {
+				entries[name] = section[pos:end]
+			}
+			pos = end
+			continue
+		}
+		pos = nextPos
+	}
+	return entries
 }
 
 // renderedSectionEntry returns one top-level, two-space-indented section

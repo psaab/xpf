@@ -30,13 +30,14 @@ const maxConnStateBytes = 1 << 20
 // Pending, PendingChanged, PendingReinitiate, and PendingCandidate preserve
 // teardown, deferred-start, and staged-candidate work across a restart.
 type connState struct {
-	Loaded            []string          `json:"loaded"`
-	Pending           []string          `json:"pending_terminate"`
-	Fingerprints      map[string]string `json:"fingerprints,omitempty"`
-	PendingChanged    []string          `json:"pending_changed,omitempty"`
-	PendingReinitiate []string          `json:"pending_reinitiate,omitempty"`
-	PendingCandidate  map[string]string `json:"pending_candidate,omitempty"`
-	ActiveRemotePeers map[string]string `json:"active_remote_peers,omitempty"`
+	Loaded                  []string          `json:"loaded"`
+	Pending                 []string          `json:"pending_terminate"`
+	Fingerprints            map[string]string `json:"fingerprints,omitempty"`
+	PendingChanged          []string          `json:"pending_changed,omitempty"`
+	PendingReinitiate       []string          `json:"pending_reinitiate,omitempty"`
+	PendingInitiateChildren []string          `json:"pending_initiate_children,omitempty"`
+	PendingCandidate        map[string]string `json:"pending_candidate,omitempty"`
+	ActiveRemotePeers       map[string]string `json:"active_remote_peers,omitempty"`
 }
 
 // seedFromStateLocked folds the persisted state into this Manager, once, at
@@ -90,6 +91,15 @@ func (m *Manager) seedFromStateLocked() {
 		}
 		m.pendingReinitiate[name] = true
 	}
+	for _, child := range st.PendingInitiateChildren {
+		if child == "" {
+			continue
+		}
+		if m.pendingInitiateChildren == nil {
+			m.pendingInitiateChildren = make(map[string]bool, len(st.PendingInitiateChildren))
+		}
+		m.pendingInitiateChildren[child] = true
+	}
 	if len(st.PendingCandidate) > 0 {
 		m.pendingCandidateHashes = make(map[string]string, len(st.PendingCandidate))
 		for name, fingerprint := range st.PendingCandidate {
@@ -141,13 +151,14 @@ func (m *Manager) persistStateLocked() {
 		}
 	}
 	data, err := json.Marshal(connState{
-		Loaded:            sortedConnNames(m.prevConnNames),
-		Pending:           sortedConnNames(pending),
-		Fingerprints:      m.prevConnHashes,
-		PendingChanged:    sortedConnNames(pendingChanged),
-		PendingReinitiate: sortedConnNames(pendingReinitiate),
-		PendingCandidate:  pendingCandidate,
-		ActiveRemotePeers: m.cloneActiveRemotePeersLocked(),
+		Loaded:                  sortedConnNames(m.prevConnNames),
+		Pending:                 sortedConnNames(pending),
+		Fingerprints:            m.prevConnHashes,
+		PendingChanged:          sortedConnNames(pendingChanged),
+		PendingReinitiate:       sortedConnNames(pendingReinitiate),
+		PendingInitiateChildren: sortedConnNames(m.pendingInitiateChildren),
+		PendingCandidate:        pendingCandidate,
+		ActiveRemotePeers:       m.cloneActiveRemotePeersLocked(),
 	})
 	if err == nil {
 		if err = os.MkdirAll(filepath.Dir(m.statePath), 0o755); err == nil {
