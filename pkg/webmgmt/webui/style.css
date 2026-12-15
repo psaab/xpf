@@ -44,6 +44,7 @@ h3 { font-size: 14px; margin: 14px 0 6px; }
 .kv .v { font-size: 15px; }
 .kv .v.bad { color: var(--bad); }
 .kv .v.good { color: var(--good); }
+.kv .v.muted { color: var(--muted); font-size: 15px; }
 
 .totals { display: flex; gap: 28px; margin: 4px 0 8px; flex-wrap: wrap; }
 .totals div { display: flex; flex-direction: column; }
@@ -65,6 +66,7 @@ tr.click:hover { background: var(--chip); }
 tr.selected { background: var(--chip-on); }
 td.bad { color: var(--bad); }
 td.good { color: var(--good); }
+td.muted { color: var(--muted); }
 .empty td { color: var(--muted); font-style: italic; }
 
 svg.spark { width: 200px; height: 24px; display: block; }

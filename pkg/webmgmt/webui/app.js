@@ -313,20 +313,43 @@ function renderSessionsAndNAT(sess, pools, exporters) {
     ]);
   }
   const natRows = [];
-  for (const p of (Array.isArray(pools) ? pools : [])) {
-    const used = p.used_ports || 0;
-    const total = p.total_ports || 0;
-    const util = total > 0 ? used / total : 0;
+  const poolsAvailable = Array.isArray(pools);
+  for (const p of (poolsAvailable ? pools : [])) {
     const tr = el('tr');
     tr.appendChild(td(p.name || '—', 'mono'));
-    tr.appendChild(td(count(used), 'num'));
-    tr.appendChild(td(count(total), 'num'));
-    const b = td('', 'bar');
-    b.appendChild(bar(util, util > 0.9));
-    tr.appendChild(b);
+    if (p.not_installed) {
+      tr.appendChild(td('—', 'num muted'));
+      tr.appendChild(td(p.total_ports > 0 ? count(p.total_ports) : '—', 'num muted'));
+      tr.appendChild(td('not installed' + (p.not_installed_reason ? ': ' + p.not_installed_reason : ''), 'bad'));
+    } else if (p.utilization === 'NOT APPLICABLE') {
+      tr.appendChild(td('—', 'num muted'));
+      tr.appendChild(td('—', 'num muted'));
+      tr.appendChild(td('not applicable', 'muted'));
+    } else if (p.is_interface) {
+      tr.appendChild(td(count(p.used_ports || 0), 'num'));
+      tr.appendChild(td('interface', 'num muted'));
+      tr.appendChild(td('interface mode', 'muted'));
+    } else if (p.used_ports_known !== true || p.utilization === 'unknown') {
+      tr.appendChild(td('unknown', 'num muted'));
+      tr.appendChild(td(p.total_ports > 0 ? count(p.total_ports) : '—', 'num'));
+      tr.appendChild(td('unknown', 'muted'));
+    } else {
+      const used = p.used_ports || 0;
+      const total = p.total_ports || 0;
+      tr.appendChild(td(count(used), 'num'));
+      tr.appendChild(td(count(total), 'num'));
+      if (total > 0) {
+        const util = used / total;
+        const b = td('', 'bar');
+        b.appendChild(bar(util, util > 0.9));
+        tr.appendChild(b);
+      } else {
+        tr.appendChild(td(p.utilization || '0.0%', 'muted'));
+      }
+    }
     natRows.push(tr);
   }
-  fill(tbody('nat-table'), natRows, 'no NAT pools configured', 4);
+  fill(tbody('nat-table'), natRows, poolsAvailable ? 'no NAT pools configured' : 'NAT pool data unavailable', 4);
 
   const expRows = [];
   const collectors = (exporters && exporters.collectors) || [];

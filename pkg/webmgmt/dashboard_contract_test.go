@@ -78,3 +78,21 @@ func TestDashboardHAVRRPResponseObjectContract_19766(t *testing.T) {
 		}
 	}
 }
+
+func TestDashboardNATPoolOccupancyGatingContract_19767(t *testing.T) {
+	js := readEmbeddedWebUI(t, "app.js")
+
+	for _, want := range []string{
+		"p.not_installed",
+		"p.not_installed_reason",
+		"p.utilization === 'NOT APPLICABLE'",
+		"p.used_ports_known !== true",
+		"not installed",
+		"not applicable",
+		"NAT pool data unavailable",
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("app.js missing #19767 NAT occupancy contract fragment %q", want)
+		}
+	}
+}
