@@ -1394,10 +1394,13 @@ fn flow_cache_hit_worker_id_sharding_and_poll_wiring_19648() {
         "hit/miss late-DPI Drop must tear down and guard against drop-pinned forwarding (#19645)"
     );
     let fc_hit_src = include_str!("flow_cache_hit.rs");
+    let fg_stage_src = include_str!("forwarding_groups_stage.rs");
     assert!(
-        fc_hit_src.contains("worker_ctx.ident.worker_id as usize")
-            && fc_hit_src.contains("cached.fwd_group_decision != 0")
-            && fc_hit_src.contains("worker_ctx.forwarding.forwarding_groups.is_configured()"),
+        fc_hit_src.contains("account_forwarding_group_cache_hit_tx(")
+            && fc_hit_src.contains("cached.fwd_group_decision")
+            && fg_stage_src.contains("worker_ctx.ident.worker_id as usize")
+            && fg_stage_src.contains("cached_decision != 0")
+            && fg_stage_src.contains("worker_ctx.forwarding.forwarding_groups.is_configured()"),
         "flow-cache hit TX accounting must use worker_id, cached fwd_group_decision, and is_configured() gate (#19648)"
     );
 }

@@ -1397,24 +1397,14 @@ pub(super) fn stage_flow_cache_hit(
                 );
             }
         }
-        if !recycle_now
-            && !cached_metadata.is_reverse
-            && cached.fwd_group_decision != 0
-            && worker_ctx.forwarding.forwarding_groups.is_configured()
-        {
-            let fg_dec = crate::forwarding_groups::FwdDecision(cached.fwd_group_decision);
-            let fg_fwd_bytes = if meta.pkt_len > 0 {
-                meta.pkt_len as u64
-            } else {
-                desc.len as u64
-            };
-            super::forwarding_groups_stage::account_forwarding_group_tx(
-                worker_ctx.forwarding,
-                worker_ctx.ident.worker_id as usize,
-                fg_dec,
-                fg_fwd_bytes,
-            );
-        }
+        super::forwarding_groups_stage::account_forwarding_group_cache_hit_tx(
+            worker_ctx,
+            recycle_now,
+            cached_metadata.is_reverse,
+            cached.fwd_group_decision,
+            meta.pkt_len as u64,
+            desc.len as u64,
+        );
         if !recycle_now && let Some(src_mac) = live_source_mac {
             // Per-flow neighbor-learn memo: skip post-admission neighbor
             // learning when this flow is known off-link or freshly learned

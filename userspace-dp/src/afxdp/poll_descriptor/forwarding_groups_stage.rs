@@ -38,6 +38,38 @@ pub(super) fn account_forwarding_group_tx(
     }
 }
 
+/// Flow-cache-hit fast-path wrapper around [`account_forwarding_group_tx`]:
+/// gates on `!recycle_now && !is_reverse && cached_decision != 0 &&
+/// forwarding_groups.is_configured()` and shards by `worker_ctx.ident.worker_id`
+/// with zero HashMap lookup (#19648).
+#[inline(always)]
+pub(super) fn account_forwarding_group_cache_hit_tx(
+    worker_ctx: &WorkerContext,
+    recycle_now: bool,
+    is_reverse: bool,
+    cached_decision: u16,
+    meta_pkt_len: u64,
+    desc_len: u64,
+) {
+    if !recycle_now
+        && !is_reverse
+        && cached_decision != 0
+        && worker_ctx.forwarding.forwarding_groups.is_configured()
+    {
+        let fg_fwd_bytes = if meta_pkt_len > 0 {
+            meta_pkt_len
+        } else {
+            desc_len
+        };
+        account_forwarding_group_tx(
+            worker_ctx.forwarding,
+            worker_ctx.ident.worker_id as usize,
+            FwdDecision(cached_decision),
+            fg_fwd_bytes,
+        );
+    }
+}
+
 /// Resolves egress for a selected forwarding-group member (#19646).
 ///
 /// - When `egress_ifindex > 0`, resolution is strictly constrained to that
