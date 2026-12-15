@@ -1456,6 +1456,7 @@ func (d *Daemon) cliRatesSnapshot(window time.Duration, iface string) cli.RatesS
 	}
 	out := cli.RatesSnapshot{
 		Sampled:               r.Sampled,
+		AsOf:                  r.AsOf,
 		Window:                r.Window,
 		StepSec:               r.StepSec,
 		Total:                 convert(r.Total),

@@ -429,3 +429,59 @@ func TestRateHistoryUnknownSourceEmitsNoZeroAndMarksUnavailable_19772(t *testing
 		t.Fatalf("ge-0/0/0 post-recovery RxBps = %v, want 8000", gotSamples[1].RxBps)
 	}
 }
+
+func TestRateHistoryQueryEnforcesWindowCutoff_19773(t *testing.T) {
+	h := NewRateHistory()
+	t0 := time.Unix(1_730_000_080, 0)
+
+	// t=0 baseline, t=1 valid sample on ge-0/0/0.
+	h.Observe(t0, []RateCounters{
+		{Name: "ge-0/0/0", Source: RateSourceDataplane, RxBytes: 1000},
+	}, 1)
+	h.Observe(t0.Add(1*time.Second), []RateCounters{
+		{Name: "ge-0/0/0", Source: RateSourceDataplane, RxBytes: 2000},
+	}, 1)
+	// t=2 counter reset skips emitting a new sample for ge-0/0/0.
+	h.Observe(t0.Add(2*time.Second), []RateCounters{
+		{Name: "ge-0/0/0", Source: RateSourceDataplane, RxBytes: 100},
+	}, 1)
+	// t=3 source flip skips emitting a new sample for ge-0/0/0.
+	h.Observe(t0.Add(3*time.Second), []RateCounters{
+		{Name: "ge-0/0/0", Source: RateSourceNetlink, RxBytes: 50000},
+	}, 1)
+
+	// A 1-second window at t=3 must NOT return the stale t=1 sample.
+	res1s := h.Query(1*time.Second, "ge-0/0/0")
+	if len(res1s.Interfaces["ge-0/0/0"]) != 0 {
+		t.Fatalf("Query(1s) returned stale sample outside 1s window: %+v", res1s.Interfaces["ge-0/0/0"])
+	}
+	if res1s.AsOf != t0.Add(3*time.Second).Unix() {
+		t.Fatalf("AsOf = %d, want %d", res1s.AsOf, t0.Add(3*time.Second).Unix())
+	}
+
+	// A longer 10-second window at t=3 still covers the t=1 sample.
+	res10s := h.Query(10*time.Second, "ge-0/0/0")
+	if len(res10s.Interfaces["ge-0/0/0"]) != 1 || res10s.Interfaces["ge-0/0/0"][0].Time != t0.Add(1*time.Second).Unix() {
+		t.Fatalf("Query(10s) = %+v, want single sample from t=1", res10s.Interfaces["ge-0/0/0"])
+	}
+
+	// When sampling stops completely, QueryAt with a later wall-clock time expires old samples.
+	resExpired := h.QueryAt(t0.Add(15*time.Minute), 10*time.Minute, "ge-0/0/0")
+	if len(resExpired.Interfaces["ge-0/0/0"]) != 0 || len(resExpired.Total) != 0 {
+		t.Fatalf("QueryAt(t0+15m, 10m) returned expired samples: iface=%+v total=%+v",
+			resExpired.Interfaces["ge-0/0/0"], resExpired.Total)
+	}
+
+	// Verify minute-ring cutoff too: flush a minute bucket, then query past 24h.
+	h.Observe(t0.Add(30*time.Second), []RateCounters{
+		{Name: "ge-0/0/0", Source: RateSourceNetlink, RxBytes: 51000},
+	}, 1)
+	res24hFresh := h.QueryAt(t0.Add(2*time.Hour), 24*time.Hour, "ge-0/0/0")
+	if len(res24hFresh.Interfaces["ge-0/0/0"]) != 1 {
+		t.Fatalf("QueryAt(+2h, 24h) = %+v, want 1 flushed minute", res24hFresh.Interfaces["ge-0/0/0"])
+	}
+	res24hExpired := h.QueryAt(t0.Add(26*time.Hour), 24*time.Hour, "ge-0/0/0")
+	if len(res24hExpired.Interfaces["ge-0/0/0"]) != 0 {
+		t.Fatalf("QueryAt(+26h, 24h) returned expired minute sample: %+v", res24hExpired.Interfaces["ge-0/0/0"])
+	}
+}

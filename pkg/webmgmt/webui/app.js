@@ -109,6 +109,13 @@ function setConn(state, text) {
 
 function latest(ss) { return ss && ss.length ? ss[ss.length - 1] : null; }
 
+function isRateFresh(sample, asOf, stepSec) {
+  if (!sample) return false;
+  if (!asOf) return true;
+  const maxAge = Math.max(3, (Number(stepSec) || 1) * 2);
+  return (Number(asOf) - (Number(sample.t) || 0)) <= maxAge;
+}
+
 function spark(ss) {
   const svg = document.createElementNS(SVG, 'svg');
   svg.setAttribute('class', 'spark');
@@ -217,17 +224,19 @@ function renderSystem(st, health, vrrp) {
 
 function renderInterfaces() {
   const tot = latest(ratesData.total);
+  const totFresh = isRateFresh(tot, ratesData.as_of, ratesData.step_sec);
   $('totals').replaceChildren();
   if (tot) {
+    const staleTag = totFresh ? '' : ' (stale)';
     for (const [k, v] of [
-      ['RX (total)', human(tot.rx_bps, 'bps') + ' · ' + human(tot.rx_pps, 'pps')],
-      ['TX (total)', human(tot.tx_bps, 'bps') + ' · ' + human(tot.tx_pps, 'pps')],
-      ['Drops (total)', human(tot.drop_pps, 'pps')],
-      ['Active Sessions', count(tot.active_sessions)],
+      ['RX (total)', human(tot.rx_bps, 'bps') + ' · ' + human(tot.rx_pps, 'pps') + staleTag],
+      ['TX (total)', human(tot.tx_bps, 'bps') + ' · ' + human(tot.tx_pps, 'pps') + staleTag],
+      ['Drops (total)', human(tot.drop_pps, 'pps') + staleTag],
+      ['Active Sessions', count(tot.active_sessions) + staleTag],
     ]) {
       const d = el('div');
       d.appendChild(el('span', 'k', k));
-      d.appendChild(el('span', 'v', v));
+      d.appendChild(el('span', 'v' + (totFresh ? '' : ' muted'), v));
       $('totals').appendChild(d);
     }
   }
@@ -240,6 +249,7 @@ function renderInterfaces() {
     const ss = (ratesData.interfaces && ratesData.interfaces[i.name]) || [];
     const now = latest(ss);
     const rateUnavailable = unavailIfs.has(i.name);
+    const rateFresh = isRateFresh(now, ratesData.as_of, ratesData.step_sec);
     const hw = i.hw_drops || null;
     const oob = hw ? hw.rx_out_of_buffer : 0;
     const otherRx = hw ? (hw.rx_discards_phy + hw.rx_missed_errors + hw.rx_crc_errors) : 0;
@@ -250,6 +260,9 @@ function renderInterfaces() {
     if (rateUnavailable) {
       tr.appendChild(td('unavailable', 'num muted'));
       tr.appendChild(td('unavailable', 'num muted'));
+    } else if (now && !rateFresh) {
+      tr.appendChild(td('stale', 'num muted'));
+      tr.appendChild(td('stale', 'num muted'));
     } else {
       tr.appendChild(td(now ? human(now.rx_bps, 'bps') + '  ' + human(now.rx_pps, 'pps') : '—', 'num'));
       tr.appendChild(td(now ? human(now.tx_bps, 'bps') + '  ' + human(now.tx_pps, 'pps') : '—', 'num'));

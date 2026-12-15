@@ -24,6 +24,7 @@ type RateSample struct {
 // RatesSnapshot mirrors api.RatesResponse for remote `show interfaces rates` (#19588).
 type RatesSnapshot struct {
 	Sampled               bool
+	AsOf                  int64
 	Window                string
 	StepSec               int
 	Total                 []RateSample
@@ -75,6 +76,12 @@ func (s *Server) showInterfacesRates(resolution string, buf *strings.Builder) {
 			continue
 		}
 		last := ss[len(ss)-1]
+		if snap.AsOf > 0 && (snap.AsOf-last.Time) > max(int64(3), int64(snap.StepSec)*2) {
+			fmt.Fprintf(buf, "%-18s %12s %12s %11s %11s %10s  %s\n",
+				name, "stale", "stale", "stale", "stale", "—",
+				renderRateSparkline19588(ss, 24))
+			continue
+		}
 		fmt.Fprintf(buf, "%-18s %12s %12s %11s %11s %10s  %s\n",
 			name,
 			formatHumanRate19588(last.RxBps, "bps"),

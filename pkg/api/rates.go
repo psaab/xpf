@@ -53,6 +53,7 @@ type RateSample struct {
 // RatesResponse is the JSON payload returned by GET /api/v1/rates.
 type RatesResponse struct {
 	Sampled               bool                    `json:"sampled"`
+	AsOf                  int64                   `json:"as_of,omitempty"`
 	Window                string                  `json:"window"`
 	StepSec               int                     `json:"step_sec"`
 	Total                 []RateSample            `json:"total"`
@@ -106,6 +107,10 @@ func (r *rateRing) push(s RateSample) {
 }
 
 func (r *rateRing) last(n int) []RateSample {
+	return r.lastSince(n, 0, false)
+}
+
+func (r *rateRing) lastSince(n int, cutoffUnix int64, applyCutoff bool) []RateSample {
 	if n <= 0 || r.n == 0 {
 		return []RateSample{}
 	}
@@ -114,7 +119,11 @@ func (r *rateRing) last(n int) []RateSample {
 	}
 	out := make([]RateSample, 0, n)
 	for i := r.n - n; i < r.n; i++ {
-		out = append(out, r.buf[(r.start+i)%len(r.buf)])
+		s := r.buf[(r.start+i)%len(r.buf)]
+		if applyCutoff && s.Time <= cutoffUnix {
+			continue
+		}
+		out = append(out, s)
 	}
 	return out
 }
@@ -196,7 +205,14 @@ type RateHistory struct {
 	total    *rateSeries
 	prev     map[string]ratePrev
 	prevTime time.Time
+	nowFn    func() time.Time
 	sampled  bool
+}
+
+func (h *RateHistory) setClock(fn func() time.Time) {
+	h.mu.Lock()
+	h.nowFn = fn
+	h.mu.Unlock()
 }
 
 // NewRateHistory creates an empty bounded rate history store.
@@ -337,8 +353,17 @@ func (h *RateHistory) Observe(now time.Time, rows []RateCounters, activeSessions
 }
 
 // Query returns samples covering window (1s..10m from the 1s ring, >10m..24h
-// from the 1m ring). An empty iface returns all interfaces.
+// from the 1m ring) filtered by timestamp cutoff relative to the configured
+// clock (or latest observation time when no clock is installed). An empty
+// iface returns all interfaces.
 func (h *RateHistory) Query(window time.Duration, iface string) RatesResponse {
+	return h.QueryAt(time.Time{}, window, iface)
+}
+
+// QueryAt returns samples within window ending at now (or the configured
+// clock / latest observation time if now is zero), excluding stale samples
+// whose timestamps predate the requested window (#19773).
+func (h *RateHistory) QueryAt(now time.Time, window time.Duration, iface string) RatesResponse {
 	if window < time.Second {
 		window = 10 * time.Minute
 	}
@@ -348,6 +373,22 @@ func (h *RateHistory) Query(window time.Duration, iface string) RatesResponse {
 
 	h.mu.RLock()
 	defer h.mu.RUnlock()
+
+	ref := now
+	if ref.IsZero() {
+		if h.nowFn != nil {
+			ref = h.nowFn()
+		} else {
+			ref = h.prevTime
+		}
+	}
+	applyCutoff := !ref.IsZero()
+	var cutoffUnix int64
+	var asOf int64
+	if applyCutoff {
+		asOf = ref.Unix()
+		cutoffUnix = asOf - int64(window/time.Second)
+	}
 
 	useMinutes := window > RateSecondSamples*time.Second
 	stepSec := 1
@@ -362,13 +403,14 @@ func (h *RateHistory) Query(window time.Duration, iface string) RatesResponse {
 
 	pick := func(se *rateSeries) []RateSample {
 		if useMinutes {
-			return se.minutes.last(count)
+			return se.minutes.lastSince(count, cutoffUnix, applyCutoff)
 		}
-		return se.seconds.last(count)
+		return se.seconds.lastSince(count, cutoffUnix, applyCutoff)
 	}
 
 	out := RatesResponse{
 		Sampled:    h.sampled,
+		AsOf:       asOf,
 		Window:     window.String(),
 		StepSec:    stepSec,
 		Total:      pick(h.total),
@@ -406,6 +448,7 @@ func (s *Server) startRateSampler(ctx context.Context) {
 		return
 	}
 	s.rateSamplerOnce.Do(func() {
+		s.rateHistory.setClock(time.Now)
 		samplerCtx, cancel := context.WithCancel(ctx)
 		s.rateSamplerCancel.Store(&cancel)
 		s.rateSamplerWG.Add(1)

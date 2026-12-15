@@ -1185,6 +1185,7 @@ func (d *Daemon) grpcRatesSnapshot(window time.Duration, iface string) grpcapi.R
 	}
 	out := grpcapi.RatesSnapshot{
 		Sampled:               r.Sampled,
+		AsOf:                  r.AsOf,
 		Window:                r.Window,
 		StepSec:               r.StepSec,
 		Total:                 convert(r.Total),
