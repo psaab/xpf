@@ -678,7 +678,8 @@ type EVPNFDBMirror struct {
 	localAddrs        map[netip.Addr]bool          // all local router IPs (self-VTEP loop guard)
 	exportedLocalMACs map[uint32]map[string]bool   // VNI -> lowercase MAC actively exported locally (#19809)
 	state             []EVPNDomainState            // last successfully pushed sorted snapshot
-	lastSyncErr       error                        // non-nil when latest provider poll failed completely
+	lastSyncErr       error                        // non-nil when latest provider poll or push failed
+	publishDirty      bool                         // true after onUpdate failure until current state is acknowledged (#19876)
 	cancel            context.CancelFunc
 	wg                sync.WaitGroup
 	running           atomic.Bool
@@ -846,20 +847,29 @@ func (m *EVPNFDBMirror) Apply(parentCtx context.Context, cfg *config.Config) {
 		m.mu.Lock()
 		staticState := m.mergeLocked(nil)
 		changed := !reflect.DeepEqual(m.state, staticState)
+		dirty := m.publishDirty
 		cb := m.onUpdate
-		if !changed {
+		if !changed && !dirty {
 			m.state = staticState
 		}
 		m.lastSyncErr = nil
 		m.mu.Unlock()
-		if changed {
+		if changed || dirty {
+			var pushErr error
 			if cb != nil {
 				if err := cb(cloneEVPNDomainStates(staticState)); err != nil {
+					pushErr = err
 					slog.Debug("evpn fdb mirror static teardown push failed", "err", err)
 				}
 			}
 			m.mu.Lock()
-			m.state = staticState
+			if pushErr == nil {
+				m.state = staticState
+				m.publishDirty = false
+			} else {
+				m.publishDirty = true
+				m.lastSyncErr = pushErr
+			}
 			m.mu.Unlock()
 		}
 		return
@@ -1011,13 +1021,15 @@ func (m *EVPNFDBMirror) SyncOnce(ctx context.Context) error {
 	m.mu.RLock()
 	next := m.mergeLocked(entries)
 	changed := !reflect.DeepEqual(m.state, next)
+	dirty := m.publishDirty
 	cb := m.onUpdate
 	m.mu.RUnlock()
 
-	if changed && cb != nil {
+	if (changed || dirty) && cb != nil {
 		if err := cb(cloneEVPNDomainStates(next)); err != nil {
 			m.mu.Lock()
 			m.lastSyncErr = err
+			m.publishDirty = true
 			m.mu.Unlock()
 			return err
 		}
@@ -1026,6 +1038,7 @@ func (m *EVPNFDBMirror) SyncOnce(ctx context.Context) error {
 	m.mu.Lock()
 	m.state = next
 	m.lastSyncErr = nil
+	m.publishDirty = false
 	m.mu.Unlock()
 	return nil
 }
