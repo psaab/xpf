@@ -52,6 +52,9 @@ func TestPredecessorRestoreFailureRetainsPrivateCopyAndRetries19839(t *testing.T
 	if !isForwardEnvelopeGateRefusal(err) {
 		t.Fatalf("Run error = %v, must preserve forwardEnvelopeGateRefusal via %%w", err)
 	}
+	if !errors.Is(err, restoreErr) {
+		t.Fatalf("Run error = %v, must wrap restore failure %v via %%w", err, restoreErr)
+	}
 	if !strings.Contains(err.Error(), "predecessor backup restore failed") || !strings.Contains(err.Error(), ".predbak-") {
 		t.Fatalf("Run error = %v, want restore failure naming retained .predbak-* path", err)
 	}
@@ -92,8 +95,8 @@ func TestPredecessorRestoreFailureRetainsPrivateCopyAndRetries19839(t *testing.T
 		t.Fatalf("remove second file before retry: %v", err)
 	}
 
-	if err := r.restoreRetainedPredecessorBackup(retainedDir); err != nil {
-		t.Fatalf("retry restoreRetainedPredecessorBackup(%s): %v", retainedDir, err)
+	if err := r.RestoreRetainedPredecessorBackup(retainedDir); err != nil {
+		t.Fatalf("retry RestoreRetainedPredecessorBackup(%s): %v", retainedDir, err)
 	}
 	gotHash, herr := copyTreeChecksum(snapDir)
 	if herr != nil {
@@ -156,9 +159,80 @@ func TestPredecessorRestoreParentSyncFailureRetainsPrivateCopy19839(t *testing.T
 
 	// Explicit abandonment removes the retained backup cleanly.
 	replaceSnapshotSyncDir = origSync
-	if err := r.abandonRetainedPredecessorBackup(retainedDir); err != nil {
-		t.Fatalf("abandonRetainedPredecessorBackup: %v", err)
+	if err := r.AbandonRetainedPredecessorBackup(retainedDir); err != nil {
+		t.Fatalf("AbandonRetainedPredecessorBackup: %v", err)
 	}
+	assertNoPredbakLeftover14720(t, cfg)
+}
+
+// TestRestoreRetainedPredecessorBackup_CleanupFailureReturnsError19839 verifies
+// that RestoreRetainedPredecessorBackup returns an error if post-restore
+// removal of the retained .predbak-* directory fails (symmetric with
+// AbandonRetainedPredecessorBackup).
+func TestRestoreRetainedPredecessorBackup_CleanupFailureReturnsError19839(t *testing.T) {
+	r, cfg, fs := setupCommittedPredecessor14720(t)
+	genid := stagePredecessor14720(t, r, cfg, fs, true)
+	j := &Journal{
+		State:            StateStaged,
+		TargetVersion:    "1.0.0",
+		PreviousVersion:  "2.0.0",
+		SourceGeneration: genid,
+	}
+	backup, err := r.backupCommittedPredecessor(j, j.TargetVersion)
+	if err != nil || backup == nil {
+		t.Fatalf("backupCommittedPredecessor = (%v, %v)", backup, err)
+	}
+
+	// First restore fails -> retains backup with recovery.json.
+	origRestore := restoreSnapshotCopyTree
+	restoreSnapshotCopyTree = func(string, string) (string, error) {
+		return "", errors.New("transient restore EIO")
+	}
+	if err := r.restoreCommittedPredecessorBackup(backup); err == nil {
+		t.Fatal("expected first restore to fail and retain backup")
+	}
+	retainedDir := backup.backupDir
+	restoreSnapshotCopyTree = origRestore
+
+	// Second restore succeeds on destination, but cleanup fails.
+	cleanupErr := errors.New("injected post-restore cleanup EBUSY")
+	origRemove := removePredecessorBackupDir
+	removePredecessorBackupDir = func(string) error { return cleanupErr }
+	t.Cleanup(func() { removePredecessorBackupDir = origRemove })
+
+	err = r.RestoreRetainedPredecessorBackup(retainedDir)
+	if err == nil || !errors.Is(err, cleanupErr) {
+		t.Fatalf("RestoreRetainedPredecessorBackup error = %v, want wrapped %v", err, cleanupErr)
+	}
+	removePredecessorBackupDir = origRemove
+	if err := r.AbandonRetainedPredecessorBackup(retainedDir); err != nil {
+		t.Fatalf("cleanup retained dir: %v", err)
+	}
+}
+
+// TestVerifyFailure_RestoresPredecessorEvenWhenCurrentUnreadable19839 pins the
+// cleanupFailedVerifyCopy ordering fix: a committed predecessor backup must be
+// restored unconditionally on verify failure even if versions/current becomes
+// unreadable before cleanup runs.
+func TestVerifyFailure_RestoresPredecessorEvenWhenCurrentUnreadable19839(t *testing.T) {
+	r, cfg, fs := setupCommittedPredecessor14720(t)
+	origSnap := append([]byte(nil), predecessorDBSnap14720(t, cfg, "1.0.0")...)
+	plantLiveMarker16765(t, cfg)
+	stagePredecessor14720(t, r, cfg, fs, true)
+
+	// Corrupt versions/current during VERIFY (after COPY completes) and fail VERIFY.
+	curLink := filepath.Join(cfg.VersionsDir, "current")
+	fs.verifyPass = false
+	fs.verifyHook = func() {
+		_ = os.Remove(curLink)
+		_ = os.WriteFile(curLink, []byte("not-a-symlink"), 0o644)
+	}
+
+	err := r.Run(Options{})
+	if err == nil || !strings.Contains(err.Error(), "verify-dataplane:") {
+		t.Fatalf("Run error = %v, want verify-dataplane failure", err)
+	}
+	assertPredecessorSnapshotContent14720(t, cfg, origSnap)
 	assertNoPredbakLeftover14720(t, cfg)
 }
 

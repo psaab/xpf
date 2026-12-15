@@ -99,8 +99,12 @@ func TestSnapshotConfigDB_StashSecondFileFailurePreservesFreshAndErrors19838(t *
 	if err != nil || string(gotSecond) != freshSecond {
 		t.Fatalf("canonical rollback-1.json = (%q, %v), want intact fresh %q", gotSecond, err, freshSecond)
 	}
-	if _, err := os.Stat(snapDir + ".stage" + partialSuffix); !os.IsNotExist(err) {
-		t.Fatalf("staging partial left behind: stat err=%v", err)
+	stageMatches, gerr := filepath.Glob(snapDir + ".stage-*" + partialSuffix)
+	if gerr != nil {
+		t.Fatalf("glob staging partials: %v", gerr)
+	}
+	if len(stageMatches) != 0 {
+		t.Fatalf("staging partial left behind: %v", stageMatches)
 	}
 
 	// Control: once copy succeeds, stash adopts the exact complete predecessor bytes.
@@ -169,4 +173,83 @@ func TestRun_PreflightStashSecondFileFailureDoesNotPublishPreflight19838(t *test
 		t.Fatalf("canonical rollback-1.json = (%q, %v), want restored predecessor %q", gotSecond, rerr, predSecond)
 	}
 	assertNoPredbakLeftover14720(t, cfg)
+}
+
+// TestReplaceSnapshotDirDurable_InterruptedSwapRecoveryAndRollback19838 pins
+// crash-window protection and rollback ordering in replaceSnapshotDirDurable:
+//  1. A displaced .dbsnap.prev tree survives removeAllPartials() and is
+//     restored back to .dbsnap if a crash occurs before the second rename.
+//  2. When the second rename (stageDir -> dst) fails, prevDir -> dst rollback
+//     and parent SyncDir run BEFORE stageParent is removed, keeping dst intact.
+func TestReplaceSnapshotDirDurable_InterruptedSwapRecoveryAndRollback19838(t *testing.T) {
+	r, cfg, _ := setupCommittedPredecessor14720(t)
+	snapDir := filepath.Join(cfg.VersionsDir, ".1.0.0.dbsnap")
+	prevDir := snapDir + snapshotPrevSuffix
+	const origContent = liveEnvelope16765 + `{"Children":[{"Keys":["system","host-name","ORIG-PREV-19838"]}]}`
+	mkfile(t, filepath.Join(snapDir, "active.json"), origContent)
+
+	// Model a crash between Rename(dst, prevDir) and Rename(stageDir, dst).
+	if err := os.Rename(snapDir, prevDir); err != nil {
+		t.Fatalf("simulate mid-swap rename: %v", err)
+	}
+	// removeAllPartials must NOT delete .prev.
+	r.removeAllPartials()
+	if _, err := os.Stat(prevDir); err != nil {
+		t.Fatalf("removeAllPartials deleted crash-protected %s: %v", prevDir, err)
+	}
+	// Recovery restores prevDir -> snapDir cleanly.
+	if err := r.recoverInterruptedSnapshotSwap(snapDir); err != nil {
+		t.Fatalf("recoverInterruptedSnapshotSwap: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(snapDir, "active.json"))
+	if err != nil || string(got) != origContent {
+		t.Fatalf("recovered snapshot = (%q, %v), want %q", got, err, origContent)
+	}
+	if _, err := os.Stat(prevDir); !os.IsNotExist(err) {
+		t.Fatalf("prevDir still present after recovery: %v", err)
+	}
+
+	// Inject failure on Rename(stageDir, dst): verify prevDir -> dst rollback
+	// and parent sync run while stageParent still exists, and dst stays intact.
+	srcDir := filepath.Join(t.TempDir(), "src")
+	mkfile(t, filepath.Join(srcDir, "active.json"), "NEW-CONTENT")
+
+	publishErr := errors.New("injected stage->dst rename EIO")
+	rollbackSyncErr := errors.New("injected rollback sync EIO")
+	stagePresentAtRollback := false
+	origRename := renameSnapshotDir
+	origSync := replaceSnapshotSyncDir
+	t.Cleanup(func() {
+		renameSnapshotDir = origRename
+		replaceSnapshotSyncDir = origSync
+	})
+	renameCalls := 0
+	renameSnapshotDir = func(oldpath, newpath string) error {
+		renameCalls++
+		if renameCalls == 2 && newpath == snapDir {
+			return publishErr
+		}
+		if renameCalls == 3 && oldpath == prevDir && newpath == snapDir {
+			matches, _ := filepath.Glob(snapDir + ".stage-*" + partialSuffix)
+			stagePresentAtRollback = len(matches) == 1
+		}
+		return origRename(oldpath, newpath)
+	}
+	replaceSnapshotSyncDir = func(string) error { return rollbackSyncErr }
+
+	err = r.replaceSnapshotDirDurable(srcDir, snapDir, copyTree)
+	if !errors.Is(err, publishErr) || !errors.Is(err, rollbackSyncErr) {
+		t.Fatalf("replaceSnapshotDirDurable error = %v, want both %v and %v wrapped via %%w", err, publishErr, rollbackSyncErr)
+	}
+	if !stagePresentAtRollback {
+		t.Fatal("stageParent was removed BEFORE prevDir -> dst rollback completed")
+	}
+	got, rerr := os.ReadFile(filepath.Join(snapDir, "active.json"))
+	if rerr != nil || string(got) != origContent {
+		t.Fatalf("snapshot after rollback = (%q, %v), want original %q", got, rerr, origContent)
+	}
+	stageMatches, _ := filepath.Glob(snapDir + ".stage-*" + partialSuffix)
+	if len(stageMatches) != 0 {
+		t.Fatalf("failed staging dir left behind after rollback: %v", stageMatches)
+	}
 }

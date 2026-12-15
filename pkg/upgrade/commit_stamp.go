@@ -128,7 +128,15 @@ const (
 	predecessorBackupRetained
 )
 
-const predecessorBackupRecoveryFile = "recovery.json"
+const (
+	predecessorBackupRecoveryFile = "recovery.json"
+	// snapshotPrevSuffix names the displaced previous canonical snapshot
+	// during replaceSnapshotDirDurable (#19838, #19839). Deliberately NOT
+	// ending in partialSuffix (".partial") so removeAllPartials() never
+	// deletes an interrupted swap's sole intact previous snapshot before
+	// recoverInterruptedSnapshotSwap restores it back to dst.
+	snapshotPrevSuffix = ".prev"
+)
 
 // predecessorBackupRecovery persists recovery metadata inside a retained
 // .predbak-* directory when a compensating restore fails (#19839).
@@ -175,6 +183,7 @@ var (
 	stashSnapshotCopyTree      = copyTree
 	restoreSnapshotCopyTree    = copyTree
 	replaceSnapshotSyncDir     func(string) error
+	renameSnapshotDir          = os.Rename
 	removePredecessorBackupDir = os.RemoveAll
 )
 
@@ -199,6 +208,9 @@ func (r *Runner) backupCommittedPredecessor(j *Journal, target string) (*predece
 	b.stampData = data
 
 	snap := filepath.Join(r.cfg.VersionsDir, "."+target+".dbsnap")
+	if err := r.recoverInterruptedSnapshotSwap(snap); err != nil {
+		return nil, fmt.Errorf("recover interrupted snapshot swap for %s: %w", snap, err)
+	}
 	if _, err := os.Stat(snap); os.IsNotExist(err) {
 		return b, nil
 	} else if err != nil {
@@ -211,8 +223,24 @@ func (r *Runner) backupCommittedPredecessor(j *Journal, target string) (*predece
 	b.backupDir = tmp
 	b.dbsnapDir = filepath.Join(tmp, "dbsnap")
 	if _, err := backupSnapshotCopyTree(snap, b.dbsnapDir); err != nil {
-		_ = os.RemoveAll(tmp)
+		if rerr := os.RemoveAll(tmp); rerr != nil {
+			r.logf("upgrade: WARN remove failed predecessor backup %s: %v", tmp, rerr)
+		} else if serr := partialSweepSyncDir(r.cfg.VersionsDir); serr != nil {
+			r.logf("upgrade: WARN fsync versions dir after failed backup cleanup %s: %v", tmp, serr)
+		}
 		return nil, fmt.Errorf("copy committed snapshot backup: %w", err)
+	}
+	// Durably link both dbsnap inside .predbak-* and .predbak-* itself inside
+	// VersionsDir so a later retained recovery copy survives power loss (#19839).
+	if err := fsatomic.SyncDir(tmp); err != nil {
+		_ = os.RemoveAll(tmp)
+		_ = partialSweepSyncDir(r.cfg.VersionsDir)
+		return nil, fmt.Errorf("fsync committed snapshot backup dir %s: %w", tmp, err)
+	}
+	if err := fsatomic.SyncDir(r.cfg.VersionsDir); err != nil {
+		_ = os.RemoveAll(tmp)
+		_ = partialSweepSyncDir(r.cfg.VersionsDir)
+		return nil, fmt.Errorf("fsync versions dir after committed snapshot backup %s: %w", tmp, err)
 	}
 	return b, nil
 }
@@ -224,27 +252,33 @@ func (r *Runner) backupCommittedPredecessor(j *Journal, target string) (*predece
 // remove a backup intentionally retained for recovery after a failed restore
 // (#19839). Cleanup failures log the retained path loudly.
 func (r *Runner) discardPredecessorBackup(b *predecessorStampBackup) {
+	_ = r.discardPredecessorBackupErr(b)
+}
+
+func (r *Runner) discardPredecessorBackupErr(b *predecessorStampBackup) error {
 	if b == nil {
-		return
+		return nil
 	}
 	if b.outcome == predecessorBackupRetained {
-		return
+		return nil
 	}
 	if b.backupDir == "" {
 		b.outcome = predecessorBackupDisposed
-		return
+		return nil
 	}
 	dir := b.backupDir
 	if err := removePredecessorBackupDir(dir); err != nil {
 		r.logf("upgrade: WARN cleanup of predecessor backup %s failed (path retained on disk): %v", dir, err)
-		return
+		return fmt.Errorf("remove predecessor backup %s: %w", dir, err)
 	}
 	if serr := partialSweepSyncDir(r.cfg.VersionsDir); serr != nil {
 		r.logf("upgrade: WARN fsync versions dir after predecessor backup discard (%s): %v", dir, serr)
+		return fmt.Errorf("fsync versions dir after removing predecessor backup %s: %w", dir, serr)
 	}
 	b.backupDir = ""
 	b.dbsnapDir = ""
 	b.outcome = predecessorBackupDisposed
+	return nil
 }
 
 // closePredecessorBackup is the single invocation-scoped finalizer for a
@@ -282,67 +316,142 @@ func (b *predecessorStampBackup) discardAdoptedSnapshotDir() {
 	b.dbsnapDir = ""
 }
 
-// replaceSnapshotDirDurable stages a complete copy of src into a sibling
-// .stage.partial directory inside dst's parent, fsyncs it, and swaps it into
+func (r *Runner) snapshotSwapSyncParent(parentDir string) error {
+	if replaceSnapshotSyncDir != nil {
+		return replaceSnapshotSyncDir(parentDir)
+	}
+	return fsatomic.SyncDir(parentDir)
+}
+
+// recoverInterruptedSnapshotSwap reconciles a leftover dst.prev directory left
+// behind if a prior replaceSnapshotDirDurable crashed mid-swap (#19838, #19839):
+//   - If dst is absent, rename dst.prev back to dst and fsync parentDir so the
+//     sole intact prior snapshot is restored before any subsequent mutation.
+//   - If dst already exists, dst.prev was superseded; remove it fail-closed
+//     and fsync parentDir.
+func (r *Runner) recoverInterruptedSnapshotSwap(dst string) error {
+	dst = filepath.Clean(dst)
+	parentDir := filepath.Dir(dst)
+	prevDir := dst + snapshotPrevSuffix
+	if _, perr := os.Lstat(prevDir); os.IsNotExist(perr) {
+		return nil
+	} else if perr != nil {
+		return fmt.Errorf("stat displaced snapshot %s: %w", prevDir, perr)
+	}
+	if _, derr := os.Lstat(dst); os.IsNotExist(derr) {
+		if rerr := renameSnapshotDir(prevDir, dst); rerr != nil {
+			return fmt.Errorf("restore displaced snapshot %s -> %s: %w", prevDir, dst, rerr)
+		}
+		if serr := r.snapshotSwapSyncParent(parentDir); serr != nil {
+			return fmt.Errorf("fsync parent dir %s after restoring displaced snapshot %s: %w", parentDir, dst, serr)
+		}
+		return nil
+	} else if derr != nil {
+		return fmt.Errorf("stat destination snapshot %s during swap recovery: %w", dst, derr)
+	}
+	if rerr := os.RemoveAll(prevDir); rerr != nil {
+		return fmt.Errorf("remove superseded displaced snapshot %s: %w", prevDir, rerr)
+	}
+	if serr := r.snapshotSwapSyncParent(parentDir); serr != nil {
+		return fmt.Errorf("fsync parent dir %s after removing superseded snapshot %s: %w", parentDir, prevDir, serr)
+	}
+	return nil
+}
+
+// replaceSnapshotDirDurable stages a complete copy of src into a fresh unique
+// sibling staging directory inside dst's parent, fsyncs it, and swaps it into
 // dst recoverably (#19838, #19839):
-//   - Any copy failure cleans up .stage.partial and leaves dst completely
-//     untouched (never absent or partial).
-//   - If dst exists, it is moved aside to .old.partial before renaming
-//     .stage.partial -> dst; if the second rename fails, .old.partial is
-//     renamed back to dst before returning the error.
-//   - The parent directory is fsynced before .old.partial is removed so the
+//   - Staging uses a fresh os.MkdirTemp wrapper (.<ver>.dbsnap.stage-*.partial)
+//     so stale files from a previous failed attempt can never mix into the copy.
+//   - Any copy failure cleans up the staging dir and leaves dst untouched.
+//   - If dst exists, it is moved aside to dst.prev (protected from
+//     removeAllPartials) before promoting stage -> dst; if promotion fails,
+//     dst.prev -> dst + parent SyncDir run FIRST (with %w error wrapping)
+//     before cleaning up the failed staging directory.
+//   - The parent directory is fsynced before dst.prev is removed so the
 //     published replacement is durable before the prior copy gives way.
 func (r *Runner) replaceSnapshotDirDurable(src, dst string, copyFn func(string, string) (string, error)) error {
 	dst = filepath.Clean(dst)
 	parentDir := filepath.Dir(dst)
-	stageDir := dst + ".stage" + partialSuffix
-	oldDir := dst + ".old" + partialSuffix
-	_ = os.RemoveAll(stageDir)
-	_ = os.RemoveAll(oldDir)
+	prevDir := dst + snapshotPrevSuffix
+
+	if err := r.recoverInterruptedSnapshotSwap(dst); err != nil {
+		return err
+	}
+
+	stageParent, err := os.MkdirTemp(parentDir, filepath.Base(dst)+".stage-*"+partialSuffix)
+	if err != nil {
+		return fmt.Errorf("create snapshot staging dir in %s: %w", parentDir, err)
+	}
+	stageDir := filepath.Join(stageParent, "tree")
 
 	if _, err := copyFn(src, stageDir); err != nil {
-		_ = os.RemoveAll(stageDir)
+		if cerr := os.RemoveAll(stageParent); cerr != nil {
+			r.logf("upgrade: WARN remove failed snapshot staging dir %s: %v", stageParent, cerr)
+		}
 		return err
 	}
 	if err := fsatomic.SyncDir(stageDir); err != nil {
-		_ = os.RemoveAll(stageDir)
+		if cerr := os.RemoveAll(stageParent); cerr != nil {
+			r.logf("upgrade: WARN remove failed snapshot staging dir %s: %v", stageParent, cerr)
+		}
 		return fmt.Errorf("fsync staged snapshot %s: %w", stageDir, err)
 	}
-	syncParent := func(dir string) error {
-		if replaceSnapshotSyncDir != nil {
-			return replaceSnapshotSyncDir(dir)
+	if err := fsatomic.SyncDir(stageParent); err != nil {
+		if cerr := os.RemoveAll(stageParent); cerr != nil {
+			r.logf("upgrade: WARN remove failed snapshot staging dir %s: %v", stageParent, cerr)
 		}
-		return fsatomic.SyncDir(dir)
+		return fmt.Errorf("fsync snapshot staging wrapper %s: %w", stageParent, err)
 	}
 
 	hadOld := false
 	if _, err := os.Lstat(dst); err == nil {
-		if rerr := os.Rename(dst, oldDir); rerr != nil {
-			_ = os.RemoveAll(stageDir)
+		if rerr := renameSnapshotDir(dst, prevDir); rerr != nil {
+			if cerr := os.RemoveAll(stageParent); cerr != nil {
+				r.logf("upgrade: WARN remove failed snapshot staging dir %s: %v", stageParent, cerr)
+			}
 			return fmt.Errorf("move previous snapshot %s aside: %w", dst, rerr)
 		}
 		hadOld = true
 	} else if !os.IsNotExist(err) {
-		_ = os.RemoveAll(stageDir)
+		if cerr := os.RemoveAll(stageParent); cerr != nil {
+			r.logf("upgrade: WARN remove failed snapshot staging dir %s: %v", stageParent, cerr)
+		}
 		return fmt.Errorf("stat destination snapshot %s: %w", dst, err)
 	}
 
-	if err := os.Rename(stageDir, dst); err != nil {
-		_ = os.RemoveAll(stageDir)
+	if err := renameSnapshotDir(stageDir, dst); err != nil {
+		// Restore the displaced previous snapshot FIRST (and fsync parentDir)
+		// before removing the failed staging directory so a crash during
+		// cleanup cannot leave dst absent (#19838, #19839).
+		var rollbackErr error
 		if hadOld {
-			if rerr := os.Rename(oldDir, dst); rerr != nil {
-				return fmt.Errorf("publish staged snapshot %s: %w (rollback of previous snapshot also failed: %v)", dst, err, rerr)
+			if rerr := renameSnapshotDir(prevDir, dst); rerr != nil {
+				rollbackErr = fmt.Errorf("rollback previous snapshot %s -> %s: %w", prevDir, dst, rerr)
+			} else if serr := r.snapshotSwapSyncParent(parentDir); serr != nil {
+				rollbackErr = fmt.Errorf("fsync parent dir %s after rollback: %w", parentDir, serr)
 			}
-			_ = syncParent(parentDir)
+		}
+		if cerr := os.RemoveAll(stageParent); cerr != nil {
+			r.logf("upgrade: WARN remove failed snapshot staging dir %s: %v", stageParent, cerr)
+		}
+		if rollbackErr != nil {
+			return fmt.Errorf("publish staged snapshot %s: %w (%w)", dst, err, rollbackErr)
 		}
 		return fmt.Errorf("publish staged snapshot %s: %w", dst, err)
 	}
-	if err := syncParent(parentDir); err != nil {
+	if err := r.snapshotSwapSyncParent(parentDir); err != nil {
 		return fmt.Errorf("fsync parent dir %s after snapshot replacement: %w", parentDir, err)
 	}
+	if cerr := os.RemoveAll(stageParent); cerr != nil {
+		r.logf("upgrade: WARN remove empty snapshot staging wrapper %s: %v", stageParent, cerr)
+	}
 	if hadOld {
-		_ = os.RemoveAll(oldDir)
-		_ = syncParent(parentDir)
+		if rerr := os.RemoveAll(prevDir); rerr != nil {
+			r.logf("upgrade: WARN remove displaced previous snapshot %s: %v", prevDir, rerr)
+		} else if serr := r.snapshotSwapSyncParent(parentDir); serr != nil {
+			r.logf("upgrade: WARN fsync parent dir %s after removing displaced snapshot %s: %v", parentDir, prevDir, serr)
+		}
 	}
 	return nil
 }
@@ -400,6 +509,10 @@ func (r *Runner) writePredecessorRecoveryMetadata(b *predecessorStampBackup, sna
 	metaPath := filepath.Join(b.backupDir, predecessorBackupRecoveryFile)
 	if err := fsatomic.WriteFileDurable(metaPath, data, 0o644); err != nil {
 		r.logf("upgrade: WARN persist predecessor recovery metadata %s: %v", metaPath, err)
+		return
+	}
+	if serr := fsatomic.SyncDir(r.cfg.VersionsDir); serr != nil {
+		r.logf("upgrade: WARN fsync versions dir after persisting predecessor recovery metadata %s: %v", metaPath, serr)
 	}
 }
 
@@ -485,12 +598,15 @@ func (r *Runner) restoreCommittedPredecessorBackup(b *predecessorStampBackup) er
 	}
 
 	// Destination is verified durable; clear retained state (if this was a retry)
-	// and remove the temporary private backup tree.
+	// and remove the temporary private backup tree. Surface any cleanup error so
+	// callers (including RestoreRetainedPredecessorBackup) do not mistake a
+	// leftover .predbak-* dir for a fully cleaned restore (#19839).
+	dir := b.backupDir
 	b.outcome = predecessorBackupActive
-	r.discardPredecessorBackup(b)
-	if b.backupDir == "" {
-		b.outcome = predecessorBackupRestored
+	if cleanupErr := r.discardPredecessorBackupErr(b); cleanupErr != nil {
+		return fmt.Errorf("predecessor %s restored, but cleanup of private backup %s failed: %w", b.version, dir, cleanupErr)
 	}
+	b.outcome = predecessorBackupRestored
 	return nil
 }
 
@@ -506,9 +622,20 @@ func (r *Runner) validateRetainedPredecessorBackupDir(backupDir string) (string,
 	return cleanDir, nil
 }
 
-// restoreRetainedPredecessorBackup retries restoration from a .predbak-*
-// directory retained on disk after a previous restore failure (#19839). The
-// private directory is removed only after restoration is verified durable.
+// RestoreRetainedPredecessorBackup acquires the host-wide upgrade lock and
+// retries restoration from a .predbak-* directory retained on disk after a
+// previous restore failure (#19839). The private directory is removed only
+// after restoration is verified durable; a cleanup failure after restore is
+// returned as an error (symmetric with AbandonRetainedPredecessorBackup).
+func (r *Runner) RestoreRetainedPredecessorBackup(backupDir string) error {
+	h, err := acquireUpgradeLock("upgrade", "")
+	if err != nil {
+		return fmt.Errorf("restore retained predecessor backup: %w", err)
+	}
+	defer func() { _ = h.Release() }()
+	return r.restoreRetainedPredecessorBackup(backupDir)
+}
+
 func (r *Runner) restoreRetainedPredecessorBackup(backupDir string) error {
 	cleanDir, err := r.validateRetainedPredecessorBackupDir(backupDir)
 	if err != nil {
@@ -536,8 +663,18 @@ func (r *Runner) restoreRetainedPredecessorBackup(backupDir string) error {
 	return r.restoreCommittedPredecessorBackup(b)
 }
 
-// abandonRetainedPredecessorBackup explicitly removes a retained .predbak-*
-// recovery copy once an operator decides not to retry restoration (#19839).
+// AbandonRetainedPredecessorBackup acquires the host-wide upgrade lock and
+// explicitly removes a retained .predbak-* recovery copy once an operator
+// decides not to retry restoration (#19839).
+func (r *Runner) AbandonRetainedPredecessorBackup(backupDir string) error {
+	h, err := acquireUpgradeLock("upgrade", "")
+	if err != nil {
+		return fmt.Errorf("abandon retained predecessor backup: %w", err)
+	}
+	defer func() { _ = h.Release() }()
+	return r.abandonRetainedPredecessorBackup(backupDir)
+}
+
 func (r *Runner) abandonRetainedPredecessorBackup(backupDir string) error {
 	cleanDir, err := r.validateRetainedPredecessorBackupDir(backupDir)
 	if err != nil {
@@ -552,18 +689,18 @@ func (r *Runner) abandonRetainedPredecessorBackup(backupDir string) error {
 	return nil
 }
 
-// wrapPredecessorRestoreError preserves the primary cut error via %w while
-// propagating a compensating restore failure and the retained recovery path
+// wrapPredecessorRestoreError preserves both the primary cut error and the
+// compensating restore failure via %w while naming the retained recovery path
 // (#19839). When restoreErr is nil, primary is returned verbatim.
 func wrapPredecessorRestoreError(primary error, b *predecessorStampBackup, restoreErr error) error {
 	if restoreErr == nil {
 		return primary
 	}
 	if b != nil && b.backupDir != "" {
-		return fmt.Errorf("%w; predecessor backup restore failed (recovery copy retained at %s): %v",
+		return fmt.Errorf("%w; predecessor backup restore failed (recovery copy retained at %s): %w",
 			primary, b.backupDir, restoreErr)
 	}
-	return fmt.Errorf("%w; predecessor backup restore failed: %v", primary, restoreErr)
+	return fmt.Errorf("%w; predecessor backup restore failed: %w", primary, restoreErr)
 }
 
 // stampInFlightVersion marks a copied target as non-committed until the cut

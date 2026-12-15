@@ -2148,16 +2148,17 @@ func (r *Runner) cleanupFailedVerifyCopy(j *Journal, predecessorBackups ...*pred
 	// prove ver is not the live dir, so NEVER delete it. Still rewind the
 	// journal below so a retry re-enters cleanly once the lookup recovers.
 	cur, curErr := r.readCurrentVersion()
-	if curErr != nil {
-		r.logf("upgrade: verify-fail cleanup SKIPPED for %s (cannot determine "+
-			"the live `current` version, so it cannot be proven non-live: %v)", ver, curErr)
-	} else if predecessorBackup := firstPredecessorBackup(predecessorBackups); predecessorBackup != nil {
-		// Guard (#14720): the target is the committed predecessor of the live
-		// version — the rollback target defaultRollbackTarget would restore.
-		// NEVER delete it; restore its committed stamp/snapshot instead.
+	if predecessorBackup := firstPredecessorBackup(predecessorBackups); predecessorBackup != nil {
+		// Guard (#14720, #19839): the target is the committed predecessor of
+		// the live version — the rollback target defaultRollbackTarget would
+		// restore. NEVER delete it; always restore its committed
+		// stamp/snapshot unconditionally, even if readCurrentVersion() failed.
 		r.logf("upgrade: verify-fail cleanup SKIPPED for %s (it is the committed "+
 			"predecessor of live %s; preserving the rollback target)", ver, j.PreviousVersion)
 		restoreErr = r.restoreCommittedPredecessorBackup(predecessorBackup)
+	} else if curErr != nil {
+		r.logf("upgrade: verify-fail cleanup SKIPPED for %s (cannot determine "+
+			"the live `current` version, so it cannot be proven non-live: %v)", ver, curErr)
 	} else if ver == j.PreviousVersion || ver == cur {
 		// Guard (a): the target version is the rollback target or the live
 		// `current` — its dir backs a runnable daemon. NEVER delete it. A

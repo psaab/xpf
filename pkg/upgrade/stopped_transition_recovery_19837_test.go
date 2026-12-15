@@ -25,12 +25,6 @@ func TestStoppedTransitionPreRenameFailureRestartsRunningUnit19837(t *testing.T)
 
 	renameErr := errors.New("injected pre-rename STOPPED journal failure")
 	stoppedWrites := 0
-	var restoreRename func()
-	t.Cleanup(func() {
-		if restoreRename != nil {
-			restoreRename()
-		}
-	})
 	origWrite := writeUpgradeJournal
 	t.Cleanup(func() { writeUpgradeJournal = origWrite })
 	writeUpgradeJournal = func(path string, data []byte, mode os.FileMode) error {
@@ -248,5 +242,60 @@ func TestStoppedTransitionPostRenameSyncErrorReconciles19837(t *testing.T) {
 	}
 	if !fs.unitRunning {
 		t.Fatal("new daemon not running after resume")
+	}
+}
+
+// TestStoppedTransitionPreRenameFailureUnitActiveProbeErrorFallback19837 pins
+// the conservative fallback in cutover.go: when Sys.UnitActive fails with a
+// probe error immediately before StopUnit, Runner assumes the unit may have
+// been active (stoppedByRun=true) so a pre-rename STOPPED journal failure
+// restarts the old daemon once instead of stranding a previously running unit.
+func TestStoppedTransitionPreRenameFailureUnitActiveProbeErrorFallback19837(t *testing.T) {
+	fs := newFakeSystem(t, "1.0.0")
+	r, cfg := testEnv(t, fs)
+	if err := r.Run(Options{AllowNoRollbackFirstCut: true}); err != nil {
+		t.Fatalf("first cut: %v", err)
+	}
+	stageSecondCut(t, r, cfg, fs)
+
+	fs.unitActiveErr = errors.New("injected dbus timeout on UnitActive")
+	renameErr := errors.New("injected pre-rename STOPPED journal failure")
+	origWrite := writeUpgradeJournal
+	t.Cleanup(func() { writeUpgradeJournal = origWrite })
+	writeUpgradeJournal = func(path string, data []byte, mode os.FileMode) error {
+		var j Journal
+		if err := json.Unmarshal(data, &j); err == nil && j.State == StateStopped {
+			restore := fsatomic.SetRenameFileForTesting(func(string, string) error {
+				return renameErr
+			})
+			err := origWrite(path, data, mode)
+			restore()
+			return err
+		}
+		return origWrite(path, data, mode)
+	}
+
+	fs.calls = nil
+	err := r.Run(Options{})
+	if err == nil || !errors.Is(err, renameErr) {
+		t.Fatalf("Run error = %v, want wrapped %v", err, renameErr)
+	}
+	if !fs.unitRunning {
+		t.Fatal("conservative fallback on UnitActive probe error must restart the old daemon")
+	}
+	starts := 0
+	for _, call := range fs.calls {
+		if call == "start" {
+			starts++
+		}
+		if call == "dropin" || call == "daemon-reload" {
+			t.Fatalf("unexpected flip call %q on STOPPED journal failure: calls=%v", call, fs.calls)
+		}
+	}
+	if starts != 1 {
+		t.Fatalf("recovery start count = %d, want 1 (calls=%v)", starts, fs.calls)
+	}
+	if got := currentTarget(t, cfg); got != "1.0.0" {
+		t.Fatalf("current -> %q, want 1.0.0 (no flip)", got)
 	}
 }
