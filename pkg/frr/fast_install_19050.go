@@ -106,8 +106,55 @@ type fastExecutor19050 interface {
 }
 
 type fastInDoubtState19050 struct {
-	lines []string
-	since time.Time
+	lines        []string
+	byID         map[routeIdentity19050]struct{}
+	unparsedSeen map[string]struct{}
+	since        time.Time
+}
+
+// ensureIndexed populates byID and unparsedSeen from lines when a test
+// constructs fastInDoubtState19050 directly as a struct literal (#19919).
+func (s *fastInDoubtState19050) ensureIndexed() {
+	if s.byID != nil || s.unparsedSeen != nil {
+		return
+	}
+	existing := s.lines
+	s.lines = nil
+	s.byID = make(map[routeIdentity19050]struct{}, len(existing))
+	s.unparsedSeen = make(map[string]struct{})
+	s.addLines(existing)
+}
+
+// addLines appends distinct route obligations in deterministic insertion order,
+// deduplicating parseable routes by canonical routeIdentity19050 and
+// unparseable lines by normalized text so repeated fast-install failures stay
+// bounded by distinct routes rather than failure count (#19919).
+func (s *fastInDoubtState19050) addLines(lines []string) {
+	if s.byID == nil {
+		s.byID = make(map[routeIdentity19050]struct{}, len(lines))
+	}
+	if s.unparsedSeen == nil {
+		s.unparsedSeen = make(map[string]struct{})
+	}
+	for _, raw := range lines {
+		norm := normalizeRouteLine19050(raw)
+		if norm == "" {
+			continue
+		}
+		if id, ok := parseRouteIdentity19050(norm, ""); ok {
+			if _, exists := s.byID[id]; exists {
+				continue
+			}
+			s.byID[id] = struct{}{}
+			s.lines = append(s.lines, norm)
+			continue
+		}
+		if _, exists := s.unparsedSeen[norm]; exists {
+			continue
+		}
+		s.unparsedSeen[norm] = struct{}{}
+		s.lines = append(s.lines, norm)
+	}
 }
 
 // RenderStaticLines returns the static-route lines the managed section would
@@ -306,13 +353,20 @@ func (m *Manager) FastInDoubt() bool {
 	return m.fastInDoubt != nil
 }
 
-// markFastInDoubtLocked records lines as in doubt and arms the retry loop.
-// Caller holds reloadMu.
+// markFastInDoubtLocked records lines as in doubt (deduplicated by canonical
+// route identity or normalized unparseable text, #19919) and arms the retry
+// loop. Caller holds reloadMu.
 func (m *Manager) markFastInDoubtLocked(lines []string) {
 	if m.fastInDoubt == nil {
-		m.fastInDoubt = &fastInDoubtState19050{since: time.Now()}
+		m.fastInDoubt = &fastInDoubtState19050{
+			byID:         make(map[routeIdentity19050]struct{}, len(lines)),
+			unparsedSeen: make(map[string]struct{}),
+			since:        time.Now(),
+		}
+	} else {
+		m.fastInDoubt.ensureIndexed()
 	}
-	m.fastInDoubt.lines = append(m.fastInDoubt.lines, lines...)
+	m.fastInDoubt.addLines(lines)
 	m.ensureRetryLocked(false)
 }
 
@@ -404,7 +458,8 @@ func (m *Manager) resolveFastInDoubtLocked(ctx context.Context) (stop, notFound 
 		slog.Warn("frr: in-doubt --test failed; retrying (#19050)", "err", m.scrubErrorLocked(err))
 		return false, false
 	}
-	if !reloadTestDiffMentions19050(diff, m.fastInDoubt.lines) {
+	m.fastInDoubt.ensureIndexed()
+	if !reloadTestDiffMentionsParsed19050(diff, m.fastInDoubt.byID, len(m.fastInDoubt.unparsedSeen) > 0) {
 		slog.Info("frr: in-doubt fast lines verified (#19050)",
 			"lines", m.fastInDoubt.lines, "since", m.fastInDoubt.since)
 		m.fastInDoubt = nil
@@ -536,7 +591,7 @@ func parseRouteIdentity19050(line, ctxVRF string) (routeIdentity19050, bool) {
 // (udp, tcp), including FRR's canonical printing of a host-bits prefix and
 // an expanded IPv6 gateway in both the add and the delete form.
 func reloadTestDiffMentions19050(out []byte, lines []string) bool {
-	want := make(map[routeIdentity19050]bool, len(lines))
+	want := make(map[routeIdentity19050]struct{}, len(lines))
 	unparsedWant := false
 	for _, l := range lines {
 		if strings.TrimSpace(l) == "" {
@@ -547,8 +602,12 @@ func reloadTestDiffMentions19050(out []byte, lines []string) bool {
 			unparsedWant = true
 			continue
 		}
-		want[id] = true
+		want[id] = struct{}{}
 	}
+	return reloadTestDiffMentionsParsed19050(out, want, unparsedWant)
+}
+
+func reloadTestDiffMentionsParsed19050(out []byte, want map[routeIdentity19050]struct{}, unparsedWant bool) bool {
 	if len(want) == 0 && !unparsedWant {
 		return false
 	}
@@ -585,7 +644,10 @@ func reloadTestDiffMentions19050(out []byte, lines []string) bool {
 			ctx = vrfContext
 		}
 		id, ok := parseRouteIdentity19050(t, ctx)
-		if !ok || want[id] {
+		if !ok {
+			return true
+		}
+		if _, found := want[id]; found {
 			return true
 		}
 	}

@@ -48,6 +48,7 @@ import (
 	"time"
 
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/fsatomic"
 	"golang.org/x/sys/unix"
 	"sort"
 )
@@ -191,9 +192,9 @@ type Manager struct {
 	// apply failure/health rather than silent accepted outage". A single
 	// slog.Warn at render time is not something anyone alerts on.
 	//
-	// Rebuilt from scratch on every buildManagedSection so it always
-	// describes the CURRENT rendered section: a commit that reduces the
-	// policy clears it without needing a separate clear path.
+	// Rebuilt from scratch on every buildManagedSection and reset by clearIf
+	// upon an accepted empty publication (#19917) so it always describes the
+	// CURRENT published managed section.
 	quarantined map[string]struct{}
 	// #8363/#10129: narrowed-chain state is rebuilt on every render. Eligible
 	// suffix-narrowed fall-through and empty survivors attach a private
@@ -1132,8 +1133,13 @@ func (m *Manager) commitManagedSection(section string, overlays map[string]strin
 // retry pre-cancel when it can, and re-checks under reloadMu, where the
 // decision is ordered against every other writer.
 func (m *Manager) commitManagedSectionIf(section string, overlays map[string]string, current func() bool) error {
+	_, err := m.commitManagedSectionIfResult(section, overlays, current)
+	return err
+}
+
+func (m *Manager) commitManagedSectionIfResult(section string, overlays map[string]string, current func() bool) (bool, error) {
 	if current != nil && !current() {
-		return ErrFRRApplySuperseded
+		return false, ErrFRRApplySuperseded
 	}
 	m.signalRetryCancel()
 	m.reloadMu.Lock()
@@ -1154,20 +1160,20 @@ func (m *Manager) commitManagedSectionIf(section string, overlays map[string]str
 		}
 	}()
 	if current != nil && !current() {
-		return ErrFRRApplySuperseded
+		return false, ErrFRRApplySuperseded
 	}
 
 	cleanup, broadcast, err := m.previousQNHMetricSequences11447()
 	if err != nil {
-		return err
+		return false, err
 	}
-	prevContent, unmanagedContent, err := m.writeManagedSectionWithPrior(section)
-	if err != nil {
-		return err
+	writeRes, writeErr := m.writeManagedSectionWithPrior(section)
+	if writeErr != nil && !writeRes.published {
+		return false, writeErr
 	}
 	sectionSecrets := extractFRRAuthSecrets(section)
-	unmanagedSecrets := extractFRRAuthSecrets(unmanagedContent)
-	m.updateAuthSecretsLocked(sectionSecrets, unmanagedSecrets, extractFRRAuthSecrets(prevContent))
+	unmanagedSecrets := extractFRRAuthSecrets(writeRes.unmanagedContent)
+	m.updateAuthSecretsLocked(sectionSecrets, unmanagedSecrets, extractFRRAuthSecrets(writeRes.prevContent))
 	m.qnhMetricOverlayCleanup = cleanup
 	m.qnhMetricOverlayBroadcastCleanup = broadcast
 	m.qnhMetricOverlays = cloneQNHMetricOverlays11447(overlays)
@@ -1175,6 +1181,17 @@ func (m *Manager) commitManagedSectionIf(section string, overlays map[string]str
 	m.writeGen.Store(m.confGen)
 	if current == nil {
 		m.unconditionalWriteGen.Add(1)
+	}
+	if writeErr != nil {
+		// #19916: renameat already published the new frr.conf bytes before
+		// directory fsync failed (*fsatomic.PostRenameSyncError). Generation
+		// fences and overlay/secret metadata above now match the visible file;
+		// mark degraded so the deferred retry converges FRR against it while
+		// returning the persistence error to the caller.
+		slog.Warn("FRR config published but directory fsync failed (#19916)",
+			"path", m.frrConf, "generation", m.confGen, "err", writeErr)
+		m.degraded.Store(true)
+		return true, writeErr
 	}
 	slog.Info("FRR config written", "path", m.frrConf, "generation", m.confGen)
 
@@ -1186,7 +1203,7 @@ func (m *Manager) commitManagedSectionIf(section string, overlays map[string]str
 	if err != nil && !errors.Is(err, ErrFRRReloadDegraded) {
 		m.logHardReloadFailureLocked19137(err)
 	}
-	return err
+	return true, err
 }
 
 func cloneQNHMetricOverlays11447(overlays map[string]string) map[string]string {
@@ -1479,29 +1496,42 @@ func (m *Manager) Clear() error {
 
 // clearIf is Clear's body. Caller must hold buildMu.
 func (m *Manager) clearIf(current func() bool) error {
-	err := m.commitManagedSectionIf("", nil, current)
-	if errors.Is(err, ErrFRRApplySuperseded) {
+	published, err := m.commitManagedSectionIfResult("", nil, current)
+	if !published {
 		return err
 	}
-	// A clear attempt removes the managed section from the desired
-	// configuration. Reset the narrowing gauges even when reload reports a
-	// degraded outcome: its retry may later remove the section, and leaving
-	// the old survivor set would make the telemetry permanently stale.
+	// An accepted empty publication removes the managed section from the
+	// desired configuration. Reset both narrowing and quarantine gauges even
+	// when reload reports a degraded or post-rename sync outcome: its retry
+	// will converge to the empty section, and leaving old names would keep the
+	// alarms permanently stale (#19917). Superseded and pre-publish failed
+	// writes return above with published=false, leaving prior state untouched.
 	m.resetNarrowed()
+	m.resetQuarantined()
 	return err
+}
+
+// managedSectionWriteOutcome19916 carries the pre-write/unmanaged snapshots
+// and whether renameat published the new frr.conf bytes (true both on full
+// success and on *fsatomic.PostRenameSyncError, false on pre-rename errors).
+type managedSectionWriteOutcome19916 struct {
+	prevContent      string
+	unmanagedContent string
+	published        bool
 }
 
 // writeManagedSection replaces the xpf-managed section in frr.conf.
 // If section is empty, the managed block is removed entirely.
 func (m *Manager) writeManagedSection(section string) error {
-	_, _, err := m.writeManagedSectionWithPrior(section)
+	_, err := m.writeManagedSectionWithPrior(section)
 	return err
 }
 
 // writeManagedSectionWithPrior writes the managed section and returns the
-// pre-write file text and its stripped unmanaged outside-marker content so
-// commitManagedSectionIf can update auth-secret scrubbing without an extra
-// disk read (#19295).
+// pre-write file text, stripped unmanaged outside-marker content, and whether
+// renameat published the replacement bytes so commitManagedSectionIf can
+// update auth-secret scrubbing, overlay bookkeeping, and generation fences
+// accurately even on *fsatomic.PostRenameSyncError (#19295, #19916).
 //
 // Security (#19532): /etc/frr is owned by uid frr, so the parent directory is
 // opened once with O_DIRECTORY|O_NOFOLLOW, existing frr.conf is opened
@@ -1510,7 +1540,7 @@ func (m *Manager) writeManagedSection(section string) error {
 // planning uses that single fstat snapshot, and publication uses O_EXCL temp
 // staging + renameat + dirfd fsync (never following symlinks on read, stat,
 // or write).
-func (m *Manager) writeManagedSectionWithPrior(section string) (prevContent, unmanagedContent string, err error) {
+func (m *Manager) writeManagedSectionWithPrior(section string) (managedSectionWriteOutcome19916, error) {
 	// Defense-in-depth (#19455): fail closed before touching frr.conf if a
 	// managed section body ever carries a whole-line framing marker. Every
 	// rendered line starts with a keyword, leading whitespace, or a fixed
@@ -1518,27 +1548,28 @@ func (m *Manager) writeManagedSectionWithPrior(section string) (prevContent, unm
 	// normal builds cannot trip this.
 	if section != "" {
 		if _, _, ok := findMarkerLine(section, 0, markerBegin); ok {
-			return "", "", fmt.Errorf("write frr.conf: managed section body contains reserved begin marker line")
+			return managedSectionWriteOutcome19916{}, fmt.Errorf("write frr.conf: managed section body contains reserved begin marker line")
 		}
 		if _, _, ok := findMarkerLine(section, 0, markerEnd); ok {
-			return "", "", fmt.Errorf("write frr.conf: managed section body contains reserved end marker line")
+			return managedSectionWriteOutcome19916{}, fmt.Errorf("write frr.conf: managed section body contains reserved end marker line")
 		}
 	}
 
 	dir, base, err := splitFRRConfPath19532(m.frrConf)
 	if err != nil {
-		return "", "", fmt.Errorf("write frr.conf: %w", err)
+		return managedSectionWriteOutcome19916{}, fmt.Errorf("write frr.conf: %w", err)
 	}
 	dirfd, err := openFRRConfDir19532(dir)
 	if err != nil {
-		return "", "", fmt.Errorf("write frr.conf: %w", err)
+		return managedSectionWriteOutcome19916{}, fmt.Errorf("write frr.conf: %w", err)
 	}
 	defer unix.Close(dirfd)
 
 	existing, st, existed, err := readFRRConfAt19532(dirfd, m.frrConf, base)
 	if err != nil {
-		return "", "", fmt.Errorf("read frr.conf: %w", err)
+		return managedSectionWriteOutcome19916{}, fmt.Errorf("read frr.conf: %w", err)
 	}
+	var prevContent string
 	var prior *unix.Stat_t
 	if existed {
 		prevContent = string(existing)
@@ -1549,7 +1580,7 @@ func (m *Manager) writeManagedSectionWithPrior(section string) (prevContent, unm
 
 	// Strip any existing managed section (see stripManagedSection for the
 	// torn-write / stale-marker / whole-line invariants that logic protects).
-	unmanagedContent, _ = stripManagedSection(string(existing))
+	unmanagedContent, _ := stripManagedSection(string(existing))
 	content := unmanagedContent
 
 	// Append new managed section
@@ -1565,12 +1596,24 @@ func (m *Manager) writeManagedSectionWithPrior(section string) (prevContent, unm
 
 	plan, err := planFRRWriteFromStat19532(m.frrConf, prior, 0o640)
 	if err != nil {
-		return "", "", fmt.Errorf("write frr.conf: %w", err)
+		return managedSectionWriteOutcome19916{}, fmt.Errorf("write frr.conf: %w", err)
 	}
 	if err := writeFRRConfAt19532(dirfd, dir, base, m.frrConf, []byte(content), plan); err != nil {
-		return "", "", fmt.Errorf("write frr.conf: %w", err)
+		var postSyncErr *fsatomic.PostRenameSyncError
+		if errors.As(err, &postSyncErr) {
+			return managedSectionWriteOutcome19916{
+				prevContent:      prevContent,
+				unmanagedContent: unmanagedContent,
+				published:        true,
+			}, fmt.Errorf("write frr.conf: %w", err)
+		}
+		return managedSectionWriteOutcome19916{}, fmt.Errorf("write frr.conf: %w", err)
 	}
-	return prevContent, unmanagedContent, nil
+	return managedSectionWriteOutcome19916{
+		prevContent:      prevContent,
+		unmanagedContent: unmanagedContent,
+		published:        true,
+	}, nil
 }
 
 // findMarkerLine returns the byte span [lineStart, lineEnd) of the first whole
@@ -1774,37 +1817,25 @@ func (m *Manager) reloadLocked() error {
 	if err := m.restoreStaticNHTBindingLocked19083(); err != nil {
 		return fmt.Errorf("FRR reload not started: %w", err)
 	}
-	pctx, pcancel := context.WithTimeout(m.lifetimeCtx(), reloadTimeout)
-	perr := m.scrubErrorLocked(m.executor().FrrReloadPy(pctx, m.frrConf))
-	pcancel()
-	if perr == nil {
+	ctx := m.lifetimeCtx()
+	res := m.attemptPrimaryReloadLocked19918(ctx)
+	switch res.outcome {
+	case primaryReloadSucceeded:
 		slog.Info("FRR reloaded via frr-reload.py (full diff)")
-		if err := m.reconcileQNHMetricOverlaysLocked(m.lifetimeCtx()); err != nil {
+		if err := m.reconcileQNHMetricOverlaysLocked(ctx); err != nil {
 			return fmt.Errorf("reconcile QNH metric overlays after full FRR reload: %w", err)
 		}
 		return nil
-	}
-	// #15203 (A12-06): a failed --reload is not always a non-convergence.
-	// Removing IS-IS from an interface makes frr-reload.py delete
-	// `ip router isis` before the per-interface `no isis circuit-type`;
-	// isisd rejects the dependent removal (YANG area-tag missing) and the
-	// script exits non-zero even though the running end state already
-	// matches frr.conf. Re-check with `frr-reload.py --test`: an empty
-	// diff proves the failure benign — certify convergence instead of
-	// reporting a degraded reload for a correct end state. Any doubt
-	// (pythontools missing, a remaining diff, a failed re-check) falls
-	// through to the additive fallback below: fail closed, never certify
-	// on an unproven re-check.
-	pytoolsMissing := isFrrReloadPyMissing(perr)
-	if pytoolsMissing {
-		m.warnPytoolsOnce(perr)
-	} else if m.reloadTestConverged15203() {
-		slog.Info("FRR reload converged on re-check: primary frr-reload.py failed but frr-reload.py --test shows no diff (#15203)", "primary_err", perr)
-		if err := m.reconcileQNHMetricOverlaysLocked(m.lifetimeCtx()); err != nil {
-			return fmt.Errorf("reconcile QNH metric overlays after benign FRR reload: %w (primary frr-reload.py failed: %w)", err, perr)
+	case primaryReloadVerifiedEmpty:
+		slog.Info("FRR reload converged on re-check: primary frr-reload.py failed but frr-reload.py --test shows no diff (#15203)", "primary_err", res.primaryErr)
+		if err := m.reconcileQNHMetricOverlaysLocked(ctx); err != nil {
+			return fmt.Errorf("reconcile QNH metric overlays after benign FRR reload: %w (primary frr-reload.py failed: %w)", err, res.primaryErr)
 		}
 		return nil
-	} else {
+	}
+	perr := res.primaryErr
+	pytoolsMissing := res.pytoolsMissing
+	if !pytoolsMissing {
 		// #19137: log at Debug before attempting the fallback. If the
 		// fallback succeeds we emit the degraded WARN below; if the fallback
 		// also fails, commitManagedSectionIf emits the rate-limited hard
@@ -1813,7 +1844,7 @@ func (m *Manager) reloadLocked() error {
 		slog.Debug("frr-reload.py reload failed; falling back to additive vtysh -f", "err", perr)
 	}
 
-	fctx, fcancel := context.WithTimeout(m.lifetimeCtx(), reloadTimeout)
+	fctx, fcancel := context.WithTimeout(ctx, reloadTimeout)
 	defer fcancel()
 	output, err := m.executor().VtyshLoad(fctx, m.frrConf)
 	if err != nil {
@@ -1831,35 +1862,18 @@ func (m *Manager) reloadLocked() error {
 		// have partially applied too. Restore the overlay (with readback)
 		// even on this hard failure, joining any reconcile error to the
 		// original instead of replacing it.
-		if rerr := m.reconcileQNHMetricOverlaysLocked(m.lifetimeCtx()); rerr != nil {
+		if rerr := m.reconcileQNHMetricOverlaysLocked(ctx); rerr != nil {
 			return fmt.Errorf("%w (additionally, reconciling QNH metric overlays after the failed reload: %w)", loadErr, rerr)
 		}
 		return loadErr
 	}
-	if err := m.reconcileQNHMetricOverlaysLocked(m.lifetimeCtx()); err != nil {
+	if err := m.reconcileQNHMetricOverlaysLocked(ctx); err != nil {
 		return fmt.Errorf("reconcile QNH metric overlays after additive reload: %w (primary frr-reload.py failed: %w)", err, perr)
 	}
 	if !pytoolsMissing {
 		slog.Warn("frr-reload.py reload failed; fell back to additive vtysh -f", "err", perr)
 	}
 	return fmt.Errorf("%w: %w", ErrFRRReloadDegraded, perr)
-}
-
-// reloadTestConverged15203 reports whether `frr-reload.py --test` against
-// the on-disk frr.conf finds no diff to the live running config (#15203).
-// A non-nil executor result — a remaining diff or a failed re-check —
-// reports false: the caller must fall back, never certify. Executors that
-// predate the re-check seam report false via the interface assertion.
-func (m *Manager) reloadTestConverged15203() bool {
-	tester, ok := m.executor().(interface {
-		FrrReloadPyTest(ctx context.Context, conf string) error
-	})
-	if !ok {
-		return false
-	}
-	tctx, tcancel := context.WithTimeout(m.lifetimeCtx(), reloadTimeout)
-	defer tcancel()
-	return tester.FrrReloadPyTest(tctx, m.frrConf) == nil
 }
 
 // isFrrReloadPyMissing classifies a primary-reload error as
@@ -2065,15 +2079,13 @@ func (m *Manager) retryReloadOnce(ctx context.Context) (stop, notFound bool) {
 		slog.Warn("FRR degraded-retry reload not started", "err", err)
 		return false, false
 	}
-	rctx, rcancel := context.WithTimeout(ctx, reloadTimeout)
-	defer rcancel()
-	if err := m.executor().FrrReloadPy(rctx, m.frrConf); err != nil {
-		err = m.scrubErrorLocked(err)
-		nf := isFrrReloadPyMissing(err)
-		if nf {
-			m.warnPytoolsOnce(err)
-		} else {
-			slog.Warn("FRR degraded-retry reload failed", "err", err)
+	res := m.attemptPrimaryReloadLocked19918(ctx)
+	if res.outcome == primaryReloadFailed {
+		if ctx.Err() != nil {
+			return true, false
+		}
+		if !res.pytoolsMissing {
+			slog.Warn("FRR degraded-retry reload failed", "err", res.primaryErr)
 		}
 		// #15183: the failed reload already deleted the memory-only QNH
 		// `set metric` overlay from ospfd before hitting the rejected
@@ -2082,7 +2094,11 @@ func (m *Manager) retryReloadOnce(ctx context.Context) (stop, notFound bool) {
 		if rerr := m.reconcileQNHMetricOverlaysLocked(ctx); rerr != nil {
 			slog.Warn("FRR degraded-retry could not reconcile QNH metric overlays after failed reload", "err", rerr)
 		}
-		return false, nf
+		return false, res.pytoolsMissing
+	}
+	if res.outcome == primaryReloadVerifiedEmpty {
+		slog.Info("FRR degraded-retry reload converged on re-check: primary frr-reload.py failed but frr-reload.py --test shows no diff (#15203, #19918)",
+			"primary_err", res.primaryErr)
 	}
 	if err := m.reconcileQNHMetricOverlaysLocked(ctx); err != nil {
 		slog.Warn("FRR degraded-retry could not reconcile QNH metric overlays", "err", err)

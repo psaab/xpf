@@ -56,6 +56,7 @@ const maxFRRConfBytes int64 = 64 << 20
 var (
 	frrConfBeforePublishHook19532 func(dir, base, tmpName string)
 	frrConfBeforeRenameHook19532  func(dir, base, tmpName string)
+	frrConfDirFsyncHook19916      func(dir, base string) error
 	frrConfMaxReadBytes19532      = maxFRRConfBytes
 )
 
@@ -352,10 +353,16 @@ func writeFRRConfAt19532(dirfd int, dir, base, fullPath string, data []byte, pla
 	}
 	cleanup = false
 
-	if err := fsyncNoEINTR19532(dirfd); err != nil {
+	var syncErr error
+	if hook := frrConfDirFsyncHook19916; hook != nil {
+		syncErr = hook(dir, base)
+	} else {
+		syncErr = fsyncNoEINTR19532(dirfd)
+	}
+	if syncErr != nil {
 		return &fsatomic.PostRenameSyncError{
 			Path: fullPath,
-			Err:  &os.PathError{Op: "fsync", Path: dir, Err: err},
+			Err:  &os.PathError{Op: "fsync", Path: dir, Err: syncErr},
 		}
 	}
 	return nil
