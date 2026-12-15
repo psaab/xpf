@@ -272,8 +272,14 @@ func (NetlinkEVPNLocalFDBBackend) WithdrawLocalMAC(ctx context.Context, target E
 
 type exportedVNIRecord19809 struct {
 	target EVPNLocalFDBTarget
-	// macs maps each exported local MAC to its effective redundancy group (<=0 = RG0/standalone).
+	// macs maps each exporter-owned local MAC (created by this exporter or on a
+	// dedicated twin port) to its effective redundancy group (<=0 = RG0/standalone).
+	// Only entries in macs carry delete authority.
 	macs map[[6]byte]int
+	// observed tracks pre-existing foreign static MACs seen on a fallback port
+	// while wanted; included in loop-suppression notifications only and NEVER
+	// withdrawn on aging, demotion, or shutdown (#19878).
+	observed map[[6]byte]bool
 }
 
 // EVPNLocalMACExporter reconciles locally learned AF_XDP bridge FDB MACs onto
@@ -717,12 +723,30 @@ func (e *EVPNLocalMACExporter) ExportOnce(ctx context.Context) error {
 		}
 
 		have := publishedByVNI[vni]
+		prev := prevExported[vni]
+		sameTargetPrev := prev != nil && prev.target.LocalIfindex == target.LocalIfindex
 		nowPublished := make(map[[6]byte]int, len(want))
+		var nowObserved map[[6]byte]bool
 
 		for _, mac := range sortedMACKeys19809(want) {
 			rg := want[mac]
 			if have[mac] {
-				nowPublished[mac] = rg
+				var prevOwned bool
+				if sameTargetPrev {
+					_, prevOwned = prev.macs[mac]
+				}
+				// #19878: On dedicated twin ports, pre-existing static rows are
+				// exporter-owned. On fallback bridge ports, only rows created
+				// by this exporter carry delete authority; pre-existing foreign
+				// static rows receive loop-suppression tracking without ownership.
+				if target.DedicatedPort || prevOwned {
+					nowPublished[mac] = rg
+				} else {
+					if nowObserved == nil {
+						nowObserved = make(map[[6]byte]bool)
+					}
+					nowObserved[mac] = true
+				}
 				continue
 			}
 			if err := e.backend.ProgramLocalMAC(ctx, target, mac); err != nil {
@@ -770,10 +794,11 @@ func (e *EVPNLocalMACExporter) ExportOnce(ctx context.Context) error {
 			}
 		}
 
-		if len(nowPublished) > 0 {
+		if len(nowPublished) > 0 || len(nowObserved) > 0 {
 			nextExported[vni] = &exportedVNIRecord19809{
-				target: target,
-				macs:   nowPublished,
+				target:   target,
+				macs:     nowPublished,
+				observed: nowObserved,
 			}
 		}
 	}
@@ -848,8 +873,16 @@ func (e *EVPNLocalMACExporter) retireInactiveEntries(
 	for _, op := range succeeded {
 		if rec := e.exported[op.vni]; rec != nil {
 			delete(rec.macs, op.mac)
-			if len(rec.macs) == 0 {
+			if len(rec.macs) == 0 && len(rec.observed) == 0 {
 				delete(e.exported, op.vni)
+			}
+		}
+	}
+	for vni, rec := range e.exported {
+		if _, vniActive := activeByVNI[vni]; !vniActive && rec != nil {
+			rec.observed = nil
+			if len(rec.macs) == 0 {
+				delete(e.exported, vni)
 			}
 		}
 	}
@@ -942,7 +975,14 @@ func cloneExportedMap19809(in map[uint32]*exportedVNIRecord19809) map[uint32]*ex
 		for mac, rg := range rec.macs {
 			cp[mac] = rg
 		}
-		out[vni] = &exportedVNIRecord19809{target: rec.target, macs: cp}
+		var obs map[[6]byte]bool
+		if len(rec.observed) > 0 {
+			obs = make(map[[6]byte]bool, len(rec.observed))
+			for mac := range rec.observed {
+				obs[mac] = true
+			}
+		}
+		out[vni] = &exportedVNIRecord19809{target: rec.target, macs: cp, observed: obs}
 	}
 	return out
 }
@@ -953,11 +993,14 @@ func cloneExportedRecords19809(recs map[uint32]*exportedVNIRecord19809) map[uint
 	}
 	out := make(map[uint32]map[string]bool, len(recs))
 	for vni, rec := range recs {
-		if rec == nil || len(rec.macs) == 0 {
+		if rec == nil || (len(rec.macs) == 0 && len(rec.observed) == 0) {
 			continue
 		}
-		m := make(map[string]bool, len(rec.macs))
+		m := make(map[string]bool, len(rec.macs)+len(rec.observed))
 		for mac := range rec.macs {
+			m[formatMAC19809(mac)] = true
+		}
+		for mac := range rec.observed {
 			m[formatMAC19809(mac)] = true
 		}
 		out[vni] = m
