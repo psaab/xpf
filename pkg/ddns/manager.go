@@ -1205,6 +1205,9 @@ func (m *Manager) dhcidSharedWithOther(owned ownedRecord) bool {
 		if r.ClientID == "" {
 			continue
 		}
+		if !sameDHCIDAuthority(owned, r) {
+			continue
+		}
 		if dhcidDigestClientID(r.ClientID) == ownedDigest && dnsCanonicalFQDN(r.FQDN) == ownedFQDN {
 			return true
 		}
@@ -1234,6 +1237,9 @@ func (m *Manager) markerSharedWithSibling(owned ownedRecord) bool {
 			continue
 		}
 		if r.scopeNonFamily() != owned.scopeNonFamily() {
+			continue
+		}
+		if !sameDHCIDAuthority(owned, r) {
 			continue
 		}
 		if dhcidDigestClientID(r.ClientID) == ownedDigest {
@@ -1324,12 +1330,19 @@ func dhcidStillWanted(owned ownedRecord, want map[string]*desiredRecord) bool {
 	ownedFQDN := dnsCanonicalFQDN(owned.FQDN)
 	ownedDigest := dhcidDigestClientID(owned.ClientID)
 	for _, d := range want {
-		if d.ow.ClientID != "" && dhcidDigestClientID(d.ow.ClientID) == ownedDigest && dnsCanonicalFQDN(d.ow.FQDN) == ownedFQDN {
+		if d.ow.ClientID != "" &&
+			sameDHCIDAuthority(owned, d.ow) &&
+			dhcidDigestClientID(d.ow.ClientID) == ownedDigest &&
+			dnsCanonicalFQDN(d.ow.FQDN) == ownedFQDN {
 			return true
 		}
 	}
 	return false
 }
+
+// sameDeviceClientCheck wraps sameDeviceClient so #19913 regression tests can
+// count candidate pairing visits directly without altering production logic.
+var sameDeviceClientCheck = sameDeviceClient
 
 // wireRRSharedWithOther reports whether ANOTHER owned record — a DIFFERENT store
 // key, i.e. a different DDNS scope — publishes the SAME wire resource record as
@@ -1612,42 +1625,61 @@ func (m *Manager) reconcileOnceLocked(ctx context.Context, env *reconcileEnv, le
 			// detect an update-server / TSIG-key change and withdraw the old
 			// endpoint's record through the backend that published it. Empty on the
 			// fixed-updater path (env.backendFP unset) — no transition ever fires.
-			BackendFingerprint: env.backendFPFor(l.Family),
+			BackendFingerprint:   env.backendFPFor(l.Family),
+			AuthorityFingerprint: pol.authority,
 		}.withScope(scope)
 		want[ownedRecordKey(scope, identity, l.Address)] = &desiredRecord{rec: rec, ow: ow}
 	}
 
-	// #14995: pair same-device dual-stack desires. Each desired
-	// record whose opposite-family counterpart in THIS pass belongs
-	// to the same device (sameDeviceClient) and the same scope
-	// (modulo family) + endpoint carries the counterpart's client
-	// identity as PairedClientID. The backend digests it into the
-	// sibling DHCID and requires that DHCID on the wire before
-	// downgrading any guard — covering the FIRST pass, when no
-	// durable store sibling exists yet. A foreign client that merely
-	// REQUESTED the same hostname never pairs (different device), so
-	// it receives no PairedClientID and stays refused. Pairing
-	// requires BOTH leases desired this pass; a single-family desire
-	// relies on the durable store sibling (SiblingClientID) instead.
+	// #14995 / #19913: index desired candidates once by canonical hostname,
+	// non-family scope, and backend authority so opposite-family same-device
+	// pairing runs in O(N) instead of nested O(N^2) scans over want.
+	type desiredPairKey struct {
+		fqdn      string
+		scope     ScopeKey
+		backendFP string
+	}
+	type desiredPairBucket struct {
+		v4 []*desiredRecord
+		v6 []*desiredRecord
+	}
+	pairIndex := make(map[desiredPairKey]*desiredPairBucket, len(want))
 	for _, d := range want {
-		for _, other := range want {
-			if other == d || other.ow.Family == d.ow.Family {
-				continue
+		k := desiredPairKey{
+			fqdn:      dnsCanonicalFQDN(d.ow.FQDN),
+			scope:     d.ow.scopeNonFamily(),
+			backendFP: d.ow.BackendFingerprint,
+		}
+		b := pairIndex[k]
+		if b == nil {
+			b = &desiredPairBucket{}
+			pairIndex[k] = b
+		}
+		if d.ow.Family == 6 {
+			b.v6 = append(b.v6, d)
+		} else {
+			b.v4 = append(b.v4, d)
+		}
+	}
+	for _, b := range pairIndex {
+		if len(b.v4) == 0 || len(b.v6) == 0 {
+			continue
+		}
+		for _, d4 := range b.v4 {
+			for _, d6 := range b.v6 {
+				if d4.rec.PairedClientID != "" && d6.rec.PairedClientID != "" {
+					continue
+				}
+				if !sameDeviceClientCheck(d4.rec.ClientID, d6.rec.ClientID) {
+					continue
+				}
+				if d4.rec.PairedClientID == "" {
+					d4.rec.PairedClientID = d6.rec.ClientID
+				}
+				if d6.rec.PairedClientID == "" {
+					d6.rec.PairedClientID = d4.rec.ClientID
+				}
 			}
-			if dnsCanonicalFQDN(other.ow.FQDN) != dnsCanonicalFQDN(d.ow.FQDN) {
-				continue
-			}
-			if other.ow.scopeNonFamily() != d.ow.scopeNonFamily() {
-				continue
-			}
-			if other.ow.BackendFingerprint != d.ow.BackendFingerprint {
-				continue
-			}
-			if !sameDeviceClient(d.rec.ClientID, other.rec.ClientID) {
-				continue
-			}
-			d.rec.PairedClientID = other.rec.ClientID
-			break
 		}
 	}
 
@@ -1845,7 +1877,7 @@ func (m *Manager) reconcileOnceLocked(ctx context.Context, env *reconcileEnv, le
 	// here is self-healing (a crash before this save replays the idempotent
 	// re-delete next pass), not an orphan. The save is still issued so the
 	// store converges promptly.
-	if err := m.state.save(); err != nil {
+	if err := m.state.saveIfDirty(); err != nil {
 		slog.Warn("ddns: persist ownership state failed", "err", err)
 		noteErr(err)
 	}

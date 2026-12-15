@@ -61,6 +61,27 @@ type duckdnsBackend struct {
 	client   *http.Client
 }
 
+// resolveDuckDNSEndpoint resolves a DuckDNS provider's effective update
+// endpoint URL, normalizing an omitted server or bare host (such as
+// "www.duckdns.org") to the canonical HTTPS /update path (#2960, #19912).
+// Shared by newDuckDNSBackend and providerWithdrawAuthorityKey so aliases
+// spelling the same endpoint differently produce one authority key.
+func resolveDuckDNSEndpoint(p *config.DDNSProvider) string {
+	endpoint := duckDNSUpdateBase
+	if p == nil {
+		return endpoint
+	}
+	if s := strings.TrimSpace(p.Server); s != "" {
+		if strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") {
+			endpoint = s
+		} else {
+			// Bare host → canonical DuckDNS update path over HTTPS.
+			endpoint = "https://" + strings.TrimRight(s, "/") + "/update"
+		}
+	}
+	return endpoint
+}
+
 // newDuckDNSBackend resolves a provider-catalog entry into a live DuckDNS
 // backend. A missing api-token is a hard error so the manager falls back to
 // no-op (logged) rather than issuing unauthenticated requests DuckDNS would
@@ -74,15 +95,7 @@ func newDuckDNSBackend(p *config.DDNSProvider, client *http.Client) (*duckdnsBac
 	if token == "" {
 		return nil, fmt.Errorf("ddns duckdns: provider %q has no api-token", p.Name)
 	}
-	endpoint := duckDNSUpdateBase
-	if s := strings.TrimSpace(p.Server); s != "" {
-		if strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") {
-			endpoint = s
-		} else {
-			// Bare host → canonical DuckDNS update path over HTTPS.
-			endpoint = "https://" + strings.TrimRight(s, "/") + "/update"
-		}
-	}
+	endpoint := resolveDuckDNSEndpoint(p)
 	// Bind the dial to the configured source-address/interface/VRF (#2846). A
 	// malformed source-address is a hard error so we degrade to no-op rather than
 	// publish from the wrong source. A cached client (#2904) is reused when the

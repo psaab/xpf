@@ -339,38 +339,84 @@ func (m *SurfaceAManager) countPass2WorkLocked(
 	liveByFP map[string]struct{},
 	now time.Time,
 ) int {
+	var adoption *surfaceAAdoptionIndex
+	if liveByPolicy != nil || liveByFP != nil {
+		adoption = &surfaceAAdoptionIndex{
+			byFP:     liveByFP,
+			byPolicy: make(map[string]surfaceAPolicyLiveFPs, len(liveByPolicy)),
+		}
+		for k := range liveByPolicy {
+			adoption.byPolicy[k] = surfaceAPolicyLiveFPs{hasUnknown: true}
+		}
+	}
+	return m.countPass2WorkWithAdoptionLocked(ownedRecords, desired, admit, catalog, adoption, now)
+}
+
+func (m *SurfaceAManager) countPass2WorkWithAdoptionLocked(
+	ownedRecords []ownedRecord,
+	desired map[string]SurfaceAScope,
+	admit func(ScopeKey) bool,
+	catalog map[string]*config.DDNSProvider,
+	adoption *surfaceAAdoptionIndex,
+	now time.Time,
+) int {
 	n := 0
 	for _, owned := range ownedRecords {
-		osc := owned.scopeOf()
-		sid := osc.scopePrefix()
-		if _, stillConfigured := desired[sid]; stillConfigured {
-			continue
+		if m.isPass2WorkCandidateLocked(owned, desired, admit, catalog, adoption, now) {
+			n++
 		}
-		if !admit(osc) {
-			continue
-		}
-		if liveByPolicy != nil || liveByFP != nil {
-			liveName := owned.FQDN + "\x00" + owned.AddrText
-			_, adoptByPolicy := liveByPolicy[osc.PolicyID+"\x00"+liveName]
-			_, adoptByFP := liveByFP[owned.BackendFingerprint+"\x00"+liveName]
-			if adoptByPolicy || (owned.BackendFingerprint != "" && adoptByFP) {
-				continue
-			}
-		}
-		if rt := m.runtime[sid]; rt != nil {
-			if rt.withdrawUnsupported {
-				continue
-			}
-			if !rt.nextEligible.IsZero() && now.Before(rt.nextEligible) && rt.backoffFromWithdraw {
-				continue
-			}
-		}
-		if m.isUnwithdrawableOrphanLocked(owned, catalog) {
-			continue
-		}
-		n++
 	}
 	return n
+}
+
+func (m *SurfaceAManager) countPass2WorkFromMapLocked(
+	records map[string]ownedRecord,
+	desired map[string]SurfaceAScope,
+	admit func(ScopeKey) bool,
+	catalog map[string]*config.DDNSProvider,
+	adoption *surfaceAAdoptionIndex,
+	now time.Time,
+) int {
+	n := 0
+	for _, owned := range records {
+		if m.isPass2WorkCandidateLocked(owned, desired, admit, catalog, adoption, now) {
+			n++
+		}
+	}
+	return n
+}
+
+func (m *SurfaceAManager) isPass2WorkCandidateLocked(
+	owned ownedRecord,
+	desired map[string]SurfaceAScope,
+	admit func(ScopeKey) bool,
+	catalog map[string]*config.DDNSProvider,
+	adoption *surfaceAAdoptionIndex,
+	now time.Time,
+) bool {
+	osc := owned.scopeOf()
+	sid := osc.scopePrefix()
+	if _, stillConfigured := desired[sid]; stillConfigured {
+		return false
+	}
+	if !admit(osc) {
+		return false
+	}
+	if adoption != nil && adoption.canAdopt(owned) {
+		return false
+	}
+	if rt := m.runtime[sid]; rt != nil {
+		if rt.withdrawUnsupported {
+			return false
+		}
+		if !rt.nextEligible.IsZero() && now.Before(rt.nextEligible) && rt.backoffFromWithdraw {
+			return false
+		}
+	}
+	if m.isUnwithdrawableOrphanLocked(owned, catalog) {
+		return false
+	}
+	return true
 }
 
 // recordScopeError records a failure on a scope and advances its flat error
@@ -563,8 +609,8 @@ func (m *SurfaceAManager) recordObserveTimeout(rt *surfaceAState, scopeID, fqdn 
 //   - any other (transient) failure: arm the shared exponential backoff and
 //     RETURN the error so the pass reports it ONCE per eligible attempt — the
 //     backoff window then skips the next sweeps, collapsing the per-sweep spam.
-func (m *SurfaceAManager) withdrawScopeLocked(parentCtx, scopeCtx context.Context, owned ownedRecord, backend DNSUpdater, rt *surfaceAState, scopeID, fqdn string, maxBackoff time.Duration) error {
-	err := m.withdrawOwnedLockedCtx(parentCtx, scopeCtx, owned, backend)
+func (m *SurfaceAManager) withdrawScopeLocked(parentCtx, scopeCtx context.Context, owned ownedRecord, backend DNSUpdater, rt *surfaceAState, scopeID, fqdn string, maxBackoff time.Duration, siblingIdx *surfaceASiblingIndex) error {
+	err := m.withdrawOwnedLockedCtx(parentCtx, scopeCtx, owned, backend, siblingIdx)
 	if err == nil {
 		return nil
 	}

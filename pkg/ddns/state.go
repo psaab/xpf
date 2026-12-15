@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/netip"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -316,6 +317,12 @@ type ownedRecord struct {
 	// degrades to "unknown" and is compared as "cannot determine a mismatch" —
 	// never a false alarm.
 	BackendFingerprint string `json:"backend_fingerprint,omitempty"`
+	// AuthorityFingerprint records the credential-free DNS publishing authority
+	// (backend + server, excluding TSIG keys/secrets) for Surface B DHCP leases
+	// (#19910), so RFC 4701 DHCID retention distinguishes an independent server
+	// migration (delete old server's DHCID) from a same-authority IP move or
+	// TSIG key rotation (retain DHCID).
+	AuthorityFingerprint string `json:"authority_fingerprint,omitempty"`
 	// PublishPending marks a Surface A ownership record whose DESIRED address was
 	// durably written-ahead but whose wire publish has NOT yet been CONFIRMED
 	// (#5285). The pre-#5285 Surface A publish persisted the desired address into
@@ -739,6 +746,47 @@ func wireRRClaim(fqdn, forwardType, rdata, authority string) WireRRClaim {
 	}
 }
 
+// sameDHCIDAuthority reports whether two owned records share the same DNS
+// publishing authority for RFC 4701 DHCID retention (#19910). Prefers the
+// credential-free AuthorityFingerprint when both records carry it (so TSIG key
+// rotation on one server retains DHCID), falling back to BackendFingerprint for
+// pre-upgrade stores or test fixtures that set only BackendFingerprint. Empty
+// authority on either side remains conservative (true).
+func sameDHCIDAuthority(a, b ownedRecord) bool {
+	if a.AuthorityFingerprint != "" && b.AuthorityFingerprint != "" {
+		return a.AuthorityFingerprint == b.AuthorityFingerprint
+	}
+	if a.BackendFingerprint != "" && b.BackendFingerprint != "" {
+		return a.BackendFingerprint == b.BackendFingerprint
+	}
+	return true
+}
+
+func ownedRecordsIdentical(a, b ownedRecord) bool {
+	return a.Family == b.Family &&
+		a.Identity == b.Identity &&
+		a.SubnetID == b.SubnetID &&
+		a.Address == b.Address &&
+		a.FQDN == b.FQDN &&
+		a.ForwardType == b.ForwardType &&
+		a.PTRName == b.PTRName &&
+		a.TTL == b.TTL &&
+		a.OwnerID == b.OwnerID &&
+		a.ClientID == b.ClientID &&
+		a.AddrText == b.AddrText &&
+		a.PTRPending == b.PTRPending &&
+		a.BackendFingerprint == b.BackendFingerprint &&
+		a.AuthorityFingerprint == b.AuthorityFingerprint &&
+		a.PublishPending == b.PublishPending &&
+		a.PriorAddrText == b.PriorAddrText &&
+		a.AmbiguousPriorAddrText == b.AmbiguousPriorAddrText &&
+		slices.Equal(a.AmbiguousPriorAddrTexts, b.AmbiguousPriorAddrTexts) &&
+		a.scopeOf() == b.scopeOf() &&
+		((a.Scope == nil) == (b.Scope == nil)) &&
+		a.InstallID == b.InstallID &&
+		a.PriorInstallID == b.PriorInstallID
+}
+
 // ddnsState is the in-memory + on-disk ownership store. records is keyed
 // by ownedRecordKey. It is NOT goroutine-safe on its own; the DDNS
 // manager serializes all access under its own mutex.
@@ -746,6 +794,16 @@ type ddnsState struct {
 	path       string
 	records    map[string]ownedRecord
 	installIDs map[string]string
+	// mutationGen advances on every ownership or install-id mutation (put,
+	// delete, setInstallID). persistedGen records the mutationGen value last
+	// durably saved (or cleanly loaded). End-of-pass backstops call saveIfDirty
+	// to avoid rewriting unchanged snapshots (#19915) while retaining dirty
+	// debt whenever an earlier confirmation save failed.
+	mutationGen  uint64
+	persistedGen uint64
+	// allSortCalls counts sorting operations performed by all() (observable by
+	// regression tests pinning bounded sort counts, #19914).
+	allSortCalls int64
 	// writeFile is the durable-write seam. Production uses
 	// fsatomic.WriteFileDurable (fsync-on-write); tests inject a recorder
 	// that can fail/panic AFTER a DNS add to prove the crash-after-add
@@ -1063,6 +1121,7 @@ func writeDegradedMarker(statePath, reason string) error {
 // save persists the store durably (fsync-on-write). Records are sorted by
 // key for a deterministic file.
 func (s *ddnsState) save() error {
+	targetGen := s.mutationGen
 	keys := make([]string, 0, len(s.records))
 	for k := range s.records {
 		keys = append(keys, k)
@@ -1087,15 +1146,48 @@ func (s *ddnsState) save() error {
 		return fmt.Errorf("create ddns state dir: %w", err)
 	}
 	if s.writeFile != nil {
-		return s.writeFile(s.path, data, 0o600)
+		err = s.writeFile(s.path, data, 0o600)
+	} else {
+		err = fsatomic.WriteFileDurable(s.path, data, 0o600)
 	}
-	return fsatomic.WriteFileDurable(s.path, data, 0o600)
+	if err != nil {
+		return err
+	}
+	s.persistedGen = targetGen
+	return nil
+}
+
+// saveIfDirty persists the ownership store only when in-memory ownership or
+// install-id mutations have not yet been durably written (#19915).
+func (s *ddnsState) saveIfDirty() error {
+	if s == nil || s.mutationGen == s.persistedGen {
+		return nil
+	}
+	return s.save()
+}
+
+// resetInMemory clears in-memory ownership records and install IDs for a
+// local-only factory-reset abandon (#19369, #19915) and reconciles persistedGen
+// with mutationGen so pre-abandon dirty debt cannot trigger a stale write after
+// the state file is erased.
+func (s *ddnsState) resetInMemory() {
+	if s == nil {
+		return
+	}
+	s.records = map[string]ownedRecord{}
+	s.installIDs = map[string]string{}
+	s.persistedGen = s.mutationGen
 }
 
 // put records ownership of a published record, keyed by its scope (#2691
 // P1b) + identity + address.
 func (s *ddnsState) put(r ownedRecord) {
-	s.records[ownedRecordKey(r.scopeOf(), r.Identity, r.Address)] = r
+	key := ownedRecordKey(r.scopeOf(), r.Identity, r.Address)
+	if cur, ok := s.records[key]; ok && ownedRecordsIdentical(cur, r) {
+		return
+	}
+	s.records[key] = r
+	s.mutationGen++
 }
 
 // get returns the owned record for scope+identity+address, if any.
@@ -1107,7 +1199,12 @@ func (s *ddnsState) get(scope ScopeKey, identity, address string) (ownedRecord, 
 // delete removes an ownership entry (after a successful DNS delete), keyed by
 // its scope + identity + address.
 func (s *ddnsState) delete(scope ScopeKey, identity, address string) {
-	delete(s.records, ownedRecordKey(scope, identity, address))
+	key := ownedRecordKey(scope, identity, address)
+	if _, ok := s.records[key]; !ok {
+		return
+	}
+	delete(s.records, key)
+	s.mutationGen++
 }
 
 // installID returns the durably persisted auto-minted Cloudflare install-id
@@ -1130,19 +1227,31 @@ func (s *ddnsState) setInstallID(providerName, id string) {
 	if s.installIDs == nil {
 		s.installIDs = map[string]string{}
 	}
+	if s.installIDs[providerName] == id {
+		return
+	}
 	s.installIDs[providerName] = id
+	s.mutationGen++
 }
 
 // all returns a stable-ordered copy of every owned record.
 func (s *ddnsState) all() []ownedRecord {
-	out := make([]ownedRecord, 0, len(s.records))
-	for _, r := range s.records {
-		out = append(out, r)
+	n := len(s.records)
+	if n == 0 {
+		return nil
 	}
-	sort.Slice(out, func(i, j int) bool {
-		return ownedRecordKey(out[i].scopeOf(), out[i].Identity, out[i].Address) <
-			ownedRecordKey(out[j].scopeOf(), out[j].Identity, out[j].Address)
-	})
+	keys := make([]string, 0, n)
+	for k := range s.records {
+		keys = append(keys, k)
+	}
+	if n > 1 {
+		s.allSortCalls++
+		sort.Strings(keys)
+	}
+	out := make([]ownedRecord, 0, n)
+	for _, k := range keys {
+		out = append(out, s.records[k])
+	}
 	return out
 }
 

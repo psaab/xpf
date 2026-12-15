@@ -99,6 +99,8 @@ func (m *SurfaceAManager) WithdrawForReset(ctx context.Context, catalog map[stri
 	}
 
 	ctx = withResetWithdraw(ctx)
+	siblingIdx, unregisterSibling := m.registerSiblingIndexLocked(catalog)
+	defer unregisterSibling()
 	var errs []error
 	for _, owned := range m.state.all() {
 		if targets := m.withdrawTargets(owned); len(targets) == 0 {
@@ -136,7 +138,7 @@ func (m *SurfaceAManager) WithdrawForReset(ctx context.Context, catalog map[stri
 			continue
 		}
 		attachCloudflarePriorInstallIDs(backend, resolvedProv, priorIDs...)
-		if err := m.withdrawOwnedLocked(ctx, owned, backend); err != nil {
+		if err := m.withdrawOwnedLockedCtx(ctx, ctx, owned, backend, siblingIdx); err != nil {
 			errs = append(errs, fmt.Errorf("ddns surface-a: factory-reset withdrawal for %s: %w", owned.FQDN, err))
 		}
 	}
@@ -169,8 +171,7 @@ func (m *Manager) AbandonForReset() []AbandonedRecord {
 			abandoned = append(abandoned, rec)
 			logAbandonedRecord(rec)
 		}
-		m.state.records = map[string]ownedRecord{}
-		m.state.installIDs = map[string]string{}
+		m.state.resetInMemory()
 	}
 	if m.degraded {
 		slog.Warn("ddns: abandoning degraded DHCP dynamic-DNS manager state for factory reset",
@@ -203,9 +204,9 @@ func (m *SurfaceAManager) AbandonForReset() []AbandonedRecord {
 			abandoned = append(abandoned, rec)
 			logAbandonedRecord(rec)
 		}
-		m.state.records = map[string]ownedRecord{}
-		m.state.installIDs = map[string]string{}
+		m.state.resetInMemory()
 	}
+	m.clearActiveSiblingIndexesLocked()
 	m.runtime = map[string]*surfaceAState{}
 	m.orphans = map[string]surfaceAOrphan{}
 	if m.degraded {

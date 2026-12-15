@@ -544,6 +544,12 @@ type SurfaceAManager struct {
 	// pass and after load, read via WireRRClaims() with a bare atomic load — never
 	// taking m.mu. Nil until the first rebuild.
 	wireRRClaims atomic.Pointer[[]WireRRClaim]
+
+	// activeSiblingIndexes tracks every in-flight Reconcile/WithdrawForReset
+	// pass's per-pass sibling index so concurrent passes that interleave while
+	// m.mu is dropped across providerIO/observeIO cannot clobber each other's
+	// index (#19912, #19914). Guarded by mu.
+	activeSiblingIndexes map[*surfaceASiblingIndex]struct{}
 }
 
 // NewSurfaceAManager constructs the production Surface A manager (plan §5.5). It
@@ -1028,6 +1034,13 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 		m.httpClients.reap(live)
 	}
 
+	// #19912/#19914: register this pass's own mutation-aware sibling index
+	// (unsorted, O(N)) using the merged scope+catalog provider definitions so
+	// concurrent passes cannot clobber each other across unlocked I/O.
+	withdrawCatalog := mergeSurfaceAProviderCatalog(scopes, catalog)
+	siblingIdx, unregisterSibling := m.registerSiblingIndexLocked(withdrawCatalog)
+	defer unregisterSibling()
+
 	// #19517/#19763: count scopes likely to issue wire I/O across Pass 1 and
 	// Pass 2, reserve a bounded Pass 2 slice when pending withdrawals exist,
 	// and rotate Pass 1 from pass1Cursor so slow-but-succeeding early scopes
@@ -1035,7 +1048,7 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 	startNow := m.currentTime()
 	minBudget := m.effectiveScopeMinTimeout()
 	pass1Work := m.countPass1WorkLocked(scopes, admit, startNow)
-	pass2Work := m.countPass2WorkLocked(m.state.all(), desired, admit, catalog, nil, nil, startNow)
+	pass2Work := m.countPass2WorkFromMapLocked(m.state.records, desired, admit, catalog, nil, startNow)
 	pass1Ctx := ctx
 	var pass1Cancel context.CancelFunc
 	if pass2Work > 0 {
@@ -1103,7 +1116,7 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 		// Pass outer ctx (not pass1Ctx) as parentCtx so the Pass-1-to-Pass-2
 		// handoff deadline does not masquerade as daemon shutdown and suppress
 		// genuine check-IP observe/publish backoff (#19763).
-		err := m.reconcileScopeLocked(ctx, scopeCtx, sc, observe, scopeForce, truncatedBudget)
+		err := m.reconcileScopeLocked(ctx, scopeCtx, sc, observe, scopeForce, truncatedBudget, siblingIdx)
 		scopeExpiredByPass := pass1Ctx.Err() != nil
 		scopeTimedOut := scopeCtx.Err() != nil
 		scopeCancel()
@@ -1159,18 +1172,7 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 	// rename to a DIFFERENT endpoint matches neither axis, so it is no longer
 	// silently adopted — it becomes a real withdraw candidate that the Pass-2
 	// classifier turns into a KEEP-ownership + loud orphan alarm.
-	liveByPolicy := make(map[string]struct{}, len(desired))
-	liveByFP := make(map[string]struct{}, len(desired))
-	for _, owned := range m.state.all() {
-		osc := owned.scopeOf()
-		if _, stillConfigured := desired[osc.scopePrefix()]; !stillConfigured {
-			continue
-		}
-		liveByPolicy[osc.PolicyID+"\x00"+owned.FQDN+"\x00"+owned.AddrText] = struct{}{}
-		if owned.BackendFingerprint != "" {
-			liveByFP[owned.BackendFingerprint+"\x00"+owned.FQDN+"\x00"+owned.AddrText] = struct{}{}
-		}
-	}
+	adoption := buildSurfaceAAdoptionIndex(m.state.records, desired)
 
 	// Pass 2 — withdraw scopes whose binding was removed from config. A record
 	// owned for a scope NOT in `desired` is withdrawn (turn-off cleanup), gated
@@ -1181,7 +1183,7 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 	// SurfaceAScope is gone (#2691 P2 MAJOR-2 fix: a removed-binding withdraw
 	// MUST send a real DNS DELETE, not silently drop ownership and orphan the RR).
 	pass2Owned := m.state.all()
-	pass2Remaining := m.countPass2WorkLocked(pass2Owned, desired, admit, catalog, liveByPolicy, liveByFP, m.currentTime())
+	pass2Remaining := m.countPass2WorkWithAdoptionLocked(pass2Owned, desired, admit, catalog, adoption, m.currentTime())
 	pass2Start := surfaceAPass2StartIndex(pass2Owned, m.pass2Cursor)
 	pass2CutShort := false
 	for off := 0; off < len(pass2Owned); off++ {
@@ -1205,19 +1207,17 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 		if !admit(osc) {
 			continue
 		}
-		// Provider-aware adopt-in-place (#2903 migration / same-endpoint rename,
-		// #3735): the exact name+rdata is still owned by a configured scope with
-		// the SAME provider identity (same PolicyID, or same non-empty endpoint
-		// fingerprint). An exact-RR delete here would remove the just-published
-		// live RR — adopt in place: drop the stale old-prefix ownership entry, no
-		// wire delete, no orphan alarm.
-		liveName := owned.FQDN + "\x00" + owned.AddrText
-		_, adoptByPolicy := liveByPolicy[osc.PolicyID+"\x00"+liveName]
-		_, adoptByFP := liveByFP[owned.BackendFingerprint+"\x00"+liveName]
-		if adoptByPolicy || (owned.BackendFingerprint != "" && adoptByFP) {
+		// Provider- and authority-aware adopt-in-place (#2903 migration /
+		// same-endpoint rename, #3735, #19911): adopt only when a still-configured
+		// live record owns the exact name+rdata at the SAME endpoint (or when
+		// either side has an unknown legacy fingerprint under the same PolicyID).
+		// Known conflicting non-empty endpoint fingerprints veto PolicyID
+		// adoption so a simultaneous scope move + endpoint edit falls through to
+		// classifyOwnedBackend and retains the old record as an alarmed orphan.
+		if adoption.canAdopt(owned) {
 			slog.Debug("ddns surface-a: stale-prefix ownership adopted by a configured same-provider scope; dropping without a wire delete",
 				"fqdn", owned.FQDN, "addr", owned.AddrText, "provider", osc.PolicyID)
-			m.state.delete(osc, owned.Identity, owned.Address)
+			m.stateDeleteLocked(osc, owned.Identity, owned.Address)
 			delete(m.runtime, sid)
 			m.clearOrphan(owned)
 			continue
@@ -1301,7 +1301,7 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 			pass2Remaining--
 		}
 		scopeCtx, scopeCancel := context.WithTimeout(ctx, budget)
-		werr := m.withdrawScopeLocked(ctx, scopeCtx, owned, backend, rt, sid, owned.FQDN, 0)
+		werr := m.withdrawScopeLocked(ctx, scopeCtx, owned, backend, rt, sid, owned.FQDN, 0, siblingIdx)
 		scopeCancel()
 		noteErr(werr)
 		if ctx.Err() != nil {
@@ -1322,10 +1322,10 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 	// set after provider/binding removal, until the last such record goes.
 	// Recompute (not just OR-in): a pass that completes cleanup must clear
 	// a posture the catalog no longer supports.
-	if len(m.state.all()) == 0 {
+	if len(m.state.records) == 0 {
 		// No ownership: the catalog term above already reflects this pass.
 	} else if !m.unsignedNonLoopbackActive {
-		for _, owned := range m.state.all() {
+		for _, owned := range m.state.records {
 			if owned.BackendFingerprint != "" && m.cleanupUnsignedNonLoopback[owned.BackendFingerprint] {
 				m.unsignedNonLoopbackActive = true
 				break
@@ -1339,7 +1339,7 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 	// Stats().ObserveFailing only counts live failing scopes (#19389).
 	if ctx.Err() == nil && len(m.runtime) > 0 {
 		ownedSIDs := make(map[string]struct{}, len(m.state.records))
-		for _, owned := range m.state.all() {
+		for _, owned := range m.state.records {
 			ownedSIDs[owned.scopeOf().scopePrefix()] = struct{}{}
 		}
 		for sid, rt := range m.runtime {
@@ -1356,7 +1356,7 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 
 	m.prevUnsignedNonLoopback = m.unsignedNonLoopbackActive
 	m.cleanupInFlight = false
-	if err := m.state.save(); err != nil {
+	if err := m.state.saveIfDirty(); err != nil {
 		slog.Warn("ddns surface-a: persist ownership state failed", "err", err)
 		noteErr(err)
 	}
@@ -1368,7 +1368,7 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 // m.mu. parentCtx is the pass context (used to distinguish daemon shutdown /
 // pass exhaustion from this scope's own sub-deadline); scopeCtx carries this
 // scope's bounded sub-deadline (#19517).
-func (m *SurfaceAManager) reconcileScopeLocked(parentCtx, scopeCtx context.Context, sc SurfaceAScope, observe AddressObserver, force, truncatedBudget bool) error {
+func (m *SurfaceAManager) reconcileScopeLocked(parentCtx, scopeCtx context.Context, sc SurfaceAScope, observe AddressObserver, force, truncatedBudget bool, siblingIdx *surfaceASiblingIndex) error {
 	sid := sc.scopeID()
 	rt := m.runtime[sid]
 	if rt == nil {
@@ -1518,7 +1518,7 @@ func (m *SurfaceAManager) reconcileScopeLocked(parentCtx, scopeCtx context.Conte
 			// withdrawScopeLocked drives the delete under the shared backoff machinery:
 			// success clears the scope state (the runtime entry is dropped), a transient
 			// failure arms exponential backoff, an unsupported-verb failure is terminal.
-			return m.withdrawScopeLocked(parentCtx, scopeCtx, owned, backend, rt, sid, sc.FQDN, sc.ErrorBackoffMax)
+			return m.withdrawScopeLocked(parentCtx, scopeCtx, owned, backend, rt, sid, sc.FQDN, sc.ErrorBackoffMax, siblingIdx)
 		}
 		return nil
 	}
@@ -1913,14 +1913,14 @@ func (m *SurfaceAManager) publishLocked(parentCtx, scopeCtx context.Context, sc 
 		}
 		return errSurfaceAPassExpired
 	}
-	m.state.put(ow)
+	m.statePutLocked(ow)
 	if err := m.state.save(); err != nil {
 		// Could not durably record ownership: do NOT publish. Roll back to the
 		// previous durable state.
 		if hadPrev {
-			m.state.put(prevOwned)
+			m.statePutLocked(prevOwned)
 		} else {
-			m.state.delete(key, surfaceAIdentity, "")
+			m.stateDeleteLocked(key, surfaceAIdentity, "")
 		}
 		m.upsertFail++
 		return fmt.Errorf("ddns surface-a: cannot durably record ownership before publish: %w", err)
@@ -1953,9 +1953,9 @@ func (m *SurfaceAManager) publishLocked(parentCtx, scopeCtx context.Context, sc 
 		if !stale {
 			if isDefinitivePublishRejection(wireErr) {
 				if hadPrev {
-					m.state.put(prevOwned)
+					m.statePutLocked(prevOwned)
 				} else {
-					m.state.delete(key, surfaceAIdentity, "")
+					m.stateDeleteLocked(key, surfaceAIdentity, "")
 				}
 			} else if hadPrev && prevOwned.PublishPending {
 				// Already pending: append the prior desired to the bounded
@@ -1971,7 +1971,7 @@ func (m *SurfaceAManager) publishLocked(parentCtx, scopeCtx context.Context, sc 
 				if prevOwned.AddrText != ow.AddrText {
 					keep = keep.appendAmbiguousCandidate(prevOwned.AddrText)
 				}
-				m.state.put(keep)
+				m.statePutLocked(keep)
 			} else if hadPrev && !prevOwned.PublishPending {
 				// Settled prior ambiguously superseded: the prior desired
 				// IS prevOwned's confirmed value, already retained as
@@ -2035,7 +2035,7 @@ func (m *SurfaceAManager) publishLocked(parentCtx, scopeCtx context.Context, sc 
 	confirmed.PriorAddrText = ""
 	confirmed.PriorInstallID = ""
 	confirmed = confirmed.withAmbiguousCandidates(nil)
-	m.state.put(confirmed)
+	m.statePutLocked(confirmed)
 	if err := m.state.save(); err != nil {
 		slog.Warn("ddns surface-a: cannot persist confirmed ownership after publish (record still owned via pending write-ahead)",
 			"fqdn", rec.FQDN, "err", err)
@@ -2087,10 +2087,10 @@ func (m *SurfaceAManager) publishLocked(parentCtx, scopeCtx context.Context, sc 
 // the scope with a different address while we were unlocked, we must NOT drop the
 // newer ownership — that would orphan the freshly-published RR.
 func (m *SurfaceAManager) withdrawOwnedLocked(ctx context.Context, owned ownedRecord, backend DNSUpdater) error {
-	return m.withdrawOwnedLockedCtx(ctx, ctx, owned, backend)
+	return m.withdrawOwnedLockedCtx(ctx, ctx, owned, backend, nil)
 }
 
-func (m *SurfaceAManager) withdrawOwnedLockedCtx(parentCtx, scopeCtx context.Context, owned ownedRecord, backend DNSUpdater) error {
+func (m *SurfaceAManager) withdrawOwnedLockedCtx(parentCtx, scopeCtx context.Context, owned ownedRecord, backend DNSUpdater, siblingIdx *surfaceASiblingIndex) error {
 	if parentCtx.Err() != nil || scopeCtx.Err() != nil {
 		if errors.Is(parentCtx.Err(), context.Canceled) {
 			return errSurfaceAPassCanceled
@@ -2109,7 +2109,7 @@ func (m *SurfaceAManager) withdrawOwnedLockedCtx(parentCtx, scopeCtx context.Con
 		// avoid wedging rather than issue a delete with a guessed address.
 		slog.Warn("ddns surface-a: owned record has no parseable address; dropping entry",
 			"fqdn", owned.FQDN, "addr", owned.AddrText, "prior", owned.PriorAddrText)
-		m.state.delete(owned.scopeOf(), owned.Identity, owned.Address)
+		m.stateDeleteLocked(owned.scopeOf(), owned.Identity, owned.Address)
 		delete(m.runtime, owned.scopeOf().scopePrefix())
 		m.clearOrphan(owned)
 		return nil
@@ -2130,7 +2130,7 @@ func (m *SurfaceAManager) withdrawOwnedLockedCtx(parentCtx, scopeCtx context.Con
 	// single-family withdraw does not blackhole the live sibling; per-family
 	// backends (rfc2136/cloudflare/route53/bind) ignore it. Identical for every
 	// candidate delete of this record (same family/FQDN/provider), so compute once.
-	sibling := m.siblingFamilyOwnedLocked(owned)
+	sibling := m.siblingFamilyOwnedLocked(owned, siblingIdx)
 	var firstErr error
 	noteFirst := func(e error) {
 		if e != nil && firstErr == nil {
@@ -2262,7 +2262,7 @@ func (m *SurfaceAManager) withdrawOwnedLockedCtx(parentCtx, scopeCtx context.Con
 			"fqdn", owned.FQDN, "withdrew", owned.AddrText, "current", cur.AddrText)
 		return nil
 	}
-	m.state.delete(owned.scopeOf(), owned.Identity, owned.Address)
+	m.stateDeleteLocked(owned.scopeOf(), owned.Identity, owned.Address)
 	delete(m.runtime, owned.scopeOf().scopePrefix())
 	m.clearOrphan(owned)
 	slog.Info("ddns surface-a: withdrew record",
@@ -2368,34 +2368,6 @@ func (m *SurfaceAManager) leaseWireRRCoowner(fqdn, forwardType, rdata, authority
 	want := wireRRClaim(fqdn, forwardType, rdata, authority)
 	for _, c := range m.leaseCoowners() {
 		if c.coOwns(want) {
-			return true
-		}
-	}
-	return false
-}
-
-// siblingFamilyOwnedLocked reports whether ANOTHER owned record shares this
-// record's published FQDN and provider under the OPPOSITE address family — the
-// dual-stack same-name topology (#3738). A host-granular-withdraw backend
-// (DuckDNS clear=true / dyndns2 offline=YES, which take the WHOLE hostname down)
-// uses this to SUPPRESS its destructive verb so a single-family withdraw does
-// not blackhole the still-live sibling. The match is on {PolicyID, FQDN,
-// opposite Family}: the collateral-damage condition is precisely a co-located
-// sibling at the SAME provider — a same-name record at a DIFFERENT provider is a
-// different authoritative server the verb cannot touch, so it is not a sibling
-// for this purpose. The record's own entry (same Family) is skipped, so it never
-// self-matches. Caller holds m.mu.
-func (m *SurfaceAManager) siblingFamilyOwnedLocked(owned ownedRecord) bool {
-	osc := owned.scopeOf()
-	fqdn := canonicalDDNSName(owned.FQDN)
-	for _, r := range m.state.all() {
-		if r.Family == owned.Family {
-			continue
-		}
-		if r.scopeOf().PolicyID != osc.PolicyID {
-			continue
-		}
-		if canonicalDDNSName(r.FQDN) == fqdn {
 			return true
 		}
 	}
@@ -3112,8 +3084,8 @@ func (m *SurfaceAManager) SeedUnsignedPosture(catalog map[string]*config.DDNSPro
 			break
 		}
 	}
-	if !seeded && len(m.state.all()) > 0 {
-		for _, owned := range m.state.all() {
+	if !seeded && len(m.state.records) > 0 {
+		for _, owned := range m.state.records {
 			if owned.BackendFingerprint != "" && m.cleanupUnsignedNonLoopback[owned.BackendFingerprint] {
 				seeded = true
 				break
