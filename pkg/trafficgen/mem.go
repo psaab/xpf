@@ -159,7 +159,7 @@ func (m *MemBackend) flushLocked() {
 	_ = m.drainPendingLocked()
 }
 
-func (m *MemBackend) Recv(fn func(frame []byte, rxNanos int64)) int {
+func (m *MemBackend) Recv(fn func(frame []byte, rxNanos int64)) (int, error) {
 	n := 0
 	for n < 256 {
 		select {
@@ -168,7 +168,7 @@ func (m *MemBackend) Recv(fn func(frame []byte, rxNanos int64)) int {
 			n++
 		default:
 			if atomic.LoadUint32(&m.hasPending) == 0 {
-				return n
+				return n, nil
 			}
 			m.mu.Lock()
 			select {
@@ -182,7 +182,7 @@ func (m *MemBackend) Recv(fn func(frame []byte, rxNanos int64)) int {
 			if len(m.pending) == 0 {
 				atomic.StoreUint32(&m.hasPending, 0)
 				m.mu.Unlock()
-				return n
+				return n, nil
 			}
 			item := m.pending[0]
 			m.pending[0] = memItem{}
@@ -196,7 +196,7 @@ func (m *MemBackend) Recv(fn func(frame []byte, rxNanos int64)) int {
 			n++
 		}
 	}
-	return n
+	return n, nil
 }
 
 func (m *MemBackend) Close() error {

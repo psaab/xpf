@@ -3,11 +3,26 @@ package trafficgen
 import (
 	"context"
 	"encoding/binary"
+	"errors"
+	"io"
 	"math"
 	"sync"
 	"testing"
 	"time"
 )
+
+func drainMem(t *testing.T, mem *MemBackend, fn func(frame []byte, rxNanos int64)) {
+	t.Helper()
+	for {
+		n, err := mem.Recv(fn)
+		if err != nil {
+			t.Fatalf("mem.Recv: %v", err)
+		}
+		if n == 0 {
+			return
+		}
+	}
+}
 
 func TestRoundTripProtocolsAndSizes(t *testing.T) {
 	cases := []struct {
@@ -115,7 +130,7 @@ func TestMandatoryL4ChecksumsValid(t *testing.T) {
 			t.Fatalf("gen.Run: %v", err)
 		}
 		checked := 0
-		for mem.Recv(func(frame []byte, _ int64) {
+		drainMem(t, mem, func(frame []byte, _ int64) {
 			l2 := l2Len(frame)
 			ip := frame[l2:]
 			if ipChecksum(ip[:ip4Len]) != 0 {
@@ -129,8 +144,7 @@ func TestMandatoryL4ChecksumsValid(t *testing.T) {
 				t.Fatalf("invalid TCP pseudo-header checksum")
 			}
 			checked++
-		}) > 0 {
-		}
+		})
 		if checked != 16 {
 			t.Fatalf("checked=%d want 16", checked)
 		}
@@ -153,7 +167,7 @@ func TestMandatoryL4ChecksumsValid(t *testing.T) {
 			t.Fatalf("gen.Run: %v", err)
 		}
 		checked := 0
-		for mem.Recv(func(frame []byte, _ int64) {
+		drainMem(t, mem, func(frame []byte, _ int64) {
 			l2 := l2Len(frame)
 			ip := frame[l2:]
 			udp := ip[ip6Len:]
@@ -164,8 +178,7 @@ func TestMandatoryL4ChecksumsValid(t *testing.T) {
 				t.Fatalf("invalid IPv6 UDP checksum")
 			}
 			checked++
-		}) > 0 {
-		}
+		})
 		if checked != 16 {
 			t.Fatalf("checked=%d want 16", checked)
 		}
@@ -185,13 +198,12 @@ func TestMandatoryL4ChecksumsValid(t *testing.T) {
 		if err := gen.Run(context.Background()); err != nil {
 			t.Fatalf("gen.Run: %v", err)
 		}
-		for mem.Recv(func(frame []byte, _ int64) {
+		drainMem(t, mem, func(frame []byte, _ int64) {
 			l2 := l2Len(frame)
 			if ipChecksum(frame[l2+ip4Len:]) != 0 {
 				t.Fatalf("invalid ICMP checksum")
 			}
-		}) > 0 {
-		}
+		})
 	})
 }
 
@@ -337,14 +349,13 @@ func TestFaultDetectionLossDupReorderCorrupt(t *testing.T) {
 		}
 
 		var gotSeqs []uint32
-		for mem.Recv(func(frame []byte, _ int64) {
+		drainMem(t, mem, func(frame []byte, _ int64) {
 			p := ParsePacket(frame)
 			if !p.Valid {
 				t.Errorf("invalid frame")
 			}
 			gotSeqs = append(gotSeqs, p.Seq)
-		}) > 0 {
-		}
+		})
 		if len(gotSeqs) != 2 || gotSeqs[0] != 0 || gotSeqs[1] != 1 {
 			t.Fatalf("received seqs=%v want [0 1]", gotSeqs)
 		}
@@ -519,7 +530,7 @@ func TestIMIXDistributionWeights(t *testing.T) {
 	if err := gen.Run(context.Background()); err != nil {
 		t.Fatalf("gen.Run: %v", err)
 	}
-	for mem.Recv(func(frame []byte, _ int64) {
+	drainMem(t, mem, func(frame []byte, _ int64) {
 		counts[len(frame)]++
 		p := ParsePacket(frame)
 		if !p.Valid {
@@ -530,8 +541,7 @@ func TestIMIXDistributionWeights(t *testing.T) {
 			t.Errorf("bad IPv4 checksum on len=%d (sum=0x%04x)", len(frame),
 				binary.BigEndian.Uint16(frame[l2+10:l2+12]))
 		}
-	}) > 0 {
-	}
+	})
 
 	if counts[64] != 70 || counts[576] != 40 || counts[1500] != 10 {
 		t.Fatalf("IMIX counts=%v want 64:70 576:40 1500:10", counts)
@@ -589,10 +599,9 @@ func TestGeneratorRejectsUndersizedFixedFramesAndReportsEffectiveIMIX(t *testing
 		t.Fatalf("gen.Run: %v", err)
 	}
 	counts := map[int]int{}
-	for mem.Recv(func(frame []byte, _ int64) {
+	drainMem(t, mem, func(frame []byte, _ int64) {
 		counts[len(frame)]++
-	}) > 0 {
-	}
+	})
 	if counts[76] != 70 || counts[576] != 40 || counts[1500] != 10 {
 		t.Fatalf("TCP IMIX counts=%v want 76:70 576:40 1500:10", counts)
 	}
@@ -916,11 +925,10 @@ func TestMemBackendRetryPreservesDeterministicFaultPositions(t *testing.T) {
 	}
 	collect := func(mem *MemBackend) []frameObs {
 		var obs []frameObs
-		for mem.Recv(func(frame []byte, _ int64) {
+		drainMem(t, mem, func(frame []byte, _ int64) {
 			p := ParsePacket(frame)
 			obs = append(obs, frameObs{valid: p.Valid, seq: p.Seq})
-		}) > 0 {
-		}
+		})
 		return obs
 	}
 
@@ -991,4 +999,339 @@ func TestMemBackendRetryPreservesDeterministicFaultPositions(t *testing.T) {
 			}
 		})
 	}
+}
+
+type scriptedRxBatch struct {
+	frames []memItem
+	err    error
+}
+
+type scriptedRxBackend struct {
+	mu      sync.Mutex
+	batches []scriptedRxBatch
+	idx     int
+}
+
+func (r *scriptedRxBackend) Recv(fn func(frame []byte, rxNanos int64)) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.idx >= len(r.batches) {
+		return 0, nil
+	}
+	b := r.batches[r.idx]
+	r.idx++
+	for _, it := range b.frames {
+		fn(it.frame, it.rxNanos)
+	}
+	return len(b.frames), b.err
+}
+
+func (r *scriptedRxBackend) Close() error { return nil }
+
+func TestUDPAndSinkRecvPermanentErrorHandling19831(t *testing.T) {
+	tmpl := buildTemplateV4(ProtoUDP, 64, [6]byte{}, [6]byte{}, 0x0a000002, 64, 1234, 5201, 0)
+	makeFrame := func(seq uint32) []byte {
+		b := make([]byte, len(tmpl))
+		stampPacketV4(b, tmpl, 0, seq, 0x0a000001, 0x0a000002, 1234, 0, true)
+		return b
+	}
+
+	t.Run("udp_timeout_then_valid_succeeds", func(t *testing.T) {
+		rx, err := OpenUDPReceiver("127.0.0.1:0", 5*time.Millisecond)
+		if err != nil {
+			t.Fatalf("OpenUDPReceiver: %v", err)
+		}
+		defer rx.Close()
+		tx, err := OpenUDPSender(rx.LocalAddr())
+		if err != nil {
+			t.Fatalf("OpenUDPSender: %v", err)
+		}
+		defer tx.Close()
+
+		sink := NewSink(rx)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- sink.Run(ctx, time.Second)
+		}()
+
+		// Allow several idle read timeouts before delivering frames.
+		time.Sleep(25 * time.Millisecond)
+		frames := [][]byte{makeFrame(0), makeFrame(1), makeFrame(2)}
+		if n, err := tx.SendBatch(frames); err != nil || n != 3 {
+			t.Fatalf("SendBatch=(%d, %v) want (3, nil)", n, err)
+		}
+		deadline := time.Now().Add(time.Second)
+		for sink.Valid() < 3 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		cancel()
+		if err := <-errCh; err != nil {
+			t.Fatalf("sink.Run failed after idle timeout + valid batch: %v", err)
+		}
+		if sink.Valid() != 3 {
+			t.Fatalf("valid=%d want 3", sink.Valid())
+		}
+	})
+
+	t.Run("udp_closed_socket_after_valid_batch_returns_error", func(t *testing.T) {
+		rx, err := OpenUDPReceiver("127.0.0.1:0", 10*time.Millisecond)
+		if err != nil {
+			t.Fatalf("OpenUDPReceiver: %v", err)
+		}
+		tx, err := OpenUDPSender(rx.LocalAddr())
+		if err != nil {
+			_ = rx.Close()
+			t.Fatalf("OpenUDPSender: %v", err)
+		}
+		defer tx.Close()
+
+		sink := NewSink(rx)
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- sink.Run(context.Background(), 2*time.Second)
+		}()
+
+		frames := [][]byte{makeFrame(0), makeFrame(1), makeFrame(2)}
+		if n, err := tx.SendBatch(frames); err != nil || n != 3 {
+			_ = rx.Close()
+			t.Fatalf("SendBatch=(%d, %v) want (3, nil)", n, err)
+		}
+		deadline := time.Now().Add(time.Second)
+		for sink.Valid() < 3 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		_ = rx.Close()
+
+		select {
+		case err := <-errCh:
+			if err == nil {
+				t.Fatal("expected permanent error when UDP receiver socket is closed")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("sink.Run did not stop promptly after UDP socket close")
+		}
+		if sink.Valid() != 3 {
+			t.Fatalf("partial valid count=%d want 3", sink.Valid())
+		}
+	})
+
+	t.Run("partial_batch_plus_permanent_error_preserves_counts", func(t *testing.T) {
+		rx := &scriptedRxBackend{
+			batches: []scriptedRxBatch{
+				{frames: nil, err: nil},
+				{
+					frames: []memItem{
+						{frame: makeFrame(0), rxNanos: 1_700_000_000_000_000_000},
+						{frame: makeFrame(1), rxNanos: 1_700_000_000_100_000_000},
+					},
+					err: io.ErrUnexpectedEOF,
+				},
+			},
+		}
+		sink := NewSink(rx)
+		err := sink.Run(context.Background(), time.Second)
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("sink.Run err=%v want ErrUnexpectedEOF", err)
+		}
+		if sink.Valid() != 2 || sink.Received() != 2 {
+			t.Fatalf("recv=%d valid=%d want 2, 2", sink.Received(), sink.Valid())
+		}
+		if got := sink.ActiveSeconds(); math.Abs(got-0.1) > 1e-9 {
+			t.Fatalf("ActiveSeconds=%v want 0.1", got)
+		}
+	})
+}
+
+func TestSinkActiveSecondsPerFrameTimestamps19832(t *testing.T) {
+	tmpl := buildTemplateV4(ProtoUDP, 64, [6]byte{}, [6]byte{}, 0x0a000002, 64, 1234, 5201, 0)
+	makeValid := func(seq uint32) []byte {
+		b := make([]byte, len(tmpl))
+		stampPacketV4(b, tmpl, 0, seq, 0x0a000001, 0x0a000002, 1234, 0, true)
+		return b
+	}
+	makeForeign := func() []byte {
+		arp := make([]byte, 60)
+		binary.BigEndian.PutUint16(arp[12:14], 0x0806)
+		return arp
+	}
+
+	const t1 = int64(1_700_000_000_000_000_000)
+	const t2 = t1 + int64(250*time.Millisecond)
+
+	t.Run("one_batch_equals_two_batches", func(t *testing.T) {
+		oneBatch := &scriptedRxBackend{
+			batches: []scriptedRxBatch{
+				{frames: []memItem{
+					{frame: makeValid(0), rxNanos: t1},
+					{frame: makeValid(1), rxNanos: t2},
+				}},
+			},
+		}
+		twoBatches := &scriptedRxBackend{
+			batches: []scriptedRxBatch{
+				{frames: []memItem{{frame: makeValid(0), rxNanos: t1}}},
+				{frames: []memItem{{frame: makeValid(1), rxNanos: t2}}},
+			},
+		}
+
+		s1 := NewSink(oneBatch)
+		if err := s1.Run(context.Background(), 20*time.Millisecond); err != nil {
+			t.Fatalf("s1.Run: %v", err)
+		}
+		s2 := NewSink(twoBatches)
+		if err := s2.Run(context.Background(), 20*time.Millisecond); err != nil {
+			t.Fatalf("s2.Run: %v", err)
+		}
+
+		if s1.ActiveSeconds() != s2.ActiveSeconds() {
+			t.Fatalf("one-batch ActiveSeconds=%v != two-batch ActiveSeconds=%v", s1.ActiveSeconds(), s2.ActiveSeconds())
+		}
+		if math.Abs(s1.ActiveSeconds()-0.25) > 1e-9 {
+			t.Fatalf("ActiveSeconds=%v want 0.25", s1.ActiveSeconds())
+		}
+	})
+
+	t.Run("single_frame_is_zero", func(t *testing.T) {
+		s := NewSink(nil)
+		s.HandleFrame(makeValid(0), t1)
+		if got := s.ActiveSeconds(); got != 0 {
+			t.Fatalf("single frame ActiveSeconds=%v want 0", got)
+		}
+	})
+
+	t.Run("foreign_and_corrupt_frames_do_not_move_endpoints", func(t *testing.T) {
+		s := NewSink(nil)
+		s.HandleFrame(makeForeign(), t1-int64(time.Second))
+		if got := s.ActiveSeconds(); got != 0 {
+			t.Fatalf("foreign-only ActiveSeconds=%v want 0", got)
+		}
+		s.HandleFrame(makeValid(0), t1)
+		s.HandleFrame(makeValid(1), t2)
+		s.HandleFrame(makeForeign(), t2+int64(5*time.Second))
+		corrupt := makeValid(2)
+		corrupt[len(corrupt)-1] ^= 0xff
+		s.HandleFrame(corrupt, t2+int64(10*time.Second))
+		if math.Abs(s.ActiveSeconds()-0.25) > 1e-9 {
+			t.Fatalf("ActiveSeconds=%v want 0.25 (foreign/corrupt must not extend span)", s.ActiveSeconds())
+		}
+	})
+
+	t.Run("zero_rxNanos_uses_current_time_fallback", func(t *testing.T) {
+		s := NewSink(nil)
+		s.HandleFrame(makeValid(0), 0)
+		time.Sleep(5 * time.Millisecond)
+		s.HandleFrame(makeValid(1), 0)
+		if got := s.ActiveSeconds(); got <= 0 {
+			t.Fatalf("fallback ActiveSeconds=%v want > 0", got)
+		}
+	})
+}
+
+func TestSinkDeepReorderBeyond64Window19833(t *testing.T) {
+	tmpl := buildTemplateV4(ProtoUDP, 64, [6]byte{}, [6]byte{}, 0x0a000002, 64, 1234, 5201, 0)
+	deliver := func(sink *Sink, flow uint16, seq uint32) {
+		buf := make([]byte, len(tmpl))
+		stampPacketV4(buf, tmpl, flow, seq, 0x0a000001, 0x0a000002, 1234, 0, true)
+		sink.HandleFrame(buf, 0)
+	}
+
+	for _, disp := range []uint32{63, 64, 65, 300} {
+		t.Run("complete_delivery_displacement", func(t *testing.T) {
+			sink := NewSink(nil)
+			deliver(sink, 0, 0)
+			for seq := uint32(2); seq <= disp+1; seq++ {
+				deliver(sink, 0, seq)
+			}
+			if sink.Loss() != 1 {
+				t.Fatalf("disp=%d: before delayed seq 1 loss=%d want 1", disp, sink.Loss())
+			}
+			// Late seq 1 arrives at delta == disp.
+			deliver(sink, 0, 1)
+			sent := uint64(disp + 2)
+			if sink.Valid() != sent || sink.Loss() != 0 || sink.Reorder() != 1 || sink.Dup() != 0 {
+				t.Fatalf("disp=%d: valid=%d loss=%d reorder=%d dup=%d want %d,0,1,0",
+					disp, sink.Valid(), sink.Loss(), sink.Reorder(), sink.Dup(), sent)
+			}
+			if sink.LossIndeterminate() {
+				t.Fatalf("disp=%d: unexpectedly marked LossIndeterminate", disp)
+			}
+			loss, lossPct := sink.ReconcileLoss(sent)
+			if loss != 0 || lossPct != 0 {
+				t.Fatalf("disp=%d: ReconcileLoss(%d)=(%d, %v) want (0, 0)", disp, sent, loss, lossPct)
+			}
+		})
+	}
+
+	t.Run("permanent_absence_retains_loss", func(t *testing.T) {
+		sink := NewSink(nil)
+		deliver(sink, 0, 0)
+		for seq := uint32(2); seq <= 66; seq++ {
+			deliver(sink, 0, seq)
+		}
+		if sink.Loss() != 1 || sink.Reorder() != 0 || sink.Dup() != 0 {
+			t.Fatalf("loss=%d reorder=%d dup=%d want 1,0,0", sink.Loss(), sink.Reorder(), sink.Dup())
+		}
+		loss, _ := sink.ReconcileLoss(67)
+		if loss != 1 {
+			t.Fatalf("ReconcileLoss(67)=%d want 1", loss)
+		}
+	})
+
+	t.Run("old_duplicates_at_64_and_300_counted_as_dup", func(t *testing.T) {
+		for _, disp := range []uint32{64, 65, 300} {
+			// Case A: seq 1 delivered on time, then duplicated at delta == disp.
+			sinkA := NewSink(nil)
+			for seq := uint32(0); seq <= disp+1; seq++ {
+				deliver(sinkA, 0, seq)
+			}
+			deliver(sinkA, 0, 1)
+			if sinkA.Dup() != 1 || sinkA.Loss() != 0 || sinkA.Reorder() != 0 {
+				t.Fatalf("disp=%d on-time dup: dup=%d loss=%d reorder=%d want 1,0,0",
+					disp, sinkA.Dup(), sinkA.Loss(), sinkA.Reorder())
+			}
+			if loss, _ := sinkA.ReconcileLoss(uint64(disp + 2)); loss != 0 {
+				t.Fatalf("disp=%d on-time dup ReconcileLoss=%d want 0", disp, loss)
+			}
+
+			// Case B: seq 1 delayed to delta == disp, then duplicated immediately after.
+			sinkB := NewSink(nil)
+			deliver(sinkB, 0, 0)
+			for seq := uint32(2); seq <= disp+1; seq++ {
+				deliver(sinkB, 0, seq)
+			}
+			deliver(sinkB, 0, 1)
+			deliver(sinkB, 0, 1)
+			if sinkB.Reorder() != 1 || sinkB.Dup() != 1 || sinkB.Loss() != 0 {
+				t.Fatalf("disp=%d delayed+dup: reorder=%d dup=%d loss=%d want 1,1,0",
+					disp, sinkB.Reorder(), sinkB.Dup(), sinkB.Loss())
+			}
+			if loss, _ := sinkB.ReconcileLoss(uint64(disp + 2)); loss != 0 {
+				t.Fatalf("disp=%d delayed+dup ReconcileLoss=%d want 0", disp, loss)
+			}
+		}
+	})
+
+	t.Run("horizon_overflow_sets_loss_indeterminate", func(t *testing.T) {
+		sink := NewSink(nil)
+		deliver(sink, 0, 0)
+		// Forward jump larger than seqWindowBits + maxTrackedGaps exceeds bounded gap memory.
+		deliver(sink, 0, seqWindowBits+maxTrackedGaps+10)
+		if !sink.LossIndeterminate() {
+			t.Fatal("expected LossIndeterminate() == true when gap horizon overflows")
+		}
+	})
+
+	t.Run("initial_nonzero_seq_deep_recovery", func(t *testing.T) {
+		sink := NewSink(nil)
+		deliver(sink, 0, 300)
+		for seq := uint32(0); seq < 300; seq++ {
+			deliver(sink, 0, seq)
+		}
+		if sink.Loss() != 0 || sink.Reorder() != 300 || sink.Dup() != 0 || sink.LossIndeterminate() {
+			t.Fatalf("initial deep recovery: loss=%d reorder=%d dup=%d indet=%v want 0,300,0,false",
+				sink.Loss(), sink.Reorder(), sink.Dup(), sink.LossIndeterminate())
+		}
+	})
 }

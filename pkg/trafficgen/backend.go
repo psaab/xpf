@@ -13,10 +13,12 @@ type TxBackend interface {
 }
 
 // RxBackend receives frames. Recv invokes fn once per received frame and returns
-// the number delivered (0 = idle/timeout). The frame slice passed to fn is only
-// valid for the duration of fn. rxNanos is the frame arrival timestamp in unix
-// nanoseconds, or 0 if the backend cannot provide one.
+// the number delivered (0 = idle/timeout). A non-nil error indicates a permanent
+// backend failure (partial counts delivered before the failure are preserved) and
+// stops the sink loop. The frame slice passed to fn is only valid for the
+// duration of fn. rxNanos is the frame arrival timestamp in unix nanoseconds, or
+// 0 if the backend cannot provide one.
 type RxBackend interface {
-	Recv(fn func(frame []byte, rxNanos int64)) int
+	Recv(fn func(frame []byte, rxNanos int64)) (int, error)
 	Close() error
 }

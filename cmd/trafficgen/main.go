@@ -38,20 +38,21 @@ type genReport struct {
 }
 
 type sinkReport struct {
-	Mode          string                  `json:"mode"`
-	Backend       string                  `json:"backend"`
-	RecvPackets   uint64                  `json:"recvPackets"`
-	ValidPackets  uint64                  `json:"validPackets"`
-	RecvBytes     uint64                  `json:"recvBytes"`
-	Loss          uint64                  `json:"loss"`
-	Dup           uint64                  `json:"dup"`
-	Reorder       uint64                  `json:"reorder"`
-	Corrupt       uint64                  `json:"corrupt"`
-	Foreign       uint64                  `json:"foreign"`
-	LossPct       float64                 `json:"lossPct"`
-	FlowsSeen     uint64                  `json:"flowsSeen"`
-	ActiveSeconds float64                 `json:"activeSeconds"`
-	Latency       trafficgen.LatencyStats `json:"latency"`
+	Mode              string                  `json:"mode"`
+	Backend           string                  `json:"backend"`
+	RecvPackets       uint64                  `json:"recvPackets"`
+	ValidPackets      uint64                  `json:"validPackets"`
+	RecvBytes         uint64                  `json:"recvBytes"`
+	Loss              uint64                  `json:"loss"`
+	LossIndeterminate bool                    `json:"lossIndeterminate,omitempty"`
+	Dup               uint64                  `json:"dup"`
+	Reorder           uint64                  `json:"reorder"`
+	Corrupt           uint64                  `json:"corrupt"`
+	Foreign           uint64                  `json:"foreign"`
+	LossPct           float64                 `json:"lossPct"`
+	FlowsSeen         uint64                  `json:"flowsSeen"`
+	ActiveSeconds     float64                 `json:"activeSeconds"`
+	Latency           trafficgen.LatencyStats `json:"latency"`
 }
 
 type loopbackReport struct {
@@ -295,15 +296,34 @@ func runSink(ctx context.Context, args []string, stdout io.Writer) error {
 	}
 	defer rx.Close()
 
+	_, err = runSinkWithBackend(ctx, rx, *backend, *dur, *jsonOut, stdout)
+	return err
+}
+
+func runSinkWithBackend(
+	ctx context.Context,
+	rx trafficgen.RxBackend,
+	backend string,
+	dur time.Duration,
+	jsonOut bool,
+	stdout io.Writer,
+) (*trafficgen.Sink, error) {
 	sink := trafficgen.NewSink(rx)
-	if err := sink.Run(ctx, *dur); err != nil {
-		return err
+	if err := sink.Run(ctx, dur); err != nil {
+		return sink, err
 	}
-	rep := buildSinkReport(*backend, sink)
-	return emitOutput(stdout, *jsonOut, rep, fmt.Sprintf(
+	rep := buildSinkReport(backend, sink)
+	plain := fmt.Sprintf(
 		"recv=%d valid=%d loss=%d (%.4f%%) dup=%d reorder=%d corrupt=%d foreign=%d p99=%v\n",
 		rep.RecvPackets, rep.ValidPackets, rep.Loss, rep.LossPct, rep.Dup, rep.Reorder, rep.Corrupt, rep.Foreign, rep.Latency.P99,
-	))
+	)
+	if rep.LossIndeterminate {
+		plain = fmt.Sprintf(
+			"recv=%d valid=%d loss=%d (%.4f%% indeterminate) dup=%d reorder=%d corrupt=%d foreign=%d p99=%v\n",
+			rep.RecvPackets, rep.ValidPackets, rep.Loss, rep.LossPct, rep.Dup, rep.Reorder, rep.Corrupt, rep.Foreign, rep.Latency.P99,
+		)
+	}
+	return sink, emitOutput(stdout, jsonOut, rep, plain)
 }
 
 func runLoopback(ctx context.Context, args []string, stdout io.Writer) error {
@@ -438,7 +458,12 @@ func runLoopbackSession(
 	if genErr != nil {
 		stoppingSink.Store(true)
 		cancelSink()
-		<-sinkDone
+		if sErr := <-sinkDone; sErr != nil {
+			if sinkExitedEarly.Load() {
+				return secs, sErr
+			}
+			return secs, fmt.Errorf("%w (sink: %v)", genErr, sErr)
+		}
 		return secs, genErr
 	}
 
@@ -489,20 +514,21 @@ func buildLoopbackSinkReport(backend string, sink *trafficgen.Sink, sent uint64)
 
 func buildSinkReport(backend string, sink *trafficgen.Sink) sinkReport {
 	return sinkReport{
-		Mode:          "sink",
-		Backend:       backend,
-		RecvPackets:   sink.Received(),
-		ValidPackets:  sink.Valid(),
-		RecvBytes:     sink.Bytes(),
-		Loss:          sink.Loss(),
-		Dup:           sink.Dup(),
-		Reorder:       sink.Reorder(),
-		Corrupt:       sink.Corrupt(),
-		Foreign:       sink.Foreign(),
-		LossPct:       sink.LossPct(),
-		FlowsSeen:     sink.FlowsSeen(),
-		ActiveSeconds: sink.ActiveSeconds(),
-		Latency:       sink.Latency(),
+		Mode:              "sink",
+		Backend:           backend,
+		RecvPackets:       sink.Received(),
+		ValidPackets:      sink.Valid(),
+		RecvBytes:         sink.Bytes(),
+		Loss:              sink.Loss(),
+		LossIndeterminate: sink.LossIndeterminate(),
+		Dup:               sink.Dup(),
+		Reorder:           sink.Reorder(),
+		Corrupt:           sink.Corrupt(),
+		Foreign:           sink.Foreign(),
+		LossPct:           sink.LossPct(),
+		FlowsSeen:         sink.FlowsSeen(),
+		ActiveSeconds:     sink.ActiveSeconds(),
+		Latency:           sink.Latency(),
 	}
 }
 

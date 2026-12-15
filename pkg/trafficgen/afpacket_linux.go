@@ -4,24 +4,35 @@ package trafficgen
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
 
+// afPacketMaxDiscardPerRecv bounds consecutive discarded reads (e.g.
+// PACKET_OUTGOING loopback copies or EINTR) per Recv turn so the read lock is
+// released promptly for Close() and Sink.Run can recheck context cancellation.
+const afPacketMaxDiscardPerRecv = 64
+
 // AFPacketBackend binds a Linux AF_PACKET SOCK_RAW socket directly to a netdev
 // (physical NIC or veth) for line-rate L2 frame injection and capture.
 // Requires root or CAP_NET_RAW.
 type AFPacketBackend struct {
-	mu     sync.RWMutex
-	fd     int
-	closed bool
-	sll    unix.SockaddrLinklayer
-	rxBuf  []byte
+	mu         sync.RWMutex
+	closing    atomic.Bool
+	fd         int
+	closed     bool
+	sll        unix.SockaddrLinklayer
+	rxBuf      []byte
+	maxDiscard int
+	recvmsg    func(fd int, p, oob []byte, flags int) (int, int, int, unix.Sockaddr, error)
+	closeFD    func(fd int) error
 }
 
 func htons(v uint16) uint16 {
@@ -69,9 +80,12 @@ func OpenAFPacket(ifName string, rxTimeout time.Duration) (*AFPacketBackend, err
 }
 
 func (a *AFPacketBackend) SendBatch(frames [][]byte) (int, error) {
+	if a.closing.Load() {
+		return 0, syscall.EBADF
+	}
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	if a.closed {
+	if a.closed || a.closing.Load() {
 		return 0, syscall.EBADF
 	}
 	sent := 0
@@ -94,39 +108,74 @@ func (a *AFPacketBackend) SendBatch(frames [][]byte) (int, error) {
 	return sent, nil
 }
 
-func (a *AFPacketBackend) Recv(fn func(frame []byte, rxNanos int64)) int {
+func isTransientAFPacketReadErr(err error) bool {
+	return errors.Is(err, syscall.EAGAIN) ||
+		errors.Is(err, syscall.EWOULDBLOCK) ||
+		errors.Is(err, syscall.ETIMEDOUT) ||
+		errors.Is(err, syscall.ENOBUFS)
+}
+
+func (a *AFPacketBackend) Recv(fn func(frame []byte, rxNanos int64)) (int, error) {
+	if a.closing.Load() {
+		return 0, syscall.EBADF
+	}
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	if a.closed {
-		return 0
+	if a.closed || a.closing.Load() {
+		return 0, syscall.EBADF
 	}
-	for {
-		n, _, flags, from, err := unix.Recvmsg(a.fd, a.rxBuf, nil, 0)
-		if err == syscall.EINTR {
+	limit := a.maxDiscard
+	if limit <= 0 {
+		limit = afPacketMaxDiscardPerRecv
+	}
+	recvFn := a.recvmsg
+	if recvFn == nil {
+		recvFn = unix.Recvmsg
+	}
+	for discards := 0; discards < limit; {
+		if a.closing.Load() {
+			return 0, syscall.EBADF
+		}
+		n, _, flags, from, err := recvFn(a.fd, a.rxBuf, nil, 0)
+		if errors.Is(err, syscall.EINTR) {
+			discards++
 			continue
 		}
-		if err != nil || n <= 0 {
-			return 0
+		if err != nil {
+			if isTransientAFPacketReadErr(err) {
+				return 0, nil
+			}
+			return 0, err
+		}
+		if n <= 0 {
+			return 0, nil
 		}
 		if sll, ok := from.(*unix.SockaddrLinklayer); ok && sll.Pkttype == unix.PACKET_OUTGOING {
-			// Skip locally transmitted frames looped back on ETH_P_ALL.
+			// Skip locally transmitted frames looped back on ETH_P_ALL, bounded per
+			// turn so Close() and context cancellation are never starved.
+			discards++
 			continue
 		}
 		if flags&unix.MSG_TRUNC != 0 {
 			// Never silently accept a truncated frame as valid.
-			return 0
+			return 0, nil
 		}
 		fn(a.rxBuf[:n], time.Now().UnixNano())
-		return 1
+		return 1, nil
 	}
+	return 0, nil
 }
 
 func (a *AFPacketBackend) Close() error {
+	a.closing.Store(true)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.closed {
 		return nil
 	}
 	a.closed = true
+	if a.closeFD != nil {
+		return a.closeFD(a.fd)
+	}
 	return unix.Close(a.fd)
 }

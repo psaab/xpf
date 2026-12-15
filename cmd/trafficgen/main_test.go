@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -383,6 +386,228 @@ func TestLoopbackReportReconcilesTailAndAbsentFlowLoss(t *testing.T) {
 		}
 		if rep.Loss != 10 || rep.LossPct != 50.0 {
 			t.Fatalf("reconciled loss=(%d, %.4f%%) want (10, 50.0000%%)", rep.Loss, rep.LossPct)
+		}
+	})
+}
+
+type failingRxAdapter struct {
+	mu          sync.Mutex
+	inner       trafficgen.RxBackend
+	failAfter   int
+	delivered   int
+	err         error
+	idlePrefix  int
+	prefixCalls int
+}
+
+func (f *failingRxAdapter) Recv(fn func(frame []byte, rxNanos int64)) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.prefixCalls < f.idlePrefix {
+		f.prefixCalls++
+		return 0, nil
+	}
+	if f.failAfter >= 0 && f.delivered >= f.failAfter {
+		return 0, f.err
+	}
+	got := 0
+	var innerErr error
+	if f.inner != nil {
+		got, innerErr = f.inner.Recv(func(frame []byte, rxNanos int64) {
+			if f.failAfter >= 0 && f.delivered >= f.failAfter {
+				return
+			}
+			f.delivered++
+			fn(frame, rxNanos)
+		})
+	}
+	if innerErr != nil {
+		return got, innerErr
+	}
+	if f.failAfter >= 0 && f.delivered >= f.failAfter {
+		return got, f.err
+	}
+	return got, nil
+}
+
+func (f *failingRxAdapter) Close() error {
+	if f.inner != nil {
+		return f.inner.Close()
+	}
+	return nil
+}
+
+func TestSinkAndLoopbackPropagateRxErrors19831(t *testing.T) {
+	t.Run("sink_mode_timeout_then_valid_succeeds", func(t *testing.T) {
+		mem := trafficgen.NewMemBackend(32, trafficgen.FaultInjector{})
+		defer mem.Close()
+		gen := trafficgen.NewGenerator(trafficgen.GenConfig{
+			PacketSize: 64,
+			Flows:      2,
+			Batch:      8,
+			MaxPackets: 6,
+		}, mem)
+		if err := gen.Run(context.Background()); err != nil {
+			t.Fatalf("gen.Run: %v", err)
+		}
+
+		rx := &failingRxAdapter{inner: mem, failAfter: -1, idlePrefix: 3}
+		var out bytes.Buffer
+		sink, err := runSinkWithBackend(context.Background(), rx, "mem", 25*time.Millisecond, true, &out)
+		if err != nil {
+			t.Fatalf("runSinkWithBackend failed: %v", err)
+		}
+		if sink.Valid() != 6 {
+			t.Fatalf("valid=%d want 6", sink.Valid())
+		}
+		var rep sinkReport
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+			t.Fatalf("decode json: %v\nraw=%s", err, out.String())
+		}
+		if rep.ValidPackets != 6 || rep.Loss != 0 {
+			t.Fatalf("unexpected report: valid=%d loss=%d", rep.ValidPackets, rep.Loss)
+		}
+	})
+
+	t.Run("sink_mode_valid_batch_then_permanent_error_fails_preserving_counts", func(t *testing.T) {
+		mem := trafficgen.NewMemBackend(32, trafficgen.FaultInjector{})
+		defer mem.Close()
+		gen := trafficgen.NewGenerator(trafficgen.GenConfig{
+			PacketSize: 64,
+			Flows:      1,
+			Batch:      8,
+			MaxPackets: 5,
+		}, mem)
+		if err := gen.Run(context.Background()); err != nil {
+			t.Fatalf("gen.Run: %v", err)
+		}
+
+		rx := &failingRxAdapter{inner: mem, failAfter: 3, err: syscall.ENETDOWN}
+		var out bytes.Buffer
+		sink, err := runSinkWithBackend(context.Background(), rx, "mem", time.Second, true, &out)
+		if !errors.Is(err, syscall.ENETDOWN) {
+			t.Fatalf("runSinkWithBackend err=%v want ENETDOWN", err)
+		}
+		if out.Len() != 0 {
+			t.Fatalf("unexpected stdout report on permanent rx error: %s", out.String())
+		}
+		if sink.Valid() != 3 {
+			t.Fatalf("partial valid count=%d want 3", sink.Valid())
+		}
+	})
+
+	t.Run("loopback_mode_valid_batch_then_permanent_error_fails_preserving_counts", func(t *testing.T) {
+		mem := trafficgen.NewMemBackend(64, trafficgen.FaultInjector{})
+		defer mem.Close()
+		rx := &failingRxAdapter{inner: mem, failAfter: 4, err: syscall.ENETDOWN}
+
+		gen := trafficgen.NewGenerator(trafficgen.GenConfig{
+			PacketSize: 64,
+			Flows:      1,
+			Batch:      8,
+			MaxPackets: 10,
+		}, mem)
+		sink := trafficgen.NewSink(rx)
+
+		_, err := runLoopbackSession(context.Background(), gen, sink, 0, time.Second)
+		if !errors.Is(err, syscall.ENETDOWN) {
+			t.Fatalf("runLoopbackSession err=%v want ENETDOWN", err)
+		}
+		if sink.Valid() != 4 {
+			t.Fatalf("partial valid count=%d want 4", sink.Valid())
+		}
+	})
+}
+
+func TestLoopbackReportDeepReorderAndIndeterminate19833(t *testing.T) {
+	t.Run("displacement_64_loopback_report_zero_loss", func(t *testing.T) {
+		mem := trafficgen.NewMemBackend(128, trafficgen.FaultInjector{})
+		defer mem.Close()
+		gen := trafficgen.NewGenerator(trafficgen.GenConfig{
+			PacketSize: 64,
+			Flows:      1,
+			Batch:      66,
+			MaxPackets: 66,
+		}, mem)
+		if err := gen.Run(context.Background()); err != nil {
+			t.Fatalf("gen.Run: %v", err)
+		}
+		var frames [][]byte
+		for {
+			n, err := mem.Recv(func(frame []byte, _ int64) {
+				cp := make([]byte, len(frame))
+				copy(cp, frame)
+				frames = append(frames, cp)
+			})
+			if err != nil {
+				t.Fatalf("mem.Recv: %v", err)
+			}
+			if n == 0 {
+				break
+			}
+		}
+		if len(frames) != 66 {
+			t.Fatalf("frames=%d want 66", len(frames))
+		}
+		sink := trafficgen.NewSink(nil)
+		sink.HandleFrame(frames[0], 0)
+		for i := 2; i < len(frames); i++ {
+			sink.HandleFrame(frames[i], 0)
+		}
+		sink.HandleFrame(frames[1], 0)
+
+		rep := buildLoopbackSinkReport("mem", sink, 66)
+		if rep.Loss != 0 || rep.LossPct != 0 || rep.Reorder != 1 || rep.LossIndeterminate {
+			t.Fatalf("unexpected report: loss=%d pct=%v reorder=%d indet=%v",
+				rep.Loss, rep.LossPct, rep.Reorder, rep.LossIndeterminate)
+		}
+	})
+
+	t.Run("horizon_overflow_serialized_in_report_json", func(t *testing.T) {
+		mem := trafficgen.NewMemBackend(8192, trafficgen.FaultInjector{})
+		defer mem.Close()
+		const total = 4400
+		gen := trafficgen.NewGenerator(trafficgen.GenConfig{
+			PacketSize: 64,
+			Flows:      1,
+			Batch:      256,
+			MaxPackets: total,
+		}, mem)
+		if err := gen.Run(context.Background()); err != nil {
+			t.Fatalf("gen.Run: %v", err)
+		}
+		var first, last []byte
+		idx := 0
+		for {
+			n, err := mem.Recv(func(frame []byte, _ int64) {
+				if idx == 0 {
+					first = append([]byte(nil), frame...)
+				}
+				if idx == total-1 {
+					last = append([]byte(nil), frame...)
+				}
+				idx++
+			})
+			if err != nil {
+				t.Fatalf("mem.Recv: %v", err)
+			}
+			if n == 0 {
+				break
+			}
+		}
+		sink := trafficgen.NewSink(nil)
+		sink.HandleFrame(first, 0)
+		sink.HandleFrame(last, 0)
+		rep := buildLoopbackSinkReport("mem", sink, total)
+		if !rep.LossIndeterminate {
+			t.Fatal("expected rep.LossIndeterminate == true on >4096-gap horizon overflow")
+		}
+		raw, err := json.Marshal(rep)
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		if !strings.Contains(string(raw), `"lossIndeterminate":true`) {
+			t.Fatalf("expected lossIndeterminate:true in JSON, got %s", string(raw))
 		}
 	})
 }

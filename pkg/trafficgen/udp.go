@@ -78,19 +78,39 @@ func (u *UDPBackend) SendBatch(frames [][]byte) (int, error) {
 	return sent, nil
 }
 
-func (u *UDPBackend) Recv(fn func(frame []byte, rxNanos int64)) int {
-	_ = u.conn.SetReadDeadline(time.Now().Add(u.rxTimeout))
+func isTransientUDPReadErr(err error) bool {
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	return errors.Is(err, syscall.EINTR) ||
+		errors.Is(err, syscall.EAGAIN) ||
+		errors.Is(err, syscall.EWOULDBLOCK) ||
+		errors.Is(err, syscall.ENOBUFS)
+}
+
+func (u *UDPBackend) Recv(fn func(frame []byte, rxNanos int64)) (int, error) {
+	if err := u.conn.SetReadDeadline(time.Now().Add(u.rxTimeout)); err != nil {
+		return 0, err
+	}
 	got := 0
 	for got < 64 {
 		n, _, err := u.conn.ReadFromUDP(u.rxBuf)
 		if err != nil {
-			break
+			if isTransientUDPReadErr(err) {
+				return got, nil
+			}
+			return got, err
 		}
 		fn(u.rxBuf[:n], time.Now().UnixNano())
 		got++
-		_ = u.conn.SetReadDeadline(time.Now().Add(time.Microsecond))
+		if got < 64 {
+			if err := u.conn.SetReadDeadline(time.Now().Add(time.Microsecond)); err != nil {
+				return got, err
+			}
+		}
 	}
-	return got
+	return got, nil
 }
 
 func (u *UDPBackend) Close() error { return u.conn.Close() }
