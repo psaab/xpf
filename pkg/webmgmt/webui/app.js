@@ -29,11 +29,12 @@ async function fetchHealth() {
       try { j = await r.json(); } catch (_) { j = null; }
       if (j && typeof j === 'object') {
         const data = Object.prototype.hasOwnProperty.call(j, 'data') ? j.data : j;
-        if (data && typeof data === 'object' && typeof data.status === 'string') {
+        if (data && typeof data === 'object' && typeof data.status === 'string' && data.status.length > 0) {
+          const status = (r.status === 503 && data.status === 'ok') ? 'degraded' : data.status;
           return {
             available: true,
             httpStatus: r.status,
-            status: data.status,
+            status,
             error: typeof j.error === 'string' ? j.error : '',
             data,
           };
@@ -187,10 +188,10 @@ function renderSystem(st, health, vrrp) {
     deg.hidden = false;
     deg.className = 'notice';
     deg.textContent = 'Health status: unavailable' + (health && health.reason ? ' (' + health.reason + ')' : '');
-  } else if (health.status && health.status !== 'ok') {
+  } else if (health.status !== 'ok') {
     deg.hidden = false;
     deg.className = 'notice bad';
-    deg.textContent = 'Health status: ' + health.status + (health.error ? ' — ' + health.error : '');
+    deg.textContent = 'Health status: ' + (health.status || 'unknown') + (health.error ? ' — ' + health.error : '');
   } else {
     deg.hidden = true;
     deg.className = 'notice bad';
@@ -228,11 +229,11 @@ function renderInterfaces() {
   $('totals').replaceChildren();
   if (tot) {
     const staleTag = totFresh ? '' : ' (stale)';
-    const partialTag = ratesData.partial_total ? ' (partial)' : '';
+    const totalScope = ratesData.partial_total ? 'total, partial' : 'total';
     const totalPairs = [
-      ['RX (total' + partialTag + ')', human(tot.rx_bps, 'bps') + ' · ' + human(tot.rx_pps, 'pps') + staleTag],
-      ['TX (total' + partialTag + ')', human(tot.tx_bps, 'bps') + ' · ' + human(tot.tx_pps, 'pps') + staleTag],
-      ['Drops (total' + partialTag + ')', human(tot.drop_pps, 'pps') + staleTag],
+      ['RX (' + totalScope + ')', human(tot.rx_bps, 'bps') + ' · ' + human(tot.rx_pps, 'pps') + staleTag],
+      ['TX (' + totalScope + ')', human(tot.tx_bps, 'bps') + ' · ' + human(tot.tx_pps, 'pps') + staleTag],
+      ['Drops (' + totalScope + ')', human(tot.drop_pps, 'pps') + staleTag],
       ['Active Sessions', tot.active_sessions_unavailable ? 'unavailable' : count(tot.active_sessions) + staleTag],
     ];
     if (ratesData.omitted_interfaces > 0) {

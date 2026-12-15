@@ -52,25 +52,40 @@ func (c *CLI) showInterfacesRates(arg string) error {
 		return nil
 	}
 	snap := c.ratesFn(window, "")
-	if !snap.Sampled || (len(snap.Interfaces) == 0 && len(snap.Total) == 0) {
+	if !snap.Sampled {
 		fmt.Printf("Interface rates (%s): no samples collected yet\n", resolutionLabel)
+		return nil
+	}
+
+	names := make([]string, 0, len(snap.Interfaces))
+	for name := range snap.Interfaces {
+		names = append(names, name)
+	}
+
+	unavail := make(map[string]bool, len(snap.UnavailableInterfaces))
+	for _, name := range snap.UnavailableInterfaces {
+		unavail[name] = true
+		if _, ok := snap.Interfaces[name]; !ok {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+
+	hasDisplayRow := len(snap.Total) > 0
+	for _, name := range names {
+		if unavail[name] || len(snap.Interfaces[name]) > 0 {
+			hasDisplayRow = true
+			break
+		}
+	}
+	if !hasDisplayRow {
+		fmt.Printf("Interface rates (%s): no fresh samples in requested window\n", resolutionLabel)
 		return nil
 	}
 
 	fmt.Printf("Interface rates (%s, step %ds):\n", resolutionLabel, snap.StepSec)
 	fmt.Printf("%-18s %12s %12s %11s %11s %10s  %s\n",
 		"Interface", "RX bps", "TX bps", "RX pps", "TX pps", "Drops/s", "History (RX+TX)")
-
-	names := make([]string, 0, len(snap.Interfaces))
-	for name := range snap.Interfaces {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-
-	unavail := make(map[string]bool, len(snap.UnavailableInterfaces))
-	for _, name := range snap.UnavailableInterfaces {
-		unavail[name] = true
-	}
 
 	for _, name := range names {
 		ss := snap.Interfaces[name]
@@ -107,20 +122,29 @@ func (c *CLI) showInterfacesRates(arg string) error {
 		if snap.PartialTotal {
 			totLabel = "Total (partial)"
 		}
-		fmt.Printf("%-18s %12s %12s %11s %11s %10s  %s\n",
-			totLabel,
-			formatHumanRate(last.RxBps, "bps"),
-			formatHumanRate(last.TxBps, "bps"),
-			formatHumanRate(last.RxPps, "pps"),
-			formatHumanRate(last.TxPps, "pps"),
-			formatHumanRate(last.DropPps, "pps"),
-			renderRateSparkline(snap.Total, 24),
-		)
+		totStale := snap.AsOf > 0 && (snap.AsOf-last.Time) > max(int64(3), int64(snap.StepSec)*2)
+		if totStale {
+			fmt.Printf("%-18s %12s %12s %11s %11s %10s  %s\n",
+				totLabel, "stale", "stale", "stale", "stale", "—",
+				renderRateSparkline(snap.Total, 24))
+		} else {
+			fmt.Printf("%-18s %12s %12s %11s %11s %10s  %s\n",
+				totLabel,
+				formatHumanRate(last.RxBps, "bps"),
+				formatHumanRate(last.TxBps, "bps"),
+				formatHumanRate(last.RxPps, "pps"),
+				formatHumanRate(last.TxPps, "pps"),
+				formatHumanRate(last.DropPps, "pps"),
+				renderRateSparkline(snap.Total, 24),
+			)
+		}
 		if snap.OmittedInterfaces > 0 {
 			fmt.Printf("Note: %d interface(s) omitted from per-interface history\n", snap.OmittedInterfaces)
 		}
 		if last.ActiveSessionsUnavailable {
 			fmt.Println("Active sessions: unavailable")
+		} else if totStale {
+			fmt.Printf("Active sessions: %d (stale)\n", last.ActiveSessions)
 		} else {
 			fmt.Printf("Active sessions: %d\n", last.ActiveSessions)
 		}

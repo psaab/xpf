@@ -231,3 +231,92 @@ func TestShowInterfacesRatesMidWindowBurstVisible_19777(t *testing.T) {
 		})
 	}
 }
+
+func TestShowInterfacesRatesUnavailableStalePartialAndEmptyWindow_19772_19776(t *testing.T) {
+	// 1. Unavailable interface, stale interface + stale Total + stale active sessions + partial + omitted note.
+	c := &CLI{}
+	c.SetRatesFn(func(window time.Duration, iface string) RatesSnapshot {
+		return RatesSnapshot{
+			Sampled:               true,
+			AsOf:                  1000,
+			Window:                window.String(),
+			StepSec:               1,
+			PartialTotal:          true,
+			OmittedInterfaces:     3,
+			UnavailableInterfaces: []string{"ge-0/0/2"},
+			Total: []RateSample{
+				{Time: 980, RxBps: 8000, TxBps: 4000, RxPps: 10, TxPps: 5, DropPps: 0, ActiveSessions: 42},
+			},
+			Interfaces: map[string][]RateSample{
+				"ge-0/0/0": {{Time: 1000, RxBps: 8000, TxBps: 4000, RxPps: 10, TxPps: 5}},
+				"ge-0/0/1": {{Time: 980, RxBps: 999000, TxBps: 999000, RxPps: 100, TxPps: 100}},
+				"ge-0/0/2": nil,
+			},
+		}
+	})
+	out, err := captureStdout19588(t, func() error {
+		return c.showInterfaces([]string{"rates", "1s"})
+	})
+	if err != nil {
+		t.Fatalf("show interfaces rates 1s: %v", err)
+	}
+	for _, want := range []string{
+		"ge-0/0/0", "8.0 kbps",
+		"ge-0/0/1", "stale",
+		"ge-0/0/2", "unavailable",
+		"Total (partial)",
+		"Note: 3 interface(s) omitted from per-interface history",
+		"Active sessions: 42 (stale)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("local CLI output missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "999.0 kbps") {
+		t.Errorf("stale interface rate rendered as fresh:\n%s", out)
+	}
+
+	// 2. ActiveSessionsUnavailable renders "Active sessions: unavailable".
+	c.SetRatesFn(func(window time.Duration, iface string) RatesSnapshot {
+		return RatesSnapshot{
+			Sampled: true,
+			AsOf:    1000,
+			Window:  window.String(),
+			StepSec: 1,
+			Total:   []RateSample{{Time: 1000, RxBps: 8000, ActiveSessionsUnavailable: true}},
+		}
+	})
+	outUnavailSess, err := captureStdout19588(t, func() error {
+		return c.showInterfaces([]string{"rates", "1s"})
+	})
+	if err != nil {
+		t.Fatalf("show interfaces rates 1s (unavail sess): %v", err)
+	}
+	if !strings.Contains(outUnavailSess, "Active sessions: unavailable") {
+		t.Fatalf("expected unavailable active sessions, got:\n%s", outUnavailSess)
+	}
+
+	// 3. All samples expired out of window: no bare table header, prints no-fresh-samples notice.
+	c.SetRatesFn(func(window time.Duration, iface string) RatesSnapshot {
+		return RatesSnapshot{
+			Sampled:    true,
+			AsOf:       5000,
+			Window:     window.String(),
+			StepSec:    1,
+			Total:      nil,
+			Interfaces: map[string][]RateSample{"ge-0/0/0": {}},
+		}
+	})
+	outExpired, err := captureStdout19588(t, func() error {
+		return c.showInterfaces([]string{"rates", "1s"})
+	})
+	if err != nil {
+		t.Fatalf("show interfaces rates 1s (expired): %v", err)
+	}
+	if !strings.Contains(outExpired, "no fresh samples in requested window") {
+		t.Fatalf("expected no-fresh-samples message, got:\n%s", outExpired)
+	}
+	if strings.Contains(outExpired, "History (RX+TX)") {
+		t.Fatalf("must not emit bare table header for empty expired window:\n%s", outExpired)
+	}
+}

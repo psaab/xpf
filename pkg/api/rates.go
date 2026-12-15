@@ -39,6 +39,11 @@ const (
 	// scan failed so Total marks active sessions unavailable instead of
 	// publishing a partial or fabricated zero count (#19775).
 	RateActiveSessionsUnavailable = -1
+	// rateSessionCountTimeout bounds each per-tick SessionCountContext scan
+	// strictly below RateSampleInterval so a slow session-table walk degrades
+	// active sessions to unavailable without stalling 1s interface rate ticks
+	// (#19775).
+	rateSessionCountTimeout = 750 * time.Millisecond
 )
 
 // RateCounterSource identifies which counter source populated Rx/Tx counters on
@@ -315,6 +320,11 @@ func (h *RateHistory) Observe(now time.Time, rows []RateCounters, activeSessions
 		if se == nil && len(h.ifs) < MaxRateInterfaces {
 			se = newRateSeries()
 			h.ifs[cur.Name] = se
+			// Preserve an existing overflow baseline across promotion into
+			// detailed history so Total suffers no 1-tick dip (#19776).
+			if prev, ok := h.overflowPrev[cur.Name]; ok {
+				h.prev[cur.Name] = prev
+			}
 			delete(h.overflowPrev, cur.Name)
 			delete(h.overflowMissed, cur.Name)
 		}
@@ -374,6 +384,7 @@ func (h *RateHistory) Observe(now time.Time, rows []RateCounters, activeSessions
 		// unavailable instead of fabricating authoritative zero rates (#19772).
 		if cur.Source == RateSourceUnknown {
 			se.unavailable = true
+			se.hasLastSample = false
 			unknownCount++
 			delete(h.prev, cur.Name)
 			continue
@@ -450,10 +461,12 @@ func (h *RateHistory) Observe(now time.Time, rows []RateCounters, activeSessions
 		}
 	}
 
-	h.omittedInterfaces = omittedSeries
-	h.partialTotal = unaggregatedOverflow > 0 || unknownCount > 0
+	if len(rows) > 0 || (len(h.ifs) == 0 && len(h.overflowPrev) == 0) {
+		h.omittedInterfaces = omittedSeries
+		h.partialTotal = unaggregatedOverflow > 0 || unknownCount > 0
+	}
 
-	if !first && dt > 0 && (len(rows) == 0 || validIfaces > 0) {
+	if !first && dt > 0 && ((len(rows) == 0 && len(h.ifs) == 0 && len(h.overflowPrev) == 0) || validIfaces > 0) {
 		tot.Time = now.Unix()
 		if activeSessions < 0 {
 			tot.ActiveSessions = 0
@@ -549,6 +562,14 @@ func (h *RateHistory) QueryAt(now time.Time, window time.Duration, iface string)
 	return out
 }
 
+// RateHistory returns the server's rolling rate history store.
+func (s *Server) RateHistory() *RateHistory {
+	if s == nil {
+		return nil
+	}
+	return s.rateHistory
+}
+
 // RatesSnapshot exposes the server's rolling rate history to in-process
 // callers (such as the local CLI `show interfaces rates`, #19588).
 func (s *Server) RatesSnapshot(window time.Duration, iface string) RatesResponse {
@@ -579,8 +600,8 @@ func (s *Server) startRateSampler(ctx context.Context) {
 				select {
 				case <-samplerCtx.Done():
 					return
-				case now := <-t.C:
-					s.sampleRatesTick(samplerCtx, now)
+				case <-t.C:
+					s.sampleRatesTick(samplerCtx, time.Now())
 				}
 			}
 		}()
@@ -755,10 +776,13 @@ func (s *Server) sampleRatesTick(ctx context.Context, now time.Time) {
 
 	activeSessions := 0
 	if s.dp != nil && s.dp.IsLoaded() {
-		// Use cancellable SessionCountContext so mid-walk iterator errors never
-		// publish partial counts as complete gauges and Server.Wait() cancels
-		// an in-flight session scan promptly (#19775, #12609).
-		v4, v6, err := s.dp.SessionCountContext(ctx)
+		// Use a per-tick bounded cancellable SessionCountContext so mid-walk
+		// iterator errors or slow scans never publish partial counts or stall
+		// 1s interface rate ticks, and Server.Wait() cancels an in-flight scan
+		// promptly (#19775, #12609).
+		scanCtx, scanCancel := context.WithTimeout(ctx, rateSessionCountTimeout)
+		v4, v6, err := s.dp.SessionCountContext(scanCtx)
+		scanCancel()
 		if err != nil {
 			if ctx.Err() != nil {
 				return

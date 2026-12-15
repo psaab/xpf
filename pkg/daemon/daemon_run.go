@@ -11,9 +11,7 @@ import (
 	"os/signal"
 	"sync"
 	"syscall"
-	"time"
 
-	"github.com/psaab/xpf/pkg/api"
 	"github.com/psaab/xpf/pkg/cli"
 	"github.com/psaab/xpf/pkg/coalesce"
 	"github.com/psaab/xpf/pkg/dataplane"
@@ -1422,52 +1420,4 @@ func (d *Daemon) startReconcileRGStateLoop(ctx context.Context, wg *sync.WaitGro
 		defer wg.Done()
 		d.reconcileRGStateLoop(ctx)
 	}()
-}
-
-// cliRatesSnapshot adapts the live API server's rolling rate history ring for
-// the local console CLI `show interfaces rates` without introducing a pkg/cli ->
-// pkg/api import edge (#19588).
-func (d *Daemon) cliRatesSnapshot(window time.Duration, iface string) cli.RatesSnapshot {
-	m := d.mgmt.Load()
-	if m == nil {
-		return cli.RatesSnapshot{Window: window.String(), StepSec: 1}
-	}
-	m.mu.Lock()
-	srv := m.srv
-	m.mu.Unlock()
-	if srv == nil {
-		return cli.RatesSnapshot{Window: window.String(), StepSec: 1}
-	}
-	r := srv.RatesSnapshot(window, iface)
-	convert := func(in []api.RateSample) []cli.RateSample {
-		out := make([]cli.RateSample, len(in))
-		for i, s := range in {
-			out[i] = cli.RateSample{
-				Time:                      s.Time,
-				RxBps:                     s.RxBps,
-				TxBps:                     s.TxBps,
-				RxPps:                     s.RxPps,
-				TxPps:                     s.TxPps,
-				DropPps:                   s.DropPps,
-				ActiveSessions:            s.ActiveSessions,
-				ActiveSessionsUnavailable: s.ActiveSessionsUnavailable,
-			}
-		}
-		return out
-	}
-	out := cli.RatesSnapshot{
-		Sampled:               r.Sampled,
-		AsOf:                  r.AsOf,
-		Window:                r.Window,
-		StepSec:               r.StepSec,
-		Total:                 convert(r.Total),
-		Interfaces:            make(map[string][]cli.RateSample, len(r.Interfaces)),
-		UnavailableInterfaces: append([]string(nil), r.UnavailableInterfaces...),
-		PartialTotal:          r.PartialTotal,
-		OmittedInterfaces:     r.OmittedInterfaces,
-	}
-	for k, v := range r.Interfaces {
-		out.Interfaces[k] = convert(v)
-	}
-	return out
 }

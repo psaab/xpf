@@ -1,6 +1,10 @@
 package webmgmt
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -34,6 +38,45 @@ func TestDashboardStrictCSPSafety(t *testing.T) {
 			t.Errorf("style.css must not reference external URL %q", bad)
 		}
 	}
+
+	// Verify every $('...') DOM lookup in app.js maps to an actual id in index.html.
+	idRe := regexp.MustCompile(`\bid="([^"]+)"`)
+	declared := make(map[string]bool)
+	for _, m := range idRe.FindAllStringSubmatch(html, -1) {
+		declared[m[1]] = true
+	}
+	refRe := regexp.MustCompile(`\$\('([^']+)'\)`)
+	for _, m := range refRe.FindAllStringSubmatch(js, -1) {
+		if !declared[m[1]] {
+			t.Errorf("app.js references DOM id %q not declared in index.html", m[1])
+		}
+	}
+}
+
+func TestDashboardDOMBehavioralFixtures(t *testing.T) {
+	scriptPath := filepath.Join("testdata", "dashboard_dom_test.mjs")
+	raw, err := os.ReadFile(scriptPath)
+	if err != nil {
+		t.Fatalf("missing committed DOM behavioral test %s: %v", scriptPath, err)
+	}
+	for _, issue := range []string{"#19765", "#19766", "#19767", "#19768", "#19769", "#19770", "#19772", "#19773", "#19775", "#19776"} {
+		if !strings.Contains(string(raw), issue) {
+			t.Errorf("%s missing behavioral test coverage for %s", scriptPath, issue)
+		}
+	}
+
+	// Execute the real Node.js DOM harness whenever node is available (no t.Skip
+	// when absent on minimal testrunner images; the Go structural contracts
+	// below also run unconditionally).
+	if nodeBin, err := exec.LookPath("node"); err == nil {
+		cmd := exec.Command(nodeBin, scriptPath)
+		out, runErr := cmd.CombinedOutput()
+		if runErr != nil {
+			t.Fatalf("node %s failed: %v\n%s", scriptPath, runErr, string(out))
+		}
+	} else {
+		t.Log("node binary not present in PATH; running unconditional Go contract assertions")
+	}
 }
 
 func TestDashboardHealthDegradation503Contract_19765(t *testing.T) {
@@ -45,8 +88,10 @@ func TestDashboardHealthDegradation503Contract_19765(t *testing.T) {
 	for _, want := range []string{
 		"async function fetchHealth()",
 		"r.status === 503",
+		"data.status.length > 0",
+		"r.status === 503 && data.status === 'ok'",
+		"else if (health.status !== 'ok')",
 		"Health status: unavailable",
-		"Health status: ' + health.status",
 	} {
 		if !strings.Contains(js, want) {
 			t.Errorf("app.js missing #19765 health degradation contract fragment %q", want)
@@ -142,6 +187,25 @@ func TestDashboardInterfaceUnavailableCountersContract_19770(t *testing.T) {
 	} {
 		if !strings.Contains(js, want) {
 			t.Errorf("app.js missing #19770 unavailable interface counter contract fragment %q", want)
+		}
+	}
+}
+
+func TestDashboardRatesStalenessPartialAndUnavailableContract_19772_19776(t *testing.T) {
+	js := readEmbeddedWebUI(t, "app.js")
+
+	if strings.Contains(js, "'RX (total' + partialTag") {
+		t.Fatalf("app.js still formats nested parentheses in partial total label")
+	}
+	for _, want := range []string{
+		"function isRateFresh(",
+		"ratesData.unavailable_interfaces",
+		"tot.active_sessions_unavailable ? 'unavailable'",
+		"ratesData.partial_total ? 'total, partial' : 'total'",
+		"ratesData.omitted_interfaces > 0",
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("app.js missing rate observability contract fragment %q", want)
 		}
 	}
 }

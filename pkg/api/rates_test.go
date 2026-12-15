@@ -406,10 +406,33 @@ func TestRateHistoryUnknownSourceEmitsNoZeroAndMarksUnavailable_19772(t *testing
 			t.Errorf("valid idle sample[%d] = %+v, want measured 0", i, s)
 		}
 	}
-	// UnavailableInterfaces must list ge-0/0/0 and ge-0/0/2 (NOT ge-0/0/1).
+	// UnavailableInterfaces must list ge-0/0/0 and ge-0/0/2 (NOT ge-0/0/1), and PartialTotal must be true.
 	wantUnavail := []string{"ge-0/0/0", "ge-0/0/2"}
 	if fmt.Sprint(res.UnavailableInterfaces) != fmt.Sprint(wantUnavail) {
 		t.Fatalf("UnavailableInterfaces = %v, want %v", res.UnavailableInterfaces, wantUnavail)
+	}
+	if !res.PartialTotal {
+		t.Fatalf("PartialTotal = false while interfaces are RateSourceUnknown, want true")
+	}
+
+	// All-interfaces-unknown tick (len(rows)>0, validIfaces==0) must NOT emit a fabricated all-zero Total sample.
+	totalBeforeAllUnknown := len(res.Total)
+	h.Observe(t0.Add(3500*time.Millisecond), []RateCounters{
+		{Name: "ge-0/0/0", Source: RateSourceUnknown},
+		{Name: "ge-0/0/1", Source: RateSourceUnknown},
+		{Name: "ge-0/0/2", Source: RateSourceUnknown},
+	}, 3)
+	resAllUnk := h.Query(10*time.Minute, "")
+	if len(resAllUnk.Total) != totalBeforeAllUnknown {
+		t.Fatalf("all-unknown tick appended fabricated zero Total: len=%d, want %d", len(resAllUnk.Total), totalBeforeAllUnknown)
+	}
+
+	// Transient empty rows while interfaces remain in grace must NOT inject a 0-bps cliff in Total.
+	h.Observe(t0.Add(3800*time.Millisecond), nil, 3)
+	resEmptyGrace := h.Query(10*time.Minute, "")
+	if len(resEmptyGrace.Total) != totalBeforeAllUnknown || !resEmptyGrace.PartialTotal {
+		t.Fatalf("transient empty rows during grace altered Total (%d -> %d) or cleared PartialTotal (%v)",
+			totalBeforeAllUnknown, len(resEmptyGrace.Total), resEmptyGrace.PartialTotal)
 	}
 
 	// Tick 4: ge-0/0/0 recovers with much higher lifetime counters -> must re-baseline cleanly (no spike, leaves unavailable).
@@ -489,6 +512,19 @@ func TestRateHistoryQueryEnforcesWindowCutoff_19773(t *testing.T) {
 	res24hExpired := h.QueryAt(t0.Add(26*time.Hour), 24*time.Hour, "ge-0/0/0")
 	if len(res24hExpired.Interfaces["ge-0/0/0"]) != 0 {
 		t.Fatalf("QueryAt(+26h, 24h) returned expired minute sample: %+v", res24hExpired.Interfaces["ge-0/0/0"])
+	}
+
+	// Verify startRateSampler installs time.Now clock so Query() expires stale historical samples.
+	srvLive := &Server{rateHistory: NewRateHistory()}
+	srvLive.rateHistory.Observe(t0, []RateCounters{{Name: "ge-0/0/0", Source: RateSourceNetlink, RxBytes: 100}}, 1)
+	srvLive.rateHistory.Observe(t0.Add(time.Second), []RateCounters{{Name: "ge-0/0/0", Source: RateSourceNetlink, RxBytes: 200}}, 1)
+	ctxLive, cancelLive := context.WithCancel(context.Background())
+	cancelLive() // pre-cancelled so goroutine exits immediately after startRateSampler installs time.Now clock
+	srvLive.startRateSampler(ctxLive)
+	srvLive.Wait()
+	resLive := srvLive.RatesSnapshot(10*time.Minute, "ge-0/0/0")
+	if len(resLive.Interfaces["ge-0/0/0"]) != 0 || len(resLive.Total) != 0 {
+		t.Fatalf("startRateSampler did not install time.Now cutoff clock: got %+v", resLive)
 	}
 }
 
@@ -606,6 +642,24 @@ func TestRateSamplerDoesNotSubstituteNetlinkForAFXDP_19774(t *testing.T) {
 			t.Errorf("without binding scope on DP read error, %s got source=%v, want RateSourceUnknown", r.Name, r.Source)
 		}
 	}
+
+	// ParentIndex chain walk: a VLAN child absent from ChildParentByIfindex whose
+	// kernel ParentIndex (or grandparent) is in BoundParents must still be
+	// classified as AF_XDP-owned and never fall back to netlink.
+	dp.stale = false
+	dp.scope = dpuserspace.BindingIfindexScope{
+		BoundParents: map[int]struct{}{10: {}},
+		// ChildParentByIfindex intentionally empty!
+	}
+	rowsChain := srv.collectRateRows(cfg, mkLinks(3500, 600))
+	for _, r := range rowsChain {
+		if r.Name == "ge-0/0/0.100" && r.Source != RateSourceUnknown {
+			t.Fatalf("ParentIndex-only AF_XDP child fell back to %v, want RateSourceUnknown", r.Source)
+		}
+		if r.Name == "fxp0" && r.Source != RateSourceNetlink {
+			t.Fatalf("kernel-only fxp0 got %v, want RateSourceNetlink", r.Source)
+		}
+	}
 }
 
 type rateSamplerSessionDP19775 struct {
@@ -613,9 +667,6 @@ type rateSamplerSessionDP19775 struct {
 	errOnCount  error
 	blockUntilC bool
 	entered     chan struct{}
-	cancelAtV6  bool
-	v4Visited   int
-	v6Walks     int
 	legacyCalls int
 }
 
@@ -640,21 +691,6 @@ func (d *rateSamplerSessionDP19775) SessionCountContext(ctx context.Context) (in
 	}
 	if d.errOnCount != nil {
 		return 17, 4, d.errOnCount // partial counts accompanying an iterator error
-	}
-	for i := range sessionCountCancelRows12609 {
-		d.v4Visited++
-		if (i+1)%sessionWalkCancelInterval == 0 && ctx.Err() != nil {
-			return 0, 0, ctx.Err()
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return 0, 0, err
-	}
-	d.v6Walks++
-	for i := range sessionCountCancelRows12609 {
-		if (i+1)%sessionWalkCancelInterval == 0 && ctx.Err() != nil {
-			return 0, 0, ctx.Err()
-		}
 	}
 	return 25, 10, nil
 }
@@ -682,7 +718,48 @@ func TestRateSamplerUsesSessionCountContextAndRejectsPartialScans_19775(t *testi
 		t.Fatalf("iterator error published bogus active sessions: %+v, want unavailable=true active=0", res.Total[0])
 	}
 
+	// 1b. Per-tick timeout: hung SessionCountContext times out in rateSessionCountTimeout
+	// while caller ctx stays live, marking ActiveSessionsUnavailable=true and still
+	// publishing fresh interface rates.
+	dpHung := &rateSamplerSessionDP19775{
+		Manager:     dataplane.New(),
+		blockUntilC: true,
+	}
+	srvHung := &Server{dp: dpHung, rateHistory: NewRateHistory()}
+	// Prime baseline tick so second tick produces a Total sample.
+	srvHung.rateHistory.Observe(t0, nil, 10)
+	start := time.Now()
+	srvHung.sampleRatesTick(context.Background(), t0.Add(time.Second))
+	elapsed := time.Since(start)
+	if elapsed > 2*time.Second {
+		t.Fatalf("per-tick SessionCountContext timeout took %v, want ~%v", elapsed, rateSessionCountTimeout)
+	}
+	resHung := srvHung.rateHistory.Query(10*time.Minute, "")
+	if len(resHung.Total) != 1 || !resHung.Total[0].ActiveSessionsUnavailable || resHung.Total[0].ActiveSessions != 0 {
+		t.Fatalf("hung scan Total = %+v, want 1 sample with ActiveSessionsUnavailable=true active=0", resHung.Total)
+	}
+
+	// 1c. 1m rollup preserves ActiveSessionsUnavailable when all ticks in the minute failed,
+	// and preserves valid session count when mixed with a failed tick.
+	hRoll := NewRateHistory()
+	hRoll.Observe(t0, nil, 0)
+	hRoll.Observe(t0.Add(1*time.Second), nil, RateActiveSessionsUnavailable)
+	hRoll.Observe(t0.Add(30*time.Second), nil, 42) // crosses minute boundary -> flushes first minute (all unavailable)
+	hRoll.Observe(t0.Add(31*time.Second), nil, RateActiveSessionsUnavailable)
+	hRoll.Observe(t0.Add(95*time.Second), nil, 10) // flushes second minute (mixed valid 42 + unavailable)
+	mins := hRoll.Query(24*time.Hour, "").Total
+	if len(mins) != 2 {
+		t.Fatalf("expected 2 flushed minute buckets, got %d (%+v)", len(mins), mins)
+	}
+	if !mins[0].ActiveSessionsUnavailable || mins[0].ActiveSessions != 0 {
+		t.Errorf("all-unavailable minute = %+v, want ActiveSessionsUnavailable=true active=0", mins[0])
+	}
+	if mins[1].ActiveSessionsUnavailable || mins[1].ActiveSessions != 42 {
+		t.Errorf("mixed valid+unavailable minute = %+v, want ActiveSessionsUnavailable=false active=42", mins[1])
+	}
+
 	// 2. Cancellation during an in-flight scan must abort promptly so Server.Wait() does not hang.
+	// Verify both unprimed (!Sampled) and primed (first==false, zero new Total published) cases.
 	dpBlock := &rateSamplerSessionDP19775{
 		Manager:     dataplane.New(),
 		blockUntilC: true,
@@ -699,7 +776,6 @@ func TestRateSamplerUsesSessionCountContextAndRejectsPartialScans_19775(t *testi
 		t.Fatal("rate sampler never entered SessionCountContext")
 	}
 
-	// Cancel via Wait() (which cancels rateSamplerCancel and joins rateSamplerWG).
 	done := make(chan struct{})
 	go func() {
 		srvWait.Wait()
@@ -713,13 +789,13 @@ func TestRateSamplerUsesSessionCountContextAndRejectsPartialScans_19775(t *testi
 	}
 	cancel()
 
-	// Aborted tick must NOT publish any sample.
 	resAborted := srvWait.rateHistory.Query(10*time.Minute, "")
-	if len(resAborted.Total) != 0 {
-		t.Fatalf("cancelled tick published samples: %+v", resAborted.Total)
+	if resAborted.Sampled || len(resAborted.Total) != 0 {
+		t.Fatalf("unprimed cancelled tick mutated history: sampled=%v total=%+v, want false/empty", resAborted.Sampled, resAborted.Total)
 	}
 
-	// 3. Cancellation during either v4 or v6 walk stops within sessionWalkCancelInterval and publishes nothing.
+	// 3. Cancellation during either v4 or v6 walk (with primed baseline so first==false!)
+	// stops within sessionWalkCancelInterval and publishes NO new Total sample.
 	for _, cancelV6 := range []bool{false, true} {
 		name := "cancel_v4"
 		if cancelV6 {
@@ -729,7 +805,8 @@ func TestRateSamplerUsesSessionCountContextAndRejectsPartialScans_19775(t *testi
 			ctxWalk, cancelWalk := context.WithCancel(context.Background())
 			dpWalk := &cancelStatusDP12609{Manager: dataplane.New(), cancel: cancelWalk, cancelV6: cancelV6}
 			srvWalk := &Server{dp: dpWalk, rateHistory: NewRateHistory()}
-			srvWalk.sampleRatesTick(ctxWalk, t0)
+			// Prime baseline tick so first == false on the cancelled tick (fails on revert!).
+			srvWalk.rateHistory.Observe(t0, nil, 5)
 			srvWalk.sampleRatesTick(ctxWalk, t0.Add(time.Second))
 			if !cancelV6 {
 				if dpWalk.v4 != sessionWalkCancelInterval || dpWalk.v6Walks != 0 {
@@ -741,7 +818,7 @@ func TestRateSamplerUsesSessionCountContextAndRejectsPartialScans_19775(t *testi
 				}
 			}
 			if got := srvWalk.rateHistory.Query(10*time.Minute, "").Total; len(got) != 0 {
-				t.Fatalf("cancelled %s published %+v, want 0 samples", name, got)
+				t.Fatalf("primed cancelled %s published %+v, want 0 samples", name, got)
 			}
 		})
 	}
@@ -755,19 +832,27 @@ func TestRateHistoryOverflowCapAggregatesIntoTotalAndSignalsOmission_19776(t *te
 	n := MaxRateInterfaces + 1
 	rows0 := make([]RateCounters, 0, n)
 	rows1 := make([]RateCounters, 0, n)
+	rows2 := make([]RateCounters, 0, n)
 	for i := 0; i < n; i++ {
 		name := fmt.Sprintf("vlan.%04d", i)
 		r0 := RateCounters{Name: name, Source: RateSourceNetlink, RxBytes: 100, TxBytes: 100, RxPackets: 1, TxPackets: 1, Drops: 1}
 		r1 := r0
+		r2 := r0
 		if i == MaxRateInterfaces {
 			r1.RxBytes += 1000 // 8000 bps
 			r1.TxBytes += 500  // 4000 bps
 			r1.RxPackets += 10 // 10 pps
 			r1.TxPackets += 5  // 5 pps
 			r1.Drops += 3      // 3 drops/s
+			r2.RxBytes = r1.RxBytes + 29*1000
+			r2.TxBytes = r1.TxBytes + 29*500
+			r2.RxPackets = r1.RxPackets + 29*10
+			r2.TxPackets = r1.TxPackets + 29*5
+			r2.Drops = r1.Drops + 29*3
 		}
 		rows0 = append(rows0, r0)
 		rows1 = append(rows1, r1)
+		rows2 = append(rows2, r2)
 	}
 
 	h.Observe(t0, rows0, 7)
@@ -793,15 +878,102 @@ func TestRateHistoryOverflowCapAggregatesIntoTotalAndSignalsOmission_19776(t *te
 		t.Fatalf("Total dropped 513th interface traffic: got %+v, want rx=8000 tx=4000 rxPps=10 txPps=5 drop=3", tot)
 	}
 
-	// Beyond MaxRateInterfaces + MaxRateAggregateInterfaces, PartialTotal must turn true.
+	// Verify 1m rollup (24h window) includes the 513th interface's traffic.
+	h.Observe(t0.Add(30*time.Second), rows2, 7)
+	res24h := h.Query(24*time.Hour, "")
+	if len(res24h.Total) != 1 || math.Abs(res24h.Total[0].RxBps-8000) > 1e-6 {
+		t.Fatalf("24h 1m Total missing 513th interface traffic: %+v", res24h.Total)
+	}
+
+	// Overflow -> detailed promotion: evict vlan.0000 after grace ticks so vlan.0512
+	// promotes into h.ifs; preserving overflowPrev must prevent any 1-tick dip in Total.
+	promoTime := t0.Add(30 * time.Second)
+	curRx := rows2[MaxRateInterfaces].RxBytes
+	for tick := 1; tick <= rateInterfaceGraceTicks; tick++ {
+		promoTime = promoTime.Add(time.Second)
+		curRx += 1000
+		tickRows := make([]RateCounters, 0, MaxRateInterfaces)
+		for i := 1; i < MaxRateInterfaces; i++ {
+			tickRows = append(tickRows, rows2[i])
+		}
+		tickRows = append(tickRows, RateCounters{
+			Name:      fmt.Sprintf("vlan.%04d", MaxRateInterfaces),
+			Source:    RateSourceNetlink,
+			RxBytes:   curRx,
+			TxBytes:   rows2[MaxRateInterfaces].TxBytes,
+			RxPackets: rows2[MaxRateInterfaces].RxPackets,
+			TxPackets: rows2[MaxRateInterfaces].TxPackets,
+			Drops:     rows2[MaxRateInterfaces].Drops,
+		})
+		h.Observe(promoTime, tickRows, 7)
+	}
+	// One tick after vlan.0000 eviction, vlan.0512 promotes into h.ifs with ZERO dip!
+	promoTime = promoTime.Add(time.Second)
+	curRx += 1000
+	promoRows := make([]RateCounters, 0, MaxRateInterfaces)
+	for i := 1; i < MaxRateInterfaces; i++ {
+		promoRows = append(promoRows, rows2[i])
+	}
+	promoRows = append(promoRows, RateCounters{
+		Name:      fmt.Sprintf("vlan.%04d", MaxRateInterfaces),
+		Source:    RateSourceNetlink,
+		RxBytes:   curRx,
+		TxBytes:   rows2[MaxRateInterfaces].TxBytes,
+		RxPackets: rows2[MaxRateInterfaces].RxPackets,
+		TxPackets: rows2[MaxRateInterfaces].TxPackets,
+		Drops:     rows2[MaxRateInterfaces].Drops,
+	})
+	h.Observe(promoTime, promoRows, 7)
+	resPromo := h.Query(10*time.Minute, "")
+	if _, ok := resPromo.Interfaces[fmt.Sprintf("vlan.%04d", MaxRateInterfaces)]; !ok {
+		t.Fatalf("vlan.%04d was not promoted into detailed Interfaces after eviction", MaxRateInterfaces)
+	}
+	lastPromoTot := resPromo.Total[len(resPromo.Total)-1]
+	if math.Abs(lastPromoTot.RxBps-8000) > 1e-6 {
+		t.Fatalf("overflow->detailed promotion caused dip in Total: got %+v, want rx=8000", lastPromoTot)
+	}
+
+	// Overflow grace eviction + overflow RateSourceUnknown.
+	hOv := NewRateHistory()
+	baseRows := make([]RateCounters, MaxRateInterfaces)
+	for i := range MaxRateInterfaces {
+		baseRows[i] = RateCounters{Name: fmt.Sprintf("eth.%04d", i), Source: RateSourceNetlink}
+	}
+	withExtra := append(append([]RateCounters(nil), baseRows...), RateCounters{Name: "eth.9999", Source: RateSourceNetlink, RxBytes: 500})
+	hOv.Observe(t0, withExtra, 0)
+	if len(hOv.overflowPrev) != 1 {
+		t.Fatalf("overflowPrev len = %d, want 1", len(hOv.overflowPrev))
+	}
+	// Overflow RateSourceUnknown sets PartialTotal=true and deletes overflow baseline.
+	withUnk := append(append([]RateCounters(nil), baseRows...), RateCounters{Name: "eth.9999", Source: RateSourceUnknown})
+	hOv.Observe(t0.Add(time.Second), withUnk, 0)
+	if !hOv.Query(10*time.Minute, "").PartialTotal || len(hOv.overflowPrev) != 0 {
+		t.Fatalf("overflow RateSourceUnknown did not set PartialTotal or clear overflowPrev (len=%d)", len(hOv.overflowPrev))
+	}
+	// Re-add eth.9999 then drop it for rateInterfaceGraceTicks -> evicted from overflowPrev.
+	hOv.Observe(t0.Add(2*time.Second), withExtra, 0)
+	for tick := 3; tick < 3+rateInterfaceGraceTicks; tick++ {
+		hOv.Observe(t0.Add(time.Duration(tick)*time.Second), baseRows, 0)
+	}
+	if len(hOv.overflowPrev) != 0 || len(hOv.overflowMissed) != 0 {
+		t.Fatalf("overflow grace eviction leaked entries: prev=%d missed=%d", len(hOv.overflowPrev), len(hOv.overflowMissed))
+	}
+
+	// Beyond MaxRateInterfaces + MaxRateAggregateInterfaces with busy traffic on the excess row:
+	// PartialTotal must turn true and OmittedInterfaces must reflect the excess.
 	hBig := NewRateHistory()
 	capTotal := MaxRateInterfaces + MaxRateAggregateInterfaces + 1
-	bigRows := make([]RateCounters, capTotal)
+	bigRows0 := make([]RateCounters, capTotal)
+	bigRows1 := make([]RateCounters, capTotal)
 	for i := range capTotal {
-		bigRows[i] = RateCounters{Name: fmt.Sprintf("vlan.%05d", i), Source: RateSourceNetlink}
+		bigRows0[i] = RateCounters{Name: fmt.Sprintf("vlan.%05d", i), Source: RateSourceNetlink, RxBytes: 100}
+		bigRows1[i] = bigRows0[i]
+		if i == capTotal-1 {
+			bigRows1[i].RxBytes += 5000 // busy traffic beyond aggregate cap
+		}
 	}
-	hBig.Observe(t0, bigRows, 0)
-	hBig.Observe(t0.Add(time.Second), bigRows, 0)
+	hBig.Observe(t0, bigRows0, 0)
+	hBig.Observe(t0.Add(time.Second), bigRows1, 0)
 	resBig := hBig.Query(10*time.Minute, "")
 	if !resBig.PartialTotal {
 		t.Fatalf("PartialTotal = false when exceeding aggregate cap %d, want true", MaxRateInterfaces+MaxRateAggregateInterfaces)
