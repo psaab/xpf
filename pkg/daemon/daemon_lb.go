@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"errors"
 	"log/slog"
 	"net"
 
@@ -39,7 +40,7 @@ func (d *Daemon) pushLBProgram(prog lb.Program) error {
 func (d *Daemon) readLBStats() (*lb.DataplaneStats, error) {
 	udp := d.lbDataplane()
 	if udp == nil {
-		return &lb.DataplaneStats{}, nil
+		return nil, errors.New("load-balancer dataplane unavailable")
 	}
 	return udp.LBStats()
 }

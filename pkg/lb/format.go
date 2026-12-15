@@ -41,10 +41,11 @@ func StateFromConfig(cfg *config.LoadBalancerConfig) StateSnapshot {
 		for _, b := range v.Backends {
 			w := b.EffectiveWeight()
 			vs.Backends = append(vs.Backends, BackendState{
-				Address:    b.Address,
-				Weight:     w,
-				TargetPort: uint16(b.TargetPort),
-				Drained:    w == 0,
+				Address:          b.Address,
+				Weight:           w,
+				TargetPort:       uint16(b.TargetPort),
+				Drained:          w == 0,
+				StatsUnavailable: true,
 			})
 		}
 		state.VIPs = append(state.VIPs, vs)
@@ -59,8 +60,13 @@ func FormatState(state StateSnapshot, summary bool) string {
 		return "No load-balancer VIPs configured\n"
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "Maglev L4 Load Balancer: %d VIP(s), %d active health agent(s), %d active DNAT session(s)\n",
-		len(state.VIPs), state.AgentsActive, state.DNATSessionsActive)
+	if state.DataplaneStatsOK {
+		fmt.Fprintf(&b, "Maglev L4 Load Balancer: %d VIP(s), %d active health agent(s), %d active DNAT session(s)\n",
+			len(state.VIPs), state.AgentsActive, state.DNATSessionsActive)
+	} else {
+		fmt.Fprintf(&b, "Maglev L4 Load Balancer: %d VIP(s), %d active health agent(s), active DNAT sessions: unavailable\n",
+			len(state.VIPs), state.AgentsActive)
+	}
 	if summary {
 		fmt.Fprintf(&b, "%-20s %-39s %-6s %-6s %-10s %-12s %s\n",
 			"VIP", "Address", "Proto", "Port", "Mode", "Source", "Backends")
@@ -105,8 +111,13 @@ func FormatState(state StateSnapshot, summary bool) string {
 			if be.TargetPort > 0 {
 				portStr = fmt.Sprintf("%d", be.TargetPort)
 			}
-			fmt.Fprintf(&b, "  %-39s %-7d %-6s %-8s %-12d %-14d %d\n",
-				be.Address, be.Weight, portStr, beState, be.Packets, be.Bytes, be.Connections)
+			if state.DataplaneStatsOK && !be.StatsUnavailable {
+				fmt.Fprintf(&b, "  %-39s %-7d %-6s %-8s %-12d %-14d %d\n",
+					be.Address, be.Weight, portStr, beState, be.Packets, be.Bytes, be.Connections)
+			} else {
+				fmt.Fprintf(&b, "  %-39s %-7d %-6s %-8s %-12s %-14s %s\n",
+					be.Address, be.Weight, portStr, beState, "unavailable", "unavailable", "unavailable")
+			}
 		}
 	}
 	return b.String()

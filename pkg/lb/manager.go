@@ -467,48 +467,92 @@ func (m *Manager) Agents() []AgentInfo {
 // EffectiveProgram returns a pure snapshot of the currently effective LB program
 // without mutating digest state or holding `m.mu` across ifindex resolution.
 func (m *Manager) EffectiveProgram() Program {
-	prog, _ := m.snapshotEffectiveProgram()
-	return prog
+	return m.snapshotEffectiveProgram().prog
+}
+
+func canonicalLBAddr(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if parsed, err := netip.ParseAddr(trimmed); err == nil {
+		return parsed.Unmap().String()
+	}
+	return trimmed
+}
+
+type vipStatsKey struct {
+	name     string
+	address  string
+	protocol string
+	port     uint16
+	mode     string
+}
+
+func makeVIPStatsKey(name, addr, proto string, port uint16, mode string) vipStatsKey {
+	return vipStatsKey{
+		name:     name,
+		address:  canonicalLBAddr(addr),
+		protocol: strings.ToLower(strings.TrimSpace(proto)),
+		port:     port,
+		mode:     strings.ToLower(strings.TrimSpace(mode)),
+	}
 }
 
 // State returns the full observability snapshot combining configured VIPs,
 // effective backends, agent count, and live dataplane counters.
 func (m *Manager) State() StateSnapshot {
-	prog, sources := m.snapshotEffectiveProgram()
-	m.mu.Lock()
-	now := m.now()
-	agentCount := 0
-	for _, a := range m.agents {
-		if !a.deadline.IsZero() && now.After(a.deadline) {
-			continue
-		}
-		agentCount++
-	}
-	statsFn := m.statsFn
-	m.mu.Unlock()
+	// #19822: sample program, sources, and live agent count under one m.mu
+	// lock and single clock sample; keep ifindex resolution and stats RPC
+	// strictly outside m.mu.
+	es := m.snapshotEffectiveProgram()
+	prog := es.prog
+	sources := es.sources
 
 	var dpStats *DataplaneStats
-	statsOK := true
-	if statsFn != nil {
-		if s, err := statsFn(); err == nil {
+	statsOK := false
+	if es.statsFn != nil {
+		if s, err := es.statsFn(); err == nil && s != nil {
 			dpStats = s
-		} else {
-			statsOK = false
+			statsOK = true
 		}
 	}
 
-	type counterKey struct {
-		vip     string
-		backend string
+	type backendStatsKey struct {
+		vip        vipStatsKey
+		address    string
+		targetPort uint16
 	}
-	dpCounters := make(map[counterKey]DataplaneBackendStat)
+	desiredVIPKeys := make(map[vipStatsKey]struct{}, len(prog.VIPs))
+	for _, pv := range prog.VIPs {
+		desiredVIPKeys[makeVIPStatsKey(pv.Name, pv.Address, pv.Protocol, pv.Port, pv.Mode)] = struct{}{}
+	}
+
+	dpCounters := make(map[backendStatsKey]DataplaneBackendStat)
 	var dnatActive uint64
-	if dpStats != nil {
-		dnatActive = dpStats.DNATSessionsActive
+	if statsOK && dpStats != nil {
+		// #19820: join only compatible measured VIP + backend identities. If the
+		// helper still serves a VIP tuple outside the desired program (e.g. a
+		// failed or in-flight replacement) or is still empty after a failed
+		// initial push, treat dataplane measurements as unavailable rather than
+		// inheriting old counters or printing false zeros.
+		staleProgram := es.syncPending && len(prog.VIPs) > 0 && len(dpStats.VIPs) == 0
 		for _, vs := range dpStats.VIPs {
-			for _, bs := range vs.Backends {
-				dpCounters[counterKey{vip: vs.Name, backend: bs.Address}] = bs
+			vk := makeVIPStatsKey(vs.Name, vs.Address, vs.Protocol, vs.Port, vs.Mode)
+			if _, ok := desiredVIPKeys[vk]; !ok {
+				staleProgram = true
+				continue
 			}
+			for _, bs := range vs.Backends {
+				bk := backendStatsKey{
+					vip:        vk,
+					address:    canonicalLBAddr(bs.Address),
+					targetPort: bs.TargetPort,
+				}
+				dpCounters[bk] = bs
+			}
+		}
+		if staleProgram {
+			statsOK = false
+		} else {
+			dnatActive = dpStats.DNATSessionsActive
 		}
 	}
 
@@ -516,10 +560,11 @@ func (m *Manager) State() StateSnapshot {
 		Enabled:            len(prog.VIPs) > 0,
 		DataplaneStatsOK:   statsOK,
 		DNATSessionsActive: dnatActive,
-		AgentsActive:       agentCount,
+		AgentsActive:       es.agentCount,
 		VIPs:               make([]VIPState, 0, len(prog.VIPs)),
 	}
 	for _, pv := range prog.VIPs {
+		vk := makeVIPStatsKey(pv.Name, pv.Address, pv.Protocol, pv.Port, pv.Mode)
 		vs := VIPState{
 			Name:            pv.Name,
 			Address:         pv.Address,
@@ -533,16 +578,27 @@ func (m *Manager) State() StateSnapshot {
 			Backends:        make([]BackendState, 0, len(pv.Backends)),
 		}
 		for _, pb := range pv.Backends {
-			st := dpCounters[counterKey{vip: pv.Name, backend: pb.Address}]
-			vs.Backends = append(vs.Backends, BackendState{
-				Address:     pb.Address,
-				Weight:      pb.Weight,
-				TargetPort:  pb.TargetPort,
-				Drained:     pb.Weight == 0,
-				Packets:     st.Packets,
-				Bytes:       st.Bytes,
-				Connections: st.Connections,
-			})
+			be := BackendState{
+				Address:          pb.Address,
+				Weight:           pb.Weight,
+				TargetPort:       pb.TargetPort,
+				Drained:          pb.Weight == 0,
+				StatsUnavailable: true,
+			}
+			if statsOK {
+				bk := backendStatsKey{
+					vip:        vk,
+					address:    canonicalLBAddr(pb.Address),
+					targetPort: pb.TargetPort,
+				}
+				if st, found := dpCounters[bk]; found {
+					be.StatsUnavailable = false
+					be.Packets = st.Packets
+					be.Bytes = st.Bytes
+					be.Connections = st.Connections
+				}
+			}
+			vs.Backends = append(vs.Backends, be)
 		}
 		snap.VIPs = append(snap.VIPs, vs)
 	}
@@ -555,7 +611,7 @@ func (m *Manager) syncProgram(force bool) error {
 	m.pushMu.Lock()
 	defer m.pushMu.Unlock()
 
-	prog, _ := m.snapshotEffectiveProgram()
+	prog := m.snapshotEffectiveProgram().prog
 	digest := programDigest(prog)
 
 	m.mu.Lock()
@@ -588,9 +644,19 @@ func (m *Manager) syncProgram(force bool) error {
 	return nil
 }
 
+type effectiveSnapshot struct {
+	prog        Program
+	sources     map[string]string
+	agentCount  int
+	statsFn     StatsFunc
+	syncPending bool
+}
+
 // snapshotEffectiveProgram builds the current Program purely (no mutation of
-// lastDigest) and resolves any configured backend interface names OUTSIDE m.mu.
-func (m *Manager) snapshotEffectiveProgram() (Program, map[string]string) {
+// lastDigest), captures the consistent filtered live-agent count under the same
+// lock and clock sample (#19822), and resolves configured backend interface
+// names OUTSIDE m.mu.
+func (m *Manager) snapshotEffectiveProgram() effectiveSnapshot {
 	m.mu.Lock()
 	now := m.now()
 	cfgCopy := cloneConfig(m.cfg)
@@ -606,6 +672,7 @@ func (m *Manager) snapshotEffectiveProgram() (Program, map[string]string) {
 		}
 		agentCopies[name] = mcopy
 	}
+	agentCount := len(agentCopies)
 	if cfgCopy != nil {
 		for _, v := range cfgCopy.VIPs {
 			if v == nil {
@@ -619,6 +686,8 @@ func (m *Manager) snapshotEffectiveProgram() (Program, map[string]string) {
 		}
 	}
 	resolver := m.ifIndexResolve
+	statsFn := m.statsFn
+	syncPending := m.syncPending
 	m.mu.Unlock()
 
 	// Resolve Linux ifindexes outside m.mu so netlink calls never block LB state locks.
@@ -629,7 +698,14 @@ func (m *Manager) snapshotEffectiveProgram() (Program, map[string]string) {
 		}
 	}
 
-	return buildProgramPure(cfgCopy, agentCopies, ifIndexes)
+	prog, sources := buildProgramPure(cfgCopy, agentCopies, ifIndexes)
+	return effectiveSnapshot{
+		prog:        prog,
+		sources:     sources,
+		agentCount:  agentCount,
+		statsFn:     statsFn,
+		syncPending: syncPending,
+	}
 }
 
 func buildProgramPure(

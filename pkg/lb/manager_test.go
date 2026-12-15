@@ -47,9 +47,13 @@ func TestManagerHealthAgentLeaseExpiryFallbackAndDrain(t *testing.T) {
 		DNATSessionsActive: 42,
 		VIPs: []DataplaneVIPStat{
 			{
-				Name: "web",
+				Name:     "web",
+				Address:  "203.0.113.10",
+				Protocol: "tcp",
+				Port:     443,
+				Mode:     "dnat",
 				Backends: []DataplaneBackendStat{
-					{Address: "10.0.1.11", Packets: 1200, Bytes: 96000, Connections: 15},
+					{Address: "10.0.1.11", TargetPort: 8443, Packets: 1200, Bytes: 96000, Connections: 15},
 				},
 			},
 		},

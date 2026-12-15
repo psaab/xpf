@@ -130,11 +130,12 @@ type VIPState struct {
 
 // BackendState is one backend's effective state and dataplane counters.
 type BackendState struct {
-	Address     string `json:"address"`
-	Weight      uint16 `json:"weight"`
-	TargetPort  uint16 `json:"target_port,omitempty"`
-	Drained     bool   `json:"drained"`
-	Packets     uint64 `json:"packets"`
-	Bytes       uint64 `json:"bytes"`
-	Connections uint64 `json:"connections"`
+	Address          string `json:"address"`
+	Weight           uint16 `json:"weight"`
+	TargetPort       uint16 `json:"target_port,omitempty"`
+	Drained          bool   `json:"drained"`
+	StatsUnavailable bool   `json:"stats_unavailable,omitempty"`
+	Packets          uint64 `json:"packets"`
+	Bytes            uint64 `json:"bytes"`
+	Connections      uint64 `json:"connections"`
 }

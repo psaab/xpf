@@ -59,7 +59,7 @@ func (c *xpfCollector) collectLBMetrics(ch chan<- prometheus.Metric) {
 	for _, v := range st.VIPs {
 		portStr := strconv.Itoa(int(v.Port))
 		for _, b := range v.Backends {
-			if st.DataplaneStatsOK {
+			if st.DataplaneStatsOK && !b.StatsUnavailable {
 				c.emitConstMetric(ch, c.lbBackendPacketsTotal, prometheus.CounterValue,
 					float64(b.Packets), v.Name, v.Protocol, portStr, v.Mode, b.Address)
 				c.emitConstMetric(ch, c.lbBackendBytesTotal, prometheus.CounterValue,
