@@ -61,9 +61,10 @@ func TestCheckText_RAIntervals_AcceptsValidRatio(t *testing.T) {
 	}
 }
 
-// TestCheckText_RAIntervals_LoneLeafSkipsCrossCheck confirms a lone max or
-// lone min (the sibling absent → 0 = "use default") never cross-checks: the
-// sender derives the missing bound.
+// TestCheckText_RAIntervals_LoneLeafSkipsCrossCheck confirms a lone max
+// (min absent → 0 = "use default") skips the explicit-min ratio check: the
+// sender derives the default minimum (#19906). Lone minima are validated
+// against the 600s default maximum (#19905, tested below).
 func TestCheckText_RAIntervals_LoneLeafSkipsCrossCheck(t *testing.T) {
 	loneMax := `protocols {
     router-advertisement {

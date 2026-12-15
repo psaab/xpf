@@ -146,13 +146,14 @@ interfaces {
 
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
-			if mgr.HasOwedGoodbyes() {
+			if mgr.HasOwedGoodbyes() && len(mgr.Status()) == 0 {
 				break
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
-		if !mgr.HasOwedGoodbyes() {
-			t.Fatal("reclaimer late goodbye failure did not record goodbyeOwed debt")
+		if !mgr.HasOwedGoodbyes() || len(mgr.Status()) != 0 {
+			t.Fatalf("expected reclaimer late goodbye debt with cleared tombstone, owed=%v status=%+v",
+				mgr.HasOwedGoodbyes(), mgr.Status())
 		}
 
 		// Transport recovers. An UNCHANGED periodic tick must bypass the digest

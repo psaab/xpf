@@ -64,6 +64,10 @@ out-of-range value to a warning.
   held pins from install/readback failures, missing egresses, or no installer,
   plus temporary reprogram holds; backs the
   `xpf_rpm_probe_pin_install_failures` gauge.
+- `probeHTTP` / URL canonicalization / redirect & redaction helpers —
+  `probe_http.go`.
+- `WriteConfiguredTest`, `WriteProbeResults` — `display.go` (#19937). Shared
+  local-CLI and gRPC text renderers for configured and live RPM probe results.
 
 ## Callers
 

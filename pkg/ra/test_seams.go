@@ -36,13 +36,12 @@ func SetClaimWaitTimeoutForTesting(d time.Duration) func() {
 // written by ra.Manager senders opened while InstallFakeListenForTesting is
 // active.
 type FakeListenRecorderForTesting struct {
-	mu              sync.Mutex
-	writes          map[string][]*ndp.RouterAdvertisement
-	goodbyeAttempts map[string]int
-	failGoodbyes    bool
-	closeGate       <-chan struct{}
-	closeReached    chan<- struct{}
-	notify          chan struct{}
+	mu           sync.Mutex
+	writes       map[string][]*ndp.RouterAdvertisement
+	failGoodbyes bool
+	closeGate    <-chan struct{}
+	closeReached chan<- struct{}
+	notify       chan struct{}
 }
 
 // InstallFakeListenForTesting stubs listenFn and ensureLinkLocalFn with a
@@ -53,9 +52,8 @@ func InstallFakeListenForTesting() (*FakeListenRecorderForTesting, func()) {
 	origListen := listenFn
 	origEnsure := ensureLinkLocalFn
 	rec := &FakeListenRecorderForTesting{
-		writes:          make(map[string][]*ndp.RouterAdvertisement),
-		goodbyeAttempts: make(map[string]int),
-		notify:          make(chan struct{}, 1),
+		writes: make(map[string][]*ndp.RouterAdvertisement),
+		notify: make(chan struct{}, 1),
 	}
 	ensureLinkLocalFn = func(*net.Interface) error { return nil }
 	listenFn = func(iface *net.Interface, _ ndp.Addr) (ndpConn, netip.Addr, error) {
@@ -89,14 +87,6 @@ func (r *FakeListenRecorderForTesting) SetCloseGate(gate <-chan struct{}, reache
 	r.mu.Unlock()
 }
 
-// GoodbyeAttempts returns the number of lifetime-0 RA writes attempted on iface
-// (including failed attempts).
-func (r *FakeListenRecorderForTesting) GoodbyeAttempts(iface string) int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.goodbyeAttempts[iface]
-}
-
 // GoodbyesSent returns the number of lifetime-0 RAs successfully written on iface.
 func (r *FakeListenRecorderForTesting) GoodbyesSent(iface string) int {
 	r.mu.Lock()
@@ -115,7 +105,6 @@ func (r *FakeListenRecorderForTesting) GoodbyesSent(iface string) int {
 func (r *FakeListenRecorderForTesting) Reset() {
 	r.mu.Lock()
 	r.writes = make(map[string][]*ndp.RouterAdvertisement)
-	r.goodbyeAttempts = make(map[string]int)
 	r.mu.Unlock()
 }
 
@@ -180,7 +169,6 @@ func (c *recordingFakeConn) WriteTo(m ndp.Message, _ *ipv6.ControlMessage, _ net
 	if ra, ok := parsed.(*ndp.RouterAdvertisement); ok {
 		if ra.RouterLifetime == 0 {
 			c.rec.mu.Lock()
-			c.rec.goodbyeAttempts[c.ifaceName]++
 			fail := c.rec.failGoodbyes
 			c.rec.mu.Unlock()
 			if fail {

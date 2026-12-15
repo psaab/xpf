@@ -175,6 +175,7 @@ pkg/logging.SetTraceLogDirForTest	cross-package seam: called by tests in pkg/dae
 pkg/natpoolalarm.(Monitor).SetTickForTest	called by in-package tests only (exported as-is; #17342 seeded without renames); also named in non-test code in pkg/daemon
 pkg/networkd.ResetReloadDebtForTest	cross-package seam: called by tests in pkg/dataplane
 pkg/osident.SetPasswdPathForTest	called only from non-test code in pkg/authz (a seam that wraps it)
+pkg/ra.SetClaimWaitTimeoutForTesting	cross-package seam: called by tests in pkg/daemon (#19904)
 pkg/routing.NewManagerWithLinkAndTermOpsForTest	cross-package seam: called by tests in pkg/daemon; also named in non-test code in pkg/routing
 pkg/routing.NewManagerWithLinkOpsForTest	cross-package seam: called by tests in pkg/cli, pkg/cluster, pkg/daemon and 2 more; also named in non-test code in pkg/routing
 pkg/routing.NewManagerWithLinkTermAndRuleOpsForTest	cross-package seam: called by tests in pkg/daemon
