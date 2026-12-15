@@ -113,3 +113,19 @@ func TestDashboardSessionsForwardOnlyContract_19768(t *testing.T) {
 		}
 	}
 }
+
+func TestDashboardRoutingStaticLabelContract_19769(t *testing.T) {
+	js := readEmbeddedWebUI(t, "app.js")
+
+	if strings.Contains(js, "Total RIB entries") {
+		t.Fatalf("app.js must not label static /api/v1/routes rows as Total RIB entries (#19769)")
+	}
+	for _, want := range []string{
+		"Configured static route entries:",
+		"Configured static route summary unavailable",
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("app.js missing #19769 static route label fragment %q", want)
+		}
+	}
+}

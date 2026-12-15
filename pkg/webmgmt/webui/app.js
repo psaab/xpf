@@ -376,9 +376,16 @@ function renderRouting(bgp, ospf, routes) {
   $('bgp-out').textContent = (bgp && bgp.output) ? bgp.output : 'BGP not configured or unavailable';
   $('ospf-out').textContent = (ospf && ospf.output) ? ospf.output : 'OSPF not configured or unavailable';
   if (Array.isArray(routes)) {
-    $('route-summary').textContent = 'Total RIB entries: ' + count(routes.length);
+    let notInstalled = 0;
+    for (const r of routes) {
+      if (r && r.not_installed_reason) notInstalled++;
+    }
+    const suffix = notInstalled > 0 ? ' (' + count(notInstalled) + ' not installed)' : '';
+    $('route-summary').textContent = 'Configured static route entries: ' + count(routes.length) + suffix + ' (dynamic BGP/OSPF routes shown above)';
   } else if (routes && routes.output) {
-    $('route-summary').textContent = 'Routes loaded';
+    $('route-summary').textContent = 'Configured static routes loaded';
+  } else {
+    $('route-summary').textContent = 'Configured static route summary unavailable';
   }
 }
 
