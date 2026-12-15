@@ -1,10 +1,89 @@
 package userspace
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
+
+// ErrObservabilityProtocol indicates a malformed OK observability control reply
+// from the userspace dataplane helper (missing envelope, mismatched variant, or
+// zero capture session ID on start) (#19863).
+var ErrObservabilityProtocol = errors.New("userspace observability protocol error")
+
+// ObservabilityProtocolError describes a specific observability RPC reply
+// validation failure while matching errors.Is(err, ErrObservabilityProtocol).
+type ObservabilityProtocolError struct {
+	Verb   string
+	Action string
+	Reason string
+}
+
+func (e *ObservabilityProtocolError) Error() string {
+	if e.Action != "" {
+		return fmt.Sprintf("observability %s (%s): %s", e.Verb, e.Action, e.Reason)
+	}
+	return fmt.Sprintf("observability %s: %s", e.Verb, e.Reason)
+}
+
+func (e *ObservabilityProtocolError) Unwrap() error {
+	return ErrObservabilityProtocol
+}
+
+func validateObservabilityResponse(verb, action string, obs *ObservabilityControlResponse) error {
+	if obs == nil {
+		return &ObservabilityProtocolError{
+			Verb:   verb,
+			Action: action,
+			Reason: "helper returned OK with missing observability response envelope",
+		}
+	}
+	switch verb {
+	case "observability_capture":
+		if obs.Capture == nil {
+			return &ObservabilityProtocolError{
+				Verb:   verb,
+				Action: action,
+				Reason: "helper returned OK without capture response payload",
+			}
+		}
+		if action == "start" && obs.Capture.SessionID == 0 {
+			return &ObservabilityProtocolError{
+				Verb:   verb,
+				Action: action,
+				Reason: "helper returned capture start response with zero session_id",
+			}
+		}
+	case "observability_trace":
+		if obs.Trace == nil {
+			return &ObservabilityProtocolError{
+				Verb:   verb,
+				Action: action,
+				Reason: "helper returned OK without trace response payload",
+			}
+		}
+	case "observability_profile":
+		if obs.Profile == nil {
+			return &ObservabilityProtocolError{
+				Verb:   verb,
+				Action: action,
+				Reason: "helper returned OK without profile response payload",
+			}
+		}
+	default:
+		if obs.Capture == nil && obs.Trace == nil && obs.Profile == nil {
+			return &ObservabilityProtocolError{
+				Verb:   verb,
+				Action: action,
+				Reason: "helper returned OK with empty observability response payload",
+			}
+		}
+	}
+	return nil
+}
 
 // ObservabilityControl runs one observability RPC (`observability_capture`,
 // `observability_trace`, or `observability_profile`) against the running
-// userspace dataplane helper (#19586).
+// userspace dataplane helper (#19586, #19863).
 func (m *Manager) ObservabilityControl(verb string, req ObservabilityControlRequest) (*ObservabilityControlResponse, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -20,8 +99,8 @@ func (m *Manager) ObservabilityControl(verb string, req ObservabilityControlRequ
 	if err != nil {
 		return nil, err
 	}
-	if resp.Observability == nil {
-		return &ObservabilityControlResponse{}, nil
+	if err := validateObservabilityResponse(verb, req.Action, resp.Observability); err != nil {
+		return nil, err
 	}
 	return resp.Observability, nil
 }
@@ -36,9 +115,6 @@ func (m *Manager) CaptureStart(req CaptureControlRequest) (*CaptureControlRespon
 	if err != nil {
 		return nil, err
 	}
-	if resp.Capture == nil {
-		return &CaptureControlResponse{}, nil
-	}
 	return resp.Capture, nil
 }
 
@@ -52,9 +128,6 @@ func (m *Manager) CaptureDrain(sessionID uint64, drainMax uint32) (*CaptureContr
 	if err != nil {
 		return nil, err
 	}
-	if resp.Capture == nil {
-		return &CaptureControlResponse{}, nil
-	}
 	return resp.Capture, nil
 }
 
@@ -66,9 +139,6 @@ func (m *Manager) CaptureStop(sessionID uint64) (*CaptureControlResponse, error)
 	})
 	if err != nil {
 		return nil, err
-	}
-	if resp.Capture == nil {
-		return &CaptureControlResponse{}, nil
 	}
 	return resp.Capture, nil
 }
@@ -83,9 +153,6 @@ func (m *Manager) TraceControl(action string, req TraceControlRequest) (*TraceCo
 	if err != nil {
 		return nil, err
 	}
-	if resp.Trace == nil {
-		return &TraceControlResponse{}, nil
-	}
 	return resp.Trace, nil
 }
 
@@ -98,9 +165,6 @@ func (m *Manager) ProfileControl(action string, req ProfileControlRequest) (*Pro
 	})
 	if err != nil {
 		return nil, err
-	}
-	if resp.Profile == nil {
-		return &ProfileControlResponse{}, nil
 	}
 	return resp.Profile, nil
 }

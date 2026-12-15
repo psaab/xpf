@@ -361,3 +361,28 @@ func TestCaptureHandlerDrainsMultiBatchTimeoutBacklogWithoutExtraPoll19680(t *te
 		t.Fatalf("race drainCalls = %d, want 2 (must not drop trailing packet when Packets is empty but PendingPackets>0)", dpRace.drainCalls)
 	}
 }
+
+func TestCaptureStartProtocolErrorNoFollowUp_19863(t *testing.T) {
+	dp := &fakeObsDP{
+		Manager: dataplane.New(),
+		startErr: &dpuserspace.ObservabilityProtocolError{
+			Verb:   "observability_capture",
+			Action: "start",
+			Reason: "helper returned capture start response with zero session_id",
+		},
+	}
+	s := &Server{dp: dp}
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/capture?direction=rx&count=1&timeout=5", nil)
+	w := httptest.NewRecorder()
+	s.captureHandler(w, r)
+
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502 (body=%s)", w.Code, w.Body.String())
+	}
+	if dp.drainCalls != 0 {
+		t.Fatalf("drainCalls = %d, want 0 after CaptureStart protocol error", dp.drainCalls)
+	}
+	if len(dp.captureStops) != 0 {
+		t.Fatalf("captureStops = %v, want empty after CaptureStart protocol error", dp.captureStops)
+	}
+}

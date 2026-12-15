@@ -362,6 +362,10 @@ func (s *Server) captureHandler(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, err.Error())
 			return
 		}
+		if errors.Is(err, dpuserspace.ErrObservabilityProtocol) {
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
