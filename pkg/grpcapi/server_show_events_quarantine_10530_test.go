@@ -78,7 +78,9 @@ func TestShowSecurityLogQuarantineQualifier10530(t *testing.T) {
 	s := quarantineEventGRPCServer10530(t, eb)
 	for i := range 100 {
 		var out strings.Builder
-		s.showSecurityLog("zone zzq8100", &out)
+		if err := s.showSecurityLog("zone zzq8100", &out); err != nil {
+			t.Fatalf("iteration %d showSecurityLog: %v", i, err)
+		}
 		if !strings.Contains(out.String(), config.ZoneQuarantineReferenceQualifier) {
 			t.Fatalf("iteration %d quarantined gRPC event text lacks reference qualifier:\n%s", i, out.String())
 		}
@@ -93,7 +95,9 @@ func TestShowSecurityLogQuarantineQualifier10530(t *testing.T) {
 	})
 	storedServer := quarantineEventGRPCServer10530(t, storedText)
 	var storedOut strings.Builder
-	storedServer.showSecurityLog("zone zzq8100", &storedOut)
+	if err := storedServer.showSecurityLog("zone zzq8100", &storedOut); err != nil {
+		t.Fatalf("stored showSecurityLog: %v", err)
+	}
 	if !strings.Contains(storedOut.String(), "zzq17760 "+config.ZoneQuarantineReferenceQualifier) {
 		t.Fatalf("stored survivor name lacks filter qualifier:\n%s", storedOut.String())
 	}
@@ -103,7 +107,9 @@ func TestShowSecurityLogQuarantineQualifier10530(t *testing.T) {
 	ordinaryEB.Add(logging.EventRecord{Type: "SESSION_OPEN", InZone: uint16(ordinaryID), OutZone: uint16(ordinaryID), SrcAddr: "10.0.0.3:3", DstAddr: "10.0.0.4:4"})
 	ordinary := quarantineEventGRPCServer10530(t, ordinaryEB)
 	var out strings.Builder
-	ordinary.showSecurityLog("zone zzq8100 zone trust", &out)
+	if err := ordinary.showSecurityLog("zone zzq8100 zone trust", &out); err != nil {
+		t.Fatalf("ordinary showSecurityLog: %v", err)
+	}
 	if strings.Contains(out.String(), config.ZoneQuarantineReferenceQualifier) ||
 		!strings.Contains(out.String(), "zone=trust") {
 		t.Fatalf("last duplicate zone filter did not win ordinary control:\n%s", out.String())

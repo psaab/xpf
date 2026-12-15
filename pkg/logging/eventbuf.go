@@ -502,13 +502,59 @@ func (f EventFilter) matches(rec *EventRecord) bool {
 	return true
 }
 
-// LatestFiltered returns the most recent n events matching the filter, newest first.
-func (eb *EventBuffer) LatestFiltered(n int, f EventFilter) []EventRecord {
+// EventHistorySnapshot is a consistent point-in-time read of finite event
+// history alongside the ring buffer's global retention boundary (#19940).
+// HistoryTruncated is true whenever the ring has evicted at least one older
+// record (EvictedTotal > 0), including when a filter returns zero matching
+// rows from the retained window. OldestRetainedSeq is the BufSeq of the
+// oldest record currently retained in the ring (0 if empty). These describe
+// global ring-buffer retention and stay distinct from per-subscriber stream
+// overruns.
+type EventHistorySnapshot struct {
+	Events            []EventRecord
+	HistoryTruncated  bool
+	EvictedTotal      uint64
+	OldestRetainedSeq uint64
+}
+
+// FormatHistoryTruncatedNotice returns one bounded-history notice line for
+// finite text history views when the ring has evicted older records (#19940),
+// or "" when no eviction has occurred. It reports global ring history
+// truncation and is intentionally distinct from live subscriber OverrunLine.
+func FormatHistoryTruncatedNotice(snap EventHistorySnapshot) string {
+	if !snap.HistoryTruncated {
+		return ""
+	}
+	if snap.OldestRetainedSeq > 0 {
+		return fmt.Sprintf("note: event history truncated (%d older records evicted from ring; oldest retained seq=%d)",
+			snap.EvictedTotal, snap.OldestRetainedSeq)
+	}
+	return fmt.Sprintf("note: event history truncated (%d older records evicted from ring)", snap.EvictedTotal)
+}
+
+func (eb *EventBuffer) snapshotMetaLocked() (truncated bool, evicted, oldestSeq uint64) {
+	evicted = eb.evictedTotal.Load()
+	truncated = evicted > 0
+	if eb.count > 0 {
+		oldestSeq = eb.seq - uint64(eb.count) + 1
+	}
+	return truncated, evicted, oldestSeq
+}
+
+// LatestFilteredSnapshot returns the most recent n events matching f (newest
+// first) together with the ring's consistent retention boundary (#19940).
+func (eb *EventBuffer) LatestFilteredSnapshot(n int, f EventFilter) EventHistorySnapshot {
 	eb.mu.RLock()
 	defer eb.mu.RUnlock()
 
+	truncated, evicted, oldestSeq := eb.snapshotMetaLocked()
+	snap := EventHistorySnapshot{
+		HistoryTruncated:  truncated,
+		EvictedTotal:      evicted,
+		OldestRetainedSeq: oldestSeq,
+	}
 	if n <= 0 {
-		return nil
+		return snap
 	}
 
 	var result []EventRecord
@@ -522,29 +568,43 @@ func (eb *EventBuffer) LatestFiltered(n int, f EventFilter) []EventRecord {
 	// so a forensic reader cannot mistake truncation for completeness.
 	// Same in-band contract as the subscriber Overrun flag (copies, so the
 	// stored records are untouched).
-	if len(result) > 0 && eb.evictedTotal.Load() > 0 {
+	if len(result) > 0 && truncated {
 		result[len(result)-1].Overrun = true
 	}
-	return result
+	snap.Events = result
+	return snap
 }
 
-// Latest returns the most recent n events, newest first.
-func (eb *EventBuffer) Latest(n int) []EventRecord {
+// LatestFiltered returns the most recent n events matching the filter, newest first.
+func (eb *EventBuffer) LatestFiltered(n int, f EventFilter) []EventRecord {
+	return eb.LatestFilteredSnapshot(n, f).Events
+}
+
+// LatestSnapshot returns the most recent n events (newest first) together with
+// the ring's consistent retention boundary (#19940).
+func (eb *EventBuffer) LatestSnapshot(n int) EventHistorySnapshot {
 	eb.mu.RLock()
 	defer eb.mu.RUnlock()
+
+	truncated, evicted, oldestSeq := eb.snapshotMetaLocked()
+	snap := EventHistorySnapshot{
+		HistoryTruncated:  truncated,
+		EvictedTotal:      evicted,
+		OldestRetainedSeq: oldestSeq,
+	}
 
 	// Guard non-positive n first: a negative count must not reach
 	// make([]EventRecord, n), which panics ("makeslice: len out of
 	// range"). This mirrors LatestFiltered's `n <= 0` contract so a
 	// count argument behaves identically on both surfaces (#3342).
 	if n <= 0 {
-		return nil
+		return snap
 	}
 	if n > eb.count {
 		n = eb.count
 	}
 	if n == 0 {
-		return nil
+		return snap
 	}
 
 	result := make([]EventRecord, n)
@@ -555,8 +615,14 @@ func (eb *EventBuffer) Latest(n int) []EventRecord {
 	}
 	// #11072: mark ring-overwrite on the oldest returned record (see
 	// LatestFiltered for the contract).
-	if len(result) > 0 && eb.evictedTotal.Load() > 0 {
+	if len(result) > 0 && truncated {
 		result[len(result)-1].Overrun = true
 	}
-	return result
+	snap.Events = result
+	return snap
+}
+
+// Latest returns the most recent n events, newest first.
+func (eb *EventBuffer) Latest(n int) []EventRecord {
+	return eb.LatestSnapshot(n).Events
 }

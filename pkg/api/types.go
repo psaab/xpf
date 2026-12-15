@@ -601,6 +601,23 @@ type EventEntry struct {
 	IngressIfindex  uint32 `json:"ingress_ifindex,omitempty"`
 	TOS             uint8  `json:"tos,omitempty"`
 	TCPControlBits  uint8  `json:"tcp_control_bits,omitempty"`
+	// #19941: FILTER_LOG filter rule and term identity, kept separate from
+	// PolicyID. Pointer presence preserves valid term index 0 on FILTER_LOG
+	// records while omitting both fields on non-filter events.
+	FilterRuleID *uint32 `json:"filter_rule_id,omitempty"`
+	FilterTermID *uint32 `json:"filter_term_id,omitempty"`
+}
+
+// EventsResponse is the JSON envelope for finite GET /api/v1/security/events
+// queries (#19940). Data remains []EventEntry for existing clients, while the
+// additive retention fields expose global ring eviction state (distinct from
+// live SSE subscriber overruns) even when a filter matches zero retained rows.
+type EventsResponse struct {
+	Success           bool         `json:"success"`
+	Data              []EventEntry `json:"data"`
+	HistoryTruncated  bool         `json:"history_truncated,omitempty"`
+	EvictedTotal      uint64       `json:"evicted_total,omitempty"`
+	OldestRetainedSeq uint64       `json:"oldest_retained_seq,omitempty"`
 }
 
 // NATSourceInfo holds source NAT configuration.

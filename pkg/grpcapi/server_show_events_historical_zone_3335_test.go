@@ -120,7 +120,9 @@ func TestShowSecurityLogTextPrefersStoredZoneName(t *testing.T) {
 	s := &Server{eventBuf: eb, dp: dp}
 
 	var buf strings.Builder
-	s.showSecurityLog("", &buf)
+	if err := s.showSecurityLog("", &buf); err != nil {
+		t.Fatalf("showSecurityLog: %v", err)
+	}
 	out := buf.String()
 	if !strings.Contains(out, "zone=trust->untrust") {
 		t.Errorf("output missing zone=trust->untrust (as-of-event names); got:\n%s", out)
@@ -142,7 +144,9 @@ func TestShowSecurityLogTextFallsBackToCurrentMapForLegacyRecord(t *testing.T) {
 	s := &Server{eventBuf: eb, dp: dp}
 
 	var buf strings.Builder
-	s.showSecurityLog("", &buf)
+	if err := s.showSecurityLog("", &buf); err != nil {
+		t.Fatalf("showSecurityLog: %v", err)
+	}
 	if got := buf.String(); !strings.Contains(got, "zone=trust->untrust") {
 		t.Errorf("legacy record: output missing current-map zone=trust->untrust; got:\n%s", got)
 	}

@@ -78,12 +78,13 @@ func (s *Server) GetEvents(_ context.Context, req *pb.GetEventsRequest) (*pb.Get
 		filter.HasProtocol = true
 	}
 
-	var events []logging.EventRecord
+	var snap logging.EventHistorySnapshot
 	if filter.IsEmpty() {
-		events = s.eventBuf.Latest(limit)
+		snap = s.eventBuf.LatestSnapshot(limit)
 	} else {
-		events = s.eventBuf.LatestFiltered(limit, filter)
+		snap = s.eventBuf.LatestFilteredSnapshot(limit, filter)
 	}
+	events := snap.Events
 
 	// Build reverse zone ID → name map from the CURRENT config. This is only a
 	// fallback for legacy records that predate the resolved-at-event-time zone
@@ -103,9 +104,13 @@ func (s *Server) GetEvents(_ context.Context, req *pb.GetEventsRequest) (*pb.Get
 		return evZoneNames[id]
 	}
 
-	resp := &pb.GetEventsResponse{}
+	resp := &pb.GetEventsResponse{
+		HistoryTruncated:  snap.HistoryTruncated,
+		EvictedTotal:      snap.EvictedTotal,
+		OldestRetainedSeq: snap.OldestRetainedSeq,
+	}
 	for _, ev := range events {
-		resp.Events = append(resp.Events, &pb.EventEntry{
+		entry := &pb.EventEntry{
 			Time:            ev.Time.Format(time.RFC3339Nano),
 			Type:            ev.Type,
 			SrcAddr:         ev.SrcAddr,
@@ -137,7 +142,14 @@ func (s *Server) GetEvents(_ context.Context, req *pb.GetEventsRequest) (*pb.Get
 			Tos:             uint32(ev.TOS),
 			TcpControlBits:  uint32(ev.TCPControlBits),
 			Reason:          ev.Reason,
-		})
+		}
+		if ev.Type == "FILTER_LOG" {
+			ruleID := ev.RuleID
+			termID := ev.TermID
+			entry.FilterRuleId = &ruleID
+			entry.FilterTermId = &termID
+		}
+		resp.Events = append(resp.Events, entry)
 	}
 	return resp, nil
 }

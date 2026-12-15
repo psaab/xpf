@@ -1,12 +1,40 @@
 package logging
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 
 	"github.com/psaab/xpf/pkg/appid"
+	"github.com/psaab/xpf/pkg/config"
 )
+
+var (
+	// ErrEventFilterInvalid marks malformed `show security log` filter syntax
+	// or unresolvable filter selectors (unknown protocol, unknown zone,
+	// non-positive count, unknown argument, missing value) (#19939).
+	ErrEventFilterInvalid = errors.New("invalid event filter")
+	// ErrEventFilterZoneStateUnavailable marks a named zone filter requested
+	// when no active dataplane apply result is available yet (#19939).
+	ErrEventFilterZoneStateUnavailable = errors.New("active zone state unavailable")
+)
+
+type eventFilterError struct {
+	kind error
+	msg  string
+}
+
+func (e *eventFilterError) Error() string { return e.msg }
+func (e *eventFilterError) Unwrap() error { return e.kind }
+
+func newEventFilterInvalidError(format string, args ...any) error {
+	return &eventFilterError{kind: ErrEventFilterInvalid, msg: fmt.Sprintf(format, args...)}
+}
+
+func newEventFilterZoneUnavailableError(format string, args ...any) error {
+	return &eventFilterError{kind: ErrEventFilterZoneStateUnavailable, msg: fmt.Sprintf(format, args...)}
+}
 
 // ResolveEventProtocol resolves an operator protocol token (name, alias,
 // or numeric 0..255) to its IP protocol number through the appid SSOT
@@ -49,38 +77,68 @@ const EventFilterArgsUsage = "usage: show security log [<count>] [zone <name>] "
 // value, a non-positive count, or an unresolvable named zone is an error, not
 // a silently-ignored token that falls through to an unfiltered dump.
 func ParseEventFilterArgs(args []string, zoneIDs map[string]uint32, haveApply bool) (int, EventFilter, error) {
+	return ParseEventFilterArgsWithConfig(args, zoneIDs, haveApply, nil)
+}
+
+// ParseEventFilterArgsWithConfig parses `show security log` arguments into a
+// count and EventFilter, resolving named zones against the surviving zone set
+// via config.ResolveSessionZoneFilter (#19938) so distinct zones sharing a
+// low-16 wire ID (or having low-16 == 0) carry ZoneName and ZoneAmbiguous16
+// into EventFilter.matches instead of aliasing on uint16(zid) alone.
+//
+// Parse errors are typed with ErrEventFilterInvalid or
+// ErrEventFilterZoneStateUnavailable (#19939) so gRPC ShowText can translate
+// them to InvalidArgument / FailedPrecondition rather than returning OK.
+func ParseEventFilterArgsWithConfig(args []string, zoneIDs map[string]uint32, haveApply bool, cfg *config.Config) (int, EventFilter, error) {
 	n := 50
 	var filter EventFilter
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "zone":
 			if i+1 >= len(args) {
-				return 0, EventFilter{}, fmt.Errorf("missing value for %q\n%s", "zone", EventFilterArgsUsage)
+				return 0, EventFilter{}, newEventFilterInvalidError("missing value for %q\n%s", "zone", EventFilterArgsUsage)
 			}
 			i++
 			zoneName := args[i]
 			switch strings.ToLower(zoneName) {
 			case "unknown", "none", "0":
 				filter.Zone = 0
+				filter.ZoneName = ""
+				filter.ZoneAmbiguous16 = false
 				filter.HasZone = true
 				continue
 			}
 			if !haveApply {
-				return 0, EventFilter{}, fmt.Errorf("cannot filter by zone %q: no active dataplane apply result "+
+				return 0, EventFilter{}, newEventFilterZoneUnavailableError("cannot filter by zone %q: no active dataplane apply result "+
 					"(zone IDs unavailable — retry after a successful commit)", zoneName)
 			}
 			zid, ok := zoneIDs[zoneName]
 			if !ok {
-				return 0, EventFilter{}, fmt.Errorf("zone %q not found", zoneName)
+				return 0, EventFilter{}, newEventFilterInvalidError("zone %q not found", zoneName)
 			}
-			// #16557: event records carry the low 16 bits of the u32
-			// zone id, so the filter selects by that truncation (the
-			// same key EventRecord.InZone/OutZone carry).
-			filter.Zone = uint16(zid)
-			filter.HasZone = true
+			// #19938: resolve the full u32 zone ID against surviving zones via
+			// ResolveSessionZoneFilter so colliding low-16 wire IDs (and
+			// low-16 == 0 zones) arm ZoneName + ZoneAmbiguous16 corroboration
+			// instead of aliasing records from another zone sharing uint16(zid).
+			zr := config.ResolveSessionZoneFilter(zid, zoneIDs, cfg)
+			if zr.Valid && zr.Active {
+				filter.Zone = zr.WireID
+				filter.ZoneName = zr.ZoneName
+				filter.ZoneAmbiguous16 = zr.Ambiguous16
+				filter.HasZone = true
+			} else if cfg != nil && config.ZoneQuarantineExcludedReason(zoneName, cfg) != "" {
+				// Quarantined zone with no surviving collider: fail closed on
+				// row matching so it never aliases another zone's wire ID.
+				filter.Zone = uint16(zid)
+				filter.ZoneName = ""
+				filter.ZoneAmbiguous16 = true
+				filter.HasZone = true
+			} else {
+				return 0, EventFilter{}, newEventFilterInvalidError("invalid zone %q (id %d)", zoneName, zid)
+			}
 		case "protocol":
 			if i+1 >= len(args) {
-				return 0, EventFilter{}, fmt.Errorf("missing value for %q\n%s", "protocol", EventFilterArgsUsage)
+				return 0, EventFilter{}, newEventFilterInvalidError("missing value for %q\n%s", "protocol", EventFilterArgsUsage)
 			}
 			i++
 			// #16688: resolve via the appid SSOT and fail closed on an
@@ -91,24 +149,24 @@ func ParseEventFilterArgs(args []string, zoneIDs map[string]uint32, haveApply bo
 			// diagnostics.
 			num, ok := ResolveEventProtocol(args[i])
 			if !ok {
-				return 0, EventFilter{}, fmt.Errorf("unknown protocol %q\n%s", args[i], EventFilterArgsUsage)
+				return 0, EventFilter{}, newEventFilterInvalidError("unknown protocol %q\n%s", args[i], EventFilterArgsUsage)
 			}
 			filter.Protocol = args[i]
 			filter.ProtocolNum = num
 			filter.HasProtocol = true
 		case "action":
 			if i+1 >= len(args) {
-				return 0, EventFilter{}, fmt.Errorf("missing value for %q\n%s", "action", EventFilterArgsUsage)
+				return 0, EventFilter{}, newEventFilterInvalidError("missing value for %q\n%s", "action", EventFilterArgsUsage)
 			}
 			i++
 			filter.Action = args[i]
 		default:
 			v, err := strconv.Atoi(args[i])
 			if err != nil {
-				return 0, EventFilter{}, fmt.Errorf("unknown argument %q\n%s", args[i], EventFilterArgsUsage)
+				return 0, EventFilter{}, newEventFilterInvalidError("unknown argument %q\n%s", args[i], EventFilterArgsUsage)
 			}
 			if v <= 0 {
-				return 0, EventFilter{}, fmt.Errorf("event count must be a positive integer, got %d", v)
+				return 0, EventFilter{}, newEventFilterInvalidError("event count must be a positive integer, got %d", v)
 			}
 			n = v
 		}

@@ -850,6 +850,14 @@ message GetEventsRequest {
 }
 message GetEventsResponse {
   repeated EventEntry events = 1;
+  // #19940: finite ring-buffer retention boundary, distinct from live
+  // subscriber stream overruns. history_truncated is true once the ring has
+  // evicted at least one older record (even when a filter matches zero
+  // retained rows); evicted_total and oldest_retained_seq report global ring
+  // eviction count and the oldest retained BufSeq.
+  bool history_truncated = 2;
+  uint64 evicted_total = 3;
+  uint64 oldest_retained_seq = 4;
 }
 message EventEntry {
   string time = 1;
@@ -901,6 +909,11 @@ message EventEntry {
   uint32 tos = 29;              // IP ToS byte observed on the forward direction
   uint32 tcp_control_bits = 30; // OR of every TCP flag byte seen over the flow
   string reason = 31;           // policy/screen reason (deny/drop events)
+  // #19941: FILTER_LOG filter rule and term identity, distinct from policy_id.
+  // Explicit optional presence distinguishes valid term index 0 on a
+  // FILTER_LOG record from non-filter events where neither field applies.
+  optional uint32 filter_rule_id = 32;
+  optional uint32 filter_term_id = 33;
 }
 
 message GetInterfacesRequest {}

@@ -6,6 +6,8 @@ import (
 
 	"github.com/psaab/xpf/pkg/dataplane"
 	"github.com/psaab/xpf/pkg/logging"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // zoneApplyGRPCDP exposes a fixed ZoneIDs map so the security-log text
@@ -46,7 +48,9 @@ func TestShowSecurityLogZoneFilterRemotePath(t *testing.T) {
 
 	render := func(filter string) string {
 		var buf strings.Builder
-		s.showSecurityLog(filter, &buf)
+		if err := s.showSecurityLog(filter, &buf); err != nil {
+			t.Fatalf("showSecurityLog(%q) unexpected error: %v", filter, err)
+		}
 		return buf.String()
 	}
 
@@ -88,18 +92,24 @@ func TestShowSecurityLogZoneFilterRemotePath(t *testing.T) {
 		}
 	}
 
-	// Fail-closed: an unknown named zone is a clear message, not show-all.
-	out = render("zone bogus")
-	if !strings.Contains(out, "not found") {
-		t.Errorf("unknown zone should report a clear message, got:\n%s", out)
+	// Fail-closed (#3547 / #19939): an unknown named zone returns InvalidArgument
+	// with a clear message and writes no events to the output buffer.
+	var badBuf strings.Builder
+	err := s.showSecurityLog("zone bogus", &badBuf)
+	if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "not found") {
+		t.Errorf("unknown zone error = %v (code %v), want InvalidArgument containing 'not found'", err, status.Code(err))
 	}
-	if strings.Contains(out, "z0") || strings.Contains(out, "z1") || strings.Contains(out, "z2") {
-		t.Errorf("unknown zone must not dump events (silent show-all):\n%s", out)
+	if badBuf.Len() != 0 {
+		t.Errorf("unknown zone must not dump events (silent show-all):\n%s", badBuf.String())
 	}
 
-	// Fail-closed: an unknown token is rejected, not silently ignored.
-	out = render("zon trust")
-	if !strings.Contains(out, "unknown argument") {
-		t.Errorf("unknown token should be rejected, got:\n%s", out)
+	// Fail-closed (#3547 / #19939): an unknown token returns InvalidArgument.
+	badBuf.Reset()
+	err = s.showSecurityLog("zon trust", &badBuf)
+	if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "unknown argument") {
+		t.Errorf("unknown token error = %v (code %v), want InvalidArgument containing 'unknown argument'", err, status.Code(err))
+	}
+	if badBuf.Len() != 0 {
+		t.Errorf("unknown token must not write output:\n%s", badBuf.String())
 	}
 }

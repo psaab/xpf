@@ -440,8 +440,10 @@ func (s *Server) showText(ctx context.Context, req *pb.ShowTextRequest) (*pb.Sho
 		s.showVersion(&buf)
 
 	case "security-log":
-		// #1043 Phase 12: case body extracted to server_show_security_text.go
-		s.showSecurityLog(req.Filter, &buf)
+		// #1043 Phase 12 / #19939: propagate typed filter errors as gRPC status.
+		if err := s.showSecurityLog(req.Filter, &buf); err != nil {
+			return nil, err
+		}
 
 	case "chassis":
 		// #1043 Phase 2: case body extracted to server_show_chassis.go

@@ -5612,10 +5612,18 @@ func (x *GetEventsRequest) GetHasZone() bool {
 }
 
 type GetEventsResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Events        []*EventEntry          `protobuf:"bytes,1,rep,name=events,proto3" json:"events,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Events []*EventEntry          `protobuf:"bytes,1,rep,name=events,proto3" json:"events,omitempty"`
+	// #19940: finite ring-buffer retention boundary, distinct from live
+	// subscriber stream overruns. history_truncated is true once the ring has
+	// evicted at least one older record (even when a filter matches zero
+	// retained rows); evicted_total and oldest_retained_seq report global ring
+	// eviction count and the oldest retained BufSeq.
+	HistoryTruncated  bool   `protobuf:"varint,2,opt,name=history_truncated,json=historyTruncated,proto3" json:"history_truncated,omitempty"`
+	EvictedTotal      uint64 `protobuf:"varint,3,opt,name=evicted_total,json=evictedTotal,proto3" json:"evicted_total,omitempty"`
+	OldestRetainedSeq uint64 `protobuf:"varint,4,opt,name=oldest_retained_seq,json=oldestRetainedSeq,proto3" json:"oldest_retained_seq,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *GetEventsResponse) Reset() {
@@ -5653,6 +5661,27 @@ func (x *GetEventsResponse) GetEvents() []*EventEntry {
 		return x.Events
 	}
 	return nil
+}
+
+func (x *GetEventsResponse) GetHistoryTruncated() bool {
+	if x != nil {
+		return x.HistoryTruncated
+	}
+	return false
+}
+
+func (x *GetEventsResponse) GetEvictedTotal() uint64 {
+	if x != nil {
+		return x.EvictedTotal
+	}
+	return 0
+}
+
+func (x *GetEventsResponse) GetOldestRetainedSeq() uint64 {
+	if x != nil {
+		return x.OldestRetainedSeq
+	}
+	return 0
 }
 
 type EventEntry struct {
@@ -5706,8 +5735,13 @@ type EventEntry struct {
 	Tos            uint32 `protobuf:"varint,29,opt,name=tos,proto3" json:"tos,omitempty"`                                               // IP ToS byte observed on the forward direction
 	TcpControlBits uint32 `protobuf:"varint,30,opt,name=tcp_control_bits,json=tcpControlBits,proto3" json:"tcp_control_bits,omitempty"` // OR of every TCP flag byte seen over the flow
 	Reason         string `protobuf:"bytes,31,opt,name=reason,proto3" json:"reason,omitempty"`                                          // policy/screen reason (deny/drop events)
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// #19941: FILTER_LOG filter rule and term identity, distinct from policy_id.
+	// Explicit optional presence distinguishes valid term index 0 on a
+	// FILTER_LOG record from non-filter events where neither field applies.
+	FilterRuleId  *uint32 `protobuf:"varint,32,opt,name=filter_rule_id,json=filterRuleId,proto3,oneof" json:"filter_rule_id,omitempty"`
+	FilterTermId  *uint32 `protobuf:"varint,33,opt,name=filter_term_id,json=filterTermId,proto3,oneof" json:"filter_term_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *EventEntry) Reset() {
@@ -5955,6 +5989,20 @@ func (x *EventEntry) GetReason() string {
 		return x.Reason
 	}
 	return ""
+}
+
+func (x *EventEntry) GetFilterRuleId() uint32 {
+	if x != nil && x.FilterRuleId != nil {
+		return *x.FilterRuleId
+	}
+	return 0
+}
+
+func (x *EventEntry) GetFilterTermId() uint32 {
+	if x != nil && x.FilterTermId != nil {
+		return *x.FilterTermId
+	}
+	return 0
 }
 
 type GetInterfacesRequest struct {
@@ -11454,9 +11502,12 @@ const file_xpf_proto_rawDesc = "" +
 	"\x04zone\x18\x02 \x01(\rR\x04zone\x12\x16\n" +
 	"\x06action\x18\x03 \x01(\tR\x06action\x12\x1a\n" +
 	"\bprotocol\x18\x04 \x01(\tR\bprotocol\x12\x19\n" +
-	"\bhas_zone\x18\x05 \x01(\bR\ahasZone\"?\n" +
+	"\bhas_zone\x18\x05 \x01(\bR\ahasZone\"\xc1\x01\n" +
 	"\x11GetEventsResponse\x12*\n" +
-	"\x06events\x18\x01 \x03(\v2\x12.xpf.v1.EventEntryR\x06events\"\x89\b\n" +
+	"\x06events\x18\x01 \x03(\v2\x12.xpf.v1.EventEntryR\x06events\x12+\n" +
+	"\x11history_truncated\x18\x02 \x01(\bR\x10historyTruncated\x12#\n" +
+	"\revicted_total\x18\x03 \x01(\x04R\fevictedTotal\x12.\n" +
+	"\x13oldest_retained_seq\x18\x04 \x01(\x04R\x11oldestRetainedSeq\"\x85\t\n" +
 	"\n" +
 	"EventEntry\x12\x12\n" +
 	"\x04time\x18\x01 \x01(\tR\x04time\x12\x12\n" +
@@ -11495,7 +11546,11 @@ const file_xpf_proto_rawDesc = "" +
 	"\x0fingress_ifindex\x18\x1c \x01(\rR\x0eingressIfindex\x12\x10\n" +
 	"\x03tos\x18\x1d \x01(\rR\x03tos\x12(\n" +
 	"\x10tcp_control_bits\x18\x1e \x01(\rR\x0etcpControlBits\x12\x16\n" +
-	"\x06reason\x18\x1f \x01(\tR\x06reason\"\x16\n" +
+	"\x06reason\x18\x1f \x01(\tR\x06reason\x12)\n" +
+	"\x0efilter_rule_id\x18  \x01(\rH\x00R\ffilterRuleId\x88\x01\x01\x12)\n" +
+	"\x0efilter_term_id\x18! \x01(\rH\x01R\ffilterTermId\x88\x01\x01B\x11\n" +
+	"\x0f_filter_rule_idB\x11\n" +
+	"\x0f_filter_term_id\"\x16\n" +
 	"\x14GetInterfacesRequest\"N\n" +
 	"\x15GetInterfacesResponse\x125\n" +
 	"\n" +
@@ -12351,6 +12406,7 @@ func file_xpf_proto_init() {
 		return
 	}
 	file_xpf_proto_msgTypes[47].OneofWrappers = []any{}
+	file_xpf_proto_msgTypes[65].OneofWrappers = []any{}
 	file_xpf_proto_msgTypes[108].OneofWrappers = []any{}
 	file_xpf_proto_msgTypes[109].OneofWrappers = []any{}
 	file_xpf_proto_msgTypes[119].OneofWrappers = []any{}

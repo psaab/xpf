@@ -36,7 +36,11 @@ func (c *CLI) showSecurityLog(args []string) error {
 	if cr != nil {
 		zoneIDs = cr.ZoneIDs
 	}
-	n, filter, err := logging.ParseEventFilterArgs(args, zoneIDs, cr != nil)
+	var cfg *config.Config
+	if c.store != nil {
+		cfg = c.store.ActiveConfig()
+	}
+	n, filter, err := logging.ParseEventFilterArgsWithConfig(args, zoneIDs, cr != nil, cfg)
 	if err != nil {
 		return err
 	}
@@ -46,10 +50,6 @@ func (c *CLI) showSecurityLog(args []string) error {
 			filterZoneName = args[i+1]
 		}
 	}
-	var cfg *config.Config
-	if c.store != nil {
-		cfg = c.store.ActiveConfig()
-	}
 	filterZoneQualifier := ""
 	if cfg != nil && filterZoneName != "" &&
 		config.ZoneQuarantineExcludedReason(filterZoneName, cfg) != "" {
@@ -57,14 +57,18 @@ func (c *CLI) showSecurityLog(args []string) error {
 		fmt.Printf("zone %s %s\n", filterZoneName, filterZoneQualifier)
 	}
 
-	var events []logging.EventRecord
+	var snap logging.EventHistorySnapshot
 	if !filter.IsEmpty() {
-		events = c.eventBuf.LatestFiltered(n, filter)
+		snap = c.eventBuf.LatestFilteredSnapshot(n, filter)
 	} else {
-		events = c.eventBuf.Latest(n)
+		snap = c.eventBuf.LatestSnapshot(n)
 	}
+	events := snap.Events
 	if len(events) == 0 {
 		fmt.Println("no events recorded")
+		if notice := logging.FormatHistoryTruncatedNotice(snap); notice != "" {
+			fmt.Println(notice)
+		}
 		return nil
 	}
 
@@ -164,18 +168,19 @@ func (c *CLI) showSecurityLog(args []string) error {
 			if e.Type == "POLICY_REJECT" {
 				denyTag = "RT_FLOW_SESSION_REJECT"
 			}
+			safeIface := logging.SanitizeEventFieldForDisplay(inIface)
 			if e.Reason != "" {
 				fmt.Printf("%s %s RT_FLOW - %s [source-address=\"%s\" source-port=\"%s\" destination-address=\"%s\" destination-port=\"%s\" protocol-id=\"%s\" policy-name=\"%s\" source-zone-name=\"%s\" destination-zone-name=\"%s\" application=\"%s\" packet-incoming-interface=\"%s\" reason=\"%s\"]\n",
 					ts, hostname, denyTag, srcAddr, srcPort, dstAddr, dstPort,
 					protoNameToID(e.Protocol), policyName(e),
 					zoneName(e.InZoneName, e.InZone), zoneName(e.OutZoneName, e.OutZone),
-					appName, inIface, e.Reason)
+					appName, safeIface, logging.SanitizeEventFieldForDisplay(e.Reason))
 			} else {
 				fmt.Printf("%s %s RT_FLOW - %s [source-address=\"%s\" source-port=\"%s\" destination-address=\"%s\" destination-port=\"%s\" protocol-id=\"%s\" policy-name=\"%s\" source-zone-name=\"%s\" destination-zone-name=\"%s\" application=\"%s\" packet-incoming-interface=\"%s\"]\n",
 					ts, hostname, denyTag, srcAddr, srcPort, dstAddr, dstPort,
 					protoNameToID(e.Protocol), policyName(e),
 					zoneName(e.InZoneName, e.InZone), zoneName(e.OutZoneName, e.OutZone),
-					appName, inIface)
+					appName, safeIface)
 			}
 
 		case "SCREEN_DROP":
@@ -183,16 +188,33 @@ func (c *CLI) showSecurityLog(args []string) error {
 				ts, hostname, e.ScreenCheck, srcAddr, dstAddr,
 				protoNameToID(e.Protocol), zoneName(e.InZoneName, e.InZone), e.Action)
 
+		case "BOOTSTRAP_IMPORT_FAILED":
+			// #19942: dedicated non-flow rendering so bootstrap failures surface
+			// their diagnostic Reason without fabricating flow/zone/policy fields.
+			fmt.Println(logging.FormatLocalBootstrapEventText(ts, hostname, e))
+
 		default:
 			// Fallback for other event types
-			fmt.Printf("%s %s RT_FLOW - %s [source-address=\"%s\" source-port=\"%s\" destination-address=\"%s\" destination-port=\"%s\" protocol-id=\"%s\" policy-name=\"%s\" source-zone-name=\"%s\" destination-zone-name=\"%s\" application=\"%s\" packet-incoming-interface=\"%s\"]\n",
-				ts, hostname, e.Type, srcAddr, srcPort, dstAddr, dstPort,
-				protoNameToID(e.Protocol), policyName(e),
-				zoneName(e.InZoneName, e.InZone), zoneName(e.OutZoneName, e.OutZone),
-				appName, inIface)
+			safeIface := logging.SanitizeEventFieldForDisplay(inIface)
+			if e.Reason != "" {
+				fmt.Printf("%s %s RT_FLOW - %s [source-address=\"%s\" source-port=\"%s\" destination-address=\"%s\" destination-port=\"%s\" protocol-id=\"%s\" policy-name=\"%s\" source-zone-name=\"%s\" destination-zone-name=\"%s\" application=\"%s\" packet-incoming-interface=\"%s\" reason=\"%s\"]\n",
+					ts, hostname, e.Type, srcAddr, srcPort, dstAddr, dstPort,
+					protoNameToID(e.Protocol), policyName(e),
+					zoneName(e.InZoneName, e.InZone), zoneName(e.OutZoneName, e.OutZone),
+					appName, safeIface, logging.SanitizeEventFieldForDisplay(e.Reason))
+			} else {
+				fmt.Printf("%s %s RT_FLOW - %s [source-address=\"%s\" source-port=\"%s\" destination-address=\"%s\" destination-port=\"%s\" protocol-id=\"%s\" policy-name=\"%s\" source-zone-name=\"%s\" destination-zone-name=\"%s\" application=\"%s\" packet-incoming-interface=\"%s\"]\n",
+					ts, hostname, e.Type, srcAddr, srcPort, dstAddr, dstPort,
+					protoNameToID(e.Protocol), policyName(e),
+					zoneName(e.InZoneName, e.InZone), zoneName(e.OutZoneName, e.OutZone),
+					appName, safeIface)
+			}
 		}
 	}
 	fmt.Printf("(%d events shown)\n", len(events))
+	if notice := logging.FormatHistoryTruncatedNotice(snap); notice != "" {
+		fmt.Println(notice)
+	}
 	return nil
 }
 

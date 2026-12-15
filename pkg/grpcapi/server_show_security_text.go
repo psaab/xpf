@@ -36,7 +36,6 @@ import (
 	"github.com/psaab/xpf/pkg/feeds"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
 	"github.com/psaab/xpf/pkg/ipmon"
-	"github.com/psaab/xpf/pkg/logging"
 	"github.com/psaab/xpf/pkg/natpoolalarm"
 	"github.com/psaab/xpf/pkg/rpm"
 	"github.com/psaab/xpf/pkg/scheduler"
@@ -155,116 +154,6 @@ func (s *Server) showRPM(buf *strings.Builder) {
 		}
 	}
 	writeRPMConfig(buf, s.store.ActiveConfig())
-}
-
-// showSecurityLog renders recent security events from the daemon's
-// event ring buffer. `filter` carries the full `show security log`
-// argument string forwarded by the remote `cli` (`[<count>] [zone
-// <name>] [protocol <proto>] [action <action>]`), parsed by the shared
-// logging.ParseEventFilterArgs so this path and the local CLI cannot
-// drift (#3547). Before #3547 this handler treated `filter` as a bare
-// count and dropped any zone/protocol/action selector, so the remote
-// CLI silently dumped every event for `show security log zone <name>`
-// (including the unknown/none/0 zone-0 selector #3338) instead of
-// isolating the requested zone.
-func (s *Server) showSecurityLog(filter string, buf *strings.Builder) {
-	if s.eventBuf == nil {
-		buf.WriteString("no events (event buffer not initialized)\n")
-		return
-	}
-
-	// Resolve zone names through the active apply result, mirroring the local
-	// CLI. Parsing fails CLOSED: a bad token / unknown zone surfaces the same
-	// message the local CLI returns rather than silently widening to all
-	// events.
-	cr := s.applyResult()
-	var zoneIDs map[string]uint32
-	if cr != nil {
-		zoneIDs = cr.ZoneIDs
-	}
-	n, evFilter, err := logging.ParseEventFilterArgs(strings.Fields(filter), zoneIDs, cr != nil)
-	if err != nil {
-		fmt.Fprintf(buf, "%s\n", err)
-		return
-	}
-	filterZoneName := ""
-	filterParts := strings.Fields(filter)
-	for i := 0; i+1 < len(filterParts); i++ {
-		if filterParts[i] == "zone" {
-			filterZoneName = filterParts[i+1]
-		}
-	}
-	var cfg *config.Config
-	if s.store != nil {
-		cfg = s.store.ActiveConfig()
-	}
-	filterZoneQualifier := ""
-	if cfg != nil && filterZoneName != "" &&
-		config.ZoneQuarantineExcludedReason(filterZoneName, cfg) != "" {
-		filterZoneQualifier = config.ZoneQuarantineReferenceQualifier
-		fmt.Fprintf(buf, "zone %s %s\n", filterZoneName, filterZoneQualifier)
-	}
-
-	var events []logging.EventRecord
-	if evFilter.IsEmpty() {
-		events = s.eventBuf.Latest(n)
-	} else {
-		events = s.eventBuf.LatestFiltered(n, evFilter)
-	}
-	if len(events) == 0 {
-		buf.WriteString("no events recorded\n")
-		return
-	}
-	// Build the CURRENT-config reverse zone ID → name map. This is only a
-	// fallback for legacy records that lack a resolved-at-event-time name
-	// (#3335): each EventRecord stores InZoneName/OutZoneName as resolved when
-	// the event fired, so a later zone rename / delete / ID reuse (#3075) must
-	// NOT retroactively rewrite an old event's zone name from the live config.
-	// Prefer the stored name; consult this map (then a bare numeric fallback)
-	// only when the record carries no resolved name. This is the showText
-	// "security-log" topic that the remote `cli` binary routes to.
-	evZoneNames := make(map[uint16]string)
-	if s.dp != nil {
-		if cr := s.applyResult(); cr != nil {
-			evZoneNames = survivorZoneNames16(cr.ZoneIDs, cfg)
-		}
-	}
-	zoneName := func(stored string, id uint16) string {
-		name := stored
-		if name == "" {
-			if n, ok := evZoneNames[id]; ok {
-				name = n
-			} else {
-				name = fmt.Sprintf("%d", id)
-			}
-		}
-		if filterZoneQualifier != "" && evFilter.Zone == id {
-			return name + " " + filterZoneQualifier
-		}
-		return name
-	}
-	for _, e := range events {
-		ts := e.Time.Format("15:04:05")
-		policyDisp := e.PolicyName
-		if policyDisp == "" {
-			policyDisp = fmt.Sprintf("%d", e.PolicyID)
-		}
-		switch e.Type {
-		case "SCREEN_DROP":
-			fmt.Fprintf(buf, "%s %-14s screen=%-16s %s -> %s %s action=%s zone=%s\n",
-				ts, e.Type, e.ScreenCheck, e.SrcAddr, e.DstAddr, e.Protocol, e.Action, zoneName(e.InZoneName, e.InZone))
-		case "SESSION_CLOSE":
-			fmt.Fprintf(buf, "%s %-14s %s -> %s %s action=%-6s policy=%s zone=%s->%s client=%d/%d server=%d/%d reason=%q\n",
-				ts, e.Type, e.SrcAddr, e.DstAddr, e.Protocol, e.Action,
-				policyDisp, zoneName(e.InZoneName, e.InZone), zoneName(e.OutZoneName, e.OutZone),
-				e.SessionPkts, e.SessionBytes, e.RevSessionPkts, e.RevSessionBytes, e.CloseReason)
-		default:
-			fmt.Fprintf(buf, "%s %-14s %s -> %s %s action=%-6s policy=%s zone=%s->%s\n",
-				ts, e.Type, e.SrcAddr, e.DstAddr, e.Protocol, e.Action,
-				policyDisp, zoneName(e.InZoneName, e.InZone), zoneName(e.OutZoneName, e.OutZone))
-		}
-	}
-	fmt.Fprintf(buf, "(%d events shown)\n", len(events))
 }
 
 // showSchedulers renders the configured scheduler entries via the shared

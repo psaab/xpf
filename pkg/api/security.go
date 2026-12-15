@@ -638,7 +638,7 @@ func (s *Server) screenHandler(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) eventsHandler(w http.ResponseWriter, r *http.Request) {
 	if s.eventBuf == nil {
-		writeOK(w, []EventEntry{})
+		writeJSON(w, http.StatusOK, EventsResponse{Success: true, Data: []EventEntry{}})
 		return
 	}
 
@@ -718,18 +718,31 @@ func (s *Server) eventsHandler(w http.ResponseWriter, r *http.Request) {
 		filter.HasZone = true
 	}
 
-	var events []logging.EventRecord
+	var snap logging.EventHistorySnapshot
 	if filter.IsEmpty() {
-		events = s.eventBuf.Latest(limit)
+		snap = s.eventBuf.LatestSnapshot(limit)
 	} else {
-		events = s.eventBuf.LatestFiltered(limit, filter)
+		snap = s.eventBuf.LatestFilteredSnapshot(limit, filter)
 	}
 
-	result := make([]EventEntry, len(events))
-	for i, ev := range events {
+	result := make([]EventEntry, len(snap.Events))
+	for i, ev := range snap.Events {
 		result[i] = eventEntryFromRecord(ev)
 	}
-	writeOK(w, result)
+	if snap.HistoryTruncated {
+		w.Header().Set("X-History-Truncated", "true")
+		w.Header().Set("X-History-Evicted-Total", strconv.FormatUint(snap.EvictedTotal, 10))
+	}
+	if snap.OldestRetainedSeq > 0 {
+		w.Header().Set("X-History-Oldest-Seq", strconv.FormatUint(snap.OldestRetainedSeq, 10))
+	}
+	writeJSON(w, http.StatusOK, EventsResponse{
+		Success:           true,
+		Data:              result,
+		HistoryTruncated:  snap.HistoryTruncated,
+		EvictedTotal:      snap.EvictedTotal,
+		OldestRetainedSeq: snap.OldestRetainedSeq,
+	})
 }
 
 // parseEventZoneFilter parses a security-event zone filter token. It accepts

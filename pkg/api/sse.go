@@ -472,7 +472,7 @@ type LogStreamEntry struct {
 // RFC3339Nano so high-rate RT_FLOW events keep sub-second ordering for
 // cross-system correlation (the CLI keeps human-friendly seconds).
 func eventEntryFromRecord(rec logging.EventRecord) EventEntry {
-	return EventEntry{
+	entry := EventEntry{
 		Time:            rec.Time.Format(time.RFC3339Nano),
 		Type:            rec.Type,
 		SrcAddr:         rec.SrcAddr,
@@ -505,6 +505,13 @@ func eventEntryFromRecord(rec logging.EventRecord) EventEntry {
 		TOS:             rec.TOS,
 		TCPControlBits:  rec.TCPControlBits,
 	}
+	if rec.Type == "FILTER_LOG" {
+		ruleID := rec.RuleID
+		termID := rec.TermID
+		entry.FilterRuleID = &ruleID
+		entry.FilterTermID = &termID
+	}
+	return entry
 }
 
 // parseCategories parses a comma-separated category string into a bitmask.
