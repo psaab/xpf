@@ -631,3 +631,198 @@ fn refused_materialize_acquires_no_persistent_hold_19153() {
     );
     assert_eq!(sessions.persistent_lease_hold_for(&captured.key), Some(owner_hold));
 }
+
+/// #19868: a declined install-table purge deletes the local replica row while
+/// preserving shared authority, BPF state, and Close silence — it MUST release
+/// THIS retiring replica's exact recorded persistent inbound hold (one
+/// decrement on the granting allocator/incarnation) and MUST NOT decrement a
+/// same-key reminted lease incarnation.
+#[test]
+fn declined_install_table_purge_releases_replica_persistent_hold_19868() {
+    use crate::afxdp::types::{RuntimeView, RuntimeViewChannel, ValidationState};
+
+    let fixture = lease_fixture(NOW_NS);
+    let owner_hold = acquire_owner_hold(&fixture, NOW_NS + 2);
+    let mut captured = shared_entry_with_owner_hold(&fixture, owner_hold);
+    captured.decision.install_table_domain = 7001;
+    captured.decision.install_table_check = 7002;
+
+    let shared_sessions = Arc::new(crate::afxdp::ShardedSharedSessions::new());
+    let shared_nat_sessions = Arc::new(std::sync::Mutex::new(FastMap::default()));
+    let shared_forward_wire_sessions = Arc::new(std::sync::Mutex::new(FastMap::default()));
+    let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
+
+    // Seed shared authority so materialize succeeds and acquires the replica's
+    // independent inbound reference (inbound_count: 1 -> 2).
+    publish_shared_session(
+        &shared_sessions,
+        &shared_nat_sessions,
+        &shared_forward_wire_sessions,
+        &shared_owner_rg_indexes,
+        &captured,
+    );
+    let mut sessions = SessionTable::new();
+    let install_failed = materialize_against(
+        &mut sessions,
+        &shared_sessions,
+        captured.clone(),
+        &fixture.forwarding,
+        NOW_NS + 3,
+    );
+    assert!(!install_failed, "replica materialize must succeed");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions.persistent_lease_hold_for(&captured.key), Some(owner_hold));
+    assert_eq!(inbound_count(&fixture), 2, "owner + replica hold");
+
+    // Replace the shared row with a different install-table stamp so the
+    // forward purge fence returns SharedRemoval::Declined.
+    let mut survivor = captured.clone();
+    survivor.decision.install_table_domain = 9001;
+    survivor.decision.install_table_check = 9002;
+    publish_shared_session(
+        &shared_sessions,
+        &shared_nat_sessions,
+        &shared_forward_wire_sessions,
+        &shared_owner_rg_indexes,
+        &survivor,
+    );
+
+    let channel = RuntimeViewChannel::default();
+    channel.publish(Arc::new(RuntimeView::new(
+        ValidationState::default(),
+        Arc::new(fixture.forwarding.clone()),
+    )));
+    let reader = channel.reader();
+
+    let removed = super::install_table_purge::teardown_purge_forward(
+        &mut sessions,
+        SteeringMap::unshared_for_test(-1),
+        -1,
+        -1,
+        &shared_sessions,
+        &shared_nat_sessions,
+        &shared_forward_wire_sessions,
+        &shared_owner_rg_indexes,
+        &fixture.forwarding,
+        &reader,
+        &captured.key,
+        &captured.decision,
+        &captured.metadata,
+        SessionOrigin::SyncImport,
+        NOW_NS + 4,
+        1,
+    );
+    assert!(!removed, "mismatched stamp must decline shared removal");
+    assert_eq!(sessions.len(), 0, "local replica row must be removed");
+    assert_eq!(
+        inbound_count(&fixture),
+        1,
+        "declined purge must release exactly this replica's hold, leaving owner intact"
+    );
+    assert!(
+        shared_sessions
+            .lock()
+            .expect("shared map")
+            .get(&captured.key)
+            .is_some_and(|e| e.decision.install_table_domain == 9001),
+        "fenced shared survivor must remain untouched"
+    );
+    assert!(
+        sessions.drain_deltas(64).is_empty(),
+        "declined purge must emit no Close delta"
+    );
+
+    // Part 2: stale hold on declined purge MUST NOT decrement a same-key reminted lease.
+    assert!(release_recorded_persistent_inbound_hold(
+        &fixture.forwarding.source_nat_rules,
+        owner_hold,
+        NOW_NS + 5,
+    ));
+    assert_eq!(inbound_count(&fixture), 0);
+
+    let allocator = &fixture.forwarding.source_nat_rules[0].pool_allocator;
+    const SMALL_POOL_REUSE_DELAY_NS: u64 = 60_000_000_000;
+    let reclaim_ns = NOW_NS + 5_000_000_000;
+    assert_eq!(allocator.debug_gc_expired_chunked(reclaim_ns, 1), 1);
+    let remint_ns = reclaim_ns + SMALL_POOL_REUSE_DELAY_NS + 1;
+    let mut counter = None;
+    let reminted_nat = match match_source_nat_result_for_tuple(
+        &fixture.forwarding.iface_nat_allocators,
+        &fixture.forwarding.source_nat_rules,
+        &NatScopeCtx::default(),
+        "lan",
+        "wan",
+        INTERNAL_IP,
+        REMOTE_IP,
+        Some(PROTO_TCP),
+        INTERNAL_PORT,
+        REMOTE_PORT,
+        None,
+        None,
+        remint_ns,
+        false,
+        false,
+        NatHolder::Untracked,
+        &mut counter,
+    ) {
+        crate::nat::SourceNatLookup::Matched(nat) => nat,
+        other => panic!("same-flow remint failed: {other:?}"),
+    };
+    let new_hold = allocator
+        .acquire_persistent_inbound_with_hold(fixture.source_key, remint_ns + 1)
+        .expect("reminted lease hold");
+    assert_ne!(new_hold.incarnation, owner_hold.incarnation);
+    assert_eq!(inbound_count(&fixture), 1);
+
+    // Install a retiring local row carrying the STALE owner_hold and decline its purge.
+    assert!(sessions.install_with_protocol_with_origin(
+        captured.key.clone(),
+        captured.decision,
+        captured.metadata.clone(),
+        SessionOrigin::SyncImport,
+        remint_ns + 2,
+        PROTO_TCP,
+        0x18,
+    ));
+    sessions.set_persistent_lease_hold(&captured.key, Some(owner_hold));
+    let removed_stale = super::install_table_purge::teardown_purge_forward(
+        &mut sessions,
+        SteeringMap::unshared_for_test(-1),
+        -1,
+        -1,
+        &shared_sessions,
+        &shared_nat_sessions,
+        &shared_forward_wire_sessions,
+        &shared_owner_rg_indexes,
+        &fixture.forwarding,
+        &reader,
+        &captured.key,
+        &captured.decision,
+        &captured.metadata,
+        SessionOrigin::SyncImport,
+        remint_ns + 3,
+        1,
+    );
+    assert!(!removed_stale);
+    assert_eq!(sessions.len(), 0);
+    assert_eq!(
+        inbound_count(&fixture),
+        1,
+        "stale hold on declined purge must NOT decrement a same-key reminted lease"
+    );
+
+    // Cleanup reminted lease.
+    assert!(release_recorded_persistent_inbound_hold(
+        &fixture.forwarding.source_nat_rules,
+        new_hold,
+        remint_ns + 4,
+    ));
+    release_source_nat_allocation(
+        &fixture.forwarding.iface_nat_allocators,
+        &fixture.forwarding.source_nat_rules,
+        &fixture.outbound_key,
+        reminted_nat,
+        false,
+        remint_ns + 5,
+    );
+}

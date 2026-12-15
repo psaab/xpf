@@ -356,10 +356,20 @@ pub(in crate::afxdp) fn teardown_purge_forward(
     let close_snapshot = sessions.close_snapshot_for(key).unwrap_or_default();
     let closed_id = sessions.session_id_for(key);
     let persistent_hold_16615 = sessions.take_persistent_lease_hold(key);
-    // A declined fence preserves shared authority; do not release NAT or
-    // delete BPF state that may still serve the replacement incarnation.
-    // No Close delta is emitted here, so retire any local sibling counters.
+    // A declined fence preserves shared authority; do not release broad NAT
+    // reservations or delete BPF state that may still serve the replacement
+    // incarnation. Still release THIS retiring replica's exact recorded
+    // persistent inbound hold (incarnation-checked) so the reference is never
+    // orphaned (#19868). No Close delta is emitted here, so retire any local
+    // sibling counters.
     if matches!(removed, SharedRemoval::Declined) {
+        if let Some(hold) = persistent_hold_16615 {
+            crate::nat::release_recorded_persistent_inbound_hold(
+                &forwarding.source_nat_rules,
+                hold,
+                now_ns,
+            );
+        }
         sessions.delete_retiring_sibling_counters(key);
         shared_sessions.clear_materialized_worker_for_incarnation(key, worker_id, closed_id);
         return false;
@@ -483,8 +493,17 @@ fn teardown_purge_companion(
     let closed_companion_id = sessions.session_id_for(companion_key);
     let companion_persistent_hold_16615 = sessions.take_persistent_lease_hold(companion_key);
     sessions.delete_retiring_sibling_counters(companion_key);
-    // A declined linkage fence preserves a newer companion incarnation.
+    // A declined linkage fence preserves a newer companion incarnation, while
+    // still releasing any exact recorded persistent hold owned by this local
+    // retiring row (#19868).
     if matches!(removed, SharedRemoval::Declined) {
+        if let Some(hold) = companion_persistent_hold_16615 {
+            crate::nat::release_recorded_persistent_inbound_hold(
+                &forwarding.source_nat_rules,
+                hold,
+                now_ns,
+            );
+        }
         return;
     }
     crate::nat::release_source_nat_allocation_for_worker_with_hold(
