@@ -3997,6 +3997,11 @@ type GetSessionsRequest struct {
 	PageSize      int32  `protobuf:"varint,14,opt,name=page_size,json=pageSize,proto3" json:"page_size,omitempty"`                 // max entries per page; 0 = use limit/offset path
 	NoEnrich      bool   `protobuf:"varint,15,opt,name=no_enrich,json=noEnrich,proto3" json:"no_enrich,omitempty"`                 // skip reverse-entry merge & app name resolution
 	SourceNatPool string `protobuf:"bytes,16,opt,name=source_nat_pool,json=sourceNatPool,proto3" json:"source_nat_pool,omitempty"` // filter by source NAT pool name (translated source in pool)
+	// #19949: opt out of the exact full-table total census on cursor-paged
+	// requests (e.g. continuation pages after page 1 already captured total).
+	// Default false preserves exact totals on every page; when true on a cursor
+	// page, total is 0 and total_omitted is true.
+	SkipTotal     bool `protobuf:"varint,17,opt,name=skip_total,json=skipTotal,proto3" json:"skip_total,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4143,6 +4148,13 @@ func (x *GetSessionsRequest) GetSourceNatPool() string {
 	return ""
 }
 
+func (x *GetSessionsRequest) GetSkipTotal() bool {
+	if x != nil {
+		return x.SkipTotal
+	}
+	return false
+}
+
 type GetSessionsResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Total         int32                  `protobuf:"varint,1,opt,name=total,proto3" json:"total,omitempty"` // exact count of filter-matching (forward-only) sessions; unfiltered uses the lightweight session count (#5034 — was -1 sentinel when filtered)
@@ -4163,8 +4175,12 @@ type GetSessionsResponse struct {
 	// UNSPECIFIED already means ("not evaluated / older server"). A reader must
 	// therefore treat UNSPECIFIED as "this server does not report it", never as
 	// an outcome.
-	PeerStatus    PeerFetchStatus `protobuf:"varint,8,opt,name=peer_status,json=peerStatus,proto3,enum=xpf.v1.PeerFetchStatus" json:"peer_status,omitempty"`
-	PeerError     string          `protobuf:"bytes,9,opt,name=peer_error,json=peerError,proto3" json:"peer_error,omitempty"`
+	PeerStatus PeerFetchStatus `protobuf:"varint,8,opt,name=peer_status,json=peerStatus,proto3,enum=xpf.v1.PeerFetchStatus" json:"peer_status,omitempty"`
+	PeerError  string          `protobuf:"bytes,9,opt,name=peer_error,json=peerError,proto3" json:"peer_error,omitempty"`
+	// #19949: true when the server omitted the exact full-table total census
+	// because the caller set skip_total = true. When true, total == 0 does not
+	// indicate an empty table.
+	TotalOmitted  bool `protobuf:"varint,10,opt,name=total_omitted,json=totalOmitted,proto3" json:"total_omitted,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4260,6 +4276,13 @@ func (x *GetSessionsResponse) GetPeerError() string {
 		return x.PeerError
 	}
 	return ""
+}
+
+func (x *GetSessionsResponse) GetTotalOmitted() bool {
+	if x != nil {
+		return x.TotalOmitted
+	}
+	return false
 }
 
 type SessionEntry struct {
@@ -11337,7 +11360,7 @@ const file_xpf_proto_rawDesc = "" +
 	"\x13source_asn_excluded\x18! \x01(\bR\x11sourceAsnExcluded\x128\n" +
 	"\x18destination_asn_excluded\x18\" \x01(\bR\x16destinationAsnExcludedB\f\n" +
 	"\n" +
-	"_policy_id\"\x9e\x04\n" +
+	"_policy_id\"\xbd\x04\n" +
 	"\x12GetSessionsRequest\x12\x14\n" +
 	"\x05limit\x18\x01 \x01(\x05R\x05limit\x12\x16\n" +
 	"\x06offset\x18\x02 \x01(\x05R\x06offset\x12\x12\n" +
@@ -11357,7 +11380,9 @@ const file_xpf_proto_rawDesc = "" +
 	"page_token\x18\r \x01(\tR\tpageToken\x12\x1b\n" +
 	"\tpage_size\x18\x0e \x01(\x05R\bpageSize\x12\x1b\n" +
 	"\tno_enrich\x18\x0f \x01(\bR\bnoEnrich\x12&\n" +
-	"\x0fsource_nat_pool\x18\x10 \x01(\tR\rsourceNatPool\"\xd6\x02\n" +
+	"\x0fsource_nat_pool\x18\x10 \x01(\tR\rsourceNatPool\x12\x1d\n" +
+	"\n" +
+	"skip_total\x18\x11 \x01(\bR\tskipTotal\"\xfb\x02\n" +
 	"\x13GetSessionsResponse\x12\x14\n" +
 	"\x05total\x18\x01 \x01(\x05R\x05total\x12\x14\n" +
 	"\x05limit\x18\x02 \x01(\x05R\x05limit\x12\x16\n" +
@@ -11369,7 +11394,9 @@ const file_xpf_proto_rawDesc = "" +
 	"\vpeer_status\x18\b \x01(\x0e2\x17.xpf.v1.PeerFetchStatusR\n" +
 	"peerStatus\x12\x1d\n" +
 	"\n" +
-	"peer_error\x18\t \x01(\tR\tpeerError\"\xf0\a\n" +
+	"peer_error\x18\t \x01(\tR\tpeerError\x12#\n" +
+	"\rtotal_omitted\x18\n" +
+	" \x01(\bR\ftotalOmitted\"\xf0\a\n" +
 	"\fSessionEntry\x12\x19\n" +
 	"\bsrc_addr\x18\x01 \x01(\tR\asrcAddr\x12\x19\n" +
 	"\bdst_addr\x18\x02 \x01(\tR\adstAddr\x12\x19\n" +

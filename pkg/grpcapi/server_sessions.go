@@ -316,7 +316,7 @@ func (s *Server) getSessionsCursor(ctx context.Context, req *pb.GetSessionsReque
 				Sessions:      all,
 				NextPageToken: encodePageTokenV4(lastV4Key),
 			}
-			if err := s.setSessionsTotal(ctx, resp, filter); err != nil {
+			if err := s.populateSessionsTotal(ctx, req, resp, filter); err != nil {
 				return nil, err
 			}
 			s.setSessionsNodeID(resp)
@@ -376,7 +376,7 @@ func (s *Server) getSessionsCursor(ctx context.Context, req *pb.GetSessionsReque
 				Sessions:      all,
 				NextPageToken: encodePageTokenV6(lastV6Key),
 			}
-			if err := s.setSessionsTotal(ctx, resp, filter); err != nil {
+			if err := s.populateSessionsTotal(ctx, req, resp, filter); err != nil {
 				return nil, err
 			}
 			s.setSessionsNodeID(resp)
@@ -393,7 +393,7 @@ func (s *Server) getSessionsCursor(ctx context.Context, req *pb.GetSessionsReque
 		Sessions: all,
 		// NextPageToken is empty — no more data.
 	}
-	if err := s.setSessionsTotal(ctx, resp, filter); err != nil {
+	if err := s.populateSessionsTotal(ctx, req, resp, filter); err != nil {
 		return nil, err
 	}
 	s.setSessionsNodeID(resp)
@@ -422,6 +422,15 @@ func (s *Server) getSessionsCursor(ctx context.Context, req *pb.GetSessionsReque
 // fails the RPC rather than surfacing as a successful under-count, matching
 // the #2469 discipline for the page-iteration scans above.
 // Cancellation aborts a partial count and skips the second full-table walk.
+func (s *Server) populateSessionsTotal(ctx context.Context, req *pb.GetSessionsRequest, resp *pb.GetSessionsResponse, f *sessionFilter) error {
+	if req.GetSkipTotal() {
+		resp.Total = 0
+		resp.TotalOmitted = true
+		return nil
+	}
+	return s.setSessionsTotal(ctx, resp, f)
+}
+
 func (s *Server) setSessionsTotal(ctx context.Context, resp *pb.GetSessionsResponse, f *sessionFilter) error {
 	if err := ctx.Err(); err != nil {
 		return status.FromContextError(err).Err()
@@ -860,15 +869,7 @@ func (s *Server) fetchPeerSessions(ctx context.Context, req *pb.GetSessionsReque
 	client := pb.NewBpfrxServiceClient(conn)
 	peerCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	// Forward all filters but NOT include_peer — prevents recursion.
-	peerReq := selectorFromSessions(req)
-	peerReq.Limit = req.Limit
-	peerReq.Offset = req.Offset
-	// Do NOT forward PageToken to peer — tokens encode local BPF map
-	// keys and are meaningless on a different node's keyspace. Peer
-	// always returns its full (first-page) result set.
-	peerReq.PageSize = req.PageSize
-	peerReq.NoEnrich = req.NoEnrich
+	peerReq := buildPeerSessionsRequest(req)
 	peerResp, err := client.GetSessions(peerCtx, peerReq)
 	if err != nil {
 		slog.Warn("failed to fetch peer sessions", "err", err)
@@ -926,6 +927,20 @@ func (s *Server) fetchPeerSessions(ctx context.Context, req *pb.GetSessionsReque
 // authenticated peer dial, neither of which is reachable from a unit test.
 // Replacing this call with a bare `resp.Peer = peerResp` would not be caught
 // here.
+func buildPeerSessionsRequest(req *pb.GetSessionsRequest) *pb.GetSessionsRequest {
+	// Forward all filters but NOT include_peer — prevents recursion.
+	peerReq := selectorFromSessions(req)
+	peerReq.Limit = req.Limit
+	peerReq.Offset = req.Offset
+	// Do NOT forward PageToken to peer — tokens encode local BPF map
+	// keys and are meaningless on a different node's keyspace. Peer
+	// always returns its full (first-page) result set.
+	peerReq.PageSize = req.PageSize
+	peerReq.NoEnrich = req.NoEnrich
+	peerReq.SkipTotal = req.SkipTotal
+	return peerReq
+}
+
 func attachPeerSessions(resp, peerResp *pb.GetSessionsResponse) {
 	sanitizePeerPolicyNames(peerResp)
 	resp.Peer = peerResp

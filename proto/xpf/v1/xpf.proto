@@ -615,6 +615,11 @@ message GetSessionsRequest {
   int32 page_size = 14;           // max entries per page; 0 = use limit/offset path
   bool no_enrich = 15;            // skip reverse-entry merge & app name resolution
   string source_nat_pool = 16;    // filter by source NAT pool name (translated source in pool)
+  // #19949: opt out of the exact full-table total census on cursor-paged
+  // requests (e.g. continuation pages after page 1 already captured total).
+  // Default false preserves exact totals on every page; when true on a cursor
+  // page, total is 0 and total_omitted is true.
+  bool skip_total = 17;
 }
 message GetSessionsResponse {
   int32 total = 1;                  // exact count of filter-matching (forward-only) sessions; unfiltered uses the lightweight session count (#5034 — was -1 sentinel when filtered)
@@ -637,6 +642,10 @@ message GetSessionsResponse {
   // an outcome.
   PeerFetchStatus peer_status = 8;
   string peer_error = 9;
+  // #19949: true when the server omitted the exact full-table total census
+  // because the caller set skip_total = true. When true, total == 0 does not
+  // indicate an empty table.
+  bool total_omitted = 10;
 }
 message SessionEntry {
   string src_addr = 1;

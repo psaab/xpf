@@ -158,9 +158,7 @@ func (s *Server) sessionsHandler(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid page_size: "+r.URL.Query().Get("page_size"))
 		return
 	}
-	if pageSize > 10000 {
-		pageSize = 10000
-	}
+	pageSize = normalizeSessionPageSize(pageSize)
 	if pageSize > 0 {
 		if iterDP, cursorOK := s.dpProbe().(sessionCursorIterator); cursorOK {
 			s.sessionsCursor(w, r, iterDP, &q, view, pageSize)
@@ -180,14 +178,15 @@ func (s *Server) sessionsHandler(w http.ResponseWriter, r *http.Request) {
 // list as success (#2469). Rows are enriched and reverse-counter-merged
 // identically to the cursor path (#3419).
 func (s *Server) sessionsOffset(w http.ResponseWriter, r *http.Request, q *sessionQuery, view sessionView) {
-	limit, ok := queryIntStrict(r, "limit", 100)
+	limit, ok := queryIntStrict(r, "limit", defaultSessionLimit)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid limit: "+r.URL.Query().Get("limit"))
 		return
 	}
-	if limit > 10000 {
-		limit = 10000
-	}
+	// #19948: normalize zero and out-of-range limits ONCE using the same
+	// default-100 / 10000-ceiling rule as gRPC getSessionsLegacy so local
+	// accumulation and peer fan-out always apply the exact same bound.
+	limit = normalizeSessionLimit(limit)
 	offset, ok := queryIntStrict(r, "offset", 0)
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid offset: "+r.URL.Query().Get("offset"))
@@ -516,7 +515,7 @@ func (s *Server) writeSessionList(w http.ResponseWriter, r *http.Request, resp S
 			// operator cannot tell from a peer that genuinely has no
 			// sessions. The summary and zone-pair surfaces already do this;
 			// the list surface was the one that did not.
-			pr, err := svc.PeerSessions(r.Context(), peerSessionsRequest(r))
+			pr, err := svc.PeerSessions(r.Context(), peerSessionsRequestWithBound(r, resp.Limit, resp.PageSize))
 			if err != nil {
 				resp.PeerStatus = peerFetchErrorStatus(err)
 				resp.PeerError = err.Error()
@@ -571,12 +570,43 @@ func sessionFirstPage(r *http.Request) bool {
 	return true
 }
 
+const (
+	defaultSessionLimit = 100
+	maxSessionPageBound = 10000
+)
+
+func normalizeSessionLimit(raw int) int {
+	if raw <= 0 {
+		return defaultSessionLimit
+	}
+	if raw > maxSessionPageBound {
+		return maxSessionPageBound
+	}
+	return raw
+}
+
+func normalizeSessionPageSize(raw int) int {
+	if raw <= 0 {
+		return 0
+	}
+	if raw > maxSessionPageBound {
+		return maxSessionPageBound
+	}
+	return raw
+}
+
 // peerSessionsRequest maps the REST session filter query parameters onto a
-// protobuf GetSessionsRequest with IncludePeer set, so the peer applies the
-// SAME filters the local list did. Values are read leniently — the caller has
-// already validated them (buildSessionQuery / the include_peer guard) before a
-// peer fetch is attempted, and the peer re-validates on its own surface.
+// protobuf GetSessionsRequest with IncludePeer set, normalizing pagination
+// bounds before int32 conversion (#4920, #19948).
 func peerSessionsRequest(r *http.Request) *pb.GetSessionsRequest {
+	return peerSessionsRequestWithBound(r, 0, 0)
+}
+
+// peerSessionsRequestWithBound constructs the peer GetSessionsRequest using the
+// already-normalized effective local pagination bound (limit or pageSize) so
+// local and peer walks always apply the exact same bound without re-parsing or
+// narrowing raw query integers (#19948).
+func peerSessionsRequestWithBound(r *http.Request, limit, pageSize int) *pb.GetSessionsRequest {
 	q := r.URL.Query()
 	req := &pb.GetSessionsRequest{
 		IncludePeer:       true,
@@ -599,21 +629,17 @@ func peerSessionsRequest(r *http.Request) *pb.GetSessionsRequest {
 	if b, err := strconv.ParseBool(q.Get("nat_only")); err == nil {
 		req.NatOnly = b
 	}
-	if l, err := strconv.Atoi(q.Get("limit")); err == nil && l > 0 {
-		req.Limit = int32(l)
-	}
-	// Forward cursor-mode page_size so the peer fan-out honors the SAME page
-	// bound the local list did (#4920). A cursor-mode REST caller sends
-	// page_size WITHOUT limit; without this the peer gRPC request carried
-	// Limit==0 AND PageSize==0, so getSessionsLegacy defaulted the peer list to
-	// 100 sessions and the first REST page attached at most 100 peer sessions —
-	// silently undercounting the peer whenever it held >100 sessions. The value
-	// is read leniently (the caller validated page_size via queryIntStrict
-	// before a peer fetch is attempted); the peer's gRPC surface re-clamps it to
-	// the 10000 ceiling. page_token is intentionally NOT forwarded — tokens
-	// encode node-local map keys and the peer fetch only runs on the first page.
-	if p, err := strconv.Atoi(q.Get("page_size")); err == nil && p > 0 {
-		req.PageSize = int32(p)
+	switch {
+	case pageSize > 0:
+		req.PageSize = int32(normalizeSessionPageSize(pageSize))
+	case limit > 0:
+		req.Limit = int32(normalizeSessionLimit(limit))
+	default:
+		if p, err := strconv.Atoi(q.Get("page_size")); err == nil && p > 0 {
+			req.PageSize = int32(normalizeSessionPageSize(p))
+		} else if l, err := strconv.Atoi(q.Get("limit")); err == nil && l >= 0 {
+			req.Limit = int32(normalizeSessionLimit(l))
+		}
 	}
 	return req
 }

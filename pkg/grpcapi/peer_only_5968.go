@@ -184,6 +184,7 @@ func (s *Server) PeerSessions(ctx context.Context, req *pb.GetSessionsRequest) (
 		peerReq.PageSize = req.PageSize
 		peerReq.PageToken = req.PageToken
 		peerReq.NoEnrich = req.NoEnrich
+		peerReq.SkipTotal = req.SkipTotal
 	}
 
 	resp := &pb.GetSessionsResponse{}
