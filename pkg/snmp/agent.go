@@ -861,6 +861,12 @@ type ifSnapshot struct {
 	loaded bool
 	data   []IfData
 
+	// byIndex lazily maps IfIndex -> first matching row index in data for O(1)
+	// ifTable/ifXTable value lookups per PDU (#19962), preserving first-match
+	// semantics without loading interfaces for system-only requests.
+	byIndex      map[int]int
+	byIndexBuilt bool
+
 	// oids is the full MIB view for this PDU in lexicographic order —
 	// staticOIDs, then every ifTable cell, then every ifXTable cell — built
 	// once on first use and binary-searched by findNextOIDSnap (#6597).
@@ -887,6 +893,29 @@ func (s *ifSnapshot) get() []IfData {
 		s.loaded = true
 	}
 	return s.data
+}
+
+// lookup returns the first IfData row matching ifIdx in O(1) time after lazily
+// indexing the snapshot once per PDU (#19962). System-only and ifNumber-only
+// requests never invoke lookup and pay zero indexing cost.
+func (s *ifSnapshot) lookup(ifIdx int) *IfData {
+	if !s.byIndexBuilt {
+		ifaces := s.get()
+		if len(ifaces) > 0 {
+			s.byIndex = make(map[int]int, len(ifaces))
+			for i := range ifaces {
+				if _, exists := s.byIndex[ifaces[i].IfIndex]; !exists {
+					s.byIndex[ifaces[i].IfIndex] = i
+				}
+			}
+		}
+		s.byIndexBuilt = true
+	}
+	idx, ok := s.byIndex[ifIdx]
+	if !ok {
+		return nil
+	}
+	return &s.data[idx]
 }
 
 // prewarmForGET loads snap ahead of GET/GETNEXT varbinds when any OID touches
@@ -2087,7 +2116,7 @@ func (a *Agent) getOIDValueSnap(oid []int, snap *ifSnapshot) ([]byte, byte) {
 	if len(oid) == len(oidIfTablePrefix)+2 && oidHasPrefix(oid, oidIfTablePrefix) {
 		col := oid[len(oidIfTablePrefix)]
 		ifIdx := oid[len(oidIfTablePrefix)+1]
-		val, tag := getIfTableValue(col, ifIdx, snap.get())
+		val, tag := getIfTableValueForIface(col, snap.lookup(ifIdx))
 		if val == nil {
 			return nil, oidAbsenceTag(oid)
 		}
@@ -2098,7 +2127,7 @@ func (a *Agent) getOIDValueSnap(oid []int, snap *ifSnapshot) ([]byte, byte) {
 	if len(oid) == len(oidIfXTablePrefix)+2 && oidHasPrefix(oid, oidIfXTablePrefix) {
 		col := oid[len(oidIfXTablePrefix)]
 		ifIdx := oid[len(oidIfXTablePrefix)+1]
-		val, tag := getIfXTableValue(col, ifIdx, snap.get())
+		val, tag := getIfXTableValueForIface(col, snap.lookup(ifIdx))
 		if val == nil {
 			return nil, oidAbsenceTag(oid)
 		}
@@ -2112,13 +2141,15 @@ func (a *Agent) getOIDValueSnap(oid []int, snap *ifSnapshot) ([]byte, byte) {
 // served from the caller's per-PDU interface snapshot (#4013) rather than a
 // fresh netlink dump.
 func getIfTableValue(col, ifIdx int, ifaces []IfData) ([]byte, byte) {
-	var iface *IfData
 	for i := range ifaces {
 		if ifaces[i].IfIndex == ifIdx {
-			iface = &ifaces[i]
-			break
+			return getIfTableValueForIface(col, &ifaces[i])
 		}
 	}
+	return nil, 0
+}
+
+func getIfTableValueForIface(col int, iface *IfData) ([]byte, byte) {
 	if iface == nil {
 		return nil, 0
 	}
@@ -2173,13 +2204,15 @@ func getIfTableValue(col, ifIdx int, ifaces []IfData) ([]byte, byte) {
 // ifIndex, served from the caller's per-PDU interface snapshot (#4013) rather
 // than a fresh netlink dump.
 func getIfXTableValue(col, ifIdx int, ifaces []IfData) ([]byte, byte) {
-	var iface *IfData
 	for i := range ifaces {
 		if ifaces[i].IfIndex == ifIdx {
-			iface = &ifaces[i]
-			break
+			return getIfXTableValueForIface(col, &ifaces[i])
 		}
 	}
+	return nil, 0
+}
+
+func getIfXTableValueForIface(col int, iface *IfData) ([]byte, byte) {
 	if iface == nil {
 		return nil, 0
 	}
