@@ -289,6 +289,7 @@ fn resolve_trace_interface_scope(guard: &ServerState, iface: &str) -> (Vec<i32>,
     )
 }
 
+#[cfg(test)]
 fn interface_name_for_ifindex(guard: &ServerState, ifindex: i32) -> String {
     if ifindex <= 0 {
         return String::new();
@@ -322,6 +323,131 @@ fn interface_name_for_ifindex(guard: &ServerState, ifindex: i32) -> String {
     format!("ifindex:{ifindex}")
 }
 
+/// Response-local borrowed inventory index for O(inventory + records) trace and
+/// capture label rendering under the `ServerState` guard (#19865).
+///
+/// Preserves exact precedence:
+///   1. direct `interfaces` row (`name`, or `linux_name` if `name` is empty)
+///   2. parent `interfaces` row (`parent_linux_name`)
+///   3. `bridge_domains` IRB row (`routing_interface`)
+///   4. `status.bindings` row (`interface`)
+///   5. numeric fallback (`"ifindex:{id}"` / `"zone:{id}"`), cached per distinct ID.
+struct ResponseInventoryIndex<'a> {
+    interfaces: rustc_hash::FxHashMap<i32, &'a str>,
+    zones: rustc_hash::FxHashMap<u32, &'a str>,
+    unknown_interfaces: rustc_hash::FxHashMap<i32, String>,
+    unknown_zones: rustc_hash::FxHashMap<u32, String>,
+    #[cfg(test)]
+    inventory_builds: usize,
+    #[cfg(test)]
+    unknown_iface_formats: usize,
+    #[cfg(test)]
+    unknown_zone_formats: usize,
+}
+
+impl<'a> ResponseInventoryIndex<'a> {
+    fn build(guard: &'a ServerState) -> Self {
+        let (iface_cap, zone_cap) = match guard.snapshot.as_ref() {
+            Some(snap) => (
+                snap.interfaces
+                    .len()
+                    .saturating_add(snap.bridge_domains.len())
+                    .saturating_add(guard.status.bindings.len()),
+                snap.zones.len(),
+            ),
+            None => (guard.status.bindings.len(), 0),
+        };
+        let mut interfaces =
+            rustc_hash::FxHashMap::with_capacity_and_hasher(iface_cap, Default::default());
+        let mut zones =
+            rustc_hash::FxHashMap::with_capacity_and_hasher(zone_cap, Default::default());
+        if let Some(snap) = guard.snapshot.as_ref() {
+            for row in &snap.interfaces {
+                if row.ifindex > 0 {
+                    let label = if !row.name.is_empty() {
+                        row.name.as_str()
+                    } else {
+                        row.linux_name.as_str()
+                    };
+                    interfaces.entry(row.ifindex).or_insert(label);
+                }
+            }
+            for row in &snap.interfaces {
+                if row.parent_ifindex > 0 && !row.parent_linux_name.is_empty() {
+                    interfaces
+                        .entry(row.parent_ifindex)
+                        .or_insert(row.parent_linux_name.as_str());
+                }
+            }
+            for bd in &snap.bridge_domains {
+                if bd.irb_ifindex > 0 && !bd.routing_interface.is_empty() {
+                    interfaces
+                        .entry(bd.irb_ifindex)
+                        .or_insert(bd.routing_interface.as_str());
+                }
+            }
+            for z in &snap.zones {
+                zones.entry(z.id).or_insert(z.name.as_str());
+            }
+        }
+        for b in &guard.status.bindings {
+            if b.ifindex > 0 && !b.interface.is_empty() {
+                interfaces.entry(b.ifindex).or_insert(b.interface.as_str());
+            }
+        }
+        Self {
+            interfaces,
+            zones,
+            unknown_interfaces: rustc_hash::FxHashMap::default(),
+            unknown_zones: rustc_hash::FxHashMap::default(),
+            #[cfg(test)]
+            inventory_builds: 1,
+            #[cfg(test)]
+            unknown_iface_formats: 0,
+            #[cfg(test)]
+            unknown_zone_formats: 0,
+        }
+    }
+
+    fn interface_name(&mut self, ifindex: i32) -> String {
+        if ifindex <= 0 {
+            return String::new();
+        }
+        if let Some(&label) = self.interfaces.get(&ifindex) {
+            return label.to_string();
+        }
+        self.unknown_interfaces
+            .entry(ifindex)
+            .or_insert_with(|| {
+                #[cfg(test)]
+                {
+                    self.unknown_iface_formats += 1;
+                }
+                format!("ifindex:{ifindex}")
+            })
+            .clone()
+    }
+
+    fn zone_name(&mut self, zone_id: u32) -> String {
+        if zone_id == 0 {
+            return String::new();
+        }
+        if let Some(&name) = self.zones.get(&zone_id) {
+            return name.to_string();
+        }
+        self.unknown_zones
+            .entry(zone_id)
+            .or_insert_with(|| {
+                #[cfg(test)]
+                {
+                    self.unknown_zone_formats += 1;
+                }
+                format!("zone:{zone_id}")
+            })
+            .clone()
+    }
+}
+
 fn zone_id_by_name(guard: &ServerState, zone: &str) -> Option<u32> {
     let trimmed = zone.trim();
     if trimmed.is_empty() {
@@ -335,6 +461,7 @@ fn zone_id_by_name(guard: &ServerState, zone: &str) -> Option<u32> {
     trimmed.parse::<u32>().ok().filter(|&id| id != 0)
 }
 
+#[cfg(test)]
 fn zone_name_by_id(guard: &ServerState, zone_id: u32) -> String {
     if zone_id == 0 {
         return String::new();
@@ -498,21 +625,26 @@ fn handle_capture_drain(
             return;
         }
     };
-    let packets = drained
-        .packets
-        .into_iter()
-        .map(|p| CapturePacketWire {
-            ts_sec: p.ts_sec,
-            ts_nsec: p.ts_nsec,
-            ifindex: p.ifindex,
-            interface: interface_name_for_ifindex(guard, p.ifindex),
-            queue_id: p.queue_id,
-            direction: direction_label(p.direction).to_string(),
-            link_type: p.link_type,
-            orig_len: p.orig_len,
-            data_hex: bytes_to_hex(&p.data),
-        })
-        .collect();
+    let packets = if drained.packets.is_empty() {
+        Vec::new()
+    } else {
+        let mut labels = ResponseInventoryIndex::build(guard);
+        drained
+            .packets
+            .into_iter()
+            .map(|p| CapturePacketWire {
+                ts_sec: p.ts_sec,
+                ts_nsec: p.ts_nsec,
+                ifindex: p.ifindex,
+                interface: labels.interface_name(p.ifindex),
+                queue_id: p.queue_id,
+                direction: direction_label(p.direction).to_string(),
+                link_type: p.link_type,
+                orig_len: p.orig_len,
+                data_hex: bytes_to_hex(&p.data),
+            })
+            .collect()
+    };
     response.observability = Some(ObservabilityControlResponse {
         capture: Some(CaptureControlResponse {
             session_id: drained.session_id,
@@ -681,77 +813,81 @@ pub(super) fn handle_trace(
 
 fn attach_trace_snapshot(guard: &ServerState, now_ns: u64, response: &mut ControlResponse) {
     let snap = guard.afxdp.observability.trace_snapshot(now_ns);
-    let records = snap
-        .records
-        .into_iter()
-        .map(|r| {
-            let n = (r.stage_count as usize).min(r.stages.len());
-            let stages = r.stages[..n]
-                .iter()
-                .map(|s| TraceStageWire {
-                    stage: s.stage.as_str().to_string(),
-                    outcome: s.outcome.as_str().to_string(),
-                    detail_a: s.detail_a,
-                    detail_b: s.detail_b,
-                    detail_c: s.detail_c,
-                    detail_ip: ip_bytes_to_string(s.detail_ip_family, &s.detail_ip),
-                })
-                .collect();
-            TraceRecordWire {
-                seq: r.seq,
-                timestamp_ns: r.timestamp_ns,
-                worker_id: r.worker_id,
-                ingress_ifindex: r.ingress_ifindex,
-                ingress_interface: interface_name_for_ifindex(guard, r.ingress_ifindex),
-                ingress_queue: r.ingress_queue,
-                vlan_id: r.vlan_id,
-                ingress_zone: zone_name_by_id(guard, r.ingress_zone_id),
-                egress_zone: zone_name_by_id(guard, r.egress_zone_id),
-                protocol: r.protocol,
-                pkt_len: r.pkt_len,
-                src_ip: ip_bytes_to_string(r.addr_family, &r.src_ip),
-                dst_ip: ip_bytes_to_string(r.addr_family, &r.dst_ip),
-                src_port: r.src_port,
-                dst_port: r.dst_port,
-                nat_applied: r.nat_applied,
-                nat_kind: nat_kind_label(r.nat_kind),
-                nat_rule_id: r.nat_rule_id,
-                nat_src_ip: if r.nat_applied {
-                    let fam = if r.nat_src_addr_family != 0 {
-                        r.nat_src_addr_family
+    let records = if snap.records.is_empty() {
+        Vec::new()
+    } else {
+        let mut labels = ResponseInventoryIndex::build(guard);
+        snap.records
+            .into_iter()
+            .map(|r| {
+                let n = (r.stage_count as usize).min(r.stages.len());
+                let stages = r.stages[..n]
+                    .iter()
+                    .map(|s| TraceStageWire {
+                        stage: s.stage.as_str().to_string(),
+                        outcome: s.outcome.as_str().to_string(),
+                        detail_a: s.detail_a,
+                        detail_b: s.detail_b,
+                        detail_c: s.detail_c,
+                        detail_ip: ip_bytes_to_string(s.detail_ip_family, &s.detail_ip),
+                    })
+                    .collect();
+                TraceRecordWire {
+                    seq: r.seq,
+                    timestamp_ns: r.timestamp_ns,
+                    worker_id: r.worker_id,
+                    ingress_ifindex: r.ingress_ifindex,
+                    ingress_interface: labels.interface_name(r.ingress_ifindex),
+                    ingress_queue: r.ingress_queue,
+                    vlan_id: r.vlan_id,
+                    ingress_zone: labels.zone_name(r.ingress_zone_id),
+                    egress_zone: labels.zone_name(r.egress_zone_id),
+                    protocol: r.protocol,
+                    pkt_len: r.pkt_len,
+                    src_ip: ip_bytes_to_string(r.addr_family, &r.src_ip),
+                    dst_ip: ip_bytes_to_string(r.addr_family, &r.dst_ip),
+                    src_port: r.src_port,
+                    dst_port: r.dst_port,
+                    nat_applied: r.nat_applied,
+                    nat_kind: nat_kind_label(r.nat_kind),
+                    nat_rule_id: r.nat_rule_id,
+                    nat_src_ip: if r.nat_applied {
+                        let fam = if r.nat_src_addr_family != 0 {
+                            r.nat_src_addr_family
+                        } else {
+                            r.addr_family
+                        };
+                        ip_bytes_to_string(fam, &r.nat_src_ip)
                     } else {
-                        r.addr_family
-                    };
-                    ip_bytes_to_string(fam, &r.nat_src_ip)
-                } else {
-                    String::new()
-                },
-                nat_dst_ip: if r.nat_applied {
-                    let fam = if r.nat_dst_addr_family != 0 {
-                        r.nat_dst_addr_family
+                        String::new()
+                    },
+                    nat_dst_ip: if r.nat_applied {
+                        let fam = if r.nat_dst_addr_family != 0 {
+                            r.nat_dst_addr_family
+                        } else {
+                            r.addr_family
+                        };
+                        ip_bytes_to_string(fam, &r.nat_dst_ip)
                     } else {
-                        r.addr_family
-                    };
-                    ip_bytes_to_string(fam, &r.nat_dst_ip)
-                } else {
-                    String::new()
-                },
-                nat_src_port: if r.nat_applied { r.nat_src_port } else { 0 },
-                nat_dst_port: if r.nat_applied { r.nat_dst_port } else { 0 },
-                session_hit: r.session_hit,
-                session_id: r.session_id,
-                policy_id: r.policy_id,
-                fib_table_id: r.fib_table_id,
-                fib_nexthop: ip_bytes_to_string(r.fib_nexthop_family, &r.fib_nexthop_ip),
-                egress_ifindex: r.egress_ifindex,
-                egress_interface: interface_name_for_ifindex(guard, r.egress_ifindex),
-                egress_cos_queue: r.egress_cos_queue,
-                verdict: r.verdict.as_str().to_string(),
-                drop_reason: r.drop_reason.as_str().to_string(),
-                stages,
-            }
-        })
-        .collect();
+                        String::new()
+                    },
+                    nat_src_port: if r.nat_applied { r.nat_src_port } else { 0 },
+                    nat_dst_port: if r.nat_applied { r.nat_dst_port } else { 0 },
+                    session_hit: r.session_hit,
+                    session_id: r.session_id,
+                    policy_id: r.policy_id,
+                    fib_table_id: r.fib_table_id,
+                    fib_nexthop: ip_bytes_to_string(r.fib_nexthop_family, &r.fib_nexthop_ip),
+                    egress_ifindex: r.egress_ifindex,
+                    egress_interface: labels.interface_name(r.egress_ifindex),
+                    egress_cos_queue: r.egress_cos_queue,
+                    verdict: r.verdict.as_str().to_string(),
+                    drop_reason: r.drop_reason.as_str().to_string(),
+                    stages,
+                }
+            })
+            .collect()
+    };
     response.observability = Some(ObservabilityControlResponse {
         trace: Some(TraceControlResponse {
             session_id: snap.session_id,
@@ -846,519 +982,5 @@ fn attach_profile_snapshot(guard: &ServerState, now_ns: u64, response: &mut Cont
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::protocol::InterfaceSnapshot;
-
-    #[test]
-    fn capture_interface_scope_preserves_vlan_unit_and_physical_parent_19697() {
-        let rows = vec![
-            InterfaceSnapshot {
-                name: "ge-0/0/0".to_string(),
-                linux_name: "ge-0-0-0".to_string(),
-                ifindex: 5,
-                ..Default::default()
-            },
-            InterfaceSnapshot {
-                name: "ge-0/0/0.10".to_string(),
-                linux_name: "ge-0-0-0.10".to_string(),
-                parent_linux_name: "ge-0-0-0".to_string(),
-                ifindex: 10,
-                parent_ifindex: 5,
-                vlan_id: 10,
-                ..Default::default()
-            },
-            InterfaceSnapshot {
-                name: "ge-0/0/0.20".to_string(),
-                linux_name: "ge-0-0-0.20".to_string(),
-                parent_linux_name: "ge-0-0-0".to_string(),
-                ifindex: 20,
-                parent_ifindex: 5,
-                vlan_id: 20,
-                ..Default::default()
-            },
-            InterfaceSnapshot {
-                name: "ge-0/0/0.100".to_string(),
-                linux_name: "ge-0-0-0.100".to_string(),
-                parent_linux_name: "ge-0-0-0".to_string(),
-                ifindex: 100_001,
-                parent_ifindex: 5,
-                vlan_id: 100,
-                inner_vlan_id: 200,
-                outer_tpid: 0x88a8,
-                ..Default::default()
-            },
-        ];
-
-        // Named VLAN 10 unit keeps parent binding ifindex 5 (for raw AF_XDP RX)
-        // AND sets VLAN filter outer_vid=10 so VLAN 20 siblings are excluded.
-        let (ifindexes, vlan) =
-            resolve_capture_interface_scope_from_rows(&rows, &[], "ge-0-0-0.10");
-        assert!(ifindexes.contains(&10) && ifindexes.contains(&5));
-        assert!(vlan.active);
-        assert_eq!(vlan.outer_vid, 10);
-        assert_eq!(vlan.inner_vid, 0);
-        assert!(!vlan.accept_untagged);
-
-        // Named QinQ unit captures exact (0x88a8, 100, 200) tuple.
-        let (q_ifindexes, q_vlan) =
-            resolve_capture_interface_scope_from_rows(&rows, &[], "ge-0/0/0.100");
-        assert!(q_ifindexes.contains(&100_001) && q_ifindexes.contains(&5));
-        assert!(q_vlan.active);
-        assert_eq!(q_vlan.outer_vid, 100);
-        assert_eq!(q_vlan.inner_vid, 200);
-        assert_eq!(q_vlan.outer_tpid, 0x88a8);
-
-        // Physical parent port leaves VLAN filter inactive so all child units pass.
-        let (p_ifindexes, p_vlan) =
-            resolve_capture_interface_scope_from_rows(&rows, &[], "ge-0-0-0");
-        assert!(p_ifindexes.contains(&5));
-        assert!(p_ifindexes.contains(&10));
-        assert!(p_ifindexes.contains(&20));
-        assert!(!p_vlan.active);
-    }
-
-    #[test]
-    fn trace_physical_trunk_matches_all_children_independent_of_row_order_19698() {
-        let base_first = vec![
-            InterfaceSnapshot {
-                name: "ge-0/0/0".to_string(),
-                linux_name: "ge-0-0-0".to_string(),
-                ifindex: 5,
-                ..Default::default()
-            },
-            InterfaceSnapshot {
-                name: "ge-0/0/0.10".to_string(),
-                linux_name: "ge-0-0-0.10".to_string(),
-                parent_linux_name: "ge-0-0-0".to_string(),
-                ifindex: 10,
-                parent_ifindex: 5,
-                vlan_id: 10,
-                ..Default::default()
-            },
-            InterfaceSnapshot {
-                name: "ge-0/0/0.20".to_string(),
-                linux_name: "ge-0-0-0.20".to_string(),
-                parent_linux_name: "ge-0-0-0".to_string(),
-                ifindex: 20,
-                parent_ifindex: 5,
-                vlan_id: 20,
-                ..Default::default()
-            },
-        ];
-        let mut children_first = base_first.clone();
-        children_first.reverse();
-
-        for rows in [&base_first, &children_first] {
-            for query in ["ge-0/0/0", "ge-0-0-0"] {
-                let (ifindexes, parent) = resolve_trace_interface_scope_from_rows(rows, &[], query);
-                assert_eq!(parent, 5, "query={query}");
-                assert!(
-                    ifindexes.contains(&5) && ifindexes.contains(&10) && ifindexes.contains(&20)
-                );
-
-                let mut f = TraceFilter::default();
-                f.ingress_parent_ifindex = parent;
-                for (i, &idx) in ifindexes.iter().take(MAX_TRACE_IFINDEXES).enumerate() {
-                    f.ingress_ifindexes[i] = idx;
-                    f.ingress_ifindex_count = (i + 1) as u8;
-                }
-                assert!(f.matches_ingress_interface(5, 5), "untagged base");
-                assert!(f.matches_ingress_interface(10, 5), "child VLAN 10");
-                assert!(f.matches_ingress_interface(20, 5), "child VLAN 20");
-                assert!(!f.matches_ingress_interface(99, 99), "unrelated interface");
-            }
-
-            // Child-scoped request matches ONLY that child unit, never parent or sibling.
-            let (child_ifindexes, child_parent) =
-                resolve_trace_interface_scope_from_rows(rows, &[], "ge-0/0/0.10");
-            assert_eq!(child_parent, 0);
-            assert_eq!(child_ifindexes, vec![10]);
-            let mut cf = TraceFilter::default();
-            cf.ingress_ifindexes[0] = 10;
-            cf.ingress_ifindex_count = 1;
-            assert!(cf.matches_ingress_interface(10, 5));
-            assert!(!cf.matches_ingress_interface(20, 5));
-            assert!(!cf.matches_ingress_interface(5, 5));
-        }
-    }
-
-    #[test]
-    fn capture_bvi_scope_and_name_use_bridge_domains_fallback_19812() {
-        let mut snap = crate::protocol::ConfigSnapshot::default();
-        snap.bridge_domains
-            .push(crate::protocol::BridgeDomainSnapshot {
-                name: "bd100".to_string(),
-                routing_interface: "irb.100".to_string(),
-                irb_ifindex: 60100,
-                ..Default::default()
-            });
-        let guard = ServerState {
-            status: crate::protocol::ProcessStatus::default(),
-            snapshot: Some(snap),
-            afxdp: crate::afxdp::Coordinator::new(),
-            state_writer: std::sync::Arc::new(crate::state_writer::StateWriter::new()),
-            quarantined_after_panic: false,
-            snapshot_policy_mismatch_total: 0,
-        };
-
-        let (ifindexes, vlan) = resolve_capture_interface_scope(&guard, "irb.100");
-        assert_eq!(ifindexes, vec![60100]);
-        assert!(!vlan.active);
-        assert_eq!(interface_name_for_ifindex(&guard, 60100), "irb.100");
-
-        let (missing_ifindexes, _) = resolve_capture_interface_scope(&guard, "irb.999");
-        assert!(missing_ifindexes.is_empty());
-    }
-
-    #[test]
-    fn trace_zone_selection_and_labels_preserve_full_u32_in_both_orders_19862() {
-        use std::net::IpAddr;
-
-        const DEPT96: u32 = 3_747_813_571; // low16 = 6339
-        const DEPT772: u32 = 2_639_599_811; // low16 = 6339
-        const DEPT5146: u32 = 4_065_525_760; // low16 = 0
-
-        let zones_fwd = vec![
-            crate::protocol::ZoneSnapshot {
-                name: "dept96".to_string(),
-                id: DEPT96,
-                ..Default::default()
-            },
-            crate::protocol::ZoneSnapshot {
-                name: "dept772".to_string(),
-                id: DEPT772,
-                ..Default::default()
-            },
-            crate::protocol::ZoneSnapshot {
-                name: "dept5146".to_string(),
-                id: DEPT5146,
-                ..Default::default()
-            },
-        ];
-        let mut zones_rev = zones_fwd.clone();
-        zones_rev.reverse();
-
-        for zones in [&zones_fwd, &zones_rev] {
-            let mut snap = crate::protocol::ConfigSnapshot::default();
-            snap.zones = zones.clone();
-            let guard = ServerState {
-                status: crate::protocol::ProcessStatus::default(),
-                snapshot: Some(snap),
-                afxdp: crate::afxdp::Coordinator::new(),
-                state_writer: std::sync::Arc::new(crate::state_writer::StateWriter::new()),
-                quarantined_after_panic: false,
-                snapshot_policy_mismatch_total: 0,
-            };
-
-            // Full-width lookup distinguishes dept96 vs dept772 and keeps dept5146 nonzero.
-            assert_eq!(zone_id_by_name(&guard, "dept96"), Some(DEPT96));
-            assert_eq!(zone_id_by_name(&guard, "dept772"), Some(DEPT772));
-            assert_eq!(zone_id_by_name(&guard, "dept5146"), Some(DEPT5146));
-            assert_eq!(zone_id_by_name(&guard, ""), Some(0));
-
-            // Reverse name lookup labels each zone accurately regardless of snapshot order.
-            assert_eq!(zone_name_by_id(&guard, DEPT96), "dept96");
-            assert_eq!(zone_name_by_id(&guard, DEPT772), "dept772");
-            assert_eq!(zone_name_by_id(&guard, DEPT5146), "dept5146");
-            assert_eq!(zone_name_by_id(&guard, 0), "");
-
-            // Build filters and verify exact selection & wire rendering via TraceHub.
-            let mut req96 = crate::protocol::TraceControlRequest::default();
-            req96.zone = "dept96".to_string();
-            let f96 = build_trace_filter(&guard, &req96).expect("dept96 filter");
-            assert_eq!(f96.ingress_zone_id, DEPT96);
-            assert!(f96.matches(
-                10,
-                10,
-                DEPT96,
-                6,
-                IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
-                IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2)),
-                1000,
-                443,
-            ));
-            assert!(!f96.matches(
-                11,
-                11,
-                DEPT772,
-                6,
-                IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
-                IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2)),
-                1000,
-                443,
-            ));
-
-            let mut req5146 = crate::protocol::TraceControlRequest::default();
-            req5146.zone = "dept5146".to_string();
-            let f5146 = build_trace_filter(&guard, &req5146).expect("dept5146 filter");
-            assert_eq!(f5146.ingress_zone_id, DEPT5146);
-            assert!(f5146.matches(
-                12,
-                12,
-                DEPT5146,
-                6,
-                IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
-                IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2)),
-                1000,
-                443,
-            ));
-            assert!(
-                !f5146.matches(
-                    10,
-                    10,
-                    DEPT96,
-                    6,
-                    IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
-                    IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2)),
-                    1000,
-                    443,
-                ),
-                "dept5146 (low16=0) must never act as wildcard"
-            );
-
-            // Empty selector remains unrestricted match-all.
-            let f_any = build_trace_filter(
-                &guard,
-                &crate::protocol::TraceControlRequest::default(),
-            )
-            .expect("empty zone filter");
-            assert_eq!(f_any.ingress_zone_id, 0);
-            for zid in [DEPT96, DEPT772, DEPT5146] {
-                assert!(f_any.matches(
-                    10,
-                    10,
-                    zid,
-                    6,
-                    IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
-                    IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2)),
-                    1000,
-                    443,
-                ));
-            }
-
-            // End-to-end snapshot wire labels preserve distinct ingress/egress names.
-            guard.afxdp.observability.arm_trace(
-                TraceSessionConfig {
-                    filter: f_any,
-                    max_packets: 4,
-                    timeout_secs: 30,
-                },
-                10_000_000_000,
-            );
-            let mut b = guard
-                .afxdp
-                .observability
-                .maybe_start_trace_packet(
-                    10_000_001_000,
-                    0,
-                    10,
-                    10,
-                    0,
-                    0,
-                    DEPT772,
-                    6,
-                    IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
-                    IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2)),
-                    1000,
-                    443,
-                    64,
-                )
-                .expect("trace packet");
-            b.record_policy(
-                crate::afxdp::trace::TraceStageOutcome::Permit,
-                1,
-                DEPT5146,
-            );
-            assert!(guard.afxdp.observability.commit_trace(b, 10_000_002_000));
-            let mut resp = ControlResponse::default();
-            attach_trace_snapshot(&guard, 10_000_003_000, &mut resp);
-            let records = resp
-                .observability
-                .expect("observability")
-                .trace
-                .expect("trace")
-                .records;
-            assert_eq!(records.len(), 1);
-            assert_eq!(records[0].ingress_zone, "dept772");
-            assert_eq!(records[0].egress_zone, "dept5146");
-        }
-    }
-
-    #[test]
-    fn trace_zone_id_lookup_prefers_named_zones_and_rejects_zero_19862() {
-        const DEPT5146: u32 = 4_065_525_760; // low16 = 0
-        const NAMED_ZERO_ID: u32 = 0x1357_9bdf;
-        const NAMED_100_ID: u32 = 0x2468_ace0;
-
-        // 1. Without a configured zone named "0", zone="0" fails closed (never wildcard).
-        let mut snap_no_zero = crate::protocol::ConfigSnapshot::default();
-        snap_no_zero.zones.push(crate::protocol::ZoneSnapshot {
-            name: "100".to_string(),
-            id: NAMED_100_ID,
-            ..Default::default()
-        });
-        let guard_no_zero = ServerState {
-            status: crate::protocol::ProcessStatus::default(),
-            snapshot: Some(snap_no_zero),
-            afxdp: crate::afxdp::Coordinator::new(),
-            state_writer: std::sync::Arc::new(crate::state_writer::StateWriter::new()),
-            quarantined_after_panic: false,
-            snapshot_policy_mismatch_total: 0,
-        };
-        assert_eq!(zone_id_by_name(&guard_no_zero, "0"), None);
-        let mut req_zero = crate::protocol::TraceControlRequest::default();
-        req_zero.zone = "0".to_string();
-        assert!(
-            build_trace_filter(&guard_no_zero, &req_zero).is_err(),
-            "explicit zone=\"0\" must fail closed rather than acting as wildcard"
-        );
-        // Configured numeric-named zone "100" resolves to its StableZoneID, not raw 100.
-        assert_eq!(zone_id_by_name(&guard_no_zero, "100"), Some(NAMED_100_ID));
-        // Explicit nonzero numeric u32 ID string (including low16 == 0) still resolves.
-        assert_eq!(
-            zone_id_by_name(&guard_no_zero, &DEPT5146.to_string()),
-            Some(DEPT5146)
-        );
-        assert_eq!(zone_id_by_name(&guard_no_zero, "42"), Some(42));
-        // Empty selector remains the sole wildcard case.
-        assert_eq!(zone_id_by_name(&guard_no_zero, ""), Some(0));
-
-        // 2. Configured zone literally named "0" resolves to its nonzero StableZoneID.
-        let mut snap_named_zero = crate::protocol::ConfigSnapshot::default();
-        snap_named_zero.zones.push(crate::protocol::ZoneSnapshot {
-            name: "0".to_string(),
-            id: NAMED_ZERO_ID,
-            ..Default::default()
-        });
-        let guard_named_zero = ServerState {
-            status: crate::protocol::ProcessStatus::default(),
-            snapshot: Some(snap_named_zero),
-            afxdp: crate::afxdp::Coordinator::new(),
-            state_writer: std::sync::Arc::new(crate::state_writer::StateWriter::new()),
-            quarantined_after_panic: false,
-            snapshot_policy_mismatch_total: 0,
-        };
-        assert_eq!(
-            zone_id_by_name(&guard_named_zero, "0"),
-            Some(NAMED_ZERO_ID)
-        );
-
-        // 3. Configured zone named "0" with malformed id==0 fails closed (never falls through).
-        let mut snap_bad_zero = crate::protocol::ConfigSnapshot::default();
-        snap_bad_zero.zones.push(crate::protocol::ZoneSnapshot {
-            name: "100".to_string(),
-            id: 0,
-            ..Default::default()
-        });
-        let guard_bad_zero = ServerState {
-            status: crate::protocol::ProcessStatus::default(),
-            snapshot: Some(snap_bad_zero),
-            afxdp: crate::afxdp::Coordinator::new(),
-            state_writer: std::sync::Arc::new(crate::state_writer::StateWriter::new()),
-            quarantined_after_panic: false,
-            snapshot_policy_mismatch_total: 0,
-        };
-        assert_eq!(zone_id_by_name(&guard_bad_zero, "100"), None);
-    }
-
-    #[test]
-    fn trace_and_capture_share_discovery_including_bridge_domain_irb_and_binding_fallback_19864() {
-        let mut snap = crate::protocol::ConfigSnapshot::default();
-        snap.interfaces = vec![
-            InterfaceSnapshot {
-                name: "ge-0/0/0.20".to_string(),
-                linux_name: "ge-0-0-0.20".to_string(),
-                parent_linux_name: "ge-0-0-0".to_string(),
-                ifindex: 20,
-                parent_ifindex: 5,
-                vlan_id: 20,
-                ..Default::default()
-            },
-            InterfaceSnapshot {
-                name: "ge-0/0/0".to_string(),
-                linux_name: "ge-0-0-0".to_string(),
-                ifindex: 5,
-                ..Default::default()
-            },
-            InterfaceSnapshot {
-                name: "ge-0/0/0.10".to_string(),
-                linux_name: "ge-0-0-0.10".to_string(),
-                parent_linux_name: "ge-0-0-0".to_string(),
-                ifindex: 10,
-                parent_ifindex: 5,
-                vlan_id: 10,
-                ..Default::default()
-            },
-        ];
-        snap.bridge_domains
-            .push(crate::protocol::BridgeDomainSnapshot {
-                name: "bd100".to_string(),
-                routing_interface: "irb.100".to_string(),
-                irb_ifindex: 60100,
-                ..Default::default()
-            });
-        let mut status = crate::protocol::ProcessStatus::default();
-        status.bindings.push(crate::protocol::BindingStatus {
-            interface: "ens9".to_string(),
-            ifindex: 99,
-            ..Default::default()
-        });
-        let guard = ServerState {
-            status,
-            snapshot: Some(snap),
-            afxdp: crate::afxdp::Coordinator::new(),
-            state_writer: std::sync::Arc::new(crate::state_writer::StateWriter::new()),
-            quarantined_after_panic: false,
-            snapshot_policy_mismatch_total: 0,
-        };
-
-        // 1. Bridge-domain-only IRB resolves identically in both capture and trace,
-        //    and `build_trace_filter` accepts its name and matches BVI-stamped packets.
-        let (cap_irb, cap_irb_vlan) = resolve_capture_interface_scope(&guard, "irb.100");
-        let (trace_irb, trace_irb_parent) = resolve_trace_interface_scope(&guard, "irb.100");
-        assert_eq!(cap_irb, vec![60100]);
-        assert!(!cap_irb_vlan.active);
-        assert_eq!(trace_irb, vec![60100]);
-        assert_eq!(trace_irb_parent, 0);
-
-        let trace_req = TraceControlRequest {
-            interface: "irb.100".to_string(),
-            ..Default::default()
-        };
-        let trace_filter =
-            build_trace_filter(&guard, &trace_req).expect("trace must accept bridge-domain IRB");
-        assert!(trace_filter.matches_ingress_interface(60100, 5));
-        assert!(!trace_filter.matches_ingress_interface(5, 5));
-        assert!(!trace_filter.matches_ingress_interface(10, 5));
-
-        // 2. Binding-only fallback works identically across both selectors.
-        let (cap_bind, cap_bind_vlan) = resolve_capture_interface_scope(&guard, "ens9");
-        let (trace_bind, trace_bind_parent) = resolve_trace_interface_scope(&guard, "ens9");
-        assert_eq!(cap_bind, vec![99]);
-        assert!(!cap_bind_vlan.active);
-        assert_eq!(trace_bind, vec![99]);
-        assert_eq!(trace_bind_parent, 99);
-
-        // 3. Reversed/mixed row order + Junos/Linux aliases keep distinct consumer semantics:
-        //    capture retains VLAN filter + parent binding; trace retains exact child (parent=0).
-        for alias in ["ge-0/0/0.10", "ge-0-0-0.10"] {
-            let (cap_c, cap_c_vlan) = resolve_capture_interface_scope(&guard, alias);
-            assert!(cap_c.contains(&10) && cap_c.contains(&5));
-            assert!(cap_c_vlan.active && cap_c_vlan.outer_vid == 10);
-
-            let (tr_c, tr_c_parent) = resolve_trace_interface_scope(&guard, alias);
-            assert_eq!(tr_c, vec![10]);
-            assert_eq!(tr_c_parent, 0);
-        }
-        for alias in ["ge-0/0/0", "ge-0-0-0"] {
-            let (cap_p, cap_p_vlan) = resolve_capture_interface_scope(&guard, alias);
-            assert!(cap_p.contains(&5) && cap_p.contains(&10) && cap_p.contains(&20));
-            assert!(!cap_p_vlan.active);
-
-            let (tr_p, tr_p_parent) = resolve_trace_interface_scope(&guard, alias);
-            assert_eq!(tr_p_parent, 5);
-            assert!(tr_p.contains(&5) && tr_p.contains(&10) && tr_p.contains(&20));
-        }
-    }
-}
+#[path = "observability_tests.rs"]
+mod tests;
