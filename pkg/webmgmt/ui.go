@@ -17,8 +17,9 @@ const ContentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 
 // staticFiles is the closed allow-list of static assets served under /static/.
 // Keeping an explicit allow-list prevents directory listing and path traversal.
 var staticFiles = map[string]string{
-	"app.js":    "text/javascript; charset=utf-8",
-	"style.css": "text/css; charset=utf-8",
+	"app.js":      "text/javascript; charset=utf-8",
+	"features.js": "text/javascript; charset=utf-8",
+	"style.css":   "text/css; charset=utf-8",
 }
 
 // setSecurityHeaders attaches strict defense-in-depth headers to every Web UI
@@ -38,8 +39,9 @@ func ServeIndex(w http.ResponseWriter, r *http.Request) {
 	serveEmbedded(w, r, "index.html", "text/html; charset=utf-8")
 }
 
-// ServeStatic serves an allow-listed embedded static asset (style.css, app.js)
-// with strict security headers, returning 404 for anything outside the list.
+// ServeStatic serves an allow-listed embedded static asset (style.css, app.js,
+// features.js) with strict security headers, returning 404 for anything outside
+// the list.
 func ServeStatic(w http.ResponseWriter, r *http.Request, name string) {
 	ct, ok := staticFiles[name]
 	if !ok {

@@ -77,22 +77,24 @@ func TestWebUIAuthRBACAndCSP_19588(t *testing.T) {
 		return resp.StatusCode, resp.Header, string(b)
 	}
 
-	// 1. Unauthenticated requests get 401 Unauthorized across GET /, HEAD /, and GET /static/app.js.
+	// 1. Unauthenticated requests get 401 Unauthorized across GET /, HEAD /, and static JS assets.
 	for _, tc := range []struct{ method, path string }{
 		{http.MethodGet, "/"},
 		{http.MethodHead, "/"},
 		{http.MethodGet, "/static/app.js"},
+		{http.MethodGet, "/static/features.js"},
 	} {
 		if code, _, _ := doReq(tc.method, tc.path, "", ""); code != http.StatusUnauthorized {
 			t.Fatalf("unauthenticated %s %s = %d, want 401", tc.method, tc.path, code)
 		}
 	}
 
-	// 2. Authenticated user lacking PermView gets 403 Forbidden across GET /, HEAD /, and GET /static/app.js.
+	// 2. Authenticated user lacking PermView gets 403 Forbidden across GET /, HEAD /, and static JS assets.
 	for _, tc := range []struct{ method, path string }{
 		{http.MethodGet, "/"},
 		{http.MethodHead, "/"},
 		{http.MethodGet, "/static/app.js"},
+		{http.MethodGet, "/static/features.js"},
 	} {
 		if code, _, body := doReq(tc.method, tc.path, "bob", "secret-b"); code != http.StatusForbidden {
 			t.Fatalf("no-view %s %s = %d, want 403 (body=%s)", tc.method, tc.path, code, body)
@@ -107,8 +109,8 @@ func TestWebUIAuthRBACAndCSP_19588(t *testing.T) {
 	if csp := hdr.Get("Content-Security-Policy"); !strings.Contains(csp, "default-src 'self'") || !strings.Contains(csp, "object-src 'none'") {
 		t.Errorf("missing strict CSP: %q", csp)
 	}
-	if !strings.Contains(body, "/static/app.js") {
-		t.Errorf("index.html missing app.js reference")
+	if !strings.Contains(body, "/static/app.js") || !strings.Contains(body, "/static/features.js") {
+		t.Errorf("index.html missing app.js or features.js reference")
 	}
 	headCode, headHdr, headBody := doReq(http.MethodHead, "/", "alice", "secret-a")
 	if headCode != http.StatusOK || headBody != "" {
@@ -118,14 +120,21 @@ func TestWebUIAuthRBACAndCSP_19588(t *testing.T) {
 		t.Errorf("HEAD / missing strict CSP: %q", csp)
 	}
 
-	// 4. Static assets succeed for PermView and enforce CSP.
-	for _, asset := range []string{"/static/app.js", "/static/style.css"} {
+	// 4. Static assets succeed for PermView (GET + HEAD) and enforce CSP.
+	for _, asset := range []string{"/static/app.js", "/static/features.js", "/static/style.css"} {
 		c, h, _ := doReq(http.MethodGet, asset, "alice", "secret-a")
 		if c != http.StatusOK {
 			t.Fatalf("GET %s = %d, want 200", asset, c)
 		}
 		if csp := h.Get("Content-Security-Policy"); !strings.Contains(csp, "default-src 'self'") {
 			t.Errorf("GET %s missing CSP: %q", asset, csp)
+		}
+		hc, hh, hb := doReq(http.MethodHead, asset, "alice", "secret-a")
+		if hc != http.StatusOK || hb != "" {
+			t.Fatalf("HEAD %s = (%d, body len %d), want (200, 0)", asset, hc, len(hb))
+		}
+		if csp := hh.Get("Content-Security-Policy"); !strings.Contains(csp, "default-src 'self'") {
+			t.Errorf("HEAD %s missing CSP: %q", asset, csp)
 		}
 	}
 

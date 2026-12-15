@@ -15,6 +15,9 @@
     <a href="#interfaces">Interfaces</a>
     <a href="#sessions">Sessions &amp; NAT</a>
     <a href="#routing">Routing</a>
+    <a href="#lb">Load Balancer</a>
+    <a href="#forwarding">Forwarding &amp; BMP</a>
+    <a href="#cni">CNI &amp; Ephemeral</a>
   </nav>
   <span id="conn" class="conn" title="daemon API status">connecting</span>
 </header>
@@ -107,10 +110,99 @@
   </div>
 </section>
 
+<section id="lb">
+  <h2>Load Balancer</h2>
+  <div class="kv" id="lb-kv"></div>
+  <div class="cols">
+    <div>
+      <h3>VIPs &amp; Effective Backends</h3>
+      <div class="scroll">
+        <table id="lb-vip-table">
+          <thead><tr>
+            <th>vip</th><th>endpoint</th><th>mode</th><th>source</th><th>backends</th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+    <div>
+      <h3>Health Agents</h3>
+      <div class="scroll">
+        <table id="lb-agent-table">
+          <thead><tr>
+            <th>agent</th><th class="num">ttl</th><th class="num">vips</th><th class="num">backends</th><th>expires</th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="forwarding">
+  <h2>Forwarding Groups &amp; BMP</h2>
+  <div class="kv" id="fwd-kv"></div>
+  <div class="cols">
+    <div>
+      <h3>Forwarding Group Members</h3>
+      <div class="scroll">
+        <table id="fwd-group-table">
+          <thead><tr>
+            <th>group</th><th>member</th><th>next-hop</th><th class="num">weight / share</th><th>admin / health</th><th class="num">packets</th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+    <div>
+      <h3>BMP Receiver &amp; Peers</h3>
+      <div class="kv" id="bmp-kv"></div>
+      <div class="scroll">
+        <table id="bmp-peer-table">
+          <thead><tr>
+            <th>peer</th><th class="num">as</th><th>state</th><th class="num">prefixes</th><th>bound</th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="cni">
+  <h2>CNI / K8s &amp; Ephemeral RIB</h2>
+  <div class="kv" id="cni-kv"></div>
+  <div class="cols">
+    <div>
+      <h3>Ephemeral Route Sources</h3>
+      <div class="scroll">
+        <table id="cni-source-table">
+          <thead><tr>
+            <th>source</th><th class="num">pref</th><th class="num">ttl</th><th class="num">routes</th><th>expires</th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+    <div>
+      <h3>Ephemeral Routes</h3>
+      <div class="scroll">
+        <table id="cni-route-table">
+          <thead><tr>
+            <th>prefix</th><th>source</th><th>table</th><th>next-hops</th><th>status</th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</section>
+
 <footer>
   <span>xpf read-only status UI</span> · <a href="/api/v1/status">/api/v1/status</a> · <a href="/api/v1/rates">/api/v1/rates</a> · <a href="/metrics">/metrics</a>
 </footer>
 </main>
 <script src="/static/app.js"></script>
+<script src="/static/features.js"></script>
 </body>
 </html>
