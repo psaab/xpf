@@ -233,6 +233,37 @@ func sendSessionSyncBatchOutcomes(reqs []SessionSyncRequest, send func(ControlRe
 	return outcomes
 }
 
+// foldSessionDeleteOutcomes folds one chunk's outcomes from
+// syncSessionRequestOutcomesLocked into applied/refused slices and returns
+// (firstErr, stopSending). stopSending is tracked independently of firstErr so
+// an earlier application error in the same chunk never hides a subsequent
+// transport outage and lets the caller send another chunk (#19850).
+func foldSessionDeleteOutcomes[K any](
+	chunk []K,
+	outcomes []error,
+	peer bool,
+	refused, applied *[]K,
+) (firstErr error, stopSending bool) {
+	for i, outcome := range outcomes {
+		switch {
+		case outcome == nil:
+			if applied != nil {
+				*applied = append(*applied, chunk[i])
+			}
+		case peer && refused != nil && peerDeleteRefused(outcome):
+			*refused = append(*refused, chunk[i])
+		default:
+			if firstErr == nil {
+				firstErr = outcome
+			}
+			if errors.Is(outcome, errSessionHelperUnreachable) {
+				stopSending = true
+			}
+		}
+	}
+	return firstErr, stopSending
+}
+
 // syncSessionRequestOutcomesLocked is syncSessionRequestsLocked keeping every
 // request's result (#9714); see sendSessionSyncBatchOutcomes. The m.mu discipline
 // is the same: one unlock around the socket I/O, reacquired before returning.

@@ -1301,38 +1301,20 @@ func (m *Manager) deleteHelperSessionsScopedV4Marked(keys []dataplane.ScopedSess
 			req.ForwardOnly = forwardOnly
 			reqs = append(reqs, req)
 		}
-		// #9714: every request's outcome, not only the first error, so a key the
-		// helper refused as a peer delete is known by name. A refusal answers the
-		// request; it is not a failure of it.
-		var err error
-		for i, outcome := range m.syncSessionRequestOutcomesLocked(reqs...) {
-			switch {
-			case outcome == nil:
-				// The helper ANSWERED and applied it. This arm used to be
-				// empty, so the one fact that licenses destroying Go-side
-				// state was computed and then thrown away, leaving every
-				// caller to re-derive it as "not refused" — a strictly
-				// larger set that also contains transport failures and
-				// requests never sent at all.
-				if applied != nil {
-					*applied = append(*applied, keys[start+i])
-				}
-			case peer && refused != nil && peerDeleteRefused(outcome):
-				*refused = append(*refused, keys[start+i])
-			case err == nil:
-				err = outcome
-			}
+		// #9714/#19850: fold every request's outcome through the shared helper
+		// so applied/refused accounting stays exact and an earlier application
+		// error never masks a subsequent mid-chunk helper outage.
+		chunkErr, stopSending := foldSessionDeleteOutcomes(
+			keys[start:end],
+			m.syncSessionRequestOutcomesLocked(reqs...),
+			peer, refused, applied,
+		)
+		if chunkErr != nil && firstErr == nil {
+			firstErr = chunkErr
 		}
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			// Helper unreachable/hung: stop chunking. Every remaining chunk
-			// would fast-fail identically, so a large clear (10M keys ≈ 40K
-			// chunks) does not spend one round-trip deadline PER chunk (#5380).
-			if errors.Is(err, errSessionHelperUnreachable) {
-				break
-			}
+		if stopSending {
+			// Helper unreachable/hung: stop chunking (#5380, #19850).
+			break
 		}
 	}
 	return firstErr
@@ -1383,36 +1365,18 @@ func (m *Manager) deleteHelperSessionsScopedV6Marked(keys []dataplane.ScopedSess
 			req.ForwardOnly = forwardOnly
 			reqs = append(reqs, req)
 		}
-		// #9714: every request's outcome, not only the first error, so a key the
-		// helper refused as a peer delete is known by name. A refusal answers the
-		// request; it is not a failure of it.
-		var err error
-		for i, outcome := range m.syncSessionRequestOutcomesLocked(reqs...) {
-			switch {
-			case outcome == nil:
-				// The helper ANSWERED and applied it. This arm used to be
-				// empty, so the one fact that licenses destroying Go-side
-				// state was computed and then thrown away, leaving every
-				// caller to re-derive it as "not refused" — a strictly
-				// larger set that also contains transport failures and
-				// requests never sent at all.
-				if applied != nil {
-					*applied = append(*applied, keys[start+i])
-				}
-			case peer && refused != nil && peerDeleteRefused(outcome):
-				*refused = append(*refused, keys[start+i])
-			case err == nil:
-				err = outcome
-			}
+		// #9714/#19850: fold outcomes through the shared helper (V4 twin).
+		chunkErr, stopSending := foldSessionDeleteOutcomes(
+			keys[start:end],
+			m.syncSessionRequestOutcomesLocked(reqs...),
+			peer, refused, applied,
+		)
+		if chunkErr != nil && firstErr == nil {
+			firstErr = chunkErr
 		}
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
+		if stopSending {
 			// Helper unreachable/hung: stop chunking (see deleteHelperSessionsV4).
-			if errors.Is(err, errSessionHelperUnreachable) {
-				break
-			}
+			break
 		}
 	}
 	return firstErr
