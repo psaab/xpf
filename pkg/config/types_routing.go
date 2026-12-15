@@ -761,6 +761,10 @@ type RAInterfaceConfig struct {
 	RetransTimer  int // retransmit-timer (ms), 0 = unspecified
 }
 
+// RAMinAdvIntervalFloorSeconds is the RFC 4861 §6.2.1 minimum unsolicited
+// periodic Router Advertisement interval (3 seconds).
+const RAMinAdvIntervalFloorSeconds = 3
+
 // EffectiveMaxAdvInterval returns the MaxRtrAdvInterval the RA sender
 // uses: the configured value when positive, otherwise the RFC 4861
 // §6.2.1 default (600s).
@@ -769,6 +773,46 @@ func (ra *RAInterfaceConfig) EffectiveMaxAdvInterval() int {
 		return ra.MaxAdvInterval
 	}
 	return RADefaultMaxAdvIntervalSeconds
+}
+
+// defaultRAMinAdvInterval derives the default MinRtrAdvInterval for an
+// effective max-advertisement-interval: max/3 floored at the RFC 4861 §6.2.1
+// 3-second minimum (and capped at max for tolerant-loaded legacy maxima < 3s).
+// For accepted maxima 4..8 this yields 3s, satisfying both min >= 3 and
+// min <= 0.75*max; for >= 9 it yields max/3.
+func defaultRAMinAdvInterval(maxI int) int {
+	minI := maxI / 3
+	if minI < RAMinAdvIntervalFloorSeconds {
+		minI = RAMinAdvIntervalFloorSeconds
+	}
+	if minI > maxI {
+		minI = maxI
+	}
+	if minI < 1 {
+		minI = 1
+	}
+	return minI
+}
+
+// EffectiveAdvIntervals returns the effective (min, max) periodic unsolicited
+// RA interval bounds in seconds, shared by the RA sender and operational
+// status surfaces (#19905, #19906).
+//
+// Strict validation (crossCheckRAIntervals) rejects explicit minima that
+// exceed 0.75*effectiveMax (including minimum-only configs against the 600s
+// default max). If an out-of-ratio or sub-floor minimum reaches runtime via
+// tolerant load or peer-sync, it falls back deterministically to
+// defaultRAMinAdvInterval(maxI) so sender scheduling and status agree.
+func (ra *RAInterfaceConfig) EffectiveAdvIntervals() (minInterval, maxInterval int) {
+	maxI := ra.EffectiveMaxAdvInterval()
+	if ra == nil || ra.MinAdvInterval <= 0 {
+		return defaultRAMinAdvInterval(maxI), maxI
+	}
+	minI := ra.MinAdvInterval
+	if minI < RAMinAdvIntervalFloorSeconds || int64(minI)*4 > int64(maxI)*3 || minI >= maxI {
+		return defaultRAMinAdvInterval(maxI), maxI
+	}
+	return minI, maxI
 }
 
 // DefaultRouterLifetime returns the RFC 4861 §6.2.1 default Router

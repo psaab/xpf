@@ -813,14 +813,7 @@ func (c *CLI) showIPv6RouterAdvertisement() error {
 		}
 		fmt.Printf("  Preference:         %s\n", pref)
 
-		maxAdv := ra.MaxAdvInterval
-		if maxAdv <= 0 {
-			maxAdv = 600
-		}
-		minAdv := ra.MinAdvInterval
-		if minAdv <= 0 {
-			minAdv = maxAdv / 3
-		}
+		minAdv, maxAdv := ra.EffectiveAdvIntervals()
 		fmt.Printf("  Max RA interval:    %ds\n", maxAdv)
 		fmt.Printf("  Min RA interval:    %ds\n", minAdv)
 

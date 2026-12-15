@@ -76,3 +76,35 @@ func TestCheckText_RAIntervals_LoneLeafSkipsCrossCheck(t *testing.T) {
 		t.Fatalf("lone max-advertisement-interval should validate (min derived): %v", err)
 	}
 }
+
+// TestCheckText_RAIntervals_LoneMinCheckedAgainstDefaultMax_19905 verifies
+// #19905: a minimum-only RA config is validated against the effective 600s
+// default maximum (0.75 * 600 = 450). 450 is accepted; 451 and 700 are
+// rejected strictly rather than passing validation and being silently clamped
+// to 200s at runtime.
+func TestCheckText_RAIntervals_LoneMinCheckedAgainstDefaultMax_19905(t *testing.T) {
+	loneMin := func(v string) string {
+		return `protocols {
+    router-advertisement {
+        interface ge-0-0-0 {
+            min-advertisement-interval ` + v + `;
+        }
+    }
+}`
+	}
+	if _, err := CheckText(loneMin("450"), -1); err != nil {
+		t.Fatalf("lone min-advertisement-interval 450 should validate (<= 0.75*600): %v", err)
+	}
+	for _, bad := range []string{"451", "700"} {
+		_, err := CheckText(loneMin(bad), -1)
+		if err == nil {
+			t.Fatalf("lone min-advertisement-interval %s should be rejected against default max 600 (#19905)", bad)
+		}
+		if !strings.Contains(err.Error(), "min-advertisement-interval") || !strings.Contains(err.Error(), "600") {
+			t.Fatalf("unexpected error for lone min %s: %v", bad, err)
+		}
+	}
+	if _, err := CheckText(raIntervalText("1000", "700"), -1); err != nil {
+		t.Fatalf("explicit valid pair max=1000 min=700 should validate: %v", err)
+	}
+}

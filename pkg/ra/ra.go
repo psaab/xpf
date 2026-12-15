@@ -69,6 +69,15 @@ type drainEntry struct {
 	// out; reclaiming" rather than a plain draining that silently converges. The
 	// reclaimer, not this flag, still owns the eventual goodbye/replacement.
 	joinTimedOut bool
+
+	// deferredReplace / deferredEpoch / deferredIfaceEpoch retain the latest
+	// desired replacement config handed off by a deferred Apply whose bounded
+	// wait timed out while this tombstone was still held (#19902). Once the
+	// old owner proves closed, finishDrainDecision (or WithdrawOnce on release)
+	// starts deferredReplace if this generation is still current.
+	deferredReplace    *config.RAInterfaceConfig
+	deferredEpoch      uint64
+	deferredIfaceEpoch uint64
 }
 
 // Manager manages per-interface RA sender goroutines.
@@ -235,6 +244,17 @@ func (m *Manager) DeadSenderInterfaces() []string {
 	}
 	sort.Strings(names)
 	return names
+}
+
+// HasOwedGoodbyes reports whether any graceful withdrawal retains outstanding
+// final-goodbye retry debt (#19903, #19904). Kept independent of HasDeadSenders
+// so convergence gates can detect asynchronous late goodbye failures recorded
+// by a join-timeout reclaimer after Apply returned nil, without conflating
+// withdrawal debt with dead desired senders.
+func (m *Manager) HasOwedGoodbyes() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.goodbyeOwed) > 0
 }
 
 // noteWantedLocked records cfg as wanted-but-not-started. Callers hold m.mu.
@@ -627,6 +647,16 @@ func (m *Manager) finishDrainDecision(name string, s *sender, startEpoch uint64,
 			if startErr = onProvenClose(); startErr == nil {
 				repl = m.senders[name]
 			}
+		} else if e.deferredReplace != nil && m.epoch == e.deferredEpoch &&
+			m.ifaceEpoch[name] == e.deferredIfaceEpoch {
+			// #19902: a newer deferred Apply timed out waiting on this
+			// tombstone and handed off its latest desired replacement. Start it
+			// now while the tombstone is still held (≤1 live conn). Any later
+			// Withdraw/Clear/Apply or interface-scoped clear bumped m.epoch or
+			// m.ifaceEpoch[name], suppressing this replacement.
+			if startErr = m.startLocked(e.deferredReplace); startErr == nil {
+				repl = m.senders[name]
+			}
 		}
 		delete(m.draining, name)
 		m.mu.Unlock()
@@ -939,8 +969,36 @@ func (m *Manager) applyDeferred(configs []*config.RAInterfaceConfig, startEpoch 
 	var firstErr error
 	for _, cfg := range configs {
 		if !m.waitTombstoneClear(cfg.Interface) {
-			slog.Warn("ra: deferred Apply timed out waiting for drain",
-				"interface", cfg.Interface)
+			m.mu.Lock()
+			if m.epoch != startEpoch || m.ifaceEpoch[cfg.Interface] != startIfaceEpoch[cfg.Interface] {
+				slog.Debug("ra: deferred Apply timed out but was superseded by newer epoch, skipping",
+					"interface", cfg.Interface)
+				m.mu.Unlock()
+				continue
+			}
+			if e := m.draining[cfg.Interface]; e != nil {
+				// #19902: tombstone is still held (e.g. an earlier wedged drain
+				// owned by a detached reclaimer). Hand off this generation's
+				// latest desired replacement to the tombstone owner so it is
+				// not stranded when the old owner eventually exits.
+				e.deferredReplace = cfg
+				e.deferredEpoch = startEpoch
+				e.deferredIfaceEpoch = startIfaceEpoch[cfg.Interface]
+				slog.Warn("ra: deferred Apply timed out waiting for drain; "+
+					"handing replacement intent to tombstone owner",
+					"interface", cfg.Interface)
+				m.mu.Unlock()
+				continue
+			}
+			if m.interfaceBusy(cfg.Interface) {
+				m.mu.Unlock()
+				continue
+			}
+			err := m.startLocked(cfg)
+			m.mu.Unlock()
+			if err != nil && firstErr == nil {
+				firstErr = err
+			}
 			continue
 		}
 
@@ -1009,6 +1067,7 @@ func (m *Manager) startLocked(cfg *config.RAInterfaceConfig) error {
 
 	m.senders[cfg.Interface] = s
 	m.clearWantedLocked(cfg.Interface)
+	delete(m.goodbyeOwed, cfg.Interface)
 	slog.Info("ra: sender started", "interface", cfg.Interface,
 		"prefixes", len(cfg.Prefixes))
 	return nil
@@ -1230,6 +1289,15 @@ func (m *Manager) WithdrawOnce(configs []*config.RAInterfaceConfig) []GoodbyeRes
 		err := m.sendOneGoodbye(cfg)
 		claimed[cfg.Interface] = err
 		m.mu.Lock()
+		if e := m.draining[cfg.Interface]; e != nil &&
+			e.deferredReplace != nil &&
+			m.epoch == e.deferredEpoch &&
+			m.ifaceEpoch[cfg.Interface] == e.deferredIfaceEpoch {
+			if startErr := m.startLocked(e.deferredReplace); startErr != nil {
+				slog.Warn("ra: deferred replacement start failed after WithdrawOnce",
+					"interface", cfg.Interface, "err", startErr)
+			}
+		}
 		delete(m.draining, cfg.Interface)
 		m.mu.Unlock()
 	}
@@ -1470,12 +1538,13 @@ func (m *Manager) Status() []SenderInfo {
 		} else if s.cfg.SourceLinkLocal != "" {
 			srcAddr = s.cfg.SourceLinkLocal
 		}
+		minInterval, maxInterval := s.cfg.EffectiveAdvIntervals()
 		info := SenderInfo{
 			Interface:   s.cfg.Interface,
 			SrcAddr:     srcAddr,
 			Lifetime:    lifetime,
-			MaxInterval: s.cfg.MaxAdvInterval,
-			MinInterval: s.cfg.MinAdvInterval,
+			MaxInterval: maxInterval,
+			MinInterval: minInterval,
 			LinkMTU:     s.cfg.LinkMTU,
 			Managed:     s.cfg.ManagedConfig,
 			Other:       s.cfg.OtherStateful,
@@ -1490,12 +1559,6 @@ func (m *Manager) Status() []SenderInfo {
 			} else {
 				info.FailureReason = "socket open failed"
 			}
-		}
-		if info.MaxInterval <= 0 {
-			info.MaxInterval = defaultMaxAdvInterval
-		}
-		if info.MinInterval <= 0 {
-			info.MinInterval = info.MaxInterval / 3
 		}
 		if info.Preference == "" {
 			info.Preference = "medium"
@@ -1552,10 +1615,11 @@ func (m *Manager) Status() []SenderInfo {
 			LastRA:        "never",
 		}
 		if cfg != nil {
+			minInterval, maxInterval := cfg.EffectiveAdvIntervals()
 			info.SrcAddr = cfg.SourceLinkLocal
 			info.Lifetime = cfg.EffectiveRouterLifetime()
-			info.MaxInterval = cfg.MaxAdvInterval
-			info.MinInterval = cfg.MinAdvInterval
+			info.MaxInterval = maxInterval
+			info.MinInterval = minInterval
 			info.LinkMTU = cfg.LinkMTU
 			info.Managed = cfg.ManagedConfig
 			info.Other = cfg.OtherStateful
@@ -1565,12 +1629,8 @@ func (m *Manager) Status() []SenderInfo {
 				info.Prefixes = append(info.Prefixes, pfx.Prefix)
 			}
 			info.DNSServers = cfg.DNSServers
-		}
-		if info.MaxInterval <= 0 {
-			info.MaxInterval = defaultMaxAdvInterval
-		}
-		if info.MinInterval <= 0 {
-			info.MinInterval = info.MaxInterval / 3
+		} else {
+			info.MinInterval, info.MaxInterval = (*config.RAInterfaceConfig)(nil).EffectiveAdvIntervals()
 		}
 		if info.Preference == "" {
 			info.Preference = "medium"

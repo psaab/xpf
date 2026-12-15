@@ -1107,18 +1107,21 @@ func crossCheckRAIntervals(compiled *config.Config) error {
 		if ra == nil {
 			continue
 		}
-		if ra.MinAdvInterval > 0 && ra.MaxAdvInterval > 0 {
-			// Integer form of min <= 0.75 * max (avoids float rounding):
-			// min*4 <= max*3.
-			if ra.MinAdvInterval*4 > ra.MaxAdvInterval*3 {
+		effectiveMax := ra.EffectiveMaxAdvInterval()
+		if ra.MinAdvInterval > 0 {
+			// Integer form of min <= 0.75 * effectiveMax (avoids float rounding):
+			// min*4 <= effectiveMax*3. Validate against effectiveMax (600s when
+			// max-advertisement-interval is unset) so minimum-only configs above
+			// 450s are rejected strictly rather than silently clamped at runtime
+			// (#19905).
+			if int64(ra.MinAdvInterval)*4 > int64(effectiveMax)*3 {
 				return fmt.Errorf("router-advertisement interface %q: min-advertisement-interval "+
 					"%d must be <= 0.75 * max-advertisement-interval %d per RFC 4861 §6.2.1 — "+
 					"lower min-advertisement-interval or raise max-advertisement-interval",
-					ra.Interface, ra.MinAdvInterval, ra.MaxAdvInterval)
+					ra.Interface, ra.MinAdvInterval, effectiveMax)
 			}
 		}
 		if ra.DefaultLifetimeSet && ra.DefaultLifetime != 0 {
-			effectiveMax := ra.EffectiveMaxAdvInterval()
 			if ra.DefaultLifetime < effectiveMax || ra.DefaultLifetime > config.RADefaultLifetimeMaxSeconds {
 				return fmt.Errorf("router-advertisement interface %q: default-lifetime "+
 					"%d must be 0 or between max-advertisement-interval %d and %d per RFC 4861 §6.2.1 — "+

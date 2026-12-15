@@ -104,7 +104,15 @@ func (c *Config) RethRGOwners() map[string]int {
 	if c == nil {
 		return nil
 	}
-	rethToPhys := c.RethToPhysical()
+	return c.RethRGOwnersWith(c.RethToPhysical())
+}
+
+// RethRGOwnersWith is RethRGOwners using a caller-supplied RethToPhysical map
+// so callers that also resolve RETH names avoid rescanning Interfaces (#19907).
+func (c *Config) RethRGOwnersWith(rethToPhys map[string]string) map[string]int {
+	if c == nil {
+		return nil
+	}
 	owners := make(map[string]int, len(rethToPhys))
 	for name, ifc := range c.Interfaces.Interfaces {
 		if ifc == nil {

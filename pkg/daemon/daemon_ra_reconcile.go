@@ -92,7 +92,8 @@ func (d *Daemon) reconcileClusterRAServices(reason string) {
 	// Re-drive the apply while any sender is dead; ra.Apply's #2865 branch does
 	// the rebuild and is a no-op for every healthy sender in the same set.
 	pdDirty := d.pdAddrDirty.Load()
-	if newHash == d.lastRAReconcileHash && !d.raHasDeadSenders() && !pdDirty {
+	owedGoodbyes := d.raHasOwedGoodbyes()
+	if newHash == d.lastRAReconcileHash && !d.raHasDeadSenders() && !pdDirty && !owedGoodbyes {
 		return
 	}
 
@@ -108,7 +109,7 @@ func (d *Daemon) reconcileClusterRAServices(reason string) {
 	if newHash != d.lastRAReconcileHash || pdDirty {
 		pdConverged = d.reconcileDHCPv6PDAddresses(cfg)
 	}
-	if newHash == d.lastRAReconcileHash && !d.raHasDeadSenders() {
+	if newHash == d.lastRAReconcileHash && !d.raHasDeadSenders() && !owedGoodbyes {
 		return
 	}
 	if err := apply(desired); err != nil {
@@ -122,7 +123,7 @@ func (d *Daemon) reconcileClusterRAServices(reason string) {
 	} else if d.lastRAReconcileHash != "" {
 		slog.Info("ra: cluster RA withdrawn (no active owner)", "reason", reason)
 	}
-	if pdConverged {
+	if pdConverged && !d.raHasOwedGoodbyes() {
 		d.lastRAReconcileHash = newHash
 	}
 }
@@ -148,7 +149,7 @@ func (d *Daemon) syncStandaloneRAHash(desired []*config.RAInterfaceConfig) {
 	// stale equal digest) and wake standaloneRARenewLoop so the missing/stale
 	// router address is retried automatically without waiting for another
 	// config commit or PD renewal.
-	if d.pdAddrDirty.Load() {
+	if d.pdAddrDirty.Load() || d.raHasOwedGoodbyes() {
 		d.clearStandaloneRAHash()
 		d.nudgeStandaloneRARenew()
 		return
@@ -220,7 +221,8 @@ func (d *Daemon) reconcileStandaloneRAServices(reason string) bool {
 	}
 	newHash := raDesiredHash(desired)
 	pdDirty := d.pdAddrDirty.Load()
-	if newHash == d.lastStandaloneRAHash && !d.raHasDeadSenders() && !pdDirty {
+	owedGoodbyes := d.raHasOwedGoodbyes()
+	if newHash == d.lastStandaloneRAHash && !d.raHasDeadSenders() && !pdDirty && !owedGoodbyes {
 		return true
 	}
 	// #19359/#19761: refresh kernel ValidLft/PreferedLft on PD-derived LAN
@@ -232,19 +234,20 @@ func (d *Daemon) reconcileStandaloneRAServices(reason string) bool {
 	if newHash != d.lastStandaloneRAHash || pdDirty {
 		pdConverged = d.reconcileDHCPv6PDAddresses(cfg)
 	}
-	if newHash == d.lastStandaloneRAHash && !d.raHasDeadSenders() {
+	if newHash == d.lastStandaloneRAHash && !d.raHasDeadSenders() && !owedGoodbyes {
 		return pdConverged
 	}
 	if len(desired) == 0 {
 		// No RA desired: withdraw through the applier seam so a test spy
 		// sees the same shape as the cluster empty case. ra.Apply(nil)
-		// retires every sender with a goodbye (#5092).
+		// retires every sender with a goodbye (#5092) and retries any
+		// retained final-goodbye debt (#19903).
 		if err := apply(nil); err != nil {
 			slog.Warn("ra: standalone RA renew reconcile failed; retrying periodically",
 				"reason", reason, "err", err)
 			return false
 		}
-		if !pdConverged {
+		if !pdConverged || d.raHasOwedGoodbyes() {
 			return false
 		}
 		d.lastStandaloneRAHash = newHash
@@ -257,7 +260,7 @@ func (d *Daemon) reconcileStandaloneRAServices(reason string) bool {
 	}
 	slog.Info("ra: standalone RA reconciled after PD renewal",
 		"reason", reason, "interfaces", len(desired))
-	if !pdConverged {
+	if !pdConverged || d.raHasOwedGoodbyes() {
 		return false
 	}
 	d.lastStandaloneRAHash = newHash
@@ -273,6 +276,13 @@ func (d *Daemon) raHasDeadSenders() bool {
 		return d.raHasDeadSendersFn()
 	}
 	return d.ra != nil && d.ra.HasDeadSenders()
+}
+
+// raHasOwedGoodbyes reports whether the RA manager retains outstanding
+// final-goodbye retry debt (#19903, #19904), including asynchronous late
+// failures recorded by the join-timeout reclaimer after Apply returned nil.
+func (d *Daemon) raHasOwedGoodbyes() bool {
+	return d.ra != nil && d.ra.HasOwedGoodbyes()
 }
 
 // raDeadSenderReassertInterval is the cadence of the always-on dead-sender
@@ -336,7 +346,7 @@ func (d *Daemon) reassertDeadRASendersOnce(ctx context.Context) {
 		}
 		apply = d.ra.Apply
 	}
-	if !d.raHasDeadSenders() {
+	if !d.raHasDeadSenders() && !d.raHasOwedGoodbyes() {
 		return
 	}
 	permit, ok := d.acquireApplyForBackground(ctx, applyBgOpts{who: "reassertDeadRASendersOnce"})
@@ -344,7 +354,7 @@ func (d *Daemon) reassertDeadRASendersOnce(ctx context.Context) {
 		return
 	}
 	defer permit.Release()
-	if !d.raHasDeadSenders() {
+	if !d.raHasDeadSenders() && !d.raHasOwedGoodbyes() {
 		return
 	}
 	cfg := d.store.ActiveConfig()
@@ -366,6 +376,13 @@ func (d *Daemon) reassertDeadRASendersOnce(ctx context.Context) {
 	}
 	raConfigs := d.buildRAConfigs(cfg)
 	if len(raConfigs) == 0 {
+		if !d.raHasOwedGoodbyes() {
+			return
+		}
+		slog.Info("ra: retrying owed final goodbye after standalone removal")
+		if err := apply(nil); err != nil {
+			slog.Warn("ra: owed goodbye retry failed; will retry", "err", err)
+		}
 		return
 	}
 	slog.Info("ra: rebuilding a sender whose conn open failed",
@@ -473,26 +490,50 @@ func (d *Daemon) desiredClusterRA(cfg *config.Config) []*config.RAInterfaceConfi
 // until the conn opens), and on configured senders with no live sender at
 // all, so an unopened shared-identity sender cannot fall through to Apply's
 // graceful goodbye (D34-01).
+// clusterRAOwnershipWalkFn performs the single RETH ownership + physical
+// member projection for clusterRAConfigSets (#19907). Overridable in tests to
+// assert one ownership walk independent of RG cardinality.
+var clusterRAOwnershipWalkFn = func(cfg *config.Config) (map[string]int, map[string]string) {
+	if cfg == nil {
+		return nil, nil
+	}
+	rethToPhys := cfg.RethToPhysical()
+	return cfg.RethRGOwnersWith(rethToPhys), rethToPhys
+}
+
 func (d *Daemon) clusterRAConfigSets(cfg *config.Config) ([]*config.RAInterfaceConfig, []string) {
 	masters := d.snapshotRethMasterState()
 	ownedIfaces := make(map[string]bool)
 	inactiveIfaces := make(map[string]bool)
 	rgScopedIfaces := make(map[string]bool)
 	rgByIface := make(map[string]int)
-	for _, name := range rethInterfacesMatchingRG(cfg, func(rgID int) bool { return masters[rgID] }) {
-		ownedIfaces[name] = true
-	}
-	for _, name := range rethInterfacesMatchingRG(cfg, func(rgID int) bool { return !masters[rgID] }) {
-		inactiveIfaces[name] = true
-	}
-	for _, name := range rethInterfacesMatchingRG(cfg, func(int) bool { return true }) {
-		rgScopedIfaces[name] = true
-	}
-	// iface -> owning RG, for the per-RG VIP check below. Walk each RG that
-	// owns any interface once; kernel names match buildRAConfigs output.
-	for _, rgID := range rgIDsForIfaces(cfg) {
-		for _, name := range rethInterfacesForRG(cfg, rgID) {
-			rgByIface[name] = rgID
+	// #19907: derive active, inactive, RG-scoped, and iface->RG membership
+	// from ONE resolved RETH ownership pass instead of 3+G full scans.
+	rgOwners, rethToPhys := clusterRAOwnershipWalkFn(cfg)
+	for name, rgID := range rgOwners {
+		ifc := cfg.Interfaces.Interfaces[name]
+		if ifc == nil {
+			continue
+		}
+		resolved := config.LinuxIfName(config.ResolveRethWith(name, rethToPhys))
+		isMaster := masters[rgID]
+		for _, unit := range ifc.Units {
+			if unit == nil {
+				continue
+			}
+			linuxName := resolved
+			if unit.VlanID > 0 {
+				linuxName = resolved + "." + strconv.Itoa(unit.VlanID)
+			}
+			rgScopedIfaces[linuxName] = true
+			if isMaster {
+				ownedIfaces[linuxName] = true
+			} else {
+				inactiveIfaces[linuxName] = true
+			}
+			if rgID > 0 && rgID > rgByIface[linuxName] {
+				rgByIface[linuxName] = rgID
+			}
 		}
 	}
 
@@ -605,21 +646,6 @@ func (d *Daemon) raSenderStatuses() []ra.SenderInfo {
 
 func isSharedStableRASource(source net.IP) bool {
 	return cluster.IsStableRethLinkLocal(source)
-}
-
-// rgIDsForIfaces returns the distinct redundancy-group ids (>0) that own
-// at least one interface in cfg.
-func rgIDsForIfaces(cfg *config.Config) []int {
-	seen := make(map[int]bool)
-	var ids []int
-	for _, rgID := range cfg.RethRGOwners() {
-		if rgID > 0 && !seen[rgID] {
-			seen[rgID] = true
-			ids = append(ids, rgID)
-		}
-	}
-	sort.Ints(ids)
-	return ids
 }
 
 func ipInVIPSet(cidrs []string, srcIP net.IP) bool {

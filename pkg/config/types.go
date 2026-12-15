@@ -329,7 +329,12 @@ func (c *Config) HasRedundantMembers(name string) bool {
 // ResolveReth resolves "reth0" or "reth0.50" to the physical member equivalent.
 // Returns input unchanged if not a RETH name.
 func (c *Config) ResolveReth(ref string) string {
-	rethMap := c.RethToPhysical()
+	return ResolveRethWith(ref, c.RethToPhysical())
+}
+
+// ResolveRethWith resolves a RETH reference using a caller-supplied
+// RethToPhysical map, matching ResolveReth without rebuilding the map (#19907).
+func ResolveRethWith(ref string, rethMap map[string]string) string {
 	base, suffix, hasSuffix := SplitIfaceRef(ref)
 	if phys, ok := rethMap[base]; ok {
 		if hasSuffix {

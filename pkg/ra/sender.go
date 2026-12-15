@@ -1104,19 +1104,10 @@ func pruneUnmarshalableOptions(iface string, opts []ndp.Option) []ndp.Option {
 }
 
 // randomAdvInterval returns a random duration between MinRtrAdvInterval and
-// MaxRtrAdvInterval per RFC 4861.
+// MaxRtrAdvInterval per RFC 4861, using the centralized effective interval
+// derivation shared with strict validation and operational status (#19905, #19906).
 func (s *sender) randomAdvInterval() time.Duration {
-	maxI := s.cfg.MaxAdvInterval
-	if maxI <= 0 {
-		maxI = defaultMaxAdvInterval
-	}
-	minI := s.cfg.MinAdvInterval
-	if minI <= 0 {
-		minI = maxI / 3
-	}
-	if minI >= maxI {
-		minI = maxI / 3
-	}
+	minI, maxI := s.cfg.EffectiveAdvIntervals()
 
 	interval := minI + rand.IntN(maxI-minI+1)
 	// #8642: bound the conversion, not just the drawn zero.

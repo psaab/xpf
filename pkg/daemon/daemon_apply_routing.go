@@ -36,27 +36,36 @@ func (d *Daemon) applyServicesReconcile(cfg *config.Config) (error, error) {
 	isCluster := cfg.Chassis.Cluster != nil
 	raConfigs := d.buildRAConfigs(cfg)
 	if !isCluster {
-		if d.ra != nil && len(raConfigs) > 0 {
-			if err := d.ra.Apply(raConfigs); err != nil {
-				slog.Warn("failed to apply RA config", "err", err)
+		apply := d.raApplyFn
+		if apply == nil && d.ra != nil {
+			apply = d.ra.Apply
+		}
+		if apply != nil {
+			var desired []*config.RAInterfaceConfig
+			if len(raConfigs) > 0 {
+				desired = raConfigs
+			}
+			// #19903: route standalone empty-desired removal through the
+			// debt-aware Apply(nil) path instead of Withdraw(), which skips
+			// retryOwedGoodbyes. On any failure (including retained final-
+			// goodbye retry debt), keep lastStandaloneRAHash unlatched and
+			// wake standaloneRARenewLoop so the owed goodbye retries without
+			// waiting for another commit or DHCP lease event.
+			if err := apply(desired); err != nil {
+				if len(desired) > 0 {
+					slog.Warn("failed to apply RA config", "err", err)
+				} else {
+					slog.Warn("failed to withdraw RA config", "err", err)
+				}
+				d.clearStandaloneRAHash()
+				d.nudgeStandaloneRARenew()
 			} else {
 				// #16773: keep the standalone renew-reconcile digest in
 				// sync with what this commit just applied, so a later
 				// content-identical PD renewal is gated against the
 				// CURRENT desired set (and a renewal that moves only the
 				// expiry is not mistaken for already-converged).
-				d.syncStandaloneRAHash(raConfigs)
-			}
-		} else if d.ra != nil {
-			// No RA configs remain — the operator removed all RA. Gracefully
-			// WITHDRAW any previous senders (final lifetime-0 goodbye, #5092)
-			// instead of a hard Clear, so hosts drop this router immediately
-			// rather than holding the stale default route until Router Lifetime
-			// (default 1800s) expires. Withdraw is a no-op when no senders exist.
-			if err := d.ra.Withdraw(); err != nil {
-				slog.Warn("failed to withdraw RA config", "err", err)
-			} else {
-				d.syncStandaloneRAHash(nil)
+				d.syncStandaloneRAHash(desired)
 			}
 		}
 	}

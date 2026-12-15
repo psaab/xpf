@@ -24,13 +24,25 @@ func SetClockForTesting(fn func() time.Time) func() {
 	return func() { timeNowForRA = prev }
 }
 
+// SetClaimWaitTimeoutForTesting overrides claimWaitTimeout and returns a
+// restore function. Callers must not use it from production code or parallel tests.
+func SetClaimWaitTimeoutForTesting(d time.Duration) func() {
+	prev := claimWaitTimeout
+	claimWaitTimeout = d
+	return func() { claimWaitTimeout = prev }
+}
+
 // FakeListenRecorderForTesting records wire-marshaled Router Advertisements
 // written by ra.Manager senders opened while InstallFakeListenForTesting is
 // active.
 type FakeListenRecorderForTesting struct {
-	mu     sync.Mutex
-	writes map[string][]*ndp.RouterAdvertisement
-	notify chan struct{}
+	mu              sync.Mutex
+	writes          map[string][]*ndp.RouterAdvertisement
+	goodbyeAttempts map[string]int
+	failGoodbyes    bool
+	closeGate       <-chan struct{}
+	closeReached    chan<- struct{}
+	notify          chan struct{}
 }
 
 // InstallFakeListenForTesting stubs listenFn and ensureLinkLocalFn with a
@@ -41,8 +53,9 @@ func InstallFakeListenForTesting() (*FakeListenRecorderForTesting, func()) {
 	origListen := listenFn
 	origEnsure := ensureLinkLocalFn
 	rec := &FakeListenRecorderForTesting{
-		writes: make(map[string][]*ndp.RouterAdvertisement),
-		notify: make(chan struct{}, 1),
+		writes:          make(map[string][]*ndp.RouterAdvertisement),
+		goodbyeAttempts: make(map[string]int),
+		notify:          make(chan struct{}, 1),
 	}
 	ensureLinkLocalFn = func(*net.Interface) error { return nil }
 	listenFn = func(iface *net.Interface, _ ndp.Addr) (ndpConn, netip.Addr, error) {
@@ -60,11 +73,49 @@ func InstallFakeListenForTesting() (*FakeListenRecorderForTesting, func()) {
 	return rec, restore
 }
 
+// SetFailGoodbyes controls whether lifetime-0 goodbye writes fail transiently.
+func (r *FakeListenRecorderForTesting) SetFailGoodbyes(fail bool) {
+	r.mu.Lock()
+	r.failGoodbyes = fail
+	r.mu.Unlock()
+}
+
+// SetCloseGate blocks the next Close() call until gate closes, signaling
+// reached (if non-nil) once Close() is entered. Pass nil to clear.
+func (r *FakeListenRecorderForTesting) SetCloseGate(gate <-chan struct{}, reached chan<- struct{}) {
+	r.mu.Lock()
+	r.closeGate = gate
+	r.closeReached = reached
+	r.mu.Unlock()
+}
+
+// GoodbyeAttempts returns the number of lifetime-0 RA writes attempted on iface
+// (including failed attempts).
+func (r *FakeListenRecorderForTesting) GoodbyeAttempts(iface string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.goodbyeAttempts[iface]
+}
+
+// GoodbyesSent returns the number of lifetime-0 RAs successfully written on iface.
+func (r *FakeListenRecorderForTesting) GoodbyesSent(iface string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, ra := range r.writes[iface] {
+		if ra.RouterLifetime == 0 {
+			n++
+		}
+	}
+	return n
+}
+
 // Reset clears all recorded Router Advertisements so subsequent assertions
 // inspect only packets emitted after a state transition.
 func (r *FakeListenRecorderForTesting) Reset() {
 	r.mu.Lock()
 	r.writes = make(map[string][]*ndp.RouterAdvertisement)
+	r.goodbyeAttempts = make(map[string]int)
 	r.mu.Unlock()
 }
 
@@ -115,6 +166,7 @@ func (fakeReadTimeoutErr) Error() string { return "i/o timeout" }
 func (fakeReadTimeoutErr) Timeout() bool { return true }
 
 var errRecordingFakeConnClosed = errors.New("fake ndp conn closed")
+var errRecordingFakeGoodbye = errors.New("simulated goodbye write error")
 
 func (c *recordingFakeConn) WriteTo(m ndp.Message, _ *ipv6.ControlMessage, _ netip.Addr) error {
 	b, err := ndp.MarshalMessage(m)
@@ -126,6 +178,15 @@ func (c *recordingFakeConn) WriteTo(m ndp.Message, _ *ipv6.ControlMessage, _ net
 		return err
 	}
 	if ra, ok := parsed.(*ndp.RouterAdvertisement); ok {
+		if ra.RouterLifetime == 0 {
+			c.rec.mu.Lock()
+			c.rec.goodbyeAttempts[c.ifaceName]++
+			fail := c.rec.failGoodbyes
+			c.rec.mu.Unlock()
+			if fail {
+				return errRecordingFakeGoodbye
+			}
+		}
 		c.rec.record(c.ifaceName, ra)
 	}
 	return nil
@@ -143,7 +204,24 @@ func (c *recordingFakeConn) ReadFrom() (ndp.Message, *ipv6.ControlMessage, netip
 }
 
 func (c *recordingFakeConn) Close() error {
-	c.closeOnce.Do(func() { close(c.closedCh) })
+	c.closeOnce.Do(func() {
+		c.rec.mu.Lock()
+		gate := c.rec.closeGate
+		reached := c.rec.closeReached
+		c.rec.closeGate = nil
+		c.rec.closeReached = nil
+		c.rec.mu.Unlock()
+		if reached != nil {
+			select {
+			case reached <- struct{}{}:
+			default:
+			}
+		}
+		if gate != nil {
+			<-gate
+		}
+		close(c.closedCh)
+	})
 	return nil
 }
 
