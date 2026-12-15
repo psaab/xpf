@@ -91,6 +91,58 @@ func TestParseEventFilterArgsZoneCollision19938(t *testing.T) {
 	}
 }
 
+func TestParseEventFilterArgsQuarantinedNoSurvivorFailsClosed19938(t *testing.T) {
+	// Surviving zone shares low-16 wire ID (0x002a = 42) with two quarantined
+	// zones that have NO surviving full-ID collider: one with zid <= 65535 and
+	// one with zid > 65535. Both must fail closed and never match the unrelated
+	// surviving zone's events.
+	const wireID uint16 = 42
+	survID := uint32(1<<16) | uint32(wireID)
+	qLowID := uint32(wireID)                  // <= 65535 (legacy 16-bit arm in ResolveSessionZoneFilter)
+	qHighID := uint32(2<<16) | uint32(wireID) // > 65535
+
+	cfg := &config.Config{}
+	cfg.Security.Zones = map[string]*config.ZoneConfig{
+		"surv":  {Name: "surv"},
+		"qlow":  {Name: "qlow", DroppedEnforcementChild: true},
+		"qhigh": {Name: "qhigh", DroppedEnforcementChild: true},
+	}
+	if config.ZoneQuarantineExcludedReason("qlow", cfg) == "" || config.ZoneQuarantineExcludedReason("qhigh", cfg) == "" {
+		t.Fatal("test fixture requires qlow and qhigh to be quarantine-excluded")
+	}
+	zoneIDs := map[string]uint32{
+		"surv":  survID,
+		"qlow":  qLowID,
+		"qhigh": qHighID,
+	}
+
+	eb := NewEventBuffer(8)
+	eb.Add(EventRecord{Type: "SESSION_OPEN", SrcAddr: "surv-named", InZone: wireID, InZoneName: "surv"})
+	eb.Add(EventRecord{Type: "SESSION_OPEN", SrcAddr: "surv-unnamed", InZone: wireID})
+
+	for _, name := range []string{"qlow", "qhigh"} {
+		_, f, err := ParseEventFilterArgsWithConfig([]string{"zone", name}, zoneIDs, true, cfg)
+		if err != nil {
+			t.Fatalf("ParseEventFilterArgsWithConfig(zone %s): %v", name, err)
+		}
+		if !f.HasZone || !f.ZoneAmbiguous16 || f.ZoneName != "" {
+			t.Fatalf("quarantined %s filter = %+v, want HasZone=true ZoneAmbiguous16=true ZoneName=''", name, f)
+		}
+		if got := eb.LatestFiltered(10, f); len(got) != 0 {
+			t.Fatalf("quarantined %s aliased surviving zone events: %+v", name, got)
+		}
+	}
+
+	// Control: querying the surviving zone itself still matches its events.
+	_, fSurv, err := ParseEventFilterArgsWithConfig([]string{"zone", "surv"}, zoneIDs, true, cfg)
+	if err != nil {
+		t.Fatalf("ParseEventFilterArgsWithConfig(zone surv): %v", err)
+	}
+	if got := eb.LatestFiltered(10, fSurv); len(got) != 2 {
+		t.Fatalf("surv query returned %d events, want 2: %+v", len(got), got)
+	}
+}
+
 func TestParseEventFilterArgsTypedErrors19939(t *testing.T) {
 	_, _, err := ParseEventFilterArgs([]string{"zone", "trust"}, nil, false)
 	if !errors.Is(err, ErrEventFilterZoneStateUnavailable) {

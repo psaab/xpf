@@ -1036,9 +1036,7 @@ func (d *Daemon) aggregationCallback(rec logging.EventRecord, raw []byte) {
 	if hook := d.aggBeforeAddHook; hook != nil {
 		hook()
 	}
-	if !agg.TryAdd(rec) {
-		d.aggRejectedAfterClose.Add(1)
-	}
+	agg.HandleEvent(rec, raw)
 	d.aggDispatchMu.RUnlock()
 }
 
@@ -1109,29 +1107,23 @@ func (d *Daemon) applyAggregator(er *logging.EventReader, cfg *config.Config) {
 		return
 	}
 
-	// Retire the running aggregator generation (config genuinely changed, or we
-	// are disabling). Swap the published pointer to nil FIRST so no in-flight
-	// event can enter the retired aggregator via the stable callback, THEN cancel
-	// its flush goroutine. Retiring in the other order would let HandleEvent keep
-	// feeding a cancelled aggregator (the #4964 leak). Cancelling now triggers
-	// Run's final flush (#5313): the retiring generation emits its pending window
-	// as a partial report before returning, so those ~5 min of counters are not
-	// silently dropped.
-	if d.aggCancel != nil {
-		d.aggregatorPtr.Store(nil)
-		// #19943: barrier against callbacks that loaded the old pointer before
-		// Store(nil) so their in-memory TryAdd completes before cancel()
-		// triggers Run's final flush. Never held across logging I/O.
-		d.aggDispatchMu.Lock()
-		d.aggDispatchMu.Unlock()
-		d.aggCancel()
-		d.aggCancel = nil
-		d.aggSig = aggregatorSig{}
-	}
-
 	if !desired.enabled {
+		// Disabling reporting: clear the published pointer first so new
+		// callbacks stop entering, barrier in-flight callbacks so their
+		// in-memory TryAdd finishes before cancel() triggers Run's final
+		// flush (#19943), then cancel without holding any lock across I/O.
+		if d.aggCancel != nil {
+			d.aggregatorPtr.Store(nil)
+			d.aggDispatchMu.Lock()
+			d.aggDispatchMu.Unlock()
+			d.aggCancel()
+			d.aggCancel = nil
+			d.aggSig = aggregatorSig{}
+		}
 		return
 	}
+
+	oldCancel := d.aggCancel
 
 	agg := logging.NewSessionAggregator(desired.flushInterval, desired.topN)
 
@@ -1142,9 +1134,9 @@ func (d *Daemon) applyAggregator(er *logging.EventReader, cfg *config.Config) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 
-	// Publish the new aggregator BEFORE arming the callback (and before Run
-	// starts) so the stable callback, once registered, never observes a nil
-	// during startup. Add accumulates immediately; Run only flushes.
+	// #19943: atomically publish the new aggregator BEFORE fencing and
+	// cancelling the old generation so a hot-swap never exposes a nil window
+	// where concurrent SESSION_CLOSE callbacks would be silently dropped.
 	d.aggregatorPtr.Store(agg)
 	d.aggCancel = cancel
 	d.aggSig = desired
@@ -1159,14 +1151,25 @@ func (d *Daemon) applyAggregator(er *logging.EventReader, cfg *config.Config) {
 	})
 
 	// Track the flush goroutine on aggWg so stopAggregator can JOIN it at
-	// shutdown (#5523 C179-093). A retired generation (cancel+replace above)
-	// stays tracked until its ctx.Done final flush returns, so the shutdown join
-	// covers both the live generation and any still-flushing retired one.
+	// shutdown (#5523 C179-093). Add before launching Run and before cancelling
+	// oldCancel so aggWg stays positive across the hot-swap and covers both
+	// the live generation and any still-flushing retired one.
 	d.aggWg.Add(1)
 	go func() {
 		defer d.aggWg.Done()
 		agg.Run(ctx)
 	}()
+
+	if oldCancel != nil {
+		// #19943: barrier against callbacks that loaded the old pointer before
+		// Store(agg) so their in-memory TryAdd completes before oldCancel()
+		// triggers Run's final flush. Concurrent callbacks arriving after
+		// Store(agg) enter the new generation with zero silent drops. Never
+		// held across logging I/O.
+		d.aggDispatchMu.Lock()
+		d.aggDispatchMu.Unlock()
+		oldCancel()
+	}
 	slog.Info("session aggregation reporting enabled (5 min interval)")
 }
 

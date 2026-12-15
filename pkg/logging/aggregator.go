@@ -280,16 +280,22 @@ func (sa *SessionAggregator) Flush() (topSrc, topDst []AggregateEntry) {
 
 // flushWithDropped is Flush plus the per-window overflow (eviction) counts.
 func (sa *SessionAggregator) flushWithDropped() (topSrc, topDst []AggregateEntry, droppedSrc, droppedDst uint64) {
-	return sa.flushWithDroppedWithClose(false)
+	topSrc, topDst, droppedSrc, droppedDst, _, _ = sa.flushSnapshot(false)
+	return
 }
 
-// flushWithDroppedWithClose swaps out both Space-Saving sets and their overflow
-// counters atomically under the lock so the snapshot is internally consistent
-// and the next window starts clean. When closing is true, sa.closed is latched
-// under the same lock acquisition before releasing mu so no subsequent TryAdd
-// can slip in after the final drain, while still releasing mu before any
-// logging I/O (#19943).
-func (sa *SessionAggregator) flushWithDroppedWithClose(closing bool) (topSrc, topDst []AggregateEntry, droppedSrc, droppedDst uint64) {
+// flushSnapshot swaps out both Space-Saving sets and their overflow counters
+// atomically under a single mu acquisition, reading logFn and maxKeys before
+// releasing mu so flushAndLogWithClose neither double-locks nor holds mu
+// across logging I/O. When closing is true, sa.closed is latched under the
+// same lock acquisition so no subsequent TryAdd can slip in after the final
+// drain (#19943).
+func (sa *SessionAggregator) flushSnapshot(closing bool) (
+	topSrc, topDst []AggregateEntry,
+	droppedSrc, droppedDst uint64,
+	logFn func(severity int, msg string),
+	maxKeys int,
+) {
 	sa.mu.Lock()
 	n := sa.topN
 	topSrc, droppedSrc = sa.srcs.topAndReset(n)
@@ -297,6 +303,8 @@ func (sa *SessionAggregator) flushWithDroppedWithClose(closing bool) (topSrc, to
 	if closing {
 		sa.closed = true
 	}
+	logFn = sa.logFn
+	maxKeys = sa.maxKeys
 	sa.mu.Unlock()
 	return
 }
@@ -337,16 +345,11 @@ func (sa *SessionAggregator) flushAndLog() {
 }
 
 func (sa *SessionAggregator) flushAndLogWithClose(closing bool) {
-	topSrc, topDst, droppedSrc, droppedDst := sa.flushWithDroppedWithClose(closing)
+	topSrc, topDst, droppedSrc, droppedDst, logFn, maxKeys := sa.flushSnapshot(closing)
 
 	if len(topSrc) == 0 && len(topDst) == 0 && droppedSrc == 0 && droppedDst == 0 {
 		return
 	}
-
-	sa.mu.Lock()
-	logFn := sa.logFn
-	maxKeys := sa.maxKeys
-	sa.mu.Unlock()
 
 	// Surface the counter set overflowing. A non-zero count means new
 	// source/destination keys evicted an existing counter this window because

@@ -70,9 +70,12 @@ func TestAggregatorRetirePausedCallbackDisable19943(t *testing.T) {
 
 	paused := make(chan struct{})
 	release := make(chan struct{})
+	var hookOnce sync.Once
 	d.aggBeforeAddHook = func() {
-		close(paused)
-		<-release
+		hookOnce.Do(func() {
+			close(paused)
+			<-release
+		})
 	}
 
 	cbDone := make(chan struct{})
@@ -157,9 +160,12 @@ func TestAggregatorRetirePausedCallbackReplaceAndUnchanged19943(t *testing.T) {
 
 	paused := make(chan struct{})
 	release := make(chan struct{})
+	var hookOnce sync.Once
 	d.aggBeforeAddHook = func() {
-		close(paused)
-		<-release
+		hookOnce.Do(func() {
+			close(paused)
+			<-release
+		})
 	}
 
 	cbDone := make(chan struct{})
@@ -180,6 +186,24 @@ func TestAggregatorRetirePausedCallbackReplaceAndUnchanged19943(t *testing.T) {
 		d.applyAggregator(er, enabled)
 	}()
 
+	// While replacement is in progress and cb1 is paused on agg1, dispatch a
+	// concurrent SESSION_CLOSE (cb2). Because hot-swap publishes agg2 BEFORE
+	// fencing and never stores nil, cb2 must land in agg2 with zero silent drops.
+	deadline := time.Now().Add(2 * time.Second)
+	for d.aggregatorPtr.Load() == agg1 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	agg2 := d.aggregatorPtr.Load()
+	if agg2 == nil || agg2 == agg1 {
+		t.Fatalf("hot-swap failed to publish agg2 before barrier: agg1=%p agg2=%p", agg1, agg2)
+	}
+
+	cb2Done := make(chan struct{})
+	go func() {
+		defer close(cb2Done)
+		d.aggregationCallback(testCloseRec19943("10.20.0.4", 4000), nil)
+	}()
+
 	select {
 	case <-replaceDone:
 		t.Fatal("replacement retired agg1 before paused callback completed")
@@ -188,21 +212,38 @@ func TestAggregatorRetirePausedCallbackReplaceAndUnchanged19943(t *testing.T) {
 
 	close(release)
 	<-cbDone
-	d.aggBeforeAddHook = nil
 	<-replaceDone
+	<-cb2Done
+	d.aggBeforeAddHook = nil
 
-	agg2 := d.aggregatorPtr.Load()
-	if agg2 == nil || agg2 == agg1 {
-		t.Fatalf("replacement did not publish a fresh generation: agg1=%p agg2=%p", agg1, agg2)
+	if d.aggregatorPtr.Load() != agg2 {
+		t.Fatalf("published aggregator changed unexpectedly: got %p want %p", d.aggregatorPtr.Load(), agg2)
 	}
 	waitForMsg19943(t, &mu1, &msgs1, "10.20.0.1")
 	waitForMsg19943(t, &mu1, &msgs1, "10.20.0.2")
 
-	// New event lands in agg2 only; agg1 rejects late events.
+	// Wait for agg1's Run goroutine to latch closed and verify late TryAdd
+	// on agg1 is rejected and counted.
+	closeDeadline := time.Now().Add(2 * time.Second)
+	for !agg1.IsClosed() && time.Now().Before(closeDeadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !agg1.IsClosed() {
+		t.Fatal("agg1 did not close after hot-swap cancellation")
+	}
+	if agg1.TryAdd(testCloseRec19943("10.20.0.99", 999)) {
+		t.Fatal("retired agg1 accepted late SESSION_CLOSE after close")
+	}
+	if got := agg1.RejectedAfterClose(); got != 1 {
+		t.Fatalf("agg1.RejectedAfterClose() = %d, want 1", got)
+	}
+
+	// Subsequent event plus the concurrent hot-swap event (10.20.0.4) must
+	// both be present in agg2 (zero silent drops).
 	d.aggregationCallback(testCloseRec19943("10.20.0.3", 3000), nil)
 	top2, _ := agg2.Flush()
-	if len(top2) != 1 || top2[0].IP != "10.20.0.3" {
-		t.Fatalf("generation 2 flush = %+v, want only 10.20.0.3", top2)
+	if len(top2) != 2 || top2[0].IP != "10.20.0.4" || top2[1].IP != "10.20.0.3" {
+		t.Fatalf("generation 2 flush = %+v, want [10.20.0.4, 10.20.0.3]", top2)
 	}
 }
 
@@ -273,7 +314,10 @@ func TestAggregatorBoundedShutdownPausedCallbackAndStalledSink19943(t *testing.T
 
 		inIO := make(chan struct{})
 		unblockIO := make(chan struct{})
-		t.Cleanup(func() { close(unblockIO) })
+		t.Cleanup(func() {
+			close(unblockIO)
+			d.aggWg.Wait()
+		})
 		agg.SetLogFunc(func(_ int, _ string) {
 			select {
 			case <-inIO:

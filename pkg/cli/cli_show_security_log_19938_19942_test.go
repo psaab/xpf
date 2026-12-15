@@ -133,8 +133,8 @@ func TestShowSecurityLogBootstrapAndFallbackReason19942(t *testing.T) {
 		Reason: "day-0 syntax error\x1b[31m\nforged",
 	})
 	eb.Add(logging.EventRecord{
-		Time:   time.Date(2026, 12, 15, 10, 0, 1, 0, time.UTC),
-		Type:   "CUSTOM_DIAG",
+		Time:    time.Date(2026, 12, 15, 10, 0, 1, 0, time.UTC),
+		Type:    "CUSTOM_DIAG",
 		SrcAddr: "10.0.0.1:1", DstAddr: "10.0.0.2:2", Protocol: "TCP",
 		Reason: "diag-context-19942",
 	})

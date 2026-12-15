@@ -32,11 +32,15 @@ func newSSERecorder19941() *sseRecorder19941 {
 	}
 }
 
-func (r *sseRecorder19941) Header() http.Header         { return r.hdr }
-func (r *sseRecorder19941) WriteHeader(_ int)           {}
-func (r *sseRecorder19941) Write(p []byte) (int, error) { r.mu.Lock(); defer r.mu.Unlock(); return r.body.Write(p) }
-func (r *sseRecorder19941) Flush()                      { r.once.Do(func() { close(r.flushed) }) }
-func (r *sseRecorder19941) String() string              { r.mu.Lock(); defer r.mu.Unlock(); return r.body.String() }
+func (r *sseRecorder19941) Header() http.Header { return r.hdr }
+func (r *sseRecorder19941) WriteHeader(_ int)   {}
+func (r *sseRecorder19941) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.body.Write(p)
+}
+func (r *sseRecorder19941) Flush()         { r.once.Do(func() { close(r.flushed) }) }
+func (r *sseRecorder19941) String() string { r.mu.Lock(); defer r.mu.Unlock(); return r.body.String() }
 
 func rawFilterLogFrameREST19941(ruleID, termID, policyID uint32) []byte {
 	data := make([]byte, 160)

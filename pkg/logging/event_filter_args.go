@@ -120,13 +120,18 @@ func ParseEventFilterArgsWithConfig(args []string, zoneIDs map[string]uint32, ha
 			// ResolveSessionZoneFilter so colliding low-16 wire IDs (and
 			// low-16 == 0 zones) arm ZoneName + ZoneAmbiguous16 corroboration
 			// instead of aliasing records from another zone sharing uint16(zid).
+			// Check quarantine exclusion before accepting the active arm so a
+			// quarantined zone with zid <= 65535 and no surviving full-ID
+			// collider fails closed instead of hitting the legacy 16-bit arm
+			// and aliasing an unrelated surviving zone sharing the low 16 bits.
+			quarantined := cfg != nil && config.ZoneQuarantineExcludedReason(zoneName, cfg) != ""
 			zr := config.ResolveSessionZoneFilter(zid, zoneIDs, cfg)
-			if zr.Valid && zr.Active {
+			if zr.Valid && zr.Active && (!quarantined || zr.ZoneName != "") {
 				filter.Zone = zr.WireID
 				filter.ZoneName = zr.ZoneName
 				filter.ZoneAmbiguous16 = zr.Ambiguous16
 				filter.HasZone = true
-			} else if cfg != nil && config.ZoneQuarantineExcludedReason(zoneName, cfg) != "" {
+			} else if quarantined {
 				// Quarantined zone with no surviving collider: fail closed on
 				// row matching so it never aliases another zone's wire ID.
 				filter.Zone = uint16(zid)

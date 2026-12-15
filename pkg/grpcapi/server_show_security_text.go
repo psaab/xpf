@@ -1,8 +1,9 @@
-// Phase 12 of #1043: extract the seven residual ShowText case bodies
-// (`ipsec-statistics`, `tunnels`, `rpm`, `security-log`,
+// Phase 12 of #1043: extract the residual ShowText case bodies
+// (`ipsec-statistics`, `tunnels`, `rpm`,
 // `security-alarms`/`security-alarms-detail`, `schedulers`,
-// `applications`) into dedicated methods. Same methodology as Phases
-// 1-11: semantic relocation, no behavior change. Each case body is
+// `applications`) into dedicated methods (`security-log` moved to
+// server_show_security_log.go in #19938/#19939). Same methodology as
+// Phases 1-11: semantic relocation, no behavior change. Each case body is
 // moved verbatim apart from `&buf` references becoming `buf`
 // (passed-in `*strings.Builder`) and `if … { … } else { … }`
 // flattened into early-return form where it shortens an indent level.
@@ -11,9 +12,8 @@
 // `return nil, status.Errorf` path); the dispatcher rewraps via
 // `if err := …; err != nil { return nil, err }`.
 //
-// `showSecurityLog` and `showSecurityAlarms` take their gRPC-request
-// inputs (`filter` and `topic` respectively) as parameters so the
-// bodies no longer reference the `req` struct directly.
+// `showSecurityAlarms` takes its gRPC-request input (`topic`) as a
+// parameter so the body no longer references the `req` struct directly.
 //
 // This phase brings server_show.go below the 2,000 LOC modularity
 // threshold (#1043) — closing the audit that started at 4,072 LOC.
