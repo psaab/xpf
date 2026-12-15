@@ -9,6 +9,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -24,6 +25,9 @@ type counterErrCLIDP struct {
 }
 
 func (d *counterErrCLIDP) IsLoaded() bool { return true }
+func (d *counterErrCLIDP) SessionCountContext(context.Context) (int, int, error) {
+	return 0, 0, nil
+}
 
 func (d *counterErrCLIDP) ReadGlobalCounter(uint32) (uint64, error) {
 	return 0, errors.New("counter bridge degraded")
@@ -50,7 +54,10 @@ func (d *lateCounterErrCLIDP) ReadGlobalCounter(idx uint32) (uint64, error) {
 	return 0, nil
 }
 
-func (d *lateCounterErrCLIDP) SessionCount() (int, int)          { return 0, 0 }
+func (d *lateCounterErrCLIDP) SessionCount() (int, int) { return 0, 0 }
+func (d *lateCounterErrCLIDP) SessionCountContext(context.Context) (int, int, error) {
+	return 0, 0, nil
+}
 func (d *lateCounterErrCLIDP) GetMapStats() []dataplane.MapStats { return nil }
 
 // natCounterErrCLIDP fails ReadGlobalCounter and stubs the session iterators

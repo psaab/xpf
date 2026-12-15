@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -17,6 +18,9 @@ type sentinelCLI17193DP struct {
 
 func (d *sentinelCLI17193DP) IsLoaded() bool           { return true }
 func (d *sentinelCLI17193DP) SessionCount() (int, int) { return 7, 5 }
+func (d *sentinelCLI17193DP) SessionCountContext(context.Context) (int, int, error) {
+	return 7, 5, nil
+}
 func (d *sentinelCLI17193DP) ReadGlobalCounter(idx uint32) (uint64, error) {
 	switch idx {
 	case dataplane.GlobalCtrFlowCacheFlush, dataplane.GlobalCtrFlowCacheInvalidate,

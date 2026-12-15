@@ -92,22 +92,16 @@ func (s *Server) showFlowStatistics(ctx context.Context, buf *strings.Builder) e
 	if err != nil {
 		return sessionCountStatus(walkCtx, err)
 	}
-	value := func(idx uint32) uint64 {
-		v, _ := snap.Value(idx)
-		return v
-	}
 	line := func(label string, idx uint32) {
-		if snap.IsUnavailable(idx) {
-			fmt.Fprintf(buf, "  %-30s %s\n", label, "unavailable")
-			return
-		}
-		fmt.Fprintf(buf, "  %-30s %d\n", label, value(idx))
+		fmt.Fprintf(buf, "  %-30s %s\n", label, snap.FormatValue(idx))
 	}
-	sessNew := value(dataplane.GlobalCtrSessionsNew)
-	sessClosed := value(dataplane.GlobalCtrSessionsClosed)
 	buf.WriteString("Flow statistics:\n")
 	fmt.Fprintf(buf, "  %-30s %d\n", "Current sessions:", v4Cur+v6Cur)
-	fmt.Fprintf(buf, "  %-30s %d\n", "Local forwarding sessions (created-closed):", dataplane.CurrentSessions(sessNew, sessClosed))
+	if localDelta, ok := snap.LocalForwardingSessions(); ok {
+		fmt.Fprintf(buf, "  %-30s %d\n", "Local forwarding sessions (created-closed):", localDelta)
+	} else {
+		fmt.Fprintf(buf, "  %-30s %s\n", "Local forwarding sessions (created-closed):", "unavailable")
+	}
 	line("Sessions created:", dataplane.GlobalCtrSessionsNew)
 	line("Sessions closed:", dataplane.GlobalCtrSessionsClosed)
 	buf.WriteString("\n")
@@ -124,17 +118,16 @@ func (s *Server) showFlowStatistics(ctx context.Context, buf *strings.Builder) e
 	line("Destination MAC drops:", dataplane.GlobalCtrDstMACDrops)
 	line("Host-inbound allowed:", dataplane.GlobalCtrHostInbound)
 	line("NAT64 translations:", dataplane.GlobalCtrNAT64Xlate)
-	cacheHit, cacheHitOK := snap.Value(dataplane.GlobalCtrFlowCacheHit)
-	cacheMiss, cacheMissOK := snap.Value(dataplane.GlobalCtrFlowCacheMiss)
-	if (cacheHitOK && cacheHit > 0) || (cacheMissOK && cacheMiss > 0) {
+	if snap.ShowFlowCache() {
 		buf.WriteString("\n")
 		line("Flow cache hits:", dataplane.GlobalCtrFlowCacheHit)
 		line("Flow cache misses:", dataplane.GlobalCtrFlowCacheMiss)
 		line("Flow cache flushes:", dataplane.GlobalCtrFlowCacheFlush)
 		line("Flow cache invalidations:", dataplane.GlobalCtrFlowCacheInvalidate)
-		if cacheHit+cacheMiss > 0 {
-			hitRate := float64(cacheHit) / float64(cacheHit+cacheMiss) * 100
+		if hitRate, ok := snap.FlowCacheHitRate(); ok {
 			fmt.Fprintf(buf, "  %-30s %.1f%%\n", "Flow cache hit rate:", hitRate)
+		} else {
+			fmt.Fprintf(buf, "  %-30s %s\n", "Flow cache hit rate:", "unavailable")
 		}
 	}
 	if snap.Err != nil {

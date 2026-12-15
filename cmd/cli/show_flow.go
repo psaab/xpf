@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/psaab/xpf/pkg/appid"
+	"github.com/psaab/xpf/pkg/cliterm"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
 	"github.com/psaab/xpf/pkg/termsafe"
 )
@@ -242,7 +243,30 @@ func (c *ctl) showFlowSession(args []string) error {
 		printNodeSessionHeader(int(resp.Peer.NodeId))
 		printSessionEntries(resp.Peer, brief)
 	}
+	printPeerFetchWarning(resp.GetPeerStatus(), resp.GetPeerError(), "sessions")
 	return nil
+}
+
+// printPeerFetchWarning renders a shared LOCAL-ONLY warning when the server
+// classified a cluster-peer fetch as incomplete (UNREACHABLE or BUSY) across
+// remote session list, brief, and summary output (#5320, #19950). Standalone
+// (NOT_APPLICABLE), legacy (UNSPECIFIED), and successful (OK) outcomes emit no
+// warning; a nil peer payload alone is never treated as a failure.
+func printPeerFetchWarning(status pb.PeerFetchStatus, peerErr, subject string) {
+	var reason string
+	switch status {
+	case pb.PeerFetchStatus_PEER_FETCH_STATUS_UNREACHABLE:
+		reason = "cluster peer unreachable"
+	case pb.PeerFetchStatus_PEER_FETCH_STATUS_BUSY:
+		reason = "cluster peer busy (session scan concurrency limit reached)"
+	default:
+		return
+	}
+	fmt.Printf("\nwarning: %s; %s above are LOCAL-ONLY", reason, subject)
+	if peerErr != "" {
+		fmt.Printf(" (%s)", termsafe.SanitizeForDisplay(peerErr))
+	}
+	fmt.Println()
 }
 
 func printNodeSessionHeader(nodeID int) {
@@ -276,15 +300,7 @@ func printSessionEntries(resp *pb.GetSessionsResponse, brief bool) {
 			if outZone == "" {
 				outZone = fmt.Sprintf("%d", se.EgressZone)
 			}
-			natFlag := " "
-			if se.Nat != "" {
-				if strings.Contains(se.Nat, "SNAT") {
-					natFlag = "S"
-				}
-				if strings.Contains(se.Nat, "DNAT") || strings.HasPrefix(se.Nat, "dst") {
-					natFlag = "D"
-				}
-			}
+			natFlag := cliterm.SessionNATFlag(se.NatSrcAddr, se.NatDstAddr, se.Nat)
 			st := se.State
 			if len(st) > 5 {
 				st = st[:5]
@@ -316,8 +332,9 @@ func printSessionEntries(resp *pb.GetSessionsResponse, brief bool) {
 		}
 
 		haStr := sessionHAStateLabel(se)
-		fmt.Printf("Session ID: %d, Policy name: %s/%d, HA State: %s, Timeout: %d, Session State: Unknown (validity not tracked)\n",
-			sid, polDisplay, se.PolicyId, haStr, se.TimeoutSeconds)
+		originStr := cliterm.SessionOriginLabel(se.GetOrigin())
+		fmt.Printf("Session ID: %d, Policy name: %s/%d, HA State: %s, Timeout: %d, Origin: %s, Session State: Unknown (validity not tracked)\n",
+			sid, polDisplay, se.PolicyId, haStr, se.TimeoutSeconds, originStr)
 
 		inIf := se.IngressInterface
 		if inIf == "" {
@@ -439,16 +456,9 @@ func (c *ctl) showSessionSummary(summaryReq *pb.GetSessionSummaryRequest) error 
 		printSessionSummaryBlock(resp)
 	}
 
-	// #5320: when the cluster peer was requested but could not be reached the
-	// totals above are LOCAL-ONLY. Surface that instead of letting a peer
-	// partition masquerade as a healthy low session count.
-	if resp.GetPeerStatus() == pb.PeerFetchStatus_PEER_FETCH_STATUS_UNREACHABLE {
-		fmt.Printf("\nwarning: cluster peer unreachable; counts above are LOCAL-ONLY")
-		if e := resp.GetPeerError(); e != "" {
-			fmt.Printf(" (%s)", e)
-		}
-		fmt.Println()
-	}
+	// #5320 / #19950: surface both connectivity loss (UNREACHABLE) and
+	// admission refusal (BUSY) via the shared peer-outcome renderer.
+	printPeerFetchWarning(resp.GetPeerStatus(), resp.GetPeerError(), "counts")
 	return nil
 }
 

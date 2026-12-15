@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -10,8 +11,11 @@ import (
 	"strings"
 
 	"github.com/psaab/xpf/pkg/appid"
+	"github.com/psaab/xpf/pkg/cliterm"
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane"
+	"github.com/psaab/xpf/pkg/dataplane/mgmtview"
+	"github.com/psaab/xpf/pkg/diagcmd"
 	"github.com/psaab/xpf/pkg/flowexport"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
 	"github.com/psaab/xpf/pkg/logging"
@@ -206,10 +210,10 @@ func natDivergenceWarning(tuple string, local, peer uint16, peerPresent bool) st
 // "unknown" is honest, re-deriving it from the peer's HA flag would
 // repeat the original defect (an ownership guess dressed as provenance).
 func peerSessionOriginLabel(se *pb.SessionEntry) string {
-	if se == nil || se.Origin == "" {
-		return "unknown"
+	if se == nil {
+		return cliterm.SessionOriginLabel("")
 	}
-	return se.Origin
+	return cliterm.SessionOriginLabel(se.Origin)
 }
 
 // peerSessionHAState renders the peer row's HA ownership as reported by
@@ -258,12 +262,7 @@ func (c *CLI) showStatistics(detail bool) error {
 
 	fmt.Println("Global statistics:")
 	for _, n := range names {
-		if snap.IsUnavailable(n.idx) {
-			fmt.Printf("  %-25s %s\n", n.name+":", "unavailable")
-			continue
-		}
-		v, _ := snap.Value(n.idx)
-		fmt.Printf("  %-25s %d\n", n.name+":", v)
+		fmt.Printf("  %-25s %s\n", n.name+":", snap.FormatValue(n.idx))
 	}
 
 	if !detail {
@@ -275,8 +274,16 @@ func (c *CLI) showStatistics(detail bool) error {
 		return nil
 	}
 
-	// Active session counts
-	v4, v6 := c.dp.SessionCount()
+	// Active session counts (#19928: bounded, cancellable, error-returning walk).
+	release, walkCtx, err := cliSessionWalkLimiter.AcquireCtx(context.Background())
+	if err != nil {
+		return fmt.Errorf("session scan concurrency limit reached; retry shortly")
+	}
+	defer release()
+	v4, v6, err := cliSessionCountContext(walkCtx, c.dp)
+	if err != nil {
+		return fmt.Errorf("session count failed: %w", err)
+	}
 	fmt.Printf("\nActive sessions:\n")
 	fmt.Printf("  %-25s %d\n", "IPv4 sessions:", v4)
 	fmt.Printf("  %-25s %d\n", "IPv6 sessions:", v6)
@@ -844,7 +851,7 @@ func (c *CLI) showFlowSession(args []string) error {
 					}
 					inZone = f.zoneDisplay(uint16(se.IngressZone), inZone)
 					outZone = f.zoneDisplay(uint16(se.EgressZone), outZone)
-					natFlag := peerSessionNATFlag(se.Nat)
+					natFlag := cliterm.SessionNATFlag(se.NatSrcAddr, se.NatDstAddr, se.Nat)
 					st := se.State
 					if len(st) > 5 {
 						st = st[:5]
@@ -1068,60 +1075,138 @@ func (c *CLI) showFlowTimeouts() error {
 	return nil
 }
 
-// cliSessionCount reads table occupancy via the unwrapped backend,
-// mirroring backendSessionCount, so a test double whose embedded manager
-// is nil yields (0,0) rather than a promoted-method panic.
-func cliSessionCount(dp cliRuntime) (v4, v6 int) {
+// cliSessionWalkLimiter bounds concurrent full-table session walks on the
+// daemon-local CLI surface, sharing the process-wide diagcmd.SessionWalkLimiter
+// with REST and gRPC (#19928).
+var cliSessionWalkLimiter = diagcmd.SessionWalkLimiter
+
+const cliSessionWalkCancelInterval = 1024
+
+// cliSessionCountContext counts forward-only sessions via the context-aware
+// management view (SessionCountContext) or an error-returning cancellable
+// forward-only fallback walk, discarding partial totals on error or
+// cancellation (#19928). It never masks panics to (0, 0).
+func cliSessionCountContext(ctx context.Context, dp cliRuntime) (v4, v6 int, err error) {
 	if dp == nil {
-		return 0, 0
+		return 0, 0, fmt.Errorf("dataplane not loaded")
 	}
-	defer func() {
-		if recover() != nil {
-			v4, v6 = 0, 0
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
+	backend := mgmtview.Unwrap(dp)
+	if backend == nil {
+		return 0, 0, fmt.Errorf("dataplane not loaded")
+	}
+	if v4, v6, err, ok := mgmtview.SessionCountContext(ctx, backend); ok {
+		return v4, v6, err
+	}
+	iterDP, ok := backend.(interface {
+		IterateSessions(func(dataplane.SessionKey, dataplane.SessionValue) bool) error
+		IterateSessionsV6(func(dataplane.SessionKeyV6, dataplane.SessionValueV6) bool) error
+	})
+	if !ok {
+		return 0, 0, fmt.Errorf("dataplane session iteration unavailable")
+	}
+	visited := 0
+	if err := iterDP.IterateSessions(func(_ dataplane.SessionKey, val dataplane.SessionValue) bool {
+		visited++
+		if visited%cliSessionWalkCancelInterval == 0 && ctx.Err() != nil {
+			return false
 		}
-	}()
-	return dp.SessionCount()
+		if val.IsReverse == 0 {
+			v4++
+		}
+		return true
+	}); err != nil {
+		if ctx.Err() != nil {
+			return 0, 0, ctx.Err()
+		}
+		return 0, 0, err
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
+	visited = 0
+	if err := iterDP.IterateSessionsV6(func(_ dataplane.SessionKeyV6, val dataplane.SessionValueV6) bool {
+		visited++
+		if visited%cliSessionWalkCancelInterval == 0 && ctx.Err() != nil {
+			return false
+		}
+		if val.IsReverse == 0 {
+			v6++
+		}
+		return true
+	}); err != nil {
+		if ctx.Err() != nil {
+			return 0, 0, ctx.Err()
+		}
+		return 0, 0, err
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
+	return v4, v6, nil
 }
 
 // showFlowStatistics displays flow statistics from BPF global counters.
 
 func (c *CLI) showFlowStatistics() error {
+	return c.showFlowStatisticsContext(context.Background())
+}
+
+func (c *CLI) showFlowStatisticsContext(parentCtx context.Context) error {
 	if c.dp == nil || !c.dp.IsLoaded() {
 		fmt.Println("Flow statistics: dataplane not loaded")
 		return nil
 	}
 
-	// #17193: one shared snapshot classifies every global counter once.
-	// #3345: a genuine failure still warns below; #13274: unavailable
-	// counters print "unavailable", never a fabricated 0, and never
-	// trigger the read-failed warning.
-	snap := dataplane.ReadGlobalCounters(c.dp, dataplane.AllGlobalCounterIndexes()...)
-	value := func(idx uint32) uint64 {
-		v, _ := snap.Value(idx)
-		return v
-	}
-	line := func(label string, idx uint32) {
-		if snap.IsUnavailable(idx) {
-			fmt.Printf("  %-30s %s\n", label, "unavailable")
-			return
-		}
-		fmt.Printf("  %-30s %d\n", label, value(idx))
-	}
+	ctx, cancel := context.WithCancel(parentCtx)
+	defer cancel()
+	c.cmdMu.Lock()
+	c.cmdCancel = cancel
+	c.cmdMu.Unlock()
+	defer func() {
+		c.cmdMu.Lock()
+		c.cmdCancel = nil
+		c.cmdMu.Unlock()
+	}()
 
-	sessNew := value(dataplane.GlobalCtrSessionsNew)
-	sessClosed := value(dataplane.GlobalCtrSessionsClosed)
-	screenDrops := value(dataplane.GlobalCtrScreenDrops)
-	cacheHit, cacheHitOK := snap.Value(dataplane.GlobalCtrFlowCacheHit)
-	cacheMiss, cacheMissOK := snap.Value(dataplane.GlobalCtrFlowCacheMiss)
+	// #19928: admit the local occupancy walk through the shared walk limiter
+	// and fail visibly on walk error or cancellation without printing a
+	// partial numeric count.
+	release, walkCtx, err := cliSessionWalkLimiter.AcquireCtx(ctx)
+	if err != nil {
+		return fmt.Errorf("session scan concurrency limit reached; retry shortly")
+	}
+	defer release()
 
-	// #15236 (A52-05): "Current sessions" is table occupancy from
-	// SessionCount(), not create-minus-expire of locally created sessions
+	// #15236 (A52-05): "Current sessions" is table occupancy from the
+	// forward-only walk, not create-minus-expire of locally created sessions
 	// (wrong after failover/clear for peer-synced sessions). The counter
 	// delta is kept under its honest local-forwarding label.
-	v4Cur, v6Cur := cliSessionCount(c.dp)
+	v4Cur, v6Cur, err := cliSessionCountContext(walkCtx, c.dp)
+	if err != nil {
+		return fmt.Errorf("session count failed: %w", err)
+	}
+
+	// #17193 / #19929: one shared snapshot classifies every global counter
+	// once and gates derived deltas/ratios on complete operand availability.
+	// #3345: genuine read failures still warn below; #13274: known-unsourced
+	// counters print "unavailable" without triggering the read-failed warning.
+	snap := dataplane.ReadGlobalCounters(c.dp, dataplane.AllGlobalCounterIndexes()...)
+	line := func(label string, idx uint32) {
+		fmt.Printf("  %-30s %s\n", label, snap.FormatValue(idx))
+	}
+
+	screenDrops, screenDropsOK := snap.Value(dataplane.GlobalCtrScreenDrops)
+
 	fmt.Println("Flow statistics:")
 	fmt.Printf("  %-30s %d\n", "Current sessions:", v4Cur+v6Cur)
-	fmt.Printf("  %-30s %d\n", "Local forwarding sessions (created-closed):", dataplane.CurrentSessions(sessNew, sessClosed))
+	if localDelta, ok := snap.LocalForwardingSessions(); ok {
+		fmt.Printf("  %-30s %d\n", "Local forwarding sessions (created-closed):", localDelta)
+	} else {
+		fmt.Printf("  %-30s %s\n", "Local forwarding sessions (created-closed):", "unavailable")
+	}
 	line("Sessions created:", dataplane.GlobalCtrSessionsNew)
 	line("Sessions closed:", dataplane.GlobalCtrSessionsClosed)
 	fmt.Println()
@@ -1141,20 +1226,21 @@ func (c *CLI) showFlowStatistics() error {
 	line("Host-inbound denied:", dataplane.GlobalCtrHostInboundDeny)
 
 	// Flow cache (IPv4 + IPv6)
-	if (cacheHitOK && cacheHit > 0) || (cacheMissOK && cacheMiss > 0) {
+	if snap.ShowFlowCache() {
 		fmt.Println()
 		line("Flow cache hits:", dataplane.GlobalCtrFlowCacheHit)
 		line("Flow cache misses:", dataplane.GlobalCtrFlowCacheMiss)
 		line("Flow cache flushes:", dataplane.GlobalCtrFlowCacheFlush)
 		line("Flow cache invalidations:", dataplane.GlobalCtrFlowCacheInvalidate)
-		if cacheHit+cacheMiss > 0 {
-			hitRate := float64(cacheHit) / float64(cacheHit+cacheMiss) * 100
+		if hitRate, ok := snap.FlowCacheHitRate(); ok {
 			fmt.Printf("  %-30s %.1f%%\n", "Flow cache hit rate:", hitRate)
+		} else {
+			fmt.Printf("  %-30s %s\n", "Flow cache hit rate:", "unavailable")
 		}
 	}
 
 	// Screen drops breakdown
-	if screenDrops > 0 {
+	if screenDropsOK && screenDrops > 0 {
 		fmt.Println()
 		fmt.Printf("  %-30s %d\n", "Screen drops (total):", screenDrops)
 
@@ -1387,16 +1473,5 @@ func flowServerNotInstalledSuffix(fs *config.FlowServer) string {
 	return "  [NOT INSTALLED: " + reason + "]"
 }
 func peerSessionNATFlag(nat string) string {
-	hasSNAT := strings.Contains(nat, "SNAT")
-	hasDNAT := strings.Contains(nat, "DNAT") || strings.HasPrefix(nat, "dst")
-	switch {
-	case hasSNAT && hasDNAT:
-		return "B"
-	case hasSNAT:
-		return "S"
-	case hasDNAT:
-		return "D"
-	default:
-		return "-"
-	}
+	return cliterm.SessionNATFlag("", "", nat)
 }

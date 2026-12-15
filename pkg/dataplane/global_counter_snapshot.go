@@ -3,6 +3,7 @@ package dataplane
 import (
 	"errors"
 	"sort"
+	"strconv"
 )
 
 // GlobalCounterReader is the minimal read surface ReadGlobalCounters needs.
@@ -161,4 +162,49 @@ func (s GlobalCounterSnapshot) SortedUnavailableNames() []string {
 	names := s.UnavailableNames()
 	sort.Strings(names)
 	return names
+}
+
+// FormatValue returns the decimal counter value when idx read cleanly, or
+// "unavailable" when idx was known-unsourced or failed to read (#19929).
+func (s GlobalCounterSnapshot) FormatValue(idx uint32) string {
+	if v, ok := s.Value(idx); ok {
+		return strconv.FormatUint(v, 10)
+	}
+	return "unavailable"
+}
+
+// LocalForwardingSessions returns created-minus-closed only when BOTH
+// GlobalCtrSessionsNew and GlobalCtrSessionsClosed read cleanly from this
+// snapshot (#19929).
+func (s GlobalCounterSnapshot) LocalForwardingSessions() (uint64, bool) {
+	created, okNew := s.Value(GlobalCtrSessionsNew)
+	closed, okClosed := s.Value(GlobalCtrSessionsClosed)
+	if !okNew || !okClosed {
+		return 0, false
+	}
+	return CurrentSessions(created, closed), true
+}
+
+// ShowFlowCache reports whether the flow-cache counter section should be
+// rendered (at least one of hits or misses read cleanly and is positive).
+func (s GlobalCounterSnapshot) ShowFlowCache() bool {
+	hits, okHit := s.Value(GlobalCtrFlowCacheHit)
+	misses, okMiss := s.Value(GlobalCtrFlowCacheMiss)
+	return (okHit && hits > 0) || (okMiss && misses > 0)
+}
+
+// FlowCacheHitRate returns the percentage hit rate only when BOTH
+// GlobalCtrFlowCacheHit and GlobalCtrFlowCacheMiss read cleanly from this
+// snapshot and their sum is positive (#19929).
+func (s GlobalCounterSnapshot) FlowCacheHitRate() (float64, bool) {
+	hits, okHit := s.Value(GlobalCtrFlowCacheHit)
+	misses, okMiss := s.Value(GlobalCtrFlowCacheMiss)
+	if !okHit || !okMiss {
+		return 0, false
+	}
+	total := hits + misses
+	if total == 0 {
+		return 0, false
+	}
+	return float64(hits) / float64(total) * 100, true
 }

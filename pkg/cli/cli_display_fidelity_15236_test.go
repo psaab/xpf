@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"net"
 	"path/filepath"
 	"strings"
@@ -143,6 +144,9 @@ type stats15236DP struct {
 
 func (d *stats15236DP) IsLoaded() bool           { return true }
 func (d *stats15236DP) SessionCount() (int, int) { return 7, 5 }
+func (d *stats15236DP) SessionCountContext(context.Context) (int, int, error) {
+	return 7, 5, nil
+}
 func (d *stats15236DP) ReadGlobalCounter(idx uint32) (uint64, error) {
 	switch idx {
 	case dataplane.GlobalCtrSessionsNew:
