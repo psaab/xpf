@@ -882,22 +882,29 @@ func (r *Runner) Run(opts Options) (err error) {
 		}
 		if predecessorBackup != nil {
 			predecessorBackup.stashImmune = true
+			// Single invocation-scoped owner (#19840): dispose any unconsumed
+			// .predbak-* tree on ordinary/journal-error exits while keeping
+			// backups explicitly retained after a failed restore (#19839).
+			defer r.closePredecessorBackup(predecessorBackup)
 		}
 	}
 
 	// ---- PREFLIGHT (pure) ----
 	if !j.State.atLeast(StatePreflight) {
 		if err := r.preflight(j, predecessorBackup); err != nil {
+			var restoreErr error
 			if predecessorBackup != nil {
-				r.restoreCommittedPredecessorBackup(predecessorBackup)
+				restoreErr = r.restoreCommittedPredecessorBackup(predecessorBackup)
 			}
 			if isForwardEnvelopeGateRefusal(err) {
 				if cerr := r.clearJournal(); cerr != nil {
 					r.logf("upgrade: WARN clear journal on resumed envelope refuse: %v", cerr)
-					return fmt.Errorf("preflight: %w; failed to clear refusal journal: %v", err, cerr)
+					return wrapPredecessorRestoreError(
+						fmt.Errorf("preflight: %w; failed to clear refusal journal: %v", err, cerr),
+						predecessorBackup, restoreErr)
 				}
 			}
-			return fmt.Errorf("preflight: %w", err)
+			return wrapPredecessorRestoreError(fmt.Errorf("preflight: %w", err), predecessorBackup, restoreErr)
 		}
 		if err := r.transition(j, StatePreflight); err != nil {
 			return err
@@ -933,7 +940,13 @@ func (r *Runner) Run(opts Options) (err error) {
 		// PreviousVersion (even when current already names the target), and
 		// preserves the original snapshot otherwise.
 		if err := r.snapshotConfigDB(j, predecessorBackup); err != nil {
-			return fmt.Errorf("resume: re-snapshot config DB: %w", err)
+			var restoreErr error
+			if predecessorBackup != nil {
+				restoreErr = r.restoreCommittedPredecessorBackup(predecessorBackup)
+			}
+			return wrapPredecessorRestoreError(
+				fmt.Errorf("resume: re-snapshot config DB: %w", err),
+				predecessorBackup, restoreErr)
 		}
 		// Persist immediately: DBSnapshotPath and AdvancedStateFloor can BOTH
 		// change here (a DB deleted during the window flips AdvancedStateFloor
@@ -974,8 +987,8 @@ func (r *Runner) Run(opts Options) (err error) {
 			// failing copy (#1967 verify-fail cleanup). A committed
 			// predecessor re-staged as the target is NOT cleaned up: it is
 			// the live version's rollback target (#14720).
-			r.cleanupFailedVerifyCopy(j, predecessorBackup)
-			return fmt.Errorf("verify-dataplane: %w", err)
+			restoreErr := r.cleanupFailedVerifyCopy(j, predecessorBackup)
+			return wrapPredecessorRestoreError(fmt.Errorf("verify-dataplane: %w", err), predecessorBackup, restoreErr)
 		}
 		if err := r.transition(j, StateVerified); err != nil {
 			return err
@@ -1057,13 +1070,13 @@ func (r *Runner) Run(opts Options) (err error) {
 		}
 	}
 	if j.State.atLeast(StateStaged) && refuseNoTarget {
-		r.restoreCommittedPredecessorBackup(predecessorBackup)
-		return fmt.Errorf("refuse-before-STOP: no restorable previous version to roll "+
+		restoreErr := r.restoreCommittedPredecessorBackup(predecessorBackup)
+		return wrapPredecessorRestoreError(fmt.Errorf("refuse-before-STOP: no restorable previous version to roll "+
 			"back to (versions/current is absent, unreadable, or names a "+
 			"missing/incomplete runtime) and this is not a sanctioned first cut; "+
 			"refusing to proceed past STOP for the %s cut because a flip/start failure "+
 			"would leave the daemon offline with no recovery target. Re-seed the "+
-			"versioned runtime (xpfd seed-runtime), then re-run the upgrade", j.TargetVersion)
+			"versioned runtime (xpfd seed-runtime), then re-run the upgrade", j.TargetVersion), predecessorBackup, restoreErr)
 	}
 	// ---- KERNEL-ARM RE-STAMP PRE-STOP GATE (#15170, B17-01) ----
 	// Probe the #6639 6d re-stamp BEFORE STOP on every Run that has not yet
@@ -1073,8 +1086,8 @@ func (r *Runner) Run(opts Options) (err error) {
 	// discovered at 6d, after STOP, and the rollback re-flip hit it again.
 	if !j.State.atLeast(StateStopped) {
 		if err := r.validateKernelArmRestampPreStop(j); err != nil {
-			r.restoreCommittedPredecessorBackup(predecessorBackup)
-			return err
+			restoreErr := r.restoreCommittedPredecessorBackup(predecessorBackup)
+			return wrapPredecessorRestoreError(err, predecessorBackup, restoreErr)
 		}
 	}
 	if !j.State.atLeast(StateStopped) {
@@ -1083,10 +1096,13 @@ func (r *Runner) Run(opts Options) (err error) {
 			refusal := &forwardEnvelopeGateRefusal{phase: "STOP", err: err}
 			if cerr := r.clearJournal(); cerr != nil {
 				r.logf("upgrade: WARN clear journal on pre-STOP envelope refuse: %v", cerr)
-				return fmt.Errorf("%w; failed to clear refusal journal: %v", refusal, cerr)
+				restoreErr := r.restoreCommittedPredecessorBackup(predecessorBackup)
+				return wrapPredecessorRestoreError(
+					fmt.Errorf("%w; failed to clear refusal journal: %v", refusal, cerr),
+					predecessorBackup, restoreErr)
 			}
-			r.restoreCommittedPredecessorBackup(predecessorBackup)
-			return refusal
+			restoreErr := r.restoreCommittedPredecessorBackup(predecessorBackup)
+			return wrapPredecessorRestoreError(refusal, predecessorBackup, restoreErr)
 		}
 		// #19531 pre-STOP active-unit re-check: closes the TOCTOU window where
 		// an operator stops/disables xpfd during PREFLIGHT/COPY/VERIFY. Runs
@@ -1099,17 +1115,19 @@ func (r *Runner) Run(opts Options) (err error) {
 			if err := r.requireUnitActiveBeforeStop("pre-STOP"); err != nil {
 				if cerr := r.clearJournal(); cerr != nil {
 					r.logf("upgrade: WARN clear journal on pre-STOP unit-active refuse: %v", cerr)
-					r.restoreCommittedPredecessorBackup(predecessorBackup)
-					return fmt.Errorf("%w; failed to clear refusal journal: %v", err, cerr)
+					restoreErr := r.restoreCommittedPredecessorBackup(predecessorBackup)
+					return wrapPredecessorRestoreError(
+						fmt.Errorf("%w; failed to clear refusal journal: %v", err, cerr),
+						predecessorBackup, restoreErr)
 				}
-				r.restoreCommittedPredecessorBackup(predecessorBackup)
+				restoreErr := r.restoreCommittedPredecessorBackup(predecessorBackup)
 				if predecessorBackup == nil && j.TargetVersion != "" {
 					if cur, curErr := r.readCurrentVersion(); curErr == nil &&
 						j.TargetVersion != cur && j.TargetVersion != j.PreviousVersion {
 						_ = os.RemoveAll(filepath.Join(r.cfg.VersionsDir, "."+j.TargetVersion+".dbsnap"))
 					}
 				}
-				return err
+				return wrapPredecessorRestoreError(err, predecessorBackup, restoreErr)
 			}
 		}
 		// A committed predecessor reused as the staged target remains a
@@ -1146,13 +1164,21 @@ func (r *Runner) Run(opts Options) (err error) {
 	if !j.State.atLeast(StateStopped) {
 		stoppedByRun := false
 		if !opts.UnitAlreadyStopped {
+			wasActive, activeErr := r.cfg.Sys.UnitActive(r.cfg.Unit)
+			if activeErr != nil {
+				// Indeterminate active probe: conservatively treat StopUnit as
+				// having stopped a live unit so cut-boundary failure recovery
+				// does not strand a previously running daemon.
+				wasActive = true
+				r.logf("upgrade: WARN probe %s active state before STOP failed (%v); assuming active for boundary-failure recovery", r.cfg.Unit, activeErr)
+			}
 			r.logf("upgrade: stopping %s before cut-boundary snapshot and flip", r.cfg.Unit)
 			stopAttempted = true
 			if err := r.cfg.Sys.StopUnit(r.cfg.Unit); err != nil {
 				r.discardPredecessorBackup(predecessorBackup)
 				return fmt.Errorf("stop unit: %w", err)
 			}
-			stoppedByRun = true
+			stoppedByRun = wasActive
 		}
 		restartAfterBoundaryFailure := func(cause error) error {
 			if !stoppedByRun {
@@ -1171,8 +1197,24 @@ func (r *Runner) Run(opts Options) (err error) {
 			return restartAfterBoundaryFailure(fmt.Errorf("cut-boundary persist DB snapshot: %w", err))
 		}
 		r.logf("upgrade: captured cut-boundary config-DB snapshot after STOP")
+		prevState := j.State
 		if err := r.transition(j, StateStopped); err != nil {
-			return err
+			if isPostRenameJournalError(err) {
+				// Ambiguous publication (#19837): the STOPPED journal rename
+				// landed visibly on disk and only its parent-directory fsync
+				// failed. Do not flip with unproven durability and do not
+				// blindly restart the old daemon against a visibly landed
+				// STOPPED journal; leave the unit stopped and journal at
+				// STOPPED so a subsequent Run resumes cleanly.
+				r.logf("upgrade: WARN STOPPED journal rename landed with unproven directory durability (%v); leaving unit stopped at STOPPED for recovery", err)
+				return fmt.Errorf("cut-boundary persist STOPPED journal (post-rename sync unproven; unit left stopped at STOPPED): %w", err)
+			}
+			// Definitive pre-rename publication failure (#19837): the on-disk
+			// journal was not replaced and remains at prevState (pre-STOP).
+			// Restore the in-memory phase and restart the old daemon only when
+			// this invocation stopped a previously active unit.
+			j.State = prevState
+			return restartAfterBoundaryFailure(fmt.Errorf("cut-boundary persist STOPPED journal: %w", err))
 		}
 	}
 	// STOPPED is durable before FLIP, but it is not proof that the daemon
@@ -1755,7 +1797,14 @@ func (r *Runner) snapshotConfigDB(j *Journal, predecessorBackups ...*predecessor
 	}
 
 	if b := firstPredecessorBackup(predecessorBackups); b != nil && b.stashImmune && !b.demotedByReplacement {
-		r.applySnapshotStash(b, snapDir)
+		if err := r.applySnapshotStash(b, snapDir); err != nil {
+			// #19838: stash failed before atomic replacement; clear journal
+			// snapshot fields so we never report success advertising a
+			// wrong-era or incomplete snapshot.
+			j.DBSnapshotPath = ""
+			j.AdvancedStateFloor = false
+			return err
+		}
 		if b.dbsnapDir == snapDir {
 			j.DBSnapshotPath = snapDir
 		}
@@ -2088,11 +2137,12 @@ func (r *Runner) verify(j *Journal) error {
 // Best-effort: a cleanup failure is logged, never masking the verify error
 // the caller is about to return. If the dir was protected (active), we still
 // reset the journal so a retry re-enters cleanly.
-func (r *Runner) cleanupFailedVerifyCopy(j *Journal, predecessorBackups ...*predecessorStampBackup) {
+func (r *Runner) cleanupFailedVerifyCopy(j *Journal, predecessorBackups ...*predecessorStampBackup) error {
 	ver := j.TargetVersion
 	if ver == "" {
-		return
+		return nil
 	}
+	var restoreErr error
 	// Fail closed on an indeterminate live version (#14166): if `current`
 	// cannot be read (EIO, EINVAL when it is not a symlink, ...) we cannot
 	// prove ver is not the live dir, so NEVER delete it. Still rewind the
@@ -2107,7 +2157,7 @@ func (r *Runner) cleanupFailedVerifyCopy(j *Journal, predecessorBackups ...*pred
 		// NEVER delete it; restore its committed stamp/snapshot instead.
 		r.logf("upgrade: verify-fail cleanup SKIPPED for %s (it is the committed "+
 			"predecessor of live %s; preserving the rollback target)", ver, j.PreviousVersion)
-		r.restoreCommittedPredecessorBackup(predecessorBackup)
+		restoreErr = r.restoreCommittedPredecessorBackup(predecessorBackup)
 	} else if ver == j.PreviousVersion || ver == cur {
 		// Guard (a): the target version is the rollback target or the live
 		// `current` — its dir backs a runnable daemon. NEVER delete it. A
@@ -2152,7 +2202,7 @@ func (r *Runner) cleanupFailedVerifyCopy(j *Journal, predecessorBackups ...*pred
 		r.logf("upgrade: WARN reset journal after verify-fail cleanup failed (%v); "+
 			"leaving the DB snapshot in place to avoid a journal->removed-snapshot "+
 			"reference", err)
-		return
+		return restoreErr
 	}
 	// Drop the now-orphan DB snapshot taken at the original preflight (the
 	// retry re-snapshots from the possibly-changed live DB). Best-effort, and
@@ -2174,6 +2224,7 @@ func (r *Runner) cleanupFailedVerifyCopy(j *Journal, predecessorBackups ...*pred
 	if firstPredecessorBackup(predecessorBackups) == nil && ver != cur && ver != j.PreviousVersion {
 		_ = os.RemoveAll(filepath.Join(r.cfg.VersionsDir, "."+ver+".dbsnap"))
 	}
+	return restoreErr
 }
 
 func firstPredecessorBackup(backups []*predecessorStampBackup) *predecessorStampBackup {
