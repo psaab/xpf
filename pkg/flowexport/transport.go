@@ -86,6 +86,68 @@ func realLocalAddrs() ([]net.Addr, error) { return net.InterfaceAddrs() }
 // failure right behind the new bind lands in this grace too.
 var staleSourceGrace = 2 * time.Minute
 
+// localAddrSnapshot lazily captures one exact-IP host address set per write
+// fan-out or health snapshot so multi-collector loops pay at most one
+// net.InterfaceAddrs enumeration and O(1) per-collector lookup (#19933).
+// When enumeration fails or yields no parseable addresses, failOpen is true so
+// callers treat every address as assigned (preserving #16757 no-churn semantics).
+type localAddrSnapshot struct {
+	loaded   bool
+	failOpen bool
+	addrs    map[netip.Addr]struct{}
+}
+
+func (s *localAddrSnapshot) load() {
+	if s.loaded {
+		return
+	}
+	s.loaded = true
+	addrsFn := localAddrsFn
+	if addrsFn == nil {
+		addrsFn = realLocalAddrs
+	}
+	addrs, err := addrsFn()
+	if err != nil || len(addrs) == 0 {
+		s.failOpen = true
+		return
+	}
+	set := make(map[netip.Addr]struct{}, len(addrs))
+	for _, a := range addrs {
+		switch v := a.(type) {
+		case *net.IPNet:
+			if v.IP != nil {
+				if addr, ok := netipxFromIP(v.IP); ok {
+					set[addr.Unmap()] = struct{}{}
+				}
+			}
+		case *net.IPAddr:
+			if v.IP != nil {
+				if addr, ok := netipxFromIP(v.IP); ok {
+					set[addr.Unmap()] = struct{}{}
+				}
+			}
+		}
+	}
+	if len(set) == 0 {
+		s.failOpen = true
+		return
+	}
+	s.addrs = set
+}
+
+func (s *localAddrSnapshot) isAssigned(ip string) bool {
+	needle, err := netip.ParseAddr(ip)
+	if err != nil {
+		return true
+	}
+	s.load()
+	if s.failOpen {
+		return true
+	}
+	_, ok := s.addrs[needle.Unmap()]
+	return ok
+}
+
 // addrIsAssigned reports whether the IP literal ip (from a dialed socket's
 // LocalAddr) is still among the host's assigned addresses. Only an exact
 // address equality counts: the real net.InterfaceAddrs view carries
@@ -93,37 +155,8 @@ var staleSourceGrace = 2 * time.Minute
 // same-subnet renumber (192.0.2.1 -> 192.0.2.2) still assigned and park
 // export on the dead socket (#16757). The mask is ignored.
 func addrIsAssigned(ip string) bool {
-	addrsFn := localAddrsFn
-	if addrsFn == nil {
-		addrsFn = realLocalAddrs
-	}
-	addrs, err := addrsFn()
-	if err != nil || len(addrs) == 0 {
-		return true // enumeration failure: never churn or mark stale on no data
-	}
-	needle, err := netip.ParseAddr(ip)
-	if err != nil {
-		return true
-	}
-	// Unmap so a 4-in-6 LocalAddr compares equal to a v4 assigned address.
-	needle = needle.Unmap()
-	for _, a := range addrs {
-		switch v := a.(type) {
-		case *net.IPNet:
-			if v.IP != nil {
-				if addr, ok := netipxFromIP(v.IP); ok && addr.Unmap() == needle {
-					return true
-				}
-			}
-		case *net.IPAddr:
-			if v.IP != nil {
-				if addr, ok := netipxFromIP(v.IP); ok && addr.Unmap() == needle {
-					return true
-				}
-			}
-		}
-	}
-	return false
+	var snap localAddrSnapshot
+	return snap.isAssigned(ip)
 }
 
 func netipxFromIP(ip net.IP) (netip.Addr, bool) {
@@ -152,6 +185,12 @@ func localAddrOf(conn net.Conn) (addr net.Addr) {
 // assigned. c.mu must NOT be held. No staleness signal exists while netip
 // parsing fails or enumeration yields nothing.
 func (c *collectorConn) sourceStale() bool {
+	return c.sourceStaleWith(nil)
+}
+
+// sourceStaleWith checks whether c's dialed source is no longer assigned using
+// the shared lazy snapshot snap when non-nil (or a fresh enumeration when nil).
+func (c *collectorConn) sourceStaleWith(snap *localAddrSnapshot) bool {
 	c.mu.RLock()
 	stale, dialedAt, conn := c.stale, c.dialedAt, c.conn
 	c.mu.RUnlock()
@@ -168,6 +207,9 @@ func (c *collectorConn) sourceStale() bool {
 	host, _, err := net.SplitHostPort(la.String())
 	if err != nil {
 		return false
+	}
+	if snap != nil {
+		return !snap.isAssigned(host)
 	}
 	return !addrIsAssigned(host)
 }
@@ -552,26 +594,44 @@ func (cc *collectorConns) writeAllDetailed(pkt []byte, errMsg string) []collecto
 		markRemainingClosed(0)
 		return outcomes
 	}
-	// #15073: a still-healthy collector whose implicit source was
-	// renumbered away keeps succeeding on IPv6 (and counts exported
-	// with a dead source on IPv4) because the socket is never
-	// re-dialed. Re-dial those canary-stale sockets BEFORE the write
-	// fan-out so the write below lands on the live source; a failed
-	// re-dial parks the collector unhealthy instead of writing from
-	// the removed address. Unhealthy/probing sockets are handled by
-	// the write-failure redial below, so the canary stays off them.
+	// #15073/#19932/#19933: a still-healthy collector whose implicit source was
+	// renumbered away keeps succeeding on IPv6 (and counts exported with a dead
+	// source on IPv4) because the socket is never re-dialed. Re-dial those
+	// canary-stale sockets BEFORE the write fan-out using one lazy per-fanout
+	// address snapshot (#19933) so the write below lands on the live source.
+	// A collector already parked after a failed stale-source redial retries its
+	// stale redial once its backoff expires (#19932) instead of probing the
+	// retired-source socket; ordinary unhealthy collectors stay on write probing
+	// while their source remains assigned.
+	var preflightAddrs localAddrSnapshot
 	for i, c := range cc.conns {
 		if cc.isClosed() {
 			markRemainingClosed(0)
 			return outcomes
 		}
+		now := time.Now()
 		c.mu.RLock()
 		healthy := c.healthy
+		stale := c.stale
+		nextRetryAt := c.nextRetryAt
 		c.mu.RUnlock()
-		if !healthy {
-			continue
+
+		var needsRedial bool
+		switch {
+		case healthy:
+			needsRedial = c.sourceStaleWith(&preflightAddrs)
+		case stale:
+			if now.Before(nextRetryAt) {
+				continue
+			}
+			needsRedial = true
+		default:
+			if now.Before(nextRetryAt) {
+				continue
+			}
+			needsRedial = c.sourceStaleWith(&preflightAddrs)
 		}
-		if !c.sourceStale() {
+		if !needsRedial {
 			continue
 		}
 		if nc, rerr := c.redialCollector(); rerr != nil {
@@ -579,7 +639,7 @@ func (cc *collectorConns) writeAllDetailed(pkt []byte, errMsg string) []collecto
 				markRemainingClosed(0)
 				return outcomes
 			}
-			now := time.Now()
+			failNow := time.Now()
 			c.failures.Add(1)
 			outcomes[i].err = rerr.Error()
 			c.mu.Lock()
@@ -587,10 +647,10 @@ func (cc *collectorConns) writeAllDetailed(pkt []byte, errMsg string) []collecto
 			c.healthy = false
 			c.stale = true
 			c.lastError = rerr.Error()
-			c.lastErrorTime = now
-			c.lastFailureTime = now
+			c.lastErrorTime = failNow
+			c.lastFailureTime = failNow
 			c.consecFail++
-			c.nextRetryAt = now.Add(unhealthyProbeInterval)
+			c.nextRetryAt = failNow.Add(unhealthyProbeInterval)
 			c.mu.Unlock()
 			slog.Debug(errMsg, "collector", c.addr, "err", rerr)
 			if wasHealthy {
@@ -600,6 +660,7 @@ func (cc *collectorConns) writeAllDetailed(pkt []byte, errMsg string) []collecto
 		} else {
 			old, installed := cc.swapConnIfOpen(c, nc, func() {
 				c.dialedAt = time.Now()
+				c.stale = false
 			})
 			if !installed {
 				markRemainingClosed(0)
@@ -617,11 +678,12 @@ func (cc *collectorConns) writeAllDetailed(pkt []byte, errMsg string) []collecto
 			markRemainingClosed(i)
 			return outcomes
 		}
-		// Backoff gate: an unhealthy collector still inside its probe window is
+		// Backoff gate: an unhealthy collector still inside its probe window
+		// (or one whose stale-source preflight redial just failed in loop 1) is
 		// SKIPPED, so a persistently-blocked collector does not cost a fresh
-		// collectorWriteTimeout stall on every flush (#4423 H07 follow-up).
+		// collectorWriteTimeout stall on every flush (#4423 H07, #19932).
 		c.mu.Lock()
-		if !c.healthy && time.Now().Before(c.nextRetryAt) {
+		if outcomes[i].err != "" || (!c.healthy && time.Now().Before(c.nextRetryAt)) {
 			c.mu.Unlock()
 			c.skipped.Add(1)
 			// #19702/#15073: preserve the stale-source redial error recorded in
@@ -656,16 +718,17 @@ func (cc *collectorConns) writeAllDetailed(pkt []byte, errMsg string) []collecto
 			}
 			// #15073: a write failure on a proven-healthy socket may
 			// mean its implicit source was renumbered away (IPv4
-			// EADDRNOTAVAIL / ENETUNREACH). Re-dial once — re-resolving
-			// the destination and re-picking the live source — and
-			// retry this packet on the fresh socket before parking
-			// the collector. A collector whose source is still
-			// assigned keeps today's behaviour (no churn).
+			// EADDRNOTAVAIL / ENETUNREACH). Perform a fresh assignment
+			// check (#19933), re-dial once, and retry this packet on the
+			// fresh socket before parking the collector. A collector
+			// whose source is still assigned keeps today's behaviour.
 			recovered := false
+			staleSourceFailed := false
 			c.mu.RLock()
 			wasHealthyForRedial := c.healthy
 			c.mu.RUnlock()
 			if wasHealthyForRedial && c.sourceStale() && !cc.isClosed() {
+				staleSourceFailed = true
 				if nc, rerr := c.redialCollector(); rerr == nil {
 					if cc.isClosed() {
 						_ = nc.Close()
@@ -720,6 +783,9 @@ func (cc *collectorConns) writeAllDetailed(pkt []byte, errMsg string) []collecto
 			c.nextRetryAt = now.Add(unhealthyProbeInterval)
 			wasHealthy := c.healthy
 			c.healthy = false
+			if staleSourceFailed {
+				c.stale = true
+			}
 			c.mu.Unlock()
 			// Keep the per-write debug line for deep tracing; emit a single
 			// Warn only on the healthy->unhealthy edge.
@@ -754,9 +820,10 @@ func (cc *collectorConns) health() []CollectorHealth {
 	if cc == nil {
 		return nil
 	}
+	var snap localAddrSnapshot
 	out := make([]CollectorHealth, 0, len(cc.conns))
 	for _, c := range cc.conns {
-		stale := c.sourceStale()
+		stale := c.sourceStaleWith(&snap)
 		c.mu.Lock()
 		healthy := c.healthy && !stale
 		lastErr := c.lastError
