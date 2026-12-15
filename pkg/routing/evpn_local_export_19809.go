@@ -282,6 +282,12 @@ type exportedVNIRecord19809 struct {
 	observed map[[6]byte]bool
 }
 
+type pendingRetireKey19809 struct {
+	vni          uint32
+	localIfindex int
+	mac          [6]byte
+}
+
 // EVPNLocalMACExporter reconciles locally learned AF_XDP bridge FDB MACs onto
 // the kernel EVPN bridge/VXLAN twin so FRR zebra/bgpd can originate EVPN Type-2
 // routes, with HA standby gating, clean demotion retirement, and loop-prevention
@@ -294,16 +300,17 @@ type EVPNLocalMACExporter struct {
 	onExportedChange func(map[uint32]map[string]bool)
 	nudgeCh          chan struct{}
 
-	lifecycleMu  sync.Mutex // serializes Apply/Stop (outer to mu)
-	mu           sync.Mutex
-	stopped      bool
-	desired      map[uint32]EVPNLocalExportDomain
-	exported     map[uint32]*exportedVNIRecord19809
-	lastNotified map[uint32]map[string]bool
-	lastTruncLog map[uint32]time.Time
-	cancel       context.CancelFunc
-	wg           sync.WaitGroup
-	running      atomic.Bool
+	lifecycleMu   sync.Mutex // serializes Apply/Stop (outer to mu)
+	mu            sync.Mutex
+	stopped       bool
+	desired       map[uint32]EVPNLocalExportDomain
+	exported      map[uint32]*exportedVNIRecord19809
+	pendingRetire map[pendingRetireKey19809]EVPNLocalFDBTarget
+	lastNotified  map[uint32]map[string]bool
+	lastTruncLog  map[uint32]time.Time
+	cancel        context.CancelFunc
+	wg            sync.WaitGroup
+	running       atomic.Bool
 }
 
 // NewEVPNLocalMACExporter constructs an idle local MAC exporter. No goroutines
@@ -330,6 +337,7 @@ func NewEVPNLocalMACExporter(
 		nudgeCh:          make(chan struct{}, 1),
 		desired:          make(map[uint32]EVPNLocalExportDomain),
 		exported:         make(map[uint32]*exportedVNIRecord19809),
+		pendingRetire:    make(map[pendingRetireKey19809]EVPNLocalFDBTarget),
 		lastTruncLog:     make(map[uint32]time.Time),
 	}
 }
@@ -533,7 +541,7 @@ func (e *EVPNLocalMACExporter) ExportOnce(ctx context.Context) error {
 	for vni, d := range e.desired {
 		desired[vni] = d
 	}
-	hadExported := len(e.exported) > 0
+	hadExported := len(e.exported) > 0 || len(e.pendingRetire) > 0
 	e.mu.Unlock()
 
 	if len(desired) == 0 {
@@ -567,8 +575,12 @@ func (e *EVPNLocalMACExporter) ExportOnce(ctx context.Context) error {
 
 	// Retire any previously exported VNI or member-RG MAC that was removed or
 	// demoted to standby BEFORE polling the dataplane so demotion retirement
-	// succeeds even if the helper is restarting (#19809).
+	// succeeds even if the helper is restarting (#19809). Also retry any
+	// outstanding old-port retirements left over from target migration (#19879).
 	retireErr := e.retireInactiveEntries(ctx, activeByVNI)
+	if pendingErr := e.retryPendingRetirements(ctx); pendingErr != nil && retireErr == nil {
+		retireErr = pendingErr
+	}
 
 	if e.source == nil {
 		return retireErr
@@ -677,6 +689,8 @@ func (e *EVPNLocalMACExporter) ExportOnce(ctx context.Context) error {
 		}
 	}
 
+	var addedPendingRetire map[pendingRetireKey19809]EVPNLocalFDBTarget
+	var cancelledPendingRetire []pendingRetireKey19809
 	firstErr := retireErr
 	if firstErr == nil {
 		firstErr = sourceErr
@@ -713,11 +727,23 @@ func (e *EVPNLocalMACExporter) ExportOnce(ctx context.Context) error {
 			continue
 		}
 
-		// Target port ifindex changed (twin rebuilt): retire stale old-port entries.
+		// Target port ifindex changed (twin rebuilt): retire stale old-port entries,
+		// retaining any failed withdrawals keyed by original target + MAC so later
+		// passes retry independently of the new target's active record (#19879).
 		if prev := prevExported[vni]; prev != nil && prev.target.LocalIfindex != target.LocalIfindex {
 			for _, mac := range sortedMACKeys19809(prev.macs) {
-				if err := e.backend.WithdrawLocalMAC(ctx, prev.target, mac); err != nil && firstErr == nil {
-					firstErr = err
+				if err := e.backend.WithdrawLocalMAC(ctx, prev.target, mac); err != nil {
+					if firstErr == nil {
+						firstErr = err
+					}
+					if addedPendingRetire == nil {
+						addedPendingRetire = make(map[pendingRetireKey19809]EVPNLocalFDBTarget)
+					}
+					addedPendingRetire[pendingRetireKey19809{
+						vni:          vni,
+						localIfindex: prev.target.LocalIfindex,
+						mac:          mac,
+					}] = prev.target
 				}
 			}
 		}
@@ -730,6 +756,11 @@ func (e *EVPNLocalMACExporter) ExportOnce(ctx context.Context) error {
 
 		for _, mac := range sortedMACKeys19809(want) {
 			rg := want[mac]
+			cancelledPendingRetire = append(cancelledPendingRetire, pendingRetireKey19809{
+				vni:          vni,
+				localIfindex: target.LocalIfindex,
+				mac:          mac,
+			})
 			if have[mac] {
 				var prevOwned bool
 				if sameTargetPrev {
@@ -803,7 +834,7 @@ func (e *EVPNLocalMACExporter) ExportOnce(ctx context.Context) error {
 		}
 	}
 
-	e.commitExportedAndNotify(nextExported)
+	e.commitExportedAndNotify(nextExported, addedPendingRetire, cancelledPendingRetire)
 	return firstErr
 }
 
@@ -892,9 +923,68 @@ func (e *EVPNLocalMACExporter) retireInactiveEntries(
 	return firstErr
 }
 
-// retireAll withdraws every tracked exported local MAC, retaining any entry
-// whose WithdrawLocalMAC fails so the next pass retries withdrawal (#19809).
+// retryPendingRetirements retries outstanding old-target withdrawals left over
+// from target migrations (#19879). Vanished old ports complete idempotently via
+// WithdrawLocalMAC's ENOENT/ENODEV handling.
+func (e *EVPNLocalMACExporter) retryPendingRetirements(ctx context.Context) error {
+	e.mu.Lock()
+	if len(e.pendingRetire) == 0 {
+		e.mu.Unlock()
+		return nil
+	}
+	snapshot := make(map[pendingRetireKey19809]EVPNLocalFDBTarget, len(e.pendingRetire))
+	keys := make([]pendingRetireKey19809, 0, len(e.pendingRetire))
+	for k, t := range e.pendingRetire {
+		snapshot[k] = t
+		keys = append(keys, k)
+	}
+	e.mu.Unlock()
+
+	sortPendingRetireKeys19809(keys)
+	var firstErr error
+	var succeeded []pendingRetireKey19809
+	for _, k := range keys {
+		if err := e.backend.WithdrawLocalMAC(ctx, snapshot[k], k.mac); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		succeeded = append(succeeded, k)
+	}
+	if len(succeeded) > 0 {
+		e.mu.Lock()
+		for _, k := range succeeded {
+			delete(e.pendingRetire, k)
+		}
+		e.mu.Unlock()
+	}
+	return firstErr
+}
+
+func sortPendingRetireKeys19809(keys []pendingRetireKey19809) {
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].vni != keys[j].vni {
+			return keys[i].vni < keys[j].vni
+		}
+		if keys[i].localIfindex != keys[j].localIfindex {
+			return keys[i].localIfindex < keys[j].localIfindex
+		}
+		for b := 0; b < 6; b++ {
+			if keys[i].mac[b] != keys[j].mac[b] {
+				return keys[i].mac[b] < keys[j].mac[b]
+			}
+		}
+		return false
+	})
+}
+
+// retireAll withdraws every tracked exported local MAC and any pending
+// old-target retirements, retaining failed entries so the next pass retries
+// cleanly (#19809, #19879).
 func (e *EVPNLocalMACExporter) retireAll(ctx context.Context) error {
+	pendingErr := e.retryPendingRetirements(ctx)
+
 	e.mu.Lock()
 	if len(e.exported) == 0 {
 		hasNotified := len(e.lastNotified) > 0
@@ -902,12 +992,12 @@ func (e *EVPNLocalMACExporter) retireAll(ctx context.Context) error {
 		if hasNotified {
 			e.notifyExportedChanged(nil)
 		}
-		return nil
+		return pendingErr
 	}
 	snapshot := cloneExportedMap19809(e.exported)
 	e.mu.Unlock()
 
-	var firstErr error
+	firstErr := pendingErr
 	surviving := make(map[uint32]*exportedVNIRecord19809)
 	vnis := make([]uint32, 0, len(snapshot))
 	for vni := range snapshot {
@@ -944,9 +1034,24 @@ func (e *EVPNLocalMACExporter) retireAll(ctx context.Context) error {
 	return firstErr
 }
 
-func (e *EVPNLocalMACExporter) commitExportedAndNotify(next map[uint32]*exportedVNIRecord19809) {
+func (e *EVPNLocalMACExporter) commitExportedAndNotify(
+	next map[uint32]*exportedVNIRecord19809,
+	addedPending map[pendingRetireKey19809]EVPNLocalFDBTarget,
+	cancelledPending []pendingRetireKey19809,
+) {
 	e.mu.Lock()
 	e.exported = next
+	for _, k := range cancelledPending {
+		delete(e.pendingRetire, k)
+	}
+	if len(addedPending) > 0 {
+		if e.pendingRetire == nil {
+			e.pendingRetire = make(map[pendingRetireKey19809]EVPNLocalFDBTarget, len(addedPending))
+		}
+		for k, t := range addedPending {
+			e.pendingRetire[k] = t
+		}
+	}
 	snapshot := cloneExportedRecords19809(next)
 	e.mu.Unlock()
 	e.notifyExportedChanged(snapshot)
