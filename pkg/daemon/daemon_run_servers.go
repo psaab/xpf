@@ -1172,13 +1172,14 @@ func (d *Daemon) grpcRatesSnapshot(window time.Duration, iface string) grpcapi.R
 		out := make([]grpcapi.RateSample, len(in))
 		for i, s := range in {
 			out[i] = grpcapi.RateSample{
-				Time:           s.Time,
-				RxBps:          s.RxBps,
-				TxBps:          s.TxBps,
-				RxPps:          s.RxPps,
-				TxPps:          s.TxPps,
-				DropPps:        s.DropPps,
-				ActiveSessions: s.ActiveSessions,
+				Time:                      s.Time,
+				RxBps:                     s.RxBps,
+				TxBps:                     s.TxBps,
+				RxPps:                     s.RxPps,
+				TxPps:                     s.TxPps,
+				DropPps:                   s.DropPps,
+				ActiveSessions:            s.ActiveSessions,
+				ActiveSessionsUnavailable: s.ActiveSessionsUnavailable,
 			}
 		}
 		return out

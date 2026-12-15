@@ -1443,13 +1443,14 @@ func (d *Daemon) cliRatesSnapshot(window time.Duration, iface string) cli.RatesS
 		out := make([]cli.RateSample, len(in))
 		for i, s := range in {
 			out[i] = cli.RateSample{
-				Time:           s.Time,
-				RxBps:          s.RxBps,
-				TxBps:          s.TxBps,
-				RxPps:          s.RxPps,
-				TxPps:          s.TxPps,
-				DropPps:        s.DropPps,
-				ActiveSessions: s.ActiveSessions,
+				Time:                      s.Time,
+				RxBps:                     s.RxBps,
+				TxBps:                     s.TxBps,
+				RxPps:                     s.RxPps,
+				TxPps:                     s.TxPps,
+				DropPps:                   s.DropPps,
+				ActiveSessions:            s.ActiveSessions,
+				ActiveSessionsUnavailable: s.ActiveSessionsUnavailable,
 			}
 		}
 		return out

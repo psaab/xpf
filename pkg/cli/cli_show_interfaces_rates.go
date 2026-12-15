@@ -10,13 +10,14 @@ import (
 
 // RateSample mirrors api.RateSample so pkg/cli stays decoupled from pkg/api (#19588).
 type RateSample struct {
-	Time           int64
-	RxBps          float64
-	TxBps          float64
-	RxPps          float64
-	TxPps          float64
-	DropPps        float64
-	ActiveSessions int
+	Time                      int64
+	RxBps                     float64
+	TxBps                     float64
+	RxPps                     float64
+	TxPps                     float64
+	DropPps                   float64
+	ActiveSessions            int
+	ActiveSessionsUnavailable bool
 }
 
 // RatesSnapshot mirrors api.RatesResponse for `show interfaces rates` (#19588).
@@ -109,7 +110,11 @@ func (c *CLI) showInterfacesRates(arg string) error {
 			formatHumanRate(last.DropPps, "pps"),
 			renderRateSparkline(snap.Total, 24),
 		)
-		fmt.Printf("Active sessions: %d\n", last.ActiveSessions)
+		if last.ActiveSessionsUnavailable {
+			fmt.Println("Active sessions: unavailable")
+		} else {
+			fmt.Printf("Active sessions: %d\n", last.ActiveSessions)
+		}
 	}
 	return nil
 }

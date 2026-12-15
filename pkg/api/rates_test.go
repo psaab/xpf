@@ -607,3 +607,142 @@ func TestRateSamplerDoesNotSubstituteNetlinkForAFXDP_19774(t *testing.T) {
 		}
 	}
 }
+
+type rateSamplerSessionDP19775 struct {
+	*dataplane.Manager
+	errOnCount  error
+	blockUntilC bool
+	entered     chan struct{}
+	cancelAtV6  bool
+	v4Visited   int
+	v6Walks     int
+	legacyCalls int
+}
+
+func (*rateSamplerSessionDP19775) IsLoaded() bool { return true }
+
+func (d *rateSamplerSessionDP19775) SessionCount() (int, int) {
+	d.legacyCalls++
+	return 999, 999
+}
+
+func (d *rateSamplerSessionDP19775) SessionCountContext(ctx context.Context) (int, int, error) {
+	if d.blockUntilC {
+		if d.entered != nil {
+			select {
+			case <-d.entered:
+			default:
+				close(d.entered)
+			}
+		}
+		<-ctx.Done()
+		return 0, 0, ctx.Err()
+	}
+	if d.errOnCount != nil {
+		return 17, 4, d.errOnCount // partial counts accompanying an iterator error
+	}
+	for i := range sessionCountCancelRows12609 {
+		d.v4Visited++
+		if (i+1)%sessionWalkCancelInterval == 0 && ctx.Err() != nil {
+			return 0, 0, ctx.Err()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
+	d.v6Walks++
+	for i := range sessionCountCancelRows12609 {
+		if (i+1)%sessionWalkCancelInterval == 0 && ctx.Err() != nil {
+			return 0, 0, ctx.Err()
+		}
+	}
+	return 25, 10, nil
+}
+
+func TestRateSamplerUsesSessionCountContextAndRejectsPartialScans_19775(t *testing.T) {
+	t0 := time.Unix(1_730_000_080, 0)
+
+	// 1. Mid-walk iterator failure must NEVER publish the partial count (17+4=21).
+	dpErr := &rateSamplerSessionDP19775{
+		Manager:    dataplane.New(),
+		errOnCount: errors.New("bpf map iteration interrupted"),
+	}
+	srv := &Server{dp: dpErr, rateHistory: NewRateHistory()}
+	srv.sampleRatesTick(context.Background(), t0)
+	srv.sampleRatesTick(context.Background(), t0.Add(time.Second))
+
+	if dpErr.legacyCalls != 0 {
+		t.Fatalf("sampler called legacy uncancellable SessionCount() %d times", dpErr.legacyCalls)
+	}
+	res := srv.rateHistory.Query(10*time.Minute, "")
+	if len(res.Total) != 1 {
+		t.Fatalf("expected 1 Total sample, got %d (%+v)", len(res.Total), res.Total)
+	}
+	if !res.Total[0].ActiveSessionsUnavailable || res.Total[0].ActiveSessions != 0 {
+		t.Fatalf("iterator error published bogus active sessions: %+v, want unavailable=true active=0", res.Total[0])
+	}
+
+	// 2. Cancellation during an in-flight scan must abort promptly so Server.Wait() does not hang.
+	dpBlock := &rateSamplerSessionDP19775{
+		Manager:     dataplane.New(),
+		blockUntilC: true,
+		entered:     make(chan struct{}),
+	}
+	srvWait := &Server{dp: dpBlock, rateHistory: NewRateHistory()}
+	ctx, cancel := context.WithCancel(context.Background())
+	srvWait.startRateSampler(ctx)
+
+	select {
+	case <-dpBlock.entered:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("rate sampler never entered SessionCountContext")
+	}
+
+	// Cancel via Wait() (which cancels rateSamplerCancel and joins rateSamplerWG).
+	done := make(chan struct{})
+	go func() {
+		srvWait.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("Server.Wait() blocked on uncancellable session scan")
+	}
+	cancel()
+
+	// Aborted tick must NOT publish any sample.
+	resAborted := srvWait.rateHistory.Query(10*time.Minute, "")
+	if len(resAborted.Total) != 0 {
+		t.Fatalf("cancelled tick published samples: %+v", resAborted.Total)
+	}
+
+	// 3. Cancellation during either v4 or v6 walk stops within sessionWalkCancelInterval and publishes nothing.
+	for _, cancelV6 := range []bool{false, true} {
+		name := "cancel_v4"
+		if cancelV6 {
+			name = "cancel_v6"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctxWalk, cancelWalk := context.WithCancel(context.Background())
+			dpWalk := &cancelStatusDP12609{Manager: dataplane.New(), cancel: cancelWalk, cancelV6: cancelV6}
+			srvWalk := &Server{dp: dpWalk, rateHistory: NewRateHistory()}
+			srvWalk.sampleRatesTick(ctxWalk, t0)
+			srvWalk.sampleRatesTick(ctxWalk, t0.Add(time.Second))
+			if !cancelV6 {
+				if dpWalk.v4 != sessionWalkCancelInterval || dpWalk.v6Walks != 0 {
+					t.Fatalf("v4=%d v6Walks=%d, want stop at %d in v4 with 0 v6 walks", dpWalk.v4, dpWalk.v6Walks, sessionWalkCancelInterval)
+				}
+			} else {
+				if dpWalk.v4 != sessionCountCancelRows12609 || dpWalk.v6Walks != 1 {
+					t.Fatalf("v4=%d v6Walks=%d, want full v4 and 1 aborted v6 walk", dpWalk.v4, dpWalk.v6Walks)
+				}
+			}
+			if got := srvWalk.rateHistory.Query(10*time.Minute, "").Total; len(got) != 0 {
+				t.Fatalf("cancelled %s published %+v, want 0 samples", name, got)
+			}
+		})
+	}
+}

@@ -30,6 +30,10 @@ const (
 	// must be absent before its history is evicted. This prevents a transient
 	// nil/empty ActiveConfig() or netlink hiccup from wiping 24h of history.
 	rateInterfaceGraceTicks = 10
+	// RateActiveSessionsUnavailable is passed to Observe when the session count
+	// scan failed so Total marks active sessions unavailable instead of
+	// publishing a partial or fabricated zero count (#19775).
+	RateActiveSessionsUnavailable = -1
 )
 
 // RateCounterSource identifies which counter source populated Rx/Tx counters on
@@ -45,13 +49,14 @@ const (
 
 // RateSample is a single point-in-time traffic rate and active session sample.
 type RateSample struct {
-	Time           int64   `json:"t"`
-	RxBps          float64 `json:"rx_bps"`
-	TxBps          float64 `json:"tx_bps"`
-	RxPps          float64 `json:"rx_pps"`
-	TxPps          float64 `json:"tx_pps"`
-	DropPps        float64 `json:"drop_pps"`
-	ActiveSessions int     `json:"active_sessions,omitempty"`
+	Time                      int64   `json:"t"`
+	RxBps                     float64 `json:"rx_bps"`
+	TxBps                     float64 `json:"tx_bps"`
+	RxPps                     float64 `json:"rx_pps"`
+	TxPps                     float64 `json:"tx_pps"`
+	DropPps                   float64 `json:"drop_pps"`
+	ActiveSessions            int     `json:"active_sessions,omitempty"`
+	ActiveSessionsUnavailable bool    `json:"active_sessions_unavailable,omitempty"`
 }
 
 // RatesResponse is the JSON payload returned by GET /api/v1/rates.
@@ -133,17 +138,18 @@ func (r *rateRing) lastSince(n int, cutoffUnix int64, applyCutoff bool) []RateSa
 }
 
 type rateSeries struct {
-	seconds       *rateRing
-	minutes       *rateRing
-	acc           RateSample
-	accDt         float64
-	accMinute     int64
-	lastTime      int64
-	hasLastTime   bool
-	lastSample    RateSample
-	hasLastSample bool
-	unavailable   bool
-	missingTicks  int
+	seconds             *rateRing
+	minutes             *rateRing
+	acc                 RateSample
+	accDt               float64
+	accMinute           int64
+	accHasValidSessions bool
+	lastTime            int64
+	hasLastTime         bool
+	lastSample          RateSample
+	hasLastSample       bool
+	unavailable         bool
+	missingTicks        int
 }
 
 func newRateSeries() *rateSeries {
@@ -179,7 +185,13 @@ func (se *rateSeries) add(s RateSample, dt float64) {
 	se.acc.RxPps += s.RxPps * dt
 	se.acc.TxPps += s.TxPps * dt
 	se.acc.DropPps += s.DropPps * dt
-	se.acc.ActiveSessions = s.ActiveSessions // gauge: last value wins
+	if !s.ActiveSessionsUnavailable {
+		se.acc.ActiveSessions = s.ActiveSessions // gauge: last valid value wins
+		se.acc.ActiveSessionsUnavailable = false
+		se.accHasValidSessions = true
+	} else if !se.accHasValidSessions {
+		se.acc.ActiveSessionsUnavailable = true
+	}
 	se.accDt += dt
 }
 
@@ -189,16 +201,18 @@ func (se *rateSeries) flushMinute() {
 	}
 	w := se.accDt
 	se.minutes.push(RateSample{
-		Time:           (se.accMinute + 1) * 60,
-		RxBps:          se.acc.RxBps / w,
-		TxBps:          se.acc.TxBps / w,
-		RxPps:          se.acc.RxPps / w,
-		TxPps:          se.acc.TxPps / w,
-		DropPps:        se.acc.DropPps / w,
-		ActiveSessions: se.acc.ActiveSessions,
+		Time:                      (se.accMinute + 1) * 60,
+		RxBps:                     se.acc.RxBps / w,
+		TxBps:                     se.acc.TxBps / w,
+		RxPps:                     se.acc.RxPps / w,
+		TxPps:                     se.acc.TxPps / w,
+		DropPps:                   se.acc.DropPps / w,
+		ActiveSessions:            se.acc.ActiveSessions,
+		ActiveSessionsUnavailable: se.acc.ActiveSessionsUnavailable,
 	})
 	se.acc = RateSample{}
 	se.accDt = 0
+	se.accHasValidSessions = false
 }
 
 // RateHistory maintains bounded fixed-size in-memory 1s (10m) and 1m (24h)
@@ -351,7 +365,12 @@ func (h *RateHistory) Observe(now time.Time, rows []RateCounters, activeSessions
 
 	if !first && dt > 0 && (len(rows) == 0 || validIfaces > 0) {
 		tot.Time = now.Unix()
-		tot.ActiveSessions = activeSessions
+		if activeSessions < 0 {
+			tot.ActiveSessions = 0
+			tot.ActiveSessionsUnavailable = true
+		} else {
+			tot.ActiveSessions = activeSessions
+		}
 		h.total.add(tot, dt)
 	}
 }
@@ -461,7 +480,7 @@ func (s *Server) startRateSampler(ctx context.Context) {
 			if samplerCtx.Err() != nil {
 				return
 			}
-			s.sampleRatesTick(time.Now())
+			s.sampleRatesTick(samplerCtx, time.Now())
 			t := time.NewTicker(RateSampleInterval)
 			defer t.Stop()
 			for {
@@ -469,7 +488,7 @@ func (s *Server) startRateSampler(ctx context.Context) {
 				case <-samplerCtx.Done():
 					return
 				case now := <-t.C:
-					s.sampleRatesTick(now)
+					s.sampleRatesTick(samplerCtx, now)
 				}
 			}
 		}()
@@ -622,8 +641,14 @@ func (s *Server) collectRateRows(cfg *config.Config, links []netlink.Link) []Rat
 	return rows
 }
 
-func (s *Server) sampleRatesTick(now time.Time) {
+func (s *Server) sampleRatesTick(ctx context.Context, now time.Time) {
 	if s.rateHistory == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
 		return
 	}
 	var rows []RateCounters
@@ -638,8 +663,21 @@ func (s *Server) sampleRatesTick(now time.Time) {
 
 	activeSessions := 0
 	if s.dp != nil && s.dp.IsLoaded() {
-		v4, v6 := s.dp.SessionCount()
-		activeSessions = v4 + v6
+		// Use cancellable SessionCountContext so mid-walk iterator errors never
+		// publish partial counts as complete gauges and Server.Wait() cancels
+		// an in-flight session scan promptly (#19775, #12609).
+		v4, v6, err := s.dp.SessionCountContext(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			activeSessions = RateActiveSessionsUnavailable
+		} else {
+			activeSessions = v4 + v6
+		}
+	}
+	if ctx.Err() != nil {
+		return
 	}
 	s.rateHistory.Observe(now, rows, activeSessions)
 }

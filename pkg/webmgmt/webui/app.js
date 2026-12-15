@@ -232,7 +232,7 @@ function renderInterfaces() {
       ['RX (total)', human(tot.rx_bps, 'bps') + ' · ' + human(tot.rx_pps, 'pps') + staleTag],
       ['TX (total)', human(tot.tx_bps, 'bps') + ' · ' + human(tot.tx_pps, 'pps') + staleTag],
       ['Drops (total)', human(tot.drop_pps, 'pps') + staleTag],
-      ['Active Sessions', count(tot.active_sessions) + staleTag],
+      ['Active Sessions', tot.active_sessions_unavailable ? 'unavailable' : count(tot.active_sessions) + staleTag],
     ]) {
       const d = el('div');
       d.appendChild(el('span', 'k', k));

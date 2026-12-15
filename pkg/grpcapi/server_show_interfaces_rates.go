@@ -12,13 +12,14 @@ import (
 
 // RateSample mirrors api.RateSample so pkg/grpcapi stays decoupled from pkg/api (#19588).
 type RateSample struct {
-	Time           int64
-	RxBps          float64
-	TxBps          float64
-	RxPps          float64
-	TxPps          float64
-	DropPps        float64
-	ActiveSessions int
+	Time                      int64
+	RxBps                     float64
+	TxBps                     float64
+	RxPps                     float64
+	TxPps                     float64
+	DropPps                   float64
+	ActiveSessions            int
+	ActiveSessionsUnavailable bool
 }
 
 // RatesSnapshot mirrors api.RatesResponse for remote `show interfaces rates` (#19588).
@@ -104,7 +105,11 @@ func (s *Server) showInterfacesRates(resolution string, buf *strings.Builder) {
 			formatHumanRate19588(last.DropPps, "pps"),
 			renderRateSparkline19588(snap.Total, 24),
 		)
-		fmt.Fprintf(buf, "Active sessions: %d\n", last.ActiveSessions)
+		if last.ActiveSessionsUnavailable {
+			fmt.Fprintln(buf, "Active sessions: unavailable")
+		} else {
+			fmt.Fprintf(buf, "Active sessions: %d\n", last.ActiveSessions)
+		}
 	}
 }
 
