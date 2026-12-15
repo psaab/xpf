@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -319,19 +318,20 @@ type EVPNLocalMACExporter struct {
 	onExportedChange func(map[uint32]map[string]bool)
 	nudgeCh          chan struct{}
 
-	lifecycleMu      sync.Mutex // serializes Apply/Stop (outer to mu)
-	mu               sync.Mutex
-	stopped          bool
-	desired          map[uint32]EVPNLocalExportDomain
-	exported         map[uint32]*exportedVNIRecord19809
-	pendingRetire    map[pendingRetireKey19809]EVPNLocalFDBTarget
-	lastNotified     map[uint32]map[string]bool
-	lastTruncLog     map[uint32]time.Time
-	revalidateCursor map[uint32][6]byte
-	revalidateBatch  int
-	cancel           context.CancelFunc
-	loopDone         chan struct{}
-	running          atomic.Bool
+	lifecycleMu              sync.Mutex // serializes Apply/Stop (outer to mu)
+	mu                       sync.Mutex
+	stopped                  bool
+	desired                  map[uint32]EVPNLocalExportDomain
+	exported                 map[uint32]*exportedVNIRecord19809
+	pendingRetire            map[pendingRetireKey19809]EVPNLocalFDBTarget
+	lastNotified             map[uint32]map[string]bool
+	lastTruncLog             map[uint32]time.Time
+	revalidateCursor         map[uint32][6]byte
+	revalidateBatch          int
+	cancel                   context.CancelFunc
+	loopDone                 chan struct{}
+	running                  atomic.Bool
+	beforeTryStopDrainedHook func()
 }
 
 // NewEVPNLocalMACExporter constructs an idle local MAC exporter. No goroutines
@@ -436,7 +436,7 @@ func (e *EVPNLocalMACExporter) hasRetirementDebtLocked() bool {
 	return false
 }
 
-func (e *EVPNLocalMACExporter) startLoopLocked(parentCtx context.Context) (context.Context, chan struct{}) {
+func (e *EVPNLocalMACExporter) startLoopLocked(parentCtx context.Context) (context.Context, context.CancelFunc, chan struct{}) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
@@ -445,7 +445,7 @@ func (e *EVPNLocalMACExporter) startLoopLocked(parentCtx context.Context) (conte
 	e.cancel = cancel
 	e.loopDone = done
 	e.running.Store(true)
-	return loopCtx, done
+	return loopCtx, cancel, done
 }
 
 // Apply updates desired EVPN domains from cfg. If zero EVPN domains remain,
@@ -466,6 +466,11 @@ func (e *EVPNLocalMACExporter) Apply(parentCtx context.Context, cfg *config.Conf
 	}
 	desired := extractEVPNLocalExportDomains19809(cfg)
 	e.desired = desired
+	for vni := range e.revalidateCursor {
+		if _, keep := desired[vni]; !keep {
+			delete(e.revalidateCursor, vni)
+		}
+	}
 	if len(desired) == 0 {
 		cancel := e.cancel
 		done := e.loopDone
@@ -482,9 +487,9 @@ func (e *EVPNLocalMACExporter) Apply(parentCtx context.Context, cfg *config.Conf
 		e.mu.Lock()
 		if !e.stopped && len(e.desired) == 0 && e.hasRetirementDebtLocked() {
 			slog.Warn("evpn local mac disable withdrawal failed; retaining bounded cleanup worker", "err", retireErr)
-			loopCtx, loopDone := e.startLoopLocked(parentCtx)
+			loopCtx, loopCancel, loopDone := e.startLoopLocked(parentCtx)
 			e.mu.Unlock()
-			go e.runLoop(loopCtx, loopDone, false)
+			go e.runLoop(loopCtx, loopCancel, loopDone, false)
 			return
 		}
 		e.running.Store(false)
@@ -493,14 +498,15 @@ func (e *EVPNLocalMACExporter) Apply(parentCtx context.Context, cfg *config.Conf
 	}
 	needStart := e.cancel == nil
 	var loopCtx context.Context
+	var loopCancel context.CancelFunc
 	var loopDone chan struct{}
 	if needStart {
-		loopCtx, loopDone = e.startLoopLocked(parentCtx)
+		loopCtx, loopCancel, loopDone = e.startLoopLocked(parentCtx)
 	}
 	e.mu.Unlock()
 
 	if needStart {
-		go e.runLoop(loopCtx, loopDone, true)
+		go e.runLoop(loopCtx, loopCancel, loopDone, true)
 	} else {
 		e.Nudge()
 	}
@@ -527,18 +533,39 @@ func (e *EVPNLocalMACExporter) Stop() {
 			<-done
 		}
 	}
+	e.running.Store(false)
 	if err := e.retireAll(context.Background()); err != nil {
 		slog.Debug("evpn local mac retireAll on Stop returned error", "err", err)
 	}
 }
 
-func (e *EVPNLocalMACExporter) shouldStopDraining() bool {
+// tryStopDrained atomically checks that zero EVPN domains remain and all
+// retirement debt is gone, detaches this loop under e.mu, and cancels its
+// context so a concurrent Apply() re-enable cannot race self-exit (#19880).
+func (e *EVPNLocalMACExporter) tryStopDrained(done chan struct{}) bool {
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	return len(e.desired) == 0 && !e.hasRetirementDebtLocked()
+	hook := e.beforeTryStopDrainedHook
+	e.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	e.mu.Lock()
+	if e.loopDone != done || len(e.desired) > 0 || e.hasRetirementDebtLocked() {
+		e.mu.Unlock()
+		return false
+	}
+	cancel := e.cancel
+	e.cancel = nil
+	e.loopDone = nil
+	e.running.Store(false)
+	e.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	return true
 }
 
-func (e *EVPNLocalMACExporter) runLoop(ctx context.Context, done chan struct{}, runInitial bool) {
+func (e *EVPNLocalMACExporter) runLoop(ctx context.Context, cancel context.CancelFunc, done chan struct{}, runInitial bool) {
 	defer func() {
 		e.mu.Lock()
 		if e.loopDone == done {
@@ -547,13 +574,16 @@ func (e *EVPNLocalMACExporter) runLoop(ctx context.Context, done chan struct{}, 
 			e.running.Store(false)
 		}
 		e.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
 		close(done)
 	}()
 	if runInitial {
 		if err := e.ExportOnce(ctx); err != nil && ctx.Err() == nil {
 			slog.Debug("evpn local mac initial export failed (will retry)", "err", err)
 		}
-		if e.shouldStopDraining() {
+		if e.tryStopDrained(done) {
 			return
 		}
 	}
@@ -567,14 +597,14 @@ func (e *EVPNLocalMACExporter) runLoop(ctx context.Context, done chan struct{}, 
 			if err := e.ExportOnce(ctx); err != nil && ctx.Err() == nil {
 				slog.Debug("evpn local mac nudged export failed (will retry)", "err", err)
 			}
-			if e.shouldStopDraining() {
+			if e.tryStopDrained(done) {
 				return
 			}
 		case <-ticker.C:
 			if err := e.ExportOnce(ctx); err != nil && ctx.Err() == nil {
 				slog.Debug("evpn local mac periodic export failed", "err", err)
 			}
-			if e.shouldStopDraining() {
+			if e.tryStopDrained(done) {
 				return
 			}
 		}
@@ -759,11 +789,12 @@ func (e *EVPNLocalMACExporter) ExportOnce(ctx context.Context) error {
 
 	e.mu.Lock()
 	prevExported := cloneExportedMap19809(e.exported)
+	prevPending := clonePendingRetire19809(e.pendingRetire)
 	e.mu.Unlock()
 
-	// Pre-arm loop-prevention (prev U want) BEFORE programming kernel FDB so
-	// EVPNFDBMirror never races a newly programmed local MAC (#19809).
-	e.notifyExportedChanged(buildPreArmExportedSet19809(prevExported, wantByVNI))
+	// Pre-arm loop-prevention (prev U pendingRetire U want) BEFORE programming
+	// kernel FDB so EVPNFDBMirror never races a newly programmed local MAC (#19809).
+	e.notifyExportedChanged(buildPreArmExportedSet19809(prevExported, prevPending, wantByVNI))
 
 	nextExported := make(map[uint32]*exportedVNIRecord19809, len(prevExported)+len(targets))
 	// Carry forward any inactive VNI whose earlier retirement failed so next pass retries.
@@ -840,22 +871,25 @@ func (e *EVPNLocalMACExporter) ExportOnce(ctx context.Context) error {
 
 		for _, mac := range sortedMACKeys19809(want) {
 			rg := want[mac]
-			cancelledPendingRetire = append(cancelledPendingRetire, pendingRetireKey19809{
+			retireKey := pendingRetireKey19809{
 				vni:          vni,
 				localIfindex: target.LocalIfindex,
 				mac:          mac,
-			})
+			}
 			if have[mac] {
 				var prevOwned bool
 				if sameTargetPrev {
 					_, prevOwned = prev.macs[mac]
 				}
-				// #19878: On dedicated twin ports, pre-existing static rows are
-				// exporter-owned. On fallback bridge ports, only rows created
-				// by this exporter carry delete authority; pre-existing foreign
+				_, pendingOwned := prevPending[retireKey]
+				// #19878/#19879: On dedicated twin ports, pre-existing static
+				// rows are exporter-owned. On fallback bridge ports, only rows
+				// created by this exporter (currently tracked in prev.macs or
+				// pending old-port retirement) carry delete authority; foreign
 				// static rows receive loop-suppression tracking without ownership.
-				if target.DedicatedPort || prevOwned {
+				if target.DedicatedPort || prevOwned || pendingOwned {
 					nowPublished[mac] = rg
+					cancelledPendingRetire = append(cancelledPendingRetire, retireKey)
 				} else {
 					if nowObserved == nil {
 						nowObserved = make(map[[6]byte]bool)
@@ -871,6 +905,7 @@ func (e *EVPNLocalMACExporter) ExportOnce(ctx context.Context) error {
 				continue
 			}
 			nowPublished[mac] = rg
+			cancelledPendingRetire = append(cancelledPendingRetire, retireKey)
 		}
 
 		if truncatedVNIs[vni] {
@@ -968,369 +1003,6 @@ func (e *EVPNLocalMACExporter) ExportOnce(ctx context.Context) error {
 	return firstErr
 }
 
-func (e *EVPNLocalMACExporter) selectRevalidationBatch(vni uint32, sortedOmitted [][6]byte) ([][6]byte, [6]byte) {
-	batchSize := e.revalidateBatch
-	if batchSize <= 0 {
-		batchSize = evpnTruncatedRevalidateBatch
-	}
-	e.mu.Lock()
-	cursor := e.revalidateCursor[vni]
-	e.mu.Unlock()
-
-	start := 0
-	for start < len(sortedOmitted) && compareMAC19809(sortedOmitted[start], cursor) <= 0 {
-		start++
-	}
-	if start >= len(sortedOmitted) {
-		start = 0
-	}
-	end := start + batchSize
-	var nextCursor [6]byte
-	if end >= len(sortedOmitted) {
-		end = len(sortedOmitted)
-		nextCursor = [6]byte{}
-	} else {
-		nextCursor = sortedOmitted[end-1]
-	}
-	return sortedOmitted[start:end], nextCursor
-}
-
-func (e *EVPNLocalMACExporter) setRevalidateCursor(vni uint32, cursor [6]byte) {
-	e.mu.Lock()
-	if e.revalidateCursor == nil {
-		e.revalidateCursor = make(map[uint32][6]byte)
-	}
-	e.revalidateCursor[vni] = cursor
-	e.mu.Unlock()
-}
-
-func (e *EVPNLocalMACExporter) clearRevalidateCursor(vni uint32) {
-	e.mu.Lock()
-	delete(e.revalidateCursor, vni)
-	e.mu.Unlock()
-}
-
-func compareMAC19809(a, b [6]byte) int {
-	for i := 0; i < 6; i++ {
-		if a[i] < b[i] {
-			return -1
-		}
-		if a[i] > b[i] {
-			return 1
-		}
-	}
-	return 0
-}
-
-func sortMACSlice19809(list [][6]byte) {
-	sort.Slice(list, func(i, j int) bool {
-		return compareMAC19809(list[i], list[j]) < 0
-	})
-}
-
-func (e *EVPNLocalMACExporter) logTruncationRateLimited(bd string, vni uint32, count int) {
-	now := time.Now()
-	e.mu.Lock()
-	last := e.lastTruncLog[vni]
-	shouldLog := last.IsZero() || now.Sub(last) >= evpnTruncWarnMinInterval
-	if shouldLog {
-		e.lastTruncLog[vni] = now
-	}
-	e.mu.Unlock()
-	if shouldLog {
-		slog.Warn("evpn local mac export truncated at cap; suppressing stale-MAC sweep for domain",
-			"bridge_domain", bd, "vni", vni, "exported", count, "cap", EVPNMaxLocalExportMACs)
-	}
-}
-
-// retireInactiveEntries withdraws exported MACs for any VNI no longer active
-// OR any individual MAC whose redundancy group became standby, retaining any
-// MAC whose WithdrawLocalMAC fails so subsequent passes retry cleanly (#19809).
-func (e *EVPNLocalMACExporter) retireInactiveEntries(
-	ctx context.Context,
-	activeByVNI map[uint32]EVPNLocalExportDomain,
-) error {
-	e.mu.Lock()
-	snapshot := cloneExportedMap19809(e.exported)
-	e.mu.Unlock()
-
-	type withdrawOp struct {
-		vni    uint32
-		target EVPNLocalFDBTarget
-		mac    [6]byte
-		rg     int
-	}
-	var ops []withdrawOp
-	for vni, rec := range snapshot {
-		if rec == nil || len(rec.macs) == 0 {
-			continue
-		}
-		_, vniActive := activeByVNI[vni]
-		for _, mac := range sortedMACKeys19809(rec.macs) {
-			rg := rec.macs[mac]
-			macActive := vniActive && ((rg > 0 && e.isRGActive(rg)) || (rg <= 0 && e.isRGActive(0)))
-			if !macActive {
-				ops = append(ops, withdrawOp{vni: vni, target: rec.target, mac: mac, rg: rg})
-			}
-		}
-	}
-	if len(ops) == 0 {
-		return nil
-	}
-
-	var firstErr error
-	var succeeded []withdrawOp
-	for _, op := range ops {
-		if err := e.backend.WithdrawLocalMAC(ctx, op.target, op.mac); err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-		succeeded = append(succeeded, op)
-	}
-
-	e.mu.Lock()
-	for _, op := range succeeded {
-		if rec := e.exported[op.vni]; rec != nil {
-			delete(rec.macs, op.mac)
-			if len(rec.macs) == 0 && len(rec.observed) == 0 {
-				delete(e.exported, op.vni)
-			}
-		}
-	}
-	for vni, rec := range e.exported {
-		if _, vniActive := activeByVNI[vni]; !vniActive && rec != nil {
-			rec.observed = nil
-			if len(rec.macs) == 0 {
-				delete(e.exported, vni)
-			}
-		}
-	}
-	surviving := cloneExportedRecords19809(e.exported)
-	e.mu.Unlock()
-	e.notifyExportedChanged(surviving)
-	return firstErr
-}
-
-// retryPendingRetirements retries outstanding old-target withdrawals left over
-// from target migrations (#19879). Vanished old ports complete idempotently via
-// WithdrawLocalMAC's ENOENT/ENODEV handling.
-func (e *EVPNLocalMACExporter) retryPendingRetirements(ctx context.Context) error {
-	e.mu.Lock()
-	if len(e.pendingRetire) == 0 {
-		e.mu.Unlock()
-		return nil
-	}
-	snapshot := make(map[pendingRetireKey19809]EVPNLocalFDBTarget, len(e.pendingRetire))
-	keys := make([]pendingRetireKey19809, 0, len(e.pendingRetire))
-	for k, t := range e.pendingRetire {
-		snapshot[k] = t
-		keys = append(keys, k)
-	}
-	e.mu.Unlock()
-
-	sortPendingRetireKeys19809(keys)
-	var firstErr error
-	var succeeded []pendingRetireKey19809
-	for _, k := range keys {
-		if err := e.backend.WithdrawLocalMAC(ctx, snapshot[k], k.mac); err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-		succeeded = append(succeeded, k)
-	}
-	if len(succeeded) > 0 {
-		e.mu.Lock()
-		for _, k := range succeeded {
-			delete(e.pendingRetire, k)
-		}
-		e.mu.Unlock()
-	}
-	return firstErr
-}
-
-func sortPendingRetireKeys19809(keys []pendingRetireKey19809) {
-	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].vni != keys[j].vni {
-			return keys[i].vni < keys[j].vni
-		}
-		if keys[i].localIfindex != keys[j].localIfindex {
-			return keys[i].localIfindex < keys[j].localIfindex
-		}
-		for b := 0; b < 6; b++ {
-			if keys[i].mac[b] != keys[j].mac[b] {
-				return keys[i].mac[b] < keys[j].mac[b]
-			}
-		}
-		return false
-	})
-}
-
-// retireAll withdraws every tracked exported local MAC and any pending
-// old-target retirements, retaining failed entries so the next pass retries
-// cleanly (#19809, #19879).
-func (e *EVPNLocalMACExporter) retireAll(ctx context.Context) error {
-	pendingErr := e.retryPendingRetirements(ctx)
-
-	e.mu.Lock()
-	if len(e.exported) == 0 {
-		hasNotified := len(e.lastNotified) > 0
-		e.mu.Unlock()
-		if hasNotified {
-			e.notifyExportedChanged(nil)
-		}
-		return pendingErr
-	}
-	snapshot := cloneExportedMap19809(e.exported)
-	e.mu.Unlock()
-
-	firstErr := pendingErr
-	surviving := make(map[uint32]*exportedVNIRecord19809)
-	vnis := make([]uint32, 0, len(snapshot))
-	for vni := range snapshot {
-		vnis = append(vnis, vni)
-	}
-	sort.Slice(vnis, func(i, j int) bool { return vnis[i] < vnis[j] })
-	for _, vni := range vnis {
-		rec := snapshot[vni]
-		if rec == nil {
-			continue
-		}
-		failed := make(map[[6]byte]int)
-		for _, mac := range sortedMACKeys19809(rec.macs) {
-			if err := e.backend.WithdrawLocalMAC(ctx, rec.target, mac); err != nil {
-				if firstErr == nil {
-					firstErr = err
-				}
-				failed[mac] = rec.macs[mac]
-			}
-		}
-		if len(failed) > 0 {
-			surviving[vni] = &exportedVNIRecord19809{
-				target: rec.target,
-				macs:   failed,
-			}
-		}
-	}
-
-	e.mu.Lock()
-	e.exported = surviving
-	notified := cloneExportedRecords19809(surviving)
-	e.mu.Unlock()
-	e.notifyExportedChanged(notified)
-	return firstErr
-}
-
-func (e *EVPNLocalMACExporter) commitExportedAndNotify(
-	next map[uint32]*exportedVNIRecord19809,
-	addedPending map[pendingRetireKey19809]EVPNLocalFDBTarget,
-	cancelledPending []pendingRetireKey19809,
-) {
-	e.mu.Lock()
-	e.exported = next
-	for _, k := range cancelledPending {
-		delete(e.pendingRetire, k)
-	}
-	if len(addedPending) > 0 {
-		if e.pendingRetire == nil {
-			e.pendingRetire = make(map[pendingRetireKey19809]EVPNLocalFDBTarget, len(addedPending))
-		}
-		for k, t := range addedPending {
-			e.pendingRetire[k] = t
-		}
-	}
-	snapshot := cloneExportedRecords19809(next)
-	e.mu.Unlock()
-	e.notifyExportedChanged(snapshot)
-}
-
-func (e *EVPNLocalMACExporter) notifyExportedChanged(byVNI map[uint32]map[string]bool) {
-	e.mu.Lock()
-	changed := !reflect.DeepEqual(e.lastNotified, byVNI)
-	if changed {
-		e.lastNotified = byVNI
-	}
-	cb := e.onExportedChange
-	e.mu.Unlock()
-	if changed && cb != nil {
-		cb(byVNI)
-	}
-}
-
-func cloneExportedMap19809(in map[uint32]*exportedVNIRecord19809) map[uint32]*exportedVNIRecord19809 {
-	out := make(map[uint32]*exportedVNIRecord19809, len(in))
-	for vni, rec := range in {
-		if rec == nil {
-			continue
-		}
-		cp := make(map[[6]byte]int, len(rec.macs))
-		for mac, rg := range rec.macs {
-			cp[mac] = rg
-		}
-		var obs map[[6]byte]bool
-		if len(rec.observed) > 0 {
-			obs = make(map[[6]byte]bool, len(rec.observed))
-			for mac := range rec.observed {
-				obs[mac] = true
-			}
-		}
-		out[vni] = &exportedVNIRecord19809{target: rec.target, macs: cp, observed: obs}
-	}
-	return out
-}
-
-func cloneExportedRecords19809(recs map[uint32]*exportedVNIRecord19809) map[uint32]map[string]bool {
-	if len(recs) == 0 {
-		return nil
-	}
-	out := make(map[uint32]map[string]bool, len(recs))
-	for vni, rec := range recs {
-		if rec == nil || (len(rec.macs) == 0 && len(rec.observed) == 0) {
-			continue
-		}
-		m := make(map[string]bool, len(rec.macs)+len(rec.observed))
-		for mac := range rec.macs {
-			m[formatMAC19809(mac)] = true
-		}
-		for mac := range rec.observed {
-			m[formatMAC19809(mac)] = true
-		}
-		out[vni] = m
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
-}
-
-func buildPreArmExportedSet19809(
-	prev map[uint32]*exportedVNIRecord19809,
-	want map[uint32]map[[6]byte]int,
-) map[uint32]map[string]bool {
-	out := cloneExportedRecords19809(prev)
-	if out == nil && len(want) > 0 {
-		out = make(map[uint32]map[string]bool, len(want))
-	}
-	for vni, macs := range want {
-		if len(macs) == 0 {
-			continue
-		}
-		if out[vni] == nil {
-			out[vni] = make(map[string]bool, len(macs))
-		}
-		for mac := range macs {
-			out[vni][formatMAC19809(mac)] = true
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
-}
-
 func extractEVPNLocalExportDomains19809(cfg *config.Config) map[uint32]EVPNLocalExportDomain {
 	out := make(map[uint32]EVPNLocalExportDomain)
 	if cfg == nil {
@@ -1343,9 +1015,9 @@ func extractEVPNLocalExportDomains19809(cfg *config.Config) map[uint32]EVPNLocal
 		if !config.BridgeDomainEVPNEnabled(cfg, bd) {
 			continue
 		}
-		agingSec := uint64(bd.MacAgingSeconds)
-		if agingSec == 0 {
-			agingSec = defaultEVPNBridgeMacAgingSec
+		agingSec := uint64(defaultEVPNBridgeMacAgingSec)
+		if bd.MacAgingSeconds > 0 {
+			agingSec = uint64(bd.MacAgingSeconds)
 		}
 		out[bd.VXLAN.VNI] = EVPNLocalExportDomain{
 			BridgeDomain:    bd.Name,
