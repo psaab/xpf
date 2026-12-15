@@ -3,6 +3,7 @@ package routing
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"reflect"
 	"sort"
@@ -124,27 +125,37 @@ func (p NetlinkMPLSRouteProvider) ListMPLSLabelRoutes(
 		return nil, err
 	}
 	linkCache := make(map[int]MPLSLinkInfo)
-	lookupLink := func(idx int) MPLSLinkInfo {
+	lookupLink := func(idx int) (MPLSLinkInfo, error) {
 		if idx <= 0 {
-			return MPLSLinkInfo{}
+			return MPLSLinkInfo{}, nil
 		}
 		if cached, ok := linkCache[idx]; ok {
-			return cached
+			return cached, nil
 		}
-		var info MPLSLinkInfo
-		if lnk, lerr := linkByIndexFn(idx); lerr == nil && lnk != nil {
-			info.Name = lnk.Attrs().Name
-			if vrf, ok := lnk.(*netlink.Vrf); ok {
-				info.IsVRF = true
-				info.Table = vrf.Table
-			}
+		lnk, lerr := linkByIndexFn(idx)
+		if lerr != nil {
+			return MPLSLinkInfo{}, fmt.Errorf("lookup mpls link index %d: %w", idx, lerr)
+		}
+		if lnk == nil {
+			return MPLSLinkInfo{}, fmt.Errorf("lookup mpls link index %d: nil link", idx)
+		}
+		info := MPLSLinkInfo{
+			Name: lnk.Attrs().Name,
+		}
+		if vrf, ok := lnk.(*netlink.Vrf); ok {
+			info.IsVRF = true
+			info.Table = vrf.Table
 		}
 		linkCache[idx] = info
-		return info
+		return info, nil
 	}
 	out := make([]MPLSLabelRoute, 0, len(routes))
 	for _, r := range routes {
-		if entry, ok := ConvertNetlinkMPLSRoute(r, vrfByTableID, lookupLink); ok {
+		entry, ok, convErr := ConvertNetlinkMPLSRoute(r, vrfByTableID, lookupLink)
+		if convErr != nil {
+			return nil, convErr
+		}
+		if ok {
 			out = append(out, entry)
 		}
 	}
@@ -152,51 +163,65 @@ func (p NetlinkMPLSRouteProvider) ListMPLSLabelRoutes(
 }
 
 // ConvertNetlinkMPLSRoute is the canonical pure netlink AF_MPLS decoder shared
-// by both the incremental MPLS watcher and cold snapshot import (#19851).
+// by both the incremental MPLS watcher and cold snapshot import (#19851, #19882).
 // Named VRFs (including a declared routing-instance literally named "default")
 // always resolve to `<name>.inet.0` and `StableRoutingInstanceTableID(name)`,
 // distinct from the operator-facing global-table alias used for static routes.
+// Dependent positive-index link resolution failures return a non-nil error so
+// callers preserve last-good state and never misclassify an interface route as
+// a local pop.
 func ConvertNetlinkMPLSRoute(
 	r netlink.Route,
 	vrfByTableID map[uint32]string,
-	lookupLink func(int) MPLSLinkInfo,
-) (MPLSLabelRoute, bool) {
+	lookupLink func(int) (MPLSLinkInfo, error),
+) (MPLSLabelRoute, bool, error) {
 	return convertNetlinkMPLSRoute19810(r, vrfByTableID, lookupLink)
 }
 
 func convertNetlinkMPLSRoute19810(
 	r netlink.Route,
 	vrfByTableID map[uint32]string,
-	lookupLink func(int) mplsLinkInfo19810,
-) (MPLSLabelRoute, bool) {
+	lookupLink func(int) (MPLSLinkInfo, error),
+) (MPLSLabelRoute, bool, error) {
 	if r.MPLSDst == nil {
-		return MPLSLabelRoute{}, false
+		return MPLSLabelRoute{}, false, nil
 	}
 	// Reject non-unicast route types (RTN_BLACKHOLE/UNREACHABLE/PROHIBIT/etc.)
 	// fail-closed so blackhole labels never fall through to "pop" into inet.0 (#19810).
 	if r.Type != 0 && r.Type != unix.RTN_UNICAST {
-		return MPLSLabelRoute{}, false
+		return MPLSLabelRoute{}, false, nil
 	}
 	inLabel := uint32(*r.MPLSDst)
 	if inLabel < config.MinMPLSLocalLabel || inLabel > config.MaxMPLSLabel {
-		return MPLSLabelRoute{}, false
+		return MPLSLabelRoute{}, false, nil
 	}
 	entry := MPLSLabelRoute{
 		InLabel: inLabel,
 		Source:  kernelMPLSRouteSource19810(r.Protocol),
 	}
 	if len(r.MultiPath) > 0 {
-		if !populateMPLSMultiPath19810(&entry, r.MultiPath, lookupLink) {
-			return MPLSLabelRoute{}, false
+		ok, err := populateMPLSMultiPath19810(&entry, r.MultiPath, lookupLink)
+		if err != nil || !ok {
+			return MPLSLabelRoute{}, false, err
 		}
-		return entry, true
+		return entry, true, nil
 	}
 
 	outLabels, isImplicitNull, validDst := extractMPLSNewDstLabels19810(r.NewDst)
 	if !validDst {
-		return MPLSLabelRoute{}, false
+		return MPLSLabelRoute{}, false, nil
 	}
-	linkInfo := lookupLink(r.LinkIndex)
+	var linkInfo MPLSLinkInfo
+	if r.LinkIndex > 0 {
+		if lookupLink == nil {
+			return MPLSLabelRoute{}, false, fmt.Errorf("mpls route label %d: missing link lookup for index %d", inLabel, r.LinkIndex)
+		}
+		var err error
+		linkInfo, err = lookupLink(r.LinkIndex)
+		if err != nil {
+			return MPLSLabelRoute{}, false, err
+		}
+	}
 	nhStr := extractMPLSNextHopAddr19810(r.Gw, r.Via)
 	if nhStr != "" {
 		entry.NextHops = append(entry.NextHops, nhStr)
@@ -224,19 +249,23 @@ func convertNetlinkMPLSRoute19810(
 			entry.Table = known + ".inet.0"
 			entry.TableID = uint32(config.StableRoutingInstanceTableID(known))
 		} else {
-			return MPLSLabelRoute{}, false
+			return MPLSLabelRoute{}, false, nil
 		}
+	case r.LinkIndex > 0:
+		// A route carrying a positive output ifindex whose link metadata resolved
+		// to an empty non-VRF descriptor must never fall through to local "pop" (#19882).
+		return MPLSLabelRoute{}, false, fmt.Errorf("mpls route label %d: unresolved positive link index %d", inLabel, r.LinkIndex)
 	default:
 		entry.Action = "pop"
 	}
-	return entry, true
+	return entry, true, nil
 }
 
 func populateMPLSMultiPath19810(
 	entry *MPLSLabelRoute,
 	mps []*netlink.NexthopInfo,
-	lookupLink func(int) mplsLinkInfo19810,
-) bool {
+	lookupLink func(int) (MPLSLinkInfo, error),
+) (bool, error) {
 	anySwap := false
 	anyEgressIface := false
 	for _, mp := range mps {
@@ -251,7 +280,17 @@ func populateMPLSMultiPath19810(
 			continue
 		}
 		nhStr := extractMPLSNextHopAddr19810(mp.Gw, mp.Via)
-		linkInfo := lookupLink(mp.LinkIndex)
+		var linkInfo MPLSLinkInfo
+		if mp.LinkIndex > 0 {
+			if lookupLink == nil {
+				return false, fmt.Errorf("mpls multipath label %d: missing link lookup for index %d", entry.InLabel, mp.LinkIndex)
+			}
+			var err error
+			linkInfo, err = lookupLink(mp.LinkIndex)
+			if err != nil {
+				return false, err
+			}
+		}
 		if linkInfo.IsVRF {
 			continue
 		}
@@ -277,7 +316,7 @@ func populateMPLSMultiPath19810(
 		}
 	}
 	if len(entry.NextHops) == 0 {
-		return false
+		return false, nil
 	}
 	if !anyEgressIface {
 		entry.EgressInterfaces = nil
@@ -288,7 +327,7 @@ func populateMPLSMultiPath19810(
 		entry.Action = "php"
 		entry.PathOutLabels = nil
 	}
-	return true
+	return true, nil
 }
 
 // extractMPLSNewDstLabels19810 decodes RTA_NEWDST for an AF_MPLS route.

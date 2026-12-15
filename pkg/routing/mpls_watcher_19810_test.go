@@ -235,35 +235,35 @@ func TestMPLSWatcherSubscribeFallbackToPeriodicResync19810(t *testing.T) {
 
 func TestConvertNetlinkMPLSRoute19810(t *testing.T) {
 	vrfMap := map[uint32]string{101: "cust-a"}
-	lookup := func(idx int) mplsLinkInfo19810 {
+	lookup := func(idx int) (mplsLinkInfo19810, error) {
 		switch idx {
 		case 10:
-			return mplsLinkInfo19810{Name: "ge-0/0/0.0"}
+			return mplsLinkInfo19810{Name: "ge-0/0/0.0"}, nil
 		case 11:
-			return mplsLinkInfo19810{Name: "ge-0/0/1.0"}
+			return mplsLinkInfo19810{Name: "ge-0/0/1.0"}, nil
 		case 99:
-			return mplsLinkInfo19810{Name: "vrf-cust-a", IsVRF: true, Table: 101}
+			return mplsLinkInfo19810{Name: "vrf-cust-a", IsVRF: true, Table: 101}, nil
 		default:
-			return mplsLinkInfo19810{}
+			return mplsLinkInfo19810{}, nil
 		}
 	}
 
 	// RTPROT_STATIC kernel AF_MPLS route must classify as "kernel-static" (never colliding with config "static").
 	in200 := 200
-	gotStatic, ok := convertNetlinkMPLSRoute19810(netlink.Route{
+	gotStatic, ok, err := convertNetlinkMPLSRoute19810(netlink.Route{
 		MPLSDst:   &in200,
 		LinkIndex: 10,
 		Gw:        net.ParseIP("10.0.0.2"),
 		NewDst:    &netlink.MPLSDestination{Labels: []int{201}},
 		Protocol:  netlink.RouteProtocol(unix.RTPROT_STATIC),
 	}, vrfMap, lookup)
-	if !ok || gotStatic.Source != "kernel-static" || gotStatic.Action != "swap" {
-		t.Fatalf("unexpected RTPROT_STATIC conversion: ok=%v %+v", ok, gotStatic)
+	if err != nil || !ok || gotStatic.Source != "kernel-static" || gotStatic.Action != "swap" {
+		t.Fatalf("unexpected RTPROT_STATIC conversion: err=%v ok=%v %+v", err, ok, gotStatic)
 	}
 
 	// Mixed ECMP multipath with one labeled swap and one unlabeled PHP leg keeps non-nil empty PathOutLabels[1].
 	in300 := 300
-	gotMP, ok := convertNetlinkMPLSRoute19810(netlink.Route{
+	gotMP, ok, err := convertNetlinkMPLSRoute19810(netlink.Route{
 		MPLSDst:  &in300,
 		Protocol: netlink.RouteProtocol(unix.RTPROT_ZEBRA),
 		MultiPath: []*netlink.NexthopInfo{
@@ -271,30 +271,30 @@ func TestConvertNetlinkMPLSRoute19810(t *testing.T) {
 			{LinkIndex: 11, Hops: 0, Gw: net.ParseIP("10.0.1.2"), NewDst: nil},
 		},
 	}, vrfMap, lookup)
-	if !ok || gotMP.Source != "ldp" || gotMP.Action != "swap" || len(gotMP.PathOutLabels) != 2 || gotMP.PathOutLabels[1] == nil {
-		t.Fatalf("unexpected multipath conversion: ok=%v %+v", ok, gotMP)
+	if err != nil || !ok || gotMP.Source != "ldp" || gotMP.Action != "swap" || len(gotMP.PathOutLabels) != 2 || gotMP.PathOutLabels[1] == nil {
+		t.Fatalf("unexpected multipath conversion: err=%v ok=%v %+v", err, ok, gotMP)
 	}
 
 	// VRF pop resolves known VRF; unknown non-main table fails closed.
 	in400 := 400
-	gotVRF, ok := convertNetlinkMPLSRoute19810(netlink.Route{
+	gotVRF, ok, err := convertNetlinkMPLSRoute19810(netlink.Route{
 		MPLSDst:   &in400,
 		LinkIndex: 99,
 		Protocol:  netlink.RouteProtocol(unix.RTPROT_BGP),
 	}, vrfMap, lookup)
-	if !ok || gotVRF.Action != "vrf-pop" || gotVRF.Table != "cust-a.inet.0" || gotVRF.TableID == 0 {
-		t.Fatalf("unexpected VRF pop conversion: ok=%v %+v", ok, gotVRF)
+	if err != nil || !ok || gotVRF.Action != "vrf-pop" || gotVRF.Table != "cust-a.inet.0" || gotVRF.TableID == 0 {
+		t.Fatalf("unexpected VRF pop conversion: err=%v ok=%v %+v", err, ok, gotVRF)
 	}
 	in500 := 500
-	if _, ok := convertNetlinkMPLSRoute19810(netlink.Route{MPLSDst: &in500, Table: 999}, vrfMap, lookup); ok {
-		t.Fatalf("expected unknown non-main table MPLS route to fail closed")
+	if _, ok, err := convertNetlinkMPLSRoute19810(netlink.Route{MPLSDst: &in500, Table: 999}, vrfMap, lookup); err != nil || ok {
+		t.Fatalf("expected unknown non-main table MPLS route to fail closed, got err=%v ok=%v", err, ok)
 	}
 
 	// Non-unicast route types (RTN_BLACKHOLE/UNREACHABLE/PROHIBIT) must fail closed (never "pop").
 	for _, rtype := range []int{unix.RTN_BLACKHOLE, unix.RTN_UNREACHABLE, unix.RTN_PROHIBIT} {
 		inBH := 510
-		if got, ok := convertNetlinkMPLSRoute19810(netlink.Route{MPLSDst: &inBH, Type: rtype}, vrfMap, lookup); ok {
-			t.Fatalf("expected non-unicast route type %d to be rejected, got %+v", rtype, got)
+		if got, ok, err := convertNetlinkMPLSRoute19810(netlink.Route{MPLSDst: &inBH, Type: rtype}, vrfMap, lookup); err != nil || ok {
+			t.Fatalf("expected non-unicast route type %d to be rejected, got err=%v %+v", rtype, err, got)
 		}
 	}
 
@@ -302,27 +302,27 @@ func TestConvertNetlinkMPLSRoute19810(t *testing.T) {
 	// must fail closed instead of downgrading to PHP.
 	for _, badLabels := range [][]int{{1}, {5}, {200, 3}} {
 		inBad := 520
-		if got, ok := convertNetlinkMPLSRoute19810(netlink.Route{
+		if got, ok, err := convertNetlinkMPLSRoute19810(netlink.Route{
 			MPLSDst:   &inBad,
 			LinkIndex: 10,
 			Gw:        net.ParseIP("10.0.0.2"),
 			NewDst:    &netlink.MPLSDestination{Labels: badLabels},
-		}, vrfMap, lookup); ok {
-			t.Fatalf("expected illegal NewDst labels %v to be rejected, got %+v", badLabels, got)
+		}, vrfMap, lookup); err != nil || ok {
+			t.Fatalf("expected illegal NewDst labels %v to be rejected, got err=%v %+v", badLabels, err, got)
 		}
 	}
 
 	// Multipath with ONLY dead/linkdown/VRF legs must fail closed (never emit empty PHP).
 	inDead := 530
-	if got, ok := convertNetlinkMPLSRoute19810(netlink.Route{
+	if got, ok, err := convertNetlinkMPLSRoute19810(netlink.Route{
 		MPLSDst: &inDead,
 		MultiPath: []*netlink.NexthopInfo{
 			{LinkIndex: 10, Flags: unix.RTNH_F_DEAD, Gw: net.ParseIP("10.0.0.2")},
 			{LinkIndex: 11, Flags: unix.RTNH_F_LINKDOWN, Gw: net.ParseIP("10.0.1.2")},
 			{LinkIndex: 99, Gw: net.ParseIP("10.0.2.2")}, // VRF link
 		},
-	}, vrfMap, lookup); ok {
-		t.Fatalf("expected all-dead/VRF multipath route to be rejected, got %+v", got)
+	}, vrfMap, lookup); err != nil || ok {
+		t.Fatalf("expected all-dead/VRF multipath route to be rejected, got err=%v %+v", err, got)
 	}
 
 	// FRR ISIS/OSPF/SRTE protocol provenance mapping.

@@ -345,15 +345,15 @@ func buildVRFTableIDMap(cfg *config.Config) map[uint32]string {
 func convertKernelMPLSRoute(
 	r netlink.Route,
 	vrfByTableID map[uint32]string,
-	lookupLink func(int) kernelMPLSLinkInfo,
-) (MplsLabelRouteSnapshot, bool) {
-	route, ok := routing.ConvertNetlinkMPLSRoute(r, vrfByTableID, lookupLink)
-	if !ok {
-		return MplsLabelRouteSnapshot{}, false
+	lookupLink func(int) (kernelMPLSLinkInfo, error),
+) (MplsLabelRouteSnapshot, bool, error) {
+	route, ok, err := routing.ConvertNetlinkMPLSRoute(r, vrfByTableID, lookupLink)
+	if err != nil || !ok {
+		return MplsLabelRouteSnapshot{}, false, err
 	}
 	wire := convertRoutingMPLSRoutes19810([]routing.MPLSLabelRoute{route})
 	if len(wire) == 0 {
-		return MplsLabelRouteSnapshot{}, false
+		return MplsLabelRouteSnapshot{}, false, nil
 	}
-	return wire[0], true
+	return wire[0], true, nil
 }

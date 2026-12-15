@@ -118,16 +118,16 @@ func TestBuildMplsSnapshotEndToEndAndExpClone19577(t *testing.T) {
 
 func TestConvertKernelMPLSRouteMultiPathAndVRF19577(t *testing.T) {
 	vrfMap := map[uint32]string{101: "cust-a"}
-	lookup := func(idx int) kernelMPLSLinkInfo {
+	lookup := func(idx int) (kernelMPLSLinkInfo, error) {
 		switch idx {
 		case 10:
-			return kernelMPLSLinkInfo{Name: "ge-0/0/0.0"}
+			return kernelMPLSLinkInfo{Name: "ge-0/0/0.0"}, nil
 		case 11:
-			return kernelMPLSLinkInfo{Name: "ge-0/0/1.0"}
+			return kernelMPLSLinkInfo{Name: "ge-0/0/1.0"}, nil
 		case 99:
-			return kernelMPLSLinkInfo{Name: "vrf-cust-a", IsVRF: true, Table: 101}
+			return kernelMPLSLinkInfo{Name: "vrf-cust-a", IsVRF: true, Table: 101}, nil
 		default:
-			return kernelMPLSLinkInfo{}
+			return kernelMPLSLinkInfo{}, nil
 		}
 	}
 
@@ -151,9 +151,9 @@ func TestConvertKernelMPLSRouteMultiPathAndVRF19577(t *testing.T) {
 			},
 		},
 	}
-	got, ok := convertKernelMPLSRoute(mpRoute, vrfMap, lookup)
-	if !ok || got.Action != "swap" || got.Source != "bgp" {
-		t.Fatalf("expected swap/bgp for multipath MPLS route, got ok=%v %+v", ok, got)
+	got, ok, err := convertKernelMPLSRoute(mpRoute, vrfMap, lookup)
+	if err != nil || !ok || got.Action != "swap" || got.Source != "bgp" {
+		t.Fatalf("expected swap/bgp for multipath MPLS route, got err=%v ok=%v %+v", err, ok, got)
 	}
 	if !slices.Equal(got.NextHopWeights, []uint16{4, 2}) || len(got.PathOutLabels) != 2 ||
 		!slices.Equal(got.PathOutLabels[0], []uint32{200}) || !slices.Equal(got.PathOutLabels[1], []uint32{3}) {
@@ -167,9 +167,9 @@ func TestConvertKernelMPLSRouteMultiPathAndVRF19577(t *testing.T) {
 		LinkIndex: 99,
 		Protocol:  netlink.RouteProtocol(unix.RTPROT_BGP),
 	}
-	gotVrf, ok := convertKernelMPLSRoute(vrfRoute, vrfMap, lookup)
-	if !ok || gotVrf.Action != "vrf-pop" || gotVrf.Table != "cust-a.inet.0" || gotVrf.TableID == 0 {
-		t.Fatalf("expected vrf-pop cust-a.inet.0, got ok=%v %+v", ok, gotVrf)
+	gotVrf, ok, err := convertKernelMPLSRoute(vrfRoute, vrfMap, lookup)
+	if err != nil || !ok || gotVrf.Action != "vrf-pop" || gotVrf.Table != "cust-a.inet.0" || gotVrf.TableID == 0 {
+		t.Fatalf("expected vrf-pop cust-a.inet.0, got err=%v ok=%v %+v", err, ok, gotVrf)
 	}
 
 	// 3. Unknown non-main kernel VRF table must be refused (never leaked into global table!).
@@ -178,20 +178,20 @@ func TestConvertKernelMPLSRouteMultiPathAndVRF19577(t *testing.T) {
 		MPLSDst: &in600,
 		Table:   999,
 	}
-	if _, ok := convertKernelMPLSRoute(unknownVrf, vrfMap, lookup); ok {
-		t.Fatalf("expected unknown non-main kernel table route to be rejected fail-closed")
+	if _, ok, err := convertKernelMPLSRoute(unknownVrf, vrfMap, lookup); err != nil || ok {
+		t.Fatalf("expected unknown non-main kernel table route to be rejected fail-closed, got err=%v ok=%v", err, ok)
 	}
 }
 
 func TestConvertKernelMPLSRouteMixedUnlabeledPathEncodesEmptyArray19664(t *testing.T) {
-	lookup := func(idx int) kernelMPLSLinkInfo {
+	lookup := func(idx int) (kernelMPLSLinkInfo, error) {
 		switch idx {
 		case 10:
-			return kernelMPLSLinkInfo{Name: "ge-0/0/0.0"}
+			return kernelMPLSLinkInfo{Name: "ge-0/0/0.0"}, nil
 		case 11:
-			return kernelMPLSLinkInfo{Name: "ge-0/0/1.0"}
+			return kernelMPLSLinkInfo{Name: "ge-0/0/1.0"}, nil
 		default:
-			return kernelMPLSLinkInfo{}
+			return kernelMPLSLinkInfo{}, nil
 		}
 	}
 
@@ -214,9 +214,9 @@ func TestConvertKernelMPLSRouteMixedUnlabeledPathEncodesEmptyArray19664(t *testi
 			},
 		},
 	}
-	got, ok := convertKernelMPLSRoute(mpRoute, nil, lookup)
-	if !ok || got.Action != "swap" {
-		t.Fatalf("expected mixed multipath route to convert as swap, got ok=%v %+v", ok, got)
+	got, ok, err := convertKernelMPLSRoute(mpRoute, nil, lookup)
+	if err != nil || !ok || got.Action != "swap" {
+		t.Fatalf("expected mixed multipath route to convert as swap, got err=%v ok=%v %+v", err, ok, got)
 	}
 	if len(got.PathOutLabels) != 2 || got.PathOutLabels[1] == nil || len(got.PathOutLabels[1]) != 0 {
 		t.Fatalf("expected non-nil empty inner slice for unlabeled path, got %#v", got.PathOutLabels)
