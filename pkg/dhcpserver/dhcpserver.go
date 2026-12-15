@@ -198,6 +198,16 @@ type Manager struct {
 	// REFUSING keeps the reconcile idempotent and convergent: a late applier
 	// still runs, and still lands on "stopped".
 	shuttingDown atomic.Bool
+	// shutdownStopped and shutdownErr track the outcome of the most recent
+	// post-latch stop attempt under mu (#19889) so a synchronous Shutdown
+	// overtaken by a newer coerced apply propagates a failed stop instead of
+	// returning nil on gen supersession, while still accepting a demonstrably
+	// successful overtaking stop.
+	shutdownStopped bool
+	shutdownErr     error
+	// afterShutdownGenForTest is a test-only barrier invoked in Shutdown after
+	// latching shuttingDown and allocating gen, before acquiring mu (#19889).
+	afterShutdownGenForTest func(gen uint64)
 	// staleApplySkips counts apply bodies skipped as superseded
 	// (observable by tests; useful telemetry if exported later).
 	staleApplySkips atomic.Uint64
@@ -526,17 +536,36 @@ func (m *Manager) PrunePendingPreSeedRG(rgID int) {
 // with different config bytes (#10896, #19385); unconfigured families are
 // cleared via clearFamilyLocked.
 func (m *Manager) apply(gen uint64, cfg *config.DHCPServerConfig, authority ...*LeaseApplyAuthority) error {
+	return m.applyInternal(gen, cfg, false, authority...)
+}
+
+func (m *Manager) applyInternal(gen uint64, cfg *config.DHCPServerConfig, isShutdown bool, authority ...*LeaseApplyAuthority) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if gen <= m.lastAppliedGen {
-		// A newer desired state has already been applied (or
-		// attempted). Skipping is correct, not an error: the caller's
-		// state was superseded before it reached the reconcile body.
-		m.staleApplySkips.Add(1)
-		slog.Debug("skipping superseded DHCP server apply",
-			"gen", gen, "last_applied_gen", m.lastAppliedGen)
-		return nil
+		if !isShutdown {
+			// A newer desired state has already been applied (or
+			// attempted). Skipping is correct, not an error: the caller's
+			// state was superseded before it reached the reconcile body.
+			m.staleApplySkips.Add(1)
+			slog.Debug("skipping superseded DHCP server apply",
+				"gen", gen, "last_applied_gen", m.lastAppliedGen)
+			return nil
+		}
+		// #19889: a synchronous Shutdown overtaken by a newer post-latch apply
+		// may return nil ONLY when that overtaking stop demonstrably stopped
+		// both units. If the overtaking stop failed, propagate its error so
+		// daemon shutdown never reports false success while Kea is still active.
+		if m.shutdownStopped {
+			m.staleApplySkips.Add(1)
+			slog.Debug("skipping superseded DHCP server shutdown after confirmed stop",
+				"gen", gen, "last_applied_gen", m.lastAppliedGen)
+			return nil
+		}
+		if m.shutdownErr != nil {
+			return m.shutdownErr
+		}
 	}
 
 	// #6787: once shutdown has latched, the only legal desired state is
@@ -610,9 +639,15 @@ func (m *Manager) apply(gen uint64, cfg *config.DHCPServerConfig, authority ...*
 	}
 	m.publishLeaseAuthority(6, auth, err6 == nil && applied6)
 
-	m.lastAppliedGen = gen
-	m.lastAppliedGenAtomic.Store(gen)
+	if gen > m.lastAppliedGen {
+		m.lastAppliedGen = gen
+		m.lastAppliedGenAtomic.Store(gen)
+	}
 	err := errors.Join(errs...)
+	if shuttingDown {
+		m.shutdownStopped = err == nil
+		m.shutdownErr = err
+	}
 	// #6535: remember whether a completed apply converged, so a
 	// converger can re-drive it. lastAppliedGen deliberately still advances
 	// on failure (see its doc comment) — a retry allocates a FRESH gen from
@@ -733,7 +768,10 @@ func (m *Manager) Shutdown() error {
 	m.shuttingDown.Store(true)
 	gen := m.applyGen.Add(1)
 	m.dropPendingPreSeed(gen)
-	return m.apply(gen, nil)
+	if m.afterShutdownGenForTest != nil {
+		m.afterShutdownGenForTest(gen)
+	}
+	return m.applyInternal(gen, nil, true)
 }
 
 // ApplyAsync enqueues an authoritative Apply for cfg and returns
@@ -941,10 +979,16 @@ func (m *Manager) reconcileFamilyRestart(svc string, rendered []byte, appliedCon
 	if qerr == nil && healthy && bytes.Equal(rendered, *appliedConfig) {
 		return nil, true
 	}
+	// #19888: invalidate cached loaded-byte proof before attempting a restart.
+	// An ambiguous restart failure (e.g. systemctl timeout after systemd loaded
+	// the new bytes) must not retain stale proof of the prior config, or a
+	// rollback to those prior bytes would hit the fast path above while Kea is
+	// still serving the newer config.
+	*appliedConfig = nil
 	if err := m.restartClearingStartLimit(svc); err != nil {
 		errs = append(errs, err)
 	} else {
-		*appliedConfig = rendered
+		*appliedConfig = bytes.Clone(rendered)
 	}
 	return errors.Join(errs...), len(errs) == 0
 }

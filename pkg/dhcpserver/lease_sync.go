@@ -8,9 +8,11 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1159,23 +1161,209 @@ func peerScopesForReceiver(peer LeaseSyncSnapshot, family int) (proven, negative
 	return proven, negative
 }
 
-// excludePeerRowsInNegativeScopes drops peer rows whose address falls in a
-// scope the peer explicitly reported as not served (#16854). The peer's Kea
-// is stopped for that scope, so any row it still carries there came from the
-// surviving memfile, never from a live server. Rows is a freshly built slice
-// in every caller; it is filtered in place.
-func excludePeerRowsInNegativeScopes(rows []SyncLease, negative []LeaseScopeAuthority, localScopes []LeaseScopeAuthority) []SyncLease {
-	if len(negative) == 0 || len(rows) == 0 {
-		return rows
+// parseLeaseScopePrefix and parseLeaseSyncAddr wrap netip parsing so
+// regression tests (#19893) can verify strictly linear parse counts during
+// quiesced HA lease merges.
+var (
+	parseLeaseScopePrefix = netip.ParsePrefix
+	parseLeaseSyncAddr    = netip.ParseAddr
+)
+
+func parseCanonicalScopePrefix(cidr string) (netip.Prefix, bool) {
+	p, err := parseLeaseScopePrefix(cidr)
+	if err != nil {
+		return netip.Prefix{}, false
 	}
-	matched, _ := partitionPeerScopes(negative, localScopes)
-	if len(matched) == 0 {
-		return rows
+	return p.Masked(), true
+}
+
+func parseLeaseIP(address string) (netip.Addr, bool) {
+	addr, err := parseLeaseSyncAddr(address)
+	if err != nil {
+		return netip.Addr{}, false
 	}
-	out := rows[:0]
-	for _, lease := range rows {
-		if leaseInAnyScope(lease.Address, matched) {
+	if addr.Is4In6() {
+		addr = addr.Unmap()
+	}
+	return addr, true
+}
+
+type localScopeEntry struct {
+	rgID      int
+	served    bool
+	duplicate bool
+}
+
+// localScopeIndex parses each local scope CIDR once into a family-aware
+// prefix index (#19893). Exact CIDR+RG matching is O(1) per peer scope and
+// longest-prefix localLeaseState lookup avoids reparsing CIDRs per lease.
+type localScopeIndex struct {
+	byPrefix map[netip.Prefix]localScopeEntry
+	lengths4 []int // distinct IPv4 prefix lengths, sorted descending
+	lengths6 []int // distinct IPv6 prefix lengths, sorted descending
+}
+
+func buildLocalScopeIndex(localScopes []LeaseScopeAuthority) localScopeIndex {
+	idx := localScopeIndex{
+		byPrefix: make(map[netip.Prefix]localScopeEntry, len(localScopes)),
+	}
+	if len(localScopes) == 0 {
+		return idx
+	}
+	var seen4 [33]bool
+	var seen6 [129]bool
+	for _, scope := range localScopes {
+		p, ok := parseCanonicalScopePrefix(scope.CIDR)
+		if !ok {
 			continue
+		}
+		if cur, exists := idx.byPrefix[p]; exists {
+			cur.duplicate = true
+			idx.byPrefix[p] = cur
+			continue
+		}
+		idx.byPrefix[p] = localScopeEntry{
+			rgID:   scope.RGID,
+			served: scope.Served,
+		}
+		bits := p.Bits()
+		if p.Addr().Is4() {
+			if !seen4[bits] {
+				seen4[bits] = true
+				idx.lengths4 = append(idx.lengths4, bits)
+			}
+		} else {
+			if !seen6[bits] {
+				seen6[bits] = true
+				idx.lengths6 = append(idx.lengths6, bits)
+			}
+		}
+	}
+	sortDesc(idx.lengths4)
+	sortDesc(idx.lengths6)
+	return idx
+}
+
+func sortDesc(s []int) {
+	slices.SortFunc(s, func(a, b int) int {
+		if a > b {
+			return -1
+		}
+		if a < b {
+			return 1
+		}
+		return 0
+	})
+}
+
+func (idx *localScopeIndex) leaseState(addr netip.Addr) (served, known bool) {
+	if len(idx.byPrefix) == 0 {
+		return false, false
+	}
+	lengths := idx.lengths6
+	if addr.Is4() {
+		lengths = idx.lengths4
+	}
+	for _, bits := range lengths {
+		masked := netip.PrefixFrom(addr, bits).Masked()
+		if entry, ok := idx.byPrefix[masked]; ok {
+			if entry.duplicate {
+				return false, false
+			}
+			return entry.served, true
+		}
+	}
+	return false, false
+}
+
+type parsedPrefixSet struct {
+	prefixes map[netip.Prefix]struct{}
+	lengths4 []int
+	lengths6 []int
+	seen4    [33]bool
+	seen6    [129]bool
+}
+
+func (s *parsedPrefixSet) add(p netip.Prefix) {
+	if s.prefixes == nil {
+		s.prefixes = make(map[netip.Prefix]struct{})
+	}
+	if _, exists := s.prefixes[p]; exists {
+		return
+	}
+	s.prefixes[p] = struct{}{}
+	bits := p.Bits()
+	if p.Addr().Is4() {
+		if !s.seen4[bits] {
+			s.seen4[bits] = true
+			s.lengths4 = append(s.lengths4, bits)
+		}
+	} else {
+		if !s.seen6[bits] {
+			s.seen6[bits] = true
+			s.lengths6 = append(s.lengths6, bits)
+		}
+	}
+}
+
+func (s *parsedPrefixSet) empty() bool {
+	return len(s.prefixes) == 0
+}
+
+func (s *parsedPrefixSet) contains(addr netip.Addr) bool {
+	if len(s.prefixes) == 0 {
+		return false
+	}
+	lengths := s.lengths6
+	if addr.Is4() {
+		lengths = s.lengths4
+	}
+	for _, bits := range lengths {
+		if _, ok := s.prefixes[netip.PrefixFrom(addr, bits).Masked()]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (idx *localScopeIndex) partitionPeerScopes(peerScopes []LeaseScopeAuthority) (matched, eligible parsedPrefixSet) {
+	if len(peerScopes) == 0 || len(idx.byPrefix) == 0 {
+		return matched, eligible
+	}
+	for _, peerScope := range peerScopes {
+		p, ok := parseCanonicalScopePrefix(peerScope.CIDR)
+		if !ok {
+			continue
+		}
+		entry, ok := idx.byPrefix[p]
+		if !ok || entry.duplicate || entry.rgID != peerScope.RGID {
+			continue
+		}
+		matched.add(p)
+		if entry.served {
+			eligible.add(p)
+		}
+	}
+	return matched, eligible
+}
+
+func filterPeerLeasesWithSets(leases []SyncLease, family int, matched, eligible, negativeMatched *parsedPrefixSet) []SyncLease {
+	hasPositive := matched != nil && !matched.empty()
+	hasNegative := negativeMatched != nil && !negativeMatched.empty()
+	out := make([]SyncLease, 0, len(leases))
+	for _, lease := range leases {
+		if lease.Family != family {
+			continue
+		}
+		if hasPositive || hasNegative {
+			if addr, ok := parseLeaseIP(lease.Address); ok {
+				if hasPositive && matched.contains(addr) && !eligible.contains(addr) {
+					continue
+				}
+				if hasNegative && negativeMatched.contains(addr) {
+					continue
+				}
+			}
 		}
 		out = append(out, lease)
 	}
@@ -1186,14 +1374,8 @@ func excludePeerRowsInNegativeScopes(rows []SyncLease, negative []LeaseScopeAuth
 // family and served-scope authority. It is shared by memfile and post-start
 // seeding so both takeover paths make the same conservative decision.
 func PeerLeasesForAuthority(peer LeaseSyncSnapshot, family int, authority LeaseSyncAuthority) []SyncLease {
-	familyRows := func(rows []SyncLease) []SyncLease {
-		out := make([]SyncLease, 0, len(rows))
-		for _, lease := range rows {
-			if lease.Family == family {
-				out = append(out, lease)
-			}
-		}
-		return out
+	if !peer.Received || peer.Generation == 0 {
+		return familyRowsOf(peer.Leases, family)
 	}
 	localScopes := make([]LeaseScopeAuthority, 0, len(authority.Scopes))
 	for _, scope := range authority.Scopes {
@@ -1201,58 +1383,39 @@ func PeerLeasesForAuthority(peer LeaseSyncSnapshot, family int, authority LeaseS
 			localScopes = append(localScopes, scope)
 		}
 	}
-	if !peer.Received || peer.Generation == 0 {
-		return familyRows(peer.Leases)
-	}
 	peerScopes, negativeScopes := peerScopesForReceiver(peer, family)
-	if len(peerScopes) == 0 || len(localScopes) == 0 {
-		return excludePeerRowsInNegativeScopes(familyRows(peer.Leases), negativeScopes, localScopes)
+	if len(localScopes) == 0 {
+		return familyRowsOf(peer.Leases, family)
 	}
-	matched, eligible := partitionPeerScopes(peerScopes, localScopes)
-	if len(matched) == 0 {
-		return excludePeerRowsInNegativeScopes(familyRows(peer.Leases), negativeScopes, localScopes)
+	localIdx := buildLocalScopeIndex(localScopes)
+	negativeMatched, _ := localIdx.partitionPeerScopes(negativeScopes)
+	if len(peerScopes) == 0 {
+		return filterPeerLeasesWithSets(peer.Leases, family, nil, nil, &negativeMatched)
 	}
-	return excludePeerRowsInNegativeScopes(
-		peerLeasesForScopes(peer, family, matched, eligible), negativeScopes, localScopes)
+	matched, eligible := localIdx.partitionPeerScopes(peerScopes)
+	return filterPeerLeasesWithSets(peer.Leases, family, &matched, &eligible, &negativeMatched)
 }
+
 func partitionPeerScopes(peerScopes, localScopes []LeaseScopeAuthority) (matched, eligible []LeaseScopeAuthority) {
+	if len(peerScopes) == 0 || len(localScopes) == 0 {
+		return nil, nil
+	}
+	localIdx := buildLocalScopeIndex(localScopes)
 	for _, peerScope := range peerScopes {
-		var exact *LeaseScopeAuthority
-		conflict := false
-		for i := range localScopes {
-			localScope := &localScopes[i]
-			if !scopeCIDREqual(peerScope.CIDR, localScope.CIDR) {
-				continue
-			}
-			if localScope.RGID != peerScope.RGID || exact != nil {
-				conflict = true
-				break
-			}
-			exact = localScope
+		p, ok := parseCanonicalScopePrefix(peerScope.CIDR)
+		if !ok {
+			continue
 		}
-		if conflict || exact == nil {
+		entry, ok := localIdx.byPrefix[p]
+		if !ok || entry.duplicate || entry.rgID != peerScope.RGID {
 			continue
 		}
 		matched = append(matched, peerScope)
-		if exact.Served {
+		if entry.served {
 			eligible = append(eligible, peerScope)
 		}
 	}
 	return matched, eligible
-}
-
-func peerLeasesForScopes(peer LeaseSyncSnapshot, family int, known, eligible []LeaseScopeAuthority) []SyncLease {
-	out := make([]SyncLease, 0, len(peer.Leases))
-	for _, lease := range peer.Leases {
-		if lease.Family != family {
-			continue
-		}
-		if !leaseInAnyScope(lease.Address, known) ||
-			leaseInAnyScope(lease.Address, eligible) {
-			out = append(out, lease)
-		}
-	}
-	return out
 }
 
 // mergeLeasesByAuthority applies the #10170 scope/generation gate before the
@@ -1281,78 +1444,38 @@ func mergeLeasesByAuthority(local []SyncLease, peer LeaseSyncSnapshot, family in
 			localScopes = append(localScopes, scope)
 		}
 	}
-	if len(peerScopes) == 0 || len(localScopes) == 0 {
+	if len(localScopes) == 0 {
+		return mergeLeasesByIdentity(local, familyRowsOf(peer.Leases, family), family)
+	}
+	localIdx := buildLocalScopeIndex(localScopes)
+	negativeMatched, _ := localIdx.partitionPeerScopes(negativeScopes)
+	if len(peerScopes) == 0 {
 		return mergeLeasesByIdentity(local,
-			excludePeerRowsInNegativeScopes(familyRowsOf(peer.Leases, family), negativeScopes, localScopes), family)
+			filterPeerLeasesWithSets(peer.Leases, family, nil, nil, &negativeMatched), family)
 	}
 
-	matchedPeerScopes, eligiblePeerScopes := partitionPeerScopes(peerScopes, localScopes)
-	if len(matchedPeerScopes) == 0 {
+	matchedPeerScopes, eligiblePeerScopes := localIdx.partitionPeerScopes(peerScopes)
+	if matchedPeerScopes.empty() {
 		return mergeLeasesByIdentity(local,
-			excludePeerRowsInNegativeScopes(familyRowsOf(peer.Leases, family), negativeScopes, localScopes), family)
+			filterPeerLeasesWithSets(peer.Leases, family, nil, nil, &negativeMatched), family)
 	}
 	filteredLocal := make([]SyncLease, 0, len(local))
 	for _, lease := range local {
 		if lease.Family != family {
 			continue
 		}
-		served, known := localLeaseState(lease.Address, localScopes)
-		if served || !known || !leaseInAnyScope(lease.Address, matchedPeerScopes) {
+		addr, ok := parseLeaseIP(lease.Address)
+		if !ok {
+			filteredLocal = append(filteredLocal, lease)
+			continue
+		}
+		served, known := localIdx.leaseState(addr)
+		if served || !known || !matchedPeerScopes.contains(addr) {
 			filteredLocal = append(filteredLocal, lease)
 		}
 	}
 	return mergeLeasesByIdentity(filteredLocal,
-		excludePeerRowsInNegativeScopes(
-			peerLeasesForScopes(peer, family, matchedPeerScopes, eligiblePeerScopes), negativeScopes, localScopes), family)
-}
-
-func localLeaseState(address string, scopes []LeaseScopeAuthority) (served, known bool) {
-	ip := net.ParseIP(address)
-	if ip == nil {
-		return false, false
-	}
-	bestPrefix := -1
-	ambiguous := false
-	for _, scope := range scopes {
-		_, network, err := net.ParseCIDR(scope.CIDR)
-		if err != nil || !network.Contains(ip) {
-			continue
-		}
-		prefix, _ := network.Mask.Size()
-		switch {
-		case prefix > bestPrefix:
-			bestPrefix = prefix
-			served = scope.Served
-			ambiguous = false
-		case prefix == bestPrefix:
-			ambiguous = true
-		}
-	}
-	return served && !ambiguous, bestPrefix >= 0 && !ambiguous
-}
-
-func leaseInAnyScope(address string, scopes []LeaseScopeAuthority) bool {
-	for _, scope := range scopes {
-		if leaseAddressInCIDR(address, scope.CIDR) {
-			return true
-		}
-	}
-	return false
-}
-
-func scopeCIDREqual(left, right string) bool {
-	_, leftNet, leftErr := net.ParseCIDR(left)
-	_, rightNet, rightErr := net.ParseCIDR(right)
-	return leftErr == nil && rightErr == nil && leftNet.String() == rightNet.String()
-}
-
-func leaseAddressInCIDR(address, cidr string) bool {
-	ip := net.ParseIP(address)
-	if ip == nil {
-		return false
-	}
-	_, network, err := net.ParseCIDR(cidr)
-	return err == nil && network.Contains(ip)
+		filterPeerLeasesWithSets(peer.Leases, family, &matchedPeerScopes, &eligiblePeerScopes, &negativeMatched), family)
 }
 
 // oneOwnerPerAddress9791 keeps, for each address, the row with the most recent

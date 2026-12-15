@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"sort"
 	"strings"
 	"sync"
@@ -99,6 +100,12 @@ type dhcpLeaseSyncState struct {
 	// and join it: an unapplied generation would otherwise be waited on
 	// forever, and a fixture that exits first strands a live waiter.
 	seedWG sync.WaitGroup
+	// seedFamily coalesces post-start takeover seed waiters per family (index 0
+	// for v4, 1 for v6) so repeated takeovers behind a persistently failing
+	// family cannot accumulate unbounded pollers or duplicate recovery passes
+	// (#19892).
+	seedFamily    [2]dhcpLeaseFamilySeedState
+	seedWaitPolls atomic.Uint64
 
 	// enqueueMu serializes (nextDHCPLeaseApplyAuthority, ApplyAsync*) under
 	// ddnsResetMu.RLock() so concurrent HA callers cannot invert
@@ -106,6 +113,24 @@ type dhcpLeaseSyncState struct {
 	// a short leaf-side enqueue mutex — never held by pre-seeding or across
 	// dhcpserver.Manager.mu.
 	enqueueMu sync.Mutex
+}
+
+type dhcpLeaseFamilySeedState struct {
+	mu        sync.Mutex
+	active    bool
+	pending   bool
+	activeGen uint64
+	targetGen uint64
+	warnAfter time.Duration
+	ctx       context.Context
+	notify    chan struct{}
+}
+
+func dhcpFamilyIndex(family int) int {
+	if family == 6 {
+		return 1
+	}
+	return 0
 }
 
 // dhcpLeaseSyncEnabled reports whether #2239 lease sync is configured for this
@@ -261,21 +286,153 @@ func (d *Daemon) pushDHCPLeasesOnce(ctx context.Context, force bool) {
 	now := time.Now()
 
 	if cfg.System.DHCPServer.DHCPLocalServer != nil {
-		leases, live, err := d.dhcpServer.GetSyncLeases4WithSource(rctx, now)
-		if err != nil {
-			slog.Debug("cluster: DHCP v4 lease read failed (retrying)", "err", err)
-		} else {
-			d.maybePushFamily(4, d.makeDHCPLeaseSnapshot(cfg, 4, pushableLeases(leases, live), live), force)
-		}
+		d.pushDHCPLeaseFamilyOnce(rctx, cfg, 4, now, force)
 	}
 	if cfg.System.DHCPServer.DHCPv6LocalServer != nil {
-		leases, live, err := d.dhcpServer.GetSyncLeases6WithSource(rctx, now)
-		if err != nil {
-			slog.Debug("cluster: DHCP v6 lease read failed (retrying)", "err", err)
+		d.pushDHCPLeaseFamilyOnce(rctx, cfg, 6, now, force)
+	}
+}
+
+type dhcpLeaseReadFence struct {
+	family        int
+	generation    uint64
+	scopes        []dhcpserver.LeaseScopeAuthority
+	resultGen     uint64
+	resultScopes  []dhcpserver.LeaseScopeAuthority
+	resultApplied bool
+}
+
+func (d *Daemon) captureDHCPLeaseReadFence(cfg *config.Config, family int) dhcpLeaseReadFence {
+	d.dhcpLeaseSync.authorityMu.Lock()
+	if d.dhcpLeaseSync.authorityGeneration == 0 {
+		d.dhcpLeaseSync.authorityGeneration = 1
+	}
+	generation := d.dhcpLeaseSync.authorityGeneration
+	d.dhcpLeaseSync.authorityMu.Unlock()
+
+	masters := d.snapshotRethMasterState()
+	scopes := dhcpLeaseScopeAuthorities(cfg, family, generation, false, masters)
+	resultGen, resultScopes, resultApplied := d.dhcpServer.LeaseAuthorityResult(family)
+	return dhcpLeaseReadFence{
+		family:        family,
+		generation:    generation,
+		scopes:        scopes,
+		resultGen:     resultGen,
+		resultScopes:  resultScopes,
+		resultApplied: resultApplied,
+	}
+}
+
+func dhcpLeaseAuthorityResultScopesEqual(left, right []dhcpserver.LeaseScopeAuthority) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	type scopeKey struct {
+		family     int
+		rgID       int
+		cidr       string
+		generation uint64
+		served     bool
+		applied    bool
+	}
+	counts := make(map[scopeKey]int, len(left))
+	for _, s := range left {
+		cidr := canonicalLeaseScopeCIDR(s.CIDR)
+		if cidr == "" {
+			cidr = s.CIDR
+		}
+		counts[scopeKey{
+			family:     s.Family,
+			rgID:       s.RGID,
+			cidr:       cidr,
+			generation: s.Generation,
+			served:     s.Served,
+			applied:    s.Applied,
+		}]++
+	}
+	for _, s := range right {
+		cidr := canonicalLeaseScopeCIDR(s.CIDR)
+		if cidr == "" {
+			cidr = s.CIDR
+		}
+		k := scopeKey{
+			family:     s.Family,
+			rgID:       s.RGID,
+			cidr:       cidr,
+			generation: s.Generation,
+			served:     s.Served,
+			applied:    s.Applied,
+		}
+		n, ok := counts[k]
+		if !ok || n == 0 {
+			return false
+		}
+		if n == 1 {
+			delete(counts, k)
 		} else {
-			d.maybePushFamily(6, d.makeDHCPLeaseSnapshot(cfg, 6, pushableLeases(leases, live), live), force)
+			counts[k] = n - 1
 		}
 	}
+	return len(counts) == 0
+}
+
+func dhcpLeaseReadFenceStable(before, after dhcpLeaseReadFence) bool {
+	if before.family != after.family ||
+		before.generation != after.generation ||
+		before.resultGen != after.resultGen ||
+		before.resultApplied != after.resultApplied {
+		return false
+	}
+	if !dhcpLeaseAuthorityResultScopesEqual(before.scopes, after.scopes) {
+		return false
+	}
+	return dhcpLeaseAuthorityResultScopesEqual(before.resultScopes, after.resultScopes)
+}
+
+func (d *Daemon) pushDHCPLeaseFamilyOnce(rctx context.Context, cfg *config.Config, family int, now time.Time, force bool) {
+	// #19890: capture generation, scope, and applied-authority evidence BEFORE
+	// issuing the unserialized Kea socket read, then recheck afterward without
+	// holding the apply mutex over I/O. If an apply or ownership transition
+	// completed during the read window, discard the pre-transition rows and
+	// reschedule a fresh read instead of stamping old rows with the new
+	// generation's applied proof.
+	before := d.captureDHCPLeaseReadFence(cfg, family)
+
+	var (
+		leases []dhcpserver.SyncLease
+		live   bool
+		err    error
+	)
+	if family == 6 {
+		leases, live, err = d.dhcpServer.GetSyncLeases6WithSource(rctx, now)
+	} else {
+		leases, live, err = d.dhcpServer.GetSyncLeases4WithSource(rctx, now)
+	}
+	if err != nil {
+		slog.Debug("cluster: DHCP lease read failed (retrying)", "family", family, "err", err)
+		return
+	}
+
+	cc := d.clusterConfig()
+	if cc == nil || !cc.DHCPLeaseSync || !d.dhcpLeaseSyncGateOpen() {
+		return
+	}
+	afterCfg := d.store.ActiveConfig()
+	if afterCfg == nil || !dhcpFamilyConfigured(afterCfg, family) {
+		return
+	}
+	after := d.captureDHCPLeaseReadFence(afterCfg, family)
+	if !dhcpLeaseReadFenceStable(before, after) {
+		slog.Debug("cluster: discarding DHCP lease read spanning authority transition",
+			"family", family,
+			"before_gen", before.generation, "after_gen", after.generation,
+			"before_result_gen", before.resultGen, "after_result_gen", after.resultGen)
+		d.nudgeDHCPLeaseSync()
+		return
+	}
+
+	snapshot := makeDHCPLeaseSnapshotFromFence(after, pushableLeases(leases, live), live)
+	d.maybePushFamily(family, snapshot, force)
 }
 
 // pushableLeases returns the rows a push may carry. Only a live control-socket
@@ -297,25 +454,19 @@ func pushableLeases(leases []dhcpserver.SyncLease, live bool) []dhcpserver.SyncL
 // current-mastership scopes (Applied:false), because the applied Kea config
 // no longer proves what this node serves while its Kea is stopped (#16854).
 func (d *Daemon) makeDHCPLeaseSnapshot(cfg *config.Config, family int, leases []dhcpserver.SyncLease, live bool) dhcpserver.LeaseSyncSnapshot {
-	d.dhcpLeaseSync.authorityMu.Lock()
-	if d.dhcpLeaseSync.authorityGeneration == 0 {
-		d.dhcpLeaseSync.authorityGeneration = 1
-	}
-	generation := d.dhcpLeaseSync.authorityGeneration
-	d.dhcpLeaseSync.authorityMu.Unlock()
+	return makeDHCPLeaseSnapshotFromFence(d.captureDHCPLeaseReadFence(cfg, family), leases, live)
+}
 
-	masters := d.snapshotRethMasterState()
-	scopes := dhcpLeaseScopeAuthorities(cfg, family, generation, false, masters)
-	if live {
-		resultGeneration, resultScopes, _ := d.dhcpServer.LeaseAuthorityResult(family)
-		if resultGeneration == generation &&
-			dhcpLeaseAuthorityScopesMatchCurrent(scopes, resultScopes, family, generation) {
-			scopes = resultScopes
-		}
+func makeDHCPLeaseSnapshotFromFence(fence dhcpLeaseReadFence, leases []dhcpserver.SyncLease, live bool) dhcpserver.LeaseSyncSnapshot {
+	scopes := fence.scopes
+	if live &&
+		fence.resultGen == fence.generation &&
+		dhcpLeaseAuthorityScopesMatchCurrent(scopes, fence.resultScopes, fence.family, fence.generation) {
+		scopes = fence.resultScopes
 	}
 	return dhcpserver.LeaseSyncSnapshot{
 		Leases:     leases,
-		Generation: generation,
+		Generation: fence.generation,
 		Scopes:     scopes,
 		Received:   true,
 	}
@@ -644,40 +795,207 @@ func (d *Daemon) seedDHCPLeasesFromPeerGenWithWait(ctx context.Context, gen uint
 
 // seedDHCPLeaseFamily runs one family's restart-before-seed backstop.
 func (d *Daemon) seedDHCPLeaseFamily(ctx context.Context, gen uint64, warnAfter time.Duration, family int) {
-	if d.isResetting() {
+	d.seedDHCPLeaseFamilyWithState(ctx, gen, warnAfter, family, nil)
+}
+
+func dhcpFamilyConfigured(cfg *config.Config, family int) bool {
+	if cfg == nil {
+		return false
+	}
+	if family == 6 {
+		return cfg.System.DHCPServer.DHCPv6LocalServer != nil
+	}
+	return cfg.System.DHCPServer.DHCPLocalServer != nil
+}
+
+func dhcpFamilyConfiguredServer(srv *config.DHCPServerConfig, family int) bool {
+	if srv == nil {
+		return false
+	}
+	if family == 6 {
+		return srv.DHCPv6LocalServer != nil && len(srv.DHCPv6LocalServer.Groups) > 0
+	}
+	return srv.DHCPLocalServer != nil && len(srv.DHCPLocalServer.Groups) > 0
+}
+
+func filterPostStartSeedLeasesForLocalEligibility(
+	leases []dhcpserver.SyncLease,
+	cfg *config.Config,
+	family int,
+	localScopes []dhcpserver.LeaseScopeAuthority,
+) []dhcpserver.SyncLease {
+	if len(leases) == 0 || len(localScopes) == 0 {
+		return leases
+	}
+	attributionComplete := dhcpScopeAttributionComplete(cfg, family)
+	// Merge repeated identical canonical prefixes from multi-pool same-subnet
+	// configs (#9785, #19891) by local serving truth rather than treating them
+	// as unknown: if any pool on the prefix is locally served, the prefix is
+	// served; if all pools on the prefix are unserved, the prefix is known
+	// unserved.
+	byPrefix := make(map[netip.Prefix]bool, len(localScopes))
+	var lengths []int
+	seenLen := make(map[int]struct{}, 4)
+	for _, scope := range localScopes {
+		if scope.Family != family || scope.CIDR == "" {
+			continue
+		}
+		p, err := netip.ParsePrefix(scope.CIDR)
+		if err != nil {
+			continue
+		}
+		p = p.Masked()
+		if curServed, exists := byPrefix[p]; exists {
+			byPrefix[p] = curServed || scope.Served
+			continue
+		}
+		byPrefix[p] = scope.Served
+		bits := p.Bits()
+		if _, ok := seenLen[bits]; !ok {
+			seenLen[bits] = struct{}{}
+			lengths = append(lengths, bits)
+		}
+	}
+	sort.Slice(lengths, func(i, j int) bool { return lengths[i] > lengths[j] })
+
+	out := make([]dhcpserver.SyncLease, 0, len(leases))
+	for _, lease := range leases {
+		if lease.Family != family {
+			continue
+		}
+		addr, err := netip.ParseAddr(lease.Address)
+		if err != nil {
+			if !attributionComplete {
+				out = append(out, lease)
+			}
+			continue
+		}
+		if addr.Is4In6() {
+			addr = addr.Unmap()
+		}
+		known := false
+		served := false
+		for _, bits := range lengths {
+			if (family == 4 && !addr.Is4()) || (family == 6 && addr.Is4()) {
+				continue
+			}
+			prefixServed, ok := byPrefix[netip.PrefixFrom(addr, bits).Masked()]
+			if !ok {
+				continue
+			}
+			known = true
+			served = prefixServed
+			break
+		}
+		if attributionComplete {
+			if known && served {
+				out = append(out, lease)
+			}
+		} else {
+			if !known || served {
+				out = append(out, lease)
+			}
+		}
+	}
+	return out
+}
+
+func (d *Daemon) seedDHCPLeaseFamilyWithState(ctx context.Context, gen uint64, warnAfter time.Duration, family int, st *dhcpLeaseFamilySeedState) {
+	if d.isResetting() || d.directVIPShuttingDown.Load() {
+		return
+	}
+	// Loop waitForDHCPApplyGen -> WaitControlSocket whenever a superseding
+	// takeover advances the family's target generation during the socket wait
+	// so the restarted Kea instance's control socket is always waited on before
+	// seeding (#19891, #19892).
+	effectiveGen := gen
+	for {
+		if effectiveGen != 0 && !d.waitForDHCPApplyGen(ctx, effectiveGen, warnAfter, family, st) {
+			return
+		}
+		waitedGen := effectiveGen
+		if st != nil {
+			st.mu.Lock()
+			if st.activeGen > waitedGen {
+				waitedGen = st.activeGen
+			}
+			st.mu.Unlock()
+		}
+		socketReady := false
+		if family == 6 {
+			socketReady = d.dhcpServer.WaitControlSocket6(ctx, dhcpLeaseSeedSocketWait)
+		} else {
+			socketReady = d.dhcpServer.WaitControlSocket4(ctx, dhcpLeaseSeedSocketWait)
+		}
+		if !socketReady {
+			slog.Warn("cluster: DHCP control socket not ready; relying on memfile pre-seed", "family", family)
+			return
+		}
+		nextGen := waitedGen
+		if st != nil {
+			st.mu.Lock()
+			if st.activeGen > nextGen {
+				nextGen = st.activeGen
+			}
+			if st.pending && st.targetGen > nextGen {
+				nextGen = st.targetGen
+			}
+			st.mu.Unlock()
+		}
+		if nextGen > waitedGen {
+			effectiveGen = nextGen
+			continue
+		}
+		if waitedGen != 0 && !d.waitForDHCPApplyGen(ctx, waitedGen, warnAfter, family, st) {
+			return
+		}
+		if st != nil {
+			st.mu.Lock()
+			if st.activeGen > waitedGen {
+				effectiveGen = st.activeGen
+				st.mu.Unlock()
+				continue
+			}
+			st.mu.Unlock()
+		}
+		break
+	}
+	if d.isResetting() || d.directVIPShuttingDown.Load() || (ctx != nil && ctx.Err() != nil) {
+		return
+	}
+	cc := d.clusterConfig()
+	if cc == nil || !cc.DHCPLeaseSync {
 		return
 	}
 	ss := d.getSessionSync()
+	if ss == nil || d.dhcpServer == nil || d.store == nil {
+		return
+	}
 	cfg := d.store.ActiveConfig()
-	if gen != 0 && !d.waitForDHCPApplyGen(ctx, gen, warnAfter, family) {
+	if cfg == nil || !dhcpFamilyConfigured(cfg, family) {
 		return
 	}
-	socketReady := false
+	masters := d.snapshotRethMasterState()
+	if d.cluster != nil {
+		desired := d.desiredClusterDHCPConfigWithMasters(cfg, masters)
+		if !dhcpFamilyConfiguredServer(desired, family) {
+			slog.Info("cluster: DHCP family no longer locally served after takeover wait; skipping seed", "family", family)
+			return
+		}
+	}
+	authority := dhcpserver.LeaseSyncAuthority{
+		Scopes: dhcpLeaseScopeAuthorities(cfg, family, 0, false, masters),
+	}
+	var snap dhcpserver.LeaseSyncSnapshot
 	if family == 6 {
-		socketReady = d.dhcpServer.WaitControlSocket6(ctx, dhcpLeaseSeedSocketWait)
+		snap = ss.PeerDHCPLeaseSnapshot6()
 	} else {
-		socketReady = d.dhcpServer.WaitControlSocket4(ctx, dhcpLeaseSeedSocketWait)
+		snap = ss.PeerDHCPLeaseSnapshot4()
 	}
-	if !socketReady {
-		slog.Warn("cluster: DHCP control socket not ready; relying on memfile pre-seed", "family", family)
-		return
-	}
-	// The socket wait can itself span another takeover: re-check this family's
-	// apply generation, then take the aged snapshot and seed clock for this
-	// family as close to the add as possible.
-	if gen != 0 && !d.waitForDHCPApplyGen(ctx, gen, warnAfter, family) {
-		return
-	}
-	var fresh []dhcpserver.SyncLease
-	if family == 6 {
-		fresh = dhcpserver.PeerLeasesForAuthority(
-			ss.PeerDHCPLeaseSnapshot6(), 6, d.dhcpLeaseAuthority(cfg, 6))
-	} else {
-		fresh = dhcpserver.PeerLeasesForAuthority(
-			ss.PeerDHCPLeaseSnapshot4(), 4, d.dhcpLeaseAuthority(cfg, 4))
-	}
+	fresh := dhcpserver.PeerLeasesForAuthority(snap, family, authority)
+	fresh = filterPostStartSeedLeasesForLocalEligibility(fresh, cfg, family, authority.Scopes)
 	if len(fresh) == 0 {
-		slog.Info("cluster: DHCP leases aged out during takeover apply wait; nothing to seed", "family", family)
+		slog.Info("cluster: DHCP leases aged out or no longer locally eligible after takeover wait; nothing to seed", "family", family)
 		return
 	}
 	var n int
@@ -695,26 +1013,155 @@ func (d *Daemon) seedDHCPLeaseFamily(ctx context.Context, gen uint64, warnAfter 
 	}
 }
 
-// spawnDHCPLeaseSeed runs the takeover seed goroutine and tracks it on
-// dhcpLeaseSyncState.seedWG. It deliberately does NOT wait for it — the seed
-// may legitimately be blocked behind a pending takeover apply — so callers
-// that need to join must cancel first. Daemons built outside Run (tests)
-// tracking under the same WaitGroup is what lets a fixture cancel
-// (applyCancel) and join instead of stranding a waiter that reads shared
-// state.
+// spawnDHCPLeaseSeed schedules coalesced per-family post-start takeover seed
+// workers tracked on dhcpLeaseSyncState.seedWG (#17884, #19892). At most one
+// waiter per family (v4/v6) polls behind a failing apply; superseding takeover
+// edges advance that family's pending target generation in place rather than
+// stacking unbounded goroutines, tickers, or duplicate recovery passes, while
+// keeping v4 and v6 strictly independent.
 func (d *Daemon) spawnDHCPLeaseSeed(ctx context.Context, gen uint64, warnAfter time.Duration) {
-	d.dhcpLeaseSync.seedWG.Add(1)
-	go func() {
-		defer d.dhcpLeaseSync.seedWG.Done()
-		d.seedDHCPLeasesFromPeerGenWithWait(ctx, gen, warnAfter)
-	}()
+	if d.isResetting() || d.directVIPShuttingDown.Load() {
+		return
+	}
+	ss := d.getSessionSync()
+	if ss == nil || d.dhcpServer == nil || d.store == nil {
+		return
+	}
+	cc := d.clusterConfig()
+	if cc == nil || !cc.DHCPLeaseSync {
+		return
+	}
+	cfg := d.store.ActiveConfig()
+	if cfg == nil {
+		return
+	}
+	snap4 := ss.PeerDHCPLeaseSnapshot4()
+	snap6 := ss.PeerDHCPLeaseSnapshot6()
+	leases4 := dhcpserver.PeerLeasesForAuthority(snap4, 4, d.dhcpLeaseAuthority(cfg, 4))
+	leases6 := dhcpserver.PeerLeasesForAuthority(snap6, 6, d.dhcpLeaseAuthority(cfg, 6))
+	want4 := cfg.System.DHCPServer.DHCPLocalServer != nil && len(leases4) > 0
+	want6 := cfg.System.DHCPServer.DHCPv6LocalServer != nil && len(leases6) > 0
+	if want4 {
+		d.scheduleDHCPLeaseFamilySeed(ctx, gen, warnAfter, 4)
+	}
+	if want6 {
+		d.scheduleDHCPLeaseFamilySeed(ctx, gen, warnAfter, 6)
+	}
+}
+
+func (d *Daemon) scheduleDHCPLeaseFamilySeed(ctx context.Context, gen uint64, warnAfter time.Duration, family int) {
+	st := &d.dhcpLeaseSync.seedFamily[dhcpFamilyIndex(family)]
+	st.mu.Lock()
+	if st.notify == nil {
+		st.notify = make(chan struct{}, 1)
+	}
+	if !st.pending || gen > st.targetGen {
+		st.targetGen = gen
+	}
+	if warnAfter > 0 && (st.warnAfter == 0 || warnAfter < st.warnAfter) {
+		st.warnAfter = warnAfter
+	}
+	if st.ctx == nil || st.ctx.Err() != nil {
+		st.ctx = ctx
+	}
+	st.pending = true
+	shouldStart := !st.active
+	if shouldStart {
+		st.active = true
+		d.dhcpLeaseSync.seedWG.Add(1)
+	}
+	notify := st.notify
+	st.mu.Unlock()
+
+	if shouldStart {
+		go func() {
+			defer d.dhcpLeaseSync.seedWG.Done()
+			d.runDHCPLeaseFamilySeedWorker(family)
+		}()
+		return
+	}
+	select {
+	case notify <- struct{}{}:
+	default:
+	}
+}
+
+func (d *Daemon) runDHCPLeaseFamilySeedWorker(family int) {
+	st := &d.dhcpLeaseSync.seedFamily[dhcpFamilyIndex(family)]
+	for {
+		st.mu.Lock()
+		if !st.pending {
+			st.active = false
+			st.activeGen = 0
+			st.targetGen = 0
+			st.warnAfter = 0
+			st.ctx = nil
+			st.mu.Unlock()
+			return
+		}
+		ctx := st.ctx
+		gen := st.targetGen
+		warnAfter := st.warnAfter
+		if warnAfter <= 0 {
+			warnAfter = dhcpLeaseSeedApplyWaitWarnAfter
+		}
+		st.activeGen = gen
+		st.pending = false
+		st.mu.Unlock()
+
+		d.seedDHCPLeaseFamilyWithState(ctx, gen, warnAfter, family, st)
+
+		if ctx != nil && ctx.Err() != nil {
+			st.mu.Lock()
+			if st.ctx == ctx || st.ctx == nil || st.ctx.Err() != nil {
+				st.pending = false
+				st.active = false
+				st.activeGen = 0
+				st.targetGen = 0
+				st.warnAfter = 0
+				st.ctx = nil
+				st.mu.Unlock()
+				return
+			}
+			st.mu.Unlock()
+		}
+	}
+}
+
+func (d *Daemon) dhcpSeedWaitInvalidated(family int) bool {
+	if d.isResetting() || d.directVIPShuttingDown.Load() {
+		return true
+	}
+	if d.store == nil {
+		return false
+	}
+	if d.cluster != nil {
+		cc := d.clusterConfig()
+		if cc == nil || !cc.DHCPLeaseSync {
+			return true
+		}
+	}
+	cfg := d.store.ActiveConfig()
+	if cfg == nil || !dhcpFamilyConfigured(cfg, family) {
+		return true
+	}
+	return false
 }
 
 // waitForDHCPApplyGen waits until the given family's applied generation
 // reaches gen. A timeout is only a warning interval, not permission to seed:
 // the sole seed goroutine must keep waiting to preserve restart-before-seed
-// ordering. Context cancellation (e.g. daemon shutdown) ends the wait.
-func (d *Daemon) waitForDHCPApplyGen(ctx context.Context, gen uint64, warnAfter time.Duration, family int) bool {
+// ordering. Context cancellation (e.g. daemon shutdown) or invalidation
+// (reset, knob disabled, family removed) ends the wait.
+func (d *Daemon) waitForDHCPApplyGen(ctx context.Context, gen uint64, warnAfter time.Duration, family int, coalesce ...*dhcpLeaseFamilySeedState) bool {
+	var st *dhcpLeaseFamilySeedState
+	var notify <-chan struct{}
+	if len(coalesce) > 0 && coalesce[0] != nil {
+		st = coalesce[0]
+		st.mu.Lock()
+		notify = st.notify
+		st.mu.Unlock()
+	}
 	if gen == 0 {
 		return true
 	}
@@ -722,6 +1169,25 @@ func (d *Daemon) waitForDHCPApplyGen(ctx context.Context, gen uint64, warnAfter 
 	defer ticker.Stop()
 	nextWarning := time.Now().Add(warnAfter)
 	for {
+		if st != nil {
+			st.mu.Lock()
+			if st.pending {
+				if st.targetGen > gen {
+					gen = st.targetGen
+				}
+				if st.warnAfter > 0 && st.warnAfter < warnAfter {
+					warnAfter = st.warnAfter
+				}
+				st.pending = false
+			}
+			if gen > st.activeGen {
+				st.activeGen = gen
+			}
+			st.mu.Unlock()
+		}
+		if d.dhcpSeedWaitInvalidated(family) {
+			return false
+		}
 		if d.dhcpServer.AppliedGeneration(family) >= gen {
 			return true
 		}
@@ -733,7 +1199,9 @@ func (d *Daemon) waitForDHCPApplyGen(ctx context.Context, gen uint64, warnAfter 
 		select {
 		case <-ctx.Done():
 			return false
+		case <-notify:
 		case <-ticker.C:
+			d.dhcpLeaseSync.seedWaitPolls.Add(1)
 		}
 	}
 }
