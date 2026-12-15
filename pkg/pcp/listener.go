@@ -153,6 +153,17 @@ func (l *Listener) Reconcile(desired []ListenBinding) (failed []ListenBinding, f
 			delete(l.active, k)
 		}
 	}
+	// Cancel and close removed sockets BEFORE opening newly desired sockets so
+	// replacing a binding on the same (address, device) with a new IfID or
+	// Network never self-conflicts with EADDRINUSE (#19871).
+	for _, ab := range toClose {
+		if ab.cancel != nil {
+			ab.cancel()
+		}
+		if ab.conn != nil {
+			_ = ab.conn.Close()
+		}
+	}
 
 	for _, k := range wantOrder {
 		if _, exists := l.active[k]; exists {
@@ -184,12 +195,6 @@ func (l *Listener) Reconcile(desired []ListenBinding) (failed []ListenBinding, f
 	l.mu.Unlock()
 
 	for _, ab := range toClose {
-		if ab.cancel != nil {
-			ab.cancel()
-		}
-		if ab.conn != nil {
-			_ = ab.conn.Close()
-		}
 		if ab.done != nil {
 			<-ab.done
 		}

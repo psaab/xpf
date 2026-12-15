@@ -70,10 +70,20 @@ func TestDaemonPCPListenerReconcilePreservesHealthyAndRetriesFailed19871(t *test
 		}
 	}
 
+	snapshotListener := func() (*pcp.Listener, []pcp.ListenBinding) {
+		d.pcpMu.Lock()
+		ln := d.pcpLn
+		d.pcpMu.Unlock()
+		if ln == nil {
+			return nil, nil
+		}
+		return ln, ln.ActiveBindings()
+	}
+
 	// 1. Start serving healthy binding A.
 	d.reconcilePCP(makeCfg("dev-a"))
-	if d.pcpLn == nil || len(d.pcpLn.ActiveBindings()) != 1 || d.pcpLn.ActiveBindings()[0].Device != "dev-a" {
-		t.Fatalf("expected active binding [dev-a], got %+v", d.pcpLn.ActiveBindings())
+	if ln, active := snapshotListener(); ln == nil || len(active) != 1 || active[0].Device != "dev-a" {
+		t.Fatalf("expected active binding [dev-a], got ln=%v active=%+v", ln, active)
 	}
 	bindMu.Lock()
 	connA := boundConns["dev-a"]
@@ -83,7 +93,7 @@ func TestDaemonPCPListenerReconcilePreservesHealthyAndRetriesFailed19871(t *test
 	//    exact same socket (no tear-down/rebind) and retry loop must start.
 	failB.Store(true)
 	d.reconcilePCP(makeCfg("dev-a", "dev-b"))
-	active := d.pcpLn.ActiveBindings()
+	_, active := snapshotListener()
 	if len(active) != 1 || active[0].Device != "dev-a" {
 		t.Fatalf("while B failed, expected A retained; got %+v", active)
 	}
@@ -101,15 +111,20 @@ func TestDaemonPCPListenerReconcilePreservesHealthyAndRetriesFailed19871(t *test
 	//    recover automatically and both A and B must be active!
 	failB.Store(false)
 	deadline := time.Now().Add(2 * time.Second)
-	for len(d.pcpLn.ActiveBindings()) != 2 || d.pcpBackend.listenerRetryRunning() {
+	for {
+		_, active = snapshotListener()
+		if len(active) == 2 && !d.pcpBackend.listenerRetryRunning() {
+			break
+		}
 		if time.Now().After(deadline) {
 			t.Fatalf("B did not recover automatically: active=%+v retryRunning=%v",
-				d.pcpLn.ActiveBindings(), d.pcpBackend.listenerRetryRunning())
+				active, d.pcpBackend.listenerRetryRunning())
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	// 4. Remove A while B is forced to fail on a port change -> A MUST still close!
+	// 4. Remove A while B is forced to fail on a port change -> A MUST still close
+	//    and d.pcpLn MUST remain nil with zero active sockets!
 	failB.Store(true)
 	cfgOnlyBNewPort := &config.Config{
 		Security: config.SecurityConfig{
@@ -123,12 +138,8 @@ func TestDaemonPCPListenerReconcilePreservesHealthyAndRetriesFailed19871(t *test
 		},
 	}
 	d.reconcilePCP(cfgOnlyBNewPort)
-	if d.pcpLn != nil {
-		for _, b := range d.pcpLn.ActiveBindings() {
-			if b.Device == "dev-a" {
-				t.Fatalf("removed binding dev-a remained active while dev-b failed")
-			}
-		}
+	if ln, active := snapshotListener(); ln != nil || len(active) != 0 {
+		t.Fatalf("expected d.pcpLn == nil when only remaining binding fails, got ln=%v active=%+v", ln, active)
 	}
 	// Verify connA is actually closed (WriteTo / LocalAddr or Read fails with net.ErrClosed).
 	if _, err := connA.WriteToUDP([]byte{0}, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9}); !errors.Is(err, net.ErrClosed) {

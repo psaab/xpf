@@ -111,6 +111,7 @@ func (b *daemonPCPBackend) ensureListenerRetry(
 
 	go func() {
 		defer close(done)
+		defer cancel()
 		delay := baseDelay
 		maxDelay := pcpListenerRetryMaxDelay
 		if baseDelay > maxDelay {
@@ -165,22 +166,29 @@ func (d *Daemon) reconcilePCPListenerRetry(runCtx context.Context) bool {
 		}
 		return !hasUnresolved
 	}
-	if d.pcpLn == nil {
-		ln, err := pcp.NewReconcilingListener(d.pcpSrv, d.pcpBackend.listenerListenFn())
+	ln := d.pcpLn
+	createdNew := false
+	if ln == nil {
+		var err error
+		ln, err = pcp.NewReconcilingListener(d.pcpSrv, d.pcpBackend.listenerListenFn())
 		if err != nil {
 			slog.Warn("pcp: failed to create reconciling UDP listener", "err", err)
 			return false
 		}
 		ln.Start(context.Background())
-		d.pcpLn = ln
+		createdNew = true
 	}
-	failed, err := d.pcpLn.Reconcile(bindings)
+	failed, err := ln.Reconcile(bindings)
 	if err != nil {
 		slog.Debug("pcp: listener rebind retry still has failed bindings", "failed", len(failed), "err", err)
 	}
-	if len(d.pcpLn.ActiveBindings()) == 0 {
-		_ = d.pcpLn.Close()
-		d.pcpLn = nil
+	if len(ln.ActiveBindings()) == 0 {
+		_ = ln.Close()
+		if !createdNew {
+			d.pcpLn = nil
+		}
+	} else if createdNew {
+		d.pcpLn = ln
 	}
 	if len(failed) == 0 && !hasUnresolved {
 		d.pcpBindingsKey = bindKey

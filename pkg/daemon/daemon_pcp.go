@@ -104,6 +104,7 @@ func newDaemonPCPBackend(dpClientFn func() pcpDataplaneClient) *daemonPCPBackend
 		pendingByTuple: make(map[pcpPendingTupleKey]map[uint32]struct{}),
 		nextTokenID:    1,
 		unpinWakeCh:    make(chan struct{}, 1),
+		listener:       &pcpListenerState{},
 	}
 }
 
@@ -1174,23 +1175,32 @@ func (d *Daemon) reconcilePCP(cfg *config.Config) {
 	// #19871: reconcile keyed sockets in place so a transient bind failure on
 	// an added binding preserves healthy unaffected sockets, removed sockets
 	// still close immediately, and failed/unresolved bindings retry automatically.
-	if d.pcpLn == nil {
-		ln, err := pcp.NewReconcilingListener(d.pcpSrv, d.pcpBackend.listenerListenFn())
+	// Reconcile into a local Listener first and assign d.pcpLn only when at
+	// least one active socket is bound so d.pcpLn never flickers non-nil.
+	ln := d.pcpLn
+	createdNew := false
+	if ln == nil {
+		var err error
+		ln, err = pcp.NewReconcilingListener(d.pcpSrv, d.pcpBackend.listenerListenFn())
 		if err != nil {
 			slog.Warn("pcp: failed to initialize UDP listener", "err", err)
 			return
 		}
 		ln.Start(context.Background())
-		d.pcpLn = ln
+		createdNew = true
 	}
-	failed, err := d.pcpLn.Reconcile(bindings)
+	failed, err := ln.Reconcile(bindings)
 	if err != nil {
 		slog.Warn("pcp: failed to bind one or more UDP listener sockets; retaining healthy sockets and scheduling retry",
 			"failed", len(failed), "err", err)
 	}
-	if len(d.pcpLn.ActiveBindings()) == 0 {
-		_ = d.pcpLn.Close()
-		d.pcpLn = nil
+	if len(ln.ActiveBindings()) == 0 {
+		_ = ln.Close()
+		if !createdNew {
+			d.pcpLn = nil
+		}
+	} else if createdNew {
+		d.pcpLn = ln
 	}
 	if len(failed) == 0 && !hasUnresolved {
 		d.pcpBindingsKey = bindKey
