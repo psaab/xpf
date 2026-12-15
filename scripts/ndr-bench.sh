@@ -1212,6 +1212,318 @@ EOF
 		fail=1
 	fi
 
+	# Helper for custom generator payloads (writes probe file for sink synchronization).
+	cat >"$tmp/custom_gen.sh" <<'EOF'
+#!/usr/bin/env bash
+state_dir=$1; shift
+payload=$1; shift
+pps=0
+while [ $# -gt 0 ]; do
+	case $1 in
+		-pps) pps=$2; shift 2 ;;
+		*)    shift ;;
+	esac
+done
+echo "64 ${pps}" > "$state_dir/probe.tmp" && mv "$state_dir/probe.tmp" "$state_dir/probe"
+printf '%s\n' "$payload"
+EOF
+	chmod +x "$tmp/custom_gen.sh"
+
+	# Test 16 (#19823 / A25): empty generator report, zero-work trial, and --gen-tolerance >= 100 rejected.
+	set +e
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":0,\"validPackets\":0}' -json" \
+		--gen  "$tmp/custom_gen.sh $tmp '{}' -pps {PPS} -json" \
+		--profiles "64" --targets "0" --max 1000 --max-iterations 1 --gen-tolerance 100 --settle 0 \
+		--json-out "$tmp/out16a.json" --quiet >/dev/null 2>"$tmp/err16a.txt"
+	local rc16a=$?
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":0,\"validPackets\":0}' -json" \
+		--gen  "$tmp/custom_gen.sh $tmp '{}' -pps {PPS} -json" \
+		--profiles "64" --targets "0" --max 1000 --max-iterations 1 --gen-tolerance 99 --settle 0 \
+		--json-out "$tmp/out16b.json" --quiet >/dev/null 2>"$tmp/err16b.txt"
+	local rc16b=$?
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":0,\"validPackets\":0}' -json" \
+		--gen  "$tmp/custom_gen.sh $tmp '{\"sentPackets\":0,\"seconds\":1}' -pps {PPS} -json" \
+		--profiles "64" --targets "0" --max 1000 --max-iterations 1 --gen-tolerance 99 --settle 0 \
+		--json-out "$tmp/out16c.json" --quiet >/dev/null 2>"$tmp/err16c.txt"
+	local rc16c=$?
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":1000,\"validPackets\":1000}' -json" \
+		--gen  "$tmp/custom_gen.sh $tmp '{\"sentPackets\":1000,\"seconds\":0}' -pps {PPS} -json" \
+		--profiles "64" --targets "0" --max 1000 --max-iterations 1 --settle 0 \
+		--json-out "$tmp/out16d.json" --quiet >/dev/null 2>"$tmp/err16d.txt"
+	local rc16d=$?
+	set -e
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":1000,\"validPackets\":1000,\"dup\":0,\"corrupt\":0,\"reorder\":0,\"loss\":0,\"latency\":{\"count\":1000,\"negative\":0,\"p50Ns\":100,\"p99Ns\":110,\"p999Ns\":115}}' -json" \
+		--gen  "$tmp/custom_gen.sh $tmp '{\"sentPackets\":1000,\"seconds\":1}' -pps {PPS} -json" \
+		--profiles "64" --targets "0" --max 1000 --max-iterations 1 --settle 0 \
+		--json-out "$tmp/out16e.json" --quiet
+	if [ "$rc16a" -ne 0 ] && [ ! -f "$tmp/out16a.json" ] && grep -q -- "--gen-tolerance must be < 100" "$tmp/err16a.txt" \
+		&& [ "$rc16b" -ne 0 ] && [ ! -f "$tmp/out16b.json" ] && grep -q "missing required sentPackets or seconds" "$tmp/err16b.txt" \
+		&& [ "$rc16c" -ne 0 ] && [ ! -f "$tmp/out16c.json" ] && grep -q "zero offered work" "$tmp/err16c.txt" \
+		&& [ "$rc16d" -ne 0 ] && [ ! -f "$tmp/out16d.json" ] && grep -q "non-positive seconds" "$tmp/err16d.txt" \
+		&& jq -e '.results[0] | .lossless_ceiling == true and .achieved_rate_pps == 1000 and .latency_p50_ns == 100 and .latency_p99_ns == 110 and .latency_p999_ns == 115' "$tmp/out16e.json" >/dev/null; then
+		printf "PASS  %-42s rc=%d/%d/%d/%d ctrl=ok\n" "A25 empty/zero-work gen & gtol=100 blocked" "$rc16a" "$rc16b" "$rc16c" "$rc16d"
+	else
+		echo "FAIL  A25 empty/zero-work gen check failed: rc=$rc16a/$rc16b/$rc16c/$rc16d" >&2
+		fail=1
+	fi
+
+	# Test 17 (#19824 / A26): validPackets + corrupt + foreign <= recvPackets conservation.
+	set +e
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":3,\"foreign\":2,\"validPackets\":1000,\"dup\":0,\"corrupt\":0,\"loss\":0}' -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" --targets "0" --max 1000 --max-iterations 1 --settle 0 \
+		--json-out "$tmp/out17a.json" --quiet >/dev/null 2>"$tmp/err17a.txt"
+	local rc17a=$?
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":1002,\"foreign\":2,\"foreignPackets\":3,\"validPackets\":1000}' -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" --targets "0" --max 1000 --max-iterations 1 --settle 0 \
+		--json-out "$tmp/out17d.json" --quiet >/dev/null 2>"$tmp/err17d.txt"
+	local rc17d=$?
+	set -e
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":1002,\"foreign\":2,\"validPackets\":1000,\"dup\":0,\"corrupt\":0,\"loss\":0}' -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" --targets "0" --max 1000 --max-iterations 1 --settle 0 \
+		--json-out "$tmp/out17b.json" --quiet
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"validPackets\":1000,\"dup\":0,\"corrupt\":0,\"loss\":0}' -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" --targets "0" --max 1000 --max-iterations 1 --settle 0 \
+		--json-out "$tmp/out17c.json" --quiet
+	if [ "$rc17a" -ne 0 ] && [ ! -f "$tmp/out17a.json" ] && grep -q "invalid sink accounting" "$tmp/err17a.txt" \
+		&& [ "$rc17d" -ne 0 ] && [ ! -f "$tmp/out17d.json" ] && grep -q "conflicting foreign" "$tmp/err17d.txt" \
+		&& jq -e '.results[0] | .lossless_ceiling == true and .probes[0].validPackets == 1000' "$tmp/out17b.json" >/dev/null \
+		&& jq -e '.results[0] | .lossless_ceiling == true and .probes[0].validPackets == 1000' "$tmp/out17c.json" >/dev/null; then
+		printf "PASS  %-42s bad=%d/%d dual+valid-only=ok\n" "A26 sink recv conservation enforced" "$rc17a" "$rc17d"
+	else
+		echo "FAIL  A26 sink recv conservation check failed: rc=$rc17a/$rc17d" >&2
+		fail=1
+	fi
+
+	# Test 18 (#19825 / A27): fractional packet & sample counters rejected; fractional seconds accepted.
+	set +e
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":1000,\"validPackets\":1000}' -json" \
+		--gen  "$tmp/custom_gen.sh $tmp '{\"sentPackets\":999.6,\"seconds\":1}' -pps {PPS} -json" \
+		--profiles "64" --targets "0" --max 1000 --max-iterations 1 --settle 0 \
+		--json-out "$tmp/out18a.json" --quiet >/dev/null 2>"$tmp/err18a.txt"
+	local rc18a=$?
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":1000,\"validPackets\":999.6}' -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" --targets "0" --max 1000 --max-iterations 1 --settle 0 \
+		--json-out "$tmp/out18b.json" --quiet >/dev/null 2>"$tmp/err18b.txt"
+	local rc18b=$?
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":1000,\"validPackets\":1000,\"dup\":0.5}' -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" --targets "0" --max 1000 --max-iterations 1 --settle 0 \
+		--json-out "$tmp/out18c.json" --quiet >/dev/null 2>"$tmp/err18c.txt"
+	local rc18c=$?
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":1000,\"validPackets\":1000,\"latency\":{\"count\":999.5,\"negative\":0,\"p50Ns\":100,\"p99Ns\":200,\"p999Ns\":300}}' -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" --targets "0" --max 1000 --max-iterations 1 --settle 0 \
+		--json-out "$tmp/out18d.json" --quiet >/dev/null 2>"$tmp/err18d.txt"
+	local rc18d=$?
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":999.6,\"dup\":0,\"corrupt\":0,\"loss\":0}' -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" --targets "0" --max 1000 --max-iterations 1 --settle 0 \
+		--json-out "$tmp/out18f.json" --quiet >/dev/null 2>"$tmp/err18f.txt"
+	local rc18f=$?
+	set -e
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":500,\"validPackets\":500,\"dup\":0,\"corrupt\":0,\"loss\":0,\"latency\":{\"count\":500,\"negative\":0,\"p50Ns\":100,\"p99Ns\":200,\"p999Ns\":300}}' -json" \
+		--gen  "$tmp/custom_gen.sh $tmp '{\"sentPackets\":500,\"seconds\":0.5}' -pps {PPS} -json" \
+		--profiles "64" --targets "0" --max 1000 --max-iterations 1 --settle 0 \
+		--json-out "$tmp/out18e.json" --quiet
+	if [ "$rc18a" -ne 0 ] && [ "$rc18b" -ne 0 ] && [ "$rc18c" -ne 0 ] && [ "$rc18d" -ne 0 ] && [ "$rc18f" -ne 0 ] \
+		&& grep -q "non-integer" "$tmp/err18a.txt" && grep -q "non-integer" "$tmp/err18b.txt" \
+		&& grep -q "non-integer" "$tmp/err18c.txt" && grep -q "non-integer" "$tmp/err18d.txt" && grep -q "non-integer" "$tmp/err18f.txt" \
+		&& jq -e '.results[0] | .lossless_ceiling == true and .achieved_rate_pps == 1000 and .probes[0].sentPackets == 500' "$tmp/out18e.json" >/dev/null; then
+		printf "PASS  %-42s frac=%d/%d/%d/%d/%d secs=0.5 ok\n" "A27 fractional packet/sample counts blocked" "$rc18a" "$rc18b" "$rc18c" "$rc18d" "$rc18f"
+	else
+		echo "FAIL  A27 fractional counter validation failed: rc=$rc18a/$rc18b/$rc18c/$rc18d/$rc18f" >&2
+		fail=1
+	fi
+
+	# Test 19 (#19826 / A28): multiple JSON objects in stream rejected; pretty-printed single object accepted.
+	cat >"$tmp/multi_sink.sh" <<'EOF'
+#!/usr/bin/env bash
+state_dir=$1; shift
+mode=$1; shift
+for _ in $(seq 1 250); do
+	[ -f "$state_dir/probe" ] && break
+	sleep 0.02
+done
+[ -f "$state_dir/probe" ] || exit 1
+rm -f "$state_dir/probe"
+case "$mode" in
+	a)
+		printf '{"recvPackets":1000,"validPackets":1000,"dup":0,"corrupt":0,"loss":0}\n'
+		printf '{"recvPackets":0,"validPackets":0,"dup":0,"corrupt":0,"loss":1000}\n'
+		;;
+	b)
+		printf '{"recvPackets":0,"validPackets":0,"dup":0,"corrupt":0,"loss":1000}\n'
+		printf '{"recvPackets":1000,"validPackets":1000,"dup":0,"corrupt":0,"loss":0}\n'
+		;;
+	pretty)
+		cat <<'JSON'
+{
+  "recvPackets": 1000,
+  "validPackets": 1000,
+  "dup": 0,
+  "corrupt": 0,
+  "loss": 0,
+  "latency": {
+    "count": 1000,
+    "negative": 0,
+    "p50Ns": 100,
+    "p99Ns": 200,
+    "p999Ns": 300
+  }
+}
+JSON
+		;;
+esac
+EOF
+	cat >"$tmp/multi_gen.sh" <<'EOF'
+#!/usr/bin/env bash
+state_dir=$1; shift
+mode=$1; shift
+echo "64 1000" > "$state_dir/probe.tmp" && mv "$state_dir/probe.tmp" "$state_dir/probe"
+case "$mode" in
+	two)
+		printf '{"sentPackets":1000,"seconds":1}\n{"sentPackets":500,"seconds":1}\n'
+		;;
+	pretty)
+		cat <<'JSON'
+{
+  "size": "64",
+  "sentPackets": 1000,
+  "seconds": 1
+}
+JSON
+		;;
+esac
+EOF
+	chmod +x "$tmp/multi_sink.sh" "$tmp/multi_gen.sh"
+	set +e
+	"$self" \
+		--sink "$tmp/multi_sink.sh $tmp a -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" --targets "0" --max 1000 --max-iterations 1 --settle 0 \
+		--json-out "$tmp/out19a.json" --quiet >/dev/null 2>"$tmp/err19a.txt"
+	local rc19a=$?
+	"$self" \
+		--sink "$tmp/multi_sink.sh $tmp b -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" --targets "0" --max 1000 --max-iterations 1 --settle 0 \
+		--json-out "$tmp/out19b.json" --quiet >/dev/null 2>"$tmp/err19b.txt"
+	local rc19b=$?
+	"$self" \
+		--sink "$tmp/multi_sink.sh $tmp pretty -json" \
+		--gen  "$tmp/multi_gen.sh $tmp two -pps {PPS} -json" \
+		--profiles "64" --targets "0" --max 1000 --max-iterations 1 --settle 0 \
+		--json-out "$tmp/out19c.json" --quiet >/dev/null 2>"$tmp/err19c.txt"
+	local rc19c=$?
+	set -e
+	"$self" \
+		--sink "$tmp/multi_sink.sh $tmp pretty -json" \
+		--gen  "$tmp/multi_gen.sh $tmp pretty -pps {PPS} -json" \
+		--profiles "64" --targets "0" --max 1000 --max-iterations 1 --settle 0 \
+		--json-out "$tmp/out19d.json" --quiet
+	if [ "$rc19a" -ne 0 ] && [ "$rc19b" -ne 0 ] && [ "$rc19c" -ne 0 ] \
+		&& [ ! -f "$tmp/out19a.json" ] && [ ! -f "$tmp/out19b.json" ] && [ ! -f "$tmp/out19c.json" ] \
+		&& grep -q "exactly one object" "$tmp/err19a.txt" && grep -q "exactly one object" "$tmp/err19b.txt" && grep -q "exactly one object" "$tmp/err19c.txt" \
+		&& jq -e '.results[0] | .lossless_ceiling == true and .latency_available == true and .latency_p99_ns == 200' "$tmp/out19d.json" >/dev/null; then
+		printf "PASS  %-42s multi=%d/%d/%d pretty=ok\n" "A28 multi-object JSON streams rejected" "$rc19a" "$rc19b" "$rc19c"
+	else
+		echo "FAIL  A28 multi-object JSON stream check failed: rc=$rc19a/$rc19b/$rc19c" >&2
+		fail=1
+	fi
+
+	# Test 20 (#19827 / A29): backwards latency percentiles rejected; equal & increasing accepted.
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":1000,\"validPackets\":1000,\"dup\":0,\"corrupt\":0,\"loss\":0,\"latency\":{\"count\":1000,\"negative\":0,\"p50Ns\":123,\"p99Ns\":33,\"p999Ns\":1}}' -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" --targets "0" --max 1000 --max-iterations 1 --settle 0 \
+		--json-out "$tmp/out20a.json" --quiet
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":1000,\"validPackets\":1000,\"dup\":0,\"corrupt\":0,\"loss\":0,\"latency\":{\"count\":1000,\"negative\":0,\"p50Ns\":100,\"p99Ns\":200,\"p999Ns\":150}}' -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" --targets "0" --max 1000 --max-iterations 1 --settle 0 \
+		--json-out "$tmp/out20b.json" --quiet
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":1000,\"validPackets\":1000,\"dup\":0,\"corrupt\":0,\"loss\":0,\"latency\":{\"count\":1000,\"negative\":0,\"p50Ns\":100,\"p99Ns\":100,\"p999Ns\":100}}' -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" --targets "0" --max 1000 --max-iterations 1 --settle 0 \
+		--json-out "$tmp/out20c.json" --quiet
+	if jq -e '.results[0] | .latency_available == false and .latency_p50_ns == null and .latency_p99_ns == null and .latency_p999_ns == null and .latency_unavailable_reason == "non-monotonic-percentiles"' "$tmp/out20a.json" >/dev/null \
+		&& jq -e '.results[0] | .latency_available == false and .latency_p50_ns == null and .latency_unavailable_reason == "non-monotonic-percentiles"' "$tmp/out20b.json" >/dev/null \
+		&& jq -e '.results[0] | .latency_available == true and .latency_p50_ns == 100 and .latency_p99_ns == 100 and .latency_p999_ns == 100 and .latency_unavailable_reason == null' "$tmp/out20c.json" >/dev/null; then
+		printf "PASS  %-42s reversed=unavail equal=ok\n" "A29 monotonic latency quantiles enforced"
+	else
+		echo "FAIL  A29 latency quantile ordering check failed" >&2
+		fail=1
+	fi
+
+	# Test 21 (#19828 / A30): repeat trials never splice negative count onto another trial's sample count.
+	cat >"$tmp/seq21a.jsonl" <<'EOF'
+{"recvPackets":1000,"validPackets":1000,"dup":0,"corrupt":0,"reorder":0,"loss":0,"latency":{"count":1000,"negative":990,"p50Ns":100,"p99Ns":200,"p999Ns":300}}
+{"recvPackets":999,"validPackets":999,"dup":0,"corrupt":0,"reorder":0,"loss":1,"latency":{"count":10,"negative":0,"p50Ns":110,"p99Ns":210,"p999Ns":310}}
+EOF
+	cat >"$tmp/seq21b.jsonl" <<'EOF'
+{"recvPackets":999,"validPackets":999,"dup":0,"corrupt":0,"reorder":0,"loss":1,"latency":{"count":10,"negative":0,"p50Ns":110,"p99Ns":210,"p999Ns":310}}
+{"recvPackets":1000,"validPackets":1000,"dup":0,"corrupt":0,"reorder":0,"loss":0,"latency":{"count":1000,"negative":990,"p50Ns":100,"p99Ns":200,"p999Ns":300}}
+EOF
+	rm -f "$tmp/sink_idx"
+	"$self" \
+		--sink "$tmp/seq_sink.sh $tmp $tmp/seq21a.jsonl -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" --targets "0.1" --max 1000 --max-iterations 1 --repeat 2 --settle 0 \
+		--json-out "$tmp/out21a.json" --quiet
+	rm -f "$tmp/sink_idx"
+	"$self" \
+		--sink "$tmp/seq_sink.sh $tmp $tmp/seq21b.jsonl -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" --targets "0.1" --max 1000 --max-iterations 1 --repeat 2 --settle 0 \
+		--json-out "$tmp/out21b.json" --quiet
+	if jq -e '.results[0] | .latency_samples == 10 and .latency_negative == 0 and (.latency_negative <= .latency_samples) and .latency_available == true and .latency_skewed == true and .latency_repeat_samples == 1010 and .latency_repeat_negative == 990' "$tmp/out21a.json" >/dev/null \
+		&& jq -e '.results[0] | .latency_samples == 10 and .latency_negative == 0 and (.latency_negative <= .latency_samples) and .latency_available == true and .latency_skewed == true and .latency_repeat_samples == 1010 and .latency_repeat_negative == 990' "$tmp/out21b.json" >/dev/null; then
+		printf "PASS  %-42s both orders: 0/10 (agg 990/1010)\n" "A30 repeat latency population kept paired"
+	else
+		echo "FAIL  A30 repeat latency population mismatch" >&2
+		fail=1
+	fi
+
+	# Test 22 (#19829 / A31): small measured loss (1 in 1e9) remains nonzero in machine percentages.
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":999999999,\"validPackets\":999999999,\"dup\":0,\"corrupt\":0,\"loss\":1,\"latency\":{\"count\":1000,\"negative\":0,\"p50Ns\":100,\"p99Ns\":200,\"p999Ns\":300}}' -json" \
+		--gen  "$tmp/custom_gen.sh $tmp '{\"sentPackets\":1000000000,\"seconds\":1000}' -pps {PPS} -json" \
+		--profiles "64" --targets "0.001" --max 1000000 --max-iterations 1 --settle 0 \
+		--json-out "$tmp/out22a.json" --quiet
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":1000000000,\"validPackets\":1000000000,\"dup\":0,\"corrupt\":0,\"loss\":0,\"latency\":{\"count\":1000,\"negative\":0,\"p50Ns\":100,\"p99Ns\":200,\"p999Ns\":300}}' -json" \
+		--gen  "$tmp/custom_gen.sh $tmp '{\"sentPackets\":1000000000,\"seconds\":1000}' -pps {PPS} -json" \
+		--profiles "64" --targets "0.001" --max 1000000 --max-iterations 1 --settle 0 \
+		--json-out "$tmp/out22b.json" --quiet
+	if jq -e '.results[0] | .lossless_ceiling == false and .best_loss == 1 and .best_loss_denom == 1000000000 and (.best_loss_pct > 0) and (.probes[0].loss == 1) and (.probes[0].lossPct > 0)' "$tmp/out22a.json" >/dev/null \
+		&& jq -e '.results[0] | .lossless_ceiling == true and .best_loss == 0 and .best_loss_pct == 0 and .probes[0].lossPct == 0' "$tmp/out22b.json" >/dev/null; then
+		printf "PASS  %-42s 1/1e9 -> pct>0, 0/1e9 -> 0\n" "A31 sub-ppm loss preserved in JSON pct"
+	else
+		echo "FAIL  A31 sub-ppm loss percentage precision check failed" >&2
+		fail=1
+	fi
+
 	if [ "$fail" -eq 0 ]; then
 		echo "ndr-bench selftest: ALL CHECKS PASSED"
 	else
@@ -1238,6 +1550,7 @@ LO_INIT=$(as_pps "$MIN_RATE")
 [[ $REPEAT =~ ^[1-9][0-9]*$ ]] || die "--repeat must be a positive base-10 integer (no leading zeros)"
 validate_nonneg_num "--precision" "$PRECISION"
 validate_nonneg_num "--gen-tolerance" "$GEN_TOLERANCE"
+awk -v v="$GEN_TOLERANCE" 'BEGIN{exit !(v < 100)}' || die "--gen-tolerance must be < 100, got '$GEN_TOLERANCE'"
 validate_nonneg_num "--settle" "$SETTLE"
 
 [ -n "$PROFILES" ] || die "--profiles must not be empty"
@@ -1369,16 +1682,32 @@ probe_once() {
 	PROBE_OUT=""
 	RATE_OUT=""
 
-	jq -e 'type == "object"' "$TMP/gen.json"  >/dev/null 2>&1 || { cat "$TMP/gen.err" >&2; die "generator produced invalid JSON object"; }
-	jq -e 'type == "object"' "$TMP/sink.json" >/dev/null 2>&1 || { cat "$TMP/sink.err" >&2; die "sink produced invalid JSON object"; }
+	jq -s -e 'length == 1 and (.[0] | type) == "object"' "$TMP/gen.json"  >/dev/null 2>&1 || { cat "$TMP/gen.err" >&2; die "generator produced invalid JSON object (expected exactly one object)"; }
+	jq -s -e 'length == 1 and (.[0] | type) == "object"' "$TMP/sink.json" >/dev/null 2>&1 || { cat "$TMP/sink.err" >&2; die "sink produced invalid JSON object (expected exactly one object)"; }
 
-	jq -e '
-		def num_or_absent(k): (has(k) | not) or (.[k] == null) or ((.[k] | type) == "number");
-		num_or_absent("sentPackets") and num_or_absent("seconds")
+	jq -s -e '
+		.[0] |
+		(has("sentPackets") and .sentPackets != null)
+		and (has("seconds") and .seconds != null)
+	' "$TMP/gen.json" >/dev/null 2>&1 || die "generator JSON at ${pps} pps missing required sentPackets or seconds"
+
+	jq -s -e '
+		.[0] |
+		def is_finite_num: (type == "number") and isfinite;
+		(.sentPackets | is_finite_num) and (.seconds | is_finite_num)
 	' "$TMP/gen.json" >/dev/null 2>&1 || die "generator JSON at ${pps} pps has non-numeric counter(s)"
 
-	jq -e '
-		def num_or_absent(k): (has(k) | not) or (.[k] == null) or ((.[k] | type) == "number");
+	jq -s -e '
+		.[0] |
+		(.sentPackets | floor) == .sentPackets
+	' "$TMP/gen.json" >/dev/null 2>&1 || die "generator JSON at ${pps} pps has non-integer sentPackets"
+
+	jq -s -e '.[0] | .seconds > 0' "$TMP/gen.json" >/dev/null 2>&1 \
+		|| die "generator JSON at ${pps} pps has non-positive seconds"
+
+	jq -s -e '
+		.[0] |
+		def num_or_absent(k): (has(k) | not) or (.[k] == null) or (((.[k] | type) == "number") and (.[k] | isfinite));
 		num_or_absent("validPackets")
 		and num_or_absent("recvPackets")
 		and num_or_absent("dup")
@@ -1401,28 +1730,62 @@ probe_once() {
 		)
 	' "$TMP/sink.json" >/dev/null 2>&1 || die "sink JSON at ${pps} pps has non-numeric counter(s) or malformed latency"
 
-	if jq -e 'has("size")' "$TMP/gen.json" >/dev/null 2>&1; then
+	jq -s -e '
+		.[0] |
+		def int_or_absent(k): (has(k) | not) or (.[k] == null) or ((.[k] | floor) == .[k]);
+		int_or_absent("validPackets")
+		and int_or_absent("recvPackets")
+		and int_or_absent("dup")
+		and int_or_absent("corrupt")
+		and int_or_absent("foreign")
+		and int_or_absent("foreignPackets")
+		and int_or_absent("reorder")
+		and int_or_absent("loss")
+		and (
+			(has("latency") | not)
+			or (.latency == null)
+			or (.latency | int_or_absent("count") and int_or_absent("negative"))
+		)
+	' "$TMP/sink.json" >/dev/null 2>&1 || die "sink JSON at ${pps} pps has non-integer packet or sample counter(s)"
+
+	jq -s -e '.[0] | (.foreign == null) or (.foreignPackets == null) or (.foreign == .foreignPackets)' "$TMP/sink.json" >/dev/null 2>&1 \
+		|| die "invalid sink accounting at ${pps} pps: conflicting foreign and foreignPackets values"
+
+	if jq -s -e '.[0] | has("size")' "$TMP/gen.json" >/dev/null 2>&1; then
 		local gen_size
-		gen_size=$(jq -r 'if .size == null then "" else (.size | tostring) end' "$TMP/gen.json")
+		gen_size=$(jq -s -r '.[0] | if .size == null then "" else (.size | tostring) end' "$TMP/gen.json")
 		if [ "${gen_size,,}" != "${profile,,}" ]; then
 			die "generator reported size '${gen_size}' for requested profile '${profile}'"
 		fi
 	fi
 
-	local sent secs valid dup corrupt foreign reorder loss
+	local sent secs has_valid valid has_recv recv dup corrupt foreign reorder loss
 	local lat_present lat_cnt lat_neg p50 p99 p999
-	sent=$(jq -r '.sentPackets // 0' "$TMP/gen.json")
-	secs=$(jq -r '.seconds // 0' "$TMP/gen.json")
-	dup=$(jq -r '.dup // 0' "$TMP/sink.json")
-	corrupt=$(jq -r '.corrupt // 0' "$TMP/sink.json")
-	foreign=$(jq -r 'if .foreign != null then .foreign elif .foreignPackets != null then .foreignPackets else 0 end' "$TMP/sink.json")
-	reorder=$(jq -r '.reorder // 0' "$TMP/sink.json")
-	loss=$(jq -r '.loss // 0' "$TMP/sink.json")
-	if jq -e '.validPackets != null' "$TMP/sink.json" >/dev/null 2>&1; then
-		valid=$(jq -r '.validPackets' "$TMP/sink.json")
-	elif jq -e '.recvPackets != null' "$TMP/sink.json" >/dev/null 2>&1; then
-		local recv
-		recv=$(jq -r '.recvPackets' "$TMP/sink.json")
+	read -r sent secs <<<"$(jq -s -r '.[0] | "\(.sentPackets) \(.seconds)"' "$TMP/gen.json")"
+	read -r has_valid valid has_recv recv dup corrupt foreign reorder loss lat_present lat_cnt lat_neg p50 p99 p999 <<<"$(jq -s -r '
+		.[0] | [
+			(if .validPackets != null then 1 else 0 end),
+			(if .validPackets != null then .validPackets else 0 end),
+			(if .recvPackets != null then 1 else 0 end),
+			(if .recvPackets != null then .recvPackets else 0 end),
+			(.dup // 0),
+			(.corrupt // 0),
+			(if .foreign != null then .foreign elif .foreignPackets != null then .foreignPackets else 0 end),
+			(.reorder // 0),
+			(.loss // 0),
+			(if .latency != null and (.latency | type) == "object" then 1 else 0 end),
+			(if .latency != null and (.latency | type) == "object" then (.latency.count // 0) else 0 end),
+			(if .latency != null and (.latency | type) == "object" then (.latency.negative // 0) else 0 end),
+			(if .latency != null and (.latency | type) == "object" and .latency.p50Ns != null then .latency.p50Ns else "null" end),
+			(if .latency != null and (.latency | type) == "object" and .latency.p99Ns != null then .latency.p99Ns else "null" end),
+			(if .latency != null and (.latency | type) == "object" and .latency.p999Ns != null then .latency.p999Ns else "null" end)
+		] | map(tostring) | join(" ")
+	' "$TMP/sink.json")"
+
+	if [ "$has_valid" = "0" ] && [ "$has_recv" = "0" ]; then
+		die "sink JSON at ${pps} pps missing validPackets and recvPackets"
+	fi
+	if [ "$has_valid" = "0" ]; then
 		valid=$(awk -v r="$recv" -v c="$corrupt" -v f="$foreign" 'BEGIN{
 			if (r < 0 || c < 0 || f < 0 || c + f > r) {
 				print "INVALID"
@@ -1433,32 +1796,27 @@ probe_once() {
 		if [ "$valid" = "INVALID" ]; then
 			die "invalid sink accounting at ${pps} pps: corrupt (${corrupt}) + foreign (${foreign}) > recvPackets (${recv})"
 		fi
-	else
-		die "sink JSON at ${pps} pps missing validPackets and recvPackets"
-	fi
-	if jq -e '.latency != null and (.latency | type) == "object"' "$TMP/sink.json" >/dev/null 2>&1; then
-		lat_present=1
-		lat_cnt=$(jq -r '.latency.count // 0' "$TMP/sink.json")
-		lat_neg=$(jq -r '.latency.negative // 0' "$TMP/sink.json")
-		p50=$(jq -r 'if .latency.p50Ns == null then "null" else (.latency.p50Ns | tostring) end' "$TMP/sink.json")
-		p99=$(jq -r 'if .latency.p99Ns == null then "null" else (.latency.p99Ns | tostring) end' "$TMP/sink.json")
-		p999=$(jq -r 'if .latency.p999Ns == null then "null" else (.latency.p999Ns | tostring) end' "$TMP/sink.json")
-	else
-		lat_present=0
-		lat_cnt=0
-		lat_neg=0
-		p50="null"
-		p99="null"
-		p999="null"
+	elif [ "$has_recv" = "1" ]; then
+		if ! awk -v r="$recv" -v v="$valid" -v c="$corrupt" -v f="$foreign" 'BEGIN{exit !(r >= 0 && v >= 0 && c >= 0 && f >= 0 && (v + c + f) <= r)}'; then
+			die "invalid sink accounting at ${pps} pps: validPackets (${valid}) + corrupt (${corrupt}) + foreign (${foreign}) > recvPackets (${recv})"
+		fi
 	fi
 
 	local count_err
-	count_err=$(awk -v sent="$sent" -v secs="$secs" -v valid="$valid" -v dup="$dup" \
+	count_err=$(awk -v pps="$pps" -v sent="$sent" -v secs="$secs" -v valid="$valid" -v dup="$dup" \
 	    -v corrupt="$corrupt" -v foreign="$foreign" -v reorder="$reorder" -v loss="$loss" \
 	    -v lat_cnt="$lat_cnt" -v lat_neg="$lat_neg" '
 	BEGIN {
 		if (sent < 0 || secs < 0 || valid < 0 || dup < 0 || corrupt < 0 || foreign < 0 || reorder < 0 || loss < 0 || lat_cnt < 0 || lat_neg < 0) {
 			printf "negative counter(s) in probe report"
+			exit 0
+		}
+		if (pps > 0 && (sent <= 0 || secs <= 0)) {
+			printf "zero offered work (sentPackets=%.0f, seconds=%g)", sent, secs
+			exit 0
+		}
+		if (lat_neg > lat_cnt) {
+			printf "latency.negative (%.0f) > latency.count (%.0f)", lat_neg, lat_cnt
 			exit 0
 		}
 		if (dup > valid) {
@@ -1475,7 +1833,9 @@ probe_once() {
 		die "invalid measurement at ${pps} pps: ${count_err}"
 	fi
 
-	# Use %.0f throughout to avoid 32-bit integer truncation under mawk.
+	# Use %.0f for integer counters to avoid 32-bit integer truncation under mawk,
+	# and %.15g for lossPct to preserve small nonzero losses (e.g. 1 in 1e9) in
+	# machine-readable outputs without premature display rounding.
 	PROBE_OUT=$(awk -v sent="$sent" -v secs="$secs" -v valid="$valid" -v dup="$dup" \
 	    -v corrupt="$corrupt" -v reorder="$reorder" -v loss="$loss" \
 	    -v pps="$pps" -v tol="$tol" -v gtol="$GEN_TOLERANCE" \
@@ -1488,16 +1848,32 @@ probe_once() {
 		denom = (sent > unique_valid + total_loss) ? sent : (unique_valid + total_loss)
 		lossPct = (denom > 0) ? (100.0 * total_loss / denom) : 0.0
 		achieved = (secs > 0) ? (sent / secs) : 0.0
-		if (achieved < pps * (1.0 - gtol/100.0)) verdict = "gen-limited"
-		else if (corrupt > 0 || lossPct > tol)   verdict = "lossy"
-		else                                     verdict = "clean"
+		if (pps > 0 && (sent <= 0 || secs <= 0 || achieved <= 0)) verdict = "gen-limited"
+		else if (achieved < pps * (1.0 - gtol/100.0))             verdict = "gen-limited"
+		else if (corrupt > 0 || (tol == 0 && total_loss > 0) || lossPct > tol) verdict = "lossy"
+		else                                                      verdict = "clean"
 		p_has_null = (p50 == "null" || p99 == "null" || p999 == "null")
 		p_has_neg = (!p_has_null && ((p50 + 0) < 0 || (p99 + 0) < 0 || (p999 + 0) < 0))
-		if (p_has_neg && lat_neg == 0) {
-			lat_neg = (lat_cnt > 0) ? lat_cnt : 1
+		p_bad_order = (!p_has_null && !p_has_neg && (((p50 + 0) > (p99 + 0)) || ((p99 + 0) > (p999 + 0))))
+		if (p_has_neg && lat_neg == 0 && lat_cnt > 0) {
+			lat_neg = lat_cnt
 		}
 		lat_skew = (lat_neg > 0 || p_has_neg) ? "true" : "false"
-		if (lat_present == 1 && lat_cnt > 0 && lat_neg < lat_cnt && !p_has_null && !p_has_neg) {
+		lat_reason = "none"
+		if (lat_present != 1) {
+			lat_reason = "missing-latency"
+		} else if (lat_cnt <= 0) {
+			lat_reason = "no-samples"
+		} else if (p_has_null) {
+			lat_reason = "null-percentile"
+		} else if (p_has_neg) {
+			lat_reason = "negative-percentile"
+		} else if (lat_neg >= lat_cnt) {
+			lat_reason = "all-negative-skew"
+		} else if (p_bad_order) {
+			lat_reason = "non-monotonic-percentiles"
+		}
+		if (lat_reason == "none") {
 			lat_avail = "true"
 			p50_s = sprintf("%.0f", p50 + 0)
 			p99_s = sprintf("%.0f", p99 + 0)
@@ -1508,9 +1884,9 @@ probe_once() {
 			p99_s = "null"
 			p999_s = "null"
 		}
-		printf "%s %.6f %.0f %.0f %.0f %.0f %.0f %.0f %s %s %s %.0f %.0f %s %s\n",
-			verdict, lossPct, achieved, sent, valid, total_loss, corrupt, reorder,
-			p50_s, p99_s, p999_s, lat_cnt, lat_neg, lat_avail, lat_skew
+		printf "%s %.15g %.0f %.0f %.0f %.0f %.0f %.0f %.0f %s %s %s %.0f %.0f %s %s %s\n",
+			verdict, lossPct, achieved, sent, valid, total_loss, denom, corrupt, reorder,
+			p50_s, p99_s, p999_s, lat_cnt, lat_neg, lat_avail, lat_skew, lat_reason
 	}')
 }
 
@@ -1520,32 +1896,37 @@ run_search() {
 	local gen_bound=false ceiling_met=false lossless_ceiling=false floor_failed=false
 	local has_passing_probe=false converged=false stop_reason=""
 	local iter=0
-	local best_p50="null" best_p99="null" best_p999="null" best_loss_pct="0"
-	local best_lat_cnt=0 best_lat_neg=0 best_lat_avail=false best_lat_skew=false
+	local best_p50="null" best_p99="null" best_p999="null" best_loss_pct="0" best_loss="0" best_loss_denom="0"
+	local best_lat_cnt=0 best_lat_neg=0 best_lat_avail=false best_lat_skew=false best_lat_reason="none"
+	local best_lat_rep_cnt=0 best_lat_rep_neg=0
 	local probes_file="$TMP/probes_${profile}_${tol}.jsonl"
 	: >"$probes_file"
 
 	run_rate() {
 		local rate=$1 cur_iter=$2
 		local worst="clean" t
-		local verdict lossPct achieved sent valid loss corrupt reorder p50 p99 p999
-		local lat_cnt lat_neg lat_avail lat_skew
-		local rep_ach=0 rep_min_ach="" rep_p50="null" rep_p99="null" rep_p999="null" rep_loss="-1" rep_zero_loss=1
-		local rep_lat_cnt=0 rep_lat_neg=0 rep_lat_avail=false rep_lat_skew=false rep_any_skew=false rep_max_lat_neg=0 rep_any_unavail=false
+		local verdict lossPct achieved sent valid loss loss_denom corrupt reorder p50 p99 p999
+		local lat_cnt lat_neg lat_avail lat_skew lat_reason
+		local rep_ach=0 rep_min_ach="" rep_p50="null" rep_p99="null" rep_p999="null" rep_loss="-1" rep_loss_pkts=0 rep_loss_denom=0 rep_zero_loss=1
+		local rep_lat_cnt=0 rep_lat_neg=0 rep_lat_avail=false rep_lat_skew=false rep_lat_reason="none"
+		local rep_any_skew=false rep_any_unavail=false rep_first_unavail_reason=""
+		local rep_sum_lat_cnt=0 rep_sum_lat_neg=0
 		for ((t = 1; t <= REPEAT; t++)); do
 			probe_once "$profile" "$tol" "$rate"
-			read -r verdict lossPct achieved sent valid loss corrupt reorder p50 p99 p999 lat_cnt lat_neg lat_avail lat_skew <<<"$PROBE_OUT"
+			read -r verdict lossPct achieved sent valid loss loss_denom corrupt reorder p50 p99 p999 lat_cnt lat_neg lat_avail lat_skew lat_reason <<<"$PROBE_OUT"
 			if [ "$loss" != "0" ] || [ "$corrupt" != "0" ]; then
 				rep_zero_loss=0
 			fi
 			if [ "$lat_skew" = "true" ]; then
 				rep_any_skew=true
 			fi
-			if awk -v cur="$lat_neg" -v prev="$rep_max_lat_neg" 'BEGIN{exit !(cur > prev)}'; then
-				rep_max_lat_neg=$lat_neg
-			fi
+			rep_sum_lat_cnt=$(awk -v a="$rep_sum_lat_cnt" -v b="$lat_cnt" 'BEGIN{printf "%.0f", a + b}')
+			rep_sum_lat_neg=$(awk -v a="$rep_sum_lat_neg" -v b="$lat_neg" 'BEGIN{printf "%.0f", a + b}')
 			if [ "$lat_avail" != "true" ]; then
 				rep_any_unavail=true
+				if [ -z "$rep_first_unavail_reason" ] && [ "$lat_reason" != "none" ]; then
+					rep_first_unavail_reason=$lat_reason
+				fi
 			fi
 			if [ -z "$rep_min_ach" ] || awk -v a="$achieved" -v b="$rep_min_ach" 'BEGIN{exit !(a < b)}'; then
 				rep_min_ach=$achieved
@@ -1574,6 +1955,7 @@ run_search() {
 				--argjson sentPackets "$sent" \
 				--argjson validPackets "$valid" \
 				--argjson loss "$loss" \
+				--argjson lossDenom "$loss_denom" \
 				--argjson corrupt "$corrupt" \
 				--argjson reorder "$reorder" \
 				--argjson lossPct "$lossPct" \
@@ -1584,8 +1966,9 @@ run_search() {
 				--argjson latNegative "$lat_neg" \
 				--argjson latAvailable "$lat_avail" \
 				--argjson latSkewed "$lat_skew" \
+				--arg latReason "$lat_reason" \
 				--arg verdict "$verdict" \
-				'{iteration:$iter,pps:$pps,trial:$trial,achievedPps:$achievedPps,sentPackets:$sentPackets,validPackets:$validPackets,loss:$loss,corrupt:$corrupt,reorder:$reorder,lossPct:$lossPct,p50Ns:$p50Ns,p99Ns:$p99Ns,p999Ns:$p999Ns,latencyCount:$latCount,latencyNegative:$latNegative,latencyAvailable:$latAvailable,latencySkewed:$latSkewed,verdict:$verdict}' >>"$probes_file"
+				'{iteration:$iter,pps:$pps,trial:$trial,achievedPps:$achievedPps,sentPackets:$sentPackets,validPackets:$validPackets,loss:$loss,lossDenom:$lossDenom,corrupt:$corrupt,reorder:$reorder,lossPct:$lossPct,p50Ns:$p50Ns,p99Ns:$p99Ns,p999Ns:$p999Ns,latencyCount:$latCount,latencyNegative:$latNegative,latencyAvailable:$latAvailable,latencySkewed:$latSkewed,latencyUnavailableReason:(if $latReason == "none" then null else $latReason end),verdict:$verdict}' >>"$probes_file"
 			local take=0
 			if [ "$verdict" = "gen-limited" ]; then
 				worst="gen-limited"
@@ -1603,12 +1986,14 @@ run_search() {
 				elif awk -v cur="$lossPct" -v prev="$rep_loss" 'BEGIN{exit !(cur == prev)}'; then
 					if [ "$rep_lat_avail" = "true" ] && [ "$lat_avail" != "true" ]; then
 						take=1
+					elif [ "$rep_lat_avail" = "$lat_avail" ] && [ "$rep_lat_skew" != "true" ] && [ "$lat_skew" = "true" ]; then
+						take=1
 					fi
 				fi
 			fi
 			if [ "$take" -eq 1 ]; then
-				rep_ach=$achieved; rep_p50=$p50; rep_p99=$p99; rep_p999=$p999; rep_loss=$lossPct
-				rep_lat_cnt=$lat_cnt; rep_lat_neg=$lat_neg; rep_lat_avail=$lat_avail; rep_lat_skew=$lat_skew
+				rep_ach=$achieved; rep_p50=$p50; rep_p99=$p99; rep_p999=$p999; rep_loss=$lossPct; rep_loss_pkts=$loss; rep_loss_denom=$loss_denom
+				rep_lat_cnt=$lat_cnt; rep_lat_neg=$lat_neg; rep_lat_avail=$lat_avail; rep_lat_skew=$lat_skew; rep_lat_reason=$lat_reason
 			fi
 		done
 		if [ "$worst" = "clean" ] && [ -n "$rep_min_ach" ]; then
@@ -1616,30 +2001,31 @@ run_search() {
 		fi
 		if [ "$rep_any_skew" = "true" ]; then
 			rep_lat_skew=true
-			if awk -v cur="$rep_max_lat_neg" -v prev="$rep_lat_neg" 'BEGIN{exit !(cur > prev)}'; then
-				rep_lat_neg=$rep_max_lat_neg
-			fi
 		fi
 		if [ "$worst" = "clean" ] && [ "$rep_any_unavail" = "true" ]; then
 			rep_lat_avail=false
 			rep_p50="null"; rep_p99="null"; rep_p999="null"
+			if [ "$rep_lat_reason" = "none" ]; then
+				rep_lat_reason="${rep_first_unavail_reason:-mixed-repeat-unavailable}"
+			fi
 		fi
-		RATE_OUT="$worst $rep_ach $rep_p50 $rep_p99 $rep_p999 $rep_loss $rep_zero_loss $rep_lat_cnt $rep_lat_neg $rep_lat_avail $rep_lat_skew"
+		RATE_OUT="$worst $rep_ach $rep_p50 $rep_p99 $rep_p999 $rep_loss $rep_loss_pkts $rep_loss_denom $rep_zero_loss $rep_lat_cnt $rep_lat_neg $rep_lat_avail $rep_lat_skew $rep_lat_reason $rep_sum_lat_cnt $rep_sum_lat_neg"
 	}
 
-	local verdict achieved p50 p99 p999 loss_pct zero_loss lat_cnt lat_neg lat_avail lat_skew
+	local verdict achieved p50 p99 p999 loss_pct loss_pkts loss_denom zero_loss lat_cnt lat_neg lat_avail lat_skew lat_reason lat_rep_cnt lat_rep_neg
 
 	# If --min > 0, verify the floor rate actually passes before bisecting.
 	if [ "$lo" -gt 0 ]; then
 		iter=1
 		run_rate "$lo" "$iter"
-		read -r verdict achieved p50 p99 p999 loss_pct zero_loss lat_cnt lat_neg lat_avail lat_skew <<<"$RATE_OUT"
+		read -r verdict achieved p50 p99 p999 loss_pct loss_pkts loss_denom zero_loss lat_cnt lat_neg lat_avail lat_skew lat_reason lat_rep_cnt lat_rep_neg <<<"$RATE_OUT"
 		if [ "$verdict" = "clean" ]; then
 			best_req=$lo
 			best_ach=$achieved
 			has_passing_probe=true
-			best_p50=$p50; best_p99=$p99; best_p999=$p999; best_loss_pct=$loss_pct
-			best_lat_cnt=$lat_cnt; best_lat_neg=$lat_neg; best_lat_avail=$lat_avail; best_lat_skew=$lat_skew
+			best_p50=$p50; best_p99=$p99; best_p999=$p999; best_loss_pct=$loss_pct; best_loss=$loss_pkts; best_loss_denom=$loss_denom
+			best_lat_cnt=$lat_cnt; best_lat_neg=$lat_neg; best_lat_avail=$lat_avail; best_lat_skew=$lat_skew; best_lat_reason=$lat_reason
+			best_lat_rep_cnt=$lat_rep_cnt; best_lat_rep_neg=$lat_rep_neg
 		else
 			floor_failed=true
 			[ "$verdict" = "gen-limited" ] && gen_bound=true
@@ -1650,7 +2036,7 @@ run_search() {
 	if [ "$floor_failed" = "false" ] && [ "$iter" -lt "$MAX_ITERATIONS" ]; then
 		iter=$((iter + 1))
 		run_rate "$hi" "$iter"
-		read -r verdict achieved p50 p99 p999 loss_pct zero_loss lat_cnt lat_neg lat_avail lat_skew <<<"$RATE_OUT"
+		read -r verdict achieved p50 p99 p999 loss_pct loss_pkts loss_denom zero_loss lat_cnt lat_neg lat_avail lat_skew lat_reason lat_rep_cnt lat_rep_neg <<<"$RATE_OUT"
 		case $verdict in
 			clean)
 				best_req=$hi
@@ -1661,8 +2047,9 @@ run_search() {
 				if [ "$zero_loss" = "1" ]; then
 					lossless_ceiling=true
 				fi
-				best_p50=$p50; best_p99=$p99; best_p999=$p999; best_loss_pct=$loss_pct
-				best_lat_cnt=$lat_cnt; best_lat_neg=$lat_neg; best_lat_avail=$lat_avail; best_lat_skew=$lat_skew
+				best_p50=$p50; best_p99=$p99; best_p999=$p999; best_loss_pct=$loss_pct; best_loss=$loss_pkts; best_loss_denom=$loss_denom
+				best_lat_cnt=$lat_cnt; best_lat_neg=$lat_neg; best_lat_avail=$lat_avail; best_lat_skew=$lat_skew; best_lat_reason=$lat_reason
+				best_lat_rep_cnt=$lat_rep_cnt; best_lat_rep_neg=$lat_rep_neg
 				;;
 			gen-limited)
 				gen_bound=true
@@ -1688,15 +2075,16 @@ run_search() {
 			[ "$mid" -le "$lo" ] && break
 			iter=$((iter + 1))
 			run_rate "$mid" "$iter"
-			read -r verdict achieved p50 p99 p999 loss_pct zero_loss lat_cnt lat_neg lat_avail lat_skew <<<"$RATE_OUT"
+			read -r verdict achieved p50 p99 p999 loss_pct loss_pkts loss_denom zero_loss lat_cnt lat_neg lat_avail lat_skew lat_reason lat_rep_cnt lat_rep_neg <<<"$RATE_OUT"
 			case $verdict in
 				clean)
 					lo=$mid
 					best_req=$mid
 					best_ach=$achieved
 					has_passing_probe=true
-					best_p50=$p50; best_p99=$p99; best_p999=$p999; best_loss_pct=$loss_pct
-					best_lat_cnt=$lat_cnt; best_lat_neg=$lat_neg; best_lat_avail=$lat_avail; best_lat_skew=$lat_skew
+					best_p50=$p50; best_p99=$p99; best_p999=$p999; best_loss_pct=$loss_pct; best_loss=$loss_pkts; best_loss_denom=$loss_denom
+					best_lat_cnt=$lat_cnt; best_lat_neg=$lat_neg; best_lat_avail=$lat_avail; best_lat_skew=$lat_skew; best_lat_reason=$lat_reason
+					best_lat_rep_cnt=$lat_rep_cnt; best_lat_rep_neg=$lat_rep_neg
 					;;
 				gen-limited)
 					hi=$mid
@@ -1763,9 +2151,14 @@ run_search() {
 		--argjson p999 "$best_p999" \
 		--argjson lat_cnt "$best_lat_cnt" \
 		--argjson lat_neg "$best_lat_neg" \
+		--argjson lat_rep_cnt "$best_lat_rep_cnt" \
+		--argjson lat_rep_neg "$best_lat_rep_neg" \
 		--argjson lat_avail "$best_lat_avail" \
 		--argjson lat_skew "$best_lat_skew" \
+		--arg lat_reason "$best_lat_reason" \
 		--argjson loss_pct "$best_loss_pct" \
+		--argjson loss_pkts "$best_loss" \
+		--argjson loss_denom "$best_loss_denom" \
 		--slurpfile probes "$probes_file" \
 		'{
 			profile: $profile,
@@ -1787,13 +2180,18 @@ run_search() {
 			final_lo_pps: $final_lo,
 			final_hi_pps: $final_hi,
 			best_loss_pct: $loss_pct,
+			best_loss: $loss_pkts,
+			best_loss_denom: $loss_denom,
 			latency_p50_ns: $p50,
 			latency_p99_ns: $p99,
 			latency_p999_ns: $p999,
 			latency_samples: $lat_cnt,
 			latency_negative: $lat_neg,
+			latency_repeat_samples: $lat_rep_cnt,
+			latency_repeat_negative: $lat_rep_neg,
 			latency_available: $lat_avail,
 			latency_skewed: $lat_skew,
+			latency_unavailable_reason: (if $lat_reason == "none" then null else $lat_reason end),
 			probes: $probes
 		}'
 }
