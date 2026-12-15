@@ -82,11 +82,20 @@ func TestCGNATInterimExportDoesNotBlockHAReplicationAndSingleFlights19874(t *tes
 		page2Done:    make(chan struct{}),
 	}
 
-	interimTick := make(chan time.Time, 4)
+	interimTick := make(chan time.Time)
 	drainTick := make(chan time.Time)
 	syncTick := make(chan time.Time)
 	importDone := make(chan int, 1)
 	nudgeDone := make(chan struct{}, 1)
+
+	sendInterimTick := func(label string) {
+		t.Helper()
+		select {
+		case interimTick <- time.Now():
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out sending %s interim tick", label)
+		}
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -114,7 +123,7 @@ func TestCGNATInterimExportDoesNotBlockHAReplicationAndSingleFlights19874(t *tes
 	d.wirePBABlockLeaseCallbacks(ss)
 
 	// Start interim pass and wait for page 1 to complete; pager now pauses before page 2.
-	interimTick <- time.Now()
+	sendInterimTick("initial")
 	select {
 	case <-pager.page1Done:
 	case <-time.After(2 * time.Second):
@@ -125,9 +134,10 @@ func TestCGNATInterimExportDoesNotBlockHAReplicationAndSingleFlights19874(t *tes
 		t.Fatalf("delivered after page 1 = %d, want 100", got)
 	}
 
-	// Send repeated interim ticks while page 1->2 is paused: must not overlap.
-	interimTick <- time.Now()
-	interimTick <- time.Now()
+	// Send repeated unbuffered interim ticks while page 1->2 is paused: each send
+	// completes only once the select loop consumes and drops it via triggerInterim().
+	sendInterimTick("duplicate-1")
+	sendInterimTick("duplicate-2")
 
 	// Queue BOTH an inbound PBA lease import AND an outbound peer sync nudge
 	// while page 2 is still blocked. Both MUST advance before page 2 is released.
@@ -206,7 +216,8 @@ func TestCGNATInterimShutdownCancelsMidPassCleanly19874(t *testing.T) {
 		page2Done:    make(chan struct{}),
 	}
 
-	interimTick := make(chan time.Time, 1)
+	interimTick := make(chan time.Time)
+	interimCtxCh := make(chan context.Context, 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -215,6 +226,7 @@ func TestCGNATInterimShutdownCancelsMidPassCleanly19874(t *testing.T) {
 		interimTick: interimTick,
 		syncTick:    make(chan time.Time),
 		onInterim: func(ictx context.Context) {
+			interimCtxCh <- ictx
 			d.emitInterimNATLogsFromCtx(ictx, pager)
 		},
 	})
@@ -222,7 +234,17 @@ func TestCGNATInterimShutdownCancelsMidPassCleanly19874(t *testing.T) {
 	done := d.cgnatLoopDone
 	d.cgnatMu.Unlock()
 
-	interimTick <- time.Now()
+	select {
+	case interimTick <- time.Now():
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out sending interim tick")
+	}
+	var ictx context.Context
+	select {
+	case ictx = <-interimCtxCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("onInterim did not capture worker context")
+	}
 	select {
 	case <-pager.page1Done:
 	case <-time.After(2 * time.Second):
@@ -234,8 +256,13 @@ func TestCGNATInterimShutdownCancelsMidPassCleanly19874(t *testing.T) {
 		defer close(stopDone)
 		d.stopCGNAT()
 	}()
-	// Release pager wait so page 2 callback observes cancelled ctx and returns context.Canceled.
-	time.Sleep(20 * time.Millisecond)
+	// Wait deterministically for stopCGNAT to cancel the worker context before
+	// releasing the pager so page 2 is guaranteed to observe ctx.Done().
+	select {
+	case <-ictx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("stopCGNAT did not cancel interim worker context")
+	}
 	close(pager.releasePage2)
 
 	select {

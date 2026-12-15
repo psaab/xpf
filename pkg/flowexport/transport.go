@@ -610,12 +610,12 @@ func (cc *collectorConns) writeAllDetailed(pkt []byte, errMsg string) []collecto
 	// retired-source socket; ordinary unhealthy collectors stay on write probing
 	// while their source remains assigned.
 	var preflightAddrs localAddrSnapshot
+	fanoutNow := time.Now()
 	for i, c := range cc.conns {
 		if cc.isClosed() {
 			markRemainingClosed(0)
 			return outcomes
 		}
-		now := time.Now()
 		c.mu.RLock()
 		healthy := c.healthy
 		stale := c.stale
@@ -627,12 +627,12 @@ func (cc *collectorConns) writeAllDetailed(pkt []byte, errMsg string) []collecto
 		case healthy:
 			needsRedial = c.sourceStaleWith(&preflightAddrs)
 		case stale:
-			if now.Before(nextRetryAt) {
+			if fanoutNow.Before(nextRetryAt) {
 				continue
 			}
 			needsRedial = true
 		default:
-			if now.Before(nextRetryAt) {
+			if fanoutNow.Before(nextRetryAt) {
 				continue
 			}
 			needsRedial = c.sourceStaleWith(&preflightAddrs)
@@ -685,14 +685,16 @@ func (cc *collectorConns) writeAllDetailed(pkt []byte, errMsg string) []collecto
 			return outcomes
 		}
 		// Backoff gate: an unhealthy collector still inside its probe window
-		// (or one whose stale-source preflight redial just failed in loop 1) is
+		// (or still marked stale / whose preflight redial failed in loop 1) is
 		// SKIPPED, so a persistently-blocked collector does not cost a fresh
-		// collectorWriteTimeout stall on every flush (#4423 H07, #19932).
+		// collectorWriteTimeout stall on every flush and a retired-source
+		// socket cannot be written due to Loop 1 -> Loop 2 clock skew
+		// (#4423 H07, #19932).
 		c.mu.Lock()
-		if outcomes[i].err != "" || (!c.healthy && time.Now().Before(c.nextRetryAt)) {
+		if outcomes[i].err != "" || c.stale || (!c.healthy && fanoutNow.Before(c.nextRetryAt)) {
 			c.mu.Unlock()
 			c.skipped.Add(1)
-			// #19702/#15073: preserve the stale-source redial error recorded in
+			// #19702/#15073/#19932: preserve the stale-source redial error recorded in
 			// loop 1 instead of overwriting outcomes[i] with "in unhealthy backoff".
 			if outcomes[i].err == "" {
 				outcomes[i].skipped = true

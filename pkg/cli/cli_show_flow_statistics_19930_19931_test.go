@@ -108,4 +108,36 @@ func TestCLIShowFlowMonitoringStatisticsBuildFailed19931(t *testing.T) {
 			t.Fatalf("failed-only output missing %q:\n%s", want, failedOnly)
 		}
 	}
+
+	mixed := render([]flowexport.ExporterCollectorHealth{
+		{
+			Protocol: "ipfix",
+			Instance: "ha-sec",
+			Template: "t-live",
+			Family:   "inet",
+			CollectorHealth: flowexport.CollectorHealth{
+				Address:       "10.0.0.5:4739",
+				WriteAttempts: 7,
+				Healthy:       true,
+			},
+		},
+		{
+			Protocol:    "ipfix",
+			Instance:    "ha-sec",
+			Template:    "t-fail",
+			Family:      "inet6",
+			BuildFailed: true,
+			CollectorHealth: flowexport.CollectorHealth{
+				Address:       "10.0.0.5:4739",
+				SourceAddress: "2001:db8::250",
+				Healthy:       false,
+				LastError:     "bind: cannot assign requested address",
+			},
+		},
+	})
+	for _, want := range []string{"family inet", "State:          up", "family inet6", "State:          BUILD FAILED", "bind: cannot assign requested address"} {
+		if !strings.Contains(mixed, want) {
+			t.Fatalf("mixed output missing %q:\n%s", want, mixed)
+		}
+	}
 }

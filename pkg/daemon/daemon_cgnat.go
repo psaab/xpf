@@ -254,7 +254,7 @@ func (d *Daemon) startCGNATLoopsWithHooks(ctx context.Context, hooks *cgnatLoopH
 
 	exp := d.ensureNATAttributionExporter(cfg)
 	d.cgnatMu.Lock()
-	if d.cgnatLoopCancel != nil {
+	if d.cgnatLoopCancel != nil || d.cgnatShuttingDown.Load() {
 		d.cgnatMu.Unlock()
 		return
 	}

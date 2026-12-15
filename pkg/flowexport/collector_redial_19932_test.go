@@ -225,3 +225,106 @@ func TestCollectorRedial_OrdinaryFailureLiveSourceDoesNotRedialAfterBackoff19932
 		t.Fatalf("first conn writes = %d, want 2", got)
 	}
 }
+
+// TestCollectorRedial_ClockSkewAcrossLoop1DoesNotWriteStaleSocket19932 pins
+// #19932's Loop 1 -> Loop 2 clock-skew race: when collector 0 is parked stale
+// inside backoff at Loop 1 entry, and collector 1's Loop 1 redial takes longer
+// than collector 0's remaining backoff, Loop 2 MUST NOT write to collector 0's
+// retired-source socket (using the shared fanoutNow timestamp and c.stale gate),
+// and collector 0 must recover via redial on the next due flush.
+func TestCollectorRedial_ClockSkewAcrossLoop1DoesNotWriteStaleSocket19932(t *testing.T) {
+	origProbe := unhealthyProbeInterval
+	unhealthyProbeInterval = 30 * time.Second
+	t.Cleanup(func() { unhealthyProbeInterval = origProbe })
+	origGrace := staleSourceGrace
+	staleSourceGrace = 0
+	t.Cleanup(func() { staleSourceGrace = origGrace })
+
+	withLocalAddrs(t, assignedAddrs("192.0.2.2"))
+
+	staleConn0 := &renumberConn{local: "192.0.2.1:40001"}
+	staleConn0.setErr(errors.New("write udp 192.0.2.1:40001->192.0.2.90:2055: sendto: cannot assign requested address"))
+	replConn0 := &renumberConn{local: "192.0.2.2:40002"}
+
+	staleConn1 := &renumberConn{local: "192.0.2.1:40011"}
+	replConn1 := &renumberConn{local: "192.0.2.2:40012"}
+
+	var dials0, dials1 atomic.Int64
+	origCtx := dialUDPContext
+	dialUDPContext = func(_ context.Context, _ string, _ *net.UDPAddr, address string) (net.Conn, error) {
+		switch address {
+		case "192.0.2.90:2055":
+			dials0.Add(1)
+			return replConn0, nil
+		case "192.0.2.91:2055":
+			dials1.Add(1)
+			// Exceed collector 0's remaining backoff while Loop 1 is still running.
+			time.Sleep(60 * time.Millisecond)
+			return replConn1, nil
+		default:
+			return nil, errors.New("unexpected collector " + address)
+		}
+	}
+	t.Cleanup(func() { dialUDPContext = origCtx })
+
+	cc := &collectorConns{
+		conns: []*collectorConn{
+			{
+				addr:        "192.0.2.90:2055",
+				conn:        staleConn0,
+				healthy:     false,
+				stale:       true,
+				lastError:   "dial failed",
+				nextRetryAt: time.Now().Add(30 * time.Millisecond),
+			},
+			{
+				addr:    "192.0.2.91:2055",
+				conn:    staleConn1,
+				healthy: true,
+			},
+		},
+	}
+	defer cc.close()
+
+	// Flush 1: collector 0 is inside backoff at Loop 1 entry; collector 1 redials
+	// for 60ms (crossing collector 0's 30ms nextRetryAt). Loop 2 must STILL skip
+	// collector 0 (0 writes to staleConn0) while delivering collector 1 on replConn1.
+	outcomes1 := cc.writeAllDetailed([]byte("pkt1"), "send")
+	if len(outcomes1) != 2 {
+		t.Fatalf("outcomes1 len = %d, want 2", len(outcomes1))
+	}
+	if !outcomes1[0].skipped {
+		t.Fatalf("collector 0 outcome1 = %+v, want skipped during clock-skew flush", outcomes1[0])
+	}
+	if !outcomes1[1].sent {
+		t.Fatalf("collector 1 outcome1 = %+v, want sent", outcomes1[1])
+	}
+	if got := staleConn0.writes.Load(); got != 0 {
+		t.Fatalf("retired-source staleConn0 received %d write(s) across Loop 1->Loop 2 clock skew, want 0 (#19932)", got)
+	}
+	if got := dials0.Load(); got != 0 {
+		t.Fatalf("collector 0 dialed %d times inside backoff, want 0", got)
+	}
+	if got := dials1.Load(); got != 1 || replConn1.writes.Load() != 1 {
+		t.Fatalf("collector 1 dials=%d replWrites=%d, want 1/1", dials1.Load(), replConn1.writes.Load())
+	}
+
+	// Flush 2: collector 0's backoff has expired at Loop 1 entry -> redials onto
+	// replConn0, closes staleConn0 with 0 writes, and delivers on replConn0.
+	outcomes2 := cc.writeAllDetailed([]byte("pkt2"), "send")
+	if !outcomes2[0].sent {
+		t.Fatalf("collector 0 outcome2 = %+v, want sent after due stale recovery", outcomes2[0])
+	}
+	if got := dials0.Load(); got != 1 {
+		t.Fatalf("collector 0 recovery dials = %d, want 1", got)
+	}
+	if !staleConn0.closed.Load() || staleConn0.writes.Load() != 0 {
+		t.Fatalf("staleConn0 closed=%v writes=%d, want closed=true writes=0", staleConn0.closed.Load(), staleConn0.writes.Load())
+	}
+	if got := replConn0.writes.Load(); got != 1 {
+		t.Fatalf("replConn0 writes = %d, want 1", got)
+	}
+	if h := cc.health(); len(h) != 2 || !h[0].Healthy || !h[1].Healthy {
+		t.Fatalf("health after recovery = %+v, want both healthy", h)
+	}
+}

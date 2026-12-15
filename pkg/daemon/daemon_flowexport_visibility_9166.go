@@ -54,6 +54,92 @@ func (d *Daemon) FlowExportFailedGroups() []string {
 	return out
 }
 
+// FlowCollectorHealth returns an immutable passive snapshot of every live
+// NetFlow v9 / IPFIX collector plus any configured-but-unbuilt groups whose
+// constructor failed (#2464, #19931). Returns an empty slice only when no flow
+// export is configured. Safe to call concurrently; performs no packet writes.
+func (d *Daemon) FlowCollectorHealth() []flowexport.ExporterCollectorHealth {
+	var out []flowexport.ExporterCollectorHealth
+	for _, ff := range d.flowFamiliesOrNil() {
+		if b := ff.bundle.Load(); b != nil {
+			for _, g := range b.groups {
+				for _, h := range g.exp.CollectorHealth() {
+					out = append(out, flowexport.ExporterCollectorHealth{
+						Protocol:        ff.name,
+						Instance:        g.ec.InstanceName,
+						Template:        g.ec.TemplateName,
+						Family:          flowExportAddressFamily(g.ec.GroupIsV6),
+						CollectorHealth: h,
+					})
+				}
+			}
+			out = append(out, b.failedCollectors...)
+		}
+	}
+	return out
+}
+
+func buildFailedCollectorEntries(
+	protocol, family string,
+	ec *flowexport.ExportConfig,
+	errMsg string,
+) []flowexport.ExporterCollectorHealth {
+	if ec == nil {
+		return nil
+	}
+	if len(ec.Collectors) == 0 {
+		return []flowexport.ExporterCollectorHealth{{
+			Protocol:    protocol,
+			Instance:    ec.InstanceName,
+			Template:    ec.TemplateName,
+			Family:      family,
+			BuildFailed: true,
+			CollectorHealth: flowexport.CollectorHealth{
+				Healthy:   false,
+				LastError: errMsg,
+			},
+		}}
+	}
+	out := make([]flowexport.ExporterCollectorHealth, 0, len(ec.Collectors))
+	for _, c := range ec.Collectors {
+		out = append(out, flowexport.ExporterCollectorHealth{
+			Protocol:    protocol,
+			Instance:    ec.InstanceName,
+			Template:    ec.TemplateName,
+			Family:      family,
+			BuildFailed: true,
+			CollectorHealth: flowexport.CollectorHealth{
+				Address:       c.Address,
+				SourceAddress: c.SourceAddress,
+				Healthy:       false,
+				LastError:     errMsg,
+			},
+		})
+	}
+	return out
+}
+
+func unbuiltFailedCollectors(
+	ecs []*flowexport.ExportConfig,
+	failedByKey map[string][]flowexport.ExporterCollectorHealth,
+	publishedKeys map[string]bool,
+) []flowexport.ExporterCollectorHealth {
+	if len(failedByKey) == 0 {
+		return nil
+	}
+	var out []flowexport.ExporterCollectorHealth
+	for _, ec := range ecs {
+		k := flowGroupKey(ec)
+		if publishedKeys[k] {
+			continue
+		}
+		if entries, ok := failedByKey[k]; ok {
+			out = append(out, entries...)
+		}
+	}
+	return out
+}
+
 // flowExportRetryInterval is the cadence of the autonomous retry of a failed
 // flow-exporter build (#9166). It mirrors ipsecRebindRetryInterval (#4899) and
 // probePinRetryInterval (#1895): control-plane cost only (a dial of the
