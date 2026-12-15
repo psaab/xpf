@@ -2471,6 +2471,10 @@ fn conntrack_test_rows_use_only_the_selected_family_fd_17271() {
             !origin_row.cluster_synced,
             "selected-family origin update must clear cluster_synced before refresh"
         );
+        assert_eq!(
+            origin_row.policy_id, 17271,
+            "selected-family policy restamp must store policy_id before refresh (#19860)"
+        );
         let _ = crate::afxdp::bpf_map::refresh_bpf_conntrack_last_seen(
             good_v4, good_v6, &table, &policy, 2_000_000_000, 0, 4096,
         );
@@ -2485,6 +2489,10 @@ fn conntrack_test_rows_use_only_the_selected_family_fd_17271() {
         assert!(!updated.cluster_synced);
         assert_eq!(updated.ingress_zone, 701);
         assert_eq!(updated.egress_zone, 702);
+        assert_eq!(
+            updated.policy_id, metadata.policy_id,
+            "selected-family refresh must write re-resolved policy_id to test row (#19860)"
+        );
 
         assert_eq!(
             crate::afxdp::bpf_map::delete_bpf_conntrack_entry_for_session_result(
@@ -2687,4 +2695,231 @@ fn delete_all_map_keys_reports_scan_and_delete_failures_18696() {
 
     // A negative fd is not a map: nothing to clear, no syscall.
     assert_eq!(clear_bpf_conntrack_maps(-1, -1), Ok((0, 0)));
+}
+
+#[test]
+fn conntrack_test_map_carries_policy_id_through_refresh_reorder_removal_and_restore_19860() {
+    use crate::policy::{DEFAULT_POLICY_SENTINEL_ID, PolicyRuleCounter, parse_policy_state};
+    use crate::protocol::PolicyRuleSnapshot;
+    use rustc_hash::FxHashMap;
+    use std::sync::Arc;
+
+    let mut zone_map = FxHashMap::default();
+    zone_map.insert("trust".to_string(), 1u32);
+    zone_map.insert("untrust".to_string(), 2u32);
+
+    let make_rule = |rule_id: &str, policy_id: u32| PolicyRuleSnapshot {
+        rule_id: rule_id.to_string(),
+        policy_id,
+        name: rule_id.to_string(),
+        from_zone: "trust".to_string(),
+        to_zone: "untrust".to_string(),
+        action: "permit".to_string(),
+        ..PolicyRuleSnapshot::default()
+    };
+
+    let policy_initial = parse_policy_state(
+        "deny",
+        &[make_rule("allow-web", 11), make_rule("allow-other", 12)],
+        &zone_map,
+    );
+    let policy_reordered = parse_policy_state(
+        "deny",
+        &[make_rule("allow-other", 11), make_rule("allow-web", 42)],
+        &zone_map,
+    );
+    let policy_removed = parse_policy_state("deny", &[make_rule("allow-other", 11)], &zone_map);
+
+    let v4_bound_key = SessionKey {
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_TCP,
+        src_ip: IpAddr::V4(Ipv4Addr::new(10, 60, 0, 1)),
+        dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+        src_port: 40001,
+        dst_port: 443,
+        discriminator: crate::session::TunnelDiscriminator::None,
+        routing_domain: 0,
+    };
+    let v4_unbound_key = SessionKey {
+        src_port: 40002,
+        ..v4_bound_key.clone()
+    };
+    let v6_bound_key = SessionKey {
+        addr_family: libc::AF_INET6 as u8,
+        protocol: PROTO_TCP,
+        src_ip: IpAddr::V6("2001:db8:60::1".parse().unwrap()),
+        dst_ip: IpAddr::V6("2001:db8:61::1".parse().unwrap()),
+        src_port: 40003,
+        dst_port: 443,
+        discriminator: crate::session::TunnelDiscriminator::None,
+        routing_domain: 0,
+    };
+    let v6_unbound_key = SessionKey {
+        src_port: 40004,
+        ..v6_bound_key.clone()
+    };
+
+    let mut decision = local_delivery_decision(0);
+    decision.resolution.disposition = ForwardingDisposition::ForwardCandidate;
+    decision.resolution.egress_ifindex = 5;
+    decision.resolution.tx_ifindex = 5;
+    let bound_counter = Arc::new(PolicyRuleCounter::with_rule_id("allow-web"));
+
+    let mut bound_meta = synced_forward_metadata();
+    bound_meta.ingress_zone = 1;
+    bound_meta.egress_zone = 2;
+    bound_meta.policy_id = 11;
+    bound_meta.policy_counter = Some(Arc::clone(&bound_counter));
+
+    let mut unbound_meta = synced_forward_metadata();
+    unbound_meta.ingress_zone = 1;
+    unbound_meta.egress_zone = 2;
+    unbound_meta.policy_id = 77;
+    unbound_meta.policy_counter = None;
+
+    for (bound_key, unbound_key, v4_fd, v6_fd) in [
+        (
+            &v4_bound_key,
+            &v4_unbound_key,
+            CONNTRACK_TEST_MAP_FD,
+            -1,
+        ),
+        (
+            &v6_bound_key,
+            &v6_unbound_key,
+            -1,
+            CONNTRACK_TEST_MAP_FD,
+        ),
+    ] {
+        crate::afxdp::bpf_map::clear_conntrack_rows_for_test();
+        let mut table = SessionTable::new();
+        assert!(table.install_with_protocol_with_origin(
+            bound_key.clone(),
+            decision,
+            bound_meta.clone(),
+            SessionOrigin::ForwardFlow,
+            1_000_000_000,
+            PROTO_TCP,
+            0,
+        ));
+        assert!(table.install_with_protocol_with_origin(
+            unbound_key.clone(),
+            decision,
+            unbound_meta.clone(),
+            SessionOrigin::ForwardFlow,
+            1_000_000_000,
+            PROTO_TCP,
+            0,
+        ));
+        let bound_sid = table.session_id_for(bound_key);
+        let unbound_sid = table.session_id_for(unbound_key);
+
+        assert_eq!(
+            publish_bpf_conntrack_entry(
+                v4_fd,
+                v6_fd,
+                bound_key,
+                decision,
+                &bound_meta,
+                0,
+                0,
+                bound_sid,
+                300,
+                SessionOrigin::ForwardFlow,
+                SESS_STATE_ESTABLISHED,
+            ),
+            ConntrackPublishResult::Written
+        );
+        assert_eq!(
+            publish_bpf_conntrack_entry(
+                v4_fd,
+                v6_fd,
+                unbound_key,
+                decision,
+                &unbound_meta,
+                0,
+                0,
+                unbound_sid,
+                300,
+                SessionOrigin::ForwardFlow,
+                SESS_STATE_ESTABLISHED,
+            ),
+            ConntrackPublishResult::Written
+        );
+
+        // Initial publication stores policy_id on both rows.
+        assert_eq!(conntrack_row_for_test(bound_key).unwrap().policy_id, 11);
+        assert_eq!(conntrack_row_for_test(unbound_key).unwrap().policy_id, 77);
+
+        // Initial policy refresh retains 11 (bound) and 77 (unbound).
+        let _ = refresh_bpf_conntrack_last_seen(
+            v4_fd,
+            v6_fd,
+            &table,
+            &policy_initial,
+            2_000_000_000,
+            0,
+            4096,
+        );
+        assert_eq!(conntrack_row_for_test(bound_key).unwrap().policy_id, 11);
+        assert_eq!(conntrack_row_for_test(unbound_key).unwrap().policy_id, 77);
+
+        // Policy reorder shifts allow-web from 11 -> 42; unbound control stays 77.
+        let _ = refresh_bpf_conntrack_last_seen(
+            v4_fd,
+            v6_fd,
+            &table,
+            &policy_reordered,
+            3_000_000_000,
+            0,
+            4096,
+        );
+        assert_eq!(
+            conntrack_row_for_test(bound_key).unwrap().policy_id,
+            42,
+            "reordered policy_id must be reflected in conntrack test row for {bound_key:?}"
+        );
+        assert_eq!(
+            conntrack_row_for_test(unbound_key).unwrap().policy_id,
+            77,
+            "unbound session must keep frozen policy_id across reorder"
+        );
+
+        // Snapshot at shifted ID 42, delete, restore -> ID 42 returns intact.
+        let snap = snapshot_bpf_conntrack_entry_under_gate(v4_fd, v6_fd, bound_key)
+            .expect("snapshot succeeds")
+            .expect("bound row present");
+        assert_eq!(
+            delete_bpf_conntrack_entry_for_session_result(v4_fd, v6_fd, bound_key, bound_sid),
+            ConntrackDeleteResult::Deleted
+        );
+        assert!(conntrack_row_for_test(bound_key).is_none());
+        assert!(restore_bpf_conntrack_entry_under_gate(v4_fd, v6_fd, &snap));
+        assert_eq!(
+            conntrack_row_for_test(bound_key).unwrap().policy_id,
+            42,
+            "snapshot restore must preserve shifted policy_id"
+        );
+
+        // Rule removal updates bound row to DEFAULT_POLICY_SENTINEL_ID while unbound stays 77.
+        let _ = refresh_bpf_conntrack_last_seen(
+            v4_fd,
+            v6_fd,
+            &table,
+            &policy_removed,
+            4_000_000_000,
+            0,
+            4096,
+        );
+        assert_eq!(
+            conntrack_row_for_test(bound_key).unwrap().policy_id,
+            DEFAULT_POLICY_SENTINEL_ID,
+            "removed rule must refresh bound row policy_id to sentinel for {bound_key:?}"
+        );
+        assert_eq!(
+            conntrack_row_for_test(unbound_key).unwrap().policy_id,
+            77,
+            "unbound session must keep frozen policy_id when rule is removed"
+        );
+    }
 }

@@ -865,6 +865,8 @@ pub(crate) struct ConntrackPublishRecord {
     pub(super) ingress_vlan_id: u16,
     pub(super) ingress_zone: u32,
     pub(super) egress_zone: u32,
+    /// #19860: policy_id mirrored in the conntrack row.
+    pub(super) policy_id: u32,
     pub(super) app_id: u16,
     pub(super) session_id: u64,
     pub(super) cluster_synced: bool,
@@ -1104,6 +1106,7 @@ fn publish_bpf_conntrack_entry_raw(
                 ingress_vlan_id: metadata.ingress_vlan_id,
                 ingress_zone: metadata.ingress_zone,
                 egress_zone: metadata.egress_zone,
+                policy_id: metadata.policy_id,
                 app_id,
                 session_id,
                 cluster_synced: origin.is_cluster_synced_origin(),

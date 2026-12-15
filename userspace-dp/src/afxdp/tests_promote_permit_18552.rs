@@ -533,6 +533,7 @@ fn seeded_fixture_with(
         ingress_vlan_id: 0,
         ingress_zone: fx.original.metadata.ingress_zone,
         egress_zone: fx.original.metadata.egress_zone,
+        policy_id: fx.original.metadata.policy_id,
         app_id: 0,
         session_id: SEED_SESSION_ID,
         cluster_synced: true,
