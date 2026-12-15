@@ -813,16 +813,7 @@ pub(super) fn stage_lb_intercept(
                     );
                     return true;
                 }
-                lb.advance_reverse_dnat_v4(
-                    routing_domain,
-                    src_v4,
-                    dst_v4,
-                    flow.forward_key.src_port,
-                    flow.forward_key.dst_port,
-                    proto,
-                    tcp_flags,
-                    now_ns,
-                );
+                let _ = lb.advance_reverse_dnat_v4(rev.receipt, tcp_flags, now_ns);
                 let wire_len = wire.buf.len();
                 let pooled = redirect_pool::PooledBuffer::new(wire.buf, wire_len);
                 let ingress_source = match owned_packet_frame.take() {
@@ -1332,16 +1323,7 @@ pub(super) fn stage_lb_intercept(
                     );
                     return true;
                 }
-                lb.advance_reverse_dnat_v6(
-                    routing_domain,
-                    src_v6,
-                    dst_v6,
-                    flow.forward_key.src_port,
-                    flow.forward_key.dst_port,
-                    proto,
-                    tcp_flags,
-                    now_ns,
-                );
+                let _ = lb.advance_reverse_dnat_v6(rev.receipt, tcp_flags, now_ns);
                 let wire_len = wire.buf.len();
                 let pooled = redirect_pool::PooledBuffer::new(wire.buf, wire_len);
                 let ingress_source = match owned_packet_frame.take() {

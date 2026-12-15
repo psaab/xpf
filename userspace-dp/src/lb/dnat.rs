@@ -96,6 +96,72 @@ fn idle_limit_for(proto: u8, state: LbDnatTcpState) -> u64 {
     }
 }
 
+/// Monotonic relaxed timestamp touch: concurrent worker skew can never move
+/// `last_seen_ns` backwards within an entry incarnation (#19856).
+#[inline(always)]
+fn touch_last_seen_monotonic(last_seen_ns: &AtomicU64, now_ns: u64) {
+    if last_seen_ns.load(Ordering::Relaxed) < now_ns {
+        last_seen_ns.fetch_max(now_ns, Ordering::Relaxed);
+    }
+}
+
+/// Retry-safe monotone promotion to `Closing` while keeping `Reset` terminal
+/// (#19857). A concurrent `Replied -> Established` ACK promotion between FIN's
+/// load and CAS causes a retry that promotes `Established -> Closing`.
+#[inline(always)]
+fn promote_tcp_state_to_closing(state: &AtomicU8) {
+    promote_tcp_state_to_closing_with_hook(state, || {});
+}
+
+#[inline(always)]
+fn promote_tcp_state_to_closing_with_hook<F: FnMut()>(state: &AtomicU8, mut after_load: F) {
+    let mut cur = state.load(Ordering::Relaxed);
+    while cur < LbDnatTcpState::Closing as u8 {
+        after_load();
+        match state.compare_exchange_weak(
+            cur,
+            LbDnatTcpState::Closing as u8,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+#[inline(always)]
+fn advance_tcp_state_forward(state: &AtomicU8, tcp_flags: u8) {
+    if (tcp_flags & TCP_FLAG_RST) != 0 {
+        state.fetch_max(LbDnatTcpState::Reset as u8, Ordering::Relaxed);
+    } else if (tcp_flags & TCP_FLAG_FIN) != 0 {
+        promote_tcp_state_to_closing(state);
+    } else if (tcp_flags & TCP_FLAG_ACK) != 0 {
+        let _ = state.compare_exchange(
+            LbDnatTcpState::Replied as u8,
+            LbDnatTcpState::Established as u8,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+#[inline(always)]
+fn advance_tcp_state_reverse(state: &AtomicU8, tcp_flags: u8) {
+    if (tcp_flags & TCP_FLAG_RST) != 0 {
+        state.fetch_max(LbDnatTcpState::Reset as u8, Ordering::Relaxed);
+    } else if (tcp_flags & TCP_FLAG_FIN) != 0 {
+        promote_tcp_state_to_closing(state);
+    } else {
+        let _ = state.compare_exchange(
+            LbDnatTcpState::New as u8,
+            LbDnatTcpState::Replied as u8,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+}
+
 #[inline(always)]
 fn pat_candidate_port(orig_port: u16, client_salt: u32, step: u32) -> u16 {
     if step == 0 {
@@ -183,57 +249,17 @@ impl DnatReverseEntryV4 {
     #[inline(always)]
     fn advance_forward(&self, proto: u8, tcp_flags: u8, now_ns: u64) {
         if proto == PROTO_TCP {
-            if (tcp_flags & TCP_FLAG_RST) != 0 {
-                self.state
-                    .store(LbDnatTcpState::Reset as u8, Ordering::Relaxed);
-            } else if (tcp_flags & TCP_FLAG_FIN) != 0 {
-                let cur = self.state.load(Ordering::Relaxed);
-                if cur != LbDnatTcpState::Reset as u8 {
-                    let _ = self.state.compare_exchange(
-                        cur,
-                        LbDnatTcpState::Closing as u8,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    );
-                }
-            } else if (tcp_flags & TCP_FLAG_ACK) != 0 {
-                let _ = self.state.compare_exchange(
-                    LbDnatTcpState::Replied as u8,
-                    LbDnatTcpState::Established as u8,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                );
-            }
+            advance_tcp_state_forward(&self.state, tcp_flags);
         }
-        self.last_seen_ns.store(now_ns, Ordering::Relaxed);
+        touch_last_seen_monotonic(&self.last_seen_ns, now_ns);
     }
 
     #[inline(always)]
     fn advance_reverse(&self, proto: u8, tcp_flags: u8, now_ns: u64) {
         if proto == PROTO_TCP {
-            if (tcp_flags & TCP_FLAG_RST) != 0 {
-                self.state
-                    .store(LbDnatTcpState::Reset as u8, Ordering::Relaxed);
-            } else if (tcp_flags & TCP_FLAG_FIN) != 0 {
-                let cur = self.state.load(Ordering::Relaxed);
-                if cur != LbDnatTcpState::Reset as u8 {
-                    let _ = self.state.compare_exchange(
-                        cur,
-                        LbDnatTcpState::Closing as u8,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    );
-                }
-            } else {
-                let _ = self.state.compare_exchange(
-                    LbDnatTcpState::New as u8,
-                    LbDnatTcpState::Replied as u8,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                );
-            }
+            advance_tcp_state_reverse(&self.state, tcp_flags);
         }
-        self.last_seen_ns.store(now_ns, Ordering::Relaxed);
+        touch_last_seen_monotonic(&self.last_seen_ns, now_ns);
     }
 }
 
@@ -323,57 +349,17 @@ impl DnatReverseEntryV6 {
     #[inline(always)]
     fn advance_forward(&self, proto: u8, tcp_flags: u8, now_ns: u64) {
         if proto == PROTO_TCP {
-            if (tcp_flags & TCP_FLAG_RST) != 0 {
-                self.state
-                    .store(LbDnatTcpState::Reset as u8, Ordering::Relaxed);
-            } else if (tcp_flags & TCP_FLAG_FIN) != 0 {
-                let cur = self.state.load(Ordering::Relaxed);
-                if cur != LbDnatTcpState::Reset as u8 {
-                    let _ = self.state.compare_exchange(
-                        cur,
-                        LbDnatTcpState::Closing as u8,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    );
-                }
-            } else if (tcp_flags & TCP_FLAG_ACK) != 0 {
-                let _ = self.state.compare_exchange(
-                    LbDnatTcpState::Replied as u8,
-                    LbDnatTcpState::Established as u8,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                );
-            }
+            advance_tcp_state_forward(&self.state, tcp_flags);
         }
-        self.last_seen_ns.store(now_ns, Ordering::Relaxed);
+        touch_last_seen_monotonic(&self.last_seen_ns, now_ns);
     }
 
     #[inline(always)]
     fn advance_reverse(&self, proto: u8, tcp_flags: u8, now_ns: u64) {
         if proto == PROTO_TCP {
-            if (tcp_flags & TCP_FLAG_RST) != 0 {
-                self.state
-                    .store(LbDnatTcpState::Reset as u8, Ordering::Relaxed);
-            } else if (tcp_flags & TCP_FLAG_FIN) != 0 {
-                let cur = self.state.load(Ordering::Relaxed);
-                if cur != LbDnatTcpState::Reset as u8 {
-                    let _ = self.state.compare_exchange(
-                        cur,
-                        LbDnatTcpState::Closing as u8,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    );
-                }
-            } else {
-                let _ = self.state.compare_exchange(
-                    LbDnatTcpState::New as u8,
-                    LbDnatTcpState::Replied as u8,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                );
-            }
+            advance_tcp_state_reverse(&self.state, tcp_flags);
         }
-        self.last_seen_ns.store(now_ns, Ordering::Relaxed);
+        touch_last_seen_monotonic(&self.last_seen_ns, now_ns);
     }
 }
 
@@ -395,6 +381,23 @@ pub(crate) struct DnatForwardRecord {
     pub(crate) translated_sport: Option<u16>,
 }
 
+/// Generation-bound receipt returned by `peek_reverse_v4` and consumed by
+/// `advance_reverse_v4` so a delayed reverse completion never mutates a
+/// replacement incarnation installed under the same reverse key (#19858).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DnatReverseReceiptV4 {
+    key: DnatReverseKeyV4,
+    generation: u64,
+}
+
+/// Generation-bound receipt returned by `peek_reverse_v6` and consumed by
+/// `advance_reverse_v6` (#19858).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DnatReverseReceiptV6 {
+    key: DnatReverseKeyV6,
+    generation: u64,
+}
+
 /// Return-path translation result for IPv4 DNAT.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DnatReverseMatchV4 {
@@ -404,6 +407,7 @@ pub(crate) struct DnatReverseMatchV4 {
     /// Original client port to restore on destination port (`None` = unchanged).
     pub(crate) orig_client_port: Option<u16>,
     pub(crate) redundancy_group: i32,
+    pub(crate) receipt: DnatReverseReceiptV4,
 }
 
 /// Return-path translation result for IPv6 DNAT.
@@ -414,6 +418,7 @@ pub(crate) struct DnatReverseMatchV6 {
     pub(crate) orig_client_ip: Option<Ipv6Addr>,
     pub(crate) orig_client_port: Option<u16>,
     pub(crate) redundancy_group: i32,
+    pub(crate) receipt: DnatReverseReceiptV6,
 }
 
 #[repr(align(64))]
@@ -780,19 +785,32 @@ impl LbDnatStore {
             orig_client_ip: entry.orig_client_ip,
             orig_client_port: (entry.orig_client_port != 0).then_some(entry.orig_client_port),
             redundancy_group: entry.redundancy_group,
+            receipt: DnatReverseReceiptV4 {
+                key,
+                generation: entry.generation,
+            },
         })
     }
 
     /// Advance TCP state and refresh `last_seen_ns` for a reverse IPv4 DNAT session
-    /// under a shared `RwLock::read()` lock (call after ACL/HA/rewrite checks succeed).
-    pub(crate) fn advance_reverse_v4(&self, key: DnatReverseKeyV4, tcp_flags: u8, now_ns: u64) {
-        let shard = &self.shards_v4[key.shard_idx()];
+    /// under a shared `RwLock::read()` lock only if the peeked generation still
+    /// matches the live entry (#19858).
+    pub(crate) fn advance_reverse_v4(
+        &self,
+        receipt: DnatReverseReceiptV4,
+        tcp_flags: u8,
+        now_ns: u64,
+    ) -> bool {
+        let shard = &self.shards_v4[receipt.key.shard_idx()];
         let r = shard.map.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = r.get(&key)
-            && !entry.is_expired(key.proto, now_ns)
+        if let Some(entry) = r.get(&receipt.key)
+            && entry.generation == receipt.generation
+            && !entry.is_expired(receipt.key.proto, now_ns)
         {
-            entry.advance_reverse(key.proto, tcp_flags, now_ns);
+            entry.advance_reverse(receipt.key.proto, tcp_flags, now_ns);
+            return true;
         }
+        false
     }
 
     /// Lookup and refresh a reverse backend->client DNAT session (IPv4).
@@ -817,6 +835,10 @@ impl LbDnatStore {
             orig_client_ip: entry.orig_client_ip,
             orig_client_port: (entry.orig_client_port != 0).then_some(entry.orig_client_port),
             redundancy_group: entry.redundancy_group,
+            receipt: DnatReverseReceiptV4 {
+                key,
+                generation: entry.generation,
+            },
         })
     }
 
@@ -1012,19 +1034,32 @@ impl LbDnatStore {
             orig_client_ip: entry.orig_client_ip,
             orig_client_port: (entry.orig_client_port != 0).then_some(entry.orig_client_port),
             redundancy_group: entry.redundancy_group,
+            receipt: DnatReverseReceiptV6 {
+                key,
+                generation: entry.generation,
+            },
         })
     }
 
     /// Advance TCP state and refresh `last_seen_ns` for a reverse IPv6 DNAT session
-    /// under a shared `RwLock::read()` lock.
-    pub(crate) fn advance_reverse_v6(&self, key: DnatReverseKeyV6, tcp_flags: u8, now_ns: u64) {
-        let shard = &self.shards_v6[key.shard_idx()];
+    /// under a shared `RwLock::read()` lock only if the peeked generation still
+    /// matches the live entry (#19858).
+    pub(crate) fn advance_reverse_v6(
+        &self,
+        receipt: DnatReverseReceiptV6,
+        tcp_flags: u8,
+        now_ns: u64,
+    ) -> bool {
+        let shard = &self.shards_v6[receipt.key.shard_idx()];
         let r = shard.map.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = r.get(&key)
-            && !entry.is_expired(key.proto, now_ns)
+        if let Some(entry) = r.get(&receipt.key)
+            && entry.generation == receipt.generation
+            && !entry.is_expired(receipt.key.proto, now_ns)
         {
-            entry.advance_reverse(key.proto, tcp_flags, now_ns);
+            entry.advance_reverse(receipt.key.proto, tcp_flags, now_ns);
+            return true;
         }
+        false
     }
 
     /// Lookup and refresh a reverse backend->client DNAT session (IPv6).
@@ -1049,6 +1084,10 @@ impl LbDnatStore {
             orig_client_ip: entry.orig_client_ip,
             orig_client_port: (entry.orig_client_port != 0).then_some(entry.orig_client_port),
             redundancy_group: entry.redundancy_group,
+            receipt: DnatReverseReceiptV6 {
+                key,
+                generation: entry.generation,
+            },
         })
     }
 
@@ -1259,3 +1298,7 @@ impl LbDnatStore {
             + self.active_v6.load(Ordering::Relaxed) as usize
     }
 }
+
+#[cfg(test)]
+#[path = "dnat_concurrency_19856_tests.rs"]
+mod concurrency_tests;

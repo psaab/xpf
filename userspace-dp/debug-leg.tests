@@ -2972,6 +2972,9 @@ xpf-userspace-dp	fragment_overlap::tests::nat64_protocols_do_not_union_completio
 xpf-userspace-dp	fragment_overlap::tests::nat64_tcp_udp_trains_with_colliding_truncated_ids_complete_10861
 xpf-userspace-dp	fragment_overlap::tests::post_nat_sender_quota_is_per_tenant_14127
 xpf-userspace-dp	fragment_overlap::tests::translated_key_nat64_truncation_collision_9950
+xpf-userspace-dp	lb::dnat::concurrency_tests::dnat_raced_ack_cannot_erase_fin_and_reset_remains_terminal_v4_and_v6_19857
+xpf-userspace-dp	lb::dnat::concurrency_tests::dnat_stale_reverse_completion_cannot_mutate_replacement_generation_v4_and_v6_19858
+xpf-userspace-dp	lb::dnat::concurrency_tests::dnat_timestamp_update_is_monotonic_across_worker_skew_v4_and_v6_19856
 xpf-userspace-dp	lb::tests::dnat_snat_collision_allocates_pat_port_without_hijacking_client_a
 xpf-userspace-dp	lb::tests::dnat_snat_pat_port_stable_after_earlier_slot_expires
 xpf-userspace-dp	lb::tests::stateful_dnat_v4_v6_packet_rewrite_reverse_and_stickiness_across_churn

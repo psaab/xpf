@@ -39,7 +39,7 @@ use std::sync::{Arc, Mutex};
 
 pub(crate) use dnat::{
     DnatForwardKeyV4, DnatForwardKeyV6, DnatReverseKeyV4, DnatReverseKeyV6, DnatReverseMatchV4,
-    DnatReverseMatchV6, LbDnatStore,
+    DnatReverseMatchV6, DnatReverseReceiptV4, DnatReverseReceiptV6, LbDnatStore,
 };
 pub(crate) use flow_cache::{LbFlowKeyV4, LbFlowKeyV6, WorkerLbFlowCache};
 pub(crate) use maglev::{
@@ -861,29 +861,16 @@ impl LbEngine {
         self.dnat.peek_reverse_v4(rkey, now_ns)
     }
 
-    /// Commit IPv4 reverse DNAT state transition and timestamp after ACL/HA/rewrite pass.
+    /// Commit IPv4 reverse DNAT state transition and timestamp after ACL/HA/rewrite pass,
+    /// fenced by the peeked generation receipt (#19858).
     #[inline]
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn advance_reverse_dnat_v4(
         &self,
-        routing_domain: u32,
-        src_ip: Ipv4Addr,
-        dst_ip: Ipv4Addr,
-        src_port: u16,
-        dst_port: u16,
-        proto: u8,
+        receipt: DnatReverseReceiptV4,
         tcp_flags: u8,
         now_ns: u64,
-    ) {
-        let rkey = DnatReverseKeyV4 {
-            routing_domain,
-            proto,
-            backend_ip: u32::from(src_ip),
-            client_ip: u32::from(dst_ip),
-            backend_port: src_port,
-            client_port: dst_port,
-        };
-        self.dnat.advance_reverse_v4(rkey, tcp_flags, now_ns);
+    ) -> bool {
+        self.dnat.advance_reverse_v4(receipt, tcp_flags, now_ns)
     }
 
     /// Hot-path IPv4 reverse DNAT lookup (test convenience combining peek + advance).
@@ -1138,29 +1125,16 @@ impl LbEngine {
         self.dnat.peek_reverse_v6(rkey, now_ns)
     }
 
-    /// Commit IPv6 reverse DNAT state transition and timestamp after ACL/HA/rewrite pass.
+    /// Commit IPv6 reverse DNAT state transition and timestamp after ACL/HA/rewrite pass,
+    /// fenced by the peeked generation receipt (#19858).
     #[inline]
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn advance_reverse_dnat_v6(
         &self,
-        routing_domain: u32,
-        src_ip: Ipv6Addr,
-        dst_ip: Ipv6Addr,
-        src_port: u16,
-        dst_port: u16,
-        proto: u8,
+        receipt: DnatReverseReceiptV6,
         tcp_flags: u8,
         now_ns: u64,
-    ) {
-        let rkey = DnatReverseKeyV6 {
-            routing_domain,
-            proto,
-            backend_ip: src_ip.octets(),
-            client_ip: dst_ip.octets(),
-            backend_port: src_port,
-            client_port: dst_port,
-        };
-        self.dnat.advance_reverse_v6(rkey, tcp_flags, now_ns);
+    ) -> bool {
+        self.dnat.advance_reverse_v6(receipt, tcp_flags, now_ns)
     }
 
     /// Hot-path IPv6 reverse DNAT lookup (test convenience combining peek + advance).
