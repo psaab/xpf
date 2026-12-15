@@ -24,7 +24,7 @@ func (m *Manager) RuntimeStatusSnapshot() (running map[string]VRRPEvent, unbuilt
 			VIPs:              vi.vipsSnapshot(),
 			EffectivePriority: effective,
 			TrackDown:         trackDown,
-			VIPDiverged:       vi.vipDiverged.Load() || vi.vipUpdateDiverged.Load(),
+			VIPDiverged:       vi.isVIPDiverged(),
 			VIPUpdateFailures: vi.vipUpdateFailures.Load(),
 		}
 		running[StateKey(ev.Interface, ev.GroupID, ev.Family)] = ev

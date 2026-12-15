@@ -110,62 +110,19 @@ func validateInstanceFamily(inst *Instance) error {
 	return nil
 }
 
-// vipClaimKey identifies one canonical VIP claim: resolved interface plus
-// the VIP's own address family and canonical host identity (#14407).
-type vipClaimKey struct {
-	iface  string
-	family string
-	host   string
-}
-
-// vipClaimKeyFor returns the claim key for one VIP string, or false when the
-// VIP does not parse (left to the existing parse-error paths).
-func vipClaimKeyFor(iface, vip string) (vipClaimKey, bool) {
-	host, family, ok := parseVIPIdentity(vip)
-	if !ok {
-		return vipClaimKey{}, false
-	}
-	return vipClaimKey{iface: iface, family: family, host: host}, true
-}
-
-// parseVIPIdentity canonicalizes a VIP to its host identity and family.
-// CIDR and bare spellings of the same host collide; different prefixes on
-// the same host also collide, because both elections would install the
-// same host address. The parse is config.ParseVRRPVIP (#17150).
-func parseVIPIdentity(vip string) (host, family string, ok bool) {
-	p, ok := config.ParseVRRPVIP(vip)
-	if !ok {
-		return "", "", false
-	}
-	family = "inet6"
-	if p.Addr().Is4() {
-		family = "inet"
-	}
-	return p.Addr().String(), family, true
-}
-
-// secondVIPClaimant reports whether inst claims a VIP already claimed by a
-// DIFFERENT instance key. It returns the conflicting VIP spelling and the
-// first claimant's key.
-func secondVIPClaimant(claims map[vipClaimKey]instanceKey, self instanceKey, inst *Instance) (string, instanceKey, bool) {
-	for _, vip := range inst.VirtualAddresses {
-		ck, ok := vipClaimKeyFor(inst.Interface, vip)
-		if !ok {
-			continue
-		}
-		if first, exists := claims[ck]; exists && first != self {
-			return vip, first, true
-		}
-	}
-	return "", instanceKey{}, false
-}
-
 // isRethInstance distinguishes the implicit cluster/RETH state machines from
 // generic standalone VRRP. CollectRethInstances deliberately leaves Family
 // empty; CollectInstances always assigns inet/inet6. Cluster control methods
 // must not commandeer a valid standalone VRID that happens to equal 100+RG.
 func isRethInstance(inst Instance) bool {
 	return inst.Family == ""
+}
+
+// isReth reports whether vi is a RETH-backed instance by reading only its
+// immutable Family identity field without copying mutable cfg fields such as
+// Priority (#19898).
+func (vi *vrrpInstance) isReth() bool {
+	return vi.cfg.Family == ""
 }
 
 // Manager manages all VRRP instances.
@@ -249,6 +206,14 @@ type Manager struct {
 	// Guarded by mu.
 	unbuiltDesired map[instanceKey]string
 
+	// pendingRebind tracks live instance keys whose interface ifindex drifted
+	// from the bound socket's ifindex and whose rebind has not yet completed
+	// (nor has the original ifindex been re-verified). Stored as typed state
+	// independent of diagnostic wording in unbuiltDesired so any replacement
+	// failure (resolve, MTU capacity, socket open) persists across subsequent
+	// transient probe failures (#19899). Guarded by mu.
+	pendingRebind map[instanceKey]string
+
 	// resolveLinkName maps a kernel ifindex to its current link NAME. The
 	// addr-watcher (#2707) calls it ONLY on a cached-ifindex miss — when an
 	// address event arrives for an ifindex no instance is bound to. A
@@ -295,6 +260,7 @@ func NewManager() *Manager {
 	return &Manager{
 		instances:          make(map[instanceKey]*vrrpInstance),
 		unbuiltDesired:     make(map[instanceKey]string),
+		pendingRebind:      make(map[instanceKey]string),
 		eventCh:            make(chan VRRPEvent, 256),
 		watcherStop:        make(chan struct{}),
 		linkNames:          make(map[int]string),
@@ -375,6 +341,7 @@ func (m *Manager) Stop() {
 	// must not report stale un-built keys as un-ready across a Stop()/Start()
 	// reuse; the next UpdateInstances recomputes it wholesale.
 	m.unbuiltDesired = make(map[instanceKey]string)
+	m.pendingRebind = make(map[instanceKey]string)
 	// Capture a CONSISTENT once/channel pair (and the channel) under the lock
 	// so the close below operates on a matched generation. This keeps the
 	// realistic sequential reuse correct: Stop() closes generation N's
@@ -715,6 +682,7 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 		slog.Info("vrrp: removing instance", "key", vi.key())
 		vi.stop()
 		delete(m.instances, key)
+		delete(m.pendingRebind, key)
 	}
 
 	// buildFailReason records, per desired key, why its state is not yet
@@ -723,10 +691,27 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 	// even when build-before-teardown retained an old instance in the map.
 	buildFailReason := make(map[instanceKey]string)
 
+	// #19895: coordinate cross-group VIP moves before running per-instance
+	// updates. Withdrawing transferred VIPs from their former owners first
+	// prevents destination-before-source ordering from accepting EEXIST and
+	// then having the source delete the VIP from the kernel.
+	withdrawFailed, rebindSources := m.withdrawTransferredVIPsLocked(desiredMap, buildFailReason)
+	liveVIPs := buildLiveVIPIndex(m.instances)
+	desiredKeys := sortedDesiredKeys(desiredMap, rebindSources)
+
 	// Add or update instances.
-	for key, inst := range desiredMap {
+	for _, key := range desiredKeys {
+		inst := desiredMap[key]
 		existing, ok := m.instances[key]
 		ifindexChanged := false
+		allowedVIPs, blockedVIP, blocker := liveVIPs.partitionDesired(key, inst.Interface, inst.VirtualAddresses)
+		transferBlocked := blockedVIP != ""
+		targetVIPs := inst.VirtualAddresses
+		if transferBlocked {
+			targetVIPs = allowedVIPs
+			buildFailReason[key] = formatVIPTransferPendingReason(blockedVIP, blocker)
+		}
+		sourceWithdrawErr := withdrawFailed[key]
 		if ok {
 			// #2294: detect ifindex drift on an otherwise-unchanged
 			// instance. The per-instance AF_PACKET / raw / IPv6 sockets are
@@ -759,15 +744,18 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 			if probeErr == nil {
 				probeMTU = ifaceMTU(probe)
 			}
-			if probeErr == nil && probe.Index != existing.iface.Index {
-				ifindexChanged = true
-			} else if probeErr != nil {
-				// Once a drifted socket was observed, a later transient
-				// probe failure cannot erase that unresolved rebind from readiness.
-				if reason := m.unbuiltDesired[key]; strings.HasPrefix(reason, "ifindex rebind failed:") {
+			if probeErr == nil {
+				if probe.Index != existing.iface.Index {
 					ifindexChanged = true
-					buildFailReason[key] = reason
+					m.setPendingRebindLocked(key, "")
+				} else {
+					delete(m.pendingRebind, key)
 				}
+			} else if m.hasPendingRebindLocked(key) {
+				// #19899: once a drifted socket was observed, a later transient
+				// probe failure cannot erase that unresolved rebind from readiness,
+				// regardless of which replacement failure wording preceded it.
+				ifindexChanged = true
 			}
 
 			// Check if config changed (and the live ifindex is unchanged).
@@ -779,14 +767,14 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 			// reth-advertise-interval or gratuitous-arp-count is silently dropped
 			// until an unrelated restart (#5087).
 			existingVIPs := existing.vipsSnapshot()
-			vipSetChanged := !vipsEqual(existingVIPs, inst.VirtualAddresses)
+			vipSetChanged := !vipsEqual(existingVIPs, targetVIPs)
 			vipUpdateBlocked := false
-			if !ifindexChanged && vipSetChanged {
+			if !ifindexChanged && vipSetChanged && sourceWithdrawErr == "" {
 				effectiveMTU := probeMTU
 				if effectiveMTU <= 0 {
 					effectiveMTU = existing.getIfaceMTU()
 				}
-				if err := checkAdvertCapacityForMTU(inst.VirtualAddresses, effectiveMTU); err != nil {
+				if err := checkAdvertCapacityForMTU(targetVIPs, effectiveMTU); err != nil {
 					slog.Warn("vrrp: retaining instance for desired VIP set exceeding interface MTU",
 						"key", existing.key(), "mtu", effectiveMTU, "err", err)
 					buildFailReason[key] = fmt.Sprintf(
@@ -799,21 +787,49 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 			// changes pass probeMTU into updateVIPsWithMTU so simultaneous MTU
 			// drop + VIP shrink uses deleteFirst cleanly). Also retain any
 			// existing advertCapacityErr during transient resolveIface misses.
-			if !ifindexChanged && (!vipSetChanged || vipUpdateBlocked) {
+			if !ifindexChanged && (!vipSetChanged || vipUpdateBlocked || sourceWithdrawErr != "") {
 				m.refreshExistingInstanceMTU(existing, key, probeMTU, buildFailReason)
 			}
-			existingPreempt, existingDesiredPreempt := existing.preemptSnapshot()
+			// #19900: when reconciliation proves desired VIP equality on a
+			// healthy instance (e.g., exact revert after a failed family-socket
+			// or netlink edit), clear current update divergence while keeping
+			// historical failure counts and independent kernel/BACKUP flags.
+			if !ifindexChanged && !vipSetChanged && !transferBlocked && sourceWithdrawErr == "" &&
+				existing.getAdvertCapacityErr() == nil {
+				if existing.vipUpdateDiverged.Swap(false) {
+					existing.emitEvent()
+				}
+			}
+			// #19896: retry any MASTER reconcileVIP repair debt even when the
+			// desired config has not changed.
+			if !ifindexChanged && existing.hasReconcileRepairDebt() &&
+				(!vipSetChanged || vipUpdateBlocked || sourceWithdrawErr != "") {
+				if err := existing.retryReconcileVIPRepair(); err != nil {
+					if _, already := buildFailReason[key]; !already {
+						buildFailReason[key] = err.Error()
+					}
+				}
+			}
+			// #19898: snapshot mutable scalar cfg fields under vi.mu.RLock so
+			// comparison and logging never race commitPendingResign's write to
+			// cfg.Priority under vi.mu.
+			snap := existing.configSnapshot()
 			expectedEffectivePreempt := inst.Preempt && !m.syncHold
 			if !ifindexChanged &&
-				existing.cfg.Priority == inst.Priority &&
-				existingPreempt == expectedEffectivePreempt &&
-				existingDesiredPreempt == inst.Preempt &&
-				existing.cfg.PreemptHoldTime == inst.PreemptHoldTime &&
-				existing.cfg.AdvertiseInterval == inst.AdvertiseInterval &&
-				existing.cfg.GARPCount == inst.GARPCount &&
-				existing.cfg.TrackInterface == inst.TrackInterface &&
-				existing.cfg.TrackPriorityCost == inst.TrackPriorityCost &&
-				(!vipSetChanged || vipUpdateBlocked) {
+				snap.priority == inst.Priority &&
+				snap.preempt == expectedEffectivePreempt &&
+				snap.desiredPreempt == inst.Preempt &&
+				snap.preemptHoldTime == inst.PreemptHoldTime &&
+				snap.advertiseInterval == inst.AdvertiseInterval &&
+				snap.garpCount == inst.GARPCount &&
+				snap.trackInterface == inst.TrackInterface &&
+				snap.trackPriorityCost == inst.TrackPriorityCost &&
+				(!vipSetChanged || vipUpdateBlocked || sourceWithdrawErr != "") {
+				if transferBlocked {
+					if !existing.vipUpdateDiverged.Swap(true) {
+						existing.emitEvent()
+					}
+				}
 				continue // No change (or blocked VIP edit with no scalar change).
 			}
 			// Config changes on a bound interface update in place. In
@@ -826,9 +842,9 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 			// last VIP.
 			if !ifindexChanged {
 				vipSocketsReady := true
-				if vipSetChanged && !vipUpdateBlocked {
+				if sourceWithdrawErr == "" && vipSetChanged && !vipUpdateBlocked {
 					oldV4, oldV6 := vipFamiliesIn(existingVIPs)
-					newV4, newV6 := vipFamiliesIn(inst.VirtualAddresses)
+					newV4, newV6 := vipFamiliesIn(targetVIPs)
 					if (newV4 && !oldV4) || (newV6 && !oldV6) {
 						ensure := m.ensureVIPFamilySockets
 						if ensure == nil {
@@ -836,7 +852,7 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 								return vi.ensureVIPFamilySockets(vips)
 							}
 						}
-						if err := ensure(existing, inst.VirtualAddresses); err != nil {
+						if err := ensure(existing, targetVIPs); err != nil {
 							slog.Warn("vrrp: failed to open newly configured VIP family; keeping existing set",
 								"key", existing.key(), "err", err)
 							existing.vipUpdateFailures.Add(1)
@@ -847,8 +863,8 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 					}
 				}
 				slog.Info("vrrp: in-place config update", "key", existing.key(),
-					"old_pri", existing.cfg.Priority, "new_pri", inst.Priority)
-				trackIfaceChanged := existing.cfg.TrackInterface != inst.TrackInterface
+					"old_pri", snap.priority, "new_pri", inst.Priority)
+				trackIfaceChanged := snap.trackInterface != inst.TrackInterface
 				instCfg := *inst
 				if m.syncHold {
 					instCfg.Preempt = false
@@ -861,14 +877,34 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 				if trackIfaceChanged {
 					m.seedTrackState(existing, inst.TrackInterface)
 				}
-				if vipSetChanged && !vipUpdateBlocked && vipSocketsReady {
-					if err := existing.updateVIPsWithMTU(inst.VirtualAddresses, probeMTU); err != nil {
+				if sourceWithdrawErr == "" && vipSetChanged && !vipUpdateBlocked && vipSocketsReady {
+					if err := existing.updateVIPsWithMTU(targetVIPs, probeMTU); err != nil {
 						slog.Warn("vrrp: VIP set updated with kernel truth; reconcile will retry incomplete actuation",
 							"key", existing.key(), "err", err)
 						buildFailReason[key] = err.Error()
 					}
-				} else if vipSetChanged && !vipUpdateBlocked && !vipSocketsReady {
+					liveVIPs.replace(key, inst.Interface, existing.vipsSnapshot())
+					if existing.hasReconcileRepairDebt() {
+						if err := existing.retryReconcileVIPRepair(); err != nil {
+							if _, already := buildFailReason[key]; !already {
+								buildFailReason[key] = err.Error()
+							}
+						}
+					}
+				} else if sourceWithdrawErr == "" && vipSetChanged && !vipUpdateBlocked && !vipSocketsReady {
 					m.refreshExistingInstanceMTU(existing, key, probeMTU, buildFailReason)
+					if existing.hasReconcileRepairDebt() {
+						if err := existing.retryReconcileVIPRepair(); err != nil {
+							if _, already := buildFailReason[key]; !already {
+								buildFailReason[key] = err.Error()
+							}
+						}
+					}
+				}
+				if transferBlocked {
+					if !existing.vipUpdateDiverged.Swap(true) {
+						existing.emitEvent()
+					}
 				}
 				continue
 			}
@@ -883,6 +919,13 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 			// instance is only stopped+replaced on a fully-built replacement.
 			slog.Info("vrrp: restarting instance (ifindex changed)",
 				"key", existing.key(), "old_ifindex", existing.iface.Index)
+		}
+
+		if transferBlocked {
+			// Another live instance still holds a VIP claimed by this
+			// desired instance (#19895); defer build/replacement until source
+			// withdrawal succeeds.
+			continue
 		}
 
 		// Build the (possibly replacement) instance. On ANY build failure we
@@ -906,6 +949,7 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 			reason := fmt.Sprintf("interface %q resolve failed: %v", inst.Interface, err)
 			if ok && ifindexChanged {
 				reason = "ifindex rebind failed: " + reason
+				m.setPendingRebindLocked(key, reason)
 			}
 			buildFailReason[key] = reason
 			continue
@@ -914,9 +958,14 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 			slog.Warn("vrrp: skipping instance whose virtual addresses exceed interface MTU",
 				"interface", inst.Interface, "group_id", inst.GroupID,
 				"mtu", ifaceMTU(iface), "vip_count", len(inst.VirtualAddresses), "err", err)
-			buildFailReason[key] = fmt.Sprintf(
+			reason := fmt.Sprintf(
 				"virtual addresses cannot produce an unfragmented advertisement on %s (MTU %d): %v",
 				inst.Interface, ifaceMTU(iface), err)
+			if ok && ifindexChanged {
+				reason = "ifindex rebind failed: " + reason
+				m.setPendingRebindLocked(key, reason)
+			}
+			buildFailReason[key] = reason
 			continue
 		}
 
@@ -966,6 +1015,7 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 			reason := fmt.Sprintf("interface %q socket open failed: %v", inst.Interface, err)
 			if ok && ifindexChanged {
 				reason = "ifindex rebind failed: " + reason
+				m.setPendingRebindLocked(key, reason)
 			}
 			buildFailReason[key] = reason
 			continue
@@ -981,7 +1031,9 @@ func (m *Manager) UpdateInstances(desired []*Instance) error {
 		}
 		m.instances[key] = vi
 		m.runInstance(vi)
+		delete(m.pendingRebind, key)
 		delete(buildFailReason, key)
+		liveVIPs.replace(key, inst.Interface, vi.vipsSnapshot())
 	}
 
 	// #5641: a desired key is ready only when its instance is built AND the
@@ -1050,7 +1102,7 @@ func (m *Manager) ResignRG(rgID int) *ResignBarrier {
 	}
 	var targets []*vrrpInstance
 	for _, vi := range m.instances {
-		if isRethInstance(vi.cfg) && vi.cfg.GroupID == vrid {
+		if vi.isReth() && vi.cfg.GroupID == vrid {
 			targets = append(targets, vi)
 		}
 	}
@@ -1092,7 +1144,7 @@ func (m *Manager) UpdateRGPriority(rgID int, priority int) {
 		return
 	}
 	for _, vi := range m.instances {
-		if isRethInstance(vi.cfg) && vi.cfg.GroupID == vrid {
+		if vi.isReth() && vi.cfg.GroupID == vrid {
 			vi.mu.Lock()
 			old := vi.cfg.Priority
 			newPriority := clampConfigPriority(priority)
@@ -1148,7 +1200,7 @@ func (m *Manager) ForceRGMaster(rgID int) {
 		return
 	}
 	for _, vi := range m.instances {
-		if isRethInstance(vi.cfg) && vi.cfg.GroupID == vrid && vi.forceMasterOnce() {
+		if vi.isReth() && vi.cfg.GroupID == vrid && vi.forceMasterOnce() {
 			slog.Info("vrrp: forcing MASTER (cluster authoritative)",
 				"key", vi.key())
 		}
@@ -1182,7 +1234,7 @@ func (m *Manager) ReconcileVIPsForRG(rgID int) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for _, vi := range m.instances {
-		if isRethInstance(vi.cfg) && vi.cfg.GroupID == vrid {
+		if vi.isReth() && vi.cfg.GroupID == vrid {
 			vi.reconcileVIP()
 		}
 	}
@@ -1202,7 +1254,7 @@ func (m *Manager) SetGARPSuppression(rgID int, suppress bool) {
 		return
 	}
 	for _, vi := range m.instances {
-		if isRethInstance(vi.cfg) && vi.cfg.GroupID == vrid {
+		if vi.isReth() && vi.cfg.GroupID == vrid {
 			// Swap (not Store) so we can detect the true->false EDGE.
 			// Lifting suppression on an instance that is ALREADY MASTER
 			// (common in active-active strict-vip negotiation where the
@@ -1279,10 +1331,23 @@ func (m *Manager) RGVRRPReady(rgID int, hasRETH bool) (bool, []string) {
 		return false, unready
 	}
 
+	hasInstance := false
 	for _, vi := range m.instances {
-		if isRethInstance(vi.cfg) && vi.cfg.GroupID == vrid {
-			return true, nil // an instance exists AND no desired key is un-built
+		if vi.isReth() && vi.cfg.GroupID == vrid {
+			hasInstance = true
+			if vi.hasReconcileRepairDebt() {
+				unready = append(unready, fmt.Sprintf(
+					"vrrp: RETH instance %s (VRID %d) not ready: reconcile VIP re-add incomplete",
+					vi.cfg.Interface, vrid))
+			}
 		}
+	}
+	if len(unready) > 0 {
+		sort.Strings(unready)
+		return false, unready
+	}
+	if hasInstance {
+		return true, nil // an instance exists AND no desired key is un-built or diverged
 	}
 
 	// No instance for this RG. If the RG has no RETH interfaces
@@ -1326,7 +1391,7 @@ func (m *Manager) InstanceStates() []VRRPEvent {
 			VIPs:              vi.vipsSnapshot(),
 			EffectivePriority: effective,
 			TrackDown:         trackDown,
-			VIPDiverged:       vi.vipDiverged.Load() || vi.vipUpdateDiverged.Load(),
+			VIPDiverged:       vi.isVIPDiverged(),
 			VIPUpdateFailures: vi.vipUpdateFailures.Load(),
 		})
 	}
@@ -1875,40 +1940,4 @@ func htons(v uint16) uint16 {
 	b := [2]byte{}
 	binary.BigEndian.PutUint16(b[:], v)
 	return binary.NativeEndian.Uint16(b[:])
-}
-
-// refreshExistingInstanceMTU updates a running instance's cached MTU (when
-// probeMTU > 0) or preserves an existing advertCapacityErr in buildFailReason
-// during a transient resolveIface failure (#19453).
-func (m *Manager) refreshExistingInstanceMTU(existing *vrrpInstance, key instanceKey, probeMTU int, buildFailReason map[instanceKey]string) {
-	if probeMTU > 0 {
-		if mtuErr := existing.updateInterfaceMTU(probeMTU); mtuErr != nil {
-			if _, already := buildFailReason[key]; !already {
-				buildFailReason[key] = fmt.Sprintf(
-					"virtual addresses exceed interface MTU %d: %v", probeMTU, mtuErr)
-			}
-		}
-		return
-	}
-	if capErr := existing.getAdvertCapacityErr(); capErr != nil {
-		if _, already := buildFailReason[key]; !already {
-			buildFailReason[key] = fmt.Sprintf(
-				"virtual addresses exceed interface MTU: %v", capErr)
-		}
-	}
-}
-
-// vipsEqual compares ordered configured representations. Spelling/order-only
-// changes must reach updateVIPs, whose delta compares parsed identities and
-// adopts the desired representation without kernel actuation.
-func vipsEqual(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }

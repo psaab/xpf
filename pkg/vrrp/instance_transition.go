@@ -162,6 +162,7 @@ func (vi *vrrpInstance) becomeMaster() bool {
 		vi.emitEvent()
 		return false
 	}
+	vi.clearReconcileRepairDebtLocked()
 	vi.garpEpoch.Add(1)
 	// Record the actuated set as pending BEFORE releasing vipMu (#14155).
 	// The deferred sendGARP goroutine has not yet reserved or announced
@@ -231,6 +232,7 @@ func (vi *vrrpInstance) becomeBackupNoResignAck(masterDownTimer, advertTimer *ti
 	slog.Info("vrrp: transitioning to BACKUP",
 		"key", vi.key())
 	vi.vipMu.Lock()
+	vi.clearReconcileRepairDebtLocked()
 	removeErr := vi.removeVIPsLocked(nil)
 	vi.setState(StateBackup)
 	vi.vipMu.Unlock()

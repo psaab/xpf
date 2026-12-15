@@ -36,6 +36,39 @@ func (vi *vrrpInstance) preemptSnapshot() (effective, desired bool) {
 	return effective, desired
 }
 
+// reconcileConfigSnapshot holds a synchronized view of mutable scalar instance
+// config fields read by Manager.UpdateInstances for no-change detection and
+// logging (#19898).
+type reconcileConfigSnapshot struct {
+	priority          int
+	preempt           bool
+	desiredPreempt    bool
+	preemptHoldTime   int
+	advertiseInterval int
+	garpCount         int
+	trackInterface    string
+	trackPriorityCost int
+}
+
+// configSnapshot captures all mutable scalar fields compared and logged by
+// UpdateInstances under one vi.mu.RLock acquisition, preventing a data race
+// against asynchronous commitPendingResign writing cfg.Priority under vi.mu
+// without holding m.mu (#19898).
+func (vi *vrrpInstance) configSnapshot() reconcileConfigSnapshot {
+	vi.mu.RLock()
+	defer vi.mu.RUnlock()
+	return reconcileConfigSnapshot{
+		priority:          vi.cfg.Priority,
+		preempt:           vi.cfg.Preempt,
+		desiredPreempt:    vi.desiredPreempt,
+		preemptHoldTime:   vi.cfg.PreemptHoldTime,
+		advertiseInterval: vi.cfg.AdvertiseInterval,
+		garpCount:         vi.cfg.GARPCount,
+		trackInterface:    vi.cfg.TrackInterface,
+		trackPriorityCost: vi.cfg.TrackPriorityCost,
+	}
+}
+
 // restorePreempt sets cfg.Preempt to the configured (desired) value.
 // Called when sync hold is released to re-enable preemption.
 func (vi *vrrpInstance) restorePreempt() {

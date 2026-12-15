@@ -281,7 +281,7 @@ func (vi *vrrpInstance) handleBackupRx(pkt *VRRPPacket, masterDownTimer, preempt
 		// promotes immediately instead of re-arming the hold (#2850).
 		// The last-seen master record is intentionally left untouched —
 		// the #2082 admitAndRecord contract owns it.
-		reth := isRethInstance(vi.cfg)
+		reth := vi.isReth()
 		if reth {
 			slog.Info("vrrp: peer resigned (priority 0), immediate takeover",
 				"key", vi.key())

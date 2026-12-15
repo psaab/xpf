@@ -94,12 +94,80 @@ func (vi *vrrpInstance) setTrackDown(down bool) {
 	}
 }
 
+// seedTrackDown sets trackDown and advances trackGen so any in-flight fallback
+// poll captured before this seed cannot overwrite the freshly seeded state
+// (#19897).
+func (vi *vrrpInstance) seedTrackDown(down bool) {
+	vi.mu.Lock()
+	changed := vi.trackDown != down
+	vi.trackDown = down
+	vi.trackGen++
+	trackIface := vi.cfg.TrackInterface
+	vi.mu.Unlock()
+	if changed && trackIface != "" {
+		slog.Info("vrrp: tracked interface state change",
+			"key", vi.key(), "track_interface", trackIface,
+			"down", down, "effective_priority", vi.getPriority())
+	}
+}
+
+// setTrackDownFor updates trackDown only if the instance still tracks ifName,
+// checked atomically under vi.mu (#19897).
+func (vi *vrrpInstance) setTrackDownFor(ifName string, down bool) {
+	if ifName == "" {
+		return
+	}
+	vi.mu.Lock()
+	if vi.cfg.TrackInterface != ifName {
+		vi.mu.Unlock()
+		return
+	}
+	changed := vi.trackDown != down
+	vi.trackDown = down
+	vi.mu.Unlock()
+	if changed {
+		slog.Info("vrrp: tracked interface state change",
+			"key", vi.key(), "track_interface", ifName,
+			"down", down, "effective_priority", vi.getPriority())
+	}
+}
+
+// setTrackDownIfMatch commits a fallback-polled observation only when the
+// instance still tracks ifName at the same trackGen captured before linkState
+// I/O (#19897). Both an A->B edit and an A->B->A replacement are excluded.
+func (vi *vrrpInstance) setTrackDownIfMatch(ifName string, wantGen uint64, down bool) {
+	if ifName == "" {
+		return
+	}
+	vi.mu.Lock()
+	if vi.cfg.TrackInterface != ifName || vi.trackGen != wantGen {
+		vi.mu.Unlock()
+		return
+	}
+	changed := vi.trackDown != down
+	vi.trackDown = down
+	vi.mu.Unlock()
+	if changed {
+		slog.Info("vrrp: tracked interface state change",
+			"key", vi.key(), "track_interface", ifName,
+			"down", down, "effective_priority", vi.getPriority())
+	}
+}
+
 // trackedInterface returns the tracked Linux interface name, or "" when
 // tracking is not configured.
 func (vi *vrrpInstance) trackedInterface() string {
 	vi.mu.RLock()
 	defer vi.mu.RUnlock()
 	return vi.cfg.TrackInterface
+}
+
+// trackedSnapshot returns the tracked Linux interface name and its current
+// tracking generation under one vi.mu.RLock (#19897).
+func (vi *vrrpInstance) trackedSnapshot() (string, uint64) {
+	vi.mu.RLock()
+	defer vi.mu.RUnlock()
+	return vi.cfg.TrackInterface, vi.trackGen
 }
 
 // ensureLinkWatcherLocked starts the singleton link-watcher goroutine.
@@ -213,23 +281,40 @@ func (m *Manager) runLinkPoller(stop chan struct{}) {
 	}
 }
 
+type trackedPollTarget struct {
+	key      instanceKey
+	vi       *vrrpInstance
+	trackGen uint64
+}
+
 // pollTrackedLinks queries link state once for each distinct tracked
-// interface and applies it to the tracking instances.
+// interface and applies it only to instances that remain live and still track
+// that sampled interface at the same generation (#19897). Link I/O stays
+// outside m.mu so slow netlink lookups never block UpdateInstances.
 func (m *Manager) pollTrackedLinks() {
 	m.mu.RLock()
-	tracked := make(map[string][]*vrrpInstance)
-	for _, vi := range m.instances {
-		if name := vi.trackedInterface(); name != "" {
-			tracked[name] = append(tracked[name], vi)
+	tracked := make(map[string][]trackedPollTarget)
+	for key, vi := range m.instances {
+		if name, gen := vi.trackedSnapshot(); name != "" {
+			tracked[name] = append(tracked[name], trackedPollTarget{
+				key:      key,
+				vi:       vi,
+				trackGen: gen,
+			})
 		}
 	}
 	m.mu.RUnlock()
-	for name, vis := range tracked {
+	for name, targets := range tracked {
 		up, err := m.linkState(name)
 		down := err != nil || !up
-		for _, vi := range vis {
-			vi.setTrackDown(down)
+		m.mu.RLock()
+		for _, target := range targets {
+			if m.instances[target.key] != target.vi {
+				continue
+			}
+			target.vi.setTrackDownIfMatch(name, target.trackGen, down)
 		}
+		m.mu.RUnlock()
 	}
 }
 
@@ -299,9 +384,7 @@ func (m *Manager) applyTrackedLinkState(ifName string, up bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for _, vi := range m.instances {
-		if vi.trackedInterface() == ifName {
-			vi.setTrackDown(!up)
-		}
+		vi.setTrackDownFor(ifName, !up)
 	}
 }
 
@@ -311,17 +394,17 @@ func (m *Manager) applyTrackedLinkState(ifName string, up bool) {
 // interface counts as down.
 func (m *Manager) seedTrackState(vi *vrrpInstance, trackIface string) {
 	if trackIface == "" {
-		vi.setTrackDown(false)
+		vi.seedTrackDown(false)
 		return
 	}
 	up, err := m.linkState(trackIface)
 	if err != nil {
 		slog.Warn("vrrp: tracked interface lookup failed, treating as down",
 			"key", vi.key(), "track_interface", trackIface, "err", err)
-		vi.setTrackDown(true)
+		vi.seedTrackDown(true)
 		return
 	}
-	vi.setTrackDown(!up)
+	vi.seedTrackDown(!up)
 }
 
 // netlinkLinkSubscribe is the production subscribeLinks seam. It subscribes to

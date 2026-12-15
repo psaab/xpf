@@ -199,7 +199,8 @@ type vrrpInstance struct {
 	// decideMasterConfigAdvert.
 	pendingConfigChange configChange15689
 
-	trackDown bool // tracked interface (cfg.TrackInterface) is down (#1814); guarded by mu
+	trackDown bool   // tracked interface (cfg.TrackInterface) is down (#1814); guarded by mu
+	trackGen  uint64 // monotonic generation bumped on tracked-interface changes/seeds (#19897); guarded by mu
 
 	// Last-seen accepted master advertisement (#2082). Recorded by
 	// handleBackupRx / handleMasterRx only for an advert accepted as the
@@ -430,6 +431,12 @@ type vrrpInstance struct {
 	// the divergence remains.
 	vipUpdateFailures atomic.Uint64
 	vipUpdateDiverged atomic.Bool
+
+	// vipReconcileFailed/vipReconcileDiverged track MASTER VIPs whose re-add
+	// failed in reconcileVIP (#19896). Guarded by vipMu; keyed by canonical
+	// VRRPVIPIdentity so spelling updates stay aligned.
+	vipReconcileFailed   map[string]struct{}
+	vipReconcileDiverged atomic.Bool
 
 	// vipReconcileBackoff overrides the spacing between stale-VIP remove-reconcile
 	// retries (#5482). Zero ⇒ defaultVIPReconcileBackoff. A per-instance field
@@ -821,6 +828,9 @@ func (vi *vrrpInstance) updateConfigHeld(cfg Instance, heldRETH bool) {
 	vi.cfg.PreemptHoldTime = cfg.PreemptHoldTime
 	vi.cfg.AdvertiseInterval = cfg.AdvertiseInterval
 	vi.cfg.GARPCount = cfg.GARPCount
+	if vi.cfg.TrackInterface != cfg.TrackInterface {
+		vi.trackGen++
+	}
 	vi.cfg.TrackInterface = cfg.TrackInterface
 	vi.cfg.TrackPriorityCost = cfg.TrackPriorityCost
 	vi.desiredPreempt = cfg.Preempt
@@ -1359,6 +1369,7 @@ func (vi *vrrpInstance) resignForShutdown() {
 		if err == nil {
 			vi.setState(StateBackup)
 			vi.vipDiverged.Store(false)
+			vi.clearReconcileRepairDebtLocked()
 			break
 		}
 	}

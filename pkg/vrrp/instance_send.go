@@ -20,7 +20,7 @@ func (vi *vrrpInstance) emitEvent() {
 		VIPs:              vi.vipsSnapshot(),
 		EffectivePriority: effective,
 		TrackDown:         trackDown,
-		VIPDiverged:       vi.vipDiverged.Load() || vi.vipUpdateDiverged.Load(),
+		VIPDiverged:       vi.isVIPDiverged(),
 		VIPUpdateFailures: vi.vipUpdateFailures.Load(),
 	}
 	select {

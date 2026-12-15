@@ -63,15 +63,22 @@ type Instance struct {
 	GARPCount         int // gratuitous ARP count per VIP on failover; 0 = default (3)
 }
 
+// vrrpTunnelNameMapFn is the vrrp-side twin of pkg/config's tunnelNameMapFn
+// (#8862) and pkg/dhcpserver's keaTunnelNameMapFn (#18923). Production holds
+// (*config.Config).TunnelNameMap; tests swap it to count builds and assert
+// zero builds for group-less configs and at most one build otherwise (#19901).
+var vrrpTunnelNameMapFn = (*config.Config).TunnelNameMap
+
 // resolveTrackInterface maps a configured track-interface ref to the kernel
-// device the link watcher and netlink lookups must use (#15048). An empty
-// ref stays empty (tracking not configured) and must not be passed to the
-// resolver, which would fabricate a name for it.
-func resolveTrackInterface(cfg *config.Config, ref string) string {
+// device the link watcher and netlink lookups must use (#15048), reusing the
+// caller's lazily hoisted tunnel-name map (#19901). An empty ref stays empty
+// (tracking not configured) and must not be passed to the resolver, which
+// would fabricate a name for it.
+func resolveTrackInterface(cfg *config.Config, ref string, tunMap map[string]string) string {
 	if ref == "" {
 		return ""
 	}
-	return cfg.ResolveKernelIfName(ref)
+	return cfg.ResolveKernelIfNameWith(ref, tunMap)
 }
 
 // CollectInstances extracts VRRP instances from the interface config.
@@ -80,6 +87,15 @@ func CollectInstances(cfg *config.Config) []*Instance {
 		return nil
 	}
 	rethToPhys := cfg.RethToPhysical()
+	var tunMap map[string]string
+	var tunMapBuilt bool
+	getTunMap := func() map[string]string {
+		if !tunMapBuilt {
+			tunMap = vrrpTunnelNameMapFn(cfg)
+			tunMapBuilt = true
+		}
+		return tunMap
+	}
 	var instances []*Instance
 	for _, ifName := range sortedIfNames(cfg) {
 		ifc := cfg.Interfaces.Interfaces[ifName]
@@ -110,30 +126,38 @@ func CollectInstances(cfg *config.Config) []*Instance {
 			unit := ifc.Units[unitNum]
 			// #16834: a disabled unit owns no address (see the
 			// interface gate above); its vrrp-groups must not run.
-			if unit == nil || unit.Disable {
+			// #19901: skip units without any non-nil VRRP groups BEFORE
+			// resolving kernel interface names so group-less configs never
+			// build a TunnelNameMap.
+			if unit == nil || unit.Disable || len(unit.VRRPGroups) == 0 {
 				continue
 			}
-			// Resolve the CONFIGURED interface+unit to its KERNEL device name
-			// via the SSOT resolver (#5083). Storing the raw Junos name
-			// (ge-0/0/0) with no unit — as this collector did before — made the
-			// manager's net.InterfaceByName("ge-0/0/0") fail so NO instance was
-			// ever built for a slash-named interface, and two units sharing a
-			// VRID both stored the bare base name and collided on the manager
-			// key. ResolveKernelIfName translates the slash form, applies reth
-			// resolution, and appends the unit's VLAN tag / unit-number suffix so
-			// a VLAN sub-interface (ge-0/0/0.100 → ge-0-0-0.100) and a
-			// non-zero unit map to the exact netdev InterfaceByName expects.
-			kernelIf := cfg.ResolveKernelIfName(fmt.Sprintf("%s.%d", ifName, unitNum))
 			groupKeys := make([]string, 0, len(unit.VRRPGroups))
-			for vgKey := range unit.VRRPGroups {
-				groupKeys = append(groupKeys, vgKey)
+			for vgKey, vg := range unit.VRRPGroups {
+				if vg != nil {
+					groupKeys = append(groupKeys, vgKey)
+				}
+			}
+			if len(groupKeys) == 0 {
+				continue
 			}
 			sort.Strings(groupKeys)
+			// Resolve the CONFIGURED interface+unit to its KERNEL device name
+			// via the SSOT resolver (#5083), reusing one lazily constructed
+			// tunnel-name map per CollectInstances call (#19901). Storing the
+			// raw Junos name (ge-0/0/0) with no unit — as this collector did
+			// before — made the manager's net.InterfaceByName("ge-0/0/0") fail
+			// so NO instance was ever built for a slash-named interface, and
+			// two units sharing a VRID both stored the bare base name and
+			// collided on the manager key. ResolveKernelIfNameWith translates
+			// the slash form, applies reth resolution, and appends the unit's
+			// VLAN tag / unit-number suffix so a VLAN sub-interface
+			// (ge-0/0/0.100 → ge-0-0-0.100) and a non-zero unit map to the
+			// exact netdev InterfaceByName expects.
+			tm := getTunMap()
+			kernelIf := cfg.ResolveKernelIfNameWith(fmt.Sprintf("%s.%d", ifName, unitNum), tm)
 			for _, vgKey := range groupKeys {
 				vg := unit.VRRPGroups[vgKey]
-				if vg == nil {
-					continue
-				}
 				vips := config.DedupeVRRPVIPs(vg.VirtualAddresses)
 				inst := &Instance{
 					Interface:         kernelIf,
@@ -149,15 +173,15 @@ func CollectInstances(cfg *config.Config) []*Instance {
 					AuthKey:           vg.AuthKey.Reveal(),
 					// TrackInterface arrives as a Junos ref (ge-0/0/1,
 					// ge-0/0/1.0, a VLAN unit, a reth); resolve it through
-					// the SSOT ResolveKernelIfName — the same resolver used
+					// the SSOT ResolveKernelIfNameWith — the same resolver used
 					// for the instance interface above — so netlink lookups
 					// and link-watcher event matching see the real kernel
-					// device (#15048). The previous slash-to-dash-only
+					// device (#15048, #19901). The previous slash-to-dash-only
 					// LinuxIfName left `ge-0/0/1.0` as `ge-0-0-1.0`, a VLAN
 					// unit as its base device, and a reth unresolved, so
 					// the name matched no netdev and the group stayed
 					// demoted for the life of the config.
-					TrackInterface:    resolveTrackInterface(cfg, vg.TrackInterface),
+					TrackInterface:    resolveTrackInterface(cfg, vg.TrackInterface, tm),
 					TrackPriorityCost: vg.TrackPriorityDelta,
 				}
 				// #16558: Junos inet6-advertise-interval is already ms

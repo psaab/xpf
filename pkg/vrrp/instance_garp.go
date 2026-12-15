@@ -152,7 +152,13 @@ func GatewayProbeTarget(ipNet *net.IPNet) (net.IP, bool) {
 // neighbors may have learned the peer's MAC while this node was BACKUP.
 func (vi *vrrpInstance) sendGARP(force bool) {
 	vi.vipMu.Lock()
-	vips := vi.vipsSnapshot()
+	vips := vi.confirmedGARPVIPsLocked(vi.vipsSnapshot())
+	if len(vips) == 0 && len(vi.vipReconcileFailed) > 0 {
+		// #19896: every configured VIP currently has unresolved reconcileVIP
+		// re-add debt; suppress the full-set burst until repair succeeds.
+		vi.vipMu.Unlock()
+		return
+	}
 	epoch := vi.garpEpoch.Load()
 	ownerGen := vi.ownerGen.Load()
 	deduped := epoch > 0 && vi.lastGARPEpoch.Load() == epoch
@@ -162,6 +168,24 @@ func (vi *vrrpInstance) sendGARP(force bool) {
 	if ok {
 		vi.sendGARPReservedMode(vips, epoch, ownerGen, count, pendingOnly)
 	}
+}
+
+// confirmedGARPVIPsLocked filters out any VIP carrying unresolved reconcileVIP
+// repair debt so full-set senders (becomeMaster, SetGARPSuppression unsuppress)
+// never announce an address whose kernel re-add failed (#19896).
+// Caller MUST hold vipMu.
+func (vi *vrrpInstance) confirmedGARPVIPsLocked(vips []string) []string {
+	if len(vi.vipReconcileFailed) == 0 || len(vips) == 0 {
+		return vips
+	}
+	out := make([]string, 0, len(vips))
+	for _, vip := range vips {
+		if _, failed := vi.vipReconcileFailed[config.VRRPVIPIdentity(vip)]; failed {
+			continue
+		}
+		out = append(out, vip)
+	}
+	return out
 }
 
 // addPendingGARPVIPsLocked records canonical VIP identities whose synchronous
@@ -331,6 +355,10 @@ func (vi *vrrpInstance) sendGARPReservedMode(vips []string, epoch, ownerGen uint
 			vi.garpEpoch.Load() != epoch {
 			vi.vipMu.Unlock()
 			return
+		}
+		if _, failed := vi.vipReconcileFailed[config.VRRPVIPIdentity(vip)]; failed {
+			vi.vipMu.Unlock()
+			continue
 		}
 		if pendingOnly {
 			if _, pending := vi.pendingGARPVIPs[config.VRRPVIPIdentity(vip)]; !pending {

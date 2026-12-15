@@ -10,6 +10,8 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/vishvananda/netlink"
+
+	"github.com/psaab/xpf/pkg/config"
 )
 
 // vipRemoveReconcileMax bounds the async retry that clears a stale VIP left on a
@@ -259,10 +261,140 @@ func (vi *vrrpInstance) removeVIPsLocked(vips []string) error {
 	return err
 }
 
+// isVIPDiverged reports whether any VIP kernel-truth divergence is currently
+// active on this instance: BACKUP-side stale VIP (#5482), in-place update
+// divergence (#10780), or MASTER reconcile re-add repair debt (#19896).
+func (vi *vrrpInstance) isVIPDiverged() bool {
+	return vi.vipDiverged.Load() || vi.vipUpdateDiverged.Load() || vi.vipReconcileDiverged.Load()
+}
+
+// hasReconcileRepairDebt reports whether a prior reconcileVIP left failed
+// MASTER VIP additions awaiting retry (#19896).
+func (vi *vrrpInstance) hasReconcileRepairDebt() bool {
+	return vi.vipReconcileDiverged.Load()
+}
+
+// setReconcileRepairDebtLocked records failed MASTER VIP additions as explicit
+// repair debt under vipMu (#19896).
+func (vi *vrrpInstance) setReconcileRepairDebtLocked(failed []string) {
+	if len(failed) == 0 {
+		vi.vipReconcileFailed = nil
+		vi.vipReconcileDiverged.Store(false)
+		return
+	}
+	next := make(map[string]struct{}, len(failed))
+	for _, vip := range failed {
+		next[config.VRRPVIPIdentity(vip)] = struct{}{}
+	}
+	vi.vipReconcileFailed = next
+	vi.vipReconcileDiverged.Store(true)
+}
+
+// clearReconcileRepairDebtLocked clears any outstanding reconcileVIP repair
+// debt under vipMu and reports whether debt had been active (#19896).
+func (vi *vrrpInstance) clearReconcileRepairDebtLocked() bool {
+	vi.vipReconcileFailed = nil
+	return vi.vipReconcileDiverged.Swap(false)
+}
+
+// pruneReconcileRepairDebtLocked drops reconcile repair entries that are no
+// longer in the current VIP set or were just confirmed added (#19896).
+// Caller MUST hold vipMu.
+func (vi *vrrpInstance) pruneReconcileRepairDebtLocked(current, addedOK []string) {
+	if len(vi.vipReconcileFailed) == 0 {
+		vi.vipReconcileFailed = nil
+		vi.vipReconcileDiverged.Store(false)
+		return
+	}
+	addedSet := make(map[string]struct{}, len(addedOK))
+	for _, vip := range addedOK {
+		addedSet[config.VRRPVIPIdentity(vip)] = struct{}{}
+	}
+	next := make(map[string]struct{}, len(vi.vipReconcileFailed))
+	for _, vip := range current {
+		id := config.VRRPVIPIdentity(vip)
+		if _, failed := vi.vipReconcileFailed[id]; !failed {
+			continue
+		}
+		if _, restored := addedSet[id]; restored {
+			continue
+		}
+		next[id] = struct{}{}
+	}
+	if len(next) == 0 {
+		vi.vipReconcileFailed = nil
+		vi.vipReconcileDiverged.Store(false)
+		return
+	}
+	vi.vipReconcileFailed = next
+	vi.vipReconcileDiverged.Store(true)
+}
+
+// dropPendingGARPVIPsLocked removes failed VIPs from pendingGARPVIPs so no
+// later burst can announce an address whose kernel actuation failed (#19896).
+// Caller MUST hold vipMu.
+func (vi *vrrpInstance) dropPendingGARPVIPsLocked(vips []string) {
+	if len(vi.pendingGARPVIPs) == 0 || len(vips) == 0 {
+		return
+	}
+	for _, vip := range vips {
+		delete(vi.pendingGARPVIPs, config.VRRPVIPIdentity(vip))
+	}
+	if len(vi.pendingGARPVIPs) == 0 {
+		vi.pendingGARPVIPs = nil
+	}
+}
+
+// reconcileRepairDebtVIPsLocked renders current configured VIPs that still
+// carry reconcileVIP repair debt in configured order (#19896).
+// Caller MUST hold vipMu.
+func (vi *vrrpInstance) reconcileRepairDebtVIPsLocked() []string {
+	if len(vi.vipReconcileFailed) == 0 {
+		return nil
+	}
+	current := vi.vipsSnapshot()
+	debt := make([]string, 0, len(vi.vipReconcileFailed))
+	seen := make(map[string]struct{}, len(vi.vipReconcileFailed))
+	for _, vip := range current {
+		id := config.VRRPVIPIdentity(vip)
+		if _, failed := vi.vipReconcileFailed[id]; !failed {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		debt = append(debt, vip)
+	}
+	return debt
+}
+
+// isConfirmedLinkAbsent reports whether a netlink LinkByName error proves the
+// interface itself is absent (LinkNotFoundError, ENODEV, or ENOENT), as opposed
+// to a transient/uncertain lookup failure (timeout, ENOBUFS, EPERM, etc.) on a
+// link that may still exist and hold live VIPs (#19894).
+func isConfirmedLinkAbsent(err error) bool {
+	if err == nil {
+		return false
+	}
+	var notFound netlink.LinkNotFoundError
+	var notFoundPtr *netlink.LinkNotFoundError
+	return errors.As(err, &notFound) ||
+		errors.As(err, &notFoundPtr) ||
+		errors.Is(err, unix.ENODEV) ||
+		errors.Is(err, unix.ENOENT)
+}
+
 // removeVIPsResultLocked is the subset-removal counterpart to addVIPsListLocked.
 // It returns every VIP whose removal failed, plus the first error. The in-place
 // config update keeps a failed removal in its published snapshot so subsequent
 // advertisement and reconcile reflect the address still present in the kernel.
+//
+// Confirmed interface absence (LinkNotFoundError/ENODEV/ENOENT) remains benign
+// best-effort cleanup because a vanished link cannot retain an address. Any
+// other lookup error is uncertain: the interface and its VIPs may still be
+// live, so every parseable VIP is returned as failed with the lookup error
+// (#19894).
 func (vi *vrrpInstance) removeVIPsResultLocked(vips []string) ([]string, error) {
 	if vips == nil {
 		vips = vi.vipsSnapshot()
@@ -272,10 +404,26 @@ func (vi *vrrpInstance) removeVIPsResultLocked(vips []string) ([]string, error) 
 	}
 	link, err := vi.nlLinkByName(vi.cfg.Interface)
 	if err != nil {
-		// Interface gone/mid-rename → no live address to strand; best-effort.
-		slog.Debug("vrrp: failed to find interface for VIP remove",
+		if isConfirmedLinkAbsent(err) {
+			// Confirmed interface absence → no live address can strand; best-effort.
+			slog.Debug("vrrp: interface absent during VIP remove",
+				"key", vi.key(), "err", err)
+			return nil, nil
+		}
+		slog.Warn("vrrp: interface lookup failed during VIP remove; cannot confirm VIPs absent",
 			"key", vi.key(), "err", err)
-		return nil, nil
+		failed := make([]string, 0, len(vips))
+		for _, vip := range vips {
+			if _, parseErr := netlink.ParseAddr(vip); parseErr != nil {
+				// A malformed VIP was never actuated, so it is not on the wire.
+				continue
+			}
+			failed = append(failed, vip)
+		}
+		if len(failed) == 0 {
+			return nil, nil
+		}
+		return failed, fmt.Errorf("lookup interface %q for VIP remove: %w", vi.cfg.Interface, err)
 	}
 	var firstErr error
 	var failed []string
@@ -337,15 +485,31 @@ func (vi *vrrpInstance) removeVIPsResultLocked(vips []string) ([]string, error) 
 func (vi *vrrpInstance) reconcileVIP() {
 	vi.vipMu.Lock()
 	if vi.getState() != StateMaster {
+		vi.clearReconcileRepairDebtLocked()
 		vi.vipMu.Unlock()
 		return
 	}
 	gen := vi.ownerGen.Load()
-	res := vi.addVIPsLocked()
+	vips := vi.vipsSnapshot()
+	if len(vips) == 0 {
+		hadDebt := vi.clearReconcileRepairDebtLocked()
+		epoch := vi.garpEpoch.Add(1)
+		suppress := vi.suppressGARP.Load()
+		vi.vipMu.Unlock()
+		if hadDebt {
+			vi.emitEvent()
+		}
+		if !suppress {
+			vi.sendGARPFor(nil, epoch, gen, true)
+		}
+		return
+	}
+	res := vi.addVIPsListLocked(vips)
 	// Revalidate under vipMu: a becomeBackup that raced in bumped ownerGen (and
 	// flipped state). If superseded, undo the re-added VIPs and do NOT GARP —
 	// announcing a VIP we no longer own is the split-routing hazard this closes.
 	if vi.getState() != StateMaster || vi.ownerGen.Load() != gen {
+		vi.clearReconcileRepairDebtLocked()
 		// #9509: a failed rollback HERE is not stranded, so it is logged, not
 		// surfaced. The only transition that can supersede a reconcile holding
 		// vipMu is becomeBackup: every state write goes through setState, and
@@ -359,18 +523,100 @@ func (vi *vrrpInstance) reconcileVIP() {
 			"key", vi.key(), "rolled_back", res.applied, "rollback_err", rollbackErr)
 		return
 	}
-	// Bump garpEpoch so the epoch-dedup in sendGARP() doesn't block this send.
+	if !res.ok() {
+		// #19896: retain failed re-adds as explicit repair debt, surface
+		// divergence, bump garpEpoch unconditionally to fence any in-flight
+		// becomeMaster/follow-up bursts for the now-failed VIPs, and announce
+		// ONLY confirmed-present VIPs via the subset sender.
+		vi.setReconcileRepairDebtLocked(res.failed)
+		vi.dropPendingGARPVIPsLocked(res.failed)
+		applied := append([]string(nil), res.applied...)
+		epoch := vi.garpEpoch.Add(1)
+		suppress := vi.suppressGARP.Load()
+		vi.vipMu.Unlock()
+		slog.Warn("vrrp: ReconcileVIPs failed to re-add VIPs; retaining repair debt and suppressing missing announcements",
+			"key", vi.key(), "applied", applied, "failed", res.failed, "link_err", res.linkErr)
+		vi.emitEvent()
+		if len(applied) > 0 && !suppress {
+			vi.sendGARPFor(applied, epoch, gen, true)
+		}
+		return
+	}
+	hadDebt := vi.clearReconcileRepairDebtLocked()
+	// Bump garpEpoch so the epoch-dedup in sendGARPFor() doesn't block this send.
 	// ReconcileVIPs is called after programRethMAC (link DOWN/UP) which changes
 	// the MAC — GARP is critical here.
-	vi.garpEpoch.Add(1)
+	epoch := vi.garpEpoch.Add(1)
 	suppress := vi.suppressGARP.Load()
+	applied := append([]string(nil), res.applied...)
 	vi.vipMu.Unlock()
+	if hadDebt {
+		vi.emitEvent()
+	}
 	if !suppress {
 		// force=true: bypass the 500ms time dampener. The epoch bump above
 		// defeats the epoch-dedup, but the dampener would STILL suppress this
 		// burst if any routine GARP was emitted in the prior 500ms — leaving
 		// peers with a stale ARP entry for the just-changed RETH virtual MAC
 		// until it ages out (#2081).
-		vi.sendGARP(true)
+		vi.sendGARPFor(applied, epoch, gen, true)
 	}
+}
+
+// retryReconcileVIPRepair retries failed MASTER VIP re-adds recorded by
+// reconcileVIP (#19896). Called from UpdateInstances on periodic reconcile so
+// an unchanged config still drives missing VIPs back onto the wire, clears
+// divergence on recovery, and announces only restored addresses.
+func (vi *vrrpInstance) retryReconcileVIPRepair() error {
+	vi.vipMu.Lock()
+	if vi.getState() != StateMaster {
+		hadDebt := vi.clearReconcileRepairDebtLocked()
+		vi.vipMu.Unlock()
+		if hadDebt {
+			vi.emitEvent()
+		}
+		return nil
+	}
+	debt := vi.reconcileRepairDebtVIPsLocked()
+	if len(debt) == 0 {
+		hadDebt := vi.clearReconcileRepairDebtLocked()
+		vi.vipMu.Unlock()
+		if hadDebt {
+			vi.emitEvent()
+		}
+		return nil
+	}
+	gen := vi.ownerGen.Load()
+	res := vi.addVIPsListLocked(debt)
+	if vi.getState() != StateMaster || vi.ownerGen.Load() != gen {
+		vi.clearReconcileRepairDebtLocked()
+		rollbackErr := vi.removeVIPsLocked(res.applied)
+		vi.vipMu.Unlock()
+		slog.Warn("vrrp: reconcile VIP repair superseded by demotion; rolled back re-added VIPs, GARP suppressed",
+			"key", vi.key(), "rolled_back", res.applied, "rollback_err", rollbackErr)
+		return nil
+	}
+	if !res.ok() {
+		vi.setReconcileRepairDebtLocked(res.failed)
+		vi.dropPendingGARPVIPsLocked(res.failed)
+		applied := append([]string(nil), res.applied...)
+		epoch := vi.garpEpoch.Add(1)
+		suppress := vi.suppressGARP.Load()
+		vi.vipMu.Unlock()
+		if len(applied) > 0 && !suppress {
+			vi.sendGARPFor(applied, epoch, gen, true)
+		}
+		return fmt.Errorf("reconcile VIP repair incomplete on %s: %d/%d adds failed (link_err=%v)",
+			vi.key(), len(res.failed), len(debt), res.linkErr)
+	}
+	vi.clearReconcileRepairDebtLocked()
+	epoch := vi.garpEpoch.Add(1)
+	suppress := vi.suppressGARP.Load()
+	applied := append([]string(nil), res.applied...)
+	vi.vipMu.Unlock()
+	vi.emitEvent()
+	if !suppress && len(applied) > 0 {
+		vi.sendGARPFor(applied, epoch, gen, true)
+	}
+	return nil
 }

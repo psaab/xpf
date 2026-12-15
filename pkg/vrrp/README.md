@@ -174,6 +174,9 @@ never deletes an address this package installs, because those carry no stamp.
 
 - `manager.go` — redundancy-group coordinator: `Manager`, instance
   diff/lifecycle, sync-hold, RG force/resign helpers, socket helpers.
+- `manager_transfer.go` — cross-group VIP transfer coordination (#19895)
+  and typed pending-rebind helpers (#19899) (`withdrawTransferredVIPsLocked`,
+  `liveVIPIndex`, `sortedDesiredKeys`, `hasPendingRebindLocked`).
 - `instance.go` — per-instance state machine core: the `vrrpInstance`
   struct, `newInstance`, `updateConfigHeld`, the timer arms
   (`armAdvertTimer`/`armMasterDownTimer`), the `run` loop, `stepBackup`/
@@ -240,6 +243,9 @@ never deletes an address this package installs, because those carry no stamp.
   different concern — but both share `m.watcherStop` cancellation.
 - `resign_barrier.go` — resign acknowledgement barrier (#6177)
   (`ResignBarrier`, `newResignBarrier`, `ErrStaleVIPOnBackup`).
+- `status_snapshot.go` — atomic runtime status snapshot (#19656)
+  (`RuntimeStatusSnapshot`, `formatStatusHeaderLocked`,
+  `appendUnbuiltStatusLocked`).
 - `test_seams.go` — cross-package #17052 RETH announce-mode test seam:
   swaps GARP/NA/probe senders and drives the real reserved-mode sender
   through collected instances.

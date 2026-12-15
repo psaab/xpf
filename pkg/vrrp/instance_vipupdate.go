@@ -92,6 +92,7 @@ func (vi *vrrpInstance) reconcileMTUStateTimers(masterDownTimer, advertTimer *ti
 // discards one-shot preempt tokens, and wakes run() via mtuStateCh (#19453).
 // Caller MUST hold vi.vipMu and NOT vi.mu.
 func (vi *vrrpInstance) demoteMasterForCapacityLocked() error {
+	vi.clearReconcileRepairDebtLocked()
 	cleanupErr := vi.removeVIPsLocked(nil)
 	vi.setState(StateBackup)
 	vi.applyPendingResign()
@@ -258,8 +259,14 @@ func (vi *vrrpInstance) updateVIPsWithMTU(desired []string, newMTU int) error {
 		prevErr := vi.advertCapacityErr
 		capErr := checkAdvertCapacityForMTU(want, mtu)
 		vi.advertCapacityErr = capErr
+		if capErr == nil {
+			vi.vipUpdateDiverged.Store(false)
+		} else {
+			vi.vipUpdateDiverged.Store(true)
+		}
 		curState := vi.state
 		vi.mu.Unlock()
+		vi.pruneReconcileRepairDebtLocked(want, nil)
 
 		var capCleanupErr error
 		if capErr != nil && curState == StateMaster {
@@ -427,6 +434,7 @@ func (vi *vrrpInstance) updateVIPsWithMTU(desired []string, newMTU int) error {
 		}
 		announce = false
 	}
+	vi.pruneReconcileRepairDebtLocked(newSet, addedOK)
 	announcementVIPs := vi.pendingGARPForSetLocked(newSet, addedOK, announce)
 	vi.vipMu.Unlock()
 
