@@ -2104,7 +2104,6 @@ impl WgEngine {
     ///
     /// All packet sizes and output buffers are validated BEFORE reserving
     /// nonces, so an invalid batch leaves the session's `tx_counter` untouched.
-    #[allow(dead_code)] // #19592: shared batched TX fast-path hook for worker bursts & Tailscale (#19578)
     pub(crate) fn try_encap_batch_into(
         &self,
         peer_pubkey: &[u8; 32],
@@ -2117,8 +2116,11 @@ impl WgEngine {
         if count == 0 {
             return Ok(0);
         }
+        let count_u64 = count as u64;
         if outs.len() < count || outcomes.len() < count {
-            return Err(self.counters.count_encap_err(EncapError::BufferTooSmall));
+            return Err(self
+                .counters
+                .count_encap_err_n(EncapError::BufferTooSmall, count_u64));
         }
         let table = self.table.load();
         let peer = table
@@ -2126,20 +2128,29 @@ impl WgEngine {
             .get(peer_pubkey)
             .and_then(|&idx| table.peers.get(idx as usize))
             .map(|e| &e.peer)
-            .ok_or_else(|| self.counters.count_encap_err(EncapError::UnknownPeer))?;
+            .ok_or_else(|| {
+                self.counters
+                    .count_encap_err_n(EncapError::UnknownPeer, count_u64)
+            })?;
         let session_guard = peer.current.load();
         let Some(session) = session_guard.as_ref() else {
-            WgCounters::bump(&self.counters.encap_drops_no_session);
+            self.counters
+                .encap_drops_no_session
+                .fetch_add(count_u64, std::sync::atomic::Ordering::Relaxed);
             return Err(EncapError::NoSession);
         };
         if !session.is_confirmed() {
-            WgCounters::bump(&self.counters.encap_drops_unconfirmed);
+            self.counters
+                .encap_drops_unconfirmed
+                .fetch_add(count_u64, std::sync::atomic::Ordering::Relaxed);
             return Err(EncapError::NoSession);
         }
         let now_ns = self.now_ns();
         let age_ns = now_ns.saturating_sub(session.created_ns);
         if session.expired_at(now_ns) {
-            WgCounters::bump(&self.counters.encap_drops_expired);
+            self.counters
+                .encap_drops_expired
+                .fetch_add(count_u64, std::sync::atomic::Ordering::Relaxed);
             peer.rekey_request_pending
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             return Err(EncapError::NoSession);
@@ -2155,12 +2166,15 @@ impl WgEngine {
             let padded_len = padded_len_capped(packets[i].len(), inner_budget);
             let required = WG_DATA_HEADER_LEN + padded_len + POLY1305_TAG_LEN;
             if padded_len > PADDED_PLAINTEXT_MAX || outs[i].len() < required {
-                return Err(self.counters.count_encap_err(EncapError::BufferTooSmall));
+                return Err(self
+                    .counters
+                    .count_encap_err_n(EncapError::BufferTooSmall, count_u64));
             }
         }
-        let base_counter = session
-            .reserve_tx_counter_batch(count as u64)
-            .ok_or_else(|| self.counters.count_encap_err(EncapError::RekeyRequired))?;
+        let base_counter = session.reserve_tx_counter_batch(count_u64).ok_or_else(|| {
+            self.counters
+                .count_encap_err_n(EncapError::RekeyRequired, count_u64)
+        })?;
         for i in 0..count {
             let inner_ip = packets[i];
             let padded_len = padded_len_capped(inner_ip.len(), inner_budget);
@@ -2292,7 +2306,6 @@ impl WgEngine {
     /// unpadded inner IP packet lives at
     /// `wg_record[WG_DATA_HEADER_LEN..WG_DATA_HEADER_LEN + outcome.len]`.
     /// On any post-AEAD error, the payload slice is zeroized before returning.
-    #[allow(dead_code)] // #19592: shared zero-copy decap hook for zero-TUN host path & Tailscale (#19578)
     pub(crate) fn try_decap_in_place(
         &self,
         wg_record: &mut [u8],

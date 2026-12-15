@@ -2903,20 +2903,19 @@ fn failed_response_send_is_not_a_responder_completion_13665() {
     let (mut tun, _tun_test) = super::tun_standin_pair_9521();
     let exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
     let view = super::kernel_path::UncoveredKernelPathView;
-    let mut decap_buf = vec![0u8; 4096];
     let mut response_buf = vec![0u8; 4096];
     let hs_err_before = resp.counters().hs_send_errors.load(Ordering::Relaxed);
+    let mut msg1_mut = msg1.clone();
     let outcome = dispatch_inbound(
         &resp,
         &dead,
         false,
         None,
         &mut tun,
-        &msg1,
+        &mut msg1_mut,
         v6_from,
         None,
         None,
-        &mut decap_buf,
         &mut response_buf,
         "wg-test-13665",
         &exceptions,
@@ -3025,7 +3024,6 @@ fn dispatch_inbound_counts_busy_as_shed_and_full_as_full_17291() {
     let (mut tun, _tun_test) = super::tun_standin_pair_9521();
     let exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
     let mut wire = vec![0u8; 2048];
-    let mut decap_buf = vec![0u8; 4096];
     let mut response_buf = vec![0u8; 4096];
 
     // 1. Busy (contended queue lock) -> SHED, never FULL.
@@ -3039,11 +3037,10 @@ fn dispatch_inbound_counts_busy_as_shed_and_full_as_full_17291() {
         false,
         None,
         &mut tun,
-        &wire[..enc1.len],
+        &mut wire[..enc1.len],
         from,
         None,
         None,
-        &mut decap_buf,
         &mut response_buf,
         "wg0",
         &exceptions,
@@ -3094,11 +3091,10 @@ fn dispatch_inbound_counts_busy_as_shed_and_full_as_full_17291() {
         false,
         None,
         &mut tun,
-        &wire[..enc2.len],
+        &mut wire[..enc2.len],
         from,
         None,
         None,
-        &mut decap_buf,
         &mut response_buf,
         "wg0",
         &exceptions,
@@ -3135,11 +3131,10 @@ fn dispatch_inbound_counts_busy_as_shed_and_full_as_full_17291() {
         false,
         None,
         &mut tun,
-        &wire[..enc3.len],
+        &mut wire[..enc3.len],
         from,
         None,
         None,
-        &mut decap_buf,
         &mut response_buf,
         "wg0",
         &exceptions,
@@ -3438,7 +3433,6 @@ fn wg_control_inbound_local_dst_filter_and_pinned_emit_19237() {
     let (mut tun, _tun_peer) = tun_standin_pair_9521();
     let exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
     let view = super::kernel_path::UncoveredKernelPathView;
-    let mut decap_buf = vec![0u8; 4096];
     let mut response_buf = vec![0u8; 4096];
 
     // Build a valid msg1 from init_hs -> resp_hs.
@@ -3455,11 +3449,10 @@ fn wg_control_inbound_local_dst_filter_and_pinned_emit_19237() {
         fw_is_v6,
         Some(src_x),
         &mut tun,
-        &msg1,
+        &mut msg1,
         peer_addr,
         None,
         Some(primary_y),
-        &mut decap_buf,
         &mut response_buf,
         "wg-19237",
         &exceptions,
@@ -3491,11 +3484,10 @@ fn wg_control_inbound_local_dst_filter_and_pinned_emit_19237() {
         fw_is_v6,
         Some(src_x),
         &mut tun,
-        &msg1,
+        &mut msg1,
         peer_addr,
         None,
         Some(src_x),
-        &mut decap_buf,
         &mut response_buf,
         "wg-19237",
         &exceptions,

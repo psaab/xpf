@@ -392,3 +392,6 @@ pub(crate) const WG_OVERHEAD_V4: usize = 20 + 8 + WG_DATA_HEADER_LEN + POLY1305_
 
 /// Total per-packet WG overhead for IPv6 outer.
 pub(crate) const WG_OVERHEAD_V6: usize = 40 + 8 + WG_DATA_HEADER_LEN + POLY1305_TAG_LEN;
+
+#[cfg(test)]
+mod batch_19812_tests;

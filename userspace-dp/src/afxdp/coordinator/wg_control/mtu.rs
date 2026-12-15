@@ -17,7 +17,7 @@ use crate::afxdp::wg::{POLY1305_TAG_LEN, WG_DATA_HEADER_LEN, padded_len_capped};
 /// encapped size would exceed the threaded value, mirroring the
 /// transit-egress guard in frame/wg.rs (plan §4.3, §7 — the guard must
 /// hold in BOTH directions, against the SAME MTU model).
-pub(in crate::afxdp::coordinator) const WG_DEFAULT_OUTER_MTU: usize = 1500;
+pub(in crate::afxdp) const WG_DEFAULT_OUTER_MTU: usize = 1500;
 
 /// Outer-derived inner budget for `outer_mtu`: `outer_mtu - overhead`
 /// exactly (no worst-pad subtraction). When this budget is at or below

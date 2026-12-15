@@ -104,6 +104,13 @@ pub(in crate::afxdp) use wg_control::tun_origin::{
 // against the shim's ipv4_key without widening mod wg_control itself.
 #[cfg(test)]
 pub(in crate::afxdp) use wg_control::kernel_path::shim_v4_key;
+#[cfg(test)]
+pub(in crate::afxdp) use wg_control::kernel_path::{WgKernelPathIngress, WgKernelPathView};
+#[cfg(test)]
+pub(in crate::afxdp) use wg_control::{
+    EncapOutcome, WG_DEFAULT_OUTER_MTU, dispatch_inbound, encap_and_send_batch,
+    run_wg_control_loop, tun_standin_pair_9521,
+};
 pub(in crate::afxdp) use worker_manager::WorkerManager;
 pub(in crate::afxdp) use worker_manager::WorkerRecordsReader;
 // #6242: the per-worker transactional runtime record. Named by `bringup.rs`

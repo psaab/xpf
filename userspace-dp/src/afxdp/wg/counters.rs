@@ -259,9 +259,7 @@ impl WgCounters {
             DecapError::UnknownSession => &self.decap_drops_unknown_session,
             DecapError::CounterRejectAfterMessages => &self.decap_drops_counter_ceiling,
             DecapError::CryptoFailed => &self.decap_drops_crypto,
-            DecapError::ReplayDuplicate | DecapError::ReplayOutOfWindow => {
-                &self.decap_drops_replay
-            }
+            DecapError::ReplayDuplicate | DecapError::ReplayOutOfWindow => &self.decap_drops_replay,
             DecapError::AllowedIpsViolation => &self.decap_drops_allowed_ips,
             DecapError::MalformedInner(_) => &self.decap_drops_malformed_inner,
             DecapError::BufferTooSmall => &self.decap_drops_buffer,
@@ -285,16 +283,22 @@ impl WgCounters {
     /// returned variant is the same `NoSession`, so this mapper cannot
     /// tell them apart).
     pub(crate) fn count_encap_err(&self, e: EncapError) -> EncapError {
+        self.count_encap_err_n(e, 1)
+    }
+
+    /// Count `n` encap drops (for batched encap paths, #19812) by reason and
+    /// return the error unchanged.
+    pub(crate) fn count_encap_err_n(&self, e: EncapError, n: u64) -> EncapError {
         let c = match e {
             EncapError::RekeyRequired => &self.encap_drops_rekey_required,
             // Defensive: NoSession should never reach this mapper (see
             // doc above); attribute to no_session rather than lose it.
             EncapError::NoSession => &self.encap_drops_no_session,
-            EncapError::UnknownPeer
-            | EncapError::CryptoFailed
-            | EncapError::BufferTooSmall => &self.encap_drops_other,
+            EncapError::UnknownPeer | EncapError::CryptoFailed | EncapError::BufferTooSmall => {
+                &self.encap_drops_other
+            }
         };
-        Self::bump(c);
+        c.fetch_add(n, Ordering::Relaxed);
         e
     }
 
@@ -302,9 +306,7 @@ impl WgCounters {
     /// consume paths) and hand the error back.
     pub(crate) fn count_handshake_rx_err(&self, e: HandshakeError) -> HandshakeError {
         let c = match &e {
-            HandshakeError::Framing(FramingError::Mac1Mismatch) => {
-                &self.hs_rx_drops_mac1_mismatch
-            }
+            HandshakeError::Framing(FramingError::Mac1Mismatch) => &self.hs_rx_drops_mac1_mismatch,
             HandshakeError::Framing(_) | HandshakeError::OutputTooSmall => {
                 &self.hs_rx_drops_malformed
             }

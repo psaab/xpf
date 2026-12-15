@@ -13,7 +13,7 @@ use std::net::{IpAddr, SocketAddr, UdpSocket};
 /// handled INLINE at this site — before the same iteration's TUN
 /// burst — so the attempt machine's later pass cannot erase legitimate
 /// post-completion state (plan v9, Codex r5/r6 ordering traces).
-pub(super) enum InboundOutcome {
+pub(in crate::afxdp) enum InboundOutcome {
     /// Failed authentication / cookie / unknown type — no endpoint
     /// learning, no stamps.
     Unauthenticated,
@@ -32,13 +32,13 @@ pub(super) enum InboundOutcome {
 }
 
 impl InboundOutcome {
-    pub(super) fn authenticated(&self) -> bool {
+    pub(in crate::afxdp) fn authenticated(&self) -> bool {
         !matches!(self, InboundOutcome::Unauthenticated)
     }
 
     /// The authenticated peer's pubkey, if any (#1434 per-peer endpoint
     /// learning).
-    pub(super) fn peer(&self) -> Option<[u8; 32]> {
+    pub(in crate::afxdp) fn peer(&self) -> Option<[u8; 32]> {
         match self {
             InboundOutcome::Unauthenticated => None,
             InboundOutcome::Authenticated(pk)
@@ -74,6 +74,11 @@ pub(super) fn wg_inbound_local_dst_matches(
     src == dst
 }
 
+/// #19812: maximum TUN-read inner IP packets batched into one
+/// `WgEngine::try_encap_batch_into` call (one `PeerTable` load, one
+/// `peer.current` load, one `now_ns()`, and one `LOCK XADD` nonce batch).
+pub(super) const WG_TX_BATCH_MAX: usize = 8;
+
 /// Dispatch one inbound WG datagram on its type byte. The returned
 /// `InboundOutcome` tells the caller (a) whether the datagram
 /// cryptographically AUTHENTICATED — gating endpoint-learning so a
@@ -82,18 +87,23 @@ pub(super) fn wg_inbound_local_dst_matches(
 /// inline (edge drain + post-msg2 keepalive) before this iteration's
 /// TUN burst (plan v9 completion-site ordering). Type-3 (cookie),
 /// unknown types, and failed authentication are `Unauthenticated`.
-#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
-pub(super) fn dispatch_inbound(
+///
+/// #19812: Type-4 transport records decrypt zero-copy in-place inside
+/// `datagram` via `WgEngine::try_decap_in_place`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
+)]
+pub(in crate::afxdp) fn dispatch_inbound(
     engine: &crate::afxdp::wg::WgEngine,
     socket: &UdpSocket,
     socket_is_v6: bool,
     outer_source: Option<IpAddr>,
     _tun: &mut std::fs::File,
-    datagram: &[u8],
+    datagram: &mut [u8],
     from: SocketAddr,
     outer_ecn: Option<u8>,
     local_dst: Option<IpAddr>,
-    decap_buf: &mut [u8],
     response_buf: &mut [u8],
     tunnel_name: &str,
     recent_exceptions: &Arc<Mutex<ExceptionEventRing>>,
@@ -246,8 +256,14 @@ pub(super) fn dispatch_inbound(
             InboundOutcome::Unauthenticated
         }
         crate::afxdp::wg::WG_TYPE_DATA => {
-            match engine.try_decap(datagram, decap_buf) {
+            // #19812: zero-copy in-place decryption directly inside `datagram`
+            // (authenticated unpadded inner IP packet lives at
+            // `datagram[WG_DATA_HEADER_LEN..WG_DATA_HEADER_LEN + outcome.len]`;
+            // every post-AEAD error arm zeroizes the payload before returning).
+            match engine.try_decap_in_place(datagram) {
                 Ok(outcome) => {
+                    let inner_plaintext = &datagram[crate::afxdp::wg::WG_DATA_HEADER_LEN
+                        ..crate::afxdp::wg::WG_DATA_HEADER_LEN + outcome.len];
                     // #9521: an UNSTEERED listen port's transport record. The
                     // shim claims transport data for the steered listen-port
                     // SET (#9587), so a record for any port outside the set
@@ -255,7 +271,7 @@ pub(super) fn dispatch_inbound(
                     // plaintext to the TUN hands it to the kernel, where the
                     // armed forward fence (#10302) drops it as unallowlisted
                     // wgN transit — with no zone verdict, no session and no
-                    // tunnel counters. `try_decap` has
+                    // tunnel counters. `try_decap_in_place` has
                     // already authenticated it, so key confirmation, the replay
                     // window and endpoint roaming behave as for a keepalive; the
                     // plaintext is dropped and counted instead of written,
@@ -276,14 +292,13 @@ pub(super) fn dispatch_inbound(
                     // the nftables input chains); transit is dropped and
                     // counted. See `kernel_path.rs`.
                     let ingress = kernel_path_view.ingress(ingress_ifindex);
-                    let inner_is_local =
-                        super::kernel_path::inner_destination(&decap_buf[..outcome.len])
-                            .is_some_and(|dst| {
-                                // #14328: locality is resolved in the TUNNEL's
-                                // routing domain (spawned_logical_ifindex),
-                                // never the outer pktinfo ingress_ifindex.
-                                kernel_path_view.destination_is_local(dst, spawned_logical_ifindex)
-                            });
+                    let inner_is_local = super::kernel_path::inner_destination(inner_plaintext)
+                        .is_some_and(|dst| {
+                            // #14328: locality is resolved in the TUNNEL's
+                            // routing domain (spawned_logical_ifindex),
+                            // never the outer pktinfo ingress_ifindex.
+                            kernel_path_view.destination_is_local(dst, spawned_logical_ifindex)
+                        });
                     if super::kernel_path::kernel_path_disposition(ingress, inner_is_local)
                         == super::kernel_path::WgKernelPathDisposition::DropDegradedTransit
                     {
@@ -315,7 +330,7 @@ pub(super) fn dispatch_inbound(
                             crate::afxdp::wg_uncovered_forward::steer_uncovered_queue(
                                 &queue_table,
                                 crate::afxdp::wg_uncovered_forward::wg_uncovered_flow_hash(
-                                    &decap_buf[..outcome.len],
+                                    inner_plaintext,
                                 ),
                             )
                         else {
@@ -328,7 +343,7 @@ pub(super) fn dispatch_inbound(
                                 tunnel_endpoint_id,
                                 logical_ifindex: spawned_logical_ifindex,
                                 tunnel_name: tunnel_name.to_string(),
-                                inner: decap_buf[..outcome.len].to_vec(),
+                                inner: inner_plaintext.to_vec(),
                                 outer_ecn,
                                 config_generation: advisory_config_generation,
                                 fib_generation: advisory_fib_generation,
@@ -416,7 +431,8 @@ pub(super) fn dispatch_inbound(
 /// request that never left the box would admit replies with no causally-prior
 /// outbound packet (GRE's session-implies-emission invariant — its builder
 /// encapsulates BEFORE publishing).
-pub(super) enum EncapOutcome {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::afxdp) enum EncapOutcome {
     Sent,
     NoSession,
     MtuDrop,
@@ -424,11 +440,165 @@ pub(super) enum EncapOutcome {
     SendFailed,
 }
 
+/// #19812: zero-allocation batched encap + send for a contiguous run of inner IP
+/// packets targeting the same `(peer_pubkey, endpoint, outer_mtu)`. Uses
+/// `WgEngine::try_encap_batch_into` so the whole run pays one `PeerTable` load,
+/// one `peer.current` load, one clock read, and one atomic nonce reservation.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
+)]
+pub(in crate::afxdp) fn encap_and_send_batch(
+    engine: &crate::afxdp::wg::WgEngine,
+    socket: &UdpSocket,
+    socket_is_v6: bool,
+    outer_source: Option<IpAddr>,
+    peer_pubkey: &[u8; 32],
+    endpoint: SocketAddr,
+    inner_packets: &[&[u8]],
+    outs: &mut [&mut [u8]],
+    outer_mtu: usize,
+    tunnel_name: &str,
+    recent_exceptions: &Arc<Mutex<ExceptionEventRing>>,
+    results: &mut [EncapOutcome],
+) -> usize {
+    let count = inner_packets
+        .len()
+        .min(outs.len())
+        .min(results.len())
+        .min(WG_TX_BATCH_MAX);
+    if count == 0 {
+        return 0;
+    }
+
+    let inner_budget = wg_inner_budget(outer_mtu, endpoint.is_ipv6());
+    let mut eligible = [false; WG_TX_BATCH_MAX];
+    let mut outer_tos = [None; WG_TX_BATCH_MAX];
+    for i in 0..count {
+        let inner_ip = inner_packets[i];
+        // Exact pad-aware MTU guard (plan §4.3 / AGY H1) — symmetric with the
+        // transit-egress guard in frame/wg.rs, AND against the SAME MTU model
+        // (#2300 / #5291 / #16512).
+        let sub1280_v6 = !endpoint.is_ipv6()
+            && inner_ip.first().is_some_and(|b| b >> 4 == 6)
+            && inner_ip.len() > wg_inner_budget(outer_mtu, false)
+            && inner_ip.len() <= 1280;
+        if !sub1280_v6 && !wg_inner_fits_outer_mtu(inner_ip.len(), endpoint.is_ipv6(), outer_mtu) {
+            WgCounters::bump(&engine.counters().encap_mtu_drops);
+            debug_log!(
+                "WG[{}]: drop oversize inner {} (encapped > {})",
+                tunnel_name,
+                inner_ip.len(),
+                outer_mtu
+            );
+            results[i] = EncapOutcome::MtuDrop;
+            continue;
+        }
+        // #19812: pre-check engine ceiling (`WG_ENGINE_MAX_INNER_MTU`) and per-slot
+        // output buffer capacity BEFORE calling `try_encap_batch_into`, so a single
+        // oversized/short slot never aborts up to 7 valid packets in the same batch.
+        let padded_len = crate::afxdp::wg::padded_len_capped(inner_ip.len(), inner_budget);
+        let required =
+            crate::afxdp::wg::WG_DATA_HEADER_LEN + padded_len + crate::afxdp::wg::POLY1305_TAG_LEN;
+        if padded_len > crate::afxdp::wg::engine::WG_ENGINE_MAX_INNER_MTU
+            || outs[i].len() < required
+        {
+            let _ = engine
+                .counters()
+                .count_encap_err(crate::afxdp::wg::EncapError::BufferTooSmall);
+            results[i] = EncapOutcome::EncapFailed;
+            continue;
+        }
+        // #7758: RFC 6040 §4.1 ingress + uniform DSCP (RFC 2983 §3).
+        outer_tos[i] = match inner_ip.first().map(|b| b >> 4) {
+            Some(4) => Some(crate::afxdp::gre::inner_tos_byte(
+                inner_ip,
+                libc::AF_INET as u8,
+            )),
+            Some(6) => Some(crate::afxdp::gre::inner_tos_byte(
+                inner_ip,
+                libc::AF_INET6 as u8,
+            )),
+            _ => None,
+        };
+        eligible[i] = true;
+    }
+
+    let mut i = 0usize;
+    while i < count {
+        if !eligible[i] {
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        while i < count && eligible[i] {
+            i += 1;
+        }
+        let run_len = i - run_start;
+        let mut encap_outcomes = [crate::afxdp::wg::EncapOutcome {
+            len: 0,
+            receiver_index: 0,
+            counter: 0,
+            is_keepalive: false,
+            inner_len: 0,
+        }; WG_TX_BATCH_MAX];
+        match engine.try_encap_batch_into(
+            peer_pubkey,
+            &inner_packets[run_start..i],
+            &mut outs[run_start..i],
+            inner_budget,
+            &mut encap_outcomes[..run_len],
+        ) {
+            Ok(sealed) => {
+                for k in 0..sealed {
+                    let idx = run_start + k;
+                    let outcome = encap_outcomes[k];
+                    if let Err(e) = wg_send_to(
+                        socket,
+                        socket_is_v6,
+                        &outs[idx][..outcome.len],
+                        endpoint,
+                        outer_source,
+                        outer_tos[idx],
+                    ) {
+                        WgCounters::bump(&engine.counters().transport_send_errors);
+                        record_local_tunnel_exception(
+                            recent_exceptions,
+                            tunnel_name,
+                            format!("wg_socket_send:{e}"),
+                        );
+                        results[idx] = EncapOutcome::SendFailed;
+                    } else {
+                        engine.note_encap_sent(peer_pubkey, outcome);
+                        results[idx] = EncapOutcome::Sent;
+                    }
+                }
+            }
+            Err(crate::afxdp::wg::EncapError::NoSession) => {
+                // No confirmed session yet — request a handshake for THIS peer
+                // (rate-limited, #5164) and drop this run.
+                engine.request_handshake(peer_pubkey, monotonic_nanos());
+                for slot in &mut results[run_start..i] {
+                    *slot = EncapOutcome::NoSession;
+                }
+            }
+            Err(_e) => {
+                debug_log!("WG[{}]: encap batch drop reason={:?}", tunnel_name, _e);
+                for slot in &mut results[run_start..i] {
+                    *slot = EncapOutcome::EncapFailed;
+                }
+            }
+        }
+    }
+    count
+}
+
 /// Encap one inner IP packet read from the TUN and send it to the peer.
-/// NoSession arms the (control-thread) initiation timer; a single
-/// round-trip increments the WG egress counter exactly once (telemetry
-/// is consolidated on the engine, not per call site).
-#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+/// Delegates to [`encap_and_send_batch`] (`WgEngine::try_encap_batch_into`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
+)]
 pub(super) fn encap_and_send(
     engine: &crate::afxdp::wg::WgEngine,
     socket: &UdpSocket,
@@ -442,95 +612,22 @@ pub(super) fn encap_and_send(
     tunnel_name: &str,
     recent_exceptions: &Arc<Mutex<ExceptionEventRing>>,
 ) -> EncapOutcome {
-    // Exact pad-aware MTU guard (plan §4.3 / AGY H1) — symmetric with the
-    // transit-egress guard in frame/wg.rs, AND against the SAME MTU model
-    // (#2300): `outer_mtu` is the real underlay-egress MTU, not the old
-    // `WG_OUTER_MTU = 1500` hardcode. #5291: the caller resolves this
-    // PER PEER (the SELECTED peer's underlay, via `per_peer_outer_mtu`),
-    // so a multi-peer tunnel with asymmetric underlays sizes each peer's
-    // encap against its own path — matching the transit path's per-peer
-    // resolution (#2845/#3219). Drop oversize
-    // inner rather than emitting an outer datagram the kernel must
-    // fragment. The wgN TUN MTU (Go-side) is the first line; this is
-    // defense-in-depth for a mis-set MTU or a jumbo inner read off the TUN.
-    // #16512: host-originated IPv6 inners in (budget, 1280] on an IPv4
-    // outer are sent via the kernel UDP socket, whose IP stack
-    // fragments the outer datagram below IPv6 (RFC 8200 §5).
-    let sub1280_v6 = !endpoint.is_ipv6()
-        && inner_ip.first().is_some_and(|b| b >> 4 == 6)
-        && inner_ip.len() > wg_inner_budget(outer_mtu, false)
-        && inner_ip.len() <= 1280;
-    if !sub1280_v6 && !wg_inner_fits_outer_mtu(inner_ip.len(), endpoint.is_ipv6(), outer_mtu) {
-        // #1865: the #1736 v4-mapped blackhole class — full-MSS inner
-        // packets silently vanishing here moved ZERO bytes of forward
-        // TCP while pings passed. Now release-visible.
-        WgCounters::bump(&engine.counters().encap_mtu_drops);
-        debug_log!(
-            "WG[{}]: drop oversize inner {} (encapped > {})",
-            tunnel_name,
-            inner_ip.len(),
-            outer_mtu
-        );
-        return EncapOutcome::MtuDrop;
-    }
-    // #7758: RFC 6040 §4.1 ingress + uniform DSCP (RFC 2983 §3) -- copy the
-    // inner DS byte onto the outer header, exactly as the TRANSIT encap path
-    // does (`frame/wg.rs`, #2303) and GRE does (`gre.rs`, #2303).
-    //
-    // This path is the HOST-ORIGINATED one (inner read from the wgN TUN); the
-    // transit path has copied since #2303. Until now the two disagreed, so the
-    // same inner marking produced a different outer DSCP depending on whether
-    // the packet was transit or host-originated -- an internal routing detail
-    // no operator can see, visible to every downstream classifier.
-    //
-    // Reuses `gre::inner_tos_byte`, the same helper both other paths call, so
-    // the three cannot drift in what "the inner DS byte" means. The family is
-    // read from the IP version nibble, matching the decap arm above; an
-    // unrecognisable inner yields None and sends unmarked rather than guessing
-    // a family for a malformed packet.
-    let outer_tos = match inner_ip.first().map(|b| b >> 4) {
-        Some(4) => Some(crate::afxdp::gre::inner_tos_byte(
-            inner_ip,
-            libc::AF_INET as u8,
-        )),
-        Some(6) => Some(crate::afxdp::gre::inner_tos_byte(
-            inner_ip,
-            libc::AF_INET6 as u8,
-        )),
-        _ => None,
-    };
-    let inner_budget = wg_inner_budget(outer_mtu, endpoint.is_ipv6());
-    match engine.try_encap_capped(peer_pubkey, inner_ip, out, inner_budget) {
-        Ok(outcome) => {
-            if let Err(e) = wg_send_to(
-                socket,
-                socket_is_v6,
-                &out[..outcome.len],
-                endpoint,
-                outer_source,
-                outer_tos,
-            ) {
-                WgCounters::bump(&engine.counters().transport_send_errors);
-                record_local_tunnel_exception(
-                    recent_exceptions,
-                    tunnel_name,
-                    format!("wg_socket_send:{e}"),
-                );
-                EncapOutcome::SendFailed
-            } else {
-                engine.note_encap_sent(peer_pubkey, outcome);
-                EncapOutcome::Sent
-            }
-        }
-        Err(crate::afxdp::wg::EncapError::NoSession) => {
-            // No confirmed session yet — request a handshake for THIS peer
-            // (rate-limited, #5164) and drop this packet.
-            engine.request_handshake(peer_pubkey, monotonic_nanos());
-            EncapOutcome::NoSession
-        }
-        Err(_e) => {
-            debug_log!("WG[{}]: encap drop reason={:?}", tunnel_name, _e);
-            EncapOutcome::EncapFailed
-        }
-    }
+    let inners = [inner_ip];
+    let mut outs = [out];
+    let mut outcomes = [EncapOutcome::EncapFailed];
+    let _ = encap_and_send_batch(
+        engine,
+        socket,
+        socket_is_v6,
+        outer_source,
+        peer_pubkey,
+        endpoint,
+        &inners,
+        &mut outs,
+        outer_mtu,
+        tunnel_name,
+        recent_exceptions,
+        &mut outcomes,
+    );
+    outcomes[0]
 }

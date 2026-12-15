@@ -97,7 +97,15 @@ use attempt::{
     AttemptTrigger, HandshakeAttempt, drive_attempt_machine, pace_keepalive_skip, send_keepalive,
     start_attempt,
 };
-use dispatch::{EncapOutcome, InboundOutcome, dispatch_inbound, encap_and_send};
+use dispatch::WG_TX_BATCH_MAX;
+#[cfg(test)]
+use dispatch::encap_and_send;
+#[cfg(test)]
+pub(in crate::afxdp) use dispatch::{
+    EncapOutcome, InboundOutcome, dispatch_inbound, encap_and_send_batch,
+};
+#[cfg(not(test))]
+use dispatch::{EncapOutcome, InboundOutcome, dispatch_inbound, encap_and_send_batch};
 pub(crate) use sock::bind_tailscale_reuseport_udp;
 pub(super) use sock::wg_outer_bind_device_for_transport_table;
 use sock::{
@@ -108,7 +116,7 @@ use sock::{
 // tunnel_supervision.rs names the last-resort outer-MTU fallback at
 // `wg_control::WG_DEFAULT_OUTER_MTU` — re-export at the historical path
 // with its pre-split coordinator-tree visibility.
-pub(super) use mtu::WG_DEFAULT_OUTER_MTU;
+pub(in crate::afxdp) use mtu::WG_DEFAULT_OUTER_MTU;
 
 // Test-only seams named only by wg_control_tests.rs — cfg-gated so
 // non-test builds carry no unused imports (the #6436 gating precedent).
@@ -339,7 +347,7 @@ pub(super) fn wg_control_loop(
     clippy::too_many_arguments,
     reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
 )]
-fn run_wg_control_loop(
+pub(in crate::afxdp) fn run_wg_control_loop(
     tunnel_name: &str,
     engine: &crate::afxdp::wg::WgEngine,
     socket: &UdpSocket,
@@ -422,7 +430,7 @@ fn open_wg_tun(tunnel_name: &str) -> Result<(std::fs::File, String), String> {
 /// non-blocking before the loop runs, and a blocking stand-in hangs the loop in
 /// its TUN read.
 #[cfg(test)]
-pub(super) fn tun_standin_pair_9521() -> (std::fs::File, std::fs::File) {
+pub(in crate::afxdp) fn tun_standin_pair_9521() -> (std::fs::File, std::fs::File) {
     use std::os::fd::FromRawFd;
     let mut fds = [0i32; 2];
     let rc = unsafe {
@@ -600,12 +608,15 @@ fn run_wg_control_loop_with_kernel_path_and_forward(
     // peer drives its own keepalive/rekey timers.
     let (peer_pubkeys, mut effective_endpoints, mut last_authenticated_rx) =
         init_consumer_state(engine);
-    // 64 KiB scratch for both directions (max IP packet; WG records are
-    // smaller). Single allocation at thread start — no per-packet alloc.
+    // 64 KiB scratch for inbound socket recv + handshake responses, plus
+    // pre-allocated zero-alloc TUN/encap batch buffers for #19812 batched TX.
+    // Single allocation at thread start — no per-packet heap allocs.
     let mut sock_buf = vec![0u8; 65_535];
-    let mut tun_buf = vec![0u8; 65_535];
-    let mut decap_buf = vec![0u8; 65_535];
     let mut encap_buf = vec![0u8; 65_535];
+    let mut tun_batch_bufs: Vec<Vec<u8>> =
+        (0..WG_TX_BATCH_MAX).map(|_| vec![0u8; 65_535]).collect();
+    let mut encap_batch_bufs: Vec<Vec<u8>> =
+        (0..WG_TX_BATCH_MAX).map(|_| vec![0u8; 65_535]).collect();
 
     let socket_fd = socket.as_raw_fd();
     let tun_fd = tun.as_raw_fd();
@@ -761,11 +772,10 @@ fn run_wg_control_loop_with_kernel_path_and_forward(
                         socket_is_v6,
                         outer_source,
                         &mut tun,
-                        &sock_buf[..len],
+                        &mut sock_buf[..len],
                         from,
                         outer_ecn,
                         local_dst,
-                        &mut decap_buf,
                         &mut encap_buf,
                         tunnel_name,
                         recent_exceptions,
@@ -851,135 +861,175 @@ fn run_wg_control_loop_with_kernel_path_and_forward(
             }
         }
 
-        // --- Egress: TUN → engine → kernel socket ---
-        // #1434 cryptokey routing: each inner packet read off the TUN is
-        // routed to the peer whose AllowedIPs cover its DESTINATION
-        // (longest-prefix match), then encapped toward THAT peer's
-        // effective endpoint. A packet whose dst no peer claims, or whose
-        // peer has no known endpoint yet (responder-only, pre-handshake),
-        // is dropped (counted) — there is nowhere to send it.
-        for _ in 0..WG_RX_BURST {
-            match tun.read(&mut tun_buf) {
-                Ok(len) if len > 0 => {
-                    did_work = true;
-                    tun_fatal_reads = 0;
-                    let inner = &tun_buf[..len];
-                    // The TUN delivers a bare inner IP packet (no L2).
-                    // Sniff the family from the version nibble.
-                    let af = match inner.first().map(|b| b >> 4) {
-                        Some(4) => libc::AF_INET as u8,
-                        Some(6) => libc::AF_INET6 as u8,
-                        _ => {
+        // --- Egress: TUN → engine → kernel socket (#19812 batched TX) ---
+        // Drain up to WG_RX_BURST packets in zero-alloc batches of up to
+        // WG_TX_BATCH_MAX, cryptokey-routing each packet and grouping
+        // contiguous runs targeting the same (peer, endpoint, outer_mtu) into
+        // one `encap_and_send_batch` (`try_encap_batch_into`) call.
+        let mut tun_reads_total = 0usize;
+        while tun_reads_total < WG_RX_BURST {
+            let chunk_limit = WG_TX_BATCH_MAX.min(WG_RX_BURST - tun_reads_total);
+            let mut batch_len = 0usize;
+            let mut batch_pkt_lens = [0usize; WG_TX_BATCH_MAX];
+            let mut batch_targets: [Option<([u8; 32], SocketAddr, usize)>; WG_TX_BATCH_MAX] =
+                [None; WG_TX_BATCH_MAX];
+            let mut hit_eof_or_err = false;
+            for slot in 0..chunk_limit {
+                match tun.read(&mut tun_batch_bufs[slot]) {
+                    Ok(len) if len > 0 => {
+                        did_work = true;
+                        tun_fatal_reads = 0;
+                        tun_reads_total += 1;
+                        let inner = &tun_batch_bufs[slot][..len];
+                        let af = match inner.first().map(|b| b >> 4) {
+                            Some(4) => libc::AF_INET as u8,
+                            Some(6) => libc::AF_INET6 as u8,
+                            _ => {
+                                WgCounters::bump(&engine.counters().tun_rx_drops_no_endpoint);
+                                continue;
+                            }
+                        };
+                        let Some(dst) = crate::afxdp::gre::inner_dst_ip(inner, af) else {
                             WgCounters::bump(&engine.counters().tun_rx_drops_no_endpoint);
                             continue;
-                        }
-                    };
-                    let Some(dst) = crate::afxdp::gre::inner_dst_ip(inner, af) else {
-                        WgCounters::bump(&engine.counters().tun_rx_drops_no_endpoint);
+                        };
+                        let Some((pk, _ep)) = engine.peer_for_dest(dst) else {
+                            WgCounters::bump(&engine.counters().tun_rx_drops_no_endpoint);
+                            continue;
+                        };
+                        let Some(&ep) = effective_endpoints.get(&pk) else {
+                            WgCounters::bump(&engine.counters().tun_rx_drops_no_endpoint);
+                            continue;
+                        };
+                        let peer_outer_mtu =
+                            per_peer_outer_mtu.get(&pk).copied().unwrap_or(outer_mtu);
+                        batch_pkt_lens[slot] = len;
+                        batch_targets[slot] = Some((pk, ep, peer_outer_mtu));
+                        batch_len = slot + 1;
+                    }
+                    Ok(_) => {
+                        hit_eof_or_err = true;
+                        break;
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        hit_eof_or_err = true;
+                        break;
+                    }
+                    Err(e) => {
+                        tun_fatal_reads += 1;
+                        record_local_tunnel_exception(
+                            recent_exceptions,
+                            tunnel_name,
+                            format!("wg_tun_read:{e}"),
+                        );
+                        hit_eof_or_err = true;
+                        break;
+                    }
+                }
+            }
+            if batch_len > 0 {
+                let now_ns = monotonic_nanos();
+                let mut cursor = 0usize;
+                while cursor < batch_len {
+                    let Some((pk, ep, peer_outer_mtu)) = batch_targets[cursor] else {
+                        cursor += 1;
                         continue;
                     };
-                    let Some((pk, _ep)) = engine.peer_for_dest(dst) else {
-                        // No peer owns this destination's AllowedIPs.
-                        WgCounters::bump(&engine.counters().tun_rx_drops_no_endpoint);
-                        continue;
-                    };
-                    let Some(&ep) = effective_endpoints.get(&pk) else {
-                        // The owning peer has no known endpoint yet
-                        // (responder-only, learned at runtime). Drop —
-                        // the reply path opens once the peer is heard
-                        // from (#1865 endpoint-learning, now per-peer).
-                        WgCounters::bump(&engine.counters().tun_rx_drops_no_endpoint);
-                        continue;
-                    };
-                    // #5291: size THIS peer's encap against ITS OWN
-                    // underlay MTU (cryptokey routing picked `pk`/`ep`
-                    // for the inner dst), mirroring the AF_XDP transit
-                    // path's per-peer resolution (#2845/#3219). A peer
-                    // whose per-peer MTU was unresolvable at spawn
-                    // (learned/roamed endpoint) falls back to the
-                    // interface-level scalar — the pre-#5291 behaviour.
-                    let peer_outer_mtu = per_peer_outer_mtu.get(&pk).copied().unwrap_or(outer_mtu);
-                    // #10038: parse->dedup->encap->publish-on-Sent. The parse is
-                    // cheap (wrap + flow key); the full build (outer FIB resolve
-                    // + reverse synthesis) runs only on a dedup miss AND encap
-                    // success. Every skip arm still encapsulates — the publish is
-                    // gated, the encap never is.
-                    let now_ns = monotonic_nanos();
-                    let tun_origin_parsed = if tun_origin_attached {
-                        tun_origin::parse_wg_tun_origin_flow(inner, &forwarding, tunnel_endpoint_id)
-                    } else {
-                        None
-                    };
-                    let tun_origin_due = tun_origin_parsed.as_ref().is_some_and(|parsed| {
-                        tun_origin::wg_tun_origin_publish_due(
-                            &mut tun_origin_sessions,
-                            &mut tun_origin_last_prune_ns,
-                            &parsed.flow.forward_key,
-                            parsed.meta.protocol,
-                            now_ns,
-                        )
-                    });
-                    let encap_outcome = encap_and_send(
+                    let run_start = cursor;
+                    cursor += 1;
+                    while cursor < batch_len
+                        && batch_targets[cursor] == Some((pk, ep, peer_outer_mtu))
+                    {
+                        cursor += 1;
+                    }
+                    let run_len = cursor - run_start;
+                    let mut inners: [&[u8]; WG_TX_BATCH_MAX] = [&[]; WG_TX_BATCH_MAX];
+                    for k in 0..run_len {
+                        let slot = run_start + k;
+                        inners[k] = &tun_batch_bufs[slot][..batch_pkt_lens[slot]];
+                    }
+                    let mut out_slices: smallvec::SmallVec<[&mut [u8]; WG_TX_BATCH_MAX]> =
+                        smallvec::SmallVec::new();
+                    for buf in encap_batch_bufs.iter_mut().take(run_len) {
+                        out_slices.push(buf.as_mut_slice());
+                    }
+                    let mut outcomes = [EncapOutcome::EncapFailed; WG_TX_BATCH_MAX];
+                    let _ = encap_and_send_batch(
                         engine,
                         socket,
                         socket_is_v6,
                         outer_source,
                         &pk,
                         ep,
-                        inner,
-                        &mut encap_buf,
+                        &inners[..run_len],
+                        &mut out_slices[..run_len],
                         peer_outer_mtu,
                         tunnel_name,
                         recent_exceptions,
+                        &mut outcomes[..run_len],
                     );
-                    if tun_origin_due
-                        && matches!(encap_outcome, EncapOutcome::Sent)
-                        && let Some(parsed) = &tun_origin_parsed
-                    {
-                        match tun_origin::build_wg_tun_origin_entries(
-                            parsed,
-                            ep,
-                            tunnel_endpoint_id,
-                            &forwarding,
-                            ha_runtime.as_ref(),
-                            dynamic_neighbors,
-                            now_ns / 1_000_000_000,
-                        ) {
-                            Ok(entries) => tun_origin::publish_wg_tun_origin_entries(
-                                shared_sessions,
-                                shared_nat_sessions,
-                                shared_forward_wire_sessions,
-                                shared_owner_rg_indexes,
+                    // #10038 / #19812: parse + dedup + publish strictly on Sent,
+                    // inside the post-send loop so packet k=0 populates
+                    // `tun_origin_sessions` and deduplicates k=1..run_len of the
+                    // same flow (1 publish/lock per burst instead of up to 8x).
+                    if tun_origin_attached {
+                        for k in 0..run_len {
+                            if !matches!(outcomes[k], EncapOutcome::Sent) {
+                                continue;
+                            }
+                            let Some(parsed) = tun_origin::parse_wg_tun_origin_flow(
+                                inners[k],
+                                &forwarding,
+                                tunnel_endpoint_id,
+                            ) else {
+                                continue;
+                            };
+                            if !tun_origin::wg_tun_origin_publish_due(
                                 &mut tun_origin_sessions,
-                                &mut tun_origin_tombstones,
-                                &entries,
-                                tun_origin::wg_tun_origin_packet_initiates(parsed),
+                                &mut tun_origin_last_prune_ns,
+                                &parsed.flow.forward_key,
+                                parsed.meta.protocol,
                                 now_ns,
-                            ),
-                            Err(reason) => {
-                                #[cfg(not(feature = "debug-log"))]
-                                let _ = &reason;
-                                debug_log!(
-                                    "WG[{}]: TUN-origin publish skipped endpoint={} reason={}",
-                                    tunnel_name,
-                                    tunnel_endpoint_id,
-                                    reason
-                                );
+                            ) {
+                                continue;
+                            }
+                            match tun_origin::build_wg_tun_origin_entries(
+                                &parsed,
+                                ep,
+                                tunnel_endpoint_id,
+                                &forwarding,
+                                ha_runtime.as_ref(),
+                                dynamic_neighbors,
+                                now_ns / 1_000_000_000,
+                            ) {
+                                Ok(entries) => tun_origin::publish_wg_tun_origin_entries(
+                                    shared_sessions,
+                                    shared_nat_sessions,
+                                    shared_forward_wire_sessions,
+                                    shared_owner_rg_indexes,
+                                    &mut tun_origin_sessions,
+                                    &mut tun_origin_tombstones,
+                                    &entries,
+                                    tun_origin::wg_tun_origin_packet_initiates(&parsed),
+                                    now_ns,
+                                ),
+                                Err(reason) => {
+                                    #[cfg(not(feature = "debug-log"))]
+                                    let _ = &reason;
+                                    debug_log!(
+                                        "WG[{}]: TUN-origin publish skipped endpoint={} reason={}",
+                                        tunnel_name,
+                                        tunnel_endpoint_id,
+                                        reason
+                                    );
+                                }
                             }
                         }
                     }
                 }
-                Ok(_) => break,
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) => {
-                    tun_fatal_reads += 1;
-                    record_local_tunnel_exception(
-                        recent_exceptions,
-                        tunnel_name,
-                        format!("wg_tun_read:{e}"),
-                    );
-                    break;
-                }
+            }
+            if hit_eof_or_err {
+                break;
             }
         }
         if tun_fatal_reads >= WG_TUN_FATAL_READ_LIMIT {
