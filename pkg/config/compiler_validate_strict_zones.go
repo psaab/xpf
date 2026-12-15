@@ -250,7 +250,14 @@ type zoneInterfaceMembershipConflict struct {
 	secondZone string
 }
 
+// zoneInterfaceMembershipConflictsHook is an optional test-only observer
+// invoked once per full membership-conflict analysis (#19813).
+var zoneInterfaceMembershipConflictsHook func()
+
 func zoneInterfaceMembershipConflicts(cfg *Config) []zoneInterfaceMembershipConflict {
+	if zoneInterfaceMembershipConflictsHook != nil {
+		zoneInterfaceMembershipConflictsHook()
+	}
 	if cfg == nil {
 		return nil
 	}

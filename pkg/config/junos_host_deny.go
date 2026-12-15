@@ -1116,11 +1116,10 @@ func junosHostZoneExemptNetdevs(cfg *Config, zoneName string, zone *ZoneConfig, 
 				physicalNetdev, unit.VlanID)
 		}
 	}
-	// #14351: synthetic bound secure-tunnel unit rows (same refs as coverage).
+	// #14351, #19813: synthetic bound secure-tunnel unit rows (same refs as
+	// coverage). ZoneAuthoredBoundSecureTunnelUnitRefs already computes
+	// QuarantinedZoneInterfaceKeys(cfg) once and excludes conflicted refs.
 	for ref := range ZoneAuthoredBoundSecureTunnelUnitRefs(cfg) {
-		if _, conflicted := QuarantinedZoneInterfaceKeys(cfg)[ref]; conflicted {
-			continue
-		}
 		s := cfg.SplitInterfaceUnitRef(ref)
 		if iface := cfg.Interfaces.Interfaces[s.Base]; iface != nil {
 			if unitNum, _, err := CanonicalLogicalUnit(s.UnitTok); err == nil {
@@ -1518,15 +1517,13 @@ func junosHostZoneNetdevCoverageMap(cfg *Config) map[string]junosHostZoneNetdevC
 				junosHostLinuxNameWith(cfg, ifName, nil, tunNames), unit.VlanID)
 		}
 	}
-	// #14351: synthetic bound secure-tunnel unit rows (snapshot parity with
-	// appendBindInterfaceOnlySecureTunnelRows / authoredZoneRefs). Their
-	// zone is already in zoneByIface; addRow filters by it. The netdev must
-	// come from the authored bind-interface spelling
+	// #14351, #19813: synthetic bound secure-tunnel unit rows (snapshot parity
+	// with appendBindInterfaceOnlySecureTunnelRows / authoredZoneRefs). Their
+	// zone is already in zoneByIface; addRow filters by it, and
+	// ZoneAuthoredBoundSecureTunnelUnitRefs already excludes quarantined refs.
+	// The netdev must come from the authored bind-interface spelling
 	// (SecureTunnelNetdevForRef), not the unit-0 collapse.
 	for ref := range ZoneAuthoredBoundSecureTunnelUnitRefs(cfg) {
-		if _, conflicted := QuarantinedZoneInterfaceKeys(cfg)[ref]; conflicted {
-			continue
-		}
 		s := cfg.SplitInterfaceUnitRef(ref)
 		if iface := cfg.Interfaces.Interfaces[s.Base]; iface != nil {
 			if unitNum, _, err := CanonicalLogicalUnit(s.UnitTok); err == nil {
