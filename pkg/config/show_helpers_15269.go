@@ -19,6 +19,28 @@ func SyslogZoneNames(cfg *Config) map[uint32]string {
 	return SurvivorZoneNames(ids, cfg)
 }
 
+// TersePhysicalDisabled reports whether physical interface physName is
+// administratively disabled in configuration for `show interfaces terse`
+// (#19927). Shared by local CLI and gRPC terse physical headings.
+func TersePhysicalDisabled(cfg *Config, physName string) bool {
+	if cfg == nil {
+		return false
+	}
+	ifc, ok := LookupInterface(cfg, physName)
+	return ok && ifc != nil && ifc.Disable
+}
+
+// TerseLogicalLookupName returns the exact kernel netdev name for a terse
+// logical unit row (#19926). Tagged VLAN units (vlanID > 0) resolve strictly
+// to "<linuxPhys>.<vlanID>" and must never fall back to the parent device.
+func TerseLogicalLookupName(physName string, vlanID int) string {
+	base := LinuxIfName(physName)
+	if vlanID > 0 {
+		return fmt.Sprintf("%s.%d", base, vlanID)
+	}
+	return base
+}
+
 // TerseUnitDisabled reports whether logical unit physName.unitNum is
 // administratively disabled for `show interfaces terse`: interface-level
 // Disable disables every unit, otherwise the unit's own Disable (#14575).

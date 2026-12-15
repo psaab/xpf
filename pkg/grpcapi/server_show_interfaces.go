@@ -16,6 +16,20 @@ import (
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
 )
 
+// terseLookupIface resolves kernel flags and addresses for one netdev name in
+// showInterfacesTerse. Unexported package seam so unit tests can hermetically
+// simulate parent-present/child-absent VLANs and kernel-up/down states (#19926, #19927).
+var terseLookupIface = defaultTerseLookupIface
+
+func defaultTerseLookupIface(name string) (net.Flags, []net.Addr, bool) {
+	iface, err := net.InterfaceByName(name)
+	if err != nil || iface == nil {
+		return 0, nil, false
+	}
+	addrs, _ := iface.Addrs()
+	return iface.Flags, addrs, true
+}
+
 // interfaceUnitKernelName returns the Linux netdev used to read a logical
 // unit's addresses. Junos names use slashes, unlike Linux interface names;
 // VLAN addresses are on the dot-suffixed VLAN netdev.
@@ -732,18 +746,22 @@ func (s *Server) showInterfacesTerse(cfg *config.Config, filterName string) (*pb
 					link = "down"
 				}
 			} else {
-				// Local interface: query kernel.
+				// Local interface: derive configured admin intent independently of
+				// observed kernel state (#19927), matching local CLI terse.
+				if config.TersePhysicalDisabled(cfg, u.physName) {
+					admin = "down"
+				}
 				// For RETH interfaces, get status from physical member
 				statusIf := u.physName
 				if phys, ok := rethToPhys[u.physName]; ok {
 					statusIf = phys
 				}
 				kernelIf := config.LinuxIfName(statusIf)
-				iface, err := net.InterfaceByName(kernelIf)
-				if err != nil {
+				flags, _, ok := terseLookupIface(kernelIf)
+				if !ok {
 					link = "down"
 				} else {
-					if iface.Flags&net.FlagUp == 0 {
+					if flags&net.FlagUp == 0 {
 						admin = "down"
 					}
 					data, err := os.ReadFile("/sys/class/net/" + kernelIf + "/operstate")
@@ -783,12 +801,15 @@ func (s *Server) showInterfacesTerse(cfg *config.Config, filterName string) (*pb
 					link = "down"
 				}
 			} else {
+				if config.TersePhysicalDisabled(cfg, u.physName) {
+					admin = "down"
+				}
 				kernelIf := config.LinuxIfName(u.physName)
-				iface, err := net.InterfaceByName(kernelIf)
-				if err != nil {
+				flags, _, ok := terseLookupIface(kernelIf)
+				if !ok {
 					link = "down"
 				} else {
-					if iface.Flags&net.FlagUp == 0 {
+					if flags&net.FlagUp == 0 {
 						admin = "down"
 					}
 					data, err := os.ReadFile("/sys/class/net/" + kernelIf + "/operstate")
@@ -863,20 +884,13 @@ func (s *Server) showInterfacesTerse(cfg *config.Config, filterName string) (*pb
 			continue
 		}
 
-		// Normal interface: get addresses from kernel
-		lookupName := config.LinuxIfName(u.physName)
-		if u.vlanID > 0 {
-			lookupName = fmt.Sprintf("%s.%d", config.LinuxIfName(u.physName), u.vlanID)
-		}
+		// Normal interface: get addresses from the exact logical kernel device (#19926).
+		// Tagged VLAN units must never fall back to the parent device when absent.
+		lookupName := config.TerseLogicalLookupName(u.physName, u.vlanID)
 
 		var v4Addrs, v6Addrs []string
-		liface, err := net.InterfaceByName(lookupName)
-		if err != nil {
-			// Try the physical interface for unit 0
-			liface, err = net.InterfaceByName(config.LinuxIfName(u.physName))
-		}
-		if err == nil {
-			addrs, _ := liface.Addrs()
+		flags, addrs, found := terseLookupIface(lookupName)
+		if found {
 			for _, addr := range addrs {
 				ipNet, ok := addr.(*net.IPNet)
 				if !ok {
@@ -900,10 +914,10 @@ func (s *Server) showInterfacesTerse(cfg *config.Config, filterName string) (*pb
 			admin = "down"
 			v4Addrs, v6Addrs = nil, nil
 		}
-		if liface == nil {
+		if !found {
 			link = "down"
 		} else {
-			if liface.Flags&net.FlagUp == 0 {
+			if flags&net.FlagUp == 0 {
 				admin = "down"
 			}
 		}
