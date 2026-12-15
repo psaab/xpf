@@ -226,6 +226,12 @@ type ExporterCollectorHealth struct {
 	Instance string `json:"instance"`
 	Template string `json:"template"`
 	Family   string `json:"family"`
+	// BuildFailed marks a configured-but-unbuilt exporter group whose
+	// constructor failed (#19931). Passive status surfaces render it as a
+	// construction failure rather than "No flow export configured"; Prometheus
+	// collector write-health metrics skip it because build state is emitted by
+	// xpf_flowexport_build_failed (#9166).
+	BuildFailed bool `json:"build_failed,omitempty"`
 	CollectorHealth
 }
 

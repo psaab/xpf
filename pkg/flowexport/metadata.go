@@ -107,6 +107,75 @@ func FormatTestExportResultLine(r TestExportResult) string {
 		r.Protocol, r.Family, inst, r.Collectors, st)
 }
 
+// FormatCollectorHealthLabel formats the shared identity header for one
+// collector health row across local CLI and remote gRPC statistics views
+// (#19930). Family is included explicitly so dual-family groups targeting the
+// same collector address remain unambiguous without relying on row order.
+func FormatCollectorHealthLabel(h ExporterCollectorHealth) string {
+	var b strings.Builder
+	addr := h.Address
+	if addr == "" {
+		addr = "(none)"
+	}
+	fmt.Fprintf(&b, "Collector %s (%s)", addr, h.Protocol)
+	if h.Family != "" {
+		fmt.Fprintf(&b, " family %s", h.Family)
+	}
+	if h.SourceAddress != "" {
+		fmt.Fprintf(&b, " source %s", h.SourceAddress)
+	}
+	if h.Instance != "" {
+		fmt.Fprintf(&b, " instance %s", h.Instance)
+	}
+	if h.Template != "" {
+		fmt.Fprintf(&b, " template %s", h.Template)
+	}
+	return b.String()
+}
+
+// FormatCollectorStatistics renders the passive per-collector NetFlow v9 /
+// IPFIX statistics view shared by local CLI and remote gRPC ShowText (#2464,
+// #19930, #19931). Live collectors show write-health counters; unbuilt groups
+// whose constructor failed render BUILD FAILED with their construction error
+// instead of collapsing to "No flow export configured".
+func FormatCollectorStatistics(health []ExporterCollectorHealth) string {
+	if len(health) == 0 {
+		return "No flow export configured\n"
+	}
+	var b strings.Builder
+	b.WriteString("Flow export collector statistics:\n")
+	for _, h := range health {
+		fmt.Fprintf(&b, "  %s\n", FormatCollectorHealthLabel(h))
+		if h.BuildFailed {
+			b.WriteString("    State:          BUILD FAILED\n")
+			if h.LastError != "" {
+				fmt.Fprintf(&b, "    Last error:     %s\n", h.LastError)
+			}
+			continue
+		}
+		state := "up"
+		if !h.Healthy {
+			state = "DOWN"
+		}
+		fmt.Fprintf(&b, "    State:          %s\n", state)
+		fmt.Fprintf(&b, "    Write attempts: %d\n", h.WriteAttempts)
+		fmt.Fprintf(&b, "    Write failures: %d\n", h.WriteFailures)
+		if h.WriteSkipped > 0 {
+			fmt.Fprintf(&b, "    Write skipped:  %d (unhealthy backoff)\n", h.WriteSkipped)
+		}
+		if !h.LastSuccessTime.IsZero() {
+			fmt.Fprintf(&b, "    Last success:   %s\n", h.LastSuccessTime.Format("2006-01-02 15:04:05"))
+		}
+		if !h.LastFailureTime.IsZero() {
+			fmt.Fprintf(&b, "    Last failure:   %s\n", h.LastFailureTime.Format("2006-01-02 15:04:05"))
+		}
+		if h.LastError != "" {
+			fmt.Fprintf(&b, "    Last error:     %s\n", h.LastError)
+		}
+	}
+	return b.String()
+}
+
 func combineTestExportTargets(tmpl, data []collectorWriteOutcome) []TestExportTargetResult {
 	n := len(tmpl)
 	if len(data) > n {

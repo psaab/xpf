@@ -159,6 +159,12 @@ func (c *xpfCollector) collectSurfaceADDNSMetrics(ch chan<- prometheus.Metric) {
 func (c *xpfCollector) collectFlowExportMetrics(ch chan<- prometheus.Metric) {
 	if c.deps.flowCollectorHealthFn != nil {
 		for _, h := range c.deps.flowCollectorHealthFn() {
+			// #19931: unbuilt constructor-failure entries are surfaced by passive
+			// collector status views and xpf_flowexport_build_failed (#9166), not
+			// as synthetic write-health counter series.
+			if h.BuildFailed {
+				continue
+			}
 			c.emitConstMetric(ch, c.flowExportCollectorWriteAttemptsTotal,
 				prometheus.CounterValue, float64(h.WriteAttempts), h.Protocol, h.Instance, h.Template, h.Family, h.Address, h.SourceAddress)
 			c.emitConstMetric(ch, c.flowExportCollectorWriteFailuresTotal,

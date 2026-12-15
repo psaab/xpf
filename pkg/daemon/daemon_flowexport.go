@@ -392,7 +392,8 @@ type flowGroup struct {
 // ExportConfig.sampleCounter, so the callback evaluates SampledForOpen
 // EXACTLY ONCE per instance and fans out to every group (#2461).
 type flowBundle struct {
-	groups []flowGroup
+	groups           []flowGroup
+	failedCollectors []flowexport.ExporterCollectorHealth
 }
 
 // firstExp returns the first running group exporter, or nil.
@@ -627,6 +628,7 @@ func (ff *flowFamily) reconcile(cfg *config.Config) bool {
 	var failedErr error
 	failed := make(map[string]bool)
 	failedByKey := make(map[string]flowexport.TestExportResult)
+	failedCollectorsByKey := make(map[string][]flowexport.ExporterCollectorHealth)
 	failedInstances := make(map[string]bool)
 	desiredKeys := make(map[string]bool)
 	for _, ec := range ecs {
@@ -637,17 +639,20 @@ func (ff *flowFamily) reconcile(cfg *config.Config) bool {
 		if err != nil {
 			slog.Warn("failed to create flow exporter group; other groups continue",
 				"family", ff.name, "template", ec.TemplateName, "instance", ec.InstanceName, "err", err)
+			k := flowGroupKey(ec)
+			fam := flowExportAddressFamily(ec.GroupIsV6)
 			failed[flowFailedKey(ff.name, ec)] = true
-			failedByKey[flowGroupKey(ec)] = flowexport.TestExportResult{
+			failedByKey[k] = flowexport.TestExportResult{
 				Protocol:   ff.name,
 				Instance:   ec.InstanceName,
 				Template:   ec.TemplateName,
-				Family:     flowExportAddressFamily(ec.GroupIsV6),
+				Family:     fam,
 				Collectors: len(ec.Collectors),
 				Sent:       false,
 				Status:     "failed",
 				Error:      err.Error(),
 			}
+			failedCollectorsByKey[k] = buildFailedCollectorEntries(ff.name, fam, ec, err.Error())
 			failedInstances[ec.InstanceName] = true
 			if failedErr == nil {
 				failedErr = err
@@ -660,8 +665,9 @@ func (ff *flowFamily) reconcile(cfg *config.Config) bool {
 	}
 	retainedGroups, retainedExps := ff.retainedLocked(failedInstances, desiredKeys, oldByKey)
 	if len(newGroups) == 0 && len(retainedGroups) == 0 {
+		unbuiltCollectors := unbuiltFailedCollectors(ecs, failedCollectorsByKey, nil)
 		d.flowStateMu.Lock()
-		ff.bundle.Store(&flowBundle{})
+		ff.bundle.Store(&flowBundle{failedCollectors: unbuiltCollectors})
 		d.flowStateMu.Unlock()
 		if len(oldByKey) > 0 {
 			ff.retireGroups(oldByKey, nil)
@@ -712,12 +718,21 @@ func (ff *flowFamily) reconcile(cfg *config.Config) bool {
 	allExps = append(allExps, retainedExps...)
 	allExps = append(allExps, newExps...)
 	ff.exporters = allExps
+	var publishedKeys map[string]bool
+	var unbuiltCollectors []flowexport.ExporterCollectorHealth
+	if failedErr != nil {
+		publishedKeys = make(map[string]bool, len(published))
+		for _, g := range published {
+			publishedKeys[flowGroupKey(g.ec)] = true
+		}
+		unbuiltCollectors = unbuiltFailedCollectors(ecs, failedCollectorsByKey, publishedKeys)
+	}
 	d.flowStateMu.Lock()
 	ff.carryFlowStateLocked(published)
 	if ff.stateCarryTestHook != nil {
 		ff.stateCarryTestHook()
 	}
-	ff.bundle.Store(&flowBundle{groups: published})
+	ff.bundle.Store(&flowBundle{groups: published, failedCollectors: unbuiltCollectors})
 	d.flowStateMu.Unlock()
 	publishedExp := make(map[flowExporter]bool)
 	for _, g := range published {
@@ -728,10 +743,6 @@ func (ff *flowFamily) reconcile(cfg *config.Config) bool {
 		ff.hasSet = false
 		ff.err = failedErr
 		ff.failedGroups = failed
-		publishedKeys := make(map[string]bool, len(published))
-		for _, g := range published {
-			publishedKeys[flowGroupKey(g.ec)] = true
-		}
 		ff.failedDetails = unbuiltFailedDetails(ecs, failedByKey, publishedKeys)
 	} else {
 		ff.hash, ff.hasSet = h, true
@@ -957,6 +968,8 @@ func (ff *flowFamily) stop() {
 	d.flowStateMu.Unlock()
 	ff.teardownGroupsLocked(liveGroups(live))
 	ff.err = nil
+	ff.failedGroups = nil
+	ff.failedDetails = nil
 }
 
 // FlowExportError returns the last NetFlow v9 build error (#3742 wrappers).
@@ -1344,9 +1357,10 @@ func (d *Daemon) FlowExportSamplingStats() []flowexport.SamplingStatsSnapshot {
 	return out
 }
 
-// running NetFlow v9 and IPFIX exporter group (#2464). The slice is
-// empty when no flow export is configured. Safe to call concurrently
-
+// FlowCollectorHealth returns an immutable passive snapshot of every live
+// NetFlow v9 / IPFIX collector plus any configured-but-unbuilt groups whose
+// constructor failed (#2464, #19931). Returns an empty slice only when no flow
+// export is configured. Safe to call concurrently; performs no packet writes.
 func (d *Daemon) FlowCollectorHealth() []flowexport.ExporterCollectorHealth {
 	var out []flowexport.ExporterCollectorHealth
 	for _, ff := range d.flowFamiliesOrNil() {
@@ -1362,6 +1376,7 @@ func (d *Daemon) FlowCollectorHealth() []flowexport.ExporterCollectorHealth {
 					})
 				}
 			}
+			out = append(out, b.failedCollectors...)
 		}
 	}
 	return out
@@ -1408,6 +1423,67 @@ func unbuiltFailedDetails(
 		}
 		if res, ok := failedByKey[k]; ok {
 			out = append(out, res)
+		}
+	}
+	return out
+}
+
+func buildFailedCollectorEntries(
+	protocol, family string,
+	ec *flowexport.ExportConfig,
+	errMsg string,
+) []flowexport.ExporterCollectorHealth {
+	if ec == nil {
+		return nil
+	}
+	if len(ec.Collectors) == 0 {
+		return []flowexport.ExporterCollectorHealth{{
+			Protocol:    protocol,
+			Instance:    ec.InstanceName,
+			Template:    ec.TemplateName,
+			Family:      family,
+			BuildFailed: true,
+			CollectorHealth: flowexport.CollectorHealth{
+				Healthy:   false,
+				LastError: errMsg,
+			},
+		}}
+	}
+	out := make([]flowexport.ExporterCollectorHealth, 0, len(ec.Collectors))
+	for _, c := range ec.Collectors {
+		out = append(out, flowexport.ExporterCollectorHealth{
+			Protocol:    protocol,
+			Instance:    ec.InstanceName,
+			Template:    ec.TemplateName,
+			Family:      family,
+			BuildFailed: true,
+			CollectorHealth: flowexport.CollectorHealth{
+				Address:       c.Address,
+				SourceAddress: c.SourceAddress,
+				Healthy:       false,
+				LastError:     errMsg,
+			},
+		})
+	}
+	return out
+}
+
+func unbuiltFailedCollectors(
+	ecs []*flowexport.ExportConfig,
+	failedByKey map[string][]flowexport.ExporterCollectorHealth,
+	publishedKeys map[string]bool,
+) []flowexport.ExporterCollectorHealth {
+	if len(failedByKey) == 0 {
+		return nil
+	}
+	var out []flowexport.ExporterCollectorHealth
+	for _, ec := range ecs {
+		k := flowGroupKey(ec)
+		if publishedKeys[k] {
+			continue
+		}
+		if entries, ok := failedByKey[k]; ok {
+			out = append(out, entries...)
 		}
 	}
 	return out

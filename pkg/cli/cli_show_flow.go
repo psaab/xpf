@@ -12,6 +12,7 @@ import (
 	"github.com/psaab/xpf/pkg/appid"
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane"
+	"github.com/psaab/xpf/pkg/flowexport"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
 	"github.com/psaab/xpf/pkg/logging"
 	"github.com/psaab/xpf/pkg/termsafe"
@@ -1318,44 +1319,7 @@ func (c *CLI) showFlowMonitoringStatistics() error {
 		fmt.Println("No flow export configured")
 		return nil
 	}
-	health := c.flowCollectorHealthFn()
-	if len(health) == 0 {
-		fmt.Println("No flow export configured")
-		return nil
-	}
-	fmt.Println("Flow export collector statistics:")
-	for _, h := range health {
-		state := "up"
-		if !h.Healthy {
-			state = "DOWN"
-		}
-		line := fmt.Sprintf("  Collector %s (%s)", h.Address, h.Protocol)
-		if h.SourceAddress != "" {
-			line += fmt.Sprintf(" source %s", h.SourceAddress)
-		}
-		if h.Instance != "" {
-			line += fmt.Sprintf(" instance %s", h.Instance)
-		}
-		if h.Template != "" {
-			line += fmt.Sprintf(" template %s", h.Template)
-		}
-		fmt.Println(line)
-		fmt.Printf("    State:          %s\n", state)
-		fmt.Printf("    Write attempts: %d\n", h.WriteAttempts)
-		fmt.Printf("    Write failures: %d\n", h.WriteFailures)
-		if h.WriteSkipped > 0 {
-			fmt.Printf("    Write skipped:  %d (unhealthy backoff)\n", h.WriteSkipped)
-		}
-		if !h.LastSuccessTime.IsZero() {
-			fmt.Printf("    Last success:   %s\n", h.LastSuccessTime.Format("2006-01-02 15:04:05"))
-		}
-		if !h.LastFailureTime.IsZero() {
-			fmt.Printf("    Last failure:   %s\n", h.LastFailureTime.Format("2006-01-02 15:04:05"))
-		}
-		if h.LastError != "" {
-			fmt.Printf("    Last error:     %s\n", h.LastError)
-		}
-	}
+	fmt.Print(flowexport.FormatCollectorStatistics(c.flowCollectorHealthFn()))
 	return nil
 }
 

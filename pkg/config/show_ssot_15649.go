@@ -368,11 +368,17 @@ func RenderFlowMonitoring(w io.Writer, cfg *Config, suffixFor func(*FlowServer) 
 			if inst == nil {
 				continue
 			}
-			for _, fam := range []*SamplingFamily{inst.FamilyInet, inst.FamilyInet6} {
-				if fam == nil {
+			for _, f := range []struct {
+				name string
+				fam  *SamplingFamily
+			}{
+				{name: "inet", fam: inst.FamilyInet},
+				{name: "inet6", fam: inst.FamilyInet6},
+			} {
+				if f.fam == nil {
 					continue
 				}
-				for _, fs := range fam.FlowServers {
+				for _, fs := range f.fam.FlowServers {
 					if fs == nil {
 						continue
 					}
@@ -381,7 +387,7 @@ func RenderFlowMonitoring(w io.Writer, cfg *Config, suffixFor func(*FlowServer) 
 					if suffixFor != nil {
 						suffix = suffixFor(fs)
 					}
-					fmt.Fprintf(w, "  Flow server: %s:%d%s\n", fs.Address, fs.Port, suffix)
+					fmt.Fprintf(w, "  Flow server: %s:%d (family %s)%s\n", fs.Address, fs.Port, f.name, suffix)
 					if fs.Version9Template != "" {
 						fmt.Fprintf(w, "    Version 9 template: %s\n", fs.Version9Template)
 					}
@@ -392,11 +398,11 @@ func RenderFlowMonitoring(w io.Writer, cfg *Config, suffixFor func(*FlowServer) 
 						fmt.Fprintf(w, "    Source address: %s\n", fs.SourceAddress)
 					}
 				}
-				if fam.InlineJflow {
-					fmt.Fprintf(w, "  Inline jflow: enabled (instance %s)\n", iname)
+				if f.fam.InlineJflow {
+					fmt.Fprintf(w, "  Inline jflow: enabled (instance %s, family %s)\n", iname, f.name)
 				}
-				if fam.InlineJflowSourceAddress != "" {
-					fmt.Fprintf(w, "  Inline jflow source: %s (instance %s)\n", fam.InlineJflowSourceAddress, iname)
+				if f.fam.InlineJflowSourceAddress != "" {
+					fmt.Fprintf(w, "  Inline jflow source: %s (instance %s, family %s)\n", f.fam.InlineJflowSourceAddress, iname, f.name)
 				}
 			}
 		}

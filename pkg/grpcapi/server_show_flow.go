@@ -20,6 +20,7 @@ import (
 	"github.com/psaab/xpf/pkg/appid"
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane"
+	"github.com/psaab/xpf/pkg/flowexport"
 	"github.com/psaab/xpf/pkg/logging"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -43,44 +44,7 @@ func (s *Server) showFlowMonitoringStatistics(buf *strings.Builder) {
 		buf.WriteString("No flow export configured\n")
 		return
 	}
-	health := s.flowCollectorHealthFn()
-	if len(health) == 0 {
-		buf.WriteString("No flow export configured\n")
-		return
-	}
-	buf.WriteString("Flow export collector statistics:\n")
-	for _, h := range health {
-		state := "up"
-		if !h.Healthy {
-			state = "DOWN"
-		}
-		fmt.Fprintf(buf, "  Collector %s (%s)", h.Address, h.Protocol)
-		if h.SourceAddress != "" {
-			fmt.Fprintf(buf, " source %s", h.SourceAddress)
-		}
-		if h.Instance != "" {
-			fmt.Fprintf(buf, " instance %s", h.Instance)
-		}
-		if h.Template != "" {
-			fmt.Fprintf(buf, " template %s", h.Template)
-		}
-		buf.WriteString("\n")
-		fmt.Fprintf(buf, "    State:          %s\n", state)
-		fmt.Fprintf(buf, "    Write attempts: %d\n", h.WriteAttempts)
-		fmt.Fprintf(buf, "    Write failures: %d\n", h.WriteFailures)
-		if h.WriteSkipped > 0 {
-			fmt.Fprintf(buf, "    Write skipped:  %d (unhealthy backoff)\n", h.WriteSkipped)
-		}
-		if !h.LastSuccessTime.IsZero() {
-			fmt.Fprintf(buf, "    Last success:   %s\n", h.LastSuccessTime.Format("2006-01-02 15:04:05"))
-		}
-		if !h.LastFailureTime.IsZero() {
-			fmt.Fprintf(buf, "    Last failure:   %s\n", h.LastFailureTime.Format("2006-01-02 15:04:05"))
-		}
-		if h.LastError != "" {
-			fmt.Fprintf(buf, "    Last error:     %s\n", h.LastError)
-		}
-	}
+	buf.WriteString(flowexport.FormatCollectorStatistics(s.flowCollectorHealthFn()))
 }
 
 // showFlowTimeouts renders via the shared SSOT (#15649 V11-04).
