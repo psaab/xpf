@@ -32,137 +32,35 @@ fn bytes_to_hex(data: &[u8]) -> String {
     out
 }
 
-fn resolve_capture_interface_scope_from_rows(
-    interfaces: &[crate::protocol::InterfaceSnapshot],
-    bindings: &[crate::protocol::BindingStatus],
-    iface: &str,
-) -> (Vec<i32>, CaptureVlanFilter) {
-    let trimmed = iface.trim();
-    if trimmed.is_empty() {
-        return (Vec::new(), CaptureVlanFilter::default());
-    }
-    let mut out = Vec::new();
-    let mut vlan = CaptureVlanFilter::default();
-    if !interfaces.is_empty() {
-        let mut direct_rows = Vec::new();
-        let mut child_rows = Vec::new();
-        for row in interfaces {
-            if row.name == trimmed || row.linux_name == trimmed {
-                direct_rows.push(row);
-            } else if row.parent_linux_name == trimmed {
-                child_rows.push(row);
-            }
-        }
-        let base_ifindexes: Vec<i32> = direct_rows
-            .iter()
-            .filter(|r| r.vlan_id == 0 && r.parent_ifindex == 0 && r.ifindex > 0)
-            .map(|r| r.ifindex)
-            .collect();
-        if !base_ifindexes.is_empty() {
-            for row in interfaces {
-                if row.parent_ifindex > 0
-                    && base_ifindexes.contains(&row.parent_ifindex)
-                    && !child_rows.iter().any(|c| std::ptr::eq(*c, row))
-                {
-                    child_rows.push(row);
-                }
-            }
-        }
-        let has_child_match = !child_rows.is_empty();
-        // Preserve unit-level VLAN/QinQ scope when the request names a single
-        // logical VLAN unit so raw RX/TX frames on the shared parent AF_XDP
-        // binding exclude sibling units (#19697).
-        if !has_child_match && !direct_rows.is_empty() {
-            let first = direct_rows[0];
-            if first.vlan_id > 0
-                && direct_rows.iter().all(|r| {
-                    r.vlan_id == first.vlan_id
-                        && r.inner_vlan_id == first.inner_vlan_id
-                        && r.outer_tpid == first.outer_tpid
-                })
-            {
-                let accept_untagged = first.inner_vlan_id <= 0
-                    && interfaces.iter().any(|parent| {
-                        parent.native_vlan_id == first.vlan_id
-                            && ((first.parent_ifindex > 0
-                                && parent.ifindex == first.parent_ifindex)
-                                || (!first.parent_linux_name.is_empty()
-                                    && (parent.linux_name == first.parent_linux_name
-                                        || parent.name == first.parent_linux_name)))
-                    });
-                vlan = CaptureVlanFilter {
-                    active: true,
-                    outer_vid: first.vlan_id as u16,
-                    inner_vid: first.inner_vlan_id.max(0) as u16,
-                    outer_tpid: first.outer_tpid,
-                    accept_untagged,
-                };
-            }
-        }
-        for row in direct_rows.iter().chain(child_rows.iter()) {
-            if row.ifindex > 0 && !out.contains(&row.ifindex) {
-                out.push(row.ifindex);
-            }
-            if row.parent_ifindex > 0 && !out.contains(&row.parent_ifindex) {
-                out.push(row.parent_ifindex);
-            }
-        }
-    }
-    if out.is_empty() {
-        for b in bindings {
-            if b.interface == trimmed && b.ifindex > 0 && !out.contains(&b.ifindex) {
-                out.push(b.ifindex);
-            }
-        }
-    }
-    (out, vlan)
+struct DiscoveredInterfaceSelector<'a> {
+    direct_rows: Vec<&'a crate::protocol::InterfaceSnapshot>,
+    child_rows: Vec<&'a crate::protocol::InterfaceSnapshot>,
+    base_ifindexes: Vec<i32>,
+    binding_ifindexes: Vec<i32>,
+    bridge_domain_ifindexes: Vec<i32>,
 }
 
-fn resolve_capture_interface_scope(
-    guard: &ServerState,
-    iface: &str,
-) -> (Vec<i32>, CaptureVlanFilter) {
-    let interfaces = guard
-        .snapshot
-        .as_ref()
-        .map(|s| s.interfaces.as_slice())
-        .unwrap_or(&[]);
-    let (mut out, vlan) =
-        resolve_capture_interface_scope_from_rows(interfaces, &guard.status.bindings, iface);
-    // #19812: also resolve bridge-domain IRB/BVI routing interfaces (`irb.<unit>`)
-    // directly from `bridge_domains` if absent from `interfaces`.
-    if out.is_empty()
-        && let Some(snap) = guard.snapshot.as_ref()
-    {
-        let trimmed = iface.trim();
-        for bd in &snap.bridge_domains {
-            if bd.routing_interface == trimmed
-                && bd.irb_ifindex > 0
-                && !out.contains(&bd.irb_ifindex)
-            {
-                out.push(bd.irb_ifindex);
-            }
-        }
-    }
-    (out, vlan)
-}
-
-/// Resolve a trace `interface` selector into `(logical_ifindexes, parent_ifindex)`.
+/// Shared physical/logical/binding/bridge-domain interface selector discovery
+/// for both capture and trace consumers (#19864).
 ///
-/// - A physical trunk / base port returns its physical `parent_ifindex` AND all
-///   associated logical child ifindexes (independent of snapshot row order) so
-///   tagged ingress arriving on child units matches a parent-scoped trace (#19698).
-/// - A named logical child unit (VLAN / QinQ) returns ONLY its own logical
-///   ifindex(es) with `parent_ifindex = 0` so sibling units and untagged parent
-///   traffic remain excluded.
-fn resolve_trace_interface_scope_from_rows(
-    interfaces: &[crate::protocol::InterfaceSnapshot],
-    bindings: &[crate::protocol::BindingStatus],
+/// Consumers retain their own post-discovery filtering semantics (capture's
+/// VLAN/QinQ filter + parent binding inclusion vs trace's exact-child vs
+/// physical-parent matching), while sharing one canonical inventory walk.
+fn discover_interface_selector<'a>(
+    interfaces: &'a [crate::protocol::InterfaceSnapshot],
+    bridge_domains: &'a [crate::protocol::BridgeDomainSnapshot],
+    bindings: &'a [crate::protocol::BindingStatus],
     iface: &str,
-) -> (Vec<i32>, i32) {
+) -> DiscoveredInterfaceSelector<'a> {
     let trimmed = iface.trim();
     if trimmed.is_empty() {
-        return (Vec::new(), 0);
+        return DiscoveredInterfaceSelector {
+            direct_rows: Vec::new(),
+            child_rows: Vec::new(),
+            base_ifindexes: Vec::new(),
+            binding_ifindexes: Vec::new(),
+            bridge_domain_ifindexes: Vec::new(),
+        };
     }
     let mut direct_rows = Vec::new();
     let mut child_rows = Vec::new();
@@ -188,16 +86,148 @@ fn resolve_trace_interface_scope_from_rows(
             }
         }
     }
+    let mut binding_ifindexes = Vec::new();
+    for b in bindings {
+        if b.interface == trimmed && b.ifindex > 0 && !binding_ifindexes.contains(&b.ifindex) {
+            binding_ifindexes.push(b.ifindex);
+        }
+    }
+    let mut bridge_domain_ifindexes = Vec::new();
+    for bd in bridge_domains {
+        if bd.routing_interface == trimmed
+            && bd.irb_ifindex > 0
+            && !bridge_domain_ifindexes.contains(&bd.irb_ifindex)
+        {
+            bridge_domain_ifindexes.push(bd.irb_ifindex);
+        }
+    }
+    DiscoveredInterfaceSelector {
+        direct_rows,
+        child_rows,
+        base_ifindexes,
+        binding_ifindexes,
+        bridge_domain_ifindexes,
+    }
+}
 
+fn resolve_capture_interface_scope_from_inventory(
+    interfaces: &[crate::protocol::InterfaceSnapshot],
+    bridge_domains: &[crate::protocol::BridgeDomainSnapshot],
+    bindings: &[crate::protocol::BindingStatus],
+    iface: &str,
+) -> (Vec<i32>, CaptureVlanFilter) {
+    let discovered = discover_interface_selector(interfaces, bridge_domains, bindings, iface);
+    let mut out = Vec::new();
+    let mut vlan = CaptureVlanFilter::default();
+    let has_child_match = !discovered.child_rows.is_empty();
+    // Preserve unit-level VLAN/QinQ scope when the request names a single
+    // logical VLAN unit so raw RX/TX frames on the shared parent AF_XDP
+    // binding exclude sibling units (#19697).
+    if !has_child_match && !discovered.direct_rows.is_empty() {
+        let first = discovered.direct_rows[0];
+        if first.vlan_id > 0
+            && discovered.direct_rows.iter().all(|r| {
+                r.vlan_id == first.vlan_id
+                    && r.inner_vlan_id == first.inner_vlan_id
+                    && r.outer_tpid == first.outer_tpid
+            })
+        {
+            let accept_untagged = first.inner_vlan_id <= 0
+                && interfaces.iter().any(|parent| {
+                    parent.native_vlan_id == first.vlan_id
+                        && ((first.parent_ifindex > 0 && parent.ifindex == first.parent_ifindex)
+                            || (!first.parent_linux_name.is_empty()
+                                && (parent.linux_name == first.parent_linux_name
+                                    || parent.name == first.parent_linux_name)))
+                });
+            vlan = CaptureVlanFilter {
+                active: true,
+                outer_vid: first.vlan_id as u16,
+                inner_vid: first.inner_vlan_id.max(0) as u16,
+                outer_tpid: first.outer_tpid,
+                accept_untagged,
+            };
+        }
+    }
+    for row in discovered
+        .direct_rows
+        .iter()
+        .chain(discovered.child_rows.iter())
+    {
+        if row.ifindex > 0 && !out.contains(&row.ifindex) {
+            out.push(row.ifindex);
+        }
+        if row.parent_ifindex > 0 && !out.contains(&row.parent_ifindex) {
+            out.push(row.parent_ifindex);
+        }
+    }
+    if out.is_empty() {
+        out.extend_from_slice(&discovered.binding_ifindexes);
+    }
+    if out.is_empty() {
+        out.extend_from_slice(&discovered.bridge_domain_ifindexes);
+    }
+    (out, vlan)
+}
+
+#[cfg(test)]
+fn resolve_capture_interface_scope_from_rows(
+    interfaces: &[crate::protocol::InterfaceSnapshot],
+    bindings: &[crate::protocol::BindingStatus],
+    iface: &str,
+) -> (Vec<i32>, CaptureVlanFilter) {
+    resolve_capture_interface_scope_from_inventory(interfaces, &[], bindings, iface)
+}
+
+fn resolve_capture_interface_scope(
+    guard: &ServerState,
+    iface: &str,
+) -> (Vec<i32>, CaptureVlanFilter) {
+    let interfaces = guard
+        .snapshot
+        .as_ref()
+        .map(|s| s.interfaces.as_slice())
+        .unwrap_or(&[]);
+    let bridge_domains = guard
+        .snapshot
+        .as_ref()
+        .map(|s| s.bridge_domains.as_slice())
+        .unwrap_or(&[]);
+    resolve_capture_interface_scope_from_inventory(
+        interfaces,
+        bridge_domains,
+        &guard.status.bindings,
+        iface,
+    )
+}
+
+/// Resolve a trace `interface` selector into `(logical_ifindexes, parent_ifindex)`.
+///
+/// - A physical trunk / base port returns its physical `parent_ifindex` AND all
+///   associated logical child ifindexes (independent of snapshot row order) so
+///   tagged ingress arriving on child units matches a parent-scoped trace (#19698).
+/// - A named logical child unit (VLAN / QinQ) or bridge-domain IRB/BVI returns
+///   ONLY its own logical ifindex(es) with `parent_ifindex = 0` so sibling units
+///   and untagged parent traffic remain excluded (#19864).
+fn resolve_trace_interface_scope_from_inventory(
+    interfaces: &[crate::protocol::InterfaceSnapshot],
+    bridge_domains: &[crate::protocol::BridgeDomainSnapshot],
+    bindings: &[crate::protocol::BindingStatus],
+    iface: &str,
+) -> (Vec<i32>, i32) {
+    let discovered = discover_interface_selector(interfaces, bridge_domains, bindings, iface);
     let mut out = Vec::new();
     let mut parent_ifindex = 0i32;
-    let is_physical_parent = !child_rows.is_empty() || !base_ifindexes.is_empty();
+    let is_physical_parent =
+        !discovered.child_rows.is_empty() || !discovered.base_ifindexes.is_empty();
     if is_physical_parent {
-        parent_ifindex = base_ifindexes
+        parent_ifindex = discovered
+            .base_ifindexes
             .first()
             .copied()
             .or_else(|| {
-                child_rows
+                discovered
+                    .child_rows
                     .iter()
                     .find_map(|r| (r.parent_ifindex > 0).then_some(r.parent_ifindex))
             })
@@ -205,31 +235,39 @@ fn resolve_trace_interface_scope_from_rows(
         if parent_ifindex > 0 {
             out.push(parent_ifindex);
         }
-        for row in direct_rows.iter().chain(child_rows.iter()) {
+        for row in discovered
+            .direct_rows
+            .iter()
+            .chain(discovered.child_rows.iter())
+        {
             if row.ifindex > 0 && !out.contains(&row.ifindex) {
                 out.push(row.ifindex);
             }
         }
     } else {
-        for row in &direct_rows {
+        for row in &discovered.direct_rows {
             if row.ifindex > 0 && !out.contains(&row.ifindex) {
                 out.push(row.ifindex);
             }
         }
     }
+    if out.is_empty() && !discovered.binding_ifindexes.is_empty() {
+        parent_ifindex = discovered.binding_ifindexes[0];
+        out.extend_from_slice(&discovered.binding_ifindexes);
+    }
     if out.is_empty() {
-        for b in bindings {
-            if b.interface == trimmed && b.ifindex > 0 {
-                if !out.contains(&b.ifindex) {
-                    out.push(b.ifindex);
-                }
-                if parent_ifindex == 0 {
-                    parent_ifindex = b.ifindex;
-                }
-            }
-        }
+        out.extend_from_slice(&discovered.bridge_domain_ifindexes);
     }
     (out, parent_ifindex)
+}
+
+#[cfg(test)]
+fn resolve_trace_interface_scope_from_rows(
+    interfaces: &[crate::protocol::InterfaceSnapshot],
+    bindings: &[crate::protocol::BindingStatus],
+    iface: &str,
+) -> (Vec<i32>, i32) {
+    resolve_trace_interface_scope_from_inventory(interfaces, &[], bindings, iface)
 }
 
 fn resolve_trace_interface_scope(guard: &ServerState, iface: &str) -> (Vec<i32>, i32) {
@@ -238,7 +276,17 @@ fn resolve_trace_interface_scope(guard: &ServerState, iface: &str) -> (Vec<i32>,
         .as_ref()
         .map(|s| s.interfaces.as_slice())
         .unwrap_or(&[]);
-    resolve_trace_interface_scope_from_rows(interfaces, &guard.status.bindings, iface)
+    let bridge_domains = guard
+        .snapshot
+        .as_ref()
+        .map(|s| s.bridge_domains.as_slice())
+        .unwrap_or(&[]);
+    resolve_trace_interface_scope_from_inventory(
+        interfaces,
+        bridge_domains,
+        &guard.status.bindings,
+        iface,
+    )
 }
 
 fn interface_name_for_ifindex(guard: &ServerState, ifindex: i32) -> String {
@@ -1212,5 +1260,105 @@ mod tests {
             snapshot_policy_mismatch_total: 0,
         };
         assert_eq!(zone_id_by_name(&guard_bad_zero, "100"), None);
+    }
+
+    #[test]
+    fn trace_and_capture_share_discovery_including_bridge_domain_irb_and_binding_fallback_19864() {
+        let mut snap = crate::protocol::ConfigSnapshot::default();
+        snap.interfaces = vec![
+            InterfaceSnapshot {
+                name: "ge-0/0/0.20".to_string(),
+                linux_name: "ge-0-0-0.20".to_string(),
+                parent_linux_name: "ge-0-0-0".to_string(),
+                ifindex: 20,
+                parent_ifindex: 5,
+                vlan_id: 20,
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "ge-0/0/0".to_string(),
+                linux_name: "ge-0-0-0".to_string(),
+                ifindex: 5,
+                ..Default::default()
+            },
+            InterfaceSnapshot {
+                name: "ge-0/0/0.10".to_string(),
+                linux_name: "ge-0-0-0.10".to_string(),
+                parent_linux_name: "ge-0-0-0".to_string(),
+                ifindex: 10,
+                parent_ifindex: 5,
+                vlan_id: 10,
+                ..Default::default()
+            },
+        ];
+        snap.bridge_domains
+            .push(crate::protocol::BridgeDomainSnapshot {
+                name: "bd100".to_string(),
+                routing_interface: "irb.100".to_string(),
+                irb_ifindex: 60100,
+                ..Default::default()
+            });
+        let mut status = crate::protocol::ProcessStatus::default();
+        status.bindings.push(crate::protocol::BindingStatus {
+            interface: "ens9".to_string(),
+            ifindex: 99,
+            ..Default::default()
+        });
+        let guard = ServerState {
+            status,
+            snapshot: Some(snap),
+            afxdp: crate::afxdp::Coordinator::new(),
+            state_writer: std::sync::Arc::new(crate::state_writer::StateWriter::new()),
+            quarantined_after_panic: false,
+            snapshot_policy_mismatch_total: 0,
+        };
+
+        // 1. Bridge-domain-only IRB resolves identically in both capture and trace,
+        //    and `build_trace_filter` accepts its name and matches BVI-stamped packets.
+        let (cap_irb, cap_irb_vlan) = resolve_capture_interface_scope(&guard, "irb.100");
+        let (trace_irb, trace_irb_parent) = resolve_trace_interface_scope(&guard, "irb.100");
+        assert_eq!(cap_irb, vec![60100]);
+        assert!(!cap_irb_vlan.active);
+        assert_eq!(trace_irb, vec![60100]);
+        assert_eq!(trace_irb_parent, 0);
+
+        let trace_req = TraceControlRequest {
+            interface: "irb.100".to_string(),
+            ..Default::default()
+        };
+        let trace_filter =
+            build_trace_filter(&guard, &trace_req).expect("trace must accept bridge-domain IRB");
+        assert!(trace_filter.matches_ingress_interface(60100, 5));
+        assert!(!trace_filter.matches_ingress_interface(5, 5));
+        assert!(!trace_filter.matches_ingress_interface(10, 5));
+
+        // 2. Binding-only fallback works identically across both selectors.
+        let (cap_bind, cap_bind_vlan) = resolve_capture_interface_scope(&guard, "ens9");
+        let (trace_bind, trace_bind_parent) = resolve_trace_interface_scope(&guard, "ens9");
+        assert_eq!(cap_bind, vec![99]);
+        assert!(!cap_bind_vlan.active);
+        assert_eq!(trace_bind, vec![99]);
+        assert_eq!(trace_bind_parent, 99);
+
+        // 3. Reversed/mixed row order + Junos/Linux aliases keep distinct consumer semantics:
+        //    capture retains VLAN filter + parent binding; trace retains exact child (parent=0).
+        for alias in ["ge-0/0/0.10", "ge-0-0-0.10"] {
+            let (cap_c, cap_c_vlan) = resolve_capture_interface_scope(&guard, alias);
+            assert!(cap_c.contains(&10) && cap_c.contains(&5));
+            assert!(cap_c_vlan.active && cap_c_vlan.outer_vid == 10);
+
+            let (tr_c, tr_c_parent) = resolve_trace_interface_scope(&guard, alias);
+            assert_eq!(tr_c, vec![10]);
+            assert_eq!(tr_c_parent, 0);
+        }
+        for alias in ["ge-0/0/0", "ge-0-0-0"] {
+            let (cap_p, cap_p_vlan) = resolve_capture_interface_scope(&guard, alias);
+            assert!(cap_p.contains(&5) && cap_p.contains(&10) && cap_p.contains(&20));
+            assert!(!cap_p_vlan.active);
+
+            let (tr_p, tr_p_parent) = resolve_trace_interface_scope(&guard, alias);
+            assert_eq!(tr_p_parent, 5);
+            assert!(tr_p.contains(&5) && tr_p.contains(&10) && tr_p.contains(&20));
+        }
     }
 }
