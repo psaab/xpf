@@ -337,14 +337,14 @@ func TestTransitionCallbackFires(t *testing.T) {
 	if got[0].Status != "fail" || got[0].ProbeName != "WAN" || got[0].TestName != "t" {
 		t.Fatalf("transition = %+v", got[0])
 	}
-	if len(got[0].Results) == 0 {
-		t.Fatal("transition carries no results snapshot")
+	if len(got[0].Verdicts) == 0 {
+		t.Fatal("transition carries no verdict snapshot")
 	}
 	if got[0].Generation != 1 {
 		t.Fatalf("first transition generation = %d, want 1", got[0].Generation)
 	}
-	if got[0].Results[0].LastStatus != "fail" {
-		t.Fatalf("first transition snapshot status = %q, want fail", got[0].Results[0].LastStatus)
+	if got[0].Verdicts[0].LastStatus != "fail" {
+		t.Fatalf("first transition snapshot status = %q, want fail", got[0].Verdicts[0].LastStatus)
 	}
 
 	// Now a success → one "pass" transition.
@@ -363,8 +363,8 @@ func TestTransitionCallbackFires(t *testing.T) {
 	if got[1].Generation <= got[0].Generation {
 		t.Fatalf("transition generations = %d, %d, want strictly increasing", got[0].Generation, got[1].Generation)
 	}
-	if len(got[1].Results) == 0 || got[1].Results[0].LastStatus != "pass" {
-		t.Fatalf("second transition results = %+v, want pass snapshot", got[1].Results)
+	if len(got[1].Verdicts) == 0 || got[1].Verdicts[0].LastStatus != "pass" {
+		t.Fatalf("second transition verdicts = %+v, want pass snapshot", got[1].Verdicts)
 	}
 }
 

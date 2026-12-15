@@ -577,10 +577,15 @@ func (e *Engine) HandleTransition(t rpm.Transition) {
 		}
 		e.lastTransitionGeneration = t.Generation
 	}
-	// RPM normally supplies a non-nil full current-state snapshot, which
-	// is authoritative even when empty. With no snapshot, preserve other
-	// known verdicts and apply only the transition below.
-	e.seedResultsLocked(t.Results)
+	// RPM normally supplies a non-nil full current-state snapshot (compact
+	// Verdicts since #19936, or legacy Results), which is authoritative even
+	// when empty. With no snapshot, preserve other known verdicts and apply
+	// only the transition below.
+	if t.Verdicts != nil {
+		e.seedVerdictsLocked(t.Verdicts)
+	} else {
+		e.seedResultsLocked(t.Results)
+	}
 	if e.failedTests[t.ProbeName] == nil {
 		e.failedTests[t.ProbeName] = make(map[string]bool)
 	}
@@ -936,6 +941,37 @@ func (e *Engine) seedResultsLocked(results []*rpm.ProbeResult) {
 	e.seenTests = seen
 }
 
+// seedVerdictsLocked rebuilds per-test fail/known/seen state from a compact
+// authoritative verdict snapshot supplied by rpm.Transition.Verdicts (#19936).
+// Preserves the exact semantics of seedResultsLocked (nil preserves prior state;
+// non-nil empty clears all known state; unknown marks seen without known).
+func (e *Engine) seedVerdictsLocked(verdicts []rpm.ProbeVerdict) {
+	if verdicts == nil {
+		return
+	}
+	fresh := make(map[string]map[string]bool)
+	known := make(map[string]map[string]bool)
+	seen := make(map[string]map[string]bool)
+	for _, v := range verdicts {
+		if seen[v.ProbeName] == nil {
+			seen[v.ProbeName] = make(map[string]bool)
+		}
+		seen[v.ProbeName][v.TestName] = true
+		if v.LastStatus != "pass" && v.LastStatus != "fail" {
+			continue
+		}
+		if fresh[v.ProbeName] == nil {
+			fresh[v.ProbeName] = make(map[string]bool)
+			known[v.ProbeName] = make(map[string]bool)
+		}
+		fresh[v.ProbeName][v.TestName] = v.LastStatus == "fail"
+		known[v.ProbeName][v.TestName] = true
+	}
+	e.failedTests = fresh
+	e.knownTests = known
+	e.seenTests = seen
+}
+
 // evaluateLocked runs the FAIL/recover state machine at time now.
 // Returns changed (true when any policy transitioned FAIL<->PASS) and
 // armedHoldDown (true when any policy newly armed a pending recovery
@@ -1092,6 +1128,48 @@ func canonicalCIDR(s string) string {
 	return n.String()
 }
 
+// canonicalCIDRFn is the prefix-canonicalization hook used by
+// FilterOverlayForConfig so tests can instrument prefix parse counts (#19963).
+var canonicalCIDRFn = canonicalCIDR
+
+// overlaySpecKey uniquely identifies a preferred-route specification within a
+// policy's on-demand membership index (#19963). isInterface distinguishes
+// interface-typed next-hops from literal gateways so the two kinds can never
+// collide.
+type overlaySpecKey struct {
+	routingInstance string
+	destination     string
+	metric          int
+	isInterface     bool
+	nextHop         string
+}
+
+func buildPolicyOverlayIndex(pol *config.IPMonitoringPolicy) map[overlaySpecKey]struct{} {
+	idx := make(map[overlaySpecKey]struct{}, len(pol.PreferredRoutes))
+	for _, pr := range pol.PreferredRoutes {
+		if pr == nil {
+			continue
+		}
+		dest := canonicalCIDRFn(pr.Destination)
+		if dest == "" {
+			continue
+		}
+		key := overlaySpecKey{
+			routingInstance: pr.RoutingInstance,
+			destination:     dest,
+			metric:          pr.PreferredMetric,
+		}
+		if pr.NextHopInterface != "" {
+			key.isInterface = true
+			key.nextHop = pr.NextHopInterface
+		} else {
+			key.nextHop = pr.NextHop
+		}
+		idx[key] = struct{}{}
+	}
+	return idx
+}
+
 // FilterOverlayForConfig drops overlay entries that an INCOMING config
 // no longer backs: entries whose owning policy was removed, or whose
 // preferred-route spec (routing-instance, prefix, next-hop, metric)
@@ -1110,41 +1188,32 @@ func FilterOverlayForConfig(overlay []config.RouteOverlayEntry, ipmCfg *config.I
 	if ipmCfg == nil || len(ipmCfg.Policies) == 0 {
 		return nil
 	}
+	// #19963: build an on-demand membership index per referenced policy so each
+	// preferred-route prefix is canonicalized at most once (O(R) instead of O(R²)).
+	policyIndex := make(map[string]map[overlaySpecKey]struct{})
 	out := make([]config.RouteOverlayEntry, 0, len(overlay))
 	for _, entry := range overlay {
 		pol := ipmCfg.Policies[entry.Policy]
 		if pol == nil {
 			continue
 		}
-		backed := false
-		for _, pr := range pol.PreferredRoutes {
-			if pr == nil {
-				continue
-			}
-			if pr.RoutingInstance != entry.RoutingInstance ||
-				canonicalCIDR(pr.Destination) != entry.Destination ||
-				pr.PreferredMetric != entry.Metric {
-				continue
-			}
-			// Next-hop spec match: literal entries compare the IP;
-			// interface-typed entries (#1844) compare the lease key —
-			// the entry's NextHop is the RESOLVED gateway (runtime
-			// state) and never equals the config spec. A commit that
-			// re-targets the route to a different interface (or flips
-			// interface↔literal) therefore drops the old entry, the
-			// #1843 HIGH-1 contract; a same-spec commit keeps the
-			// last-resolved gateway riding the commit's own publish
-			// and the engine's next actuation converges it.
-			if pr.NextHopInterface != "" {
-				backed = pr.NextHopInterface == entry.NextHopInterface
-			} else {
-				backed = entry.NextHopInterface == "" && pr.NextHop == entry.NextHop
-			}
-			if backed {
-				break
-			}
+		idx, ok := policyIndex[entry.Policy]
+		if !ok {
+			idx = buildPolicyOverlayIndex(pol)
+			policyIndex[entry.Policy] = idx
 		}
-		if backed {
+		key := overlaySpecKey{
+			routingInstance: entry.RoutingInstance,
+			destination:     entry.Destination,
+			metric:          entry.Metric,
+		}
+		if entry.NextHopInterface != "" {
+			key.isInterface = true
+			key.nextHop = entry.NextHopInterface
+		} else {
+			key.nextHop = entry.NextHop
+		}
+		if _, backed := idx[key]; backed {
 			out = append(out, entry)
 		}
 	}

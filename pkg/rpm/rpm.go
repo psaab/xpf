@@ -115,30 +115,47 @@ func vrfDeviceName(ri string) string {
 
 // ProbeResult holds the current state of a single RPM test.
 type ProbeResult struct {
-	ProbeName   string
-	TestName    string
-	ProbeType   string
-	Target      string
-	LastRTT     time.Duration
-	MinRTT      time.Duration
-	MaxRTT      time.Duration
-	AvgRTT      time.Duration
-	Jitter      time.Duration // running absolute deviation from average
-	LastStatus  string        // "pass" or "fail"
-	SuccFail    int           // consecutive failures
-	TotalSent   int64
-	TotalRecv   int64
-	LastProbeAt time.Time
+	ProbeName            string
+	TestName             string
+	ProbeType            string
+	Target               string
+	DestPort             int    // effective TCP destination port (tcp-ping only; 0 for other types, #19937)
+	SourceAddress        string // configured source-address, if any (#19937)
+	RoutingInstance      string // configured routing-instance, if any (#19937)
+	NextHop              string // configured next-hop pin, if any (#19937)
+	DestinationInterface string // configured destination-interface, if any (#19937)
+	ResolvedInterface    string // resolved kernel egress device, if any (#19937)
+	LastRTT              time.Duration
+	MinRTT               time.Duration
+	MaxRTT               time.Duration
+	AvgRTT               time.Duration
+	Jitter               time.Duration // running absolute deviation from average
+	LastStatus           string        // "pass" or "fail"
+	SuccFail             int           // consecutive failures
+	TotalSent            int64
+	TotalRecv            int64
+	LastProbeAt          time.Time
 
 	// identity is the RESOLVED measurement this result is a verdict about
-	// (#6561): probe type, target, source, routing-instance, next-hop and the
-	// destination interface AFTER RETH translation. Apply carries a verdict
-	// across a probe restart only when this is unchanged, so a verdict measured
-	// over one path is never reported for another. Unexported — it is an
-	// internal equality token, not part of the result an operator or
-	// ip-monitoring reads. `Results()` copies the whole struct, so it travels
-	// with a snapshot without anyone having to remember it.
+	// (#6561): probe type, target, effective TCP port (tcp-ping only), source,
+	// routing-instance, next-hop and the destination interface AFTER RETH
+	// translation. Apply carries a verdict across a probe restart only when
+	// this is unchanged, so a verdict measured over one path is never reported
+	// for another. Unexported — it is an internal equality token, not part of
+	// the result an operator or ip-monitoring reads. `Results()` copies the
+	// whole struct, so it travels with a snapshot without anyone having to
+	// remember it.
 	identity string
+}
+
+// ProbeVerdict is a compact, value-typed verdict row carried by Transition
+// callbacks (#19936). Capturing only identity and LastStatus in a contiguous
+// slice avoids per-row ProbeResult heap allocations, telemetry copies, and
+// presentation sorting while holding Manager's exclusive writer lock.
+type ProbeVerdict struct {
+	ProbeName  string
+	TestName   string
+	LastStatus string
 }
 
 // Event represents an RPM event for event-options matching.
@@ -174,7 +191,15 @@ type Transition struct {
 	Status        string // new status: "pass" or "fail"
 	Generation    uint64 // manager-local transition order; zero means unspecified
 	TakeoverBurst bool   // initial fail verdict gathered during a HA takeover burst
-	Results       []*ProbeResult
+	// Verdicts is the compact complete-table verdict snapshot captured under
+	// m.mu atomically with Generation (#19936). Consumers such as ip-monitoring
+	// consume Verdicts when non-nil instead of requiring a full sorted copy of
+	// ProbeResult telemetry rows under the writer lock.
+	Verdicts []ProbeVerdict
+	// Results is retained for callers/tests that pass full ProbeResult
+	// snapshots directly to HandleTransition. Manager.prepareTransition
+	// populates Verdicts instead.
+	Results []*ProbeResult
 }
 
 // TransitionCallback is called on per-test status transitions.
@@ -453,7 +478,7 @@ func (m *Manager) prepareTransition(owner, testName, status string) (Transition,
 	}
 	fn := m.onTransition
 	if fn != nil {
-		tr.Results = m.resultsLocked()
+		tr.Verdicts = m.verdictsLocked()
 	}
 	m.mu.Unlock()
 	return tr, fn
@@ -558,42 +583,87 @@ func (m *Manager) apply(ctx context.Context, cfg *config.RPMConfig, burstProbeNa
 	}
 	pins := routing.BuildProbePinsWith(cfg, rethMap, fullCfg, tunMap)
 
-	m.mu.Lock()
-	m.marks = make(map[string]uint32, len(pins))
+	nextMarks := make(map[string]uint32, len(pins))
 	for _, pin := range pins {
-		m.marks[pin.TestKey] = pin.Mark
+		nextMarks[pin.TestKey] = pin.Mark
 	}
-	m.mu.Unlock()
+
+	// #19934: construct every replacement result (with carried verdicts) and
+	// loop launch descriptor BEFORE publishing the table under one lock and
+	// starting any probe goroutine. Publishing incrementally let an early fast
+	// test transition with a partial snapshot that omitted a later carried FAIL
+	// sibling, causing ip-monitoring to record a spurious recovery-then-fail.
+	type launchSpec struct {
+		probe        *config.RPMProbe
+		test         *config.RPMTest
+		key          string
+		initialBurst bool
+	}
+	nextResults := make(map[string]*ProbeResult)
+	var launches []launchSpec
+	for _, probe := range cfg.Probes {
+		if probe == nil {
+			continue
+		}
+		_, initialBurst := burstProbeNames[probe.Name]
+		for _, test := range probe.Tests {
+			if test == nil {
+				continue
+			}
+			key := routing.ProbeTestKey(probe.Name, test.Name)
+			res := newProbeResult(probe.Name, test, rethMap, fullCfg, tunMap)
+			carryProbeVerdict(res, prevResults[key])
+			nextResults[key] = res
+			launches = append(launches, launchSpec{
+				probe:        probe,
+				test:         test,
+				key:          key,
+				initialBurst: initialBurst,
+			})
+		}
+	}
 
 	probeCtx, cancel := context.WithCancel(ctx)
 	m.mu.Lock()
+	m.marks = nextMarks
+	m.results = nextResults
 	m.cancel = cancel
 	m.mu.Unlock()
 
-	for _, probe := range cfg.Probes {
-		for _, test := range probe.Tests {
-			key := routing.ProbeTestKey(probe.Name, test.Name)
-			res := &ProbeResult{
-				ProbeName:  probe.Name,
-				TestName:   test.Name,
-				ProbeType:  test.EffectiveProbeType(),
-				Target:     test.Target,
-				LastStatus: "unknown",
-			}
-			res.identity = probeMeasurementIdentityWith(test, rethMap, fullCfg, tunMap)
-			carryProbeVerdict(res, prevResults[key])
-			m.mu.Lock()
-			m.results[key] = res
-			m.mu.Unlock()
-
-			_, initialBurst := burstProbeNames[probe.Name]
-			m.wg.Add(1)
-			go func(p *config.RPMProbe, t *config.RPMTest, k string, burst bool) {
-				defer m.wg.Done()
-				m.runProbeLoop(probeCtx, p, t, k, burst)
-			}(probe, test, key, initialBurst)
-		}
+	for _, l := range launches {
+		m.wg.Add(1)
+		go func(spec launchSpec) {
+			defer m.wg.Done()
+			m.runProbeLoop(probeCtx, spec.probe, spec.test, spec.key, spec.initialBurst)
+		}(l)
 	}
+}
+
+// newProbeResult builds an initial ProbeResult capturing display-safe effective
+// endpoint and path selectors at creation time (#19937) together with the
+// type-aware measurement identity (#19935).
+func newProbeResult(probeName string, test *config.RPMTest, rethMap map[string]string, fullCfg *config.Config, tunMap map[string]string) *ProbeResult {
+	probeType := test.EffectiveProbeType()
+	destPort := 0
+	if probeType == "tcp-ping" {
+		destPort = test.EffectiveDestinationPort()
+	}
+	resolvedIface := routing.ResolveProbeInterfaceWith(test.DestinationInterface, rethMap, fullCfg, tunMap)
+	res := &ProbeResult{
+		ProbeName:            probeName,
+		TestName:             test.Name,
+		ProbeType:            probeType,
+		Target:               test.Target,
+		DestPort:             destPort,
+		SourceAddress:        test.SourceAddress,
+		RoutingInstance:      test.RoutingInstance,
+		NextHop:              test.NextHop,
+		DestinationInterface: test.DestinationInterface,
+		ResolvedInterface:    resolvedIface,
+		LastStatus:           "unknown",
+	}
+	res.identity = probeMeasurementIdentityWith(test, rethMap, fullCfg, tunMap)
+	return res
 }
 
 // Cancel stops all running probe contexts and clears transition/event callbacks
@@ -630,37 +700,62 @@ func (m *Manager) StopAll() {
 }
 
 // Results returns a snapshot of all probe results, sorted by key.
+// Presentation sorting runs outside m.mu (#19936).
 func (m *Manager) Results() []*ProbeResult {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.resultsLocked()
+	out := m.resultsUnsortedLocked()
+	m.mu.RUnlock()
+	sortProbeResults(out)
+	return out
 }
 
 // ResultsVersioned returns the snapshot together with the transition
 // generation current under the same lock (#15233 A49-03). A consumer
 // (ip-monitoring ApplyVersioned) can then refuse a snapshot older than
 // a transition it has already accepted, instead of letting the stale
-// rows overwrite that transition's verdict.
+// rows overwrite that transition's verdict. Presentation sorting runs
+// outside m.mu (#19936).
 func (m *Manager) ResultsVersioned() ([]*ProbeResult, uint64) {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.resultsLocked(), m.transitionGeneration
+	out := m.resultsUnsortedLocked()
+	gen := m.transitionGeneration
+	m.mu.RUnlock()
+	sortProbeResults(out)
+	return out, gen
 }
 
-// resultsLocked returns a sorted deep-enough snapshot. The caller must hold
-// m.mu (for reading or writing).
-func (m *Manager) resultsLocked() []*ProbeResult {
+// resultsUnsortedLocked copies every ProbeResult while holding m.mu (for
+// reading or writing). Callers sort via sortProbeResults after unlocking.
+func (m *Manager) resultsUnsortedLocked() []*ProbeResult {
 	out := make([]*ProbeResult, 0, len(m.results))
 	for _, r := range m.results {
 		cp := *r
 		out = append(out, &cp)
 	}
+	return out
+}
+
+func sortProbeResults(out []*ProbeResult) {
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].ProbeName != out[j].ProbeName {
 			return out[i].ProbeName < out[j].ProbeName
 		}
 		return out[i].TestName < out[j].TestName
 	})
+}
+
+// verdictsLocked returns a compact, unsorted, authoritative complete-table
+// verdict snapshot in a single contiguous slice allocation (#19936). Callers
+// hold m.mu (for reading or writing).
+func (m *Manager) verdictsLocked() []ProbeVerdict {
+	out := make([]ProbeVerdict, 0, len(m.results))
+	for _, r := range m.results {
+		out = append(out, ProbeVerdict{
+			ProbeName:  r.ProbeName,
+			TestName:   r.TestName,
+			LastStatus: r.LastStatus,
+		})
+	}
 	return out
 }
 
@@ -1430,14 +1525,23 @@ func probeMeasurementIdentityWith(test *config.RPMTest, rethMap map[string]strin
 	if test == nil {
 		return ""
 	}
+	probeType := test.EffectiveProbeType()
+	// #19935: only tcp-ping consumes destination-port during measurement;
+	// icmp-ping has no port and http-get derives its endpoint/port from the
+	// Target URL. Excluding inert ports for non-TCP probes prevents port-only
+	// edits from discarding a held verdict when the measured path is unchanged.
+	var effectivePort string
+	if probeType == "tcp-ping" {
+		effectivePort = strconv.Itoa(test.EffectiveDestinationPort())
+	}
 	var resolvedZone string
 	if ip, zone, _, _ := config.FindTargetIPLiteral(test.Target); ip != nil && ip.To4() == nil && ip.IsLinkLocalUnicast() && zone != "" {
 		resolvedZone = routing.ResolveProbeInterfaceWith(zone, rethMap, cfg, tunMap)
 	}
 	return strings.Join([]string{
-		test.EffectiveProbeType(),
+		probeType,
 		test.Target,
-		strconv.Itoa(test.EffectiveDestinationPort()),
+		effectivePort,
 		test.SourceAddress,
 		test.RoutingInstance,
 		test.NextHop,

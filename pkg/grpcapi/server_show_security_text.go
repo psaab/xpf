@@ -144,35 +144,13 @@ func (s *Server) showServicesIPMonitoringStatus(buf *strings.Builder) {
 	ipmon.FormatStatus(buf, s.ipmonStatusFn())
 }
 
-// showRPM renders RPM probe results, falling back to configured-probe
-// listing when no live results are available.
+// showRPM renders RPM probe results via the shared pkg/rpm formatter (#19937),
+// falling back to configured-probe listing when no live results are available.
 func (s *Server) showRPM(buf *strings.Builder) {
 	if s.rpmResultsFn != nil {
 		results := s.rpmResultsFn()
 		if len(results) > 0 {
-			buf.WriteString("RPM Probe Results:\n")
-			for _, r := range results {
-				fmt.Fprintf(buf, "  Probe: %s, Test: %s\n", r.ProbeName, r.TestName)
-				fmt.Fprintf(buf, "    Type: %s, Target: %s\n", r.ProbeType, config.RedactURL(r.Target))
-				fmt.Fprintf(buf, "    Status: %s", r.LastStatus)
-				if r.LastRTT > 0 {
-					fmt.Fprintf(buf, ", RTT: %s", r.LastRTT)
-				}
-				buf.WriteString("\n")
-				if r.MinRTT > 0 {
-					fmt.Fprintf(buf, "    RTT: min %s, max %s, avg %s, jitter %s\n",
-						r.MinRTT, r.MaxRTT, r.AvgRTT, r.Jitter)
-				}
-				fmt.Fprintf(buf, "    Sent: %d, Received: %d", r.TotalSent, r.TotalRecv)
-				if r.TotalSent > 0 {
-					loss := float64(r.TotalSent-r.TotalRecv) / float64(r.TotalSent) * 100
-					fmt.Fprintf(buf, ", Loss: %.1f%%", loss)
-				}
-				buf.WriteString("\n")
-				if !r.LastProbeAt.IsZero() {
-					fmt.Fprintf(buf, "    Last probe: %s\n", r.LastProbeAt.Format("2006-01-02 15:04:05"))
-				}
-			}
+			rpm.WriteProbeResults(buf, results)
 			return
 		}
 	}

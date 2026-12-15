@@ -114,33 +114,11 @@ func (c *CLI) handleShowServices(args []string) error {
 }
 
 func (c *CLI) showRPMProbeResults() error {
-	// Show live results if RPM manager is available
+	// Show live results if RPM manager is available (shared renderer #19937).
 	if c.rpmResultsFn != nil {
 		results := c.rpmResultsFn()
 		if len(results) > 0 {
-			fmt.Println("RPM Probe Results:")
-			for _, r := range results {
-				fmt.Printf("  Probe: %s, Test: %s\n", r.ProbeName, r.TestName)
-				fmt.Printf("    Type: %s, Target: %s\n", r.ProbeType, config.RedactURL(r.Target))
-				fmt.Printf("    Status: %s", r.LastStatus)
-				if r.LastRTT > 0 {
-					fmt.Printf(", RTT: %s", r.LastRTT)
-				}
-				fmt.Println()
-				if r.MinRTT > 0 {
-					fmt.Printf("    RTT: min %s, max %s, avg %s, jitter %s\n",
-						r.MinRTT, r.MaxRTT, r.AvgRTT, r.Jitter)
-				}
-				fmt.Printf("    Sent: %d, Received: %d", r.TotalSent, r.TotalRecv)
-				if r.TotalSent > 0 {
-					loss := float64(r.TotalSent-r.TotalRecv) / float64(r.TotalSent) * 100
-					fmt.Printf(", Loss: %.1f%%", loss)
-				}
-				fmt.Println()
-				if !r.LastProbeAt.IsZero() {
-					fmt.Printf("    Last probe: %s\n", r.LastProbeAt.Format("2006-01-02 15:04:05"))
-				}
-			}
+			rpm.WriteProbeResults(os.Stdout, results)
 			return nil
 		}
 	}

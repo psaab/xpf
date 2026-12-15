@@ -51,3 +51,60 @@ func WriteConfiguredTest(w io.Writer, probeName, testName string, test *config.R
 		fmt.Fprintf(w, "    Destination port: %d\n", test.EffectiveDestinationPort())
 	}
 }
+
+// WriteProbeResults renders live RPM probe results in deterministic text format.
+// Shared by the local CLI and gRPC text-show surfaces so both display identical
+// endpoint and path provenance (effective TCP destination port, source address,
+// routing instance, next-hop, and configured/resolved egress interface) without
+// joining live rows back to newer config or exposing the private identity token
+// (#19937). HTTP target URLs remain redacted via config.RedactURL (#14370).
+func WriteProbeResults(w io.Writer, results []*ProbeResult) {
+	fmt.Fprintln(w, "RPM Probe Results:")
+	for _, r := range results {
+		if r == nil {
+			continue
+		}
+		fmt.Fprintf(w, "  Probe: %s, Test: %s\n", r.ProbeName, r.TestName)
+		fmt.Fprintf(w, "    Type: %s, Target: %s", r.ProbeType, config.RedactURL(r.Target))
+		if r.ProbeType == "tcp-ping" && r.DestPort > 0 {
+			fmt.Fprintf(w, ", Destination port: %d", r.DestPort)
+		}
+		fmt.Fprintln(w)
+		if r.SourceAddress != "" {
+			fmt.Fprintf(w, "    Source: %s\n", r.SourceAddress)
+		}
+		if r.RoutingInstance != "" {
+			fmt.Fprintf(w, "    Routing instance: %s\n", r.RoutingInstance)
+		}
+		if r.NextHop != "" {
+			fmt.Fprintf(w, "    Next hop: %s\n", r.NextHop)
+		}
+		if r.DestinationInterface != "" {
+			if r.ResolvedInterface != "" && r.ResolvedInterface != r.DestinationInterface {
+				fmt.Fprintf(w, "    Destination interface: %s (resolved: %s)\n", r.DestinationInterface, r.ResolvedInterface)
+			} else {
+				fmt.Fprintf(w, "    Destination interface: %s\n", r.DestinationInterface)
+			}
+		} else if r.ResolvedInterface != "" {
+			fmt.Fprintf(w, "    Destination interface: %s\n", r.ResolvedInterface)
+		}
+		fmt.Fprintf(w, "    Status: %s", r.LastStatus)
+		if r.LastRTT > 0 {
+			fmt.Fprintf(w, ", RTT: %s", r.LastRTT)
+		}
+		fmt.Fprintln(w)
+		if r.MinRTT > 0 {
+			fmt.Fprintf(w, "    RTT: min %s, max %s, avg %s, jitter %s\n",
+				r.MinRTT, r.MaxRTT, r.AvgRTT, r.Jitter)
+		}
+		fmt.Fprintf(w, "    Sent: %d, Received: %d", r.TotalSent, r.TotalRecv)
+		if r.TotalSent > 0 {
+			loss := float64(r.TotalSent-r.TotalRecv) / float64(r.TotalSent) * 100
+			fmt.Fprintf(w, ", Loss: %.1f%%", loss)
+		}
+		fmt.Fprintln(w)
+		if !r.LastProbeAt.IsZero() {
+			fmt.Fprintf(w, "    Last probe: %s\n", r.LastProbeAt.Format("2006-01-02 15:04:05"))
+		}
+	}
+}
