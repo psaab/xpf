@@ -596,3 +596,322 @@ fn prepared_all_invalid_drops_each_once_15786() {
     assert!(binding.tx_pipeline.free_tx_frames.contains(&off0));
     assert!(binding.tx_pipeline.free_tx_frames.contains(&off1));
 }
+
+#[test]
+fn cos_tx_publish_primitive_preserves_canonical_ordering_19855() {
+    #[derive(Debug, PartialEq, Eq)]
+    enum PublishEvent {
+        StartSpan(u64),
+        ReserveInsertCommit(u32),
+        SampleSubmitNs(u64),
+        StampAccepted(Vec<u64>, u64),
+        RecordCommit(u32),
+        EndSpan(u32),
+        Capture(u32, u64),
+    }
+
+    struct RecordingBackend {
+        staged_offsets: Vec<u64>,
+        admit_limit: u32,
+        submit_ts: u64,
+        events: Vec<PublishEvent>,
+    }
+
+    impl TxPublishBackend for RecordingBackend {
+        type Span = u64;
+
+        fn start_cos_tx_span(&mut self, now_ns: u64) -> Self::Span {
+            self.events.push(PublishEvent::StartSpan(now_ns));
+            77
+        }
+
+        fn reserve_insert_commit(&mut self) -> u32 {
+            let n = (self.staged_offsets.len() as u32).min(self.admit_limit);
+            self.events.push(PublishEvent::ReserveInsertCommit(n));
+            n
+        }
+
+        fn sample_submit_ns(&mut self) -> u64 {
+            self.events.push(PublishEvent::SampleSubmitNs(self.submit_ts));
+            self.submit_ts
+        }
+
+        fn stamp_accepted_submits(&mut self, inserted: u32, ts_submit: u64) {
+            let accepted = self.staged_offsets[..inserted as usize].to_vec();
+            self.events
+                .push(PublishEvent::StampAccepted(accepted, ts_submit));
+        }
+
+        fn record_commit(&mut self, inserted: u32) {
+            self.events.push(PublishEvent::RecordCommit(inserted));
+        }
+
+        fn end_cos_tx_span(&mut self, span: Self::Span, inserted: u32) {
+            assert_eq!(span, 77);
+            self.events.push(PublishEvent::EndSpan(inserted));
+        }
+
+        fn capture_submitted(&mut self, inserted: u32, ts_submit: u64) {
+            self.events.push(PublishEvent::Capture(inserted, ts_submit));
+        }
+    }
+
+    let offsets = vec![0x1000, 0x2000, 0x3000];
+    for (admit_limit, expected_prefix) in [
+        (0u32, vec![]),
+        (2u32, vec![0x1000, 0x2000]),
+        (3u32, vec![0x1000, 0x2000, 0x3000]),
+    ] {
+        let mut backend = RecordingBackend {
+            staged_offsets: offsets.clone(),
+            admit_limit,
+            submit_ts: 99_000 + u64::from(admit_limit),
+            events: Vec::new(),
+        };
+        let inserted = publish_tx_batch(&mut backend, 12_345);
+        assert_eq!(inserted, admit_limit);
+        assert_eq!(
+            backend.events,
+            vec![
+                PublishEvent::StartSpan(12_345),
+                PublishEvent::ReserveInsertCommit(admit_limit),
+                PublishEvent::SampleSubmitNs(99_000 + u64::from(admit_limit)),
+                PublishEvent::StampAccepted(expected_prefix, 99_000 + u64::from(admit_limit)),
+                PublishEvent::RecordCommit(admit_limit),
+                PublishEvent::EndSpan(admit_limit),
+                PublishEvent::Capture(admit_limit, 99_000 + u64::from(admit_limit)),
+            ],
+            "canonical CosTx publication boundary must hold for admit_limit={admit_limit}"
+        );
+    }
+}
+
+#[test]
+fn cos_tx_scratch_variants_share_identical_publish_semantics_19855() {
+    use crate::afxdp::binding_state::TX_SIDECAR_UNSTAMPED;
+    use crate::afxdp::stage_profile::ObservabilityHub;
+    use crate::afxdp::types::{ExactLocalScratchTxRequest, ExactPreparedScratchTxRequest};
+    use crate::ip_proto::PROTO_UDP;
+    use crate::xsk_ffi::RingTx;
+    use std::sync::Arc;
+
+    #[derive(Clone, Copy, Debug)]
+    enum TestVariant {
+        Local,
+        Prepared,
+        ExactLocal,
+        ExactPrepared,
+    }
+
+    let variants = [
+        TestVariant::Local,
+        TestVariant::Prepared,
+        TestVariant::ExactLocal,
+        TestVariant::ExactPrepared,
+    ];
+
+    for kind in variants {
+        for (free_slots, expected_inserted) in [(0u32, 0u32), (2u32, 2u32), (3u32, 3u32)] {
+            let obs = Arc::new(ObservabilityHub::new());
+            obs.arm_profile(1, 10, true, 1_000_000_000);
+
+            let mut binding = BindingWorker::new_for_mirror_test(0, 0, 10, 0);
+            binding.telemetry.observability = Some(Arc::clone(&obs));
+            // 4-slot TX ring prefilled so exactly `free_slots` remain available.
+            binding.xsk.tx = RingTx::new_for_test(-1, 4);
+            let prefill = 4 - free_slots;
+            if prefill > 0 {
+                let mut w = binding.xsk.tx.transmit(prefill);
+                let pushed = w.insert((0..prefill).map(|i| crate::xsk_ffi::xdp::XdpDesc {
+                    addr: (i as u64 + 100) * 4096,
+                    len: 64,
+                    options: 0,
+                }));
+                assert_eq!(pushed, prefill);
+                w.commit();
+            }
+
+            let off0 = binding.tx_pipeline.free_tx_frames.pop_front().unwrap();
+            let off1 = binding.tx_pipeline.free_tx_frames.pop_front().unwrap();
+            let off2 = binding.tx_pipeline.free_tx_frames.pop_front().unwrap();
+            let staged_offsets = [off0, off1, off2];
+            for &off in &staged_offsets {
+                let _ = binding
+                    .tx_pipeline
+                    .in_flight_prepared_recycles
+                    .take_submit_ns_and_recycle(off);
+            }
+
+            let inserted = match kind {
+                TestVariant::Local => {
+                    for &off in &staged_offsets {
+                        binding.scratch.scratch_local_tx.push((
+                            off,
+                            TxRequest {
+                                bytes: vec![0u8; 64].into(),
+                                expected_ports: None,
+                                expected_addr_family: libc::AF_INET as u8,
+                                expected_protocol: PROTO_UDP,
+                                flow_key: None,
+                                egress_ifindex: 10,
+                                cos_queue_id: None,
+                                dscp_rewrite: None,
+                                mirror_clone: false,
+                                overlap_admissions: None,
+                                enqueue_ns: 0,
+                            },
+                        ));
+                    }
+                    publish_tx_scratch_batch::<LocalPublish>(&mut binding, 1_000_000_100)
+                }
+                TestVariant::Prepared => {
+                    for &off in &staged_offsets {
+                        binding.scratch.scratch_prepared_tx.push(PreparedTxRequest {
+                            offset: off,
+                            len: 64,
+                            recycle: PreparedTxRecycle::FreeTxFrame,
+                            expected_ports: None,
+                            expected_addr_family: libc::AF_INET as u8,
+                            expected_protocol: PROTO_UDP,
+                            flow_key: None,
+                            egress_ifindex: 10,
+                            cos_queue_id: None,
+                            dscp_rewrite: None,
+                            mirror_clone: false,
+                            overlap_admissions: None,
+                            enqueue_ns: 0,
+                        });
+                    }
+                    publish_tx_scratch_batch::<PreparedPublish>(&mut binding, 1_000_000_100)
+                }
+                TestVariant::ExactLocal => {
+                    for &off in &staged_offsets {
+                        binding
+                            .scratch
+                            .scratch_exact_local_tx
+                            .push(ExactLocalScratchTxRequest {
+                                offset: off,
+                                len: 64,
+                            });
+                    }
+                    publish_tx_scratch_batch::<ExactLocalPublish>(&mut binding, 1_000_000_100)
+                }
+                TestVariant::ExactPrepared => {
+                    for &off in &staged_offsets {
+                        binding
+                            .scratch
+                            .scratch_exact_prepared_tx
+                            .push(ExactPreparedScratchTxRequest {
+                                offset: off,
+                                len: 64,
+                            });
+                    }
+                    publish_tx_scratch_batch::<ExactPreparedPublish>(&mut binding, 1_000_000_100)
+                }
+            };
+            assert_eq!(
+                inserted, expected_inserted,
+                "variant {kind:?} free_slots={free_slots}"
+            );
+
+            let snap = obs.profile_snapshot(1_000_000_200);
+            let cos_tx = snap.stages.iter().find(|r| r.stage == "cos_tx").unwrap();
+            assert_eq!(
+                cos_tx.packets, expected_inserted as u64,
+                "variant {kind:?} free_slots={free_slots} CosTx packets mismatch"
+            );
+            assert_eq!(
+                cos_tx.calls,
+                u64::from(expected_inserted > 0),
+                "variant {kind:?} free_slots={free_slots} CosTx calls mismatch"
+            );
+
+            // Accepted prefix must be stamped; rejected tail must remain unstamped.
+            for (pos, &off) in staged_offsets.iter().enumerate() {
+                let (ts_submit, _) = binding
+                    .tx_pipeline
+                    .in_flight_prepared_recycles
+                    .take_submit_ns_and_recycle(off);
+                if pos < expected_inserted as usize {
+                    assert_ne!(
+                        ts_submit, TX_SIDECAR_UNSTAMPED,
+                        "accepted slot {pos} must be stamped for {kind:?}"
+                    );
+                } else {
+                    assert_eq!(
+                        ts_submit, TX_SIDECAR_UNSTAMPED,
+                        "rejected slot {pos} must remain unstamped for {kind:?}"
+                    );
+                }
+            }
+
+            // Commit descriptors accounting matches `expected_inserted`.
+            assert_eq!(
+                binding
+                    .live
+                    .owner_profile_owner
+                    .tx_batch_descriptors
+                    .load(Ordering::Relaxed),
+                expected_inserted as u64,
+                "tx_batch_descriptors mismatch for {kind:?} free_slots={free_slots}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cos_tx_stage_span_has_single_production_owner_19855() {
+    use std::path::{Path, PathBuf};
+
+    fn is_test_rs(path: &Path) -> bool {
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            return false;
+        };
+        name == "tests.rs"
+            || name.ends_with("_tests.rs")
+            || name.starts_with("tests_")
+            || name.starts_with("test_")
+    }
+
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read src dir") {
+            let p = entry.expect("dir entry").path();
+            if p.is_dir() {
+                if p.file_name().and_then(|s| s.to_str()) == Some("tests") {
+                    continue;
+                }
+                walk(root, &p, out);
+            } else if p.extension().and_then(|s| s.to_str()) == Some("rs") && !is_test_rs(&p) {
+                out.push(p);
+            }
+        }
+    }
+
+    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk(&src_root, &src_root, &mut files);
+    files.sort();
+
+    let mut owners = Vec::new();
+    for path in files {
+        let text = std::fs::read_to_string(&path).expect("read rust source");
+        let has_code_ref = text.lines().any(|line| {
+            let code = line.split("//").next().unwrap_or("");
+            code.contains("ProfileStage::CosTx")
+        });
+        if has_code_ref {
+            let rel = path
+                .strip_prefix(&src_root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            owners.push(rel);
+        }
+    }
+    assert_eq!(
+        owners,
+        vec!["afxdp/tx/transmit/write.rs".to_string()],
+        "ProfileStage::CosTx must only be opened/closed inside the canonical \
+         publication primitive afxdp/tx/transmit/write.rs (#19855); found: {owners:?}"
+    );
+}

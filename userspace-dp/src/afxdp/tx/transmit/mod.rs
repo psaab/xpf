@@ -5,13 +5,11 @@ use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 
 use crate::afxdp::frame::{apply_dscp_rewrite_to_frame, decode_frame_summary, frame_has_tcp_rst};
-use crate::afxdp::neighbor::monotonic_nanos;
 use crate::afxdp::types::{
     FastSet, InFlightPreparedRecycles, PreparedTxRecycle, PreparedTxRequest, TxRequest,
 };
 use crate::afxdp::worker::BindingWorker;
 use crate::afxdp::{MIRROR_TX_FRAME_RESERVE, TX_BATCH_SIZE, tx_frame_capacity};
-use crate::xsk_ffi::xdp::XdpDesc;
 
 use super::rings::{maybe_wake_tx, maybe_wake_tx_or_defer, reap_tx_completions};
 
@@ -370,60 +368,13 @@ pub(in crate::afxdp) fn transmit_batch(
         return Err(TxError::Retry(TxRetryReason::NoPreparedTxFrame));
     }
 
-    let prof_span = crate::afxdp::stage_profile::start_binding_stage_span(
-        binding,
-        crate::afxdp::stage_profile::ProfileStage::CosTx,
-        now_ns,
-    );
-    let mut writer = binding
-        .xsk
-        .tx
-        .transmit(binding.scratch.scratch_local_tx.len() as u32);
-    let inserted = writer.insert(
-        binding
-            .scratch
-            .scratch_local_tx
-            .iter()
-            .map(|(offset, req)| XdpDesc {
-                addr: *offset,
-                len: req.bytes.len() as u32,
-                options: 0,
-            }),
-    );
-    writer.commit();
-    drop(writer);
     // #940: NO V_min publish here. transmit_batch is the post-CoS
     // backup path; it operates on `pending: VecDeque<TxRequest>`
     // directly (never touches a CoSQueueRuntime), so there is no
     // queue_vtime to publish. V_min applies only to traffic that
     // flowed through a shared_exact CoS queue.
-    // #812 Codex round-1 HIGH #1: submit stamp AFTER commit — plan
-    // §3.1 submit-site table (the post-CoS backup transmit_batch
-    // variant for local requests). Post-commit stamping prevents a
-    // scheduler preemption window between insert and ring submission
-    // from inflating the observed latency.
-    let ts_submit = monotonic_nanos();
-    crate::afxdp::stage_profile::end_binding_stage_span(
-        binding,
-        crate::afxdp::stage_profile::ProfileStage::CosTx,
-        prof_span,
-        inserted as u64,
-    );
-    crate::afxdp::capture::capture_tx_local_batch(binding, inserted, ts_submit);
-    binding
-        .tx_pipeline
-        .in_flight_prepared_recycles
-        .stamp_submits(
-            binding
-                .scratch
-                .scratch_local_tx
-                .iter()
-                .take(inserted as usize)
-                .map(|(offset, _)| *offset),
-            ts_submit,
-        );
-    // #16242: descriptors-per-commit sample for this ring commit.
-    crate::afxdp::tx::record_tx_commit(binding, inserted);
+    // #19855: use the single canonical `CosTx` publication primitive.
+    let inserted = write::publish_tx_scratch_batch::<write::LocalPublish>(binding, now_ns);
 
     if inserted == 0 {
         binding.telemetry.dbg_tx_ring_full += 1;
@@ -553,7 +504,7 @@ pub(in crate::afxdp) fn transmit_prepared_queue(
     if cfg!(feature = "debug-log") {
         log_rst_frames_prepared(binding);
     }
-    let inserted = write::reserve_and_write_descriptors(binding);
+    let inserted = write::reserve_and_write_descriptors(binding, now_ns);
     finalise::finalise_prepared(binding, pending, now_ns, inserted)
 }
 
@@ -608,6 +559,12 @@ mod rewrite;
 mod stage;
 mod verify;
 mod write;
+pub(in crate::afxdp) use write::{
+    ExactLocalPublish, ExactPreparedPublish, LocalPublish, PreparedPublish,
+    publish_tx_scratch_batch,
+};
+#[cfg(test)]
+pub(in crate::afxdp) use write::{TxPublishBackend, publish_tx_batch};
 
 #[cfg(test)]
 #[path = "../transmit_tests.rs"]

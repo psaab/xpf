@@ -139,56 +139,11 @@ pub(super) fn service_exact_prepared_queue_direct_with_wfq(
         }
     }
 
-    let prof_span = crate::afxdp::stage_profile::start_binding_stage_span(
-        binding,
-        crate::afxdp::stage_profile::ProfileStage::CosTx,
-        now_ns,
-    );
-    let mut writer = binding
-        .xsk
-        .tx
-        .transmit(binding.scratch.scratch_exact_prepared_tx.len() as u32);
-    let inserted =
-        writer.insert(
-            binding
-                .scratch
-                .scratch_exact_prepared_tx
-                .iter()
-                .map(|req| XdpDesc {
-                    addr: req.offset,
-                    len: req.len,
-                    options: 0,
-                }),
-        );
-    writer.commit();
-    drop(writer);
-    // #812 Codex round-1 HIGH #1: submit stamp AFTER commit — plan
-    // §3.1 submit-site table (the service_exact_prepared_queue_direct
-    // variant). Post-commit stamping ensures the measurement reflects
-    // the moment the ring submission actually landed in the kernel,
-    // not the moment before a potential preemption window.
-    let ts_submit = monotonic_nanos();
-    binding
-        .tx_pipeline
-        .in_flight_prepared_recycles
-        .stamp_submits(
-            binding
-                .scratch
-                .scratch_exact_prepared_tx
-                .iter()
-                .take(inserted as usize)
-                .map(|req| req.offset),
-            ts_submit,
-        );
-    // #16242: descriptors-per-commit sample for this ring commit.
-    crate::afxdp::tx::record_tx_commit_fields(&binding.live, &mut binding.tx_pipeline, inserted);
-    crate::afxdp::stage_profile::end_binding_stage_span(
-        binding,
-        crate::afxdp::stage_profile::ProfileStage::CosTx,
-        prof_span,
-        inserted as u64,
-    );
-    crate::afxdp::capture::capture_tx_exact_prepared_batch(binding, inserted, ts_submit);
+    // #19855: publish via the single canonical `CosTx` publication primitive
+    // (preserving #812 post-commit timestamping and accepted-prefix stamping).
+    let inserted = crate::afxdp::tx::publish_tx_scratch_batch::<
+        crate::afxdp::tx::ExactPreparedPublish,
+    >(binding, now_ns);
 
     if inserted == 0 {
         let dropped = binding.scratch.scratch_exact_prepared_tx.len() as u64;
@@ -400,54 +355,11 @@ fn service_exact_prepared_queue_direct_flow_fair(
         }
     }
 
-    let prof_span = crate::afxdp::stage_profile::start_binding_stage_span(
-        binding,
-        crate::afxdp::stage_profile::ProfileStage::CosTx,
-        now_ns,
-    );
-    let mut writer = binding
-        .xsk
-        .tx
-        .transmit(binding.scratch.scratch_prepared_tx.len() as u32);
-    let inserted = writer.insert(
-        binding
-            .scratch
-            .scratch_prepared_tx
-            .iter()
-            .map(|req| XdpDesc {
-                addr: req.offset,
-                len: req.len,
-                options: 0,
-            }),
-    );
-    writer.commit();
-    drop(writer);
-    // #812 Codex round-1 HIGH #1: submit stamp AFTER commit — plan
-    // §3.1 submit-site table (the
-    // service_exact_prepared_queue_direct_flow_fair variant). See the
-    // exact_local variant in service.rs for the preemption-window rationale.
-    let ts_submit = monotonic_nanos();
-    binding
-        .tx_pipeline
-        .in_flight_prepared_recycles
-        .stamp_submits(
-            binding
-                .scratch
-                .scratch_prepared_tx
-                .iter()
-                .take(inserted as usize)
-                .map(|req| req.offset),
-            ts_submit,
-        );
-    // #16242: descriptors-per-commit sample for this ring commit.
-    crate::afxdp::tx::record_tx_commit_fields(&binding.live, &mut binding.tx_pipeline, inserted);
-    crate::afxdp::stage_profile::end_binding_stage_span(
-        binding,
-        crate::afxdp::stage_profile::ProfileStage::CosTx,
-        prof_span,
-        inserted as u64,
-    );
-    crate::afxdp::capture::capture_tx_prepared_batch(binding, inserted, ts_submit);
+    // #19855: publish via the single canonical `CosTx` publication primitive
+    // (preserving #812 post-commit timestamping and accepted-prefix stamping).
+    let inserted = crate::afxdp::tx::publish_tx_scratch_batch::<
+        crate::afxdp::tx::PreparedPublish,
+    >(binding, now_ns);
 
     if inserted == 0 {
         let dropped = binding.scratch.scratch_prepared_tx.len() as u64;

@@ -18,7 +18,6 @@ use std::sync::Arc;
 
 use crate::afxdp::frame::{apply_dscp_rewrite_to_frame, frame_has_tcp_rst};
 use crate::afxdp::mirror::MIRROR_TX_FRAME_RESERVE;
-use crate::afxdp::neighbor::monotonic_nanos;
 #[cfg(test)]
 use crate::afxdp::types::PreparedTxRecycle;
 use crate::afxdp::types::{
@@ -30,7 +29,6 @@ use crate::afxdp::types::{
 use crate::afxdp::umem::MmapArea;
 use crate::afxdp::worker::BindingWorker;
 use crate::afxdp::{tx_frame_capacity, FastSet, TX_BATCH_SIZE};
-use crate::xsk_ffi::xdp::XdpDesc;
 
 use super::{
     account_cos_queue_fill_frame_remove, compute_drain_target_bps, cos_effective_burst_bytes,

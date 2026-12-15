@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) mod stats;
-pub(in crate::afxdp) use stats::{record_tx_commit, record_tx_commit_fields};
+pub(in crate::afxdp) use stats::record_tx_commit;
 #[cfg(test)]
 pub(in crate::afxdp) use stats::{
     record_kick_latency, record_tx_completions_with_stamp, stamp_submits,
@@ -19,7 +19,8 @@ pub(in crate::afxdp) use rings::recycle_completed_tx_offset;
 pub(super) mod transmit;
 use transmit::transmit_prepared_batch;
 pub(in crate::afxdp) use transmit::{
-    TxDropReason, TxError, TxRetryReason, recycle_cancelled_prepared_offset_with_shared,
+    ExactLocalPublish, ExactPreparedPublish, LocalPublish, PreparedPublish, TxDropReason, TxError,
+    TxRetryReason, publish_tx_scratch_batch, recycle_cancelled_prepared_offset_with_shared,
     recycle_prepared_immediately_with_shared, remember_prepared_recycle, transmit_batch,
     transmit_prepared_queue,
 };

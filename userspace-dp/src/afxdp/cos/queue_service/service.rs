@@ -173,62 +173,11 @@ pub(super) fn service_exact_local_queue_direct_with_wfq(
         return ExactServiceOutcome::EmptyBuild;
     }
 
-    let prof_span = crate::afxdp::stage_profile::start_binding_stage_span(
-        binding,
-        crate::afxdp::stage_profile::ProfileStage::CosTx,
-        now_ns,
-    );
-    let mut writer = binding
-        .xsk
-        .tx
-        .transmit(binding.scratch.scratch_exact_local_tx.len() as u32);
-    let inserted =
-        writer.insert(
-            binding
-                .scratch
-                .scratch_exact_local_tx
-                .iter()
-                .map(|req| XdpDesc {
-                    addr: req.offset,
-                    len: req.len,
-                    options: 0,
-                }),
-        );
-    writer.commit();
-    drop(writer);
-    // #812 Codex round-1 HIGH #1: sample the submit stamp AFTER
-    // `writer.commit()` so a scheduler preemption between `insert`
-    // and the ring submit does NOT inflate the measured latency.
-    // Pre-commit stamping attributed the preemption window to the
-    // kernel (submit→completion), which is exactly the opposite of
-    // what we want to observe. A reused caller `now_ns` would still
-    // leak up to ~1 ms of worker-loop staleness, so we take a fresh
-    // `monotonic_nanos()` here rather than re-using one from the
-    // outer scope. Only the accepted prefix (`.take(inserted as
-    // usize)`) is stamped — the retry tail returns to
-    // `free_tx_frames` and MUST NOT be stamped.
-    let ts_submit = monotonic_nanos();
-    binding
-        .tx_pipeline
-        .in_flight_prepared_recycles
-        .stamp_submits(
-            binding
-                .scratch
-                .scratch_exact_local_tx
-                .iter()
-                .take(inserted as usize)
-                .map(|req| req.offset),
-            ts_submit,
-        );
-    // #16242: descriptors-per-commit sample for this ring commit.
-    crate::afxdp::tx::record_tx_commit_fields(&binding.live, &mut binding.tx_pipeline, inserted);
-    crate::afxdp::stage_profile::end_binding_stage_span(
-        binding,
-        crate::afxdp::stage_profile::ProfileStage::CosTx,
-        prof_span,
-        inserted as u64,
-    );
-    crate::afxdp::capture::capture_tx_exact_local_batch(binding, inserted, ts_submit);
+    // #19855: publish via the single canonical `CosTx` publication primitive
+    // (preserving #812 post-commit timestamping and accepted-prefix stamping).
+    let inserted = crate::afxdp::tx::publish_tx_scratch_batch::<
+        crate::afxdp::tx::ExactLocalPublish,
+    >(binding, now_ns);
 
     if inserted == 0 {
         let dropped = binding.scratch.scratch_exact_local_tx.len() as u64;
@@ -482,55 +431,12 @@ fn service_exact_local_queue_direct_flow_fair(
         return ExactServiceOutcome::EmptyBuild;
     }
 
-    let prof_span = crate::afxdp::stage_profile::start_binding_stage_span(
-        binding,
-        crate::afxdp::stage_profile::ProfileStage::CosTx,
-        now_ns,
-    );
-    let mut writer = binding
-        .xsk
-        .tx
-        .transmit(binding.scratch.scratch_local_tx.len() as u32);
-    let inserted = writer.insert(
-        binding
-            .scratch
-            .scratch_local_tx
-            .iter()
-            .map(|(offset, req)| XdpDesc {
-                addr: *offset,
-                len: req.bytes.len() as u32,
-                options: 0,
-            }),
-    );
-    writer.commit();
-    drop(writer);
-    // #812 Codex round-1 HIGH #1: submit stamp AFTER commit — see plan
-    // §3.1 submit-site table (this is the
-    // service_exact_local_queue_direct_flow_fair variant). Stamping
-    // post-commit prevents a preemption window between `insert` and
-    // ring submit from being attributed to submit→completion latency.
-    let ts_submit = monotonic_nanos();
-    binding
-        .tx_pipeline
-        .in_flight_prepared_recycles
-        .stamp_submits(
-            binding
-                .scratch
-                .scratch_local_tx
-                .iter()
-                .take(inserted as usize)
-                .map(|(offset, _)| *offset),
-            ts_submit,
+    // #19855: publish via the single canonical `CosTx` publication primitive
+    // (preserving #812 post-commit timestamping and accepted-prefix stamping).
+    let inserted =
+        crate::afxdp::tx::publish_tx_scratch_batch::<crate::afxdp::tx::LocalPublish>(
+            binding, now_ns,
         );
-    // #16242: descriptors-per-commit sample for this ring commit.
-    crate::afxdp::tx::record_tx_commit_fields(&binding.live, &mut binding.tx_pipeline, inserted);
-    crate::afxdp::stage_profile::end_binding_stage_span(
-        binding,
-        crate::afxdp::stage_profile::ProfileStage::CosTx,
-        prof_span,
-        inserted as u64,
-    );
-    crate::afxdp::capture::capture_tx_local_batch(binding, inserted, ts_submit);
 
     if inserted == 0 {
         let dropped = binding.scratch.scratch_local_tx.len() as u64;
