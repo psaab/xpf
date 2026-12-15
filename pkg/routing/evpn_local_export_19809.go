@@ -26,6 +26,8 @@ const (
 	defaultEVPNLocalExportInterval = 2 * time.Second
 	evpnLocalTwinAliasPrefix       = "xpf-evpn:"
 	evpnTruncWarnMinInterval       = 30 * time.Second
+	defaultEVPNBridgeMacAgingSec   = 300
+	evpnTruncatedRevalidateBatch   = 1024
 )
 
 // EVPNLocalMAC represents one locally learned AF_XDP bridge MAC eligible for
@@ -46,12 +48,29 @@ type EVPNLocalMACSource interface {
 	ExportLocalBridgeMACs(ctx context.Context, bdFilter string, limit uint32) ([]EVPNLocalMAC, bool, error)
 }
 
+// EVPNLocalMACRevalidator optionally revalidates previously exported local MACs
+// that fell beyond the EVPNMaxLocalExportMACs truncation cap (#19881). It
+// returns the subset of candidates that remain live, non-aged, dynamically
+// learned local MACs in bridgeDomain. Returning a non-nil error signals an
+// interrupted or incomplete observation; callers fail closed and retain all
+// omitted candidates until a complete observation succeeds.
+type EVPNLocalMACRevalidator interface {
+	RevalidateLocalBridgeMACs(
+		ctx context.Context,
+		bridgeDomain string,
+		vni uint32,
+		agingSeconds uint64,
+		candidates [][6]byte,
+	) (map[[6]byte]bool, error)
+}
+
 // EVPNLocalExportDomain describes one EVPN-enabled bridge domain configured for local MAC export.
 type EVPNLocalExportDomain struct {
-	BridgeDomain string
-	VNI          uint32
-	UnderlayRG   int
-	MemberRGs    []int
+	BridgeDomain    string
+	VNI             uint32
+	UnderlayRG      int
+	MemberRGs       []int
+	MacAgingSeconds uint64
 }
 
 // EVPNLocalFDBEntry is one Linux AF_BRIDGE FDB row observed on a local bridge port.
@@ -300,17 +319,19 @@ type EVPNLocalMACExporter struct {
 	onExportedChange func(map[uint32]map[string]bool)
 	nudgeCh          chan struct{}
 
-	lifecycleMu   sync.Mutex // serializes Apply/Stop (outer to mu)
-	mu            sync.Mutex
-	stopped       bool
-	desired       map[uint32]EVPNLocalExportDomain
-	exported      map[uint32]*exportedVNIRecord19809
-	pendingRetire map[pendingRetireKey19809]EVPNLocalFDBTarget
-	lastNotified  map[uint32]map[string]bool
-	lastTruncLog  map[uint32]time.Time
-	cancel        context.CancelFunc
-	loopDone      chan struct{}
-	running       atomic.Bool
+	lifecycleMu      sync.Mutex // serializes Apply/Stop (outer to mu)
+	mu               sync.Mutex
+	stopped          bool
+	desired          map[uint32]EVPNLocalExportDomain
+	exported         map[uint32]*exportedVNIRecord19809
+	pendingRetire    map[pendingRetireKey19809]EVPNLocalFDBTarget
+	lastNotified     map[uint32]map[string]bool
+	lastTruncLog     map[uint32]time.Time
+	revalidateCursor map[uint32][6]byte
+	revalidateBatch  int
+	cancel           context.CancelFunc
+	loopDone         chan struct{}
+	running          atomic.Bool
 }
 
 // NewEVPNLocalMACExporter constructs an idle local MAC exporter. No goroutines
@@ -339,6 +360,8 @@ func NewEVPNLocalMACExporter(
 		exported:         make(map[uint32]*exportedVNIRecord19809),
 		pendingRetire:    make(map[pendingRetireKey19809]EVPNLocalFDBTarget),
 		lastTruncLog:     make(map[uint32]time.Time),
+		revalidateCursor: make(map[uint32][6]byte),
+		revalidateBatch:  evpnTruncatedRevalidateBatch,
 	}
 }
 
@@ -851,15 +874,61 @@ func (e *EVPNLocalMACExporter) ExportOnce(ctx context.Context) error {
 		}
 
 		if truncatedVNIs[vni] {
-			// Truncation guard (#19809): do not sweep live MACs beyond the export cap.
+			// Truncation guard + bounded revalidation (#19809, #19881): never
+			// blindly sweep omitted live MACs beyond the 4096 cap, and when the
+			// source supports revalidation, check a bounded round-robin batch
+			// of omitted prior records so aged MACs retire under sustained
+			// truncation while interrupted reads fail closed.
 			if prev := prevExported[vni]; prev != nil && prev.target.LocalIfindex == target.LocalIfindex {
-				for mac, rg := range prev.macs {
+				omitted := make([][6]byte, 0)
+				for mac := range prev.macs {
 					if _, present := nowPublished[mac]; !present {
-						nowPublished[mac] = rg
+						omitted = append(omitted, mac)
+					}
+				}
+				if len(omitted) > 0 {
+					sortMACSlice19809(omitted)
+					if revalidator, ok := e.source.(EVPNLocalMACRevalidator); ok {
+						batch, nextCursor := e.selectRevalidationBatch(vni, omitted)
+						liveSet, rerr := revalidator.RevalidateLocalBridgeMACs(
+							ctx, dom.BridgeDomain, vni, dom.MacAgingSeconds, batch,
+						)
+						if rerr != nil {
+							// Fail closed on interrupted revalidation: retain all omitted MACs.
+							if firstErr == nil {
+								firstErr = rerr
+							}
+							for _, mac := range omitted {
+								nowPublished[mac] = prev.macs[mac]
+							}
+						} else {
+							e.setRevalidateCursor(vni, nextCursor)
+							checked := make(map[[6]byte]bool, len(batch))
+							for _, mac := range batch {
+								checked[mac] = true
+							}
+							for _, mac := range omitted {
+								if !checked[mac] || liveSet[mac] {
+									nowPublished[mac] = prev.macs[mac]
+									continue
+								}
+								if err := e.backend.WithdrawLocalMAC(ctx, target, mac); err != nil {
+									if firstErr == nil {
+										firstErr = err
+									}
+									nowPublished[mac] = prev.macs[mac]
+								}
+							}
+						}
+					} else {
+						for _, mac := range omitted {
+							nowPublished[mac] = prev.macs[mac]
+						}
 					}
 				}
 			}
 		} else {
+			e.clearRevalidateCursor(vni)
 			toWithdraw := make(map[[6]byte]int)
 			if target.DedicatedPort {
 				for mac := range have {
@@ -897,6 +966,66 @@ func (e *EVPNLocalMACExporter) ExportOnce(ctx context.Context) error {
 
 	e.commitExportedAndNotify(nextExported, addedPendingRetire, cancelledPendingRetire)
 	return firstErr
+}
+
+func (e *EVPNLocalMACExporter) selectRevalidationBatch(vni uint32, sortedOmitted [][6]byte) ([][6]byte, [6]byte) {
+	batchSize := e.revalidateBatch
+	if batchSize <= 0 {
+		batchSize = evpnTruncatedRevalidateBatch
+	}
+	e.mu.Lock()
+	cursor := e.revalidateCursor[vni]
+	e.mu.Unlock()
+
+	start := 0
+	for start < len(sortedOmitted) && compareMAC19809(sortedOmitted[start], cursor) <= 0 {
+		start++
+	}
+	if start >= len(sortedOmitted) {
+		start = 0
+	}
+	end := start + batchSize
+	var nextCursor [6]byte
+	if end >= len(sortedOmitted) {
+		end = len(sortedOmitted)
+		nextCursor = [6]byte{}
+	} else {
+		nextCursor = sortedOmitted[end-1]
+	}
+	return sortedOmitted[start:end], nextCursor
+}
+
+func (e *EVPNLocalMACExporter) setRevalidateCursor(vni uint32, cursor [6]byte) {
+	e.mu.Lock()
+	if e.revalidateCursor == nil {
+		e.revalidateCursor = make(map[uint32][6]byte)
+	}
+	e.revalidateCursor[vni] = cursor
+	e.mu.Unlock()
+}
+
+func (e *EVPNLocalMACExporter) clearRevalidateCursor(vni uint32) {
+	e.mu.Lock()
+	delete(e.revalidateCursor, vni)
+	e.mu.Unlock()
+}
+
+func compareMAC19809(a, b [6]byte) int {
+	for i := 0; i < 6; i++ {
+		if a[i] < b[i] {
+			return -1
+		}
+		if a[i] > b[i] {
+			return 1
+		}
+	}
+	return 0
+}
+
+func sortMACSlice19809(list [][6]byte) {
+	sort.Slice(list, func(i, j int) bool {
+		return compareMAC19809(list[i], list[j]) < 0
+	})
 }
 
 func (e *EVPNLocalMACExporter) logTruncationRateLimited(bd string, vni uint32, count int) {
@@ -1214,11 +1343,16 @@ func extractEVPNLocalExportDomains19809(cfg *config.Config) map[uint32]EVPNLocal
 		if !config.BridgeDomainEVPNEnabled(cfg, bd) {
 			continue
 		}
+		agingSec := uint64(bd.MacAgingSeconds)
+		if agingSec == 0 {
+			agingSec = defaultEVPNBridgeMacAgingSec
+		}
 		out[bd.VXLAN.VNI] = EVPNLocalExportDomain{
-			BridgeDomain: bd.Name,
-			VNI:          bd.VXLAN.VNI,
-			UnderlayRG:   resolveEVPNUnderlayRG19809(cfg, bd.VXLAN),
-			MemberRGs:    collectEVPNMemberRGs19809(cfg, bd),
+			BridgeDomain:    bd.Name,
+			VNI:             bd.VXLAN.VNI,
+			UnderlayRG:      resolveEVPNUnderlayRG19809(cfg, bd.VXLAN),
+			MemberRGs:       collectEVPNMemberRGs19809(cfg, bd),
+			MacAgingSeconds: agingSec,
 		}
 	}
 	return out

@@ -1,5 +1,10 @@
 package userspace
 
+import (
+	"net"
+	"strings"
+)
+
 // #19809: Go wire DTO and control-socket RPC for exporting locally learned
 // AF_XDP bridge FDB MACs (`export_local_fdb`) for EVPN Type-2 origination.
 // Mirrors `EvpnLocalMacExportStatus` in `userspace-dp/src/protocol/vxlan.rs`.
@@ -41,6 +46,46 @@ func (m *Manager) ExportLocalBridgeMACs(bdFilter string, limit uint32) ([]EvpnLo
 	return resp.EvpnLocalMACs, resp.EvpnLocalMACsTruncated, nil
 }
 
+// RevalidateLocalBridgeMACs checks which candidate MACs remain live, non-aged,
+// dynamically learned local-port entries in bdFilter by reading the untruncated
+// bridge_mac_table view from userspace-dp (#19881).
+func (m *Manager) RevalidateLocalBridgeMACs(
+	bdFilter string,
+	agingSeconds uint64,
+	candidates [][6]byte,
+) (map[[6]byte]bool, error) {
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	entries, err := m.ReadBridgeMACTable(bdFilter)
+	if err != nil {
+		return nil, err
+	}
+	want := make(map[[6]byte]struct{}, len(candidates))
+	for _, c := range candidates {
+		want[c] = struct{}{}
+	}
+	live := make(map[[6]byte]bool)
+	for _, row := range entries {
+		if row.IsStatic || row.RemoteVtep != "" || row.VNI != 0 || row.Ifindex <= 0 {
+			continue
+		}
+		if agingSeconds > 0 && row.AgeSeconds >= agingSeconds {
+			continue
+		}
+		hw, perr := net.ParseMAC(strings.TrimSpace(row.MAC))
+		if perr != nil || len(hw) != 6 {
+			continue
+		}
+		var mac [6]byte
+		copy(mac[:], hw)
+		if _, ok := want[mac]; ok {
+			live[mac] = true
+		}
+	}
+	return live, nil
+}
+
 // ExportLocalBridgeMACs forwards through LegacyDataPlaneAdapter (#19809).
 func (a *LegacyDataPlaneAdapter) ExportLocalBridgeMACs(bdFilter string, limit uint32) ([]EvpnLocalMacExportStatus, bool, error) {
 	m, err := a.managerOrErr()
@@ -48,4 +93,17 @@ func (a *LegacyDataPlaneAdapter) ExportLocalBridgeMACs(bdFilter string, limit ui
 		return nil, false, err
 	}
 	return m.ExportLocalBridgeMACs(bdFilter, limit)
+}
+
+// RevalidateLocalBridgeMACs forwards through LegacyDataPlaneAdapter (#19881).
+func (a *LegacyDataPlaneAdapter) RevalidateLocalBridgeMACs(
+	bdFilter string,
+	agingSeconds uint64,
+	candidates [][6]byte,
+) (map[[6]byte]bool, error) {
+	m, err := a.managerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	return m.RevalidateLocalBridgeMACs(bdFilter, agingSeconds, candidates)
 }

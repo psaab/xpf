@@ -17,6 +17,10 @@ type evpnLocalMACSource19809 interface {
 	ExportLocalBridgeMACs(bdFilter string, limit uint32) ([]dpuserspace.EvpnLocalMacExportStatus, bool, error)
 }
 
+type evpnLocalMACRevalidator19881 interface {
+	RevalidateLocalBridgeMACs(bdFilter string, agingSeconds uint64, candidates [][6]byte) (map[[6]byte]bool, error)
+}
+
 type daemonEVPNLocalMACSourceAdapter19809 struct {
 	d *Daemon
 }
@@ -58,6 +62,32 @@ func (a daemonEVPNLocalMACSourceAdapter19809) ExportLocalBridgeMACs(
 		})
 	}
 	return out, truncated, nil
+}
+
+// RevalidateLocalBridgeMACs delegates truncated-export revalidation to the
+// userspace dataplane's bridge_mac_table view (#19881).
+func (a daemonEVPNLocalMACSourceAdapter19809) RevalidateLocalBridgeMACs(
+	ctx context.Context,
+	bridgeDomain string,
+	_ uint32,
+	agingSeconds uint64,
+	candidates [][6]byte,
+) (map[[6]byte]bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if a.d == nil {
+		return nil, nil
+	}
+	dp := a.d.dataplane()
+	if dp == nil {
+		return nil, dpuserspace.ErrUserspaceHelperNotRunning
+	}
+	rev, ok := dp.(evpnLocalMACRevalidator19881)
+	if !ok {
+		return nil, dpuserspace.ErrUserspaceHelperNotRunning
+	}
+	return rev.RevalidateLocalBridgeMACs(bridgeDomain, agingSeconds, candidates)
 }
 
 // initEVPNMirror constructs the daemon's non-blocking EVPN FDB mirror and local
