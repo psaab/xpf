@@ -1,6 +1,7 @@
 package dhcp
 
 import (
+	"fmt"
 	"log/slog"
 	"net/netip"
 	"slices"
@@ -352,7 +353,15 @@ func (m *Manager) commitLease(key clientKey, lease, prev *Lease, prefixes, prevP
 	// address-less successor (#14998) removes prev below and proceeds to store
 	// the address-less lease.
 	if removeBeforeApply {
-		m.removeAddress(key.iface, prev)
+		outcome, err := m.removeAddress(key.iface, prev)
+		if outcome == addrRemoveUncertain {
+			if err == nil {
+				err = fmt.Errorf("uncertain removal of previous address %s on %s", prev.Address, key.iface)
+			}
+			slog.Warn("DHCP: aborting replacement because required previous address deletion failed",
+				"interface", key.iface, "prev", prev.Address, "new", lease.Address, "err", err)
+			return err
+		}
 	}
 	if lease.Address.IsValid() {
 		if err := m.applyAddress(key.iface, lease); err != nil {

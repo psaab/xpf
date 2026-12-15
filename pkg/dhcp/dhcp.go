@@ -14,6 +14,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/insomniacslk/dhcp/dhcpv6"
@@ -665,6 +666,9 @@ type Manager struct {
 	// removeAddressForTest observes address removal without a live netlink
 	// handle. nil in production.
 	removeAddressForTest func(ifaceName string, lease *Lease)
+	// removeAddressResultForTest overrides removeAddress with a typed outcome
+	// and error without a live netlink handle (#19887). nil in production.
+	removeAddressResultForTest func(ifaceName string, lease *Lease) (addrRemoveOutcome, error)
 	// waitLinkLocalForTest replaces the DHCPv6 link-local wait so the v6
 	// run loop is drivable without a real interface. nil in production.
 	waitLinkLocalForTest func(ctx context.Context, ifaceName string, timeout time.Duration) error
@@ -1600,31 +1604,92 @@ func (m *Manager) applyAddress(ifaceName string, lease *Lease) error {
 	return nil
 }
 
+// addrRemoveOutcome distinguishes whether a prerequisite kernel address
+// deletion actually deleted the address, confirmed it was already absent, or
+// failed with an uncertain error where the address may still be installed
+// (#19887).
+type addrRemoveOutcome int
+
+const (
+	addrRemoveDeleted addrRemoveOutcome = iota
+	addrRemoveAbsent
+	addrRemoveUncertain
+)
+
+func classifyLinkLookupRemoveErr(err error) addrRemoveOutcome {
+	if err == nil {
+		return addrRemoveDeleted
+	}
+	var notFound netlink.LinkNotFoundError
+	if errors.As(err, &notFound) || errors.Is(err, syscall.ENODEV) {
+		return addrRemoveAbsent
+	}
+	return addrRemoveUncertain
+}
+
+func classifyAddrDelErr(err error) addrRemoveOutcome {
+	if err == nil {
+		return addrRemoveDeleted
+	}
+	if errors.Is(err, syscall.EADDRNOTAVAIL) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENODEV) {
+		return addrRemoveAbsent
+	}
+	return addrRemoveUncertain
+}
+
 // removeAddress removes the DHCP address and default route from the interface.
-func (m *Manager) removeAddress(ifaceName string, lease *Lease) {
-	if lease == nil || m.isResetFenced() {
-		return
+// It returns a typed outcome so remove-first callers (#19887) can distinguish
+// confirmed deletion or absence from an uncertain failure where the previous
+// address may still remain installed as the kernel primary.
+func (m *Manager) removeAddress(ifaceName string, lease *Lease) (addrRemoveOutcome, error) {
+	if lease == nil || !lease.Address.IsValid() {
+		return addrRemoveAbsent, nil
+	}
+	if m.isResetFenced() {
+		return addrRemoveUncertain, errDHCPResetFenced
 	}
 	if m.nlHandle == nil {
+		if m.removeAddressResultForTest != nil {
+			return m.removeAddressResultForTest(ifaceName, lease)
+		}
 		if m.removeAddressForTest != nil {
 			m.removeAddressForTest(ifaceName, lease)
 		}
-		return // test-constructed Manager without netlink
+		return addrRemoveDeleted, nil // test-constructed Manager without netlink
 	}
-	link, err := m.nlHandle.LinkByName(ifaceName)
+	return m.removeAddressViaOps(ifaceName, lease, m.nlHandle.LinkByName, m.nlHandle.AddrDel)
+}
+
+func (m *Manager) removeAddressViaOps(
+	ifaceName string,
+	lease *Lease,
+	linkByName func(string) (netlink.Link, error),
+	addrDel func(netlink.Link, *netlink.Addr) error,
+) (addrRemoveOutcome, error) {
+	link, err := linkByName(ifaceName)
 	if err != nil {
-		return
+		if classifyLinkLookupRemoveErr(err) == addrRemoveAbsent {
+			return addrRemoveAbsent, nil
+		}
+		slog.Warn("DHCP: failed to look up link for address removal",
+			"interface", ifaceName, "address", lease.Address, "err", err)
+		return addrRemoveUncertain, fmt.Errorf("link lookup %s: %w", ifaceName, err)
 	}
 
 	addr := &netlink.Addr{
 		IPNet: prefixToIPNet(lease.Address),
 	}
-	if err := m.nlHandle.AddrDel(link, addr); err != nil {
+	if err := addrDel(link, addr); err != nil {
+		if classifyAddrDelErr(err) == addrRemoveAbsent {
+			return addrRemoveAbsent, nil
+		}
 		slog.Warn("DHCP: failed to remove address",
 			"interface", ifaceName, "address", lease.Address, "err", err)
+		return addrRemoveUncertain, fmt.Errorf("addr del %s on %s: %w", lease.Address, ifaceName, err)
 	}
 
 	// Routes are cleaned up via FRR config removal.
+	return addrRemoveDeleted, nil
 }
 
 // recompileDebounce is how long scheduleRecompile coalesces address-change

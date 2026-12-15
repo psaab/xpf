@@ -3,15 +3,16 @@ package dhcp
 import (
 	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/insomniacslk/dhcp/dhcpv6"
 	"github.com/insomniacslk/dhcp/iana"
-	"net"
 )
 
 // #16566: after a simulated restart with a silent server, Leases()
@@ -135,12 +136,17 @@ func TestRestartResumeFirstExchangeIsRenewV4_16566(t *testing.T) {
 	// must be RENEW, never DISCOVER. Pre-fix the first mode was acquire.
 	m2 := persistTestManager(t, dir)
 	m2.v4opts["wan0"] = &DHCPv4Options{}
-	var modes []dhcpExchangeMode
+	var (
+		modesMu sync.Mutex
+		modes   []dhcpExchangeMode
+	)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	m2.afterForTest = immediateAfter
 	m2.doV4ExchangeForTest = func(_ context.Context, _ string, mode dhcpExchangeMode, _ *Lease) (*Lease, error) {
+		modesMu.Lock()
 		modes = append(modes, mode)
+		modesMu.Unlock()
 		if mode == exchangeRenew {
 			renewed := *lease
 			renewed.Obtained = time.Now()
@@ -153,11 +159,20 @@ func TestRestartResumeFirstExchangeIsRenewV4_16566(t *testing.T) {
 	}
 	defer m2.StopAll()
 	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) && len(modes) == 0 {
+	for time.Now().Before(deadline) {
+		modesMu.Lock()
+		n := len(modes)
+		modesMu.Unlock()
+		if n > 0 {
+			break
+		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if len(modes) == 0 || modes[0] != exchangeRenew {
-		t.Fatalf("first exchange after restart = %v, want [renew ...] (no DISCOVER)", modes)
+	modesMu.Lock()
+	gotModes := append([]dhcpExchangeMode(nil), modes...)
+	modesMu.Unlock()
+	if len(gotModes) == 0 || gotModes[0] != exchangeRenew {
+		t.Fatalf("first exchange after restart = %v, want [renew ...] (no DISCOVER)", gotModes)
 	}
 	if got := m2.Leases(); len(got) != 1 {
 		t.Fatalf("Leases() after resumed renew = %d, want 1", len(got))
@@ -195,13 +210,18 @@ func TestRestartResumeFirstExchangeIsRenewV6_16566(t *testing.T) {
 	if got := m2.DelegatedPrefixes(); len(got) != 1 {
 		t.Fatalf("adopted PDs = %d, want 1 (PD-RA render input)", len(got))
 	}
-	var modes []dhcpExchangeMode
+	var (
+		modesMu sync.Mutex
+		modes   []dhcpExchangeMode
+	)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	m2.afterForTest = immediateAfter
 	m2.waitLinkLocalForTest = func(context.Context, string, time.Duration) error { return nil }
 	m2.doV6ExchangeForTest = func(_ context.Context, _ string, mode dhcpExchangeMode, _ *Lease, _ []DelegatedPrefix) (*dhcpv6Result, error) {
+		modesMu.Lock()
 		modes = append(modes, mode)
+		modesMu.Unlock()
 		if mode == exchangeRenew {
 			renewed := *lease
 			renewed.Obtained = time.Now()
@@ -214,11 +234,20 @@ func TestRestartResumeFirstExchangeIsRenewV6_16566(t *testing.T) {
 	}
 	defer m2.StopAll()
 	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) && len(modes) == 0 {
+	for time.Now().Before(deadline) {
+		modesMu.Lock()
+		n := len(modes)
+		modesMu.Unlock()
+		if n > 0 {
+			break
+		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if len(modes) == 0 || modes[0] != exchangeRenew {
-		t.Fatalf("first v6 exchange after restart = %v, want [renew ...] (no SOLICIT)", modes)
+	modesMu.Lock()
+	gotModes := append([]dhcpExchangeMode(nil), modes...)
+	modesMu.Unlock()
+	if len(gotModes) == 0 || gotModes[0] != exchangeRenew {
+		t.Fatalf("first v6 exchange after restart = %v, want [renew ...] (no SOLICIT)", gotModes)
 	}
 }
 
@@ -270,12 +299,17 @@ func TestRestartLosesLeasePreFix16566(t *testing.T) {
 	m2.stateDir = dir
 	m2.v4opts["wan0"] = &DHCPv4Options{}
 	defer disarmRecompile(m2)
-	var modes []dhcpExchangeMode
+	var (
+		modesMu sync.Mutex
+		modes   []dhcpExchangeMode
+	)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	m2.afterForTest = immediateAfter
 	m2.doV4ExchangeForTest = func(_ context.Context, _ string, mode dhcpExchangeMode, _ *Lease) (*Lease, error) {
+		modesMu.Lock()
 		modes = append(modes, mode)
+		modesMu.Unlock()
 		renewed := *lease
 		renewed.Obtained = time.Now()
 		return &renewed, nil
@@ -288,10 +322,19 @@ func TestRestartLosesLeasePreFix16566(t *testing.T) {
 		t.Fatalf("after simulated restart Leases() = %d, want 1 (startup FRR/DNS render is empty pre-fix)", len(got))
 	}
 	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) && len(modes) == 0 {
+	for time.Now().Before(deadline) {
+		modesMu.Lock()
+		n := len(modes)
+		modesMu.Unlock()
+		if n > 0 {
+			break
+		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if len(modes) == 0 || modes[0] != exchangeRenew {
-		t.Fatalf("first exchange after restart = %v, want renew (pre-fix: acquire/DISCOVER)", modes)
+	modesMu.Lock()
+	gotModes := append([]dhcpExchangeMode(nil), modes...)
+	modesMu.Unlock()
+	if len(gotModes) == 0 || gotModes[0] != exchangeRenew {
+		t.Fatalf("first exchange after restart = %v, want renew (pre-fix: acquire/DISCOVER)", gotModes)
 	}
 }
