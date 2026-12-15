@@ -17,6 +17,7 @@ import (
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/dataplane"
 	dpruntime "github.com/psaab/xpf/pkg/dataplane/runtime"
+	"github.com/psaab/xpf/pkg/geoip"
 )
 
 var _ dataplane.ConfigSink = (*Manager)(nil)
@@ -754,6 +755,7 @@ type Manager struct {
 	lastGeoIP          *GeoIPTableSnapshot
 	geoIPDesiredGen    uint64
 	geoIPAckedGen      uint64
+	geoIPAckedCounts   geoip.RecordCounts
 	geoIPSyncPending   bool
 	geoIPRetryAttempts int
 	geoIPNextRetryAt   time.Time

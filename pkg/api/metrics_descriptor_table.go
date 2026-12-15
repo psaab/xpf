@@ -1042,6 +1042,9 @@ var collectorDescFabricConn = []int{
 var collectorDescGeoIP = []int{
 	xpfCollectorDescFieldIndex("geoIPDBAgeSeconds"),
 	xpfCollectorDescFieldIndex("geoIPRecordsTotal"),
+	xpfCollectorDescFieldIndex("geoIPGeneration"),
+	xpfCollectorDescFieldIndex("geoIPDataplaneAcknowledgedGeneration"),
+	xpfCollectorDescFieldIndex("geoIPDataplaneRecordsTotal"),
 	xpfCollectorDescFieldIndex("geoIPLastRefreshTimestampSeconds"),
 	xpfCollectorDescFieldIndex("geoIPLastRefreshSuccess"),
 }

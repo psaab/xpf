@@ -1,4 +1,4 @@
-# counts: losers=13 walked=141 vacuous=51 unmeasured=134 pre-rejected=2
+# counts: losers=13 walked=139 vacuous=51 unmeasured=136 pre-rejected=2
 # collector reach: 474 containers walked, 202 reached the census (163 dropped: no eligible leaf, 109 dropped: only one)
 security  [authentication-source | device-information]  total  OPERATOR
 security alg dns  [disable | doctoring | maximum-message-length]  partial(descent-shaped)  OPERATOR

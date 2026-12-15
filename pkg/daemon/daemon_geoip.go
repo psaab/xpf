@@ -19,6 +19,10 @@ type geoIPAckQuerier interface {
 	GeoIPSyncGenerations() (desired, acked uint64, pending bool)
 }
 
+type geoIPHelperStateQuerier interface {
+	GeoIPHelperState() geoip.HelperSyncState
+}
+
 // initGeoIP constructs the daemon-owned GeoIP manager once at boot so CLI and
 // dataplane callbacks hold a stable pointer (#19584).
 func (d *Daemon) initGeoIP() {
@@ -27,13 +31,16 @@ func (d *Daemon) initGeoIP() {
 	}
 	d.geoip = geoip.NewManager(nil)
 	d.geoip.SetOnUpdateChecked(d.pushGeoIPSnapshotErr)
-	d.geoip.SetAckQuery(func() uint64 {
+	d.geoip.SetHelperStateQuery(func() geoip.HelperSyncState {
 		dp := d.dataplane()
+		if q, ok := dp.(geoIPHelperStateQuerier); ok {
+			return q.GeoIPHelperState()
+		}
 		if q, ok := dp.(geoIPAckQuerier); ok {
 			_, acked, _ := q.GeoIPSyncGenerations()
-			return acked
+			return geoip.HelperSyncState{AcknowledgedGeneration: acked}
 		}
-		return 0
+		return geoip.HelperSyncState{}
 	})
 }
 

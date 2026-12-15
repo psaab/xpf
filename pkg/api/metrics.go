@@ -130,11 +130,15 @@ type xpfCollector struct {
 	// so there is no counter state on the collector to keep in step.
 	fabricConnRefusalsTotal *prometheus.Desc
 	fabricConnActive        *prometheus.Desc
-	// #19584: GeoIP database age, record counts, and refresh status.
-	geoIPDBAgeSeconds                *prometheus.Desc
-	geoIPRecordsTotal                *prometheus.Desc
-	geoIPLastRefreshTimestampSeconds *prometheus.Desc
-	geoIPLastRefreshSuccess          *prometheus.Desc
+	// #19584/#19819: GeoIP database age, local compiled vs helper-acknowledged
+	// record counts/generations, and refresh status.
+	geoIPDBAgeSeconds                      *prometheus.Desc
+	geoIPRecordsTotal                      *prometheus.Desc
+	geoIPGeneration                        *prometheus.Desc
+	geoIPDataplaneAcknowledgedGeneration   *prometheus.Desc
+	geoIPDataplaneRecordsTotal             *prometheus.Desc
+	geoIPLastRefreshTimestampSeconds       *prometheus.Desc
+	geoIPLastRefreshSuccess                *prometheus.Desc
 
 	// #9019: work the dataplane DECLINED to do. Both counters existed with no
 	// reader; see metrics_dataplane_silent_skips_9019.go.

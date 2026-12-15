@@ -808,6 +808,12 @@ func TestFlatSetChainWalkRatchet8939(t *testing.T) {
 	// census generates one new 3-leaf chain probe `[discard | policy |
 	// preference]` whose synthetic arguments stay unmeasured (114 -> 115);
 	// losers, walked, vacuous, pre-rejected, and collector reach are unchanged.
+	// #19814 requires an explicit `provider` on `services geoip auto-update`
+	// during strict compilation, so the two synthetic probes starting with
+	// `[api-token | asn-sha256]` and `[api-token | asn-sha256 | asn-url]`
+	// (no `provider`) no longer pass strict admission, moving from walked to
+	// unmeasured (141 -> 139, 134 -> 136); losers, vacuous, pre-rejected, and
+	// collector reach are unchanged.
 	//
 	// THE COUNTS ARE PART OF THE FIXTURE, and that is a mutation result, not a
 	// flourish. With only the loser set recorded, deleting the observability

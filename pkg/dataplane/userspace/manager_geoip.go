@@ -78,6 +78,37 @@ func (m *Manager) GeoIPSyncGenerations() (desired, acked uint64, pending bool) {
 	return m.geoIPDesiredGen, m.geoIPAckedGen, m.geoIPSyncPending
 }
 
+func geoIPRecordCounts(sent *GeoIPTableSnapshot) geoip.RecordCounts {
+	if sent == nil {
+		return geoip.RecordCounts{}
+	}
+	return geoip.RecordCounts{
+		CountryV4: len(sent.CountryV4),
+		CountryV6: len(sent.CountryV6),
+		ASNV4:     len(sent.ASNV4),
+		ASNV6:     len(sent.ASNV6),
+	}
+}
+
+// GeoIPHelperState reports the latest GeoIP generation and prefix counts
+// acknowledged as active by the live userspace-dp helper (#19819).
+func (m *Manager) GeoIPHelperState() geoip.HelperSyncState {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return geoip.HelperSyncState{
+		AcknowledgedGeneration: m.geoIPAckedGen,
+		Counts:                 m.geoIPAckedCounts,
+	}
+}
+
+func (m *Manager) markGeoIPSnapshotAckedLocked(sent *GeoIPTableSnapshot) {
+	if sent == nil {
+		return
+	}
+	m.geoIPAckedCounts = geoIPRecordCounts(sent)
+	m.markGeoIPAckedLocked(sent.Generation)
+}
+
 func (m *Manager) markGeoIPAckedLocked(gen uint64) {
 	m.geoIPAckedGen = gen
 	if m.lastGeoIP == nil || m.geoIPDesiredGen == gen {
@@ -97,11 +128,12 @@ func (m *Manager) noteSnapshotGeoIPAckedLocked(sent *GeoIPTableSnapshot) {
 	if sent == nil {
 		return
 	}
-	m.markGeoIPAckedLocked(sent.Generation)
+	m.markGeoIPSnapshotAckedLocked(sent)
 }
 
 func (m *Manager) resetGeoIPHelperAckLocked() {
 	m.geoIPAckedGen = 0
+	m.geoIPAckedCounts = geoip.RecordCounts{}
 	m.geoIPRetryAttempts = 0
 	m.geoIPNextRetryAt = time.Time{}
 	m.geoIPSyncPending = m.lastGeoIP != nil
@@ -147,7 +179,7 @@ func (m *Manager) UpdateGeoIP(src *geoip.TableSnapshot) error {
 		slog.Debug("userspace: failed to push geoip table update", "err", err)
 		return err
 	}
-	m.markGeoIPAckedLocked(wire.Generation)
+	m.markGeoIPSnapshotAckedLocked(wire)
 	return nil
 }
 
@@ -176,5 +208,5 @@ func (m *Manager) replayPendingGeoIPLocked() {
 			"generation", wire.Generation, "attempt", m.geoIPRetryAttempts, "err", err)
 		return
 	}
-	m.markGeoIPAckedLocked(wire.Generation)
+	m.markGeoIPSnapshotAckedLocked(wire)
 }

@@ -43,8 +43,8 @@ func TestGeoIPMetrics19584(t *testing.T) {
 		}
 		seen[m.Desc().String()]++
 	}
-	if len(seen) != 4 {
-		t.Fatalf("expected 4 distinct GeoIP metric descriptors, got %d: %v", len(seen), seen)
+	if len(seen) != 7 {
+		t.Fatalf("expected 7 distinct GeoIP metric descriptors, got %d: %v", len(seen), seen)
 	}
 }
 

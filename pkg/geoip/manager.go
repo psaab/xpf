@@ -58,25 +58,58 @@ type ManagerConfig struct {
 	ASNSHA256      string
 }
 
+// RecordCounts holds compiled GeoIP prefix counts by database kind and IP
+// family (#19819).
+type RecordCounts struct {
+	CountryV4 int
+	CountryV6 int
+	ASNV4     int
+	ASNV6     int
+}
+
+// HelperSyncState reports the dataplane helper's latest acknowledged GeoIP
+// generation and active prefix counts (#19819).
+type HelperSyncState struct {
+	AcknowledgedGeneration uint64
+	Counts                 RecordCounts
+}
+
+func snapshotCounts(snap *TableSnapshot) RecordCounts {
+	if snap == nil {
+		return RecordCounts{}
+	}
+	return RecordCounts{
+		CountryV4: len(snap.CountryV4),
+		CountryV6: len(snap.CountryV6),
+		ASNV4:     len(snap.ASNV4),
+		ASNV6:     len(snap.ASNV6),
+	}
+}
+
 // Status describes the live GeoIP manager state for CLI and metrics.
 type Status struct {
-	Configured        bool
-	CountryDB         *Meta
-	ASNDB             *Meta
-	Generation        uint64
-	Countries         int
-	ASNs              int
-	NetsCountryV4     int
-	NetsCountryV6     int
-	NetsASNV4         int
-	NetsASNV6         int
-	AutoUpdateEnabled bool
-	Provider          string
-	Interval          time.Duration
-	LastRefresh       time.Time
-	LastRefreshStatus string
-	LastError         string
-	ReloadCount       uint64
+	Configured             bool
+	CountryDB              *Meta
+	ASNDB                  *Meta
+	Generation             uint64
+	AcknowledgedGeneration uint64
+	Countries              int
+	ASNs                   int
+	NetsCountryV4          int
+	NetsCountryV6          int
+	NetsASNV4              int
+	NetsASNV6              int
+	HelperNetsCountryV4    int
+	HelperNetsCountryV6    int
+	HelperNetsASNV4        int
+	HelperNetsASNV6        int
+	AutoUpdateEnabled      bool
+	Provider               string
+	Interval               time.Duration
+	LastRefresh            time.Time
+	LastRefreshStatus      string
+	LastError              string
+	ReloadCount            uint64
 }
 
 type etagScope struct {
@@ -123,16 +156,20 @@ type Manager struct {
 	status       Status
 
 	countryETag      string
+	countryETagURL   string
 	countryETagScope etagScope
 	countryETagStamp fileStamp
 	asnETag          string
+	asnETagURL       string
 	asnETagScope     etagScope
 	asnETagStamp     fileStamp
 
-	onUpdate    func(*TableSnapshot)
-	onUpdateErr func(*TableSnapshot) error
-	ackQuery    func() uint64
-	ackedGen    uint64
+	onUpdate         func(*TableSnapshot)
+	onUpdateErr      func(*TableSnapshot) error
+	ackQuery         func() uint64
+	helperStateQuery func() HelperSyncState
+	ackedGen         uint64
+	ackedCounts      RecordCounts
 
 	// dispatchMu serializes snapshot delivery strictly outside mu so an older
 	// goroutine can never dispatch a stale generation after a newer one (#19715).
@@ -141,6 +178,10 @@ type Manager struct {
 	// newTicker is an injectable timer seam for deterministic scheduler tests
 	// (#19708); nil uses time.NewTicker.
 	newTicker func(time.Duration) (<-chan time.Time, func())
+
+	// nowFn is an injectable UTC clock seam for deterministic monthly URL and
+	// refresh tests (#19817); nil uses time.Now().UTC().
+	nowFn func() time.Time
 
 	// configMu serializes ApplyConfig and Close strictly outside loopMu and mu
 	// so concurrent config reapplies or shutdown can never leak a loop (#19708).
@@ -219,20 +260,54 @@ func (m *Manager) SetAckQuery(fn func() uint64) {
 	m.mu.Unlock()
 }
 
+// SetHelperStateQuery installs a read-only query returning the live dataplane
+// helper's acknowledged GeoIP generation and active prefix counts (#19819).
+// When set, it is the authoritative source of helper state (including reset to
+// zero across helper restarts).
+func (m *Manager) SetHelperStateQuery(fn func() HelperSyncState) {
+	m.mu.Lock()
+	m.helperStateQuery = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) now() time.Time {
+	if m.nowFn != nil {
+		return m.nowFn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (m *Manager) currentHelperState() HelperSyncState {
+	m.mu.RLock()
+	acked := m.ackedGen
+	counts := m.ackedCounts
+	snap := m.snapshot
+	ackQuery := m.ackQuery
+	helperStateQuery := m.helperStateQuery
+	m.mu.RUnlock()
+
+	if helperStateQuery != nil {
+		return helperStateQuery()
+	}
+	if ackQuery != nil {
+		if q := ackQuery(); q > acked {
+			acked = q
+			if snap != nil && snap.Generation == q {
+				counts = snapshotCounts(snap)
+			}
+		}
+	}
+	return HelperSyncState{
+		AcknowledgedGeneration: acked,
+		Counts:                 counts,
+	}
+}
+
 // AcknowledgedGeneration returns the latest TableSnapshot generation
 // acknowledged by the onUpdateChecked callback or dataplane ack query (or equal
 // to loaded Generation when only an unchecked callback is installed) (#19715).
 func (m *Manager) AcknowledgedGeneration() uint64 {
-	m.mu.RLock()
-	acked := m.ackedGen
-	ackQuery := m.ackQuery
-	m.mu.RUnlock()
-	if ackQuery != nil {
-		if q := ackQuery(); q > acked {
-			acked = q
-		}
-	}
-	return acked
+	return m.currentHelperState().AcknowledgedGeneration
 }
 
 func (m *Manager) dispatchSnapshot() error {
@@ -243,22 +318,20 @@ func (m *Manager) dispatchSnapshot() error {
 	snap := m.snapshot
 	cbErr := m.onUpdateErr
 	cb := m.onUpdate
-	ackQuery := m.ackQuery
-	acked := m.ackedGen
 	m.mu.RUnlock()
 
 	if snap == nil {
 		return nil
 	}
-	if ackQuery != nil {
-		if q := ackQuery(); q > acked {
-			m.mu.Lock()
-			if q > m.ackedGen {
-				m.ackedGen = q
-			}
-			acked = m.ackedGen
-			m.mu.Unlock()
+	hs := m.currentHelperState()
+	acked := hs.AcknowledgedGeneration
+	if acked > 0 {
+		m.mu.Lock()
+		if acked > m.ackedGen {
+			m.ackedGen = acked
+			m.ackedCounts = hs.Counts
 		}
+		m.mu.Unlock()
 	}
 	if snap.Generation > 0 && acked >= snap.Generation {
 		return nil
@@ -268,8 +341,9 @@ func (m *Manager) dispatchSnapshot() error {
 			return err
 		}
 		m.mu.Lock()
-		if snap.Generation > m.ackedGen {
+		if snap.Generation >= m.ackedGen {
 			m.ackedGen = snap.Generation
+			m.ackedCounts = snapshotCounts(snap)
 		}
 		m.mu.Unlock()
 		return nil
@@ -278,10 +352,44 @@ func (m *Manager) dispatchSnapshot() error {
 		cb(snap)
 	}
 	m.mu.Lock()
-	if snap.Generation > m.ackedGen {
+	if snap.Generation >= m.ackedGen {
 		m.ackedGen = snap.Generation
+		m.ackedCounts = snapshotCounts(snap)
 	}
 	m.mu.Unlock()
+	return nil
+}
+
+// dispatchSnapshotWithOutcome delivers the latest compiled snapshot to the
+// dataplane and records partial/error status on real publication failures while
+// treating ErrSyncDeferred as non-fatal pending synchronization (#19715, #19818).
+func (m *Manager) dispatchSnapshotWithOutcome(priorErr error) error {
+	pushErr := m.dispatchSnapshot()
+	if pushErr != nil && !errors.Is(pushErr, ErrSyncDeferred) {
+		m.mu.Lock()
+		m.status.LastRefresh = m.now()
+		m.status.LastRefreshStatus = "partial"
+		if priorErr == nil {
+			m.status.LastError = RedactURL(pushErr.Error())
+		} else {
+			m.status.LastError = RedactURL(fmt.Sprintf("%v; dataplane sync: %v", priorErr, pushErr))
+		}
+		m.mu.Unlock()
+		return pushErr
+	}
+	return nil
+}
+
+func validateAutoUpdateSource(cfg ManagerConfig) error {
+	if !cfg.AutoUpdate {
+		return nil
+	}
+	if cfg.Provider == ProviderCustom && cfg.URL == "" && cfg.ASNURL == "" {
+		return fmt.Errorf("custom provider requires at least one of url or asn-url")
+	}
+	if cfg.Provider == "" && cfg.URL == "" && cfg.ASNURL == "" {
+		return fmt.Errorf("geoip auto-update requires a provider (dbip, ipinfo, maxmind, or custom)")
+	}
 	return nil
 }
 
@@ -335,7 +443,8 @@ func (m *Manager) ApplyConfig(cfg ManagerConfig) error {
 	defer m.configMu.Unlock()
 
 	sched := scheduleConfigOf(cfg)
-	wantLoop := cfg.AutoUpdate && cfg.Interval > 0
+	autoErr := validateAutoUpdateSource(cfg)
+	wantLoop := cfg.AutoUpdate && cfg.Interval > 0 && autoErr == nil
 
 	m.loopMu.Lock()
 	if m.closed {
@@ -356,16 +465,18 @@ func (m *Manager) ApplyConfig(cfg ManagerConfig) error {
 	m.cfg = cfg
 	if m.countryETagScope != newCScope {
 		m.countryETag = ""
+		m.countryETagURL = ""
 		m.countryETagScope = etagScope{}
 		m.countryETagStamp = fileStamp{}
 	}
 	if m.asnETagScope != newAScope {
 		m.asnETag = ""
+		m.asnETagURL = ""
 		m.asnETagScope = etagScope{}
 		m.asnETagStamp = fileStamp{}
 	}
 	m.status.Configured = cfg.CountryDBPath != "" || cfg.ASNDBPath != "" || cfg.AutoUpdate
-	m.status.AutoUpdateEnabled = cfg.AutoUpdate
+	m.status.AutoUpdateEnabled = cfg.AutoUpdate && autoErr == nil
 	m.status.Provider = string(cfg.Provider)
 	m.status.Interval = cfg.Interval
 	m.mu.Unlock()
@@ -378,12 +489,15 @@ func (m *Manager) ApplyConfig(cfg ManagerConfig) error {
 		// default destinations under StateDir. Load any existing downloaded
 		// files on boot/reapply without wiping active tables or pushing an
 		// empty snapshot when files have not yet been downloaded.
-		if cPath, aPath := activeLoadPaths(cfg); cPath != "" || aPath != "" {
-			loadErr = m.ReloadFromDisk()
+		if autoErr == nil {
+			if cPath, aPath := activeLoadPaths(cfg); cPath != "" || aPath != "" {
+				loadErr = m.ReloadFromDisk()
+			}
 		}
 	} else {
 		// Cleared config: only bump generation & notify dataplane if a DB was
-		// previously loaded (avoid churn on unrelated commits when unconfigured).
+		// previously loaded (avoid churn on unrelated commits when unconfigured),
+		// or retry publishing a previously unacknowledged empty snapshot (#19818).
 		m.mu.Lock()
 		hadData := m.country != nil || m.asn != nil ||
 			(m.snapshot != nil && (len(m.snapshot.CountryV4) > 0 || len(m.snapshot.CountryV6) > 0 ||
@@ -406,9 +520,29 @@ func (m *Manager) ApplyConfig(cfg ManagerConfig) error {
 			empty = &TableSnapshot{Generation: m.status.Generation}
 			m.snapshot = empty
 		}
+		existingSnap := m.snapshot
 		m.mu.Unlock()
-		if empty != nil {
-			_ = m.dispatchSnapshot()
+		needDispatch := empty != nil ||
+			(existingSnap != nil && existingSnap.Generation > 0 && m.AcknowledgedGeneration() < existingSnap.Generation)
+		if needDispatch {
+			if pushErr := m.dispatchSnapshotWithOutcome(nil); pushErr != nil {
+				loadErr = pushErr
+			} else {
+				m.mu.Lock()
+				m.status.LastRefresh = m.now()
+				m.status.LastRefreshStatus = "ok"
+				m.status.LastError = ""
+				m.mu.Unlock()
+			}
+		}
+	}
+
+	if autoErr != nil {
+		// #19814: diagnose legacy invalid auto-update configs (e.g. interval-only
+		// with no provider/URLs) instead of silently scheduling a no-op timer.
+		m.recordError(autoErr)
+		if loadErr == nil {
+			loadErr = autoErr
 		}
 	}
 
@@ -652,19 +786,10 @@ func (m *Manager) reloadFromDisk(partialErr error) error {
 	}
 	m.mu.Unlock()
 
-	// #19715: surface real helper push failures while keeping the loaded
+	// #19715/#19818: surface real helper push failures while keeping the loaded
 	// snapshot intact; ErrSyncDeferred means the helper is not running yet and
 	// replayPendingGeoIPLocked will deliver it once started.
-	if pushErr := m.dispatchSnapshot(); pushErr != nil && !errors.Is(pushErr, ErrSyncDeferred) {
-		m.mu.Lock()
-		m.status.LastRefresh = time.Now().UTC()
-		m.status.LastRefreshStatus = "partial"
-		if partialErr == nil {
-			m.status.LastError = RedactURL(pushErr.Error())
-		} else {
-			m.status.LastError = RedactURL(fmt.Sprintf("%v; dataplane sync: %v", partialErr, pushErr))
-		}
-		m.mu.Unlock()
+	if pushErr := m.dispatchSnapshotWithOutcome(partialErr); pushErr != nil {
 		return pushErr
 	}
 	return nil
@@ -676,9 +801,11 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 	m.mu.RLock()
 	cfg := m.cfg
 	cETag := m.countryETag
+	cETagURL := m.countryETagURL
 	cETagScope := m.countryETagScope
 	cETagStamp := m.countryETagStamp
 	aETag := m.asnETag
+	aETagURL := m.asnETagURL
 	aETagScope := m.asnETagScope
 	aETagStamp := m.asnETagStamp
 	m.mu.RUnlock()
@@ -686,15 +813,12 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 	if !cfg.AutoUpdate {
 		return nil
 	}
-	if cfg.Provider == ProviderCustom && cfg.URL == "" && cfg.ASNURL == "" {
-		err := fmt.Errorf("custom provider requires at least one of url or asn-url")
+	if err := validateAutoUpdateSource(cfg); err != nil {
 		m.recordError(err)
 		return err
 	}
-	if cfg.Provider == "" && cfg.URL == "" && cfg.ASNURL == "" {
-		return nil
-	}
 
+	now := m.now()
 	changed := false
 	var firstErr error
 
@@ -712,11 +836,13 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 	cCurStamp := statFileStamp(countryDest)
 	if cETagScope != cScope || !cCurStamp.valid || cCurStamp != cETagStamp {
 		cETag = ""
+		cETagURL = ""
 	}
 	aScope := etagScope{provider: cfg.Provider, url: cfg.ASNURL, dest: cleanPathOrEmpty(asnDest), expectedSHA256: cfg.ASNSHA256}
 	aCurStamp := statFileStamp(asnDest)
 	if aETagScope != aScope || !aCurStamp.valid || aCurStamp != aETagStamp {
 		aETag = ""
+		aETagURL = ""
 	}
 	if willDownloadCountry {
 		res, err := DownloadWithFallback(ctx, DownloadRequest{
@@ -726,7 +852,9 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 			Token:          cfg.Token,
 			Dest:           countryDest,
 			ETag:           cETag,
+			ETagURL:        cETagURL,
 			ExpectedSHA256: cfg.ExpectedSHA256,
+			Now:            now,
 		})
 		if err != nil {
 			firstErr = err
@@ -735,6 +863,7 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 			m.mu.Lock()
 			if res.ETag != "" {
 				m.countryETag = res.ETag
+				m.countryETagURL = res.URL
 				m.countryETagScope = cScope
 				m.countryETagStamp = newStamp
 			} else {
@@ -742,6 +871,7 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 				// matched) must clear stale cached ETag so future refreshes do
 				// not send an obsolete validator.
 				m.countryETag = ""
+				m.countryETagURL = ""
 				m.countryETagScope = etagScope{}
 				m.countryETagStamp = fileStamp{}
 			}
@@ -762,7 +892,9 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 				Token:          cfg.Token,
 				Dest:           asnDest,
 				ETag:           aETag,
+				ETagURL:        aETagURL,
 				ExpectedSHA256: cfg.ASNSHA256,
+				Now:            now,
 			})
 			if err != nil {
 				if firstErr == nil {
@@ -773,10 +905,12 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 				m.mu.Lock()
 				if res.ETag != "" {
 					m.asnETag = res.ETag
+					m.asnETagURL = res.URL
 					m.asnETagScope = aScope
 					m.asnETagStamp = newStamp
 				} else {
 					m.asnETag = ""
+					m.asnETagURL = ""
 					m.asnETagScope = etagScope{}
 					m.asnETagStamp = fileStamp{}
 				}
@@ -805,17 +939,12 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 		pendingSnap := m.snapshot
 		m.mu.RUnlock()
 		if pendingSnap != nil && m.AcknowledgedGeneration() < pendingSnap.Generation {
-			if err := m.dispatchSnapshot(); err != nil && !errors.Is(err, ErrSyncDeferred) {
-				m.mu.Lock()
-				m.status.LastRefresh = time.Now().UTC()
-				m.status.LastRefreshStatus = "partial"
-				m.status.LastError = RedactURL(err.Error())
-				m.mu.Unlock()
+			if err := m.dispatchSnapshotWithOutcome(nil); err != nil {
 				return err
 			}
 		}
 		m.mu.Lock()
-		m.status.LastRefresh = time.Now().UTC()
+		m.status.LastRefresh = m.now()
 		m.status.LastRefreshStatus = "up-to-date"
 		m.status.LastError = ""
 		m.mu.Unlock()
@@ -833,7 +962,6 @@ func (m *Manager) Snapshot() *TableSnapshot {
 // Status returns a copy of the current GeoIP status.
 func (m *Manager) Status() Status {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
 	st := m.status
 	if st.CountryDB != nil {
 		cp := *st.CountryDB
@@ -843,6 +971,14 @@ func (m *Manager) Status() Status {
 		cp := *st.ASNDB
 		st.ASNDB = &cp
 	}
+	m.mu.RUnlock()
+
+	hs := m.currentHelperState()
+	st.AcknowledgedGeneration = hs.AcknowledgedGeneration
+	st.HelperNetsCountryV4 = hs.Counts.CountryV4
+	st.HelperNetsCountryV6 = hs.Counts.CountryV6
+	st.HelperNetsASNV4 = hs.Counts.ASNV4
+	st.HelperNetsASNV6 = hs.Counts.ASNV6
 	return st
 }
 

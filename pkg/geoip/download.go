@@ -17,6 +17,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/psaab/xpf/pkg/fsatomic"
 )
 
 // Provider identifies a GeoIP database download source.
@@ -46,6 +48,7 @@ type DownloadRequest struct {
 	Token          string // IPinfo API token or MaxMind license key
 	Dest           string // Target file path for atomic swap
 	ETag           string // Previous ETag for If-None-Match conditional GET
+	ETagURL        string // Effective redacted URL that supplied ETag; when non-empty, ETag applies only to that exact URL (#19817)
 	ExpectedSHA256 string // Optional hex SHA-256 digest required for the decompressed MMDB
 	Now            time.Time
 
@@ -219,6 +222,11 @@ func URLFor(req DownloadRequest) (string, error) {
 // DownloadWithFallback calls Download and, for DB-IP when the current month's
 // archive returns HTTP 404 (not yet published), retries the previous calendar month.
 func DownloadWithFallback(ctx context.Context, req DownloadRequest) (DownloadResult, error) {
+	now := req.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	req.Now = now
 	res, err := Download(ctx, req)
 	if err == nil || req.Provider != ProviderDBIP || req.URL != "" {
 		return res, err
@@ -227,9 +235,10 @@ func DownloadWithFallback(ctx context.Context, req DownloadRequest) (DownloadRes
 	if !errors.As(err, &statusErr) || statusErr.statusCode != http.StatusNotFound {
 		return res, err
 	}
-	now := req.Now
-	if now.IsZero() {
-		now = time.Now().UTC()
+	// #19817: fallback targets a different monthly resource; never reuse an
+	// unbound ETag across resources (bound ETagURL is verified inside Download).
+	if req.ETagURL == "" {
+		req.ETag = ""
 	}
 	// Pin to day 1 so subtracting a month never skips a shorter month (e.g. Mar 31 -> Mar 3).
 	req.Now = time.Date(now.Year(), now.Month()-1, 1, 0, 0, 0, 0, time.UTC)
@@ -263,8 +272,12 @@ func Download(ctx context.Context, req DownloadRequest) (DownloadResult, error) 
 	if st, serr := os.Stat(req.Dest); serr == nil && st.Mode().IsRegular() {
 		destExists = true
 	}
-	if req.ETag != "" && destExists {
-		hreq.Header.Set("If-None-Match", req.ETag)
+	useETag := req.ETag
+	if req.ETagURL != "" && req.ETagURL != redacted {
+		useETag = ""
+	}
+	if useETag != "" && destExists {
+		hreq.Header.Set("If-None-Match", useETag)
 	}
 
 	var resp *http.Response
@@ -279,13 +292,13 @@ func Download(ctx context.Context, req DownloadRequest) (DownloadResult, error) 
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotModified {
-		if !destExists {
-			return DownloadResult{URL: redacted}, fmt.Errorf("fetch %s: received 304 Not Modified while destination %s is missing",
+		if !destExists || useETag == "" {
+			return DownloadResult{URL: redacted}, fmt.Errorf("fetch %s: received 304 Not Modified without matching conditional validator for %s",
 				providerHost(rawURL), req.Dest)
 		}
 		return DownloadResult{
 			URL:         redacted,
-			ETag:        req.ETag,
+			ETag:        useETag,
 			NotModified: true,
 		}, nil
 	}
@@ -399,6 +412,9 @@ func Download(ctx context.Context, req DownloadRequest) (DownloadResult, error) 
 		return DownloadResult{URL: redacted}, fmt.Errorf("install %s: %w", req.Dest, err)
 	}
 	cleanupTmp = false
+	if err := fsatomic.SyncDir(dir); err != nil {
+		return DownloadResult{URL: redacted}, fmt.Errorf("sync geoip dir %s: %w", dir, err)
+	}
 	meta.Path = req.Dest
 
 	return DownloadResult{

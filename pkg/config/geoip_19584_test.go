@@ -13,7 +13,7 @@ services {
         country-db /var/lib/xpf/geoip/dbip-country-lite.mmdb;
         asn-db /var/lib/xpf/geoip/dbip-asn-lite.mmdb;
         auto-update {
-            provider ipinfo;
+            provider maxmind;
             url "https://user:pass@geo.example.com/country.mmdb?token=SECRET1";
             asn-url "https://geo.example.com/asn.mmdb?license_key=SECRET2";
             api-token "SUPER-SECRET-TOKEN";
@@ -109,7 +109,7 @@ firewall {
 	if cfg.Services.GeoIP.ASNDB != "/var/lib/xpf/geoip/dbip-asn-lite.mmdb" {
 		t.Errorf("ASNDB = %q", cfg.Services.GeoIP.ASNDB)
 	}
-	if cfg.Services.GeoIP.AutoUpdate == nil || cfg.Services.GeoIP.AutoUpdate.Provider != "ipinfo" || cfg.Services.GeoIP.AutoUpdate.Interval != 86400 {
+	if cfg.Services.GeoIP.AutoUpdate == nil || cfg.Services.GeoIP.AutoUpdate.Provider != "maxmind" || cfg.Services.GeoIP.AutoUpdate.Interval != 86400 {
 		t.Fatalf("unexpected AutoUpdate: %+v", cfg.Services.GeoIP.AutoUpdate)
 	}
 

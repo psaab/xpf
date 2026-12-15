@@ -16,7 +16,22 @@ func (c *xpfCollector) initGeoIPDescriptors() {
 	)
 	c.geoIPRecordsTotal = prometheus.NewDesc(
 		"xpf_geoip_records_total",
-		"Number of compiled GeoIP prefix records loaded into dataplane multibit tries, by database kind and IP family (#19584).",
+		"Number of locally compiled desired GeoIP prefix records in the manager snapshot (may differ from dataplane helper until acknowledged), by database kind and IP family (#19584, #19819).",
+		[]string{"db", "family"}, nil,
+	)
+	c.geoIPGeneration = prometheus.NewDesc(
+		"xpf_geoip_generation",
+		"Current locally compiled desired GeoIP table generation in the manager (#19819).",
+		nil, nil,
+	)
+	c.geoIPDataplaneAcknowledgedGeneration = prometheus.NewDesc(
+		"xpf_geoip_dataplane_acknowledged_generation",
+		"Latest GeoIP table generation acknowledged as active by the live dataplane helper (0 when unacknowledged or after helper restart) (#19819).",
+		nil, nil,
+	)
+	c.geoIPDataplaneRecordsTotal = prometheus.NewDesc(
+		"xpf_geoip_dataplane_records_total",
+		"Number of GeoIP prefix records acknowledged as active in the live dataplane helper multibit tries, by database kind and IP family (#19819).",
 		[]string{"db", "family"}, nil,
 	)
 	c.geoIPLastRefreshTimestampSeconds = prometheus.NewDesc(
@@ -57,6 +72,14 @@ func (c *xpfCollector) emitGeoIPMetrics(ch chan<- prometheus.Metric) {
 	c.emitConstMetric(ch, c.geoIPRecordsTotal, prometheus.GaugeValue, float64(st.NetsCountryV6), "country", "ipv6")
 	c.emitConstMetric(ch, c.geoIPRecordsTotal, prometheus.GaugeValue, float64(st.NetsASNV4), "asn", "ipv4")
 	c.emitConstMetric(ch, c.geoIPRecordsTotal, prometheus.GaugeValue, float64(st.NetsASNV6), "asn", "ipv6")
+
+	c.emitConstMetric(ch, c.geoIPGeneration, prometheus.GaugeValue, float64(st.Generation))
+	c.emitConstMetric(ch, c.geoIPDataplaneAcknowledgedGeneration, prometheus.GaugeValue, float64(st.AcknowledgedGeneration))
+
+	c.emitConstMetric(ch, c.geoIPDataplaneRecordsTotal, prometheus.GaugeValue, float64(st.HelperNetsCountryV4), "country", "ipv4")
+	c.emitConstMetric(ch, c.geoIPDataplaneRecordsTotal, prometheus.GaugeValue, float64(st.HelperNetsCountryV6), "country", "ipv6")
+	c.emitConstMetric(ch, c.geoIPDataplaneRecordsTotal, prometheus.GaugeValue, float64(st.HelperNetsASNV4), "asn", "ipv4")
+	c.emitConstMetric(ch, c.geoIPDataplaneRecordsTotal, prometheus.GaugeValue, float64(st.HelperNetsASNV6), "asn", "ipv6")
 
 	lastTS := 0.0
 	if !st.LastRefresh.IsZero() {
