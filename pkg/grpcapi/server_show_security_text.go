@@ -272,7 +272,7 @@ func (s *Server) showApplications(cfg *config.Config, buf *strings.Builder) {
 				if set == nil {
 					continue
 				}
-				fmt.Fprintf(buf, "  %-24s members: %s\n", n, config.ApplicationSetExpandedMembers(cfg, set))
+				fmt.Fprintf(buf, "  %-24s members: %s\n", n, config.PredefinedApplicationSetExpandedMembers(set))
 				if cfg != nil {
 					if _, shadowed := cfg.Applications.ApplicationSets[n]; shadowed {
 						buf.WriteString("    (shadowed by user definition; not in effect)\n")

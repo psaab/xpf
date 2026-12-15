@@ -280,14 +280,34 @@ func ResolvedApplication(cfg *Config, name string) (*Application, bool) {
 // using ExpandApplicationSet so nested/term/predefined members expand.
 // Falls back to raw members when expansion fails (dangling member on the
 // tolerant path) so the surface still shows what was configured.
+//
+// #19922: if set is a built-in PredefinedApplicationSets entry, preserve its
+// declared built-in identity instead of resolving set.Name through the
+// user-first namespace (which would borrow an overriding user set's members).
 func ApplicationSetExpandedMembers(cfg *Config, set *ApplicationSet) string {
 	if set == nil {
 		return ""
+	}
+	if pre, ok := PredefinedApplicationSets[set.Name]; ok && set == pre {
+		return PredefinedApplicationSetExpandedMembers(set)
 	}
 	if cfg != nil {
 		if names, err := ExpandApplicationSet(set.Name, &cfg.Applications); err == nil && len(names) > 0 {
 			return strings.Join(names, ", ")
 		}
+	}
+	return strings.Join(set.Applications, ", ")
+}
+
+// PredefinedApplicationSetExpandedMembers renders the expanded leaf members of
+// a built-in predefined application-set strictly from the built-in predefined
+// namespace, ignoring any same-name user application-set override (#19922).
+func PredefinedApplicationSetExpandedMembers(set *ApplicationSet) string {
+	if set == nil {
+		return ""
+	}
+	if names, err := ExpandApplicationSet(set.Name, &ApplicationsConfig{}); err == nil && len(names) > 0 {
+		return strings.Join(names, ", ")
 	}
 	return strings.Join(set.Applications, ", ")
 }
