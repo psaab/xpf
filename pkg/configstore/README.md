@@ -1983,8 +1983,10 @@ the local strict steps for the peer node: `schemaValidateExpandedTreeForNode`,
 `crossCheckRAIntervals`. A failure is reported as `chassis cluster peer
 node<N>: ...` wrapping the gate's own error.
 
-- The peer tree is a clone with `rewriteRetiredDataplaneType(SyncCaller)`
-  applied (#6861 F2), because that is what the standby compiles. A peer-only
+- The peer tree is cloned only when `config.PeerNodeID(nodeID)` reports a
+  cluster peer (#19841), with `RewriteRetiredDataplaneTypeReadOnly` applied
+  (#6861 F2, #19842), because that matches what the standby compiles without
+  logging a received HA peer-sync warning before any sync occurs. A peer-only
   retired `dataplane-type` leaf therefore does not refuse the commit.
 - `crossCheckNodeID` (#4185) is not run for the peer. It compares the leaf with
   the checking host's node-id file, and a config written for one node with a

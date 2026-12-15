@@ -139,19 +139,11 @@ func rewriteRetiredDataplaneType(tree *config.ConfigTree, caller retireRewriteCa
 // leaves it nil.
 var strictPeerPrepareHook func()
 
-// RewriteRetiredDataplaneTypeForPeerSync applies the retired-backend rewrite
-// with HA peer-sync ingestion warnings (SyncCaller). Hypothetical local peer
-// validation and preflight callers should use RewriteRetiredDataplaneTypeReadOnly
-// on a private clone so they do not log a received-sync warning before any
-// synchronization has occurred (#19842).
-func RewriteRetiredDataplaneTypeForPeerSync(tree *config.ConfigTree) int {
-	return rewriteRetiredDataplaneType(tree, SyncCaller)
-}
-
 // RewriteRetiredDataplaneTypeReadOnly strips retired dataplane-type leaves
 // from an in-memory tree during read-only inspection probes and hypothetical
 // local peer validation / preflight checks (#19402, #19842) without emitting
-// Store.Load or HA peer-sync warnings.
+// Store.Load or HA peer-sync warnings. Real HA sync ingress uses
+// rewriteRetiredDataplaneType(tree, SyncCaller) directly in Store.SyncApplyGated.
 func RewriteRetiredDataplaneTypeReadOnly(tree *config.ConfigTree) int {
 	return rewriteRetiredDataplaneType(tree, quietProbeCaller)
 }

@@ -105,6 +105,24 @@ const maxCommitPreflightRetries = 3
 // the resource they depend on.
 var errCommitPreflightGenerationConflict = errors.New("commit preflight sampled a stale candidate generation")
 
+type commitReceiptSlotKey struct{}
+
+func withCommitReceiptSlot(ctx context.Context, etag *string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, commitReceiptSlotKey{}, etag)
+}
+
+func recordCommitReceiptETag(ctx context.Context, etag string) {
+	if ctx == nil || etag == "" {
+		return
+	}
+	if slot, ok := ctx.Value(commitReceiptSlotKey{}).(*string); ok && slot != nil {
+		*slot = etag
+	}
+}
+
 // commitWithGenBinding runs the #5848 generation-bound commit transaction so
 // the candidate examined by the external #1956 device-map hardware pre-flight is
 // EXACTLY the candidate the store promotes — never a different one substituted
@@ -147,24 +165,6 @@ var errCommitPreflightGenerationConflict = errors.New("commit preflight sampled 
 // what covers the shell / event-engine paths; store-minted
 // authorities are additionally refused at promotion by
 // verifyRollbackDiscardLocked.
-type commitReceiptSlotKey struct{}
-
-func withCommitReceiptSlot(ctx context.Context, etag *string) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return context.WithValue(ctx, commitReceiptSlotKey{}, etag)
-}
-
-func recordCommitReceiptETag(ctx context.Context, etag string) {
-	if ctx == nil || etag == "" {
-		return
-	}
-	if slot, ok := ctx.Value(commitReceiptSlotKey{}).(*string); ok && slot != nil {
-		*slot = etag
-	}
-}
-
 func (d *Daemon) commitWithGenBinding(
 	discardGen uint64,
 	preflight func(gen uint64, cand *config.Config) error,

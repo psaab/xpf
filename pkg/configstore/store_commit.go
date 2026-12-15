@@ -2204,7 +2204,7 @@ func sequenceLineDiffDetails(oldLines, newLines []string) lineDiffCounts {
 	if len(newMid) == 0 {
 		return lineDiffCounts{Removed: len(oldMid)}
 	}
-	if int64(len(oldMid))*int64(len(newMid)) > maxExactLCSCells {
+	if len(oldMid) > maxExactLCSCells/len(newMid) {
 		added, removed := multisetLineDiffCounts(oldMid, newMid)
 		return lineDiffCounts{Added: added, Removed: removed, OrderInsensitive: true}
 	}

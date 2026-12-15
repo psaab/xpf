@@ -4,12 +4,26 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/psaab/xpf/pkg/fsatomic"
 )
+
+func waitCondition19954(t *testing.T, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", desc)
+		}
+		runtime.Gosched()
+		time.Sleep(time.Millisecond)
+	}
+}
 
 // TestPendingNewerArchiveDoesNotMaskCompletedFailure_19954 pins #19954:
 //  1. If attempt A fails while a newer launched attempt B is still pending,
@@ -78,10 +92,10 @@ func TestPendingNewerArchiveDoesNotMaskCompletedFailure_19954(t *testing.T) {
 		// Release A to fail while B stays pending at the barrier.
 		close(releaseA)
 
-		// Poll briefly until A settles its result (FailureCount reaches 1).
-		for s.ArchiveFailureCount() == 0 {
-			// A is finishing off-lock right now.
-		}
+		// Wait boundedly until A settles its result (FailureCount reaches 1).
+		waitCondition19954(t, "attempt A failure to settle", func() bool {
+			return s.ArchiveFailureCount() > 0
+		})
 
 		ah := s.ArchiveHealth()
 		if !ah.Degraded || ah.FailureCount != 1 {
@@ -169,15 +183,13 @@ func TestPendingNewerArchiveDoesNotMaskCompletedFailure_19954(t *testing.T) {
 			t.Fatalf("Commit B: %v", err)
 		}
 		<-bDone
-		// Wait until B settles archiveSettledAttempt == 2.
-		for {
+		// Wait boundedly until B settles archiveSettledAttempt == 2.
+		waitCondition19954(t, "attempt B to settle", func() bool {
 			s.mu.RLock()
 			settled := s.archiveSettledAttempt
 			s.mu.RUnlock()
-			if settled >= 2 {
-				break
-			}
-		}
+			return settled >= 2
+		})
 
 		// Now release A to fail late.
 		close(releaseA)
@@ -237,8 +249,9 @@ func TestPendingNewerArchiveDoesNotMaskCompletedFailure_19954(t *testing.T) {
 		if _, err := s.Commit(); err != nil {
 			t.Fatalf("Commit B: %v", err)
 		}
-		for s.ArchiveFailureCount() == 0 {
-		}
+		waitCondition19954(t, "attempt B failure to settle", func() bool {
+			return s.ArchiveFailureCount() > 0
+		})
 		if !s.ArchiveDegraded() {
 			t.Fatal("B failure did not set ArchiveDegraded")
 		}

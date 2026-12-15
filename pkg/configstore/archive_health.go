@@ -72,11 +72,11 @@ func (s *Store) releaseArchiveSlot() {
 
 func (s *Store) finishArchiveAttempt(attempt uint64, err error) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.noteArchiveResultLocked(attempt, err)
 	if s.archiveAdmission.inFlight > 0 {
 		s.archiveAdmission.inFlight--
 	}
-	s.noteArchiveResultLocked(attempt, err)
-	s.mu.Unlock()
 }
 
 // enqueueAutoArchiveLocked admits at most archiveInFlightLimitLocked() async

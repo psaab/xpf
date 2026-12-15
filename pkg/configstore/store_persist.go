@@ -2659,12 +2659,6 @@ func (s *Store) noteArchiveResultLocked(attempt uint64, err error) {
 	s.archivePersistDegraded = true
 }
 
-func (s *Store) noteArchiveResult(attempt uint64, err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.noteArchiveResultLocked(attempt, err)
-}
-
 // JournalPermsDegraded reports whether journal permission repair is in a
 // failed state: a pre-0600 segment could not be tightened and
 // world-readable history (which may carry operator free text) may still be
