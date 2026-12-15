@@ -109,22 +109,40 @@ var neighborLinkByNameFn = netlink.LinkByName
 
 var neighborListFn = netlink.NeighList
 
-func MonitoredInterfaceLinkIndexes(cfg *config.Config) map[int]struct{} {
-	out := make(map[int]struct{})
+// neighborObservedLinuxNames returns the ordered, unique Linux device names
+// observed by both neighbor monitoring and snapshot scans (#19852).
+// Deduplicating before netlink calls prevents redundant LinkByName and
+// per-family NeighList dumps when a parent interface and an untagged unit 0
+// (or a RETH and its physical member) map to the same Linux netdev.
+func neighborObservedLinuxNames(cfg *config.Config) []string {
 	if cfg == nil || len(cfg.Interfaces.Interfaces) == 0 {
-		return out
+		return nil
 	}
 	names := make([]string, 0, len(cfg.Interfaces.Interfaces))
 	for name := range cfg.Interfaces.Interfaces {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+
+	seenNames := make(map[string]struct{}, len(names)*2)
+	out := make([]string, 0, len(names)*2)
+	addName := func(linuxName string) {
+		if linuxName == "" {
+			return
+		}
+		if _, dup := seenNames[linuxName]; dup {
+			return
+		}
+		seenNames[linuxName] = struct{}{}
+		out = append(out, linuxName)
+	}
+
 	for _, name := range names {
 		iface := cfg.Interfaces.Interfaces[name]
 		if iface == nil {
 			continue
 		}
-		linuxNames := []string{snapshotLinuxName(cfg, name, iface, nil)}
+		addName(snapshotLinuxName(cfg, name, iface, nil))
 		if len(iface.Units) > 0 {
 			unitNums := make([]int, 0, len(iface.Units))
 			for unitNum := range iface.Units {
@@ -136,16 +154,21 @@ func MonitoredInterfaceLinkIndexes(cfg *config.Config) map[int]struct{} {
 				if unit == nil {
 					continue
 				}
-				linuxNames = append(linuxNames, snapshotLinuxName(cfg, name, iface, unit))
+				addName(snapshotLinuxName(cfg, name, iface, unit))
 			}
 		}
-		for _, linuxName := range linuxNames {
-			link, err := neighborLinkByNameFn(linuxName)
-			if err != nil || link == nil {
-				continue
-			}
-			out[link.Attrs().Index] = struct{}{}
+	}
+	return out
+}
+
+func MonitoredInterfaceLinkIndexes(cfg *config.Config) map[int]struct{} {
+	out := make(map[int]struct{})
+	for _, linuxName := range neighborObservedLinuxNames(cfg) {
+		link, err := neighborLinkByNameFn(linuxName)
+		if err != nil || link == nil {
+			continue
 		}
+		out[link.Attrs().Index] = struct{}{}
 	}
 	return out
 }
@@ -188,79 +211,53 @@ func buildNeighborSnapshotsWithInterfaces(cfg *config.Config, ifaces []Interface
 	// #19587: configured static ARP/ND neighbors take precedence over dynamic
 	// kernel neighbor entries and ship with State="permanent".
 	out = appendConfiguredStaticNeighbors(cfg, ifaces, out, seen)
-	names := make([]string, 0, len(cfg.Interfaces.Interfaces))
-	for name := range cfg.Interfaces.Interfaces {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		iface := cfg.Interfaces.Interfaces[name]
-		if iface == nil {
+	for _, linuxName := range neighborObservedLinuxNames(cfg) {
+		link, err := neighborLinkByNameFn(linuxName)
+		if err != nil || link == nil {
 			continue
 		}
-		linuxNames := []string{snapshotLinuxName(cfg, name, iface, nil)}
-		if len(iface.Units) > 0 {
-			unitNums := make([]int, 0, len(iface.Units))
-			for unitNum := range iface.Units {
-				unitNums = append(unitNums, unitNum)
-			}
-			sort.Ints(unitNums)
-			for _, unitNum := range unitNums {
-				unit := iface.Units[unitNum]
-				if unit == nil {
-					continue
-				}
-				linuxNames = append(linuxNames, snapshotLinuxName(cfg, name, iface, unit))
-			}
-		}
-		for _, linuxName := range linuxNames {
-			link, err := neighborLinkByNameFn(linuxName)
-			if err != nil || link == nil {
+		for _, family := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
+			neighs, err := neighborListFn(link.Attrs().Index, family)
+			if err != nil {
 				continue
 			}
-			for _, family := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
-				neighs, err := neighborListFn(link.Attrs().Index, family)
-				if err != nil {
+			for _, neigh := range neighs {
+				if neigh.IP == nil {
 					continue
 				}
-				for _, neigh := range neighs {
-					if neigh.IP == nil {
+				// #19489: never export a competing MAC for a pinned fabric
+				// peer IP on a fabric overlay/parent into NeighborSnapshot,
+				// preventing poisoned kernel neighbors from reaching Rust's
+				// state.neighbors or dynamic_neighbors maps.
+				if _, isFabric := fabricIfaces[linuxName]; isFabric {
+					if expected := fabricPeerMACConstraint(neigh.IP.String()); len(expected) == 6 &&
+						!bytes.Equal(neigh.HardwareAddr, expected) {
 						continue
 					}
-					// #19489: never export a competing MAC for a pinned fabric
-					// peer IP on a fabric overlay/parent into NeighborSnapshot,
-					// preventing poisoned kernel neighbors from reaching Rust's
-					// state.neighbors or dynamic_neighbors maps.
-					if _, isFabric := fabricIfaces[linuxName]; isFabric {
-						if expected := fabricPeerMACConstraint(neigh.IP.String()); len(expected) == 6 &&
-							!bytes.Equal(neigh.HardwareAddr, expected) {
-							continue
-						}
-					}
-					key := fmt.Sprintf("%d/%s", link.Attrs().Index, neigh.IP.String())
-					if seen[key] {
-						continue
-					}
-					seen[key] = true
-					fam := "inet"
-					if family == netlink.FAMILY_V6 {
-						fam = "inet6"
-					}
-					mac := ""
-					if neigh.HardwareAddr != nil {
-						mac = neigh.HardwareAddr.String()
-					}
-					out = append(out, NeighborSnapshot{
-						Interface: linuxName,
-						Ifindex:   link.Attrs().Index,
-						Family:    fam,
-						IP:        neigh.IP.String(),
-						MAC:       mac,
-						State:     neighborStateString(neigh.State),
-						Router:    neigh.Flags&netlink.NTF_ROUTER != 0,
-						LinkLocal: neigh.IP.IsLinkLocalUnicast(),
-					})
 				}
+				key := fmt.Sprintf("%d/%s", link.Attrs().Index, neigh.IP.String())
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+				fam := "inet"
+				if family == netlink.FAMILY_V6 {
+					fam = "inet6"
+				}
+				mac := ""
+				if neigh.HardwareAddr != nil {
+					mac = neigh.HardwareAddr.String()
+				}
+				out = append(out, NeighborSnapshot{
+					Interface: linuxName,
+					Ifindex:   link.Attrs().Index,
+					Family:    fam,
+					IP:        neigh.IP.String(),
+					MAC:       mac,
+					State:     neighborStateString(neigh.State),
+					Router:    neigh.Flags&netlink.NTF_ROUTER != 0,
+					LinkLocal: neigh.IP.IsLinkLocalUnicast(),
+				})
 			}
 		}
 	}
