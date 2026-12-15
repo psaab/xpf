@@ -98,6 +98,7 @@ var restRouteCommand = map[string]string{
 	"GET /api/v1/security/ipsec/sa":                    "show security ipsec security-associations",
 	"GET /api/v1/security/vrrp":                        "show vrrp",
 	"GET /api/v1/interfaces":                           "show interfaces",
+	"GET /api/v1/cni/ports":                            "show interfaces",
 	"GET /api/v1/interfaces/detail":                    "show interfaces detail",
 	"GET /api/v1/rates":                                "show interfaces rates",
 	"GET /api/v1/state/bridge-domains":                 "show bridge domain",
@@ -220,6 +221,8 @@ var restRoutesNoCommand = map[string]string{
 	"POST /api/v1/lb/agents/{name}/vips/{vip}/backends:sync": "external health-agent backend sync: no CLI operational twin (#19580)",
 	routeForwardingMemberAdminPut:                            "no operational CLI twin: REST-only runtime forwarding-group member admin control (PermConfig-gated; denied for operational-regex-restricted classes, #19579)",
 	routeForwardingMemberAdminDelete:                         "no operational CLI twin: REST-only runtime forwarding-group member admin control (PermConfig-gated; denied for operational-regex-restricted classes, #19579)",
+	"POST /api/v1/cni/attach":                                "no operational CLI twin: CNI pod dataplane port attach API (PermConfig-gated; denied for operational-regex-restricted classes, #19808)",
+	"POST /api/v1/cni/detach":                                "no operational CLI twin: CNI pod dataplane port detach API (PermConfig-gated; denied for operational-regex-restricted classes, #19808)",
 }
 
 // restNoCommandExempt14146 is the exhaustive set of restRoutesNoCommand routes

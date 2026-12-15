@@ -350,6 +350,7 @@ var restRoutesWithoutArgumentForms = map[string]string{
 	"GET /api/v1/trace":                              "no query/body selectors; the bare charge is argument-complete",
 	"GET /api/v1/dataplane/profile":                  "no query/body selectors; the bare charge is argument-complete",
 	"GET /api/v1/state/forwarding":                   "no query/body selectors; the bare charge is argument-complete (#19579)",
+	"GET /api/v1/cni/ports":                          "no query/body selectors; the bare charge is argument-complete (#19808)",
 }
 
 // decodeBufferedJSON decodes the already-buffered mutation body and

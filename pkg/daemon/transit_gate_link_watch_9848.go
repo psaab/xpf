@@ -71,6 +71,7 @@ func (d *Daemon) transitGateWatch(refreshWake chan string) nlWatch[netlink.LinkU
 				d.markRouteListenerImmediately()
 				d.rssKeyReapplier().OnLinkUpdate(update)
 				d.updateForwardingLinkHealth(update)
+				d.updateLCPCarrierFromLinkUpdate(update)
 				linuxName := ""
 				if update.Link != nil {
 					if attrs := update.Link.Attrs(); attrs != nil {

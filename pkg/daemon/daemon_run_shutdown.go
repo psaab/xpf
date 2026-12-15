@@ -407,6 +407,8 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 	if d.mplsWatcher != nil {
 		d.mplsWatcher.Cancel()
 	}
+	d.beginCNIShutdown()
+	d.cancelK8sReconcilerNonBlocking()
 
 	if d.applyCancel != nil {
 		d.applyCancel()
@@ -688,6 +690,25 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 	d.shutdownSchedulerBudgetArmed.Store(false)
 	budget.observe("policy-scheduler-stop", d.shutdownSchedulerJoined.Load())
 
+	// #19808: stop CNI Unix listener and (on non-hitless exit) detach ephemeral
+	// CNI pod ports & routes BEFORE dataplane teardown and routing-close,
+	// reserving Tier-2 budget for final-stats, dataplane-stop, and reset sweep.
+	resetReserve := time.Duration(0)
+	if d.isResetting() {
+		resetReserve = shutdownResetSweepCap
+	}
+	cniReserve := shutdownFinalStatsCap + shutdownDataplaneStopCap + resetReserve
+	if d.hasActiveCNIUnixSocket() {
+		budget.runStep("cni-unix-stop", shutdownBMPStopCap, cniReserve, func() {
+			d.stopCNIUnixSocket()
+		})
+	}
+	if d.hasActiveCNIManager() {
+		budget.runStep("cni-ports-stop", shutdownRoutingCloseCap, cniReserve, func() {
+			d.stopCNIPorts(hitless)
+		})
+	}
+
 	// #2114: second snapshot for final-stats + Close/Teardown (plan §5.3 rule 5).
 	dataplaneStopped := true
 	if rt := d.dataplane(); rt != nil {
@@ -695,10 +716,6 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 			budget.runStep("dataplane-final-stats", shutdownFinalStatsCap, 0, func() {
 				logFinalStats(ready, rt.Telemetry())
 			})
-		}
-		resetReserve := time.Duration(0)
-		if d.isResetting() {
-			resetReserve = shutdownResetSweepCap
 		}
 		dataplaneStopped = budget.runStep("dataplane-stop", shutdownDataplaneStopCap, resetReserve, func() {
 			if hitless {
@@ -716,6 +733,12 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 				rt.Teardown()
 			}
 		})
+	}
+	if hitless {
+		// #19808: unconditionally stamp the sub-millisecond hitless handoff marker
+		// in Tier 2 (never gated by best-effort Tier-3 budget) so the next boot
+		// adopts pinned XDP journal entries instead of detaching them.
+		d.finishNICJournalOnShutdown(context.Background(), true)
 	}
 
 	// #10769 d05-F6 / #19108: on a reset shutdown, remove the helper's final
@@ -796,6 +819,21 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 	budget.runStep("bmp-stop", shutdownBMPStopCap, 0, func() {
 		d.stopBMP()
 	})
+	// Stop LCP TAP mirrors, K8s reconciler, and finish NIC journal in separate
+	// bounded legs (#19808).
+	budget.runStep("lcp-stop", shutdownBMPStopCap, 0, func() {
+		d.stopLCPMirrors()
+	})
+	budget.runStep("k8s-stop", shutdownRoutingCloseCap, 0, func() {
+		d.stopK8sReconciler()
+	})
+	if !hitless {
+		budget.runStep("nicjournal-finish", shutdownRoutingCloseCap, 0, func() {
+			njCtx, njCancel := context.WithTimeout(context.Background(), shutdownRoutingCloseCap)
+			defer njCancel()
+			d.finishNICJournalOnShutdown(njCtx, false)
+		})
+	}
 
 	// Clean up dynamic address feeds.
 	if d.feeds != nil {

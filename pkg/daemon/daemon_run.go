@@ -962,6 +962,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 	// Start HTTP API server if configured.
 	if d.opts.APIAddr != "" {
 		d.startHTTPServer(ctx, &wg, eventBuf, fwdSampler)
+	} else {
+		d.startStandaloneCNIUnixSocketIfConfigured(ctx, eventBuf, fwdSampler)
 	}
 
 	// Start gRPC API server.

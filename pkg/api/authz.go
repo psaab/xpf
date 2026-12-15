@@ -179,6 +179,7 @@ var restReadPermissions = map[string]config.LoginClassPermission{
 	"GET /api/v1/dataplane/profile":                    config.PermView,
 	"GET /api/v1/state/bmp":                            config.PermView,
 	"GET /api/v1/state/forwarding":                     config.PermView,
+	"GET /api/v1/cni/ports":                            config.PermView,
 }
 
 var restMutationPermissions = map[string]config.LoginClassPermission{
@@ -238,6 +239,10 @@ var restMutationPermissions = map[string]config.LoginClassPermission{
 	routeForwardingMemberAdminPut:     config.PermConfig,
 	routeForwardingMemberAdminDelete:  config.PermConfig,
 	"POST /api/v1/forwarding/explain": config.PermControl,
+
+	// Ephemeral CNI pod port lifecycle (#19808).
+	"POST /api/v1/cni/attach": config.PermConfig,
+	"POST /api/v1/cni/detach": config.PermConfig,
 }
 
 // Per-route ceilings on the request body the gate will hold buffered
@@ -368,6 +373,10 @@ var restMutationBodyLimits = map[string]int64{
 	routeForwardingMemberAdminPut:     mutationBodySmall,
 	routeForwardingMemberAdminDelete:  mutationBodyNone,
 	"POST /api/v1/forwarding/explain": mutationBodySmall,
+
+	// Ephemeral CNI pod port lifecycle (#19808).
+	"POST /api/v1/cni/attach": mutationBodySmall,
+	"POST /api/v1/cni/detach": mutationBodySmall,
 }
 
 // mutationBodyLimit returns the buffer ceiling for a guarded route.
@@ -485,6 +494,11 @@ func (s *Server) connContext(ctx context.Context, c net.Conn) context.Context {
 		deadline: time.Now().Add(peerLookupTimeout),
 		client:   client,
 		server:   server,
+	}
+	if uc, ok := c.(*net.UnixConn); ok && s.peerLookupFn == nil {
+		p.id = unixPeerIdentity(uc)
+		close(p.done)
+		return context.WithValue(ctx, peerIdentityKey{}, p)
 	}
 	// Bound the in-flight lookups (#5561 round 7, MAJOR-5b).
 	//

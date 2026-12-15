@@ -96,6 +96,9 @@ func (d *Daemon) initManagers(failClosed bool) error {
 				slog.Info("cleared stale ephemeral routes at startup", "removed", removed)
 			}
 		}
+		// #19808: adopt entries across a planned hitless restart or recover
+		// stale NIC mutations left by a prior crash BEFORE new ports attach.
+		d.initAndRecoverNICJournal()
 		d.frr = frr.New()
 		d.installClusterNull0Verifier19081()
 		// #1993: on a compile-failure boot with NO preserved XDP attachments,
@@ -367,6 +370,10 @@ func (d *Daemon) initManagers(failClosed bool) error {
 			d.onClusterPeerConfirmedAbsent()
 		}
 	}
+	// #19808: start optional LCP TAP mirrors and K8s reconciler AFTER all
+	// core managers (including d.lb and d.dhcp) have initialized cleanly.
+	d.initLCPMirrorsFromEnv()
+	d.startK8sReconcilerIfConfigured(d.daemonCtx)
 	return nil
 }
 

@@ -373,6 +373,10 @@ func (d *Daemon) startHTTPServer(ctx context.Context, wg *sync.WaitGroup, eventB
 		// reconcileWebManagement retries the bind.
 		slog.Error("HTTP API server initial start failed", "err", err)
 	}
+	mgmt.mu.Lock()
+	apiSrv := mgmt.srv
+	mgmt.mu.Unlock()
+	d.startCNIUnixSocketIfConfigured(ctx, apiSrv)
 	// #6827: the boot config apply (startup phase 4) runs BEFORE this
 	// constructor, so a `system host-name` applied at boot reached a nil
 	// reconciler and parked itself. Deliver it now that an HTTPS leg may be
@@ -1151,5 +1155,7 @@ func (d *Daemon) apiServerConfig(eventBuf *logging.EventBuffer) api.Config {
 		// #17327 (#2623): lock-free atomic read of cumulative failover GARP/NA
 		// follow-up burst send failures for xpf_cluster_garp_burst_send_errors_total.
 		ClusterGARPBurstSendErrorsFn: cluster.BurstSendErrors,
+		// #19808: ephemeral CNI pod port lifecycle manager for /api/v1/cni/*.
+		CNIMgrFn: d.CNIManager,
 	}
 }

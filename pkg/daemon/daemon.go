@@ -37,7 +37,9 @@ import (
 	"github.com/psaab/xpf/pkg/grpcapi"
 	"github.com/psaab/xpf/pkg/ipmon"
 	"github.com/psaab/xpf/pkg/ipsec"
+	"github.com/psaab/xpf/pkg/k8s"
 	"github.com/psaab/xpf/pkg/lb"
+	"github.com/psaab/xpf/pkg/lcp"
 	"github.com/psaab/xpf/pkg/lldp"
 	"github.com/psaab/xpf/pkg/logging"
 	"github.com/psaab/xpf/pkg/natpoolalarm"
@@ -73,6 +75,10 @@ type Options struct {
 	// daemon forwards this verbatim to userspace-dp via the
 	// `cold_path_sample_mask` field on ConfigSnapshot.
 	ColdPathSampleMask *uint64
+	// #19808: optional Unix domain socket path for local CNI plugin REST API.
+	CNISocket string
+	// #19808: optional Kubernetes API reconciler config (nil = disabled unless XPF_K8S_ENABLED=1).
+	K8sConfig *k8s.ReconcilerConfig
 }
 
 // defaultConfigFile is the appliance config path used when -config is unset.
@@ -120,6 +126,32 @@ type Daemon struct {
 	bmpShuttingDown atomic.Bool
 	fwdMgrOnce      sync.Once
 	fwdMgr          atomic.Pointer[forwarding.Manager]
+
+	// #19808: CNI ephemeral port manager, NIC crash-recovery journal, LCP TAP mirror, K8s reconciler.
+	cniMgrOnce           sync.Once
+	cniMgr               *daemonCNIPortManager
+	cniUnixMu            sync.Mutex
+	cniUnixCancel        context.CancelFunc
+	cniUnixDone          chan struct{}
+	nicJournalMu         sync.Mutex
+	nicJournalOpts       dpuserspace.NICJournalOptions
+	nicJournal           *dpuserspace.NICJournalController
+	lcpMu                sync.Mutex
+	lcpMgr               *lcp.Manager
+	lcpMirrored          map[uint16]lcp.PortSpec
+	lcpOpener            lcp.TapOpener
+	lcpSink              lcp.RawTxSink
+	k8sMu                sync.Mutex
+	k8sReconciler        *k8s.Reconciler
+	k8sLastSnapshot      k8s.ReconcileSnapshot
+	k8sLastPolicyStanzas string
+	k8sLastPolicyOverlay *K8sPolicyOverlay
+	k8sOwnedVIPs         map[string]struct{}
+	k8sLBHBCancel        context.CancelFunc
+	k8sLBHBDone          chan struct{}
+	k8sPolicyHook        func(*k8s.CompiledState, string)
+	k8sPolicyApplier     func(*k8s.CompiledState, *K8sPolicyOverlay, string) error
+	k8sServiceHook       func([]k8s.ServiceBackendGroup)
 
 	// pendingRenameApplies is keyed by the monotonic promoted active
 	// generation. A failed apply keeps its exact ancestry available for retry;
@@ -2698,6 +2730,7 @@ func (d *Daemon) setDataplane(dp dataplane.RuntimeDataPlane) {
 		}
 	}
 	d.dpCell.Store(&dpSlot{v: dp})
+	d.attachNICJournalToDataplane(dp)
 	d.registerAttachedLinksObserver()
 	d.registerHelperSupervisorObserver()
 }

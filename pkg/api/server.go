@@ -716,6 +716,9 @@ type Config struct {
 	// #2623/#17327). Lock-free atomic read backing
 	// xpf_cluster_garp_burst_send_errors_total. Optional; nil omits the family.
 	ClusterGARPBurstSendErrorsFn func() uint64
+	// CNIMgrFn returns the ephemeral CNI pod port manager for
+	// /api/v1/cni/{attach,detach,ports} (#19808). Optional; nil fails closed with 503.
+	CNIMgrFn func() CNIManager
 }
 
 // Server is the HTTP API server.
@@ -918,6 +921,7 @@ type Server struct {
 	syslogDropsFn                        func() []logging.SyslogDropStat
 	auditLogStatsFn                      func() []logging.AuditLogStat
 	bmpStatusFn                          func(includeProvenance bool, limit int) bmp.StatusSnapshot
+	cniMgrFn                             func() CNIManager
 	forwardingMgrFn                      func() *forwarding.Manager
 	snmpServeBudgetStatsFn               func() (shed, evictions, trackedSources uint64)
 	fabricConnStatsFn                    func() (uint64, int64)
@@ -1101,6 +1105,7 @@ func NewServer(cfg Config) *Server {
 		clusterSessionFn:                     cfg.ClusterSessionFn,
 		clusterRGMonitorFailuresFn:           cfg.ClusterRGMonitorFailuresFn,
 		clusterGARPBurstSendErrorsFn:         cfg.ClusterGARPBurstSendErrorsFn,
+		cniMgrFn:                             cfg.CNIMgrFn,
 		startTime:                            time.Now(),
 	}
 	// #5866: seed the live auth snapshot; the middleware reads it atomically per
@@ -1293,6 +1298,11 @@ func NewServer(cfg Config) *Server {
 	// In-dataplane AF_XDP capture, stage tracing, and cycle profiler (#19586)
 	mux.HandleFunc("POST /api/v1/capture", s.captureHandler)
 	mux.HandleFunc("GET /api/v1/trace", s.traceGetHandler)
+
+	// Ephemeral CNI pod port lifecycle (#19808)
+	mux.HandleFunc("POST /api/v1/cni/attach", s.cniAttachHandler)
+	mux.HandleFunc("POST /api/v1/cni/detach", s.cniDetachHandler)
+	mux.HandleFunc("GET /api/v1/cni/ports", s.cniPortsHandler)
 	mux.HandleFunc("POST /api/v1/trace", s.tracePostHandler)
 	mux.HandleFunc("GET /api/v1/dataplane/profile", s.profileGetHandler)
 	mux.HandleFunc("POST /api/v1/dataplane/profile", s.profilePostHandler)
