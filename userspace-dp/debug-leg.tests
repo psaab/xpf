@@ -2048,6 +2048,7 @@ xpf-userspace-dp	afxdp::shared_ops::shared_session_wire_alias_19179_tests::trans
 xpf-userspace-dp	afxdp::shared_ops::shared_session_wire_alias_19179_tests::translation_removing_republish_evicts_old_wire_alias_19179
 xpf-userspace-dp	afxdp::shared_ops::stage_counts_18655_tests::reverse_companion_distinct_session_id_still_contributes_evidence_18662
 xpf-userspace-dp	afxdp::shared_ops::stage_counts_18655_tests::snat_wire_key_alias_from_old_session_does_not_vouch_for_new_output_18662
+xpf-userspace-dp	afxdp::tailscale::tests::expired_wg_session_reports_has_session_false_19626
 xpf-userspace-dp	afxdp::tests_9782::dnat_dst_port_survives_expected_ports_9782
 xpf-userspace-dp	afxdp::tests_9782::pool_snat_pat_survives_expected_ports_9782
 xpf-userspace-dp	afxdp::tests_9782::post_nat_expected_ports_matrix_9782
