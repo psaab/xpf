@@ -190,27 +190,29 @@ function renderSystem(st, health, vrrp) {
     deg.textContent = '';
   }
   const rows = [];
-  const healthData = health && health.data ? health.data : health;
-  if (healthData) {
-    const rgs = healthData.redundancy_groups || healthData.cluster_rgs || [];
-    for (const rg of rgs) {
+  const vrrpAvailable = Boolean(vrrp && Array.isArray(vrrp.instances));
+  if (vrrpAvailable) {
+    for (const v of vrrp.instances) {
       const tr = el('tr');
-      tr.appendChild(td('RG ' + (rg.id !== undefined ? rg.id : rg.rg_id), 'mono'));
-      tr.appendChild(td(rg.state || 'unknown', rg.state === 'primary' ? 'good' : ''));
-      tr.appendChild(td(rg.detail || ''));
+      const state = v.state || 'unknown';
+      const stateCls = state === 'MASTER' ? 'good' : ((state === 'UNBUILT' || state === 'FAULT') ? 'bad' : '');
+      const details = [];
+      if (Array.isArray(v.virtual_addresses) && v.virtual_addresses.length) {
+        details.push(v.virtual_addresses.join(', '));
+      }
+      if (v.effective_priority !== undefined && v.priority !== undefined && v.effective_priority !== v.priority) {
+        details.push('prio ' + v.effective_priority + '/' + v.priority);
+      }
+      if (v.track_down) details.push('track down');
+      if (v.failure_reason) details.push(v.failure_reason);
+      tr.appendChild(td('VRRP ' + (v.interface || '') + ' grp ' + (v.group_id !== undefined ? v.group_id : 0), 'mono'));
+      tr.appendChild(td(state, stateCls));
+      tr.appendChild(td(details.join(' · ')));
       rows.push(tr);
     }
   }
-  if (Array.isArray(vrrp)) {
-    for (const v of vrrp) {
-      const tr = el('tr');
-      tr.appendChild(td('VRRP ' + (v.interface || '') + ' grp ' + (v.group_id || 0), 'mono'));
-      tr.appendChild(td(v.state || 'unknown', v.state === 'MASTER' ? 'good' : ''));
-      tr.appendChild(td((v.virtual_addresses || []).join(', ')));
-      rows.push(tr);
-    }
-  }
-  fill(tbody('ha-table'), rows, 'standalone mode (no HA redundancy groups or VRRP active)', 3);
+  const haEmpty = vrrpAvailable ? 'no active VRRP instances' : 'VRRP status unavailable';
+  fill(tbody('ha-table'), rows, haEmpty, 3);
 }
 
 function renderInterfaces() {

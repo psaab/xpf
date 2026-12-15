@@ -53,3 +53,28 @@ func TestDashboardHealthDegradation503Contract_19765(t *testing.T) {
 		}
 	}
 }
+
+func TestDashboardHAVRRPResponseObjectContract_19766(t *testing.T) {
+	js := readEmbeddedWebUI(t, "app.js")
+
+	for _, bad := range []string{
+		"Array.isArray(vrrp)",
+		"redundancy_groups",
+		"cluster_rgs",
+		"standalone mode (no HA redundancy groups or VRRP active)",
+	} {
+		if strings.Contains(js, bad) {
+			t.Errorf("app.js must not contain stale #19766 HA pattern %q", bad)
+		}
+	}
+	for _, want := range []string{
+		"Array.isArray(vrrp.instances)",
+		"vrrp.instances",
+		"no active VRRP instances",
+		"VRRP status unavailable",
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("app.js missing #19766 VRRP object contract fragment %q", want)
+		}
+	}
+}
