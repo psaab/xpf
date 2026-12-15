@@ -95,9 +95,15 @@ impl PortAllocator {
         Self::new_with_pba_ips(pool_ips, port_low, port_high, pba_config)
     }
 
-    /// #19581 C5 / #19733: check whether an active PCP pin (PEER or MAP) matches
-    /// `flow` so outbound traffic reuses the PCP pin before dynamic PBA allocation.
-    pub(super) fn has_active_pcp_pin_for_flow(&self, flow: &SourceNatFlowKey, now_ns: u64) -> bool {
+    /// #19581 C5 / #19733 / #19734: check whether an active PCP pin (PEER or MAP)
+    /// matches `flow` and `pcp_scope` so outbound traffic reuses the PCP pin before
+    /// dynamic PBA allocation without leaking across shared-pool sibling rules.
+    pub(super) fn has_active_pcp_pin_for_flow(
+        &self,
+        flow: &SourceNatFlowKey,
+        pcp_scope: Option<super::PcpOutboundScope<'_>>,
+        now_ns: u64,
+    ) -> bool {
         if !self.has_pcp_pins() {
             return false;
         }
@@ -121,10 +127,9 @@ impl PortAllocator {
                 lease.pcp_pinned
                     && !lease.revoked
                     && lease.expires_at_ns > now_ns
-                    && live
-                        .pcp_metadata
-                        .get(key)
-                        .is_some_and(|meta| meta.expires_at_ns > now_ns)
+                    && live.pcp_metadata.get(key).is_some_and(|meta| {
+                        meta.expires_at_ns > now_ns && meta.permits_outbound_scope(pcp_scope)
+                    })
             })
         })
     }
@@ -735,6 +740,11 @@ impl PortAllocator {
                 let Some(meta) = live.pcp_metadata.get(key) else {
                     continue;
                 };
+                if let Some((want_ip, want_port)) = key.remote {
+                    if want_ip != remote_ip || want_port != remote_port {
+                        continue;
+                    }
+                }
                 if meta.expires_at_ns <= now_ns || !meta.permits_inbound(remote_ip, remote_port) {
                     continue;
                 }

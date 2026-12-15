@@ -38,14 +38,15 @@ type PCPPinControlResponse struct {
 
 // PCPUnpinControlRequest mirrors userspace-dp's PcpUnpinControlRequest (#19582).
 type PCPUnpinControlRequest struct {
-	PoolName     string            `json:"pool_name"`
-	Protocol     uint8             `json:"protocol"`
-	InternalIP   string            `json:"internal_ip"`
-	InternalPort uint16            `json:"internal_port"`
-	RoutingScope uint32            `json:"routing_scope"`
-	RemoteIP     string            `json:"remote_ip,omitempty"`
-	RemotePort   uint16            `json:"remote_port,omitempty"`
-	Nonce        *WireFixed12Bytes `json:"nonce,omitempty"`
+	PoolName            string            `json:"pool_name"`
+	Protocol            uint8             `json:"protocol"`
+	InternalIP          string            `json:"internal_ip"`
+	InternalPort        uint16            `json:"internal_port"`
+	RoutingScope        uint32            `json:"routing_scope"`
+	RemoteIP            string            `json:"remote_ip,omitempty"`
+	RemotePort          uint16            `json:"remote_port,omitempty"`
+	Nonce               *WireFixed12Bytes `json:"nonce,omitempty"`
+	ExpectedIncarnation *uint64           `json:"expected_incarnation,omitempty"`
 }
 
 // PCPSyncWire mirrors userspace-dp's PcpSyncWire (#19582).

@@ -174,7 +174,10 @@ pub(super) fn unpin(
         routing_scope: req.routing_scope,
         remote,
     };
-    response.pcp_unpinned = guard.afxdp.pcp_unpin(&req.pool_name, key, req.nonce);
+    response.pcp_unpinned =
+        guard
+            .afxdp
+            .pcp_unpin(&req.pool_name, key, req.nonce, req.expected_incarnation);
 }
 
 pub(super) fn sync_export(guard: &mut ServerState, response: &mut ControlResponse) {
@@ -254,4 +257,196 @@ pub(super) fn sync_import(
         ));
     }
     response.pcp_sync_imported = guard.afxdp.import_pcp_leases(&records);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SourceNATRuleSnapshot;
+    use crate::afxdp::Coordinator;
+    use crate::nat::parse_source_nat_rules;
+
+    fn ok_resp() -> ControlResponse {
+        ControlResponse {
+            ok: true,
+            ..Default::default()
+        }
+    }
+
+    fn state_with_shared_pool_rules() -> ServerState {
+        let mut coord = Coordinator::new();
+        let snaps = vec![
+            SourceNATRuleSnapshot {
+                rule_set: "rs-a".into(),
+                name: "r-shared".into(),
+                from_zone: "trust".into(),
+                to_zone: "wan-a".into(),
+                pool_name: "shared-pool".into(),
+                pool_addresses: vec!["203.0.113.10/32".into()],
+                port_low: 20000,
+                port_high: 20031,
+                ..Default::default()
+            },
+            SourceNATRuleSnapshot {
+                rule_set: "rs-b".into(),
+                name: "r-shared".into(),
+                from_zone: "trust".into(),
+                to_zone: "wan-b".into(),
+                pool_name: "shared-pool".into(),
+                pool_addresses: vec!["203.0.113.10/32".into()],
+                port_low: 20000,
+                port_high: 20031,
+                ..Default::default()
+            },
+        ];
+        coord.install_test_source_nat_rules(parse_source_nat_rules(&snaps));
+        ServerState {
+            status: crate::ProcessStatus::default(),
+            snapshot: None,
+            afxdp: coord,
+            state_writer: std::sync::Arc::new(crate::state_writer::StateWriter::new()),
+            quarantined_after_panic: false,
+            snapshot_policy_mismatch_total: 0,
+        }
+    }
+
+    #[test]
+    fn pcp_handlers_wire_plumbing_peer_rule_incarnation_and_rejects() {
+        let mut state = state_with_shared_pool_rules();
+
+        // Half-specified remote endpoint must be rejected on pin, unpin, and sync_import.
+        let mut bad_pin_resp = ok_resp();
+        pin(
+            &mut state,
+            Some(PcpPinControlRequest {
+                pool_name: "shared-pool".into(),
+                rule_name: "rs-b/r-shared".into(),
+                protocol: 17,
+                internal_ip: "100.64.0.10".into(),
+                internal_port: 5060,
+                remote_ip: "198.51.100.20".into(),
+                remote_port: 0,
+                lifetime_sec: 300,
+                nonce: [3; 12],
+                opcode: 2,
+                ..Default::default()
+            }),
+            &mut bad_pin_resp,
+        );
+        assert!(!bad_pin_resp.ok);
+
+        let mut bad_unpin_resp = ok_resp();
+        unpin(
+            &mut state,
+            Some(PcpUnpinControlRequest {
+                pool_name: "shared-pool".into(),
+                protocol: 17,
+                internal_ip: "100.64.0.10".into(),
+                internal_port: 5060,
+                remote_ip: "".into(),
+                remote_port: 443,
+                ..Default::default()
+            }),
+            &mut bad_unpin_resp,
+        );
+        assert!(!bad_unpin_resp.ok);
+
+        let mut bad_import_resp = ok_resp();
+        sync_import(
+            &mut state,
+            &[PcpSyncWire {
+                pool_name: "shared-pool".into(),
+                rule_name: "rs-b/r-shared".into(),
+                protocol: 17,
+                internal_ip: "100.64.0.10".into(),
+                internal_port: 5060,
+                remote_ip: "198.51.100.20".into(),
+                remote_port: 0,
+                translated_ip: "203.0.113.10".into(),
+                translated_port: 20001,
+                nonce: [3; 12],
+                opcode: 2,
+                remaining_ns: 60 * NS_PER_SEC,
+                ..Default::default()
+            }],
+            &mut bad_import_resp,
+        );
+        assert!(!bad_import_resp.ok);
+
+        // Valid PEER pin bound to rs-b/r-shared succeeds and exports rule_name + remote.
+        let mut pin_resp = ok_resp();
+        pin(
+            &mut state,
+            Some(PcpPinControlRequest {
+                pool_name: "shared-pool".into(),
+                rule_name: "rs-b/r-shared".into(),
+                protocol: 17,
+                internal_ip: "100.64.0.10".into(),
+                internal_port: 5060,
+                remote_ip: "198.51.100.20".into(),
+                remote_port: 443,
+                lifetime_sec: 300,
+                nonce: [3; 12],
+                opcode: 2,
+                ..Default::default()
+            }),
+            &mut pin_resp,
+        );
+        assert!(pin_resp.ok);
+        let grant = pin_resp.pcp_pin_result.expect("pin result");
+        assert_eq!(grant.status, "ok");
+        assert_ne!(grant.incarnation, 0);
+
+        let mut export_resp = ok_resp();
+        sync_export(&mut state, &mut export_resp);
+        assert_eq!(export_resp.pcp_sync_leases.len(), 1);
+        let exported = &export_resp.pcp_sync_leases[0];
+        assert_eq!(exported.rule_name, "rs-b/r-shared");
+        assert_eq!(exported.remote_ip, "198.51.100.20");
+        assert_eq!(exported.remote_port, 443);
+
+        // Unpin with mismatched expected_incarnation fails; matching incarnation succeeds.
+        let mut wrong_inc = ok_resp();
+        unpin(
+            &mut state,
+            Some(PcpUnpinControlRequest {
+                pool_name: "shared-pool".into(),
+                protocol: 17,
+                internal_ip: "100.64.0.10".into(),
+                internal_port: 5060,
+                remote_ip: "198.51.100.20".into(),
+                remote_port: 443,
+                nonce: Some([3; 12]),
+                expected_incarnation: Some(grant.incarnation + 99),
+                ..Default::default()
+            }),
+            &mut wrong_inc,
+        );
+        assert!(wrong_inc.ok && !wrong_inc.pcp_unpinned);
+
+        let mut right_inc = ok_resp();
+        unpin(
+            &mut state,
+            Some(PcpUnpinControlRequest {
+                pool_name: "shared-pool".into(),
+                protocol: 17,
+                internal_ip: "100.64.0.10".into(),
+                internal_port: 5060,
+                remote_ip: "198.51.100.20".into(),
+                remote_port: 443,
+                nonce: Some([3; 12]),
+                expected_incarnation: Some(grant.incarnation),
+                ..Default::default()
+            }),
+            &mut right_inc,
+        );
+        assert!(right_inc.ok && right_inc.pcp_unpinned);
+
+        // sync_import restores the exported lease cleanly onto a fresh standby.
+        let mut standby = state_with_shared_pool_rules();
+        let mut imp_resp = ok_resp();
+        sync_import(&mut standby, &export_resp.pcp_sync_leases, &mut imp_resp);
+        assert!(imp_resp.ok);
+        assert_eq!(imp_resp.pcp_sync_imported, 1);
+    }
 }

@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -360,6 +361,9 @@ func (d *Daemon) emitInterimNATLogsFrom(pager natLogInterimPager) {
 	const interimFlushBatchSize = 64
 	var pages, totalEvents int
 	_, _, err := pager.EmitNATLogInterimPaged(func(page []dpuserspace.NATLogEventWire) error {
+		if d.cgnatShuttingDown.Load() {
+			return context.Canceled
+		}
 		pages++
 		attrs := wireEventsToAttribution(page)
 		totalEvents += len(attrs)
@@ -367,6 +371,9 @@ func (d *Daemon) emitInterimNATLogsFrom(pager natLogInterimPager) {
 		// 4096-slot async lifecycle queue, preventing silent drops on large
 		// interim populations while preserving real-time lifecycle headroom (#19749).
 		for start := 0; start < len(attrs); start += interimFlushBatchSize {
+			if d.cgnatShuttingDown.Load() {
+				return context.Canceled
+			}
 			end := start + interimFlushBatchSize
 			if end > len(attrs) {
 				end = len(attrs)
@@ -375,7 +382,7 @@ func (d *Daemon) emitInterimNATLogsFrom(pager natLogInterimPager) {
 		}
 		return nil
 	})
-	if err != nil {
+	if err != nil && !errors.Is(err, context.Canceled) {
 		slog.Warn("cgnat: interim attribution export failed",
 			"pages", pages, "events", totalEvents, "err", err)
 	}

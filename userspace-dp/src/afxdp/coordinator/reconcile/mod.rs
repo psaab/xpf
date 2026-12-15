@@ -253,6 +253,7 @@ impl Coordinator {
         mut policy_state: Option<crate::policy::PreparedPolicyState>,
     ) -> Result<(), ReconcileError> {
         self.reconcile_calls += 1;
+        self.sweep_expired_cgnat_snapshots(super::super::monotonic_nanos());
         self.last_reconcile_stage = ReconcileStage::Start;
         if let Some(snap) = snapshot
             && policy_state.is_none()

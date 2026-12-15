@@ -681,10 +681,12 @@ pub(crate) fn handle_stream(
                 // #19442 / #19420: O(4) timestamp checks reclaim abandoned
                 // lease-export and policy-READ snapshots after TTL even on
                 // standby or when no further commits run.
+                let status_now_ns = crate::afxdp::monotonic_nanos();
                 guard
                     .afxdp
                     .lease_export_captures
-                    .prune_expired(crate::afxdp::monotonic_nanos());
+                    .prune_expired(status_now_ns);
+                guard.afxdp.sweep_expired_cgnat_snapshots(status_now_ns);
                 guard.afxdp.session_domain.prune_expired_policy_captures();
                 persist_state = true;
                 if let Some(probe_request) = request.session_delta_loss_probe.as_ref() {

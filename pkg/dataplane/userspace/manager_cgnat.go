@@ -40,12 +40,15 @@ func (m *Manager) PBAExportSyncLeases() ([]PBABlockSyncWire, error) {
 			return nil, errors.New("pba sync export snapshot expired mid-paging")
 		}
 		all = append(all, resp.PBASyncLeases...)
-		if !resp.PBASyncMore || resp.PBASyncNextCursor <= cursor {
-			break
+		if !resp.PBASyncMore {
+			return all, nil
+		}
+		if resp.PBASyncNextCursor <= cursor {
+			return nil, errors.New("pba sync export cursor did not advance")
 		}
 		cursor = resp.PBASyncNextCursor
 	}
-	return all, nil
+	return nil, errors.New("pba sync export exceeded maximum page count")
 }
 
 // PBAImportSyncLeases installs HA-replicated PBA block leases on the standby
@@ -67,6 +70,15 @@ func (m *Manager) PBAImportSyncLeases(records []PBABlockSyncWire) (uint64, error
 	if m.proc == nil {
 		m.pbaSyncPending = true
 		return 0, errors.New("userspace dataplane helper not running")
+	}
+	// #19744/#19745: on a freshly restarted helper whose config snapshot has
+	// not yet been published (publishedSnapshot == 0 while lastSnapshot != nil),
+	// defer live import until apply_snapshot creates the PBA pools; otherwise
+	// the helper would silently drop records for pools not yet installed and
+	// clear pbaSyncPending prematurely.
+	if m.lastSnapshot != nil && m.publishedSnapshot == 0 {
+		m.pbaSyncPending = true
+		return 0, nil
 	}
 	imported, err := m.sendPBASyncImportLocked(records)
 	if err != nil {
@@ -196,13 +208,23 @@ func (m *Manager) DrainNATLogs(max uint32) ([]NATLogEventWire, uint64, uint64, e
 // The callback is invoked per page outside m.mu so exporter I/O never stalls
 // concurrent dataplane control RPCs.
 func (m *Manager) EmitNATLogInterimPaged(onPage func([]NATLogEventWire) error) (uint64, uint64, error) {
+	m.natLogInterimMu.Lock()
+	defer m.natLogInterimMu.Unlock()
+
 	var cursor uint32
 	var emitted, dropped uint64
+	var startProcGen uint64
 	for page := 0; page < natLogInterimMaxPages; page++ {
 		m.mu.Lock()
 		if m.proc == nil {
 			m.mu.Unlock()
 			return emitted, dropped, errors.New("userspace dataplane helper not running")
+		}
+		if page == 0 {
+			startProcGen = m.procGen
+		} else if m.procGen != startProcGen {
+			m.mu.Unlock()
+			return emitted, dropped, errors.New("userspace dataplane helper restarted mid-paging")
 		}
 		resp, err := m.requestDetailedLocked(ControlRequest{
 			Type:                "nat_log_interim",

@@ -421,6 +421,9 @@ func (m *Manager) syncSnapshotLocked() error {
 	if err := m.applyHelperStatusLocked(&status); err != nil {
 		return fmt.Errorf("sync helper status: %w", err)
 	}
+	if m.pbaSyncPending {
+		m.replayCachedPBALeasesLocked()
+	}
 	if m.evpnSyncPending {
 		m.replayCachedEVPNLocked()
 	}

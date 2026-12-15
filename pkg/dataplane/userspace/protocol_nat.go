@@ -34,12 +34,9 @@ type NatAppTermWire struct {
 }
 
 type SourceNATRuleSnapshot struct {
-	// RuleSet is the owning source-NAT rule-set name for in-process Go
-	// identity (#19425). Two distinct rule-sets may legally reuse the same
-	// bare rule Name (pkg/config/dup_nat_rule_names.go), so overlap quarantine
-	// RuleSet identifies the enclosing source-NAT rule-set so Rust can match
-	// PCP originating-rule selectors (`<rule_set>/<name>`, #19734) and Go
-	// overlap / applied-verdict tables key rules by (RuleSet, Name).
+	// RuleSet identifies the owning source-NAT rule-set so overlap quarantine
+	// and applied-verdict tables key rules by (RuleSet, Name) (#19425) and
+	// Rust matches PCP originating-rule selectors (`<rule_set>/<name>`, #19734).
 	RuleSet  string `json:"rule_set,omitempty"`
 	Name     string `json:"name"`
 	FromZone string `json:"from_zone,omitempty"`

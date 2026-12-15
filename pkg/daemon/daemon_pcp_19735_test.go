@@ -14,16 +14,21 @@ import (
 )
 
 type atomicFakePCPDataplane struct {
-	mu          sync.Mutex
-	pins        map[string]dpuserspace.WireFixed12Bytes
-	unpinErr    error
-	unpinResult bool
-	unpinCalls  int
+	mu           sync.Mutex
+	pins         map[string]dpuserspace.WireFixed12Bytes
+	pinInc       map[string]uint64
+	nextInc      uint64
+	unpinErr     error
+	unpinResult  bool
+	unpinCalls   int
+	lastUnpinReq dpuserspace.PCPUnpinControlRequest
+	unpinHook    func()
 }
 
 func newAtomicFakePCPDataplane() *atomicFakePCPDataplane {
 	return &atomicFakePCPDataplane{
 		pins:        make(map[string]dpuserspace.WireFixed12Bytes),
+		pinInc:      make(map[string]uint64),
 		unpinResult: true,
 	}
 }
@@ -31,26 +36,39 @@ func newAtomicFakePCPDataplane() *atomicFakePCPDataplane {
 func (f *atomicFakePCPDataplane) PCPPin(req dpuserspace.PCPPinControlRequest) (*dpuserspace.PCPPinControlResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.nextInc++
 	f.pins[req.InternalIP] = req.Nonce
+	f.pinInc[req.InternalIP] = f.nextInc
 	return &dpuserspace.PCPPinControlResponse{
 		Status:       "ok",
 		PoolName:     req.PoolName,
 		ExternalIP:   "198.51.100.10",
 		ExternalPort: 42000,
 		Created:      true,
-		Incarnation:  1,
+		Incarnation:  f.nextInc,
 	}, nil
 }
 
 func (f *atomicFakePCPDataplane) PCPUnpin(req dpuserspace.PCPUnpinControlRequest) (bool, error) {
 	f.mu.Lock()
+	hook := f.unpinHook
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.unpinCalls++
+	f.lastUnpinReq = req
 	if f.unpinErr != nil {
 		return false, f.unpinErr
 	}
 	if cur, ok := f.pins[req.InternalIP]; ok && req.Nonce != nil && cur == *req.Nonce {
+		if req.ExpectedIncarnation != nil && *req.ExpectedIncarnation != f.pinInc[req.InternalIP] {
+			return false, nil
+		}
 		delete(f.pins, req.InternalIP)
+		delete(f.pinInc, req.InternalIP)
 		return true, nil
 	}
 	return f.unpinResult, nil
@@ -173,6 +191,7 @@ func TestDaemonPCPPendingUnpinAlreadyAbsentAndNonceFencing19735(t *testing.T) {
 	}
 
 	// Helper recovers and a replacement grant with a different nonce is installed.
+	// Pin() immediately cancels the queued pending unpin for the same tuple.
 	dp.unpinErr = nil
 	_, st = backend.Pin(pcp.PinReq{
 		Pool: "cgnat", Proto: 17, InAddr: netip.MustParseAddr("100.64.0.20"), InPort: 5060, LifetimeSec: 300, Nonce: nonceNew, Opcode: pcp.OpMap,
@@ -180,10 +199,24 @@ func TestDaemonPCPPendingUnpinAlreadyAbsentAndNonceFencing19735(t *testing.T) {
 	if st != pcp.PinOK {
 		t.Fatalf("new pin status = %v", st)
 	}
+	if backend.pendingUnpinCount() != 0 {
+		t.Fatalf("pendingUnpinCount after replacement Pin = %d, want 0", backend.pendingUnpinCount())
+	}
 
-	// Advance clock past retry backoff and flush: old unpin sends nonceOld,
-	// helper returns false (already replaced), metadata retires cleanly AND
-	// replacement pin with nonceNew survives!
+	// Verify already-absent reconciliation still retires a non-replaced pending unpin.
+	gOther, st := backend.Pin(pcp.PinReq{
+		Pool: "cgnat", Proto: 17, InAddr: netip.MustParseAddr("100.64.0.21"), InPort: 5061, LifetimeSec: 300, Nonce: nonceOld, Opcode: pcp.OpMap,
+	})
+	if st != pcp.PinOK {
+		t.Fatalf("other pin status = %v", st)
+	}
+	dp.unpinErr = errors.New("rpc down")
+	backend.Unpin(gOther)
+	dp.mu.Lock()
+	delete(dp.pins, "100.64.0.21") // expired independently on helper
+	dp.unpinErr = nil
+	dp.mu.Unlock()
+
 	clock = clock.Add(time.Second)
 	retired := backend.flushPendingUnpins(clock)
 	if retired != 1 || backend.pendingUnpinCount() != 0 {
@@ -191,5 +224,82 @@ func TestDaemonPCPPendingUnpinAlreadyAbsentAndNonceFencing19735(t *testing.T) {
 	}
 	if cur, ok := dp.pins["100.64.0.20"]; !ok || cur != dpuserspace.WireFixed12Bytes(nonceNew) {
 		t.Fatalf("replacement pin was clobbered: ok=%v nonce=%v", ok, cur)
+	}
+}
+
+func TestDaemonPCPUnpinSameNonceRecreationAndResetPinsRace19735(t *testing.T) {
+	dp := newAtomicFakePCPDataplane()
+	clock := time.Unix(1700000000, 0)
+	backend := newDaemonPCPBackend(func() pcpDataplaneClient { return dp })
+	backend.nowFn = func() time.Time { return clock }
+
+	sameNonce := pcp.Nonce{9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9}
+	g1, st := backend.Pin(pcp.PinReq{
+		Pool: "cgnat", Proto: 17, InAddr: netip.MustParseAddr("100.64.0.30"), InPort: 5060, LifetimeSec: 300, Nonce: sameNonce, Opcode: pcp.OpMap,
+	})
+	if st != pcp.PinOK {
+		t.Fatalf("g1 pin status = %v", st)
+	}
+
+	// Capture an in-flight unpin for g1 while the client recreates the EXACT
+	// same (key, nonce) tuple: ExpectedIncarnation fences g1 so g2 survives.
+	inUnpin := make(chan struct{})
+	releaseUnpin := make(chan struct{})
+	dp.mu.Lock()
+	dp.unpinHook = func() {
+		close(inUnpin)
+		<-releaseUnpin
+	}
+	dp.mu.Unlock()
+
+	unpinDone := make(chan struct{})
+	go func() {
+		defer close(unpinDone)
+		backend.Unpin(g1)
+	}()
+	<-inUnpin
+
+	// Recreate with identical 96-bit nonce while g1's unpin is in flight.
+	g2, st := backend.Pin(pcp.PinReq{
+		Pool: "cgnat", Proto: 17, InAddr: netip.MustParseAddr("100.64.0.30"), InPort: 5060, LifetimeSec: 300, Nonce: sameNonce, Opcode: pcp.OpMap,
+	})
+	if st != pcp.PinOK {
+		t.Fatalf("g2 pin status = %v", st)
+	}
+	close(releaseUnpin)
+	<-unpinDone
+
+	dp.mu.Lock()
+	if dp.lastUnpinReq.ExpectedIncarnation == nil || *dp.lastUnpinReq.ExpectedIncarnation != 1 {
+		dp.mu.Unlock()
+		t.Fatalf("expected ExpectedIncarnation=1 on g1 unpin, got %v", dp.lastUnpinReq.ExpectedIncarnation)
+	}
+	if _, alive := dp.pins["100.64.0.30"]; !alive {
+		dp.mu.Unlock()
+		t.Fatal("same-nonce replacement pin g2 was clobbered by in-flight g1 unpin")
+	}
+	// Now race a failing Unpin(g2) against resetPins() (helper restart):
+	// dead-generation unpin must NOT be re-enqueued into pendingUnpins.
+	dp.unpinErr = errors.New("helper crashed")
+	inUnpin2 := make(chan struct{})
+	releaseUnpin2 := make(chan struct{})
+	dp.unpinHook = func() {
+		close(inUnpin2)
+		<-releaseUnpin2
+	}
+	dp.mu.Unlock()
+
+	unpin2Done := make(chan struct{})
+	go func() {
+		defer close(unpin2Done)
+		backend.Unpin(g2)
+	}()
+	<-inUnpin2
+	backend.resetPins()
+	close(releaseUnpin2)
+	<-unpin2Done
+
+	if got := backend.pendingUnpinCount(); got != 0 {
+		t.Fatalf("dead-generation unpin re-enqueued across resetPins(): pending=%d, want 0", got)
 	}
 }

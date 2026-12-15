@@ -207,6 +207,7 @@ fn pba_port_overloading_factor_and_pcp_coexistence() {
             holder: NatHolder::Worker(0),
             egress_scope: 0,
             mint_from_zone: Some("trust"),
+            pcp_scope: None,
             excluded: None,
         })
         .expect("PCP outbound reuse");
@@ -235,6 +236,7 @@ fn pba_port_overloading_factor_and_pcp_coexistence() {
                 holder: NatHolder::Worker(0),
                 egress_scope: 0,
                 mint_from_zone: Some("trust"),
+                pcp_scope: None,
                 excluded: None,
             })
             .expect("PBA alloc under overload factor 2");
@@ -297,6 +299,7 @@ fn pba_port_overloading_factor_and_pcp_coexistence() {
             holder: NatHolder::Worker(0),
             egress_scope: 0,
             mint_from_zone: Some("trust"),
+            pcp_scope: None,
             excluded: None,
         })
         .expect("must pick a different port for same remote");
@@ -343,6 +346,7 @@ fn pba_dual_stack_ipv6_active_timeout_reload_and_ha_failover() {
             holder: NatHolder::Worker(0),
             egress_scope: 0,
             mint_from_zone: Some("trust"),
+            pcp_scope: None,
             excluded: None,
         })
         .expect("v4 PBA alloc");
@@ -367,6 +371,7 @@ fn pba_dual_stack_ipv6_active_timeout_reload_and_ha_failover() {
             holder: NatHolder::Worker(0),
             egress_scope: 0,
             mint_from_zone: Some("trust"),
+            pcp_scope: None,
             excluded: None,
         })
         .expect("v6 PBA alloc");
@@ -429,6 +434,7 @@ fn pba_dual_stack_ipv6_active_timeout_reload_and_ha_failover() {
             holder: NatHolder::Worker(0),
             egress_scope: 0,
             mint_from_zone: Some("trust"),
+            pcp_scope: None,
             excluded: None,
         })
         .expect("re-enter live v6 flow");

@@ -218,6 +218,7 @@ type SyncLease struct {
 	Opcode       uint8          `json:"opcode"`
 	Proto        uint8          `json:"proto"`
 	VRF          uint32         `json:"vrf"`
+	Rule         string         `json:"rule,omitempty"`
 	Pool         string         `json:"pool,omitempty"`
 	Nonce        Nonce          `json:"nonce"`
 	Internal     netip.AddrPort `json:"internal"`
@@ -368,6 +369,12 @@ type subKey struct {
 	addr netip.Addr
 }
 
+type expiryLoopState struct {
+	mu     sync.Mutex
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
 // Server is one RFC 6887 PCP v2 server state machine.
 // All exported methods are safe for concurrent use.
 type Server struct {
@@ -385,10 +392,7 @@ type Server struct {
 	global       bucket
 	epoch        time.Time
 	resetGen     uint64
-
-	expiryMu     sync.Mutex
-	expiryCancel context.CancelFunc
-	expiryDone   chan struct{}
+	expiryLoop   expiryLoopState
 
 	stats struct {
 		requests, announce, mapN, peer                                                  atomic.Uint64
@@ -512,6 +516,7 @@ func (s *Server) Reset(now time.Time, swap func()) int {
 // unspecified, otherwise only leases for `inside`. Resets the epoch when any
 // lease is removed so affected clients detect state loss.
 func (s *Server) Clear(inside netip.Addr, now time.Time) int {
+	s.runPreCheck(now)
 	s.mu.Lock()
 	var syncEvents []SyncEvent
 	var toUnpin []PinGrant
@@ -633,16 +638,16 @@ func (s *Server) StartExpiry(ctx context.Context, interval time.Duration, nowFn 
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	s.expiryMu.Lock()
-	if s.expiryCancel != nil {
-		s.expiryMu.Unlock()
+	s.expiryLoop.mu.Lock()
+	if s.expiryLoop.cancel != nil {
+		s.expiryLoop.mu.Unlock()
 		return
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
-	s.expiryCancel = cancel
-	s.expiryDone = done
-	s.expiryMu.Unlock()
+	s.expiryLoop.cancel = cancel
+	s.expiryLoop.done = done
+	s.expiryLoop.mu.Unlock()
 
 	go func() {
 		defer close(done)
@@ -662,12 +667,12 @@ func (s *Server) StartExpiry(ctx context.Context, interval time.Duration, nowFn 
 // StopExpiry stops the server-owned expiry ticker if running and waits for it
 // to exit (#19736).
 func (s *Server) StopExpiry() {
-	s.expiryMu.Lock()
-	cancel := s.expiryCancel
-	done := s.expiryDone
-	s.expiryCancel = nil
-	s.expiryDone = nil
-	s.expiryMu.Unlock()
+	s.expiryLoop.mu.Lock()
+	cancel := s.expiryLoop.cancel
+	done := s.expiryLoop.done
+	s.expiryLoop.cancel = nil
+	s.expiryLoop.done = nil
+	s.expiryLoop.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
@@ -739,6 +744,7 @@ func (l *lease) syncRecord(now time.Time, epoch uint32) SyncLease {
 		Opcode:       l.opcode,
 		Proto:        l.key.proto,
 		VRF:          l.key.vrf,
+		Rule:         l.rule,
 		Pool:         l.pool,
 		Nonce:        l.nonce,
 		Internal:     netip.AddrPortFrom(l.key.inAddr, l.key.inPort),

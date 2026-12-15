@@ -250,6 +250,9 @@ func (r *NATRule) EffectivePersistentNAT(cfg *Config) (*PersistentNATConfig, boo
 		return nil, false
 	}
 	pool := cfg.Security.NAT.SourcePools[r.Then.PoolName]
+	if pool != nil && pool.BlockAllocation != nil {
+		return nil, false
+	}
 	var poolCfg *PersistentNATConfig
 	if pool != nil {
 		poolCfg = pool.PersistentNAT
@@ -261,8 +264,8 @@ func (r *NATRule) EffectivePersistentNAT(cfg *Config) (*PersistentNATConfig, boo
 		}
 		return nil, false
 	}
-	if st.Invalid != "" || rulePersistentTailConflicts14626(st, poolCfg) || (pool != nil && pool.BlockAllocation != nil) {
-		if poolCfg != nil && (pool == nil || pool.BlockAllocation == nil) {
+	if st.Invalid != "" || rulePersistentTailConflicts14626(st, poolCfg) {
+		if poolCfg != nil {
 			return poolCfg, true
 		}
 		return nil, false

@@ -151,7 +151,8 @@ mod quarantine_tag;
 pub(crate) use pba::{NatLogEvent, NatLogKind, PbaBlockSyncRecord, PbaConfig};
 pub(super) use pba_bridge::LiveWriteGuard;
 pub(crate) use pcp::{
-    PcpFilter, PcpLeaseMeta, PcpPinError, PcpPinGrant, PcpPinRequest, PcpSyncRecord,
+    PcpFilter, PcpLeaseMeta, PcpOutboundScope, PcpPinError, PcpPinGrant, PcpPinRequest,
+    PcpSyncRecord,
 };
 
 #[cfg(test)]
@@ -200,13 +201,13 @@ use super::source::{PersistentNatPermit, SourceNatFlowKey};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-#[cfg(test)]
-use std::sync::RwLockWriteGuard;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::sync::{MutexGuard, RwLockReadGuard, TryLockError};
+#[cfg(test)]
+use std::sync::RwLockWriteGuard;
 
 pub(super) const NS_PER_SEC: u64 = 1_000_000_000;
 // The lease sync stream re-primes every 30s and retires a silent connection
@@ -321,10 +322,7 @@ pub(super) fn persistent_egress_scope(from_zone: &str, to_zone: &str) -> u32 {
 /// normalized key, and the literal `0` stays reserved for NAT64 BIBs,
 /// legacy/imported records and direct allocator calls whose grants share
 /// one bucket by design. Never returns 0.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
-)]
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 pub(super) fn persistent_egress_scope_v2(
     from_zone: &str,
     to_zone: &str,
@@ -380,10 +378,7 @@ pub(super) fn persistent_egress_scope_v2(
 /// control-plane helper that owns the lease-control version knows which
 /// encoding the peer used. FOLLOWUP(#15133): the coordinator-side
 /// re-encode site, once the lease-control version negotiation carries it.
-#[expect(
-    dead_code,
-    reason = "#17195: dead in every build checked (release and --tests stripped probes in docs/log/17195.md); retained deliberately, so expect fires if a caller appears and the item should then lose this attribute instead of regaining allow(dead_code)"
-)]
+#[expect(dead_code, reason = "#17195: dead in every build checked (release and --tests stripped probes in docs/log/17195.md); retained deliberately, so expect fires if a caller appears and the item should then lose this attribute instead of regaining allow(dead_code)")]
 pub(super) fn persistent_egress_scope_reencode_for_peer(_scope: u32) -> Option<u32> {
     None
 }
@@ -992,6 +987,7 @@ pub(super) struct AllocRequest<'a> {
     pub(super) holder: NatHolder,
     pub(super) egress_scope: u32,
     pub(super) mint_from_zone: Option<&'a str>,
+    pub(super) pcp_scope: Option<pcp::PcpOutboundScope<'a>>,
     /// #19244: `None` when no cross-allocator / static / NPTv6 exclusion is
     /// active, allowing `allocate_translation_locked` to keep its single-lock
     /// path; `Some` enables the unlocked-probe two-phase path so peer queries
@@ -1649,6 +1645,7 @@ impl PortAllocatorLiveState {
         key: PersistentSourceKey,
         mut lease: PersistentLease,
     ) -> Option<PersistentLease> {
+
         // A copied lease (e.g. reservation rollback snapshot) retains its
         // identity. Freshly built/imported records receive a new one here.
         if lease.incarnation == 0 {
@@ -2381,12 +2378,7 @@ impl Default for PortAllocator {
                 probe_excluded_hit: std::sync::atomic::AtomicBool::new(false),
                 has_carry_targets: std::sync::atomic::AtomicBool::new(false),
                 pcp_pinned_count: AtomicU64::new(0),
-                pba: pba::PbaEngine::new(
-                    Arc::from([] as [IpAddr; 0]),
-                    1024,
-                    65535,
-                    pba::PbaConfig::default(),
-                ),
+                pba: pba::PbaEngine::new(Arc::from([] as [IpAddr; 0]), 1024, 65535, pba::PbaConfig::default()),
                 hairpin_index: hairpin_index::HairpinReverseIndex::new(),
                 allocations_total: AtomicU64::new(0),
                 reuses_total: AtomicU64::new(0),
@@ -2482,10 +2474,7 @@ enum ReuseCount {
     /// Count the re-entry (the ordinary idempotent-reuse return).
     Counted,
     /// Record the holder only, without bumping `reuses_total`.
-    #[expect(
-        dead_code,
-        reason = "#17195: dead in every build checked (release and --tests stripped probes in docs/log/17195.md); retained deliberately, so expect fires if a caller appears and the item should then lose this attribute instead of regaining allow(dead_code)"
-    )]
+    #[expect(dead_code, reason = "#17195: dead in every build checked (release and --tests stripped probes in docs/log/17195.md); retained deliberately, so expect fires if a caller appears and the item should then lose this attribute instead of regaining allow(dead_code)")]
     Uncounted,
 }
 
@@ -2502,12 +2491,7 @@ pub(crate) enum PersistentInbound {
 }
 impl PortAllocator {
     pub(crate) fn new(num_addresses: usize, port_low: u16, port_high: u16) -> Self {
-        Self::new_with_pba(
-            num_addresses,
-            port_low,
-            port_high,
-            pba::PbaConfig::default(),
-        )
+        Self::new_with_pba(num_addresses, port_low, port_high, pba::PbaConfig::default())
     }
 
     pub(crate) fn new_with_pba_ips(
@@ -2613,7 +2597,9 @@ impl PortAllocator {
     }
     /// #16017: current permit epoch (1 before first reuse sync).
     pub(crate) fn persistent_permit_epoch(&self) -> u64 {
-        self.shared.persistent_permit_epoch.load(Ordering::Relaxed)
+        self.shared
+            .persistent_permit_epoch
+            .load(Ordering::Relaxed)
     }
     /// #16017: allocate the next permit epoch for a reused allocator.
     pub(crate) fn next_persistent_permit_epoch(&self) -> u64 {
@@ -2692,13 +2678,8 @@ impl PortAllocator {
     pub(super) fn debug_live_lock_contended_total(&self) -> u64 {
         // Legacy test seam: the summed contended total across both
         // counted domains (flow-shard + live-write).
-        self.shared
-            .flow_shard_lock_contended
-            .load(Ordering::Relaxed)
-            + self
-                .shared
-                .live_write_lock_contended
-                .load(Ordering::Relaxed)
+        self.shared.flow_shard_lock_contended.load(Ordering::Relaxed)
+            + self.shared.live_write_lock_contended.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -2743,10 +2724,7 @@ impl PortAllocator {
     /// zone-pair lookup below collapsed that to UNSCOPED (any grant bucket
     /// admits), widening a strict sibling's `target-host-port` binding to
     /// `any-remote-host` when the two share one pool.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
-    )]
+    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
     pub(crate) fn persistent_inbound_lookup_for_rule(
         &self,
         protocol: u8,
@@ -2785,10 +2763,7 @@ impl PortAllocator {
     /// lease key is a plain key copy; holding it is the caller's
     /// separate `acquire_persistent_inbound*` step, which the verdict
     /// path never performs.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
-    )]
+    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
     pub(crate) fn persistent_inbound_peek_for_rule(
         &self,
         protocol: u8,
@@ -2830,10 +2805,7 @@ impl PortAllocator {
     /// callers (the Stage-11 verdict) use it; the committed-install
     /// path keeps the counting entry point so its telemetry is
     /// unchanged.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
-    )]
+    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
     fn persistent_inbound_peek_scoped_for_rule(
         &self,
         protocol: u8,
@@ -2861,10 +2833,7 @@ impl PortAllocator {
         )
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
-    )]
+    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
     fn persistent_inbound_lookup_scoped_for_rule(
         &self,
         protocol: u8,
@@ -2892,10 +2861,7 @@ impl PortAllocator {
         )
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
-    )]
+    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
     fn persistent_inbound_lookup_scoped_for_rule_locked(
         &self,
         live: &PortAllocatorLiveState,
@@ -2947,8 +2913,8 @@ impl PortAllocator {
                     // Enforce rule/zone/source-prefix/scope isolation so a PCP
                     // pin cannot be hijacked from another zone, rule, or tenant.
                     if !rule.matches_pcp_inbound_rule(ingress_zone, key.src_ip)
-                        || !meta.permits_rule(rule)
                         || !meta.permits_scope(arrival_scope, ingress_zone)
+                        || !meta.permits_rule(rule)
                     {
                         continue;
                     }
@@ -3516,11 +3482,7 @@ impl PortAllocator {
             if !live.carry_targets.is_empty() {
                 let cleared_keys: Vec<PersistentSourceKey> =
                     leases.iter().map(|(key, _)| *key).collect();
-                self.propagate_carry_clear_persistent_leases_locked(
-                    &mut live,
-                    &cleared_keys,
-                    now_ns,
-                );
+                self.propagate_carry_clear_persistent_leases_locked(&mut live, &cleared_keys, now_ns);
             }
             (count, freed)
         };
@@ -3583,11 +3545,7 @@ impl PortAllocator {
             }
             self.sync_pcp_pinned_count_locked(&live);
             if !live.carry_targets.is_empty() {
-                self.propagate_carry_clear_persistent_leases_locked(
-                    &mut live,
-                    cleared_keys,
-                    now_ns,
-                );
+                self.propagate_carry_clear_persistent_leases_locked(&mut live, cleared_keys, now_ns);
             }
             freed
         };
@@ -3871,7 +3829,11 @@ impl PortAllocator {
     #[cfg(test)]
     pub(super) fn debug_recycle_ring_len(&self, addr_index: usize) -> usize {
         match self.shared.occupancy.get(addr_index) {
-            Some(occ) => occ.recycle.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            Some(occ) => occ
+                .recycle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
             None => 0,
         }
     }
@@ -4413,6 +4375,7 @@ impl PortAllocator {
             req.persistent.as_ref().map(|p| p.timeout_ns).unwrap_or(0),
             req.now_ns,
             req.mint_from_zone,
+            req.pcp_scope,
             req.holder,
             req.egress_scope,
             req.excluded,
@@ -4433,10 +4396,7 @@ impl PortAllocator {
     /// directly so the persistent-admission epilogue stays single-sourced;
     /// this wrapper exists only to keep the ~70 test call sites terse.
     #[cfg(test)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
-    )]
+    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
     pub(super) fn allocate_translation(
         &self,
         flow: SourceNatFlowKey,
@@ -4465,6 +4425,7 @@ impl PortAllocator {
             holder,
             egress_scope,
             mint_from_zone: None,
+            pcp_scope: None,
             excluded: None,
         })
     }
@@ -4473,10 +4434,7 @@ impl PortAllocator {
     /// and no zone. Production NAT64 mint goes through `allocate`
     /// directly (see `allocate_nat64_pool_port_excluding`).
     #[cfg(test)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
-    )]
+    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
     pub(super) fn allocate_translation_with_exclusions(
         &self,
         flow: SourceNatFlowKey,
@@ -4506,6 +4464,7 @@ impl PortAllocator {
             holder,
             egress_scope,
             mint_from_zone: None,
+            pcp_scope: None,
             excluded: Some(excluded),
         })
     }
@@ -4522,6 +4481,7 @@ impl PortAllocator {
         persistent_nat_timeout_ns: u64,
         now_ns: u64,
         mint_from_zone: Option<&str>,
+        pcp_scope: Option<pcp::PcpOutboundScope<'_>>,
         // #6522: the worker performing this LOCAL allocation, so the record
         // it inserts already names its own holder before any sibling replica
         // reserves against it. `NatHolder::Untracked` reproduces the
@@ -4550,7 +4510,7 @@ impl PortAllocator {
         // #19581 C5: check active `#19582` PCP pin before routing to PBA.
         if self.shared.pba.is_enabled()
             && !persistent_nat
-            && !self.has_active_pcp_pin_for_flow(&flow, now_ns)
+            && !self.has_active_pcp_pin_for_flow(&flow, pcp_scope, now_ns)
         {
             return self.allocate_pba_translation(
                 flow,
@@ -4626,12 +4586,7 @@ impl PortAllocator {
                             self.shared
                                 .live_write_lock_contended
                                 .fetch_add(1, Ordering::Relaxed);
-                            self.free_unpublished_ports(
-                                abs,
-                                Some(port),
-                                &mut rejected_ports,
-                                now_ns,
-                            );
+                            self.free_unpublished_ports(abs, Some(port), &mut rejected_ports, now_ns);
                             break 'addresses;
                         }
                     };
@@ -4685,17 +4640,17 @@ impl PortAllocator {
                             self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
                             drop(__shard);
                             drop(live);
-                            self.free_unpublished_ports(
-                                abs,
-                                Some(port),
-                                &mut rejected_ports,
-                                now_ns,
-                            );
+                            self.free_unpublished_ports(abs, Some(port), &mut rejected_ports, now_ns);
                             return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
                         }
                         drop(__shard);
                         if let Err(kind) = self.try_propagate_carry_mint_locked(
-                            &mut live, flow, new_alloc, holder, None, now_ns,
+                            &mut live,
+                            flow,
+                            new_alloc,
+                            holder,
+                            None,
+                            now_ns,
                         ) {
                             self.shared.flows.unadmit_one();
                             drop(live);
@@ -4735,12 +4690,7 @@ impl PortAllocator {
                             self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
                             drop(__shard);
                             drop(live);
-                            self.free_unpublished_ports(
-                                abs,
-                                Some(port),
-                                &mut rejected_ports,
-                                now_ns,
-                            );
+                            self.free_unpublished_ports(abs, Some(port), &mut rejected_ports, now_ns);
                             return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
                         }
                         live.record_pat_owner(&flow, translated);
@@ -4773,20 +4723,14 @@ impl PortAllocator {
             holder,
             egress_scope,
             mint_from_zone,
+            pcp_scope,
             excluded,
         );
-        if matches!(
-            res,
-            Err(super::source::SourceNatFailureReason::AllocatorExhausted)
-        ) && !persistent_nat
+        if matches!(res, Err(super::source::SourceNatFailureReason::AllocatorExhausted))
+            && !persistent_nat
             && !self.has_pcp_pins()
             && let Some(reused) = self.try_allocate_overloaded_pat(
-                flow,
-                family_addresses,
-                family_offset,
-                now_ns,
-                holder,
-                excluded,
+                flow, family_addresses, family_offset, now_ns, holder, excluded,
             )
         {
             return Ok(reused);
@@ -4888,10 +4832,7 @@ impl PortAllocator {
     ///     then drops both guards; Phase 2 selects the round-robin start
     ///     address, claims candidate ports completely unlocked, and re-acquires
     ///     `live -> shard` to atomically re-verify and publish.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
-    )]
+    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
     fn allocate_translation_locked(
         &self,
         flow: SourceNatFlowKey,
@@ -4911,6 +4852,7 @@ impl PortAllocator {
         holder: NatHolder,
         egress_scope: u32,
         mint_from_zone: Option<&str>,
+        pcp_scope: Option<pcp::PcpOutboundScope<'_>>,
         excluded: Option<&dyn Fn(usize, u16) -> bool>,
     ) -> Result<TranslatedTuple, super::source::SourceNatFailureReason> {
         let family_len = family_addresses.len();
@@ -5047,6 +4989,7 @@ impl PortAllocator {
                     now_ns,
                     holder,
                     !persistent_nat,
+                    pcp_scope,
                 ) {
                     return res;
                 }
@@ -5328,6 +5271,7 @@ impl PortAllocator {
                     now_ns,
                     holder,
                     !persistent_nat,
+                    pcp_scope,
                 ) {
                     return res;
                 }
@@ -5567,12 +5511,7 @@ impl PortAllocator {
                         if !self.shared.flows.admit_one(self.shared.max_tracked_flows) {
                             drop(__shard);
                             drop(live);
-                            self.free_unpublished_ports(
-                                abs,
-                                Some(port),
-                                &mut rejected_ports,
-                                now_ns,
-                            );
+                            self.free_unpublished_ports(abs, Some(port), &mut rejected_ports, now_ns);
                             self.shared.exhaustion_total.fetch_add(1, Ordering::Relaxed);
                             return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
                         }
@@ -5757,12 +5696,7 @@ impl PortAllocator {
                                 continue 'ports;
                             }
                             carry_link::CarryContention::Terminal => {
-                                self.free_unpublished_ports(
-                                    abs,
-                                    Some(port),
-                                    &mut rejected_ports,
-                                    now_ns,
-                                );
+                                self.free_unpublished_ports(abs, Some(port), &mut rejected_ports, now_ns);
                                 break 'ports;
                             }
                         }
@@ -5825,7 +5759,9 @@ impl PortAllocator {
                 // A revoked idle shell retires before a fresh same-key
                 // insert can overwrite its only ownership record
                 // (#17028: shared retire; clocked free preserved).
-                if let Some(retired) = lease_table::retire_idle_lease_locked(live, &key) {
+                if let Some(retired) =
+                    lease_table::retire_idle_lease_locked(live, &key)
+                {
                     if let Some((addr_index, port)) = retired.freed_port {
                         self.free_persistent_lease_port_at(addr_index, port, key.protocol, now_ns);
                     }
@@ -5904,9 +5840,11 @@ impl PortAllocator {
                 live.record_pat_owner(&flow, translated);
                 self.shared.reuses_total.fetch_add(1, Ordering::Relaxed);
                 return LeaseReuse::Reused(translated);
+
             }
             Some(lease)
-                if lease.address_only && (lease.active_flows > 0 || lease.inbound_flows > 0) =>
+                if lease.address_only
+                    && (lease.active_flows > 0 || lease.inbound_flows > 0) =>
             {
                 // #9536: leave the live address-only lease standing;
                 // the caller serves this flow unpinned.
@@ -5949,7 +5887,8 @@ impl PortAllocator {
         key: PersistentSourceKey,
         now_ns: u64,
     ) -> bool {
-        let Some(retired) = lease_table::reclaim_expired_idle_lease_locked(live, key, now_ns)
+        let Some(retired) =
+            lease_table::reclaim_expired_idle_lease_locked(live, key, now_ns)
         else {
             return false;
         };
@@ -6118,7 +6057,8 @@ impl PortAllocator {
                         );
                     }
                 }
-                UnlinkPortQuarantine::StampAt(_) | UnlinkPortQuarantine::GenerationTeardown => {
+                UnlinkPortQuarantine::StampAt(_)
+                | UnlinkPortQuarantine::GenerationTeardown => {
                     self.free_unstamped_translated_port_at(
                         existing.addr_index,
                         existing.translated.port,
@@ -6294,13 +6234,7 @@ impl PortAllocator {
                 }
                 return false;
             }
-            self.unlink_live_allocation_locked(
-                &mut live,
-                &mut __shard,
-                &flow,
-                existing,
-                UnlinkPortQuarantine::StampAt(now_ns),
-            );
+            self.unlink_live_allocation_locked(&mut live, &mut __shard, &flow, existing, UnlinkPortQuarantine::StampAt(now_ns));
             live.gc_counter = live.gc_counter.wrapping_add(1);
             let run_gc = live.gc_counter % GC_PERIOD == 0;
             drop(__shard);
@@ -6337,13 +6271,7 @@ impl PortAllocator {
             }
             return false;
         }
-        self.unlink_live_allocation_locked(
-            &mut live,
-            &mut __shard,
-            &flow,
-            existing,
-            UnlinkPortQuarantine::StampAt(now_ns),
-        );
+        self.unlink_live_allocation_locked(&mut live, &mut __shard, &flow, existing, UnlinkPortQuarantine::StampAt(now_ns));
         // Q2 ownership transfers only on the ordinary final-holder release.
         // Keep this out of the shared completion helper: stale-tuple eviction
         // and worker retirement also use that helper but are not local proof.
@@ -6513,12 +6441,7 @@ impl PortAllocator {
             freed += 1;
         }
         if !live.carry_targets.is_empty() {
-            self.propagate_carry_retire_worker_locked(
-                &mut live,
-                worker_id,
-                now_ns,
-                port_quarantine,
-            );
+            self.propagate_carry_retire_worker_locked(&mut live, worker_id, now_ns, port_quarantine);
         }
         freed
     }
@@ -6555,10 +6478,7 @@ impl PortAllocator {
         )
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "#19314: internal locked rollback seam shared with strict carry rollback"
-    )]
+    #[expect(clippy::too_many_arguments, reason = "#19314: internal locked rollback seam shared with strict carry rollback")]
     fn rollback_flow_matching_mode_locked(
         &self,
         live: &mut PortAllocatorLiveState,
@@ -6848,8 +6768,8 @@ impl PortAllocator {
             };
             if !live.carry_targets.is_empty() {
                 drop(__shard);
-                if let Err(kind) = self
-                    .try_propagate_carry_mint_locked(&mut live, flow, new_alloc, holder, None, 0)
+                if let Err(kind) =
+                    self.try_propagate_carry_mint_locked(&mut live, flow, new_alloc, holder, None, 0)
                 {
                     self.shared.flows.unadmit_one();
                     drop(live);
@@ -6867,9 +6787,7 @@ impl PortAllocator {
                 }
                 __shard = self.shared.flows.get_mut_shard(&flow);
             }
-            self.shared
-                .flows
-                .insert_in_shard(&mut __shard, flow, new_alloc);
+            self.shared.flows.insert_in_shard(&mut __shard, flow, new_alloc);
             drop(__shard);
             live.record_pat_owner(&flow, translated);
             self.shared
@@ -7224,7 +7142,12 @@ impl PortAllocator {
                 lease_table::reclaim_expired_idle_lease_locked(&mut live, bib_key, now_ns)
             {
                 if let Some((addr_index, port)) = retired.freed_port {
-                    self.free_persistent_lease_port_at(addr_index, port, bib_key.protocol, now_ns);
+                    self.free_persistent_lease_port_at(
+                        addr_index,
+                        port,
+                        bib_key.protocol,
+                        now_ns,
+                    );
                 }
             }
             if let Some(lease) = live.persistent_by_source.get(&bib_key).copied() {
@@ -7387,9 +7310,7 @@ impl PortAllocator {
                     pcp_pinned: false,
                 },
             );
-            self.shared
-                .flows
-                .insert_in_shard(&mut __shard, flow, new_alloc);
+            self.shared.flows.insert_in_shard(&mut __shard, flow, new_alloc);
             // #15948 (H31-03): a freshly minted BIB is ACTIVE
             // (active_flows=1); it must not enter the idle-expiry index.
             // release/rollback re-arms the index when the last flow
@@ -7703,11 +7624,9 @@ impl PortAllocator {
                         alloc.translated,
                         new_index,
                         true,
-                        Some(
-                            super::idle_lease_sync_8121::DeterministicPortedIdentity::V6(
-                                new_params,
-                            ),
-                        ),
+                        Some(super::idle_lease_sync_8121::DeterministicPortedIdentity::V6(
+                            new_params,
+                        )),
                         now_ns,
                         NatHolder::Untracked,
                         Some((bib_key, timeout_ns)),
@@ -8143,10 +8062,7 @@ impl PortAllocator {
     /// configured. When `capture_previous_holders` is true, the incumbent mask
     /// is captured by `capture_and_replace` while the same live-state guard
     /// remains held through eviction and installation.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
-    )]
+    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
     pub(super) fn reserve_flow_maybe_persistent_with_identity(
         &self,
         flow: SourceNatFlowKey,
@@ -8180,10 +8096,7 @@ impl PortAllocator {
         .is_ok()
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "#19314: internal carry-target reserve seam"
-    )]
+    #[expect(clippy::too_many_arguments, reason = "#19314: internal carry-target reserve seam")]
     fn reserve_flow_maybe_persistent_with_carry(
         &self,
         flow: SourceNatFlowKey,
@@ -8284,10 +8197,7 @@ impl PortAllocator {
     /// absent (e.g., fresh allocator after remove-then-restore or
     /// narrow-then-widen), and fails closed if another flow or a newer
     /// different-tuple incarnation already owns it.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
-    )]
+    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
     pub(super) fn reserve_flow_for_revalidation(
         &self,
         flow: SourceNatFlowKey,
@@ -8320,10 +8230,7 @@ impl PortAllocator {
 
     /// #19313: deterministic-identity twin of
     /// [`Self::reserve_flow_for_revalidation`] for NAT64 revalidation.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
-    )]
+    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
     pub(super) fn reserve_flow_for_revalidation_with_identity(
         &self,
         flow: SourceNatFlowKey,
@@ -8387,10 +8294,7 @@ impl PortAllocator {
         .is_ok()
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
-    )]
+    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
     fn reserve_flow_maybe_persistent_inner(
         &self,
         flow: SourceNatFlowKey,
@@ -8910,7 +8814,12 @@ impl PortAllocator {
         let mut live_guard = live.into_live();
         if !live_guard.carry_targets.is_empty() {
             if let Some(displaced) = existing {
-                self.propagate_carry_release_mask_locked(&mut live_guard, flow, displaced, now_ns);
+                self.propagate_carry_release_mask_locked(
+                    &mut live_guard,
+                    flow,
+                    displaced,
+                    now_ns,
+                );
             }
             match carry_propagation {
                 carry_link::CarryPropagation::BestEffort => {
@@ -8924,7 +8833,8 @@ impl PortAllocator {
                     );
                 }
                 carry_link::CarryPropagation::Strict => {
-                    let pinfo = carry_link::resolve_carry_persistent_info(&live_guard, new_alloc);
+                    let pinfo =
+                        carry_link::resolve_carry_persistent_info(&live_guard, new_alloc);
                     if let Err(kind) = self.try_propagate_carry_mint_locked(
                         &mut live_guard,
                         flow,
@@ -9053,10 +8963,7 @@ impl PortAllocator {
         .map(|(translated, _)| translated)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "#19314: internal carry-target address-only reserve seam"
-    )]
+    #[expect(clippy::too_many_arguments, reason = "#19314: internal carry-target address-only reserve seam")]
     fn reserve_address_only_maybe_persistent_with_carry(
         &self,
         flow: SourceNatFlowKey,
@@ -9071,8 +8978,7 @@ impl PortAllocator {
         previous_snapshot: &mut Option<SourceNatReservationSnapshot>,
         carry_propagation: carry_link::CarryPropagation,
         out_terminal: Option<&mut bool>,
-    ) -> Result<(TranslatedTuple, RevalidationReserveResult), super::source::SourceNatFailureReason>
-    {
+    ) -> Result<(TranslatedTuple, RevalidationReserveResult), super::source::SourceNatFailureReason> {
         self.reserve_address_only_maybe_persistent_inner(
             flow,
             translated_ip,
@@ -9147,8 +9053,7 @@ impl PortAllocator {
         now_ns: u64,
         holder: NatHolder,
         persistent: Option<(PersistentSourceKey, u64)>,
-    ) -> Result<(TranslatedTuple, RevalidationReserveResult), super::source::SourceNatFailureReason>
-    {
+    ) -> Result<(TranslatedTuple, RevalidationReserveResult), super::source::SourceNatFailureReason> {
         let mut previous_snapshot = None;
         self.reserve_address_only_maybe_persistent_inner(
             flow,
@@ -9166,10 +9071,7 @@ impl PortAllocator {
         )
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
-    )]
+    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
     fn reserve_address_only_maybe_persistent_inner(
         &self,
         flow: SourceNatFlowKey,
@@ -9184,8 +9086,7 @@ impl PortAllocator {
         previous_snapshot: &mut Option<SourceNatReservationSnapshot>,
         carry_propagation: carry_link::CarryPropagation,
         mut out_terminal: Option<&mut bool>,
-    ) -> Result<(TranslatedTuple, RevalidationReserveResult), super::source::SourceNatFailureReason>
-    {
+    ) -> Result<(TranslatedTuple, RevalidationReserveResult), super::source::SourceNatFailureReason> {
         let translated = TranslatedTuple {
             ip: translated_ip,
             // Port-bearing protocols preserve their source port; a port-less
@@ -9520,7 +9421,8 @@ impl PortAllocator {
                     );
                 }
                 carry_link::CarryPropagation::Strict => {
-                    let pinfo = carry_link::resolve_carry_persistent_info(&live_guard, new_alloc);
+                    let pinfo =
+                        carry_link::resolve_carry_persistent_info(&live_guard, new_alloc);
                     if let Err(kind) = self.try_propagate_carry_mint_locked(
                         &mut live_guard,
                         flow,
@@ -9925,10 +9827,7 @@ impl PortAllocator {
         .1
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
-    )]
+    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
     fn reserve_interface_identity_inner(
         &self,
         flow: SourceNatFlowKey,
@@ -10249,8 +10148,8 @@ impl PortAllocator {
                     return Err(super::source::SourceNatFailureReason::AllocatorExhausted);
                 }
                 drop(__shard);
-                if let Err(kind) = self
-                    .try_propagate_carry_mint_locked(&mut live, flow, new_alloc, holder, None, 0)
+                if let Err(kind) =
+                    self.try_propagate_carry_mint_locked(&mut live, flow, new_alloc, holder, None, 0)
                 {
                     self.shared.flows.unadmit_one();
                     match kind {
@@ -10332,10 +10231,7 @@ impl PortAllocator {
     /// `address-persistent` pool (the address is a pure function of the source)
     /// and an EXISTING lease (the address is pinned by `persistent-nat` for the
     /// permit scope's lifetime). A blanket fallback would break both.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
-    )]
+    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
     pub(super) fn reserve_address_only_persistent(
         &self,
         flow: SourceNatFlowKey,
@@ -10369,10 +10265,7 @@ impl PortAllocator {
         )
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
-    )]
+    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
     pub(super) fn reserve_address_only_persistent_with_zones(
         &self,
         flow: SourceNatFlowKey,

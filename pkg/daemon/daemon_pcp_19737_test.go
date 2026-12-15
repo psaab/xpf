@@ -167,3 +167,71 @@ func TestDaemonPCPResetsLeasesTokensAndEpochOnHelperStateLoss19737(t *testing.T)
 		t.Fatalf("leases after async helper crash callback = %d, want 0", got)
 	}
 }
+
+func TestDaemonPCPReconcileHelperGenerationIgnoresStaleConcurrentSample19737(t *testing.T) {
+	dp := &genFencedPCPDataplane{}
+	dp.gen.Store(1)
+	d := &Daemon{}
+	d.pcpBackend = newDaemonPCPBackend(func() pcpDataplaneClient { return dp })
+	d.pcpBackend.updateConfig(&config.Config{
+		Security: config.SecurityConfig{
+			NAT: config.NATConfig{
+				SourcePools: map[string]*config.NATPool{
+					"cgnat": {Name: "cgnat", Addresses: []string{"198.51.100.10/32"}},
+				},
+				Source: []*config.NATRuleSet{
+					{
+						Name:     "rs1",
+						FromZone: "trust",
+						ToZone:   "untrust",
+						Rules: []*config.NATRule{{
+							Name:  "r1",
+							Match: config.NATMatch{SourceAddress: "100.64.0.0/24"},
+							Then:  config.NATThen{Type: config.NATSource, PoolName: "cgnat"},
+						}},
+					},
+				},
+			},
+		},
+	}, map[uint16]pcpInsideMeta{10: {configName: "ge-0/0/1.0", devName: "ge-0-0-1", zone: "trust"}})
+	d.pcpSrv = pcp.New(pcp.DefaultConfig(), d.pcpBackend, time.Now())
+	d.pcpBackend.trackedHelperGen.Store(1)
+
+	// Hold genMu so a concurrent reconciler stalls after observing gen=1 != 2,
+	// then advance helper to gen=2 and install a live gen-2 lease.
+	d.pcpBackend.genMu.Lock()
+	dp.gen.Store(2)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.pcpBackend.reconcileHelperGeneration(d.pcpSrv, time.Now())
+	}()
+
+	// Advance trackedHelperGen to 2 and create a gen-2 lease before releasing genMu.
+	d.pcpBackend.trackedHelperGen.Store(2)
+	sub := netip.MustParseAddr("100.64.0.10")
+	req := &pcp.Request{
+		Version:      pcp.Version,
+		Opcode:       pcp.OpMap,
+		Lifetime:     300,
+		ClientIP:     sub,
+		Nonce:        pcp.Nonce{5, 6, 7, 8},
+		Protocol:     17,
+		InternalPort: 5060,
+	}
+	respBytes := d.pcpSrv.Handle(time.Now(), pcp.EncodeRequest(req), netip.AddrPortFrom(sub, 55000), 10)
+	resp, _, err := pcp.DecodeResponse(respBytes)
+	if err != nil || resp.Result != pcp.ResultSuccess {
+		d.pcpBackend.genMu.Unlock()
+		t.Fatalf("gen2 MAP = %+v err=%v", resp, err)
+	}
+	d.pcpBackend.genMu.Unlock()
+	<-done
+
+	if got := d.pcpBackend.trackedHelperGen.Load(); got != 2 {
+		t.Fatalf("trackedHelperGen regressed to %d, want 2", got)
+	}
+	if got := len(d.pcpSrv.Leases()); got != 1 {
+		t.Fatalf("stale concurrent reconciler wiped live gen-2 lease: leases=%d, want 1", got)
+	}
+}

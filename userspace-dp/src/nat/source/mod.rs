@@ -46,8 +46,8 @@ pub(crate) use lease_note_7560::dropped_persistent_lease_note;
 
 use super::allocator::{
     AllocRequest, DeterministicV4, DeterministicV6, InterfaceDomainReserve, NS_PER_SEC, NatHolder,
-    PbaConfig, PersistentParams, PersistentSourceKey, PoolAddressFamily, PortAllocator,
-    TranslatedTuple, DETERMINISTIC_NAT64_BIB_TIMEOUT_NS, deterministic_indices_v4,
+    PbaConfig, PcpOutboundScope, PersistentParams, PersistentSourceKey, PoolAddressFamily,
+    PortAllocator, TranslatedTuple, DETERMINISTIC_NAT64_BIB_TIMEOUT_NS, deterministic_indices_v4,
     persistent_egress_scope_v2,
 };
 use super::iface_registry::InterfaceNatAllocators;

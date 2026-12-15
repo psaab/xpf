@@ -221,7 +221,15 @@ fn reject_peer_owned_address_only_identity(
     holder: NatHolder,
     iface_allocs: Option<&InterfaceNatAllocators>,
 ) -> Option<SourceNatLookup> {
-    reject_peer_owned_address_only_identity_zoned(rule, flow, translated, now_ns, holder, iface_allocs, None)
+    reject_peer_owned_address_only_identity_zoned(
+        rule,
+        flow,
+        translated,
+        now_ns,
+        holder,
+        iface_allocs,
+        None,
+    )
 }
 
 fn reject_peer_owned_address_only_identity_zoned(
@@ -304,7 +312,10 @@ fn reject_peer_owned_identity_zoned(
 }
 
 #[cfg(test)]
-#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
+)]
 pub(crate) fn match_source_nat(
     // #6751: threaded for signature symmetry with the tuple entry point. This
     // wrapper supplies NO L4 tuple, so it always takes the `tuple_unknown`
@@ -338,7 +349,10 @@ pub(crate) fn match_source_nat(
 }
 
 #[cfg(test)]
-#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
+)]
 pub(crate) fn match_source_nat_result(
     // #6751: see `match_source_nat` — probe-pure, threaded for symmetry.
     iface_allocs: &InterfaceNatAllocators,
@@ -396,7 +410,10 @@ pub(crate) fn match_source_nat_result(
 /// rides out via this out-parameter rather than a new enum payload — the
 /// least-invasive shape. The cold-path commit site clones the captured
 /// `Arc` and increments it once per committed translated flow.
-#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
+)]
 pub(crate) fn match_source_nat_result_for_tuple(
     iface_allocs: &InterfaceNatAllocators,
     rules: &[SourceNatRule],
@@ -438,7 +455,10 @@ pub(crate) fn match_source_nat_result_for_tuple(
     )
 }
 
-#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
+)]
 pub(crate) fn match_source_nat_result_for_tuple_with_icmp(
     iface_allocs: &InterfaceNatAllocators,
     rules: &[SourceNatRule],
@@ -490,7 +510,10 @@ pub(crate) fn match_source_nat_result_for_tuple_with_icmp(
     out
 }
 
-#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
+)]
 fn match_source_nat_result_for_tuple_inner(
     // #6751: the node-lifetime interface-mode identity registry. Interface
     // SNAT has no pool to allocate from, so this is where its translated
@@ -754,19 +777,20 @@ fn match_source_nat_result_for_tuple_inner(
                 // refuses — fail closed like the peer check below.
                 let peer_owned = interface_static_covers(rule, rules, rewrite_src)
                     || super::nat64_ports::peer_owns_for_interface(
-                    rule.iface_overlap_owners.as_deref(),
-                    &alloc,
-                    flow,
-                    cand,
-                ) || rules.iter().any(|r| {
-                    r.overlap_owners.is_some()
-                        && super::nat64_ports::peer_owns_for_interface(
-                            r.overlap_owners.as_deref(),
-                            &alloc,
-                            flow,
-                            cand,
-                        )
-                });
+                        rule.iface_overlap_owners.as_deref(),
+                        &alloc,
+                        flow,
+                        cand,
+                    )
+                    || rules.iter().any(|r| {
+                        r.overlap_owners.is_some()
+                            && super::nat64_ports::peer_owns_for_interface(
+                                r.overlap_owners.as_deref(),
+                                &alloc,
+                                flow,
+                                cand,
+                            )
+                    });
                 if peer_owned {
                     crate::nat::INTERFACE_SNAT_IDENTITY_EXHAUSTION.fetch_add(1, Ordering::Relaxed);
                     return SourceNatLookup::Unavailable(SourceNatFailure::for_rule(
@@ -808,23 +832,23 @@ fn match_source_nat_result_for_tuple_inner(
                 // the allocator lands exactly there — the post-mint
                 // recheck below then refuses).
                 interface_static_owns_at(rule, rules, rewrite_src, port) || {
-                let cand = TranslatedTuple {
-                    ip: rewrite_src,
-                    port,
-                };
-                super::nat64_ports::peer_owns_for_interface(
-                    owners_combined.as_deref(),
-                    &alloc,
-                    flow,
-                    cand,
-                ) || rules.iter().any(|r| {
+                    let cand = TranslatedTuple {
+                        ip: rewrite_src,
+                        port,
+                    };
                     super::nat64_ports::peer_owns_for_interface(
-                        r.overlap_owners.as_deref(),
+                        owners_combined.as_deref(),
                         &alloc,
                         flow,
                         cand,
-                    )
-                })
+                    ) || rules.iter().any(|r| {
+                        super::nat64_ports::peer_owns_for_interface(
+                            r.overlap_owners.as_deref(),
+                            &alloc,
+                            flow,
+                            cand,
+                        )
+                    })
                 }
             };
             let must_pat = peer_owns(flow.src_port);
@@ -1282,6 +1306,11 @@ fn match_source_nat_result_for_tuple_inner(
                     holder,
                     egress_scope: flow_egress_scope,
                     mint_from_zone: Some(from_zone),
+                    pcp_scope: Some(PcpOutboundScope {
+                        to_zone,
+                        rule_set: &rule.rule_set,
+                        rule_name: &rule.name,
+                    }),
                     excluded: rule_has_pat_exclusions(rule, iface_allocs)
                         .then_some(&v4_excluded as &dyn Fn(usize, u16) -> bool),
                 }) {
@@ -1475,6 +1504,11 @@ fn match_source_nat_result_for_tuple_inner(
                     holder,
                     egress_scope: flow_egress_scope,
                     mint_from_zone: Some(from_zone),
+                    pcp_scope: Some(PcpOutboundScope {
+                        to_zone,
+                        rule_set: &rule.rule_set,
+                        rule_name: &rule.name,
+                    }),
                     excluded: rule_has_pat_exclusions(rule, iface_allocs)
                         .then_some(&v6_excluded as &dyn Fn(usize, u16) -> bool),
                 }) {
@@ -1771,6 +1805,11 @@ pub(crate) fn match_source_nat_for_single_rule(
                     holder,
                     egress_scope,
                     mint_from_zone,
+                    pcp_scope: Some(PcpOutboundScope {
+                        to_zone: &rule.to_zone,
+                        rule_set: &rule.rule_set,
+                        rule_name: &rule.name,
+                    }),
                     excluded: rule_has_pat_exclusions(rule, iface_allocs)
                         .then_some(&v4_excluded as &dyn Fn(usize, u16) -> bool),
                 })
@@ -1867,6 +1906,11 @@ pub(crate) fn match_source_nat_for_single_rule(
                     holder,
                     egress_scope,
                     mint_from_zone,
+                    pcp_scope: Some(PcpOutboundScope {
+                        to_zone: &rule.to_zone,
+                        rule_set: &rule.rule_set,
+                        rule_name: &rule.name,
+                    }),
                     excluded: rule_has_pat_exclusions(rule, iface_allocs)
                         .then_some(&v6_excluded as &dyn Fn(usize, u16) -> bool),
                 })

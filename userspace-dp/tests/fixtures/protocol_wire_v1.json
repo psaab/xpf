@@ -1608,6 +1608,7 @@
       }
     ],
     "pcp_unpin": {
+      "expected_incarnation": 7,
       "internal_ip": "100.64.0.10",
       "internal_port": 5060,
       "nonce": [
@@ -4655,6 +4656,7 @@
     "translated_port": 45000
   },
   "pcp_unpin_control_request": {
+    "expected_incarnation": 7,
     "internal_ip": "100.64.0.10",
     "internal_port": 5060,
     "nonce": [

@@ -592,7 +592,12 @@ const (
 	// v89 -> v90 (#19576): native RFC 7348 VXLAN overlay encap/decap, PMTU,
 	// and BGP EVPN FDB (BridgeDomainSnapshot.VXLAN, ProcessStatus.VxlanStats,
 	// ControlRequest.EvpnDomains, ControlResponse.{VxlanVteps,EvpnEntries}).
-	ProtocolVersion = 90
+	//
+	// v90 -> v91 (#19734): SourceNATRuleSnapshot carries `rule_set` on the wire
+	// so the helper binds shared-pool PCP grants to their originating
+	// `<rule_set>/<name>` selector and outside zone rather than the first rule
+	// referencing the pool. Exact equality fences v90 helpers that ignore it.
+	ProtocolVersion = 91
 
 	// MinProtocolMultiZoneScopedPolicy is the FIRST snapshot protocol version
 	// that can represent a multi-zone scoped global policy — the plural

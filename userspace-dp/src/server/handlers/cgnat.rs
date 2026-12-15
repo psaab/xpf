@@ -235,4 +235,85 @@ mod tests {
         let slightly_ahead = mono_now + 200_000;
         assert_eq!(clock.to_wall_clock_ns(slightly_ahead), wall_now + 200_000);
     }
+
+    #[test]
+    fn cgnat_handlers_wire_plumbing_pba_import_and_interim_paging() {
+        use crate::SourceNATRuleSnapshot;
+        use crate::afxdp::Coordinator;
+        use crate::nat::parse_source_nat_rules;
+
+        let ok_resp = || ControlResponse {
+            ok: true,
+            ..Default::default()
+        };
+
+        let mut coord = Coordinator::new();
+        let snaps = vec![SourceNATRuleSnapshot {
+            rule_set: "rs-cgnat".into(),
+            name: "r-pba".into(),
+            from_zone: "trust".into(),
+            to_zone: "untrust".into(),
+            pool_name: "pba-pool".into(),
+            pool_addresses: vec!["198.51.100.1/32".into()],
+            port_low: 1024,
+            port_high: 1031,
+            pba_block_size: 1,
+            pba_max_blocks_per_host: 1,
+            pba_active_block_timeout_secs: 60,
+            pba_block_hold_down_secs: 0,
+            ..Default::default()
+        }];
+        coord.install_test_source_nat_rules(parse_source_nat_rules(&snaps));
+        let mut state = ServerState {
+            status: crate::ProcessStatus::default(),
+            snapshot: None,
+            afxdp: coord,
+            state_writer: std::sync::Arc::new(crate::state_writer::StateWriter::new()),
+            quarantined_after_panic: false,
+            snapshot_policy_mismatch_total: 0,
+        };
+
+        let rec = |idx: u16| PbaBlockSyncWire {
+            pool_name: "pba-pool".into(),
+            subscriber_ip: format!("10.0.0.{}", idx + 1),
+            routing_scope: 0,
+            external_ip: "198.51.100.1".into(),
+            port_low: 1024 + idx,
+            port_high: 1024 + idx,
+            generation: (idx + 1) as u64,
+            remaining_active_ns: 60_000_000_000,
+            remaining_hold_down_ns: 0,
+            state: 1,
+        };
+
+        // Install 3 active blocks via bracketed full-set import handler.
+        let mut imp1 = ok_resp();
+        pba_sync_import(&mut state, &[rec(0), rec(1), rec(2)], true, true, &mut imp1);
+        assert_eq!(imp1.pba_sync_imported, 3);
+
+        // Page nat_log_interim with limit=2 -> page 1 (2 events, more=true, next=2),
+        // then page 2 (1 event, more=false, next=0).
+        let mut page1 = ok_resp();
+        nat_log_interim(&mut state, 0, 2, &mut page1);
+        assert_eq!(page1.nat_log_events.len(), 2);
+        assert!(page1.nat_log_interim_more);
+        assert_eq!(page1.nat_log_interim_next_cursor, 2);
+        assert!(page1.nat_log_events[0].timestamp_ns >= MIN_WALL_CLOCK_NS);
+
+        let mut page2 = ok_resp();
+        nat_log_interim(&mut state, page1.nat_log_interim_next_cursor, 2, &mut page2);
+        assert_eq!(page2.nat_log_events.len(), 1);
+        assert!(!page2.nat_log_interim_more);
+        assert_eq!(page2.nat_log_interim_next_cursor, 0);
+
+        // Nonempty full-set import keeping only rec(1) prunes rec(0) and rec(2).
+        let mut imp2 = ok_resp();
+        pba_sync_import(&mut state, &[rec(1)], true, true, &mut imp2);
+        assert_eq!(imp2.pba_sync_imported, 1);
+
+        let mut after_prune = ok_resp();
+        nat_log_interim(&mut state, 0, 10, &mut after_prune);
+        assert_eq!(after_prune.nat_log_events.len(), 1);
+        assert_eq!(after_prune.nat_log_events[0].port_low, 1025);
+    }
 }

@@ -4232,6 +4232,7 @@ fn wire_invariant_default_specimens() {
                 remote_ip: "198.51.100.20".into(),
                 remote_port: 443,
                 nonce: Some([1; 12]),
+                expected_incarnation: Some(7),
             }),
             pcp_sync_import: vec![PcpSyncWire {
                 pool_name: "pool1".into(),
@@ -4537,6 +4538,7 @@ fn wire_invariant_default_specimens() {
             remote_ip: "198.51.100.20".into(),
             remote_port: 443,
             nonce: Some([1; 12]),
+            expected_incarnation: Some(7),
         }),
     );
     s.insert(

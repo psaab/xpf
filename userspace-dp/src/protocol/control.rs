@@ -403,7 +403,10 @@ use super::tailscale::{TailscaleControlRequest, TailscaleControlResponse};
 // v89 -> v90 (#19576): native RFC 7348 VXLAN overlay encap/decap, PMTU, and BGP EVPN FDB.
 // BridgeDomainSnapshot carries optional vxlan; ProcessStatus carries vxlan_stats;
 // ControlRequest/ControlResponse carry sync_evpn_fdb, vxlan_vteps, and evpn_database verbs.
-pub(crate) const CONFIG_SNAPSHOT_PROTOCOL_VERSION: i32 = 90;
+//
+// v90 -> v91 (#19734): SourceNATRuleSnapshot carries `rule_set` so shared-pool
+// PCP grants bind to their originating `<rule_set>/<name>` rule and outside zone.
+pub(crate) const CONFIG_SNAPSHOT_PROTOCOL_VERSION: i32 = 91;
 
 /// #16589: hard cap on lease rows in ONE paged lease-export response.
 /// Sized so even a worst-case row (many permitted remotes) stays far
@@ -2448,6 +2451,8 @@ pub(crate) struct PcpUnpinControlRequest {
     pub remote_port: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nonce: Option<[u8; 12]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_incarnation: Option<u64>,
 }
 
 /// #19582: HA-replicated PCP lease wire record (`pcp_sync_export` / `pcp_sync_import`).

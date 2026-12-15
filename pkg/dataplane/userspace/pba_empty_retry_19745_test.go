@@ -165,3 +165,123 @@ func TestPBAEmptyImportFailureRetriedOnStatusTick19745(t *testing.T) {
 		t.Fatalf("fresh manager sent unexpected RPC (%d -> %d)", reqCountAfterNoop, reqCountAfterFresh)
 	}
 }
+
+func TestPBAExportSyncLeasesRejectsTruncatedOrStuckCursor19743(t *testing.T) {
+	sockPath := filepath.Join(t.TempDir(), "control.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix socket: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				var req ControlRequest
+				if err := json.NewDecoder(conn).Decode(&req); err != nil {
+					return
+				}
+				// Claim more=true with a non-advancing cursor (0 <= 0): must error
+				// rather than returning a truncated full set!
+				_ = json.NewEncoder(conn).Encode(ControlResponse{
+					OK:                true,
+					PBASyncLeases:     []PBABlockSyncWire{{PoolName: "pba", SubscriberIP: "10.0.0.1", ExternalIP: "198.51.100.1", PortLow: 1024, PortHigh: 1087, State: 1}},
+					PBASyncMore:       true,
+					PBASyncNextCursor: 0,
+				})
+			}()
+		}
+	}()
+
+	m := New()
+	m.cfg.ControlSocket = sockPath
+	m.proc = &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}
+	if _, err := m.PBAExportSyncLeases(); err == nil {
+		t.Fatal("expected error when PBASyncMore=true with non-advancing cursor, got nil (silent truncation)")
+	}
+}
+
+func TestPBAImportSyncLeasesDefersBeforeApplySnapshotAndReplaysAfter19744(t *testing.T) {
+	sockPath := filepath.Join(t.TempDir(), "control.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix socket: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	var (
+		mu          sync.Mutex
+		importCalls int
+	)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				var req ControlRequest
+				if err := json.NewDecoder(conn).Decode(&req); err != nil {
+					return
+				}
+				mu.Lock()
+				if req.Type == "pba_sync_import" {
+					importCalls++
+				}
+				mu.Unlock()
+				_ = json.NewEncoder(conn).Encode(ControlResponse{OK: true, PBASyncImported: uint64(len(req.PBASyncImport))})
+			}()
+		}
+	}()
+
+	m := New()
+	m.cfg.ControlSocket = sockPath
+	m.proc = &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}
+	// Helper restarted: lastSnapshot is staged but publishedSnapshot is still 0.
+	m.lastSnapshot = &ConfigSnapshot{Generation: 2}
+	m.publishedSnapshot = 0
+
+	if _, err := m.PBAImportSyncLeases([]PBABlockSyncWire{{
+		PoolName:     "pba-pool",
+		SubscriberIP: "10.0.1.10",
+		ExternalIP:   "198.51.100.1",
+		PortLow:      1024,
+		PortHigh:     1087,
+		State:        1,
+	}}); err != nil {
+		t.Fatalf("deferred PBAImportSyncLeases returned error: %v", err)
+	}
+
+	mu.Lock()
+	callsBeforePublish := importCalls
+	mu.Unlock()
+	if callsBeforePublish != 0 {
+		t.Fatalf("sent %d live pba_sync_import RPCs before apply_snapshot, want 0", callsBeforePublish)
+	}
+	m.mu.Lock()
+	if !m.pbaSyncPending {
+		m.mu.Unlock()
+		t.Fatal("expected pbaSyncPending=true while awaiting apply_snapshot")
+	}
+	// Once snapshot is published, replay delivers the cached PBA snapshot.
+	m.publishedSnapshot = 2
+	m.replayCachedPBALeasesLocked()
+	pendingAfter := m.pbaSyncPending
+	m.mu.Unlock()
+
+	if pendingAfter {
+		t.Fatal("expected pbaSyncPending=false after replay")
+	}
+	mu.Lock()
+	callsAfterPublish := importCalls
+	mu.Unlock()
+	if callsAfterPublish != 1 {
+		t.Fatalf("expected 1 replayed pba_sync_import after publish, got %d", callsAfterPublish)
+	}
+}

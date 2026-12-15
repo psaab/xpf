@@ -75,6 +75,7 @@ fn allocate_nat64_pool_port_inner(
         holder,
         egress_scope: 0,
         mint_from_zone: None,
+        pcp_scope: None,
         excluded,
     })?;
     match translated.ip {
@@ -162,7 +163,10 @@ pub(crate) fn release_nat64_pool_port(
 /// passes `None`. #15179: the params are threaded (not just a bool) so the
 /// minted lease carries `deterministic_identity: Some(V6(params))` and the
 /// local deterministic allocator can join it after failover.
-#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
+)]
 pub(crate) fn reserve_nat64_pool_port(
     allocator: &PortAllocator,
     flow: SourceNatFlowKey,
@@ -225,7 +229,10 @@ pub(crate) fn check_nat64_pool_port_for_revalidation(
 /// #19313: non-displacing twin of [`reserve_nat64_pool_port`] for lazy NAT64
 /// revalidation. Confirms or re-claims `(snat_v4, port)` on the live prefix
 /// allocator without ever displacing a newer different-tuple incarnation.
-#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
+)]
 pub(crate) fn reserve_nat64_pool_port_for_revalidation(
     allocator: &PortAllocator,
     flow: SourceNatFlowKey,
@@ -259,7 +266,10 @@ pub(crate) fn reserve_nat64_pool_port_for_revalidation(
 /// #11478: coordinator form of [`reserve_nat64_pool_port`]. The holder mask is
 /// captured by the allocator's same live guard that evicts and installs the
 /// reservation, so worker OR/release operations cannot land between them.
-#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
+)]
 pub(crate) fn reserve_nat64_pool_port_capture_and_replace(
     allocator: &PortAllocator,
     flow: SourceNatFlowKey,

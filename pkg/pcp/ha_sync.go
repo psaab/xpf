@@ -61,10 +61,12 @@ func (s *Server) ImportSyncLease(now time.Time, rec SyncLease) bool {
 	existing := s.leases[key]
 	var existingGrant PinGrant
 	var existingPool string
+	var existingRule string
 	hasExisting := existing != nil
 	if hasExisting {
 		existingGrant = existing.grant
 		existingPool = existing.pool
+		existingRule = existing.rule
 	}
 	startGen := s.resetGen
 	s.mu.Unlock()
@@ -76,6 +78,10 @@ func (s *Server) ImportSyncLease(now time.Time, rec SyncLease) bool {
 	}()
 
 	if hasExisting {
+		renewRule := rec.Rule
+		if renewRule == "" {
+			renewRule = existingRule
+		}
 		if s.backend != nil {
 			st := s.backend.Renew(PinRenewReq{
 				Grant:       existingGrant,
@@ -83,6 +89,7 @@ func (s *Server) ImportSyncLease(now time.Time, rec SyncLease) bool {
 				InAddr:      inAddr,
 				InPort:      rec.Internal.Port(),
 				VRF:         rec.VRF,
+				Rule:        renewRule,
 				Pool:        existingPool,
 				LifetimeSec: rec.RemainingSec,
 				Nonce:       rec.Nonce,
@@ -98,6 +105,7 @@ func (s *Server) ImportSyncLease(now time.Time, rec SyncLease) bool {
 		if cur := s.leases[key]; cur != nil && s.resetGen == startGen {
 			cur.nonce = rec.Nonce
 			cur.opcode = rec.Opcode
+			cur.rule = renewRule
 			cur.remote = rec.Remote
 			cur.filters = filtersCopy
 			cur.lifetimeSec = rec.RemainingSec
@@ -125,6 +133,7 @@ func (s *Server) ImportSyncLease(now time.Time, rec SyncLease) bool {
 			InAddr:        inAddr,
 			InPort:        rec.Internal.Port(),
 			VRF:           rec.VRF,
+			Rule:          rec.Rule,
 			Pool:          rec.Pool,
 			ExtAddr:       extAddr,
 			SuggestedIP:   extAddr,
@@ -155,6 +164,7 @@ func (s *Server) ImportSyncLease(now time.Time, rec SyncLease) bool {
 	l := &lease{
 		key:         key,
 		opcode:      rec.Opcode,
+		rule:        rec.Rule,
 		pool:        rec.Pool,
 		nonce:       rec.Nonce,
 		client:      rec.Client.Unmap(),

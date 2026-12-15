@@ -528,9 +528,9 @@ pub struct Coordinator {
     /// lower-key expirations or insertions between pages never shift cursors.
     pub(in crate::afxdp) pba_export_snapshot: Option<cgnat::PbaExportSnapshot>,
     /// #19744: accumulated keys for an in-flight multi-chunk authoritative
-    /// `pba_sync_import` full-set snapshot, pruned only when `snapshot_end`
-    /// arrives.
-    pub(in crate::afxdp) pba_import_snapshot_seen: Option<cgnat::PbaImportSnapshotSeen>,
+    /// `pba_sync_import` full-set snapshot (with 30s TTL), pruned only when
+    /// `snapshot_end` arrives.
+    pub(in crate::afxdp) pba_import_snapshot_seen: Option<cgnat::PbaImportSnapshot>,
     /// #19748: rotating start index across deduplicated CGNAT pool allocators
     /// for `drain_nat_logs` so a busy first pool cannot starve later pools.
     pub(in crate::afxdp) nat_log_drain_cursor: usize,
@@ -1857,6 +1857,7 @@ impl Coordinator {
         // clearing synced state.
         self.deferred_prewarm.stop_and_join(true);
         self.shared_sweeper.stop_and_join(true);
+        self.clear_cgnat_snapshots();
         // #15966r7: worker-set rebuild resets the PPTP epoch tracker.
         // Advance the epoch so any view published before this stop (e.g. a
         // candidate that fails bring-up) can never share an epoch with the

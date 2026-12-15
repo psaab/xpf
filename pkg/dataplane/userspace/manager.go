@@ -228,6 +228,9 @@ type Manager struct {
 	lastPBASyncAt      time.Time
 	pbaSyncHasSnapshot bool
 	pbaSyncPending     bool
+	// natLogInterimMu serializes multi-page `nat_log_interim` walks across the
+	// helper's single snapshot slot without holding m.mu across exporter I/O (#19749).
+	natLogInterimMu sync.Mutex
 	// lastEvpnDomains caches the most recent EVPN Type-2/Type-3 FDB push (#19576)
 	// so snapshot rebuilds and helper crash-restarts replay it automatically. Guarded by mu.
 	lastEvpnDomains []EvpnDomainSyncSnapshot

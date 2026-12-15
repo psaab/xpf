@@ -147,13 +147,15 @@ func TestBuilderQuarantinesOnlyOverlappingRuleSetSameBareName19425(t *testing.T)
 		t.Fatalf("rs-iface/r1 marked PoolUnusable=true")
 	}
 
-	// RuleSet is Go-only (`json:"-"`): must not leak onto the Rust wire.
+	// RuleSet is serialized as `rule_set` (#19734) so Rust can bind shared-pool
+	// PCP grants to their originating `<rule_set>/<name>`, while the Go struct
+	// field name itself (`RuleSet`) must never appear on the JSON wire.
 	raw, err := json.Marshal(bad)
 	if err != nil {
 		t.Fatalf("json.Marshal(SourceNATRuleSnapshot): %v", err)
 	}
-	if strings.Contains(string(raw), "rs-a") || strings.Contains(string(raw), "rule_set") || strings.Contains(string(raw), "RuleSet") {
-		t.Fatalf("RuleSet leaked onto JSON wire: %s", raw)
+	if !strings.Contains(string(raw), `"rule_set":"rs-a"`) || strings.Contains(string(raw), "RuleSet") {
+		t.Fatalf("unexpected RuleSet JSON wire encoding: %s", raw)
 	}
 }
 

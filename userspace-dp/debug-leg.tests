@@ -41,6 +41,10 @@ xpf-userspace-dp	afxdp::bpf_map::tests::session_map_redirect_keys_for_kernel_loc
 xpf-userspace-dp	afxdp::bpf_map::tests::source_nat_provenance_flags_static_dynamic_unknown_17058
 xpf-userspace-dp	afxdp::bpf_map::tests::steering_key_aliases_routing_domain_and_gre_discriminator_9517
 xpf-userspace-dp	afxdp::bpf_map::tests::tunnel_discriminators_demote_kernel_local_to_redirect_9517
+xpf-userspace-dp	afxdp::coordinator::cgnat::tests::drain_nat_logs_fair_across_pools_without_starvation_19748
+xpf-userspace-dp	afxdp::coordinator::cgnat::tests::nat_log_interim_paged_snapshot_covers_all_active_blocks_19749
+xpf-userspace-dp	afxdp::coordinator::cgnat::tests::pba_full_set_snapshot_prunes_vanished_blocks_across_chunks_and_pools_19744
+xpf-userspace-dp	afxdp::coordinator::cgnat::tests::pba_paged_export_snapshot_survives_inter_page_expiry_without_skip_19743
 xpf-userspace-dp	afxdp::coordinator::cos_backlog_dead_worker_19025_tests::dead_worker_sweep_clears_its_cos_backlog_slots_19025
 xpf-userspace-dp	afxdp::coordinator::cos_backlog_dead_worker_19025_tests::dead_worker_sweep_counts_and_clears_recent_only_exact_state_19023
 xpf-userspace-dp	afxdp::coordinator::ctrl_stamp::ctrl_stamp_tests::ctrl_gen_is_written_after_the_view_is_published_18603
@@ -91,6 +95,7 @@ xpf-userspace-dp	afxdp::coordinator::nat_gen_teardown_quarantine_19315_tests::sm
 xpf-userspace-dp	afxdp::coordinator::nat_gen_teardown_quarantine_19315_tests::small_persistent_pool_survives_stop_inner_and_reearn_19315
 xpf-userspace-dp	afxdp::coordinator::nat_gen_teardown_quarantine_19315_tests::stop_inner_true_still_quarantines_small_pat_port_19315
 xpf-userspace-dp	afxdp::coordinator::neighbor_manager::monitored_ifindex_tests_11457::published_snapshot_neighbor_ifindexes_extend_monitor_allowlist_11457
+xpf-userspace-dp	afxdp::coordinator::pcp::tests::shared_pcp_pool_binds_each_grant_to_originating_rule_and_zone_both_orders_19734
 xpf-userspace-dp	afxdp::coordinator::reconcile::bringup::dead_worker_wiring_tests::rv7_record_supervisor_panic_sheds_exact_queue_12192
 xpf-userspace-dp	afxdp::coordinator::reconcile::bringup::session_limit_shard_tests::bring_up_charges_each_key_on_exactly_one_worker_18640
 xpf-userspace-dp	afxdp::coordinator::reconcile::bringup::session_limit_shard_tests::worker_launch_plan_keeps_the_node_id_19131
@@ -3239,7 +3244,9 @@ xpf-userspace-dp	nat::allocator::pba_tests::pba_port_overloading_factor_and_pcp_
 xpf-userspace-dp	nat::allocator::pcp::tests::pcp_filter_ha_no_echo_8121_isolation_and_reseed_carry
 xpf-userspace-dp	nat::allocator::pcp::tests::pcp_first_flow_rollback_preserves_pin_and_clear_syncs_count
 xpf-userspace-dp	nat::allocator::pcp::tests::pcp_outbound_reuse_on_dynamic_pool_and_expiry_blocks_new_inbound
+xpf-userspace-dp	nat::allocator::pcp::tests::pcp_peer_distinct_remotes_and_map_coexist_with_independent_lifecycle_19733
 xpf-userspace-dp	nat::allocator::pcp::tests::pcp_pin_prefer_failure_atomic_quarantine_and_unpin
+xpf-userspace-dp	nat::allocator::pcp::tests::pcp_unpin_incarnation_fences_same_nonce_recreation_and_hairpin_remote_19735
 xpf-userspace-dp	nat::allocator::tests_deterministic_vectors_17124::deterministic_nat_vectors_fixture_17124
 xpf-userspace-dp	nat::allocator::tests_occupancy_seam_16135::collision_requeue_keeps_dedup_bit_16035
 xpf-userspace-dp	nat::allocator::tests_occupancy_seam_16135::keyed_probe_racy_bit_set_between_load_and_cas_advances_19406
@@ -4122,6 +4129,9 @@ xpf-userspace-dp	screen::tests::syn_cookie_nat_valid_acks_not_throttled_14324
 xpf-userspace-dp	screen::tests::udp_flood_per_destination_port_counts_independently
 xpf-userspace-dp	server::accept_loop::accept_loop_idle_wake_tests::a_522_session_bulk_through_the_production_session_spec
 xpf-userspace-dp	server::accept_loop::accept_loop_idle_wake_tests::the_session_loop_serves_back_to_back_dials_without_its_idle_interval
+xpf-userspace-dp	server::handlers::cgnat::tests::cgnat_handlers_wire_plumbing_pba_import_and_interim_paging
+xpf-userspace-dp	server::handlers::cgnat::tests::nat_log_wire_conversion_preserves_distinct_event_timestamps_19747
+xpf-userspace-dp	server::handlers::pcp::tests::pcp_handlers_wire_plumbing_peer_rule_incarnation_and_rejects
 xpf-userspace-dp	server::handlers::sync_session::tests::sync_session_refuses_in_flight_duplicate_at_handler_13886
 xpf-userspace-dp	server::handlers::sync_session::tests::synced_import_wire_fixture_covers_every_outcome_17116
 xpf-userspace-dp	server::handlers::sync_session::tests::tunnel_variant_purge_fires_only_for_gre_zero_10511

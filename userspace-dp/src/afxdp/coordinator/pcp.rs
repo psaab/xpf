@@ -87,11 +87,17 @@ impl Coordinator {
         pool_name: &str,
         key: PersistentSourceKey,
         nonce: Option<[u8; 12]>,
+        expected_incarnation: Option<u64>,
     ) -> bool {
         let now_ns = monotonic_nanos();
         if !pool_name.is_empty() {
             if let Some(rule) = self.find_pcp_pool_rule(pool_name, "") {
-                return rule.pool_allocator.unpin_pcp_mapping(key, nonce, now_ns);
+                return rule.pool_allocator.unpin_pcp_mapping(
+                    key,
+                    nonce,
+                    expected_incarnation,
+                    now_ns,
+                );
             }
         }
         // When pool_name is empty or the named pool rotated out, scan every
@@ -101,7 +107,10 @@ impl Coordinator {
             if !rule.pool_mode || !seen.insert(rule.pool_allocator.debug_shared_identity()) {
                 continue;
             }
-            if rule.pool_allocator.unpin_pcp_mapping(key, nonce, now_ns) {
+            if rule
+                .pool_allocator
+                .unpin_pcp_mapping(key, nonce, expected_incarnation, now_ns)
+            {
                 return true;
             }
         }

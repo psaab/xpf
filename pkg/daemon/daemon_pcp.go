@@ -65,6 +65,7 @@ type daemonPCPBackend struct {
 	pinMetaByID   map[uint32]pcpPinMeta
 	pendingUnpins map[uint32]pcpPendingUnpin
 	nextTokenID   uint32
+	resetEpoch    uint64
 
 	retryMu     sync.Mutex
 	retryCancel context.CancelFunc
@@ -76,13 +77,14 @@ type daemonPCPBackend struct {
 }
 
 type pcpPinMeta struct {
-	pool   string
-	proto  uint8
-	inAddr netip.Addr
-	inPort uint16
-	vrf    uint32
-	remote netip.AddrPort
-	nonce  pcp.Nonce
+	pool        string
+	proto       uint8
+	inAddr      netip.Addr
+	inPort      uint16
+	vrf         uint32
+	remote      netip.AddrPort
+	nonce       pcp.Nonce
+	incarnation uint64
 }
 
 func newDaemonPCPBackend(dpClientFn func() pcpDataplaneClient) *daemonPCPBackend {
@@ -207,6 +209,25 @@ func (b *daemonPCPBackend) enqueuePendingUnpinLocked(tok uint32, meta pcpPinMeta
 	}
 }
 
+func (b *daemonPCPBackend) cancelPendingUnpinsForKeyLocked(
+	pool string,
+	proto uint8,
+	inAddr netip.Addr,
+	inPort uint16,
+	vrf uint32,
+	remote netip.AddrPort,
+) {
+	inAddr = inAddr.Unmap()
+	for tok, entry := range b.pendingUnpins {
+		m := entry.meta
+		if m.proto == proto && m.inAddr == inAddr && m.inPort == inPort &&
+			m.vrf == vrf && m.remote == remote && (pool == "" || m.pool == "" || m.pool == pool) {
+			delete(b.pendingUnpins, tok)
+			delete(b.pinMetaByID, tok)
+		}
+	}
+}
+
 func buildPCPUnpinReq(meta pcpPinMeta) dpuserspace.PCPUnpinControlRequest {
 	nonce := dpuserspace.WireFixed12Bytes(meta.nonce)
 	var remoteIP string
@@ -215,15 +236,21 @@ func buildPCPUnpinReq(meta pcpPinMeta) dpuserspace.PCPUnpinControlRequest {
 		remoteIP = meta.remote.Addr().Unmap().String()
 		remotePort = meta.remote.Port()
 	}
+	var expectedInc *uint64
+	if meta.incarnation != 0 {
+		inc := meta.incarnation
+		expectedInc = &inc
+	}
 	return dpuserspace.PCPUnpinControlRequest{
-		PoolName:     meta.pool,
-		Protocol:     meta.proto,
-		InternalIP:   meta.inAddr.String(),
-		InternalPort: meta.inPort,
-		RoutingScope: meta.vrf,
-		RemoteIP:     remoteIP,
-		RemotePort:   remotePort,
-		Nonce:        &nonce,
+		PoolName:            meta.pool,
+		Protocol:            meta.proto,
+		InternalIP:          meta.inAddr.String(),
+		InternalPort:        meta.inPort,
+		RoutingScope:        meta.vrf,
+		RemoteIP:            remoteIP,
+		RemotePort:          remotePort,
+		Nonce:               &nonce,
+		ExpectedIncarnation: expectedInc,
 	}
 }
 
@@ -239,6 +266,8 @@ func (b *daemonPCPBackend) flushPendingUnpins(now time.Time) int {
 		b.mu.RUnlock()
 		return 0
 	}
+	epoch := b.resetEpoch
+	gen := b.trackedHelperGen.Load()
 	due := make([]item, 0, len(b.pendingUnpins))
 	for tok, entry := range b.pendingUnpins {
 		if !entry.nextRetry.After(now) {
@@ -252,11 +281,13 @@ func (b *daemonPCPBackend) flushPendingUnpins(now time.Time) int {
 	dp := b.dpClientFn()
 	if dp == nil {
 		b.mu.Lock()
-		for _, it := range due {
-			if entry, ok := b.pendingUnpins[it.tok]; ok {
-				entry.attempts++
-				entry.nextRetry = now.Add(pcpUnpinBackoff(entry.attempts))
-				b.pendingUnpins[it.tok] = entry
+		if b.resetEpoch == epoch && b.trackedHelperGen.Load() == gen {
+			for _, it := range due {
+				if entry, ok := b.pendingUnpins[it.tok]; ok {
+					entry.attempts++
+					entry.nextRetry = now.Add(pcpUnpinBackoff(entry.attempts))
+					b.pendingUnpins[it.tok] = entry
+				}
 			}
 		}
 		b.mu.Unlock()
@@ -268,6 +299,10 @@ func (b *daemonPCPBackend) flushPendingUnpins(now time.Time) int {
 		// err == nil are terminal reconciliations.
 		_, err := dp.PCPUnpin(buildPCPUnpinReq(it.meta))
 		b.mu.Lock()
+		if b.resetEpoch != epoch || b.trackedHelperGen.Load() != gen {
+			b.mu.Unlock()
+			return retired
+		}
 		if err == nil {
 			delete(b.pendingUnpins, it.tok)
 			delete(b.pinMetaByID, it.tok)
@@ -322,6 +357,7 @@ func (b *daemonPCPBackend) updateConfig(cfg *config.Config, insideIfs map[uint16
 
 func (b *daemonPCPBackend) resetPins() {
 	b.mu.Lock()
+	b.resetEpoch++
 	clear(b.pinMetaByID)
 	clear(b.pendingUnpins)
 	b.mu.Unlock()
@@ -341,12 +377,12 @@ func (b *daemonPCPBackend) reconcileHelperGeneration(srv *pcp.Server, now time.T
 	if !ok {
 		return
 	}
-	curGen := genClient.HelperGeneration()
-	if b.trackedHelperGen.Load() == curGen {
+	if b.trackedHelperGen.Load() == genClient.HelperGeneration() {
 		return
 	}
 	b.genMu.Lock()
 	defer b.genMu.Unlock()
+	curGen := genClient.HelperGeneration()
 	tracked := b.trackedHelperGen.Load()
 	if tracked == curGen {
 		return
@@ -698,16 +734,18 @@ func (b *daemonPCPBackend) Pin(req pcp.PinReq) (pcp.PinGrant, pcp.PinStatus) {
 		return pcp.PinGrant{}, pcp.PinNoResources
 	}
 	b.mu.Lock()
+	b.cancelPendingUnpinsForKeyLocked(resp.PoolName, req.Proto, req.InAddr, req.InPort, req.VRF, metaRemote)
 	tok := b.nextTokenID
 	b.nextTokenID++
 	b.pinMetaByID[tok] = pcpPinMeta{
-		pool:   resp.PoolName,
-		proto:  req.Proto,
-		inAddr: req.InAddr.Unmap(),
-		inPort: req.InPort,
-		vrf:    req.VRF,
-		remote: metaRemote,
-		nonce:  req.Nonce,
+		pool:        resp.PoolName,
+		proto:       req.Proto,
+		inAddr:      req.InAddr.Unmap(),
+		inPort:      req.InPort,
+		vrf:         req.VRF,
+		remote:      metaRemote,
+		nonce:       req.Nonce,
+		incarnation: resp.Incarnation,
 	}
 	b.mu.Unlock()
 	b.wakeUnpinRetry()
@@ -764,9 +802,13 @@ func (b *daemonPCPBackend) Renew(req pcp.PinRenewReq) pcp.PinStatus {
 		return pcp.PinCannotProvideExternal
 	}
 	b.mu.Lock()
+	b.cancelPendingUnpinsForKeyLocked(resp.PoolName, req.Proto, req.InAddr, req.InPort, req.VRF, metaRemote)
 	if meta, ok := b.pinMetaByID[req.Grant.Token[0]]; ok {
 		meta.nonce = req.Nonce
 		meta.remote = metaRemote
+		if resp.Incarnation != 0 {
+			meta.incarnation = resp.Incarnation
+		}
 		b.pinMetaByID[req.Grant.Token[0]] = meta
 	}
 	b.mu.Unlock()
@@ -777,6 +819,8 @@ func (b *daemonPCPBackend) Renew(req pcp.PinRenewReq) pcp.PinStatus {
 func (b *daemonPCPBackend) Unpin(grant pcp.PinGrant) {
 	tok := grant.Token[0]
 	b.mu.RLock()
+	epoch := b.resetEpoch
+	gen := b.trackedHelperGen.Load()
 	meta, ok := b.pinMetaByID[tok]
 	if !ok {
 		if pending, pok := b.pendingUnpins[tok]; pok {
@@ -792,23 +836,33 @@ func (b *daemonPCPBackend) Unpin(grant pcp.PinGrant) {
 	dp := b.dpClientFn()
 	if dp == nil {
 		b.mu.Lock()
-		b.enqueuePendingUnpinLocked(tok, meta, now)
+		if b.resetEpoch == epoch && b.trackedHelperGen.Load() == gen {
+			b.enqueuePendingUnpinLocked(tok, meta, now)
+			b.mu.Unlock()
+			b.wakeUnpinRetry()
+			return
+		}
 		b.mu.Unlock()
-		b.wakeUnpinRetry()
 		return
 	}
 	if _, err := dp.PCPUnpin(buildPCPUnpinReq(meta)); err != nil {
 		slog.Warn("pcp: dataplane unpin failed; scheduling bounded retry",
 			"pool", meta.pool, "internal", meta.inAddr, "port", meta.inPort, "err", err)
 		b.mu.Lock()
-		b.enqueuePendingUnpinLocked(tok, meta, now)
+		if b.resetEpoch == epoch && b.trackedHelperGen.Load() == gen {
+			b.enqueuePendingUnpinLocked(tok, meta, now)
+			b.mu.Unlock()
+			b.wakeUnpinRetry()
+			return
+		}
 		b.mu.Unlock()
-		b.wakeUnpinRetry()
 		return
 	}
 	b.mu.Lock()
-	delete(b.pinMetaByID, tok)
-	delete(b.pendingUnpins, tok)
+	if b.resetEpoch == epoch && b.trackedHelperGen.Load() == gen {
+		delete(b.pinMetaByID, tok)
+		delete(b.pendingUnpins, tok)
+	}
 	b.mu.Unlock()
 }
 
