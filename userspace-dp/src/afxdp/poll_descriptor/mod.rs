@@ -702,8 +702,8 @@ use resolver_enqueue::{
 use filter::{
     NonPbrInputFilterEval, SessionHitInputFilterEval,
     apply_lo0_filter_action, collect_revoked_flow_cache_keys, emit_input_filter_log_match,
-    evaluate_input_filter_on_session_hit, evaluate_non_pbr_input_filter,
-    evaluate_non_pbr_input_filter_counters_cached,
+    evaluate_input_filter_on_session_hit_with_logical, evaluate_non_pbr_input_filter,
+    evaluate_non_pbr_input_filter_counters_cached_with_logical,
     evaluate_non_pbr_input_filter_policers_cached, filter_terminal,
     host_inbound_gated_lo0_action, input_filter_would_deny_before_screen,
     lo0_action_for_solicited_reply, policer_drop_action,
@@ -4525,13 +4525,14 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         // Accept, including the per-packet route-filter arm.
                         let flt_t0 = obs_batch.start_stage();
                         let (ordinary_input_filter_hit, ordinary_input_already_counted) =
-                            evaluate_input_filter_on_session_hit(
+                            evaluate_input_filter_on_session_hit_with_logical(
                                 worker_ctx.forwarding,
                                 sessions,
                                 &resolved.key,
                                 packet_frame,
                                 Some(flow),
                                 meta,
+                                Some(logical_ingress_ifindex),
                                 Some(authority_zone),
                                 resolved.decision.resolution.disposition,
                                 now_ns,
@@ -4602,10 +4603,11 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         // updated flag and cannot double-charge cacheable
                         // forwarding hits.
                         if !ordinary_input_already_counted {
-                            evaluate_non_pbr_input_filter_counters_cached(
+                            evaluate_non_pbr_input_filter_counters_cached_with_logical(
                                 worker_ctx.forwarding,
                                 Some(flow),
                                 meta,
+                                Some(logical_ingress_ifindex),
                             )
                             .for_each(|counter| {
                                 crate::filter::record_filter_counter(counter, meta.pkt_len as u64);
@@ -10167,6 +10169,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     now_ns,
                                     now_secs,
                                     worker_ctx,
+                                    Some(logical_ingress_ifindex),
                                 );
                             }
                         } else if matches!(
@@ -13155,6 +13158,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 sessions,
                                 now_ns,
                                 worker_ctx,
+                                Some(logical_ingress_ifindex),
                             );
                         }
                         // ── End flow cache population ────────────────
@@ -13255,16 +13259,10 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             if !demotion_window_non_forwarding_drop
                                 && let Some(flow) = flow.as_ref()
                             {
-                                let ingress_logical = resolve_ingress_logical_ifindex(
-                                    worker_ctx.forwarding,
-                                    meta.ingress_ifindex as i32,
-                                    meta.ingress_vlan_id,
-                                )
-                                .unwrap_or(meta.ingress_ifindex as i32);
                                 let (from_zone_id, to_zone_id) =
                                     zone_pair_ids_for_flow_with_override(
                                         worker_ctx.forwarding,
-                                        ingress_logical,
+                                        logical_ingress_ifindex,
                                         ingress_zone_override,
                                         decision.resolution.egress_ifindex,
                                     );
@@ -13289,6 +13287,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     now_ns,
                                     now_secs,
                                     worker_ctx,
+                                    Some(logical_ingress_ifindex),
                                 );
                             }
                         }
@@ -13415,12 +13414,6 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             // zone-pair site and the MissingNeighbor arm; the
                             // gated value shadows the raw stamp for the NAT
                             // fences and the deny seed below.
-                            let ingress_logical = resolve_ingress_logical_ifindex(
-                                worker_ctx.forwarding,
-                                meta.ingress_ifindex as i32,
-                                meta.ingress_vlan_id,
-                            )
-                            .unwrap_or(meta.ingress_ifindex as i32);
                             // A frame with NO derivable L3 identity falls through
                             // UNADJUDICATED, matching the three sibling sites (the
                             // association-HIT arm, the session-MISS arm and the
@@ -13477,7 +13470,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     worker_ctx.forwarding,
                                     worker_ctx.ha_state,
                                     now_secs,
-                                    ingress_logical,
+                                    logical_ingress_ifindex,
                                     ingress_zone_override,
                                     ambiguous_zone,
                                     decision.resolution,
@@ -13564,6 +13557,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             now_ns,
                                             now_secs,
                                             worker_ctx,
+                                            Some(logical_ingress_ifindex),
                                         );
                                     }
                                 }
@@ -13796,16 +13790,9 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 // the #1913 policy gate below can run BEFORE the
                                 // negative-cache fast-fail / resolver enqueue.
                                 //
-                                // #3021: resolve the LOGICAL ingress ifindex first
-                                // (see the ForwardCandidate arm above) so a VLAN
-                                // subinterface evaluates its OWN ingress zone, not
-                                // the parent's first-subinterface zone.
-                                let ingress_logical = resolve_ingress_logical_ifindex(
-                                    worker_ctx.forwarding,
-                                    meta.ingress_ifindex as i32,
-                                    meta.ingress_vlan_id,
-                                )
-                                .unwrap_or(meta.ingress_ifindex as i32);
+                                // #3021/#19866: use the already-resolved LOGICAL
+                                // ingress ifindex (covering single-tag and QinQ
+                                // units) so a subinterface evaluates its OWN zone.
                                 // #6458 V2: same owner-RG binding as the
                                 // ForwardCandidate session-miss gate above —
                                 // a zone-encoded fabric stamp is honored here
@@ -13833,7 +13820,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 let (from_zone_id, to_zone_id) =
                                     zone_pair_ids_for_flow_with_override(
                                         worker_ctx.forwarding,
-                                        ingress_logical,
+                                        logical_ingress_ifindex,
                                         ingress_zone_override,
                                         decision.resolution.egress_ifindex,
                                     );
@@ -14085,6 +14072,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             now_ns,
                                             now_secs,
                                             worker_ctx,
+                                            Some(logical_ingress_ifindex),
                                         );
                                         record_forwarding_disposition(
                                             &worker_ctx.ident,

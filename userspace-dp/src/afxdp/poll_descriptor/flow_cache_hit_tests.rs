@@ -1548,6 +1548,7 @@ fn refused_resolve_install_blocks_flow_cache_seed_10582_r4() {
         &crate::session::SessionTable::new(),
         0,
         &worker_ctx,
+        None,
     );
 
     assert!(
@@ -1591,6 +1592,7 @@ fn refused_resolve_install_blocks_flow_cache_seed_10582_r4() {
         &crate::session::SessionTable::new(),
         0,
         &worker_ctx,
+        None,
     );
     assert!(
         allowed_flow_cache
@@ -1716,6 +1718,7 @@ fn flow_cache_seed_promotes_ambiguous_zone_only_when_owner_active_17031() {
             &crate::session::SessionTable::new(),
             0,
             &worker_ctx,
+            None,
         );
         let entry = flow_cache
             .lookup(
@@ -1870,11 +1873,12 @@ fn stage9_descriptor_forwards_ambiguous_zone_to_flow_cache_seed_17031() {
         call_args.len()
     );
     let args = &call_args[0];
-    // #19173 appended `sessions, now_ns` before `worker_ctx`; the
-    // ambiguous_zone position (14) is unchanged.
+    // #19173 appended `sessions, now_ns` before `worker_ctx`; #19866 appended
+    // `Some(logical_ingress_ifindex)` after `worker_ctx`; the ambiguous_zone
+    // position (14) is unchanged.
     assert_eq!(
         args.len(),
-        23,
+        24,
         "#17031: stage_flow_cache_seed call arity drifted; re-pin the \
          ambiguous_zone position before trusting the index assertions: {args:?}"
     );
@@ -1894,6 +1898,12 @@ fn stage9_descriptor_forwards_ambiguous_zone_to_flow_cache_seed_17031() {
         args[15], "now_secs",
         "#17031: argument after the ambiguous position must be now_secs \
          (position drift?): {args:?}"
+    );
+    assert_eq!(
+        args[23], "Some(logical_ingress_ifindex)",
+        "#19866: stage_flow_cache_seed must receive the caller-resolved \
+         Some(logical_ingress_ifindex); found {:?}",
+        args[23]
     );
 }
 
@@ -4844,6 +4854,7 @@ fn flow_cache_seed_refuses_stale_neighbor_mac_11315() {
                 &crate::session::SessionTable::new(),
                 0,
                 &worker_ctx,
+                None,
             );
         };
     let lookup_present = |cache: &mut FlowCache| {
@@ -5013,6 +5024,7 @@ fn flow_cache_seed_refuses_stale_neighbor_mac_v6_11315() {
                 &crate::session::SessionTable::new(),
                 0,
                 &worker_ctx,
+                None,
             );
         };
     let lookup_present = |cache: &mut FlowCache| {
@@ -9052,6 +9064,7 @@ fn sessionless_seed_is_not_served_after_a_row_appears_19173() {
             sessions,
             1_000_000,
             &worker_ctx,
+            None,
         );
         let seeded: Vec<_> = flow_cache.entries.iter().flatten().cloned().collect();
         assert_eq!(seeded.len(), 1, "premise: the production seed cached the flow");
@@ -9328,6 +9341,717 @@ fn conntrack_mirror_timeout_tracks_handshake_completion_18530() {
         crate::afxdp::bpf_map::conntrack_publishes().len(),
         publishes_before,
         "#18530: transition refresh must not republish and clobber live row fields"
+    );
+}
+
+#[test]
+fn qinq_flow_cache_seed_and_hit_use_same_logical_identity_and_exclude_sibling_19866() {
+    use crate::protocol::{FirewallFilterSnapshot, FirewallTermSnapshot, InterfaceSnapshot};
+
+    const QINQ_OUTER_VID: u16 = 100;
+    const QINQ_INNER_A: u16 = 200;
+    const QINQ_INNER_B: u16 = 201;
+    const QINQ_LOGICAL_A: i32 = 100_200;
+    const QINQ_LOGICAL_B: i32 = 100_201;
+    const QINQ_ZONE_A: u32 = 41;
+
+    let mut fixture = LiveCallSiteFixture::new(MirrorTargetQueue::WithRoom);
+    // Register two stacked QinQ units sharing (PHYS_INGRESS_IFINDEX, outer=100)
+    // with NO single-tag entry for (PHYS_INGRESS_IFINDEX, 100) in ingress_logical_ifindex.
+    fixture
+        .forwarding
+        .ingress_logical_ifindex
+        .remove(&(PHYS_INGRESS_IFINDEX, QINQ_OUTER_VID));
+    fixture
+        .forwarding
+        .parity
+        .qinq_to_logical
+        .insert((PHYS_INGRESS_IFINDEX, QINQ_OUTER_VID, QINQ_INNER_A), QINQ_LOGICAL_A);
+    fixture
+        .forwarding
+        .parity
+        .qinq_to_logical
+        .insert((PHYS_INGRESS_IFINDEX, QINQ_OUTER_VID, QINQ_INNER_B), QINQ_LOGICAL_B);
+    fixture
+        .forwarding
+        .ifindex_to_zone_id
+        .insert(QINQ_LOGICAL_A, QINQ_ZONE_A);
+    fixture
+        .forwarding
+        .zone_id_to_name
+        .insert(QINQ_ZONE_A, "qinq-a".to_string());
+    // Attach a counting (tuple-stable) input filter on QINQ_LOGICAL_A to verify
+    // input accounting follows the resolved QinQ logical identity.
+    fixture.forwarding.filter_state = crate::filter::parse_filter_state(
+        &[FirewallFilterSnapshot {
+            name: "qinq-count-in".into(),
+            family: "inet".into(),
+            terms: vec![FirewallTermSnapshot {
+                name: "count-udp".into(),
+                protocols: vec!["udp".into()],
+                count: "qinq-in-cnt".into(),
+                action: "accept".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        &[],
+        &[InterfaceSnapshot {
+            name: "ge-0/0/0.200".into(),
+            ifindex: QINQ_LOGICAL_A,
+            filter_input_v4: "qinq-count-in".into(),
+            ..Default::default()
+        }],
+        "",
+        "",
+    )
+    .expect("count input filter compiles");
+
+    let key = crate::session::SessionKey {
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_UDP,
+        src_ip: IpAddr::V4(Ipv4Addr::new(10, 198, 66, 1)),
+        dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 66)),
+        src_port: 51986,
+        dst_port: 53,
+        discriminator: Default::default(),
+        routing_domain: 0,
+    };
+    let flow = Some(SessionFlow {
+        src_ip: key.src_ip,
+        dst_ip: key.dst_ip,
+        forward_key: key.clone(),
+    });
+    let frame = vlan_tagged_tcp_v4_frame(0);
+    let mut meta = test_meta(&frame);
+    meta.ingress_ifindex = PHYS_INGRESS_IFINDEX as u32;
+    meta.ingress_vlan_id = QINQ_OUTER_VID;
+    meta.ingress_vlan_present = 1;
+    meta.protocol = PROTO_UDP;
+    meta.tcp_flags = 0;
+    meta.flow_src_port = key.src_port;
+    meta.flow_dst_port = key.dst_port;
+    meta.flow_src_addr[..4].copy_from_slice(&[10, 198, 66, 1]);
+    meta.flow_dst_addr[..4].copy_from_slice(&[198, 51, 100, 66]);
+
+    let decision = cached_entry().decision;
+    let next_hop = decision
+        .resolution
+        .next_hop
+        .expect("cached decision carries a next-hop");
+    let live_mac = decision
+        .resolution
+        .neighbor_mac
+        .expect("cached decision carries a neighbor MAC");
+    fixture.dynamic_neighbors.insert(
+        (EGRESS_IFINDEX, next_hop),
+        NeighborEntry { mac: live_mac },
+    );
+
+    // Precondition: the two-field map does not know QINQ_LOGICAL_A.
+    assert_eq!(
+        resolve_ingress_logical_ifindex(
+            &fixture.forwarding,
+            PHYS_INGRESS_IFINDEX,
+            QINQ_OUTER_VID
+        ),
+        None
+    );
+    assert_eq!(
+        fixture
+            .forwarding
+            .parity
+            .resolve_qinq_logical(PHYS_INGRESS_IFINDEX, QINQ_OUTER_VID, QINQ_INNER_A),
+        Some(QINQ_LOGICAL_A)
+    );
+
+    // 1. Seed a cacheable UDP forward decision with the resolved QinQ logical identity.
+    let mut sessions = crate::session::SessionTable::new();
+    let mut sess_meta = cached_entry().metadata;
+    sess_meta.ingress_zone = QINQ_ZONE_A;
+    sess_meta.egress_zone = TEST_UNTRUST_ZONE_ID;
+    sess_meta.ingress_ifindex = QINQ_LOGICAL_A as u32;
+    sess_meta.ingress_vlan_id = QINQ_OUTER_VID;
+    assert!(sessions.install_with_protocol(
+        key.clone(),
+        decision,
+        sess_meta,
+        1_000_000,
+        PROTO_UDP,
+        0,
+    ));
+    let neighbor_epoch_snapshot = fixture.dynamic_neighbors.snapshot_shard_epochs();
+    let policy_counter: Option<Arc<crate::policy::PolicyRuleCounter>> = None;
+    let mut flow_cache = FlowCache::new();
+    {
+        let worker_ctx = fixture.worker_ctx();
+        stage_flow_cache_seed(
+            &mut flow_cache,
+            &flow,
+            meta,
+            ValidationState::default(),
+            decision,
+            None,
+            0,
+            None,
+            false,
+            false,
+            0,
+            &policy_counter,
+            crate::filter::TermMatchExtra::default(),
+            None,
+            None,
+            1,
+            TEST_UNTRUST_ZONE_ID,
+            false,
+            false,
+            &neighbor_epoch_snapshot,
+            &sessions,
+            1_000_000,
+            &worker_ctx,
+            Some(QINQ_LOGICAL_A),
+        );
+    }
+
+    // Stored logical key and ingress zone must match QINQ_LOGICAL_A / QINQ_ZONE_A,
+    // and input filter counter on QINQ_LOGICAL_A was captured + charged once on seed.
+    let same_unit_lookup =
+        FlowCacheLookup::for_packet_with_logical(meta, QINQ_LOGICAL_A, ValidationState::default());
+    let hit = flow_cache
+        .lookup(&key, same_unit_lookup, 2, &fixture.rg_epochs)
+        .expect("second packet on same QinQ unit must hit flow cache (#19866)");
+    assert_eq!(hit.logical_ingress_ifindex, QINQ_LOGICAL_A);
+    assert_eq!(hit.metadata.ingress_zone, QINQ_ZONE_A);
+    assert!(
+        !hit.descriptor.input_filter_counters.is_empty(),
+        "input filter counter bound to QINQ_LOGICAL_A must be captured for hit replay"
+    );
+    crate::filter::flush_recorded_filter_counters();
+    let cnt_after_seed = fixture
+        .forwarding
+        .filter_state
+        .filters
+        .get("inet:qinq-count-in")
+        .expect("qinq-count-in filter")
+        .terms[0]
+        .counter
+        .packets();
+    assert_eq!(cnt_after_seed, 1);
+
+    // Sibling inner VLAN (QINQ_LOGICAL_B) MUST MISS (no cross-unit replay).
+    let sibling_lookup =
+        FlowCacheLookup::for_packet_with_logical(meta, QINQ_LOGICAL_B, ValidationState::default());
+    assert!(
+        flow_cache
+            .lookup(&key, sibling_lookup, 2, &fixture.rg_epochs)
+            .is_none(),
+        "sibling QinQ unit must not hit cached entry seeded for QINQ_LOGICAL_A"
+    );
+    // Physical fallback identity MUST also miss.
+    let phys_lookup = FlowCacheLookup::for_packet_with_logical(
+        meta,
+        PHYS_INGRESS_IFINDEX,
+        ValidationState::default(),
+    );
+    assert!(
+        flow_cache
+            .lookup(&key, phys_lookup, 2, &fixture.rg_epochs)
+            .is_none(),
+        "physical parent fallback must not hit QinQ-seeded entry"
+    );
+
+    // 2. Deny seed also stamps QINQ_LOGICAL_A, hits same unit, and misses sibling.
+    let mut deny_decision = decision;
+    deny_decision.resolution.disposition = ForwardingDisposition::PolicyDenied;
+    let mut deny_cache = FlowCache::new();
+    {
+        let worker_ctx = fixture.worker_ctx();
+        stage_flow_cache_deny_seed(
+            &mut deny_cache,
+            flow.as_ref(),
+            meta,
+            ValidationState::default(),
+            deny_decision,
+            0,
+            QINQ_ZONE_A,
+            TEST_UNTRUST_ZONE_ID,
+            0,
+            None,
+            Some(CachedPolicyDeny {
+                action: crate::policy::PolicyAction::Deny,
+                policy_id: 99,
+                application_id: 0,
+                reply_allowed: false,
+            }),
+            crate::filter::TermMatchExtra::default(),
+            None,
+            1_000_000,
+            1,
+            &worker_ctx,
+            Some(QINQ_LOGICAL_A),
+        );
+    }
+    assert!(
+        deny_cache
+            .lookup(&key, same_unit_lookup, 1, &fixture.rg_epochs)
+            .is_some(),
+        "same QinQ unit must hit deny-seeded entry"
+    );
+    assert!(
+        deny_cache
+            .lookup(&key, sibling_lookup, 1, &fixture.rg_epochs)
+            .is_none(),
+        "sibling QinQ unit must miss deny-seeded entry"
+    );
+
+    // 3. DSCP-sensitive and per-packet-L4-sensitive input filters on QINQ_LOGICAL_A
+    //    must make BOTH forward and deny seeds ineligible for replay.
+    for (name, term) in [
+        (
+            "qinq-dscp-in",
+            FirewallTermSnapshot {
+                name: "match-ef".into(),
+                protocols: vec!["udp".into()],
+                dscp_values: vec![46],
+                action: "discard".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "qinq-l4-in",
+            FirewallTermSnapshot {
+                name: "match-frag".into(),
+                protocols: vec!["udp".into()],
+                is_fragment: true,
+                action: "discard".into(),
+                ..Default::default()
+            },
+        ),
+    ] {
+        fixture.forwarding.filter_state = crate::filter::parse_filter_state(
+            &[FirewallFilterSnapshot {
+                name: name.into(),
+                family: "inet".into(),
+                terms: vec![term],
+                ..Default::default()
+            }],
+            &[],
+            &[InterfaceSnapshot {
+                name: "ge-0/0/0.200".into(),
+                ifindex: QINQ_LOGICAL_A,
+                filter_input_v4: name.into(),
+                ..Default::default()
+            }],
+            "",
+            "",
+        )
+        .expect("ineligible input filter compiles");
+
+        let mut fwd_blocked = FlowCache::new();
+        let mut deny_blocked = FlowCache::new();
+        let worker_ctx = fixture.worker_ctx();
+        stage_flow_cache_seed(
+            &mut fwd_blocked,
+            &flow,
+            meta,
+            ValidationState::default(),
+            decision,
+            None,
+            0,
+            Some(QINQ_ZONE_A),
+            false,
+            false,
+            0,
+            &policy_counter,
+            crate::filter::TermMatchExtra::default(),
+            None,
+            None,
+            1,
+            TEST_UNTRUST_ZONE_ID,
+            false,
+            false,
+            &neighbor_epoch_snapshot,
+            &sessions,
+            1_000_000,
+            &worker_ctx,
+            Some(QINQ_LOGICAL_A),
+        );
+        stage_flow_cache_deny_seed(
+            &mut deny_blocked,
+            flow.as_ref(),
+            meta,
+            ValidationState::default(),
+            deny_decision,
+            0,
+            QINQ_ZONE_A,
+            TEST_UNTRUST_ZONE_ID,
+            0,
+            None,
+            Some(CachedPolicyDeny {
+                action: crate::policy::PolicyAction::Deny,
+                policy_id: 99,
+                application_id: 0,
+                reply_allowed: false,
+            }),
+            crate::filter::TermMatchExtra::default(),
+            None,
+            1_000_000,
+            1,
+            &worker_ctx,
+            Some(QINQ_LOGICAL_A),
+        );
+        assert!(
+            fwd_blocked
+                .lookup(&key, same_unit_lookup, 2, &fixture.rg_epochs)
+                .is_none(),
+            "forward seed must decline caching when QinQ unit has {name}"
+        );
+        assert!(
+            deny_blocked
+                .lookup(&key, same_unit_lookup, 1, &fixture.rg_epochs)
+                .is_none(),
+            "deny seed must decline caching when QinQ unit has {name}"
+        );
+    }
+}
+
+#[test]
+fn qinq_input_filter_tx_selection_carried_on_cached_descriptor_19866() {
+    use crate::protocol::{FirewallFilterSnapshot, FirewallTermSnapshot, InterfaceSnapshot};
+
+    const QINQ_OUTER_VID: u16 = 100;
+    const QINQ_INNER_A: u16 = 200;
+    const QINQ_LOGICAL_A: i32 = 100_200;
+    const QINQ_ZONE_A: u32 = 41;
+
+    let mut fixture = LiveCallSiteFixture::new(MirrorTargetQueue::WithRoom);
+    fixture
+        .forwarding
+        .ingress_logical_ifindex
+        .remove(&(PHYS_INGRESS_IFINDEX, QINQ_OUTER_VID));
+    fixture
+        .forwarding
+        .parity
+        .qinq_to_logical
+        .insert((PHYS_INGRESS_IFINDEX, QINQ_OUTER_VID, QINQ_INNER_A), QINQ_LOGICAL_A);
+    fixture
+        .forwarding
+        .ifindex_to_zone_id
+        .insert(QINQ_LOGICAL_A, QINQ_ZONE_A);
+    fixture
+        .forwarding
+        .zone_id_to_name
+        .insert(QINQ_ZONE_A, "qinq-a".to_string());
+    // Attach a tuple-stable input filter with `dscp_rewrite: Some(26)` ONLY on QINQ_LOGICAL_A
+    // (NOT on PHYS_INGRESS_IFINDEX).
+    fixture.forwarding.filter_state = crate::filter::parse_filter_state(
+        &[FirewallFilterSnapshot {
+            name: "qinq-dscp-mark".into(),
+            family: "inet".into(),
+            terms: vec![FirewallTermSnapshot {
+                name: "mark-udp".into(),
+                protocols: vec!["udp".into()],
+                dscp_rewrite: Some(26),
+                action: "accept".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        &[],
+        &[InterfaceSnapshot {
+            name: "ge-0/0/0.200".into(),
+            ifindex: QINQ_LOGICAL_A,
+            filter_input_v4: "qinq-dscp-mark".into(),
+            ..Default::default()
+        }],
+        "",
+        "",
+    )
+    .expect("qinq tx-selection input filter compiles");
+
+    let key = crate::session::SessionKey {
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_UDP,
+        src_ip: IpAddr::V4(Ipv4Addr::new(10, 198, 66, 10)),
+        dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
+        src_port: 51987,
+        dst_port: 53,
+        discriminator: Default::default(),
+        routing_domain: 0,
+    };
+    let flow = Some(SessionFlow {
+        src_ip: key.src_ip,
+        dst_ip: key.dst_ip,
+        forward_key: key.clone(),
+    });
+    let frame = vlan_tagged_tcp_v4_frame(0);
+    let mut meta = test_meta(&frame);
+    meta.ingress_ifindex = PHYS_INGRESS_IFINDEX as u32;
+    meta.ingress_vlan_id = QINQ_OUTER_VID;
+    meta.ingress_vlan_present = 1;
+    meta.protocol = PROTO_UDP;
+    meta.tcp_flags = 0;
+    meta.flow_src_port = key.src_port;
+    meta.flow_dst_port = key.dst_port;
+    meta.flow_src_addr[..4].copy_from_slice(&[10, 198, 66, 10]);
+    meta.flow_dst_addr[..4].copy_from_slice(&[198, 51, 100, 10]);
+
+    let decision = cached_entry().decision;
+    let next_hop = decision.resolution.next_hop.unwrap();
+    let live_mac = decision.resolution.neighbor_mac.unwrap();
+    fixture
+        .dynamic_neighbors
+        .insert((EGRESS_IFINDEX, next_hop), NeighborEntry { mac: live_mac });
+    let mut sessions = crate::session::SessionTable::new();
+    let mut sess_meta = cached_entry().metadata;
+    sess_meta.ingress_zone = QINQ_ZONE_A;
+    sess_meta.egress_zone = TEST_UNTRUST_ZONE_ID;
+    sess_meta.ingress_ifindex = QINQ_LOGICAL_A as u32;
+    sess_meta.ingress_vlan_id = QINQ_OUTER_VID;
+    assert!(sessions.install_with_protocol(
+        key.clone(),
+        decision,
+        sess_meta,
+        1_000_000,
+        PROTO_UDP,
+        0,
+    ));
+
+    let neighbor_epoch_snapshot = fixture.dynamic_neighbors.snapshot_shard_epochs();
+    let policy_counter: Option<Arc<crate::policy::PolicyRuleCounter>> = None;
+    let mut flow_cache = FlowCache::new();
+    let worker_ctx = fixture.worker_ctx();
+    stage_flow_cache_seed(
+        &mut flow_cache,
+        &flow,
+        meta,
+        ValidationState::default(),
+        decision,
+        None,
+        0,
+        Some(QINQ_ZONE_A),
+        false,
+        false,
+        0,
+        &policy_counter,
+        crate::filter::TermMatchExtra::default(),
+        None,
+        None,
+        1,
+        TEST_UNTRUST_ZONE_ID,
+        false,
+        false,
+        &neighbor_epoch_snapshot,
+        &sessions,
+        1_000_000,
+        &worker_ctx,
+        Some(QINQ_LOGICAL_A),
+    );
+    let lookup =
+        FlowCacheLookup::for_packet_with_logical(meta, QINQ_LOGICAL_A, ValidationState::default());
+    let hit = flow_cache
+        .lookup(&key, lookup, 2, &fixture.rg_epochs)
+        .expect("QinQ forward entry seeded");
+    assert_eq!(
+        hit.descriptor.tx_selection.filter_dscp_rewrite,
+        Some(26),
+        "cached TX selection must evaluate input filter bound to QinQ logical unit (#19866)"
+    );
+}
+
+#[test]
+fn qinq_dscp_discard_input_filter_enforced_on_hit_reeval_19866() {
+    use crate::afxdp::poll_descriptor::filter::evaluate_input_filter_on_session_hit_with_logical;
+    use crate::protocol::{FirewallFilterSnapshot, FirewallTermSnapshot, InterfaceSnapshot};
+
+    const QINQ_OUTER_VID: u16 = 100;
+    const QINQ_INNER_A: u16 = 200;
+    const QINQ_LOGICAL_A: i32 = 100_200;
+    const QINQ_ZONE_A: u32 = 41;
+
+    let mut fixture = LiveCallSiteFixture::new(MirrorTargetQueue::WithRoom);
+    fixture
+        .forwarding
+        .ingress_logical_ifindex
+        .remove(&(PHYS_INGRESS_IFINDEX, QINQ_OUTER_VID));
+    fixture
+        .forwarding
+        .parity
+        .qinq_to_logical
+        .insert((PHYS_INGRESS_IFINDEX, QINQ_OUTER_VID, QINQ_INNER_A), QINQ_LOGICAL_A);
+    fixture
+        .forwarding
+        .ifindex_to_zone_id
+        .insert(QINQ_LOGICAL_A, QINQ_ZONE_A);
+    fixture
+        .forwarding
+        .zone_id_to_name
+        .insert(QINQ_ZONE_A, "qinq-a".to_string());
+    // Attach a DSCP-sensitive `discard` input filter ONLY on QINQ_LOGICAL_A.
+    fixture.forwarding.filter_state = crate::filter::parse_filter_state(
+        &[FirewallFilterSnapshot {
+            name: "qinq-drop-ef".into(),
+            family: "inet".into(),
+            terms: vec![
+                FirewallTermSnapshot {
+                    name: "drop-ef".into(),
+                    protocols: vec!["udp".into()],
+                    dscp_values: vec![46],
+                    action: "discard".into(),
+                    ..Default::default()
+                },
+                FirewallTermSnapshot {
+                    name: "accept-rest".into(),
+                    action: "accept".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }],
+        &[],
+        &[InterfaceSnapshot {
+            name: "ge-0/0/0.200".into(),
+            ifindex: QINQ_LOGICAL_A,
+            filter_input_v4: "qinq-drop-ef".into(),
+            ..Default::default()
+        }],
+        "",
+        "",
+    )
+    .expect("qinq dscp discard filter compiles");
+
+    let key = crate::session::SessionKey {
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_UDP,
+        src_ip: IpAddr::V4(Ipv4Addr::new(10, 198, 66, 20)),
+        dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+        src_port: 51988,
+        dst_port: 53,
+        discriminator: Default::default(),
+        routing_domain: 0,
+    };
+    let flow = SessionFlow {
+        src_ip: key.src_ip,
+        dst_ip: key.dst_ip,
+        forward_key: key.clone(),
+    };
+    let frame = vlan_tagged_tcp_v4_frame(0);
+    let mut meta = test_meta(&frame);
+    meta.ingress_ifindex = PHYS_INGRESS_IFINDEX as u32;
+    meta.ingress_vlan_id = QINQ_OUTER_VID;
+    meta.ingress_vlan_present = 1;
+    meta.protocol = PROTO_UDP;
+    meta.tcp_flags = 0;
+    meta.dscp = 46;
+    meta.flow_src_port = key.src_port;
+    meta.flow_dst_port = key.dst_port;
+    meta.flow_src_addr[..4].copy_from_slice(&[10, 198, 66, 20]);
+    meta.flow_dst_addr[..4].copy_from_slice(&[198, 51, 100, 20]);
+
+    let mut sessions = crate::session::SessionTable::new();
+    let decision = cached_entry().decision;
+    let mut sess_meta = cached_entry().metadata;
+    sess_meta.ingress_zone = QINQ_ZONE_A;
+    sess_meta.egress_zone = TEST_UNTRUST_ZONE_ID;
+    sess_meta.ingress_ifindex = QINQ_LOGICAL_A as u32;
+    sess_meta.ingress_vlan_id = QINQ_OUTER_VID;
+    assert!(sessions.install_with_protocol(
+        key.clone(),
+        decision,
+        sess_meta,
+        1_000_000,
+        PROTO_UDP,
+        0,
+    ));
+
+    // With DSCP 46 and QinQ logical identity, session-hit input filter MUST discard.
+    let (hit_ef, counted_ef) = evaluate_input_filter_on_session_hit_with_logical(
+        &fixture.forwarding,
+        &mut sessions,
+        &key,
+        &frame,
+        Some(&flow),
+        meta,
+        Some(QINQ_LOGICAL_A),
+        Some(QINQ_ZONE_A),
+        ForwardingDisposition::ForwardCandidate,
+        2_000_000,
+    );
+    assert!(counted_ef);
+    assert_eq!(
+        hit_ef.expect("QinQ DSCP discard filter must evaluate").eval.action,
+        crate::filter::FilterAction::Discard,
+        "QinQ session-hit DSCP discard filter must not be bypassed (#19866)"
+    );
+
+    // Control: DSCP 0 on the same QinQ unit matches `accept-rest` and accepts.
+    meta.dscp = 0;
+    let (hit_be, _) = evaluate_input_filter_on_session_hit_with_logical(
+        &fixture.forwarding,
+        &mut sessions,
+        &key,
+        &frame,
+        Some(&flow),
+        meta,
+        Some(QINQ_LOGICAL_A),
+        Some(QINQ_ZONE_A),
+        ForwardingDisposition::ForwardCandidate,
+        2_000_001,
+    );
+    assert_eq!(
+        hit_be.expect("QinQ filter must evaluate for DSCP 0").eval.action,
+        crate::filter::FilterAction::Accept
+    );
+
+    // Purely static `discard` filter flip on the QinQ logical unit (no DSCP/L4
+    // predicates) must also fail closed via `static_input_filter_deny_eval`
+    // rather than falling back to the physical parent and returning Accept (#19866).
+    fixture.forwarding.filter_state = crate::filter::parse_filter_state(
+        &[FirewallFilterSnapshot {
+            name: "qinq-static-drop".into(),
+            family: "inet".into(),
+            terms: vec![FirewallTermSnapshot {
+                name: "drop-udp".into(),
+                protocols: vec!["udp".into()],
+                action: "discard".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        &[],
+        &[InterfaceSnapshot {
+            name: "ge-0/0/0.200".into(),
+            ifindex: QINQ_LOGICAL_A,
+            filter_input_v4: "qinq-static-drop".into(),
+            ..Default::default()
+        }],
+        "",
+        "",
+    )
+    .expect("qinq static discard filter compiles");
+    sessions.set_filter_revalidation_gen(2);
+    let (static_hit, _) = evaluate_input_filter_on_session_hit_with_logical(
+        &fixture.forwarding,
+        &mut sessions,
+        &key,
+        &frame,
+        Some(&flow),
+        meta,
+        Some(QINQ_LOGICAL_A),
+        Some(QINQ_ZONE_A),
+        ForwardingDisposition::ForwardCandidate,
+        2_000_002,
+    );
+    let static_eval = static_hit.expect("QinQ static discard filter must evaluate on stale hit");
+    assert_eq!(
+        static_eval.eval.action,
+        crate::filter::FilterAction::Discard,
+        "QinQ static input-filter revalidation must return Discard, not fail-open Accept (#19866)"
+    );
+    assert_eq!(
+        static_eval.revoked_key,
+        Some(key),
+        "QinQ static discard revalidation must revoke the stale session (#19866)"
     );
 }
 #[path = "../alloc_free_spine_tests.rs"]

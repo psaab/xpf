@@ -803,20 +803,23 @@ pub(super) fn established_input_filter_log(
 /// Returns an empty set when there is no flow, no input filter, or no `then count` term.
 #[cold]
 #[inline(never)]
-pub(super) fn evaluate_non_pbr_input_filter_counters_cached(
+pub(super) fn evaluate_non_pbr_input_filter_counters_cached_with_logical(
     forwarding: &ForwardingState,
     flow: Option<&SessionFlow>,
     meta: UserspaceDpMeta,
+    logical_ingress_ifindex: Option<i32>,
 ) -> crate::filter::CachedFilterCounters {
     let Some(flow) = flow else {
         return crate::filter::CachedFilterCounters::default();
     };
-    let ingress_ifindex = resolve_ingress_logical_ifindex(
-        forwarding,
-        meta.ingress_ifindex as i32,
-        meta.ingress_vlan_id,
-    )
-    .unwrap_or(meta.ingress_ifindex as i32);
+    let ingress_ifindex = logical_ingress_ifindex.unwrap_or_else(|| {
+        resolve_ingress_logical_ifindex(
+            forwarding,
+            meta.ingress_ifindex as i32,
+            meta.ingress_vlan_id,
+        )
+        .unwrap_or(meta.ingress_ifindex as i32)
+    });
     let is_v6 = matches!(flow.dst_ip, IpAddr::V6(_));
     crate::filter::evaluate_interface_input_filter_counters_cached(
         &forwarding.filter_state,
@@ -829,6 +832,17 @@ pub(super) fn evaluate_non_pbr_input_filter_counters_cached(
         flow.forward_key.dst_port,
         meta.dscp,
     )
+}
+
+#[cfg(test)]
+#[cold]
+#[inline(never)]
+pub(super) fn evaluate_non_pbr_input_filter_counters_cached(
+    forwarding: &ForwardingState,
+    flow: Option<&SessionFlow>,
+    meta: UserspaceDpMeta,
+) -> crate::filter::CachedFilterCounters {
+    evaluate_non_pbr_input_filter_counters_cached_with_logical(forwarding, flow, meta, None)
 }
 
 /// #14120: capture this host-bound flow's interface INPUT filter policer
@@ -1514,8 +1528,39 @@ pub(super) fn static_hit_log_for_action(
     Some((log, source))
 }
 
+#[cfg(test)]
 #[inline]
 pub(super) fn evaluate_input_filter_on_session_hit(
+    forwarding: &ForwardingState,
+    sessions: &mut SessionTable,
+    session_key: &crate::session::SessionKey,
+    frame: &[u8],
+    flow: Option<&SessionFlow>,
+    meta: UserspaceDpMeta,
+    ingress_zone_override: Option<u32>,
+    disposition: crate::afxdp::ForwardingDisposition,
+    now_ns: u64,
+) -> (Option<SessionHitInputFilterEval>, bool) {
+    evaluate_input_filter_on_session_hit_with_logical(
+        forwarding,
+        sessions,
+        session_key,
+        frame,
+        flow,
+        meta,
+        None,
+        ingress_zone_override,
+        disposition,
+        now_ns,
+    )
+}
+
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#19866: carries caller-resolved QinQ logical ingress into session-hit input filter evaluation"
+)]
+pub(super) fn evaluate_input_filter_on_session_hit_with_logical(
     forwarding: &ForwardingState,
     sessions: &mut SessionTable,
     // The matched entry's CANONICAL key (`ResolvedFlowSessionDecision::key`) —
@@ -1524,6 +1569,7 @@ pub(super) fn evaluate_input_filter_on_session_hit(
     frame: &[u8],
     flow: Option<&SessionFlow>,
     meta: UserspaceDpMeta,
+    logical_ingress_override: Option<i32>,
     ingress_zone_override: Option<u32>,
     // #14120: the stored decision's disposition decides who owns the input
     // policer meter on this hit: LocalDelivery (host-bound) meters inline —
@@ -1535,12 +1581,14 @@ pub(super) fn evaluate_input_filter_on_session_hit(
         // No flow: no lookup ran, nothing counted.
         return (None, false);
     };
-    let ingress_ifindex = resolve_ingress_logical_ifindex(
-        forwarding,
-        meta.ingress_ifindex as i32,
-        meta.ingress_vlan_id,
-    )
-    .unwrap_or(meta.ingress_ifindex as i32);
+    let ingress_ifindex = logical_ingress_override.unwrap_or_else(|| {
+        resolve_ingress_logical_ifindex(
+            forwarding,
+            meta.ingress_ifindex as i32,
+            meta.ingress_vlan_id,
+        )
+        .unwrap_or(meta.ingress_ifindex as i32)
+    });
     let is_v6 = matches!(flow.dst_ip, IpAddr::V6(_));
     // THE single lookup. Both arms below read off this one borrow.
     let Some(filter) =
@@ -1630,11 +1678,12 @@ pub(super) fn evaluate_input_filter_on_session_hit(
         // (per-packet, pre-#2620 behavior), even when the filter is
         // route-lookup-affecting.
         // #10566: the counted evaluator ran — the seed must not charge again.
-        let eval = evaluate_non_pbr_input_filter(
+        let eval = evaluate_non_pbr_input_filter_with_logical(
             forwarding,
             extra,
             Some(flow),
             meta,
+            Some(ingress_ifindex),
             ingress_zone_override,
             false,
             meter,
@@ -2193,11 +2242,12 @@ fn static_input_filter_deny_eval(
         return None;
     }
     Some((
-        evaluate_non_pbr_input_filter(
+        evaluate_non_pbr_input_filter_with_logical(
             forwarding,
             extra,
             Some(flow),
             meta,
+            Some(logical_ingress_ifindex),
             ingress_zone_override,
             false,
             // #14120: this replay runs only on a static DENY (the caller drops

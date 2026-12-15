@@ -38,7 +38,7 @@ pub(super) use cos_classify::{
     CoSTxSelection, classify_generated_reply_deferred, enqueue_local_into_cos,
     reclassify_cached_ba_queue_and_lp_rewrite_with_logical,
     reclassify_cached_cos_lp_rewrite_with_logical, resolve_cached_cos_tx_queue_id,
-    resolve_cached_cos_tx_selection_prenat, resolve_cos_tx_selection_at,
+    resolve_cached_cos_tx_selection_prenat_with_logical, resolve_cos_tx_selection_at,
     resolve_cos_tx_selection_at_prenat,
 };
 pub(in crate::afxdp) use dispatch::{

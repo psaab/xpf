@@ -290,6 +290,7 @@ pub(in crate::afxdp) fn resolve_cached_cos_tx_selection(
             egress_wire_key: flow_key,
             ingress_flow_key: flow_key,
         },
+        None,
     )
 }
 
@@ -331,6 +332,7 @@ pub(in crate::afxdp) fn resolve_cached_cos_tx_selection_flowless_with_ingress(
             wire_l3,
             ingress_l3,
         },
+        None,
     )
 }
 
@@ -459,12 +461,31 @@ fn filter_class_queue_id(
 /// wire key with `forward_wire_key` and passes the pre-NAT session
 /// `forward_key` as `ingress_flow_key`, so NAT'd traffic still picks up an
 /// ingress `then forwarding-class` / dscp-rewrite / three-color policer.
+#[cfg(test)]
 pub(in crate::afxdp) fn resolve_cached_cos_tx_selection_prenat(
     forwarding: &ForwardingState,
     egress_ifindex: i32,
     meta: UserspaceDpMeta,
     egress_wire_key: &SessionKey,
     ingress_flow_key: &SessionKey,
+) -> CachedTxSelectionDescriptor {
+    resolve_cached_cos_tx_selection_prenat_with_logical(
+        forwarding,
+        egress_ifindex,
+        meta,
+        egress_wire_key,
+        ingress_flow_key,
+        None,
+    )
+}
+
+pub(in crate::afxdp) fn resolve_cached_cos_tx_selection_prenat_with_logical(
+    forwarding: &ForwardingState,
+    egress_ifindex: i32,
+    meta: UserspaceDpMeta,
+    egress_wire_key: &SessionKey,
+    ingress_flow_key: &SessionKey,
+    logical_ingress_override: Option<i32>,
 ) -> CachedTxSelectionDescriptor {
     resolve_cached_cos_tx_selection_impl(
         forwarding,
@@ -474,6 +495,7 @@ pub(in crate::afxdp) fn resolve_cached_cos_tx_selection_prenat(
             egress_wire_key,
             ingress_flow_key,
         },
+        logical_ingress_override,
     )
 }
 
@@ -488,12 +510,31 @@ pub(in crate::afxdp) fn resolve_cached_cos_tx_selection_prenat(
 /// flowless arm and #8367 brings here: a mixture — egress family with ingress
 /// addresses — selects the right filter and then cannot match any
 /// address-bearing term in it, which no address-less fixture can see.
+#[cfg(test)]
 fn cached_cos_tx_selection_flowless(
     forwarding: &ForwardingState,
     egress_ifindex: i32,
     meta: UserspaceDpMeta,
     wire_l3: &SessionKey,
     ingress_l3: Option<&SessionKey>,
+) -> CachedTxSelectionDescriptor {
+    cached_cos_tx_selection_flowless_impl(
+        forwarding,
+        egress_ifindex,
+        meta,
+        wire_l3,
+        ingress_l3,
+        None,
+    )
+}
+
+fn cached_cos_tx_selection_flowless_impl(
+    forwarding: &ForwardingState,
+    egress_ifindex: i32,
+    meta: UserspaceDpMeta,
+    wire_l3: &SessionKey,
+    ingress_l3: Option<&SessionKey>,
+    logical_ingress_override: Option<i32>,
 ) -> CachedTxSelectionDescriptor {
     let iface = forwarding.cos.interfaces.get(&egress_ifindex);
     let ba_trust = iface
@@ -601,13 +642,11 @@ fn cached_cos_tx_selection_flowless(
         ingress_is_v6,
     );
     if has_input_tx_selection || has_input_three_color_policer {
-        let raw_ingress = effective_ingress_ifindex(meta);
-        let ingress_ifindex = resolve_ingress_logical_ifindex(
-            forwarding,
-            raw_ingress,
-            meta.ingress_vlan_id,
-        )
-        .unwrap_or(raw_ingress);
+        let ingress_ifindex = logical_ingress_override.unwrap_or_else(|| {
+            let raw_ingress = effective_ingress_ifindex(meta);
+            resolve_ingress_logical_ifindex(forwarding, raw_ingress, meta.ingress_vlan_id)
+                .unwrap_or(raw_ingress)
+        });
         let ingress_filter = if ingress_is_v6 {
             forwarding
                 .filter_state
@@ -701,6 +740,7 @@ fn resolve_cached_cos_tx_selection_impl(
     egress_ifindex: i32,
     meta: UserspaceDpMeta,
     tuple: CachedTxTuple<'_>,
+    logical_ingress_override: Option<i32>,
 ) -> CachedTxSelectionDescriptor {
     // #8367: exhaustive, no `_` arm. A third tuple shape (a future caller with a
     // different post-NAT provenance) must be made to state which arm it takes
@@ -710,12 +750,13 @@ fn resolve_cached_cos_tx_selection_impl(
             wire_l3,
             ingress_l3,
         } => {
-            return cached_cos_tx_selection_flowless(
+            return cached_cos_tx_selection_flowless_impl(
                 forwarding,
                 egress_ifindex,
                 meta,
                 wire_l3,
                 ingress_l3,
+                logical_ingress_override,
             );
         }
         CachedTxTuple::Flow {
@@ -795,13 +836,11 @@ fn resolve_cached_cos_tx_selection_impl(
     // `evaluate_interface_input_filter_counters_cached`, #3777/#4085), so the
     // `if output_filter.is_none()` gate on `filter_counters` is preserved.
     if has_input_tx_selection || has_input_three_color_policer {
-        let raw_ingress = effective_ingress_ifindex(meta);
-        let ingress_ifindex = resolve_ingress_logical_ifindex(
-            forwarding,
-            raw_ingress,
-            meta.ingress_vlan_id,
-        )
-        .unwrap_or(raw_ingress);
+        let ingress_ifindex = logical_ingress_override.unwrap_or_else(|| {
+            let raw_ingress = effective_ingress_ifindex(meta);
+            resolve_ingress_logical_ifindex(forwarding, raw_ingress, meta.ingress_vlan_id)
+                .unwrap_or(raw_ingress)
+        });
         let ingress_filter = if ingress_is_v6 {
             forwarding
                 .filter_state

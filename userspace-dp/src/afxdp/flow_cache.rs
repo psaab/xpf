@@ -817,7 +817,45 @@ impl FlowCacheEntry {
             && decision.resolution.disposition.is_cacheable()
     }
 
+    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+    #[cfg(test)]
     pub(super) fn from_forward_decision(
+        flow: &SessionFlow,
+        meta: UserspaceDpMeta,
+        validation: ValidationState,
+        decision: SessionDecision,
+        flow_owner_rg_id: i32,
+        ingress_zone: Option<u32>,
+        target_binding_index: Option<usize>,
+        input_filter_log: Option<CachedInputFilterLog>,
+        input_filter_counters: crate::filter::CachedFilterCounters,
+        forwarding: &ForwardingState,
+        ha_state: &BTreeMap<i32, HAGroupRuntime>,
+        apply_nat_on_fabric: bool,
+        rg_epochs: &[AtomicU32; MAX_RG_EPOCHS],
+        neighbor_mac_epoch: u32,
+    ) -> Option<Self> {
+        Self::from_forward_decision_with_logical(
+            flow,
+            meta,
+            validation,
+            decision,
+            flow_owner_rg_id,
+            ingress_zone,
+            target_binding_index,
+            input_filter_log,
+            input_filter_counters,
+            forwarding,
+            ha_state,
+            apply_nat_on_fabric,
+            rg_epochs,
+            neighbor_mac_epoch,
+            None,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+    pub(super) fn from_forward_decision_with_logical(
         flow: &SessionFlow,
         meta: UserspaceDpMeta,
         validation: ValidationState,
@@ -840,6 +878,9 @@ impl FlowCacheEntry {
         // closes the resolve→stamp TOCTOU that re-opened the #3048 stale-MAC
         // blackhole on a VRRP gateway MAC failover.
         neighbor_mac_epoch: u32,
+        // #19866: caller-resolved logical ingress ifindex (covering QinQ / BVI
+        // units absent from the single-tag `(phys, vlan)` map).
+        logical_ingress_ifindex: Option<i32>,
     ) -> Option<Self> {
         // #16217 (FZDiag24, arm 2): a `MissingNeighbor` decision must
         // NEVER seed the flow cache. `is_cacheable` already excludes
@@ -909,12 +950,14 @@ impl FlowCacheEntry {
         // decision could be replayed for later packets in the same flow
         // with a different DSCP value.
         let is_v6 = meta.addr_family as i32 == libc::AF_INET6;
-        let ingress_ifindex = resolve_ingress_logical_ifindex(
-            forwarding,
-            meta.ingress_ifindex as i32,
-            meta.ingress_vlan_id,
-        )
-        .unwrap_or(meta.ingress_ifindex as i32);
+        let ingress_ifindex = logical_ingress_ifindex.unwrap_or_else(|| {
+            resolve_ingress_logical_ifindex(
+                forwarding,
+                meta.ingress_ifindex as i32,
+                meta.ingress_vlan_id,
+            )
+            .unwrap_or(meta.ingress_ifindex as i32)
+        });
         if crate::filter::interface_input_filter_has_dscp_match(
             &forwarding.filter_state,
             ingress_ifindex,
@@ -991,12 +1034,13 @@ impl FlowCacheEntry {
         // descriptor still carries the ingress `then forwarding-class` /
         // dscp-rewrite / three-color policer.
         let tx_selection_wire_key = forward_wire_key(&flow.forward_key, decision.nat);
-        let tx_selection = resolve_cached_cos_tx_selection_prenat(
+        let tx_selection = resolve_cached_cos_tx_selection_prenat_with_logical(
             forwarding,
             decision.resolution.egress_ifindex,
             meta,
             &tx_selection_wire_key,
             &flow.forward_key,
+            Some(ingress_ifindex),
         );
         // #3777: the cos TX-selection rebuild folds an interface INPUT filter's
         // `then count` handles into `tx_selection.filter_counters` when the
@@ -1150,6 +1194,7 @@ impl FlowCacheEntry {
         })
     }
     #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+    #[cfg(test)]
     pub(super) fn from_deny_decision(
         flow: &SessionFlow,
         meta: UserspaceDpMeta,
@@ -1168,6 +1213,47 @@ impl FlowCacheEntry {
         ha_state: &BTreeMap<i32, HAGroupRuntime>,
         rg_epochs: &[AtomicU32; MAX_RG_EPOCHS],
     ) -> Option<Self> {
+        Self::from_deny_decision_with_logical(
+            flow,
+            meta,
+            validation,
+            decision,
+            flow_owner_rg_id,
+            ingress_zone,
+            egress_zone,
+            policy_counter_idx,
+            policy_counter,
+            policy_deny,
+            input_filter_log,
+            input_filter_counters,
+            deny_expires_at_secs,
+            forwarding,
+            ha_state,
+            rg_epochs,
+            None,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+    pub(super) fn from_deny_decision_with_logical(
+        flow: &SessionFlow,
+        meta: UserspaceDpMeta,
+        validation: ValidationState,
+        decision: SessionDecision,
+        flow_owner_rg_id: i32,
+        ingress_zone: u32,
+        egress_zone: u32,
+        policy_counter_idx: u32,
+        policy_counter: Option<Arc<crate::policy::PolicyRuleCounter>>,
+        policy_deny: Option<CachedPolicyDeny>,
+        input_filter_log: Option<CachedInputFilterLog>,
+        input_filter_counters: crate::filter::CachedFilterCounters,
+        deny_expires_at_secs: u64,
+        forwarding: &ForwardingState,
+        ha_state: &BTreeMap<i32, HAGroupRuntime>,
+        rg_epochs: &[AtomicU32; MAX_RG_EPOCHS],
+        logical_ingress_ifindex: Option<i32>,
+    ) -> Option<Self> {
         let disposition = decision.resolution.disposition;
         if !Self::should_cache(meta, decision)
             || !matches!(
@@ -1179,12 +1265,14 @@ impl FlowCacheEntry {
             return None;
         }
 
-        let logical_ingress_ifindex = resolve_ingress_logical_ifindex(
-            forwarding,
-            meta.ingress_ifindex as i32,
-            meta.ingress_vlan_id,
-        )
-        .unwrap_or(meta.ingress_ifindex as i32);
+        let logical_ingress_ifindex = logical_ingress_ifindex.unwrap_or_else(|| {
+            resolve_ingress_logical_ifindex(
+                forwarding,
+                meta.ingress_ifindex as i32,
+                meta.ingress_vlan_id,
+            )
+            .unwrap_or(meta.ingress_ifindex as i32)
+        });
         let is_v6 = matches!(flow.dst_ip, IpAddr::V6(_));
         // The cache key omits DSCP and per-packet L4 predicates. An input
         // filter can deny before zone policy on a later packet with the same

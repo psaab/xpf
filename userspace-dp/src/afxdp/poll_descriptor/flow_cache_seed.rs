@@ -24,7 +24,9 @@
 // tunnel flow (#5147 review MAJOR).
 
 use super::super::sharded_neighbor::ShardEpochSnapshot;
-use super::filter::{established_input_filter_log, evaluate_non_pbr_input_filter_counters_cached};
+use super::filter::{
+    established_input_filter_log, evaluate_non_pbr_input_filter_counters_cached_with_logical,
+};
 use super::*;
 use crate::filter::TermMatchExtra;
 
@@ -68,6 +70,9 @@ pub(super) fn stage_flow_cache_seed(
     sessions: &SessionTable,
     now_ns: u64,
     worker_ctx: &WorkerContext,
+    // #19866: caller-resolved logical ingress ifindex (covering QinQ / BVI
+    // units that are absent from the single-tag `(phys, vlan)` map).
+    logical_ingress_ifindex: Option<i32>,
 ) {
     // ── Flow cache population ────────────────────
     // Cache ForwardCandidate decisions for established
@@ -138,22 +143,26 @@ pub(super) fn stage_flow_cache_seed(
     if !flow_cache_install_failed
         && let Some(flow) = flow.as_ref()
     {
-        let input_filter_counters = evaluate_non_pbr_input_filter_counters_cached(
+        let resolved_logical_ingress = logical_ingress_ifindex.unwrap_or_else(|| {
+            resolve_ingress_logical_ifindex(
+                worker_ctx.forwarding,
+                meta.ingress_ifindex as i32,
+                meta.ingress_vlan_id,
+            )
+            .unwrap_or(meta.ingress_ifindex as i32)
+        });
+        let input_filter_counters = evaluate_non_pbr_input_filter_counters_cached_with_logical(
             worker_ctx.forwarding,
             Some(flow),
             meta,
+            Some(resolved_logical_ingress),
         );
         // #17038: capture via the single established-flow derivation, so the
         // frozen record carries the `Pbr`/`Input` source the uncached paths
         // name for the same term. No input filter (or no `then log` term)
         // captures nothing, exactly as the old log-only copy did.
         let seed_input_filter_log = {
-            let ingress_ifindex = resolve_ingress_logical_ifindex(
-                worker_ctx.forwarding,
-                meta.ingress_ifindex as i32,
-                meta.ingress_vlan_id,
-            )
-            .unwrap_or(meta.ingress_ifindex as i32);
+            let ingress_ifindex = resolved_logical_ingress;
             let is_v6 = matches!(flow.dst_ip, std::net::IpAddr::V6(_));
             crate::filter::interface_input_filter(
                 &worker_ctx.forwarding.filter_state,
@@ -173,7 +182,7 @@ pub(super) fn stage_flow_cache_seed(
                 )
             })
         };
-        if let Some(mut entry) = FlowCacheEntry::from_forward_decision(
+        if let Some(mut entry) = FlowCacheEntry::from_forward_decision_with_logical(
             flow,
             meta,
             validation,
@@ -209,6 +218,7 @@ pub(super) fn stage_flow_cache_seed(
             // pre-resolve snapshot cannot already reflect it
             // (closes the #3918 TOCTOU).
             neighbor_mac_epoch_at_resolve,
+            Some(resolved_logical_ingress),
         )
     {
         if !seed_packet_already_counted {
@@ -244,12 +254,7 @@ pub(super) fn stage_flow_cache_seed(
                 );
         }
         if entry.metadata.ingress_zone == 0 {
-            let logical = resolve_ingress_logical_ifindex(
-                worker_ctx.forwarding,
-                meta.ingress_ifindex as i32,
-                meta.ingress_vlan_id,
-            )
-            .unwrap_or(meta.ingress_ifindex as i32);
+            let logical = resolved_logical_ingress;
             // #12865 / #17031: use the admission zone pair, exactly as
             // the admission sites do — the ONE rule in
             // `transit_policy::admission_zone_override`; the raw claimed
@@ -326,6 +331,7 @@ pub(super) fn stage_flow_cache_deny_seed(
     now_ns: u64,
     now_secs: u64,
     worker_ctx: &WorkerContext,
+    logical_ingress_ifindex: Option<i32>,
 ) {
     // A scheduled DENY/REJECT is already enforced by the slow path while its
     // lease is expired. Do not seed an entry that lookup will immediately
@@ -338,18 +344,22 @@ pub(super) fn stage_flow_cache_deny_seed(
     let Some(flow) = flow else {
         return;
     };
-    let input_filter_counters = evaluate_non_pbr_input_filter_counters_cached(
-        worker_ctx.forwarding,
-        Some(flow),
-        meta,
-    );
-    let input_filter_log = {
-        let ingress_ifindex = resolve_ingress_logical_ifindex(
+    let resolved_logical_ingress = logical_ingress_ifindex.unwrap_or_else(|| {
+        resolve_ingress_logical_ifindex(
             worker_ctx.forwarding,
             meta.ingress_ifindex as i32,
             meta.ingress_vlan_id,
         )
-        .unwrap_or(meta.ingress_ifindex as i32);
+        .unwrap_or(meta.ingress_ifindex as i32)
+    });
+    let input_filter_counters = evaluate_non_pbr_input_filter_counters_cached_with_logical(
+        worker_ctx.forwarding,
+        Some(flow),
+        meta,
+        Some(resolved_logical_ingress),
+    );
+    let input_filter_log = {
+        let ingress_ifindex = resolved_logical_ingress;
         let is_v6 = matches!(flow.dst_ip, std::net::IpAddr::V6(_));
         crate::filter::interface_input_filter(
             &worker_ctx.forwarding.filter_state,
@@ -369,7 +379,7 @@ pub(super) fn stage_flow_cache_deny_seed(
             )
         })
     };
-    if let Some(entry) = FlowCacheEntry::from_deny_decision(
+    if let Some(entry) = FlowCacheEntry::from_deny_decision_with_logical(
         flow,
         meta,
         validation,
@@ -386,6 +396,7 @@ pub(super) fn stage_flow_cache_deny_seed(
         worker_ctx.forwarding,
         worker_ctx.ha_state,
         worker_ctx.rg_epochs,
+        Some(resolved_logical_ingress),
     ) {
         flow_cache.insert(entry);
     }
