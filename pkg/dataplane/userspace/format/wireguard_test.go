@@ -269,3 +269,77 @@ func TestFormatWireguardUnderLoadAdmissionDrops9908(t *testing.T) {
 		t.Errorf("detail reason table must name the under-load admission drops:\n%s", out)
 	}
 }
+
+// #20262: LastHandshakeUnixSecs is a tunnel-wide historical timestamp stamped
+// by any peer and never reset on session expiry. An unconfirmed peer (whether
+// never handshaken alongside a confirmed sibling peer, or after its former
+// session expired) must render "no session", never "handshake completed,
+// unconfirmed".
+func TestFormatWireguardPeerSessionDoesNotInheritTunnelHandshake20262(t *testing.T) {
+	now := time.Unix(1_770_000_090, 0)
+
+	t.Run("mixed two-peer tunnel", func(t *testing.T) {
+		st := userspace.ProcessStatus{WgTunnels: []userspace.WgTunnelStatus{{
+			Tunnel:                "wg0",
+			TunnelEndpointID:      3,
+			ListenPort:            51820,
+			LastHandshakeUnixSecs: 1_770_000_000,
+			Peers: []userspace.WgPeerStatus{
+				{
+					PeerPubkeyHex:    strings.Repeat("aa", 32),
+					PeerEndpoint:     "192.0.2.10:51820",
+					SessionConfirmed: true,
+				},
+				{
+					PeerPubkeyHex:    strings.Repeat("bb", 32),
+					PeerEndpoint:     "192.0.2.20:51820",
+					SessionConfirmed: false,
+				},
+			},
+		}}}
+		out := FormatWireguardStatus(st, false, now)
+		if strings.Contains(out, "handshake completed, unconfirmed") {
+			t.Fatalf("never-handshaken peer inherited tunnel handshake timestamp:\n%s", out)
+		}
+		peer2Idx := strings.Index(out, "Peer 2:")
+		if peer2Idx < 0 {
+			t.Fatalf("missing Peer 2 block:\n%s", out)
+		}
+		peer1Block := out[:peer2Idx]
+		peer2Block := out[peer2Idx:]
+		if !strings.Contains(peer1Block, "Session:            session confirmed") {
+			t.Errorf("Peer 1 missing confirmed session:\n%s", peer1Block)
+		}
+		if !strings.Contains(peer2Block, "Session:            no session") {
+			t.Errorf("Peer 2 must render 'no session':\n%s", peer2Block)
+		}
+		if !strings.Contains(out, "Latest handshake:   1m30s ago") {
+			t.Errorf("tunnel-wide Latest handshake line missing:\n%s", out)
+		}
+	})
+
+	t.Run("expired session retains tunnel timestamp", func(t *testing.T) {
+		st := userspace.ProcessStatus{WgTunnels: []userspace.WgTunnelStatus{{
+			Tunnel:                "wg0",
+			TunnelEndpointID:      3,
+			ListenPort:            51820,
+			LastHandshakeUnixSecs: 1_770_000_000,
+			SessionsExpired:       2,
+			Peers: []userspace.WgPeerStatus{{
+				PeerPubkeyHex:    strings.Repeat("aa", 32),
+				PeerEndpoint:     "192.0.2.10:51820",
+				SessionConfirmed: false,
+			}},
+		}}}
+		out := FormatWireguardStatus(st, false, now)
+		if strings.Contains(out, "handshake completed, unconfirmed") {
+			t.Fatalf("expired session rendered false completed-handshake state:\n%s", out)
+		}
+		if !strings.Contains(out, "Session:            no session") {
+			t.Errorf("expired peer must render 'no session':\n%s", out)
+		}
+		if !strings.Contains(out, "Latest handshake:   1m30s ago") {
+			t.Errorf("tunnel-wide Latest handshake line missing:\n%s", out)
+		}
+	})
+}

@@ -48,11 +48,14 @@ func FormatWireguardStatus(status userspace.ProcessStatus, detail bool, now time
 				endpoint = "(responder-only; learned at runtime)"
 			}
 			fmt.Fprintf(&b, "  Peer endpoint:      %s\n", endpoint)
+			// #20262: base per-peer Session state strictly on per-peer fields.
+			// t.LastHandshakeUnixSecs is a tunnel-wide historical stamp set by
+			// any peer's handshake and never cleared on expiry, so using it
+			// here falsely reports "handshake completed, unconfirmed" for
+			// never-handshaken peers and expired sessions.
 			state := "no session"
 			if p.SessionConfirmed {
 				state = "session confirmed"
-			} else if t.LastHandshakeUnixSecs > 0 {
-				state = "handshake completed, unconfirmed"
 			}
 			fmt.Fprintf(&b, "  Session:            %s\n", state)
 		}
