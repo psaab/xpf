@@ -150,7 +150,13 @@ bash)
 			a=${a//\/work/$MOCK_ROOT/work}
 			args+=("${a//\/var\/log\//$MOCK_ROOT/}")
 		done
-		exec bash -s "${args[@]}" --allow-unprivileged --lock "$MOCK_ROOT/sweep.lock"
+		wtgt_opt=()
+		if [[ -n "${MOCK_WTGT:-}" && -d "${MOCK_WTGT}" ]]; then
+			wtgt_opt=(--wtgt-root "$MOCK_WTGT")
+		else
+			wtgt_opt=(--wtgt-root "")
+		fi
+		exec bash -s "${args[@]}" "${wtgt_opt[@]}" --allow-unprivileged --lock "$MOCK_ROOT/sweep.lock"
 	fi
 	if [[ "${2:-}" == -c ]]; then
 		# #19142: the VM-proof probe answers MOCK_VM_PROOF (default present);
@@ -1098,12 +1104,39 @@ wtgt_env_run() {
 		>"$tmp/$tag.out" 2>"$tmp/$tag.err" || rc=$?
 	echo "$rc"
 }
+expected_wtgt_id=$(printf '%s' "$long_lane" | sha256sum | cut -c1-8)
+expected_wtgt_dir="$tmp/wtgt/$expected_wtgt_id"
 rc=$(wtgt_env_run "$script" wtgt-short "$tmp/wtgt")
 strip_own "$tmp/wtgt-short.out"
-if [[ "$rc" == 0 && "$(cat "$tmp/wtgt-short.out.cmd")" == "$tmp/wtgt $tmp/wtgt" ]]; then
-	ok "#19552: writable /wtgt aligns TMPDIR=/wtgt with GOTMPDIR=/wtgt even for a long lane name"
+if [[ "$rc" == 0 && "$(cat "$tmp/wtgt-short.out.cmd")" == "$expected_wtgt_dir $expected_wtgt_dir" ]]; then
+	ok "#19552/#20400: writable /wtgt aligns TMPDIR and GOTMPDIR to short per-lane /wtgt/<8hex> ($expected_wtgt_id)"
 else
-	bad "#19552: writable /wtgt (rc $rc) got '$(cat "$tmp/wtgt-short.out.cmd")', want '$tmp/wtgt $tmp/wtgt'"
+	bad "#19552/#20400: writable /wtgt (rc $rc) got '$(cat "$tmp/wtgt-short.out.cmd")', want '$expected_wtgt_dir $expected_wtgt_dir'"
+fi
+# #20400: --cleanup-on-success reclaims the per-lane /wtgt/<8hex> scratch subdir too.
+echo "residue" >"$expected_wtgt_dir/go-build-leak"
+rc_cl=0
+(cd "$tmp/repo" && env PATH="$tmp/bin:$PATH" MOCK_ROOT="$tmp" MOCK_WTGT="$tmp/wtgt" \
+	bash "$script" --runner mock:runner --name "$long_lane" --no-sync --cleanup-on-success -- 'true') >"$tmp/wtgt-cleanup.out" 2>&1 || rc_cl=$?
+if [[ "$rc_cl" == 0 && ! -e "$expected_wtgt_dir" ]]; then
+	ok "#20400: --cleanup-on-success reclaims per-lane /wtgt/<8hex> scratch directory"
+else
+	bad "#20400: --cleanup-on-success left $expected_wtgt_dir behind (rc=$rc_cl): $(cat "$tmp/wtgt-cleanup.out")"
+fi
+mkdir -p "$tmp/work/$long_lane/src" "$tmp/work/$long_lane/tmp"
+# #20400: a symlink at /wtgt/<8hex> must NOT be chmodded or used for TMPDIR/GOTMPDIR.
+sym_target="$tmp/wtgt-sym-target"
+mkdir -p "$sym_target"
+chmod 0700 "$sym_target"
+ln -s "$sym_target" "$expected_wtgt_dir"
+rc_sym=$(wtgt_env_run "$script" wtgt-symlink "$tmp/wtgt")
+strip_own "$tmp/wtgt-symlink.out"
+sym_mode=$(stat -c '%a' "$sym_target")
+rm -f "$expected_wtgt_dir"
+if [[ "$rc_sym" == 0 && "$(cat "$tmp/wtgt-symlink.out.cmd")" == "$tmp/work/$long_lane/tmp $tmp/work/$long_lane/tmp" && "$sym_mode" == "700" ]]; then
+	ok "#20400: symlinked /wtgt/<8hex> is refused (falls back to /work/<lane>/tmp without chmodding target)"
+else
+	bad "#20400: symlinked /wtgt/<8hex> (rc=$rc_sym mode=$sym_mode out='$(cat "$tmp/wtgt-symlink.out.cmd")')"
 fi
 rc=$(wtgt_env_run "$script" wtgt-fallback "$tmp/wtgt-blocker/wtgt")
 strip_own "$tmp/wtgt-fallback.out"
@@ -1121,7 +1154,7 @@ if [[ "$(id -u)" -ne 0 ]]; then
 		bad "#19552: read-only /wtgt fallback (rc $rc) got '$(cat "$tmp/wtgt-ro.out.cmd")', want '$tmp/work/$long_lane/tmp $tmp/work/$long_lane/tmp'"
 	fi
 fi
-if mutant no-short-tmpdir 's|if \[ -d /wtgt \] && \[ -w /wtgt \]; then export TMPDIR=/wtgt GOTMPDIR=/wtgt; fi; ||'; then
+if mutant no-short-tmpdir 's|if \[ -d /wtgt \] && \[ ! -L /wtgt \] && \[ -w /wtgt \]; then _wtgt_lane=.*fi; fi; fi; ||'; then
 	rc=$(wtgt_env_run "$tmp/no-short-tmpdir.sh" wtgt-mut "$tmp/wtgt")
 	strip_own "$tmp/wtgt-mut.out"
 	if [[ "$rc" == 0 && "$(cat "$tmp/wtgt-mut.out.cmd")" == "$tmp/work/$long_lane/tmp $tmp/work/$long_lane/tmp" ]]; then

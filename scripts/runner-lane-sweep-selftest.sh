@@ -325,5 +325,53 @@ else
 	fi
 fi
 
+# #20400: --wtgt-root sweeps idle per-lane /wtgt/<8hex> dirs and stale flat
+# files while preserving active, in-use, and live-lane-paired /wtgt entries.
+live_lane_id=$(printf '%s' "live-work-lane" | sha256sum | cut -c1-8)
+mkdir -p "$tmp/wtgt-work/live-work-lane" "$tmp/wtgt-dir/deadbeef" "$tmp/wtgt-dir/cafebabe" \
+	"$tmp/wtgt-dir/busy1234" "$tmp/wtgt-dir/$live_lane_id"
+echo "leaked" >"$tmp/wtgt-dir/deadbeef/go-build-leak"
+echo "busy" >"$tmp/wtgt-dir/busy1234/open.tmp"
+echo "paired" >"$tmp/wtgt-dir/$live_lane_id/old.tmp"
+echo "flat" >"$tmp/wtgt-dir/go-test-watch-state.stale"
+t0=$(date +%s); wait_age "$t0"
+# Touch ONLY the /work lane (not its /wtgt dir) to prove live-lane pairing protects old /wtgt/<id>.
+echo "active" >"$tmp/wtgt-work/live-work-lane/marker"
+echo "fresh" >"$tmp/wtgt-dir/cafebabe/active.tmp"
+(cd / && exec 3<"$tmp/wtgt-dir/busy1234/open.tmp" && exec "$sleep_bin" 300) </dev/null >/dev/null 2>&1 &
+wtgt_busy_pid=$!
+pids+=("$wtgt_busy_pid")
+sleep 0.2
+bash "$subject" --root "$tmp/wtgt-work" --wtgt-root "$tmp/wtgt-dir" --idle-s 1 --allow-unprivileged \
+	--lock "$tmp/wtgt-sweep.lock" --log "$tmp/wtgt-sweep.log" >/dev/null 2>&1
+if [[ ! -e "$tmp/wtgt-dir/deadbeef" && ! -e "$tmp/wtgt-dir/go-test-watch-state.stale" && -d "$tmp/wtgt-dir/cafebabe" && -d "$tmp/wtgt-dir/busy1234" && -d "$tmp/wtgt-dir/$live_lane_id" ]]; then
+	ok "#20400: --wtgt-root sweeps idle subdir + stale flat file while keeping active, in-use, and live-lane-paired dirs"
+else
+	bad "#20400: --wtgt-root unexpected state: deadbeef=$(test -e "$tmp/wtgt-dir/deadbeef" && echo kept || echo gone) flat=$(test -e "$tmp/wtgt-dir/go-test-watch-state.stale" && echo kept || echo gone) cafebabe=$(test -e "$tmp/wtgt-dir/cafebabe" && echo kept || echo gone) busy=$(test -e "$tmp/wtgt-dir/busy1234" && echo kept || echo gone) paired=$(test -e "$tmp/wtgt-dir/$live_lane_id" && echo kept || echo gone)"
+fi
+kill "$wtgt_busy_pid" 2>/dev/null || true
+wait "$wtgt_busy_pid" 2>/dev/null || true
+
+# #20400: safe single-lane flag combinations:
+# (a) --lane with non-empty --wtgt-root without --wtgt-lane is refused (rc 2) and touches nothing.
+# (b) --wtgt-lane without --lane sweeps ONLY that wtgt dir and leaves idle /work lanes untouched.
+mkdir -p "$tmp/wtgt-flags-work/idle-lane" "$tmp/wtgt-flags-wtgt/onlythis" "$tmp/wtgt-flags-wtgt/keepother"
+t0=$(date +%s); wait_age "$t0"
+fl_rc=0
+bash "$subject" --root "$tmp/wtgt-flags-work" --lane idle-lane --wtgt-root "$tmp/wtgt-flags-wtgt" \
+	--idle-s 0 --allow-unprivileged --lock "$tmp/wtgt-flags.lock" --log "$tmp/wtgt-flags.log" >/dev/null 2>&1 || fl_rc=$?
+if [[ "$fl_rc" == 2 && -d "$tmp/wtgt-flags-work/idle-lane" && -d "$tmp/wtgt-flags-wtgt/onlythis" ]]; then
+	ok "#20400: --lane with --wtgt-root without --wtgt-lane is refused (rc 2) and leaves all dirs intact"
+else
+	bad "#20400: --lane + --wtgt-root without --wtgt-lane expected rc=2 and intact dirs, got rc=$fl_rc"
+fi
+bash "$subject" --root "$tmp/wtgt-flags-work" --wtgt-root "$tmp/wtgt-flags-wtgt" --wtgt-lane onlythis \
+	--idle-s 0 --allow-unprivileged --lock "$tmp/wtgt-flags.lock" --log "$tmp/wtgt-flags.log" >/dev/null 2>&1
+if [[ ! -e "$tmp/wtgt-flags-wtgt/onlythis" && -d "$tmp/wtgt-flags-wtgt/keepother" && -d "$tmp/wtgt-flags-work/idle-lane" ]]; then
+	ok "#20400: --wtgt-lane without --lane sweeps only that wtgt dir without walking /work"
+else
+	bad "#20400: --wtgt-lane-only sweep left unexpected state"
+fi
+
 echo "runner-lane-sweep selftest: ${pass} passed, ${fail} failed"
 [[ "$fail" -eq 0 ]]

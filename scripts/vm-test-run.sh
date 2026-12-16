@@ -274,6 +274,11 @@ if [[ ! "$name" =~ ^[A-Za-z0-9._-]+$ || "$name" =~ ^\.+$ ]]; then
 	exit 2
 fi
 base="/work/${name}"
+# #20400: short deterministic per-lane scratch subdir under /wtgt (14 chars,
+# leaving 93 bytes below the 107-byte AF_UNIX sun_path limit) so interrupted
+# or timed-out runs leave identifiable, sweepable residue instead of leaking
+# flat into runner-global /wtgt forever.
+wtgt_lane_id=$(printf '%s' "$name" | sha256sum | cut -c1-8)
 
 # #19411: workstation-side per-lane exclusive flock spanning sync through
 # --cleanup-on-success. Acquired before any runner-side work or --root lock
@@ -967,7 +972,7 @@ fi
 # get their own cache so they never leave root-owned entries in runner's.
 gocache=/home/runner/.cache/go-build
 [[ "$as_root" -eq 1 ]] && gocache=/root/.cache/go-build
-env_prefix="export CARGO_TARGET_DIR='${base}/target' TMPDIR='${base}/tmp' GOTMPDIR='${base}/tmp' GOCACHE='${gocache}' GOFLAGS='-buildvcs=false' XPF_TEST_RUNNER_LANE='${name}'; [ -d /wtgt ] || mkdir -p -m 1777 /wtgt 2>/dev/null || true; if [ -d /wtgt ] && [ -w /wtgt ]; then export TMPDIR=/wtgt GOTMPDIR=/wtgt; fi; [ -f \"\$HOME/.cargo/env\" ] && . \"\$HOME/.cargo/env\"; cd '${base}/src' || { echo 'vm-test-run: no source tree at ${base}/src (sync it first)' >&2; exit 2; }"
+env_prefix="export CARGO_TARGET_DIR='${base}/target' TMPDIR='${base}/tmp' GOTMPDIR='${base}/tmp' GOCACHE='${gocache}' GOFLAGS='-buildvcs=false' XPF_TEST_RUNNER_LANE='${name}'; [ -d /wtgt ] || [ -L /wtgt ] || mkdir -p -m 1777 /wtgt 2>/dev/null || true; if [ -d /wtgt ] && [ ! -L /wtgt ] && [ -w /wtgt ]; then _wtgt_lane='/wtgt/${wtgt_lane_id}'; if [ ! -e \"\$_wtgt_lane\" ] && [ ! -L \"\$_wtgt_lane\" ]; then mkdir -p -m 1777 \"\$_wtgt_lane\" 2>/dev/null || true; fi; if [ -d \"\$_wtgt_lane\" ] && [ ! -L \"\$_wtgt_lane\" ]; then chmod 1777 \"\$_wtgt_lane\" 2>/dev/null || true; if [ -w \"\$_wtgt_lane\" ]; then touch \"\$_wtgt_lane\" 2>/dev/null || true; export TMPDIR=\"\$_wtgt_lane\" GOTMPDIR=\"\$_wtgt_lane\"; fi; fi; fi; [ -f \"\$HOME/.cargo/env\" ] && . \"\$HOME/.cargo/env\"; cd '${base}/src' || { echo 'vm-test-run: no source tree at ${base}/src (sync it first)' >&2; exit 2; }"
 # #19080: a mutation lane says so to everything it runs.
 [[ "$mutation" -eq 1 ]] && env_prefix+="; export XPF_MUTATION_LANE=1"
 # #19139: one stream, in write order (see "Stream order" above).
@@ -1518,7 +1523,7 @@ fi
 # runner (it keeps a lane with a process cwd or fd under it).
 if [[ "$cleanup_on_success" -eq 1 ]]; then
 	if [[ "$rc" -eq 0 ]]; then
-		if ! incus exec "$runner" -- bash -s -- --root /work --lane "$name" --idle-s 0 \
+		if ! incus exec "$runner" -- bash -s -- --root /work --lane "$name" --wtgt-lane "$wtgt_lane_id" --idle-s 0 \
 			--log /var/log/xpf-lane-sweep.log <"$(dirname "$0")/runner-lane-sweep.sh" 9>&- >&2; then
 			echo "vm-test-run: warning: could not clean up ${base} on ${runner}" >&2
 		fi

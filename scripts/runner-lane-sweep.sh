@@ -45,6 +45,10 @@ root=/work
 idle_s=21600
 lane_given=0
 only=""
+wtgt_root=""
+wtgt_root_given=0
+wtgt_lane=""
+wtgt_lane_given=0
 log=/var/log/xpf-lane-sweep.log
 lock_file=""
 dry=0
@@ -64,6 +68,8 @@ while [[ $# -gt 0 ]]; do
 	--root) need_val "$1" "$#"; root=$2; shift 2 ;;
 	--idle-s) need_val "$1" "$#"; idle_s=$2; shift 2 ;;
 	--lane) need_val "$1" "$#"; lane_given=1; only=$2; shift 2 ;;
+	--wtgt-root) need_val "$1" "$#"; wtgt_root_given=1; wtgt_root=$2; shift 2 ;;
+	--wtgt-lane) need_val "$1" "$#"; wtgt_lane_given=1; wtgt_lane=$2; shift 2 ;;
 	--log) need_val "$1" "$#"; log=$2; shift 2 ;;
 	--lock) need_val "$1" "$#"; lock_file=$2; shift 2 ;;
 	--proc-root) need_val "$1" "$#"; proc_root=$2; shift 2 ;;
@@ -87,11 +93,37 @@ if [[ "$lane_given" -eq 1 ]]; then
 		exit 2
 	fi
 fi
+if [[ "$wtgt_lane_given" -eq 1 ]]; then
+	if [[ -z "$wtgt_lane" || ! "$wtgt_lane" =~ ^[A-Za-z0-9._-]+$ || "$wtgt_lane" =~ ^\.+$ || "$wtgt_lane" == .xpf-sweep.* ]]; then
+		echo "runner-lane-sweep: bad wtgt lane name: '$wtgt_lane'" >&2
+		exit 2
+	fi
+fi
+
+if [[ "$lane_given" -eq 1 && "$wtgt_root_given" -eq 1 && -n "$wtgt_root" && "$wtgt_lane_given" -eq 0 ]]; then
+	echo "runner-lane-sweep: refusing --lane with non-empty --wtgt-root without --wtgt-lane (#20400)" >&2
+	exit 2
+fi
 
 root=$(realpath -e -- "$root" 2>/dev/null) || { echo "runner-lane-sweep: no lane root" >&2; exit 2; }
 if [[ ! -d "$root" || "$root" == "/" ]]; then
 	echo "runner-lane-sweep: refusing unsafe lane root: $root" >&2
 	exit 2
+fi
+
+# #20400: when sweeping the default /work root (hourly timer) or when
+# --wtgt-lane is given without an explicit --wtgt-root, also target /wtgt so
+# per-lane /wtgt/<8hex> scratch dirs and legacy flat /wtgt residue are reclaimed.
+if [[ "$wtgt_root_given" -eq 0 ]]; then
+	if [[ "$wtgt_lane_given" -eq 1 || ( "$root" == "/work" && "$lane_given" -eq 0 ) ]]; then
+		wtgt_root=/wtgt
+	fi
+elif [[ -n "$wtgt_root" ]]; then
+	wtgt_root=$(realpath -e -- "$wtgt_root" 2>/dev/null) || { echo "runner-lane-sweep: no wtgt root" >&2; exit 2; }
+	if [[ ! -d "$wtgt_root" || "$wtgt_root" == "/" ]]; then
+		echo "runner-lane-sweep: refusing unsafe wtgt root: $wtgt_root" >&2
+		exit 2
+	fi
 fi
 
 if [[ -z "$lock_file" ]]; then
@@ -411,7 +443,7 @@ rollback_aside() {
 }
 
 sweep_one() {
-	local dir=$1 name base_name aside_pid aside who urc
+	local dir=$1 sweep_root=${2:-$root} name base_name aside_pid aside who urc
 	name=$(basename -- "$dir")
 	if [[ "$name" == .xpf-sweep.* ]]; then
 		aside_pid=${name##*.}
@@ -451,7 +483,7 @@ sweep_one() {
 		say "would remove $name (nothing modified for ${idle_s}s, no process cwd/root/exe/fd/map under it)"
 		return 0
 	fi
-	aside="$root/.xpf-sweep.${base_name}.$$"
+	aside="$sweep_root/.xpf-sweep.${base_name}.$$"
 	[[ "$dir" == "$aside" ]] || mv -T -- "$dir" "$aside" || { say "skipped $name: could not rename it aside"; return 0; }
 	# Post-rename re-checks (TOCTOU barrier): type, mounts (including
 	# same-filesystem bind mounts), recency, and process users.
@@ -486,13 +518,109 @@ sweep_one() {
 	fi
 }
 
+# #20400: reclaim stale plain regular files directly under /wtgt (legacy flat
+# residue such as go-test-watch-state.*) with the same recency and /proc user
+# checks used for directories.
+sweep_wtgt_file() {
+	local path=$1 name who urc
+	name=$(basename -- "$path")
+	if [[ -L "$path" || ! -f "$path" ]]; then
+		return 0
+	fi
+	if recent "$path"; then
+		return 0
+	fi
+	urc=0
+	who=$(users "$path") || urc=$?
+	if [[ "$urc" -ne 0 ]]; then
+		say "kept wtgt/$name: /proc user scan failed (fail-closed)"
+		return 0
+	fi
+	if [[ -n "$who" ]]; then
+		say "kept wtgt/$name: idle for ${idle_s}s but in use by ${who}"
+		return 0
+	fi
+	if [[ "$dry" -eq 1 ]]; then
+		say "would remove wtgt/$name (nothing modified for ${idle_s}s, no process holding it open)"
+		return 0
+	fi
+	if rm -f -- "$path"; then
+		say "removed wtgt/$name (nothing modified for ${idle_s}s, no process holding it open)"
+	else
+		say "WARNING: could not remove $path"
+	fi
+}
+
+declare -A live_wtgt_ids=()
+
+# #20400: record the 8-hex /wtgt lane ID of every surviving /work/<lane> after
+# sweeping $root so a full /wtgt sweep never deletes scratch belonging to an
+# active or kept lane (even if that lane's /wtgt dir has been quiet > --idle-s).
+collect_live_wtgt_ids() {
+	live_wtgt_ids=()
+	shopt -s nullglob
+	local d b id
+	for d in "$root"/*; do
+		[[ -d "$d" && ! -L "$d" ]] || continue
+		b=$(basename -- "$d")
+		[[ "$b" == .xpf-sweep.* ]] && continue
+		id=$(printf '%s' "$b" | sha256sum | cut -c1-8)
+		live_wtgt_ids["$id"]="$b"
+	done
+}
+
+sweep_wtgt() {
+	[[ -n "$wtgt_root" && -d "$wtgt_root" && ! -L "$wtgt_root" ]] || return 0
+	local resolved
+	resolved=$(realpath -e -- "$wtgt_root" 2>/dev/null) || return 0
+	[[ -d "$resolved" && "$resolved" != "/" ]] || return 0
+	if [[ "$wtgt_lane_given" -eq 1 ]]; then
+		[[ -e "$resolved/$wtgt_lane" || -L "$resolved/$wtgt_lane" ]] || return 0
+		sweep_one "$resolved/$wtgt_lane" "$resolved"
+		return 0
+	fi
+	shopt -s nullglob
+	local entry entry_name match_id
+	for entry in "$resolved"/* "$resolved"/.xpf-sweep.*; do
+		entry_name=$(basename -- "$entry")
+		match_id="$entry_name"
+		if [[ "$match_id" == .xpf-sweep.* ]]; then
+			match_id=${match_id#.xpf-sweep.}
+			if [[ "$match_id" =~ ^(.+)\.[0-9]+$ ]]; then
+				match_id=${BASH_REMATCH[1]}
+			fi
+		fi
+		if [[ -n "${live_wtgt_ids[$match_id]:-}" ]]; then
+			say "kept wtgt/$entry_name: paired with live lane ${live_wtgt_ids[$match_id]}"
+			continue
+		fi
+		if [[ -L "$entry" ]]; then
+			say "skipped wtgt/$entry_name: symlink"
+		elif [[ -d "$entry" ]]; then
+			sweep_one "$entry" "$resolved"
+		elif [[ -f "$entry" ]]; then
+			sweep_wtgt_file "$entry"
+		fi
+	done
+}
+
 if [[ "$lane_given" -eq 1 ]]; then
-	[[ -e "$root/$only" || -L "$root/$only" ]] || exit 0
-	sweep_one "$root/$only"
+	if [[ -e "$root/$only" || -L "$root/$only" ]]; then
+		sweep_one "$root/$only" "$root"
+	fi
+	if [[ "$wtgt_lane_given" -eq 1 ]]; then
+		sweep_wtgt
+	fi
+	exit 0
+fi
+if [[ "$wtgt_lane_given" -eq 1 ]]; then
+	sweep_wtgt
 	exit 0
 fi
 shopt -s nullglob
 for dir in "$root"/* "$root"/.xpf-sweep.*; do
-	sweep_one "$dir"
+	sweep_one "$dir" "$root"
 done
+collect_live_wtgt_ids
+sweep_wtgt
 exit 0
