@@ -57,11 +57,15 @@ type Client struct {
 type Option func(*Client)
 
 // WithHTTPClient overrides the underlying *http.Client (useful for custom TLS
-// roots or httptest servers).
+// roots or httptest servers) without mutating the caller-provided client.
+// When combined with NewUnix, the Unix domain socket dialer is preserved on a
+// cloned client/transport and non-*http.Transport RoundTrippers fail closed so
+// traffic can never escape to TCP host "xpf:80" (#20390).
 func WithHTTPClient(hc *http.Client) Option {
 	return func(c *Client) {
 		if hc != nil {
-			c.httpClient = hc
+			cloned := *hc
+			c.httpClient = &cloned
 		}
 	}
 }
@@ -118,25 +122,59 @@ func New(baseURL string, opts ...Option) *Client {
 	return c
 }
 
+// unixRejectTransport fails closed when a caller passes an opaque custom
+// http.RoundTripper to NewUnix via WithHTTPClient (#20390). An arbitrary
+// RoundTripper cannot have its underlying dialer pinned to the Unix socket and
+// could otherwise route credentials and bodies over TCP to "http://xpf".
+type unixRejectTransport struct{}
+
+func (unixRejectTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("client.NewUnix: custom non-*http.Transport RoundTripper cannot enforce Unix socket routing")
+}
+
 // NewUnix constructs a Client talking HTTP over a local Unix domain socket.
+// Options such as WithHTTPClient and WithTimeout are applied onto a cloned
+// http.Client while preserving the Unix socket dialer so credentials and
+// request bodies can never fall back to TCP host "xpf:80" (#20390).
 func NewUnix(sockPath string, opts ...Option) *Client {
-	hc := &http.Client{
-		Timeout: 30 * time.Second,
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
-			},
-		},
+	unixDial := func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
 	}
 	c := &Client{
-		baseURL:    "http://xpf",
-		httpClient: hc,
+		baseURL: "http://xpf",
+		httpClient: &http.Client{
+			Timeout: 30 * time.Second,
+		},
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(c)
 		}
 	}
+	hc := &http.Client{Timeout: 30 * time.Second}
+	if c.httpClient != nil {
+		cloned := *c.httpClient
+		hc = &cloned
+	}
+	switch tr := hc.Transport.(type) {
+	case nil:
+		hc.Transport = &http.Transport{DialContext: unixDial}
+	case *http.Transport:
+		if tr == nil {
+			hc.Transport = &http.Transport{DialContext: unixDial}
+			break
+		}
+		clonedTr := tr.Clone()
+		clonedTr.Proxy = nil
+		clonedTr.Dial = nil
+		clonedTr.DialTLS = nil
+		clonedTr.DialTLSContext = nil
+		clonedTr.DialContext = unixDial
+		hc.Transport = clonedTr
+	default:
+		hc.Transport = unixRejectTransport{}
+	}
+	c.httpClient = hc
 	return c
 }
 
