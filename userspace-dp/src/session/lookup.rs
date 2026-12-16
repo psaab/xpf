@@ -3477,7 +3477,7 @@ const L3_PROBE_SCAN_BUDGET: usize = 8;
 /// (or `None` for a stale handle). The probe never trusts a stored bucket
 /// identity: every visited member's reverse key is re-derived from its
 /// live record, exactly as the pre-#15087 full scan did.
-fn probe_l3_reverse_bucket<'a, G, F>(
+pub(super) fn probe_l3_reverse_bucket<'a, G, F>(
     bucket: &L3ReverseBucket,
     index_key: &L3ReverseKey,
     reply_key: &L3ReverseKey,
@@ -3512,7 +3512,15 @@ where
         else {
             continue;
         };
-        if l3_reverse_fragment_index_key(forward_reply_key) == *index_key {
+        // #20522: in exact-protocol mode `counted` is `bucket.count_for(proto)`,
+        // so `counted_visited` must only count visited forward members matching
+        // that protocol. Counting all protocols let an over-budget mixed bucket
+        // (e.g. 9 TCP + 1 unvisited live UDP) saturate `counted_visited >= counted`
+        // and fail open with `false` while the live UDP member sat unvisited.
+        if !entry.metadata.is_reverse
+            && l3_reverse_fragment_index_key(forward_reply_key) == *index_key
+            && (!exact || forward_reply_key.protocol == reply_key.protocol)
+        {
             counted_visited += 1;
         }
         if entry.metadata.is_reverse

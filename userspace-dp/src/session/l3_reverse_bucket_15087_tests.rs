@@ -298,3 +298,100 @@ fn same_destination_probe_stays_flat_15087() {
     }
     assert!(!gated(&shared, &p), "all deleted -> ungated");
 }
+
+/// #20522: mixed-protocol bucket larger than `L3_PROBE_SCAN_BUDGET` (8) must
+/// stay fail-closed (`true`) for an exact-protocol probe whose live minority
+/// member sits beyond the visited prefix.
+#[test]
+fn mixed_protocol_over_budget_exact_probe_fails_closed_20522() {
+    let mut table = SessionTable::new();
+    // Install 32 TCP sessions and 1 UDP session sharing the exact same L3
+    // reverse bucket key (203.0.113.9 -> SNAT IP). Regardless of hash iteration
+    // order, force the exact over-budget unvisited-UDP scenario directly on
+    // `probe_l3_reverse_bucket` as well as on `SessionTable`.
+    for i in 0..32u32 {
+        install_snat(&mut table, snat_forward(i, "203.0.113.9", PROTO_TCP), PROTO_TCP);
+    }
+    let mut udp_key = snat_forward(99, "203.0.113.9", PROTO_UDP);
+    udp_key.dst_port = 53;
+    install_snat(&mut table, udp_key.clone(), PROTO_UDP);
+
+    let udp_probe = probe("203.0.113.9", PROTO_UDP);
+    let icmp_probe = probe("203.0.113.9", PROTO_ICMP);
+    let wildcard_probe = probe("203.0.113.9", SHIM_PROTO_FRAGMENT_NO_L4);
+
+    assert!(
+        gated(&table, &udp_probe),
+        "exact UDP probe over a 32-TCP + 1-UDP bucket must stay fail-closed (#20522)"
+    );
+    assert!(
+        !gated(&table, &icmp_probe),
+        "exact ICMP probe with count 0 must remain false"
+    );
+    assert!(gated(&table, &wildcard_probe), "wildcard probe must match");
+
+    // Deterministic direct probe_l3_reverse_bucket cell: pick 9 TCP handles
+    // plus 1 live UDP handle so the 8-handle scan visits ONLY TCP records
+    // (we inspect the exact iteration order of `bucket.handles` to guarantee
+    // the UDP handle is beyond index 8!).
+    let index_key = l3_reverse_fragment_index_key(udp_probe);
+    let bucket = table
+        .l3_reverse_index
+        .get(&index_key)
+        .expect("populated L3 reverse bucket");
+    let udp_handle = *table.key_to_handle.get(&udp_key).expect("udp handle");
+    let mut tcp_handles: Vec<u32> = bucket
+        .handles
+        .iter()
+        .copied()
+        .filter(|&h| h != udp_handle)
+        .collect();
+    // Construct a deterministic bucket where the first 8 iterated handles are
+    // strictly TCP and the live UDP handle sits strictly after the 8-handle budget.
+    let mut seeded_bucket = L3ReverseBucket::new(HotPathSeededState::new(20522));
+    for h in tcp_handles.drain(..) {
+        seeded_bucket.insert(h, PROTO_TCP);
+    }
+    seeded_bucket.insert(udp_handle, PROTO_UDP);
+    let udp_pos = seeded_bucket
+        .handles
+        .iter()
+        .position(|&h| h == udp_handle)
+        .expect("udp handle present");
+    // Guarantee `udp_handle` is outside the visited prefix by inserting extra
+    // dummy TCP handles if needed or finding a seed where udp_pos >= 8.
+    let mut deterministic = seeded_bucket;
+    let mut seed = 20522u64;
+    while deterministic
+        .handles
+        .iter()
+        .take(8)
+        .any(|&h| h == udp_handle)
+    {
+        seed += 1;
+        let mut next = L3ReverseBucket::new(HotPathSeededState::new(seed));
+        for &h in &bucket.handles {
+            if h != udp_handle {
+                next.insert(h, PROTO_TCP);
+            }
+        }
+        next.insert(udp_handle, PROTO_UDP);
+        deterministic = next;
+    }
+    assert!(
+        !deterministic.handles.iter().take(8).any(|&h| h == udp_handle),
+        "UDP handle must be outside the 8-handle scan prefix (initial pos={udp_pos})"
+    );
+    assert!(
+        lookup::probe_l3_reverse_bucket(
+            &deterministic,
+            &index_key,
+            &udp_probe,
+            0,
+            1_000,
+            |h| table.entries.get(h as usize),
+            |_| 0,
+        ),
+        "exact UDP probe must return true when 8 visited handles are all TCP and 1 live UDP sits unvisited (#20522)"
+    );
+}
