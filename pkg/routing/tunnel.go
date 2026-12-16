@@ -130,6 +130,10 @@ type tunnelManager struct {
 	// WG (the link is kept); this set exists solely so removal can find
 	// the now-absent WG name and reconcile its addresses to empty.
 	wgConfigured map[string]bool
+	// appliedEndpoints records configured {Source, Destination} per tunnel
+	// applied in the latest round so GetStatus reports endpoints for
+	// AnchorOnly TUN devices (which carry no kernel GRE/IPIP attributes, #20519).
+	appliedEndpoints map[string][2]string
 }
 
 // ensureReconcileStateLocked lazily initializes the reconcile maps so
@@ -153,6 +157,9 @@ func (t *tunnelManager) ensureReconcileStateLocked() {
 	}
 	if t.linkGen == nil {
 		t.linkGen = map[string]*atomic.Uint64{}
+	}
+	if t.appliedEndpoints == nil {
+		t.appliedEndpoints = map[string][2]string{}
 	}
 }
 
@@ -425,6 +432,7 @@ func (t *tunnelManager) Apply(tunnels []*config.TunnelConfig) error {
 	}
 	t.ownedNames = next
 	t.tunnels = nil // success-tracked (GetStatus); rebuilt below
+	t.appliedEndpoints = make(map[string][2]string, len(tunnels))
 
 	// WireGuard address-prune-on-removal diff (#1919). WG links persist
 	// (#1432 S2a) and are deliberately excluded from `desired`/ownedNames
@@ -1181,6 +1189,7 @@ func (t *tunnelManager) finishTunnelLocked(tc *config.TunnelConfig, link netlink
 	t.appliedAddrs[tc.Name] = t.reconcileLinkAddrsLocked(
 		link, tc.Name, tc.Addresses, t.appliedAddrs[tc.Name], kind)
 	t.tunnels = append(t.tunnels, tc.Name)
+	t.appliedEndpoints[tc.Name] = [2]string{tc.Source, tc.Destination}
 	return upErr
 }
 
@@ -1554,6 +1563,7 @@ func (t *tunnelManager) clearLocked() error {
 		}
 	}
 	t.tunnels = nil
+	t.appliedEndpoints = nil
 	// Reset the reconcile state with the devices: a post-Clear Apply
 	// adopts whatever survives instead of trusting stale ownership.
 	// #4901: EXCEPT the names whose LinkDel failed — retain their ownership so
@@ -1607,6 +1617,10 @@ func (t *tunnelManager) GetStatus() ([]TunnelStatus, error) {
 	// lock so a long netlink probe can't block applyConfig.
 	t.mu.Lock()
 	names := append([]string(nil), t.tunnels...)
+	endpoints := make(map[string][2]string, len(t.appliedEndpoints))
+	for k, v := range t.appliedEndpoints {
+		endpoints[k] = v
+	}
 	t.mu.Unlock()
 
 	var result []TunnelStatus
@@ -1634,6 +1648,14 @@ func (t *tunnelManager) GetStatus() ([]TunnelStatus, error) {
 		case *netlink.Ip6tnl:
 			ts.Source = tun.Local.String()
 			ts.Destination = tun.Remote.String()
+		}
+		if ep, ok := endpoints[name]; ok {
+			if ts.Source == "" {
+				ts.Source = ep[0]
+			}
+			if ts.Destination == "" {
+				ts.Destination = ep[1]
+			}
 		}
 
 		addrs, err := t.ops.AddrList(link, netlink.FAMILY_ALL)
