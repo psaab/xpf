@@ -157,6 +157,12 @@ func processStartTick(pid int) (uint64, bool) {
 	if len(rest) <= startTimeOffsetAfterComm {
 		return 0, false
 	}
+	// #20008: reject zombie ('Z') and dead ('X'/'x') states — /proc/<pid>/stat
+	// remains readable until reaped, so ignoring state treats an exited
+	// predecessor as still live.
+	if rest[0] == "Z" || rest[0] == "X" || rest[0] == "x" {
+		return 0, false
+	}
 	tick, err := strconv.ParseUint(rest[startTimeOffsetAfterComm], 10, 64)
 	if err != nil {
 		return 0, false
@@ -240,4 +246,25 @@ func currentEpochOwnerCached() selfEpochOwner {
 // simply falls back to raising, which is the pre-#7501 behaviour.
 func sameEpochOwner(o epochOwner, self selfEpochOwner) bool {
 	return self.ok && o == self.owner
+}
+
+// epochOwnerBlocksRaise reports whether a live sibling owner recorded in the
+// sidecar should block THIS process from raising above the persisted epoch
+// (#7501 / #20008).
+//
+// Only a live sibling that is NOT strictly older than self blocks a raise:
+//   - When self is strictly newer (self.owner.startTick > owner.startTick),
+//     owner is a shutting-down predecessor; self (the replacement survivor)
+//     must chain to prev+1 and take ownership so it is never pinned below a
+//     peer floor the predecessor already established (#20008).
+//   - When owner is strictly newer (or tied in the same boot tick), self
+//     declines so an exiting older incarnation cannot raise above the live
+//     replacement (#7501).
+//   - When self's identity is unknown (!self.ok) or owner is dead / another
+//     boot / same process, falls back to raising.
+func epochOwnerBlocksRaise(owner epochOwner, self selfEpochOwner) bool {
+	if !self.ok || sameEpochOwner(owner, self) || !epochOwnerAlive(owner) {
+		return false
+	}
+	return owner.startTick >= self.owner.startTick
 }

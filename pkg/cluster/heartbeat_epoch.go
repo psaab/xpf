@@ -1161,22 +1161,16 @@ func refineBootEpoch(path string, published *atomic.Uint64, lastWrote uint64) (w
 // exactly the state #7499 created on purpose. Only this function knows which
 // branch it took.
 func refineBootEpochReporting(path string, published *atomic.Uint64, lastWrote uint64) (wrote uint64, persistOwed bool) {
+	return refineBootEpochReportingWithSelf(path, published, lastWrote, currentEpochOwnerCached())
+}
+
+func refineBootEpochReportingWithSelf(path string, published *atomic.Uint64, lastWrote uint64, self selfEpochOwner) (wrote uint64, persistOwed bool) {
 	wrote = lastWrote
 	if err := fsatomic.MkdirAllDurable(filepath.Dir(path), 0o755); err != nil {
 		slog.Warn("cluster: HA boot-epoch state dir create failed; this incarnation's epoch is NOT durable "+
 			"(a backward clock step across the next restart could regress it)", "path", path, "err", err)
 		return wrote, true
 	}
-	// `ran` distinguishes "the lock could not be taken, so the critical section
-	// never executed" from "it ran and decided not to write" (#6724).
-	// withEpochFileLock reports nothing itself, and giving it a return value
-	// would churn every one of its callers for a fact the caller can observe
-	// here for free.
-	// #7501: this process's identity, resolved ONCE outside the lock. Reading
-	// /proc inside the critical section would put an unbounded read in a place
-	// the fail-closed rule is trying to keep short, and the answer cannot change
-	// during a pass.
-	self := currentEpochOwnerCached()
 	ran := false
 	withEpochFileLock(path, func() {
 		ran = true
@@ -1353,15 +1347,17 @@ func refineBootEpochReporting(path string, published *atomic.Uint64, lastWrote u
 			// action. Failing the other way would let one stale sidecar pin
 			// this node below its peer's floor durably, which is a worse
 			// version of the lockout this closes.
-			if owner, ok := readEpochOwner(path); ok && !sameEpochOwner(owner, self) && epochOwnerAlive(owner) {
-				slog.Warn("cluster: HA boot-epoch state was written by a LIVE sibling "+
+			if owner, ok := readEpochOwner(path); ok && epochOwnerBlocksRaise(owner, self) {
+				slog.Warn("cluster: HA boot-epoch state was written by a LIVE newer sibling "+
 					"incarnation; NOT raising above it (raising would make this process "+
-					"the peer's floor and get the survivor refused — #7501)",
+					"the peer's floor and get the survivor refused — #7501/#20008)",
 					"path", path, "persisted", prev, "published", epoch,
-					"owner_pid", owner.pid)
-				// Not a fault: a decision, so no persist is owed. The sibling's
-				// value stands and this incarnation keeps its own lower epoch,
-				// which the peer accepts because the sibling's is the floor.
+					"owner_pid", owner.pid, "owner_start_tick", owner.startTick,
+					"self_start_tick", self.owner.startTick)
+				// #20008: mark persistOwed so retryOwedBootEpochPersist
+				// re-evaluates if the newer sibling exits and this process
+				// unexpectedly survives.
+				persistOwed = true
 				return
 			}
 			epoch = next
