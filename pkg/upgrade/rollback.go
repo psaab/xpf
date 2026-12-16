@@ -95,6 +95,9 @@ func rollbackSignalAbortBeforeStop(state State, sig os.Signal) error {
 // undoing the operator rollback.
 func (r *Runner) RollbackTo(target string, opts RollbackOptions) error {
 	r.resetCommittedCut()
+	if herr := r.cfg.checkStartHealthDeadline("upgrade --rollback"); herr != nil {
+		return fmt.Errorf("%w: %w", errRollbackRefusedBeforeStop, herr)
+	}
 	// #16796/#19397: abort only before STOP. A ROLLINGBACK journal — or a
 	// parked post-STOP HA forward journal being adopted under
 	// ClusterCoordinated (#19289) — means a prior attempt already stopped the

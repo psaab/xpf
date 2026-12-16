@@ -183,6 +183,28 @@ type Config struct {
 	Logf func(format string, args ...any)
 }
 
+// DefaultStartHealthDeadline is the default post-start helper-health deadline
+// before auto-rollback (#20563).
+const DefaultStartHealthDeadline = 30 * time.Second
+
+// MinStartHealthDeadline is the smallest --health-deadline the CLI accepts
+// (#20563). A smaller bound cannot cover systemd unit activation plus helper
+// startup and control-socket arming, so it would auto-roll back a healthy cut
+// and fail rollback health on the same deadline, stranding a ROLLINGBACK
+// journal.
+const MinStartHealthDeadline = 5 * time.Second
+
+// checkStartHealthDeadline refuses a negative StartHealthDeadline before any
+// lock acquisition, journal mutation, or STOP. The CLI also enforces
+// MinStartHealthDeadline at parse time; this guards programmatic callers
+// without breaking short positive test deadlines.
+func (c Config) checkStartHealthDeadline(what string) error {
+	if c.StartHealthDeadline < 0 {
+		return fmt.Errorf("%s: start health deadline %s is negative; refusing before any cut", what, c.StartHealthDeadline)
+	}
+	return nil
+}
+
 func (c *Config) withDefaults() {
 	if c.StagedDir == "" {
 		c.StagedDir = DefaultStagedDir
@@ -218,7 +240,7 @@ func (c *Config) withDefaults() {
 		c.DiskMarginBytes = 64 << 20 // 64 MiB headroom
 	}
 	if c.StartHealthDeadline == 0 {
-		c.StartHealthDeadline = 30 * time.Second
+		c.StartHealthDeadline = DefaultStartHealthDeadline
 	}
 	if c.Logf == nil {
 		c.Logf = func(string, ...any) {}

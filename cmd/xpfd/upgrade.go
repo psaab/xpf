@@ -406,8 +406,9 @@ func parseUpgradeArgs(args []string) (upgradeFlags, error) {
 	configDBDir := fs.String("configdb-dir", upgrade.DefaultConfigDBDir, "config DB dir (for rollback snapshot)")
 	journalPath := fs.String("journal", upgrade.DefaultJournalPath, "crash-safe state journal path")
 	unit := fs.String("unit", upgrade.DefaultUnit, "systemd unit name")
-	healthDeadline := fs.Duration("health-deadline", 30*time.Second,
-		"post-start helper-health deadline before auto-rollback (standalone)")
+	healthDeadline := fs.Duration("health-deadline", upgrade.DefaultStartHealthDeadline,
+		"post-start helper-health deadline before auto-rollback (standalone); 0 or omitted means "+
+			"the default; minimum "+upgrade.MinStartHealthDeadline.String())
 	rejoinDeadline := fs.Duration("rejoin-deadline", upgrade.DefaultRejoinDeadline,
 		"HA rolling only: bound on EACH post-cut wait (session-sync re-establish, then the held-secondary "+
 			"rejoin including the inbound bulk prime), so the worst case is twice this; 0 or omitted means "+
@@ -434,6 +435,10 @@ func parseUpgradeArgs(args []string) (upgradeFlags, error) {
 			rejoinSet = true
 		}
 	})
+	resolvedHealth, err := resolveHealthDeadline(*healthDeadline)
+	if err != nil {
+		return upgradeFlags{}, err
+	}
 	resolvedRejoin, err := resolveRejoinDeadline(*rejoinDeadline, rejoinSet, *rolling)
 	if err != nil {
 		return upgradeFlags{}, err
@@ -450,9 +455,36 @@ func parseUpgradeArgs(args []string) (upgradeFlags, error) {
 		configDBDir:    *configDBDir,
 		journalPath:    *journalPath,
 		unit:           *unit,
-		healthDeadline: *healthDeadline,
+		healthDeadline: resolvedHealth,
 		rejoinDeadline: resolvedRejoin,
 	}, nil
+}
+
+// resolveHealthDeadline validates --health-deadline at parse time (#20563).
+// The same deadline bounds both the post-cut helper-health probe and any
+// auto-rollback / operator-rollback recovery probe, so an invalid bound must
+// be refused before lock acquisition, journal creation, or STOP.
+//
+//   - 0: the default, as when the flag is omitted.
+//   - Negative, or 0 < d < upgrade.MinStartHealthDeadline: refused. Such a
+//     bound expires before the helper can start and arm, auto-rolling back a
+//     healthy cut and failing rollback health to strand a ROLLINGBACK journal.
+func resolveHealthDeadline(d time.Duration) (time.Duration, error) {
+	switch {
+	case d == 0:
+		return upgrade.DefaultStartHealthDeadline, nil
+	case d < 0:
+		return 0, fmt.Errorf("--health-deadline %s is negative: the deadline bounds both post-cut "+
+			"helper health and rollback recovery, so a negative value would fail a healthy cut and "+
+			"strand a ROLLINGBACK journal; use 0 or omit it for the default %s",
+			d, upgrade.DefaultStartHealthDeadline)
+	case d < upgrade.MinStartHealthDeadline:
+		return 0, fmt.Errorf("--health-deadline %s is below the %s minimum: the deadline bounds both "+
+			"post-cut helper health and rollback recovery, so a bound this short would auto-roll back "+
+			"a healthy cut and strand a ROLLINGBACK journal; use 0 or omit it for the default %s",
+			d, upgrade.MinStartHealthDeadline, upgrade.DefaultStartHealthDeadline)
+	}
+	return d, nil
 }
 
 // resolveRejoinDeadline validates --rejoin-deadline at parse time (#18415).

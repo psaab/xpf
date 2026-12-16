@@ -521,6 +521,9 @@ func rollingRollbackNeedsDrain(r *Runner, cl RollingCluster, j *Journal) (bool, 
 func runRollingRollbackWith(r *Runner, cl RollingCluster, rc RollingConfig, target string) error {
 	r.resetCommittedCut()
 	rc.withDefaults()
+	if err := r.cfg.checkStartHealthDeadline("rolling rollback"); err != nil {
+		return err
+	}
 	if err := rc.checkRejoinDeadline("rolling rollback"); err != nil {
 		return err
 	}
@@ -744,6 +747,9 @@ func runRollingWith(r *Runner, cl RollingCluster, rc RollingConfig) (err error) 
 	}()
 	rc.withDefaults()
 	logf := r.logf
+	if err := r.cfg.checkStartHealthDeadline("rolling"); err != nil {
+		return err
+	}
 	if err := rc.checkRejoinDeadline("rolling"); err != nil {
 		return err
 	}

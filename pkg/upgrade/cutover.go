@@ -222,6 +222,9 @@ func (r *Runner) Run(opts Options) (err error) {
 			err = &cutBeforeStopError{err: err}
 		}
 	}()
+	if herr := r.cfg.checkStartHealthDeadline("upgrade"); herr != nil {
+		return herr
+	}
 	// #16796/#17831: a captured interrupt aborts only before STOP, but
 	// whether STOP already happened in a PRIOR attempt is proven only by
 	// the persisted journal — read below, under the upgrade lock, after
