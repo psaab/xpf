@@ -1975,6 +1975,24 @@ failover_teardown() {
 	fi
 	pool_src_teardown || true
 	[[ -n "${POOL_QUERY_ERR_FILE:-}" ]] && rm -f -- "$POOL_QUERY_ERR_FILE"
+	# #20581: bound shared TMPDIR scratch by removing this invocation's
+	# capture dir and iperf3/probe originals on all exits (archived copies
+	# under failover-evidence/<ts>-<pid> stay governed by FAILOVER_ARTIFACT_KEEP).
+	if [[ "${FAILOVER_KEEP_SCRATCH:-0}" != 1 ]]; then
+		local _scratch_f
+		for _scratch_f in \
+			"${LOCAL_CRASH_PROBE_LOG:-}" \
+			"${LOCAL_IPERF_LOG:-}" \
+			"${LOCAL_IPERF_METRICS:-}" \
+			"${LOCAL_IPERF_GATE_ERR:-}" \
+			"${LOCAL_IPERF_PRODUCER_ERR:-}" \
+			"${oracle_error:-}"; do
+			[[ -n "$_scratch_f" ]] && rm -f -- "$_scratch_f" 2>/dev/null || true
+		done
+		if [[ -n "${HA_CAPTURE_DIR:-}" && ! -L "$HA_CAPTURE_DIR" && -d "$HA_CAPTURE_DIR" ]]; then
+			rm -rf -- "$HA_CAPTURE_DIR" 2>/dev/null || true
+		fi
+	fi
 	# #18757: clear any ManualFailover holds left by RG0/RG1/RG2 operator moves
 	# on both nodes and verify no Manual=yes remains on either node.
 	ha_teardown_reset_manual_holds "$FW0" "$FW1" 0 1 2 || true
@@ -2884,7 +2902,7 @@ failover_archive_evidence() {
 		echo "WARNING: evidence path ${dir} is not a real directory; this run's iperf3 evidence is not archived (#19168)" >&2
 		return 0
 	fi
-	for f in "${LOCAL_IPERF_LOG:-}" "${LOCAL_IPERF_METRICS:-}" "${LOCAL_IPERF_PRODUCER_ERR:-}" "${LOCAL_IPERF_GATE_ERR:-}"; do
+	for f in "${LOCAL_IPERF_LOG:-}" "${LOCAL_IPERF_METRICS:-}" "${LOCAL_IPERF_PRODUCER_ERR:-}" "${LOCAL_IPERF_GATE_ERR:-}" "${LOCAL_CRASH_PROBE_LOG:-}"; do
 		if [[ -z "$f" ]]; then
 			continue
 		fi

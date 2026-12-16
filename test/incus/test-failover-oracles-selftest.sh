@@ -152,6 +152,146 @@ else
 	bad "#20252 solo fw0 view without peer row was not rejected: $CASE_OUT_20252"
 fi
 
+# ── #20581: failover_teardown cleans per-PID TMPDIR originals on all exits ──
+
+teardown_src=$(tf_fn failover_teardown)
+archive_src=$(tf_fn failover_archive_evidence)
+[[ -n "$teardown_src" && -n "$archive_src" ]] || { bad "could not extract failover_teardown/failover_archive_evidence"; exit 1; }
+
+# (2a) Normal post-archival exit removes all per-PID originals, keeps archive + unrelated files
+d20581a="$WORK/20581-normal"
+mkdir -p "$d20581a"
+(
+	export TMPDIR="$d20581a"
+	pid=424242
+	HA_CAPTURE_DIR="${TMPDIR}/test-failover-ha-${pid}"
+	LOCAL_CRASH_PROBE_LOG="${TMPDIR}/iperf3-failover.${pid}.crash-probe.jsonl"
+	LOCAL_IPERF_LOG="${TMPDIR}/iperf3-failover.${pid}.json-stream.log"
+	LOCAL_IPERF_METRICS="${TMPDIR}/iperf3-failover.${pid}.metrics.json"
+	LOCAL_IPERF_GATE_ERR="${LOCAL_IPERF_METRICS}.gate.err"
+	LOCAL_IPERF_PRODUCER_ERR="${LOCAL_IPERF_METRICS}.producer.err"
+	oracle_error="${LOCAL_IPERF_METRICS}.oracle.err"
+	POOL_QUERY_ERR_FILE="${TMPDIR}/xpf-pool-query-err.${pid}"
+	mkdir -p "$HA_CAPTURE_DIR" "${TMPDIR}/test-failover-ha-999999"
+	printf 'cap\n' >"${HA_CAPTURE_DIR}/pre-failover.jsonl"
+	printf 'sibling\n' >"${TMPDIR}/unrelated.tmp"
+	printf 'probe\n' >"$LOCAL_CRASH_PROBE_LOG"
+	printf '{"event":"start"}\n' >"$LOCAL_IPERF_LOG"
+	printf '{"ok":false,"error":"stub"}\n' >"$LOCAL_IPERF_METRICS"
+	printf 'gate\n' >"$LOCAL_IPERF_GATE_ERR"
+	printf 'prod\n' >"$LOCAL_IPERF_PRODUCER_ERR"
+	printf 'oracle\n' >"$oracle_error"
+	printf 'pool\n' >"$POOL_QUERY_ERR_FILE"
+	failover_stop_main_iperf() { :; }
+	failover_crash_probe_cleanup() { :; }
+	pool_src_teardown() { :; }
+	ha_teardown_reset_manual_holds() { :; }
+	IPERF_TARGET=172.16.80.200 IPERF_PORT=5201 IPERF_STREAMS=8 FW0=fw0 FW1=fw1
+	RG1_UDP_STARTED=false
+	FAILOVER_ARTIFACT_CUSTOM=0
+	FAILOVER_ARTIFACT_KEEP=20
+	FAILOVER_ARTIFACT_DIR="${TMPDIR}/failover-evidence/20261216T000000Z-${pid}"
+	eval "$archive_src"
+	eval "$teardown_src"
+	trap failover_teardown EXIT
+	failover_archive_evidence "$FAILOVER_ARTIFACT_DIR" >/dev/null 2>&1
+	exit 0
+)
+rc_20581a=$?
+ev_dir_20581a="${d20581a}/failover-evidence/20261216T000000Z-424242"
+if [[ "$rc_20581a" -eq 0 ]] &&
+	[[ ! -e "${d20581a}/test-failover-ha-424242" ]] &&
+	[[ -z "$(find "$d20581a" -maxdepth 1 -name 'iperf3-failover.424242.*' -o -name 'xpf-pool-query-err.424242')" ]] &&
+	[[ -f "${ev_dir_20581a}/iperf3-failover.424242.json-stream.log" ]] &&
+	[[ -f "${ev_dir_20581a}/iperf3-failover.424242.metrics.json" ]] &&
+	[[ -f "${ev_dir_20581a}/iperf3-failover.424242.crash-probe.jsonl" ]] &&
+	[[ -d "${d20581a}/test-failover-ha-999999" ]] &&
+	[[ -f "${d20581a}/unrelated.tmp" ]]; then
+	ok "#20581 normal exit cleans all per-PID TMPDIR originals while preserving archived evidence and unrelated files"
+else
+	bad "#20581 normal exit cleanup failed (rc=${rc_20581a}): $(ls -la "$d20581a")"
+fi
+
+# (2b) Abnormal exit before archival still cleans per-PID originals and preserves exit code
+d20581b="$WORK/20581-abort"
+mkdir -p "$d20581b"
+(
+	export TMPDIR="$d20581b"
+	pid=424243
+	HA_CAPTURE_DIR="${TMPDIR}/test-failover-ha-${pid}"
+	LOCAL_CRASH_PROBE_LOG="${TMPDIR}/iperf3-failover.${pid}.crash-probe.jsonl"
+	LOCAL_IPERF_LOG="${TMPDIR}/iperf3-failover.${pid}.json-stream.log"
+	mkdir -p "$HA_CAPTURE_DIR"
+	printf 'cap\n' >"${HA_CAPTURE_DIR}/sync.stats"
+	printf 'probe\n' >"$LOCAL_CRASH_PROBE_LOG"
+	failover_stop_main_iperf() { :; }
+	failover_crash_probe_cleanup() { :; }
+	pool_src_teardown() { :; }
+	ha_teardown_reset_manual_holds() { :; }
+	IPERF_TARGET=172.16.80.200 IPERF_PORT=5201 IPERF_STREAMS=8 FW0=fw0 FW1=fw1
+	RG1_UDP_STARTED=false
+	eval "$teardown_src"
+	trap failover_teardown EXIT
+	exit 1
+)
+rc_20581b=$?
+if [[ "$rc_20581b" -eq 1 ]] &&
+	[[ ! -e "${d20581b}/test-failover-ha-424243" ]] &&
+	[[ ! -e "${d20581b}/iperf3-failover.424243.crash-probe.jsonl" ]]; then
+	ok "#20581 abnormal exit cleans per-PID TMPDIR originals and preserves exit code"
+else
+	bad "#20581 abnormal exit cleanup failed (rc=${rc_20581b}): $(ls -la "$d20581b")"
+fi
+
+# (2c) Opt-in FAILOVER_KEEP_SCRATCH=1 preserves originals for debugging
+d20581c="$WORK/20581-keep"
+mkdir -p "$d20581c"
+(
+	export TMPDIR="$d20581c" FAILOVER_KEEP_SCRATCH=1
+	pid=424244
+	HA_CAPTURE_DIR="${TMPDIR}/test-failover-ha-${pid}"
+	LOCAL_IPERF_LOG="${TMPDIR}/iperf3-failover.${pid}.json-stream.log"
+	mkdir -p "$HA_CAPTURE_DIR"
+	printf 'log\n' >"$LOCAL_IPERF_LOG"
+	failover_stop_main_iperf() { :; }
+	failover_crash_probe_cleanup() { :; }
+	pool_src_teardown() { :; }
+	ha_teardown_reset_manual_holds() { :; }
+	IPERF_TARGET=172.16.80.200 IPERF_PORT=5201 IPERF_STREAMS=8 FW0=fw0 FW1=fw1
+	RG1_UDP_STARTED=false
+	eval "$teardown_src"
+	trap failover_teardown EXIT
+	exit 0
+)
+if [[ -d "${d20581c}/test-failover-ha-424244" && -f "${d20581c}/iperf3-failover.424244.json-stream.log" ]]; then
+	ok "#20581 opt-in FAILOVER_KEEP_SCRATCH=1 preserves per-PID scratch originals"
+else
+	bad "#20581 FAILOVER_KEEP_SCRATCH=1 did not preserve originals"
+fi
+
+# (2d) Symlinked HA_CAPTURE_DIR target is never deleted
+d20581d="$WORK/20581-sym"
+mkdir -p "$d20581d/victim"
+printf 'keep\n' >"$d20581d/victim/keep.txt"
+ln -s "$d20581d/victim" "$d20581d/link-cap"
+(
+	HA_CAPTURE_DIR="$d20581d/link-cap"
+	failover_stop_main_iperf() { :; }
+	failover_crash_probe_cleanup() { :; }
+	pool_src_teardown() { :; }
+	ha_teardown_reset_manual_holds() { :; }
+	IPERF_TARGET=172.16.80.200 IPERF_PORT=5201 IPERF_STREAMS=8 FW0=fw0 FW1=fw1
+	RG1_UDP_STARTED=false
+	eval "$teardown_src"
+	trap failover_teardown EXIT
+	exit 0
+)
+if [[ -f "$d20581d/victim/keep.txt" ]]; then
+	ok "#20581 failover_teardown refuses to rm -rf a symlinked HA_CAPTURE_DIR"
+else
+	bad "#20581 failover_teardown deleted symlink target"
+fi
+
 echo "----------------------------------------"
 echo "test-failover-oracles selftest: $PASS passed, $FAIL failed"
 [[ "$FAIL" -eq 0 ]]
