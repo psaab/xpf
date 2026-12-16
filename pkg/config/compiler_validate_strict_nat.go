@@ -5794,22 +5794,7 @@ func validateNATPoolExternalTupleOverlapStrict(cfg *Config, lenient bool) ([]str
 	var v4 []natV4Interval
 	var v6 []natV6Interval
 	for idx := range owners {
-		for _, m := range owners[idx].expandedMembers() {
-			n := parsePoolAddr(m)
-			if n == nil {
-				continue
-			}
-			switch natAddrFamily(natCIDRIPPart(m)) {
-			case "v4":
-				if lo, hi, ok := natV4IntervalOf(n); ok {
-					v4 = append(v4, natV4Interval{lo: lo, hi: hi, inst: idx, member: m})
-				}
-			case "v6":
-				if lo, hi, ok := natV6IntervalOf(n); ok {
-					v6 = append(v6, natV6Interval{lo: lo, hi: hi, inst: idx, member: m})
-				}
-			}
-		}
+		owners[idx].appendEffectiveIntervals20073(idx, &v4, &v6)
 	}
 
 	if msg := sweepNATV4Overlap(owners, v4); msg != "" {
@@ -5858,22 +5843,7 @@ func validateStaticNATPoolOverlapStrict(cfg *Config, lenient bool) ([]string, er
 	var v4 []natV4Interval
 	var v6 []natV6Interval
 	for idx := range owners {
-		for _, m := range owners[idx].expandedMembers() {
-			n := parsePoolAddr(m)
-			if n == nil {
-				continue
-			}
-			switch natAddrFamily(natCIDRIPPart(m)) {
-			case "v4":
-				if lo, hi, ok := natV4IntervalOf(n); ok {
-					v4 = append(v4, natV4Interval{lo: lo, hi: hi, inst: idx, member: m})
-				}
-			case "v6":
-				if lo, hi, ok := natV6IntervalOf(n); ok {
-					v6 = append(v6, natV6Interval{lo: lo, hi: hi, inst: idx, member: m})
-				}
-			}
-		}
+		owners[idx].appendEffectiveIntervals20073(idx, &v4, &v6)
 	}
 	if len(v4) == 0 && len(v6) == 0 {
 		return nil, nil
@@ -6131,19 +6101,10 @@ func validateNPTv6PoolOverlapStrict(cfg *Config, lenient bool) ([]string, error)
 	}
 	perOwner := make([][]ownerInterval, len(owners))
 	for idx := range owners {
-		for _, m := range owners[idx].expandedMembers() {
-			n := parsePoolAddr(m)
-			if n == nil {
-				continue
-			}
-			if natAddrFamily(natCIDRIPPart(m)) != "v6" {
-				continue
-			}
-			lo, hi, ok := natV6IntervalOf(n)
-			if !ok {
-				continue
-			}
-			perOwner[idx] = append(perOwner[idx], ownerInterval{lo: lo, hi: hi, member: m})
+		var ownV6 []natV6Interval
+		owners[idx].appendEffectiveIntervals20073(idx, nil, &ownV6)
+		for _, iv := range ownV6 {
+			perOwner[idx] = append(perOwner[idx], ownerInterval{lo: iv.lo, hi: iv.hi, member: iv.member})
 		}
 	}
 	for _, np := range nptv6s {

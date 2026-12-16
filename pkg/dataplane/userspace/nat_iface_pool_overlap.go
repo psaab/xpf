@@ -317,12 +317,21 @@ func detectInterfaceSNATPoolOverlaps(snap *ConfigSnapshot) []interfaceSNATPoolOv
 	}
 	var out []interfaceSNATPoolOverlap
 	seen := make(map[overlapSeenKey]struct{})
-	addFindings := func(kind, ruleSet, poolRule string, members []string) {
+	addFindings := func(kind, ruleSet, poolRule string, members, excludes []string) {
 		ruleKey := natOverlapRuleKey{kind: kind, ruleSet: ruleSet, rule: poolRule}
 		for _, member := range members {
 			for _, host := range poolMemberCandidateHosts(member, candidates) {
 				if _, isCandidate := candidates[host]; !isCandidate {
 					continue
+				}
+				// #20073: an address excluded from the pool allocator cannot
+				// be minted by userspace-dp, so it does not collide with an
+				// interface-mode egress address (malformed excludes fail closed
+				// inside NATPoolAddressExcluded20073).
+				if len(excludes) > 0 {
+					if addr, err := netip.ParseAddr(host); err == nil && config.NATPoolAddressExcluded20073(addr, excludes) {
+						continue
+					}
 				}
 				sk := overlapSeenKey{host: host, rule: ruleKey}
 				if _, dup := seen[sk]; dup {
@@ -344,7 +353,7 @@ func detectInterfaceSNATPoolOverlaps(snap *ConfigSnapshot) []interfaceSNATPoolOv
 		if rule.InterfaceMode || len(rule.PoolAddresses) == 0 {
 			continue
 		}
-		addFindings(natOverlapKindSource, rule.RuleSet, rule.Name, rule.PoolAddresses)
+		addFindings(natOverlapKindSource, rule.RuleSet, rule.Name, rule.PoolAddresses, rule.PoolExcludeAddresses)
 	}
 	nat64Rules := append([]NAT64RuleSnapshot(nil), snap.NAT64...)
 	sort.SliceStable(nat64Rules, func(i, j int) bool { return nat64Rules[i].Name < nat64Rules[j].Name })
@@ -352,7 +361,7 @@ func detectInterfaceSNATPoolOverlaps(snap *ConfigSnapshot) []interfaceSNATPoolOv
 		if len(rule.PoolAddresses) == 0 {
 			continue
 		}
-		addFindings(natOverlapKindNAT64, "", rule.Name, rule.PoolAddresses)
+		addFindings(natOverlapKindNAT64, "", rule.Name, rule.PoolAddresses, nil)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Address != out[j].Address {
