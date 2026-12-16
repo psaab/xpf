@@ -8,9 +8,11 @@ import (
 const bridgeDevicePrefix = "br-"
 
 // bridgeDomainBridgeDeviceNameIssue reports an invalid derived Linux bridge
-// device name. It mirrors routingInstanceVRFDeviceNameIssue (#11391):
-// "br-"+name must fit maxLinuxIfNameLen (15 bytes, IFNAMSIZ incl. NUL) and
-// pass dev_valid_name (no slash, colon, ASCII whitespace, NUL).
+// device name. It mirrors routingInstanceVRFDeviceNameIssue (#11391) and
+// systemd-networkd's ifname_valid_full (#20517): "br-"+name must fit
+// maxLinuxIfNameLen (15 bytes, IFNAMSIZ incl. NUL), pass dev_valid_name (no
+// slash, colon, ASCII whitespace, NUL), and pass systemd-networkd's ifname
+// character set (printable non-space ASCII 0x21..0x7e excluding '/', ':', '%').
 func bridgeDomainBridgeDeviceNameIssue(name string) (deviceName, reason string) {
 	if len(name) > maxLinuxIfNameLen-len(bridgeDevicePrefix) {
 		deviceName = bridgeDevicePrefix + name
@@ -19,11 +21,16 @@ func bridgeDomainBridgeDeviceNameIssue(name string) (deviceName, reason string) 
 			len(deviceName), maxLinuxIfNameLen)
 	}
 	for i := range len(name) {
-		switch name[i] {
-		case '/', ':', ' ', '\t', '\n', '\v', '\f', '\r', '\x00':
+		b := name[i]
+		switch {
+		case b == '/', b == ':', b == ' ', b == '\t', b == '\n', b == '\v', b == '\f', b == '\r', b == '\x00':
 			deviceName = bridgeDevicePrefix + name
 			return deviceName, fmt.Sprintf(
-				"byte 0x%02x is rejected by Linux dev_valid_name", name[i])
+				"byte 0x%02x is rejected by Linux dev_valid_name", b)
+		case b == '%', b < 0x21, b > 0x7e:
+			deviceName = bridgeDevicePrefix + name
+			return deviceName, fmt.Sprintf(
+				"byte 0x%02x is rejected by systemd-networkd ifname_valid (#20517)", b)
 		}
 	}
 	return "", ""
