@@ -1,11 +1,15 @@
 package ipsec
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"os/exec"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/psaab/xpf/pkg/config"
 
@@ -1018,6 +1022,54 @@ func liveSANames(sas []SAStatus) []string {
 // only needs to cover handing the request to charon, so it stays short.
 const initiateTimeout = "5"
 
+func runSwanctlContext(ctx context.Context, args ...string) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rctx, cancel := context.WithTimeout(ctx, swanctlTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(rctx, "swanctl", args...)
+	cmd.WaitDelay = 5 * time.Second
+	return cmd.CombinedOutput()
+}
+
+func (m *Manager) scContext(ctx context.Context, args ...string) ([]byte, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if m.swanctl != nil {
+		return m.swanctl(args...)
+	}
+	return runSwanctlContext(ctx, args...)
+}
+
+func (m *Manager) initiateConnectionContext(ctx context.Context, name string, timeoutSec int) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	timeoutArg := initiateTimeout
+	if timeoutSec > 0 && timeoutSec < 5 {
+		timeoutArg = strconv.Itoa(timeoutSec)
+	}
+	m.opMu.RLock()
+	if err := ctx.Err(); err != nil {
+		m.opMu.RUnlock()
+		return err
+	}
+	out, err := m.scContext(ctx, "--initiate", "--child", name, "--timeout", timeoutArg)
+	m.opMu.RUnlock()
+	if err != nil {
+		if ctx.Err() == nil {
+			m.recordChildInitiateFailure(name)
+		}
+		return fmt.Errorf("swanctl --initiate %s: %w: %s", name, err, termsafe.SanitizeForDisplay(string(out)))
+	}
+	return nil
+}
+
 // InitiateConnection initiates a single IPsec connection by name.
 //
 // #17858: the exec runs under opMu, the same mutex the terminate path
@@ -1031,9 +1083,9 @@ const initiateTimeout = "5"
 // initiate) and aborts, or its terminate execs first and can only hit the
 // OLD SA.
 func (m *Manager) InitiateConnection(name string) error {
-	m.opMu.Lock()
+	m.opMu.RLock()
 	out, err := m.sc("--initiate", "--child", name, "--timeout", initiateTimeout)
-	m.opMu.Unlock()
+	m.opMu.RUnlock()
 	if err != nil {
 		m.recordChildInitiateFailure(name)
 		return fmt.Errorf("swanctl --initiate %s: %w: %s", name, err, termsafe.SanitizeForDisplay(string(out)))

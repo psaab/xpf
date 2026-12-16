@@ -1,6 +1,7 @@
 package ipsec
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"maps"
@@ -28,14 +29,24 @@ const (
 	// DefaultPeerFailoverMaxBackoff caps exponential rotation backoff when
 	// every configured peer on a multi-address gateway is unreachable (#19368).
 	DefaultPeerFailoverMaxBackoff = 120 * time.Second
+	// DefaultPeerFailoverInitiateBudget caps how long ApplyPeerFailoverDecisions
+	// may spend launching post-rotation child initiations in one tick (#20324)
+	// so a correlated multi-gateway WAN outage cannot serialize G*C*5s waits
+	// while the daemon holds ipsecApplyMu.
+	DefaultPeerFailoverInitiateBudget = 5 * time.Second
+	// defaultPeerFailoverInitiateConcurrency bounds parallel swanctl --initiate
+	// workers inside one failover tick (#20324).
+	defaultPeerFailoverInitiateConcurrency = 16
 )
 
 // PeerFailoverConfig tunes multi-address IKE gateway initiator failover
-// timing (#19368). Zero fields use the package defaults.
+// timing (#19368, #20324). Zero fields use the package defaults.
 type PeerFailoverConfig struct {
-	Timeout    time.Duration
-	MaxBackoff time.Duration
-	Now        func() time.Time
+	Timeout             time.Duration
+	MaxBackoff          time.Duration
+	InitiateBudget      time.Duration
+	InitiateConcurrency int
+	Now                 func() time.Time
 }
 
 // MultiAddrTarget describes one active, initiator-capable multi-address
@@ -71,16 +82,26 @@ type peerFailoverEntry struct {
 	hasInitOutReqBaseline bool
 }
 
+type failoverInitTask struct {
+	connName    string
+	child       string
+	isImmediate bool
+}
+
 type peerFailoverTracker struct {
-	mu         sync.Mutex
-	timeout    time.Duration
-	maxBackoff time.Duration
-	now        func() time.Time
-	entries    map[string]*peerFailoverEntry
+	mu                  sync.Mutex
+	timeout             time.Duration
+	maxBackoff          time.Duration
+	initiateBudget      time.Duration
+	initiateConcurrency int
+	now                 func() time.Time
+	entries             map[string]*peerFailoverEntry
+	deferredInits       map[string]failoverInitTask
 }
 
 // ConfigurePeerFailover sets timing and clock overrides for multi-address
-// gateway initiator failover on m (#19368). Zero fields keep package defaults.
+// gateway initiator failover on m (#19368, #20324). Zero fields keep package
+// defaults.
 func (m *Manager) ConfigurePeerFailover(cfg PeerFailoverConfig) {
 	t := m.failoverTracker()
 	t.mu.Lock()
@@ -94,6 +115,16 @@ func (m *Manager) ConfigurePeerFailover(cfg PeerFailoverConfig) {
 		t.maxBackoff = cfg.MaxBackoff
 	} else {
 		t.maxBackoff = DefaultPeerFailoverMaxBackoff
+	}
+	if cfg.InitiateBudget > 0 {
+		t.initiateBudget = cfg.InitiateBudget
+	} else {
+		t.initiateBudget = DefaultPeerFailoverInitiateBudget
+	}
+	if cfg.InitiateConcurrency > 0 {
+		t.initiateConcurrency = cfg.InitiateConcurrency
+	} else {
+		t.initiateConcurrency = defaultPeerFailoverInitiateConcurrency
 	}
 	if cfg.Now != nil {
 		t.now = cfg.Now
@@ -182,6 +213,13 @@ func (m *Manager) ReconcilePeerFailoverForTargets(ipsecCfg *config.IPsecConfig, 
 // Splitting evaluation from application lets callers bracket generation
 // sequence counters only when an actual rotation apply will run.
 func (m *Manager) ApplyPeerFailoverDecisions(ipsecCfg *config.IPsecConfig, decisions []PeerFailoverDecision, generation string, hooks ApplyHooks) ([]PeerFailoverDecision, error) {
+	return m.ApplyPeerFailoverDecisionsContext(context.Background(), ipsecCfg, decisions, generation, hooks)
+}
+
+// ApplyPeerFailoverDecisionsContext behaves like ApplyPeerFailoverDecisions
+// while bounding post-rotation initiations by ctx cancellation and the
+// per-tick initiate budget (#20324).
+func (m *Manager) ApplyPeerFailoverDecisionsContext(ctx context.Context, ipsecCfg *config.IPsecConfig, decisions []PeerFailoverDecision, generation string, hooks ApplyHooks) ([]PeerFailoverDecision, error) {
 	if len(decisions) == 0 {
 		return nil, nil
 	}
@@ -221,29 +259,23 @@ func (m *Manager) ApplyPeerFailoverDecisions(ipsecCfg *config.IPsecConfig, decis
 		return applied, applyErr
 	}
 
-	var initErrs []error
+	// #20324: collect all post-rotation children first (checking post-apply SAs
+	// once for missing immediate gateways) and initiate them via a bounded
+	// concurrent worker pool capped by ctx and a per-tick budget so correlated
+	// WAN outages cannot serialize G*C*5s waits under ipsecApplyMu.
+	var tasks []failoverInitTask
 	var missingImmediate []PeerFailoverDecision
 	for _, d := range applied {
 		if res.failedTeardown[d.ConnName] {
 			continue
 		}
 		if !d.HasImmediate {
-			connFailed := false
-			attempted := false
 			for _, child := range d.InitiateChildren {
-				attempted = true
-				if err := m.InitiateConnection(child); err != nil {
-					connFailed = true
-					initErrs = append(initErrs, err)
-				}
-			}
-			// #20117: an on-traffic gateway that just rotated and launched an
-			// explicit initiation against its backup peer is NOT idle. Record
-			// the active/failed dial outcome so a rejecting backup (which fails
-			// in sub-second RTT before the next 5 s poll) rotates away after
-			// cooldown instead of remaining pinned in active_remote_peers.
-			if attempted {
-				t.recordPostRotationDial(d.ConnName, connFailed)
+				tasks = append(tasks, failoverInitTask{
+					connName:    d.ConnName,
+					child:       child,
+					isImmediate: false,
+				})
 			}
 		} else if len(d.InitiateChildren) > 0 {
 			missingImmediate = append(missingImmediate, d)
@@ -258,14 +290,272 @@ func (m *Manager) ApplyPeerFailoverDecisions(ipsecCfg *config.IPsecConfig, decis
 					continue
 				}
 				for _, child := range d.InitiateChildren {
-					if err := m.InitiateConnection(child); err != nil {
-						initErrs = append(initErrs, err)
-					}
+					tasks = append(tasks, failoverInitTask{
+						connName:    d.ConnName,
+						child:       child,
+						isImmediate: true,
+					})
 				}
 			}
 		}
 	}
-	return applied, errors.Join(applyErr, errors.Join(initErrs...))
+
+	initErr := m.runFailoverInitiateWave(ctx, t, tasks)
+	return applied, errors.Join(applyErr, initErr)
+}
+
+// DrainDeferredFailoverInitiatesContext drains any post-rotation failover
+// child initiations deferred by an earlier tick's budget cap, using the same
+// bounded concurrent worker pool and ctx cancellation (#20324). Returns nil
+// immediately with zero swanctl overhead when no deferred children are queued.
+func (m *Manager) DrainDeferredFailoverInitiatesContext(ctx context.Context, targets []MultiAddrTarget) error {
+	t := m.existingFailoverTracker()
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	if len(t.deferredInits) == 0 {
+		t.mu.Unlock()
+		return nil
+	}
+	targetMap := make(map[string]MultiAddrTarget, len(targets))
+	for _, target := range targets {
+		targetMap[target.ConnName] = target
+	}
+	var tasks []failoverInitTask
+	for child, task := range t.deferredInits {
+		target, ok := targetMap[task.connName]
+		if !ok || !slices.Contains(target.ChildNames, child) {
+			delete(t.deferredInits, child)
+			continue
+		}
+		tasks = append(tasks, task)
+	}
+	t.mu.Unlock()
+	if len(tasks) == 0 {
+		return nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	sort.Slice(tasks, func(i, j int) bool {
+		if tasks[i].connName != tasks[j].connName {
+			return tasks[i].connName < tasks[j].connName
+		}
+		return tasks[i].child < tasks[j].child
+	})
+
+	// Drop deferred tasks whose connection has already established or started
+	// connecting before launching new initiations.
+	if sas, err := m.listSAsForTerminate(); err == nil {
+		saStates := summarizeConnSAStates(sas)
+		var liveTasks []failoverInitTask
+		var clearedImmediate []string
+		t.mu.Lock()
+		for _, task := range tasks {
+			st := saStates[task.connName]
+			if st.hasEstablished || st.hasConnecting {
+				delete(t.deferredInits, task.child)
+				if task.isImmediate {
+					clearedImmediate = append(clearedImmediate, task.child)
+				}
+				continue
+			}
+			liveTasks = append(liveTasks, task)
+		}
+		t.mu.Unlock()
+		if len(clearedImmediate) > 0 {
+			m.settlePendingInitiateChildren(clearedImmediate, nil, nil, false)
+		}
+		tasks = liveTasks
+	}
+	if len(tasks) == 0 {
+		return nil
+	}
+	return m.runFailoverInitiateWave(ctx, t, tasks)
+}
+
+func (m *Manager) runFailoverInitiateWave(ctx context.Context, t *peerFailoverTracker, tasks []failoverInitTask) error {
+	if len(tasks) == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	budget, concurrency := t.initiateLimits()
+	if err := ctx.Err(); err != nil {
+		var deferredImmediate []string
+		t.mu.Lock()
+		if t.deferredInits == nil {
+			t.deferredInits = make(map[string]failoverInitTask, len(tasks))
+		}
+		for _, task := range tasks {
+			t.deferredInits[task.child] = task
+			if task.isImmediate {
+				deferredImmediate = append(deferredImmediate, task.child)
+			}
+		}
+		t.mu.Unlock()
+		if len(deferredImmediate) > 0 {
+			m.settlePendingInitiateChildren(nil, deferredImmediate, nil, false)
+		}
+		return err
+	}
+
+	workers := len(tasks)
+	if workers > concurrency {
+		workers = concurrency
+	}
+	deadline := time.Now().Add(budget)
+	wctx, wcancel := context.WithDeadline(ctx, deadline)
+	defer wcancel()
+
+	var nextMu sync.Mutex
+	nextIdx := 0
+	errs := make([]error, len(tasks))
+	skipped := make([]bool, len(tasks))
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				nextMu.Lock()
+				idx := nextIdx
+				if idx >= len(tasks) {
+					nextMu.Unlock()
+					return
+				}
+				rem := time.Until(deadline)
+				// Always allow the initial concurrent wave (idx < workers) while
+				// ctx is live; stop launching further waves once the budget is
+				// exhausted or less than 1 s remains on a >=1 s budget so a new
+				// wave cannot overhang past the tick budget (#20324).
+				stopForBudget := wctx.Err() != nil ||
+					(idx >= workers && (rem <= 0 || (budget >= time.Second && rem < time.Second)))
+				if stopForBudget {
+					for j := idx; j < len(tasks); j++ {
+						skipped[j] = true
+					}
+					nextIdx = len(tasks)
+					nextMu.Unlock()
+					return
+				}
+				nextIdx++
+				nextMu.Unlock()
+
+				timeoutSec := 5
+				if budget >= time.Second {
+					secs := int((rem + time.Second - 1) / time.Second)
+					if secs < 1 {
+						secs = 1
+					}
+					if secs < timeoutSec {
+						timeoutSec = secs
+					}
+				}
+				if err := m.initiateConnectionContext(wctx, tasks[idx].child, timeoutSec); err != nil {
+					if wctx.Err() != nil {
+						// Aborted by shutdown cancellation or tick deadline, not
+						// a confirmed peer rejection: defer cleanly to next tick.
+						skipped[idx] = true
+						if ctx.Err() != nil {
+							errs[idx] = err
+						}
+					} else {
+						errs[idx] = err
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	onTrafficAttempted := make(map[string]bool)
+	onTrafficFailed := make(map[string]bool)
+	hasDeferredConn := make(map[string]bool)
+	var deferredTasks []failoverInitTask
+	var deferredChildNames []string
+	var completedChildren []string
+	var succeededImmediate []string
+	var failedImmediate []string
+	var initErrs []error
+	for i, task := range tasks {
+		if skipped[i] {
+			hasDeferredConn[task.connName] = true
+			deferredTasks = append(deferredTasks, task)
+			deferredChildNames = append(deferredChildNames, task.child)
+			if task.isImmediate {
+				failedImmediate = append(failedImmediate, task.child)
+			}
+			if errs[i] != nil {
+				initErrs = append(initErrs, errs[i])
+			}
+			continue
+		}
+		completedChildren = append(completedChildren, task.child)
+		if task.isImmediate {
+			if errs[i] != nil {
+				failedImmediate = append(failedImmediate, task.child)
+			} else {
+				succeededImmediate = append(succeededImmediate, task.child)
+			}
+		} else {
+			onTrafficAttempted[task.connName] = true
+			if errs[i] != nil {
+				onTrafficFailed[task.connName] = true
+			}
+		}
+		if errs[i] != nil {
+			initErrs = append(initErrs, errs[i])
+		}
+	}
+
+	t.mu.Lock()
+	for _, child := range completedChildren {
+		delete(t.deferredInits, child)
+	}
+	if len(deferredTasks) > 0 {
+		if t.deferredInits == nil {
+			t.deferredInits = make(map[string]failoverInitTask, len(deferredTasks))
+		}
+		for _, task := range deferredTasks {
+			t.deferredInits[task.child] = task
+		}
+	}
+	t.mu.Unlock()
+
+	// Only mark on-traffic connections that actually ran an initiate against
+	// the backup peer; budget-skipped connections stay untouched so they are
+	// never rotated off an untested healthy backup (#20324).
+	for connName := range onTrafficAttempted {
+		if !hasDeferredConn[connName] || onTrafficFailed[connName] {
+			t.recordPostRotationDial(connName, onTrafficFailed[connName])
+		}
+	}
+	if len(succeededImmediate) > 0 || len(failedImmediate) > 0 {
+		m.settlePendingInitiateChildren(succeededImmediate, failedImmediate, nil, false)
+	}
+	if len(deferredChildNames) > 0 {
+		slog.Warn("IPsec peer failover post-rotation initiate budget reached; deferring remaining children to next tick (#20324)",
+			"deferred_children", deferredChildNames, "budget", budget)
+	}
+	return errors.Join(initErrs...)
+}
+
+func (t *peerFailoverTracker) initiateLimits() (time.Duration, int) {
+	t.mu.Lock()
+	budget := t.initiateBudget
+	concurrency := t.initiateConcurrency
+	t.mu.Unlock()
+	if budget <= 0 {
+		budget = DefaultPeerFailoverInitiateBudget
+	}
+	if concurrency <= 0 {
+		concurrency = defaultPeerFailoverInitiateConcurrency
+	}
+	return budget, concurrency
 }
 
 func (m *Manager) failoverTracker() *peerFailoverTracker {
@@ -336,14 +626,32 @@ func (m *Manager) reconcileFailoverTrackerAfterPromotion(out reloadOutcome, chan
 	t.prune(keep)
 }
 
+func (t *peerFailoverTracker) clearDeferredForConnLocked(connName string) {
+	for child, task := range t.deferredInits {
+		if task.connName == connName {
+			delete(t.deferredInits, child)
+		}
+	}
+}
+
+func (t *peerFailoverTracker) hasDeferredForConnLocked(connName string) bool {
+	for _, task := range t.deferredInits {
+		if task.connName == connName {
+			return true
+		}
+	}
+	return false
+}
+
 func (t *peerFailoverTracker) pruneTargets(targets []MultiAddrTarget) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if len(t.entries) == 0 {
+	if len(t.entries) == 0 && len(t.deferredInits) == 0 {
 		return
 	}
 	if len(targets) == 0 {
 		clear(t.entries)
+		clear(t.deferredInits)
 		return
 	}
 	keepIDs := make(map[string]string, len(targets))
@@ -354,6 +662,12 @@ func (t *peerFailoverTracker) pruneTargets(targets []MultiAddrTarget) {
 		id, ok := keepIDs[name]
 		if !ok || entry == nil || entry.targetIdentity != id {
 			delete(t.entries, name)
+			t.clearDeferredForConnLocked(name)
+		}
+	}
+	for child, task := range t.deferredInits {
+		if _, ok := keepIDs[task.connName]; !ok {
+			delete(t.deferredInits, child)
 		}
 	}
 }
@@ -394,12 +708,18 @@ func peerFailoverTargetIdentity(target MultiAddrTarget) string {
 func (t *peerFailoverTracker) prune(keep map[string]bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if len(t.entries) == 0 {
+	if len(t.entries) == 0 && len(t.deferredInits) == 0 {
 		return
 	}
 	for name := range t.entries {
 		if !keep[name] {
 			delete(t.entries, name)
+			t.clearDeferredForConnLocked(name)
+		}
+	}
+	for child, task := range t.deferredInits {
+		if !keep[task.connName] {
+			delete(t.deferredInits, child)
 		}
 	}
 }
@@ -411,6 +731,7 @@ func (t *peerFailoverTracker) recordRotations(now time.Time, decisions []PeerFai
 		t.entries = make(map[string]*peerFailoverEntry, len(decisions))
 	}
 	for _, d := range decisions {
+		t.clearDeferredForConnLocked(d.ConnName)
 		e := t.entries[d.ConnName]
 		if e == nil {
 			e = &peerFailoverEntry{}
@@ -559,6 +880,12 @@ func (m *Manager) evaluatePeerFailoverWithSAsAndCounters(now time.Time, targets 
 	for name := range t.entries {
 		if !keep[name] {
 			delete(t.entries, name)
+			t.clearDeferredForConnLocked(name)
+		}
+	}
+	for child, task := range t.deferredInits {
+		if !keep[task.connName] {
+			delete(t.deferredInits, child)
 		}
 	}
 	if t.entries == nil && len(targets) > 0 {
@@ -582,6 +909,7 @@ func (m *Manager) evaluatePeerFailoverWithSAsAndCounters(now time.Time, targets 
 		targetID := peerFailoverTargetIdentity(target)
 		entry := t.entries[target.ConnName]
 		if entry == nil || entry.targetIdentity != targetID {
+			t.clearDeferredForConnLocked(target.ConnName)
 			entry = &peerFailoverEntry{
 				targetIdentity: targetID,
 				childNames:     slices.Clone(target.ChildNames),
@@ -603,6 +931,7 @@ func (m *Manager) evaluatePeerFailoverWithSAsAndCounters(now time.Time, targets 
 		saState := saStates[target.ConnName]
 		hasEstablished, hasConnecting := saState.hasEstablished, saState.hasConnecting
 		if hasEstablished {
+			t.clearDeferredForConnLocked(target.ConnName)
 			entry.unhealthySince = time.Time{}
 			entry.sawConnecting = false
 			entry.sawDialFailure = false
@@ -613,6 +942,12 @@ func (m *Manager) evaluatePeerFailoverWithSAsAndCounters(now time.Time, targets 
 			} else {
 				entry.hasInitOutReqBaseline = false
 			}
+			continue
+		}
+
+		// #20324: do not rotate away from a newly promoted peer while its
+		// initial post-rotation dial is still queued for next-tick drain.
+		if t.hasDeferredForConnLocked(target.ConnName) {
 			continue
 		}
 

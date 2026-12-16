@@ -249,13 +249,18 @@ func (d *Daemon) tryIPsecPeerFailoverTick(ctx context.Context) {
 		return
 	}
 	if len(decisions) == 0 {
+		// #20324: drain any post-rotation child initiations deferred by an
+		// earlier tick's budget cap (zero swanctl overhead when none exist).
+		if err := d.ipsec.DrainDeferredFailoverInitiatesContext(ctx, targets); err != nil {
+			slog.Warn("IPsec multi-address gateway deferred failover initiation failed", "err", err)
+		}
 		return
 	}
 
 	var applied []ipsec.PeerFailoverDecision
 	_, err = d.withIPsecApplyGenerationLocked(cfg, passive, func(gen string, hooks ipsec.ApplyHooks) error {
 		var applyErr error
-		applied, applyErr = d.ipsec.ApplyPeerFailoverDecisions(prepared, decisions, gen, hooks)
+		applied, applyErr = d.ipsec.ApplyPeerFailoverDecisionsContext(ctx, prepared, decisions, gen, hooks)
 		return applyErr
 	})
 	if err != nil {
