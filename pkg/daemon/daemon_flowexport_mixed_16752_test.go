@@ -126,6 +126,14 @@ func TestMixedGenerationIPFIXMirror16752(t *testing.T) {
 
 	mk := func(aPort int, bSource string) *config.Config {
 		cfg := twoInstanceConfig15230("127.0.0.1", aPort, bSource)
+		// Move instance a's IPFIX collector port along with aPort so the IPFIX
+		// group genuinely changes on day-2 (an unchanged healthy group is
+		// intentionally reused across retries under #20238).
+		for _, fs := range cfg.ForwardingOptions.Sampling.Instances["a"].FamilyInet.FlowServers {
+			if fs.Version == config.FlowServerVersionIPFIX {
+				fs.Port = aPort + 1000
+			}
+		}
 		// twoInstanceConfig15230 trims b to its v9 server only; give b
 		// an IPFIX server as well so its bad source fails its IPFIX
 		// build on day-2 exactly as it fails its v9 build.

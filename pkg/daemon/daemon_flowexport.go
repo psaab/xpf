@@ -382,6 +382,7 @@ func (w ipfixExporter) TestExport() flowexport.TestExportResult { return w.e.Tes
 type flowGroup struct {
 	exp    flowExporter
 	ec     *flowexport.ExportConfig
+	hash   [32]byte
 	cancel context.CancelFunc
 	wg     *sync.WaitGroup
 }
@@ -626,6 +627,8 @@ func (ff *flowFamily) reconcile(cfg *config.Config) bool {
 	}
 	var newGroups []flowGroup
 	var newExps []flowExporter
+	var reusedExps []flowExporter
+	reusedByKey := make(map[string]flowGroup)
 	var failedErr error
 	failed := make(map[string]bool)
 	failedByKey := make(map[string]flowexport.TestExportResult)
@@ -636,11 +639,21 @@ func (ff *flowFamily) reconcile(cfg *config.Config) bool {
 		desiredKeys[flowGroupKey(ec)] = true
 	}
 	for _, ec := range ecs {
+		k := flowGroupKey(ec)
+		gh := flowGroupConfigHash(ec)
+		// #20238: reuse unchanged healthy groups in place so partial-failure
+		// retries never rebuild healthy exporters or reset their 1-in-N
+		// sampling counters, UDP sockets, or v9/IPFIX sequence numbers.
+		// Policy-mutated retained groups have a zeroed hash and are never reused.
+		if oldG, ok := oldByKey[k]; ok && oldG.exp != nil && oldG.hash != ([32]byte{}) && oldG.hash == gh {
+			reusedByKey[k] = oldG
+			reusedExps = append(reusedExps, oldG.exp)
+			continue
+		}
 		exp, err := ff.newExporter(ec)
 		if err != nil {
 			slog.Warn("failed to create flow exporter group; other groups continue",
 				"family", ff.name, "template", ec.TemplateName, "instance", ec.InstanceName, "err", err)
-			k := flowGroupKey(ec)
 			fam := flowExportAddressFamily(ec.GroupIsV6)
 			failed[flowFailedKey(ff.name, ec)] = true
 			failedByKey[k] = flowexport.TestExportResult{
@@ -662,10 +675,10 @@ func (ff *flowFamily) reconcile(cfg *config.Config) bool {
 		}
 		exp.SetHandoffCounter(&ff.handoffDropped)
 		newExps = append(newExps, exp)
-		newGroups = append(newGroups, flowGroup{exp: exp, ec: ec})
+		newGroups = append(newGroups, flowGroup{exp: exp, ec: ec, hash: gh})
 	}
-	retainedGroups, retainedExps := ff.retainedLocked(failedInstances, desiredKeys, oldByKey)
-	if len(newGroups) == 0 && len(retainedGroups) == 0 {
+	retainedGroups, retainedExps := ff.retainedLocked(failedInstances, desiredKeys, oldByKey, reusedByKey)
+	if len(newGroups) == 0 && len(reusedByKey) == 0 && len(retainedGroups) == 0 {
 		unbuiltCollectors := unbuiltFailedCollectors(ecs, failedCollectorsByKey, nil)
 		d.flowStateMu.Lock()
 		ff.bundle.Store(&flowBundle{failedCollectors: unbuiltCollectors})
@@ -710,12 +723,15 @@ func (ff *flowFamily) reconcile(cfg *config.Config) bool {
 		k := flowGroupKey(ec)
 		if g, ok := newByKey[k]; ok {
 			published = append(published, g)
+		} else if g, ok := reusedByKey[k]; ok {
+			published = append(published, g)
 		} else if g, ok := retByKey[k]; ok {
 			published = append(published, g)
 		}
 	}
-	alignInstanceSamplingRates(published, newByKey)
-	allExps := make([]flowExporter, 0, len(newExps)+len(retainedExps))
+	alignInstanceSamplingRates(published, newByKey, reusedByKey)
+	allExps := make([]flowExporter, 0, len(reusedExps)+len(newExps)+len(retainedExps))
+	allExps = append(allExps, reusedExps...)
 	allExps = append(allExps, retainedExps...)
 	allExps = append(allExps, newExps...)
 	ff.exporters = allExps
@@ -759,51 +775,6 @@ func (ff *flowFamily) reconcile(cfg *config.Config) bool {
 	return true
 }
 
-// alignInstanceSamplingRates ensures that when a same-instance partial rebuild
-// mixes freshly built and retained template groups (or changes which address
-// families survive), every sibling in that instance shares the fresh sampling
-// rate, zones, 1-in-N counter, surviving ServesInet/ServesInet6 flags, and
-// advertised IPFIX sampler options (#19707).
-func alignInstanceSamplingRates(published []flowGroup, newByKey map[string]flowGroup) {
-	for i := 0; i < len(published); {
-		inst := published[i].ec.InstanceName
-		j := i
-		var freshPolicy *flowexport.ExportConfig
-		var servesInet, servesInet6 bool
-		for j < len(published) && published[j].ec.InstanceName == inst {
-			if published[j].ec.GroupIsV6 {
-				servesInet6 = true
-			} else {
-				servesInet = true
-			}
-			if freshPolicy == nil {
-				if ng, ok := newByKey[flowGroupKey(published[j].ec)]; ok {
-					freshPolicy = ng.ec
-				}
-			}
-			j++
-		}
-		for k := i; k < j; k++ {
-			_, isFresh := newByKey[flowGroupKey(published[k].ec)]
-			flagsDiffer := published[k].ec.ServesInet != servesInet || published[k].ec.ServesInet6 != servesInet6
-			if (!isFresh && freshPolicy != nil) || flagsDiffer {
-				var policy *flowexport.ExportConfig
-				if !isFresh {
-					policy = freshPolicy
-				}
-				cp := published[k].ec.CloneWithSamplingPolicy(policy)
-				cp.ServesInet = servesInet
-				cp.ServesInet6 = servesInet6
-				published[k].ec = cp
-				if policy != nil {
-					published[k].exp.SetSamplingRate(policy.SamplingRate)
-				}
-			}
-		}
-		i = j
-	}
-}
-
 // retireGroups stops exactly the exporters of oldByKey not in publishedExp.
 func (ff *flowFamily) retireGroups(oldByKey map[string]flowGroup, publishedExp map[flowExporter]bool) {
 	var doomed []flowGroup
@@ -828,13 +799,17 @@ func (ff *flowFamily) retireGroups(oldByKey map[string]flowGroup, publishedExp m
 }
 
 // retainedLocked returns old groups/exps that must stay live because
-// their instance failed to build (#15230 per-group #3742).
-func (ff *flowFamily) retainedLocked(failedInstances map[string]bool, desiredKeys map[string]bool, oldByKey map[string]flowGroup) ([]flowGroup, []flowExporter) {
+// their instance failed to build (#15230 per-group #3742), skipping any group
+// already reused unchanged (#20238).
+func (ff *flowFamily) retainedLocked(failedInstances map[string]bool, desiredKeys map[string]bool, oldByKey, reusedByKey map[string]flowGroup) ([]flowGroup, []flowExporter) {
 	var groups []flowGroup
 	var exps []flowExporter
 	seenExp := make(map[flowExporter]bool)
 	for k, g := range oldByKey {
 		if !desiredKeys[k] || !failedInstances[g.ec.InstanceName] {
+			continue
+		}
+		if _, reused := reusedByKey[k]; reused {
 			continue
 		}
 		groups = append(groups, g)
