@@ -194,13 +194,17 @@ func buildProgramDataplaneSpec(prog *compiledProgram) ProgramDataplaneSpec {
 		}
 		for ti := range p.Terms {
 			t := &p.Terms[ti]
+			appIDs := append([]uint32(nil), t.AppIDs...)
+			if t.Unmatched {
+				appIDs = []uint32{UnmatchedAppIDSentinel}
+			}
 			ts := TermDataplaneSpec{
 				Name:         t.Name,
 				Protocols:    append([]uint8(nil), t.Protocols...),
 				SrcPorts:     append([]PortRange(nil), t.SrcPorts...),
 				DstPorts:     append([]PortRange(nil), t.DstPorts...),
 				Applications: append([]string(nil), t.AppNames...),
-				AppIDs:       append([]uint32(nil), t.AppIDs...),
+				AppIDs:       appIDs,
 				GroupIndex:   t.GroupIndex,
 			}
 			for _, pfx := range t.SrcPrefixes {

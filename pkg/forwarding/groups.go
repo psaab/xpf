@@ -198,6 +198,7 @@ type TermSpec struct {
 	DstPorts     []PortRange
 	Applications []string // L7/DPI application names (case-insensitive)
 	AppIDs       []uint32 // resolved stable AppIDs for dataplane wire (#19645)
+	Unmatched    bool     // fail-closed sentinel when an authored match criterion failed validation (#20042)
 	Group        string   // "" means explicit `then fib`
 }
 
@@ -429,11 +430,15 @@ type compiledTerm struct {
 	Applications map[string]bool
 	AppNames     []string
 	AppIDs       []uint32
+	Unmatched    bool
 	GroupIndex   int // -1 for explicit fib
 	GroupName    string
 }
 
 func (t *compiledTerm) matches(src, dst netip.Addr, proto uint8, hasL4 bool, sport, dport uint16, app string) bool {
+	if t.Unmatched {
+		return false
+	}
 	if len(t.SrcPrefixes) > 0 {
 		matched := false
 		for _, p := range t.SrcPrefixes {
@@ -1315,6 +1320,7 @@ func (m *Manager) compileWithConfigLocked(cfg ProgramConfig, nextTableIDs map[st
 				Applications: apps,
 				AppNames:     appNames,
 				AppIDs:       append([]uint32(nil), term.AppIDs...),
+				Unmatched:    term.Unmatched,
 				GroupIndex:   gi,
 				GroupName:    term.Group,
 			})

@@ -9,7 +9,6 @@ import (
 	"net/netip"
 	"reflect"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/psaab/xpf/pkg/appid"
@@ -466,74 +465,61 @@ func buildForwardingProgramConfig(cfg *config.Config) forwarding.ProgramConfig {
 			if t.ForwardFIB {
 				ts.Group = ""
 			}
+			invalidMatch := false
 			for _, s := range t.SourceAddresses {
 				if pfx, err := netip.ParsePrefix(s); err == nil {
 					ts.SrcPrefixes = append(ts.SrcPrefixes, pfx)
+				} else {
+					invalidMatch = true
+					slog.Warn("forwarding-policy term has invalid source-address; failing term closed",
+						"policy", p.Name, "term", t.Name, "value", s)
 				}
 			}
 			for _, s := range t.DestinationAddresses {
 				if pfx, err := netip.ParsePrefix(s); err == nil {
 					ts.DstPrefixes = append(ts.DstPrefixes, pfx)
+				} else {
+					invalidMatch = true
+					slog.Warn("forwarding-policy term has invalid destination-address; failing term closed",
+						"policy", p.Name, "term", t.Name, "value", s)
 				}
 			}
 			for _, pr := range t.Protocols {
-				if n, ok := parseProtoNum(pr); ok {
+				if n, ok := config.ParseForwardingProto(pr); ok {
 					ts.Protocols = append(ts.Protocols, n)
+				} else {
+					invalidMatch = true
+					slog.Warn("forwarding-policy term has invalid protocol; failing term closed",
+						"policy", p.Name, "term", t.Name, "value", pr)
 				}
 			}
 			for _, sp := range t.SourcePorts {
-				if r, ok := parsePortRange(sp); ok {
-					ts.SrcPorts = append(ts.SrcPorts, r)
+				if lo, hi, ok := config.ParseForwardingPortRange(sp); ok {
+					ts.SrcPorts = append(ts.SrcPorts, forwarding.PortRange{Min: lo, Max: hi})
+				} else {
+					invalidMatch = true
+					slog.Warn("forwarding-policy term has invalid source-port; failing term closed",
+						"policy", p.Name, "term", t.Name, "value", sp)
 				}
 			}
 			for _, dp := range t.DestinationPorts {
-				if r, ok := parsePortRange(dp); ok {
-					ts.DstPorts = append(ts.DstPorts, r)
+				if lo, hi, ok := config.ParseForwardingPortRange(dp); ok {
+					ts.DstPorts = append(ts.DstPorts, forwarding.PortRange{Min: lo, Max: hi})
+				} else {
+					invalidMatch = true
+					slog.Warn("forwarding-policy term has invalid destination-port; failing term closed",
+						"policy", p.Name, "term", t.Name, "value", dp)
 				}
+			}
+			if invalidMatch {
+				// Fail closed on both Go explain and Rust dataplane (#20042):
+				// an invalid match token must never silently drop and widen the term.
+				ts.Unmatched = true
+				ts.AppIDs = []uint32{forwarding.UnmatchedAppIDSentinel}
 			}
 			ps.Terms = append(ps.Terms, ts)
 		}
 		out.Policies = append(out.Policies, ps)
 	}
 	return out
-}
-
-func parseProtoNum(s string) (uint8, bool) {
-	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "tcp":
-		return 6, true
-	case "udp":
-		return 17, true
-	case "icmp":
-		return 1, true
-	case "icmpv6", "icmp6":
-		return 58, true
-	case "gre":
-		return 47, true
-	case "esp":
-		return 50, true
-	default:
-		n, err := strconv.Atoi(strings.TrimSpace(s))
-		if err != nil || n < 0 || n > 255 {
-			return 0, false
-		}
-		return uint8(n), true
-	}
-}
-
-func parsePortRange(s string) (forwarding.PortRange, bool) {
-	s = strings.TrimSpace(s)
-	if a, b, ok := strings.Cut(s, "-"); ok {
-		lo, err1 := strconv.Atoi(strings.TrimSpace(a))
-		hi, err2 := strconv.Atoi(strings.TrimSpace(b))
-		if err1 != nil || err2 != nil || lo < 0 || hi > 65535 || lo > hi {
-			return forwarding.PortRange{}, false
-		}
-		return forwarding.PortRange{Min: uint16(lo), Max: uint16(hi)}, true
-	}
-	n, err := strconv.Atoi(s)
-	if err != nil || n < 0 || n > 65535 {
-		return forwarding.PortRange{}, false
-	}
-	return forwarding.PortRange{Min: uint16(n), Max: uint16(n)}, true
 }

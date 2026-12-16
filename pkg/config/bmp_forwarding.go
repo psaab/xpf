@@ -393,23 +393,35 @@ func compileForwardingGroupsAndPolicies(node *Node, fo *ForwardingOptionsConfig)
 				}
 				for _, pr := range fromNode.FindChildren("protocol") {
 					for _, v := range multiLeafAuthoredValues(pr) {
-						if v != "" {
-							term.Protocols = append(term.Protocols, v)
+						if v == "" {
+							continue
 						}
+						if _, ok := ParseForwardingProto(v); !ok {
+							return fmt.Errorf("forwarding-policy %q term %q protocol %q: invalid protocol (expected tcp, udp, icmp, icmpv6, gre, esp, ah, sctp, ospf, or 0..255)", pName, tName, v)
+						}
+						term.Protocols = append(term.Protocols, v)
 					}
 				}
 				for _, sp := range fromNode.FindChildren("source-port") {
 					for _, v := range multiLeafAuthoredValues(sp) {
-						if v != "" {
-							term.SourcePorts = append(term.SourcePorts, v)
+						if v == "" {
+							continue
 						}
+						if _, _, ok := ParseForwardingPortRange(v); !ok {
+							return fmt.Errorf("forwarding-policy %q term %q source-port %q: invalid port or range (expected 0..65535 or lo-hi)", pName, tName, v)
+						}
+						term.SourcePorts = append(term.SourcePorts, v)
 					}
 				}
 				for _, dp := range fromNode.FindChildren("destination-port") {
 					for _, v := range multiLeafAuthoredValues(dp) {
-						if v != "" {
-							term.DestinationPorts = append(term.DestinationPorts, v)
+						if v == "" {
+							continue
 						}
+						if _, _, ok := ParseForwardingPortRange(v); !ok {
+							return fmt.Errorf("forwarding-policy %q term %q destination-port %q: invalid port or range (expected 0..65535 or lo-hi)", pName, tName, v)
+						}
+						term.DestinationPorts = append(term.DestinationPorts, v)
 					}
 				}
 				for _, ap := range fromNode.FindChildren("application") {
@@ -431,6 +443,56 @@ func compileForwardingGroupsAndPolicies(node *Node, fo *ForwardingOptionsConfig)
 		}
 	}
 	return nil
+}
+
+// ParseForwardingProto parses a forwarding-policy protocol token (standard
+// protocol name or numeric IP protocol 0..255) (#20042).
+func ParseForwardingProto(s string) (uint8, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "tcp":
+		return 6, true
+	case "udp":
+		return 17, true
+	case "icmp":
+		return 1, true
+	case "icmpv6", "icmp6":
+		return 58, true
+	case "gre":
+		return 47, true
+	case "esp":
+		return 50, true
+	case "ah":
+		return 51, true
+	case "ospf":
+		return 89, true
+	case "sctp":
+		return 132, true
+	default:
+		n, err := strconv.Atoi(strings.TrimSpace(s))
+		if err != nil || n < 0 || n > 255 {
+			return 0, false
+		}
+		return uint8(n), true
+	}
+}
+
+// ParseForwardingPortRange parses a numeric port ("80") or inclusive port range
+// ("8000-8080") for forwarding-policy match terms (#20042).
+func ParseForwardingPortRange(s string) (uint16, uint16, bool) {
+	s = strings.TrimSpace(s)
+	if a, b, ok := strings.Cut(s, "-"); ok {
+		lo, err1 := strconv.Atoi(strings.TrimSpace(a))
+		hi, err2 := strconv.Atoi(strings.TrimSpace(b))
+		if err1 != nil || err2 != nil || lo < 0 || hi > 65535 || lo > hi {
+			return 0, 0, false
+		}
+		return uint16(lo), uint16(hi), true
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 0 || n > 65535 {
+		return 0, 0, false
+	}
+	return uint16(n), uint16(n), true
 }
 
 func validateForwardingGroupsAndPolicies(fo *ForwardingOptionsConfig) error {
