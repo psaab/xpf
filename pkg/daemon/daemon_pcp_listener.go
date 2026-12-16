@@ -22,11 +22,14 @@ type pcpListenerState struct {
 	listenFn      func(pcp.ListenBinding) (*net.UDPConn, error)
 	retryInterval time.Duration
 
-	mu      sync.Mutex
-	cfg     *config.Config
-	cancel  context.CancelFunc
-	done    chan struct{}
-	running bool
+	mu               sync.Mutex
+	cfg              *config.Config
+	cancel           context.CancelFunc
+	done             chan struct{}
+	running          bool
+	warnedUnresolved map[string]struct{}
+	lastMetaCfg      *config.Config
+	lastInsideMeta   map[uint16]pcpInsideMeta
 }
 
 func (b *daemonPCPBackend) listenerState() *pcpListenerState {
@@ -78,11 +81,79 @@ func (b *daemonPCPBackend) stopListenerRetryAsync() chan struct{} {
 	s.done = nil
 	s.running = false
 	s.cfg = nil
+	s.lastMetaCfg = nil
+	s.lastInsideMeta = nil
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
 	return done
+}
+
+// reportUnresolvedBindings emits at most one slog.Warn per unresolved binding
+// key (demoting repeats during background retries to Debug) and logs an Info
+// recovery signal when a previously unresolved binding resolves (#20513).
+func (b *daemonPCPBackend) reportUnresolvedBindings(unresolved []pcpUnresolvedBinding) {
+	if b == nil {
+		return
+	}
+	s := b.listenerState()
+	cur := make(map[string]pcpUnresolvedBinding, len(unresolved))
+	for _, u := range unresolved {
+		cur[u.key] = u
+	}
+	var toWarn []pcpUnresolvedBinding
+	var toDebug []pcpUnresolvedBinding
+	var resolved []string
+	s.mu.Lock()
+	if s.warnedUnresolved == nil {
+		s.warnedUnresolved = make(map[string]struct{})
+	}
+	for _, u := range unresolved {
+		if _, already := s.warnedUnresolved[u.key]; already {
+			toDebug = append(toDebug, u)
+		} else {
+			s.warnedUnresolved[u.key] = struct{}{}
+			toWarn = append(toWarn, u)
+		}
+	}
+	for prev := range s.warnedUnresolved {
+		if _, still := cur[prev]; !still {
+			delete(s.warnedUnresolved, prev)
+			resolved = append(resolved, prev)
+		}
+	}
+	s.mu.Unlock()
+	for _, u := range toWarn {
+		slog.Warn(u.msg, u.args...)
+	}
+	for _, u := range toDebug {
+		slog.Debug(u.msg, u.args...)
+	}
+	for _, k := range resolved {
+		slog.Info("pcp: previously unresolved listen binding resolved", "binding", k)
+	}
+}
+
+func (b *daemonPCPBackend) recordListenerInsideMeta(cfg *config.Config, insideMeta map[uint16]pcpInsideMeta) {
+	if b == nil {
+		return
+	}
+	s := b.listenerState()
+	s.mu.Lock()
+	s.lastMetaCfg = cfg
+	s.lastInsideMeta = insideMeta
+	s.mu.Unlock()
+}
+
+func (b *daemonPCPBackend) listenerInsideMetaChanged(cfg *config.Config, insideMeta map[uint16]pcpInsideMeta) bool {
+	if b == nil {
+		return true
+	}
+	s := b.listenerState()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastMetaCfg != cfg || !pcpInsideMetaEqual(s.lastInsideMeta, insideMeta)
 }
 
 // ensureListenerRetry stores the latest desired config and ensures a bounded
@@ -156,15 +227,20 @@ func (d *Daemon) reconcilePCPListenerRetry(runCtx context.Context) bool {
 		return true
 	}
 	resolved := buildPCPServerConfig(cfg.Security.NAT.PCP)
-	bindings, insideMeta, bindKey, hasUnresolved := buildDaemonPCPBindingsDetailed(cfg, resolved, d.pcpIfIndexFn)
-	d.pcpBackend.updateConfig(cfg, insideMeta)
+	bindings, insideMeta, bindKey, unresolved := buildDaemonPCPBindingsDetailed(cfg, resolved, d.pcpIfIndexFn)
+	d.pcpBackend.reportUnresolvedBindings(unresolved)
+	retryableUnresolved := hasRetryablePCPUnresolved(unresolved)
+	if d.pcpBackend.listenerInsideMetaChanged(cfg, insideMeta) {
+		d.pcpBackend.updateConfig(cfg, insideMeta)
+		d.pcpBackend.recordListenerInsideMeta(cfg, insideMeta)
+	}
 	if len(bindings) == 0 {
 		if d.pcpLn != nil {
 			_ = d.pcpLn.Close()
 			d.pcpLn = nil
 			d.pcpBindingsKey = ""
 		}
-		return !hasUnresolved
+		return !retryableUnresolved
 	}
 	ln := d.pcpLn
 	createdNew := false
@@ -190,7 +266,7 @@ func (d *Daemon) reconcilePCPListenerRetry(runCtx context.Context) bool {
 	} else if createdNew {
 		d.pcpLn = ln
 	}
-	if len(failed) == 0 && !hasUnresolved {
+	if len(failed) == 0 && !retryableUnresolved {
 		d.pcpBindingsKey = bindKey
 		return true
 	}

@@ -837,11 +837,52 @@ func buildDaemonPCPBindings(
 	return bindings, insideMeta, bindKey
 }
 
+type pcpUnresolvedBinding struct {
+	key       string
+	permanent bool
+	msg       string
+	args      []any
+}
+
+func hasRetryablePCPUnresolved(unresolved []pcpUnresolvedBinding) bool {
+	for _, u := range unresolved {
+		if !u.permanent {
+			return true
+		}
+	}
+	return false
+}
+
+func pcpInsideMetaEqual(a, b map[uint16]pcpInsideMeta) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		vb, ok := b[k]
+		if !ok ||
+			va.configName != vb.configName ||
+			va.devName != vb.devName ||
+			va.zone != vb.zone ||
+			va.routingInstance != vb.routingInstance ||
+			va.vrfTableID != vb.vrfTableID ||
+			va.isVRF != vb.isVRF ||
+			len(va.vrfZones) != len(vb.vrfZones) {
+			return false
+		}
+		for z := range va.vrfZones {
+			if !vb.vrfZones[z] {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func buildDaemonPCPBindingsDetailed(
 	cfg *config.Config,
 	resolved pcp.Config,
 	ifIndexFn func(dev string) (uint16, bool),
-) ([]pcp.ListenBinding, map[uint16]pcpInsideMeta, string, bool) {
+) ([]pcp.ListenBinding, map[uint16]pcpInsideMeta, string, []pcpUnresolvedBinding) {
 	if ifIndexFn == nil {
 		ifIndexFn = defaultPCPIfIndex
 	}
@@ -867,7 +908,7 @@ func buildDaemonPCPBindingsDetailed(
 	insideMeta := make(map[uint16]pcpInsideMeta)
 	seenDev := make(map[string]bool)
 	var keyParts []string
-	hasUnresolved := false
+	var unresolved []pcpUnresolvedBinding
 
 	for _, ifName := range listenIfs {
 		dev := pcpResolveInterfaceDevice(cfg, ifName)
@@ -876,8 +917,12 @@ func buildDaemonPCPBindingsDetailed(
 		}
 		ifID, ok := ifIndexFn(dev)
 		if !ok || ifID == 0 {
-			hasUnresolved = true
-			slog.Warn("pcp: skipping unresolved listen-interface", "interface", ifName, "device", dev)
+			unresolved = append(unresolved, pcpUnresolvedBinding{
+				key:       "if:" + ifName + ":" + dev,
+				permanent: false,
+				msg:       "pcp: skipping unresolved listen-interface",
+				args:      []any{"interface", ifName, "device", dev},
+			})
 			continue
 		}
 		seenDev[dev] = true
@@ -901,8 +946,12 @@ func buildDaemonPCPBindingsDetailed(
 	for _, vrfName := range listenVRFs {
 		canonicalRI, dev, tableID, ok := pcpResolveRoutingInstance(cfg, vrfName)
 		if !ok {
-			hasUnresolved = true
-			slog.Warn("pcp: skipping unknown listen-vrf routing-instance", "vrf", vrfName)
+			unresolved = append(unresolved, pcpUnresolvedBinding{
+				key:       "vrf-unknown:" + vrfName,
+				permanent: true,
+				msg:       "pcp: skipping unknown listen-vrf routing-instance",
+				args:      []any{"vrf", vrfName},
+			})
 			continue
 		}
 		if dev == "" || seenDev[dev] {
@@ -910,8 +959,12 @@ func buildDaemonPCPBindingsDetailed(
 		}
 		ifID, ok := ifIndexFn(dev)
 		if !ok || ifID == 0 {
-			hasUnresolved = true
-			slog.Warn("pcp: skipping unresolved listen-vrf device", "vrf", vrfName, "device", dev)
+			unresolved = append(unresolved, pcpUnresolvedBinding{
+				key:       "vrf-dev:" + vrfName + ":" + dev,
+				permanent: false,
+				msg:       "pcp: skipping unresolved listen-vrf device",
+				args:      []any{"vrf", vrfName, "device", dev},
+			})
 			continue
 		}
 		seenDev[dev] = true
@@ -934,7 +987,7 @@ func buildDaemonPCPBindingsDetailed(
 
 	sort.Strings(keyParts)
 	bindKey := fmt.Sprintf("%d|%s", port, strings.Join(keyParts, ","))
-	return bindings, insideMeta, bindKey, hasUnresolved
+	return bindings, insideMeta, bindKey, unresolved
 }
 
 func derivePCPInsideFromSourceNAT(cfg *config.Config) (ifaces []string, vrfs []string) {
@@ -1127,11 +1180,14 @@ func (d *Daemon) reconcilePCP(cfg *config.Config) {
 	}
 
 	resolved := buildPCPServerConfig(pcpCfg)
-	bindings, insideMeta, bindKey, hasUnresolved := buildDaemonPCPBindingsDetailed(cfg, resolved, d.pcpIfIndexFn)
+	bindings, insideMeta, bindKey, unresolved := buildDaemonPCPBindingsDetailed(cfg, resolved, d.pcpIfIndexFn)
+	retryableUnresolved := hasRetryablePCPUnresolved(unresolved)
 	if d.pcpBackend == nil {
 		d.pcpBackend = newDaemonPCPBackend(d.pcpDPClient)
 	}
+	d.pcpBackend.reportUnresolvedBindings(unresolved)
 	d.pcpBackend.updateConfig(cfg, insideMeta)
+	d.pcpBackend.recordListenerInsideMeta(cfg, insideMeta)
 	d.pcpBackend.startUnpinRetryLoop(context.Background())
 	if d.pcpSrv == nil {
 		d.pcpSrv = pcp.New(resolved, d.pcpBackend, time.Now())
@@ -1166,7 +1222,7 @@ func (d *Daemon) reconcilePCP(cfg *config.Config) {
 			d.pcpLn = nil
 			d.pcpBindingsKey = ""
 		}
-		if hasUnresolved {
+		if retryableUnresolved {
 			d.pcpBackend.ensureListenerRetry(cfg, d.reconcilePCPListenerRetry)
 		} else {
 			waitListenerRetry = d.pcpBackend.stopListenerRetryAsync()
@@ -1174,7 +1230,7 @@ func (d *Daemon) reconcilePCP(cfg *config.Config) {
 		slog.Warn("pcp: no inside listen-interface, listen-vrf, or source-NAT inside interfaces resolved; failing closed")
 		return
 	}
-	if d.pcpLn != nil && d.pcpBindingsKey == bindKey && !hasUnresolved {
+	if d.pcpLn != nil && d.pcpBindingsKey == bindKey && !retryableUnresolved {
 		return
 	}
 	// #19871: reconcile keyed sockets in place so a transient bind failure on
@@ -1207,7 +1263,7 @@ func (d *Daemon) reconcilePCP(cfg *config.Config) {
 	} else if createdNew {
 		d.pcpLn = ln
 	}
-	if len(failed) == 0 && !hasUnresolved {
+	if len(failed) == 0 && !retryableUnresolved {
 		d.pcpBindingsKey = bindKey
 		waitListenerRetry = d.pcpBackend.stopListenerRetryAsync()
 		return
