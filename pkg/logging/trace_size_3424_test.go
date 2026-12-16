@@ -128,11 +128,13 @@ func TestTraceWriter_RotationEnforcesSizeAndFiles(t *testing.T) {
 		tw.SyncForTest()
 	}
 
-	// The files cap (2) retains generations .1 and .2; .3 and beyond must be
-	// pruned (rotate removes maxFiles+1). Without the cap the generation count
-	// grows unbounded.
-	if _, err := os.Stat(filepath.Join(dir, "rot.log.3")); err == nil {
-		t.Fatalf("rot.log.3 exists; files cap (2) not enforced")
+	// The files cap (2) retains 2 total files: active (rot.log) and archive
+	// .1; .2 and beyond must not exist (#20558, matching the console writer).
+	if _, err := os.Stat(filepath.Join(dir, "rot.log.1")); err != nil {
+		t.Fatalf("rot.log.1 missing after rotations: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "rot.log.2")); err == nil {
+		t.Fatalf("rot.log.2 exists; files cap (2 total generations) not enforced (#20558)")
 	}
 	// The active file must respect the (clamped) size cap, give or take one line.
 	fi, err := os.Stat(filepath.Join(dir, "rot.log"))

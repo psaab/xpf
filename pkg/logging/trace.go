@@ -661,12 +661,14 @@ func (tw *TraceWriter) rotate() error {
 	tw.file.Close()
 	tw.file = nil
 
-	// Shift existing files: .2 -> .3, .1 -> .2. A missing generation is normal
-	// (ENOENT); any other rename failure means a retained generation was lost,
-	// so it is counted and surfaced (#3478 item 2) even though the active-file
-	// rotation below can still succeed.
+	// Shift existing archives: for maxFiles=N total generations (active +
+	// .1..(.N-1)), shift .N-2 -> .N-1 down to .1 -> .2 before rolling active
+	// to .1 (#20558, matching pkg/cli/monitor.go's total-generation contract).
+	// A missing generation is normal (ENOENT); any other rename failure means
+	// a retained generation was lost, so it is counted and surfaced (#3478
+	// item 2) even though the active-file rotation below can still succeed.
 	var shiftErr error
-	for i := tw.maxFiles - 1; i > 0; i-- {
+	for i := tw.maxFiles - 2; i > 0; i-- {
 		old := fmt.Sprintf("%s.%d", tw.path, i)
 		next := fmt.Sprintf("%s.%d", tw.path, i+1)
 		if err := os.Rename(old, next); err != nil && !os.IsNotExist(err) {
@@ -693,10 +695,13 @@ func (tw *TraceWriter) rotate() error {
 		tw.failedRotations.Add(1)
 	}
 
-	// Remove excess files (best-effort).
-	excess := fmt.Sprintf("%s.%d", tw.path, tw.maxFiles+1)
-	if err := os.Remove(excess); err != nil && !os.IsNotExist(err) {
-		slog.Debug("trace rotate excess removal failed", "path", excess, "err", err)
+	// Remove excess archive at .maxFiles (best-effort) so total retained files
+	// stay bounded at tw.maxFiles (active + .1..(.maxFiles-1), #20558).
+	if tw.maxFiles >= 2 {
+		excess := fmt.Sprintf("%s.%d", tw.path, tw.maxFiles)
+		if err := os.Remove(excess); err != nil && !os.IsNotExist(err) {
+			slog.Debug("trace rotate excess removal failed", "path", excess, "err", err)
+		}
 	}
 
 	// Open fresh file (O_NOFOLLOW, regular-file checked, 0600). When the

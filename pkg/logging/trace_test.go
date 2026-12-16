@@ -395,8 +395,8 @@ func TestTraceWriter_GenerationShiftFailureObservable(t *testing.T) {
 	traceLogDir = dir
 	defer func() { traceLogDir = old }()
 
-	// FileCount=2 so the shift loop runs once: rename .1 -> .2.
-	tw, err := NewTraceWriter(&config.FlowTraceoptions{File: "flow.log", FileCount: 2})
+	// FileCount=3 (active + .1 + .2) so the shift loop runs once: rename .1 -> .2 (#20558).
+	tw, err := NewTraceWriter(&config.FlowTraceoptions{File: "flow.log", FileCount: 3})
 	if err != nil {
 		t.Fatal(err)
 	}
