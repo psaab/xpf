@@ -194,19 +194,22 @@ func sortedRethIfNames(c *Config) []string {
 }
 
 // DeriveBridgeDomainBVIMAC returns the deterministic locally-administered BVI
-// MAC address for a bridge domain at slice ordinal bdOrdinal in
-// cfg.BridgeDomains (#19575 / #20005). Both the userspace-dp L2 BVI snapshot
-// and the Linux kernel bridge netdev ("br-<bd>") share this exact derivation so
-// failover GARP/NA frames emitted from br-<bd> advertise the identical MAC
-// that userspace-dp terminates on every cluster node.
-func DeriveBridgeDomainBVIMAC(bdName string, bdOrdinal int) string {
+// MAC for bdName (`02:bf:bd:XX:YY:ZZ`) derived SOLELY from the bridge domain
+// name via folded 24-bit FNV-1a (#20005, #20132). Deriving from bdName alone
+// (ignoring slice ordinal) ensures inserting, deleting, reordering, or
+// quarantining an unrelated bridge domain never shifts a surviving IRB
+// gateway's MAC and blackholes hosts holding cached ARP/ND entries.
+func DeriveBridgeDomainBVIMAC(bdName string, _ int) string {
 	var h uint32 = 0x811c9dc5
 	for i := 0; i < len(bdName); i++ {
 		h ^= uint32(bdName[i])
 		h *= 0x01000193
 	}
-	id := uint16(bdOrdinal + 1)
-	return fmt.Sprintf("02:bf:bd:%02x:%02x:%02x", byte(id>>8), byte(id&0xff), byte(h&0xff))
+	m := (h ^ (h >> 24)) & 0x00ffffff
+	if m == 0 {
+		m = 1
+	}
+	return fmt.Sprintf("02:bf:bd:%02x:%02x:%02x", byte((m>>16)&0xff), byte((m>>8)&0xff), byte(m&0xff))
 }
 
 // BridgeDomainEffectiveBVIMAC returns the deterministic BVI MAC for bd at
