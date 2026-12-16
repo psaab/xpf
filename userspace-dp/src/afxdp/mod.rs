@@ -954,6 +954,9 @@ mod tests_neighbor_gc_reprobe_20299;
 #[path = "tests_xfrmi_ecmp_admission_19997.rs"]
 mod tests_xfrmi_ecmp_admission_19997;
 #[cfg(test)]
+#[path = "tests_wcmp_survivor_pin_20103.rs"]
+mod tests_wcmp_survivor_pin_20103;
+#[cfg(test)]
 #[path = "tests_demotion_window_fib_18637.rs"]
 mod tests_demotion_window_fib_18637;
 #[cfg(test)]

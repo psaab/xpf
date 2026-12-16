@@ -3260,7 +3260,7 @@ fn ecmp_candidate_interface_id(identity: u64, interface_id: u64) -> u64 {
 /// Hash the complete family-specific next-hop tuple with explicit tags for
 /// address presence and field boundaries. Logical interface name replaces
 /// kernel ifindex so HA peers and renumbered nodes rank the same member.
-pub(super) fn ecmp_candidate_id_v4(candidate: &RouteNextHopV4) -> u64 {
+pub(in crate::afxdp) fn ecmp_candidate_id_v4(candidate: &RouteNextHopV4) -> u64 {
     let mut identity = ecmp_hash_bytes(0x7634_0000_0000_0000);
     identity = match candidate.next_hop {
         Some(ip) => ecmp_hash_bytes(

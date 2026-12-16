@@ -1181,7 +1181,7 @@ fn route_family_mismatch(family: &str, is_ipv6: bool) -> bool {
     }
 }
 
-pub(super) fn sort_routes(state: &mut ForwardingState) {
+pub(super) fn sort_routes(state: &mut ForwardingState, previous: Option<&ForwardingState>) {
     // #2390/#11792: order each ordinary table by descending prefix length
     // (longest-match first), then ascending Junos preference (lower = more
     // preferred). Go represents same-preference QNH metric tiers as separate
@@ -1203,9 +1203,9 @@ pub(super) fn sort_routes(state: &mut ForwardingState) {
                 .then(a.preference.cmp(&b.preference))
         });
     }
-    // #19587: build WCMP bucket tables AFTER sorting, keyed by
-    // `(table_name_hash, sorted_route_index)` so same-preference QNH
-    // metric-tier rows sharing a prefix never collide on a shared key.
+    // #19587/#20103: build WCMP bucket tables AFTER sorting, migrating survivor
+    // bucket ownership from `previous` so removing an ECMP member leaves every
+    // surviving member's bucket pins intact.
     state.parity.wcmp_v4.clear();
     for (table, routes) in &mut state.routes_v4 {
         let th = ParityForwardingExt::table_name_hash(table);
@@ -1214,7 +1214,9 @@ pub(super) fn sort_routes(state: &mut ForwardingState) {
                 && state.parity.register_wcmp_v4_at(
                     th,
                     idx,
-                    crate::afxdp::forwarding::build_wcmp_buckets_v4(&route.next_hops),
+                    crate::afxdp::forwarding::build_wcmp_buckets_v4_for_route(
+                        table, route, previous,
+                    ),
                 )
             {
                 route.flags |= crate::afxdp::types::ROUTE_FLAG_HAS_WCMP;
@@ -1229,7 +1231,9 @@ pub(super) fn sort_routes(state: &mut ForwardingState) {
                 && state.parity.register_wcmp_v6_at(
                     th,
                     idx,
-                    crate::afxdp::forwarding::build_wcmp_buckets_v6(&route.next_hops),
+                    crate::afxdp::forwarding::build_wcmp_buckets_v6_for_route(
+                        table, route, previous,
+                    ),
                 )
             {
                 route.flags |= crate::afxdp::types::ROUTE_FLAG_HAS_WCMP;

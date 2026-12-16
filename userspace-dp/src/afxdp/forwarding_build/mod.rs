@@ -794,7 +794,7 @@ fn build_fallible_forwarding_state(
     // mis-placing the route in the FIB or letting it hijack the preference
     // tie-break.
     fib::populate_routes(snapshot, &mut state, &iface_ctx)?;
-    fib::sort_routes(&mut state);
+    fib::sort_routes(&mut state, previous);
     fib::assign_leak_incarnations(&mut state, previous);
     fib::rebuild_leak_incarnation_indexes(&mut state);
     // #3771 (M11): fail the snapshot CLOSED on a neighbor whose `family`

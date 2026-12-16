@@ -153,8 +153,23 @@ pub(in crate::afxdp) fn wcmp_bucket_counts(total_buckets: usize, weights: &[u32]
 
 /// Build a candidate-identity-ordered WCMP bucket table for a multi-path route.
 /// Single-path routes return an empty table (zero allocation).
+#[cfg(test)]
 pub(in crate::afxdp) fn build_wcmp_buckets<T>(
     candidates: &[T],
+    candidate_id: impl Fn(&T) -> u64,
+    weight_of: impl Fn(&T) -> u32,
+) -> WcmpBucketTable {
+    build_wcmp_buckets_with_previous(candidates, None, candidate_id, weight_of)
+}
+
+/// #20103: build a WCMP bucket table while preserving surviving candidates'
+/// bucket ownership from `previous` (if present). Removing one or more members
+/// leaves every surviving candidate's bucket assignments untouched in place
+/// (`0` survivor flow movement) and reassigns only the vacated buckets to
+/// satisfy the exact Hamilton/TVD-bounded weight counts.
+pub(in crate::afxdp) fn build_wcmp_buckets_with_previous<T>(
+    candidates: &[T],
+    previous: Option<(&[T], &WcmpBucketTable)>,
     candidate_id: impl Fn(&T) -> u64,
     weight_of: impl Fn(&T) -> u32,
 ) -> WcmpBucketTable {
@@ -181,6 +196,63 @@ pub(in crate::afxdp) fn build_wcmp_buckets<T>(
         counts = wcmp_bucket_counts(table_size, &weights);
     }
 
+    if let Some((prev_candidates, prev_table)) = previous {
+        let prev_slice = prev_table.as_slice();
+        let prev_len = prev_slice.len();
+        if prev_len > 0 && prev_len.is_power_of_two() {
+            let mut id_to_slot: FastMap<u64, usize> =
+                FastMap::with_capacity_and_hasher(ordered.len(), Default::default());
+            for (slot, &(id, _, _)) in ordered.iter().enumerate() {
+                id_to_slot.entry(id).or_insert(slot);
+            }
+            const UNASSIGNED: u16 = u16::MAX;
+            let mut buckets = vec![UNASSIGNED; table_size];
+            let mut kept = vec![0usize; ordered.len()];
+            let prev_mask = prev_len - 1;
+            for (b, bucket_slot) in buckets.iter_mut().enumerate() {
+                let prev_idx = prev_slice[b & prev_mask] as usize;
+                if let Some(prev_cand) = prev_candidates.get(prev_idx) {
+                    let prev_id = candidate_id(prev_cand);
+                    if let Some(&slot) = id_to_slot.get(&prev_id) {
+                        if kept[slot] < counts[slot] {
+                            *bucket_slot = ordered[slot].1 as u16;
+                            kept[slot] += 1;
+                        }
+                    }
+                }
+            }
+            // Collect only slots still needing buckets so reassignment stays O(vacated * deficit_slots).
+            let mut deficit_slots: Vec<usize> = (0..ordered.len())
+                .filter(|&s| kept[s] < counts[s])
+                .collect();
+            for (b, bucket_slot) in buckets.iter_mut().enumerate() {
+                if *bucket_slot != UNASSIGNED {
+                    continue;
+                }
+                let mut best_pos = 0usize;
+                let mut best_score = 0u64;
+                for (pos, &slot) in deficit_slots.iter().enumerate() {
+                    let seed = (b as u64)
+                        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                        ^ ordered[slot].0;
+                    let score = ecmp_hash_bytes(seed);
+                    if pos == 0 || score > best_score {
+                        best_score = score;
+                        best_pos = pos;
+                    }
+                }
+                let chosen = deficit_slots[best_pos];
+                *bucket_slot = ordered[chosen].1 as u16;
+                kept[chosen] += 1;
+                if kept[chosen] == counts[chosen] {
+                    deficit_slots.swap_remove(best_pos);
+                }
+            }
+            debug_assert_eq!(kept, counts);
+            return WcmpBucketTable::from_buckets(buckets);
+        }
+    }
+
     let mut buckets = Vec::with_capacity(table_size);
     for (slot, &(_, orig_idx, _)) in ordered.iter().enumerate() {
         let count = counts[slot];
@@ -192,12 +264,85 @@ pub(in crate::afxdp) fn build_wcmp_buckets<T>(
     WcmpBucketTable::from_buckets(buckets)
 }
 
+#[cfg(test)]
 pub(in crate::afxdp) fn build_wcmp_buckets_v4(candidates: &[RouteNextHopV4]) -> WcmpBucketTable {
     build_wcmp_buckets(candidates, ecmp_candidate_id_v4, |nh| nh.weight)
 }
 
-pub(in crate::afxdp) fn build_wcmp_buckets_v6(candidates: &[RouteNextHopV6]) -> WcmpBucketTable {
-    build_wcmp_buckets(candidates, ecmp_candidate_id_v6, |nh| nh.weight)
+pub(in crate::afxdp) fn build_wcmp_buckets_v4_with_previous(
+    candidates: &[RouteNextHopV4],
+    previous: Option<(&[RouteNextHopV4], &WcmpBucketTable)>,
+) -> WcmpBucketTable {
+    build_wcmp_buckets_with_previous(candidates, previous, ecmp_candidate_id_v4, |nh| nh.weight)
+}
+
+pub(in crate::afxdp) fn build_wcmp_buckets_v6_with_previous(
+    candidates: &[RouteNextHopV6],
+    previous: Option<(&[RouteNextHopV6], &WcmpBucketTable)>,
+) -> WcmpBucketTable {
+    build_wcmp_buckets_with_previous(candidates, previous, ecmp_candidate_id_v6, |nh| nh.weight)
+}
+
+pub(in crate::afxdp) fn build_wcmp_buckets_v4_for_route(
+    table: &str,
+    route: &RouteEntryV4,
+    previous: Option<&ForwardingState>,
+) -> WcmpBucketTable {
+    let prev = previous
+        .and_then(|p| p.routes_v4.get(table).map(|prs| (p, prs)))
+        .and_then(|(prev_state, prs)| {
+            prs.iter().enumerate().find_map(|(pidx, pr)| {
+                (pr.prefix == route.prefix
+                    && pr.preference == route.preference
+                    && pr.has_wcmp()
+                    && pr.next_hops.iter().any(|pnh| {
+                        let pid = ecmp_candidate_id_v4(pnh);
+                        route
+                            .next_hops
+                            .iter()
+                            .any(|nh| ecmp_candidate_id_v4(nh) == pid)
+                    }))
+                .then(|| {
+                    prev_state
+                        .parity
+                        .wcmp_v4_at(table, pidx)
+                        .map(|b| (pr.next_hops.as_slice(), b))
+                })
+                .flatten()
+            })
+        });
+    build_wcmp_buckets_v4_with_previous(&route.next_hops, prev)
+}
+
+pub(in crate::afxdp) fn build_wcmp_buckets_v6_for_route(
+    table: &str,
+    route: &RouteEntryV6,
+    previous: Option<&ForwardingState>,
+) -> WcmpBucketTable {
+    let prev = previous
+        .and_then(|p| p.routes_v6.get(table).map(|prs| (p, prs)))
+        .and_then(|(prev_state, prs)| {
+            prs.iter().enumerate().find_map(|(pidx, pr)| {
+                (pr.prefix == route.prefix
+                    && pr.preference == route.preference
+                    && pr.has_wcmp()
+                    && pr.next_hops.iter().any(|pnh| {
+                        let pid = ecmp_candidate_id_v6(pnh);
+                        route
+                            .next_hops
+                            .iter()
+                            .any(|nh| ecmp_candidate_id_v6(nh) == pid)
+                    }))
+                .then(|| {
+                    prev_state
+                        .parity
+                        .wcmp_v6_at(table, pidx)
+                        .map(|b| (pr.next_hops.as_slice(), b))
+                })
+                .flatten()
+            })
+        });
+    build_wcmp_buckets_v6_with_previous(&route.next_hops, prev)
 }
 
 /// O(1) bucket-indexed WCMP selection with seamless weighted-rendezvous
