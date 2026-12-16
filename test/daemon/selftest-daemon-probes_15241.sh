@@ -853,6 +853,57 @@ else
 fi
 
 
+# ── 17. (#20407) -skip '' stays pinned against inherited GOFLAGS=-skip=... ──
+d=$(mkfix skipflag); rm -f "$d/unshare" "$d/go"
+write_fake_unshare "$d/unshare"
+cp "$FIX/jsonflag/canned.txt" "$d/canned.txt"
+cat > "$d/go" <<'EOF'
+#!/bin/sh
+: > "$GO_RAN_MARKER"
+found_json=0
+found_skip=0
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+	-json=false) found_json=1 ;;
+	-skip=) found_skip=1 ;;
+	-skip)
+		if [ "$#" -ge 2 ] && [ -z "$2" ]; then
+			found_skip=1
+			shift
+		fi
+		;;
+	esac
+	shift
+done
+if [ "$found_json" -ne 1 ]; then
+	echo "FAIL: -json=false missing from go argv"
+	exit 23
+fi
+if [ "$found_skip" -ne 1 ]; then
+	echo "FAIL: -skip '' missing from go argv"
+	exit 24
+fi
+exec cat "$CANNED_GO_OUTPUT"
+EOF
+chmod +x "$d/go"
+out=$(RUNNER_RAN_MARKER="$d/runner.ran" GO_RAN_MARKER="$d/go.ran" CANNED_GO_OUTPUT="$d/canned.txt" GOFLAGS='-json -skip=ipv4' PATH="$d" sh "$FIX_LEG" 2>&1); rc=$?
+if [ "$rc" -eq 0 ] && [ -f "$d/runner.ran" ] && [ -f "$d/go.ran" ] && printf '%s\n' "$out" | grep -q "all 40 daemon kernel cells ran and passed"; then
+	ok "-json=false and -skip '' are passed explicitly under GOFLAGS='-json -skip=ipv4' (#20407)"
+else
+	bad "-skip '' pin guard expected pass, got $rc: $out"
+fi
+# Fail-on-revert check: removing -skip '' from the leg must fail under the same probe.
+mut_leg="$FIX/repo/test/daemon/selftest-daemon-kernel-noskip.sh"
+sed "s/ -skip ''//" "$LEG" > "$mut_leg"
+chmod +x "$mut_leg"
+rm -f "$d/runner.ran" "$d/go.ran"
+mut_out=$(RUNNER_RAN_MARKER="$d/runner.ran" GO_RAN_MARKER="$d/go.ran" CANNED_GO_OUTPUT="$d/canned.txt" GOFLAGS='-json -skip=ipv4' PATH="$d" sh "$mut_leg" 2>&1); mut_rc=$?
+if [ "$mut_rc" -eq 1 ] && printf '%s\n' "$mut_out" | grep -q "FAIL: -skip '' missing from go argv"; then
+	ok "fail-on-revert: stripping -skip '' fails under GOFLAGS='-json -skip=ipv4' (#20407)"
+else
+	bad "fail-on-revert -skip '': expected rc=1 and missing -skip diagnostic, got rc=$mut_rc: $mut_out"
+fi
+
 echo
 echo "  daemon-probes selftest: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ] || exit 1
