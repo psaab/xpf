@@ -3,6 +3,7 @@
 package snmp
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -38,11 +39,10 @@ func snmpListenSocketControl() func(string, string, syscall.RawConn) error {
 			}
 			// ListenPacket("udp", ":161") creates an IPv6 dual-stack
 			// socket when IPv6 is available and an IPv4 socket when it is
-			// not. Only the family's own pktinfo option exists on each:
-			// IP_PKTINFO/IP_RECVPKTINFO on the v4 socket, IPV6_RECVPKTINFO
-			// on the v6 socket (which also yields IP_PKTINFO cmsgs for
-			// v4-mapped datagrams). Setting the other family's option
-			// fails ENOPROTOOPT, so arm exactly one by socket family.
+			// not. Arm IP_PKTINFO on udp4 listeners; on dual-stack AF_INET6
+			// listeners arm IPV6_RECVPKTINFO and also IP_PKTINFO (tolerating
+			// ENOPROTOOPT) so IPv4 broadcast/multicast polls supply
+			// Inet4Pktinfo.Spec_dst (#20379).
 			if network == "udp4" {
 				if err := unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, ipPktInfoRecv, 1); err != nil {
 					socketErr = fmt.Errorf("snmp: enable IP_PKTINFO on listener: %w", err)
@@ -51,6 +51,14 @@ func snmpListenSocketControl() func(string, string, syscall.RawConn) error {
 			} else {
 				if err := unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_RECVPKTINFO, 1); err != nil {
 					socketErr = fmt.Errorf("snmp: enable IPV6_RECVPKTINFO on listener: %w", err)
+					return
+				}
+				// On dual-stack AF_INET6 sockets, IPV6_PKTINFO carries only
+				// the header destination (::ffff:<daddr>), not ipi_spec_dst.
+				// Also arm IP_PKTINFO (delegated to ip_setsockopt on Linux)
+				// so IPv4 broadcast/multicast polls supply Spec_dst (#20379).
+				if err := unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, ipPktInfoRecv, 1); err != nil && !errors.Is(err, unix.ENOPROTOOPT) {
+					socketErr = fmt.Errorf("snmp: enable IP_PKTINFO on dual-stack listener: %w", err)
 					return
 				}
 			}
@@ -96,8 +104,11 @@ type pktinfo struct {
 }
 
 // parsePktinfo extracts the IP_PKTINFO / IPV6_PKTINFO ancillary datum from
-// oob (the control-message bytes returned by ReadMsgUDP). It returns the
-// zero pktinfo when no pktinfo cmsg is present.
+// oob (the control-message bytes returned by ReadMsgUDP). On dual-stack
+// sockets Linux emits IPV6_PKTINFO before IP_PKTINFO for IPv4 datagrams, so
+// scan all control messages and prefer IP_PKTINFO (which carries Spec_dst)
+// over IPV6_PKTINFO (#20379). It returns the zero pktinfo when no pktinfo
+// cmsg is present.
 func parsePktinfo(oob []byte) pktinfo {
 	if len(oob) == 0 {
 		return pktinfo{}
@@ -106,6 +117,7 @@ func parsePktinfo(oob []byte) pktinfo {
 	if err != nil {
 		return pktinfo{}
 	}
+	var v6 pktinfo
 	for i := range msgs {
 		m := &msgs[i]
 		switch {
@@ -114,8 +126,15 @@ func parsePktinfo(oob []byte) pktinfo {
 				continue
 			}
 			info := (*unix.Inet4Pktinfo)(unsafe.Pointer(&m.Data[0]))
-			// Addr is the local destination address of the datagram.
-			dst := net.IP(info.Addr[:])
+			// Spec_dst is the local routing destination (unicast reply
+			// source even for broadcast/multicast polls); fall back to
+			// Addr only when Spec_dst is zero (#20379).
+			src := info.Spec_dst
+			if src == [4]byte{} {
+				src = info.Addr
+			}
+			dst := make(net.IP, net.IPv4len)
+			copy(dst, src[:])
 			return pktinfo{ifindex: int(info.Ifindex), dst: dst}
 		case m.Header.Level == unix.SOL_IPV6 && m.Header.Type == unix.IPV6_PKTINFO:
 			if len(m.Data) < unix.SizeofInet6Pktinfo {
@@ -124,10 +143,10 @@ func parsePktinfo(oob []byte) pktinfo {
 			info := (*unix.Inet6Pktinfo)(unsafe.Pointer(&m.Data[0]))
 			dst := make(net.IP, net.IPv6len)
 			copy(dst, info.Addr[:])
-			return pktinfo{ifindex: int(info.Ifindex), dst: dst}
+			v6 = pktinfo{ifindex: int(info.Ifindex), dst: dst}
 		}
 	}
-	return pktinfo{}
+	return v6
 }
 
 // The userspace dataplane's host-inbound reinjection TUNs: the AF_XDP slow
@@ -239,14 +258,25 @@ func (p pktinfo) oob(pinEgress bool) []byte {
 		if pinEgress {
 			info.Ifindex = int32(p.ifindex)
 		}
-		copy(info.Spec_dst[:], ip4)
-		copy(info.Addr[:], ip4)
+		// Never pin a broadcast, multicast, or unspecified address as reply
+		// source; leave Spec_dst zeroed so the kernel selects a local
+		// unicast address while preserving Ifindex pinning (#20379).
+		if !ip4.IsUnspecified() && !ip4.IsMulticast() && !ip4.Equal(net.IPv4bcast) {
+			copy(info.Spec_dst[:], ip4)
+			copy(info.Addr[:], ip4)
+		} else if info.Ifindex == 0 && !ip4.IsUnspecified() {
+			return nil
+		}
 		return unix.PktInfo4(&info)
 	}
 	var info unix.Inet6Pktinfo
 	if pinEgress {
 		info.Ifindex = uint32(p.ifindex)
 	}
-	copy(info.Addr[:], p.dst.To16())
+	if !p.dst.IsUnspecified() && !p.dst.IsMulticast() {
+		copy(info.Addr[:], p.dst.To16())
+	} else if info.Ifindex == 0 && !p.dst.IsUnspecified() {
+		return nil
+	}
 	return unix.PktInfo6(&info)
 }
