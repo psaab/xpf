@@ -10,7 +10,10 @@ metadata:
   name: xpf-cni
 rules:
   - apiGroups: [""]
-    resources: ["pods", "namespaces", "nodes"]
+    resources: ["pods", "namespaces", "nodes", "services"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
@@ -158,14 +161,30 @@ spec:
                 esac
               fi
 
+              pod_gateway="${XPF_NODE_GATEWAY:-}"
+              if [ -z "$pod_gateway" ]; then
+                case "$pod_cidr" in
+                  *:*) pod_gateway="fe80::1" ;;
+                  *)   pod_gateway="169.254.1.1" ;;
+                esac
+              fi
+              case "$pod_gateway" in
+                *__XPF_NODE_GATEWAY__*|*"|"*|*[[:space:]]*)
+                  echo "FATAL: invalid node gateway '${pod_gateway}'" >&2
+                  exit 1
+                  ;;
+              esac
+
               # Atomic binary replacement avoids ETXTBSY if kubelet is invoking xpf-cni.
               install -m 0755 "$CNI_BIN_SRC" "$CNI_BIN_DST/.xpf-cni.tmp"
               mv -f "$CNI_BIN_DST/.xpf-cni.tmp" "$CNI_BIN_DST/xpf-cni"
-              sed "s|__XPF_NODE_POD_CIDR__|${pod_cidr}|g" \
+              sed \
+                -e "s|__XPF_NODE_POD_CIDR__|${pod_cidr}|g" \
+                -e "s|__XPF_NODE_GATEWAY__|${pod_gateway}|g" \
                 "$CNI_CONF_TMPL" > "$CNI_CONF_DST/.10-xpf.conflist.tmp"
-              if grep -q '__XPF_NODE_POD_CIDR__' "$CNI_CONF_DST/.10-xpf.conflist.tmp"; then
+              if grep -Eq '__XPF_NODE_POD_CIDR__|__XPF_NODE_GATEWAY__' "$CNI_CONF_DST/.10-xpf.conflist.tmp"; then
                 rm -f "$CNI_CONF_DST/.10-xpf.conflist.tmp"
-                echo "FATAL: unresolved __XPF_NODE_POD_CIDR__ placeholder in rendered conflist" >&2
+                echo "FATAL: unresolved placeholder in rendered conflist" >&2
                 exit 1
               fi
               mv -f "$CNI_CONF_DST/.10-xpf.conflist.tmp" "$CNI_CONF_DST/10-xpf.conflist"
@@ -188,12 +207,14 @@ spec:
           securityContext:
             privileged: true
           env:
-            - name: NODE_NAME
+            - name: XPF_CNI_SOCKET
+              value: /run/xpf/api.sock
+            - name: XPF_K8S_ENABLED
+              value: "1"
+            - name: XPF_K8S_NODE_NAME
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
-            - name: XPF_PKTIO_DRIVER
-              value: af_packet
           resources:
             requests:
               cpu: 250m

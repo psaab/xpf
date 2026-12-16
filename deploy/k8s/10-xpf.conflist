@@ -8,7 +8,7 @@
       "socket": "/run/xpf/api.sock",
       "memifDir": "/run/xpf/memif",
       "zone": "k8s-pods",
-      "gateway": "169.254.1.1",
+      "gateway": "__XPF_NODE_GATEWAY__",
       "mtu": 1500,
       "ipam": {
         "type": "host-local",
