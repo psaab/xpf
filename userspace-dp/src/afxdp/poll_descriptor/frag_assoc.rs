@@ -27,6 +27,7 @@ use crate::nat64::Nat64ReverseInfo;
 /// the PHYSICAL ifindex when a unit is unresolvable, and without the VLAN byte
 /// two VLAN siblings on one physical port would collapse onto the same
 /// authority in exactly that fallback. Keeping it closes that residual.
+#[cfg(test)]
 #[inline]
 pub(in crate::afxdp) fn frag_ingress_authority(
     forwarding: &ForwardingState,
@@ -38,6 +39,7 @@ pub(in crate::afxdp) fn frag_ingress_authority(
 
 /// #11337: a validated V2 peer stamp contributes the original logical
 /// ingress index so first/non-first fragment association keys retain NAT scope.
+#[cfg(test)]
 #[inline]
 pub(in crate::afxdp) fn frag_ingress_authority_with_nat_scope(
     forwarding: &ForwardingState,
@@ -45,32 +47,36 @@ pub(in crate::afxdp) fn frag_ingress_authority_with_nat_scope(
     ingress_zone_override: Option<u32>,
     fabric_ingress_scope_ifindex: Option<i32>,
 ) -> crate::fragment_assoc::FragAuthority {
+    frag_ingress_authority_with_qinq(
+        forwarding,
+        meta,
+        ingress_zone_override,
+        fabric_ingress_scope_ifindex,
+        None,
+        0,
+    )
+}
+
+/// #20102: QinQ-aware fragment authority derivation. Sibling C-VLAN units under
+/// the same physical port and outer S-VLAN resolve to distinct logical
+/// ifindexes and carry distinct `ingress_inner_vlan_id` values so a non-first
+/// fragment on one C-VLAN never aliases or inherits another C-VLAN's permit.
+#[inline]
+pub(in crate::afxdp) fn frag_ingress_authority_with_qinq(
+    forwarding: &ForwardingState,
+    meta: UserspaceDpMeta,
+    ingress_zone_override: Option<u32>,
+    fabric_ingress_scope_ifindex: Option<i32>,
+    qinq_logical_override: Option<i32>,
+    qinq_inner_vlan_id: u16,
+) -> crate::fragment_assoc::FragAuthority {
     let physical = meta.ingress_ifindex as i32;
-    let logical = fabric_ingress_scope_ifindex.unwrap_or_else(|| {
-        resolve_ingress_logical_ifindex(forwarding, physical, meta.ingress_vlan_id)
-            .unwrap_or(physical)
-    });
-    // Zone precedence mirrors prerouting_ingress_scope: a fabric-encoded
-    // override wins, else the LOGICAL unit's configured zone (#5802). An
-    // unzoned ingress resolves to 0, which is itself a distinct authority —
-    // an unzoned interface must not inherit a zoned interface's permit.
-    //
-    // The override is VALIDATED against zone_id_to_name before it wins (#7050),
-    // the same way both sibling consumers of this value do it —
-    // prerouting_ingress_scope resolves id->name and falls through on a miss,
-    // filter_log_ingress_zone_id applies this exact `contains_key` filter. Taking
-    // it raw made the association key and enforcement disagree: enforcement
-    // normalizes an unknown id away and uses the logical unit's configured zone,
-    // while this stamped the raw id, so two fragments of ONE datagram carrying
-    // two DIFFERENT unknown ids built two different keys — an over-scope whose
-    // miss is a fail-closed drop — for a datagram enforcement treats as one
-    // domain.
-    //
-    // Not reachable today: the sole production binding of ingress_zone_override
-    // comes from parse_zone_encoded_fabric_ingress_from_frame, which already
-    // rejects an id absent from zone_id_to_name, and every later shadow can only
-    // narrow Some -> None. This closes the gap at the consumer so the three
-    // consumers agree by construction rather than by a property of one producer.
+    let logical = fabric_ingress_scope_ifindex
+        .or(qinq_logical_override)
+        .unwrap_or_else(|| {
+            resolve_ingress_logical_ifindex(forwarding, physical, meta.ingress_vlan_id)
+                .unwrap_or(physical)
+        });
     let zone = ingress_zone_override
         .filter(|id| forwarding.zone_id_to_name.contains_key(id))
         .or_else(|| forwarding.ifindex_to_zone_id.get(&logical).copied())
@@ -78,6 +84,7 @@ pub(in crate::afxdp) fn frag_ingress_authority_with_nat_scope(
     crate::fragment_assoc::FragAuthority {
         ingress_ifindex: logical as u32,
         ingress_vlan_id: meta.ingress_vlan_id,
+        ingress_inner_vlan_id: qinq_inner_vlan_id,
         ingress_zone: zone,
         routing_table: meta.routing_table,
     }
@@ -94,7 +101,25 @@ pub(in crate::afxdp) fn frag_ingress_zone(
     meta: UserspaceDpMeta,
     ingress_zone_override: Option<u32>,
 ) -> u32 {
-    frag_ingress_authority(forwarding, meta, ingress_zone_override).ingress_zone
+    frag_ingress_zone_with_qinq(forwarding, meta, ingress_zone_override, None)
+}
+
+#[inline]
+pub(in crate::afxdp) fn frag_ingress_zone_with_qinq(
+    forwarding: &ForwardingState,
+    meta: UserspaceDpMeta,
+    ingress_zone_override: Option<u32>,
+    qinq_logical_override: Option<i32>,
+) -> u32 {
+    frag_ingress_authority_with_qinq(
+        forwarding,
+        meta,
+        ingress_zone_override,
+        None,
+        qinq_logical_override,
+        0,
+    )
+    .ingress_zone
 }
 
 /// #2562: on a FIRST NAT64 fragment that translated and will forward, install

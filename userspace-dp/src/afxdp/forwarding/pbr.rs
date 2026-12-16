@@ -146,6 +146,27 @@ pub(in crate::afxdp) fn ingress_route_table_override_uncounted(
     now_ns: u64,
     reject_sink: Option<PbrRejectSink<'_>>,
 ) -> RouteOverride {
+    ingress_route_table_override_uncounted_with_result(
+        forwarding,
+        frame,
+        meta,
+        flow,
+        ingress_zone_override,
+        now_ns,
+        reject_sink,
+    )
+    .route_override
+}
+
+pub(in crate::afxdp) fn ingress_route_table_override_uncounted_with_result(
+    forwarding: &ForwardingState,
+    frame: &[u8],
+    meta: UserspaceDpMeta,
+    flow: &SessionFlow,
+    ingress_zone_override: Option<u32>,
+    now_ns: u64,
+    reject_sink: Option<PbrRejectSink<'_>>,
+) -> RouteTableOverrideOutcome {
     ingress_route_table_override_with_mode(
         forwarding,
         frame,
@@ -157,7 +178,6 @@ pub(in crate::afxdp) fn ingress_route_table_override_uncounted(
         reject_sink,
         false,
     )
-    .route_override
 }
 
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]

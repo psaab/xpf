@@ -26,6 +26,7 @@ fn frag_test_authority() -> FragAuthority {
     FragAuthority {
         ingress_ifindex: 11,
         ingress_vlan_id: 0,
+        ingress_inner_vlan_id: 0,
         ingress_zone: 3,
         routing_table: 0,
     }
@@ -37,6 +38,7 @@ fn frag_other_authority() -> FragAuthority {
     FragAuthority {
         ingress_ifindex: 22,
         ingress_vlan_id: 0,
+        ingress_inner_vlan_id: 0,
         ingress_zone: 9,
         routing_table: 0,
     }
@@ -7617,7 +7619,7 @@ fn frag_assoc_every_authority_dimension_is_load_bearing() {
     let base = frag_test_authority();
     let decision = frag_v6_decision();
 
-    let perturbations: [(&str, FragAuthority); 4] = [
+    let perturbations: [(&str, FragAuthority); 5] = [
         (
             "logical ingress interface",
             FragAuthority { ingress_ifindex: base.ingress_ifindex + 1, ..base },
@@ -7625,6 +7627,10 @@ fn frag_assoc_every_authority_dimension_is_load_bearing() {
         (
             "ingress VLAN (two VLAN siblings on one physical port)",
             FragAuthority { ingress_vlan_id: base.ingress_vlan_id + 100, ..base },
+        ),
+        (
+            "ingress inner C-VLAN (two QinQ siblings under one S-VLAN, #20102)",
+            FragAuthority { ingress_inner_vlan_id: base.ingress_inner_vlan_id + 200, ..base },
         ),
         (
             "ingress security zone",
@@ -7644,6 +7650,7 @@ fn frag_assoc_every_authority_dimension_is_load_bearing() {
         let differing = [
             other.ingress_ifindex != base.ingress_ifindex,
             other.ingress_vlan_id != base.ingress_vlan_id,
+            other.ingress_inner_vlan_id != base.ingress_inner_vlan_id,
             other.ingress_zone != base.ingress_zone,
             other.routing_table != base.routing_table,
         ]

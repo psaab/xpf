@@ -76,6 +76,55 @@ pub(in crate::afxdp) struct CoSTxSelection {
     pub(in crate::afxdp) deferred_policer_dscp_rewrite: Option<u8>,
 }
 
+/// #20412: When egress is a bridge-domain IRB/BVI with no direct `CoSInterfaceConfig`,
+/// preserve the global forwarding-class queue ID (or ingress BA classifier queue ID) so
+/// `dispatch_l3_to_bvi_forward` can map it onto each physical member port's scheduler.
+#[inline]
+fn resolve_bvi_unattached_cos_queue_id(
+    forwarding: &ForwardingState,
+    egress_ifindex: i32,
+    meta: impl Into<ForwardPacketMeta>,
+    ba_trust: BaIngressTrust,
+    forwarding_class: Option<&str>,
+) -> Option<u8> {
+    if !forwarding.l2.has_bridge_domains || forwarding.l2.lookup_bvi(egress_ifindex).is_none() {
+        return None;
+    }
+    if let Some(qid) = filter_class_queue_id(forwarding, forwarding_class) {
+        return Some(qid);
+    }
+    let meta = meta.into();
+    if let Some(table_idx) = ba_trust.dscp
+        && let Some(q) = forwarding
+            .cos
+            .dscp_classifier_tables
+            .get(table_idx)
+            .and_then(|t| t.queue_by_dscp[(meta.dscp & 0x3f) as usize])
+    {
+        return Some(q);
+    }
+    if let Some(table_idx) = ba_trust.inet_precedence
+        && let Some(q) = forwarding
+            .cos
+            .inet_precedence_classifier_tables
+            .get(table_idx)
+            .and_then(|t| t.queue_by_prec[((meta.dscp >> 3) & 0x07) as usize])
+    {
+        return Some(q);
+    }
+    if meta.ingress_vlan_present != 0
+        && let Some(table_idx) = ba_trust.ieee8021
+        && let Some(q) = forwarding
+            .cos
+            .ieee8021_classifier_tables
+            .get(table_idx)
+            .and_then(|t| t.queue_by_pcp[(meta.ingress_pcp & 0x07) as usize])
+    {
+        return Some(q);
+    }
+    None
+}
+
 #[inline]
 fn map_filter_forwarding_class_queue(
     iface: &CoSInterfaceConfig,
@@ -547,9 +596,14 @@ fn cached_cos_tx_selection_flowless_impl(
     logical_ingress_override: Option<i32>,
 ) -> CachedTxSelectionDescriptor {
     let iface = forwarding.cos.interfaces.get(&egress_ifindex);
-    let ba_trust = iface
-        .map(|_| ba_ingress_trust_for_packet_with_optional_logical(forwarding, meta, logical_ingress_override))
-        .unwrap_or_default();
+    let ba_trust = if iface.is_some()
+        || (forwarding.l2.has_bridge_domains
+            && forwarding.l2.bvi_by_ifindex.contains_key(&egress_ifindex))
+    {
+        ba_ingress_trust_for_packet_with_optional_logical(forwarding, meta, logical_ingress_override)
+    } else {
+        BaIngressTrust::default()
+    };
     // #hb166 T-6(m): fragments / flowless packets carry no 5-tuple but
     // still carry a DSCP (and 802.1p PCP). Behavior-aggregate
     // classification is 5-tuple-independent — resolve it from `meta` so
@@ -706,6 +760,14 @@ fn cached_cos_tx_selection_flowless_impl(
         if filter_queue.is_some() {
             queue_id = filter_queue;
         }
+    } else if iface.is_none() {
+        queue_id = resolve_bvi_unattached_cos_queue_id(
+            forwarding,
+            egress_ifindex,
+            meta,
+            ba_trust,
+            filter_forwarding_class.as_deref(),
+        );
     }
     // #13968/#14636/#16506/#19309: keyed ONLY by the packet's final class. A
     // filter-selected class (output overriding input) is final; otherwise the
@@ -775,9 +837,14 @@ fn resolve_cached_cos_tx_selection_impl(
         } => (egress_wire_key, ingress_flow_key),
     };
     let iface = forwarding.cos.interfaces.get(&egress_ifindex);
-    let ba_trust = iface
-        .map(|_| ba_ingress_trust_for_packet_with_optional_logical(forwarding, meta, logical_ingress_override))
-        .unwrap_or_default();
+    let ba_trust = if iface.is_some()
+        || (forwarding.l2.has_bridge_domains
+            && forwarding.l2.bvi_by_ifindex.contains_key(&egress_ifindex))
+    {
+        ba_ingress_trust_for_packet_with_optional_logical(forwarding, meta, logical_ingress_override)
+    } else {
+        BaIngressTrust::default()
+    };
 
     // #3642: select the output-filter family from the (post-NAT) wire key the
     // caller passes, not `meta.addr_family`. For a NAT64 flow the egress family
@@ -901,18 +968,28 @@ fn resolve_cached_cos_tx_selection_impl(
         record_filter_forwarding_class_fallback();
     }
     let queue_id = fc_queue.or_else(|| {
-        iface.and_then(|iface| {
-            resolve_trusted_ba_queue_id(
-                forwarding,
-                iface,
-                meta.ingress_ifindex,
-                meta.dscp,
-                meta.ingress_pcp,
-                meta.ingress_vlan_present != 0,
-                ba_trust,
-            )
-            .or(Some(iface.default_queue))
-        })
+        iface
+            .and_then(|iface| {
+                resolve_trusted_ba_queue_id(
+                    forwarding,
+                    iface,
+                    meta.ingress_ifindex,
+                    meta.dscp,
+                    meta.ingress_pcp,
+                    meta.ingress_vlan_present != 0,
+                    ba_trust,
+                )
+                .or(Some(iface.default_queue))
+            })
+            .or_else(|| {
+                resolve_bvi_unattached_cos_queue_id(
+                    forwarding,
+                    egress_ifindex,
+                    meta,
+                    ba_trust,
+                    forwarding_class.as_deref(),
+                )
+            })
     });
     // Re-resolve BA queues on a flow-cache hit when classification is supplied
     // by the ingress unit. The locally generated path retains its existing
@@ -1380,9 +1457,14 @@ fn resolve_cos_tx_selection_internal(
         return CoSTxSelection::default();
     }
     let iface = forwarding.cos.interfaces.get(&egress_ifindex);
-    let ba_trust = iface
-        .map(|_| ba_ingress_trust_for_packet_with_optional_logical(forwarding, meta, logical_ingress_override))
-        .unwrap_or_default();
+    let ba_trust = if iface.is_some()
+        || (forwarding.l2.has_bridge_domains
+            && forwarding.l2.bvi_by_ifindex.contains_key(&egress_ifindex))
+    {
+        ba_ingress_trust_for_packet_with_optional_logical(forwarding, meta, logical_ingress_override)
+    } else {
+        BaIngressTrust::default()
+    };
     let Some(flow_key) = flow_key else {
         // #hb166 T-6(m): flowless / fragment classification — run the
         // 5-tuple-independent behavior-aggregate (DSCP / 802.1p) lookup from
@@ -1640,6 +1722,14 @@ fn resolve_cos_tx_selection_internal(
             if filter_queue.is_some() {
                 queue_id = filter_queue;
             }
+        } else if iface.is_none() {
+            queue_id = resolve_bvi_unattached_cos_queue_id(
+                forwarding,
+                egress_ifindex,
+                meta,
+                ba_trust,
+                filter_forwarding_class,
+            );
         }
         // #13968/#14636/#16506/#19309: keyed ONLY by the final forwarding-class;
         // a filter-selected class (output overriding input) is final, otherwise
@@ -1895,8 +1985,15 @@ fn resolve_cos_tx_selection_internal(
             )
         };
     let Some(iface) = iface else {
+        let forwarding_class = output_result.forwarding_class.or(ingress_forwarding_class);
         return CoSTxSelection {
-            queue_id: None,
+            queue_id: resolve_bvi_unattached_cos_queue_id(
+                forwarding,
+                egress_ifindex,
+                meta,
+                ba_trust,
+                forwarding_class,
+            ),
             dscp_rewrite: effective_dscp_rewrite,
             drop,
             reject,

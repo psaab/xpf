@@ -122,12 +122,61 @@ fn make_l2_tx_request(target: L2TxTarget) -> TxRequest {
         expected_protocol: 0,
         flow_key: None,
         egress_ifindex: target.egress_ifindex,
-        cos_queue_id: None,
+        cos_queue_id: target.cos_queue_id,
         dscp_rewrite: None,
         mirror_clone: false,
         overlap_admissions: None,
         enqueue_ns: 0,
     }
+}
+
+/// #20412: Map a routed L3-to-IRB forwarding-class queue ID onto an individual
+/// bridge member's CoS scheduler. If CoS is attached to the physical parent
+/// (`bind_ifindex`) rather than the VLAN subinterface (`egress_ifindex`),
+/// rebind `target.egress_ifindex` so `ensure_cos_interface_runtime` resolves
+/// the scheduler key; if neither has CoS configured, clear `cos_queue_id` to
+/// `None` so non-CoS members transmit normally instead of blackholing.
+#[inline]
+fn apply_bvi_member_cos_queue_id(
+    forwarding: &ForwardingState,
+    target: &mut L2TxTarget,
+    requested: Option<u8>,
+) {
+    let Some(qid) = requested else {
+        target.cos_queue_id = None;
+        return;
+    };
+    let iface = if let Some(iface) = forwarding.cos.interfaces.get(&target.egress_ifindex) {
+        iface
+    } else if let Some(iface) = forwarding.cos.interfaces.get(&target.bind_ifindex) {
+        target.egress_ifindex = target.bind_ifindex;
+        iface
+    } else {
+        target.cos_queue_id = None;
+        return;
+    };
+    let word = (qid >> 6) as usize;
+    let bit = 1u64 << (qid & 63);
+    target.cos_queue_id =
+        if word < iface.queue_id_bitmap.len() && (iface.queue_id_bitmap[word] & bit) != 0 {
+            Some(qid)
+        } else {
+            Some(iface.default_queue)
+        };
+}
+
+/// #20026: True when Ethernet `frame` (with 0 or 1 outer 802.1Q/802.1ad tag)
+/// carries an IPv4 or IPv6 payload eligible for IRB L3 host-stack handoff.
+#[inline]
+pub(super) fn bvi_eth_is_ip(frame: &[u8]) -> bool {
+    if frame.len() < 14 {
+        return false;
+    }
+    let mut et = u16::from_be_bytes([frame[12], frame[13]]);
+    if (et == 0x8100 || et == 0x88A8) && frame.len() >= 18 {
+        et = u16::from_be_bytes([frame[16], frame[17]]);
+    }
+    et == 0x0800 || et == 0x86DD
 }
 
 /// Enqueue one L2-switched/flooded/BVI Ethernet frame onto either a local sibling binding's
@@ -189,18 +238,56 @@ pub(super) fn enqueue_l2_tx_target_split(
     false
 }
 
+/// #20025: on-link / link-local gate matching `poll_stages.rs` (#15247).
+#[inline]
+fn bvi_neighbor_ip_on_link(forwarding: &ForwardingState, irb_ifindex: i32, ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_link_local() || forwarding.src_ip_on_link_for_logical(irb_ifindex, ip)
+        }
+        IpAddr::V6(v6) => {
+            v6.is_unicast_link_local() || forwarding.src_ip_on_link_for_logical(irb_ifindex, ip)
+        }
+    }
+}
+
+/// #20025 + #20026: Record a passive BVI neighbor hint (from an incoming ARP
+/// Request or NDP NS) with on-link validation, unsolicited differing-MAC
+/// overwrite refusal + accounting, and rate-limited kernel neighbor sync.
 #[inline]
 fn record_bvi_neighbor_hint_in(
     forwarding: &ForwardingState,
     dynamic_neighbors: &ShardedNeighborMap,
     hint: crate::l2::forward::L2BviNeighborHint,
+    now_ns: u64,
+    neigh_limiter: Option<&mut crate::afxdp::neighbor_program_limiter::KernelNeighborProgramLimiter>,
 ) {
     if neighbor_mac_is_learnable(hint.mac)
         && neighbor_ip_is_learnable(hint.ip)
         && !forwarding.owns_configured_ip(hint.ip)
+        && bvi_neighbor_ip_on_link(forwarding, hint.irb_ifindex, hint.ip)
     {
-        let _ = dynamic_neighbors
-            .insert_if_changed((hint.irb_ifindex, hint.ip), NeighborEntry { mac: hint.mac });
+        let key = (hint.irb_ifindex, hint.ip);
+        let Some(changed) = dynamic_neighbors.insert_arp_reply_if_solicited_allows_at(
+            key,
+            NeighborEntry { mac: hint.mac },
+            false,
+            now_ns,
+        ) else {
+            super::super::neighbor::report_arp_overwrite_refusal(
+                dynamic_neighbors,
+                key,
+                hint.mac,
+                now_ns,
+                "bvi-hint",
+            );
+            return;
+        };
+        if let Some(limiter) = neigh_limiter
+            && limiter.should_program(key, hint.mac, changed, now_ns)
+        {
+            super::super::neighbor::add_kernel_neighbor(key.0, key.1, hint.mac);
+        }
     }
 }
 
@@ -208,11 +295,20 @@ fn record_bvi_neighbor_hint_in(
 pub(super) fn record_bvi_neighbor_hint(
     worker_ctx: &WorkerContext<'_>,
     hint: crate::l2::forward::L2BviNeighborHint,
+    now_ns: u64,
+    neigh_limiter: Option<&mut crate::afxdp::neighbor_program_limiter::KernelNeighborProgramLimiter>,
 ) {
-    record_bvi_neighbor_hint_in(worker_ctx.forwarding, worker_ctx.dynamic_neighbors, hint);
+    record_bvi_neighbor_hint_in(
+        worker_ctx.forwarding,
+        worker_ctx.dynamic_neighbors,
+        hint,
+        now_ns,
+        neigh_limiter,
+    );
 }
 
 /// Evaluate L2 ingress on a worker binding when `forwarding.l2.has_bridge_domains` is true.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub(in crate::afxdp) fn try_handle_l2_ingress(
@@ -228,6 +324,44 @@ pub(in crate::afxdp) fn try_handle_l2_ingress(
     now_secs: u64,
     batch_ha: &super::batch_memo::BatchHaTable<'_>,
     obs_batch: &super::observability::PollBatchObs<'_>,
+    worker_ctx: &WorkerContext<'_>,
+) -> L2PollOutcome {
+    try_handle_l2_ingress_with_limiter(
+        left,
+        ingress_ifindex,
+        ingress_queue_id,
+        ingress_tx_pipeline,
+        ingress_live,
+        right,
+        raw_frame,
+        meta,
+        now_ns,
+        now_secs,
+        batch_ha,
+        obs_batch,
+        None,
+        worker_ctx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(in crate::afxdp) fn try_handle_l2_ingress_with_limiter(
+    left: &mut [BindingWorker],
+    ingress_ifindex: i32,
+    ingress_queue_id: u32,
+    ingress_tx_pipeline: &mut WorkerTxPipeline,
+    ingress_live: &BindingLiveState,
+    right: &mut [BindingWorker],
+    raw_frame: &[u8],
+    meta: UserspaceDpMeta,
+    now_ns: u64,
+    now_secs: u64,
+    batch_ha: &super::batch_memo::BatchHaTable<'_>,
+    obs_batch: &super::observability::PollBatchObs<'_>,
+    mut neigh_limiter: Option<
+        &mut crate::afxdp::neighbor_program_limiter::KernelNeighborProgramLimiter,
+    >,
     worker_ctx: &WorkerContext<'_>,
 ) -> L2PollOutcome {
     let ha_active = |rg: i32| -> bool {
@@ -293,7 +427,7 @@ pub(in crate::afxdp) fn try_handle_l2_ingress(
             obs_batch.capture_bvi_in(irb_ifindex, ingress_queue_id, raw_frame);
             obs_batch.capture_bvi_out(irb_ifindex, ingress_queue_id, reply.frame_bytes.as_slice());
             if let Some(hint) = learned_neighbor {
-                record_bvi_neighbor_hint(worker_ctx, hint);
+                record_bvi_neighbor_hint(worker_ctx, hint, now_ns, neigh_limiter.as_deref_mut());
             }
             let _ = enqueue_l2_tx_target_split(
                 left,
@@ -311,10 +445,16 @@ pub(in crate::afxdp) fn try_handle_l2_ingress(
             vxlan_targets,
             bvi_punt,
         } => {
+            let mut l3_punt_irb: Option<i32> = None;
             if let Some(punt) = bvi_punt {
                 obs_batch.capture_bvi_in(punt.irb_ifindex, ingress_queue_id, raw_frame);
                 if let Some(hint) = punt.learned_neighbor {
-                    record_bvi_neighbor_hint(worker_ctx, hint);
+                    record_bvi_neighbor_hint(
+                        worker_ctx,
+                        hint,
+                        now_ns,
+                        neigh_limiter.as_deref_mut(),
+                    );
                 }
                 if let Some(reply) = punt.control_reply {
                     obs_batch.capture_bvi_out(
@@ -332,17 +472,16 @@ pub(in crate::afxdp) fn try_handle_l2_ingress(
                         reply,
                     );
                 } else if punt.punt_to_l3 {
-                    if let Some(na) = super::super::parser::parse_ndp_neighbor_advert(raw_frame)
-                        && let Some(mac) = na.target_mac
-                    {
-                        record_bvi_neighbor_hint(
-                            worker_ctx,
-                            crate::l2::forward::L2BviNeighborHint {
-                                irb_ifindex: punt.irb_ifindex,
-                                ip: na.target_ip,
-                                mac,
-                            },
-                        );
+                    let _ = try_learn_bvi_arp_or_ndp(
+                        worker_ctx.forwarding,
+                        worker_ctx.dynamic_neighbors,
+                        punt.irb_ifindex,
+                        raw_frame,
+                        now_ns,
+                        neigh_limiter.as_deref_mut(),
+                    );
+                    if bvi_eth_is_ip(raw_frame) {
+                        l3_punt_irb = Some(punt.irb_ifindex);
                     }
                 }
             }
@@ -378,6 +517,15 @@ pub(in crate::afxdp) fn try_handle_l2_ingress(
                 }
                 recycle(vxlan_inner);
             }
+            // #20026: Hand IPv4/IPv6 BUM control frames (DHCP, RA/RS/DHCPv6,
+            // multicast control) into the IRB L3 pipeline after flooding to
+            // bridge members so kernel host-stack services on `br-*` receive them.
+            if let Some(irb_ifindex) = l3_punt_irb {
+                return L2PollOutcome::BviTerminate {
+                    irb_ifindex,
+                    untagged_frame: crate::l2::forward::strip_outer_vlan_for_bvi_pooled(raw_frame),
+                };
+            }
             L2PollOutcome::Consumed
         }
         L2IngressAction::BviTerminate {
@@ -396,6 +544,8 @@ pub(in crate::afxdp) fn try_handle_l2_ingress(
                 irb_ifindex,
                 raw_frame,
                 untagged_frame,
+                now_ns,
+                neigh_limiter,
             )
         }
     }
@@ -407,8 +557,17 @@ fn handle_bvi_terminate_arp_local(
     irb_ifindex: i32,
     raw_frame: &[u8],
     untagged_frame: Option<PooledBuffer>,
+    now_ns: u64,
+    neigh_limiter: Option<&mut crate::afxdp::neighbor_program_limiter::KernelNeighborProgramLimiter>,
 ) -> L2PollOutcome {
-    if try_learn_bvi_arp_or_ndp(forwarding, dynamic_neighbors, irb_ifindex, raw_frame) {
+    if try_learn_bvi_arp_or_ndp(
+        forwarding,
+        dynamic_neighbors,
+        irb_ifindex,
+        raw_frame,
+        now_ns,
+        neigh_limiter,
+    ) {
         if let Some(buf) = untagged_frame {
             recycle(buf);
         }
@@ -426,12 +585,16 @@ pub(super) fn handle_bvi_terminate_arp(
     worker_ctx: &WorkerContext<'_>,
     irb_ifindex: i32,
     untagged_frame: PooledBuffer,
+    now_ns: u64,
+    neigh_limiter: Option<&mut crate::afxdp::neighbor_program_limiter::KernelNeighborProgramLimiter>,
 ) -> L2PollOutcome {
     if try_learn_bvi_arp_or_ndp(
         worker_ctx.forwarding,
         worker_ctx.dynamic_neighbors,
         irb_ifindex,
         &untagged_frame,
+        now_ns,
+        neigh_limiter,
     ) {
         recycle(untagged_frame);
         return L2PollOutcome::Consumed;
@@ -442,38 +605,98 @@ pub(super) fn handle_bvi_terminate_arp(
     }
 }
 
-fn try_learn_bvi_arp_or_ndp(
+/// #20025 + #20026: Guarded ARP Reply and NDP Neighbor Advertisement learning on
+/// an IRB/BVI interface. Enforces on-link validation (#15247), solicitation/override
+/// overwrite gates (#10704/#15097/#19230) with refusal accounting, and rate-limited
+/// kernel neighbor sync (`add_kernel_neighbor`, #5288).
+pub(super) fn try_learn_bvi_arp_or_ndp(
     forwarding: &ForwardingState,
     dynamic_neighbors: &ShardedNeighborMap,
     irb_ifindex: i32,
     frame: &[u8],
+    now_ns: u64,
+    neigh_limiter: Option<&mut crate::afxdp::neighbor_program_limiter::KernelNeighborProgramLimiter>,
 ) -> bool {
     if let super::super::parser::ArpClassification::Reply(arp) =
         super::super::parser::classify_arp(frame)
     {
-        record_bvi_neighbor_hint_in(
-            forwarding,
-            dynamic_neighbors,
-            crate::l2::forward::L2BviNeighborHint {
-                irb_ifindex,
-                ip: arp.sender_ip,
-                mac: arp.sender_mac,
-            },
-        );
+        if neighbor_mac_is_learnable(arp.sender_mac)
+            && neighbor_ip_is_learnable(arp.sender_ip)
+            && !forwarding.owns_configured_ip(arp.sender_ip)
+            && bvi_neighbor_ip_on_link(forwarding, irb_ifindex, arp.sender_ip)
+        {
+            let key = (irb_ifindex, arp.sender_ip);
+            let solicited = dynamic_neighbors.peek_arp_reply_solicited_for_mac(
+                &key,
+                Some(arp.sender_mac),
+                now_ns,
+            );
+            let Some(changed) = dynamic_neighbors.insert_arp_reply_if_solicited_allows_at(
+                key,
+                NeighborEntry {
+                    mac: arp.sender_mac,
+                },
+                solicited,
+                now_ns,
+            ) else {
+                super::super::neighbor::report_arp_overwrite_refusal(
+                    dynamic_neighbors,
+                    key,
+                    arp.sender_mac,
+                    now_ns,
+                    if arp.gratuitous {
+                        "gratuitous"
+                    } else {
+                        "unsolicited"
+                    },
+                );
+                return true;
+            };
+            if changed {
+                dynamic_neighbors.take_arp_reply_solicited(&key, now_ns);
+            }
+            if let Some(limiter) = neigh_limiter
+                && limiter.should_program(key, arp.sender_mac, changed, now_ns)
+            {
+                super::super::neighbor::add_kernel_neighbor(key.0, key.1, arp.sender_mac);
+            }
+        }
         return true;
     }
     if let Some(na) = super::super::parser::parse_ndp_neighbor_advert(frame)
         && let Some(mac) = na.target_mac
     {
-        record_bvi_neighbor_hint_in(
-            forwarding,
-            dynamic_neighbors,
-            crate::l2::forward::L2BviNeighborHint {
-                irb_ifindex,
-                ip: na.target_ip,
-                mac,
-            },
-        );
+        if neighbor_mac_is_learnable(mac)
+            && neighbor_ip_is_learnable(na.target_ip)
+            && !forwarding.owns_configured_ip(na.target_ip)
+            && bvi_neighbor_ip_on_link(forwarding, irb_ifindex, na.target_ip)
+        {
+            let key = (irb_ifindex, na.target_ip);
+            let static_prior_mac = forwarding.neighbors.get(&key).map(|e| e.mac);
+            let Some(changed) = dynamic_neighbors.insert_ndp_na_if_override_allows_at(
+                key,
+                NeighborEntry { mac },
+                na.override_flag,
+                na.solicited,
+                static_prior_mac,
+                now_ns,
+            ) else {
+                if na.override_flag {
+                    super::super::neighbor::report_na_unsolicited_override_refusal(
+                        dynamic_neighbors,
+                        key,
+                        mac,
+                        now_ns,
+                    );
+                }
+                return true;
+            };
+            if let Some(limiter) = neigh_limiter
+                && limiter.should_program(key, mac, changed, now_ns)
+            {
+                super::super::neighbor::add_kernel_neighbor(key.0, key.1, mac);
+            }
+        }
         return true;
     }
     false
@@ -631,7 +854,8 @@ pub(in crate::afxdp) fn dispatch_l3_to_bvi_forward(
             now_ns,
             |rg| forwarding.l2_runtime.is_rg_active_at(rg, now_secs),
         ) {
-            L3ToBviAction::UnicastTx(target) => {
+            L3ToBviAction::UnicastTx(mut target) => {
+                apply_bvi_member_cos_queue_id(forwarding, &mut target, request.cos_queue_id);
                 crate::afxdp::capture::capture_bvi_out(
                     ingress_binding.telemetry.observability.as_deref(),
                     ingress_binding.worker_id,
@@ -700,7 +924,8 @@ pub(in crate::afxdp) fn dispatch_l3_to_bvi_forward(
                 vxlan_targets,
             } => {
                 let mut any_sent = false;
-                for target in targets {
+                for mut target in targets {
+                    apply_bvi_member_cos_queue_id(forwarding, &mut target, request.cos_queue_id);
                     if enqueue_l2_tx_target_split(
                         left,
                         ingress_binding.ifindex,
@@ -850,6 +1075,8 @@ mod tests_20413_bvi_pool {
                     500,
                     &raw,
                     Some(pooled),
+                    1_000_000_000,
+                    None,
                 );
                 let L2PollOutcome::BviTerminate {
                     untagged_frame: Some(buf),
@@ -875,6 +1102,8 @@ mod tests_20413_bvi_pool {
                     500,
                     &raw,
                     Some(pooled),
+                    1_000_000_000,
+                    None,
                 );
                 let L2PollOutcome::BviTerminate {
                     untagged_frame: Some(buf),

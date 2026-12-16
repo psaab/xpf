@@ -43,6 +43,9 @@ pub(crate) struct L2TxTarget {
     pub(crate) bind_ifindex: i32,
     pub(crate) vlan_id: u16,
     pub(crate) frame_bytes: PooledBuffer,
+    /// #20412: CoS queue ID mapped for this member interface (Some for routed
+    /// L3-to-IRB egress, None for plain L2 switching).
+    pub(crate) cos_queue_id: Option<u8>,
 }
 
 /// Neighbor hint learned from a BVI-targeted ARP Request or IPv6 NDP NS.
@@ -216,6 +219,7 @@ pub(super) fn prepare_egress_member(
         bind_ifindex: member.bind_ifindex,
         vlan_id: effective_vid,
         frame_bytes: out_buf,
+        cos_queue_id: None,
     })
 }
 

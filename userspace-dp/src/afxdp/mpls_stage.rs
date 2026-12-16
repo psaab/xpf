@@ -898,21 +898,30 @@ pub(in crate::afxdp) fn mpls_imposition_overhead_for_frame(
     .unwrap_or(0)
 }
 
-/// Applies an MPLS VRF-pop target routing table as fallback ONLY when stateless
-/// PBR input-filter evaluation returned `RouteOverride::None`, preserving full
-/// stateless ACL enforcement (`then { routing-instance X; discard|reject; }`).
+/// Applies an MPLS VRF-pop target routing table when no explicit stateless PBR
+/// routing-instance term matched (`pbr_matched == false`) and the filter did not
+/// drop the packet (`RouteOverride::Drop`), preserving full stateless ACL
+/// enforcement (`then { routing-instance X; discard|reject; }`).
+///
+/// #20267: an explicit MPLS target of domain `0` (`vrf default` / `inet.0`)
+/// overrides a native ingress-interface VRF `RouteOverride::Table` with
+/// `RouteOverride::None` (global table `inet.0`/`inet6.0`).
 #[inline]
 pub(in crate::afxdp) fn apply_mpls_vrf_fallback(
     route_override: crate::afxdp::forwarding::RouteOverride,
+    pbr_matched: bool,
     mpls_vrf_disposition: &mut Option<(String, u32)>,
     forwarding: &ForwardingState,
 ) -> crate::afxdp::forwarding::RouteOverride {
-    if !matches!(route_override, crate::afxdp::forwarding::RouteOverride::None) {
+    if pbr_matched || matches!(route_override, crate::afxdp::forwarding::RouteOverride::Drop) {
         return route_override;
     }
     let Some((vrf_table, domain)) = mpls_vrf_disposition.take() else {
         return route_override;
     };
+    if domain == 0 {
+        return crate::afxdp::forwarding::RouteOverride::None;
+    }
     let check = forwarding
         .install_tables
         .get(&domain)

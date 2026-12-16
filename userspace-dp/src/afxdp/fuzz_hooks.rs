@@ -143,6 +143,7 @@ pub(crate) fn fuzz_fragments(data: &[u8]) {
     let authority = FragAuthority {
         ingress_ifindex: 1,
         ingress_vlan_id: if (selector & 0x01) != 0 { 100 } else { 0 },
+        ingress_inner_vlan_id: 0,
         ingress_zone: 1,
         routing_table: 0,
     };

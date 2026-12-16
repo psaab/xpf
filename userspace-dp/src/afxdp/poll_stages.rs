@@ -1335,11 +1335,7 @@ pub(super) fn stage_screen_check_with_roles(
     // #2145 misclassification. `ingress_vlan_present` is the
     // tag-presence signal the shim already sets (mirrors the CoS path
     // in tx/cos_classify.rs).
-    let l3_off = if meta.ingress_vlan_present != 0 {
-        18
-    } else {
-        14
-    };
+    let l3_off = screen_l3_offset(packet_frame, meta);
     // #3064 + #3902: a non-first IP fragment (or a non-query ICMP/ICMPv6
     // control message) has no transport flow — `parse_session_flow_from_bytes`
     // returns `None` for it (#2344, so the payload is never parsed as L4
@@ -1744,6 +1740,27 @@ pub(super) fn stage_screen_check_with_roles(
     }
 }
 
+/// #19993: derive the screen L3 header offset from verified packet geometry
+/// (parsed VLAN tag stack / `meta.l3_offset`) rather than the single-tag
+/// `ingress_vlan_present` boolean, which reads QinQ (22-byte L2) frames 4 bytes
+/// early at offset 18 and misparses the inner C-TAG as the IP header.
+#[inline]
+pub(in crate::afxdp) fn screen_l3_offset(packet_frame: &[u8], meta: UserspaceDpMeta) -> usize {
+    if let Some(tags) = crate::afxdp::frame::qinq::parse_ethernet_tags(packet_frame)
+        && tags.outer_tpid != 0
+    {
+        return tags.l3_offset;
+    }
+    if meta.l3_offset >= 14 {
+        return meta.l3_offset as usize;
+    }
+    if meta.ingress_vlan_present != 0 {
+        18
+    } else {
+        14
+    }
+}
+
 /// SYN-cookie returning ACK validation on the session-miss path.
 ///
 /// This runs after normal session lookup has failed, so established ACK traffic
@@ -1830,11 +1847,7 @@ pub(super) fn stage_screen_syn_cookie_ack_on_session_miss_with_ambiguous(
     // See `stage_screen_check`: decide L3 offset on tag PRESENCE, not
     // VID > 0, so a priority-tagged VID-0 cookie ACK is parsed at the
     // correct offset (18) instead of mis-reading the tag bytes (#2145).
-    let l3_off = if meta.ingress_vlan_present != 0 {
-        18
-    } else {
-        14
-    };
+    let l3_off = screen_l3_offset(packet_frame, meta);
     let screen_pkt = match extract_screen_info(
         packet_frame,
         meta.addr_family,

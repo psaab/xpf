@@ -250,8 +250,20 @@ impl<'a> PollBatchObs<'a> {
 
     #[inline]
     pub(super) fn trace_martian_drop(&self, pkt_trace: &mut Option<PacketTraceBuilder>) {
+        self.trace_drop(pkt_trace, TraceDropReason::MartianDrop);
+    }
+
+    /// #20053: commit an armed packet trace with an explicit drop reason on
+    /// post-start terminal exits (host-inbound deny, junos-host policy, NAT
+    /// allocation failure, fragment drop, etc.). No-op if already committed.
+    #[inline]
+    pub(super) fn trace_drop(
+        &self,
+        pkt_trace: &mut Option<PacketTraceBuilder>,
+        reason: TraceDropReason,
+    ) {
         if let (Some(mut t), Some(obs)) = (pkt_trace.take(), self.obs) {
-            t.record_drop(TraceDropReason::MartianDrop);
+            t.record_drop(reason);
             obs.commit_trace(t, self.now_ns);
         }
     }

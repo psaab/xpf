@@ -51,6 +51,9 @@ pub(in crate::afxdp) mod forwarding_groups_stage;
 mod forwarding_groups_stage_tests;
 #[cfg(test)]
 mod dpi_fwdgrp_wave2_tests;
+#[cfg(test)]
+mod c2_w3_regressions_tests;
+
 mod lb_stage;
 pub(in crate::afxdp) mod observability;
 mod flowless_verdict;
@@ -128,7 +131,7 @@ use frag_assoc::{
     flowbacked_no_route_requires_nat_translation, flowless_nat_rule_possible,
     flowless_nat_wire_info, flowless_no_route_requires_nat_translation,
     flowless_requires_nat_translation, flowless_source_nat_requires_translation,
-    frag_ingress_authority_with_nat_scope, frag_ingress_zone, ipsec_passthrough_owner_rg,
+    frag_ingress_authority_with_qinq, frag_ingress_zone_with_qinq, ipsec_passthrough_owner_rg,
     nat64_consult_forward_fragment_assoc, nat64_install_forward_fragment_assoc,
     same_family_or_plain_consult_forward_fragment_assoc,
     same_family_or_plain_install_forward_fragment_assoc,
@@ -1446,7 +1449,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 let mut bvi_ingress_ifindex: Option<i32> = None;
                 let mut meta = meta;
                 if !is_injected && worker_ctx.forwarding.l2.has_bridge_domains {
-                    match l2_bridge::try_handle_l2_ingress(
+                    match l2_bridge::try_handle_l2_ingress_with_limiter(
                         left,
                         binding.ifindex,
                         binding.queue_id,
@@ -1459,6 +1462,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         now_secs,
                         &batch_ha,
                         &obs_batch,
+                        Some(&mut binding.neigh_program_limiter),
                         worker_ctx,
                     ) {
                         l2_bridge::L2PollOutcome::NotBridged => {}
@@ -1545,24 +1549,26 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         & (crate::afxdp::loopback_pair::LOOPBACK_REINJECT_INGRESS_FLAG
                             | crate::afxdp::wg_uncovered_forward::TAILSCALE_DERP_INGRESS_FLAG))
                         == 0;
-                let (qinq_has_inner, mut qinq_logical_override) = if !is_injected
-                    && bvi_ingress_ifindex.is_none()
-                    && !worker_ctx.forwarding.parity.qinq_to_logical.is_empty()
-                {
-                    match crate::afxdp::frame::qinq::parse_ethernet_tags(pre_decap_frame) {
-                        Some(tags) if tags.inner_vlan_id > 0 => (
-                            true,
-                            worker_ctx.forwarding.parity.resolve_qinq_logical(
-                                meta.ingress_ifindex as i32,
-                                tags.outer_vlan_id,
+                let (qinq_has_inner, mut qinq_inner_vlan_id, mut qinq_logical_override) =
+                    if !is_injected
+                        && bvi_ingress_ifindex.is_none()
+                        && !worker_ctx.forwarding.parity.qinq_to_logical.is_empty()
+                    {
+                        match crate::afxdp::frame::qinq::parse_ethernet_tags(pre_decap_frame) {
+                            Some(tags) if tags.inner_vlan_id > 0 => (
+                                true,
                                 tags.inner_vlan_id,
+                                worker_ctx.forwarding.parity.resolve_qinq_logical(
+                                    meta.ingress_ifindex as i32,
+                                    tags.outer_vlan_id,
+                                    tags.inner_vlan_id,
+                                ),
                             ),
-                        ),
-                        _ => (false, None),
-                    }
-                } else {
-                    (false, None)
-                };
+                            _ => (false, 0, None),
+                        }
+                    } else {
+                        (false, 0, None)
+                    };
                 if qinq_has_inner && qinq_logical_override.is_none() {
                     telemetry.counters.cold().unknown_vlan_dropped += 1;
                     binding.scratch.scratch_recycle.push(desc.addr);
@@ -1612,7 +1618,11 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 // #946 Phase 1 stage 5: ARP / NDP link-layer
                 // classification. ARP frames recycle without
                 // transiting; NDP NA learns and falls through.
+                // #20025/#20026: skip when `try_handle_l2_ingress_with_limiter`
+                // already handled BVI ARP/NDP learning for this frame so
+                // multicast NDP NAs are not evaluated/refused twice.
                 if !is_injected
+                    && bvi_ingress_ifindex.is_none()
                     && matches!(
                         stage_link_layer_classify_with_logical(
                             pre_decap_frame,
@@ -1696,7 +1706,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     && worker_ctx.forwarding.has_vxlan
                     && meta.protocol == libc::IPPROTO_UDP as u8
                 {
-                    match vxlan_stage::try_handle_vxlan_ingress(
+                    match vxlan_stage::try_handle_vxlan_ingress_with_filter(
                         left,
                         binding.ifindex,
                         binding.queue_id,
@@ -1710,6 +1720,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         now_secs,
                         &batch_ha,
                         &obs_batch,
+                        Some(&mut binding.neigh_program_limiter),
+                        telemetry.counters,
                         worker_ctx,
                     ) {
                         l2_bridge::L2PollOutcome::NotBridged => {}
@@ -1913,6 +1925,9 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         *owned_packet_frame = wg_frame;
                     }
                 }
+                // #20052: capture actual tunnel-decap provenance BEFORE promoting
+                // VLAN-stripped IRB/BVI frames into `owned_packet_frame`.
+                let owned_is_decap = owned_packet_frame.is_some();
                 // #19575: if tagged-VLAN IRB BVI termination stripped an outer tag and
                 // neither GRE nor WG replaced the frame, promote the untagged bytes to
                 // `owned_packet_frame` so downstream flow-cache / PendingForwardFrame /
@@ -1932,6 +1947,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     tunnel_outer_filter_charged = false;
                     tunnel_outer_pbr_route_override = None;
                     qinq_logical_override = None;
+                    qinq_inner_vlan_id = 0;
                     logical_ingress_ifindex = resolve_ingress_logical_ifindex(
                         worker_ctx.forwarding,
                         meta.ingress_ifindex as i32,
@@ -1940,7 +1956,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     .unwrap_or(meta.ingress_ifindex as i32);
                 }
                 let packet_frame = owned_packet_frame.as_deref().unwrap_or(raw_frame);
-                if owned_packet_frame.is_some() {
+                if owned_is_decap {
                     obs_batch.capture_tunnel_in(logical_ingress_ifindex, binding.queue_id, packet_frame, meta.l3_offset);
                 }
                 // #10686: mapped/compatible native frames were checked before
@@ -2055,7 +2071,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     parse_t0,
                     1,
                 );
-                let trace_physical_ifindex = if owned_packet_frame.is_some() {
+                let trace_physical_ifindex = if owned_is_decap {
                     logical_ingress_ifindex
                 } else {
                     binding.ifindex
@@ -2068,7 +2084,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     worker_ctx.forwarding,
                     ingress_zone_override,
                     flow.as_ref(),
-                    owned_packet_frame.is_some(),
+                    owned_is_decap,
                 );
                 // #7699 stage 7b: THE PPTP DATA-CHANNEL RESOLVE.
                 //
@@ -2196,12 +2212,12 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     } else {
                         None
                     };
-                    // #19577: isolate MPLS VRF-popped inner packets into their target
-                    // L3VPN routing_domain so flow-cache, session table, fragment
-                    // overlap, and martian checks never leak across tenants or domain 0.
+                    // #19577/#20267: isolate MPLS VRF-popped inner packets into their target
+                    // L3VPN routing_domain (including explicit `vrf default` -> domain 0) so
+                    // flow-cache, session table, fragment overlap, and martian checks use
+                    // the requested table instead of the ingress interface's VRF.
                     flow.forward_key.routing_domain = if let Some((_, mpls_domain)) =
                         mpls_vrf_disposition.as_ref()
-                        && *mpls_domain != 0
                     {
                         *mpls_domain
                     } else if fabric_zone.is_none()
@@ -2362,10 +2378,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     .as_ref()
                                     .map(|f| f.forward_key.routing_domain)
                                     .or_else(|| {
-                                        mpls_vrf_disposition
-                                            .as_ref()
-                                            .map(|(_, d)| *d)
-                                            .filter(|&d| d != 0)
+                                        mpls_vrf_disposition.as_ref().map(|(_, d)| *d)
                                     })
                                     .unwrap_or_else(|| {
                                         crate::afxdp::forwarding::ingress_routing_domain(
@@ -2379,7 +2392,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             },
                                         )
                                     });
-                                okey.ingress_zone = frag_ingress_zone(
+                                okey.ingress_zone = frag_ingress_zone_with_qinq(
                                     worker_ctx.forwarding,
                                     meta,
                                     if packet_fabric_ingress {
@@ -2387,6 +2400,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     } else {
                                         None
                                     },
+                                    qinq_logical_override,
                                 );
                                 let overlap = worker_ctx
                                     .forwarding
@@ -2928,6 +2942,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         .frag_overlap
                                         .fail_admission(admission);
                                 }
+                                obs_batch.trace_input_filter_drop(&mut pkt_trace, lo0_action, None);
                                 binding.scratch.scratch_recycle.push(desc.addr);
                                 continue;
                             }
@@ -2962,6 +2977,10 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         .frag_overlap
                                         .fail_admission(admission);
                                 }
+                                obs_batch.trace_drop(
+                                    &mut pkt_trace,
+                                    crate::afxdp::trace::TraceDropReason::PolicyDeny,
+                                );
                                 binding.scratch.scratch_recycle.push(desc.addr);
                                 continue;
                             }
@@ -2999,11 +3018,13 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     )..,
                                 )
                             {
-                                let authority = frag_ingress_authority_with_nat_scope(
+                                let authority = frag_ingress_authority_with_qinq(
                                     worker_ctx.forwarding,
                                     meta,
                                     ingress_zone_override.or(ambiguous_zone),
                                     ingress_nat_scope_ifindex.or(ambiguous_scope_ifindex),
+                                    qinq_logical_override,
+                                    qinq_inner_vlan_id,
                                 );
                                 let owner_rg = ipsec_passthrough_owner_rg(
                                     worker_ctx.forwarding,
@@ -3056,6 +3077,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             );
                         }
                         telemetry.counters.cold().host_inbound_denied_packets += 1;
+                        obs_batch.trace_drop(&mut pkt_trace, crate::afxdp::trace::TraceDropReason::HostInboundDenied);
                         binding.scratch.scratch_recycle.push(desc.addr);
                         continue;
                     }
@@ -5152,6 +5174,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         host_bound_dst.1,
                                         now_ns,
                                     );
+                                    obs_batch.trace_drop(&mut pkt_trace, crate::afxdp::trace::TraceDropReason::HostInboundDenied);
                                     binding.scratch.scratch_recycle.push(desc.addr);
                                     continue;
                                 }
@@ -5218,6 +5241,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         }
                                         dbg_count!(telemetry.dbg.local += 1);
                                         dbg_count!(telemetry.dbg.policy_deny += 1);
+                                        obs_batch.trace_input_filter_drop(&mut pkt_trace, lo0_action, None);
                                         binding.scratch.scratch_recycle.push(desc.addr);
                                         continue;
                                     }
@@ -5302,6 +5326,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             }
                             dbg_count!(telemetry.dbg.local += 1);
                             dbg_count!(telemetry.dbg.policy_deny += 1);
+                            obs_batch.trace_drop(&mut pkt_trace, crate::afxdp::trace::TraceDropReason::PolicyDeny);
                             binding.scratch.scratch_recycle.push(desc.addr);
                             continue;
                         }
@@ -5405,11 +5430,13 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             // arm-scoped shadows below do not reach this tail).
                             let frag_authority_zone_override =
                                 ingress_zone_override.or(ambiguous_zone);
-                            let frag_authority = frag_ingress_authority_with_nat_scope(
+                            let frag_authority = frag_ingress_authority_with_qinq(
                                 worker_ctx.forwarding,
                                 meta,
                                 frag_authority_zone_override,
                                 ingress_nat_scope_ifindex.or(ambiguous_scope_ifindex),
+                                qinq_logical_override,
+                                qinq_inner_vlan_id,
                             );
                             let frag_session_key = &resolved.key;
                             let frag_session_id = resolved.session_id;
@@ -6000,40 +6027,20 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             dst_v6,
                                         } => Some((prefix_idx, dst_v4, dst_v6)),
                                         crate::nat64::Nat64Match::IneligibleSource => {
-                                            // #5623: RFC 6146 §3.5 source/hairpin drop.
-                                            // The source is inside a configured Pref64
-                                            // (looping/synthesized). Fail closed with a
-                                            // distinct counter BEFORE route lookup,
-                                            // policy, or `allocate_source` — no session,
-                                            // BIB, or allocation state is minted.
                                             telemetry.counters.record_nat64_ineligible_source();
+                                            obs_batch.trace_drop(&mut pkt_trace, crate::afxdp::trace::TraceDropReason::NatAllocFail);
                                             binding.scratch.scratch_recycle.push(desc.addr);
                                             continue;
                                         }
                                         crate::nat64::Nat64Match::IneligibleDestination => {
-                                            // #6475: RFC 6052 §3.1 non-global
-                                            // embedded-destination drop. The extracted
-                                            // v4 destination is 0.0.0.0/8, 127.0.0.0/8,
-                                            // 169.254.0.0/16, 224.0.0.0/4, or
-                                            // 240.0.0.0/4 — e.g. `64:ff9b::127.0.0.1`,
-                                            // which would otherwise resolve
-                                            // LocalDelivery to the localhost-only
-                                            // control plane (gRPC 50051 / REST 8080)
-                                            // once lo0 lands in `state.local_v4`.
-                                            // Fail closed with a distinct counter
-                                            // BEFORE route lookup, policy, or
-                                            // `allocate_source` — no session, BIB, or
-                                            // allocation state is minted.
                                             telemetry.counters.record_nat64_ineligible_dest();
+                                            obs_batch.trace_drop(&mut pkt_trace, crate::afxdp::trace::TraceDropReason::NatAllocFail);
                                             binding.scratch.scratch_recycle.push(desc.addr);
                                             continue;
                                         }
                                         crate::nat64::Nat64Match::MatchUnavailable => {
-                                            // Fail closed: a NAT64 prefix matched
-                                            // but the source pool is empty/exhausted.
-                                            // Drop rather than route the synthetic
-                                            // IPv6 destination as ordinary IPv6.
                                             telemetry.counters.cold().nat64_no_source_pool += 1;
+                                            obs_batch.trace_drop(&mut pkt_trace, crate::afxdp::trace::TraceDropReason::NatAllocFail);
                                             binding.scratch.scratch_recycle.push(desc.addr);
                                             continue;
                                         }
@@ -6240,10 +6247,10 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         // RST/ICMP reply (byte-identical to a non-PBR
                         // `then reject`); on `RouteOverride::Drop` recycle the
                         // frame and skip the route-lookup/forward entirely.
-                        let route_override = match tunnel_outer_pbr_route_override.take() {
-                            Some(route_override) => route_override,
+                        let (route_override, pbr_matched) = match tunnel_outer_pbr_route_override.take() {
+                            Some(route_override) => (route_override, true),
                             None if tunnel_outer_filter_accepted => {
-                                crate::afxdp::forwarding::ingress_route_table_override_uncounted(
+                                let out = crate::afxdp::forwarding::ingress_route_table_override_uncounted_with_result(
                                     worker_ctx.forwarding,
                                     packet_frame,
                                     meta,
@@ -6255,25 +6262,30 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         ingress_ifindex: binding.ifindex,
                                         counters: &mut *telemetry.counters,
                                     }),
-                                )
+                                );
+                                (out.route_override, out.pbr_matched)
                             }
-                            None => ingress_route_table_override(
-                                worker_ctx.forwarding,
-                                packet_frame,
-                                meta,
-                                flow,
-                                ingress_zone_override,
-                                worker_ctx.event_stream,
-                                now_ns,
-                                Some(PbrRejectSink {
-                                    tx_pipeline: &mut binding.tx_pipeline,
-                                    ingress_ifindex: binding.ifindex,
-                                    counters: &mut *telemetry.counters,
-                                }),
-                            ),
+                            None => {
+                                let out = crate::afxdp::forwarding::ingress_route_table_override_with_result(
+                                    worker_ctx.forwarding,
+                                    packet_frame,
+                                    meta,
+                                    flow,
+                                    ingress_zone_override,
+                                    worker_ctx.event_stream,
+                                    now_ns,
+                                    Some(PbrRejectSink {
+                                        tx_pipeline: &mut binding.tx_pipeline,
+                                        ingress_ifindex: binding.ifindex,
+                                        counters: &mut *telemetry.counters,
+                                    }),
+                                );
+                                (out.route_override, out.pbr_matched)
+                            }
                         };
                         let route_override = crate::afxdp::mpls_stage::apply_mpls_vrf_fallback(
                             route_override,
+                            pbr_matched,
                             &mut mpls_vrf_disposition,
                             worker_ctx.forwarding,
                         );
@@ -6684,11 +6696,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         // (#2146 Err), fall back to a meta+flow info so the
                         // scan/sweep tuple and any drop event still carry
                         // the offending 5-tuple.
-                        let l3_off = if meta.ingress_vlan_present != 0 {
-                            18
-                        } else {
-                            14
-                        };
+                        let l3_off =
+                            crate::afxdp::poll_stages::screen_l3_offset(packet_frame, meta);
                         let screen_pkt = extract_screen_info(
                             packet_frame,
                             meta.addr_family,
@@ -7022,6 +7031,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     from_zone_id,
                                     &worker_ctx.forwarding.flood_counter_slot_map,
                                 );
+                                obs_batch.trace_screen_drop(&mut pkt_trace);
                                 binding.scratch.scratch_recycle.push(desc.addr);
                                 continue;
                             }
@@ -7326,6 +7336,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 from_zone_id,
                                 &worker_ctx.forwarding.flood_counter_slot_map,
                             );
+                            obs_batch.trace_screen_drop(&mut pkt_trace);
                             binding.scratch.scratch_recycle.push(desc.addr);
                             continue;
                         }
@@ -7484,6 +7495,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         policy_dst_port,
                                         now_ns,
                                     );
+                                    obs_batch.trace_drop(&mut pkt_trace, crate::afxdp::trace::TraceDropReason::HostInboundDenied);
                                     binding.scratch.scratch_recycle.push(desc.addr);
                                     continue;
                                 }
@@ -7557,6 +7569,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 ) {
                                     dbg_count!(telemetry.dbg.local += 1);
                                     dbg_count!(telemetry.dbg.policy_deny += 1);
+                                    obs_batch.trace_input_filter_drop(&mut pkt_trace, lo0_action, None);
                                     binding.scratch.scratch_recycle.push(desc.addr);
                                     continue;
                                 }
@@ -7603,6 +7616,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             dbg_count!(telemetry.dbg.local += 1);
                             dbg_count!(telemetry.dbg.policy_deny += 1);
                             telemetry.counters.touched = true;
+                            obs_batch.trace_drop(&mut pkt_trace, crate::afxdp::trace::TraceDropReason::PolicyDeny);
                             binding.scratch.scratch_recycle.push(desc.addr);
                             continue;
                         }
@@ -7973,11 +7987,13 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         meta.addr_family,
                                     )..,
                                 ) {
-                                    let authority = frag_ingress_authority_with_nat_scope(
+                                    let authority = frag_ingress_authority_with_qinq(
                                         worker_ctx.forwarding,
                                         meta,
                                         ingress_zone_override.or(ambiguous_zone),
                                         ingress_nat_scope_ifindex.or(ambiguous_scope_ifindex),
+                                        qinq_logical_override,
+                                        qinq_inner_vlan_id,
                                     );
                                     if same_family_or_plain_install_forward_fragment_assoc(
                                         worker_ctx.forwarding,
@@ -8350,9 +8366,10 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             // from a config/empty pool
                                             // (nat64_no_source_pool) — the reason
                                             // is carried on the Err.
-                                                telemetry
-                                                    .counters
-                                                    .record_nat64_source_failure(reason);
+                                            telemetry
+                                                .counters
+                                                .record_nat64_source_failure(reason);
+                                            obs_batch.trace_drop(&mut pkt_trace, crate::afxdp::trace::TraceDropReason::NatAllocFail);
                                             binding.scratch.scratch_recycle.push(desc.addr);
                                             continue;
                                         }
@@ -8414,6 +8431,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                     desc.len,
                                                     &failure,
                                                 );
+                                                obs_batch.trace_drop(&mut pkt_trace, crate::afxdp::trace::TraceDropReason::NatAllocFail);
                                                 binding.scratch.scratch_recycle.push(desc.addr);
                                                 continue;
                                             }
@@ -8421,6 +8439,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         Err(
                                             crate::afxdp::session_glue::NatFailure::Untranslatable,
                                         ) => {
+                                            obs_batch.trace_drop(&mut pkt_trace, crate::afxdp::trace::TraceDropReason::NatAllocFail);
                                             binding.scratch.scratch_recycle.push(desc.addr);
                                             continue;
                                         }
@@ -8437,6 +8456,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                 desc.len,
                                                 &failure,
                                             );
+                                            obs_batch.trace_drop(&mut pkt_trace, crate::afxdp::trace::TraceDropReason::NatAllocFail);
                                             binding.scratch.scratch_recycle.push(desc.addr);
                                             continue;
                                         }
@@ -9115,11 +9135,13 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             // self-gate; at most one installs for any
                                             // given first fragment.
                                             let frag_authority =
-                                                frag_ingress_authority_with_nat_scope(
+                                                frag_ingress_authority_with_qinq(
                                                     worker_ctx.forwarding,
                                                     meta,
                                                     frag_authority_zone_override,
                                                     frag_authority_nat_scope_ifindex,
+                                                    qinq_logical_override,
+                                                    qinq_inner_vlan_id,
                                                 );
                                             let frag_session_id = forward_install_info
                                                 .expect("installed forward session info")
@@ -10217,11 +10239,13 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         // RG-gated shadow is bound later, in the miss arm), which
                         // is the same value the install captured.
                         let frag_dpi_app_id = std::cell::Cell::new(0u16);
-                        let frag_authority = frag_ingress_authority_with_nat_scope(
+                        let frag_authority = frag_ingress_authority_with_qinq(
                             worker_ctx.forwarding,
                             meta,
                             ingress_zone_override.or(ambiguous_zone),
                             ingress_nat_scope_ifindex.or(ambiguous_scope_ifindex),
+                            qinq_logical_override,
+                            qinq_inner_vlan_id,
                         );
                         nat64_consult_forward_fragment_assoc(
                             worker_ctx.forwarding,
@@ -10671,12 +10695,12 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         .as_ref()
                         .map(|l3_flow| l3_flow.forward_key.routing_domain)
                         .unwrap_or(0);
-                    let miss_route_override = l3_ctx
+                    let (miss_route_override, miss_pbr_matched) = l3_ctx
                         .as_ref()
                         .map(|l3_flow| match tunnel_outer_pbr_route_override.take() {
-                            Some(route_override) => route_override,
+                            Some(route_override) => (route_override, true),
                             None if tunnel_outer_filter_accepted => {
-                                crate::afxdp::forwarding::ingress_route_table_override_uncounted(
+                                let out = crate::afxdp::forwarding::ingress_route_table_override_uncounted_with_result(
                                     worker_ctx.forwarding,
                                     packet_frame,
                                     meta,
@@ -10684,22 +10708,27 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     ingress_zone_override,
                                     now_ns,
                                     None,
-                                )
+                                );
+                                (out.route_override, out.pbr_matched)
                             }
-                            None => ingress_route_table_override(
-                                worker_ctx.forwarding,
-                                packet_frame,
-                                meta,
-                                l3_flow,
-                                ingress_zone_override,
-                                worker_ctx.event_stream,
-                                now_ns,
-                                None,
-                            ),
+                            None => {
+                                let out = crate::afxdp::forwarding::ingress_route_table_override_with_result(
+                                    worker_ctx.forwarding,
+                                    packet_frame,
+                                    meta,
+                                    l3_flow,
+                                    ingress_zone_override,
+                                    worker_ctx.event_stream,
+                                    now_ns,
+                                    None,
+                                );
+                                (out.route_override, out.pbr_matched)
+                            }
                         })
-                        .unwrap_or(RouteOverride::None);
+                        .unwrap_or((RouteOverride::None, false));
                     let miss_route_override = crate::afxdp::mpls_stage::apply_mpls_vrf_fallback(
                         miss_route_override,
+                        miss_pbr_matched,
                         &mut mpls_vrf_disposition,
                         worker_ctx.forwarding,
                     );
@@ -11683,6 +11712,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 // #3326: account the host-inbound deny so
                                 // `GlobalCtrHostInboundDeny` reflects the drop.
                                 telemetry.counters.cold().host_inbound_denied_packets += 1;
+                                obs_batch.trace_drop(&mut pkt_trace, crate::afxdp::trace::TraceDropReason::HostInboundDenied);
                                 binding.scratch.scratch_recycle.push(desc.addr);
                                 continue;
                             }
@@ -11690,6 +11720,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 dbg_count!(telemetry.dbg.local += 1);
                                 dbg_count!(telemetry.dbg.policy_deny += 1);
                                 telemetry.counters.touched = true;
+                                obs_batch.trace_drop(&mut pkt_trace, crate::afxdp::trace::TraceDropReason::InputFilterDiscard);
                                 binding.scratch.scratch_recycle.push(desc.addr);
                                 continue;
                             }
@@ -11716,6 +11747,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         )
                     {
                         telemetry.counters.record_nat_frag_untranslated_dropped();
+                        obs_batch.trace_drop(&mut pkt_trace, crate::afxdp::trace::TraceDropReason::FragmentDrop);
                         binding.scratch.scratch_recycle.push(desc.addr);
                         continue;
                     }
@@ -14823,11 +14855,13 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             )..,
                                         )
                                     {
-                                        let frag_authority = frag_ingress_authority_with_nat_scope(
+                                        let frag_authority = frag_ingress_authority_with_qinq(
                                             worker_ctx.forwarding,
                                             meta,
                                             frag_authority_zone_override,
                                             frag_authority_nat_scope_ifindex,
+                                            qinq_logical_override,
+                                            qinq_inner_vlan_id,
                                         );
                                         if frag_assoc::missing_neighbor_install_fragment_assoc(
                                             worker_ctx.forwarding,

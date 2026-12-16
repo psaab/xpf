@@ -808,12 +808,14 @@ fn passthrough_local_frag_assoc_fences_19322() {
     let auth_wan = FragAuthority {
         ingress_ifindex: 12,
         ingress_vlan_id: 80,
+        ingress_inner_vlan_id: 0,
         ingress_zone: 2,
         routing_table: 0,
     };
     let auth_other_zone = FragAuthority {
         ingress_ifindex: 12,
         ingress_vlan_id: 80,
+        ingress_inner_vlan_id: 0,
         ingress_zone: 3,
         routing_table: 0,
     };

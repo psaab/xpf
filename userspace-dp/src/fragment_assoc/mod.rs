@@ -272,9 +272,13 @@ pub(crate) const FRAG_MAX_LIFETIME_NS: u64 = 10_000_000_000;
 pub(crate) struct FragAuthority {
     /// Effective logical ingress interface index.
     pub(crate) ingress_ifindex: u32,
-    /// Effective ingress VLAN (0 = untagged); part of the LOGICAL interface
+    /// Effective ingress outer VLAN (0 = untagged); part of the LOGICAL interface
     /// identity, so two VLAN siblings on one physical port never alias.
     pub(crate) ingress_vlan_id: u16,
+    /// #20102: effective ingress inner C-VLAN (0 = untagged / single-tagged);
+    /// occupies the existing u16 alignment padding (keeps `FragAuthority` at 16B)
+    /// so sibling QinQ C-VLANs beneath one outer S-VLAN never alias.
+    pub(crate) ingress_inner_vlan_id: u16,
     /// Ingress security zone after the RAW zone-encoded fabric/tunnel stamp
     /// (`ingress_zone_override`), which can re-home a packet's zone; otherwise
     /// the logical unit's configured zone.
@@ -347,6 +351,8 @@ pub(crate) struct FragAuthority {
     /// `frag_authority_routing_table_is_inert_in_production_7051`.
     pub(crate) routing_table: u32,
 }
+
+const _: () = assert!(std::mem::size_of::<FragAuthority>() == 16);
 
 /// Port-free fragment-association key (#2562). Identical shape for both NAT64
 /// directions; the family byte distinguishes a v6->v4 forward association from

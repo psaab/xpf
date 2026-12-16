@@ -323,6 +323,7 @@ pub(crate) enum VxlanDropReason {
     SplitHorizon,
     AclDiscard,
     AclPolicer,
+    UnderlayFilterDrop,
     NoMembers,
     MalformedInner,
 }
@@ -737,6 +738,7 @@ pub(crate) fn encap_vxlan_into_pooled(
         bind_ifindex: underlay.tx_ifindex,
         vlan_id: underlay.tx_vlan_id,
         frame_bytes: pooled,
+        cos_queue_id: None,
     })
 }
 
@@ -863,6 +865,7 @@ pub(crate) fn vxlan_inner_eth_slice(raw_frame: &[u8]) -> &[u8] {
 ///   I-flag == 1, all reserved flag/header bytes == 0, and VNI in `1..=16_777_215`.
 /// - **Overlay-to-overlay split-horizon**: decapsulated frames NEVER forward or flood to
 ///   another remote VTEP (only local physical/VLAN ports and local BVI).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_vxlan_decap(
     l2_state: &L2State,
@@ -873,6 +876,34 @@ pub(crate) fn evaluate_vxlan_decap(
     now_ns: u64,
     owns_dst_ip_in_table: impl Fn(IpAddr, &str) -> bool,
     ha_active: impl Fn(i32) -> bool,
+) -> VxlanDecapAction {
+    evaluate_vxlan_decap_with_filter(
+        l2_state,
+        runtime,
+        underlay_domain,
+        ingress_rg,
+        raw_frame,
+        now_ns,
+        owns_dst_ip_in_table,
+        ha_active,
+        || true,
+    )
+}
+
+/// #20027: VXLAN decapsulation with an underlay interface input-filter gate
+/// invoked ONLY after confirming the packet targets a configured local VTEP on
+/// the VXLAN UDP port, and BEFORE any VXLAN/FDB/L2/BVI side effects.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_vxlan_decap_with_filter(
+    l2_state: &L2State,
+    runtime: &SharedL2Runtime,
+    underlay_domain: u32,
+    ingress_rg: i32,
+    raw_frame: &[u8],
+    now_ns: u64,
+    owns_dst_ip_in_table: impl Fn(IpAddr, &str) -> bool,
+    ha_active: impl Fn(i32) -> bool,
+    mut underlay_filter_allows: impl FnMut() -> bool,
 ) -> VxlanDecapAction {
     if !l2_state.vxlan.has_vxlan {
         return VxlanDecapAction::NotVxlan;
@@ -894,6 +925,11 @@ pub(crate) fn evaluate_vxlan_decap(
     };
     if !owns_dst_ip_in_table(outer.outer_dst, underlay_table) {
         return VxlanDecapAction::NotVxlan;
+    }
+    // #20027: evaluate underlay interface input filter before any VXLAN decap,
+    // counter mutation, FDB learning, bridging, or BVI termination.
+    if !underlay_filter_allows() {
+        return VxlanDecapAction::Drop(VxlanDropReason::UnderlayFilterDrop);
     }
 
     // Packet is addressed to our local VXLAN endpoint: fail-closed from here on.
