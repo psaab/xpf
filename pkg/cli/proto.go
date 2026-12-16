@@ -38,22 +38,14 @@ func protoNameFromNum(p uint8) string {
 	}
 }
 
-// protoNameToID converts a protocol name (e.g. "TCP") to its numeric string ("6").
+// protoNameToID converts a protocol name (e.g. "TCP", "ESP", "IPIP", "IPV6")
+// to its decimal IP protocol number string ("6", "50", "4", "41") via
+// protoNumFromName so this file keeps a single protocol table (#20470).
 func protoNameToID(name string) string {
-	switch strings.ToUpper(name) {
-	case "TCP":
-		return "6"
-	case "UDP":
-		return "17"
-	case "ICMP":
-		return "1"
-	case "GRE":
-		return "47"
-	case "ICMPV6":
-		return "58"
-	default:
-		return name
+	if n := protoNumFromName(name); n != 0 {
+		return strconv.Itoa(int(n))
 	}
+	return name
 }
 
 // protoNumFromName is the numeric inverse of protoNameFromNum for the

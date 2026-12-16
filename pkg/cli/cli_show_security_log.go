@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"os"
+	"strconv"
 
 	"github.com/psaab/xpf/pkg/clockskew"
 	"github.com/psaab/xpf/pkg/config"
@@ -143,7 +144,7 @@ func (c *CLI) showSecurityLog(args []string) error {
 			fmt.Printf("%s %s RT_FLOW - RT_FLOW_SESSION_CREATE [source-address=\"%s\" source-port=\"%s\" destination-address=\"%s\" destination-port=\"%s\" nat-source-address=\"%s\" nat-source-port=\"%s\" nat-destination-address=\"%s\" nat-destination-port=\"%s\" protocol-id=\"%s\" policy-name=\"%s\" source-zone-name=\"%s\" destination-zone-name=\"%s\" session-id-32=\"%d\" application=\"%s\" packet-incoming-interface=\"%s\"]\n",
 				ts, hostname, srcAddr, srcPort, dstAddr, dstPort,
 				natSrcAddr, natSrcPort, natDstAddr, natDstPort,
-				protoNameToID(e.Protocol), policyName(e),
+				eventProtocolID(e), policyName(e),
 				zoneName(e.InZoneName, e.InZone), zoneName(e.OutZoneName, e.OutZone),
 				e.SessionID, appName, inIface)
 
@@ -155,7 +156,7 @@ func (c *CLI) showSecurityLog(args []string) error {
 			fmt.Printf("%s %s RT_FLOW - RT_FLOW_SESSION_CLOSE [reason=\"%s\" source-address=\"%s\" source-port=\"%s\" destination-address=\"%s\" destination-port=\"%s\" nat-source-address=\"%s\" nat-source-port=\"%s\" nat-destination-address=\"%s\" nat-destination-port=\"%s\" protocol-id=\"%s\" policy-name=\"%s\" source-zone-name=\"%s\" destination-zone-name=\"%s\" session-id-32=\"%d\" packets-from-client=\"%d\" bytes-from-client=\"%d\" packets-from-server=\"%d\" bytes-from-server=\"%d\" elapsed-time=\"%d\" application=\"%s\" packet-incoming-interface=\"%s\"]\n",
 				ts, hostname, reason, srcAddr, srcPort, dstAddr, dstPort,
 				natSrcAddr, natSrcPort, natDstAddr, natDstPort,
-				protoNameToID(e.Protocol), policyName(e),
+				eventProtocolID(e), policyName(e),
 				zoneName(e.InZoneName, e.InZone), zoneName(e.OutZoneName, e.OutZone),
 				e.SessionID, e.SessionPkts, e.SessionBytes,
 				e.RevSessionPkts, e.RevSessionBytes, e.ElapsedTime,
@@ -172,13 +173,13 @@ func (c *CLI) showSecurityLog(args []string) error {
 			if e.Reason != "" {
 				fmt.Printf("%s %s RT_FLOW - %s [source-address=\"%s\" source-port=\"%s\" destination-address=\"%s\" destination-port=\"%s\" protocol-id=\"%s\" policy-name=\"%s\" source-zone-name=\"%s\" destination-zone-name=\"%s\" application=\"%s\" packet-incoming-interface=\"%s\" reason=\"%s\"]\n",
 					ts, hostname, denyTag, srcAddr, srcPort, dstAddr, dstPort,
-					protoNameToID(e.Protocol), policyName(e),
+					eventProtocolID(e), policyName(e),
 					zoneName(e.InZoneName, e.InZone), zoneName(e.OutZoneName, e.OutZone),
 					appName, safeIface, logging.SanitizeEventFieldForDisplay(e.Reason))
 			} else {
 				fmt.Printf("%s %s RT_FLOW - %s [source-address=\"%s\" source-port=\"%s\" destination-address=\"%s\" destination-port=\"%s\" protocol-id=\"%s\" policy-name=\"%s\" source-zone-name=\"%s\" destination-zone-name=\"%s\" application=\"%s\" packet-incoming-interface=\"%s\"]\n",
 					ts, hostname, denyTag, srcAddr, srcPort, dstAddr, dstPort,
-					protoNameToID(e.Protocol), policyName(e),
+					eventProtocolID(e), policyName(e),
 					zoneName(e.InZoneName, e.InZone), zoneName(e.OutZoneName, e.OutZone),
 					appName, safeIface)
 			}
@@ -186,7 +187,7 @@ func (c *CLI) showSecurityLog(args []string) error {
 		case "SCREEN_DROP":
 			fmt.Printf("%s %s RT_IDS - RT_SCREEN_DROP [attack-name=\"%s\" source-address=\"%s\" destination-address=\"%s\" protocol-id=\"%s\" source-zone-name=\"%s\" action=\"%s\"]\n",
 				ts, hostname, e.ScreenCheck, srcAddr, dstAddr,
-				protoNameToID(e.Protocol), zoneName(e.InZoneName, e.InZone), e.Action)
+				eventProtocolID(e), zoneName(e.InZoneName, e.InZone), e.Action)
 
 		case "BOOTSTRAP_IMPORT_FAILED":
 			// #19942: dedicated non-flow rendering so bootstrap failures surface
@@ -199,13 +200,13 @@ func (c *CLI) showSecurityLog(args []string) error {
 			if e.Reason != "" {
 				fmt.Printf("%s %s RT_FLOW - %s [source-address=\"%s\" source-port=\"%s\" destination-address=\"%s\" destination-port=\"%s\" protocol-id=\"%s\" policy-name=\"%s\" source-zone-name=\"%s\" destination-zone-name=\"%s\" application=\"%s\" packet-incoming-interface=\"%s\" reason=\"%s\"]\n",
 					ts, hostname, e.Type, srcAddr, srcPort, dstAddr, dstPort,
-					protoNameToID(e.Protocol), policyName(e),
+					eventProtocolID(e), policyName(e),
 					zoneName(e.InZoneName, e.InZone), zoneName(e.OutZoneName, e.OutZone),
 					appName, safeIface, logging.SanitizeEventFieldForDisplay(e.Reason))
 			} else {
 				fmt.Printf("%s %s RT_FLOW - %s [source-address=\"%s\" source-port=\"%s\" destination-address=\"%s\" destination-port=\"%s\" protocol-id=\"%s\" policy-name=\"%s\" source-zone-name=\"%s\" destination-zone-name=\"%s\" application=\"%s\" packet-incoming-interface=\"%s\"]\n",
 					ts, hostname, e.Type, srcAddr, srcPort, dstAddr, dstPort,
-					protoNameToID(e.Protocol), policyName(e),
+					eventProtocolID(e), policyName(e),
 					zoneName(e.InZoneName, e.InZone), zoneName(e.OutZoneName, e.OutZone),
 					appName, safeIface)
 			}
@@ -216,6 +217,16 @@ func (c *CLI) showSecurityLog(args []string) error {
 		fmt.Println(notice)
 	}
 	return nil
+}
+
+// eventProtocolID renders an EventRecord's decimal IP protocol number for
+// `protocol-id="..."`, preferring the stored raw ProtocolNum and falling back
+// to protoNameToID for records that carry only the protocol name (#20470).
+func eventProtocolID(e logging.EventRecord) string {
+	if e.ProtocolNum != 0 {
+		return strconv.Itoa(int(e.ProtocolNum))
+	}
+	return protoNameToID(e.Protocol)
 }
 
 func (c *CLI) showSecurityAlarms(args []string) error {
