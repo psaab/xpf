@@ -10,7 +10,8 @@ use crate::afxdp::icmp_ptb::{
     build_frag_needed_v4, build_packet_too_big_v6, clamp_next_hop_mtu,
 };
 use crate::afxdp::neighbor_probe_budget::{NeighborProbeBudget, try_trigger_budgeted_kernel_probe};
-use crate::afxdp::{PROTO_ICMP, PROTO_ICMPV6, reject_icmp_reply_suppressed};
+use crate::afxdp::icmp::reject_icmp_reply_suppressed;
+use crate::afxdp::{PROTO_ICMP, PROTO_ICMPV6};
 use crate::lb::DnatHaMeta;
 use crate::lb::packet::LbPacketError;
 use std::net::IpAddr;

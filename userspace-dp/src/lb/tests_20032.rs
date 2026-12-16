@@ -240,7 +240,7 @@ fn icmpv4_frag_needed_dnat_snat_pat_rewrites_outer_dst_and_quoted_tuple_20032() 
         client_a,
         PROTO_TCP,
         443,
-        shared_sport,
+        50000,
         1400,
     );
     let q_off = 14 + 20 + 8;
@@ -258,7 +258,7 @@ fn icmpv4_frag_needed_dnat_snat_pat_rewrites_outer_dst_and_quoted_tuple_20032() 
         client_a,
         PROTO_TCP,
         443,
-        shared_sport,
+        50000,
         1400,
     );
     frag_outer_v4[14 + 6] |= 0x20; // MF = 1

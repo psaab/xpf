@@ -430,16 +430,16 @@ pub(crate) struct DnatForwardRecord {
 /// replacement incarnation installed under the same reverse key (#19858).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DnatReverseReceiptV4 {
-    key: DnatReverseKeyV4,
-    generation: u64,
+    pub(super) key: DnatReverseKeyV4,
+    pub(super) generation: u64,
 }
 
 /// Generation-bound receipt returned by `peek_reverse_v6` and consumed by
 /// `advance_reverse_v6` (#19858).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DnatReverseReceiptV6 {
-    key: DnatReverseKeyV6,
-    generation: u64,
+    pub(super) key: DnatReverseKeyV6,
+    pub(super) generation: u64,
 }
 
 /// Return-path translation result for IPv4 DNAT.

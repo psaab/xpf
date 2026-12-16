@@ -165,7 +165,7 @@ fn lb_metadata_from_meta(owner_rg_id: i32, ha_meta: DnatHaMeta) -> SessionMetada
         egress_zone: ha_meta.egress_zone,
         ingress_zone_check: 0,
         egress_zone_check: 0,
-        ingress_ifindex: ha_meta.ingress_ifindex,
+        ingress_ifindex: u32::try_from(ha_meta.ingress_ifindex).unwrap_or(0),
         ingress_vlan_id: ha_meta.ingress_vlan_id,
         forward_ingress_vlan_id: None,
         owner_rg_id,
@@ -983,9 +983,15 @@ impl LbDnatStore {
     }
 
     /// Retract a replicated IPv4 DNAT binding on HA Close/delete (#20173).
-    /// Fast path resolves via `fwd_v4`; if the lossy 4-way forward cache evicted
+    /// Fast path resolves in O(1) via `fwd_v4`; when `allow_shard_scan` is true
+    /// (confirmed `LbMode::Dnat` VIP) and the lossy 4-way forward cache evicted
     /// the hint, falls back to a read-first shard scan so reverse entries never leak.
-    pub(crate) fn remove_synced_forward_v4(&self, fwd_key: DnatForwardKeyV4) -> bool {
+    /// Non-VIP ordinary firewall deletes pass `allow_shard_scan = false` and stay O(1).
+    pub(crate) fn remove_synced_forward_v4(
+        &self,
+        fwd_key: DnatForwardKeyV4,
+        allow_shard_scan: bool,
+    ) -> bool {
         if let Some(table) = self.fwd_v4.get()
             && let Some((rkey, fwd_gen)) = table[fwd_key.bucket_idx()].read_match(fwd_key)
         {
@@ -1009,7 +1015,7 @@ impl LbDnatStore {
                 return true;
             }
         }
-        if !self.has_active_v4() {
+        if !allow_shard_scan || !self.has_active_v4() {
             return false;
         }
         for shard in self.shards_v4.iter() {
@@ -1048,7 +1054,11 @@ impl LbDnatStore {
     }
 
     /// Retract a replicated IPv6 DNAT binding on HA Close/delete (#20173).
-    pub(crate) fn remove_synced_forward_v6(&self, fwd_key: DnatForwardKeyV6) -> bool {
+    pub(crate) fn remove_synced_forward_v6(
+        &self,
+        fwd_key: DnatForwardKeyV6,
+        allow_shard_scan: bool,
+    ) -> bool {
         if let Some(table) = self.fwd_v6.get()
             && let Some((rkey, fwd_gen)) = table[fwd_key.bucket_idx()].read_match(fwd_key)
         {
@@ -1072,7 +1082,7 @@ impl LbDnatStore {
                 return true;
             }
         }
-        if !self.has_active_v6() {
+        if !allow_shard_scan || !self.has_active_v6() {
             return false;
         }
         for shard in self.shards_v6.iter() {
@@ -1135,7 +1145,7 @@ impl LbEngine {
         let ha_meta = DnatHaMeta {
             ingress_zone: entry.metadata.ingress_zone,
             egress_zone: entry.metadata.egress_zone,
-            ingress_ifindex: entry.metadata.ingress_ifindex,
+            ingress_ifindex: i32::try_from(entry.metadata.ingress_ifindex).unwrap_or(0),
             ingress_vlan_id: entry.metadata.ingress_vlan_id,
             egress_ifindex: entry.decision.resolution.egress_ifindex,
             tx_ifindex: entry.decision.resolution.tx_ifindex,
@@ -1260,27 +1270,60 @@ impl LbEngine {
     }
 
     /// Retract a replicated DNAT binding matching `key` on HA delete (#20173).
+    /// Non-VIP ordinary firewall session deletes check only the O(1) lock-free
+    /// `fwd_v4`/`fwd_v6` bucket (`allow_shard_scan = false`); the 256-shard
+    /// fallback scan runs ONLY when `(routing_domain, dst_ip, protocol, dst_port)`
+    /// matches a configured `LbMode::Dnat` VIP.
     pub(crate) fn remove_synced_dnat_session(&self, key: &SessionKey) -> bool {
+        let guard = self.load_table();
         match (key.src_ip, key.dst_ip) {
             (IpAddr::V4(client_ip), IpAddr::V4(vip_ip)) => {
-                self.dnat.remove_synced_forward_v4(DnatForwardKeyV4 {
-                    routing_domain: key.routing_domain,
-                    proto: key.protocol,
-                    client_ip: u32::from(client_ip),
-                    vip_ip: u32::from(vip_ip),
-                    client_port: key.src_port,
-                    vip_port: key.dst_port,
-                })
+                let allow_shard_scan = guard.as_deref().is_some_and(|table| {
+                    table
+                        .vips_v4
+                        .get(&VipKeyV4 {
+                            routing_domain: key.routing_domain,
+                            addr: vip_ip,
+                            proto: key.protocol,
+                            port: key.dst_port,
+                        })
+                        .is_some_and(|vip| vip.mode == LbMode::Dnat)
+                });
+                self.dnat.remove_synced_forward_v4(
+                    DnatForwardKeyV4 {
+                        routing_domain: key.routing_domain,
+                        proto: key.protocol,
+                        client_ip: u32::from(client_ip),
+                        vip_ip: u32::from(vip_ip),
+                        client_port: key.src_port,
+                        vip_port: key.dst_port,
+                    },
+                    allow_shard_scan,
+                )
             }
             (IpAddr::V6(client_ip), IpAddr::V6(vip_ip)) => {
-                self.dnat.remove_synced_forward_v6(DnatForwardKeyV6 {
-                    routing_domain: key.routing_domain,
-                    proto: key.protocol,
-                    client_ip: client_ip.octets(),
-                    vip_ip: vip_ip.octets(),
-                    client_port: key.src_port,
-                    vip_port: key.dst_port,
-                })
+                let allow_shard_scan = guard.as_deref().is_some_and(|table| {
+                    table
+                        .vips_v6
+                        .get(&VipKeyV6 {
+                            routing_domain: key.routing_domain,
+                            addr: vip_ip,
+                            proto: key.protocol,
+                            port: key.dst_port,
+                        })
+                        .is_some_and(|vip| vip.mode == LbMode::Dnat)
+                });
+                self.dnat.remove_synced_forward_v6(
+                    DnatForwardKeyV6 {
+                        routing_domain: key.routing_domain,
+                        proto: key.protocol,
+                        client_ip: client_ip.octets(),
+                        vip_ip: vip_ip.octets(),
+                        client_port: key.src_port,
+                        vip_port: key.dst_port,
+                    },
+                    allow_shard_scan,
+                )
             }
             _ => false,
         }

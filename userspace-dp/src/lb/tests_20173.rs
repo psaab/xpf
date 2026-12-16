@@ -413,9 +413,20 @@ fn dnat_ha_replication_survives_server_first_pat_remap_and_weight_change_v4_2017
             .is_none(),
         "4 colliding entries must have evicted target_fwd from the 4-way fwd_v4 bucket"
     );
+    // Non-VIP / allow_shard_scan=false must stay O(1) and NOT scan the 256 shards!
+    assert!(
+        !node2.dnat_store().remove_synced_forward_v4(target_fwd, false),
+        "allow_shard_scan=false must skip the 256-shard fallback scan"
+    );
+    let mut non_vip_key = delta_a_open.key.clone();
+    non_vip_key.dst_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 250));
+    assert!(
+        !node2.remove_synced_dnat_session(&non_vip_key),
+        "non-VIP ordinary firewall delete must stay O(1) and return false"
+    );
     assert!(
         node2.remove_synced_dnat_session(&delta_a_open.key),
-        "Close retraction must fall back to shard scan when 4-way fwd cache evicted hint"
+        "VIP Close retraction must fall back to shard scan when 4-way fwd cache evicted hint"
     );
     assert!(
         node2
