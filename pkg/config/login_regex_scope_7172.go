@@ -125,7 +125,7 @@ func (c CompiledLoginRegexes) AllowOutranksDeny(allowForm, denyForm string) bool
 	if !c.allowSet || !c.denySet {
 		return false
 	}
-	allowLen := longestMatchLen(c.allow, allowForm)
-	denyLen := longestMatchLen(c.deny, denyForm)
+	allowLen := c.allowLongestMatchLen(allowForm)
+	denyLen := c.denyLongestMatchLen(denyForm)
 	return allowLen >= 0 && denyLen >= 0 && allowLen > denyLen
 }

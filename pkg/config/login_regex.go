@@ -3,7 +3,9 @@ package config
 import (
 	"fmt"
 	"regexp"
+	"regexp/syntax"
 	"strings"
+	"unicode/utf8"
 )
 
 // Fine-grained `system login class` allow/deny regex evaluation (#7172).
@@ -100,13 +102,17 @@ var LoginRegexPlainFamily = LoginRegexFamily{
 type CompiledLoginRegexes struct {
 	family LoginRegexFamily
 
-	allow    *regexp.Regexp
-	allowSrc string
-	allowSet bool
+	allow         *regexp.Regexp
+	allowNoBegin  *regexp.Regexp
+	allowHasBegin bool
+	allowSrc      string
+	allowSet      bool
 
-	deny    *regexp.Regexp
-	denySrc string
-	denySet bool
+	deny         *regexp.Regexp
+	denyNoBegin  *regexp.Regexp
+	denyHasBegin bool
+	denySrc      string
+	denySet      bool
 
 	// pipeBoundary is set only by EvaluateFormsWithPipe for the single
 	// evaluation whose full form carries an output pipe. It is a per-call
@@ -142,7 +148,12 @@ func CompileLoginRegexes(
 			return CompiledLoginRegexes{}, fmt.Errorf(
 				"allow regex is not a valid POSIX extended regular expression: %w", err)
 		}
-		out.allow, out.allowSrc, out.allowSet = re, allow, true
+		noBegin, hasBegin, err := compileNoBeginPOSIX(re)
+		if err != nil {
+			return CompiledLoginRegexes{}, fmt.Errorf(
+				"allow regex cannot prepare non-start matcher: %w", err)
+		}
+		out.allow, out.allowNoBegin, out.allowHasBegin, out.allowSrc, out.allowSet = re, noBegin, hasBegin, allow, true
 	}
 	if denyPresent {
 		// NO EMPTY-PATTERN GUARD HERE, AND ITS ABSENCE IS THE POINT.
@@ -166,7 +177,12 @@ func CompileLoginRegexes(
 			return CompiledLoginRegexes{}, fmt.Errorf(
 				"deny regex is not a valid POSIX extended regular expression: %w", err)
 		}
-		out.deny, out.denySrc, out.denySet = re, deny, true
+		noBegin, hasBegin, err := compileNoBeginPOSIX(re)
+		if err != nil {
+			return CompiledLoginRegexes{}, fmt.Errorf(
+				"deny regex cannot prepare non-start matcher: %w", err)
+		}
+		out.deny, out.denyNoBegin, out.denyHasBegin, out.denySrc, out.denySet = re, noBegin, hasBegin, deny, true
 	}
 	return out, nil
 }
@@ -191,27 +207,269 @@ type LoginRegexDecision struct {
 // longestMatchLen returns the length of the longest substring `re` matches
 // anywhere in `s`, or -1 when it does not match.
 //
-// LONGEST MATCH ANYWHERE, not the leftmost one. CompilePOSIX gives Go
-// leftmost-longest semantics, but leftmost-longest is not globally longest:
-// `a|bbbb` against "a bbbb" matches "a" leftmost while "bbbb" is the longer
-// match. Junos's rule is about how much of the command a pattern accounts for,
-// so the longest match anywhere is the faithful reading.
+// LONGEST MATCH ANYWHERE, not the leftmost one and not only non-overlapping
+// matches (#20234). CompilePOSIX gives Go leftmost-longest semantics at each
+// match start, and FindAllStringIndex skips past each match's end — so an
+// earlier shorter match (`show security`) would consume the start of a longer
+// overlapping match (`security flow session`). Scanning every viable rune
+// start offset (pruning `^` anchors on non-start suffixes so `^` never falsely
+// matches mid-string) finds the true globally longest match anywhere in `s`.
 //
 // Zero is a legitimate return: an empty pattern matches an empty substring
 // everywhere. That is why the caller tests >= 0 rather than > 0 — an empty deny
 // MUST count as matching, since it is the "deny everything" spelling.
 func longestMatchLen(re *regexp.Regexp, s string) int {
-	locs := re.FindAllStringIndex(s, -1)
-	if locs == nil {
+	noBegin, hasBegin, err := compileNoBeginPOSIX(re)
+	if err != nil {
+		noBegin, hasBegin = re, false
+	}
+	return longestMatchLenCompiled(re, noBegin, hasBegin, s)
+}
+
+func (c CompiledLoginRegexes) allowLongestMatchLen(s string) int {
+	return longestMatchLenCompiled(c.allow, c.allowNoBegin, c.allowHasBegin, s)
+}
+
+func (c CompiledLoginRegexes) denyLongestMatchLen(s string) int {
+	return longestMatchLenCompiled(c.deny, c.denyNoBegin, c.denyHasBegin, s)
+}
+
+func longestMatchLenCompiled(re, reNoBegin *regexp.Regexp, hasBeginAnchor bool, s string) int {
+	loc := re.FindStringIndex(s)
+	if loc == nil {
 		return -1
 	}
-	best := -1
-	for _, loc := range locs {
-		if n := loc[1] - loc[0]; n > best {
+	best := loc[1] - loc[0]
+	if loc[0] >= len(s) {
+		return best
+	}
+	_, w := utf8.DecodeRuneInString(s[loc[0]:])
+	if w == 0 {
+		return best
+	}
+	pos := loc[0] + w
+	if len(s)-pos <= best {
+		return best
+	}
+
+	for pos < len(s) && len(s)-pos > best {
+		curRe := reNoBegin
+		if hasBeginAnchor && s[pos-1] == '\n' {
+			curRe = re
+		}
+		if curRe == nil {
+			nl := strings.IndexByte(s[pos:], '\n')
+			if nl < 0 {
+				break
+			}
+			pos += nl + 1
+			continue
+		}
+		sub := curRe.FindStringIndex(s[pos:])
+		if sub == nil {
+			if !hasBeginAnchor {
+				break
+			}
+			nl := strings.IndexByte(s[pos:], '\n')
+			if nl < 0 {
+				break
+			}
+			pos += nl + 1
+			continue
+		}
+		if hasBeginAnchor && curRe == reNoBegin && sub[0] > 0 {
+			if nl := strings.IndexByte(s[pos:pos+sub[0]], '\n'); nl >= 0 {
+				pos += nl + 1
+				continue
+			}
+		}
+		if n := sub[1] - sub[0]; n > best {
 			best = n
 		}
+		matchStart := pos + sub[0]
+		if matchStart >= len(s) {
+			break
+		}
+		_, rw := utf8.DecodeRuneInString(s[matchStart:])
+		if rw == 0 {
+			break
+		}
+		pos = matchStart + rw
 	}
 	return best
+}
+
+// compileNoBeginPOSIX returns a POSIX leftmost-longest equivalent of re with
+// start-reachable `^` begin-of-line assertions (and all begin-of-text
+// assertions) pruned to OpNoMatch so searching a non-start suffix s[pos:]
+// never falsely satisfies `^` at offset 0 while preserving `^` after a consumed
+// newline inside the match (#20234). Returns (re, false, nil) when re contains
+// no start-reachable begin anchor, or (nil, true, nil) when every alternative
+// requires a begin anchor at match start.
+func compileNoBeginPOSIX(re *regexp.Regexp) (*regexp.Regexp, bool, error) {
+	expr := re.String()
+	if !strings.ContainsRune(expr, '^') {
+		return re, false, nil
+	}
+	ast, err := syntax.Parse(expr, syntax.POSIX)
+	if err != nil {
+		return nil, false, err
+	}
+	pruned, changed := pruneBeginAnchorsPOSIX(ast, true)
+	if !changed {
+		return re, false, nil
+	}
+	if pruned.Op == syntax.OpNoMatch {
+		return nil, true, nil
+	}
+	re2, err := regexp.Compile(pruned.String())
+	if err != nil {
+		return nil, false, err
+	}
+	re2.Longest()
+	return re2, true, nil
+}
+
+func canMatchEmptyPOSIX(r *syntax.Regexp) bool {
+	switch r.Op {
+	case syntax.OpEmptyMatch, syntax.OpBeginLine, syntax.OpEndLine,
+		syntax.OpBeginText, syntax.OpEndText,
+		syntax.OpWordBoundary, syntax.OpNoWordBoundary,
+		syntax.OpStar, syntax.OpQuest:
+		return true
+	case syntax.OpLiteral:
+		return len(r.Rune) == 0
+	case syntax.OpRepeat:
+		return r.Min == 0 || canMatchEmptyPOSIX(r.Sub[0])
+	case syntax.OpCapture, syntax.OpPlus:
+		return canMatchEmptyPOSIX(r.Sub[0])
+	case syntax.OpConcat:
+		for _, s := range r.Sub {
+			if !canMatchEmptyPOSIX(s) {
+				return false
+			}
+		}
+		return true
+	case syntax.OpAlternate:
+		for _, s := range r.Sub {
+			if canMatchEmptyPOSIX(s) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func pruneBeginAnchorsPOSIX(r *syntax.Regexp, atStart bool) (*syntax.Regexp, bool) {
+	switch r.Op {
+	case syntax.OpBeginText:
+		return &syntax.Regexp{Op: syntax.OpNoMatch}, true
+	case syntax.OpBeginLine:
+		if !atStart {
+			return r, false
+		}
+		return &syntax.Regexp{Op: syntax.OpNoMatch}, true
+	case syntax.OpCapture:
+		sub, changed := pruneBeginAnchorsPOSIX(r.Sub[0], atStart)
+		if !changed {
+			return r, false
+		}
+		if sub.Op == syntax.OpNoMatch {
+			return sub, true
+		}
+		cp := *r
+		cp.Sub = []*syntax.Regexp{sub}
+		return &cp, true
+	case syntax.OpConcat:
+		changed := false
+		curAtStart := atStart
+		subs := make([]*syntax.Regexp, len(r.Sub))
+		for i, s := range r.Sub {
+			ns, ch := pruneBeginAnchorsPOSIX(s, curAtStart)
+			if ch {
+				changed = true
+			}
+			if ns.Op == syntax.OpNoMatch {
+				return &syntax.Regexp{Op: syntax.OpNoMatch}, true
+			}
+			subs[i] = ns
+			if curAtStart && !canMatchEmptyPOSIX(s) {
+				curAtStart = false
+			}
+		}
+		if !changed {
+			return r, false
+		}
+		cp := *r
+		cp.Sub = subs
+		return &cp, true
+	case syntax.OpAlternate:
+		changed := false
+		var kept []*syntax.Regexp
+		for _, s := range r.Sub {
+			ns, ch := pruneBeginAnchorsPOSIX(s, atStart)
+			if ch {
+				changed = true
+			}
+			if ns.Op == syntax.OpNoMatch {
+				continue
+			}
+			kept = append(kept, ns)
+		}
+		if !changed {
+			return r, false
+		}
+		switch len(kept) {
+		case 0:
+			return &syntax.Regexp{Op: syntax.OpNoMatch}, true
+		case 1:
+			return kept[0], true
+		default:
+			cp := *r
+			cp.Sub = kept
+			return &cp, true
+		}
+	case syntax.OpPlus:
+		sub, changed := pruneBeginAnchorsPOSIX(r.Sub[0], atStart)
+		if !changed {
+			return r, false
+		}
+		if sub.Op == syntax.OpNoMatch {
+			return sub, true
+		}
+		cp := *r
+		cp.Sub = []*syntax.Regexp{sub}
+		return &cp, true
+	case syntax.OpStar, syntax.OpQuest:
+		sub, changed := pruneBeginAnchorsPOSIX(r.Sub[0], atStart)
+		if !changed {
+			return r, false
+		}
+		if sub.Op == syntax.OpNoMatch {
+			return &syntax.Regexp{Op: syntax.OpEmptyMatch}, true
+		}
+		cp := *r
+		cp.Sub = []*syntax.Regexp{sub}
+		return &cp, true
+	case syntax.OpRepeat:
+		sub, changed := pruneBeginAnchorsPOSIX(r.Sub[0], atStart)
+		if !changed {
+			return r, false
+		}
+		if sub.Op == syntax.OpNoMatch {
+			if r.Min == 0 {
+				return &syntax.Regexp{Op: syntax.OpEmptyMatch}, true
+			}
+			return sub, true
+		}
+		cp := *r
+		cp.Sub = []*syntax.Regexp{sub}
+		return &cp, true
+	default:
+		return r, false
+	}
 }
 
 // Evaluate decides whether `command` is permitted.
@@ -394,10 +652,10 @@ func (c CompiledLoginRegexes) EvaluateForms(command, prefix string, more ...stri
 	denyingFormTier := false
 	denyingCoreTier := false
 	for _, f := range forms[1:] {
-		if c.denySet && longestMatchLen(c.deny, f) >= 0 && longestMatchLen(c.deny, coreOf(forms[0])) >= 0 {
+		if c.denySet && c.denyLongestMatchLen(f) >= 0 && c.denyLongestMatchLen(coreOf(forms[0])) >= 0 {
 			denyingFormTier = true
 		}
-		if c.denySet && longestMatchLen(c.deny, coreOf(f)) >= 0 && longestMatchLen(c.deny, coreOf(forms[0])) >= 0 {
+		if c.denySet && c.denyLongestMatchLen(coreOf(f)) >= 0 && c.denyLongestMatchLen(coreOf(forms[0])) >= 0 {
 			if c.evaluateForm(coreOf(forms[0])).Allowed {
 				continue
 			}
@@ -430,7 +688,7 @@ func (c CompiledLoginRegexes) EvaluateForms(command, prefix string, more ...stri
 			if c.pipeBoundary && !denyingCoreTier && !c.pipeOnlyDeny(forms[0]) {
 				saved := false
 				for _, f := range forms[1:] {
-					if c.allowSet && c.evaluateForm(coreOf(f)).Allowed && longestMatchLen(c.allow, coreOf(f)) >= 0 {
+					if c.allowSet && c.evaluateForm(coreOf(f)).Allowed && c.allowLongestMatchLen(coreOf(f)) >= 0 {
 						saved = true
 					}
 				}
@@ -445,7 +703,7 @@ func (c CompiledLoginRegexes) EvaluateForms(command, prefix string, more ...stri
 				if c.allowSet {
 					for _, f := range forms[1:] {
 						for _, tf := range forms[1:] {
-							if c.evaluateForm(coreOf(f)).Allowed && c.isCoreException(f, tf) && longestMatchLen(c.deny, coreOf(tf)) >= 0 {
+							if c.evaluateForm(coreOf(f)).Allowed && c.isCoreException(f, tf) && c.denyLongestMatchLen(coreOf(tf)) >= 0 {
 								saved = true
 							}
 						}
@@ -484,7 +742,7 @@ func (c CompiledLoginRegexes) EvaluateForms(command, prefix string, more ...stri
 		if c.pipeBoundary && !denyingCoreTier && !c.pipeOnlyDeny(forms[0]) {
 			saved := false
 			for _, f := range forms[1:] {
-				if c.allowSet && c.evaluateForm(coreOf(f)).Allowed && longestMatchLen(c.allow, coreOf(f)) >= 0 {
+				if c.allowSet && c.evaluateForm(coreOf(f)).Allowed && c.allowLongestMatchLen(coreOf(f)) >= 0 {
 					saved = true
 				}
 			}
@@ -525,7 +783,7 @@ func (c CompiledLoginRegexes) EvaluateForms(command, prefix string, more ...stri
 			if denyingCoreTier {
 				break
 			}
-			if c.allowSet && c.evaluateForm(coreOf(f)).Allowed && longestMatchLen(c.allow, coreOf(f)) >= 0 {
+			if c.allowSet && c.evaluateForm(coreOf(f)).Allowed && c.allowLongestMatchLen(coreOf(f)) >= 0 {
 				if verdicts[0].Allowed {
 					return verdicts[0]
 				}
@@ -670,7 +928,7 @@ func (c CompiledLoginRegexes) pipeOnlyDeny(form string) bool {
 	if core == form {
 		return false // no pipe text for the deny to live in
 	}
-	winLen := longestMatchLen(c.deny, form)
+	winLen := c.denyLongestMatchLen(form)
 	if winLen < 0 {
 		return false
 	}
@@ -705,8 +963,8 @@ func (c CompiledLoginRegexes) isCoreException(full, truncated string) bool {
 		return false
 	}
 	fullCore, truncCore := coreOf(full), coreOf(truncated)
-	denyTrunc := longestMatchLen(c.deny, truncCore)
-	allowFull := longestMatchLen(c.allow, fullCore)
+	denyTrunc := c.denyLongestMatchLen(truncCore)
+	allowFull := c.allowLongestMatchLen(fullCore)
 	if allowFull < 0 {
 		return false
 	}
@@ -721,7 +979,7 @@ func (c CompiledLoginRegexes) isCoreException(full, truncated string) bool {
 	if allowFull <= denyTrunc {
 		return false
 	}
-	if allowTrunc := longestMatchLen(c.allow, truncCore); allowTrunc >= denyTrunc {
+	if allowTrunc := c.allowLongestMatchLen(truncCore); allowTrunc >= denyTrunc {
 		return false
 	}
 	return true
@@ -770,7 +1028,7 @@ func (c CompiledLoginRegexes) BareVerdictFinal(bare string) bool {
 		return false
 	}
 	core := coreOf(bare)
-	denyLen := longestMatchLen(c.deny, core)
+	denyLen := c.denyLongestMatchLen(core)
 	if denyLen < 0 {
 		// The deny never reached this charge, so the denial is an
 		// allowlist miss by construction — an argued form matching
@@ -779,7 +1037,7 @@ func (c CompiledLoginRegexes) BareVerdictFinal(bare string) bool {
 	}
 	// Exception candidate iff the allow does not already cover the
 	// bare core at the vetoing deny's extent.
-	return longestMatchLen(c.allow, core) >= denyLen
+	return c.allowLongestMatchLen(core) >= denyLen
 }
 
 // evaluateForm decides a SINGLE form under the ordinary tiers. It is
@@ -789,10 +1047,10 @@ func (c CompiledLoginRegexes) BareVerdictFinal(bare string) bool {
 func (c CompiledLoginRegexes) evaluateForm(command string) LoginRegexDecision {
 	allowLen, denyLen := -1, -1
 	if c.allowSet {
-		allowLen = longestMatchLen(c.allow, command)
+		allowLen = c.allowLongestMatchLen(command)
 	}
 	if c.denySet {
-		denyLen = longestMatchLen(c.deny, command)
+		denyLen = c.denyLongestMatchLen(command)
 	}
 
 	// Both matched — the precedence tiers decide.
