@@ -74,6 +74,7 @@ DAEMON_RESTART_WAIT=30                      # max seconds for xpfd to restart
 
 PASS=0
 FAIL=0
+COST=0
 # #18614: a cell that could not be judged (the clock precondition's VOID). It
 # is neither a pass nor a fail, and a run with one exits 2, so a direct run is
 # as honest as the harness-result.sh row.
@@ -94,6 +95,9 @@ HA_CRASH_MAX_CONSECUTIVE_LOW_SEC="${HA_CRASH_MAX_CONSECUTIVE_LOW_SEC:-2}"
 
 info()  { echo "==> $*"; }
 pass()  { echo "  PASS  $*"; PASS=$((PASS + 1)); }
+# #20156: 3-10s TCP RTO straggler resume scored COST (counted as passed and
+# tracked as cells_cost for master-relative comparison, matching #18692).
+cost()  { echo "  COST  $*"; PASS=$((PASS + 1)); COST=$((COST + 1)); }
 fail()  { echo "  FAIL  $*"; FAIL=$((FAIL + 1)); ERRORS+=("$*"); }
 void()  { echo "  VOID  $*"; VOID=$((VOID + 1)); }
 
@@ -101,7 +105,9 @@ print_results() {
 	SUMMARY_PRINTED=1
 	echo
 	echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	echo "  HA crash test: $PASS passed, $FAIL failed"
+	local cost_suffix=""
+	(( ${COST:-0} > 0 )) && cost_suffix=", ${COST} cost"
+	echo "  HA crash test: $PASS passed, $FAIL failed${cost_suffix:-}"
 	echo "  (hard-stop + daemon-stop + ${CRASH_CYCLES} crash cycles)"
 	echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 
@@ -191,6 +197,7 @@ established_streams_recovered() {
 		"$epoch_before" "$epoch_after" || true)
 	case "$verdict" in
 	PASS\ *) pass "${phase}: ${verdict#PASS }" ;;
+	COST\ *) cost "${phase}: ${verdict#COST }" ;;
 	FAIL\ *) fail "${phase}: ${verdict#FAIL }" ;;
 	*)       fail "${phase}: established streams oracle returned unexpected verdict '${verdict:-<empty>}'" ;;
 	esac

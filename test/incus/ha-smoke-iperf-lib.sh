@@ -202,6 +202,7 @@ ha_crash_streams_log_verdict() {
 		"$event_epoch_before" "$event_epoch_after" <<'PY'
 import json
 import math
+import os
 import pathlib
 import re
 import statistics
@@ -720,28 +721,52 @@ def main() -> None:
             f"(telemetry ended at {last_end:.2f}s)"
         )
 
-    # 4. Per-stream resume strictly after event within recovery window.
-    resume_buckets = [
-        b for b in buckets
-        if resume_lo <= b[0] <= win_hi + _JITTER_TOL
-    ]
-    resumed = {
-        sid
-        for _, _, _, sm in resume_buckets
-        for sid, (_, _, bps) in sm.items()
-        if bps > zero_bps
-    }
+    # 4. Per-stream resume strictly after event: <= recovery_window (3s) is PASS,
+    #    (recovery_window, resume_fail_sec] (3-10s RTO straggler band, #18692/#20156)
+    #    is COST, and > resume_fail_sec (10s) or never resumed is FAIL.
+    try:
+        resume_fail_sec = float(os.environ.get("HA_CRASH_RESUME_FAIL_SEC", "10"))
+    except ValueError:
+        resume_fail_sec = 10.0
+    if not math.isfinite(resume_fail_sec) or resume_fail_sec < recovery_window:
+        resume_fail_sec = max(10.0, recovery_window)
+    fail_hi = max(
+        win_lo + resume_fail_sec,
+        (anchor if stop_found else nom_hi) + resume_fail_sec,
+    )
+    straggler_resume_start = {}
+    straggler_desc = []
     if judged_streams:
-        unresumed = sorted(judged_streams - resumed)
+        unresumed = []
+        for sid in sorted(judged_streams):
+            first_b = next(
+                (
+                    b for b in buckets
+                    if b[0] >= resume_lo
+                    and sid in b[3]
+                    and b[3][sid][2] > zero_bps
+                ),
+                None,
+            )
+            if first_b is None or first_b[0] > fail_hi + _JITTER_TOL:
+                unresumed.append(sid)
+            elif first_b[0] > win_hi + _JITTER_TOL:
+                straggler_resume_start[sid] = first_b[0]
+                lat = max(0.0, first_b[0] - anchor)
+                straggler_desc.append(f"s{sid} +{lat:.2f}s")
         if unresumed:
             reasons.append(
                 f"stream(s) {', '.join(map(str, unresumed))} did not resume within "
-                f"{recovery_window:g}s of event at {anchor:.2f}s"
+                f"{resume_fail_sec:g}s of event at {anchor:.2f}s"
             )
 
     # 5. Stretched intervals (capped inside [win_lo, win_hi] at max(1.5, max_low_sec)
     #    and outside at 1.5s), stream ID completeness across ALL outside intervals
     #    (pre- and post-event), and zero-interval budget outside [win_lo, win_hi].
+    #    For a stream that resumed inside the (recovery_window, resume_fail_sec]
+    #    RTO straggler band (#20156), its pre-resume backoff zeros before
+    #    straggler_resume_start[sid] are excused; any post-resume or non-straggler
+    #    zero interval outside [win_lo, win_hi] still counts and FAILS.
     max_in_window_dur = max(1.5, max_low_sec)
     stretched_in_window = []
     stretched_outside = []
@@ -765,6 +790,12 @@ def main() -> None:
                 )
         for sid, (_, _, bps) in sm.items():
             if bps <= zero_bps:
+                if (
+                    sid in straggler_resume_start
+                    and start >= win_lo - _JITTER_TOL
+                    and end <= straggler_resume_start[sid] + _JITTER_TOL
+                ):
+                    continue
                 outside_zero_count += 1
                 outside_zero_streams.add(sid)
 
@@ -818,12 +849,21 @@ def main() -> None:
         fail("established streams failed survival check: " + "; ".join(reasons))
 
     ids_text = ", ".join(map(str, sorted(before_streams)))
-    print(
-        f"PASS all {expected_streams}/{expected_streams} established streams ({ids_text}) "
-        f"survived takeover at {anchor:.2f}s ({outside_zero_count} zero interval(s) outside "
-        f"[{win_lo:.2f}, {win_hi:.2f}]s, limit {max_zero_outside}, max outage {longest_low_sec:.2f}s, "
-        f"latest {last_gbps:.2f} Gbps >= {min_gbps:g} Gbps)"
-    )
+    if straggler_desc:
+        print(
+            f"COST all {expected_streams}/{expected_streams} established streams ({ids_text}) "
+            f"survived takeover at {anchor:.2f}s with RTO straggler(s) ({', '.join(straggler_desc)}; "
+            f"resumed within {resume_fail_sec:g}s fail bound, >{recovery_window:g}s cost line; "
+            f"{outside_zero_count} non-straggler zero interval(s), max outage {longest_low_sec:.2f}s, "
+            f"latest {last_gbps:.2f} Gbps >= {min_gbps:g} Gbps)"
+        )
+    else:
+        print(
+            f"PASS all {expected_streams}/{expected_streams} established streams ({ids_text}) "
+            f"survived takeover at {anchor:.2f}s ({outside_zero_count} zero interval(s) outside "
+            f"[{win_lo:.2f}, {win_hi:.2f}]s, limit {max_zero_outside}, max outage {longest_low_sec:.2f}s, "
+            f"latest {last_gbps:.2f} Gbps >= {min_gbps:g} Gbps)"
+        )
 
 
 if __name__ == "__main__":

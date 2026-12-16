@@ -532,6 +532,71 @@ else
 	bad "real capture mutated stream 11 dead unexpected: $out"
 fi
 
+# #20156: 3-10s TCP RTO straggler band scored COST (aligned with #18692),
+# >10s or unresumed or post-resume stalls still FAIL.
+STRAGGLER_4S05="${SCRIPT_DIR}/failover-crash-straggler-4s05.jsonl"
+out=$(ha_crash_streams_log_verdict "$STRAGGLER_4S05" 8 0.5 54 3 0 2)
+if [[ "$out" == COST\ * && "$out" == *"s11"* ]]; then
+	ok "#20156 real capture failover-crash-straggler-4s05.jsonl scores COST (naming s11), not FAIL"
+else
+	bad "#20156 failover-crash-straggler-4s05.jsonl unexpected: $out"
+fi
+
+# Mutate 4s05 capture: stream 11 resumes at [62,63] (~8.06s, inside 10s) -> COST;
+# resumes at [65,66] (~11.06s, >10s) -> FAIL;
+# resumes at [57,58] (4s straggler) then stalls again at [70,71] (post-resume stall) -> FAIL.
+python3 - "$STRAGGLER_4S05" "$WORK/straggler-9s.jsonl" "$WORK/straggler-11s.jsonl" "$WORK/straggler-post-stall.jsonl" <<'PY'
+import json, pathlib, sys
+src_lines = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+
+def emit(dst, zero_fn):
+    out = []
+    for raw in src_lines:
+        ev = json.loads(raw)
+        if ev.get("event") == "interval":
+            d = ev["data"]
+            s = d["sum"]["start"]
+            for st in d["streams"]:
+                if st["socket"] == 11 and zero_fn(s):
+                    st["bits_per_second"] = 0
+            d["sum"]["bits_per_second"] = sum(st["bits_per_second"] for st in d["streams"])
+        out.append(json.dumps(ev))
+    pathlib.Path(dst).write_text("\n".join(out) + "\n", encoding="utf-8")
+
+emit(sys.argv[2], lambda s: 54.0 <= s < 62.0)   # resumes at [62,63] -> ~8.06s -> COST
+emit(sys.argv[3], lambda s: 54.0 <= s < 65.0)   # resumes at [65,66] -> ~11.06s -> FAIL
+emit(sys.argv[4], lambda s: 70.0 <= s < 71.0)   # resumes at [57,58] then stalls at [70,71] -> FAIL
+PY
+
+out=$(ha_crash_streams_log_verdict "$WORK/straggler-9s.jsonl" 8 0.5 54 3 0 2)
+if [[ "$out" == COST\ * && "$out" == *"s11"* ]]; then
+	ok "#20156 straggler resuming inside (3s, 10s] (~8s) scores COST"
+else
+	bad "#20156 ~8s straggler unexpected: $out"
+fi
+
+out=$(ha_crash_streams_log_verdict "$WORK/straggler-11s.jsonl" 8 0.5 54 3 0 2)
+if [[ "$out" == FAIL\ * && "$out" == *"did not resume within 10s"* ]]; then
+	ok "#20156 stream absent past 10s (~11s) still FAILS"
+else
+	bad "#20156 >10s stream unexpected: $out"
+fi
+
+out=$(ha_crash_streams_log_verdict "$WORK/straggler-post-stall.jsonl" 8 0.5 54 3 0 2)
+if [[ "$out" == FAIL\ * && "$out" == *"zero/stalled interval"* ]]; then
+	ok "#20156 straggler with unrelated post-resume stall still FAILS"
+else
+	bad "#20156 post-resume stall on straggler unexpected: $out"
+fi
+
+if grep -q 'COST\\ \*)' "${SCRIPT_DIR}/test-ha-crash.sh" &&
+	grep -Fq 'cost_suffix=", ${COST} cost"' "${SCRIPT_DIR}/test-ha-crash.sh" &&
+	grep -Fq 'passed, $FAIL failed${cost_suffix:-}' "${SCRIPT_DIR}/test-ha-crash.sh"; then
+	ok "#20156 test-ha-crash.sh wires COST verdicts into cost() and summary cells_cost"
+else
+	bad "#20156 test-ha-crash.sh missing COST handling in established_streams_recovered or print_results"
+fi
+
 # R3 regressions: stop_found==False with realistic >1.1s stop-RPC brackets,
 # long-RPC post-coverage guard, and in-window stretched-interval cap.
 make_json_fixture "$WORK/j-healthy-fast-ts.jsonl" healthy_fast_ts 10
