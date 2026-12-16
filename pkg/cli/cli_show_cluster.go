@@ -19,42 +19,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// fabricRedirectCounters captures global counters describing how many
-// packets traversed the fabric redirect path.
-type fabricRedirectCounters struct {
-	total uint64
-	fab0  uint64
-	fab1  uint64
-	zone  uint64
-	drops uint64
-}
-
-// readFabricRedirectCounters samples the dataplane fabric counters.
-// Returns (zeroed, false, nil) when the dataplane is not loaded. The third
-// value is the first global-counter read error (#3345) so the caller can
-// surface a degraded counter bridge instead of presenting clean zeros.
-func (c *CLI) readFabricRedirectCounters() (fabricRedirectCounters, bool, error) {
-	if !c.dataplaneLoaded() {
-		return fabricRedirectCounters{}, false, nil
-	}
-	telemetry := dataplane.TelemetryOf(c.dp)
-	var readErr error
-	read := func(index uint32) uint64 {
-		v, err := telemetry.GlobalCounter(index)
-		if err != nil && readErr == nil {
-			readErr = err
-		}
-		return v
-	}
-	return fabricRedirectCounters{
-		total: read(dataplane.GlobalCtrFabricRedirect),
-		fab0:  read(dataplane.GlobalCtrFabricRedirectFab0),
-		fab1:  read(dataplane.GlobalCtrFabricRedirectFab1),
-		zone:  read(dataplane.GlobalCtrFabricRedirectZone),
-		drops: read(dataplane.GlobalCtrFabricFwdDrop),
-	}, true, readErr
-}
-
 // showChassis shows hardware information (like Junos "show chassis hardware").
 
 func (c *CLI) showChassis(args []string) error {
@@ -329,21 +293,40 @@ func (c *CLI) appendDeltaSchemaWithheld() {
 }
 
 func (c *CLI) showChassisClusterFabricStatistics() error {
-	counters, ok, readErr := c.readFabricRedirectCounters()
-	if !ok {
+	if !c.dataplaneLoaded() {
 		fmt.Println("Dataplane not loaded")
 		return nil
 	}
 
-	fmt.Println("Fabric redirect statistics:")
-	if readErr != nil {
-		fmt.Printf("warning: fabric counter read failed (statistics may be incomplete): %v\n", readErr)
+	// #20554 (#17193 residual): use the shared ReadGlobalCounters snapshot so
+	// known-unsourced counters (ErrCounterNotPopulated, e.g.
+	// GlobalCtrFabricRedirect on userspace) render as "unavailable" without a
+	// false warning or fabricated 0, while genuine read errors warn and render
+	// the failing counter as "unavailable" without being masked by the sentinel.
+	snap := dataplane.ReadGlobalCounters(c.dp,
+		dataplane.GlobalCtrFabricRedirect,
+		dataplane.GlobalCtrFabricRedirectFab0,
+		dataplane.GlobalCtrFabricRedirectFab1,
+		dataplane.GlobalCtrFabricRedirectZone,
+		dataplane.GlobalCtrFabricFwdDrop,
+	)
+	line := func(label string, idx uint32) {
+		if v, ok := snap.Value(idx); ok {
+			fmt.Printf("    %-25s %d\n", label, v)
+			return
+		}
+		fmt.Printf("    %-25s %s\n", label, "unavailable")
 	}
-	fmt.Printf("    Total redirects:          %d\n", counters.total)
-	fmt.Printf("    fab0 redirects:           %d\n", counters.fab0)
-	fmt.Printf("    fab1 redirects:           %d\n", counters.fab1)
-	fmt.Printf("    Zone-encoded redirects:   %d\n", counters.zone)
-	fmt.Printf("    Redirect drops:           %d\n", counters.drops)
+
+	fmt.Println("Fabric redirect statistics:")
+	if snap.Err != nil {
+		fmt.Printf("warning: fabric counter read failed (statistics may be incomplete): %v\n", snap.Err)
+	}
+	line("Total redirects:", dataplane.GlobalCtrFabricRedirect)
+	line("fab0 redirects:", dataplane.GlobalCtrFabricRedirectFab0)
+	line("fab1 redirects:", dataplane.GlobalCtrFabricRedirectFab1)
+	line("Zone-encoded redirects:", dataplane.GlobalCtrFabricRedirectZone)
+	line("Redirect drops:", dataplane.GlobalCtrFabricFwdDrop)
 	fmt.Println()
 	fmt.Println("Note: XDP-redirected packets bypass AF_PACKET (tcpdump).")
 	fmt.Println("Use these counters or 'monitor interface <fab>' for fabric telemetry.")
