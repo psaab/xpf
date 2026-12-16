@@ -354,11 +354,13 @@ type ProcessStatus struct {
 	IntentionalStandby   bool              `json:"intentional_standby,omitempty"`
 	EntryPrograms        map[int]string    `json:"entry_programs,omitempty"`         // ifindex -> attached XDP program name
 	DegradedPathCounters map[string]uint64 `json:"degraded_path_counters,omitempty"` // reason_name -> count
-	// #16241: per-arm XDP dispatch hit counters (arm_name -> count),
+	// #16241/#20411: per-arm XDP dispatch hit counters (arm_name -> count),
 	// stamped by the manager from the pinned userspace_branch_stats map
 	// like DegradedPathCounters above. Skew-safe additive omitempty:
-	// old readers ignore it. Counting is TRACE-gated in the shim, so an
-	// absent field means tracing was off or no arm fired.
+	// old readers ignore it. Counting is TRACE-gated in the shim behind the
+	// process-lifetime XPF_DEBUG_XDP_TRACE=1 env flag (off by default to
+	// protect the hot path; also disables xpf_global_fast_transit_bypass_applies
+	// while active), so an absent field means tracing was off or no arm fired.
 	XDPBranchCounters map[string]uint64 `json:"xdp_branch_counters,omitempty"`
 	// #1636 option C: proactive-neighbor-warm telemetry. WarmDrops counts
 	// warm requests dropped because the bounded warmer queue was full

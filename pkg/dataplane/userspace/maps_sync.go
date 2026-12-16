@@ -421,6 +421,9 @@ func (m *Manager) programBootstrapMapsLocked(snapshot *ConfigSnapshot, cfg confi
 	if wgPortCount != 0 {
 		ctrlFlags |= userspaceCtrlFlagWgRx
 	}
+	if m.xdpTraceEnabledLocked() {
+		ctrlFlags |= userspaceCtrlFlagTrace
+	}
 	// Clamp the worker count before it feeds the ctrl fields and the
 	// heartbeat zero-init loop below (#4572). deriveUserspaceConfig
 	// already coerces workers<=0 -> 1 (capabilities.go), so the negative
@@ -717,6 +720,9 @@ func (m *Manager) blindFailClosedUserspaceCtrlLocked(
 	}
 	if cpuMap := m.bpfShim.Map(mapNameUserspaceCPUMap); cpuMap != nil {
 		disabled.Flags |= userspaceCtrlFlagCPUMap
+	}
+	if m.xdpTraceEnabledLocked() {
+		disabled.Flags |= userspaceCtrlFlagTrace
 	}
 
 	zero := uint32(0)

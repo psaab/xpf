@@ -48,6 +48,9 @@ func (m *Manager) helperCtrlFlagsLocked() (uint32, uint32, [config.MaxSteeredWir
 	if wgPortCount != 0 {
 		ctrlFlags |= userspaceCtrlFlagWgRx
 	}
+	if m.xdpTraceEnabledLocked() {
+		ctrlFlags |= userspaceCtrlFlagTrace
+	}
 	return ctrlFlags, wgPortCount, wgPorts
 }
 
