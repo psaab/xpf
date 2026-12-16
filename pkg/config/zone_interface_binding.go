@@ -134,24 +134,23 @@ func InterfaceZoneBindings(cfg *Config) map[string]InterfaceZoneBinding {
 			if rawRef == "" {
 				continue
 			}
-			canon := CanonicalInterfaceRowName(cfg, rawRef)
-			r := getAcc(canon)
 
-			// Only zones that participate in zoneInterfaceMembershipConflicts
-			// (healthy zones and locally poisoned zones) can trigger
-			// duplicate-membership quarantine; non-poisoned excluded zones
-			// (collision losers / reserved names) are skipped there and must
-			// never taint a healthy binding via bare-ref fan-down.
-			rawDup := false
+			// #20331: compute duplicate-membership quarantine PER EXPANDED
+			// logical key rather than collapsing any unit conflict onto the
+			// bare base row. Only zones that participate in
+			// zoneInterfaceMembershipConflicts (healthy zones and locally
+			// poisoned zones) can trigger duplicate-membership quarantine;
+			// non-poisoned excluded zones (collision losers / reserved names)
+			// are skipped there and must never taint a healthy binding via
+			// bare-ref fan-down.
 			if (!zoneExcluded || poisoned) && len(dupExclusions) > 0 {
 				for _, key := range zoneIfaceLogicalKeys(cfg, rawRef) {
 					if claimants, conflicted := dupExclusions[key]; conflicted {
-						rawDup = true
-						if r.dupClaimants == nil {
-							r.dupClaimants = append([]string(nil), claimants...)
-							r.dupReason = ZoneInterfaceQuarantineReason(cfg, zoneName, rawRef)
+						kr := getAcc(CanonicalInterfaceRowName(cfg, key))
+						if kr.dupClaimants == nil {
+							kr.dupClaimants = append([]string(nil), claimants...)
+							kr.dupReason = ZoneInterfaceQuarantineReason(cfg, zoneName, key)
 						}
-						break
 					}
 				}
 			}
@@ -170,15 +169,13 @@ func InterfaceZoneBindings(cfg *Config) map[string]InterfaceZoneBinding {
 				continue
 			}
 
-			if rawDup {
-				continue
-			}
-
-			// Fan healthy non-conflicted bare refs down to every configured
-			// logical unit row (matching InterfaceZoneMap / authoredZoneRefs)
-			// so a unit covered by a healthy bare ref does not fall back to a
-			// quarantined non-poisoned zone's claim on that unit.
+			// Fan healthy bare refs down to every uncontested configured logical
+			// unit row (matching InterfaceZoneMap / authoredZoneRefs), skipping
+			// only individual conflicted keys (#20331).
 			for _, key := range InterfaceUnitRefKeys(cfg, rawRef) {
+				if _, conflicted := dupExclusions[key]; conflicted {
+					continue
+				}
 				kr := getAcc(CanonicalInterfaceRowName(cfg, key))
 				if kr.boundZone == "" {
 					kr.boundZone = zoneName
