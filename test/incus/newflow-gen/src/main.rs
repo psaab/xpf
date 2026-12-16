@@ -137,6 +137,31 @@ fn thread_interval(rate: u64, threads: usize) -> Option<Duration> {
     Some(Duration::from_nanos(nanos as u64))
 }
 
+/// Return the sleep needed before firing attempt `n`, or `None` when the
+/// attempt's scheduled deadline reaches or passes `start + duration` (#20213).
+/// Bounding `due < start + duration` prevents workers from sleeping past offer
+/// stop and launching an extra boundary attempt after the offered window ends.
+fn pacing_sleep_before_attempt(
+    start: Instant,
+    duration: Duration,
+    interval: Duration,
+    n: u64,
+    now: Instant,
+) -> Option<Duration> {
+    let deadline = start + duration;
+    if now >= deadline {
+        return None;
+    }
+    let offset = interval
+        .checked_mul(u32::try_from(n).unwrap_or(u32::MAX))
+        .unwrap_or(Duration::MAX);
+    let due = start.checked_add(offset)?;
+    if due >= deadline {
+        return None;
+    }
+    Some(due.saturating_duration_since(now))
+}
+
 /// Effective achieved rate over a measured window.
 ///
 /// Clamps a zero/negative window to 0.0 rather than dividing: a report that
@@ -183,9 +208,21 @@ fn parse_close_mode(s: &str) -> Result<CloseMode, String> {
 /// Render the run report. Kept separate from the run loop so its shape is
 /// testable without opening a socket — the harness parses this, so a silent
 /// schema drift would break collection in the lab rather than in CI.
+#[cfg(test)]
 fn render_report(
     c: &Counters,
     elapsed: Duration,
+    offered_rate: u64,
+    threads: usize,
+    close: CloseMode,
+) -> String {
+    render_report_with_offer(c, elapsed, elapsed, offered_rate, threads, close)
+}
+
+fn render_report_with_offer(
+    c: &Counters,
+    elapsed: Duration,
+    offer_elapsed: Duration,
     offered_rate: u64,
     threads: usize,
     close: CloseMode,
@@ -198,6 +235,7 @@ fn render_report(
     format!(
         "{{\"schema\":\"newflow-gen/v1\",\
          \"elapsed_s\":{:.3},\
+         \"offer_elapsed_s\":{:.3},\
          \"threads\":{},\
          \"close\":\"{}\",\
          \"offered_rate\":{},\
@@ -209,6 +247,7 @@ fn render_report(
          \"established_per_sec\":{:.1},\
          \"attempted_per_sec\":{:.1}}}",
         elapsed.as_secs_f64(),
+        offer_elapsed.as_secs_f64(),
         threads,
         match close {
             CloseMode::Rst => "rst",
@@ -303,16 +342,19 @@ fn run_client(cfg: ClientConfig) -> i32 {
             let start = Instant::now();
             while !stop.load(Ordering::Relaxed) {
                 if let Some(iv) = interval {
-                    // Absolute-deadline pacing: sleeping `iv` per iteration
-                    // would let the connect latency accumulate and quietly
-                    // under-offer. Deriving the deadline from the start
-                    // instant keeps the offered rate honest, and a run that
-                    // has fallen behind simply does not sleep (it never
-                    // "catches up" with an unbounded burst).
-                    let due = start + iv * (n as u32).min(u32::MAX);
-                    let now = Instant::now();
-                    if due > now {
-                        thread::sleep(due - now);
+                    // Absolute-deadline pacing bounded to the offer window (#20213):
+                    // never sleep past `start + cfg.duration` or fire a boundary
+                    // attempt after `stop` flips.
+                    let Some(wait) =
+                        pacing_sleep_before_attempt(start, cfg.duration, iv, n, Instant::now())
+                    else {
+                        break;
+                    };
+                    if !wait.is_zero() {
+                        thread::sleep(wait);
+                    }
+                    if stop.load(Ordering::Relaxed) || Instant::now() >= start + cfg.duration {
+                        break;
                     }
                 }
                 let port = dst_port_for(cfg.dst_port_low, cfg.dst_port_high, idx, n);
@@ -339,12 +381,20 @@ fn run_client(cfg: ClientConfig) -> i32 {
     let start = Instant::now();
     thread::sleep(cfg.duration);
     stop.store(true, Ordering::Relaxed);
+    let offer_elapsed = start.elapsed();
     for h in handles {
         let _ = h.join();
     }
     let elapsed = start.elapsed();
 
-    let report = render_report(&counters, elapsed, cfg.rate, cfg.threads, cfg.close);
+    let report = render_report_with_offer(
+        &counters,
+        elapsed,
+        offer_elapsed,
+        cfg.rate,
+        cfg.threads,
+        cfg.close,
+    );
     println!("{report}");
     let _ = std::io::stdout().flush();
 
@@ -674,5 +724,44 @@ mod tests {
             "a zero window must report 0.0, not inf: {out}"
         );
         assert!(out.contains("\"close\":\"fin\""));
+    }
+
+    #[test]
+    fn pacing_bounds_extra_attempt_at_duration_boundary() {
+        let start = Instant::now();
+        let duration = Duration::from_secs(10);
+        let iv = Duration::from_secs(1);
+        // n=0 starts immediately inside the window.
+        assert_eq!(
+            pacing_sleep_before_attempt(start, duration, iv, 0, start),
+            Some(Duration::ZERO)
+        );
+        // n=5 at t=4.2s sleeps 0.8s.
+        assert_eq!(
+            pacing_sleep_before_attempt(
+                start,
+                duration,
+                iv,
+                5,
+                start + Duration::from_millis(4_200),
+            ),
+            Some(Duration::from_millis(800))
+        );
+        // n=10 has due == start + duration -> refused, no boundary extra attempt.
+        assert_eq!(
+            pacing_sleep_before_attempt(
+                start,
+                duration,
+                iv,
+                10,
+                start + Duration::from_millis(9_500),
+            ),
+            None
+        );
+        // Already past deadline -> refused regardless of n.
+        assert_eq!(
+            pacing_sleep_before_attempt(start, duration, iv, 1, start + duration),
+            None
+        );
     }
 }

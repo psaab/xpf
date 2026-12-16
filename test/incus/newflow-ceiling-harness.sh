@@ -307,18 +307,22 @@ PY
     # different question — "did the generator run at all" — and must never
     # degrade to 0, because a silent 0 would disable the underdrive gate from
     # the other side.
-    # shellcheck disable=SC2034  # `offered` is deliberately WRITE-ONLY: the
-    # value is not used, the EXIT STATUS is. The python snippet raises when the
-    # generator reported no established connections, which is what refuses the
-    # cell; capturing stdout keeps the parse and the liveness check in one
-    # place. Named rather than assigned to `_` so the reason survives.
-    if ! offered="$(python3 -c '
+    # Parse the generator report for both liveness (`established_per_sec > 0`)
+    # and the generator's own traffic interval (`offer_elapsed_s` / `elapsed_s`),
+    # excluding outer `incus exec` / `incus list` / startup overhead (#20213).
+    if ! gen_elapsed_s="$(python3 -c '
 import json, sys
 d = json.load(open(sys.argv[1]))
 v = float(d["established_per_sec"])
 if v <= 0:
     raise SystemExit("generator established no connections")
-print(v)
+tw = d.get("offer_elapsed_s")
+if tw is None:
+    tw = d.get("elapsed_s")
+tw = float(tw)
+if tw <= 0:
+    raise SystemExit("generator reported non-positive traffic window")
+print(f"{tw:.6f}")
 ' "$cell/generator.json")"; then
         echo "  generator report unparseable or reported zero established" \
              "connections — cell refused, see $cell/generator.json" >&2
@@ -326,12 +330,15 @@ print(v)
         continue
     fi
 
-    # `$rate` is what we asked for; "$offered" above is only the liveness check.
+    # `$rate` is what we asked for; `$gen_elapsed_s` is the generator's own
+    # traffic window (excluding outer incus orchestration latency, #20213).
     python3 "$ANALYZER" "$cell/before.json" "$cell/after.json" \
-        --offered-rate "$rate" --json > "$cell/analysis.json"
+        --offered-rate "$rate" --traffic-window "$gen_elapsed_s" \
+        --json > "$cell/analysis.json"
     cell_rc=$?
     python3 "$ANALYZER" "$cell/before.json" "$cell/after.json" \
-        --offered-rate "$rate" | tee "$cell/analysis.txt"
+        --offered-rate "$rate" --traffic-window "$gen_elapsed_s" \
+        | tee "$cell/analysis.txt"
     [[ $cell_rc -eq 0 ]] || overall_rc=$cell_rc
 done
 

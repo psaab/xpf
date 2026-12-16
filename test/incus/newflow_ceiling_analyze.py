@@ -69,6 +69,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from dataclasses import dataclass, field
@@ -309,6 +310,7 @@ def analyze(
     after: Mapping,
     *,
     offered_flows_per_sec: Optional[float] = None,
+    traffic_window_s: Optional[float] = None,
     saturation_ratio: float = DEFAULT_SATURATION_RATIO,
     queue_depth_backlog: float = DEFAULT_QUEUE_DEPTH_BACKLOG,
     min_window_s: float = DEFAULT_MIN_WINDOW_S,
@@ -365,17 +367,42 @@ def analyze(
             ],
         )
 
-    elapsed = float(after["t"]) - float(before["t"])
+    wall_elapsed = float(after["t"]) - float(before["t"])
 
     # --- structural validity ------------------------------------------------
     # Checked before any rate is computed, so an invalid run never gets to
     # print a plausible-looking number.
-    if elapsed <= 0:
+    if not math.isfinite(wall_elapsed) or wall_elapsed <= 0:
         return Analysis(
             verdict=INVALID,
-            reasons=[f"non-positive measurement window ({elapsed:.3f}s)"],
-            elapsed_s=elapsed,
+            reasons=[f"non-positive measurement window ({wall_elapsed:.3f}s)"],
+            elapsed_s=wall_elapsed if math.isfinite(wall_elapsed) else 0.0,
         )
+
+    # #20213: when the caller supplies the generator's own traffic interval
+    # (`--traffic-window`, from generator.json `offer_elapsed_s` / `elapsed_s`),
+    # use that interval for both `new_flows_per_sec` and `accept_ratio` so
+    # outer `incus exec` / startup / teardown overhead does not dilute the
+    # denominator and flip a perfect-acceptance run to INCONCLUSIVE.
+    if traffic_window_s is not None:
+        if not math.isfinite(traffic_window_s) or traffic_window_s <= 0:
+            return Analysis(
+                verdict=INVALID,
+                reasons=[f"non-finite or non-positive traffic window ({traffic_window_s!r})"],
+                elapsed_s=traffic_window_s if math.isfinite(traffic_window_s) else 0.0,
+            )
+        if traffic_window_s > wall_elapsed + 1.0:
+            return Analysis(
+                verdict=INVALID,
+                reasons=[
+                    f"traffic window ({traffic_window_s:.3f}s) exceeds outer "
+                    f"snapshot window ({wall_elapsed:.3f}s) by more than 1s"
+                ],
+                elapsed_s=traffic_window_s,
+            )
+        elapsed = float(traffic_window_s)
+    else:
+        elapsed = wall_elapsed
 
     before_pid = before["helper_pid"]
     after_pid = after["helper_pid"]
@@ -792,6 +819,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=None,
         help="generator-reported offered new flows/sec, if known",
     )
+    p.add_argument(
+        "--traffic-window",
+        type=float,
+        default=None,
+        help="generator-measured traffic interval in seconds (excludes incus exec overhead, #20213)",
+    )
     p.add_argument("--saturation-ratio", type=float, default=DEFAULT_SATURATION_RATIO)
     p.add_argument("--queue-depth-backlog", type=float, default=DEFAULT_QUEUE_DEPTH_BACKLOG)
     p.add_argument("--min-window", type=float, default=DEFAULT_MIN_WINDOW_S)
@@ -810,6 +843,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         before,
         after,
         offered_flows_per_sec=args.offered_rate,
+        traffic_window_s=args.traffic_window,
         saturation_ratio=args.saturation_ratio,
         queue_depth_backlog=args.queue_depth_backlog,
         min_window_s=args.min_window,

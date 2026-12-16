@@ -1011,6 +1011,57 @@ class ScrapeParsing(unittest.TestCase):
         # No counter moved besides allocations, so no site can be saturated.
         self.assertEqual(a.culprits, [])
 
+    def test_traffic_window_excludes_outer_orchestration_delay_20213(self):
+        """#20213: added incus-exec/startup delay must not dilute accept_ratio or rate."""
+        rate = 10_000.0
+        duration = 10.0
+        installs = int(rate * duration)
+        # Outer wall-clock snapshot window includes 1.5s of incus list + startup overhead
+        # (11.5s total vs 10.0s actual traffic window): without --traffic-window,
+        # accept_ratio drops to 10/11.5 = 0.8696 (< 0.95 -> false INCONCLUSIVE).
+        before = snap(100.0, allocations=0, workers=six_even_workers(0))
+        after = snap(111.5, allocations=installs, workers=six_even_workers(installs))
+
+        naive = analyze(before, after, offered_flows_per_sec=rate)
+        self.assertEqual(naive.verdict, INCONCLUSIVE)
+
+        aligned = analyze(
+            before,
+            after,
+            offered_flows_per_sec=rate,
+            traffic_window_s=duration,
+        )
+        self.assertEqual(aligned.verdict, VALID, aligned.reasons)
+        self.assertAlmostEqual(aligned.elapsed_s, duration, places=6)
+        self.assertAlmostEqual(aligned.new_flows_per_sec, rate, places=3)
+        self.assertAlmostEqual(aligned.accept_ratio, 1.0, places=6)
+
+        # Adding even more outer orchestration delay (e.g. +5s) must not move accept_ratio.
+        after_more_delay = snap(116.5, allocations=installs, workers=six_even_workers(installs))
+        aligned_more = analyze(
+            before,
+            after_more_delay,
+            offered_flows_per_sec=rate,
+            traffic_window_s=duration,
+        )
+        self.assertEqual(aligned_more.verdict, VALID, aligned_more.reasons)
+        self.assertAlmostEqual(aligned_more.accept_ratio, aligned.accept_ratio, places=9)
+        self.assertAlmostEqual(aligned_more.new_flows_per_sec, aligned.new_flows_per_sec, places=9)
+
+    def test_traffic_window_invalid_bounds_refused_20213(self):
+        before = snap(100.0, allocations=0, workers=six_even_workers(0))
+        after = snap(110.0, allocations=10_000, workers=six_even_workers(10_000))
+        non_pos = analyze(before, after, offered_flows_per_sec=1000.0, traffic_window_s=0.0)
+        self.assertEqual(non_pos.verdict, INVALID)
+        too_large = analyze(before, after, offered_flows_per_sec=1000.0, traffic_window_s=15.0)
+        self.assertEqual(too_large.verdict, INVALID)
+        nan_tw = analyze(before, after, offered_flows_per_sec=1000.0, traffic_window_s=float("nan"))
+        self.assertEqual(nan_tw.verdict, INVALID)
+        inf_tw = analyze(before, after, offered_flows_per_sec=1000.0, traffic_window_s=float("inf"))
+        self.assertEqual(inf_tw.verdict, INVALID)
+        ninf_tw = analyze(before, after, offered_flows_per_sec=1000.0, traffic_window_s=float("-inf"))
+        self.assertEqual(ninf_tw.verdict, INVALID)
+
 
 if __name__ == "__main__":
     unittest.main()
