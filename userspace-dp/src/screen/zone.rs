@@ -33,12 +33,29 @@ use super::dst_ttl_map::BoundedDstTtlMap;
 
 use super::packet::{PROTO_ICMP, PROTO_ICMPV6, PROTO_UDP, ScreenPacketInfo, ScreenProfile};
 use super::rate::{RateCounter, TokenBucket};
-use super::syn_rate::SynRateSketch;
+use super::syn_rate::{SRC_COLS, SynRateSketch};
 use super::syncookie::{SynCookieCodec, SynCookieZoneTag, syn_cookie_zone_tag};
 
 /// #14635/#20061 secondary zone-wide SYN ceiling multiplier (#4112), enforced
 /// in both cookie-ON (mint challenge) and cookie-OFF (drop) modes.
 const SYN_SECONDARY_CEILING_MULT: u32 = 8;
+
+/// #20062: maximum admitted SYN/s through `syn_src_sketch` in cookie-ON mode
+/// before excess spread traffic converts to recoverable SYN-cookie challenges
+/// instead of saturating the 4x2048 all-row source sketch and hard-dropping
+/// unrelated clean sources. A single flooding source only commits up to `S`
+/// tokens/sec (rejected repeats do not commit), so normal single-source trips
+/// continue to hard-drop as `DropSrc`.
+#[inline]
+fn syn_src_saturation_ceiling(src_threshold: u32) -> u32 {
+    match src_threshold {
+        0 => 0,
+        1 => 16,
+        2 => 128,
+        3 => 288,
+        s => ((SRC_COLS / 16) as u32).saturating_mul(s),
+    }
+}
 
 /// #4112: multiplier for the per-zone ICMP/UDP flood aggregate SECONDARY
 /// ceiling. Junos measures the ICMP/UDP flood rate PER DESTINATION, so the
@@ -93,6 +110,12 @@ pub(super) struct ZoneScreenState {
     /// #14635/#20282 PRIMARY per-(dst,port) cookie-OFF token-bucket drop sketch.
     /// `Some` iff `syn_flood_threshold > 0 && !syn_cookie`.
     pub(super) syn_off_attack_sketch: Option<SynRateSketch<TokenBucket>>,
+    /// #20062: admitted-load guard for `syn_src_sketch` in cookie-ON mode.
+    /// Charged ONLY when `syn_src_sketch` admits a SYN; once the distinct-source
+    /// spread approaches saturation of `SRC_COLS`, excess SYNs convert to
+    /// recoverable SYN-cookie challenges instead of draining the sketch and
+    /// hard-dropping clean sources.
+    syn_src_saturation_bucket: TokenBucket,
     /// #14635/#20061 SECONDARY zone-wide ceiling (8x threshold), counts only
     /// per-dst admitted packets in both cookie-ON and cookie-OFF modes.
     syn_zone_bucket: TokenBucket,
@@ -230,6 +253,7 @@ impl ZoneScreenState {
             udp_counter: TokenBucket::default(),
             syn_attack_sketch,
             syn_off_attack_sketch,
+            syn_src_saturation_bucket: TokenBucket::default(),
             syn_zone_bucket: TokenBucket::default(),
             icmp_dst_sketch,
             udp_dst_sketch,
@@ -672,11 +696,32 @@ impl ZoneScreenState {
             && !validated_client
             && !cookie_active
             && let Some(sketch) = self.syn_src_sketch.as_mut()
-            && sketch.increment(&pkt.src_ip, now_ns, syn_src_threshold)
         {
-            return SynFloodGate::DropSrc {
-                alarm: alarm_raised,
-            };
+            if syn_cookie && !alarm_without_drop {
+                let sat_ceiling = syn_src_saturation_ceiling(syn_src_threshold);
+                if !self
+                    .syn_src_saturation_bucket
+                    .prepare_admit(now_ns, sat_ceiling)
+                {
+                    if !cookie_activation_allowed {
+                        return SynFloodGate::DropAggregate;
+                    }
+                    if !codec_available {
+                        return SynFloodGate::DropCookieUnavailable;
+                    }
+                    return SynFloodGate::MintChallenge;
+                }
+                if sketch.increment(&pkt.src_ip, now_ns, syn_src_threshold) {
+                    return SynFloodGate::DropSrc {
+                        alarm: alarm_raised,
+                    };
+                }
+                self.syn_src_saturation_bucket.commit_admit();
+            } else if sketch.increment(&pkt.src_ip, now_ns, syn_src_threshold) {
+                return SynFloodGate::DropSrc {
+                    alarm: alarm_raised,
+                };
+            }
         }
         SynFloodGate::Admit {
             alarm: alarm_raised,
