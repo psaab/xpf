@@ -812,7 +812,9 @@ type mgmtRouteReconciler interface {
 // management VRF table that are not in the desired destination-key set. It lists
 // both address families (RouteListFiltered is per-family) scoped to
 // table+protocol so operator/kernel routes are never considered. ESRCH (the
-// route is already gone) is tolerated; any other delete error is surfaced.
+// route is already gone) is tolerated; route-listing errors (#20546) and any
+// other delete error are joined and surfaced while continuing the other family
+// so management-route retry debt remains owed.
 func (d *Daemon) reconcileMgmtVRFRouteDeletes(nlh mgmtRouteReconciler, tableID int, applied map[string]struct{}) error {
 	var errs []error
 	for _, family := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
@@ -823,6 +825,7 @@ func (d *Daemon) reconcileMgmtVRFRouteDeletes(nlh mgmtRouteReconciler, tableID i
 		if err != nil {
 			slog.Warn("mgmt VRF route: failed to list routes for reconcile",
 				"family", family, "table", tableID, "err", err)
+			errs = append(errs, fmt.Errorf("mgmt VRF route list family %d table %d: %w", family, tableID, err))
 			continue
 		}
 		for _, rt := range mgmtVRFRoutesToDelete(current, applied, family) {
