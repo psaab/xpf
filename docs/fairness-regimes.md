@@ -199,17 +199,37 @@ The natural question is "the NIC supports flow steering — can we
 just steer flows one-per-queue?" It has two answers, measured
 separately. No *static* rule set beats the RSS floor for uncoordinated
 ephemeral source ports (#1649, below).
-Re-placing *established* flows does beat it at HEAD (#9488, "Re-placement
-measured at HEAD" below), but an established-flow move is **not safe at HEAD**
-without the unlanded #1749 barriered ownership-transfer protocol. For example,
-if both directions are moved to one new worker (or a one-way flow is moved),
-the old owner's GC can emit Close, remove shared state, and broadcast
-`DeleteSynced` to the new worker's `WorkerLocalImport` replica (#9778; full
-code-cited analysis in [`log/9778.md`](log/9778.md)). The standing #1765
-forbidden verdict therefore stands on lifecycle-safety grounds, not on the
-obsolete claim that placement cannot help. This is a session-ownership
-failure, not a per-queue UMEM freeing failure; cross-queue `XDP_REDIRECT`
-remains separately forbidden by the queue-bound AF_XDP check.
+Re-placing *established* flows does beat the RSS floor (#9488, "Re-placement
+measured at HEAD" below) and is now **shipped and enabled by default** via
+the daemon's hardware `SIOCETHTOOL` ntuple elephant-flow RX-ring balancer
+(`pkg/daemon/flow_steering.go`, invoked beside RSS indirection in
+`pkg/daemon/daemon_apply_tail.go`). It activates on multi-worker userspace-dp
+deployments (`workers > 1`) across capability-probed `UserspaceBoundLinuxInterfaces`
+whenever RSS indirection is enabled; there is no separate knob — operators
+disable both RSS reshaping and hardware flow-steering (and purge all
+daemon-managed ntuple rules) with
+`set system dataplane rss-indirection disable`. The balancer moves exact
+5-tuple IPv4/IPv6 TCP and UDP (`tcp4`/`tcp6`/`udp4`/`udp6`, non-zero ports)
+forwarded transit elephant flows (>= 50 Mbps), caps daemon-managed rules at
+128 per interface, and deletes only daemon-owned rules on flow GC,
+ineffective-rule eviction, interface unbind, kill switch, or bounded shutdown
+(`#19108`).
+
+**Lifecycle-safety boundary (superseding the blanket #1765/#9778 verdict):**
+The earlier #1765/#9778 analysis (`log/9778.md`) predated cross-worker
+sibling keepalive and counter merge. At current HEAD, established
+bidirectional TCP flows (`#16223`/`#18722`/`#18742` node-served evidence,
+`#19318` sibling counter merge) and established locally-owned bidirectional
+non-TCP flows (`#19300`, `userspace-dp/src/session/non_tcp_sibling.rs` wired
+in `userspace-dp/src/session/expire.rs`) refresh or retain the originating
+owner from sibling packet timestamps on forwarding nodes. **Remaining
+ownership limits:** the `#1749` barriered ownership-transfer protocol remains
+unlanded, `WorkerLocalImport` replicas still do not promote to cleanup owner,
+and purely one-way / unestablished non-TCP flows (which never set
+`shared_established`) are outside `#19300`'s keepalive guard and remain
+exposed to the `#9778` stale-owner GC interleaving if moved off their
+originating worker. Cross-queue `XDP_REDIRECT` remains separately forbidden
+by the queue-bound AF_XDP / per-queue UMEM check.
 
 - **#1649's findings** (verbatim ethtool evidence in issue #1649, research plan at commit
   `36fcd1b8`):
@@ -239,14 +259,17 @@ remains separately forbidden by the queue-bound AF_XDP check.
   dependence** — steering each new flow *away from* already-occupied
   queues. The SYN is RSS-placed before any exact rule can exist (the
   ephemeral port is unknowable in advance), so any occupancy-aware
-  correction *moves an established flow*. #1765's forbidden verdict remains
-  **because the established-flow move is unsafe at HEAD**: when both
-  directions move (or the flow is one-way), the old owner's GC can emit Close,
-  remove the shared session, and broadcast `DeleteSynced` to the new worker's
-  replica. #9778's analysis cites the exact interleaving and shows that
-  per-queue UMEM ownership is not the ntuple hazard; the barriered #1749
-  protocol is unlanded. The measurement below shows the move *works*; it says
-  nothing about whether it is safe.
+  correction *moves an established flow*. The daemon's default-on
+  `SIOCETHTOOL` ntuple balancer (`pkg/daemon/flow_steering.go`) now performs
+  that reactive re-placement for >= 50 Mbps IPv4/IPv6 TCP/UDP elephant flows,
+  relying on `WorkerLocalImport` replication plus TCP/non-TCP cross-worker
+  sibling keepalive (`#16223`/`#18722`/`#18742`/`#19300`) and sibling counter
+  merge (`#19318`) for established bidirectional flows; the historical
+  `#1765`/`#9778` lifecycle hazard still bounds purely one-way / unestablished
+  non-TCP flows (and `#1749` barriered ownership transfer remains unlanded),
+  while per-queue UMEM ownership continues to forbid cross-queue
+  `XDP_REDIRECT` rather than ntuple steering. The `#9488` measurement below
+  remains the manual baseline demonstrating the forwarding win.
 
 Two external reviewers (Codex + Antigravity) independently
 reproduced the Monte-Carlo, and that half of #1649's kill stands.

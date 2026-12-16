@@ -2822,6 +2822,48 @@ itself is reachable from a test with injected backends — #7619 was a
 missing CALL, not a broken function, and a test that only exercises the
 leaf cannot see it.
 
+### Hardware ntuple elephant-flow RX-ring balancer
+
+`flow_steering.go` and `flow_steering_ioctl.go` implement a daemon-owned
+native Linux `SIOCETHTOOL` ntuple elephant-flow balancer for multi-worker
+userspace-dp interfaces (`reconcileFlowSteering`, invoked beside
+`reapplyRSSIndirection` in `daemon_apply_tail.go`).
+
+- **Activation & kill switch:** enabled by default whenever userspace-dp is
+  active, `workers > 1`, `rssAllowed` (`UserspaceBoundLinuxInterfaces`) is
+  non-empty, and `rss-indirection` is not disabled. There is no separate
+  configuration knob: `set system dataplane rss-indirection disable` disables
+  both RSS indirection reshaping and the ntuple balancer, and purges all
+  daemon-managed ntuple rules.
+- **Interface probing & scope:** scoped strictly to `rssAllowed` and
+  capability-probed per interface via `SIOCETHTOOL` (`GSSET_INFO`,
+  `GSTRINGS`, `GFEATURES`, `SFEATURES`, `GRXCLSRLCNT`, `GRXCLSRLALL`) — never
+  gated on driver name (`#9040`). Permanently unsupported interfaces cache
+  unsupported with zero further ioctl work; transient probe failures back off
+  exponentially (2 s to 30 s). Never sets `FLOW_EXT` / `vlan_tci` in RX flow
+  specs.
+- **Supported flow classes & rule budget:** exact 5-tuple IPv4/IPv6 TCP and
+  UDP (`tcp4`, `tcp6`, `udp4`, `udp6`, non-zero ports) forwarded transit
+  flows (`EgressIfindex != 0 || TxIfindex != 0`) from `FlowWorkerMap`
+  exceeding 50 Mbps (`flowSteerElephantBPS`). Daemon-managed rules are capped
+  at 128 per interface (`flowSteerMaxRulesPerIface`) with a 5 s cooldown,
+  migration-grace pinning (3 snapshots / 3.5 s max wall), missed-tick GC
+  (4 snapshots absent), and post-grace ineffective-rule eviction (60 s
+  backoff, e.g. decapped tunnel inner tuples).
+- **Rule ownership & bounded cleanup (`#19108`):** tracks only rule IDs
+  installed by this balancer and deletes ONLY daemon-owned rules on flow GC,
+  queue shrink/unbind, ineffective-rule eviction, interface removal,
+  `rss-indirection disable`, or bounded daemon shutdown
+  (`stopFlowSteeringWithBudget`). `Reconcile()` is O(1)/in-memory so
+  `d.applySem` never blocks on ioctl I/O.
+- **Session lifecycle boundary:** relies on `WorkerLocalImport` session
+  replication, sibling counter merge (`#19318`), and cross-worker sibling
+  keepalive for established TCP (`#16223`/`#18722`/`#18742`) and established
+  locally-owned non-TCP (`#19300`) flows. Purely one-way / unestablished
+  non-TCP flows do not trigger `#19300`'s `shared_established` keepalive and
+  `WorkerLocalImport` replicas do not promote to cleanup owner (see
+  `docs/fairness-regimes.md`).
+
 ## Bootstrap mode + management lifeline (#1922)
 
 `bootstrap.go` implements the SAFE-BOOTSTRAP daemon state so the daemon can

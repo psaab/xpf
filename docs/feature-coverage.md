@@ -886,6 +886,7 @@ The exact admission boundary is documented in
 | Flow export (NetFlow v9) | Yes |
 | HA cluster + session sync | Integrated; HA hardening tracked in open issues |
 | SYN cookie flood protection | Yes |
+| RX-ring balancing (RSS indirection + ntuple flow steering) | Yes (default on for multi-worker userspace-dp). `reapplyRSSIndirection` concentrates RSS indirection tables onto active worker queues on bound mlx5 NICs, and `flowSteeringBalancer` (`pkg/daemon/flow_steering.go`) installs daemon-managed native `SIOCETHTOOL` ntuple rules (up to 128 per capability-probed bound NIC) to rebalance >= 50 Mbps IPv4/IPv6 TCP/UDP elephant flows across worker RX queues and cleans up only daemon-owned rules on GC, unbind, disable, or shutdown (`#19108`). Both share one kill switch: `set system dataplane rss-indirection disable` reverts RSS tables and purges daemon-managed ntuple rules. Established bidirectional flows rely on `WorkerLocalImport` replication plus TCP/non-TCP sibling keepalive (`#16223`/`#18722`/`#19300`); unestablished one-way non-TCP flows remain outside `#19300` keepalive (see `docs/fairness-regimes.md` and `pkg/daemon/README.md`). |
 | Throughput (25G mlx5) | See validation/perf docs for current results |
 
 For the reverse NAT64 direction (IPv4 replies translated to IPv6), the

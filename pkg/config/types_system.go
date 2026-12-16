@@ -142,9 +142,11 @@ type UserspaceConfig struct {
 	PollMode      string            `json:"poll_mode"`              // "busy-poll" (default) or "interrupt"
 	SharedUMEM    *SharedUMEMConfig `json:"shared_umem,omitempty"`
 
-	// RSSIndirectionDisabled, when true, disables D3 RSS indirection
-	// reshaping (#785 / #797). Default is enabled — operators opt out
-	// explicitly via `set system dataplane rss-indirection disable`.
+	// RSSIndirectionDisabled, when true, disables both D3 RSS indirection
+	// reshaping (#785 / #797) and the daemon's hardware SIOCETHTOOL ntuple
+	// elephant-flow RX-ring balancer (pkg/daemon/flow_steering.go, purging
+	// all daemon-managed ntuple rules). Default is enabled — operators opt
+	// out explicitly via `set system dataplane rss-indirection disable`.
 	// Serialized as an inverted bool so omission implies the safe
 	// default (enabled) and only disabled deploys carry the field.
 	RSSIndirectionDisabled bool `json:"rss_indirection_disabled,omitempty"`
