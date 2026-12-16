@@ -541,13 +541,14 @@ func ripQNHMetricOffset12531(metric int) (int, bool) {
 // metric: IPv4, with a representable metric. Next-hop/interface
 // discriminators cannot be expressed in an offset-list ACL, so the
 // offset keys only on destination; when two QNH entries share a
-// destination with different metrics the lowest metric wins (the most
-// preferred backup), matching buildQNHMetricScope's sort order.
+// destination with different metrics the lowest representable metric wins
+// (#20229), preserving deterministic (nextHop, interfaceName) tie-breaking
+// from buildQNHMetricScope's sort order.
 func ripQNHMetricRoutes12531(scope *qnhMetricScope11447) []qnhMetricRoute11447 {
 	if scope == nil {
 		return nil
 	}
-	seen := make(map[string]bool)
+	bestIdx := make(map[string]int)
 	var out []qnhMetricRoute11447
 	for _, route := range scope.routes {
 		if route.ipv6 {
@@ -556,10 +557,13 @@ func ripQNHMetricRoutes12531(scope *qnhMetricScope11447) []qnhMetricRoute11447 {
 		if _, ok := ripQNHMetricOffset12531(route.metric); !ok {
 			continue
 		}
-		if seen[route.destination] {
+		if idx, ok := bestIdx[route.destination]; ok {
+			if route.metric < out[idx].metric {
+				out[idx] = route
+			}
 			continue
 		}
-		seen[route.destination] = true
+		bestIdx[route.destination] = len(out)
 		out = append(out, route)
 	}
 	return out
