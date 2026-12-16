@@ -35,14 +35,21 @@ func (s *Server) GetDHCPLeases(_ context.Context, _ *pb.GetDHCPLeasesRequest) (*
 func BuildDHCPLeasesResponse(leases []*dhcp.Lease, pds []dhcp.DelegatedPrefix) *pb.GetDHCPLeasesResponse {
 	resp := &pb.GetDHCPLeasesResponse{}
 	for _, l := range leases {
+		if l == nil {
+			continue
+		}
 		family := "inet"
 		if l.Family == dhcp.AFInet6 {
 			family = "inet6"
 		}
+		var addr string
+		if l.Address.IsValid() {
+			addr = l.Address.String()
+		}
 		info := &pb.DHCPLeaseInfo{
 			Interface: l.Interface,
 			Family:    family,
-			Address:   l.Address.String(),
+			Address:   addr,
 			LeaseTime: l.LeaseTime.String(),
 			Obtained:  l.Obtained.Format(time.RFC3339),
 		}
@@ -50,7 +57,9 @@ func BuildDHCPLeasesResponse(leases []*dhcp.Lease, pds []dhcp.DelegatedPrefix) *
 			info.Gateway = l.Gateway.String()
 		}
 		for _, dns := range l.DNS {
-			info.Dns = append(info.Dns, dns.String())
+			if dns.IsValid() {
+				info.Dns = append(info.Dns, dns.String())
+			}
 		}
 		if info.Dns == nil {
 			info.Dns = []string{}
@@ -60,9 +69,13 @@ func BuildDHCPLeasesResponse(leases []*dhcp.Lease, pds []dhcp.DelegatedPrefix) *
 
 	// Add delegated prefixes
 	for _, dp := range pds {
+		var prefix string
+		if dp.Prefix.IsValid() {
+			prefix = dp.Prefix.String()
+		}
 		pdInfo := &pb.DHCPDelegatedPrefix{
 			Interface:         dp.Interface,
-			Prefix:            dp.Prefix.String(),
+			Prefix:            prefix,
 			PreferredLifetime: dp.PreferredLifetime.String(),
 			ValidLifetime:     dp.ValidLifetime.String(),
 			Obtained:          dp.Obtained.Format(time.RFC3339),
