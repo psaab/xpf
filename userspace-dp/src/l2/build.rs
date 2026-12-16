@@ -415,7 +415,8 @@ fn compile_l2_acls(
         let terms = f
             .terms
             .iter()
-            .map(|t| compile_l2_acl_term(&f.name, t, &acls, runtime))
+            .enumerate()
+            .map(|(ordinal, t)| compile_l2_acl_term(&f.name, ordinal, t, &acls, runtime))
             .collect();
         let idx = acls.filters.len();
         acls.filter_by_name.insert(f.name.clone(), idx);
@@ -432,6 +433,7 @@ fn compile_l2_acls(
 
 fn compile_l2_acl_term(
     filter_name: &str,
+    ordinal: usize,
     t: &L2FilterTermSnapshot,
     acls: &L2AclState,
     runtime: &SharedL2Runtime,
@@ -500,7 +502,7 @@ fn compile_l2_acl_term(
         next_term: t.next_term,
         count_name: t.count.clone(),
         policer_idx,
-        counter: runtime.get_or_create_acl_counter(filter_name, &t.name),
+        counter: runtime.get_or_create_acl_counter(filter_name, &format!("{ordinal}:{}", t.name)),
         never_match,
     }
 }

@@ -129,6 +129,7 @@ xpf-userspace-dp	afxdp::coordinator::status::tests::drain_bulk_no_residue_does_n
 xpf-userspace-dp	afxdp::coordinator::status::tests::drain_bulk_residue_does_not_arm_loss_16630
 xpf-userspace-dp	afxdp::coordinator::status::tests::drain_incremental_residue_still_arms_loss_16630
 xpf-userspace-dp	afxdp::coordinator::status::tests::drain_mixed_residue_arms_only_incremental_binding_16630
+xpf-userspace-dp	afxdp::coordinator::status::tests::filter_term_counters_exports_bridge_acl_terms_and_implicit_discard_20284
 xpf-userspace-dp	afxdp::coordinator::status::tests::filter_term_counters_publishes_only_counted_terms_16454
 xpf-userspace-dp	afxdp::coordinator::status::tests::process_status_exports_nat64_over_budget_and_deterministic_downgrade_counters_13284
 xpf-userspace-dp	afxdp::coordinator::status::tests::refresh_status_publishes_nat64_source_nat_pool_statuses_19465

@@ -18,6 +18,8 @@ const TPID_8021AD: u16 = 0x88A8;
 pub(crate) const L2_ACL_MISSING_FILTER_IDX: usize = usize::MAX;
 /// Fail-closed sentinel stored when a configured policer name could not be resolved.
 pub(crate) const L2_ACL_MISSING_POLICER_IDX: usize = usize::MAX;
+/// Synthetic final implicit-discard term name matching Go `ImplicitDiscardTermName` (#18728, #20284).
+pub(crate) const IMPLICIT_DISCARD_TERM_NAME: &str = "implicit-discard";
 
 /// Zero-copy extracted L2 frame header fields for ACL evaluation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -393,6 +395,14 @@ pub(crate) struct L2AclCounter {
     pub(crate) bytes: AtomicU64,
 }
 
+impl L2AclCounter {
+    #[inline]
+    pub(crate) fn clear(&self) {
+        self.packets.store(0, Ordering::Relaxed);
+        self.bytes.store(0, Ordering::Relaxed);
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct L2AclCounterSnapshot {
     pub(crate) filter: String,
@@ -422,6 +432,25 @@ pub(crate) struct L2AclTerm {
 }
 
 impl L2AclTerm {
+    #[inline]
+    pub(crate) fn has_count(&self) -> bool {
+        !self.count_name.trim().is_empty()
+    }
+
+    /// True when this term terminates evaluation with no match constraints
+    /// (matching Go `config.FirewallFilterHasCatchAll`).
+    #[inline]
+    pub(crate) fn is_unconstrained_terminal(&self) -> bool {
+        !self.never_match
+            && !self.next_term
+            && self.src_macs.is_empty()
+            && self.dst_macs.is_empty()
+            && self.ether_types.is_empty()
+            && self.outer_vlans.is_empty()
+            && self.inner_vlans.is_empty()
+            && self.pcps.is_empty()
+    }
+
     #[inline]
     pub(crate) fn matches(&self, f: &L2FrameFields, src_u64: u64, dst_u64: u64) -> bool {
         if self.never_match {
@@ -461,6 +490,13 @@ pub(crate) struct L2AclFilter {
     pub(crate) name: String,
     pub(crate) terms: Vec<L2AclTerm>,
     pub(crate) implicit_discard_counter: Arc<L2AclCounter>,
+}
+
+impl L2AclFilter {
+    #[inline]
+    pub(crate) fn has_catch_all(&self) -> bool {
+        self.terms.iter().any(L2AclTerm::is_unconstrained_terminal)
+    }
 }
 
 /// Compiled L2 ACL program held inside `L2State`.
@@ -539,6 +575,62 @@ impl L2AclState {
             .bytes
             .fetch_add(fields.frame_len, Ordering::Relaxed);
         L2AclVerdict::Discard
+    }
+
+    /// Export per-term and implicit-discard L2 ACL counters for `ProcessStatus::filter_term_counters` (#20284).
+    /// Matches `inet`/`inet6` export semantics (#16454, #16460, #18728):
+    /// - Publishes `then count` authored terms (even when idle at 0).
+    /// - Omits uncounted authored terms.
+    /// - Appends synthetic `"implicit-discard"` at `term_ordinal == terms.len()` when the filter has no catch-all term.
+    pub(crate) fn export_filter_term_counters(
+        &self,
+    ) -> Vec<crate::protocol::FirewallFilterTermCounterStatus> {
+        let mut order: Vec<usize> = (0..self.filters.len()).collect();
+        order.sort_by(|&a, &b| self.filters[a].name.cmp(&self.filters[b].name));
+        let mut out = Vec::new();
+        for idx in order {
+            let filter = &self.filters[idx];
+            for (ordinal, term) in filter.terms.iter().enumerate() {
+                if !term.has_count() {
+                    continue;
+                }
+                out.push(crate::protocol::FirewallFilterTermCounterStatus {
+                    family: "bridge".to_string(),
+                    filter_name: filter.name.clone(),
+                    term_name: term.name.clone(),
+                    term_ordinal: ordinal as u32,
+                    packets: term.counter.packets.load(Ordering::Relaxed),
+                    bytes: term.counter.bytes.load(Ordering::Relaxed),
+                });
+            }
+            if !filter.has_catch_all() {
+                out.push(crate::protocol::FirewallFilterTermCounterStatus {
+                    family: "bridge".to_string(),
+                    filter_name: filter.name.clone(),
+                    term_name: IMPLICIT_DISCARD_TERM_NAME.to_string(),
+                    term_ordinal: filter.terms.len() as u32,
+                    packets: filter
+                        .implicit_discard_counter
+                        .packets
+                        .load(Ordering::Relaxed),
+                    bytes: filter
+                        .implicit_discard_counter
+                        .bytes
+                        .load(Ordering::Relaxed),
+                });
+            }
+        }
+        out
+    }
+
+    /// Zero all live per-term and implicit-discard L2 ACL counters (#20284).
+    pub(crate) fn clear_counters(&self) {
+        for filter in &self.filters {
+            for term in &filter.terms {
+                term.counter.clear();
+            }
+            filter.implicit_discard_counter.clear();
+        }
     }
 
     /// Snapshot all per-term L2 ACL counters for observability/tests.

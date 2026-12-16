@@ -1190,3 +1190,146 @@ fn refresh_status_publishes_nat64_source_nat_pool_statuses_19465() {
     assert_eq!(row.max_tracked_flows, 10);
     assert_ne!(row.allocator_id, 0);
 }
+
+/// #20284 Part 5: L2 bridge ACL per-term and implicit-discard counters must be
+/// exported through `Coordinator::filter_term_counters` -> `project_status`
+/// under `family == "bridge"` (omitting uncounted terms, preserving distinct
+/// ordinals for duplicate names, emitting synthetic `implicit-discard` only
+/// when the filter has no catch-all) and cleared by `clear_filter_counters()`.
+#[test]
+fn filter_term_counters_exports_bridge_acl_terms_and_implicit_discard_20284() {
+    let mut snap = crate::protocol::ConfigSnapshot::default();
+    snap.l2_filters = vec![
+        crate::protocol::L2FilterSnapshot {
+            name: "l2-edge".to_string(),
+            terms: vec![
+                crate::protocol::L2FilterTermSnapshot {
+                    name: "drop-uncounted".to_string(),
+                    ether_types: vec!["0x88cc".to_string()],
+                    action: "discard".to_string(),
+                    ..Default::default()
+                },
+                crate::protocol::L2FilterTermSnapshot {
+                    name: "allow-arp".to_string(),
+                    ether_types: vec!["arp".to_string()],
+                    action: "accept".to_string(),
+                    count: "arp-hits".to_string(),
+                    ..Default::default()
+                },
+                crate::protocol::L2FilterTermSnapshot {
+                    name: "idle-v4".to_string(),
+                    ether_types: vec!["ipv4".to_string()],
+                    action: "accept".to_string(),
+                    count: "v4-hits".to_string(),
+                    ..Default::default()
+                },
+            ],
+        },
+        crate::protocol::L2FilterSnapshot {
+            name: "l2-catchall".to_string(),
+            terms: vec![crate::protocol::L2FilterTermSnapshot {
+                name: "accept-all".to_string(),
+                action: "accept".to_string(),
+                count: "all-hits".to_string(),
+                ..Default::default()
+            }],
+        },
+    ];
+
+    let mut coordinator = Coordinator::new();
+    let l2_state = crate::l2::build::build_l2_state(&snap, &coordinator.forwarding.l2_runtime);
+    let edge_idx = l2_state.acls.filter_index("l2-edge").expect("l2-edge idx");
+    let catchall_idx = l2_state
+        .acls
+        .filter_index("l2-catchall")
+        .expect("l2-catchall idx");
+
+    let make_eth = |et: u16| -> Vec<u8> {
+        let mut buf = vec![0u8; 64];
+        buf[0..6].copy_from_slice(&[0xff; 6]);
+        buf[6..12].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+        buf[12..14].copy_from_slice(&et.to_be_bytes());
+        buf
+    };
+    let lldp = crate::l2::acl::L2FrameFields::parse(&make_eth(0x88CC)).expect("lldp");
+    let arp = crate::l2::acl::L2FrameFields::parse(&make_eth(0x0806)).expect("arp");
+    let ipv6 = crate::l2::acl::L2FrameFields::parse(&make_eth(0x86DD)).expect("ipv6");
+
+    // Hit uncounted term (1x), counted arp term (2x), implicit discard (3x), catchall (1x).
+    assert_eq!(
+        l2_state.acls.evaluate(edge_idx, &lldp, 1_000),
+        crate::l2::acl::L2AclVerdict::Discard
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            l2_state.acls.evaluate(edge_idx, &arp, 1_000),
+            crate::l2::acl::L2AclVerdict::Accept
+        );
+    }
+    for _ in 0..3 {
+        assert_eq!(
+            l2_state.acls.evaluate(edge_idx, &ipv6, 1_000),
+            crate::l2::acl::L2AclVerdict::Discard
+        );
+    }
+    assert_eq!(
+        l2_state.acls.evaluate(catchall_idx, &ipv6, 1_000),
+        crate::l2::acl::L2AclVerdict::Accept
+    );
+
+    coordinator.forwarding.l2 = l2_state;
+
+    let mut state = crate::server::state::ServerState {
+        status: Default::default(),
+        snapshot: None,
+        afxdp: coordinator,
+        state_writer: Arc::new(crate::state_writer::StateWriter::new()),
+        quarantined_after_panic: false,
+        snapshot_policy_mismatch_total: 0,
+    };
+    crate::server::helpers::status::project_status(&mut state);
+
+    let rows: Vec<_> = state
+        .status
+        .filter_term_counters
+        .iter()
+        .filter(|r| r.family == "bridge")
+        .map(|r| {
+            (
+                r.filter_name.as_str(),
+                r.term_name.as_str(),
+                r.term_ordinal,
+                r.packets,
+                r.bytes,
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("l2-catchall", "accept-all", 0, 1, 64),
+            ("l2-edge", "allow-arp", 1, 2, 128),
+            ("l2-edge", "idle-v4", 2, 0, 0),
+            ("l2-edge", "implicit-discard", 3, 3, 192),
+        ],
+        "bridge filter counter export must omit uncounted terms, preserve ordinals, and emit implicit-discard only without catch-all (#20284)"
+    );
+
+    // Operator clear must zero all bridge ACL counters too.
+    state.afxdp.clear_filter_counters();
+    crate::server::helpers::status::project_status(&mut state);
+    for row in state
+        .status
+        .filter_term_counters
+        .iter()
+        .filter(|r| r.family == "bridge")
+    {
+        assert_eq!(
+            (row.packets, row.bytes),
+            (0, 0),
+            "clear_filter_counters must zero bridge term {}/{}",
+            row.filter_name,
+            row.term_name
+        );
+    }
+}

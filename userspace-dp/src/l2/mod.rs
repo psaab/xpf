@@ -601,6 +601,14 @@ impl SharedL2Runtime {
         )
     }
 
+    /// Clear all persistent L2 ACL counters across reloads (#20284).
+    pub(crate) fn clear_acl_counters(&self) {
+        let guard = self.acl_counters.read().unwrap_or_else(|e| e.into_inner());
+        for counter in guard.values() {
+            counter.clear();
+        }
+    }
+
     /// Reuse a live L2 ACL policer token bucket when spec matches, else allocate fresh (#19990).
     pub(crate) fn get_or_create_acl_policer(
         &self,
@@ -1001,16 +1009,16 @@ impl SharedL2Runtime {
     }
 
     fn prune_acl_caches(&self, acls: &L2AclState) {
-        let mut active_counters: FxHashSet<(&str, &str)> = FxHashSet::default();
+        let mut active_counters: FxHashSet<(String, String)> = FxHashSet::default();
         for f in &acls.filters {
-            active_counters.insert((f.name.as_str(), "__implicit_discard__"));
-            for t in &f.terms {
-                active_counters.insert((f.name.as_str(), t.name.as_str()));
+            active_counters.insert((f.name.clone(), "__implicit_discard__".to_string()));
+            for (ordinal, t) in f.terms.iter().enumerate() {
+                active_counters.insert((f.name.clone(), format!("{ordinal}:{}", t.name)));
             }
         }
         {
             let mut guard = self.acl_counters.write().unwrap_or_else(|e| e.into_inner());
-            guard.retain(|(f, t), _| active_counters.contains(&(f.as_str(), t.as_str())));
+            guard.retain(|k, _| active_counters.contains(k));
         }
         {
             let mut guard = self.acl_policers.write().unwrap_or_else(|e| e.into_inner());

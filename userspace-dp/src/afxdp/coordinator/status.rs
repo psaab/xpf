@@ -1413,6 +1413,16 @@ impl super::Coordinator {
                 });
             }
         }
+        // #20284: export per-term and implicit-discard L2 bridge ACL counters
+        // alongside inet/inet6 so CLI, gRPC, and Prometheus render live hits.
+        let view = self.ha.runtime.load();
+        let fwd = view.forwarding();
+        let l2_acls = if !fwd.l2.acls.filters.is_empty() {
+            &fwd.l2.acls
+        } else {
+            &self.forwarding.l2.acls
+        };
+        out.extend(l2_acls.export_filter_term_counters());
         out
     }
 

@@ -2723,6 +2723,13 @@ impl Coordinator {
     /// they cannot resurrect the cleared totals at their next flush.
     pub fn clear_filter_counters(&self) {
         self.forwarding.filter_state.clear_filter_counters();
+        self.forwarding.l2.acls.clear_counters();
+        let live_rt = self.ha.runtime.load();
+        live_rt.forwarding().l2.acls.clear_counters();
+        self.forwarding.l2_runtime.clear_acl_counters();
+        if !Arc::ptr_eq(&self.forwarding.l2_runtime, &live_rt.forwarding().l2_runtime) {
+            live_rt.forwarding().l2_runtime.clear_acl_counters();
+        }
     }
 
     /// TEST SCAFFOLDING (#15107): seed one filter term counter and one
