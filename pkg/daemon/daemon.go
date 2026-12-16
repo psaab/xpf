@@ -148,6 +148,7 @@ type Daemon struct {
 	k8sLastPolicyStanzas string
 	k8sLastPolicyOverlay *K8sPolicyOverlay
 	k8sOwnedVIPs         map[string]struct{}
+	k8sVIPOwner          map[string]k8sServiceOwner
 	k8sLBHBCancel        context.CancelFunc
 	k8sLBHBDone          chan struct{}
 	k8sPolicyHook        func(*k8s.CompiledState, string)

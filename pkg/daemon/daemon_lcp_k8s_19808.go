@@ -818,6 +818,15 @@ func (d *Daemon) onK8sPolicyUpdate(st *k8s.CompiledState) {
 	}
 }
 
+type k8sServiceOwner struct {
+	Namespace   string
+	ServiceName string
+}
+
+func (o k8sServiceOwner) String() string {
+	return o.Namespace + "/" + o.ServiceName
+}
+
 func (d *Daemon) onK8sServiceUpdate(groups []k8s.ServiceBackendGroup) {
 	if d == nil {
 		return
@@ -830,21 +839,32 @@ func (d *Daemon) onK8sServiceUpdate(groups []k8s.ServiceBackendGroup) {
 		hook(groups)
 	}
 
+	d.syncK8sServiceGroupsToLB(groups)
+}
+
+func (d *Daemon) syncK8sServiceGroupsToLB(groups []k8s.ServiceBackendGroup) {
 	lbMgr := d.lb
 	if lbMgr == nil {
 		return
 	}
 
 	state := lbMgr.State()
-	nextOwned := make(map[string]struct{})
-	byVIP := make(map[string][]lb.BackendInput)
+	vipExists := make(map[string]struct{}, len(state.VIPs))
+	for _, v := range state.VIPs {
+		vipExists[v.Name] = struct{}{}
+	}
 
+	type vipClaim struct {
+		owner  k8sServiceOwner
+		inputs []lb.BackendInput
+	}
+	claimsByVIP := make(map[string]map[k8sServiceOwner][]lb.BackendInput)
 	for _, g := range groups {
 		vipName := matchK8sServiceToVIP(state.VIPs, g)
 		if vipName == "" {
 			continue
 		}
-		nextOwned[vipName] = struct{}{}
+		owner := k8sServiceOwner{Namespace: g.Namespace, ServiceName: g.ServiceName}
 		inputs := make([]lb.BackendInput, 0, len(g.Backends))
 		for _, b := range g.Backends {
 			inputs = append(inputs, lb.BackendInput{
@@ -853,21 +873,90 @@ func (d *Daemon) onK8sServiceUpdate(groups []k8s.ServiceBackendGroup) {
 				Weight:     b.Weight,
 			})
 		}
-		byVIP[vipName] = inputs
+		if claimsByVIP[vipName] == nil {
+			claimsByVIP[vipName] = make(map[k8sServiceOwner][]lb.BackendInput)
+		}
+		claimsByVIP[vipName][owner] = inputs
 	}
 
 	d.k8sMu.Lock()
 	if d.k8sOwnedVIPs == nil {
 		d.k8sOwnedVIPs = make(map[string]struct{})
 	}
+	if d.k8sVIPOwner == nil {
+		d.k8sVIPOwner = make(map[string]k8sServiceOwner)
+	}
+	prevOwners := make(map[string]k8sServiceOwner, len(d.k8sVIPOwner))
+	for k, v := range d.k8sVIPOwner {
+		prevOwners[k] = v
+	}
+	prevOwned := make(map[string]struct{}, len(d.k8sOwnedVIPs))
+	for k := range d.k8sOwnedVIPs {
+		prevOwned[k] = struct{}{}
+	}
+	d.k8sMu.Unlock()
+
+	nextOwned := make(map[string]struct{})
+	nextOwners := make(map[string]k8sServiceOwner)
+	byVIP := make(map[string][]lb.BackendInput)
+
+	claimVIPNames := make([]string, 0, len(claimsByVIP))
+	for vipName := range claimsByVIP {
+		claimVIPNames = append(claimVIPNames, vipName)
+	}
+	sort.Strings(claimVIPNames)
+
+	for _, vipName := range claimVIPNames {
+		claimMap := claimsByVIP[vipName]
+		claims := make([]vipClaim, 0, len(claimMap))
+		for owner, inputs := range claimMap {
+			claims = append(claims, vipClaim{owner: owner, inputs: inputs})
+		}
+		sort.Slice(claims, func(i, j int) bool {
+			if claims[i].owner.Namespace != claims[j].owner.Namespace {
+				return claims[i].owner.Namespace < claims[j].owner.Namespace
+			}
+			return claims[i].owner.ServiceName < claims[j].owner.ServiceName
+		})
+
+		if len(claims) == 1 {
+			c := claims[0]
+			nextOwned[vipName] = struct{}{}
+			nextOwners[vipName] = c.owner
+			byVIP[vipName] = c.inputs
+			continue
+		}
+
+		// Multiple distinct Services claim the same VIP (#19982): reject
+		// takeover, preserve the established owner if present, otherwise refuse
+		// all ambiguous claimants and keep existing/static backends.
+		claimantNames := make([]string, 0, len(claims))
+		for _, c := range claims {
+			claimantNames = append(claimantNames, c.owner.String())
+		}
+		if prevOwner, hasOwner := prevOwners[vipName]; hasOwner {
+			if inputs, ok := claimMap[prevOwner]; ok {
+				slog.Warn("k8s: conflicting Services claim LB VIP; preserving established owner",
+					"vip", vipName, "owner", prevOwner.String(), "claimants", claimantNames)
+				nextOwned[vipName] = struct{}{}
+				nextOwners[vipName] = prevOwner
+				byVIP[vipName] = inputs
+				continue
+			}
+		}
+		slog.Warn("k8s: ambiguous conflicting Services claim LB VIP with no established owner; rejecting takeover",
+			"vip", vipName, "claimants", claimantNames)
+	}
+
 	var vanished []string
-	for prevVIP := range d.k8sOwnedVIPs {
+	for prevVIP := range prevOwned {
 		if _, stillPresent := nextOwned[prevVIP]; !stillPresent {
-			vanished = append(vanished, prevVIP)
+			if _, ok := vipExists[prevVIP]; ok {
+				vanished = append(vanished, prevVIP)
+			}
 		}
 	}
 	sort.Strings(vanished)
-	d.k8sMu.Unlock()
 
 	if len(nextOwned) > 0 || len(vanished) > 0 {
 		if err := lbMgr.RegisterAgent(k8sLBAgentName, k8sLBAgentTTL); err != nil {
@@ -895,14 +984,22 @@ func (d *Daemon) onK8sServiceUpdate(groups []k8s.ServiceBackendGroup) {
 
 	d.k8sMu.Lock()
 	d.k8sOwnedVIPs = nextOwned
+	d.k8sVIPOwner = nextOwners
 	d.k8sMu.Unlock()
 }
 
 // matchK8sServiceToVIP matches a compiled (Service, address-family, ServicePort)
 // group strictly by (protocol, service_port, VIP address-family) plus either
-// ClusterIP equality or qualified/service name equality (#19808).
+// apiserver-allocated ClusterIP equality or unambiguous slash-qualified name
+// (`<namespace>/<service>`). Unqualified bare Service names, ambiguous
+// dash-qualified `<namespace>-<service>` names, and user-controlled
+// spec.externalIPs are never matched (#19982).
 func matchK8sServiceToVIP(vips []lb.VIPState, g k8s.ServiceBackendGroup) string {
-	qualified := fmt.Sprintf("%s-%s", g.Namespace, g.ServiceName)
+	hasQualified := g.Namespace != "" && g.ServiceName != ""
+	slashQualified := ""
+	if hasQualified {
+		slashQualified = g.Namespace + "/" + g.ServiceName
+	}
 	wantV6 := strings.EqualFold(g.AddressFamily, "IPv6")
 	for _, v := range vips {
 		if !strings.EqualFold(v.Protocol, g.Protocol) || v.Port != g.ServicePort {
@@ -920,7 +1017,7 @@ func matchK8sServiceToVIP(vips []lb.VIPState, g k8s.ServiceBackendGroup) string 
 				return v.Name
 			}
 		}
-		if v.Name == qualified || v.Name == g.ServiceName {
+		if hasQualified && v.Name == slashQualified {
 			return v.Name
 		}
 	}
@@ -955,6 +1052,7 @@ func (d *Daemon) stopK8sReconciler() {
 	d.k8sLBHBCancel = nil
 	d.k8sLBHBDone = nil
 	d.k8sOwnedVIPs = nil
+	d.k8sVIPOwner = nil
 	d.k8sMu.Unlock()
 
 	if hbCancel != nil {

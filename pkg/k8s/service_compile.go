@@ -176,9 +176,9 @@ func effectiveServiceIPsByFamily(svc Service) (v4, v6 []string) {
 		add(ip)
 	}
 	add(svc.ClusterIP)
-	for _, ip := range svc.ExternalIPs {
-		add(ip)
-	}
+	// Do NOT fold user-controlled spec.externalIPs into ClusterIPs (#19982):
+	// ClusterIPs are apiserver-allocated unique identities used for VIP
+	// ownership matching, whereas any namespace tenant can set externalIPs.
 	sort.Strings(v4)
 	sort.Strings(v6)
 	return v4, v6
