@@ -747,6 +747,15 @@ mutation_verdict_require_go_json() {
 # wrapper VOID banner, then by the shared timeout-shape fallback.
 mutation_score_log() {
 	local lang="$1" log="$2" applied="$3" ext_timedout="${4:-no}" built collected failed infra timedout
+	case "$lang" in
+	go|rust) ;;
+	*)
+		printf 'no 0 0 REFUSED(no gate covers this language)\n'; return ;;
+	esac
+	if [ -z "$log" ] || [ ! -f "$log" ] || [ ! -r "$log" ]; then
+		printf 'no 0 0 VOID(missing gate log)\n'
+		return
+	fi
 	infra=no
 	mutation_infra_broken "$log" && infra=yes
 	timedout="$ext_timedout"

@@ -162,8 +162,10 @@ printf 'cell\tfile\tlang\tapplied\tbuilt\tcollected\tfailed\tverdict\n' > "$OUT"
 # collapses consecutive tabs (`\t\t`), shifting `target` into `new` (and
 # `expect` into `target`) on every deletion cell with an empty `new` column.
 label="" file="" old="" new="" target="" expect=""
+cell_idx=0
 while IFS= read -r row || [ -n "$row" ]; do
 	mutation_parse_spec_row "$row" label file old new target expect || continue
+	cell_idx=$((cell_idx + 1))
 
 	langs=$(mutation_langs_of "$file" | tr '\n' ' ')
 	if ! mutation_can_score "$langs" "$CONFIGURED_GATES"; then
@@ -175,7 +177,13 @@ while IFS= read -r row || [ -n "$row" ]; do
 	fi
 	lang="${langs% }"
 
-	orig="$WORK/$(echo "$label" | tr -c 'A-Za-z0-9_.-' '_').orig"
+	# #20398: sanitize the label for BOTH backup and log filenames and prefix
+	# with a monotonic cell index so `/` in a label (e.g. 19110.tsv M7) never
+	# redirects into a nonexistent subdirectory and post-sanitization collisions
+	# (e.g. `a/b` vs `a_b`) never clobber each other's logs.
+	safe_label=$(printf '%s' "$label" | tr -c 'A-Za-z0-9_.-' '_')
+	cell_id=$(printf '%03d-%s' "$cell_idx" "$safe_label")
+	orig="$WORK/${cell_id}.orig"
 	cp "$REPO/$file" "$orig"
 
 	if ! OLD="$old" NEW="$new" python3 - "$REPO/$file" <<'PY'
@@ -202,7 +210,12 @@ PY
 	applied=yes
 	git -C "$REPO" diff --quiet -- "$file" && applied=no
 
-	log="$WORK/cell-$label.log"
+	log="$WORK/cell-${cell_id}.log"
+	# Truncate $GOTESTJSON_LOG before gate redirection so a stale prior-cell
+	# side file can never survive if gate execution fails to start (#20398).
+	if [ "$lang" = go ]; then
+		: > "$GOTESTJSON_LOG"
+	fi
 	# TIMED OUT: `timeout` exits 124 when it fired. That is the ONLY evidence an
 	# externally killed run leaves -- the log just stops -- so it has to be read
 	# here and passed to the scorer, which cannot see it.
@@ -217,6 +230,9 @@ PY
 	[ $? -eq 124 ] && ext_timedout=yes
 
 	read -r built collected failed verdict < <(mutation_score_log "$lang" "$log" "$applied" "$ext_timedout")
+	if [ -z "${verdict:-}" ]; then
+		verdict="VOID(scorer produced empty verdict)"
+	fi
 	# #19410: a Go cell whose $GOTESTJSON_LOG stayed empty never ran the main
 	# `go test -json ./...` suite. Refuse to turn an earlier non-JSON failure
 	# (or partial log) into a fake KILLED/ESCAPED verdict.
@@ -321,7 +337,7 @@ done < "$SPEC"
 
 echo "=== $OUT ==="
 column -t -s$'\t' "$OUT"
-escaped=$(awk -F'\t' 'NR>1 && $8=="ESCAPED"' "$OUT" | wc -l)
+escaped=$(awk -F'\t' 'NR>1 && ($8=="ESCAPED" || $8 ~ /^ESCAPED\(/)' "$OUT" | wc -l)
 void=$(awk -F'\t' 'NR>1 && $8 ~ /^VOID|^REFUSED/' "$OUT" | wc -l)
 wrongmsg=$(awk -F'\t' 'NR>1 && $8=="KILLED-WRONG-MSG"' "$OUT" | wc -l)
 echo "escaped=$escaped void_or_refused=$void killed_wrong_msg=$wrongmsg"

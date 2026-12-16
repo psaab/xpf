@@ -1622,6 +1622,57 @@ for case_spec in \
 	ck "e2e $rdesc (#20396)" "$rwant" "$(awk -F'\t' 'NR==2 { print $8 }' "$r20396_dir/out.tsv")"
 done
 
+echo "== slash and colliding mutate labels (#20398) =="
+ck "mutation_score_log returns VOID(missing gate log) when log does not exist (#20398)" \
+	"no 0 0 VOID(missing gate log)" \
+	"$(mutation_score_log go "$W/no-such-dir/cell.log" yes)"
+
+r20398_dir="$W/e2e-20398"
+r20398_repo="$r20398_dir/repo"
+r20398_bin="$r20398_dir/bin"
+mkdir -p "$r20398_repo/pkg/dp" "$r20398_bin" "$r20398_dir/work"
+cat > "$r20398_repo/pkg/dp/reclaim.go" <<'EOF'
+package dp
+func reclaim() int { return 1 }
+EOF
+git -C "$r20398_repo" init -q
+git -C "$r20398_repo" config user.name "mutate-selftest"
+git -C "$r20398_repo" config user.email "mutate-selftest@example.invalid"
+git -C "$r20398_repo" add pkg/dp/reclaim.go
+git -C "$r20398_repo" commit -q -m "base"
+
+cat > "$r20398_bin/make" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "call" >> "$CALLS_LOG"
+cat > "$GOTESTJSON" <<'JSON'
+{"Action":"run","Package":"github.com/psaab/xpf/pkg/dp","Test":"TestReclaim"}
+{"Action":"fail","Package":"github.com/psaab/xpf/pkg/dp","Test":"TestReclaim"}
+{"Action":"fail","Package":"github.com/psaab/xpf/pkg/dp"}
+JSON
+echo "--- FAIL: TestReclaim (0.01s)"
+echo "FAIL	github.com/psaab/xpf/pkg/dp	0.02s"
+exit 1
+EOF
+chmod +x "$r20398_bin/make"
+
+{
+	printf 'M1-plain\tpkg/dp/reclaim.go\treturn 1\treturn 2\tTestReclaim\n'
+	printf 'M7-stuck/deferred-reclaim-aborts\tpkg/dp/reclaim.go\treturn 1\treturn 3\tTestReclaim\n'
+	printf 'M7-stuck_deferred-reclaim-aborts\tpkg/dp/reclaim.go\treturn 1\treturn 4\tTestReclaim\n'
+} > "$r20398_dir/spec.tsv"
+
+PATH="$r20398_bin:$PATH" REPO="$r20398_repo" CALLS_LOG="$r20398_dir/make.calls" \
+	MUTATE_WORKDIR="$r20398_dir/work" GOTESTJSON_LOG="$r20398_dir/gotest.json" \
+	bash "$here/mutate.sh" "$r20398_dir/spec.tsv" "$r20398_dir/out.tsv" > "$r20398_dir/run.stdout" 2>&1
+ck "e2e slash + colliding labels invoke make once per row (3 total) (#20398)" "3" \
+	"$(wc -l < "$r20398_dir/make.calls" | tr -d ' ')"
+ck "e2e slash + colliding labels all score KILLED with no blank verdict (#20398)" \
+	$'M1-plain=KILLED\nM7-stuck/deferred-reclaim-aborts=KILLED\nM7-stuck_deferred-reclaim-aborts=KILLED' \
+	"$(awk -F'\t' 'NR>1 { print $1 "=" $8 }' "$r20398_dir/out.tsv")"
+ck "e2e colliding sanitized labels write distinct log files (3 logs) (#20398)" "3" \
+	"$(find "$r20398_dir/work" -maxdepth 1 -name 'cell-*.log' | wc -l | tr -d ' ')"
+
 echo
 if [ "$fails" -eq 0 ]; then
 	echo "mutate-selftest: all checks passed"
