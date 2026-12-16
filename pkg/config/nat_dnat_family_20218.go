@@ -29,11 +29,10 @@ func validateDNATDestinationAddressNameFamily20218(cfg *Config, rsName string, r
 		if name == "" {
 			continue
 		}
-		// Direct dynamic-address feed bindings are runtime-populated; family is
-		// not statically decidable at commit time (mirroring #16600).
-		if _, isFeed := cfg.Security.DynamicAddress.AddressBindings[name]; isFeed {
-			continue
-		}
+		// Still resolve any static address-book entry even when a dynamic feed
+		// shares the same name (#20218): runtime expansion includes static book
+		// members alongside feed overlays; a pure feed with no static entry
+		// simply yields no static values here.
 		values := resolveStaticAddressBookValues20218(ab, name)
 		for _, v := range values {
 			destFamily := natAddrFamily(natCIDRIPPart(v))

@@ -631,10 +631,23 @@ func buildDestinationNATSnapshotsWithFeeds(cfg *config.Config, natCounterIDs map
 					// IP or CIDR is skipped — if a rule has destinations but ALL
 					// are malformed, no entry is emitted, so the rule matches
 					// NOTHING (fail-closed) rather than broadening to match-any.
+					poolFamily := ""
+					if !isOff && poolAddr != "" {
+						poolFamily = config.NATAddrFamily(config.NATCIDRIPPart(poolAddr))
+					}
 					for _, rawDst := range destAddrs {
 						base, prefix, ok := dnatDestinationParts(rawDst)
 						if !ok {
 							continue
+						}
+						// #20218: lenient/runtime defense in depth — never ship
+						// a cross-family DNAT entry whose destination family
+						// disagrees with the pool's family (e.g. tolerant load
+						// or dual-family feed expansion).
+						if poolFamily != "" {
+							if dstFamily := config.NATAddrFamily(base); dstFamily != "" && dstFamily != poolFamily {
+								continue
+							}
 						}
 						// #6462: one snapshot per protocol (see `protos` above).
 						// For a bare `match destination-port` with no configured

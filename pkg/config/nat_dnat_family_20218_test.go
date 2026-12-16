@@ -96,4 +96,28 @@ func TestDNATDestinationAddressNameFamilyMismatch20218(t *testing.T) {
 			}
 		})
 	}
+
+	// Pin validateDNATDestinationAddressNameFamily20218 directly when a
+	// dynamic-address feed shares a name with an opposite-family static
+	// address-book entry (bypassing the earlier namespace-collision gate).
+	t.Run("same-named-feed-and-opposite-family-static-entry-direct-gate", func(t *testing.T) {
+		tree := buildTree(t, []string{
+			"set security zones security-zone untrust",
+			"set security dynamic-address feed-server fs url https://feeds.example.invalid/list.txt",
+			"set security dynamic-address address-name vip6 profile fs",
+			"set security address-book global address vip6 2001:db8::1/128",
+			"set security nat destination pool dp4 address 10.0.0.5/32",
+			"set security nat destination rule-set rs1 from zone untrust",
+			"set security nat destination rule-set rs1 rule r1 match destination-address-name vip6",
+			"set security nat destination rule-set rs1 rule r1 then destination-nat pool dp4",
+		})
+		cfg, err := CompileConfigLenient(tree)
+		if err != nil {
+			t.Fatalf("CompileConfigLenient: %v", err)
+		}
+		err = validateDestinationNATAddressesStrict(cfg)
+		if err == nil || !strings.Contains(err.Error(), "address family mismatch") {
+			t.Fatalf("validateDestinationNATAddressesStrict = %v, want address family mismatch", err)
+		}
+	})
 }
