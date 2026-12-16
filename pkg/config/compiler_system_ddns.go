@@ -126,11 +126,16 @@ func compileDDNSServices(existing *DDNSServicesConfig, nodes []*Node, lenient bo
 		// https endpoint 30x'd to http) is blocked at runtime by the shared
 		// client's CheckRedirect (pkg/ddns); the runtime CheckIP gate refuses
 		// http outright.
-		if field, val, bad := ddnsPlaintextCredentialEndpoint(p); bad {
+		if field, _, bad := ddnsPlaintextCredentialEndpoint(p); bad {
+			// #20384: omit the endpoint value rather than embedding RedactURL(val):
+			// RedactURL strips authority/query/fragment but preserves the URL path
+			// verbatim, so a credential-named path token (`.../token=SECRET`) that
+			// triggered this gate would otherwise be echoed into strict commit errors
+			// and lenient journal warnings (mirrors checkip-url / #6545).
 			msg := fmt.Sprintf("system services dynamic-dns provider %q (backend %s) "+
-				"%s %q must be an https:// endpoint — a credentialed backend over a "+
+				"%s must be an https:// endpoint — a credentialed backend over a "+
 				"plaintext http:// endpoint transmits the update credential in cleartext",
-				p.Name, p.Backend, field, RedactURL(val))
+				p.Name, p.Backend, field)
 			if field == "checkip-url" {
 				// The value is OMITTED, not redacted: a checkip-url commonly
 				// carries an API key and RedactURL preserves a bracketed
