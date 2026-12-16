@@ -3,11 +3,21 @@
 Fast dedup check for new findings against prior reviews + issues.
 Handles dynamic model naming: claude-spark-1.1 -> claude-spark, muse- -> claude-, version stripping.
 
-Usage: python3 scripts/review-dedup-check.py "NAT pool overflow" --check-issues
+Usage: python3 scripts/review-dedup-check.py "NAT pool overflow" [--check-issues | --no-check-issues]
 """
 
-import json, re, sys, glob, os
+import argparse, json, re, sys, glob, os
 from collections import defaultdict
+
+REPO_ISSUE_INDEX = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    'docs', 'issues', 'issue-pr-index.json',
+)
+ISSUE_INDEX_PATHS = (
+    '/var/tmp/deep-review-work/issue-pr-index.json',
+    '/tmp/issue-pr-index.json',
+    REPO_ISSUE_INDEX,
+)
 
 def normalize_whoami(raw):
     if not raw:
@@ -73,21 +83,52 @@ def load_review_titles():
         retained_cache.append((filename, title))
     return list(dict.fromkeys(retained_cache + titles))
 
-def load_issue_titles():
+def load_issue_titles_with_status(index_paths=None):
+    paths = ISSUE_INDEX_PATHS if index_paths is None else index_paths
     titles = []
-    for index in ('/var/tmp/deep-review-work/issue-pr-index.json', '/tmp/issue-pr-index.json'):
+    loaded_sources = []
+    missing_sources = []
+    errored_sources = []
+    for index in paths:
         try:
-            data = json.loads(open(index).read())
-            titles.extend((f"ISSUE #{i['number']}", i['title']) for i in data.get('issues', []))
-        except:
-            pass
-    return list(dict.fromkeys(titles))
+            with open(index) as fh:
+                data = json.loads(fh.read())
+        except FileNotFoundError:
+            missing_sources.append(index)
+            continue
+        except Exception as exc:
+            errored_sources.append((index, str(exc)))
+            continue
+        if not isinstance(data, dict) or not isinstance(data.get('issues'), list):
+            errored_sources.append((index, 'expected JSON object with "issues" list'))
+            continue
+        loaded_sources.append(index)
+        for item in data['issues']:
+            if (
+                isinstance(item, dict)
+                and item.get('number') is not None
+                and isinstance(item.get('title'), str)
+            ):
+                titles.append((f"ISSUE #{item['number']}", item['title']))
+    deduped = list(dict.fromkeys(titles))
+    status = {
+        'loaded_sources': loaded_sources,
+        'missing_sources': missing_sources,
+        'errored_sources': errored_sources,
+        'count': len(deduped),
+    }
+    return deduped, status
 
-def check_finding(new_title, threshold=0.5):
-    """Check if new_title is similar to prior review or issue"""
+def load_issue_titles():
+    titles, _status = load_issue_titles_with_status()
+    return titles
+
+def check_finding_with_stats(new_title, threshold=0.5, check_issues=True):
+    """Check if new_title is similar to prior review or issue and return corpus stats."""
     new_words = set(re.findall(r'\b\w{3,}\b', new_title.lower()))
     matches = []
-    for fname, title in load_review_titles():
+    review_titles = load_review_titles()
+    for fname, title in review_titles:
         existing_words = set(re.findall(r'\b\w{3,}\b', title.lower()))
         if not existing_words or not new_words:
             continue
@@ -95,29 +136,121 @@ def check_finding(new_title, threshold=0.5):
         jaccard = len(overlap) / len(new_words | existing_words) if (new_words | existing_words) else 0
         if jaccard > threshold or (len(overlap) >= 3 and len(overlap)/len(new_words) > 0.6):
             matches.append((fname, title, jaccard, overlap))
-    for fname, title in load_issue_titles():
-        existing_words = set(re.findall(r'\b\w{3,}\b', title.lower()))
-        overlap = new_words & existing_words
-        jaccard = len(overlap) / len(new_words | existing_words) if (new_words | existing_words) else 0
-        if jaccard > threshold:
-            matches.append((fname, title, jaccard, overlap))
+    issue_titles = []
+    issue_status = None
+    if check_issues:
+        issue_titles, issue_status = load_issue_titles_with_status()
+        for fname, title in issue_titles:
+            existing_words = set(re.findall(r'\b\w{3,}\b', title.lower()))
+            if not existing_words or not new_words:
+                continue
+            overlap = new_words & existing_words
+            jaccard = len(overlap) / len(new_words | existing_words) if (new_words | existing_words) else 0
+            if jaccard > threshold:
+                matches.append((fname, title, jaccard, overlap))
     matches = sorted(matches, key=lambda x: x[2], reverse=True)
-    return matches[:10]
+    stats = {
+        'review_count': len(review_titles),
+        'issue_count': len(issue_titles),
+        'issue_status': issue_status,
+        'issues_checked': bool(
+            check_issues
+            and issue_status
+            and issue_status['loaded_sources']
+            and len(issue_titles) > 0
+        ),
+    }
+    return matches[:10], stats
 
-if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage: python3 scripts/review-dedup-check.py \"Finding title to check\"")
-        sys.exit(1)
-    new_title = sys.argv[1]
+def check_finding(new_title, threshold=0.5):
+    """Check if new_title is similar to prior review or issue"""
+    matches, _stats = check_finding_with_stats(new_title, threshold=threshold, check_issues=True)
+    return matches
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(
+        description="Check a finding title against prior review reports and issue indexes."
+    )
+    parser.add_argument("title", help="Finding title to check")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--check-issues",
+        action="store_true",
+        help="Require at least one usable issue index (exit non-zero if unavailable).",
+    )
+    group.add_argument(
+        "--no-check-issues",
+        action="store_true",
+        help="Skip issue-index lookup and report issues as NOT CHECKED.",
+    )
+    parser.add_argument(
+        "--threshold",
+        type=float,
+        default=0.5,
+        help="Minimum Jaccard similarity threshold (default: 0.5).",
+    )
+    return parser.parse_args(argv)
+
+def main(argv=None):
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    new_title = args.title
+    check_issues = not args.no_check_issues
     print(f"Checking dedup for: {new_title}")
-    print(f"Normalized whoami detection for current model:")
-    import os
-    raw = os.environ.get('ANTHROPIC_MODEL','') or os.environ.get('CLAUDE_CODE_SUBAGENT_MODEL','')
+    print("Normalized whoami detection for current model:")
+    raw = os.environ.get('ANTHROPIC_MODEL', '') or os.environ.get('CLAUDE_CODE_SUBAGENT_MODEL', '')
     print(f"  ANTHROPIC_MODEL={raw} -> normalized whoami={normalize_whoami(raw)}")
-    matches = check_finding(new_title)
-    if not matches:
-        print("No close matches found — likely NEW finding")
+    matches, stats = check_finding_with_stats(
+        new_title, threshold=args.threshold, check_issues=check_issues
+    )
+    issue_status = stats['issue_status']
+    if args.no_check_issues:
+        issue_summary = "NOT CHECKED (--no-check-issues)"
+    elif stats['issues_checked']:
+        sources = ", ".join(issue_status['loaded_sources'])
+        issue_summary = f"{stats['issue_count']} titles from {len(issue_status['loaded_sources'])} source(s): {sources}"
     else:
+        detail_parts = []
+        if issue_status and issue_status['loaded_sources'] and stats['issue_count'] == 0:
+            detail_parts.append(
+                "empty_sources=" + ", ".join(issue_status['loaded_sources'])
+            )
+        if issue_status and issue_status['errored_sources']:
+            detail_parts.append(
+                "errors=" + "; ".join(f"{p}: {e}" for p, e in issue_status['errored_sources'])
+            )
+        if issue_status and issue_status['missing_sources']:
+            detail_parts.append(f"missing={len(issue_status['missing_sources'])}")
+        detail = ", ".join(detail_parts) or "no issue index configured"
+        issue_summary = f"NOT CHECKED (0 usable issue titles; {detail})"
+    print(f"Corpus consulted: reviews={stats['review_count']} titles, issues={issue_summary}")
+
+    if args.check_issues and not stats['issues_checked']:
+        print("ISSUE CORPUS NOT CHECKED — refusing to claim NEW finding without a usable issue index")
+        return 1
+
+    if matches:
         print(f"Found {len(matches)} potential duplicates:")
         for fname, title, jaccard, overlap in matches:
             print(f"  - {fname}: {title[:80]} (jaccard={jaccard:.2f}, overlap={overlap})")
+        return 0
+
+    if args.no_check_issues:
+        print(
+            f"No close matches found in {stats['review_count']} review titles "
+            "(issue corpus NOT CHECKED due to --no-check-issues)"
+        )
+        return 0
+    if not stats['issues_checked']:
+        print(
+            f"No close matches found in {stats['review_count']} review titles, "
+            "but issue corpus was NOT CHECKED — cannot assert NEW finding"
+        )
+        return 0
+    print(
+        f"No close matches found across {stats['review_count']} review titles "
+        f"and {stats['issue_count']} issue titles — likely NEW finding"
+    )
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())

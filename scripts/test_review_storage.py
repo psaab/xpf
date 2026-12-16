@@ -254,6 +254,104 @@ class ReviewStorageTests(unittest.TestCase):
         }
         self.assertEqual(dedup.check_finding(title), [])
 
+    def test_tracked_repo_issue_index_is_consulted(self):
+        self.files = {
+            dedup.REPO_ISSUE_INDEX: json.dumps({
+                "issues": [{"number": 7, "title": "Interface-mode SNAT wrong source IP"}]
+            }),
+        }
+        titles, status = dedup.load_issue_titles_with_status()
+        self.assertEqual(titles, [("ISSUE #7", "Interface-mode SNAT wrong source IP")])
+        self.assertEqual(status["loaded_sources"], [dedup.REPO_ISSUE_INDEX])
+
+    def test_cli_check_issues_fails_closed_when_index_absent(self):
+        buf = io.StringIO()
+        with patch.object(sys, "stdout", buf):
+            rc = dedup.main(["Brand new unrelated finding", "--check-issues"])
+        out = buf.getvalue()
+        self.assertEqual(rc, 1)
+        self.assertIn("ISSUE CORPUS NOT CHECKED", out)
+        self.assertNotIn("likely NEW finding", out)
+
+    def test_cli_absent_index_without_flag_never_claims_likely_new(self):
+        buf = io.StringIO()
+        with patch.object(sys, "stdout", buf):
+            rc = dedup.main(["Brand new unrelated finding"])
+        out = buf.getvalue()
+        self.assertEqual(rc, 0)
+        self.assertIn("NOT CHECKED", out)
+        self.assertNotIn("likely NEW finding", out)
+
+    def test_cli_corrupt_index_reports_error_and_fails_with_check_issues(self):
+        self.files = {NEW_ISSUES: "{corrupt-json"}
+        buf = io.StringIO()
+        with patch.object(sys, "stdout", buf):
+            rc = dedup.main(["Brand new unrelated finding", "--check-issues"])
+        out = buf.getvalue()
+        self.assertEqual(rc, 1)
+        self.assertIn("errors=", out)
+        self.assertNotIn("likely NEW finding", out)
+
+    def test_cli_populated_index_reports_counts_and_matches_duplicate(self):
+        self.files = {
+            dedup.REPO_ISSUE_INDEX: json.dumps({
+                "issues": [
+                    {"number": 7, "title": "Interface-mode SNAT can select wrong source IP"},
+                    {"number": 8, "title": "IPv4 DNAT helper uses fixed offsets"},
+                ]
+            }),
+        }
+        buf_hit = io.StringIO()
+        with patch.object(sys, "stdout", buf_hit):
+            rc_hit = dedup.main(["Interface-mode SNAT can select wrong source IP", "--check-issues"])
+        out_hit = buf_hit.getvalue()
+        self.assertEqual(rc_hit, 0)
+        self.assertIn("issues=2 titles from 1 source(s)", out_hit)
+        self.assertIn("ISSUE #7", out_hit)
+
+        buf_new = io.StringIO()
+        with patch.object(sys, "stdout", buf_new):
+            rc_new = dedup.main(["Completely novel BGP graceful restart bug", "--check-issues"])
+        out_new = buf_new.getvalue()
+        self.assertEqual(rc_new, 0)
+        self.assertIn("issues=2 titles from 1 source(s)", out_new)
+        self.assertIn("likely NEW finding", out_new)
+
+    def test_cli_empty_issue_index_fails_closed_under_check_issues(self):
+        self.files = {NEW_ISSUES: json.dumps({"issues": []})}
+        buf_strict = io.StringIO()
+        with patch.object(sys, "stdout", buf_strict):
+            rc_strict = dedup.main(["Brand new unrelated finding", "--check-issues"])
+        out_strict = buf_strict.getvalue()
+        self.assertEqual(rc_strict, 1)
+        self.assertIn("ISSUE CORPUS NOT CHECKED", out_strict)
+        self.assertIn("empty_sources=", out_strict)
+        self.assertNotIn("likely NEW finding", out_strict)
+
+        buf_default = io.StringIO()
+        with patch.object(sys, "stdout", buf_default):
+            rc_default = dedup.main(["Brand new unrelated finding"])
+        out_default = buf_default.getvalue()
+        self.assertEqual(rc_default, 0)
+        self.assertIn("NOT CHECKED", out_default)
+        self.assertNotIn("likely NEW finding", out_default)
+
+    def test_null_issue_title_does_not_crash(self):
+        self.files = {
+            NEW_ISSUES: json.dumps({
+                "issues": [
+                    {"number": 1, "title": None},
+                    {"number": 2, "title": "Valid BGP graceful restart issue"},
+                ]
+            }),
+        }
+        titles, status = dedup.load_issue_titles_with_status()
+        self.assertEqual(titles, [("ISSUE #2", "Valid BGP graceful restart issue")])
+        self.assertEqual(status["count"], 1)
+        matches = dedup.check_finding("Valid BGP graceful restart issue")
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0][0], "ISSUE #2")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
