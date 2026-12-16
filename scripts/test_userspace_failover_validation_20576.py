@@ -142,6 +142,114 @@ class UserspaceFailoverPreTransitionTests20576(unittest.TestCase):
         self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
         self.assertIn("FINAL_FAILED=0 FINAL_CROSSED=1", res_ok.stdout)
 
+    def test_standby_userspace_ready_vm_tristate_and_caller_mapping_20578(self) -> None:
+        valid_snap = textwrap.dedent(
+            """\
+            Enabled: true
+            Forwarding armed: true
+            Ready bindings: 4/4
+            HA groups: rg0 active=true watchdog=1; rg1 active=false watchdog=1
+            """
+        )
+        not_ready_snap = textwrap.dedent(
+            """\
+            Enabled: true
+            Forwarding armed: false
+            Ready bindings: 4/4
+            HA groups: rg0 active=true watchdog=1; rg1 active=false watchdog=1
+            """
+        )
+        dup_contradictory_snap = textwrap.dedent(
+            """\
+            Enabled: true
+            Enabled: false
+            Forwarding armed: true
+            Ready bindings: 4/4
+            HA groups: rg0 active=true watchdog=1; rg1 active=false watchdog=1
+            """
+        )
+        cases = [
+            ("cli-failure", 1, "", 2, 77),
+            ("blank-capture", 0, "", 2, 77),
+            ("duplicate-contradictory", 0, dup_contradictory_snap, 2, 77),
+            ("measured-not-ready", 0, not_ready_snap, 1, 1),
+            ("valid-ready-standby", 0, valid_snap, 0, 0),
+        ]
+        for label, vm_rc, payload, want_fn_rc, want_verdict_rc in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    snap_file = Path(tmp) / "snap.txt"
+                    snap_file.write_text(payload, encoding="utf-8")
+                    res = _run_bash(
+                        textwrap.dedent(
+                            f"""\
+                            set -euo pipefail
+                            ENV_FILE={shlex.quote(str(ENV_FILE))}
+                            source {shlex.quote(str(VALIDATOR))}
+                            run_vm() {{
+                                cat {shlex.quote(str(snap_file))}
+                                return {vm_rc}
+                            }}
+                            fn_rc=0
+                            standby_userspace_ready_vm "$FW0" "1" >/dev/null 2>&1 || fn_rc=$?
+                            FAILED=0
+                            VOIDS=0
+                            s_rc=0
+                            s_diag="$(standby_userspace_ready_vm "$FW0" "1" 2>&1)" || s_rc=$?
+                            if (( s_rc == 0 )); then pass "ok"
+                            elif (( s_rc == 1 )); then fail "$s_diag"
+                            else void "$s_diag"
+                            fi
+                            v_rc=0
+                            legacy_verdict_status || v_rc=$?
+                            printf 'fn_rc=%s verdict_rc=%s FAILED=%s VOIDS=%s\\n' "$fn_rc" "$v_rc" "$FAILED" "$VOIDS"
+                            """
+                        )
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    self.assertIn(f"fn_rc={want_fn_rc} verdict_rc={want_verdict_rc}", res.stdout, res.stdout)
+
+        # Also exercise the real validate_phase_fabric_path caller end-to-end
+        # so reverting its tri-state mapping fails this test.
+        for label, vm_rc, payload, want_verdict_rc in (
+            ("caller-cli-fail-void", 1, "", 77),
+            ("caller-not-ready-fail", 0, not_ready_snap, 1),
+            ("caller-valid-pass", 0, valid_snap, 0),
+        ):
+            with self.subTest(caller_case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    snap_file = Path(tmp) / "snap.txt"
+                    snap_file.write_text(payload, encoding="utf-8")
+                    res = _run_bash(
+                        textwrap.dedent(
+                            f"""\
+                            set -euo pipefail
+                            ENV_FILE={shlex.quote(str(ENV_FILE))}
+                            source {shlex.quote(str(VALIDATOR))}
+                            REQUIRE_STANDBY_READY=1
+                            REQUIRE_FABRIC_ACTIVITY=0
+                            phase_helper_identity_check() {{ return 0; }}
+                            ha_status_fabric_tx_packets() {{ echo 100; }}
+                            ha_nondecreasing_delta() {{ echo 0; }}
+                            ha_interface_packets_value() {{ echo 0; }}
+                            status_summary_delta() {{ echo 0; }}
+                            phase_status_delta() {{ printf -v "$1" '0'; return 0; }}
+                            run_vm() {{
+                                cat {shlex.quote(str(snap_file))}
+                                return {vm_rc}
+                            }}
+                            FAILED=0
+                            VOIDS=0
+                            validate_phase_fabric_path 1 "failover" "$FW0" "node0" "$FW1" "node1" >/dev/null 2>&1
+                            v_rc=0
+                            legacy_verdict_status || v_rc=$?
+                            printf 'caller_verdict_rc=%s FAILED=%s VOIDS=%s\\n' "$v_rc" "$FAILED" "$VOIDS"
+                            """
+                        )
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    self.assertIn(f"caller_verdict_rc={want_verdict_rc}", res.stdout, res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

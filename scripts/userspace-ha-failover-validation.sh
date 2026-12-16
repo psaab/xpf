@@ -629,15 +629,26 @@ wait_for_session_sync_idle() {
 
 
 
+# #20578: delegate standby readiness to shared tri-state ha_standby_status_verdict
+# (0 = ready/PASS, 1 = measured not-ready/FAIL, 2 = capture/parse blind/VOID).
 standby_userspace_ready_vm() {
 	local vm="$1"
 	local rg="$2"
-	local stats
-	stats="$(run_vm "$vm" 'cli -c "show chassis cluster data-plane statistics"' 2>/dev/null || true)"
-	grep -Eq 'Enabled:[[:space:]]+true' <<<"$stats" &&
-		grep -Eq 'Forwarding armed:[[:space:]]+true' <<<"$stats" &&
-		grep -Eq "rg${rg} active=false" <<<"$stats" &&
-		grep -Eq 'Ready bindings:[[:space:]]+[1-9][0-9]*/[0-9]+' <<<"$stats"
+	local tmp_dir="${TMPDIR:-/var/worktrees/.cache/tmpdir}"
+	local tmp_stats rc=0
+	mkdir -p "$tmp_dir" 2>/dev/null || true
+	tmp_stats="$(mktemp "${tmp_dir}/standby-stats.XXXXXX")" || {
+		printf 'standby status %s: failed to allocate capture file\n' "$vm" >&2
+		return 2
+	}
+	if ! run_vm "$vm" 'cli -c "show chassis cluster data-plane statistics"' >"$tmp_stats" 2>/dev/null; then
+		rm -f "$tmp_stats"
+		printf 'standby status %s: CLI capture failed\n' "$vm" >&2
+		return 2
+	fi
+	ha_standby_status_verdict "$tmp_stats" "$rg" || rc=$?
+	rm -f "$tmp_stats"
+	return "$rc"
 }
 
 validate_target_connectivity() {
@@ -777,10 +788,14 @@ validate_phase_fabric_path() {
 	fi
 
 	if [[ "${REQUIRE_STANDBY_READY}" == "1" ]]; then
-		if standby_userspace_ready_vm "$from_vm" "$RG"; then
+		local standby_rc=0 standby_diag=""
+		standby_diag="$(standby_userspace_ready_vm "$from_vm" "$RG" 2>&1)" || standby_rc=$?
+		if (( standby_rc == 0 )); then
 			pass "cycle ${cycle} ${phase}: standby ${from_name} remained armed with ready bindings"
+		elif (( standby_rc == 1 )); then
+			fail "cycle ${cycle} ${phase}: standby ${from_name} lost userspace readiness (${standby_diag})"
 		else
-			fail "cycle ${cycle} ${phase}: standby ${from_name} lost userspace readiness"
+			void "cycle ${cycle} ${phase}: standby ${from_name} readiness evidence blind (${standby_diag})"
 		fi
 	fi
 
