@@ -83,25 +83,24 @@ func sealPlantedPath(root string) map[string]struct {
 		path   string
 		rotate bool
 	}{
-		"machine-id":                        {j(root, "etc", "machine-id"), true},
-		"ssh-hostkeys":                      {j(root, "etc", "ssh", "ssh_host_ed25519_key"), false},
-		"ssh-userdir":                       {j(root, "root", ".ssh", "id_ed25519"), false},
-		"logfiles":                          {j(root, "var", "log", "seal-parity.log"), false},
-		"tmp-files":                         {j(root, "tmp", "seal-parity-tmp"), false},
-		"bash-history":                      {j(root, "root", ".bash_history"), false},
-		"package-manager-cache":             {j(root, "var", "lib", "apt", "lists", "seal-parity_Packages"), false},
-		"backup-files":                      {j(root, "etc", "hostname.bak"), false},
-		"passwd-backups":                    {j(root, "etc", "passwd-"), false},
-		"utmp":                              {j(root, "run", "utmp"), false},
-		"/etc/xpf/.configdb":                {j(root, "etc", "xpf", ".configdb", "active.json"), false},
-		"/etc/xpf/xpf.conf":                 {j(root, "etc", "xpf", "xpf.conf"), false},
-		"/etc/xpf/.day0-config-rejected":    {j(root, "etc", "xpf", ".day0-config-rejected"), false},
-		"/etc/xpf/.root-grown":              {j(root, "etc", "xpf", ".root-grown"), false},
-		"/var/lib/xpf/snmp-engine-id":       {j(root, "var", "lib", "xpf", "snmp-engine-id"), false},
-		"/var/lib/xpf/snmp-engineboots":     {j(root, "var", "lib", "xpf", "snmp-engineboots"), false},
-		"/var/lib/xpf/uefi-bootorder-front": {j(root, "var", "lib", "xpf", "uefi-bootorder-front"), false},
-		"/var/lib/systemd/random-seed":      {j(root, "var", "lib", "systemd", "random-seed"), false},
-		"/var/lib/apt/lists/*":              {j(root, "var", "lib", "apt", "lists", "seal-parity_Packages"), false},
+		"machine-id":                     {j(root, "etc", "machine-id"), true},
+		"ssh-hostkeys":                   {j(root, "etc", "ssh", "ssh_host_ed25519_key"), false},
+		"ssh-userdir":                    {j(root, "root", ".ssh", "id_ed25519"), false},
+		"logfiles":                       {j(root, "var", "log", "seal-parity.log"), false},
+		"tmp-files":                      {j(root, "tmp", "seal-parity-tmp"), false},
+		"bash-history":                   {j(root, "root", ".bash_history"), false},
+		"package-manager-cache":          {j(root, "var", "lib", "apt", "lists", "seal-parity_Packages"), false},
+		"backup-files":                   {j(root, "etc", "hostname.bak"), false},
+		"passwd-backups":                 {j(root, "etc", "passwd-"), false},
+		"utmp":                           {j(root, "run", "utmp"), false},
+		"/etc/xpf/.configdb":             {j(root, "etc", "xpf", ".configdb", "active.json"), false},
+		"/etc/xpf/xpf.conf":              {j(root, "etc", "xpf", "xpf.conf"), false},
+		"/etc/xpf/.day0-config-rejected": {j(root, "etc", "xpf", ".day0-config-rejected"), false},
+		"/etc/xpf/.root-grown":           {j(root, "etc", "xpf", ".root-grown"), false},
+		"/var/lib/xpf/snmp-engine-id":    {j(root, "var", "lib", "xpf", "snmp-engine-id"), false},
+		"/var/lib/xpf/snmp-engineboots":  {j(root, "var", "lib", "xpf", "snmp-engineboots"), false},
+		"/var/lib/systemd/random-seed":   {j(root, "var", "lib", "systemd", "random-seed"), false},
+		"/var/lib/apt/lists/*":           {j(root, "var", "lib", "apt", "lists", "seal-parity_Packages"), false},
 	}
 }
 
@@ -167,15 +166,14 @@ func TestSealParityMappingCoversBakeTuples17085(t *testing.T) {
 	// zeroize would then erase the wrong file and the tuple member's
 	// prior-tenant bytes would survive. Bind each direct-path seam
 	// default to its SYSPREP_PURGE_PATHS key verbatim: mutating a
-	// default (e.g. wipeUEFIStatePath) must red here.
+	// default (e.g. wipeSNMPEngineIDPath) must red here.
 	for key, seam := range map[string]string{
-		"/var/lib/xpf/uefi-bootorder-front": wipeUEFIStatePath,
-		"/var/lib/xpf/snmp-engine-id":       wipeSNMPEngineIDPath,
-		"/var/lib/xpf/snmp-engineboots":     wipeSNMPEngineBootsPath,
-		"/var/lib/systemd/random-seed":      wipeSystemdRandomSeed,
-		"/etc/xpf/.day0-config-rejected":    wipeDay0RejectedPath,
-		"/etc/xpf/.root-grown":              wipeRootGrownPath,
-		"/etc/xpf/.day0-config-applied":     configstore.FactoryResetPendingPath,
+		"/var/lib/xpf/snmp-engine-id":    wipeSNMPEngineIDPath,
+		"/var/lib/xpf/snmp-engineboots":  wipeSNMPEngineBootsPath,
+		"/var/lib/systemd/random-seed":   wipeSystemdRandomSeed,
+		"/etc/xpf/.day0-config-rejected": wipeDay0RejectedPath,
+		"/etc/xpf/.root-grown":           wipeRootGrownPath,
+		"/etc/xpf/.day0-config-applied":  configstore.FactoryResetPendingPath,
 	} {
 		if !declared[key] {
 			t.Errorf("seam-default binding key %q is not a declared seal member", key)
@@ -281,5 +279,8 @@ func TestSealParityLegsErasePlantedPaths17085(t *testing.T) {
 	}
 	if d := wipeSealMapping["/etc/xpf/.day0-config-applied"]; d.leg || d.survivor == "" {
 		t.Errorf(".day0-config-applied must remain a survivor-with-reason, got leg=%v survivor=%q", d.leg, d.survivor)
+	}
+	if d := wipeSealMapping["/var/lib/xpf/uefi-bootorder-front"]; d.leg || d.survivor == "" {
+		t.Errorf("uefi-bootorder-front must remain a survivor-with-reason paired with kernel-floor (#20389), got leg=%v survivor=%q", d.leg, d.survivor)
 	}
 }

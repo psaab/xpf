@@ -3,6 +3,7 @@ package factoryreset
 import (
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/psaab/xpf/pkg/configstore"
 	"github.com/psaab/xpf/pkg/upgrade/lock"
@@ -16,7 +17,8 @@ import (
 // never calls it.
 func RedirectWipePathsForTesting(root string) (restore func()) {
 	oldMachine, oldApplianceMarker, oldSSH, oldRootSSHUser, oldHistory := wipeMachineIDPath, wipeApplianceMarkerPath, wipeSSHHostKeyDir, wipeRootSSHUserDir, wipeRootBashHistory
-	oldEngineID, oldBoots, oldUEFI, oldSeed := wipeSNMPEngineIDPath, wipeSNMPEngineBootsPath, wipeUEFIStatePath, wipeSystemdRandomSeed
+	oldEngineID, oldBoots, oldSeed := wipeSNMPEngineIDPath, wipeSNMPEngineBootsPath, wipeSystemdRandomSeed
+	oldPersistentNatGen := wipePersistentNatGenerationStatePath
 	oldFeedShrinkHistoryPath := wipeFeedShrinkHistoryPath
 	oldNoRedirectsCapturePath := wipeNoRedirectsCapturePath
 	oldEthtoolForcedRegistryPath := wipeEthtoolForcedRegistryPath
@@ -53,7 +55,9 @@ func RedirectWipePathsForTesting(root string) (restore func()) {
 	wipeRootBashHistory = filepath.Join(root, "root", ".bash_history")
 	wipeSNMPEngineIDPath = filepath.Join(root, "var", "lib", "xpf", "snmp-engine-id")
 	wipeSNMPEngineBootsPath = filepath.Join(root, "var", "lib", "xpf", "snmp-engineboots")
-	wipeUEFIStatePath = filepath.Join(root, "var", "lib", "xpf", "uefi-bootorder-front")
+	wipePersistentNatGenerationStatePath = func() string {
+		return filepath.Join(root, "var", "lib", "xpf", "persistent-nat-lease-generation.json")
+	}
 	wipeFeedShrinkHistoryPath = filepath.Join(root, "var", "lib", "xpf", "feed-shrink-history.json")
 	wipeNoRedirectsCapturePath = filepath.Join(root, "var", "lib", "xpf", "no-redirects-capture.json")
 	wipeEthtoolForcedRegistryPath = filepath.Join(root, "var", "lib", "xpf", "ethtool-forced.json")
@@ -71,14 +75,11 @@ func RedirectWipePathsForTesting(root string) (restore func()) {
 		filepath.Join(root, "etc", "group-"), filepath.Join(root, "etc", "gshadow-"),
 	}
 	wipeManagedHostKeysPath = filepath.Join(root, "etc", "ssh", "ssh_known_hosts")
-	wipeManagedDropins = []string{
-		filepath.Join(root, "etc", "ssh", "sshd_config.d", "00-xpf.conf"),
-		filepath.Join(root, "etc", "ssh", "sshd_config.d", "xpf.conf"),
-		filepath.Join(root, "etc", "chrony", "sources.d", "xpf.sources"),
-		filepath.Join(root, "etc", "chrony", "conf.d", "xpf-threshold.conf"),
-		filepath.Join(root, "etc", "systemd", "resolved.conf.d", "xpf.conf"),
-		filepath.Join(root, "etc", "systemd", "resolved.conf.d", "bpfrx.conf"),
+	redirectedDropins := make([]string, len(defaultWipeManagedDropins))
+	for i, p := range defaultWipeManagedDropins {
+		redirectedDropins[i] = filepath.Join(root, strings.TrimPrefix(p, string(filepath.Separator)))
 	}
+	wipeManagedDropins = redirectedDropins
 	wipeHostnamePath = filepath.Join(root, "etc", "hostname")
 	wipeHostsPath = filepath.Join(root, "etc", "hosts")
 	wipeResolvConfPath = filepath.Join(root, "etc", "resolv.conf")
@@ -134,7 +135,8 @@ func RedirectWipePathsForTesting(root string) (restore func()) {
 
 	return func() {
 		wipeMachineIDPath, wipeApplianceMarkerPath, wipeSSHHostKeyDir, wipeRootSSHUserDir, wipeRootBashHistory = oldMachine, oldApplianceMarker, oldSSH, oldRootSSHUser, oldHistory
-		wipeSNMPEngineIDPath, wipeSNMPEngineBootsPath, wipeUEFIStatePath, wipeSystemdRandomSeed = oldEngineID, oldBoots, oldUEFI, oldSeed
+		wipeSNMPEngineIDPath, wipeSNMPEngineBootsPath, wipeSystemdRandomSeed = oldEngineID, oldBoots, oldSeed
+		wipePersistentNatGenerationStatePath = oldPersistentNatGen
 		wipeFeedShrinkHistoryPath = oldFeedShrinkHistoryPath
 		wipeNoRedirectsCapturePath = oldNoRedirectsCapturePath
 		wipeEthtoolForcedRegistryPath = oldEthtoolForcedRegistryPath

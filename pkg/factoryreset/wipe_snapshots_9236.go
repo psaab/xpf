@@ -47,18 +47,40 @@ var (
 	}
 )
 
-// dbSnapshotSuffixes are the VersionsDir entry shapes that hold a config-DB
-// copy: the snapshot taken in PREFLIGHT and its in-progress staging sibling
-// (cutover.go: snapPartial = snapDir + partialSuffix).
+// dbSnapshotSuffixes are the direct VersionsDir entry shapes that hold a
+// config-DB copy: the snapshot taken in PREFLIGHT, its in-progress staging
+// sibling (cutover.go: snapPartial = snapDir + partialSuffix), and the
+// durable-replace previous copy (commit_stamp.go: snapshotPrevSuffix).
 //
 // Deliberately NOT a `.` prefix glob. `.<ver>.partial` — a staged copy of a
 // VERSION directory — is binaries, not config, and version dirs plus the
 // `current` symlink are the running system. Widening this to every dotfile
-// would erase the executable the box is about to boot. The scope is the name
-// shape xpf itself gives a DB snapshot, which is also what makes it owned.
-var dbSnapshotSuffixes = []string{".dbsnap", ".dbsnap.partial"}
+// would erase the executable the box is about to boot. The scope is the exact
+// name shapes xpf itself gives a DB snapshot or predecessor recovery backup,
+// which is also what makes them owned (#9236, #20388).
+var dbSnapshotSuffixes = []string{".dbsnap", ".dbsnap.partial", ".dbsnap.prev"}
+
+// dbSnapshotWrapperInner recognizes wrapper directories in VersionsDir that
+// hold a nested config-DB snapshot copy (with master.key) and returns the
+// nested DB-copy directory name:
+//   - `.predbak-*` -> `dbsnap` (commit_stamp.go: backupCommittedPredecessor, #20388)
+//   - `.<ver>.dbsnap.stage-*.partial` -> `tree` (commit_stamp.go: replaceSnapshotDirDurable)
+func dbSnapshotWrapperInner(name string) (string, bool) {
+	if strings.HasPrefix(name, ".predbak-") && len(name) > len(".predbak-") {
+		return "dbsnap", true
+	}
+	if strings.HasPrefix(name, ".") && strings.HasSuffix(name, ".partial") {
+		if idx := strings.Index(name, ".dbsnap.stage-"); idx > 1 {
+			return "tree", true
+		}
+	}
+	return "", false
+}
 
 func isDBSnapshotName(name string) bool {
+	if _, ok := dbSnapshotWrapperInner(name); ok {
+		return true
+	}
 	if !strings.HasPrefix(name, ".") {
 		return false
 	}
@@ -137,6 +159,59 @@ func wipeDBCopyDir(dir, what string, fail func(error)) []configstore.SymlinkedTa
 	return skipped
 }
 
+// wipeDBSnapshotWrapperDir erases a wrapper directory in VersionsDir
+// (`.predbak-*` holding `dbsnap/`, or `.<ver>.dbsnap.stage-*.partial` holding
+// `tree/`) through the same key-first wipeDBCopyDir discipline (#20388).
+func wipeDBSnapshotWrapperDir(dir, innerName, what string, fail func(error)) []configstore.SymlinkedTarget {
+	if sk, isLink := configstore.SymlinkTarget(dir); isLink {
+		slog.Warn("zeroize: "+what+" is a symlink; NOT erasing it — removing it would "+
+			"destroy master.key through the link and leave the config body",
+			"dir", sk.Path, "target", sk.Target)
+		return []configstore.SymlinkedTarget{sk}
+	}
+	var skipped []configstore.SymlinkedTarget
+	innerDir := filepath.Join(dir, innerName)
+	innerIsLink := false
+	if _, err := os.Lstat(innerDir); err == nil {
+		if _, isLink := configstore.SymlinkTarget(innerDir); isLink {
+			innerIsLink = true
+		}
+		skipped = append(skipped, wipeDBCopyDir(innerDir, what+"/"+innerName, fail)...)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		fail(err)
+	}
+	if innerIsLink {
+		// Do not RemoveAll the wrapper when its inner DB-copy directory is a
+		// refused symlink: leave the symlink untouched and report incomplete.
+		return skipped
+	}
+	skipped = append(skipped, wipeDBCopyDir(dir, what, fail)...)
+	return skipped
+}
+
+// wipeVerifyUpgradeDBSnapshots verifies at final verification that no upgrade
+// config-DB snapshot or predecessor recovery backup (`.<ver>.dbsnap*` or
+// `.predbak-*`) survived in versionsDir (#20388).
+func wipeVerifyUpgradeDBSnapshots(versionsDir string) error {
+	if versionsDir == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(versionsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("zeroize: inspect upgrade versions dir %s at final verification: %w", versionsDir, err)
+	}
+	var errs []error
+	for _, e := range entries {
+		if isDBSnapshotName(e.Name()) {
+			errs = append(errs, fmt.Errorf("zeroize: upgrade DB snapshot/backup %s present at final verification", filepath.Join(versionsDir, e.Name())))
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // wipeUpgradeDBSnapshots erases every upgrade config-DB snapshot under
 // versionsDir, key-first, and leaves the executable version directories and the
 // `current` symlink alone — the target is the DB snapshots, not the binaries.
@@ -205,8 +280,13 @@ func wipeUpgradeDBSnapshots(versionsDir string) error {
 		found, herr := configstore.CollectHardlinkedFiles(dir, "")
 		hardlinks = append(hardlinks, found...)
 		fail(herr)
-		skipped = append(skipped,
-			wipeDBCopyDir(dir, "upgrade DB snapshot "+e.Name(), fail)...)
+		if innerName, isWrapper := dbSnapshotWrapperInner(e.Name()); isWrapper {
+			skipped = append(skipped,
+				wipeDBSnapshotWrapperDir(dir, innerName, "upgrade predecessor backup "+e.Name(), fail)...)
+		} else {
+			skipped = append(skipped,
+				wipeDBCopyDir(dir, "upgrade DB snapshot "+e.Name(), fail)...)
+		}
 	}
 	// Make every unlink durable before the reboot that completes the reset.
 	fail(wipeSyncDir(versionsDir))

@@ -38,7 +38,6 @@ var (
 	wipeRootBashHistory           = "/root/.bash_history"
 	wipeSNMPEngineIDPath          = "/var/lib/xpf/snmp-engine-id"
 	wipeSNMPEngineBootsPath       = "/var/lib/xpf/snmp-engineboots"
-	wipeUEFIStatePath             = "/var/lib/xpf/uefi-bootorder-front"
 	wipeFeedShrinkHistoryPath     = configstore.FeedShrinkHistoryPath
 	wipeEthtoolForcedRegistryPath = configstore.EthtoolForcedRegistryPath
 	wipeNoRedirectsCapturePath    = configstore.NoRedirectsCapturePath
@@ -52,7 +51,7 @@ var (
 	wipeDDNSSurfaceAPath          = ddns.DefaultSurfaceAStatePath()
 	wipePasswdBackupPaths         = []string{"/etc/passwd-", "/etc/shadow-", "/etc/group-", "/etc/gshadow-"}
 	wipeManagedHostKeysPath       = "/etc/ssh/ssh_known_hosts"
-	wipeManagedDropins            = []string{
+	defaultWipeManagedDropins     = []string{
 		"/etc/ssh/sshd_config.d/00-xpf.conf",
 		"/etc/ssh/sshd_config.d/xpf.conf",
 		"/etc/chrony/sources.d/xpf.sources",
@@ -61,6 +60,7 @@ var (
 		"/etc/systemd/resolved.conf.d/xpf.conf",
 		"/etc/systemd/resolved.conf.d/bpfrx.conf",
 	}
+	wipeManagedDropins      = append([]string(nil), defaultWipeManagedDropins...)
 	wipeHostnamePath        = "/etc/hostname"
 	wipeHostsPath           = "/etc/hosts"
 	wipeResolvConfPath      = "/etc/resolv.conf"
@@ -150,11 +150,13 @@ var wipeSealMapping = map[string]wipeSealDisposition{
 	"/etc/xpf/.day0-config-applied": {
 		survivor: "overwritten by beginZeroize with the prefixed zeroize-pending record (a metadata record holding ConfigDir/ConfigBase/ArchiveDir and log-file basenames, not tenant secrets), preserved by the config leg while the pending prefix is present, and removed only by completeZeroize after every wipe leg and final verification succeed; on failure it stays as the fail-closed loader gate",
 	},
-	"/etc/xpf/.day0-config-rejected":    {leg: true},
-	"/etc/xpf/.root-grown":              {leg: true},
-	"/var/lib/xpf/snmp-engine-id":       {leg: true},
-	"/var/lib/xpf/snmp-engineboots":     {leg: true},
-	"/var/lib/xpf/uefi-bootorder-front": {leg: true},
+	"/etc/xpf/.day0-config-rejected": {leg: true},
+	"/etc/xpf/.root-grown":           {leg: true},
+	"/var/lib/xpf/snmp-engine-id":    {leg: true},
+	"/var/lib/xpf/snmp-engineboots":  {leg: true},
+	"/var/lib/xpf/uefi-bootorder-front": {
+		survivor: "anti-rollback promoted-slot recovery record paired with /var/lib/xpf/kernel-floor (#19409, #20389): zeroize preserves the enrolled kernel floor and promoted ESP slots, so erasing uefi-bootorder-front would cause fresh-NVRAM recovery to seed superseded xpf-A below the surviving floor; holds only the slot label, never tenant secrets",
+	},
 	// random-seed: removed appliance-only (host state on a foreign host).
 	"/var/lib/systemd/random-seed": {leg: true},
 	// apt lists glob: the lists dir is cleared appliance-only.
@@ -310,7 +312,6 @@ func wipeImageSealResidue() error {
 	for _, path := range []string{
 		wipeSNMPEngineIDPath,
 		wipeSNMPEngineBootsPath,
-		wipeUEFIStatePath,
 		wipeEthtoolForcedRegistryPath,
 		wipeFeedShrinkHistoryPath,
 		wipeNoRedirectsCapturePath,
@@ -693,6 +694,12 @@ func wipeFinalEraseVerification(completion Completion) error {
 		if err := wipeVerifyPersistentNatGenerationState(); err != nil {
 			errs = append(errs, err)
 		}
+	}
+	if err := wipeVerifyUpgradeDBSnapshots(wipeVersionsDir); err != nil {
+		errs = append(errs, err)
+	}
+	if err := wipeVerifyTailscaleStateDirs(completion.tailscaleStateDirs); err != nil {
+		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
 }

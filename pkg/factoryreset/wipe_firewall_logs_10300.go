@@ -60,6 +60,10 @@ type ZeroizeLogInventory struct {
 	// plus .<N> rotations (#16576). "" means persistent tracing was not
 	// configured.
 	TraceFile string
+	// TailscaleStateDirs holds every configured persistent (non-ephemeral)
+	// Tailscale state-dir whose owned node-identity.json and crash temps must
+	// be erased before config removal (#20171). Nil when none is configured.
+	TailscaleStateDirs []string `json:"tailscale_state_dirs,omitempty"`
 }
 
 // ZeroizeLogInventoryFromConfig derives the wipe inventory from a compiled
@@ -69,7 +73,10 @@ func ZeroizeLogInventoryFromConfig(cfg *config.Config) ZeroizeLogInventory {
 	if cfg == nil {
 		return ZeroizeLogInventory{}
 	}
-	inv := ZeroizeLogInventory{SyslogFiles: cfg.SyslogLogFileNames()}
+	inv := ZeroizeLogInventory{
+		SyslogFiles:        cfg.SyslogLogFileNames(),
+		TailscaleStateDirs: tailscaleStateDirsFromConfig(cfg),
+	}
 	if to := cfg.Security.Flow.Traceoptions; to != nil {
 		inv.TraceFile = to.File
 	}
@@ -424,6 +431,9 @@ type Completion struct {
 	// empty-DDNS-store preflight and erases DDNS ownership stores plus
 	// degraded/corrupt residue locally after logging abandoned records.
 	abandonDDNS bool
+	// tailscaleStateDirs carries the persistent Tailscale state-dirs captured
+	// before config erasure for final verification (#20171).
+	tailscaleStateDirs []string
 }
 
 // wipeComplete is the completion for legacy/test direct wipes with no
@@ -510,6 +520,13 @@ func performWipeWithLogInventory(configDir, configBase, archiveDir string, inv Z
 	if err := checkProvisionedAccountsIdle(); err != nil {
 		return err
 	}
+	// #20171: capture any persistent Tailscale state-dirs from the active
+	// config before beginZeroize persists the pending marker and before
+	// wipeConfigDir erases the config root. On a crash retry, beginZeroize
+	// reloads the persisted record's TailscaleStateDirs automatically.
+	if discovered := discoverTailscaleStateDirs(configDir, configBase); len(discovered) > 0 {
+		inv.TailscaleStateDirs = mergeTailscaleStateDirs(inv.TailscaleStateDirs, discovered)
+	}
 	record, err := beginZeroize(configDir, configBase, archiveDir, inv)
 	if err != nil {
 		return err
@@ -524,6 +541,9 @@ func performWipeWithLogInventory(configDir, configBase, archiveDir string, inv Z
 			errors.Is(err, errWipeKeaStop) {
 			return err
 		}
+		errs = append(errs, err)
+	}
+	if err := wipeTailscaleStateDirs(inv.TailscaleStateDirs); err != nil {
 		errs = append(errs, err)
 	}
 	if err := wipeFirewallLogs(inv); err != nil {
@@ -547,6 +567,7 @@ func performWipeWithLogInventory(configDir, configBase, archiveDir string, inv Z
 	// markers may clear, so a fence-escaper write that landed after an
 	// early per-leg check fails the wipe here with the boot gate intact.
 	completion.configDir = configDir
+	completion.tailscaleStateDirs = inv.TailscaleStateDirs
 	if err := wipeFinalEraseVerification(completion); err != nil {
 		errs = append(errs, err)
 	}
