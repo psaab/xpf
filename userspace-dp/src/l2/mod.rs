@@ -27,6 +27,8 @@ mod evpn_local_export_19809_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_c2_l2;
+#[cfg(test)]
 mod vxlan_tests;
 
 use arc_swap::ArcSwap;
@@ -37,7 +39,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-pub(crate) use acl::{L2AclCounter, L2AclPolicer, L2AclState};
+pub(crate) use acl::{L2AclCounter, L2AclPolicer, L2AclState, L2PolicerSpec};
 pub(crate) use fib::{L2Endpoint, ShardedL2Fib};
 pub(crate) use forward::{
     L2DropReason, L2IngressAction, L2TxTarget, L3ToBviAction, evaluate_l2_ingress,
@@ -450,7 +452,7 @@ pub(crate) struct SharedL2Runtime {
     pub(crate) evpn_domains: ArcSwap<FxHashMap<u16, Arc<vxlan::EvpnLiveDomain>>>,
     bd_ids: RwLock<BdIdAllocator>,
     acl_counters: RwLock<FxHashMap<(String, String), Arc<L2AclCounter>>>,
-    acl_policers: RwLock<FxHashMap<String, (u64, u64, Arc<L2AclPolicer>)>>,
+    acl_policers: RwLock<FxHashMap<String, (L2PolicerSpec, Arc<L2AclPolicer>)>>,
     /// Single-word atomic HA mirror: bit 63 = HA configured, bits 0..62 = active RGs.
     ha_state_packed: AtomicU64,
     /// Full lease-aware HA RG table (handles watchdog lease expiry and RG IDs >= 63).
@@ -519,34 +521,28 @@ impl SharedL2Runtime {
         )
     }
 
-    /// Reuse a live L2 ACL policer token bucket when rate+burst match, else allocate fresh.
+    /// Reuse a live L2 ACL policer token bucket when spec matches, else allocate fresh (#19990).
     pub(crate) fn get_or_create_acl_policer(
         &self,
         name: &str,
-        bandwidth_bps: u64,
-        burst_bytes: u64,
+        spec: L2PolicerSpec,
     ) -> Arc<L2AclPolicer> {
         {
             let guard = self.acl_policers.read().unwrap_or_else(|e| e.into_inner());
-            if let Some((bps, burst, p)) = guard.get(name)
-                && *bps == bandwidth_bps
-                && *burst == burst_bytes
+            if let Some((cur_spec, p)) = guard.get(name)
+                && *cur_spec == spec
             {
                 return Arc::clone(p);
             }
         }
         let mut guard = self.acl_policers.write().unwrap_or_else(|e| e.into_inner());
-        if let Some((bps, burst, p)) = guard.get(name)
-            && *bps == bandwidth_bps
-            && *burst == burst_bytes
+        if let Some((cur_spec, p)) = guard.get(name)
+            && *cur_spec == spec
         {
             return Arc::clone(p);
         }
-        let fresh = Arc::new(L2AclPolicer::from_bandwidth_bps(bandwidth_bps, burst_bytes));
-        guard.insert(
-            name.to_string(),
-            (bandwidth_bps, burst_bytes, Arc::clone(&fresh)),
-        );
+        let fresh = Arc::new(L2AclPolicer::from_spec(spec));
+        guard.insert(name.to_string(), (spec, Arc::clone(&fresh)));
         fresh
     }
 

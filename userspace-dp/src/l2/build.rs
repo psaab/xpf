@@ -390,11 +390,9 @@ fn compile_l2_acls(
             continue;
         }
         let idx = acls.policers.len();
-        acls.policers.push(runtime.get_or_create_acl_policer(
-            &p.name,
-            p.bandwidth_bps,
-            p.burst_bytes,
-        ));
+        let spec = super::acl::L2PolicerSpec::from_snapshot(p);
+        acls.policers
+            .push(runtime.get_or_create_acl_policer(&p.name, spec));
         acls.policer_by_name.insert(p.name.clone(), idx);
     }
 

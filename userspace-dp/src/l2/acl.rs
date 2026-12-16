@@ -207,12 +207,59 @@ pub(crate) enum L2AclVerdict {
     PolicerDiscard,
 }
 
-/// Lock-free atomic token bucket for L2 ACL policers.
+/// #19990: Compiled rate-mode and excess-action specification for an L2 ACL policer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct L2PolicerSpec {
+    pub(crate) rate_units_per_sec: u64,
+    pub(crate) burst_units: u64,
+    pub(crate) is_pps: bool,
+    pub(crate) discard_excess: bool,
+}
+
+impl L2PolicerSpec {
+    pub(crate) fn from_snapshot(p: &crate::protocol::PolicerSnapshot) -> Self {
+        let discard_excess = p.discard_excess || p.then_action.trim() == "discard";
+        if p.pps_limit > 0 {
+            let burst = if p.burst_packets == 0 {
+                p.pps_limit.max(1)
+            } else {
+                p.burst_packets
+            };
+            Self {
+                rate_units_per_sec: p.pps_limit,
+                burst_units: burst,
+                is_pps: true,
+                discard_excess,
+            }
+        } else {
+            let rate = if p.bandwidth_bps == 0 {
+                0
+            } else {
+                (p.bandwidth_bps / 8).max(1)
+            };
+            let burst = if p.burst_bytes == 0 {
+                1500
+            } else {
+                p.burst_bytes.max(64)
+            };
+            Self {
+                rate_units_per_sec: rate,
+                burst_units: burst,
+                is_pps: false,
+                discard_excess,
+            }
+        }
+    }
+}
+
+/// Lock-free atomic token bucket for L2 ACL policers (byte-rate or PPS mode, #19990).
 /// Preserves fractional nanosecond remainders and clamps `u128 -> u64` additions safely.
 #[derive(Debug)]
 pub(crate) struct L2AclPolicer {
     pub(crate) rate_bytes_per_sec: u64,
     pub(crate) burst_bytes: u64,
+    pub(crate) is_pps: bool,
+    pub(crate) discard_excess: bool,
     tokens: AtomicU64,
     last_ns: AtomicU64,
     pub(crate) conform_packets: AtomicU64,
@@ -226,10 +273,21 @@ impl L2AclPolicer {
         } else {
             burst_bytes.max(64)
         };
+        Self::from_spec(L2PolicerSpec {
+            rate_units_per_sec: rate_bytes_per_sec,
+            burst_units: burst,
+            is_pps: false,
+            discard_excess: true,
+        })
+    }
+
+    pub(crate) fn from_spec(spec: L2PolicerSpec) -> Self {
         Self {
-            rate_bytes_per_sec,
-            burst_bytes: burst,
-            tokens: AtomicU64::new(burst),
+            rate_bytes_per_sec: spec.rate_units_per_sec,
+            burst_bytes: spec.burst_units,
+            is_pps: spec.is_pps,
+            discard_excess: spec.discard_excess,
+            tokens: AtomicU64::new(spec.burst_units),
             last_ns: AtomicU64::new(0),
             conform_packets: AtomicU64::new(0),
             exceed_packets: AtomicU64::new(0),
@@ -247,13 +305,20 @@ impl L2AclPolicer {
         Self::new(rate_bytes_per_sec, burst_bytes)
     }
 
-    /// Charge `bytes` at `now_ns`. Returns `true` if conforming, `false` if over-rate.
+    #[inline]
+    pub(crate) fn discards_excess(&self) -> bool {
+        self.discard_excess
+    }
+
+    /// Charge `bytes` (or 1 packet in PPS mode) at `now_ns`.
+    /// Returns `true` if conforming, `false` if over-rate.
     #[inline]
     pub(crate) fn allow(&self, bytes: u64, now_ns: u64) -> bool {
         if self.rate_bytes_per_sec == 0 {
             self.conform_packets.fetch_add(1, Ordering::Relaxed);
             return true;
         }
+        let cost = if self.is_pps { 1 } else { bytes };
         let prev_ns = self.last_ns.load(Ordering::Relaxed);
         if prev_ns == 0 {
             let _ = self
@@ -299,13 +364,13 @@ impl L2AclPolicer {
 
         let mut cur = self.tokens.load(Ordering::Relaxed);
         loop {
-            if cur < bytes {
+            if cur < cost {
                 self.exceed_packets.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
             match self.tokens.compare_exchange_weak(
                 cur,
-                cur - bytes,
+                cur - cost,
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             ) {
@@ -449,7 +514,7 @@ impl L2AclState {
                 let Some(policer) = self.policers.get(pidx) else {
                     return L2AclVerdict::PolicerDiscard;
                 };
-                if !policer.allow(fields.frame_len, now_ns) {
+                if !policer.allow(fields.frame_len, now_ns) && policer.discards_excess() {
                     return L2AclVerdict::PolicerDiscard;
                 }
             }
