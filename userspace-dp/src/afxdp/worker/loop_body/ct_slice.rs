@@ -335,10 +335,14 @@ fn run_shared_evidence_leg(
             collected.push(pair);
         }
     }
+    let collected_with_ids: Vec<(SessionKey, crate::nat::NatDecision, u64)> = collected
+        .iter()
+        .map(|(key, nat)| (key.clone(), *nat, sessions.session_id_for(key)))
+        .collect();
     let canonical_transitioned =
-        crate::afxdp::shared_ops::restamp_shared_handshakes_established(
+        crate::afxdp::shared_ops::restamp_shared_handshakes_established_for_incarnations(
             shared_sessions,
-            &collected,
+            &collected_with_ids,
         );
     // #16217: the collected pairs' ACTUAL fwd+rev counts (folded
     // by their serving workers; the promotion above only moved
@@ -348,7 +352,7 @@ fn run_shared_evidence_leg(
     // stamped above; re-stamping the collected subset is a
     // max-idempotent no-cost overlap.)
     counted.clear();
-    for (key, nat) in &collected {
+    for (key, nat, session_id) in &collected_with_ids {
         let (fwd, rev, packet_seen_ns) =
             sessions.packet_counts_and_last_packet_seen_for(key);
         if fwd > 0 || rev > 0 {
@@ -358,7 +362,7 @@ fn run_shared_evidence_leg(
                 fwd,
                 rev,
                 packet_seen_ns,
-                sessions.session_id_for(key),
+                *session_id,
             ));
         }
     }
@@ -368,13 +372,13 @@ fn run_shared_evidence_leg(
         source_namespace,
         &counted,
     );
-    // #16217 / #19473: advance existing forward-wire KEY ALIAS slots
-    // beside the canonical restamp so a completed fabric pair reads
-    // Established under the NAT'd tuple too (in-place only).
-    let alias_transitioned = crate::afxdp::shared_ops::restamp_shared_forward_wire_established(
-        shared_forward_wire_sessions,
-        &collected,
-    );
+    // #16217 / #19473 / #20309: advance existing forward-wire KEY ALIAS slots
+    // beside the canonical restamp, fenced on incarnation id.
+    let alias_transitioned =
+        crate::afxdp::shared_ops::restamp_shared_forward_wire_established_for_incarnations(
+            shared_forward_wire_sessions,
+            &collected_with_ids,
+        );
     // #16217 (ct-slice HA emit): the restamps above advanced
     // THIS node's shared rows, but no HA delta carries that
     // evidence — emission is transition-only and fw0's split

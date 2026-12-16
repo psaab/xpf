@@ -357,24 +357,38 @@ thread_local! {
     pub(in crate::afxdp) static NODE_SERVED_WORK_18663: std::cell::Cell<(u64, u64)> =
         const { std::cell::Cell::new((0, 0)) };
 }
-/// #16223: restamp the shared synced entries for `forward_key` (and
+#[inline]
+fn incarnation_fenced(source_session_id: u64, entry_session_id: u64) -> bool {
+    source_session_id != 0 && entry_session_id != 0 && entry_session_id != source_session_id
+}
+
+/// #16223 / #20309: restamp the shared synced entries for `forward_key` (and
 /// its derived reverse companion) to the Established handshake wire
-/// once a serving worker completes the pair, so sibling replica
-/// tables and the peer-facing expiry probe see node-level proof.
-/// Only ever advances Opening/Pending wires to Established; never
-/// regresses a close or an already-established row.
-pub(in crate::afxdp) fn restamp_shared_handshake_established(
+/// once a serving worker completes the pair, fenced on `source_session_id` so
+/// a stale incarnation S1 can never promote a replacement S2 sitting at the
+/// same 5-tuple.
+pub(in crate::afxdp) fn restamp_shared_handshake_established_for_incarnation(
     shared_sessions: &Arc<ShardedSharedSessions>,
     forward_key: &SessionKey,
     nat: crate::nat::NatDecision,
+    source_session_id: u64,
 ) {
     let established = crate::session::TcpHandshakeState::Established.to_wire();
-    let reverse_key = crate::session::reverse_session_key(forward_key, nat);
-    for candidate in [forward_key, &reverse_key] {
-        shared_sessions.with_entry_mut(candidate, |entry| {
-            if let Some(entry) = entry
-                && entry.tcp_handshake_state != established
+    let mut stale_incarnation = false;
+    let mut canonical_nat = nat;
+    shared_sessions.with_entry_mut(forward_key, |entry| {
+        if let Some(entry) = entry {
+            if incarnation_fenced(source_session_id, entry.session_id) {
+                stale_incarnation = true;
+                return;
+            }
+            if !entry.metadata.is_reverse
+                && source_session_id != 0
+                && entry.session_id == source_session_id
             {
+                canonical_nat = entry.decision.nat;
+            }
+            if entry.tcp_handshake_state != established {
                 entry.tcp_handshake_state = established;
                 // #19992: SYN install stamped the 20 s opening timeout; clear
                 // it on promotion to Established (when not already closing) so
@@ -383,27 +397,80 @@ pub(in crate::afxdp) fn restamp_shared_handshake_established(
                     entry.expires_after_ns = 0;
                 }
             }
+        }
+    });
+    if stale_incarnation {
+        return;
+    }
+    let reverse_key = crate::session::reverse_session_key(forward_key, canonical_nat);
+    if reverse_key != *forward_key {
+        shared_sessions.with_entry_mut(&reverse_key, |entry| {
+            if let Some(entry) = entry
+                && !incarnation_fenced(source_session_id, entry.session_id)
+                && entry.tcp_handshake_state != established
+            {
+                entry.tcp_handshake_state = established;
+                if entry.protocol == crate::ip_proto::PROTO_TCP && entry.tcp_close_class == 0 {
+                    entry.expires_after_ns = 0;
+                }
+            }
         });
     }
 }
 
+/// #20309: incarnation-fenced reverse-packet evidence restamp. Mirrors the
+/// Phase 2 fence in `restamp_shared_packet_counts` so a stale worker retaining
+/// S1 cannot stamp `rev_packets` onto a replacement S2 on the same tuple.
+pub(in crate::afxdp) fn restamp_shared_rev_packets_for_incarnation(
+    shared_sessions: &Arc<ShardedSharedSessions>,
+    forward_key: &SessionKey,
+    nat: crate::nat::NatDecision,
+    source_session_id: u64,
+    rev_packets: u64,
+) {
+    if rev_packets == 0 {
+        return;
+    }
+    let mut stale_incarnation = false;
+    let mut canonical_nat = nat;
+    shared_sessions.with_entry_mut(forward_key, |entry| {
+        if let Some(entry) = entry {
+            if incarnation_fenced(source_session_id, entry.session_id) {
+                stale_incarnation = true;
+                return;
+            }
+            if !entry.metadata.is_reverse
+                && source_session_id != 0
+                && entry.session_id == source_session_id
+            {
+                canonical_nat = entry.decision.nat;
+            }
+            entry.rev_packets = entry.rev_packets.max(rev_packets);
+        }
+    });
+    if stale_incarnation {
+        return;
+    }
+    let reverse_key = crate::session::reverse_session_key(forward_key, canonical_nat);
+    if reverse_key != *forward_key {
+        shared_sessions.with_entry_mut(&reverse_key, |entry| {
+            if let Some(entry) = entry
+                && !incarnation_fenced(source_session_id, entry.session_id)
+            {
+                entry.rev_packets = entry.rev_packets.max(rev_packets);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
 pub(in crate::afxdp) fn restamp_shared_rev_packets(
     shared_sessions: &Arc<ShardedSharedSessions>,
     forward_key: &SessionKey,
     nat: crate::nat::NatDecision,
     rev_packets: u64,
 ) {
-    if rev_packets == 0 {
-        return;
-    }
-    let reverse_key = crate::session::reverse_session_key(forward_key, nat);
-    for candidate in [forward_key, &reverse_key] {
-        shared_sessions.with_entry_mut(candidate, |entry| {
-            if let Some(entry) = entry {
-                entry.rev_packets = entry.rev_packets.max(rev_packets);
-            }
-        });
-    }
+    restamp_shared_rev_packets_for_incarnation(shared_sessions, forward_key, nat, 0, rev_packets);
 }
 
 /// #19175 fold 1 (Codex P2-1): publish an Owner replay's TCP close to the
@@ -1257,35 +1324,57 @@ pub(in crate::afxdp) fn shared_rows_stage_and_counts(
 }
 
 
-/// #16223: periodic maintenance. Advance the shared entries for every
-/// ESTABLISHED forward key in `established_keys` to the Established
-/// handshake wire. Driven from each worker's conntrack-refresh slice (its
-/// own table's completed pairs), so the shared wire that sibling replicas
-/// and the expiry probe consult reflects completions that landed on any
-/// local hit path (slow-path lookup, update/promotion, cache probe). One
-/// lock acquisition per slice; it only ever advances the wire, never
-/// regresses it.
-pub(in crate::afxdp) fn restamp_shared_handshakes_established(
+/// #16223 / #20309: periodic maintenance with per-entry incarnation fencing.
+/// Advances shared forward and reverse entries to Established only when
+/// `source_session_id` matches (or either side is 0).
+pub(in crate::afxdp) fn restamp_shared_handshakes_established_for_incarnations(
     shared_sessions: &Arc<ShardedSharedSessions>,
-    established_keys: &[(SessionKey, crate::nat::NatDecision)],
+    established_keys: &[(SessionKey, crate::nat::NatDecision, u64)],
 ) -> Vec<(SessionKey, crate::nat::NatDecision)> {
     let mut transitioned = Vec::new();
     if established_keys.is_empty() {
         return transitioned;
     }
     let established = crate::session::TcpHandshakeState::Established.to_wire();
-    for (forward_key, nat) in established_keys {
-        let reverse_key = crate::session::reverse_session_key(forward_key, *nat);
+    for (forward_key, nat, source_session_id) in established_keys {
+        let mut stale_incarnation = false;
+        let mut canonical_nat = *nat;
         let mut advanced = false;
-        for candidate in [forward_key, &reverse_key] {
-            shared_sessions.with_entry_mut(candidate, |entry| {
-                if let Some(entry) = entry
-                    && entry.tcp_handshake_state != established
+        shared_sessions.with_entry_mut(forward_key, |entry| {
+            if let Some(entry) = entry {
+                if incarnation_fenced(*source_session_id, entry.session_id) {
+                    stale_incarnation = true;
+                    return;
+                }
+                if !entry.metadata.is_reverse
+                    && *source_session_id != 0
+                    && entry.session_id == *source_session_id
                 {
+                    canonical_nat = entry.decision.nat;
+                }
+                if entry.tcp_handshake_state != established {
                     entry.tcp_handshake_state = established;
                     // #19992: clear the stale opening-stage timeout on promotion
                     // so post-rebuild idle sweeps use the established window
                     // (while preserving closing windows when tcp_close_class != 0).
+                    if entry.protocol == crate::ip_proto::PROTO_TCP && entry.tcp_close_class == 0 {
+                        entry.expires_after_ns = 0;
+                    }
+                    advanced = true;
+                }
+            }
+        });
+        if stale_incarnation {
+            continue;
+        }
+        let reverse_key = crate::session::reverse_session_key(forward_key, canonical_nat);
+        if reverse_key != *forward_key {
+            shared_sessions.with_entry_mut(&reverse_key, |entry| {
+                if let Some(entry) = entry
+                    && !incarnation_fenced(*source_session_id, entry.session_id)
+                    && entry.tcp_handshake_state != established
+                {
+                    entry.tcp_handshake_state = established;
                     if entry.protocol == crate::ip_proto::PROTO_TCP && entry.tcp_close_class == 0 {
                         entry.expires_after_ns = 0;
                     }
@@ -1300,48 +1389,42 @@ pub(in crate::afxdp) fn restamp_shared_handshakes_established(
     transitioned
 }
 
-/// #16217 / #19473: advance the existing forward-wire KEY ALIAS slot
-/// (`forward_wire_key(key, decision.nat)`) in
-/// `shared_forward_wire_sessions` to Established for a completed
-/// forward pair. The canonical restamp lives in
-/// `restamp_shared_handshakes_established`; this wrapper owns ONLY
-/// in-place updates on the alias slot, which that restamp never writes,
-/// so a fabric-ingress adopter looking the NAT'd tuple up directly sees
-/// an Established forward entry. Only for wire != key (no-NAT:
-/// wire == key: no-op, taking no map lock when the whole batch is
-/// untranslated). Never regresses a wire already Established; does not
-/// publish deltas; and NEVER inserts a missing alias (#19473).
-///
-/// Why in-place only (#19473): every legitimate forward-wire alias is
-/// created by `publish_shared_session` (or sole-survivor restore in
-/// `retire_forward_wire_alias_locked`) together with its
-/// `wire_ambiguities`, `owner_rg_indexes.forward_wire_sessions`, and
-/// `stage_counts_forward_wire_sessions` registrations. Cloning from an
-/// earlier `shared_sessions` snapshot after releasing that lock could
-/// resurrect a deleted or re-NAT'd session as an ownerless orphan alias
-/// that nothing retires and that falsely marks the next session reusing
-/// the SNAT tuple ambiguous (#14383/#19179). The update arm also checks
-/// `entry.key == *forward_key && !entry.metadata.is_reverse &&
-/// entry.decision.nat == *nat` so a colliding or reused SNAT tuple's
-/// replacement session is never stamped Established by a stale caller.
-/// One single-lock acquisition (`shared_forward_wire_sessions` only)
-/// per NAT'd batch; zero `shared_sessions` contention and zero heap
-/// allocations on steady-state calls.
-pub(in crate::afxdp) fn restamp_shared_forward_wire_established(
-    shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+#[cfg(test)]
+pub(in crate::afxdp) fn restamp_shared_handshakes_established(
+    shared_sessions: &Arc<ShardedSharedSessions>,
     established_keys: &[(SessionKey, crate::nat::NatDecision)],
 ) -> Vec<(SessionKey, crate::nat::NatDecision)> {
-    if !established_keys.iter().any(|(forward_key, nat)| {
+    let with_ids: Vec<(SessionKey, crate::nat::NatDecision, u64)> = established_keys
+        .iter()
+        .map(|(k, nat)| (k.clone(), *nat, 0))
+        .collect();
+    restamp_shared_handshakes_established_for_incarnations(shared_sessions, &with_ids)
+}
+
+/// #16217 / #19473 / #20309: advance existing forward-wire KEY ALIAS slots
+/// (`forward_wire_key(key, decision.nat)`) in `shared_forward_wire_sessions`
+/// to Established in-place, fenced on `(key, !is_reverse, nat, session_id)`.
+pub(in crate::afxdp) fn restamp_shared_forward_wire_established_for_incarnations(
+    shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    established_keys: &[(SessionKey, crate::nat::NatDecision, u64)],
+) -> Vec<(SessionKey, crate::nat::NatDecision)> {
+    if !established_keys.iter().any(|(forward_key, nat, _)| {
         crate::session::forward_wire_key(forward_key, *nat) != *forward_key
     }) {
         return Vec::new();
     }
     #[cfg(test)]
-    super::restamp_wire_alias_19473_tests::before_wire_lock(established_keys);
+    {
+        let pairs: Vec<(SessionKey, crate::nat::NatDecision)> = established_keys
+            .iter()
+            .map(|(k, nat, _)| (k.clone(), *nat))
+            .collect();
+        super::restamp_wire_alias_19473_tests::before_wire_lock(&pairs);
+    }
     let established = crate::session::TcpHandshakeState::Established.to_wire();
     let mut wire_sessions = lock_shared_recover(shared_forward_wire_sessions);
     let mut transitioned = Vec::new();
-    for (forward_key, nat) in established_keys {
+    for (forward_key, nat, source_session_id) in established_keys {
         let wire_key = crate::session::forward_wire_key(forward_key, *nat);
         if wire_key == *forward_key {
             continue;
@@ -1350,6 +1433,7 @@ pub(in crate::afxdp) fn restamp_shared_forward_wire_established(
             && entry.key == *forward_key
             && !entry.metadata.is_reverse
             && entry.decision.nat == *nat
+            && !incarnation_fenced(*source_session_id, entry.session_id)
             && entry.tcp_handshake_state != established
         {
             entry.tcp_handshake_state = established;
@@ -1361,4 +1445,19 @@ pub(in crate::afxdp) fn restamp_shared_forward_wire_established(
         }
     }
     transitioned
+}
+
+#[cfg(test)]
+pub(in crate::afxdp) fn restamp_shared_forward_wire_established(
+    shared_forward_wire_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
+    established_keys: &[(SessionKey, crate::nat::NatDecision)],
+) -> Vec<(SessionKey, crate::nat::NatDecision)> {
+    let with_ids: Vec<(SessionKey, crate::nat::NatDecision, u64)> = established_keys
+        .iter()
+        .map(|(k, nat)| (k.clone(), *nat, 0))
+        .collect();
+    restamp_shared_forward_wire_established_for_incarnations(
+        shared_forward_wire_sessions,
+        &with_ids,
+    )
 }

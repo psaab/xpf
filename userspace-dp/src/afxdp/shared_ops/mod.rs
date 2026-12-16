@@ -66,6 +66,8 @@ mod reverse_synth;
 mod sharded_sessions;
 mod store;
 #[cfg(test)]
+pub(crate) mod restamp_incarnation_fence_20309_tests;
+#[cfg(test)]
 pub(crate) mod restamp_wire_alias_19473_tests;
 #[cfg(test)]
 pub(crate) mod shared_session_wire_alias_19179_tests;

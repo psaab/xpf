@@ -1728,34 +1728,37 @@ fn handle_cache_hit_stage_transition(
 ) {
     let (fwd, rev, packet_seen_ns) =
         sessions.packet_counts_and_last_packet_seen_for(&stage_forward_key);
+    let source_session_id = sessions.session_id_for(&stage_forward_key);
     crate::afxdp::shared_ops::restamp_shared_packet_counts(
         worker_ctx.shared_sessions,
         worker_ctx.shared_forward_wire_sessions,
         &stage_forward_key,
         stage_forward_nat,
         sessions.session_id_namespace(),
-        sessions.session_id_for(&stage_forward_key),
+        source_session_id,
         packet_seen_ns,
         fwd,
         rev,
     );
     let rev = sessions.rev_packets_for(&stage_forward_key);
     if rev > 0 {
-        crate::afxdp::shared_ops::restamp_shared_rev_packets(
+        crate::afxdp::shared_ops::restamp_shared_rev_packets_for_incarnation(
             worker_ctx.shared_sessions,
             &stage_forward_key,
             stage_forward_nat,
+            source_session_id,
             rev,
         );
     }
-    crate::afxdp::shared_ops::restamp_shared_handshake_established(
+    crate::afxdp::shared_ops::restamp_shared_handshake_established_for_incarnation(
         worker_ctx.shared_sessions,
         &stage_forward_key,
         stage_forward_nat,
+        source_session_id,
     );
-    crate::afxdp::shared_ops::restamp_shared_forward_wire_established(
+    crate::afxdp::shared_ops::restamp_shared_forward_wire_established_for_incarnations(
         worker_ctx.shared_forward_wire_sessions,
-        &[(stage_forward_key.clone(), stage_forward_nat)],
+        &[(stage_forward_key.clone(), stage_forward_nat, source_session_id)],
     );
     let timeout_secs = sessions.timeout_secs_for(&stage_forward_key);
     let state = sessions.conntrack_state_for(&stage_forward_key);
