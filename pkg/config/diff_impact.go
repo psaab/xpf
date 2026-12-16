@@ -133,10 +133,10 @@ func PlanConfigImpact(oldTree, newTree *ConfigTree) *ImpactPlan {
 // group references for the specified cluster member (`nodeID >= 0`) or using
 // the generic standalone fallback when `nodeID < 0` (#19606).
 func PlanConfigImpactForNode(oldTree, newTree *ConfigTree, nodeID int) *ImpactPlan {
-	oldEff, oldErr := effectiveTreeForImpactForNode(oldTree, nodeID)
-	newEff, newErr := effectiveTreeForImpactForNode(newTree, nodeID)
+	oldEff, oldDiag := effectiveTreeForImpactForNode(oldTree, nodeID)
+	newEff, newDiag := effectiveTreeForImpactForNode(newTree, nodeID)
 	plan := planConfigImpactEffective(oldEff, newEff)
-	plan.Warnings = appendExpansionWarningsForImpact(oldTree == newTree, oldErr, newErr)
+	plan.Warnings = appendExpansionWarningsForImpact(oldTree == newTree, oldDiag, newDiag)
 	return plan
 }
 
@@ -155,24 +155,52 @@ func PlanConfigImpactAtPathForNode(oldTree, newTree *ConfigTree, path []string, 
 	if len(path) == 0 {
 		return PlanConfigImpactForNode(oldTree, newTree, nodeID)
 	}
-	oldEff, oldErr := effectiveTreeForImpactForNode(oldTree, nodeID)
-	newEff, newErr := effectiveTreeForImpactForNode(newTree, nodeID)
+	oldEff, oldDiag := effectiveTreeForImpactForNode(oldTree, nodeID)
+	newEff, newDiag := effectiveTreeForImpactForNode(newTree, nodeID)
 	oldScoped := wrapScopedSelectionForImpact(selectScoped(oldEff, path, scopedCleartext))
 	newScoped := wrapScopedSelectionForImpact(selectScoped(newEff, path, scopedCleartext))
 	plan := planConfigImpactEffective(oldScoped, newScoped)
-	plan.Warnings = appendExpansionWarningsForImpact(oldTree == newTree, oldErr, newErr)
+	plan.Warnings = appendExpansionWarningsForImpact(oldTree == newTree, oldDiag, newDiag)
 	return plan
 }
 
-func appendExpansionWarningsForImpact(sameTree bool, oldErr, newErr error) []string {
+type impactEffectiveDiag struct {
+	groupErr      error
+	rangeErr      error
+	rangeWarnings []string
+}
+
+func appendExpansionWarningsForImpact(sameTree bool, oldDiag, newDiag impactEffectiveDiag) []string {
 	var warnings []string
-	if oldErr != nil {
-		warnings = append(warnings, fmt.Sprintf(
-			"group expansion unresolved in base config: %v; impact plan evaluated without full group inheritance", oldErr))
+	seen := make(map[string]struct{})
+	add := func(w string) {
+		if _, dup := seen[w]; dup {
+			return
+		}
+		seen[w] = struct{}{}
+		warnings = append(warnings, w)
 	}
-	if newErr != nil && !(sameTree && oldErr != nil && newErr.Error() == oldErr.Error()) {
-		warnings = append(warnings, fmt.Sprintf(
-			"group expansion unresolved in candidate config: %v; impact plan evaluated without full group inheritance", newErr))
+	if oldDiag.groupErr != nil {
+		add(fmt.Sprintf(
+			"group expansion unresolved in base config: %v; impact plan evaluated without full group inheritance", oldDiag.groupErr))
+	}
+	if newDiag.groupErr != nil && !(sameTree && oldDiag.groupErr != nil && newDiag.groupErr.Error() == oldDiag.groupErr.Error()) {
+		add(fmt.Sprintf(
+			"group expansion unresolved in candidate config: %v; impact plan evaluated without full group inheritance", newDiag.groupErr))
+	}
+	if oldDiag.rangeErr != nil {
+		add(fmt.Sprintf(
+			"interface-range expansion unresolved in base config: %v; impact plan evaluated without full interface-range expansion", oldDiag.rangeErr))
+	}
+	if newDiag.rangeErr != nil && !(sameTree && oldDiag.rangeErr != nil && newDiag.rangeErr.Error() == oldDiag.rangeErr.Error()) {
+		add(fmt.Sprintf(
+			"interface-range expansion unresolved in candidate config: %v; impact plan evaluated without full interface-range expansion", newDiag.rangeErr))
+	}
+	for _, w := range oldDiag.rangeWarnings {
+		add(w)
+	}
+	for _, w := range newDiag.rangeWarnings {
+		add(w)
 	}
 	return warnings
 }
@@ -389,31 +417,101 @@ func RenderImpactPlan(plan *ImpactPlan) string {
 	return b.String()
 }
 
-func effectiveTreeForImpactForNode(t *ConfigTree, nodeID int) (*ConfigTree, error) {
+func effectiveTreeForImpactForNode(t *ConfigTree, nodeID int) (*ConfigTree, impactEffectiveDiag) {
 	if t == nil {
-		return &ConfigTree{}, nil
+		return &ConfigTree{}, impactEffectiveDiag{}
 	}
 	// #19599: always operate on an owned deep copy so an all-active tree that
 	// falls back on group-expansion failure never aliases the caller's tree
 	// when annotations are stripped.
 	eff := t.cloneForExpansion()
+	// #20123: run the same compact-stanza normalization (pre-group) and
+	// interface-range expansion (post-group) that the compiler executes so
+	// brace-elided interfaces/routing-instances and interface-range edits are
+	// classified on the effective tree shape rather than raw AST syntax.
+	normalizeCompactStanzas(eff)
 	expanded := eff.Clone()
-	var expandErr error
+	var diag impactEffectiveDiag
 	if nodeID >= 0 {
 		if err := expanded.ExpandGroupsWithVars(map[string]string{"node": fmt.Sprintf("node%d", nodeID)}); err == nil {
 			eff = expanded
 		} else {
-			expandErr = err
+			diag.groupErr = err
 		}
 	} else {
 		if _, err := expanded.ExpandGroupsNodeFallback15031(false); err == nil {
 			eff = expanded
 		} else {
-			expandErr = err
+			diag.groupErr = err
 		}
 	}
+	diag.rangeWarnings, diag.rangeErr = expandInterfaceRanges(eff)
+	expandPackedInterfaceBodiesForImpact(eff)
 	stripAnnotationsForImpact(eff.Children)
-	return eff, expandErr
+	return eff, diag
+}
+
+// expandPackedInterfaceBodiesForImpact unfolds packed tails remaining on
+// interface and unit nodes after normalizeCompactStanzas (for example
+// `interfaces ge-0/0/0 mtu 1500;` -> `interfaces { ge-0/0/0 { mtu 1500; } }`)
+// using the same schema-backed packedBodyChildren helper the compiler calls,
+// so braced and brace-elided interface spellings compare and classify
+// identically (#20123).
+func expandPackedInterfaceBodiesForImpact(eff *ConfigTree) {
+	if eff == nil || schemaInterfaces == nil || schemaInterfaces.wildcard == nil {
+		return
+	}
+	ifSchema := schemaInterfaces.wildcard
+	unitSchema := ifSchema.children["unit"]
+	for _, root := range eff.FindChildren("interfaces") {
+		for _, ifNode := range root.Children {
+			if ifNode == nil || len(ifNode.Keys) == 0 {
+				continue
+			}
+			if len(ifNode.Keys) > 1 {
+				if children, dec := packedBodyChildrenWithDecline(ifNode, ifSchema); !dec.declined && len(children) > 0 {
+					markSynthesizedLeavesForImpact(children)
+					ifNode.Children = children
+					ifNode.Keys = append([]string(nil), ifNode.Keys[:1]...)
+					ifNode.KeysQuoted = nil
+					ifNode.KeysBracketed = nil
+					ifNode.BracketedClosed = false
+					ifNode.IsLeaf = false
+				}
+			}
+			if unitSchema == nil {
+				continue
+			}
+			for _, child := range ifNode.Children {
+				if child == nil || len(child.Keys) <= 2 || child.Keys[0] != "unit" {
+					continue
+				}
+				if children, dec := packedBodyChildrenWithDecline(child, unitSchema); !dec.declined && len(children) > 0 {
+					markSynthesizedLeavesForImpact(children)
+					child.Children = children
+					child.Keys = append([]string(nil), child.Keys[:2]...)
+					child.KeysQuoted = nil
+					child.KeysBracketed = nil
+					child.BracketedClosed = false
+					child.IsLeaf = false
+				}
+			}
+		}
+	}
+}
+
+func markSynthesizedLeavesForImpact(nodes []*Node) {
+	for _, n := range nodes {
+		if n == nil {
+			continue
+		}
+		if len(n.Children) == 0 {
+			n.IsLeaf = true
+		} else {
+			n.IsLeaf = false
+			markSynthesizedLeavesForImpact(n.Children)
+		}
+	}
 }
 
 func stripAnnotationsForImpact(nodes []*Node) {
