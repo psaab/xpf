@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"sort"
 )
 
@@ -114,6 +115,22 @@ func validateOneTunnelOuterFamily(tc *TunnelConfig, lenient bool) error {
 	}
 	if tc.Source == "" || tc.Destination == "" {
 		return nil
+	}
+	// #20235: reject IPv4-mapped IPv6 literals on GRE/IPIP outer endpoints on
+	// strict commit (warn on lenient boot) so Go and Rust never disagree on
+	// outer family vs IpAddr variant.
+	for _, ep := range []struct {
+		role string
+		raw  string
+	}{
+		{"source", tc.Source},
+		{"destination", tc.Destination},
+	} {
+		if addr, err := netip.ParseAddr(ep.raw); err == nil && addr.Is4In6() {
+			return fmt.Errorf(
+				"outer %s %s is an IPv4-mapped IPv6 address; use the canonical IPv4 address %s (#20235)",
+				ep.role, ep.raw, addr.Unmap())
+		}
 	}
 	src := net.ParseIP(tc.Source)
 	dst := net.ParseIP(tc.Destination)

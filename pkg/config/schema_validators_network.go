@@ -65,7 +65,19 @@ func ValidateTunnelEndpoint(raw string) error {
 	if raw != strings.TrimSpace(raw) {
 		return fmt.Errorf("invalid tunnel endpoint %q (leading or trailing whitespace is not allowed; use a bare IP address)", raw)
 	}
-	return ValidateIPAddress(raw)
+	if err := ValidateIPAddress(raw); err != nil {
+		return err
+	}
+	// #20235: Go's net.ParseIP().To4() classifies IPv4-mapped IPv6 literals
+	// (`::ffff:a.b.c.d` / `::ffff:xxxx:yyyy`) as IPv4 (`inet`), whereas Rust's
+	// IpAddr::from_str parses them as IpAddr::V6 — causing a family-tag/address
+	// mismatch where AF_INET GRE encap returns None and decap keys never match.
+	// Reject mapped literals at admission and direct operators to the canonical
+	// IPv4 address.
+	if addr, err := netip.ParseAddr(raw); err == nil && addr.Is4In6() {
+		return fmt.Errorf("IPv4-mapped IPv6 address %q is not allowed as a tunnel endpoint; use the canonical IPv4 address %s (#20235)", raw, addr.Unmap())
+	}
+	return nil
 }
 
 // ValidateBGPClusterID accepts a BGP route-reflector cluster-id in exactly the

@@ -207,6 +207,24 @@ func buildTunnelEndpointSnapshots(cfg *config.Config, interfaces []InterfaceSnap
 				}
 			}
 		}
+		// #20235: canonicalize IPv4-mapped IPv6 literals (`::ffff:a.b.c.d`) on
+		// non-WireGuard tunnels to dotted-quad IPv4 before building snapshots
+		// so a leniently-loaded legacy config emits IpAddr::V4 under AF_INET
+		// instead of an outer_family="inet" + V6 address mismatch in Rust.
+		snapSource := tunnel.Source
+		snapDestination := tunnel.Destination
+		if !isWireguard {
+			if ip := net.ParseIP(snapSource); ip != nil {
+				if v4 := ip.To4(); v4 != nil {
+					snapSource = v4.String()
+				}
+			}
+			if ip := net.ParseIP(snapDestination); ip != nil {
+				if v4 := ip.To4(); v4 != nil {
+					snapDestination = v4.String()
+				}
+			}
+		}
 		snap := TunnelEndpointSnapshot{
 			ID:                   id,
 			Interface:            ifName,
@@ -217,8 +235,8 @@ func buildTunnelEndpointSnapshots(cfg *config.Config, interfaces []InterfaceSnap
 			MTU:                  iface.MTU,
 			Mode:                 string(tunnel.Mode),
 			OuterFamily:          outerFamily,
-			Source:               tunnel.Source,
-			Destination:          tunnel.Destination,
+			Source:               snapSource,
+			Destination:          snapDestination,
 			Key:                  tunnel.Key,
 			TTL:                  ttl,
 			TransportTable:       transportTable,
