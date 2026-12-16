@@ -963,8 +963,8 @@ func TestPrimaryLimitsDefaults19374(t *testing.T) {
 	if primaryConnectionTimeout != 30*time.Second {
 		t.Fatalf("primaryConnectionTimeout = %v, want 30s", primaryConnectionTimeout)
 	}
-	if primaryKeepaliveTime != 2*time.Minute {
-		t.Fatalf("primaryKeepaliveTime = %v, want 2m", primaryKeepaliveTime)
+	if primaryKeepaliveTime != 2*time.Hour {
+		t.Fatalf("primaryKeepaliveTime = %v, want 2h (#20362)", primaryKeepaliveTime)
 	}
 	if primaryKeepaliveTimeout != 20*time.Second {
 		t.Fatalf("primaryKeepaliveTimeout = %v, want 20s", primaryKeepaliveTimeout)

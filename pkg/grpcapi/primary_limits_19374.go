@@ -41,15 +41,17 @@ package grpcapi
 //      AuthInfo so lookupPeer still runs exactly once per connection), and
 //      enforces per-UID non-root caps and a root-only tail reserve so no
 //      unprivileged UID(s) can starve root CLI or other authorized operators.
-//   3. Config-lock-aware idle reaping (primaryIdleStatsHandler) + keepalive
-//      liveness probes (Time=2m, Timeout=20s): reaps idle connections with zero
+//   3. Config-lock-aware idle reaping (primaryIdleStatsHandler) + long keepalive
+//      backstop (Time=2h, Timeout=20s, #20362): reaps idle connections with zero
 //      active RPCs/streams after primaryMaxConnectionIdle (5m) UNLESS the
 //      connection currently owns the active config lock in s.store
 //      (ConfigHolder() == connSessionID). Using a config-lock-aware reaper
-//      instead of grpc-go's blind MaxConnectionIdle preserves an operator's
-//      idle `[edit]` session (preventing ConnEnd from wiping staged candidate
-//      edits) and active MonitorInterface/Ping/Traceroute streams while still
-//      reaping preface-only and post-ExitConfigure idle connections.
+//      instead of grpc-go's blind MaxConnectionIdle or an aggressive 2m
+//      keepalive preserves both idle and Ctrl-Z/SIGSTOP-suspended `[edit]`
+//      sessions (preventing ConnEnd from wiping staged candidate edits) and
+//      active MonitorInterface/Ping/Traceroute streams while still reaping
+//      preface-only, dead (immediate loopback FIN/RST), and post-ExitConfigure
+//      idle connections.
 
 import (
 	"context"
@@ -82,11 +84,15 @@ const primaryMaxHeaderListSize = 64 << 10 // 64 KiB
 // loopback listener (grpc-go's default is 120s).
 const primaryConnectionTimeout = 30 * time.Second
 
-// primaryKeepaliveTime and primaryKeepaliveTimeout enable server-initiated
-// HTTP/2 PING liveness detection for dead loopback peers without severing live
-// idle CLI connections (grpc-go clients automatically ACK HTTP/2 PINGs).
+// primaryKeepaliveTime and primaryKeepaliveTimeout configure the loopback
+// HTTP/2 PING backstop (#19374, #20362). On loopback, a dead process closes
+// its TCP socket immediately via kernel FIN/RST (firing ConnEnd), and idle
+// non-config-lock connections are reaped at primaryMaxConnectionIdle (5m).
+// Keeping the PING interval at grpc-go's 2h default prevents a Ctrl-Z /
+// SIGSTOP-suspended CLI in [edit] from being closed at ~2m20s and having
+// ConnEnd silently discard its staged candidate and config lock.
 const (
-	primaryKeepaliveTime    = 2 * time.Minute
+	primaryKeepaliveTime    = 2 * time.Hour
 	primaryKeepaliveTimeout = 20 * time.Second
 )
 

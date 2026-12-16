@@ -209,21 +209,26 @@ addition to the post-decode `#5278` interceptors:
   batched `/proc/net/tcp{,6}` lookup in `ServerHandshake` (~5–10 ms) before
   over-quota UIDs are closed and freed; sustained bursts past `rawLimit = 256`
   are dropped at `Accept` until the in-flight batch clears.
-- **Config-lock-aware idle reaping and keepalive liveness probes:**
-  `buildPrimaryServer` configures `KeepaliveParams{Time: 2m, Timeout: 20s}` for
-  dead-peer detection without setting grpc-go's blind `MaxConnectionIdle` or
-  `MaxConnectionAge` (which would close an idle operator `[edit]` connection
-  and trigger `configLockStatsHandler`'s `ConnEnd` release, wiping staged
-  candidate edits). Instead, `primaryIdleStatsHandler` reaps idle connections
-  with zero active RPCs/streams after `primaryMaxConnectionIdle` (`5m`) ONLY
-  when `s.store.ConfigHolder()` is not that connection's `connSessionID`, and
+- **Config-lock-aware idle reaping and suspend-safe keepalive backstop (#20362):**
+  `buildPrimaryServer` configures `KeepaliveParams{Time: 2h, Timeout: 20s}` as
+  a long backstop (matching grpc-go's default) instead of an aggressive `2m`
+  PING (which closed a `Ctrl-Z`/`SIGSTOP`-suspended CLI in `[edit]` after
+  ~2m20s and fired `ConnEnd`, silently wiping staged candidate edits and
+  releasing an exclusive lock). On loopback, genuinely dead client processes
+  close their TCP sockets immediately via kernel FIN/RST, firing `ConnEnd`
+  without waiting for keepalive. `buildPrimaryServer` also avoids grpc-go's
+  blind `MaxConnectionIdle` / `MaxConnectionAge`; instead,
+  `primaryIdleStatsHandler` reaps idle connections with zero active
+  RPCs/streams after `primaryMaxConnectionIdle` (`5m`) ONLY when
+  `s.store.ConfigHolder()` is not that connection's `connSessionID`, and
   synchronizes stream admission in `primaryInTapHandle` (`onTapStream`) against
   `onIdleTick` under `primaryIdleConn.mu` so an arriving `EnterConfigure` RPC
   can never be admitted onto a connection whose idle close already committed
-  (returning `codes.Unavailable` instead). Active CLI `configure` sessions
-  (shared or exclusive) and active streaming RPCs (`MonitorInterface`,
+  (returning `codes.Unavailable` instead). Active and suspended CLI `configure`
+  sessions (shared or exclusive) and active streaming RPCs (`MonitorInterface`,
   `MonitorPacketDrop`, `Ping`, `Traceroute`) are preserved; preface-only idle
-  connections and post-`ExitConfigure` idle connections are reaped cleanly.
+  connections, post-reclaim idle connections, and post-`ExitConfigure` idle
+  connections are reaped cleanly.
 
 **Fabric pre-auth connection bound (#16478, #19347).** Per-RPC auth cannot bound
 connection admission: a host without the PSK that completes the HTTP/2
