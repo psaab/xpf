@@ -36,6 +36,7 @@ import (
 
 	"github.com/psaab/xpf/pkg/fsatomic"
 	"github.com/psaab/xpf/pkg/upgrade"
+	"github.com/psaab/xpf/pkg/upgrade/lock"
 	"github.com/psaab/xpf/pkg/upgrade/manifest"
 	"github.com/psaab/xpf/pkg/upgrade/stagedgen"
 )
@@ -49,6 +50,9 @@ const (
 	defaultVersionsDir  = upgrade.DefaultVersionsDir
 	defaultStagedGenDir = upgrade.DefaultStagedGenDir
 	defaultSbinDir      = upgrade.DefaultSbinDir
+	defaultJournalPath  = upgrade.DefaultJournalPath
+	defaultBinaryFloor  = upgrade.DefaultBinaryFloorPath
+	defaultLockPath     = lock.DefaultPath
 
 	currentLink = "current"
 )
@@ -71,6 +75,15 @@ type Config struct {
 	// has a pinned source.
 	StagedGenDir string
 	SbinDir      string
+	// JournalPath is the upgrade journal path whose pinned SourceGeneration
+	// is protected from staged-gen GC (#20478, mirroring publish-generation).
+	JournalPath string
+	// BinaryFloorPath is the binary anti-rollback floor checked before any
+	// versioned-runtime or staged-gen mutation (#20478).
+	BinaryFloorPath string
+	// LockPath is the host-wide advisory upgrade lock path taken around the
+	// entire seed/publish/GC sequence (#20478, stagedgen.Publish contract).
+	LockPath string
 
 	// Logf is an optional progress sink (defaults to no-op).
 	Logf func(format string, args ...any)
@@ -95,6 +108,15 @@ func (c *Config) withDefaults() {
 	}
 	if c.SbinDir == "" {
 		c.SbinDir = defaultSbinDir
+	}
+	if c.JournalPath == "" {
+		c.JournalPath = defaultJournalPath
+	}
+	if c.BinaryFloorPath == "" {
+		c.BinaryFloorPath = defaultBinaryFloor
+	}
+	if c.LockPath == "" {
+		c.LockPath = defaultLockPath
 	}
 	if c.Logf == nil {
 		c.Logf = func(string, ...any) {}
@@ -139,6 +161,19 @@ func Seed(cfg Config) (err error) {
 	}
 	if err := upgrade.ValidateDebianPackageVersion(packageVersion); err != nil {
 		return fmt.Errorf("seed: installed Debian package version is not orderable: %w", err)
+	}
+
+	// #20478: honor stagedgen.Publish's caller contract and serialize recovery
+	// re-runs against concurrent cuts. Acquire the host-wide upgrade lock and
+	// enforce the binary anti-rollback floor BEFORE any filesystem mutation.
+	h, lerr := lock.AcquireAt(cfg.LockPath, "seed-runtime", ver)
+	if lerr != nil {
+		return fmt.Errorf("seed: acquire upgrade lock: %w", lerr)
+	}
+	defer func() { _ = h.Release() }()
+
+	if err := upgrade.CheckBinaryFloorAt(cfg.BinaryFloorPath, packageVersion); err != nil {
+		return fmt.Errorf("seed: %w", err)
 	}
 
 	if err := fsatomic.MkdirAllDurable(cfg.VersionsDir, 0o755); err != nil {
@@ -234,13 +269,23 @@ func Seed(cfg Config) (err error) {
 	if _, perr := sgCfg.Publish(); perr != nil {
 		return fmt.Errorf("seed: publish initial staged generation: %w", perr)
 	}
-	// GC the staged-generation root (Copilot): a repeated seed (manual
-	// `xpfd seed-runtime` or repeated postinst retries) publishes a fresh
-	// generation each time, so without a GC they accumulate. Best-effort — a
-	// GC failure does not fail the seed (the publish already succeeded). No
-	// cut runs at first-install seed time, so no journal protection is needed.
-	if gcErr := sgCfg.GC(nil); gcErr != nil {
-		logf("seed: WARN staged-gen gc failed: %v", gcErr)
+	// #20478: GC the staged-generation root with the SAME fail-closed journal
+	// protection as `xpfd publish-generation` (#4876). docs/in-place-upgrade.md
+	// directs operators to re-run `xpfd seed-runtime` for recovery on upgraded
+	// hosts; passing GC(nil) could reap a crashed cut's pinned SourceGeneration
+	// and brick resume. When the journal is unreadable/malformed, skip GC
+	// fail-closed rather than guessing an empty protection set.
+	pinned, jerr := upgrade.ReadJournalSourceGeneration(cfg.JournalPath)
+	if jerr != nil {
+		logf("seed: WARN read journal for GC protection: %v; skipping GC to avoid reaping a pinned generation", jerr)
+	} else {
+		protected := map[string]bool{}
+		if pinned != "" {
+			protected[pinned] = true
+		}
+		if gcErr := sgCfg.GC(protected); gcErr != nil {
+			logf("seed: WARN staged-gen gc failed: %v", gcErr)
+		}
 	}
 	logf("seed: published the initial staged generation")
 	return nil

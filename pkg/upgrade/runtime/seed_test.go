@@ -19,13 +19,16 @@ func seedEnv(t *testing.T, ver string) Config {
 		mkfile(t, filepath.Join(staged, b), "bin-"+b+"-"+ver)
 	}
 	return Config{
-		StagedDir:      staged,
-		VersionsDir:    filepath.Join(root, "versions"),
-		StagedGenDir:   filepath.Join(root, "staged-gen"),
-		SbinDir:        filepath.Join(root, "sbin"),
-		Logf:           func(format string, a ...any) { t.Logf("LOG "+format, a...) },
-		version:        ver,
-		packageVersion: "0.0.420+g0123456789ab",
+		StagedDir:       staged,
+		VersionsDir:     filepath.Join(root, "versions"),
+		StagedGenDir:    filepath.Join(root, "staged-gen"),
+		SbinDir:         filepath.Join(root, "sbin"),
+		JournalPath:     filepath.Join(root, "upgrade.journal"),
+		BinaryFloorPath: filepath.Join(root, "binary-floor"),
+		LockPath:        filepath.Join(root, "upgrade.lock"),
+		Logf:            func(format string, a ...any) { t.Logf("LOG "+format, a...) },
+		version:         ver,
+		packageVersion:  "0.0.420+g0123456789ab",
 	}
 }
 
