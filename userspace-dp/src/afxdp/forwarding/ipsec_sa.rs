@@ -770,6 +770,7 @@ const XFRM_MSG_GETSA: u16 = 0x12;
 const XFRM_MSG_EXPIRE: u16 = 0x18;
 const XFRM_MSG_UPDSA: u16 = 0x1a;
 const XFRM_MSG_FLUSHSA: u16 = 0x1c;
+const NLM_F_MULTI: u16 = 0x0002;
 const XFRMA_ADDRESS_FILTER: u16 = 26;
 const XFRMA_SA_DIR: u16 = 33;
 const XFRM_SA_DIR_IN: u8 = 1;
@@ -1054,6 +1055,22 @@ fn consume_dump_datagram(
         let msg_type = u16::from_ne_bytes(bytes[offset + 4..offset + 6].try_into().unwrap());
         let flags = u16::from_ne_bytes(bytes[offset + 6..offset + 8].try_into().unwrap());
         let msg_seq = u32::from_ne_bytes(bytes[offset + 8..offset + 12].try_into().unwrap());
+        // #20226: Linux `xfrm_notify_sa` propagates strongSwan/charon's
+        // nonzero request `nlmsg_seq` into multicast SA notifications
+        // (`NLM_F_MULTI == 0`). Evaluate interleaved SA-mutating events BEFORE
+        // `msg_seq != seq` so both nonzero-seq notifications AND `msg_seq == seq`
+        // collisions invalidate the active dump, while continuing to skip stale
+        // prior-dump replies (`NLMSG_DONE` or `NLM_F_MULTI` chunks).
+        let is_interleaved_sa_event = match msg_type {
+            XFRM_MSG_NEWSA => (flags & NLM_F_MULTI) == 0,
+            XFRM_MSG_UPDSA | XFRM_MSG_DELSA | XFRM_MSG_EXPIRE | XFRM_MSG_FLUSHSA => true,
+            _ => false,
+        };
+        if is_interleaved_sa_event {
+            *dump_invalid = true;
+            offset += (len + 3) & !3;
+            continue;
+        }
         if msg_seq != seq {
             if msg_seq == 0 {
                 *dump_invalid = true;
@@ -2215,3 +2232,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../tests_ipsec_sa_dump_interleave_20226.rs"]
+mod tests_20226;
