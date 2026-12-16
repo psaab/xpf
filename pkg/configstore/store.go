@@ -1571,20 +1571,40 @@ func (s *Store) SyncApplyGated(ctx context.Context, content string, chassisPrese
 		}
 	}
 
-	if historyEntry != nil {
-		s.history.Push(historyEntry)
-	}
-
 	// #19487 / #19486: advance active metadata and append a config_sync audit
 	// record when sync installs a new generation, initializes a never-committed
 	// store, or materializes active.json over a #10297 absent-active store; an
 	// idempotent repeat sync (#12163) over an already-present committed active
 	// generation preserves its commit metadata and avoids flooding the journal.
 	syncAdvancedGeneration := syncShiftedHistory || !s.everCommitted || s.activeAbsent
+	nextActiveTime := s.activeTimestamp
+	nextActiveComment := s.activeComment
+	nextActiveSyncProduced := s.activeSyncProduced
 	if syncAdvancedGeneration {
-		s.activeTimestamp = syncTime
-		s.activeComment = ""
-		s.activeSyncProduced = true
+		nextActiveTime = syncTime
+		nextActiveComment = ""
+		nextActiveSyncProduced = true
+	}
+
+	// #20334 / #16064: publish the old-history/next-active dual binding BEFORE
+	// s.history shifts and BEFORE writeActive replaces active.json's inode.
+	// Without this preparation, a crash between writeActive's rename and
+	// saveRollbackFiles leaves rollback-meta.json naming the pre-sync active
+	// inode with empty NextActiveHash, causing the next Load to refuse every
+	// slot and tombstone the standby's entire rollback ladder. Best-effort
+	// history protection only: sync follows the degrade-not-fail contract.
+	if err := s.prepareRollbackForSync(tree, nextActiveTime, nextActiveComment, nextActiveSyncProduced, syncShiftedHistory); err != nil {
+		slog.Warn("failed to prepare rollback metadata for config sync", "err", err)
+	}
+
+	if historyEntry != nil {
+		s.history.Push(historyEntry)
+	}
+
+	if syncAdvancedGeneration {
+		s.activeTimestamp = nextActiveTime
+		s.activeComment = nextActiveComment
+		s.activeSyncProduced = nextActiveSyncProduced
 	}
 	s.clearLoadedConfirmPrevLocked()
 	s.active = tree

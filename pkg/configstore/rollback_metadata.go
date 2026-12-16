@@ -475,6 +475,21 @@ func (s *Store) prepareRollbackForCommitWithConfirmPrev(committedTree *config.Co
 
 func (s *Store) prepareRollbackForCommitWithOrigin(committedTree *config.ConfigTree, commitTime time.Time,
 	description string, nextActiveSyncProduced bool, confirmPrev rollbackPrepareConfirmPrev) error {
+	return s.prepareRollbackForPromotion(committedTree, commitTime, description, nextActiveSyncProduced, confirmPrev, true)
+}
+
+// prepareRollbackForSync publishes the #16064 dual binding before
+// SyncApplyGated rewrites active.json (#20334). When shiftHistory is true, the
+// post-sync history prepends s.active; when false (an equivalent/identical
+// resync that still rewrites active.json with a new inode), futureEntries
+// mirrors the existing history without inventing a duplicate entry.
+func (s *Store) prepareRollbackForSync(syncedTree *config.ConfigTree, nextActiveTime time.Time,
+	nextActiveComment string, nextActiveSyncProduced, shiftHistory bool) error {
+	return s.prepareRollbackForPromotion(syncedTree, nextActiveTime, nextActiveComment, nextActiveSyncProduced, rollbackPrepareConfirmPrev{}, shiftHistory)
+}
+
+func (s *Store) prepareRollbackForPromotion(committedTree *config.ConfigTree, commitTime time.Time,
+	description string, nextActiveSyncProduced bool, confirmPrev rollbackPrepareConfirmPrev, shiftHistory bool) error {
 	if s.filePath == "" || s.active == nil || committedTree == nil || s.rollbackPersistDelayed {
 		return nil
 	}
@@ -518,12 +533,15 @@ func (s *Store) prepareRollbackForCommitWithOrigin(committedTree *config.ConfigT
 	// commit timestamp and comment (s.activeTimestamp / s.activeComment), while
 	// the incoming commitTime / description travel in NextActiveTimestamp /
 	// NextActiveComment for the new active generation.
-	futureEntries := []*HistoryEntry{{
-		Config:       s.active.Clone(),
-		Timestamp:    s.activeTimestamp,
-		Comment:      s.activeComment,
-		SyncProduced: s.activeSyncProduced,
-	}}
+	var futureEntries []*HistoryEntry
+	if shiftHistory {
+		futureEntries = append(futureEntries, &HistoryEntry{
+			Config:       s.active.Clone(),
+			Timestamp:    s.activeTimestamp,
+			Comment:      s.activeComment,
+			SyncProduced: s.activeSyncProduced,
+		})
+	}
 	futureEntries = append(futureEntries, s.history.List()...)
 	limit := s.history.MaxSize()
 	if limit > 0 && len(futureEntries) > limit {
