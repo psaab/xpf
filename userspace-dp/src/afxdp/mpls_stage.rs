@@ -259,24 +259,51 @@ fn maybe_emit_mpls_ttl_exceeded(
     else {
         return;
     };
-    let from_zone_id = forwarding
-        .egress
-        .get(&logical_ingress_ifindex)
-        .map(|e| e.zone_id)
-        .unwrap_or(0);
-    let inner_src_ip = extract_inner_src_ip(raw_frame, inner_offset);
-    if !crate::afxdp::icmp_ratelimit::allow_generated_error_zoned(
-        forwarding,
-        crate::afxdp::icmp_ratelimit::GeneratedErrorReason::TimeExceeded,
-        from_zone_id,
-        inner_src_ip,
-    ) {
+    let inner = match raw_frame.get(inner_offset..) {
+        Some(slice) if !slice.is_empty() => slice,
+        _ => return,
+    };
+    let is_ipv6 = (inner[0] >> 4) == 6;
+    let addr_family = if is_ipv6 {
+        libc::AF_INET6 as u8
+    } else if (inner[0] >> 4) == 4 {
+        libc::AF_INET as u8
+    } else {
+        return;
+    };
+    // #20430: enforce the full shared ICMP-error suppression gate (L2 group,
+    // non-first fragment, invalid source/dest, and IPv4 subnet-directed
+    // broadcast source/dest) BEFORE building or consuming a rate-limit token.
+    if let Some(eth_dst) = raw_frame.get(0..6).and_then(|s| <&[u8; 6]>::try_from(s).ok())
+        && crate::afxdp::frame::l2_dst_is_group_or_broadcast(eth_dst)
+    {
         return;
     }
+    if crate::afxdp::frame::is_non_first_fragment(inner, addr_family)
+        || crate::afxdp::frame::source_is_invalid_for_icmp_error(addr_family, inner)
+        || crate::afxdp::frame::dest_is_multicast_or_broadcast(addr_family, inner)
+    {
+        return;
+    }
+    if !is_ipv6 {
+        let icmp_table = crate::afxdp::frame::icmp_error_table_for_meta(
+            forwarding,
+            logical_ingress_ifindex,
+            ingress_egress.map(|e| e.vlan_id).unwrap_or(0),
+        );
+        if crate::afxdp::frame::src_is_directed_broadcast(forwarding, inner, icmp_table)
+            || crate::afxdp::frame::dest_is_directed_broadcast(forwarding, inner, icmp_table)
+        {
+            return;
+        }
+    }
 
+    let inner_src_ip = extract_inner_src_ip(raw_frame, inner_offset);
     let local_v4 = select_mpls_icmp_local_v4(forwarding, logical_ingress_ifindex);
     let local_v6 = select_mpls_icmp_local_v6(forwarding, logical_ingress_ifindex, inner_src_ip);
 
+    // #20430: prove the ICMP Time Exceeded reply is eligible and buildable
+    // BEFORE consuming a shared generated-error rate-limit token.
     let mut icmp_buf = [0u8; 1400];
     let Some(len) = build_mpls_ttl_exceeded_icmp(
         raw_frame,
@@ -291,7 +318,15 @@ fn maybe_emit_mpls_ttl_exceeded(
     ) else {
         return;
     };
-    let is_ipv6 = inner_offset < raw_frame.len() && (raw_frame[inner_offset] >> 4) == 6;
+    let from_zone_id = ingress_egress.map(|e| e.zone_id).unwrap_or(0);
+    if !crate::afxdp::icmp_ratelimit::allow_generated_error_zoned(
+        forwarding,
+        crate::afxdp::icmp_ratelimit::GeneratedErrorReason::TimeExceeded,
+        from_zone_id,
+        inner_src_ip,
+    ) {
+        return;
+    }
     let pooled = crate::afxdp::cos::redirect_pool::checkout(&icmp_buf[..len]);
     tx_pipeline.pending_tx_local.push_back(TxRequest {
         bytes: pooled,
@@ -1360,5 +1395,49 @@ mod mpls_stage_tests {
         maybe_emit_mpls_ttl_exceeded(&f_on, 14, 18, 10, &fwd_ll_only, &mut tx);
         let req = tx.pending_tx_local.pop_front().expect("on-link LL origin allowed");
         assert_eq!(&req.bytes[14 + 8..14 + 24], &ll_self.octets());
+    }
+
+    #[test]
+    fn mpls_ttl_exceeded_suppressed_and_unbuildable_spend_no_token_20430() {
+        let mut fwd = ForwardingState::default();
+        fwd.egress.insert(
+            10,
+            EgressInterface {
+                src_mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+                ..Default::default()
+            },
+        );
+        fwd.connected_v4.push(ConnectedRouteV4 {
+            table: "inet.0".into(),
+            ifindex: 10,
+            host: Ipv4Addr::new(10, 0, 1, 1),
+            prefix: ipnet::Ipv4Net::new(Ipv4Addr::new(10, 0, 1, 0), 24).unwrap(),
+            tunnel_endpoint_id: 0,
+        });
+        let mk_v4 = |src: [u8; 4], dst: [u8; 4]| {
+            let mut f = vec![0u8; 14 + 4 + 28];
+            f[0..6].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+            f[6..12].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
+            f[12..14].copy_from_slice(&0x8847u16.to_be_bytes());
+            f[14..18].copy_from_slice(&((100u32 << 12) | (1 << 8) | 1).to_be_bytes());
+            f[18] = 0x45;
+            f[20..22].copy_from_slice(&28u16.to_be_bytes());
+            f[26] = 64;
+            f[27] = 17;
+            f[30..34].copy_from_slice(&src);
+            f[34..38].copy_from_slice(&dst);
+            f
+        };
+        let mut tx = crate::afxdp::worker::WorkerTxPipeline::default();
+        // Directed broadcast dst (10.0.1.255) and multicast dst (224.0.0.1) must
+        // be suppressed and must NOT consume generated-error rate-limit tokens.
+        for _ in 0..256 {
+            maybe_emit_mpls_ttl_exceeded(&mk_v4([192, 0, 2, 10], [10, 0, 1, 255]), 14, 18, 10, &fwd, &mut tx);
+            maybe_emit_mpls_ttl_exceeded(&mk_v4([192, 0, 2, 10], [224, 0, 0, 1]), 14, 18, 10, &fwd, &mut tx);
+        }
+        assert!(tx.pending_tx_local.is_empty());
+        // A valid unicast packet immediately afterwards must still have its token!
+        maybe_emit_mpls_ttl_exceeded(&mk_v4([192, 0, 2, 10], [198, 51, 100, 5]), 14, 18, 10, &fwd, &mut tx);
+        assert_eq!(tx.pending_tx_local.len(), 1, "suppressed packets must not exhaust rate-limit tokens");
     }
 }

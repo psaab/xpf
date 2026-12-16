@@ -1038,49 +1038,37 @@ pub(crate) struct MplsIcmpContext {
     pub(crate) local_v6: Option<Ipv6Addr>,
 }
 
-/// Returns true if RFC 1812 §4.3.2.7 / RFC 4443 §2.4 forbids generating an ICMP
-/// error in response to `inner` (already an ICMP error or a non-first fragment).
+/// #20430: Returns true if RFC 1812 §4.3.2.7 / RFC 4443 §2.4 forbids generating
+/// an ICMP error in response to `inner` (delegates IPv6 extension-header
+/// traversal to the shared `walk_ipv6_ext_chain` walker and matches the shared
+/// `icmp.rs` / `addr_class.rs` source, destination, fragment, and ICMP error
+/// suppression predicates).
 fn should_suppress_icmp_error(inner: &[u8], is_ipv6: bool) -> bool {
     if is_ipv6 {
         if inner.len() < 40 {
             return true;
         }
-        let mut nh = inner[6];
-        let mut off = 40usize;
-        // Walk common extension headers (Hop-by-Hop=0, Routing=43, Fragment=44, DestOpts=60)
-        // bounded to 4 hops to detect non-first fragments and inner ICMPv6 errors.
-        for _ in 0..4 {
-            match nh {
-                44 => {
-                    if off + 8 > inner.len() {
-                        return true;
-                    }
-                    let frag_off = u16::from_be_bytes([inner[off + 2], inner[off + 3]]) & 0xfff8;
-                    if frag_off != 0 {
-                        return true;
-                    }
-                    nh = inner[off];
-                    off += 8;
-                }
-                0 | 43 | 60 => {
-                    if off + 2 > inner.len() {
-                        return true;
-                    }
-                    let hdr_len = (inner[off + 1] as usize + 1) * 8;
-                    if off + hdr_len > inner.len() {
-                        return true;
-                    }
-                    nh = inner[off];
-                    off += hdr_len;
-                }
-                58 => {
-                    // ICMPv6 error messages have Type 0..=127 (RFC 4443 §2.4(e.1)).
-                    return off >= inner.len() || inner[off] < 128;
-                }
-                _ => return false,
-            }
+        let mut src_bytes = [0u8; 16];
+        src_bytes.copy_from_slice(&inner[8..24]);
+        let src = Ipv6Addr::from(src_bytes);
+        if src.is_unspecified() || src.is_loopback() || src.is_multicast() {
+            return true;
         }
-        false
+        if inner[24] == 0xff {
+            return true;
+        }
+        let walk = crate::afxdp::walk_ipv6_ext_chain(inner, 0);
+        if walk.non_first_fragment_offset_seen {
+            return true;
+        }
+        match walk.outcome {
+            crate::afxdp::ExtChainOutcome::NoNextHeader => false,
+            crate::afxdp::ExtChainOutcome::L4(offset, 58) => {
+                offset >= inner.len() || inner[offset] < 128
+            }
+            crate::afxdp::ExtChainOutcome::L4(_, _) => false,
+            _ => true,
+        }
     } else {
         if inner.len() < 20 {
             return true;
@@ -1089,17 +1077,25 @@ fn should_suppress_icmp_error(inner: &[u8], is_ipv6: bool) -> bool {
         if frag_off != 0 {
             return true;
         }
+        let src = Ipv4Addr::new(inner[12], inner[13], inner[14], inner[15]);
+        if src.is_unspecified() || src.is_loopback() || src.is_multicast() || src.is_broadcast() {
+            return true;
+        }
+        let dst = Ipv4Addr::new(inner[16], inner[17], inner[18], inner[19]);
+        if dst.is_multicast() || dst.is_broadcast() {
+            return true;
+        }
         let ihl = ((inner[0] & 0x0f) as usize) * 4;
         if ihl < 20 || ihl > inner.len() {
             return true;
         }
         if inner[9] == 1 {
-            // Suppress on ICMPv4 error messages: Dest Unreach (3), Redirect (5),
-            // Time Exceeded (11), Parameter Problem (12).
+            // Suppress on ICMPv4 error messages: Dest Unreach (3), Source
+            // Quench (4), Redirect (5), Time Exceeded (11), Parameter Problem (12).
             if ihl >= inner.len() {
                 return true;
             }
-            return matches!(inner[ihl], 3 | 5 | 11 | 12);
+            return matches!(inner[ihl], 3 | 4 | 5 | 11 | 12);
         }
         false
     }
@@ -1120,6 +1116,11 @@ pub(crate) fn build_mpls_ttl_exceeded_icmp(
         || inner_offset >= orig_frame.len()
         || l2_len < 14
     {
+        return None;
+    }
+    // #20430: RFC 1812 §4.3.2.7 / RFC 4443 §2.4(e) — never emit an ICMP error
+    // for an L2 multicast/broadcast destination frame.
+    if (orig_frame[0] & 0x01) != 0 {
         return None;
     }
     let peer_mac: [u8; 6] = orig_frame[6..12].try_into().ok()?;

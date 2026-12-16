@@ -993,3 +993,101 @@ proptest! {
         let _ = MPLS_LABEL_BYTES;
     }
 }
+
+#[test]
+fn mpls_ttl_exceeded_suppression_table_matches_shared_gate_20430() {
+    use std::net::Ipv6Addr;
+    let ctx = MplsIcmpContext {
+        src_mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+        local_v4: Some(Ipv4Addr::new(10, 0, 1, 1)),
+        local_v6: Some("2001:db8:1::1".parse().unwrap()),
+    };
+    let wrap_mpls = |eth_dst: [u8; 6], inner: &[u8]| -> Vec<u8> {
+        let mut f = Vec::with_capacity(14 + 4 + inner.len());
+        f.extend_from_slice(&eth_dst);
+        f.extend_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
+        f.extend_from_slice(&0x8847u16.to_be_bytes());
+        f.extend_from_slice(&((100u32 << 12) | (1 << 8) | 1).to_be_bytes());
+        f.extend_from_slice(inner);
+        f
+    };
+    let mk_v4 = |src: [u8; 4], dst: [u8; 4], proto: u8, icmp_type: u8| -> Vec<u8> {
+        let mut ip = vec![0u8; 28];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&28u16.to_be_bytes());
+        ip[8] = 64;
+        ip[9] = proto;
+        ip[12..16].copy_from_slice(&src);
+        ip[16..20].copy_from_slice(&dst);
+        ip[20] = icmp_type;
+        ip
+    };
+    let unicast_dst = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+    let mut out = [0u8; 1400];
+
+    // Control: valid unicast IPv4 UDP builds a reply.
+    assert!(build_mpls_ttl_exceeded_icmp(
+        &wrap_mpls(unicast_dst, &mk_v4([192, 0, 2, 1], [198, 51, 100, 1], 17, 0)),
+        14,
+        18,
+        ctx,
+        &mut out,
+    )
+    .is_some());
+
+    // Forbidden IPv4 triggers: L2 multicast dst, inner multicast dst, loopback src, ICMPv4 type 4.
+    let v4_suppressed = [
+        ("l2-multicast", wrap_mpls([0x01, 0x00, 0x5e, 0, 0, 1], &mk_v4([192, 0, 2, 1], [198, 51, 100, 1], 17, 0))),
+        ("v4-multicast-dst", wrap_mpls(unicast_dst, &mk_v4([192, 0, 2, 1], [224, 0, 0, 5], 17, 0))),
+        ("v4-broadcast-dst", wrap_mpls(unicast_dst, &mk_v4([192, 0, 2, 1], [255, 255, 255, 255], 17, 0))),
+        ("v4-loopback-src", wrap_mpls(unicast_dst, &mk_v4([127, 0, 0, 1], [198, 51, 100, 1], 17, 0))),
+        ("v4-icmp-type-4", wrap_mpls(unicast_dst, &mk_v4([192, 0, 2, 1], [198, 51, 100, 1], 1, 4))),
+    ];
+    for (name, frame) in &v4_suppressed {
+        assert!(
+            build_mpls_ttl_exceeded_icmp(frame, 14, 18, ctx, &mut out).is_none(),
+            "must suppress {name}"
+        );
+    }
+
+    // Forbidden IPv6 triggers: multicast dst, loopback src, ICMPv6 error behind AH (51),
+    // and ICMPv6 error behind 5 Destination Options headers (60).
+    let mk_v6_hdr = |src: Ipv6Addr, dst: Ipv6Addr, nh: u8, payload: &[u8]| -> Vec<u8> {
+        let mut ip6 = vec![0u8; 40 + payload.len()];
+        ip6[0] = 0x60;
+        ip6[4..6].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+        ip6[6] = nh;
+        ip6[7] = 64;
+        ip6[8..24].copy_from_slice(&src.octets());
+        ip6[24..40].copy_from_slice(&dst.octets());
+        ip6[40..].copy_from_slice(payload);
+        ip6
+    };
+    let v6_src: Ipv6Addr = "2001:db8:10::1".parse().unwrap();
+    let v6_dst: Ipv6Addr = "2001:db8:20::1".parse().unwrap();
+    // AH (51): next_hdr=58, payload_len=1 -> (1+2)*4 = 12 bytes, followed by ICMPv6 Dest Unreach (type 1)
+    let mut ah_icmp_err = vec![0u8; 12 + 8];
+    ah_icmp_err[0] = 58;
+    ah_icmp_err[1] = 1;
+    ah_icmp_err[12] = 1; // ICMPv6 error (< 128)
+    // 5 DestOpts headers (each 8 bytes, HdrExtLen=0) -> ICMPv6 Dest Unreach (type 1)
+    let mut five_ext_icmp_err = vec![0u8; 5 * 8 + 8];
+    for i in 0..5 {
+        five_ext_icmp_err[i * 8] = if i < 4 { 60 } else { 58 };
+    }
+    five_ext_icmp_err[5 * 8] = 1; // ICMPv6 error (< 128)
+
+    let v6_suppressed = [
+        ("v6-multicast-dst", mk_v6_hdr(v6_src, "ff02::1".parse().unwrap(), 17, &[0u8; 8])),
+        ("v6-loopback-src", mk_v6_hdr(Ipv6Addr::LOCALHOST, v6_dst, 17, &[0u8; 8])),
+        ("v6-ah-icmp-error", mk_v6_hdr(v6_src, v6_dst, 51, &ah_icmp_err)),
+        ("v6-5-ext-icmp-error", mk_v6_hdr(v6_src, v6_dst, 60, &five_ext_icmp_err)),
+    ];
+    for (name, inner) in &v6_suppressed {
+        assert!(
+            build_mpls_ttl_exceeded_icmp(&wrap_mpls(unicast_dst, inner), 14, 18, ctx, &mut out)
+                .is_none(),
+            "must suppress {name}"
+        );
+    }
+}
