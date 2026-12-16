@@ -86,80 +86,94 @@ func validateGeoIPSHA256(v string) error {
 	return nil
 }
 
-// validateGeoIPStrict validates services geoip auto-update fields on the strict
-// commit path (#19584). Lenient load / peer-sync downgrades failures to warnings
-// so an already-persisted config still boots (#1960).
+// validateGeoIPStrict validates services geoip paths and auto-update fields on
+// the strict commit path (#19584, #20125). Lenient load / peer-sync downgrades
+// failures to warnings so an already-persisted config still boots (#1960).
 func validateGeoIPStrict(cfg *Config) error {
-	if cfg == nil || cfg.Services.GeoIP == nil || cfg.Services.GeoIP.AutoUpdate == nil {
+	if cfg == nil || cfg.Services.GeoIP == nil {
 		return nil
 	}
-	au := cfg.Services.GeoIP.AutoUpdate
-	if au.Provider != "" {
-		switch au.Provider {
-		case "dbip", "ipinfo", "maxmind", "custom":
-		default:
-			return fmt.Errorf("services geoip auto-update provider: unknown provider %q (expected dbip, ipinfo, maxmind, or custom)", au.Provider)
-		}
-	}
-	if au.URL != "" {
-		if err := validateGeoIPHTTPURL(au.URL); err != nil {
-			return fmt.Errorf("services geoip auto-update url: %w", err)
-		}
-	}
-	if au.ASNURL != "" {
-		if err := validateGeoIPHTTPURL(au.ASNURL); err != nil {
-			return fmt.Errorf("services geoip auto-update asn-url: %w", err)
-		}
-	}
-	if au.Interval < 0 || (au.Interval > 0 && (au.Interval < 300 || int64(au.Interval) > MaxDurationSeconds)) {
-		return fmt.Errorf("services geoip auto-update interval: invalid seconds %d (expected 300..%d)", au.Interval, MaxDurationSeconds)
-	}
-	if au.SHA256 != "" {
-		if err := validateGeoIPSHA256(au.SHA256); err != nil {
-			return fmt.Errorf("services geoip auto-update sha256: %w", err)
-		}
-	}
-	if au.ASNSHA256 != "" {
-		if err := validateGeoIPSHA256(au.ASNSHA256); err != nil {
-			return fmt.Errorf("services geoip auto-update asn-sha256: %w", err)
-		}
-	}
-	// #19814: require an explicit provider rather than admitting an
-	// interval-only (or providerless) auto-update stanza that schedules a
-	// no-op refresh timer.
-	if au.Provider == "" {
-		return fmt.Errorf("services geoip auto-update: provider is required (expected dbip, ipinfo, maxmind, or custom)")
-	}
-	if au.Provider == "custom" && au.URL == "" && au.ASNURL == "" {
-		return fmt.Errorf("services geoip auto-update: provider \"custom\" requires at least one of url or asn-url")
-	}
-	// #19816: IPinfo Lite uses a single combined country+ASN database and
-	// RefreshNow categorically skips any separate ASN download.
-	if au.Provider == "ipinfo" && au.ASNURL != "" {
-		return fmt.Errorf("services geoip auto-update asn-url: provider \"ipinfo\" uses a single combined country+ASN database and does not support a separate asn-url")
-	}
-	// #19815: validate per-product token prerequisites for every planned
-	// built-in endpoint left without an explicit URL override.
-	token := au.APIToken.Reveal()
-	switch au.Provider {
-	case "ipinfo":
-		if au.URL == "" && token == "" {
-			return fmt.Errorf("services geoip auto-update: provider \"ipinfo\" requires api-token when url is not overridden")
-		}
-	case "maxmind":
-		if token == "" {
-			switch {
-			case au.URL == "" && au.ASNURL == "":
-				return fmt.Errorf("services geoip auto-update: provider \"maxmind\" requires api-token (license key) for built-in country and asn endpoints")
-			case au.URL == "":
-				return fmt.Errorf("services geoip auto-update: provider \"maxmind\" requires api-token (license key) when url is not overridden")
-			case au.ASNURL == "":
-				return fmt.Errorf("services geoip auto-update: provider \"maxmind\" requires api-token (license key) when asn-url is not overridden")
+	g := cfg.Services.GeoIP
+	if g.AutoUpdate != nil {
+		au := g.AutoUpdate
+		if au.Provider != "" {
+			switch au.Provider {
+			case "dbip", "ipinfo", "maxmind", "custom":
+			default:
+				return fmt.Errorf("services geoip auto-update provider: unknown provider %q (expected dbip, ipinfo, maxmind, or custom)", au.Provider)
 			}
 		}
+		if au.URL != "" {
+			if err := validateGeoIPHTTPURL(au.URL); err != nil {
+				return fmt.Errorf("services geoip auto-update url: %w", err)
+			}
+		}
+		if au.ASNURL != "" {
+			if err := validateGeoIPHTTPURL(au.ASNURL); err != nil {
+				return fmt.Errorf("services geoip auto-update asn-url: %w", err)
+			}
+		}
+		if au.Interval < 0 || (au.Interval > 0 && (au.Interval < 300 || int64(au.Interval) > MaxDurationSeconds)) {
+			return fmt.Errorf("services geoip auto-update interval: invalid seconds %d (expected 300..%d)", au.Interval, MaxDurationSeconds)
+		}
+		if au.SHA256 != "" {
+			if err := validateGeoIPSHA256(au.SHA256); err != nil {
+				return fmt.Errorf("services geoip auto-update sha256: %w", err)
+			}
+		}
+		if au.ASNSHA256 != "" {
+			if err := validateGeoIPSHA256(au.ASNSHA256); err != nil {
+				return fmt.Errorf("services geoip auto-update asn-sha256: %w", err)
+			}
+		}
+		// #19814: require an explicit provider rather than admitting an
+		// interval-only (or providerless) auto-update stanza that schedules a
+		// no-op refresh timer.
+		if au.Provider == "" {
+			return fmt.Errorf("services geoip auto-update: provider is required (expected dbip, ipinfo, maxmind, or custom)")
+		}
+		if au.Provider == "custom" && au.URL == "" && au.ASNURL == "" {
+			return fmt.Errorf("services geoip auto-update: provider \"custom\" requires at least one of url or asn-url")
+		}
+		// #19816: IPinfo Lite uses a single combined country+ASN database and
+		// RefreshNow categorically skips any separate ASN download.
+		if au.Provider == "ipinfo" && au.ASNURL != "" {
+			return fmt.Errorf("services geoip auto-update asn-url: provider \"ipinfo\" uses a single combined country+ASN database and does not support a separate asn-url")
+		}
+		// #19815: validate per-product token prerequisites for every planned
+		// built-in endpoint left without an explicit URL override.
+		token := au.APIToken.Reveal()
+		switch au.Provider {
+		case "ipinfo":
+			if au.URL == "" && token == "" {
+				return fmt.Errorf("services geoip auto-update: provider \"ipinfo\" requires api-token when url is not overridden")
+			}
+		case "maxmind":
+			if token == "" {
+				switch {
+				case au.URL == "" && au.ASNURL == "":
+					return fmt.Errorf("services geoip auto-update: provider \"maxmind\" requires api-token (license key) for built-in country and asn endpoints")
+				case au.URL == "":
+					return fmt.Errorf("services geoip auto-update: provider \"maxmind\" requires api-token (license key) when url is not overridden")
+				case au.ASNURL == "":
+					return fmt.Errorf("services geoip auto-update: provider \"maxmind\" requires api-token (license key) when asn-url is not overridden")
+				}
+			}
+		}
+		if err := validateGeoIPDownloadDestinations(g); err != nil {
+			return err
+		}
 	}
-	if err := validateGeoIPDownloadDestinations(cfg.Services.GeoIP); err != nil {
-		return err
+	// #20125: confine explicit country-db/asn-db paths under /var/lib/xpf/geoip/.
+	if g.CountryDB != "" {
+		if err := ValidateGeoIPDBPath(g.CountryDB); err != nil {
+			return fmt.Errorf("services geoip country-db: %w", err)
+		}
+	}
+	if g.ASNDB != "" {
+		if err := ValidateGeoIPDBPath(g.ASNDB); err != nil {
+			return fmt.Errorf("services geoip asn-db: %w", err)
+		}
 	}
 	return nil
 }

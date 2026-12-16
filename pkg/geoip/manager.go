@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -427,6 +428,88 @@ func validateAutoUpdateSource(cfg ManagerConfig) error {
 	if cfg.Provider == "" && cfg.URL == "" && cfg.ASNURL == "" {
 		return fmt.Errorf("geoip auto-update requires a provider (dbip, ipinfo, maxmind, or custom)")
 	}
+	return validateAutoUpdateDestinations(cfg)
+}
+
+// validateAutoUpdateDestinations confines auto-update write destinations
+// strictly inside StateDir with symlink-safe canonical resolution before any
+// filesystem read/write or network request executes (#20125).
+func validateAutoUpdateDestinations(cfg ManagerConfig) error {
+	if !cfg.AutoUpdate || cfg.StateDir == "" {
+		return nil
+	}
+	countryDest, asnDest := resolveAutoPaths(cfg)
+	willDownloadCountry := countryDest != "" && (cfg.Provider != ProviderCustom || cfg.URL != "")
+	willDownloadASN := cfg.Provider != ProviderIPinfo && asnDest != "" && (cfg.Provider != ProviderCustom || cfg.ASNURL != "")
+	if willDownloadCountry {
+		if err := validateAutoDownloadDest(cfg.StateDir, "country-db", countryDest); err != nil {
+			return err
+		}
+	}
+	if willDownloadASN {
+		if err := validateAutoDownloadDest(cfg.StateDir, "asn-db", asnDest); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateAutoDownloadDest(stateDir, label, dest string) error {
+	if !filepath.IsAbs(dest) {
+		return fmt.Errorf("geoip %s auto-update destination %q must be an absolute path inside state directory %q", label, dest, stateDir)
+	}
+	if strings.HasSuffix(dest, string(filepath.Separator)) {
+		return fmt.Errorf("geoip %s auto-update destination %q must not have a trailing slash", label, dest)
+	}
+	for _, seg := range strings.Split(dest, string(filepath.Separator)) {
+		if seg == "." || seg == ".." {
+			return fmt.Errorf("geoip %s auto-update destination %q must not contain %q traversal segments", label, dest, seg)
+		}
+	}
+
+	cleanDest := filepath.Clean(dest)
+	cleanState := filepath.Clean(stateDir)
+	base := canonicalGeoIPPath(stateDir)
+
+	// Select the matching state-directory root prefix and walk every existing
+	// path component downward with os.Lstat so neither leaf symlinks nor
+	// dangling/live ancestor symlinks can bypass confinement (#20125).
+	walkRoot := cleanState
+	rel, err := filepath.Rel(cleanState, cleanDest)
+	if err != nil || rel == "." || rel == ".." ||
+		strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		walkRoot = base
+		rel, err = filepath.Rel(base, cleanDest)
+		if err != nil || rel == "." || rel == ".." ||
+			strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return fmt.Errorf("geoip %s auto-update destination %q escapes state directory %q", label, dest, stateDir)
+		}
+	}
+
+	cur := walkRoot
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		if part == "" {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		fi, lerr := os.Lstat(cur)
+		if lerr != nil {
+			if os.IsNotExist(lerr) {
+				break
+			}
+			return fmt.Errorf("geoip %s auto-update destination %q stat %q: %w", label, dest, cur, lerr)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("geoip %s auto-update destination %q must not be or traverse a symlink (%q)", label, dest, cur)
+		}
+	}
+
+	canon := canonicalGeoIPPath(cleanDest)
+	canonRel, err := filepath.Rel(base, canon)
+	if err != nil || canonRel == "." || canonRel == ".." ||
+		strings.HasPrefix(canonRel, ".."+string(filepath.Separator)) || filepath.IsAbs(canonRel) {
+		return fmt.Errorf("geoip %s auto-update destination %q escapes state directory %q", label, dest, stateDir)
+	}
 	return nil
 }
 
@@ -480,6 +563,7 @@ func (m *Manager) ApplyConfig(cfg ManagerConfig) error {
 	defer m.configMu.Unlock()
 
 	sched := scheduleConfigOf(cfg)
+	destErr := validateAutoUpdateDestinations(cfg)
 	autoErr := validateAutoUpdateSource(cfg)
 	wantLoop := cfg.AutoUpdate && cfg.Interval > 0 && autoErr == nil
 
@@ -529,7 +613,9 @@ func (m *Manager) ApplyConfig(cfg ManagerConfig) error {
 	m.mu.Unlock()
 
 	var loadErr error
-	if cfg.CountryDBPath != "" || cfg.ASNDBPath != "" {
+	if destErr != nil {
+		loadErr = destErr
+	} else if cfg.CountryDBPath != "" || cfg.ASNDBPath != "" {
 		loadErr = m.ReloadFromDisk()
 	} else if cfg.AutoUpdate {
 		// #19709: Auto-update without explicit country-db/asn-db resolves
@@ -957,7 +1043,7 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 			URL:            cfg.URL,
 			ASN:            false,
 			Token:          cfg.Token,
-			Dest:           countryDest,
+			Dest:           filepath.Clean(countryDest),
 			ETag:           cETag,
 			ETagURL:        cETagURL,
 			ExpectedSHA256: cfg.ExpectedSHA256,
@@ -1008,7 +1094,7 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 				URL:            cfg.ASNURL,
 				ASN:            true,
 				Token:          cfg.Token,
-				Dest:           asnDest,
+				Dest:           filepath.Clean(asnDest),
 				ETag:           aETag,
 				ETagURL:        aETagURL,
 				ExpectedSHA256: cfg.ASNSHA256,

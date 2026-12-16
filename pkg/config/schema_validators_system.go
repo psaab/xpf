@@ -833,7 +833,50 @@ func HelperStatePathTouchesReserved(path string) bool {
 	return IsReservedHelperStatePath(filepath.Join(resolved, filepath.Base(path)))
 }
 
-const maxStateFilePathLen = 4096
+const (
+	maxStateFilePathLen = 4096
+	// DefaultGeoIPStateDir is the dedicated directory confining GeoIP MMDB
+	// database paths so auto-update downloads cannot overwrite arbitrary host
+	// files (#20125).
+	DefaultGeoIPStateDir = "/var/lib/xpf/geoip"
+)
+
+// ValidateGeoIPDBPath accepts a `services geoip country-db` or `asn-db` value:
+// an absolute, normalized path strictly inside DefaultGeoIPStateDir
+// (`/var/lib/xpf/geoip/`) with no traversal, empty segments, trailing slash,
+// or control characters (#20125). Confining destination paths prevents a
+// services-configured auto-update refresh from creating directories or
+// atomically renaming a downloaded file over arbitrary root-owned host files.
+func ValidateGeoIPDBPath(raw string) error {
+	if raw == "" {
+		return fmt.Errorf("missing value (expected an absolute path under %s/, e.g. %s/dbip-country-lite.mmdb)", DefaultGeoIPStateDir, DefaultGeoIPStateDir)
+	}
+	if !strings.HasPrefix(raw, "/") {
+		return fmt.Errorf("geoip database path %q must be absolute and inside %s/", raw, DefaultGeoIPStateDir)
+	}
+	if len(raw) > maxStateFilePathLen {
+		return fmt.Errorf("geoip database path %q is %d octets, over the %d-octet path limit",
+			raw, len(raw), maxStateFilePathLen)
+	}
+	if strings.HasSuffix(raw, "/") {
+		return fmt.Errorf("geoip database path %q must name a file, not a directory (no trailing '/')", raw)
+	}
+	for _, seg := range strings.Split(raw, "/")[1:] {
+		switch seg {
+		case "":
+			return fmt.Errorf("geoip database path %q must not contain an empty component (doubled '/')", raw)
+		case ".", "..":
+			return fmt.Errorf("geoip database path %q must not contain a %q component", raw, seg)
+		}
+		if strings.IndexFunc(seg, func(r rune) bool { return r < 0x20 }) >= 0 {
+			return fmt.Errorf("geoip database path %q must not contain control characters (including NUL)", raw)
+		}
+	}
+	if !strings.HasPrefix(raw, DefaultGeoIPStateDir+"/") {
+		return fmt.Errorf("geoip database path %q must reside under %s/ (arbitrary host paths are refused to prevent auto-update from overwriting system files)", raw, DefaultGeoIPStateDir)
+	}
+	return nil
+}
 
 // ValidateStateFilePath accepts a `system dataplane state-file` value: an
 // absolute path with no traversal, naming a file the reset helper sweep
