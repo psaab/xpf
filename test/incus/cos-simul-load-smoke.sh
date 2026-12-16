@@ -295,12 +295,17 @@ else:
         "pass": (all(c["pass"] for c in gate1_classes)
                  and len(gate1_classes) == len(SIMUL_FLOOR_PCT)),
     }
-    # Gate 2: priority-low ≥ 5% of cluster ceiling.
-    ceiling = 18.0
-    gates["gate_2_priority_low_min_share"] = {
-        "target": ceiling * 0.05,
-        "actual": priority_low_gbps,
-        "pass": priority_low_gbps >= ceiling * 0.05,
+    # #4220 / #20587: priority-low minimum share is DEFERRED / NOT IMPLEMENTED
+    # (docs/fairness-regimes.md: "until it ships this gate must not be asserted").
+    # Report measured priority-low throughput diagnostically without a blocking
+    # gate so an unimplemented knob cannot fail the canonical smoke.
+    c_phys_gbps = 22.0
+    verdict["informational"] = {
+        "priority_low_min_share": {
+            "status": "deferred-not-implemented",
+            "reference_c_phys_gbps": c_phys_gbps,
+            "actual_gbps": round(priority_low_gbps, 3),
+        }
     }
     # Gate 3: per-class retrans ≤ 100/30s.
     high_retr = [r for r in rows if "error" not in r and r["retransmits"] > 100]
@@ -331,6 +336,7 @@ if gen_failures:
     print("COS_GATE cos-simul-load-smoke VOID reason=generator-evidence-invalid")
     sys.exit(2)
 if failed:
+    print(f"Failed gates: {', '.join(failed)}")
     print(f"COS_GATE cos-simul-load-smoke FAIL reason=-- aggregate_gbps={round(total_recv, 3)}")
     sys.exit(1)
 print(f"COS_GATE cos-simul-load-smoke PASS reason=-- aggregate_gbps={round(total_recv, 3)}")
