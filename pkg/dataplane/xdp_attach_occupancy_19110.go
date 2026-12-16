@@ -191,10 +191,13 @@ func (m *Manager) attachWithin(pass *xdpAttachPass, ifindex int, generic bool) e
 		attempts++
 		err := m.AttachXDP(ifindex, generic)
 		if err == nil || !isXDPRefusal(err) {
-			if err == nil && attempts > 1 {
-				slog.Info("XDP attach succeeded after the kernel refused it",
-					"ifindex", ifindex, "generic", generic, "attempts", attempts,
-					"waited_ms", time.Since(started).Milliseconds(), "issue", "#19110")
+			if err == nil {
+				m.recordXDPAttachMode(ifindex, generic)
+				if attempts > 1 {
+					slog.Info("XDP attach succeeded after the kernel refused it",
+						"ifindex", ifindex, "generic", generic, "attempts", attempts,
+						"waited_ms", time.Since(started).Milliseconds(), "issue", "#19110")
+				}
 			}
 			return err
 		}
@@ -459,10 +462,52 @@ func (m *Manager) recordGenericFallback(ifindex int, nativeErr error) {
 	m.genericFallback[ifindex] = nativeErr
 }
 
+// recordXDPAttachMode tracks the actual XDP attach mode (generic vs native)
+// per ifindex for ALL attached ports — including EOPNOTSUPP driver fallbacks,
+// forced-generic tunnels, and config-declared generic ports — so LowerGROGuard
+// disables lower-device GRO beneath every generic port (#20038).
+func (m *Manager) recordXDPAttachMode(ifindex int, generic bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if generic {
+		if m.genericAttached == nil {
+			m.genericAttached = map[int]bool{}
+		}
+		m.genericAttached[ifindex] = true
+		return
+	}
+	delete(m.genericAttached, ifindex)
+	delete(m.genericFallback, ifindex)
+}
+
 func (m *Manager) clearGenericFallback(ifindex int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.genericFallback, ifindex)
+	delete(m.genericAttached, ifindex)
+}
+
+func (m *Manager) clearAllGenericAttachTrackingLocked() {
+	clear(m.genericFallback)
+	clear(m.genericAttached)
+}
+
+// GenericXDPAttached returns every ifindex currently attached in generic (skb)
+// XDP mode, regardless of whether generic was forced (tunnel/skb config),
+// EOPNOTSUPP-supported fallback, or unintended fallback (#20038).
+func (m *Manager) GenericXDPAttached() map[int]bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[int]bool, len(m.genericAttached)+len(m.genericFallback))
+	for ifindex, isGen := range m.genericAttached {
+		if isGen {
+			out[ifindex] = true
+		}
+	}
+	for ifindex := range m.genericFallback {
+		out[ifindex] = true
+	}
+	return out
 }
 
 // UnintendedGenericXDP returns, by ifindex, the native error of every interface

@@ -45,7 +45,8 @@ type NICJournalController struct {
 	ifindexNames map[int]string    // ifindex -> ifname (for detach lookup)
 	lastFindings map[string][]nicjournal.LowerGROFinding
 
-	shutdownOnce atomic.Bool
+	genericXDPAttachedHook func() map[int]bool
+	shutdownOnce           atomic.Bool
 }
 
 // NewNICJournalController opens the crash-recovery journal and constructs the
@@ -228,9 +229,19 @@ func (c *NICJournalController) BeforeAttach(ifName, xdpMode string, preState nic
 			return nil, err
 		}
 	}
-	findings := c.CheckLowerGRO(ifName, xdpMode)
+	var findings []nicjournal.LowerGROFinding
+	mode := strings.ToLower(strings.TrimSpace(xdpMode))
+	// #20038: pre-compile hooks pass "pending" before the actual attach mode is
+	// known; do not release pre-existing lower-GRO holds during speculative
+	// pre-attach so repeated compiles do not toggle GRO on-then-off and failed
+	// compiles preserve active holds.
+	if mode != "" && mode != "pending" {
+		findings = c.CheckLowerGRO(ifName, xdpMode)
+	}
 	c.mu.Lock()
-	c.attachedNICs[ifName] = xdpMode
+	if mode != "" && mode != "pending" {
+		c.attachedNICs[ifName] = xdpMode
+	}
 	if preState.Ifindex > 0 {
 		c.ifindexNames[preState.Ifindex] = ifName
 	} else if c.ops != nil {
@@ -420,7 +431,9 @@ func (m *Manager) journalBeforeCompileAttach(snap *ConfigSnapshot) {
 			continue
 		}
 		seen[name] = struct{}{}
-		if _, err := ctrl.BeforeAttach(name, "native", nicjournal.NicSnapshot{
+		// #20038: pass "pending" so pre-attach records crash-recovery state
+		// without releasing existing lower-device GRO holds before attach.
+		if _, err := ctrl.BeforeAttach(name, "pending", nicjournal.NicSnapshot{
 			Ifname:      name,
 			Ifindex:     iface.Ifindex,
 			XDPAttached: true,
@@ -437,7 +450,7 @@ func (m *Manager) reconcileNICJournalAfterCompile(snap *ConfigSnapshot) {
 	if ctrl == nil || snap == nil {
 		return
 	}
-	genericByIfindex := m.unintendedGenericXDP()
+	genericByIfindex := m.genericXDPAttached()
 
 	seen := make(map[string]struct{}, len(snap.Interfaces))
 	for _, iface := range snap.Interfaces {
@@ -450,10 +463,13 @@ func (m *Manager) reconcileNICJournalAfterCompile(snap *ConfigSnapshot) {
 		}
 		seen[name] = struct{}{}
 		mode := "native"
-		if _, isGeneric := genericByIfindex[iface.Ifindex]; isGeneric {
+		if genericByIfindex[iface.Ifindex] || (iface.ParentIfindex > 0 && genericByIfindex[iface.ParentIfindex]) {
 			mode = "generic"
 		}
 		ctrl.CheckLowerGRO(name, mode)
+		ctrl.mu.Lock()
+		ctrl.attachedNICs[name] = mode
+		ctrl.mu.Unlock()
 	}
 }
 

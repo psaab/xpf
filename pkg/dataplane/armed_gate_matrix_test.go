@@ -211,6 +211,7 @@ var managerMethodClasses = map[string]string{
 	"XDPEntryProgram":                    "catG",
 	"SelectUserspaceXDPShimEntryProgram": "catG",
 	"UsingUserspaceXDPShimEntryProgram":  "catG",
+	"GenericXDPAttached":                 "catG",
 }
 
 // TestManager_PreArmMethodMatrix assigns every exported *Manager method to
@@ -256,8 +257,8 @@ func TestManager_PreArmMethodMatrix(t *testing.T) {
 			}
 		}
 	}
-	if len(inventory) != 144 {
-		t.Fatalf("exported *Manager method inventory = %d, want 144", len(inventory))
+	if len(inventory) != 145 {
+		t.Fatalf("exported *Manager method inventory = %d, want 145", len(inventory))
 	}
 	for name := range inventory {
 		if _, ok := managerMethodClasses[name]; !ok {

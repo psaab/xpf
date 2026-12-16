@@ -62,10 +62,10 @@ type Manager struct {
 	// xdpLinks and must be omitted from every armed-fence census. Guarded by
 	// m.mu, like xdpLinks; see detach_debt_10519.go.
 	detachDebt map[int]struct{}
-	// genericFallback records, per ifindex, the native error that sent an
-	// interface to generic XDP in this process (#19110 F4). A native attach
-	// or a detach clears it. Guarded by mu.
+	// genericFallback (#19110 F4) and genericAttached (#20038) track generic XDP
+	// fallbacks and all active generic attachments per ifindex. Guarded by mu.
 	genericFallback map[int]error
+	genericAttached map[int]bool
 	// attachedLinksObserver is a wake-only callback. It never carries a count:
 	// callers must re-read kernel link truth through AttachedXDPLinkCount.
 	// Access is serialized by m.mu and callbacks run after m.mu is released.
@@ -1461,7 +1461,7 @@ func (m *Manager) Teardown() error {
 	clear(m.xdpLinks)
 	clear(m.tcLinks)
 	clear(m.detachDebt)
-	clear(m.genericFallback)
+	m.clearAllGenericAttachTrackingLocked()
 	clear(m.vlanSubInterfaces)
 	m.mu.Unlock()
 	return err

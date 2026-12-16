@@ -61,6 +61,27 @@ func (m *Manager) unintendedGenericXDP() map[int]string {
 	return m.bpfShim.UnintendedGenericXDP()
 }
 
+// genericXDPAttached returns every ifindex currently attached in generic (skb)
+// XDP mode — including EOPNOTSUPP fallbacks, forced-generic tunnels, and
+// config-declared skb ports — for lower-device GRO safety (#20038).
+func (m *Manager) genericXDPAttached() map[int]bool {
+	if ctrl := m.NICJournal(); ctrl != nil && ctrl.genericXDPAttachedHook != nil {
+		return ctrl.genericXDPAttachedHook()
+	}
+	out := make(map[int]bool)
+	if m.bpfShim != nil {
+		for ifindex, isGen := range m.bpfShim.GenericXDPAttached() {
+			if isGen {
+				out[ifindex] = true
+			}
+		}
+	}
+	for ifindex := range m.unintendedGenericXDP() {
+		out[ifindex] = true
+	}
+	return out
+}
+
 // refreshGenericDataMembers re-resolves the RETH data members after a compile
 // attach pass. Call it WITHOUT m.mu held. The #14133 refresh path, which holds
 // m.mu, uses resolveGenericDataMembers plus setGenericDataMembersLocked.
