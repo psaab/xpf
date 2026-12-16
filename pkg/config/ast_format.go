@@ -1531,6 +1531,15 @@ func xmlEscape(s string) string {
 // so the marker key can never collide with a real configuration key.
 func nodesToJSONAt(nodes []*Node, parentPath string) map[string]interface{} {
 	result := make(map[string]interface{})
+	// #20232: track keys whose JSON value is a named-instance container map
+	// (`{qualifier: {...}}`) and the qualifier strings of prior bare leaves
+	// under each key so mixed bare-leaf + braced-container siblings (e.g.,
+	// BGP `neighbor <ip>;` beside `neighbor <ip> { ... }`, or OSPF
+	// `interface <if>;` beside `interface <if> { ... }`) promote cleanly to
+	// a single named-instance map without dropping either sibling in either
+	// AST order.
+	namedMapKeys := make(map[string]bool)
+	bareLeafQuals := make(map[string][]string)
 
 	for _, n := range nodes {
 		if n.Inactive {
@@ -1553,20 +1562,38 @@ func nodesToJSONAt(nodes []*Node, parentPath string) map[string]interface{} {
 				val = values
 			}
 			key := n.Keys[0]
+			leafQual := ""
+			if len(n.Keys) >= 2 {
+				leafQual = strings.Join(n.Keys[1:], " ")
+			}
 			// #5194 A3-b2-F11: a REPEATED leaf statement (e.g. two `name-server`
 			// lines) must not overwrite last-wins — Junos `display json` renders
 			// repeats as an ordered array. Promote the second and later
 			// occurrences of a key to a []interface{}, appending in document
 			// order, so no configured value is silently dropped. A single
-			// occurrence retains its scalar or multi-value shape. A prior
-			// container map under the same key (a malformed mixed shape) is left
-			// alone — the container branch owns that key.
+			// occurrence retains its scalar or multi-value shape.
+			// #20232: if a prior named-instance container already occupies key
+			// (e.g. `neighbor 10.0.0.2 { ... }` before `neighbor 10.0.0.1;`),
+			// record the bare leaf as an empty instance in that map rather than
+			// dropping it. Unqualified containers still own their key.
 			if existing, ok := result[key]; ok {
-				if _, isMap := existing.(map[string]interface{}); !isMap {
+				if m, isMap := existing.(map[string]interface{}); isMap {
+					if namedMapKeys[key] && leafQual != "" {
+						if _, exists := m[leafQual]; !exists {
+							m[leafQual] = map[string]interface{}{}
+						}
+					}
+				} else {
 					result[key] = mergeJSONValues(existing, val)
+					if leafQual != "" {
+						bareLeafQuals[key] = append(bareLeafQuals[key], leafQual)
+					}
 				}
 			} else {
 				result[key] = val
+				if leafQual != "" {
+					bareLeafQuals[key] = []string{leafQual}
+				}
 			}
 		} else {
 			name := n.Keys[0]
@@ -1604,9 +1631,24 @@ func nodesToJSONAt(nodes []*Node, parentPath string) map[string]interface{} {
 						} else {
 							m[qualifier] = children
 						}
+					} else {
+						// #20232: promote prior bare leaf(s) under the same
+						// keyword into empty named instances alongside this
+						// braced container so neither sibling is dropped.
+						m := make(map[string]interface{}, len(bareLeafQuals[name])+1)
+						for _, lq := range bareLeafQuals[name] {
+							if _, exists := m[lq]; !exists {
+								m[lq] = map[string]interface{}{}
+							}
+						}
+						m[qualifier] = children
+						result[name] = m
+						delete(bareLeafQuals, name)
 					}
+					namedMapKeys[name] = true
 				} else {
 					result[name] = map[string]interface{}{qualifier: children}
+					namedMapKeys[name] = true
 				}
 			} else if existing, ok := result[name]; ok {
 				if previous, ok := existing.(map[string]interface{}); ok {
@@ -1693,10 +1735,15 @@ func mergeJSONValues(existing, incoming interface{}) interface{} {
 	if existingIsObject {
 		if incomingIsObject {
 			mergeJSONObjects(existingObject, incomingObject)
+		} else if isNamedInstanceMapJSON(existingObject) {
+			promoteLeafIntoNamedMapJSON(existingObject, incoming)
 		}
 		return existingObject
 	}
 	if incomingIsObject {
+		if isNamedInstanceMapJSON(incomingObject) {
+			promoteLeafIntoNamedMapJSON(incomingObject, existing)
+		}
 		return incomingObject
 	}
 
@@ -1713,5 +1760,42 @@ func mergeJSONValues(existing, incoming interface{}) interface{} {
 		return append(merged, incomingArray...)
 	default:
 		return []interface{}{existing, incoming}
+	}
+}
+
+// isNamedInstanceMapJSON reports whether m has the shape of a named-instance
+// map (`{qualifier: {...}}`), where every entry maps a qualifier to a child
+// JSON object.
+func isNamedInstanceMapJSON(m map[string]interface{}) bool {
+	if len(m) == 0 {
+		return false
+	}
+	for _, v := range m {
+		if _, ok := v.(map[string]interface{}); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// promoteLeafIntoNamedMapJSON adds bare-leaf instance name(s) (string or
+// []interface{} of strings) into a named-instance map as empty objects without
+// overwriting any existing container entry.
+func promoteLeafIntoNamedMapJSON(m map[string]interface{}, leaf interface{}) {
+	switch v := leaf.(type) {
+	case string:
+		if v != "" {
+			if _, exists := m[v]; !exists {
+				m[v] = map[string]interface{}{}
+			}
+		}
+	case []interface{}:
+		for _, elem := range v {
+			if s, ok := elem.(string); ok && s != "" {
+				if _, exists := m[s]; !exists {
+					m[s] = map[string]interface{}{}
+				}
+			}
+		}
 	}
 }
