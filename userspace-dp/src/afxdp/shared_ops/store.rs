@@ -511,7 +511,21 @@ fn publish_shared_session_inner(
             } else {
                 entry.last_activity_ns
             };
-            let merged_expires_after_ns = if same && entry.expires_after_ns == 0 {
+            // #19992: prioritize close-class advancement before `keep_stage` so
+            // `(Opening, Closing/Reset, 20s)` over `(Established, 0, 1800s)`
+            // adopts the close window; otherwise block stale/regressed publishes
+            // (`keep_stage || keep_close_class`) from overwriting stronger
+            // timeouts, and never inherit a stale `previous.expires_after_ns`
+            // when handshake stage advances.
+            let close_advanced =
+                same && !keep_close_class && entry.tcp_close_class != previous.tcp_close_class;
+            let stage_advanced =
+                same && rank(entry.tcp_handshake_state) > rank(previous.tcp_handshake_state);
+            let merged_expires_after_ns = if close_advanced {
+                entry.expires_after_ns
+            } else if same && (keep_stage || keep_close_class) {
+                previous.expires_after_ns
+            } else if same && entry.expires_after_ns == 0 && !stage_advanced {
                 previous.expires_after_ns
             } else {
                 entry.expires_after_ns

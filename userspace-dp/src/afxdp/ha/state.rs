@@ -1,5 +1,30 @@
 use crate::afxdp::*;
 
+/// #19575 / #19994: project authoritative `rg_runtime` HA group states into the
+/// L2 runtime's lease table. Shared by both the locked `Coordinator::update_ha_state`
+/// path and the lock-free session-socket `SessionDomain::try_refresh_ha_leases`
+/// fast path so bridge domains with RETH members never drift out of sync with
+/// `rg_runtime` when periodic lease refreshes extend active deadlines.
+pub(super) fn build_l2_ha_group_leases(
+    state: &BTreeMap<i32, HAGroupRuntime>,
+) -> BTreeMap<i32, crate::l2::L2HaGroupLease> {
+    let mut l2_groups = BTreeMap::new();
+    for (&rg_id, rt) in state.iter() {
+        let active_until_secs = match rt.lease {
+            HAForwardingLease::ActiveUntil(until) => until,
+            HAForwardingLease::Inactive => 0,
+        };
+        l2_groups.insert(
+            rg_id,
+            crate::l2::L2HaGroupLease {
+                active: rt.active,
+                active_until_secs,
+            },
+        );
+    }
+    l2_groups
+}
+
 impl crate::afxdp::Coordinator {
     pub fn update_ha_state(&self, groups: &[HAGroupStatus]) -> Result<(), String> {
         // #9629: hold the HA leaf mutex across load→diff→store (+ epoch bumps),
@@ -99,23 +124,10 @@ impl crate::afxdp::Coordinator {
         }
         let state = Arc::new(state);
         self.ha.rg_runtime.store(Arc::clone(&state));
-        // #19575: propagate lease-aware HA RG state to the shared L2 runtime and
+        // #19575 / #19994: propagate lease-aware HA RG state to the shared L2 runtime and
         // purge dynamic MAC entries on demoted RGs so failover never leaves stale blackholes.
         {
-            let mut l2_groups = BTreeMap::new();
-            for (&rg_id, rt) in state.iter() {
-                let active_until_secs = match rt.lease {
-                    HAForwardingLease::ActiveUntil(until) => until,
-                    HAForwardingLease::Inactive => 0,
-                };
-                l2_groups.insert(
-                    rg_id,
-                    crate::l2::L2HaGroupLease {
-                        active: rt.active,
-                        active_until_secs,
-                    },
-                );
-            }
+            let l2_groups = build_l2_ha_group_leases(state.as_ref());
             self.forwarding
                 .l2_runtime
                 .set_ha_groups(l2_groups.clone());

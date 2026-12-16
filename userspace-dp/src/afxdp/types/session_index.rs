@@ -1384,6 +1384,10 @@ pub(in crate::afxdp) struct SharedSessionOwnerRgIndexes {
     /// retained across `SharedSessionOwnerRgIndexes::clear()` so a worker's
     /// queued Close racing `clear_mirror` cannot double-emit.
     pub(in crate::afxdp) rt_flow_close_claims: Arc<RtFlowCloseClaims>,
+    /// #20305: durable lock-free resync obligation latched whenever
+    /// `SharedSessionSweeper` removes an aged row whose HA Close delta could
+    /// not be queued losslessly on the event stream.
+    pub(in crate::afxdp) sweeper_resync: Arc<crate::afxdp::ha::SweeperResyncLatch>,
 }
 
 /// #19147: what the shared store needs to release coordinator steering claims.
@@ -1471,6 +1475,7 @@ impl Default for SharedSessionOwnerRgIndexes {
             session_counters: Arc::new(crate::session::SessionCounterRegistry::default()),
             l3_reverse_counts: Arc::new(SharedL3ReverseCounts::default()),
             rt_flow_close_claims: Arc::new(RtFlowCloseClaims::default()),
+            sweeper_resync: Arc::new(crate::afxdp::ha::SweeperResyncLatch::default()),
         }
     }
 }

@@ -11460,13 +11460,14 @@ fn session_timeout_ns(
     }
 }
 
-/// #18792: derive the idle timeout window (`expires_after_ns`) for a synced
-/// shared session entry from its wire protocol, close class, handshake state,
-/// reply-packet promotion evidence, and optional app override. Mirrors
-/// `SessionTable::upsert_synced_import` so un-materialized shared rows swept
-/// by `SharedSessionSweeper` age on the exact same timeout as worker-local
-/// replicas.
-pub(crate) fn synced_entry_timeout_ns(
+/// #18792 / #20074: derive the idle timeout window (`expires_after_ns`) for a
+/// synced shared session entry from the active configured `SessionTimeouts`,
+/// wire protocol, close class, handshake state, reply-packet promotion
+/// evidence, and optional app override. Mirrors `SessionTable::upsert_synced_import`
+/// so un-materialized shared rows swept by `SharedSessionSweeper` age on the
+/// exact same configured timeout as worker-local replicas.
+pub(crate) fn synced_entry_timeout_ns_with_timeouts(
+    timeouts: &SessionTimeouts,
     protocol: u8,
     tcp_flags: u8,
     app_override_ns: Option<u64>,
@@ -11474,10 +11475,9 @@ pub(crate) fn synced_entry_timeout_ns(
     tcp_handshake_state: u8,
     rev_packets: u64,
 ) -> u64 {
-    let timeouts = SessionTimeouts::default();
     if matches!(protocol, PROTO_TCP) {
         if let Some(class) = TcpCloseClass::from_wire(tcp_close_class) {
-            return tcp_close_window_ns_with_app(class, &timeouts, app_override_ns);
+            return tcp_close_window_ns_with_app(class, timeouts, app_override_ns);
         }
         let established = match TcpHandshakeState::from_wire(tcp_handshake_state) {
             Some(TcpHandshakeState::Opening)
@@ -11489,7 +11489,7 @@ pub(crate) fn synced_entry_timeout_ns(
             protocol,
             tcp_flags,
             established,
-            &timeouts,
+            timeouts,
             app_override_ns,
             None,
         )
@@ -11499,7 +11499,7 @@ pub(crate) fn synced_entry_timeout_ns(
             protocol,
             0,
             non_tcp_promoted,
-            &timeouts,
+            timeouts,
             app_override_ns,
             None,
         )

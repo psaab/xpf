@@ -884,19 +884,22 @@ fn t3_shared_session_sweeper_matrix_18792() {
     standby_entry.protocol = PROTO_UDP;
     standby_entry.created_ns = t0;
     standby_entry.last_activity_ns = t0;
-    standby_entry.expires_after_ns = timeout_ns;
     let standby_key = standby_entry.key.clone();
     assert_eq!(
         coordinator.upsert_synced_session(standby_entry),
         SyncedImportOutcome::Applied
     );
-    // Anchor deterministic timestamps directly in shard for exact virtual-clock testing.
+    // Anchor deterministic timestamps directly in shard for exact virtual-clock testing,
+    // without overwriting the production-stamped `expires_after_ns` (#20293).
     coordinator.sessions.synced.with_entry_mut(&standby_key, |e| {
         if let Some(e) = e {
+            assert_eq!(
+                e.expires_after_ns, timeout_ns,
+                "#20293: UDP synced import must stamp production 60s timeout"
+            );
             e.created_ns = t0;
             e.last_activity_ns = t0;
             e.first_held_ns = 0;
-            e.expires_after_ns = timeout_ns;
         }
     });
     assert!(snat_alloc.debug_is_port_occupied(0, port_standby));
@@ -956,9 +959,12 @@ fn t3_shared_session_sweeper_matrix_18792() {
         .expect("activate rg1+rg2 with watchdog horizon");
     coordinator.sessions.synced.with_entry_mut(&takeover_key, |e| {
         if let Some(e) = e {
+            assert_eq!(
+                e.expires_after_ns, timeout_ns,
+                "#20293: takeover UDP import must stamp production 60s timeout"
+            );
             e.created_ns = t0;
             e.last_activity_ns = t0;
-            e.expires_after_ns = timeout_ns;
         }
     });
     // First sweep at t0 + 100s sees epoch mismatch -> SELF-HEAL (must NOT reap yet!).
@@ -1001,9 +1007,12 @@ fn t3_shared_session_sweeper_matrix_18792() {
     );
     coordinator.sessions.synced.with_entry_mut(&mat_key, |e| {
         if let Some(e) = e {
+            assert_eq!(
+                e.expires_after_ns, timeout_ns,
+                "#20293: materialized UDP import must stamp production 60s timeout"
+            );
             e.created_ns = t0;
             e.last_activity_ns = t0;
-            e.expires_after_ns = timeout_ns;
             e.seen_rg_epoch = coordinator.rg_epochs[1].load(Ordering::Acquire);
             e.materialized_workers = 1u128 << 0;
         }
@@ -1025,7 +1034,8 @@ fn t3_shared_session_sweeper_matrix_18792() {
     unowned_entry.origin = SessionOrigin::SharedPromote;
     unowned_entry.created_ns = t0;
     unowned_entry.last_activity_ns = t0;
-    unowned_entry.expires_after_ns = timeout_ns;
+    // #20293: leave expires_after_ns = 0 so sweeper derives production UDP timeout.
+    unowned_entry.expires_after_ns = 0;
     unowned_entry.seen_rg_epoch = coordinator.rg_epochs[1].load(Ordering::Acquire);
     let unowned_key = unowned_entry.key.clone();
     publish_shared_session(
@@ -1533,10 +1543,14 @@ fn t6_hostile_review_invariants_18792() {
     // --- 2. #16043 same-incarnation SyncImport preserves last_activity_ns & first_held_ns ---
     coordinator.sessions.synced.with_entry_mut(&key_fb, |e| {
         if let Some(e) = e {
+            assert_eq!(
+                e.expires_after_ns,
+                1_800 * SEC,
+                "#20293: established TCP synced import must stamp production 1800s timeout"
+            );
             e.created_ns = t0;
             e.last_activity_ns = t0;
             e.first_held_ns = t0 + 70 * SEC;
-            e.expires_after_ns = timeout_ns;
         }
     });
     let reimport = synced_tcp_entry(46_001, 443, 1, Some(port_old), 0x18792_E1);
@@ -1623,10 +1637,13 @@ fn t6_hostile_review_invariants_18792() {
     );
     coordinator.sessions.synced.with_entry_mut(&rev_mat_fwd, |e| {
         if let Some(e) = e {
+            assert_eq!(
+                e.expires_after_ns, timeout_ns,
+                "#20293: reverse-materialized UDP import must stamp production 60s timeout"
+            );
             e.created_ns = t0;
             e.last_activity_ns = t0;
             e.first_held_ns = t0 + 10 * SEC;
-            e.expires_after_ns = timeout_ns;
             e.materialized_workers = 0;
         }
     });
@@ -1663,9 +1680,12 @@ fn t6_hostile_review_invariants_18792() {
     );
     coordinator.sessions.synced.with_entry_mut(&fab_key, |e| {
         if let Some(e) = e {
+            assert_eq!(
+                e.expires_after_ns, timeout_ns,
+                "#20293: fabric_ingress UDP import must stamp production 60s timeout"
+            );
             e.created_ns = t0;
             e.last_activity_ns = t0;
-            e.expires_after_ns = timeout_ns;
         }
     });
     let rep_fab = coordinator.sweep_shared_sessions_once_at(t0 + 70 * SEC);
@@ -1763,7 +1783,8 @@ fn t6_hostile_review_invariants_18792() {
     unowned_19065.created_ns = t0;
     unowned_19065.last_activity_ns = t0;
     unowned_19065.first_held_ns = 0;
-    unowned_19065.expires_after_ns = timeout_ns;
+    // #20293: leave expires_after_ns = 0 so sweeper derives production UDP timeout.
+    unowned_19065.expires_after_ns = 0;
     unowned_19065.seen_rg_epoch = 0; // Deliberately stale vs rg_epochs[1]!
     let unowned_19065_key = unowned_19065.key.clone();
     publish_shared_session(

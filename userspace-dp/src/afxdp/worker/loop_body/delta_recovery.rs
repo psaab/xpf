@@ -85,7 +85,10 @@ pub(super) fn run_delta_recovery(
         *last_delete_drop_epoch,
         delete_drop_sweep,
         install_table_purge,
-    ) {
+    ) && !shared_owner_rg_indexes
+        .sweeper_resync
+        .has_worker_pending(worker_id)
+    {
         return false;
     }
     // #2442: loss-of-sync resync. If `push_delta` dropped any delta since
@@ -224,6 +227,14 @@ pub(super) fn run_delta_recovery(
         if binding.live.take_delta_loss() {
             sessions.set_delta_loss();
         }
+    }
+    // #20305: fold any failed SharedSessionSweeper lossless Close into the
+    // exact same worker loss-of-sync/full-resync machinery.
+    if shared_owner_rg_indexes
+        .sweeper_resync
+        .take_worker_pending(worker_id)
+    {
+        sessions.set_delta_loss();
     }
     // #8586: a cross-worker `DeleteSynced` for THIS worker was refused by a
     // full queue, so this worker never learned the session is gone. Its NAT

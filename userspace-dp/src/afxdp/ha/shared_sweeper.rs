@@ -9,7 +9,8 @@
 //! `RT_FLOW SESSION_CLOSE` on locally forwarding-active RGs) without ever
 //! blocking the packet path or issuing BPF syscalls under any shard lock.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -22,16 +23,302 @@ use crate::afxdp::shared_ops::{
 use crate::afxdp::worker::SyncedSessionEntry;
 use crate::afxdp::*;
 use crate::session::{
-    STALE_SYNCED_CEILING_ABS_NS, STALE_SYNCED_CEILING_MULT, SessionKey, reverse_session_key,
-    synced_entry_timeout_ns,
+    STALE_SYNCED_CEILING_ABS_NS, STALE_SYNCED_CEILING_MULT, SessionKey, SessionTimeouts,
+    reverse_session_key, synced_entry_timeout_ns_with_timeouts,
 };
 
-/// Maximum logical session pairs acted on (self-healed, held-stamped, aged,
-/// or stale-reaped) per 1 Hz background sweep slice.
+/// Base per-slice action budget (self-healed, held-stamped, aged, or
+/// stale-reaped logical session pairs) for one `SharedSessionSweeper` pass.
 pub(crate) const SHARED_SWEEP_REAP_BUDGET: usize = 64;
 
-/// Background sweep cadence (1 Hz). Shutdown wakes immediately via `Condvar`.
-const SHARED_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
+/// #20092: upper bound on one slice's action budget when draining a large
+/// inherited cohort, keeping each shard-lock scan short while draining 50k–100k
+/// rows within seconds instead of tens of minutes.
+pub(crate) const SHARED_SWEEP_MAX_SLICE_BUDGET: usize = 256;
+
+/// Idle background sweep cadence (1 Hz). Shutdown wakes immediately via `Condvar`.
+pub(in crate::afxdp) const SHARED_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
+
+/// #20092: backlog continuation pause when a sweep slice saturated its action
+/// budget (`report.actions() >= budget`). Yields between bounded slices so
+/// packet workers keep priority while draining 100k inherited rows promptly.
+pub(crate) const SHARED_SWEEP_BACKLOG_INTERVAL: Duration = Duration::from_millis(10);
+
+/// #20305: maximum deferred sweeper Close deltas buffered for post-stall
+/// retry before falling back to a full owner-RG shared bulk export.
+pub(in crate::afxdp) const MAX_DEFERRED_SWEEPER_CLOSES: usize = 256;
+
+/// #20305: bounded per-tick push budget when draining an overflow bulk-resync
+/// snapshot so `> CHANNEL_CAPACITY` live rows page forward cleanly from a
+/// durable cursor without restarting from index 0 or starving the event stream.
+pub(in crate::afxdp) const SWEEPER_RESYNC_OVERFLOW_SLICE_BUDGET: usize = 256;
+
+#[derive(Debug, Default)]
+struct OverflowExportCursor {
+    active: bool,
+    snap_epoch: u64,
+    snap_mask: u64,
+    deltas: VecDeque<crate::session::SessionDelta>,
+}
+
+/// #20305: resync obligation latched whenever `SharedSessionSweeper`
+/// removes an aged row whose HA Close delta could not be enqueued losslessly
+/// (connected-full timeout or disconnected stream). Mirrors the worker
+/// `event_stream_out_of_sync` -> `set_delta_loss()` contract (#2874):
+/// - `rg_mask` records the affected owner RGs (bits `0..63` for exact RG IDs
+///   `0..63`, bit `63` as the overflow bucket for `< 0 || >= 63`) until a
+///   subsequent resync/close retry or full export succeeds without intervening
+///   epoch advancement;
+/// - `worker_bits_{lo,hi}` wakes every worker's `delta_recovery` loop to run
+///   the exact same `sessions.set_delta_loss()` owner-RG resync machinery;
+/// - `deferred_closes` retains a bounded FIFO of failed Close deltas (marked
+///   `bulk_resync = true` so retries do not double-count `session_delta_lost_close`)
+///   so even an RG whose last session aged out converges on reconnect/drain;
+/// - `overflow_export` holds a durable paged cursor when `deferred_closes`
+///   overflows so `> CHANNEL_CAPACITY` live rows never restart from index 0.
+#[derive(Debug, Default)]
+pub(in crate::afxdp) struct SweeperResyncLatch {
+    rg_mask: AtomicU64,
+    epoch: AtomicU64,
+    worker_bits_lo: AtomicU64,
+    worker_bits_hi: AtomicU64,
+    deferred_overflow: AtomicBool,
+    deferred_closes: Mutex<VecDeque<crate::session::SessionDelta>>,
+    overflow_export: Mutex<OverflowExportCursor>,
+}
+
+impl SweeperResyncLatch {
+    #[inline]
+    fn rg_bit(owner_rg_id: i32) -> u64 {
+        let idx = if owner_rg_id >= 0 && (owner_rg_id as u32) < 63 {
+            owner_rg_id as u32
+        } else {
+            63
+        };
+        1u64 << idx
+    }
+
+    pub(in crate::afxdp) fn record_close_loss(
+        &self,
+        owner_rg_id: i32,
+        failed_close: &crate::session::SessionDelta,
+    ) {
+        // Hold `deferred_closes` across queue + mask + epoch updates so
+        // `clear_all_if_epoch` / `clear_mask_if_epoch` cannot race past a
+        // newly recorded close loss.
+        let mut q = crate::sync_util::lock_tolerant(&self.deferred_closes);
+        if q.len() < MAX_DEFERRED_SWEEPER_CLOSES {
+            let mut retry = failed_close.clone();
+            // Retry frames must not inflate `session_delta_lost_close` if
+            // the consumer is still full/disconnected on the next probe.
+            retry.bulk_resync = true;
+            q.push_back(retry);
+        } else {
+            self.deferred_overflow.store(true, Ordering::Release);
+        }
+        self.rg_mask
+            .fetch_or(Self::rg_bit(owner_rg_id), Ordering::Release);
+        self.worker_bits_lo.store(u64::MAX, Ordering::Release);
+        self.worker_bits_hi.store(u64::MAX, Ordering::Release);
+        self.epoch.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    pub(in crate::afxdp) fn pending_rg_mask(&self) -> u64 {
+        self.rg_mask.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(in crate::afxdp) fn is_pending_for_rg(&self, owner_rg_id: i32) -> bool {
+        (self.rg_mask.load(Ordering::Acquire) & Self::rg_bit(owner_rg_id)) != 0
+    }
+
+    #[inline]
+    pub(in crate::afxdp) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    /// Clear all latched resync state ONLY if no new close loss advanced
+    /// `epoch` since `expected_epoch` (captured before snapshotting a full
+    /// `AllSessionsExport`). Returns `true` when cleared.
+    pub(in crate::afxdp) fn clear_all_if_epoch(&self, expected_epoch: u64) -> bool {
+        let mut q = crate::sync_util::lock_tolerant(&self.deferred_closes);
+        if self.epoch.load(Ordering::Acquire) != expected_epoch {
+            return false;
+        }
+        q.clear();
+        let mut overflow = crate::sync_util::lock_tolerant(&self.overflow_export);
+        overflow.active = false;
+        overflow.snap_epoch = 0;
+        overflow.snap_mask = 0;
+        overflow.deltas.clear();
+        self.deferred_overflow.store(false, Ordering::Release);
+        self.rg_mask.store(0, Ordering::Release);
+        true
+    }
+
+    fn clear_mask_if_epoch(
+        &self,
+        mask_to_clear: u64,
+        expected_epoch: u64,
+        clear_overflow: bool,
+    ) -> bool {
+        let q = crate::sync_util::lock_tolerant(&self.deferred_closes);
+        if self.epoch.load(Ordering::Acquire) != expected_epoch || !q.is_empty() {
+            return false;
+        }
+        if clear_overflow {
+            self.deferred_overflow.store(false, Ordering::Release);
+        }
+        self.rg_mask.fetch_and(!mask_to_clear, Ordering::AcqRel);
+        true
+    }
+
+    #[inline]
+    pub(in crate::afxdp) fn has_worker_pending(&self, worker_id: u32) -> bool {
+        if worker_id < 64 {
+            (self.worker_bits_lo.load(Ordering::Relaxed) & (1u64 << worker_id)) != 0
+        } else if worker_id < 128 {
+            (self.worker_bits_hi.load(Ordering::Relaxed) & (1u64 << (worker_id - 64))) != 0
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub(in crate::afxdp) fn take_worker_pending(&self, worker_id: u32) -> bool {
+        if !self.has_worker_pending(worker_id) {
+            return false;
+        }
+        if worker_id < 64 {
+            let bit = 1u64 << worker_id;
+            (self.worker_bits_lo.fetch_and(!bit, Ordering::AcqRel) & bit) != 0
+        } else if worker_id < 128 {
+            let bit = 1u64 << (worker_id - 64);
+            (self.worker_bits_hi.fetch_and(!bit, Ordering::AcqRel) & bit) != 0
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResyncFlushStep {
+    Complete,
+    MorePages,
+    Backpressured,
+}
+
+/// #20305: advance any pending sweeper-close resync obligation by retrying
+/// deferred Close deltas and, if overflow occurred, draining a durable paged
+/// snapshot of remaining live shared rows (at most
+/// `SWEEPER_RESYNC_OVERFLOW_SLICE_BUDGET` deltas per tick, never restarting
+/// from index 0 on `CHANNEL_CAPACITY` saturation). Bit 63 (overflow bucket for
+/// RGs `< 0` or `>= 63`) triggers an unfiltered all-RG snapshot (`None`).
+fn try_flush_sweeper_resync_step(
+    domain: &SessionDomain,
+    forwarding: &ForwardingState,
+) -> ResyncFlushStep {
+    let latch = &domain.sessions.owner_rg_indexes.sweeper_resync;
+    let start_epoch = latch.epoch();
+    let mask = latch.pending_rg_mask();
+    if mask == 0 {
+        return ResyncFlushStep::Complete;
+    }
+    let Some(es) = domain.event_stream.load_full() else {
+        return ResyncFlushStep::Backpressured;
+    };
+    loop {
+        let next = crate::sync_util::lock_tolerant(&latch.deferred_closes).pop_front();
+        let Some(delta) = next else {
+            break;
+        };
+        if es
+            .push_delta_lossless_within(
+                &delta,
+                &forwarding.zone_name_to_id,
+                std::time::Duration::ZERO,
+            )
+            .is_err()
+        {
+            crate::sync_util::lock_tolerant(&latch.deferred_closes).push_front(delta);
+            return ResyncFlushStep::Backpressured;
+        }
+    }
+    if latch.deferred_overflow.load(Ordering::Acquire) {
+        let mut cursor = crate::sync_util::lock_tolerant(&latch.overflow_export);
+        if !cursor.active {
+            let snap_epoch = latch.epoch();
+            let snap_mask = latch.pending_rg_mask();
+            let ha_state = domain.rg_runtime.load();
+            let all_rgs = (snap_mask & (1u64 << 63)) != 0;
+            let rg_ids: Vec<i32> = if all_rgs {
+                Vec::new()
+            } else {
+                (0..63u32)
+                    .filter(|bit| (snap_mask & (1u64 << bit)) != 0)
+                    .map(|bit| bit as i32)
+                    .collect()
+            };
+            let rg_filter = if all_rgs {
+                None
+            } else {
+                Some(rg_ids.as_slice())
+            };
+            let deltas = super::export::collect_shared_export_deltas(
+                &domain.sessions.synced,
+                &domain.sessions.forward_wire,
+                ha_state.as_ref(),
+                rg_filter,
+            );
+            cursor.deltas = VecDeque::from(deltas);
+            cursor.snap_epoch = snap_epoch;
+            cursor.snap_mask = snap_mask;
+            cursor.active = true;
+        }
+        let mut pushed = 0usize;
+        while pushed < SWEEPER_RESYNC_OVERFLOW_SLICE_BUDGET {
+            let Some(delta) = cursor.deltas.pop_front() else {
+                break;
+            };
+            if es
+                .push_delta_lossless_within(
+                    &delta,
+                    &forwarding.zone_name_to_id,
+                    std::time::Duration::ZERO,
+                )
+                .is_err()
+            {
+                cursor.deltas.push_front(delta);
+                return ResyncFlushStep::Backpressured;
+            }
+            pushed += 1;
+        }
+        if !cursor.deltas.is_empty() {
+            return ResyncFlushStep::MorePages;
+        }
+        let snap_mask = cursor.snap_mask;
+        let snap_epoch = cursor.snap_epoch;
+        cursor.active = false;
+        cursor.snap_mask = 0;
+        cursor.snap_epoch = 0;
+        drop(cursor);
+        let _ = latch.clear_mask_if_epoch(snap_mask, snap_epoch, true);
+        if latch.pending_rg_mask() == 0 {
+            ResyncFlushStep::Complete
+        } else {
+            ResyncFlushStep::MorePages
+        }
+    } else {
+        let _ = latch.clear_mask_if_epoch(mask, start_epoch, false);
+        if latch.pending_rg_mask() == 0 {
+            ResyncFlushStep::Complete
+        } else {
+            ResyncFlushStep::MorePages
+        }
+    }
+}
 
 /// Deterministic report of one `SharedSessionSweeper` pass.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -39,12 +326,51 @@ pub struct SharedSweepReport {
     pub scanned: usize,
     pub self_healed: usize,
     pub held: usize,
+    /// #20092: subset of `held` where `first_held_ns` transitioned `0 -> now_ns`
+    /// in this slice (steady-state already-held no-ops increment `held` for
+    /// observability but NOT `held_stamped`, preventing standby 100 Hz spins).
+    pub held_stamped: usize,
     pub aged: usize,
     pub reaped_stale_synced: usize,
     pub skipped_materialized: usize,
     pub skipped_local_owned: usize,
     pub skipped_live_served: usize,
     pub skipped_gate_busy: usize,
+    /// #20305: `true` when an overflow resync pushed a full page and more pages
+    /// remain ready to drain on the next backlog tick.
+    pub resync_more_pages: bool,
+}
+
+impl SharedSweepReport {
+    /// Total mutating actions taken (self-heal, initial hold-stamp, age, or
+    /// stale-reap) in this slice. Excludes steady-state already-held no-ops.
+    #[inline]
+    pub fn actions(&self) -> usize {
+        self.self_healed
+            .saturating_add(self.held_stamped)
+            .saturating_add(self.aged)
+            .saturating_add(self.reaped_stale_synced)
+    }
+}
+
+/// #20092: compute per-slice action budget proportionate to admitted shared
+/// state, clamped to `[SHARED_SWEEP_REAP_BUDGET, SHARED_SWEEP_MAX_SLICE_BUDGET]`.
+#[inline]
+pub(crate) fn sweeper_slice_budget(shared_len: usize) -> usize {
+    (shared_len / 256).clamp(SHARED_SWEEP_REAP_BUDGET, SHARED_SWEEP_MAX_SLICE_BUDGET)
+}
+
+/// #20092 / #20305: select the next `Condvar` wait interval. Continue at
+/// `SHARED_SWEEP_BACKLOG_INTERVAL` (10 ms) when this slice saturated its
+/// mutating action budget or has another paged resync slice ready; sleep 1 s
+/// when idle or steady-state standby.
+#[inline]
+pub(crate) fn sweeper_next_wait_interval(report: &SharedSweepReport, budget: usize) -> Duration {
+    if report.resync_more_pages || (budget > 0 && report.actions() >= budget) {
+        SHARED_SWEEP_BACKLOG_INTERVAL
+    } else {
+        SHARED_SWEEP_INTERVAL
+    }
 }
 
 struct SharedSweeperState {
@@ -153,6 +479,7 @@ impl Drop for SharedSessionSweeper {
 }
 
 fn shared_sweeper_loop(shared: Arc<SharedSweeperState>, domain: SessionDomain) {
+    let mut wait_interval = SHARED_SWEEP_INTERVAL;
     loop {
         {
             let stop = shared
@@ -164,7 +491,7 @@ fn shared_sweeper_loop(shared: Arc<SharedSweeperState>, domain: SessionDomain) {
             }
             let (stop, _) = shared
                 .wake
-                .wait_timeout(stop, SHARED_SWEEP_INTERVAL)
+                .wait_timeout(stop, wait_interval)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if *stop {
                 break;
@@ -174,22 +501,25 @@ fn shared_sweeper_loop(shared: Arc<SharedSweeperState>, domain: SessionDomain) {
             break;
         }
         let now_ns = monotonic_nanos();
-        let _ = sweep_shared_sessions_slice(
+        let budget = sweeper_slice_budget(domain.sessions.synced.len());
+        let report = sweep_shared_sessions_slice(
             &domain,
             now_ns,
             &shared.shard_cursor,
-            SHARED_SWEEP_REAP_BUDGET,
+            budget,
             Some(&shared.stop_flag),
         );
+        wait_interval = sweeper_next_wait_interval(&report, budget);
     }
 }
 
 #[inline]
-fn effective_expires_after_ns(entry: &SyncedSessionEntry) -> u64 {
+fn effective_expires_after_ns(entry: &SyncedSessionEntry, timeouts: &SessionTimeouts) -> u64 {
     if entry.expires_after_ns != 0 {
         entry.expires_after_ns
     } else {
-        synced_entry_timeout_ns(
+        synced_entry_timeout_ns_with_timeouts(
+            timeouts,
             entry.protocol,
             entry.tcp_flags,
             entry.metadata.inactivity_timeout_ns,
@@ -237,6 +567,26 @@ pub(crate) fn sweep_shared_sessions_slice(
     stop_flag: Option<&AtomicBool>,
 ) -> SharedSweepReport {
     let mut report = SharedSweepReport::default();
+    let view = domain.runtime_view();
+    let forwarding = view.forwarding();
+    let session_timeouts = &forwarding.session_timeouts;
+    // #20305: if a prior sweeper AGE close could not be queued losslessly on
+    // the event stream, attempt a non-blocking bulk owner-RG resync once the
+    // stream drains/reconnects (even if the shared table is now empty!).
+    if domain
+        .sessions
+        .owner_rg_indexes
+        .sweeper_resync
+        .pending_rg_mask()
+        != 0
+    {
+        if matches!(
+            try_flush_sweeper_resync_step(domain, forwarding),
+            ResyncFlushStep::MorePages
+        ) {
+            report.resync_more_pages = true;
+        }
+    }
     if domain.sessions.synced.is_empty() || reap_budget == 0 {
         return report;
     }
@@ -275,7 +625,7 @@ pub(crate) fn sweep_shared_sessions_slice(
                     report.skipped_local_owned += 1;
                     continue;
                 }
-                let timeout_ns = effective_expires_after_ns(entry);
+                let timeout_ns = effective_expires_after_ns(entry, session_timeouts);
                 let last_act = effective_last_activity_ns(entry, 0);
                 if now_ns.saturating_sub(last_act) <= timeout_ns {
                     continue;
@@ -291,8 +641,6 @@ pub(crate) fn sweep_shared_sessions_slice(
 
         // Phase 2: evaluate each candidate outside the shard lock under
         // TupleGate lease, re-verifying all invariants before acting.
-        let view = domain.runtime_view();
-        let forwarding = view.forwarding();
         let now_secs = now_ns / 1_000_000_000;
 
         for (fwd_key, rev_key, snap_session_id) in candidates {
@@ -305,7 +653,8 @@ pub(crate) fn sweep_shared_sessions_slice(
             if pre_live_served != 0 {
                 if let Some(cur_timeout) = domain.sessions.synced.with_entry(&fwd_key, |opt| {
                     opt.and_then(|e| {
-                        (e.session_id == snap_session_id).then(|| effective_expires_after_ns(e))
+                        (e.session_id == snap_session_id)
+                            .then(|| effective_expires_after_ns(e, session_timeouts))
                     })
                 }) {
                     if now_ns.saturating_sub(pre_live_served) <= cur_timeout {
@@ -384,7 +733,7 @@ pub(crate) fn sweep_shared_sessions_slice(
                 }
             }
 
-            let timeout_ns = effective_expires_after_ns(&entry);
+            let timeout_ns = effective_expires_after_ns(&entry, session_timeouts);
             let live_served_ns =
                 read_pair_live_served(domain, &fwd_key, &current_rev_key, entry.session_id);
             let last_act = effective_last_activity_ns(&entry, live_served_ns);
@@ -492,6 +841,7 @@ pub(crate) fn sweep_shared_sessions_slice(
                     });
                     if stamped {
                         report.held += 1;
+                        report.held_stamped += 1;
                         actions += 1;
                     }
                     continue;

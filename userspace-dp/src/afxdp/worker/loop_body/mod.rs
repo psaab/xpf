@@ -1580,7 +1580,17 @@ pub(crate) fn worker_loop(
             last_cos_status_ns = loop_now_ns;
             observability.tick_expiry(loop_now_ns);
         }
-        if delta_recovery::delta_recovery_needed(&sessions, &bindings, worker_id, last_delete_drop_epoch, &delete_drop_sweep, &install_table_purge) {
+        if delta_recovery::delta_recovery_needed(
+            &sessions,
+            &bindings,
+            worker_id,
+            last_delete_drop_epoch,
+            &delete_drop_sweep,
+            &install_table_purge,
+        ) || shared_owner_rg_indexes
+            .sweeper_resync
+            .has_worker_pending(worker_id)
+        {
             if run_delta_recovery(
                 &mut sessions,
                 &mut bindings,

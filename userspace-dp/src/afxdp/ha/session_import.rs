@@ -1749,16 +1749,58 @@ impl crate::afxdp::ha::SessionDomain {
         // the RG is no longer locally active, the next sync of this flow imports
         // normally.
         if entry.origin.is_peer_synced()
-            && previous_entry
+            && let Some(previous) = previous_entry
                 .as_ref()
-                .is_some_and(|previous| !previous.origin.is_peer_synced())
-            && !synced_entry_allows_local_replace(
-                ha_state.as_ref(),
-                entry.metadata.owner_rg_id,
-                now_secs,
-            )
+                .filter(|previous| !previous.origin.is_peer_synced())
         {
-            return SyncedImportOutcome::Applied;
+            // #20091: re-resolve local ownership cache-free using the same
+            // predicate the worker applies in `handle_upsert_synced` (#14669),
+            // instead of trusting the peer's `owner_rg_id` stamp. When the local
+            // FIB assigns this flow to a locally active RG different from the
+            // peer's inactive stamp, stop BEFORE touching the NAT allocator,
+            // shared maps, or worker fan-out so the live incumbent translation
+            // cannot be evicted.
+            let effective_owner_rg = if !entry.metadata.is_reverse {
+                let mut probe_decision = entry.decision;
+                if probe_decision.install_table_domain == 0
+                    && probe_decision.install_table_check == 0
+                {
+                    let stamped = previous.decision.install_table_domain != 0
+                        || previous.decision.install_table_check != 0;
+                    let same = entry.session_id == 0
+                        || previous.session_id == 0
+                        || entry.session_id == previous.session_id;
+                    if stamped && same {
+                        probe_decision.install_table_domain =
+                            previous.decision.install_table_domain;
+                        probe_decision.install_table_check = previous.decision.install_table_check;
+                    }
+                }
+                let flow = SessionFlow {
+                    src_ip: entry.key.src_ip,
+                    dst_ip: entry.key.dst_ip,
+                    forward_key: entry.key.clone(),
+                };
+                let raw_resolved =
+                    crate::afxdp::session_glue::lookup_forwarding_resolution_for_session_without_cache(
+                        forwarding,
+                        &self.dynamic_neighbors,
+                        &flow,
+                        probe_decision,
+                    )
+                    .resolution;
+                let local_owner = owner_rg_for_resolution(forwarding, raw_resolved);
+                if local_owner > 0 {
+                    local_owner
+                } else {
+                    entry.metadata.owner_rg_id
+                }
+            } else {
+                entry.metadata.owner_rg_id
+            };
+            if !synced_entry_allows_local_replace(ha_state.as_ref(), effective_owner_rg, now_secs) {
+                return SyncedImportOutcome::Applied;
+            }
         }
         // #14084: zero-worker imports skip allocator reservation, and
         // forwarding may be empty during boot/reconcile. Reject the fixed
@@ -2000,7 +2042,10 @@ impl crate::afxdp::ha::SessionDomain {
         //   post-takeover `SharedSessionSweeper` properly SELF-HEALS instead of
         //   immediately aging.
         let stamp_now_ns = monotonic_nanos();
-        let fwd_timeout_ns = crate::session::synced_entry_timeout_ns(
+        // #20074: derive shared-row expiry from the active configured
+        // `forwarding.session_timeouts`, matching worker `SessionTable::set_timeouts`.
+        let fwd_timeout_ns = crate::session::synced_entry_timeout_ns_with_timeouts(
+            &forwarding.session_timeouts,
             entry.protocol,
             entry.tcp_flags,
             entry.metadata.inactivity_timeout_ns,

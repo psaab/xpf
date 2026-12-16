@@ -222,7 +222,8 @@ pub(in crate::afxdp) fn shared_node_served_evidence(
     #[cfg(test)]
     let work = std::cell::Cell::new(0u64);
     let mut record = |entry: &SyncedSessionEntry| {
-        if entry.tcp_handshake_state != established {
+        let entry_established = entry.tcp_handshake_state == established;
+        if !entry_established && key.protocol == crate::ip_proto::PROTO_TCP {
             return false;
         }
         let canonical_owned;
@@ -241,7 +242,28 @@ pub(in crate::afxdp) fn shared_node_served_evidence(
         } else {
             entry
         };
-        evidence.handshake_wire = entry.tcp_handshake_state;
+        let is_established =
+            entry_established || canonical.tcp_handshake_state == established;
+        if !is_established {
+            // #20057: an unestablished one-way non-TCP row (e.g. UDP with an
+            // application inactivity-timeout moved by RX-ring balancer) never
+            // sets `tcp_handshake_state == Established`, yet its serving
+            // sibling still stamps `sibling_last_seen_ns`. Surface the exact
+            // incarnation + sibling packet timestamp while keeping
+            // `shared_established == false` so the old owner keeps it alive
+            // without promoting it to bidirectionally established.
+            if canonical.sibling_last_seen_ns != 0 {
+                evidence.shared_incarnation = Some((canonical.session_id, canonical.generation));
+                evidence.shared_sibling_last_seen_ns = Some(canonical.sibling_last_seen_ns);
+                return true;
+            }
+            return false;
+        }
+        evidence.handshake_wire = if entry_established {
+            entry.tcp_handshake_state
+        } else {
+            canonical.tcp_handshake_state
+        };
         evidence.shared_established = true;
         evidence.shared_served =
             Some(canonical.fwd_packets.saturating_add(canonical.rev_packets));
@@ -257,7 +279,7 @@ pub(in crate::afxdp) fn shared_node_served_evidence(
     }
     let mut found = false;
     if let Some(entry) = shared_sessions.get_cloned(key) {
-        found = record(&entry) || key.protocol != crate::ip_proto::PROTO_TCP;
+        found = record(&entry);
     }
     if !found {
         let reverse =
@@ -354,6 +376,12 @@ pub(in crate::afxdp) fn restamp_shared_handshake_established(
                 && entry.tcp_handshake_state != established
             {
                 entry.tcp_handshake_state = established;
+                // #19992: SYN install stamped the 20 s opening timeout; clear
+                // it on promotion to Established (when not already closing) so
+                // `SharedSessionSweeper` derives the established idle window.
+                if entry.protocol == crate::ip_proto::PROTO_TCP && entry.tcp_close_class == 0 {
+                    entry.expires_after_ns = 0;
+                }
             }
         });
     }
@@ -491,6 +519,10 @@ fn raise_shared_close_class(
         return false;
     }
     entry.tcp_close_class = publication.close_class;
+    // #19992: clear any stale pre-close timeout (e.g. 1800 s established HA
+    // import timeout) so `effective_expires_after_ns` derives the short TCP
+    // close window matching `publication.close_class`.
+    entry.expires_after_ns = 0;
     true
 }
 /// #19063: the restore fence's node-level serving evidence, bound to the
@@ -1251,6 +1283,12 @@ pub(in crate::afxdp) fn restamp_shared_handshakes_established(
                     && entry.tcp_handshake_state != established
                 {
                     entry.tcp_handshake_state = established;
+                    // #19992: clear the stale opening-stage timeout on promotion
+                    // so post-rebuild idle sweeps use the established window
+                    // (while preserving closing windows when tcp_close_class != 0).
+                    if entry.protocol == crate::ip_proto::PROTO_TCP && entry.tcp_close_class == 0 {
+                        entry.expires_after_ns = 0;
+                    }
                     advanced = true;
                 }
             });
@@ -1315,6 +1353,10 @@ pub(in crate::afxdp) fn restamp_shared_forward_wire_established(
             && entry.tcp_handshake_state != established
         {
             entry.tcp_handshake_state = established;
+            // #19992: keep forward-wire alias timeout consistent with canonical row.
+            if entry.protocol == crate::ip_proto::PROTO_TCP && entry.tcp_close_class == 0 {
+                entry.expires_after_ns = 0;
+            }
             transitioned.push((forward_key.clone(), *nat));
         }
     }

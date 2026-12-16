@@ -143,20 +143,24 @@ impl crate::session::SessionDelta {
     ///
     /// Carried from the entry: `key`, `decision`, `metadata`,
     /// `source_nat_static`, `origin`, `session_id`, `tcp_close_class`,
-    /// `tcp_handshake_state`, `pptp_call_ids`, and the packet counters
-    /// (`fwd_packets`/`rev_packets`; the shared row snapshots no byte
-    /// counts, so both byte legs stay 0). `fabric_redirect_sync` is
-    /// derived from the disposition in this one place — exactly as both
-    /// encoder legs compute `fabric_redirect_sync || disposition ==
-    /// FabricRedirect` (#14960).
+    /// `tcp_handshake_state`, `pptp_call_ids`, `created_ns`, `last_activity_ns`
+    /// (into `last_seen_ns`), and the packet counters (`fwd_packets` /
+    /// `rev_packets`; the shared row snapshots no byte counts, so both byte
+    /// legs stay 0). `fabric_redirect_sync` is derived from the disposition in
+    /// this one place — exactly as both encoder legs compute
+    /// `fabric_redirect_sync || disposition == FabricRedirect` (#14960).
     ///
     /// No-local-snapshot defaults, set once here: `provenance:
     /// Incremental`, `bulk_resync: false`, `is_admission: false`,
     /// `policy_generation: 0`, `purge_retirement: false`, and
-    /// `created_ns` / `last_seen_ns` / `observed_tos` /
-    /// `observed_tcp_flags` all 0/unknown — the shared entry carries no
-    /// creation instant, no observed ToS/TCP flags, and these deltas
-    /// are not routed through the RT_FLOW close exporter (#2465/#2749).
+    /// `observed_tos` / `observed_tcp_flags` / `app_id` all 0/unknown.
+    ///
+    /// #20294: shared-only RT_FLOW close callers (`emit_shared_sweeper_close`,
+    /// `emit_unmaterialized_rt_flow_close`) MUST use
+    /// [`Self::without_unmeasured_rt_flow_volume`] before handing this delta to
+    /// `emit_session_close_rt_flow`, because the shared row never measures byte
+    /// totals and exporting nonzero packets beside zero bytes fabricates
+    /// zero-byte packet volume in RT_FLOW / NetFlow / IPFIX close records.
     ///
     /// Callers that need a different value for a field the entry owns
     /// override it with struct-update syntax so the deliberate
@@ -198,6 +202,21 @@ impl crate::session::SessionDelta {
             purge_retirement: false,
             app_id: 0,
         }
+    }
+
+    /// #20294: return a copy suitable for RT_FLOW `SESSION_CLOSE` export from
+    /// a shared-only row where byte volume was never measured. Any leg with
+    /// nonzero packets and zero bytes is omitted (zeroed) so RT_FLOW / NetFlow
+    /// / IPFIX never emit nonzero packet counts beside fabricated zero bytes.
+    pub(crate) fn without_unmeasured_rt_flow_volume(&self) -> Self {
+        let mut out = self.clone();
+        if out.counters.fwd_packets > 0 && out.counters.fwd_bytes == 0 {
+            out.counters.fwd_packets = 0;
+        }
+        if out.counters.rev_packets > 0 && out.counters.rev_bytes == 0 {
+            out.counters.rev_packets = 0;
+        }
+        out
     }
 }
 

@@ -5,7 +5,7 @@ use crate::afxdp::*;
 /// with `bulk_resync = true` and `#16217` node-wide completion-evidence
 /// restamping. Locks at most one shard of `synced` at a time and never nests
 /// `synced` with `forward_wire` simultaneously.
-fn collect_shared_export_deltas(
+pub(super) fn collect_shared_export_deltas(
     synced: &crate::afxdp::shared_ops::ShardedSharedSessions,
     forward_wire: &Mutex<FastMap<crate::session::SessionKey, SyncedSessionEntry>>,
     ha_state: &BTreeMap<i32, HAGroupRuntime>,
@@ -553,17 +553,24 @@ impl crate::afxdp::Coordinator {
     /// `ServerState` lock, so releasing the latter does not affect the lossless
     /// seq contract (#2874 / #3878).
     pub fn snapshot_all_sessions_export(&self) -> Result<AllSessionsExport, String> {
-        let es = self
-            .event_stream
-            .as_ref()
-            .ok_or_else(|| "event stream not started".to_string())?;
-        let handle = es.worker_handle();
+        let handle = if let Some(es) = self.event_stream.as_ref() {
+            es.worker_handle()
+        } else if let Some(handle) = self.event_stream_handle.load_full() {
+            (*handle).clone()
+        } else {
+            return Err("event stream not started".to_string());
+        };
 
         // Clone the zone map so the push loop can run off the global lock:
         // `push_delta_lossless` borrows it, and a borrow of `self.forwarding`
         // would otherwise pin coordinator state across the (blocking) push.
         let zone_name_to_id = self.forwarding.zone_name_to_id.clone();
         let ha_state = self.ha.rg_runtime.load();
+        // #20305: capture the sweeper-resync epoch BEFORE snapshotting so a
+        // concurrent close loss occurring during snapshot or push cannot be
+        // silently cleared when `AllSessionsExport::push` finishes.
+        let sweeper_resync_start_epoch =
+            self.sessions.owner_rg_indexes.sweeper_resync.epoch();
         let mut deltas = collect_shared_export_deltas(
             &self.sessions.synced,
             &self.sessions.forward_wire,
@@ -580,6 +587,8 @@ impl crate::afxdp::Coordinator {
             handle,
             zone_name_to_id,
             deltas,
+            sweeper_resync: Arc::clone(&self.sessions.owner_rg_indexes.sweeper_resync),
+            sweeper_resync_start_epoch,
         })
     }
 }
@@ -596,6 +605,8 @@ pub struct AllSessionsExport {
     handle: crate::event_stream::EventStreamWorkerHandle,
     zone_name_to_id: FxHashMap<String, u32>,
     deltas: Vec<crate::session::SessionDelta>,
+    sweeper_resync: Arc<super::SweeperResyncLatch>,
+    sweeper_resync_start_epoch: u64,
 }
 
 impl AllSessionsExport {
@@ -611,6 +622,11 @@ impl AllSessionsExport {
             self.handle
                 .push_delta_lossless(delta, &self.zone_name_to_id)?;
         }
+        // #20305: a complete bulk export repairs prior sweeper-close loss ONLY
+        // when no new close loss occurred since the snapshot began.
+        let _ = self
+            .sweeper_resync
+            .clear_all_if_epoch(self.sweeper_resync_start_epoch);
         eprintln!("xpf-ha: exported {count} sessions to event stream for bulk sync");
         Ok(count)
     }

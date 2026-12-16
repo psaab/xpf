@@ -1040,6 +1040,8 @@ xpf-userspace-dp	afxdp::gre_discriminator::tests::unkeyed_is_not_keyed_zero_7188
 xpf-userspace-dp	afxdp::gre_discriminator::tests::unparseable_stays_flowless_7188
 xpf-userspace-dp	afxdp::gre_discriminator::tests::unsupported_legacy_bits_are_unparseable_13662
 xpf-userspace-dp	afxdp::gre_discriminator::tests::unsupported_version_is_unparseable_not_unkeyed_7188
+xpf-userspace-dp	afxdp::ha::ha_lease_owner_gate_19994_tests::coordinator_9678_gate_reresolves_local_owner_rg_before_allocator_mutation_20091
+xpf-userspace-dp	afxdp::ha::ha_lease_owner_gate_19994_tests::session_socket_ha_lease_refresh_updates_live_l2_runtime_mirror_19994
 xpf-userspace-dp	afxdp::ha::session_domain::session_domain_tests_7209::helper_epoch_double_restart_readopts_10583
 xpf-userspace-dp	afxdp::ha::session_domain::session_domain_tests_7209::helper_epoch_older_rejected_after_adopt_10583
 xpf-userspace-dp	afxdp::ha::session_domain::session_domain_tests_7209::helper_epoch_single_restart_latches_10583
@@ -1102,6 +1104,8 @@ xpf-userspace-dp	afxdp::ha::session_import::rejected_mirror_reservation_10790_te
 xpf-userspace-dp	afxdp::ha::session_import::session_import_18714_tests::pool_mode_flip_and_nat64_port_drop_release_previous_shared_authority_18714
 xpf-userspace-dp	afxdp::ha::session_import::session_import_18714_tests::round_trip_interface_snat_preserves_icmp_and_shared_authority_18714
 xpf-userspace-dp	afxdp::ha::session_import::session_import_18714_tests::tcp_close_class_preserved_on_round_trip_and_shared_ops_symmetry_18714
+xpf-userspace-dp	afxdp::ha::shared_sweeper_lifecycle_20074_tests::all_sessions_export_push_epoch_fence_preserves_concurrent_close_loss_20305
+xpf-userspace-dp	afxdp::ha::shared_sweeper_lifecycle_20074_tests::imported_ha_session_uses_configured_session_timeouts_for_import_and_sweep_20074
 xpf-userspace-dp	afxdp::ha::tests::a_declined_removal_leaves_the_session_live_and_filed_9714
 xpf-userspace-dp	afxdp::ha::tests::a_deleted_synced_session_leaves_no_reverse_prewarm_key_after_a_route_moves_7209
 xpf-userspace-dp	afxdp::ha::tests::a_peer_delete_of_a_live_local_session_is_refused_9714

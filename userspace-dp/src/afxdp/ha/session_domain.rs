@@ -773,7 +773,8 @@ impl SessionDomain {
         let mut delta = crate::session::SessionDelta::from_shared(
             entry,
             crate::session::SessionDeltaKind::Close,
-        );
+        )
+        .without_unmeasured_rt_flow_volume();
         delta.tcp_close_class = close_class;
         let app_id = forwarding.app_catalog.lookup_admitted(
             delta.key.protocol,
@@ -839,11 +840,23 @@ impl SessionDomain {
         if let Some(es) = self.event_stream.load_full() {
             // Bounded wait so `Coordinator::stop_inner` can never block for
             // minutes if the event stream consumer is stalled/disconnected.
-            let _ = es.push_delta_lossless_within(
-                &delta,
-                &forwarding.zone_name_to_id,
-                std::time::Duration::from_millis(50),
-            );
+            // #20305: NEVER discard a failed lossless Close push after local
+            // removal (#2874 deliver-or-resync contract). Latch the durable
+            // sweeper resync obligation (owner-RG mask + worker delta-loss
+            // wakeup) so the peer converges once the stream drains/reconnects.
+            if es
+                .push_delta_lossless_within(
+                    &delta,
+                    &forwarding.zone_name_to_id,
+                    std::time::Duration::from_millis(50),
+                )
+                .is_err()
+            {
+                self.sessions
+                    .owner_rg_indexes
+                    .sweeper_resync
+                    .record_close_loss(entry.metadata.owner_rg_id, &delta);
+            }
             // #19068: HA close above stays unconditional; gate only the
             // RT_FLOW SESSION_CLOSE emission so a sweeper AGE racing a worker
             // close never emits duplicate RT_FLOW records for one session_id.
@@ -853,29 +866,33 @@ impl SessionDomain {
                 .rt_flow_close_claims
                 .try_claim(delta.session_id)
             {
+                // #20294: shared rows never measure byte volume; omit unmeasured
+                // packet counts on RT_FLOW close so nonzero packets are never
+                // exported beside zero bytes.
+                let rt_flow_delta = delta.without_unmeasured_rt_flow_volume();
                 let app_id = forwarding.app_catalog.lookup_admitted(
-                    delta.key.protocol,
-                    delta.key.src_port,
-                    delta.key.dst_port,
-                    delta.metadata.is_reverse,
-                    delta.decision.nat.rewrite_dst_port,
+                    rt_flow_delta.key.protocol,
+                    rt_flow_delta.key.src_port,
+                    rt_flow_delta.key.dst_port,
+                    rt_flow_delta.metadata.is_reverse,
+                    rt_flow_delta.decision.nat.rewrite_dst_port,
                 );
                 let reresolved_policy_id = forwarding.policy.reresolve_session_policy_id(
-                    delta.metadata.policy_counter.as_ref(),
-                    delta.metadata.policy_id,
+                    rt_flow_delta.metadata.policy_counter.as_ref(),
+                    rt_flow_delta.metadata.policy_id,
                 );
-                let policy_generation = if delta.metadata.policy_counter.is_some() {
+                let policy_generation = if rt_flow_delta.metadata.policy_counter.is_some() {
                     forwarding.config_generation
                 } else {
-                    delta.policy_generation
+                    rt_flow_delta.policy_generation
                 };
                 let rt_flow_ingress_ifindex =
                     crate::afxdp::session_delta::resolve_rt_flow_ingress_ifindex(
                         forwarding,
-                        &delta.metadata,
+                        &rt_flow_delta.metadata,
                     );
                 es.emit_session_close_rt_flow(
-                    &delta,
+                    &rt_flow_delta,
                     app_id,
                     rt_flow_ingress_ifindex,
                     reresolved_policy_id,
@@ -2158,7 +2175,16 @@ impl SessionDomain {
             // activation pending): never record as publish. Main owns it.
             return HaRefreshOutcome::NeedsLock;
         }
+        // #19994: propagate refreshed HA leases to the live L2 runtime mirror
+        // under `ha_mutex` alongside `rg_runtime.store`, so bridge domains with
+        // RETH members never go HaInactive ~10 s after the last locked publish.
+        let l2_groups = super::state::build_l2_ha_group_leases(&state);
         self.rg_runtime.store(Arc::new(state));
+        self.runtime
+            .load()
+            .forwarding()
+            .l2_runtime
+            .set_ha_groups(l2_groups);
         HaRefreshOutcome::Served(refreshed)
     }
 
