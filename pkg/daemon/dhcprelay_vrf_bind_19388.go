@@ -27,6 +27,16 @@ import (
 // VRF master device resolver for cfg so reconcileDHCPRelay computes the
 // routing-instance and management VRF tables once per Apply (#19388).
 func dhcpRelayVRFDeviceResolver(cfg *config.Config) func(string) string {
+	return interfaceVRFBindDeviceResolver(cfg)
+}
+
+// interfaceVRFBindDeviceResolver is the canonical authored-interface -> Linux
+// VRF master device resolver shared by DHCP relay (#19388) and web-management
+// (#16709, #20548). It mirrors bindRoutingInstanceMembers: management-class
+// interfaces map to vrf-mgmt, non-forwarding/non-reserved/non-conflicting
+// routing-instance members map to vrf-<instance>, and default-VRF or
+// instance-type forwarding members resolve unscoped ("").
+func interfaceVRFBindDeviceResolver(cfg *config.Config) func(string) string {
 	if cfg == nil {
 		return nil
 	}

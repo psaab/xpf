@@ -35,34 +35,18 @@ import (
 
 // webMgmtBindDevice returns the VRF device a web-management bind on
 // the authored Junos interface ref (e.g. "fxp0.0", "ge-0/0/0.0") must
-// be scoped to, or "" for an unscoped bind.
+// be scoped to, or "" for an unscoped bind. It delegates to the shared
+// non-forwarding, non-reserved, conflict-aware resolver (#19388, #20548)
+// so web-management and DHCP-relay VRF scoping cannot drift.
 func webMgmtBindDevice(cfg *config.Config, ifname string) string {
 	if cfg == nil || ifname == "" {
 		return ""
 	}
-	kernelName := cfg.ResolveKernelIfName(ifname)
-	// Management class wins: the daemon refuses tenant ownership of
-	// management-class devices (#11392), so a config that lists fxp0
-	// under a routing-instance still enslaves it to vrf-mgmt.
-	if mgmt := managementVRFIfaceSet(cfg); mgmt[kernelName] {
-		return config.ManagementVRFDeviceName
+	resolve := interfaceVRFBindDeviceResolver(cfg)
+	if resolve == nil {
+		return ""
 	}
-	// Also honour the bare authored name's class (covers configs whose
-	// interface table spells the device differently from the resolved
-	// kernel name, e.g. unit/VLAN forms managementVRFIfaceSet keys by
-	// LogicalUnitDeviceKey).
-	if config.IsManagementIfName(ifname) {
-		// Only claim vrf-mgmt when the daemon will actually create it:
-		// at least one management interface must be configured.
-		if len(managementVRFIfaceSet(cfg)) > 0 {
-			return config.ManagementVRFDeviceName
-		}
-	}
-	owners := config.RoutingInstanceMemberLinuxNameOwners(cfg)
-	if inst, ok := owners[kernelName]; ok && inst != "" {
-		return "vrf-" + inst
-	}
-	return ""
+	return resolve(ifname)
 }
 
 // bindDevicesForInterface renders the api.Config BindDevices entries
