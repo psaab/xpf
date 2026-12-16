@@ -211,91 +211,10 @@ fi
 
 info "apt repo tool: $TOOL, suite: $SUITE, arch: $ARCH, out: $APT"
 
-# NOTE(F-066/#9921): the COMPONENT/ARCH/ORIGIN/VALID_DAYS/GPG_KEY gate above
-# also covers this path's distributions file (allowlisted/digit/single-line
-# values cannot inject fields). Reprepro synthesizes its Release from its own
-# database plus the ValidFor knob, so verify the emitted file after the final
-# includedeb/export rather than comparing against this process's NOW. This
-# Date-derived exact epoch is the legitimate reprepro delta from the flat
-# path: reprepro chooses Date during export, minutes before this check, while
-# the flat path pins Date before apt-ftparchive runs. Requiring one Date as
-# well as one Valid-Until makes that derivation unambiguous.
-if [ "$TOOL" = "reprepro" ]; then
-    command -v reprepro >/dev/null 2>&1 || die "reprepro not found (apt-get install reprepro)"
-    [ -n "${XPF_GPG_KEY:-}" ] || die "reprepro path requires XPF_GPG_KEY (signs Release)"
-    CONF="$APT/conf"
-    [ ! -L "$CONF" ] || die "apt conf path is a symlink; refusing to write"
-    mkdir -p "$CONF"
-    if [ -e "$CONF/distributions" ] || [ -L "$CONF/distributions" ]; then
-        [ ! -L "$CONF/distributions" ] || die "apt conf/distributions is a symlink; refusing to write"
-    fi
-    # #20569: upsert only $SUITE's stanza in conf/distributions so two-channel
-    # reprepro trees retain both stable and edge stanzas for reprepro and
-    # publish.py's gate_apt classification.
-    _dist_tmp="$CONF/.distributions.tmp.$$"
-    : > "$_dist_tmp"
-    if [ -f "$CONF/distributions" ]; then
-        filter_distributions_stanzas "$CONF/distributions" "$SUITE" "$_dist_tmp"
-        if [ -s "$_dist_tmp" ]; then
-            printf '\n' >> "$_dist_tmp"
-        fi
-    fi
-    cat >> "$_dist_tmp" <<EOF
-Origin: $ORIGIN
-Label: $ORIGIN
-Suite: $SUITE
-Codename: $SUITE
-Architectures: $ARCH
-Components: $COMPONENT
-Description: xpf firewall appliance ($SUITE channel)
-SignWith: $XPF_GPG_KEY
-ValidFor: ${VALID_DAYS}d
-EOF
-    mv -f "$_dist_tmp" "$CONF/distributions"
-    # #19427: validate all debs BEFORE calling reprepro includedeb so a bad
-    # xpf_*.deb cannot leave earlier packages (e.g. xpf-appliance) partially
-    # committed in $APT/db, and fail closed if dpkg-deb is absent or errors.
-    if [ -n "${XPF_DP_SOURCE_STAMP:-}" ]; then
-        command -v dpkg-deb >/dev/null 2>&1 || die "dpkg-deb is required to verify XPF_DP_SOURCE_STAMP (#19427)"
-        for d in $DEBS; do
-            _rp_pkg=$(dpkg-deb -f "$d" Package 2>/dev/null) || die "cannot read Package from $d"
-            if [ "$_rp_pkg" = xpf ]; then
-                _rp_stamp=$(dpkg-deb -f "$d" X-Xpf-Helper-Source-Stamp 2>/dev/null | tr -d '[:space:]') || die "cannot read X-Xpf-Helper-Source-Stamp from $d"
-                [ "$_rp_stamp" = "$XPF_DP_SOURCE_STAMP" ] || die "package $(basename "$d") X-Xpf-Helper-Source-Stamp=${_rp_stamp:-missing} does not match expected XPF_DP_SOURCE_STAMP=$XPF_DP_SOURCE_STAMP (#19427)"
-            fi
-        done
-    fi
-    for d in $DEBS; do
-        info "reprepro includedeb $SUITE $d"
-        reprepro -b "$APT" includedeb "$SUITE" "$d"
-    done
-
-    REL="$APT/dists/$SUITE/Release"
-    [ -f "$REL" ] || die "reprepro emitted no Release at $REL"
-    _date_count=$(grep -c "^Date:" "$REL" 2>/dev/null || true)
-    [ "$_date_count" = "1" ] || die "reprepro Release has $_date_count Date fields, want exactly 1"
-    _vu_count=$(grep -c "^Valid-Until:" "$REL" 2>/dev/null || true)
-    [ "$_vu_count" = "1" ] || die "reprepro Release has $_vu_count Valid-Until fields, want exactly 1"
-    _date_line=$(grep "^Date:" "$REL")
-    _date_epoch=$(LC_ALL=C date -u -d "${_date_line#Date: }" +%s 2>/dev/null) \
-        || die "cannot parse reprepro Release Date '$_date_line' (need GNU date)"
-    _vu_line=$(grep "^Valid-Until:" "$REL")
-    _vu_epoch=$(LC_ALL=C date -u -d "${_vu_line#Valid-Until: }" +%s 2>/dev/null) \
-        || die "cannot parse reprepro Release Valid-Until '$_vu_line' (need GNU date)"
-    VALID_SECONDS=$((VALID_DAYS * 86400))
-    [ "$_vu_epoch" = "$((_date_epoch + VALID_SECONDS))" ] || die \
-        "reprepro Release Valid-Until '$_vu_line' != ValidFor-derived value \
-(want epoch $((_date_epoch + VALID_SECONDS)), got $_vu_epoch)"
-    info "reprepro Release validated ($_date_line; $_vu_line)"
-    info "reprepro repo built at $APT"
-    exit 0
-fi
-
-# ── flat signed repo (default) ───────────────────────────────────────────
-# Bind every selected filename to its dpkg control identity. The explicit
-# input list is the expected set; the default set is additionally pinned to
-# XPF_DEB_VERSION. Only the two packages built by this project may enter the
-# flat pool, and each package/architecture may appear once.
+# #12144 / #20480: bind EVERY selected filename to its dpkg control identity
+# BEFORE the tool split so both flat and reprepro paths enforce identical
+# allowlist, filename-vs-control, arch, XPF_DEB_VERSION, XPF_DP_SOURCE_STAMP,
+# duplicate, and single-version checks before touching any repo DB or pool.
 command -v dpkg-deb >/dev/null 2>&1 || die "dpkg-deb not found"
 _seen_packages='
 '
@@ -343,6 +262,79 @@ $_package/$_arch
     set -f
 done
 set +f
+
+# NOTE(F-066/#9921): the COMPONENT/ARCH/ORIGIN/VALID_DAYS/GPG_KEY gate above
+# also covers this path's distributions file (allowlisted/digit/single-line
+# values cannot inject fields). Reprepro synthesizes its Release from its own
+# database plus the ValidFor knob, so verify the emitted file after the final
+# includedeb/export rather than comparing against this process's NOW. This
+# Date-derived exact epoch is the legitimate reprepro delta from the flat
+# path: reprepro chooses Date during export, minutes before this check, while
+# the flat path pins Date before apt-ftparchive runs. Requiring one Date as
+# well as one Valid-Until makes that derivation unambiguous.
+if [ "$TOOL" = "reprepro" ]; then
+    command -v reprepro >/dev/null 2>&1 || die "reprepro not found (apt-get install reprepro)"
+    [ -n "${XPF_GPG_KEY:-}" ] || die "reprepro path requires XPF_GPG_KEY (signs Release)"
+    CONF="$APT/conf"
+    [ ! -L "$CONF" ] || die "apt conf path is a symlink; refusing to write"
+    mkdir -p "$CONF"
+    if [ -e "$CONF/distributions" ] || [ -L "$CONF/distributions" ]; then
+        [ ! -L "$CONF/distributions" ] || die "apt conf/distributions is a symlink; refusing to write"
+    fi
+    # #20569: upsert only $SUITE's stanza in conf/distributions so two-channel
+    # reprepro trees retain both stable and edge stanzas for reprepro and
+    # publish.py's gate_apt classification.
+    _dist_tmp="$CONF/.distributions.tmp.$$"
+    : > "$_dist_tmp"
+    if [ -f "$CONF/distributions" ]; then
+        filter_distributions_stanzas "$CONF/distributions" "$SUITE" "$_dist_tmp"
+        if [ -s "$_dist_tmp" ]; then
+            printf '\n' >> "$_dist_tmp"
+        fi
+    fi
+    cat >> "$_dist_tmp" <<EOF
+Origin: $ORIGIN
+Label: $ORIGIN
+Suite: $SUITE
+Codename: $SUITE
+Architectures: $ARCH
+Components: $COMPONENT
+Description: xpf firewall appliance ($SUITE channel)
+SignWith: $XPF_GPG_KEY
+ValidFor: ${VALID_DAYS}d
+EOF
+    mv -f "$_dist_tmp" "$CONF/distributions"
+    set -f
+    for d in $DEBS; do
+        set +f
+        info "reprepro includedeb $SUITE $d"
+        reprepro -b "$APT" includedeb "$SUITE" "$d"
+        set -f
+    done
+    set +f
+
+    REL="$APT/dists/$SUITE/Release"
+    [ -f "$REL" ] || die "reprepro emitted no Release at $REL"
+    _date_count=$(grep -c "^Date:" "$REL" 2>/dev/null || true)
+    [ "$_date_count" = "1" ] || die "reprepro Release has $_date_count Date fields, want exactly 1"
+    _vu_count=$(grep -c "^Valid-Until:" "$REL" 2>/dev/null || true)
+    [ "$_vu_count" = "1" ] || die "reprepro Release has $_vu_count Valid-Until fields, want exactly 1"
+    _date_line=$(grep "^Date:" "$REL")
+    _date_epoch=$(LC_ALL=C date -u -d "${_date_line#Date: }" +%s 2>/dev/null) \
+        || die "cannot parse reprepro Release Date '$_date_line' (need GNU date)"
+    _vu_line=$(grep "^Valid-Until:" "$REL")
+    _vu_epoch=$(LC_ALL=C date -u -d "${_vu_line#Valid-Until: }" +%s 2>/dev/null) \
+        || die "cannot parse reprepro Release Valid-Until '$_vu_line' (need GNU date)"
+    VALID_SECONDS=$((VALID_DAYS * 86400))
+    [ "$_vu_epoch" = "$((_date_epoch + VALID_SECONDS))" ] || die \
+        "reprepro Release Valid-Until '$_vu_line' != ValidFor-derived value \
+(want epoch $((_date_epoch + VALID_SECONDS)), got $_vu_epoch)"
+    info "reprepro Release validated ($_date_line; $_vu_line)"
+    info "reprepro repo built at $APT"
+    exit 0
+fi
+
+# ── flat signed repo (default) ───────────────────────────────────────────
 command -v apt-ftparchive >/dev/null 2>&1 || die "apt-ftparchive not found (apt-get install apt-utils)"
 
 # Clear stale signed metadata BEFORE rebuilding (Codex-H2): an unsigned

@@ -144,10 +144,22 @@ class ShimRepreproTests(unittest.TestCase):
         shim = os.path.join(bindir, "reprepro")
         Path(shim).write_text(_SHIM)
         os.chmod(shim, 0o755)
+        dpkg_shim = os.path.join(bindir, "dpkg-deb")
+        Path(dpkg_shim).write_text(
+            "#!/bin/sh\n"
+            'case "$3" in\n'
+            "  Package) echo xpf ;;\n"
+            "  Version) echo 0.0.0-10123 ;;\n"
+            "  Architecture) echo amd64 ;;\n"
+            "  *) exit 1 ;;\n"
+            "esac\n"
+        )
+        os.chmod(dpkg_shim, 0o755)
         self.bindir = bindir
-        # The shim ignores deb bytes; a missing path proves the assert (not
-        # deb handling) is what these cells exercise.
-        self.fakedeb = os.path.join(self.dir, "fake.deb")
+        # Valid-named fake deb + dpkg-deb shim satisfies shared #12144/#20480
+        # pre-include validation so these cells isolate the post-hoc Release
+        # assert without requiring real reprepro or dpkg-deb.
+        self.fakedeb = os.path.join(self.dir, "xpf_0.0.0-10123_amd64.deb")
 
     def _run(self, mode, days="7"):
         outdir = os.path.join(self.dir, "out-" + mode)
@@ -550,6 +562,120 @@ class RealRepreproTests(unittest.TestCase):
             self.assertEqual(gated.returncode, 0,
                              (gated.stdout or "") + (gated.stderr or ""))
             self.assertIn("gate PASSED", gated.stdout)
+
+    def _make_deb(self, name: str, pkg: str, ver: str, arch: str = "amd64") -> str:
+        pkgdir = Path(self.dir, f"pkg-{name}")
+        (pkgdir / "DEBIAN").mkdir(parents=True, exist_ok=True)
+        (pkgdir / "DEBIAN").chmod(0o755)
+        (pkgdir / "DEBIAN" / "control").write_text(
+            f"Package: {pkg}\n"
+            f"Version: {ver}\n"
+            f"Architecture: {arch}\n"
+            "Section: net\n"
+            "Priority: optional\n"
+            "Maintainer: test <test@example.invalid>\n"
+            "Description: test fixture\n",
+            encoding="utf-8",
+        )
+        out = Path(self.dir, f"{name}.deb")
+        subprocess.run(["dpkg-deb", "--build", str(pkgdir), str(out)],
+                       check=True, capture_output=True, timeout=60)
+        return str(out)
+
+    def test_reprepro_enforces_shared_dpkg_identity_allowlist_and_single_version_20480(self):
+        """Regression for #20480: reprepro rejects mismatched, rogue, duplicate, and mixed sets."""
+        env = dict(self.env)
+        env.pop("XPF_DEB_VERSION", None)
+        env.update({"XPF_APT_TOOL": "reprepro", "XPF_GPG_KEY": self.fpr,
+                    "XPF_ARCHIVE_PUBKEY": self.archive_pub})
+
+        # 1. Filename claims 0.0.0-10123 but dpkg control Version is 9.9.9.
+        mismatched = self._make_deb("xpf_0.0.0-10123_amd64", "xpf", "9.9.9")
+        out1 = os.path.join(self.dir, "out-20480-mismatch")
+        r1 = subprocess.run(
+            ["sh", str(_BUILDER), "--out", out1, "--suite", "stable",
+             "--debs", mismatched],
+            capture_output=True, text=True, env=env, timeout=120)
+        self.assertNotEqual(r1.returncode, 0)
+        self.assertIn("package identity mismatch", r1.stderr)
+        self.assertFalse(Path(out1, "apt/dists/stable/InRelease").exists())
+
+        # 2. Unsupported package name outside allowlist (rogue_1.0.0_amd64.deb).
+        rogue = self._make_deb("rogue_1.0.0_amd64", "rogue", "1.0.0")
+        out2 = os.path.join(self.dir, "out-20480-rogue")
+        r2 = subprocess.run(
+            ["sh", str(_BUILDER), "--out", out2, "--suite", "stable",
+             "--debs", rogue],
+            capture_output=True, text=True, env=env, timeout=120)
+        self.assertNotEqual(r2.returncode, 0)
+        self.assertIn("unsupported package filename", r2.stderr)
+
+        # 3. Mixed versions in the same selected set.
+        xpf_v2 = self._make_deb("xpf_0.0.0-20480_amd64", "xpf", "0.0.0-20480")
+        out3 = os.path.join(self.dir, "out-20480-mixed")
+        r3 = subprocess.run(
+            ["sh", str(_BUILDER), "--out", out3, "--suite", "stable",
+             "--debs", self.deb, xpf_v2],
+            capture_output=True, text=True, env=env, timeout=120)
+        self.assertNotEqual(r3.returncode, 0)
+        self.assertIn("package versions differ", r3.stderr)
+
+        # 4. Duplicate (Package, Architecture) in the same selected set.
+        out4 = os.path.join(self.dir, "out-20480-dup")
+        r4 = subprocess.run(
+            ["sh", str(_BUILDER), "--out", out4, "--suite", "stable",
+             "--debs", self.deb, self.deb],
+            capture_output=True, text=True, env=env, timeout=120)
+        self.assertNotEqual(r4.returncode, 0)
+        self.assertIn("duplicate package identity", r4.stderr)
+
+    def test_publish_gate_validates_reprepro_package_set_and_retains_two_suites_20480(self):
+        """Regression for #20480: gate_apt binds reprepro indexed sets while keeping retained pools."""
+        outdir = os.path.join(self.dir, "out-20480-gate")
+        env = dict(self.env)
+        env.pop("XPF_DEB_VERSION", None)
+        env.update({"XPF_APT_TOOL": "reprepro", "XPF_GPG_KEY": self.fpr,
+                    "XPF_ARCHIVE_PUBKEY": self.archive_pub})
+
+        # Build stable with 0.0.0-10123 and edge with 0.0.0-20480 into the same
+        # shared reprepro pool so both versions coexist in pool/main.
+        edge_deb = self._make_deb("xpf-appliance_0.0.0-20480_amd64",
+                                  "xpf-appliance", "0.0.0-20480")
+        for suite, deb in (("stable", self.deb), ("edge", edge_deb)):
+            built = subprocess.run(
+                ["sh", str(_BUILDER), "--out", outdir, "--suite", suite,
+                 "--debs", deb],
+                capture_output=True, text=True, env=env, timeout=180)
+            self.assertEqual(built.returncode, 0,
+                             (built.stdout or "") + (built.stderr or ""))
+
+        # Matching expected_versions passes for each suite despite the other
+        # suite's retained version sitting in the shared component pool.
+        with patch.dict(os.environ, {"XPF_ARCHIVE_PUBKEY": self.archive_pub}):
+            publish.gate_apt(outdir, "stable", {"0.0.0-10123"})
+            publish.gate_apt(outdir, "edge", {"0.0.0-20480"})
+
+            # Wrong expected_versions on a reprepro target suite MUST fail.
+            with self.assertRaisesRegex(
+                    SystemExit, "outside the verified target image version"):
+                publish.gate_apt(outdir, "stable", {"9.9.9"})
+
+        # Substituting a structurally valid same-identity .deb with altered
+        # payload bytes into reprepro's shared pool MUST fail Size/SHA256.
+        pooled = list(Path(outdir, "apt/pool/main").rglob(Path(self.deb).name))
+        self.assertEqual(len(pooled), 1)
+        tampered_pkg = Path(self.dir, "tampered-reprepro-20480")
+        shutil.copytree(Path(self.dir, "pkg"), tampered_pkg)
+        extra = tampered_pkg / "usr/share/doc/xpf"
+        extra.mkdir(parents=True)
+        (extra / "tampered.txt").write_text("same identity, changed bytes\n")
+        altered = Path(self.dir, "tampered-reprepro.deb")
+        subprocess.run(["dpkg-deb", "--build", str(tampered_pkg), str(altered)],
+                       check=True, capture_output=True, timeout=60)
+        shutil.copyfile(altered, pooled[0])
+        with patch.dict(os.environ, {"XPF_ARCHIVE_PUBKEY": self.archive_pub}):
+            with self.assertRaisesRegex(SystemExit, "Size/SHA256"):
+                publish.gate_apt(outdir, "stable", {"0.0.0-10123"})
 
 
 if __name__ == "__main__":

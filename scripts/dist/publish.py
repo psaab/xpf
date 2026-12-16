@@ -903,89 +903,104 @@ def gate_latest(dist, channel, versions, pub):
 
 
 
-def _gate_apt_package_set(dist, suite, release_text, expected_versions=None):
-    """Bind a signed suite index to its exact pool and dpkg identities.
+def _inspect_apt_deb(deb, suite):
+    """Verify filename + dpkg-deb identity/allowlist and return (pkg, ver, arch, size, sha256)."""
+    import hashlib
+
+    filename = os.path.basename(deb)
+    if filename.startswith("xpf-appliance_"):
+        package_from_name = "xpf-appliance"
+        rest = filename[len("xpf-appliance_"):]
+    elif filename.startswith("xpf_"):
+        package_from_name = "xpf"
+        rest = filename[len("xpf_"):]
+    else:
+        die(f"unsupported pooled apt package filename {filename} "
+            f"in suite {suite}")
+    if not rest.endswith(".deb"):
+        die(f"malformed pooled apt package filename {filename}")
+    identity_name = rest[:-4]
+    if "_" not in identity_name:
+        die(f"malformed pooled apt package filename {filename}")
+    filename_version, filename_arch = identity_name.rsplit("_", 1)
+    r = subprocess.run(
+        ["dpkg-deb", "-f", deb, "Package", "Version", "Architecture"],
+        capture_output=True, text=True)
+    if r.returncode != 0:
+        die(f"cannot inspect pooled package {filename}: {r.stderr.strip()}")
+    fields = {}
+    for line in r.stdout.splitlines():
+        key, sep, value = line.partition(":")
+        if sep:
+            fields[key] = value.strip()
+    package = fields.get("Package")
+    version = fields.get("Version")
+    arch = fields.get("Architecture")
+    if (package != package_from_name or version != filename_version
+            or arch != filename_arch):
+        die(f"apt package identity mismatch for {filename}: "
+            f"filename={package_from_name}/{filename_version}/"
+            f"{filename_arch}, dpkg-deb={package}/{version}/{arch}")
+    if package not in ("xpf", "xpf-appliance"):
+        die(f"unsupported apt Package {package!r} in {filename}")
+    digest = hashlib.sha256()
+    try:
+        with open(deb, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                digest.update(chunk)
+        size = os.path.getsize(deb)
+    except OSError as e:
+        die(f"cannot hash pooled package {filename}: {e}")
+    return (package, version, arch, size, digest.hexdigest())
+
+
+def _gate_apt_package_set(dist, suite, release_text, expected_versions=None,
+                          reprepro=False):
+    """Bind a signed suite index to its pool and dpkg identities (#12144, #20480).
 
     When image manifests were verified, `expected_versions` also ties apt to
-    that release set. Apt-only gates still reject duplicate package identities,
-    mismatched filenames/control fields, and unindexed or extra pool entries.
+    that release set. Both flat and reprepro suites enforce dpkg Package/Version/
+    Architecture identity, package allowlist, single consistent suite version,
+    no duplicate `(Package, Architecture)` entries, and signed `Release` ->
+    `Packages` -> `.deb` Size/SHA256 binding. Flat mode additionally requires
+    that `pool/<suite>` contain no unindexed `.deb` files; reprepro mode
+    preserves retained historical packages in its shared component pool.
     """
     import gzip
     import hashlib
 
     apt_root = os.path.join(dist, "apt")
     suite_root = os.path.join(apt_root, "dists", suite)
-    pool_root = os.path.join(apt_root, "pool", suite)
     pool = {}
     package_ids = set()
     versions = set()
-    if os.path.isdir(pool_root):
-        for root, _dirs, files in os.walk(pool_root):
-            for filename in files:
-                if not filename.endswith(".deb"):
-                    continue
-                deb = os.path.join(root, filename)
-                if filename.startswith("xpf-appliance_"):
-                    package_from_name = "xpf-appliance"
-                    rest = filename[len("xpf-appliance_"):]
-                elif filename.startswith("xpf_"):
-                    package_from_name = "xpf"
-                    rest = filename[len("xpf_"):]
-                else:
-                    die(f"unsupported pooled apt package filename {filename} "
-                        f"in suite {suite}")
-                if not rest.endswith(".deb"):
-                    die(f"malformed pooled apt package filename {filename}")
-                identity_name = rest[:-4]
-                if "_" not in identity_name:
-                    die(f"malformed pooled apt package filename {filename}")
-                filename_version, filename_arch = identity_name.rsplit("_", 1)
-                r = subprocess.run(
-                    ["dpkg-deb", "-f", deb, "Package", "Version",
-                     "Architecture"], capture_output=True, text=True)
-                if r.returncode != 0:
-                    die(f"cannot inspect pooled package {filename}: "
-                        f"{r.stderr.strip()}")
-                fields = {}
-                for line in r.stdout.splitlines():
-                    key, sep, value = line.partition(":")
-                    if sep:
-                        fields[key] = value.strip()
-                package = fields.get("Package")
-                version = fields.get("Version")
-                arch = fields.get("Architecture")
-                if (package != package_from_name or version != filename_version
-                        or arch != filename_arch):
-                    die(f"apt package identity mismatch for {filename}: "
-                        f"filename={package_from_name}/{filename_version}/"
-                        f"{filename_arch}, dpkg-deb={package}/{version}/{arch}")
-                if package not in ("xpf", "xpf-appliance"):
-                    die(f"unsupported apt Package {package!r} in {filename}")
-                package_id = (package, arch)
-                if package_id in package_ids:
-                    die(f"multiple apt versions for {package}/{arch} in suite "
-                        f"{suite}; refusing ambiguous release set")
-                package_ids.add(package_id)
-                versions.add(version)
-                if expected_versions is not None and version not in expected_versions:
-                    die(f"apt package {filename} has Version {version!r}, "
-                        f"outside the verified target image version "
-                        f"{sorted(expected_versions)}")
-                digest = hashlib.sha256()
-                try:
-                    with open(deb, "rb") as f:
-                        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-                            digest.update(chunk)
-                    size = os.path.getsize(deb)
-                except OSError as e:
-                    die(f"cannot hash pooled package {filename}: {e}")
-                rel = os.path.relpath(deb, apt_root).replace(os.sep, "/")
-                pool[rel] = (package, version, arch, size, digest.hexdigest())
-    if not pool:
-        die(f"apt suite {suite} has no pooled .deb packages")
-    if len(versions) != 1:
-        die(f"apt suite {suite} contains inconsistent package versions "
-            f"{sorted(versions)}")
+    if not reprepro:
+        pool_root = os.path.join(apt_root, "pool", suite)
+        if os.path.isdir(pool_root):
+            for root, _dirs, files in os.walk(pool_root):
+                for filename in files:
+                    if not filename.endswith(".deb"):
+                        continue
+                    deb = os.path.join(root, filename)
+                    actual = _inspect_apt_deb(deb, suite)
+                    package, version, arch = actual[:3]
+                    package_id = (package, arch)
+                    if package_id in package_ids:
+                        die(f"multiple apt versions for {package}/{arch} in suite "
+                            f"{suite}; refusing ambiguous release set")
+                    package_ids.add(package_id)
+                    versions.add(version)
+                    if expected_versions is not None and version not in expected_versions:
+                        die(f"apt package {filename} has Version {version!r}, "
+                            f"outside the verified target image version "
+                            f"{sorted(expected_versions)}")
+                    rel = os.path.relpath(deb, apt_root).replace(os.sep, "/")
+                    pool[rel] = actual
+        if not pool:
+            die(f"apt suite {suite} has no pooled .deb packages")
+        if len(versions) != 1:
+            die(f"apt suite {suite} contains inconsistent package versions "
+                f"{sorted(versions)}")
 
     indexes = []
     for root, _dirs, files in os.walk(suite_root):
@@ -1042,6 +1057,8 @@ def _gate_apt_package_set(dist, suite, release_text, expected_versions=None):
 
         text = raw.decode("utf-8", errors="replace")
         for stanza in re.split(r"\n\s*\n", text.strip()):
+            if not stanza.strip():
+                continue
             fields = {}
             for line in stanza.splitlines():
                 if line[:1].isspace():
@@ -1058,10 +1075,30 @@ def _gate_apt_package_set(dist, suite, release_text, expected_versions=None):
             relpath = os.path.normpath(filename).replace(os.sep, "/")
             if relpath.startswith("../") or relpath.startswith("/"):
                 die(f"unsafe apt Filename {filename!r} in suite {suite}")
-            actual = pool.get(relpath)
-            if actual is None:
-                die(f"apt Packages lists {filename}, which is absent from the "
-                    f"suite {suite} pool")
+            if reprepro:
+                if not relpath.startswith("pool/"):
+                    die(f"unsafe reprepro Filename {filename!r} outside pool/ "
+                        f"in suite {suite}")
+                deb = os.path.join(apt_root, relpath)
+                if not os.path.isfile(deb):
+                    die(f"apt Packages lists {filename}, which is absent from "
+                        f"the suite {suite} pool")
+                actual = _inspect_apt_deb(deb, suite)
+                pkg_id = (actual[0], actual[2])
+                if pkg_id in package_ids:
+                    die(f"multiple apt versions for {actual[0]}/{actual[2]} in "
+                        f"suite {suite}; refusing ambiguous release set")
+                package_ids.add(pkg_id)
+                versions.add(actual[1])
+                if expected_versions is not None and actual[1] not in expected_versions:
+                    die(f"apt package {os.path.basename(deb)} has Version "
+                        f"{actual[1]!r}, outside the verified target image "
+                        f"version {sorted(expected_versions)}")
+            else:
+                actual = pool.get(relpath)
+                if actual is None:
+                    die(f"apt Packages lists {filename}, which is absent from the "
+                        f"suite {suite} pool")
             if actual[:3] != (package, version, arch):
                 die(f"apt Packages identity for {filename} is "
                     f"{package}/{version}/{arch}, but dpkg-deb reports "
@@ -1073,7 +1110,13 @@ def _gate_apt_package_set(dist, suite, release_text, expected_versions=None):
             if relpath in indexed:
                 die(f"duplicate apt Packages entry for {filename}")
             indexed[relpath] = actual
-    if set(indexed) != set(pool):
+    if reprepro:
+        if not indexed:
+            die(f"apt suite {suite} has no indexed .deb packages")
+        if len(versions) != 1:
+            die(f"apt suite {suite} contains inconsistent package versions "
+                f"{sorted(versions)}")
+    elif set(indexed) != set(pool):
         unindexed = sorted(set(pool) - set(indexed))
         die(f"apt suite {suite} pool does not match its Packages index; "
             f"unindexed={unindexed or 'none'}")
@@ -1299,7 +1342,11 @@ def gate_apt(dist, channel, expected_versions=None, now=None):
                                   for line in _f
                                   if line.startswith("Codename:")}
             if suite in _codenames:
-                info(f"apt InRelease ({suite}) uses reprepro's retained pool")
+                suite_versions = expected_versions if suite == channel else None
+                _gate_apt_package_set(dist, suite, clear.stdout,
+                                      suite_versions, reprepro=True)
+                info(f"apt InRelease ({suite}) uses reprepro's retained pool "
+                     "(indexed package set verified)")
             elif os.path.isdir(os.path.join(apt_root, "pool", suite)):
                 suite_versions = expected_versions if suite == channel else None
                 _gate_apt_package_set(dist, suite, clear.stdout,
