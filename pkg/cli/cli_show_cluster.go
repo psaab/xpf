@@ -470,7 +470,7 @@ func (c *CLI) showChassisEnvironment() error {
 	}
 
 	// Power supply
-	powerFiles, _ := filepath.Glob("/sys/class/power_supply/*/status")
+	powerFiles, _ := filepath.Glob(powerSupplyGlob)
 	if len(powerFiles) > 0 {
 		fmt.Println("Power supplies:")
 		for _, pf := range powerFiles {
