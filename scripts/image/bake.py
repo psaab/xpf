@@ -42,6 +42,7 @@ import hashlib
 import os
 import re
 import resource
+import shlex
 import shutil
 import stat
 import subprocess
@@ -1531,7 +1532,42 @@ def virt_customize(work_qcow, xpf_deb, hugepages=None):
         # direct staged links or left any managed runtime outside versions/.
         "--run-command", seeded_runtime_layout_snippet(),
     ]
+    # #20394: libguestfs --copy-in uses tar-in, which preserves the bake host's
+    # numeric UID:GID inside the guest image. Normalize every persistent
+    # copied-in boot script, unit, udev rule, and conf to 0:0 / non-group-or-
+    # world-writable and assert the numeric owner before the bake succeeds.
+    copied_paths = copy_in_guest_paths(argv)
+    if copied_paths:
+        argv.extend(["--run-command", normalize_copy_in_ownership_cmd(copied_paths)])
     run(argv)
+
+
+def copy_in_guest_paths(argv):
+    """Return persistent guest paths installed by `--copy-in` in virt_customize."""
+    paths = []
+    for i, flag in enumerate(argv[:-1]):
+        if flag != "--copy-in":
+            continue
+        src, dst = argv[i + 1].rsplit(":", 1)
+        dst = dst.rstrip("/")
+        if dst == "/var/tmp":
+            continue
+        paths.append(f"{dst}/{os.path.basename(src)}")
+    return paths
+
+
+def normalize_copy_in_ownership_cmd(paths):
+    """Build guest command normalizing copied-in boot files to 0:0 and go-w (#20394)."""
+    quoted = " ".join(shlex.quote(p) for p in paths)
+    return (
+        f"set -e; chown 0:0 {quoted}; chmod go-w {quoted}; "
+        f"for p in {quoted}; do "
+        'owner=$(stat -c "%u:%g" "$p"); '
+        'mode=$(stat -c "%a" "$p"); '
+        '[ "$owner" = "0:0" ] || { echo "FATAL: $p owned by $owner (want 0:0, #20394)" >&2; exit 1; }; '
+        'case "$((0$mode & 022))" in 0) ;; *) echo "FATAL: $p mode $mode is group/world writable (#20394)" >&2; exit 1 ;; esac; '
+        "done"
+    )
 
 
 def validation_gate_step(skip_validate, qcow_out, meta_out, manifest=None):
