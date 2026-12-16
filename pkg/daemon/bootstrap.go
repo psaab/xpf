@@ -688,6 +688,7 @@ func (d *Daemon) withdrawAbandonedServicesForBootstrap() []bootstrapTeardownStep
 			err:  err,
 		})
 	}
+	steps = append(steps, d.withdrawExtraAbandonedServicesForBootstrap()...)
 	return steps
 }
 
