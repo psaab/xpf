@@ -3206,63 +3206,10 @@ fn nat64_v6_egress_mtu_with_dynamic(
     if mtu == 0 { 0 } else { mtu.saturating_add(20) }
 }
 
-/// Whether a cache hit can skip the pending-forward dispatcher.
-///
-/// The inline rewrite path is valid only when the plain egress MTU decision is
-/// `Forward`. Every oversized decision reaches the dispatcher, where TCP
-/// segmentation runs before PTB handling. NAT64 is not currently cacheable,
-/// and native tunnels require the dispatcher's post-transform inner-MTU
-/// calculation and encapsulation path; preserve those constraints here.
-#[inline(always)]
-pub(in crate::afxdp) fn flow_cache_hit_requires_pending_forward(
-    frame: &[u8],
-    meta: impl Into<ForwardPacketMeta>,
-    decision: &SessionDecision,
-    forwarding: &ForwardingState,
-) -> bool {
-    if forwarding
-        .tailscale
-        .matches_egress_ifindex_in(forwarding, decision.resolution.egress_ifindex)
-        || forwarding
-            .parity
-            .qinq_egress_tag(decision.resolution.egress_ifindex)
-            .is_some()
-        || forwarding
-            .parity
-            .loopback_peer(decision.resolution.egress_ifindex)
-            .is_some()
-    {
-        return true;
-    }
-    let mtu = forwarded_egress_mtu(decision, forwarding);
-    flow_cache_hit_requires_pending_forward_with_mtu(frame, meta, decision, mtu)
-}
-
-#[inline(always)]
-pub(in crate::afxdp) fn flow_cache_hit_requires_pending_forward_with_mtu(
-    frame: &[u8],
-    meta: impl Into<ForwardPacketMeta>,
-    decision: &SessionDecision,
-    egress_mtu: usize,
-) -> bool {
-    let meta = meta.into();
-    if decision.nat.nat64
-        || decision.resolution.tunnel_endpoint_id != 0
-        || decision.resolution.fabric_redirect_peer_nat64()
-    {
-        return true;
-    }
-    let l3_offset = frame_l3_offset(frame).or_else(|| {
-        crate::afxdp::frame::nibble_trusted_stamp(frame, meta.l3_offset, meta.addr_family)
-    });
-    let Some(l3_offset) = l3_offset else {
-        return false;
-    };
-    !matches!(
-        forwarded_egress_mtu_decision(frame, l3_offset, meta.addr_family, egress_mtu),
-        EgressMtuDecision::Forward
-    )
-}
+mod cache_hit_gate;
+pub(in crate::afxdp) use cache_hit_gate::flow_cache_hit_requires_pending_forward_with_hints;
+#[cfg(test)]
+pub(in crate::afxdp) use cache_hit_gate::flow_cache_hit_requires_pending_forward;
 
 #[inline(always)]
 fn forwarded_tcp_may_need_segmentation(

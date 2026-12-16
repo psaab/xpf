@@ -1200,57 +1200,19 @@ pub(super) fn stage_flow_cache_hit(
             let egress_mtu = cached_egress_mtu.unwrap_or_else(|| {
                 crate::afxdp::tx::forwarded_egress_mtu(&cached_decision, worker_ctx.forwarding)
             });
-            let has_mpls_imposition = worker_ctx.forwarding.has_mpls
-                && crate::afxdp::mpls_stage::decision_has_mpls_imposition(
-                    &cached_decision,
-                    flow.forward_key.dst_ip,
-                    flow.forward_key.routing_domain,
-                    worker_ctx.forwarding,
-                );
-            let parity_requires_pending = worker_ctx
-                .forwarding
-                .parity
-                .qinq_egress_tag(cached_decision.resolution.egress_ifindex)
-                .is_some()
-                || worker_ctx
-                    .forwarding
-                    .parity
-                    .loopback_peer(cached_decision.resolution.egress_ifindex)
-                    .is_some();
             let requires_pending_forward =
-                if worker_ctx.forwarding.tailscale.matches_egress_ifindex_in(
+                crate::afxdp::tx::flow_cache_hit_requires_pending_forward_with_hints(
+                    packet_frame,
+                    meta,
+                    &cached_decision,
                     worker_ctx.forwarding,
-                    cached_decision.resolution.egress_ifindex,
-                ) || has_mpls_imposition
-                    || parity_requires_pending
-                {
-                    true
-                } else if hints.parsed_l3_info.valid {
-                    if cached_decision.nat.nat64
-                        || cached_decision.resolution.tunnel_endpoint_id != 0
-                        || cached_decision.resolution.fabric_redirect_peer_nat64()
-                    {
-                        true
-                    } else if egress_mtu == 0
-                        || usize::from(hints.parsed_l3_info.ip_declared_len) <= egress_mtu
-                    {
-                        false
-                    } else {
-                        crate::afxdp::tx::flow_cache_hit_requires_pending_forward_with_mtu(
-                            packet_frame,
-                            meta,
-                            &cached_decision,
-                            egress_mtu,
-                        )
-                    }
-                } else {
-                    crate::afxdp::tx::flow_cache_hit_requires_pending_forward_with_mtu(
-                        packet_frame,
-                        meta,
-                        &cached_decision,
-                        egress_mtu,
-                    )
-                };
+                    egress_mtu,
+                    hints
+                        .parsed_l3_info
+                        .valid
+                        .then_some(hints.parsed_l3_info.ip_declared_len),
+                    Some((flow.forward_key.dst_ip, flow.forward_key.routing_domain)),
+                );
             if inline_target.is_some() && owned_packet_frame.is_none() && !requires_pending_forward
             {
                 let ingress_slot = binding_slot;

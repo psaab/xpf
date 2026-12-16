@@ -121,3 +121,5 @@ mod prebuilt_mirror_15251;
 mod sub1280_ipv6_frag_19530;
 #[path = "tunnel_dscp_rewrite_19326.rs"]
 mod tunnel_dscp_rewrite_19326;
+#[path = "cache_hit_pending_gate_20429.rs"]
+mod cache_hit_pending_gate_20429;

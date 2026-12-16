@@ -42,7 +42,7 @@ pub(super) use cos_classify::{
     resolve_cos_tx_selection_at_prenat, resolve_cos_tx_selection_at_prenat_with_logical,
 };
 pub(in crate::afxdp) use dispatch::{
-    flow_cache_hit_requires_pending_forward_with_mtu, forwarded_egress_mtu,
+    flow_cache_hit_requires_pending_forward_with_hints, forwarded_egress_mtu,
 };
 #[cfg(test)]
 pub(super) use cos_classify::{
