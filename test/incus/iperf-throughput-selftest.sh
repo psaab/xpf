@@ -25,9 +25,9 @@ ok()   { PASS=$((PASS + 1)); echo "PASS ($PASS): $*"; }
 bad()  { echo "FAIL: $*" >&2; exit 1; }
 
 SELFTEST_HARNESS="${1:-}"
-if [[ $# -gt 1 ]]; then bad "usage: $0 [test-double-failover.sh|test-chained-crash.sh|test-active-active.sh|userspace-perf-compare.sh]"; fi
+if [[ $# -gt 1 ]]; then bad "usage: $0 [test-failover.sh|test-double-failover.sh|test-chained-crash.sh|test-active-active.sh|userspace-perf-compare.sh]"; fi
 case "$SELFTEST_HARNESS" in
-	""|test-double-failover.sh|test-chained-crash.sh|test-active-active.sh|userspace-perf-compare.sh) ;;
+	""|test-failover.sh|test-double-failover.sh|test-chained-crash.sh|test-active-active.sh|userspace-perf-compare.sh) ;;
 	*) bad "unknown harness self-test target: $SELFTEST_HARNESS" ;;
 esac
 
@@ -1492,8 +1492,9 @@ ok "#18543: shared smoke validator reports the measured rate and fails interrupt
 # #9690/#9691: these cells used to read test-failover.sh ONLY, and its four
 # siblings kept both defects it had fixed: a Gbits-only parse with no else
 # (#6897), and the 5201 default port that cos-iperf-config.set shapes to 100m.
-# This legacy source-shape guard covers four sibling harnesses. test-failover
-# is covered behaviorally by its interval/stream oracle tests instead.
+# This source-shape guard covers the five sibling harnesses below; test-failover's
+# interval/stream behavior is covered by its behavioral oracle tests while its
+# IPERF_PORT -> unshaped CoS class agreement is pinned directly below (#20591).
 #
 # The port cells assert the AGREEMENT between each harness and the CoS set rather
 # than pinning either to a literal. Pinning the port alone would encode which
@@ -1521,6 +1522,43 @@ awk '/interrupt_verdict=\$\(iperf_client_interrupt_verdict "\$LOCAL_IPERF_METRIC
 awk '{ if (index($0, "interrupt_verdict=$(iperf_client_interrupt_verdict \"$LOCAL_IPERF_METRICS\")")) { print prev; found=1 } prev=$0 } END { exit !found }' \
 	"${SCRIPT_DIR}/test-failover.sh" | grep -qxF 'if [[ "$iperf_gate_ok" == true ]]; then' \
 	|| bad "test-failover.sh does not run the #18543 interrupt cell under the gate-ok guard"
+
+assert_unshaped_cos_port() { # <label> <harness_path>
+	local label="$1" f="$2" port term fc sched
+	port=$(sed -n 's/^IPERF_PORT="\${IPERF_PORT:-\([0-9]*\)}"/\1/p' "$f")
+	[ -n "$port" ] || bad "could not read the IPERF_PORT default out of $label -- this cell would otherwise pass having checked nothing"
+	term=$(sed -n "s/^set firewall family inet filter bandwidth-output term \([0-9]*\) from destination-port ${port}$/\1/p" "$COS_SET" | head -1)
+	[ -n "$term" ] || bad "$label: port $port matches no 'from destination-port' term in cos-iperf-config.set -- the smoke would be measuring an unclassified path"
+	fc=$(sed -n "s/^set firewall family inet filter bandwidth-output term ${term} then forwarding-class \(.*\)$/\1/p" "$COS_SET" | head -1)
+	[ -n "$fc" ] || bad "$label: filter term $term has no 'then forwarding-class' line -- cannot tell which class port $port lands in"
+	sched=$(sed -n "s/^set class-of-service scheduler-maps [^ ]* forwarding-class $fc scheduler \(.*\)$/\1/p" "$COS_SET" | head -1)
+	[ -n "$sched" ] || bad "$label: forwarding-class $fc has no scheduler in the scheduler-map -- cannot tell whether it is shaped"
+	if grep -q "^set class-of-service schedulers $sched transmit-rate" "$COS_SET"; then
+		bad "$label: iperf port $port lands in $fc/$sched, which HAS a transmit-rate -- the throughput gate is measuring a deliberately shaped class (#7673/#9691)"
+	fi
+	ok "$label: -p \${IPERF_PORT} default $port -> term $term -> $fc/$sched, unshaped"
+}
+
+if [[ -z "$SELFTEST_HARNESS" || "$SELFTEST_HARNESS" == "test-failover.sh" ]]; then
+	assert_unshaped_cos_port "test-failover.sh" "${SCRIPT_DIR}/test-failover.sh"
+	# #20591 fail-on-revert mutation proofs: changing test-failover.sh's default
+	# port to shaped 5201 or unmapped 5999 must fail the agreement guard.
+	mut_dir=$(mktemp -d)
+	sed 's/^IPERF_PORT="\${IPERF_PORT:-[0-9]*}"/IPERF_PORT="${IPERF_PORT:-5201}"/' \
+		"${SCRIPT_DIR}/test-failover.sh" >"${mut_dir}/shaped.sh"
+	if ( assert_unshaped_cos_port "test-failover.sh (shaped mutation)" "${mut_dir}/shaped.sh" ) >/dev/null 2>&1; then
+		rm -rf "$mut_dir"
+		bad "test-failover.sh port/CoS guard accepted shaped port 5201"
+	fi
+	sed 's/^IPERF_PORT="\${IPERF_PORT:-[0-9]*}"/IPERF_PORT="${IPERF_PORT:-5999}"/' \
+		"${SCRIPT_DIR}/test-failover.sh" >"${mut_dir}/unmapped.sh"
+	if ( assert_unshaped_cos_port "test-failover.sh (unmapped mutation)" "${mut_dir}/unmapped.sh" ) >/dev/null 2>&1; then
+		rm -rf "$mut_dir"
+		bad "test-failover.sh port/CoS guard accepted unmapped port 5999"
+	fi
+	rm -rf "$mut_dir"
+	ok "test-failover.sh: port/CoS guard rejects shaped (5201) and unmapped (5999) mutations (#20591)"
+fi
 
 SMOKES=(test-double-failover.sh test-chained-crash.sh test-active-active.sh test-stress-failover.sh test-rolling-upgrade.sh)
 for smoke in "${SMOKES[@]}"; do
@@ -1616,18 +1654,7 @@ for smoke in "${SMOKES[@]}"; do
 	fi
 	ok "$smoke: client/verdict wiring is scoped and total"
 
-	port=$(sed -n 's/^IPERF_PORT="\${IPERF_PORT:-\([0-9]*\)}"/\1/p' "$f")
-	[ -n "$port" ] || bad "could not read the IPERF_PORT default out of $smoke -- this cell would otherwise pass having checked nothing"
-	term=$(sed -n "s/^set firewall family inet filter bandwidth-output term \([0-9]*\) from destination-port ${port}$/\1/p" "$COS_SET" | head -1)
-	[ -n "$term" ] || bad "$smoke: port $port matches no 'from destination-port' term in cos-iperf-config.set -- the smoke would be measuring an unclassified path"
-	fc=$(sed -n "s/^set firewall family inet filter bandwidth-output term ${term} then forwarding-class \(.*\)$/\1/p" "$COS_SET" | head -1)
-	[ -n "$fc" ] || bad "$smoke: filter term $term has no 'then forwarding-class' line -- cannot tell which class port $port lands in"
-	sched=$(sed -n "s/^set class-of-service scheduler-maps [^ ]* forwarding-class $fc scheduler \(.*\)$/\1/p" "$COS_SET" | head -1)
-	[ -n "$sched" ] || bad "$smoke: forwarding-class $fc has no scheduler in the scheduler-map -- cannot tell whether it is shaped"
-	if grep -q "^set class-of-service schedulers $sched transmit-rate" "$COS_SET"; then
-		bad "$smoke: iperf port $port lands in $fc/$sched, which HAS a transmit-rate -- the throughput gate is measuring a deliberately shaped class (#7673/#9691)"
-	fi
-	ok "$smoke: -p \${IPERF_PORT} default $port -> term $term -> $fc/$sched, unshaped"
+	assert_unshaped_cos_port "$smoke" "$f"
 
 done
 
