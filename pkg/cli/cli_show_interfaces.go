@@ -355,13 +355,13 @@ func (c *CLI) showInterfaces(args []string) error {
 			fmt.Println("  VLAN tagging: Enabled")
 		}
 
-		// Kernel link statistics
+		// Kernel link statistics (cumulative since-boot totals, not rates; #20556)
 		if nlErr == nil {
 			attrs := link.Attrs()
 			if s := attrs.Statistics; s != nil {
-				fmt.Printf("  Input rate     : %d packets, %d bytes\n",
+				fmt.Printf("  Input total    : %d packets, %d bytes\n",
 					s.RxPackets, s.RxBytes)
-				fmt.Printf("  Output rate    : %d packets, %d bytes\n",
+				fmt.Printf("  Output total   : %d packets, %d bytes\n",
 					s.TxPackets, s.TxBytes)
 				if s.RxErrors > 0 || s.TxErrors > 0 {
 					fmt.Printf("  Errors         : %d input, %d output\n",
