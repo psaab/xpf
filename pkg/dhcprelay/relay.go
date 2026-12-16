@@ -5,6 +5,7 @@
 package dhcprelay
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -194,19 +195,24 @@ const maxFairSenders = 256
 // bucket that keeps sending is never evicted under it.
 const fairIdleEvict = pendingTTL
 
-// fairBucket is one sender's sub-bucket plus its last-touch time for
-// idle eviction.
+// fairBucket is one sender's sub-bucket plus its last-touch time and LRU
+// element for O(1) longest-idle eviction (#20245).
 type fairBucket[K comparable] struct {
+	key    K
 	bucket *tokenBucket
 	last   time.Time
+	elem   *list.Element
 }
 
 // fairLimiter is the per-sender fairness layer under the aggregate bucket.
 // The zero value is not usable; construct with newFairLimiter.
 type fairLimiter[K comparable] struct {
-	rate  int // aggregate sustained pps (for sub-rate derivation)
-	now   func() time.Time
-	table map[K]*fairBucket[K] // <= maxFairSenders; eviction scans for longest-idle
+	rate           int // aggregate sustained pps (for sub-rate derivation)
+	capacity       int // rate-derived bounded sender capacity (#20245)
+	tableFullDrops uint64
+	now            func() time.Time
+	table          map[K]*fairBucket[K] // <= capacity; O(1) LRU tail eviction
+	order          *list.List           // MRU front, longest-idle back
 	// credit/waiters/ticket implement the fold-2 low-rate handoff: the
 	// banked aggregate balance handed round-robin to queued senders.
 	// ticket is the sender holding a granted handoff: its next packet
@@ -236,10 +242,13 @@ func newFairLimiter[K comparable](aggregateRate int, now func() time.Time) *fair
 	if now == nil {
 		now = time.Now
 	}
+	rate := resolveMaxPacketRate(aggregateRate)
 	return &fairLimiter[K]{
-		rate:  resolveMaxPacketRate(aggregateRate),
-		now:   now,
-		table: make(map[K]*fairBucket[K]),
+		rate:     rate,
+		capacity: fairSenderCapacityFor(rate),
+		now:      now,
+		table:    make(map[K]*fairBucket[K]),
+		order:    list.New(),
 	}
 }
 
@@ -314,13 +323,16 @@ func (f *fairLimiter[K]) allowSender(key K) bool {
 	now := f.now()
 	if fb, ok := f.table[key]; ok {
 		fb.last = now
+		f.order.MoveToFront(fb.elem)
 		return fb.bucket.allow()
 	}
-	if len(f.table) >= maxFairSenders && !f.evictIdle(now) {
+	if len(f.table) >= f.capacity && !f.evictIdle(now) {
+		f.tableFullDrops++
 		return false
 	}
 	sub := f.perSenderRate()
-	fb := &fairBucket[K]{bucket: newTokenBucket(sub, f.perSenderBurst(), f.now), last: now}
+	fb := &fairBucket[K]{key: key, bucket: newTokenBucket(sub, f.perSenderBurst(), f.now), last: now}
+	fb.elem = f.order.PushFront(fb)
 	f.table[key] = fb
 	return fb.bucket.allow()
 }
@@ -334,6 +346,7 @@ func (f *fairLimiter[K]) allowSender(key K) bool {
 func (f *fairLimiter[K]) touch(key K) {
 	if fb, ok := f.table[key]; ok {
 		fb.last = f.now()
+		f.order.MoveToFront(fb.elem)
 	}
 }
 
@@ -500,17 +513,16 @@ func (f *fairLimiter[K]) leaveRotation(key K) {
 // the len(waiters) <= len(table) invariant) and an orphan ticket whose
 // phantom holder could still be admitted by a later key match.
 func (f *fairLimiter[K]) evictIdle(now time.Time) bool {
-	var oldest K
-	var oldestAt time.Time
-	found := false
-	for k, fb := range f.table {
-		if !found || fb.last.Before(oldestAt) {
-			oldest, oldestAt, found = k, fb.last, true
-		}
-	}
-	if !found || now.Sub(oldestAt) < fairIdleEvict {
+	back := f.order.Back()
+	if back == nil {
 		return false
 	}
+	fb := back.Value.(*fairBucket[K])
+	if now.Sub(fb.last) < fairIdleEvict {
+		return false
+	}
+	oldest := fb.key
+	f.order.Remove(back)
 	delete(f.table, oldest)
 	f.leaveRotation(oldest)
 	if f.hasTick && f.ticket == oldest {
