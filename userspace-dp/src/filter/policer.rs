@@ -10,6 +10,8 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use super::policer_pps::{PpsWorkerLeaseShard, alloc_pps_worker_leases};
+
 // #5390: token buckets are byte-granular u32 counts packed two-per-`AtomicU64`.
 // A Junos policer burst-size is bounded far below 4 GiB; clamp to the packed
 // range so pack/unpack never overlaps. (Pre-#5390 the buckets were scaled u128
@@ -26,23 +28,45 @@ const TOKEN_BYTE_CAP: u64 = u32::MAX as u64;
 // and adds no tokens — matching the pre-#5390 `initialized` first-refill.
 const UNINITIALIZED_NS: u64 = u64::MAX;
 
-const NANOS_PER_SEC: u128 = 1_000_000_000;
+pub(super) const NANOS_PER_SEC: u128 = 1_000_000_000;
 
 #[inline(always)]
 fn clamp_burst(bytes: u64) -> u64 {
     bytes.min(TOKEN_BYTE_CAP)
 }
 
+pub(super) const PPS_CAP_EPOCH_BITS: u32 = 20;
+pub(super) const PPS_CAP_EPOCH_MASK: u64 = (1u64 << PPS_CAP_EPOCH_BITS) - 1;
+pub(super) const PPS_LEASED_UPPER_MAX: u64 = (1u64 << (32 - PPS_CAP_EPOCH_BITS)) - 1;
+
 #[inline(always)]
-fn pack_tokens(committed: u64, peak: u64) -> u64 {
+pub(super) fn pack_tokens(committed: u64, peak: u64) -> u64 {
     debug_assert!(committed <= TOKEN_BYTE_CAP);
     debug_assert!(peak <= TOKEN_BYTE_CAP);
     (committed << 32) | (peak & 0xffff_ffff)
 }
 
 #[inline(always)]
-fn unpack_tokens(v: u64) -> (u64, u64) {
+pub(super) fn unpack_tokens(v: u64) -> (u64, u64) {
     (v >> 32, v & 0xffff_ffff)
+}
+
+/// #20064: In PPS mode the unused low 32 bits of `credits` pack
+/// `(leased_upper: u12 [31..20], cap_epoch: u20 [19..0])` so refill saturation
+/// checks account for parked per-worker lease credits atomically in one CAS.
+#[inline(always)]
+pub(super) fn pack_pps_credits(committed: u64, leased_upper: u64, cap_epoch: u32) -> u64 {
+    let low = (leased_upper.min(PPS_LEASED_UPPER_MAX) << PPS_CAP_EPOCH_BITS)
+        | (u64::from(cap_epoch) & PPS_CAP_EPOCH_MASK);
+    pack_tokens(committed, low)
+}
+
+#[inline(always)]
+pub(super) fn unpack_pps_credits(v: u64) -> (u64, u64, u32) {
+    let (committed, low) = unpack_tokens(v);
+    let leased_upper = low >> PPS_CAP_EPOCH_BITS;
+    let cap_epoch = (low & PPS_CAP_EPOCH_MASK) as u32;
+    (committed, leased_upper, cap_epoch)
 }
 
 /// Compute the whole-byte token grant for one bucket over `[last_ns, now_ns]`
@@ -129,7 +153,7 @@ pub(crate) struct ThreeColorTreatments {
 }
 
 impl ThreeColorTreatments {
-    fn treatment_for(self, color: PacketColor) -> ColorTreatment {
+    pub(super) fn treatment_for(self, color: PacketColor) -> ColorTreatment {
         match color {
             PacketColor::Green => self.green,
             PacketColor::Yellow => self.yellow,
@@ -164,38 +188,11 @@ pub(crate) struct ThreeColorPolicerConfig {
     mode: ThreeColorMode,
     color_blind: bool,
     per_packet: bool,
-    committed_rate_bytes_per_sec: u64,
-    committed_burst_bytes: u64,
+    pub(super) committed_rate_bytes_per_sec: u64,
+    pub(super) committed_burst_bytes: u64,
     peak_or_excess_rate_bytes_per_sec: u64,
     peak_or_excess_burst_bytes: u64,
-    treatments: ThreeColorTreatments,
-}
-
-/// #19585: Cache-line-isolated per-worker PPS credit lease shard.
-/// Holds the worker's remaining leased packet credits and the monotonic
-/// `expiry_ns` deadline after which unused credits expire instead of stacking
-/// onto a refilled burst bucket after idle periods.
-#[repr(C, align(64))]
-#[derive(Debug, Default)]
-struct PpsWorkerLeaseShard {
-    remaining: AtomicU64,
-    expiry_ns: AtomicU64,
-}
-
-#[inline(always)]
-fn pps_lease_batch_for(burst_packets: u64) -> u64 {
-    (burst_packets / 16).min(4)
-}
-
-fn alloc_pps_worker_leases(
-    per_packet: bool,
-    burst_packets: u64,
-) -> Option<Box<[PpsWorkerLeaseShard; crate::afxdp::MAX_COUNTER_SHARDS]>> {
-    if per_packet && pps_lease_batch_for(burst_packets) > 1 {
-        Some(crate::afxdp::alloc_sharded_array())
-    } else {
-        None
-    }
+    pub(super) treatments: ThreeColorTreatments,
 }
 
 /// #5390: cache-line-isolated hot state. `#[repr(align(64))]` keeps the CAS
@@ -209,7 +206,7 @@ fn alloc_pps_worker_leases(
 #[repr(align(64))]
 #[derive(Debug)]
 pub(crate) struct ThreeColorPolicerHot {
-    credits: AtomicU64,
+    pub(super) credits: AtomicU64,
     committed_last_refill_ns: AtomicU64,
     peak_last_refill_ns: AtomicU64,
     refill_gate: AtomicBool,
@@ -278,9 +275,9 @@ impl Drop for RefillGateGuard<'_> {
 #[repr(C)]
 #[derive(Debug)]
 pub(crate) struct ThreeColorPolicerState {
-    config: ThreeColorPolicerConfig,
-    pps_worker_leases: Option<Box<[PpsWorkerLeaseShard; crate::afxdp::MAX_COUNTER_SHARDS]>>,
-    hot: ThreeColorPolicerHot,
+    pub(super) config: ThreeColorPolicerConfig,
+    pub(super) pps_worker_leases: Option<Box<[PpsWorkerLeaseShard; crate::afxdp::MAX_COUNTER_SHARDS]>>,
+    pub(super) hot: ThreeColorPolicerHot,
 }
 
 // Compile-time HPC cache-line isolation invariants (#19585).
@@ -338,11 +335,11 @@ impl ThreeColorPolicerState {
                 committed_rate_bytes_per_sec: pps_limit,
                 committed_burst_bytes: burst_packets,
                 peak_or_excess_rate_bytes_per_sec: 0,
-                peak_or_excess_burst_bytes: burst_packets,
+                peak_or_excess_burst_bytes: 0,
                 treatments,
             },
             pps_worker_leases: alloc_pps_worker_leases(true, burst_packets),
-            hot: ThreeColorPolicerHot::new(burst_packets, burst_packets),
+            hot: ThreeColorPolicerHot::new(burst_packets, 0),
         })
     }
 
@@ -498,117 +495,6 @@ impl ThreeColorPolicerState {
         }
     }
 
-    #[inline]
-    fn pps_lease_batch(&self) -> u64 {
-        pps_lease_batch_for(self.config.committed_burst_bytes)
-    }
-
-    /// #19585: Per-packet (PPS) metering path.
-    ///
-    /// Dedicated AF_XDP workers hold a small time-bounded local token lease
-    /// (2..=4 packets when `burst >= 32`) on their own 64-byte-aligned shard so
-    /// conforming packets execute with zero atomic RMWs and zero reads/writes on
-    /// `self.hot`. Leases carry an `expiry_ns` deadline (`<= take / pps_limit`
-    /// <= 1/16th of a full burst refill window) so stale leases from prior
-    /// windows expire instead of stacking onto a refilled burst after idle.
-    #[inline]
-    fn meter_pps(&self, now_ns: u64) -> ThreeColorDecision {
-        let (slot_idx, single_writer) = crate::afxdp::current_worker_counter_slot();
-        if single_writer {
-            if let Some(leases) = self.pps_worker_leases.as_deref() {
-                let shard = &leases[slot_idx];
-                let local = shard.remaining.load(Ordering::Relaxed);
-                if local > 0 {
-                    if now_ns <= shard.expiry_ns.load(Ordering::Relaxed) {
-                        shard.remaining.store(local - 1, Ordering::Relaxed);
-                        let treatment = self.config.treatments.green;
-                        return ThreeColorDecision {
-                            color: PacketColor::Green,
-                            dscp_rewrite: treatment.dscp_rewrite,
-                            drop: treatment.drop,
-                        };
-                    }
-                    // Stale lease from an earlier refill window: expire instead of
-                    // stacking on top of a refilled burst bucket.
-                    shard.remaining.store(0, Ordering::Relaxed);
-                }
-                self.refill(now_ns);
-                let batch = self.pps_lease_batch();
-                let color = self.consume_pps_lease(batch, now_ns, shard);
-                let treatment = self.config.treatments.treatment_for(color);
-                return ThreeColorDecision {
-                    color,
-                    dscp_rewrite: treatment.dscp_rewrite,
-                    drop: treatment.drop,
-                };
-            }
-        }
-        self.refill(now_ns);
-        let color = self.consume_pps_exact();
-        let treatment = self.config.treatments.treatment_for(color);
-        ThreeColorDecision {
-            color,
-            dscp_rewrite: treatment.dscp_rewrite,
-            drop: treatment.drop,
-        }
-    }
-
-    #[inline]
-    fn consume_pps_lease(
-        &self,
-        batch: u64,
-        now_ns: u64,
-        shard: &PpsWorkerLeaseShard,
-    ) -> PacketColor {
-        loop {
-            let credits = self.hot.credits.load(Ordering::Acquire);
-            let (committed, peak) = unpack_tokens(credits);
-            if committed == 0 {
-                // Zero-write MESI-Shared fast reject during floods.
-                return PacketColor::Red;
-            }
-            let take = committed.min(batch);
-            let new = pack_tokens(committed - take, peak);
-            if self
-                .hot
-                .credits
-                .compare_exchange_weak(credits, new, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                if take > 1 {
-                    let rate = self.config.committed_rate_bytes_per_sec.max(1);
-                    let ttl_ns = ((u128::from(take) * NANOS_PER_SEC) / u128::from(rate))
-                        .min(u128::from(u64::MAX)) as u64;
-                    shard
-                        .expiry_ns
-                        .store(now_ns.saturating_add(ttl_ns), Ordering::Relaxed);
-                    shard.remaining.store(take - 1, Ordering::Relaxed);
-                }
-                return PacketColor::Green;
-            }
-        }
-    }
-
-    #[inline]
-    fn consume_pps_exact(&self) -> PacketColor {
-        loop {
-            let credits = self.hot.credits.load(Ordering::Acquire);
-            let (committed, peak) = unpack_tokens(credits);
-            if committed == 0 {
-                return PacketColor::Red;
-            }
-            let new = pack_tokens(committed - 1, peak);
-            if self
-                .hot
-                .credits
-                .compare_exchange_weak(credits, new, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return PacketColor::Green;
-            }
-        }
-    }
-
     pub(crate) fn mode_name(&self) -> &'static str {
         if self.config.per_packet {
             return "pps";
@@ -698,7 +584,7 @@ impl ThreeColorPolicerState {
     /// Advancing the timestamp and posting its earned bytes are one logical
     /// transaction: otherwise a concurrent meter can observe the advanced
     /// timestamp and consume before the winning thread posts those bytes.
-    fn refill(&self, now_ns: u64) {
+    pub(super) fn refill(&self, now_ns: u64) {
         if self.refill_unnecessary_readonly(now_ns) {
             return;
         }
@@ -763,15 +649,37 @@ impl ThreeColorPolicerState {
             // excess. Retry the packed-credits CAS until it lands.
             loop {
                 let credits = self.hot.credits.load(Ordering::Acquire);
-                let (committed, peak) = unpack_tokens(credits);
-                let committed_space = self.config.committed_burst_bytes.saturating_sub(committed);
-                let committed_add = added.min(committed_space);
-                let excess_add = added - committed_add;
-                let excess_space = self.config.peak_or_excess_burst_bytes.saturating_sub(peak);
-                let new_credits = pack_tokens(
-                    committed + committed_add,
-                    peak + excess_add.min(excess_space),
-                );
+                let new_credits = if self.config.per_packet {
+                    // #20064: low 32 bits pack `(leased_upper: u12, cap_epoch: u20)`.
+                    // Advance `cap_epoch` whenever `committed + added + leased_upper`
+                    // reaches `committed_burst_bytes` so pre-saturation expired
+                    // worker leases cannot be refunded on top of a sub-cap refill to
+                    // exceed `committed_burst_bytes` in a single instant.
+                    let (committed, leased_upper, cap_epoch) = unpack_pps_credits(credits);
+                    let committed_space =
+                        self.config.committed_burst_bytes.saturating_sub(committed);
+                    let committed_add = added.min(committed_space);
+                    let new_epoch = if committed
+                        .saturating_add(added)
+                        .saturating_add(leased_upper)
+                        >= self.config.committed_burst_bytes
+                    {
+                        cap_epoch.wrapping_add(1) & (PPS_CAP_EPOCH_MASK as u32)
+                    } else {
+                        cap_epoch
+                    };
+                    pack_pps_credits(committed + committed_add, leased_upper, new_epoch)
+                } else {
+                    let (committed, peak) = unpack_tokens(credits);
+                    let committed_space =
+                        self.config.committed_burst_bytes.saturating_sub(committed);
+                    let committed_add = added.min(committed_space);
+                    let excess_add = added - committed_add;
+                    let excess_space =
+                        self.config.peak_or_excess_burst_bytes.saturating_sub(peak);
+                    let new_low = peak + excess_add.min(excess_space);
+                    pack_tokens(committed + committed_add, new_low)
+                };
                 if self
                     .hot
                     .credits

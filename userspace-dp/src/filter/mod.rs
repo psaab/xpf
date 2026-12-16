@@ -1422,6 +1422,7 @@ mod compiler;
 mod engine;
 mod geoip;
 mod policer;
+mod policer_pps;
 pub(crate) mod tss;
 
 // Glob re-exports surface the `pub(crate) fn`/`pub(crate) struct` items from
@@ -1823,3 +1824,7 @@ mod implicit_discard_18728_tests;
 #[cfg(test)]
 #[path = "tss_pktlen_pps_19585_tests.rs"]
 mod tss_pktlen_pps_19585_tests;
+
+#[cfg(test)]
+#[path = "pps_lease_20064_tests.rs"]
+mod pps_lease_20064_tests;
