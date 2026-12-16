@@ -1097,6 +1097,20 @@ def _evict_stale_cache(cached):
         pass
 
 
+def _copy_and_sha256(src, dst):
+    """Stream src into private per-bake dst from one open fd and return sha256 (#20152)."""
+    h = hashlib.sha256()
+    try:
+        with open(src, "rb") as fin, open(dst, "wb") as fout:
+            for chunk in iter(lambda: fin.read(1 << 20), b""):
+                h.update(chunk)
+                fout.write(chunk)
+    except BaseException:
+        _evict_stale_cache(dst)
+        raise
+    return h.hexdigest()
+
+
 def fetch_base(cache_dir, work_dir):
     releases_url = os.environ.get("XPF_UBUNTU_RELEASES_URL",
                                   "https://cloud-images.ubuntu.com/releases")
@@ -1116,6 +1130,10 @@ def fetch_base(cache_dir, work_dir):
     img = f"ubuntu-{rel}-server-cloudimg-amd64.img"
     img_url = f"{base_url}/{img}"
     cached = os.path.join(cache_dir, img)
+    # #20152: bind libguestfs consumers to a private per-bake verified copy in
+    # work_dir so concurrent cache eviction/replacement on the shared
+    # release-named path cannot swap bytes after authentication.
+    staged = os.path.join(work_dir, img)
     pin = resolve_base_pin(rel)
     if not pin and os.environ.get("XPF_ALLOW_UNPINNED_BASE") != "1":
         # Fail closed before any network transfer when no trust anchor is set
@@ -1127,7 +1145,7 @@ def fetch_base(cache_dir, work_dir):
     cached_actual = None
     if os.path.isfile(cached):
         try:
-            cached_actual = sha256(cached)
+            cached_actual = _copy_and_sha256(cached, staged)
         except FileNotFoundError:
             cached_actual = None
 
@@ -1143,6 +1161,7 @@ def fetch_base(cache_dir, work_dir):
             actual = cached_actual
             pinned = authenticate_base_digest(rel, actual)
         else:
+            _evict_stale_cache(staged)
             if cached_actual is not None:
                 info(f"cached base image {cached} (sha256 {cached_actual}) "
                      f"does not match pinned digest {pin} for Ubuntu {rel}; "
@@ -1150,24 +1169,25 @@ def fetch_base(cache_dir, work_dir):
                 _evict_stale_cache(cached)
             temp_cached = _download_base_temp(img_url, cache_dir, img)
             try:
-                actual = sha256(temp_cached)
+                actual = _copy_and_sha256(temp_cached, staged)
                 pinned = authenticate_base_digest(
                     rel, actual, source=img_url, cache_path=cached)
                 os.replace(temp_cached, cached)
+            except BaseException:
+                _evict_stale_cache(staged)
+                raise
             finally:
-                try:
-                    os.unlink(temp_cached)
-                except OSError:
-                    pass
+                _evict_stale_cache(temp_cached)
 
         expected = _fetch_upstream_sums(base_url, work_dir, img)
         if expected != actual:
+            _evict_stale_cache(staged)
             die(f"base image SHA256 mismatch against {base_url}/SHA256SUMS "
                 f"({expected}) despite matching the pinned digest ({actual}); "
                 f"pin-matching cache retained at {cached}")
         info("base image checksum verified + matches the pinned digest "
              "(trust anchor).")
-        return rel, base_url, img, cached, actual, pinned
+        return rel, base_url, img, staged, actual, pinned
 
     # Unpinned dev flow (XPF_ALLOW_UNPINNED_BASE=1): verify against upstream
     # SHA256SUMS BEFORE promoting a fresh download into cache, and evict +
@@ -1177,8 +1197,9 @@ def fetch_base(cache_dir, work_dir):
         actual = cached_actual
         pinned = authenticate_base_digest(rel, actual)
         info("base image checksum verified (UNPINNED base — not publishable).")
-        return rel, base_url, img, cached, actual, pinned
+        return rel, base_url, img, staged, actual, pinned
 
+    _evict_stale_cache(staged)
     if cached_actual is not None:
         info(f"cached base image {cached} (sha256 {cached_actual}) does not "
              f"match upstream {base_url}/SHA256SUMS ({expected}); evicting "
@@ -1187,20 +1208,20 @@ def fetch_base(cache_dir, work_dir):
 
     temp_cached = _download_base_temp(img_url, cache_dir, img)
     try:
-        actual = sha256(temp_cached)
+        actual = _copy_and_sha256(temp_cached, staged)
         if actual != expected:
             die(f"base image digest {actual} fetched from {img_url} does NOT "
                 f"match upstream {base_url}/SHA256SUMS ({expected}); "
                 f"unverified download discarded and cache {cached} not updated")
         pinned = authenticate_base_digest(rel, actual)
         os.replace(temp_cached, cached)
+    except BaseException:
+        _evict_stale_cache(staged)
+        raise
     finally:
-        try:
-            os.unlink(temp_cached)
-        except OSError:
-            pass
+        _evict_stale_cache(temp_cached)
     info("base image checksum verified (UNPINNED base — not publishable).")
-    return rel, base_url, img, cached, actual, pinned
+    return rel, base_url, img, staged, actual, pinned
 
 
 def virt_customize(work_qcow, xpf_deb, hugepages=None):

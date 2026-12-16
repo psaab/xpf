@@ -265,13 +265,73 @@ class FetchBaseTests(_EnvGuard):
 
             self.assertEqual(urls, [f"{base_url}/{img}",
                                     f"{base_url}/SHA256SUMS"])
-            self.assertEqual(result[3], str(cached))
+            self.assertEqual(result[3], str(work_dir / img))
+            self.assertEqual(Path(result[3]).read_bytes(), new_image)
             self.assertEqual(result[4], new_digest)
             self.assertTrue(result[5])
             self.assertEqual(cached.read_bytes(), new_image)
             self.assertEqual(list(cache_dir.iterdir()), [cached])
             self.assertIn(str(cached), stdout.getvalue())
             self.assertIn("evicting stale cache", stdout.getvalue())
+
+    def test_concurrent_cache_swap_cannot_alter_staged_base_input_20152(self):
+        """Regression for #20152: cache eviction/swap after fetch_base cannot swap bytes."""
+        img = "ubuntu-26.04-server-cloudimg-amd64.img"
+        image_a = b"bake-A authenticated base image bytes"
+        image_b = b"bake-B DIFFERENT pin base image bytes"
+        sha_a = hashlib.sha256(image_a).hexdigest()
+        sha_b = hashlib.sha256(image_b).hexdigest()
+        base_url_a = "https://mirror-a.invalid/26.04/release-a"
+        base_url_b = "https://mirror-b.invalid/26.04/release-b"
+
+        def make_fake_run(payload, digest):
+            def fake_run(argv, **_kwargs):
+                output = Path(argv[argv.index("-o") + 1])
+                url = argv[-1]
+                if url.endswith("/SHA256SUMS"):
+                    output.write_text(f"{digest} *{img}\n", encoding="utf-8")
+                else:
+                    output.write_bytes(payload)
+            return fake_run
+
+        with tempfile.TemporaryDirectory(prefix="xpf-20152.") as tmp:
+            cache_dir = Path(tmp) / "cache"
+            work_a = Path(tmp) / "work-a"
+            work_b = Path(tmp) / "work-b"
+            for d in (cache_dir, work_a, work_b):
+                d.mkdir()
+
+            # Pre-seed cache with A so Bake A takes the cache-hit path.
+            cached = cache_dir / img
+            cached.write_bytes(image_a)
+
+            os.environ["XPF_BASE_SHA256"] = sha_a
+            os.environ["XPF_BASE_URL"] = base_url_a
+            with mock.patch.object(bake, "discover_base_release", return_value="26.04"), \
+                    mock.patch.object(bake, "run", side_effect=make_fake_run(image_a, sha_a)):
+                res_a = bake.fetch_base(str(cache_dir), str(work_a))
+            path_a, got_sha_a = res_a[3], res_a[4]
+            self.assertEqual(got_sha_a, sha_a)
+            self.assertNotEqual(os.path.realpath(path_a), os.path.realpath(str(cached)))
+
+            # Concurrent Bake B runs with a different valid pin on the SAME
+            # shared cache_dir, evicting and replacing cache_dir/img before
+            # Bake A invokes virt-filesystems / virt-resize.
+            os.environ["XPF_BASE_SHA256"] = sha_b
+            os.environ["XPF_BASE_URL"] = base_url_b
+            with mock.patch.object(bake, "discover_base_release", return_value="26.04"), \
+                    mock.patch.object(bake, "run", side_effect=make_fake_run(image_b, sha_b)):
+                res_b = bake.fetch_base(str(cache_dir), str(work_b))
+            path_b, got_sha_b = res_b[3], res_b[4]
+            self.assertEqual(got_sha_b, sha_b)
+            # Shared cache now holds B's bytes.
+            self.assertEqual(cached.read_bytes(), image_b)
+            # Bake A's staged input MUST still hold A's exact bytes matching got_sha_a.
+            self.assertEqual(Path(path_a).read_bytes(), image_a)
+            self.assertEqual(bake.sha256(path_a), got_sha_a)
+            # Bake B's staged input holds B's exact bytes matching got_sha_b.
+            self.assertEqual(Path(path_b).read_bytes(), image_b)
+            self.assertEqual(bake.sha256(path_b), got_sha_b)
 
     def test_fresh_download_pin_mismatch_fails_closed_without_poisoning_cache(self):
         # #19527: a fresh download whose digest mismatches the pin must NEVER be
