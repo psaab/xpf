@@ -413,6 +413,15 @@ func (c *CLI) completeForHelp(words []string, partial string) []completionCandid
 func (c *CLI) completeOperationalGated(a *completionAuthz, words []string, partial string) []completionCandidate {
 	// "show configuration <path>" — delegate sub-path to config schema.
 	if subPath, ok := showConfigurationSubPath(words); ok {
+		// #20374 (#14988 residual): enforce coarse operational permission
+		// (PermView) before querying or returning live config schema values,
+		// matching gRPC Complete's PermView floor and filterOperationalCandidates.
+		if !a.unrestricted {
+			showCmd := append([]string{"show", "configuration"}, subPath...)
+			if c.checkPermission(showCmd) != nil {
+				return nil
+			}
+		}
 		subPath = config.ResolveConsumedSetPathPrefixForAuthz(subPath)
 		if !a.showConfigPathAllowed(subPath) {
 			return nil
