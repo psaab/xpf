@@ -130,7 +130,10 @@ func collectInterfaceUnitSpellingsAST(ifacesNode *Node, perIface map[string]map[
 		if ifName == "" {
 			continue
 		}
-		for _, inst := range namedInstances(iface.FindChildren("unit")) {
+		// #20455: use interfaceUnitsOf (same packed-tail expansion + namedInstances
+		// view compileInterfaces uses) so numeric aliases packed onto the interface
+		// line cannot bypass the #5631/#5878/#8427 gate.
+		for _, inst := range interfaceUnitsOf(iface) {
 			num, _, err := CanonicalLogicalUnit(inst.name)
 			if err != nil {
 				continue
