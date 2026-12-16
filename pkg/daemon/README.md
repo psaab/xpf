@@ -1888,23 +1888,39 @@ rejected for three reasons:
 
 **What the fix costs: a lone owner's restart.** When the peer is down,
 nothing hands the RGs over, and a SIGKILLed owner's restarted process must
-re-elect itself. It is a fresh start, so the cluster treats it as a cold
-boot:
+re-elect itself. Because the new helper is seeded inactive, forwarding resumes
+at promotion:
 
-- it waits the never-seen grace for a peer (`heartbeatStartupGrace`, 30 s,
-  `pkg/cluster/heartbeat.go`);
-- it passes the cold-boot readiness gate, including the no-RETH startup hold
-  and XSK liveness;
-- only then is it promoted, and only then does this process write
-  `rg_active=1`.
+- **With a valid same-boot lone-owner lease (#19116):** an active lone owner
+  refreshes `/var/lib/xpf/ha-peer-known-down` (`pkg/cluster/peer_known_down_19116.go`).
+  When `UpdateConfigFromBoot` restores a lease that matches the current Linux
+  `boot_id`, `cluster_id`, `node_id`, non-empty `control_iface`, and accepted
+  PSK key-set digest, stays within `peerKnownDownMaxAge` (30 s in
+  `CLOCK_BOOTTIME`), and sees no heartbeat, no connected/fresh session sync,
+  and no kernel-upgrade or `#16016` hold, the active `heartbeatReceiver`
+  shortens its never-seen listening floor from 30 s to
+  `peerKnownDownNeverSeenGrace` (`heartbeatRestartGrace`, 5 s, floored at
+  `2*threshold*interval`). Once absence is confirmed without a heartbeat or
+  active session-sync connection, `onClusterPeerConfirmedAbsent`
+  (`pkg/daemon/daemon_ha_noreth_hold.go`) releases the startup sync hold early
+  (`peer-confirmed-absent`) instead of waiting out its 30 s timer; promotion
+  still requires passing the remaining readiness checks (such as XSK liveness).
+  If readiness never proves, the degraded fallback
+  (`DefaultDegradedPromoteTimeout`, 2 m, `pkg/cluster/manager.go`) promotes it
+  after a DERIVED bound of about 125 s (5 s grace + 120 s fallback, assuming
+  the default 5 s floor), not measured, bounding promotion rather than
+  forwarding recovery.
+- **Without an eligible lease (cold boot, host reboot, stale/mismatched lease,
+  or no running heartbeat receiver):** the cluster falls back to the full cold-boot
+  never-seen floor (`heartbeatStartupGrace`, 30 s, `pkg/cluster/heartbeat.go`),
+  plus the cold-boot readiness gate (including the startup sync hold until
+  `bulk-sync-complete`, `timeout-degraded`, or `peer-confirmed-absent`, and XSK
+  liveness). If readiness never proves, the degraded fallback promotes it after
+  a DERIVED bound of about 150 s (30 s grace + 120 s fallback), not measured,
+  bounding promotion rather than forwarding recovery.
 
-The new helper is seeded inactive, so forwarding resumes at that promotion.
-If readiness never proves, the degraded fallback
-(`DefaultDegradedPromoteTimeout`, 2 m, `pkg/cluster/manager.go`) promotes it.
-The resulting bound of about 150 s is DERIVED (30 s grace + 120 s fallback),
-not measured, and it bounds the promotion, not forwarding recovery.
-
-Measured on loss on 2026-11-13: mlx5 VFs, the peer's xpfd stopped, the owner
+Historical pre-#19116 baseline measured on loss on 2026-11-13 (before the
+same-boot lone-owner lease existed): mlx5 VFs, the peer's xpfd stopped, the owner
 SIGKILLed under iperf3 `-P16` and a 10 ms ping train. Runs where #19110
 struck (a failed arm, or VFs left in generic mode) are excluded on both
 builds. Every figure below comes from the per-run record in

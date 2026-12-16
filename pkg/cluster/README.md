@@ -498,7 +498,18 @@ down/up — can disrupt the control-link UDP receive path for 10-15+ seconds:
   resolution demotes one. The floor lets a slow-to-appear peer be heard first.
 
 The seen-then-lost floor can end earlier, once bring-up is proven over (#18549,
-below). The never-seen floor always runs its full 30s. After that, #11566 checks the separate session-sync
+below). On cold boots, host reboots, stale/mismatched state, and on the
+Manager-owned no-receiver fallback timer, the never-seen floor still runs its
+full 30s (`heartbeatStartupGrace`). A narrow same-boot lone-owner restart path
+(#19116, `peer_known_down_19116.go`) shortens the **active `heartbeatReceiver`**
+never-seen floor to `peerKnownDownNeverSeenGrace` (`heartbeatRestartGrace`, 5s,
+floored at `2*threshold*interval`) ONLY when a pre-restart
+`/var/lib/xpf/ha-peer-known-down` lease restored during `UpdateConfigFromBoot`
+passes all gates: same Linux `boot_id`, matching `cluster_id`/`node_id`/non-empty
+`control_iface`/accepted PSK key-set digest, `CLOCK_BOOTTIME` age within
+`peerKnownDownMaxAge` (30s) at both boot load and receiver start, zero admitted
+heartbeats, no connected/fresh session-sync proof, and neither a kernel-upgrade
+hold nor a `#16016` election hold. After the applicable floor elapses, #11566 checks the separate session-sync
 receive-recency proof before confirming the peer absent. #11682 uses the full
 sync peer-silence window (30s by default), not the 2s window used to suppress
 heartbeat timeouts for previously-seen peers. An idle sync peer has no session
@@ -813,8 +824,10 @@ if the hold lasts longer than that timeout.
 
 **Not-takeover-ready peers do not take the RG from a preempt incumbent
 (#16741) or an arm-debt owner (#18731).** The startup sync hold (#7162/#14406)
-gates only the rejoiner: it stays secondary until bulk sync completes or the
-30s hold times out. That left the incumbent's preempt arm untouched, so a
+gates only the rejoiner: it stays secondary until bulk sync completes, the
+30s hold times out, or the peer is confirmed absent without a heartbeat or
+active session-sync connection (`peer-confirmed-absent`, #19116, released by
+`onClusterPeerConfirmedAbsent` in `pkg/daemon/daemon_ha_noreth_hold.go`). That left the incumbent's preempt arm untouched, so a
 rejoining higher-priority node that had armed (weight back to 255) but was
 still held made the incumbent demote into an RG owned by neither node for the
 rest of the hold. While the hold is active the daemon installs a startup-hold
