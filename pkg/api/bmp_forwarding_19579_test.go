@@ -146,12 +146,57 @@ func TestBMPAndForwardingRESTEndpointsAndMetrics(t *testing.T) {
 		t.Fatalf("DELETE isp-a status=%d body=%s", rr.Code, rr.Body.String())
 	}
 
-	// 7. Verify parameterized authz route canonicalization.
-	if got := canonicalParameterizedRoute(http.MethodPut, "/api/v1/forwarding/groups/wan/members/isp-a/admin"); got != routeForwardingMemberAdminPut {
-		t.Fatalf("canonicalParameterizedRoute PUT = %q, want %q", got, routeForwardingMemberAdminPut)
+	// 7. Verify live production parameterized authz route canonicalization
+	// (normalizeRESTRoutePath and its live authz callers, #20357).
+	const wantFwdAdminPath = "/api/v1/forwarding/groups/{group}/members/{member}/admin"
+	if got := normalizeRESTRoutePath("/api/v1/forwarding/groups/wan/members/isp-a/admin"); got != wantFwdAdminPath {
+		t.Fatalf("normalizeRESTRoutePath valid forwarding admin = %q, want %q", got, wantFwdAdminPath)
 	}
-	if got := canonicalParameterizedRoute(http.MethodPut, "/api/v1/forwarding/groups/../members/isp-a/admin"); got == routeForwardingMemberAdminPut {
-		t.Fatalf("canonicalParameterizedRoute must reject .. segment")
+	if got := canonicalMutationRouteKey(http.MethodPut, "/api/v1/forwarding/groups/wan/members/isp-a/admin"); got != routeForwardingMemberAdminPut {
+		t.Fatalf("canonicalMutationRouteKey PUT = %q, want %q", got, routeForwardingMemberAdminPut)
+	}
+	if got := canonicalMutationRouteKey(http.MethodDelete, "/api/v1/forwarding/groups/wan/members/isp-a/admin"); got != routeForwardingMemberAdminDelete {
+		t.Fatalf("canonicalMutationRouteKey DELETE = %q, want %q", got, routeForwardingMemberAdminDelete)
+	}
+	for _, bad := range []string{
+		"/api/v1/forwarding/groups/../members/isp-a/admin",
+		"/api/v1/forwarding/groups/./members/isp-a/admin",
+		"/api/v1/forwarding/groups/wan/members/../admin",
+		"/api/v1/forwarding/groups/wan/members/./admin",
+		"/api/v1/forwarding/groups//members/isp-a/admin",
+		"/api/v1/forwarding/groups/wan/members//admin",
+		"/api/v1/forwarding/groups/wan extra/members/isp-a/admin",
+		"/api/v1/forwarding/groups/wan/members/isp-a\t/admin",
+		"/api/v1/forwarding/groups/wan/extra/members/isp-a/admin",
+	} {
+		if got := normalizeRESTRoutePath(bad); got != bad {
+			t.Fatalf("normalizeRESTRoutePath(%q) = %q, want unchanged malformed path", bad, got)
+		}
+		if got := canonicalMutationRouteKey(http.MethodPut, bad); got == routeForwardingMemberAdminPut {
+			t.Fatalf("canonicalMutationRouteKey(PUT, %q) matched %q", bad, routeForwardingMemberAdminPut)
+		}
+		if got := canonicalRESTRoute14712(http.MethodPut, bad); got == routeForwardingMemberAdminPut {
+			t.Fatalf("canonicalRESTRoute14712(PUT, %q) matched %q", bad, routeForwardingMemberAdminPut)
+		}
+	}
+	// Ephemeral-source parameterized branches in normalizeRESTRoutePath.
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"/api/v1/routing/ephemeral/sources/cni", "/api/v1/routing/ephemeral/sources/{source}"},
+		{"/api/v1/routing/ephemeral/sources/cni/routes", "/api/v1/routing/ephemeral/sources/{source}/routes"},
+		{"/api/v1/routing/ephemeral/sources/cni/routes:sync", "/api/v1/routing/ephemeral/sources/{source}/routes:sync"},
+		{"/api/v1/routing/ephemeral/sources/..", "/api/v1/routing/ephemeral/sources/.."},
+		{"/api/v1/routing/ephemeral/sources/.", "/api/v1/routing/ephemeral/sources/."},
+		{"/api/v1/routing/ephemeral/sources/../routes", "/api/v1/routing/ephemeral/sources/../routes"},
+		{"/api/v1/routing/ephemeral/sources/./routes:sync", "/api/v1/routing/ephemeral/sources/./routes:sync"},
+		{"/api/v1/routing/ephemeral/sources//routes", "/api/v1/routing/ephemeral/sources//routes"},
+		{"/api/v1/routing/ephemeral/sources/cni/extra/routes", "/api/v1/routing/ephemeral/sources/cni/extra/routes"},
+	} {
+		if got := normalizeRESTRoutePath(tc.in); got != tc.want {
+			t.Fatalf("normalizeRESTRoutePath(%q) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 
 	// 8. Pedantic Prometheus registry scrape check.

@@ -24,23 +24,6 @@ const (
 	routeForwardingMemberAdminDelete = "DELETE /api/v1/forwarding/groups/{group}/members/{member}/admin"
 )
 
-// canonicalParameterizedRoute maps concrete request paths for parameterized
-// REST routes to their registered ServeMux pattern without cleaning or widening
-// malformed paths (rejects empty segments, ".", "..", and extra slashes).
-func canonicalParameterizedRoute(method, path string) string {
-	const prefix = "/api/v1/forwarding/groups/"
-	if strings.HasPrefix(path, prefix) && strings.HasSuffix(path, "/admin") {
-		rest := strings.TrimPrefix(path, prefix)
-		rest = strings.TrimSuffix(rest, "/admin")
-		parts := strings.Split(rest, "/")
-		if len(parts) == 3 && parts[1] == "members" &&
-			validRouteSegment(parts[0]) && validRouteSegment(parts[2]) {
-			return method + " /api/v1/forwarding/groups/{group}/members/{member}/admin"
-		}
-	}
-	return method + " " + path
-}
-
 func validRouteSegment(seg string) bool {
 	return seg != "" && seg != "." && seg != ".." && !strings.ContainsAny(seg, " \t\r\n")
 }
