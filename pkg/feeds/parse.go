@@ -225,8 +225,12 @@ func parseFeed(r io.Reader) (fetchResult, error) {
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") || strings.HasPrefix(line, ";") {
 			continue
 		}
+		// #20143: Strip optional inline comments (`;`, `#`, or whitespace + `//`,
+		// such as Spamhaus DROP `1.10.16.0/20 ; SBL256894`) while keeping
+		// non-comment trailing text intact so malformed lines stay rejected.
+		entry := stripInlineFeedComment(line)
 		// Validate + canonicalize as CIDR or plain IP.
-		if _, ipNet, err := net.ParseCIDR(line); err == nil && isDefaultRoute9248(ipNet) {
+		if _, ipNet, err := net.ParseCIDR(entry); err == nil && isDefaultRoute9248(ipNet) {
 			// #9248: a feed line naming the whole address space is refused, not
 			// installed. Feed prefixes become the address set a policy MATCHES
 			// (pkg/dataplane/userspace policies_lower / policies_addrbook), so
@@ -249,14 +253,14 @@ func parseFeed(r io.Reader) (fetchResult, error) {
 			invalidLines++
 			invalidHasher.add(invalidKindDefaultRoute, line)
 			if len(invalidSample) < maxInvalidSample && invalidSampleBytes < maxInvalidSampleTotalBytes {
-				entry := boundInvalidSample("default route refused: " + line)
-				invalidSample = append(invalidSample, entry)
-				invalidSampleBytes += len(entry)
+				sampleEntry := boundInvalidSample("default route refused: " + line)
+				invalidSample = append(invalidSample, sampleEntry)
+				invalidSampleBytes += len(sampleEntry)
 			}
 		} else if err == nil {
 			// Normalize to masked network form (e.g. 192.0.2.5/24 -> 192.0.2.0/24).
 			prefixes = append(prefixes, ipNet.String())
-		} else if ip := net.ParseIP(line); ip != nil {
+		} else if ip := net.ParseIP(entry); ip != nil {
 			if v4 := ip.To4(); v4 != nil {
 				prefixes = append(prefixes, fmt.Sprintf("%s/32", v4.String()))
 			} else {
@@ -319,6 +323,9 @@ func parseFeed(r io.Reader) (fetchResult, error) {
 	if len(canon) == 0 {
 		// Zero-prefix HTTP-200: suspect. Retain last-good rather than installing
 		// an empty set that would fail-open an enforced denylist.
+		if invalidLines > 0 {
+			return fetchResult{}, fmt.Errorf("feed returned no usable prefixes (%d malformed line(s))", invalidLines)
+		}
 		return fetchResult{}, fmt.Errorf("feed returned no usable prefixes")
 	}
 
@@ -329,6 +336,24 @@ func parseFeed(r io.Reader) (fetchResult, error) {
 		invalidDigest: invalidHasher.sum(),
 		invalidSample: invalidSample,
 	}, nil
+}
+
+// stripInlineFeedComment removes an optional trailing inline comment (`;`, `#`,
+// or whitespace-delimited `//`) from a trimmed data line while preserving
+// arbitrary non-comment trailing text so malformed lines still fail parsing
+// (#20143).
+func stripInlineFeedComment(line string) string {
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case ';', '#':
+			return strings.TrimSpace(line[:i])
+		case '/':
+			if i > 0 && (line[i-1] == ' ' || line[i-1] == '\t') && i+1 < len(line) && line[i+1] == '/' {
+				return strings.TrimSpace(line[:i])
+			}
+		}
+	}
+	return line
 }
 
 // isDefaultRoute9248 reports whether a parsed prefix is the whole IPv4 or IPv6
