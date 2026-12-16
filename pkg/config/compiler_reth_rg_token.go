@@ -95,13 +95,19 @@ func validateRethRedundancyGroupTokensAST(nodes []*Node, lenient bool) ([]string
 	// below. Binding to the same reads is what keeps the gate and the compiler
 	// from disagreeing about which token is in play across the dual
 	// hierarchical / flat-set AST shapes.
+	interfaceSchema := interfaceSchema9792()
 	err := forEachChild(nodes, "interfaces", func(ifacesNode *Node) error {
 		for _, ifNode := range ifacesNode.Children {
 			name := ifNode.Name()
 			if name == "" {
 				continue
 			}
-			reo := ifNode.FindChild("redundant-ether-options")
+			// #20203: expand an interface-line packed tail (for example
+			// `reth0 redundant-ether-options redundancy-group 0 { unit 0 {...} }`)
+			// using the exact same expansion compileInterfaces applies, so
+			// packed REO tokens cannot bypass the strict #6782 gate.
+			ifBody := expandInterfaceBody20203(ifNode, interfaceSchema)
+			reo := ifBody.FindChild("redundant-ether-options")
 			if reo == nil {
 				continue
 			}
@@ -186,4 +192,30 @@ func rethRGTokenProblem(tok string) (string, bool) {
 			MaxRethRedundancyGroupOctet), true
 	}
 	return "", false
+}
+
+// expandInterfaceBody20203 mirrors compileInterfaces' interface-node expansion
+// (expandResolvingRun9792 + packedBody + raw-tail merge) so AST pre-walk gates
+// see the exact interface-level children compileInterfaces reads (#20203).
+func expandInterfaceBody20203(child *Node, interfaceSchema *schemaNode) *Node {
+	ifLeaves := expandResolvingRun9792(child, interfaceSchema)
+	ifBody := packedBody(ifLeaves, interfaceSchema)
+	if ifRaw := packedBody(child, interfaceSchema); ifRaw != nil && ifRaw != child {
+		have := make(map[string]bool, len(ifBody.Children))
+		for _, c := range ifBody.Children {
+			have[c.KeyPath()] = true
+		}
+		merged := append([]*Node(nil), ifBody.Children...)
+		for _, c := range ifRaw.Children {
+			if !have[c.KeyPath()] {
+				merged = append(merged, c)
+			}
+		}
+		if len(merged) != len(ifBody.Children) {
+			clone := *ifBody
+			clone.Children = merged
+			ifBody = &clone
+		}
+	}
+	return ifBody
 }
