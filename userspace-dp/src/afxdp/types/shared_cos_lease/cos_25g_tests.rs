@@ -1572,17 +1572,22 @@ fn v8_demand_cpu_saturated_bit_sticky_and_isolated_from_equal_flow_samples() {
         "worker_equal_flow_active_samples must NEVER receive DEMAND_CPU_SATURATED_BIT"
     );
 
-    // Worker per-queue TLS mask default & RAII-guarded round-trip check.
+    // Worker per-(ifindex, queue) TLS set default & RAII-guarded round-trip check (#20223).
+    use crate::afxdp::cos::token_bucket::{
+        SaturatedQueueSet, is_worker_iface_queue_cpu_saturated, set_worker_saturated_queues,
+    };
     struct TlsMaskResetGuard;
     impl Drop for TlsMaskResetGuard {
         fn drop(&mut self) {
-            crate::afxdp::cos::token_bucket::set_worker_saturated_queue_mask(0);
+            set_worker_saturated_queues(SaturatedQueueSet::EMPTY);
         }
     }
     let _tls_guard = TlsMaskResetGuard;
-    assert!(!crate::afxdp::cos::token_bucket::is_worker_queue_cpu_saturated(10));
-    crate::afxdp::cos::token_bucket::set_worker_saturated_queue_mask(1u16 << 10);
-    assert!(crate::afxdp::cos::token_bucket::is_worker_queue_cpu_saturated(10));
-    assert!(!crate::afxdp::cos::token_bucket::is_worker_queue_cpu_saturated(2));
-    assert!(!crate::afxdp::cos::token_bucket::is_worker_queue_cpu_saturated(16));
+    assert!(!is_worker_iface_queue_cpu_saturated(101, 10));
+    let mut set = SaturatedQueueSet::EMPTY;
+    set.push(101, 10);
+    set_worker_saturated_queues(set);
+    assert!(is_worker_iface_queue_cpu_saturated(101, 10));
+    assert!(!is_worker_iface_queue_cpu_saturated(202, 10));
+    assert!(!is_worker_iface_queue_cpu_saturated(101, 2));
 }

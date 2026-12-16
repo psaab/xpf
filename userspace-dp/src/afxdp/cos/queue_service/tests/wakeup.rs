@@ -95,6 +95,7 @@ fn restore_cos_local_items_marks_queue_runnable_after_retry() {
         },
         queue_lease_v8: None,
         fill_ledger: None,
+        egress_ifindex: 0,
     };
     let mut retry = VecDeque::from([TxRequest {
         bytes: vec![0; 1500].into(),
@@ -170,6 +171,7 @@ fn restore_cos_prepared_items_marks_queue_runnable_after_retry() {
         },
         queue_lease_v8: None,
         fill_ledger: None,
+        egress_ifindex: 0,
     };
     let mut retry = VecDeque::from([PreparedTxRequest {
         offset: 64,

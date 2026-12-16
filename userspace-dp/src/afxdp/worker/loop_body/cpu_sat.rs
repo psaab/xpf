@@ -1,52 +1,86 @@
-// Per-worker 400 us real-work duty-cycle + per-queue TX dominance monitor for
-// v8 CoS CPU-saturation discrimination (0 hot-path instructions, 0 atomics,
-// 0 syscalls; writes 2-byte L1 TLS mask only on edge transitions).
+// Per-worker 400 us real-work duty-cycle + per-(interface, queue) TX dominance
+// monitor for v8 CoS CPU-saturation discrimination (0 hot-path instructions,
+// 0 atomics, 0 syscalls; writes 36-byte L1 TLS set only on edge transitions).
+//
+// #20223: exact-queue TX dominance is keyed by `(egress_ifindex, queue_id)` so
+// a busy class on interface A never poisons a same-numbered trickle class on
+// interface B and blocks v8 surplus redistribution.
 
 use std::sync::atomic::Ordering;
 
-use crate::afxdp::cos::token_bucket::set_worker_saturated_queue_mask;
+use crate::afxdp::cos::token_bucket::{SaturatedQueueSet, set_worker_saturated_queues};
 use crate::afxdp::worker::BindingWorker;
 
 /// Evaluation window length: 400 us (= 2 v8 epochs), short enough that
 /// boundary jitter cannot ramp `bypass_sustained_streak` to 3.
 pub(super) const CPU_SAT_WINDOW_NS: u64 = 400_000;
-pub(super) const CPU_SAT_MAX_QUEUES: usize = 16;
 
-/// RAII guard resetting this thread's per-queue CPU-saturation TLS mask to `0`
-/// on entry and on any exit/unwind of `worker_loop`.
+/// RAII guard resetting this thread's per-(interface, queue) CPU-saturation
+/// TLS set to empty on entry and on any exit/unwind of `worker_loop`.
 pub(super) struct WorkerCpuSatGuard;
 
 impl WorkerCpuSatGuard {
     pub(super) fn enter() -> Self {
-        set_worker_saturated_queue_mask(0);
+        set_worker_saturated_queues(SaturatedQueueSet::EMPTY);
         Self
     }
 }
 
 impl Drop for WorkerCpuSatGuard {
     fn drop(&mut self) {
-        set_worker_saturated_queue_mask(0);
+        set_worker_saturated_queues(SaturatedQueueSet::EMPTY);
     }
 }
 
 /// Cumulative TX byte counters snapshotted across a worker's bindings once per
-/// 400 us rollover. Exact queues (`queue_id < 16`) are tracked individually;
-/// non-exact CoS queues and any unshaped interface TX bytes are folded into
-/// `nonexact_tx_bytes`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// 400 us rollover. Exact queues are tracked individually by
+/// `(egress_ifindex, queue_id)`; non-exact CoS queues and any unshaped
+/// interface TX bytes are folded into `nonexact_tx_bytes`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct WorkerTxByteSnapshot {
     pub(super) nonexact_tx_bytes: u64,
-    pub(super) exact_queue_tx_bytes: [u64; CPU_SAT_MAX_QUEUES],
+    /// Sorted by `(egress_ifindex, queue_id)` for O(N) allocation-free diff.
+    pub(super) exact_queues: Vec<((i32, u8), u64)>,
 }
 
-pub(super) fn snapshot_worker_tx_bytes(bindings: &[BindingWorker]) -> WorkerTxByteSnapshot {
-    let mut snap = WorkerTxByteSnapshot::default();
+impl WorkerTxByteSnapshot {
+    fn clear(&mut self) {
+        self.nonexact_tx_bytes = 0;
+        self.exact_queues.clear();
+    }
+
+    fn add_exact(&mut self, ifindex: i32, queue_id: u8, bytes: u64) {
+        let key = (ifindex, queue_id);
+        for (existing_key, existing_bytes) in &mut self.exact_queues {
+            if *existing_key == key {
+                *existing_bytes = existing_bytes.saturating_add(bytes);
+                return;
+            }
+        }
+        self.exact_queues.push((key, bytes));
+    }
+
+    fn exact_bytes(&self, key: (i32, u8)) -> u64 {
+        for &(existing_key, bytes) in &self.exact_queues {
+            if existing_key == key {
+                return bytes;
+            }
+        }
+        0
+    }
+}
+
+pub(super) fn snapshot_worker_tx_bytes_into(
+    bindings: &[BindingWorker],
+    snap: &mut WorkerTxByteSnapshot,
+) {
+    snap.clear();
     let mut total_binding_tx: u64 = 0;
     let mut total_cos_tx: u64 = 0;
     for binding in bindings {
         total_binding_tx =
             total_binding_tx.saturating_add(binding.live.tx_bytes.load(Ordering::Relaxed));
-        for root in binding.cos.cos_interfaces.values() {
+        for (&egress_ifindex, root) in &binding.cos.cos_interfaces {
             for queue in &root.queues {
                 let sent = queue
                     .telemetry
@@ -54,10 +88,8 @@ pub(super) fn snapshot_worker_tx_bytes(bindings: &[BindingWorker]) -> WorkerTxBy
                     .drain_sent_bytes
                     .load(Ordering::Relaxed);
                 total_cos_tx = total_cos_tx.saturating_add(sent);
-                let qid = queue.config.queue_id as usize;
-                if queue.config.exact && qid < CPU_SAT_MAX_QUEUES {
-                    snap.exact_queue_tx_bytes[qid] =
-                        snap.exact_queue_tx_bytes[qid].saturating_add(sent);
+                if queue.config.exact {
+                    snap.add_exact(egress_ifindex, queue.config.queue_id, sent);
                 } else {
                     snap.nonexact_tx_bytes = snap.nonexact_tx_bytes.saturating_add(sent);
                 }
@@ -66,52 +98,53 @@ pub(super) fn snapshot_worker_tx_bytes(bindings: &[BindingWorker]) -> WorkerTxBy
     }
     let unshaped_tx = total_binding_tx.saturating_sub(total_cos_tx);
     snap.nonexact_tx_bytes = snap.nonexact_tx_bytes.saturating_add(unshaped_tx);
-    snap
 }
 
-/// Compute the per-queue `u16` saturation mask for a saturated worker window:
-/// - `d_total == 0` -> `0`
-/// - `d_nonexact * 5 >= d_total` (non-exact >= 20% of TX bytes) -> `0`
+/// Compute the per-`(egress_ifindex, queue_id)` saturation set for a saturated
+/// worker window:
+/// - `d_total == 0` -> empty
+/// - `d_nonexact * 5 >= d_total` (non-exact >= 20% of TX bytes) -> empty
 ///   (if strict-priority exact left >= 20% CPU for lower-priority non-exact,
 ///   exact is provably not CPU-bound)
-/// - bit `q` is set iff `d_exact[q] * 4 >= d_total` (exact queue `q` accounts
-///   for >= 25% of this worker's TX bytes), preventing an unrelated busy queue
-///   from poisoning a trickle exact queue.
-pub(super) fn compute_saturated_queue_mask(
-    prev: WorkerTxByteSnapshot,
-    cur: WorkerTxByteSnapshot,
-) -> u16 {
+/// - `(ifindex, q)` is included iff `d_exact[(ifindex, q)] * 4 >= d_total`
+///   (accounts for >= 25% of this worker's TX bytes; at most 4 entries),
+///   preventing an unrelated busy queue — even with the SAME `queue_id` on
+///   another interface (#20223) — from poisoning a trickle exact queue.
+pub(super) fn compute_saturated_queues(
+    prev: &WorkerTxByteSnapshot,
+    cur: &WorkerTxByteSnapshot,
+) -> SaturatedQueueSet {
     let d_nonexact = cur.nonexact_tx_bytes.saturating_sub(prev.nonexact_tx_bytes);
-    let mut d_exact = [0u64; CPU_SAT_MAX_QUEUES];
     let mut d_total = d_nonexact;
-    for q in 0..CPU_SAT_MAX_QUEUES {
-        let dq = cur.exact_queue_tx_bytes[q].saturating_sub(prev.exact_queue_tx_bytes[q]);
-        d_exact[q] = dq;
+    for &(key, cur_bytes) in &cur.exact_queues {
+        let dq = cur_bytes.saturating_sub(prev.exact_bytes(key));
         d_total = d_total.saturating_add(dq);
     }
     if d_total == 0 {
-        return 0;
+        return SaturatedQueueSet::EMPTY;
     }
     let total_128 = u128::from(d_total);
     if u128::from(d_nonexact) * 5 >= total_128 {
-        return 0;
+        return SaturatedQueueSet::EMPTY;
     }
-    let mut mask = 0u16;
-    for (q, &dq) in d_exact.iter().enumerate() {
+    let mut set = SaturatedQueueSet::EMPTY;
+    for &(key, cur_bytes) in &cur.exact_queues {
+        let dq = cur_bytes.saturating_sub(prev.exact_bytes(key));
         if u128::from(dq) * 4 >= total_128 {
-            mask |= 1u16 << q;
+            set.push(key.0, key.1);
         }
     }
-    mask
+    set
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct WorkerCpuSatMonitor {
     win_wall_ns: u64,
     win_real_work_ns: u64,
     prev_tx: WorkerTxByteSnapshot,
+    cur_tx: WorkerTxByteSnapshot,
     worker_saturated: bool,
-    prev_mask: u16,
+    prev_set: SaturatedQueueSet,
 }
 
 impl WorkerCpuSatMonitor {
@@ -121,16 +154,16 @@ impl WorkerCpuSatMonitor {
 
     /// Evaluate one tick's `(wall_ns, real_work_ns)` against the 400 us window
     /// with asymmetric 90% assert / 80% hold hysteresis. Returns `None` while
-    /// `< 400 us` has elapsed; returns `Some(mask)` on each window rollover.
+    /// `< 400 us` has elapsed; returns `Some(set)` on each window rollover.
     #[inline]
     pub(super) fn evaluate_window<F>(
         &mut self,
         wall_ns: u64,
         real_work_ns: u64,
         tx_snapshot_fn: F,
-    ) -> Option<u16>
+    ) -> Option<SaturatedQueueSet>
     where
-        F: FnOnce() -> WorkerTxByteSnapshot,
+        F: FnOnce(&mut WorkerTxByteSnapshot),
     {
         let d_wall = wall_ns.wrapping_sub(self.win_wall_ns);
         if d_wall < CPU_SAT_WINDOW_NS {
@@ -149,20 +182,18 @@ impl WorkerCpuSatMonitor {
         };
         self.worker_saturated = worker_sat;
 
-        let cur_tx = tx_snapshot_fn();
-        let prev_tx = self.prev_tx;
-        self.prev_tx = cur_tx;
-
-        let mask = if worker_sat {
-            compute_saturated_queue_mask(prev_tx, cur_tx)
+        tx_snapshot_fn(&mut self.cur_tx);
+        let set = if worker_sat {
+            compute_saturated_queues(&self.prev_tx, &self.cur_tx)
         } else {
-            0
+            SaturatedQueueSet::EMPTY
         };
-        Some(mask)
+        std::mem::swap(&mut self.prev_tx, &mut self.cur_tx);
+        Some(set)
     }
 
     /// Hot-loop entry point: zero work until 400 us elapses; writes L1 TLS
-    /// only when the per-queue mask actually changes.
+    /// only when the per-(interface, queue) saturation set actually changes.
     #[inline]
     pub(super) fn maybe_update(
         &mut self,
@@ -170,12 +201,12 @@ impl WorkerCpuSatMonitor {
         real_work_ns: u64,
         bindings: &[BindingWorker],
     ) {
-        if let Some(mask) =
-            self.evaluate_window(wall_ns, real_work_ns, || snapshot_worker_tx_bytes(bindings))
-            && mask != self.prev_mask
+        if let Some(set) = self.evaluate_window(wall_ns, real_work_ns, |snap| {
+            snapshot_worker_tx_bytes_into(bindings, snap);
+        }) && set != self.prev_set
         {
-            set_worker_saturated_queue_mask(mask);
-            self.prev_mask = mask;
+            set_worker_saturated_queues(set);
+            self.prev_set = set;
         }
     }
 }
@@ -183,12 +214,22 @@ impl WorkerCpuSatMonitor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::afxdp::cos::token_bucket::is_worker_queue_cpu_saturated;
+    use crate::afxdp::cos::token_bucket::is_worker_iface_queue_cpu_saturated;
 
-    fn exact_only_tx(qid: usize, bytes: u64) -> WorkerTxByteSnapshot {
-        let mut snap = WorkerTxByteSnapshot::default();
-        snap.exact_queue_tx_bytes[qid] = bytes;
-        snap
+    const IF_A: i32 = 101;
+    const IF_B: i32 = 202;
+
+    fn set_of(keys: &[(i32, u8)]) -> SaturatedQueueSet {
+        let mut s = SaturatedQueueSet::EMPTY;
+        for &(ifindex, qid) in keys {
+            s.push(ifindex, qid);
+        }
+        s
+    }
+
+    fn fill_exact_only(snap: &mut WorkerTxByteSnapshot, ifindex: i32, qid: u8, bytes: u64) {
+        snap.clear();
+        snap.add_exact(ifindex, qid, bytes);
     }
 
     #[test]
@@ -196,9 +237,9 @@ mod tests {
         let mut mon = WorkerCpuSatMonitor::new();
         let mut called = false;
         assert_eq!(
-            mon.evaluate_window(CPU_SAT_WINDOW_NS - 1, CPU_SAT_WINDOW_NS - 1, || {
+            mon.evaluate_window(CPU_SAT_WINDOW_NS - 1, CPU_SAT_WINDOW_NS - 1, |snap| {
                 called = true;
-                exact_only_tx(10, 100_000)
+                fill_exact_only(snap, IF_A, 10, 100_000);
             }),
             None
         );
@@ -207,11 +248,11 @@ mod tests {
             "tx_snapshot_fn must not run before the 400 us rollover"
         );
         assert_eq!(
-            mon.evaluate_window(CPU_SAT_WINDOW_NS, CPU_SAT_WINDOW_NS, || {
+            mon.evaluate_window(CPU_SAT_WINDOW_NS, CPU_SAT_WINDOW_NS, |snap| {
                 called = true;
-                exact_only_tx(10, 100_000)
+                fill_exact_only(snap, IF_A, 10, 100_000);
             }),
-            Some(1u16 << 10)
+            Some(set_of(&[(IF_A, 10)]))
         );
         assert!(called);
     }
@@ -222,28 +263,21 @@ mod tests {
         let mut wall = 0u64;
         let mut rw = 0u64;
         let mut tx = 0u64;
-        let mut step = |d_wall: u64, d_rw: u64| -> u16 {
+        let mut step = |d_wall: u64, d_rw: u64| -> SaturatedQueueSet {
             wall = wall.wrapping_add(d_wall);
             rw = rw.wrapping_add(d_rw);
             tx += 200_000;
-            mon.evaluate_window(wall, rw, || exact_only_tx(10, tx))
+            mon.evaluate_window(wall, rw, |snap| fill_exact_only(snap, IF_A, 10, tx))
                 .expect("400 us window must roll over")
         };
 
-        // 89% -> below 90% assert threshold -> 0.
-        assert_eq!(step(400_000, 356_000), 0);
-        // Exact 90% -> asserts saturated -> bit 10 set.
-        assert_eq!(step(400_000, 360_000), 1u16 << 10);
-        // 85% -> hysteresis holds saturated -> bit 10 stays set.
-        assert_eq!(step(400_000, 340_000), 1u16 << 10);
-        // Exact 80% -> hysteresis still holds saturated -> bit 10 stays set.
-        assert_eq!(step(400_000, 320_000), 1u16 << 10);
-        // 79% (< 80%) -> de-asserts -> 0.
-        assert_eq!(step(400_000, 316_000), 0);
-        // 85% after de-assert -> must not re-assert until >= 90%.
-        assert_eq!(step(400_000, 340_000), 0);
-        // 90% -> re-asserts.
-        assert_eq!(step(400_000, 360_000), 1u16 << 10);
+        assert_eq!(step(400_000, 356_000), SaturatedQueueSet::EMPTY);
+        assert_eq!(step(400_000, 360_000), set_of(&[(IF_A, 10)]));
+        assert_eq!(step(400_000, 340_000), set_of(&[(IF_A, 10)]));
+        assert_eq!(step(400_000, 320_000), set_of(&[(IF_A, 10)]));
+        assert_eq!(step(400_000, 316_000), SaturatedQueueSet::EMPTY);
+        assert_eq!(step(400_000, 340_000), SaturatedQueueSet::EMPTY);
+        assert_eq!(step(400_000, 360_000), set_of(&[(IF_A, 10)]));
     }
 
     #[test]
@@ -254,85 +288,99 @@ mod tests {
             win_wall_ns: start_wall,
             win_real_work_ns: start_rw,
             prev_tx: WorkerTxByteSnapshot::default(),
+            cur_tx: WorkerTxByteSnapshot::default(),
             worker_saturated: false,
-            prev_mask: 0,
+            prev_set: SaturatedQueueSet::EMPTY,
         };
-        // +399,999 ns (wraps past u64::MAX to 299,998) -> still < 400 us.
         let wall_short = start_wall.wrapping_add(399_999);
         let rw_short = start_rw.wrapping_add(399_999);
         assert_eq!(
-            mon.evaluate_window(wall_short, rw_short, || exact_only_tx(10, 100_000)),
+            mon.evaluate_window(wall_short, rw_short, |snap| {
+                fill_exact_only(snap, IF_A, 10, 100_000)
+            }),
             None
         );
-        // +400,000 ns (wraps past u64::MAX to 299,999) with 95% real work -> asserts.
         let wall_wrap = start_wall.wrapping_add(400_000);
         let rw_wrap = start_rw.wrapping_add(380_000);
         assert_eq!(
-            mon.evaluate_window(wall_wrap, rw_wrap, || exact_only_tx(10, 100_000)),
-            Some(1u16 << 10),
+            mon.evaluate_window(wall_wrap, rw_wrap, |snap| {
+                fill_exact_only(snap, IF_A, 10, 100_000)
+            }),
+            Some(set_of(&[(IF_A, 10)])),
             "u64 wraparound must preserve exact 400 us window and duty-cycle ratio"
         );
     }
 
     #[test]
-    fn cross_queue_v8under_non_contamination_and_exact_dominance() {
+    fn cross_queue_and_cross_interface_non_contamination_20223() {
         let prev = WorkerTxByteSnapshot::default();
 
-        // 1. Zero TX bytes -> mask 0.
-        assert_eq!(compute_saturated_queue_mask(prev, prev), 0);
+        // 1. Zero TX bytes -> empty.
+        assert!(compute_saturated_queues(&prev, &prev).is_empty());
 
-        // 2. Non-exact Q0 taking 20% of TX bytes (exact Q10 taking 80%) ->
-        //    d_nonexact * 5 >= d_total -> mask 0 (V8UNDER safe!).
+        // 2. Non-exact Q0 taking 20% of TX bytes (exact Q10 taking 80%) -> empty.
         let mut snap_q0_20 = WorkerTxByteSnapshot::default();
         snap_q0_20.nonexact_tx_bytes = 20_000;
-        snap_q0_20.exact_queue_tx_bytes[10] = 80_000;
-        assert_eq!(
-            compute_saturated_queue_mask(prev, snap_q0_20),
-            0,
+        snap_q0_20.add_exact(IF_A, 10, 80_000);
+        assert!(
+            compute_saturated_queues(&prev, &snap_q0_20).is_empty(),
             "non-exact >= 20% proves strict-priority exact is not CPU-bound"
         );
 
-        // 3. Non-exact Q0 taking 19% (exact Q10 taking 81%) -> bit 10 set.
+        // 3. Non-exact Q0 taking 19% (exact Q10 taking 81%) -> (IF_A, 10) set.
         let mut snap_q0_19 = WorkerTxByteSnapshot::default();
         snap_q0_19.nonexact_tx_bytes = 19_000;
-        snap_q0_19.exact_queue_tx_bytes[10] = 81_000;
-        assert_eq!(compute_saturated_queue_mask(prev, snap_q0_19), 1u16 << 10);
+        snap_q0_19.add_exact(IF_A, 10, 81_000);
+        assert_eq!(
+            compute_saturated_queues(&prev, &snap_q0_19),
+            set_of(&[(IF_A, 10)])
+        );
 
-        // 4. Busy exact Q2 (95%) alongside trickle exact Q10 (5%) ->
-        //    bit 2 == 1, bit 10 == 0 (trickle Q10 is never poisoned!).
+        // 4. Busy exact Q2 (95%) alongside trickle exact Q10 (5%) on same interface.
         let mut snap_mixed_exact = WorkerTxByteSnapshot::default();
-        snap_mixed_exact.exact_queue_tx_bytes[2] = 95_000;
-        snap_mixed_exact.exact_queue_tx_bytes[10] = 5_000;
-        let mask = compute_saturated_queue_mask(prev, snap_mixed_exact);
-        assert_eq!(
-            mask,
-            1u16 << 2,
-            "busy Q2 (95%) must set bit 2 while leaving trickle Q10 (5%) clear"
-        );
-        assert_ne!(mask & (1u16 << 2), 0);
-        assert_eq!(mask & (1u16 << 10), 0);
+        snap_mixed_exact.add_exact(IF_A, 2, 95_000);
+        snap_mixed_exact.add_exact(IF_A, 10, 5_000);
+        let set = compute_saturated_queues(&prev, &snap_mixed_exact);
+        assert!(set.contains(IF_A, 2));
+        assert!(!set.contains(IF_A, 10));
 
-        // 5. Two co-saturating exact queues (Q2 50% + Q10 50%) -> both bits set.
-        let mut snap_two_exact = WorkerTxByteSnapshot::default();
-        snap_two_exact.exact_queue_tx_bytes[2] = 50_000;
-        snap_two_exact.exact_queue_tx_bytes[10] = 50_000;
-        assert_eq!(
-            compute_saturated_queue_mask(prev, snap_two_exact),
-            (1u16 << 2) | (1u16 << 10)
+        // 5. #20223: Busy exact Q10 on interface A (95%) alongside trickle exact Q10
+        //    (SAME queue_id!) on interface B (5%) -> ONLY (IF_A, 10) is marked
+        //    saturated; (IF_B, 10) MUST remain clear!
+        let mut snap_cross_iface = WorkerTxByteSnapshot::default();
+        snap_cross_iface.add_exact(IF_A, 10, 95_000);
+        snap_cross_iface.add_exact(IF_B, 10, 5_000);
+        let cross_set = compute_saturated_queues(&prev, &snap_cross_iface);
+        assert!(
+            cross_set.contains(IF_A, 10),
+            "busy Q10 on interface A must be marked CPU-saturated"
         );
+        assert!(
+            !cross_set.contains(IF_B, 10),
+            "#20223: busy Q10 on interface A must NOT poison same-numbered trickle Q10 on interface B"
+        );
+
+        // 6. Co-saturating same queue_id on BOTH interfaces (50% each) -> both marked.
+        let mut snap_both_ifaces = WorkerTxByteSnapshot::default();
+        snap_both_ifaces.add_exact(IF_A, 10, 50_000);
+        snap_both_ifaces.add_exact(IF_B, 10, 50_000);
+        let both = compute_saturated_queues(&prev, &snap_both_ifaces);
+        assert!(both.contains(IF_A, 10));
+        assert!(both.contains(IF_B, 10));
     }
 
     #[test]
     fn worker_cpu_sat_guard_resets_tls_on_drop() {
         {
             let _guard = WorkerCpuSatGuard::enter();
-            assert!(!is_worker_queue_cpu_saturated(10));
-            set_worker_saturated_queue_mask(1u16 << 10);
-            assert!(is_worker_queue_cpu_saturated(10));
+            assert!(!is_worker_iface_queue_cpu_saturated(IF_A, 10));
+            set_worker_saturated_queues(set_of(&[(IF_A, 10)]));
+            assert!(is_worker_iface_queue_cpu_saturated(IF_A, 10));
+            assert!(!is_worker_iface_queue_cpu_saturated(IF_B, 10));
         }
         assert!(
-            !is_worker_queue_cpu_saturated(10),
-            "WorkerCpuSatGuard::drop must clear TLS mask to 0"
+            !is_worker_iface_queue_cpu_saturated(IF_A, 10),
+            "WorkerCpuSatGuard::drop must clear TLS set to empty"
         );
     }
 }

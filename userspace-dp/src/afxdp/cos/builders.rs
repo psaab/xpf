@@ -74,6 +74,7 @@ fn ensure_cos_interface_runtime_cold(
     let fill_ledger = binding.umem.fill_ledger();
     for queue in &mut runtime.queues {
         queue.fill_ledger = Some(std::rc::Rc::clone(&fill_ledger));
+        queue.egress_ifindex = egress_ifindex;
     }
     if let Some(iface_fast) = binding.cos.cos_fast_interfaces.get(&egress_ifindex) {
         // #13073: snapshot the root lease onto the runtime so shared_exact
@@ -294,6 +295,7 @@ pub(in crate::afxdp) fn build_cos_interface_runtime(
                 },
                 queue_lease_v8: None,
                 fill_ledger: None,
+                egress_ifindex: 0,
             })
             .collect(),
         queue_indices_by_priority,

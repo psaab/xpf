@@ -882,6 +882,7 @@ fn normalize_cos_queue_state_repairs_nonempty_unparked_queue_to_runnable() {
         },
         queue_lease_v8: None,
         fill_ledger: None,
+        egress_ifindex: 0,
     };
 
     normalize_cos_queue_state(&mut queue);

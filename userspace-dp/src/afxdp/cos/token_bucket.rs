@@ -31,25 +31,74 @@ use crate::afxdp::{tx_frame_capacity, COS_EXACT_QUEUE_LEASE_BANK_BYTES};
 /// floor — see `cos_effective_burst_bytes`.
 pub(in crate::afxdp) const COS_MIN_BURST_BYTES: u64 = 64 * 1500;
 
-thread_local! {
-    /// 2-byte L1 thread-local per-queue CPU-saturation bitmask (bit `q` for
-    /// `queue_id` in `0..16`), updated once per 400 us window in `worker_loop`
-    /// only on edge transitions. Defaults to `0` so unit tests and simulators
-    /// are unchanged.
-    static WORKER_SATURATED_QUEUE_MASK: Cell<u16> = const { Cell::new(0) };
+/// #20223: Fixed-size (at most 4 entries — a queue is saturated only when it
+/// accounts for >= 25% of worker TX bytes) set of saturated
+/// `(egress_ifindex, queue_id)` pairs in L1 thread-local storage. Zero heap
+/// allocations, zero atomics, and zero cross-interface contamination across
+/// same-numbered queues on distinct interfaces.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::afxdp) struct SaturatedQueueSet {
+    len: u8,
+    entries: [(i32, u8); 4],
 }
 
-#[inline]
-pub(in crate::afxdp) fn set_worker_saturated_queue_mask(mask: u16) {
-    WORKER_SATURATED_QUEUE_MASK.with(|bits| bits.set(mask));
-}
+impl SaturatedQueueSet {
+    pub(in crate::afxdp) const EMPTY: Self = Self {
+        len: 0,
+        entries: [(0, 0); 4],
+    };
 
-#[inline]
-pub(in crate::afxdp) fn is_worker_queue_cpu_saturated(queue_id: u8) -> bool {
-    if queue_id >= 16 {
-        return false;
+    #[inline]
+    pub(in crate::afxdp) fn push(&mut self, ifindex: i32, queue_id: u8) {
+        let key = (ifindex, queue_id);
+        let n = usize::from(self.len);
+        for existing in &self.entries[..n] {
+            if *existing == key {
+                return;
+            }
+        }
+        if n < self.entries.len() {
+            self.entries[n] = key;
+            self.len += 1;
+        }
     }
-    (WORKER_SATURATED_QUEUE_MASK.with(Cell::get) & (1u16 << queue_id)) != 0
+
+    #[inline]
+    pub(in crate::afxdp) fn contains(&self, ifindex: i32, queue_id: u8) -> bool {
+        let n = usize::from(self.len);
+        if n == 0 {
+            return false;
+        }
+        let key = (ifindex, queue_id);
+        for existing in &self.entries[..n] {
+            if *existing == key {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(test)]
+    pub(in crate::afxdp) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+thread_local! {
+    /// #20223: L1 thread-local `(egress_ifindex, queue_id)` CPU-saturation set,
+    /// updated once per 400 us window in `worker_loop` only on edge
+    /// transitions. Defaults to empty so unit tests and simulators are unchanged.
+    static WORKER_SATURATED_QUEUES: Cell<SaturatedQueueSet> = const { Cell::new(SaturatedQueueSet::EMPTY) };
+}
+
+#[inline]
+pub(in crate::afxdp) fn set_worker_saturated_queues(set: SaturatedQueueSet) {
+    WORKER_SATURATED_QUEUES.with(|cell| cell.set(set));
+}
+
+#[inline]
+pub(in crate::afxdp) fn is_worker_iface_queue_cpu_saturated(ifindex: i32, queue_id: u8) -> bool {
+    WORKER_SATURATED_QUEUES.with(|cell| cell.get().contains(ifindex, queue_id))
 }
 
 /// Effective burst/buffer cap for a configured value (#16545).
@@ -217,7 +266,8 @@ fn acquire_via_lease(
             .as_mut()
             .map(|ff| u32::from(ff.recent_active_flows_at(now_ns)))
             .unwrap_or(0);
-        let cpu_saturated = is_worker_queue_cpu_saturated(queue.config.queue_id);
+        let cpu_saturated =
+            is_worker_iface_queue_cpu_saturated(queue.egress_ifindex, queue.config.queue_id);
         let (mut granted, mut cause, mut room, mut epoch_end_ns) = lease
             .acquire_v8_with_room_epoch_flows_and_cpu_sat(
                 worker_id,

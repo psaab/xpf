@@ -2845,7 +2845,7 @@ xpf-userspace-dp	afxdp::wg_uncovered_forward::tests::injected_frame_recycles_tx_
 xpf-userspace-dp	afxdp::worker::launch::tests::coordinator_publish_runtime_view_syncs_syn_cookie_gens_and_cache_19241
 xpf-userspace-dp	afxdp::worker::lifecycle::cos_rx_pacing_tests::cos_rx_poll_limits_caps_batches_and_frames_only_when_cos_active
 xpf-userspace-dp	afxdp::worker::lifecycle::lifecycle_revoked_flow_cache_7212_tests::revoked_session_flow_cache_slots_are_evicted_on_every_binding_7212
-xpf-userspace-dp	afxdp::worker::loop_body::cpu_sat::tests::cross_queue_v8under_non_contamination_and_exact_dominance
+xpf-userspace-dp	afxdp::worker::loop_body::cpu_sat::tests::cross_queue_and_cross_interface_non_contamination_20223
 xpf-userspace-dp	afxdp::worker::loop_body::expiry_shared_retire_10419_tests::seed_retirement_releases_the_coordinator_steering_claim_19147
 xpf-userspace-dp	afxdp::worker::loop_body::export_slice_cancel_19224_tests::coordinator_failure_paths_cancel_worker_export_19224
 xpf-userspace-dp	afxdp::worker::loop_body::export_slice_cancel_19224_tests::session_manager_idle_expiry_and_worker_cancel_sync_deterministic_19224

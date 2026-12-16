@@ -955,6 +955,7 @@ pub(in crate::afxdp) struct CoSQueueRuntime {
     pub(in crate::afxdp) queue_lease_v8: Option<Arc<SharedCoSQueueLease>>,
     /// #19311: worker-local `CosFillFrameLedger` handle (`Drop` lives in `cos/queue_ops/mod.rs`).
     pub(in crate::afxdp) fill_ledger: Option<std::rc::Rc<crate::afxdp::umem::CosFillFrameLedger>>,
+    pub(in crate::afxdp) egress_ifindex: i32,
 }
 
 impl CoSQueueRuntime {
