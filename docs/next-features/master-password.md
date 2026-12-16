@@ -9,15 +9,15 @@ Status: Implemented
 ## Current State
 - Parsed into `SystemConfig.MasterPassword`: `pkg/config/compiler.go`
 - Field exists in type model: `pkg/config/types.go`
-- `configstore` now encrypts active/candidate/rollback config trees at rest when configured: `pkg/configstore/db.go`, `pkg/configstore/crypto.go`
+- `configstore` AES-GCM seals `.configdb/active.json` and `.configdb/confirm.json` at rest under `.configdb/master.key` when configured: `pkg/configstore/db.go`, `pkg/configstore/crypto.go` (text rollback slots, `rescue.conf`, and archives stay owner-only `0600` cleartext by design, and candidate state is in memory only; see `pkg/configstore/README.md`)
 
 ## Problem
-Before this change, configuration accepted `master-password` with no runtime effect. xpf now uses the configured PRF to derive an at-rest encryption key from a node-local master key and encrypt persisted config trees.
+Before this change, configuration accepted `master-password` with no runtime effect. xpf now uses the configured PRF (defaulting to `sha256` whenever `system master-password` is present, `#16724`) to derive an at-rest encryption key from a node-local master key and AES-GCM seal `.configdb/active.json` and `.configdb/confirm.json`.
 
 ## Proposed Implementation Scope
 1. Treat `master-password` as the configstore encryption policy knob.
-2. Derive a per-node encryption key using the configured PRF plus a node-local master key.
-3. Encrypt persisted active/candidate/rollback trees instead of trying to maintain a hand-curated secret field list.
+2. Derive a per-node encryption key using the configured PRF (default `sha256`) plus a node-local master key.
+3. Seal persisted `.configdb/active.json` and `.configdb/confirm.json` instead of trying to maintain a hand-curated secret field list (text rollback slots, `rescue.conf`, and archives remain owner-only `0600` cleartext by design, and candidate state is held in memory only; see `pkg/configstore/README.md`).
 4. Preserve normal runtime config behavior after decrypting on load.
 
 ## Acceptance Criteria

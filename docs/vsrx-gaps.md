@@ -42,8 +42,10 @@ Last updated: 2026-02-13
 >   WPD-5 discard routes (`pkg/dhcp/commit.go`, `pkg/dhcp/renew.go`,
 >   `pkg/daemon/daemon_dhcpv6_pd_addr.go`, `pkg/daemon/daemon_flow.go`, #19359).
 > - **§11 + the 16-item "Parse-Only" summary:** primary/preferred address,
->   point-to-point, master-password, NTP threshold action, LAG/ae,
->   `log.mode`, reth/fabric — all now Done. The **only survivor** of that
+>   point-to-point, NTP threshold action, LAG/ae,
+>   `log.mode`, reth/fabric — all now wired/updated (`master-password` is
+>   **Partial**: seals `.configdb/active.json` and `confirm.json` only; see
+>   row below and `pkg/configstore/README.md`). The **only survivor** of that
 >   parse-only list is `system license autoupdate url`
 >   (`types_system.go:45` `LicenseAutoUpdate`, parsed but not runtime-wired).
 
@@ -272,7 +274,7 @@ Last updated: 2026-02-13
 | **MACsec** | Layer 2 encryption (802.1AE) | Complex | No |
 | **Primary/Preferred Address** | Interface address selection for sourcing traffic | Simple | Yes — `PrimaryAddress`/`PreferredAddress` parsed, not wired |
 | **Point-to-Point Interfaces** | Unnumbered/point-to-point link config | Simple | No — wired for OSPFv2 (`ip ospf network point-to-point`, #14138), OSPFv3 (`ipv6 ospf6 network <type>`, #19365), and IS-IS (`isis network point-to-point` on non-loopback circuits, #19365), plus protocol-level `ospf3 ... interface-type` and `isis interface ... point-to-point` |
-| **Master Password** | Encrypted password storage with master key | Simple | Yes — `MasterPassword` parsed, not wired |
+| **Master Password** | Encrypted password storage with master key | Simple | Partial — presence of `system master-password` (optional `pseudorandom-function`, default `sha256`, `#16724`) seals `.configdb/active.json` and `.configdb/confirm.json` under `.configdb/master.key`; text rollback slots, `rescue.conf`, and archives stay owner-only `0600` cleartext by design, and candidate state is in memory only (see `pkg/configstore/README.md`). |
 | **License Auto-Update** | Automatic license renewal from Juniper | Simple | Yes — `LicenseAutoUpdate` parsed, not wired |
 | **NTP Threshold Action** | Action when NTP offset exceeds threshold | Simple | Yes — `NTPThresholdAction` parsed, not wired |
 
@@ -284,7 +286,7 @@ These features exist in the xpf parser/AST but have NO runtime effect:
 
 1. `security.log.mode` — stream vs event mode (always stream)
 2. `security.pre-id-default-policy` — needs AppID engine
-3. `system.master-password` — encrypted storage
+3. ~~`system.master-password` — encrypted storage~~ (partial: seals `.configdb/active.json` and `.configdb/confirm.json` under `.configdb/master.key`; rollback text slots / `rescue.conf` / archives remain `0600` cleartext by design and candidate is in-memory; see `pkg/configstore/README.md`)
 4. `system.license.autoupdate.url` — license management
 5. `system.ntp.threshold.action` — NTP action on threshold exceed
 6. `interfaces.*.unit.*.family.inet.address.*.primary` — primary address selection

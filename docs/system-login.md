@@ -1512,7 +1512,9 @@ for the record format.
 **Factory-reset erasure (#4576) and DDNS local-only exit (#19369).** `zeroize` erases the xpf configuration
 **state** so the prior tenant's committed config + secrets are not reloaded on
 the next boot (RMA / resale / re-tenant). The wipe removes the `.configdb` SSOT
-(`active.json`, `candidate.json`, `rollback.N.json`) and **`master.key` first**
+(`active.json` and `confirm.json`, plus any legacy `candidate.json` or
+`rollback.N.json` files from older layouts; production holds candidate state in
+memory and rollback slots in `<config>.N` below) and **`master.key` first**
 (so an interrupted wipe cannot leave AES-GCM ciphertext behind next to the key
 that decrypts it), the numbered text rollback slots `<config>.N` (full config
 text with cleartext secret leaves — reloaded at boot by `loadRollbackHistory`),

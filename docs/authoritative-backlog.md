@@ -108,7 +108,7 @@ These are documented as implemented in `docs/phases.md` and should not remain in
   - stores real session `app_id` across eBPF and userspace dataplanes (DPDK retired #1525)
   - uses session `app_id` for CLI/gRPC session display and filtering
 - Pre-ID default policy logging for unknown-app sessions
-- `system master-password` at-rest encryption for active/candidate/rollback config trees using the configured PRF + node-local master key
+- `system master-password` at-rest AES-GCM sealing for `.configdb/active.json` and `.configdb/confirm.json` using the configured PRF + node-local `.configdb/master.key` (text rollback slots, `rescue.conf`, and archives remain owner-only `0600` cleartext by design, and candidate state is in memory only; see `pkg/configstore/README.md`)
 - Sprint CC-18: Junos IKE/IPsec compatibility items now merged on `master`:
   - gateway `local-certificate` / pubkey auth generation
   - `traffic-selector` support

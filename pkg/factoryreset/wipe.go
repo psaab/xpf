@@ -62,8 +62,11 @@ const (
 // The artifacts removed (configBase is the config file's base name, e.g.
 // "xpf.conf", used to recognize the numbered text rollback slots):
 //   - .configdb/master.key      — the AES-GCM key that decrypts an encrypted DB
-//   - .configdb/                — the SSOT: active.json, candidate.json,
-//     rollback.N.json (Store.Load reloads active.json on next boot)
+//   - .configdb/                — the SSOT: active.json and confirm.json
+//     (Store.Load reloads active.json on next boot; any legacy candidate.json
+//     or rollback.N.json files are also removed by wiping the directory, though
+//     production holds candidate state in memory and stores rollback slots in
+//     <configBase>.<N> below)
 //   - <configBase>              — the LIVE config file, matched by EXACT name
 //     (#5768) so a non-".conf" -config base (e.g. site.cfg) is erased too and a
 //     broad `*.conf` glob no longer catches unowned siblings
