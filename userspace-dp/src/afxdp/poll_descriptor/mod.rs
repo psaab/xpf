@@ -3151,7 +3151,9 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 // Single relaxed atomic gate: zero overhead when 0 VIPs
                 // are configured. Runs only for non-fragmented, non-held,
                 // non-injected packets that passed pre-screen filter and
-                // SYN-cookie checks.
+                // SYN-cookie checks. #19975: SYN-cookie ACK deferral runs
+                // lazily inside `stage_lb_intercept` ONLY after a VIP match
+                // on an uncached non-SYN TCP ACK.
                 if worker_ctx
                     .forwarding
                     .lb
@@ -3181,6 +3183,11 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         ingress_zone_override,
                         fabric_arrival_zone,
                         tunnel_outer_filter_accepted,
+                        Some(lb_stage::LbSynCookieScreen {
+                            screen,
+                            logical_ingress_ifindex,
+                            ambiguous_zone,
+                        }),
                         now_ns,
                         now_secs,
                         &batch_ha,

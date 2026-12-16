@@ -68,6 +68,25 @@ impl LbStageHarness {
         forwarding
             .ifindex_to_name
             .insert(egress_ifindex, "ge-0/0/1.200".into());
+        forwarding.ifindex_to_zone_id.insert(ingress_ifindex, 1);
+        forwarding.ifindex_to_zone_id.insert(egress_ifindex, 2);
+        forwarding.zone_id_to_name.insert(1, "untrust".into());
+        forwarding.zone_id_to_name.insert(2, "dmz".into());
+        forwarding.zone_name_to_id.insert("untrust".into(), 1);
+        forwarding.zone_name_to_id.insert("dmz".into(), 2);
+        forwarding.policy = crate::policy::parse_policy_state(
+            "deny",
+            &[crate::protocol::PolicyRuleSnapshot {
+                rule_id: "1".into(),
+                policy_id: 1,
+                name: "allow-vip".into(),
+                from_zone: "untrust".into(),
+                to_zone: "dmz".into(),
+                action: "permit".into(),
+                ..Default::default()
+            }],
+            &forwarding.zone_name_to_id,
+        );
         forwarding.connected_v4.push(ConnectedRouteV4 {
             prefix: PrefixV4::from_net(ipnet::Ipv4Net::new(Ipv4Addr::new(10, 0, 1, 0), 24).unwrap()),
             host: Ipv4Addr::new(10, 0, 1, 1),
@@ -284,7 +303,8 @@ fn lb_stage_standby_rg_drops_cleanly_without_mutating_state() {
         &flow,
         None,
         None,
-        true,
+        false,
+        None,
         1_000_000,
         100,
         &batch_ha,
@@ -341,7 +361,8 @@ fn lb_stage_missing_neighbor_drops_without_mutating_state_or_transmitting() {
         &flow,
         None,
         None,
-        true,
+        false,
+        None,
         1_000_000,
         100,
         &batch_ha,
@@ -394,7 +415,8 @@ fn lb_stage_martian_source_rejected_and_cross_vlan_decap_owned_and_mtu_ptb_work(
         &mflow,
         None,
         None,
-        true,
+        false,
+        None,
         1_000_000,
         100,
         &batch_ha,
@@ -429,7 +451,8 @@ fn lb_stage_martian_source_rejected_and_cross_vlan_decap_owned_and_mtu_ptb_work(
         &flow,
         None,
         None,
-        true,
+        false,
+        None,
         2_000_000,
         100,
         &batch_ha,
@@ -483,7 +506,8 @@ fn lb_stage_martian_source_rejected_and_cross_vlan_decap_owned_and_mtu_ptb_work(
         &big_flow,
         None,
         None,
-        true,
+        false,
+        None,
         3_000_000,
         100,
         &batch_ha2,
@@ -502,3 +526,6 @@ fn lb_stage_martian_source_rejected_and_cross_vlan_decap_owned_and_mtu_ptb_work(
         _ => panic!("expected Prebuilt ICMP PTB"),
     }
 }
+
+#[path = "lb_stage_regressions_tests.rs"]
+mod regressions;

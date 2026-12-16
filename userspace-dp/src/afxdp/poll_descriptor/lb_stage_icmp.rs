@@ -62,9 +62,39 @@ pub(super) fn try_handle_lb_icmp_v4(
         scratch.scratch_recycle.push(desc.addr);
         return true;
     }
-    if plan.redundancy_group > 0 && !batch_ha.is_forwarding_active(plan.redundancy_group, now_secs)
-    {
-        scratch.scratch_recycle.push(desc.addr);
+    let ingress_ha = resolve_lb_ha_meta(
+        worker_ctx.forwarding,
+        meta,
+        ingress_zone_override,
+        fabric_arrival_zone,
+        0,
+        0,
+    );
+    if let Some(gate_out) = lb_vip_rg_gate(
+        worker_ctx.forwarding,
+        batch_ha,
+        now_secs,
+        plan.redundancy_group,
+        ingress_ha.ingress_ifindex,
+        ingress_ha.ingress_zone,
+        fabric_arrival_zone.is_some(),
+    ) {
+        match gate_out {
+            LbEgressOutcome::FabricRedirect { resolution } => {
+                queue_lb_fabric_redirect(
+                    scratch,
+                    binding_index,
+                    desc,
+                    meta,
+                    flow,
+                    resolution,
+                    owned_packet_frame,
+                    overlap_admissions,
+                    worker_ctx,
+                );
+            }
+            _ => scratch.scratch_recycle.push(desc.addr),
+        }
         return true;
     }
     let Some(res) = resolve_lb_fib_in_domain(
@@ -86,6 +116,8 @@ pub(super) fn try_handle_lb_icmp_v4(
         plan.egress_ifindex,
         plan.backend_mac,
         IpAddr::V4(plan.backend_ip),
+        ingress_ha.ingress_zone,
+        fabric_arrival_zone.is_some(),
     ) {
         LbEgressOutcome::Ready {
             tx_ifindex,
@@ -95,6 +127,20 @@ pub(super) fn try_handle_lb_icmp_v4(
             mtu,
             resolution,
         } => (tx_ifindex, dst_mac, src_mac, tx_vlan_id, mtu, resolution),
+        LbEgressOutcome::FabricRedirect { resolution } => {
+            queue_lb_fabric_redirect(
+                scratch,
+                binding_index,
+                desc,
+                meta,
+                flow,
+                resolution,
+                owned_packet_frame,
+                overlap_admissions,
+                worker_ctx,
+            );
+            return true;
+        }
         LbEgressOutcome::MissingNeighbor {
             egress_ifindex,
             next_hop,
@@ -170,6 +216,40 @@ pub(super) fn try_handle_lb_icmp_v4(
         return true;
     }
 
+    let wire_key = SessionKey {
+        addr_family: libc::AF_INET as u8,
+        protocol: flow.forward_key.protocol,
+        src_ip: flow.src_ip,
+        dst_ip: if plan.mode == LbMode::Dnat {
+            IpAddr::V4(plan.backend_ip)
+        } else {
+            flow.dst_ip
+        },
+        src_port: flow.forward_key.src_port,
+        dst_port: flow.forward_key.dst_port,
+        discriminator: flow.forward_key.discriminator,
+        routing_domain,
+    };
+    let Some((cos_queue_id, dscp_rewrite)) = resolve_lb_egress_tx_selection(
+        worker_ctx,
+        tx_pipeline,
+        counters,
+        packet_frame,
+        meta,
+        flow,
+        &wire_key,
+        eff_res.egress_ifindex,
+        ingress_ha.ingress_ifindex,
+        now_ns,
+    ) else {
+        redirect_pool::recycle(wire);
+        scratch.scratch_recycle.push(desc.addr);
+        return true;
+    };
+    if let Some(dscp) = dscp_rewrite {
+        let _ = crate::afxdp::frame::apply_dscp_rewrite_to_frame(&mut wire.buf, dscp);
+    }
+
     let wire_len = wire.buf.len();
     let pooled = redirect_pool::PooledBuffer::new(wire.buf, wire_len);
     let ingress_source = match owned_packet_frame.take() {
@@ -186,6 +266,8 @@ pub(super) fn try_handle_lb_icmp_v4(
         pooled,
         ingress_source,
         overlap_admissions.take(),
+        cos_queue_id,
+        dscp_rewrite,
         worker_ctx,
     );
     true
@@ -247,9 +329,39 @@ pub(super) fn try_handle_lb_icmp_v6(
         scratch.scratch_recycle.push(desc.addr);
         return true;
     }
-    if plan.redundancy_group > 0 && !batch_ha.is_forwarding_active(plan.redundancy_group, now_secs)
-    {
-        scratch.scratch_recycle.push(desc.addr);
+    let ingress_ha = resolve_lb_ha_meta(
+        worker_ctx.forwarding,
+        meta,
+        ingress_zone_override,
+        fabric_arrival_zone,
+        0,
+        0,
+    );
+    if let Some(gate_out) = lb_vip_rg_gate(
+        worker_ctx.forwarding,
+        batch_ha,
+        now_secs,
+        plan.redundancy_group,
+        ingress_ha.ingress_ifindex,
+        ingress_ha.ingress_zone,
+        fabric_arrival_zone.is_some(),
+    ) {
+        match gate_out {
+            LbEgressOutcome::FabricRedirect { resolution } => {
+                queue_lb_fabric_redirect(
+                    scratch,
+                    binding_index,
+                    desc,
+                    meta,
+                    flow,
+                    resolution,
+                    owned_packet_frame,
+                    overlap_admissions,
+                    worker_ctx,
+                );
+            }
+            _ => scratch.scratch_recycle.push(desc.addr),
+        }
         return true;
     }
     let Some(res) = resolve_lb_fib_in_domain(
@@ -271,6 +383,8 @@ pub(super) fn try_handle_lb_icmp_v6(
         plan.egress_ifindex,
         plan.backend_mac,
         IpAddr::V6(plan.backend_ip),
+        ingress_ha.ingress_zone,
+        fabric_arrival_zone.is_some(),
     ) {
         LbEgressOutcome::Ready {
             tx_ifindex,
@@ -280,6 +394,20 @@ pub(super) fn try_handle_lb_icmp_v6(
             mtu,
             resolution,
         } => (tx_ifindex, dst_mac, src_mac, tx_vlan_id, mtu, resolution),
+        LbEgressOutcome::FabricRedirect { resolution } => {
+            queue_lb_fabric_redirect(
+                scratch,
+                binding_index,
+                desc,
+                meta,
+                flow,
+                resolution,
+                owned_packet_frame,
+                overlap_admissions,
+                worker_ctx,
+            );
+            return true;
+        }
         LbEgressOutcome::MissingNeighbor {
             egress_ifindex,
             next_hop,
@@ -355,6 +483,40 @@ pub(super) fn try_handle_lb_icmp_v6(
         return true;
     }
 
+    let wire_key = SessionKey {
+        addr_family: libc::AF_INET6 as u8,
+        protocol: flow.forward_key.protocol,
+        src_ip: flow.src_ip,
+        dst_ip: if plan.mode == LbMode::Dnat {
+            IpAddr::V6(plan.backend_ip)
+        } else {
+            flow.dst_ip
+        },
+        src_port: flow.forward_key.src_port,
+        dst_port: flow.forward_key.dst_port,
+        discriminator: flow.forward_key.discriminator,
+        routing_domain,
+    };
+    let Some((cos_queue_id, dscp_rewrite)) = resolve_lb_egress_tx_selection(
+        worker_ctx,
+        tx_pipeline,
+        counters,
+        packet_frame,
+        meta,
+        flow,
+        &wire_key,
+        eff_res.egress_ifindex,
+        ingress_ha.ingress_ifindex,
+        now_ns,
+    ) else {
+        redirect_pool::recycle(wire);
+        scratch.scratch_recycle.push(desc.addr);
+        return true;
+    };
+    if let Some(dscp) = dscp_rewrite {
+        let _ = crate::afxdp::frame::apply_dscp_rewrite_to_frame(&mut wire.buf, dscp);
+    }
+
     let wire_len = wire.buf.len();
     let pooled = redirect_pool::PooledBuffer::new(wire.buf, wire_len);
     let ingress_source = match owned_packet_frame.take() {
@@ -371,6 +533,8 @@ pub(super) fn try_handle_lb_icmp_v6(
         pooled,
         ingress_source,
         overlap_admissions.take(),
+        cos_queue_id,
+        dscp_rewrite,
         worker_ctx,
     );
     true

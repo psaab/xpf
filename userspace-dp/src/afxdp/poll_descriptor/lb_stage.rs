@@ -5,73 +5,34 @@
 //!
 //! Security, HA, and HPC invariants enforced here:
 //! - Never intercepts packets denied by stateless input filters, pending SYN
-//!   cookie challenges, IP fragments, martians/loopback/multicast, or held
-//!   generation passes.
+//!   cookie challenges, unestablished returning SYN-cookie ACKs (#19975),
+//!   IP fragments, martians/loopback/multicast, or held generation passes.
 //! - Runs `evaluate_non_pbr_input_filter` on matched VIP / DNAT-reverse traffic
 //!   before mutating any LB state or forwarding.
+//! - Enforces zone security-policy evaluation + RT_FLOW logging on forward VIP
+//!   traffic before committing LB/DNAT state (#19974).
 //! - Enforces VRF / routing-domain isolation for VIP lookup, flow cache, DNAT
 //!   reverse store, and FIB resolution (`native_route_table_for_flow_target`).
-//! - Checks HA active status, FIB `ForwardingDisposition`, egress RG ownership,
-//!   and valid non-zero `src_mac`/`dst_mac` BEFORE mutating flow cache, DNAT
-//!   store, or per-backend counters.
-//! - Standby RG VIP hits drop cleanly without falling through to local host
-//!   delivery (preventing standby TCP RSTs on `lo0` VIPs).
-//! - Missing neighbor MAC triggers budgeted neighbor resolution and drops cleanly
-//!   (never transmitting frames with ingress or zeroed MACs).
-//! - Uses pooled buffers (`redirect_pool`) for zero-alloc warmed-path packet
-//!   rewrites, rewrites 802.1Q VLAN tags across all modes, emits ICMP PTB /
-//!   Frag-Needed on `MtuExceeded` and ICMP Time Exceeded on `TtlExpired`, and
-//!   preserves `PrebuiltTransitIngress::Owned` + `overlap_admissions`.
+//! - Checks HA active status, FIB `ForwardingDisposition`, egress RG ownership
+//!   (with split-RG fabric redirect before node-local commit, #20172), and valid
+//!   non-zero `src_mac`/`dst_mac` BEFORE mutating LB state.
+//! - Checks egress MTU across ALL LB modes and directions (#20105) with shared
+//!   PTB suppression, per-zone/source rate limiting, and output classification (#20104).
+//! - Resolves egress interface output filters, CoS queues, and DSCP rewrites
+//!   on the post-translation wire tuple before committing LB state (#20033).
 
 use super::batch_memo::BatchHaTable;
 use super::transit_source_class_drop;
 use super::worker::WorkerScratch;
 use super::*;
 use crate::afxdp::cos::redirect_pool;
+use crate::afxdp::forwarding::effective_routing_domain_for_flow;
 use crate::afxdp::neighbor_probe_budget::NeighborProbeBudget;
-use crate::afxdp::forwarding::{
-    NativeRouteTable, effective_routing_domain_for_flow, native_route_table_for_flow_target,
-};
 use crate::lb::packet::{
     LbPacketError, copy_frame_with_egress_l2_into, encap_dsr_ipip_v4_into, encap_dsr_ipip_v6_into,
     rewrite_dnat_v4, rewrite_dnat_v6_at, rewrite_dsr_l2, tcp_flags_at, validated_l3_len,
 };
 use crate::lb::{LbMode, WorkerLbFlowCache};
-use std::net::IpAddr;
-
-#[inline]
-fn is_martian_lb_addr(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_multicast()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-        }
-        IpAddr::V6(v6) => v6.is_loopback() || v6.is_multicast() || v6.is_unspecified(),
-    }
-}
-
-#[inline]
-fn is_nonzero_mac(mac: [u8; 6]) -> bool {
-    mac != [0u8; 6]
-}
-
-enum LbEgressOutcome {
-    Ready {
-        tx_ifindex: i32,
-        dst_mac: [u8; 6],
-        src_mac: [u8; 6],
-        tx_vlan_id: u16,
-        mtu: u16,
-        resolution: ForwardingResolution,
-    },
-    MissingNeighbor {
-        egress_ifindex: i32,
-        next_hop: IpAddr,
-    },
-    Drop,
-}
 
 #[inline]
 fn resolve_lb_fib_in_domain(
@@ -106,148 +67,11 @@ fn resolve_lb_fib_in_domain(
         NativeRouteTable::Unresolvable { .. } => None,
     }
 }
-
-#[inline]
-fn resolve_egress_for_lb(
-    forwarding: &ForwardingState,
-    batch_ha: &BatchHaTable<'_>,
-    now_secs: u64,
-    res: ForwardingResolution,
-    override_ifindex: i32,
-    static_backend_mac: Option<[u8; 6]>,
-    target_ip: IpAddr,
-) -> LbEgressOutcome {
-    let valid_static_mac = static_backend_mac.filter(|m| is_nonzero_mac(*m));
-
-    if override_ifindex > 0 {
-        let Some(egress) = forwarding.egress.get(&override_ifindex) else {
-            return LbEgressOutcome::Drop;
-        };
-        if egress.redundancy_group > 0
-            && !batch_ha.is_forwarding_active(egress.redundancy_group, now_secs)
-        {
-            return LbEgressOutcome::Drop;
-        }
-        let tx_ifindex = resolve_tx_binding_ifindex(forwarding, override_ifindex);
-        if tx_ifindex <= 0 || !is_nonzero_mac(egress.src_mac) {
-            return LbEgressOutcome::Drop;
-        }
-        let dst_mac = valid_static_mac.or_else(|| {
-            if res.egress_ifindex == override_ifindex {
-                res.neighbor_mac.filter(|m| is_nonzero_mac(*m))
-            } else {
-                None
-            }
-        });
-        let Some(dst_mac) = dst_mac else {
-            return LbEgressOutcome::MissingNeighbor {
-                egress_ifindex: override_ifindex,
-                next_hop: target_ip,
-            };
-        };
-        let route_mtu = if res.egress_ifindex == override_ifindex {
-            res.route_mtu
-        } else {
-            0
-        };
-        let mtu = combine_mtu(egress.mtu as u32, route_mtu);
-        let mut eff_res = res;
-        eff_res.disposition = ForwardingDisposition::ForwardCandidate;
-        eff_res.egress_ifindex = override_ifindex;
-        eff_res.tx_ifindex = tx_ifindex;
-        eff_res.tx_vlan_id = egress.vlan_id;
-        eff_res.src_mac = Some(egress.src_mac);
-        eff_res.neighbor_mac = Some(dst_mac);
-        return LbEgressOutcome::Ready {
-            tx_ifindex,
-            dst_mac,
-            src_mac: egress.src_mac,
-            tx_vlan_id: egress.vlan_id,
-            mtu,
-            resolution: eff_res,
-        };
-    }
-
-    match res.disposition {
-        ForwardingDisposition::ForwardCandidate => {}
-        ForwardingDisposition::MissingNeighbor => {
-            if valid_static_mac.is_none() {
-                let nh = res.next_hop.unwrap_or(target_ip);
-                return if res.egress_ifindex > 0 {
-                    LbEgressOutcome::MissingNeighbor {
-                        egress_ifindex: res.egress_ifindex,
-                        next_hop: nh,
-                    }
-                } else {
-                    LbEgressOutcome::Drop
-                };
-            }
-        }
-        ForwardingDisposition::HAInactive
-        | ForwardingDisposition::ClusterTerminalHAInactive
-        | ForwardingDisposition::FabricRedirect
-        | ForwardingDisposition::NoRoute
-        | ForwardingDisposition::DiscardRoute
-        | ForwardingDisposition::LocalDelivery
-        | _ => return LbEgressOutcome::Drop,
-    }
-
-    if let Some(egress) = forwarding.egress.get(&res.egress_ifindex)
-        && egress.redundancy_group > 0
-        && !batch_ha.is_forwarding_active(egress.redundancy_group, now_secs)
-    {
-        return LbEgressOutcome::Drop;
-    }
-
-    let tx_ifindex = if res.tx_ifindex > 0 {
-        res.tx_ifindex
-    } else {
-        resolve_tx_binding_ifindex(forwarding, res.egress_ifindex)
-    };
-    if tx_ifindex <= 0 {
-        return LbEgressOutcome::Drop;
-    }
-
-    let src_mac = res
-        .src_mac
-        .or_else(|| forwarding.egress.get(&res.egress_ifindex).map(|e| e.src_mac))
-        .filter(|m| is_nonzero_mac(*m));
-    let Some(src_mac) = src_mac else {
-        return LbEgressOutcome::Drop;
-    };
-
-    let dst_mac = valid_static_mac.or_else(|| res.neighbor_mac.filter(|m| is_nonzero_mac(*m)));
-    let Some(dst_mac) = dst_mac else {
-        let nh = res.next_hop.unwrap_or(target_ip);
-        return if res.egress_ifindex > 0 {
-            LbEgressOutcome::MissingNeighbor {
-                egress_ifindex: res.egress_ifindex,
-                next_hop: nh,
-            }
-        } else {
-            LbEgressOutcome::Drop
-        };
-    };
-
-    let mtu = effective_egress_mtu(forwarding, res);
-    let mut eff_res = res;
-    eff_res.disposition = ForwardingDisposition::ForwardCandidate;
-    eff_res.tx_ifindex = tx_ifindex;
-    eff_res.src_mac = Some(src_mac);
-    eff_res.neighbor_mac = Some(dst_mac);
-    LbEgressOutcome::Ready {
-        tx_ifindex,
-        dst_mac,
-        src_mac,
-        tx_vlan_id: res.tx_vlan_id,
-        mtu,
-        resolution: eff_res,
-    }
-}
-
+use std::net::IpAddr;
 
 #[path = "lb_stage_helpers.rs"]
 mod helpers;
+pub(in crate::afxdp) use helpers::LbSynCookieScreen;
 use helpers::*;
 
 /// Attempt to handle `packet_frame` in the Maglev L4 load balancer.
@@ -276,6 +100,7 @@ pub(super) fn stage_lb_intercept(
     ingress_zone_override: Option<u32>,
     fabric_arrival_zone: Option<u32>,
     tunnel_outer_filter_accepted: bool,
+    mut syn_cookie_screen: Option<LbSynCookieScreen<'_>>,
     now_ns: u64,
     now_secs: u64,
     batch_ha: &BatchHaTable<'_>,
@@ -319,6 +144,15 @@ pub(super) fn stage_lb_intercept(
         meta.ingress_vlan_id,
         fabric_arrival_zone,
     );
+    let already_fabric_ingress = fabric_arrival_zone.is_some();
+    let ingress_ha = resolve_lb_ha_meta(
+        worker_ctx.forwarding,
+        meta,
+        ingress_zone_override,
+        fabric_arrival_zone,
+        0,
+        0,
+    );
     let guard = lb.load_table();
 
     match (flow.src_ip, flow.dst_ip) {
@@ -338,6 +172,24 @@ pub(super) fn stage_lb_intercept(
                     now_ns,
                 )
             {
+                // #19975: never intercept an unestablished returning SYN-cookie ACK
+                // before `stage_screen_syn_cookie_ack_on_session_miss` validates it
+                // (computed lazily ONLY after VIP match on uncached non-SYN TCP ACKs).
+                if !plan.from_cache
+                    && should_defer_lb_syn_cookie_ack(
+                        &mut syn_cookie_screen,
+                        worker_ctx,
+                        packet_frame,
+                        l4_off,
+                        proto,
+                        tcp_flags,
+                        flow,
+                        ingress_zone_override,
+                        now_secs,
+                    )
+                {
+                    return false;
+                }
                 // Stateless input filter enforcement before any state mutation.
                 if !enforce_lb_input_filter(
                     worker_ctx,
@@ -353,12 +205,35 @@ pub(super) fn stage_lb_intercept(
                     scratch.scratch_recycle.push(desc.addr);
                     return true;
                 }
-                // Standby RG drops matched VIP traffic cleanly (never falls through
-                // to local host delivery where Linux would send TCP RSTs on lo0).
-                if plan.redundancy_group > 0
-                    && !batch_ha.is_forwarding_active(plan.redundancy_group, now_secs)
-                {
-                    scratch.scratch_recycle.push(desc.addr);
+                // #20172: Split-RG VIP gate — active RG proceeds, fabric-arriving
+                // split-RG bypasses VIP standby drop so `resolve_egress_for_lb`
+                // enforces local egress RG activity, active-ingress split-RG
+                // redirects across fabric, and pure standby drops cleanly.
+                if let Some(gate_out) = lb_vip_rg_gate(
+                    worker_ctx.forwarding,
+                    batch_ha,
+                    now_secs,
+                    plan.redundancy_group,
+                    ingress_ha.ingress_ifindex,
+                    ingress_ha.ingress_zone,
+                    already_fabric_ingress,
+                ) {
+                    match gate_out {
+                        LbEgressOutcome::FabricRedirect { resolution } => {
+                            queue_lb_fabric_redirect(
+                                scratch,
+                                binding_index,
+                                desc,
+                                meta,
+                                flow,
+                                resolution,
+                                owned_packet_frame,
+                                overlap_admissions,
+                                worker_ctx,
+                            );
+                        }
+                        _ => scratch.scratch_recycle.push(desc.addr),
+                    }
                     return true;
                 }
                 let Some(res) = resolve_lb_fib_in_domain(
@@ -381,6 +256,8 @@ pub(super) fn stage_lb_intercept(
                         plan.egress_ifindex,
                         plan.backend_mac,
                         IpAddr::V4(plan.backend_ip),
+                        ingress_ha.ingress_zone,
+                        already_fabric_ingress,
                     ) {
                         LbEgressOutcome::Ready {
                             tx_ifindex,
@@ -390,6 +267,20 @@ pub(super) fn stage_lb_intercept(
                             mtu,
                             resolution,
                         } => (tx_ifindex, dst_mac, src_mac, tx_vlan_id, mtu, resolution),
+                        LbEgressOutcome::FabricRedirect { resolution } => {
+                            queue_lb_fabric_redirect(
+                                scratch,
+                                binding_index,
+                                desc,
+                                meta,
+                                flow,
+                                resolution,
+                                owned_packet_frame,
+                                overlap_admissions,
+                                worker_ctx,
+                            );
+                            return true;
+                        }
                         LbEgressOutcome::MissingNeighbor {
                             egress_ifindex,
                             next_hop,
@@ -419,12 +310,14 @@ pub(super) fn stage_lb_intercept(
                             err,
                             false,
                             0,
+                            ingress_ha.ingress_zone,
                             scratch,
                             binding_index,
                             desc,
                             packet_frame,
                             meta,
                             flow,
+                            now_ns,
                             now_secs,
                             counters,
                             worker_ctx,
@@ -437,18 +330,126 @@ pub(super) fn stage_lb_intercept(
                         LbPacketError::TtlExpired,
                         false,
                         0,
+                        ingress_ha.ingress_zone,
                         scratch,
                         binding_index,
                         desc,
                         packet_frame,
                         meta,
                         flow,
+                        now_ns,
                         now_secs,
                         counters,
                         worker_ctx,
                     );
                     return true;
                 }
+                // #20105: enforce egress MTU across ALL forward modes (including
+                // DSR-Encap outer overhead) BEFORE zone policy / output filter / commit.
+                let mtu_res = if plan.mode == LbMode::DsrEncap {
+                    check_lb_dsr_encap_mtu(l3_len, 20, mtu)
+                } else {
+                    check_lb_egress_mtu(packet_frame, l3_off, l3_len, false, mtu)
+                };
+                if let Err(err) = mtu_res {
+                    let encap_oh = if plan.mode == LbMode::DsrEncap { 20 } else { 0 };
+                    handle_lb_packet_error(
+                        err,
+                        false,
+                        encap_oh,
+                        ingress_ha.ingress_zone,
+                        scratch,
+                        binding_index,
+                        desc,
+                        packet_frame,
+                        meta,
+                        flow,
+                        now_ns,
+                        now_secs,
+                        counters,
+                        worker_ctx,
+                    );
+                    return true;
+                }
+
+                let ha_meta = resolve_lb_ha_meta(
+                    worker_ctx.forwarding,
+                    meta,
+                    ingress_zone_override,
+                    fabric_arrival_zone,
+                    eff_res.egress_ifindex,
+                    tx_ifindex,
+                );
+                // #19974: zone security policy admission BEFORE committing LB/DNAT state.
+                let policy_dst_ip = if plan.mode == LbMode::Dnat {
+                    IpAddr::V4(plan.backend_ip)
+                } else {
+                    flow.dst_ip
+                };
+                let policy_dst_port = if plan.mode == LbMode::Dnat && plan.target_port != 0 {
+                    plan.target_port
+                } else {
+                    flow.forward_key.dst_port
+                };
+                let nat_for_log = if plan.mode == LbMode::Dnat {
+                    crate::nat::NatDecision {
+                        rewrite_src: plan.snat_source.map(IpAddr::V4),
+                        rewrite_dst: Some(IpAddr::V4(plan.backend_ip)),
+                        rewrite_dst_port: (plan.target_port != 0).then_some(plan.target_port),
+                        ..Default::default()
+                    }
+                } else {
+                    crate::nat::NatDecision::default()
+                };
+                let Some(policy_admission) = enforce_lb_zone_policy(
+                    worker_ctx,
+                    tx_pipeline,
+                    counters,
+                    packet_frame,
+                    meta,
+                    flow,
+                    ha_meta,
+                    policy_dst_ip,
+                    policy_dst_port,
+                    &nat_for_log,
+                    plan.redundancy_group,
+                    l3_len,
+                    !plan.from_cache,
+                    now_ns,
+                ) else {
+                    scratch.scratch_recycle.push(desc.addr);
+                    return true;
+                };
+                // #20033: egress output filter + CoS classification BEFORE commit.
+                let wire_key = SessionKey {
+                    addr_family: libc::AF_INET as u8,
+                    protocol: proto,
+                    src_ip: if plan.mode == LbMode::Dnat {
+                        plan.snat_source.map_or(flow.src_ip, IpAddr::V4)
+                    } else {
+                        flow.src_ip
+                    },
+                    dst_ip: policy_dst_ip,
+                    src_port: flow.forward_key.src_port,
+                    dst_port: policy_dst_port,
+                    discriminator: flow.forward_key.discriminator,
+                    routing_domain,
+                };
+                let Some((cos_queue_id, dscp_rewrite)) = resolve_lb_egress_tx_selection(
+                    worker_ctx,
+                    tx_pipeline,
+                    counters,
+                    packet_frame,
+                    meta,
+                    flow,
+                    &wire_key,
+                    eff_res.egress_ifindex,
+                    ha_meta.ingress_ifindex,
+                    now_ns,
+                ) else {
+                    scratch.scratch_recycle.push(desc.addr);
+                    return true;
+                };
 
                 let mut wire = redirect_pool::checkout_with_capacity(UMEM_FRAME_SIZE as usize);
                 match plan.mode {
@@ -472,12 +473,14 @@ pub(super) fn stage_lb_intercept(
                                 err,
                                 false,
                                 0,
+                                ingress_ha.ingress_zone,
                                 scratch,
                                 binding_index,
                                 desc,
                                 packet_frame,
                                 meta,
                                 flow,
+                                now_ns,
                                 now_secs,
                                 counters,
                                 worker_ctx,
@@ -500,6 +503,17 @@ pub(super) fn stage_lb_intercept(
                             redirect_pool::recycle(wire);
                             scratch.scratch_recycle.push(desc.addr);
                             return true;
+                        }
+                        if !plan.from_cache {
+                            emit_lb_dsr_session_create(
+                                worker_ctx,
+                                flow,
+                                ha_meta,
+                                plan.redundancy_group,
+                                policy_admission,
+                                eff_res,
+                                now_ns,
+                            );
                         }
                     }
                     LbMode::DsrEncap => {
@@ -525,12 +539,14 @@ pub(super) fn stage_lb_intercept(
                                 err,
                                 false,
                                 20,
+                                ingress_ha.ingress_zone,
                                 scratch,
                                 binding_index,
                                 desc,
                                 packet_frame,
                                 meta,
                                 flow,
+                                now_ns,
                                 now_secs,
                                 counters,
                                 worker_ctx,
@@ -554,6 +570,17 @@ pub(super) fn stage_lb_intercept(
                             scratch.scratch_recycle.push(desc.addr);
                             return true;
                         }
+                        if !plan.from_cache {
+                            emit_lb_dsr_session_create(
+                                worker_ctx,
+                                flow,
+                                ha_meta,
+                                plan.redundancy_group,
+                                policy_admission,
+                                eff_res,
+                                now_ns,
+                            );
+                        }
                     }
                     LbMode::Dnat => {
                         let new_l3_off = match copy_frame_with_egress_l2_into(
@@ -573,12 +600,14 @@ pub(super) fn stage_lb_intercept(
                                     err,
                                     false,
                                     0,
+                                    ingress_ha.ingress_zone,
                                     scratch,
                                     binding_index,
                                     desc,
                                     packet_frame,
                                     meta,
                                     flow,
+                                    now_ns,
                                     now_secs,
                                     counters,
                                     worker_ctx,
@@ -586,9 +615,6 @@ pub(super) fn stage_lb_intercept(
                                 return true;
                             }
                         };
-                        // Pre-validate IPv4 IHL, TTL > 1, and L4 checksum bounds BEFORE
-                        // committing DNAT/flow-cache/counters so truncated or TTL-expired
-                        // packets never pollute LB state (#19580).
                         let l4_csum_rel = if proto == crate::lb::PROTO_TCP { 16 } else { 6 };
                         let ihl = wire
                             .buf
@@ -612,26 +638,20 @@ pub(super) fn stage_lb_intercept(
                                 err,
                                 false,
                                 0,
+                                ingress_ha.ingress_zone,
                                 scratch,
                                 binding_index,
                                 desc,
                                 packet_frame,
                                 meta,
                                 flow,
+                                now_ns,
                                 now_secs,
                                 counters,
                                 worker_ctx,
                             );
                             return true;
                         }
-                        let ha_meta = resolve_lb_ha_meta(
-                            worker_ctx.forwarding,
-                            meta,
-                            ingress_zone_override,
-                            fabric_arrival_zone,
-                            eff_res.egress_ifindex,
-                            tx_ifindex,
-                        );
                         let Some(committed) = lb.commit_forward_v4(
                             table,
                             lb_flow_cache,
@@ -650,7 +670,7 @@ pub(super) fn stage_lb_intercept(
                         if let Some(es) = worker_ctx.event_stream {
                             lb.attach_event_stream_if_unset(es);
                             if let Some(rec) = committed.dnat_record
-                                && let Some(delta) = crate::lb::ha_sync::build_dnat_ha_delta_v4(
+                                && let Some(mut delta) = crate::lb::ha_sync::build_dnat_ha_delta_v4(
                                     &plan,
                                     rec,
                                     committed.translated_sport,
@@ -658,7 +678,12 @@ pub(super) fn stage_lb_intercept(
                                     now_ns,
                                 )
                             {
+                                delta.metadata.policy_id = policy_admission.policy_id;
+                                delta.metadata.log_session_init = policy_admission.log_session_init;
+                                delta.metadata.log_session_close =
+                                    policy_admission.log_session_close;
                                 es.push_delta(&delta, &worker_ctx.forwarding.zone_name_to_id);
+                                emit_lb_dnat_session_create_rt_flow(worker_ctx, es, flow, &delta);
                             }
                         }
                         let new_dport = (plan.target_port != 0).then_some(plan.target_port);
@@ -676,12 +701,14 @@ pub(super) fn stage_lb_intercept(
                                 err,
                                 false,
                                 0,
+                                ingress_ha.ingress_zone,
                                 scratch,
                                 binding_index,
                                 desc,
                                 packet_frame,
                                 meta,
                                 flow,
+                                now_ns,
                                 now_secs,
                                 counters,
                                 worker_ctx,
@@ -689,6 +716,9 @@ pub(super) fn stage_lb_intercept(
                             return true;
                         }
                     }
+                }
+                if let Some(dscp) = dscp_rewrite {
+                    let _ = crate::afxdp::frame::apply_dscp_rewrite_to_frame(&mut wire.buf, dscp);
                 }
 
                 let wire_len = wire.buf.len();
@@ -707,6 +737,8 @@ pub(super) fn stage_lb_intercept(
                     pooled,
                     ingress_source,
                     overlap_admissions.take(),
+                    cos_queue_id,
+                    dscp_rewrite,
                     worker_ctx,
                 );
                 return true;
@@ -737,10 +769,31 @@ pub(super) fn stage_lb_intercept(
                     scratch.scratch_recycle.push(desc.addr);
                     return true;
                 }
-                if rev.redundancy_group > 0
-                    && !batch_ha.is_forwarding_active(rev.redundancy_group, now_secs)
-                {
-                    scratch.scratch_recycle.push(desc.addr);
+                if let Some(gate_out) = lb_vip_rg_gate(
+                    worker_ctx.forwarding,
+                    batch_ha,
+                    now_secs,
+                    rev.redundancy_group,
+                    ingress_ha.ingress_ifindex,
+                    ingress_ha.ingress_zone,
+                    already_fabric_ingress,
+                ) {
+                    match gate_out {
+                        LbEgressOutcome::FabricRedirect { resolution } => {
+                            queue_lb_fabric_redirect(
+                                scratch,
+                                binding_index,
+                                desc,
+                                meta,
+                                flow,
+                                resolution,
+                                owned_packet_frame,
+                                overlap_admissions,
+                                worker_ctx,
+                            );
+                        }
+                        _ => scratch.scratch_recycle.push(desc.addr),
+                    }
                     return true;
                 }
                 let target_client = rev.orig_client_ip.unwrap_or(dst_v4);
@@ -755,7 +808,7 @@ pub(super) fn stage_lb_intercept(
                     scratch.scratch_recycle.push(desc.addr);
                     return true;
                 };
-                let (tx_ifindex, dst_mac, src_mac, tx_vlan_id, eff_res) =
+                let (tx_ifindex, dst_mac, src_mac, tx_vlan_id, mtu, eff_res) =
                     match resolve_egress_for_lb(
                         worker_ctx.forwarding,
                         batch_ha,
@@ -764,15 +817,31 @@ pub(super) fn stage_lb_intercept(
                         0,
                         None,
                         IpAddr::V4(target_client),
+                        ingress_ha.ingress_zone,
+                        already_fabric_ingress,
                     ) {
                         LbEgressOutcome::Ready {
                             tx_ifindex,
                             dst_mac,
                             src_mac,
                             tx_vlan_id,
+                            mtu,
                             resolution,
-                            ..
-                        } => (tx_ifindex, dst_mac, src_mac, tx_vlan_id, resolution),
+                        } => (tx_ifindex, dst_mac, src_mac, tx_vlan_id, mtu, resolution),
+                        LbEgressOutcome::FabricRedirect { resolution } => {
+                            queue_lb_fabric_redirect(
+                                scratch,
+                                binding_index,
+                                desc,
+                                meta,
+                                flow,
+                                resolution,
+                                owned_packet_frame,
+                                overlap_admissions,
+                                worker_ctx,
+                            );
+                            return true;
+                        }
                         LbEgressOutcome::MissingNeighbor {
                             egress_ifindex,
                             next_hop,
@@ -793,9 +862,97 @@ pub(super) fn stage_lb_intercept(
                             return true;
                         }
                     };
+                // #20105: validate length, TTL <= 1, and client-side egress MTU
+                // BEFORE output filter / CoS / commit on reverse DNAT replies.
+                let l3_len = match validated_l3_len(packet_frame, l3_off, false) {
+                    Ok(n) => n,
+                    Err(err) => {
+                        handle_lb_packet_error(
+                            err,
+                            false,
+                            0,
+                            ingress_ha.ingress_zone,
+                            scratch,
+                            binding_index,
+                            desc,
+                            packet_frame,
+                            meta,
+                            flow,
+                            now_ns,
+                            now_secs,
+                            counters,
+                            worker_ctx,
+                        );
+                        return true;
+                    }
+                };
+                if packet_frame[l3_off + 8] <= 1 {
+                    handle_lb_packet_error(
+                        LbPacketError::TtlExpired,
+                        false,
+                        0,
+                        ingress_ha.ingress_zone,
+                        scratch,
+                        binding_index,
+                        desc,
+                        packet_frame,
+                        meta,
+                        flow,
+                        now_ns,
+                        now_secs,
+                        counters,
+                        worker_ctx,
+                    );
+                    return true;
+                }
+                if let Err(err) = check_lb_egress_mtu(packet_frame, l3_off, l3_len, false, mtu) {
+                    handle_lb_packet_error(
+                        err,
+                        false,
+                        0,
+                        ingress_ha.ingress_zone,
+                        scratch,
+                        binding_index,
+                        desc,
+                        packet_frame,
+                        meta,
+                        flow,
+                        now_ns,
+                        now_secs,
+                        counters,
+                        worker_ctx,
+                    );
+                    return true;
+                }
+                // #20033: egress output filter + CoS classification on reverse reply.
+                let new_sport = (rev.vip_port != 0).then_some(rev.vip_port);
+                let wire_key = SessionKey {
+                    addr_family: libc::AF_INET as u8,
+                    protocol: proto,
+                    src_ip: IpAddr::V4(rev.vip_ip),
+                    dst_ip: IpAddr::V4(target_client),
+                    src_port: new_sport.unwrap_or(flow.forward_key.src_port),
+                    dst_port: rev.orig_client_port.unwrap_or(flow.forward_key.dst_port),
+                    discriminator: flow.forward_key.discriminator,
+                    routing_domain,
+                };
+                let Some((cos_queue_id, dscp_rewrite)) = resolve_lb_egress_tx_selection(
+                    worker_ctx,
+                    tx_pipeline,
+                    counters,
+                    packet_frame,
+                    meta,
+                    flow,
+                    &wire_key,
+                    eff_res.egress_ifindex,
+                    ingress_ha.ingress_ifindex,
+                    now_ns,
+                ) else {
+                    scratch.scratch_recycle.push(desc.addr);
+                    return true;
+                };
 
                 let mut wire = redirect_pool::checkout_with_capacity(UMEM_FRAME_SIZE as usize);
-                let new_sport = (rev.vip_port != 0).then_some(rev.vip_port);
                 let rw = copy_frame_with_egress_l2_into(
                     &mut wire.buf,
                     packet_frame,
@@ -823,17 +980,22 @@ pub(super) fn stage_lb_intercept(
                         err,
                         false,
                         0,
+                        ingress_ha.ingress_zone,
                         scratch,
                         binding_index,
                         desc,
                         packet_frame,
                         meta,
                         flow,
+                        now_ns,
                         now_secs,
                         counters,
                         worker_ctx,
                     );
                     return true;
+                }
+                if let Some(dscp) = dscp_rewrite {
+                    let _ = crate::afxdp::frame::apply_dscp_rewrite_to_frame(&mut wire.buf, dscp);
                 }
                 let (_, rev_delta) = lb.advance_reverse_dnat_v4(rev.receipt, tcp_flags, now_ns);
                 if let Some(es) = worker_ctx.event_stream {
@@ -858,6 +1020,8 @@ pub(super) fn stage_lb_intercept(
                     pooled,
                     ingress_source,
                     overlap_admissions.take(),
+                    cos_queue_id,
+                    dscp_rewrite,
                     worker_ctx,
                 );
                 return true;
@@ -898,584 +1062,47 @@ pub(super) fn stage_lb_intercept(
             }
             false
         }
-        (IpAddr::V6(src_v6), IpAddr::V6(dst_v6)) => {
-            // 1. Forward IPv6: client -> VIP (pure read-only plan first)
-            if let Some(table) = guard.as_deref()
-                && let Some(plan) = lb.plan_forward_v6(
-                    table,
-                    lb_flow_cache,
-                    routing_domain,
-                    src_v6,
-                    dst_v6,
-                    flow.forward_key.src_port,
-                    flow.forward_key.dst_port,
-                    proto,
-                    tcp_flags,
-                    now_ns,
-                )
-            {
-                if !enforce_lb_input_filter(
-                    worker_ctx,
-                    tx_pipeline,
-                    counters,
-                    packet_frame,
-                    meta,
-                    flow,
-                    ingress_zone_override,
-                    tunnel_outer_filter_accepted,
-                    now_ns,
-                ) {
-                    scratch.scratch_recycle.push(desc.addr);
-                    return true;
-                }
-                if plan.redundancy_group > 0
-                    && !batch_ha.is_forwarding_active(plan.redundancy_group, now_secs)
-                {
-                    scratch.scratch_recycle.push(desc.addr);
-                    return true;
-                }
-                let Some(res) = resolve_lb_fib_in_domain(
-                    worker_ctx.forwarding,
-                    worker_ctx.dynamic_neighbors,
-                    routing_domain,
-                    meta,
-                    fabric_arrival_zone,
-                    IpAddr::V6(plan.backend_ip),
-                ) else {
-                    scratch.scratch_recycle.push(desc.addr);
-                    return true;
-                };
-                let (tx_ifindex, dst_mac, src_mac, tx_vlan_id, mtu, eff_res) =
-                    match resolve_egress_for_lb(
-                        worker_ctx.forwarding,
-                        batch_ha,
-                        now_secs,
-                        res,
-                        plan.egress_ifindex,
-                        plan.backend_mac,
-                        IpAddr::V6(plan.backend_ip),
-                    ) {
-                        LbEgressOutcome::Ready {
-                            tx_ifindex,
-                            dst_mac,
-                            src_mac,
-                            tx_vlan_id,
-                            mtu,
-                            resolution,
-                        } => (tx_ifindex, dst_mac, src_mac, tx_vlan_id, mtu, resolution),
-                        LbEgressOutcome::MissingNeighbor {
-                            egress_ifindex,
-                            next_hop,
-                        } => {
-                            trigger_lb_neighbor_probe(
-                                neigh_probe_budget,
-                                resolver_throttle,
-                                worker_ctx,
-                                egress_ifindex,
-                                next_hop,
-                                now_ns,
-                            );
-                            scratch.scratch_recycle.push(desc.addr);
-                            return true;
-                        }
-                        LbEgressOutcome::Drop => {
-                            scratch.scratch_recycle.push(desc.addr);
-                            return true;
-                        }
-                    };
-
-                let l3_len = match validated_l3_len(packet_frame, l3_off, true) {
-                    Ok(n) => n,
-                    Err(err) => {
-                        handle_lb_packet_error(
-                            err,
-                            true,
-                            0,
-                            scratch,
-                            binding_index,
-                            desc,
-                            packet_frame,
-                            meta,
-                            flow,
-                            now_secs,
-                            counters,
-                            worker_ctx,
-                        );
-                        return true;
-                    }
-                };
-                if packet_frame[l3_off + 7] <= 1 {
-                    handle_lb_packet_error(
-                        LbPacketError::TtlExpired,
-                        true,
-                        0,
-                        scratch,
-                        binding_index,
-                        desc,
-                        packet_frame,
-                        meta,
-                        flow,
-                        now_secs,
-                        counters,
-                        worker_ctx,
-                    );
-                    return true;
-                }
-
-                let l4_rel = l4_off.saturating_sub(l3_off);
-                let mut wire = redirect_pool::checkout_with_capacity(UMEM_FRAME_SIZE as usize);
-                match plan.mode {
-                    LbMode::DsrL2 => {
-                        let rw = copy_frame_with_egress_l2_into(
-                            &mut wire.buf,
-                            packet_frame,
-                            l3_off,
-                            dst_mac,
-                            src_mac,
-                            tx_vlan_id,
-                            true,
-                            UMEM_FRAME_SIZE as usize,
-                        )
-                        .and_then(|(new_l3_off, _)| {
-                            rewrite_dsr_l2(&mut wire.buf, new_l3_off, dst_mac, src_mac, true)
-                        });
-                        if let Err(err) = rw {
-                            redirect_pool::recycle(wire);
-                            handle_lb_packet_error(
-                                err,
-                                true,
-                                0,
-                                scratch,
-                                binding_index,
-                                desc,
-                                packet_frame,
-                                meta,
-                                flow,
-                                now_secs,
-                                counters,
-                                worker_ctx,
-                            );
-                            return true;
-                        }
-                        if lb
-                            .commit_forward_v6(
-                                table,
-                                lb_flow_cache,
-                                &plan,
-                                worker_id,
-                                crate::lb::DnatHaMeta::default(),
-                                tcp_flags,
-                                l3_len as u64,
-                                now_ns,
-                            )
-                            .is_none()
-                        {
-                            redirect_pool::recycle(wire);
-                            scratch.scratch_recycle.push(desc.addr);
-                            return true;
-                        }
-                    }
-                    LbMode::DsrEncap => {
-                        let Some(encap_src) = plan.encap_source else {
-                            redirect_pool::recycle(wire);
-                            scratch.scratch_recycle.push(desc.addr);
-                            return true;
-                        };
-                        if let Err(err) = encap_dsr_ipip_v6_into(
-                            &mut wire.buf,
-                            packet_frame,
-                            l3_off,
-                            encap_src,
-                            plan.backend_ip,
-                            dst_mac,
-                            src_mac,
-                            tx_vlan_id,
-                            mtu,
-                            UMEM_FRAME_SIZE as usize,
-                        ) {
-                            redirect_pool::recycle(wire);
-                            handle_lb_packet_error(
-                                err,
-                                true,
-                                40,
-                                scratch,
-                                binding_index,
-                                desc,
-                                packet_frame,
-                                meta,
-                                flow,
-                                now_secs,
-                                counters,
-                                worker_ctx,
-                            );
-                            return true;
-                        }
-                        if lb
-                            .commit_forward_v6(
-                                table,
-                                lb_flow_cache,
-                                &plan,
-                                worker_id,
-                                crate::lb::DnatHaMeta::default(),
-                                tcp_flags,
-                                l3_len as u64,
-                                now_ns,
-                            )
-                            .is_none()
-                        {
-                            redirect_pool::recycle(wire);
-                            scratch.scratch_recycle.push(desc.addr);
-                            return true;
-                        }
-                    }
-                    LbMode::Dnat => {
-                        let new_l3_off = match copy_frame_with_egress_l2_into(
-                            &mut wire.buf,
-                            packet_frame,
-                            l3_off,
-                            dst_mac,
-                            src_mac,
-                            tx_vlan_id,
-                            true,
-                            UMEM_FRAME_SIZE as usize,
-                        ) {
-                            Ok((off, _)) => off,
-                            Err(err) => {
-                                redirect_pool::recycle(wire);
-                                handle_lb_packet_error(
-                                    err,
-                                    true,
-                                    0,
-                                    scratch,
-                                    binding_index,
-                                    desc,
-                                    packet_frame,
-                                    meta,
-                                    flow,
-                                    now_secs,
-                                    counters,
-                                    worker_ctx,
-                                );
-                                return true;
-                            }
-                        };
-                        let new_l4_off = new_l3_off.saturating_add(l4_rel);
-                        // Pre-validate IPv6 Hop Limit > 1 and L4 checksum bounds BEFORE
-                        // committing DNAT/flow-cache/counters so truncated or TTL-expired
-                        // packets never pollute LB state (#19580).
-                        let l4_csum_rel = if proto == crate::lb::PROTO_TCP { 16 } else { 6 };
-                        let pre_err = if new_l3_off + 40 > wire.buf.len()
-                            || l4_rel < 40
-                            || l4_rel + l4_csum_rel + 2 > l3_len
-                            || new_l3_off + l3_len > wire.buf.len()
-                        {
-                            Some(LbPacketError::Truncated)
-                        } else if wire.buf[new_l3_off + 7] <= 1 {
-                            Some(LbPacketError::TtlExpired)
-                        } else {
-                            None
-                        };
-                        if let Some(err) = pre_err {
-                            redirect_pool::recycle(wire);
-                            handle_lb_packet_error(
-                                err,
-                                true,
-                                0,
-                                scratch,
-                                binding_index,
-                                desc,
-                                packet_frame,
-                                meta,
-                                flow,
-                                now_secs,
-                                counters,
-                                worker_ctx,
-                            );
-                            return true;
-                        }
-                        let ha_meta = resolve_lb_ha_meta(
-                            worker_ctx.forwarding,
-                            meta,
-                            ingress_zone_override,
-                            fabric_arrival_zone,
-                            eff_res.egress_ifindex,
-                            tx_ifindex,
-                        );
-                        let Some(committed) = lb.commit_forward_v6(
-                            table,
-                            lb_flow_cache,
-                            &plan,
-                            worker_id,
-                            ha_meta,
-                            tcp_flags,
-                            l3_len as u64,
-                            now_ns,
-                        ) else {
-                            counters.cold().nat_alloc_fail += 1;
-                            redirect_pool::recycle(wire);
-                            scratch.scratch_recycle.push(desc.addr);
-                            return true;
-                        };
-                        if let Some(es) = worker_ctx.event_stream {
-                            lb.attach_event_stream_if_unset(es);
-                            if let Some(rec) = committed.dnat_record
-                                && let Some(delta) = crate::lb::ha_sync::build_dnat_ha_delta_v6(
-                                    &plan,
-                                    rec,
-                                    committed.translated_sport,
-                                    ha_meta,
-                                    now_ns,
-                                )
-                            {
-                                es.push_delta(&delta, &worker_ctx.forwarding.zone_name_to_id);
-                            }
-                        }
-                        let new_dport = (plan.target_port != 0).then_some(plan.target_port);
-                        if let Err(err) = rewrite_dnat_v6_at(
-                            &mut wire.buf,
-                            new_l3_off,
-                            new_l4_off,
-                            proto,
-                            plan.snat_source,
-                            Some(plan.backend_ip),
-                            committed.translated_sport,
-                            new_dport,
-                            true,
-                        ) {
-                            redirect_pool::recycle(wire);
-                            handle_lb_packet_error(
-                                err,
-                                true,
-                                0,
-                                scratch,
-                                binding_index,
-                                desc,
-                                packet_frame,
-                                meta,
-                                flow,
-                                now_secs,
-                                counters,
-                                worker_ctx,
-                            );
-                            return true;
-                        }
-                    }
-                }
-
-                let wire_len = wire.buf.len();
-                let pooled = redirect_pool::PooledBuffer::new(wire.buf, wire_len);
-                let ingress_source = match owned_packet_frame.take() {
-                    Some(inner) => PrebuiltTransitIngress::Owned(inner),
-                    None => PrebuiltTransitIngress::Descriptor,
-                };
-                queue_lb_prebuilt_frame(
-                    scratch,
-                    binding_index,
-                    tx_ifindex,
-                    desc,
-                    meta,
-                    eff_res,
-                    pooled,
-                    ingress_source,
-                    overlap_admissions.take(),
-                    worker_ctx,
-                );
-                return true;
-            }
-
-            // 2. Reverse DNAT IPv6: pure read-only peek first so ACL-denied,
-            // standby-RG, or malformed FIN/RST packets cannot mutate session state.
-            if let Some(rev) = lb.peek_reverse_dnat_v6(
-                routing_domain,
-                src_v6,
-                dst_v6,
-                flow.forward_key.src_port,
-                flow.forward_key.dst_port,
-                proto,
-                now_ns,
-            ) {
-                if !enforce_lb_input_filter(
-                    worker_ctx,
-                    tx_pipeline,
-                    counters,
-                    packet_frame,
-                    meta,
-                    flow,
-                    ingress_zone_override,
-                    tunnel_outer_filter_accepted,
-                    now_ns,
-                ) {
-                    scratch.scratch_recycle.push(desc.addr);
-                    return true;
-                }
-                if rev.redundancy_group > 0
-                    && !batch_ha.is_forwarding_active(rev.redundancy_group, now_secs)
-                {
-                    scratch.scratch_recycle.push(desc.addr);
-                    return true;
-                }
-                let target_client = rev.orig_client_ip.unwrap_or(dst_v6);
-                let Some(res) = resolve_lb_fib_in_domain(
-                    worker_ctx.forwarding,
-                    worker_ctx.dynamic_neighbors,
-                    routing_domain,
-                    meta,
-                    fabric_arrival_zone,
-                    IpAddr::V6(target_client),
-                ) else {
-                    scratch.scratch_recycle.push(desc.addr);
-                    return true;
-                };
-                let (tx_ifindex, dst_mac, src_mac, tx_vlan_id, eff_res) =
-                    match resolve_egress_for_lb(
-                        worker_ctx.forwarding,
-                        batch_ha,
-                        now_secs,
-                        res,
-                        0,
-                        None,
-                        IpAddr::V6(target_client),
-                    ) {
-                        LbEgressOutcome::Ready {
-                            tx_ifindex,
-                            dst_mac,
-                            src_mac,
-                            tx_vlan_id,
-                            resolution,
-                            ..
-                        } => (tx_ifindex, dst_mac, src_mac, tx_vlan_id, resolution),
-                        LbEgressOutcome::MissingNeighbor {
-                            egress_ifindex,
-                            next_hop,
-                        } => {
-                            trigger_lb_neighbor_probe(
-                                neigh_probe_budget,
-                                resolver_throttle,
-                                worker_ctx,
-                                egress_ifindex,
-                                next_hop,
-                                now_ns,
-                            );
-                            scratch.scratch_recycle.push(desc.addr);
-                            return true;
-                        }
-                        LbEgressOutcome::Drop => {
-                            scratch.scratch_recycle.push(desc.addr);
-                            return true;
-                        }
-                    };
-
-                let l4_rel = l4_off.saturating_sub(l3_off);
-                let mut wire = redirect_pool::checkout_with_capacity(UMEM_FRAME_SIZE as usize);
-                let new_sport = (rev.vip_port != 0).then_some(rev.vip_port);
-                let rw = copy_frame_with_egress_l2_into(
-                    &mut wire.buf,
-                    packet_frame,
-                    l3_off,
-                    dst_mac,
-                    src_mac,
-                    tx_vlan_id,
-                    true,
-                    UMEM_FRAME_SIZE as usize,
-                )
-                .and_then(|(new_l3_off, _)| {
-                    let new_l4_off = new_l3_off.saturating_add(l4_rel);
-                    rewrite_dnat_v6_at(
-                        &mut wire.buf,
-                        new_l3_off,
-                        new_l4_off,
-                        proto,
-                        Some(rev.vip_ip),
-                        rev.orig_client_ip,
-                        new_sport,
-                        rev.orig_client_port,
-                        true,
-                    )
-                });
-                if let Err(err) = rw {
-                    redirect_pool::recycle(wire);
-                    handle_lb_packet_error(
-                        err,
-                        true,
-                        0,
-                        scratch,
-                        binding_index,
-                        desc,
-                        packet_frame,
-                        meta,
-                        flow,
-                        now_secs,
-                        counters,
-                        worker_ctx,
-                    );
-                    return true;
-                }
-                let (_, rev_delta) = lb.advance_reverse_dnat_v6(rev.receipt, tcp_flags, now_ns);
-                if let Some(es) = worker_ctx.event_stream {
-                    lb.attach_event_stream_if_unset(es);
-                    if let Some(delta) = rev_delta {
-                        es.push_delta(&delta, &worker_ctx.forwarding.zone_name_to_id);
-                    }
-                }
-                let wire_len = wire.buf.len();
-                let pooled = redirect_pool::PooledBuffer::new(wire.buf, wire_len);
-                let ingress_source = match owned_packet_frame.take() {
-                    Some(inner) => PrebuiltTransitIngress::Owned(inner),
-                    None => PrebuiltTransitIngress::Descriptor,
-                };
-                queue_lb_prebuilt_frame(
-                    scratch,
-                    binding_index,
-                    tx_ifindex,
-                    desc,
-                    meta,
-                    eff_res,
-                    pooled,
-                    ingress_source,
-                    overlap_admissions.take(),
-                    worker_ctx,
-                );
-                return true;
-            }
-            // 3. Cold-path ICMPv6 Packet Too Big addressed to a VIP (#20032).
-            if proto == crate::lb::icmp::PROTO_ICMPV6
-                && let Some(table) = guard.as_deref()
-                && lb_stage_icmp::try_handle_lb_icmp_v6(
-                    lb,
-                    table,
-                    lb_flow_cache,
-                    routing_domain,
-                    dst_v6,
-                    scratch,
-                    neigh_probe_budget,
-                    resolver_throttle,
-                    tx_pipeline,
-                    binding_index,
-                    desc,
-                    raw_frame,
-                    owned_packet_frame,
-                    overlap_admissions,
-                    meta,
-                    flow,
-                    ingress_zone_override,
-                    fabric_arrival_zone,
-                    tunnel_outer_filter_accepted,
-                    l3_off,
-                    l4_off,
-                    now_ns,
-                    now_secs,
-                    batch_ha,
-                    counters,
-                    worker_ctx,
-                )
-            {
-                return true;
-            }
-            false
-        }
+        (IpAddr::V6(src_v6), IpAddr::V6(dst_v6)) => lb_stage_v6::stage_lb_intercept_v6(
+            lb,
+            &guard,
+            lb_flow_cache,
+            scratch,
+            neigh_probe_budget,
+            resolver_throttle,
+            tx_pipeline,
+            binding_index,
+            worker_id,
+            desc,
+            raw_frame,
+            owned_packet_frame,
+            overlap_admissions,
+            meta,
+            flow,
+            src_v6,
+            dst_v6,
+            proto,
+            tcp_flags,
+            l3_off,
+            l4_off,
+            routing_domain,
+            ingress_ha,
+            already_fabric_ingress,
+            ingress_zone_override,
+            fabric_arrival_zone,
+            tunnel_outer_filter_accepted,
+            syn_cookie_screen,
+            now_ns,
+            now_secs,
+            batch_ha,
+            counters,
+            worker_ctx,
+        ),
         _ => false,
     }
 }
+
+#[path = "lb_stage_v6.rs"]
+mod lb_stage_v6;
 
 #[path = "lb_stage_icmp.rs"]
 mod lb_stage_icmp;

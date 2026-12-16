@@ -218,6 +218,7 @@ pub(crate) use syncookie_cache::{SynCookieProfileGenTracker, SynCookieValidatedC
 pub(crate) use syncookie::{
     SYN_COOKIE_EPOCH_MASK, SYN_COOKIE_EPOCH_SHIFT, SYN_COOKIE_ISN_BITS, SYN_COOKIE_LAYOUT_BITS,
     SYN_COOKIE_MSS_MASK, SYN_COOKIE_MSS_SHIFT, SYN_COOKIE_MSS_VALUES, SipHash24,
+    syn_cookie_zone_tag,
 };
 
 /// #3343: number of per-screen-reason DROP counters published to the Go
@@ -1603,6 +1604,59 @@ impl ScreenState {
     /// established that no normal session matched. This preserves established
     /// ACK traffic and prevents random ACKs from installing sessions while a
     /// cookie flood is active.
+    /// #19975: True when `zone` has enforcing SYN-cookie protection active for
+    /// `(dst_ip, dst_port)` (or, when `!locally_active`, `!is_closing(tcp_flags)`
+    /// and a read-only MAC check against `syn_cookie_key_ring` confirms a genuine
+    /// peer-minted SYN-cookie ACK with zero state or budget mutation), so an
+    /// unestablished non-SYN TCP ACK to an LB VIP defers to
+    /// `stage_screen_syn_cookie_ack_on_session_miss` without false-positiving on
+    /// random uncached ACKs during normal (non-flood) operation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn is_syn_cookie_ack_candidate(
+        &mut self,
+        zone: &str,
+        src_ip: std::net::IpAddr,
+        dst_ip: std::net::IpAddr,
+        src_port: u16,
+        dst_port: u16,
+        tcp_flags: u8,
+        tcp_ack: u32,
+        now_secs: u64,
+    ) -> bool {
+        let Some(zstate) = self.zones.get(zone) else {
+            return false;
+        };
+        if zstate.profile.alarm_without_drop
+            || !zstate.profile.syn_cookie
+            || zstate.profile.syn_flood_threshold == 0
+        {
+            return false;
+        }
+        if zstate.is_syn_cookie_active_for_dst((dst_ip, dst_port), now_secs) {
+            return true;
+        }
+        if is_closing(tcp_flags) {
+            return false;
+        }
+        let Some(legacy_codec) = self.syn_cookie_codec else {
+            return false;
+        };
+        let zone_tag = zstate.syn_cookie_zone_tag;
+        let cookie_isn = tcp_ack.wrapping_sub(1);
+        let current_epoch = self.current_syn_cookie_full_epoch(now_secs);
+        let Some(epoch) = SynCookieCodec::cookie_full_epoch(current_epoch, cookie_isn) else {
+            return false;
+        };
+        let tuple = SynCookieTuple {
+            src_ip,
+            dst_ip,
+            src_port,
+            dst_port,
+        };
+        self.syn_cookie_key_ring
+            .validates(legacy_codec, tuple, zone_tag, epoch, cookie_isn)
+    }
+
     pub fn validate_syn_cookie_ack_on_session_miss(
         &mut self,
         zone: &str,
