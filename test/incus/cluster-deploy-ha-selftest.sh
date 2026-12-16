@@ -662,6 +662,124 @@ run_20589_tests() {
 }
 run_20589_tests
 
+# ── #20590: post-deploy reassert verifies BOTH nodes' views and rejects dual-primary split ──
+
+run_20590_case() {
+	local name="$1" fw0_status="$2" fw1_status="$3"
+	local out rc=0
+	out=$(
+		exec 2>&1
+		source "$ROOT/test/incus/deploy-lib.sh"
+		info() { echo "INFO: $*"; }
+		die()  { echo "DIE: $*" >&2; exit 1; }
+		sleep() { :; }
+		DEPLOY_REASSERT_PRIME_LIVENESS=0
+		DEPLOY_REASSERT_READ_TRIES=1 DEPLOY_REASSERT_READ_DELAY=0
+		DEPLOY_REASSERT_TRANSFER_TRIES=1 DEPLOY_REASSERT_TRANSFER_DELAY=0
+		DEPLOY_REASSERT_VERIFY_TRIES=2 DEPLOY_REASSERT_VERIFY_DELAY=0
+		incus() {
+			local inst="$2"
+			if [[ "$*" == *"show chassis cluster status"* ]]; then
+				if [[ "$inst" == "loss:fw0" ]]; then
+					printf '%s\n' "$fw0_status"
+				else
+					printf '%s\n' "$fw1_status"
+				fi
+			fi
+			return 0
+		}
+		deploy_reassert_primary_node0 "loss:fw0" "loss:fw1"
+	) || rc=$?
+	CASE_RC="$rc"
+	CASE_OUT_STR="$out"
+}
+
+s20590_clean="Redundancy group: 0 , Failover count: 0
+node0  200  primary    no  no  None
+node1  100  secondary  no  no  None
+Redundancy group: 1 , Failover count: 0
+node0  200  primary    no  no  None
+node1  100  secondary  no  no  None"
+
+s20590_dual_visible="Redundancy group: 0 , Failover count: 0
+node0  200  primary    no  no  None
+node1  100  primary    no  no  None
+Redundancy group: 1 , Failover count: 0
+node0  200  primary    no  no  None
+node1  100  secondary  no  no  None"
+
+s20590_solo_n0="Redundancy group: 0 , Failover count: 0
+node0  200  primary    no  no  None
+Redundancy group: 1 , Failover count: 0
+node0  200  primary    no  no  None"
+
+s20590_solo_n1="Redundancy group: 0 , Failover count: 0
+node1  100  primary    no  no  None
+Redundancy group: 1 , Failover count: 0
+node1  100  primary    no  no  None"
+
+s20590_fw1_rg1_primary="Redundancy group: 0 , Failover count: 0
+node0  200  primary    no  no  None
+node1  100  secondary  no  no  None
+Redundancy group: 1 , Failover count: 0
+node0  200  primary    no  no  None
+node1  100  primary    no  no  None"
+
+s20590_hold_n1="Redundancy group: 0 , Failover count: 0
+node0  200  primary         no  no  None
+node1  100  secondary-hold  no  no  None
+Redundancy group: 1 , Failover count: 0
+node0  200  primary         no  no  None
+node1  100  secondary       no  no  None"
+
+# (6a) Healthy unique-owner cluster on both views -> PASS
+run_20590_case "clean" "$s20590_clean" "$s20590_clean"
+if [[ "$CASE_RC" -eq 0 ]] && grep -Fq 'verified on both nodes' <<<"$CASE_OUT_STR"; then
+	ok "#20590 healthy two-view node0-primary/node1-secondary passes reassert"
+else
+	bad "#20590 healthy two-view failed (rc=$CASE_RC): $CASE_OUT_STR"
+fi
+
+# (6b) node1 secondary-hold on peer view is non-owning -> PASS
+run_20590_case "hold" "$s20590_hold_n1" "$s20590_hold_n1"
+if [[ "$CASE_RC" -eq 0 ]]; then
+	ok "#20590 node1 secondary-hold on both views passes reassert"
+else
+	bad "#20590 node1 secondary-hold failed (rc=$CASE_RC): $CASE_OUT_STR"
+fi
+
+# (6c) Dual-primary visible in fw0's own view -> FAIL
+run_20590_case "dual-visible" "$s20590_dual_visible" "$s20590_dual_visible"
+if [[ "$CASE_RC" -ne 0 ]] && ! grep -Fq 'Re-asserted node0 primary' <<<"$CASE_OUT_STR"; then
+	ok "#20590 dual-primary with visible peer row fails reassert"
+else
+	bad "#20590 dual-primary visible passed (rc=$CASE_RC): $CASE_OUT_STR"
+fi
+
+# (6d) Control-link split where each node sees only itself as primary -> FAIL
+run_20590_case "split-solo" "$s20590_solo_n0" "$s20590_solo_n1"
+if [[ "$CASE_RC" -ne 0 ]] && ! grep -Fq 'Re-asserted node0 primary' <<<"$CASE_OUT_STR"; then
+	ok "#20590 control-link split (solo primary on each node) fails reassert"
+else
+	bad "#20590 control-link split passed (rc=$CASE_RC): $CASE_OUT_STR"
+fi
+
+# (6e) fw0 sees clean node0-primary/node1-secondary, but fw1 claims RG1 primary -> FAIL
+run_20590_case "fw1-disagrees" "$s20590_clean" "$s20590_fw1_rg1_primary"
+if [[ "$CASE_RC" -ne 0 ]] && ! grep -Fq 'Re-asserted node0 primary' <<<"$CASE_OUT_STR"; then
+	ok "#20590 fw1 claiming primary on RG1 while fw0 sees clean fails reassert"
+else
+	bad "#20590 fw1 disagreement passed (rc=$CASE_RC): $CASE_OUT_STR"
+fi
+
+# (6f) fw1 unreachable (empty peer status) while fw0 sees clean -> FAIL
+run_20590_case "fw1-unreachable" "$s20590_clean" ""
+if [[ "$CASE_RC" -ne 0 ]] && ! grep -Fq 'Re-asserted node0 primary' <<<"$CASE_OUT_STR"; then
+	ok "#20590 unreachable fw1 fails two-view reassert"
+else
+	bad "#20590 unreachable fw1 passed (rc=$CASE_RC): $CASE_OUT_STR"
+fi
+
 echo "----------------------------------------"
 echo "cluster-deploy-ha selftest: $PASS passed, $FAIL failed"
 [[ "$FAIL" -eq 0 ]]

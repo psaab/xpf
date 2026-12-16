@@ -5699,10 +5699,25 @@ EOF
 	# Non-numeric RG header must reject.
 	printf 'Node name: node0\nRedundancy group: bogus , Failover count: 0\nnode0 200 primary no no None\n' \
 		| deploy_node_manual_clear_every_rg_ok node0 && fails+=" nonnumeric-rg-accepted"
-	# Cross-node RG-set mismatch in deploy_verify_manual_clear must hard-fail.
+	# Cross-node RG-set mismatch must hard-fail in canonical reset (#20590 catches
+	# it during deploy_reassert_primary_node0) and in deploy_verify_manual_clear itself.
 	rc=$(_cr_run "$d" rg_mismatch)
-	if [[ "$rc" == 0 ]] || ! grep -q 'Manual=no / RG-set parity not verified on both nodes' "$d/err.log"; then
+	if [[ "$rc" == 0 ]] || ! grep -q 'post-deploy primary reassert FAILED' "$d/err.log"; then
 		fails+=" rg-set-mismatch-accepted(rc=$rc)"
+	fi
+	if (
+		DEPLOY_CONFIG_PARITY_TRIES=1 DEPLOY_CONFIG_PARITY_DELAY=0
+		incus() {
+			local inst="$3"
+			printf 'Node name: %s\nRedundancy group: 0 , Failover count: 0\nnode0 200 primary no no None\nnode1 100 secondary no no None\n' \
+				"$([[ "$inst" == "loss:fw0" ]] && echo node0 || echo node1)"
+			if [[ "$inst" == "loss:fw1" ]]; then
+				printf 'Redundancy group: 2 , Failover count: 0\nnode0 200 primary no no None\nnode1 100 secondary no no None\n'
+			fi
+		}
+		deploy_verify_manual_clear loss:fw0 loss:fw1
+	) >"$d/vmc.out" 2>"$d/vmc.err" || ! grep -q 'Manual=no / RG-set parity not verified on both nodes' "$d/vmc.err"; then
+		fails+=" verify-manual-clear-rg-mismatch-failed"
 	fi
 	if [[ -z "$fails" ]]; then
 		ok "canonical reset (#19112/#18757): hardened manual-clear parser handles headers/sub-lines/RG10 and rejects swapped headers, duplicate rows, non-numeric RGs, and cross-node RG mismatch"

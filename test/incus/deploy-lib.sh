@@ -1080,6 +1080,14 @@ deploy_reassert_node0_primary_ok() {
 	deploy_node_role_every_rg_ok node0 primary
 }
 
+# #20590: every RG has node1 in a non-owning role (secondary or secondary-hold).
+deploy_reassert_node1_nonowning_ok() {
+	awk '{sub(/\r$/,"")}
+		/^Redundancy group:[[:space:]]/{rg=$3; if(rg!~/^[0-9]+$/){bad=1;next}; seen[rg]++; next}
+		$1=="node1"{if(rg==""){bad=1;next}; rows[rg]++; if($3=="secondary"||$3=="secondary-hold") ok[rg]=1}
+		END{if(bad)exit 1; n=0; for(g in seen){n++; if(seen[g]!=1||rows[g]!=1||!(g in ok))exit 1}; exit(n>0?0:1)}'
+}
+
 # deploy_node_role_every_rg_ok is the generalisation of the predicate above:
 # it reads `show chassis cluster status` on stdin and succeeds ONLY IF at least
 # one redundancy group is present AND <node> reads exactly <role> for EVERY one
@@ -1727,11 +1735,25 @@ deploy_reassert_primary_node0() {
 		fi
 	fi
 
+	local pstatus="" rgs0 rgs1
 	for (( try = 0; try < tries; try++ )); do
+		pstatus=""
 		status=$(incus exec "$rinst" -- cli -c "show chassis cluster status" 2>/dev/null || true)
-		if printf '%s\n' "$status" | deploy_reassert_node0_primary_ok; then
-			info "Re-asserted node0 primary for all redundancy groups (post-deploy, verified; ${regime} regime)."
-			return 0
+		if printf '%s\n' "$status" | deploy_reassert_node0_primary_ok &&
+			printf '%s\n' "$status" | deploy_reassert_node1_nonowning_ok; then
+			if [[ -z "$pinst" ]]; then
+				info "Re-asserted node0 primary for all redundancy groups (post-deploy, verified; ${regime} regime)."
+				return 0
+			fi
+			pstatus=$(incus exec "$pinst" -- cli -c "show chassis cluster status" 2>/dev/null || true)
+			rgs0=$(printf '%s\n' "$status" | deploy_rolling_rg_ids | sort -n)
+			rgs1=$(printf '%s\n' "$pstatus" | deploy_rolling_rg_ids | sort -n)
+			if [[ -n "$rgs0" && "$rgs0" == "$rgs1" ]] &&
+				printf '%s\n' "$pstatus" | deploy_reassert_node0_primary_ok &&
+				printf '%s\n' "$pstatus" | deploy_reassert_node1_nonowning_ok; then
+				info "Re-asserted node0 primary for all redundancy groups (post-deploy, verified on both nodes; ${regime} regime)."
+				return 0
+			fi
 		fi
 		sleep "$DEPLOY_REASSERT_VERIFY_DELAY"
 	done
@@ -1745,8 +1767,10 @@ deploy_reassert_primary_node0() {
 	else
 		diagnosis="Traffic could NOT be driven (no reachable LAN host/target), so liveness had no opportunity to be proven and this wait depended entirely on the ${DEPLOY_REASSERT_FALLBACK_BUDGET_S}s degraded-promotion fallback. If the status below says 'userspace XSK liveness not proven', the precondition was absent rather than the dataplane broken — that is NOT an HA regression (#7962)."
 	fi
-	die "post-deploy primary reassert FAILED: node0 is not primary for every redundancy group after ${tries} verification attempts (${regime} regime). ${diagnosis} The cluster is left in whatever state the transfer produced. Last status from $rinst:
-${status}"
+	die "post-deploy primary reassert FAILED: unique node0-primary/node1-secondary ownership not verified for every redundancy group after ${tries} verification attempts (${regime} regime). ${diagnosis} The cluster is left in whatever state the transfer produced. Last status from $rinst:
+${status}${pinst:+
+Last status from $pinst:
+${pstatus}}"
 }
 
 # ── #1864 verify-dataplane pre-flight (#6493) ────────────────────────
