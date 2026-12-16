@@ -72,6 +72,8 @@ source "${SCRIPT_DIR}/cos-apply-lib.sh"
 # is the only node that will accept `configure`.
 # shellcheck source=test/incus/deploy-lib.sh
 source "${SCRIPT_DIR}/deploy-lib.sh"
+# shellcheck source=test/incus/pnat-lib.sh
+source "${SCRIPT_DIR}/pnat-lib.sh"
 
 LAN_CLIENT="${LAN_CLIENT:-$CLUSTER_LAN_HOST}"
 TARGET="${TARGET:-$IPERF_TARGET4}"
@@ -205,23 +207,17 @@ except Exception as e:
 }
 
 # LOCAL sessions matching the full TCP tuple, as "<session-id> <out-src-port>"
-# rows. The stable dataplane session id (#5213) is the freshness instrument:
-# the caller snapshots pre-connect ids and requires a post-connect id outside
-# the set — same source tuple (the lease key), provably new session. Matching
-# on the full tuple (proto + both endpoints, not just ip/sport) and stopping
-# at the `node<N>:` peer block (peer rows are the other node's sessions, never
-# this node's verdict). Empty when nothing matches.
+# rows (#20250). Queries the CLI with full 5-tuple selectors so the server
+# filters before applying the default 100-row limit, and parses only the
+# queried node's local section (skipping the peer `node<M>:` block while NOT
+# exiting on the local `node<N>:` header that cmd/cli prints first when the
+# peer answered). Empty when nothing matches.
 session_rows_for_tuple() {
 	local node="$1" src_ip="$2" sport="$3" dst_ip="$4" dport="$5"
-	fw_cli "$node" "show security flow session" 2>/dev/null \
-		| awk -v want=" $src_ip/$sport --> $dst_ip/$dport;tcp" '
-			/^node[0-9]+:/ { exit }
-			/^Session ID: / { sid=$3; sub(/,$/, "", sid); matched=0 }
-			/  In: / { matched = (index($0, want) > 0) }
-			matched && /  Out: / {
-				for (i = 1; i <= NF; i++)
-					if ($i == "-->") { split($(i+1), a, "/"); gsub(/[^0-9]/, "", a[2]); print sid, a[2]; matched=0; break }
-			}'
+	local query
+	query="$(pnat_session_query_cmd "$src_ip" "$sport" "$dst_ip" "$dport")"
+	fw_cli "$node" "$query" 2>/dev/null \
+		| pnat_parse_session_rows_for_tuple "$node" "$src_ip" "$sport" "$dst_ip" "$dport"
 }
 
 binding_count() {
@@ -432,9 +428,9 @@ did not exercise persistent NAT, so every assertion below would be vacuous"
 		echo "-- persistent-nat-table on STANDBY ($STANDBY) --" >&2
 		fw_cli "$STANDBY" "show security nat source persistent-nat-table" >&2 || true
 		echo "-- canary-tuple live sessions on PRIMARY ($PRIMARY) --" >&2
-		fw_cli "$PRIMARY" "show security flow session" 2>&1 | grep -F "$src_ip/50001" | head -10 >&2 || true
+		fw_cli "$PRIMARY" "$(pnat_session_query_cmd "$src_ip" 50001 "$TARGET" 5201)" 2>&1 | head -20 >&2 || true
 		echo "-- canary-tuple live sessions on STANDBY ($STANDBY) --" >&2
-		fw_cli "$STANDBY" "show security flow session" 2>&1 | grep -F "$src_ip/50001" | head -10 >&2 || true
+		fw_cli "$STANDBY" "$(pnat_session_query_cmd "$src_ip" 50001 "$TARGET" 5201)" 2>&1 | head -20 >&2 || true
 		echo "-- RG0 primary as seen from PRIMARY ($PRIMARY): $(rg0_primary_node "$PRIMARY" || true) --" >&2
 		echo "-- RG0 primary as seen from STANDBY ($STANDBY): $(rg0_primary_node "$STANDBY" || true) --" >&2
 		echo "---- end diagnostics ----" >&2
@@ -513,7 +509,7 @@ except Exception as e:
 	# set), never an arbitrary matching row.
 	local post_rows fresh_row fresh_sid natport_after
 	post_rows="$(session_rows_for_tuple "$STANDBY" "$src_ip" 50001 "$TARGET" 5201 || true)"
-	fresh_row="$(printf '%s\n' "$post_rows" | awk -v pre=" $pre_ids " 'NF >= 2 && index(pre, " " $1 " ") == 0 { print; exit }')"
+	fresh_row="$(pnat_select_fresh_session_row "$pre_ids" "$post_rows")"
 	fresh_sid="$(printf '%s\n' "$fresh_row" | awk '{print $1}')"
 	natport_after="$(printf '%s\n' "$fresh_row" | awk '{print $2}')"
 	wait "$HOLD_PID" 2>/dev/null || true
