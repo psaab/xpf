@@ -957,6 +957,9 @@ mod tests_xfrmi_ecmp_admission_19997;
 #[path = "tests_wcmp_survivor_pin_20103.rs"]
 mod tests_wcmp_survivor_pin_20103;
 #[cfg(test)]
+#[path = "tests_qinq_disabled_fence_20315.rs"]
+mod tests_qinq_disabled_fence_20315;
+#[cfg(test)]
 #[path = "tests_demotion_window_fib_18637.rs"]
 mod tests_demotion_window_fib_18637;
 #[cfg(test)]

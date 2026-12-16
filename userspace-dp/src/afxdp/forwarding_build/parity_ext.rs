@@ -56,6 +56,17 @@ fn populate_qinq_maps(snapshot: &ConfigSnapshot, state: &mut ForwardingState) {
         if iface.ifindex <= 0 || iface.vlan_id <= 0 || iface.inner_vlan_id <= 0 {
             continue;
         }
+        // #19306/#20315: exclude admin-disabled QinQ units from `qinq_to_logical`
+        // so double-tagged frames on a disabled C-VLAN fail closed in
+        // `unknown_ingress_vlan` at the poll head even while an enabled sibling
+        // keeps the parent QinQ-active. Cluster-disabled units are excluded from
+        // `qinq_egress` too; peer-owned locally-disabled RETH units (#19478)
+        // keep egress metadata while remaining fenced on local RX.
+        let peer_owned_local_disabled =
+            iface.admin_disabled && iface.connected_rg_peer_owned && iface.redundancy_group > 0;
+        if iface.admin_disabled && !peer_owned_local_disabled {
+            continue;
+        }
         let (Ok(outer_vlan), Ok(inner_vlan)) =
             (u16::try_from(iface.vlan_id), u16::try_from(iface.inner_vlan_id))
         else {
@@ -74,10 +85,12 @@ fn populate_qinq_maps(snapshot: &ConfigSnapshot, state: &mut ForwardingState) {
         } else {
             crate::afxdp::frame::qinq::ETHERTYPE_8021AD
         };
-        state
-            .parity
-            .qinq_to_logical
-            .insert((bind_ifindex, outer_vlan, inner_vlan), iface.ifindex);
+        if !iface.admin_disabled {
+            state
+                .parity
+                .qinq_to_logical
+                .insert((bind_ifindex, outer_vlan, inner_vlan), iface.ifindex);
+        }
         state.parity.qinq_egress.insert(
             iface.ifindex,
             QinqEgressTag {
