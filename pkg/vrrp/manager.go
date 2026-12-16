@@ -1383,6 +1383,7 @@ func (m *Manager) InstanceStates() []VRRPEvent {
 	out := make([]VRRPEvent, 0, len(m.instances))
 	for _, vi := range m.instances {
 		_, effective, trackDown := vi.prioritySnapshot()
+		txTotal, _, _, txErr := vi.advertTXSnapshot()
 		out = append(out, VRRPEvent{
 			Interface:         vi.cfg.Interface,
 			Family:            vi.cfg.Family,
@@ -1393,6 +1394,8 @@ func (m *Manager) InstanceStates() []VRRPEvent {
 			TrackDown:         trackDown,
 			VIPDiverged:       vi.isVIPDiverged(),
 			VIPUpdateFailures: vi.vipUpdateFailures.Load(),
+			AdvertTXFailures:  txTotal,
+			LastAdvertTXError: txErr,
 		})
 	}
 	return out
@@ -1405,13 +1408,17 @@ func (m *Manager) RXDropStats() map[string]uint64 {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	stats := make(map[string]uint64, len(m.instances)*4)
+	stats := make(map[string]uint64, len(m.instances)*7)
 	for _, vi := range m.instances {
 		k := vi.key()
+		txTotal, txV4, txV6, _ := vi.advertTXSnapshot()
 		stats[k+"/drops"] = vi.rxDrops.Load()
 		stats[k+"/received"] = vi.rxReceived.Load()
 		stats[k+"/truncated"] = vi.rxTruncated.Load()
 		stats[k+"/unrecognized_master_adverts"] = vi.unrecognizedMasterAdverts.Load()
+		stats[k+"/tx_errors"] = txTotal
+		stats[k+"/tx_errors_ipv4"] = txV4
+		stats[k+"/tx_errors_ipv6"] = txV6
 	}
 	return stats
 }
@@ -1474,6 +1481,7 @@ func (m *Manager) Status() string {
 		for _, vip := range vips {
 			sb.WriteString(fmt.Sprintf("    VIP: %s\n", vip))
 		}
+		appendAdvertTXStatus(&sb, vi)
 	}
 	m.appendUnbuiltStatusLocked(&sb)
 

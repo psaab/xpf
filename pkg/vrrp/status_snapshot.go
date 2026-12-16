@@ -16,6 +16,7 @@ func (m *Manager) RuntimeStatusSnapshot() (running map[string]VRRPEvent, unbuilt
 	running = make(map[string]VRRPEvent, len(m.instances))
 	for _, vi := range m.instances {
 		_, effective, trackDown := vi.prioritySnapshot()
+		txTotal, _, _, txErr := vi.advertTXSnapshot()
 		ev := VRRPEvent{
 			Interface:         vi.cfg.Interface,
 			Family:            vi.cfg.Family,
@@ -26,6 +27,8 @@ func (m *Manager) RuntimeStatusSnapshot() (running map[string]VRRPEvent, unbuilt
 			TrackDown:         trackDown,
 			VIPDiverged:       vi.isVIPDiverged(),
 			VIPUpdateFailures: vi.vipUpdateFailures.Load(),
+			AdvertTXFailures:  txTotal,
+			LastAdvertTXError: txErr,
 		}
 		running[StateKey(ev.Interface, ev.GroupID, ev.Family)] = ev
 	}
@@ -52,6 +55,20 @@ func (m *Manager) formatStatusHeaderLocked(sb *strings.Builder) {
 	}
 	sb.WriteString(fmt.Sprintf("VRRP: %d desired, %d running, %d failed\n\n",
 		desired, len(m.instances), len(m.unbuiltDesired)))
+}
+
+// appendAdvertTXStatus appends per-instance advert TX failure counts and the
+// active error string to Status() output when failures have occurred (#20341).
+func appendAdvertTXStatus(sb *strings.Builder, vi *vrrpInstance) {
+	txTotal, _, _, txErr := vi.advertTXSnapshot()
+	if txTotal == 0 {
+		return
+	}
+	if txErr != "" {
+		sb.WriteString(fmt.Sprintf("    Advert TX errors: %d (last: %s)\n", txTotal, txErr))
+		return
+	}
+	sb.WriteString(fmt.Sprintf("    Advert TX errors: %d\n", txTotal))
 }
 
 // appendUnbuiltStatusLocked appends deterministic failure lines for every

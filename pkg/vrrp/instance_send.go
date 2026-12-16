@@ -4,14 +4,109 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
 )
 
+const advertTXWarnInterval = 10 * time.Second
+
+// vrrpAdvertTXStats tracks per-family advertisement transmit errors and
+// rate-limits operator warnings so persistent TX failures are surfaced without
+// flooding the journal on 30 ms RETH ticks (#20341).
+type vrrpAdvertTXStats struct {
+	v4Errors       atomic.Uint64
+	v6Errors       atomic.Uint64
+	v4ConsecErrors atomic.Uint64
+	v6ConsecErrors atomic.Uint64
+	lastV4Warn     atomic.Int64 // Unix nanos of last IPv4 TX warning
+	lastV6Warn     atomic.Int64 // Unix nanos of last IPv6 TX warning
+
+	mu        sync.Mutex
+	lastV4Err string
+	lastV6Err string
+}
+
+func (vi *vrrpInstance) recordAdvertTXError(isIPv6 bool, err error) {
+	var total, consec uint64
+	var warnSlot *atomic.Int64
+	family := "IPv4"
+	if isIPv6 {
+		family = "IPv6"
+		total = vi.txStats.v6Errors.Add(1)
+		consec = vi.txStats.v6ConsecErrors.Add(1)
+		warnSlot = &vi.txStats.lastV6Warn
+	} else {
+		total = vi.txStats.v4Errors.Add(1)
+		consec = vi.txStats.v4ConsecErrors.Add(1)
+		warnSlot = &vi.txStats.lastV4Warn
+	}
+	errMsg := err.Error()
+	vi.txStats.mu.Lock()
+	if isIPv6 {
+		vi.txStats.lastV6Err = errMsg
+	} else {
+		vi.txStats.lastV4Err = errMsg
+	}
+	vi.txStats.mu.Unlock()
+
+	now := time.Now().UnixNano()
+	last := warnSlot.Load()
+	if last == 0 || (now-last < 0) || (now-last >= int64(advertTXWarnInterval)) {
+		if warnSlot.CompareAndSwap(last, now) {
+			slog.Warn("vrrp: failed to send advert",
+				"key", vi.key(), "family", family, "err", err,
+				"consecutive_errors", consec, "total_errors", total)
+			return
+		}
+	}
+	slog.Debug("vrrp: failed to send advert",
+		"key", vi.key(), "family", family, "err", err,
+		"consecutive_errors", consec, "total_errors", total)
+}
+
+func (vi *vrrpInstance) recordAdvertTXSuccess(isIPv6 bool) {
+	if isIPv6 {
+		if vi.txStats.v6ConsecErrors.Swap(0) != 0 {
+			vi.txStats.lastV6Warn.Store(0)
+			vi.txStats.mu.Lock()
+			vi.txStats.lastV6Err = ""
+			vi.txStats.mu.Unlock()
+		}
+		return
+	}
+	if vi.txStats.v4ConsecErrors.Swap(0) != 0 {
+		vi.txStats.lastV4Warn.Store(0)
+		vi.txStats.mu.Lock()
+		vi.txStats.lastV4Err = ""
+		vi.txStats.mu.Unlock()
+	}
+}
+
+func (vi *vrrpInstance) advertTXSnapshot() (total, v4, v6 uint64, lastErr string) {
+	v4 = vi.txStats.v4Errors.Load()
+	v6 = vi.txStats.v6Errors.Load()
+	total = v4 + v6
+	vi.txStats.mu.Lock()
+	switch {
+	case vi.txStats.lastV4Err != "" && vi.txStats.lastV6Err != "":
+		lastErr = "ipv4: " + vi.txStats.lastV4Err + "; ipv6: " + vi.txStats.lastV6Err
+	case vi.txStats.lastV4Err != "":
+		lastErr = vi.txStats.lastV4Err
+	case vi.txStats.lastV6Err != "":
+		lastErr = vi.txStats.lastV6Err
+	}
+	vi.txStats.mu.Unlock()
+	return total, v4, v6, lastErr
+}
+
 // emitEvent sends a state change event to the manager's event channel.
 func (vi *vrrpInstance) emitEvent() {
 	_, effective, trackDown := vi.prioritySnapshot()
+	txTotal, _, _, txErr := vi.advertTXSnapshot()
 	evt := VRRPEvent{
 		Interface:         vi.cfg.Interface,
 		Family:            vi.cfg.Family,
@@ -22,6 +117,8 @@ func (vi *vrrpInstance) emitEvent() {
 		TrackDown:         trackDown,
 		VIPDiverged:       vi.isVIPDiverged(),
 		VIPUpdateFailures: vi.vipUpdateFailures.Load(),
+		AdvertTXFailures:  txTotal,
+		LastAdvertTXError: txErr,
 	}
 	select {
 	case vi.eventCh <- evt:
@@ -99,9 +196,9 @@ func (vi *vrrpInstance) sendAdvert(priority int) {
 			IPAddresses:  v4Addrs,
 		}
 		if err := sendPacketFn(vi, pkt, false); err != nil {
-			slog.Debug("vrrp: failed to send IPv4 advert",
-				"key", vi.key(), "err", err)
+			vi.recordAdvertTXError(false, err)
 		} else {
+			vi.recordAdvertTXSuccess(false)
 			sentAny = true
 		}
 	}
@@ -116,9 +213,9 @@ func (vi *vrrpInstance) sendAdvert(priority int) {
 			IPAddresses:  v6Addrs,
 		}
 		if err := sendPacketFn(vi, pkt, true); err != nil {
-			slog.Debug("vrrp: failed to send IPv6 advert",
-				"key", vi.key(), "err", err)
+			vi.recordAdvertTXError(true, err)
 		} else {
+			vi.recordAdvertTXSuccess(true)
 			sentAny = true
 		}
 	}
@@ -236,8 +333,6 @@ func (vi *vrrpInstance) sendPacketIPv6(pkt *VRRPPacket) error {
 				"key", vi.key(), "addr", srcIP)
 		}
 		if srcIP == nil {
-			slog.Warn("vrrp: no link-local IPv6 address, skipping IPv6 advert",
-				"key", vi.key(), "interface", vi.cfg.Interface)
 			return fmt.Errorf("no link-local IPv6 address on %s", vi.cfg.Interface)
 		}
 	}

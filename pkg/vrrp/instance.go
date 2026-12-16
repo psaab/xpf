@@ -77,6 +77,8 @@ type VRRPEvent struct {
 	TrackDown         bool
 	VIPDiverged       bool
 	VIPUpdateFailures uint64
+	AdvertTXFailures  uint64
+	LastAdvertTXError string
 }
 
 // deafMasterDownInterval is the floor of the master-down interval used while
@@ -375,6 +377,7 @@ type vrrpInstance struct {
 	// CompareAndSwap dampener as lastDropWarn (#2225): the counter above
 	// advances per advert, the log line at most once per interval.
 	lastUnknownMasterWarn atomic.Int64
+	txStats               vrrpAdvertTXStats
 
 	// GARP suppression for strict-vip-ownership mode.
 	suppressGARP     atomic.Bool   // when true, becomeMaster() skips GARP/NA
