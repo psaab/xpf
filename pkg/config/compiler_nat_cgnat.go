@@ -275,16 +275,27 @@ func validateSourceNATCGNATStrict(cfg *Config) error {
 			}
 		}
 	}
-	// #19741: NAT64 uses persistent BIB port allocation and does not enforce
-	// dynamic PBA per-subscriber block quotas or block lifecycle accounting.
-	// Reject NAT64 references to dynamic-PBA pools at strict commit instead of
-	// silently ignoring block-size / maximum-blocks-per-host.
+	// #19741 / #20069: NAT64 uses persistent BIB port allocation without
+	// dynamic PBA block quotas, source-pool routing-instance egress VRF
+	// overrides, or port-overloading-factor multipliers (the NAT64 wire
+	// snapshot carries none of them). Reject NAT64 references to pools with
+	// these knobs at strict commit instead of silently ignoring them.
 	for _, rs := range cfg.Security.NAT.NAT64 {
 		if rs == nil || rs.SourcePool == "" {
 			continue
 		}
-		if pool := pools[rs.SourcePool]; pool != nil && pool.BlockAllocation != nil {
+		pool := pools[rs.SourcePool]
+		if pool == nil {
+			continue
+		}
+		if pool.BlockAllocation != nil {
 			return fmt.Errorf("security nat nat64 rule-set %q references source-pool %q with port block-allocation (#19741): dynamic PBA is not supported for NAT64; use a non-PBA source pool or deterministic NAPT64", rs.Name, rs.SourcePool)
+		}
+		if pool.RoutingInstance != "" {
+			return fmt.Errorf("security nat nat64 rule-set %q references source-pool %q with routing-instance %q (#20069): source-pool routing-instance is enforced for ordinary source NAT only, not NAT64; remove routing-instance from this NAT64 source pool or use a dedicated pool", rs.Name, rs.SourcePool, pool.RoutingInstance)
+		}
+		if pool.PortOverloadingFactor > 0 {
+			return fmt.Errorf("security nat nat64 rule-set %q references source-pool %q with port-overloading-factor %d (#20069): source-pool port-overloading-factor is enforced for ordinary source NAT only, not NAT64; remove port-overloading-factor from this NAT64 source pool or use a dedicated pool", rs.Name, rs.SourcePool, pool.PortOverloadingFactor)
 		}
 	}
 	return nil
