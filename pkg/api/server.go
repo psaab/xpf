@@ -777,6 +777,7 @@ type Server struct {
 	tlsCertificateSlot    managementTLSCertificateSlot
 	tlsCertificateFiles   atomic.Pointer[managementTLSCertificateFiles]
 	httpsBindHosts        func() []string
+	httpsCertHosts        atomic.Pointer[httpsCertHostSnapshot]
 	tlsCertificateInvalid atomic.Bool
 	tlsDesired            atomic.Bool
 	// tlsDesiredConfigured is the operator-configured desire (Config.TLS
@@ -1371,6 +1372,7 @@ func NewServer(cfg Config) *Server {
 		}
 		return out
 	}
+	s.publishHTTPSCertHostSnapshotLocked()
 
 	for _, addr := range effectiveHTTPAddrs(cfg) {
 		plan := s.planHTTPLeg(addr)
@@ -1389,6 +1391,7 @@ func NewServer(cfg Config) *Server {
 			s.httpsSlots = append(s.httpsSlots, plan.slot)
 			s.httpsServers = append(s.httpsServers, plan.srv)
 		}
+		s.publishHTTPSCertHostSnapshotLocked()
 	}
 	return s
 }
@@ -1451,9 +1454,10 @@ func (s *Server) setHTTPServerTemplate(srv *http.Server) {
 func (s *Server) setHTTPSServerTemplate(srv *http.Server) {
 	if srv == nil {
 		s.httpsServers = nil
-		return
+	} else {
+		s.httpsServers = []*http.Server{srv}
 	}
-	s.httpsServers = []*http.Server{srv}
+	s.publishHTTPSCertHostSnapshotLocked()
 }
 
 // httpLeg / httpsLeg expose the first live leg for single-address readers
@@ -1485,9 +1489,10 @@ func (s *Server) setHTTPLeg(leg *listenerLeg) {
 func (s *Server) setHTTPSLeg(leg *listenerLeg) {
 	if leg == nil {
 		s.httpsLegs = nil
-		return
+	} else {
+		s.httpsLegs = []*listenerLeg{leg}
 	}
-	s.httpsLegs = []*listenerLeg{leg}
+	s.publishHTTPSCertHostSnapshotLocked()
 }
 
 // httpSlot0 / httpsSlot0 expose the first leg's credential slot (test fixtures).

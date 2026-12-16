@@ -331,6 +331,50 @@ func managementTLSBindHost(addr string) string {
 	return host
 }
 
+// httpsCertHostSnapshot is an immutable snapshot of the lifeMu-guarded HTTPS
+// bind hosts, live legs, and template servers published via atomic.Pointer so
+// cert generation under tlsCertificateMu never reads lifeMu-guarded fields or
+// reverses the #16706 lifeMu -> tlsCertificateMu lock order (#20549).
+type httpsCertHostSnapshot struct {
+	configuredHosts []string
+	legHosts        []string
+}
+
+// publishHTTPSCertHostSnapshotLocked captures the current HTTPS bind hosts,
+// live leg addresses, and template server addresses into an immutable atomic
+// snapshot. Callers hold lifeMu (or are constructing s before concurrent use).
+func (s *Server) publishHTTPSCertHostSnapshotLocked() {
+	if s == nil {
+		return
+	}
+	var configured []string
+	if s.httpsBindHosts != nil {
+		if raw := s.httpsBindHosts(); len(raw) > 0 {
+			configured = make([]string, len(raw))
+			copy(configured, raw)
+		}
+	}
+	var legHosts []string
+	for _, leg := range s.httpsLegs {
+		if leg != nil && leg.srv != nil {
+			if h, _, err := net.SplitHostPort(leg.srv.Addr); err == nil && h != "" {
+				legHosts = append(legHosts, h)
+			}
+		}
+	}
+	for _, srv := range s.httpsServers {
+		if srv != nil {
+			if h, _, err := net.SplitHostPort(srv.Addr); err == nil && h != "" {
+				legHosts = append(legHosts, h)
+			}
+		}
+	}
+	s.httpsCertHosts.Store(&httpsCertHostSnapshot{
+		configuredHosts: configured,
+		legHosts:        legHosts,
+	})
+}
+
 // bindHostsForCertGen returns the host set a cert mint/load must cover
 // (#14984 D36-04, #15228 A44-04): the union of the server's configured
 // HTTPS bind hosts AND the live/requested legs' hosts, so a reconcile
@@ -338,6 +382,7 @@ func managementTLSBindHost(addr string) string {
 // mints a fresh cert covering every leg, not only the construction set.
 // Ordering is deterministic: configured hosts first, then bindHost,
 // then any serving/requested leg hosts not already present.
+// Reads only the immutable atomic snapshot published under lifeMu (#20549).
 func bindHostsForCertGen(s *Server, bindHost string) []string {
 	var out []string
 	seen := make(map[string]struct{})
@@ -351,29 +396,19 @@ func bindHostsForCertGen(s *Server, bindHost string) []string {
 		seen[h] = struct{}{}
 		out = append(out, h)
 	}
-	if s != nil && s.httpsBindHosts != nil {
-		for _, h := range s.httpsBindHosts() {
+	var snap *httpsCertHostSnapshot
+	if s != nil {
+		snap = s.httpsCertHosts.Load()
+	}
+	if snap != nil {
+		for _, h := range snap.configuredHosts {
 			add(h)
 		}
 	}
 	add(bindHost)
-	if s != nil {
-		// Live legs (requested srv.Addr) — covers reconciles that have
-		// already installed/queued a leg for a new host before its cert
-		// is (re)built.
-		for _, leg := range s.httpsLegs {
-			if leg != nil && leg.srv != nil {
-				if h, _, err := net.SplitHostPort(leg.srv.Addr); err == nil {
-					add(h)
-				}
-			}
-		}
-		for _, srv := range s.httpsServers {
-			if srv != nil {
-				if h, _, err := net.SplitHostPort(srv.Addr); err == nil {
-					add(h)
-				}
-			}
+	if snap != nil {
+		for _, h := range snap.legHosts {
+			add(h)
 		}
 	}
 	return out
@@ -622,9 +657,10 @@ func (s *Server) refreshManagementTLSCertificateLocked() bool {
 	// never been installed, mint against ONE dual-stack-wide state covering
 	// every configured HTTPS bind host (second-awareness: several entries
 	// must not re-collapse to the first), not one family's leftover.
-	if bindHost == "" && s.httpsBindHosts != nil {
-		if hosts := s.httpsBindHosts(); len(hosts) > 0 {
-			bindHost = hosts[0]
+	// Read from the atomic snapshot published under lifeMu (#20549).
+	if bindHost == "" {
+		if snap := s.httpsCertHosts.Load(); snap != nil && len(snap.configuredHosts) > 0 {
+			bindHost = snap.configuredHosts[0]
 		}
 	}
 	cert, invalidLoadedLeaf, err := s.certGen(bindHostsForCertGen(s, bindHost))
@@ -773,6 +809,7 @@ func (s *Server) recoverHTTPSLegsIfNeeded() {
 	s.httpsLegs = legs
 	s.httpsServers = servers
 	s.httpsSlots = slots
+	s.publishHTTPSCertHostSnapshotLocked()
 	s.pruneAllLegDevicesLocked()
 }
 

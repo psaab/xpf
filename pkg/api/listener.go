@@ -501,6 +501,7 @@ func (s *Server) Start(ctx context.Context) error {
 	} else {
 		s.httpsLegs = nil
 	}
+	s.publishHTTPSCertHostSnapshotLocked()
 	s.startManagementTLSCertificateMonitor(ctx)
 	s.startRateSampler(ctx)
 	return nil
@@ -756,6 +757,7 @@ func (s *Server) ReconcileHTTPSAddrs(useTLS bool, addrs []string) error {
 		if len(hosts) > 0 {
 			captured := hosts
 			s.httpsBindHosts = func() []string { return captured }
+			s.publishHTTPSCertHostSnapshotLocked()
 		}
 	}
 	return s.reconcileLegsLocked(addrs, true, vrfProbeCache)
@@ -793,6 +795,7 @@ func (s *Server) reconcileLegsLocked(addrs []string, isTLS bool, vrfProbeCache m
 		if isTLS {
 			s.httpsServers = nil
 			s.httpsSlots = nil
+			s.publishHTTPSCertHostSnapshotLocked()
 		} else {
 			s.httpServers = nil
 			s.httpSlots = nil
@@ -946,6 +949,7 @@ func (s *Server) reconcileLegsLocked(addrs []string, isTLS bool, vrfProbeCache m
 	}
 	if isTLS {
 		s.httpsServers, s.httpsSlots = servers, slots
+		s.publishHTTPSCertHostSnapshotLocked()
 	} else {
 		s.httpServers, s.httpSlots = servers, slots
 	}
