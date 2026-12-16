@@ -1000,6 +1000,15 @@ func alignSiblings(oldNodes, newNodes []*Node) siblingAlignment {
 		}
 	}
 	markMovedPairs(&a)
+	// #20533: oldByKey iteration order is randomized by Go's map iterator.
+	// Order identity-matched pairs deterministically by new authored index so
+	// recursive diffNodes emits [edit ...] sections in configuration order.
+	slices.SortFunc(a.pairs, func(x, y [2]int) int {
+		if x[1] != y[1] {
+			return x[1] - y[1]
+		}
+		return x[0] - y[0]
+	})
 	for i := range oldNodes {
 		if !matchedOld[i] {
 			a.oldOnly = append(a.oldOnly, i)
