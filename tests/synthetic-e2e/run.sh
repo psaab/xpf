@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# run.sh: entrypoint for xpf's single-host netns/veth synthetic E2E matrix.
+# run.sh: entrypoint for the single-host Linux kernel netns/veth fixture baseline (#20427).
+# NON-PRODUCT BASELINE: exercises Linux kernel forwarding and inline nftables
+# rules only; starts no xpf component and does not certify xpf forwarding.
 #
 # Usage:
 #   tests/synthetic-e2e/run.sh --selftest      # unprivileged validation (<5s)
-#   sudo tests/synthetic-e2e/run.sh            # full live netns/veth matrix (<60s)
+#   sudo tests/synthetic-e2e/run.sh            # full live Linux-kernel netns/veth baseline (<60s)
 #   tests/synthetic-e2e/run.sh --list          # list all scenarios
 set -euo pipefail
 
@@ -252,6 +254,25 @@ EOF
 		rm -rf "$tmp_empty"
 		trap - EXIT
 		echo "PASS  make all fails closed on zero selected or all-skipped scenarios"
+
+		# #20427: pin explicit Linux-kernel non-product scope disclosures so
+		# this standalone netns/nftables fixture cannot silently re-claim xpf
+		# product forwarding coverage.
+		for doc_check in \
+			"$HERE/README.md|NOT an xpf product dataplane gate" \
+			"$HERE/README.md|starts \*\*no xpf component\*\*" \
+			"$HERE/Makefile|NON-PRODUCT BASELINE" \
+			"$HERE/Makefile|no xpf component started" \
+			"$HERE/lib/common.sh|starts no xpf component" \
+			"$HERE/run.sh|NON-PRODUCT BASELINE"; do
+			dc_file="${doc_check%%|*}"
+			dc_pat="${doc_check#*|}"
+			if ! grep -Eq "$dc_pat" "$dc_file"; then
+				echo "FAIL  missing #20427 non-product scope disclosure ($dc_pat) in $dc_file" >&2
+				exit 1
+			fi
+		done
+		echo "PASS  Linux-kernel non-product scope disclosures present (#20427)"
 
 		echo "synthetic-e2e selftest: ALL CHECKS PASSED"
 		;;

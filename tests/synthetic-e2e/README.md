@@ -1,10 +1,23 @@
-# Single-Host Synthetic E2E Matrix (`tests/synthetic-e2e/`)
+# Single-Host Linux Kernel Netns Fixture Baseline (`tests/synthetic-e2e/`)
 
-Fast, self-contained single-host `netns`/`veth` + Python packet-crafting end-to-end
-forwarding matrix runnable in `< 60s` without requiring multi-VM Incus clusters.
-Every scenario executes inside an isolated `unshare --mount --net` sandbox with
-a private tmpfs on `/run/netns` (`lib/runlab.sh`) so zero host network namespaces
-or interfaces can ever leak, even on `SIGKILL`.
+> **Scope notice (#20427 — NOT an xpf product dataplane gate):**
+> This suite is a standalone **Linux kernel `netns`/`veth` + `nftables` fixture
+> baseline** and packet-crafter harness. The router namespace enables plain Linux
+> kernel forwarding (`net.ipv4.ip_forward=1`, `net.ipv6.conf.all.forwarding=1`)
+> and loads inline `nft` tables; it starts **no xpf component** (`xpfd`,
+> `xpf-userspace-dp`, eBPF/XDP shims, or xpf-generated rulesets) and is **not**
+> wired into top-level CI gates (`make test` / `make selftest`). A `PASS` here
+> validates host kernel networking and `lib/pktcraft.py` fixture mechanics only
+> — it **cannot** certify an xpf forwarding or firewall change. For product
+> dataplane verification, use the Incus HA/forwarding gates under `test/incus/`
+> and the Go/Rust kernel selftest legs (`test/daemon/`, `test/routing/`,
+> `test/nftables/`, `test/fabricsegment/`).
+
+Fast, self-contained single-host `netns`/`veth` + Python packet-crafting Linux
+kernel fixture matrix runnable in `< 60s` without requiring multi-VM Incus
+clusters. Every scenario executes inside an isolated `unshare --mount --net`
+sandbox with a private tmpfs on `/run/netns` (`lib/runlab.sh`) so zero host
+network namespaces or interfaces can ever leak, even on `SIGKILL`.
 
 ## Quickstart
 

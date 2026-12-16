@@ -1,4 +1,7 @@
-# Single-host synthetic end-to-end forwarding matrix for xpf.
+# Single-host Linux kernel netns/veth + nftables fixture baseline (#20427).
+# NON-PRODUCT BASELINE: starts NO xpf component (xpfd / userspace-dp / XDP);
+# validates Linux kernel forwarding, inline nftables rules, and lib/pktcraft.py
+# fixture mechanics only. Not wired into root CI gates.
 #
 #   make selftest     Run unprivileged harness & packet-crafter self-tests (<5s)
 #   sudo make         Run every live netns/veth forwarding scenario (<60s)
@@ -14,6 +17,7 @@ RUN := bash lib/runlab.sh $(TEST_TIMEOUT)
 .PHONY: all list selftest clean $(TESTS)
 
 all:
+	@echo "NOTE: Linux-kernel netns/nftables fixture baseline only (no xpf component started; does not certify xpf forwarding; #20427)"
 	@if [ -z "$(strip $(TESTS))" ]; then \
 	  echo "  NO SCENARIOS FOUND: wildcard [0-9][0-9]-*/run.sh matched nothing." >&2; \
 	  exit 1; \

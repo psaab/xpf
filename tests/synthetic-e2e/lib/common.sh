@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# common.sh: shared netns/veth topology helpers for xpf synthetic E2E tests.
+# common.sh: shared netns/veth Linux-kernel fixture helpers (non-xpf baseline; #20427).
+# Configures plain Linux kernel IPv4/IPv6 forwarding; starts no xpf component.
 set -euo pipefail
 
 E2E_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
