@@ -211,7 +211,187 @@ mutation_norm_path() {
 	printf '%s\n' "$out"
 }
 
-# mutation_lang_of FILE -> go|go-ignored|rust|rust-bench|rust-xdp|rust-standalone|unknown
+# mutation_go_build_class NORM [REPO_ROOT] -> go|go-build-excluded|go-build-compile-only
+#
+# #20399: Evaluate Go filename GOOS/GOARCH suffixes and pre-package `//go:build`
+# / `// +build` constraints against the default Linux `make test-go` build
+# context so build-excluded sources (`//go:build !linux`, `//go:build ignore`,
+# `*_darwin.go`) and compile-only tagged tests (`//go:build functional1944`,
+# `//go:build charon_integration`) are REFUSED instead of falsely scoring
+# `ESCAPED` on an unchanged default Linux test run.
+mutation_go_build_class() {
+	local norm="$1" root="${2:-${REPO:-}}"
+	local goos="${MUTATE_GOOS:-linux}" goarch="${MUTATE_GOARCH:-}"
+	if [ -z "$goarch" ]; then
+		case "$(uname -m)" in
+		x86_64|amd64) goarch="amd64" ;;
+		aarch64|arm64) goarch="arm64" ;;
+		*) goarch="$(uname -m)" ;;
+		esac
+	fi
+
+	# Filename-based GOARCH/GOOS suffix check (works even for synthetic paths).
+	# Strip a matched _$GOARCH first so compound *_darwin_amd64.go /
+	# *_windows_amd64_test.go names still have their _$GOOS checked (#20399).
+	local base="${norm##*/}"
+	local stem="${base%.go}"
+	stem="${stem%_test}"
+	case "$stem" in
+	*_386|*_amd64|*_arm|*_arm64|*_loong64|*_mips|*_mips64|*_mips64le|*_mipsle|*_ppc64|*_ppc64le|*_riscv64|*_s390x|*_wasm)
+		if [ "${stem##*_}" != "$goarch" ]; then
+			printf 'go-build-excluded\n'
+			return
+		fi
+		stem="${stem%_*}"
+		;;
+	esac
+	case "$stem" in
+	*_aix|*_android|*_darwin|*_dragonfly|*_freebsd|*_hurd|*_illumos|*_ios|*_js|*_linux|*_netbsd|*_openbsd|*_plan9|*_solaris|*_tamago|*_wasip1|*_windows)
+		if [ "${stem##*_}" != "$goos" ]; then
+			printf 'go-build-excluded\n'
+			return
+		fi
+		;;
+	esac
+
+	local disk_path=""
+	if [ -n "$root" ] && [ -f "$root/$norm" ]; then
+		disk_path="$root/$norm"
+	elif [ -z "$root" ] && [ -f "$norm" ]; then
+		disk_path="$norm"
+	fi
+	[ -n "$disk_path" ] || { printf 'go\n'; return; }
+
+	# Fast path: read only up to the first `^package ` line; skip Python when
+	# the file carries no pre-package build constraint.
+	local directives
+	directives=$(awk '
+		/^package[[:space:]]/ { exit }
+		/^\/\/go:build[[:space:]]/ { print "GB:" substr($0, 11); next }
+		/^\/\/[[:space:]]*\+build[[:space:]]/ {
+			line = $0
+			sub(/^\/\/[[:space:]]*\+build[[:space:]]+/, "", line)
+			print "PB:" line
+			next
+		}
+	' "$disk_path")
+	[ -n "$directives" ] || { printf 'go\n'; return; }
+
+	MUTATE_DIRECTIVES="$directives" MUTATE_GOOS_EFF="$goos" MUTATE_GOARCH_EFF="$goarch" \
+		MUTATE_NORM="$norm" python3 - <<'PY'
+import os, re
+
+directives = os.environ["MUTATE_DIRECTIVES"].splitlines()
+goos = os.environ["MUTATE_GOOS_EFF"]
+goarch = os.environ["MUTATE_GOARCH_EFF"]
+norm = os.environ["MUTATE_NORM"]
+
+unix_oses = {
+    "aix", "android", "darwin", "dragonfly", "freebsd", "hurd",
+    "illumos", "ios", "linux", "netbsd", "openbsd", "solaris",
+}
+known_os_arch = unix_oses | {
+    "js", "plan9", "tamago", "wasip1", "windows",
+    "386", "amd64", "arm", "arm64", "loong64", "mips", "mips64",
+    "mips64le", "mipsle", "ppc64", "ppc64le", "riscv64", "s390x", "wasm",
+}
+active = {goos, goarch, "gc", "cgo"} | {f"go1.{i}" for i in range(1, 27)}
+if goos in unix_oses:
+    active.add("unix")
+
+gb = [d[3:].strip() for d in directives if d.startswith("GB:")]
+pb = [d[3:].strip() for d in directives if d.startswith("PB:")]
+
+def eval_gobuild(expr):
+    tokens = re.findall(r'\|\||&&|!|\(|\)|[A-Za-z0-9_.-]+', expr)
+    pos = [0]
+    def peek():
+        return tokens[pos[0]] if pos[0] < len(tokens) else None
+    def parse_or():
+        v = parse_and()
+        while peek() == "||":
+            pos[0] += 1
+            r = parse_and()
+            v = v or r
+        return v
+    def parse_and():
+        v = parse_unary()
+        while peek() == "&&":
+            pos[0] += 1
+            r = parse_unary()
+            v = v and r
+        return v
+    def parse_unary():
+        t = peek()
+        if t == "!":
+            pos[0] += 1
+            return not parse_unary()
+        if t == "(":
+            pos[0] += 1
+            v = parse_or()
+            if peek() != ")":
+                raise ValueError("missing )")
+            pos[0] += 1
+            return v
+        if t is None or t in ("||", "&&", ")"):
+            raise ValueError("unexpected token")
+        pos[0] += 1
+        return t in active
+    res = parse_or()
+    if pos[0] != len(tokens):
+        raise ValueError("trailing tokens")
+    return res
+
+try:
+    if gb:
+        if len(gb) > 1:
+            print("go-build-excluded")
+        else:
+            expr = gb[0]
+            ok = eval_gobuild(expr)
+            if ok:
+                print("go")
+            elif (
+                norm.endswith("_test.go")
+                and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', expr)
+                and expr != "ignore"
+                and expr not in known_os_arch
+            ):
+                print("go-build-compile-only")
+            else:
+                print("go-build-excluded")
+    else:
+        ok = True
+        for line in pb:
+            line_ok = False
+            for term in line.split():
+                parts = term.split(",")
+                term_ok = True
+                for p in parts:
+                    if p.startswith("!"):
+                        term_ok = term_ok and (p[1:] not in active)
+                    else:
+                        term_ok = term_ok and (p in active)
+                line_ok = line_ok or term_ok
+            ok = ok and line_ok
+        if ok:
+            print("go")
+        elif (
+            norm.endswith("_test.go")
+            and len(pb) == 1
+            and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', pb[0])
+            and pb[0] != "ignore"
+            and pb[0] not in known_os_arch
+        ):
+            print("go-build-compile-only")
+        else:
+            print("go-build-excluded")
+except Exception:
+    print("go-build-excluded")
+PY
+}
+
+# mutation_lang_of FILE -> go|go-ignored|go-build-excluded|go-build-compile-only|rust|rust-bench|rust-xdp|rust-standalone|unknown
 #
 # #19573: Classify files by normalized repo-relative path and build-gate
 # compile-unit membership, NOT bare file extension.
@@ -263,7 +443,7 @@ mutation_lang_of() {
 			printf 'go-ignored\n'
 			;;
 		*)
-			printf 'go\n'
+			mutation_go_build_class "$norm" "${2-}"
 			;;
 		esac
 		;;

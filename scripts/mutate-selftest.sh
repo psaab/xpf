@@ -1673,6 +1673,106 @@ ck "e2e slash + colliding labels all score KILLED with no blank verdict (#20398)
 ck "e2e colliding sanitized labels write distinct log files (3 logs) (#20398)" "3" \
 	"$(find "$r20398_dir/work" -maxdepth 1 -name 'cell-*.log' | wc -l | tr -d ' ')"
 
+echo "== Go build-constrained file refusal (#20399) =="
+repo_root="$(cd "$here/.." && pwd)"
+for p in \
+	pkg/fabricsegment/sampler_other.go \
+	pkg/nicstats/nicstats_other.go \
+	pkg/snmp/pktinfo_other.go \
+	pkg/snmp/trap_route_other.go \
+	pkg/upgrade/manifest/gen_bins.go; do
+	ck "real excluded Go file $p -> go-build-excluded (#20399)" "go-build-excluded" \
+		"$(mutation_lang_of "$p" "$repo_root")"
+done
+for p in \
+	pkg/daemon/login_password_functional_test.go \
+	pkg/daemon/shadow_utils_guard_functional_19102_test.go \
+	pkg/ipsec/peer_failover_charon_19368_test.go; do
+	ck "real compile-only tagged test $p -> go-build-compile-only (#20399)" "go-build-compile-only" \
+		"$(mutation_lang_of "$p" "$repo_root")"
+done
+for p in \
+	pkg/nicstats/nicstats_linux.go \
+	pkg/daemon/shadow_utils_guard_19102_test.go \
+	pkg/dataplane/retirement_boundary_canary_test.go \
+	pkg/natshow/source.go; do
+	ck "real active Linux Go file $p -> go (#20399)" "go" \
+		"$(mutation_lang_of "$p" "$repo_root")"
+done
+ck "synthetic non-linux GOOS suffix -> go-build-excluded (#20399)" "go-build-excluded" \
+	"$(mutation_lang_of pkg/demo/foo_darwin.go)"
+ck "compound *_darwin_amd64.go -> go-build-excluded (#20399)" "go-build-excluded" \
+	"$(MUTATE_GOARCH=amd64 mutation_lang_of pkg/demo/foo_darwin_amd64.go)"
+ck "compound *_windows_amd64_test.go -> go-build-excluded (#20399)" "go-build-excluded" \
+	"$(MUTATE_GOARCH=amd64 mutation_lang_of pkg/demo/foo_windows_amd64_test.go)"
+ck "MUTATE_GOOS=darwin excludes *_linux.go (#20399)" "go-build-excluded" \
+	"$(MUTATE_GOOS=darwin mutation_lang_of pkg/demo/foo_linux.go)"
+mkdir -p "$W/buildtag-20399/pkg/demo"
+printf '//+build !linux\n\npackage demo\n' > "$W/buildtag-20399/pkg/demo/nospace.go"
+printf '//go:build linux\n//go:build linux\n\npackage demo\n' > "$W/buildtag-20399/pkg/demo/multi.go"
+ck "legacy //+build without space after // -> go-build-excluded (#20399)" "go-build-excluded" \
+	"$(mutation_lang_of pkg/demo/nospace.go "$W/buildtag-20399")"
+ck "multiple //go:build lines fail closed to go-build-excluded (#20399)" "go-build-excluded" \
+	"$(mutation_lang_of pkg/demo/multi.go "$W/buildtag-20399")"
+
+r20399_dir="$W/e2e-20399"
+r20399_repo="$r20399_dir/repo"
+r20399_bin="$r20399_dir/bin"
+mkdir -p "$r20399_repo/pkg/demo" "$r20399_bin" "$r20399_dir/work"
+cat > "$r20399_repo/pkg/demo/other.go" <<'EOF'
+//go:build !linux
+
+package demo
+func stub() int { return 1 }
+EOF
+cat > "$r20399_repo/pkg/demo/tagged_test.go" <<'EOF'
+//go:build functional1944
+
+package demo
+func helper() int { return 1 }
+EOF
+cat > "$r20399_repo/pkg/demo/linux.go" <<'EOF'
+//go:build linux
+
+package demo
+func active() int { return 1 }
+EOF
+git -C "$r20399_repo" init -q
+git -C "$r20399_repo" config user.name "mutate-selftest"
+git -C "$r20399_repo" config user.email "mutate-selftest@example.invalid"
+git -C "$r20399_repo" add pkg/demo/
+git -C "$r20399_repo" commit -q -m "base"
+
+cat > "$r20399_bin/make" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "call" >> "$CALLS_LOG"
+cat > "$GOTESTJSON" <<'JSON'
+{"Action":"run","Package":"github.com/psaab/xpf/pkg/demo","Test":"TestActive"}
+{"Action":"fail","Package":"github.com/psaab/xpf/pkg/demo","Test":"TestActive"}
+{"Action":"fail","Package":"github.com/psaab/xpf/pkg/demo"}
+JSON
+echo "--- FAIL: TestActive (0.01s)"
+echo "FAIL	github.com/psaab/xpf/pkg/demo	0.02s"
+exit 1
+EOF
+chmod +x "$r20399_bin/make"
+
+{
+	printf 'Excl\tpkg/demo/other.go\treturn 1\treturn 2\n'
+	printf 'Tagged\tpkg/demo/tagged_test.go\treturn 1\treturn 2\n'
+	printf 'Linux\tpkg/demo/linux.go\treturn 1\treturn 2\tTestActive\n'
+} > "$r20399_dir/spec.tsv"
+
+PATH="$r20399_bin:$PATH" REPO="$r20399_repo" CALLS_LOG="$r20399_dir/make.calls" \
+	MUTATE_WORKDIR="$r20399_dir/work" GOTESTJSON_LOG="$r20399_dir/gotest.json" \
+	bash "$here/mutate.sh" "$r20399_dir/spec.tsv" "$r20399_dir/out.tsv" > "$r20399_dir/run.stdout" 2>&1
+ck "e2e build-constrained Go batch invokes make once (active linux cell only) (#20399)" "1" \
+	"$(wc -l < "$r20399_dir/make.calls" | tr -d ' ')"
+ck "e2e build-constrained Go batch refuses excluded/tagged and kills active (#20399)" \
+	$'Excl=REFUSED(no gate covers: go-build-excluded)\nTagged=REFUSED(no gate covers: go-build-compile-only)\nLinux=KILLED' \
+	"$(awk -F'\t' 'NR>1 { print $1 "=" $8 }' "$r20399_dir/out.tsv")"
+
 echo
 if [ "$fails" -eq 0 ]; then
 	echo "mutate-selftest: all checks passed"
