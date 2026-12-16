@@ -827,11 +827,27 @@ func (o k8sServiceOwner) String() string {
 	return o.Namespace + "/" + o.ServiceName
 }
 
+func cloneK8sServiceGroups(in []k8s.ServiceBackendGroup) []k8s.ServiceBackendGroup {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]k8s.ServiceBackendGroup, len(in))
+	for i, g := range in {
+		cp := g
+		cp.ClusterIPs = append([]string(nil), g.ClusterIPs...)
+		cp.Backends = append([]k8s.ServiceBackend(nil), g.Backends...)
+		out[i] = cp
+	}
+	return out
+}
+
 func (d *Daemon) onK8sServiceUpdate(groups []k8s.ServiceBackendGroup) {
 	if d == nil {
 		return
 	}
+	cached := cloneK8sServiceGroups(groups)
 	d.k8sMu.Lock()
+	d.k8sLastServiceGroups = cached
 	hook := d.k8sServiceHook
 	d.k8sMu.Unlock()
 
@@ -839,18 +855,46 @@ func (d *Daemon) onK8sServiceUpdate(groups []k8s.ServiceBackendGroup) {
 		hook(groups)
 	}
 
-	d.syncK8sServiceGroupsToLB(groups)
+	d.syncK8sServiceGroupsToLB()
 }
 
-func (d *Daemon) syncK8sServiceGroupsToLB(groups []k8s.ServiceBackendGroup) {
+// reconcileK8sServiceBackendsForLB re-matches the last observed Kubernetes
+// Service snapshot after an LB VIP config commit (day-2 VIP creation or
+// remove/re-add) so config-first and service-first orders converge identically
+// without waiting for an unrelated cluster watch event (#20168).
+func (d *Daemon) reconcileK8sServiceBackendsForLB() {
+	if d == nil || d.lb == nil {
+		return
+	}
+	d.k8sMu.Lock()
+	hasWork := len(d.k8sLastServiceGroups) > 0 || len(d.k8sOwnedVIPs) > 0
+	d.k8sMu.Unlock()
+	if !hasWork {
+		return
+	}
+
+	d.syncK8sServiceGroupsToLB()
+}
+
+func (d *Daemon) syncK8sServiceGroupsToLB() {
 	lbMgr := d.lb
 	if lbMgr == nil {
 		return
 	}
+	d.k8sServiceSyncMu.Lock()
+	defer d.k8sServiceSyncMu.Unlock()
 
-	state := lbMgr.State()
-	vipExists := make(map[string]struct{}, len(state.VIPs))
-	for _, v := range state.VIPs {
+	// Snapshot the latest cached Service groups INSIDE k8sServiceSyncMu so a
+	// slower reconcile can never overwrite fresher backends (#20168).
+	d.k8sMu.Lock()
+	groups := cloneK8sServiceGroups(d.k8sLastServiceGroups)
+	d.k8sMu.Unlock()
+
+	// Use EffectiveProgram() rather than State() so K8s Service sync never
+	// triggers an unnecessary lb_stats dataplane RPC (#20168).
+	prog := lbMgr.EffectiveProgram()
+	vipExists := make(map[string]struct{}, len(prog.VIPs))
+	for _, v := range prog.VIPs {
 		vipExists[v.Name] = struct{}{}
 	}
 
@@ -860,7 +904,7 @@ func (d *Daemon) syncK8sServiceGroupsToLB(groups []k8s.ServiceBackendGroup) {
 	}
 	claimsByVIP := make(map[string]map[k8sServiceOwner][]lb.BackendInput)
 	for _, g := range groups {
-		vipName := matchK8sServiceToVIP(state.VIPs, g)
+		vipName := matchK8sServiceToVIP(prog.VIPs, g)
 		if vipName == "" {
 			continue
 		}
@@ -994,7 +1038,7 @@ func (d *Daemon) syncK8sServiceGroupsToLB(groups []k8s.ServiceBackendGroup) {
 // (`<namespace>/<service>`). Unqualified bare Service names, ambiguous
 // dash-qualified `<namespace>-<service>` names, and user-controlled
 // spec.externalIPs are never matched (#19982).
-func matchK8sServiceToVIP(vips []lb.VIPState, g k8s.ServiceBackendGroup) string {
+func matchK8sServiceToVIP(vips []lb.ProgramVIP, g k8s.ServiceBackendGroup) string {
 	hasQualified := g.Namespace != "" && g.ServiceName != ""
 	slashQualified := ""
 	if hasQualified {
@@ -1053,6 +1097,7 @@ func (d *Daemon) stopK8sReconciler() {
 	d.k8sLBHBDone = nil
 	d.k8sOwnedVIPs = nil
 	d.k8sVIPOwner = nil
+	d.k8sLastServiceGroups = nil
 	d.k8sMu.Unlock()
 
 	if hbCancel != nil {

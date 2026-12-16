@@ -68,6 +68,10 @@ func (d *Daemon) reconcileLB(cfg *config.Config) {
 	if err := d.lb.SetConfig(cfg.Services.LoadBalancer); err != nil {
 		slog.Warn("load-balancer: failed to apply config", "err", err)
 	}
+	// SetConfig commits m.cfg even when the initial dataplane push returns a
+	// transient error; still reconcile cached K8s backends so the effective
+	// program converges as soon as push succeeds (#20168).
+	d.reconcileK8sServiceBackendsForLB()
 }
 
 func (d *Daemon) lbState() lb.StateSnapshot {

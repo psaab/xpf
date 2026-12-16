@@ -143,10 +143,12 @@ type Daemon struct {
 	lcpSink              lcp.RawTxSink
 	k8sMu                sync.Mutex
 	k8sPolicyApplyMu     sync.Mutex
+	k8sServiceSyncMu     sync.Mutex
 	k8sReconciler        *k8s.Reconciler
 	k8sLastSnapshot      k8s.ReconcileSnapshot
 	k8sLastPolicyStanzas string
 	k8sLastPolicyOverlay *K8sPolicyOverlay
+	k8sLastServiceGroups []k8s.ServiceBackendGroup
 	k8sOwnedVIPs         map[string]struct{}
 	k8sVIPOwner          map[string]k8sServiceOwner
 	k8sLBHBCancel        context.CancelFunc
