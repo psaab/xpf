@@ -10,19 +10,6 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-fn make_temp_sock_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "xpf-pktio-{tag}-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).expect("create temp sock dir");
-    dir
-}
-
 fn build_bare_l3_tcp_v4(
     src_ip: [u8; 4],
     dst_ip: [u8; 4],
@@ -103,36 +90,187 @@ fn pktio_runtime_default_fastpath_gate_inactive() {
 }
 
 #[test]
-fn pktio_runtime_memif_vhost_inmemory_and_bond_dispatch() {
-    let dir = make_temp_sock_dir("dispatch");
-    let memif_sock = dir.join("memif0.sock");
-    let vhost_sock = dir.join("vhost0.sock");
-
+fn pktio_runtime_rejects_unwired_memif_vhost_bonds_and_tunnel_gro_20037_20271() {
     let rt = PktIoRuntime::new();
-    rt.apply_config(
-        vec![
-            RuntimePortConfig {
+
+    // Production apply_config must reject unwired memif (#20037).
+    let memif_err = rt
+        .apply_config(
+            vec![RuntimePortConfig {
                 name: "memif0".into(),
                 driver: PktIoBackendKind::Memif,
                 port_id: 1,
                 ifindex: 10,
-                socket_path: memif_sock.to_string_lossy().into_owned(),
+                socket_path: "/tmp/nonexistent-memif0.sock".into(),
+                vnet_hdr: false,
+                gso_enabled: false,
+                mtu: 1500,
+            }],
+            vec![],
+            false,
+            false,
+            64,
+        )
+        .unwrap_err();
+    assert!(
+        memif_err.contains("memif"),
+        "expected memif refusal, got: {memif_err}"
+    );
+
+    // Production apply_config must reject unwired vhost_user (#20271).
+    let vhost_err = rt
+        .apply_config(
+            vec![RuntimePortConfig {
+                name: "vhost0".into(),
+                driver: PktIoBackendKind::VhostUser,
+                port_id: 2,
+                ifindex: 11,
+                socket_path: "/tmp/nonexistent-vhost0.sock".into(),
+                vnet_hdr: true,
+                gso_enabled: false,
+                mtu: 1500,
+            }],
+            vec![],
+            false,
+            false,
+            64,
+        )
+        .unwrap_err();
+    assert!(
+        vhost_err.contains("vhost_user"),
+        "expected vhost_user refusal, got: {vhost_err}"
+    );
+
+    // Production apply_config must reject unwired bonds (#20271).
+    let bond_err = rt
+        .apply_config(
+            vec![],
+            vec![RuntimeBondConfig {
+                bond_if_id: 100,
+                name: "ae0".into(),
+                members: vec![1, 3],
+                active_members: Some(vec![1, 3]),
+            }],
+            false,
+            false,
+            64,
+        )
+        .unwrap_err();
+    assert!(
+        bond_err.contains("bonding"),
+        "expected bonding refusal, got: {bond_err}"
+    );
+
+    // Production apply_config must reject unwired tunnel_gro (#20264/#20271).
+    let gro_err = rt
+        .apply_config(vec![], vec![], false, true, 64)
+        .unwrap_err();
+    assert!(
+        gro_err.contains("tunnel_gro"),
+        "expected tunnel_gro refusal, got: {gro_err}"
+    );
+
+    let st = rt.status_snapshot();
+    assert!(!st.tunnel_gro_enabled);
+    assert!(st.bonds.is_empty());
+    assert!(st.compiled_drivers.contains(&"af_packet".to_string()));
+    assert!(!st.compiled_drivers.contains(&"memif".to_string()));
+    assert!(!st.compiled_drivers.contains(&"vhost_user".to_string()));
+}
+
+#[test]
+fn pktio_runtime_reconciles_ports_independently_on_vanished_interface_20041() {
+    let rt = PktIoRuntime::new();
+
+    // Even when an af_packet port references a vanished interface, a sibling
+    // valid port in the same sync MUST still be published (never blocked by
+    // the vanished port).
+    let err = rt
+        .apply_config(
+            vec![
+                RuntimePortConfig {
+                    name: "xpf-vanished-999".into(),
+                    driver: PktIoBackendKind::AfPacket,
+                    port_id: 10,
+                    ifindex: 0,
+                    socket_path: String::new(),
+                    vnet_hdr: true,
+                    gso_enabled: false,
+                    mtu: 1500,
+                },
+                RuntimePortConfig {
+                    name: "loop0".into(),
+                    driver: PktIoBackendKind::InMemory,
+                    port_id: 3,
+                    ifindex: 12,
+                    socket_path: String::new(),
+                    vnet_hdr: true,
+                    gso_enabled: true,
+                    mtu: 1500,
+                },
+            ],
+            vec![],
+            true,
+            false,
+            64,
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("xpf-vanished-999"),
+        "per-port error must name vanished interface, got: {err}"
+    );
+
+    let st = rt.status_snapshot();
+    assert_eq!(st.active_ports.len(), 1);
+    assert_eq!(st.active_ports[0].name, "loop0");
+
+    // Loopback TX + RX through in-memory PktIo port 3 works and preserves counters.
+    let pkt = PktBuf::from_slice(&[0xaa; 64]);
+    assert_eq!(rt.tx_port_batch(3, &[pkt]).expect("tx"), 1);
+    let mut rx_buf = vec![PktBuf::default(); 4];
+    assert_eq!(rt.rx_port_batch(3, &mut rx_buf).expect("rx"), 1);
+    assert_eq!(rx_buf[0].data.len(), 64);
+
+    // Re-applying with vanished port removed succeeds cleanly and keeps loop0's TX counter.
+    rt.apply_config(
+        vec![RuntimePortConfig {
+            name: "loop0".into(),
+            driver: PktIoBackendKind::InMemory,
+            port_id: 3,
+            ifindex: 12,
+            socket_path: String::new(),
+            vnet_hdr: true,
+            gso_enabled: true,
+            mtu: 1500,
+        }],
+        vec![],
+        true,
+        false,
+        64,
+    )
+    .expect("clean sync after removing vanished port");
+    let st2 = rt.status_snapshot();
+    assert_eq!(st2.active_ports.len(), 1);
+    assert_eq!(st2.active_ports[0].tx_packets, 1);
+}
+
+#[test]
+fn pktio_runtime_inmemory_and_bond_component_dispatch() {
+    let rt = PktIoRuntime::new();
+    rt.apply_config_with_unwired_for_test(
+        vec![
+            RuntimePortConfig {
+                name: "loop1".into(),
+                driver: PktIoBackendKind::InMemory,
+                port_id: 1,
+                ifindex: 10,
+                socket_path: String::new(),
                 vnet_hdr: false,
                 gso_enabled: false,
                 mtu: 1500,
             },
             RuntimePortConfig {
-                name: "vhost0".into(),
-                driver: PktIoBackendKind::VhostUser,
-                port_id: 2,
-                ifindex: 11,
-                socket_path: vhost_sock.to_string_lossy().into_owned(),
-                vnet_hdr: true,
-                gso_enabled: false,
-                mtu: 1500,
-            },
-            RuntimePortConfig {
-                name: "loop0".into(),
+                name: "loop3".into(),
                 driver: PktIoBackendKind::InMemory,
                 port_id: 3,
                 ifindex: 12,
@@ -152,11 +290,7 @@ fn pktio_runtime_memif_vhost_inmemory_and_bond_dispatch() {
         true,
         64,
     )
-    .expect("apply_config");
-
-    // BoundUnixEndpoint must materialize real listening sockets on disk.
-    assert!(memif_sock.exists(), "memif Unix socket must exist on disk");
-    assert!(vhost_sock.exists(), "vhost Unix socket must exist on disk");
+    .expect("apply_config_with_unwired_for_test");
 
     assert!(rt.has_active_hooks());
     assert!(rt.has_bonds());
@@ -172,17 +306,10 @@ fn pktio_runtime_memif_vhost_inmemory_and_bond_dispatch() {
         Some(3)
     );
 
-    // Loopback TX + RX through in-memory PktIo port 3.
-    let pkt = PktBuf::from_slice(&[0xaa; 64]);
-    assert_eq!(rt.tx_port_batch(3, &[pkt]).expect("tx"), 1);
-    let mut rx_buf = vec![PktBuf::default(); 4];
-    assert_eq!(rt.rx_port_batch(3, &mut rx_buf).expect("rx"), 1);
-    assert_eq!(rx_buf[0].data.len(), 64);
-
-    // Re-applying identical port 3 config must preserve its counters (no reopen/reset).
-    rt.apply_config(
+    // Explicit empty active_members must mark all members DOWN (returns None).
+    rt.apply_config_with_unwired_for_test(
         vec![RuntimePortConfig {
-            name: "loop0".into(),
+            name: "loop3".into(),
             driver: PktIoBackendKind::InMemory,
             port_id: 3,
             ifindex: 12,
@@ -191,7 +318,6 @@ fn pktio_runtime_memif_vhost_inmemory_and_bond_dispatch() {
             gso_enabled: true,
             mtu: 1500,
         }],
-        // Explicit empty active_members must mark all members DOWN (returns None).
         vec![RuntimeBondConfig {
             bond_if_id: 100,
             name: "ae0".into(),
@@ -202,34 +328,13 @@ fn pktio_runtime_memif_vhost_inmemory_and_bond_dispatch() {
         true,
         64,
     )
-    .expect("re-apply_config");
+    .expect("re-apply_config_with_unwired_for_test");
 
-    // Removed memif/vhost ports must unlink their Unix sockets on Drop.
-    assert!(
-        !memif_sock.exists(),
-        "memif Unix socket must be unlinked when port is removed"
-    );
-    assert!(
-        !vhost_sock.exists(),
-        "vhost Unix socket must be unlinked when port is removed"
-    );
     assert_eq!(
         rt.select_bond_egress_v4(100, [10, 0, 0, 1], [10, 0, 0, 2], 6, 40000, 443),
         None,
         "Some([]) active_members must mark all bond members down"
     );
-
-    let st = rt.status_snapshot();
-    assert_eq!(st.active_ports.len(), 1);
-    assert_eq!(
-        st.active_ports[0].tx_packets, 1,
-        "unchanged port must preserve TX counter across apply_config diff"
-    );
-    assert!(st.compiled_drivers.contains(&"af_packet".to_string()));
-    assert!(st.compiled_drivers.contains(&"memif".to_string()));
-    assert!(st.compiled_drivers.contains(&"vhost_user".to_string()));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -294,8 +399,8 @@ fn pktio_runtime_tunnel_gro_per_worker_burst_coalescing() {
     let coordinator = crate::afxdp::Coordinator::new();
     coordinator
         .pktio
-        .apply_config(vec![], vec![], false, true, 64)
-        .expect("apply_config");
+        .apply_config_with_unwired_for_test(vec![], vec![], false, true, 64)
+        .expect("apply_config_with_unwired_for_test");
 
     let seg1 = PktBuf::bare_l3(&build_bare_l3_tcp_v4(
         [10, 2, 0, 1],
@@ -327,9 +432,6 @@ fn pktio_runtime_tunnel_gro_per_worker_burst_coalescing() {
 
 #[test]
 fn pktio_control_socket_sync_status_and_l2_inject_round_trip() {
-    let dir = make_temp_sock_dir("ctrl");
-    let memif_sock = dir.join("cni-memif0.sock");
-
     let coordinator = crate::afxdp::Coordinator::new();
     let session_domain = coordinator.session_domain().clone();
     let state = Arc::new(Mutex::new(ServerState {
@@ -387,50 +489,67 @@ fn pktio_control_socket_sync_status_and_l2_inject_round_trip() {
     });
     assert!(!bad_driver.ok, "invalid driver must be rejected");
 
-    let sync_resp = rpc(ControlRequest {
+    // Unwired memif, bonds, and tunnel_gro must be rejected over sync_pktio (#20037/#20264/#20271).
+    let unwired_bond = rpc(ControlRequest {
         request_type: "sync_pktio".to_string(),
         suppress_status: true,
         pktio_sync: Some(PktIoSyncRequest {
-            ports: vec![
-                PktIoPortWire {
-                    name: "cni-memif0".into(),
-                    driver: "memif".into(),
-                    port_id: 1,
-                    ifindex: 20,
-                    socket_path: memif_sock.to_string_lossy().into_owned(),
-                    vnet_hdr: false,
-                    gso_enabled: true,
-                    mtu: 1500,
-                },
-                PktIoPortWire {
-                    name: "lcp-loop0".into(),
-                    driver: "in_memory".into(),
-                    port_id: 5,
-                    ifindex: 21,
-                    socket_path: String::new(),
-                    vnet_hdr: false,
-                    gso_enabled: false,
-                    mtu: 1500,
-                },
-            ],
+            ports: vec![],
             bonds: vec![PktIoBondWire {
                 bond_if_id: 200,
                 name: "ae1".into(),
                 members: vec![1, 5],
                 active_members: Some(vec![1]),
             }],
-            gso_enabled: true,
+            gso_enabled: false,
+            tunnel_gro_enabled: false,
+            tunnel_gro_max_flows: 64,
+        }),
+        ..Default::default()
+    });
+    assert!(!unwired_bond.ok, "unwired bonding must be rejected");
+
+    let unwired_gro = rpc(ControlRequest {
+        request_type: "sync_pktio".to_string(),
+        suppress_status: true,
+        pktio_sync: Some(PktIoSyncRequest {
+            ports: vec![],
+            bonds: vec![],
+            gso_enabled: false,
             tunnel_gro_enabled: true,
-            tunnel_gro_max_flows: 128,
+            tunnel_gro_max_flows: 64,
+        }),
+        ..Default::default()
+    });
+    assert!(!unwired_gro.ok, "unwired tunnel_gro must be rejected");
+
+    let sync_resp = rpc(ControlRequest {
+        request_type: "sync_pktio".to_string(),
+        suppress_status: true,
+        pktio_sync: Some(PktIoSyncRequest {
+            ports: vec![PktIoPortWire {
+                name: "lcp-loop0".into(),
+                driver: "in_memory".into(),
+                port_id: 5,
+                ifindex: 21,
+                socket_path: String::new(),
+                vnet_hdr: false,
+                gso_enabled: false,
+                mtu: 1500,
+            }],
+            bonds: vec![],
+            gso_enabled: true,
+            tunnel_gro_enabled: false,
+            tunnel_gro_max_flows: 64,
         }),
         ..Default::default()
     });
     assert!(sync_resp.ok, "sync_pktio failed: {}", sync_resp.error);
     let st = sync_resp.pktio_status.expect("pktio_status in sync reply");
-    assert_eq!(st.active_ports.len(), 2);
-    assert_eq!(st.active_ports[0].driver, "memif");
+    assert_eq!(st.active_ports.len(), 1);
+    assert_eq!(st.active_ports[0].driver, "in_memory");
     assert!(st.gso_enabled);
-    assert!(st.tunnel_gro_enabled);
+    assert!(!st.tunnel_gro_enabled);
 
     // Verbatim L2 injection via pktio_inject_l2 must deliver exact bytes to port 5.
     let arp_bytes: Vec<u8> = vec![
@@ -494,15 +613,53 @@ fn pktio_control_socket_sync_status_and_l2_inject_round_trip() {
     });
     assert!(query_resp.ok, "pktio_status failed: {}", query_resp.error);
     let queried = query_resp.pktio_status.expect("pktio_status");
-    assert_eq!(queried.bonds.len(), 1);
-    assert_eq!(queried.bonds[0].name, "ae1");
+    assert_eq!(queried.active_ports.len(), 1);
+    assert_eq!(queried.active_ports[0].name, "lcp-loop0");
+    assert!(queried.bonds.is_empty());
 
-    // Cleanly stop ports so BoundUnixEndpoint cleans up socket before removing dir.
+    // #20037/#20041/#20271: a rejected sync_pktio naming an unwired driver
+    // (memif) or duplicate port_id MUST fail upfront WITHOUT wiping live ports.
+    let bad_memif = rpc(ControlRequest {
+        request_type: "sync_pktio".to_string(),
+        suppress_status: true,
+        pktio_sync: Some(PktIoSyncRequest {
+            ports: vec![PktIoPortWire {
+                name: "memif0".into(),
+                driver: "memif".into(),
+                port_id: 9,
+                ifindex: 0,
+                socket_path: "/run/xpf/memif0.sock".into(),
+                vnet_hdr: false,
+                gso_enabled: false,
+                mtu: 1500,
+            }],
+            bonds: vec![],
+            gso_enabled: false,
+            tunnel_gro_enabled: false,
+            tunnel_gro_max_flows: 64,
+        }),
+        ..Default::default()
+    });
+    assert!(!bad_memif.ok, "unwired memif sync_pktio must fail");
+    let after_bad = rpc(ControlRequest {
+        request_type: "pktio_status".to_string(),
+        suppress_status: true,
+        ..Default::default()
+    })
+    .pktio_status
+    .expect("pktio_status after rejected memif");
+    assert_eq!(
+        after_bad.active_ports.len(),
+        1,
+        "rejected unwired-driver sync_pktio must not wipe live ports (#20037/#20041)"
+    );
+    assert_eq!(after_bad.active_ports[0].name, "lcp-loop0");
+    assert!(after_bad.gso_enabled);
+
     let _ = rpc(ControlRequest {
         request_type: "sync_pktio".to_string(),
         suppress_status: true,
         pktio_sync: Some(PktIoSyncRequest::default()),
         ..Default::default()
     });
-    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -7,11 +7,14 @@
 //! acquire/release per block) and optional `PACKET_VNET_HDR` for TCP GSO /
 //! UDP USO super-frames.
 
-use crate::pktio::{HwOffloadCaps, PktBuf, PktIo, PktIoError, PktIoStats, VirtioNetHdr};
+#[cfg(test)]
+use crate::pktio::{HwOffloadCaps, VirtioNetHdr};
+use crate::pktio::{PktBuf, PktIo, PktIoError, PktIoStats};
 use std::ffi::CString;
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::ptr;
+#[cfg(test)]
 use std::sync::atomic::{AtomicU32, Ordering};
 
 pub(crate) const SOL_PACKET: libc::c_int = 263;
@@ -26,9 +29,13 @@ pub(crate) const PACKET_FANOUT_HASH: u32 = 0;
 
 pub(crate) const TPACKET_V3: libc::c_int = 2;
 pub(crate) const TPACKET_ALIGNMENT: u32 = 16;
+#[cfg(test)]
 pub(crate) const TP_STATUS_KERNEL: u32 = 0;
+#[cfg(test)]
 pub(crate) const TP_STATUS_USER: u32 = 1 << 0;
+#[cfg(test)]
 pub(crate) const TP_STATUS_VLAN_VALID: u32 = 1 << 4;
+#[cfg(test)]
 pub(crate) const TP_STATUS_VLAN_TPID_VALID: u32 = 1 << 6;
 
 /// Default non-GSO ring geometry: 160 blocks x 64 KiB (page-aligned on 4K and 64K hosts).
@@ -60,6 +67,7 @@ pub(crate) struct TpacketReq3 {
 }
 
 /// Mirrors `struct tpacket_block_desc` (`linux/if_packet.h`, 48 bytes).
+#[cfg(test)]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct TpacketBlockDesc {
@@ -77,6 +85,7 @@ pub(crate) struct TpacketBlockDesc {
 }
 
 /// Mirrors `struct tpacket3_hdr` (`linux/if_packet.h`, 48 bytes).
+#[cfg(test)]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Tpacket3Hdr {
@@ -193,6 +202,7 @@ impl AfPacketConfig {
 /// Pure-memory `TPACKET_V3` block decoder shared by the live mmap ring and unit
 /// tests. All offsets are checked with `checked_add` and bounded against
 /// `block.len()` before any unaligned header read or slice copy.
+#[cfg(test)]
 pub(crate) fn parse_tpacket3_block(
     block: &[u8],
     vnet_hdr: bool,
@@ -282,14 +292,18 @@ pub(crate) fn parse_tpacket3_block(
 /// Live Linux `AF_PACKET` (`TPACKET_V3`) packet I/O backend.
 pub(crate) struct AfPacketPktIo {
     fd: libc::c_int,
-    ifindex: libc::c_int,
+    #[cfg(test)]
     port_id: u16,
     vnet_hdr: bool,
     ring_ptr: *mut u8,
     ring_len: usize,
+    #[cfg(test)]
     block_size: usize,
+    #[cfg(test)]
     block_nr: usize,
+    #[cfg(test)]
     cur_block: usize,
+    #[cfg(test)]
     cur_pkt_cursor: (u32, usize),
     stats: PktIoStats,
 }
@@ -324,14 +338,18 @@ impl AfPacketPktIo {
         match setup_afpacket_socket(fd, ifindex, cfg, &req) {
             Ok((ring_ptr, ring_len)) => Ok(Self {
                 fd,
-                ifindex,
+                #[cfg(test)]
                 port_id: cfg.port_id,
                 vnet_hdr: cfg.vnet_hdr,
                 ring_ptr,
                 ring_len,
+                #[cfg(test)]
                 block_size: req.tp_block_size as usize,
+                #[cfg(test)]
                 block_nr: req.tp_block_nr as usize,
+                #[cfg(test)]
                 cur_block: 0,
+                #[cfg(test)]
                 cur_pkt_cursor: (0, 0),
                 stats: PktIoStats::default(),
             }),
@@ -344,16 +362,7 @@ impl AfPacketPktIo {
         }
     }
 
-    #[inline]
-    pub(crate) fn raw_fd(&self) -> libc::c_int {
-        self.fd
-    }
-
-    #[inline]
-    pub(crate) fn ifindex(&self) -> libc::c_int {
-        self.ifindex
-    }
-
+    #[cfg(test)]
     fn block_status_atomic(&self, block_idx: usize) -> &AtomicU32 {
         let base = unsafe { self.ring_ptr.add(block_idx * self.block_size) };
         let status_ptr = unsafe { base.add(8).cast::<AtomicU32>() };
@@ -459,6 +468,7 @@ impl PktIo for AfPacketPktIo {
         "af_packet"
     }
 
+    #[cfg(test)]
     #[inline]
     fn hw_offload_caps(&self) -> HwOffloadCaps {
         HwOffloadCaps {
@@ -476,6 +486,7 @@ impl PktIo for AfPacketPktIo {
         }
     }
 
+    #[cfg(test)]
     fn rx_batch(&mut self, out: &mut [PktBuf]) -> Result<usize, PktIoError> {
         let mut total = 0usize;
         let mut blocks_checked = 0usize;

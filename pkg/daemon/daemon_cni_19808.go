@@ -118,6 +118,10 @@ func (m *daemonCNIPortManager) attachPort(ctx context.Context, req api.CNIAttach
 	if m.shuttingDown.Load() {
 		return api.CNIPortInfo{}, api.ErrCNIShuttingDown
 	}
+	// #20037: reject unsupported memif mode before plumbing or route install.
+	if strings.EqualFold(strings.TrimSpace(req.Mode), "memif") {
+		return api.CNIPortInfo{}, errors.New("cni: memif mode is not supported (external SOCK_SEQPACKET handshake and pod netdev plumbing not implemented, #20037)")
+	}
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 
@@ -481,7 +485,12 @@ func (m *daemonCNIPortManager) plumbAttach(ctx context.Context, req api.CNIAttac
 		return nil
 	}
 	if us := unwrapUserspaceManager(dp); us != nil {
-		return us.AttachCNIPort(req.HostIf, req.Mode, req.MemifSock)
+		// #19980: userspace-dp's PktIo runtime does not yet forward AF_PACKET
+		// pod RX frames into the worker pipeline or serve gateway ARP/ND for
+		// attached pods. Refuse ADD fail-closed instead of reporting success
+		// for a pod whose traffic would be blackholed.
+		_ = us
+		return fmt.Errorf("cni: userspace dataplane CNI veth forwarding and gateway ARP/ND are not wired; refusing attach of %q to avoid blackholed pod traffic (#19980)", req.HostIf)
 	}
 	return nil
 }

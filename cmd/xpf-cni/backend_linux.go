@@ -704,6 +704,20 @@ func unixHTTPGet(sockPath, path string) ([]byte, error) {
 	return body, nil
 }
 
+// daemonRejectionError distinguishes an explicit HTTP error returned by a
+// reachable xpfd control API from a transport/socket error when xpfd is down
+// (#20041).
+type daemonRejectionError struct {
+	method     string
+	path       string
+	statusCode int
+	body       string
+}
+
+func (e *daemonRejectionError) Error() string {
+	return fmt.Sprintf("xpfd %s %s returned HTTP %d: %s", e.method, e.path, e.statusCode, e.body)
+}
+
 func unixHTTPJSON(sockPath, method, path string, body []byte) error {
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -724,7 +738,12 @@ func unixHTTPJSON(sockPath, method, path string, body []byte) error {
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode >= 300 {
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("xpfd %s %s returned HTTP %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(snippet)))
+		return &daemonRejectionError{
+			method:     method,
+			path:       path,
+			statusCode: resp.StatusCode,
+			body:       strings.TrimSpace(string(snippet)),
+		}
 	}
 	return nil
 }

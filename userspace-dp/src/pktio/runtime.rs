@@ -1,39 +1,45 @@
-//! Live runtime coordinator for pluggable `PktIo` backends (`af_packet`,
-//! `memif`, `vhost_user`, `in_memory`), lock-free LAG/bond active-member
-//! hashing, software TX GSO segmentation, and per-worker RX Tunnel GRO
-//! coalescing (#19808).
+//! Runtime coordinator for pluggable non-AF_XDP `PktIo` ports (`af_packet`,
+//! `in_memory`) and software TX GSO segmentation on `tx_port_batch` /
+//! `inject_raw_l2` (#19808, #19980, #20037, #20041, #20271).
+//!
+//! # Production Scope vs. Test-Only Primitives (#20271, #20037, #20264)
+//! - **Live in production**: `af_packet` raw-L2 TX (`pktio_inject_l2` for LCP
+//!   TAP mirror frames), `in_memory` loopback (control-socket integration tests),
+//!   and software TX GSO segmentation on `tx_port_batch`.
+//! - **Not wired to production workers (rejected at `apply_config`)**:
+//!   `memif` (no external `SOCK_SEQPACKET` peer handshake / region-FD passing,
+//!   #20037), `vhost_user` (no guest vring negotiation, #20271), `bond`
+//!   (no worker egress caller, #20271), and `tunnel_gro` (no worker WG decap
+//!   caller, #20264/#20271). Their standalone component helpers remain
+//!   `#[cfg(test)]`-only.
+//! - **No frame-discarding poll thread (#19980)**: `PktIoRuntime` does NOT
+//!   spawn a background thread that drains and discards `rx_batch` frames.
 //!
 //! # Fast-Path HPC Invariant
 //! - Read-mostly config atomics live on their own 64-byte cache line
 //!   (`PktIoHotConfig`) strictly isolated from write-heavy stats counters
 //!   (`PktIoCounters`) to prevent false sharing.
-//! - When standard AF_XDP is used without `pktio` ports, bonds, GSO, or
-//!   Tunnel GRO enabled, `has_active_hooks()` returns `false` from a single
-//!   relaxed atomic load — **zero locks, zero heap allocations, and zero
-//!   background threads**.
-//! - `BondTable` lookups and `ManagedPort` table lookups use `ArcSwap`
-//!   (lock-free reads); each non-AF_XDP port owns its own per-port `Mutex`
-//!   so I/O syscalls on one port never serialize another.
+//! - When standard AF_XDP is used without `pktio` ports or GSO enabled,
+//!   `has_active_hooks()` returns `false` from a single relaxed atomic load —
+//!   **zero locks, zero heap allocations, and zero background threads**.
+//! - `ManagedPort` table lookups use `ArcSwap` (lock-free reads); each port
+//!   owns its own per-port `Mutex` so I/O syscalls on one port never serialize
+//!   another.
 
 use super::afpacket::{AfPacketConfig, AfPacketPktIo};
-use super::bond::{BondTable, bond_flow_hash_v4, bond_flow_hash_v6};
+#[cfg(test)]
+use super::bond::{BondTable, bond_flow_hash_v4};
 use super::gso::{self, GsoError, GsoStats};
-use super::memif::{MEMIF_DEFAULT_BUF_SIZE, MEMIF_DEFAULT_LOG2_RING, MemifConfig, MemifPktIo};
+#[cfg(test)]
 use super::tunnel_gro::{TunnelGroBatch, TunnelGroStats};
-use super::vhostuser::{VhostUserControlState, VhostUserPktIo};
 use super::{
     InMemoryPktIo, PktBuf, PktIo, PktIoBackendKind, PktIoError, PktIoStats,
     VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_GSO_TCPV6, VirtioNetHdr,
 };
 use arc_swap::ArcSwap;
 use std::collections::BTreeMap;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-use std::os::unix::net::UnixListener;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
-use std::time::Duration;
 
 /// Read-mostly configuration flags isolated on their own 64-byte cache line.
 #[repr(align(64))]
@@ -86,85 +92,9 @@ impl PktIoCounters {
     }
 }
 
-/// Bound Unix listener socket owned by a `memif` or `vhost_user` port.
-/// Unlinks the socket path on Drop only if its `(dev, ino)` still matches.
-pub(crate) struct BoundUnixEndpoint {
-    path: PathBuf,
-    dev: u64,
-    ino: u64,
-    listener: UnixListener,
-}
-
-impl BoundUnixEndpoint {
-    fn bind(sock_path: &str) -> Result<Self, PktIoError> {
-        if sock_path.is_empty() || sock_path.contains('\0') {
-            return Err(PktIoError::InvalidConfig("empty or NUL socket_path".into()));
-        }
-        let path = PathBuf::from(sock_path);
-        if !path.is_absolute() {
-            return Err(PktIoError::InvalidConfig(format!(
-                "socket_path {sock_path:?} must be absolute"
-            )));
-        }
-        if sock_path.len() > 107 {
-            return Err(PktIoError::InvalidConfig(format!(
-                "socket_path {sock_path:?} exceeds Linux sun_path ceiling"
-            )));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        if let Ok(meta) = std::fs::symlink_metadata(&path) {
-            if !meta.file_type().is_socket() {
-                return Err(PktIoError::InvalidConfig(format!(
-                    "refusing to unlink non-socket path {sock_path:?}"
-                )));
-            }
-            let _ = std::fs::remove_file(&path);
-        }
-        let listener = UnixListener::bind(&path)?;
-        listener.set_nonblocking(true)?;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        let meta = std::fs::symlink_metadata(&path)?;
-        Ok(Self {
-            path,
-            dev: meta.dev(),
-            ino: meta.ino(),
-            listener,
-        })
-    }
-
-    fn poll_accept_nonblocking(&self) {
-        // Accept pending control handshake connections without blocking worker poll.
-        let _ = self.listener.accept();
-    }
-}
-
-impl Drop for BoundUnixEndpoint {
-    fn drop(&mut self) {
-        if let Ok(meta) = std::fs::symlink_metadata(&self.path) {
-            if meta.file_type().is_socket() && meta.dev() == self.dev && meta.ino() == self.ino {
-                let _ = std::fs::remove_file(&self.path);
-            }
-        }
-    }
-}
-
 /// Static-dispatch enum over live non-AF_XDP packet I/O backends (zero vtable).
 pub(crate) enum LivePktIoPort {
     AfPacket(AfPacketPktIo),
-    Memif {
-        cfg: MemifConfig,
-        endpoint: Option<BoundUnixEndpoint>,
-        master: MemifPktIo,
-        _peer: MemifPktIo,
-    },
-    VhostUser {
-        socket_path: String,
-        endpoint: Option<BoundUnixEndpoint>,
-        control: VhostUserControlState,
-        port: Option<VhostUserPktIo>,
-    },
     InMemory(InMemoryPktIo),
 }
 
@@ -173,8 +103,6 @@ impl LivePktIoPort {
     pub(crate) fn driver_name(&self) -> &'static str {
         match self {
             Self::AfPacket(p) => p.driver_name(),
-            Self::Memif { master, .. } => master.driver_name(),
-            Self::VhostUser { .. } => "vhost_user",
             Self::InMemory(p) => p.driver_name(),
         }
     }
@@ -183,8 +111,6 @@ impl LivePktIoPort {
     pub(crate) fn link_up(&self) -> bool {
         match self {
             Self::AfPacket(p) => p.link_up(),
-            Self::Memif { master, .. } => master.link_up(),
-            Self::VhostUser { port, .. } => port.as_ref().is_some_and(PktIo::link_up),
             Self::InMemory(p) => p.link_up(),
         }
     }
@@ -193,34 +119,14 @@ impl LivePktIoPort {
     pub(crate) fn stats(&self) -> PktIoStats {
         match self {
             Self::AfPacket(p) => p.stats(),
-            Self::Memif { master, .. } => master.stats(),
-            Self::VhostUser { port, .. } => {
-                port.as_ref().map_or_else(PktIoStats::default, PktIo::stats)
-            }
             Self::InMemory(p) => p.stats(),
         }
     }
 
-    pub(crate) fn poll_control_endpoint(&self) {
-        match self {
-            Self::Memif {
-                endpoint: Some(ep), ..
-            }
-            | Self::VhostUser {
-                endpoint: Some(ep), ..
-            } => ep.poll_accept_nonblocking(),
-            _ => {}
-        }
-    }
-
+    #[cfg(test)]
     pub(crate) fn rx_batch(&mut self, out: &mut [PktBuf]) -> Result<usize, PktIoError> {
         match self {
             Self::AfPacket(p) => p.rx_batch(out),
-            Self::Memif { master, .. } => master.rx_batch(out),
-            Self::VhostUser { port, .. } => match port {
-                Some(v) => v.rx_batch(out),
-                None => Ok(0),
-            },
             Self::InMemory(p) => p.rx_batch(out),
         }
     }
@@ -228,24 +134,21 @@ impl LivePktIoPort {
     pub(crate) fn tx_batch(&mut self, pkts: &[PktBuf]) -> Result<usize, PktIoError> {
         match self {
             Self::AfPacket(p) => p.tx_batch(pkts),
-            Self::Memif { master, .. } => master.tx_batch(pkts),
-            Self::VhostUser { port, .. } => match port {
-                Some(v) => v.tx_batch(pkts),
-                None => Err(PktIoError::LinkDown),
-            },
             Self::InMemory(p) => p.tx_batch(pkts),
         }
     }
 }
 
-/// Per-worker reusable Tunnel GRO state (zero per-packet heap allocation,
-/// zero shared locks; flushes counters to `PktIoRuntime` once per burst).
+/// Test-only per-worker reusable Tunnel GRO state (#20264/#20271: not wired to
+/// production worker WG decap).
+#[cfg(test)]
 pub(crate) struct WorkerTunnelGro {
     batch: TunnelGroBatch,
     max_flows: usize,
     bare_l3: bool,
 }
 
+#[cfg(test)]
 impl WorkerTunnelGro {
     pub(crate) fn new_bare_l3(max_flows: usize) -> Self {
         let cap = max_flows.clamp(1, 4096);
@@ -354,36 +257,22 @@ struct ManagedPort {
     io: LivePktIoPort,
 }
 
-struct PollWorkerHandle {
-    stop: Arc<AtomicBool>,
-    join: Option<JoinHandle<()>>,
-}
-
-impl Drop for PollWorkerHandle {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(h) = self.join.take() {
-            let _ = h.join();
-        }
-    }
-}
-
-/// Shared runtime owner for pluggable packet I/O, lock-free bond hashing, GSO,
-/// and Tunnel GRO.
+/// Shared runtime owner for pluggable non-AF_XDP packet I/O ports and
+/// software TX GSO segmentation.
 pub(crate) struct PktIoRuntime {
     pub(crate) hot: PktIoHotConfig,
     pub(crate) counters: PktIoCounters,
-    /// Lock-free bond table for worker-thread egress selection & RX classification.
+    /// Test-only bond table (#20271: not wired to production worker egress).
+    #[cfg(test)]
     bonds: ArcSwap<BondTable>,
     /// Lock-free port registry mapping port_id -> per-port locked `ManagedPort`.
     ports: Arc<ArcSwap<BTreeMap<u16, Arc<Mutex<ManagedPort>>>>>,
-    /// Control-plane serialization for `apply_config`, bond carrier updates, and poll worker lifecycle.
+    /// Control-plane serialization for `apply_config`.
     ctrl_mu: Mutex<ControlState>,
 }
 
 struct ControlState {
     bond_configs: BTreeMap<u16, RuntimeBondConfig>,
-    poll_worker: Option<PollWorkerHandle>,
 }
 
 impl Default for PktIoRuntime {
@@ -408,11 +297,11 @@ impl PktIoRuntime {
         Self {
             hot: PktIoHotConfig::new(),
             counters: PktIoCounters::new(),
+            #[cfg(test)]
             bonds: ArcSwap::from_pointee(BondTable::new()),
             ports: Arc::new(ArcSwap::from_pointee(BTreeMap::new())),
             ctrl_mu: Mutex::new(ControlState {
                 bond_configs: BTreeMap::new(),
-                poll_worker: None,
             }),
         }
     }
@@ -438,10 +327,105 @@ impl PktIoRuntime {
         self.hot.has_bonds.load(Ordering::Relaxed)
     }
 
-    /// Reconciles configured `PktIo` ports, LAG/bond groups, GSO, and Tunnel GRO
-    /// settings atomically from the control plane (`sync_pktio`).
-    /// Unchanged ports keep their existing live handles and packet counters.
+    /// Reconciles configured `PktIo` ports and GSO settings from the control
+    /// plane (`sync_pktio`).
+    ///
+    /// - Rejects unwired production features (`bonds`, `tunnel_gro_enabled`,
+    ///   `memif`, `vhost_user`) explicitly (#20037, #20264, #20271) so status
+    ///   never reports them active while no worker consumes them.
+    /// - Reconciles ports **independently** (#20041): unchanged ports preserve
+    ///   live handles and counters, valid ports and removals are always
+    ///   published even if another port in the request failed to open (e.g. a
+    ///   vanished veth), and any per-port open errors are surfaced afterward.
     pub(crate) fn apply_config(
+        &self,
+        ports: Vec<RuntimePortConfig>,
+        bonds: Vec<RuntimeBondConfig>,
+        gso_enabled: bool,
+        tunnel_gro_enabled: bool,
+        tunnel_gro_max_flows: u32,
+    ) -> Result<(), String> {
+        if !bonds.is_empty() {
+            return Err(
+                "pktio bonding is not wired to production worker egress (#20271)".to_string(),
+            );
+        }
+        if tunnel_gro_enabled {
+            return Err(
+                "tunnel_gro is not wired to production worker decap (#20264/#20271)".to_string(),
+            );
+        }
+        // Pre-validate all requested port drivers and port_id uniqueness BEFORE
+        // opening any sockets or mutating live ports (#20037/#20041/#20271).
+        // Partial reconciliation (open_errors) is reserved strictly for runtime
+        // AfPacket open I/O failures (e.g., a vanished host veth).
+        let mut seen_ids = std::collections::BTreeSet::new();
+        for p in &ports {
+            if !seen_ids.insert(p.port_id) {
+                return Err(format!("duplicate pktio port_id {}", p.port_id));
+            }
+            if let Err(e) = validate_live_port_driver(p) {
+                return Err(format!("open pktio port {}: {e}", p.name));
+            }
+        }
+        let mut ctrl = self.ctrl_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let existing_ports = self.ports.load();
+
+        let mut next_ports: BTreeMap<u16, Arc<Mutex<ManagedPort>>> = BTreeMap::new();
+        let mut open_errors: Vec<String> = Vec::new();
+        for p in ports {
+            // Diff by (port_id, cfg): preserve unchanged live port handles & counters!
+            if let Some(prev_arc) = existing_ports.get(&p.port_id) {
+                let prev = prev_arc.lock().unwrap_or_else(|e| e.into_inner());
+                if prev.cfg == p {
+                    drop(prev);
+                    next_ports.insert(p.port_id, Arc::clone(prev_arc));
+                    continue;
+                }
+            }
+            match open_live_port(&p) {
+                Ok(io) => {
+                    next_ports.insert(p.port_id, Arc::new(Mutex::new(ManagedPort { cfg: p, io })));
+                }
+                Err(e) => {
+                    open_errors.push(format!("open pktio port {}: {e}", p.name));
+                }
+            }
+        }
+
+        let any_ports = !next_ports.is_empty();
+        let max_flows = if tunnel_gro_max_flows == 0 {
+            64
+        } else {
+            tunnel_gro_max_flows.min(4096)
+        };
+
+        // Always commit reconciled live ports & removals (#20041) so one
+        // vanished veth cannot block removing or updating healthy ports.
+        self.ports.store(Arc::new(next_ports));
+        ctrl.bond_configs.clear();
+
+        self.hot.gso_enabled.store(gso_enabled, Ordering::Release);
+        self.hot.tunnel_gro_enabled.store(false, Ordering::Release);
+        self.hot
+            .tunnel_gro_max_flows
+            .store(max_flows, Ordering::Release);
+        self.hot.has_bonds.store(false, Ordering::Release);
+        self.hot
+            .fast_path_hooks_active
+            .store(gso_enabled || any_ports, Ordering::Release);
+
+        if !open_errors.is_empty() {
+            return Err(open_errors.join("; "));
+        }
+        Ok(())
+    }
+
+    /// Test-only helper enabling bond and Tunnel GRO component exercises in
+    /// unit tests without exposing unwired features through production
+    /// `apply_config` (#20264/#20271).
+    #[cfg(test)]
+    pub(crate) fn apply_config_with_unwired_for_test(
         &self,
         ports: Vec<RuntimePortConfig>,
         bonds: Vec<RuntimeBondConfig>,
@@ -457,7 +441,6 @@ impl PktIoRuntime {
             if next_ports.contains_key(&p.port_id) {
                 return Err(format!("duplicate pktio port_id {}", p.port_id));
             }
-            // Diff by (port_id, cfg): preserve unchanged live port handles & counters!
             if let Some(prev_arc) = existing_ports.get(&p.port_id) {
                 let prev = prev_arc.lock().unwrap_or_else(|e| e.into_inner());
                 if prev.cfg == p {
@@ -493,13 +476,6 @@ impl PktIoRuntime {
 
         let any_bonds = !next_bond_cfgs.is_empty();
         let any_ports = !next_ports.is_empty();
-        let need_poll_worker = next_ports.values().any(|p| {
-            let g = p.lock().unwrap_or_else(|e| e.into_inner());
-            matches!(
-                g.cfg.driver,
-                PktIoBackendKind::AfPacket | PktIoBackendKind::Memif | PktIoBackendKind::VhostUser
-            )
-        });
         let max_flows = if tunnel_gro_max_flows == 0 {
             64
         } else {
@@ -522,46 +498,11 @@ impl PktIoRuntime {
             gso_enabled || tunnel_gro_enabled || any_bonds || any_ports,
             Ordering::Release,
         );
-
-        // Spawn a lightweight background control/RX poll worker ONLY when real
-        // non-AF_XDP kernel/socket ports exist; stop it when none remain.
-        if need_poll_worker && ctrl.poll_worker.is_none() {
-            let stop = Arc::new(AtomicBool::new(false));
-            let stop_c = Arc::clone(&stop);
-            let ports_ref = Arc::clone(&self.ports);
-            let join = std::thread::Builder::new()
-                .name("pktio-poll".into())
-                .spawn(move || {
-                    let mut rx_scratch = vec![PktBuf::default(); 32];
-                    while !stop_c.load(Ordering::Relaxed) {
-                        let table = ports_ref.load();
-                        let mut did_work = false;
-                        for port_arc in table.values() {
-                            let mut port = port_arc.lock().unwrap_or_else(|e| e.into_inner());
-                            port.io.poll_control_endpoint();
-                            if !matches!(port.io, LivePktIoPort::InMemory(_)) {
-                                if let Ok(n) = port.io.rx_batch(&mut rx_scratch) {
-                                    if n > 0 {
-                                        did_work = true;
-                                    }
-                                }
-                            }
-                        }
-                        if !did_work {
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
-                    }
-                })
-                .ok();
-            ctrl.poll_worker = Some(PollWorkerHandle { stop, join });
-        } else if !need_poll_worker {
-            ctrl.poll_worker = None;
-        }
         Ok(())
     }
 
-    /// Updates carrier state for a physical bond member port and atomically
-    /// publishes a fresh lock-free `BondTable` snapshot.
+    /// Test-only bond carrier update (#20271).
+    #[cfg(test)]
     pub(crate) fn set_bond_member_carrier(&self, phys_port: u16, up: bool) {
         let mut ctrl = self.ctrl_mu.lock().unwrap_or_else(|e| e.into_inner());
         let mut next_table = BondTable::new();
@@ -591,7 +532,8 @@ impl PktIoRuntime {
         self.bonds.store(Arc::new(next_table));
     }
 
-    /// Lock-free LAG/bond egress port selection for IPv4 flows.
+    /// Test-only LAG/bond egress port selection for IPv4 flows (#20271).
+    #[cfg(test)]
     #[inline]
     pub(crate) fn select_bond_egress_v4(
         &self,
@@ -606,24 +548,6 @@ impl PktIoRuntime {
             return None;
         }
         let hash = bond_flow_hash_v4(src_ip, dst_ip, src_port, dst_port, proto);
-        self.bonds.load().select_egress_port(logical_if_id, hash)
-    }
-
-    /// Lock-free LAG/bond egress port selection for IPv6 flows.
-    #[inline]
-    pub(crate) fn select_bond_egress_v6(
-        &self,
-        logical_if_id: u16,
-        src_ip: [u8; 16],
-        dst_ip: [u8; 16],
-        proto: u8,
-        src_port: u16,
-        dst_port: u16,
-    ) -> Option<u16> {
-        if !self.has_bonds() {
-            return None;
-        }
-        let hash = bond_flow_hash_v6(src_ip, dst_ip, src_port, dst_port, proto);
         self.bonds.load().select_egress_port(logical_if_id, hash)
     }
 
@@ -651,6 +575,7 @@ impl PktIoRuntime {
         res
     }
 
+    #[cfg(test)]
     #[inline(never)]
     pub(crate) fn record_tunnel_gro_delta(&self, st: TunnelGroStats) {
         self.counters
@@ -665,29 +590,6 @@ impl PktIoRuntime {
         self.counters
             .tunnel_gro_flushes
             .fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Cold-path Tunnel GRO RX coalescing hook for L2 or bare-L3 (WireGuard) batches.
-    #[inline(never)]
-    pub(crate) fn coalesce_tunnel_gro_batch(
-        &self,
-        bare_l3: bool,
-        pkts: Vec<PktBuf>,
-        out: &mut Vec<PktBuf>,
-    ) -> TunnelGroStats {
-        let max_flows = self.hot.tunnel_gro_max_flows.load(Ordering::Relaxed) as usize;
-        let mut batch = if bare_l3 {
-            TunnelGroBatch::new_bare_l3(max_flows)
-        } else {
-            TunnelGroBatch::new(max_flows)
-        };
-        for pkt in pkts {
-            batch.push(pkt, out);
-        }
-        batch.flush_all(out);
-        let st = batch.stats();
-        self.record_tunnel_gro_delta(st);
-        st
     }
 
     /// Transmits a packet batch on a runtime-managed non-AF_XDP port using the
@@ -742,7 +644,9 @@ impl PktIoRuntime {
     }
 
     /// Receives a packet batch from a runtime-managed non-AF_XDP port using the
-    /// port's own per-port lock.
+    /// port's own per-port lock (test-only until worker RX integration lands,
+    /// #19980).
+    #[cfg(test)]
     #[inline(never)]
     pub(crate) fn rx_port_batch(
         &self,
@@ -872,74 +776,15 @@ pub(crate) fn derive_tcp_gso_vnet_hdr(frame: &[u8], mtu: usize) -> Option<Virtio
     })
 }
 
-fn should_bind_unix_endpoint(sock_path: &str) -> bool {
-    let p = Path::new(sock_path);
-    p.parent().is_some_and(Path::exists) || !sock_path.starts_with("/run/xpf/")
-}
-
-fn open_live_port(cfg: &RuntimePortConfig) -> Result<LivePktIoPort, PktIoError> {
+fn validate_live_port_driver(cfg: &RuntimePortConfig) -> Result<(), PktIoError> {
     match cfg.driver {
-        PktIoBackendKind::AfPacket => {
-            let ap_cfg = AfPacketConfig::new(cfg.name.clone(), cfg.port_id, cfg.vnet_hdr);
-            let io = AfPacketPktIo::open(&ap_cfg)?;
-            Ok(LivePktIoPort::AfPacket(io))
-        }
-        PktIoBackendKind::Memif => {
-            if cfg.socket_path.is_empty() {
-                return Err(PktIoError::InvalidConfig(
-                    "memif port requires socket_path".into(),
-                ));
-            }
-            let buf_size = if cfg.mtu >= 64 {
-                (cfg.mtu as usize + 64).max(MEMIF_DEFAULT_BUF_SIZE)
-            } else {
-                MEMIF_DEFAULT_BUF_SIZE
-            };
-            let memif_cfg = MemifConfig {
-                socket_path: cfg.socket_path.clone(),
-                interface_id: u32::from(cfg.port_id),
-                port_id: cfg.port_id,
-                log2_ring_size: MEMIF_DEFAULT_LOG2_RING,
-                buffer_size: buf_size,
-                is_master: true,
-            };
-            let endpoint = if should_bind_unix_endpoint(&cfg.socket_path) {
-                Some(BoundUnixEndpoint::bind(&cfg.socket_path)?)
-            } else {
-                None
-            };
-            let (master, peer) = MemifPktIo::new_pair(
-                memif_cfg.log2_ring_size,
-                memif_cfg.buffer_size,
-                cfg.port_id,
-                cfg.port_id,
-            )?;
-            Ok(LivePktIoPort::Memif {
-                cfg: memif_cfg,
-                endpoint,
-                master,
-                _peer: peer,
-            })
-        }
-        PktIoBackendKind::VhostUser => {
-            if cfg.socket_path.is_empty() {
-                return Err(PktIoError::InvalidConfig(
-                    "vhost_user port requires socket_path".into(),
-                ));
-            }
-            let endpoint = if should_bind_unix_endpoint(&cfg.socket_path) {
-                Some(BoundUnixEndpoint::bind(&cfg.socket_path)?)
-            } else {
-                None
-            };
-            Ok(LivePktIoPort::VhostUser {
-                socket_path: cfg.socket_path.clone(),
-                endpoint,
-                control: VhostUserControlState::default(),
-                port: None,
-            })
-        }
-        PktIoBackendKind::InMemory => Ok(LivePktIoPort::InMemory(InMemoryPktIo::loopback(256))),
+        PktIoBackendKind::AfPacket | PktIoBackendKind::InMemory => Ok(()),
+        PktIoBackendKind::Memif => Err(PktIoError::InvalidConfig(
+            "memif external peer SOCK_SEQPACKET handshake is not implemented (#20037)".into(),
+        )),
+        PktIoBackendKind::VhostUser => Err(PktIoError::InvalidConfig(
+            "vhost_user guest negotiation is not implemented (#20271)".into(),
+        )),
         PktIoBackendKind::AfXdp => Err(PktIoError::InvalidConfig(
             "af_xdp ports are managed by the AF_XDP binding plan, not pktio runtime".into(),
         )),
@@ -951,6 +796,23 @@ fn open_live_port(cfg: &RuntimePortConfig) -> Result<LivePktIoPort, PktIoError> 
             driver: "mlx5",
             feature_hint: "rebuild with --features mlx5",
         }),
+    }
+}
+
+fn open_live_port(cfg: &RuntimePortConfig) -> Result<LivePktIoPort, PktIoError> {
+    validate_live_port_driver(cfg)?;
+    match cfg.driver {
+        PktIoBackendKind::AfPacket => {
+            let ap_cfg = AfPacketConfig::new(cfg.name.clone(), cfg.port_id, cfg.vnet_hdr);
+            let io = AfPacketPktIo::open(&ap_cfg)?;
+            Ok(LivePktIoPort::AfPacket(io))
+        }
+        PktIoBackendKind::InMemory => Ok(LivePktIoPort::InMemory(InMemoryPktIo::loopback(256))),
+        PktIoBackendKind::Memif
+        | PktIoBackendKind::VhostUser
+        | PktIoBackendKind::AfXdp
+        | PktIoBackendKind::Dpdk
+        | PktIoBackendKind::Mlx5 => unreachable!("validated by validate_live_port_driver"),
     }
 }
 

@@ -262,6 +262,10 @@ type Manager struct {
 	cniPorts         map[string]PktIOPortWire
 	cniPortIDs       map[string]uint16
 	nextCNIPortID    uint16
+	// Optional link-existence probe for pruning vanished AF_PACKET CNI ports
+	// (#20041). When nil, production checks /sys/class/net/<name> only during
+	// recovery after a helper sync failure.
+	cniLinkExists func(string) bool
 	// sessionInventoryDebtGen is the helper process generation whose complete
 	// peer-owned session inventory has not yet been replayed. A helper restart
 	// starts with an empty table even when the cluster sync transport survives.

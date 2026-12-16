@@ -113,6 +113,7 @@ func TestCNIEndpointsAttachDetachListAndValidation19808(t *testing.T) {
 		body string
 	}{
 		{"memif_missing_sock", `{"host_if":"xpf0abc","mode":"memif","pod_ip":"10.244.0.10","gateway":"169.254.1.1"}`},
+		{"memif_unsupported", `{"host_if":"xpf0abc","mode":"memif","pod_ip":"10.244.0.10","gateway":"169.254.1.1","memif_sock":"/run/xpf/memif/a.sock"}`},
 		{"veth_with_memif_sock", `{"host_if":"xpf0abc","mode":"veth","pod_ip":"10.244.0.10","gateway":"169.254.1.1","memif_sock":"/run/xpf/memif/a.sock"}`},
 		{"unspecified_pod_ip", `{"host_if":"xpf0abc","mode":"veth","pod_ip":"0.0.0.0","gateway":"169.254.1.1"}`},
 		{"loopback_pod_ip", `{"host_if":"xpf0abc","mode":"veth","pod_ip":"127.0.0.1","gateway":"169.254.1.1"}`},
@@ -136,11 +137,11 @@ func TestCNIEndpointsAttachDetachListAndValidation19808(t *testing.T) {
 		t.Fatalf("valid attach status = %d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// Valid memif attach.
+	// Second valid veth attach (memif is rejected with 400 per #20037).
 	rec = doDirect(http.MethodPost, "/api/v1/cni/attach",
-		`{"host_if":"xpf1def","mode":"memif","pod_ip":"10.244.0.11","gateway":"169.254.1.1","memif_sock":"/run/xpf/memif/xpf1def.sock"}`)
+		`{"host_if":"xpf1def","mode":"veth","pod_ip":"10.244.0.11","gateway":"169.254.1.1"}`)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("valid memif attach status = %d body=%s", rec.Code, rec.Body.String())
+		t.Fatalf("second valid veth attach status = %d body=%s", rec.Code, rec.Body.String())
 	}
 
 	// List ports returns deterministic sorted order.

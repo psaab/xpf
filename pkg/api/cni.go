@@ -105,8 +105,11 @@ func validateCNIAttachRequest(req *CNIAttachRequest) error {
 	if req.Mode == "" {
 		req.Mode = "veth"
 	}
-	if req.Mode != "veth" && req.Mode != "memif" {
-		return fmt.Errorf("unsupported mode %q (want veth or memif)", req.Mode)
+	if req.Mode == "memif" {
+		return errors.New("memif mode is not supported (external SOCK_SEQPACKET handshake and pod netdev plumbing not implemented, #20037)")
+	}
+	if req.Mode != "veth" {
+		return fmt.Errorf("unsupported mode %q (want veth)", req.Mode)
 	}
 	req.PodIP = strings.TrimSpace(req.PodIP)
 	podIP, err := parseCNIIP(req.PodIP)
@@ -136,11 +139,7 @@ func validateCNIAttachRequest(req *CNIAttachRequest) error {
 	req.Zone = strings.TrimSpace(req.Zone)
 	req.VRF = strings.TrimSpace(req.VRF)
 	req.MemifSock = strings.TrimSpace(req.MemifSock)
-	if req.Mode == "memif" {
-		if err := validateUnixPath("memif_sock", req.MemifSock); err != nil {
-			return err
-		}
-	} else if req.MemifSock != "" {
+	if req.MemifSock != "" {
 		return errors.New("memif_sock must be empty when mode is veth")
 	}
 	return nil

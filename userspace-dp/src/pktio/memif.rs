@@ -1,11 +1,12 @@
-//! VPP-compatible `memif` v2.0 shared-memory ring packet I/O backend.
+//! In-process `memif` v2.0 shared-memory ring primitive (test-only).
 //!
-//! Enables zero-copy container-to-container / pod-to-dataplane packet
-//! transport over shared memory + Unix `SOCK_SEQPACKET` control handshake.
-//! Uses independent 16-bit atomics for `flags` (offset 4), `head` (offset 6),
-//! and `tail` (offset 64) so producer TX never clobbers consumer-owned flags,
-//! and validates all descriptor offsets against the buffer sub-region so a
-//! peer can never alias ring header atomics.
+//! NOTE (#20037): External `SOCK_SEQPACKET` peer handshake and shareable
+//! memfd/region FD passing are NOT wired in production `PktIoRuntime`; this
+//! module currently provides in-process paired anonymous rings for component
+//! tests and codec verification only. Uses independent 16-bit atomics for
+//! `flags` (offset 4), `head` (offset 6), and `tail` (offset 64) so producer TX
+//! never clobbers consumer-owned flags, and validates all descriptor offsets
+//! against the buffer sub-region so a peer can never alias ring header atomics.
 
 use crate::pktio::{HwOffloadCaps, PktBuf, PktIo, PktIoError, PktIoStats, VirtioNetHdr};
 use std::sync::Arc;

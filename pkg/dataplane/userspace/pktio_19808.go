@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"os/exec"
 	"sort"
 	"strings"
@@ -145,17 +146,19 @@ func (m *Manager) allocateCNIPortIDLocked() (uint16, error) {
 	return 0, errors.New("userspace: ephemeral CNI port_id space exhausted")
 }
 
-// AttachCNIPort registers an ephemeral CNI pod interface (veth -> af_packet or
-// memif -> memif) into the userspace dataplane's PktIo runtime and syncs it.
-// Rolls back cached CNI port state if the live helper rejects `sync_pktio`.
+// AttachCNIPort registers an ephemeral CNI pod interface (veth -> af_packet)
+// into the userspace dataplane's PktIo runtime and syncs it. Rejects unwired
+// memif mode (#20037). Prunes vanished pre-existing CNI ports if they caused a
+// helper sync failure so one vanished veth never blocks attaching new pods
+// (#20041). Rolls back only the newly added port if the helper still rejects.
 func (m *Manager) AttachCNIPort(hostIf, mode, memifSock string) error {
 	if m == nil {
 		return nil
 	}
-	driver := "af_packet"
 	if strings.EqualFold(strings.TrimSpace(mode), "memif") {
-		driver = "memif"
+		return errors.New("userspace: memif CNI mode is not supported (external SOCK_SEQPACKET handshake and pod netdev plumbing not implemented, #20037)")
 	}
+	driver := "af_packet"
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.cniPorts == nil {
@@ -163,6 +166,12 @@ func (m *Manager) AttachCNIPort(hostIf, mode, memifSock string) error {
 	}
 	if m.cniPortIDs == nil {
 		m.cniPortIDs = make(map[string]uint16)
+	}
+
+	// #20041: proactively drop any previously-cached AF_PACKET CNI ports whose
+	// host veth has vanished when a link probe is installed.
+	if m.cniLinkExists != nil {
+		m.pruneMissingCNIPortsLocked(hostIf)
 	}
 
 	prevPort, hadPort := m.cniPorts[hostIf]
@@ -202,7 +211,27 @@ func (m *Manager) AttachCNIPort(hostIf, mode, memifSock string) error {
 		SuppressStatus: true,
 		PktIOSync:      &req,
 	}); err != nil {
-		// Roll back local cache on helper rejection so local & helper views never diverge.
+		// #20041: if a stale pre-existing CNI port vanished from the host and
+		// poisoned the batch, prune vanished ports (excluding hostIf) and retry
+		// once before failing/rolling back hostIf.
+		if pruned := m.pruneMissingCNIPortsLocked(hostIf); pruned > 0 {
+			req = m.buildCNIPktIOSyncLocked()
+			m.lastPktIOSync = &req
+			if _, retryErr := m.requestDetailedLocked(ControlRequest{
+				Type:           "sync_pktio",
+				SuppressStatus: true,
+				PktIOSync:      &req,
+			}); retryErr == nil {
+				m.pktioSyncPending = false
+				return nil
+			} else {
+				err = retryErr
+			}
+		}
+		// Roll back local cache for hostIf on helper rejection so local &
+		// helper views never diverge. Rebuild m.lastPktIOSync from the current
+		// (pruned) m.cniPorts rather than restoring pre-prune prevSync so
+		// already-pruned vanished veths cannot re-poison future syncs (#20041).
 		if hadPort {
 			m.cniPorts[hostIf] = prevPort
 		} else {
@@ -213,8 +242,14 @@ func (m *Manager) AttachCNIPort(hostIf, mode, memifSock string) error {
 		} else {
 			delete(m.cniPortIDs, hostIf)
 		}
-		m.lastPktIOSync = prevSync
-		m.pktioSyncPending = prevSync != nil
+		if prevSync != nil {
+			rebuilt := m.buildCNIPktIOSyncLocked()
+			m.lastPktIOSync = &rebuilt
+			m.pktioSyncPending = true
+		} else {
+			m.lastPktIOSync = nil
+			m.pktioSyncPending = false
+		}
 		return err
 	}
 	m.pktioSyncPending = false
@@ -222,27 +257,26 @@ func (m *Manager) AttachCNIPort(hostIf, mode, memifSock string) error {
 }
 
 // DetachCNIPort removes an ephemeral CNI pod interface from the userspace
-// dataplane's PktIo runtime and syncs the updated port list. Rolls back cached
-// state if the live helper rejects `sync_pktio`.
+// dataplane's PktIo runtime and syncs the updated port list.
+//
+// #20041: NEVER resurrects the detached port back into m.cniPorts on sync
+// failure — otherwise two vanished veths after a helper respawn mutually keep
+// each other alive forever and permanently wedge all pod attach/detach.
 func (m *Manager) DetachCNIPort(hostIf string) error {
 	if m == nil {
 		return nil
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	prevPort, existed := m.cniPorts[hostIf]
-	if !existed {
+	if _, existed := m.cniPorts[hostIf]; !existed {
 		return nil
-	}
-	prevID := m.cniPortIDs[hostIf]
-	var prevSync *PktIOSyncRequest
-	if m.lastPktIOSync != nil {
-		cp := clonePktIOSyncRequest(*m.lastPktIOSync)
-		prevSync = &cp
 	}
 
 	delete(m.cniPorts, hostIf)
 	delete(m.cniPortIDs, hostIf)
+	if m.cniLinkExists != nil {
+		m.pruneMissingCNIPortsLocked("")
+	}
 	req := m.buildCNIPktIOSyncLocked()
 	m.lastPktIOSync = &req
 	m.pktioSyncPending = true
@@ -254,14 +288,55 @@ func (m *Manager) DetachCNIPort(hostIf string) error {
 		SuppressStatus: true,
 		PktIOSync:      &req,
 	}); err != nil {
-		m.cniPorts[hostIf] = prevPort
-		m.cniPortIDs[hostIf] = prevID
-		m.lastPktIOSync = prevSync
+		// #20041: prune any other vanished CNI ports and retry once while
+		// keeping hostIf permanently removed from desired state.
+		if pruned := m.pruneMissingCNIPortsLocked(""); pruned > 0 {
+			req = m.buildCNIPktIOSyncLocked()
+			m.lastPktIOSync = &req
+			if _, retryErr := m.requestDetailedLocked(ControlRequest{
+				Type:           "sync_pktio",
+				SuppressStatus: true,
+				PktIOSync:      &req,
+			}); retryErr == nil {
+				m.pktioSyncPending = false
+				return nil
+			} else {
+				err = retryErr
+			}
+		}
 		m.pktioSyncPending = true
 		return err
 	}
 	m.pktioSyncPending = false
 	return nil
+}
+
+// pruneMissingCNIPortsLocked drops cached AF_PACKET CNI ports whose host netdev
+// no longer exists (skipping skipHostIf if non-empty). Returns the number of
+// pruned entries (#20041).
+func (m *Manager) pruneMissingCNIPortsLocked(skipHostIf string) int {
+	existsFn := m.cniLinkExists
+	if existsFn == nil {
+		existsFn = func(ifname string) bool {
+			_, err := os.Stat("/sys/class/net/" + ifname)
+			return err == nil
+		}
+	}
+	pruned := 0
+	for name, port := range m.cniPorts {
+		if name == skipHostIf || port.Driver != "af_packet" {
+			continue
+		}
+		if !existsFn(name) {
+			delete(m.cniPorts, name)
+			delete(m.cniPortIDs, name)
+			pruned++
+		}
+	}
+	if pruned > 0 {
+		slog.Info("userspace: pruned vanished CNI pktio ports (#20041)", "pruned", pruned)
+	}
+	return pruned
 }
 
 // InjectLCPRawFrame forwards a verbatim TAP-originated control-plane Ethernet
@@ -355,11 +430,33 @@ func (m *Manager) replayCachedPktIOLocked() {
 	if m.proc == nil || m.lastPktIOSync == nil {
 		return
 	}
+	if m.cniLinkExists != nil && len(m.cniPorts) > 0 {
+		if m.pruneMissingCNIPortsLocked("") > 0 {
+			req := m.buildCNIPktIOSyncLocked()
+			m.lastPktIOSync = &req
+		}
+	}
 	if _, err := m.requestDetailedLocked(ControlRequest{
 		Type:           "sync_pktio",
 		SuppressStatus: true,
 		PktIOSync:      m.lastPktIOSync,
 	}); err != nil {
+		// #20041: if cached CNI ports refer to vanished veths after a helper
+		// respawn, prune vanished ports and retry once so replay converges.
+		if len(m.cniPorts) > 0 && m.pruneMissingCNIPortsLocked("") > 0 {
+			req := m.buildCNIPktIOSyncLocked()
+			m.lastPktIOSync = &req
+			if _, retryErr := m.requestDetailedLocked(ControlRequest{
+				Type:           "sync_pktio",
+				SuppressStatus: true,
+				PktIOSync:      m.lastPktIOSync,
+			}); retryErr == nil {
+				m.pktioSyncPending = false
+				return
+			} else {
+				err = retryErr
+			}
+		}
 		m.pktioSyncPending = true
 		slog.Warn("userspace: failed to replay cached pktio config to helper", "err", err)
 		return

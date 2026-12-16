@@ -63,18 +63,22 @@ func TestPktIOWireAndCNICache19808(t *testing.T) {
 		t.Fatalf("unexpected decoded PktIOSync: %+v", decoded.PktIOSync)
 	}
 
-	// Verify Manager CNI attach/detach caches PktIO ports cleanly when helper is offline.
+	// Verify Manager CNI attach/detach caches veth PktIO ports cleanly when helper
+	// is offline, and rejects unsupported memif mode (#20037).
 	mgr := &Manager{}
 	if err := mgr.AttachCNIPort("xpfpod1", "veth", ""); err != nil {
 		t.Fatalf("AttachCNIPort veth: %v", err)
 	}
-	if err := mgr.AttachCNIPort("xpfpod2", "memif", "/run/xpf/memif/xpfpod2.sock"); err != nil {
-		t.Fatalf("AttachCNIPort memif: %v", err)
+	if err := mgr.AttachCNIPort("xpfpod2", "memif", "/run/xpf/memif/xpfpod2.sock"); err == nil {
+		t.Fatalf("AttachCNIPort memif: expected unsupported-mode error, got nil")
+	}
+	if err := mgr.AttachCNIPort("xpfpod2", "veth", ""); err != nil {
+		t.Fatalf("AttachCNIPort second veth: %v", err)
 	}
 	if mgr.lastPktIOSync == nil || len(mgr.lastPktIOSync.Ports) != 2 {
 		t.Fatalf("expected 2 cached CNI PktIO ports, got %+v", mgr.lastPktIOSync)
 	}
-	if mgr.lastPktIOSync.Ports[0].Driver != "af_packet" || mgr.lastPktIOSync.Ports[1].Driver != "memif" {
+	if mgr.lastPktIOSync.Ports[0].Driver != "af_packet" || mgr.lastPktIOSync.Ports[1].Driver != "af_packet" {
 		t.Fatalf("unexpected CNI port drivers: %+v", mgr.lastPktIOSync.Ports)
 	}
 	if err := mgr.DetachCNIPort("xpfpod1"); err != nil {
@@ -180,13 +184,14 @@ func TestPktIOControlSocketRPCAndRollback19808(t *testing.T) {
 	}
 
 	// 3. AttachCNIPort succeeds, then rollback on simulated helper failure leaves state clean.
+	mgr.cniLinkExists = func(string) bool { return true }
 	if err := mgr.AttachCNIPort("xpfpod1", "veth", ""); err != nil {
 		t.Fatalf("AttachCNIPort xpfpod1: %v", err)
 	}
 	mu.Lock()
 	failNextSync = true
 	mu.Unlock()
-	if err := mgr.AttachCNIPort("xpfpod2", "memif", "/run/xpf/memif/xpfpod2.sock"); err == nil {
+	if err := mgr.AttachCNIPort("xpfpod2", "veth", ""); err == nil {
 		t.Fatal("expected AttachCNIPort error on helper failure")
 	}
 	mgr.mu.Lock()
@@ -234,5 +239,200 @@ func TestPktIOControlSocketRPCAndRollback19808(t *testing.T) {
 	mgr.mu.Unlock()
 	if rem != 0 {
 		t.Fatalf("expected 0 CNI ports after DetachCNIPort, got %d", rem)
+	}
+}
+
+// #20041: two vanished veths after a helper respawn must NEVER wedge pod
+// detach or new pod attach on the node. DetachCNIPort must never resurrect a
+// detached port, and vanished ports must be pruned so the node converges with
+// only the live pod attached.
+func TestCNIVanishedVethsDoNotWedgeAttachDetach20041(t *testing.T) {
+	sockPath := filepath.Join(shortUnixTempDir19808(t), "helper-20041.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("net.Listen unix: %v", err)
+	}
+	defer ln.Close()
+
+	var (
+		mu       sync.Mutex
+		liveLink = map[string]bool{"veth-old1": true, "veth-old2": true, "veth-new": true}
+		lastSent []string
+	)
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				line, err := bufio.NewReader(c).ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				var req ControlRequest
+				if err := json.Unmarshal(line, &req); err != nil {
+					return
+				}
+				resp := ControlResponse{OK: true}
+				if req.Type == "sync_pktio" && req.PktIOSync != nil {
+					mu.Lock()
+					names := make([]string, 0, len(req.PktIOSync.Ports))
+					for _, p := range req.PktIOSync.Ports {
+						names = append(names, p.Name)
+						if !liveLink[p.Name] {
+							resp = ControlResponse{OK: false, Error: "open pktio port " + p.Name + ": no such device"}
+						}
+					}
+					if resp.OK {
+						lastSent = names
+					}
+					mu.Unlock()
+				}
+				out, _ := json.Marshal(resp)
+				_, _ = c.Write(append(out, '\n'))
+			}(conn)
+		}
+	}()
+
+	mgr := NewPktIOControlSocketManagerForTest(sockPath)
+	mgr.cniLinkExists = func(name string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return liveLink[name]
+	}
+
+	if err := mgr.AttachCNIPort("veth-old1", "veth", ""); err != nil {
+		t.Fatalf("attach old1: %v", err)
+	}
+	if err := mgr.AttachCNIPort("veth-old2", "veth", ""); err != nil {
+		t.Fatalf("attach old2: %v", err)
+	}
+
+	// Both old veths vanish from the host before helper respawn/replay.
+	mu.Lock()
+	liveLink["veth-old1"] = false
+	liveLink["veth-old2"] = false
+	mu.Unlock()
+
+	// Helper respawn replays cached state -> prunes both vanished ports and converges.
+	mgr.mu.Lock()
+	mgr.pktioSyncPending = true
+	mgr.replayCachedPktIOLocked()
+	pending := mgr.pktioSyncPending
+	mgr.mu.Unlock()
+	if pending {
+		t.Fatalf("replayCachedPktIOLocked remained pending after pruning vanished ports")
+	}
+
+	// Now attach a new live pod -> must succeed with ONLY veth-new attached.
+	if err := mgr.AttachCNIPort("veth-new", "veth", ""); err != nil {
+		t.Fatalf("attach new pod after vanished veths: %v", err)
+	}
+	mu.Lock()
+	got := append([]string(nil), lastSent...)
+	mu.Unlock()
+	if len(got) != 1 || got[0] != "veth-new" {
+		t.Fatalf("expected only [veth-new] synced, got %v", got)
+	}
+
+	// Even if a detach sync fails (e.g. liveLink reports true while helper fails),
+	// DetachCNIPort MUST NOT resurrect the detached port into m.cniPorts.
+	mgr.cniLinkExists = func(string) bool { return true }
+	mu.Lock()
+	liveLink["veth-new"] = false
+	mu.Unlock()
+	// Add a second port that fails helper open, then detach veth-new: veth-new stays deleted.
+	mgr.mu.Lock()
+	mgr.cniPorts["veth-ghost"] = PktIOPortWire{Name: "veth-ghost", Driver: "af_packet", PortID: 0x8099}
+	mgr.cniPortIDs["veth-ghost"] = 0x8099
+	mgr.mu.Unlock()
+	if err := mgr.DetachCNIPort("veth-new"); err == nil {
+		t.Fatalf("expected detach error while veth-ghost fails sync")
+	}
+	mgr.mu.Lock()
+	_, resurrected := mgr.cniPorts["veth-new"]
+	mgr.mu.Unlock()
+	if resurrected {
+		t.Fatalf("DetachCNIPort resurrected veth-new on sync failure (#20041)")
+	}
+}
+
+// #20041: when AttachCNIPort prunes a vanished pre-existing veth and the retry
+// sync ALSO fails (e.g. helper rejects the new port), rollback MUST rebuild
+// m.lastPktIOSync from the pruned m.cniPorts rather than restoring pre-prune
+// prevSync (which would re-poison replay with the vanished veth).
+func TestAttachCNIPortRollbackRebuildsLastSyncWithoutPrunedVeth20041(t *testing.T) {
+	sockPath := filepath.Join(shortUnixTempDir19808(t), "helper-20041-rb.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("net.Listen unix: %v", err)
+	}
+	defer ln.Close()
+
+	var (
+		mu         sync.Mutex
+		failAttach bool
+	)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				line, err := bufio.NewReader(c).ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				var req ControlRequest
+				if err := json.Unmarshal(line, &req); err != nil {
+					return
+				}
+				resp := ControlResponse{OK: true}
+				mu.Lock()
+				if failAttach && req.Type == "sync_pktio" {
+					resp = ControlResponse{OK: false, Error: "simulated attach failure"}
+				}
+				mu.Unlock()
+				out, _ := json.Marshal(resp)
+				_, _ = c.Write(append(out, '\n'))
+			}(conn)
+		}
+	}()
+
+	live := map[string]bool{"veth-keep": true, "veth-vanished": true, "veth-new": true}
+	mgr := NewPktIOControlSocketManagerForTest(sockPath)
+	mgr.cniLinkExists = func(name string) bool { return live[name] }
+
+	if err := mgr.AttachCNIPort("veth-keep", "veth", ""); err != nil {
+		t.Fatalf("attach keep: %v", err)
+	}
+	if err := mgr.AttachCNIPort("veth-vanished", "veth", ""); err != nil {
+		t.Fatalf("attach vanished: %v", err)
+	}
+
+	// veth-vanished disappears on host, and helper rejects all syncs for veth-new.
+	live["veth-vanished"] = false
+	mu.Lock()
+	failAttach = true
+	mu.Unlock()
+
+	if err := mgr.AttachCNIPort("veth-new", "veth", ""); err == nil {
+		t.Fatalf("expected AttachCNIPort failure")
+	}
+	mgr.mu.Lock()
+	defer mgr.mu.Unlock()
+	if _, ok := mgr.cniPorts["veth-vanished"]; ok {
+		t.Fatalf("veth-vanished should stay pruned from m.cniPorts")
+	}
+	if mgr.lastPktIOSync == nil {
+		t.Fatalf("expected non-nil rebuilt m.lastPktIOSync")
+	}
+	if len(mgr.lastPktIOSync.Ports) != 1 || mgr.lastPktIOSync.Ports[0].Name != "veth-keep" {
+		t.Fatalf("m.lastPktIOSync poisoned with pre-prune ports: %+v", mgr.lastPktIOSync.Ports)
 	}
 }

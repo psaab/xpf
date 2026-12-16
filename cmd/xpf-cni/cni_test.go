@@ -27,6 +27,7 @@ type fakeCNIBackend struct {
 	failWireErr  error
 	failAttach   bool
 	failTeardown bool
+	detachErr    error
 	nextOctet    byte
 	fixedPrefix  netip.Prefix
 	tornDownCnt  int
@@ -119,7 +120,7 @@ func (f *fakeCNIBackend) AttachDataplane(conf *NetConf, hostIf string, podIP net
 
 func (f *fakeCNIBackend) DetachDataplane(conf *NetConf, hostIf string) error {
 	delete(f.attached, hostIf)
-	return nil
+	return f.detachErr
 }
 
 func TestCNIVersionAddCheckDelLegacy031AndRollback(t *testing.T) {
@@ -214,6 +215,22 @@ func TestCNIVersionAddCheckDelLegacy031AndRollback(t *testing.T) {
 	}
 
 	// 6. Rollback on attach failure releases IP & tears down pod.
+	rollbackConf := `{
+		"cniVersion": "1.0.0",
+		"name": "xpf-rollback",
+		"type": "xpf-cni",
+		"mode": "veth",
+		"ipam": {"type": "host-local", "subnet": "10.42.0.0/24"}
+	}`
+	fb.failAttach = true
+	if err := Dispatch(addArgs, strings.NewReader(rollbackConf), &out, fb); err == nil {
+		t.Fatalf("expected ADD error on attach failure")
+	}
+	if len(fb.allocs) != 0 || len(fb.wired) != 0 {
+		t.Fatalf("expected IPAM & pod wire rolled back")
+	}
+
+	// 7. Unsupported memif mode must be rejected at config load (#20037).
 	memifConf := `{
 		"cniVersion": "1.0.0",
 		"name": "xpf-memif",
@@ -222,12 +239,53 @@ func TestCNIVersionAddCheckDelLegacy031AndRollback(t *testing.T) {
 		"memifDir": "/run/xpf/memif",
 		"ipam": {"type": "host-local", "subnet": "10.42.0.0/24"}
 	}`
-	fb.failAttach = true
-	if err := Dispatch(addArgs, strings.NewReader(memifConf), &out, fb); err == nil {
-		t.Fatalf("expected ADD error on attach failure")
+	if _, err := LoadNetConf([]byte(memifConf)); err == nil {
+		t.Fatalf("expected memif mode to be rejected by LoadNetConf (#20037)")
 	}
-	if len(fb.allocs) != 0 || len(fb.wired) != 0 {
-		t.Fatalf("expected IPAM & pod wire rolled back")
+}
+
+func TestDispatchDelRetainsIPAMLeaseOnDaemonRejection20041(t *testing.T) {
+	confJSON := `{
+		"cniVersion": "1.0.0",
+		"name": "xpf-del-rej",
+		"type": "xpf-cni",
+		"mode": "veth",
+		"ipam": {"type": "host-local", "subnet": "10.42.0.0/24"}
+	}`
+	addArgs := CmdArgs{
+		Command:     "ADD",
+		ContainerID: "deadbeef1234",
+		Netns:       "/var/run/netns/pod-rej",
+		IfName:      "eth0",
+	}
+	fb := newFakeCNIBackend()
+	var out bytes.Buffer
+	if err := Dispatch(addArgs, strings.NewReader(confJSON), &out, fb); err != nil {
+		t.Fatalf("ADD failed: %v", err)
+	}
+	if len(fb.allocs) != 1 {
+		t.Fatalf("expected 1 IPAM lease after ADD, got %d", len(fb.allocs))
+	}
+
+	// Explicit daemon HTTP rejection during DEL must surface an error AND retain
+	// the IPAM lease until xpfd accepts detach (#20041).
+	fb.detachErr = &daemonRejectionError{statusCode: 500, body: "dataplane detach failed"}
+	delArgs := addArgs
+	delArgs.Command = "DEL"
+	if err := Dispatch(delArgs, strings.NewReader(confJSON), &out, fb); err == nil {
+		t.Fatalf("expected DEL error on daemonRejectionError")
+	}
+	if len(fb.allocs) != 1 {
+		t.Fatalf("IPAM lease must be retained when daemon rejects detach (#20041), got %d leases", len(fb.allocs))
+	}
+
+	// Unavailable daemon (non-rejection transport error) still tears down and releases IP.
+	fb.detachErr = errors.New("dial unix /run/xpf/api.sock: connect: connection refused")
+	if err := Dispatch(delArgs, strings.NewReader(confJSON), &out, fb); err != nil {
+		t.Fatalf("DEL should tolerate unavailable daemon, got: %v", err)
+	}
+	if len(fb.allocs) != 0 {
+		t.Fatalf("expected IPAM lease released once daemon rejection clears, got %d", len(fb.allocs))
 	}
 }
 
@@ -553,9 +611,9 @@ func TestCNIMultiAttachmentIndependentIdentityAndLifecycle19672(t *testing.T) {
 		t.Fatalf("tuple framing ambiguity collided on HostIfName %q", hFrame1)
 	}
 
-	// Two networks attached to one sandbox must coexist (veth and memif) and
-	// DEL of one must leave the other's host link, memif socket, and lease intact.
-	for _, mode := range []string{"veth", "memif"} {
+	// Two networks attached to one sandbox must coexist (veth) and DEL of one
+	// must leave the other's host link and lease intact.
+	for _, mode := range []string{"veth"} {
 		t.Run("two_networks_one_sandbox_"+mode, func(t *testing.T) {
 			ipamDir := t.TempDir()
 			memifDir := t.TempDir()
@@ -1239,4 +1297,33 @@ func TestCNICheckValidatesPrevResultAddressAndRoutes19676(t *testing.T) {
 	// Real-kernel netns CHECK coverage runs as top-level
 	// TestCNICheckRealNetnsIPv4AndIPv619676 in cni_reexec_20564_test.go so
 	// testguard.RequireChildPass observes a column-0 verdict (#20564).
+}
+
+func TestCNIDelSurfacesDaemonRejectionWhileToleratingUnavailable20041(t *testing.T) {
+	confJSON := `{
+		"cniVersion": "1.0.0",
+		"name": "xpf-del-20041",
+		"type": "xpf-cni",
+		"mode": "veth",
+		"ipam": {"type": "host-local", "subnet": "10.91.0.0/24"}
+	}`
+	delArgs := CmdArgs{Command: "DEL", ContainerID: "c-20041", Netns: "/var/run/netns/c", IfName: "eth0"}
+
+	// 1. Daemon-side HTTP rejection must surface on DEL while still tearing down.
+	fbRej := newFakeCNIBackend()
+	fbRej.detachErr = &daemonRejectionError{method: "POST", path: "/api/v1/cni/detach", statusCode: 500, body: "sync failed"}
+	err := Dispatch(delArgs, strings.NewReader(confJSON), &bytes.Buffer{}, fbRej)
+	if err == nil || !strings.Contains(err.Error(), "detach dataplane") {
+		t.Fatalf("expected daemon-side rejection to surface on DEL, got: %v", err)
+	}
+	if fbRej.tornDownCnt != 1 {
+		t.Fatalf("expected pod teardown to still run on detach rejection, tornDownCnt=%d", fbRej.tornDownCnt)
+	}
+
+	// 2. Unavailable daemon (non-HTTP dial/transport error) stays best-effort.
+	fbDown := newFakeCNIBackend()
+	fbDown.detachErr = errors.New("dial unix /run/xpf/api.sock: no such file or directory")
+	if err := Dispatch(delArgs, strings.NewReader(confJSON), &bytes.Buffer{}, fbDown); err != nil {
+		t.Fatalf("unavailable daemon should remain best-effort on DEL, got: %v", err)
+	}
 }

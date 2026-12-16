@@ -189,8 +189,8 @@ fn pktio_static_dispatch_and_in_memory_pair() {
     assert_eq!(PktIoBackendKind::from_name("vhost-user"), Some(PktIoBackendKind::VhostUser));
     assert_eq!(PktIoBackendKind::from_name("mlx5-verbs"), Some(PktIoBackendKind::Mlx5));
     assert!(compiled_drivers().contains(&"af_packet"));
-    assert!(compiled_drivers().contains(&"memif"));
-    assert!(compiled_drivers().contains(&"vhost_user"));
+    assert!(!compiled_drivers().contains(&"memif"));
+    assert!(!compiled_drivers().contains(&"vhost_user"));
 
     let (mut left, mut right) = InMemoryPktIo::pair(4);
     let mut sink = InMemoryPktIo::loopback(8);

@@ -1,20 +1,32 @@
-#![allow(dead_code)] // #19590: Phase-1 pluggable PktIo abstraction & driver seams; worker dispatch integrates incrementally.
-
-//! Zero-overhead pluggable packet I/O (`PktIo`) abstraction and backends.
+//! Pluggable packet I/O (`PktIo`) abstraction and backends.
 //!
-//! Designed for static dispatch (monomorphized worker loops `fn run<P: PktIo>`)
-//! so the existing AF_XDP fast path pays zero vtable or dynamic-allocation tax
-//! while unlocking `AF_PACKET` (`TPACKET_V3` + `PACKET_VNET_HDR`), `memif`,
-//! `vhost-user`, and feature-gated `dpdk` / `mlx5` kernel-bypass seams.
+//! Production `PktIoRuntime` wires `AF_PACKET` (`TPACKET_V3` + `PACKET_VNET_HDR`)
+//! for explicit raw-L2 TX (`pktio_inject_l2`) with software TX GSO segmentation
+//! (`gso`), plus `in_memory` loopback for tests. Staged driver/feature
+//! primitives (`bond`, `memif`, `vhostuser`, `tunnel_gro`, `dpdk`, `mlx5`) are
+//! compiled under `#[cfg(test)]` until wired to production worker paths
+//! (#20271, #20037, #20264).
 
 pub(crate) mod afpacket;
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) mod bond;
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) mod dpdk;
 pub(crate) mod gso;
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) mod memif;
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) mod mlx5;
 pub(crate) mod runtime;
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) mod tunnel_gro;
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) mod vhostuser;
 
 use std::collections::VecDeque;
@@ -23,12 +35,12 @@ use std::sync::{Arc, Mutex};
 
 /// Virtio-net header flags (`linux/virtio_net.h`).
 pub(crate) const VIRTIO_NET_HDR_F_NEEDS_CSUM: u8 = 0x01;
+#[cfg(test)]
 pub(crate) const VIRTIO_NET_HDR_F_DATA_VALID: u8 = 0x02;
 
 /// Virtio-net GSO types (`linux/virtio_net.h`).
 pub(crate) const VIRTIO_NET_HDR_GSO_NONE: u8 = 0x00;
 pub(crate) const VIRTIO_NET_HDR_GSO_TCPV4: u8 = 0x01;
-pub(crate) const VIRTIO_NET_HDR_GSO_UDP: u8 = 0x03;
 pub(crate) const VIRTIO_NET_HDR_GSO_TCPV6: u8 = 0x04;
 pub(crate) const VIRTIO_NET_HDR_GSO_UDP_L4: u8 = 0x05;
 pub(crate) const VIRTIO_NET_HDR_GSO_ECN: u8 = 0x80;
@@ -59,11 +71,6 @@ impl VirtioNetHdr {
     }
 
     #[inline]
-    pub(crate) fn has_ecn(self) -> bool {
-        (self.gso_type & VIRTIO_NET_HDR_GSO_ECN) != 0
-    }
-
-    #[inline]
     pub(crate) fn to_le_bytes(self) -> [u8; Self::SIZE] {
         let mut b = [0u8; Self::SIZE];
         b[0] = self.flags;
@@ -75,6 +82,7 @@ impl VirtioNetHdr {
         b
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn from_le_bytes(b: &[u8]) -> Option<Self> {
         if b.len() < Self::SIZE {
@@ -92,6 +100,7 @@ impl VirtioNetHdr {
 }
 
 /// 12-byte mergeable virtio-net header (`struct virtio_net_hdr_mrg_rxbuf`).
+#[cfg(test)]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct VirtioNetHdrMrg {
@@ -99,6 +108,7 @@ pub(crate) struct VirtioNetHdrMrg {
     pub(crate) num_buffers: u16,
 }
 
+#[cfg(test)]
 impl VirtioNetHdrMrg {
     pub(crate) const SIZE: usize = 12;
 
@@ -122,6 +132,7 @@ impl VirtioNetHdrMrg {
 }
 
 /// Hardware / backend offload capability bitset advertised by a `PktIo` driver.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct HwOffloadCaps {
     pub(crate) rx_csum: bool,
@@ -135,6 +146,7 @@ pub(crate) struct HwOffloadCaps {
     pub(crate) scatter_gather: bool,
 }
 
+#[cfg(test)]
 impl HwOffloadCaps {
     #[inline]
     pub(crate) fn supports_gso_type(self, gso_type: u8) -> bool {
@@ -175,6 +187,7 @@ pub(crate) struct PktBuf {
 }
 
 impl PktBuf {
+    #[cfg(test)]
     #[inline]
     pub(crate) fn from_slice(bytes: &[u8]) -> Self {
         Self {
@@ -192,6 +205,7 @@ impl PktBuf {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn bare_l3(bytes: &[u8]) -> Self {
         Self {
@@ -199,16 +213,6 @@ impl PktBuf {
             is_bare_l3: true,
             ..Self::default()
         }
-    }
-
-    #[inline]
-    pub(crate) fn len(&self) -> usize {
-        self.data.len()
-    }
-
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.data.is_empty()
     }
 }
 
@@ -222,7 +226,7 @@ pub(crate) enum PktIoError {
     InvalidConfig(String),
     Io(std::io::Error),
     Protocol(String),
-    RingFull,
+    #[cfg(test)]
     BufferTooSmall {
         need: usize,
         have: usize,
@@ -243,7 +247,7 @@ impl fmt::Display for PktIoError {
             Self::InvalidConfig(msg) => write!(f, "pktio invalid config: {msg}"),
             Self::Io(err) => write!(f, "pktio I/O error: {err}"),
             Self::Protocol(msg) => write!(f, "pktio protocol error: {msg}"),
-            Self::RingFull => write!(f, "pktio TX ring full"),
+            #[cfg(test)]
             Self::BufferTooSmall { need, have } => {
                 write!(f, "pktio buffer too small: need {need} bytes, have {have}")
             }
@@ -273,18 +277,6 @@ pub(crate) enum PktIoBackendKind {
 }
 
 impl PktIoBackendKind {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::AfXdp => "af_xdp",
-            Self::AfPacket => "af_packet",
-            Self::Memif => "memif",
-            Self::VhostUser => "vhost_user",
-            Self::Dpdk => "dpdk",
-            Self::Mlx5 => "mlx5",
-            Self::InMemory => "in_memory",
-        }
-    }
-
     pub(crate) fn from_name(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "af_xdp" | "afxdp" | "xsk" => Some(Self::AfXdp),
@@ -299,25 +291,19 @@ impl PktIoBackendKind {
     }
 }
 
-/// Returns the list of packet I/O drivers compiled into this binary.
+/// Returns the list of packet I/O drivers supported by the live production
+/// runtime (#20271, #20037: unwired `memif`, `vhost_user`, `dpdk`, and `mlx5`
+/// primitives are excluded until external handshake/driver integration lands).
 pub(crate) fn compiled_drivers() -> Vec<&'static str> {
-    vec![
-        "af_xdp",
-        "af_packet",
-        "memif",
-        "vhost_user",
-        "in_memory",
-        #[cfg(feature = "dpdk")]
-        "dpdk",
-        #[cfg(feature = "mlx5")]
-        "mlx5",
-    ]
+    vec!["af_xdp", "af_packet", "in_memory"]
 }
 
 /// Zero-overhead monomorphizable packet I/O trait.
 pub(crate) trait PktIo {
     fn driver_name(&self) -> &'static str;
+    #[cfg(test)]
     fn hw_offload_caps(&self) -> HwOffloadCaps;
+    #[cfg(test)]
     fn rx_batch(&mut self, out: &mut [PktBuf]) -> Result<usize, PktIoError>;
     fn tx_batch(&mut self, pkts: &[PktBuf]) -> Result<usize, PktIoError>;
     fn stats(&self) -> PktIoStats;
@@ -327,6 +313,7 @@ pub(crate) trait PktIo {
         true
     }
 
+    #[cfg(test)]
     #[inline]
     fn flush(&mut self) -> Result<(), PktIoError> {
         Ok(())
@@ -335,6 +322,7 @@ pub(crate) trait PktIo {
 
 /// Monomorphized static-dispatch forwarding helper: drains up to `scratch.len()`
 /// frames from `rx` and transmits them onto `tx` with zero vtable indirection.
+#[cfg(test)]
 #[inline]
 pub(crate) fn forward_batch_static<R: PktIo, T: PktIo>(
     rx: &mut R,
@@ -368,8 +356,10 @@ impl MemRing {
 
 /// In-memory `PktIo` backend for deterministic unit, soak, and pipeline tests.
 pub(crate) struct InMemoryPktIo {
+    #[cfg(test)]
     rx: Arc<Mutex<MemRing>>,
     tx: Arc<Mutex<MemRing>>,
+    #[cfg(test)]
     caps: HwOffloadCaps,
     stats: PktIoStats,
     link_up: bool,
@@ -379,8 +369,10 @@ impl InMemoryPktIo {
     pub(crate) fn loopback(capacity: usize) -> Self {
         let ring = Arc::new(Mutex::new(MemRing::new(capacity)));
         Self {
+            #[cfg(test)]
             rx: Arc::clone(&ring),
             tx: ring,
+            #[cfg(test)]
             caps: HwOffloadCaps {
                 rx_csum: true,
                 tx_csum: true,
@@ -397,6 +389,7 @@ impl InMemoryPktIo {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn pair(capacity: usize) -> (Self, Self) {
         let a_to_b = Arc::new(Mutex::new(MemRing::new(capacity)));
         let b_to_a = Arc::new(Mutex::new(MemRing::new(capacity)));
@@ -428,22 +421,9 @@ impl InMemoryPktIo {
         (left, right)
     }
 
-    pub(crate) fn set_caps(&mut self, caps: HwOffloadCaps) {
-        self.caps = caps;
-    }
-
+    #[cfg(test)]
     pub(crate) fn set_link_up(&mut self, up: bool) {
         self.link_up = up;
-    }
-
-    pub(crate) fn inject_rx(&mut self, pkt: PktBuf) -> Result<(), PktIoError> {
-        let mut ring = self.rx.lock().unwrap_or_else(|e| e.into_inner());
-        if ring.queue.len() >= ring.capacity {
-            self.stats.rx_drops += 1;
-            return Err(PktIoError::RingFull);
-        }
-        ring.queue.push_back(pkt);
-        Ok(())
     }
 }
 
@@ -453,11 +433,13 @@ impl PktIo for InMemoryPktIo {
         "in_memory"
     }
 
+    #[cfg(test)]
     #[inline]
     fn hw_offload_caps(&self) -> HwOffloadCaps {
         self.caps
     }
 
+    #[cfg(test)]
     fn rx_batch(&mut self, out: &mut [PktBuf]) -> Result<usize, PktIoError> {
         if !self.link_up {
             return Ok(0);

@@ -173,8 +173,11 @@ func LoadNetConf(raw []byte) (*NetConf, error) {
 	if conf.Mode == "" {
 		conf.Mode = defaultMode
 	}
-	if conf.Mode != "veth" && conf.Mode != "memif" {
-		return nil, &CNIError{CNIVersion: conf.CNIVersion, Code: 7, Msg: fmt.Sprintf("unsupported mode %q (want veth or memif)", conf.Mode)}
+	if conf.Mode == "memif" {
+		return nil, &CNIError{CNIVersion: conf.CNIVersion, Code: 7, Msg: "mode \"memif\" is not supported (external SOCK_SEQPACKET handshake and pod netdev plumbing not implemented, #20037)"}
+	}
+	if conf.Mode != "veth" {
+		return nil, &CNIError{CNIVersion: conf.CNIVersion, Code: 7, Msg: fmt.Sprintf("unsupported mode %q (want veth)", conf.Mode)}
 	}
 	if conf.Socket == "" {
 		conf.Socket = defaultSocket
@@ -533,12 +536,18 @@ func dispatchDel(conf *NetConf, args CmdArgs, backend Backend) error {
 	}
 	hostIf := HostIfName(conf.Name, args.ContainerID, args.IfName)
 	detachErr := backend.DetachDataplane(conf, hostIf)
-	// Detach is best-effort if xpfd is already down; teardown & IPAM errors surface.
-	_ = detachErr
 	if err := backend.TeardownPod(conf, args); err != nil {
 		// Retain the IPAM lease until teardown succeeds or confirms absence
 		// so a subsequent ADD cannot reuse an address still in use.
 		return &CNIError{CNIVersion: conf.CNIVersion, Code: 100, Msg: err.Error()}
+	}
+	// #20041: tolerate an unavailable daemon during DEL, but surface an
+	// explicit daemon-side HTTP rejection BEFORE releasing the IPAM lease so
+	// the IP is retained until xpfd accepts detach (preventing IP reuse while
+	// stale dataplane state remains attached).
+	var rej *daemonRejectionError
+	if detachErr != nil && errors.As(detachErr, &rej) {
+		return &CNIError{CNIVersion: conf.CNIVersion, Code: 100, Msg: fmt.Sprintf("detach dataplane: %v", detachErr)}
 	}
 	if err := backend.ReleaseIP(conf, args); err != nil {
 		return &CNIError{CNIVersion: conf.CNIVersion, Code: 100, Msg: err.Error()}

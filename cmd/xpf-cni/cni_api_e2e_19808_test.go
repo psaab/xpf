@@ -100,7 +100,7 @@ func TestCNIBackendToAPIServerDaemonEndToEnd19808(t *testing.T) {
 		t.Fatalf("unexpected attached port metadata: %+v", ports[0])
 	}
 
-	// Memif attachment end-to-end.
+	// #20037: Memif attachment must be rejected explicitly (no external peer handshake).
 	memifConf := *conf
 	memifConf.Mode = "memif"
 	memifHostIf := HostIfName(conf.Name, "container-19808-memif1", "eth0")
@@ -108,22 +108,19 @@ func TestCNIBackendToAPIServerDaemonEndToEnd19808(t *testing.T) {
 	if err := backend.AttachDataplane(&memifConf, memifHostIf, netip.MustParsePrefix("10.244.2.16/24"), PodWireResult{
 		HostIfName: memifHostIf,
 		MemifSock:  memifSock,
-	}); err != nil {
-		t.Fatalf("LinuxBackend.AttachDataplane (memif) failed: %v", err)
+	}); err == nil {
+		t.Fatalf("LinuxBackend.AttachDataplane (memif) unexpectedly succeeded (#20037)")
 	}
-	if got := len(cniMgr.ListPorts()); got != 2 {
-		t.Fatalf("expected 2 attached CNI ports after memif attach, got %d", got)
+	if got := len(cniMgr.ListPorts()); got != 1 {
+		t.Fatalf("expected 1 attached CNI port after rejected memif attach, got %d", got)
 	}
 
-	// Detach both and verify idempotent second detach.
+	// Detach veth port and verify idempotent second detach.
 	if err := backend.DetachDataplane(conf, hostIf); err != nil {
 		t.Fatalf("LinuxBackend.DetachDataplane failed: %v", err)
 	}
 	if err := backend.DetachDataplane(conf, hostIf); err != nil {
 		t.Fatalf("second idempotent DetachDataplane failed: %v", err)
-	}
-	if err := backend.DetachDataplane(&memifConf, memifHostIf); err != nil {
-		t.Fatalf("memif DetachDataplane failed: %v", err)
 	}
 	if got := len(cniMgr.ListPorts()); got != 0 {
 		t.Fatalf("expected 0 ports after detaching all, got %d", got)

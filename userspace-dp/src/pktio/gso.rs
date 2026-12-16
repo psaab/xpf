@@ -117,6 +117,7 @@ impl GsoPlan {
     }
 
     /// Validates an Ethernet-framed super-frame and its `VirtioNetHdr`.
+    #[cfg(test)]
     pub(crate) fn plan(
         vnet: VirtioNetHdr,
         frame: &[u8],
@@ -418,6 +419,7 @@ pub(crate) fn l4_checksum(ip_slice: &[u8], is_v4: bool, l4_off_from_ip: usize, p
 
 /// Computes the partial pseudo-header checksum (non-inverted sum) required by
 /// `VIRTIO_NET_HDR_F_NEEDS_CSUM` for GSO/TSO offloaded frames.
+#[cfg(test)]
 #[inline]
 pub(crate) fn pseudo_header_partial_csum(
     ip_slice: &[u8],
@@ -441,6 +443,7 @@ pub(crate) fn pseudo_header_partial_csum(
 /// Adjusts `csum_start` (and `hdr_len` when non-zero) in a `VirtioNetHdr`
 /// whenever L2 rewriting adds or strips an 802.1Q VLAN tag — applies to BOTH
 /// GSO frames and plain `VIRTIO_NET_HDR_F_NEEDS_CSUM` frames.
+#[cfg(test)]
 #[inline]
 pub(crate) fn shift_vnet_hdr_for_l2(
     vnet: &mut VirtioNetHdr,
