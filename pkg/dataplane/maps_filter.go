@@ -6,6 +6,23 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type filterConfigNotApplicableErr struct{}
+
+func (filterConfigNotApplicableErr) Error() string {
+	return "filter_configs map not applicable on userspace runtime"
+}
+
+// FilterConfigNotApplicable allows operator packages outside the legacy
+// pkg/dataplane import allowlist (#1451) to recognize this sentinel via
+// errors.As without adding a new pkg/dataplane import (#20134).
+func (filterConfigNotApplicableErr) FilterConfigNotApplicable() bool { return true }
+
+// ErrFilterConfigNotApplicable is returned by ReadFilterConfig when the loaded
+// userspace shim runtime deliberately omits the retired legacy `filter_configs`
+// eBPF map because per-term filter hit counts are served authoritatively by
+// userspace-dp (#20134, mirroring ErrInterfaceCountersNotApplicable #19503).
+var ErrFilterConfigNotApplicable error = filterConfigNotApplicableErr{}
+
 // Firewall-filter map accessors.
 // Same-package split of maps.go (#1686): interface->filter binding, filter
 // configs/rules, policers, and the filter hit counters. ReadFilterCounters and
@@ -65,6 +82,9 @@ func (m *Manager) ReadFilterConfig(filterID uint32) (FilterConfig, error) {
 		return FilterConfig{}, fmt.Errorf("%w: filter_configs", ErrDataplaneNotArmed)
 	}
 	if !present {
+		if m.UsingUserspaceXDPShimEntryProgram() {
+			return FilterConfig{}, fmt.Errorf("%w: filter_configs", ErrFilterConfigNotApplicable)
+		}
 		return FilterConfig{}, fmt.Errorf("filter_configs not found")
 	}
 	var cfg FilterConfig

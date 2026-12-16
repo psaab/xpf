@@ -1053,7 +1053,7 @@ func (c *xpfCollector) collectFilterCounters(ch chan<- prometheus.Metric, dp api
 					if fcfg, err := dp.ReadFilterConfig(fid); err == nil {
 						ruleOffset = fcfg.RuleStart
 						hasMap = true
-					} else {
+					} else if !errors.Is(err, dataplane.ErrFilterConfigNotApplicable) {
 						// Skip the map path for this filter, but still surface
 						// any userspace-published term counters below.
 						c.counterReadErrors.Add(1)
@@ -1073,7 +1073,7 @@ func (c *xpfCollector) collectFilterCounters(ch chan<- prometheus.Metric, dp api
 						if fcfg, err := dp.ReadFilterConfig(fid); err == nil {
 							cloneRuleStart16464[cloneName] = fcfg.RuleStart
 							cloneHas16464[cloneName] = true
-						} else {
+						} else if !errors.Is(err, dataplane.ErrFilterConfigNotApplicable) {
 							c.counterReadErrors.Add(1)
 						}
 					}

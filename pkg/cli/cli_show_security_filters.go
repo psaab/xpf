@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -79,7 +80,7 @@ func (c *CLI) showFirewallFilters() error {
 					if fcfg, err := c.dp.ReadFilterConfig(fid); err == nil {
 						ruleStart = fcfg.RuleStart
 						hasCounters = true
-					} else if readErr == nil {
+					} else if readErr == nil && !isFilterConfigNotApplicableCLI20134(err) {
 						readErr = err
 					}
 				}
@@ -98,7 +99,7 @@ func (c *CLI) showFirewallFilters() error {
 						if fcfg, err := c.dp.ReadFilterConfig(fid); err == nil {
 							cloneRuleStart16464[cloneName] = fcfg.RuleStart
 							cloneHas16464[cloneName] = true
-						} else if readErr == nil {
+						} else if readErr == nil && !isFilterConfigNotApplicableCLI20134(err) {
 							readErr = err
 						}
 					}
@@ -282,7 +283,7 @@ func (c *CLI) showFirewallFilter(name, requestedFamily string) error {
 				if fcfg, err := c.dp.ReadFilterConfig(fid); err == nil {
 					ruleStart = fcfg.RuleStart
 					hasCounters = true
-				} else if readErr == nil {
+				} else if readErr == nil && !isFilterConfigNotApplicableCLI20134(err) {
 					readErr = err
 				}
 			}
@@ -302,7 +303,7 @@ func (c *CLI) showFirewallFilter(name, requestedFamily string) error {
 					if fcfg, err := c.dp.ReadFilterConfig(fid); err == nil {
 						cloneRuleStart16464[cloneName] = fcfg.RuleStart
 						cloneHas16464[cloneName] = true
-					} else if readErr == nil {
+					} else if readErr == nil && !isFilterConfigNotApplicableCLI20134(err) {
 						readErr = err
 					}
 				}
@@ -678,4 +679,9 @@ func (c *CLI) printFirewallEffectiveBanner() {
 		fmt.Println("  Desired: active configuration (not acknowledged).")
 		fmt.Println()
 	}
+}
+
+func isFilterConfigNotApplicableCLI20134(err error) bool {
+	var na interface{ FilterConfigNotApplicable() bool }
+	return errors.As(err, &na) && na.FilterConfigNotApplicable()
 }

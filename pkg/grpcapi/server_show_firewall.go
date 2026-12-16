@@ -12,6 +12,7 @@
 package grpcapi
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -151,7 +152,7 @@ func (s *Server) showFirewall(cfg *config.Config, buf *strings.Builder) {
 					if fcfg, err := s.dp.ReadFilterConfig(fid); err == nil {
 						ruleStart = fcfg.RuleStart
 						hasCounters = true
-					} else if readErr == nil {
+					} else if readErr == nil && !isFilterConfigNotApplicableGRPC20134(err) {
 						readErr = err
 					}
 				}
@@ -167,7 +168,7 @@ func (s *Server) showFirewall(cfg *config.Config, buf *strings.Builder) {
 						if fcfg, err := s.dp.ReadFilterConfig(fid); err == nil {
 							cloneRuleStart16464[cloneName] = fcfg.RuleStart
 							cloneHas16464[cloneName] = true
-						} else if readErr == nil {
+						} else if readErr == nil && !isFilterConfigNotApplicableGRPC20134(err) {
 							readErr = err
 						}
 					}
@@ -659,7 +660,7 @@ func (s *Server) showFirewallFilter(req *pb.ShowTextRequest, cfg *config.Config,
 					if fcfg, err := s.dp.ReadFilterConfig(fid); err == nil {
 						ruleStart = fcfg.RuleStart
 						hasCounters = true
-					} else if readErr == nil {
+					} else if readErr == nil && !isFilterConfigNotApplicableGRPC20134(err) {
 						readErr = err
 					}
 				}
@@ -676,7 +677,7 @@ func (s *Server) showFirewallFilter(req *pb.ShowTextRequest, cfg *config.Config,
 						if fcfg, err := s.dp.ReadFilterConfig(fid); err == nil {
 							cloneRuleStart16464[cloneName] = fcfg.RuleStart
 							cloneHas16464[cloneName] = true
-						} else if readErr == nil {
+						} else if readErr == nil && !isFilterConfigNotApplicableGRPC20134(err) {
 							readErr = err
 						}
 					}
@@ -861,4 +862,9 @@ func (s *Server) showEffectiveFirewallFilter(req *pb.ShowTextRequest, cfg *confi
 		}
 	}
 	return &pb.ShowTextResponse{Output: buf.String()}, nil
+}
+
+func isFilterConfigNotApplicableGRPC20134(err error) bool {
+	var na interface{ FilterConfigNotApplicable() bool }
+	return errors.As(err, &na) && na.FilterConfigNotApplicable()
 }
