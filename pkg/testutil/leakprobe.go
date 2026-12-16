@@ -35,18 +35,24 @@ type Delta struct {
 	RSSBytes     int64
 	NewFDs       []string // sorted "fd N -> target" entries opened since baseline
 	ChangedFDs   []string // sorted "fd N -> new (was old)" recycled FD entries
+	ClosedFDs    []string // sorted "fd N -> target" baseline entries closed since baseline
 	FDProbeErr   error    // non-nil if /proc/self/fd succeeded at baseline but failed later
 	RSSProbeErr  error    // non-nil if /proc/self/status succeeded at baseline but failed later
 	RSSAvailable bool
+
+	newFDTargets     []string
+	changedFDTargets []string
 }
 
 // LeakOptions configures settle timing and tolerances for LeakProbe.Check.
 type LeakOptions struct {
-	SettleTimeout     time.Duration // max time to poll for transient cleanup (default 500ms)
-	SettleInterval    time.Duration // poll interval during settle (default 10ms)
-	SlackGoroutines   int           // allowed net goroutine growth (default 0)
-	SlackFDs          int           // allowed net open-FD growth (default 0)
-	MaxRSSGrowthBytes int64         // if > 0, fail if RSS grew by more than this
+	SettleTimeout     time.Duration     // max time to poll for transient cleanup (default 500ms)
+	SettleInterval    time.Duration     // poll interval during settle (default 10ms)
+	SlackGoroutines   int               // allowed net goroutine growth (default 0)
+	SlackFDs          int               // allowed net open-FD growth and unallowed residual new/changed FDs (default 0)
+	AllowChangedFDs   bool              // if true, recycled FD numbers whose targets changed do not count as leaks
+	AllowFDTarget     func(string) bool // optional predicate exempting expected persistent FD targets from leak checks
+	MaxRSSGrowthBytes int64             // if > 0, fail if RSS grew by more than this
 }
 
 // DefaultLeakOptions returns strict zero-leak tolerances with a 500ms settle window.
@@ -162,7 +168,7 @@ func (s Snapshot) Since(base Snapshot) Delta {
 			}
 		} else {
 			d.OpenFDs = s.OpenFDs - base.OpenFDs
-			var added, changed []int
+			var added, changed, closed []int
 			for fd, target := range s.FDTargets {
 				prev, existed := base.FDTargets[fd]
 				if !existed {
@@ -171,13 +177,26 @@ func (s Snapshot) Since(base Snapshot) Delta {
 					changed = append(changed, fd)
 				}
 			}
+			for fd := range base.FDTargets {
+				if _, stillOpen := s.FDTargets[fd]; !stillOpen {
+					closed = append(closed, fd)
+				}
+			}
 			sort.Ints(added)
 			for _, fd := range added {
-				d.NewFDs = append(d.NewFDs, fmt.Sprintf("fd %d -> %s", fd, s.FDTargets[fd]))
+				target := s.FDTargets[fd]
+				d.NewFDs = append(d.NewFDs, fmt.Sprintf("fd %d -> %s", fd, target))
+				d.newFDTargets = append(d.newFDTargets, target)
 			}
 			sort.Ints(changed)
 			for _, fd := range changed {
-				d.ChangedFDs = append(d.ChangedFDs, fmt.Sprintf("fd %d -> %s (was %s)", fd, s.FDTargets[fd], base.FDTargets[fd]))
+				target := s.FDTargets[fd]
+				d.ChangedFDs = append(d.ChangedFDs, fmt.Sprintf("fd %d -> %s (was %s)", fd, target, base.FDTargets[fd]))
+				d.changedFDTargets = append(d.changedFDTargets, target)
+			}
+			sort.Ints(closed)
+			for _, fd := range closed {
+				d.ClosedFDs = append(d.ClosedFDs, fmt.Sprintf("fd %d -> %s", fd, base.FDTargets[fd]))
 			}
 		}
 	}
@@ -197,8 +216,10 @@ func (s Snapshot) Since(base Snapshot) Delta {
 	return d
 }
 
-// Leaked reports whether the delta violates the configured slack/RSS bounds or
-// failed closed on a post-phase /proc read error.
+// Leaked reports whether the delta violates the configured slack/RSS bounds,
+// retains unallowed newly opened or recycled FDs (even when offsetting baseline
+// FD closures hold net OpenFDs at or below zero, #20392), or failed closed on a
+// post-phase /proc read error.
 func (d Delta) Leaked(opts LeakOptions) bool {
 	if d.FDProbeErr != nil {
 		return true
@@ -209,13 +230,61 @@ func (d Delta) Leaked(opts LeakOptions) bool {
 	if d.Goroutines > opts.SlackGoroutines {
 		return true
 	}
-	if d.OpenFDs > opts.SlackFDs {
+	allowedNew, residual := d.fdCounts(opts)
+	if d.OpenFDs-allowedNew > opts.SlackFDs {
+		return true
+	}
+	if residual > opts.SlackFDs {
 		return true
 	}
 	if opts.MaxRSSGrowthBytes > 0 && d.RSSAvailable && d.RSSBytes > opts.MaxRSSGrowthBytes {
 		return true
 	}
 	return false
+}
+
+func (d Delta) fdCounts(opts LeakOptions) (allowedNew, residual int) {
+	newTargets := d.newFDTargets
+	if len(newTargets) != len(d.NewFDs) {
+		newTargets = parseFormattedFDTargets(d.NewFDs, false)
+	}
+	for _, target := range newTargets {
+		if opts.AllowFDTarget != nil && opts.AllowFDTarget(target) {
+			allowedNew++
+			continue
+		}
+		residual++
+	}
+	if !opts.AllowChangedFDs {
+		changedTargets := d.changedFDTargets
+		if len(changedTargets) != len(d.ChangedFDs) {
+			changedTargets = parseFormattedFDTargets(d.ChangedFDs, true)
+		}
+		for _, target := range changedTargets {
+			if opts.AllowFDTarget != nil && opts.AllowFDTarget(target) {
+				continue
+			}
+			residual++
+		}
+	}
+	return allowedNew, residual
+}
+
+func parseFormattedFDTargets(entries []string, hasWasSuffix bool) []string {
+	out := make([]string, len(entries))
+	for i, entry := range entries {
+		target := entry
+		if _, after, ok := strings.Cut(entry, " -> "); ok {
+			target = after
+		}
+		if hasWasSuffix {
+			if before, _, ok := strings.Cut(target, " (was "); ok {
+				target = before
+			}
+		}
+		out[i] = target
+	}
+	return out
 }
 
 func (d Delta) String() string {
@@ -268,6 +337,10 @@ func (r LeakReport) Detail() string {
 	if len(r.Delta.ChangedFDs) > 0 {
 		b.WriteString("\nchanged/recycled file descriptors:\n  ")
 		b.WriteString(strings.Join(r.Delta.ChangedFDs, "\n  "))
+	}
+	if len(r.Delta.ClosedFDs) > 0 {
+		b.WriteString("\nclosed baseline file descriptors:\n  ")
+		b.WriteString(strings.Join(r.Delta.ClosedFDs, "\n  "))
 	}
 	if r.GoroutineStacks != "" {
 		b.WriteString("\nlive goroutine stacks:\n")
