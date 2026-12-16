@@ -315,7 +315,7 @@ func (m *Manager) updateConfig(cfg *config.ClusterConfig, source clusterConfigUp
 			m.controlLinkUnkeyedAlarmLogged = true
 		}
 		m.controlAuthKeyConfiguredAt = time.Time{}
-		m.controlAuthKeySetDigest = ""
+		m.setControlAuthKeySetDigestLocked("")
 		deleteFabricAuthGraceAnchor(fabricAuthGraceStatePath)
 		// #16022: with no key there is no digest to scope the durable latch
 		// to. Drop the in-memory latch/floor and the file, so a later
@@ -348,7 +348,7 @@ func (m *Manager) updateConfig(cfg *config.ClusterConfig, source clusterConfigUp
 				anchor = persisted
 			}
 			m.controlAuthKeyConfiguredAt = anchor
-			m.controlAuthKeySetDigest = digest
+			m.setControlAuthKeySetDigestLocked(digest)
 			if anchor.Equal(now) {
 				// A future-dated persisted stamp clamped to now also lands
 				// here (#16027); persisting would overwrite the stamp and

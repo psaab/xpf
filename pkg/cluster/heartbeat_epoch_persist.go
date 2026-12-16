@@ -336,6 +336,15 @@ func (s *heartbeatAuthState) clearPeerEpochLocked() {
 	s.peerEpochPersistOwed = false
 }
 
+// setControlAuthKeySetDigestLocked updates both the m.mu-guarded
+// controlAuthKeySetDigest and its atomic mirror for lock-free reads from
+// reconcilePeerEpochState (#20458). Caller must hold m.mu.
+func (m *Manager) setControlAuthKeySetDigestLocked(digest string) {
+	m.controlAuthKeySetDigest = digest
+	d := digest
+	m.controlAuthKeySetDigestAtomic.Store(&d)
+}
+
 // reconcilePeerEpochState restores the durable latch/floor for digest.
 // hbAuth.mu must NOT be held on entry. The outer Manager serialization in
 // reconcilePeerEpochStateSerialized is held for the complete marker/load/
@@ -350,17 +359,16 @@ func (m *Manager) reconcilePeerEpochState(digest string) {
 	}
 	m.peerEpochReconcileMu.Lock()
 	defer m.peerEpochReconcileMu.Unlock()
-	// Generation guard at entry: a digest that was current when a racing
-	// call was queued may no longer be the Manager's accepted digest by
-	// the time serialization is acquired. controlAuthKeySetDigest is
-	// maintained as part of UpdateConfig, which may already hold m.mu at
-	// this call site; do not take m.mu here (Go's RWMutex cannot upgrade
-	// a caller-held write lock). The field is only replaced under m.mu
-	// and digest strings are immutable, so this read is race-free for the
-	// stale-vs-current decision; the authoritative check remains the
-	// hbAuth reconcile generation re-check inside the serialized cycle.
-	current := m.controlAuthKeySetDigest
-	if current != "" && current != digest {
+	// Generation guard at entry (#20458): a digest snapshotted by
+	// StartHeartbeat before releasing m.mu.RLock may no longer match the
+	// Manager's accepted digest by the time peerEpochReconcileMu is acquired.
+	// UpdateConfig already holds m.mu.Lock when it calls this function, so we
+	// cannot acquire m.mu here; instead UpdateConfig publishes every change to
+	// controlAuthKeySetDigestAtomic under m.mu, giving a race-free atomic
+	// snapshot (nil only before the first UpdateConfig). The authoritative
+	// check remains the hbAuth reconcile generation re-check inside the
+	// serialized cycle.
+	if p := m.controlAuthKeySetDigestAtomic.Load(); p != nil && *p != digest {
 		s := &m.hbAuth
 		s.mu.Lock()
 		if s.peerEpochKeySetDigest == digest {

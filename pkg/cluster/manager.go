@@ -684,8 +684,12 @@ type Manager struct {
 	controlAuthKeyConfiguredAt time.Time
 	// controlAuthKeySetDigest is the digest of the accepted-key set that
 	// controlAuthKeyConfiguredAt was anchored for (#15262). A different set
-	// (new/rotated key) re-anchors; the identical set does not.
-	controlAuthKeySetDigest string
+	// (new/rotated key) re-anchors; the identical set does not. Guarded by
+	// m.mu; controlAuthKeySetDigestAtomic mirrors every UpdateConfig write
+	// so reconcilePeerEpochState can check staleness without taking m.mu
+	// (#20458).
+	controlAuthKeySetDigest       string
+	controlAuthKeySetDigestAtomic atomic.Pointer[string]
 	// controlLinkUnkeyedAlarmLogged bounds the #16016 missing-key alarm to
 	// one emission per continuous unkeyed posture. Guarded by m.mu.
 	controlLinkUnkeyedAlarmLogged bool

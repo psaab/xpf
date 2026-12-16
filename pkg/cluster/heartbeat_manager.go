@@ -170,12 +170,12 @@ func (m *Manager) startHeartbeat(localAddr, peerAddr, vrfDevice, controlIface st
 	// until publication below, and the superseded branch closes the sockets.
 	duplicateWatcher := prepareDuplicateIdentityWatcher(m, controlIface, localAddr, vrfDevice, interval)
 
-	// #16022: restore the durable latch/floor BEFORE the receiver can admit
-	// a frame. Read the accepted keys and reconcile while holding m.mu's
-	// read side through the reconcile call's own hbAuth generation check:
-	// if UpdateConfig changes the key set after this snapshot but before
-	// reconcile acquires serialization, the entry generation guard drops
-	// this stale digest instead of installing it.
+	// #16022/#20458: restore the durable latch/floor BEFORE the receiver can
+	// admit a frame. Snapshot the accepted keys under m.mu.RLock and release
+	// m.mu before reconcilePeerEpochState runs disk I/O under
+	// peerEpochReconcileMu; if a concurrent UpdateConfig rotates or clears the
+	// key set in the gap, reconcilePeerEpochState's atomic digest check and
+	// hbAuth generation guard drop this stale digest instead of installing it.
 	m.mu.RLock()
 	keys := m.controlLinkAcceptedKeysLocked()
 	m.mu.RUnlock()
