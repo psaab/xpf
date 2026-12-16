@@ -7,6 +7,17 @@ import (
 
 func TestCompileLoadBalancerVIPsAndValidation(t *testing.T) {
 	input := `
+chassis {
+	cluster {
+		cluster-id 1;
+		authentication-key test-cluster-psk-lb;
+		node 0;
+		no-private-rg-election;
+		redundancy-group 1 {
+			node 0 priority 200;
+		}
+	}
+}
 services {
 	load-balancer {
 		vip web-dsr {

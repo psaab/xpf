@@ -289,12 +289,48 @@ func validateServicesLoadBalancer(cfg *Config, tolerant bool) ([]string, error) 
 	}
 	sort.Strings(names)
 
+	var configuredRG map[int]bool
+	if cfg.Chassis.Cluster != nil {
+		configuredRG = make(map[int]bool, len(cfg.Chassis.Cluster.RedundancyGroups))
+		for _, rg := range cfg.Chassis.Cluster.RedundancyGroups {
+			if rg != nil {
+				configuredRG[rg.ID] = true
+			}
+		}
+	}
+
 	var warnings []string
 	seenTuples := make(map[lbServiceTuple]string, len(names))
 	for _, name := range names {
 		vip := vips[name]
 		if vip == nil {
 			continue
+		}
+		if vip.RedundancyGroup > 0 {
+			var rgMsg string
+			switch {
+			case vip.RedundancyGroup >= MaxRedundancyGroups:
+				rgMsg = fmt.Sprintf(
+					"services load-balancer vip %q: redundancy-group %d exceeds supported dataplane slot limit (valid: 0..%d) (#20126)",
+					name, vip.RedundancyGroup, MaxRedundancyGroups-1,
+				)
+			case cfg.Chassis.Cluster == nil:
+				rgMsg = fmt.Sprintf(
+					"services load-balancer vip %q: redundancy-group %d requires `chassis cluster` with `redundancy-group %d` defined; on a standalone node a nonzero redundancy-group is never active and drops all VIP traffic (use 0 or omit for always-active) (#20126)",
+					name, vip.RedundancyGroup, vip.RedundancyGroup,
+				)
+			case !configuredRG[vip.RedundancyGroup]:
+				rgMsg = fmt.Sprintf(
+					"services load-balancer vip %q: redundancy-group %d is not defined under `chassis cluster`; an undefined group is never active and drops all VIP traffic (#20126)",
+					name, vip.RedundancyGroup,
+				)
+			}
+			if rgMsg != "" {
+				if !tolerant {
+					return nil, fmt.Errorf("%s", rgMsg)
+				}
+				warnings = append(warnings, rgMsg)
+			}
 		}
 		var missing []string
 		if strings.TrimSpace(vip.Address) == "" {

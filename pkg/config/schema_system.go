@@ -870,9 +870,9 @@ var schemaServices = &schemaNode{desc: "Services configuration", children: map[s
 				args:          1,
 				desc:          "Optional HA redundancy group owning this VIP",
 				valueType:     ValueInteger,
-				valueDesc:     "Redundancy group ID (0..65535)",
+				valueDesc:     "Redundancy group ID (0..15; 0 = always active)",
 				valueExamples: []string{"1"},
-				validator:     ValidateInteger(0, 65535),
+				validator:     ValidateInteger(0, MaxRedundancyGroups-1),
 				children:      nil,
 			},
 			"backend": {

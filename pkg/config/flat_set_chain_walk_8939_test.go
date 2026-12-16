@@ -647,7 +647,7 @@ func TestFlatSetChainWalkRatchet8939(t *testing.T) {
 		// contextPrefixLen.
 		contextPrefixLen := 0
 		if len(cont) == 4 && cont[0] == "services" && cont[1] == "load-balancer" && cont[2] == "vip" {
-			hasAddr, hasProto, hasPort := false, false, false
+			hasAddr, hasProto, hasPort, hasRG := false, false, false, false
 			for _, lf := range leaves {
 				switch lf.name {
 				case "address":
@@ -656,6 +656,8 @@ func TestFlatSetChainWalkRatchet8939(t *testing.T) {
 					hasProto = true
 				case "port":
 					hasPort = true
+				case "redundancy-group":
+					hasRG = true
 				}
 			}
 			var ctxLines []string
@@ -667,6 +669,15 @@ func TestFlatSetChainWalkRatchet8939(t *testing.T) {
 			}
 			if !hasPort {
 				ctxLines = append(ctxLines, base+" port 443")
+			}
+			if hasRG {
+				ctxLines = append(ctxLines,
+					"set chassis cluster cluster-id 1",
+					"set chassis cluster node 0",
+					"set chassis cluster authentication-key test-cluster-psk-20126",
+					"set chassis cluster no-private-rg-election",
+					"set chassis cluster redundancy-group 1 node 0 priority 200",
+				)
 			}
 			if len(ctxLines) > 0 {
 				packedLines = append(append([]string(nil), ctxLines...), packedLines...)
