@@ -516,24 +516,25 @@ func (c *CLI) showInterfaces(args []string) error {
 					}
 				}
 			} else {
-				liface, err := net.InterfaceByName(lookupName)
-				if err != nil && iface != nil {
-					liface = iface
+				// #20244 (residual of #19926/#4884-B): tagged VLAN units
+				// (vlanID > 0) must never fall back to the parent device's
+				// addresses when the child VLAN netdev is absent.
+				var addrs []net.Addr
+				if _, foundAddrs, found := terseLookupIface(lookupName); found {
+					addrs = foundAddrs
+				} else if li.vlanID == 0 && iface != nil {
+					addrs, _ = iface.Addrs()
 				}
-				if liface != nil {
-					if addrs, err := liface.Addrs(); err == nil {
-						for _, addr := range addrs {
-							ipNet, ok := addr.(*net.IPNet)
-							if !ok {
-								continue
-							}
-							ones, _ := ipNet.Mask.Size()
-							if ipNet.IP.To4() != nil {
-								v4Addrs = append(v4Addrs, fmt.Sprintf("%s/%d", ipNet.IP, ones))
-							} else {
-								v6Addrs = append(v6Addrs, fmt.Sprintf("%s/%d", ipNet.IP, ones))
-							}
-						}
+				for _, addr := range addrs {
+					ipNet, ok := addr.(*net.IPNet)
+					if !ok {
+						continue
+					}
+					ones, _ := ipNet.Mask.Size()
+					if ipNet.IP.To4() != nil {
+						v4Addrs = append(v4Addrs, fmt.Sprintf("%s/%d", ipNet.IP, ones))
+					} else {
+						v6Addrs = append(v6Addrs, fmt.Sprintf("%s/%d", ipNet.IP, ones))
 					}
 				}
 			}
