@@ -598,38 +598,7 @@ func validateProtocolsFileIfPresent(path string, customNames, customCats map[str
 	if len(raw) > dpiProtocolsFileMaxBytes {
 		return []string{fmt.Sprintf("services application-identification protocols-file %q exceeds maximum size (%d bytes)", path, dpiProtocolsFileMaxBytes)}
 	}
-	var issues []string
-	for idx, rawLine := range strings.Split(string(raw), "\n") {
-		if len(rawLine) > dpiProtocolsFileMaxLineBytes {
-			issues = append(issues, fmt.Sprintf("services application-identification protocols-file %q line %d exceeds maximum line length", path, idx+1))
-			break
-		}
-		line := strings.TrimSpace(stripProtocolsFileComment(rawLine))
-		if line == "" {
-			continue
-		}
-		at := lastAtOutsideQuotes(line)
-		if at < 0 {
-			issues = append(issues, fmt.Sprintf("services application-identification protocols-file %q line %d missing '@AppName'", path, idx+1))
-			continue
-		}
-		rhs := strings.TrimSpace(line[at+1:])
-		appName, cat := rhs, ""
-		if n, c, ok := strings.Cut(rhs, ":"); ok {
-			appName = strings.TrimSpace(n)
-			cat = strings.TrimSpace(c)
-		}
-		lowerName := strings.ToLower(appName)
-		if lowerName == "" {
-			issues = append(issues, fmt.Sprintf("services application-identification protocols-file %q line %d has empty application name", path, idx+1))
-			continue
-		}
-		customNames[lowerName] = true
-		if lowerCat := strings.ToLower(cat); lowerCat != "" {
-			customCats[lowerCat] = true
-		}
-	}
-	return issues
+	return validateProtocolsFileContent20036(path, string(raw), customNames, customCats)
 }
 
 func stripProtocolsFileComment(line string) string {
