@@ -981,7 +981,42 @@ fn match_source_nat_result_for_tuple_inner(
         // the round-robin selection is stable for the flow's lifetime, exactly
         // like the port-less path.
         let address_only = port_less || tuple_unknown || rule.no_translation;
-        match src_ip {
+        return allocate_pool_source_nat_for_rule(
+            iface_allocs,
+            rule,
+            flow,
+            to_zone,
+            flow_egress_scope,
+            Some(from_zone),
+            address_only,
+            tuple_unknown,
+            now_ns,
+            holder,
+        );
+    }
+    SourceNatLookup::NoMatch
+}
+
+/// Shared pool-mode source-NAT allocator used by both the main rule matcher and
+/// automatic RFC 4787 hairpinning (`match_source_nat_for_single_rule`, #20289)
+/// so address-only rotation (#6226), persistent pinning (#6041), deterministic
+/// blocks (#4559), and zoned IPv6 ownership checks (#16015) stay identical.
+#[expect(clippy::too_many_arguments)]
+fn allocate_pool_source_nat_for_rule(
+    iface_allocs: &InterfaceNatAllocators,
+    rule: &SourceNatRule,
+    flow: SourceNatFlowKey,
+    to_zone: &str,
+    flow_egress_scope: u32,
+    mint_from_zone: Option<&str>,
+    address_only: bool,
+    tuple_unknown: bool,
+    now_ns: u64,
+    holder: NatHolder,
+) -> SourceNatLookup {
+    let src_ip = flow.src_ip;
+    let to_zone_opt = (!to_zone.is_empty()).then_some(to_zone);
+    match src_ip {
             IpAddr::V4(src_v4) if !rule.pool_addresses_v4.is_empty() => {
                 // #4559: deterministic CGNAT (mode 1). The subscriber's internal
                 // IPv4 fixes both the external pool address and the port block, so
@@ -1223,7 +1258,7 @@ fn match_source_nat_result_for_tuple_inner(
                                 now_ns,
                                 holder,
                                 flow_egress_scope,
-                                Some(from_zone),
+                                mint_from_zone,
                             )
                     } else {
                         // #6226: probe the WHOLE pool from the round-robin start
@@ -1305,7 +1340,7 @@ fn match_source_nat_result_for_tuple_inner(
                     now_ns,
                     holder,
                     egress_scope: flow_egress_scope,
-                    mint_from_zone: Some(from_zone),
+                    mint_from_zone,
                     pcp_scope: Some(PcpOutboundScope {
                         to_zone,
                         rule_set: &rule.rule_set,
@@ -1420,7 +1455,7 @@ fn match_source_nat_result_for_tuple_inner(
                                 now_ns,
                                 holder,
                                 flow_egress_scope,
-                                Some(from_zone),
+                                mint_from_zone,
                             )
                     } else {
                         // #6226: probe the WHOLE pool from the round-robin start
@@ -1451,7 +1486,7 @@ fn match_source_nat_result_for_tuple_inner(
                                 now_ns,
                                 holder,
                                 Some(iface_allocs),
-                                Some(to_zone),
+                                to_zone_opt,
                             ) {
                                 return refused;
                             }
@@ -1479,16 +1514,28 @@ fn match_source_nat_result_for_tuple_inner(
                     let Some(&ip) = rule.pool_addresses_v6.get(rel) else {
                         return false;
                     };
-                    pat_identity_excluded_zoned(
-                        rule,
-                        flow,
-                        TranslatedTuple {
-                            ip: IpAddr::V6(ip),
-                            port,
-                        },
-                        Some(iface_allocs),
-                        to_zone,
-                    )
+                    if let Some(tz) = to_zone_opt {
+                        pat_identity_excluded_zoned(
+                            rule,
+                            flow,
+                            TranslatedTuple {
+                                ip: IpAddr::V6(ip),
+                                port,
+                            },
+                            Some(iface_allocs),
+                            tz,
+                        )
+                    } else {
+                        pat_identity_excluded(
+                            rule,
+                            flow,
+                            TranslatedTuple {
+                                ip: IpAddr::V6(ip),
+                                port,
+                            },
+                            Some(iface_allocs),
+                        )
+                    }
                 };
                 let translated = match rule.pool_allocator.allocate(&AllocRequest {
                     flow,
@@ -1503,7 +1550,7 @@ fn match_source_nat_result_for_tuple_inner(
                     now_ns,
                     holder,
                     egress_scope: flow_egress_scope,
-                    mint_from_zone: Some(from_zone),
+                    mint_from_zone,
                     pcp_scope: Some(PcpOutboundScope {
                         to_zone,
                         rule_set: &rule.rule_set,
@@ -1535,7 +1582,7 @@ fn match_source_nat_result_for_tuple_inner(
                     now_ns,
                     holder,
                     Some(iface_allocs),
-                    Some(to_zone),
+                    to_zone_opt,
                 ) {
                     return failure;
                 }
@@ -1554,8 +1601,6 @@ fn match_source_nat_result_for_tuple_inner(
                 ));
             }
         }
-    }
-    SourceNatLookup::NoMatch
 }
 
 // ---------------------------------------------------------------------------
@@ -1642,14 +1687,11 @@ pub(crate) fn process_source_nat_match_counters() -> &'static Arc<SourceNatMatch
     &COUNTERS
 }
 
-/// Allocate an outbound source-NAT translation directly from `rule`'s pool
-/// allocator (used by `#19581` RFC 4787 automatic hairpinning to rewrite the
-/// hairpinned request's source IP:port into the same CGNAT/PBA/EIM pool so
-/// replies return through the firewall).
 /// Allocate an outbound source-NAT translation from a single known pool rule
-/// (used by automatic RFC 4787 hairpinning, #19581), honoring deterministic
-/// CGNAT blocks, address-only (`port no-translation`), and cross-pool/interface
-/// overlap exclusions (M1).
+/// (used by automatic RFC 4787 hairpinning, #19581 / #20289), sharing the
+/// canonical pool-mint implementation (deterministic CGNAT blocks, address-only
+/// round-robin rotation and persistent pinning, zoned IPv6 exclusions, and rule
+/// hit accounting).
 pub(crate) fn match_source_nat_for_single_rule(
     iface_allocs: &InterfaceNatAllocators,
     rule: &SourceNatRule,
@@ -1665,280 +1707,38 @@ pub(crate) fn match_source_nat_for_single_rule(
         ));
     }
     let holder = NatHolder::Worker(worker_id);
-    let persistent = rule.persistent_nat.then_some(PersistentParams {
-        permit: rule.persistent_nat_permit,
-        epoch: rule.persistent_permit_epoch,
-        timeout_ns: rule.persistent_nat_timeout_ns,
-    });
-    let egress_scope = persistent_egress_scope_v2(
+    let flow_egress_scope = rule.persistent_rule_scope(
         &rule.from_zone,
         &rule.to_zone,
-        &rule.from_interface,
-        &rule.to_interface,
-        &rule.from_routing_instance,
-        &rule.to_routing_instance,
-        &rule.from_zone,
         &rule.to_zone,
+        &NatScopeCtx::default(),
     );
     let mint_from_zone = (!rule.from_zone.is_empty()).then_some(rule.from_zone.as_str());
     let has_ports = matches!(flow.protocol, 6 | 17 | 1 | 58);
     let address_only = rule.no_translation || !has_ports;
 
-    match flow.src_ip {
-        IpAddr::V4(src_v4) => {
-            if rule.pool_addresses_v4.is_empty() {
-                return Err(SourceNatFailure::for_rule(
-                    rule,
-                    SourceNatFailureReason::WrongAddressFamily,
-                ));
+    match allocate_pool_source_nat_for_rule(
+        iface_allocs,
+        rule,
+        flow,
+        &rule.to_zone,
+        flow_egress_scope,
+        mint_from_zone,
+        address_only,
+        false,
+        now_ns,
+        holder,
+    ) {
+        SourceNatLookup::Matched(decision) => {
+            if let Some(counter) = &rule.hit_counter {
+                counter.add(0);
             }
-            if let Some(det) = rule.deterministic_v4 {
-                let Some((ip_idx, _blk_idx)) = deterministic_indices_v4(&det, src_v4) else {
-                    return Err(SourceNatFailure::for_rule(
-                        rule,
-                        SourceNatFailureReason::DeterministicSubscriberOutOfRange,
-                    ));
-                };
-                if ip_idx >= rule.pool_addresses_v4.len() {
-                    return Err(SourceNatFailure::for_rule(
-                        rule,
-                        SourceNatFailureReason::AllocatorExhausted,
-                    ));
-                }
-                let pool_ip = IpAddr::V4(rule.pool_addresses_v4[ip_idx]);
-                if address_only {
-                    let translated = rule
-                        .pool_allocator
-                        .reserve_address_only(flow, pool_ip, ip_idx, holder)
-                        .map_err(|r| SourceNatFailure::for_rule(rule, r))?;
-                    if let Some(SourceNatLookup::Unavailable(f)) =
-                        reject_peer_owned_address_only_identity(
-                            rule,
-                            flow,
-                            translated,
-                            now_ns,
-                            holder,
-                            Some(iface_allocs),
-                        )
-                    {
-                        return Err(f);
-                    }
-                    return Ok(NatDecision {
-                        rewrite_src: Some(translated.ip),
-                        rewrite_src_port: None,
-                        ..NatDecision::default()
-                    });
-                }
-                let translated = rule
-                    .pool_allocator
-                    .allocate_deterministic_v4(flow, &rule.pool_addresses_v4, det, src_v4, holder)
-                    .map_err(|r| SourceNatFailure::for_rule(rule, r))?;
-                if let Some(SourceNatLookup::Unavailable(f)) = reject_peer_owned_identity(
-                    rule,
-                    flow,
-                    translated,
-                    now_ns,
-                    holder,
-                    Some(iface_allocs),
-                ) {
-                    return Err(f);
-                }
-                return Ok(NatDecision {
-                    rewrite_src: Some(translated.ip),
-                    rewrite_src_port: Some(translated.port),
-                    ..NatDecision::default()
-                });
-            }
-            if address_only {
-                let addr_idx = rule.pool_allocator.address_index(
-                    flow.src_ip,
-                    0,
-                    rule.pool_addresses_v4.len(),
-                    rule.address_persistent,
-                );
-                let pool_ip = IpAddr::V4(rule.pool_addresses_v4[addr_idx]);
-                let translated = rule
-                    .pool_allocator
-                    .reserve_address_only(flow, pool_ip, addr_idx, holder)
-                    .map_err(|r| SourceNatFailure::for_rule(rule, r))?;
-                if let Some(SourceNatLookup::Unavailable(f)) =
-                    reject_peer_owned_address_only_identity(
-                        rule,
-                        flow,
-                        translated,
-                        now_ns,
-                        holder,
-                        Some(iface_allocs),
-                    )
-                {
-                    return Err(f);
-                }
-                return Ok(NatDecision {
-                    rewrite_src: Some(translated.ip),
-                    rewrite_src_port: None,
-                    ..NatDecision::default()
-                });
-            }
-            let v4_excluded = |addr_idx: usize, port: u16| {
-                let Some(&ip) = rule.pool_addresses_v4.get(addr_idx) else {
-                    return false;
-                };
-                pat_identity_excluded(
-                    rule,
-                    flow,
-                    TranslatedTuple {
-                        ip: IpAddr::V4(ip),
-                        port,
-                    },
-                    Some(iface_allocs),
-                )
-            };
-            let translated = rule
-                .pool_allocator
-                .allocate(&AllocRequest {
-                    flow,
-                    family_addresses: PoolAddressFamily::V4(&rule.pool_addresses_v4),
-                    family_offset: 0,
-                    address_persistent: rule.address_persistent,
-                    persistent,
-                    now_ns,
-                    holder,
-                    egress_scope,
-                    mint_from_zone,
-                    pcp_scope: Some(PcpOutboundScope {
-                        to_zone: &rule.to_zone,
-                        rule_set: &rule.rule_set,
-                        rule_name: &rule.name,
-                    }),
-                    excluded: rule_has_pat_exclusions(rule, iface_allocs)
-                        .then_some(&v4_excluded as &dyn Fn(usize, u16) -> bool),
-                })
-                .map_err(|reason| {
-                    let reason = if reason == SourceNatFailureReason::AllocatorExhausted
-                        && rule.pool_allocator.probe_excluded_hit()
-                    {
-                        SourceNatFailureReason::PoolPeerAddressOverlap
-                    } else {
-                        reason
-                    };
-                    SourceNatFailure::for_rule(rule, reason)
-                })?;
-            if let Some(SourceNatLookup::Unavailable(f)) = reject_peer_owned_identity(
-                rule,
-                flow,
-                translated,
-                now_ns,
-                holder,
-                Some(iface_allocs),
-            ) {
-                return Err(f);
-            }
-            Ok(NatDecision {
-                rewrite_src: Some(translated.ip),
-                rewrite_src_port: Some(translated.port),
-                ..NatDecision::default()
-            })
+            Ok(decision)
         }
-        IpAddr::V6(_) => {
-            if rule.pool_addresses_v6.is_empty() {
-                return Err(SourceNatFailure::for_rule(
-                    rule,
-                    SourceNatFailureReason::WrongAddressFamily,
-                ));
-            }
-            let v6_offset = rule.pool_addresses_v4.len();
-            if address_only {
-                let addr_idx = rule.pool_allocator.address_index(
-                    flow.src_ip,
-                    v6_offset,
-                    rule.pool_addresses_v6.len(),
-                    rule.address_persistent,
-                );
-                let pool_ip = IpAddr::V6(rule.pool_addresses_v6[addr_idx - v6_offset]);
-                let translated = rule
-                    .pool_allocator
-                    .reserve_address_only(flow, pool_ip, addr_idx, holder)
-                    .map_err(|r| SourceNatFailure::for_rule(rule, r))?;
-                if let Some(SourceNatLookup::Unavailable(f)) =
-                    reject_peer_owned_address_only_identity(
-                        rule,
-                        flow,
-                        translated,
-                        now_ns,
-                        holder,
-                        Some(iface_allocs),
-                    )
-                {
-                    return Err(f);
-                }
-                return Ok(NatDecision {
-                    rewrite_src: Some(translated.ip),
-                    rewrite_src_port: None,
-                    ..NatDecision::default()
-                });
-            }
-            let v6_excluded = |addr_idx: usize, port: u16| {
-                let Some(&ip) = addr_idx
-                    .checked_sub(v6_offset)
-                    .and_then(|rel| rule.pool_addresses_v6.get(rel))
-                else {
-                    return false;
-                };
-                pat_identity_excluded(
-                    rule,
-                    flow,
-                    TranslatedTuple {
-                        ip: IpAddr::V6(ip),
-                        port,
-                    },
-                    Some(iface_allocs),
-                )
-            };
-            let translated = rule
-                .pool_allocator
-                .allocate(&AllocRequest {
-                    flow,
-                    family_addresses: PoolAddressFamily::V6(&rule.pool_addresses_v6),
-                    family_offset: v6_offset,
-                    address_persistent: rule.address_persistent,
-                    persistent,
-                    now_ns,
-                    holder,
-                    egress_scope,
-                    mint_from_zone,
-                    pcp_scope: Some(PcpOutboundScope {
-                        to_zone: &rule.to_zone,
-                        rule_set: &rule.rule_set,
-                        rule_name: &rule.name,
-                    }),
-                    excluded: rule_has_pat_exclusions(rule, iface_allocs)
-                        .then_some(&v6_excluded as &dyn Fn(usize, u16) -> bool),
-                })
-                .map_err(|reason| {
-                    let reason = if reason == SourceNatFailureReason::AllocatorExhausted
-                        && rule.pool_allocator.probe_excluded_hit()
-                    {
-                        SourceNatFailureReason::PoolPeerAddressOverlap
-                    } else {
-                        reason
-                    };
-                    SourceNatFailure::for_rule(rule, reason)
-                })?;
-            if let Some(SourceNatLookup::Unavailable(f)) = reject_peer_owned_identity(
-                rule,
-                flow,
-                translated,
-                now_ns,
-                holder,
-                Some(iface_allocs),
-            ) {
-                return Err(f);
-            }
-            Ok(NatDecision {
-                rewrite_src: Some(translated.ip),
-                rewrite_src_port: Some(translated.port),
-                ..NatDecision::default()
-            })
-        }
+        SourceNatLookup::Unavailable(failure) => Err(failure),
+        SourceNatLookup::NoMatch => Err(SourceNatFailure::for_rule(
+            rule,
+            SourceNatFailureReason::MissingPool,
+        )),
     }
 }
