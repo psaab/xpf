@@ -17,25 +17,54 @@ const (
 
 // PBAExportSyncLeases exports active and hold-down PBA block leases from the
 // userspace dataplane using paged control RPCs so high-scale CGNAT pools never
-// exceed MaxControlResponseBytes (#19581).
+// exceed MaxControlResponseBytes (#19581). Each page acquires m.mu only to
+// snapshot and revalidate procGen/config generation, releasing m.mu across the
+// control-socket round trip so HA activation, status polls, and config commits
+// are not blocked behind full-table paging (#20161).
 func (m *Manager) PBAExportSyncLeases() ([]PBABlockSyncWire, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.proc == nil {
-		return nil, errors.New("userspace dataplane helper not running")
-	}
-	var all []PBABlockSyncWire
-	var cursor uint32
+	m.pbaSyncMu.Lock()
+	defer m.pbaSyncMu.Unlock()
+
+	var (
+		all            []PBABlockSyncWire
+		cursor         uint32
+		startProcGen   uint64
+		startConfigGen uint64
+		controlSocket  string
+	)
 	for page := 0; page < 1024; page++ {
-		resp, err := m.requestDetailedLocked(ControlRequest{
+		m.mu.Lock()
+		if m.proc == nil {
+			m.mu.Unlock()
+			return nil, errors.New("userspace dataplane helper not running")
+		}
+		if page == 0 {
+			startProcGen = m.procGen
+			startConfigGen = m.generation
+			controlSocket = m.cfg.ControlSocket
+		} else if m.procGen != startProcGen || m.generation != startConfigGen || m.cfg.ControlSocket != controlSocket {
+			m.mu.Unlock()
+			return nil, errors.New("pba sync export helper/config generation changed mid-paging")
+		}
+		m.mu.Unlock()
+
+		resp, err := m.requestDetailedAtSocket(ControlRequest{
 			Type:           "pba_sync_export",
 			SuppressStatus: true,
 			PBASyncCursor:  cursor,
 			PBASyncLimit:   pbaSyncExportPageLimit,
-		})
+		}, controlSocket)
 		if err != nil {
 			return nil, err
 		}
+
+		m.mu.Lock()
+		valid := m.proc != nil && m.procGen == startProcGen && m.generation == startConfigGen && m.cfg.ControlSocket == controlSocket
+		m.mu.Unlock()
+		if !valid {
+			return nil, errors.New("pba sync export helper/config generation changed mid-paging")
+		}
+
 		if cursor > 0 && len(resp.PBASyncLeases) == 0 {
 			return nil, errors.New("pba sync export snapshot expired mid-paging")
 		}
@@ -65,9 +94,13 @@ func (m *Manager) PBAImportSyncLeases(records []PBABlockSyncWire) (uint64, error
 // are aged once by `now - receivedAt` before the first helper import as well as
 // on any subsequent replay so queue residence never inflates hold-down or
 // active-block deadlines and replay never double-subtracts (#19875).
+// Batched RPCs run off m.mu under pbaSyncMu with per-batch generation
+// revalidation so standby imports do not stall HA activation or status (#20161).
 func (m *Manager) PBAImportSyncLeasesAt(records []PBABlockSyncWire, receivedAt time.Time) (uint64, error) {
+	m.pbaSyncMu.Lock()
+	defer m.pbaSyncMu.Unlock()
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	now := m.nowTime()
 	if receivedAt.IsZero() {
 		receivedAt = now
@@ -81,8 +114,11 @@ func (m *Manager) PBAImportSyncLeasesAt(records []PBABlockSyncWire, receivedAt t
 	}
 	m.lastPBASyncAt = receivedAt
 	m.pbaSyncHasSnapshot = true
+	m.pbaSyncSeq++
+	startSeq := m.pbaSyncSeq
 	if m.proc == nil {
 		m.pbaSyncPending = true
+		m.mu.Unlock()
 		return 0, errors.New("userspace dataplane helper not running")
 	}
 	// #19744/#19745: on a freshly restarted helper whose config snapshot has
@@ -92,16 +128,81 @@ func (m *Manager) PBAImportSyncLeasesAt(records []PBABlockSyncWire, receivedAt t
 	// clear pbaSyncPending prematurely.
 	if m.lastSnapshot != nil && m.publishedSnapshot == 0 {
 		m.pbaSyncPending = true
+		m.mu.Unlock()
 		return 0, nil
 	}
 	toSend := ageCachedPBALeases(m.lastPBASyncLeases, now.Sub(receivedAt))
-	imported, err := m.sendPBASyncImportLocked(toSend)
+	startProcGen := m.procGen
+	startConfigGen := m.generation
+	controlSocket := m.cfg.ControlSocket
+	m.pbaSyncPending = false
+	m.pbaSyncImportInFlight = true
+	m.mu.Unlock()
+
+	imported, err := m.sendPBASyncImportOffLock(toSend, startProcGen, startConfigGen, startSeq, controlSocket)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pbaSyncImportInFlight = false
 	if err != nil {
-		m.pbaSyncPending = true
+		if m.pbaSyncSeq == startSeq && m.pbaSyncHasSnapshot {
+			m.pbaSyncPending = true
+		}
 		return imported, err
+	}
+	if m.proc == nil || m.procGen != startProcGen || m.generation != startConfigGen || m.pbaSyncSeq != startSeq || m.cfg.ControlSocket != controlSocket {
+		if m.pbaSyncSeq == startSeq && m.pbaSyncHasSnapshot {
+			m.pbaSyncPending = true
+		}
+		return imported, errors.New("pba sync import helper/config generation changed mid-batch")
 	}
 	m.pbaSyncPending = false
 	return imported, nil
+}
+
+func (m *Manager) sendPBASyncImportOffLock(
+	records []PBABlockSyncWire,
+	startProcGen, startConfigGen, startSeq uint64,
+	controlSocket string,
+) (uint64, error) {
+	if len(records) == 0 {
+		resp, err := m.requestDetailedAtSocket(ControlRequest{
+			Type:                 "pba_sync_import",
+			SuppressStatus:       true,
+			PBASyncSnapshotBegin: true,
+			PBASyncSnapshotEnd:   true,
+		}, controlSocket)
+		if err != nil {
+			return 0, err
+		}
+		return resp.PBASyncImported, nil
+	}
+	var total uint64
+	for start := 0; start < len(records); start += pbaSyncImportBatchSize {
+		if start > 0 {
+			m.mu.Lock()
+			valid := m.proc != nil && m.procGen == startProcGen && m.generation == startConfigGen && m.pbaSyncSeq == startSeq && m.cfg.ControlSocket == controlSocket
+			m.mu.Unlock()
+			if !valid {
+				return total, errors.New("pba sync import helper/config generation changed mid-batch")
+			}
+		}
+		end := start + pbaSyncImportBatchSize
+		if end > len(records) {
+			end = len(records)
+		}
+		resp, err := m.requestDetailedAtSocket(ControlRequest{
+			Type:                 "pba_sync_import",
+			SuppressStatus:       true,
+			PBASyncImport:        records[start:end],
+			PBASyncSnapshotBegin: start == 0,
+			PBASyncSnapshotEnd:   end == len(records),
+		}, controlSocket)
+		if err != nil {
+			return total, err
+		}
+		total += resp.PBASyncImported
+	}
+	return total, nil
 }
 
 func (m *Manager) sendPBASyncImportLocked(records []PBABlockSyncWire) (uint64, error) {
@@ -179,7 +280,7 @@ func ageCachedPBALeases(records []PBABlockSyncWire, elapsed time.Duration) []PBA
 // RPC failure or helper respawn once the config snapshot has been published
 // (#19581). Relative durations are aged by elapsed residence time (#19746).
 func (m *Manager) replayCachedPBALeasesLocked() {
-	if m.proc == nil {
+	if m.proc == nil || m.pbaSyncImportInFlight {
 		return
 	}
 	if !m.pbaSyncHasSnapshot {
@@ -190,6 +291,7 @@ func (m *Manager) replayCachedPBALeasesLocked() {
 	if !m.lastPBASyncAt.IsZero() {
 		elapsed = m.nowTime().Sub(m.lastPBASyncAt)
 	}
+	m.pbaSyncSeq++
 	records := ageCachedPBALeases(m.lastPBASyncLeases, elapsed)
 	if _, err := m.sendPBASyncImportLocked(records); err != nil {
 		m.pbaSyncPending = true

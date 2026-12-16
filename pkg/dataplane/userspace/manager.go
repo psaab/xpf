@@ -229,6 +229,15 @@ type Manager struct {
 	lastPBASyncAt      time.Time
 	pbaSyncHasSnapshot bool
 	pbaSyncPending     bool
+	// pbaSyncSeq increments on every PBA sync cache write, replay, or
+	// invalidation so an off-lock paged import detects supersession between
+	// batches; pbaSyncImportInFlight prevents on-lock replay from interleaving
+	// with an active off-lock multi-batch import (#20161).
+	pbaSyncSeq            uint64
+	pbaSyncImportInFlight bool
+	// pbaSyncMu serializes multi-page PBA export/import sequences without
+	// holding m.mu across control-socket round trips (#20161).
+	pbaSyncMu sync.Mutex
 	// natLogInterimMu serializes multi-page `nat_log_interim` walks across the
 	// helper's single snapshot slot without holding m.mu across exporter I/O (#19749).
 	natLogInterimMu sync.Mutex
