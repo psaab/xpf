@@ -130,6 +130,7 @@ LOCAL_IPERF_METRICS="${ARTIFACT_DIR}/iperf3.metrics.json"
 FAILED=0
 VOIDS=0
 IPERF_WAIT_TIMEOUT_HIT=0
+PHASE_TRAFFIC_CROSSED_MOVE=0
 
 info() { printf '==> %s\n' "$*"; }
 pass() { printf 'PASS  %s\n' "$*"; }
@@ -162,7 +163,16 @@ required_iperf_duration() {
 		printf '%s\n' "$(( PRE_FAILOVER_OBSERVE + SYNC_WAIT + cycles * (interval * 2 + FAILOVER_WAIT) + 20 ))"
 		return 0
 	else
-		printf '%s\n' "$(( POST_FAILOVER_OBSERVE + SYNC_WAIT + 10 ))"
+		# #20576: include the full pre-transition budget (8s start settle,
+		# SYNC_WAIT, sync-idle samples, PRE_FAILOVER_OBSERVE, external pings)
+		# plus transition interval and POST_FAILOVER_OBSERVE so a single-cycle
+		# run cannot exhaust iperf3 before the RG transition even occurs.
+		local ext_budget=0
+		if (( CHECK_EXTERNAL_REACHABILITY == 1 )); then
+			ext_budget=$(( EXTERNAL_PING_COUNT * 2 ))
+		fi
+		local pre_budget=$(( 8 + SYNC_WAIT + SESSION_SYNC_IDLE_STABLE_SAMPLES + PRE_FAILOVER_OBSERVE + ext_budget ))
+		printf '%s\n' "$(( pre_budget + interval + POST_FAILOVER_OBSERVE + 6 ))"
 		return 0
 	fi
 }
@@ -1527,11 +1537,12 @@ cycle_sleep() {
 	local remaining="$seconds"
 	while (( remaining > 0 )); do
 		if ! iperf_alive; then
-			if iperf_completed; then
-				return 0
-			fi
-			if [[ "$allow_expected_completion" == "1" ]] && iperf_reached_expected_duration_remote; then
-				return 0
+			# #20576: only tolerate natural completion when the caller explicitly
+			# allows it AND traffic actually crossed the confirmed RG transition.
+			if [[ "$allow_expected_completion" == "1" ]] && (( PHASE_TRAFFIC_CROSSED_MOVE == 1 )); then
+				if iperf_completed || iperf_reached_expected_duration_remote; then
+					return 0
+				fi
 			fi
 			return 1
 		fi
@@ -1592,8 +1603,10 @@ validate_cycle_health() {
 	if iperf_alive; then
 		pass "cycle ${cycle} ${label}: iperf3 alive on ${owner_name}"
 	elif iperf_effectively_completed_remote; then
-		if [[ "$final_phase" == "1" ]]; then
-			pass "cycle ${cycle} ${label}: iperf3 completed during final phase"
+		if [[ "$final_phase" == "1" ]] && (( PHASE_TRAFFIC_CROSSED_MOVE == 1 )); then
+			pass "cycle ${cycle} ${label}: iperf3 completed during final phase after crossing RG${RG} move"
+		elif [[ "$final_phase" == "1" ]]; then
+			fail "cycle ${cycle} ${label}: iperf3 completed before RG${RG} transition (no traffic crossed move)"
 		else
 			fail "cycle ${cycle} ${label}: iperf3 completed before all failover phases finished"
 		fi
@@ -1824,13 +1837,26 @@ run_failover_phase() {
 	from_name="$(node_name "$from_node")"
 
 	info "cycle ${cycle}: ${phase} RG${RG} to ${to_name}"
+	PHASE_TRAFFIC_CROSSED_MOVE=0
 	capture_cycle_state "$cycle" "${phase}-pre"
+	# #20576: traffic must still be alive when the RG transition is issued and
+	# when ownership settles on the new primary; a run that ended pre-move must
+	# never pass as a failover survivability result.
+	if ! iperf_alive; then
+		fail "cycle ${cycle} ${phase}: iperf3 already ended before RG${RG} transition was issued"
+	fi
 	run_vm "$from_vm" "cli -c \"request chassis cluster failover redundancy-group ${RG} node ${to_node}\" >/tmp/userspace-rg${RG}-${phase}-cycle${cycle}.out"
 	wait_for_rg_owner "$RG" "$to_node" "$FAILOVER_WAIT" || die "RG${RG} did not move to ${to_name} during cycle ${cycle} ${phase}"
 	if (( AGED_FAILOVER == 1 && cycle == 1 )); then
 		aged_note_transition_landed || true
 	fi
 	pass "cycle ${cycle} ${phase}: RG${RG} moved to ${to_name}"
+	if iperf_alive; then
+		PHASE_TRAFFIC_CROSSED_MOVE=1
+		pass "cycle ${cycle} ${phase}: iperf3 remained alive across confirmed RG${RG} transition"
+	else
+		fail "cycle ${cycle} ${phase}: iperf3 ended before or during RG${RG} transition (no traffic crossed move)"
+	fi
 	ACTIVE_FW="$(wait_for_userspace_rg_owner "$RG" "$to_vm")" ||
 		die "userspace forwarding did not settle on ${to_name}" \
 			"during cycle ${cycle} ${phase}"
@@ -1990,20 +2016,20 @@ elif (( TOTAL_CYCLES == 1 )); then
 
 	if iperf_alive; then
 		pass "iperf3 survived immediate failover"
-	elif iperf_effectively_completed_remote; then
-		pass "iperf3 completed during immediate post-failover window"
+	elif (( PHASE_TRAFFIC_CROSSED_MOVE == 1 )) && iperf_effectively_completed_remote; then
+		pass "iperf3 completed during immediate post-failover window after crossing RG${RG} move"
 	else
-		fail "iperf3 died immediately after failover"
+		fail "iperf3 did not survive across immediate failover"
 	fi
 
 	info "observing post-failover traffic for ${POST_FAILOVER_OBSERVE}s"
 	cycle_sleep "${POST_FAILOVER_OBSERVE}" 1 || true
 	if iperf_alive; then
 		pass "iperf3 still alive after post-failover observe window"
-	elif iperf_effectively_completed_remote; then
-		pass "iperf3 completed during post-failover observe window"
+	elif (( PHASE_TRAFFIC_CROSSED_MOVE == 1 )) && iperf_effectively_completed_remote; then
+		pass "iperf3 completed during post-failover observe window after crossing RG${RG} move"
 	else
-		fail "iperf3 died during post-failover observe window"
+		fail "iperf3 did not survive across post-failover observe window"
 	fi
 else
 	for (( cycle = 1; cycle <= TOTAL_CYCLES; cycle++ )); do
