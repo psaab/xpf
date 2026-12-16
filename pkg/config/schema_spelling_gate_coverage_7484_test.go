@@ -455,7 +455,7 @@ func gateLeafChangesWarnings(g gateLeaf, pre string, epath []string) bool {
 // table export`/`generate route policy`/`rib-groups import-rib` compare; the
 // `generate route discard` flag and `rib-groups import-policy` advisory/blind
 // rows are recorded in testdata/spelling_gate_members_7484.txt).
-const gateCoverageFloor = 1100 // #19581 (1085) + #19587 (+2 -> 1087) + #19576 (+10 VXLAN/EVPN -> 1097) + #19811 (+2 tailscale control-protocol -> 1099) + #19812 (+1 appid protocols-file -> 1100).
+const gateCoverageFloor = 1105 // #19581 (1085) + #19587 (+2 -> 1087) + #19576 (+10 VXLAN/EVPN -> 1097) + #19811 (+2 tailscale control-protocol -> 1099) + #19812 (+1 appid protocols-file -> 1100) + #20004 (+5 BGP authentication-key-file advisory -> COMPARED via AuthPasswordUnresolved -> 1105).
 
 var gateBlindCeiling = map[gateBlindClass]int{
 	// #7492 moved leaves out of `unreachable` in two rounds. The parent
@@ -714,7 +714,7 @@ var gateBlindCeiling = map[gateBlindClass]int{
 	// #12825 adds `security policy-stats system-wide` to this class after its
 	// accepted value began warning as ignored; the member registry records it.
 	// #12937 measures this population at 45.
-	gateBlindAdvisory: 117, // #19589: +12 external *-file secret leaves whose synthetic nonexistent probe paths warn under lenientSecretFiles (strict commits fail closed); previously 105 (#18847).
+	gateBlindAdvisory: 112, // #20004: -5 BGP authentication-key-file leaves moved to COMPARED via AuthPasswordUnresolved; previously 117 (#19589).
 	// #7132 raised this 175 -> 176 for `system ntp server ... prefer`.
 	//
 	// Raised deliberately, and it is the one kind of raise that is not a

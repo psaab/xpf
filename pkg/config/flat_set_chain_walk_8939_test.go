@@ -685,6 +685,42 @@ func TestFlatSetChainWalkRatchet8939(t *testing.T) {
 				contextPrefixLen = len(ctxLines)
 			}
 		}
+		// #20415: strict commit now requires static MPLS LSPs to declare a
+		// destination (`to`), outgoing label(s) (`label`/`out-labels`), and
+		// next-hop or interface. Because `label`/`out-labels` are `multi`
+		// leaves excluded from this census, partial `label-switched-path`
+		// probes would move to `unmeasured` and blind all 4 rows (`mpls` and
+		// `protocols mpls`, 2-leaf and 3-leaf). Prepend identical missing
+		// required context lines outside the measured leaf window.
+		if (len(cont) == 3 && cont[0] == "mpls" && cont[1] == "label-switched-path") ||
+			(len(cont) == 4 && cont[0] == "protocols" && cont[1] == "mpls" && cont[2] == "label-switched-path") {
+			hasTo, hasLabel, hasNHOrIf := false, false, false
+			for _, lf := range leaves {
+				switch lf.name {
+				case "to":
+					hasTo = true
+				case "label", "out-labels":
+					hasLabel = true
+				case "next-hop", "interface":
+					hasNHOrIf = true
+				}
+			}
+			var ctxLines []string
+			if !hasTo {
+				ctxLines = append(ctxLines, base+" to 10.0.0.2")
+			}
+			if !hasLabel {
+				ctxLines = append(ctxLines, base+" label 100")
+			}
+			if !hasNHOrIf {
+				ctxLines = append(ctxLines, base+" next-hop 10.0.0.1")
+			}
+			if len(ctxLines) > 0 {
+				packedLines = append(append([]string(nil), ctxLines...), packedLines...)
+				splitLines = append(append([]string(nil), ctxLines...), splitLines...)
+				contextPrefixLen += len(ctxLines)
+			}
+		}
 		packed, ep := flatSetCompile(packedLines)
 		split, es := flatSetCompile(splitLines)
 		if ep != nil || es != nil || packed == nil || split == nil {

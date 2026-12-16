@@ -1155,10 +1155,10 @@ var schemaServices = &schemaNode{desc: "Services configuration", children: map[s
 		}},
 	}},
 	"geoip": {desc: "GeoIP country and ASN database configuration (#19584)", closedWorld: true, packedTail: true, children: map[string]*schemaNode{
-		"country-db": {desc: "Path to local MaxMind/DB-IP/IPinfo country MMDB file", args: 1, scalar: true, placeholder: "<path>",
+		"country-db": {desc: "Path to local MaxMind/DB-IP/IPinfo country MMDB file", args: 1, placeholder: "<path>",
 			valueType: ValueString, valueDesc: "Absolute GeoIP MMDB file path under /var/lib/xpf/geoip/",
 			valueExamples: []string{"/var/lib/xpf/geoip/dbip-country-lite.mmdb"}, validator: ValidateGeoIPDBPath, children: nil},
-		"asn-db": {desc: "Path to local MaxMind/DB-IP/IPinfo ASN MMDB file", args: 1, scalar: true, placeholder: "<path>",
+		"asn-db": {desc: "Path to local MaxMind/DB-IP/IPinfo ASN MMDB file", args: 1, placeholder: "<path>",
 			valueType: ValueString, valueDesc: "Absolute GeoIP MMDB file path under /var/lib/xpf/geoip/",
 			valueExamples: []string{"/var/lib/xpf/geoip/dbip-asn-lite.mmdb"}, validator: ValidateGeoIPDBPath, children: nil},
 		"auto-update": {desc: "Scheduled HTTP/HTTPS GeoIP database refresh", closedWorld: true, packedTail: true, children: map[string]*schemaNode{

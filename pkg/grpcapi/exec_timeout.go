@@ -3,8 +3,10 @@ package grpcapi
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/psaab/xpf/pkg/diagcmd"
+	"github.com/psaab/xpf/pkg/termsafe"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -137,7 +139,11 @@ var errNeighFlushBusy = errors.New("neighbor cache flush concurrency limit reach
 var neighFlushExec = defaultNeighFlushExec
 
 func defaultNeighFlushExec(ctx context.Context, familyFlag string) ([]byte, error) {
-	return diagcmd.CombinedOutputTimeout(ctx, "ip", familyFlag, "neigh", "flush", "all")
+	out, err := diagcmd.CombinedOutputTimeout(ctx, "ip", familyFlag, "neigh", "flush", "all")
+	if err != nil {
+		return []byte(termsafe.SanitizeForDisplay(strings.TrimSpace(string(out)))), err
+	}
+	return out, nil
 }
 
 // runNeighFlush executes `ip <familyFlag> neigh flush all` under

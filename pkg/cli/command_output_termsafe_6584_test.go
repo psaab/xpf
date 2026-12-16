@@ -70,6 +70,10 @@ var declaredUnsanitizedForks = []forkExemption{
 			"callers escape stderr into their error path " +
 			"(termsafe.SanitizeForDisplay). Splitting the streams changed WHICH " +
 			"buffer the parser reads, not whether raw output reaches a terminal"},
+	{"../ipsec", "ike.go", "runSwanctlContext",
+		"context-aware swanctl runner (#20324); called via scContext from " +
+			"initiateConnectionContext whose error path escapes captured output " +
+			"(termsafe.SanitizeForDisplay), matching runSwanctl above"},
 
 	// ---- STREAMING sites ----
 	//
@@ -112,10 +116,6 @@ var declaredUnsanitizedForks = []forkExemption{
 		"ip -6 neigh flush — as above. Tracked separately"},
 
 	// ---- the exec plumbing itself ----
-
-	// ---- destructive admin actions, output only in errors ----
-	{"../grpcapi", "server_diag_system_action.go", "SystemAction",
-		"ip neigh flush; output only in an error string. Tracked separately"},
 	{"../grpcapi", "exec_timeout.go", "combinedOutputTimeout", "exec helper, not a display site"},
 	{"../grpcapi", "exec_timeout.go", "combinedOutputTimeoutUnlimited", "exec helper; delegates to diagcmd (#17203)"},
 	{"../grpcapi", "exec_timeout.go", "outputTimeout", "exec helper"},

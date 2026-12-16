@@ -616,7 +616,7 @@ COMPARED	policy-options policy-statement <*> then reject
 advisory (read, value ignored, warning says so)	protocols bgp authentication-algorithm
 COMPARED	protocols bgp authentication-key
 advisory (read, value ignored, warning says so)	protocols bgp authentication-key-chain
-advisory (read, value ignored, warning says so)	protocols bgp authentication-key-file
+COMPARED	protocols bgp authentication-key-file
 COMPARED	protocols bgp cluster-id
 COMPARED	protocols bgp damping half-life
 COMPARED	protocols bgp damping max-suppress
@@ -628,7 +628,7 @@ flag (read, but value-less)	protocols bgp graceful-restart
 advisory (read, value ignored, warning says so)	protocols bgp group <*> authentication-algorithm
 COMPARED	protocols bgp group <*> authentication-key
 advisory (read, value ignored, warning says so)	protocols bgp group <*> authentication-key-chain
-advisory (read, value ignored, warning says so)	protocols bgp group <*> authentication-key-file
+COMPARED	protocols bgp group <*> authentication-key-file
 unreachable (leaf changed nothing)	protocols bgp group <*> bfd-liveness-detection minimum-interval
 unreachable (leaf changed nothing)	protocols bgp group <*> bfd-liveness-detection multiplier
 flag (read, but value-less)	protocols bgp group <*> default-originate
@@ -654,7 +654,7 @@ unreachable (leaf changed nothing)	protocols bgp group <*> multihop <*> ttl
 advisory (read, value ignored, warning says so)	protocols bgp group <*> neighbor <*> authentication-algorithm
 COMPARED	protocols bgp group <*> neighbor <*> authentication-key
 advisory (read, value ignored, warning says so)	protocols bgp group <*> neighbor <*> authentication-key-chain
-advisory (read, value ignored, warning says so)	protocols bgp group <*> neighbor <*> authentication-key-file
+COMPARED	protocols bgp group <*> neighbor <*> authentication-key-file
 COMPARED	protocols bgp group <*> neighbor <*> bfd-liveness-detection minimum-interval
 COMPARED	protocols bgp group <*> neighbor <*> bfd-liveness-detection multiplier
 flag (read, but value-less)	protocols bgp group <*> neighbor <*> default-originate
@@ -823,7 +823,7 @@ COMPARED	routing-instances <*> interface-routes rib-group inet6
 advisory (read, value ignored, warning says so)	routing-instances <*> protocols bgp authentication-algorithm
 COMPARED	routing-instances <*> protocols bgp authentication-key
 advisory (read, value ignored, warning says so)	routing-instances <*> protocols bgp authentication-key-chain
-advisory (read, value ignored, warning says so)	routing-instances <*> protocols bgp authentication-key-file
+COMPARED	routing-instances <*> protocols bgp authentication-key-file
 COMPARED	routing-instances <*> protocols bgp cluster-id
 COMPARED	routing-instances <*> protocols bgp damping half-life
 COMPARED	routing-instances <*> protocols bgp damping max-suppress
@@ -859,7 +859,7 @@ unreachable (leaf changed nothing)	routing-instances <*> protocols bgp group <*>
 advisory (read, value ignored, warning says so)	routing-instances <*> protocols bgp group <*> neighbor <*> authentication-algorithm
 COMPARED	routing-instances <*> protocols bgp group <*> neighbor <*> authentication-key
 advisory (read, value ignored, warning says so)	routing-instances <*> protocols bgp group <*> neighbor <*> authentication-key-chain
-advisory (read, value ignored, warning says so)	routing-instances <*> protocols bgp group <*> neighbor <*> authentication-key-file
+COMPARED	routing-instances <*> protocols bgp group <*> neighbor <*> authentication-key-file
 COMPARED	routing-instances <*> protocols bgp group <*> neighbor <*> bfd-liveness-detection minimum-interval
 COMPARED	routing-instances <*> protocols bgp group <*> neighbor <*> bfd-liveness-detection multiplier
 flag (read, but value-less)	routing-instances <*> protocols bgp group <*> neighbor <*> default-originate
