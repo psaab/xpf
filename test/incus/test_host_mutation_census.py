@@ -1,5 +1,6 @@
 """Failure-direction tests for scripts/host-mutation-census.py."""
 
+import importlib.util
 import os
 from pathlib import Path
 import subprocess
@@ -9,17 +10,19 @@ import unittest
 
 REPO = Path(__file__).resolve().parents[2]
 CENSUS = REPO / "scripts/host-mutation-census.py"
-PACKAGES = (
-    "pkg/daemon",
-    "pkg/dataplane",
-    "pkg/dataplane/userspace",
-    "pkg/flowexport",
-    "pkg/lldp",
-    "pkg/nftables",
-    "pkg/ra",
-    "pkg/routing",
-    "pkg/snmp",
-)
+
+
+def _load_census_module():
+    spec = importlib.util.spec_from_file_location("host_mutation_census", CENSUS)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+# Derive the guarded package list directly from scripts/host-mutation-census.py
+# (#20511) so the fixture can never drift behind the census table again.
+PACKAGES = tuple(_load_census_module().PACKAGES)
 
 
 class HostMutationCensusTest(unittest.TestCase):
@@ -82,6 +85,14 @@ class HostMutationCensusTest(unittest.TestCase):
             check=False,
         )
 
+    def assertFailsOnlyWith(self, result, *expected_substrings):
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("missing guarded package directory", result.stderr)
+        fail_lines = [line for line in result.stderr.splitlines() if line.startswith("FAIL:")]
+        self.assertEqual(len(fail_lines), 1, result.stderr)
+        for substring in expected_substrings:
+            self.assertIn(substring, fail_lines[0])
+
     def test_complete_registry_passes(self):
         result = self.run_census()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -92,8 +103,7 @@ class HostMutationCensusTest(unittest.TestCase):
             "package fixture\nfunc test() { netlink.RouteAdd(route) }\n", encoding="utf-8"
         )
         result = self.run_census()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("unregistered host-mutation test source", result.stderr)
+        self.assertFailsOnlyWith(result, "unregistered host-mutation test source")
 
     def test_stale_registry_row_is_rejected(self):
         self.write_registry(self.rows + [
@@ -101,16 +111,14 @@ class HostMutationCensusTest(unittest.TestCase):
             "package-TestMain:testguard.ExitIfUnsafe;testguard-run"
         ])
         result = self.run_census()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("stale/non-mutating registry row", result.stderr)
+        self.assertFailsOnlyWith(result, "stale/non-mutating registry row")
 
     def test_class_floor_cannot_shrink(self):
         (self.root / "scripts/host-mutation-census.floors").write_text(
             "netlink\t2\nnft\t1\nbpf\t1\n", encoding="utf-8"
         )
         result = self.run_census()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("netlink census below floor", result.stderr)
+        self.assertFailsOnlyWith(result, "netlink census below floor")
 
     def test_ip_helper_form_requires_registry_row(self):
         (self.root / "pkg/routing/ip_helper_test.go").write_text(
@@ -121,6 +129,7 @@ class HostMutationCensusTest(unittest.TestCase):
         )
         result = self.run_census()
         self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("missing guarded package directory", result.stderr)
         self.assertIn("unregistered host-mutation test source", result.stderr)
         self.assertIn("pkg/routing/ip_helper_test.go", result.stderr)
 
@@ -137,6 +146,7 @@ class HostMutationCensusTest(unittest.TestCase):
         )
         result = self.run_census()
         self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("missing guarded package directory", result.stderr)
         self.assertIn("unregistered host-mutation test source", result.stderr)
         self.assertIn("pkg/routing/embedded_shell_test.go", result.stderr)
 
@@ -151,8 +161,14 @@ class HostMutationCensusTest(unittest.TestCase):
             encoding="utf-8",
         )
         result = self.run_census()
+        self.assertFailsOnlyWith(result, "TestMain must begin with testguard.ExitIfUnsafe()")
+
+    def test_missing_guarded_package_directory_fails_closed(self):
+        import shutil
+        shutil.rmtree(self.root / "pkg/cluster")
+        result = self.run_census()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("TestMain must begin with testguard.ExitIfUnsafe()", result.stderr)
+        self.assertIn("missing guarded package directory: pkg/cluster", result.stderr)
 
 
 if __name__ == "__main__":
