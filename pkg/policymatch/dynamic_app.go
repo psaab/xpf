@@ -52,15 +52,16 @@ func evalDynamicAppMatch(cfg *config.Config, pol *config.Policy, qApp, qCat stri
 			if _, ok := stripHostPrefix(qApp); ok {
 				qIsHostEvidence = true
 			}
-			qProtoOnly := !qIsHostEvidence && canonicalL7Proto(qApp) != ""
+			qNoHostEvidence := !qIsHostEvidence && (canonicalL7Proto(qApp) != "" || isConfiguredCustomApp(cfg, qApp))
 			for _, pat := range pol.Match.DynamicApplications {
-				if dynamicAppTokenMatches(pat, qApp) {
+				if dynamicAppTokenMatches(cfg, pat, qApp) {
 					matched = true
 					break
 				}
-				if _, isHostPat := stripHostPrefix(strings.TrimSpace(pat)); isHostPat && qProtoOnly {
-					// A protocol-only token (e.g. junos:TLS) carries no SNI/Host
-					// evidence, so an sni:/host: pattern cannot be ruled out.
+				if _, isHostPat := stripHostPrefix(strings.TrimSpace(pat)); isHostPat && qNoHostEvidence {
+					// A protocol-only or custom-app token (e.g. junos:TLS or
+					// corp-cdn) carries no SNI/Host evidence, so an sni:/host:
+					// pattern cannot be ruled out or matched against its name.
 					hostIndeterminate = true
 				}
 			}
@@ -117,7 +118,7 @@ func dynamicListContainsAny(list []string) bool {
 
 // dynamicAppTokenMatches checks whether one authored dynamic-application token
 // matches query classification evidence qApp, mirroring policy_dpi.rs.
-func dynamicAppTokenMatches(ruleToken, qApp string) bool {
+func dynamicAppTokenMatches(cfg *config.Config, ruleToken, qApp string) bool {
 	rt := strings.TrimSpace(ruleToken)
 	qa := strings.TrimSpace(qApp)
 	if rt == "" || qa == "" {
@@ -130,11 +131,17 @@ func dynamicAppTokenMatches(ruleToken, qApp string) bool {
 		return isUnknownDynamicToken(qa)
 	}
 	if pat, ok := stripHostPrefix(rt); ok {
-		host := qa
 		if h, hasPfx := stripHostPrefix(qa); hasPfx {
-			host = h
+			return matchHostPattern(pat, h)
 		}
-		return matchHostPattern(pat, host)
+		// #20110: Never interpret protocol-only tokens (junos:HTTP), unknown/none
+		// sentinels, or configured custom app names as raw hostnames when
+		// evaluating sni:/host: patterns (prevents substring patterns like
+		// sni:*http* or sni:*cdn* from falsely matching non-host tokens).
+		if isUnknownDynamicToken(qa) || canonicalL7Proto(qa) != "" || isConfiguredCustomApp(cfg, qa) {
+			return false
+		}
+		return matchHostPattern(pat, qa)
 	}
 	if strings.EqualFold(rt, qa) {
 		return true
@@ -149,6 +156,27 @@ func isUnknownDynamicToken(s string) bool {
 	return strings.EqualFold(s, "none") || strings.EqualFold(s, "unknown")
 }
 
+// isConfiguredCustomApp reports whether qApp names a configured custom L7
+// application in cfg (#20110).
+func isConfiguredCustomApp(cfg *config.Config, qApp string) bool {
+	if cfg == nil || cfg.Services.AppID == nil {
+		return false
+	}
+	qa := strings.TrimSpace(qApp)
+	if qa == "" {
+		return false
+	}
+	for name, app := range cfg.Services.AppID.CustomApps {
+		if app == nil {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(name), qa) || strings.EqualFold(strings.TrimSpace(app.Name), qa) {
+			return true
+		}
+	}
+	return false
+}
+
 func stripHostPrefix(s string) (string, bool) {
 	lower := strings.ToLower(s)
 	if strings.HasPrefix(lower, "sni:") {
@@ -160,19 +188,95 @@ func stripHostPrefix(s string) (string, bool) {
 	return "", false
 }
 
-// matchHostPattern mirrors userspace-dp HostPattern::parse / matches_host_buf:
-// exact case-insensitive hostname match or leading "*." suffix match.
+const maxInlineHostLen = 255
+
+type hostPatternKind uint8
+
+const (
+	hostPatternExact hostPatternKind = iota
+	hostPatternSuffix
+	hostPatternSubstring
+)
+
+type parsedHostPattern struct {
+	kind  hostPatternKind
+	value string
+}
+
+// parseHostPattern mirrors userspace-dp/src/dpi/catalog.rs HostPattern::parse
+// (#20110):
+//   - "*foo*"  -> Substring("foo")
+//   - "*.foo"  -> Suffix("foo") (matches apex "foo" and "*.foo" at dot boundary)
+//   - ".foo"   -> Suffix("foo") (matches apex "foo" and "*.foo" at dot boundary)
+//   - "foo"    -> Exact("foo")
+//   - other '*' shapes, empty strings, or inputs > 255 bytes are rejected.
+func parseHostPattern(raw string) (parsedHostPattern, bool) {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), ".")
+	if trimmed == "" || len(trimmed) > maxInlineHostLen || trimmed == "*" {
+		return parsedHostPattern{}, false
+	}
+	if strings.HasPrefix(trimmed, "*") && strings.HasSuffix(trimmed, "*") && len(trimmed) >= 2 {
+		inner := strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+		if inner == "" || strings.ContainsRune(inner, '*') {
+			return parsedHostPattern{}, false
+		}
+		return parsedHostPattern{
+			kind:  hostPatternSubstring,
+			value: strings.ToLower(inner),
+		}, true
+	}
+	if rest, ok := strings.CutPrefix(trimmed, "*."); ok {
+		clean := strings.TrimLeft(rest, ".")
+		if clean == "" || strings.ContainsRune(clean, '*') {
+			return parsedHostPattern{}, false
+		}
+		return parsedHostPattern{
+			kind:  hostPatternSuffix,
+			value: strings.ToLower(clean),
+		}, true
+	}
+	if rest, ok := strings.CutPrefix(trimmed, "."); ok {
+		if rest == "" || strings.ContainsRune(rest, '*') {
+			return parsedHostPattern{}, false
+		}
+		return parsedHostPattern{
+			kind:  hostPatternSuffix,
+			value: strings.ToLower(rest),
+		}, true
+	}
+	if strings.ContainsRune(trimmed, '*') {
+		return parsedHostPattern{}, false
+	}
+	return parsedHostPattern{
+		kind:  hostPatternExact,
+		value: strings.ToLower(trimmed),
+	}, true
+}
+
+// matchHostPattern mirrors userspace-dp/src/dpi/catalog.rs HostPattern::parse
+// and HostPattern::matches (#20110).
 func matchHostPattern(pattern, host string) bool {
-	p := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(pattern), "."))
-	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-	if p == "" || h == "" {
+	hp, ok := parseHostPattern(pattern)
+	if !ok {
 		return false
 	}
-	if strings.HasPrefix(p, "*.") {
-		suffix := p[1:] // ".example.com"
-		return len(h) > len(suffix) && strings.HasSuffix(h, suffix)
+	h := strings.ToLower(strings.TrimRight(strings.TrimSpace(host), "."))
+	if h == "" || len(h) > maxInlineHostLen {
+		return false
 	}
-	return p == h
+	switch hp.kind {
+	case hostPatternExact:
+		return h == hp.value
+	case hostPatternSuffix:
+		if h == hp.value {
+			return true
+		}
+		return len(h) > len(hp.value) && strings.HasSuffix(h, hp.value) && h[len(h)-len(hp.value)-1] == '.'
+	case hostPatternSubstring:
+		return strings.Contains(h, hp.value)
+	default:
+		return false
+	}
 }
 
 // canonicalL7Proto mirrors userspace-dp/src/dpi/mod.rs L7Proto::from_name.
