@@ -1117,6 +1117,7 @@ fn forward_session_metadata_fabric_scope_passthrough_17021() {
             ingress_ifindex: INGRESS_PARENT_IFINDEX as u32,
             ingress_vlan_id: INGRESS_VLAN_ID,
             ingress_nat_scope_ifindex: Some(peer_scope),
+            logical_ingress_ifindex: None,
             fabric_ingress: true,
             decision,
             policy_result: None,

@@ -175,6 +175,7 @@ pub(super) enum HitAuthority {
     },
 }
 
+#[cfg(test)]
 #[inline]
 pub(super) fn session_hit_authority(
     forwarding: &ForwardingState,
@@ -186,6 +187,34 @@ pub(super) fn session_hit_authority(
     // call site), or `None` for unstamped fabric (overlay) and non-fabric
     // traffic. This is the arrival-zone proof: a stamped punt carries the
     // peer-ingress zone whether or not the peer adjudicated it.
+    fabric_arrival_zone: Option<u32>,
+) -> HitAuthority {
+    session_hit_authority_with_logical(
+        forwarding,
+        metadata,
+        origin,
+        meta,
+        None,
+        packet_fabric_ingress,
+        fabric_arrival_zone,
+    )
+}
+
+/// #20007: QinQ-aware session-hit authority. When the caller has already
+/// resolved the stacked QinQ logical unit (`logical_ingress_override`), use it
+/// directly instead of re-resolving via the single-tag map (which excludes
+/// stacked units and falls back to the contested unzoned parent). Also require
+/// exact logical-unit equality on `on_admitting_interface` when both admitting
+/// and arriving logical units are known so a sibling QinQ unit sharing the same
+/// `(parent, outer_vid)` cannot masquerade as the admitting interface.
+#[inline]
+pub(super) fn session_hit_authority_with_logical(
+    forwarding: &ForwardingState,
+    metadata: &SessionMetadata,
+    origin: SessionOrigin,
+    meta: UserspaceDpMeta,
+    logical_ingress_override: Option<i32>,
+    packet_fabric_ingress: bool,
     fabric_arrival_zone: Option<u32>,
 ) -> HitAuthority {
     if packet_fabric_ingress {
@@ -211,12 +240,14 @@ pub(super) fn session_hit_authority(
             None => return HitAuthority::Owner,
         }
     }
-    let arrival_logical = resolve_ingress_logical_ifindex(
-        forwarding,
-        meta.ingress_ifindex as i32,
-        meta.ingress_vlan_id,
-    )
-    .unwrap_or(meta.ingress_ifindex as i32);
+    let arrival_logical = logical_ingress_override.unwrap_or_else(|| {
+        resolve_ingress_logical_ifindex(
+            forwarding,
+            meta.ingress_ifindex as i32,
+            meta.ingress_vlan_id,
+        )
+        .unwrap_or(meta.ingress_ifindex as i32)
+    });
     let arrival_zone = forwarding
         .ifindex_to_zone_id
         .get(&arrival_logical)
@@ -227,7 +258,12 @@ pub(super) fn session_hit_authority(
     }
     HitAuthority::Foreign {
         arrival_zone,
-        on_admitting_interface: arrived_on_the_admitting_interface(metadata, origin, meta),
+        on_admitting_interface: arrived_on_the_admitting_interface(
+            metadata,
+            origin,
+            meta,
+            arrival_logical,
+        ),
     }
 }
 
@@ -235,13 +271,25 @@ fn arrived_on_the_admitting_interface(
     metadata: &SessionMetadata,
     origin: SessionOrigin,
     meta: UserspaceDpMeta,
+    arrival_logical: i32,
 ) -> bool {
-    matches!(
+    let basic_match = matches!(
         origin,
         SessionOrigin::ForwardFlow | SessionOrigin::LocalMiss | SessionOrigin::MissingNeighborSeed
     ) && metadata.ingress_ifindex != 0
         && metadata.ingress_ifindex == meta.ingress_ifindex
-        && metadata.ingress_vlan_id == meta.ingress_vlan_id
+        && metadata.ingress_vlan_id == meta.ingress_vlan_id;
+    if !basic_match {
+        return false;
+    }
+    // #20007: sibling QinQ units and single-tag units share `(parent_ifindex,
+    // outer_vlan_id)`. Whenever the admitting session recorded a specific
+    // logical unit (`metadata.nat_scope_ifindex`), require exact equality with
+    // the packet's resolved `arrival_logical` (no wildcard when one side is
+    // single-tagged and the other is QinQ).
+    metadata
+        .nat_scope_ifindex
+        .is_none_or(|admitting_logical| admitting_logical == arrival_logical)
 }
 
 /// What the hit path does with a FOREIGN packet.
@@ -481,9 +529,101 @@ pub(super) fn foreign_hit_verdict(
             origin,
             reason: PolicyRevocationReason::ZonePolicy,
             allocation_conflict: false,
+            shared_session_id: 0,
         }),
         None => ForeignHitVerdict::Drop(deny),
     }
+}
+
+/// #19476/#20007/#20298: apply session-hit authority to a `#16217`
+/// fabric-adopted hit. Derives `session_hit_may_revoke`, suppresses flow-cache
+/// seeding for non-owner arrivals, gates `#19175` `deferred_owner_replay`
+/// strictly on `Owner`, and returns whether the arrival has `Owner` authority.
+#[cfg(test)]
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#19476: mirrors poll_descriptor adopted-hit authority state"
+)]
+pub(in crate::afxdp) fn apply_adopted_hit_authority(
+    forwarding: &ForwardingState,
+    resolved_key: crate::session::SessionKey,
+    resolved_metadata: &crate::session::SessionMetadata,
+    resolved_origin: crate::session::SessionOrigin,
+    resolved_created: bool,
+    resolved_authority_deferred: bool,
+    meta: UserspaceDpMeta,
+    fabric_ingress_for_session: bool,
+    fabric_arrival_zone: Option<u32>,
+    session_hit_may_revoke: &mut bool,
+    flow_cache_install_failed: &mut bool,
+    deferred_owner_replay: &mut Option<super::DeferredOwnerHitReplay>,
+) {
+    let _ = apply_adopted_hit_authority_with_logical(
+        forwarding,
+        resolved_key,
+        resolved_metadata,
+        resolved_origin,
+        resolved_created,
+        resolved_authority_deferred,
+        meta,
+        None,
+        fabric_ingress_for_session,
+        fabric_arrival_zone,
+        session_hit_may_revoke,
+        flow_cache_install_failed,
+        deferred_owner_replay,
+    );
+}
+
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#19476/#20007: carries QinQ logical ingress into adopted-hit authority"
+)]
+pub(super) fn apply_adopted_hit_authority_with_logical(
+    forwarding: &ForwardingState,
+    resolved_key: crate::session::SessionKey,
+    resolved_metadata: &crate::session::SessionMetadata,
+    resolved_origin: crate::session::SessionOrigin,
+    resolved_created: bool,
+    resolved_authority_deferred: bool,
+    meta: UserspaceDpMeta,
+    logical_ingress_override: Option<i32>,
+    fabric_ingress_for_session: bool,
+    fabric_arrival_zone: Option<u32>,
+    session_hit_may_revoke: &mut bool,
+    flow_cache_install_failed: &mut bool,
+    deferred_owner_replay: &mut Option<super::DeferredOwnerHitReplay>,
+) -> bool {
+    let adopted_authority = session_hit_authority_with_logical(
+        forwarding,
+        resolved_metadata,
+        resolved_origin,
+        meta,
+        logical_ingress_override,
+        fabric_ingress_for_session,
+        fabric_arrival_zone,
+    );
+    let is_owner = matches!(adopted_authority, HitAuthority::Owner);
+    *session_hit_may_revoke = matches!(
+        adopted_authority,
+        HitAuthority::Owner
+            | HitAuthority::Foreign {
+                on_admitting_interface: true,
+                ..
+            }
+    );
+    *flow_cache_install_failed |= !is_owner;
+    if is_owner && resolved_created && resolved_authority_deferred {
+        *deferred_owner_replay = Some(super::DeferredOwnerHitReplay {
+            key: resolved_key,
+            created: false,
+            authority_deferred: true,
+            promotion: None,
+        });
+    }
+    is_owner
 }
 
 #[cfg(test)]

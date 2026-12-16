@@ -292,93 +292,7 @@ pub(in crate::afxdp) fn gre_checksum_counter_test_lock() -> std::sync::MutexGuar
 ///
 /// Moving it costs nothing on any path: `note_unsupported_gre_version` already
 /// takes `&ForwardingState`, and it is `#[cold] #[inline(never)]`.
-#[derive(Clone, Debug, Default)]
-pub(in crate::afxdp) struct GreDecapCounters {
-    unsupported_version_refusals: std::sync::Arc<AtomicU64>,
-    /// #10865: PT/nibble mismatch refusals offered to a configured GRE endpoint.
-    pt_nibble_mismatch_refusals: std::sync::Arc<AtomicU64>,
-    /// #15095: complete outer-fragmented GRE datagrams that reassembled but
-    /// whose decap then refused (no configured endpoint matched the
-    /// reassembled outer tuple / key / transport domain, or the inner was
-    /// otherwise undecapsulable). Counted once per completed datagram at
-    /// the stage-6 recycle site; transit fragments that never enter the
-    /// pool are not counted here (they take the ordinary flowless path).
-    reassembled_decap_refusals: std::sync::Arc<AtomicU64>,
-    /// #15249: decap candidates that matched tuple/key/transport-VRF but
-    /// whose ingress matched no live member of the selected transport
-    /// route row (the #11567 binding, widened to the ECMP member set).
-    transport_egress_refusals: std::sync::Arc<AtomicU64>,
-}
-
-std::thread_local! {
-    /// #16028 fold: ONE scratch store per worker thread, reused by
-    /// every head-admission probe. The previous shape allocated four
-    /// fresh `Arc<AtomicU64>` cells (via `Default`) on EVERY probe —
-    /// a per-packet allocation on the fragmented-head path. Charges
-    /// into this store are never read back, so reuse across probes
-    /// (and across matcher calls on one thread) is invisible; only
-    /// the Relaxed increments themselves remain, which is the cost
-    /// the counted twin exists to redirect.
-    static GRE_PROBE_SCRATCH: GreDecapCounters = GreDecapCounters::default();
-}
-
-impl GreDecapCounters {
-    /// #16028: the shared per-thread scratch store (see
-    /// `GRE_PROBE_SCRATCH`). Head-admission probes run the full
-    /// matcher against this throwaway store so a refused head charges
-    /// no production counter; only the stage's single refusal count
-    /// (and the pool's drop count) is charged, exactly once.
-    pub(in crate::afxdp) fn with_scratch<R>(f: impl FnOnce(&GreDecapCounters) -> R) -> R {
-        GRE_PROBE_SCRATCH.with(|scratch| f(scratch))
-    }
-
-    /// Account one version refusal. The only mutator for this counter.
-    pub(in crate::afxdp) fn note_unsupported_version_refusal(&self) {
-        self.unsupported_version_refusals
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(in crate::afxdp) fn unsupported_version_refusals(&self) -> u64 {
-        self.unsupported_version_refusals.load(Ordering::Relaxed)
-    }
-
-    /// Account one PT/nibble mismatch refusal. The only mutator for this counter.
-    pub(in crate::afxdp) fn note_pt_nibble_mismatch_refusal(&self) {
-        self.pt_nibble_mismatch_refusals
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(in crate::afxdp) fn pt_nibble_mismatch_refusals(&self) -> u64 {
-        self.pt_nibble_mismatch_refusals.load(Ordering::Relaxed)
-    }
-
-    /// #15095: account one reassembled-but-decap-refused datagram. The
-    /// only mutator for this counter; called once per completed datagram
-    /// whose post-reassembly decap returned `None` (endpoint/key/domain
-    /// mismatch or malformed inner). The fragments were consumed by the
-    /// pool, so without this the drop is silent.
-    pub(in crate::afxdp) fn note_reassembled_decap_refusal(&self) {
-        self.reassembled_decap_refusals
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(in crate::afxdp) fn reassembled_decap_refusals(&self) -> u64 {
-        self.reassembled_decap_refusals.load(Ordering::Relaxed)
-    }
-
-    /// #15249: account one transport-egress binding refusal. The only
-    /// mutator for this counter; called from the decap matcher (and the
-    /// refusal-attribution probes that mirror it) when a tuple/key/VRF
-    /// candidate's ingress is not a live transport member.
-    pub(in crate::afxdp) fn note_transport_egress_refusal(&self) {
-        self.transport_egress_refusals
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(in crate::afxdp) fn transport_egress_refusals(&self) -> u64 {
-        self.transport_egress_refusals.load(Ordering::Relaxed)
-    }
-}
+pub(in crate::afxdp) use super::gre_counters::GreDecapCounters;
 
 /// #15095/#16028: is this frame addressed to a configured native-GRE endpoint? (Index-presence probe; pool CREATION uses `outer_head_admits_gre_endpoint`.)
 ///
@@ -1467,6 +1381,7 @@ pub(in crate::afxdp) fn packet_tcp_flags(packet: &[u8], _addr_family: u8, protoc
     packet.get(l4 + 13).copied().unwrap_or_default()
 }
 
+#[cfg(test)]
 pub(super) fn try_native_gre_decap_from_frame(
     frame: &[u8],
     meta: UserspaceDpMeta,
@@ -1482,6 +1397,7 @@ pub(super) fn try_native_gre_decap_from_frame(
     )
 }
 
+#[cfg(test)]
 pub(super) fn try_native_gre_decap_from_frame_with_input_filter(
     frame: &[u8],
     meta: UserspaceDpMeta,

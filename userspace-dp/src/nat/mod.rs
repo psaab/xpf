@@ -472,7 +472,8 @@ pub(crate) use source::retire_worker_from_pool_rules;
 pub(crate) use source::{
     ChallengeSourceNat, RevalidationReserveMode, SourceNatRevalidationOutcome,
     challenge_source_nat_shape, pool_address_ranges_v4,
-    revalidate_and_reserve_source_nat_translation, source_nat_tuple_translation_possible,
+    revalidate_and_reserve_hairpin_source_nat_rule, revalidate_and_reserve_source_nat_translation,
+    source_nat_tuple_translation_possible,
 };
 #[cfg(test)]
 pub(crate) use source::source_nat_translation_matches;

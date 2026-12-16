@@ -580,6 +580,39 @@ pub(in crate::afxdp) fn delete_terminal_filtered_session_with_options(
     worker_id: u32,
     allocation_conflict: bool,
 ) {
+    delete_terminal_filtered_session_with_options_and_id(
+        sessions,
+        session_map,
+        shared,
+        forwarding,
+        key,
+        decision,
+        metadata,
+        origin,
+        worker_id,
+        allocation_conflict,
+        0,
+    );
+}
+
+/// #20089: carries an authoritative `fallback_session_id` when revoking a
+/// shared-only forward row absent from this worker's local `SessionTable`,
+/// so shared removal, Close emission, and conditional sibling deletes use
+/// the real incarnation id instead of `0`.
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+pub(in crate::afxdp) fn delete_terminal_filtered_session_with_options_and_id(
+    sessions: &mut SessionTable,
+    session_map: SteeringMap<'_>,
+    shared: SharedSessionRefs<'_>,
+    forwarding: &ForwardingState,
+    key: &SessionKey,
+    decision: SessionDecision,
+    metadata: &SessionMetadata,
+    origin: SessionOrigin,
+    worker_id: u32,
+    allocation_conflict: bool,
+    fallback_session_id: u64,
+) {
     // Session-hit resolution may identify a reverse-translated wire alias,
     // while removal and companion derivation require the table's canonical
     // primary key. The lookup is read-only and returns None for shared-only
@@ -625,7 +658,7 @@ pub(in crate::afxdp) fn delete_terminal_filtered_session_with_options(
         None
     };
 
-    delete_terminal_half_with_options(
+    delete_terminal_half_with_options_and_id(
         worker_id,
         sessions,
         session_map,
@@ -636,10 +669,11 @@ pub(in crate::afxdp) fn delete_terminal_filtered_session_with_options(
         metadata,
         origin,
         allocation_conflict,
+        fallback_session_id,
     );
 
     if let Some((companion_decision, companion_metadata, companion_origin)) = companion {
-        delete_terminal_half_with_options(
+        delete_terminal_half_with_options_and_id(
             worker_id,
             sessions,
             session_map,
@@ -650,6 +684,7 @@ pub(in crate::afxdp) fn delete_terminal_filtered_session_with_options(
             &companion_metadata,
             companion_origin,
             allocation_conflict,
+            0,
         );
     }
 }
@@ -662,6 +697,7 @@ pub(in crate::afxdp) fn delete_terminal_filtered_session_with_options(
 /// reverse entry). Called once per direction by `delete_terminal_filtered_session`
 /// so a translated LocalDelivery terminal hit performs the SAME full-pair
 /// teardown the idle reap and input-filter rotation purge do.
+#[cfg(test)]
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 pub(in crate::afxdp) fn delete_terminal_half(
     worker_id: u32,
@@ -674,7 +710,7 @@ pub(in crate::afxdp) fn delete_terminal_half(
     metadata: &SessionMetadata,
     origin: SessionOrigin,
 ) {
-    delete_terminal_half_with_options(
+    delete_terminal_half_with_options_and_id(
         worker_id,
         sessions,
         session_map,
@@ -685,11 +721,12 @@ pub(in crate::afxdp) fn delete_terminal_half(
         metadata,
         origin,
         false,
+        0,
     );
 }
 
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
-pub(in crate::afxdp) fn delete_terminal_half_with_options(
+fn delete_terminal_half_with_options_and_id(
     worker_id: u32,
     sessions: &mut SessionTable,
     session_map: SteeringMap<'_>,
@@ -700,6 +737,7 @@ pub(in crate::afxdp) fn delete_terminal_half_with_options(
     metadata: &SessionMetadata,
     origin: SessionOrigin,
     allocation_conflict: bool,
+    fallback_session_id: u64,
 ) {
     let persistent_hold = sessions.take_persistent_lease_hold(key);
     // #19313: always release with exact `(flow, translated, address_only)`
@@ -727,7 +765,12 @@ pub(in crate::afxdp) fn delete_terminal_half_with_options(
         worker_id,
     );
     let close_snapshot = sessions.close_snapshot_for(key).unwrap_or_default();
-    let closed_id = sessions.session_id_for(key);
+    let local_id = sessions.session_id_for(key);
+    let closed_id = if local_id != 0 {
+        local_id
+    } else {
+        fallback_session_id
+    };
     // #19313: gate shared removal on the revoked row's identity (`is_reverse`,
     // `decision.nat`, and `session_id` when known) so revoking a stale session
     // never drops a colliding live Flow B reverse entry or a newer incarnation
@@ -823,7 +866,10 @@ pub(in crate::afxdp) fn delete_terminal_half_with_options(
         closed_id,
         close_snapshot,
     );
-    if allocation_conflict || matches!(shared_removal, SharedRemoval::Declined) {
+    if allocation_conflict
+        || matches!(shared_removal, SharedRemoval::Declined)
+        || (local_id == 0 && fallback_session_id != 0 && closed_id != 0)
+    {
         // #19313: never fan out an unconditional `DeleteLocalSibling(key)` on
         // a conflict or declined shared removal, which would erase a colliding
         // live Flow B reverse entry or newer incarnation on peer workers.

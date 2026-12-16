@@ -177,6 +177,103 @@ pub(super) fn permits(
     }
 }
 
+/// #20089: identity-checked shared forward companion lookup for a stale
+/// reverse-only split-RSS worker (cold path only; zero shared-map work on fresh hits).
+/// Matches NAT-translated reverse wire keys via `reverse_session_key` first,
+/// falling back to canonical-key match for fabric-imported reverse rows, and
+/// returns the forward entry's `session_id` for truthful revocation/Close.
+pub(super) fn shared_forward_companion_for_reverse_policy(
+    shared_sessions: Option<&crate::afxdp::shared_ops::ShardedSharedSessions>,
+    fwd_key: &crate::session::SessionKey,
+    rev_canonical: &crate::session::SessionKey,
+    rev_nat: crate::nat::NatDecision,
+    local_rev_sid: u64,
+) -> Option<(
+    SessionDecision,
+    SessionMetadata,
+    crate::session::SessionOrigin,
+    u64,
+)> {
+    let entry = shared_sessions?.get_cloned(fwd_key)?;
+    if entry.metadata.is_reverse || entry.session_id == 0 {
+        return None;
+    }
+    if local_rev_sid != 0 && entry.session_id != local_rev_sid {
+        return None;
+    }
+    let expected_wire_rev = crate::session::reverse_session_key(&entry.key, entry.decision.nat);
+    let wire_matches = expected_wire_rev == *rev_canonical;
+    let canonical_matches = if wire_matches {
+        true
+    } else {
+        let mut expected_canon_rev =
+            crate::session::reverse_canonical_key(&entry.key, entry.decision.nat);
+        expected_canon_rev.routing_domain = entry.key.routing_domain;
+        expected_canon_rev == *rev_canonical
+    };
+    if !canonical_matches
+        || !entry.decision.nat.reverse_canonical_matches(
+            entry.key.src_ip,
+            entry.key.dst_ip,
+            entry.key.src_port,
+            entry.key.dst_port,
+            rev_nat,
+        )
+    {
+        return None;
+    }
+    Some((entry.decision, entry.metadata, entry.origin, entry.session_id))
+}
+
+/// #15949/#20006: capture and meter host-bound input policers on session miss.
+#[cfg(test)]
+#[cold]
+#[inline(never)]
+pub(super) fn meter_miss_local_input_policers(
+    forwarding: &ForwardingState,
+    packet_frame: &[u8],
+    flow: &SessionFlow,
+    meta: UserspaceDpMeta,
+    now_ns: u64,
+) -> (
+    super::MissLocalPolicerVerdict,
+    crate::filter::CachedThreeColorPolicers,
+) {
+    meter_miss_local_input_policers_with_logical(forwarding, packet_frame, flow, meta, None, now_ns)
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn meter_miss_local_input_policers_with_logical(
+    forwarding: &ForwardingState,
+    packet_frame: &[u8],
+    flow: &SessionFlow,
+    meta: UserspaceDpMeta,
+    logical_ingress_override: Option<i32>,
+    now_ns: u64,
+) -> (
+    super::MissLocalPolicerVerdict,
+    crate::filter::CachedThreeColorPolicers,
+) {
+    let policers = super::filter::evaluate_non_pbr_input_filter_policers_cached_with_logical(
+        forwarding,
+        crate::afxdp::frame::term_match_extra_from_frame(packet_frame, meta),
+        Some(flow),
+        meta,
+        logical_ingress_override,
+    );
+    if policers.is_empty() {
+        return (super::MissLocalPolicerVerdict::Pass, policers);
+    }
+    let action =
+        crate::filter::apply_cached_three_color_policers(&policers, now_ns, meta.pkt_len as u64);
+    if action.drop {
+        (super::MissLocalPolicerVerdict::Drop, policers)
+    } else {
+        (super::MissLocalPolicerVerdict::Pass, policers)
+    }
+}
+
 #[cfg(test)]
 #[path = "hit_policy_tests.rs"]
 mod tests;

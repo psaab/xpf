@@ -12,7 +12,7 @@
 // tree: this file has been edited since.
 
 use super::filter::{
-    emit_pending_filter_log, evaluate_non_pbr_input_filter_policers_cached,
+    emit_pending_filter_log, evaluate_non_pbr_input_filter_policers_cached_with_logical,
     host_inbound_gated_lo0_action,
 };
 use super::host_inbound_policy::{
@@ -255,8 +255,13 @@ pub(super) fn flowless_local_delivery_verdict(
     // port-scoped policer term fails closed exactly as the early walk's
     // port terms do; an L3/protocol-scoped term meters here and only here.
     {
-        let policers =
-            evaluate_non_pbr_input_filter_policers_cached(forwarding, extra, Some(flow), meta);
+        let policers = evaluate_non_pbr_input_filter_policers_cached_with_logical(
+            forwarding,
+            extra,
+            Some(flow),
+            meta,
+            Some(logical_ingress_ifindex),
+        );
         if !policers.is_empty() {
             let action =
                 crate::filter::apply_cached_three_color_policers(&policers, now_ns, packet_len);

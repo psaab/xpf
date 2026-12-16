@@ -129,6 +129,113 @@ impl SourceNatRule {
     }
 }
 
+/// #20072: revalidate (and when `ReserveForWorker`, atomically confirm/re-reserve)
+/// an automatic RFC 4787 hairpin SNAT translation directly against the matched
+/// hairpin pool rule `rule` (which has `to_zone = wan` while the hairpinned flow
+/// stays intra-zone `trust -> trust`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#20072: mirrors revalidate_and_reserve_source_nat_translation for single-rule hairpin validation"
+)]
+pub(crate) fn revalidate_and_reserve_hairpin_source_nat_rule(
+    iface_allocs: &InterfaceNatAllocators,
+    rule: &SourceNatRule,
+    scope: &NatScopeCtx<'_>,
+    from_zone: &str,
+    _to_zone: &str,
+    src_ip: IpAddr,
+    dst_ip: IpAddr,
+    protocol: u8,
+    src_port: u16,
+    dst_port: u16,
+    routing_scope: u32,
+    packet_icmp: Option<(u8, u8)>,
+    translated_src: IpAddr,
+    translated_src_port: Option<u16>,
+    mode: RevalidationReserveMode,
+    now_ns: u64,
+) -> SourceNatRevalidationOutcome {
+    if !rule.pool_mode || rule.off || rule.lenient_match_dropped || rule.pool_failure.is_some() {
+        return SourceNatRevalidationOutcome::GeometryMismatch;
+    }
+    let Some(addr_index) = rule.pool_index_of(translated_src) else {
+        return SourceNatRevalidationOutcome::GeometryMismatch;
+    };
+    let icmp_query_pat =
+        matches!(protocol, PROTO_ICMP | PROTO_ICMPV6) && translated_src_port.is_some();
+    let is_addr_only = rule.no_translation
+        || (!icmp_query_pat && !crate::ip_proto::has_l4_ports(protocol) && packet_icmp.is_none());
+    let matched = if is_addr_only {
+        if let Some(det) = rule.deterministic_v4 {
+            let IpAddr::V4(src_v4) = src_ip else {
+                return SourceNatRevalidationOutcome::GeometryMismatch;
+            };
+            let Some((ip_idx, _)) = deterministic_indices_v4(&det, src_v4) else {
+                return SourceNatRevalidationOutcome::GeometryMismatch;
+            };
+            if rule.pool_addresses_v4.get(ip_idx).copied().map(IpAddr::V4) != Some(translated_src) {
+                return SourceNatRevalidationOutcome::GeometryMismatch;
+            }
+        }
+        if translated_src_port.is_some() {
+            return SourceNatRevalidationOutcome::GeometryMismatch;
+        }
+        MatchedSourceNatTranslation::PoolAddressOnly { rule, addr_index }
+    } else {
+        let Some(port) = translated_src_port else {
+            return SourceNatRevalidationOutcome::GeometryMismatch;
+        };
+        if let Some(det) = rule.deterministic_v4 {
+            let (IpAddr::V4(src_v4), IpAddr::V4(translated_v4)) = (src_ip, translated_src) else {
+                return SourceNatRevalidationOutcome::GeometryMismatch;
+            };
+            let Some((ip_idx, block_idx)) = deterministic_indices_v4(&det, src_v4) else {
+                return SourceNatRevalidationOutcome::GeometryMismatch;
+            };
+            let Some(&expected_addr) = rule.pool_addresses_v4.get(ip_idx) else {
+                return SourceNatRevalidationOutcome::GeometryMismatch;
+            };
+            let port_start = rule.pool_port_low as u32 + block_idx * det.block_size as u32;
+            let port_end = (port_start + det.block_size as u32 - 1).min(rule.pool_port_high as u32);
+            if translated_v4 != expected_addr || !(port_start..=port_end).contains(&(port as u32)) {
+                return SourceNatRevalidationOutcome::GeometryMismatch;
+            }
+        } else if !(rule.pool_port_low..=rule.pool_port_high).contains(&port) {
+            return SourceNatRevalidationOutcome::GeometryMismatch;
+        }
+        MatchedSourceNatTranslation::PoolPort {
+            rule,
+            addr_index,
+            port,
+        }
+    };
+    if mode == RevalidationReserveMode::Skip {
+        return SourceNatRevalidationOutcome::Valid;
+    }
+    let flow = SourceNatFlowKey {
+        protocol,
+        src_ip,
+        dst_ip,
+        src_port,
+        dst_port,
+        routing_scope,
+    };
+    revalidate_matched_source_nat_translation(
+        iface_allocs,
+        &[],
+        matched,
+        flow,
+        scope,
+        from_zone,
+        rule.to_zone.as_str(),
+        translated_src,
+        translated_src_port,
+        src_port,
+        mode,
+        now_ns,
+    )
+}
+
 /// Apply `#19581` pool `exclude <prefix>`, cross-VRF `routing-instance` FIB
 /// table pre-computation, and `PbaConfig` from a `SourceNATRuleSnapshot`.
 /// Returns `true` if any exclusion entry failed to parse (fail-closed).

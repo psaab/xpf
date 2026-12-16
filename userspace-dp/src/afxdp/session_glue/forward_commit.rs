@@ -24,6 +24,10 @@ pub(in crate::afxdp) struct ForwardMetaInput<'a> {
     /// The builder resolves the local logical unit itself, exactly as
     /// the transit install does (#15176).
     pub ingress_nat_scope_ifindex: Option<i32>,
+    /// #20007: frame-resolved local logical ingress ifindex (handles stacked
+    /// QinQ units excluded from the single-tag map); when `None` falls back
+    /// to single-tag `resolve_ingress_logical_ifindex`.
+    pub logical_ingress_ifindex: Option<i32>,
     pub fabric_ingress: bool,
     pub decision: SessionDecision,
     pub policy_result: Option<crate::policy::PolicyEvaluationResult>,
@@ -46,6 +50,7 @@ pub(in crate::afxdp) fn forward_session_metadata(input: ForwardMetaInput<'_>) ->
         ingress_ifindex,
         ingress_vlan_id,
         ingress_nat_scope_ifindex,
+        logical_ingress_ifindex,
         fabric_ingress,
         decision,
         policy_result,
@@ -55,10 +60,10 @@ pub(in crate::afxdp) fn forward_session_metadata(input: ForwardMetaInput<'_>) ->
     let nat_scope_ifindex = if fabric_ingress {
         ingress_nat_scope_ifindex
     } else {
-        Some(
+        Some(logical_ingress_ifindex.unwrap_or_else(|| {
             resolve_ingress_logical_ifindex(forwarding, ingress_ifindex as i32, ingress_vlan_id)
-                .unwrap_or(ingress_ifindex as i32),
-        )
+                .unwrap_or(ingress_ifindex as i32)
+        }))
     };
     let (stamped_ifindex, stamped_vlan) =
         crate::session::stamped_ingress_identity(ingress_ifindex, ingress_vlan_id, fabric_ingress);

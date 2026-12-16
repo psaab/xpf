@@ -309,6 +309,9 @@ pub(super) struct PolicyRevocation {
     /// while still running mode-checked allocator release so carried-over
     /// cross-domain-conflicting allocations never leak.
     pub(super) allocation_conflict: bool,
+    /// #20089: authoritative forward `session_id` when revoking a shared-only
+    /// forward companion absent from the local `SessionTable` (0 for local rows).
+    pub(super) shared_session_id: u64,
 }
 
 /// #9604: where the cold judgment reads the FROM-zone from. A
@@ -406,6 +409,7 @@ fn arrival_carries_translated_source(nat: NatDecision, flow: &SessionFlow) -> bo
 /// forward selector (DNAT-only provenance gap): such a hit must not
 /// be revoked for the selector, but withdrawal, replacement
 /// geometry, NPTv6, and NAT64 grounds all still apply.
+#[cfg(test)]
 fn destination_nat_translation_still_valid(
     forwarding: &ForwardingState,
     decision: &SessionDecision,
@@ -415,15 +419,33 @@ fn destination_nat_translation_still_valid(
     packet_icmp: Option<(u8, u8)>,
     ignore_icmp_selector: bool,
 ) -> bool {
+    destination_nat_translation_still_valid_with_hairpin(
+        forwarding, decision, metadata, forward_key, now_ns, packet_icmp, ignore_icmp_selector,
+    )
+    .0
+}
+
+pub(super) fn destination_nat_translation_still_valid_with_hairpin(
+    forwarding: &ForwardingState,
+    decision: &SessionDecision,
+    metadata: &SessionMetadata,
+    forward_key: &SessionKey,
+    now_ns: u64,
+    packet_icmp: Option<(u8, u8)>,
+    ignore_icmp_selector: bool,
+) -> (bool, Option<usize>) {
     let nat = decision.nat;
     let Some(translated_dst) = nat.rewrite_dst else {
-        return true;
+        return (true, None);
     };
     if nat.nat64 {
-        return true;
+        return (true, None);
     }
     if nat.nptv6 {
-        return nptv6_destination_still_valid(forwarding, metadata, forward_key, translated_dst);
+        return (
+            nptv6_destination_still_valid(forwarding, metadata, forward_key, translated_dst),
+            None,
+        );
     }
 
     // #15176: the recorded NAT scope (or, for a legacy row, the resolved
@@ -440,108 +462,48 @@ fn destination_nat_translation_still_valid(
         zone_override,
         scope_ifindex,
     );
-    // #15791: same precedence as session-miss admission
-    // (static -> persistent -> dnat, poll_descriptor/mod.rs): persistent
-    // is evaluated BEFORE the DNAT table, and the DNAT lookup receives
-    // the packet's real ICMP selector instead of the hardcoded None
-    // that revoked ICMP-application DNAT sessions on revalidation.
-    let expected = forwarding
-        .static_nat
-        .match_dnat_with_counter_scoped(
-            forward_key.dst_ip,
-            forward_key.dst_port,
-            Some(forward_key.src_ip),
-            scope.zone_name,
-            scope.ifname,
-            scope.routing_instance,
-        )
-        .map(|(decision, _)| decision)
-        .or_else(|| {
-            // #15133: revalidation knows both of the session's zone ids.
-            // The packet pair for the rule fold is (internal zone,
-            // arrival zone). This packet arrived on the metadata's
-            // ingress side (== scope.zone_name); the internal side of the
-            // original outbound flow is the metadata's egress zone for an
-            // inbound (reverse) session. An unresolvable id yields "",
-            // which the fold tolerates (authored zones win).
-            let internal_zone = forwarding
-                .zone_id_to_name
-                .get(&metadata.egress_zone)
-                .map(|s| s.as_str())
-                .unwrap_or("");
-            persistent_nat_destination(
-                forwarding,
-                forward_key,
-                now_ns,
-                scope.zone_name,
-                scope.ifname,
-                scope.routing_instance,
-                internal_zone,
-            )
-        })
-        .or_else(|| {
-            forwarding
-                .dnat_table
-                .lookup_with_counter_scoped(
-                    forward_key.protocol,
-                    forward_key.src_ip,
-                    forward_key.dst_ip,
-                    forward_key.src_port,
-                    forward_key.dst_port,
-                    scope.zone_name,
-                    scope.ifname,
-                    scope.routing_instance,
-                    packet_icmp,
-                )
-                .map(|(decision, _)| decision)
-        });
-    // #15934: with the selector waived, validity is ONE tier-walk
-    // verdict in normal precedence order (static -> persistent ->
-    // DNAT), each tier deciding with selector-relaxed matching:
-    // the first tier that decides at all (any relaxed match,
-    // including an off/Exempt) owns the verdict — it validates only
-    // if its winning/co-winning outcome reproduces the stored
-    // geometry. A higher-tier mismatch or off therefore revokes
-    // even when a lower tier would reproduce (no resurrection), and
-    // a higher Translate wins over an off below.
-    if ignore_icmp_selector {
-        // Tiers 1-2 reuse the normal computations: `expected` is the
-        // static/persistent/DNAT composed winner, but tier OWNERSHIP
-        // must be probed explicitly because `expected` collapses
-        // them. Static decides first.
-        let static_hit = forwarding.static_nat.match_dnat_with_counter_scoped(
-            forward_key.dst_ip,
-            forward_key.dst_port,
-            Some(forward_key.src_ip),
-            scope.zone_name,
-            scope.ifname,
-            scope.routing_instance,
+    // #15791/#20072: mirror session-miss admission precedence:
+    // static -> persistent -> DNAT -> automatic hairpin.
+    let internal_zone = forwarding
+        .zone_id_to_name
+        .get(&metadata.egress_zone)
+        .map(|s| s.as_str())
+        .unwrap_or("");
+    let static_hit = forwarding.static_nat.match_dnat_with_counter_scoped(
+        forward_key.dst_ip,
+        forward_key.dst_port,
+        Some(forward_key.src_ip),
+        scope.zone_name,
+        scope.ifname,
+        scope.routing_instance,
+    );
+    if let Some((current, _)) = static_hit {
+        return (
+            current.rewrite_dst == Some(translated_dst)
+                && current.rewrite_dst_port == nat.rewrite_dst_port,
+            None,
         );
-        if let Some((current, _)) = static_hit {
-            return current.rewrite_dst == Some(translated_dst)
+    }
+    match super::cgnat::persistent_nat_destination_for_revalidation(
+        forwarding,
+        forward_key,
+        now_ns,
+        scope.zone_name,
+        scope.ifname,
+        scope.routing_instance,
+        internal_zone,
+        scope.ambiguous_provenance,
+    ) {
+        super::cgnat::PersistentNatRevalOutcome::Denied => return (false, None),
+        super::cgnat::PersistentNatRevalOutcome::Permitted(current, hp_idx) => {
+            let ok = current.rewrite_dst == Some(translated_dst)
                 && current.rewrite_dst_port == nat.rewrite_dst_port;
+            return (ok, ok.then_some(hp_idx).flatten());
         }
-        let internal_zone = forwarding
-            .zone_id_to_name
-            .get(&metadata.egress_zone)
-            .map(|s| s.as_str())
-            .unwrap_or("");
-        if let Some(current) = persistent_nat_destination(
-            forwarding,
-            forward_key,
-            now_ns,
-            scope.zone_name,
-            scope.ifname,
-            scope.routing_instance,
-            internal_zone,
-        ) {
-            return current.rewrite_dst == Some(translated_dst)
-                && current.rewrite_dst_port == nat.rewrite_dst_port;
-        }
-        // DNAT tier: single selector-relaxed tier-walk. Some(true)
-        // validates; Some(false)/None revoke (off at the deciding
-        // tier, geometry mismatch, or no rule at all).
-        return forwarding
+        super::cgnat::PersistentNatRevalOutcome::Miss => {}
+    }
+    if ignore_icmp_selector {
+        if let Some(reproduces) = forwarding
             .dnat_table
             .tier_walk_reproduces_ignoring_icmp_selector_scoped(
                 forward_key.protocol,
@@ -555,101 +517,42 @@ fn destination_nat_translation_still_valid(
                 translated_dst,
                 nat.rewrite_dst_port,
             )
-            .unwrap_or(false);
+        {
+            return (reproduces, None);
+        }
+    } else if let Some((current, _)) = forwarding.dnat_table.lookup_with_counter_scoped(
+        forward_key.protocol,
+        forward_key.src_ip,
+        forward_key.dst_ip,
+        forward_key.src_port,
+        forward_key.dst_port,
+        scope.zone_name,
+        scope.ifname,
+        scope.routing_instance,
+        packet_icmp,
+    ) {
+        return (
+            current.rewrite_dst == Some(translated_dst)
+                && current.rewrite_dst_port == nat.rewrite_dst_port,
+            None,
+        );
     }
-    expected.is_some_and(|current| {
-        current.rewrite_dst == Some(translated_dst)
-            && current.rewrite_dst_port == nat.rewrite_dst_port
-    })
-}
-
-/// #14315: an inbound Persistent-NAT binding has no static/DNAT entry: it was
-/// minted by an outbound persistent pool allocation and lives only in a
-/// source-NAT rule's allocator. Re-derive it read-only, mirroring the
-/// admission loop in `poll_descriptor/mod.rs` (same pool-membership pre-filter,
-/// same first-match / conflict-denied semantics). `Miss`/`Denied` and
-/// conflicting candidates yield `None` (fail closed); a permitted binding
-/// yields the same `NatDecision` shape admission installed.
-///
-/// #14802/#14322/#15133: thread the same normalized rule scope admission
-/// passes — the admitting rule's own scope fields plus the packet's
-/// resolved arrival identity (`scope.zone_name` / `ifname` /
-/// `routing_instance`, resolved above exactly as admission resolves it).
-/// Passing `rule.from_zone` alone would collapse an interface-,
-/// routing-instance- or global-scoped rule-set (empty `from_zone`) to
-/// UNSCOPED — any grant bucket admits — and re-open the cross-egress
-/// grant merge #14322 closed and #15133 extends to non-zone rule-sets.
-fn persistent_nat_destination(
-    forwarding: &ForwardingState,
-    forward_key: &SessionKey,
-    now_ns: u64,
-    ingress_zone: &str,
-    ingress_ifname: &str,
-    ingress_routing_instance: &str,
-    internal_zone: &str,
-) -> Option<NatDecision> {
-    let mut persistent_dnat = None;
-    for rule in &forwarding.source_nat_rules {
-        if !rule.pool_mode || (!rule.persistent_nat && !rule.pool_allocator.has_pcp_pins()) {
-            continue;
-        }
-        let pool_contains_target = match forward_key.dst_ip {
-            IpAddr::V4(ip) => rule.pool_index_v4.contains_key(&ip),
-            IpAddr::V6(ip) => rule.pool_index_v6.contains_key(&ip),
-        };
-        if !pool_contains_target {
-            continue;
-        }
-        let arrival_scope = crate::nat::NatScopeCtx {
-            ingress_ifname,
-            ingress_routing_instance,
-            ..crate::nat::NatScopeCtx::default()
-        };
-        // Packet pair = (internal zone of the original flow, arrival
-        // zone). The caller resolves the internal zone from the session
-        // metadata; fall back to the rule's authored from_zone when it
-        // is unknown ("").
-        let packet_from_zone: &str = if !internal_zone.is_empty() {
-            internal_zone
-        } else if rule.from_zone.is_empty() {
-            ingress_zone
-        } else {
-            &rule.from_zone
-        };
-        match rule.pool_allocator.persistent_inbound_lookup_for_rule(
-            forward_key.protocol,
-            forward_key.dst_ip,
-            forward_key.dst_port,
-            forward_key.src_ip,
-            forward_key.src_port,
-            now_ns,
-            rule,
-            ingress_zone,
-            packet_from_zone,
-            ingress_zone,
-            &arrival_scope,
-        ) {
-            crate::nat::PersistentInbound::Miss => {}
-            crate::nat::PersistentInbound::Denied => return None,
-            crate::nat::PersistentInbound::Permitted {
-                internal_ip,
-                internal_port,
-                address_only,
-                lease_key: _,
-            } => {
-                let candidate = NatDecision {
-                    rewrite_dst: Some(internal_ip),
-                    rewrite_dst_port: (!address_only).then_some(internal_port),
-                    ..NatDecision::default()
-                };
-                if persistent_dnat.is_some_and(|previous| previous != candidate) {
-                    return None;
-                }
-                persistent_dnat = Some(candidate);
-            }
-        }
+    if let Some((current, hp_idx)) = super::cgnat::lookup_automatic_hairpin(
+        forwarding,
+        forward_key.protocol,
+        forward_key.dst_ip,
+        forward_key.src_port,
+        forward_key.dst_port,
+        forward_key.src_ip,
+        forward_key.routing_domain,
+        &scope,
+        now_ns,
+    ) {
+        let ok = current.rewrite_dst == Some(translated_dst)
+            && current.rewrite_dst_port == nat.rewrite_dst_port;
+        return (ok, ok.then_some(hp_idx));
     }
-    persistent_dnat
+    (false, None)
 }
 
 /// #14315: recompute the NPTv6 inbound (external -> internal) destination
@@ -722,7 +625,7 @@ fn nptv6_source_still_valid(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SourceNatInvalidReason {
+pub(super) enum SourceNatInvalidReason {
     InvalidNoLiveDynamicRules,
     InvalidDynamicTranslationRebound,
     /// #19313: geometry matched a live rule/prefix, but its live allocator or
@@ -764,7 +667,7 @@ fn source_nat_translation_still_valid(
 }
 
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
-fn source_nat_translation_still_valid_with_mode(
+pub(super) fn source_nat_translation_still_valid_with_mode(
     forwarding: &ForwardingState,
     decision: &SessionDecision,
     metadata: &SessionMetadata,
@@ -776,7 +679,7 @@ fn source_nat_translation_still_valid_with_mode(
     mode: crate::nat::RevalidationReserveMode,
 ) -> (bool, Option<bool>, Option<SourceNatInvalidReason>) {
     let nat = decision.nat;
-    let destination_valid = destination_nat_translation_still_valid(
+    let (destination_valid, hairpin_rule_idx) = destination_nat_translation_still_valid_with_hairpin(
         forwarding,
         decision,
         metadata,
@@ -988,6 +891,22 @@ fn source_nat_translation_still_valid_with_mode(
             Some(SourceNatInvalidReason::InvalidAllocationConflict),
         ),
         crate::nat::SourceNatRevalidationOutcome::GeometryMismatch => {
+            // #20072: automatic RFC 4787 hairpin source NAT revalidates against the matched pool rule.
+            if destination_valid
+                && stored_static == Some(false)
+                && let Some(hp_idx) = hairpin_rule_idx
+            {
+                return match super::cgnat::revalidate_hairpin_source_nat(
+                    forwarding, hp_idx, &scope, from_zone, to_zone, forward_key,
+                    source_nat_dst, source_nat_dport, nat, translated_src, effective_mode, now_ns,
+                ) {
+                    crate::nat::SourceNatRevalidationOutcome::Valid => (true, Some(false), None),
+                    crate::nat::SourceNatRevalidationOutcome::AllocationConflict => (
+                        false, None, Some(SourceNatInvalidReason::InvalidAllocationConflict),
+                    ),
+                    crate::nat::SourceNatRevalidationOutcome::GeometryMismatch => (false, None, None),
+                };
+            }
             let invalid_reason = (destination_valid
                 && stored_static == Some(false)
                 && metadata.nat_scope_ifindex.is_some()
@@ -1834,7 +1753,7 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
                         crate::afxdp::forwarding::resolve_ingress_logical_ifindex(
                             forwarding,
                             reverse_ingress_ifindex,
-                            metadata.ingress_vlan_id,
+                            arrival_ingress_vlan_id,
                         )
                         .unwrap_or(reverse_ingress_ifindex);
                     let forward_decision = SessionDecision {
@@ -1937,6 +1856,7 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
                             origin,
                             reason: PolicyRevocationReason::StaleSourceNat,
                             allocation_conflict: false,
+                            shared_session_id: 0,
                         });
                     };
                     forward_metadata.ingress_vlan_id = forward_ingress_vlan_id;
@@ -2016,6 +1936,7 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
                             invalid_reason,
                             Some(SourceNatInvalidReason::InvalidAllocationConflict)
                         ),
+                        shared_session_id: 0,
                     });
                 }
             }
@@ -2490,6 +2411,7 @@ pub(super) fn source_nat_revocation_on_session_hit_with_demotion_window(
             invalid_reason,
             Some(SourceNatInvalidReason::InvalidAllocationConflict)
         ),
+        shared_session_id: 0,
     })
 }
 
@@ -2592,6 +2514,7 @@ fn revocation_for_hit(
         origin,
         reason: PolicyRevocationReason::ZonePolicy,
         allocation_conflict: false,
+        shared_session_id: 0,
     })
 }
 
@@ -3007,6 +2930,7 @@ pub(super) fn revalidate_zone_policy_on_session_hit_with_demotion_window(
                 origin,
                 reason: PolicyRevocationReason::ZonePolicy,
                 allocation_conflict: false,
+                shared_session_id: 0,
             })
         }
     }
@@ -3353,6 +3277,7 @@ fn sessionless_zone_policy_verdict(
             origin,
             reason: PolicyRevocationReason::ZonePolicy,
             allocation_conflict: false,
+            shared_session_id: 0,
         });
     };
     let input = PolicyJudgmentInput {
@@ -3378,6 +3303,7 @@ fn sessionless_zone_policy_verdict(
             origin,
             reason: PolicyRevocationReason::ZonePolicy,
             allocation_conflict: false,
+            shared_session_id: 0,
         }),
     }
 }
@@ -3539,15 +3465,28 @@ fn reverse_hit_zone_policy(
                 debug_assert!(false, "9604: reverse_session_key inversion is degenerate");
                 return None;
             }
-            let Some((mut fwd_decision, fwd_metadata, fwd_origin, fwd_generation)) =
-                sessions.entry_with_origin_and_forwarding_generation_quiet(&fwd_key)
-            else {
-                // Lone reverse: no forward egress/NAT/zone context exists.
-                // Keep this legitimate #9604 population alive; this accepted
-                // residual is pinned by
-                // `lone_reverse_companion_reaching_revalidation_is_declined_9604`.
-                return None;
-            };
+            let local_fwd = sessions.entry_with_origin_and_forwarding_generation_quiet(&fwd_key);
+            let (mut fwd_decision, fwd_metadata, fwd_origin, fwd_generation, fwd_shared_sid) =
+                match local_fwd {
+                    Some((d, m, o, g)) => (d, m, o, g, 0),
+                    None => match super::hit_policy::shared_forward_companion_for_reverse_policy(
+                        shared_sessions,
+                        &fwd_key,
+                        session_key,
+                        fallback_decision.nat,
+                        0,
+                    ) {
+                        Some((d, m, o, sid)) => (
+                            d,
+                            m,
+                            o,
+                            crate::session::ForwardingGenerationStamp::default(),
+                            sid,
+                        ),
+                        None => return None,
+                    },
+                };
+            let fwd_from_shared = fwd_shared_sid != 0;
             if fwd_metadata.is_reverse {
                 sessions.note_policy_revalidation_loud_decline();
                 debug_assert!(false, "9604: forward companion slot holds a reverse entry");
@@ -3558,8 +3497,13 @@ fn reverse_hit_zone_policy(
             {
                 return None;
             }
-            let forward_companion_fenced = sessions.policy_revalidation_fenced(&fwd_key);
-            let forward_route_stale = sessions.forwarding_resolution_is_stale(fwd_generation);
+            let forward_companion_fenced =
+                !fwd_from_shared && sessions.policy_revalidation_fenced(&fwd_key);
+            // #20089: for a shared forward companion, re-resolve the live
+            // forward route read-only so simultaneous route + policy commits
+            // judge the current egress zone instead of a stale shared snapshot.
+            let forward_route_stale =
+                fwd_from_shared || sessions.forwarding_resolution_is_stale(fwd_generation);
             let mut stored_pair_only = false;
             let mut forward_companion_unresolvable = false;
             if forward_route_stale {
@@ -3711,6 +3655,7 @@ fn reverse_hit_zone_policy(
                     origin: fwd_origin,
                     reason: PolicyRevocationReason::ZonePolicy,
                     allocation_conflict: false,
+                    shared_session_id: fwd_shared_sid,
                 }),
             };
         }
@@ -3780,19 +3725,35 @@ fn reverse_hit_zone_policy(
     {
         return None;
     }
-    let Some((mut fwd_decision, fwd_metadata, fwd_origin, _)) = fwd_companion else {
-        // A locally-forwarding reverse hit with no companion is not allowed
-        // to retain a recorded Permit or take the old reverse Decline arm.
-        // #9604: no tuple synthesis — zones would degrade to recorded-swapped with no live ledger.
-        // #10635: ...unless the reverse row itself never earned one.
-        let reverse_fenced = sessions.policy_revalidation_fenced(&rev_canonical)
-            || matches!(rev_kind, PolicyRevalidationKind::LiveEgress);
-        return if reverse_fenced && reverse_inconsistent_fail_closed {
-            revocation_for_hit(sessions, session_key)
-        } else {
-            None
-        };
+    let (mut fwd_decision, fwd_metadata, fwd_origin, fwd_shared_sid) = match fwd_companion {
+        Some((d, m, o, _)) => (d, m, o, 0),
+        None => {
+            // #20089: on a split-RSS reply worker holding only the reverse row,
+            // consult the shared forward companion on this stale cold path so a
+            // newly committed deny revokes reply-sustained flows immediately.
+            let local_rev_sid = sessions.session_id_for(&rev_canonical);
+            if let Some((d, m, o, sid)) = super::hit_policy::shared_forward_companion_for_reverse_policy(
+                shared_sessions,
+                &fwd_key,
+                &rev_canonical,
+                rev_decision.nat,
+                local_rev_sid,
+            ) {
+                (d, m, o, sid)
+            } else {
+                // True lone reverse (no local or shared forward companion):
+                // keep #10635 unvalidated retention and fenced/Live fail-closed.
+                let reverse_fenced = sessions.policy_revalidation_fenced(&rev_canonical)
+                    || matches!(rev_kind, PolicyRevalidationKind::LiveEgress);
+                return if reverse_fenced && reverse_inconsistent_fail_closed {
+                    revocation_for_hit(sessions, session_key)
+                } else {
+                    None
+                };
+            }
+        }
     };
+    let fwd_from_shared = fwd_shared_sid != 0;
     if fwd_metadata.is_reverse {
         sessions.note_policy_revalidation_loud_decline();
         debug_assert!(false, "9604: forward companion slot holds a reverse entry");
@@ -3817,7 +3778,12 @@ fn reverse_hit_zone_policy(
     // recorded/non-live OR its cached route generation is stale. This applies
     // to LiveEgress too: reverse-only traffic must not judge an old route and
     // refresh the reverse row while leaving the forward row on the old FIB.
-    let stored_fwd_kind = sessions.policy_revalidation_kind(&fwd_key);
+    let companion_forwarding_stale = companion_forwarding_stale || (fwd_from_shared && reverse_has_intent);
+    let stored_fwd_kind = if fwd_from_shared {
+        PolicyRevalidationKind::LiveEgress
+    } else {
+        sessions.policy_revalidation_kind(&fwd_key)
+    };
     let companion_fib_stale_live = companion_forwarding_stale
         && matches!(stored_fwd_kind, PolicyRevalidationKind::LiveEgress)
         && fwd_decision.resolution.disposition != ForwardingDisposition::FabricRedirect;
@@ -3918,7 +3884,7 @@ fn reverse_hit_zone_policy(
             // provenance. It does, however, persist a FIB-stale companion's
             // newly resolved route so reply-only streams do not repeat a full
             // route lookup and judgment on every packet.
-            if companion_forwarding_stale {
+            if companion_forwarding_stale && !fwd_from_shared {
                 // #18531: a FabricRedirect keeps the recorded owner RG.
                 let owner_rg_id = crate::afxdp::forwarding::persisted_owner_rg_for_resolution(
                     forwarding,
@@ -3986,6 +3952,7 @@ fn reverse_hit_zone_policy(
             origin: fwd_origin,
             reason: PolicyRevocationReason::ZonePolicy,
             allocation_conflict: false,
+            shared_session_id: fwd_shared_sid,
         }),
     }
 }

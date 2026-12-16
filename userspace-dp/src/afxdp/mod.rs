@@ -118,6 +118,7 @@ pub(crate) mod frame;
 pub(crate) mod fuzz_hooks;
 #[path = "gre.rs"]
 mod gre;
+mod gre_counters;
 mod gre_discriminator;
 mod gre_reassembly;
 mod gre_seq_tx;

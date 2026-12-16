@@ -1348,3 +1348,121 @@ pub(super) fn run_session_miss_dpi_and_fwd_groups(
     }
     DpiFwdGroupStageOutcome::Continue
 }
+
+/// #20301: Cold-neighbor `MissingNeighborSeed` DPI pending mark + packet-1 gate.
+/// Marks `DPI_AUX_PENDING_APPID` when `pending_appid` is true so subsequent hits
+/// enforce `pending-action deny`, and inspects the initial packet before buffering
+/// into `pending_neigh` so unclassified first-packet payloads are denied instead
+/// of buffered and replayed on neighbor resolution.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_missing_neighbor_seed_dpi(
+    sessions: &mut SessionTable,
+    tx_pipeline: &mut super::worker::WorkerTxPipeline,
+    scratch_filter_revoked_keys: &mut Vec<SessionKey>,
+    session_map: crate::afxdp::bpf_map::SteeringMap<'_>,
+    binding_ifindex: i32,
+    worker_ctx: &WorkerContext<'_>,
+    telemetry: &mut TelemetryContext<'_>,
+    conntrack_v4_fd: c_int,
+    conntrack_v6_fd: c_int,
+    worker_id: u32,
+    from_zone_id: u32,
+    to_zone_id: u32,
+    owner_rg_id: i32,
+    seed_sid: u64,
+    pending_appid: bool,
+    flow: &SessionFlow,
+    decision: SessionDecision,
+    packet_frame: &[u8],
+    meta: UserspaceDpMeta,
+    now_ns: u64,
+    now_secs: u64,
+    session_dpi_app_id: &mut u16,
+) -> DpiFwdGroupStageOutcome {
+    if pending_appid {
+        sessions.mark_dpi_pending_appid(&flow.forward_key);
+    }
+    if !worker_ctx.forwarding.has_dpi {
+        return DpiFwdGroupStageOutcome::Continue;
+    }
+    let Some(seed_meta) = sessions
+        .entry_with_origin(&flow.forward_key)
+        .map(|(_, md, _)| md)
+    else {
+        return DpiFwdGroupStageOutcome::Continue;
+    };
+    let dpi_disp = dpi_hook::inspect_session_packet_dpi_with_ha_defer(
+        sessions,
+        Some(worker_ctx.shared_sessions),
+        worker_ctx.forwarding,
+        worker_ctx.dynamic_neighbors,
+        worker_ctx.ha_state,
+        conntrack_v4_fd,
+        conntrack_v6_fd,
+        &flow.forward_key,
+        flow,
+        decision,
+        &seed_meta,
+        seed_sid,
+        packet_frame,
+        meta,
+        now_ns,
+        now_secs,
+        pending_appid,
+        false,
+    );
+    match dpi_disp {
+        dpi_hook::DpiHookDisposition::Deny { policy_id, app_id }
+        | dpi_hook::DpiHookDisposition::Reject { policy_id, app_id } => {
+            let action = if matches!(dpi_disp, dpi_hook::DpiHookDisposition::Reject { .. }) {
+                PolicyAction::Reject
+            } else {
+                PolicyAction::Deny
+            };
+            deny_reply_and_emit(
+                tx_pipeline,
+                worker_ctx.forwarding,
+                worker_ctx.event_stream,
+                binding_ifindex,
+                packet_frame,
+                meta,
+                flow,
+                telemetry.counters,
+                &decision.nat,
+                from_zone_id,
+                to_zone_id,
+                owner_rg_id,
+                policy_id,
+                action,
+                app_id,
+                now_ns,
+            );
+            telemetry.counters.cold().policy_denied_packets += 1;
+            teardown_and_evict_dpi_or_fg_session(
+                sessions,
+                session_map,
+                scratch_filter_revoked_keys,
+                worker_ctx,
+                conntrack_v4_fd,
+                conntrack_v6_fd,
+                worker_id,
+                now_ns,
+                seed_sid,
+                &flow.forward_key,
+                &flow.forward_key,
+                decision,
+                &seed_meta,
+                SessionOrigin::MissingNeighborSeed,
+                true,
+            );
+            dbg_count!(telemetry.dbg.policy_deny += 1);
+            DpiFwdGroupStageOutcome::DropPacket
+        }
+        _ => {
+            *session_dpi_app_id = sessions.dpi_state_for(&flow.forward_key).0;
+            DpiFwdGroupStageOutcome::Continue
+        }
+    }
+}

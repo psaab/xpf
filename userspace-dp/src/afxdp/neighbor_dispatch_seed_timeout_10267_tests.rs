@@ -119,6 +119,7 @@ fn seed_meta_17021(
         ingress_ifindex,
         ingress_vlan_id,
         ingress_nat_scope_ifindex: nat_scope_ifindex,
+        logical_ingress_ifindex: None,
         fabric_ingress,
         decision,
         policy_result,

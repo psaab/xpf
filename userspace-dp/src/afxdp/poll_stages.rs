@@ -496,7 +496,7 @@ pub(super) fn stage_native_gre_decap(
         {
             forwarding
                 .gre_decap_counters
-                .note_reassembled_decap_refusal();
+                .note_pre_reassembly_qinq_refusal();
             return GreDecapStage::Buffered;
         }
         // #19528: evaluate the underlay input filter on every arriving
@@ -514,11 +514,11 @@ pub(super) fn stage_native_gre_decap(
         {
             // Spoofed/wrong-key/wrong-domain/wrong-ingress head: no pool
             // state, and not transit either — the tuple names our endpoint,
-            // so consume-and-count like a decap refusal instead of
-            // forwarding a fragment of a datagram addressed to us.
+            // so consume-and-count in the dedicated pre-reassembly head counter
+            // (#20314) rather than the completed-datagram refusal counter.
             forwarding
                 .gre_decap_counters
-                .note_reassembled_decap_refusal();
+                .note_pre_reassembly_head_refusal();
             return GreDecapStage::Buffered;
         }
         let admission = if is_head {
@@ -539,24 +539,27 @@ pub(super) fn stage_native_gre_decap(
                 // arrival above; decap the synthetic reassembled datagram
                 // without re-charging the underlay input filter.
                 let mut filtered = false;
+                let mut seq_rejected = false;
                 let mut already_filtered = |_: &[u8], _: UserspaceDpMeta| true;
-                let pkt = crate::afxdp::gre::try_native_gre_decap_from_frame_with_input_filter(
+                let pkt = crate::afxdp::gre::try_native_gre_decap_from_frame_with_guards(
                     &frame,
                     rmeta,
                     forwarding,
                     &mut already_filtered,
                     &mut filtered,
+                    &mut seq_rejected,
                 );
                 debug_assert!(!filtered);
+                if seq_rejected {
+                    // #20314: RFC 2890 sequence-window drops are already accounted
+                    // by `seq_state` and return `SeqDropped` rather than bumping
+                    // `gre_reassembled_decap_refusals_total`.
+                    return GreDecapStage::SeqDropped;
+                }
                 match pkt {
                     Some(p) => GreDecapStage::Decapped(p.meta, p.frame),
                     None => {
-                        // #15095: the datagram reassembled and its fragments
-                        // were consumed by the pool, but decap refused it
-                        // (key / transport-domain / egress / host-inbound
-                        // mismatch, or a malformed inner). It cannot fall
-                        // through — there is no fragment left to forward —
-                        // so count the refusal before recycling.
+                        // #15095/#20314: genuine completed-datagram decap refusal.
                         forwarding
                             .gre_decap_counters
                             .note_reassembled_decap_refusal();
@@ -1773,6 +1776,7 @@ pub(in crate::afxdp) fn screen_l3_offset(packet_frame: &[u8], meta: UserspaceDpM
 /// mechanics. `screen_tests.rs` covers bounded 4-way replacement, explicit
 /// cache expiration, and current/previous secret-epoch validation.
 #[inline]
+#[cfg(test)]
 pub(super) fn stage_screen_syn_cookie_ack_on_session_miss(
     flow: Option<&SessionFlow>,
     packet_frame: &[u8],
@@ -1799,6 +1803,7 @@ pub(super) fn stage_screen_syn_cookie_ack_on_session_miss(
 /// never validates (its key ring entry is not consulted) and never
 /// seeds its validated-client cache.
 #[inline]
+#[cfg(test)]
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 pub(super) fn stage_screen_syn_cookie_ack_on_session_miss_with_ambiguous(
     flow: Option<&SessionFlow>,
@@ -1812,29 +1817,57 @@ pub(super) fn stage_screen_syn_cookie_ack_on_session_miss_with_ambiguous(
     counters: &mut BatchCounters,
     worker_ctx: &WorkerContext,
 ) -> StageOutcome<SynCookieAckOutcome> {
-    // has_profiles is CORRECT as the GLOBAL arm here, unlike the #6860
-    // change in stage_screen_check above. This stage only ENFORCES -- it
-    // validates a SYN-cookie ACK against a zone's resolved profile and
-    // emits no missing-profile diagnostic -- so a configuration where
-    // nothing resolves anywhere gives it nothing to do. Widening this arm
-    // would run the stage on every packet in a state where it can only
-    // fall through, for no signal.
+    let logical_ingress = crate::afxdp::forwarding::resolve_ingress_logical_ifindex_with_frame(
+        worker_ctx.forwarding,
+        meta.ingress_ifindex as i32,
+        meta.ingress_vlan_id,
+        packet_frame,
+    )
+    .unwrap_or(meta.ingress_ifindex as i32);
+    stage_screen_syn_cookie_ack_on_session_miss_with_logical(
+        flow,
+        packet_frame,
+        meta,
+        logical_ingress,
+        ingress_zone_override,
+        ambiguous_zone,
+        now_ns,
+        now_secs,
+        screen,
+        counters,
+        worker_ctx,
+    )
+}
+
+/// #20302: live-caller QinQ-aware cookie-ACK stage sharing `screen_zone_roles_with_logical`.
+#[inline]
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+pub(super) fn stage_screen_syn_cookie_ack_on_session_miss_with_logical(
+    flow: Option<&SessionFlow>,
+    packet_frame: &[u8],
+    meta: UserspaceDpMeta,
+    logical_ingress_ifindex: i32,
+    ingress_zone_override: Option<u32>,
+    ambiguous_zone: Option<u32>,
+    now_ns: u64,
+    now_secs: u64,
+    screen: &mut ScreenState,
+    counters: &mut BatchCounters,
+    worker_ctx: &WorkerContext,
+) -> StageOutcome<SynCookieAckOutcome> {
     if !screen.has_profiles() {
         return StageOutcome::Continue(SynCookieAckOutcome::Pass);
     }
     let Some(flow) = flow else {
         return StageOutcome::Continue(SynCookieAckOutcome::Pass);
     };
-    // #12875: per-zone gate, same helper as `stage_screen_check`. The old
-    // code resolved the zone and ran extract_screen_info unconditionally,
-    // so with a profile resolved for a DIFFERENT zone this stage's #2146
-    // parse fail-close dropped malformed session-miss ACKs on a zone with
-    // no screen state at all. A missing/inert-reference zone is still
-    // admitted (the tolerant-doctrine fail-close that stage 10 owns for
-    // this same packet); a zone with a resolved profile keeps the full
-    // validation and its parse fail-close.
-    let roles =
-        screen_zone_roles(worker_ctx, meta, ingress_zone_override, ambiguous_zone, screen);
+    let roles = screen_zone_roles_with_logical(
+        worker_ctx,
+        logical_ingress_ifindex,
+        ingress_zone_override,
+        ambiguous_zone,
+        screen,
+    );
     let claimed_zone = roles.claimed_zone;
     let raw_profile_zone = roles
         .raw_zone
@@ -2059,43 +2092,25 @@ pub(super) enum IpsecPassthroughOutcome {
 /// host-destined packet from the local address (review MEDIUM: a forged stamped
 /// NEW IKE initiation to a single-primary backup's reth address was Passthrough
 /// AND seeded the #6471 live-exchange table; it now degrades to the fabric zone).
+/// #15925/#20085: QinQ-aware Stage-11 IKE host-inbound gate context using caller-resolved logical ingress.
 #[inline]
-pub(super) fn ike_host_inbound_gate_context(
+pub(super) fn ike_host_inbound_gate_context_with_ambiguous_and_logical(
     flow: &SessionFlow,
     meta: UserspaceDpMeta,
-    ingress_zone_override: Option<u32>,
-    now_secs: u64,
-    worker_ctx: &WorkerContext,
-) -> (i32, u32, Option<u32>) {
-    ike_host_inbound_gate_context_with_ambiguous(
-        flow,
-        meta,
-        ingress_zone_override,
-        None,
-        now_secs,
-        worker_ctx,
-    )
-}
-
-/// #15925: ambiguous stamps retain their claimed zone for host-inbound
-/// adjudication, but only the existing local-address owner-RG predicate may
-/// promote it. A backup or nonlocal destination therefore falls back to the
-/// fabric interface's zone exactly as before.
-#[inline]
-pub(super) fn ike_host_inbound_gate_context_with_ambiguous(
-    flow: &SessionFlow,
-    meta: UserspaceDpMeta,
+    logical_ingress_override: Option<i32>,
     ingress_zone_override: Option<u32>,
     ambiguous_zone: Option<u32>,
     now_secs: u64,
     worker_ctx: &WorkerContext,
 ) -> (i32, u32, Option<u32>) {
-    let ingress_logical = crate::afxdp::forwarding::resolve_ingress_logical_ifindex(
-        worker_ctx.forwarding,
-        meta.ingress_ifindex as i32,
-        meta.ingress_vlan_id,
-    )
-    .unwrap_or(meta.ingress_ifindex as i32);
+    let ingress_logical = logical_ingress_override.unwrap_or_else(|| {
+        crate::afxdp::forwarding::resolve_ingress_logical_ifindex(
+            worker_ctx.forwarding,
+            meta.ingress_ifindex as i32,
+            meta.ingress_vlan_id,
+        )
+        .unwrap_or(meta.ingress_ifindex as i32)
+    });
     let ingress_zone_override =
         crate::afxdp::forwarding::gate_fabric_zone_override_on_local_owner_rg(
             worker_ctx.forwarding,
@@ -2114,13 +2129,12 @@ pub(super) fn ike_host_inbound_gate_context_with_ambiguous(
     (ingress_logical, from_zone_id, ingress_zone_override)
 }
 
-/// #4323/#6471: apply the per-interface / per-zone host-inbound admit check
-/// for IKE. Returns `Some(from_zone_id)` when IKE is NOT admitted (the caller
-/// returns `Denied`), and `None` when admitted.
+/// #4323/#6471/#20085: apply the per-interface / per-zone host-inbound admit check for IKE.
 #[inline]
 fn ike_host_inbound_deny_zone(
     flow: &SessionFlow,
     meta: UserspaceDpMeta,
+    logical_ingress_override: Option<i32>,
     dst_port: u16,
     ingress_zone_override: Option<u32>,
     ambiguous_zone: Option<u32>,
@@ -2128,9 +2142,10 @@ fn ike_host_inbound_deny_zone(
     worker_ctx: &WorkerContext,
 ) -> Option<u32> {
     let (ingress_logical, from_zone_id, _ingress_zone_override) =
-        ike_host_inbound_gate_context_with_ambiguous(
+        ike_host_inbound_gate_context_with_ambiguous_and_logical(
             flow,
             meta,
+            logical_ingress_override,
             ingress_zone_override,
             ambiguous_zone,
             now_secs,
@@ -2233,6 +2248,7 @@ fn ike_host_inbound_deny_zone(
 ///
 /// Non-IPsec packets fall through unchanged (`NotClaimed`).
 #[inline]
+#[cfg(test)]
 pub(super) fn stage_ipsec_passthrough_check(
     flow: Option<&SessionFlow>,
     packet_frame: &[u8],
@@ -2269,10 +2285,44 @@ pub(super) fn stage_ipsec_passthrough_check(
 /// claimed zone governs only the #4323/#15925 host-inbound gate.
 #[inline]
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+#[cfg(test)]
 pub(super) fn stage_ipsec_passthrough_check_with_scope(
     flow: Option<&SessionFlow>,
     packet_frame: &[u8],
     meta: UserspaceDpMeta,
+    ingress_zone_override: Option<u32>,
+    ambiguous_zone: Option<u32>,
+    ambiguous_scope_ifindex: Option<i32>,
+    route_override_table: Option<&str>,
+    binding_live: &BindingLiveState,
+    worker_ctx: &WorkerContext,
+    now_ns: u64,
+    now_secs: u64,
+) -> IpsecPassthroughOutcome {
+    stage_ipsec_passthrough_check_with_scope_and_logical(
+        flow,
+        packet_frame,
+        meta,
+        None,
+        ingress_zone_override,
+        ambiguous_zone,
+        ambiguous_scope_ifindex,
+        route_override_table,
+        binding_live,
+        worker_ctx,
+        now_ns,
+        now_secs,
+    )
+}
+
+/// #20085: QinQ-aware Stage-11 IPsec/IKE passthrough check using caller-resolved logical ingress.
+#[inline]
+#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+pub(super) fn stage_ipsec_passthrough_check_with_scope_and_logical(
+    flow: Option<&SessionFlow>,
+    packet_frame: &[u8],
+    meta: UserspaceDpMeta,
+    logical_ingress_override: Option<i32>,
     ingress_zone_override: Option<u32>,
     ambiguous_zone: Option<u32>,
     ambiguous_scope_ifindex: Option<i32>,
@@ -2289,22 +2339,11 @@ pub(super) fn stage_ipsec_passthrough_check_with_scope(
     if !is_ipsec_traffic(meta.protocol, dst_port) {
         return IpsecPassthroughOutcome::NotClaimed;
     }
-    // #14124/#14314: resolve the ingress scope (logical ifindex,
-    // from-zone, routing domain / table) once. The established-exchange
-    // key and the local-destination claim are both scoped to it: a seed
-    // admitted on one zone/VRF must not vouch for another, and an
-    // address owned only in another VRF must not be claimed as local.
-    // The claim table is the EFFECTIVE table: a PBR
-    // `RouteOverride::Table` steer wins, then the flow's stamped
-    // routing domain (which already carries the validated fabric
-    // scope) via the install-table registry, then the validated V2
-    // fabric scope's canonical table, then the ingress interface's
-    // canonical table. A nonzero domain with no registry row has no
-    // adjudicable table — fail closed rather than claim in `inet.0`.
     let (ingress_logical, from_zone_id, _gated_override) =
-        ike_host_inbound_gate_context_with_ambiguous(
+        ike_host_inbound_gate_context_with_ambiguous_and_logical(
             flow,
             meta,
+            logical_ingress_override,
             ingress_zone_override,
             ambiguous_zone,
             now_secs,
@@ -2382,6 +2421,7 @@ pub(super) fn stage_ipsec_passthrough_check_with_scope(
             &worker_ctx.forwarding,
             flow,
             meta,
+            logical_ingress_override,
             ingress_zone_override,
             ingress_nat_scope_ifindex,
             ambiguous_zone,
@@ -2402,6 +2442,7 @@ pub(super) fn stage_ipsec_passthrough_check_with_scope(
             if let Some(from_zone_id) = ike_host_inbound_deny_zone(
                 flow,
                 meta,
+                logical_ingress_override,
                 dst_port,
                 ingress_zone_override,
                 ambiguous_zone,
@@ -2412,12 +2453,6 @@ pub(super) fn stage_ipsec_passthrough_check_with_scope(
             }
         }
         crate::afxdp::forwarding::IpsecAdmissionClass::Exempt => {
-            // #6471/#14124: a Responder-SPI-nonzero IKE packet is
-            // "established" only with a matching live-exchange seed
-            // scoped to THIS ingress zone + routing domain; otherwise
-            // it faces the same host-inbound gate as a NEW initiation.
-            // ESP/AH, ESP-in-UDP and NAT-T keepalives (`None`) stay
-            // unconditionally exempt.
             if let Some(initiator_spi) = crate::afxdp::forwarding::established_ike_initiator_spi(
                 packet_frame,
                 meta.l4_offset as usize,
@@ -2434,6 +2469,7 @@ pub(super) fn stage_ipsec_passthrough_check_with_scope(
                     && let Some(from_zone_id) = ike_host_inbound_deny_zone(
                         flow,
                         meta,
+                        logical_ingress_override,
                         dst_port,
                         ingress_zone_override,
                         ambiguous_zone,
@@ -2449,37 +2485,13 @@ pub(super) fn stage_ipsec_passthrough_check_with_scope(
     IpsecPassthroughOutcome::Passthrough
 }
 
-/// #17197: Stage 11 claims a packet for local XFRM only when the
-/// production pre-routing DNAT verdict — the same classification
-/// `prerouting_dnat_verdict` gives the session-miss poll loop,
-/// evaluated here through its non-counting peek twin — is
-/// `None` (no translation) or a translation whose target is a
-/// configured interface address (DNAT-to-self, still subject to the
-/// #4323 host gate). A transit translation (target not locally
-/// configured), a `Poisoned` verdict, and a persistent `Denied`
-/// verdict are never claimed: production would translate or drop
-/// the packet, so reinjecting it to the host would bypass that
-/// decision. This check is read-only and non-counting: it calls
-/// the peek verdict, whose persistent tier reads the lease tables
-/// under an uncounted read guard, so it charges no NAT rule
-/// counters, takes no lease hold, and bumps no allocator
-/// live-write lock telemetry; the poll loop still owns the hit
-/// counters and persistent-lease holds.
-///
-/// The scope is built with the same `prerouting_ingress_scope{,_ambiguous}`
-/// production pre-routing DNAT consumes (#16047/#16045): an ambiguous
-/// fabric arrival (claimed zone withheld pending the owner-RG gate)
-/// resolves the local fabric/logical identity stamped
-/// `ambiguous_provenance`, under which scoped matches fail closed;
-/// any other arrival uses the validated zone override and the
-/// validated V2 NAT-scope ifindex. The claimed zone governs only
-/// host-inbound admission via the separate #4323/#15925 gate; it
-/// never re-scopes this probe.
 #[inline]
+#[expect(clippy::too_many_arguments, reason = "#20085: threads QinQ logical ingress into Stage-11 DNAT probe")]
 fn ipsec_destination_claimed_local(
     forwarding: &crate::afxdp::ForwardingState,
     flow: &SessionFlow,
     meta: UserspaceDpMeta,
+    logical_ingress_override: Option<i32>,
     ingress_zone_override: Option<u32>,
     ingress_nat_scope_ifindex: Option<i32>,
     ambiguous_zone: Option<u32>,
@@ -2487,16 +2499,18 @@ fn ipsec_destination_claimed_local(
     now_ns: u64,
 ) -> bool {
     let scope = if ambiguous_zone.is_some() {
-        crate::afxdp::poll_descriptor::prerouting_ingress_scope_ambiguous_for_poll_stages(
+        crate::afxdp::poll_descriptor::prerouting_ingress_scope_ambiguous_with_logical_for_poll_stages(
             forwarding,
             meta.ingress_ifindex as i32,
             meta.ingress_vlan_id,
+            logical_ingress_override,
         )
     } else {
-        crate::afxdp::poll_descriptor::prerouting_ingress_scope_for_poll_stages(
+        crate::afxdp::poll_descriptor::prerouting_ingress_scope_with_logical_for_poll_stages(
             forwarding,
             meta.ingress_ifindex as i32,
             meta.ingress_vlan_id,
+            logical_ingress_override,
             ingress_zone_override,
             ingress_nat_scope_ifindex,
         )

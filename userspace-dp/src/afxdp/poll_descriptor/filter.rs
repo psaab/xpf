@@ -226,6 +226,7 @@ pub(super) struct NonPbrInputFilterEval {
     pub(super) policer_drop: bool,
 }
 
+#[cfg(test)]
 #[cold]
 #[inline(never)]
 pub(super) fn evaluate_non_pbr_input_filter(
@@ -258,9 +259,9 @@ pub(super) fn evaluate_non_pbr_input_filter(
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "#19727: carries frame-resolved QinQ logical ingress into non-PBR input filter evaluation"
+    reason = "#19727/#20006: carries frame-resolved QinQ logical ingress into non-PBR input filter evaluation"
 )]
-fn evaluate_non_pbr_input_filter_with_logical(
+pub(super) fn evaluate_non_pbr_input_filter_with_logical(
     forwarding: &ForwardingState,
     extra: TermMatchExtra<'_>,
     flow: Option<&SessionFlow>,
@@ -643,12 +644,26 @@ pub(in crate::afxdp) fn enforce_tunnel_outer_input_filter(
 /// established enforcement site. This verdict-only walk stops packets the
 /// input filter rejects from mutating screen sketches or triggering a
 /// SYN-cookie reply first.
+#[cfg(test)]
 #[inline]
 pub(in crate::afxdp) fn input_filter_would_deny_before_screen(
     forwarding: &ForwardingState,
     packet_frame: &[u8],
     flow: Option<&SessionFlow>,
     meta: UserspaceDpMeta,
+) -> bool {
+    input_filter_would_deny_before_screen_with_logical(forwarding, packet_frame, flow, meta, None)
+}
+
+/// #20006: QinQ-aware pre-screen input-filter precheck using the caller's
+/// already-resolved logical ingress ifindex.
+#[inline]
+pub(in crate::afxdp) fn input_filter_would_deny_before_screen_with_logical(
+    forwarding: &ForwardingState,
+    packet_frame: &[u8],
+    flow: Option<&SessionFlow>,
+    meta: UserspaceDpMeta,
+    logical_ingress_override: Option<i32>,
 ) -> bool {
     let flowless = flow.is_none();
     let flowless_flow = if flowless {
@@ -659,12 +674,14 @@ pub(in crate::afxdp) fn input_filter_would_deny_before_screen(
     let Some(flow) = flow.or(flowless_flow.as_ref()) else {
         return false;
     };
-    let ingress_ifindex = resolve_ingress_logical_ifindex(
-        forwarding,
-        meta.ingress_ifindex as i32,
-        meta.ingress_vlan_id,
-    )
-    .unwrap_or(meta.ingress_ifindex as i32);
+    let ingress_ifindex = logical_ingress_override.unwrap_or_else(|| {
+        resolve_ingress_logical_ifindex(
+            forwarding,
+            meta.ingress_ifindex as i32,
+            meta.ingress_vlan_id,
+        )
+        .unwrap_or(meta.ingress_ifindex as i32)
+    });
     let is_v6 = matches!(flow.dst_ip, IpAddr::V6(_));
     let filter = if is_v6 {
         forwarding
@@ -876,23 +893,27 @@ pub(super) fn evaluate_non_pbr_input_filter_counters_cached(
 /// handles are re-captured on the (cold) miss/install path and replayed with
 /// `apply_cached_three_color_policers` on each hit — the input-filter twin
 /// of `evaluate_non_pbr_input_filter_counters_cached`.
+/// #20006: QinQ-aware cached input-policer capture using caller-resolved logical ingress.
 #[cold]
 #[inline(never)]
-pub(super) fn evaluate_non_pbr_input_filter_policers_cached(
+pub(super) fn evaluate_non_pbr_input_filter_policers_cached_with_logical(
     forwarding: &ForwardingState,
     extra: TermMatchExtra<'_>,
     flow: Option<&SessionFlow>,
     meta: UserspaceDpMeta,
+    logical_ingress_override: Option<i32>,
 ) -> crate::filter::CachedThreeColorPolicers {
     let Some(flow) = flow else {
         return crate::filter::CachedThreeColorPolicers::default();
     };
-    let ingress_ifindex = resolve_ingress_logical_ifindex(
-        forwarding,
-        meta.ingress_ifindex as i32,
-        meta.ingress_vlan_id,
-    )
-    .unwrap_or(meta.ingress_ifindex as i32);
+    let ingress_ifindex = logical_ingress_override.unwrap_or_else(|| {
+        resolve_ingress_logical_ifindex(
+            forwarding,
+            meta.ingress_ifindex as i32,
+            meta.ingress_vlan_id,
+        )
+        .unwrap_or(meta.ingress_ifindex as i32)
+    });
     let is_v6 = matches!(flow.dst_ip, IpAddr::V6(_));
     crate::filter::evaluate_interface_input_filter_policers_cached(
         &forwarding.filter_state,
@@ -2697,6 +2718,7 @@ pub(super) fn apply_lo0_filter_action(
 /// `filter input` verdict otherwise never reaches it. Run the same counted
 /// non-PBR evaluator as that path and return its verdict/log in the shape the
 /// shared terminal handler consumes.
+#[cfg(test)]
 #[cold]
 #[inline(never)]
 pub(super) fn stage11_input_filter_terminal(
@@ -2709,12 +2731,36 @@ pub(super) fn stage11_input_filter_terminal(
     // TX-selection leg, so the input policer meters inline here.
     now_ns: u64,
 ) -> Option<(crate::filter::FilterAction, Option<PendingFilterLog>)> {
+    stage11_input_filter_terminal_with_logical(
+        forwarding,
+        extra,
+        flow,
+        meta,
+        None,
+        ingress_zone_override,
+        now_ns,
+    )
+}
+
+/// #20006/#20085: QinQ-aware Stage-11 input filter evaluation using caller-resolved logical ingress.
+#[cold]
+#[inline(never)]
+pub(super) fn stage11_input_filter_terminal_with_logical(
+    forwarding: &ForwardingState,
+    extra: TermMatchExtra<'_>,
+    flow: Option<&SessionFlow>,
+    meta: UserspaceDpMeta,
+    logical_ingress_override: Option<i32>,
+    ingress_zone_override: Option<u32>,
+    now_ns: u64,
+) -> Option<(crate::filter::FilterAction, Option<PendingFilterLog>)> {
     let flow = flow?;
-    let eval = evaluate_non_pbr_input_filter(
+    let eval = evaluate_non_pbr_input_filter_with_logical(
         forwarding,
         extra,
         Some(flow),
         meta,
+        logical_ingress_override,
         ingress_zone_override,
         true,
         crate::filter::InputPolicerMeter::Inline,

@@ -3140,13 +3140,26 @@ fn screen_zone_lookup_uses_logical_ingress_ifindex_3022() {
     let flow =
         parse_session_flow_from_bytes(&frame, meta).expect("session flow from source-route SYN");
 
+    // #20302: drive the SAME production `screen_zone_roles_with_logical` +
+    // `stage_screen_check_with_roles` boundary that `poll_descriptor/mod.rs`
+    // calls, feeding the frame-resolved logical ifindex rather than the
+    // test-only `stage_screen_check` wrapper.
     let mut screen = source_route_screen();
     let mut counters = BatchCounters::default();
-    let outcome = stage_screen_check(
+    let logical_ingress = crate::afxdp::forwarding::resolve_ingress_logical_ifindex_with_frame(
+        worker_ctx.forwarding,
+        meta.ingress_ifindex as i32,
+        meta.ingress_vlan_id,
+        &frame,
+    )
+    .unwrap_or(meta.ingress_ifindex as i32);
+    assert_eq!(logical_ingress, 13, "VID-50 must resolve to logical unit 13");
+    let roles = screen_zone_roles_with_logical(&worker_ctx, logical_ingress, None, None, &screen);
+    let outcome = stage_screen_check_with_roles(
         Some(&flow),
         &frame,
         meta,
-        None,
+        roles,
         TEST_NOW_NS,
         TEST_NOW_SECS,
         &mut screen,
@@ -3156,7 +3169,7 @@ fn screen_zone_lookup_uses_logical_ingress_ifindex_3022() {
     assert!(
         matches!(outcome, StageOutcome::RecycleAndContinue),
         "the VID-50 unit (logical 13, zone lan) must resolve its OWN \
-         lan screen profile and DROP the source-route SYN (#3022); a \
+         lan screen profile and DROP the source-route SYN (#3022/#20302); a \
          physical-keyed lookup resolves zone wan (no profile) and would \
          wrongly Pass"
     );
@@ -3164,6 +3177,35 @@ fn screen_zone_lookup_uses_logical_ingress_ifindex_3022() {
         counters.screen_drops, 1,
         "exactly one screen drop must be recorded for the VID-50 unit"
     );
+
+    // Negative control (#20302): passing the raw physical parent (11) instead
+    // of logical unit (13) resolves zone wan (no screen profile) and Passes,
+    // proving the roles boundary is load-bearing.
+    let mut screen_phys = source_route_screen();
+    let mut counters_phys = BatchCounters::default();
+    let phys_roles = screen_zone_roles_with_logical(
+        &worker_ctx,
+        meta.ingress_ifindex as i32,
+        None,
+        None,
+        &screen_phys,
+    );
+    let phys_outcome = stage_screen_check_with_roles(
+        Some(&flow),
+        &frame,
+        meta,
+        phys_roles,
+        TEST_NOW_NS,
+        TEST_NOW_SECS,
+        &mut screen_phys,
+        &mut counters_phys,
+        &worker_ctx,
+    );
+    assert!(
+        matches!(phys_outcome, StageOutcome::Continue(ScreenCheckOutcome::Pass)),
+        "parent ifindex 11 is zone wan (no screen profile) so substituting physical parent passes"
+    );
+    assert_eq!(counters_phys.screen_drops, 0);
 
     // Counterfactual / non-VLAN preservation: the SAME source-route SYN
     // on the UNTAGGED reth1.0 (logical == physical == 24, zone lan) is
@@ -3179,11 +3221,20 @@ fn screen_zone_lookup_uses_logical_ingress_ifindex_3022() {
         .expect("session flow from untagged source-route SYN");
     let mut screen2 = source_route_screen();
     let mut counters2 = BatchCounters::default();
-    let outcome_untagged = stage_screen_check(
+    let logical_untagged = crate::afxdp::forwarding::resolve_ingress_logical_ifindex_with_frame(
+        worker_ctx.forwarding,
+        meta_untagged.ingress_ifindex as i32,
+        meta_untagged.ingress_vlan_id,
+        &frame_untagged,
+    )
+    .unwrap_or(meta_untagged.ingress_ifindex as i32);
+    let roles_untagged =
+        screen_zone_roles_with_logical(&worker_ctx, logical_untagged, None, None, &screen2);
+    let outcome_untagged = stage_screen_check_with_roles(
         Some(&flow_untagged),
         &frame_untagged,
         meta_untagged,
-        None,
+        roles_untagged,
         TEST_NOW_NS,
         TEST_NOW_SECS,
         &mut screen2,

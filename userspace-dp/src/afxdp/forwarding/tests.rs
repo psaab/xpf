@@ -3732,6 +3732,7 @@ fn missing_neighbor_session_metadata_preserves_fabric_ingress() {
             ingress_ifindex: 11,
             ingress_vlan_id: 50,
             ingress_nat_scope_ifindex: None,
+            logical_ingress_ifindex: None,
             fabric_ingress: true,
             decision,
             policy_result: None,

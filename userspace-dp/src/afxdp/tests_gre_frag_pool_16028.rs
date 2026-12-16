@@ -372,6 +372,7 @@ fn gre_wrong_key_head_creates_no_state_and_is_counted_16028() {
     let mut pool = GreReassembler::new();
     let now = 30_000_000_000u64;
     let before = forwarding.gre_decap_counters.reassembled_decap_refusals();
+    let before_head = forwarding.gre_decap_counters.pre_reassembly_head_refusals();
     match stage_gre_16028(
         &khead,
         frag_meta_16028(&khead, true),
@@ -392,9 +393,14 @@ fn gre_wrong_key_head_creates_no_state_and_is_counted_16028() {
         "#16028: wrong-key head must create no pool state"
     );
     assert_eq!(
+        forwarding.gre_decap_counters.pre_reassembly_head_refusals(),
+        before_head + 1,
+        "#16028/#20314: wrong-key head refusal must be counted in pre_reassembly_head_refusals"
+    );
+    assert_eq!(
         forwarding.gre_decap_counters.reassembled_decap_refusals(),
-        before + 1,
-        "#16028: wrong-key head refusal must be counted exactly once"
+        before,
+        "#20314: pre-reassembly head refusal must not bump completed-datagram reassembled_decap_refusals"
     );
 
     // Control: the CORRECT key head does create state and decaps.
@@ -465,6 +471,7 @@ fn gre_head_on_host_inbound_denied_ingress_creates_no_state_16028() {
     );
     let mut pool = GreReassembler::new();
     let before = forwarding.gre_decap_counters.reassembled_decap_refusals();
+    let before_head = forwarding.gre_decap_counters.pre_reassembly_head_refusals();
     match stage_gre_16028(&head, meta, &forwarding, &mut pool, 40_000_000_000) {
         GreDecapStage::Buffered => {}
         GreDecapStage::NotGre(_) => {
@@ -479,9 +486,14 @@ fn gre_head_on_host_inbound_denied_ingress_creates_no_state_16028() {
         "#16028: host-inbound-denied head must create no pool state"
     );
     assert_eq!(
+        forwarding.gre_decap_counters.pre_reassembly_head_refusals(),
+        before_head + 1,
+        "#16028/#20314: host-inbound-denied head refusal must be counted in pre_reassembly_head_refusals"
+    );
+    assert_eq!(
         forwarding.gre_decap_counters.reassembled_decap_refusals(),
-        before + 1,
-        "#16028: host-inbound-denied head refusal must be counted"
+        before,
+        "#20314: host-inbound-denied head must not bump reassembled_decap_refusals"
     );
 }
 
@@ -619,6 +631,7 @@ fn gre_head_key_beyond_declared_length_not_read_16028() {
     let meta = frag_meta_16028(&shrunk, true);
     let mut pool = GreReassembler::new();
     let before = forwarding.gre_decap_counters.reassembled_decap_refusals();
+    let before_head = forwarding.gre_decap_counters.pre_reassembly_head_refusals();
     match stage_gre_16028(&shrunk, meta, &forwarding, &mut pool, 60_000_000_000) {
         GreDecapStage::Buffered => {}
         GreDecapStage::Decapped(..) => {
@@ -633,9 +646,14 @@ fn gre_head_key_beyond_declared_length_not_read_16028() {
         "fold(1): no state from beyond-declared Key read"
     );
     assert_eq!(
+        forwarding.gre_decap_counters.pre_reassembly_head_refusals(),
+        before_head + 1,
+        "fold(1)/#20314: pre-reassembly head refusal counted once"
+    );
+    assert_eq!(
         forwarding.gre_decap_counters.reassembled_decap_refusals(),
-        before + 1,
-        "fold(1): refusal counted once"
+        before,
+        "fold(1)/#20314: pre-reassembly refusal must not bump completed-datagram counter"
     );
 }
 
@@ -817,6 +835,7 @@ fn split_key_head_against_unkeyed_endpoint_creates_no_state_16028() {
     let mut pool = GreReassembler::new();
     let now = 80_000_000_000u64;
     let before = forwarding.gre_decap_counters.reassembled_decap_refusals();
+    let before_head = forwarding.gre_decap_counters.pre_reassembly_head_refusals();
     match stage_gre_16028(
         &shead,
         frag_meta_16028(&shead, true),
@@ -837,9 +856,14 @@ fn split_key_head_against_unkeyed_endpoint_creates_no_state_16028() {
         "fold2: K-present split head against unkeyed endpoint must create NO state (matcher can never accept K-present for key 0)"
     );
     assert_eq!(
+        forwarding.gre_decap_counters.pre_reassembly_head_refusals(),
+        before_head + 1,
+        "fold2/#20314: split-Key head refusal counted in pre_reassembly_head_refusals"
+    );
+    assert_eq!(
         forwarding.gre_decap_counters.reassembled_decap_refusals(),
-        before + 1,
-        "fold2: split-Key refusal counted exactly once at the head"
+        before,
+        "fold2/#20314: pre-reassembly split-Key head must not bump reassembled_decap_refusals"
     );
     // Tail afterwards: consult-only, still no state, no completion.
     match stage_gre_16028(

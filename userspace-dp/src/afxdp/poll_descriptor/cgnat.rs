@@ -139,6 +139,8 @@ pub(in crate::afxdp) fn compose_hairpin_source_nat(
 }
 
 /// Apply RFC 4787 hairpin SNAT composition when `hairpin_pool_rule_idx` is set.
+/// Stamps `source_nat_static = Some(false)` when hairpin SNAT allocates the
+/// dynamic pool rewrite so stale-session revalidation preserves provenance (#20072).
 #[allow(clippy::too_many_arguments)]
 pub(in crate::afxdp) fn apply_hairpin_source_nat_if_needed(
     forwarding: &ForwardingState,
@@ -146,6 +148,7 @@ pub(in crate::afxdp) fn apply_hairpin_source_nat_if_needed(
     decision: &mut SessionDecision,
     source_nat_release_key: &mut Option<SessionKey>,
     source_nat_counter: &mut Option<Arc<crate::nat::NatRuleCounter>>,
+    source_nat_static: &mut Option<bool>,
     nat_match_flow: &SessionFlow,
     now_ns: u64,
     worker_id: u32,
@@ -153,6 +156,7 @@ pub(in crate::afxdp) fn apply_hairpin_source_nat_if_needed(
     let Some(hp_idx) = hairpin_pool_rule_idx else {
         return Ok(());
     };
+    let had_src_rewrite = decision.nat.rewrite_src.is_some();
     let (hp_dec, hp_rel, hp_counter) = compose_hairpin_source_nat(
         forwarding,
         hp_idx,
@@ -162,6 +166,9 @@ pub(in crate::afxdp) fn apply_hairpin_source_nat_if_needed(
         worker_id,
     )?;
     *decision = hp_dec;
+    if !had_src_rewrite && decision.nat.rewrite_src.is_some() && source_nat_static.is_none() {
+        *source_nat_static = Some(false);
+    }
     if hp_rel.is_some() && source_nat_release_key.is_none() {
         *source_nat_release_key = hp_rel;
     }
@@ -169,6 +176,156 @@ pub(in crate::afxdp) fn apply_hairpin_source_nat_if_needed(
         *source_nat_counter = hp_counter;
     }
     Ok(())
+}
+
+/// #20072: revalidate automatic RFC 4787 hairpin source NAT against the live
+/// pool rule `hp_idx` during stale-session revalidation.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn revalidate_hairpin_source_nat(
+    forwarding: &ForwardingState,
+    hp_idx: usize,
+    scope: &crate::nat::NatScopeCtx<'_>,
+    from_zone: &str,
+    to_zone: &str,
+    forward_key: &SessionKey,
+    source_nat_dst: IpAddr,
+    source_nat_dport: u16,
+    nat: crate::nat::NatDecision,
+    translated_src: IpAddr,
+    effective_mode: crate::nat::RevalidationReserveMode,
+    now_ns: u64,
+) -> crate::nat::SourceNatRevalidationOutcome {
+    let Some(hp_rule) = forwarding.source_nat_rules.get(hp_idx) else {
+        return crate::nat::SourceNatRevalidationOutcome::GeometryMismatch;
+    };
+    crate::nat::revalidate_and_reserve_hairpin_source_nat_rule(
+        &forwarding.iface_nat_allocators,
+        hp_rule,
+        scope,
+        from_zone,
+        to_zone,
+        forward_key.src_ip,
+        source_nat_dst,
+        forward_key.protocol,
+        forward_key.src_port,
+        source_nat_dport,
+        forward_key.routing_domain,
+        nat.source_nat_icmp,
+        translated_src,
+        nat.rewrite_src_port,
+        effective_mode,
+        now_ns,
+    )
+}
+
+/// #14315/#20072: tri-state outcome for read-only persistent-NAT / PCP
+/// destination revalidation, mirroring `prerouting_dnat.rs` so `Denied` fails
+/// closed without falling through to dynamic DNAT or `lookup_automatic_hairpin`,
+/// and subscriber-side persistent-NAT/PCP hairpin carries its owning pool index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PersistentNatRevalOutcome {
+    Miss,
+    Denied,
+    Permitted(NatDecision, Option<usize>),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn persistent_nat_destination_for_revalidation(
+    forwarding: &ForwardingState,
+    forward_key: &SessionKey,
+    now_ns: u64,
+    ingress_zone: &str,
+    ingress_ifname: &str,
+    ingress_routing_instance: &str,
+    internal_zone: &str,
+    scope_ambiguous: bool,
+) -> PersistentNatRevalOutcome {
+    let mut persistent_dnat: Option<NatDecision> = None;
+    let mut matched_rule_idx: Option<usize> = None;
+    let mut denied = false;
+    for (rule_idx, rule) in forwarding.source_nat_rules.iter().enumerate() {
+        if !rule.pool_mode || (!rule.persistent_nat && !rule.pool_allocator.has_pcp_pins()) {
+            continue;
+        }
+        let pool_contains_target = match forward_key.dst_ip {
+            IpAddr::V4(ip) => rule.pool_index_v4.contains_key(&ip),
+            IpAddr::V6(ip) => rule.pool_index_v6.contains_key(&ip),
+        };
+        if !pool_contains_target {
+            continue;
+        }
+        let arrival_scope = crate::nat::NatScopeCtx {
+            ingress_ifname,
+            ingress_routing_instance,
+            ..crate::nat::NatScopeCtx::default()
+        };
+        let packet_from_zone: &str = if !internal_zone.is_empty() {
+            internal_zone
+        } else if rule.from_zone.is_empty() {
+            ingress_zone
+        } else {
+            &rule.from_zone
+        };
+        match rule.pool_allocator.persistent_inbound_lookup_for_rule(
+            forward_key.protocol,
+            forward_key.dst_ip,
+            forward_key.dst_port,
+            forward_key.src_ip,
+            forward_key.src_port,
+            now_ns,
+            rule,
+            ingress_zone,
+            packet_from_zone,
+            ingress_zone,
+            &arrival_scope,
+        ) {
+            crate::nat::PersistentInbound::Miss => {}
+            crate::nat::PersistentInbound::Denied => {
+                denied = true;
+            }
+            crate::nat::PersistentInbound::Permitted {
+                internal_ip,
+                internal_port,
+                address_only,
+                lease_key: _,
+            } => {
+                let candidate = NatDecision {
+                    rewrite_dst: Some(internal_ip),
+                    rewrite_dst_port: (!address_only).then_some(internal_port),
+                    ..NatDecision::default()
+                };
+                if persistent_dnat.is_some_and(|previous| previous != candidate) {
+                    return PersistentNatRevalOutcome::Denied;
+                }
+                if persistent_dnat.is_none() {
+                    matched_rule_idx = Some(rule_idx);
+                }
+                persistent_dnat = Some(candidate);
+            }
+        }
+    }
+    if denied {
+        return PersistentNatRevalOutcome::Denied;
+    }
+    let Some(decision) = persistent_dnat else {
+        return PersistentNatRevalOutcome::Miss;
+    };
+    let hairpin_idx = if !scope_ambiguous
+        && let Some(r_idx) = matched_rule_idx
+        && let Some(rule) = forwarding.source_nat_rules.get(r_idx)
+        && decision.rewrite_dst != Some(forward_key.src_ip)
+        && rule.matches_hairpin_subscriber_ingress(
+            ingress_zone,
+            ingress_ifname,
+            ingress_routing_instance,
+            forward_key.src_ip,
+        )
+    {
+        Some(r_idx)
+    } else {
+        None
+    };
+    PersistentNatRevalOutcome::Permitted(decision, hairpin_idx)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -307,14 +464,33 @@ fn native_table_for_ingress<'a>(
 ///   resolving in its pool VRF lands on an egress that satisfies the rule's
 ///   `to`-scope.
 /// Zero heap allocation.
-pub(in crate::afxdp) fn cross_vrf_pool_table_override<'a>(
+#[inline]
+fn pool_table_install_stamp(
+    _forwarding: &ForwardingState,
+    pool_routing_instance: &str,
+    _pool_table: &str,
+) -> (u32, u32) {
+    if pool_routing_instance.is_empty()
+        || pool_routing_instance == "default"
+        || pool_routing_instance == "main"
+        || pool_routing_instance == crate::nat::NAT_DEFAULT_ROUTING_INSTANCE_WIRE
+    {
+        return (0, 0);
+    }
+    crate::session::install_table_identity(pool_routing_instance)
+}
+
+/// #20070/#20071: resolve cross-VRF pool FIB table override AND its install-table
+/// `(domain, check)` stamp so re-resolution preserves the pool routing-instance
+/// table across forwarding-generation bumps and HA refreshes. Zero heap allocation.
+pub(in crate::afxdp) fn cross_vrf_pool_table_override_with_stamp<'a>(
     forwarding: &'a ForwardingState,
     flow: &SessionFlow,
     ingress_zone: &str,
     ingress_ifname: &str,
     ingress_ri: &str,
     target_ip: IpAddr,
-) -> Option<&'a str> {
+) -> Option<(&'a str, (u32, u32))> {
     if !forwarding
         .source_nat_rules
         .iter()
@@ -344,7 +520,12 @@ pub(in crate::afxdp) fn cross_vrf_pool_table_override<'a>(
             if rule.off || !rule.pool_mode || rule.pool_failure.is_some() {
                 return None;
             }
-            return rule.pool_routing_table_for(target_ip);
+            return rule.pool_routing_table_for(target_ip).map(|tbl| {
+                (
+                    tbl,
+                    pool_table_install_stamp(forwarding, &rule.pool_routing_instance, tbl),
+                )
+            });
         }
         let native = *native_egress.get_or_insert_with(|| {
             match native_table_for_ingress(forwarding, flow, ingress_ri, target_ip) {
@@ -365,7 +546,12 @@ pub(in crate::afxdp) fn cross_vrf_pool_table_override<'a>(
                 if rule.off || !rule.pool_mode || rule.pool_failure.is_some() {
                     return None;
                 }
-                return rule.pool_routing_table_for(target_ip);
+                return rule.pool_routing_table_for(target_ip).map(|tbl| {
+                    (
+                        tbl,
+                        pool_table_install_stamp(forwarding, &rule.pool_routing_instance, tbl),
+                    )
+                });
             }
             EgressScopeLookup::TerminalOrNonForwarding => {
                 // Native FIB matched a terminal Discard/Reject/Local route:
@@ -387,11 +573,33 @@ pub(in crate::afxdp) fn cross_vrf_pool_table_override<'a>(
             resolve_egress_scope_in_table(forwarding, flow, target_ip, Some(pool_table))
         {
             if rule.matches_to_scope(pz, pif, pcfg, pri) {
-                return Some(pool_table);
+                let stamp =
+                    pool_table_install_stamp(forwarding, &rule.pool_routing_instance, pool_table);
+                return Some((pool_table, stamp));
             }
         }
     }
     None
+}
+
+#[cfg(test)]
+pub(in crate::afxdp) fn cross_vrf_pool_table_override<'a>(
+    forwarding: &'a ForwardingState,
+    flow: &SessionFlow,
+    ingress_zone: &str,
+    ingress_ifname: &str,
+    ingress_ri: &str,
+    target_ip: IpAddr,
+) -> Option<&'a str> {
+    cross_vrf_pool_table_override_with_stamp(
+        forwarding,
+        flow,
+        ingress_zone,
+        ingress_ifname,
+        ingress_ri,
+        target_ip,
+    )
+    .map(|(tbl, _)| tbl)
 }
 
 #[cfg(test)]

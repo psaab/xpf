@@ -53,6 +53,12 @@ mod forwarding_groups_stage_tests;
 mod dpi_fwdgrp_wave2_tests;
 #[cfg(test)]
 mod c2_w3_regressions_tests;
+#[cfg(test)]
+mod c2_w3_qinq_trace_tests;
+#[cfg(test)]
+mod c2_w3_nat_reval_tests;
+#[cfg(test)]
+mod c2_w3_review_regressions_tests;
 
 mod lb_stage;
 pub(in crate::afxdp) mod observability;
@@ -154,18 +160,24 @@ use session_admission::{
     should_validate_tcp_closing_seq, strict_syn_check_drops_new_flow_tunnel_with_payload,
     strict_syn_check_drops_pre_handshake_data, transit_admission_verdict, transit_class_verdict,
 };
+#[cfg(test)]
+pub(in crate::afxdp) use session_hit_authority::apply_adopted_hit_authority;
+#[cfg(test)]
+use session_hit_authority::session_hit_authority;
 use session_hit_authority::{
-    ForeignHitVerdict, HitAuthority, HitPolicyDeny, OwnerHitIcmpVerdict, foreign_hit_verdict,
-    owner_hit_icmp_verdict, session_hit_authority,
+    ForeignHitVerdict, HitAuthority, HitPolicyDeny, OwnerHitIcmpVerdict,
+    apply_adopted_hit_authority_with_logical, foreign_hit_verdict, owner_hit_icmp_verdict,
+    session_hit_authority_with_logical,
 };
 
 use super::poll_stages::{
     FabricIngressOutcome, IpsecPassthroughOutcome, ScreenCheckOutcome, StageOutcome,
-    SynCookieAckOutcome, ike_host_inbound_gate_context_with_ambiguous,
+    SynCookieAckOutcome, ike_host_inbound_gate_context_with_ambiguous_and_logical,
     reinject_ipsec_passthrough, screen_zone_roles_with_logical,
-    stage_classify_fabric_ingress_with_overlay, stage_ipsec_passthrough_check_with_scope,
+    stage_classify_fabric_ingress_with_overlay,
+    stage_ipsec_passthrough_check_with_scope_and_logical,
     stage_link_layer_classify_with_logical, stage_native_gre_decap, stage_parse_flow_and_learn,
-    stage_screen_check_with_roles, stage_screen_syn_cookie_ack_on_session_miss_with_ambiguous,
+    stage_screen_check_with_roles, stage_screen_syn_cookie_ack_on_session_miss_with_logical,
     stage_wg_decap,
 };
 use super::*;
@@ -697,23 +709,28 @@ use prerouting_scope::{
 };
 pub(in crate::afxdp) use prerouting_dnat::PreroutingDnatVerdict as PreroutingDnatVerdictForStage11;
 pub(in crate::afxdp) use prerouting_dnat::prerouting_dnat_verdict_peek as prerouting_dnat_verdict_peek_for_poll_stages;
+#[cfg(test)]
 pub(in crate::afxdp) use prerouting_scope::prerouting_ingress_scope as prerouting_ingress_scope_for_poll_stages;
-pub(in crate::afxdp) use prerouting_scope::prerouting_ingress_scope_ambiguous as prerouting_ingress_scope_ambiguous_for_poll_stages;
+pub(in crate::afxdp) use prerouting_scope::prerouting_ingress_scope_ambiguous_with_logical as prerouting_ingress_scope_ambiguous_with_logical_for_poll_stages;
+pub(in crate::afxdp) use prerouting_scope::prerouting_ingress_scope_with_logical as prerouting_ingress_scope_with_logical_for_poll_stages;
 use reject_reply::{deny_reply_and_emit, enqueue_filter_reject_reply, enqueue_session_miss_rst};
 use resolver_enqueue::{
     claim_window_attempt, note_kernel_probe, probe_throttled,
     try_enqueue_resolver_with_priority,
 };
 
+#[cfg(test)]
+use hit_policy::meter_miss_local_input_policers;
+use hit_policy::meter_miss_local_input_policers_with_logical;
 use filter::{
     NonPbrInputFilterEval, SessionHitInputFilterEval,
     apply_lo0_filter_action, collect_revoked_flow_cache_keys, emit_input_filter_log_match,
-    evaluate_input_filter_on_session_hit_with_logical, evaluate_non_pbr_input_filter,
-    evaluate_non_pbr_input_filter_counters_cached_with_logical,
-    evaluate_non_pbr_input_filter_policers_cached, filter_terminal,
-    host_inbound_gated_lo0_action, input_filter_would_deny_before_screen,
-    lo0_action_for_solicited_reply, policer_drop_action,
-    revalidate_static_pbr_route_on_session_hit, stage11_input_filter_terminal,
+    evaluate_input_filter_on_session_hit_with_logical, evaluate_non_pbr_input_filter_with_logical,
+    evaluate_non_pbr_input_filter_counters_cached_with_logical, filter_terminal,
+    host_inbound_gated_lo0_action, input_filter_would_deny_before_screen_with_logical,
+    lo0_action_for_solicited_reply,
+    policer_drop_action, revalidate_static_pbr_route_on_session_hit,
+    stage11_input_filter_terminal_with_logical,
 };
 use policy_revalidation::{
     revalidate_zone_policy_on_session_hit_with_demotion_window,
@@ -2287,11 +2304,12 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     .raw_zone
                     .is_some_and(|(_, name)| screen.zone_has_screen_state(name))
                     || screen_roles.claimed_zone.is_some())
-                    && input_filter_would_deny_before_screen(
+                    && input_filter_would_deny_before_screen_with_logical(
                         worker_ctx.forwarding,
                         packet_frame,
                         flow.as_ref(),
                         meta,
+                        Some(logical_ingress_ifindex),
                     );
                 // #946 Phase 1 stage 10: screen / IDS slow-path.
                 // Filter-denied packets continue to their ordinary filter
@@ -2381,16 +2399,26 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         mpls_vrf_disposition.as_ref().map(|(_, d)| *d)
                                     })
                                     .unwrap_or_else(|| {
-                                        crate::afxdp::forwarding::ingress_routing_domain(
-                                            worker_ctx.forwarding,
-                                            meta.ingress_ifindex as i32,
-                                            meta.ingress_vlan_id,
-                                            if packet_fabric_ingress {
-                                                ingress_zone_override
-                                            } else {
-                                                None
-                                            },
-                                        )
+                                        // #20086: match stage-9b flow domain derivation on QinQ
+                                        // VRF units and ambiguous fabric arrivals so first and
+                                        // later fragments share one overlap-tracker domain key.
+                                        let fabric_zone = if packet_fabric_ingress {
+                                            ingress_zone_override.or(ambiguous_zone)
+                                        } else {
+                                            None
+                                        };
+                                        if fabric_zone.is_none()
+                                            && owned_packet_frame.is_none()
+                                            && let Some(memo) = native_ingress_memo
+                                        {
+                                            memo.base_routing_domain
+                                        } else {
+                                            crate::afxdp::forwarding::ingress_routing_domain_with_logical(
+                                                worker_ctx.forwarding,
+                                                logical_ingress_ifindex,
+                                                fabric_zone,
+                                            )
+                                        }
                                     });
                                 okey.ingress_zone = frag_ingress_zone_with_qinq(
                                     worker_ctx.forwarding,
@@ -2538,10 +2566,11 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     }
                     _ => None,
                 };
-                match stage_ipsec_passthrough_check_with_scope(
+                match stage_ipsec_passthrough_check_with_scope_and_logical(
                     flow.as_ref(),
                     stage11_packet_frame,
                     meta,
+                    qinq_logical_override,
                     ingress_zone_override,
                     ambiguous_zone,
                     ambiguous_scope_ifindex,
@@ -2554,7 +2583,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     IpsecPassthroughOutcome::NotClaimed => {}
                     IpsecPassthroughOutcome::Passthrough => {
                         if let Some(flow) = flow.as_ref() {
-                            let (action, log) = stage11_input_filter_terminal(
+                            let (action, log) = stage11_input_filter_terminal_with_logical(
                                 worker_ctx.forwarding,
                                 crate::afxdp::frame::term_match_extra_from_frame(
                                     stage11_packet_frame,
@@ -2562,6 +2591,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 ),
                                 Some(flow),
                                 meta,
+                                Some(logical_ingress_ifindex),
                                 ingress_zone_override.or(ambiguous_zone),
                                 now_ns,
                             )
@@ -2856,9 +2886,10 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             // initiation, resolved exactly as Stage 11
                             // resolves its match key.
                             let (_seed_logical, seed_zone_id, _seed_override) =
-                                ike_host_inbound_gate_context_with_ambiguous(
+                                ike_host_inbound_gate_context_with_ambiguous_and_logical(
                                     flow,
                                     meta,
+                                    qinq_logical_override,
                                     ingress_zone_override,
                                     ambiguous_zone,
                                     now_secs,
@@ -2886,9 +2917,10 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         // here: the outlet arm above continued on None.
                         if let Some(flow) = flow.as_ref() {
                             let (ingress_logical, from_zone_id, ingress_zone_override) =
-                                ike_host_inbound_gate_context_with_ambiguous(
+                                ike_host_inbound_gate_context_with_ambiguous_and_logical(
                                     flow,
                                     meta,
+                                    qinq_logical_override,
                                     ingress_zone_override,
                                     ambiguous_zone,
                                     now_secs,
@@ -3415,6 +3447,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     .map(|flow| ResolutionDebug::from_flow(meta.ingress_ifindex as i32, flow));
                 let mut session_ingress_zone: Option<u32> = None;
                 let mut session_hit_may_revoke = false;
+                let mut session_hit_is_owner = false;
                 // #19226: Owner session-hit mutations (`replay_owner_hit`,
                 // BPF conntrack timeout restamp, and #15947 `note_tcp_seq_scaled`)
                 // are deferred until the packet clears every terminal drop gate
@@ -3621,11 +3654,12 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     )
                     .filter(|candidate| {
                         matches!(
-                            session_hit_authority(
+                            session_hit_authority_with_logical(
                                 worker_ctx.forwarding,
                                 &candidate.metadata,
                                 candidate.origin,
                                 meta,
+                                qinq_logical_override,
                                 fabric_ingress_for_session,
                                 fabric_arrival_zone,
                             ),
@@ -3903,11 +3937,12 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         // moved (#9384). An unstamped overlay has no foreign
                         // arrival zone and remains an owner; #11064 still
                         // checks its packet's ICMP type/code below.
-                        let (foreign_arrival_zone, may_revoke) = match session_hit_authority(
+                        let (foreign_arrival_zone, may_revoke) = match session_hit_authority_with_logical(
                             worker_ctx.forwarding,
                             &resolved.metadata,
                             resolved.origin,
                             meta,
+                            qinq_logical_override,
                             fabric_ingress_for_session,
                             fabric_arrival_zone,
                         ) {
@@ -4259,6 +4294,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         }
                         session_ingress_zone = Some(resolved.metadata.ingress_zone);
                         session_hit_may_revoke = may_revoke;
+                        session_hit_is_owner = foreign_arrival_zone.is_none();
                         // #12865: session-hit packets credit the session's
                         // admitted egress zone (a FabricRedirect resolution
                         // here would otherwise credit the transport).
@@ -4834,7 +4870,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             // (a degenerate third key under pure SNAT/DNAT, a
                             // self-identical elision under combined SNAT+DNAT).
                             if let Some(canonical_key) = revocation.canonical_key.as_ref() {
-                                delete_terminal_filtered_session_with_options(
+                                delete_terminal_filtered_session_with_options_and_id(
                                     sessions,
                                     binding.bpf_maps.session_map.handle(),
                                     crate::afxdp::session_glue::SharedSessionRefs {
@@ -4858,6 +4894,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     revocation.origin,
                                     worker_id,
                                     revocation.allocation_conflict,
+                                    revocation.shared_session_id,
                                 );
                                 collect_revoked_flow_cache_keys(
                                     &resolved.key,
@@ -5677,7 +5714,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             // RST invalidation gate, suppress flow-cache seeding
                             // on foreign-stamped arrivals, and gate the #19175
                             // reverse-synthesis close replay on Owner authority.
-                            apply_adopted_hit_authority(
+                            session_hit_is_owner = apply_adopted_hit_authority_with_logical(
                                 worker_ctx.forwarding,
                                 resolved.key,
                                 &resolved.metadata,
@@ -5685,6 +5722,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 resolved.created,
                                 resolved.authority_deferred,
                                 meta,
+                                qinq_logical_override,
                                 fabric_ingress_for_session,
                                 fabric_arrival_zone,
                                 &mut session_hit_may_revoke,
@@ -5696,10 +5734,11 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         telemetry.counters.session_misses += 1;
                         dbg_count!(telemetry.dbg.session_miss += 1);
                         if !input_filter_denied_before_screens {
-                            match stage_screen_syn_cookie_ack_on_session_miss_with_ambiguous(
+                            match stage_screen_syn_cookie_ack_on_session_miss_with_logical(
                                 Some(flow),
                                 packet_frame,
                                 meta,
+                                logical_ingress_ifindex,
                                 ingress_zone_override,
                                 ambiguous_zone,
                                 now_ns,
@@ -6123,7 +6162,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 policer_drop: false,
                             }
                         } else {
-                            evaluate_non_pbr_input_filter(
+                            evaluate_non_pbr_input_filter_with_logical(
                                 worker_ctx.forwarding,
                                 crate::afxdp::frame::term_match_extra_from_frame(
                                     packet_frame,
@@ -6131,6 +6170,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 ),
                                 Some(flow),
                                 meta,
+                                Some(logical_ingress_ifindex),
                                 ingress_zone_override,
                                 true,
                                 // #14120: the disposition is not resolved
@@ -6283,6 +6323,9 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 (out.route_override, out.pbr_matched)
                             }
                         };
+                        let mpls_vrf_applied = !pbr_matched
+                            && !matches!(route_override, RouteOverride::Drop)
+                            && mpls_vrf_disposition.is_some();
                         let route_override = crate::afxdp::mpls_stage::apply_mpls_vrf_fallback(
                             route_override,
                             pbr_matched,
@@ -6322,30 +6365,34 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             RouteOverride::None => (None, None),
                         };
                         observability::PollBatchObs::trace_input_filter_pass(&mut pkt_trace);
-                        // #19581: enforce source-NAT pool `routing-instance <vrf>`
-                        // cross-VRF egress FIB lookup when no explicit PBR override
-                        // already selected a table (zero heap allocation via Cow::Borrowed).
-                        let route_table_override: Option<std::borrow::Cow<'_, str>> =
-                            route_table_override
-                                .map(std::borrow::Cow::Owned)
-                                .or_else(|| {
-                                    if pre_routing_dnat.is_none()
-                                        && nptv6_inbound.is_none()
-                                        && nat64_match.is_none()
-                                    {
-                                        cgnat::cross_vrf_pool_table_override(
-                                            worker_ctx.forwarding,
-                                            flow,
-                                            ingress_zone_name,
-                                            ingress_ifname_dnat,
-                                            ingress_ri_dnat,
-                                            effective_resolution_target,
-                                        )
-                                        .map(std::borrow::Cow::Borrowed)
-                                    } else {
-                                        None
-                                    }
-                                });
+                        // #19581/#20070/#20071: enforce source-NAT pool `routing-instance <vrf>`
+                        // cross-VRF egress FIB lookup whenever no explicit PBR term or MPLS VRF
+                        // disposition selected the table (even if the subscriber interface sits
+                        // in its own native VRF!), and stamp the pool table's `(domain, check)`
+                        // onto `pbr_install_table` so stale re-resolution preserves the pool VRF.
+                        let (route_table_override, pbr_install_table) =
+                            if !pbr_matched
+                                && !mpls_vrf_applied
+                                && pre_routing_dnat.is_none()
+                                && nptv6_inbound.is_none()
+                                && nat64_match.is_none()
+                                && let Some((pool_table, pool_stamp)) =
+                                    cgnat::cross_vrf_pool_table_override_with_stamp(
+                                        worker_ctx.forwarding,
+                                        flow,
+                                        ingress_zone_name,
+                                        ingress_ifname_dnat,
+                                        ingress_ri_dnat,
+                                        effective_resolution_target,
+                                    )
+                            {
+                                (Some(std::borrow::Cow::Borrowed(pool_table)), Some(pool_stamp))
+                            } else {
+                                (
+                                    route_table_override.map(std::borrow::Cow::Owned),
+                                    pbr_install_table,
+                                )
+                            };
 
                         // #9752: report which arm produced the resolution — only
                         // the table arm consults a route table (the override or
@@ -6898,11 +6945,12 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             if !tunnel_outer_filter_charged
                                 && miss_input_policer_gate_covers(final_resolution.disposition)
                             {
-                                let (verdict, policers) = meter_miss_local_input_policers(
+                                let (verdict, policers) = meter_miss_local_input_policers_with_logical(
                                     worker_ctx.forwarding,
                                     packet_frame,
                                     flow,
                                     meta,
+                                    Some(logical_ingress_ifindex),
                                     now_ns,
                                 );
                                 miss_local_input_policers = policers;
@@ -8417,6 +8465,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                 &mut decision,
                                                 &mut source_nat_release_key,
                                                 &mut source_nat_counter,
+                                                &mut source_nat_static,
                                                 &nat_match_flow,
                                                 now_ns,
                                                 worker_id,
@@ -8954,6 +9003,9 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                 ingress_ifindex: meta.ingress_ifindex,
                                                 ingress_vlan_id: meta.ingress_vlan_id,
                                                 ingress_nat_scope_ifindex,
+                                                logical_ingress_ifindex: Some(
+                                                    logical_ingress_ifindex,
+                                                ),
                                                 fabric_ingress,
                                                 decision,
                                                 policy_result: Some(policy_result),
@@ -10375,11 +10427,12 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             } else {
                                 crate::filter::InputPolicerMeter::DeferToTxSelection
                             };
-                            evaluate_non_pbr_input_filter(
+                            evaluate_non_pbr_input_filter_with_logical(
                                 worker_ctx.forwarding,
                                 extra,
                                 Some(l3_flow),
                                 meta,
+                                Some(logical_ingress_ifindex),
                                 ingress_zone_override,
                                 // #2620 counter ownership: the routing evaluator
                                 // below owns the Accept/defer exit count.
@@ -10508,15 +10561,9 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         && hit.resolution.disposition == ForwardingDisposition::LocalDelivery
                     {
                         if let Some(l3_flow) = hit_l3_ctx.as_ref() {
-                            let ingress_logical = resolve_ingress_logical_ifindex(
-                                worker_ctx.forwarding,
-                                meta.ingress_ifindex as i32,
-                                meta.ingress_vlan_id,
-                            )
-                            .unwrap_or(meta.ingress_ifindex as i32);
                             let (action, pending_log) = lo0_action_for_solicited_reply(
                                 worker_ctx.forwarding,
-                                ingress_logical,
+                                logical_ingress_ifindex,
                                 crate::afxdp::frame::term_match_extra_from_frame(
                                     packet_frame,
                                     meta,
@@ -10638,11 +10685,12 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 meta,
                             );
                             extra.ports_unknown = true;
-                            evaluate_non_pbr_input_filter(
+                            evaluate_non_pbr_input_filter_with_logical(
                                 worker_ctx.forwarding,
                                 extra,
                                 Some(l3_flow),
                                 meta,
+                                Some(logical_ingress_ifindex),
                                 ingress_zone_override,
                                 true,
                                 crate::filter::InputPolicerMeter::DeferToTxSelection,
@@ -11644,15 +11692,9 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     if final_resolution.disposition == ForwardingDisposition::LocalDelivery
                         && let Some(l3_flow) = policy_l3_ctx.as_ref()
                     {
-                        let ingress_logical = resolve_ingress_logical_ifindex(
-                            worker_ctx.forwarding,
-                            meta.ingress_ifindex as i32,
-                            meta.ingress_vlan_id,
-                        )
-                        .unwrap_or(meta.ingress_ifindex as i32);
                         let from_zone_id = zone_pair_ids_for_flow_with_override(
                             worker_ctx.forwarding,
-                            ingress_logical,
+                            logical_ingress_ifindex,
                             ingress_zone_override,
                             final_resolution.egress_ifindex,
                         )
@@ -11667,10 +11709,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             l3_flow,
                             flowless_nat,
                             meta,
-                            // #3609: the host-inbound override map is keyed by
-                            // the LOGICAL unit ifindex; pass the resolved value,
-                            // not the raw physical bind port.
-                            ingress_logical,
+                            // #3609/#20006: thread the frame-resolved QinQ logical unit.
+                            logical_ingress_ifindex,
                             from_zone_id,
                             ingress_zone_override,
                             meta.pkt_len as u64,
@@ -11702,7 +11742,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                 packet_frame,
                                                 l3,
                                                 ingress_nat_scope_ifindex
-                                                    .unwrap_or(ingress_logical),
+                                                    .unwrap_or(logical_ingress_ifindex),
                                                 now_ns,
                                             ) == crate::afxdp::frame::WgPtbOutcome::Learned
                                         })
@@ -12029,23 +12069,9 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     binding.scratch.scratch_recycle.push(desc.addr);
                     continue;
                 }
-                obs_batch.trace_decision(
-                    &mut pkt_trace,
-                    &decision,
-                    flow.as_ref(),
-                    sessions,
-                    trace_session_hit,
-                    trace_policy,
-                );
-                // #10683: apply the immutable selector fence only to transit
-                // candidates, before overlap/session/egress accounting. It is
-                // intentionally independent of the kernel SA monitor.
-                // #12904: for the flow-backed ForwardCandidate miss this is
-                // now a BACKSTOP — the pre-publication gates above (before
-                // NAT allocation and again after it) already refused fenced
-                // traffic. This tail site remains the gate for FabricRedirect,
-                // flowless, and fragment-consult paths that never pass
-                // through the install-time gates.
+                // #20049: slow-path terminal trace commit is deferred until
+                // after the IPsec fence, fabric TTL expiry, overlap, output
+                // filter / CoS, and MissingNeighbor buffer gates below.
                 let bindless_selector_match = matches!(
                     decision.resolution.disposition,
                     ForwardingDisposition::ForwardCandidate | ForwardingDisposition::FabricRedirect
@@ -12058,33 +12084,35 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             .matches_with_nat(source, destination, decision.nat)
                     });
                 if bindless_selector_match {
+                    obs_batch.trace_decision_drop(
+                        &mut pkt_trace,
+                        &decision,
+                        flow.as_ref(),
+                        sessions,
+                        trace_session_hit,
+                        trace_policy,
+                        crate::afxdp::trace::TraceDropReason::PolicyDeny,
+                    );
                     dbg_count!(telemetry.dbg.policy_deny += 1);
                     telemetry.counters.record_transit_ipsec_fence_drop();
                     binding.scratch.scratch_recycle.push(desc.addr);
                     continue;
                 }
-                // #18174: a transit packet this node hands to the fabric peer
-                // (split RGs: the egress RG is peer-owned) is still routed by
-                // THIS node — the redirecting node is the hop. The fabric
-                // build decrements TTL / hop limit and refuses a packet that
-                // would expire (`fabric_redirect_build_failed`), and the peer
-                // skips the decrement on fabric ingress, so before this check
-                // nobody answered an expiring probe: traceroute/mtr hop 1 read
-                // `???` whenever the LAN RG and the WAN RG sat on different
-                // nodes (live on tcp, fw1 `fabric_redirect_unsendable_drops`
-                // = every TTL-1 probe). The session-hit and session-miss TE
-                // sites above only cover `ForwardCandidate`; the flow-cache
-                // hit path already covers `FabricRedirect` (#3779). Answer
-                // here, from the ingress unit this node owns, exactly as a
-                // local forward would; a suppressed reply drops the packet.
-                // A fabric arrival is never re-redirected and never decrements
-                // here, and an injected record keeps its TX-pool ownership.
                 if decision.resolution.disposition == ForwardingDisposition::FabricRedirect
                     && !is_injected
                     && (meta.meta_flags & FABRIC_INGRESS_FLAG) == 0
                     && let Some(flow) = flow.as_ref()
                     && matches!(packet_ttl_would_expire(packet_frame, meta), Some(true))
                 {
+                    obs_batch.trace_decision_drop(
+                        &mut pkt_trace,
+                        &decision,
+                        Some(flow),
+                        sessions,
+                        trace_session_hit,
+                        trace_policy,
+                        crate::afxdp::trace::TraceDropReason::TtlExceeded,
+                    );
                     if let Some(request) = build_local_time_exceeded_request(
                         packet_frame,
                         desc,
@@ -12129,6 +12157,15 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         .counters
                         .record_frag_overlap_result(pre_overlap, false);
                     if pre_overlap_dropped {
+                        obs_batch.trace_decision_drop(
+                            &mut pkt_trace,
+                            &decision,
+                            flow.as_ref(),
+                            sessions,
+                            trace_session_hit,
+                            trace_policy,
+                            crate::afxdp::trace::TraceDropReason::FragmentDrop,
+                        );
                         binding.scratch.scratch_recycle.push(desc.addr);
                         continue;
                     }
@@ -12177,11 +12214,29 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 .counters
                                 .record_frag_overlap_result(post_overlap, true);
                             if post_overlap_dropped {
+                                obs_batch.trace_decision_drop(
+                                    &mut pkt_trace,
+                                    &decision,
+                                    flow.as_ref(),
+                                    sessions,
+                                    trace_session_hit,
+                                    trace_policy,
+                                    crate::afxdp::trace::TraceDropReason::FragmentDrop,
+                                );
                                 binding.scratch.scratch_recycle.push(desc.addr);
                                 continue;
                             }
                         }
                         crate::fragment_overlap::TranslatedOverlapKey::DropMissingNat64Rewrite => {
+                            obs_batch.trace_decision_drop(
+                                &mut pkt_trace,
+                                &decision,
+                                flow.as_ref(),
+                                sessions,
+                                trace_session_hit,
+                                trace_policy,
+                                crate::afxdp::trace::TraceDropReason::FragmentDrop,
+                            );
                             binding.scratch.scratch_recycle.push(desc.addr);
                             continue;
                         }
@@ -12607,39 +12662,36 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         {
                             counter.add(meta.pkt_len as u64);
                         }
-                        // #11053: only an admitted control segment may teach
-                        // a PPTP call association. A control close removes all
-                        // calls learned through this channel on every worker.
-                        // #15655: `security alg pptp disable` stops control
-                        // learning entirely; a close still tears down any
-                        // previously learned calls.
+                        // #11053/#15655/#20298: gate PPTP control-channel close
+                        // on session revocation authority (`session_hit_may_revoke`)
+                        // and call-association teaching strictly on owner authority
+                        // (`session_hit_is_owner`), matching #19476 so a foreign-zone
+                        // segment on a live TCP/1723 tuple forwards per its own policy
+                        // without tearing down or teaching another zone's calls.
                         if let Some(flow) = flow.as_ref()
                             && crate::afxdp::poll_stages::is_pptp_control_flow(flow)
                             && (worker_ctx.forwarding.pptp_enabled()
                                 || crate::tcp_flags::is_closing(meta.tcp_flags))
                         {
                             if crate::tcp_flags::is_closing(meta.tcp_flags) {
-                                forget_pptp_control_channel_with_liveness(
-                                    sessions,
-                                    worker_ctx.pptp_control,
-                                    worker_ctx
-                                        .worker_commands_by_id
-                                        .get(&worker_ctx.ident.worker_id),
-                                    worker_ctx.peer_worker_commands,
-                                    Some(worker_ctx.worker_commands_by_id),
-                                    &flow.forward_key,
-                                    now_ns,
-                                );
-                            } else if worker_ctx.forwarding.tcp_no_sequence_check
-                                || pending_pptp_data_seq_verdict
-                                    == Some(crate::session::SeqVerdict::Valid)
+                                if !trace_session_hit || session_hit_may_revoke {
+                                    forget_pptp_control_channel_with_liveness(
+                                        sessions,
+                                        worker_ctx.pptp_control,
+                                        worker_ctx
+                                            .worker_commands_by_id
+                                            .get(&worker_ctx.ident.worker_id),
+                                        worker_ctx.peer_worker_commands,
+                                        Some(worker_ctx.worker_commands_by_id),
+                                        &flow.forward_key,
+                                        now_ns,
+                                    );
+                                }
+                            } else if (!trace_session_hit || session_hit_is_owner)
+                                && (worker_ctx.forwarding.tcp_no_sequence_check
+                                    || pending_pptp_data_seq_verdict
+                                        == Some(crate::session::SeqVerdict::Valid))
                             {
-                                // #16037: teach only from an in-window
-                                // data segment, judged against the
-                                // PRE-NOTE snapshot taken before this
-                                // segment was noted. Invalid and Unknown
-                                // (HA-synced, no seq state) learn
-                                // nothing; the packet still forwards.
                                 crate::afxdp::poll_stages::capture_pptp_control_segment_at_epoch(
                                     packet_frame,
                                     flow,
@@ -12744,9 +12796,19 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         if let Some(d) = dpi_cos_override.1 {
                             request.dscp_rewrite = Some(d);
                         }
+                        let traced_cos_queue = request.cos_queue_id.unwrap_or(0);
                         request.overlap_admissions = overlap_admission_9950.take();
                         binding.scratch.scratch_forwards.push(request);
                         recycle_now = false;
+                        obs_batch.trace_decision_with_cos(
+                            &mut pkt_trace,
+                            &decision,
+                            flow.as_ref(),
+                            sessions,
+                            trace_session_hit,
+                            trace_policy,
+                            traced_cos_queue,
+                        );
                         // ── Flow cache population ────────────────────
                         // #6433: the seed/write half of the flow-cache contract
                         // (the #1861 §5.4 refused-install gate, the
@@ -12793,6 +12855,15 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         // ── End flow cache population ────────────────
                     } else {
                         drop(overlap_admission_9950.take());
+                        obs_batch.trace_decision_drop(
+                            &mut pkt_trace,
+                            &decision,
+                            flow.as_ref(),
+                            sessions,
+                            trace_session_hit,
+                            trace_policy,
+                            crate::afxdp::trace::TraceDropReason::OutputFilterDiscard,
+                        );
                         dbg_count!(telemetry.dbg.build_fail += 1);
                         // #15941: the builder's sole None return is the
                         // cos.drop verdict, already counted in
@@ -13310,6 +13381,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             // that ownership disposition distinct from the
                             // decap/tunnel cases that still fall through to the
                             // shared slow-path gate below.
+                            use crate::afxdp::trace::TraceDropReason;
+                            let mut missing_neighbor_drop_reason = TraceDropReason::MissingNeighbor;
                             let missing_neighbor_outcome: StageOutcome<()> = 'missing_neighbor: {
                                 // #10683: unresolved-neighbor traffic must be
                                 // fenced before probing, seeding a session, or
@@ -13325,6 +13398,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 {
                                     dbg_count!(telemetry.dbg.policy_deny += 1);
                                     telemetry.counters.record_transit_ipsec_fence_drop();
+                                    missing_neighbor_drop_reason = TraceDropReason::PolicyDeny;
                                     break 'missing_neighbor StageOutcome::RecycleAndContinue;
                                 }
                                 dbg_count!(telemetry.dbg.missing_neigh += 1);
@@ -13395,6 +13469,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             None,
                                             worker_ctx.forwarding,
                                         );
+                                        missing_neighbor_drop_reason = TraceDropReason::OutputFilterDiscard;
                                         break 'missing_neighbor StageOutcome::RecycleAndContinue;
                                     }
                                     match check_and_record_lladdrless_overlap_9950(
@@ -13408,6 +13483,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             overlap_admission_9950 = admissions;
                                         }
                                         Err(()) => {
+                                            missing_neighbor_drop_reason = TraceDropReason::FragmentDrop;
                                             break 'missing_neighbor StageOutcome::RecycleAndContinue;
                                         }
                                     }
@@ -13715,6 +13791,14 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             worker_ctx.last_resolution,
                                             worker_ctx.forwarding,
                                         );
+                                        missing_neighbor_drop_reason = if matches!(
+                                            policy_result.action,
+                                            crate::policy::PolicyAction::Reject
+                                        ) {
+                                            crate::afxdp::trace::TraceDropReason::PolicyReject
+                                        } else {
+                                            crate::afxdp::trace::TraceDropReason::PolicyDeny
+                                        };
                                         break 'missing_neighbor StageOutcome::RecycleAndContinue;
                                     }
                                     // #14668: Junos-default QR check on the
@@ -13728,6 +13812,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         meta,
                                     ) {
                                         telemetry.counters.record_dns_illegal_reply_drop();
+                                        missing_neighbor_drop_reason = TraceDropReason::PolicyDeny;
                                         break 'missing_neighbor StageOutcome::RecycleAndContinue;
                                     }
                                 } else {
@@ -13852,6 +13937,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                 worker_ctx.last_resolution,
                                                 worker_ctx.forwarding,
                                             );
+                                            missing_neighbor_drop_reason = TraceDropReason::PolicyDeny;
                                             break 'missing_neighbor StageOutcome::RecycleAndContinue;
                                         }
                                         // #6122/#10679: an untranslated flowless
@@ -13892,6 +13978,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                 worker_ctx.last_resolution,
                                                 worker_ctx.forwarding,
                                             );
+                                            missing_neighbor_drop_reason = TraceDropReason::PolicyDeny;
                                             break 'missing_neighbor
                                                 StageOutcome::RecycleAndContinue;
                                         }
@@ -13970,6 +14057,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                 worker_ctx.last_resolution,
                                                 worker_ctx.forwarding,
                                             );
+                                            missing_neighbor_drop_reason = TraceDropReason::PolicyDeny;
                                             break 'missing_neighbor
                                                 StageOutcome::RecycleAndContinue;
                                         }
@@ -14060,6 +14148,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         lladdrless_te_forwarded = true;
                                         break 'missing_neighbor StageOutcome::Continue(());
                                     }
+                                    missing_neighbor_drop_reason = TraceDropReason::TtlExceeded;
                                     break 'missing_neighbor StageOutcome::RecycleAndContinue;
                                 }
                                 let neigh_if = outer_neighbor_ifindex(
@@ -14408,7 +14497,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 // session miss → policy deny (no rule for WAN→LAN).
                                 let mut pending_decision = decision;
                                 let mut source_nat_release_key;
-                                let source_nat_static;
+                                let mut source_nat_static;
                                 // #2218: matched SNAT/static-SNAT rule counter
                                 // for the seeded translated flow; incremented at
                                 // the committed seed install below.
@@ -14505,6 +14594,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                     &mut pending_decision,
                                                     &mut source_nat_release_key,
                                                     &mut source_nat_counter,
+                                                    &mut source_nat_static,
                                                     &nat_match_flow,
                                                     now_ns,
                                                     worker_id,
@@ -14519,6 +14609,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                         desc.len,
                                                         &failure,
                                                     );
+                                                    missing_neighbor_drop_reason = TraceDropReason::NatAllocFail;
                                                     break 'missing_neighbor
                                                         StageOutcome::RecycleAndContinue;
                                                 }
@@ -14526,6 +14617,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             Err(
                                                 crate::afxdp::session_glue::NatFailure::Untranslatable,
                                             ) => {
+                                                missing_neighbor_drop_reason = TraceDropReason::NatAllocFail;
                                                 break 'missing_neighbor
                                                     StageOutcome::RecycleAndContinue;
                                             }
@@ -14544,6 +14636,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                     desc.len,
                                                     &failure,
                                                 );
+                                                missing_neighbor_drop_reason = TraceDropReason::NatAllocFail;
                                                 break 'missing_neighbor
                                                     StageOutcome::RecycleAndContinue;
                                             }
@@ -14583,6 +14676,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         let _ = persistent_inbound_lease_key.take();
                                         dbg_count!(telemetry.dbg.policy_deny += 1);
                                         telemetry.counters.record_transit_ipsec_fence_drop();
+                                        missing_neighbor_drop_reason = TraceDropReason::PolicyDeny;
                                         break 'missing_neighbor StageOutcome::RecycleAndContinue;
                                     }
                                     // #19213: evaluate egress output firewall filter
@@ -14630,6 +14724,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                 None,
                                                 worker_ctx.forwarding,
                                             );
+                                            missing_neighbor_drop_reason = TraceDropReason::OutputFilterDiscard;
                                             break 'missing_neighbor
                                                 StageOutcome::RecycleAndContinue;
                                         }
@@ -14658,6 +14753,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                     );
                                                 }
                                                 let _ = persistent_inbound_lease_key.take();
+                                                missing_neighbor_drop_reason = TraceDropReason::FragmentDrop;
                                                 break 'missing_neighbor
                                                     StageOutcome::RecycleAndContinue;
                                             }
@@ -14698,6 +14794,9 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                 ingress_ifindex: meta.ingress_ifindex,
                                                 ingress_vlan_id: meta.ingress_vlan_id,
                                                 ingress_nat_scope_ifindex,
+                                                logical_ingress_ifindex: Some(
+                                                    logical_ingress_ifindex,
+                                                ),
                                                 fabric_ingress: packet_fabric_ingress,
                                                 decision: pending_decision,
                                                 policy_result: seed_policy_result,
@@ -14996,6 +15095,38 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         // without eager 6x `UpsertSynced` fan-out.
                                         drop(seed_install_permit_14661);
                                         telemetry.counters.session_creates += 1;
+                                        // #20301: mark DPI_AUX_PENDING_APPID on the cold-neighbor
+                                        // seed and enforce packet-1 DPI (`pending-action deny`)
+                                        // before probing or buffering into `pending_neigh`.
+                                        if dpi_stage::run_missing_neighbor_seed_dpi(
+                                            sessions,
+                                            &mut binding.tx_pipeline,
+                                            &mut binding.scratch.scratch_filter_revoked_keys,
+                                            binding.bpf_maps.session_map.handle(),
+                                            binding.ifindex,
+                                            worker_ctx,
+                                            telemetry,
+                                            conntrack_v4_fd,
+                                            conntrack_v6_fd,
+                                            worker_id,
+                                            from_zone_id,
+                                            to_zone_id,
+                                            flow_cache_owner_rg_id,
+                                            session_id,
+                                            seed_policy_result.is_some_and(|r| r.pending_appid),
+                                            flow,
+                                            pending_decision,
+                                            packet_frame,
+                                            meta,
+                                            now_ns,
+                                            now_secs,
+                                            &mut session_dpi_app_id,
+                                        ) == dpi_stage::DpiFwdGroupStageOutcome::DropPacket
+                                        {
+                                            missing_neighbor_drop_reason = TraceDropReason::PolicyDeny;
+                                            break 'missing_neighbor
+                                                StageOutcome::RecycleAndContinue;
+                                        }
                                         if egress_is_lladdrless {
                                             record_lladdrless_admitted_accounting(
                                                 sessions,
@@ -15148,6 +15279,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             None,
                                             worker_ctx.forwarding,
                                         );
+                                        missing_neighbor_drop_reason = TraceDropReason::OutputFilterDiscard;
                                         break 'missing_neighbor StageOutcome::RecycleAndContinue;
                                     }
                                     match check_and_record_lladdrless_overlap_9950(
@@ -15161,6 +15293,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             overlap_admission_9950 = admissions;
                                         }
                                         Err(()) => {
+                                            missing_neighbor_drop_reason = TraceDropReason::FragmentDrop;
                                             break 'missing_neighbor
                                                 StageOutcome::RecycleAndContinue;
                                         }
@@ -15428,14 +15561,15 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                 ),
                                             );
                                             recycle_now = false;
-                                            // #10311: the pending entry is the
-                                            // sole delivery for this frame.
-                                            // Suppress the trailing slow-path
-                                            // copy so it cannot leave with the
-                                            // original, untranslated decision
-                                            // while the translated entry waits
-                                            // for neighbor resolution.
                                             suppress_slow_path_reinject = true;
+                                            obs_batch.trace_decision_slow_path_buffered(
+                                                &mut pkt_trace,
+                                                &pending_decision,
+                                                flow.as_ref(),
+                                                sessions,
+                                                trace_session_hit,
+                                                trace_policy,
+                                            );
                                         }
                                         PendingNeighAdmission::CapacityDrop => {
                                             // #2375/#15096: a NEW distinct hop
@@ -15478,17 +15612,28 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 StageOutcome::Continue(())
                             };
                             if let StageOutcome::RecycleAndContinue = missing_neighbor_outcome {
-                                // Fresh RX descriptor: the arm's recycle outcome is
-                                // consumed by the SINGLE scratch_recycle push +
-                                // continue here; the continue skips the recycle_now
-                                // epilogue below.
+                                obs_batch.trace_decision_drop(
+                                    &mut pkt_trace,
+                                    &decision,
+                                    flow.as_ref(),
+                                    sessions,
+                                    trace_session_hit,
+                                    trace_policy,
+                                    missing_neighbor_drop_reason,
+                                );
                                 binding.scratch.scratch_recycle.push(desc.addr);
                                 continue;
                             }
                             if lladdrless_te_forwarded {
-                                // #19213: ICMP Time Exceeded response owns `desc.addr`;
-                                // skip disposition accounting, slow-path reinject, and
-                                // `recycle_now`.
+                                obs_batch.trace_decision_drop(
+                                    &mut pkt_trace,
+                                    &decision,
+                                    flow.as_ref(),
+                                    sessions,
+                                    trace_session_hit,
+                                    trace_policy,
+                                    crate::afxdp::trace::TraceDropReason::TtlExceeded,
+                                );
                                 continue;
                             }
                         }
@@ -15649,8 +15794,29 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             } else {
                                 drop(overlap_admission_9950.take());
                             }
+                            if slow_path_committed
+                                && decision.resolution.disposition
+                                    == ForwardingDisposition::MissingNeighbor
+                            {
+                                obs_batch.trace_decision_slow_path_buffered(
+                                    &mut pkt_trace,
+                                    &slow_path_decision,
+                                    flow.as_ref(),
+                                    sessions,
+                                    trace_session_hit,
+                                    trace_policy,
+                                );
+                            }
                         }
                     }
+                    obs_batch.trace_decision(
+                        &mut pkt_trace,
+                        &slow_path_decision,
+                        flow.as_ref(),
+                        sessions,
+                        trace_session_hit,
+                        trace_policy,
+                    );
                 }
             } else if !is_injected
                 && (!was_replay || pass.held_pass)
@@ -15997,97 +16163,11 @@ pub(super) fn miss_input_policer_gate_covers(disposition: ForwardingDisposition)
 /// path already folds policer drops to Discard before logging (see
 /// `policer_drop_action` consumers); this restores the same ordering
 /// on the miss path.
-#[cold]
-#[inline(never)]
-pub(super) fn meter_miss_local_input_policers(
-    forwarding: &ForwardingState,
-    packet_frame: &[u8],
-    flow: &SessionFlow,
-    meta: UserspaceDpMeta,
-    now_ns: u64,
-) -> (
-    MissLocalPolicerVerdict,
-    crate::filter::CachedThreeColorPolicers,
-) {
-    let policers = evaluate_non_pbr_input_filter_policers_cached(
-        forwarding,
-        crate::afxdp::frame::term_match_extra_from_frame(packet_frame, meta),
-        Some(flow),
-        meta,
-    );
-    if policers.is_empty() {
-        return (MissLocalPolicerVerdict::Pass, policers);
-    }
-    let action =
-        crate::filter::apply_cached_three_color_policers(&policers, now_ns, meta.pkt_len as u64);
-    if action.drop {
-        (MissLocalPolicerVerdict::Drop, policers)
-    } else {
-        (MissLocalPolicerVerdict::Pass, policers)
-    }
-}
-
-/// #19226: stack-only deferred Owner-hit payload carried out of the
-/// session-hit slow path until the packet clears every terminal drop gate
-/// (input filter, PBR, policy/SNAT revocation, owner-ICMP, host-inbound, lo0,
-/// junos-host, TTL expiry, egress output filter / CoS policer, and slow-path
-/// reinjector admission).
 pub(in crate::afxdp) struct DeferredOwnerHitReplay {
-    key: crate::session::SessionKey,
-    created: bool,
-    authority_deferred: bool,
-    promotion: Option<crate::afxdp::shared_ops::DeferredSyncedPromotion>,
-}
-
-/// #19476: apply session-hit authority to a `#16217` fabric-adopted hit.
-/// Captures `session_hit_authority` once: derives `session_hit_may_revoke`,
-/// suppresses flow-cache seeding (`flow_cache_install_failed`) for non-owner
-/// arrivals, and gates `#19175` `deferred_owner_replay` strictly on `Owner`.
-#[inline]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "#19476: mirrors poll_descriptor adopted-hit authority state"
-)]
-pub(in crate::afxdp) fn apply_adopted_hit_authority(
-    forwarding: &ForwardingState,
-    resolved_key: crate::session::SessionKey,
-    resolved_metadata: &crate::session::SessionMetadata,
-    resolved_origin: crate::session::SessionOrigin,
-    resolved_created: bool,
-    resolved_authority_deferred: bool,
-    meta: UserspaceDpMeta,
-    fabric_ingress_for_session: bool,
-    fabric_arrival_zone: Option<u32>,
-    session_hit_may_revoke: &mut bool,
-    flow_cache_install_failed: &mut bool,
-    deferred_owner_replay: &mut Option<DeferredOwnerHitReplay>,
-) {
-    let adopted_authority = session_hit_authority(
-        forwarding,
-        resolved_metadata,
-        resolved_origin,
-        meta,
-        fabric_ingress_for_session,
-        fabric_arrival_zone,
-    );
-    let is_owner = matches!(adopted_authority, HitAuthority::Owner);
-    *session_hit_may_revoke = matches!(
-        adopted_authority,
-        HitAuthority::Owner
-            | HitAuthority::Foreign {
-                on_admitting_interface: true,
-                ..
-            }
-    );
-    *flow_cache_install_failed |= !is_owner;
-    if is_owner && resolved_created && resolved_authority_deferred {
-        *deferred_owner_replay = Some(DeferredOwnerHitReplay {
-            key: resolved_key,
-            created: false,
-            authority_deferred: true,
-            promotion: None,
-        });
-    }
+    pub(super) key: crate::session::SessionKey,
+    pub(super) created: bool,
+    pub(super) authority_deferred: bool,
+    pub(super) promotion: Option<crate::afxdp::shared_ops::DeferredSyncedPromotion>,
 }
 
 /// #19226: commit the deferred Owner-hit state transitions — synced-session

@@ -305,8 +305,33 @@ impl<'a> PollBatchObs<'a> {
         session_hit: bool,
         policy_trace: Option<(TraceStageOutcome, u32, u32)>,
     ) {
+        self.trace_decision_with_cos(
+            pkt_trace,
+            decision,
+            flow,
+            sessions,
+            session_hit,
+            policy_trace,
+            0,
+        );
+    }
+
+    /// #20049: slow-path terminal trace commit carrying the actual selected
+    /// egress CoS queue id (instead of hardcoded 0).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn trace_decision_with_cos(
+        &self,
+        pkt_trace: &mut Option<PacketTraceBuilder>,
+        decision: &SessionDecision,
+        flow: Option<&SessionFlow>,
+        sessions: &SessionTable,
+        session_hit: bool,
+        policy_trace: Option<(TraceStageOutcome, u32, u32)>,
+        cos_queue: u8,
+    ) {
         if let (Some(t), Some(obs)) = (pkt_trace.take(), self.obs) {
-            trace_decision_cold(
+            trace_decision_cold_inner(
                 obs,
                 t,
                 decision,
@@ -314,6 +339,70 @@ impl<'a> PollBatchObs<'a> {
                 sessions,
                 session_hit,
                 policy_trace,
+                cos_queue,
+                None,
+                false,
+                self.now_ns,
+            );
+        }
+    }
+
+    /// #20049: slow-path terminal drop trace commit after post-resolution gates
+    /// (IPsec fence, fabric TTL expiry, overlap, output filter / CoS policer).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn trace_decision_drop(
+        &self,
+        pkt_trace: &mut Option<PacketTraceBuilder>,
+        decision: &SessionDecision,
+        flow: Option<&SessionFlow>,
+        sessions: &SessionTable,
+        session_hit: bool,
+        policy_trace: Option<(TraceStageOutcome, u32, u32)>,
+        drop_reason: TraceDropReason,
+    ) {
+        if let (Some(t), Some(obs)) = (pkt_trace.take(), self.obs) {
+            trace_decision_cold_inner(
+                obs,
+                t,
+                decision,
+                flow,
+                sessions,
+                session_hit,
+                policy_trace,
+                0,
+                Some(drop_reason),
+                false,
+                self.now_ns,
+            );
+        }
+    }
+
+    /// #20049: slow-path non-drop trace commit when a `MissingNeighbor` packet
+    /// is buffered in `pending_neigh` or admitted on slow-path TUN (records
+    /// `TraceVerdict::SlowPath` instead of a false `Drop(MissingNeighbor)`).
+    #[inline]
+    pub(super) fn trace_decision_slow_path_buffered(
+        &self,
+        pkt_trace: &mut Option<PacketTraceBuilder>,
+        decision: &SessionDecision,
+        flow: Option<&SessionFlow>,
+        sessions: &SessionTable,
+        session_hit: bool,
+        policy_trace: Option<(TraceStageOutcome, u32, u32)>,
+    ) {
+        if let (Some(t), Some(obs)) = (pkt_trace.take(), self.obs) {
+            trace_decision_cold_inner(
+                obs,
+                t,
+                decision,
+                flow,
+                sessions,
+                session_hit,
+                policy_trace,
+                0,
+                None,
+                true,
                 self.now_ns,
             );
         }
@@ -506,11 +595,11 @@ fn trace_flow_cache_hit_cold(
     obs.commit_trace(t, now_ns);
 }
 
-#[inline(never)]
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn trace_decision_cold(
     obs: &ObservabilityHub,
-    mut t: PacketTraceBuilder,
+    t: PacketTraceBuilder,
     decision: &SessionDecision,
     flow: Option<&SessionFlow>,
     sessions: &SessionTable,
@@ -518,7 +607,41 @@ fn trace_decision_cold(
     policy_trace: Option<(TraceStageOutcome, u32, u32)>,
     now_ns: u64,
 ) {
+    trace_decision_cold_inner(
+        obs, t, decision, flow, sessions, session_hit, policy_trace, 0, None, false, now_ns,
+    );
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn trace_decision_cold_inner(
+    obs: &ObservabilityHub,
+    mut t: PacketTraceBuilder,
+    decision: &SessionDecision,
+    flow: Option<&SessionFlow>,
+    sessions: &SessionTable,
+    session_hit: bool,
+    policy_trace: Option<(TraceStageOutcome, u32, u32)>,
+    cos_queue: u8,
+    override_drop: Option<TraceDropReason>,
+    buffered_slow_path: bool,
+    now_ns: u64,
+) {
     let Some(f) = flow else {
+        if let Some(reason) = override_drop {
+            if reason == TraceDropReason::OutputFilterDiscard {
+                t.push_stage(
+                    TraceStageKind::OutputFilter,
+                    TraceStageOutcome::Drop,
+                    0,
+                    0,
+                    0,
+                    None,
+                );
+            }
+            t.record_drop(reason);
+            obs.commit_trace(t, now_ns);
+        }
         return;
     };
     let sid = sessions.session_id_for(&f.forward_key);
@@ -538,7 +661,31 @@ fn trace_decision_cold(
             synced.metadata.egress_zone,
         );
     }
-    if decision.resolution.disposition == crate::afxdp::types::ForwardingDisposition::PolicyDenied
+    if let Some(reason) = override_drop {
+        if reason == TraceDropReason::OutputFilterDiscard {
+            t.push_stage(
+                TraceStageKind::OutputFilter,
+                TraceStageOutcome::Drop,
+                0,
+                0,
+                0,
+                None,
+            );
+        }
+        t.record_drop(reason);
+    } else if buffered_slow_path {
+        t.record_fib(
+            TraceStageOutcome::SlowPath,
+            decision.install_table_domain,
+            decision.resolution.egress_ifindex,
+            decision.resolution.next_hop,
+        );
+        t.record_egress(
+            crate::afxdp::trace::TraceVerdict::SlowPath,
+            decision.resolution.egress_ifindex,
+            cos_queue,
+        );
+    } else if decision.resolution.disposition == crate::afxdp::types::ForwardingDisposition::PolicyDenied
         && matches!(policy_trace, Some((TraceStageOutcome::Reject, _, _)))
     {
         t.record_drop(TraceDropReason::PolicyReject);
@@ -549,7 +696,7 @@ fn trace_decision_cold(
             f.dst_ip,
             f.forward_key.src_port,
             f.forward_key.dst_port,
-            0,
+            cos_queue,
         );
     }
     obs.commit_trace(t, now_ns);

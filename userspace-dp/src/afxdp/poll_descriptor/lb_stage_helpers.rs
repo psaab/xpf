@@ -3,7 +3,7 @@
 //! #19975, #20033, #20104, #20105, #20172).
 
 use super::super::batch_memo::BatchHaTable;
-use super::super::filter::evaluate_non_pbr_input_filter;
+use super::super::filter::evaluate_non_pbr_input_filter_with_logical;
 use super::super::reject_reply;
 use super::super::resolver_enqueue::try_enqueue_resolver_with_priority;
 use super::super::worker::WorkerScratch;
@@ -828,7 +828,7 @@ pub(super) fn trigger_lb_neighbor_probe(
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn enforce_lb_input_filter(
+pub(in crate::afxdp::poll_descriptor) fn enforce_lb_input_filter(
     worker_ctx: &WorkerContext<'_>,
     tx_pipeline: &mut crate::afxdp::worker::WorkerTxPipeline,
     counters: &mut BatchCounters,
@@ -842,11 +842,18 @@ pub(super) fn enforce_lb_input_filter(
     if tunnel_outer_filter_accepted {
         return true;
     }
-    let eval = evaluate_non_pbr_input_filter(
+    let logical_ingress = crate::afxdp::forwarding::resolve_ingress_logical_ifindex_with_frame(
+        worker_ctx.forwarding,
+        meta.ingress_ifindex as i32,
+        meta.ingress_vlan_id,
+        packet_frame,
+    );
+    let eval = evaluate_non_pbr_input_filter_with_logical(
         worker_ctx.forwarding,
         crate::afxdp::frame::term_match_extra_from_frame(packet_frame, meta),
         Some(flow),
         meta,
+        logical_ingress,
         ingress_zone_override,
         false,
         crate::filter::InputPolicerMeter::Inline,

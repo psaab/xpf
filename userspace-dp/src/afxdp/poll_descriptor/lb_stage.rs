@@ -72,6 +72,8 @@ use std::net::IpAddr;
 #[path = "lb_stage_helpers.rs"]
 mod helpers;
 pub(in crate::afxdp) use helpers::LbSynCookieScreen;
+#[cfg(test)]
+pub(super) use helpers::enforce_lb_input_filter;
 use helpers::*;
 
 /// Attempt to handle `packet_frame` in the Maglev L4 load balancer.

@@ -1359,6 +1359,7 @@ fn port_range_match(port: u16, ranges: &[(u16, u16)], unknown: bool) -> L4Match 
 }
 
 mod cgnat;
+pub(crate) use cgnat::revalidate_and_reserve_hairpin_source_nat_rule;
 
 impl SourceNatRule {
     /// #3096: does the flow satisfy every non-empty interface /
@@ -2118,6 +2119,37 @@ pub(crate) fn revalidate_and_reserve_source_nat_translation(
         dst_port,
         routing_scope,
     };
+    revalidate_matched_source_nat_translation(
+        iface_allocs,
+        rules,
+        matched,
+        flow,
+        scope,
+        from_zone,
+        to_zone,
+        translated_src,
+        translated_src_port,
+        src_port,
+        mode,
+        now_ns,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "#19313/#20072: shared pool/interface revalidation reservation")]
+fn revalidate_matched_source_nat_translation(
+    iface_allocs: &InterfaceNatAllocators,
+    rules: &[SourceNatRule],
+    matched: MatchedSourceNatTranslation<'_>,
+    flow: SourceNatFlowKey,
+    scope: &NatScopeCtx<'_>,
+    from_zone: &str,
+    to_zone: &str,
+    translated_src: IpAddr,
+    translated_src_port: Option<u16>,
+    src_port: u16,
+    mode: RevalidationReserveMode,
+    now_ns: u64,
+) -> SourceNatRevalidationOutcome {
     match matched {
         MatchedSourceNatTranslation::PoolPort {
             rule,

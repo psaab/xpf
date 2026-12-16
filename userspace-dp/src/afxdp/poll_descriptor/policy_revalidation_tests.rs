@@ -4350,9 +4350,11 @@ fn reverse_only_vlan_interface_snat_survives_14128() {
         dst_ip: case.1.dst_ip,
         forward_key: case.1.clone(),
     };
-    let mut observed_metadata = case.5.clone_without_policy_counter();
-    observed_metadata.ingress_ifindex = 12;
-    observed_metadata.ingress_vlan_id = 50;
+    // #20303: production synthesized reverse rows store `ingress_vlan_id == 0`
+    // (`reverse_synth.rs`); keep the stored metadata unmodified and supply the
+    // tagged WAN arrival VLAN solely via the `arrival_ingress_vlan_id` argument.
+    let observed_metadata = case.5.clone_without_policy_counter();
+    assert_eq!(observed_metadata.ingress_vlan_id, 0);
     assert!(
         source_nat_revocation_on_session_hit_with_ingress(
             &forwarding,
