@@ -1009,14 +1009,11 @@ func (m *Manager) runElection() {
 						"while this node is not ready (%s); holding secondary would strand redundancy group %d",
 					readinessReasonText(rg), rg.GroupID)
 			} else {
-				slog.Info("cluster: election blocked by readiness gate",
-					"rg", rg.GroupID, "ready", rg.Ready,
-					"readySince", rg.ReadySince,
-					"holdTime", m.takeoverHoldTime,
-					"reasons", rg.ReadinessReasons)
+				m.logReadinessGateBlockedLocked(rg)
 				continue
 			}
 		}
+		clearReadinessGateBlockedLogLocked(rg)
 
 		// Record the preempt arm-debt yield only when it is actually applied.
 		// The sticky bit remains through no-change elections until a promoted

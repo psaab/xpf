@@ -1,5 +1,10 @@
 package cluster
 
+import (
+	"log/slog"
+	"strings"
+)
+
 // peerPrimaryDisarmsDegradedFallbackLocked reports whether a live peer claiming
 // StatePrimary for rg should disarm this node's degraded-promotion fallback
 // (#19265 / #20127).
@@ -27,4 +32,39 @@ func (m *Manager) peerPrimaryDisarmsDegradedFallbackLocked(rg *RedundancyGroupSt
 		return false
 	}
 	return true
+}
+
+func readinessGateBlockedSignature(rg *RedundancyGroupState) string {
+	if rg.Ready {
+		return "hold:" + strings.Join(rg.ReadinessReasons, "\x00")
+	}
+	return "unready:" + strings.Join(rg.ReadinessReasons, "\x00")
+}
+
+// logReadinessGateBlockedLocked emits the readiness-gate block diagnostic at
+// Info only on entry into the blocked state or when the blocker signature
+// changes, and at Debug on repeated unchanged heartbeats (#20337).
+// Caller must hold m.mu.
+func (m *Manager) logReadinessGateBlockedLocked(rg *RedundancyGroupState) {
+	sig := readinessGateBlockedSignature(rg)
+	if !rg.readinessGateBlockedLogged || rg.readinessGateBlockedSig != sig {
+		rg.readinessGateBlockedLogged = true
+		rg.readinessGateBlockedSig = sig
+		slog.Info("cluster: election blocked by readiness gate",
+			"rg", rg.GroupID, "ready", rg.Ready,
+			"readySince", rg.ReadySince,
+			"holdTime", m.takeoverHoldTime,
+			"reasons", rg.ReadinessReasons)
+		return
+	}
+	slog.Debug("cluster: election blocked by readiness gate",
+		"rg", rg.GroupID, "ready", rg.Ready,
+		"readySince", rg.ReadySince,
+		"holdTime", m.takeoverHoldTime,
+		"reasons", rg.ReadinessReasons)
+}
+
+func clearReadinessGateBlockedLogLocked(rg *RedundancyGroupState) {
+	rg.readinessGateBlockedLogged = false
+	rg.readinessGateBlockedSig = ""
 }

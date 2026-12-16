@@ -144,6 +144,10 @@ type RedundancyGroupState struct {
 	NotReadySince    time.Time
 	degradedTimer    *time.Timer
 	DegradedPromoted bool
+	// readinessGateBlockedLogged and readinessGateBlockedSig transition-latch
+	// the "cluster: election blocked by readiness gate" Info log (#20337).
+	readinessGateBlockedLogged bool
+	readinessGateBlockedSig    string
 
 	// Transfer readiness is the stricter explicit-manual-failover readiness.
 	// It intentionally stays separate from takeover readiness so operators can
