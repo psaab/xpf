@@ -2472,6 +2472,7 @@ pub(crate) fn parse_source_nat_rules(snaps: &[SourceNATRuleSnapshot]) -> Vec<Sou
 /// re-arms a persistent lease's idle expiry on the eviction path). The
 /// production call site is `afxdp::forwarding_build`, which has
 /// `monotonic_nanos()`; tests that do not exercise the re-seed pass 0.
+#[cfg(test)]
 pub(crate) fn parse_source_nat_rules_with_previous(
     snaps: &[SourceNATRuleSnapshot],
     previous: Option<&[SourceNatRule]>,

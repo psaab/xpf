@@ -313,7 +313,10 @@ pub(crate) fn reserve_nat64_pool_port_capture_and_replace(
 /// (peer pools, interface NAT, and static NAT externals). Called outside the
 /// NAT64 allocator's `live` lock during the keyed probe so conflicts advance
 /// to a sibling port instead of repeatedly rolling back the same candidate.
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#20292: NAT64 exclusion probe checks peer/interface/static domains explicitly"
+)]
 pub(crate) fn nat64_identity_excluded(
     allocator: &PortAllocator,
     overlap_owners: Option<&PoolAddressOwners>,

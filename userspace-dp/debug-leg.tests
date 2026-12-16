@@ -1231,6 +1231,7 @@ xpf-userspace-dp	afxdp::parser::tests::parse_eth_offsets_handles_short_frame
 xpf-userspace-dp	afxdp::parser::tests::parse_ndp_na_2368_rejects_bad_checksum
 xpf-userspace-dp	afxdp::parser::tests::parse_ndp_na_2368_rejects_payload_len_overrunning_frame
 xpf-userspace-dp	afxdp::pkt_len_fixture_drift_6883_tests::fixture_pkt_len_is_the_full_frame_length_6883
+xpf-userspace-dp	afxdp::poll_descriptor::cgnat::tests::nat_cross_vrf_pool_override_empty_vrf_and_terminal_routes_19991
 xpf-userspace-dp	afxdp::poll_descriptor::cgnat::tests::nat_cross_vrf_pool_override_honors_to_zone_and_avoids_shadowing_19991
 xpf-userspace-dp	afxdp::poll_descriptor::cgnat::tests::nat_cross_vrf_pool_routing_instance_table_resolution_19581
 xpf-userspace-dp	afxdp::poll_descriptor::cgnat::tests::nat_hairpin_automatic_tcp_udp_icmp_and_self_guard_19581
@@ -3279,11 +3280,18 @@ xpf-userspace-dp	nat::allocator::pba_tests::pba_overloaded_port_ha_synced_reserv
 xpf-userspace-dp	nat::allocator::pba_tests::pba_pool_edit_preserves_undrained_logs_and_quarantines_on_block_size_change_20018
 xpf-userspace-dp	nat::allocator::pba_tests::pba_port_overloading_factor_and_pcp_coexistence
 xpf-userspace-dp	nat::allocator::pba_tests::pba_reclaim_hold_down_bumps_generation_and_beats_standby_expiry_20017
+xpf-userspace-dp	nat::allocator::pba_tests_fold::pba_concurrent_synced_overload_respects_factor_and_avoids_port_bit_uaf_19964
+xpf-userspace-dp	nat::allocator::pba_tests_fold::pba_geometry_widening_blocks_both_prior_subscribers_until_max_hold_down_20018
+xpf-userspace-dp	nat::allocator::pba_tests_fold::pba_standby_synced_reserve_preserves_imported_gen_for_primary_renewal_20017
+xpf-userspace-dp	nat::allocator::pba_tests_fold::pba_steal_expired_imported_hold_down_prunes_prev_shard_and_audits_clean_20017
 xpf-userspace-dp	nat::allocator::pcp::tests::pcp_filter_ha_no_echo_8121_isolation_and_reseed_carry
 xpf-userspace-dp	nat::allocator::pcp::tests::pcp_first_flow_rollback_preserves_pin_and_clear_syncs_count
 xpf-userspace-dp	nat::allocator::pcp::tests::pcp_outbound_reuse_on_dynamic_pool_and_expiry_blocks_new_inbound
 xpf-userspace-dp	nat::allocator::pcp::tests::pcp_peer_adopts_existing_dynamic_flow_and_extends_lifetime_20013
 xpf-userspace-dp	nat::allocator::pcp::tests::pcp_peer_distinct_remotes_and_map_coexist_with_independent_lifecycle_19733
+xpf-userspace-dp	nat::allocator::pcp::tests::pcp_peer_never_widens_persistent_nat_or_breaks_map_coexistence_20013
+xpf-userspace-dp	nat::allocator::pcp::tests::pcp_peer_pba_hold_preserves_block_accounting_until_unpin_or_expiry_20013
+xpf-userspace-dp	nat::allocator::pcp::tests::pcp_peer_rejects_overloaded_port_and_enforces_quota_and_rule_boundary_20013
 xpf-userspace-dp	nat::allocator::pcp::tests::pcp_pin_prefer_failure_atomic_quarantine_and_unpin
 xpf-userspace-dp	nat::allocator::pcp::tests::pcp_unpin_incarnation_fences_same_nonce_recreation_and_hairpin_remote_19735
 xpf-userspace-dp	nat::allocator::tests_deterministic_vectors_17124::deterministic_nat_vectors_fixture_17124

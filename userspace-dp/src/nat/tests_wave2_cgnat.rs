@@ -184,6 +184,74 @@ fn reseed_carries_persistent_nat_inbound_grants_and_hairpin_fails_closed_20066()
         ),
         PersistentInbound::Permitted { .. }
     ));
+
+    // Fresh persistent PAT lease minted on `prev` DURING the carry window (for a
+    // brand-new subscriber not present at reseed time) MUST also propagate its
+    // `persistent_permissions` grant to `next` (#20066).
+    let client2 = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 20));
+    let remote_fresh = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 44));
+    let f_fresh = SourceNatFlowKey {
+        protocol: 17,
+        src_ip: client2,
+        src_port: 46000,
+        dst_ip: remote_fresh,
+        dst_port: 8443,
+        routing_scope: 0,
+    };
+    let t_fresh = prev
+        .allocate(&AllocRequest {
+            flow: f_fresh,
+            family_addresses: PoolAddressFamily::V4(&v4_ips),
+            family_offset: 0,
+            address_persistent: false,
+            persistent: persist,
+            now_ns: t0 + 7,
+            holder: NatHolder::Worker(0),
+            egress_scope: scope,
+            mint_from_zone: Some("trust"),
+            pcp_scope: None,
+            excluded: None,
+        })
+        .expect("fresh carry-window persistent PAT mint");
+    assert!(
+        matches!(
+            next.persistent_inbound_lookup_for_rule(
+                17,
+                t_fresh.ip,
+                t_fresh.port,
+                remote_fresh,
+                9999,
+                t0 + 8,
+                check_rule,
+                "untrust",
+                "trust",
+                "untrust",
+                &scope_ctx,
+            ),
+            PersistentInbound::Permitted {
+                internal_ip,
+                internal_port: 46000,
+                ..
+            } if internal_ip == client2
+        ),
+        "fresh carry-window persistent PAT mint must propagate inbound grant to next"
+    );
+    assert_eq!(
+        next.persistent_inbound_lookup_for_rule(
+            17,
+            t_fresh.ip,
+            t_fresh.port,
+            remote_unauth,
+            9999,
+            t0 + 8,
+            check_rule,
+            "untrust",
+            "trust",
+            "untrust",
+            &scope_ctx,
+        ),
+        PersistentInbound::Denied
+    );
 }
 
 #[test]
@@ -724,22 +792,35 @@ fn hairpin_single_rule_matches_rotation_pinning_zoned_v6_and_hit_counter_20289()
         dst_port: 53,
         routing_scope: 0,
     };
-    let d1 = match_source_nat_for_single_rule(&iface_allocs, &rules[0], f1, 1_000_000_000, 0)
+    let mut c1 = None;
+    let d1 = match_source_nat_for_single_rule(&iface_allocs, &rules[0], f1, 1_000_000_000, 0, &mut c1)
         .expect("first address-only hairpin mint");
     let f2 = SourceNatFlowKey {
         src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 6, 2)),
         ..f1 // same src_port & dst -> collides on first address
     };
-    let d2 = match_source_nat_for_single_rule(&iface_allocs, &rules[0], f2, 1_000_000_000, 0)
+    let mut c2 = None;
+    let d2 = match_source_nat_for_single_rule(&iface_allocs, &rules[0], f2, 1_000_000_000, 0, &mut c2)
         .expect("second flow must rotate to sibling address instead of exhausting");
     assert_ne!(d1.rewrite_src, d2.rewrite_src);
+    // Counter must NOT increment pre-commit (0 before caller commits packet bytes).
     assert_eq!(
         counters
             .snapshots()
             .iter()
             .find(|c| c.counter_id == 1)
-            .map(|c| c.packets),
-        Some(2)
+            .map(|c| (c.packets, c.bytes)),
+        Some((0, 0))
+    );
+    c1.expect("rule 0 counter").add(128);
+    c2.expect("rule 0 counter").add(256);
+    assert_eq!(
+        counters
+            .snapshots()
+            .iter()
+            .find(|c| c.counter_id == 1)
+            .map(|c| (c.packets, c.bytes)),
+        Some((2, 384))
     );
 
     // 2. Persistent no-translation pool: two flows from same client pin the SAME
@@ -756,21 +837,25 @@ fn hairpin_single_rule_matches_rotation_pinning_zoned_v6_and_hit_counter_20289()
         dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
         ..fp1
     };
-    let dp1 = match_source_nat_for_single_rule(&iface_allocs, &rules[1], fp1, 1_000_000_000, 0)
+    let mut cp1 = None;
+    let dp1 = match_source_nat_for_single_rule(&iface_allocs, &rules[1], fp1, 1_000_000_000, 0, &mut cp1)
         .expect("persistent hairpin 1");
-    let dp2 = match_source_nat_for_single_rule(&iface_allocs, &rules[1], fp2, 1_000_000_000, 0)
+    let mut cp2 = None;
+    let dp2 = match_source_nat_for_single_rule(&iface_allocs, &rules[1], fp2, 1_000_000_000, 0, &mut cp2)
         .expect("persistent hairpin 2");
     assert_eq!(
         dp1.rewrite_src, dp2.rewrite_src,
         "persistent no-translation hairpin must pin public address"
     );
+    cp1.expect("rule 1 counter").add(64);
+    cp2.expect("rule 1 counter").add(64);
     assert_eq!(
         counters
             .snapshots()
             .iter()
             .find(|c| c.counter_id == 2)
-            .map(|c| c.packets),
-        Some(2)
+            .map(|c| (c.packets, c.bytes)),
+        Some((2, 128))
     );
 }
 

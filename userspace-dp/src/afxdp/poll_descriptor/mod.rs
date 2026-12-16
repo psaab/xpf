@@ -8596,6 +8596,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                 hairpin_pool_rule_idx,
                                                 &mut decision,
                                                 &mut source_nat_release_key,
+                                                &mut source_nat_counter,
                                                 &nat_match_flow,
                                                 now_ns,
                                                 worker_id,
@@ -14789,7 +14790,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 // #2218: matched SNAT/static-SNAT rule counter
                                 // for the seeded translated flow; incremented at
                                 // the committed seed install below.
-                                let source_nat_counter: Option<
+                                let mut source_nat_counter: Option<
                                     std::sync::Arc<crate::nat::NatRuleCounter>,
                                 >;
                                 // #1861 §5.3: true when the seed install was
@@ -14881,6 +14882,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                     hairpin_pool_rule_idx,
                                                     &mut pending_decision,
                                                     &mut source_nat_release_key,
+                                                    &mut source_nat_counter,
                                                     &nat_match_flow,
                                                     now_ns,
                                                     worker_id,

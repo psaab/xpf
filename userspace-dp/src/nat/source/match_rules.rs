@@ -1001,7 +1001,10 @@ fn match_source_nat_result_for_tuple_inner(
 /// automatic RFC 4787 hairpinning (`match_source_nat_for_single_rule`, #20289)
 /// so address-only rotation (#6226), persistent pinning (#6041), deterministic
 /// blocks (#4559), and zoned IPv6 ownership checks (#16015) stay identical.
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#20289: shared SNAT pool mint takes explicit zone/scope/holder parameters"
+)]
 fn allocate_pool_source_nat_for_rule(
     iface_allocs: &InterfaceNatAllocators,
     rule: &SourceNatRule,
@@ -1698,6 +1701,7 @@ pub(crate) fn match_source_nat_for_single_rule(
     flow: SourceNatFlowKey,
     now_ns: u64,
     worker_id: u32,
+    source_nat_counter: &mut Option<Arc<NatRuleCounter>>,
 ) -> Result<NatDecision, SourceNatFailure> {
     if !rule.pool_mode || rule.pool_failure.is_some() {
         return Err(SourceNatFailure::for_rule(
@@ -1730,9 +1734,7 @@ pub(crate) fn match_source_nat_for_single_rule(
         holder,
     ) {
         SourceNatLookup::Matched(decision) => {
-            if let Some(counter) = &rule.hit_counter {
-                counter.add(0);
-            }
+            *source_nat_counter = rule.hit_counter.clone();
             Ok(decision)
         }
         SourceNatLookup::Unavailable(failure) => Err(failure),
