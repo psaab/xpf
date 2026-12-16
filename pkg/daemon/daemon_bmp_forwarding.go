@@ -4,12 +4,14 @@ package daemon
 // Intent-Based Weighted Forwarding Groups (pkg/forwarding) (#19579).
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"net/netip"
 	"reflect"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/psaab/xpf/pkg/appid"
 	"github.com/psaab/xpf/pkg/bmp"
@@ -121,7 +123,11 @@ func (d *Daemon) cancelBMPNonBlocking() {
 	d.bmpShuttingDown.Store(true)
 	d.bmpMu.Lock()
 	srv := d.bmpSrv
+	retryCancel := d.bmpRetryCancel
 	d.bmpMu.Unlock()
+	if retryCancel != nil {
+		retryCancel()
+	}
 	if srv != nil {
 		srv.CancelNonBlocking()
 	}
@@ -131,16 +137,151 @@ func (d *Daemon) stopBMP() {
 	d.bmpShuttingDown.Store(true)
 	d.bmpMu.Lock()
 	srv := d.bmpSrv
+	retryCancel := d.bmpRetryCancel
+	retryDone := d.bmpRetryDone
 	d.bmpSrv = nil
 	d.bmpCfg = nil
 	d.bmpErr = ""
+	d.bmpRetryCancel = nil
+	d.bmpRetryDone = nil
+	d.bmpRetryWake = nil
 	d.bmpMu.Unlock()
 
+	if retryCancel != nil {
+		retryCancel()
+	}
+	if retryDone != nil {
+		<-retryDone
+	}
 	if srv != nil {
 		tbl := srv.Table()
 		_ = srv.Close()
 		if mgr := d.fwdMgr.Load(); mgr != nil {
 			mgr.SetEligibility(tbl, nil, forwarding.EligOff)
+		}
+	}
+}
+
+func (d *Daemon) stopBMPRetryLoopLocked() (context.CancelFunc, chan struct{}) {
+	cancel := d.bmpRetryCancel
+	done := d.bmpRetryDone
+	d.bmpRetryCancel = nil
+	d.bmpRetryDone = nil
+	d.bmpRetryWake = nil
+	return cancel, done
+}
+
+// ensureBMPRetryLoopLocked starts at most one bounded backoff + nudge retry
+// goroutine bound to the current authoritative bmpGen when a configured BMP
+// listener bind failed (e.g. a cluster VIP not yet owned at boot or before
+// interface bring-up) (#20179).
+func (d *Daemon) ensureBMPRetryLoopLocked() {
+	if d.bmpRetryCancel != nil || d.bmpShuttingDown.Load() {
+		return
+	}
+	parentCtx := d.daemonCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parentCtx)
+	done := make(chan struct{})
+	wake := make(chan struct{}, 1)
+	d.bmpRetryCancel = cancel
+	d.bmpRetryDone = done
+	d.bmpRetryWake = wake
+	baseInterval := d.bmpRetryInterval
+	gen := d.bmpGen
+	go d.runBMPBindRetryLoop(ctx, done, wake, baseInterval, gen)
+}
+
+func (d *Daemon) runBMPBindRetryLoop(
+	ctx context.Context,
+	done chan struct{},
+	wake <-chan struct{},
+	baseInterval time.Duration,
+	gen uint64,
+) {
+	defer func() {
+		d.bmpMu.Lock()
+		if d.bmpRetryDone == done {
+			d.bmpRetryCancel = nil
+			d.bmpRetryDone = nil
+			d.bmpRetryWake = nil
+		}
+		d.bmpMu.Unlock()
+		close(done)
+	}()
+	backoff := baseInterval
+	if backoff <= 0 {
+		backoff = 2 * time.Second
+	}
+	maxBackoff := 30 * time.Second
+	if baseInterval > 0 && baseInterval > maxBackoff {
+		maxBackoff = baseInterval
+	}
+	timer := time.NewTimer(backoff)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-wake:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			// Reset backoff on an explicit RG/address transition wake.
+			if baseInterval > 0 {
+				backoff = baseInterval
+			} else {
+				backoff = 2 * time.Second
+			}
+		case <-timer.C:
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+		}
+
+		if d.bmpShuttingDown.Load() || ctx.Err() != nil {
+			return
+		}
+		d.retryBMPListenerBind(ctx, gen)
+
+		d.bmpMu.Lock()
+		stop := d.bmpGen != gen || d.bmpSrv != nil || d.bmpCfg == nil || d.bmpCfg.Listen == ""
+		d.bmpMu.Unlock()
+		if stop {
+			return
+		}
+		timer.Reset(backoff)
+	}
+}
+
+// scheduleBMPHAReconcile nudges any pending BMP listener bind retry immediately
+// on RG ownership / VIP transitions (#20179). Zero overhead when BMP is bound
+// or unconfigured.
+func (d *Daemon) scheduleBMPHAReconcile() {
+	if d == nil || d.bmpShuttingDown.Load() {
+		return
+	}
+	d.bmpMu.Lock()
+	if d.bmpSrv != nil || d.bmpCfg == nil || d.bmpCfg.Listen == "" {
+		d.bmpMu.Unlock()
+		return
+	}
+	if d.bmpRetryWake == nil {
+		d.ensureBMPRetryLoopLocked()
+	}
+	wake := d.bmpRetryWake
+	d.bmpMu.Unlock()
+	if wake != nil {
+		select {
+		case wake <- struct{}{}:
+		default:
 		}
 	}
 }
@@ -156,7 +297,24 @@ func (d *Daemon) reconcileBMPAndForwarding(cfg *config.Config) {
 	} else if len(prog.Groups) > 0 {
 		d.syncForwardingLinkHealthWithConfig(mgr, cfg)
 	}
+	d.reconcileBMPListener(cfg.RoutingOptions.BMP)
+}
 
+func (d *Daemon) reconcileBMPListener(desired *config.BMPConfig) {
+	d.reconcileBMPListenerInner(desired, false, 0, nil)
+}
+
+func (d *Daemon) retryBMPListenerBind(ctx context.Context, gen uint64) {
+	d.reconcileBMPListenerInner(nil, true, gen, ctx)
+}
+
+func (d *Daemon) reconcileBMPListenerInner(
+	desired *config.BMPConfig,
+	isRetry bool,
+	retryGen uint64,
+	retryCtx context.Context,
+) {
+	mgr := d.forwardingManager()
 	d.bmpReconcileMu.Lock()
 	defer d.bmpReconcileMu.Unlock()
 
@@ -164,14 +322,25 @@ func (d *Daemon) reconcileBMPAndForwarding(cfg *config.Config) {
 		return
 	}
 
-	desired := cfg.RoutingOptions.BMP
-
 	d.bmpMu.Lock()
+	if isRetry {
+		if (retryCtx != nil && retryCtx.Err() != nil) ||
+			d.bmpGen != retryGen ||
+			d.bmpSrv != nil ||
+			d.bmpCfg == nil ||
+			d.bmpCfg.Listen == "" {
+			d.bmpMu.Unlock()
+			return
+		}
+		cp := *d.bmpCfg
+		cp.Allow = append([]string(nil), d.bmpCfg.Allow...)
+		desired = &cp
+	}
 	curSrv := d.bmpSrv
 	curCfg := d.bmpCfg
 	// Retry when a previous boot bind or config validation failed (curSrv == nil)
 	// even if desired config has not changed.
-	changed := !reflect.DeepEqual(curCfg, desired) || (desired != nil && desired.Listen != "" && curSrv == nil)
+	changed := isRetry || !reflect.DeepEqual(curCfg, desired) || (desired != nil && desired.Listen != "" && curSrv == nil)
 	if !changed {
 		d.bmpMu.Unlock()
 		if curSrv != nil {
@@ -179,10 +348,20 @@ func (d *Daemon) reconcileBMPAndForwarding(cfg *config.Config) {
 		}
 		return
 	}
+	var staleRetryCancel context.CancelFunc
+	if !isRetry {
+		// Authoritative config commit advances bmpGen so any in-flight retry
+		// waiting on bmpReconcileMu sees the newer generation and aborts (#20179).
+		d.bmpGen++
+		staleRetryCancel, _ = d.stopBMPRetryLoopLocked()
+	}
 	// Detach old server under lock, then Close outside d.bmpMu so readers
 	// (bmpStatus) and Tier-0 shutdown never block on socket teardown.
 	d.bmpSrv = nil
 	d.bmpMu.Unlock()
+	if staleRetryCancel != nil {
+		staleRetryCancel()
+	}
 
 	var adopt *bmp.Snapshot
 	var oldTbl string
@@ -197,7 +376,11 @@ func (d *Daemon) reconcileBMPAndForwarding(cfg *config.Config) {
 		d.bmpMu.Lock()
 		d.bmpCfg = nil
 		d.bmpErr = ""
+		retryCancel, _ := d.stopBMPRetryLoopLocked()
 		d.bmpMu.Unlock()
+		if retryCancel != nil {
+			retryCancel()
+		}
 		if oldTbl != "" {
 			// Clear eligibility back to EligOff when BMP is removed so
 			// forwarding groups do not get stuck in permanent EligStale.
@@ -221,8 +404,8 @@ func (d *Daemon) reconcileBMPAndForwarding(cfg *config.Config) {
 		mgr.SetEligibilityState(oldTbl, forwarding.EligStale)
 	}
 
-	// Fail closed if ANY allow-list prefix is malformed: record error and refuse
-	// to start listener (never silently drop an invalid CIDR to widen access).
+	// Fail closed if ANY allow-list prefix is malformed: record error, stop any
+	// retry loop (permanent config error), and refuse to start listener.
 	var allow []netip.Prefix
 	for _, s := range desired.Allow {
 		p, err := netip.ParsePrefix(s)
@@ -231,14 +414,22 @@ func (d *Daemon) reconcileBMPAndForwarding(cfg *config.Config) {
 			d.bmpMu.Lock()
 			d.bmpCfg = &cp
 			d.bmpErr = errMsg
+			retryCancel, _ := d.stopBMPRetryLoopLocked()
 			d.bmpMu.Unlock()
+			if retryCancel != nil {
+				retryCancel()
+			}
 			slog.Warn("bmp receiver config invalid; refusing to start", "listen", desired.Listen, "err", errMsg)
 			return
 		}
 		allow = append(allow, p)
 	}
 
-	srv, err := bmp.Listen(bmp.Config{
+	listenFn := d.bmpListenFn
+	if listenFn == nil {
+		listenFn = bmp.Listen
+	}
+	srv, err := listenFn(bmp.Config{
 		Listen:           desired.Listen,
 		Table:            tbl,
 		Settle:           config.MillisToDuration(desired.SettleMS, 0),
@@ -258,12 +449,13 @@ func (d *Daemon) reconcileBMPAndForwarding(cfg *config.Config) {
 	})
 	if err != nil {
 		d.bmpMu.Lock()
-		// Keep bmpCfg for bmpStatus reporting; bmpSrv remains nil so the next
-		// reconcile retries the bind.
+		// Keep bmpCfg for bmpStatus reporting and arm bounded retry loop so
+		// transient boot/VIP-unavailable binds recover automatically (#20179).
 		d.bmpCfg = &cp
 		d.bmpErr = err.Error()
+		d.ensureBMPRetryLoopLocked()
 		d.bmpMu.Unlock()
-		slog.Warn("bmp receiver listen failed", "listen", desired.Listen, "table", tbl, "err", err)
+		slog.Warn("bmp receiver listen failed; retry armed", "listen", desired.Listen, "table", tbl, "err", err)
 		return
 	}
 
@@ -276,7 +468,11 @@ func (d *Daemon) reconcileBMPAndForwarding(cfg *config.Config) {
 	d.bmpCfg = &cp
 	d.bmpErr = ""
 	d.bmpSrv = srv
+	retryCancel, _ := d.stopBMPRetryLoopLocked()
 	d.bmpMu.Unlock()
+	if retryCancel != nil {
+		retryCancel()
+	}
 
 	mgr.SetEligibility(tbl, srv.Snapshot().Table, srv.State())
 	slog.Info("bmp receiver listening", "listen", srv.Addr().String(), "table", tbl)

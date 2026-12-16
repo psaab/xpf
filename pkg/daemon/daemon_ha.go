@@ -2163,6 +2163,7 @@ func (d *Daemon) reconcileRGState() {
 		d.scheduleConnectedRGRepublish("rg-state-reconcile")
 		d.reconcileIPMonGating()
 		d.scheduleTailscaleHAReconcile()
+		d.scheduleBMPHAReconcile()
 	}
 
 	// #5861: dropped-event safety net. A VRRP event that started/stopped RA
