@@ -10,8 +10,8 @@
 //! the flow whose cache hit happened to land on a global multiple of
 //! 64, so a low-rate flow co-resident with a saturating flow could be
 //! reaped while still actively forwarding. The flow-cache fast path now
-//! calls `SessionTable::touch_if_stale`, a per-session time-threshold
-//! keepalive that needs no worker-local counter.
+//! uses `SessionTable::probe_hit_inner` (fused liveness, per-session
+//! time-threshold keepalive, and accounting) that needs no worker-local counter.
 //!
 //! Originally a pure structural extraction (capacities and access
 //! semantics unchanged from master pre-Phase-9); #2220 then removed the

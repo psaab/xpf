@@ -297,7 +297,7 @@ pub(crate) struct BindingWorker {
     /// `WorkerFlowCacheState`. Field semantics unchanged; access via
     /// `binding.flow.flow_cache`. (#2220 dropped the binding-global
     /// modulo-64 `flow_cache_session_touch` keepalive counter in favour
-    /// of `SessionTable::touch_if_stale`.)
+    /// of per-session keepalive in `SessionTable::probe_hit_inner`.)
     pub(crate) flow: WorkerFlowCacheState,
     /// #1620: cold-path latency histogram worker-local state.
     /// Co-located with `flow` because the policy-eval slow path

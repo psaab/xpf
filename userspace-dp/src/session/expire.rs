@@ -586,7 +586,7 @@ impl SessionTable {
             // reverse are two independent entries that age
             // independently — the read path re-stamps `last_seen_ns`
             // only on the ONE entry a packet's wire tuple resolves
-            // (touch/touch_if_stale/lookup), and `account_packet` folds
+            // (touch/probe_hit_inner/lookup), while packet accounting folds
             // both directions' COUNTERS onto the forward entry without
             // touching either `last_seen_ns`. So a flow active on only
             // one direction (a one-way UDP feed, or a download whose

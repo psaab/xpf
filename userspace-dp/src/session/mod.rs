@@ -7573,58 +7573,23 @@ impl SessionTable {
         }
     }
 
-    /// #2220: per-session keepalive throttle for the flow-cache fast
-    /// path. Refreshes the matched session's `last_seen_ns` ONLY when it
-    /// has gone idle for at least `expires_after_ns / SESSION_KEEPALIVE_DIVISOR`
-    /// — i.e. it is a quarter of the way to its OWN expiry. An
-    /// actively-forwarding cached flow is thus re-stamped whenever its
-    /// idle time crosses `expires_after_ns / N`, keeping its age ~`T/N`
-    /// in steady state regardless of co-resident flow rates, so it can
-    /// never be GC'd mid-flow (reaped only if a real gap exceeds `T`).
-    /// #10885: closing TCP entries still serve cache hits inside their
-    /// deadline, but only a non-FINed, non-reset direction may move it. A
-    /// FIN-owning side and either side of RST/TIME_WAIT keep the close timer
-    /// fixed, allowing the closing entry to expire despite matching traffic.
-    ///
-    /// Why this replaces the prior binding-global modulo-64 counter: that
-    /// counter incremented across ALL flows on the binding and touched
-    /// only the flow that happened to land on a global multiple of 64.
-    /// A low-rate flow co-resident with a saturating flow could be served
-    /// entirely from the cache for the whole timeout window without its
-    /// session ever being touched, then be reaped while still forwarding
-    /// (HA Close delta to the peer + BPF redirect-key deletion + a stale
-    /// flow-cache descriptor out-living its session). See issue #2220.
-    ///
-    /// HOT PATH: one primary-key probe on an ordinary hit, plus the
-    /// reverse-alias index probe for a translated return hit. The throttled
-    /// timestamp write and wheel update run only when actually stale, so
-    /// steady-state per-cache-hit cost is the necessary lookup and compare.
-    /// Allocation-free.
+    /// #20523: TEST-ONLY legacy unfused keepalive oracle (mirroring
+    /// `#[cfg(test)] account_packet`). Production flow-cache hits do NOT call
+    /// `touch_if_stale*`; they execute `probe_hit_inner` via
+    /// `probe_hit_deferring_state_update_with_seq_verdict_lazy_with_hints`,
+    /// which adds companion-crossed resurrection, TCP seq validation, epoch
+    /// checks, and sibling counter folding absent from this historical twin.
+    /// Kept `#[cfg(test)]` solely for historical unit fixtures and `#14945`
+    /// pre-fusion parity checks.
+    #[cfg(test)]
     #[inline]
     pub fn touch_if_stale(&mut self, key: &SessionKey, now_ns: u64) -> bool {
         self.touch_if_stale_with_payload(key, now_ns, 0, 0)
     }
 
-    /// #14935: flow-cache keepalive carrying TCP payload progress. A
-    /// data-bearing segment re-stamps a CLOSING (single-FIN) entry even
-    /// from the FIN-owning direction; bare cache hits (payload unknown,
-    /// pure ACK) keep the #10885 gate. TIME_WAIT (both FINs) and RST
-    /// entries keep the fixed fuse even on payload. Callers that cannot
-    /// derive a payload length pass 0 and retain the pre-#14935 gate.
-    ///
-    /// #14939: this keepalive is also a handshake-completion path. Once
-    /// an ACK-only (PSH+ACK data included — `is_ack_only` ignores
-    /// PSH/URG) segment seeds the flow cache, the completing segment and
-    /// every later segment are served here and never reach the
-    /// `lookup` promotion arm, so `handshake_pending` would never clear
-    /// and both halves would reap on the 20 s opening window mid-flow.
-    /// Mirror the lookup arm's completion predicate exactly (forward
-    /// non-SYN ACK for SYN-first, reverse non-SYN ACK for SYN-ACK-first,
-    /// never on a closing entry — #14630) and propagate via
-    /// `propagate_tcp_state_to_companion`, so completion lands on
-    /// whichever hit path consumes the segment. Steady state costs one
-    /// extra bool check: the arm is gated on `handshake_pending`, which
-    /// is false for every established flow.
+    /// #20523: TEST-ONLY legacy unfused keepalive twin carrying TCP payload
+    /// progress. Production flow-cache hits use `probe_hit_inner`.
+    #[cfg(test)]
     #[inline]
     pub fn touch_if_stale_with_payload(
         &mut self,
@@ -7636,7 +7601,9 @@ impl SessionTable {
         self.touch_if_stale_with_ack(key, now_ns, tcp_flags, payload_len, None)
     }
 
-    /// #16042: keepalive carrying the parsed segment ack.
+    /// #20523: TEST-ONLY legacy unfused keepalive twin carrying parsed ACK.
+    /// Production flow-cache hits use `probe_hit_inner`.
+    #[cfg(test)]
     #[inline]
     pub fn touch_if_stale_with_ack(
         &mut self,

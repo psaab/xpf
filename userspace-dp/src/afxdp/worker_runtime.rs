@@ -177,9 +177,9 @@ pub(crate) struct WorkerRuntimeCounters {
     pub pptp_handle_collisions: u64,
     pub pptp_allocator_collisions: u64,
     /// (no handle in the index, stale handle past the slab, handle resolving to
-    /// a record whose key differs). Both `touch_if_stale` and `account_packet`
-    /// bail SILENTLY on a miss, so a frozen `Pkts: 0` row was previously
-    /// indistinguishable from a genuinely idle flow.
+    /// a record whose key differs). `probe_hit_inner` (and the legacy test-only
+    /// `touch_if_stale`/`account_packet` twins) record these misses explicitly
+    /// so a frozen `Pkts: 0` row is distinguishable from a genuinely idle flow.
     pub session_lookup_miss_no_handle: u64,
     pub session_lookup_miss_stale_handle: u64,
     pub session_lookup_miss_key_mismatch: u64,

@@ -3711,13 +3711,13 @@ fn live_flow_cache_callsite_accounts_the_packet_onto_the_session_6997() {
 /// The negative half is what makes the positive half mean something. Without
 /// it, "the timestamp equals `now_ns`" is satisfied by ANY unconditional write
 /// — including a `touch` that ignores staleness entirely and pays a wheel
-/// re-bucket on every cached packet, which is the cost `touch_if_stale` exists
-/// to avoid.
+/// re-bucket on every cached packet, which is the cost the throttled keepalive
+/// in `probe_hit_inner` exists to avoid.
 ///
-/// RED on revert: delete `sessions.touch_if_stale(..)` and the stale cell fails
-/// (the timestamp stays at the install instant) while the fresh cell keeps
-/// passing — so the pair localises the severance to the call, not to the
-/// callee's threshold.
+/// RED on revert: disable the keepalive refresh inside `probe_hit_inner` (called
+/// via `probe_hit_deferring_state_update_with_seq_verdict_lazy_with_hints`) and
+/// the stale cell fails (the timestamp stays at the install instant) while the
+/// fresh cell keeps passing.
 #[test]
 fn live_flow_cache_callsite_refreshes_only_a_stale_session_6997() {
     let frame = tcp_v4_ack_frame();
