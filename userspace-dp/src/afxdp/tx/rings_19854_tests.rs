@@ -70,3 +70,92 @@ fn maybe_wake_rx_classifies_real_fd_outcomes_and_tx_kick_19854() {
     assert_eq!(binding.telemetry.dbg_rx_wake_tx_kick_err, 1);
     assert_eq!(binding.telemetry.dbg_rx_wake_tx_kick_errno, libc::EBADF);
 }
+
+#[test]
+fn tx_kick_unexpected_errno_publishes_cumulatively_across_window_resets_20528() {
+    let mut binding = BindingWorker::new_for_mirror_test(0, 0, 10, 0);
+
+    // Tick 1: mix EAGAIN, ENOBUFS, unexpected ENETDOWN, and RX-wake ENOTSOCK.
+    record_tx_kick_sendto_errno(
+        libc::EAGAIN,
+        &mut binding.telemetry,
+        &binding.live,
+        &binding.tx_pipeline,
+    );
+    record_tx_kick_sendto_errno(
+        libc::ENOBUFS,
+        &mut binding.telemetry,
+        &binding.live,
+        &binding.tx_pipeline,
+    );
+    record_tx_kick_sendto_errno(
+        libc::ENETDOWN,
+        &mut binding.telemetry,
+        &binding.live,
+        &binding.tx_pipeline,
+    );
+    binding
+        .telemetry
+        .record_rx_wake_tx_kick_outcome(-1, libc::ENOTSOCK);
+
+    assert_eq!(binding.telemetry.dbg_sendto_eagain, 1);
+    assert_eq!(binding.telemetry.dbg_sendto_enobufs, 1);
+    assert_eq!(binding.telemetry.dbg_sendto_err, 1);
+    assert_eq!(binding.telemetry.dbg_sendto_last_errno, libc::ENETDOWN);
+
+    // 1 Hz publish + reset sequence (mirrors worker/loop_body/mod.rs).
+    binding
+        .telemetry
+        .publish_and_reset_tx_kick_errors(&binding.live);
+    binding.telemetry.reset_rx_wake_diag();
+
+    assert_eq!(binding.telemetry.dbg_sendto_err, 0);
+    assert_eq!(binding.telemetry.dbg_sendto_last_errno, 0);
+    assert_eq!(binding.telemetry.dbg_rx_wake_tx_kick_err, 0);
+    assert_eq!(binding.telemetry.dbg_rx_wake_tx_kick_errno, 0);
+
+    let snap1 = binding.live.snapshot();
+    assert_eq!(snap1.dbg_sendto_err, 1);
+    assert_eq!(snap1.dbg_sendto_last_errno, libc::ENETDOWN);
+    assert_eq!(snap1.dbg_rx_wake_tx_kick_err, 1);
+    assert_eq!(snap1.dbg_rx_wake_tx_kick_errno, libc::ENOTSOCK);
+    assert_eq!(snap1.tx_kick_retry_count, 1);
+
+    // Tick 2: quiet window must preserve cumulative counts and last errno.
+    binding
+        .telemetry
+        .publish_and_reset_tx_kick_errors(&binding.live);
+    binding.telemetry.reset_rx_wake_diag();
+    let snap2 = binding.live.snapshot();
+    assert_eq!(snap2.dbg_sendto_err, 1);
+    assert_eq!(snap2.dbg_sendto_last_errno, libc::ENETDOWN);
+    assert_eq!(snap2.dbg_rx_wake_tx_kick_err, 1);
+    assert_eq!(snap2.dbg_rx_wake_tx_kick_errno, libc::ENOTSOCK);
+
+    // Tick 3: new EINVAL and EBADF accumulate counts and update last errno.
+    record_tx_kick_sendto_errno(
+        libc::EINVAL,
+        &mut binding.telemetry,
+        &binding.live,
+        &binding.tx_pipeline,
+    );
+    record_tx_kick_sendto_errno(
+        libc::EINVAL,
+        &mut binding.telemetry,
+        &binding.live,
+        &binding.tx_pipeline,
+    );
+    binding
+        .telemetry
+        .record_rx_wake_tx_kick_outcome(-1, libc::EBADF);
+    binding
+        .telemetry
+        .publish_and_reset_tx_kick_errors(&binding.live);
+    binding.telemetry.reset_rx_wake_diag();
+
+    let snap3 = binding.live.snapshot();
+    assert_eq!(snap3.dbg_sendto_err, 3);
+    assert_eq!(snap3.dbg_sendto_last_errno, libc::EINVAL);
+    assert_eq!(snap3.dbg_rx_wake_tx_kick_err, 2);
+    assert_eq!(snap3.dbg_rx_wake_tx_kick_errno, libc::EBADF);
+}

@@ -367,6 +367,10 @@ impl BindingLiveState {
             // load-bearing synchronization.
             dbg_tx_ring_full: self.dbg_tx_ring_full.load(Ordering::Relaxed),
             dbg_sendto_enobufs: self.dbg_sendto_enobufs.load(Ordering::Relaxed),
+            dbg_sendto_err: self.dbg_sendto_err.load(Ordering::Relaxed),
+            dbg_sendto_last_errno: self.dbg_sendto_last_errno.load(Ordering::Relaxed),
+            dbg_rx_wake_tx_kick_err: self.dbg_rx_wake_tx_kick_err.load(Ordering::Relaxed),
+            dbg_rx_wake_tx_kick_errno: self.dbg_rx_wake_tx_kick_errno.load(Ordering::Relaxed),
             dbg_bound_pending_overflow: self.dbg_bound_pending_overflow.load(Ordering::Relaxed),
             dbg_cos_queue_overflow: self.dbg_cos_queue_overflow.load(Ordering::Relaxed),
             rx_fill_ring_empty_descs: self.rx_fill_ring_empty_descs.load(Ordering::Relaxed),

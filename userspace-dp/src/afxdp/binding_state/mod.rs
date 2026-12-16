@@ -825,6 +825,10 @@ pub(crate) struct BindingLiveState {
     /// read-side publish sink.
     pub(super) dbg_tx_ring_full: AtomicU64,
     pub(super) dbg_sendto_enobufs: AtomicU64,
+    pub(super) dbg_sendto_err: AtomicU64,
+    pub(super) dbg_sendto_last_errno: std::sync::atomic::AtomicI32,
+    pub(super) dbg_rx_wake_tx_kick_err: AtomicU64,
+    pub(super) dbg_rx_wake_tx_kick_errno: std::sync::atomic::AtomicI32,
     /// #802/#804: per-binding `bound_pending` FIFO overflow counter —
     /// incremented when `bound_pending_tx_local`/`bound_pending_tx_prepared`
     /// evict an item because the FIFO is above `max_pending_tx`. This is
@@ -1131,9 +1135,14 @@ const _: [(); 64] = [(); std::mem::align_of::<BindingLiveState>()];
 // 64B cache line (3136 -> 3200), `pending_tx_admitted` aligns to offset 1088
 // (1088 % 64 == 0), and `delta_loss_pending` moves 3121 -> 3177 in both prod &
 // test builds.
-const _: [(); 3200] = [(); std::mem::size_of::<BindingLiveState>()];
+// #20528 adds four unconditional TX-kick error atomics (`dbg_sendto_err`,
+// `dbg_sendto_last_errno`, `dbg_rx_wake_tx_kick_err`, `dbg_rx_wake_tx_kick_errno`,
+// +24 bytes) before `delta_loss_pending`: size grows by one 64B alignment unit
+// (3200 -> 3264), `pending_tx_admitted` stays aligned at 1088, and
+// `delta_loss_pending` moves 3177 -> 3201 in both prod & test builds.
+const _: [(); 3264] = [(); std::mem::size_of::<BindingLiveState>()];
 const _: [(); 1088] = [(); std::mem::offset_of!(BindingLiveState, pending_tx_admitted)];
-const _: [(); 3177] = [(); std::mem::offset_of!(BindingLiveState, delta_loss_pending)];
+const _: [(); 3201] = [(); std::mem::offset_of!(BindingLiveState, delta_loss_pending)];
 const _: () = assert!(std::mem::offset_of!(BindingLiveState, pending_tx_admitted) % 64 == 0);
 
 impl BindingLiveState {
@@ -1368,6 +1377,10 @@ impl BindingLiveState {
             // published by the worker's per-second debug tick.
             dbg_tx_ring_full: AtomicU64::new(0),
             dbg_sendto_enobufs: AtomicU64::new(0),
+            dbg_sendto_err: AtomicU64::new(0),
+            dbg_sendto_last_errno: std::sync::atomic::AtomicI32::new(0),
+            dbg_rx_wake_tx_kick_err: AtomicU64::new(0),
+            dbg_rx_wake_tx_kick_errno: std::sync::atomic::AtomicI32::new(0),
             dbg_bound_pending_overflow: AtomicU64::new(0),
             dbg_cos_queue_overflow: AtomicU64::new(0),
             rx_fill_ring_empty_descs: AtomicU64::new(0),

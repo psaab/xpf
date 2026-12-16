@@ -1130,6 +1130,18 @@ pub(crate) struct BindingStatus {
     pub dbg_tx_ring_full: u64,
     #[serde(rename = "dbg_sendto_enobufs", default)]
     pub dbg_sendto_enobufs: u64,
+    /// #20528: cumulative unexpected TX-kick `sendto(2)` errors (errno outside
+    /// EAGAIN/EWOULDBLOCK/ENOBUFS) and last observed errno, plus RX-wake TX-kick
+    /// error count and last errno. Published on the 1 Hz worker tick before the
+    /// local debug window resets so release builds retain fault telemetry.
+    #[serde(rename = "dbg_sendto_err", default)]
+    pub dbg_sendto_err: u64,
+    #[serde(rename = "dbg_sendto_last_errno", default)]
+    pub dbg_sendto_last_errno: i32,
+    #[serde(rename = "dbg_rx_wake_tx_kick_err", default)]
+    pub dbg_rx_wake_tx_kick_err: u64,
+    #[serde(rename = "dbg_rx_wake_tx_kick_errno", default)]
+    pub dbg_rx_wake_tx_kick_errno: i32,
     // #804: split from the old conflated `dbg_pending_overflow`. Two
     // distinct write-sites, two distinct wire keys. Pre-#804 snapshots
     // will deserialize both as 0 (`default`), which is the right
@@ -1271,6 +1283,14 @@ pub(crate) struct BindingCountersSnapshot {
     pub dbg_tx_ring_full: u64,
     #[serde(rename = "dbg_sendto_enobufs", default)]
     pub dbg_sendto_enobufs: u64,
+    #[serde(rename = "dbg_sendto_err", default)]
+    pub dbg_sendto_err: u64,
+    #[serde(rename = "dbg_sendto_last_errno", default)]
+    pub dbg_sendto_last_errno: i32,
+    #[serde(rename = "dbg_rx_wake_tx_kick_err", default)]
+    pub dbg_rx_wake_tx_kick_err: u64,
+    #[serde(rename = "dbg_rx_wake_tx_kick_errno", default)]
+    pub dbg_rx_wake_tx_kick_errno: i32,
     // #804: split wire keys — `default` on both so a helper snapshot
     // that pre-dates the split (field absent on the wire) deserializes
     // as 0 rather than failing.
@@ -1427,6 +1447,10 @@ impl From<&BindingStatus> for BindingCountersSnapshot {
             queue_id: b.queue_id,
             dbg_tx_ring_full: b.dbg_tx_ring_full,
             dbg_sendto_enobufs: b.dbg_sendto_enobufs,
+            dbg_sendto_err: b.dbg_sendto_err,
+            dbg_sendto_last_errno: b.dbg_sendto_last_errno,
+            dbg_rx_wake_tx_kick_err: b.dbg_rx_wake_tx_kick_err,
+            dbg_rx_wake_tx_kick_errno: b.dbg_rx_wake_tx_kick_errno,
             dbg_bound_pending_overflow: b.dbg_bound_pending_overflow,
             dbg_cos_queue_overflow: b.dbg_cos_queue_overflow,
             rx_fill_ring_empty_descs: b.rx_fill_ring_empty_descs,

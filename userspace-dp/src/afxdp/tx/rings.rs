@@ -709,43 +709,48 @@ pub(in crate::afxdp) fn maybe_wake_tx_fields(
         }
         if rc < 0 {
             let errno = unsafe { *libc::__errno_location() };
-            // EAGAIN/EWOULDBLOCK is normal for MSG_DONTWAIT; ENOBUFS means kernel dropped.
-            if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK {
-                telemetry.dbg_sendto_eagain += 1;
-                // #825 plan §3.3 site 1 / §5: parallel atomic to
-                // `dbg_sendto_eagain` (which is worker-local and
-                // never published). Counts outer `sendto` returns
-                // where `errno ∈ {EAGAIN, EWOULDBLOCK}` — the
-                // "ring pushed back" signal T1 (#819 §4.1) keys
-                // off. `dbg_sendto_eagain` stays in place: the
-                // worker-local debug-tick log at
-                // `worker.rs:~1051` continues to work.
-                crate::afxdp::add_single_writer_relaxed(
-                    &live.owner_profile_owner.tx_kick_retry_count,
-                    1,
-                );
-            } else if errno == libc::ENOBUFS {
-                telemetry.dbg_sendto_enobufs += 1;
-                if telemetry.dbg_sendto_enobufs <= 10 {
-                    eprintln!(
-                        "TX_ENOBUFS: outstanding_tx={} free_tx={}",
-                        tx_pipeline.outstanding_tx,
-                        tx_pipeline.free_tx_frames.len(),
-                    );
-                }
-            } else {
-                telemetry.dbg_sendto_err += 1;
-                if telemetry.dbg_sendto_err <= 5 {
-                    eprintln!(
-                        "DBG SENDTO_ERR: errno={} outstanding_tx={} free_tx={}",
-                        errno,
-                        tx_pipeline.outstanding_tx,
-                        tx_pipeline.free_tx_frames.len(),
-                    );
-                }
-            }
+            record_tx_kick_sendto_errno(errno, telemetry, live, tx_pipeline);
         }
         timers.last_tx_wake_ns = timers.last_tx_wake_ns.max(now_ns);
+    }
+}
+
+/// #20528: Classify a failed TX-kick `sendto(2)` errno across EAGAIN/EWOULDBLOCK,
+/// ENOBUFS, and unexpected errors (recording both count and last errno on
+/// `telemetry` so the 1 Hz publisher exposes them cumulatively in release status).
+#[inline]
+pub(in crate::afxdp) fn record_tx_kick_sendto_errno(
+    errno: i32,
+    telemetry: &mut crate::afxdp::worker::WorkerTelemetry,
+    live: &BindingLiveState,
+    tx_pipeline: &crate::afxdp::worker::WorkerTxPipeline,
+) {
+    if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK {
+        telemetry.dbg_sendto_eagain += 1;
+        crate::afxdp::add_single_writer_relaxed(
+            &live.owner_profile_owner.tx_kick_retry_count,
+            1,
+        );
+    } else if errno == libc::ENOBUFS {
+        telemetry.dbg_sendto_enobufs += 1;
+        if telemetry.dbg_sendto_enobufs <= 10 {
+            eprintln!(
+                "TX_ENOBUFS: outstanding_tx={} free_tx={}",
+                tx_pipeline.outstanding_tx,
+                tx_pipeline.free_tx_frames.len(),
+            );
+        }
+    } else {
+        telemetry.dbg_sendto_err += 1;
+        telemetry.dbg_sendto_last_errno = errno;
+        if telemetry.dbg_sendto_err <= 5 {
+            eprintln!(
+                "DBG SENDTO_ERR: errno={} outstanding_tx={} free_tx={}",
+                errno,
+                tx_pipeline.outstanding_tx,
+                tx_pipeline.free_tx_frames.len(),
+            );
+        }
     }
 }
 

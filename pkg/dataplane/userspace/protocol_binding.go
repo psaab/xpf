@@ -465,6 +465,10 @@ type BindingStatus struct {
 	// which is the right backward-compat behavior.
 	DbgTxRingFull           uint64 `json:"dbg_tx_ring_full,omitempty"`
 	DbgSendtoENOBUFS        uint64 `json:"dbg_sendto_enobufs,omitempty"`
+	DbgSendtoErr            uint64 `json:"dbg_sendto_err,omitempty"`
+	DbgSendtoLastErrno      int32  `json:"dbg_sendto_last_errno,omitempty"`
+	DbgRxWakeTxKickErr      uint64 `json:"dbg_rx_wake_tx_kick_err,omitempty"`
+	DbgRxWakeTxKickErrno    int32  `json:"dbg_rx_wake_tx_kick_errno,omitempty"`
 	DbgBoundPendingOverflow uint64 `json:"dbg_bound_pending_overflow,omitempty"`
 	DbgCoSQueueOverflow     uint64 `json:"dbg_cos_queue_overflow,omitempty"`
 	RxFillRingEmptyDescs    uint64 `json:"rx_fill_ring_empty_descs,omitempty"`
@@ -535,11 +539,15 @@ type BindingStatus struct {
 //
 // #802.
 type BindingCountersSnapshot struct {
-	WorkerID         uint32 `json:"worker_id"`
-	Ifindex          int    `json:"ifindex,omitempty"`
-	QueueID          uint32 `json:"queue_id"`
-	DbgTxRingFull    uint64 `json:"dbg_tx_ring_full,omitempty"`
-	DbgSendtoENOBUFS uint64 `json:"dbg_sendto_enobufs,omitempty"`
+	WorkerID             uint32 `json:"worker_id"`
+	Ifindex              int    `json:"ifindex,omitempty"`
+	QueueID              uint32 `json:"queue_id"`
+	DbgTxRingFull        uint64 `json:"dbg_tx_ring_full,omitempty"`
+	DbgSendtoENOBUFS     uint64 `json:"dbg_sendto_enobufs,omitempty"`
+	DbgSendtoErr         uint64 `json:"dbg_sendto_err,omitempty"`
+	DbgSendtoLastErrno   int32  `json:"dbg_sendto_last_errno,omitempty"`
+	DbgRxWakeTxKickErr   uint64 `json:"dbg_rx_wake_tx_kick_err,omitempty"`
+	DbgRxWakeTxKickErrno int32  `json:"dbg_rx_wake_tx_kick_errno,omitempty"`
 	// #804: split from the pre-#804 `dbg_pending_overflow` field. Two
 	// distinct increment sites (bound-pending FIFO evict in tx.rs vs
 	// CoS queue admission in enqueue_cos_item) now publish two

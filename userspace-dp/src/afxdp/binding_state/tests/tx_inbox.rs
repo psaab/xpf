@@ -211,8 +211,13 @@ fn enqueue_tx_owned_below_cap_does_not_touch_overflow_counter() {
 // ordinal 19, `SCREEN_REASON_DROP_COUNT` 19 -> 20) ahead of both sentinels:
 // offsets advance by 8 bytes (2952 -> 2960, 3081 -> 3089), size remains 3136
 // in both production and test builds.
+// #20528 adds four unconditional TX-kick error atomics (`dbg_sendto_err`,
+// `dbg_sendto_last_errno`, `dbg_rx_wake_tx_kick_err`, `dbg_rx_wake_tx_kick_errno`,
+// +24 bytes) before `delta_loss_pending`: size grows 3200 -> 3264,
+// `pending_tx_admitted` stays aligned at 1088, and `delta_loss_pending` moves
+// 3177 -> 3201 in both production and test builds.
 fn admission_attempt_instrument_leaves_four_pinned_layout_values_unchanged_6304() {
-    assert_eq!(std::mem::size_of::<BindingLiveState>(), 3200,);
+    assert_eq!(std::mem::size_of::<BindingLiveState>(), 3264,);
     assert_eq!(
         std::mem::align_of::<BindingLiveState>(),
         64,
@@ -225,8 +230,8 @@ fn admission_attempt_instrument_leaves_four_pinned_layout_values_unchanged_6304(
     );
     assert_eq!(
         std::mem::offset_of!(BindingLiveState, delta_loss_pending),
-        3177,
-        "compiler-measured final-field offset after cache-padding pending_tx_admitted"
+        3201,
+        "compiler-measured final-field offset after cache-padding pending_tx_admitted and #20528 TX-kick atomics"
     );
 }
 

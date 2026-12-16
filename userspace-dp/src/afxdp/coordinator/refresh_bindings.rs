@@ -298,6 +298,10 @@ fn copy_live_snapshot(binding: &mut BindingStatus, snap: BindingLiveSnapshot) {
     // `debug_outstanding_tx` for the operator-facing name.
     binding.dbg_tx_ring_full = snap.dbg_tx_ring_full;
     binding.dbg_sendto_enobufs = snap.dbg_sendto_enobufs;
+    binding.dbg_sendto_err = snap.dbg_sendto_err;
+    binding.dbg_sendto_last_errno = snap.dbg_sendto_last_errno;
+    binding.dbg_rx_wake_tx_kick_err = snap.dbg_rx_wake_tx_kick_err;
+    binding.dbg_rx_wake_tx_kick_errno = snap.dbg_rx_wake_tx_kick_errno;
     // #804: split counters — bound-pending FIFO vs CoS
     // queue admission. Pre-#804 a single `dbg_pending_overflow`
     // was published; the wire name was removed because
@@ -584,6 +588,10 @@ fn zero_unbound_slot(binding: &mut BindingStatus) {
     // has no live state (unregistered slot).
     binding.dbg_tx_ring_full = 0;
     binding.dbg_sendto_enobufs = 0;
+    binding.dbg_sendto_err = 0;
+    binding.dbg_sendto_last_errno = 0;
+    binding.dbg_rx_wake_tx_kick_err = 0;
+    binding.dbg_rx_wake_tx_kick_errno = 0;
     binding.dbg_bound_pending_overflow = 0;
     binding.dbg_cos_queue_overflow = 0;
     binding.rx_fill_ring_empty_descs = 0;

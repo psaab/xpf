@@ -2022,6 +2022,10 @@ pub(crate) struct BindingLiveSnapshot {
     // atomics that are published by the worker's per-second debug tick.
     pub(crate) dbg_tx_ring_full: u64,
     pub(crate) dbg_sendto_enobufs: u64,
+    pub(crate) dbg_sendto_err: u64,
+    pub(crate) dbg_sendto_last_errno: i32,
+    pub(crate) dbg_rx_wake_tx_kick_err: u64,
+    pub(crate) dbg_rx_wake_tx_kick_errno: i32,
     // #802/#804: split — see `BindingLiveState` for write-site semantics.
     pub(crate) dbg_bound_pending_overflow: u64,
     pub(crate) dbg_cos_queue_overflow: u64,

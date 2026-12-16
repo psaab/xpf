@@ -1814,7 +1814,7 @@ pub(crate) fn worker_loop(
                     b.telemetry.dbg_tx_ring_full = 0;
                     b.telemetry.dbg_completions_reaped = 0;
                     b.telemetry.dbg_sendto_calls = 0;
-                    b.telemetry.dbg_sendto_err = 0;
+                    b.telemetry.publish_and_reset_tx_kick_errors(&b.live);
                     b.telemetry.dbg_sendto_eagain = 0;
                     b.telemetry.dbg_sendto_enobufs = 0;
                     b.telemetry.dbg_bound_pending_overflow = 0;

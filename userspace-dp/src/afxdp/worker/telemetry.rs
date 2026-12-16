@@ -31,6 +31,7 @@ pub(crate) struct WorkerTelemetry {
     pub(crate) dbg_tx_completion_ring_available_max: u32,
     pub(crate) dbg_sendto_calls: u64,
     pub(crate) dbg_sendto_err: u64,
+    pub(crate) dbg_sendto_last_errno: i32,
     pub(crate) dbg_sendto_eagain: u64,
     pub(crate) dbg_sendto_enobufs: u64,
     // #802/#804: per-binding bound-pending / CoS overflow counters
@@ -155,6 +156,37 @@ impl WorkerTelemetry {
         self.dbg_rx_wake_poll_err = 0;
         self.dbg_rx_wake_poll_errno = 0;
         self.dbg_rx_wake_tx_kick_ok = 0;
+        self.dbg_rx_wake_tx_kick_err = 0;
+        self.dbg_rx_wake_tx_kick_errno = 0;
+    }
+
+    /// #20528: Publish unexpected TX-kick `sendto` errors (non-EAGAIN/ENOBUFS)
+    /// and RX-wake TX-kick errors into `BindingLiveState` BEFORE the 1 Hz
+    /// worker-local window reset so persistent failures survive across ticks
+    /// in release builds without `debug-log`.
+    pub(in crate::afxdp) fn publish_and_reset_tx_kick_errors(
+        &mut self,
+        live: &crate::afxdp::BindingLiveState,
+    ) {
+        use std::sync::atomic::Ordering;
+        if self.dbg_sendto_err != 0 {
+            live.dbg_sendto_err
+                .fetch_add(self.dbg_sendto_err, Ordering::Relaxed);
+        }
+        if self.dbg_sendto_last_errno != 0 {
+            live.dbg_sendto_last_errno
+                .store(self.dbg_sendto_last_errno, Ordering::Relaxed);
+        }
+        if self.dbg_rx_wake_tx_kick_err != 0 {
+            live.dbg_rx_wake_tx_kick_err
+                .fetch_add(self.dbg_rx_wake_tx_kick_err, Ordering::Relaxed);
+        }
+        if self.dbg_rx_wake_tx_kick_errno != 0 {
+            live.dbg_rx_wake_tx_kick_errno
+                .store(self.dbg_rx_wake_tx_kick_errno, Ordering::Relaxed);
+        }
+        self.dbg_sendto_err = 0;
+        self.dbg_sendto_last_errno = 0;
         self.dbg_rx_wake_tx_kick_err = 0;
         self.dbg_rx_wake_tx_kick_errno = 0;
     }
