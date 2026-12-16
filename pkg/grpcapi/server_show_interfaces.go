@@ -112,6 +112,13 @@ func (s *Server) GetInterfaces(_ context.Context, _ *pb.GetInterfacesRequest) (*
 	return resp, nil
 }
 
+var (
+	netInterfaceByNameGRPC = net.InterfaceByName
+	ifaceAddrsGRPC         = func(ifi *net.Interface) ([]net.Addr, error) {
+		return ifi.Addrs()
+	}
+)
+
 func (s *Server) ShowInterfacesDetail(_ context.Context, req *pb.ShowInterfacesDetailRequest) (*pb.ShowInterfacesDetailResponse, error) {
 	cfg := s.store.ActiveConfig()
 	if cfg == nil {
@@ -242,7 +249,7 @@ func (s *Server) ShowInterfacesDetail(_ context.Context, req *pb.ShowInterfacesD
 			kernelLookup = config.LinuxIfName(rethMember)
 		}
 
-		iface, ifErr := net.InterfaceByName(kernelLookup)
+		iface, ifErr := netInterfaceByNameGRPC(kernelLookup)
 		if ifErr != nil && !isReth {
 			fmt.Fprintf(&buf, "Physical interface: %s, Not present\n\n", physName)
 			continue
@@ -499,12 +506,15 @@ func (s *Server) ShowInterfacesDetail(_ context.Context, req *pb.ShowInterfacesD
 					}
 				}
 			} else {
-				liface, _ := net.InterfaceByName(lookupName)
-				if liface == nil {
+				liface, _ := netInterfaceByNameGRPC(lookupName)
+				// #20244: never fall back to the parent netdev for an absent
+				// tagged VLAN child — borrowing parent addresses prints unit 0's
+				// IPs under the missing logical unit.
+				if liface == nil && li.vlanID == 0 {
 					liface = iface
 				}
 				if liface != nil {
-					if addrs, err := liface.Addrs(); err == nil {
+					if addrs, err := ifaceAddrsGRPC(liface); err == nil {
 						for _, addr := range addrs {
 							a := addr.String()
 							ip, _, err := net.ParseCIDR(a)
