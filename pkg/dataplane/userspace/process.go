@@ -613,9 +613,12 @@ func (m *Manager) ensureProcessLocked(cfg config.UserspaceConfig) (retErr error)
 				if m.pbaSyncHasSnapshot {
 					m.pbaSyncPending = true
 				}
+				// Arm deferred EVPN replay on helper restart (#20165): do NOT replay
+				// before apply_snapshot installs L2 bridge domains, or sync_evpn_fdb
+				// skips every unknown domain, stores an empty live map, and clears
+				// evpnSyncPending.
 				if len(m.lastEvpnDomains) > 0 {
 					m.evpnSyncPending = true
-					m.replayCachedEVPNLocked()
 				}
 				// Arm deferred MPLS replay on helper restart (#19810): do NOT replay
 				// before apply_snapshot populates self.forwarding.egress, or swap/php

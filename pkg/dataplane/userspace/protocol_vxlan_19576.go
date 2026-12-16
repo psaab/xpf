@@ -186,6 +186,13 @@ func (m *Manager) SyncEVPNFDB(domains []routing.EVPNDomainState) error {
 	if m.proc == nil {
 		return ErrUserspaceHelperNotRunning
 	}
+	// #20165: on a freshly restarted helper whose snapshot has not yet
+	// installed bridge domains, defer live EVPN replay until apply_snapshot
+	// finishes so sync_evpn_fdb does not silently skip unknown domains and
+	// clear evpnSyncPending.
+	if m.lastSnapshot != nil && m.publishedSnapshot == 0 {
+		return nil
+	}
 	_, err := m.requestDetailedLocked(ControlRequest{
 		Type:           "sync_evpn_fdb",
 		EvpnDomains:    wire,
@@ -202,6 +209,9 @@ func (m *Manager) SyncEVPNFDB(domains []routing.EVPNDomainState) error {
 // restarted helper process. Caller holds m.mu.
 func (m *Manager) replayCachedEVPNLocked() {
 	if !m.evpnSyncPending || m.proc == nil {
+		return
+	}
+	if m.lastSnapshot != nil && m.publishedSnapshot == 0 {
 		return
 	}
 	_, err := m.requestDetailedLocked(ControlRequest{

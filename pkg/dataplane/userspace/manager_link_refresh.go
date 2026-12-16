@@ -141,6 +141,7 @@ func (m *Manager) RefreshInterfaceRowsForLink(cfg *config.Config, linuxName stri
 	next.Interfaces = markConnectedRGPeerOwned(cfg, next.Interfaces, m.rgPrimaryNowLocked())
 	next.Fabrics = buildFabricSnapshotsFrom(cfg, liveXfrm)
 	next.BridgeDomains = buildBridgeDomainSnapshots(cfg, next.Interfaces)
+	m.mergeCachedEVPNIntoSnapshotLocked(&next)
 	next.TunnelEndpoints = buildTunnelEndpointSnapshots(cfg, next.Interfaces)
 	next.MirrorConfigs, next.MirrorExclusions = buildMirrorConfigSnapshots(cfg, next.Interfaces)
 	// #14133: re-establish the full-build zone-isolation invariant on the

@@ -257,12 +257,13 @@ func (m *Manager) syncSnapshotLocked() error {
 	// captures whether any clear marker (ClearPolicies, ClearZones,
 	// ClearInterfaces) was in force before the send spends them, so the tail's
 	// postPublishHash recomputes once over the spent struct when needed.
+	// Merge cached dynamic EVPN/MPLS state into retained BEFORE cloning
+	// publishSnap so both ContentDigest (#15955/#19810) and retained write-back
+	// (*m.lastSnapshot = retained, #20165) carry live dynamic seeds.
+	m.mergeCachedEVPNIntoSnapshotLocked(&retained)
+	m.mergeCachedMPLSIntoSnapshotLocked(&retained)
 	publishSnap := retained
 	publishSnap.Neighbors = filterPublishableNeighbors(retained.Neighbors)
-	// Merge cached dynamic EVPN/MPLS state into publishSnap BEFORE computing
-	// publishHash so ContentDigest matches the exact wire snapshot (#15955/#19810).
-	m.mergeCachedEVPNIntoSnapshotLocked(&publishSnap)
-	m.mergeCachedMPLSIntoSnapshotLocked(&publishSnap)
 	if retained.fullBuild {
 		// #19349: re-mark each authorized-clear marker ONLY when the
 		// original Manager.Compile full build recorded build-origin

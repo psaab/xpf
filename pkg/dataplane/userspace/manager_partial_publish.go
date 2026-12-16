@@ -40,8 +40,9 @@ func (m *Manager) cloneRetainedSnapshotLocked() (ConfigSnapshot, bool) {
 	if !m.pendingFullSnapshotMetadata {
 		stripSingleUseCommitMetadata(&next)
 	}
-	// Preserve live dynamic AF_MPLS routes (and authoritative empty withdrawals)
-	// across all partial publishes before snapshotContentHash runs (#19810).
+	// Preserve live dynamic EVPN MACs/VTEPs (#20165) and AF_MPLS routes (#19810)
+	// across all partial publishes before snapshotContentHash runs.
+	m.mergeCachedEVPNIntoSnapshotLocked(&next)
 	m.mergeCachedMPLSIntoSnapshotLocked(&next)
 	// Rebase live GeoIP table onto every retained partial clone before hashing
 	// or sending so a partial publish (scheduler, route overlay, link refresh,
