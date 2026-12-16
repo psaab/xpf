@@ -549,8 +549,24 @@ cp "${WHOLE_MOVED_FW1:?}" "$WHOLE_FW1"
 printf 'moved\n' > "${WHOLE_MOVED_MARKER:?}"
 fi
 ;;
-*"pgrep -x iperf3"*|*"ping "*|*"pkill -9 iperf3"*|*"bash -c"*)
+*"pgrep -x iperf3"*)
+pg_count=$(cat "${WHOLE_PGREP_COUNT:?}" 2>/dev/null || echo 0)
+pg_count=$((pg_count + 1))
+printf '%s\n' "$pg_count" > "$WHOLE_PGREP_COUNT"
+if [[ -n "${WHOLE_PGREP_STOP_AT:-}" && "$pg_count" -ge "$WHOLE_PGREP_STOP_AT" ]]; then
+exit 1
+fi
 exit 0
+;;
+*"ping "*|*"pkill -9 iperf3"*|*"bash -c"*)
+exit 0
+;;
+*"grep -q iperf Done"*)
+grep -q "iperf Done" "${WHOLE_IPERF_LOG:?}"
+exit $?
+;;
+*"grep SUM"*)
+grep 'SUM' "${WHOLE_IPERF_LOG:?}" || true
 ;;
 *"tail "*|*"grep "*)
 cat "${WHOLE_IPERF_LOG:?}"
@@ -569,27 +585,31 @@ chmod +x "$whole_dir/bin/incus" "$whole_dir/bin/sleep"
 whole_harness="${STRESS_FAILOVER_HARNESS:-${SCRIPT_DIR}/test-stress-failover.sh}"
 whole_lock="${whole_dir}/cluster.lock"
 run_whole_harness() {
-local mode="$1"
+local mode="$1" pgrep_stop="${2:-}" log_file="${3:-$whole_dir/iperf.log}" cycles="${4:-1}"
 cp "$whole_dir/init-fw0.txt" "$whole_dir/current-fw0.txt"
 cp "$whole_dir/init-fw1.txt" "$whole_dir/current-fw1.txt"
 : > "$whole_dir/status-calls"
 : > "$whole_dir/moved.marker"
+printf '0\n' > "$whole_dir/pgrep.count"
+WHOLE_OUT="$whole_dir/run-${mode}-${pgrep_stop:-all}-c${cycles}.out"
 if env \
 PATH="$whole_dir/bin:$PATH" \
 BPFRX_CLUSTER_ENV="" \
 FW0=fw0 FW1=fw1 CLUSTER_LAN_HOST=lan \
-TOTAL_CYCLES=1 FAILOVER_INTERVAL=2 IPERF_STREAMS=8 \
+TOTAL_CYCLES="$cycles" FAILOVER_INTERVAL=2 IPERF_STREAMS=8 \
 STRESS_OWNER_TIMEOUT=0 STRESS_OWNER_INTERVAL=1 \
 XPF_CLUSTER_LOCK="$whole_lock" XPF_CLUSTER_LOCK_HELD="$whole_lock:$$" \
 WHOLE_MODE="$mode" \
 WHOLE_STATUS_CALLS="$whole_dir/status-calls" \
+WHOLE_PGREP_COUNT="$whole_dir/pgrep.count" \
+WHOLE_PGREP_STOP_AT="$pgrep_stop" \
 WHOLE_FW0="$whole_dir/current-fw0.txt" WHOLE_FW1="$whole_dir/current-fw1.txt" \
 WHOLE_INIT_FW0="$whole_dir/init-fw0.txt" WHOLE_INIT_FW1="$whole_dir/init-fw1.txt" \
 WHOLE_RESET_FW0="$whole_dir/reset-fw0.txt" WHOLE_RESET_FW1="$whole_dir/reset-fw1.txt" \
 WHOLE_MOVED_FW0="$whole_dir/moved-fw0.txt" WHOLE_MOVED_FW1="$whole_dir/moved-fw1.txt" \
 WHOLE_MOVED_MARKER="$whole_dir/moved.marker" \
-WHOLE_IPERF_LOG="$whole_dir/iperf.log" \
-bash "$whole_harness" > "$whole_dir/run-${mode}.out" 2>&1; then
+WHOLE_IPERF_LOG="$log_file" \
+bash "$whole_harness" > "$WHOLE_OUT" 2>&1; then
 WHOLE_RC=0
 else
 WHOLE_RC=$?
@@ -599,34 +619,93 @@ WHOLE_READS=$(wc -l < "$whole_dir/status-calls")
 
 run_whole_harness unchanged
 if [[ "$WHOLE_RC" -eq 1 && "$WHOLE_READS" -eq 10 && \
-$(<"$whole_dir/run-unchanged.out") == *'cycle 1 failover: RG1 did not move'* && \
-$(<"$whole_dir/run-unchanged.out") == *'all streams alive'* && \
-$(<"$whole_dir/run-unchanged.out") == *'iperf3 throughput: 8.0000 Gbps'* && \
-$(<"$whole_dir/run-unchanged.out") != *'all 1 failover cycles completed'* ]]; then
+$(<"$WHOLE_OUT") == *'cycle 1 failover: RG1 did not move'* && \
+$(<"$WHOLE_OUT") == *'all streams alive'* && \
+$(<"$WHOLE_OUT") == *'iperf3 throughput: 8.0000 Gbps'* && \
+$(<"$WHOLE_OUT") != *'all 1 failover cycles completed'* ]]; then
 ok 'whole harness rejects unchanged ownership while healthy traffic and final SUM pass'
 else
-bad "unchanged-owner whole harness unexpected (rc=$WHOLE_RC, reads=$WHOLE_READS, output=$(<"$whole_dir/run-unchanged.out"))"
+bad "unchanged-owner whole harness unexpected (rc=$WHOLE_RC, reads=$WHOLE_READS, output=$(<"$WHOLE_OUT"))"
 fi
 
 run_whole_harness mover
 if [[ "$WHOLE_RC" -eq 0 && "$WHOLE_READS" -eq 10 && \
-$(<"$whole_dir/run-mover.out") == *'cycle 1 failover: RG1 settled on node1'* && \
-$(<"$whole_dir/run-mover.out") == *'cycle 1 failback: RG1 settled on node0'* && \
-$(<"$whole_dir/run-mover.out") == *'final RG1 owner is fw0 (both node queries)'* && \
-$(<"$whole_dir/run-mover.out") == *'all 1 failover cycles completed'* ]]; then
+$(<"$WHOLE_OUT") == *'cycle 1 failover: RG1 settled on node1'* && \
+$(<"$WHOLE_OUT") == *'cycle 1 failback: RG1 settled on node0'* && \
+$(<"$WHOLE_OUT") == *'final RG1 owner is fw0 (both node queries)'* && \
+$(<"$WHOLE_OUT") == *'all 1 failover cycles completed'* ]]; then
 ok 'whole harness accepts real-output mover and proves failback/final fw0 owner'
 else
-bad "real-output mover whole harness unexpected (rc=$WHOLE_RC, reads=$WHOLE_READS, output=$(<"$whole_dir/run-mover.out"))"
+bad "real-output mover whole harness unexpected (rc=$WHOLE_RC, reads=$WHOLE_READS, output=$(<"$WHOLE_OUT"))"
 fi
 
 run_whole_harness stuck
 if [[ "$WHOLE_RC" -eq 1 && "$WHOLE_READS" -eq 10 && \
-$(<"$whole_dir/run-stuck.out") == *'cycle 1 failback: RG1 did not move'* && \
-$(<"$whole_dir/run-stuck.out") == *'final RG1 owner is not proven on fw0'* && \
-$(<"$whole_dir/run-stuck.out") != *'all 1 failover cycles completed'* ]]; then
+$(<"$WHOLE_OUT") == *'cycle 1 failback: RG1 did not move'* && \
+$(<"$WHOLE_OUT") == *'final RG1 owner is not proven on fw0'* && \
+$(<"$WHOLE_OUT") != *'all 1 failover cycles completed'* ]]; then
 ok 'whole harness rejects a stuck-after-failback owner and reports final owner unproven'
 else
-bad "stuck-after-failback whole harness unexpected (rc=$WHOLE_RC, reads=$WHOLE_READS, output=$(<"$whole_dir/run-stuck.out"))"
+bad "stuck-after-failback whole harness unexpected (rc=$WHOLE_RC, reads=$WHOLE_READS, output=$(<"$WHOLE_OUT"))"
+fi
+
+# #20251: duration budget covers per-cycle poll/exec overhead + pre-cycle sleeps,
+# and normal 'iperf Done' completion is never scored 'iperf3 died'.
+budget_default=$(stress_budget_iperf_duration 10 60 30 5)
+if (( budget_default >= 10 * (60 + 60) + 60 )); then
+ok "duration budget includes per-cycle poll/exec overhead (10x60s -> ${budget_default}s)"
+else
+bad "duration budget too small for 10x60s with 30s owner timeout (got ${budget_default}s)"
+fi
+
+cp "$whole_dir/iperf.log" "$whole_dir/iperf-done.log"
+printf 'iperf Done.\n' >> "$whole_dir/iperf-done.log"
+
+# pgrep call 1 = startup, call 2 = after cycle 1 failover, call 3 = after cycle 1 failback.
+# Normal completion right after final failback (1-cycle run, call 3) PASSes without 'iperf3 died'.
+run_whole_harness mover 3 "$whole_dir/iperf-done.log" 1
+if [[ "$WHOLE_RC" -eq 0 && \
+$(<"$WHOLE_OUT") != *'iperf3 died'* && \
+$(<"$WHOLE_OUT") == *'completed cleanly after final failback'* ]]; then
+ok '#20251 normal completion after final failback PASSes without false iperf3 died'
+else
+bad "#20251 normal completion after final failback unexpected (rc=$WHOLE_RC, output=$(<"$WHOLE_OUT"))"
+fi
+
+# Normal completion after cycle 1 of a 2-cycle run (call 3, remaining cycles unmeasured)
+# exits 77 (VOID), never prints 'iperf3 died', and does not claim all 2 cycles completed.
+run_whole_harness mover 3 "$whole_dir/iperf-done.log" 2
+if [[ "$WHOLE_RC" -eq 77 && \
+$(<"$WHOLE_OUT") == *'  VOID  cycle 1: iperf3 completed normally'* && \
+$(<"$WHOLE_OUT") != *'iperf3 died'* && \
+$(<"$WHOLE_OUT") != *'all 2 failover cycles completed'* ]]; then
+ok '#20251 normal early completion with remaining cycles exits 77 (VOID), never iperf3 died'
+else
+bad "#20251 normal early completion unexpected (rc=$WHOLE_RC, output=$(<"$WHOLE_OUT"))"
+fi
+
+# Normal completion after cycle 1 failover half-cycle (call 2, before failback runs,
+# while RG1 is legitimately on fw1) exits 77 (VOID) with zero FAILs and no contradictory
+# Phase 4 'completed successfully' pass.
+run_whole_harness mover 2 "$whole_dir/iperf-done.log" 1
+if [[ "$WHOLE_RC" -eq 77 && \
+$(<"$WHOLE_OUT") == *'  VOID  cycle 1: iperf3 completed normally'* && \
+$(<"$WHOLE_OUT") == *', 0 failed'* && \
+$(<"$WHOLE_OUT") != *'final RG1 owner is not proven on fw0'* && \
+$(<"$WHOLE_OUT") != *'iperf3 completed successfully'* && \
+$(<"$WHOLE_OUT") != *'iperf3 died'* ]]; then
+ok '#20251 normal early completion after failover half-cycle (pgrep_stop=2) exits 77 (VOID) with 0 FAILs'
+else
+bad "#20251 normal early completion after failover half-cycle unexpected (rc=$WHOLE_RC, output=$(<"$WHOLE_OUT"))"
+fi
+
+# Genuine abnormal death mid-cycle (call 2, NO 'iperf Done' in log) still FAILs as 'iperf3 died'.
+run_whole_harness mover 2 "$whole_dir/iperf.log" 1
+if [[ "$WHOLE_RC" -eq 1 && \
+$(<"$WHOLE_OUT") == *'cycle 1: iperf3 died after failover'* ]]; then
+ok '#20251 genuine abnormal iperf3 exit mid-cycle still FAILs as iperf3 died'
+else
+bad "#20251 genuine abnormal exit mid-cycle unexpected (rc=$WHOLE_RC, output=$(<"$WHOLE_OUT"))"
 fi
 
 printf '%s\n' '----------------------------------------'

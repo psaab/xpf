@@ -16,6 +16,43 @@
 STRESS_OWNER_TIMEOUT="${STRESS_OWNER_TIMEOUT:-30}"
 STRESS_OWNER_INTERVAL="${STRESS_OWNER_INTERVAL:-2}"
 
+# stress_budget_iperf_duration <total_cycles> <failover_interval> [owner_timeout] [sync_wait]
+#
+# Compute an iperf3 -t budget covering pre-cycle startup (8s + sync_wait),
+# all failover/failback sleeps (cycles * interval), bounded per-cycle
+# owner-poll + exec overhead (2 * owner_timeout + 15s per cycle), and a 60s
+# tail margin (#20251). Phase 4 kills iperf3 as soon as all cycles finish,
+# so generous headroom adds zero wall-clock runtime while preventing normal
+# iperf3 completion from racing the cycle loop.
+stress_budget_iperf_duration() {
+	local cycles="${1:-10}" interval="${2:-60}"
+	local owner_timeout="${3:-${STRESS_OWNER_TIMEOUT:-30}}"
+	local sync_wait="${4:-5}"
+	local per_cycle_overhead=$(( owner_timeout * 2 + 15 ))
+	echo $(( cycles * (interval + per_cycle_overhead) + 8 + sync_wait + 60 ))
+}
+
+# stress_iperf_liveness_status <remaining_transitions>
+#
+# Unified iperf3 liveness oracle for Phase 3 and Phase 4 (#20251):
+#   0 = iperf3 process still running
+#   2 = iperf3 exited normally ('iperf Done') with 0 transitions remaining
+#   3 = iperf3 exited normally ('iperf Done') before remaining transitions
+#   1 = iperf3 died abnormally (not running and no 'iperf Done' in $LOG)
+stress_iperf_liveness_status() {
+	local remaining="${1:-0}"
+	if incus exec "$CLUSTER_LAN_HOST" -- pgrep -x iperf3 &>/dev/null; then
+		return 0
+	fi
+	if incus exec "$CLUSTER_LAN_HOST" -- grep -q "iperf Done" "$LOG" 2>/dev/null; then
+		if (( remaining == 0 )); then
+			return 2
+		fi
+		return 3
+	fi
+	return 1
+}
+
 # stress_rg1_owner_verdict <node0|node1> <fw0-status> <fw1-status>
 #
 # Pure: both node queries must independently show the expected RG1 owner as

@@ -56,18 +56,19 @@ FAILOVER_INTERVAL="${FAILOVER_INTERVAL:-60}"   # seconds between failovers
 TOTAL_CYCLES="${TOTAL_CYCLES:-10}"
 MIN_THROUGHPUT="${MIN_THROUGHPUT:-1.0}"         # Gbps
 
-# iperf3 duration: enough time for all cycles + buffer
-IPERF_DURATION="${IPERF_DURATION:-$(( TOTAL_CYCLES * FAILOVER_INTERVAL + 60 ))}"
 SYNC_WAIT=5
 LOG="/tmp/iperf3-stress-failover.log"
 
 PASS=0
 FAIL=0
+VOID=0
 ERRORS=()
+VOIDS=()
 
 info()  { echo "==> $*"; }
 pass()  { echo "  PASS  $*"; PASS=$((PASS + 1)); }
 fail()  { echo "  FAIL  $*"; FAIL=$((FAIL + 1)); ERRORS+=("$*"); }
+void()  { echo "  VOID  $*"; VOID=$((VOID + 1)); VOIDS+=("$*"); }
 
 die() { echo "FATAL: $*" >&2; exit 2; }
 
@@ -77,6 +78,10 @@ die() { echo "FATAL: $*" >&2; exit 2; }
 source "${SCRIPT_DIR}/stress-failover-lib.sh"
 # shellcheck source=test/incus/ha-assurance-lib.sh
 source "${SCRIPT_DIR}/ha-assurance-lib.sh"
+
+# #20251: iperf3 duration budgets pre-cycle startup, all failover sleeps, and
+# per-cycle owner-poll/exec overhead so normal completion never races cycles.
+IPERF_DURATION="${IPERF_DURATION:-$(stress_budget_iperf_duration "$TOTAL_CYCLES" "$FAILOVER_INTERVAL" "$STRESS_OWNER_TIMEOUT" "$SYNC_WAIT")}"
 
 instance_running() {
 	local status
@@ -207,6 +212,7 @@ info "Phase 3: Starting ${TOTAL_CYCLES} rapid failover cycles (${FAILOVER_INTERV
 
 half_interval=$(( FAILOVER_INTERVAL / 2 ))
 cycle_failed=false
+cycle_unmeasured=false
 
 for cycle in $(seq 1 "$TOTAL_CYCLES"); do
 	info "Cycle ${cycle}/${TOTAL_CYCLES}: failover RG1 fw0→fw1"
@@ -224,12 +230,22 @@ for cycle in $(seq 1 "$TOTAL_CYCLES"); do
 		cycle_failed=true
 	fi
 
-	# Check iperf3 still alive
-	if ! incus exec "$CLUSTER_LAN_HOST" -- pgrep -x iperf3 &>/dev/null; then
+	# Check iperf3 still alive (single unified oracle with Phase 4, #20251)
+	liveness_rc=0
+	stress_iperf_liveness_status $(( (TOTAL_CYCLES - cycle) * 2 + 1 )) || liveness_rc=$?
+	case "$liveness_rc" in
+	0) ;;
+	3)
+		void "cycle ${cycle}: iperf3 completed normally ('iperf Done') after failover before remaining transitions; remainder not measured (increase IPERF_DURATION)"
+		cycle_unmeasured=true
+		break
+		;;
+	*)
 		fail "cycle ${cycle}: iperf3 died after failover"
 		cycle_failed=true
 		break
-	fi
+		;;
+	esac
 
 	info "Cycle ${cycle}/${TOTAL_CYCLES}: failback RG1 fw1→fw0"
 
@@ -246,28 +262,47 @@ for cycle in $(seq 1 "$TOTAL_CYCLES"); do
 		cycle_failed=true
 	fi
 
-	# Check iperf3 still alive
-	if ! incus exec "$CLUSTER_LAN_HOST" -- pgrep -x iperf3 &>/dev/null; then
+	# Check iperf3 still alive (normal completion after final failback is clean)
+	liveness_rc=0
+	stress_iperf_liveness_status $(( (TOTAL_CYCLES - cycle) * 2 )) || liveness_rc=$?
+	case "$liveness_rc" in
+	0) ;;
+	2)
+		pass "cycle ${cycle}: iperf3 completed cleanly after final failback"
+		;;
+	3)
+		void "cycle ${cycle}: iperf3 completed normally ('iperf Done') after failback before remaining cycles; remainder not measured (increase IPERF_DURATION)"
+		cycle_unmeasured=true
+		break
+		;;
+	*)
 		fail "cycle ${cycle}: iperf3 died after failback"
 		cycle_failed=true
 		break
-	fi
+		;;
+	esac
 done
 
 # The last per-cycle observation is not a substitute for checking the final
 # state: even an early break or a failed last failback must not report clean
-# completion while RG1 remains on fw1.
-final_fw0_status=$(incus exec "$FW0" -- cli -c 'show chassis cluster status' 2>/dev/null || true)
-final_fw1_status=$(incus exec "$FW1" -- cli -c 'show chassis cluster status' 2>/dev/null || true)
-if final_owner_reason=$(stress_rg1_owner_verdict node0 "$final_fw0_status" "$final_fw1_status"); then
-	pass "final RG1 owner is fw0 (both node queries)"
+# completion while RG1 remains on fw1 — EXCEPT when iperf3 ended normally
+# mid-cycle before failback ran (cycle_unmeasured=true), in which case RG1 is
+# legitimately on fw1 and the run exits 77 (VOID) rather than a product FAIL (#20251).
+if [[ "$cycle_unmeasured" == true ]]; then
+	info "Skipping final fw0 ownership assertion because iperf3 finished before remaining failback/cycles (VOID)"
 else
-	fail "final RG1 owner is not proven on fw0 (both node queries): $final_owner_reason"
-	cycle_failed=true
+	final_fw0_status=$(incus exec "$FW0" -- cli -c 'show chassis cluster status' 2>/dev/null || true)
+	final_fw1_status=$(incus exec "$FW1" -- cli -c 'show chassis cluster status' 2>/dev/null || true)
+	if final_owner_reason=$(stress_rg1_owner_verdict node0 "$final_fw0_status" "$final_fw1_status"); then
+		pass "final RG1 owner is fw0 (both node queries)"
+	else
+		fail "final RG1 owner is not proven on fw0 (both node queries): $final_owner_reason"
+		cycle_failed=true
+	fi
 fi
 
 
-if ! $cycle_failed; then
+if ! $cycle_failed && ! $cycle_unmeasured; then
 	pass "all ${TOTAL_CYCLES} failover cycles completed with 0 dead streams"
 fi
 
@@ -275,15 +310,24 @@ fi
 
 info "Phase 4: Final validation"
 
-# Verify iperf3 still running
-if incus exec "$CLUSTER_LAN_HOST" -- pgrep -x iperf3 &>/dev/null; then
-	pass "iperf3 still running after all cycles"
+# Verify iperf3 still running or completed cleanly (same oracle as Phase 3);
+# skip when Phase 3 already recorded early normal completion as VOID (#20251).
+if [[ "$cycle_unmeasured" == true ]]; then
+	info "Skipping Phase 4 iperf3 completion pass because early normal completion was already recorded VOID"
 else
-	if incus exec "$CLUSTER_LAN_HOST" -- grep -q "iperf Done" "$LOG" 2>/dev/null; then
+	final_liveness_rc=0
+	stress_iperf_liveness_status 0 || final_liveness_rc=$?
+	case "$final_liveness_rc" in
+	0)
+		pass "iperf3 still running after all cycles"
+		;;
+	2)
 		pass "iperf3 completed successfully (finished during cycles)"
-	else
+		;;
+	*)
 		fail "iperf3 died during stress test"
-	fi
+		;;
+	esac
 fi
 
 # Count total zero-throughput intervals across the full log.
@@ -332,4 +376,12 @@ if [[ $FAIL -gt 0 ]]; then
 		echo "  - $err"
 	done
 	exit 1
+fi
+if [[ $VOID -gt 0 ]]; then
+	echo
+	echo "VOID (unmeasured):"
+	for v in "${VOIDS[@]}"; do
+		echo "  - $v"
+	done
+	exit 77
 fi
