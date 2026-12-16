@@ -380,6 +380,49 @@ keyring that cannot verify the repo. A release build substitutes the real key."
     fi
 }
 
+# Return 0 iff $1 is a world-readable, ASCII-armored, parseable OpenPGP public
+# keyring (no secret material, not a placeholder) whose non-expired,
+# non-revoked primary key fingerprints are a superset of the embedded
+# ARCHIVE_KEY (#20481). Prevents a successful channel-rebind rerun from
+# overwriting a dpkg-owned rotation superset keyring with an installer subset
+# when apt-get install is a no-op, while falling through to 0644 atomic
+# replacement for unreadable (0600), binary/non-armored, or expired/revoked
+# keyrings.
+keyring_covers_archive_key() {
+    _kcov_file="$1"
+    [ -f "$_kcov_file" ] && [ ! -L "$_kcov_file" ] || return 1
+    command -v gpg >/dev/null 2>&1 || return 1
+    # Must be world-readable (o+r) so _apt can read Signed-By.
+    _kcov_mode=$(stat -c '%a' "$_kcov_file" 2>/dev/null) || return 1
+    case "$_kcov_mode" in ""|*[!0-7]*) return 1 ;; esac
+    [ $((0$_kcov_mode & 04)) -eq 4 ] || return 1
+    # Must be ASCII-armored at the .asc path (reject binary OpenPGP packets).
+    grep -q -- "-----BEGIN PGP PUBLIC KEY BLOCK-----" "$_kcov_file" 2>/dev/null || return 1
+    ! grep -q "PLACEHOLDER-xpf-archive-keyring" "$_kcov_file" 2>/dev/null || return 1
+    _kcov_home=$(mktemp -d -t xpf-archive-key-check.XXXXXX 2>/dev/null) || return 1
+    _kcov_emb=$(printf '%s\n' "$ARCHIVE_KEY" |
+        GNUPGHOME="$_kcov_home" gpg --batch --quiet --with-colons --show-keys - 2>/dev/null) || {
+        rm -rf "$_kcov_home"
+        return 1
+    }
+    _kcov_cur=$(GNUPGHOME="$_kcov_home" gpg --batch --quiet --with-colons --show-keys "$_kcov_file" 2>/dev/null) || {
+        rm -rf "$_kcov_home"
+        return 1
+    }
+    rm -rf "$_kcov_home"
+    if printf '%s\n' "$_kcov_cur" | grep -Eq '^(sec|ssb):'; then
+        return 1
+    fi
+    _kcov_emb_fprs=$(printf '%s\n' "$_kcov_emb" | awk -F: '$1=="pub"{p=1;next} $1=="sub"{p=0;next} p&&$1=="fpr"{print $10;p=0}')
+    _kcov_cur_fprs=$(printf '%s\n' "$_kcov_cur" | awk -F: '$1=="pub" && $2!="e" && $2!="r"{p=1;next} $1=="pub"||$1=="sub"{p=0;next} p&&$1=="fpr"{print $10;p=0}')
+    [ -n "$_kcov_emb_fprs" ] && [ -n "$_kcov_cur_fprs" ] || return 1
+    for _kcov_f in $_kcov_emb_fprs; do
+        printf '%s\n' "$_kcov_cur_fprs" | grep -qxF "$_kcov_f" || return 1
+    done
+    return 0
+}
+
+
 # ── 2. keyring ─────────────────────────────────────────────────────────────
 install_keyring() {
     if [ "$DRY" != "1" ]; then
@@ -393,6 +436,8 @@ install_keyring() {
     run "install -d -m 0755 \"$_keyring_dir\""
     if [ "$DRY" = "1" ]; then
         echo "  (dry-run) write $KEYRING (mode 0644) from embedded key"
+    elif [ -e "$KEYRING" ] && keyring_covers_archive_key "$KEYRING"; then
+        info "existing $KEYRING already covers embedded archive key(s); preserving existing keyring"
     else
         umask 022
         KEYRING_TEMP=$(mktemp "$_keyring_dir/.xpf-archive-keyring.asc.tmp.XXXXXX")

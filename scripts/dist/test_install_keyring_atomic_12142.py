@@ -602,6 +602,192 @@ echo reached-after-install_keyring
         self.assertEqual(self.keyring.read_bytes(), old)
         self.assertEqual(list(self.keyring_dir.glob(".xpf-archive-keyring.asc.*")), [])
 
+    @unittest.skipUnless(shutil.which("gpg"), "gpg is required for rotation keyring tests")
+    def test_successful_rerun_preserves_superset_rotated_keyring_20481(self):
+        """Regression for #20481: successful rerun with I subset of K keeps rotated K keys."""
+        with tempfile.TemporaryDirectory(prefix="xpf-gpg-20481-") as gpg_home:
+            os.chmod(gpg_home, 0o700)
+            id_a = "xpf-20481-old <old@example.invalid>"
+            id_b = "xpf-20481-rot <rot@example.invalid>"
+            for identity in (id_a, id_b):
+                subprocess.run(
+                    [self.gpg, "--batch", "--homedir", gpg_home,
+                     "--passphrase", "", "--quick-generate-key", identity,
+                     "rsa1024", "sign", "never"],
+                    check=True, capture_output=True, text=True, timeout=30)
+            key_a = subprocess.run(
+                [self.gpg, "--batch", "--homedir", gpg_home, "--armor", "--export", id_a],
+                check=True, capture_output=True, text=True, timeout=30).stdout.rstrip("\n")
+            key_both = subprocess.run(
+                [self.gpg, "--batch", "--homedir", gpg_home, "--armor", "--export", id_a, id_b],
+                check=True, capture_output=True, text=True, timeout=30).stdout
+
+            def primary_fprs(path: Path) -> set[str]:
+                with tempfile.TemporaryDirectory(prefix="xpf-fpr-20481-") as gh:
+                    os.chmod(gh, 0o700)
+                    out = subprocess.run(
+                        [self.gpg, "--batch", "--quiet", "--homedir", gh,
+                         "--with-colons", "--show-keys", str(path)],
+                        check=True, capture_output=True, text=True, timeout=30).stdout
+                fprs = set()
+                in_pub = False
+                for line in out.splitlines():
+                    parts = line.split(":")
+                    if parts[0] == "pub":
+                        in_pub = True
+                    elif in_pub and parts[0] == "fpr":
+                        fprs.add(parts[9])
+                        in_pub = False
+                return fprs
+
+            # Pre-existing dpkg-owned keyring holds superset K = {A, B}.
+            self.keyring.write_text(key_both, encoding="utf-8")
+            self.before.write_text(key_both, encoding="utf-8")
+            expected_fprs = primary_fprs(self.keyring)
+            self.assertEqual(len(expected_fprs), 2)
+
+            # No-op apt-get install (package already at latest version: no unpack).
+            self._shim("apt-get", """#!/bin/sh
+case "$1" in
+  update) exit 0 ;;
+  indextargets)
+    printf 'Sourcesentry: %s:1\\nSuite: edge\\nCodename: edge\\n' "$XPF_TEST_SOURCE"
+    exit 0 ;;
+  install) exit 0 ;;
+  *) exit 1 ;;
+esac
+""")
+            self.source.parent.mkdir(parents=True, exist_ok=True)
+            self.pin.parent.mkdir(parents=True, exist_ok=True)
+            script = """. "$1"
+DRY=0; CHANNEL=edge; KEYRING="$2"; SRC="$3"; PIN="$4"; ARCHIVE_KEY="$5"
+install_keyring
+write_source
+do_install
+INSTALL_OK=1
+"""
+            res = self._run(script, *self._install_setup_args(), key_a)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("preserving existing keyring", res.stdout)
+            # Both A and rotated key B MUST remain in the on-disk keyring.
+            self.assertEqual(primary_fprs(self.keyring), expected_fprs)
+            self.assertEqual(self.keyring.read_text(encoding="utf-8"), key_both)
+
+            # Verify a signature produced ONLY by rotated key B still verifies
+            # against the preserved on-disk keyring.
+            inrelease = self.root / "InRelease"
+            subprocess.run(
+                [self.gpg, "--batch", "--homedir", gpg_home,
+                 "--local-user", id_b, "--clearsign", "--output", str(inrelease)],
+                input=b"Suite: edge\n", check=True, capture_output=True, timeout=30)
+            with tempfile.TemporaryDirectory(prefix="xpf-verify-20481-") as vh:
+                os.chmod(vh, 0o700)
+                keyring_gpg = Path(vh) / "trusted.gpg"
+                subprocess.run(
+                    [self.gpg, "--batch", "--homedir", vh, "--dearmor",
+                     "--output", str(keyring_gpg), str(self.keyring)],
+                    check=True, capture_output=True, timeout=30)
+                verify = subprocess.run(
+                    [self.gpg, "--batch", "--homedir", vh, "--no-default-keyring",
+                     "--keyring", str(keyring_gpg), "--verify", str(inrelease)],
+                    capture_output=True, text=True, timeout=30)
+                self.assertEqual(verify.returncode, 0, verify.stderr)
+
+    @unittest.skipUnless(shutil.which("gpg"), "gpg is required for rotation keyring tests")
+    def test_rerun_replaces_disjoint_real_keyring_20481(self):
+        """When existing keyring does NOT cover embedded key I, it is replaced."""
+        with tempfile.TemporaryDirectory(prefix="xpf-gpg-20481-disj-") as gpg_home:
+            os.chmod(gpg_home, 0o700)
+            id_a = "xpf-20481-emb <emb@example.invalid>"
+            id_b = "xpf-20481-other <other@example.invalid>"
+            for identity in (id_a, id_b):
+                subprocess.run(
+                    [self.gpg, "--batch", "--homedir", gpg_home,
+                     "--passphrase", "", "--quick-generate-key", identity,
+                     "rsa1024", "sign", "never"],
+                    check=True, capture_output=True, text=True, timeout=30)
+            key_a = subprocess.run(
+                [self.gpg, "--batch", "--homedir", gpg_home, "--armor", "--export", id_a],
+                check=True, capture_output=True, text=True, timeout=30).stdout.rstrip("\n")
+            key_b = subprocess.run(
+                [self.gpg, "--batch", "--homedir", gpg_home, "--armor", "--export", id_b],
+                check=True, capture_output=True, text=True, timeout=30).stdout
+
+            self.keyring.write_text(key_b, encoding="utf-8")
+            self.before.write_text(key_b, encoding="utf-8")
+            script = """. "$1"
+DRY=0; KEYRING="$2"; SRC="$3"; PIN="$4"; ARCHIVE_KEY="$5"
+install_keyring
+INSTALL_OK=1
+"""
+            res = self._run(script, *self._install_setup_args(), key_a)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(self.keyring.read_text(encoding="utf-8"), key_a + "\n")
+
+    @unittest.skipUnless(shutil.which("gpg"), "gpg is required for rotation keyring tests")
+    def test_rerun_replaces_unreadable_non_armored_or_expired_keyring_20481(self):
+        """Regression for #20481: 0600, binary/non-armored, and expired keyrings are replaced."""
+        script = """. "$1"
+DRY=0; KEYRING="$2"; SRC="$3"; PIN="$4"; ARCHIVE_KEY="$5"
+install_keyring
+INSTALL_OK=1
+"""
+        # 1. Mode 0600 (unreadable by _apt) containing the exact embedded key -> replaced at 0644.
+        self.keyring.write_text(self.test_key + "\n", encoding="utf-8")
+        self.keyring.chmod(0o600)
+        self.before.write_bytes(self.keyring.read_bytes())
+        r_mode = self._run(script, *self._install_setup_args(), self.test_key)
+        self.assertEqual(r_mode.returncode, 0, r_mode.stdout + r_mode.stderr)
+        self.assertNotIn("preserving existing keyring", r_mode.stdout)
+        self.assertEqual(stat.S_IMODE(self.keyring.stat().st_mode), 0o644)
+
+        # 2. Binary (non-armored) OpenPGP key at .asc path -> replaced with armored ARCHIVE_KEY.
+        binary_key = subprocess.run(
+            [self.gpg, "--batch", "--dearmor"],
+            input=(self.test_key + "\n").encode("utf-8"),
+            check=True, capture_output=True, timeout=30,
+        ).stdout
+        self.keyring.write_bytes(binary_key)
+        self.keyring.chmod(0o644)
+        self.before.write_bytes(binary_key)
+        r_bin = self._run(script, *self._install_setup_args(), self.test_key)
+        self.assertEqual(r_bin.returncode, 0, r_bin.stdout + r_bin.stderr)
+        self.assertNotIn("preserving existing keyring", r_bin.stdout)
+        self.assertEqual(self.keyring.read_text(encoding="utf-8"), self.test_key + "\n")
+
+        # 3. Expired primary key on disk (same fingerprint as fresh embedded key) -> replaced.
+        with tempfile.TemporaryDirectory(prefix="xpf-gpg-20481-exp-") as gh:
+            os.chmod(gh, 0o700)
+            ident = "xpf-20481-exp <exp@example.invalid>"
+            # Create key backdated to 2020-01-01 expiring after 1 day (2020-01-02 -> expired).
+            subprocess.run(
+                [self.gpg, "--batch", "--homedir", gh, "--faked-system-time", "20200101T000000",
+                 "--passphrase", "", "--quick-generate-key", ident, "rsa1024", "sign", "1d"],
+                check=True, capture_output=True, text=True, timeout=30)
+            expired_pub = subprocess.run(
+                [self.gpg, "--batch", "--homedir", gh, "--armor", "--export", ident],
+                check=True, capture_output=True, text=True, timeout=30).stdout
+            # Extend expiration on the same primary key so ARCHIVE_KEY has the
+            # same fingerprint but is now non-expired.
+            fpr_out = subprocess.run(
+                [self.gpg, "--batch", "--homedir", gh, "--with-colons", "--list-keys", ident],
+                check=True, capture_output=True, text=True, timeout=30).stdout
+            fpr = next(line.split(":")[9] for line in fpr_out.splitlines() if line.startswith("fpr:"))
+            subprocess.run(
+                [self.gpg, "--batch", "--homedir", gh, "--passphrase", "",
+                 "--quick-set-expire", fpr, "never"],
+                check=True, capture_output=True, text=True, timeout=30)
+            fresh_pub = subprocess.run(
+                [self.gpg, "--batch", "--homedir", gh, "--armor", "--export", ident],
+                check=True, capture_output=True, text=True, timeout=30).stdout.rstrip("\n")
+
+            self.keyring.write_text(expired_pub, encoding="utf-8")
+            self.keyring.chmod(0o644)
+            self.before.write_text(expired_pub, encoding="utf-8")
+            r_exp = self._run(script, *self._install_setup_args(), fresh_pub)
+            self.assertEqual(r_exp.returncode, 0, r_exp.stdout + r_exp.stderr)
+            self.assertNotIn("preserving existing keyring", r_exp.stdout)
+            self.assertEqual(self.keyring.read_text(encoding="utf-8"), fresh_pub + "\n")
 
 
 if __name__ == "__main__":
