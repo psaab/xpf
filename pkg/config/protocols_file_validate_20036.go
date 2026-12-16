@@ -26,6 +26,7 @@ func validateProtocolsFileContent20036(path, content string, customNames, custom
 	activeLines := 0
 	compiledRules := 0
 
+lineLoop:
 	for idx, rawLine := range strings.Split(content, "\n") {
 		lineNo := idx + 1
 		if len(rawLine) > dpiProtocolsFileMaxLineBytes {
@@ -73,8 +74,7 @@ func validateProtocolsFileContent20036(path, content string, customNames, custom
 			compiledRules++
 			if compiledRules > MaxDPICustomApps {
 				issues = append(issues, fmt.Sprintf("services application-identification protocols-file %q line %d exceeds maximum %d compiled rules", path, lineNo, MaxDPICustomApps))
-				lineOK = false
-				break
+				break lineLoop
 			}
 			if err := validateProtocolsFileAtom20036(atom); err != nil {
 				issues = append(issues, fmt.Sprintf("services application-identification protocols-file %q line %d: %v", path, lineNo, err))
@@ -132,8 +132,11 @@ func validateProtocolsFileAtom20036(atom string) error {
 	case "tcp", "udp", "port":
 		return validateProtocolsFilePortRange20036(val)
 	case "host", "sni":
-		_, err := unquoteProtocolsFileVal20036(val)
-		return err
+		pat, err := unquoteProtocolsFileVal20036(val)
+		if err != nil {
+			return err
+		}
+		return validateProtocolsFileHostPattern20036(pat)
 	case "ip", "cidr":
 		ipPart, portSpec := splitProtocolsFileIPPort20036(val)
 		if err := validateProtocolsFileIPOrCIDR20036(ipPart); err != nil {
@@ -232,6 +235,36 @@ func unquoteProtocolsFileVal20036(val string) (string, error) {
 		return "", fmt.Errorf("pattern length %d out of range (1..=255)", len(trimmed))
 	}
 	return trimmed, nil
+}
+
+// validateProtocolsFileHostPattern20036 mirrors Rust HostPattern::parse
+// (userspace-dp/src/dpi/catalog.rs) so any host:/sni: pattern that the Rust
+// DPI catalog would discard (e.g. "**", ".", "   ", "* *") is rejected at
+// strict commit instead of leaving a referencing deny inert (#20036).
+func validateProtocolsFileHostPattern20036(raw string) error {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), ".")
+	if trimmed == "" {
+		return fmt.Errorf("empty host/SNI pattern %q", raw)
+	}
+	if len(trimmed) >= 2 && strings.HasPrefix(trimmed, "*") && strings.HasSuffix(trimmed, "*") {
+		if strings.TrimSpace(trimmed[1:len(trimmed)-1]) == "" {
+			return fmt.Errorf("empty substring host/SNI pattern %q", raw)
+		}
+		return nil
+	}
+	if rest, ok := strings.CutPrefix(trimmed, "*."); ok {
+		if strings.TrimLeft(rest, ".") == "" {
+			return fmt.Errorf("empty suffix host/SNI pattern %q", raw)
+		}
+		return nil
+	}
+	if rest, ok := strings.CutPrefix(trimmed, "."); ok {
+		if rest == "" {
+			return fmt.Errorf("empty suffix host/SNI pattern %q", raw)
+		}
+		return nil
+	}
+	return nil
 }
 
 func decodeProtocolsFileEscapedPrefix20036(val string) ([]byte, error) {

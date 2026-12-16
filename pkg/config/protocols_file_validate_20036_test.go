@@ -110,4 +110,51 @@ func TestProtocolsFileStrictValidationRejectsUnenforceableAndMalformed20036(t *t
 			t.Fatalf("valid supported protocols-file unexpectedly failed: %v", err)
 		}
 	})
+
+	t.Run("rust-host-pattern-rejected-forms", func(t *testing.T) {
+		badLines := []struct {
+			name string
+			line string
+		}{
+			{"double-star", `host:"**"@BadStar`},
+			{"bare-dot", `host:"."@BadDot`},
+			{"spaces-only", `host:"   "@BadSpace`},
+			{"wildcard-space-wildcard", `sni:"* *"@BadWildSpace`},
+		}
+		for _, tc := range badLines {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				pf := filepath.Join(dir, "protocols.txt")
+				if err := os.WriteFile(pf, []byte(tc.line+"\n"), 0o600); err != nil {
+					t.Fatalf("write protocols file: %v", err)
+				}
+				tree := buildTree(t, []string{
+					"set services application-identification protocols-file " + pf,
+				})
+				_, err := CompileConfig(tree)
+				if err == nil {
+					t.Fatalf("expected Rust-rejected host/SNI pattern %q to fail strict CompileConfig", tc.line)
+				}
+				if !strings.Contains(err.Error(), "line 1") {
+					t.Fatalf("error %q must name offending line 1", err.Error())
+				}
+			})
+		}
+	})
+
+	t.Run("max-compiled-rules-cap-breaks-outer-loop", func(t *testing.T) {
+		var b strings.Builder
+		for i := 0; i < MaxDPICustomApps+5; i++ {
+			b.WriteString("tcp:8443@App\n")
+		}
+		customNames := map[string]bool{}
+		customCats := map[string]bool{}
+		issues := validateProtocolsFileContent20036("/etc/protocols.txt", b.String(), customNames, customCats)
+		if len(issues) != 1 {
+			t.Fatalf("expected exactly 1 cap issue when exceeding MaxDPICustomApps, got %d: %v", len(issues), issues)
+		}
+		if len(customNames) != 0 {
+			t.Fatalf("errored file must not register customNames, got %v", customNames)
+		}
+	})
 }
