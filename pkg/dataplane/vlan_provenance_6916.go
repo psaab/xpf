@@ -90,6 +90,16 @@ func vlanDelegationDefect(lnk netlink.Link) string {
 // UnarmedSurface record, and "refused" without which check refused it would
 // leave them nothing to act on.
 func vlanAdoptionRefusal(existing netlink.Link, wantParent, wantVID int) string {
+	return vlanAdoptionRefusalWithProtocol(existing, wantParent, wantVID, netlink.VLAN_PROTOCOL_8021Q)
+}
+
+// vlanAdoptionRefusalWithProtocol extends vlanAdoptionRefusal for explicit
+// VLAN protocol matching (#20107):
+//   - VLAN_PROTOCOL_8021Q / VLAN_PROTOCOL_UNKNOWN keeps the strict #15215 rule
+//     accepting UNKNOWN (kernel default 802.1Q) or 802.1Q and refusing 802.1ad.
+//   - VLAN_PROTOCOL_8021AD requires an explicit 802.1ad link so a single-tag
+//     802.1Q child is never silently adopted as a QinQ S-tag carrier.
+func vlanAdoptionRefusalWithProtocol(existing netlink.Link, wantParent, wantVID int, wantProto netlink.VlanProtocol) string {
 	if why := vlanDelegationDefect(existing); why != "" {
 		return why
 	}
@@ -107,7 +117,13 @@ func vlanAdoptionRefusal(existing netlink.Link, wantParent, wantVID int) string 
 		return fmt.Sprintf("ifindex %d is an 802.1Q vlan carrying VID %d, not the "+
 			"configured VID %d", vlan.Attrs().Index, vlan.VlanId, wantVID)
 	}
-	if vlan.VlanProtocol != netlink.VLAN_PROTOCOL_UNKNOWN && vlan.VlanProtocol != netlink.VLAN_PROTOCOL_8021Q {
+	if wantProto == netlink.VLAN_PROTOCOL_8021AD {
+		if vlan.VlanProtocol != netlink.VLAN_PROTOCOL_8021AD {
+			return fmt.Sprintf("ifindex %d is a vlan with protocol %s (0x%04x), not "+
+				"802.1ad — refusing to adopt it as the configured 802.1ad QinQ carrier",
+				vlan.Attrs().Index, vlan.VlanProtocol.String(), uint16(vlan.VlanProtocol))
+		}
+	} else if vlan.VlanProtocol != netlink.VLAN_PROTOCOL_UNKNOWN && vlan.VlanProtocol != netlink.VLAN_PROTOCOL_8021Q {
 		return fmt.Sprintf("ifindex %d is a vlan with protocol %s (0x%04x), not "+
 			"802.1Q — refusing to adopt it as the configured 802.1Q child",
 			vlan.Attrs().Index, vlan.VlanProtocol.String(), uint16(vlan.VlanProtocol))

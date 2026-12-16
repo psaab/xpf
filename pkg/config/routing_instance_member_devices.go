@@ -107,6 +107,9 @@ func splitMemberUnitReading(s InterfaceRefSplit) MemberDeclaredBase {
 // retain their unit number, and unit zero collapses onto the base device.
 func LogicalUnitDeviceKey(base string, unitNum int, unit *InterfaceUnit) string {
 	if unit != nil && unit.VlanID > 0 {
+		if unit.InnerVlanID > 0 {
+			return QinQSubInterfaceName(base, unit.VlanID, unit.InnerVlanID)
+		}
 		return fmt.Sprintf("%s.%d", base, unit.VlanID)
 	}
 	if unitNum != 0 {

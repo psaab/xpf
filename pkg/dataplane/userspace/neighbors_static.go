@@ -81,9 +81,12 @@ func appendConfiguredStaticNeighbors(
 				if row.LinuxName != "" {
 					linuxName = row.LinuxName
 				}
-			} else if !shouldUseLogicalOnlyQinQUnit(unit, 1) && !config.IsLogicalTunnelInterface(name) {
+			} else if !config.IsLogicalTunnelInterface(name) {
 				link, err := neighborLinkByNameFn(linuxName)
 				if err != nil || link == nil {
+					if unit.VlanID > 0 && unit.InnerVlanID > 0 {
+						continue
+					}
 					parentName := snapshotLinuxName(cfg, name, iface, nil)
 					link, err = neighborLinkByNameFn(parentName)
 					if err != nil || link == nil {

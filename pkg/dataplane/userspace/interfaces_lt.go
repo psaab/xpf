@@ -23,15 +23,25 @@ func isPureVirtualLoopbackRow(row InterfaceSnapshot) bool {
 	return row.PeerIfindex > 0 || config.IsLogicalTunnelInterface(exclusionBaseName(row))
 }
 
+// snapshotVLANLinuxName resolves a tagged unit's Linux netdev name on base:
+// stacked QinQ units use config.QinQSubInterfaceName, single-tag units use
+// "<base>.<vlan_id>" (#20107).
+func snapshotVLANLinuxName(base string, unit *config.InterfaceUnit) string {
+	if unit != nil && unit.InnerVlanID > 0 {
+		return config.QinQSubInterfaceName(base, unit.VlanID, unit.InnerVlanID)
+	}
+	return fmt.Sprintf("%s.%d", base, unit.VlanID)
+}
+
 // shouldUseLogicalOnlyQinQUnit reports whether a stacked IEEE 802.1ad QinQ
-// unit (`outer` + `inner` VLAN) should receive a distinct synthetic
-// LogicalOnly ifindex anchored to its physical parent (#19587). Multiple QinQ
-// units sharing an outer S-VLAN map to the same `<parent>.<outer>` Linux name
-// (or have no Linux VLAN child at all), so giving each `(unit, outer, inner)`
-// its own synthetic logical ifindex prevents `Ifindex == 0` drops and key
-// collisions in userspace-dp.
-func shouldUseLogicalOnlyQinQUnit(unit *config.InterfaceUnit, parentIfindex int) bool {
-	return unit != nil && unit.VlanID > 0 && unit.InnerVlanID > 0 && parentIfindex > 0
+// unit (`outer` + `inner` VLAN) should fall back to a synthetic LogicalOnly
+// ifindex anchored to its physical parent (#19587, #20107). When a real
+// stacked kernel inner netdev exists (`ifindex > 0`), the unit binds that real
+// kernel ifindex so kernel ARP/ND and host-bound traffic align with the
+// snapshot; when the stacked kernel device is absent (`ifindex <= 0`), each
+// `(unit, outer, inner)` retains its own deterministic synthetic ifindex.
+func shouldUseLogicalOnlyQinQUnit(unit *config.InterfaceUnit, ifindex, parentIfindex int) bool {
+	return unit != nil && unit.VlanID > 0 && unit.InnerVlanID > 0 && ifindex <= 0 && parentIfindex > 0
 }
 
 // buildUserspaceQinQIngressIfindexes returns the set of physical bind parent

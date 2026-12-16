@@ -624,7 +624,7 @@ func buildInterfaceSnapshotsFrom(cfg *config.Config, liveXfrm map[string]bool) [
 			// logical ifindex for Rust FIB/filter/CoS state, while the
 			// existing ParentIfindex path remains the socket bind target.
 			if shouldUseLogicalOnlyParentBoundRethVLAN(cfg, name, unit, ifindex, parentIfindex) ||
-				shouldUseLogicalOnlyQinQUnit(unit, parentIfindex) {
+				shouldUseLogicalOnlyQinQUnit(unit, ifindex, parentIfindex) {
 				vlanSeed := unit.VlanID
 				if unit.InnerVlanID > 0 {
 					vlanSeed = unit.VlanID*4096 + unit.InnerVlanID
@@ -1203,7 +1203,7 @@ func snapshotLinuxName(cfg *config.Config, ifName string, iface *config.Interfac
 		}
 		if unit.VlanID > 0 {
 			resolvedBase, _ := cfg.ResolveRethBase(ifName)
-			return fmt.Sprintf("%s.%d", config.LinuxIfName(resolvedBase), unit.VlanID)
+			return snapshotVLANLinuxName(config.LinuxIfName(resolvedBase), unit)
 		}
 		resolvedBase, _ := cfg.ResolveRethBase(ifName)
 		if unit.Number == 0 {

@@ -154,6 +154,8 @@ func handleDottedUnmanagedCandidate(
 	configured map[string]bool,
 	seen map[string]bool,
 	protectedParents map[string]bool,
+	flexibleParents map[string]bool,
+	emptiedQinQOuters map[int]bool,
 	leaveAloneUnmapped bool,
 	mappedLinuxNames map[string]bool,
 	externalNetwork networkd.ExternalMatchSet,
@@ -187,11 +189,12 @@ func handleDottedUnmanagedCandidate(
 	mappedPrefix := leaveAloneUnmapped &&
 		(mappedLinuxNames[prefix] || (lastDot > firstDot && mappedLinuxNames[name[:lastDot]]))
 
+	hashedQinQ := isHashedQinQName20107(name)
 	// Under device-map leave-alone, keep genuinely unmapped host NICs and
-	// their VLANs invisible with zero netlink syscalls (#1956). In standard
-	// positional mode and manage-down mode, inspect dotted links so full
-	// parent+unit removal still deletes stale xpf VLANs.
-	if leaveAloneUnmapped && !managedPrefix && !mappedPrefix {
+	// their VLANs invisible with zero netlink syscalls (#1956). Hashed xpf
+	// QinQ carrier names ("q<4hex>.<outer>") are still inspected so long-parent
+	// QinQ carriers tear down cleanly once childless (#20107).
+	if leaveAloneUnmapped && !managedPrefix && !mappedPrefix && !hashedQinQ {
 		return false
 	}
 
@@ -214,7 +217,8 @@ func handleDottedUnmanagedCandidate(
 	if !ok || vlan == nil || vlan.Attrs() == nil || vlan.Attrs().Name != name {
 		return managedPrefix
 	}
-	if vlan.VlanProtocol != netlink.VLAN_PROTOCOL_UNKNOWN && vlan.VlanProtocol != netlink.VLAN_PROTOCOL_8021Q {
+	is8021AD := vlan.VlanProtocol == netlink.VLAN_PROTOCOL_8021AD
+	if !is8021AD && vlan.VlanProtocol != netlink.VLAN_PROTOCOL_UNKNOWN && vlan.VlanProtocol != netlink.VLAN_PROTOCOL_8021Q {
 		return managedPrefix
 	}
 	if vlan.VlanId < 1 || vlan.VlanId > 4094 || vlan.Attrs().ParentIndex <= 0 {
@@ -225,9 +229,9 @@ func handleDottedUnmanagedCandidate(
 	if err != nil || parentLink == nil || parentLink.Attrs() == nil {
 		return managedPrefix
 	}
-	// Never delete stacked QinQ inner VLANs whose direct parent is itself a
-	// VLAN; ensureVLANSubInterface only creates single-tagged 802.1Q children
-	// on non-VLAN parents.
+	// Never delete stacked QinQ inner VLANs here; xpf-proven inner children
+	// are already swept in Pass 1 (sweepStaleStackedQinQInnerChildren20107)
+	// while non-xpf stacked children remain untouched (#19454).
 	if _, parentIsVLAN := parentLink.(*netlink.Vlan); parentIsVLAN {
 		return managedPrefix || configured[parentLink.Attrs().Name]
 	}
@@ -236,7 +240,20 @@ func handleDottedUnmanagedCandidate(
 	if isProtectedVLANParent(parentName, protectedParents) {
 		return true
 	}
-	if name != fmt.Sprintf("%s.%d", parentName, vlan.VlanId) {
+	if is8021AD {
+		// #19454 vs #20107: preserve foreign/operator-created 802.1ad links on
+		// unrelated parents, but tear down xpf-proven childless 802.1ad QinQ
+		// carriers (whose inner children were just swept in Pass 1, or whose
+		// parent uses flexible-vlan-tagging, or whose name is xpf's hashed
+		// q<4hex>.<outer> carrier format).
+		if !emptiedQinQOuters[iface.Index] && !flexibleParents[parentName] && !hashedQinQ {
+			return managedPrefix
+		}
+		if name != config.QinQOuterCarrierName(parentName, vlan.VlanId) {
+			return managedPrefix
+		}
+	} else if name != fmt.Sprintf("%s.%d", parentName, vlan.VlanId) &&
+		(!hashedQinQ || name != config.QinQOuterCarrierName(parentName, vlan.VlanId)) {
 		return managedPrefix
 	}
 

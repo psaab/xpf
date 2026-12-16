@@ -401,5 +401,8 @@ func validateInterfaceNameCollisionStrict(cfg *Config) error {
 			subOwner[subKey] = ref
 		}
 	}
+	if err := validateQinQDeviceCollisionsAndOuterProtocolStrict20107(cfg, names, firstByLinux, derivedOwner); err != nil {
+		return err
+	}
 	return nil
 }

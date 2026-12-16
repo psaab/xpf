@@ -761,7 +761,9 @@ func compileZones(dp DataPlane, cfg *config.Config, result *CompileResult) error
 	result.pendingXDP = st.xdpIfindexes
 	result.tunnelIfindexes = st.tunnelIfindexes
 	if len(st.writtenVlanIface) > 0 {
-		result.ensuredVLANIfindexes = make(map[int]bool, len(st.writtenVlanIface))
+		if result.ensuredVLANIfindexes == nil {
+			result.ensuredVLANIfindexes = make(map[int]bool, len(st.writtenVlanIface))
+		}
 		for idx := range st.writtenVlanIface {
 			result.ensuredVLANIfindexes[int(idx)] = true
 		}
@@ -1320,14 +1322,42 @@ func (st *zoneMapState) mapZoneInterface(dp DataPlane, cfg *config.Config, resul
 
 	// #9845: a refused child MTU write, retried once after the parent write below.
 	var mtuRetry9845 *vlanMTUPending9845
+	var qinQOuterMTU20107 *qinQOuterMTUTarget20107
 	if vlanID > 0 {
 		var unitCfg *config.InterfaceUnit
 		if effectiveCfg != nil {
 			unitCfg = effectiveCfg.Units[unitNum]
 		}
 		vlanDisabled := effectiveUnitDisabled(memberCfg, effectiveCfg, unitCfg)
-		// VLAN sub-interface: create it, populate vlan_iface_map
-		subIfindex, vlanCreated, err := ensureVLANSubInterfaceFn(physName, vlanID, vlanDisabled)
+		subName := fmt.Sprintf("%s.%d", physName, vlanID)
+		mtuParentIfindex := physIface.Index
+		var subIfindex int
+		var vlanCreated bool
+		var err error
+		if unitCfg != nil && unitCfg.InnerVlanID > 0 {
+			// #20107: create stacked 802.1ad outer carrier + 802.1Q inner child
+			// so kernel ARP/NDP and host-bound double-tagged frames terminate
+			// on a dedicated per-unit kernel netdev.
+			outerDisabled := qinQOuterCarrierDisabled(memberCfg, effectiveCfg, vlanID)
+			var outerIfindex int
+			outerIfindex, subIfindex, subName, vlanCreated, err = ensureQinQSubInterfaceFn(
+				physName, vlanID, unitCfg.InnerVlanID, unitCfg.OuterTPID, outerDisabled, vlanDisabled)
+			if outerIfindex > 0 {
+				if result.ensuredVLANIfindexes == nil {
+					result.ensuredVLANIfindexes = make(map[int]bool)
+				}
+				result.ensuredVLANIfindexes[outerIfindex] = true
+				mtuParentIfindex = outerIfindex
+				qinQOuterMTU20107 = &qinQOuterMTUTarget20107{
+					outerName:    config.QinQOuterCarrierName(physName, vlanID),
+					outerIfindex: outerIfindex,
+					physIfindex:  physIface.Index,
+				}
+			}
+		} else {
+			// Single-tag 802.1Q VLAN sub-interface: create it, populate vlan_iface_map
+			subIfindex, vlanCreated, err = ensureVLANSubInterfaceFn(physName, vlanID, vlanDisabled)
+		}
 		if vlanCreated {
 			// #4960: recorded BEFORE the error branch. LinkAdd succeeded even
 			// on the paths that fail afterwards, so the host carries the new
@@ -1344,11 +1374,11 @@ func (st *zoneMapState) mapZoneInterface(dp DataPlane, cfg *config.Config, resul
 			// Scoped to the CREATE failure alone: the absent-parent and
 			// created-but-unusable cases keep the soft skip. See
 			// errVLANCreateFailed for why each.
-			return fmt.Errorf("zone %s interface %s.%d: %w", name, physName, vlanID, err)
+			return fmt.Errorf("zone %s interface %s: %w", name, subName, err)
 		}
 		if err != nil {
 			slog.Warn("VLAN sub-interface failed, skipping",
-				"parent", physName, "vlan_id", vlanID, "zone", name, "err", err)
+				"name", subName, "parent", physName, "vlan_id", vlanID, "zone", name, "err", err)
 			// #5275: same as above — the child was never created, so nothing
 			// forwards through it, but the config asked for it and the compile
 			// succeeds regardless.
@@ -1374,22 +1404,21 @@ func (st *zoneMapState) mapZoneInterface(dp DataPlane, cfg *config.Config, resul
 				what = "created but could not be brought up"
 			}
 			result.recordUnarmedSurface(UnarmedSurface{
-				Name:   fmt.Sprintf("%s.%d", physName, vlanID),
+				Name:   subName,
 				Reason: fmt.Sprintf("VLAN sub-interface %s in zone %s: %v", what, name, err),
 			})
 			return nil
 		}
 
 		if err := dp.SetVlanIfaceInfo(subIfindex, physIface.Index, uint16(vlanID)); err != nil {
-			return fmt.Errorf("set vlan_iface_info %s.%d: %w",
-				physName, vlanID, err)
+			return fmt.Errorf("set vlan_iface_info %s: %w",
+				subName, err)
 		}
 		st.writtenVlanIface[uint32(subIfindex)] = true
 
 		// Reconcile addresses on sub-interface (removes stale, adds missing).
 		// DHCP-managed and RETH sub-interfaces are skipped — DHCP client
 		// manages DHCP addresses, VRRP manages RETH VIP addresses.
-		subName := fmt.Sprintf("%s.%d", physName, vlanID)
 		var addrs []string
 		var keepAddrs []string
 		var subPrimaryV4, subPrimaryV6 string
@@ -1434,8 +1463,11 @@ func (st *zoneMapState) mapZoneInterface(dp DataPlane, cfg *config.Config, resul
 		if pd := st.physDesired[physName]; pd != nil {
 			parentWant = pd.mtu
 		}
+		if qinQOuterMTU20107 != nil {
+			reconcileQinQOuterCarrierBeforeChild20107(result, qinQOuterMTU20107, physName, parentWant)
+		}
 		mtuRetry9845 = applyVLANSubInterfaceMTU9757(cfg, result, ifaceRef, cfgName, unitNum, physName, subName, vlanMTUContext9841{
-			parentWant: parentWant, parentIfindex: physIface.Index, subIfindex: subIfindex,
+			parentWant: parentWant, parentIfindex: mtuParentIfindex, subIfindex: subIfindex,
 		})
 
 		slog.Info("VLAN sub-interface configured",
@@ -1588,10 +1620,16 @@ func (st *zoneMapState) mapZoneInterface(dp DataPlane, cfg *config.Config, resul
 				link: nl, lookupErr: mtuLookupErr,
 			})
 		}
-		// #9845: the child write above runs BEFORE this parent write, and the
-		// kernel can refuse a child MTU above the parent's current MTU — so
-		// retry that same refused write once, here, on its validated link.
-		if mtuRetry9845 != nil && parentMTUWrote {
+		// #9845/#20107: if the parent write raised the physical MTU, raise any
+		// stacked QinQ outer carrier first so the retried inner child write is
+		// admitted by the kernel.
+		outerMTUWrote20107 := false
+		if qinQOuterMTU20107 != nil && parentMTUWrote {
+			if pd := st.physDesired[physName]; pd != nil && pd.mtu > 0 {
+				outerMTUWrote20107 = reconcileQinQOuterCarrierMTU20107(result, qinQOuterMTU20107, effectivePhysMTUWanted(pd, nl, nlErr))
+			}
+		}
+		if mtuRetry9845 != nil && (parentMTUWrote || outerMTUWrote20107) {
 			retryVLANSubInterfaceMTU9845(result, mtuRetry9845)
 		}
 
@@ -2711,19 +2749,25 @@ func stripUnmanagedInterfaces(
 		}
 	}
 	protectedParents := buildProtectedVLANParents(cfg, daemonOwned)
+	flexibleParents := buildFlexibleTaggingParents20107(cfg)
 	allIfaces, _ := interfaceLister()
-	for _, iface := range allIfaces {
+	staleDeletedQinQ, emptiedQinQOuters := sweepStaleStackedQinQInnerChildren20107(
+		allIfaces, result, configured, seen, daemonOwned, protectedParents,
+		flexibleParents, leaveAloneUnmapped, mappedLinuxNames, externalNetwork,
+	)
+	liveIfaces := filterRemainingIfaces20107(allIfaces, staleDeletedQinQ)
+	for _, iface := range liveIfaces {
 		name := iface.Name
 		// Skip loopback, already-managed, and daemon-created interfaces
 		if name == "lo" || seen[name] || daemonOwned[name] {
 			continue
 		}
-		// Delete stale xpf-created 802.1Q VLAN sub-interfaces of managed
-		// parents (#19454) while leaving protected, externally matched, and
-		// non-xpf dotted children untouched.
+		// Delete stale xpf-created VLAN and childless QinQ carrier links of
+		// managed parents (#19454, #20107) while leaving protected, externally
+		// matched, and non-xpf dotted children untouched.
 		if handleDottedUnmanagedCandidate(
-			iface, allIfaces, result, configured, seen, protectedParents,
-			leaveAloneUnmapped, mappedLinuxNames, externalNetwork,
+			iface, liveIfaces, result, configured, seen, protectedParents,
+			flexibleParents, emptiedQinQOuters, leaveAloneUnmapped, mappedLinuxNames, externalNetwork,
 		) {
 			continue
 		}

@@ -46,6 +46,9 @@ func userspaceBootstrapProbeInterfaces(cfg *config.Config) []string {
 				continue
 			}
 			linuxName := fmt.Sprintf("%s.%d", base, unit.VlanID)
+			if unit.InnerVlanID > 0 {
+				linuxName = config.QinQSubInterfaceName(base, unit.VlanID, unit.InnerVlanID)
+			}
 			if seen[linuxName] {
 				continue
 			}

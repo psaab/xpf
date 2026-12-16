@@ -703,6 +703,21 @@ func coverDelegated(
 		s.Detail = "vlan child: no parent ifindex"
 		return s
 	}
+	// #20107: stacked QinQ inner 802.1Q children delegate through a local
+	// outer 802.1ad/802.1Q carrier VLAN to the physical parent. Resolve at
+	// most one extra local VLAN hop when the direct parent is not itself a
+	// required surface, still proving kind and local-netns provenance.
+	if !isRequired[parent] {
+		if outerLink, outerErr := result.peekLinkByIndex(parent); outerErr == nil && outerLink != nil && outerLink.Type() == vlanLinkKind {
+			if why := vlanDelegationDefect(outerLink); why != "" {
+				s.Detail = "vlan child: stacked outer " + why + " and proves nothing about this surface"
+				return s
+			}
+			if gp := outerLink.Attrs().ParentIndex; gp > 0 && gp != ifidx && gp != parent {
+				parent = gp
+			}
+		}
+	}
 	s.Via = parent
 
 	if !isRequired[parent] {

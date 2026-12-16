@@ -587,6 +587,9 @@ func (c *Config) ResolveKernelIfNameWith(ref string, tunMap map[string]string) s
 			}
 			kernelBase := c.resolveBareKernelIfName(stanzaKey)
 			if unit.VlanID > 0 {
+				if unit.InnerVlanID > 0 {
+					return QinQSubInterfaceName(kernelBase, unit.VlanID, unit.InnerVlanID)
+				}
 				return fmt.Sprintf("%s.%d", kernelBase, unit.VlanID)
 			}
 			if unit.Number == 0 {
