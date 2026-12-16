@@ -1460,6 +1460,7 @@ pub(in crate::afxdp) struct VMinQueueState {
     /// instance. Used to index into `vtime_floor.slots` for publish
     /// (this worker's own slot) and to skip self in V_min reads.
     pub(in crate::afxdp) worker_id: u32,
+    pub(in crate::afxdp) slot_participating: bool,
     /// #941 Work item D: counts back-to-back V_min throttle decisions
     /// (cos_queue_v_min_continue returning false → caller breaks).
     /// Resets on a successful pop (V_min check returns true). When

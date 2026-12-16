@@ -58,7 +58,7 @@ use super::*;
 /// rather than broadcast a frozen `queue_vtime` that would mislead
 /// peers' V_min calculations as garbage telemetry.
 #[inline]
-pub(in crate::afxdp) fn publish_committed_queue_vtime(queue: Option<&CoSQueueRuntime>) {
+pub(in crate::afxdp) fn publish_committed_queue_vtime(queue: Option<&mut CoSQueueRuntime>) {
     let Some(queue) = queue else {
         return;
     };
@@ -77,10 +77,14 @@ pub(in crate::afxdp) fn publish_committed_queue_vtime(queue: Option<&CoSQueueRun
     // Invariant: `flow_fair() == true` ↔ `flow_fair_state.is_some()`.
     // Silent return here would skip publish on a flow-fair queue and
     // freeze peers' V_min view of this worker's vtime.
-    let ff = queue
-        .flow_fair_state
-        .as_ref()
-        .expect("publish_committed_queue_vtime: flow_fair queue without flow_fair_state");
+    let (active_flow_buckets, queue_vtime) = {
+        let ff = queue
+            .flow_fair_state
+            .as_ref()
+            .expect("publish_committed_queue_vtime: flow_fair queue without flow_fair_state");
+        (ff.active_flow_buckets, ff.queue_vtime)
+    };
+    let shared_exact = queue.shared_exact();
     // vtime_floor is allocated only on shared_exact queues; non-shared
     // flow-fair queues have None and skip publish (this is the correct
     // semantic, not an invariant violation).
@@ -90,16 +94,26 @@ pub(in crate::afxdp) fn publish_committed_queue_vtime(queue: Option<&CoSQueueRun
     let Some(slot) = floor.slots.get(queue.v_min.worker_id as usize) else {
         return;
     };
-    if ff.active_flow_buckets == 0 {
-        // #13657 (D8-04): last-bucket drain vacated this slot via
-        // `account_cos_queue_flow_dequeue` (#941 A). A post-settle publish
-        // must not resurrect it with the frozen queue_vtime — that would
-        // leave this idle worker phantom-participating in peers' V_min
-        // reduction. Same guard as the pop-time vacate: no active buckets,
-        // no participation. Re-vacate (idempotent) instead of publishing.
-        slot.vacate();
+    if active_flow_buckets == 0 {
+        // #13657 (D8-04) / #20196: last-bucket drain vacated this runtime's
+        // participation in `account_cos_queue_flow_dequeue`. Release if still
+        // marked participating, and never vacate while a sibling binding on
+        // this worker still holds active buckets (`slot.has_active_runtimes()`).
+        if queue.v_min.slot_participating {
+            queue.v_min.slot_participating = false;
+            slot.release_participation_and_maybe_vacate();
+        } else if !slot.has_active_runtimes() {
+            slot.vacate();
+        }
     } else {
-        slot.publish(ff.queue_vtime);
+        // #20196: re-acquire participation if `vacate_all_shared_exact_slots_for_binding`
+        // cleared `slot_participating` while buckets remained queued, so a sibling
+        // binding's `1 -> 0` drain cannot vacate the shared slot underneath this runtime.
+        if shared_exact && !queue.v_min.slot_participating {
+            slot.acquire_participation();
+            queue.v_min.slot_participating = true;
+        }
+        slot.publish(queue_vtime);
     }
 }
 

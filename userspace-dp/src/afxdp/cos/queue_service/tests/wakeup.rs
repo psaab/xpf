@@ -78,6 +78,7 @@ fn restore_cos_local_items_marks_queue_runnable_after_retry() {
         flow_fair_state: None,
         v_min: crate::afxdp::types::VMinQueueState {
             vtime_floor: None,
+            slot_participating: false,
             worker_id: 0,
             consecutive_v_min_skips: 0,
             v_min_suspended_remaining: 0,
@@ -154,6 +155,7 @@ fn restore_cos_prepared_items_marks_queue_runnable_after_retry() {
         flow_fair_state: None,
         v_min: crate::afxdp::types::VMinQueueState {
             vtime_floor: None,
+            slot_participating: false,
             worker_id: 0,
             consecutive_v_min_skips: 0,
             v_min_suspended_remaining: 0,

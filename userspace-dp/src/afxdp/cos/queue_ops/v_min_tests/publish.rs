@@ -93,7 +93,7 @@ fn vmin_post_settle_publish_writes_committed_vtime() {
     // #13657: publish only broadcasts with an active bucket; enqueue one.
     account_cos_queue_flow_enqueue(queue, Some(&test_session_key(1234, 5201)), 1500);
     test_flow_fair_state_mut(queue).queue_vtime = 12345;
-    publish_committed_queue_vtime(Some(&*queue));
+    publish_committed_queue_vtime(Some(queue));
     assert_eq!(
         floor.slots[2].read(),
         Some(12345),
@@ -103,7 +103,7 @@ fn vmin_post_settle_publish_writes_committed_vtime() {
     // Calling again with a higher vtime advances the slot
     // (idempotent / monotonic in normal flow).
     test_flow_fair_state_mut(queue).queue_vtime = 23456;
-    publish_committed_queue_vtime(Some(&*queue));
+    publish_committed_queue_vtime(Some(queue));
     assert_eq!(
         floor.slots[2].read(),
         Some(23456),
@@ -139,7 +139,7 @@ fn vmin_publish_helper_noop_when_floor_none() {
     assert!(queue.v_min.vtime_floor.is_none());
     test_flow_fair_state_mut(queue).queue_vtime = 99999;
     // Must not panic and must not publish anywhere.
-    publish_committed_queue_vtime(Some(&*queue));
+    publish_committed_queue_vtime(Some(queue));
     // Sanity: still no floor, no observable effect.
     assert!(queue.v_min.vtime_floor.is_none());
 }

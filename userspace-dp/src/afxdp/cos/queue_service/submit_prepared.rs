@@ -171,8 +171,8 @@ pub(super) fn submit_prepared(
                 binding
                     .cos
                     .cos_interfaces
-                    .get(&root_ifindex)
-                    .and_then(|root| root.queues.get(queue_idx)),
+                    .get_mut(&root_ifindex)
+                    .and_then(|root| root.queues.get_mut(queue_idx)),
             );
             cos_batch_tx_made_progress(Ok((packets, bytes)))
         }

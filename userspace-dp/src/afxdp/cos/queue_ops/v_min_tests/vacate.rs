@@ -134,7 +134,7 @@ fn vmin_vacate_on_bucket_empty() {
     // Commit-boundary publish must not reintroduce an empty worker.
     let item = test_flow_cos_item(1234, 1500);
     cos_queue_push_back(queue, item);
-    publish_committed_queue_vtime(Some(&*queue));
+    publish_committed_queue_vtime(Some(queue));
     assert!(
         floor.slots[1].read().is_some(),
         "active bucket should participate after publish",
@@ -210,7 +210,7 @@ fn vmin_vacate_only_when_last_bucket_empties() {
     account_cos_queue_flow_enqueue(queue, Some(&keys[1]), 1500);
     assert_eq!(test_flow_fair_state(queue).active_flow_buckets, 2);
     // Establish participation by publishing.
-    publish_committed_queue_vtime(Some(&*queue));
+    publish_committed_queue_vtime(Some(queue));
     assert!(floor.slots[1].read().is_some());
     // Dequeue first flow's bucket. active_flow_buckets goes 2→1; no vacate.
     account_cos_queue_flow_dequeue(queue, Some(&keys[0]), 1500);
@@ -266,7 +266,7 @@ fn vmin_publish_after_settle_keeps_vacated_slot_empty() {
     // Give queue_vtime a non-zero frozen value so a clobbering
     // publish is observable as Some(stale), not Some(0).
     test_flow_fair_state_mut(queue).queue_vtime = 42_424;
-    publish_committed_queue_vtime(Some(&*queue));
+    publish_committed_queue_vtime(Some(queue));
     assert!(
         floor.slots[1].read().is_none(),
         "publish after drain-to-empty must keep slot NOT_PARTICIPATING (D8-04)",
@@ -277,7 +277,7 @@ fn vmin_publish_after_settle_keeps_vacated_slot_empty() {
     // the non-empty path).
     account_cos_queue_flow_enqueue(queue, Some(&test_session_key(1234, 5201)), 1500);
     assert_eq!(test_flow_fair_state(queue).active_flow_buckets, 1);
-    publish_committed_queue_vtime(Some(&*queue));
+    publish_committed_queue_vtime(Some(queue));
     assert_eq!(
         floor.slots[1].read(),
         Some(42_424),
@@ -339,7 +339,7 @@ fn v42_b14_vacate_reentry_traps_survivor() {
         floor.slots[1].read().is_none(),
         "re-entry reseed must not publish on enqueue",
     );
-    publish_committed_queue_vtime(Some(&*queue));
+    publish_committed_queue_vtime(Some(queue));
     assert_eq!(floor.slots[1].read(), Some(FRONTIER));
     let mut survivor = test_cos_runtime_with_queues(10_000_000_000 / 8, vec![b14_exact_queue()]);
     {

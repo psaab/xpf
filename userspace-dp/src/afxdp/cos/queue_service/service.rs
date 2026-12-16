@@ -252,8 +252,8 @@ pub(super) fn service_exact_local_queue_direct_with_wfq(
         binding
             .cos
             .cos_interfaces
-            .get(&root_ifindex)
-            .and_then(|root| root.queues.get(queue_idx)),
+            .get_mut(&root_ifindex)
+            .and_then(|root| root.queues.get_mut(queue_idx)),
     );
     apply_direct_exact_send_result_fields(
         &binding.live,
@@ -521,8 +521,8 @@ fn service_exact_local_queue_direct_flow_fair(
         binding
             .cos
             .cos_interfaces
-            .get(&root_ifindex)
-            .and_then(|root| root.queues.get(queue_idx)),
+            .get_mut(&root_ifindex)
+            .and_then(|root| root.queues.get_mut(queue_idx)),
     );
     apply_direct_exact_send_result_fields(
         &binding.live,

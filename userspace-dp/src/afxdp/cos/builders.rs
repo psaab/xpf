@@ -279,6 +279,7 @@ pub(in crate::afxdp) fn build_cos_interface_runtime(
                 v_min: VMinQueueState {
                     vtime_floor: None,
                     worker_id: 0,
+                    slot_participating: false,
                     consecutive_v_min_skips: 0,
                     v_min_suspended_remaining: 0,
                     v_min_hard_cap_overrides_scratch: 0,
@@ -353,8 +354,29 @@ pub(in crate::afxdp) fn refresh_cos_runtime_shared_root_leases(binding: &mut Bin
             .get_mut(&root_ifindex)
             .and_then(|root| root.queues.get_mut(idx))
         {
+            if queue.v_min.slot_participating {
+                if let Some(old_floor) = queue.v_min.vtime_floor.as_ref() {
+                    if let Some(slot) = old_floor.slots.get(queue.v_min.worker_id as usize) {
+                        slot.release_participation_and_maybe_vacate();
+                    }
+                }
+                queue.v_min.slot_participating = false;
+            }
             queue.v_min.vtime_floor = floor;
             queue.config.shared_exact = shared_exact;
+            if shared_exact
+                && queue
+                    .flow_fair_state
+                    .as_ref()
+                    .is_some_and(|ff| ff.active_flow_buckets > 0)
+            {
+                if let Some(new_floor) = queue.v_min.vtime_floor.as_ref() {
+                    if let Some(slot) = new_floor.slots.get(queue.v_min.worker_id as usize) {
+                        slot.acquire_participation();
+                        queue.v_min.slot_participating = true;
+                    }
+                }
+            }
             // Republish backlogged slot into the NEW floor immediately,
             // mirroring the exact-backlog republish in the loop body;
             // publish_committed_queue_vtime vacates when no active buckets.

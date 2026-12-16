@@ -266,6 +266,7 @@ fn build_worker_cos_statuses_aggregates_runtime_by_interface_and_queue() {
                 flow_fair_state: None,
                 v_min: crate::afxdp::types::VMinQueueState {
                     vtime_floor: None,
+                    slot_participating: false,
                     worker_id: 0,
                     consecutive_v_min_skips: 0,
                     v_min_suspended_remaining: 0,
@@ -486,6 +487,7 @@ fn build_worker_cos_statuses_sums_owner_profile_without_breaking_hist_invariant(
             flow_fair_state: None,
             v_min: crate::afxdp::types::VMinQueueState {
                 vtime_floor: None,
+                    slot_participating: false,
                 worker_id: 0,
                 consecutive_v_min_skips: 0,
                 v_min_suspended_remaining: 0,
@@ -764,6 +766,7 @@ fn build_worker_cos_statuses_owner_profile_only_surfaces_on_unambiguous_owner_lo
                 flow_fair_state: None,
                 v_min: crate::afxdp::types::VMinQueueState {
                     vtime_floor: None,
+                    slot_participating: false,
                     worker_id: 0,
                     consecutive_v_min_skips: 0,
                     v_min_suspended_remaining: 0,
@@ -816,6 +819,7 @@ fn build_worker_cos_statuses_owner_profile_only_surfaces_on_unambiguous_owner_lo
                 flow_fair_state: None,
                 v_min: crate::afxdp::types::VMinQueueState {
                     vtime_floor: None,
+                    slot_participating: false,
                     worker_id: 0,
                     consecutive_v_min_skips: 0,
                     v_min_suspended_remaining: 0,
@@ -868,6 +872,7 @@ fn build_worker_cos_statuses_owner_profile_only_surfaces_on_unambiguous_owner_lo
                 flow_fair_state: None,
                 v_min: crate::afxdp::types::VMinQueueState {
                     vtime_floor: None,
+                    slot_participating: false,
                     worker_id: 0,
                     consecutive_v_min_skips: 0,
                     v_min_suspended_remaining: 0,
@@ -1105,6 +1110,7 @@ fn build_worker_cos_statuses_owner_profile_stays_zero_for_ambiguous_multi_exact_
                 flow_fair_state: None,
                 v_min: crate::afxdp::types::VMinQueueState {
                     vtime_floor: None,
+                    slot_participating: false,
                     worker_id: 0,
                     consecutive_v_min_skips: 0,
                     v_min_suspended_remaining: 0,
@@ -1157,6 +1163,7 @@ fn build_worker_cos_statuses_owner_profile_stays_zero_for_ambiguous_multi_exact_
                 flow_fair_state: None,
                 v_min: crate::afxdp::types::VMinQueueState {
                     vtime_floor: None,
+                    slot_participating: false,
                     worker_id: 0,
                     consecutive_v_min_skips: 0,
                     v_min_suspended_remaining: 0,
@@ -1354,6 +1361,7 @@ fn build_worker_cos_statuses_owner_profile_stays_zero_for_ambiguous_multi_interf
             flow_fair_state: None,
             v_min: crate::afxdp::types::VMinQueueState {
                 vtime_floor: None,
+                    slot_participating: false,
                 worker_id: 0,
                 consecutive_v_min_skips: 0,
                 v_min_suspended_remaining: 0,
@@ -1600,6 +1608,7 @@ fn build_worker_cos_statuses_surfaces_distinct_per_queue_drain_telemetry() {
                 flow_fair_state: None,
                 v_min: crate::afxdp::types::VMinQueueState {
                     vtime_floor: None,
+                    slot_participating: false,
                     worker_id: 0,
                     consecutive_v_min_skips: 0,
                     v_min_suspended_remaining: 0,
@@ -1652,6 +1661,7 @@ fn build_worker_cos_statuses_surfaces_distinct_per_queue_drain_telemetry() {
                 flow_fair_state: None,
                 v_min: crate::afxdp::types::VMinQueueState {
                     vtime_floor: None,
+                    slot_participating: false,
                     worker_id: 0,
                     consecutive_v_min_skips: 0,
                     v_min_suspended_remaining: 0,
@@ -2746,6 +2756,7 @@ fn active_flow_buckets_peak_is_max_not_sum_across_workers() {
                 flow_fair_state: Some(Box::new(ff)),
                 v_min: crate::afxdp::types::VMinQueueState {
                     vtime_floor: None,
+                    slot_participating: false,
                     worker_id: 0,
                     consecutive_v_min_skips: 0,
                     v_min_suspended_remaining: 0,

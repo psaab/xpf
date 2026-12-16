@@ -369,14 +369,19 @@ fn restore_queue_vtime(
 /// in the caller can be split into two discrete blocks around
 /// this call.
 #[inline]
-fn republish_worker_vtime_slot(queue: &CoSQueueRuntime) {
-    let ff = match queue.flow_fair_state.as_ref() {
-        Some(f) => f,
+fn republish_worker_vtime_slot(queue: &mut CoSQueueRuntime) {
+    let vtime = match queue.flow_fair_state.as_ref() {
+        Some(f) => f.queue_vtime,
         None => return,
     };
+    let shared_exact = queue.shared_exact();
     if let Some(floor) = queue.v_min.vtime_floor.as_ref() {
         if let Some(slot) = floor.slots.get(queue.v_min.worker_id as usize) {
-            slot.publish(ff.queue_vtime);
+            if shared_exact && !queue.v_min.slot_participating {
+                slot.acquire_participation();
+                queue.v_min.slot_participating = true;
+            }
+            slot.publish(vtime);
         }
     }
 }

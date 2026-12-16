@@ -59,37 +59,34 @@ pub(super) fn account_cos_queue_flow_enqueue_bucket(
     // after which `queue.queue_lease_v8` is a separate field that can
     // be borrowed without cloning the Arc.
     let worker_id = queue.v_min.worker_id as usize;
-    // #15154 (B14-01): reseed on vacate re-entry. The #4254 frontier
-    // reseed (admission.rs `promote_cos_queue_flow_fair`) runs only at
-    // FlowFairState construction. A worker whose last bucket drained
-    // vacated its slot (#941 A, in `account_cos_queue_flow_dequeue`)
-    // but kept its frozen `queue_vtime`; without a reseed here its
-    // first post-settle publish re-enters at that stale value and
-    // becomes the cross-worker V_min, trapping busy peers. Detect
-    // re-entry exactly: empty queue (`active_flow_buckets == 0` before
-    // this enqueue) on a shared_exact queue whose own slot is
-    // NOT_PARTICIPATING. Capture the frontier before the `ff` borrow;
-    // `peer_frontier_vtime` excludes our own slot, so a genuine
-    // laggard peer is never reseeded and still defers everyone.
-    // `vtime_floor` is Some only on shared_exact queues; the explicit
-    // `shared_exact()` + slot check keeps non-shared queues untouched.
-    // No publish here — the slot stays NOT_PARTICIPATING until the
-    // first post-settle publish (#940), which now broadcasts the
-    // reseeded value.
+    // #15154 (B14-01) / #20196: reseed on empty-queue re-entry (`0 -> 1` active
+    // buckets) and acquire per-runtime participation on this worker's shared
+    // V_min slot. Never gate the reseed on `slot.read().is_none()`: when a
+    // sibling binding on the same worker shares this slot and stayed active,
+    // `slot.read()` is `Some(sibling_vtime)`, so gating on `None` suppressed
+    // this idle runtime's reseed and let it publish its stale-low clock. Using
+    // `all_participating_frontier_vtime()` reseeds to the MAX across all peers
+    // and any active same-worker sibling.
     let reentry_frontier = if queue.shared_exact()
         && queue
             .flow_fair_state
             .as_ref()
             .is_some_and(|s| s.active_flow_buckets == 0)
     {
-        queue.v_min.vtime_floor.as_ref().and_then(|floor| {
-            let slot = floor.slots.get(worker_id)?;
-            if slot.read().is_none() {
-                floor.peer_frontier_vtime(queue.v_min.worker_id)
-            } else {
-                None
+        let frontier = queue
+            .v_min
+            .vtime_floor
+            .as_ref()
+            .and_then(|floor| floor.all_participating_frontier_vtime());
+        if !queue.v_min.slot_participating {
+            if let Some(floor) = queue.v_min.vtime_floor.as_ref() {
+                if let Some(slot) = floor.slots.get(worker_id) {
+                    slot.acquire_participation();
+                    queue.v_min.slot_participating = true;
+                }
             }
-        })
+        }
+        frontier
     } else {
         None
     };
@@ -228,15 +225,20 @@ pub(super) fn account_cos_queue_flow_dequeue_bucket(
         ff.flow_bucket_observed_bps[bucket] = 0;
         ff.flow_bucket_last_tx_ns[bucket] = 0;
         ff.flow_bucket_pending_bytes[bucket] = 0;
-        // #941 Work item A: bucket-empty vacate. When this worker's
-        // last active bucket on a shared_exact queue empties, vacate
-        // the V_min slot so peers don't see a phantom-participating
-        // worker holding a stale-low value. Single-writer invariant
-        // holds — only this worker writes its own slot.
+        // #941 Work item A / #20196: bucket-empty participation release. When
+        // this runtime's last active bucket on a shared_exact queue empties,
+        // release its participation count on this worker's V_min slot and
+        // vacate the slot ONLY if no sibling binding on the same worker still
+        // holds active buckets.
         if shared_exact && ff.active_flow_buckets == 0 {
             if let Some(floor) = queue.v_min.vtime_floor.as_ref() {
                 if let Some(slot) = floor.slots.get(queue.v_min.worker_id as usize) {
-                    slot.vacate();
+                    if queue.v_min.slot_participating {
+                        queue.v_min.slot_participating = false;
+                        slot.release_participation_and_maybe_vacate();
+                    } else if !slot.has_active_runtimes() {
+                        slot.vacate();
+                    }
                 }
             }
         }

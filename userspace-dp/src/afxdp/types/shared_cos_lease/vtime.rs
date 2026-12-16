@@ -5,7 +5,7 @@
 // visibility widening. Type/impl bodies are byte-identical to the
 // pre-split form; atomic orderings are preserved exactly.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// #917 — cross-worker MQFQ V_min synchronization. Per-worker
 /// slot of the most recent committed `queue_vtime` for a
@@ -36,8 +36,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[repr(align(64))]
 pub(in crate::afxdp) struct PaddedVtimeSlot {
     pub(in crate::afxdp) vtime: AtomicU64,
-    _pad: [u8; 56],
+    /// #20196: worker-local single-writer count of sibling `CoSQueueRuntime`
+    /// instances on this worker currently holding active buckets against this
+    /// shared slot. Only vacating the LAST active sibling transitions `vtime`
+    /// back to `NOT_PARTICIPATING`, preventing one sibling's drain from
+    /// clearing an active sibling's participation.
+    active_runtimes: AtomicU32,
+    _pad: [u8; 52],
 }
+
+const _: () = assert!(std::mem::size_of::<PaddedVtimeSlot>() == 64);
 
 pub(in crate::afxdp) const NOT_PARTICIPATING: u64 = u64::MAX;
 
@@ -45,7 +53,8 @@ impl PaddedVtimeSlot {
     pub(in crate::afxdp) const fn not_participating() -> Self {
         Self {
             vtime: AtomicU64::new(NOT_PARTICIPATING),
-            _pad: [0; 56],
+            active_runtimes: AtomicU32::new(0),
+            _pad: [0; 52],
         }
     }
 
@@ -96,10 +105,40 @@ impl PaddedVtimeSlot {
         self.vtime.store(vtime, Ordering::Release);
     }
 
-    /// Worker calls this when the queue's last bucket drains
-    /// for this worker — i.e., the worker has no more
-    /// flows on this queue.
+    /// #20196: Single-writer increment when a binding-local runtime on this
+    /// worker transitions from 0 -> >=1 active buckets.
+    #[inline]
+    pub(in crate::afxdp) fn acquire_participation(&self) {
+        let prev = self.active_runtimes.load(Ordering::Relaxed);
+        self.active_runtimes
+            .store(prev.saturating_add(1), Ordering::Relaxed);
+    }
+
+    /// #20196: Single-writer decrement when a binding-local runtime on this
+    /// worker drains its last active bucket (or resets/drops). Vacates the
+    /// shared V_min slot ONLY when the last active sibling on this worker
+    /// releases participation.
+    #[inline]
+    pub(in crate::afxdp) fn release_participation_and_maybe_vacate(&self) {
+        let prev = self.active_runtimes.load(Ordering::Relaxed);
+        let next = prev.saturating_sub(1);
+        self.active_runtimes.store(next, Ordering::Relaxed);
+        if next == 0 {
+            self.vtime.store(NOT_PARTICIPATING, Ordering::Release);
+        }
+    }
+
+    /// #20196: Whether at least one sibling runtime on this worker currently
+    /// holds active buckets against this slot (single-writer Relaxed read).
+    #[inline]
+    pub(in crate::afxdp) fn has_active_runtimes(&self) -> bool {
+        self.active_runtimes.load(Ordering::Relaxed) > 0
+    }
+
+    /// Unconditionally vacate this slot (dead-worker coordinator cleanup,
+    /// full reset, or last-runtime vacate).
     pub(in crate::afxdp) fn vacate(&self) {
+        self.active_runtimes.store(0, Ordering::Relaxed);
         self.vtime.store(NOT_PARTICIPATING, Ordering::Release);
     }
 
@@ -231,6 +270,22 @@ impl SharedCoSQueueVtimeFloor {
             }
             if let Some(peer) = slot.read() {
                 frontier = Some(frontier.map_or(peer, |f| f.max(peer)));
+            }
+        }
+        frontier
+    }
+
+    /// #20196: MAX committed vtime across ALL participating slots — including
+    /// this worker's own slot when a sibling binding on the same worker is
+    /// already active. Used by an idle runtime re-entering `0 -> 1` active
+    /// buckets so a sibling's publication never suppresses its reseed or lets
+    /// it overwrite the slot with a stale-low clock.
+    #[inline]
+    pub(in crate::afxdp) fn all_participating_frontier_vtime(&self) -> Option<u64> {
+        let mut frontier: Option<u64> = None;
+        for slot in self.slots.iter() {
+            if let Some(v) = slot.read() {
+                frontier = Some(frontier.map_or(v, |f| f.max(v)));
             }
         }
         frontier

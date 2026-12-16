@@ -515,6 +515,14 @@ pub(in crate::afxdp) fn account_cos_queue_fill_frame_remove(
 /// helpers rather than in `types/cos.rs`.
 impl Drop for CoSQueueRuntime {
     fn drop(&mut self) {
+        if self.v_min.slot_participating {
+            if let Some(floor) = self.v_min.vtime_floor.as_ref() {
+                if let Some(slot) = floor.slots.get(self.v_min.worker_id as usize) {
+                    slot.release_participation_and_maybe_vacate();
+                }
+            }
+            self.v_min.slot_participating = false;
+        }
         if self.hot.pinned_fill_frames == 0 {
             return;
         }

@@ -865,6 +865,7 @@ fn normalize_cos_queue_state_repairs_nonempty_unparked_queue_to_runnable() {
         flow_fair_state: None,
         v_min: crate::afxdp::types::VMinQueueState {
             vtime_floor: None,
+            slot_participating: false,
             worker_id: 0,
             consecutive_v_min_skips: 0,
             v_min_suspended_remaining: 0,

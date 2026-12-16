@@ -332,15 +332,20 @@ pub(super) fn cos_runtime_config_changed(
 /// (2) `reset_binding_cos_runtime` before clearing `cos_interfaces`
 /// (config-reload reset-epoch). Single-writer invariant: this worker
 /// owns its slots; race-free against peer Acquire reads.
-pub(super) fn vacate_all_shared_exact_slots_for_binding(binding: &BindingWorker) {
-    for root in binding.cos.cos_interfaces.values() {
-        for queue in &root.queues {
+pub(super) fn vacate_all_shared_exact_slots_for_binding(binding: &mut BindingWorker) {
+    for root in binding.cos.cos_interfaces.values_mut() {
+        for queue in &mut root.queues {
             if !queue.shared_exact() {
                 continue;
             }
             if let Some(floor) = queue.v_min.vtime_floor.as_ref() {
                 if let Some(slot) = floor.slots.get(queue.v_min.worker_id as usize) {
-                    slot.vacate();
+                    if queue.v_min.slot_participating {
+                        queue.v_min.slot_participating = false;
+                        slot.release_participation_and_maybe_vacate();
+                    } else if !slot.has_active_runtimes() {
+                        slot.vacate();
+                    }
                 }
             }
         }

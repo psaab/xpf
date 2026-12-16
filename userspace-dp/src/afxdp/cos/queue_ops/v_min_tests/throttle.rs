@@ -229,7 +229,7 @@ fn vmin_pop_rollback_repop_postsettle_compose() {
     );
 
     // Post-settle publish: slot reflects the new committed vtime.
-    publish_committed_queue_vtime(Some(&*queue));
+    publish_committed_queue_vtime(Some(queue));
     assert_eq!(
         floor.slots[1].read(),
         Some(test_flow_fair_state(queue).queue_vtime),

@@ -132,7 +132,7 @@ fn vmin_r7_rejoiner_does_not_trap_surviving_peer() {
         Some(&test_session_key(1234, 5201)),
         1500,
     );
-    publish_committed_queue_vtime(Some(&rejoiner.queues[0]));
+    publish_committed_queue_vtime(Some(&mut rejoiner.queues[0]));
     // Post-fix the rejoiner's slot reflects the frontier, not ~0.
     assert_eq!(
         floor.slots[1].read(),
