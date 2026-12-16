@@ -700,3 +700,67 @@ fn periodic_binding_debug_state_publishes_busy_binding_on_65ms_wall_clock() {
         42
     );
 }
+
+#[test]
+fn active_flow_epoch_advances_once_per_65ms_across_counter_reap_and_periodic_20527() {
+    let mut binding = active_flow_debug_test_binding();
+    let t0: u64 = 1_000_000_000;
+    binding.timers.last_idle_debug_publish_ns = t0;
+    let initial_epoch = binding.flow.flow_cache.current_epoch;
+
+    // 1. Hot 0xFFFF counter path (`update_binding_debug_state`) flushes counters
+    //    WITHOUT advancing `current_epoch`.
+    binding.timers.debug_state_counter = DEBUG_STATE_PUBLISH_MASK;
+    binding.tx_counters.pending_direct_tx_packets = 9;
+    update_binding_debug_state(&mut binding);
+    assert_eq!(
+        binding.live.direct_tx_packets.load(Ordering::Relaxed),
+        9,
+        "counter publish must still flush pending TX counters"
+    );
+    assert_eq!(
+        binding.flow.flow_cache.current_epoch, initial_epoch,
+        "#20527: hot counter publish must not advance active-flow epoch"
+    );
+
+    // 2. Scan-less TX reap field publish (`publish_binding_debug_state_fields`)
+    //    flushes counters WITHOUT advancing `current_epoch`.
+    binding.timers.debug_state_counter = DEBUG_STATE_PUBLISH_MASK;
+    binding.tx_counters.pending_copy_tx_packets = 5;
+    publish_binding_debug_state_fields(
+        &mut binding.timers,
+        &binding.live,
+        &mut binding.tx_counters,
+        &mut binding.flow.flow_cache,
+        &mut binding.cos.cos_interfaces,
+    );
+    assert_eq!(binding.live.copy_tx_packets.load(Ordering::Relaxed), 5);
+    assert_eq!(
+        binding.flow.flow_cache.current_epoch, initial_epoch,
+        "#20527: scan-less reap field publish must not advance active-flow epoch"
+    );
+
+    // 3. Idle publish when 0xFFFF counter fires BEFORE 65 ms wall-clock interval
+    //    flushes counters WITHOUT advancing `current_epoch`.
+    binding.timers.debug_state_counter = DEBUG_STATE_PUBLISH_MASK;
+    binding.tx_counters.pending_direct_tx_packets = 3;
+    update_binding_idle_debug_state(&mut binding, t0 + IDLE_DEBUG_STATE_PUBLISH_INTERVAL_NS - 1);
+    assert_eq!(binding.live.direct_tx_packets.load(Ordering::Relaxed), 12);
+    assert_eq!(
+        binding.flow.flow_cache.current_epoch, initial_epoch,
+        "#20527: counter fire before 65 ms wall-clock must not advance active-flow epoch"
+    );
+
+    // 4. Combined wall-clock periodic + idle calls at the SAME 65 ms tick advance
+    //    `current_epoch` EXACTLY ONCE (no double-tick).
+    let mut bindings = [binding];
+    let mut last_check_ns = t0;
+    let t1 = t0 + IDLE_DEBUG_STATE_PUBLISH_INTERVAL_NS;
+    maybe_publish_periodic_binding_debug_states(&mut bindings, &mut last_check_ns, t1);
+    update_binding_idle_debug_state(&mut bindings[0], t1);
+    assert_eq!(
+        bindings[0].flow.flow_cache.current_epoch,
+        initial_epoch.wrapping_add(1),
+        "#20527: epoch must advance exactly once per 65 ms wall-clock interval"
+    );
+}

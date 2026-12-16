@@ -6,15 +6,18 @@
 // `worker/lifecycle`, `worker/mod`, `session_glue`) invoke
 // `update_binding_debug_state` per poll-tick. That wrapper does one
 // `wrapping_add(1)` + mask + branch and short-circuits 65535 out of
-// 65536 ticks. The actual publish path
-// (`publish_binding_debug_state`) runs at the masked cadence (~65ms
-// wall-clock) and renders pending TX-counter scratchpads, the flow
-// cache active-flow snapshot, and the per-queue V_min throttle
-// counters out into `BindingLiveState`'s atomics.
+// 65536 ticks, flushing pending TX/flow-cache/V_min counters only
+// (`publish_binding_debug_counters`).
 //
-// `update_binding_idle_debug_state` augments the hot-path mask with
-// a wall-clock idle cadence so RX-empty bindings still publish their
-// active-flow snapshot at ~65ms intervals (#1294).
+// #20527: `FlowCache::current_epoch` and the active-flow scan/clamp
+// (`active_flow_debug_entries`) run EXCLUSIVELY from
+// `publish_binding_debug_state`, gated by the single 65 ms wall-clock
+// cadence (`idle_debug_state_publish_due`) reached through
+// `maybe_publish_periodic_binding_debug_states` and
+// `update_binding_idle_debug_state`. Neither the 0xFFFF counter path
+// nor the scan-less TX-reap field publish (`publish_binding_debug_state_fields`)
+// advances `current_epoch`, keeping 10 epochs == ~650 ms wall-clock
+// regardless of packet rate and preserving the #1741 wrap-ghost clamp.
 //
 // `flush_v_min_scratches_into` is extracted as a standalone free fn
 // so unit tests can exercise the per-queue scratch flush without
@@ -43,11 +46,12 @@ pub(in crate::afxdp) fn idle_debug_state_publish_due(timers: &mut WorkerTimers, 
 
 pub(in crate::afxdp) fn update_binding_debug_state(binding: &mut BindingWorker) {
     // Use a simple modular counter to avoid repeated atomic stores on every
-    // hot-path call. At ~1M calls/sec, checking every 65536 calls ~= every 65ms.
+    // hot-path call. #20527: flushes counters/gauges only — active-flow epoch
+    // advancement and scan/clamp run exclusively on the 65 ms wall-clock gate.
     if !advance_debug_state_publish_counter(&mut binding.timers) {
         return;
     }
-    publish_binding_debug_state(binding);
+    publish_binding_debug_counters(binding);
 }
 
 #[inline]
@@ -162,11 +166,10 @@ pub(in crate::afxdp) fn publish_binding_debug_state_fields(
             .fetch_add(flow_cache.collision_evictions, Ordering::Relaxed);
         flow_cache.collision_evictions = 0;
     }
-    flow_cache.tick_advance_epoch();
-    // Active-flow / flow-worker-map / CoS active counts need binding
-    // identity fields (slot/queue/worker/interface/ifindex) the reap does
-    // not carry; they stay with the whole-binding publish on the worker's
-    // normal poll cadence, exactly as every other non-reap caller does.
+    // #20527: do NOT call `flow_cache.tick_advance_epoch()` here — this
+    // field-split reap path does not run `active_flow_debug_entries` (the
+    // #1741 wrap-ghost clamp), and active-flow epoch advancement is owned
+    // solely by the 65 ms wall-clock `publish_binding_debug_state` cadence.
     // V_min scratch flush over every root (same call publish makes).
     flush_v_min_scratches_into(
         cos_interfaces.values_mut(),
@@ -178,18 +181,17 @@ pub(in crate::afxdp) fn publish_binding_debug_state_fields(
 
 
 pub(in crate::afxdp) fn update_binding_idle_debug_state(binding: &mut BindingWorker, now_ns: u64) {
-    // #1294: the hot-path counter's ~65ms assumption only holds while a
-    // binding is polling hot. In interrupt/idle loops, 65536 empty polls can
-    // take seconds to minutes, leaving stale active-flow snapshots visible
-    // long after traffic stops. The RX-empty path already has `now_ns`, so
-    // use a wall-clock-equivalent cadence there without adding per-packet
-    // clock reads or atomics to active forwarding.
+    // #1294 / #20527: active-flow epoch advancement + scan/clamp run ONLY on
+    // the single 65 ms wall-clock cadence (`idle_debug_state_publish_due`).
+    // If the 0xFFFF counter fires between wall-clock ticks, flush counters
+    // only without advancing `current_epoch`.
     let regular_publish = advance_debug_state_publish_counter(&mut binding.timers);
-    let idle_publish = idle_debug_state_publish_due(&mut binding.timers, now_ns);
-    if !(regular_publish || idle_publish) {
-        return;
+    let wall_publish = idle_debug_state_publish_due(&mut binding.timers, now_ns);
+    if wall_publish {
+        publish_binding_debug_state(binding);
+    } else if regular_publish {
+        publish_binding_debug_counters(binding);
     }
-    publish_binding_debug_state(binding);
 }
 
 /// Ensure busy high-batch bindings (where 65536 poll calls can take 4–11 s
@@ -213,13 +215,11 @@ pub(in crate::afxdp) fn maybe_publish_periodic_binding_debug_states(
     }
 }
 
-pub(in crate::afxdp) fn publish_binding_debug_state(binding: &mut BindingWorker) {
+/// #20527: flush worker-local TX, flow-cache, neighbor-gauge, and V_min
+/// counters into `BindingLiveState` WITHOUT advancing `FlowCache::current_epoch`
+/// or running the active-flow scan.
+fn publish_binding_debug_counters(binding: &mut BindingWorker) {
     // #1771 §2.6: gauge snapshots of the per-binding neighbor maps.
-    // `pending_neigh` is keyed per (egress_ifindex, next_hop) since
-    // #1779 §2.2, so len() == distinct unresolved next-hops. The
-    // negative-cache len carries the lazy-TTL caveat documented on
-    // `BindingLiveState::neg_neigh_keys`. Two Relaxed stores at the
-    // existing ~65ms publish cadence — no per-packet work.
     binding
         .live
         .pending_neigh_keys
@@ -250,18 +250,12 @@ pub(in crate::afxdp) fn publish_binding_debug_state(binding: &mut BindingWorker)
             .fetch_add(binding.flow.flow_cache.evictions, Ordering::Relaxed);
         binding.flow.flow_cache.evictions = 0;
     }
-    // #16220: fold the per-arm breakdown alongside the aggregate so the
-    // operator surface can name the eviction arm.
     for (arm, slot) in binding.flow.flow_cache.evictions_by_arm.iter_mut().enumerate() {
         if *slot != 0 {
             binding.live.flow_cache_evictions_by_arm[arm].fetch_add(*slot, Ordering::Relaxed);
             *slot = 0;
         }
     }
-    // #918: surface collision-driven evictions distinctly from
-    // stale-on-lookup evictions so the post-merge acceptance gate
-    // (`collision_evictions / hits < 1 %` under 100E100M load) is
-    // observable from the standard binding-counter snapshot.
     if binding.flow.flow_cache.collision_evictions != 0 {
         binding.live.flow_cache_collision_evictions.fetch_add(
             binding.flow.flow_cache.collision_evictions,
@@ -269,13 +263,20 @@ pub(in crate::afxdp) fn publish_binding_debug_state(binding: &mut BindingWorker)
         );
         binding.flow.flow_cache.collision_evictions = 0;
     }
-    // #1219/#1294: advance the flow_cache active-flow epoch and publish
-    // the count for the harness's structural CoV gate. Hot polling uses the
-    // debug counter; RX-empty idle polling uses the wall-clock cadence in
-    // `update_binding_idle_debug_state`. With ACTIVE_WINDOW_EPOCHS = 10 the
-    // active-flow window is ~650ms. u16 epoch wraparound occurs at 65536
-    // ticks × 65ms ≈ 71 minutes; epoch 0 is reserved as the "never touched"
-    // sentinel and skipped by tick_advance_epoch.
+    flush_v_min_scratches_into(
+        binding.cos.cos_interfaces.values_mut(),
+        &binding.live.v_min_throttle_hard_cap_overrides,
+        &binding.live.v_min_throttles,
+        &binding.live.v_min_suspended_batches,
+    );
+}
+
+pub(in crate::afxdp) fn publish_binding_debug_state(binding: &mut BindingWorker) {
+    publish_binding_debug_counters(binding);
+    // #1219/#1294/#20527: single production site advancing `current_epoch`,
+    // driven solely by the 65 ms wall-clock cadence (`idle_debug_state_publish_due`).
+    // Co-located with `active_flow_debug_entries` so every epoch advance runs
+    // the #1741 wrap-ghost clamp and `ACTIVE_WINDOW_EPOCHS` (10) spans ~650 ms.
     binding.flow.flow_cache.tick_advance_epoch();
     let (active_flow_count, flow_debug_entries, cos_counts, flow_map_truncated) = binding
         .flow
@@ -319,19 +320,6 @@ pub(in crate::afxdp) fn publish_binding_debug_state(binding: &mut BindingWorker)
                 active_flow_count: entry.active_flow_count,
             })
             .collect(),
-    );
-    // #941 Work item D + #943 + #hb166 T-6(a): flush each queue's
-    // per-queue scratch counters (hard-cap overrides, regular V_min
-    // throttles, AND suspended-batch count) into the binding-wide
-    // AtomicU64s. Mirrors the flow_cache_collision_evictions pattern.
-    // Single-writer (worker thread) on both ends, so no atomicity issue.
-    // The body is in `flush_v_min_scratches_into` so it's directly
-    // unit-testable without needing to construct a full `BindingWorker`.
-    flush_v_min_scratches_into(
-        binding.cos.cos_interfaces.values_mut(),
-        &binding.live.v_min_throttle_hard_cap_overrides,
-        &binding.live.v_min_throttles,
-        &binding.live.v_min_suspended_batches,
     );
 }
 

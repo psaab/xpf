@@ -1575,12 +1575,13 @@ pub(super) struct FlowCache {
     /// separately from `evictions` (which also counts stale-on-lookup
     /// evictions) for hot-set diagnosis.
     pub(super) collision_evictions: u64,
-    /// #1219: per-binding epoch counter for the active-flow-count signal.
-    /// Owner-only state. Incremented on the existing ~65ms worker tick via
+    /// #1219 / #20527: per-binding epoch counter for the active-flow-count signal.
+    /// Owner-only state. Incremented solely on the 65 ms wall-clock cadence via
+    /// `binding_state/debug_state.rs::publish_binding_debug_state` ->
     /// `tick_advance_epoch()`. `lookup()` writes this value into
-    /// `entry.last_used_epoch` on every hit so `count_active_flows()` can
-    /// distinguish entries touched within the last `ACTIVE_WINDOW_EPOCHS`
-    /// ticks (= 10 × ~65ms ≈ 650ms window).
+    /// `entry.last_used_epoch` on every hit so `active_flow_debug_entries()`
+    /// distinguishes entries touched within the last `ACTIVE_WINDOW_EPOCHS`
+    /// ticks (= 10 × 65 ms ≈ 650 ms wall-clock window).
     pub(super) current_epoch: u16,
     /// Scheduler lease phase last observed by the lookup path. On transition
     /// into expiry, entries from the prior phase cannot be trusted when a
@@ -1655,11 +1656,10 @@ impl FlowCache {
         };
     }
 
-    /// #1219: count cache entries hit in the last `ACTIVE_WINDOW_EPOCHS`
-    /// ticks. Epoch advance is driven by the umem debug-publish gate:
-    /// hot polling uses the 0xFFFF-call counter, while RX-empty idle polling
-    /// uses a ~65ms wall-clock cadence. 10 epochs ≈ 650 ms. Owner-only
-    /// periodic scan; not on the hot path.
+    /// #1219 / #20527: count cache entries hit in the last `ACTIVE_WINDOW_EPOCHS`
+    /// ticks. Epoch advance is driven solely by the 65 ms wall-clock gate in
+    /// `binding_state/debug_state.rs::publish_binding_debug_state` (10 epochs ≈
+    /// 650 ms). Owner-only periodic scan; not on the hot path.
     /// O(N) over `FLOW_CACHE_SIZE` (4096 entries, see top of this file).
     #[cfg(test)]
     pub(super) fn count_active_flows(&self) -> u32 {
@@ -1694,7 +1694,7 @@ impl FlowCache {
     /// owner-only scan that backs `count_active_flows`. This runs on
     /// the worker's debug/status cadence, not in the packet path.
     ///
-    /// #1741: the scan also SENTINEL-CLEARS (`last_used_epoch = 0`) every
+    /// #1741 / #20527: the scan also SENTINEL-CLEARS (`last_used_epoch = 0`) every
     /// entry whose age has left the `ACTIVE_WINDOW_EPOCHS` window. Both
     /// stamps are u16 with a 65535-tick cycle, so without the clamp a
     /// dead entry's frozen stamp re-enters the window for exactly
@@ -1702,11 +1702,11 @@ impl FlowCache {
     /// intermittently inflating `cos_active_flow_count` and every derived
     /// fairness gauge. The clamp is airtight because `tick_advance_epoch`
     /// and this scan are co-located at the single production call site
-    /// (`umem/debug_state.rs::publish_binding_debug_state`, reached from
-    /// both the hot mask path and the #1294 idle wall-clock path): an
-    /// entry is cleared on the first scan after leaving the window and a
-    /// wrapped `current_epoch` can never re-match it. A clamped entry is
-    /// NOT evicted — a later lookup hit re-stamps it and it counts again.
+    /// (`binding_state/debug_state.rs::publish_binding_debug_state`, driven
+    /// solely by the 65 ms wall-clock gate): an entry is cleared on the first
+    /// scan after leaving the window and a wrapped `current_epoch` can never
+    /// re-match it. A clamped entry is NOT evicted — a later lookup hit
+    /// re-stamps it and it counts again.
     /// Restored invariant: counted active ⇔ hit within the last
     /// `ACTIVE_WINDOW_EPOCHS` ticks, with no wrap exception.
     pub(super) fn active_flow_debug_entries(
