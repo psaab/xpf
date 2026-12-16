@@ -113,21 +113,27 @@ func TestFinalizeNATCounterIDsUniqueAndOrderIndependentAtScale(t *testing.T) {
 	}
 }
 
-// TestFinalizeNATCounterIDsPreservesExhaustionZero confirms the finalize pass
-// leaves exhausted keys (id 0, no per-rule attribution) untouched.
-func TestFinalizeNATCounterIDsPreservesExhaustionZero(t *testing.T) {
+// TestFinalizeNATCounterIDsPreservesExplicitZeroAndAssignsPastLegacyCap confirms
+// that #20240 assigns non-zero sparse IDs beyond the retired MaxNATRuleCounters
+// cap while finalizeNATCounterIDs still leaves an explicit zero sentinel untouched.
+func TestFinalizeNATCounterIDsPreservesExplicitZeroAndAssignsPastLegacyCap(t *testing.T) {
 	result := &CompileResult{NATCounterIDs: make(map[string]uint32)}
 	for i := 0; i < MaxNATRuleCounters; i++ {
 		assignNATCounterID(result, NATCounterTypeSource, "rs", fmt.Sprintf("rule-%04d", i))
 	}
-	overKey := NATCounterKey(NATCounterTypeSource, "rs", "one-too-many")
-	if got := assignNATCounterID(result, NATCounterTypeSource, "rs", "one-too-many"); got != 0 {
-		t.Fatalf("rule past the cap got id %d, want 0", got)
+	overKey := NATCounterKey(NATCounterTypeSource, "rs", "one-past-legacy-cap")
+	if got := assignNATCounterID(result, NATCounterTypeSource, "rs", "one-past-legacy-cap"); got == 0 {
+		t.Fatalf("rule past legacy 256 cap got id 0, want non-zero sparse ID (#20240)")
 	}
+	zeroKey := NATCounterKey(NATCounterTypeSource, "rs", "explicit-zero")
+	result.NATCounterIDs[zeroKey] = 0
 
 	finalizeNATCounterIDs(result)
 
-	if id, ok := result.NATCounterIDs[overKey]; !ok || id != 0 {
-		t.Fatalf("exhausted key lost its 0 after finalize: id=%d ok=%v", id, ok)
+	if id, ok := result.NATCounterIDs[overKey]; !ok || id == 0 {
+		t.Fatalf("rule past legacy cap lost non-zero id after finalize: id=%d ok=%v", id, ok)
+	}
+	if id, ok := result.NATCounterIDs[zeroKey]; !ok || id != 0 {
+		t.Fatalf("explicit zero key lost its 0 after finalize: id=%d ok=%v", id, ok)
 	}
 }

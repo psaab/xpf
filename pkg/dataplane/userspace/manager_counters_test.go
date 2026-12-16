@@ -2,6 +2,7 @@ package userspace
 
 import (
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -464,13 +465,9 @@ func TestSyncBPFCountersMirrorsNATRuleCounters(t *testing.T) {
 	if got != (dataplane.CounterValue{Packets: 11, Bytes: 1100}) {
 		t.Fatalf("counter 3 = %+v, want packets=11 bytes=1100", got)
 	}
-	// Counter 0 must be untouched (sentinel skipped).
-	got, err = m.bpfShim.ReadNATRuleCounter(0)
-	if err != nil {
-		t.Fatalf("ReadNATRuleCounter(0): %v", err)
-	}
-	if got != (dataplane.CounterValue{}) {
-		t.Fatalf("counter 0 = %+v, want zero (sentinel must be skipped)", got)
+	// Counter 0 is the unassigned sentinel (#20240) and must be rejected on read.
+	if _, err := m.bpfShim.ReadNATRuleCounter(0); !errors.Is(err, dataplane.ErrNATRuleCounterUnavailable) {
+		t.Fatalf("ReadNATRuleCounter(0) err = %v, want ErrNATRuleCounterUnavailable (#20240)", err)
 	}
 
 	// Subsequent polls overwrite absolutely (helper reports cumulative).

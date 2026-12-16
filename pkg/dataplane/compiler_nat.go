@@ -134,21 +134,14 @@ func natCounterIDForKey(ruleKey string) uint32 {
 // reorder would expose (#5099). finalizeNATCounterIDs re-derives the
 // AUTHORITATIVE result.NATCounterIDs map in a stable sorted order after all NAT
 // phases run, so the id a rule ends up with is a pure function of the rule key
-// set, independent of traversal order. When the number of distinct counters
-// reaches MaxNATRuleCounters the rule falls back to counter 0 (no per-rule
-// attribution) and a warning is logged, preserving the historical exhaustion
-// contract.
+// set, independent of traversal order. Counter IDs are sparse non-zero u32
+// hashes (#2255) backed by Rust's HashMap and Go's map[uint32]CounterValue
+// rather than the retired 256-entry BPF array, so assignment is not capped at
+// MaxNATRuleCounters (#20240).
 func assignNATCounterID(result *CompileResult, natType, ruleSet, rule string) uint32 {
 	ruleKey := NATCounterKey(natType, ruleSet, rule)
 	if existing, ok := result.NATCounterIDs[ruleKey]; ok {
 		return existing
-	}
-	if len(result.NATCounterIDs) >= MaxNATRuleCounters {
-		slog.Warn("NAT rule counter IDs exhausted, reusing counter 0",
-			"nat-type", natType, "rule-set", ruleSet, "rule", rule,
-			"count", len(result.NATCounterIDs), "max", MaxNATRuleCounters)
-		result.NATCounterIDs[ruleKey] = 0
-		return 0
 	}
 	// Derive the stable id; resolve the rare distinct-key collision against the
 	// ids already assigned in this compile by deterministic re-hash.

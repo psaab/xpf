@@ -1,12 +1,18 @@
 package dataplane
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
 
 	"github.com/cilium/ebpf"
 )
+
+// ErrNATRuleCounterUnavailable is returned by ReadNATRuleCounter when asked
+// for counter ID 0 (the "no per-rule counter" sentinel) so operator surfaces
+// render unavailable instead of a misleading "Translation hits: 0" (#20240).
+var ErrNATRuleCounterUnavailable = errors.New("NAT rule counter unavailable (counter ID 0)")
 
 // NAT map accessors.
 // Same-package split of maps.go (#1686): DNAT/SNAT rules, NAT pools, SNAT
@@ -29,6 +35,9 @@ import (
 // array only ever held zeros at runtime, so dropping the Lookup changes no
 // observable value.
 func (m *Manager) ReadNATRuleCounter(counterID uint32) (CounterValue, error) {
+	if counterID == 0 {
+		return CounterValue{}, ErrNATRuleCounterUnavailable
+	}
 	m.mu.Lock()
 	offset := m.natRuleCounterOffsets[counterID]
 	m.mu.Unlock()

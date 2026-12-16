@@ -247,7 +247,7 @@ func renderSourceRuleDetail(ctx context.Context, w io.Writer, cfg *config.Config
 			// #7473 lie). The NOT INSTALLED line above is its whole story.
 			if armed && excludedReason == "" && !runtimeDisarmed {
 				ruleKey := dataplane.NATCounterKey(dataplane.NATCounterTypeSource, rs.Name, rule.Name)
-				if cid, ok := cr.NATCounterIDs[ruleKey]; ok {
+				if cid, ok := cr.NATCounterIDs[ruleKey]; ok && cid != 0 {
 					cnt, err := dp.ReadNATRuleCounter(uint32(cid))
 					if err != nil {
 						noteNATCounterReadError(w, err)

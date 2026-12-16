@@ -107,16 +107,22 @@ func TestAssignNATCounterIDUniqueAtScale(t *testing.T) {
 	}
 }
 
-// TestAssignNATCounterIDExhaustionFallsBackToZero preserves the historical
-// exhaustion contract: once MaxNATRuleCounters distinct counters are assigned,
-// further rules fall back to counter 0 (no per-rule attribution).
-func TestAssignNATCounterIDExhaustionFallsBackToZero(t *testing.T) {
+// TestAssignNATCounterIDExceedsLegacy256Cap20240 pins #20240: sparse u32
+// userspace NAT rule counter IDs are no longer capped at the vestigial 256
+// legacy BPF array size, so rules 257+ receive unique non-zero IDs.
+func TestAssignNATCounterIDExceedsLegacy256Cap20240(t *testing.T) {
+	const total = MaxNATRuleCounters + 64
 	result := &CompileResult{NATCounterIDs: make(map[string]uint32)}
-	for i := 0; i < MaxNATRuleCounters; i++ {
-		assignNATCounterID(result, NATCounterTypeSource, "rs", fmt.Sprintf("rule-%04d", i))
-	}
-	over := assignNATCounterID(result, NATCounterTypeSource, "rs", "one-too-many")
-	if over != 0 {
-		t.Fatalf("rule past the cap got id %d, want 0 (exhaustion fallback)", over)
+	seen := make(map[uint32]string, total)
+	for i := 0; i < total; i++ {
+		name := fmt.Sprintf("rule-%04d", i)
+		id := assignNATCounterID(result, NATCounterTypeSource, "rs", name)
+		if id == 0 {
+			t.Fatalf("rule %s got counter ID 0 past legacy 256 cap", name)
+		}
+		if prev, dup := seen[id]; dup {
+			t.Fatalf("rule %s collided on counter ID %d with %s", name, id, prev)
+		}
+		seen[id] = name
 	}
 }

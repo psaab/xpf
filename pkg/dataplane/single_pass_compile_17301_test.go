@@ -523,9 +523,10 @@ security {
 		})
 	}
 
-	// S1 probe from #17301: dp-less helper warns (NAT counter exhaustion) must
-	// fire ONCE per over-cap rule, never twice.
-	t.Run("s1-nat-counter-exhaustion-no-duplicate-warns", func(t *testing.T) {
+	// S1 probe from #17301 updated for #20240: compiling > MaxNATRuleCounters
+	// rules assigns unique non-zero sparse counter IDs to every rule with zero
+	// legacy-256 exhaustion warns.
+	t.Run("s1-nat-counter-sparse-beyond-legacy-cap", func(t *testing.T) {
 		const overCap = 3
 		rules := make([]*config.NATRule, 0, MaxNATRuleCounters+overCap)
 		for i := 0; i < MaxNATRuleCounters+overCap; i++ {
@@ -554,16 +555,19 @@ security {
 		if err != nil || res == nil {
 			t.Fatalf("CompileConfig(over-cap) = (%v, %v), want (non-nil, nil)", res, err)
 		}
-		const wantMsg = "NAT rule counter IDs exhausted, reusing counter 0"
-		warns := 0
+		const oldMsg = "NAT rule counter IDs exhausted, reusing counter 0"
 		for _, line := range warnLogLines(buf) {
-			if strings.Contains(line, `msg="`+wantMsg+`"`) {
-				warns++
+			if strings.Contains(line, `msg="`+oldMsg+`"`) {
+				t.Fatalf("unexpected legacy 256-cap exhaustion WARN after #20240: %s", line)
 			}
 		}
-		if warns != overCap {
-			t.Fatalf("exhaustion WARN emitted %d times for %d over-cap rules, want %d (double-pass would emit %d)",
-				warns, overCap, overCap, overCap*2)
+		if len(res.NATCounterIDs) != MaxNATRuleCounters+overCap {
+			t.Fatalf("NATCounterIDs len = %d, want %d", len(res.NATCounterIDs), MaxNATRuleCounters+overCap)
+		}
+		for k, id := range res.NATCounterIDs {
+			if id == 0 {
+				t.Fatalf("rule %s received counter ID 0 after #20240", k)
+			}
 		}
 	})
 }
