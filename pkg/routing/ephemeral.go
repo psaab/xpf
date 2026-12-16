@@ -250,6 +250,9 @@ type EphemeralRIB struct {
 	// routes whose withdrawal failed transiently, preserving multiple or
 	// out-of-band priorities independently of r.programmed (#19596).
 	residualDirty map[ephResidualKey]*ephRepairEntry
+	// residualSweepDirty tracks address families (FAMILY_V4 / FAMILY_V6) whose
+	// startup residual route dump failed and must be retried by the reaper (#20276).
+	residualSweepDirty map[int]*ephRepairEntry
 	// kernelVerifyPending requests a kernel readback of r.programmed on the
 	// next reaper sweep after a route-listener gap or overflow (#20055).
 	kernelVerifyPending bool
@@ -293,21 +296,22 @@ func NewEphemeralRIB(opts EphemeralRIBOptions) *EphemeralRIB {
 		resolver = DefaultEphemeralTableResolver
 	}
 	return &EphemeralRIB{
-		minTTL:        minTTL,
-		maxTTL:        maxTTL,
-		maxSources:    maxSources,
-		maxRoutes:     maxRoutes,
-		sweepInterval: sweep,
-		nowFn:         nowFn,
-		tableResolver: resolver,
-		applier:       opts.Applier,
-		onChange:      opts.OnChange,
-		sources:       make(map[string]*ephSourceState),
-		byKey:         make(map[ephRouteKey]map[string]*EphemeralRouteCandidate),
-		winners:       make(map[ephRouteKey]EphemeralRouteCandidate),
-		programmed:    make(map[ephRouteKey]EphemeralRouteCandidate),
-		dirty:         make(map[ephRouteKey]*ephRepairEntry),
-		residualDirty: make(map[ephResidualKey]*ephRepairEntry),
+		minTTL:             minTTL,
+		maxTTL:             maxTTL,
+		maxSources:         maxSources,
+		maxRoutes:          maxRoutes,
+		sweepInterval:      sweep,
+		nowFn:              nowFn,
+		tableResolver:      resolver,
+		applier:            opts.Applier,
+		onChange:           opts.OnChange,
+		sources:            make(map[string]*ephSourceState),
+		byKey:              make(map[ephRouteKey]map[string]*EphemeralRouteCandidate),
+		winners:            make(map[ephRouteKey]EphemeralRouteCandidate),
+		programmed:         make(map[ephRouteKey]EphemeralRouteCandidate),
+		dirty:              make(map[ephRouteKey]*ephRepairEntry),
+		residualDirty:      make(map[ephResidualKey]*ephRepairEntry),
+		residualSweepDirty: make(map[int]*ephRepairEntry),
 	}
 }
 
@@ -527,12 +531,18 @@ func (r *EphemeralRIB) CloseWithError() error {
 			})
 		}
 		sortResidualRoutes(residuals)
+		unsweptFamilies := make([]int, 0, len(r.residualSweepDirty))
+		for fam := range r.residualSweepDirty {
+			unsweptFamilies = append(unsweptFamilies, fam)
+		}
+		sort.Ints(unsweptFamilies)
 		r.sources = make(map[string]*ephSourceState)
 		r.byKey = make(map[ephRouteKey]map[string]*EphemeralRouteCandidate)
 		r.winners = make(map[ephRouteKey]EphemeralRouteCandidate)
 		r.programmed = make(map[ephRouteKey]EphemeralRouteCandidate)
 		r.dirty = make(map[ephRouteKey]*ephRepairEntry)
 		r.residualDirty = make(map[ephResidualKey]*ephRepairEntry)
+		r.residualSweepDirty = make(map[int]*ephRepairEntry)
 		applier := r.applier
 		onChange = r.onChange
 		r.mu.Unlock()
@@ -544,6 +554,20 @@ func (r *EphemeralRIB) CloseWithError() error {
 					closeErr = errors.Join(closeErr, fmt.Errorf("%w: %w", ErrEphemeralFIBApply, err))
 				} else {
 					ops = append(ops, residualWithdrawOp(rt))
+				}
+			}
+			for _, fam := range unsweptFamilies {
+				routes, err := residualApplier.listResidualEphemeralRoutesByFamily(fam)
+				if err != nil {
+					closeErr = errors.Join(closeErr, fmt.Errorf("%w: %w", ErrEphemeralFIBApply, err))
+					continue
+				}
+				for _, rt := range routes {
+					if err := residualApplier.deleteResidualEphemeralRoute(rt); err != nil {
+						closeErr = errors.Join(closeErr, fmt.Errorf("%w: %w", ErrEphemeralFIBApply, err))
+					} else {
+						ops = append(ops, residualWithdrawOp(rt))
+					}
 				}
 			}
 		}

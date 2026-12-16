@@ -51,7 +51,7 @@ type ephResidualKey struct {
 func (r *EphemeralRIB) PendingRepairs() []EphemeralRepairDebt {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(r.dirty) == 0 && len(r.residualDirty) == 0 {
+	if len(r.dirty) == 0 && len(r.residualDirty) == 0 && len(r.residualSweepDirty) == 0 {
 		return nil
 	}
 	keys := make([]ephRouteKey, 0, len(r.dirty))
@@ -60,7 +60,7 @@ func (r *EphemeralRIB) PendingRepairs() []EphemeralRepairDebt {
 	}
 	sortRouteKeys(keys)
 
-	out := make([]EphemeralRepairDebt, 0, len(keys)+len(r.residualDirty))
+	out := make([]EphemeralRepairDebt, 0, len(keys)+len(r.residualDirty)+len(r.residualSweepDirty))
 	for _, k := range keys {
 		entry := r.dirty[k]
 		desired := r.desiredBestLocked(k)
@@ -107,6 +107,29 @@ func (r *EphemeralRIB) PendingRepairs() []EphemeralRepairDebt {
 				TableID:     rk.tableID,
 				Prefix:      rk.prefix,
 				Priority:    rk.priority,
+				PendingOp:   EphemeralOpWithdraw,
+				Source:      entry.originSource,
+				Attempts:    entry.attempts,
+				LastError:   entry.lastErr,
+				NextRetryAt: entry.nextRetryAt,
+			})
+		}
+	}
+	if len(r.residualSweepDirty) > 0 {
+		fams := make([]int, 0, len(r.residualSweepDirty))
+		for fam := range r.residualSweepDirty {
+			fams = append(fams, fam)
+		}
+		sort.Ints(fams)
+		for _, fam := range fams {
+			entry := r.residualSweepDirty[fam]
+			pfx := netip.MustParsePrefix("0.0.0.0/0")
+			if fam == netlink.FAMILY_V6 {
+				pfx = netip.MustParsePrefix("::/0")
+			}
+			out = append(out, EphemeralRepairDebt{
+				Table:       "all",
+				Prefix:      pfx,
 				PendingOp:   EphemeralOpWithdraw,
 				Source:      entry.originSource,
 				Attempts:    entry.attempts,
@@ -520,7 +543,17 @@ func (r *EphemeralRIB) reconcileExpiryAndDirty(
 		}
 	}
 
-	if len(keyOrigins) == 0 && len(dueRes) == 0 {
+	var dueSweepFamilies []int
+	if len(r.residualSweepDirty) > 0 {
+		for fam, entry := range r.residualSweepDirty {
+			if entry.nextRetryAt.IsZero() || !now.Before(entry.nextRetryAt) {
+				dueSweepFamilies = append(dueSweepFamilies, fam)
+			}
+		}
+		sort.Ints(dueSweepFamilies)
+	}
+
+	if len(keyOrigins) == 0 && len(dueRes) == 0 && len(dueSweepFamilies) == 0 {
 		r.mu.Unlock()
 		return nil, "", nil
 	}
@@ -615,6 +648,60 @@ func (r *EphemeralRIB) reconcileExpiryAndDirty(
 		}
 	}
 
+	if residualApplier, ok := applier.(ephemeralResidualApplier); ok && len(dueSweepFamilies) > 0 {
+		for _, fam := range dueSweepFamilies {
+			r.mu.Lock()
+			stopping := r.closed || r.shuttingDown
+			r.mu.Unlock()
+			if stopping {
+				return nil, "", nil
+			}
+			routes, err := residualApplier.listResidualEphemeralRoutesByFamily(fam)
+			if err != nil {
+				slog.Warn("ephemeral RIB startup residual family dump retry failed; retaining debt (#20276)",
+					"family", familyName(fam), "err", err)
+				r.mu.Lock()
+				r.recordResidualSweepDirtyLocked(fam, now, err)
+				r.ensureReaperLocked()
+				r.mu.Unlock()
+				continue
+			}
+			for _, rt := range routes {
+				r.mu.Lock()
+				stopping := r.closed || r.shuttingDown
+				k := ephRouteKey{tableID: rt.tableID, prefix: rt.prefix}
+				prog, alreadyOwned := r.programmed[k]
+				ownedMatch := alreadyOwned && EphemeralRoutePriority(prog.Preference, prog.Metric) == rt.priority
+				r.mu.Unlock()
+				if stopping {
+					return nil, "", nil
+				}
+				if ownedMatch {
+					continue
+				}
+				rk := ephResidualKey{tableID: rt.tableID, prefix: rt.prefix, priority: rt.priority}
+				if err := residualApplier.deleteResidualEphemeralRoute(rt); err != nil {
+					slog.Warn("ephemeral RIB discovered residual withdrawal failed; retaining debt (#20276)",
+						"table_id", rt.tableID, "prefix", rt.prefix.String(), "priority", rt.priority, "err", err)
+					r.mu.Lock()
+					r.recordResidualDirtyLocked(rk, now, err)
+					r.ensureReaperLocked()
+					r.mu.Unlock()
+					continue
+				}
+				r.mu.Lock()
+				delete(r.residualDirty, rk)
+				r.mu.Unlock()
+				succeededOps = append(succeededOps, residualWithdrawOp(rt))
+			}
+			r.mu.Lock()
+			if !r.closed && !r.shuttingDown {
+				delete(r.residualSweepDirty, fam)
+			}
+			r.mu.Unlock()
+		}
+	}
+
 	r.mu.Lock()
 	stopping := r.closed || r.shuttingDown
 	r.mu.Unlock()
@@ -699,6 +786,19 @@ func (r *EphemeralRIB) recordResidualDirtyLocked(rk ephResidualKey, now time.Tim
 	if entry == nil {
 		entry = &ephRepairEntry{originSource: "startup-residual"}
 		r.residualDirty[rk] = entry
+	}
+	entry.attempts++
+	if err != nil {
+		entry.lastErr = err.Error()
+	}
+	entry.nextRetryAt = now.Add(r.repairBackoff(entry.attempts))
+}
+
+func (r *EphemeralRIB) recordResidualSweepDirtyLocked(family int, now time.Time, err error) {
+	entry := r.residualSweepDirty[family]
+	if entry == nil {
+		entry = &ephRepairEntry{originSource: "startup-residual-sweep"}
+		r.residualSweepDirty[family] = entry
 	}
 	entry.attempts++
 	if err != nil {
@@ -829,37 +929,47 @@ func (r *EphemeralRIB) ReconcileResidualRoutes() (int, error) {
 		return 0, nil
 	}
 
-	residuals, listErr := residualApplier.listResidualEphemeralRoutes()
 	var removed int
 	var errs error
-	if listErr != nil {
-		errs = errors.Join(errs, listErr)
-	}
-
-	for _, rt := range residuals {
-		k := ephRouteKey{tableID: rt.tableID, prefix: rt.prefix}
-		r.mu.Lock()
-		prog, alreadyOwned := r.programmed[k]
-		if alreadyOwned && EphemeralRoutePriority(prog.Preference, prog.Metric) == rt.priority {
-			r.mu.Unlock()
-			continue
-		}
-		r.mu.Unlock()
-
-		rk := ephResidualKey{tableID: rt.tableID, prefix: rt.prefix, priority: rt.priority}
-		if err := residualApplier.deleteResidualEphemeralRoute(rt); err != nil {
-			errs = errors.Join(errs, err)
+	for _, family := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
+		residuals, listErr := residualApplier.listResidualEphemeralRoutesByFamily(family)
+		if listErr != nil {
+			errs = errors.Join(errs, listErr)
 			r.mu.Lock()
-			r.recordResidualDirtyLocked(rk, now, err)
+			r.recordResidualSweepDirtyLocked(family, now, listErr)
 			r.ensureReaperLocked()
 			r.mu.Unlock()
 			continue
 		}
 		r.mu.Lock()
-		delete(r.residualDirty, rk)
+		delete(r.residualSweepDirty, family)
 		r.mu.Unlock()
-		removed++
-		withdrawnOps = append(withdrawnOps, residualWithdrawOp(rt))
+
+		for _, rt := range residuals {
+			k := ephRouteKey{tableID: rt.tableID, prefix: rt.prefix}
+			r.mu.Lock()
+			prog, alreadyOwned := r.programmed[k]
+			if alreadyOwned && EphemeralRoutePriority(prog.Preference, prog.Metric) == rt.priority {
+				r.mu.Unlock()
+				continue
+			}
+			r.mu.Unlock()
+
+			rk := ephResidualKey{tableID: rt.tableID, prefix: rt.prefix, priority: rt.priority}
+			if err := residualApplier.deleteResidualEphemeralRoute(rt); err != nil {
+				errs = errors.Join(errs, err)
+				r.mu.Lock()
+				r.recordResidualDirtyLocked(rk, now, err)
+				r.ensureReaperLocked()
+				r.mu.Unlock()
+				continue
+			}
+			r.mu.Lock()
+			delete(r.residualDirty, rk)
+			r.mu.Unlock()
+			removed++
+			withdrawnOps = append(withdrawnOps, residualWithdrawOp(rt))
+		}
 	}
 
 	return removed, errs
