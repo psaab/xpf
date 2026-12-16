@@ -36,7 +36,8 @@ use super::rate::{RateCounter, TokenBucket};
 use super::syn_rate::SynRateSketch;
 use super::syncookie::{SynCookieCodec, SynCookieZoneTag, syn_cookie_zone_tag};
 
-/// #14635 secondary zone-wide SYN cookie-OFF ceiling multiplier (#4112).
+/// #14635/#20061 secondary zone-wide SYN ceiling multiplier (#4112), enforced
+/// in both cookie-ON (mint challenge) and cookie-OFF (drop) modes.
 const SYN_SECONDARY_CEILING_MULT: u32 = 8;
 
 /// #4112: multiplier for the per-zone ICMP/UDP flood aggregate SECONDARY
@@ -92,9 +93,9 @@ pub(super) struct ZoneScreenState {
     /// #14635/#20282 PRIMARY per-(dst,port) cookie-OFF token-bucket drop sketch.
     /// `Some` iff `syn_flood_threshold > 0 && !syn_cookie`.
     pub(super) syn_off_attack_sketch: Option<SynRateSketch<TokenBucket>>,
-    /// #14635 SECONDARY zone-wide ceiling (8x threshold), counts only
-    /// per-dst admitted packets.
-    syn_zone_off_bucket: TokenBucket,
+    /// #14635/#20061 SECONDARY zone-wide ceiling (8x threshold), counts only
+    /// per-dst admitted packets in both cookie-ON and cookie-OFF modes.
+    syn_zone_bucket: TokenBucket,
     /// #4112/#5805 per-DESTINATION-IP ICMP flood sketch (PRIMARY cap). `Some`
     /// iff `icmp_flood_threshold > 0`. Monotonic-ns `TokenBucket` cells.
     pub(super) icmp_dst_sketch: Option<SynRateSketch<TokenBucket>>,
@@ -229,7 +230,7 @@ impl ZoneScreenState {
             udp_counter: TokenBucket::default(),
             syn_attack_sketch,
             syn_off_attack_sketch,
-            syn_zone_off_bucket: TokenBucket::default(),
+            syn_zone_bucket: TokenBucket::default(),
             icmp_dst_sketch,
             udp_dst_sketch,
             syn_dst_sketch,
@@ -588,7 +589,16 @@ impl ZoneScreenState {
             return SynFloodGate::DropDst;
         }
         if syn_cookie {
-            if over_attack {
+            // #20061: enforce the #14635 secondary 8x zone-wide ceiling in
+            // cookie-ON mode (counting only per-dst-admitted SYNs), mirroring
+            // cookie-OFF so a spread SYN flood below per-key T cannot bypass
+            // cookie challenges.
+            let zone_over_ceiling = !over_attack
+                && self.syn_zone_bucket.admit_is_over(
+                    now_ns,
+                    syn_flood_threshold.saturating_mul(SYN_SECONDARY_CEILING_MULT),
+                );
+            if over_attack || zone_over_ceiling {
                 if validated_client {
                     return SynFloodGate::Admit { alarm: false };
                 }
@@ -625,7 +635,7 @@ impl ZoneScreenState {
             if per_dst_over {
                 return SynFloodGate::DropAggregate;
             }
-            if self.syn_zone_off_bucket.admit_is_over(
+            if self.syn_zone_bucket.admit_is_over(
                 now_ns,
                 syn_flood_threshold.saturating_mul(SYN_SECONDARY_CEILING_MULT),
             ) {

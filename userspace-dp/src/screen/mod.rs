@@ -1890,3 +1890,6 @@ mod tests_19241_syncookie_shared_whitelist;
 #[cfg(test)]
 #[path = "tests_20282_syn_sketch_alloc.rs"]
 mod tests_20282_syn_sketch_alloc;
+#[cfg(test)]
+#[path = "tests_20061_syn_cookie_zone_ceiling.rs"]
+mod tests_20061_syn_cookie_zone_ceiling;
