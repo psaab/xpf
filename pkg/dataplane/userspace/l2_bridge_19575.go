@@ -386,6 +386,15 @@ func splitUnitRef19575(ref string) (string, int) {
 	return base, n
 }
 
+// l2FilterUnrepresentableMACSentinel20535 is emitted into
+// L2FilterTermSnapshot.SourceMACs when a leniently-loaded or peer-synced L2
+// filter term carries UnknownFrom, ValuelessFrom, or conflicting terminal
+// actions (#20535). Rust's L2MacMatch::parse rejects this token (setting
+// never_match=true so a term can never widen to a wildcard), and Go's
+// pre-publish/send gate refuses the candidate snapshot before teardown so the
+// previous good L2 filter remains active (mirroring inet FromUnrepresentable).
+const l2FilterUnrepresentableMACSentinel20535 = "__unrepresentable_from__"
+
 // buildL2FilterSnapshots compiles `cfg.Firewall.FiltersBridge` into wire L2FilterSnapshot rows (#19575).
 func buildL2FilterSnapshots(cfg *config.Config) []L2FilterSnapshot {
 	if cfg == nil || len(cfg.Firewall.FiltersBridge) == 0 {
@@ -407,9 +416,13 @@ func buildL2FilterSnapshots(cfg *config.Config) []L2FilterSnapshot {
 			if t == nil {
 				continue
 			}
+			srcMACs := append([]string(nil), t.SourceMACs...)
+			if len(t.UnknownFrom) > 0 || len(t.ValuelessFrom) > 0 || config.FilterHasConflictingTerminalActions(t.TerminalActions) {
+				srcMACs = append(srcMACs, l2FilterUnrepresentableMACSentinel20535)
+			}
 			terms = append(terms, L2FilterTermSnapshot{
 				Name:         t.Name,
-				SourceMACs:   append([]string(nil), t.SourceMACs...),
+				SourceMACs:   srcMACs,
 				DestMACs:     append([]string(nil), t.DestMACs...),
 				EtherTypes:   append([]string(nil), t.EtherTypes...),
 				VlanIDs:      append([]int(nil), t.VlanIDs...),

@@ -552,6 +552,9 @@ func (m *Manager) applyCompiledSnapshot(
 	ucfg config.UserspaceConfig,
 	caps UserspaceCapabilities,
 ) (*dataplane.CompileResult, error) {
+	if err := validateSnapshotL2FiltersRepresentable20535(snap); err != nil {
+		return nil, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	// #9684: snap was built outside m.mu, so a partial update can have run after

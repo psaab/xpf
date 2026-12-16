@@ -93,6 +93,31 @@ func typedPolicyAction(token string) (policyAction, bool) {
 // authority.
 var errSnapshotPolicyAction = errors.New("userspace: snapshot policy action invalid; refusing snapshot publish (#16153)")
 
+// errSnapshotL2FilterUnrepresentable20535 marks a candidate snapshot refused
+// before teardown/publish because an L2 bridge/ethernet-switching filter term
+// carries an unrepresentable or valueless `from` constraint or conflicting
+// terminal actions (#20535, mirroring inet FromUnrepresentable #9875).
+var errSnapshotL2FilterUnrepresentable20535 = errors.New("userspace: snapshot L2 filter term has unrepresentable match; refusing snapshot publish (#20535)")
+
+func validateSnapshotL2FiltersRepresentable20535(snap *ConfigSnapshot) error {
+	if snap == nil {
+		return nil
+	}
+	for _, f := range snap.L2Filters {
+		for _, t := range f.Terms {
+			for _, mac := range t.SourceMACs {
+				if mac == l2FilterUnrepresentableMACSentinel20535 {
+					slog.Error("userspace: refusing snapshot with unrepresentable L2 filter term (retaining previous good snapshot)",
+						"filter", f.Name, "term", t.Name, "generation", snap.Generation)
+					return fmt.Errorf("%w: L2 filter %q term %q (generation %d)",
+						errSnapshotL2FilterUnrepresentable20535, f.Name, t.Name, snap.Generation)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // firstPolicyZonePair renders the first published rule's zone pair for
 // refusal logs, or the first compiled config zone pair when the snapshot
 // carries no rules (the dropped-field case, where the zone pair is the
@@ -237,6 +262,9 @@ func (m *Manager) validateSnapshotForSend(snap *ConfigSnapshot) error {
 			return fmt.Errorf("%w: policy rule %q action %q is not a known policy action (generation %d)",
 				errSnapshotPolicyAction, snap.Policies[i].Name, snap.Policies[i].Action, snap.Generation)
 		}
+	}
+	if err := validateSnapshotL2FiltersRepresentable20535(snap); err != nil {
+		return err
 	}
 	// #16056 (A6-06): the interface/zone twin of the policy arm below.
 	// A dropped Interfaces/Zones section with the summary retained is

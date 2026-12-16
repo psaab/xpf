@@ -334,6 +334,7 @@ func isKnownUnsentFailure(err error) bool {
 	if errors.Is(err, errSnapshotDigest) ||
 		errors.Is(err, errSnapshotPolicyMismatch) ||
 		errors.Is(err, errSnapshotPolicyAction) ||
+		errors.Is(err, errSnapshotL2FilterUnrepresentable20535) ||
 		errors.Is(err, errRGProviderNotWired) ||
 		errors.Is(err, errControlSocketNotConfigured) ||
 		errors.Is(err, errControlRequestEncode) ||
