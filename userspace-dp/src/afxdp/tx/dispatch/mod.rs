@@ -127,7 +127,19 @@ fn direct_tx_tuple_mismatch_reason(
 }
 
 #[inline]
-fn recycle_ingress_frame(ingress_binding: &mut BindingWorker, source_offset: u64, now_ns: u64) {
+pub(in crate::afxdp) fn recycle_ingress_source_frame(
+    ingress_binding: &mut BindingWorker,
+    source_offset: u64,
+    source_is_tx_pool: bool,
+    now_ns: u64,
+) {
+    if source_is_tx_pool {
+        ingress_binding
+            .tx_pipeline
+            .free_tx_frames
+            .push_back(source_offset);
+        return;
+    }
     ingress_binding
         .tx_pipeline
         .pending_fill_frames
@@ -1607,6 +1619,14 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
     for request in pending_forwards.iter_mut() {
         let mut overlap_admissions = request.overlap_admissions.take();
         let source_offset = request.desc.addr;
+        let source_meta_flags = match &request.frame {
+            PendingForwardFrame::PrebuiltTransit { ingress_meta, .. } => {
+                request.meta.meta_flags | ingress_meta.meta_flags
+            }
+            _ => request.meta.meta_flags,
+        };
+        let source_is_tx_pool =
+            (source_meta_flags & crate::afxdp::loopback_pair::LOOPBACK_REINJECT_INGRESS_FLAG) != 0;
         // #10683: keep a final TX choke point for live ingress frames. The
         // poll path enforces the same fence, while this backstop prevents a
         // queued forward from bypassing it after a later refactor.
@@ -1636,7 +1656,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                 None,
                 forwarding,
             );
-            recycle_ingress_frame(ingress_binding, source_offset, now_ns);
+            recycle_ingress_source_frame(ingress_binding, source_offset, source_is_tx_pool, now_ns);
             continue;
         }
         // #11074: an admitted live or owned transit frame can wait in this
@@ -1673,7 +1693,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                 None,
                 forwarding,
             );
-            recycle_ingress_frame(ingress_binding, source_offset, now_ns);
+            recycle_ingress_source_frame(ingress_binding, source_offset, source_is_tx_pool, now_ns);
             continue;
         }
         // #11413: keep a final destination-class backstop for live transit
@@ -1709,7 +1729,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                 None,
                 forwarding,
             );
-            recycle_ingress_frame(ingress_binding, source_offset, now_ns);
+            recycle_ingress_source_frame(ingress_binding, source_offset, source_is_tx_pool, now_ns);
             continue;
         }
         let ingress_slot = ingress_binding.slot;
@@ -1725,7 +1745,12 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
             )
         {
             if matches!(&request.frame, PendingForwardFrame::Live) {
-                recycle_ingress_frame(ingress_binding, source_offset, now_ns);
+                recycle_ingress_source_frame(
+                    ingress_binding,
+                    source_offset,
+                    source_is_tx_pool,
+                    now_ns,
+                );
             }
             continue;
         }
@@ -1833,7 +1858,12 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                         forwarding,
                     );
                 }
-                recycle_ingress_frame(ingress_binding, source_offset, now_ns);
+                recycle_ingress_source_frame(
+                    ingress_binding,
+                    source_offset,
+                    source_is_tx_pool,
+                    now_ns,
+                );
                 continue;
             };
             // #15947 (H26-02 arm 4) + #16603: decide whether this packet
@@ -1935,7 +1965,12 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                         forwarding,
                     );
                 }
-                recycle_ingress_frame(ingress_binding, source_offset, now_ns);
+                recycle_ingress_source_frame(
+                    ingress_binding,
+                    source_offset,
+                    source_is_tx_pool,
+                    now_ns,
+                );
                 continue;
             }
             target_binding.tx_counters.pending_copy_tx_packets += 1;
@@ -1966,7 +2001,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                     now_ns,
                 );
             }
-            recycle_ingress_frame(ingress_binding, source_offset, now_ns);
+            recycle_ingress_source_frame(ingress_binding, source_offset, source_is_tx_pool, now_ns);
             continue;
         }
 
@@ -1996,7 +2031,12 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                         None,
                         forwarding,
                     );
-                    recycle_ingress_frame(ingress_binding, source_offset, now_ns);
+                    recycle_ingress_source_frame(
+                        ingress_binding,
+                        source_offset,
+                        source_is_tx_pool,
+                        now_ns,
+                    );
                     continue;
                 }
             }
@@ -2047,7 +2087,12 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                     None,
                     forwarding,
                 );
-                recycle_ingress_frame(ingress_binding, source_offset, now_ns);
+                recycle_ingress_source_frame(
+                    ingress_binding,
+                    source_offset,
+                    source_is_tx_pool,
+                    now_ns,
+                );
                 continue;
             }
             // Relay-only Tailscale peer (#19619): when `ts0` has no XSK binding
@@ -2074,7 +2119,12 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                     },
                     dynamic_neighbors,
                 );
-                recycle_ingress_frame(ingress_binding, source_offset, now_ns);
+                recycle_ingress_source_frame(
+                    ingress_binding,
+                    source_offset,
+                    source_is_tx_pool,
+                    now_ns,
+                );
                 continue;
             }
             dbg_count!(dbg.no_egress_binding += 1);
@@ -2097,7 +2147,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                 None,
                 forwarding,
             );
-            recycle_ingress_frame(ingress_binding, source_offset, now_ns);
+            recycle_ingress_source_frame(ingress_binding, source_offset, source_is_tx_pool, now_ns);
             continue;
         };
         let mut staged_mirror = stage_sampled_mirror_clone(
@@ -2443,6 +2493,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                             .parity
                             .qinq_egress_tag(request.decision.resolution.egress_ifindex)
                             .is_none()
+                        && !source_is_tx_pool
                         && matches!(request.frame, PendingForwardFrame::Live);
                     if can_rewrite_in_place {
                         let selected_tcp_mss =
@@ -2940,7 +2991,12 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                 forwarding,
             );
             if !retained_source_frame {
-                recycle_ingress_frame(ingress_binding, source_offset, now_ns);
+                recycle_ingress_source_frame(
+                    ingress_binding,
+                    source_offset,
+                    source_is_tx_pool,
+                    now_ns,
+                );
             }
             continue;
         }
@@ -2972,7 +3028,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
             }
         }
         if !retained_source_frame {
-            recycle_ingress_frame(ingress_binding, source_offset, now_ns);
+            recycle_ingress_source_frame(ingress_binding, source_offset, source_is_tx_pool, now_ns);
         }
     }
     while !ingress_binding.tx_pipeline.pending_fill_frames.is_empty() {

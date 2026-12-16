@@ -786,16 +786,25 @@ pub(in crate::afxdp) fn dispatch_l3_to_bvi_forward(
         recycle(buf);
     }
 
-    // CRITICAL: EVERY PendingForwardRequest holds a live ingress RX UMEM frame at
+    // CRITICAL: EVERY PendingForwardRequest holds a live ingress UMEM frame at
     // `source_offset` regardless of `PendingForwardFrame` variant (`Live`, `Owned`,
-    // `Prebuilt`, `PrebuiltTransit`). Recycle unconditionally to prevent UMEM leaks.
-    ingress_binding
-        .tx_pipeline
-        .pending_fill_frames
-        .push_back(source_offset);
-    if ingress_binding.tx_pipeline.pending_fill_frames.len() >= FILL_BATCH_SIZE {
-        let _ = drain_pending_fill(ingress_binding, now_ns);
-    }
+    // `Prebuilt`, `PrebuiltTransit`). Recycle origin-aware (#19995) so TX-pool
+    // `lt-*` frames return to `free_tx_frames` and native RX frames return to
+    // `pending_fill_frames`.
+    let source_meta_flags = match &request.frame {
+        PendingForwardFrame::PrebuiltTransit { ingress_meta, .. } => {
+            request.meta.meta_flags | ingress_meta.meta_flags
+        }
+        _ => request.meta.meta_flags,
+    };
+    let source_is_tx_pool =
+        (source_meta_flags & crate::afxdp::loopback_pair::LOOPBACK_REINJECT_INGRESS_FLAG) != 0;
+    crate::afxdp::tx::recycle_ingress_source_frame(
+        ingress_binding,
+        source_offset,
+        source_is_tx_pool,
+        now_ns,
+    );
     enqueued
 }
 

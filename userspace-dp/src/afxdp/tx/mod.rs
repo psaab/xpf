@@ -43,6 +43,7 @@ pub(super) use cos_classify::{
 };
 pub(in crate::afxdp) use dispatch::{
     flow_cache_hit_requires_pending_forward_with_hints, forwarded_egress_mtu,
+    recycle_ingress_source_frame,
 };
 #[cfg(test)]
 pub(super) use cos_classify::{

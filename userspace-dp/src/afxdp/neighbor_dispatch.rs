@@ -191,6 +191,16 @@ pub(super) fn pending_neigh_flow_key(
     })
 }
 
+/// #19995: Recycle a `PendingNeighPacket`'s UMEM descriptor back to its true
+/// origin pool — `free_tx_frames` when staged from an `lt-*` loopback reinject,
+/// or `pending_fill_frames` (RX fill ring) for normal RX descriptors.
+#[inline]
+fn recycle_pending_neigh_source(binding: &mut BindingWorker, pkt: &PendingNeighPacket, now_ns: u64) {
+    let source_is_tx_pool =
+        (pkt.meta.meta_flags & crate::afxdp::loopback_pair::LOOPBACK_REINJECT_INGRESS_FLAG) != 0;
+    crate::afxdp::tx::recycle_ingress_source_frame(binding, pkt.addr, source_is_tx_pool, now_ns);
+}
+
 fn pending_neighbor_mac(
     forwarding: &ForwardingState,
     dynamic_neighbors: &Arc<ShardedNeighborMap>,
@@ -411,7 +421,7 @@ pub(super) fn retry_pending_neigh(
             if let Some(resolver) = neighbor_resolver {
                 resolver.record_pending_timeout_drop();
             }
-            binding.tx_pipeline.pending_fill_frames.push_back(pkt.addr);
+            recycle_pending_neigh_source(binding, &pkt, now_ns);
             continue;
         }
         // Check if neighbor MAC is now available, mirroring the lookup
@@ -517,7 +527,7 @@ pub(super) fn retry_pending_neigh(
                 None,
                 forwarding,
             );
-            binding.tx_pipeline.pending_fill_frames.push_back(pkt.addr);
+            recycle_pending_neigh_source(binding, &pkt, now_ns);
             continue;
         }
         // #1873 R-E defense-in-depth: tunnel-marked entries are excluded
@@ -531,7 +541,7 @@ pub(super) fn retry_pending_neigh(
                 .live
                 .tunnel_encap_unresolved_drops
                 .fetch_add(1, Ordering::Relaxed);
-            binding.tx_pipeline.pending_fill_frames.push_back(pkt.addr);
+            recycle_pending_neigh_source(binding, &pkt, now_ns);
             continue;
         }
         // #9752 round 5 item 3: revalidate the installing table on retry.
@@ -556,7 +566,7 @@ pub(super) fn retry_pending_neigh(
                     .table_unavailable_packets
                     .fetch_add(1, Ordering::Relaxed);
                 super::session_glue::flag_install_table_purge(binding.worker_id);
-                binding.tx_pipeline.pending_fill_frames.push_back(pkt.addr);
+                recycle_pending_neigh_source(binding, &pkt, now_ns);
                 continue;
             }
         }
@@ -575,7 +585,7 @@ pub(super) fn retry_pending_neigh(
                 None,
                 forwarding,
             );
-            binding.tx_pipeline.pending_fill_frames.push_back(pkt.addr);
+            recycle_pending_neigh_source(binding, &pkt, now_ns);
             continue;
         };
         // A flowless non-first fragment can be parked before its NAT rules
@@ -606,14 +616,14 @@ pub(super) fn retry_pending_neigh(
                     pkt.meta.addr_family,
                 ) else {
                     counters.record_nat_frag_untranslated_dropped();
-                    binding.tx_pipeline.pending_fill_frames.push_back(pkt.addr);
+                    recycle_pending_neigh_source(binding, &pkt, now_ns);
                     continue;
                 };
                 let Some(mut flow) =
                     crate::afxdp::frame::l3_enforcement_flow_from_frame(source_frame, pkt.meta)
                 else {
                     counters.record_nat_frag_untranslated_dropped();
-                    binding.tx_pipeline.pending_fill_frames.push_back(pkt.addr);
+                    recycle_pending_neigh_source(binding, &pkt, now_ns);
                     continue;
                 };
                 let mut meta = pkt.meta;
@@ -660,7 +670,7 @@ pub(super) fn retry_pending_neigh(
                     }
                     super::poll_descriptor::frag_assoc::RetryFlowlessFragmentNat::Drop => {
                         counters.record_nat_frag_untranslated_dropped();
-                        binding.tx_pipeline.pending_fill_frames.push_back(pkt.addr);
+                        recycle_pending_neigh_source(binding, &pkt, now_ns);
                         continue;
                     }
                     super::poll_descriptor::frag_assoc::RetryFlowlessFragmentNat::SourceNatFailure(
@@ -681,7 +691,7 @@ pub(super) fn retry_pending_neigh(
                             &failure,
                         );
                         counters.record_nat_frag_untranslated_dropped();
-                        binding.tx_pipeline.pending_fill_frames.push_back(pkt.addr);
+                        recycle_pending_neigh_source(binding, &pkt, now_ns);
                         continue;
                     }
                 }
@@ -718,7 +728,7 @@ pub(super) fn retry_pending_neigh(
                 None,
                 forwarding,
             );
-            binding.tx_pipeline.pending_fill_frames.push_back(pkt.addr);
+            recycle_pending_neigh_source(binding, &pkt, now_ns);
             continue;
         }
         if let Some(counter) = retry_nat_counter {
@@ -792,7 +802,7 @@ pub(super) fn retry_pending_neigh(
             let pre_overlap_dropped = pre_overlap.dropped;
             counters.record_frag_overlap_result(pre_overlap, false);
             if pre_overlap_dropped {
-                binding.tx_pipeline.pending_fill_frames.push_back(pkt.addr);
+                recycle_pending_neigh_source(binding, &pkt, now_ns);
                 continue;
             }
             let egress_domain = if forwarding.has_routing_domains {
@@ -834,12 +844,12 @@ pub(super) fn retry_pending_neigh(
                     let post_overlap_dropped = post_overlap.dropped;
                     counters.record_frag_overlap_result(post_overlap, true);
                     if post_overlap_dropped {
-                        binding.tx_pipeline.pending_fill_frames.push_back(pkt.addr);
+                        recycle_pending_neigh_source(binding, &pkt, now_ns);
                         continue;
                     }
                 }
                 crate::fragment_overlap::TranslatedOverlapKey::DropMissingNat64Rewrite => {
-                    binding.tx_pipeline.pending_fill_frames.push_back(pkt.addr);
+                    recycle_pending_neigh_source(binding, &pkt, now_ns);
                     continue;
                 }
                 _ => {}
@@ -958,7 +968,7 @@ pub(super) fn retry_pending_neigh(
                 None,
                 forwarding,
             );
-            binding.tx_pipeline.pending_fill_frames.push_back(pkt.addr);
+            recycle_pending_neigh_source(binding, &pkt, now_ns);
             continue;
         }
         // #20159: L3 -> IRB/BVI egress bridging on deferred neighbor replay.
@@ -1012,7 +1022,7 @@ pub(super) fn retry_pending_neigh(
                 None,
                 forwarding,
             );
-            binding.tx_pipeline.pending_fill_frames.push_back(pkt.addr);
+            recycle_pending_neigh_source(binding, &pkt, now_ns);
             continue;
         };
         let mut staged_mirror = stage_sampled_mirror_clone(
@@ -1125,7 +1135,7 @@ pub(super) fn retry_pending_neigh(
                     );
                 }
                 counters.touched = true;
-                binding.tx_pipeline.pending_fill_frames.push_back(pkt.addr);
+                recycle_pending_neigh_source(binding, &pkt, now_ns);
                 continue;
             }
         }
@@ -1202,13 +1212,13 @@ pub(super) fn retry_pending_neigh(
             };
             if delivered {
                 counters.touched = true;
-                binding.tx_pipeline.pending_fill_frames.push_back(pkt.addr);
+                recycle_pending_neigh_source(binding, &pkt, now_ns);
                 continue;
             }
         }
         if mtu_signalled {
             counters.touched = true;
-            binding.tx_pipeline.pending_fill_frames.push_back(pkt.addr);
+            recycle_pending_neigh_source(binding, &pkt, now_ns);
             continue;
         }
         // #19972: labelled routes cannot rewrite in place (label stack grows L2
@@ -1273,7 +1283,7 @@ pub(super) fn retry_pending_neigh(
                 None,
                 forwarding,
             );
-            binding.tx_pipeline.pending_fill_frames.push_back(pkt.addr);
+            recycle_pending_neigh_source(binding, &pkt, now_ns);
             continue;
         };
         let mut req = PreparedTxRequest {
@@ -1296,44 +1306,20 @@ pub(super) fn retry_pending_neigh(
             enqueue_ns: 0,
         };
         let mut forwarded = false;
-        if target_idx == binding_index {
-            binding.tx_pipeline.pending_tx_prepared.push_back(req);
-            bound_pending_tx_prepared(binding, shared_recycles);
-            binding.tx_counters.pending_in_place_tx_packets += 1;
-            binding
-                .tx_counters
-                .record_in_place_l2_rewrite(rewrite_result.l2_rewrite);
-            forwarded = true;
-        } else if let Some(target) =
+        let source_is_tx_pool =
+            (pkt.meta.meta_flags & crate::afxdp::loopback_pair::LOOPBACK_REINJECT_INGRESS_FLAG) != 0;
+        if let Some(target) =
             binding_by_index_mut(left, binding_index, binding, right, target_idx)
         {
-            // §8916: A PREPARED REQUEST CARRIES AN OFFSET INTO THE *INGRESS*
-            // UMEM. Pushing it onto another binding's queue is only meaningful
-            // when the two bindings share that UMEM.
-            //
-            // `WorkerBindingLookup::target_index` resolves purely by
-            // `(egress_ifindex, ingress_queue_id)` with a `first_by_if`
-            // fallback -- no UMEM, sharing-group or ownership term -- so a
-            // target on a DIFFERENT NIC with its own UMEM is an ordinary
-            // result. With `shared_umem` mode `off` (a supported
-            // configuration) the bindings do not share an allocation, and
-            // `rewrite_result.offset` does not address the same frame in the
-            // target's UMEM, or any valid frame.
-            //
-            // The normal dispatcher already refuses this: it gates the
-            // prepared/zero-copy path on the target sharing the ingress
-            // allocation and falls back to the single-copy local path
-            // otherwise. That guard appears three times in
-            // `tx/dispatch/mod.rs` and zero times here -- this deferred
-            // neighbor-retry path was the one exit that did not have it.
-            //
-            // FALL BACK TO A COPY RATHER THAN DROPPING. The frame has already
-            // been rewritten in place and its neighbor has just resolved, so
-            // the packet is deliverable; copying it into the target's local
-            // queue delivers it at the cost of one memcpy on a deferred path
-            // that is already off the fast path. Recycling it to fill instead
-            // would drop a packet the dataplane went to some trouble to hold.
-            if target.umem.shares_allocation_with(&ingress_umem) {
+            let same_binding = target_idx == binding_index;
+            // §8916 / #19995: prepared zero-copy TX requires an RX-origin
+            // descriptor (`!source_is_tx_pool`, so `FillOnSlot` never migrates
+            // an `lt-*` TX-pool descriptor into RX fill) AND a shared UMEM
+            // allocation. Otherwise fall back to the single-copy local TX path
+            // and recycle `pkt.addr` to its true origin pool.
+            if !source_is_tx_pool
+                && (same_binding || target.umem.shares_allocation_with(&ingress_umem))
+            {
                 forwarded = true;
                 target.tx_pipeline.pending_tx_prepared.push_back(req);
                 bound_pending_tx_prepared(target, shared_recycles);
@@ -1362,17 +1348,16 @@ pub(super) fn retry_pending_neigh(
                 bound_pending_tx_local(target);
                 forwarded = true;
                 target.tx_counters.pending_copy_tx_packets += 1;
-                target.tx_counters.neighbor_retry_cross_umem_copies += 1;
+                if !same_binding {
+                    target.tx_counters.neighbor_retry_cross_umem_copies += 1;
+                }
                 dbg_count! {
                     dbg.enqueue_ok += 1;
                     dbg.enqueue_copy += 1;
                     dbg.tx_bytes_total += len as u64;
                     dbg.tx_max_frame = dbg.tx_max_frame.max(len as u32);
                 }
-                // The ingress descriptor is ours to recycle: the copy owns the
-                // bytes now, so the frame goes back to this binding's fill
-                // ring rather than riding a foreign recycle.
-                binding.tx_pipeline.pending_fill_frames.push_back(pkt.addr);
+                recycle_pending_neigh_source(binding, &pkt, now_ns);
             } else {
                 // The rewritten extent is not addressable in our own area --
                 // recycle rather than submit anything. #15941 (B4 twin).
@@ -1386,7 +1371,7 @@ pub(super) fn retry_pending_neigh(
                     None,
                     forwarding,
                 );
-                binding.tx_pipeline.pending_fill_frames.push_back(pkt.addr);
+                recycle_pending_neigh_source(binding, &pkt, now_ns);
             }
         } else {
             // #15941: target binding vanished between lookup and use.
@@ -1400,7 +1385,7 @@ pub(super) fn retry_pending_neigh(
                 None,
                 forwarding,
             );
-            binding.tx_pipeline.pending_fill_frames.push_back(pkt.addr);
+            recycle_pending_neigh_source(binding, &pkt, now_ns);
         }
         if forwarded {
             if let Some(staged) = staged_mirror {
