@@ -31,26 +31,28 @@
 //! `stage_screen_check` documents for the aggregate screen counters, arriving
 //! here through a different door.
 //!
-//! ## Why a plain min-heap is enough, and tombstone-free
+//! ## Generational invalidation and bounded tombstones (#20525)
 //!
-//! The general worry with lazy-deletion deadline queues is unbounded tombstones
-//! under attacker-driven churn. That cannot arise here, and the reason is a
-//! property of the buffer rather than of this module:
+//! A resolution pass walks `pending_neigh` directly without popping from the
+//! heap, so removing a resolved or timed-out key during a resolution pass leaves
+//! its prior heap entry behind. Without per-key generations, re-buffering the
+//! same key before that orphan's deadline arrives would allow the orphan to
+//! adopt the newly buffered entry and re-arm a duplicate schedule slot on every
+//! flap cycle.
 //!
-//! * There is exactly ONE production insert site
-//!   (`poll_descriptor`'s `MissingNeighbor` arm), and it inserts only on
-//!   `PendingNeighAdmission::Buffer`.
-//! * A second packet for a key already pending is `DuplicateDrop` — recycled,
-//!   NOT inserted. The buffered representative is never REPLACED (keep-oldest,
-//!   #1771 §2.2), so a key cannot acquire a second live deadline.
-//! * Both removals (`neighbor_dispatch.rs`, timeout drop and resolved dispatch)
-//!   happen on a key the sweep has just POPPED, so the entry that named it is
-//!   already gone from the heap.
+//! To prevent orphan adoption and unbounded heap growth:
 //!
-//! So every live map key has exactly one heap entry and every heap entry names
-//! a live map key. The `None` arm on the map lookup after a pop is retained as
-//! a belt-and-braces invariant check rather than an expected path, and
-//! [`PendingNeighSchedule::len`] is asserted against the map in tests.
+//! * Every `arm(key, due_ns)` allocates a monotonic generation stored in
+//!   `live_gen[key]` and stamped into the pushed `Armed` entry.
+//! * `disarm(key)` (invoked when a key is removed from `pending_neigh`, e.g.
+//!   during a resolution pass) removes `key` from `live_gen` and clears the
+//!   heap immediately whenever `live_gen` becomes empty.
+//! * `pop_due(now_ns)` discards any popped heap entry whose generation does not
+//!   match `live_gen.get(&key)` without surfacing it to the caller or counting
+//!   a sweep visit.
+//! * Periodic compaction keeps `heap.len() <= max(64, 4 * live_gen.len())`.
+//! * [`PendingNeighSchedule::len`] reports the number of live armed keys
+//!   (`live_gen.len()`), which matches `pending_neigh.len()`.
 //!
 //! ## Freshness: what changed, stated plainly
 //!
@@ -77,6 +79,8 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::net::IpAddr;
+
+use super::FastMap;
 
 /// Maximum pending-neigh keys visited per sweep. Bounds worst-case sweep cost
 /// at ~`BUDGET * 45 ns` (~2.9 us here) independent of how many keys are
@@ -122,57 +126,101 @@ pub(super) const PENDING_NEIGH_SWEEP_BUDGET: usize = 64;
 pub(super) const RESOLUTION_RECHECK_INTERVAL_NS: u64 = 50_000_000; // 50 ms
 
 /// One armed key. Ordered by deadline first so the heap is a deadline queue;
-/// the key breaks ties so ordering is TOTAL and a sweep over same-deadline keys
-/// is deterministic rather than dependent on heap internals.
+/// the key and monotonic generation break ties deterministically.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 struct Armed {
     due_ns: u64,
     key: (i32, IpAddr),
+    epoch: u64,
 }
 
 /// Deadline-ordered arming for one binding's `pending_neigh` map.
 ///
 /// Holds no packet state: the map remains authoritative and this only decides
-/// WHEN a key is next looked at. Pushes and pops do not allocate once the heap
-/// has grown to its high-water mark, and it is never rebuilt per sweep.
+/// WHEN a key is next looked at. Generational tracking in `live_gen` prevents
+/// resolution-pass orphans from adopting re-buffered keys (#20525) and bounds
+/// stale heap entries to `max(64, 4 * live_gen.len())`.
 #[derive(Default, Debug)]
 pub(super) struct PendingNeighSchedule {
     heap: BinaryHeap<Reverse<Armed>>,
+    live_gen: FastMap<(i32, IpAddr), u64>,
+    next_gen: u64,
 }
 
 impl PendingNeighSchedule {
-    /// Arm `key` to be visited at `due_ns`. Called at the single insert site
-    /// and again for every key that survives a sweep.
+    /// Arm `key` to be visited at `due_ns`, superseding any prior armed entry
+    /// for `key`.
     #[inline]
     pub(super) fn arm(&mut self, key: (i32, IpAddr), due_ns: u64) {
-        self.heap.push(Reverse(Armed { due_ns, key }));
-    }
-
-    /// Pop the earliest-deadline key if it is due at `now_ns`, else `None`.
-    ///
-    /// The `None` return is the whole point: with nothing due, a sweep costs one
-    /// heap peek regardless of how many keys are pending.
-    #[inline]
-    pub(super) fn pop_due(&mut self, now_ns: u64) -> Option<(i32, IpAddr)> {
-        match self.heap.peek() {
-            Some(Reverse(top)) if top.due_ns <= now_ns => {
-                self.heap.pop().map(|Reverse(a)| a.key)
-            }
-            _ => None,
+        self.next_gen = self.next_gen.wrapping_add(1);
+        if self.next_gen == 0 {
+            self.next_gen = 1;
+        }
+        let epoch = self.next_gen;
+        self.live_gen.insert(key, epoch);
+        self.heap.push(Reverse(Armed { due_ns, key, epoch }));
+        let compact_threshold = self.live_gen.len().saturating_mul(4).max(64);
+        if self.heap.len() > compact_threshold {
+            self.heap
+                .retain(|Reverse(a)| self.live_gen.get(&a.key).copied() == Some(a.epoch));
         }
     }
 
-    /// Number of armed entries. Equal to the map's length by the invariant in
-    /// the module header.
+    /// Disarm `key` when it is removed from `pending_neigh` without being
+    /// popped (e.g. during a resolution pass). Any orphaned heap entry is
+    /// discarded lazily on pop or immediately if no live keys remain.
+    #[inline]
+    pub(super) fn disarm(&mut self, key: (i32, IpAddr)) {
+        self.live_gen.remove(&key);
+        if self.live_gen.is_empty() {
+            self.heap.clear();
+        }
+    }
+
+    /// Pop the earliest-deadline live key if it is due at `now_ns`, skipping
+    /// any orphaned/superseded entries, else `None`.
+    ///
+    /// With nothing due, a sweep costs one heap peek regardless of how many
+    /// keys are pending.
+    #[inline]
+    pub(super) fn pop_due(&mut self, now_ns: u64) -> Option<(i32, IpAddr)> {
+        loop {
+            match self.heap.peek() {
+                Some(Reverse(top)) if top.due_ns <= now_ns => {
+                    let Reverse(armed) = self.heap.pop()?;
+                    if self.live_gen.get(&armed.key).copied() == Some(armed.epoch) {
+                        self.live_gen.remove(&armed.key);
+                        if self.live_gen.is_empty() {
+                            self.heap.clear();
+                        }
+                        return Some(armed.key);
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// Number of live armed keys (equal to `pending_neigh.len()`).
     #[inline]
     pub(super) fn len(&self) -> usize {
+        self.live_gen.len()
+    }
+
+    /// Raw heap depth including any uncollected orphans, for tests.
+    #[cfg(test)]
+    pub(super) fn raw_heap_len(&self) -> usize {
         self.heap.len()
     }
 
-    /// Earliest armed deadline, for tests and telemetry.
+    /// Earliest armed deadline among live entries, for tests and telemetry.
     #[cfg(test)]
     pub(super) fn next_due_ns(&self) -> Option<u64> {
-        self.heap.peek().map(|Reverse(a)| a.due_ns)
+        self.heap
+            .iter()
+            .filter(|Reverse(a)| self.live_gen.get(&a.key).copied() == Some(a.epoch))
+            .map(|Reverse(a)| a.due_ns)
+            .min()
     }
 }
 
@@ -210,4 +258,63 @@ pub(super) fn next_due_for_pending(
     // fairness bound rather than just a cost bound.
     due.min(now_ns.saturating_add(RESOLUTION_RECHECK_INTERVAL_NS))
         .max(now_ns.saturating_add(1))
+}
+
+#[cfg(test)]
+mod tests_20525 {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn resolution_pass_disarm_and_rebuffer_cannot_adopt_orphan_20525() {
+        let mut sched = PendingNeighSchedule::default();
+        let k1 = (10, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+        let k2 = (10, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)));
+
+        // Buffer k1 (due at 100) and k2 (due at 500) so the heap stays non-empty.
+        sched.arm(k1, 100);
+        sched.arm(k2, 500);
+        assert_eq!(sched.len(), 2);
+
+        // Resolution pass resolves & removes k1 without popping, then k1 re-buffers
+        // with a later deadline (300) before the orphan (100) fires.
+        sched.disarm(k1);
+        assert_eq!(sched.len(), 1);
+        sched.arm(k1, 300);
+        assert_eq!(sched.len(), 2);
+        assert_eq!(sched.next_due_ns(), Some(300));
+
+        // At t=150, the orphan (due=100) is silently discarded; k1 is NOT visited early.
+        assert_eq!(sched.pop_due(150), None);
+        assert_eq!(sched.len(), 2);
+
+        // At t=300, k1 pops exactly once; no duplicate entry remains.
+        assert_eq!(sched.pop_due(300), Some(k1));
+        assert_eq!(sched.pop_due(300), None);
+        assert_eq!(sched.len(), 1);
+    }
+
+    #[test]
+    fn repeated_resolve_rebuffer_cycles_keep_heap_bounded_20525() {
+        let mut sched = PendingNeighSchedule::default();
+        let anchor = (10, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)));
+        let flap = (10, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+        sched.arm(anchor, 1_000_000_000);
+
+        for i in 1..=200u64 {
+            sched.arm(flap, i * 1_000);
+            sched.disarm(flap);
+            sched.arm(flap, i * 1_000 + 50_000);
+            assert_eq!(sched.len(), 2);
+            assert!(
+                sched.raw_heap_len() <= 65,
+                "raw heap depth {} exceeded compaction bound at iteration {i}",
+                sched.raw_heap_len()
+            );
+        }
+        // Only the final live deadline for `flap` pops; all earlier orphans are ignored.
+        assert_eq!(sched.pop_due(200 * 1_000 + 49_999), None);
+        assert_eq!(sched.pop_due(200 * 1_000 + 50_000), Some(flap));
+        assert_eq!(sched.pop_due(200 * 1_000 + 50_000), None);
+    }
 }

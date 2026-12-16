@@ -386,6 +386,7 @@ pub(super) fn retry_pending_neigh(
                 .pending_neigh
                 .remove(&key)
                 .expect("key from this map");
+            binding.pending_neigh_schedule.disarm(key);
             // #6710: do NOT arm the dead-host cache against an egress that has
             // no link-layer address by construction (an IPsec xfrmi).
             //
@@ -497,6 +498,7 @@ pub(super) fn retry_pending_neigh(
             .pending_neigh
             .remove(&key)
             .expect("key from this map");
+        binding.pending_neigh_schedule.disarm(key);
         let pending_meta: ForwardPacketMeta = pkt.meta.into();
         let mut decision = pkt.decision;
         if pending_meta
