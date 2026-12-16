@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"sort"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -16,6 +17,7 @@ import (
 	"github.com/psaab/xpf/pkg/config"
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	"github.com/psaab/xpf/pkg/flowexport"
+	"github.com/psaab/xpf/pkg/logging"
 )
 
 // CGNAT PBA HA replication, RFC 8158 attribution logging, test-logging, and
@@ -145,35 +147,84 @@ func (d *Daemon) nudgePBABlockLeaseSync() {
 	}
 }
 
-func collectCGNATFlowServerAddrs(cfg *config.Config) (ipfixAddrs []string, syslogAddrs []string) {
+// cgnatSyslogHostMinSeverity evaluates a syslog host's facility/severity
+// selectors for RFC 8158 NAT attribution records (which are stamped local0 at
+// info for lifecycle and warning for refusals, #20142). Returns (minSeverity,
+// admitted): hosts with explicit selectors that match neither `any` nor a
+// recognized `local0` facility (unrecognized names must not default to local0
+// or displace `any none`), or whose effective threshold excludes both warning
+// and info (such as `any none`, `local0 none`, `local0 error`, or
+// `any critical`), are rejected and never dialed.
+func cgnatSyslogHostMinSeverity(facilities []config.SyslogFacility) (int, bool) {
+	if len(facilities) == 0 {
+		return 0, true
+	}
+	applicable := make([]config.SyslogFacility, 0, len(facilities))
+	for _, f := range facilities {
+		if logging.FacilityIsWildcard(f.Facility) {
+			applicable = append(applicable, f)
+			continue
+		}
+		if fac, ok := logging.ParseFacilityChecked(f.Facility); ok && fac == logging.FacilityLocal0 {
+			applicable = append(applicable, f)
+		}
+	}
+	if len(applicable) == 0 {
+		return logging.SeverityNone, false
+	}
+	minSev := syslogHostMinSeverity(applicable, logging.FacilityLocal0)
+	c := &logging.SyslogClient{MinSeverity: minSev}
+	if !c.ShouldSend(logging.SyslogWarning) && !c.ShouldSend(logging.SyslogInfo) {
+		return minSev, false
+	}
+	return minSev, true
+}
+
+// collectCGNATCollectorTargets resolves eligible RFC 8158 IPFIX and syslog
+// destinations from committed config using the shared flow-server exclusion
+// predicate, export-version binding, per-collector/family/host source-address
+// binding, and syslog host facility/severity selectors (#20142).
+func collectCGNATCollectorTargets(cfg *config.Config) (ipfixTargets []flowexport.NATCollectorTarget, syslogTargets []flowexport.NATCollectorTarget) {
 	if cfg == nil {
 		return nil, nil
 	}
-	if cfg.ForwardingOptions.Sampling != nil {
-		for _, inst := range cfg.ForwardingOptions.Sampling.Instances {
+	fm := cfg.Services.FlowMonitoring
+	hasV9 := fm != nil && fm.Version9 != nil
+	hasIPFIX := fm != nil && fm.VersionIPFIX != nil
+
+	if cfg.ForwardingOptions.Sampling != nil && len(cfg.ForwardingOptions.Sampling.Instances) > 0 {
+		names := make([]string, 0, len(cfg.ForwardingOptions.Sampling.Instances))
+		for name := range cfg.ForwardingOptions.Sampling.Instances {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			inst := cfg.ForwardingOptions.Sampling.Instances[name]
 			if inst == nil {
 				continue
 			}
-			if inst.FamilyInet != nil {
-				for _, fs := range inst.FamilyInet.FlowServers {
-					if fs != nil && fs.Address != "" {
-						port := fs.Port
-						if port <= 0 {
-							port = 4739
-						}
-						ipfixAddrs = append(ipfixAddrs, net.JoinHostPort(fs.Address, strconv.Itoa(port)))
-					}
+			for _, fam := range []*config.SamplingFamily{inst.FamilyInet, inst.FamilyInet6} {
+				if fam == nil {
+					continue
 				}
-			}
-			if inst.FamilyInet6 != nil {
-				for _, fs := range inst.FamilyInet6.FlowServers {
-					if fs != nil && fs.Address != "" {
-						port := fs.Port
-						if port <= 0 {
-							port = 4739
-						}
-						ipfixAddrs = append(ipfixAddrs, net.JoinHostPort(fs.Address, strconv.Itoa(port)))
+				for _, fs := range fam.FlowServers {
+					if config.FlowServerExcludedReason(fs) != "" {
+						continue
 					}
+					if flowexport.ResolveFlowServerVersion(fs, hasV9, hasIPFIX) != config.FlowServerVersionIPFIX {
+						continue
+					}
+					srcAddr := fs.SourceAddress
+					if srcAddr == "" {
+						srcAddr = fam.SourceAddress
+					}
+					if srcAddr == "" {
+						srcAddr = fam.InlineJflowSourceAddress
+					}
+					ipfixTargets = append(ipfixTargets, flowexport.NATCollectorTarget{
+						Address:       net.JoinHostPort(fs.Address, strconv.Itoa(fs.Port)),
+						SourceAddress: srcAddr,
+					})
 				}
 			}
 		}
@@ -183,11 +234,40 @@ func collectCGNATFlowServerAddrs(cfg *config.Config) (ipfixAddrs []string, syslo
 			if host == nil || host.Address == "" {
 				continue
 			}
+			minSev, ok := cgnatSyslogHostMinSeverity(host.Facilities)
+			if !ok {
+				continue
+			}
 			port := host.Port
 			if port <= 0 {
 				port = 514
 			}
-			syslogAddrs = append(syslogAddrs, net.JoinHostPort(host.Address, strconv.Itoa(port)))
+			srcAddr := host.SourceAddress
+			if srcAddr == "" {
+				srcAddr = cfg.System.Syslog.DefaultSourceAddress
+			}
+			syslogTargets = append(syslogTargets, flowexport.NATCollectorTarget{
+				Address:       net.JoinHostPort(host.Address, strconv.Itoa(port)),
+				SourceAddress: srcAddr,
+				MinSeverity:   minSev,
+			})
+		}
+	}
+	return ipfixTargets, syslogTargets
+}
+
+func collectCGNATFlowServerAddrs(cfg *config.Config) (ipfixAddrs []string, syslogAddrs []string) {
+	ipfixTargets, syslogTargets := collectCGNATCollectorTargets(cfg)
+	if len(ipfixTargets) > 0 {
+		ipfixAddrs = make([]string, 0, len(ipfixTargets))
+		for _, t := range ipfixTargets {
+			ipfixAddrs = append(ipfixAddrs, t.Address)
+		}
+	}
+	if len(syslogTargets) > 0 {
+		syslogAddrs = make([]string, 0, len(syslogTargets))
+		for _, t := range syslogTargets {
+			syslogAddrs = append(syslogAddrs, t.Address)
 		}
 	}
 	return ipfixAddrs, syslogAddrs
@@ -217,8 +297,8 @@ func (d *Daemon) reconcileCGNAT(cfg *config.Config) {
 	}
 	d.cgnatActivePools.Store(configHasActiveCGNATPools(cfg))
 	exp := d.ensureNATAttributionExporter(cfg)
-	ipfixAddrs, syslogAddrs := collectCGNATFlowServerAddrs(cfg)
-	exp.SetCollectors(ipfixAddrs, syslogAddrs)
+	ipfixTargets, syslogTargets := collectCGNATCollectorTargets(cfg)
+	exp.SetCollectorTargets(ipfixTargets, syslogTargets)
 }
 
 type cgnatLoopHooks struct {

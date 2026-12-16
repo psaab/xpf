@@ -39,6 +39,11 @@ func TestCGNATUserspaceManagerUnwrapAndAuditUnavailable19581(t *testing.T) {
 
 	// Seat 2 #11: IPv6 flow-server addresses must use net.JoinHostPort brackets.
 	cfg := &config.Config{
+		Services: config.ServicesConfig{
+			FlowMonitoring: &config.FlowMonitoringConfig{
+				VersionIPFIX: &config.NetFlowIPFIXConfig{},
+			},
+		},
 		ForwardingOptions: config.ForwardingOptionsConfig{
 			Sampling: &config.SamplingConfig{
 				Instances: map[string]*config.SamplingInstance{

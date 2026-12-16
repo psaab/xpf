@@ -2,6 +2,7 @@ package flowexport
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net"
 	"slices"
@@ -9,6 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/psaab/xpf/pkg/logging"
 )
 
 const (
@@ -16,32 +19,46 @@ const (
 	defaultNATLogDialRetryMax  = 30 * time.Second
 )
 
+// NATCollectorTarget identifies one IPFIX or syslog destination for RFC 8158
+// NAT attribution export together with its optional local source-address bind
+// and (for syslog) minimum severity selector (#20142).
+type NATCollectorTarget struct {
+	Address       string
+	SourceAddress string
+	MinSeverity   int
+}
+
+func (t NATCollectorTarget) key() string {
+	return t.Address + "\x00" + t.SourceAddress
+}
+
 // NATAttributionExporter asynchronously exports RFC 8158 CGNAT block lifecycle
 // and quota events over IPFIX (UDP, Path-MTU chunked) and RFC 5424 syslog
 // (`npblock` SD-ID) via a bounded non-blocking channel so dataplane draining
 // never stalls on collector I/O (#19581).
 type NATAttributionExporter struct {
-	mu           sync.RWMutex
-	hostname     string
-	obsDomainID  uint32
-	ipfixAddrs   []string
-	syslogAddrs  []string
-	ipfixConns   []net.Conn
-	syslogConns  []net.Conn
-	ipfixByAddr  map[string]net.Conn
-	syslogByAddr map[string]net.Conn
-	syslogHook   func(string)
-	dialGen      uint64
-	dialInFlight bool
-	closed       bool
-	nextRetryAt  time.Time
-	retryBackoff time.Duration
-	retryBase    time.Duration
-	retryMax     time.Duration
-	dialFn       func(network, address string, timeout time.Duration) (net.Conn, error)
-	nowFn        func() time.Time
-	lastTemplate time.Time
-	seq          atomic.Uint32
+	mu               sync.RWMutex
+	hostname         string
+	obsDomainID      uint32
+	ipfixTargets     []NATCollectorTarget
+	syslogTargets    []NATCollectorTarget
+	ipfixConns       []net.Conn
+	syslogConns      []net.Conn
+	syslogConnMinSev []int
+	ipfixByAddr      map[string]net.Conn
+	syslogByAddr     map[string]net.Conn
+	syslogHook       func(string)
+	dialGen          uint64
+	dialInFlight     bool
+	closed           bool
+	nextRetryAt      time.Time
+	retryBackoff     time.Duration
+	retryBase        time.Duration
+	retryMax         time.Duration
+	dialFn           func(network, address string, timeout time.Duration) (net.Conn, error)
+	nowFn            func() time.Time
+	lastTemplate     time.Time
+	seq              atomic.Uint32
 
 	eventsCh chan NATAttributionEvent
 	stopOnce sync.Once
@@ -104,6 +121,27 @@ func (e *NATAttributionExporter) dial(network, address string, timeout time.Dura
 	return net.DialTimeout(network, address, timeout)
 }
 
+func (e *NATAttributionExporter) dialTarget(target NATCollectorTarget, timeout time.Duration) (net.Conn, error) {
+	if target.SourceAddress == "" {
+		return e.dial("udp", target.Address, timeout)
+	}
+	// #20142: honor explicit per-collector/family/host source-address binding
+	// with context-bounded DNS resolution and fail closed on invalid/non-local
+	// sources rather than silently falling back to an OS-picked source IP
+	// (matching transport.go dialCollector).
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	laddr, err := resolveUDPAddrContext(ctx, "udp", net.JoinHostPort(target.SourceAddress, "0"))
+	if err != nil {
+		return nil, fmt.Errorf("resolve collector %s source-address %s: %w", target.Address, target.SourceAddress, err)
+	}
+	raddr, err := resolveUDPAddrContext(ctx, "udp", target.Address)
+	if err != nil {
+		return nil, fmt.Errorf("resolve collector %s: %w", target.Address, err)
+	}
+	return dialUDPResolvedContext(ctx, "udp", laddr, raddr)
+}
+
 func (e *NATAttributionExporter) retryBoundsLocked() (time.Duration, time.Duration) {
 	base := e.retryBase
 	if base <= 0 {
@@ -119,15 +157,15 @@ func (e *NATAttributionExporter) retryBoundsLocked() (time.Duration, time.Durati
 	return base, maxD
 }
 
-func (e *NATAttributionExporter) missingCollectorsLocked() (missingIPFIX, missingSyslog []string) {
-	for _, addr := range e.ipfixAddrs {
-		if e.ipfixByAddr[addr] == nil {
-			missingIPFIX = append(missingIPFIX, addr)
+func (e *NATAttributionExporter) missingCollectorsLocked() (missingIPFIX, missingSyslog []NATCollectorTarget) {
+	for _, t := range e.ipfixTargets {
+		if e.ipfixByAddr[t.key()] == nil {
+			missingIPFIX = append(missingIPFIX, t)
 		}
 	}
-	for _, addr := range e.syslogAddrs {
-		if e.syslogByAddr[addr] == nil {
-			missingSyslog = append(missingSyslog, addr)
+	for _, t := range e.syslogTargets {
+		if e.syslogByAddr[t.key()] == nil {
+			missingSyslog = append(missingSyslog, t)
 		}
 	}
 	return missingIPFIX, missingSyslog
@@ -138,8 +176,8 @@ func (e *NATAttributionExporter) rebuildConnSlicesLocked() {
 		e.ipfixConns = nil
 	} else {
 		conns := make([]net.Conn, 0, len(e.ipfixByAddr))
-		for _, addr := range e.ipfixAddrs {
-			if c := e.ipfixByAddr[addr]; c != nil {
+		for _, t := range e.ipfixTargets {
+			if c := e.ipfixByAddr[t.key()]; c != nil {
 				conns = append(conns, c)
 			}
 		}
@@ -147,31 +185,35 @@ func (e *NATAttributionExporter) rebuildConnSlicesLocked() {
 	}
 	if len(e.syslogByAddr) == 0 {
 		e.syslogConns = nil
+		e.syslogConnMinSev = nil
 	} else {
 		conns := make([]net.Conn, 0, len(e.syslogByAddr))
-		for _, addr := range e.syslogAddrs {
-			if c := e.syslogByAddr[addr]; c != nil {
+		minSevs := make([]int, 0, len(e.syslogByAddr))
+		for _, t := range e.syslogTargets {
+			if c := e.syslogByAddr[t.key()]; c != nil {
 				conns = append(conns, c)
+				minSevs = append(minSevs, t.MinSeverity)
 			}
 		}
 		e.syslogConns = conns
+		e.syslogConnMinSev = minSevs
 	}
 }
 
-func pruneRemovedConnsLocked(conns map[string]net.Conn, keep []string) {
+func pruneRemovedConnsLocked(conns map[string]net.Conn, keep []NATCollectorTarget) {
 	if len(conns) == 0 {
 		return
 	}
 	keepSet := make(map[string]struct{}, len(keep))
-	for _, a := range keep {
-		keepSet[a] = struct{}{}
+	for _, t := range keep {
+		keepSet[t.key()] = struct{}{}
 	}
-	for addr, c := range conns {
-		if _, ok := keepSet[addr]; !ok {
+	for k, c := range conns {
+		if _, ok := keepSet[k]; !ok {
 			if c != nil {
 				_ = c.Close()
 			}
-			delete(conns, addr)
+			delete(conns, k)
 		}
 	}
 }
@@ -196,35 +238,83 @@ func (e *NATAttributionExporter) SetSyslogHook(fn func(string)) {
 	e.mu.Unlock()
 }
 
-func normalizeCollectorList(addrs []string) []string {
+func addrsToTargets(addrs []string) []NATCollectorTarget {
 	if len(addrs) == 0 {
 		return nil
 	}
-	out := make([]string, 0, len(addrs))
+	out := make([]NATCollectorTarget, 0, len(addrs))
 	for _, a := range addrs {
 		if a != "" {
-			out = append(out, a)
+			out = append(out, NATCollectorTarget{Address: a})
 		}
 	}
-	sort.Strings(out)
-	return slices.Compact(out)
+	return out
 }
 
-// SetCollectors updates IPFIX and syslog UDP targets. Diffs target sets before
-// closing/re-dialing and performs UDP socket setup asynchronously so unrelated
-// config commits never re-dial or stall (Seat 2 #13). When the normalized lists
-// are unchanged but one or more configured collectors still lack a live socket
-// after a prior dial failure, it retries dialing the missing targets (#20170).
+func normalizeCollectorTargets(targets []NATCollectorTarget, isSyslog bool) []NATCollectorTarget {
+	if len(targets) == 0 {
+		return nil
+	}
+	out := make([]NATCollectorTarget, 0, len(targets))
+	for _, t := range targets {
+		if t.Address == "" {
+			continue
+		}
+		if !isSyslog {
+			t.MinSeverity = 0
+		}
+		out = append(out, t)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Address != out[j].Address {
+			return out[i].Address < out[j].Address
+		}
+		if out[i].SourceAddress != out[j].SourceAddress {
+			return out[i].SourceAddress < out[j].SourceAddress
+		}
+		return out[i].MinSeverity < out[j].MinSeverity
+	})
+	dedup := out[:0]
+	for _, t := range out {
+		if len(dedup) > 0 && dedup[len(dedup)-1].Address == t.Address && dedup[len(dedup)-1].SourceAddress == t.SourceAddress {
+			// Keep the more permissive threshold when the same destination +
+			// source appears twice (e.g. 0 = send-all beats any stricter level).
+			if isSyslog && logging.MoreRestrictiveMinSeverity(dedup[len(dedup)-1].MinSeverity, t.MinSeverity) == dedup[len(dedup)-1].MinSeverity {
+				dedup[len(dedup)-1].MinSeverity = t.MinSeverity
+			}
+			continue
+		}
+		dedup = append(dedup, t)
+	}
+	return dedup
+}
+
+// SetCollectors updates IPFIX and syslog UDP targets with default OS-selected
+// source addresses and no syslog severity filtering.
 func (e *NATAttributionExporter) SetCollectors(ipfixAddrs, syslogAddrs []string) {
-	normIPFIX := normalizeCollectorList(ipfixAddrs)
-	normSyslog := normalizeCollectorList(syslogAddrs)
+	e.SetCollectorTargets(addrsToTargets(ipfixAddrs), addrsToTargets(syslogAddrs))
+}
+
+// SetCollectorTargets updates IPFIX and syslog UDP targets together with their
+// source-address bindings and per-host syslog severity selectors (#20142).
+// Diffs target sets before closing/re-dialing and performs UDP socket setup
+// asynchronously so unrelated config commits never re-dial or stall (Seat 2 #13).
+// When the normalized lists are unchanged but one or more configured collectors
+// still lack a live socket after a prior dial failure, it retries dialing the
+// missing targets (#20170).
+func (e *NATAttributionExporter) SetCollectorTargets(ipfixTargets, syslogTargets []NATCollectorTarget) {
+	normIPFIX := normalizeCollectorTargets(ipfixTargets, false)
+	normSyslog := normalizeCollectorTargets(syslogTargets, true)
 
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
 		return
 	}
-	if slices.Equal(e.ipfixAddrs, normIPFIX) && slices.Equal(e.syslogAddrs, normSyslog) {
+	if slices.Equal(e.ipfixTargets, normIPFIX) && slices.Equal(e.syslogTargets, normSyslog) {
 		missingIPFIX, missingSyslog := e.missingCollectorsLocked()
 		if (len(missingIPFIX) == 0 && len(missingSyslog) == 0) || e.dialInFlight {
 			e.mu.Unlock()
@@ -237,8 +327,8 @@ func (e *NATAttributionExporter) SetCollectors(ipfixAddrs, syslogAddrs []string)
 		go e.dialMissingCollectors(gen, missingIPFIX, missingSyslog)
 		return
 	}
-	e.ipfixAddrs = normIPFIX
-	e.syslogAddrs = normSyslog
+	e.ipfixTargets = normIPFIX
+	e.syslogTargets = normSyslog
 	e.dialGen++
 	gen := e.dialGen
 	e.retryBackoff = 0
@@ -268,16 +358,22 @@ func (e *NATAttributionExporter) SetCollectors(ipfixAddrs, syslogAddrs []string)
 // SetCollectorsSync synchronously updates UDP collectors (useful for unit tests
 // that assert immediate delivery after SetCollectors).
 func (e *NATAttributionExporter) SetCollectorsSync(ipfixAddrs, syslogAddrs []string) {
-	normIPFIX := normalizeCollectorList(ipfixAddrs)
-	normSyslog := normalizeCollectorList(syslogAddrs)
+	e.SetCollectorTargetsSync(addrsToTargets(ipfixAddrs), addrsToTargets(syslogAddrs))
+}
+
+// SetCollectorTargetsSync synchronously updates source-bound/filtered UDP
+// collectors (#20142).
+func (e *NATAttributionExporter) SetCollectorTargetsSync(ipfixTargets, syslogTargets []NATCollectorTarget) {
+	normIPFIX := normalizeCollectorTargets(ipfixTargets, false)
+	normSyslog := normalizeCollectorTargets(syslogTargets, true)
 
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
 		return
 	}
-	e.ipfixAddrs = normIPFIX
-	e.syslogAddrs = normSyslog
+	e.ipfixTargets = normIPFIX
+	e.syslogTargets = normSyslog
 	e.dialGen++
 	gen := e.dialGen
 	e.retryBackoff = 0
@@ -289,31 +385,31 @@ func (e *NATAttributionExporter) SetCollectorsSync(ipfixAddrs, syslogAddrs []str
 	e.dialMissingCollectors(gen, normIPFIX, normSyslog)
 }
 
-func (e *NATAttributionExporter) dialMissingCollectors(gen uint64, ipfixAddrs, syslogAddrs []string) {
-	dialedIPFIX := make(map[string]net.Conn, len(ipfixAddrs))
-	dialedSyslog := make(map[string]net.Conn, len(syslogAddrs))
+func (e *NATAttributionExporter) dialMissingCollectors(gen uint64, ipfixTargets, syslogTargets []NATCollectorTarget) {
+	dialedIPFIX := make(map[string]net.Conn, len(ipfixTargets))
+	dialedSyslog := make(map[string]net.Conn, len(syslogTargets))
 	anyFailed := false
-	for _, addr := range ipfixAddrs {
-		c, err := e.dial("udp", addr, 2*time.Second)
+	for _, t := range ipfixTargets {
+		c, err := e.dialTarget(t, 2*time.Second)
 		if err != nil {
 			anyFailed = true
 			count := e.dialFailed.Add(1)
 			slog.Warn("flowexport: NAT attribution collector dial failed",
-				"protocol", "ipfix", "addr", addr, "err", err, "dial_failed", count)
+				"protocol", "ipfix", "addr", t.Address, "source", t.SourceAddress, "err", err, "dial_failed", count)
 			continue
 		}
-		dialedIPFIX[addr] = c
+		dialedIPFIX[t.key()] = c
 	}
-	for _, addr := range syslogAddrs {
-		c, err := e.dial("udp", addr, 2*time.Second)
+	for _, t := range syslogTargets {
+		c, err := e.dialTarget(t, 2*time.Second)
 		if err != nil {
 			anyFailed = true
 			count := e.dialFailed.Add(1)
 			slog.Warn("flowexport: NAT attribution collector dial failed",
-				"protocol", "syslog", "addr", addr, "err", err, "dial_failed", count)
+				"protocol", "syslog", "addr", t.Address, "source", t.SourceAddress, "err", err, "dial_failed", count)
 			continue
 		}
-		dialedSyslog[addr] = c
+		dialedSyslog[t.key()] = c
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -397,7 +493,7 @@ func (e *NATAttributionExporter) HasCollectors() bool {
 	}
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	return len(e.ipfixAddrs) > 0 || len(e.syslogAddrs) > 0 || e.syslogHook != nil
+	return len(e.ipfixTargets) > 0 || len(e.syslogTargets) > 0 || e.syslogHook != nil
 }
 
 func (e *NATAttributionExporter) closeConnsLocked() {
@@ -415,6 +511,7 @@ func (e *NATAttributionExporter) closeConnsLocked() {
 	}
 	e.ipfixConns = nil
 	e.syslogConns = nil
+	e.syslogConnMinSev = nil
 }
 
 // Enqueue submits an event without blocking. Drops and increments Dropped if
@@ -507,6 +604,19 @@ func (e *NATAttributionExporter) FlushBatch(events []NATAttributionEvent) (int, 
 	return e.flushBatch(events, true)
 }
 
+func natAttributionEventSeverity(ev NATAttributionEvent) int {
+	switch ev.Kind {
+	case "pool-exhausted", "quota-exceeded":
+		return logging.SyslogWarning
+	default:
+		return logging.SyslogInfo
+	}
+}
+
+func syslogTargetAcceptsSeverity(minSeverity, sev int) bool {
+	return (&logging.SyslogClient{MinSeverity: minSeverity}).ShouldSend(sev)
+}
+
 func (e *NATAttributionExporter) flushBatch(events []NATAttributionEvent, allowRedial bool) (int, int) {
 	if len(events) == 0 {
 		return 0, 0
@@ -517,8 +627,14 @@ func (e *NATAttributionExporter) flushBatch(events []NATAttributionEvent, allowR
 	obsDomain := e.obsDomainID
 	ipfixConns := append([]net.Conn(nil), e.ipfixConns...)
 	syslogConns := append([]net.Conn(nil), e.syslogConns...)
-	missingIPFIX := len(e.ipfixAddrs) - len(ipfixConns)
-	missingSyslog := len(e.syslogAddrs) - len(syslogConns)
+	syslogMinSev := append([]int(nil), e.syslogConnMinSev...)
+	missingIPFIX := len(e.ipfixTargets) - len(ipfixConns)
+	var missingSyslogMinSev []int
+	for _, t := range e.syslogTargets {
+		if e.syslogByAddr[t.key()] == nil {
+			missingSyslogMinSev = append(missingSyslogMinSev, t.MinSeverity)
+		}
+	}
 	hook := e.syslogHook
 	needTemplates := len(ipfixConns) > 0 && (e.lastTemplate.IsZero() || now.Sub(e.lastTemplate) >= 60*time.Second)
 	if needTemplates {
@@ -533,7 +649,7 @@ func (e *NATAttributionExporter) flushBatch(events []NATAttributionEvent, allowR
 	}
 	e.mu.Unlock()
 
-	if allowRedial && (missingIPFIX > 0 || missingSyslog > 0) {
+	if allowRedial && (missingIPFIX > 0 || len(missingSyslogMinSev) > 0) {
 		e.maybeScheduleRedial()
 	}
 
@@ -570,24 +686,38 @@ func (e *NATAttributionExporter) flushBatch(events []NATAttributionEvent, allowR
 	}
 
 	syslogSent := 0
-	if len(syslogConns) > 0 || hook != nil {
+	if len(syslogConns) > 0 || len(missingSyslogMinSev) > 0 || hook != nil {
 		for _, ev := range events {
-			line := FormatNATAttributionSyslog(hostname, ev)
-			if hook != nil {
-				hook(line)
+			sev := natAttributionEventSeverity(ev)
+			var line string
+			lineReady := false
+			ensureLine := func() string {
+				if !lineReady {
+					line = FormatNATAttributionSyslog(hostname, ev)
+					lineReady = true
+				}
+				return line
 			}
-			for _, c := range syslogConns {
-				if _, err := c.Write([]byte(line)); err != nil {
+			if hook != nil {
+				hook(ensureLine())
+			}
+			for i, c := range syslogConns {
+				if !syslogTargetAcceptsSeverity(syslogMinSev[i], sev) {
+					continue
+				}
+				if _, err := c.Write([]byte(ensureLine())); err != nil {
 					e.sendFailed.Add(1)
 				} else {
 					e.sentSyslog.Add(1)
 					syslogSent++
 				}
 			}
+			for _, minSev := range missingSyslogMinSev {
+				if syslogTargetAcceptsSeverity(minSev, sev) {
+					e.sendFailed.Add(1)
+				}
+			}
 		}
-	}
-	if missingSyslog > 0 {
-		e.sendFailed.Add(uint64(missingSyslog * len(events)))
 	}
 	return ipfixSent, syslogSent
 }

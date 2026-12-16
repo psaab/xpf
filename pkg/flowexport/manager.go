@@ -275,7 +275,7 @@ type CollectorConfig struct {
 	IsV6 bool `json:"-"`
 }
 
-// resolveFlowServerVersion returns the export protocol a single
+// ResolveFlowServerVersion returns the export protocol a single
 // flow-server is bound to, given the per-server selector and which
 // global flow-monitoring version stanzas are configured. Junos binds
 // each flow-server to exactly one export version + template; xpf
@@ -299,7 +299,7 @@ type CollectorConfig struct {
 //
 // Returns "" when the server resolves to no configured version (it is
 // then skipped by both collector builders).
-func resolveFlowServerVersion(fs *config.FlowServer, hasV9, hasIPFIX bool) string {
+func ResolveFlowServerVersion(fs *config.FlowServer, hasV9, hasIPFIX bool) string {
 	switch fs.Version {
 	case config.FlowServerVersion9:
 		if hasV9 {
@@ -347,7 +347,7 @@ func CountExcludedFlowServers(svc *config.ServicesConfig, fo *config.ForwardingO
 				continue
 			}
 			for _, fs := range fam.FlowServers {
-				if fs != nil && resolveFlowServerVersion(fs, hasV9, hasIPFIX) == version &&
+				if fs != nil && ResolveFlowServerVersion(fs, hasV9, hasIPFIX) == version &&
 					config.FlowServerExcludedReason(fs) != "" {
 					count++
 				}
@@ -385,13 +385,13 @@ func collectInstanceVersionCollectors(inst *config.SamplingInstance, version str
 			continue
 		}
 		for _, fs := range fam.FlowServers {
-			// A nil entry cannot be version-resolved (resolveFlowServerVersion
+			// A nil entry cannot be version-resolved (ResolveFlowServerVersion
 			// dereferences fs.Version), so guard before it rather than relying
 			// on the compiler's collection never holding one.
 			if fs == nil {
 				continue
 			}
-			if resolveFlowServerVersion(fs, hasV9, hasIPFIX) != version {
+			if ResolveFlowServerVersion(fs, hasV9, hasIPFIX) != version {
 				continue
 			}
 			// #8163: drop a flow-server that can never receive a record HERE,
