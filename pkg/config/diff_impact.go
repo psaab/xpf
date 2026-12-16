@@ -151,10 +151,16 @@ func PlanConfigImpactAtPath(oldTree, newTree *ConfigTree, path []string) *Impact
 
 // PlanConfigImpactAtPathForNode expands both trees for nodeID before narrowing
 // to path so inherited changes from `${node}` groups under path are evaluated
-// for the actual cluster member (#19606).
+// for the actual cluster member (#19606). When path targets the authored
+// `groups` stanza (`groups`, `groups <name>`, or a subpath within a group), it
+// evaluates the effective impact of that group delta rather than scoping after
+// group expansion strips the `groups` stanza (#20140).
 func PlanConfigImpactAtPathForNode(oldTree, newTree *ConfigTree, path []string, nodeID int) *ImpactPlan {
 	if len(path) == 0 {
 		return PlanConfigImpactForNode(oldTree, newTree, nodeID)
+	}
+	if path[0] == "groups" {
+		return planGroupsScopedImpactForNode(oldTree, newTree, path, nodeID)
 	}
 	oldEff, oldDiag := effectiveTreeForImpactForNode(oldTree, nodeID)
 	newEff, newDiag := effectiveTreeForImpactForNode(newTree, nodeID)
@@ -454,6 +460,13 @@ func effectiveTreeForImpactForNode(t *ConfigTree, nodeID int) (*ConfigTree, impa
 	// brace-elided interfaces/routing-instances and interface-range edits are
 	// classified on the effective tree shape rather than raw AST syntax.
 	normalizeCompactStanzas(eff)
+	return expandEffectiveNormalizedTreeForImpact(eff, nodeID)
+}
+
+func expandEffectiveNormalizedTreeForImpact(eff *ConfigTree, nodeID int) (*ConfigTree, impactEffectiveDiag) {
+	if eff == nil {
+		return &ConfigTree{}, impactEffectiveDiag{}
+	}
 	expanded := eff.Clone()
 	var diag impactEffectiveDiag
 	if nodeID >= 0 {
