@@ -44,11 +44,14 @@ func TestActiveTimeoutEmitsInterim15655(t *testing.T) {
 	if due2 := e.CollectDueExports(start.Add(62 * time.Second)); len(due2) != 0 {
 		t.Fatalf("interim exported twice without new window: %v", due2)
 	}
-	// Idle: no Touch after interim; at lastActivity(61s)+15s the inactive
-	// timer fires a final record and forgets the flow.
-	idle := e.CollectDueExports(start.Add(61*time.Second + 16*time.Second))
-	if len(idle) != 1 {
-		t.Fatalf("inactive timeout: want 1 final export, got %d (%v)", len(idle), idle)
+	// Additional post-interim traffic stops at +62s; at lastActivity(62s)+15s
+	// the inactive timer fires a final record with the unexported remainder
+	// and forgets the flow (#15655; zero-delta suppression after a covering
+	// interim is covered by #20377).
+	e.TouchFlow(key, start.Add(62*time.Second), 210, 21000)
+	idle := e.CollectDueExports(start.Add(62*time.Second + 16*time.Second))
+	if len(idle) != 1 || idle[0].Packets != 10 {
+		t.Fatalf("inactive timeout: want 1 final export with delta 10 pkts, got %d (%v)", len(idle), idle)
 	}
 	if e.tracker.Len() != 0 {
 		t.Fatalf("inactive flow still tracked: len=%d", e.tracker.Len())

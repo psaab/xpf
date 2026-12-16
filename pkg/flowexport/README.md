@@ -600,8 +600,11 @@ close-only export. With a tracker:
   direction) are absent/zero on interims (tracked separately).
 - *Inactive*: when `now - lastActivity >= FlowInactiveTimeout` (checked
   first, so an idle flow gets one final record, not an interim plus a
-  final), the tracker emits a final delta record, saves its cumulative
-  baselines in a bounded sampled-idle marker, and removes the live entry.
+  final), the tracker emits a final delta record unless a prior active
+  interim already covered all four counters (zero-delta inactive-final
+  suppression, #20377, mirroring #19377), saves its cumulative
+  baselines in a bounded sampled-idle marker (preserving the covering
+  interim's `lastExport` when suppressed), and removes the live entry.
   `Keys()`/`Has()` retain the marker for live polling; counter progress
   re-arms the flow with the marker's baselines. While the marker remains,
   the eventual close still consumes the selected open decision and does

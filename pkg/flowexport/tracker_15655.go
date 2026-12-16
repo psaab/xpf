@@ -383,22 +383,34 @@ func (t *FlowTracker) CollectDueExports(now time.Time) []FlowRecord {
 			// interim plus a final.
 			if t.inactive > 0 && now.Sub(f.lastActivity) >= t.inactive {
 				dr := f.deltaRecord(now)
-				if dr.FlowEndReason == 0 {
-					dr.FlowEndReason = FlowEndReasonIdle
+				// #20377: mirror #19377 zero-remainder suppression on the
+				// inactive-final path. When a prior active interim already
+				// covered every packet/byte (f.priorExport && all saturated
+				// deltas == 0), omit the duplicate 0-pkt/0-octet record while
+				// retaining the idle marker and last export timestamp.
+				suppressZero := f.priorExport && dr.Packets == 0 && dr.Bytes == 0 && dr.RevPackets == 0 && dr.RevBytes == 0
+				if !suppressZero {
+					if dr.FlowEndReason == 0 {
+						dr.FlowEndReason = FlowEndReasonIdle
+					}
+					if dr.FirewallEvent == 0 {
+						dr.FirewallEvent = FirewallEventFlowDeleted
+					}
+					out = append(out, dr)
 				}
-				if dr.FirewallEvent == 0 {
-					dr.FirewallEvent = FirewallEventFlowDeleted
-				}
-				out = append(out, dr)
 				// #16747: the final record's cumulative coverage becomes
 				// the baseline (lastExport baselines advanced by this
 				// delta == the cumulative counters at expiry). Retain it
 				// as a bounded marker so resumed traffic is re-polled and
 				// the real close can export the post-expiry remainder.
+				markerLastExport := now
+				if suppressZero && !f.lastExport.IsZero() {
+					markerLastExport = f.lastExport
+				}
 				ev, ex := t.storeIdleMarkerLocked(key, idleMarker{
 					record:     f.record,
 					lastSeen:   now,
-					lastExport: now,
+					lastExport: markerLastExport,
 				}, now)
 				evictedBatch += ev
 				expiredBatch += ex
