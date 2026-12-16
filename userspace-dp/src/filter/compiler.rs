@@ -506,10 +506,28 @@ fn assign_interface_filters(
             },
         );
     }
+    // #20520: GRE-input first-wins ownership is claimed by the FIRST non-base
+    // row in snapshot order, EVEN WHEN that row names no input filter (`""`).
+    // Without this set, an unfiltered first unit leaves `fast_map` empty and a
+    // later sibling's filter installs on the shared ifindex, inverting the
+    // #10816 advisory ("the sibling's input filter never sees a packet").
+    let mut gre_input_claimed_v4: rustc_hash::FxHashSet<i32> = rustc_hash::FxHashSet::default();
+    let mut gre_input_claimed_v6: rustc_hash::FxHashSet<i32> = rustc_hash::FxHashSet::default();
     for iface in interfaces {
         if iface.ifindex <= 0 {
             continue;
         }
+        let gre_in = is_gre_input(iface, "input");
+        let gre_v4_install = if gre_in && iface.is_unit != Some(false) {
+            gre_input_claimed_v4.insert(iface.ifindex)
+        } else {
+            true
+        };
+        let gre_v6_install = if gre_in && iface.is_unit != Some(false) {
+            gre_input_claimed_v6.insert(iface.ifindex)
+        } else {
+            true
+        };
         if !iface.filter_input_v4.is_empty() {
             resolve_interface_filter(
                 &state.filters,
@@ -518,7 +536,8 @@ fn assign_interface_filters(
                 "inet",
                 "input",
                 &iface.filter_input_v4,
-                is_gre_input(iface, "input"),
+                gre_in,
+                gre_v4_install,
             )?;
         }
         if !iface.filter_output_v4.is_empty() {
@@ -530,6 +549,7 @@ fn assign_interface_filters(
                 "output",
                 &iface.filter_output_v4,
                 false,
+                true,
             )?;
         }
         if !iface.filter_input_v6.is_empty() {
@@ -540,7 +560,8 @@ fn assign_interface_filters(
                 "inet6",
                 "input",
                 &iface.filter_input_v6,
-                is_gre_input(iface, "input"),
+                gre_in,
+                gre_v6_install,
             )?;
         }
         if !iface.filter_output_v6.is_empty() {
@@ -552,6 +573,7 @@ fn assign_interface_filters(
                 "output",
                 &iface.filter_output_v6,
                 false,
+                true,
             )?;
         }
     }
@@ -578,6 +600,10 @@ fn assign_interface_filters(
 /// iface_filter_out_*_needs_tx_eval) are gone — the accessors read the flag
 /// off the fast map entry (`Filter::needs_tx_eval()` for the output hooks),
 /// so populating the fast map here is the only per-interface work.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#20520: adds install_allowed for first-row empty GRE-input claim"
+)]
 fn resolve_interface_filter(
     filters: &rustc_hash::FxHashMap<String, Arc<Filter>>,
     fast_map: &mut rustc_hash::FxHashMap<i32, Arc<Filter>>,
@@ -586,19 +612,21 @@ fn resolve_interface_filter(
     direction: &'static str,
     filter_name: &str,
     first_wins: bool,
+    install_allowed: bool,
 ) -> Result<(), SnapshotIntegrityError> {
     let key = qualify_filter_key(family, filter_name);
     if let Some(filter) = filters.get(&key) {
-        // #16059 fold 2 (#10816): GRE-input rows are first-wins — the
-        // first row in snapshot order owns the shared key; a later
-        // sibling must not overwrite it (plain insert was last-wins,
-        // which silently reversed the #10816 winner).
-        if first_wins {
-            fast_map
-                .entry(iface.ifindex)
-                .or_insert_with(|| filter.clone());
-        } else {
-            fast_map.insert(iface.ifindex, filter.clone());
+        // #16059 fold 2 (#10816) / #20520: GRE-input rows are first-row-wins —
+        // the first non-base row in snapshot order owns the shared ifindex
+        // even when unfiltered (`install_allowed == false` on later siblings).
+        if install_allowed {
+            if first_wins {
+                fast_map
+                    .entry(iface.ifindex)
+                    .or_insert_with(|| filter.clone());
+            } else {
+                fast_map.insert(iface.ifindex, filter.clone());
+            }
         }
         return Ok(());
     }

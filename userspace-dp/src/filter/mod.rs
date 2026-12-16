@@ -1828,3 +1828,7 @@ mod tss_pktlen_pps_19585_tests;
 #[cfg(test)]
 #[path = "pps_lease_20064_tests.rs"]
 mod pps_lease_20064_tests;
+
+#[cfg(test)]
+#[path = "gre_input_first_row_20520_tests.rs"]
+mod gre_input_first_row_20520_tests;
