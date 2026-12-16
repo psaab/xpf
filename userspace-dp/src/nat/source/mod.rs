@@ -849,6 +849,7 @@ fn reseed_retained_pool(
         &rule.pool_addresses_v6,
     );
     if map.is_empty() {
+        allocator.carry_pba_logs_and_abandon_from(&prev.allocator, now_ns);
         return;
     }
     let outcome = allocator.reseed_retained_from(&prev.allocator, &map, now_ns);
@@ -2138,7 +2139,7 @@ pub(crate) fn revalidate_and_reserve_source_nat_translation(
                     || nptv6_owns_wire_identity(
                         rule.nptv6_externals.as_deref().map(|v| &v[..]),
                         translated.ip,
-                        None,
+                        (!to_zone.is_empty()).then_some(to_zone),
                     )
             };
             if cross_domain_conflict() {
@@ -2216,7 +2217,7 @@ pub(crate) fn revalidate_and_reserve_source_nat_translation(
                     || nptv6_owns_wire_identity(
                         rule.nptv6_externals.as_deref().map(|v| &v[..]),
                         tuple.ip,
-                        None,
+                        (!to_zone.is_empty()).then_some(to_zone),
                     )
             };
             if cross_domain_conflict(translated) {
@@ -2287,7 +2288,7 @@ pub(crate) fn revalidate_and_reserve_source_nat_translation(
                     nptv6_owns_wire_identity(
                         r.nptv6_externals.as_deref().map(|v| &v[..]),
                         translated_src,
-                        None,
+                        (!to_zone.is_empty()).then_some(to_zone),
                     )
                 }) || rules.iter().any(|r| {
                     r.iface_static_externals
@@ -2483,6 +2484,27 @@ pub(crate) fn parse_source_nat_rules_with_previous(
         nat_counters,
         &SOURCE_NAT_AGGREGATE_BUDGET,
         now_ns,
+        &[],
+    )
+}
+
+/// #20439: production snapshot entry point that also provides configured
+/// `interfaces` so SNAT pool expansion excludes connected-subnet IPv4 network
+/// and directed-broadcast edges that `#19253` refuses to proxy-ARP/announce.
+pub(crate) fn parse_source_nat_rules_with_previous_and_interfaces(
+    snaps: &[SourceNATRuleSnapshot],
+    previous: Option<&[SourceNatRule]>,
+    nat_counters: &NatCounterStore,
+    now_ns: u64,
+    interfaces: &[crate::InterfaceSnapshot],
+) -> Vec<SourceNatRule> {
+    parse_source_nat_rules_inner(
+        snaps,
+        previous,
+        nat_counters,
+        &SOURCE_NAT_AGGREGATE_BUDGET,
+        now_ns,
+        interfaces,
     )
 }
 
@@ -2498,7 +2520,7 @@ pub(crate) fn parse_source_nat_rules_with_budget(
     nat_counters: &NatCounterStore,
     budget: &SourceNatAggregateBudget,
 ) -> Vec<SourceNatRule> {
-    parse_source_nat_rules_inner(snaps, previous, nat_counters, budget, 0)
+    parse_source_nat_rules_inner(snaps, previous, nat_counters, budget, 0, &[])
 }
 
 fn parse_source_nat_rules_inner(
@@ -2507,6 +2529,7 @@ fn parse_source_nat_rules_inner(
     nat_counters: &NatCounterStore,
     budget: &SourceNatAggregateBudget,
     now_ns: u64,
+    interfaces: &[crate::InterfaceSnapshot],
 ) -> Vec<SourceNatRule> {
     // Persistent SNAT allocator state is helper-local runtime state. A
     // compatible in-process refresh may reuse the previous allocator below,
@@ -2723,6 +2746,13 @@ fn parse_source_nat_rules_inner(
         if cgnat::apply_cgnat_pool_snapshot(&mut rule, snap) {
             invalid_pool_address = true;
         }
+        // #20439: reconcile SNAT pool membership with #19253 connected-subnet
+        // edge proxy-ARP eligibility before building indices and allocators.
+        expand::prune_connected_subnet_edges_for_rule(
+            &mut rule,
+            interfaces,
+            snap.deterministic_mode == 1,
+        );
         rule.pool_index_v4 = Arc::new(first_index_by_address(&rule.pool_addresses_v4));
         rule.pool_index_v6 = Arc::new(first_index_by_address(&rule.pool_addresses_v6));
         rule.pool_ranges_v4 = pool_address_ranges_v4(&rule.pool_addresses_v4);

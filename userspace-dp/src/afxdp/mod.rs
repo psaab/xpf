@@ -4,7 +4,8 @@ use super::{
 };
 use crate::nat::{
     DnatTable, NatDecision, SourceNatFailure, SourceNatLookup, SourceNatRule, StaticNatTable,
-    parse_source_nat_rules_with_previous, rollback_source_nat_allocation_for_worker,
+    parse_source_nat_rules_with_previous_and_interfaces,
+    rollback_source_nat_allocation_for_worker,
 };
 // #9902 review: `match_source_nat` is #[cfg(test)]-gated (Untracked
 // allocator) — this import exists only for the test-only

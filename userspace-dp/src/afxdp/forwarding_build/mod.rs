@@ -941,13 +941,14 @@ fn build_fallible_forwarding_state(
         })
         .collect();
     state.iface_nat_allocators.reclaim_absent(&live_egress);
-    state.source_nat_rules = parse_source_nat_rules_with_previous(
+    state.source_nat_rules = parse_source_nat_rules_with_previous_and_interfaces(
         &snapshot.source_nat_rules,
         previous.map(|state| state.source_nat_rules.as_slice()),
         nat_counters,
         // #6765: the monotonic clock the retained-address re-seed threads down
         // to `reserve_flow`. Read once per apply, not per rule.
         crate::afxdp::neighbor::monotonic_nanos(),
+        &snapshot.interfaces,
     );
     state.static_nat = StaticNatTable::from_snapshots(&snapshot.static_nat_rules, nat_counters);
     state.dnat_table = DnatTable::from_snapshots(&snapshot.destination_nat_rules, nat_counters);

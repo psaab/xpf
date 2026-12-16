@@ -417,16 +417,18 @@ pub(crate) use source::{
     SyncedSourceNatDomains,
     allocate_nat64_pool_port,
     allocate_nat64_pool_port_deterministic_v6,
+    allocate_nat64_pool_port_excluding,
     flowless_source_nat_rule_possible,
     match_source_nat_result_for_tuple_with_icmp,
     iface_peer_idle_any_contended,
+    nat64_identity_excluded,
     nat64_interface_owns,
     nat64_peer_or_interface_owns_idle_import,
     nat64_refuse_if_interface_owns,
     nat64_rollback_idle_import,
     nat64_refuse_if_peer_owns,
     nat64_refuse_if_static_owns,
-    parse_source_nat_rules_with_previous,
+    parse_source_nat_rules_with_previous_and_interfaces,
     peer_owns_identity_in,
     release_nat64_pool_port,
     acquire_recorded_persistent_inbound_hold, release_recorded_persistent_inbound_hold, release_source_nat_allocation_for_worker_with_hold,
@@ -461,7 +463,7 @@ pub(crate) use source::{
 // #17195: `parse_source_nat_rules` is dead in every build; source/mod.rs gates
 // it `#[cfg(test)]`, so the re-export follows that gate.
 #[cfg(test)]
-pub(crate) use source::parse_source_nat_rules;
+pub(crate) use source::{parse_source_nat_rules, parse_source_nat_rules_with_previous};
 // #6211 F2: test-only untracked entry points (see their doc comments).
 // #9902 review: the address-only `match_source_nat*` wrappers allocate
 // Untracked, so they ride the same gate — a production caller would silently
@@ -942,6 +944,8 @@ impl NatCounterStore {
     }
 }
 
+#[cfg(test)]
+mod tests_wave2_cgnat;
 #[cfg(test)]
 pub(crate) use source::{
     acquire_persistent_inbound_for_synced, nptv6_owns_wire_identity,

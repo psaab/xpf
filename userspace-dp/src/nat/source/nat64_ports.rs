@@ -309,6 +309,37 @@ pub(crate) fn reserve_nat64_pool_port_capture_and_replace(
     )
 }
 
+/// #20292: combined read-only probe exclusion predicate for NAT64 pool mints
+/// (peer pools, interface NAT, and static NAT externals). Called outside the
+/// NAT64 allocator's `live` lock during the keyed probe so conflicts advance
+/// to a sibling port instead of repeatedly rolling back the same candidate.
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn nat64_identity_excluded(
+    allocator: &PortAllocator,
+    overlap_owners: Option<&PoolAddressOwners>,
+    iface_overlap_owners: Option<&PoolAddressOwners>,
+    iface_allocs: Option<&InterfaceNatAllocators>,
+    static_externals: Option<&crate::nat::StaticExternalIdentities>,
+    flow: SourceNatFlowKey,
+    ip: Ipv4Addr,
+    port: u16,
+) -> bool {
+    let tuple = TranslatedTuple {
+        ip: IpAddr::V4(ip),
+        port,
+    };
+    if peer_owns_identity_in(overlap_owners, allocator, flow, tuple) {
+        return true;
+    }
+    if let Some(ia) = iface_allocs {
+        let eff_owners = iface_overlap_owners.or(overlap_owners);
+        if nat64_interface_owns(allocator, eff_owners, ia, flow, (ip, port)) {
+            return true;
+        }
+    }
+    static_owns_wire_identity(static_externals, tuple.ip, tuple.port)
+}
+
 /// #8115 R3: refuse a NAT64 mint whose translated identity a PEER allocator
 /// already owns, and undo the reservation before failing.
 ///

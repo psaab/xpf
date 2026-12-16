@@ -2285,6 +2285,7 @@ impl Nat64State {
         // of the round-robin PAT below. An out-of-range subscriber fails CLOSED
         // (DeterministicSubscriberOutOfRange) rather than silently round-robining
         // — the compliance mapping must never quietly degrade.
+        let eff_iface = iface_allocs.or(prefix.iface_allocs.as_deref());
         let translated = if let Some(det) = prefix.deterministic_v6 {
             allocate_nat64_pool_port_deterministic_v6(
                 &prefix.port_allocator,
@@ -2295,6 +2296,43 @@ impl Nat64State {
                 now_ns,
                 holder,
             )?
+        } else if prefix.overlap_owners.is_some()
+            || prefix.iface_overlap_owners.is_some()
+            || eff_iface.is_some_and(|ia| !ia.is_empty())
+            || prefix.static_externals.is_some()
+        {
+            let excluded = |addr_idx: usize, port: u16| {
+                let Some(&ip) = prefix.pool_v4.get(addr_idx) else {
+                    return false;
+                };
+                crate::nat::nat64_identity_excluded(
+                    &prefix.port_allocator,
+                    prefix.overlap_owners.as_deref(),
+                    prefix.iface_overlap_owners.as_deref(),
+                    eff_iface,
+                    prefix.static_externals.as_deref(),
+                    flow,
+                    ip,
+                    port,
+                )
+            };
+            crate::nat::allocate_nat64_pool_port_excluding(
+                &prefix.port_allocator,
+                flow,
+                &prefix.pool_v4,
+                now_ns,
+                holder,
+                &excluded,
+            )
+            .map_err(|reason| {
+                if reason == SourceNatFailureReason::AllocatorExhausted
+                    && prefix.port_allocator.probe_excluded_hit()
+                {
+                    SourceNatFailureReason::PoolPeerAddressOverlap
+                } else {
+                    reason
+                }
+            })?
         } else {
             allocate_nat64_pool_port(&prefix.port_allocator, flow, &prefix.pool_v4, now_ns, holder)?
         };
@@ -2313,7 +2351,6 @@ impl Nat64State {
         )?;
         // #14367 Check C: refuse if interface registry owns this identity.
         // Prefer explicit caller handle; fall back to build-synced prefix fields.
-        let eff_iface = iface_allocs.or(prefix.iface_allocs.as_deref());
         if let Some(ia) = eff_iface {
             let eff_owners = prefix.iface_overlap_owners.as_deref().or(prefix.overlap_owners.as_deref());
             crate::nat::nat64_refuse_if_interface_owns(

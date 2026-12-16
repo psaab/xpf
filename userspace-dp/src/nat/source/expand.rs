@@ -227,3 +227,104 @@ fn expand_pool_address_inner(
         }
     }
 }
+
+/// #20439: extract the `(network, directed_broadcast)` edge pair of an IPv4
+/// connected interface CIDR with prefix length in `1..=30` (mirroring Go's
+/// `ipv4ConnectedSubnetEdges` / `#19253`). Connected `/31` (RFC 3021), `/32`,
+/// `/0`, and IPv6 prefixes have no broadcast edge and return `None`.
+pub(crate) fn ipv4_connected_subnet_edges(cidr: &str) -> Option<(Ipv4Addr, Ipv4Addr)> {
+    let (addr_part, mask_part) = cidr.trim().split_once('/')?;
+    let Ok(IpAddr::V4(ip)) = addr_part.parse::<IpAddr>() else {
+        return None;
+    };
+    let prefix_len = parse_canonical_prefix_len(mask_part, 32)?;
+    if prefix_len == 0 || prefix_len >= 31 {
+        return None;
+    }
+    let host_bits = 32 - prefix_len;
+    let mask = !0u32 << host_bits;
+    let net = u32::from(ip) & mask;
+    let bcast = net | !mask;
+    Some((Ipv4Addr::from(net), Ipv4Addr::from(bcast)))
+}
+
+/// #20439: prune IPv4 SNAT pool members that equal the network or directed-
+/// broadcast address of a connected IPv4 `/1..=30` subnet on an egress
+/// interface matching `rule`'s egress scope (`to_zone`, `to_interface`,
+/// `pool_routing_instance`/`to_routing_instance`).
+///
+/// Matches `#19253` (`pruneProxyARPConnectedSubnetEdges`): carved sub-block
+/// edges inside a connected subnet and routed non-connected pool edges are
+/// valid unicast hosts and are NEVER pruned. Emits an operator diagnostic when
+/// any connected-subnet edge is encountered; deterministic CGNAT pools warn
+/// without shifting subscriber index arithmetic.
+pub(super) fn prune_connected_subnet_edges_for_rule(
+    rule: &mut SourceNatRule,
+    interfaces: &[crate::InterfaceSnapshot],
+    is_deterministic_v4: bool,
+) {
+    if interfaces.is_empty() || rule.pool_addresses_v4.is_empty() {
+        return;
+    }
+    let eff_egress_ri = if !rule.pool_routing_instance.is_empty() {
+        rule.pool_routing_instance.as_str()
+    } else {
+        rule.to_routing_instance.as_str()
+    };
+    let mut connected_edges: rustc_hash::FxHashSet<Ipv4Addr> = rustc_hash::FxHashSet::default();
+    for iface in interfaces {
+        if iface.admin_disabled {
+            continue;
+        }
+        if !rule.to_zone.is_empty()
+            && iface.zone != rule.to_zone
+            && iface.egress_zone != rule.to_zone
+        {
+            continue;
+        }
+        if !rule.to_interface.is_empty()
+            && iface.name != rule.to_interface
+            && iface.linux_name != rule.to_interface
+        {
+            continue;
+        }
+        if !eff_egress_ri.is_empty()
+            && !crate::nat::nat_ri_matches(eff_egress_ri, &iface.routing_instance)
+        {
+            continue;
+        }
+        for addr in &iface.addresses {
+            if let Some((net, bcast)) = ipv4_connected_subnet_edges(&addr.address) {
+                connected_edges.insert(net);
+                connected_edges.insert(bcast);
+            }
+        }
+    }
+    if connected_edges.is_empty() {
+        return;
+    }
+    let pruned: Vec<Ipv4Addr> = rule
+        .pool_addresses_v4
+        .iter()
+        .copied()
+        .filter(|ip| connected_edges.contains(ip))
+        .collect();
+    if pruned.is_empty() {
+        return;
+    }
+    if is_deterministic_v4 {
+        eprintln!(
+            "xpf-dp: warning: deterministic source-nat pool {:?} (rule {:?}) includes connected-subnet \
+             network/broadcast address(es) {:?} that proxy-ARP/announce prunes (#19253/#20439)",
+            rule.pool_name, rule.name, pruned
+        );
+        return;
+    }
+    eprintln!(
+        "xpf-dp: source-nat pool {:?} (rule {:?}) excluded connected-subnet network/broadcast \
+         address(es) {:?} to match #19253 proxy-ARP/announce eligibility (#20439)",
+        rule.pool_name, rule.name, pruned
+    );
+    rule.pool_addresses_v4
+        .retain(|ip| !connected_edges.contains(ip));
+}
