@@ -209,12 +209,17 @@ func nftTermICMPPredicates(term *config.FirewallFilterTerm, family string) (part
 // feed the refusal diagnostic (slog) ONLY — never the nft payload, whose
 // refusal statement is constant (see below).
 func unrepresentableFromLeaves(term *config.FirewallFilterTerm) []string {
-	if len(term.UnknownFrom) == 0 && len(term.ValuelessFrom) == 0 {
+	if term == nil {
 		return nil
 	}
-	leaves := make([]string, 0, len(term.UnknownFrom)+len(term.ValuelessFrom))
+	unsup := config.Lo0KernelUnsupportedMatchDimensions(term)
+	if len(term.UnknownFrom) == 0 && len(term.ValuelessFrom) == 0 && len(unsup) == 0 {
+		return nil
+	}
+	leaves := make([]string, 0, len(term.UnknownFrom)+len(term.ValuelessFrom)+len(unsup))
 	leaves = append(leaves, term.UnknownFrom...)
 	leaves = append(leaves, term.ValuelessFrom...)
+	leaves = append(leaves, unsup...)
 	return leaves
 }
 func lo0HasUnresolvedPrefixListRef(

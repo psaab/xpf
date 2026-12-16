@@ -421,5 +421,20 @@ func runUniformGatesFirewallNAT2(tree *ConfigTree, cfg *Config, opts compileOpts
 		}
 	}
 
+	// #19989: lo0 input filters carrying match criteria that the kernel
+	// nftables xpf_lo0 mirror cannot represent (packet-length, GeoIP country/ASN,
+	// dynamic-application, application-category, L2 fields) are refused
+	// atomically by both the netlink builder and text oracle rather than
+	// installing a widened rule. Strict on commit/commit-check; lenient on
+	// load/peer-sync (warn, #1960 no-brick; applyLo0Filter keeps prior-good state).
+	if err := validateLo0UnsupportedMatchStrict(cfg); err != nil {
+		if opts.lenientLo0UnsupportedMatch19989 {
+			cfg.Warnings = append(cfg.Warnings,
+				fmt.Sprintf("lo0 unsupported match filter (downgraded to warning on tolerant path; kernel xpf_lo0 will refuse install until repaired): %v", err))
+		} else {
+			return err
+		}
+	}
+
 	return nil
 }

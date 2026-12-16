@@ -1638,7 +1638,8 @@ type compileOpts struct {
 	// peer-sync warns (#1960 no-brick) while `applyLo0Filter` keeps its
 	// fail-closed refusal, cold-boot fence, and early input barrier until
 	// repaired.
-	lenientLo0IPv6Fragment19334 bool
+	lenientLo0IPv6Fragment19334     bool
+	lenientLo0UnsupportedMatch19989 bool
 	// lenientFlowServerTemplateRef (#2461) downgrades the per-flow-server
 	// NetFlow v9 / IPFIX template cross-reference gate
 	// (validateFlowServerTemplateReferencesStrict) from a hard compile
@@ -4260,6 +4261,7 @@ func lenientCompileOpts() (o compileOpts) {
 	o.lenientFirewallRefs = true
 	o.lenientLo0IPv4Fragment19333 = true
 	o.lenientLo0IPv6Fragment19334 = true
+	o.lenientLo0UnsupportedMatch19989 = true
 	o.lenientFlowServerTemplateRef = true
 	o.lenientSamplingInstanceConflicts = true
 	o.lenientSamplingInputRate = true

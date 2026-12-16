@@ -288,6 +288,7 @@ func toNftLo0Term(term *config.FirewallFilterTerm, pl map[string]*config.PrefixL
 		// the userspace snapshot so the netlink builder refuses the whole
 		// plan and retains prior-good state.
 		FromUnrepresentable: len(term.UnknownFrom) > 0 || len(term.ValuelessFrom) > 0 ||
+			len(config.Lo0KernelUnsupportedMatchDimensions(term)) > 0 ||
 			lo0HasUnresolvedPrefixListRef(term, pl) ||
 			term.UncoveredFamilyExcept16001 ||
 			(term.FlexMatch != nil && !config.FlexMatchValid(term.FlexMatch)) ||
