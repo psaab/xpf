@@ -289,13 +289,19 @@ func (d *DB) Close() error {
 	return nil
 }
 
-// Meta reports metadata for the opened database.
+// Meta reports metadata for the opened database. Build is left as zero
+// time.Time{} when BuildEpoch == 0 so callers never confuse an unset epoch with
+// 1970-01-01T00:00:00Z (#20435).
 func (d *DB) Meta() Meta {
+	var build time.Time
+	if d.meta.BuildEpoch > 0 {
+		build = time.Unix(int64(d.meta.BuildEpoch), 0).UTC()
+	}
 	return Meta{
 		Path:        d.path,
 		Type:        d.meta.DatabaseType,
 		Kind:        d.kind,
-		Build:       time.Unix(int64(d.meta.BuildEpoch), 0).UTC(),
+		Build:       build,
 		Nodes:       d.meta.NodeCount,
 		IPVersion:   d.meta.IPVersion,
 		Attribution: attributionFor(d.meta.DatabaseType),

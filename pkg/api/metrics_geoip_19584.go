@@ -11,7 +11,7 @@ import (
 func (c *xpfCollector) initGeoIPDescriptors() {
 	c.geoIPDBAgeSeconds = prometheus.NewDesc(
 		"xpf_geoip_db_age_seconds",
-		"Age in seconds since the loaded GeoIP database build timestamp, by database kind (country|asn) (#19584).",
+		"Age in seconds since the loaded GeoIP database build timestamp, by database kind (country|asn); omitted when no database is loaded or build timestamp is unset (#19584, #20435).",
 		[]string{"db"}, nil,
 	)
 	c.geoIPRecordsTotal = prometheus.NewDesc(
@@ -53,20 +53,22 @@ func (c *xpfCollector) emitGeoIPMetrics(ch chan<- prometheus.Metric) {
 	st := c.deps.geoIPStatusFn()
 	now := time.Now().UTC()
 
-	countryAge := 0.0
-	if st.CountryDB != nil && !st.CountryDB.Build.IsZero() {
-		if age := now.Sub(st.CountryDB.Build).Seconds(); age > 0 {
-			countryAge = age
+	// #20435: Only emit DB age when the corresponding DB is loaded with a
+	// valid non-zero build timestamp; do not misreport absent or epoch-0 DBs.
+	if st.CountryDB != nil && !st.CountryDB.Build.IsZero() && st.CountryDB.Build.Unix() > 0 {
+		countryAge := now.Sub(st.CountryDB.Build).Seconds()
+		if countryAge < 0 {
+			countryAge = 0
 		}
+		c.emitConstMetric(ch, c.geoIPDBAgeSeconds, prometheus.GaugeValue, countryAge, "country")
 	}
-	asnAge := 0.0
-	if st.ASNDB != nil && !st.ASNDB.Build.IsZero() {
-		if age := now.Sub(st.ASNDB.Build).Seconds(); age > 0 {
-			asnAge = age
+	if st.ASNDB != nil && !st.ASNDB.Build.IsZero() && st.ASNDB.Build.Unix() > 0 {
+		asnAge := now.Sub(st.ASNDB.Build).Seconds()
+		if asnAge < 0 {
+			asnAge = 0
 		}
+		c.emitConstMetric(ch, c.geoIPDBAgeSeconds, prometheus.GaugeValue, asnAge, "asn")
 	}
-	c.emitConstMetric(ch, c.geoIPDBAgeSeconds, prometheus.GaugeValue, countryAge, "country")
-	c.emitConstMetric(ch, c.geoIPDBAgeSeconds, prometheus.GaugeValue, asnAge, "asn")
 
 	c.emitConstMetric(ch, c.geoIPRecordsTotal, prometheus.GaugeValue, float64(st.NetsCountryV4), "country", "ipv4")
 	c.emitConstMetric(ch, c.geoIPRecordsTotal, prometheus.GaugeValue, float64(st.NetsCountryV6), "country", "ipv6")
