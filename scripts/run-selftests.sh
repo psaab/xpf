@@ -310,6 +310,7 @@ test/incus/test-wire-properties.sh
 test/incus/test-wire-properties-selftest.sh
 test/incus/cc-rollback-functional-selftest.sh
 test/incus/ipsec-content-change-10878-selftest.sh
+test/incus/t12-g2-9506-helpers.sh
 test/incus/test-ha-crash.sh
 test/incus/test-ha-crash-selftest.sh
 test/xsk-repro/selftest-probe-filter_6898.sh

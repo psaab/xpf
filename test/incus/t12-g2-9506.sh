@@ -16,6 +16,8 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+# shellcheck source=test/incus/t12-g2-9506-helpers.sh
+source "${SCRIPT_DIR}/t12-g2-9506-helpers.sh"
 
 MODE=live
 D11_REATTEST=0
@@ -2312,7 +2314,20 @@ PY
         node-0 node-1 "$parser_dir/ledger0.json" "$parser_dir/ledger1.json")"
     expect "D11 final parser rejects same node twice" "0" "$sn_final_ok"
     expect "D11 final parser node check rejects same node" "0" "$sn_final_nodes"
-    if [[ "$fail" == 0 && "$pass" == 105 ]]; then
+    # #20593: d11_process_metric_delta -1 sentinel must fail closed across nodes.
+    printf 'xpf_ipsec_capture_written_total{run_id="%s",generation="4",permit_epoch="7"} 0\n' "$d11_parser_run" >"$parser_dir/m-pre1.prom"
+    printf 'xpf_ipsec_capture_written_total{run_id="%s",generation="4",permit_epoch="7"} 1\n' "$d11_parser_run" >"$parser_dir/m-post1.prom"
+    printf 'xpf_ipsec_capture_consumed_total{run_id="%s",generation="4",permit_epoch="7"} 0\n' "$d11_parser_run" >>"$parser_dir/m-pre1.prom"
+    printf 'xpf_ipsec_capture_consumed_total{run_id="%s",generation="4",permit_epoch="7"} 5\n' "$d11_parser_run" >>"$parser_dir/m-post1.prom"
+    : >"$parser_dir/m-absent.prom"
+    m_w0="$(d11_process_metric_delta "$parser_dir/m-absent.prom" "$parser_dir/m-absent.prom" "$d11_parser_run" 4 7 xpf_ipsec_capture_written_total)"
+    m_w1="$(d11_process_metric_delta "$parser_dir/m-pre1.prom" "$parser_dir/m-post1.prom" "$d11_parser_run" 4 7 xpf_ipsec_capture_written_total)"
+    m_c0="$(d11_process_metric_delta "$parser_dir/m-absent.prom" "$parser_dir/m-absent.prom" "$d11_parser_run" 4 7 xpf_ipsec_capture_consumed_total)"
+    m_c1="$(d11_process_metric_delta "$parser_dir/m-pre1.prom" "$parser_dir/m-post1.prom" "$d11_parser_run" 4 7 xpf_ipsec_capture_consumed_total)"
+    expect "D11 node delta sum refuses (-1,+1) safety cancellation (#20593)" "-1" "$(d11_sum_node_deltas "$m_w0" "$m_w1")"
+    expect "D11 node delta sum refuses (-1,+5) consumed==4 cancellation (#20593)" "-1" "$(d11_sum_node_deltas "$m_c0" "$m_c1")"
+    expect "D11 node delta sum adds valid nonnegative node deltas (#20593)" "4" "$(d11_sum_node_deltas 2 2)"
+    if [[ "$fail" == 0 && "$pass" == 108 ]]; then
         echo "t12-g2-9506 selftest: $pass passed, $fail failed"
         exit 0
     fi
@@ -2646,45 +2661,8 @@ else:
 PY
 }
 
-d11_process_metric_delta() {
-    local before="$1" after="$2" run_id="$3" generation="$4" permit_epoch="$5" metric="$6"
-    python3 - "$before" "$after" "$run_id" "$generation" "$permit_epoch" "$metric" <<'PY'
-import re
-import sys
-
-before, after, run_id, generation, permit_epoch, metric = sys.argv[1:]
-want = {"run_id": run_id, "generation": generation, "permit_epoch": permit_epoch}
-def total(path):
-    value = 0.0
-    found = False
-    try:
-        text = open(path, encoding="utf-8").read()
-    except OSError:
-        return found, value
-    for line in text.splitlines():
-        match = re.match(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)\{([^}]*)\}\s+([-+0-9.eE]+)", line)
-        if not match or match.group(1) != metric:
-            continue
-        labels = dict(re.findall(r'([a-zA-Z_][a-zA-Z0-9_]*)="([^"]*)"', match.group(2)))
-        if set(labels) != set(want) or any(labels.get(k) != v for k, v in want.items()):
-            continue
-        try:
-            value += float(match.group(3))
-            found = True
-        except ValueError:
-            continue
-    return found, value
-b_found, b = total(before)
-a_found, a = total(after)
-if not a_found:
-    print(-1)
-else:
-    if not b_found:
-        b = 0.0
-    delta = a - b
-    print(int(delta) if delta >= 0 else -1)
-PY
-}
+# d11_process_metric_delta and d11_sum_node_deltas live in
+# test/incus/t12-g2-9506-helpers.sh (sourced at top of file).
 
 
 
@@ -2840,25 +2818,28 @@ run_d11_reattest() {
         [[ "$nodeid0" =~ ^[A-Za-z0-9_.-]+$ ]] || nodeid0=invalid-node-id
         [[ "$nodeid1" =~ ^[A-Za-z0-9_.-]+$ ]] || nodeid1=invalid-node-id
         [[ "$wouldpermit_count" =~ ^[0-9]+$ ]] || wouldpermit_count=0
-        local consumed_delta0 consumed_delta1 consumed_delta written_delta reinjected_delta
+        local consumed_delta0 consumed_delta1 consumed_delta written_delta0 written_delta1 written_delta
+        local reinjected_delta0 reinjected_delta1 reinjected_delta
         local late_delta0 late_delta1 late_delta timeout_delta0 timeout_delta1 timeout_delta
         local uncertain_delta0 uncertain_delta1 uncertain_delta
         consumed_delta0="$(d11_process_metric_delta "$pre_metrics0" "$post_metrics0" "$run0_ready" "$gen0_ready" "$go_epoch0_ready" xpf_ipsec_capture_consumed_total)"
         consumed_delta1="$(d11_process_metric_delta "$pre_metrics1" "$post_metrics1" "$run1_ready" "$gen1_ready" "$go_epoch1_ready" xpf_ipsec_capture_consumed_total)"
-        consumed_delta=$((consumed_delta0 + consumed_delta1))
+        consumed_delta="$(d11_sum_node_deltas "$consumed_delta0" "$consumed_delta1")"
         late_delta0="$(d11_process_metric_delta "$pre_metrics0" "$post_metrics0" "$run0_ready" "$gen0_ready" "$go_epoch0_ready" xpf_ipsec_capture_late_completions_total)"
         late_delta1="$(d11_process_metric_delta "$pre_metrics1" "$post_metrics1" "$run1_ready" "$gen1_ready" "$go_epoch1_ready" xpf_ipsec_capture_late_completions_total)"
-        late_delta=$((late_delta0 + late_delta1))
+        late_delta="$(d11_sum_node_deltas "$late_delta0" "$late_delta1")"
         timeout_delta0="$(d11_process_metric_delta "$pre_metrics0" "$post_metrics0" "$run0_ready" "$gen0_ready" "$go_epoch0_ready" xpf_ipsec_capture_timeouts_total)"
         timeout_delta1="$(d11_process_metric_delta "$pre_metrics1" "$post_metrics1" "$run1_ready" "$gen1_ready" "$go_epoch1_ready" xpf_ipsec_capture_timeouts_total)"
-        timeout_delta=$((timeout_delta0 + timeout_delta1))
+        timeout_delta="$(d11_sum_node_deltas "$timeout_delta0" "$timeout_delta1")"
         uncertain_delta0="$(d11_process_metric_delta "$pre_metrics0" "$post_metrics0" "$run0_ready" "$gen0_ready" "$go_epoch0_ready" xpf_ipsec_capture_uncertain_total)"
         uncertain_delta1="$(d11_process_metric_delta "$pre_metrics1" "$post_metrics1" "$run1_ready" "$gen1_ready" "$go_epoch1_ready" xpf_ipsec_capture_uncertain_total)"
-        uncertain_delta=$((uncertain_delta0 + uncertain_delta1))
-        written_delta=$(( $(d11_process_metric_delta "$pre_metrics0" "$post_metrics0" "$run0_ready" "$gen0_ready" "$go_epoch0_ready" xpf_ipsec_capture_written_total) +
-            $(d11_process_metric_delta "$pre_metrics1" "$post_metrics1" "$run1_ready" "$gen1_ready" "$go_epoch1_ready" xpf_ipsec_capture_written_total) ))
-        reinjected_delta=$(( $(d11_process_metric_delta "$pre_metrics0" "$post_metrics0" "$run0_ready" "$gen0_ready" "$go_epoch0_ready" xpf_ipsec_capture_reinjected_total) +
-            $(d11_process_metric_delta "$pre_metrics1" "$post_metrics1" "$run1_ready" "$gen1_ready" "$go_epoch1_ready" xpf_ipsec_capture_reinjected_total) ))
+        uncertain_delta="$(d11_sum_node_deltas "$uncertain_delta0" "$uncertain_delta1")"
+        written_delta0="$(d11_process_metric_delta "$pre_metrics0" "$post_metrics0" "$run0_ready" "$gen0_ready" "$go_epoch0_ready" xpf_ipsec_capture_written_total)"
+        written_delta1="$(d11_process_metric_delta "$pre_metrics1" "$post_metrics1" "$run1_ready" "$gen1_ready" "$go_epoch1_ready" xpf_ipsec_capture_written_total)"
+        written_delta="$(d11_sum_node_deltas "$written_delta0" "$written_delta1")"
+        reinjected_delta0="$(d11_process_metric_delta "$pre_metrics0" "$post_metrics0" "$run0_ready" "$gen0_ready" "$go_epoch0_ready" xpf_ipsec_capture_reinjected_total)"
+        reinjected_delta1="$(d11_process_metric_delta "$pre_metrics1" "$post_metrics1" "$run1_ready" "$gen1_ready" "$go_epoch1_ready" xpf_ipsec_capture_reinjected_total)"
+        reinjected_delta="$(d11_sum_node_deltas "$reinjected_delta0" "$reinjected_delta1")"
         terminal_ok=$((terminal0 == 1 && terminal1 == 1))
         local join_gate=0
         if [[ "$join_ok" == 1 && "$nodes_ok" == 1 && "$origin_ok" == 1 && "$rust_exact_ok" == 1 &&

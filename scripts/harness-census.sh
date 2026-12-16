@@ -160,6 +160,7 @@ test/incus/target-services.sh
 test/incus/ha-assurance-lib.sh
 test/incus/stress-failover-lib.sh
 test/incus/v6-na-recovery-lib-12495.sh
+test/incus/t12-g2-9506-helpers.sh
 "
 fi
 
