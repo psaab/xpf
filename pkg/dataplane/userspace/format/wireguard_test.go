@@ -343,3 +343,90 @@ func TestFormatWireguardPeerSessionDoesNotInheritTunnelHandshake20262(t *testing
 		}
 	})
 }
+
+// #20263: CLI drop totals and detail tables must account for every drop
+// counter Prometheus exports — including DecapDropsExpired, EncapDropsExpired,
+// HsRxUnderLoadNoMac2, and HsCookieReplyBudgetDrops — with exact agreement
+// between summary totals and detail row sums.
+func TestFormatWireguardAllDropCountersMatchSummaryAndDetail20263(t *testing.T) {
+	now := time.Unix(1_770_000_090, 0)
+	tun := userspace.WgTunnelStatus{
+		Tunnel:           "wg0",
+		TunnelEndpointID: 3,
+		ListenPort:       51820,
+		// Receive drops (11 fields, sum = 1+2+3+4+5+6+7+8+9+10+11 = 66)
+		DecapDropsMalformedHeader: 1,
+		DecapDropsUnknownSession:  2,
+		DecapDropsCounterCeiling:  3,
+		DecapDropsCrypto:          4,
+		DecapDropsReplay:          5,
+		DecapDropsAllowedIPs:      6,
+		DecapDropsMalformedInner:  7,
+		DecapDropsBuffer:          8,
+		RxUnsteeredTransportDrops: 9,
+		RxDegradedTransitDrops:    10,
+		DecapDropsExpired:         11,
+		// Transmit drops (6 fields, sum = 12+13+14+15+16+17 = 87)
+		EncapDropsNoSession:     12,
+		EncapDropsUnconfirmed:   13,
+		EncapDropsRekeyRequired: 14,
+		EncapMtuDrops:           15,
+		EncapDropsOther:         16,
+		EncapDropsExpired:       17,
+		// Handshake drops (12 fields, sum = 18..29 = 282)
+		HsRxDropsMac1Mismatch:       18,
+		HsRxDropsMalformed:          19,
+		HsRxDropsCrypto:             20,
+		HsRxDropsUnknownPeer:        21,
+		HsRxDropsStaleResponse:      22,
+		HsRxDropsIndexExhausted:     23,
+		HsRxDropsReplayedInit:       24,
+		HsRxUnderLoadNoMac2:         25,
+		HsRxUnderLoadAdmissionDrops: 26,
+		HsCookieReplyBudgetDrops:    27,
+		HsRxCookieUnsupported:       28,
+		RxUnknownType:               29,
+		// I/O errors (4 fields, sum = 30+31+32+33 = 126)
+		HsSendErrors:         30,
+		TransportSendErrors:  31,
+		TunWriteErrors:       32,
+		TunRxDropsNoEndpoint: 33,
+	}
+	st := userspace.ProcessStatus{WgTunnels: []userspace.WgTunnelStatus{tun}}
+
+	wantSummary := "Drops:              66 receive, 87 transmit, 282 handshake, 126 I/O errors"
+	if out := FormatWireguardStatus(st, false, now); !strings.Contains(out, wantSummary) {
+		t.Fatalf("summary drops mismatch:\nwant: %s\ngot:\n%s", wantSummary, out)
+	}
+
+	detail := FormatWireguardStatus(st, true, now)
+	if !strings.Contains(detail, wantSummary) {
+		t.Fatalf("detail drops summary mismatch:\nwant: %s\ngot:\n%s", wantSummary, detail)
+	}
+
+	rxIdx := strings.Index(detail, "Receive drops by reason:")
+	txIdx := strings.Index(detail, "Transmit drops by reason:")
+	hsIdx := strings.Index(detail, "Handshake drops by reason:")
+	ioIdx := strings.Index(detail, "I/O errors:")
+	if rxIdx < 0 || txIdx <= rxIdx || hsIdx <= txIdx || ioIdx <= hsIdx {
+		t.Fatalf("detail section ordering broken:\n%s", detail)
+	}
+	rxSec := detail[rxIdx:txIdx]
+	txSec := detail[txIdx:hsIdx]
+	hsSec := detail[hsIdx:ioIdx]
+
+	for _, check := range []struct {
+		name    string
+		section string
+		pattern string
+	}{
+		{"decap expired", rxSec, `(?m)^\s*expired\s+11\s*$`},
+		{"encap expired", txSec, `(?m)^\s*expired\s+17\s*$`},
+		{"under-load-no-mac2", hsSec, `(?m)^\s*under-load-no-mac2\s+25\s*$`},
+		{"cookie-reply-budget", hsSec, `(?m)^\s*cookie-reply-budget\s+27\s*$`},
+	} {
+		if !regexp.MustCompile(check.pattern).MatchString(check.section) {
+			t.Errorf("%s row missing in detail section:\n%s", check.name, check.section)
+		}
+	}
+}

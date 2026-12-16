@@ -72,20 +72,13 @@ func FormatWireguardStatus(status userspace.ProcessStatus, detail bool, now time
 			// duplicate row.
 			fmt.Fprintf(&b, "  Keepalives:         %d received\n", t.DecapKeepalives)
 		}
-		decapDrops := t.DecapDropsMalformedHeader + t.DecapDropsUnknownSession +
-			t.DecapDropsCounterCeiling + t.DecapDropsCrypto + t.DecapDropsReplay +
-			t.DecapDropsAllowedIPs + t.DecapDropsMalformedInner + t.DecapDropsBuffer +
-			t.RxUnsteeredTransportDrops + t.RxDegradedTransitDrops
-		encapDrops := t.EncapDropsNoSession + t.EncapDropsUnconfirmed +
-			t.EncapDropsRekeyRequired + t.EncapDropsOther + t.EncapMtuDrops
-		hsDrops := t.HsRxDropsMac1Mismatch + t.HsRxDropsMalformed + t.HsRxDropsCrypto +
-			t.HsRxDropsUnknownPeer + t.HsRxDropsStaleResponse + t.HsRxDropsIndexExhausted +
-			t.HsRxDropsReplayedInit + t.HsRxUnderLoadAdmissionDrops + t.HsRxCookieUnsupported +
-			t.RxUnknownType
-		ioErrors := t.HsSendErrors + t.TransportSendErrors + t.TunWriteErrors +
-			t.TunRxDropsNoEndpoint
+		rxDropRows := wgReceiveDropRows(t)
+		txDropRows := wgTransmitDropRows(t)
+		hsDropRows := wgHandshakeDropRows(t)
+		ioErrRows := wgIOErrorRows(t)
 		fmt.Fprintf(&b, "  Drops:              %d receive, %d transmit, %d handshake, %d I/O errors\n",
-			decapDrops, encapDrops, hsDrops, ioErrors)
+			sumWgReasonRows(rxDropRows), sumWgReasonRows(txDropRows),
+			sumWgReasonRows(hsDropRows), sumWgReasonRows(ioErrRows))
 		if !detail {
 			continue
 		}
@@ -111,46 +104,13 @@ func FormatWireguardStatus(status userspace.ProcessStatus, detail bool, now time
 			}
 		}
 		b.WriteString("  Receive drops by reason:\n")
-		writeWgReasonRows(&b, []wgReasonRow{
-			{"malformed-header", t.DecapDropsMalformedHeader},
-			{"unknown-session", t.DecapDropsUnknownSession},
-			{"counter-ceiling", t.DecapDropsCounterCeiling},
-			{"decrypt-failed", t.DecapDropsCrypto},
-			{"replay", t.DecapDropsReplay},
-			{"allowed-ips-violation", t.DecapDropsAllowedIPs},
-			{"malformed-inner", t.DecapDropsMalformedInner},
-			{"buffer", t.DecapDropsBuffer},
-			{"unsteered-port", t.RxUnsteeredTransportDrops},
-			{"degraded-transit", t.RxDegradedTransitDrops},
-		})
+		writeWgReasonRows(&b, rxDropRows)
 		b.WriteString("  Transmit drops by reason:\n")
-		writeWgReasonRows(&b, []wgReasonRow{
-			{"no-session", t.EncapDropsNoSession},
-			{"unconfirmed-session", t.EncapDropsUnconfirmed},
-			{"rekey-required", t.EncapDropsRekeyRequired},
-			{"mtu-exceeded", t.EncapMtuDrops},
-			{"other", t.EncapDropsOther},
-		})
+		writeWgReasonRows(&b, txDropRows)
 		b.WriteString("  Handshake drops by reason:\n")
-		writeWgReasonRows(&b, []wgReasonRow{
-			{"mac1-mismatch", t.HsRxDropsMac1Mismatch},
-			{"malformed", t.HsRxDropsMalformed},
-			{"crypto", t.HsRxDropsCrypto},
-			{"unknown-peer", t.HsRxDropsUnknownPeer},
-			{"stale-response", t.HsRxDropsStaleResponse},
-			{"index-exhausted", t.HsRxDropsIndexExhausted},
-			{"replayed-init", t.HsRxDropsReplayedInit},
-			{"under-load-admission", t.HsRxUnderLoadAdmissionDrops},
-			{"cookie-unsupported", t.HsRxCookieUnsupported},
-			{"unknown-type", t.RxUnknownType},
-		})
+		writeWgReasonRows(&b, hsDropRows)
 		b.WriteString("  I/O errors:\n")
-		writeWgReasonRows(&b, []wgReasonRow{
-			{"handshake-send", t.HsSendErrors},
-			{"transport-send", t.TransportSendErrors},
-			{"tun-write", t.TunWriteErrors},
-			{"tun-read-no-endpoint", t.TunRxDropsNoEndpoint},
-		})
+		writeWgReasonRows(&b, ioErrRows)
 		fmt.Fprintf(&b, "  Handshake activity: %d initiations created, %d build failures, %d requests armed\n",
 			t.HsInitiationsCreated, t.HsInitiationBuildFailures, t.HsRequestsArmed)
 		fmt.Fprintf(&b, "  Keepalives:         %d received\n", t.DecapKeepalives)
@@ -198,6 +158,78 @@ func renderWgPublicKey(hexKey string) string {
 type wgReasonRow struct {
 	reason string
 	count  uint64
+}
+
+// wgReceiveDropRows returns the single-source receive-drop inventory shared by
+// the CLI summary total and detail reason table, matching pkg/api Prometheus
+// decap drop reasons (#20263).
+func wgReceiveDropRows(t userspace.WgTunnelStatus) []wgReasonRow {
+	return []wgReasonRow{
+		{"malformed-header", t.DecapDropsMalformedHeader},
+		{"unknown-session", t.DecapDropsUnknownSession},
+		{"counter-ceiling", t.DecapDropsCounterCeiling},
+		{"decrypt-failed", t.DecapDropsCrypto},
+		{"replay", t.DecapDropsReplay},
+		{"allowed-ips-violation", t.DecapDropsAllowedIPs},
+		{"malformed-inner", t.DecapDropsMalformedInner},
+		{"buffer", t.DecapDropsBuffer},
+		{"unsteered-port", t.RxUnsteeredTransportDrops},
+		{"degraded-transit", t.RxDegradedTransitDrops},
+		{"expired", t.DecapDropsExpired},
+	}
+}
+
+// wgTransmitDropRows returns the single-source transmit-drop inventory shared
+// by the CLI summary total and detail reason table, matching pkg/api
+// Prometheus encap drop reasons (#20263).
+func wgTransmitDropRows(t userspace.WgTunnelStatus) []wgReasonRow {
+	return []wgReasonRow{
+		{"no-session", t.EncapDropsNoSession},
+		{"unconfirmed-session", t.EncapDropsUnconfirmed},
+		{"rekey-required", t.EncapDropsRekeyRequired},
+		{"mtu-exceeded", t.EncapMtuDrops},
+		{"other", t.EncapDropsOther},
+		{"expired", t.EncapDropsExpired},
+	}
+}
+
+// wgHandshakeDropRows returns the single-source handshake-drop inventory shared
+// by the CLI summary total and detail reason table, matching pkg/api
+// Prometheus handshake rx drop reasons (#20263).
+func wgHandshakeDropRows(t userspace.WgTunnelStatus) []wgReasonRow {
+	return []wgReasonRow{
+		{"mac1-mismatch", t.HsRxDropsMac1Mismatch},
+		{"malformed", t.HsRxDropsMalformed},
+		{"crypto", t.HsRxDropsCrypto},
+		{"unknown-peer", t.HsRxDropsUnknownPeer},
+		{"stale-response", t.HsRxDropsStaleResponse},
+		{"index-exhausted", t.HsRxDropsIndexExhausted},
+		{"replayed-init", t.HsRxDropsReplayedInit},
+		{"under-load-no-mac2", t.HsRxUnderLoadNoMac2},
+		{"under-load-admission", t.HsRxUnderLoadAdmissionDrops},
+		{"cookie-reply-budget", t.HsCookieReplyBudgetDrops},
+		{"cookie-unsupported", t.HsRxCookieUnsupported},
+		{"unknown-type", t.RxUnknownType},
+	}
+}
+
+// wgIOErrorRows returns the single-source I/O-error inventory shared by the
+// CLI summary total and detail reason table (#20263).
+func wgIOErrorRows(t userspace.WgTunnelStatus) []wgReasonRow {
+	return []wgReasonRow{
+		{"handshake-send", t.HsSendErrors},
+		{"transport-send", t.TransportSendErrors},
+		{"tun-write", t.TunWriteErrors},
+		{"tun-read-no-endpoint", t.TunRxDropsNoEndpoint},
+	}
+}
+
+func sumWgReasonRows(rows []wgReasonRow) uint64 {
+	var total uint64
+	for _, r := range rows {
+		total += r.count
+	}
+	return total
 }
 
 func writeWgReasonRows(b *strings.Builder, rows []wgReasonRow) {
