@@ -28,6 +28,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from newflow_ceiling_analyze import (  # noqa: E402
     INCONCLUSIVE,
     INVALID,
+    render,
     VALID,
     SnapshotError,
     analyze,
@@ -147,16 +148,14 @@ class AttributionNamesEverySaturatedSite(unittest.TestCase):
         self.assertEqual(a.verdict, VALID, a.reasons)
         self.assertEqual(a.new_flows_per_sec, 60_000.0)
         self.assertTrue(a.saturated)
-        # BOTH, not one.
+        # #20304: publish_shared_session is a live lock site; retired
+        # replicate_session_upsert fan-out is no longer in LOCK_SITES.
         self.assertIn("publish_shared_session", a.culprits)
-        self.assertIn("replicate_session_upsert", a.culprits)
+        self.assertNotIn("replicate_session_upsert", a.culprits)
         # And NAT must not be swept in with them — that is the whole #2852
         # Phase-2 question.
         self.assertNotIn("nat_allocator_flow_shard", a.culprits)
-        # Ratio-descending, so the reader sees the worse one first.
-        self.assertEqual(
-            a.culprits[:2], ["replicate_session_upsert", "publish_shared_session"]
-        )
+        self.assertEqual(a.culprits[:1], ["publish_shared_session"])
 
     def test_cold_sites_are_still_reported_with_their_ratios(self):
         """A site that did not saturate must still appear in the table.
@@ -189,11 +188,8 @@ class AttributionNamesEverySaturatedSite(unittest.TestCase):
                 "nat_allocator_flow_shard",
                 "nat_allocator_live_write",
                 "publish_shared_session",
-                "replicate_session_upsert",
-                # #9169: the fourth site. The claim this cell makes — a cold
-                # site stays in the table with its ratio, so "never blocked" is
-                # evidenced rather than inferred from an omission — is
-                # unchanged; the table it holds the analyzer to is not.
+                # #20304: retired `replicate_session_upsert` is omitted; the
+                # 4 live production lock sites stay in the table with ratios.
                 "event_stream_producer_seq",
             ],
         )
@@ -294,7 +290,6 @@ class AttributionNamesEverySaturatedSite(unittest.TestCase):
                     "nat_allocator_flow_shard",
                     "nat_allocator_live_write",
                     "publish_shared_session",
-                    "replicate_session_upsert",
                 ]
             ),
         )
@@ -543,6 +538,38 @@ class QueueDepthIsItsOwnFinding(unittest.TestCase):
             ),
         )
         self.assertAlmostEqual(a.replication_fanout, 6.0)
+
+    def test_zero_replication_snapshot_omits_retired_site_20304(self):
+        """#20304: current production builds perform zero eager replication
+        fan-out; the analyzer must report VALID, omit the retired
+        replicate_session_upsert site from sites/render, leave
+        replication_fanout as None, and attribute live publish contention.
+        """
+        a = analyze(
+            snap(0.0, workers=six_even_workers(0)),
+            snap(
+                10.0,
+                allocations=200_000,
+                nat_acq=400_000,
+                nat_blocked=4_000,
+                pub_acq=600_000,
+                pub_blocked=180_000,  # 30%
+                rep_upserts=0,
+                rep_enqueued=0,
+                rep_blocked=0,
+                es_acq=400_000,
+                es_blocked=2_000,
+                workers=six_even_workers(200_000),
+            ),
+        )
+        self.assertEqual(a.verdict, VALID, a.reasons)
+        self.assertIsNone(a.replication_fanout)
+        self.assertIsNone(a.replication_queue_depth_mean)
+        self.assertNotIn("replicate_session_upsert", [s.name for s in a.sites])
+        self.assertEqual(a.culprits, ["publish_shared_session"])
+        rendered = render(a)
+        self.assertNotIn("replicate_session_upsert", rendered)
+        self.assertNotIn("live-sibling fan-out", rendered)
 
 
 class ValidityGates(unittest.TestCase):

@@ -313,7 +313,7 @@ harness's own header warns about.
 | Site | This harness |
 |---|---|
 | NAT allocator flow shards + `live` RwLock | **attributed as two sites** (`nat_allocator_flow_shard`, `nat_allocator_live_write`; the pool path is the driven path; the legacy summed pair never votes) |
-| `replicate_session_upsert` fan-out | **attributed** (`session_replication_upserts_total`) |
+| `replicate_session_upsert` fan-out | **retired (#18792 P4 / #20304)** — production uses lazy materialization from `ShardedSharedSessions`, so `session_replication_*` counters stay 0 and the analyzer omits this site |
 | `publish_shared_session` | **attributed** (`shared_session_publishes_total`) |
 | `publish_live_session_entry` (up to 6 serial `bpf()` per install) | not attributed — no per-syscall counter |
 | `remove_shared_session` (3 nested map mutexes) | not attributed — it is on the CLOSE path, and the sweep drives opens |
@@ -528,15 +528,18 @@ Per cell, under `artifacts/newflow-ceiling/<UTC>/rate-<N>/`:
 2. `analysis.json` shows a non-zero `new_flows_per_sec` derived from a
    non-zero pool-allocation delta (proving the pool-mode SNAT rule was
    actually in effect and actually carried the traffic).
-3. `replication_queue_depth_mean` is present and is what any backlog culprit
-   rests on. `replication_queue_depth_max_lifetime` is context only; if it is
-   high but the mean is low, the peak predates this cell and says nothing
-   about it (`replication_queue_depth_new_record` tells you whether this
-   window set the record).
+3. `publish_shared_session` reports live acquisitions (`acquisitions_delta > 0`)
+   in `analysis.json` (proving the shared-table publish leg ran on the new-flow
+   path). Legacy `replication_queue_depth_mean` and `replication_fanout` are
+   `null` on post-`#18792` P4 builds because eager per-flow worker fan-out was
+   retired (`#20304`); they are populated only when analyzing historical
+   pre-`#18792` snapshots.
 4. `active_workers >= 3` and `max_worker_share <= 0.60` (proving the
    cross-worker path was genuinely exercised).
-5. `replication_fanout` reports the live sibling count (equal to the configured
-   worker count for this all-live run).
+5. `sites` in `analysis.json` covers all four active production lock sites
+   (`nat_allocator_flow_shard`, `nat_allocator_live_write`,
+   `publish_shared_session`, `event_stream_producer_seq`), with no retired
+   `replicate_session_upsert` site.
 6. `accept_ratio >= 0.95` against the REQUESTED rate (not the achieved one —
    achieved/achieved is ~1 by construction and gates nothing).
 7. `generator.json` accounts for every attempt:

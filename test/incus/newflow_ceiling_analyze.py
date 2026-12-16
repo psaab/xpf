@@ -156,12 +156,10 @@ LOCK_SITES = (
         "publish.lock_contended_total",
         "publish.lock_acquisitions_total",
     ),
-    (
-        "replicate_session_upsert",
-        "replicate.lock_contended_total",
-        "replicate.enqueued_total",
-    ),
-    # #9169 — the FOURTH site. Every session delta (Open as well as Close)
+    # #20304: `replicate_session_upsert` eager worker fan-out was retired by
+    # #18792 P4 (lazy materialization from `ShardedSharedSessions`), so its
+    # counters remain 0 in production and it is no longer an active lock site.
+    # #9169 — the FOURTH live site. Every session delta (Open as well as Close)
     # allocates its wire sequence number and encodes its frame inside the
     # helper's process-global `producer_seq_lock`: #3878 F-152 requires the
     # allocation and the channel enqueue to be atomic together, so the encode
@@ -775,23 +773,24 @@ def render(a: Analysis) -> str:
         lines.append(
             f"  {s.name:<26} {s.contended_delta:>12} / {s.acquisitions_delta:<14} {ratio}{flag}"
         )
-    mean = (
-        "n/a"
-        if a.replication_queue_depth_mean is None
-        else f"{a.replication_queue_depth_mean:.1f}"
-    )
-    lines.append(f"  replication queue depth, WINDOW MEAN: {mean}   <- the verdict input")
-    record = " (new record set this window)" if a.replication_queue_depth_new_record else ""
-    lines.append(
-        f"  replication queue depth, process-lifetime high-water: "
-        f"{a.replication_queue_depth_max_lifetime}{record}"
-    )
-    lines.append(
-        "    ^ operator context only — a lifetime max cannot be differenced "
-        "and never gates a culprit"
-    )
-    if a.replication_fanout is not None:
-        lines.append(f"  live-sibling fan-out (enqueued/upserts): {a.replication_fanout:.2f}")
+    if a.replication_queue_depth_mean is not None or a.replication_fanout is not None:
+        mean = (
+            "n/a"
+            if a.replication_queue_depth_mean is None
+            else f"{a.replication_queue_depth_mean:.1f}"
+        )
+        lines.append(f"  replication queue depth, WINDOW MEAN: {mean}   <- the verdict input")
+        record = " (new record set this window)" if a.replication_queue_depth_new_record else ""
+        lines.append(
+            f"  replication queue depth, process-lifetime high-water: "
+            f"{a.replication_queue_depth_max_lifetime}{record}"
+        )
+        lines.append(
+            "    ^ operator context only — a lifetime max cannot be differenced "
+            "and never gates a culprit"
+        )
+        if a.replication_fanout is not None:
+            lines.append(f"  live-sibling fan-out (enqueued/upserts): {a.replication_fanout:.2f}")
     lines.append("")
     if a.culprits:
         lines.append("saturated: " + ", ".join(a.culprits))

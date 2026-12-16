@@ -601,6 +601,10 @@ pub(in crate::afxdp) fn fan_out_handshake_relays(
     scratch.clear();
 }
 
+/// #20304: retired from production by `#18792` P4 (lazy materialization from
+/// `ShardedSharedSessions` replaced eager worker `UpsertSynced` fan-out).
+/// Kept `#[cfg(test)]` solely for historical contention and queue-shed unit tests.
+#[cfg(test)]
 pub(in crate::afxdp) fn replicate_session_upsert(worker_commands: &[Arc<crate::afxdp::WorkerCommandQueue>],
 worker_command_queues: &WorkerCommandQueues,
 entry: &SyncedSessionEntry,) {
