@@ -43,32 +43,27 @@ type l2Sender struct {
 	closeOnce sync.Once
 }
 
-// newL2Sender opens an AF_PACKET/SOCK_RAW TX socket bound to the relay
+// l2TxProtocol is the protocol argument for the DHCP relay TX-only AF_PACKET
+// socket (#20562, mirroring pkg/lldp txProtocol #15235). Passing 0 and omitting
+// Bind prevents the kernel from registering an unread IPv4 packet tap that
+// clones every ingress IPv4 frame on the interface into a never-drained receive
+// queue; sendReply passes explicit Protocol (ETH_P_IP) and Ifindex on every
+// Sendto call.
+const l2TxProtocol = 0
+
+// newL2Sender opens an AF_PACKET/SOCK_RAW TX-only socket for the relay
 // interface. Open is fail-soft for the caller: any error (including EPERM when
 // CAP_NET_RAW is absent) is returned so the caller records a nil sender and
 // every flag-clear reply takes the broadcast fallback instead of failing the
-// relay. The socket protocol is ETH_P_IP because we send fully-formed IPv4
-// frames; the bound interface scopes egress.
+// relay.
 func newL2Sender(ifaceName string) (*l2Sender, error) {
 	iface, err := net.InterfaceByName(ifaceName)
 	if err != nil {
 		return nil, fmt.Errorf("interface lookup: %w", err)
 	}
-	fd, err := linuxsock.Socket(unix.AF_PACKET, unix.SOCK_RAW, int(htonsLocal(unix.ETH_P_IP)))
+	fd, err := linuxsock.Socket(unix.AF_PACKET, unix.SOCK_RAW, l2TxProtocol)
 	if err != nil {
 		return nil, fmt.Errorf("raw socket: %w", err)
-	}
-	// Bind to the interface so the kernel scopes the socket to this netdev.
-	// Binding is not strictly required for Sendto (which carries the ifindex),
-	// but it matches the lldp.go precedent and rejects an obviously wrong fd
-	// early.
-	ll := unix.SockaddrLinklayer{
-		Protocol: htonsLocal(unix.ETH_P_IP),
-		Ifindex:  iface.Index,
-	}
-	if err := unix.Bind(fd, &ll); err != nil {
-		unix.Close(fd)
-		return nil, fmt.Errorf("bind: %w", err)
 	}
 	return &l2Sender{
 		fd:        fd,
