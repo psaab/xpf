@@ -164,24 +164,9 @@ func classOfServiceClassifierQueueWarnings(cos *ClassOfServiceConfig, ifaceName 
 		return nil
 	}
 
-	// Queues this unit materializes: the DEFINED forwarding-classes named by
-	// its scheduler-map, else the synthetic best-effort queue 0 when the
-	// scheduler-map resolves to nothing.
-	matQueues := map[int]bool{}
-	schedMapResolved := false
-	if unit.SchedulerMap != "" {
-		if sm := cos.SchedulerMaps[unit.SchedulerMap]; sm != nil {
-			for className := range sm.Entries {
-				if fc := cos.ForwardingClasses[className]; fc != nil {
-					matQueues[fc.Queue] = true
-					schedMapResolved = true
-				}
-			}
-		}
-	}
-	if !schedMapResolved {
-		matQueues = map[int]bool{0: true}
-	}
+	// Queues and forwarding classes that contribute to the admission gate,
+	// mirroring forwarding_build/cos.rs::build_cos_iface_config (#19310, #20222).
+	matQueues, matClasses, schedMapResolved := classOfServiceAdmissionIdentity(cos, unit)
 
 	// Partition the classifier's referenced forwarding-classes into
 	// materialized-queue hits vs blackholed (DEFINED class, unmaterialized
@@ -227,26 +212,27 @@ func classOfServiceClassifierQueueWarnings(cos *ClassOfServiceConfig, ifaceName 
 		}
 	}
 
-	// A rewrite rule targeting a materialized class also admits the interface.
+	// A rewrite rule targeting a materialized class NAME also admits the
+	// interface (mirroring cos.rs dscp_rewrite_targets_iface_class, #20222).
 	rewriteHit := false
 	var rewriteMisses map[string]int
 	if rewriteRule != nil {
 		for _, e := range rewriteRule.Entries {
-			if e == nil {
+			if e == nil || e.ForwardingClass == "" {
+				continue
+			}
+			if matClasses[e.ForwardingClass] {
+				rewriteHit = true
 				continue
 			}
 			fc := cos.ForwardingClasses[e.ForwardingClass]
 			if fc == nil {
 				continue
 			}
-			if matQueues[fc.Queue] {
-				rewriteHit = true
-			} else {
-				if rewriteMisses == nil {
-					rewriteMisses = make(map[string]int)
-				}
-				rewriteMisses[e.ForwardingClass] = fc.Queue
+			if rewriteMisses == nil {
+				rewriteMisses = make(map[string]int)
 			}
+			rewriteMisses[e.ForwardingClass] = fc.Queue
 		}
 	}
 
@@ -314,47 +300,91 @@ func classOfServiceMaterializedForwardingClasses(cos *ClassOfServiceConfig, unit
 	return matClasses, len(matClasses) > 0
 }
 
+// classOfServiceAdmissionIdentity mirrors forwarding_build/cos.rs::build_cos_iface_config
+// (#19310, #20222) for the admission gate's `(iface_queue_ids, iface_classes)` pair:
+//   - when the unit's scheduler-map resolves to at least one defined forwarding
+//     class, matQueues holds those classes' queue IDs and matClasses holds
+//     those class names;
+//   - otherwise (no usable scheduler-map), the unit models the synthetic
+//     `best-effort` queue: matClasses is `{"best-effort"}`, and matQueues
+//     contains `best-effort`'s global queue ID ONLY when `"best-effort"` is
+//     defined globally and no other forwarding-class shares that queue ID.
+func classOfServiceAdmissionIdentity(cos *ClassOfServiceConfig, unit *CoSInterfaceUnit) (matQueues map[int]bool, matClasses map[string]bool, schedMapResolved bool) {
+	matQueues = map[int]bool{}
+	matClasses = map[string]bool{}
+	if cos == nil || unit == nil {
+		return matQueues, matClasses, false
+	}
+	if unit.SchedulerMap != "" {
+		if sm := cos.SchedulerMaps[unit.SchedulerMap]; sm != nil {
+			for className := range sm.Entries {
+				if fc := cos.ForwardingClasses[className]; fc != nil {
+					matQueues[fc.Queue] = true
+					matClasses[className] = true
+					schedMapResolved = true
+				}
+			}
+		}
+	}
+	if schedMapResolved {
+		return matQueues, matClasses, true
+	}
+	matClasses["best-effort"] = true
+	if be := cos.ForwardingClasses["best-effort"]; be != nil {
+		collides := false
+		for name, other := range cos.ForwardingClasses {
+			if name != "best-effort" && other != nil && other.Queue == be.Queue {
+				collides = true
+				break
+			}
+		}
+		if !collides {
+			matQueues[be.Queue] = true
+		}
+	}
+	return matQueues, matClasses, false
+}
+
 // classOfServiceUnitHasRuntime mirrors the CoS admission gate in
-// build_cos_iface_config. A filter alone does not create a CoS runtime.
+// build_cos_iface_config (#19310, #20222). A filter alone does not create a
+// CoS runtime.
 func classOfServiceUnitHasRuntime(cos *ClassOfServiceConfig, unit *CoSInterfaceUnit) bool {
 	if cos == nil || unit == nil {
 		return false
 	}
-	_, schedulerMapResolved := classOfServiceMaterializedForwardingClasses(cos, unit)
+	matQueues, matClasses, schedulerMapResolved := classOfServiceAdmissionIdentity(cos, unit)
 	if schedulerMapResolved || unit.ShapingRateBytes > 0 {
 		return true
 	}
 
-	// Without a usable scheduler-map, the dataplane's pre-admission candidate
-	// queue set is the synthetic queue 0.
-	classTargetsDefaultQueue := func(className string) bool {
+	classTargetsAdmittedQueue := func(className string) bool {
 		fc := cos.ForwardingClasses[className]
-		return fc != nil && fc.Queue == 0
+		return fc != nil && matQueues[fc.Queue]
 	}
 	if classifier := cos.DSCPClassifiers[unit.DSCPClassifier]; classifier != nil {
 		for _, entry := range classifier.Entries {
-			if entry != nil && classTargetsDefaultQueue(entry.ForwardingClass) {
+			if entry != nil && classTargetsAdmittedQueue(entry.ForwardingClass) {
 				return true
 			}
 		}
 	}
 	if classifier := cos.IEEE8021Classifiers[unit.IEEE8021Classifier]; classifier != nil {
 		for _, entry := range classifier.Entries {
-			if entry != nil && classTargetsDefaultQueue(entry.ForwardingClass) {
+			if entry != nil && classTargetsAdmittedQueue(entry.ForwardingClass) {
 				return true
 			}
 		}
 	}
 	if classifier := cos.INetPrecedenceClassifierDefs[unit.INetPrecedenceClassifier]; classifier != nil {
 		for _, entry := range classifier.Entries {
-			if entry != nil && classTargetsDefaultQueue(entry.ForwardingClass) {
+			if entry != nil && classTargetsAdmittedQueue(entry.ForwardingClass) {
 				return true
 			}
 		}
 	}
 	if rewrite := cos.DSCPRewriteRules[unit.DSCPRewriteRule]; rewrite != nil {
 		for _, entry := range rewrite.Entries {
-			if entry != nil && entry.ForwardingClass == "best-effort" {
+			if entry != nil && matClasses[entry.ForwardingClass] {
 				return true
 			}
 		}
