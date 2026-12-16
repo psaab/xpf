@@ -108,6 +108,13 @@ func (m *Manager) UpdateRGsActive(updates []dataplane.RGActiveUpdate) error {
 	if anyTransition {
 		m.haWatchdogIntentGen.Add(1)
 	}
+	// #20178: once this node becomes forwarding-active (master) for any RG,
+	// standby-era PBA imports are no longer authoritative; clear the cached
+	// standby snapshot immediately so a later helper crash/restart never
+	// replays old subscriber leases into a fresh empty allocator grid.
+	if m.hasActiveRGMasterLocked() {
+		m.clearStandbyPBASyncCacheLocked()
+	}
 	// Keep the degraded path suppressed until the matching snapshot is ready.
 	m.publishHAWatchdogSnapshotLocked()
 	finishPendingDemotions()

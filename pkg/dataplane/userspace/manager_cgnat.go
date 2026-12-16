@@ -101,6 +101,11 @@ func (m *Manager) PBAImportSyncLeasesAt(records []PBABlockSyncWire, receivedAt t
 	defer m.pbaSyncMu.Unlock()
 
 	m.mu.Lock()
+	if m.hasActiveRGMasterLocked() {
+		m.clearStandbyPBASyncCacheLocked()
+		m.mu.Unlock()
+		return 0, nil
+	}
 	now := m.nowTime()
 	if receivedAt.IsZero() {
 		receivedAt = now
@@ -143,6 +148,10 @@ func (m *Manager) PBAImportSyncLeasesAt(records []PBABlockSyncWire, receivedAt t
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.pbaSyncImportInFlight = false
+	if m.hasActiveRGMasterLocked() {
+		m.clearStandbyPBASyncCacheLocked()
+		return 0, nil
+	}
 	if err != nil {
 		if m.pbaSyncSeq == startSeq && m.pbaSyncHasSnapshot {
 			m.pbaSyncPending = true
@@ -180,7 +189,9 @@ func (m *Manager) sendPBASyncImportOffLock(
 	for start := 0; start < len(records); start += pbaSyncImportBatchSize {
 		if start > 0 {
 			m.mu.Lock()
-			valid := m.proc != nil && m.procGen == startProcGen && m.generation == startConfigGen && m.pbaSyncSeq == startSeq && m.cfg.ControlSocket == controlSocket
+			valid := m.proc != nil && !m.hasActiveRGMasterLocked() &&
+				m.procGen == startProcGen && m.generation == startConfigGen &&
+				m.pbaSyncSeq == startSeq && m.cfg.ControlSocket == controlSocket
 			m.mu.Unlock()
 			if !valid {
 				return total, errors.New("pba sync import helper/config generation changed mid-batch")
@@ -275,16 +286,84 @@ func ageCachedPBALeases(records []PBABlockSyncWire, elapsed time.Duration) []PBA
 	return aged
 }
 
+// hasActiveRGMasterLocked reports whether this node is currently forwarding-
+// active (master) for data-plane forwarding (#20178). In split-RG clusters
+// where RG 0 (RE/control) is active on this node while data RGs (RG > 0) are
+// standby, standby PBA sync MUST stay active so failover stays hitless: when
+// data RGs exist (either in config or m.haGroups), gate strictly on
+// hasActiveDataRGLocked(); fall back to RG 0 only when no data RGs exist.
+// Caller holds m.mu.
+func (m *Manager) hasActiveRGMasterLocked() bool {
+	hasDataRG := m.configHasDataRGLocked()
+	if !hasDataRG {
+		for _, g := range m.haGroups {
+			if g.RGID > 0 {
+				hasDataRG = true
+				break
+			}
+		}
+	}
+	if hasDataRG {
+		return m.hasActiveDataRGLocked()
+	}
+	for _, g := range m.haGroups {
+		if g.Active {
+			return true
+		}
+	}
+	return false
+}
+
+// clearStandbyPBASyncCacheLocked discards any standby-era cached PBA block
+// leases so a helper crash/restart after RG promotion never replays stale
+// subscriber ownership into a fresh empty allocator grid (#20178).
+// Caller holds m.mu.
+func (m *Manager) clearStandbyPBASyncCacheLocked() {
+	if !m.pbaSyncHasSnapshot && !m.pbaSyncPending && len(m.lastPBASyncLeases) == 0 {
+		return
+	}
+	m.lastPBASyncLeases = nil
+	m.lastPBASyncAt = time.Time{}
+	m.pbaSyncHasSnapshot = false
+	m.pbaSyncPending = false
+	m.pbaSyncSeq++
+}
+
+// armPBASyncReplayOnBringUpLocked arms post-snapshot PBA replay on helper
+// bring-up only while this node is still standby (not active master of any RG).
+// If the node has already promoted, stale standby leases are discarded (#20178).
+// Caller holds m.mu.
+func (m *Manager) armPBASyncReplayOnBringUpLocked() {
+	if !m.pbaSyncHasSnapshot {
+		return
+	}
+	if m.hasActiveRGMasterLocked() {
+		m.clearStandbyPBASyncCacheLocked()
+		return
+	}
+	m.pbaSyncPending = true
+}
+
 // replayCachedPBALeasesLocked replays the cached authoritative HA PBA lease
 // snapshot (including an authoritative empty flush, #19745) after a transient
 // RPC failure or helper respawn once the config snapshot has been published
 // (#19581). Relative durations are aged by elapsed residence time (#19746).
 func (m *Manager) replayCachedPBALeasesLocked() {
-	if m.proc == nil || m.pbaSyncImportInFlight {
+	if m.proc == nil {
+		return
+	}
+	if m.hasActiveRGMasterLocked() {
+		m.clearStandbyPBASyncCacheLocked()
+		return
+	}
+	if m.pbaSyncImportInFlight {
 		return
 	}
 	if !m.pbaSyncHasSnapshot {
 		m.pbaSyncPending = false
+		return
+	}
+	if m.lastSnapshot != nil && m.publishedSnapshot == 0 {
 		return
 	}
 	var elapsed time.Duration

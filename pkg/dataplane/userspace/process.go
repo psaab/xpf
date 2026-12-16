@@ -610,9 +610,7 @@ func (m *Manager) ensureProcessLocked(cfg config.UserspaceConfig) (retErr error)
 					m.replayCachedLBLocked()
 				}
 				m.replayTailscaleStateLocked()
-				if m.pbaSyncHasSnapshot {
-					m.pbaSyncPending = true
-				}
+				m.armPBASyncReplayOnBringUpLocked()
 				// Arm deferred EVPN replay on helper restart (#20165): do NOT replay
 				// before apply_snapshot installs L2 bridge domains, or sync_evpn_fdb
 				// skips every unknown domain, stores an empty live map, and clears
