@@ -265,18 +265,24 @@ func listenUDP(b ListenBinding) (*net.UDPConn, error) {
 	if network == "" {
 		network = "udp"
 	}
-	lc := net.ListenConfig{}
-	if b.Device != "" {
-		dev := b.Device
-		lc.Control = func(_, _ string, c syscall.RawConn) error {
+	dev := b.Device
+	reqNet := network
+	lc := net.ListenConfig{
+		Control: func(actualNet, _ string, c syscall.RawConn) error {
 			var sockErr error
 			if err := c.Control(func(fd uintptr) {
-				sockErr = syscall.SetsockoptString(int(fd), syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE, dev)
+				if dev != "" {
+					if err := syscall.SetsockoptString(int(fd), syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE, dev); err != nil {
+						sockErr = err
+						return
+					}
+				}
+				sockErr = armPktinfoControl(fd, actualNet, reqNet)
 			}); err != nil {
 				return err
 			}
 			return sockErr
-		}
+		},
 	}
 	pc, err := lc.ListenPacket(context.Background(), network, b.Address)
 	if err != nil {
@@ -346,8 +352,10 @@ func (l *Listener) serveConn(ctx context.Context, conn *net.UDPConn, ifID uint16
 	}()
 	// Buffer > MaxMessage so oversized packets are detected as MALFORMED_REQUEST.
 	buf := make([]byte, MaxMessage+64)
+	oob := make([]byte, 256)
+	rawConn, _ := conn.SyscallConn()
 	for {
-		n, src, err := conn.ReadFromUDPAddrPort(buf)
+		n, oobn, _, src, err := conn.ReadMsgUDPAddrPort(buf, oob)
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
@@ -358,9 +366,30 @@ func (l *Listener) serveConn(ctx context.Context, conn *net.UDPConn, ifID uint16
 		now := l.nowFn()
 		resp := l.server.Handle(now, pkt, src, ifID)
 		if len(resp) > 0 {
-			_, _ = conn.WriteToUDPAddrPort(resp, src)
+			ingress := parsePktinfo(oob[:oobn])
+			pinEgress := !isUserspaceReinjectTUN(rawConn, ingress.ifindex)
+			_ = writePCPReply(conn, resp, src, ingress, pinEgress)
 		}
 	}
+}
+
+// writePCPReply sends a PCP response preserving the queried local destination
+// IP via IP_PKTINFO / IPV6_PKTINFO. When egress interface pinning fails (e.g.
+// ENETUNREACH on asymmetric routing inside a listen-vrf), it retries once with
+// pinEgress=false so the VIP source IP stays pinned without constraining the
+// egress interface (#20014).
+func writePCPReply(conn *net.UDPConn, resp []byte, src netip.AddrPort, ingress pktinfo, pinEgress bool) error {
+	if replyOOB := ingress.replyOOB(pinEgress); len(replyOOB) > 0 {
+		_, _, err := conn.WriteMsgUDPAddrPort(resp, replyOOB, src)
+		if err != nil && pinEgress {
+			if fallbackOOB := ingress.replyOOB(false); len(fallbackOOB) > 0 {
+				_, _, err = conn.WriteMsgUDPAddrPort(resp, fallbackOOB, src)
+			}
+		}
+		return err
+	}
+	_, err := conn.WriteToUDPAddrPort(resp, src)
+	return err
 }
 
 // Close stops all goroutines and closes every bound UDP socket.
