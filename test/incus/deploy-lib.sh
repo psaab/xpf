@@ -2428,14 +2428,19 @@ deploy_select_deb_for_checkout() {
 		return 1
 	fi
 	local deb ver exact="" best_bump="" best_bump_ver=""
-	local stale_stock=0 older_non_stock=0 stale_helper_stamp=0 cmp_rc=0
+	local stale_stock=0 older_non_stock=0 stale_helper_stamp=0 dirty_stock=0 cmp_rc=0
 	local cand_stamp="" stamp_rc=0
 
-	# Pass 1: exact stock-version match.
+	# Pass 1: exact stock-version match (#20254: refuse .dirty reuse unless
+	# explicitly verified fresh by deploy_select_deb via XPF_DEPLOY_ALLOW_DIRTY_EXACT=1).
 	for deb in "$dir"/xpf_*.deb; do
 		[[ -f "$deb" ]] || continue
 		ver=$(deploy_deb_filename_version "$deb") || continue
 		if [[ "$ver" == "$stock" ]]; then
+			if [[ "$stock" == *.dirty && "${XPF_DEPLOY_ALLOW_DIRTY_EXACT:-0}" != "1" ]]; then
+				dirty_stock=$((dirty_stock + 1))
+				continue
+			fi
 			if [[ -n "$expected_helper_stamp" ]]; then
 				stamp_rc=0
 				cand_stamp=$(deploy_deb_helper_source_stamp "$deb") || stamp_rc=$?
@@ -2511,9 +2516,37 @@ deploy_select_deb_for_checkout() {
 		printf '%s\n' "$best_bump"
 		return 0
 	fi
-	printf 'deploy_select_deb_for_checkout: rule=rebuild stock=%s dir=%s (stale_stock=%d older_non_stock=%d stale_helper_stamp=%d)\n' \
-		"$stock" "$dir" "$stale_stock" "$older_non_stock" "$stale_helper_stamp" >&2
+	printf 'deploy_select_deb_for_checkout: rule=rebuild stock=%s dir=%s (stale_stock=%d older_non_stock=%d stale_helper_stamp=%d dirty_stock=%d)\n' \
+		"$stock" "$dir" "$stale_stock" "$older_non_stock" "$stale_helper_stamp" "$dirty_stock" >&2
 	return 1
+}
+
+# _deploy_dirty_deb_is_stale <deb> <root>: return 0 (stale) unless <deb> is
+# strictly newer than .git/index and every non-dist-deb dirty/untracked path (#20254).
+_deploy_dirty_deb_is_stale() {
+	local deb="$1" root="$2" idx line path parent saw=0 stale=0 st_fd st_pid
+	[[ -f "$deb" ]] || return 0
+	idx=$(git -C "$root" rev-parse --git-path index 2>/dev/null) || return 0
+	[[ "$idx" == /* ]] || idx="$root/$idx"
+	[[ -f "$idx" && "$deb" -nt "$idx" ]] || return 0
+	exec {st_fd}< <(git -C "$root" status --porcelain -z -uall 2>/dev/null)
+	st_pid=$!
+	while IFS= read -r -u "$st_fd" -d '' line; do
+		path="${line:3}"
+		[[ "${line:0:2}" == R* || "${line:0:2}" == C* ]] && { IFS= read -r -u "$st_fd" -d '' _ || true; }
+		[[ -n "$path" ]] || continue
+		case "$path" in dist-deb/*|dist-deb) continue ;; esac
+		saw=1
+		if [[ -e "$root/$path" ]]; then
+			[[ "$deb" -nt "$root/$path" ]] || { stale=1; break; }
+		else
+			parent="${root}/${path}"; parent="${parent%/*}"
+			[[ -d "$parent" && "$deb" -nt "$parent" ]] || { stale=1; break; }
+		fi
+	done
+	exec {st_fd}<&-
+	wait "$st_pid" || return 0
+	(( stale == 0 && saw == 1 )) && return 1 || return 0
 }
 
 # deploy_select_deb <dir> [stock_version] -> echo the deb to deploy in <dir>:
@@ -2560,7 +2593,17 @@ deploy_select_deb() {
 	if [[ -n "${XPF_STOCK_HELPER_SOURCE_STAMP:-}" || -f "$root/userspace-dp/build_support/dp-source-stamp.sh" ]]; then
 		helper_stamp=$(deploy_checkout_helper_source_stamp "$root") || return $?
 	fi
-	deploy_select_deb_for_checkout "$dir" "$stock" "$helper_stamp"
+	if [[ "$stock" == *.dirty ]]; then
+		local dirty_cand=""
+		for cand in "$dir"/xpf_"$stock"_amd64.deb "$dir"/xpf_"$stock"_*.deb; do
+			[[ -f "$cand" ]] && { dirty_cand="$cand"; break; }
+		done
+		if [[ -n "$dirty_cand" ]] && ! _deploy_dirty_deb_is_stale "$dirty_cand" "$root"; then
+			XPF_DEPLOY_ALLOW_DIRTY_EXACT=1 deploy_select_deb_for_checkout "$dir" "$stock" "$helper_stamp"
+			return $?
+		fi
+	fi
+	XPF_DEPLOY_ALLOW_DIRTY_EXACT=0 deploy_select_deb_for_checkout "$dir" "$stock" "$helper_stamp"
 }
 
 # ── Lab cluster control-channel key (#18724) ─────────────────────────────

@@ -271,6 +271,179 @@ else
 	bad "#20577 converge unexpected (rc=$CASE_RC primary=$CASE_PRIMARY_TOUCHED): $(cat "$CASE_OUT")"
 fi
 
+# ── #20254: dirty-tree deb selector refuses stale same-HEAD .dirty reuse ──
+
+run_20254_tests() {
+	local d="$WORK/20254"
+	local repo="$d/repo"
+	local out_dir="$repo/dist-deb"
+	mkdir -p "$repo/pkg/foo" "$out_dir"
+	git -C "$repo" init -q
+	git -C "$repo" config user.email "test@example.com"
+	git -C "$repo" config user.name "Test"
+	printf 'package foo\n// v0\n' >"$repo/pkg/foo/bar.go"
+	printf 'package foo\n// v0b\n' >"$repo/pkg/foo/baz.go"
+	git -C "$repo" add pkg/foo/bar.go pkg/foo/baz.go
+	git -C "$repo" commit -q -m "init"
+	touch -d '2026-01-01 00:00:01 UTC' "$repo/.git/index"
+
+	local stock_clean="0.0.100+gabcdef012345"
+	local stock_dirty="0.0.100+gabcdef012345.dirty"
+	local deb_dirty="$out_dir/xpf_${stock_dirty}_amd64.deb"
+	local deb_clean="$out_dir/xpf_${stock_clean}_amd64.deb"
+	: >"$deb_dirty"
+	: >"$deb_clean"
+
+	# Edit 1: modify Go file, then set deb_dirty mtime AFTER edit 1 (freshly built)
+	printf 'package foo\n// edit 1\n' >"$repo/pkg/foo/bar.go"
+	touch -d '2026-01-01 00:00:05 UTC' "$repo/pkg/foo/bar.go"
+	touch -d '2026-01-01 00:00:10 UTC' "$deb_dirty"
+
+	local err="$d/err.txt" got rc=0
+
+	# (3a) prepare-deb calls deploy_select_deb_for_checkout without post-build flag:
+	# MUST refuse exact reuse of .dirty stock deb (rule=rebuild, dirty_stock=1)
+	got=$(
+		source "$ROOT/test/incus/deploy-lib.sh"
+		deploy_select_deb_for_checkout "$out_dir" "$stock_dirty" 2>"$err"
+	) || rc=$?
+	if [[ "$rc" -eq 1 && -z "$got" ]] &&
+		grep -Fq 'rule=rebuild' "$err" &&
+		grep -Fq 'dirty_stock=1' "$err"; then
+		ok "#20254 deploy_select_deb_for_checkout refuses cached .dirty deb reuse (rule=rebuild, dirty_stock=1)"
+	else
+		bad "#20254 selector reused cached .dirty deb (rc=$rc got='$got' err='$(cat "$err")')"
+	fi
+
+	# (3b) Control: clean stock deb STILL reuses via rule=reuse-exact
+	rc=0
+	got=$(
+		source "$ROOT/test/incus/deploy-lib.sh"
+		deploy_select_deb_for_checkout "$out_dir" "$stock_clean" 2>"$err"
+	) || rc=$?
+	if [[ "$rc" -eq 0 && "$got" == "$deb_clean" ]] && grep -Fq 'rule=reuse-exact' "$err"; then
+		ok "#20254 clean stock deb continues to reuse via rule=reuse-exact"
+	else
+		bad "#20254 clean stock deb control failed (rc=$rc got='$got' err='$(cat "$err")')"
+	fi
+
+	# (3c) Post-build deploy_select_deb accepts freshly built .dirty deb (newer than Go edit)
+	rc=0
+	got=$(
+		source "$ROOT/test/incus/deploy-lib.sh"
+		PROJECT_ROOT="$repo" XPF_STOCK_HELPER_SOURCE_STAMP="" \
+			deploy_select_deb "$out_dir" "$stock_dirty" 2>"$err"
+	) || rc=$?
+	if [[ "$rc" -eq 0 && "$got" == "$deb_dirty" ]]; then
+		ok "#20254 deploy_select_deb accepts freshly built .dirty deb strictly newer than dirty edits"
+	else
+		bad "#20254 freshly built .dirty deb rejected (rc=$rc got='$got' err='$(cat "$err")')"
+	fi
+
+	# (3d) Edit 2 (Go-only edit AFTER deb_dirty was built): deploy_select_deb MUST refuse stale .dirty deb!
+	printf 'package foo\n// edit 2\n' >"$repo/pkg/foo/bar.go"
+	touch -d '2026-01-01 00:00:20 UTC' "$repo/pkg/foo/bar.go"
+	rc=0
+	got=$(
+		source "$ROOT/test/incus/deploy-lib.sh"
+		PROJECT_ROOT="$repo" XPF_STOCK_HELPER_SOURCE_STAMP="" \
+			deploy_select_deb "$out_dir" "$stock_dirty" 2>"$err"
+	) || rc=$?
+	if [[ "$rc" -eq 1 && -z "$got" ]] && grep -Fq 'dirty_stock=1' "$err"; then
+		ok "#20254 deploy_select_deb refuses stale .dirty deb after a Go-only edit"
+	else
+		bad "#20254 deploy_select_deb selected stale .dirty deb after Go edit (rc=$rc got='$got' err='$(cat "$err")')"
+	fi
+
+	# (3e) Inherited XPF_DEPLOY_ALLOW_DIRTY_EXACT=1 MUST NOT bypass stale .dirty refusal!
+	rc=0
+	got=$(
+		source "$ROOT/test/incus/deploy-lib.sh"
+		PROJECT_ROOT="$repo" XPF_STOCK_HELPER_SOURCE_STAMP="" XPF_DEPLOY_ALLOW_DIRTY_EXACT=1 \
+			deploy_select_deb "$out_dir" "$stock_dirty" 2>"$err"
+	) || rc=$?
+	if [[ "$rc" -eq 1 && -z "$got" ]] && grep -Fq 'dirty_stock=1' "$err"; then
+		ok "#20254 inherited XPF_DEPLOY_ALLOW_DIRTY_EXACT=1 cannot bypass stale .dirty deb refusal"
+	else
+		bad "#20254 inherited XPF_DEPLOY_ALLOW_DIRTY_EXACT=1 bypassed stale refusal (rc=$rc got='$got' err='$(cat "$err")')"
+	fi
+
+	# (3f) Edit inside an untracked subdirectory after deb build -> refused via -uall
+	mkdir -p "$repo/untracked_dir"
+	printf 'new\n' >"$repo/untracked_dir/sub.go"
+	touch -d '2026-01-01 00:00:05 UTC' "$repo/pkg/foo/bar.go" "$repo/untracked_dir" "$repo/untracked_dir/sub.go"
+	touch -d '2026-01-01 00:00:10 UTC' "$deb_dirty"
+	# Modify the file INSIDE untracked_dir while keeping directory mtime OLD!
+	printf 'newer\n' >"$repo/untracked_dir/sub.go"
+	touch -d '2026-01-01 00:00:20 UTC' "$repo/untracked_dir/sub.go"
+	touch -d '2026-01-01 00:00:05 UTC' "$repo/untracked_dir"
+	rc=0
+	got=$(
+		source "$ROOT/test/incus/deploy-lib.sh"
+		PROJECT_ROOT="$repo" XPF_STOCK_HELPER_SOURCE_STAMP="" \
+			deploy_select_deb "$out_dir" "$stock_dirty" 2>"$err"
+	) || rc=$?
+	if [[ "$rc" -eq 1 && -z "$got" ]] && grep -Fq 'dirty_stock=1' "$err"; then
+		ok "#20254 edit inside untracked subdir after deb build marks .dirty deb stale (-uall)"
+	else
+		bad "#20254 edit inside untracked subdir was missed (rc=$rc got='$got' err='$(cat "$err")')"
+	fi
+	rm -rf "$repo/untracked_dir"
+
+	# (3g) Reverting one of two dirty files via git checkout -- updates .git/index -> refused!
+	printf 'package foo\n// edit baz\n' >"$repo/pkg/foo/baz.go"
+	touch -d '2026-01-01 00:00:05 UTC' "$repo/pkg/foo/bar.go" "$repo/pkg/foo/baz.go" "$repo/.git/index"
+	touch -d '2026-01-01 00:00:10 UTC' "$deb_dirty"
+	git -C "$repo" checkout -- pkg/foo/baz.go
+	rc=0
+	got=$(
+		source "$ROOT/test/incus/deploy-lib.sh"
+		PROJECT_ROOT="$repo" XPF_STOCK_HELPER_SOURCE_STAMP="" \
+			deploy_select_deb "$out_dir" "$stock_dirty" 2>"$err"
+	) || rc=$?
+	if [[ "$rc" -eq 1 && -z "$got" ]] && grep -Fq 'dirty_stock=1' "$err"; then
+		ok "#20254 reverting one of two dirty files via git checkout -- marks .dirty deb stale"
+	else
+		bad "#20254 reverting one of two dirty files was not detected (rc=$rc got='$got' err='$(cat "$err")')"
+	fi
+
+	# (3h) Clean git tree (zero non-dist-deb dirty paths) with *.dirty stock -> fails closed!
+	git -C "$repo" checkout -- pkg/foo/bar.go
+	touch -d '2026-01-01 00:00:01 UTC' "$repo/.git/index"
+	touch -d '2026-01-01 00:00:10 UTC' "$deb_dirty"
+	rc=0
+	got=$(
+		source "$ROOT/test/incus/deploy-lib.sh"
+		PROJECT_ROOT="$repo" XPF_STOCK_HELPER_SOURCE_STAMP="" \
+			deploy_select_deb "$out_dir" "$stock_dirty" 2>"$err"
+	) || rc=$?
+	if [[ "$rc" -eq 1 && -z "$got" ]] && grep -Fq 'dirty_stock=1' "$err"; then
+		ok "#20254 empty git status with *.dirty stock fails closed (refuses reuse)"
+	else
+		bad "#20254 empty git status with *.dirty stock was reused (rc=$rc got='$got' err='$(cat "$err")')"
+	fi
+
+	# (3i) Nonzero git status exit -> _deploy_dirty_deb_is_stale fails closed (returns 0 stale)
+	rc=0
+	(
+		source "$ROOT/test/incus/deploy-lib.sh"
+		git() {
+			if [[ "$*" == *"rev-parse --git-path index"* ]]; then
+				printf '%s\n' "$repo/.git/index"
+				return 0
+			fi
+			return 128
+		}
+		_deploy_dirty_deb_is_stale "$deb_dirty" "$repo"
+	) || rc=$?
+	if [[ "$rc" -eq 0 ]]; then
+		ok "#20254 nonzero git status exit fails closed as stale"
+	else
+		bad "#20254 nonzero git status exit did not fail closed (rc=$rc)"
+	fi
+}
+run_20254_tests
+
 echo "----------------------------------------"
 echo "cluster-deploy-ha selftest: $PASS passed, $FAIL failed"
 [[ "$FAIL" -eq 0 ]]
