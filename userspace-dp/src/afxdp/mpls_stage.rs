@@ -4,6 +4,7 @@
 //! inline `forwarding.has_mpls` boolean (no `Arc<MplsLfib>` pointer chase) plus
 //! `is_mpls_frame_inline` before invoking any `#[cold]` function in this module.
 
+use std::cell::{Cell, RefCell};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
@@ -81,13 +82,27 @@ pub(in crate::afxdp) fn stage_mpls_ingress(
     let mut pooled = crate::afxdp::cos::redirect_pool::checkout_with_capacity(capacity);
     crate::afxdp::cos::redirect_pool::extend_pooled_for_build(&mut pooled, capacity);
 
+    let unresolved_nh: Cell<Option<(i32, IpAddr)>> = Cell::new(None);
     let outcome = process_mpls_ingress(
         raw_frame,
         logical_ingress_ifindex,
         &forwarding.mpls,
         &mut pooled,
         |nh: &MplsNexthop| {
-            resolve_live_mpls_path_mac(nh, forwarding, batch_ha, now_secs, dynamic_neighbors)
+            let mac = resolve_live_mpls_path_mac_tracking(
+                nh,
+                forwarding,
+                batch_ha,
+                now_secs,
+                dynamic_neighbors,
+                Some(&unresolved_nh),
+            );
+            if mac.is_some()
+                && let Some(ip) = nh.next_hop_ip
+            {
+                mark_mpls_neighbor_resolved((nh.egress_ifindex, ip));
+            }
+            mac
         },
     );
 
@@ -143,8 +158,18 @@ pub(in crate::afxdp) fn stage_mpls_ingress(
             );
             MplsStageOutcome::HandledRecycle
         }
-        MplsIngressOutcome::Drop(_) => {
+        MplsIngressOutcome::Drop(reason) => {
             crate::afxdp::cos::redirect_pool::recycle(pooled);
+            if reason == crate::mpls::lfib::MplsDropReason::NoNeighbor
+                && let Some(key) = unresolved_nh.get()
+            {
+                trigger_mpls_neighbor_probe(
+                    key,
+                    forwarding,
+                    dynamic_neighbors,
+                    crate::afxdp::neighbor::monotonic_nanos(),
+                );
+            }
             MplsStageOutcome::HandledRecycle
         }
     }
@@ -153,6 +178,10 @@ pub(in crate::afxdp) fn stage_mpls_ingress(
 /// Checks HA active RG, egress operational link availability (#19667), and
 /// resolves authoritative live neighbor MAC for one WCMP candidate against
 /// `forwarding.neighbors` and `dynamic_neighbors` (#19666), allocation-free.
+/// Records the first unresolved active link-up `next_hop_ip` so #19973 can
+/// fire a budgeted ARP/NDP probe on `NoNeighbor` without probing standby,
+/// link-down, or static-MAC paths.
+#[cfg(test)]
 #[inline]
 fn resolve_live_mpls_path_mac(
     nh: &MplsNexthop,
@@ -160,6 +189,18 @@ fn resolve_live_mpls_path_mac(
     batch_ha: &BatchHaTable<'_>,
     now_secs: u64,
     dynamic_neighbors: &Arc<ShardedNeighborMap>,
+) -> Option<[u8; 6]> {
+    resolve_live_mpls_path_mac_tracking(nh, forwarding, batch_ha, now_secs, dynamic_neighbors, None)
+}
+
+#[inline]
+fn resolve_live_mpls_path_mac_tracking(
+    nh: &MplsNexthop,
+    forwarding: &ForwardingState,
+    batch_ha: &BatchHaTable<'_>,
+    now_secs: u64,
+    dynamic_neighbors: &Arc<ShardedNeighborMap>,
+    unresolved_nh: Option<&Cell<Option<(i32, IpAddr)>>>,
 ) -> Option<[u8; 6]> {
     if nh.redundancy_group > 0 && !batch_ha.is_forwarding_active(nh.redundancy_group, now_secs) {
         return None;
@@ -171,7 +212,7 @@ fn resolve_live_mpls_path_mac(
         return None;
     }
     if let Some(ip) = nh.next_hop_ip {
-        return crate::afxdp::forwarding::lookup_neighbor_entry(
+        let mac = crate::afxdp::forwarding::lookup_neighbor_entry(
             forwarding,
             Some(dynamic_neighbors),
             nh.egress_ifindex,
@@ -179,11 +220,170 @@ fn resolve_live_mpls_path_mac(
         )
         .map(|entry| entry.mac)
         .filter(|&mac| is_valid_unicast_mac(mac));
+        if mac.is_none()
+            && let Some(slot) = unresolved_nh
+            && slot.get().is_none()
+        {
+            slot.set(Some((nh.egress_ifindex, ip)));
+        }
+        return mac;
     }
     if is_valid_unicast_mac(nh.dst_mac) {
         return Some(nh.dst_mac);
     }
     None
+}
+
+/// #19973: worker-local budgeted ARP/NDP prober for unresolved MPLS swap/PHP
+/// next hops. Combines a 500ms per-key inline throttle with the canonical
+/// #19232 `NeighborProbeBudget` (zero locks, zero per-packet heap allocs).
+const MPLS_NEIGH_PROBE_THROTTLE_NS: u64 = 500_000_000;
+const MPLS_NEIGH_RECENT_CAP: usize = 32;
+
+struct MplsNeighborProber {
+    budget: crate::afxdp::neighbor_probe_budget::NeighborProbeBudget,
+    recent: [(i32, IpAddr, u64); MPLS_NEIGH_RECENT_CAP],
+    cursor: usize,
+}
+
+impl MplsNeighborProber {
+    fn new() -> Self {
+        Self {
+            budget: crate::afxdp::neighbor_probe_budget::NeighborProbeBudget::new(),
+            recent: [(0, IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0); MPLS_NEIGH_RECENT_CAP],
+            cursor: 0,
+        }
+    }
+
+    fn is_throttled(&self, key: (i32, IpAddr), now_ns: u64) -> bool {
+        self.recent.iter().any(|&(ifidx, ip, ts)| {
+            ifidx == key.0
+                && ip == key.1
+                && ts != 0
+                && now_ns.saturating_sub(ts) < MPLS_NEIGH_PROBE_THROTTLE_NS
+        })
+    }
+
+    fn record_probe(&mut self, key: (i32, IpAddr), now_ns: u64) {
+        if let Some(slot) = self
+            .recent
+            .iter_mut()
+            .find(|s| s.0 == key.0 && s.1 == key.1)
+        {
+            slot.2 = now_ns;
+            return;
+        }
+        self.recent[self.cursor] = (key.0, key.1, now_ns);
+        self.cursor = (self.cursor + 1) % MPLS_NEIGH_RECENT_CAP;
+    }
+}
+
+thread_local! {
+    static MPLS_NEIGH_PROBER: RefCell<Option<MplsNeighborProber>> = const { RefCell::new(None) };
+    static MPLS_NEIGH_HAS_OUTSTANDING: Cell<bool> = const { Cell::new(false) };
+}
+
+#[inline]
+fn mark_mpls_neighbor_resolved(key: (i32, IpAddr)) {
+    if !MPLS_NEIGH_HAS_OUTSTANDING.get() {
+        return;
+    }
+    MPLS_NEIGH_PROBER.with(|cell| {
+        if let Some(prober) = cell.borrow_mut().as_mut() {
+            prober.budget.mark_resolved(key);
+        }
+    });
+}
+
+#[cold]
+#[inline(never)]
+fn trigger_mpls_neighbor_probe(
+    key: (i32, IpAddr),
+    forwarding: &ForwardingState,
+    dynamic_neighbors: &ShardedNeighborMap,
+    now_ns: u64,
+) -> bool {
+    MPLS_NEIGH_PROBER.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let prober = guard.get_or_insert_with(MplsNeighborProber::new);
+        if prober.is_throttled(key, now_ns) {
+            return false;
+        }
+        let outcome = crate::afxdp::neighbor_probe_budget::try_trigger_budgeted_kernel_probe(
+            &mut prober.budget,
+            forwarding,
+            dynamic_neighbors,
+            key,
+            false,
+            now_ns,
+        );
+        if outcome != crate::afxdp::neighbor_probe_budget::ProbeAttemptOutcome::BudgetDenied {
+            prober.record_probe(key, now_ns);
+            MPLS_NEIGH_HAS_OUTSTANDING.set(true);
+            return outcome == crate::afxdp::neighbor_probe_budget::ProbeAttemptOutcome::Probed;
+        }
+        false
+    })
+}
+
+/// Test-only helper exposing the exact #19973 probe admission & resolution gate
+/// with a deterministic injectable probe sink (avoids host netlink/raw sockets).
+#[cfg(test)]
+fn stage_mpls_no_neighbor_probe_for_test<F>(
+    raw_frame: &[u8],
+    logical_ingress_ifindex: i32,
+    forwarding: &ForwardingState,
+    dynamic_neighbors: &Arc<ShardedNeighborMap>,
+    now_ns: u64,
+    mut on_probe: F,
+) -> (crate::mpls::MplsIngressOutcome, bool)
+where
+    F: FnMut((i32, IpAddr)),
+{
+    let ha_map = BTreeMap::new();
+    let batch_ha = BatchHaTable::from_map(&ha_map);
+    let unresolved_nh: Cell<Option<(i32, IpAddr)>> = Cell::new(None);
+    let mut out = vec![0u8; raw_frame.len() + 32];
+    let outcome = process_mpls_ingress(
+        raw_frame,
+        logical_ingress_ifindex,
+        &forwarding.mpls,
+        &mut out,
+        |nh: &MplsNexthop| {
+            resolve_live_mpls_path_mac_tracking(
+                nh,
+                forwarding,
+                &batch_ha,
+                now_ns / 1_000_000_000,
+                dynamic_neighbors,
+                Some(&unresolved_nh),
+            )
+        },
+    );
+    let mut probed = false;
+    if let MplsIngressOutcome::Drop(crate::mpls::lfib::MplsDropReason::NoNeighbor) = outcome
+        && let Some(key) = unresolved_nh.get()
+    {
+        MPLS_NEIGH_PROBER.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let prober = guard.get_or_insert_with(MplsNeighborProber::new);
+            if !prober.is_throttled(key, now_ns)
+                && forwarding.ifindex_to_name.contains_key(&key.0)
+                && prober.budget.admit(
+                    key,
+                    forwarding.is_priority_neighbor_key(&key),
+                    false,
+                    now_ns,
+                )
+            {
+                prober.record_probe(key, now_ns);
+                MPLS_NEIGH_HAS_OUTSTANDING.set(true);
+                on_probe(key);
+                probed = true;
+            }
+        });
+    }
+    (outcome, probed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1284,160 +1484,8 @@ mod mpls_stage_tests {
             "healthy alternate link 12 must receive all 64 flows"
         );
     }
-
-    #[test]
-    fn mpls_ttl_exceeded_v6_selects_global_or_lo0_never_ll_offlink_20424() {
-        let make_v6_mpls_frame = |src_v6: Ipv6Addr| -> Vec<u8> {
-            let mut f = vec![0u8; 14 + 4 + 40 + 8];
-            f[0..6].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
-            f[6..12].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
-            f[12..14].copy_from_slice(&0x8847u16.to_be_bytes());
-            // Label 100, BoS=1, TTL=1
-            let word = (100u32 << 12) | (1 << 8) | 1;
-            f[14..18].copy_from_slice(&word.to_be_bytes());
-            let ip = &mut f[18..];
-            ip[0] = 0x60;
-            ip[4..6].copy_from_slice(&8u16.to_be_bytes());
-            ip[6] = 17; // UDP
-            ip[7] = 64;
-            ip[8..24].copy_from_slice(&src_v6.octets());
-            ip[24..40].copy_from_slice(&"2001:db8:2::2".parse::<Ipv6Addr>().unwrap().octets());
-            f
-        };
-        let offlink_src: Ipv6Addr = "2001:db8:99::1".parse().unwrap();
-        let onlink_src: Ipv6Addr = "fe80::99".parse().unwrap();
-        let ll_self: Ipv6Addr = "fe80::1".parse().unwrap();
-        let global_self: Ipv6Addr = "2001:db8:1::1".parse().unwrap();
-        let lo0_self: Ipv6Addr = "2001:db8:ff::1".parse().unwrap();
-
-        let base_fwd = |connected: Vec<ConnectedRouteV6>, add_lo0_name: bool| -> ForwardingState {
-            let mut fwd = ForwardingState::default();
-            fwd.egress.insert(
-                10,
-                EgressInterface {
-                    src_mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
-                    ..Default::default()
-                },
-            );
-            if add_lo0_name {
-                fwd.ifindex_to_config_name.insert(1, "lo0.0".to_string());
-            }
-            fwd.connected_v6 = connected;
-            fwd
-        };
-
-        // 1. Dual-addressed ingress with fe80 listed BEFORE global: must pick global.
-        let fwd_dual = base_fwd(
-            vec![
-                ConnectedRouteV6 {
-                    table: "inet6.0".into(),
-                    ifindex: 10,
-                    host: ll_self,
-                    prefix: ipnet::Ipv6Net::new(ll_self, 64).unwrap(),
-                    tunnel_endpoint_id: 0,
-                },
-                ConnectedRouteV6 {
-                    table: "inet6.0".into(),
-                    ifindex: 10,
-                    host: global_self,
-                    prefix: ipnet::Ipv6Net::new(global_self, 64).unwrap(),
-                    tunnel_endpoint_id: 0,
-                },
-            ],
-            false,
-        );
-        let mut tx = crate::afxdp::worker::WorkerTxPipeline::default();
-        let f_off = make_v6_mpls_frame(offlink_src);
-        maybe_emit_mpls_ttl_exceeded(&f_off, 14, 18, 10, &fwd_dual, &mut tx);
-        let req = tx.pending_tx_local.pop_front().expect("emits ICMPv6 TE");
-        assert_eq!(&req.bytes[14 + 8..14 + 24], &global_self.octets());
-
-        // 2. LL-only core link with lo0 global: must pick lo0 global, not fe80.
-        let fwd_lo0 = base_fwd(
-            vec![
-                ConnectedRouteV6 {
-                    table: "inet6.0".into(),
-                    ifindex: 10,
-                    host: ll_self,
-                    prefix: ipnet::Ipv6Net::new(ll_self, 64).unwrap(),
-                    tunnel_endpoint_id: 0,
-                },
-                ConnectedRouteV6 {
-                    table: "inet6.0".into(),
-                    ifindex: 1,
-                    host: lo0_self,
-                    prefix: ipnet::Ipv6Net::new(lo0_self, 128).unwrap(),
-                    tunnel_endpoint_id: 0,
-                },
-            ],
-            true,
-        );
-        maybe_emit_mpls_ttl_exceeded(&f_off, 14, 18, 10, &fwd_lo0, &mut tx);
-        let req = tx.pending_tx_local.pop_front().expect("emits via lo0");
-        assert_eq!(&req.bytes[14 + 8..14 + 24], &lo0_self.octets());
-
-        // 3. LL-only link with NO global address: off-link origin declined, on-link allowed.
-        let fwd_ll_only = base_fwd(
-            vec![ConnectedRouteV6 {
-                table: "inet6.0".into(),
-                ifindex: 10,
-                host: ll_self,
-                prefix: ipnet::Ipv6Net::new(ll_self, 64).unwrap(),
-                tunnel_endpoint_id: 0,
-            }],
-            false,
-        );
-        maybe_emit_mpls_ttl_exceeded(&f_off, 14, 18, 10, &fwd_ll_only, &mut tx);
-        assert!(tx.pending_tx_local.is_empty(), "must not emit LL-sourced TE off-link");
-        assert_eq!(fwd_ll_only.mpls.stats.ttl_exceeded_icmp_tx.get(), 0);
-
-        let f_on = make_v6_mpls_frame(onlink_src);
-        maybe_emit_mpls_ttl_exceeded(&f_on, 14, 18, 10, &fwd_ll_only, &mut tx);
-        let req = tx.pending_tx_local.pop_front().expect("on-link LL origin allowed");
-        assert_eq!(&req.bytes[14 + 8..14 + 24], &ll_self.octets());
-    }
-
-    #[test]
-    fn mpls_ttl_exceeded_suppressed_and_unbuildable_spend_no_token_20430() {
-        let mut fwd = ForwardingState::default();
-        fwd.egress.insert(
-            10,
-            EgressInterface {
-                src_mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
-                ..Default::default()
-            },
-        );
-        fwd.connected_v4.push(ConnectedRouteV4 {
-            table: "inet.0".into(),
-            ifindex: 10,
-            host: Ipv4Addr::new(10, 0, 1, 1),
-            prefix: ipnet::Ipv4Net::new(Ipv4Addr::new(10, 0, 1, 0), 24).unwrap(),
-            tunnel_endpoint_id: 0,
-        });
-        let mk_v4 = |src: [u8; 4], dst: [u8; 4]| {
-            let mut f = vec![0u8; 14 + 4 + 28];
-            f[0..6].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
-            f[6..12].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
-            f[12..14].copy_from_slice(&0x8847u16.to_be_bytes());
-            f[14..18].copy_from_slice(&((100u32 << 12) | (1 << 8) | 1).to_be_bytes());
-            f[18] = 0x45;
-            f[20..22].copy_from_slice(&28u16.to_be_bytes());
-            f[26] = 64;
-            f[27] = 17;
-            f[30..34].copy_from_slice(&src);
-            f[34..38].copy_from_slice(&dst);
-            f
-        };
-        let mut tx = crate::afxdp::worker::WorkerTxPipeline::default();
-        // Directed broadcast dst (10.0.1.255) and multicast dst (224.0.0.1) must
-        // be suppressed and must NOT consume generated-error rate-limit tokens.
-        for _ in 0..256 {
-            maybe_emit_mpls_ttl_exceeded(&mk_v4([192, 0, 2, 10], [10, 0, 1, 255]), 14, 18, 10, &fwd, &mut tx);
-            maybe_emit_mpls_ttl_exceeded(&mk_v4([192, 0, 2, 10], [224, 0, 0, 1]), 14, 18, 10, &fwd, &mut tx);
-        }
-        assert!(tx.pending_tx_local.is_empty());
-        // A valid unicast packet immediately afterwards must still have its token!
-        maybe_emit_mpls_ttl_exceeded(&mk_v4([192, 0, 2, 10], [198, 51, 100, 5]), 14, 18, 10, &fwd, &mut tx);
-        assert_eq!(tx.pending_tx_local.len(), 1, "suppressed packets must not exhaust rate-limit tokens");
-    }
 }
+
+#[cfg(test)]
+#[path = "../mpls/tests_c2_stage.rs"]
+mod tests_c2_stage;
