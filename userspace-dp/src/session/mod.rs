@@ -259,6 +259,8 @@ pub(crate) use live_served::LIVE_SERVED_THROTTLE_NS;
 // #19318: single-writer per-worker atomic sibling counter registry for exact
 // cross-worker RT_FLOW SESSION_CLOSE volume and TCP-flag harvest.
 mod sibling_counters;
+mod shared_limit;
+pub(crate) use shared_limit::SharedSyncImportLimitIndex;
 pub(crate) use sibling_counters::{SessionCounterRegistry, SiblingCounterSnapshot};
 #[cfg(test)]
 pub(crate) use sibling_counters::worker_counter_slot_layout_for_test;
@@ -3213,6 +3215,13 @@ pub(crate) struct SessionTable {
     /// replicas and transient local seeds do not.
     /// Evicted at zero so the map is bounded by distinct live (zone, IP) pairs.
     session_limit_src_counts: SeededZoneIpMap<u32>,
+    /// #20306: local subset of `session_limit_src_counts` / `dst_counts` from
+    /// HA-inherited origins (`SyncImport`, `SyncLiveness`, `SharedMaterialize`),
+    /// subtracted from the shared `SyncImport` quota share so lazy
+    /// materialization never double-charges a source or destination.
+    local_inherited_src_counts: SeededZoneIpMap<u32>,
+    local_inherited_dst_counts: SeededZoneIpMap<u32>,
+    shared_sync_import_limits: Option<std::sync::Arc<SharedSyncImportLimitIndex>>,
     /// PMech reservations participate in the same per-source limits as live
     /// forward sessions, so a pending install cannot overbook a configured cap.
     session_limit_src_reserved_counts: SeededZoneIpMap<u32>,
@@ -3388,8 +3397,10 @@ enum RefreshPolicy {
 /// on the origin the caller stores).
 struct RefreshTail {
     old_counted: bool,
+    old_inherited: bool,
     old_ingress_zone: u32,
     new_counted: bool,
+    new_inherited: bool,
     new_ingress_zone: u32,
 }
 
@@ -3572,6 +3583,9 @@ impl SessionTable {
             // #2364/#10985: these counters key attacker-chosen IPs plus an
             // ingress-zone ID, so use the seeded hasher.
             session_limit_src_counts: HashMap::with_hasher(state.clone()),
+            local_inherited_src_counts: HashMap::with_hasher(state.clone()),
+            local_inherited_dst_counts: HashMap::with_hasher(state.clone()),
+            shared_sync_import_limits: None,
             session_limit_dst_counts: HashMap::with_hasher(state.clone()),
             session_limit_src_reserved_counts: HashMap::with_hasher(state.clone()),
             session_limit_dst_reserved_counts: HashMap::with_hasher(state.clone()),
@@ -5157,6 +5171,7 @@ impl SessionTable {
     pub fn set_session_limit_active(&mut self, active: bool) {
         if !active {
             self.session_limit_dst_counts.clear();
+            self.local_inherited_dst_counts.clear();
             self.session_limit_dst_reserved_counts.clear();
         } else if !self.session_limit_active {
             for (key, handle) in &self.key_to_handle {
@@ -5172,6 +5187,13 @@ impl SessionTable {
                             .entry((ingress_zone, key.dst_ip))
                             .or_insert(0);
                         *c = c.saturating_add(1);
+                        if Self::is_inherited_sync_origin(record.entry.origin) {
+                            let ic = self
+                                .local_inherited_dst_counts
+                                .entry((ingress_zone, key.dst_ip))
+                                .or_insert(0);
+                            *ic = ic.saturating_add(1);
+                        }
                     }
                 }
             }
@@ -5260,112 +5282,8 @@ impl SessionTable {
     /// #18640: recompute the source (and, when enabled, destination) counts
     /// from the live slab with the current predicate. Reservation counts are
     /// local and unaffected.
-    fn rebuild_session_limit_counts(&mut self) {
-        let mut src: Vec<(u32, IpAddr, IpAddr)> = Vec::new();
-        for (key, handle) in &self.key_to_handle {
-            if let Some(record) = self.entries.get(*handle as usize)
-                && self.session_limit_counted(
-                    key,
-                    record.entry.origin,
-                    record.entry.metadata.is_reverse,
-                )
-            {
-                src.push((record.entry.metadata.ingress_zone, key.src_ip, key.dst_ip));
-            }
-        }
-        self.session_limit_src_counts.clear();
-        self.session_limit_dst_counts.clear();
-        for (zone, sip, dip) in src {
-            self.session_limit_inc(zone, sip, dip);
-        }
-    }
-
-    /// #2134/#10985: non-mutating read of the live count for one source IP
-    /// within an ingress zone. Used by the new-flow check before a session
-    /// is created so the (limit+1)-th new flow is dropped only against its
-    /// own zone's allowance. Read-only: an absent pair reads 0 (#2128).
-    #[inline]
-    pub fn session_limit_src_count(&self, ingress_zone: u32, ip: IpAddr) -> u32 {
-        self.session_limit_src_counts
-            .get(&(ingress_zone, ip))
-            .copied()
-            .unwrap_or(0)
-            .saturating_add(
-                self.session_limit_src_reserved_counts
-                    .get(&(ingress_zone, ip))
-                    .copied()
-                    .unwrap_or(0),
-            )
-    }
-
-    /// #2134/#10985: non-mutating read of the live count for one destination
-    /// IP within an ingress zone. Mirror of [`session_limit_src_count`].
-    #[inline]
-    pub fn session_limit_dst_count(&self, ingress_zone: u32, ip: IpAddr) -> u32 {
-        self.session_limit_dst_counts
-            .get(&(ingress_zone, ip))
-            .copied()
-            .unwrap_or(0)
-            .saturating_add(
-                self.session_limit_dst_reserved_counts
-                    .get(&(ingress_zone, ip))
-                    .copied()
-                    .unwrap_or(0),
-            )
-    }
-    /// #2134/#3122/#10310/#10985/#11057: increment the always-on source count
-    /// and, when enabled, the optional destination count for a freshly
-    /// counted session. Caller MUST have evaluated the shared counted-class
-    /// predicate (`session_limit_counted`).
-    #[inline]
-    fn session_limit_inc(&mut self, ingress_zone: u32, src_ip: IpAddr, dst_ip: IpAddr) {
-        let c = self
-            .session_limit_src_counts
-            .entry((ingress_zone, src_ip))
-            .or_insert(0);
-        *c = c.saturating_add(1);
-        if !self.session_limit_active {
-            return;
-        }
-        let c = self
-            .session_limit_dst_counts
-            .entry((ingress_zone, dst_ip))
-            .or_insert(0);
-        *c = c.saturating_add(1);
-    }
-
-    /// #2134/#10985/#11057: decrement the always-on source count and optional
-    /// destination count for a removed counted session, evicting each map
-    /// entry at zero (#2128). Caller MUST have evaluated the counted-class
-    /// predicate.
-    #[inline]
-    fn session_limit_dec(&mut self, ingress_zone: u32, src_ip: IpAddr, dst_ip: IpAddr) {
-        let src_key = (ingress_zone, src_ip);
-        if let Some(c) = self.session_limit_src_counts.get_mut(&src_key) {
-            *c = c.saturating_sub(1);
-            if *c == 0 {
-                self.session_limit_src_counts.remove(&src_key);
-            }
-        } else {
-            // #18640: a decrement with no matching increment. The saturating
-            // shape would otherwise hide a double decrement (or a decrement
-            // under a different predicate) completely; the cells assert 0.
-            #[cfg(test)]
-            {
-                self.session_limit_dec_underflows = self.session_limit_dec_underflows.saturating_add(1);
-            }
-        }
-        if !self.session_limit_active {
-            return;
-        }
-        let dst_key = (ingress_zone, dst_ip);
-        if let Some(c) = self.session_limit_dst_counts.get_mut(&dst_key) {
-            *c = c.saturating_sub(1);
-            if *c == 0 {
-                self.session_limit_dst_counts.remove(&dst_key);
-            }
-        }
-    }
+    /// #20306: session-limit counting/rebuilding/shared-inherited read methods
+    /// live in `session/shared_limit.rs`.
 
     /// #2134/#10985 test helper: number of live source zone/IP count entries.
     /// Pins the #2128 evict-on-zero invariant (no phantom zero entries survive).
@@ -9374,8 +9292,10 @@ impl SessionTable {
                 (
                     RefreshTail {
                         old_counted,
+                        old_inherited: Self::is_inherited_sync_origin(old_origin),
                         old_ingress_zone,
                         new_counted: self.session_limit_counted(key, origin, metadata.is_reverse),
+                        new_inherited: Self::is_inherited_sync_origin(origin),
                         new_ingress_zone: metadata.ingress_zone,
                     },
                     (was_peer_synced && !origin.is_peer_synced() && !metadata.is_reverse)
@@ -9401,8 +9321,10 @@ impl SessionTable {
                 (
                     RefreshTail {
                         old_counted,
+                        old_inherited: Self::is_inherited_sync_origin(old_origin),
                         old_ingress_zone,
                         new_counted: self.session_limit_counted(key, old_origin, metadata.is_reverse),
+                        new_inherited: Self::is_inherited_sync_origin(old_origin),
                         new_ingress_zone: metadata.ingress_zone,
                     },
                     None,
@@ -9515,17 +9437,22 @@ impl SessionTable {
     ) {
         let RefreshTail {
             old_counted,
+            old_inherited,
             old_ingress_zone,
             new_counted,
+            new_inherited,
             new_ingress_zone,
         } = tail;
-        // #10310/#10985: keep zone-keyed counts balanced across in-place
-        // origin and ingress-zone transitions.
-        if old_counted && (!new_counted || old_ingress_zone != new_ingress_zone) {
-            self.session_limit_dec(old_ingress_zone, key.src_ip, key.dst_ip);
+        // #10310/#10985/#20306: keep zone-keyed and inherited counts balanced
+        // across in-place origin and ingress-zone transitions.
+        let changed = old_counted != new_counted
+            || old_ingress_zone != new_ingress_zone
+            || old_inherited != new_inherited;
+        if old_counted && changed {
+            self.session_limit_dec(old_ingress_zone, key.src_ip, key.dst_ip, old_inherited);
         }
-        if new_counted && (!old_counted || old_ingress_zone != new_ingress_zone) {
-            self.session_limit_inc(new_ingress_zone, key.src_ip, key.dst_ip);
+        if new_counted && changed {
+            self.session_limit_inc(new_ingress_zone, key.src_ip, key.dst_ip, new_inherited);
         }
         // Always re-assert the secondary ADDS — byte-identical to restore_entry's
         // unconditional index_forward_nat_key. For the no-reindex case this
@@ -9672,13 +9599,30 @@ impl SessionTable {
         &mut self,
         key: &SessionKey,
     ) -> bool {
-        let Some(entry) = self.entry_by_key_mut_quiet(key) else {
+        let Some((old_origin, is_reverse, ingress_zone)) =
+            self.entry_by_key_mut_quiet(key).and_then(|entry| {
+                if !entry.origin.is_cluster_synced_origin() {
+                    return None;
+                }
+                let prev = (
+                    entry.origin,
+                    entry.metadata.is_reverse,
+                    entry.metadata.ingress_zone,
+                );
+                entry.origin = SessionOrigin::WorkerLocalImport;
+                Some(prev)
+            })
+        else {
             return false;
         };
-        if !entry.origin.is_cluster_synced_origin() {
-            return false;
+        if self.session_limit_counted(key, old_origin, is_reverse) {
+            self.session_limit_dec(
+                ingress_zone,
+                key.src_ip,
+                key.dst_ip,
+                Self::is_inherited_sync_origin(old_origin),
+            );
         }
-        entry.origin = SessionOrigin::WorkerLocalImport;
         true
     }
 
@@ -10586,7 +10530,12 @@ impl SessionTable {
         // not a WorkerLocalImport replica, balancing the matching create or
         // promotion transition exactly.
         if self.session_limit_counted(key, removed_origin, removed_is_reverse) {
-            self.session_limit_dec(metadata.ingress_zone, key.src_ip, key.dst_ip);
+            self.session_limit_dec(
+                metadata.ingress_zone,
+                key.src_ip,
+                key.dst_ip,
+                Self::is_inherited_sync_origin(removed_origin),
+            );
         }
         // #9856: harvest an export tombstone for genuine terminal
         // removals of export-visible entries. A session deleted after
@@ -11699,3 +11648,7 @@ mod non_tcp_reply_promotion_19302_tests;
 #[cfg(test)]
 #[path = "keepalive_throttle_19301_tests.rs"]
 mod keepalive_throttle_19301_tests;
+
+#[cfg(test)]
+#[path = "shared_limit_20306_tests.rs"]
+mod shared_limit_20306_tests;

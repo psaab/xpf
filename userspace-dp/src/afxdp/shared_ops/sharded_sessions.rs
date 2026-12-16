@@ -77,6 +77,11 @@ pub(crate) struct ShardedSharedSessions {
         Mutex<FastMap<SessionKey, SyncedFwdGroupDecision>>,
         SHARED_SESSION_SHARDS,
     >,
+    /// #20306: 64-way sharded per-(ingress_zone, IP) counts for forward
+    /// `SyncImport`/`SyncLiveness` rows so idle failover-inherited sessions
+    /// still count toward per-source/per-destination limits before lazy
+    /// materialization.
+    sync_import_limits: Arc<crate::session::SharedSyncImportLimitIndex>,
     len: crate::sharded::PaddedShard<AtomicUsize>,
 }
 
@@ -113,7 +118,47 @@ impl ShardedSharedSessions {
             shards: crate::sharded::ShardedMap::new(),
             synced_app_ids: crate::sharded::ShardedMap::new(),
             fwd_group_decisions: crate::sharded::ShardedMap::new(),
+            sync_import_limits: Arc::new(crate::session::SharedSyncImportLimitIndex::new()),
             len: crate::sharded::PaddedShard::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// #20306: shared per-(ingress_zone, IP) count index for forward
+    /// `SyncImport`/`SyncLiveness` entries, attached to each worker's
+    /// `SessionTable` at launch.
+    #[inline]
+    pub(crate) fn sync_import_limits(&self) -> Arc<crate::session::SharedSyncImportLimitIndex> {
+        Arc::clone(&self.sync_import_limits)
+    }
+
+    #[inline]
+    fn sync_import_limit_tuple(entry: &SyncedSessionEntry) -> Option<(u32, IpAddr, IpAddr)> {
+        if !entry.metadata.is_reverse
+            && matches!(
+                entry.origin,
+                SessionOrigin::SyncImport | SessionOrigin::SyncLiveness
+            )
+        {
+            Some((entry.metadata.ingress_zone, entry.key.src_ip, entry.key.dst_ip))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn adjust_sync_import_limit(
+        &self,
+        before: Option<(u32, IpAddr, IpAddr)>,
+        after: Option<(u32, IpAddr, IpAddr)>,
+    ) {
+        if before == after {
+            return;
+        }
+        if let Some((z, s, d)) = before {
+            self.sync_import_limits.dec(z, s, d);
+        }
+        if let Some((z, s, d)) = after {
+            self.sync_import_limits.inc(z, s, d);
         }
     }
 
@@ -368,7 +413,10 @@ impl ShardedSharedSessions {
             self.remove_synced_app_id(&key);
             self.remove_fwd_group_decision(&key);
         }
+        let next_limit = Self::sync_import_limit_tuple(&entry);
         let prev = shard.insert(key, entry);
+        let prev_limit = prev.as_ref().and_then(Self::sync_import_limit_tuple);
+        self.adjust_sync_import_limit(prev_limit, next_limit);
         if prev.is_none() {
             self.len.get().fetch_add(1, Ordering::AcqRel);
         }
@@ -383,7 +431,8 @@ impl ShardedSharedSessions {
         key: &SessionKey,
     ) -> Option<SyncedSessionEntry> {
         let prev = shard.remove(key);
-        if prev.is_some() {
+        if let Some(ref removed) = prev {
+            self.adjust_sync_import_limit(Self::sync_import_limit_tuple(removed), None);
             self.len.get().fetch_sub(1, Ordering::AcqRel);
             self.remove_synced_app_id(key);
             self.remove_fwd_group_decision(key);
@@ -434,7 +483,11 @@ impl ShardedSharedSessions {
         f: impl FnOnce(Option<&mut SyncedSessionEntry>) -> R,
     ) -> R {
         let mut shard = self.lock_shard_for(key);
-        f(shard.get_mut(key))
+        let before = shard.get(key).and_then(Self::sync_import_limit_tuple);
+        let out = f(shard.get_mut(key));
+        let after = shard.get(key).and_then(Self::sync_import_limit_tuple);
+        self.adjust_sync_import_limit(before, after);
+        out
     }
 
     /// Strict ascending shard-index lock for any 2-key read (`#18792`).
@@ -623,6 +676,11 @@ impl ShardedSharedSessions {
             let mut shard = self.lock_shard(idx);
             let n = shard.len();
             if n > 0 {
+                for entry in shard.values() {
+                    if let Some((z, s, d)) = Self::sync_import_limit_tuple(entry) {
+                        self.sync_import_limits.dec(z, s, d);
+                    }
+                }
                 shard.clear();
                 self.len.get().fetch_sub(n, Ordering::AcqRel);
             }
@@ -648,6 +706,7 @@ impl ShardedSharedSessions {
         if removed > 0 {
             self.len.get().fetch_sub(removed, Ordering::AcqRel);
         }
+        self.sync_import_limits.clear();
         for idx in 0..SHARED_SESSION_SHARDS {
             lock_shared_recover(self.synced_app_ids.shard_at(idx).get()).clear();
             lock_shared_recover(self.fwd_group_decisions.shard_at(idx).get()).clear();

@@ -332,6 +332,9 @@ pub(crate) fn worker_loop(
     // #20296: share node-wide PPTP GRE liveness clocks so non-GRE worker
     // replicas never expire a live call after 15 minutes.
     sessions.pptp_mut().set_shared_liveness(pptp_control.shared_liveness());
+    // #20306: attach the shared SyncImport quota index so idle failover-inherited
+    // sessions count toward per-source/per-destination limits before materialization.
+    sessions.set_shared_sync_import_limits(shared_sessions.sync_import_limits());
     crate::afxdp::stage_profile::attach_worker_observability(&observability, &cold_path_atomics, &mut bindings);
     // #5143: STARTUP READINESS report. The in-thread XSK/UMEM binds are now
     // done — `bindings` holds ONLY the planned bindings that actually bound

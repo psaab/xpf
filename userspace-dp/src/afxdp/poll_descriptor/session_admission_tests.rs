@@ -267,6 +267,138 @@ mod new_flow_session_limit_tests {
             Some("session-limit-src")
         );
     }
+
+    #[test]
+    fn idle_inherited_shared_sessions_trigger_new_flow_session_limit_drop_20306() {
+        let fw = forwarding_with_limit("trust", 3, 3);
+        let shared = Arc::new(crate::afxdp::ShardedSharedSessions::new());
+        let mut table = SessionTable::new();
+        table.set_session_limit_active(true);
+        table.set_shared_sync_import_limits(shared.sync_import_limits());
+
+        let src = IpAddr::V4(Ipv4Addr::new(10, 66, 0, 10));
+        let dst = IpAddr::V4(Ipv4Addr::new(10, 66, 1, 20));
+        for i in 0..3u16 {
+            let key = counted_key(src, dst, 55_000 + i);
+            shared.insert(
+                key.clone(),
+                crate::afxdp::SyncedSessionEntry {
+                    key,
+                    decision: decision(),
+                    metadata: meta(TEST_TRUST_ZONE_ID),
+                    source_nat_static: None,
+                    leak_incarnation: 0,
+                    origin: SessionOrigin::SyncImport,
+                    protocol: crate::ip_proto::PROTO_TCP,
+                    tcp_flags: 0x10,
+                    generation: 0,
+                    session_id: u64::from(55_000 + i),
+                    tcp_close_class: 0,
+                    tcp_handshake_state: crate::session::TcpHandshakeState::Established.to_wire(),
+                    rev_packets: 1,
+                    fwd_packets: 1,
+                    sibling_last_seen_ns: 0,
+                    last_served_ns: 1_000,
+                    pptp_call_ids: 0,
+                    persistent_lease_hold: None,
+                    created_ns: 1_000,
+                    last_activity_ns: 1_000,
+                    first_held_ns: 0,
+                    expires_after_ns: 0,
+                    seen_rg_epoch: 0,
+                    materialized_workers: 0,
+                },
+            );
+        }
+        assert_eq!(table.len(), 0);
+        assert_eq!(
+            new_flow_session_limit_drop(&fw, &table, "trust", TEST_TRUST_ZONE_ID, src, dst),
+            Some("session-limit-src"),
+            "3 idle failover-inherited sessions in ShardedSharedSessions must reject the 4th flow (#20306)"
+        );
+    }
+
+    #[test]
+    fn demote_and_clear_maintain_shared_sync_import_limits_20306() {
+        let shared = Arc::new(crate::afxdp::ShardedSharedSessions::new());
+        let nat_map = Arc::new(Mutex::new(FastMap::default()));
+        let wire_map = Arc::new(Mutex::new(FastMap::default()));
+        let indexes = SharedSessionOwnerRgIndexes::default();
+        let forwarding = ForwardingState::default();
+        let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
+
+        let src = IpAddr::V4(Ipv4Addr::new(10, 55, 0, 1));
+        let dst = IpAddr::V4(Ipv4Addr::new(10, 55, 1, 2));
+        let mut md = meta(TEST_TRUST_ZONE_ID);
+        md.owner_rg_id = 1;
+        let mk_row = |port: u16, origin: SessionOrigin| {
+            let key = counted_key(src, dst, port);
+            crate::afxdp::SyncedSessionEntry {
+                key,
+                decision: decision(),
+                metadata: md.clone(),
+                source_nat_static: None,
+                leak_incarnation: 0,
+                origin,
+                protocol: crate::ip_proto::PROTO_TCP,
+                tcp_flags: 0x10,
+                generation: 0,
+                session_id: u64::from(port),
+                tcp_close_class: 0,
+                tcp_handshake_state: crate::session::TcpHandshakeState::Established.to_wire(),
+                rev_packets: 1,
+                fwd_packets: 1,
+                sibling_last_seen_ns: 0,
+                last_served_ns: 1_000,
+                pptp_call_ids: 0,
+                persistent_lease_hold: None,
+                created_ns: 1_000,
+                last_activity_ns: 1_000,
+                first_held_ns: 0,
+                expires_after_ns: 0,
+                seen_rg_epoch: 0,
+                materialized_workers: 0,
+            }
+        };
+
+        let fwd = mk_row(52_000, SessionOrigin::ForwardFlow);
+        crate::afxdp::shared_ops::publish_shared_session(
+            &shared, &nat_map, &wire_map, &indexes, &fwd,
+        );
+        assert_eq!(shared.sync_import_limits().total_entries(), 0);
+
+        crate::afxdp::shared_ops::demote_shared_owner_rgs(
+            &shared,
+            &nat_map,
+            &wire_map,
+            &indexes,
+            &forwarding,
+            &dynamic_neighbors,
+            &[1],
+        );
+        assert_eq!(shared.sync_import_limits().total_entries(), 1);
+        assert_eq!(
+            shared
+                .sync_import_limits()
+                .src_count_for_worker(TEST_TRUST_ZONE_ID, src, 0, 1),
+            1
+        );
+
+        shared.clear();
+        assert_eq!(shared.sync_import_limits().total_entries(), 0);
+        assert_eq!(
+            shared
+                .sync_import_limits()
+                .src_count_for_worker(TEST_TRUST_ZONE_ID, src, 0, 1),
+            0
+        );
+
+        let synced = mk_row(52_001, SessionOrigin::SyncImport);
+        shared.insert(synced.key.clone(), synced);
+        assert_eq!(shared.sync_import_limits().total_entries(), 1);
+        shared.clear_all_locked_with(|| {});
+        assert_eq!(shared.sync_import_limits().total_entries(), 0);
+    }
     #[test]
     fn transient_seeds_consume_per_source_session_quota_12179() {
         let fw = forwarding_with_limit("untrust", 10, 0);

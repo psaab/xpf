@@ -4005,24 +4005,21 @@ True HA peer origins (`SyncImport` / `SharedMaterialize`) remain counted so a
 standby cannot bypass the cap after failover — the #3122 limit-bypass fix is
 preserved.
 
-**One charge per node for fanned-out HA copies (#18640).** HA session sync
-installs every peer session on EVERY worker as a `SyncImport` copy (the
-`UpsertSynced` fan-out in `afxdp/ha/session_import.rs`), and `demote_owner_rg`
-re-tags every worker's replica the same way. Charging each copy made a
-standby's per-worker count the source's whole session total, N times the
-logical sessions: a source the primary held under its per-worker cap (up to
-`4096 × N`) was over the cap on every worker after failover, and every new flow
-from it was dropped until the copies expired. A fanned-out copy
-(`SyncImport`, and `SyncLiveness`, stored as `SyncImport`) now counts only on
-the ONE worker that a process-keyed hash of its forward key, modulo the
-fan-out width, designates (`session_limit_charges_fanout_copy`). Each worker
-learns its (rank, width) in the bring-up's worker set at launch
-(`WorkerLaunchPlan::session_limit_shard` →
-`SessionTable::set_session_limit_shard`, which rebuilds the counts from the
-slab). The node therefore charges each peer session once, spread across
-workers the way RSS spreads local sessions; #3122 still holds because the
-copies still count. A lone table (width 1, standalone tests) charges every
-copy, as before.
+**One charge per node for inherited HA copies (#18640 / #20306).** After
+#18792 removed eager `UpsertSynced` worker fan-out, idle HA peer imports live
+only in `ShardedSharedSessions` (`SessionOrigin::SyncImport` / `SyncLiveness`)
+until a packet lazily materializes them onto a worker (`SharedMaterialize`).
+`ShardedSharedSessions` maintains a 64-way sharded `SharedSyncImportLimitIndex`
+per `(ingress_zone, src_ip/dst_ip)` updated under shard locks on insert,
+remove, in-place mutation (`demote_shared_owner_rgs`), and clear. Each worker
+attaches that handle at launch (`set_shared_sync_import_limits`) alongside its
+`(rank, width)` shard (`set_session_limit_shard`). On new-flow admission
+(`session_limit_src_count` / `session_limit_dst_count`), the worker adds
+`partition_worker_share(shared_total, rank, width).saturating_sub(local_inherited)`
+to its local live + reserved count: idle inherited rows immediately count toward
+the cap (preserving #3122 across failover), each inherited session is charged
+once across the node (preserving #18640), lazy materialization never
+double-charges, and the established packet fast path takes zero shared locks.
 
 Residual: the designation spreads a source's synced charges evenly across the
 workers, while the primary charged each local session on the worker RSS

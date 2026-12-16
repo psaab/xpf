@@ -150,6 +150,7 @@ impl SessionTable {
         }
         let old_ingress_zone = forward.metadata.ingress_zone;
         let forward_counted = self.session_limit_counted(key, forward.origin, false);
+        let forward_inherited = Self::is_inherited_sync_origin(forward.origin);
         let single_local_delivery = forward.decision.resolution.disposition
             == crate::afxdp::ForwardingDisposition::LocalDelivery;
         let companion_key = reverse_session_key(key, forward.decision.nat);
@@ -191,8 +192,8 @@ impl SessionTable {
             }
         }
         if rebound && forward_counted && old_ingress_zone != ingress_zone {
-            self.session_limit_dec(old_ingress_zone, key.src_ip, key.dst_ip);
-            self.session_limit_inc(ingress_zone, key.src_ip, key.dst_ip);
+            self.session_limit_dec(old_ingress_zone, key.src_ip, key.dst_ip, forward_inherited);
+            self.session_limit_inc(ingress_zone, key.src_ip, key.dst_ip, forward_inherited);
         }
         rebound
     }
@@ -259,6 +260,7 @@ impl SessionTable {
         }
         let old_ingress_zone = forward.metadata.ingress_zone;
         let forward_counted = self.session_limit_counted(key, forward.origin, false);
+        let forward_inherited = Self::is_inherited_sync_origin(forward.origin);
         let single_local_delivery = forward.decision.resolution.disposition
             == crate::afxdp::ForwardingDisposition::LocalDelivery;
         let companion_key = reverse_session_key(key, forward.decision.nat);
@@ -288,8 +290,8 @@ impl SessionTable {
             rebound = true;
         }
         if rebound && forward_counted && old_ingress_zone != ingress_zone {
-            self.session_limit_dec(old_ingress_zone, key.src_ip, key.dst_ip);
-            self.session_limit_inc(ingress_zone, key.src_ip, key.dst_ip);
+            self.session_limit_dec(old_ingress_zone, key.src_ip, key.dst_ip, forward_inherited);
+            self.session_limit_inc(ingress_zone, key.src_ip, key.dst_ip, forward_inherited);
         }
         rebound
     }

@@ -955,12 +955,12 @@ impl SessionTable {
         // peer imports remain counted for #3122 failover enforcement.
         let counted = self.session_limit_counted(&key, origin, metadata.is_reverse);
         if counted {
-            // #2134/#3122: fresh-install count choke point. Capture the
-            // Copy IPs before `key` is moved into the delta below. The
-            // function returned `false` early at `len() >= max_sessions`
-            // before any state change, so this only runs on a real
-            // install.
-            self.session_limit_inc(session_limit_zone, key.src_ip, key.dst_ip);
+            self.session_limit_inc(
+                session_limit_zone,
+                key.src_ip,
+                key.dst_ip,
+                Self::is_inherited_sync_origin(origin),
+            );
         }
         // #10038/#12179: node-local TUN origins never emit Open deltas. A
         // MissingNeighborSeed also stays local-only, but its delta is consumed
@@ -1954,7 +1954,12 @@ impl SessionTable {
         // peer import remains counted so failover cannot bypass #3122, but on
         // ONE worker of the fan-out only (#18640).
         if self.session_limit_counted(&index_key, origin, metadata.is_reverse) {
-            self.session_limit_inc(session_limit_zone, index_key.src_ip, index_key.dst_ip);
+            self.session_limit_inc(
+                session_limit_zone,
+                index_key.src_ip,
+                index_key.dst_ip,
+                Self::is_inherited_sync_origin(origin),
+            );
         }
         true
     }
@@ -2439,10 +2444,15 @@ impl SessionTable {
             let new_origin = if will_flip { SessionOrigin::SyncImport } else { old_origin };
             let old_counted = self.session_limit_counted(&key, old_origin, is_reverse);
             let new_counted = self.session_limit_counted(&key, new_origin, is_reverse);
-            if new_counted && !old_counted {
-                self.session_limit_inc(ingress_zone, key.src_ip, key.dst_ip);
-            } else if old_counted && !new_counted {
-                self.session_limit_dec(ingress_zone, key.src_ip, key.dst_ip);
+            let old_inherited = Self::is_inherited_sync_origin(old_origin);
+            let new_inherited = Self::is_inherited_sync_origin(new_origin);
+            if old_counted != new_counted || old_inherited != new_inherited {
+                if old_counted {
+                    self.session_limit_dec(ingress_zone, key.src_ip, key.dst_ip, old_inherited);
+                }
+                if new_counted {
+                    self.session_limit_inc(ingress_zone, key.src_ip, key.dst_ip, new_inherited);
+                }
             }
             demoted_keys.push(key);
         }
