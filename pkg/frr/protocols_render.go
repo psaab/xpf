@@ -269,6 +269,16 @@ func (m *Manager) generateProtocolsSection19329(ospf *config.OSPFConfig, ospfv3 
 			// intended — that one adjacency does not come up — without
 			// the unauthenticated-session window, and every loop below
 			// inherits the exclusion so none can activate it.
+			// #20004: an authentication-key-file that failed to load or
+			// validate on a tolerant boot/HA-sync compile leaves AuthPassword
+			// empty while marking AuthPasswordUnresolved. Fail closed at this
+			// single exclusion point so the neighbor is never rendered without
+			// TCP-MD5.
+			if n.AuthPasswordUnresolved {
+				slog.Warn("frr: omitting BGP neighbor whose authentication-key-file could not be resolved; refusing to establish it unauthenticated (#20004)",
+					"neighbor", sanitizeFRRValue(n.Address))
+				continue
+			}
 			if n.AuthPassword.Reveal() != "" {
 				tok, ok := authTokenOrOmit("bgp", &n.AuthPassword)
 				if !ok {

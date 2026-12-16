@@ -1032,16 +1032,21 @@ type BGPNeighbor struct {
 	CrossFamilyInet      bool     `json:"-"`          // IPv6 peer's unrenderable inet family; suppresses default activation (#12185)
 	GroupName            string   // BGP group name (for display)
 	AuthPassword         Secret   // TCP MD5 password for BGP session; redacted on marshal (#2053)
-	authPasswordFile     string   // optional 0600 secretfile path resolved during compile (#19589)
-	BFD                  bool     // enable BFD for this neighbor
-	BFDInterval          int      // BFD minimum interval in ms (0 = default 300)
-	BFDMultiplier        int      // BFD detect-multiplier (0 = default 3)
-	RouteReflectorClient bool     // mark as route-reflector client
-	DefaultOriginate     bool     // advertise default route to this neighbor
-	AllowASIn            int      // allow own AS in path N times (0 = disabled)
-	RemovePrivateAS      bool     // strip private AS numbers from updates
-	PrefixLimitInet      int      // max IPv4 prefixes (1..4294967295; 0 = unlimited only when unset)
-	PrefixLimitInet6     int      // max IPv6 prefixes (1..4294967295; 0 = unlimited only when unset)
+	// AuthPasswordUnresolved is set when authentication-key-file was configured
+	// for this neighbor but failed to load or validate on a tolerant compile
+	// (#20004). FRR rendering fails closed by withholding the entire neighbor
+	// rather than establishing an unauthenticated adjacency without TCP-MD5.
+	AuthPasswordUnresolved bool   `json:",omitempty"`
+	authPasswordFile       string // optional 0600 secretfile path resolved during compile (#19589)
+	BFD                    bool   // enable BFD for this neighbor
+	BFDInterval            int    // BFD minimum interval in ms (0 = default 300)
+	BFDMultiplier          int    // BFD detect-multiplier (0 = default 3)
+	RouteReflectorClient   bool   // mark as route-reflector client
+	DefaultOriginate       bool   // advertise default route to this neighbor
+	AllowASIn              int    // allow own AS in path N times (0 = disabled)
+	RemovePrivateAS        bool   // strip private AS numbers from updates
+	PrefixLimitInet        int    // max IPv4 prefixes (1..4294967295; 0 = unlimited only when unset)
+	PrefixLimitInet6       int    // max IPv6 prefixes (1..4294967295; 0 = unlimited only when unset)
 	// #15010: Junos prefix-limit teardown model. Without teardown the
 	// limit is log-only (FRR warning-only). With teardown the session is
 	// dropped on overflow; IdleTimeout minutes (0 = immediate re-establish

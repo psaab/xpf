@@ -240,17 +240,22 @@ func resolveBGPSecretFiles(scope string, bgp *BGPConfig, fail func(error) error)
 		}
 		raw, err := secretfile.LoadNamed("authentication-key-file", n.authPasswordFile)
 		if err != nil {
+			n.AuthPasswordUnresolved = true
+			n.AuthPassword = Secret{}
 			if ferr := fail(fmt.Errorf("%s neighbor %s: %w", scope, n.Address, err)); ferr != nil {
 				return ferr
 			}
 			continue
 		}
 		if err := ValidateBGPAuthKeyLength(raw); err != nil {
+			n.AuthPasswordUnresolved = true
+			n.AuthPassword = Secret{}
 			if ferr := fail(fmt.Errorf("%s neighbor %s authentication-key-file: %w", scope, n.Address, err)); ferr != nil {
 				return ferr
 			}
 			continue
 		}
+		n.AuthPasswordUnresolved = false
 		n.AuthPassword = NewSecret(raw)
 	}
 	return nil

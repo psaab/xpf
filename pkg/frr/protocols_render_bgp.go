@@ -38,6 +38,11 @@ func (m *Manager) renderBGP16125(b *strings.Builder, bgp *config.BGPConfig, vali
 				if n == nil {
 					continue
 				}
+				if n.AuthPasswordUnresolved {
+					slog.Warn("frr: omitting BGP neighbor whose authentication-key-file could not be resolved; refusing to establish it unauthenticated (#20004)",
+						"neighbor", sanitizeFRRValue(n.Address))
+					continue
+				}
 				if n.AuthPassword.Reveal() != "" {
 					tok, ok := authTokenOrOmit("bgp", &n.AuthPassword)
 					if !ok {
