@@ -158,13 +158,108 @@ pub(in crate::afxdp) fn apply_hairpin_source_nat_if_needed(
     Ok(())
 }
 
+/// Resolve `(egress_zone, egress_ifname, egress_config_ifname, egress_ri)` by
+/// probing `target_ip` in `table` (zero heap allocation, read-only FIB lookup).
+fn resolve_egress_scope_in_table<'a>(
+    forwarding: &'a ForwardingState,
+    flow: &SessionFlow,
+    target_ip: IpAddr,
+    table: Option<&str>,
+) -> Option<(&'a str, &'a str, &'a str, &'a str)> {
+    let res = lookup_forwarding_resolution_inner_ecmp(
+        forwarding,
+        None,
+        target_ip,
+        table,
+        Some(ecmp_hash_flow(&flow.forward_key)),
+    )
+    .resolution;
+    if res.egress_ifindex <= 0 {
+        return None;
+    }
+    let egress_zone = forwarding
+        .zone_id_to_name
+        .get(&forwarding.egress_zone_id(res.egress_ifindex))
+        .map(String::as_str)
+        .unwrap_or("");
+    let egress_ifname = forwarding
+        .ifindex_to_name
+        .get(&res.egress_ifindex)
+        .map(String::as_str)
+        .unwrap_or("");
+    let egress_cfg_ifname = forwarding
+        .ifindex_to_config_name
+        .get(&res.egress_ifindex)
+        .map(String::as_str)
+        .unwrap_or("");
+    let egress_ri = forwarding
+        .ifindex_to_routing_instance
+        .get(&res.egress_ifindex)
+        .map(String::as_str)
+        .unwrap_or("");
+    Some((egress_zone, egress_ifname, egress_cfg_ifname, egress_ri))
+}
+
+/// Resolve the packet's native FIB table name without heap allocation.
+fn native_table_for_ingress<'a>(
+    forwarding: &'a ForwardingState,
+    flow: &SessionFlow,
+    ingress_ri: &str,
+    target_ip: IpAddr,
+) -> Option<&'a str> {
+    if flow.forward_key.routing_domain != 0 {
+        if let Some(tables) = forwarding
+            .install_tables
+            .get(&flow.forward_key.routing_domain)
+        {
+            return match target_ip {
+                IpAddr::V4(_) => tables.v4.as_deref(),
+                IpAddr::V6(_) => tables.v6.as_deref(),
+            };
+        }
+    }
+    if ingress_ri.is_empty()
+        || ingress_ri == "default"
+        || ingress_ri == "main"
+        || ingress_ri == crate::nat::NAT_DEFAULT_ROUTING_INSTANCE_WIRE
+    {
+        return None;
+    }
+    let suffix = match target_ip {
+        IpAddr::V4(_) => ".inet.0",
+        IpAddr::V6(_) => ".inet6.0",
+    };
+    let matches_ri = |name: &&String| {
+        name.len() == ingress_ri.len() + suffix.len()
+            && name.starts_with(ingress_ri)
+            && name.ends_with(suffix)
+    };
+    forwarding
+        .route_table_identities
+        .keys()
+        .find(matches_ri)
+        .or_else(|| match target_ip {
+            IpAddr::V4(_) => forwarding.routes_v4.keys().find(matches_ri),
+            IpAddr::V6(_) => forwarding.routes_v6.keys().find(matches_ri),
+        })
+        .map(String::as_str)
+}
+
 /// Resolve a cross-VRF FIB table override when the **first matching**
 /// source-NAT rule configures a pool translation-target `routing-instance <vrf>`
-/// (#19581 M2).
+/// (#19581 M2 / #19991).
 ///
-/// Evaluates source-NAT rules in strict config order: if an earlier matching
-/// rule is `source-nat off` or uses a non-VRF pool, returns `None` immediately
-/// rather than falling through to a later cross-VRF rule. Zero heap allocation.
+/// Evaluates source-NAT rules in strict config order while honoring each rule's
+/// authored `to_zone`/`to_interface`/`to_routing_instance` scope:
+/// - If a rule constrains its `to`-scope and the native FIB resolves `target_ip`
+///   to an egress that does NOT satisfy that `to`-scope, the rule does not
+///   apply (neither hijacking internal/other-zone traffic into a pool VRF nor
+///   shadowing a later rule whose `to`-scope matches).
+/// - If the native FIB has no route (`NoRoute`, typical of an isolated
+///   subscriber VRF whose WAN default route lives only in the pool VRF), a
+///   cross-VRF rule applies only if resolving in its pool VRF lands on an
+///   egress that satisfies the rule's `to`-scope.
+/// Zero heap allocation.
 pub(in crate::afxdp) fn cross_vrf_pool_table_override<'a>(
     forwarding: &'a ForwardingState,
     flow: &SessionFlow,
@@ -173,6 +268,14 @@ pub(in crate::afxdp) fn cross_vrf_pool_table_override<'a>(
     ingress_ri: &str,
     target_ip: IpAddr,
 ) -> Option<&'a str> {
+    if !forwarding
+        .source_nat_rules
+        .iter()
+        .any(|r| !r.lenient_match_dropped && r.pool_routing_table_for(target_ip).is_some())
+    {
+        return None;
+    }
+    let mut native_egress: Option<Option<(&str, &str, &str, &str)>> = None;
     for rule in &forwarding.source_nat_rules {
         if rule.lenient_match_dropped {
             continue;
@@ -189,11 +292,42 @@ pub(in crate::afxdp) fn cross_vrf_pool_table_override<'a>(
         ) {
             continue;
         }
-        // First matching rule is authoritative: stop on `off` or non-VRF rules.
-        if rule.off || !rule.pool_mode || rule.pool_failure.is_some() {
-            return None;
+        if !rule.has_to_scope() {
+            // Unconstrained `to`-scope: first matching rule is authoritative.
+            if rule.off || !rule.pool_mode || rule.pool_failure.is_some() {
+                return None;
+            }
+            return rule.pool_routing_table_for(target_ip);
         }
-        return rule.pool_routing_table_for(target_ip);
+        let native = *native_egress.get_or_insert_with(|| {
+            let native_tbl = native_table_for_ingress(forwarding, flow, ingress_ri, target_ip);
+            resolve_egress_scope_in_table(forwarding, flow, target_ip, native_tbl)
+        });
+        if let Some((tz, tif, tcfg, tri)) = native {
+            if !rule.matches_to_scope(tz, tif, tcfg, tri) {
+                continue;
+            }
+            if rule.off || !rule.pool_mode || rule.pool_failure.is_some() {
+                return None;
+            }
+            return rule.pool_routing_table_for(target_ip);
+        }
+        // Native table had no route (isolated subscriber VRF): only a cross-VRF
+        // pool rule whose pool table resolves to an egress matching this rule's
+        // `to`-scope can apply.
+        if rule.off || !rule.pool_mode || rule.pool_failure.is_some() {
+            continue;
+        }
+        let Some(pool_table) = rule.pool_routing_table_for(target_ip) else {
+            continue;
+        };
+        if let Some((pz, pif, pcfg, pri)) =
+            resolve_egress_scope_in_table(forwarding, flow, target_ip, Some(pool_table))
+        {
+            if rule.matches_to_scope(pz, pif, pcfg, pri) {
+                return Some(pool_table);
+            }
+        }
     }
     None
 }
@@ -518,6 +652,170 @@ mod tests {
             fw.source_nat_rules[2]
                 .pool_routing_table_for(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1))),
             Some("vrf-wan.inet6.0")
+        );
+    }
+
+    #[test]
+    fn nat_cross_vrf_pool_override_honors_to_zone_and_avoids_shadowing_19991() {
+        let mut fw = ForwardingState::default();
+        // Zone IDs: 1 = trust, 2 = dmz, 3 = untrust.
+        fw.zone_id_to_name.insert(1, "trust".to_string());
+        fw.zone_id_to_name.insert(2, "dmz".to_string());
+        fw.zone_id_to_name.insert(3, "untrust".to_string());
+        // ifindex 20 -> dmz (ge-0/0/2.0), ifindex 30 -> untrust (ge-0/0/0.0, vrf-wan).
+        fw.ifindex_to_zone_id.insert(20, 2);
+        fw.ifindex_to_zone_id.insert(30, 3);
+        fw.ifindex_unambiguous_zone_id.insert(20, 2);
+        fw.ifindex_unambiguous_zone_id.insert(30, 3);
+        fw.ifindex_to_name.insert(20, "ge-0/0/2.0".to_string());
+        fw.ifindex_to_name.insert(30, "ge-0/0/0.0".to_string());
+        fw.ifindex_to_routing_instance
+            .insert(30, "vrf-wan".to_string());
+
+        let dmz_route = RouteEntryV4 {
+            prefix: PrefixV4::from_net("10.20.0.0/24".parse().unwrap()),
+            next_hops: vec![RouteNextHopV4 {
+                next_hop: Some(Ipv4Addr::new(10, 20, 0, 1)),
+                ifindex: 20,
+                logical_interface_id: 0,
+                tunnel_endpoint_id: 0,
+                link_down: false,
+                weight: 1,
+            }],
+            discard: false,
+            reject: false,
+            flags: 0,
+            next_table: String::new(),
+            preference: 0,
+            mtu: 0,
+            rule_priority: 0,
+        };
+        let wan_default = RouteEntryV4 {
+            prefix: PrefixV4::from_net("0.0.0.0/0".parse().unwrap()),
+            next_hops: vec![RouteNextHopV4 {
+                next_hop: Some(Ipv4Addr::new(198, 51, 100, 1)),
+                ifindex: 30,
+                logical_interface_id: 0,
+                tunnel_endpoint_id: 0,
+                link_down: false,
+                weight: 1,
+            }],
+            discard: false,
+            reject: false,
+            flags: 0,
+            next_table: String::new(),
+            preference: 0,
+            mtu: 0,
+            rule_priority: 0,
+        };
+        // Native default table has specific DMZ route + default WAN route;
+        // vrf-wan.inet.0 also has a covering default route out untrust.
+        fw.routes_v4
+            .insert("inet.0".to_string(), vec![dmz_route.clone(), wan_default.clone()]);
+        fw.routes_v4
+            .insert("vrf-wan.inet.0".to_string(), vec![wan_default.clone()]);
+        fw.routes_v4
+            .insert("vrf-dmz.inet.0".to_string(), vec![dmz_route.clone()]);
+
+        let make_flow = |src: Ipv4Addr, dst: Ipv4Addr| SessionFlow {
+            src_ip: IpAddr::V4(src),
+            dst_ip: IpAddr::V4(dst),
+            forward_key: SessionKey {
+                addr_family: libc::AF_INET as u8,
+                protocol: PROTO_TCP,
+                src_ip: IpAddr::V4(src),
+                dst_ip: IpAddr::V4(dst),
+                src_port: 50000,
+                dst_port: 443,
+                routing_domain: 0,
+                discriminator: Default::default(),
+            },
+        };
+        let f_dmz = make_flow(Ipv4Addr::new(100, 64, 0, 10), Ipv4Addr::new(10, 20, 0, 5));
+        let f_wan = make_flow(Ipv4Addr::new(100, 64, 0, 10), Ipv4Addr::new(8, 8, 8, 8));
+
+        // Case 1: Single trust->untrust rule with pool RI `vrf-wan` MUST NOT
+        // hijack trust->dmz traffic into `vrf-wan.inet.0`.
+        fw.source_nat_rules = crate::nat::parse_source_nat_rules(&[SourceNATRuleSnapshot {
+            name: "wan-pool".to_string(),
+            from_zone: "trust".to_string(),
+            to_zone: "untrust".to_string(),
+            pool_name: "p-wan".to_string(),
+            pool_addresses: vec!["203.0.113.10/32".to_string()],
+            pool_routing_instance: "vrf-wan".to_string(),
+            port_low: 10000,
+            port_high: 10063,
+            ..Default::default()
+        }]);
+        assert_eq!(
+            cross_vrf_pool_table_override(&fw, &f_dmz, "trust", "ge-0/0/1.0", "", f_dmz.dst_ip),
+            None,
+            "trust->dmz packet must stay in native VRF, never forced into vrf-wan"
+        );
+        assert_eq!(
+            cross_vrf_pool_table_override(&fw, &f_wan, "trust", "ge-0/0/1.0", "", f_wan.dst_ip),
+            Some("vrf-wan.inet.0"),
+            "trust->untrust packet must select vrf-wan.inet.0"
+        );
+
+        // Case 2: Earlier trust->dmz rule without pool RI MUST NOT shadow later
+        // trust->untrust cross-VRF rule, and must still keep DMZ in native VRF.
+        fw.source_nat_rules = crate::nat::parse_source_nat_rules(&[
+            SourceNATRuleSnapshot {
+                name: "dmz-native".to_string(),
+                from_zone: "trust".to_string(),
+                to_zone: "dmz".to_string(),
+                off: true,
+                ..Default::default()
+            },
+            SourceNATRuleSnapshot {
+                name: "wan-pool".to_string(),
+                from_zone: "trust".to_string(),
+                to_zone: "untrust".to_string(),
+                pool_name: "p-wan".to_string(),
+                pool_addresses: vec!["203.0.113.10/32".to_string()],
+                pool_routing_instance: "vrf-wan".to_string(),
+                port_low: 10000,
+                port_high: 10063,
+                ..Default::default()
+            },
+        ]);
+        assert_eq!(
+            cross_vrf_pool_table_override(&fw, &f_dmz, "trust", "ge-0/0/1.0", "", f_dmz.dst_ip),
+            None
+        );
+        assert_eq!(
+            cross_vrf_pool_table_override(&fw, &f_wan, "trust", "ge-0/0/1.0", "", f_wan.dst_ip),
+            Some("vrf-wan.inet.0"),
+            "earlier to-dmz rule must not shadow later to-untrust cross-VRF rule"
+        );
+
+        // Case 3: Isolated subscriber VRF `vrf-sub` has ONLY DMZ route (no default
+        // route); WAN route lives only in `vrf-wan.inet.0`.
+        fw.routes_v4.insert("vrf-sub.inet.0".to_string(), vec![dmz_route]);
+        assert_eq!(
+            cross_vrf_pool_table_override(
+                &fw,
+                &f_dmz,
+                "trust",
+                "ge-0/0/1.0",
+                "vrf-sub",
+                f_dmz.dst_ip,
+            ),
+            None,
+            "isolated vrf-sub DMZ traffic stays in vrf-sub"
+        );
+        assert_eq!(
+            cross_vrf_pool_table_override(
+                &fw,
+                &f_wan,
+                "trust",
+                "ge-0/0/1.0",
+                "vrf-sub",
+                f_wan.dst_ip,
+            ),
+            Some("vrf-wan.inet.0"),
+            "isolated vrf-sub WAN traffic resolves via vrf-wan.inet.0"
         );
     }
 }

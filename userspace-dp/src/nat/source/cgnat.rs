@@ -88,6 +88,37 @@ impl SourceNatRule {
         self.l4_matches(false, protocol, src_port, dst_port, false, None, false) != L4Match::NoMatch
     }
 
+    /// #19991: true iff this rule constrains its egress (`to`) scope via zone,
+    /// interface, or routing-instance.
+    #[inline]
+    pub(crate) fn has_to_scope(&self) -> bool {
+        !self.to_zone.is_empty()
+            || !self.to_interface.is_empty()
+            || !self.to_routing_instance.is_empty()
+    }
+
+    /// #19991: verify that a candidate egress context satisfies this rule's
+    /// authored `to_zone`, `to_interface`, and `to_routing_instance` scope.
+    #[inline]
+    pub(crate) fn matches_to_scope(
+        &self,
+        to_zone: &str,
+        to_ifname: &str,
+        to_config_ifname: &str,
+        to_ri: &str,
+    ) -> bool {
+        if !self.to_zone.is_empty() && self.to_zone != to_zone {
+            return false;
+        }
+        if !self.to_interface.is_empty()
+            && self.to_interface != to_ifname
+            && self.to_interface != to_config_ifname
+        {
+            return false;
+        }
+        crate::nat::nat_ri_matches(&self.to_routing_instance, to_ri)
+    }
+
     /// #19581 M2: pre-computed canonical FIB table name for `target_ip` family.
     #[inline]
     pub(crate) fn pool_routing_table_for(&self, target_ip: IpAddr) -> Option<&str> {
