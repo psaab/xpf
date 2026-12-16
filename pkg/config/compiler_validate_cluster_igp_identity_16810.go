@@ -122,17 +122,19 @@ func igpIdentityTreeHasNodeVarIGP16810(tree *ConfigTree) bool {
 }
 
 // nodeHasIGPIdentity16810 reports whether a node-group body sets an
-// IGP identity leaf anywhere under a protocols subtree (including
-// routing-instances protocols, whose AST nests the same way).
+// IGP identity leaf anywhere under a protocols, routing-options, or
+// routing-instances subtree (including packed-keys flat-set spellings).
 func nodeHasIGPIdentity16810(n *Node) bool {
 	if n == nil {
 		return false
 	}
 	if n.Name() == "router-id" || n.Name() == "net" {
-		// Only count it under a protocols ancestor is guaranteed by
-		// the caller descending through protocols subtrees; the walk
-		// below enforces that by starting at protocols children.
 		return true
+	}
+	for i, k := range n.Keys {
+		if (k == "router-id" || k == "net") && i+1 < len(n.Keys) {
+			return true
+		}
 	}
 	for _, c := range n.Children {
 		if nodeHasIGPIdentity16810(c) {
@@ -148,6 +150,13 @@ func nodeGroupHasIGPIdentity16810(group *Node) bool {
 			continue
 		}
 		if child.Name() == "protocols" && nodeHasIGPIdentity16810(child) {
+			return true
+		}
+		// #20326: resolveRoutingOptionsRouterID inherits routing-options
+		// router-id into empty OSPF/OSPFv3 RouterIDs (global and routing
+		// instances), so a node-group routing-options router-id must arm
+		// the same both-node-views comparison as protocols router-id.
+		if child.Name() == "routing-options" && nodeHasIGPIdentity16810(child) {
 			return true
 		}
 		if child.Name() == "routing-instances" && nodeHasIGPIdentity16810(child) {

@@ -307,3 +307,80 @@ func TestClusterOSPFSharedRouterIDLenientWarns16810(t *testing.T) {
 		t.Fatalf("tolerant node load rejected: %v", err)
 	}
 }
+
+// TestClusterIGPNodeGroupsRoutingOptionsRouterIDDistinct_20326 verifies that
+// distinct per-node `routing-options router-id` values in `groups node0`/`node1`
+// with `apply-groups "${node}"` earn the #16810 excuse for both OSPF and OSPFv3
+// (global and routing-instance inherited) across generic and per-node strict
+// compiles, while identical values remain rejected.
+func TestClusterIGPNodeGroupsRoutingOptionsRouterIDDistinct_20326(t *testing.T) {
+	src := `groups {
+  node0 { routing-options { router-id 10.0.0.1; } }
+  node1 { routing-options { router-id 10.0.0.2; } }
+}
+apply-groups "${node}";
+chassis { cluster { cluster-id 1; authentication-key test-cluster-psk-20326-long; node 0; reth-count 2; no-private-rg-election;
+  redundancy-group 0 { node 0 priority 200; node 1 priority 100; }
+  redundancy-group 1 { node 0 priority 200; node 1 priority 100; }
+  redundancy-group 2 { node 0 priority 100; node 1 priority 200; } } }
+interfaces {
+  ge-0/0/1 { gigether-options { redundant-parent reth0; } }
+  ge-7/0/1 { gigether-options { redundant-parent reth0; } }
+  reth0 { redundant-ether-options { redundancy-group 1; } unit 0 { family inet { address 198.51.100.1/24; } } }
+  ge-0/0/2 { gigether-options { redundant-parent reth1; } }
+  ge-7/0/2 { gigether-options { redundant-parent reth1; } }
+  reth1 { redundant-ether-options { redundancy-group 2; } unit 0 { family inet { address 203.0.113.1/24; } } }
+}
+protocols {
+  ospf { area 0.0.0.0 { interface reth0.0; interface reth1.0; } }
+  ospf3 { area 0.0.0.0 { interface reth0.0; interface reth1.0; } }
+}
+`
+	tree := parseHierText(t, src)
+	if _, err := CompileConfig(tree); err != nil {
+		t.Fatalf("generic strict compile rejected distinct node-group routing-options router-id: %v", err)
+	}
+	for node, want := range map[int]string{0: "10.0.0.1", 1: "10.0.0.2"} {
+		cfg, err := CompileConfigForNode(tree, node)
+		if err != nil {
+			t.Fatalf("node%d strict compile rejected distinct routing-options router-id: %v", node, err)
+		}
+		if cfg.Protocols.OSPF == nil || cfg.Protocols.OSPF.RouterID != want {
+			t.Fatalf("node%d OSPF router-id = %+v, want %s", node, cfg.Protocols.OSPF, want)
+		}
+		if cfg.Protocols.OSPFv3 == nil || cfg.Protocols.OSPFv3.RouterID != want {
+			t.Fatalf("node%d OSPFv3 router-id = %+v, want %s", node, cfg.Protocols.OSPFv3, want)
+		}
+	}
+}
+
+// TestClusterIGPNodeGroupsRoutingOptionsRouterIDSameRejected_20326 verifies
+// that identical node-group `routing-options router-id` values remain rejected.
+func TestClusterIGPNodeGroupsRoutingOptionsRouterIDSameRejected_20326(t *testing.T) {
+	src := `groups {
+  node0 { routing-options { router-id 10.0.0.1; } }
+  node1 { routing-options { router-id 10.0.0.1; } }
+}
+apply-groups "${node}";
+chassis { cluster { cluster-id 1; authentication-key test-cluster-psk-20326-long; node 0; reth-count 2; no-private-rg-election;
+  redundancy-group 0 { node 0 priority 200; node 1 priority 100; }
+  redundancy-group 1 { node 0 priority 200; node 1 priority 100; }
+  redundancy-group 2 { node 0 priority 100; node 1 priority 200; } } }
+interfaces {
+  ge-0/0/1 { gigether-options { redundant-parent reth0; } }
+  ge-7/0/1 { gigether-options { redundant-parent reth0; } }
+  reth0 { redundant-ether-options { redundancy-group 1; } unit 0 { family inet { address 198.51.100.1/24; } } }
+  ge-0/0/2 { gigether-options { redundant-parent reth1; } }
+  ge-7/0/2 { gigether-options { redundant-parent reth1; } }
+  reth1 { redundant-ether-options { redundancy-group 2; } unit 0 { family inet { address 203.0.113.1/24; } } }
+}
+protocols { ospf { area 0.0.0.0 { interface reth0.0; interface reth1.0; } } }
+`
+	tree := parseHierText(t, src)
+	if _, err := CompileConfig(tree); err == nil {
+		t.Fatal("strict commit accepted identical node-group routing-options router-id spanning RG1+RG2")
+	}
+	if _, err := CompileConfigForNode(tree, 0); err == nil {
+		t.Fatal("node0 strict compile accepted identical node-group routing-options router-id")
+	}
+}
