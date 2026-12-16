@@ -16,6 +16,7 @@ from typing import Callable
 
 _OBJECT = Path("pkg/dataplane/userspace_xdp_bpfel.o")
 _VERDICT = Path("pkg/dataplane/userspace_xdp_gate_verdict.json")
+_MANIFEST = Path("pkg/dataplane/userspace_xdp_manifest.json")
 _TOOLCHAIN_TOML = Path("userspace-xdp/rust-toolchain.toml")
 _HEADER = Path("bpf/headers/xpf_common.h")
 
@@ -89,10 +90,15 @@ def _pinned_toolchain(repo_root: Path) -> str:
     return channels[0]
 
 
-def validate_verdict(repo_root: Path) -> Path:
+def validate_verdict(
+    repo_root: Path,
+    *,
+    expected_kernel: str | None = None,
+) -> Path:
     """Fail closed unless the sidecar is a complete verdict for this object."""
     object_path = repo_root / _OBJECT
     verdict_path = repo_root / _VERDICT
+    manifest_path = repo_root / _MANIFEST
     try:
         verdict = json.loads(verdict_path.read_text(encoding="utf-8"))
         actual_hash = hashlib.sha256(object_path.read_bytes()).hexdigest()
@@ -107,6 +113,27 @@ def validate_verdict(repo_root: Path) -> Path:
         raise ValueError("unsupported or missing shim gate-verdict schema")
     if verdict.get("object_sha256") != actual_hash:
         raise ValueError("shim gate verdict does not match the release object's SHA-256")
+    # #20208: when the freshness manifest is present in the release tree, bind
+    # both the tracked object SHA-256 and kernel-independent build_digest to
+    # the verdict rather than comparing against an unrelated upload runner's
+    # `uname -r`.
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"cannot read release shim manifest: {exc}") from exc
+        if not isinstance(manifest, dict):
+            raise ValueError("release shim manifest is malformed")
+        manifest_obj = manifest.get("object")
+        if not isinstance(manifest_obj, dict) or manifest_obj.get("sha256") != actual_hash:
+            raise ValueError("release shim manifest does not match the release object's SHA-256")
+        manifest_digest = manifest.get("build_digest")
+        if not isinstance(manifest_digest, str) or not manifest_digest.strip():
+            raise ValueError("release shim manifest has no build_digest")
+        if verdict.get("build_digest") != manifest_digest:
+            raise ValueError(
+                "shim gate verdict build_digest does not match userspace_xdp_manifest.json"
+            )
     label = verdict.get("verdict")
     override = verdict.get("override_consumed")
     if not isinstance(label, str) or label not in {"PASS", "OVERRIDDEN"} or not isinstance(override, bool):
@@ -136,24 +163,22 @@ def validate_verdict(repo_root: Path) -> Path:
         raise ValueError("shim gate verdict bpf-linker does not match the pin")
     if provenance.get("codegen_env_digest") != _well_known_digest(repo_root):
         raise ValueError("shim gate verdict was built under an unscrubbed codegen environment")
-    # #16701 / #17768: a kernel name alone is not a binding. The
-    # retention decision accepts the measured verdict as release
-    # provenance, so require the running release to be the exact
-    # kernel that produced its headroom figure.
+    # #16701 / #20208: every verdict MUST record the measuring kernel release
+    # as non-empty provenance. Release retention runs on an ubuntu-latest
+    # packaging runner whose uname -r is unrelated to the Debian measuring
+    # kernel that verified the shim, so only enforce kernel equality when the
+    # caller explicitly passes expected_kernel / --match-running-kernel.
     measured_kernel = provenance.get("kernel_release")
-    try:
-        running_kernel = os.uname().release
-    except (AttributeError, OSError) as exc:
-        raise ValueError("cannot determine running kernel release") from exc
     if not isinstance(measured_kernel, str) or not measured_kernel.strip():
         raise ValueError("shim gate verdict records no kernel release")
-    if not isinstance(running_kernel, str) or not running_kernel.strip():
-        raise ValueError("running kernel release is empty")
-    if measured_kernel != running_kernel:
-        raise ValueError(
-            f"shim gate verdict kernel release {measured_kernel!r} "
-            f"does not match running kernel {running_kernel!r}"
-        )
+    if expected_kernel is not None:
+        if not isinstance(expected_kernel, str) or not expected_kernel.strip():
+            raise ValueError("expected kernel release is empty")
+        if measured_kernel != expected_kernel:
+            raise ValueError(
+                f"shim gate verdict kernel release {measured_kernel!r} "
+                f"does not match expected kernel {expected_kernel!r}"
+            )
 
     stats = verdict.get("stats")
     if not isinstance(stats, dict) or not isinstance(stats.get("measured"), bool):
@@ -181,18 +206,51 @@ def validate_verdict(repo_root: Path) -> Path:
     return verdict_path
 
 
-def upload_verdict(repo_root: Path, tag: str, run: Callable[..., object] = subprocess.run) -> None:
-    verdict_path = validate_verdict(repo_root)
+def upload_verdict(
+    repo_root: Path,
+    tag: str,
+    run: Callable[..., object] = subprocess.run,
+    *,
+    expected_kernel: str | None = None,
+) -> None:
+    verdict_path = validate_verdict(repo_root, expected_kernel=expected_kernel)
     run(["gh", "release", "upload", tag, str(verdict_path), "--clobber"], check=True)
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = sys.argv[1:] if argv is None else argv
-    if len(args) != 1 or not args[0]:
-        print("usage: retain_shim_verdict.py <release-tag>", file=sys.stderr)
+    args = list(sys.argv[1:] if argv is None else argv)
+    expected_kernel: str | None = None
+    positional: list[str] = []
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--match-running-kernel":
+            try:
+                expected_kernel = os.uname().release
+            except (AttributeError, OSError) as exc:
+                print(f"retain-shim-verdict: cannot determine running kernel release: {exc}", file=sys.stderr)
+                return 1
+            i += 1
+        elif tok == "--expected-kernel" and i + 1 < len(args):
+            expected_kernel = args[i + 1]
+            i += 2
+        elif tok.startswith("--"):
+            print(
+                "usage: retain_shim_verdict.py [--match-running-kernel | --expected-kernel REL] <release-tag>",
+                file=sys.stderr,
+            )
+            return 2
+        else:
+            positional.append(tok)
+            i += 1
+    if len(positional) != 1 or not positional[0]:
+        print(
+            "usage: retain_shim_verdict.py [--match-running-kernel | --expected-kernel REL] <release-tag>",
+            file=sys.stderr,
+        )
         return 2
     try:
-        upload_verdict(Path.cwd(), args[0])
+        upload_verdict(Path.cwd(), positional[0], expected_kernel=expected_kernel)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         print(f"retain-shim-verdict: {exc}", file=sys.stderr)
         return 1

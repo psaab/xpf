@@ -75,10 +75,16 @@ class RetainShimVerdictTests(unittest.TestCase):
         self.verdict_path.write_text(json.dumps(verdict), encoding="utf-8")
 
     def test_checked_in_verdict_matches_tracked_shim_object(self):
+        # #20208: checked-in Debian-measured verdict MUST validate without
+        # patching os.uname, and on an ubuntu-latest release runner whose
+        # kernel differs from provenance.kernel_release.
         repo_root = _DIST.parents[1]
         verdict_path = repo_root / retain_shim_verdict._VERDICT
-        recorded_kernel = json.loads(verdict_path.read_text(encoding="utf-8"))["provenance"]["kernel_release"]
-        with patch.object(retain_shim_verdict.os, "uname", return_value=SimpleNamespace(release=recorded_kernel)):
+        self.assertEqual(retain_shim_verdict.validate_verdict(repo_root), verdict_path)
+        with patch.object(
+            retain_shim_verdict.os, "uname",
+            return_value=SimpleNamespace(release="6.8.0-1017-azure"),
+        ):
             self.assertEqual(retain_shim_verdict.validate_verdict(repo_root), verdict_path)
 
     def test_valid_pass_is_uploaded_as_release_asset(self):
@@ -151,18 +157,59 @@ class RetainShimVerdictTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no kernel release"):
             retain_shim_verdict.validate_verdict(self.root)
 
-    def test_kernel_release_must_match_running_kernel_17768(self):
+    def test_foreign_runner_kernel_is_accepted_by_default_20208(self):
+        """Regression for #20208: ubuntu-latest runner retains Debian-measured verdict."""
+        verdict = self.verdict()
+        verdict["provenance"]["kernel_release"] = "7.2.15+deb14-amd64"
+        self.write_verdict(verdict)
+        with patch.object(
+            retain_shim_verdict.os, "uname",
+            return_value=SimpleNamespace(release="6.8.0-1017-azure"),
+        ):
+            self.assertEqual(retain_shim_verdict.validate_verdict(self.root), self.verdict_path)
+
+    def test_explicit_expected_kernel_still_enforces_exact_match_20208(self):
         verdict = self.verdict()
         verdict["provenance"]["kernel_release"] = "kernel-A"
         self.write_verdict(verdict)
-        with patch.object(retain_shim_verdict.os, "uname", return_value=SimpleNamespace(release="kernel-B")):
-            with self.assertRaisesRegex(ValueError, "does not match running kernel"):
-                retain_shim_verdict.validate_verdict(self.root)
+        with self.assertRaisesRegex(ValueError, "does not match expected kernel"):
+            retain_shim_verdict.validate_verdict(self.root, expected_kernel="kernel-B")
+        self.assertEqual(
+            retain_shim_verdict.validate_verdict(self.root, expected_kernel="kernel-A"),
+            self.verdict_path,
+        )
+
+    def test_manifest_build_digest_mismatch_is_rejected_20208(self):
+        verdict = self.verdict()
+        verdict["build_digest"] = "a" * 64
+        self.write_verdict(verdict)
+        manifest_path = self.root / retain_shim_verdict._MANIFEST
+        manifest_path.write_text(
+            json.dumps({
+                "object": {
+                    "path": "pkg/dataplane/userspace_xdp_bpfel.o",
+                    "sha256": verdict["object_sha256"],
+                },
+                "build_digest": "a" * 64,
+            }),
+            encoding="utf-8",
+        )
+        # Matching build_digest passes.
+        self.assertEqual(retain_shim_verdict.validate_verdict(self.root), self.verdict_path)
+
+        # Mismatched build_digest fails closed.
+        verdict["build_digest"] = "b" * 64
+        self.write_verdict(verdict)
+        with self.assertRaisesRegex(ValueError, "build_digest does not match"):
+            retain_shim_verdict.validate_verdict(self.root)
 
     def test_matching_kernel_release_is_retained_17768(self):
         verdict = self.verdict()
         self.write_verdict(verdict)
-        self.assertEqual(retain_shim_verdict.validate_verdict(self.root), self.verdict_path)
+        self.assertEqual(
+            retain_shim_verdict.validate_verdict(self.root, expected_kernel=os.uname().release),
+            self.verdict_path,
+        )
 
 
 if __name__ == "__main__":

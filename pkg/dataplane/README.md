@@ -962,9 +962,13 @@ Guard layers (`build-userspace-xdp.sh`):
      deploy pre-flight refused it (#15645, #15854). Every measurement
      now NAMES its kernel. The gate verdict (schema 3) records
      `provenance.kernel_release` (`uname -r` of the measuring kernel).
-     Release retention requires an exact match to its running
-     `uname -r` (#17768), because a non-empty foreign kernel name does
-     not bind a headroom figure. The freshness manifest's `build_digest`
+     Release retention (`scripts/dist/retain_shim_verdict.py`) validates
+     the object SHA-256, freshness-manifest `build_digest`, toolchain/codegen
+     pins, non-empty `provenance.kernel_release`, and verifier stats
+     without comparing against an unrelated `ubuntu-latest` upload runner's
+     `uname -r` (#20208; callers on a measuring host may still opt into exact
+     kernel matching with `--expected-kernel` / `--match-running-kernel`).
+     The freshness manifest's `build_digest`
      establishes source/object freshness and remains kernel-independent;
      it does not claim that the recorded headroom applies to the current
      kernel. The shimverify banner prints the measurement kernel, and
