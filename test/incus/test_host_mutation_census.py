@@ -170,6 +170,104 @@ class HostMutationCensusTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("missing guarded package directory: pkg/cluster", result.stderr)
 
+    def test_unlisted_package_mutation_requires_registry_row(self):
+        unlisted = self.root / "pkg/unlisted"
+        unlisted.mkdir(parents=True)
+        (unlisted / "netlink_test.go").write_text(
+            'package unlisted\nfunc test() { _ = exec.Command("unshare", "-rn"); netlink.LinkAdd(link) }\n',
+            encoding="utf-8",
+        )
+        result = self.run_census()
+        self.assertFailsOnlyWith(
+            result,
+            "unregistered host-mutation test source",
+            "pkg/unlisted/netlink_test.go",
+        )
+
+    def test_unlisted_package_without_isolation_fails_closed(self):
+        unlisted = self.root / "pkg/unguarded"
+        unlisted.mkdir(parents=True)
+        (unlisted / "netlink_test.go").write_text(
+            "package unguarded\n"
+            "func TestMain(m *testing.M) {\n"
+            "\t/* testguard.Run(m) */\n"
+            "\tos.Exit(m.Run())\n"
+            "}\n"
+            "func test() { netlink.LinkAdd(link) }\n",
+            encoding="utf-8",
+        )
+        self.write_registry(self.rows + [
+            "pkg/unguarded/netlink_test.go\tnetlink\tper-test-netns\t"
+            "per-test-netns-primitive;testguard-run"
+        ])
+        (self.root / "scripts/host-mutation-census.floors").write_text(
+            "netlink\t2\nnft\t1\nbpf\t1\n", encoding="utf-8"
+        )
+        result = self.run_census()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unguarded host-mutation test outside PACKAGES", result.stderr)
+
+    def test_interpreted_string_escaped_tab_embedded_shell_ip_detected(self):
+        (self.root / "pkg/routing/escaped_tab_shell_test.go").write_text(
+            'package fixture\n'
+            'func test() {\n'
+            '\tscript := "set\\t-e\\nip link add dum0 type dummy\\n"\n'
+            '\t_ = script\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        result = self.run_census()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("missing guarded package directory", result.stderr)
+        self.assertIn("unregistered host-mutation test source", result.stderr)
+        self.assertIn("pkg/routing/escaped_tab_shell_test.go", result.stderr)
+
+    def test_nested_package_mutation_requires_registry_row(self):
+        nested = self.root / "pkg/daemon/nested/deep"
+        nested.mkdir(parents=True)
+        (nested / "nested_netlink_test.go").write_text(
+            'package deep\nfunc test() { _ = exec.Command("unshare", "-rn"); netlink.RouteAdd(route) }\n',
+            encoding="utf-8",
+        )
+        result = self.run_census()
+        self.assertFailsOnlyWith(
+            result,
+            "unregistered host-mutation test source",
+            "pkg/daemon/nested/deep/nested_netlink_test.go",
+        )
+
+    def test_cmd_package_mutation_requires_registry_row(self):
+        cmd_pkg = self.root / "cmd/example"
+        cmd_pkg.mkdir(parents=True)
+        (cmd_pkg / "cni_test.go").write_text(
+            'package main\nfunc test() { _ = exec.Command("unshare", "-rn"); netlink.LinkSetUp(link) }\n',
+            encoding="utf-8",
+        )
+        result = self.run_census()
+        self.assertFailsOnlyWith(
+            result,
+            "unregistered host-mutation test source",
+            "cmd/example/cni_test.go",
+        )
+
+    def test_registered_unlisted_package_passes(self):
+        unlisted = self.root / "pkg/unlisted"
+        unlisted.mkdir(parents=True)
+        (unlisted / "netlink_test.go").write_text(
+            'package unlisted\nfunc test() { _ = exec.Command("unshare", "-rn"); netlink.LinkAdd(link) }\n',
+            encoding="utf-8",
+        )
+        self.write_registry(self.rows + [
+            "pkg/unlisted/netlink_test.go\tnetlink\tper-test-netns\t"
+            "per-test-netns-primitive;testguard-run"
+        ])
+        (self.root / "scripts/host-mutation-census.floors").write_text(
+            "netlink\t2\nnft\t1\nbpf\t1\n", encoding="utf-8"
+        )
+        result = self.run_census()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("bidirectional floors PASS", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

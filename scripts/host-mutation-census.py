@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import sys
 from pathlib import Path
 
+# Required-guard packages whose package TestMain must begin with
+# `testguard.ExitIfUnsafe()`. Every package here fails closed if its directory
+# or TestMain guard is missing.
 PACKAGES = (
     "pkg/cluster",
     "pkg/daemon",
@@ -19,6 +23,12 @@ PACKAGES = (
     "pkg/routing",
     "pkg/snmp",
 )
+# Recursive discovery roots (#20211): every Go test file under these roots
+# (including packages outside PACKAGES and nested subpackages) is scanned so
+# host-mutating tests can never escape the census by living in an unlisted or
+# nested directory.
+SCAN_ROOTS = ("pkg", "cmd", "test")
+SKIP_DIR_NAMES = frozenset({"testdata", "vendor"})
 MARKERS = {
     "netlink": re.compile(
         r"\bnetlink\.(?:LinkAdd|LinkDel|LinkSet[A-Z]\w*|"
@@ -144,8 +154,35 @@ def _go_string_literals(text: str) -> list[str]:
     return literals
 
 
+SHELL_OPENER_HINT = re.compile(r"set(?:[ \t]|\\t)+-[a-zA-Z]*[ex]")
+GO_COMMENT_OR_LITERAL_RE = re.compile(
+    r'"(?:[^"\\\n]|\\.)*"|`[^`]*`|\'(?:[^\'\\\n]|\\.)\'|//[^\n]*|/\*.*?\*/',
+    re.S,
+)
+PER_TEST_ISOLATION_RE = re.compile(
+    r'\btestguard\.EnterNewNetns\w*\s*\(|'
+    r'(?:exec\.)?Command(?:Context)?\([^\n]*"unshare"|'
+    r'"netns"\s*,\s*"add"|'
+    r'\bunix\.CLONE_NEWNET\b|'
+    r'\bnetns\.New\s*\('
+)
+
+
+def _strip_go_comments(text: str) -> str:
+    """Replace `//` and `/* */` comments with spaces, preserving literals/newlines."""
+    def _repl(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if token.startswith("//") or token.startswith("/*"):
+            return "".join("\n" if ch == "\n" else " " for ch in token)
+        return token
+
+    return GO_COMMENT_OR_LITERAL_RE.sub(_repl, text)
+
+
 def has_embedded_shell_ip(text: str) -> bool:
     """True iff a shell payload literal in *text* runs an ip mutation."""
+    if not SHELL_OPENER_HINT.search(text) or "ip" not in text:
+        return False
     return any(
         SHELL_OPENER.search(literal) and EMBEDDED_VERB.search(literal)
         for literal in _go_string_literals(text)
@@ -156,9 +193,51 @@ TESTMAIN = re.compile(
     r"(?ms)^func\s+TestMain\s*\([^)]*\)\s*\{(?P<body>.*?)^\}"
 )
 
-def package_candidates(root: Path) -> tuple[dict[str, tuple[str, ...]], list[str]]:
-    candidates: dict[str, tuple[str, ...]] = {}
+
+def _iter_test_sources(root: Path) -> list[Path]:
+    """Recursively discover all `*_test.go` files under SCAN_ROOTS."""
+    discovered: list[Path] = []
+    for rel_root in SCAN_ROOTS:
+        base = root / rel_root
+        if not base.is_dir():
+            continue
+        for current, dirs, files in os.walk(base):
+            dirs[:] = sorted(
+                d for d in dirs if not d.startswith(".") and d not in SKIP_DIR_NAMES
+            )
+            current_path = Path(current)
+            for name in sorted(files):
+                if name.endswith("_test.go"):
+                    discovered.append(current_path / name)
+    return discovered
+
+
+def _package_guard_kind(sources: list[Path]) -> tuple[str, list[str]]:
+    """Inspect a package's TestMain bodies (comments stripped) and return (guard_kind, bodies)."""
+    main_bodies: list[str] = []
+    for source in sources:
+        stripped = _strip_go_comments(source.read_text(encoding="utf-8"))
+        main_bodies.extend(match.group("body") for match in TESTMAIN.finditer(stripped))
+    if len(main_bodies) == 1:
+        body = main_bodies[0].lstrip()
+        if body.startswith("testguard.ExitIfUnsafe()"):
+            return "exit-if-unsafe", main_bodies
+        if re.search(r"\btestguard\.Run\s*\(", body):
+            return "testguard-run", main_bodies
+    return "none", main_bodies
+
+
+def package_candidates(
+    root: Path,
+) -> tuple[dict[str, tuple[tuple[str, ...], str]], list[str]]:
+    candidates: dict[str, tuple[tuple[str, ...], str]] = {}
     errors: list[str] = []
+    sources_by_pkg: dict[str, list[Path]] = {}
+    for source in _iter_test_sources(root):
+        pkg = source.parent.relative_to(root).as_posix()
+        sources_by_pkg.setdefault(pkg, []).append(source)
+
+    # 1. Fail-closed checks for every required-guard package in PACKAGES.
     for package in PACKAGES:
         directory = root / package
         if not directory.is_dir():
@@ -167,33 +246,76 @@ def package_candidates(root: Path) -> tuple[dict[str, tuple[str, ...]], list[str
         sources = sorted(directory.glob("*_test.go"))
         if not sources:
             errors.append(f"no Go test sources in guarded package: {package}")
-        main_bodies = []
-        for source in sources:
-            text = source.read_text(encoding="utf-8")
-            main_bodies.extend(match.group("body") for match in TESTMAIN.finditer(text))
-            classes = [name for name, marker in MARKERS.items() if marker.search(text)]
-            if "ip" not in classes and has_embedded_shell_ip(text):
-                classes.append("ip")
-            classes = tuple(name for name in MARKERS if name in classes)
-            if classes:
-                candidates[source.relative_to(root).as_posix()] = classes
+            continue
+        sources_by_pkg.setdefault(package, sources)
+        guard_kind, main_bodies = _package_guard_kind(sources)
         if len(main_bodies) != 1:
             errors.append(
                 f"{package}: expected one package TestMain, found {len(main_bodies)}"
             )
+        elif guard_kind != "exit-if-unsafe":
+            errors.append(
+                f"{package}: TestMain must begin with testguard.ExitIfUnsafe()"
+            )
+
+    # 2. Scan every discovered Go test package recursively (including PACKAGES,
+    #    unlisted packages, and nested subpackages).
+    guarded_set = set(PACKAGES)
+    for package, sources in sorted(sources_by_pkg.items()):
+        if package in guarded_set:
+            pkg_guard = "exit-if-unsafe"
+            pkg_has_isolation = True
         else:
-            body = re.sub(r"(?m)^\s*//.*$", "", main_bodies[0]).lstrip()
-            if not body.startswith("testguard.ExitIfUnsafe()"):
+            pkg_guard, _ = _package_guard_kind(sources)
+            pkg_has_isolation = pkg_guard in ("exit-if-unsafe", "testguard-run") or any(
+                PER_TEST_ISOLATION_RE.search(_strip_go_comments(s.read_text(encoding="utf-8")))
+                for s in sources
+            )
+        for source in sorted(sources):
+            text = source.read_text(encoding="utf-8")
+            classes = [name for name, marker in MARKERS.items() if marker.search(text)]
+            if "ip" not in classes and has_embedded_shell_ip(text):
+                classes.append("ip")
+            ordered_classes = tuple(name for name in MARKERS if name in classes)
+            if not ordered_classes:
+                continue
+            rel = source.relative_to(root).as_posix()
+            if pkg_guard in ("exit-if-unsafe", "testguard-run"):
+                file_guard = pkg_guard
+            elif pkg_has_isolation:
+                file_guard = "per-test-netns"
+            elif ordered_classes == ("bpf",):
+                file_guard = "bpf-only"
+            else:
+                file_guard = "unguarded"
                 errors.append(
-                    f"{package}: TestMain must begin with testguard.ExitIfUnsafe()"
+                    f"{rel}: unguarded host-mutation test outside PACKAGES "
+                    "(add package TestMain with testguard.ExitIfUnsafe()/"
+                    "testguard.Run() or per-test netns isolation)"
                 )
+            candidates[rel] = (ordered_classes, file_guard)
     return candidates, errors
 
 
-def expected_row(path: str, classes: tuple[str, ...]) -> tuple[str, str, str, str]:
+def expected_row(
+    path: str, classes: tuple[str, ...], guard_kind: str = "exit-if-unsafe"
+) -> tuple[str, str, str, str]:
     class_text = "+".join(classes)
-    isolation = "private-net+mount"
-    proof = "package-TestMain:testguard.ExitIfUnsafe;testguard-run"
+    if guard_kind == "exit-if-unsafe":
+        isolation = "private-net+mount"
+        proof = "package-TestMain:testguard.ExitIfUnsafe;testguard-run"
+    elif guard_kind == "testguard-run":
+        isolation = "per-test-netns"
+        proof = "package-TestMain:testguard.Run;testguard-run"
+    elif guard_kind == "per-test-netns":
+        isolation = "per-test-netns"
+        proof = "per-test-netns-primitive;testguard-run"
+    elif guard_kind == "bpf-only":
+        isolation = "bpf-capability-gated"
+        proof = "testguard-run"
+    else:
+        isolation = "unguarded"
+        proof = "none"
     if "bpf" in classes:
         proof += ";vm-test-root-for-privileged-map-cells"
     return path, class_text, isolation, proof
@@ -230,7 +352,10 @@ def check(root: Path) -> tuple[list[str], dict[str, int], int]:
             continue
         actual[path] = (class_text, isolation, proof)
 
-    expected = {path: expected_row(path, classes)[1:] for path, classes in candidates.items()}
+    expected = {
+        path: expected_row(path, classes, guard_kind)[1:]
+        for path, (classes, guard_kind) in candidates.items()
+    }
     for path in sorted(expected.keys() - actual.keys()):
         errors.append(f"unregistered host-mutation test source: {path}")
     for path in sorted(actual.keys() - expected.keys()):
@@ -242,7 +367,7 @@ def check(root: Path) -> tuple[list[str], dict[str, int], int]:
             )
 
     counts: dict[str, int] = {}
-    for classes in candidates.values():
+    for classes, _guard_kind in candidates.values():
         for name in classes:
             counts[name] = counts.get(name, 0) + 1
     floor_rows, floor_errors = read_tsv(root / "scripts/host-mutation-census.floors", 2)
@@ -275,8 +400,8 @@ def main() -> int:
     root = args.root.resolve()
     if args.list:
         candidates, package_errors = package_candidates(root)
-        for path, classes in sorted(candidates.items()):
-            print("\t".join(expected_row(path, classes)))
+        for path, (classes, guard_kind) in sorted(candidates.items()):
+            print("\t".join(expected_row(path, classes, guard_kind)))
         for error in package_errors:
             print(f"ERROR\t{error}", file=sys.stderr)
         return 1 if package_errors else 0
