@@ -1141,39 +1141,23 @@ func (s *SessionSync) sendCapabilities(conn net.Conn) {
 	// it cannot sit at [5]): appending it shifts nothing a pre-#16756
 	// peer parses, and an old peer simply never reads the last byte.
 
-	// #9818: advertise the sender's process identity on EVERY installed
-	// connection, before the connection's BulkStart. The boot id distinguishes
-	// OS boots; the ordered boot epoch distinguishes daemon restarts that keep
-	// the OS boot id; and the Manager-scoped token prevents a persistence
-	// collision from making two daemon processes look equal. Each trailing
-	// field is length-gated for old peers and omitted when unavailable, so an
-	// unreadable identity remains the pre-#9818 fail-open class rather than an
-	// explicit all-zero identity.
+	// #9818/#20544: advertise the sender's process identity in a fixed-width
+	// 32-byte block (16B boot id + 8B epoch + 8B token, zero-filled when a
+	// component is unavailable or unwired such as on a config-only node) so
+	// flags2 ALWAYS sits at fixed offset 5+bootIncarnationLen+8+8 (37),
+	// matching handlePeerCapabilities' positional decode (#16756/#18116).
+	// Receivers treat all-zero boot/epoch/token identically to omitted fields
+	// (peerProcessIdentity.known() == false when all zero), and pre-#16756
+	// peers parse the fixed identity fields and ignore the trailing flags2.
 	identity := s.localProcessIdentity()
 	if identity.boot.known() {
 		copy(buf[5:5+bootIncarnationLen], identity.boot[:])
 	}
-	n := 5
-	if identity.boot.known() {
-		n += bootIncarnationLen
-	}
-	if identity.epoch != 0 || identity.token != 0 {
-		// Ordered identity fields need a fixed-width boot field so receivers
-		// can decode the epoch and token even when boot id lookup failed.
-		if n == 5 {
-			n += bootIncarnationLen
-		}
-		binary.LittleEndian.PutUint64(buf[n:n+8], identity.epoch)
-		n += 8
-		if identity.token != 0 {
-			binary.LittleEndian.PutUint64(buf[n:n+8], identity.token)
-			n += 8
-		}
-	}
-	buf[n] = localCapabilityFlags2
-	n++
+	binary.LittleEndian.PutUint64(buf[5+bootIncarnationLen:5+bootIncarnationLen+8], identity.epoch)
+	binary.LittleEndian.PutUint64(buf[5+bootIncarnationLen+8:5+bootIncarnationLen+8+8], identity.token)
+	buf[5+bootIncarnationLen+8+8] = localCapabilityFlags2
 	s.writeMu.Lock()
-	err := s.writeFrameLocked(conn, syncMsgPeerCapabilities, buf[:n], nil)
+	err := s.writeFrameLocked(conn, syncMsgPeerCapabilities, buf[:], nil)
 	s.writeMu.Unlock()
 	if err != nil {
 		slog.Warn("cluster sync: failed to advertise capabilities", "err", err)

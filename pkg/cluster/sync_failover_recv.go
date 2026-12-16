@@ -211,23 +211,21 @@ func (s *SessionSync) handlePeerCapabilities(conn net.Conn, payload []byte) bool
 			}
 		}
 	}
-	// #16756/#18116: the second capability byte rides AFTER the identity
-	// tail at the FIXED offset 5+bootIncarnationLen+8+8 (38). It cannot
-	// sit at [5]: a pre-#9818 peer sends a 5-byte frame whose [5] does
-	// not exist, while a #9818 peer's [5:21] is its boot id — a fixed
-	// offset there would misread a boot byte as capabilities. The
-	// sender always emits the full identity (boot id read from the
-	// kernel, epoch/token from the wired Manager callbacks, zero when
-	// unwired), so flags2 is always at that offset in a current frame.
-	// A shorter frame is a peer that predates the byte: flags2 = 0,
-	// incapable, which is true of it. Reading it from len-1 (the
-	// pre-#18116 form) corrupted it whenever a newer peer appended a
-	// further trailing field — exactly the mixed-version extension
-	// PeerCapabilities is growable for — so the read is positional and
-	// any bytes past the offset are skipped as trailing extension.
+	// #16756/#18116/#20544: the second capability byte rides AFTER the fixed
+	// 32-byte identity block at offset 5+bootIncarnationLen+8+8 (37). Any bytes
+	// past offset 37 are skipped as future trailing extensions so growable
+	// PeerCapabilities frames never corrupt flags2 (#18116). For rolling
+	// upgrades from pre-#20544 senders that omitted zero identity components
+	// and appended flags2 at exact lengths 6 (5+1), 22 (5+boot+1), or 30
+	// (5+boot+8+1), read the trailing byte while keeping exact pre-#16756
+	// lengths (2, 3, 5, 21, 29, 37) at flags2 = 0.
+	const flags2FixedOffset = 5 + bootIncarnationLen + 8 + 8
 	var peerFlags2 uint8
-	if len(payload) > 5+bootIncarnationLen+8+8 {
-		peerFlags2 = payload[5+bootIncarnationLen+8+8]
+	switch {
+	case len(payload) > flags2FixedOffset:
+		peerFlags2 = payload[flags2FixedOffset]
+	case len(payload) == 5+1 || len(payload) == 5+bootIncarnationLen+1 || len(payload) == 5+bootIncarnationLen+8+1:
+		peerFlags2 = payload[len(payload)-1]
 	}
 	oldFlags2 := s.peerIncarnationState().peerCapabilityFlags2.Load()
 	capabilityChanged := oldProto != uint32(peerProto) ||
