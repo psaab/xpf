@@ -230,9 +230,12 @@ func disableProxyResponders(ifaceFamilies map[string]map[int]struct{}) int {
 // by enable) for every (interface, family) pair, in a deterministic
 // interface-name order with v4 before v6. On enable, it also sets the global
 // IPv6 proxy-NDP gate once when any interface has a desired v6 proxy entry.
-// The global gate is intentionally not cleared by per-interface teardown:
+// The global gate is intentionally not auto-cleared by per-interface teardown:
 // this diff can remove one of several proxy-NDP interfaces and must not
-// disable the remaining interfaces (or other users of the kernel setting).
+// disable the remaining interfaces. When ZERO xpf-owned IPv6 proxy-NDP
+// interfaces remain (full removal, full demotion, or shutdown), the daemon
+// explicitly includes ("all", AF_INET6) in the disable map (#20349) so
+// per-interface proxy_ndp=0 silencing takes effect under Linux's OR semantics.
 // A per-write failure is logged and skipped (best-effort).
 func toggleProxyResponders(ifaceFamilies map[string]map[int]struct{}, enable bool) int {
 	count := 0
@@ -270,9 +273,9 @@ func toggleProxyResponders(ifaceFamilies map[string]map[int]struct{}, enable boo
 			if _, ok := fams[unix.AF_INET6]; !ok {
 				continue
 			}
-			// #12611: forwarded unicast NUD probes require both this global
-			// gate and the per-interface proxy_ndp bit. Do this once per
-			// reconcile, after the interface-specific values are asserted.
+			// #12611: forwarded unicast NUD probes check net.ipv6.conf.all.proxy_ndp
+			// in ip6_output.c (while ndisc.c ORs all.proxy_ndp || idev.proxy_ndp).
+			// Assert this once per reconcile, after the interface-specific values.
 			if err := proxyARPSysctlSeam("all", unix.AF_INET6, true); err != nil {
 				slog.Warn("proxy-arp: failed to enable all-interface proxy NDP sysctl",
 					"iface", "all", "family", unix.AF_INET6, "err", err)

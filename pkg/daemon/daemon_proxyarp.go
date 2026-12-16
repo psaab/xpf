@@ -402,6 +402,7 @@ func (d *Daemon) reconcileProxyARPWithCommitGARP(cfg *config.Config, allowRGComm
 	//     proxy_ndp=1 intact.
 	stale := diffProxyResponders(d.proxyARPEnabled, enabled)
 	stale = mergeSuppressedProxyDisables(stale, suppressedFams, enabled)
+	stale = includeAllProxyNDPDisableIfLast(stale, enabled)
 	// #9087: a SUPPRESSED interface stays in the remembered set for as long as
 	// the config names it, so every later pass still carries it in
 	// priorIfaceMap and the sweep keeps deleting any NTF_PROXY entry that
@@ -774,10 +775,12 @@ func (d *Daemon) withdrawKernelProxyARPOnShutdown(cfg *config.Config) {
 		}
 	}
 
-	// Disable per-interface proxy_ndp / proxy_arp sysctls BEFORE the NeighDel
-	// loop (#19324): net.ipv6.conf.<if>.proxy_ndp=0 silences kernel IPv6
-	// proxy-NDP immediately in one procfs write even if the 250ms Tier-2
-	// shutdown budget expires mid-NeighDel.
+	// Disable per-interface proxy_ndp / proxy_arp sysctls AND clear the
+	// global all.proxy_ndp gate (when any v6 interface is withdrawn) BEFORE
+	// the NeighDel loop (#19324, #20349): Linux ndisc.c ORs all.proxy_ndp
+	// with idev->cnf.proxy_ndp, so clearing both immediately silences kernel
+	// IPv6 proxy-NDP even if the 250ms Tier-2 shutdown budget expires mid-NeighDel.
+	disableSet = includeAllProxyNDPDisableIfLast(disableSet, nil)
 	if len(disableSet) > 0 {
 		proxyARPDisableFn(disableSet)
 	}
@@ -789,6 +792,39 @@ func (d *Daemon) withdrawKernelProxyARPOnShutdown(cfg *config.Config) {
 			slog.Warn("shutdown: failed to withdraw kernel proxy-ARP/NDP entries", "err", err)
 		}
 	}
+}
+
+func hasProxyFamily(set map[string]map[int]struct{}, family int) bool {
+	for _, fams := range set {
+		if _, ok := fams[family]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// includeAllProxyNDPDisableIfLast adds ("all", AF_INET6) to disableSet when
+// disableSet disables at least one IPv6 proxy-NDP interface and no active
+// xpf-owned IPv6 proxy-NDP interface remains in activeEnabled (#20349).
+//
+// Linux ndisc.c ORs the global and per-interface bits
+// (`devconf_all->proxy_ndp || idev->cnf.proxy_ndp`), so leaving
+// net.ipv6.conf.all.proxy_ndp=1 makes per-interface proxy_ndp=0 a no-op while
+// any NTF_PROXY entry remains (failed NeighDel or budget expiry during
+// shutdown/demotion). Clearing all.proxy_ndp once zero active xpf-owned IPv6
+// proxy-NDP interfaces remain makes withdrawal silence immediate without
+// disrupting other still-active IPv6 proxy-NDP interfaces (#12611).
+func includeAllProxyNDPDisableIfLast(
+	disableSet, activeEnabled map[string]map[int]struct{},
+) map[string]map[int]struct{} {
+	if !hasProxyFamily(disableSet, unix.AF_INET6) || hasProxyFamily(activeEnabled, unix.AF_INET6) {
+		return disableSet
+	}
+	if disableSet["all"] == nil {
+		disableSet["all"] = make(map[int]struct{}, 1)
+	}
+	disableSet["all"][unix.AF_INET6] = struct{}{}
+	return disableSet
 }
 
 // diffProxyResponders returns the (interface name → families) entries that

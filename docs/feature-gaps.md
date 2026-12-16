@@ -1230,18 +1230,22 @@ evidence, not as active eBPF source-removal blockers.
   misses, and no NA was sent — multicast re-resolution still worked, so the
   failure was recurring NUD churn, not a blackhole.
 
-- **Forwarded unicast NUD probes (#12611):** IPv6 proxy NDP also requires
+- **Forwarded unicast NUD probes (#12611, #20349):** IPv6 proxy NDP also requires
   `net.ipv6.conf.all.proxy_ndp=1`. The forwarding/kernel path for unicast NS
-  probes routed back out the proxy interface can leave the interface, with its
-  hop limit decremented, but receive no proxy NA when only
-  `net.ipv6.conf.<if>.proxy_ndp=1`; this is especially relevant with a default
-  route. Reconcile therefore asserts `all.proxy_ndp=1` whenever any configured
-  IPv6 proxy entry exists, as well as each interface's own bit. The global bit
-  is deliberately not cleared when one interface is removed: that teardown is
-  per-interface and cannot establish that no other proxy-NDP user depends on
-  the global gate. With `all.proxy_ndp=1`, the per-interface bit and matching
-  NTF_PROXY entry remain required; the global setting alone does not add proxy
-  entries or make every interface answer.
+  probes routed back out the proxy interface (`ip6_output.c`) consults
+  `all.proxy_ndp`, so with only `net.ipv6.conf.<if>.proxy_ndp=1` the probe can
+  leave with its hop limit decremented and receive no proxy NA. Reconcile
+  therefore asserts `all.proxy_ndp=1` whenever any configured IPv6 proxy entry
+  exists, as well as each interface's own bit. Because Linux `ndisc.c` ORs
+  `all.proxy_ndp || idev.proxy_ndp` (gated on a matching `NTF_PROXY` pneigh
+  entry), per-interface `proxy_ndp=0` alone does not silence surviving
+  `NTF_PROXY` entries while `all.proxy_ndp=1`. Per-interface teardown leaves
+  `all.proxy_ndp=1` whenever another xpf-owned IPv6 proxy-NDP interface
+  remains active; once zero active xpf-owned IPv6 proxy-NDP interfaces remain
+  (full config removal, demotion of all IPv6 proxy-NDP RGs, or shutdown
+  withdrawal), the daemon clears `all.proxy_ndp=0` alongside per-interface
+  `proxy_ndp=0` before sweeping `NTF_PROXY` entries (#20349). The global
+  setting alone never adds proxy entries.
 - Periodic re-assert (#2197 item 2): the reconcile is idempotent and also driven
   by an always-on 30s ticker (`proxyARPReassertLoop`, started unconditionally when
   the dataplane is enabled, in both standalone and cluster modes). A kernel link
