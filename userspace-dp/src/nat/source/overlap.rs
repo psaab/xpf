@@ -207,10 +207,6 @@ impl PoolAddressOwners {
         })
     }
     // #14367: interface-domain members (no bitmap index; index stored as 0).
-    pub(crate) fn holds_for_interface(&self, flow: SourceNatFlowKey, translated: TranslatedTuple, own_iface: &PortAllocator) -> bool {
-        self.holds_for_interface_opt(flow, translated, Some(own_iface))
-    }
-
     pub(crate) fn holds_for_interface_opt(
         &self,
         flow: SourceNatFlowKey,
@@ -263,7 +259,7 @@ impl SourceNatRule {
     /// PEER pool's allocator?
     ///
     /// Same index, same `Option::is_none` fast path, other ownership space.
-    pub(crate) fn peer_holds_address_only_identity(&self, rkey: &AddressOnlyReverseKey) -> bool {
+    pub(in crate::nat) fn peer_holds_address_only_identity(&self, rkey: &AddressOnlyReverseKey) -> bool {
         match &self.overlap_owners {
             Some(owners) => owners.peer_holds_address_only(&self.pool_allocator, rkey),
             None => false,

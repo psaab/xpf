@@ -70,7 +70,7 @@ pub(crate) struct WorkerBindShortfall {
     /// list surfacing as `failures=[no-explicit-failure]`), and for the `None`
     /// (timeout) case only when non-empty (keeping silent timeouts byte-identical
     /// to the pre-#6245 counts-only string).
-    pub(crate) failures: Vec<BindingSetupFailure>,
+    pub(in crate::afxdp) failures: Vec<BindingSetupFailure>,
 }
 
 /// Typed reconcile progress / outcome, replacing the free-form

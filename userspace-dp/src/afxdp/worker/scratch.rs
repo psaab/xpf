@@ -38,12 +38,12 @@ use super::*;
 /// each — and adding the thirteenth was what pushed `worker/mod.rs` past the
 /// 2000-LOC [REFACTOR] floor. One constructor removes both problems: the
 /// capacity policy lives once, next to the fields it sizes.
-pub(crate) struct WorkerScratch {
+pub(in crate::afxdp) struct WorkerScratch {
     pub(crate) scratch_recycle: Vec<u64>,
-    pub(crate) scratch_forwards: Vec<PendingForwardRequest>,
+    pub(in crate::afxdp) scratch_forwards: Vec<PendingForwardRequest>,
     pub(crate) scratch_fill: Vec<u64>,
-    pub(crate) scratch_prepared_tx: Vec<PreparedTxRequest>,
-    pub(crate) scratch_local_tx: Vec<(u64, TxRequest)>,
+    pub(in crate::afxdp) scratch_prepared_tx: Vec<PreparedTxRequest>,
+    pub(in crate::afxdp) scratch_local_tx: Vec<(u64, TxRequest)>,
     /// #5157: identity of the local-TX items that `transmit_batch`
     /// actually committed, as ORIGINAL-`pending` positions (0-based, in
     /// the order the caller built its per-item sidecars). Filled fresh
@@ -75,7 +75,7 @@ pub(crate) struct WorkerScratch {
     /// dropped). Surfaced by the orchestrator only when the whole
     /// batch ends up dropped, so the caller's existing Drop handling
     /// (counter + operator message + snapshot unwind) still runs.
-    pub(crate) scratch_prepared_first_drop_reason: Option<crate::afxdp::tx::TxDropReason>,
+    pub(in crate::afxdp) scratch_prepared_first_drop_reason: Option<crate::afxdp::tx::TxDropReason>,
     /// #15786: ORIGINAL-`pending` positions `transmit_prepared_queue`
     /// DROPPED via per-frame validation (oversized / slice-out-of-range,
     /// interior, neither committed nor returned to `pending`), in pop
@@ -100,8 +100,8 @@ pub(crate) struct WorkerScratch {
     /// callers (the unshaped backup drain) ignore it — their items
     /// never came from a CoS queue pop, so no snapshot exists.
     pub(crate) scratch_dropped_mirror_orig_idx: Vec<u16>,
-    pub(crate) scratch_exact_prepared_tx: Vec<ExactPreparedScratchTxRequest>,
-    pub(crate) scratch_exact_local_tx: Vec<ExactLocalScratchTxRequest>,
+    pub(in crate::afxdp) scratch_exact_prepared_tx: Vec<ExactPreparedScratchTxRequest>,
+    pub(in crate::afxdp) scratch_exact_local_tx: Vec<ExactLocalScratchTxRequest>,
     pub(crate) scratch_completed_offsets: Vec<u64>,
     pub(crate) scratch_post_recycles: Vec<(u32, u64)>,
     /// Flow cache fast-path: cross-binding in-place rewrites
@@ -110,7 +110,7 @@ pub(crate) struct WorkerScratch {
     /// inside the RX loop). Reserved for the cross-binding
     /// fast-path; not yet wired (hence the expiring expectation below).
     #[expect(dead_code, reason = "#17195: dead in every build checked (release and --tests stripped probes in docs/log/17195.md); retained deliberately, so expect fires if a caller appears and the item should then lose this attribute instead of regaining allow(dead_code)")]
-    pub(crate) scratch_cross_binding_tx: Vec<(usize, PreparedTxRequest)>,
+    pub(in crate::afxdp) scratch_cross_binding_tx: Vec<(usize, PreparedTxRequest)>,
     /// #15947 (H29-01): each teardown also carries the triggering RST's
     /// own forward (key + desc addr), so the lifecycle drain can exempt
     /// exactly that request from the pending-forward cancel — the

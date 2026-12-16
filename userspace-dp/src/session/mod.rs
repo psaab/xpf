@@ -1559,7 +1559,7 @@ pub(crate) fn tcp_close_window_ns(class: TcpCloseClass, timeouts: &SessionTimeou
 /// packet-flag branch: a single closing packet cannot establish
 /// TIME_WAIT, and #3227 forbids extending a closing reap from that path.
 #[inline]
-pub(crate) fn tcp_close_window_for_entry(
+pub(in crate::session) fn tcp_close_window_for_entry(
     entry: &SessionEntry,
     timeouts: &SessionTimeouts,
 ) -> u64 {

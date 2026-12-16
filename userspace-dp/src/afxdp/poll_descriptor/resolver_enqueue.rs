@@ -129,6 +129,7 @@ pub(super) fn claim_window_attempt(
 /// Medium). Returns true iff it actually enqueued (i.e. was not throttled
 /// and the iface had a name). Cold-path only.
 #[inline]
+#[cfg(test)]
 pub(super) fn try_enqueue_resolver(
     resolver: &NeighborResolver,
     throttle: &mut FastMap<(i32, IpAddr), u64>,

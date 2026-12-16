@@ -16,9 +16,10 @@
 //! - Per-zone rate limiting (caller supplies rate-limit predicate).
 
 use super::vxlan::{
-    VXLAN_IPV4_OVERHEAD, VXLAN_IPV6_OVERHEAD, fold_ones_complement, inner_l3_offset,
-    ipv4_header_checksum, ones_complement_add_bytes,
+    fold_ones_complement, inner_l3_offset, ipv4_header_checksum, ones_complement_add_bytes,
 };
+#[cfg(test)]
+use super::vxlan::{VXLAN_IPV4_OVERHEAD, VXLAN_IPV6_OVERHEAD};
 use crate::afxdp::cos::redirect_pool::{PooledBuffer, checkout_with_capacity};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -34,6 +35,7 @@ const IPPROTO_IPV6_FRAG: u8 = 44;
 /// Compute total outer VXLAN overhead in bytes subtracted from underlay MTU:
 /// 50B for IPv4 underlay, 70B for IPv6 underlay, plus outer 802.1Q VLAN (4B) if present,
 /// plus any inner VLAN tag bytes (4B per tag).
+#[cfg(test)]
 #[inline]
 pub(crate) fn vxlan_outer_overhead(
     underlay_is_v6: bool,
@@ -49,6 +51,7 @@ pub(crate) fn vxlan_outer_overhead(
 }
 
 /// Effective post-encap inner L3 MTU for a VXLAN-backed bridge domain.
+#[cfg(test)]
 #[inline]
 pub(crate) fn effective_vxlan_inner_mtu(
     underlay_mtu: usize,

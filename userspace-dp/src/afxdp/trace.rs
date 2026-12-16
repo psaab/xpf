@@ -626,6 +626,7 @@ impl PacketTraceBuilder {
         self.commit_with_mask(hub, now_ns, None)
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn record(&self) -> &TraceRecord {
         &self.record
@@ -883,6 +884,7 @@ impl TraceHub {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn is_armed(&self) -> bool {
         self.armed_session.load(Ordering::Relaxed) != 0

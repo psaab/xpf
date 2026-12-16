@@ -544,6 +544,7 @@ fn effective_last_activity_ns(
 
 /// Deterministic full-table sweep entry point for tests (drives exact `now_ns`
 /// across all 64 shards without sleeps).
+#[cfg(test)]
 pub(crate) fn sweep_shared_sessions_once_at(
     domain: &SessionDomain,
     now_ns: u64,

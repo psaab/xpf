@@ -186,6 +186,7 @@ pub(in crate::afxdp) fn select_exact_cos_guarantee_queue_with_fast_path(
 }
 
 #[inline]
+#[cfg(test)]
 pub(super) fn select_exact_cos_guarantee_queue_with_lease_telemetry(
     root: &mut CoSInterfaceRuntime,
     queue_fast_path: &[WorkerCoSQueueFastPath],

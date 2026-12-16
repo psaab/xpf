@@ -2,12 +2,14 @@
 //! tunnel-inner capture taps for AF_XDP in-dataplane capture (`#19586`).
 
 use super::{
-    CAP_DIR_RX, CAP_DIR_TUNNEL_OUT, CAP_DIR_TX, CapturedPacket, LINKTYPE_ETHERNET, LINKTYPE_RAW,
-    direction_label, epb_direction_flags,
+    CAP_DIR_RX, CAP_DIR_TUNNEL_OUT, CAP_DIR_TX, LINKTYPE_ETHERNET, LINKTYPE_RAW,
 };
+#[cfg(test)]
+use super::{CapturedPacket, direction_label, epb_direction_flags};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// Encode a batch of captured packets as standard nanosecond PCAP (`0xA1B23C4D`).
+#[cfg(test)]
 pub(crate) fn encode_pcap(packets: &[CapturedPacket], snaplen: u32, link_type: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(24 + packets.len() * 128);
     out.extend_from_slice(&0xa1b2_3c4du32.to_le_bytes()); // nanosecond PCAP magic
@@ -30,6 +32,7 @@ pub(crate) fn encode_pcap(packets: &[CapturedPacket], snaplen: u32, link_type: u
 /// Encode a batch of captured packets as standard PCAPNG with nanosecond
 /// resolution (`if_tsresol=9`), per-interface IDBs, `epb_flags` direction bits,
 /// and human-readable `opt_comment` annotations.
+#[cfg(test)]
 pub(crate) fn encode_pcapng<F>(packets: &[CapturedPacket], snaplen: u32, mut iface_name: F) -> Vec<u8>
 where
     F: FnMut(i32) -> String,
@@ -61,6 +64,7 @@ where
     out
 }
 
+#[cfg(test)]
 fn push_pcapng_option(buf: &mut Vec<u8>, code: u16, value: &[u8]) {
     buf.extend_from_slice(&code.to_le_bytes());
     buf.extend_from_slice(&(value.len() as u16).to_le_bytes());
@@ -69,11 +73,13 @@ fn push_pcapng_option(buf: &mut Vec<u8>, code: u16, value: &[u8]) {
     buf.extend_from_slice(&[0u8; 4][..pad]);
 }
 
+#[cfg(test)]
 fn push_pcapng_end_options(buf: &mut Vec<u8>) {
     buf.extend_from_slice(&0u16.to_le_bytes());
     buf.extend_from_slice(&0u16.to_le_bytes());
 }
 
+#[cfg(test)]
 fn write_pcapng_block(out: &mut Vec<u8>, block_type: u32, body: &[u8]) {
     let total_len = (12 + body.len()) as u32;
     out.extend_from_slice(&block_type.to_le_bytes());
@@ -82,6 +88,7 @@ fn write_pcapng_block(out: &mut Vec<u8>, block_type: u32, body: &[u8]) {
     out.extend_from_slice(&total_len.to_le_bytes());
 }
 
+#[cfg(test)]
 fn write_pcapng_shb(out: &mut Vec<u8>, user_appl: &str) {
     let mut body = Vec::with_capacity(64);
     body.extend_from_slice(&0x1a2b_3c4du32.to_le_bytes()); // Byte-Order Magic
@@ -95,6 +102,7 @@ fn write_pcapng_shb(out: &mut Vec<u8>, user_appl: &str) {
     write_pcapng_block(out, 0x0a0d_0d0a, &body);
 }
 
+#[cfg(test)]
 fn write_pcapng_idb(out: &mut Vec<u8>, link_type: u16, snaplen: u32, name: &str) {
     let mut body = Vec::with_capacity(64);
     body.extend_from_slice(&link_type.to_le_bytes());
@@ -108,6 +116,7 @@ fn write_pcapng_idb(out: &mut Vec<u8>, link_type: u16, snaplen: u32, name: &str)
     write_pcapng_block(out, 0x0000_0001, &body);
 }
 
+#[cfg(test)]
 fn write_pcapng_epb(out: &mut Vec<u8>, iface_id: u32, pkt: &CapturedPacket, comment: &str) {
     let ts_ns = pkt
         .ts_sec

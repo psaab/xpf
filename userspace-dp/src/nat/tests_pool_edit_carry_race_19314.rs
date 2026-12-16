@@ -39,7 +39,6 @@ use std::time::Duration;
 
 const A1: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 10);
 const A2: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 11);
-const A3: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 12);
 const TIMEOUT_NS: u64 = 300 * 1_000_000_000;
 const WATCHDOG_TIMEOUT: Duration = Duration::from_secs(10);
 

@@ -1,17 +1,17 @@
 use super::*;
 
-pub(crate) struct SharedCoSState {
-    pub(crate) owner_worker_by_queue: Arc<EpochArcSwap<BTreeMap<(i32, u8), u32>>>,
-    pub(crate) owner_live_by_queue: Arc<EpochArcSwap<BTreeMap<(i32, u8), Arc<BindingLiveState>>>>,
-    pub(crate) root_leases: Arc<EpochArcSwap<BTreeMap<i32, Arc<SharedCoSRootLease>>>>,
-    pub(crate) exact_backlogs: Arc<EpochArcSwap<BTreeMap<i32, Arc<SharedCoSExactBacklog>>>>,
-    pub(crate) queue_leases: Arc<EpochArcSwap<BTreeMap<(i32, u8), Arc<SharedCoSQueueLease>>>>,
+pub(in crate::afxdp) struct SharedCoSState {
+    pub(in crate::afxdp) owner_worker_by_queue: Arc<EpochArcSwap<BTreeMap<(i32, u8), u32>>>,
+    pub(in crate::afxdp) owner_live_by_queue: Arc<EpochArcSwap<BTreeMap<(i32, u8), Arc<BindingLiveState>>>>,
+    pub(in crate::afxdp) root_leases: Arc<EpochArcSwap<BTreeMap<i32, Arc<SharedCoSRootLease>>>>,
+    pub(in crate::afxdp) exact_backlogs: Arc<EpochArcSwap<BTreeMap<i32, Arc<SharedCoSExactBacklog>>>>,
+    pub(in crate::afxdp) queue_leases: Arc<EpochArcSwap<BTreeMap<(i32, u8), Arc<SharedCoSQueueLease>>>>,
     /// #917: per-shared_exact-queue V_min coordination Arcs.
     /// Allocated once per shared_exact CoS queue (mirror of
     /// `queue_leases`) and Arc-cloned to every worker servicing the
     /// queue. Slot count = configured num_workers; updated by the
     /// same reconcile pass that rebuilds leases.
-    pub(crate) queue_vtime_floors:
+    pub(in crate::afxdp) queue_vtime_floors:
         Arc<EpochArcSwap<BTreeMap<(i32, u8), Arc<SharedCoSQueueVtimeFloor>>>>,
 }
 
@@ -56,13 +56,13 @@ impl SharedCoSState {
 /// address and fool `ptr_eq`.
 #[cfg(test)]
 #[derive(Clone)]
-pub(crate) struct PrePublishSiblings {
-    pub(crate) cos_owner_worker_by_queue: Arc<BTreeMap<(i32, u8), u32>>,
-    pub(crate) cos_owner_live_by_queue: Arc<BTreeMap<(i32, u8), Arc<BindingLiveState>>>,
-    pub(crate) cos_root_leases: Arc<BTreeMap<i32, Arc<SharedCoSRootLease>>>,
-    pub(crate) cos_exact_backlogs: Arc<BTreeMap<i32, Arc<SharedCoSExactBacklog>>>,
-    pub(crate) cos_queue_leases: Arc<BTreeMap<(i32, u8), Arc<SharedCoSQueueLease>>>,
-    pub(crate) cos_queue_vtime_floors: Arc<BTreeMap<(i32, u8), Arc<SharedCoSQueueVtimeFloor>>>,
-    pub(crate) ha_fabrics: Arc<Vec<FabricLink>>,
-    pub(crate) previous_view: Arc<RuntimeView>,
+pub(in crate::afxdp) struct PrePublishSiblings {
+    pub(in crate::afxdp) cos_owner_worker_by_queue: Arc<BTreeMap<(i32, u8), u32>>,
+    pub(in crate::afxdp) cos_owner_live_by_queue: Arc<BTreeMap<(i32, u8), Arc<BindingLiveState>>>,
+    pub(in crate::afxdp) cos_root_leases: Arc<BTreeMap<i32, Arc<SharedCoSRootLease>>>,
+    pub(in crate::afxdp) cos_exact_backlogs: Arc<BTreeMap<i32, Arc<SharedCoSExactBacklog>>>,
+    pub(in crate::afxdp) cos_queue_leases: Arc<BTreeMap<(i32, u8), Arc<SharedCoSQueueLease>>>,
+    pub(in crate::afxdp) cos_queue_vtime_floors: Arc<BTreeMap<(i32, u8), Arc<SharedCoSQueueVtimeFloor>>>,
+    pub(in crate::afxdp) ha_fabrics: Arc<Vec<FabricLink>>,
+    pub(in crate::afxdp) previous_view: Arc<RuntimeView>,
 }

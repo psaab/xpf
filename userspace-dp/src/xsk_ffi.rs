@@ -943,7 +943,7 @@ impl RingRx {
 
     /// Relaxed read of raw kernel producer/consumer pointers.
     /// Use for diagnostics only — does NOT touch cached ring state.
-    #[cfg_attr(not(feature = "debug-log"), expect(dead_code, reason = "#17212: read only under debug-log"))]
+    #[cfg_attr(all(not(feature = "debug-log"), not(test)), expect(dead_code, reason = "#17212: read only under debug-log or test"))]
     pub fn available_relaxed(&self) -> u32 {
         let prod = unsafe { bridge_xsk_ring_cons_producer(&*self.ring) };
         let cons = unsafe { bridge_xsk_ring_cons_consumer(&*self.ring) };

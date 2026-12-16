@@ -14,15 +14,14 @@ pub(in crate::afxdp) use deferred_prewarm::DeferredPrewarmExecutor;
 #[cfg(test)]
 #[allow(unused_imports)]
 pub(in crate::afxdp) use deferred_prewarm::DeferredPrewarmJob;
-pub(in crate::afxdp) use shared_sweeper::{
-    SharedSessionSweeper, SharedSweepReport, SweeperResyncLatch, sweep_shared_sessions_once_at,
-};
+pub(in crate::afxdp) use shared_sweeper::{SharedSessionSweeper, SweeperResyncLatch};
 #[cfg(test)]
 #[allow(unused_imports)]
 pub(in crate::afxdp) use shared_sweeper::{
     MAX_DEFERRED_SWEEPER_CLOSES, SHARED_SWEEP_BACKLOG_INTERVAL, SHARED_SWEEP_INTERVAL,
-    SHARED_SWEEP_MAX_SLICE_BUDGET, SHARED_SWEEP_REAP_BUDGET, sweep_shared_sessions_slice,
-    sweeper_next_wait_interval, sweeper_slice_budget,
+    SHARED_SWEEP_MAX_SLICE_BUDGET, SHARED_SWEEP_REAP_BUDGET, SharedSweepReport,
+    sweep_shared_sessions_once_at, sweep_shared_sessions_slice, sweeper_next_wait_interval,
+    sweeper_slice_budget,
 };
 mod counter_query;
 mod export;

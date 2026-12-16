@@ -59,6 +59,7 @@ pub(in crate::afxdp) fn select_mirror_config(
 }
 
 #[inline]
+#[cfg(test)]
 pub(in crate::afxdp) fn resolve_mirror_config(
     forwarding: &ForwardingState,
     ingress_ifindex: i32,

@@ -1190,11 +1190,12 @@ pub(in crate::afxdp) use self::coordinator::{
     WARM_GC_INTERVAL_NS, WARM_GC_MAX_AGE_NS, WARM_PER_KEY_RATE_LIMIT_NS, WARM_QUEUE_DEPTH,
 };
 #[cfg(test)]
-pub(crate) use self::worker::fabric_queue_hash_seeded;
+pub(in crate::afxdp) use self::worker::fabric_queue_hash_seeded;
+pub(in crate::afxdp) use self::worker::{BindingWorker, fabric_queue_hash};
 pub(crate) use self::worker::{
-    BindingLiveSnapshot, BindingWorker, SyncedSessionEntry, WorkerCoSState, WorkerControlChannels,
+    BindingLiveSnapshot, SyncedSessionEntry, WorkerCoSState, WorkerControlChannels,
     WorkerLaunchPlan, WorkerPublishedTelemetry, WorkerSharedDataplane, XskBindMode,
-    fabric_queue_hash, push_recent_exception, push_recent_session_delta, worker_loop,
+    push_recent_exception, push_recent_session_delta, worker_loop,
 };
 
 // Lifted from `poll_binding` so the per-descriptor batch function

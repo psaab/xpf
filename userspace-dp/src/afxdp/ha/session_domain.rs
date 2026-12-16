@@ -625,7 +625,7 @@ impl SessionDomain {
     /// defect #6592 closed and the reason [`RuntimeViewReader::load`] is the
     /// single-load primitive.
     #[inline]
-    pub(crate) fn runtime_view(&self) -> arc_swap::Guard<Arc<RuntimeView>> {
+    pub(in crate::afxdp) fn runtime_view(&self) -> arc_swap::Guard<Arc<RuntimeView>> {
         self.runtime.load()
     }
 }

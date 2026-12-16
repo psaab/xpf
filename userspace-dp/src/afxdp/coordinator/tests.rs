@@ -298,7 +298,7 @@ impl Coordinator {
     /// catch a third apply path that forgets its counter prune; adding a
     /// test-only exception to its list would raise `coordinator/mod.rs` from 1 to
     /// 2 and mask exactly the apply it exists to catch.
-    pub(crate) fn set_forwarding_for_test(&mut self, forwarding: ForwardingState) {
+    pub(in crate::afxdp) fn set_forwarding_for_test(&mut self, forwarding: ForwardingState) {
         self.forwarding = forwarding;
         self.publish_runtime_view();
     }

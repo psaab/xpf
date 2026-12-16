@@ -52,12 +52,14 @@ impl ForwardingActiveRgs {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(in crate::afxdp) fn clear(&mut self) {
         self.bits = 0;
         self.overflow = None;
     }
 
+    #[cfg(test)]
     #[inline]
     pub(in crate::afxdp) fn is_empty(&self) -> bool {
         self.bits == 0 && self.overflow.as_ref().is_none_or(Vec::is_empty)

@@ -24,9 +24,9 @@ use super::*;
 /// there) — but blocking it forces all construction through the
 /// explicit literal so any future field with non-trivial init
 /// requirements can't accidentally bypass it.
-pub(crate) struct WorkerCos {
-    pub(crate) cos_fast_interfaces: FastMap<i32, WorkerCoSInterfaceFastPath>,
-    pub(crate) cos_interfaces: FastMap<i32, CoSInterfaceRuntime>,
+pub(in crate::afxdp) struct WorkerCos {
+    pub(in crate::afxdp) cos_fast_interfaces: FastMap<i32, WorkerCoSInterfaceFastPath>,
+    pub(in crate::afxdp) cos_interfaces: FastMap<i32, CoSInterfaceRuntime>,
     pub(crate) cos_interface_order: Vec<i32>,
     pub(crate) cos_interface_rr: usize,
     pub(crate) cos_nonempty_interfaces: usize,
@@ -63,8 +63,8 @@ pub(crate) struct WorkerCos {
     /// the ring-buffer allocation is retained across drains. Only ONE of the
     /// two is consumed per batch (the head item's variant decides), so the
     /// other keeps its capacity untouched. Allocation-free after warmup.
-    pub(crate) cos_local_batch_scratch: std::collections::VecDeque<TxRequest>,
-    pub(crate) cos_prepared_batch_scratch: std::collections::VecDeque<PreparedTxRequest>,
+    pub(in crate::afxdp) cos_local_batch_scratch: std::collections::VecDeque<TxRequest>,
+    pub(in crate::afxdp) cos_prepared_batch_scratch: std::collections::VecDeque<PreparedTxRequest>,
     /// Phase 3: armed across `ingest_cos_pending_tx_with_provenance` so
     /// `enqueue_cos_item` records dirty exact-backlog egress ifindexes and
     /// flushes `publish_cos_exact_backlog` once per dirty interface at ingest

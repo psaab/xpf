@@ -44,6 +44,7 @@ impl EventFrame {
         )
     }
 
+    #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
         reason = "#17200: wide dataplane signature; census in docs/log/17200.md"
@@ -150,6 +151,7 @@ impl EventFrame {
         )
     }
 
+    #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
         reason = "#17200: wide dataplane signature; census in docs/log/17200.md"

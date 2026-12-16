@@ -439,7 +439,7 @@ fn d14_zone_gate(
 /// The function does not load the shared ArcSwap and has a source-level canary
 /// assertion (`runtime_view_publish_canary`) guarding zero additional
 /// RuntimeView loads.
-pub(crate) fn adjudicate_ipsec_inner(
+pub(in crate::afxdp) fn adjudicate_ipsec_inner(
     view: &RuntimeView,
     input: IpsecInnerInput<'_>,
 ) -> IpsecInnerDecision {
@@ -538,7 +538,7 @@ pub(crate) fn post_ipsec_inner_verdict(
 /// Direct helper for a descriptor already owned by a worker. It builds the
 /// borrowed payload view from the pool slot then invokes D13/D14; ownership is
 /// retained by the caller until the verdict ACK (`IpsecInnerSlabPool::ack_release`).
-pub(crate) fn adjudicate_descriptor(
+pub(in crate::afxdp) fn adjudicate_descriptor(
     view: &RuntimeView,
     pool: &IpsecInnerSlabPool,
     descriptor: &IpsecInnerDescriptor,

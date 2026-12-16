@@ -119,7 +119,7 @@ fn proto_mask_contains(mask: &[u64; 4], proto: u8) -> bool {
 }
 
 #[derive(Clone, Debug, Default)]
-pub(super) struct CompiledPacketFilter {
+pub(in crate::afxdp) struct CompiledPacketFilter {
     enforced: bool,
     rules: Vec<CompiledFilterRule>,
 }

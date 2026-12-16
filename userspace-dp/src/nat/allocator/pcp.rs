@@ -376,6 +376,7 @@ impl PortAllocator {
     }
 
     /// Number of active PCP-pinned mappings in this allocator.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn pcp_pinned_count(&self) -> u64 {
         self.shared.pcp_pinned_count.load(Ordering::Acquire)

@@ -30,7 +30,7 @@ mod tunnel_supervision;
 mod wg_control;
 pub(in crate::afxdp) use wg_control::bind_tailscale_reuseport_udp;
 mod worker_manager;
-pub(crate) use bpf_maps::BpfMaps;
+pub(in crate::afxdp) use bpf_maps::BpfMaps;
 pub(crate) use idle_lease_sync_8121::{
     IdleLeaseImportCounts, LeaseExportCaptures, LeasePoolId, LeasePoolMode, PoolDisplayLease,
     PoolIdleLease,
@@ -69,8 +69,8 @@ use cos_leases::{
     unique_interface_owner_worker_id,
 };
 #[cfg(test)]
-pub(crate) use cos_state::PrePublishSiblings;
-pub(crate) use cos_state::SharedCoSState;
+pub(in crate::afxdp) use cos_state::PrePublishSiblings;
+pub(in crate::afxdp) use cos_state::SharedCoSState;
 pub(in crate::afxdp) use ha_state::HaState;
 pub(in crate::afxdp) use ha_state::lock_ha_recover;
 pub(in crate::afxdp) use routing_domain::{configured_routing_domains, synced_routing_domain_in};
@@ -414,7 +414,7 @@ pub struct Coordinator {
     /// handle holds this same `Arc<ArcSwap<..>>`, so a `store` the coordinator
     /// makes is visible to a reader that took its handle before the store —
     /// which a cloned `ArcSwap` would not give.
-    pub(crate) bpf_maps: Arc<ArcSwap<BpfMaps>>,
+    pub(in crate::afxdp) bpf_maps: Arc<ArcSwap<BpfMaps>>,
     pub(crate) reinject_core: Arc<crate::slowpath_reinject_9506::ReinjectCore>,
     pub(crate) reinject_target: Arc<arc_swap::ArcSwapOption<SlowPathReinjector>>,
     pub(crate) slow_path: Option<Arc<SlowPathReinjector>>,
@@ -466,7 +466,7 @@ pub struct Coordinator {
     /// plan share it; `stop_inner` retires the workers' claims but never replaces it.
     pub(in crate::afxdp) steering_owners: Arc<crate::afxdp::bpf_map::SteeringRowOwners>,
     pub(in crate::afxdp) ha: HaState,
-    pub(crate) cos: SharedCoSState,
+    pub(in crate::afxdp) cos: SharedCoSState,
     pub(crate) forwarding_groups: Arc<crate::forwarding_groups::ForwardingGroupEngine>,
     pub(crate) neighbors: NeighborManager,
     /// #19580: Shared Maglev L4 load-balancer engine.
@@ -497,7 +497,7 @@ pub struct Coordinator {
         std::sync::Arc<crate::session::pptp_control::PptpControlInbox>,
     pub(in crate::afxdp) workers: WorkerManager,
     pub(crate) mirror_targets: Arc<EpochArcSwap<MirrorTargetMap>>,
-    pub(crate) forwarding: ForwardingState,
+    pub(in crate::afxdp) forwarding: ForwardingState,
     /// #9803: `update_fabrics` may replace the helper's retained fabric rows
     /// before the next full snapshot arrives. If the replacement changes the
     /// binding-plan half, the next apply must take the full replan path even
@@ -516,12 +516,12 @@ pub struct Coordinator {
     pub(crate) recent_exceptions: Arc<Mutex<ExceptionEventRing>>,
     pub(crate) recent_session_deltas: Arc<Mutex<VecDeque<SessionDeltaInfo>>>,
     pub(crate) last_resolution: Arc<Mutex<Option<ResolutionEvent>>>,
-    pub(crate) validation: ValidationState,
+    pub(in crate::afxdp) validation: ValidationState,
     /// Immutable capture identities and their P-MECH route/policy inventory
     /// are published together on every full or partial RuntimeView update.
-    pub(crate) ipsec_tunnel_rows: Arc<IpsecTunnelRows>,
+    pub(in crate::afxdp) ipsec_tunnel_rows: Arc<IpsecTunnelRows>,
     pub(crate) ipsec_snapshot_generation: u64,
-    pub(crate) pmech_inventory: Arc<PMechInventory>,
+    pub(in crate::afxdp) pmech_inventory: Arc<PMechInventory>,
     pub(crate) runtime_view_publication_generation: u64,
     /// #18603: cached `userspace_ctrl_gen` map fd, last-stamped generation,
     /// and write diagnostics (`ctrl_stamp.rs`).
@@ -737,14 +737,14 @@ pub struct Coordinator {
     ///
     /// Absent from release builds; per-instance so parallel tests never race.
     #[cfg(test)]
-    pub(crate) runtime_view_at_publish: Option<(Arc<RuntimeView>, Arc<RuntimeView>)>,
+    pub(in crate::afxdp) runtime_view_at_publish: Option<(Arc<RuntimeView>, Arc<RuntimeView>)>,
     /// #6593: every worker-visible sibling structure that MUST be published
     /// before the runtime view, captured at the instant just before the view
     /// store. See `PrePublishSiblings` for the invariant and why it retains
     /// `Arc`s. Absent from release builds; per-instance so parallel tests
     /// never race.
     #[cfg(test)]
-    pub(crate) prepublish_siblings: Option<PrePublishSiblings>,
+    pub(in crate::afxdp) prepublish_siblings: Option<PrePublishSiblings>,
     /// #6244: typed reconcile progress + failure identity. Replaces the
     /// former free-form `String` side-channel; the legacy operator string is
     /// rendered only at the `reconcile_debug` / `debug_reconcile_stage` wire
@@ -1081,6 +1081,7 @@ impl Coordinator {
     }
 
     /// #18792: deterministic full-table `SharedSessionSweeper` pass at `now_ns`.
+    #[cfg(test)]
     pub fn sweep_shared_sessions_once_at(
         &self,
         now_ns: u64,
@@ -2327,7 +2328,7 @@ impl Coordinator {
         repairs
     }
 
-    pub(crate) fn replay_synced_sessions(
+    pub(in crate::afxdp) fn replay_synced_sessions(
         &self,
         entries: &[SyncedSessionEntry],
         worker_command_queues: &WorkerCommandQueues,
@@ -3184,7 +3185,7 @@ impl Coordinator {
     /// generation against old forwarding — the #6592 mirror, moved to the
     /// writer side. It cannot, and that must stay true.
     #[cfg(test)]
-    pub(crate) fn published_validation(&self) -> ValidationState {
+    pub(in crate::afxdp) fn published_validation(&self) -> ValidationState {
         self.ha.runtime.load().validation()
     }
 
@@ -3202,7 +3203,7 @@ impl Coordinator {
     /// `self.validation` themselves first; that is now redundant but reads as
     /// the intent.
     #[cfg(test)]
-    pub(crate) fn seed_published_validation(&mut self, validation: ValidationState) {
+    pub(in crate::afxdp) fn seed_published_validation(&mut self, validation: ValidationState) {
         self.validation = validation;
         self.republish_runtime_validation();
     }

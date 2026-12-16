@@ -88,6 +88,7 @@ pub(crate) fn direction_label(dir_bit: u8) -> &'static str {
 }
 
 /// PCAPNG `epb_flags` direction bits (1 = inbound, 2 = outbound).
+#[cfg(test)]
 pub(crate) fn epb_direction_flags(dir_bit: u8) -> u32 {
     match dir_bit {
         CAP_DIR_RX | CAP_DIR_TUNNEL_IN => 1,
@@ -885,6 +886,7 @@ impl CaptureHub {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn is_armed(&self) -> bool {
         self.armed_session.load(Ordering::Relaxed) != 0
@@ -1377,7 +1379,10 @@ pub(in crate::afxdp) use encode::{
     capture_tx_exact_prepared_batch, capture_tx_local_batch, capture_tx_prepared_batch,
 };
 #[allow(unused_imports)]
-pub(crate) use encode::{encode_pcap, encode_pcapng, format_ip_bytes, parse_proto_filter};
+pub(crate) use encode::{format_ip_bytes, parse_proto_filter};
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use encode::{encode_pcap, encode_pcapng};
 
 #[cfg(test)]
 #[path = "capture_tests.rs"]

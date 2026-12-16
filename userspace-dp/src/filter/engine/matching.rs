@@ -172,29 +172,6 @@ fn flex_matches(term: &FilterTerm, flex_l3: Option<&[u8]>, flex_l4: Option<&[u8]
     (val & term.flex_mask) == term.flex_value
 }
 
-/// Check whether a single filter term matches the given packet fields.
-/// All specified criteria must match (AND logic). Empty criteria = match any.
-#[inline(always)]
-pub(super) fn term_matches(
-    term: &FilterTerm,
-    src_ip: IpAddr,
-    dst_ip: IpAddr,
-    protocol: u8,
-    src_port: u16,
-    dst_port: u16,
-    dscp: u8,
-    extra: TermMatchExtra<'_>,
-) -> bool {
-    match (src_ip, dst_ip) {
-        (IpAddr::V4(src), IpAddr::V4(dst)) => {
-            term_matches_v4(term, src, dst, protocol, src_port, dst_port, dscp, extra)
-        }
-        (IpAddr::V6(src), IpAddr::V6(dst)) => {
-            term_matches_v6(term, src, dst, protocol, src_port, dst_port, dscp, extra)
-        }
-        _ => false,
-    }
-}
 /// The XDP shim uses 255 when a fragment has no usable L4 header. Resolve that
 /// sentinel from the packet's IP header when available; an unresolved sentinel
 /// fails closed for protocol-constrained terms instead of matching every bit.
@@ -420,21 +397,6 @@ pub(in crate::filter) fn term_matches_family<F: AddrFamily>(
     true
 }
 
-#[inline(always)]
-#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
-pub(super) fn term_matches_v4(
-    term: &FilterTerm,
-    src_ip: Ipv4Addr,
-    dst_ip: Ipv4Addr,
-    protocol: u8,
-    src_port: u16,
-    dst_port: u16,
-    dscp: u8,
-    extra: TermMatchExtra<'_>,
-) -> bool {
-    term_matches_family::<V4Family>(term, src_ip, dst_ip, protocol, src_port, dst_port, dscp, extra)
-}
-
 /// #7174 (C19): a port constraint must not be evaluated against the SYNTHETIC
 /// ports of a non-first fragment.
 ///
@@ -589,19 +551,4 @@ fn port_match(constrained: bool, except: bool, matcher: &PortMatcher, port: u16)
         return false;
     }
     matcher.matches(port) ^ except
-}
-
-#[inline(always)]
-#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
-pub(super) fn term_matches_v6(
-    term: &FilterTerm,
-    src_ip: Ipv6Addr,
-    dst_ip: Ipv6Addr,
-    protocol: u8,
-    src_port: u16,
-    dst_port: u16,
-    dscp: u8,
-    extra: TermMatchExtra<'_>,
-) -> bool {
-    term_matches_family::<V6Family>(term, src_ip, dst_ip, protocol, src_port, dst_port, dscp, extra)
 }

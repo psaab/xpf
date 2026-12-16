@@ -466,19 +466,6 @@ mod worker_setup_harness {
         )
     }
 
-    pub(super) fn drive_worker_setup_with_shared_cache(
-        binding_plans: Vec<BindingPlan>,
-        session_limit_shard: (u32, u32),
-        shared_syn_cookie_validated: Arc<crate::screen::SynCookieValidatedCache>,
-    ) -> SetupObservation {
-        drive_worker_setup_with_forwarding(
-            binding_plans,
-            session_limit_shard,
-            shared_syn_cookie_validated,
-            Arc::new(ForwardingState::default()),
-        )
-    }
-
     pub(super) fn drive_worker_setup_with_forwarding(
         binding_plans: Vec<BindingPlan>,
         session_limit_shard: (u32, u32),

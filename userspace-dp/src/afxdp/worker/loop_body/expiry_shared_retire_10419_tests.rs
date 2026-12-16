@@ -10,8 +10,6 @@ use std::sync::{Arc, Mutex};
 // These cells bind the #10419 retirement predicate to both pieces of identity
 // carried by the local expiry record. A revert that removes only the helper
 // call, drops the session-id fence, or broadens it to ordinary origins goes RED.
-type SharedMap = Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>;
-
 struct SharedMaps {
     sessions: std::sync::Arc<crate::afxdp::ShardedSharedSessions>,
     nat_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,

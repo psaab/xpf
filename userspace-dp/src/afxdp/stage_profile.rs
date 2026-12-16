@@ -436,6 +436,7 @@ impl StageProfileHub {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn is_armed(&self) -> bool {
         self.armed_session.load(Ordering::Relaxed) != 0
@@ -848,6 +849,7 @@ impl ObservabilityHub {
         self.any_armed.0.load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn is_any_armed(&self) -> bool {
         self.any_armed_mask() != 0

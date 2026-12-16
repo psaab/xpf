@@ -131,8 +131,6 @@ fn entry(src_port: u16) -> SyncedSessionEntry {
     source_nat_static: None, }
 }
 
-type SharedMap = Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>;
-
 struct SharedMaps {
     sessions: std::sync::Arc<crate::afxdp::ShardedSharedSessions>,
     nat_sessions: Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,

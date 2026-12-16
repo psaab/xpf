@@ -22,6 +22,7 @@ const ETH_P_IPV4: u16 = 0x0800;
 const ETH_P_IPV6: u16 = 0x86dd;
 
 /// Default maximum wire frame size matching AF_XDP UMEM frame size (4096 B).
+#[cfg(test)]
 pub(crate) const LB_MAX_FRAME_SIZE: usize = 4096;
 
 static OUTER_IPV4_ID: AtomicU16 = AtomicU16::new(1);

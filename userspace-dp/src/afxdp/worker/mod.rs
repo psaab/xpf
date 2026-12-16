@@ -27,13 +27,13 @@ pub(crate) use telemetry::WorkerTelemetry;
 // #959 Phase 2: per-binding reusable scratch buffers live in
 // worker/scratch.rs.
 mod scratch;
-pub(crate) use scratch::WorkerScratch;
+pub(in crate::afxdp) use scratch::WorkerScratch;
 
 // #959 Phase 3: per-binding CoS scheduling state lives in
 // worker/cos_state.rs (the `cos` module name is taken by
 // worker/cos.rs which holds runtime helpers).
 mod cos_state;
-pub(crate) use cos_state::WorkerCos;
+pub(in crate::afxdp) use cos_state::WorkerCos;
 
 // #959 Phase 4: per-binding TX-disposition packet counters live in
 // worker/tx_counters.rs.
@@ -52,7 +52,7 @@ pub(crate) use timers::WorkerTimers;
 // #959 Phase 7: per-binding TX pipeline state lives in
 // worker/tx_pipeline.rs.
 mod tx_pipeline;
-pub(crate) use tx_pipeline::{WorkerTxPipeline, tx_submit_sidecar_len};
+pub(in crate::afxdp) use tx_pipeline::{WorkerTxPipeline, tx_submit_sidecar_len};
 
 // #959 Phase 8: per-binding registration / identity metadata lives
 // in worker/bind_meta.rs.
@@ -63,7 +63,7 @@ pub(crate) use bind_meta::WorkerBindMeta;
 // worker/flow_cache_state.rs (the `flow_cache` name is taken by
 // the `FlowCache` data structure in src/afxdp/flow_cache.rs).
 mod flow_cache_state;
-pub(crate) use flow_cache_state::WorkerFlowCacheState;
+pub(in crate::afxdp) use flow_cache_state::WorkerFlowCacheState;
 
 // #959 Phase 11 — XSK kernel-ring handles in
 // worker/xsk_rings.rs. Holds the three socket-ring objects
@@ -131,7 +131,7 @@ use super::cos::{
     release_all_cos_queue_leases, release_all_cos_root_leases,
 };
 
-pub(crate) struct BindingWorker {
+pub(in crate::afxdp) struct BindingWorker {
     pub(crate) slot: u32,
     pub(crate) queue_id: u32,
     pub(crate) worker_id: u32,
@@ -146,21 +146,21 @@ pub(crate) struct BindingWorker {
     /// Keep UMEM after the XSK handles in declaration order. Rust drops
     /// struct fields in declaration order, and libxdp sockets must be deleted
     /// before the backing UMEM can be deleted in shared mode.
-    pub(crate) umem: WorkerUmem,
+    pub(in crate::afxdp) umem: WorkerUmem,
     /// #959 Phase 7 + Phase 10: 8 TX pipeline fields extracted into
     /// `WorkerTxPipeline` (Phase 7 brought 7; Phase 10 added
     /// `outstanding_tx` once the BindingStatus mirror collision was
     /// resolved by type-level disambiguation). Field semantics
     /// unchanged; access via `binding.tx_pipeline.X`.
-    pub(crate) tx_pipeline: WorkerTxPipeline,
+    pub(in crate::afxdp) tx_pipeline: WorkerTxPipeline,
     /// #959 Phase 3: 5 `cos_*` per-binding CoS scheduling fields
     /// extracted into `WorkerCos`. Field semantics unchanged;
     /// access via `binding.cos.cos_X`.
-    pub(crate) cos: WorkerCos,
+    pub(in crate::afxdp) cos: WorkerCos,
     /// #959 Phase 2: 11 `scratch_*` reusable buffers extracted into
     /// `WorkerScratch`. Field semantics unchanged; access via
     /// `binding.scratch.scratch_X`.
-    pub(crate) scratch: WorkerScratch,
+    pub(in crate::afxdp) scratch: WorkerScratch,
     /// #18560: descriptors an earlier pass parked because they were stamped
     /// with a forwarding view this worker has left (`PrevViews`). The next
     /// poll of this binding runs a held pass over them under that view.
@@ -200,7 +200,7 @@ pub(crate) struct BindingWorker {
     pub(crate) wg_scratch: crate::afxdp::wg::WgWorkerScratch,
     /// #14645: bounded outer-fragment reassembly for native GRE, owned by
     /// this worker (all fragments of a datagram hash to one queue/worker).
-    pub(crate) gre_reassembler: crate::afxdp::gre_reassembly::GreReassembler,
+    pub(in crate::afxdp) gre_reassembler: crate::afxdp::gre_reassembly::GreReassembler,
     /// Packets waiting for neighbor resolution. The UMEM frame is held
     /// (not recycled) until the neighbor resolves or the entry times out.
     ///
@@ -213,7 +213,7 @@ pub(crate) struct BindingWorker {
     /// distinct unresolved next-hops per worker (not total packets). Same
     /// `neg_neigh_cache` / `resolver_enqueue_throttle`. Worker-owned, no
     /// cross-core sync; lazy allocation.
-    pub(crate) pending_neigh: super::types::FastMap<(i32, std::net::IpAddr), PendingNeighPacket>,
+    pub(in crate::afxdp) pending_neigh: super::types::FastMap<(i32, std::net::IpAddr), PendingNeighPacket>,
     /// #15096: this binding's effective pending-neighbor cap —
     /// `pending_neigh_cap_for_rx_fill(rx_fill_frames)` computed once at
     /// bind time from the binding's own RX fill pool (total frames minus
@@ -232,7 +232,7 @@ pub(crate) struct BindingWorker {
     /// looked at, so a sweep with nothing due costs one heap peek instead of a
     /// walk of every unresolved key. Exactly one entry per live map key --
     /// see `neigh_schedule`'s header for why no tombstone can arise.
-    pub(crate) pending_neigh_schedule: crate::afxdp::neigh_schedule::PendingNeighSchedule,
+    pub(in crate::afxdp) pending_neigh_schedule: crate::afxdp::neigh_schedule::PendingNeighSchedule,
     /// #7156: last `ShardedNeighborMap::insert_generation` this worker acted on.
     /// When it still matches, no neighbour has been inserted since the last
     /// sweep, so no buffered key can have become resolvable and the sweep skips
@@ -244,9 +244,9 @@ pub(crate) struct BindingWorker {
     pub(crate) pending_neigh_scan: Vec<(i32, std::net::IpAddr)>,
     /// Pending reverse packets stay on the arrival worker until their PMech
     /// token becomes Live; descriptors never cross UMEM ownership boundaries.
-    pub(crate) pending_pmech_reverse: VecDeque<PendingPMechReversePacket>,
+    pub(in crate::afxdp) pending_pmech_reverse: VecDeque<PendingPMechReversePacket>,
     pub(crate) next_pmech_defer_id: u64,
-    pub(crate) pending_pmech_replay: VecDeque<PendingPMechReversePacket>,
+    pub(in crate::afxdp) pending_pmech_replay: VecDeque<PendingPMechReversePacket>,
     /// #1651 B3: dead-host negative neighbor cache. Key
     /// `(egress_ifindex, next_hop)`; value = insertion `now_ns`. A dst is
     /// recorded when it times out in `pending_neigh` without resolving;
@@ -273,14 +273,14 @@ pub(crate) struct BindingWorker {
     /// `WorkerTimers`. Field semantics unchanged; access via
     /// `binding.timers.last_X_ns` etc.
     pub(crate) timers: WorkerTimers,
-    pub(crate) last_learned_neighbor: LearnedNeighborDedup,
+    pub(in crate::afxdp) last_learned_neighbor: LearnedNeighborDedup,
     /// #5288: per-worker gate for the data-path ARP/NDP kernel-neighbor
     /// program. Bounds the netlink `socket()`/`sendto()`/`close()` +
     /// allocations `add_kernel_neighbor` performs so a repeat/flood of accepted
     /// adverts cannot starve this XSK worker. Touched only by the owning worker
     /// thread (the ARP/NDP learn in `stage_link_layer_classify`); no cross-core
     /// sync — neighbor programming is LOCAL, not HA/session-sync state.
-    pub(crate) neigh_program_limiter: super::KernelNeighborProgramLimiter,
+    pub(in crate::afxdp) neigh_program_limiter: super::KernelNeighborProgramLimiter,
     /// #19232: worker-local, lock-free, zero-allocation aggregate neighbor
     /// probe budget (rate limit + outstanding-unresolved destination cap per
     /// `(ifindex, family)` with priority isolation for configured gateways).
@@ -298,7 +298,7 @@ pub(crate) struct BindingWorker {
     /// `binding.flow.flow_cache`. (#2220 dropped the binding-global
     /// modulo-64 `flow_cache_session_touch` keepalive counter in favour
     /// of per-session keepalive in `SessionTable::probe_hit_inner`.)
-    pub(crate) flow: WorkerFlowCacheState,
+    pub(in crate::afxdp) flow: WorkerFlowCacheState,
     /// #1620: cold-path latency histogram worker-local state.
     /// Co-located with `flow` because the policy-eval slow path
     /// already touches `binding.flow` — sharing cachelines avoids
@@ -306,7 +306,7 @@ pub(crate) struct BindingWorker {
     /// Touched only by the owning worker thread. #1621 will add the
     /// sibling `WorkerColdPathAtomics` array and the ~1s tick publish
     /// hook in `worker_runtime.rs::publish`.
-    pub(crate) cold_path: super::cold_path_hist::WorkerColdPathCounters,
+    pub(in crate::afxdp) cold_path: super::cold_path_hist::WorkerColdPathCounters,
     /// #10516: worker-local 1-in-256 sampler phase for sampled IPsec-SA
     /// admission failures. Kept separate from the cold-path latency phase so
     /// either sampler's denominator remains truthful.
@@ -358,7 +358,7 @@ impl XskBindMode {
     }
 }
 
-pub(crate) fn fabric_queue_hash(
+pub(in crate::afxdp) fn fabric_queue_hash(
     flow: Option<&SessionFlow>,
     expected_ports: Option<(u16, u16)>,
     meta: UserspaceDpMeta,
@@ -393,7 +393,7 @@ pub(crate) fn fabric_queue_hash(
 /// datagram must select the same fabric binding (no cross-chassis
 /// reordering, #2357) — is preserved because the seed is constant for the
 /// process lifetime, so the same input still maps to the same output.
-pub(crate) fn fabric_queue_hash_seeded(
+pub(in crate::afxdp) fn fabric_queue_hash_seeded(
     seed_secret: u64,
     flow: Option<&SessionFlow>,
     expected_ports: Option<(u16, u16)>,
@@ -1061,7 +1061,7 @@ impl BindingWorker {
         }
     }
 
-    pub(crate) fn identity(&self) -> BindingIdentity {
+    pub(in crate::afxdp) fn identity(&self) -> BindingIdentity {
         BindingIdentity {
             slot: self.slot,
             queue_id: self.queue_id,
@@ -1508,42 +1508,6 @@ fn fallback_shared_group_to_private(
             group: group_key,
             reason,
         });
-    }
-}
-
-/// #1188: replace per-tick `.load_full() + Arc::ptr_eq` with `.load() +
-/// Arc::ptr_eq` short-circuit. Returns `Some(new_arc)` when the
-/// `ArcSwap` has been rotated since `cached` was observed; returns
-/// `None` when the cached Arc is still current.
-///
-/// Steady state (no rotation): the `Arc::ptr_eq` short-circuit avoids
-/// the unconditional Arc clone that `.load_full()` performs. At ~10K-
-/// 100K worker ticks/sec × 8 workers, this eliminates ~12 atomic RMW
-/// operations per tick (6 sites × 2 ops for clone + drop) on the
-/// shared Arc control blocks — the bus-saturation issue the ticket
-/// describes.
-///
-/// On actual change: `Guard::into_inner` consumes the observed Guard
-/// and yields the exact Arc snapshot we just compared, avoiding a
-/// second `.load_full()` (which could otherwise return a *newer* Arc
-/// if the coordinator rotated between the `ptr_eq` check and the
-/// second load — small TOCTOU window). Note: `load_full()` is itself
-/// implemented as `Guard::into_inner(self.load())` (arc-swap 1.8.2
-/// `src/lib.rs:414`), so the on-change branch may pay the same as
-/// today. The win is the steady-state short-circuit, not the
-/// on-change path.
-#[inline]
-// #1881: pub(in crate::afxdp) so the GRE local-origin loop
-// (afxdp/tunnel.rs) shares the same per-tick refresh helper.
-pub(in crate::afxdp) fn load_arc_if_changed<T>(
-    cached: &Arc<T>,
-    shared: &ArcSwap<T>,
-) -> Option<Arc<T>> {
-    let guard = shared.load();
-    if Arc::ptr_eq(cached, &*guard) {
-        None
-    } else {
-        Some(arc_swap::Guard::into_inner(guard))
     }
 }
 

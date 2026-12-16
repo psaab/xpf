@@ -36,7 +36,7 @@ impl crate::afxdp::Coordinator {
     /// `forwarding_build` carries `iface_nat_allocators` across a rebuild by
     /// `Arc::clone` — the new state's allocators ARE the objects the import-time
     /// reservation was taken against.
-    pub(crate) fn purge_remapped_tunnel_sessions(
+    pub(in crate::afxdp) fn purge_remapped_tunnel_sessions(
         &self,
         purge_ids: &[u16],
         release_against: &crate::afxdp::types::ForwardingState,

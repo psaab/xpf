@@ -283,6 +283,7 @@ impl NeighborResolver {
     /// `enqueue_drops` (the dst still fast-fails this round, so
     /// availability is not affected — it just misses one on-demand
     /// nudge); on a dead worker increments `disconnected`. Never blocks.
+    #[cfg(test)]
     pub(crate) fn enqueue(&self, ifindex: i32, hop: IpAddr, iface_name: String) {
         self.enqueue_with_priority(ifindex, hop, iface_name, false);
     }

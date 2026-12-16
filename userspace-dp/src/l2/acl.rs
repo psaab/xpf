@@ -403,6 +403,7 @@ impl L2AclCounter {
     }
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct L2AclCounterSnapshot {
     pub(crate) filter: String,

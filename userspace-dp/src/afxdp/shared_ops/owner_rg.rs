@@ -45,6 +45,7 @@ std::thread_local! {
 /// earlier snapshot saw (`session_id`, `nat`, `is_reverse`, `generation`).
 /// Presence is required, and `session_id == 0` NEVER wildcards a non-zero id
 /// (or a different NAT/direction/generation on a delete-and-recreate).
+#[cfg(test)]
 pub(in crate::afxdp) fn shared_holds_incarnation(
     shared: &FastMap<SessionKey, SyncedSessionEntry>,
     key: &SessionKey,

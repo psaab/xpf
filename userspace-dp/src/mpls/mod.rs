@@ -78,11 +78,6 @@ impl MplsLabelWord {
             | u32::from(self.ttl);
         raw.to_be_bytes()
     }
-
-    #[inline(always)]
-    pub(crate) fn lfib_key(self) -> u32 {
-        lfib_key(self.label, self.bos)
-    }
 }
 
 /// 21-bit LFIB lookup key: `(label << 1) | (bos as u32)`.

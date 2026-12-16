@@ -666,34 +666,6 @@ impl SharedL2Runtime {
         }
     }
 
-    /// Convenience helper for tests / legacy callers without explicit lease deadlines.
-    #[cfg(test)]
-    pub(crate) fn set_ha_state(&self, ha_configured: bool, active_rg_mask: u64) {
-        let mut groups = BTreeMap::new();
-        if ha_configured {
-            for rg_id in 1..63 {
-                let active = (active_rg_mask & (1u64 << rg_id)) != 0;
-                groups.insert(
-                    rg_id,
-                    L2HaGroupLease {
-                        active,
-                        active_until_secs: if active { u64::MAX } else { 0 },
-                    },
-                );
-            }
-            if groups.is_empty() {
-                groups.insert(
-                    1,
-                    L2HaGroupLease {
-                        active: false,
-                        active_until_secs: 0,
-                    },
-                );
-            }
-        }
-        self.set_ha_groups(groups);
-    }
-
     /// Lock-free, watchdog-lease-aware check whether `rg_id` is forwarding-active at `now_secs`.
     #[inline]
     pub(crate) fn is_rg_active_at(&self, rg_id: i32, now_secs: u64) -> bool {

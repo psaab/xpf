@@ -31,12 +31,8 @@ use std::sync::{Arc, Mutex};
 pub(crate) const PBA_SHARDS: usize = 64;
 /// Hard ceiling on per-subscriber block slots to bound inline scan cost.
 pub(crate) const PBA_MAX_BLOCKS_CAP: usize = 1024;
-/// Default PBA block size (RFC 6888 / Junos default).
-pub(crate) const PBA_DEFAULT_BLOCK_SIZE: u16 = 64;
 /// Default per-subscriber block cap.
 pub(crate) const PBA_DEFAULT_MAX_BLOCKS: u16 = 8;
-/// Default post-release hold-down quarantine (120s).
-pub(crate) const PBA_DEFAULT_HOLD_DOWN_NS: u64 = 120 * 1_000_000_000;
 
 /// PBA block lease state on the HA sync wire.
 pub(crate) const PBA_STATE_ACTIVE: u8 = 1;

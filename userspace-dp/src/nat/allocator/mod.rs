@@ -3669,7 +3669,7 @@ impl PortAllocator {
     /// #19244: read-only peer query takes shared `read_live()` rather than
     /// exclusive `lock_live()`, eliminating writer-lock contention and
     /// avoiding spurious fast-path `try_write()` fallbacks on peer allocators.
-    pub(crate) fn holds_address_only_identity(&self, rkey: &AddressOnlyReverseKey) -> bool {
+    pub(in crate::nat) fn holds_address_only_identity(&self, rkey: &AddressOnlyReverseKey) -> bool {
         let translated = TranslatedTuple {
             ip: rkey.translated_ip,
             port: rkey.translated_port,

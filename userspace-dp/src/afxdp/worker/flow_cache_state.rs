@@ -30,8 +30,8 @@ use super::*;
 /// #959 sub-structs. Production construction uses `FlowCache::new_for_binding`
 /// to retain the physical ifindex needed by session-removal invalidation;
 /// standalone `FlowCache::new()` is reserved for tests without a binding.
-pub(crate) struct WorkerFlowCacheState {
-    pub(crate) flow_cache: FlowCache,
+pub(in crate::afxdp) struct WorkerFlowCacheState {
+    pub(in crate::afxdp) flow_cache: FlowCache,
     pub(crate) lb_flow_cache: crate::lb::WorkerLbFlowCache,
     /// #19984: last observed `ForwardingGroupEngine::epoch()`; when it advances
     /// (member disabled, link down, or BMP eligibility withdrawal), the

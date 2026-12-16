@@ -34,6 +34,7 @@ impl WcmpBucketTable {
         self.buckets.is_empty()
     }
 
+    #[cfg(test)]
     #[inline]
     pub(in crate::afxdp) fn len(&self) -> usize {
         self.buckets.len()
@@ -280,11 +281,13 @@ impl GreSequenceState {
         self.rx.missing_seq_drops.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[cfg(test)]
     #[inline]
     pub(in crate::afxdp) fn rx_out_of_order_drops(&self) -> u64 {
         self.rx.out_of_order_drops.load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
     #[inline]
     pub(in crate::afxdp) fn rx_missing_seq_drops(&self) -> u64 {
         self.rx.missing_seq_drops.load(Ordering::Relaxed)

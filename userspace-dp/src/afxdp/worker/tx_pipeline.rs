@@ -43,10 +43,10 @@ use super::*;
 /// count. Construction goes through the explicit literal in
 /// `BindingWorker::create`, which sizes it via
 /// `tx_submit_sidecar_len`.
-pub(crate) struct WorkerTxPipeline {
+pub(in crate::afxdp) struct WorkerTxPipeline {
     pub(crate) free_tx_frames: VecDeque<u64>,
-    pub(crate) pending_tx_prepared: VecDeque<PreparedTxRequest>,
-    pub(crate) pending_tx_local: VecDeque<TxRequest>,
+    pub(in crate::afxdp) pending_tx_prepared: VecDeque<PreparedTxRequest>,
+    pub(in crate::afxdp) pending_tx_local: VecDeque<TxRequest>,
     /// #7204 (A1-b6-F4): worker-owned scratch for the non-CoS backup drain's
     /// retry queue, parked here between batches so its allocation is recycled.
     ///
@@ -58,7 +58,7 @@ pub(crate) struct WorkerTxPipeline {
     ///
     /// Always empty between batches: the drain takes it, fills and drains it,
     /// and parks whichever deque is not being handed back to `pending_tx_local`.
-    pub(crate) backup_retry_scratch: VecDeque<TxRequest>,
+    pub(in crate::afxdp) backup_retry_scratch: VecDeque<TxRequest>,
     pub(crate) max_pending_tx: usize,
     /// Transient gauge of in-flight TX descriptors — incremented
     /// when a TX ring descriptor is inserted (the
@@ -72,7 +72,7 @@ pub(crate) struct WorkerTxPipeline {
     /// saturating gauge of in-flight work.
     pub(crate) outstanding_tx: u32,
     pub(crate) pending_fill_frames: VecDeque<u64>,
-    pub(crate) in_flight_prepared_recycles: InFlightPreparedRecycles,
+    pub(in crate::afxdp) in_flight_prepared_recycles: InFlightPreparedRecycles,
     /// #9900 F-092 (GPT-2): ownership set for UNTRACKED TX submits (local-TX
     /// + `FreeTxFrame` prepared). Inserted at submit-settle for the
     /// kernel-accepted prefix, removed by the completion else-branch; a
@@ -113,7 +113,7 @@ pub(crate) struct WorkerTxPipeline {
 /// a private UMEM, where the two coincide). Pure so the sizing
 /// decision is unit-testable without a bound socket; the production
 /// caller is `BindingWorker::create`.
-pub(crate) fn tx_submit_sidecar_len(worker_umem: &WorkerUmem) -> usize {
+pub(in crate::afxdp) fn tx_submit_sidecar_len(worker_umem: &WorkerUmem) -> usize {
     worker_umem.total_frames().max(1) as usize
 }
 
@@ -136,7 +136,7 @@ impl WorkerTxPipeline {
     /// device and cannot be constructed in-process, so a test that needs to
     /// observe the deque handoff needs this type on its own.
     #[cfg(test)]
-    pub(crate) fn empty_for_test() -> Self {
+    pub(in crate::afxdp) fn empty_for_test() -> Self {
         Self {
             free_tx_frames: VecDeque::new(),
             pending_tx_prepared: VecDeque::new(),
@@ -153,7 +153,7 @@ impl WorkerTxPipeline {
         }
     }
 
-    pub(crate) fn park_drained_deques(
+    pub(in crate::afxdp) fn park_drained_deques(
         &mut self,
         pending: VecDeque<TxRequest>,
         retry: VecDeque<TxRequest>,

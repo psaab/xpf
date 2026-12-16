@@ -87,7 +87,7 @@ impl CtrlStampState {
     /// `open_snapshot_maps` or armed `refresh_runtime_snapshot_inner`) and
     /// clear `last_stamped` so the next worker-visible publish always stamps
     /// the active generation onto the new map fd.
-    pub(crate) fn install_fd(
+    pub(in crate::afxdp) fn install_fd(
         &mut self,
         fd: Option<crate::afxdp::bpf_map::CtrlGenFd>,
         pin_path: Option<&str>,

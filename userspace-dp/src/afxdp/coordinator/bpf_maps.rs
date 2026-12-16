@@ -31,10 +31,10 @@ use crate::afxdp::bpf_map::OwnedFd;
 /// Not a hot path: packet workers copy raw descriptors into their own
 /// `WorkerBpfMaps` at spawn and never load this.
 #[derive(Default)]
-pub(crate) struct BpfMaps {
-    pub(crate) map_fd: Option<OwnedFd>,
-    pub(crate) heartbeat_map_fd: Option<OwnedFd>,
-    pub(crate) session_map_fd: Option<OwnedFd>,
-    pub(crate) conntrack_v4_fd: Option<OwnedFd>,
-    pub(crate) conntrack_v6_fd: Option<OwnedFd>,
+pub(in crate::afxdp) struct BpfMaps {
+    pub(in crate::afxdp) map_fd: Option<OwnedFd>,
+    pub(in crate::afxdp) heartbeat_map_fd: Option<OwnedFd>,
+    pub(in crate::afxdp) session_map_fd: Option<OwnedFd>,
+    pub(in crate::afxdp) conntrack_v4_fd: Option<OwnedFd>,
+    pub(in crate::afxdp) conntrack_v6_fd: Option<OwnedFd>,
 }

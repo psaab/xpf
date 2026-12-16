@@ -37,11 +37,6 @@ pub(crate) struct CacheAlignedCounter(AtomicU64);
 
 impl CacheAlignedCounter {
     #[inline(always)]
-    pub(crate) const fn new(v: u64) -> Self {
-        Self(AtomicU64::new(v))
-    }
-
-    #[inline(always)]
     pub(crate) fn inc(&self) {
         self.0.fetch_add(1, Ordering::Relaxed);
     }
@@ -82,7 +77,6 @@ pub(crate) enum MplsPayloadHint {
 pub(crate) enum MplsDropReason {
     DisabledInterface,
     Malformed,
-    MulticastUnsupported,
     StackDepthExceeded,
     TtlExpired,
     ReservedLabel,
@@ -90,7 +84,6 @@ pub(crate) enum MplsDropReason {
     PayloadVersionMismatch,
     MtuExceeded,
     NoNeighbor,
-    HaStandby,
 }
 
 /// Resolved egress nexthop for an MPLS Swap or PHP action.
