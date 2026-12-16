@@ -1232,7 +1232,19 @@ func deletePath(current *[]*Node, path []string, grouped []bool, schema *schemaN
 		// #9799: a LATER member of a bracketed group (`zgb` in `security-zone
 		// [ zga zgb ]`) never matched the walk below and was reported as no
 		// node. It is the same one-line group, so it gets the same guidance.
-		if keys := groupCarryingLaterMember9799(*current, path[i:]); keys != nil {
+		// Value-list multi-leaves (`system-services [ all telnet except ]`,
+		// `destination-port [ 22 20000 to 20003 443 ]`, etc.) are exempted
+		// unless they carry a packed sibling statement on the same line
+		// (`targets [ 10.0.0.1 10.0.0.2 ] version v2;`), mirroring
+		// refusePackedMemberToggle (#19251, #20118).
+		if isValueListMultiLeafToggleTail(path[i:], schema) {
+			if keys := packedMultiLeafSiblingCarry(*current, path[i:], schema); keys != nil {
+				return fmt.Errorf("%w: %q is one member of a group written on one line (%q), and "+
+					"deleting it would remove the others too. Re-author that line with braces "+
+					"around %q, then delete it (#9799, #8992)",
+					ErrPathNotFound, strings.Join(path, " "), strings.Join(keys, " "), path[len(path)-1])
+			}
+		} else if keys := groupCarryingLaterMember9799(*current, path[i:]); keys != nil {
 			return fmt.Errorf("%w: %q is one member of a group written on one line (%q), and "+
 				"deleting it would remove the others too. Re-author that line with braces "+
 				"around %q, then delete it (#9799, #8992)",
@@ -1278,12 +1290,16 @@ func deletePath(current *[]*Node, path []string, grouped []bool, schema *schemaN
 	// system-services/protocols, apply-groups, domain-search, and friends. The
 	// leaf carries its members on Keys[1:] AND/OR one child node per member
 	// (the dual AST shape). A `delete ... protocol tcp` names a MEMBER of the
-	// list, not the whole node — remove ONLY that member and keep the rest,
-	// mirroring firewallMatchValues on the read side. A bare `delete ...
-	// protocol` (no trailing member) still clears the whole leaf. Without this
-	// branch removeMatchingNode prefix-matches the leaf by its first key and
-	// deletes the ENTIRE list (a config-integrity fail-wide, #3846), and a
-	// non-first member is undeletable.
+	// list, not the whole node — remove ONLY that member (or atomic compound
+	// span such as `20000 to 20003`, `PL2 except`, or `10.0.0.0/8 restrict`)
+	// and keep the rest (#3846, #20118), mirroring firewallMatchValues on the
+	// read side. Whole-node atomic forms with non-splittable inline or braced
+	// modifiers (`next-hop ... interface`, `archive-sites ... password`, etc.)
+	// stay intact as a single unit so modifiers are never orphaned (#19251). A
+	// bare `delete ... protocol` (no trailing member) still clears the whole
+	// leaf. Without this branch removeMatchingNode prefix-matches the leaf by
+	// its first key and deletes the ENTIRE list (a config-integrity fail-wide,
+	// #3846), and a non-first member is undeletable.
 	//
 	// Gate on args == 1 so keyed multi entries (address <name> <prefix>,
 	// args == 2; named containers with children such as `interfaces <name>`)
@@ -2319,13 +2335,13 @@ func removeMultiLeafMembers(nodes *[]*Node, keyword string, members []string, mo
 			out = append(out, n)
 			continue
 		}
-		// Compound inline-modifier or braced-modifier multi-leaf: drop the
-		// entire statement when any non-modifier value matches so inline or
-		// braced modifiers (`interface`, `prefer`, `exclude`, `except`,
-		// `restrict`, `to`, `password`, `port`) are never orphaned (#19251).
-		if compound, vals := compoundMultiLeafValueTokens(n, parentSchema, childSchema); compound {
+		if !modifierChildren && hasBracedModifierChildren(n, parentSchema, childSchema) {
+			matchVals := n.Keys[1:]
+			if compound, vals := compoundMultiLeafValueTokens(n, parentSchema, childSchema); compound {
+				matchVals = vals
+			}
 			hit := false
-			for _, v := range vals {
+			for _, v := range matchVals {
 				if drop[v] {
 					hit = true
 					break
@@ -2338,19 +2354,40 @@ func removeMultiLeafMembers(nodes *[]*Node, keyword string, members []string, mo
 			out = append(out, n)
 			continue
 		}
-		if !modifierChildren && hasBracedModifierChildren(n, parentSchema, childSchema) {
-			hit := false
-			for _, v := range n.Keys[1:] {
-				if drop[v] {
-					hit = true
-					break
-				}
-			}
-			if hit {
+		// Compound inline-modifier or sequence multi-leaf (#19251, #20118):
+		// edit per atomic item span so independent members beside a `to` range,
+		// trailing `except`, or SNMP `restrict` survive intact while modifiers
+		// stay attached to their own value and are never orphaned. Hybrid nodes
+		// carrying both flat compound keys and block children filter both halves
+		// independently so neither silently wipes the other.
+		if compound, items := compoundMultiLeafItems20118(n, parentSchema, childSchema); compound {
+			surviving, removed := removeCompoundMultiLeafItems20118(n, items, drop)
+			if removed {
 				removedAny = true
+			}
+			if !modifierChildren && len(n.Children) > 0 {
+				newChildren := n.Children[:0]
+				for _, c := range n.Children {
+					if len(c.Keys) >= 1 && drop[c.Keys[0]] {
+						removedAny = true
+						continue
+					}
+					newChildren = append(newChildren, c)
+				}
+				if surviving != nil {
+					surviving.Children = newChildren
+					out = append(out, surviving)
+				} else if len(newChildren) > 0 {
+					n.replaceKeys(append([]string(nil), n.Keys[:1]...), []bool{n.KeyQuoted(0)}, []bool{n.KeyBracketed(0)}, n.BracketedClosed)
+					n.Children = newChildren
+					n.IsLeaf = false
+					out = append(out, n)
+				}
 				continue
 			}
-			out = append(out, n)
+			if surviving != nil {
+				out = append(out, surviving)
+			}
 			continue
 		}
 		// Flat / bracket shape: members ride on Keys[1:].
@@ -2723,11 +2760,11 @@ func markMultiLeafMembersInactive(nodes *[]*Node, keyword string, members []stri
 		// flat member never toggles untouched block children and toggling a
 		// block child on an inactive node never activates untouched flat keys.
 		if len(n.Keys) > 1 && !modifierChildren && len(n.Children) > 0 {
-			compound, compoundVals := compoundMultiLeafValueTokens(n, parentSchema, childSchema)
+			compound, compoundItems := compoundMultiLeafItems20118(n, parentSchema, childSchema)
 			flatMatchCount := 0
 			if compound {
-				for _, v := range compoundVals {
-					if target[v] {
+				for _, it := range compoundItems {
+					if it.matches(target) {
 						flatMatchCount++
 					}
 				}
@@ -2745,7 +2782,10 @@ func markMultiLeafMembersInactive(nodes *[]*Node, keyword string, members []stri
 			}
 			matched = true
 			// Emit the flat half as leaf node(s), splitting if partial & changed.
-			if compound || flatMatchCount == 0 || flatMatchCount == len(n.Keys)-1 || n.Inactive == inactive {
+			if compound && flatMatchCount > 0 {
+				runs, _ := splitCompoundMultiLeafByInactive20118(n, compoundItems, target, inactive, true)
+				out = append(out, runs...)
+			} else if flatMatchCount == 0 || flatMatchCount == len(n.Keys)-1 || n.Inactive == inactive {
 				flatInactive := n.Inactive
 				if flatMatchCount > 0 {
 					flatInactive = inactive
@@ -2789,17 +2829,11 @@ func markMultiLeafMembersInactive(nodes *[]*Node, keyword string, members []stri
 
 		// Flat / bracket shape: members ride on Keys[1:].
 		if len(n.Keys) > 1 {
-			if compound, vals := compoundMultiLeafValueTokens(n, parentSchema, childSchema); compound {
-				flatMatch := false
-				for _, v := range vals {
-					if target[v] {
-						flatMatch = true
-						break
-					}
-				}
-				if flatMatch {
-					n.Inactive = inactive
+			if compound, items := compoundMultiLeafItems20118(n, parentSchema, childSchema); compound {
+				if runs, hit := splitCompoundMultiLeafByInactive20118(n, items, target, inactive, false); hit {
 					matched = true
+					out = append(out, runs...)
+					continue
 				}
 				out = append(out, n)
 				continue
