@@ -951,6 +951,9 @@ mod tests_reconcile_spoof_launder_20081;
 #[path = "tests_neighbor_gc_reprobe_20299.rs"]
 mod tests_neighbor_gc_reprobe_20299;
 #[cfg(test)]
+#[path = "tests_xfrmi_ecmp_admission_19997.rs"]
+mod tests_xfrmi_ecmp_admission_19997;
+#[cfg(test)]
 #[path = "tests_demotion_window_fib_18637.rs"]
 mod tests_demotion_window_fib_18637;
 #[cfg(test)]

@@ -2015,80 +2015,137 @@ fn resolve_mpls_winner_inner(state: &ForwardingState, dst_ip: IpAddr, table: &st
 /// NOT in `DefaultInstanceIngressIfaces` and has no l3mdev VRF master. Only a
 /// direct MAIN-table route to a default-instance `xfrmi` resolves to the same
 /// `xfrmi` in the kernel without risking a plaintext leak onto a fallback route.
+#[inline]
+fn is_default_main_lladdrless_ifindex(state: &ForwardingState, ifindex: i32) -> bool {
+    ifindex > 0
+        && state.lladdrless_egress.contains(&ifindex)
+        && state
+            .ifindex_to_routing_domain
+            .get(&ifindex)
+            .copied()
+            .unwrap_or(0)
+            == 0
+        && !state
+            .ifindex_to_routing_instance
+            .get(&ifindex)
+            .is_some_and(|ri| !ri.is_empty())
+}
+
+/// #19213/#19997: returns true iff `dst` resolves directly in kernel MAIN
+/// (`inet.0`/`inet6.0`, with no `leak_rules` or `next-table` handoff and no
+/// local-delivery hit) to a default-instance lladdrless (`xfrmi`) egress set
+/// containing `egress_ifindex`, and EVERY drivable member of the winning MAIN
+/// route is a default-instance lladdrless egress with `tunnel_endpoint_id == 0`
+/// (preventing plaintext escape regardless of kernel ECMP member selection).
 pub(in crate::afxdp) fn direct_main_table_resolves_lladdrless_egress(
     state: &ForwardingState,
     dst: IpAddr,
     egress_ifindex: i32,
 ) -> bool {
-    if egress_ifindex <= 0 || !state.lladdrless_egress.contains(&egress_ifindex) {
-        return false;
-    }
-    if state
-        .ifindex_to_routing_domain
-        .get(&egress_ifindex)
-        .copied()
-        .unwrap_or(0)
-        != 0
-    {
-        return false;
-    }
-    if state
-        .ifindex_to_routing_instance
-        .get(&egress_ifindex)
-        .is_some_and(|ri| !ri.is_empty())
-    {
+    if !is_default_main_lladdrless_ifindex(state, egress_ifindex) {
         return false;
     }
     if leak_incarnation_for_resolution(state, dst, None).is_some() {
         return false;
     }
-    let resolution = match dst {
+    match dst {
         IpAddr::V4(ip) => {
+            if local_delivery_resolution_v4_suppressing(state, ip, DEFAULT_V4_TABLE, false, None)
+                .is_some()
+            {
+                return false;
+            }
             if matches!(
                 junos_next_table_winner_v4(state, ip, DEFAULT_V4_TABLE),
                 Some((_, JunosNextTable::HandOff(_) | JunosNextTable::Terminal))
             ) {
                 return false;
             }
-            lookup_forwarding_resolution_v4_inner(
-                state,
-                None,
-                ip,
-                DEFAULT_V4_TABLE,
-                0,
-                false,
-                false,
-                false,
-                None,
-                None,
-            )
-            .resolution
+            match select_v4_route(state, None, ip, DEFAULT_V4_TABLE, 0, None) {
+                Some(ResolvedRouteV4::Connected {
+                    ifindex,
+                    tunnel_endpoint_id,
+                }) => {
+                    tunnel_endpoint_id == 0
+                        && ifindex == egress_ifindex
+                        && lookup_neighbor_entry(state, None, ifindex, dst).is_none()
+                }
+                Some(ResolvedRouteV4::Static {
+                    route,
+                    selected: Some(_),
+                }) if !route.discard && !route.reject => {
+                    let mut saw_target = false;
+                    let mut any_drivable = false;
+                    for nh in &route.next_hops {
+                        if nh.link_down || !nh.is_drivable() {
+                            continue;
+                        }
+                        any_drivable = true;
+                        let target = IpAddr::V4(nh.next_hop.unwrap_or(ip));
+                        if nh.tunnel_endpoint_id != 0
+                            || !is_default_main_lladdrless_ifindex(state, nh.ifindex)
+                            || lookup_neighbor_entry(state, None, nh.ifindex, target).is_some()
+                        {
+                            return false;
+                        }
+                        if nh.ifindex == egress_ifindex {
+                            saw_target = true;
+                        }
+                    }
+                    any_drivable && saw_target
+                }
+                _ => false,
+            }
         }
         IpAddr::V6(ip) => {
+            if local_delivery_resolution_v6_suppressing(state, ip, DEFAULT_V6_TABLE, false, None)
+                .is_some()
+            {
+                return false;
+            }
             if matches!(
                 junos_next_table_winner_v6(state, ip, DEFAULT_V6_TABLE),
                 Some((_, JunosNextTable::HandOff(_) | JunosNextTable::Terminal))
             ) {
                 return false;
             }
-            lookup_forwarding_resolution_v6_inner(
-                state,
-                None,
-                ip,
-                DEFAULT_V6_TABLE,
-                0,
-                false,
-                false,
-                false,
-                None,
-                None,
-            )
-            .resolution
+            match select_v6_route(state, None, ip, DEFAULT_V6_TABLE, 0, None) {
+                Some(ResolvedRouteV6::Connected {
+                    ifindex,
+                    tunnel_endpoint_id,
+                }) => {
+                    tunnel_endpoint_id == 0
+                        && ifindex == egress_ifindex
+                        && lookup_neighbor_entry(state, None, ifindex, dst).is_none()
+                }
+                Some(ResolvedRouteV6::Static {
+                    route,
+                    selected: Some(_),
+                }) if !route.discard && !route.reject => {
+                    let mut saw_target = false;
+                    let mut any_drivable = false;
+                    for nh in &route.next_hops {
+                        if nh.link_down || !nh.is_drivable() {
+                            continue;
+                        }
+                        any_drivable = true;
+                        let target = IpAddr::V6(nh.next_hop.unwrap_or(ip));
+                        if nh.tunnel_endpoint_id != 0
+                            || !is_default_main_lladdrless_ifindex(state, nh.ifindex)
+                            || lookup_neighbor_entry(state, None, nh.ifindex, target).is_some()
+                        {
+                            return false;
+                        }
+                        if nh.ifindex == egress_ifindex {
+                            saw_target = true;
+                        }
+                    }
+                    any_drivable && saw_target
+                }
+                _ => false,
+            }
         }
-    };
-    resolution.disposition == ForwardingDisposition::MissingNeighbor
-        && resolution.tunnel_endpoint_id == 0
-        && resolution.egress_ifindex == egress_ifindex
+    }
 }
 
 /// #9752: the terminal resolution for a session whose installing table is
