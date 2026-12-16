@@ -328,12 +328,18 @@
 # testguard.RequireChildPass (FAIL under XPF_REQUIRE_NETNS=1, SKIP when
 # unprivileged). Net delta: +9 total (1304 -> 1313), +9 priv-absent
 # (548 -> 557); priv-present (20), other (735), and unparsed (1) unchanged.
-total        = 1313
+# #20445 adds one memlock-gated BPF_PROG_TEST_RUN regression in
+# pkg/dataplane/userspace/mpls_degraded_20445_test.go (calling
+# loadUserspaceXDPTestCollection to verify the degraded XDP shim drops MPLS
+# instead of passing it to the kernel). Net delta: +1 total (1313 -> 1314),
+# +1 priv-absent (557 -> 558); priv-present (20), other (735), and unparsed (1)
+# unchanged.
+total        = 1314
 
 # Privilege-dependent, split by DIRECTION because that split is the finding:
 # no single run examines both groups. Running the suite as root does not close
 # the gap, it swaps which subjects go unexamined.
-priv-absent  = 557
+priv-absent  = 558
 priv-present = 20
 
 # Everything else: environment-, tool- and fixture-gated skips.
