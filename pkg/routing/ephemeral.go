@@ -49,6 +49,9 @@ var (
 	ErrEphemeralSourceNotFound = errors.New("ephemeral RIB source not found")
 	// ErrEphemeralSourceInvalid is returned for reserved or malformed source names.
 	ErrEphemeralSourceInvalid = errors.New("invalid ephemeral RIB source name")
+	// ErrEphemeralSourceDaemonOwned is returned when an external API client
+	// attempts to register, renew, mutate, or withdraw a daemon-owned source (#20355).
+	ErrEphemeralSourceDaemonOwned = errors.New("ephemeral RIB source is daemon-owned")
 	// ErrEphemeralCapacityExceeded is returned when source or total route limits are reached.
 	ErrEphemeralCapacityExceeded = errors.New("ephemeral RIB capacity limit exceeded")
 	// ErrEphemeralFIBApply wraps kernel/dataplane FIB programming errors (5xx class).
@@ -90,6 +93,27 @@ func ValidateEphemeralSourceName(name string) error {
 	}
 	if name == "." || name == ".." {
 		return fmt.Errorf("%w: source name %q is reserved", ErrEphemeralSourceInvalid, name)
+	}
+	return nil
+}
+
+// IsDaemonOwnedEphemeralSource reports whether name belongs to an internal
+// daemon-managed producer (CNI pod routing or Tailscale) that external API
+// clients must not register, re-lease, mutate, or withdraw (#20355).
+func IsDaemonOwnedEphemeralSource(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	return lower == "xpf-cni" || strings.HasPrefix(lower, "tailscale-")
+}
+
+// ValidateExternalEphemeralSourceName validates a source name supplied by an
+// external API client, rejecting both reserved routing-protocol names and
+// daemon-owned internal producer names (#20355).
+func ValidateExternalEphemeralSourceName(name string) error {
+	if err := ValidateEphemeralSourceName(name); err != nil {
+		return err
+	}
+	if IsDaemonOwnedEphemeralSource(name) {
+		return fmt.Errorf("%w: %q", ErrEphemeralSourceDaemonOwned, name)
 	}
 	return nil
 }

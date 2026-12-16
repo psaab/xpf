@@ -194,6 +194,8 @@ func parseEphemeralRouteSpecs(specs []EphemeralRouteSpec) ([]routing.EphemeralRo
 
 func writeEphemeralError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, routing.ErrEphemeralSourceDaemonOwned):
+		writeError(w, http.StatusForbidden, err.Error())
 	case errors.Is(err, routing.ErrEphemeralSourceNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, routing.ErrEphemeralCapacityExceeded):
@@ -258,6 +260,10 @@ func (s *Server) ephemeralSourcePutHandler(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	source := r.PathValue("source")
+	if err := routing.ValidateExternalEphemeralSourceName(source); err != nil {
+		writeEphemeralError(w, err)
+		return
+	}
 	src, err := rib.RegisterSource(source, req.Preference, config.SecondsToDuration(req.TTLSeconds, 0))
 	if err != nil {
 		writeEphemeralError(w, err)
@@ -273,6 +279,10 @@ func (s *Server) ephemeralSourceDeleteHandler(w http.ResponseWriter, r *http.Req
 		return
 	}
 	source := r.PathValue("source")
+	if err := routing.ValidateExternalEphemeralSourceName(source); err != nil {
+		writeEphemeralError(w, err)
+		return
+	}
 	withdrawn, err := rib.UnregisterSource(source)
 	if err != nil {
 		writeEphemeralError(w, err)
@@ -303,12 +313,16 @@ func (s *Server) ephemeralRoutesApply(w http.ResponseWriter, r *http.Request, sy
 		writeError(w, http.StatusServiceUnavailable, "ephemeral RIB not available")
 		return
 	}
+	source := r.PathValue("source")
+	if err := routing.ValidateExternalEphemeralSourceName(source); err != nil {
+		writeEphemeralError(w, err)
+		return
+	}
 	routes, err := parseEphemeralRouteSpecs(req.Routes)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	source := r.PathValue("source")
 	var sum routing.EphemeralApplySummary
 	if syncAll {
 		sum, err = rib.SyncRoutes(source, routes)
@@ -335,6 +349,10 @@ func (s *Server) ephemeralRouteDeleteHandler(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	source := r.PathValue("source")
+	if err := routing.ValidateExternalEphemeralSourceName(source); err != nil {
+		writeEphemeralError(w, err)
+		return
+	}
 	table := r.URL.Query().Get("table")
 	rawPrefix := strings.TrimSpace(r.URL.Query().Get("prefix"))
 	if rawPrefix == "" {
