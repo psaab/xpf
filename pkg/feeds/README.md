@@ -523,9 +523,9 @@ applies a *retain-last-good* policy rather than installing a partial/empty set:
   expiry cannot launder a refused relaxation into an unacknowledged
   bootstrap.
 
-  **The drop does NOT make enforcement see an empty set (#9527).** The
+  **Under the default `fail-mode retain`, the drop does NOT make enforcement see an empty set (#9527).** The
   dropped feed has no installed snapshot, so `SnapshotForBindings` omits every
-  binding built on it. Here is what follows for an enforced policy that
+  `fail-mode retain` binding built on it. Here is what follows for an enforced policy that
   references such a binding:
   - The policy lowers to `__unsupported_address__`.
   - The helper's integrity preflight rejects the WHOLE snapshot.
@@ -533,12 +533,14 @@ applies a *retain-last-good* policy rather than installing a partial/empty set:
   - The same holds for later commits, until the feed recovers or the reference
     is edited out.
 
-  So the last-good prefixes stay enforced, whichever way the feed is used: a
+  So under `fail-mode retain`, the last-good prefixes stay enforced, whichever way the feed is used: a
   denylist keeps DENYING them, and an allowlist keeps PERMITTING them. Only
   `show security dynamic-address`, which reads the live set, goes empty. A
   binding that no enforced policy references carries no enforcement either way.
-  Retaining previous-good is #5645's decision. A per-binding fail mode
-  (retain, versus drop to an enforced empty set) is not implemented.
+  Retaining previous-good is #5645's default decision; to drop a binding to an
+  enforced empty (or remaining-feeds) set after `hold-interval` expiry,
+  configure `fail-mode drop` on that binding (see "Hold-interval fail mode per
+  binding (#9689)" above).
 - **an out-of-range interval falls back; it never wraps (#8597).**
   `update-interval` and `hold-interval` are bounded to
   `[1, config.MaxDurationSeconds]` by the strict schema, but the compiler

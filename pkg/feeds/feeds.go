@@ -2095,8 +2095,11 @@ func (m *Manager) finishCommitSnapshot(fs *feedState, plan snapshotCommitPlan) {
 //     INDEFINITELY — never auto-dropped to empty, because a stale-but-enforced
 //     denylist beats a fail-OPEN empty one (#2050 operator decision),
 //   - ONLY when an explicit positive hold-interval is configured AND it has
-//     elapsed (measured from StaleSince) is the snapshot dropped to empty
-//     (fail-closed) with an onUpdate so enforcement sees the now-empty set;
+//     elapsed (measured from StaleSince) is the snapshot dropped to empty and
+//     onUpdate fired: under `fail-mode drop` (#9689) SnapshotForBindings
+//     publishes the binding with remaining feeds' prefixes (or a present empty
+//     row), whereas under the default `fail-mode retain` (#9527) the binding
+//     is omitted so previous-good enforcement stays intact;
 //     StaleSince is then cleared (no snapshot is retained as stale anymore,
 //     Copilot #2). The drop RETAINS an outstanding refused-shrink candidate
 //     (#12882): the exact refused candidate must not resurface as an
