@@ -19,6 +19,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/psaab/xpf/pkg/config"
@@ -740,6 +741,7 @@ func (m *Manager) generateStaticRouteInTable(sr *config.StaticRoute, vrfName str
 	}
 
 	// One line per next-hop → FRR creates ECMP.
+	labelPart := formatFRRStaticRouteLabels(sr)
 	var b strings.Builder
 	for _, nh := range sr.NextHops {
 		// #9821/#9942/#19366: resolve explicit next-hop interface references
@@ -795,12 +797,39 @@ func (m *Manager) generateStaticRouteInTable(sr *config.StaticRoute, vrfName str
 		}
 		dist = clampFRRStaticRouteDistance(dist)
 		if dist > 0 {
-			fmt.Fprintf(&b, "%s route %s %s %d%s\n", prefix, sr.Destination, nexthop, dist, vrfPart)
+			fmt.Fprintf(&b, "%s route %s %s %d%s%s\n", prefix, sr.Destination, nexthop, dist, labelPart, vrfPart)
 		} else {
-			fmt.Fprintf(&b, "%s route %s %s%s\n", prefix, sr.Destination, nexthop, vrfPart)
+			fmt.Fprintf(&b, "%s route %s %s%s%s\n", prefix, sr.Destination, nexthop, labelPart, vrfPart)
 		}
 	}
 	return b.String()
+}
+
+// formatFRRStaticRouteLabels formats outgoing MPLS imposition labels into FRR's
+// canonical ` label L1/L2/...` static-route clause (#20030). FRR staticd's
+// mpls_str2label accepts 16..=1048575 (max 16 labels) and fails the reload on
+// reserved labels 0..15 (including explicit-null 0/2), so any out-of-range
+// label or oversized stack omits the FRR label clause with a warning instead
+// of breaking frr-reload.
+func formatFRRStaticRouteLabels(sr *config.StaticRoute) string {
+	if sr == nil || len(sr.Labels) == 0 {
+		return ""
+	}
+	if len(sr.Labels) > config.MaxMPLSStackDepth {
+		slog.Warn("frr: omitting static-route MPLS labels exceeding max stack depth (#20030)",
+			"destination", sr.Destination, "depth", len(sr.Labels), "max", config.MaxMPLSStackDepth)
+		return ""
+	}
+	parts := make([]string, len(sr.Labels))
+	for i, lbl := range sr.Labels {
+		if lbl < config.MinMPLSLocalLabel || lbl > config.MaxMPLSLabel {
+			slog.Warn("frr: omitting static-route MPLS label unsupported by FRR staticd (reserved 0-15 or >1048575); userspace transit imposition remains active (#20030)",
+				"destination", sr.Destination, "label", lbl)
+			return ""
+		}
+		parts[i] = strconv.FormatUint(uint64(lbl), 10)
+	}
+	return " label " + strings.Join(parts, "/")
 }
 
 // renderGenerateRoutes emits one blackhole static route per generate-route
