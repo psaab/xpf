@@ -292,6 +292,134 @@ else
 	bad "#20581 failover_teardown deleted symlink target"
 fi
 
+# ── #20582: NOT-MEASURED probes score VOID (exit 77), genuine zeroes stay FAIL (exit 1) ──
+
+v6_src=$(tf_fn check_v6_transit)
+sync_cnt_src=$(tf_fn synced_session_count)
+[[ -n "$v6_src" && -n "$sync_cnt_src" ]] || { bad "could not extract check_v6_transit/synced_session_count"; exit 1; }
+
+run_20582_v6() {
+	local rc_mock="$1" out_mock="$2"
+	(
+		PASS=0; FAIL=0; VOID=0
+		pass() { PASS=$((PASS + 1)); echo "PASS_CELL: $*"; }
+		fail() { FAIL=$((FAIL + 1)); echo "FAIL_CELL: $*"; }
+		void() { VOID=$((VOID + 1)); echo "VOID_CELL: $*"; }
+		CLUSTER_LAN_HOST=lan V6_PROBE_COUNT=5 V6_PROBE_MIN=3 IPERF_TARGET6=2001:db8::2
+		incus() {
+			printf '%s\n' "$out_mock"
+			return "$rc_mock"
+		}
+		eval "$v6_src"
+		check_v6_transit "at baseline"
+		echo "COUNTS PASS=${PASS} FAIL=${FAIL} VOID=${VOID}"
+		if (( FAIL == 0 && VOID > 0 )); then exit 77; fi
+		if (( FAIL > 0 )); then exit 1; fi
+		exit 0
+	)
+}
+
+# (3a) incus exec failure (no received summary) -> VOID (exit 77)
+out_3a=$(run_20582_v6 1 "Error: Instance is not running")
+rc_3a=$?
+if [[ "$rc_3a" -eq 77 ]] && grep -Fq 'COUNTS PASS=0 FAIL=0 VOID=1' <<<"$out_3a"; then
+	ok "#20582 check_v6_transit scores incus exec failure as VOID (exit 77)"
+else
+	bad "#20582 check_v6_transit exec failure did not yield VOID/77 (rc=${rc_3a}): ${out_3a}"
+fi
+
+# (3b) ping6 rc=2 (network unreachable / probe error) -> VOID (exit 77)
+out_3b=$(run_20582_v6 2 "ping6: connect: Network is unreachable")
+rc_3b=$?
+if [[ "$rc_3b" -eq 77 ]] && grep -Fq 'COUNTS PASS=0 FAIL=0 VOID=1' <<<"$out_3b"; then
+	ok "#20582 check_v6_transit scores ping6 rc=2 probe error as VOID (exit 77)"
+else
+	bad "#20582 check_v6_transit rc=2 did not yield VOID/77 (rc=${rc_3b}): ${out_3b}"
+fi
+
+# (3c) completed ping6 with 0 received (rc=1) -> measured FAIL (exit 1)
+out_3c=$(run_20582_v6 1 "5 packets transmitted, 0 received, 100% packet loss, time 4088ms")
+rc_3c=$?
+if [[ "$rc_3c" -eq 1 ]] && grep -Fq 'COUNTS PASS=0 FAIL=1 VOID=0' <<<"$out_3c" && grep -Fq 'BLACKHOLED' <<<"$out_3c"; then
+	ok "#20582 check_v6_transit keeps completed 0-received ping6 as measured FAIL (exit 1)"
+else
+	bad "#20582 check_v6_transit 0-received did not stay FAIL/1 (rc=${rc_3c}): ${out_3c}"
+fi
+
+# (3d) completed ping6 with 4 received (rc=0) -> PASS (exit 0)
+out_3d=$(run_20582_v6 0 "5 packets transmitted, 4 received, 20% packet loss, time 4010ms")
+rc_3d=$?
+if [[ "$rc_3d" -eq 0 ]] && grep -Fq 'COUNTS PASS=1 FAIL=0 VOID=0' <<<"$out_3d"; then
+	ok "#20582 check_v6_transit passes completed 4/5 ping6 (exit 0)"
+else
+	bad "#20582 check_v6_transit 4/5 failed (rc=${rc_3d}): ${out_3d}"
+fi
+
+# (3e) synced_session_count: admission refusal -> VOID (exit 77), never "0 synced sessions"
+out_3e=$(
+	POOL_QUERY_ERR_FILE="$WORK/20582-err.txt"
+	POOL_QUERY_ERR=""
+	incus() {
+		echo "error: session scan admission budget exceeded" >&2
+		return 1
+	}
+	eval "$sync_cnt_src"
+	res=$(synced_session_count fw1 172.16.80.200)
+	err=$(cat "$POOL_QUERY_ERR_FILE" 2>/dev/null || true)
+	echo "RES=${res} ERR=${err}"
+)
+if grep -Fq 'RES=VOID ERR=error: session scan admission budget exceeded' <<<"$out_3e"; then
+	ok "#20582 synced_session_count returns VOID and captures stderr on admission refusal"
+else
+	bad "#20582 synced_session_count did not return VOID on admission refusal: ${out_3e}"
+fi
+
+# (3f) synced_session_count: valid empty listing -> 0 (measured FAIL, not VOID)
+out_3f=$(
+	POOL_QUERY_ERR_FILE="$WORK/20582-err-zero.txt"
+	incus() {
+		printf 'Total sessions: 0\n'
+	}
+	eval "$sync_cnt_src"
+	res=$(synced_session_count fw1 172.16.80.200)
+	echo "RES=${res}"
+)
+if [[ "$out_3f" == "RES=0" ]]; then
+	ok "#20582 synced_session_count returns 0 on valid empty listing with Total sessions terminator"
+else
+	bad "#20582 synced_session_count failed on valid empty listing: ${out_3f}"
+fi
+
+# (3g) synced_session_count: valid listing with 3 sessions -> 3
+out_3g=$(
+	POOL_QUERY_ERR_FILE="$WORK/20582-err-3.txt"
+	incus() {
+		printf 'Session ID: 1\nSession ID: 2\nSession ID: 3\nTotal sessions: 3\n'
+	}
+	eval "$sync_cnt_src"
+	res=$(synced_session_count fw1 172.16.80.200)
+	echo "RES=${res}"
+)
+if [[ "$out_3g" == "RES=3" ]]; then
+	ok "#20582 synced_session_count counts Session ID rows when Total sessions terminator is present"
+else
+	bad "#20582 synced_session_count failed on 3-session listing: ${out_3g}"
+fi
+
+# (3h) Static wiring pin: no NOT-MEASURED branch in test-failover.sh calls fail,
+# and Phase 2 fw1_sessions routes through synced_session_count.
+bad_fail_lines=$(grep -nE '^\s*fail\s+.*NOT MEASURED' "$TF" || true)
+if [[ -z "$bad_fail_lines" ]] &&
+	grep -Fq 'fw1_sessions=$(synced_session_count "$FW1" "$IPERF_TARGET")' "$TF" &&
+	grep -Fq 'void "#8280 pool-mode NAT was NOT MEASURED: the LAN interface' "$TF" &&
+	grep -Fq 'void "#8280: fw0'\''s session query returned no listing' "$TF" &&
+	grep -Fq 'void "#8280: fw1'\''s session query returned no listing' "$TF" &&
+	grep -Fq 'void "#8280: the post-failback session query returned no listing' "$TF"; then
+	ok "#20582 all NOT-MEASURED probes in test-failover.sh use void and fw1_sessions uses synced_session_count"
+else
+	bad "#20582 wiring check failed (bad_fail_lines=${bad_fail_lines})"
+fi
+
 echo "----------------------------------------"
 echo "test-failover-oracles selftest: $PASS passed, $FAIL failed"
 [[ "$FAIL" -eq 0 ]]

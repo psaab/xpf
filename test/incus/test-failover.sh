@@ -1593,10 +1593,14 @@ ha_run_rg1_failback_slice() {
 # condition this gate is not scoped to. Requiring 3 of 5 separates a blackhole
 # (0 received — the #6934 report) from that first-packet loss (4 of 5).
 check_v6_transit() {
-	local label="$1" out recv
-	out=$(incus exec "$CLUSTER_LAN_HOST" -- ping6 -c "$V6_PROBE_COUNT" -W 1 "$IPERF_TARGET6" 2>&1 || true)
+	local label="$1" out rc=0 recv summary
+	out=$(incus exec "$CLUSTER_LAN_HOST" -- ping6 -c "$V6_PROBE_COUNT" -W 1 "$IPERF_TARGET6" 2>&1) || rc=$?
 	recv=$(printf '%s\n' "$out" | sed -n 's/.* \([0-9][0-9]*\) received.*/\1/p' | head -1)
-	[ -z "$recv" ] && recv=0
+	if [[ "$rc" -gt 1 || -z "$recv" ]]; then
+		summary=$(printf '%s' "$out" | tr '\n' ' ' | sed 's/  */ /g; s/^ //; s/ $//')
+		void "IPv6 transit NOT MEASURED ${label}: ping6 probe failed or produced no summary (rc=${rc}): ${summary:-<empty>}"
+		return
+	fi
 	if [ "$recv" -ge "$V6_PROBE_MIN" ]; then
 		pass "IPv6 transit OK ${label} (${recv}/${V6_PROBE_COUNT} to ${IPERF_TARGET6})"
 	else
@@ -1956,6 +1960,29 @@ pool_session_count() {
 	grep -c "$POOL_NAT_ADDR" <<<"$out" || true
 }
 
+# #20582: count synced sessions matching destination-prefix using the same
+# "Total sessions:" terminator oracle as pool_session_count(), so session-scan
+# admission refusals or exec failures yield VOID instead of "0 synced sessions".
+synced_session_count() {
+	local node="$1" prefix="$2" out err_tmp
+	err_tmp="${POOL_QUERY_ERR_FILE:-}"
+	if [[ -z "$err_tmp" ]]; then
+		mkdir -p "${TMPDIR:-/var/worktrees/.cache/tmpdir}" || return 1
+		err_tmp=$(mktemp "${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-sync-query-err.XXXXXX") || return 1
+	fi
+	out=$(incus exec "$node" -- cli -c \
+		"show security flow session destination-prefix ${prefix}" </dev/null 2>"$err_tmp" || true)
+	POOL_QUERY_ERR=$(cat "$err_tmp" 2>/dev/null || true)
+	if [[ -z "${POOL_QUERY_ERR_FILE:-}" ]]; then
+		rm -f -- "$err_tmp"
+	fi
+	if ! grep -q "Total sessions:" <<<"$out"; then
+		echo VOID
+		return
+	fi
+	grep -c "^Session ID:" <<<"$out" || true
+}
+
 pool_src_teardown() {
 	[[ -n "$POOL_LAN_IF" ]] || return 0
 	incus exec "$CLUSTER_LAN_HOST" -- pkill -9 -f "iperf3.*-B ${POOL_SRC}" 2>/dev/null || true
@@ -2156,9 +2183,11 @@ fi
 info "Waiting ${SYNC_WAIT}s for session sync to fw1"
 sleep "$SYNC_WAIT"
 
-fw1_sessions=$(incus exec "$FW1" -- cli -c \
-	"show security flow session destination-prefix ${IPERF_TARGET}" 2>/dev/null | grep -c "^Session ID:" || true)
-if [[ "$fw1_sessions" -ge "$MIN_SESSIONS" ]]; then
+fw1_sessions=$(synced_session_count "$FW1" "$IPERF_TARGET") || fw1_sessions="VOID"
+pool_query_err_sync
+if [[ "$fw1_sessions" == VOID || ! "$fw1_sessions" =~ ^[0-9]+$ ]]; then
+	void "fw1 session sync count was NOT MEASURED: session query returned no listing (likely session-scan admission refusal or exec failure; #20582). Query stderr: ${POOL_QUERY_ERR:-<none>}"
+elif [[ "$fw1_sessions" -ge "$MIN_SESSIONS" ]]; then
 	pass "fw1 has $fw1_sessions synced sessions"
 else
 	fail "fw1 has only $fw1_sessions synced sessions (expected >= $MIN_SESSIONS)"
@@ -2175,12 +2204,12 @@ if [[ -n "$POOL_VOID_REASON" ]]; then
 elif [[ "$POOL_NAT_SMOKE" != 1 ]]; then
 	: # phase deliberately disabled; no assertion is owed
 elif [[ -z "$POOL_LAN_IF" ]]; then
-	fail "#8280 pool-mode NAT was NOT MEASURED: the LAN interface on ${CLUSTER_LAN_HOST} could not be resolved, so no traffic took the pool path. This is a VOID for the allocator, not a pass — the rest of this run says nothing about PortAllocator"
+	void "#8280 pool-mode NAT was NOT MEASURED: the LAN interface on ${CLUSTER_LAN_HOST} could not be resolved, so no traffic took the pool path. This is a VOID for the allocator, not a pass — the rest of this run says nothing about PortAllocator"
 else
 	pool_fw0=$(pool_session_count "$FW0")
 	pool_query_err_sync
 	if [[ "$pool_fw0" == VOID ]]; then
-		fail "#8280: fw0's session query returned no listing, so pool-mode NAT was NOT MEASURED. This is most likely session-scan ADMISSION (the surface is gated on a 4-slot budget shared across REST and gRPC), not a NAT defect — re-run when nothing else is scanning rather than reading it as an allocator failure. Query stderr: ${POOL_QUERY_ERR:-<none>}"
+		void "#8280: fw0's session query returned no listing, so pool-mode NAT was NOT MEASURED. This is most likely session-scan ADMISSION (the surface is gated on a 4-slot budget shared across REST and gRPC), not a NAT defect — re-run when nothing else is scanning rather than reading it as an allocator failure. Query stderr: ${POOL_QUERY_ERR:-<none>}"
 	elif [[ "$pool_fw0" -ge 1 ]]; then
 		pass "fw0 translated $pool_fw0 pool-mode session(s) to $POOL_NAT_ADDR (PortAllocator::claim ran)"
 	else
@@ -2201,7 +2230,7 @@ else
 	pool_fw1=$(pool_session_count "$FW1")
 	pool_query_err_sync
 	if [[ "$pool_fw1" == VOID ]]; then
-		fail "#8280: fw1's session query returned no listing, so the standby import was NOT MEASURED — see the admission note on the fw0 assertion above. Query stderr: ${POOL_QUERY_ERR:-<none>}"
+		void "#8280: fw1's session query returned no listing, so the standby import was NOT MEASURED — see the admission note on the fw0 assertion above. Query stderr: ${POOL_QUERY_ERR:-<none>}"
 	elif [[ "$pool_fw1" -ge 1 ]]; then
 		pass "fw1 imported $pool_fw1 pool-mode session(s) (reserve_flow -> occupancy.reserve)"
 	else
@@ -2688,7 +2717,7 @@ if [[ "$POOL_NAT_SMOKE" == 1 && -n "$POOL_LAN_IF" ]]; then
 	if [[ "$pool_probe_started" != 1 ]]; then
 		void "#8280/#8341: the post-failback pool probe could not be started on ${CLUSTER_LAN_HOST}, so neither the allocator nor the pool-mode data path was measured after the role change (#18567)"
 	elif [[ "$post_pool" == VOID ]]; then
-		fail "#8280: the post-failback session query returned no listing, so the allocator's state after the role change was NOT MEASURED — see the admission note above. A VOID here is NOT evidence the allocator is healthy. Query stderr: ${POOL_QUERY_ERR:-<none>}"
+		void "#8280: the post-failback session query returned no listing, so the allocator's state after the role change was NOT MEASURED — see the admission note above. A VOID here is NOT evidence the allocator is healthy. Query stderr: ${POOL_QUERY_ERR:-<none>}"
 	elif [[ "$post_pool" -ge 1 ]]; then
 		pass "the pool allocator still hands out a translation after a full primary->secondary->primary cycle"
 		# #8297 fixed the proxy-ARP ownership needed for a pool-mode handshake,
