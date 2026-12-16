@@ -1032,8 +1032,10 @@ const initiateTimeout = "5"
 // OLD SA.
 func (m *Manager) InitiateConnection(name string) error {
 	m.opMu.Lock()
-	defer m.opMu.Unlock()
-	if out, err := m.sc("--initiate", "--child", name, "--timeout", initiateTimeout); err != nil {
+	out, err := m.sc("--initiate", "--child", name, "--timeout", initiateTimeout)
+	m.opMu.Unlock()
+	if err != nil {
+		m.recordChildInitiateFailure(name)
 		return fmt.Errorf("swanctl --initiate %s: %w: %s", name, err, termsafe.SanitizeForDisplay(string(out)))
 	}
 	return nil

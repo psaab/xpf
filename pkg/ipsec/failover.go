@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -59,11 +60,15 @@ type PeerFailoverDecision struct {
 }
 
 type peerFailoverEntry struct {
-	targetIdentity   string
-	unhealthySince   time.Time
-	sawConnecting    bool
-	lastFailoverAt   time.Time
-	consecutiveFails int
+	targetIdentity        string
+	unhealthySince        time.Time
+	sawConnecting         bool
+	sawDialFailure        bool
+	lastFailoverAt        time.Time
+	consecutiveFails      int
+	childNames            []string
+	lastInitOutReq        uint64
+	hasInitOutReqBaseline bool
 }
 
 type peerFailoverTracker struct {
@@ -144,7 +149,8 @@ func (m *Manager) evaluatePeerFailoverForTargets(targets []MultiAddrTarget) ([]P
 	if err != nil {
 		return nil, err
 	}
-	return m.evaluatePeerFailoverWithSAs(t.nowTime(), targets, sas), nil
+	initOutReq := m.listOnTrafficDialCounters(targets, sas)
+	return m.evaluatePeerFailoverWithSAsAndCounters(t.nowTime(), targets, sas, initOutReq), nil
 }
 
 // ReconcilePeerFailover runs one multi-address gateway failover pass (#19368):
@@ -222,10 +228,22 @@ func (m *Manager) ApplyPeerFailoverDecisions(ipsecCfg *config.IPsecConfig, decis
 			continue
 		}
 		if !d.HasImmediate {
+			connFailed := false
+			attempted := false
 			for _, child := range d.InitiateChildren {
+				attempted = true
 				if err := m.InitiateConnection(child); err != nil {
+					connFailed = true
 					initErrs = append(initErrs, err)
 				}
+			}
+			// #20117: an on-traffic gateway that just rotated and launched an
+			// explicit initiation against its backup peer is NOT idle. Record
+			// the active/failed dial outcome so a rejecting backup (which fails
+			// in sub-second RTT before the next 5 s poll) rotates away after
+			// cooldown instead of remaining pinned in active_remote_peers.
+			if attempted {
+				t.recordPostRotationDial(d.ConnName, connFailed)
 			}
 		} else if len(d.InitiateChildren) > 0 {
 			missingImmediate = append(missingImmediate, d)
@@ -401,15 +419,133 @@ func (t *peerFailoverTracker) recordRotations(now time.Time, decisions []PeerFai
 		e.lastFailoverAt = now
 		e.unhealthySince = now
 		e.sawConnecting = false
+		e.sawDialFailure = false
+		e.hasInitOutReqBaseline = false
 		e.consecutiveFails++
 	}
 }
 
+// recordPostRotationDial records that an on-traffic rotation actively dialed
+// its newly selected backup peer (#20117). If the backup establishes before
+// the next poll, hasEstablished clears both flags; if the backup rejects or
+// disappears between polls, the next poll rotates off it after cooldown.
+func (t *peerFailoverTracker) recordPostRotationDial(connName string, failed bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e := t.entries[connName]
+	if e == nil {
+		return
+	}
+	if failed {
+		e.sawDialFailure = true
+	} else {
+		e.sawConnecting = true
+	}
+}
+
+// recordChildInitiateFailure marks any tracked multi-address gateway owning
+// childName as having experienced an explicit initiation failure (#20117), so
+// fast sub-poll rejections rotate without waiting for a sampled CONNECTING SA.
+func (m *Manager) recordChildInitiateFailure(childName string) {
+	t := m.existingFailoverTracker()
+	if t == nil || childName == "" {
+		return
+	}
+	now := t.nowTime()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, e := range t.entries {
+		if e == nil {
+			continue
+		}
+		if slices.Contains(e.childNames, childName) {
+			e.sawDialFailure = true
+			if e.unhealthySince.IsZero() {
+				e.unhealthySince = now
+			}
+		}
+	}
+}
+
+// listOnTrafficDialCounters queries strongSwan's per-connection IKE counters
+// (`swanctl --counters --all --raw`) only when at least one on-traffic
+// multi-address target currently has no live SA, allowing sub-poll rejected
+// trap dials to be distinguished from genuinely idle tunnels (#20117). Errors
+// (such as an unloaded counters plugin) degrade cleanly to nil.
+func (m *Manager) listOnTrafficDialCounters(targets []MultiAddrTarget, sas []SAStatus) map[string]uint64 {
+	saStates := summarizeConnSAStates(sas)
+	needCounters := false
+	for _, target := range targets {
+		if len(target.Addrs) < 2 || target.HasImmediate {
+			continue
+		}
+		st := saStates[target.ConnName]
+		if !st.hasEstablished && !st.hasConnecting {
+			needCounters = true
+			break
+		}
+	}
+	if !needCounters {
+		return nil
+	}
+	out, _, err := m.scSplit("--counters", "--all", "--raw")
+	if err != nil || len(out) == 0 {
+		return nil
+	}
+	return parseCountersInitOutReqRaw(string(out))
+}
+
+// parseCountersInitOutReqRaw extracts per-connection `ike-init-out-req` counts
+// from `swanctl --counters --all --raw` output (#20117). Returns a non-nil
+// (possibly empty) map whenever a valid `counters` section is parsed so callers
+// can distinguish an idle `counters {}` reply from an unavailable plugin (nil).
+func parseCountersInitOutReqRaw(out string) map[string]uint64 {
+	r := strings.NewReplacer("{", " { ", "}", " } ")
+	toks := strings.Fields(r.Replace(out))
+	var stack []string
+	var counts map[string]uint64
+	for i, tok := range toks {
+		switch tok {
+		case "{":
+			name := ""
+			if i > 0 && toks[i-1] != "{" && toks[i-1] != "}" && !strings.Contains(toks[i-1], "=") {
+				name = toks[i-1]
+			}
+			if name == "counters" && counts == nil {
+				counts = make(map[string]uint64)
+			}
+			stack = append(stack, name)
+		case "}":
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+		default:
+			if len(stack) >= 2 && stack[len(stack)-2] == "counters" && stack[len(stack)-1] != "" {
+				if val, ok := strings.CutPrefix(tok, "ike-init-out-req="); ok {
+					if n, err := strconv.ParseUint(val, 10, 64); err == nil {
+						if counts == nil {
+							counts = make(map[string]uint64)
+						}
+						counts[stack[len(stack)-1]] = n
+					}
+				}
+			}
+		}
+	}
+	return counts
+}
+
 // evaluatePeerFailoverWithSAs advances failover health tracking for targets
-// using the supplied SA snapshot and monotonic clock reading. SA state
-// indexing and activeRemotePeers snapshotting run before acquiring t.mu so
-// t.mu and m.mu are never nested and state-file seeding never runs under t.mu.
+// using the supplied SA snapshot and monotonic clock reading.
 func (m *Manager) evaluatePeerFailoverWithSAs(now time.Time, targets []MultiAddrTarget, sas []SAStatus) []PeerFailoverDecision {
+	return m.evaluatePeerFailoverWithSAsAndCounters(now, targets, sas, nil)
+}
+
+// evaluatePeerFailoverWithSAsAndCounters advances failover health tracking
+// using live SA state plus optional per-connection `ike-init-out-req` counters
+// so sub-poll rejected on-traffic dials trigger failover while genuinely idle
+// tunnels never rotate (#20117).
+func (m *Manager) evaluatePeerFailoverWithSAsAndCounters(now time.Time, targets []MultiAddrTarget, sas []SAStatus, initOutReq map[string]uint64) []PeerFailoverDecision {
 	saStates := summarizeConnSAStates(sas)
 	activePeers := m.snapshotActiveRemotePeers()
 	t := m.failoverTracker()
@@ -446,8 +582,13 @@ func (m *Manager) evaluatePeerFailoverWithSAs(now time.Time, targets []MultiAddr
 		targetID := peerFailoverTargetIdentity(target)
 		entry := t.entries[target.ConnName]
 		if entry == nil || entry.targetIdentity != targetID {
-			entry = &peerFailoverEntry{targetIdentity: targetID}
+			entry = &peerFailoverEntry{
+				targetIdentity: targetID,
+				childNames:     slices.Clone(target.ChildNames),
+			}
 			t.entries[target.ConnName] = entry
+		} else {
+			entry.childNames = slices.Clone(target.ChildNames)
 		}
 
 		// #19401: guard against backward wall-clock jumps in non-monotonic
@@ -464,8 +605,42 @@ func (m *Manager) evaluatePeerFailoverWithSAs(now time.Time, targets []MultiAddr
 		if hasEstablished {
 			entry.unhealthySince = time.Time{}
 			entry.sawConnecting = false
+			entry.sawDialFailure = false
 			entry.consecutiveFails = 0
+			if cur, ok := initOutReq[target.ConnName]; ok {
+				entry.lastInitOutReq = cur
+				entry.hasInitOutReqBaseline = true
+			} else {
+				entry.hasInitOutReqBaseline = false
+			}
 			continue
+		}
+
+		if !hasConnecting && !target.HasImmediate && initOutReq != nil {
+			// When a valid `counters` section is returned and target.ConnName
+			// is absent (e.g. `counters {}` on an untouched idle connection),
+			// cur is 0 and seeds baseline 0 so the very first rejected trap
+			// dial (cur == 1 > 0) triggers failover (#20117).
+			cur := initOutReq[target.ConnName]
+			switch {
+			case !entry.hasInitOutReqBaseline:
+				// Seed baseline without false-triggering on historical
+				// charon counters from an earlier established session or
+				// pre-restart tenure. Any subsequent advance cur > baseline
+				// with no live SA proves a sub-poll failed dial (#20117).
+				entry.lastInitOutReq = cur
+				entry.hasInitOutReqBaseline = true
+			case cur > entry.lastInitOutReq:
+				entry.sawDialFailure = true
+				entry.lastInitOutReq = cur
+			case cur < entry.lastInitOutReq:
+				// Charon restarted and reset counters; non-zero count
+				// without a live SA means a post-restart dial failed.
+				if cur > 0 {
+					entry.sawDialFailure = true
+				}
+				entry.lastInitOutReq = cur
+			}
 		}
 
 		curIdx := activePeerIndex(target.Addrs, activePeers[target.ConnName])
@@ -483,9 +658,13 @@ func (m *Manager) evaluatePeerFailoverWithSAs(now time.Time, targets []MultiAddr
 			if now.Sub(entry.unhealthySince) >= dwell && failoverCooldownElapsed(now, entry.lastFailoverAt, dwell) {
 				shouldRotate = true
 			}
-		case entry.sawConnecting:
-			// A dial attempt disappeared without establishing (e.g.
-			// keyingtries exhausted or peer rejected the exchange).
+		case entry.sawConnecting || (!target.HasImmediate && entry.sawDialFailure):
+			// A dial attempt disappeared or an on-traffic dial was rejected
+			// without establishing (e.g. keyingtries exhausted,
+			// NO_PROPOSAL_CHOSEN/AUTH_FAILED, DNS failure, or sub-poll
+			// trap-triggered dial seen via counters). Immediate targets with
+			// only sawDialFailure fall through to target.HasImmediate so
+			// initial dwell is preserved (#20117).
 			if entry.unhealthySince.IsZero() {
 				entry.unhealthySince = now
 			}
