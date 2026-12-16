@@ -120,13 +120,44 @@ func (m ExternalMatchSet) Err() error {
 }
 
 type externalNetworkMatch struct {
-	namePatterns []string
-	macPatterns  []string
-	typePatterns []string
-	hasName      bool
-	hasMAC       bool
-	hasType      bool
-	unsupported  bool
+	namePatterns    []string
+	macPatterns     []string
+	permMACPatterns []string
+	typePatterns    []string
+	hasName         bool
+	hasMAC          bool
+	hasPermMAC      bool
+	hasType         bool
+	hasValidUnknown bool
+	unsupported     bool
+}
+
+// isValidSystemdMatchKey reports whether key is a recognized systemd.network(5)
+// [Match] predicate outside the explicitly parsed Name/MACAddress/
+// PermanentMACAddress/Type keys. Unrecognized/typo keys (e.g. BogusKey=, Nmae=)
+// are ignored by systemd (#14593) and must never widen MatchesForApply into a
+// match-all (#20516).
+func isValidSystemdMatchKey(key string) bool {
+	switch key {
+	case "OriginalName",
+		"Path",
+		"Driver",
+		"Kind",
+		"Property",
+		"WLANInterfaceType",
+		"SSID",
+		"BSSID",
+		"Host",
+		"Virtualization",
+		"KernelCommandLine",
+		"KernelVersion",
+		"Credential",
+		"Architecture",
+		"Firmware":
+		return true
+	default:
+		return false
+	}
 }
 
 // Matches reports whether a rule can be proven to match using only Name= and
@@ -142,7 +173,10 @@ func (m ExternalMatchSet) Matches(name, mac string) bool {
 // MatchesForApply conservatively preserves the durable protection Apply had
 // before external matching was shared with the compiler. When supported
 // predicates match, unknown additional [Match] keys do not cause xpf to write
-// an always-down unit over a potentially-owned interface.
+// an always-down unit over a potentially-owned interface; rules consisting
+// solely of valid Type= or unparsed systemd [Match] predicates (Driver=,
+// Path=, PermanentMACAddress=, Kind=, Property=, Host=, etc.) are also
+// preserved conservatively (#20516).
 // Returns true (fail-closed) when discovery was incomplete (#19908).
 func (m ExternalMatchSet) MatchesForApply(name, mac string) bool {
 	if m.incomplete {
@@ -204,7 +238,15 @@ func (m ExternalMatchSet) matches(name, mac string, allowUnknown bool) bool {
 		if (rule.unsupported || rule.hasType) && !allowUnknown {
 			continue
 		}
-		if !rule.hasName && !rule.hasMAC {
+		if !rule.hasName && !rule.hasMAC && !rule.hasPermMAC {
+			// Valid systemd [Match] rules carrying only Type= or recognized
+			// unparsed predicates (Driver=, Path=, Kind=, Property=, Host=,
+			// etc.) are NOT ignored by networkd (#20516): MatchesForApply
+			// preserves them conservatively so Apply does not emit an
+			// overriding 10-xpf always-down unit.
+			if allowUnknown && (rule.hasType || rule.hasValidUnknown) {
+				return true
+			}
 			continue
 		}
 		if rule.hasName && !externalPatternListMatches(rule.namePatterns, name) {
@@ -213,24 +255,29 @@ func (m ExternalMatchSet) matches(name, mac string, allowUnknown bool) bool {
 		if rule.hasMAC && !externalMACAddressListMatches(rule.macPatterns, mac) {
 			continue
 		}
+		if rule.hasPermMAC && mac != "" && !externalMACAddressListMatches(rule.permMACPatterns, mac) {
+			continue
+		}
 		return true
 	}
 	return false
 }
 
 // FindExternallyManaged reads non-xpf .network files and retains supported
-// [Match] predicates. systemd applies all predicates in a section together;
-// Apply conservatively ignores additional unknown keys only when at least one
-// supported predicate matches, while Matches requires the complete supported
-// rule to be sufficient.
+// [Match] predicates as well as valid unparsed/Type-only predicates (#20516).
+// systemd applies all predicates in a section together; MatchesForApply
+// conservatively protects interfaces matched by supported predicates plus
+// unknown keys or by valid unknown-only/Type-only rules, while Matches
+// requires the complete supported rule (Name=/MACAddress= only) to be
+// sufficient.
 //
 // systemd ignores a file whose effective [Match] has no valid settings
-// (#14593): an empty section, a Name=/MACAddress= reset that clears the
-// last predicate, or a MACAddress= whose words are all unparseable leaves
-// nothing to match, so the rule is dropped rather than treated as
-// match-all. The explicit match-all spelling is Name=* (a real Name
-// predicate). An all-unparsed MACAddress= is marked unsupported so
-// MatchesForApply stays conservative exactly like an unknown key.
+// (#14593): an empty section, a key reset that clears the last predicate, or
+// a MACAddress=/PermanentMACAddress= whose words are all unparseable leaves
+// nothing to match, so the rule is dropped rather than treated as match-all.
+// The explicit match-all spelling is Name=* (a real Name predicate). An
+// all-unparsed MACAddress= is marked unsupported so Matches stays
+// conservative.
 func FindExternallyManaged(dir string) ExternalMatchSet {
 	set, _ := FindExternallyManagedErr(dir)
 	return set
@@ -271,6 +318,8 @@ func FindExternallyManagedErr(dir string) (ExternalMatchSet, error) {
 			continue
 		}
 		var rule externalNetworkMatch
+		unknownKeys := map[string]bool{}
+		invalidMACUnsupported := false
 		inMatch := false
 		for _, line := range logicalUnitLines(data) {
 			if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
@@ -335,10 +384,10 @@ func FindExternallyManagedErr(dir string) (ExternalMatchSet, error) {
 					// ignore the file unless a later line adds a
 					// valid predicate (#14593). Keep the rule
 					// unsupported so Matches cannot claim it; the
-					// hasName/hasMAC gate drops it if nothing
-					// valid follows. An invalid MAC beside a valid
-					// Name stays inert, matching master.
-					rule.unsupported = true
+					// gate below drops it if nothing valid follows.
+					// An invalid MAC beside a valid Name stays inert,
+					// matching master.
+					invalidMACUnsupported = true
 				}
 			case "Type":
 				if value == "" {
@@ -357,13 +406,46 @@ func FindExternallyManagedErr(dir string) (ExternalMatchSet, error) {
 					rule.typePatterns = append(rule.typePatterns, pattern)
 				}
 				rule.hasType = len(rule.typePatterns) > 0
+			case "PermanentMACAddress":
+				if value == "" {
+					rule.permMACPatterns = nil
+					rule.hasPermMAC = false
+					continue
+				}
+				rule.permMACPatterns = nil
+				validWords := 0
+				for _, pattern := range strings.Fields(value) {
+					if _, ok := parseExternalMACAddress(pattern); ok {
+						rule.permMACPatterns = append(rule.permMACPatterns, pattern)
+						validWords++
+					}
+				}
+				rule.hasPermMAC = len(rule.permMACPatterns) > 0
+				if validWords == 0 && !rule.hasName && !rule.hasMAC {
+					invalidMACUnsupported = true
+				}
 			default:
-				rule.unsupported = true
+				k := strings.TrimSpace(key)
+				if !isValidSystemdMatchKey(k) {
+					// Unrecognized/typo keys are ignored by systemd (#14593)
+					// and must not mark the rule as matching every NIC (#20516).
+					continue
+				}
+				if value == "" {
+					delete(unknownKeys, k)
+				} else {
+					unknownKeys[k] = true
+				}
 			}
 		}
-		// No valid supported predicate remains: systemd ignores the
-		// file, so it must not exempt any interface from teardown.
-		if rule.hasName || rule.hasMAC {
+		rule.hasValidUnknown = len(unknownKeys) > 0
+		rule.unsupported = invalidMACUnsupported || rule.hasValidUnknown || rule.hasPermMAC
+		// Drop only rules whose effective [Match] has zero valid predicates
+		// (#14593). Rules using Type=, PermanentMACAddress=, or recognized
+		// unparsed systemd [Match] keys (Driver=, Path=, Kind=, Property=,
+		// Host=, etc.) are retained so MatchesForApply conservatively prevents
+		// always-down overrides (#20516).
+		if rule.hasName || rule.hasMAC || rule.hasPermMAC || rule.hasType || rule.hasValidUnknown {
 			result.rules = append(result.rules, rule)
 		}
 	}
