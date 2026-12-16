@@ -55,48 +55,6 @@
 #   IDLE_SECONDS pre-connect idle wait   (default 0)
 #   ART         artifact dir             (default /tmp/cold-stall-<ts>)
 #
-set -euo pipefail
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-# shellcheck source=test/incus/cluster-env.sh
-source "${PROJECT_ROOT}/test/incus/cluster-env.sh"
-
-FW="${FW:-${INCUS_REMOTE}:${VM0}}"
-HOST="${HOST:-${INCUS_REMOTE}:${LAN_HOST}}"
-TARGET_V4="${TARGET_V4:-$IPERF_TARGET4}"
-TARGET_V6="${TARGET_V6:-$IPERF_TARGET6}"
-PORT="${PORT:-5201}"
-SIBLINGS="${SIBLINGS:-4}"
-NEXTHOP_V4="${NEXTHOP_V4:-$TARGET_V4}"
-NEXTHOP_V6="${NEXTHOP_V6:-$TARGET_V6}"
-# The WAN-side VF name is per-node (ge-{FPC}-0-2, FPC 0 vs 7 — see
-# pkg/daemon/linksetup.go + docs/ha-cluster-userspace.conf), so derive the
-# default from the target node instead of hardcoding node 0's name (#1786).
-# An explicit DP_IFACE env override still wins.
-case "$FW" in
-  *fw1) DP_IFACE="${DP_IFACE:-ge-7-0-2}" ;;
-  *)    DP_IFACE="${DP_IFACE:-ge-0-0-2}" ;;
-esac
-METRICS_URL="${METRICS_URL:-http://127.0.0.1:8080/metrics}"
-IDLE_SECONDS="${IDLE_SECONDS:-0}"
-ART="${ART:-/tmp/cold-stall-$(date +%s)}"
-
-MODE="full"
-case "${1:-}" in
-  --monitor-only) MODE="monitor-only" ;;
-  --connect)      MODE="connect" ;;
-  "")             MODE="full" ;;
-  *) echo "unknown arg: $1" >&2; exit 2 ;;
-esac
-
-mkdir -p "$ART"
-echo "#1782 cold-stall capture: fw=$FW host=$HOST mode=$MODE art=$ART"
-echo "  target v4=$TARGET_V4 v6=$TARGET_V6 port=$PORT siblings=$SIBLINGS"
-echo "  next-hop v4=$NEXTHOP_V4 v6=$NEXTHOP_V6 dp_iface=$DP_IFACE"
-echo "  NOTE: the dynamic_neighbors membership dump (H2 fingerprint) is gated"
-echo "  behind XPF_DEBUG_NEIGHBOR_KEYS — the daemon under capture MUST be"
-echo "  launched with that env set, or the membership check reads empty."
-
 # fw-side command wrapper (per CLAUDE.md / existing scripts).
 fw() { sg incus-admin -c "incus exec $FW -- $*"; }
 # client-side command wrapper.
@@ -187,11 +145,26 @@ stop_neigh_monitor() {
   fi
 }
 
+# Build an IPv4+IPv6 SYN capture filter (#20496).
+# libpcap's `tcp[tcpflags]` accessor does not match IPv6 packets (pcap-filter(7)),
+# so IPv6 must match TCP SYN/SYN-ACK explicitly via `ip6[6] == 6` (next header TCP)
+# and `ip6[53] & 0x02 != 0` (TCP flags byte at 40+13, SYN bit), while keeping
+# `ip6[6] != 6 and tcp` for extension-header TCP packets. Both untagged and 802.1Q
+# VLAN-tagged frames are matched so physical VF captures (e.g. ge-0-0-2) observe
+# VLAN-80 cold connects as well as untagged subinterfaces.
+build_syn_capture_filter() {
+  local v4="$1" v6="$2"
+  local core="((ip and tcp and (tcp[tcpflags] & tcp-syn != 0) and host ${v4}) or (ip6 and host ${v6} and ((ip6[6] == 6 and (ip6[53] & 0x02 != 0)) or (ip6[6] != 6 and tcp))))"
+  printf '(%s or (vlan and %s))\n' "$core" "$core"
+}
+
 # Item 5: tcpdump the SYN exchange (connecting flow + siblings) on the
 # data-path egress iface so outbound SYNs and retransmits (H4/H5) show up.
 start_syn_tcpdump() {
+  local syn_filter
+  syn_filter="$(build_syn_capture_filter "$TARGET_V4" "$TARGET_V6")"
   echo "[$(ts)] starting tcpdump (SYN exchange) on $FW:$DP_IFACE" | tee -a "$ART/timeline.log"
-  sg incus-admin -c "incus exec $FW -- timeout 20 tcpdump -i $DP_IFACE -n -w - 'tcp and (tcp[tcpflags] & tcp-syn != 0) and (host $TARGET_V4 or host $TARGET_V6)'" \
+  sg incus-admin -c "incus exec $FW -- timeout 20 tcpdump -i $DP_IFACE -n -w - '$syn_filter'" \
     > "$ART/syn_exchange.pcap" 2>"$ART/syn_exchange.tcpdump.err" &
   echo $! > "$ART/.tcpdump.pid"
   sleep 1
@@ -278,75 +251,124 @@ reduce_deltas() {
   } | tee "$ART/counter_deltas.txt"
 }
 
-trap 'stop_syn_tcpdump; stop_neigh_monitor' EXIT
+main() {
+  local script_dir project_root
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  project_root="$(cd "${script_dir}/../.." && pwd)"
+  # shellcheck source=test/incus/cluster-env.sh
+  source "${project_root}/test/incus/cluster-env.sh"
 
-# Fail fast if DP_IFACE does not exist on the target node. Every
-# per-interface evidence channel below (neigh sysctls, the SYN-exchange
-# tcpdump, the ifindex-keyed membership check) tolerates errors with
-# `|| true`, so a wrong interface name would otherwise produce a quietly
-# hollow artifact — unacceptable for a one-shot overnight capture (#1786).
-# Placed AFTER the EXIT trap so a wrong-iface --connect resume cleanly
-# stops the overnight monitor (finalizing its log) instead of orphaning
-# it, and BEFORE the monitor/sysctl/tcpdump arming below.
-fw "ip link show $DP_IFACE" >/dev/null 2>&1 \
-  || { echo "ERROR: DP_IFACE $DP_IFACE not present on $FW" >&2; exit 2; }
+  FW="${FW:-${INCUS_REMOTE}:${VM0}}"
+  HOST="${HOST:-${INCUS_REMOTE}:${LAN_HOST}}"
+  TARGET_V4="${TARGET_V4:-$IPERF_TARGET4}"
+  TARGET_V6="${TARGET_V6:-$IPERF_TARGET6}"
+  PORT="${PORT:-5201}"
+  SIBLINGS="${SIBLINGS:-4}"
+  NEXTHOP_V4="${NEXTHOP_V4:-$TARGET_V4}"
+  NEXTHOP_V6="${NEXTHOP_V6:-$TARGET_V6}"
+  # The WAN-side VF name is per-node (ge-{FPC}-0-2, FPC 0 vs 7 — see
+  # pkg/daemon/linksetup.go + docs/ha-cluster-userspace.conf), so derive the
+  # default from the target node instead of hardcoding node 0's name (#1786).
+  # An explicit DP_IFACE env override still wins.
+  case "$FW" in
+    *fw1) DP_IFACE="${DP_IFACE:-ge-7-0-2}" ;;
+    *)    DP_IFACE="${DP_IFACE:-ge-0-0-2}" ;;
+  esac
+  METRICS_URL="${METRICS_URL:-http://127.0.0.1:8080/metrics}"
+  IDLE_SECONDS="${IDLE_SECONDS:-0}"
+  ART="${ART:-/tmp/cold-stall-$(date +%s)}"
 
-# Arm the monitor + capture sysctls first (item 4 / item 6). In --connect mode
-# resuming an overnight --monitor-only run, REUSE the existing monitor log —
-# never re-run start_neigh_monitor, which would truncate ('>') the overnight
-# ip_monitor_neigh.log and destroy the DELNEIGH/GC evidence (the H2 root cause).
-# The EXIT trap still stops the overnight monitor PID to finalize the log.
-if [ "$MODE" = "connect" ] && [ -f "$ART/ip_monitor_neigh.log" ]; then
-  echo "[$(ts)] --connect: reusing existing overnight ip_monitor_neigh.log (not truncating)" \
+  MODE="full"
+  case "${1:-}" in
+    --monitor-only) MODE="monitor-only" ;;
+    --connect)      MODE="connect" ;;
+    "")             MODE="full" ;;
+    *) echo "unknown arg: $1" >&2; exit 2 ;;
+  esac
+
+  mkdir -p "$ART"
+  echo "#1782 cold-stall capture: fw=$FW host=$HOST mode=$MODE art=$ART"
+  echo "  target v4=$TARGET_V4 v6=$TARGET_V6 port=$PORT siblings=$SIBLINGS"
+  echo "  next-hop v4=$NEXTHOP_V4 v6=$NEXTHOP_V6 dp_iface=$DP_IFACE"
+  echo "  NOTE: the dynamic_neighbors membership dump (H2 fingerprint) is gated"
+  echo "  behind XPF_DEBUG_NEIGHBOR_KEYS — the daemon under capture MUST be"
+  echo "  launched with that env set, or the membership check reads empty."
+
+  trap 'stop_syn_tcpdump; stop_neigh_monitor' EXIT
+
+  # Fail fast if DP_IFACE does not exist on the target node. Every
+  # per-interface evidence channel below (neigh sysctls, the SYN-exchange
+  # tcpdump, the ifindex-keyed membership check) tolerates errors with
+  # `|| true`, so a wrong interface name would otherwise produce a quietly
+  # hollow artifact — unacceptable for a one-shot overnight capture (#1786).
+  # Placed AFTER the EXIT trap so a wrong-iface --connect resume cleanly
+  # stops the overnight monitor (finalizing its log) instead of orphaning
+  # it, and BEFORE the monitor/sysctl/tcpdump arming below.
+  fw "ip link show $DP_IFACE" >/dev/null 2>&1 \
+    || { echo "ERROR: DP_IFACE $DP_IFACE not present on $FW" >&2; exit 2; }
+
+  # Arm the monitor + capture sysctls first (item 4 / item 6). In --connect mode
+  # resuming an overnight --monitor-only run, REUSE the existing monitor log —
+  # never re-run start_neigh_monitor, which would truncate ('>') the overnight
+  # ip_monitor_neigh.log and destroy the DELNEIGH/GC evidence (the H2 root cause).
+  # The EXIT trap still stops the overnight monitor PID to finalize the log.
+  if [ "$MODE" = "connect" ] && [ -f "$ART/ip_monitor_neigh.log" ]; then
+    echo "[$(ts)] --connect: reusing existing overnight ip_monitor_neigh.log (not truncating)" \
+      | tee -a "$ART/timeline.log"
+  else
+    start_neigh_monitor
+  fi
+  capture_sysctls
+
+  if [ "$MODE" = "monitor-only" ]; then
+    echo "[$(ts)] --monitor-only: ip monitor neigh armed, leaving it running."
+    echo "Re-run with --connect (ART=$ART) in the morning to do the cold connect."
+    trap - EXIT
+    exit 0
+  fi
+
+  if [ "$MODE" = "full" ] && [ "$IDLE_SECONDS" -gt 0 ]; then
+    echo "[$(ts)] idle wait ${IDLE_SECONDS}s (use a real overnight window for the bug)" \
+      | tee -a "$ART/timeline.log"
+    sleep "$IDLE_SECONDS"
+  fi
+
+  # t0' — pre-connect sample (still idle). The H2-vs-H3 separator.
+  sample t0prime
+
+  # Arm tcpdump just before the connect (item 5).
+  start_syn_tcpdump
+
+  # t0 — at stall start = the cold connect itself.
+  sample t0
+  cold_connect "-4" "$TARGET_V4" v4
+  cold_connect "-6" "$TARGET_V6" v6
+
+  stop_syn_tcpdump
+
+  # t1 — recovery sample.
+  sample t1
+
+  # Counter deltas + the #1780 regression guard.
+  reduce_deltas
+  echo "[$(ts)] #1780 phase-age regression guard (must be small/healthy):" \
     | tee -a "$ART/timeline.log"
-else
-  start_neigh_monitor
+  grep 'xpf_daemon_neighbor_periodic_last_success_age_seconds' "$ART/t1/metrics.prom" \
+    2>/dev/null | grep -v '^#' | sed 's/^/    /' | tee -a "$ART/timeline.log" || true
+
+  echo
+  echo "[$(ts)] capture complete. Artifacts in: $ART"
+  echo "  timeline.log            — ordered event log"
+  echo "  ip_monitor_neigh.log    — DELNEIGH/GC during idle (H2)"
+  echo "  t0prime/membership.txt  — pre-connect dynamic_neighbors miss (H2)"
+  echo "  t0prime/nexthop_nud.txt — kernel NUD state at t0' (H2/H3)"
+  echo "  counter_deltas.txt      — H1/H3/H5 + #1780 guard signals"
+  echo "  syn_exchange.pcap       — SYN-RTO pattern (H4/H5)"
+  echo "  retrans_sysctls.txt     — H1-arming threshold (item 6)"
+  echo "  connect_v4/, connect_v6/ — per-flow connect wall-time + rc"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  set -euo pipefail
+  main "$@"
 fi
-capture_sysctls
-
-if [ "$MODE" = "monitor-only" ]; then
-  echo "[$(ts)] --monitor-only: ip monitor neigh armed, leaving it running."
-  echo "Re-run with --connect (ART=$ART) in the morning to do the cold connect."
-  trap - EXIT
-  exit 0
-fi
-
-if [ "$MODE" = "full" ] && [ "$IDLE_SECONDS" -gt 0 ]; then
-  echo "[$(ts)] idle wait ${IDLE_SECONDS}s (use a real overnight window for the bug)" \
-    | tee -a "$ART/timeline.log"
-  sleep "$IDLE_SECONDS"
-fi
-
-# t0' — pre-connect sample (still idle). The H2-vs-H3 separator.
-sample t0prime
-
-# Arm tcpdump just before the connect (item 5).
-start_syn_tcpdump
-
-# t0 — at stall start = the cold connect itself.
-sample t0
-cold_connect "-4" "$TARGET_V4" v4
-cold_connect "-6" "$TARGET_V6" v6
-
-stop_syn_tcpdump
-
-# t1 — recovery sample.
-sample t1
-
-# Counter deltas + the #1780 regression guard.
-reduce_deltas
-echo "[$(ts)] #1780 phase-age regression guard (must be small/healthy):" \
-  | tee -a "$ART/timeline.log"
-grep 'xpf_daemon_neighbor_periodic_last_success_age_seconds' "$ART/t1/metrics.prom" \
-  2>/dev/null | grep -v '^#' | sed 's/^/    /' | tee -a "$ART/timeline.log" || true
-
-echo
-echo "[$(ts)] capture complete. Artifacts in: $ART"
-echo "  timeline.log            — ordered event log"
-echo "  ip_monitor_neigh.log    — DELNEIGH/GC during idle (H2)"
-echo "  t0prime/membership.txt  — pre-connect dynamic_neighbors miss (H2)"
-echo "  t0prime/nexthop_nud.txt — kernel NUD state at t0' (H2/H3)"
-echo "  counter_deltas.txt      — H1/H3/H5 + #1780 guard signals"
-echo "  syn_exchange.pcap       — SYN-RTO pattern (H4/H5)"
-echo "  retrans_sysctls.txt     — H1-arming threshold (item 6)"
-echo "  connect_v4/, connect_v6/ — per-flow connect wall-time + rc"
