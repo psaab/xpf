@@ -343,14 +343,33 @@ def reduce_scrapes(scrapes: list[dict[str, Any]], ifindex: str, queue_id: str) -
         sampled_count = require_count_metric(
             aggregate["sampled_active_workers"], "sampled_active_workers", scrape["timestamp"]
         )
-        require_count_metric(
+        unsampled_count = require_count_metric(
             aggregate["unsampled_active_workers"], "unsampled_active_workers", scrape["timestamp"]
         )
         if not valid:
             continue
-        if len(complete_workers) != sampled_count:
+        if sampled_count == 0:
             missing_by_timestamp.append(
-                f"{scrape['timestamp']}: worker row count {len(complete_workers)} != sampled_active_workers {sampled_count}"
+                f"{scrape['timestamp']}: estimate_valid=1 with sampled_active_workers 0"
+            )
+            continue
+        expected_worker_count = sampled_count + unsampled_count
+        if len(complete_workers) != expected_worker_count:
+            missing_by_timestamp.append(
+                f"{scrape['timestamp']}: worker row count {len(complete_workers)} != "
+                f"active workers {expected_worker_count} "
+                f"(sampled={sampled_count}, unsampled={unsampled_count})"
+            )
+            continue
+        sampled_rows = sum(
+            1 for fields in complete_workers.values() if fields["observed_bps"] > 0.0
+        )
+        unsampled_rows = len(complete_workers) - sampled_rows
+        if sampled_rows != sampled_count or unsampled_rows != unsampled_count:
+            missing_by_timestamp.append(
+                f"{scrape['timestamp']}: worker row split sampled={sampled_rows} "
+                f"unsampled={unsampled_rows} != aggregate "
+                f"sampled={sampled_count} unsampled={unsampled_count}"
             )
             continue
         row["workers"] = complete_workers

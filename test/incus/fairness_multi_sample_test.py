@@ -1494,7 +1494,7 @@ class FairnessMultiSampleTest(unittest.TestCase):
         scrapes, _, _ = fairness_equal_flow_capture.split_scrapes(raw)
         with self.assertRaisesRegex(
             fairness_equal_flow_capture.CaptureError,
-            "worker row count 1 != sampled_active_workers 2",
+            r"worker row count 1 != active workers 2 \(sampled=2, unsampled=0\)",
         ):
             fairness_equal_flow_capture.reduce_scrapes(scrapes, "5", "6")
 
