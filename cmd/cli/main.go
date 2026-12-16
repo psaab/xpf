@@ -994,43 +994,13 @@ func (c *ctl) showBMP(args []string) error {
 }
 
 func (c *ctl) testForwarding(args []string) error {
-	const usage = "usage: test forwarding interface <if> source-ip <ip> destination-ip <ip> [protocol <proto>] [source-port <port>] [destination-port <port>] [application <app>]"
 	if len(args) == 0 {
-		fmt.Println(usage)
+		fmt.Println(cmdtree.TestForwardingUsage)
 		return nil
 	}
-	allowed := map[string]bool{
-		"interface":        true,
-		"source-ip":        true,
-		"destination-ip":   true,
-		"protocol":         true,
-		"source-port":      true,
-		"destination-port": true,
-		"application":      true,
+	spec, err := cmdtree.ParseTestForwardingArgs(args)
+	if err != nil {
+		return err
 	}
-	seen := map[string]bool{}
-	var pairs []string
-	for i := 0; i < len(args); i++ {
-		k := args[i]
-		if !allowed[k] {
-			return fmt.Errorf("unknown test forwarding selector %q (%s)", k, usage)
-		}
-		if seen[k] {
-			return fmt.Errorf("duplicate selector %q", k)
-		}
-		if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
-			return fmt.Errorf("selector %q requires a value", k)
-		}
-		v := args[i+1]
-		if strings.ContainsAny(v, ",= \t\r\n") {
-			return fmt.Errorf("invalid value %q for selector %q", v, k)
-		}
-		i++
-		seen[k] = true
-		pairs = append(pairs, k+"="+v)
-	}
-	if !seen["interface"] || !seen["source-ip"] || !seen["destination-ip"] {
-		return fmt.Errorf("%s", usage)
-	}
-	return c.showText("test-forwarding:" + strings.Join(pairs, ","))
+	return c.showText("test-forwarding:" + strings.Join(spec.Pairs, ","))
 }

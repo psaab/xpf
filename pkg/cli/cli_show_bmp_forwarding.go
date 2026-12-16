@@ -10,8 +10,6 @@ package cli
 
 import (
 	"fmt"
-	"net/netip"
-	"strconv"
 	"strings"
 	"time"
 
@@ -202,81 +200,20 @@ func (c *CLI) showForwardingPolicy(args []string) error {
 }
 
 func (c *CLI) testForwarding(args []string) error {
-	const usage = "usage: test forwarding interface <if> source-ip <ip> destination-ip <ip> [protocol <proto>] [source-port <port>] [destination-port <port>] [application <app>]"
 	if len(args) == 0 {
-		fmt.Println(usage)
+		fmt.Println(cmdtree.TestForwardingUsage)
 		return nil
 	}
-	var iface, srcStr, dstStr, protoStr, app string
-	var sport, dport uint16
-	var sportSet bool
-	for i := 0; i < len(args); i++ {
-		if i+1 >= len(args) {
-			return fmt.Errorf("%s", usage)
-		}
-		k, v := args[i], args[i+1]
-		i++
-		switch k {
-		case "interface":
-			iface = v
-		case "source-ip":
-			srcStr = v
-		case "destination-ip":
-			dstStr = v
-		case "protocol":
-			protoStr = v
-		case "source-port":
-			n, err := strconv.Atoi(v)
-			if err != nil || n < 0 || n > 65535 {
-				return fmt.Errorf("invalid source-port %q", v)
-			}
-			sport, sportSet = uint16(n), true
-		case "destination-port":
-			n, err := strconv.Atoi(v)
-			if err != nil || n < 0 || n > 65535 {
-				return fmt.Errorf("invalid destination-port %q", v)
-			}
-			dport = uint16(n)
-		case "application":
-			app = v
-		default:
-			return fmt.Errorf("unknown test forwarding selector %q (%s)", k, usage)
-		}
-	}
-	if iface == "" || srcStr == "" || dstStr == "" {
-		return fmt.Errorf("%s", usage)
-	}
-	src, err := netip.ParseAddr(srcStr)
+	spec, err := cmdtree.ParseTestForwardingArgs(args)
 	if err != nil {
-		return fmt.Errorf("invalid source-ip %q: %w", srcStr, err)
-	}
-	dst, err := netip.ParseAddr(dstStr)
-	if err != nil {
-		return fmt.Errorf("invalid destination-ip %q: %w", dstStr, err)
-	}
-	proto := uint8(6)
-	switch strings.ToLower(protoStr) {
-	case "", "tcp":
-		proto = 6
-	case "udp":
-		proto = 17
-	case "icmp":
-		proto = 1
-	case "icmpv6", "icmp6":
-		proto = 58
-	default:
-		n, err := strconv.Atoi(protoStr)
-		if err != nil || n < 0 || n > 255 {
-			return fmt.Errorf("invalid protocol %q", protoStr)
-		}
-		proto = uint8(n)
+		return err
 	}
 
 	if c.forwardingMgrFn == nil || c.forwardingMgrFn() == nil {
 		if c.store != nil {
 			if cfg := c.store.ActiveConfig(); cfg != nil && len(cfg.Interfaces.Interfaces) > 0 {
-				if _, ok := config.ResolveForwardingInterface(cfg, iface); !ok {
-					return fmt.Errorf("unknown interface %q", iface)
+				if _, ok := config.ResolveForwardingInterface(cfg, spec.Interface); !ok {
+					return fmt.Errorf("unknown interface %q", spec.Interface)
 				}
 			}
 		}
@@ -284,14 +221,14 @@ func (c *CLI) testForwarding(args []string) error {
 		return nil
 	}
 	ex, err := c.forwardingMgrFn().Explain(forwarding.ExplainRequest{
-		Interface:   iface,
-		Src:         src,
-		Dst:         dst,
-		Proto:       proto,
-		SrcPort:     sport,
-		DstPort:     dport,
-		SrcPortSet:  sportSet,
-		Application: app,
+		Interface:   spec.Interface,
+		Src:         spec.Src,
+		Dst:         spec.Dst,
+		Proto:       spec.Proto,
+		SrcPort:     spec.SrcPort,
+		DstPort:     spec.DstPort,
+		SrcPortSet:  spec.SrcPortSet,
+		Application: spec.Application,
 	})
 	if err != nil {
 		return err
