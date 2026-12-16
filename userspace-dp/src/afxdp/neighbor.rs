@@ -2347,6 +2347,27 @@ pub(super) fn parse_neighbor_msg_with_verify_at(
                     None => {
                         if let Some(held_mac) = dynamic_neighbors.get(&key).map(|e| e.mac) {
                             dynamic_neighbors.note_kernel_neighbor_divergence(key, held_mac);
+                            // #20079: on a genuine IPv6 MAC move the daemon's
+                            // interface-sourced NS can drive the kernel entry
+                            // directly to REACHABLE/STALE without NUD_PROBE.
+                            // Arm bounded held-MAC verification on any refused
+                            // usable-state IPv6 update while keeping the
+                            // solicited-preference CAS intact.
+                            if (state & libc::NUD_PROBE) == 0
+                                && !dynamic_neighbors.is_permanent(&key)
+                            {
+                                dynamic_neighbors.clear_mac_bound_neighbor_probe(&key);
+                                verify(dynamic_neighbors.as_ref(), key, held_mac, now_ns);
+                                if dynamic_neighbors.get(&key).is_none() {
+                                    report_na_unsolicited_override_refusal(
+                                        dynamic_neighbors.as_ref(),
+                                        key,
+                                        mac,
+                                        now_ns,
+                                    );
+                                    return NeighborMsgEffect::Removed;
+                                }
+                            }
                         }
                         report_na_unsolicited_override_refusal(
                             dynamic_neighbors.as_ref(),
@@ -5533,8 +5554,8 @@ mod kernel_neighbor_v6_unsolicited_13660_tests {
         );
         assert_eq!(
             *verifies.lock().unwrap(),
-            vec![(key, LIVE_MAC)],
-            "step 2: held-MAC verification must start for G, not a kernel re-assert"
+            vec![(key, LIVE_MAC), (key, LIVE_MAC)],
+            "step 1 (#20079 refused REACHABLE) and step 2 (refused PROBE) must both verify G, never mint a token for A"
         );
         assert!(!neighbors.peek_arp_reply_solicited_for_mac(
             &key,

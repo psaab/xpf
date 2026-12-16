@@ -939,6 +939,9 @@ mod tests_irb_retry_bvi_20159;
 #[path = "tests_neighbor_convergence_20078.rs"]
 mod tests_neighbor_convergence_20078;
 #[cfg(test)]
+#[path = "tests_neighbor_ipv6_verify_20079.rs"]
+mod tests_neighbor_ipv6_verify_20079;
+#[cfg(test)]
 #[path = "tests_demotion_window_fib_18637.rs"]
 mod tests_demotion_window_fib_18637;
 #[cfg(test)]
