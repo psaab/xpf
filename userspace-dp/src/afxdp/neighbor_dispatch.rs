@@ -883,7 +883,17 @@ pub(super) fn retry_pending_neigh(
         } else {
             None
         };
-        let cos = resolve_cos_tx_selection_at_prenat(
+        let logical_ingress = if pkt.meta.fabric_ingress_ifindex == 0 {
+            resolve_ingress_logical_ifindex_with_frame(
+                forwarding,
+                pkt.meta.ingress_ifindex as i32,
+                pkt.meta.ingress_vlan_id,
+                source_frame,
+            )
+        } else {
+            None
+        };
+        let cos = resolve_cos_tx_selection_at_prenat_with_logical(
             forwarding,
             decision.resolution.egress_ifindex,
             pkt.meta,
@@ -893,6 +903,7 @@ pub(super) fn retry_pending_neigh(
             now_ns,
             flowless_wire_flow.as_ref().map(|f| &f.forward_key),
             flowless_ingress_flow.as_ref().map(|flow| &flow.forward_key),
+            logical_ingress,
         );
         if cos.drop {
             // #7176 (C179-001): apply the SAME reject-reply / filter-log side

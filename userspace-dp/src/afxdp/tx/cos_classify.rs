@@ -8,7 +8,8 @@ use crate::afxdp::mirror::MIRROR_TX_FRAME_RESERVE;
 #[path = "cos_classify_ba.rs"]
 mod ba;
 use ba::{
-    BaIngressTrust, ba_ingress_trust_for_packet, ba_ingress_trust_for_packet_with_logical,
+    BaIngressTrust, ba_ingress_trust_for_packet_with_logical,
+    ba_ingress_trust_for_packet_with_optional_logical,
     resolve_cos_class_lp_rewrite, resolve_cos_priority_class_lp_rewrite,
     resolve_trusted_ba_class_queue_id, resolve_trusted_ba_queue_id,
 };
@@ -185,6 +186,7 @@ pub(in crate::afxdp) fn classify_generated_reply_deferred(
         None,
         None,
         true,
+        None,
     );
     GeneratedReplyVerdict {
         drop: selection.drop,
@@ -274,6 +276,7 @@ pub(in crate::afxdp) enum CachedTxTuple<'a> {
     },
 }
 
+#[cfg(test)]
 pub(in crate::afxdp) fn resolve_cached_cos_tx_selection(
     forwarding: &ForwardingState,
     egress_ifindex: i32,
@@ -354,28 +357,35 @@ pub(in crate::afxdp) fn resolve_cached_cos_tx_selection_flowless_with_ingress(
 /// path discards would be a poor trade; asking for what it actually consumes
 /// costs nothing and removes the last caller that could reach a filter verdict
 /// with no tuple to compute it from.
+#[cfg(test)]
 pub(in crate::afxdp) fn resolve_cached_cos_tx_queue_id(
     forwarding: &ForwardingState,
     egress_ifindex: i32,
     meta: UserspaceDpMeta,
     flow_key: Option<&SessionKey>,
 ) -> Option<u8> {
+    resolve_cached_cos_tx_queue_id_with_logical(forwarding, egress_ifindex, meta, flow_key, None)
+}
+
+/// #20197: QinQ-aware variant of `resolve_cached_cos_tx_queue_id`.
+pub(in crate::afxdp) fn resolve_cached_cos_tx_queue_id_with_logical(
+    forwarding: &ForwardingState,
+    egress_ifindex: i32,
+    meta: UserspaceDpMeta,
+    flow_key: Option<&SessionKey>,
+    logical_ingress_override: Option<i32>,
+) -> Option<u8> {
     match flow_key {
-        Some(flow_key) => {
-            resolve_cached_cos_tx_selection(forwarding, egress_ifindex, meta, flow_key).queue_id
-        }
-        None => forwarding
-            .cos
-            .interfaces
-            .get(&egress_ifindex)
-            .map(|iface| {
-                flowless_cos_ba_queue_id(
-                    forwarding,
-                    iface,
-                    meta,
-                    ba_ingress_trust_for_packet(forwarding, meta),
-                )
-            }),
+        Some(k) => resolve_cached_cos_tx_selection_prenat_with_logical(
+            forwarding, egress_ifindex, meta, k, k, logical_ingress_override,
+        )
+        .queue_id,
+        None => forwarding.cos.interfaces.get(&egress_ifindex).map(|iface| {
+            let trust = ba_ingress_trust_for_packet_with_optional_logical(
+                forwarding, meta, logical_ingress_override,
+            );
+            flowless_cos_ba_queue_id(forwarding, iface, meta, trust)
+        }),
     }
 }
 
@@ -538,7 +548,7 @@ fn cached_cos_tx_selection_flowless_impl(
 ) -> CachedTxSelectionDescriptor {
     let iface = forwarding.cos.interfaces.get(&egress_ifindex);
     let ba_trust = iface
-        .map(|_| ba_ingress_trust_for_packet(forwarding, meta))
+        .map(|_| ba_ingress_trust_for_packet_with_optional_logical(forwarding, meta, logical_ingress_override))
         .unwrap_or_default();
     // #hb166 T-6(m): fragments / flowless packets carry no 5-tuple but
     // still carry a DSCP (and 802.1p PCP). Behavior-aggregate
@@ -766,7 +776,7 @@ fn resolve_cached_cos_tx_selection_impl(
     };
     let iface = forwarding.cos.interfaces.get(&egress_ifindex);
     let ba_trust = iface
-        .map(|_| ba_ingress_trust_for_packet(forwarding, meta))
+        .map(|_| ba_ingress_trust_for_packet_with_optional_logical(forwarding, meta, logical_ingress_override))
         .unwrap_or_default();
 
     // #3642: select the output-filter family from the (post-NAT) wire key the
@@ -1001,6 +1011,7 @@ fn resolve_cached_cos_tx_selection_impl(
 /// is configured. The caller retains cached filter rewrite precedence and does
 /// not fall back to a seed CoS rewrite when this lookup has no result.
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+#[cfg(test)]
 pub(in crate::afxdp) fn reclassify_cached_ba_queue_and_lp_rewrite(
     forwarding: &ForwardingState,
     egress_ifindex: i32,
@@ -1092,6 +1103,7 @@ pub(in crate::afxdp) fn reclassify_cached_ba_queue_and_lp_rewrite_with_logical(
 /// class that keys the rewrite — never the overridden BA class or the
 /// pinned (possibly clamped/aliased) queue.
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
+#[cfg(test)]
 pub(in crate::afxdp) fn reclassify_cached_cos_lp_rewrite(
     forwarding: &ForwardingState,
     egress_ifindex: i32,
@@ -1209,6 +1221,7 @@ pub(in crate::afxdp) fn resolve_cos_tx_selection(
         None,
         None,
         false,
+        None,
     )
 }
 
@@ -1231,6 +1244,7 @@ pub(in crate::afxdp) fn resolve_cos_tx_selection_at(
         None,
         None,
         false,
+        None,
     )
 }
 
@@ -1268,9 +1282,31 @@ pub(in crate::afxdp) fn resolve_cos_tx_selection_at_prenat(
         flowless_wire,
         flowless_ingress,
         false,
+        None,
     )
 }
 
+/// #20197: QinQ-aware variant of `resolve_cos_tx_selection_at_prenat`.
+#[expect(clippy::too_many_arguments, reason = "#20197: mirrors resolve_cos_tx_selection_at_prenat")]
+pub(in crate::afxdp) fn resolve_cos_tx_selection_at_prenat_with_logical(
+    forwarding: &ForwardingState,
+    egress_ifindex: i32,
+    meta: impl Into<ForwardPacketMeta>,
+    egress_wire_key: Option<&SessionKey>,
+    ingress_flow_key: Option<&SessionKey>,
+    extra: crate::filter::TermMatchExtra,
+    now_ns: u64,
+    flowless_wire: Option<&SessionKey>,
+    flowless_ingress: Option<&SessionKey>,
+    logical_ingress_override: Option<i32>,
+) -> CoSTxSelection {
+    resolve_cos_tx_selection_internal(
+        forwarding, egress_ifindex, meta, egress_wire_key, ingress_flow_key,
+        extra, Some(now_ns), flowless_wire, flowless_ingress, false, logical_ingress_override,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "#20197: adds logical_ingress_override")]
 fn resolve_cos_tx_selection_internal(
     forwarding: &ForwardingState,
     egress_ifindex: i32,
@@ -1290,6 +1326,7 @@ fn resolve_cos_tx_selection_internal(
     // unmetered (no `now_ns` reaches the policer); the caller replays the
     // collected counter/policer handles after admission.
     defer_side_effects: bool,
+    logical_ingress_override: Option<i32>,
 ) -> CoSTxSelection {
     let meta = meta.into();
     // #3642: an interface `filter output` is applied on the EGRESS interface
@@ -1344,7 +1381,7 @@ fn resolve_cos_tx_selection_internal(
     }
     let iface = forwarding.cos.interfaces.get(&egress_ifindex);
     let ba_trust = iface
-        .map(|_| ba_ingress_trust_for_packet(forwarding, meta))
+        .map(|_| ba_ingress_trust_for_packet_with_optional_logical(forwarding, meta, logical_ingress_override))
         .unwrap_or_default();
     let Some(flow_key) = flow_key else {
         // #hb166 T-6(m): flowless / fragment classification — run the
@@ -1523,12 +1560,10 @@ fn resolve_cos_tx_selection_internal(
             );
         if has_input_tx_selection || has_input_three_color_policer {
             let raw_ingress = effective_ingress_ifindex(meta);
-            let ingress_ifindex = resolve_ingress_logical_ifindex(
-                forwarding,
-                raw_ingress,
-                meta.ingress_vlan_id,
-            )
-            .unwrap_or(raw_ingress);
+            let ingress_ifindex = logical_ingress_override.unwrap_or_else(|| {
+                resolve_ingress_logical_ifindex(forwarding, raw_ingress, meta.ingress_vlan_id)
+                    .unwrap_or(raw_ingress)
+            });
             let ingress_filter = if ingress_is_v6 {
                 forwarding
                     .filter_state
@@ -1685,8 +1720,10 @@ fn resolve_cos_tx_selection_internal(
     let need_ingress_eval = has_input_tx_selection || has_input_three_color_policer;
     let ingress_ifindex = if need_ingress_eval {
         let raw_ingress = effective_ingress_ifindex(meta);
-        resolve_ingress_logical_ifindex(forwarding, raw_ingress, meta.ingress_vlan_id)
-            .unwrap_or(raw_ingress)
+        logical_ingress_override.unwrap_or_else(|| {
+            resolve_ingress_logical_ifindex(forwarding, raw_ingress, meta.ingress_vlan_id)
+                .unwrap_or(raw_ingress)
+        })
     } else {
         0
     };
@@ -2973,3 +3010,7 @@ mod cos_umem_frame_admission_19311_tests;
 #[cfg(test)]
 #[path = "cos_fill_budget_isolation_20095_tests.rs"]
 mod cos_fill_budget_isolation_20095_tests;
+
+#[cfg(test)]
+#[path = "cos_qinq_ba_20197_tests.rs"]
+mod cos_qinq_ba_20197_tests;

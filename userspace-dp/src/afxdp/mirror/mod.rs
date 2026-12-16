@@ -19,8 +19,10 @@ pub(in crate::afxdp) use fast_path::enqueue_sampled_mirror_clone_to_live;
 pub(in crate::afxdp) use fast_path::enqueue_sampled_mirror_clone;
 #[cfg(test)]
 pub(crate) use fast_path::mirror_l2_view_for_test;
+#[cfg(test)]
+pub(in crate::afxdp) use resolver::mirror_cos_queue_id;
 pub(in crate::afxdp) use resolver::{
-    admit_mirror_clone_to_live, mirror_cos_queue_id, mirror_output_filter_drops,
+    admit_mirror_clone_to_live, mirror_cos_queue_id_with_frame, mirror_output_filter_drops,
     record_mirror_clone_result, sample_then_admit_mirror_clone, MirrorSampleAdmission,
 };
 // Sibling-only helper (mirror-module-internal). A plain (private) `use` keeps

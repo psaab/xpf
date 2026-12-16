@@ -1134,6 +1134,7 @@ fn flowless_defer_side_effects_preserves_output_fc_dscp_and_handles_19309() {
         Some(&wire),
         Some(&wire),
         true,
+        None,
     );
     assert!(!sel.drop);
     assert_eq!(sel.queue_id, Some(1));

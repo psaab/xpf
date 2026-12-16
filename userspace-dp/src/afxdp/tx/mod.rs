@@ -37,16 +37,16 @@ pub(in crate::afxdp) use cos_classify::record_filter_forwarding_class_fallback;
 pub(super) use cos_classify::{
     CoSTxSelection, classify_generated_reply_deferred, enqueue_local_into_cos,
     reclassify_cached_ba_queue_and_lp_rewrite_with_logical,
-    reclassify_cached_cos_lp_rewrite_with_logical, resolve_cached_cos_tx_queue_id,
+    reclassify_cached_cos_lp_rewrite_with_logical, resolve_cached_cos_tx_queue_id_with_logical,
     resolve_cached_cos_tx_selection_prenat_with_logical, resolve_cos_tx_selection_at,
-    resolve_cos_tx_selection_at_prenat,
+    resolve_cos_tx_selection_at_prenat, resolve_cos_tx_selection_at_prenat_with_logical,
 };
 pub(in crate::afxdp) use dispatch::{
     flow_cache_hit_requires_pending_forward_with_mtu, forwarded_egress_mtu,
 };
 #[cfg(test)]
 pub(super) use cos_classify::{
-    classify_generated_reply, resolve_cached_cos_tx_selection,
+    classify_generated_reply, resolve_cached_cos_tx_queue_id, resolve_cached_cos_tx_selection,
     resolve_cached_cos_tx_selection_flowless, resolve_cos_queue_id,
 };
 // Private use, not a re-export: a `pub(super) use` of a `pub(super)`

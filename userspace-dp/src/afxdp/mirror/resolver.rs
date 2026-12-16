@@ -101,6 +101,7 @@ pub(in crate::afxdp) fn sample_then_admit_mirror_clone(
 /// a poor trade; `resolve_cached_cos_tx_queue_id` returns the identical queue
 /// (behavior-aggregate classification is 5-tuple independent) and leaves the
 /// filter verdict to callers that can supply the tuple it must be computed on.
+#[cfg(test)]
 #[inline]
 pub(in crate::afxdp) fn mirror_cos_queue_id(
     forwarding: &ForwardingState,
@@ -109,6 +110,35 @@ pub(in crate::afxdp) fn mirror_cos_queue_id(
     flow_key: Option<&SessionKey>,
 ) -> Option<u8> {
     resolve_cached_cos_tx_queue_id(forwarding, output_ifindex, meta.into(), flow_key)
+}
+
+/// #20197: QinQ-aware mirror CoS queue lookup using the frame-resolved logical
+/// ingress unit (no reparsing when no QinQ units are configured).
+#[inline]
+pub(in crate::afxdp) fn mirror_cos_queue_id_with_frame(
+    forwarding: &ForwardingState,
+    output_ifindex: i32,
+    frame: &[u8],
+    meta: ForwardPacketMeta,
+    flow_key: Option<&SessionKey>,
+) -> Option<u8> {
+    let logical_ingress = if meta.fabric_ingress_ifindex == 0 {
+        resolve_ingress_logical_ifindex_with_frame(
+            forwarding,
+            meta.ingress_ifindex as i32,
+            meta.ingress_vlan_id,
+            frame,
+        )
+    } else {
+        None
+    };
+    resolve_cached_cos_tx_queue_id_with_logical(
+        forwarding,
+        output_ifindex,
+        meta.into(),
+        flow_key,
+        logical_ingress,
+    )
 }
 
 

@@ -443,7 +443,17 @@ pub(super) fn build_live_forward_request_from_frame_with_dynamic(
             ..Default::default()
         })
         .unwrap_or_else(|| {
-            resolve_cos_tx_selection_at_prenat(
+            let logical_ingress = if meta.fabric_ingress_ifindex == 0 {
+                resolve_ingress_logical_ifindex_with_frame(
+                    forwarding,
+                    meta.ingress_ifindex as i32,
+                    meta.ingress_vlan_id,
+                    frame,
+                )
+            } else {
+                None
+            };
+            resolve_cos_tx_selection_at_prenat_with_logical(
                 forwarding,
                 decision.resolution.egress_ifindex,
                 meta,
@@ -458,6 +468,7 @@ pub(super) fn build_live_forward_request_from_frame_with_dynamic(
                 now_ns,
                 flowless_wire_flow.as_ref().map(|f| &f.forward_key),
                 flowless_ingress_flow.as_ref().map(|flow| &flow.forward_key),
+                logical_ingress,
             )
         });
     // #7176 (C179-001): the reject-reply + filter-log side effects of a
@@ -571,7 +582,17 @@ pub(super) fn evaluate_lladdrless_egress_output_filter(
     } else {
         None
     };
-    let cos = resolve_cos_tx_selection_at_prenat(
+    let logical_ingress = if meta.fabric_ingress_ifindex == 0 {
+        resolve_ingress_logical_ifindex_with_frame(
+            forwarding,
+            meta.ingress_ifindex as i32,
+            meta.ingress_vlan_id,
+            frame,
+        )
+    } else {
+        None
+    };
+    let cos = resolve_cos_tx_selection_at_prenat_with_logical(
         forwarding,
         decision.resolution.egress_ifindex,
         meta,
@@ -581,6 +602,7 @@ pub(super) fn evaluate_lladdrless_egress_output_filter(
         now_ns,
         flowless_wire_flow.as_ref().map(|f| &f.forward_key),
         flowless_ingress_flow.as_ref().map(|flow| &flow.forward_key),
+        logical_ingress,
     );
     apply_cos_drop_side_effects(
         &cos,

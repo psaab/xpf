@@ -1856,9 +1856,10 @@ fn finish_cache_hit_mirror_clone(
         let result = match admission {
             Ok(admission) => {
                 if let Some(mirror_frame) = state.frame.take() {
-                    let cos_queue_id = mirror_cos_queue_id(
+                    let cos_queue_id = mirror_cos_queue_id_with_frame(
                         forwarding,
                         mirror_config.output_ifindex,
+                        &mirror_frame,
                         (*meta).into(),
                         Some(flow_key),
                     );

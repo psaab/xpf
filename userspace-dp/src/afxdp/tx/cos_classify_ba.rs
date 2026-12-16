@@ -77,6 +77,28 @@ pub(super) fn ba_ingress_trust_for_packet(
     ba_ingress_trust(forwarding, meta.ingress_ifindex, meta.ingress_vlan_id)
 }
 
+/// #20197: QinQ-aware variant of `ba_ingress_trust_for_packet`. When a caller
+/// has already resolved the logical ingress unit (including stacked 802.1ad
+/// QinQ units excluded from the single-tag map), use it directly instead of
+/// falling back to the physical port.
+#[inline]
+pub(super) fn ba_ingress_trust_for_packet_with_optional_logical(
+    forwarding: &ForwardingState,
+    meta: impl Into<ForwardPacketMeta>,
+    logical_ingress_override: Option<i32>,
+) -> BaIngressTrust {
+    let meta = meta.into();
+    match logical_ingress_override {
+        Some(logical) => ba_ingress_trust_for_packet_with_logical(
+            forwarding,
+            meta.ingress_ifindex,
+            meta.fabric_ingress_ifindex,
+            logical,
+        ),
+        None => ba_ingress_trust_for_packet(forwarding, meta),
+    }
+}
+
 /// Resolve the BA queue from the logical ingress unit's indexed classifier
 /// tables, then clamp it to the egress interface's materialized queue set.
 /// Locally generated packets have no ingress binding and retain the legacy

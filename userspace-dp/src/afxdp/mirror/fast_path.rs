@@ -226,7 +226,8 @@ pub(in crate::afxdp) fn enqueue_mirror_clone(
         ingress_queue_id,
         mirror_tx_ifindex,
     );
-    let cos_queue_id = mirror_cos_queue_id(forwarding, config.output_ifindex, meta, flow_key);
+    let cos_queue_id =
+        mirror_cos_queue_id_with_frame(forwarding, config.output_ifindex, frame, meta, flow_key);
     let Some(target_binding) = target_binding_index
         .and_then(|idx| binding_by_index_mut(left, ingress_index, ingress_binding, right, idx))
     else {
@@ -282,7 +283,8 @@ pub(in crate::afxdp) fn enqueue_sampled_mirror_clone(
         ingress_queue_id,
         mirror_tx_ifindex,
     );
-    let cos_queue_id = mirror_cos_queue_id(forwarding, config.output_ifindex, meta, flow_key);
+    let cos_queue_id =
+        mirror_cos_queue_id_with_frame(forwarding, config.output_ifindex, frame, meta, flow_key);
     if let Some(target_binding_index) = target_binding_index {
         if !mirror_sample_allows(config.rate, &mut ingress_binding.mirror_sample_counter) {
             return None;
@@ -558,7 +560,8 @@ pub(in crate::afxdp) fn enqueue_sampled_mirror_clone_to_live(
         record_mirror_clone_result(live, MirrorCloneResult::OutputFiltered, frame.len());
         return Some(MirrorCloneResult::OutputFiltered);
     }
-    let cos_queue_id = mirror_cos_queue_id(forwarding, config.output_ifindex, meta, flow_key);
+    let cos_queue_id =
+        mirror_cos_queue_id_with_frame(forwarding, config.output_ifindex, frame, meta, flow_key);
     let result = enqueue_admitted_mirror_clone_to_live(
         admission,
         forwarding,
