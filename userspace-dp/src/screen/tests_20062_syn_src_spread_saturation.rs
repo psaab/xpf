@@ -142,3 +142,80 @@ fn single_source_flood_still_hard_drops_under_src_saturation_guard_20062() {
     assert_eq!(dropped, 180);
     assert_eq!(state.syn_flood_src_drops(), 180);
 }
+
+#[test]
+fn token_bucket_layout_and_clustered_spread_recovery_window_20062() {
+    assert_eq!(std::mem::size_of::<super::rate::TokenBucket>(), 16);
+    assert_eq!(std::mem::align_of::<super::rate::TokenBucket>(), 8);
+
+    // Test both clustered spread (M sources * S SYNs each at S=10) and S=1 pure spread
+    // across sustained timestamps inside the refill-mismatch window (0ms..1000ms).
+    for &(src_s, sources_per_wave) in &[(10u32, 300u32), (1u32, 200u32)] {
+        let mut state = state_for_20062(10_000, src_s);
+        let t0_secs = 400u64;
+        let t0_ns = t0_secs * NANOS_PER_SEC;
+
+        // Wave 1 (t0): clustered spread flood (each spoofed source sends src_s SYNs).
+        for s in 0..sources_per_wave {
+            let src = Ipv4Addr::new(10, 1, ((s >> 8) & 0xff) as u8, (s & 0xff) as u8);
+            let dst = Ipv4Addr::new(198, 51, 10, (s % 200 + 1) as u8);
+            for k in 0..src_s {
+                let pkt = syn_pkt_20062(src, dst, 2000 + (k as u16));
+                let _ =
+                    state.check_packet_with_zone_id_opts("untrust", 1, &pkt, t0_ns, t0_secs, false);
+            }
+        }
+
+        // Clean sources arriving at t0, +50ms, +250ms, +750ms must suffer ZERO hard DropSrc
+        // (even after syn_src_saturation_bucket has partially refilled while sketch cells recover).
+        for (wave_idx, offset_ms) in [0u64, 50, 250, 750].iter().enumerate() {
+            let cur_ns = t0_ns + offset_ms * 1_000_000;
+            let mut hard_drops = 0u32;
+            for c in 0..100u8 {
+                let src = Ipv4Addr::new(203, 0, (113 + wave_idx) as u8, c + 1);
+                let dst = Ipv4Addr::new(198, 51, 200, 10 + wave_idx as u8);
+                let pkt = syn_pkt_20062(src, dst, 443);
+                if matches!(
+                    state.check_packet_with_zone_id_opts(
+                        "untrust", 1, &pkt, cur_ns, t0_secs, false
+                    ),
+                    ScreenVerdict::Drop(_)
+                ) {
+                    hard_drops += 1;
+                }
+            }
+            assert_eq!(
+                hard_drops, 0,
+                "clean sources must never hard-drop during spread recovery (S={src_s}, +{offset_ms}ms)"
+            );
+        }
+
+        // After > 1.5s quiet recovery window past the +750ms wave (t0 + 3s),
+        // single-source DropSrc enforcement resumes at full accuracy.
+        let recovered_secs = t0_secs + 3;
+        let recovered_ns = recovered_secs * NANOS_PER_SEC;
+        let abuser = Ipv4Addr::new(192, 0, 2, 200);
+        let dst = Ipv4Addr::new(198, 51, 201, 1);
+        let mut drops_after_recovery = 0u32;
+        for i in 0..(src_s + 20) {
+            let pkt = syn_pkt_20062(abuser, dst, 3000 + (i as u16));
+            if matches!(
+                state.check_packet_with_zone_id_opts(
+                    "untrust",
+                    1,
+                    &pkt,
+                    recovered_ns,
+                    recovered_secs,
+                    false
+                ),
+                ScreenVerdict::Drop("syn-flood")
+            ) {
+                drops_after_recovery += 1;
+            }
+        }
+        assert_eq!(
+            drops_after_recovery, 20,
+            "single-source hard DropSrc must resume after spread recovery window (S={src_s})"
+        );
+    }
+}

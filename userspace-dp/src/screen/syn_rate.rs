@@ -96,17 +96,19 @@
 //! admitted rate to the configured threshold (apart from its configured burst
 //! capacity). For a security rate limiter, over-count is the correct bias.
 //!
-//! ### Per-source saturation under spoofing
+//! ### Per-source saturation under spoofing (#20062)
 //!
-//! Under a heavy spoofed flood the distinct-source cardinality explodes and the
-//! per-source sketch would saturate (every cell hot → all legit sources
-//! throttled). This is bounded NOT by the structure but by the caller's gate:
-//! the per-source sketch is consulted ONLY when the zone is not SYN-cookie
-//! active, and the zone goes cookie-active exactly when the aggregate
-//! `attack-threshold` trips (the high-cardinality regime). So per-source CMS
-//! only runs in the sub-aggregate regime, where source cardinality is bounded
-//! and the sketch is accurate. Per-destination has no such concern (destination
-//! cardinality is bounded by the real forwarded-server set) and always runs.
+//! Under a heavy spoofed flood spread across many destinations (each below
+//! per-`(dst_ip, dst_port)` `attack-threshold`), the distinct-source
+//! cardinality can explode and saturate the all-row per-source `TokenBucket`
+//! sketch even while no single destination is cookie-active. `ZoneScreenState`
+//! bounds this in cookie-ON mode via `syn_src_saturation_bucket` plus a
+//! latched `>= 1.5s` spread-saturation recovery window (`syn_src_spread_until_ns`):
+//! once spread load nears/reaches saturation, excess SYNs convert to recoverable
+//! SYN-cookie challenges instead of draining `syn_src_sketch` and hard-dropping
+//! unrelated clean sources, while single-source floods still hard-drop as
+//! `DropSrc`. Per-destination has no such concern (destination cardinality is
+//! bounded by the real forwarded-server set) and always runs.
 //!
 //! ## Cost / memory
 //!

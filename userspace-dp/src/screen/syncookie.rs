@@ -177,8 +177,8 @@ pub(crate) enum SynCookieAckVerdict {
     NotApplicable,
     Validated,
     Invalid,
-    /// #13286: flood-active SipHash validation budget exhausted; fail-closed
-    /// drop distinct from a bad-MAC `Invalid`.
+    /// #13286/#20283: flood-active post-MAC failed-ACK classification budget
+    /// exhausted; fail-closed drop distinct from a bad-MAC `Invalid`.
     ActiveBudgetExceeded,
 }
 

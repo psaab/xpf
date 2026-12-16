@@ -40,20 +40,25 @@ use super::syncookie::{SynCookieCodec, SynCookieZoneTag, syn_cookie_zone_tag};
 /// in both cookie-ON (mint challenge) and cookie-OFF (drop) modes.
 const SYN_SECONDARY_CEILING_MULT: u32 = 8;
 
+/// #20062: recovery window (`>= 1s`, exceeding `TokenBucket`'s 1s full-refill
+/// span) latched whenever `syn_src_saturation_bucket` trips or nears depletion
+/// under a spread flood in cookie-ON mode, so `syn_src_sketch` cells recover
+/// completely without hard-dropping unrelated clean sources.
+const SYN_SRC_SPREAD_RECOVERY_NS: u64 = 1_500_000_000;
+
 /// #20062: maximum admitted SYN/s through `syn_src_sketch` in cookie-ON mode
-/// before excess spread traffic converts to recoverable SYN-cookie challenges
-/// instead of saturating the 4x2048 all-row source sketch and hard-dropping
-/// unrelated clean sources. A single flooding source only commits up to `S`
-/// tokens/sec (rejected repeats do not commit), so normal single-source trips
-/// continue to hard-drop as `DropSrc`.
+/// before spread traffic latches `syn_src_spread_until_ns` and converts to
+/// recoverable SYN-cookie challenges instead of saturating the 4x2048 all-row
+/// source sketch and hard-dropping unrelated clean sources. Kept tight relative
+/// to `SRC_COLS` (`<= SRC_COLS / 128 = 16` full-rate sources) while leaving
+/// ample headroom so single-source floods (which only commit up to `S` tokens/s
+/// because `DropSrc` rejects do not commit) continue to hard-drop as `DropSrc`.
 #[inline]
 fn syn_src_saturation_ceiling(src_threshold: u32) -> u32 {
     match src_threshold {
         0 => 0,
-        1 => 16,
-        2 => 128,
-        3 => 288,
-        s => ((SRC_COLS / 16) as u32).saturating_mul(s),
+        1 => 8,
+        s => ((SRC_COLS / 128) as u32).saturating_mul(s),
     }
 }
 
@@ -112,10 +117,17 @@ pub(super) struct ZoneScreenState {
     pub(super) syn_off_attack_sketch: Option<SynRateSketch<TokenBucket>>,
     /// #20062: admitted-load guard for `syn_src_sketch` in cookie-ON mode.
     /// Charged ONLY when `syn_src_sketch` admits a SYN; once the distinct-source
-    /// spread approaches saturation of `SRC_COLS`, excess SYNs convert to
-    /// recoverable SYN-cookie challenges instead of draining the sketch and
+    /// spread approaches saturation of `SRC_COLS`, `syn_src_spread_until_ns`
+    /// latches for `SYN_SRC_SPREAD_RECOVERY_NS` (`1.5s`) and excess SYNs convert
+    /// to recoverable SYN-cookie challenges instead of draining the sketch and
     /// hard-dropping clean sources.
     syn_src_saturation_bucket: TokenBucket,
+    /// #20062: monotonic-ns deadline for the latched spread-saturation recovery
+    /// window (`0` = inactive). While `now_ns < syn_src_spread_until_ns`,
+    /// cookie-ON SYNs bypass `syn_src_sketch` into recoverable challenges so
+    /// drained sketch cells refill uninterrupted (solving the refill-rate
+    /// mismatch between `syn_src_saturation_bucket` and per-cell `S` buckets).
+    syn_src_spread_until_ns: u64,
     /// #14635/#20061 SECONDARY zone-wide ceiling (8x threshold), counts only
     /// per-dst admitted packets in both cookie-ON and cookie-OFF modes.
     syn_zone_bucket: TokenBucket,
@@ -251,6 +263,7 @@ impl ZoneScreenState {
             syn_attack_sketch,
             syn_off_attack_sketch,
             syn_src_saturation_bucket: TokenBucket::default(),
+            syn_src_spread_until_ns: 0,
             syn_zone_bucket: TokenBucket::default(),
             icmp_dst_sketch,
             udp_dst_sketch,
@@ -274,7 +287,7 @@ impl ZoneScreenState {
     /// still-configured one keeps its live sketch. The SYN-flood alarm cadence
     /// is reset to `u64::MAX` when the alarm is disabled (mirroring the old
     /// remove-on-disable so a later re-enable starts fresh) and otherwise
-    /// preserved. Aggregate counters, standby budget, and profile generation are
+    /// preserved. Aggregate counters, active failed-ACK budget, and profile generation are
     /// inherited untouched from the retained value; the cookie-active latch is
     /// cleared on the two conditions documented below (#9425, #12876).
     ///
@@ -354,6 +367,12 @@ impl ZoneScreenState {
             self.profile.syn_flood_src_threshold > 0,
             SynRateSketch::for_src,
         );
+        if !(self.profile.syn_cookie
+            && !self.profile.alarm_without_drop
+            && self.profile.syn_flood_src_threshold > 0)
+        {
+            self.syn_src_spread_until_ns = 0;
+        }
         reconcile_flood_sketch(
             &mut self.syn_cookie_ack_attempt_sketch,
             self.profile.syn_cookie,
@@ -627,16 +646,24 @@ impl ZoneScreenState {
         {
             return SynFloodGate::DropDst;
         }
+        let zone_ceiling = syn_flood_threshold.saturating_mul(SYN_SECONDARY_CEILING_MULT);
+        let mut commit_zone_bucket = false;
         if syn_cookie {
             // #20061: enforce the #14635 secondary 8x zone-wide ceiling in
-            // cookie-ON mode (counting only per-dst-admitted SYNs), mirroring
-            // cookie-OFF so a spread SYN flood below per-key T cannot bypass
-            // cookie challenges.
-            let zone_over_ceiling = !over_attack
-                && self.syn_zone_bucket.admit_is_over(
-                    now_ns,
-                    syn_flood_threshold.saturating_mul(SYN_SECONDARY_CEILING_MULT),
-                );
+            // cookie-ON mode using prepare/commit so DropSrc rejects never
+            // drain zone-wide tokens. Only per-key `over_attack` populates
+            // `syn_cookie_active_per_dst` / `syn_cookie_active_until_secs`: a
+            // zone-ceiling trip still mints recoverable SYN cookies (validated
+            // via standby on returning ACK) without letting spread floods
+            // poison unrelated services or exhaust the 4096-entry per-dst map.
+            let zone_over_ceiling = if over_attack {
+                false
+            } else if self.syn_zone_bucket.prepare_admit(now_ns, zone_ceiling) {
+                commit_zone_bucket = true;
+                false
+            } else {
+                true
+            };
             if over_attack || zone_over_ceiling {
                 if validated_client {
                     return SynFloodGate::Admit { alarm: false };
@@ -644,7 +671,7 @@ impl ZoneScreenState {
                 if !cookie_activation_allowed {
                     return SynFloodGate::DropAggregate;
                 }
-                if !alarm_without_drop {
+                if over_attack && !alarm_without_drop {
                     // #14635/#19242: activate cookies PER KEY in strict O(1)
                     // with zero packet-path scans or heap allocations. The zone
                     // latch is retained as the legacy/secondary state read by
@@ -674,12 +701,10 @@ impl ZoneScreenState {
             if per_dst_over {
                 return SynFloodGate::DropAggregate;
             }
-            if self.syn_zone_bucket.admit_is_over(
-                now_ns,
-                syn_flood_threshold.saturating_mul(SYN_SECONDARY_CEILING_MULT),
-            ) {
+            if !self.syn_zone_bucket.prepare_admit(now_ns, zone_ceiling) {
                 return SynFloodGate::DropAggregate;
             }
+            commit_zone_bucket = true;
         }
         // Alarm band: per (dst,port) in enforce mode. The pre-#14635 zone-wide
         // <=1/sec audit cadence is preserved only in alarm-without-drop mode,
@@ -714,10 +739,23 @@ impl ZoneScreenState {
         {
             if syn_cookie && !alarm_without_drop {
                 let sat_ceiling = syn_src_saturation_ceiling(syn_src_threshold);
-                if !self
+                let sat_prepared = self
                     .syn_src_saturation_bucket
-                    .prepare_admit(now_ns, sat_ceiling)
-                {
+                    .prepare_admit(now_ns, sat_ceiling);
+                if !sat_prepared {
+                    self.syn_src_spread_until_ns = self
+                        .syn_src_spread_until_ns
+                        .max(now_ns.saturating_add(SYN_SRC_SPREAD_RECOVERY_NS));
+                }
+                if now_ns < self.syn_src_spread_until_ns {
+                    // #20062: inside the latched spread-saturation recovery
+                    // window, keep charging `syn_src_saturation_bucket` when
+                    // tokens are available so an ongoing spread flood keeps
+                    // extending the window, but NEVER touch `syn_src_sketch` or
+                    // hard-drop clean sources while drained cells refill.
+                    if sat_prepared {
+                        self.syn_src_saturation_bucket.commit_admit();
+                    }
                     if !cookie_activation_allowed {
                         return SynFloodGate::DropAggregate;
                     }
@@ -727,6 +765,25 @@ impl ZoneScreenState {
                     return SynFloodGate::MintChallenge;
                 }
                 if sketch.increment(&pkt.src_ip, now_ns, syn_src_threshold) {
+                    if self
+                        .syn_src_saturation_bucket
+                        .is_below_half_capacity(sat_ceiling)
+                    {
+                        // Approaching spread saturation (many distinct full-rate
+                        // sources active simultaneously): convert to recoverable
+                        // challenge and latch recovery window rather than
+                        // hard-dropping clean sources on a hash collision.
+                        self.syn_src_spread_until_ns = self
+                            .syn_src_spread_until_ns
+                            .max(now_ns.saturating_add(SYN_SRC_SPREAD_RECOVERY_NS));
+                        if !cookie_activation_allowed {
+                            return SynFloodGate::DropAggregate;
+                        }
+                        if !codec_available {
+                            return SynFloodGate::DropCookieUnavailable;
+                        }
+                        return SynFloodGate::MintChallenge;
+                    }
                     return SynFloodGate::DropSrc {
                         alarm: alarm_raised,
                     };
@@ -737,6 +794,9 @@ impl ZoneScreenState {
                     alarm: alarm_raised,
                 };
             }
+        }
+        if commit_zone_bucket {
+            self.syn_zone_bucket.commit_admit();
         }
         SynFloodGate::Admit {
             alarm: alarm_raised,

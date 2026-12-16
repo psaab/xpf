@@ -188,9 +188,13 @@ zone sum crossed. #14635 rekeys the PRIMARY measurement per
 `(dst_ip, dst_port)`: a count-all `SynRateSketch<RateCounter>` for
 attack/alarm classification, a `SynRateSketch<TokenBucket>` for the
 cookie-OFF drop gate, per-key cookie activation (`syn_cookie_active_per_dst`)
-and per-key alarm cadence. The old zone counters remain only as a
-SECONDARY 8x ceiling counting per-dst-admitted packets (cookie-OFF token
-bucket; cookie-ON zone latch as a ceiling/legacy state), mirroring #4112.
+and per-key alarm cadence. The zone token bucket (`syn_zone_bucket`) remains as
+a SECONDARY 8x ceiling counting only admitted packets (`prepare_admit` /
+`commit_admit` so `DropSrc` rejects never drain it) in BOTH cookie-OFF (drops)
+and cookie-ON (mints recoverable challenges without polluting
+`syn_cookie_active_per_dst` or `syn_cookie_active_until_secs`, so returning ACKs
+validate via standby without enabling per-dst table poisoning), mirroring #4112
+(#20061).
 
 Enforcement order (`ZoneScreenState::syn_flood_gate` in `screen/zone.rs`
 since #6437; the caller `check_packet_with_zone_id_opts` runs the
@@ -255,7 +259,7 @@ allocates NEITHER sketch — only the tiny per-zone `syn_alarm_last_emit_sec`
 cadence timestamp.
 
 **Per-zone state consolidation (#4969).** These sketches, the SYN aggregate
-counter, the SYN-cookie active-until / standby-budget / profile-generation
+counter, the SYN-cookie active-until / active failed-ACK budget / profile-generation
 fields, and the ICMP/UDP flood aggregates + per-destination sketches ALL live in
 one `ZoneScreenState` value per zone, stored in a single
 `FxHashMap<String, ZoneScreenState>` (`ScreenState::zones` in
@@ -415,15 +419,14 @@ because they all map to the same 64-second epoch. The epoch leaf
 seconds and never touches the clock. A standby peer
 accepts a valid cookie ACK even when it has not locally observed the flood
 threshold; ACKs outside the transmitted-epoch window are prefiltered before
-SipHash, and plausible standby ACKs are rate-limited per zone. That limiter is
-a monotonic-nanosecond **token bucket** (`screen/rate.rs::TokenBucket`, #3607;
-capacity = refill = the per-second budget): it admits a legitimate returning
-client parked at exactly the budget rate — critical right after a failover,
-when the two-bucket sliding-window counter it replaced throttled such clients
-to ~0 until a fully idle second (the #3607 over-throttle) — while a
-sub-millisecond boundary straddle still sees at most `budget` tokens, so an
-attacker cannot double the plausible-ACK validation budget across a wall-second
-boundary (#2937 preserved). The same token bucket is the drop authority for the
+SipHash, and standby has no separate zone-wide standby rate limiter (#20283):
+valid cookies always validate without starvation (#13700/#14324), while failed
+MACs update the shared per-key attempt sketch so flooding history survives
+standby→active failover. When locally flood-active, post-MAC failed-ACK
+classification (`Invalid` vs `ActiveBudgetExceeded`) uses a monotonic-nanosecond
+**token bucket** (`screen/rate.rs::TokenBucket`, #3607; capacity = refill = the
+per-second budget) so boundary straddles cannot double the burst allowance
+(#2937 preserved). The same token bucket is the drop authority for the
 ICMP/UDP flood per-zone aggregates, for the #5805 ICMP/UDP per-DESTINATION flood
 sketch cells (`SynRateSketch<TokenBucket>`, `for_flood_dst` — a sustained
 at-threshold destination must stay admitted, the same shaper argument as the

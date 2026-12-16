@@ -1,5 +1,5 @@
 //! Per-zone rate counters used by ICMP/UDP/SYN flood detection and
-//! SYN-cookie standby ACK rate limiting.
+//! flood-active SYN-cookie failed-ACK classification.
 //!
 //! The limiter is a two-bucket **sliding-window counter** keyed on a
 //! 1-second granularity clock (`now_secs`). It bounds the admitted event
@@ -14,9 +14,9 @@
 //! N and another full budget at the start of second N+1 passes ~2x the
 //! nominal threshold in an arbitrarily short interval straddling the
 //! boundary. For flood screens that delays enforcement during exactly the
-//! burst shape an attacker uses; for standby SYN-cookie ACK validation it
-//! permits roughly twice the intended number of plausible ACKs before the
-//! standby refuses to spend CPU validating cookies.
+//! burst shape an attacker uses; for flood-active SYN-cookie failed-ACK
+//! classification it permits roughly twice the intended burst across a
+//! wall-second boundary.
 //!
 //! ## Sliding-window counter
 //!
@@ -49,10 +49,10 @@
 //! alarm-threshold arrival-rate measurement. (The #3315 per-source /
 //! per-destination sketch migrated to `TokenBucket` in #13954: a dst/src
 //! trip is a hard drop, not a recoverable response.) Consumers where
-//! "admitted" is a pure shaper /
-//! validate-budget decision (ICMP/UDP flood aggregate, the standby
-//! SYN-cookie ACK validation budget, and the SYN-flood aggregate drop path
-//! when `syn-cookie` is OFF) instead use [`TokenBucket`] below, which admits
+//! "admitted" is a pure shaper / classification-budget decision (ICMP/UDP
+//! flood aggregate, the flood-active SYN-cookie failed-ACK classification
+//! budget, and the SYN-flood aggregate drop path when `syn-cookie` is OFF)
+//! instead use [`TokenBucket`] below, which admits
 //! a sustained-at-threshold stream correctly while still bounding a burst to
 //! the capacity. See `docs/syn-cookie-flood-protection.md` and
 //! `docs/research/3607-screen-rate/plan.md`.
@@ -193,6 +193,11 @@ pub(super) struct TokenBucket {
     last_refill_ns: u64,
 }
 
+// Compile-time HPC layout pin (#20062 / GEMINI.md).
+const _: () = assert!(
+    std::mem::size_of::<TokenBucket>() == 16 && std::mem::align_of::<TokenBucket>() == 8
+);
+
 impl TokenBucket {
     /// Charge one event against the bucket. Returns `true` when the event is
     /// OVER LIMIT (drop / limited) and `false` when admitted — the SAME
@@ -233,6 +238,14 @@ impl TokenBucket {
     /// successfully (#10319).
     pub(super) fn commit_admit(&mut self) {
         self.consume_one();
+    }
+
+    /// True once the bucket has been primed and remaining tokens have fallen
+    /// strictly below half of `threshold`'s capacity (#20062 spread-saturation
+    /// early warning before full depletion).
+    #[inline]
+    pub(super) fn is_below_half_capacity(&self, threshold: u32) -> bool {
+        self.last_refill_ns != 0 && self.tokens_q < capacity_q(threshold) / 2
     }
 
     #[inline]

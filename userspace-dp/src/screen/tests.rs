@@ -5081,15 +5081,16 @@ fn syn_cookie_standby_ack_validation_is_rate_limited() {
     valid_ack.tcp_seq = 3;
     valid_ack.tcp_ack = valid_cookie.wrapping_add(1);
 
-    // Bad MACs are still charged, but valid returning handshakes bypass the
-    // failed-attempt budget even when spoofed ACKs have exhausted it.
+    // Standby failed MACs record into the shared per-key attempt sketch for
+    // failover continuity (#20283), while valid returning handshakes always
+    // validate without starvation.
     assert_eq!(
         peer.validate_syn_cookie_ack_on_session_miss("trust", 7, &valid_ack, base_ns, 128),
         SynCookieAckVerdict::Validated,
-        "standby failed-MAC budget must not starve a legitimate ACK"
+        "standby failed-MAC history must not starve a legitimate ACK"
     );
     assert_eq!(peer.syn_cookie_validated_len(), 1);
-    // The bucket remains exhausted for the instant; another bad MAC still
+    // Standby remains fail-open for invalid ACKs; another bad MAC still
     // cannot enter the accepted path.
     assert_eq!(
         peer.validate_syn_cookie_ack_on_session_miss("trust", 7, &bad_ack, base_ns, 128),
@@ -10153,9 +10154,9 @@ fn syn_cookie_active_prefilter_skips_implausible_epoch_without_spending_budget_9
     );
 }
 
-/// #9902 F-023 (active→standby): spending the active budget leaves the standby
-/// budget full — separate buckets, no shared history. Forced at ONE instant via
-/// the active-until seam so no time passes (a real transition would refill).
+/// #9902 F-023/#20283 (active→standby): exhausting the active failed-ACK
+/// classification bucket does not prevent standby validation of a legitimate
+/// returning cookie ACK at the same instant.
 #[test]
 fn syn_cookie_active_spend_leaves_standby_budget_full_9902() {
     let mut profile = ScreenProfile::default();
@@ -10208,8 +10209,9 @@ fn syn_cookie_active_spend_leaves_standby_budget_full_9902() {
     assert_eq!(state.syn_cookie_active_ack_available("trust"), 0);
 
 }
-/// #9902 F-023 (standby→active): spending the standby budget leaves the active
-/// budget full — background misses cannot clip flood-time handshakes.
+/// #9902 F-023/#20283 (standby→active): standby bad-MAC traffic never charges
+/// the flood-active failed-ACK classification bucket — background misses cannot
+/// clip flood-time attribution.
 #[test]
 fn syn_cookie_standby_spend_leaves_active_budget_full_9902() {
     let mut profile = ScreenProfile::default();

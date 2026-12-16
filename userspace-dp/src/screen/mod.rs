@@ -500,7 +500,7 @@ impl ScreenState {
     /// #4969: rebuild the consolidated `zones` map from the incoming profiles.
     /// A zone present in BOTH the old and new config carries over its in-flight
     /// mutable flood/cookie state (aggregate counters, cookie active-until,
-    /// standby budget, profile generation, alarm cadence, and any
+    /// active failed-ACK budget, profile generation, alarm cadence, and any
     /// still-configured per-destination/per-source sketch) via
     /// `ZoneScreenState::reconcile_substate`; a zone removed from the config is
     /// dropped entirely (memory tracks live config). This preserves the exact
@@ -1615,7 +1615,7 @@ impl ScreenState {
         // #4969: one shared `zones` lookup for the profile applicability gate
         // AND the cookie active-until read. The borrow ends at `locally_active` and
         // `zone_tag` (copied values), before the whole-`self` epoch call below; the
-        // standby budget and profile-gen reads later go through their own helpers
+        // failed-ACK budget and profile-gen reads later go through their own helpers
         // (this is the cold session-miss ACK path, not the per-packet hot path).
         let Some(zstate) = self.zones.get(zone) else {
             return SynCookieAckVerdict::NotApplicable;
@@ -1757,9 +1757,8 @@ impl ScreenState {
         self.syn_cookie_mac_evals
     }
 
-    /// #9902 F-023: whole tokens still available in a zone's flood-ACTIVE
-    /// SYN-cookie ACK validation budget. Mirrors the standby seam: `0` means
-    /// the budget is fully spent for this instant.
+    /// #9902 F-023/#20283: whole tokens still available in a zone's flood-ACTIVE
+    /// post-MAC failed-ACK classification budget (`0` = fully spent for this instant).
     #[cfg(test)]
     fn syn_cookie_active_ack_available(&self, zone: &str) -> u64 {
         self.zones
@@ -1768,9 +1767,8 @@ impl ScreenState {
             .unwrap_or(0)
     }
 
-    /// #9902 F-023: true if a zone's flood-ACTIVE SYN-cookie ACK budget bucket
-    /// has never been charged — i.e. the validate path rejected the ACK BEFORE
-    /// reaching the active limiter, so no SipHash budget was spent. Test seam.
+    /// #9902 F-023/#20283: true if a zone's flood-ACTIVE post-MAC failed-ACK
+    /// classification budget bucket has never been charged. Test seam.
     #[cfg(test)]
     fn syn_cookie_active_ack_untouched(&self, zone: &str) -> bool {
         self.zones
