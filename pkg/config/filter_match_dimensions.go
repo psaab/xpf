@@ -268,3 +268,12 @@ func validateLo0UnsupportedMatchStrict(cfg *Config) error {
 	}
 	return nil
 }
+
+// Lo0UnsupportedMatchRefusal reports whether cfg binds an IPv4 or IPv6 lo0
+// input filter carrying any kernel-unrepresentable match dimension (#19989),
+// which the kernel lo0 mirror refuses to install atomically. Exported for
+// daemon commit-confirmed rollback-target preflights (#6707/#9615) so they
+// share the strict-gate SSOT.
+func Lo0UnsupportedMatchRefusal(cfg *Config) error {
+	return validateLo0UnsupportedMatchStrict(cfg)
+}

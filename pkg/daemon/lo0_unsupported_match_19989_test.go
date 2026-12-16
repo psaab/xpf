@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -204,4 +205,82 @@ func TestLo0SupportedMatchControlNotRefused19989(t *testing.T) {
 	if len(rules) != 1 || rules[0] == nftRefuseUnrepresentableFrom {
 		t.Fatalf("supported lo0 term unexpectedly refused: %q", rules)
 	}
+}
+
+// TestLo0UnsupportedMatchRollbackTargetPreflight19989 proves #19989 integrates
+// with the #6707/#9615 commit-confirmed rollback-target preflight and its
+// feed-only / DNS-only deferral classifiers.
+func TestLo0UnsupportedMatchRollbackTargetPreflight19989(t *testing.T) {
+	compileLenient := func(t *testing.T, cmds []string) *config.Config {
+		t.Helper()
+		tree := &config.ConfigTree{}
+		for _, cmd := range cmds {
+			if err := tree.SetPath(strings.Fields(cmd)[1:]); err != nil {
+				t.Fatalf("SetPath(%q): %v", cmd, err)
+			}
+		}
+		cfg, err := config.CompileConfigLenient(tree)
+		if err != nil {
+			t.Fatalf("CompileConfigLenient: %v", err)
+		}
+		return cfg
+	}
+
+	t.Run("inet-source-country-lo0-refused-by-preflight-and-not-feed-or-dns-only", func(t *testing.T) {
+		cfg := compileLenient(t, []string{
+			"set security dynamic-address feed-server fs url https://feeds.example.invalid/list.txt",
+			"set security dynamic-address address-name bad-feed profile fs",
+			"set security address-book global address dyn-host dns-name unresolved.example.invalid",
+			"set firewall family inet filter re-in term t1 from source-country US",
+			"set firewall family inet filter re-in term t1 then accept",
+			"set interfaces lo0 unit 0 family inet filter input re-in",
+		})
+		err := rollbackTargetAppliablePreflight(cfg, nil)
+		if err == nil {
+			t.Fatalf("expected rollbackTargetAppliablePreflight to reject lo0 source-country target")
+		}
+		if !errors.Is(err, errRollbackTargetUnappliable) {
+			t.Fatalf("expected errRollbackTargetUnappliable, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "source-country") {
+			t.Fatalf("preflight error %q must name source-country", err.Error())
+		}
+		if rollbackTargetRefusedOnlyForFeeds(cfg) {
+			t.Fatalf("lo0 unsupported match target must not classify as feed-only")
+		}
+		if rollbackTargetRefusedOnlyForDNSRefreshed(cfg, cfg) {
+			t.Fatalf("lo0 unsupported match target must not classify as DNS-only")
+		}
+	})
+
+	t.Run("inet6-packet-length-lo0-refused-by-preflight", func(t *testing.T) {
+		cfg := compileLenient(t, []string{
+			"set firewall family inet6 filter re-in6 term t1 from packet-length 1280",
+			"set firewall family inet6 filter re-in6 then discard",
+			"set firewall family inet6 filter re-in6 term t1 then discard",
+			"set interfaces lo0 unit 0 family inet6 filter input re-in6",
+		})
+		err := rollbackTargetAppliablePreflight(cfg, nil)
+		if err == nil || !errors.Is(err, errRollbackTargetUnappliable) {
+			t.Fatalf("expected errRollbackTargetUnappliable for inet6 lo0 packet-length, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "packet-length") {
+			t.Fatalf("preflight error %q must name packet-length", err.Error())
+		}
+	})
+
+	t.Run("supported-lo0-and-transit-advanced-matches-pass-preflight", func(t *testing.T) {
+		cfg := compileLenient(t, []string{
+			"set firewall family inet filter re-ok term allow-ssh from protocol tcp",
+			"set firewall family inet filter re-ok term allow-ssh from destination-port 22",
+			"set firewall family inet filter re-ok term allow-ssh then accept",
+			"set interfaces lo0 unit 0 family inet filter input re-ok",
+			"set firewall family inet filter transit-in term t1 from source-country US",
+			"set firewall family inet filter transit-in term t1 then accept",
+			"set interfaces ge-0/0/0 unit 0 family inet filter input transit-in",
+		})
+		if err := rollbackTargetAppliablePreflight(cfg, nil); err != nil {
+			t.Fatalf("supported lo0 + transit advanced filter must pass preflight, got %v", err)
+		}
+	})
 }

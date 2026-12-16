@@ -90,6 +90,12 @@ func rollbackTargetAppliablePreflight(rollbackTarget *config.Config, feedOverlay
 	if lo0V6Err := config.Lo0IPv6FragmentRefusal(rollbackTarget); lo0V6Err != nil {
 		reasons = append(reasons, lo0V6Err.Error())
 	}
+	// #19989: a lo0 input filter carrying kernel-unrepresentable match criteria
+	// (packet-length, GeoIP country/ASN, dynamic-application, category, L2) is
+	// refused atomically by xpf_lo0; refuse arming `commit confirmed` over it.
+	if lo0UnsupErr := config.Lo0UnsupportedMatchRefusal(rollbackTarget); lo0UnsupErr != nil {
+		reasons = append(reasons, lo0UnsupErr.Error())
+	}
 	if len(reasons) == 0 {
 		return nil
 	}
