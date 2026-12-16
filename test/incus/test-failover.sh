@@ -2426,7 +2426,7 @@ fi
 # BEFORE it is sent) and failback_landed_at_seconds (each poll-observed
 # landing), both "a b" lists against the iperf start clock.
 ha_run_rg02_failback() {
-	local rg fo_start fo_elapsed moved reply
+	local rg fo_start fo_elapsed moved reply s0 s1
 	failback_at_seconds=0
 	failback_epoch=""
 	failback_request_at_seconds=""
@@ -2465,8 +2465,24 @@ ha_run_rg02_failback() {
 		fo_start=$(date +%s)
 		moved=0
 		while :; do
-			if incus exec "$FW0" -- cli -c 'show chassis cluster status' 2>/dev/null |
-				grep -A1 "Redundancy group: $rg" | grep -q "node0.*primary"; then
+			s0=$(incus exec "$FW0" -- cli -c 'show chassis cluster status' 2>/dev/null || true)
+			s1=$(incus exec "$FW1" -- cli -c 'show chassis cluster status' 2>/dev/null || true)
+			# #20252: both nodes' independent views must agree node0=primary and
+			# node1 in {secondary, secondary-hold} for $rg; rejects dual-primary,
+			# dual-inactive, missing peer rows, and unreadable views.
+			if awk -v rg="$rg" '
+				{ sub(/\r$/, "") }
+				/^Redundancy group:[[:space:]]/ { inrg = ($3 == rg); next }
+				inrg && $1 == "node0" { n0 = tolower($3); c0++ }
+				inrg && $1 == "node1" { n1 = tolower($3); c1++ }
+				END { exit !(c0 == 1 && c1 == 1 && n0 == "primary" && (n1 == "secondary" || n1 == "secondary-hold")) }
+			' <<<"$s0" && awk -v rg="$rg" '
+				{ sub(/\r$/, "") }
+				/^Redundancy group:[[:space:]]/ { inrg = ($3 == rg); next }
+				inrg && $1 == "node0" { n0 = tolower($3); c0++ }
+				inrg && $1 == "node1" { n1 = tolower($3); c1++ }
+				END { exit !(c0 == 1 && c1 == 1 && n0 == "primary" && (n1 == "secondary" || n1 == "secondary-hold")) }
+			' <<<"$s1"; then
 				moved=1
 				break
 			fi

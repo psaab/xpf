@@ -1863,9 +1863,9 @@ run_rg02() { # -> "req=<list> land=<list> last=<s> all=<bool>"
 			*"show chassis cluster status"*)
 				echo poll >>"$polls"
 				if (($(wc -l <"$polls") >= 3)); then
-					printf 'Redundancy group: 0 , Failover count: 2\nnode0  200  primary  no  yes  None\nRedundancy group: 2 , Failover count: 2\nnode0  200  primary  no  yes  None\n'
+					printf 'Redundancy group: 0 , Failover count: 2\nnode0  200  primary  no  yes  None\nnode1  100  secondary  no  no  None\nRedundancy group: 2 , Failover count: 2\nnode0  200  primary  no  yes  None\nnode1  100  secondary  no  no  None\n'
 				else
-					printf 'Redundancy group: 0 , Failover count: 1\nnode0  200  secondary  no  yes  None\nRedundancy group: 2 , Failover count: 1\nnode0  200  secondary  no  yes  None\n'
+					printf 'Redundancy group: 0 , Failover count: 1\nnode0  200  secondary  no  yes  None\nnode1  100  primary  no  no  None\nRedundancy group: 2 , Failover count: 1\nnode0  200  secondary  no  yes  None\nnode1  100  primary  no  no  None\n'
 				fi
 				;;
 			esac
