@@ -21,12 +21,14 @@ REPO_ROOT=$(CDPATH='' cd -- "$HERE/../.." && pwd)
 PRERM="${PRERM:-$REPO_ROOT/debian/xpf.prerm}"
 POSTRM="${POSTRM:-$REPO_ROOT/debian/xpf.postrm}"
 PREINST="${PREINST:-$REPO_ROOT/debian/xpf.preinst}"
+POSTINST="${POSTINST:-$REPO_ROOT/debian/xpf.postinst}"
 APT_CONF="${APT_CONF:-$REPO_ROOT/debian/xpf.apt-binary-floor}"
 APT_HOOK="${APT_HOOK:-$REPO_ROOT/debian/xpf.apt-binary-floor-check}"
 
 [ -f "$PRERM" ] || { echo "prerm not found: $PRERM" >&2; exit 1; }
 [ -f "$POSTRM" ] || { echo "postrm not found: $POSTRM" >&2; exit 1; }
 [ -f "$PREINST" ] || { echo "preinst not found: $PREINST" >&2; exit 1; }
+[ -f "$POSTINST" ] || { echo "postinst not found: $POSTINST" >&2; exit 1; }
 
 BINS=$(sed -n 's/^BINS="\([^"]*\)"/\1/p' "$POSTRM" | head -n 1)
 [ -n "$BINS" ] || { echo "could not extract BINS from $POSTRM" >&2; exit 1; }
@@ -93,7 +95,9 @@ install_real_maintscripts() {
         -e "s#^BINARY_FLOOR=.*#BINARY_FLOOR=\${DPKG_ROOT:-$ROOT}/var/lib/xpf/binary-floor#" \
         -e "s#^KERNEL_FLOOR=.*#KERNEL_FLOOR=\${DPKG_ROOT:-$ROOT}/var/lib/xpf/kernel-floor#" \
         -e "s#^XPF_UPGRADE_STATUS=.*#XPF_UPGRADE_STATUS=\${DPKG_ROOT:-$ROOT}/var/lib/xpf/upgrade-deferred#" \
-        -e "s#^XPF_UPGRADE_STATUS_UNREADABLE=.*#XPF_UPGRADE_STATUS_UNREADABLE=\${DPKG_ROOT:-$ROOT}/var/lib/dpkg/info/xpf.upgrade-deferred-unreadable#" \
+        -e "s#^XPF_UPGRADE_STATUS_UNREADABLE=.*#XPF_UPGRADE_STATUS_UNREADABLE=\${DPKG_ROOT:-$ROOT}/var/lib/xpf-state/upgrade-deferred-unreadable#" \
+        -e "s#^XPF_RC_REINSTALL_MARKER=.*#XPF_RC_REINSTALL_MARKER=\${DPKG_ROOT:-$ROOT}/var/lib/xpf/.rc-reinstall#" \
+        -e "s#^APT_FLOOR_CHECK_PERSIST=.*#APT_FLOOR_CHECK_PERSIST=\${DPKG_ROOT:-$ROOT}/var/lib/xpf/apt-binary-floor-check#" \
         -e "s#^DROPIN=.*#DROPIN=\${DPKG_ROOT:-$ROOT}/etc/systemd/system/xpfd.service.d/10-xpf-version.conf#" \
         -e "s#^SYSTEMD_ETC_DIR=.*#SYSTEMD_ETC_DIR=\${DPKG_ROOT:-$ROOT}/etc/systemd/system#" \
         -e "s#^DSH_ENABLED_DIR=.*#DSH_ENABLED_DIR=\${DPKG_ROOT:-$ROOT}/var/lib/systemd/deb-systemd-helper-enabled#" \
@@ -102,8 +106,8 @@ install_real_maintscripts() {
         -e "s#^TRANSIT_IPV6_SYSCTL=.*#TRANSIT_IPV6_SYSCTL=\${DPKG_ROOT:-$ROOT}/proc/sys/net/ipv6/conf/all/forwarding#" \
         -e "s#^TRANSIT_OWNED_FILE=.*#TRANSIT_OWNED_FILE=\${DPKG_ROOT:-$ROOT}/var/lib/xpf/transit-gate-owned#" \
         -e "s#^EARLY_INPUT_HANDOFF_MARKER=.*#EARLY_INPUT_HANDOFF_MARKER=\${DPKG_ROOT:-$ROOT}/run/xpf/early-input-handoff.done#" \
-        -e "s#^XPF_APT_SRC=/etc/apt/sources.list.d/xpf.sources#XPF_APT_SRC=\${DPKG_ROOT:-$ROOT}/etc/apt/sources.list.d/xpf.sources#" \
-        -e "s#^XPF_APT_PREF=/etc/apt/preferences.d/xpf-channel.pref#XPF_APT_PREF=\${DPKG_ROOT:-$ROOT}/etc/apt/preferences.d/xpf-channel.pref#" \
+        -e "s#^XPF_APT_SRC=.*#XPF_APT_SRC=\${DPKG_ROOT:-$ROOT}/etc/apt/sources.list.d/xpf.sources#" \
+        -e "s#^XPF_APT_PREF=.*#XPF_APT_PREF=\${DPKG_ROOT:-$ROOT}/etc/apt/preferences.d/xpf-channel.pref#" \
         -e "s#/run/systemd/system#$ROOT/run/systemd/system#g" \
         -e 's@^#DEBHELPER#$@:@' \
         "$POSTRM" > "$_debdir/postrm"
@@ -114,7 +118,7 @@ install_real_maintscripts() {
         -e "s#^SBIN=.*#SBIN=\${DPKG_ROOT:-$ROOT}/usr/local/sbin#" \
         -e "s#^VERSIONS=.*#VERSIONS=\${DPKG_ROOT:-$ROOT}/var/lib/xpf/versions#" \
         -e "s#^BINARY_FLOOR=.*#BINARY_FLOOR=\${DPKG_ROOT:-$ROOT}/var/lib/xpf/binary-floor#" \
-        -e "s#mkdir -p /run/xpf && chmod 0750 /run/xpf#mkdir -p \"\$(dirname \"\$LOCK\")\" \&\& chmod 0750 \"\$(dirname \"\$LOCK\")\"#" \
+        -e "s#^XPF_RC_REINSTALL_MARKER=.*#XPF_RC_REINSTALL_MARKER=\${DPKG_ROOT:-$ROOT}/var/lib/xpf/.rc-reinstall#" \
         -e 's@^#DEBHELPER#$@:@' \
         "$PREINST" > "$_debdir/preinst"
 
@@ -709,6 +713,140 @@ scenario_debian_version_validator_parity() {
     done
 }
 
+# 11. #20151: two consecutive raw `dpkg -i` replays of a pre-floor .deb must
+# BOTH be blocked from publishing or cutting below the floor, the persistent
+# apt-hook copy under /var/lib/xpf must survive payload removal, and installing
+# an authorized >= floor package must lift the diversion and recover cleanly.
+scenario_dpkg_second_prefloor_replay_still_blocked_and_recovers_20151() {
+    build_postfix_deb "0.0.25000+g2222222" "$WORKDIR/v2.deb"
+    run_dpkg -i "$WORKDIR/v2.deb" >/dev/null 2>&1
+    seed_standalone_hardened_layout "0.0.25000+g2222222"
+
+    # Mirror postinst's persistent apt-hook copy alongside the conffile check.
+    sed "s#^BINARY_FLOOR=.*#BINARY_FLOOR=$ROOT/var/lib/xpf/binary-floor#" "$APT_HOOK" \
+        > "$ROOT/var/lib/xpf/apt-binary-floor-check"
+    chmod 755 "$ROOT/var/lib/xpf/apt-binary-floor-check"
+
+    mkdir -p "$WORKDIR/markers"
+    build_prefloor_deb "0.0.20000+g1111111" "$WORKDIR/v1-prefloor.deb" "$WORKDIR/markers"
+
+    # Replay #1: pre-floor failed-upgrade swallows exit 1, but v2-postrm
+    # disarms $STAGED and installs the xpf-binary-floor-guard dpkg-divert.
+    run_dpkg -i "$WORKDIR/v1-prefloor.deb" >"$WORKDIR/out1" 2>&1 || true
+    [ ! -e "$WORKDIR/markers/prefloor-published" ] || {
+        echo "FAIL: replay #1 published below floor!" >&2; exit 1; }
+    [ ! -e "$WORKDIR/markers/prefloor-cutover" ] || {
+        echo "FAIL: replay #1 cut below floor!" >&2; exit 1; }
+    grep -Fq 'dpkg-divert --package xpf-binary-floor-guard --no-rename --remove /usr/local/share/xpf/staged/xpfd' "$WORKDIR/out1" || {
+        echo "FAIL: disarm_below_floor_staged omitted exact manual dpkg-divert recovery command" >&2
+        cat "$WORKDIR/out1" >&2
+        exit 1
+    }
+
+    # Aborted recovery attempt before Replay #2: if v3's preinst fails a
+    # pre-unpack gate (e.g., contended upgrade.lock), it MUST NOT strip the
+    # quarantine diversion before exiting!
+    build_postfix_deb "0.0.26000+g3333333" "$WORKDIR/v3.deb"
+    mkdir -p "$ROOT/run/xpf"
+    : > "$ROOT/run/xpf/upgrade.lock"
+    if flock "$ROOT/run/xpf/upgrade.lock" sh -c '
+        dpkg --force-not-root --force-script-chrootless \
+            --root="$1" --admindir="$1/var/lib/dpkg" --log=/dev/null \
+            -i "$2" >/dev/null 2>&1
+    ' _ "$ROOT" "$WORKDIR/v3.deb"; then
+        echo "FAIL: v3 install unexpectedly succeeded while upgrade.lock was held" >&2; exit 1
+    fi
+    if ! dpkg-divert --admindir="$ROOT/var/lib/dpkg" --listpackage /usr/local/share/xpf/staged/xpfd 2>/dev/null | grep -qx 'xpf-binary-floor-guard'; then
+        echo "FAIL: aborted preinst recovery stripped binary-floor diversion early!" >&2; exit 1
+    fi
+
+    # Replay #2: v1's scripts are now installed (no floor check in v1), yet
+    # the dpkg-divert MUST divert v1's staged/xpfd to the quarantined path so
+    # replay #2 STILL cannot publish or cut below the enrolled floor.
+    run_dpkg -i "$WORKDIR/v1-prefloor.deb" >"$WORKDIR/out2" 2>&1 || true
+    if [ -e "$WORKDIR/markers/prefloor-published" ]; then
+        echo "FAIL: replay #2 published below floor!" >&2
+        cat "$WORKDIR/out2" >&2
+        exit 1
+    fi
+    if [ -e "$WORKDIR/markers/prefloor-cutover" ]; then
+        echo "FAIL: replay #2 cut standalone node below floor!" >&2
+        cat "$WORKDIR/out2" >&2
+        exit 1
+    fi
+    [ ! -e "$ROOT/usr/local/share/xpf/staged/xpfd" ] || {
+        echo "FAIL: replay #2 left active staged/xpfd unquarantined" >&2; exit 1; }
+    [ "$(readlink "$ROOT/var/lib/xpf/versions/current")" = "0.0.25000+g2222222" ] || {
+        echo "FAIL: versions/current mutated on replay #2" >&2; exit 1; }
+    # Persistent apt hook copy survives v1's downgrade payload deletion and
+    # debian/xpf.apt-binary-floor references it as fallback.
+    [ -x "$ROOT/var/lib/xpf/apt-binary-floor-check" ] || {
+        echo "FAIL: persistent apt-binary-floor-check missing after v1 replay" >&2; exit 1; }
+    grep -Fq '/var/lib/xpf/apt-binary-floor-check' "$APT_CONF" || {
+        echo "FAIL: apt-binary-floor conffile missing persistent fallback path" >&2; exit 1; }
+    if printf '%s\n' "$WORKDIR/v1-prefloor.deb" | "$ROOT/var/lib/xpf/apt-binary-floor-check" >/dev/null 2>&1; then
+        echo "FAIL: persistent apt hook copy failed to refuse v1-prefloor.deb" >&2; exit 1
+    fi
+
+    # Recovery: installing v3 >= floor lifts the diversion in preinst and
+    # restores /usr/local/share/xpf/staged/xpfd cleanly.
+    run_dpkg -i "$WORKDIR/v3.deb" >"$WORKDIR/out3" 2>&1 || {
+        echo "FAIL: recovery install of v3 >= floor failed:" >&2
+        cat "$WORKDIR/out3" >&2
+        exit 1
+    }
+    [ -x "$ROOT/usr/local/share/xpf/staged/xpfd" ] || {
+        echo "FAIL: recovery install of v3 did not unpack staged/xpfd" >&2; exit 1; }
+    [ ! -e "$ROOT/usr/local/share/xpf/staged/xpfd.below-floor-quarantined" ] || {
+        echo "FAIL: quarantined file survived recovery install" >&2; exit 1; }
+    if dpkg-divert --admindir="$ROOT/var/lib/dpkg" --listpackage /usr/local/share/xpf/staged/xpfd 2>/dev/null | grep -qx 'xpf-binary-floor-guard'; then
+        echo "FAIL: binary-floor diversion remained active after v3 recovery" >&2; exit 1
+    fi
+
+    # postinst abort-upgrade also lifts any quarantine diversion installed
+    # during an aborted downgrade unwinding back to a healthy >= floor package.
+    dpkg-divert --admindir="$ROOT/var/lib/dpkg" --package xpf-binary-floor-guard \
+        --divert /usr/local/share/xpf/staged/xpfd.below-floor-quarantined \
+        --no-rename --add /usr/local/share/xpf/staged/xpfd >/dev/null 2>&1
+    : > "$ROOT/usr/local/share/xpf/staged/xpfd.below-floor-quarantined"
+    sed 's@^#DEBHELPER#$@:@' "$POSTINST" > "$WORKDIR/real-postinst"
+    chmod +x "$WORKDIR/real-postinst"
+    DPKG_ROOT="$ROOT" DPKG_ADMINDIR="$ROOT/var/lib/dpkg" "$WORKDIR/real-postinst" abort-upgrade "0.0.20000+g1111111" >/dev/null 2>&1
+    if dpkg-divert --admindir="$ROOT/var/lib/dpkg" --listpackage /usr/local/share/xpf/staged/xpfd 2>/dev/null | grep -qx 'xpf-binary-floor-guard'; then
+        echo "FAIL: postinst abort-upgrade left binary-floor diversion active" >&2; exit 1
+    fi
+    [ ! -e "$ROOT/usr/local/share/xpf/staged/xpfd.below-floor-quarantined" ] || {
+        echo "FAIL: postinst abort-upgrade left quarantined staged binary behind" >&2; exit 1; }
+}
+
+# 12. #20393: the fail-closed unreadable-status marker lives outside dpkg's
+# infodb (/var/lib/xpf-state/upgrade-deferred-unreadable), so real dpkg unpack
+# and remove NEVER reap it; only purge (or postinst clear) removes it.
+scenario_unreadable_status_marker_survives_dpkg_unpack_and_remove_20393() {
+    build_postfix_deb "0.0.25000+g2222222" "$WORKDIR/v2.deb"
+    build_postfix_deb "0.0.26000+g3333333" "$WORKDIR/v3.deb"
+    run_dpkg -i "$WORKDIR/v2.deb" >/dev/null 2>&1
+
+    mkdir -p "$ROOT/var/lib/xpf-state"
+    marker="$ROOT/var/lib/xpf-state/upgrade-deferred-unreadable"
+    printf 'status=unreadable\n' > "$marker"
+
+    # Unpack/upgrade to v3 must NOT reap the marker.
+    run_dpkg -i "$WORKDIR/v3.deb" >/dev/null 2>&1
+    [ -f "$marker" ] || {
+        echo "FAIL: dpkg unpack/upgrade reaped fail-closed unreadable-status marker" >&2; exit 1; }
+
+    # Remove (without purge) must NOT reap the marker.
+    run_dpkg --remove xpf >/dev/null 2>&1
+    [ -f "$marker" ] || {
+        echo "FAIL: dpkg remove reaped fail-closed unreadable-status marker" >&2; exit 1; }
+
+    # Purge removes the marker cleanly.
+    run_dpkg --purge xpf >/dev/null 2>&1
+    [ ! -e "$marker" ] || {
+        echo "FAIL: dpkg purge left unreadable-status marker behind" >&2; exit 1; }
+}
+
 run_scenario dpkg_prefloor_replay_standalone_blocked
 run_scenario dpkg_prefloor_pre1964_replay_preserves_hardened_layout
 run_scenario dpkg_postfix_downgrade_aborts_before_unpack
@@ -719,5 +857,7 @@ run_scenario dpkg_rc_reinstall_below_floor_blocked_by_preinst
 run_scenario fail_closed_corrupt_symlink_empty_multiline_floor
 run_scenario apt_hook_blocks_prefloor_downgrade_before_dpkg
 run_scenario debian_version_validator_parity
+run_scenario dpkg_second_prefloor_replay_still_blocked_and_recovers_20151
+run_scenario unreadable_status_marker_survives_dpkg_unpack_and_remove_20393
 
 echo "ALL BINARY-FLOOR DOWNGRADE SCENARIOS PASSED"

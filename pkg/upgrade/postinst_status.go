@@ -21,10 +21,12 @@ import (
 const DefaultBinaryUpgradeStatusPath = "/var/lib/xpf/upgrade-deferred"
 
 // DefaultBinaryUpgradeStatusUnreadablePath is a durable fail-closed signal
-// written under dpkg's package metadata directory when the primary status
-// record cannot be persisted. Its presence prevents readers from reporting a
-// clean state after postinst returned with an unresolved cut.
-const DefaultBinaryUpgradeStatusUnreadablePath = "/var/lib/dpkg/info/xpf.upgrade-deferred-unreadable"
+// written outside both /var/lib/xpf (so it stays writable when the primary
+// status directory is not) and /var/lib/dpkg/info (which dpkg treats as
+// package metadata and reaps on unpack/remove, #20393). Its presence prevents
+// readers from reporting a clean state after postinst returned with an
+// unresolved cut.
+const DefaultBinaryUpgradeStatusUnreadablePath = "/var/lib/xpf-state/upgrade-deferred-unreadable"
 
 // binaryUpgradeStatusUnreadablePath is the marker path the locked re-read
 // checks. A package var (statConfigDBDir pattern) so the deterministic
@@ -67,7 +69,7 @@ func statusFileIdentity(info os.FileInfo) (binaryUpgradeStatusIdentity, error) {
 // record is the ordinary state; malformed or unreadable records are reported
 // rather than being mistaken for no pending upgrade.
 func ReadBinaryUpgradeStatus(path string) BinaryUpgradeStatus {
-	return readBinaryUpgradeStatus(path, DefaultBinaryUpgradeStatusUnreadablePath)
+	return readBinaryUpgradeStatus(path, binaryUpgradeStatusUnreadablePath)
 }
 
 func readBinaryUpgradeStatus(path, unreadablePath string) BinaryUpgradeStatus {
@@ -176,34 +178,6 @@ func parseBinaryUpgradeStatusFile(f *os.File, path string) BinaryUpgradeStatus {
 		RecordedAt:     recordedAt,
 		identity:       identity,
 	}
-}
-
-// ClearBinaryUpgradeStatus removes a resolved postinst failure record and
-// durably records the directory update. A missing record is already clear.
-func ClearBinaryUpgradeStatus(path string) error {
-	if path == "" {
-		path = DefaultBinaryUpgradeStatusPath
-	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("clear binary upgrade status %s: %w", path, err)
-	}
-	markerRemoved := false
-	if err := os.Remove(DefaultBinaryUpgradeStatusUnreadablePath); err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("clear durable binary upgrade status marker: %w", err)
-		}
-	} else {
-		markerRemoved = true
-	}
-	if err := syncStatusDirectory(filepath.Dir(path)); err != nil {
-		return err
-	}
-	if markerRemoved && filepath.Dir(path) != filepath.Dir(DefaultBinaryUpgradeStatusUnreadablePath) {
-		if err := syncStatusDirectory(filepath.Dir(DefaultBinaryUpgradeStatusUnreadablePath)); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func sameBinaryUpgradeStatusRecord(a, b BinaryUpgradeStatus) bool {
@@ -363,21 +337,6 @@ func clearBinaryUpgradeStatusIfUnchanged(path string, expected BinaryUpgradeStat
 		return false, fmt.Errorf("sync binary upgrade status directory after clear: %w", err)
 	}
 	return true, nil
-}
-
-func syncStatusDirectory(path string) error {
-	dir, err := os.Open(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return fmt.Errorf("open binary upgrade status directory: %w", err)
-	}
-	defer dir.Close()
-	if err := dir.Sync(); err != nil {
-		return fmt.Errorf("sync binary upgrade status directory: %w", err)
-	}
-	return nil
 }
 
 // ClearBinaryUpgradeStatusIfCurrent removes a resolved postinst failure record.

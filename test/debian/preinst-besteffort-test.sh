@@ -25,15 +25,21 @@ run_scenario() {
       -e "s#^STAGED=.*#STAGED=$ROOT/usr/local/share/xpf/staged#" \
       -e "s#^SBIN=.*#SBIN=$ROOT/usr/local/sbin#" \
       -e "s#^VERSIONS=.*#VERSIONS=$ROOT/var/lib/xpf/versions#" \
+      -e "s#^BINARY_FLOOR=.*#BINARY_FLOOR=$ROOT/var/lib/xpf/binary-floor#" \
+      -e "s#^XPF_RC_REINSTALL_MARKER=.*#XPF_RC_REINSTALL_MARKER=$ROOT/var/lib/xpf/.rc-reinstall#" \
       -e "s#mkdir -p /run/xpf#mkdir -p $ROOT/run/xpf#g" \
       -e "s#chmod 0750 /run/xpf#chmod 0750 $ROOT/run/xpf#g" \
       -e 's#chmod 0600 "$LOCK"#chmod 0600 "$LOCK"#' \
       "$PREINST" > "$ROOT/preinst"
     chmod +x "$ROOT/preinst"
+    mkdir -p "$ROOT/var/lib/dpkg"
+    : > "$ROOT/var/lib/dpkg/diversions"
+    export DPKG_ADMINDIR="$ROOT/var/lib/dpkg"
     STAGED="$ROOT/usr/local/share/xpf/staged"
     SBIN="$ROOT/usr/local/sbin"
     VERSIONS="$ROOT/var/lib/xpf/versions"
     "scenario_$name"
+    unset DPKG_ADMINDIR || true
     rm -rf "$ROOT" 2>/dev/null || { chmod -R u+w "$ROOT" 2>/dev/null; rm -rf "$ROOT"; }
     echo "PASS $name"
 }

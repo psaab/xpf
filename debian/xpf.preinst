@@ -36,12 +36,13 @@
 
 set -e
 
-LOCK=/run/xpf/upgrade.lock
-STAGED=/usr/local/share/xpf/staged
-SBIN=/usr/local/sbin
-VERSIONS=/var/lib/xpf/versions
+LOCK="${DPKG_ROOT:-}/run/xpf/upgrade.lock"
+STAGED="${DPKG_ROOT:-}/usr/local/share/xpf/staged"
+SBIN="${DPKG_ROOT:-}/usr/local/sbin"
+VERSIONS="${DPKG_ROOT:-}/var/lib/xpf/versions"
 CURRENT="$VERSIONS/current"
 BINARY_FLOOR="${DPKG_ROOT:-}/var/lib/xpf/binary-floor"
+XPF_RC_REINSTALL_MARKER="${DPKG_ROOT:-}/var/lib/xpf/.rc-reinstall"
 # Managed-binary set (#1982). The single source of truth is the Go manifest
 # pkg/upgrade/manifest; this literal is kept self-contained on purpose (no
 # build-time sed into the tracked checkout). The drift canary
@@ -101,9 +102,13 @@ atomic_symlink() {
 # sbin_points_through_current reports (exit 0) whether EVERY sbin link
 # already resolves through versions/current (so the repoint is a no-op).
 sbin_points_through_current() {
+    _want_current="$CURRENT"
+    if [ -n "${DPKG_ROOT:-}" ]; then
+        _want_current="/var/lib/xpf/versions/current"
+    fi
     for _b in $BINS; do
         _tgt=$(readlink "$SBIN/$_b" 2>/dev/null || true)
-        [ "$_tgt" = "$CURRENT/$_b" ] || return 1
+        [ "$_tgt" = "$_want_current/$_b" ] || return 1
     done
     return 0
 }
@@ -111,8 +116,12 @@ sbin_points_through_current() {
 # repoint_sbin_through_current points every sbin link at
 # versions/current/<bin> atomically. Idempotent.
 repoint_sbin_through_current() {
+    _want_current="$CURRENT"
+    if [ -n "${DPKG_ROOT:-}" ]; then
+        _want_current="/var/lib/xpf/versions/current"
+    fi
     for _b in $BINS; do
-        atomic_symlink "$SBIN/$_b" "$CURRENT/$_b"
+        atomic_symlink "$SBIN/$_b" "$_want_current/$_b"
     done
 }
 
@@ -153,7 +162,7 @@ migrate_legacy_layout() {
     # back to a sanitized dpkg $2 if the old binary won't exec (corrupt /
     # lib / arch mismatch). NEVER fail the transaction on an exec error.
     oldver=""
-    if [ -x "$STAGED/xpfd" ]; then
+    if [ -z "${DPKG_ROOT:-}" ] && [ -x "$STAGED/xpfd" ]; then
         oldver=$("$STAGED/xpfd" version 2>/dev/null | awk '$1=="xpfd"{print $2; exit}' || true)
     fi
     if ! is_safe_segment "$oldver"; then
@@ -241,6 +250,9 @@ migrate_legacy_layout() {
 # Override: XPF_UPGRADE_ACCEPT_IMPLICIT_DISCARD=1 (e.g. after reviewing the
 # listed filters, or when they really are meant to be deny-by-default).
 implicit_discard_gate() {
+    if [ -n "${DPKG_ROOT:-}" ]; then
+        return 0
+    fi
     if [ "${XPF_UPGRADE_ACCEPT_IMPLICIT_DISCARD:-}" = "1" ]; then
         echo "xpf: #18728 implicit-discard gate overridden" \
              "(XPF_UPGRADE_ACCEPT_IMPLICIT_DISCARD=1)." >&2
@@ -377,6 +389,20 @@ check_binary_floor_upgrade() {
     return 0
 }
 
+# #20151: clear any persistent dpkg-divert quarantine installed by a prior
+# refused below-floor replay once an authorized package (>= floor, purged/
+# unenrolled, or explicit XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1) passes the
+# preinst floor gate before unpack.
+clear_binary_floor_diversion() {
+    if command -v dpkg-divert >/dev/null 2>&1; then
+        if dpkg-divert --listpackage /usr/local/share/xpf/staged/xpfd 2>/dev/null | grep -qx 'xpf-binary-floor-guard'; then
+            dpkg-divert --package xpf-binary-floor-guard \
+                --no-rename --remove /usr/local/share/xpf/staged/xpfd >/dev/null 2>&1 || true
+        fi
+    fi
+    rm -f "$STAGED/xpfd.below-floor-quarantined"
+}
+
 case "$1" in
     upgrade)
         # #19395: enforce /var/lib/xpf/binary-floor before unpack whenever dpkg
@@ -391,7 +417,8 @@ case "$1" in
         # Runs as root, so tightening a pre-existing permissive dir/file is
         # safe; flock(1) below then creates the lock 0640 at worst, and the
         # explicit chmod pins it to 0600.
-        mkdir -p /run/xpf && chmod 0750 /run/xpf
+        _lock_dir=$(dirname "$LOCK")
+        mkdir -p "$_lock_dir" && chmod 0750 "$_lock_dir"
         if [ -e "$LOCK" ]; then chmod 0600 "$LOCK"; fi
 
         # Non-blocking exclusive lock. If another upgrade holds it, flock
@@ -449,6 +476,13 @@ case "$1" in
                  "the first cut's refuse-before-STOP guard still protects the" \
                  "daemon. Continuing the upgrade." >&2
         fi
+        # Genuine installed->installed upgrade passed all pre-unpack refusal
+        # gates (binary floor, upgrade lock, implicit-discard gate): clear any
+        # stale rc-reinstall marker (#20150) and lift any prior below-floor
+        # replay quarantine (#20151) right before dpkg unpacks the authorized
+        # package so an aborted preinst cannot strip the diversion early.
+        rm -f "$XPF_RC_REINSTALL_MARKER"
+        clear_binary_floor_diversion
         ;;
     install)
         # #19395: reinstalling over config-files (rc) state does not invoke
@@ -458,7 +492,16 @@ case "$1" in
         # 1.18.5). Fail closed on 2-arg rc-state reinstalls when enrolled.
         if [ "$#" -ge 2 ]; then
             check_binary_floor_upgrade "${3:-}" || exit 1
+            # #20150: record rc-state reinstall so postinst configure <old-ver>
+            # distinguishes remove+install from an ordinary in-place upgrade of
+            # an administratively stopped daemon, re-seeds the new version,
+            # restores the #10751 live input barrier, and starts xpfd.service.
+            mkdir -p "$(dirname "$XPF_RC_REINSTALL_MARKER")"
+            printf 'rc-reinstall=%s\n' "${2:-}" > "$XPF_RC_REINSTALL_MARKER"
         fi
+        # #20151: lift any prior below-floor replay quarantine on an authorized
+        # install (either fresh/purged or rc-state >= floor).
+        clear_binary_floor_diversion
         ;;
     abort-upgrade)
         ;;

@@ -36,7 +36,9 @@ patched_postrm() {
       -e "s#^BINARY_FLOOR=.*#BINARY_FLOOR=$ROOT/var/lib/xpf/binary-floor#" \
       -e "s#^KERNEL_FLOOR=.*#KERNEL_FLOOR=$ROOT/var/lib/xpf/kernel-floor#" \
       -e "s#^XPF_UPGRADE_STATUS=.*#XPF_UPGRADE_STATUS=$ROOT/var/lib/xpf/upgrade-deferred#" \
-      -e "s#^XPF_UPGRADE_STATUS_UNREADABLE=.*#XPF_UPGRADE_STATUS_UNREADABLE=$ROOT/var/lib/dpkg/info/xpf.upgrade-deferred-unreadable#" \
+      -e "s#^XPF_UPGRADE_STATUS_UNREADABLE=.*#XPF_UPGRADE_STATUS_UNREADABLE=$ROOT/var/lib/xpf-state/upgrade-deferred-unreadable#" \
+      -e "s#^XPF_RC_REINSTALL_MARKER=.*#XPF_RC_REINSTALL_MARKER=$ROOT/var/lib/xpf/.rc-reinstall#" \
+      -e "s#^APT_FLOOR_CHECK_PERSIST=.*#APT_FLOOR_CHECK_PERSIST=$ROOT/var/lib/xpf/apt-binary-floor-check#" \
       -e "s#^DROPIN=.*#DROPIN=$ROOT/etc/systemd/system/xpfd.service.d/10-xpf-version.conf#" \
       -e "s#^SYSTEMD_ETC_DIR=.*#SYSTEMD_ETC_DIR=\${DPKG_ROOT:-$ROOT}/etc/systemd/system#" \
       -e "s#^DSH_ENABLED_DIR=.*#DSH_ENABLED_DIR=\${DPKG_ROOT:-$ROOT}/var/lib/systemd/deb-systemd-helper-enabled#" \
@@ -48,8 +50,8 @@ patched_postrm() {
       -e "s#^EARLY_INPUT_HANDOFF_MARKER=.*#EARLY_INPUT_HANDOFF_MARKER=$ROOT/run/xpf/early-input-handoff.done#" \
       -e "s#^TRANSIT_IPV6_SYSCTL=.*#TRANSIT_IPV6_SYSCTL=$ROOT/proc/sys/net/ipv6/conf/all/forwarding#" \
       -e "s#^TRANSIT_OWNED_FILE=.*#TRANSIT_OWNED_FILE=$ROOT/var/lib/xpf/transit-gate-owned#" \
-      -e "s#^XPF_APT_SRC=/etc/apt/sources.list.d/xpf.sources#XPF_APT_SRC=$ROOT/etc/apt/sources.list.d/xpf.sources#" \
-      -e "s#^XPF_APT_PREF=/etc/apt/preferences.d/xpf-channel.pref#XPF_APT_PREF=$ROOT/etc/apt/preferences.d/xpf-channel.pref#" \
+      -e "s#^XPF_APT_SRC=.*#XPF_APT_SRC=$ROOT/etc/apt/sources.list.d/xpf.sources#" \
+      -e "s#^XPF_APT_PREF=.*#XPF_APT_PREF=$ROOT/etc/apt/preferences.d/xpf-channel.pref#" \
       -e "s#/run/systemd/system#$ROOT/run/systemd/system#g" \
       "$POSTRM" > "$ROOT/postrm"
     chmod +x "$ROOT/postrm"
@@ -75,8 +77,11 @@ patched_prerm() {
 
 run_scenario() {
     name="$1"
-    unset DPKG_ROOT DPKG_MAINTSCRIPT_PACKAGE || true
+    unset DPKG_ROOT DPKG_ADMINDIR DPKG_MAINTSCRIPT_PACKAGE || true
     ROOT=$(mktemp -d)
+    mkdir -p "$ROOT/var/lib/dpkg"
+    : > "$ROOT/var/lib/dpkg/diversions"
+    export DPKG_ADMINDIR="$ROOT/var/lib/dpkg"
     STAGED="$ROOT/usr/local/share/xpf/staged"
     SBIN="$ROOT/usr/local/sbin"
     VERSIONS="$ROOT/var/lib/xpf/versions"
@@ -86,7 +91,7 @@ run_scenario() {
     KERNEL_FLOOR="$ROOT/var/lib/xpf/kernel-floor"
     DROPIN="$ROOT/etc/systemd/system/xpfd.service.d/10-xpf-version.conf"
     XPF_UPGRADE_STATUS="$ROOT/var/lib/xpf/upgrade-deferred"
-    XPF_UPGRADE_STATUS_UNREADABLE="$ROOT/var/lib/dpkg/info/xpf.upgrade-deferred-unreadable"
+    XPF_UPGRADE_STATUS_UNREADABLE="$ROOT/var/lib/xpf-state/upgrade-deferred-unreadable"
     REQUIRES_DIR="$ROOT/etc/systemd/system/systemd-networkd.service.requires"
     REQUIRES_LINK="$REQUIRES_DIR/xpf-transit-closed.service"
     INPUT_REQUIRES_LINK="$ROOT/etc/systemd/system/systemd-networkd.service.requires/xpf-input-closed.service"
@@ -107,7 +112,7 @@ run_scenario() {
     BINS="xpfd cli xpf-userspace-dp xpf-day0-config"
     patched_postrm
     "scenario_$name"
-    unset DPKG_ROOT DPKG_MAINTSCRIPT_PACKAGE || true
+    unset DPKG_ROOT DPKG_ADMINDIR DPKG_MAINTSCRIPT_PACKAGE || true
     rm -rf "$ROOT"
     echo "PASS $name"
 }
@@ -843,7 +848,10 @@ EOF
       -e "s#^XPF_RUN_DIR=.*#XPF_RUN_DIR=$ROOT/run/xpf#" \
       -e "s#^XPF_VERSIONS_DIR=.*#XPF_VERSIONS_DIR=$ROOT/var/lib/xpf/versions#" \
       -e "s#^XPF_UPGRADE_STATUS=.*#XPF_UPGRADE_STATUS=$ROOT/var/lib/xpf/upgrade-deferred#" \
-      -e "s#^XPF_UPGRADE_STATUS_UNREADABLE=.*#XPF_UPGRADE_STATUS_UNREADABLE=$ROOT/var/lib/dpkg/info/xpf.upgrade-deferred-unreadable#" \
+      -e "s#^XPF_UPGRADE_STATUS_UNREADABLE=.*#XPF_UPGRADE_STATUS_UNREADABLE=$ROOT/var/lib/xpf-state/upgrade-deferred-unreadable#" \
+      -e "s#^XPF_RC_REINSTALL_MARKER=.*#XPF_RC_REINSTALL_MARKER=$ROOT/var/lib/xpf/.rc-reinstall#" \
+      -e "s#^APT_FLOOR_CHECK_SRC=.*#APT_FLOOR_CHECK_SRC=$ROOT/usr/local/lib/xpf/apt-binary-floor-check#" \
+      -e "s#^APT_FLOOR_CHECK_PERSIST=.*#APT_FLOOR_CHECK_PERSIST=$ROOT/var/lib/xpf/apt-binary-floor-check#" \
       -e "s#^XPF_PROC_DIR=.*#XPF_PROC_DIR=$ROOT/proc#" \
       -e "s#^XPF_SYSTEMD_SYSCTL=.*#XPF_SYSTEMD_SYSCTL=$ROOT/usr/lib/systemd/systemd-sysctl#" \
       -e "s#^XPF_SYSTEMD_SYSCTL_FALLBACK=.*#XPF_SYSTEMD_SYSCTL_FALLBACK=$ROOT/lib/systemd/systemd-sysctl#" \
@@ -853,6 +861,8 @@ EOF
       -e "s#/etc/xpf/node-id#$ROOT/etc/xpf/node-id#g" \
       -e "s#/etc/xpf/appliance#$ROOT/etc/xpf/appliance#g" \
       -e "s#/etc/xpf/\.configdb#$ROOT/etc/xpf/.configdb#g" \
+      -e "s#^XPF_NODE_ID_FILE=.*#XPF_NODE_ID_FILE=$ROOT/etc/xpf/node-id#" \
+      -e "s#^XPF_CONFIGDB_DIR=.*#XPF_CONFIGDB_DIR=$ROOT/etc/xpf/.configdb#" \
       -e "s#/run/systemd/system#$ROOT/run/systemd/system#g" \
       "$POSTINST" > "$ROOT/dsh-postinst.raw"
 
@@ -1610,5 +1620,108 @@ run_scenario downgrade_below_input_fence_floor_cleans_only_input_and_reloads
 run_scenario downgrade_below_transit_fence_floor_cleans_both_and_reloads
 run_scenario downgrade_fences_non_systemd_skips_daemon_reload
 run_scenario downgrade_fences_preserves_operator_files_and_admin_masks
+# === #20567: chrootless DPKG_ROOT isolation ===
+# Exercises the REAL, UNPATCHED debian/xpf.postrm and debian/xpf.postinst
+# (only #DEBHELPER# stripped) with DPKG_ROOT set to a staging tree. Every
+# filesystem mutation must stay strictly inside DPKG_ROOT, and no host
+# systemctl / barrier / seed-runtime / publish-generation call may execute.
+scenario_chrootless_dpkg_root_never_mutates_host_state_20567() {
+    TARGET_ROOT="$ROOT/target-root"
+    mkdir -p \
+        "$TARGET_ROOT/usr/local/share/xpf/staged" \
+        "$TARGET_ROOT/usr/local/sbin" \
+        "$TARGET_ROOT/var/lib/xpf/versions/1.0.0" \
+        "$TARGET_ROOT/var/lib/xpf/staged-gen/gen-1" \
+        "$TARGET_ROOT/var/lib/xpf-state" \
+        "$TARGET_ROOT/etc/systemd/system/xpfd.service.d" \
+        "$TARGET_ROOT/etc/apt/sources.list.d" \
+        "$TARGET_ROOT/etc/apt/preferences.d" \
+        "$TARGET_ROOT/run/xpf" \
+        "$ROOT/host-bin"
+
+    HOST_CALL_LOG="$ROOT/host-calls.log"
+    : > "$HOST_CALL_LOG"
+    cat > "$ROOT/host-bin/systemctl" <<EOF
+#!/bin/sh
+echo "host-systemctl \$*" >> "$HOST_CALL_LOG"
+exit 0
+EOF
+    chmod +x "$ROOT/host-bin/systemctl"
+
+    # Strip only #DEBHELPER#; leave EVERY path variable completely UNPATCHED!
+    sed 's@^#DEBHELPER#$@:@' "$POSTRM" > "$ROOT/real-postrm"
+    sed 's@^#DEBHELPER#$@:@' "$POSTINST" > "$ROOT/real-postinst"
+    chmod +x "$ROOT/real-postrm" "$ROOT/real-postinst"
+
+    for b in $BINS; do
+        printf '#!/bin/sh\necho "target-bin-executed %s \$*" >> "%s"\nexit 0\n' "$b" "$HOST_CALL_LOG" \
+            > "$TARGET_ROOT/usr/local/share/xpf/staged/$b"
+        chmod +x "$TARGET_ROOT/usr/local/share/xpf/staged/$b"
+        cp "$TARGET_ROOT/usr/local/share/xpf/staged/$b" "$TARGET_ROOT/var/lib/xpf/versions/1.0.0/$b"
+    done
+    ln -sfn "1.0.0" "$TARGET_ROOT/var/lib/xpf/versions/current"
+
+    # 1. Chrootless postinst configure "" must create in-target sbin links ONLY
+    # inside $TARGET_ROOT without executing staged/xpfd or host systemctl.
+    DPKG_ROOT="$TARGET_ROOT" PATH="$ROOT/host-bin:$PATH" "$ROOT/real-postinst" configure "" 2>"$ROOT/postinst-chrootless.log"
+    for b in $BINS; do
+        [ "$(readlink "$TARGET_ROOT/usr/local/sbin/$b")" = "/usr/local/share/xpf/staged/$b" ] || {
+            echo "FAIL(#20567): chrootless postinst did not create in-target sbin link for $b"; exit 1; }
+    done
+    [ ! -s "$HOST_CALL_LOG" ] || {
+        echo "FAIL(#20567): chrootless postinst executed host/target runtime commands:"; cat "$HOST_CALL_LOG"; exit 1; }
+
+    # Seed remaining target-root artifacts before chrootless postrm remove/purge.
+    printf '[Service]\nExecStart=/var/lib/xpf/versions/1.0.0/xpfd\n' \
+        > "$TARGET_ROOT/etc/systemd/system/xpfd.service.d/10-xpf-version.conf"
+    printf '0.0.25000+g111\n' > "$TARGET_ROOT/var/lib/xpf/binary-floor"
+    printf '6.14.0-10\n' > "$TARGET_ROOT/var/lib/xpf/kernel-floor"
+    printf 'deferred\n' > "$TARGET_ROOT/var/lib/xpf/upgrade-deferred"
+    printf 'status=unreadable\n' > "$TARGET_ROOT/var/lib/xpf-state/upgrade-deferred-unreadable"
+    printf 'ipv4=1\nipv6=1\n' > "$TARGET_ROOT/var/lib/xpf/transit-gate-owned"
+    printf '# Managed by install.sh\n' > "$TARGET_ROOT/etc/apt/sources.list.d/xpf.sources"
+    printf '# xpf appliance channel pin; Managed by install.sh (#11133)\n' > "$TARGET_ROOT/etc/apt/preferences.d/xpf-channel.pref"
+    : > "$TARGET_ROOT/run/xpf/early-input-handoff.done"
+
+    # 2. Chrootless postrm remove must remove target-root sbin links, drop-in,
+    # handoff marker, and apt files without calling host systemctl or xpfd.
+    DPKG_ROOT="$TARGET_ROOT" PATH="$ROOT/host-bin:$PATH" "$ROOT/real-postrm" remove
+    for b in $BINS; do
+        [ ! -L "$TARGET_ROOT/usr/local/sbin/$b" ] || {
+            echo "FAIL(#20567): chrootless postrm remove left target sbin link $b"; exit 1; }
+    done
+    [ ! -e "$TARGET_ROOT/etc/systemd/system/xpfd.service.d/10-xpf-version.conf" ] || {
+        echo "FAIL(#20567): chrootless postrm remove left target drop-in"; exit 1; }
+    [ ! -e "$TARGET_ROOT/run/xpf/early-input-handoff.done" ] || {
+        echo "FAIL(#20567): chrootless postrm remove left target handoff marker"; exit 1; }
+    [ ! -e "$TARGET_ROOT/etc/apt/sources.list.d/xpf.sources" ] || {
+        echo "FAIL(#20567): chrootless postrm remove left target apt source"; exit 1; }
+    [ ! -e "$TARGET_ROOT/etc/apt/preferences.d/xpf-channel.pref" ] || {
+        echo "FAIL(#20567): chrootless postrm remove left target apt pref"; exit 1; }
+    [ -d "$TARGET_ROOT/var/lib/xpf/versions" ] || {
+        echo "FAIL(#20567): chrootless postrm remove unexpectedly deleted target versions/"; exit 1; }
+    [ ! -s "$HOST_CALL_LOG" ] || {
+        echo "FAIL(#20567): chrootless postrm remove ran host systemctl or target binary:"; cat "$HOST_CALL_LOG"; exit 1; }
+
+    # 3. Chrootless postrm purge must remove target-root versions, staged-gen,
+    # floors, and status files without touching host or calling host systemctl.
+    DPKG_ROOT="$TARGET_ROOT" PATH="$ROOT/host-bin:$PATH" "$ROOT/real-postrm" purge
+    for p in \
+        "$TARGET_ROOT/var/lib/xpf/versions" \
+        "$TARGET_ROOT/var/lib/xpf/staged-gen" \
+        "$TARGET_ROOT/var/lib/xpf/binary-floor" \
+        "$TARGET_ROOT/var/lib/xpf/kernel-floor" \
+        "$TARGET_ROOT/var/lib/xpf/upgrade-deferred" \
+        "$TARGET_ROOT/var/lib/xpf-state/upgrade-deferred-unreadable" \
+        "$TARGET_ROOT/var/lib/xpf/transit-gate-owned" \
+        "$TARGET_ROOT/var/lib/xpf/.rc-reinstall"
+    do
+        [ ! -e "$p" ] || { echo "FAIL(#20567): chrootless postrm purge left $p"; exit 1; }
+    done
+    [ ! -s "$HOST_CALL_LOG" ] || {
+        echo "FAIL(#20567): chrootless postrm purge ran host systemctl or target binary:"; cat "$HOST_CALL_LOG"; exit 1; }
+}
+
 run_scenario dsh_downgrade_below_input_and_transit_floors_real_dsh
+run_scenario chrootless_dpkg_root_never_mutates_host_state_20567
 echo "ALL POSTRM SCENARIOS PASSED"

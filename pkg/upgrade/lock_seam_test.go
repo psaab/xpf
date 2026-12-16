@@ -3,6 +3,7 @@ package upgrade
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 )
@@ -51,15 +52,24 @@ func (st *fakeUpgradeLockState) install(t *testing.T) {
 	t.Cleanup(func() { acquireUpgradeLock = prev })
 }
 
-// TestMain installs a no-op upgrade-lock seam by DEFAULT for the whole
-// package so the many existing tests that call r.Run(Options{}) /
-// runRollingWith do NOT touch the real /run/xpf/upgrade.lock path. Tests
-// that want to assert lock behavior install their own fakeUpgradeLockState.
+// TestMain installs a no-op upgrade-lock seam and redirects the fail-closed
+// unreadable-status marker to a scratch path by DEFAULT for the whole package
+// so existing tests never touch the real /run/xpf/upgrade.lock or host
+// unreadable-status marker (#1965, #20566). Tests that want to assert lock or
+// marker behavior override their own seam cleanly.
 func TestMain(m *testing.M) {
 	acquireUpgradeLock = func(string, string) (lockHandle, error) {
 		return noopLockHandle{}, nil
 	}
-	os.Exit(m.Run())
+	scratchDir, err := os.MkdirTemp("", "xpf-upgrade-test-marker-*")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "upgrade test scratch dir: %v\n", err)
+		os.Exit(1)
+	}
+	binaryUpgradeStatusUnreadablePath = filepath.Join(scratchDir, "upgrade-deferred-unreadable")
+	code := m.Run()
+	_ = os.RemoveAll(scratchDir)
+	os.Exit(code)
 }
 
 type noopLockHandle struct{}

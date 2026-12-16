@@ -1426,7 +1426,7 @@ window for ALL FOUR managed binaries:
   recovery hint is cluster-aware and the runtime gate in `Runner.Run` refuses
   an uncoordinated cut (#5284, #19402).
   If `xpfd upgrade status` reports unreadable, a leftover
-  `/var/lib/dpkg/info/xpf.upgrade-deferred-unreadable` marker blocks all CLI
+  `/var/lib/xpf-state/upgrade-deferred-unreadable` marker blocks all CLI
   clears, even if the ordinary status record is readable. Fix the underlying
   storage/permission problem, then run a dpkg operation whose postinst can
   durably rewrite the status record or verify a successful cut; only those

@@ -423,18 +423,24 @@ func TestSlowpathTunRPFilterPostinstExecution19210(t *testing.T) {
 				t.Fatalf("postinst missing XPF_SYSTEMD_RUN_DIR=/run/systemd/system assignment")
 			}
 			for _, rep := range [][2]string{
-				{"\nSTAGED=/usr/local/share/xpf/staged\n", "\nSTAGED=" + staged + "\n"},
-				{"\nSBIN=/usr/local/sbin\n", "\nSBIN=" + sbin + "\n"},
-				{"\nXPF_RUN_DIR=/run/xpf\n", "\nXPF_RUN_DIR=" + filepath.Join(root, "run/xpf") + "\n"},
-				{"\nXPF_VERSIONS_DIR=/var/lib/xpf/versions\n", "\nXPF_VERSIONS_DIR=" + versions + "\n"},
-				{"\nXPF_UPGRADE_STATUS=/var/lib/xpf/upgrade-deferred\n", "\nXPF_UPGRADE_STATUS=" + filepath.Join(root, "var/lib/xpf/upgrade-deferred") + "\n"},
-				{"\nXPF_UPGRADE_STATUS_UNREADABLE=/var/lib/dpkg/info/xpf.upgrade-deferred-unreadable\n", "\nXPF_UPGRADE_STATUS_UNREADABLE=" + filepath.Join(root, "var/lib/dpkg/info/xpf.upgrade-deferred-unreadable") + "\n"},
+				{"\nSTAGED=\"${DPKG_ROOT:-}/usr/local/share/xpf/staged\"\n", "\nSTAGED=" + staged + "\n"},
+				{"\nSBIN=\"${DPKG_ROOT:-}/usr/local/sbin\"\n", "\nSBIN=" + sbin + "\n"},
+				{"\nXPF_RUN_DIR=\"${DPKG_ROOT:-}/run/xpf\"\n", "\nXPF_RUN_DIR=" + filepath.Join(root, "run/xpf") + "\n"},
+				{"\nXPF_NODE_ID_FILE=\"${DPKG_ROOT:-}/etc/xpf/node-id\"\n", "\nXPF_NODE_ID_FILE=" + filepath.Join(etcXpf, "node-id") + "\n"},
+				{"\nXPF_CONFIGDB_DIR=\"${DPKG_ROOT:-}/etc/xpf/.configdb\"\n", "\nXPF_CONFIGDB_DIR=" + filepath.Join(etcXpf, ".configdb") + "\n"},
+				{"\nXPF_VERSIONS_DIR=\"${DPKG_ROOT:-}/var/lib/xpf/versions\"\n", "\nXPF_VERSIONS_DIR=" + versions + "\n"},
+				{"\nXPF_UPGRADE_STATUS=\"${DPKG_ROOT:-}/var/lib/xpf/upgrade-deferred\"\n", "\nXPF_UPGRADE_STATUS=" + filepath.Join(root, "var/lib/xpf/upgrade-deferred") + "\n"},
+				{"\nXPF_UPGRADE_STATUS_UNREADABLE=\"${DPKG_ROOT:-}/var/lib/xpf-state/upgrade-deferred-unreadable\"\n", "\nXPF_UPGRADE_STATUS_UNREADABLE=" + filepath.Join(root, "var/lib/xpf-state/upgrade-deferred-unreadable") + "\n"},
+				{"\nXPF_RC_REINSTALL_MARKER=\"${DPKG_ROOT:-}/var/lib/xpf/.rc-reinstall\"\n", "\nXPF_RC_REINSTALL_MARKER=" + filepath.Join(root, "var/lib/xpf/.rc-reinstall") + "\n"},
+				{"\nAPT_FLOOR_CHECK_SRC=\"${DPKG_ROOT:-}/usr/local/lib/xpf/apt-binary-floor-check\"\n", "\nAPT_FLOOR_CHECK_SRC=" + filepath.Join(root, "usr/local/lib/xpf/apt-binary-floor-check") + "\n"},
+				{"\nAPT_FLOOR_CHECK_PERSIST=\"${DPKG_ROOT:-}/var/lib/xpf/apt-binary-floor-check\"\n", "\nAPT_FLOOR_CHECK_PERSIST=" + filepath.Join(root, "var/lib/xpf/apt-binary-floor-check") + "\n"},
+				{"\nSYSTEMD_ETC_DIR=\"${DPKG_ROOT:-}/etc/systemd/system\"\n", "\nSYSTEMD_ETC_DIR=" + filepath.Join(root, "etc/systemd/system") + "\n"},
+				{"\nDSH_ENABLED_DIR=\"${DPKG_ROOT:-}/var/lib/systemd/deb-systemd-helper-enabled\"\n", "\nDSH_ENABLED_DIR=" + filepath.Join(root, "var/lib/systemd/deb-systemd-helper-enabled") + "\n"},
+				{"\nDSH_MASKED_DIR=\"${DPKG_ROOT:-}/var/lib/systemd/deb-systemd-helper-masked\"\n", "\nDSH_MASKED_DIR=" + filepath.Join(root, "var/lib/systemd/deb-systemd-helper-masked") + "\n"},
 				{"\nXPF_PROC_DIR=/proc\n", "\nXPF_PROC_DIR=" + filepath.Join(root, "proc") + "\n"},
 				{"\nXPF_SYSTEMD_SYSCTL=/usr/lib/systemd/systemd-sysctl\n", "\nXPF_SYSTEMD_SYSCTL=" + filepath.Join(root, "usr/lib/systemd/systemd-sysctl") + "\n"},
 				{"\nXPF_SYSTEMD_SYSCTL_FALLBACK=/lib/systemd/systemd-sysctl\n", "\nXPF_SYSTEMD_SYSCTL_FALLBACK=" + filepath.Join(root, "lib/systemd/systemd-sysctl") + "\n"},
-				{"CURRENT_DIR=/var/lib/xpf/versions/current", "CURRENT_DIR=" + filepath.Join(versions, "current")},
-				{"/etc/xpf/node-id", filepath.Join(etcXpf, "node-id")},
-				{"/run/xpf/upgrade.lock", filepath.Join(root, "run/xpf/upgrade.lock")},
+				{"CURRENT_DIR=\"$XPF_VERSIONS_DIR/current\"", "CURRENT_DIR=" + filepath.Join(versions, "current")},
 				{"/run/systemd/system", filepath.Join(root, "run/systemd/system")},
 			} {
 				if !strings.Contains(patched, rep[0]) {

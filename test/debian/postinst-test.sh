@@ -31,7 +31,10 @@ patched_postinst() {
       -e "s#^XPF_RUN_DIR=.*#XPF_RUN_DIR=$ROOT/run/xpf#" \
       -e "s#^XPF_VERSIONS_DIR=.*#XPF_VERSIONS_DIR=$ROOT/var/lib/xpf/versions#" \
       -e "s#^XPF_UPGRADE_STATUS=.*#XPF_UPGRADE_STATUS=$ROOT/var/lib/xpf/upgrade-deferred#" \
-      -e "s#^XPF_UPGRADE_STATUS_UNREADABLE=.*#XPF_UPGRADE_STATUS_UNREADABLE=$ROOT/var/lib/dpkg/info/xpf.upgrade-deferred-unreadable#" \
+      -e "s#^XPF_UPGRADE_STATUS_UNREADABLE=.*#XPF_UPGRADE_STATUS_UNREADABLE=$ROOT/var/lib/xpf-state/upgrade-deferred-unreadable#" \
+      -e "s#^XPF_RC_REINSTALL_MARKER=.*#XPF_RC_REINSTALL_MARKER=$ROOT/var/lib/xpf/.rc-reinstall#" \
+      -e "s#^APT_FLOOR_CHECK_SRC=.*#APT_FLOOR_CHECK_SRC=$ROOT/usr/local/lib/xpf/apt-binary-floor-check#" \
+      -e "s#^APT_FLOOR_CHECK_PERSIST=.*#APT_FLOOR_CHECK_PERSIST=$ROOT/var/lib/xpf/apt-binary-floor-check#" \
       -e "s#^XPF_PROC_DIR=.*#XPF_PROC_DIR=$ROOT/proc#" \
       -e "s#^SYSTEMD_ETC_DIR=.*#SYSTEMD_ETC_DIR=\${DPKG_ROOT:-$ROOT}/etc/systemd/system#" \
       -e "s#^DSH_ENABLED_DIR=.*#DSH_ENABLED_DIR=\${DPKG_ROOT:-$ROOT}/var/lib/systemd/deb-systemd-helper-enabled#" \
@@ -44,6 +47,8 @@ patched_postinst() {
       -e "s#/etc/xpf/node-id#$ROOT/etc/xpf/node-id#g" \
       -e "s#/etc/xpf/appliance#$ROOT/etc/xpf/appliance#g" \
       -e "s#/etc/xpf/\.configdb#$ROOT/etc/xpf/.configdb#g" \
+      -e "s#^XPF_NODE_ID_FILE=.*#XPF_NODE_ID_FILE=$ROOT/etc/xpf/node-id#" \
+      -e "s#^XPF_CONFIGDB_DIR=.*#XPF_CONFIGDB_DIR=$ROOT/etc/xpf/.configdb#" \
       -e "s#/usr/local/sbin/xpf-uefi-slots#$ROOT/usr/local/sbin/xpf-uefi-slots#g" \
       -e "s#/run/systemd/system#$ROOT/run/systemd/system#g" \
       "$POSTINST" > "$ROOT/postinst.raw"
@@ -91,7 +96,7 @@ patched_postinst() {
         echo "FAIL: patched postinst missing rewritten XPF_RUN_DIR assignment"; exit 1; }
     [ "$(grep -E '^XPF_UPGRADE_STATUS=' "$ROOT/postinst" || true)" = "XPF_UPGRADE_STATUS=$ROOT/var/lib/xpf/upgrade-deferred" ] || {
         echo "FAIL: patched postinst missing rewritten durable upgrade-status path"; exit 1; }
-    [ "$(grep -E '^XPF_UPGRADE_STATUS_UNREADABLE=' "$ROOT/postinst" || true)" = "XPF_UPGRADE_STATUS_UNREADABLE=$ROOT/var/lib/dpkg/info/xpf.upgrade-deferred-unreadable" ] || {
+    [ "$(grep -E '^XPF_UPGRADE_STATUS_UNREADABLE=' "$ROOT/postinst" || true)" = "XPF_UPGRADE_STATUS_UNREADABLE=$ROOT/var/lib/xpf-state/upgrade-deferred-unreadable" ] || {
         echo "FAIL: patched postinst missing rewritten durable unreadable-status path"; exit 1; }
     [ "$(grep -E '^XPF_VERSIONS_DIR=' "$ROOT/postinst" || true)" = "XPF_VERSIONS_DIR=$ROOT/var/lib/xpf/versions" ] || {
         echo "FAIL: patched postinst missing rewritten versions path"; exit 1; }
@@ -122,7 +127,7 @@ patched_postinst() {
         echo "FAIL: patched postinst missing rewritten XPF_CONFIGDB_DIR assignment"; exit 1; }
     grep -Fqx '            elif [ "$CLUSTER_MODE" = "clustered" ]; then' "$ROOT/postinst" || {
         echo "FAIL: patched postinst missing clustered-mode stage-only gate"; exit 1; }
-    grep -Fq "[ \"\$XPFD_PRIOR_ACTIVE\" = \"1\" ] && [ -d $ROOT/run/systemd/system ] && ! systemctl is-active --quiet xpfd" "$ROOT/postinst" || {
+    grep -Fq '[ -z "${DPKG_ROOT:-}" ] && [ "$XPFD_PRIOR_ACTIVE" = "1" ] && [ -d "$XPF_SYSTEMD_RUN_DIR" ] && ! systemctl is-active --quiet xpfd' "$ROOT/postinst" || {
         echo "FAIL: patched postinst missing prior-active-gated systemd-directory safety net"; exit 1; }
     grep -Fq "if [ -e $ROOT/etc/xpf/appliance ] || [ -d $ROOT/etc/xpf/.configdb ]; then" "$ROOT/postinst" || {
         echo "FAIL: patched postinst missing rewritten #16458 foreign-host guard"; exit 1; }
@@ -1286,7 +1291,7 @@ EOF
         export XPF_NO_POSTINST_CUT
     fi
     status_file="$ROOT/var/lib/xpf/upgrade-deferred"
-    fallback_file="$ROOT/var/lib/dpkg/info/xpf.upgrade-deferred-unreadable"
+    fallback_file="$ROOT/var/lib/xpf-state/upgrade-deferred-unreadable"
     if [ "$stage_only" = clear ]; then
         printf 'previous failure\n' > "$status_file"
     fi
@@ -2252,5 +2257,110 @@ run_scenario upgrade_unreadable_configdb_fails_closed_19402
 run_scenario upgrade_standalone_configdb_still_cuts_over_19402
 run_scenario upgrade_check_cluster_empty_stdout_fails_closed_19402
 run_scenario upgrade_absent_configdb_invokes_check_cluster_and_fails_closed_19402
+# === #20150: apt remove + apt install (rc-state reinstall) ===
+# Remove stops xpfd and deletes sbin links + live input barrier while keeping
+# versions/current at v1. Reinstalling v2 passes non-empty $2=v1 to postinst
+# configure, with .rc-reinstall set by preinst install <v1> / postrm remove.
+# Postinst must re-seed v2, restore the #10751 live input barrier, start
+# xpfd.service on v2, and clear .rc-reinstall so a later ordinary upgrade of an
+# administratively stopped daemon still stays stopped (#19531).
+scenario_remove_then_reinstall_from_rc_seeds_barriers_and_starts_new_version_20150() {
+    patched_postinst
+    mkdir -p "$ROOT/usr/local/share/xpf/staged" "$ROOT/usr/local/sbin" \
+        "$ROOT/var/lib/xpf/versions/v1" "$ROOT/var/lib/xpf/versions/v2" \
+        "$ROOT/etc/xpf" "$ROOT/run/xpf" "$ROOT/run/systemd/system" "$ROOT/bin"
+    : > "$ROOT/etc/xpf/appliance"
+    ln -sfn "v1" "$ROOT/var/lib/xpf/versions/current"
+    printf 'rc-reinstall=v1\n' > "$ROOT/var/lib/xpf/.rc-reinstall"
+
+    CALL_LOG="$ROOT/rc-reinstall-calls.log"
+    : > "$CALL_LOG"
+    for b in $BINS; do
+        printf '#!/bin/sh\necho "%s v1"\n' "$b" > "$ROOT/var/lib/xpf/versions/v1/$b"
+        chmod +x "$ROOT/var/lib/xpf/versions/v1/$b"
+        printf '#!/bin/sh\necho "%s v2"\n' "$b" > "$ROOT/usr/local/share/xpf/staged/$b"
+        chmod +x "$ROOT/usr/local/share/xpf/staged/$b"
+    done
+    cat > "$ROOT/usr/local/share/xpf/staged/xpfd" <<EOF
+#!/bin/sh
+echo "xpfd \$*" >> "$CALL_LOG"
+case "\$1" in
+    seed-runtime)
+        ln -sfn "v2" "$ROOT/var/lib/xpf/versions/current"
+        for _b in $BINS; do
+            cp "$ROOT/usr/local/share/xpf/staged/\$_b" "$ROOT/var/lib/xpf/versions/v2/\$_b"
+            ln -sfnT "$ROOT/var/lib/xpf/versions/current/\$_b" "$ROOT/usr/local/sbin/\$_b"
+        done
+        exit 0
+        ;;
+    publish-generation) exit 0 ;;
+    check-cluster) echo "standalone"; exit 0 ;;
+    version) echo "xpfd v2"; exit 0 ;;
+    *) exit 0 ;;
+esac
+EOF
+    chmod +x "$ROOT/usr/local/share/xpf/staged/xpfd"
+
+    cat > "$ROOT/bin/systemctl" <<EOF
+#!/bin/sh
+echo "systemctl \$*" >> "$CALL_LOG"
+if [ "\$1" = "is-active" ]; then
+    echo "inactive"
+    exit 3
+fi
+if [ "\$1" = "is-enabled" ]; then
+    echo "enabled"
+    exit 0
+fi
+exit 0
+EOF
+    chmod +x "$ROOT/bin/systemctl"
+
+    cat > "$ROOT/bin/deb-systemd-helper" <<EOF
+#!/bin/sh
+echo "deb-systemd-helper \$*" >> "$CALL_LOG"
+exit 0
+EOF
+    chmod +x "$ROOT/bin/deb-systemd-helper"
+
+    cat > "$ROOT/bin/deb-systemd-invoke" <<EOF
+#!/bin/sh
+echo "deb-systemd-invoke \$*" >> "$CALL_LOG"
+exit 0
+EOF
+    chmod +x "$ROOT/bin/deb-systemd-invoke"
+
+    cat > "$ROOT/bin/nft" <<EOF
+#!/bin/sh
+exit 1
+EOF
+    chmod +x "$ROOT/bin/nft"
+
+    # Step 1: rc-state reinstall (`postinst configure v1` with .rc-reinstall).
+    PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure v1 2>"$ROOT/postinst.log"
+    grep -Fq 'xpfd seed-runtime' "$CALL_LOG" || {
+        echo "FAIL(#20150): rc-state reinstall did not run seed-runtime:"; cat "$CALL_LOG"; exit 1; }
+    [ "$(readlink "$ROOT/var/lib/xpf/versions/current")" = "v2" ] || {
+        echo "FAIL(#20150): versions/current remained on pre-removal v1"; exit 1; }
+    grep -Fq 'systemctl enable --now xpf-input-closed.service' "$CALL_LOG" || {
+        echo "FAIL(#20150): rc-state reinstall did not inject #10751 live input barrier:"; cat "$CALL_LOG"; exit 1; }
+    grep -Fq 'deb-systemd-invoke start xpfd.service' "$CALL_LOG" || {
+        echo "FAIL(#20150): rc-state reinstall did not start xpfd.service:"; cat "$CALL_LOG"; exit 1; }
+    [ ! -e "$ROOT/var/lib/xpf/.rc-reinstall" ] || {
+        echo "FAIL(#20150): .rc-reinstall marker was not cleared after reinstall"; exit 1; }
+
+    # Step 2: subsequent ordinary upgrade of an administratively stopped daemon
+    # (no .rc-reinstall marker) must STILL stay stopped (#19531).
+    : > "$CALL_LOG"
+    PATH="$ROOT/bin:$PATH" "$ROOT/postinst" configure v2 2>"$ROOT/postinst-upgrade.log"
+    if grep -Fq 'deb-systemd-invoke start xpfd.service' "$CALL_LOG"; then
+        echo "FAIL(#20150): subsequent ordinary upgrade resurrected stopped daemon:"; cat "$CALL_LOG"; exit 1
+    fi
+    if grep -Fq 'xpfd seed-runtime' "$CALL_LOG"; then
+        echo "FAIL(#20150): subsequent ordinary upgrade ran seed-runtime:"; cat "$CALL_LOG"; exit 1
+    fi
+}
+
 run_scenario upgrade_check_cluster_rc3_without_prefix_fails_closed_19402
+run_scenario remove_then_reinstall_from_rc_seeds_barriers_and_starts_new_version_20150
 echo "ALL POSTINST SCENARIOS PASSED"

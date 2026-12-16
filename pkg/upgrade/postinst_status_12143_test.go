@@ -114,13 +114,64 @@ func TestBinaryUpgradeStatusAcceptsPostinstTimestampFallback12143(t *testing.T) 
 	}
 }
 
-func TestClearBinaryUpgradeStatusRemovesResolvedFailure12143(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "upgrade-deferred")
-	writeBinaryUpgradeStatus12143(t, path)
-	if err := ClearBinaryUpgradeStatus(path); err != nil {
-		t.Fatalf("ClearBinaryUpgradeStatus: %v", err)
+// #20393: the fail-closed unreadable-status marker must NOT live inside dpkg's
+// private infodb (/var/lib/dpkg/info), where dpkg reaps <pkg>.<type> files on
+// the next unpack or remove, and the Go constant must stay in parity with both
+// debian/xpf.postinst and debian/xpf.postrm.
+func TestBinaryUpgradeStatusUnreadablePathOutsideDpkgInfodb20393(t *testing.T) {
+	if strings.HasPrefix(filepath.Clean(DefaultBinaryUpgradeStatusUnreadablePath), "/var/lib/dpkg/info") {
+		t.Fatalf("DefaultBinaryUpgradeStatusUnreadablePath = %q must not live inside /var/lib/dpkg/info", DefaultBinaryUpgradeStatusUnreadablePath)
 	}
-	if got := ReadBinaryUpgradeStatus(path); got.ReadErr != nil || got.Recorded {
-		t.Errorf("status after successful cut clear = %+v, want no pending record", got)
+	if filepath.Dir(DefaultBinaryUpgradeStatusUnreadablePath) == filepath.Dir(DefaultBinaryUpgradeStatusPath) {
+		t.Fatalf("DefaultBinaryUpgradeStatusUnreadablePath (%q) should stay outside primary status dir (%q) so it remains writable when the primary status dir is unwritable",
+			DefaultBinaryUpgradeStatusUnreadablePath, filepath.Dir(DefaultBinaryUpgradeStatusPath))
+	}
+	wantLine := `XPF_UPGRADE_STATUS_UNREADABLE="${DPKG_ROOT:-}` + DefaultBinaryUpgradeStatusUnreadablePath + `"`
+	for _, script := range []string{"../../debian/xpf.postinst", "../../debian/xpf.postrm"} {
+		data, err := os.ReadFile(script)
+		if err != nil {
+			t.Fatalf("read %s: %v", script, err)
+		}
+		found := false
+		for _, line := range strings.Split(string(data), "\n") {
+			if line == wantLine {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("%s missing exact marker assignment %s", script, wantLine)
+		}
+	}
+}
+
+// #20566: ReadBinaryUpgradeStatus must honor the test seam (never consulting
+// the host marker path during tests), and ClearBinaryUpgradeStatusIfCurrent
+// must preserve the fail-closed unreadable marker rather than deleting it.
+func TestBinaryUpgradeStatusReadUsesSeamAndClearPreservesUnreadableMarker20566(t *testing.T) {
+	dir := t.TempDir()
+	statusPath := filepath.Join(dir, "upgrade-deferred")
+	markerPath := filepath.Join(dir, "upgrade-deferred-unreadable")
+
+	prevMarker := binaryUpgradeStatusUnreadablePath
+	binaryUpgradeStatusUnreadablePath = markerPath
+	t.Cleanup(func() { binaryUpgradeStatusUnreadablePath = prevMarker })
+
+	writeBinaryUpgradeStatus12143(t, statusPath)
+	if err := os.WriteFile(markerPath, []byte("status=unreadable\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := ReadBinaryUpgradeStatus(statusPath); got.ReadErr == nil || got.Recorded {
+		t.Fatalf("ReadBinaryUpgradeStatus with scratch marker = %+v, want fail-closed ReadErr", got)
+	}
+
+	fs := newFakeSystem(t, "v2")
+	r, _ := testEnv(t, fs)
+	cleared, err := r.ClearBinaryUpgradeStatusIfCurrent(statusPath, CommittedCut{version: "v2"})
+	if err == nil || cleared || !strings.Contains(err.Error(), markerPath) {
+		t.Fatalf("ClearBinaryUpgradeStatusIfCurrent = (cleared=%t, err=%v), want (false, marker error naming %s)", cleared, err, markerPath)
+	}
+	if _, statErr := os.Stat(markerPath); statErr != nil {
+		t.Fatalf("fail-closed unreadable marker was deleted: %v", statErr)
 	}
 }

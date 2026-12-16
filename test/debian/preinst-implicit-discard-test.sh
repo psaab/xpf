@@ -27,11 +27,15 @@ run() {
       -e "s#^STAGED=.*#STAGED=$ROOT/usr/local/share/xpf/staged#" \
       -e "s#^SBIN=.*#SBIN=$ROOT/usr/local/sbin#" \
       -e "s#^VERSIONS=.*#VERSIONS=$ROOT/var/lib/xpf/versions#" \
+      -e "s#^BINARY_FLOOR=.*#BINARY_FLOOR=$ROOT/var/lib/xpf/binary-floor#" \
+      -e "s#^XPF_RC_REINSTALL_MARKER=.*#XPF_RC_REINSTALL_MARKER=$ROOT/var/lib/xpf/.rc-reinstall#" \
       -e "s#mkdir -p /run/xpf#mkdir -p $ROOT/run/xpf#g" \
       -e "s#chmod 0750 /run/xpf#chmod 0750 $ROOT/run/xpf#g" \
       "$PREINST" > "$ROOT/preinst"
     chmod +x "$ROOT/preinst"
-    mkdir -p "$ROOT/usr/local/sbin" "$ROOT/usr/local/share/xpf/staged"
+    mkdir -p "$ROOT/usr/local/sbin" "$ROOT/usr/local/share/xpf/staged" "$ROOT/var/lib/dpkg"
+    : > "$ROOT/var/lib/dpkg/diversions"
+    export DPKG_ADMINDIR="$ROOT/var/lib/dpkg"
     case "$mode" in
         absent) ;;
         down)
@@ -83,6 +87,7 @@ $NEW_WARN" ;;
         echo "FAIL $name (rc=$rc want=$want)"; sed 's/^/    /' "$ROOT/out"
         FAILED=$((FAILED + 1))
     fi
+    unset DPKG_ADMINDIR || true
     rm -rf "$ROOT"
 }
 
@@ -95,11 +100,18 @@ run no_cli_proceeds 0 absent
 
 # install (fresh) never runs the gate.
 ROOT=$(mktemp -d)
-sed -e "s#^SBIN=.*#SBIN=$ROOT/sbin#" "$PREINST" > "$ROOT/preinst"
-mkdir -p "$ROOT/sbin"
+sed \
+  -e "s#^STAGED=.*#STAGED=$ROOT/usr/local/share/xpf/staged#" \
+  -e "s#^SBIN=.*#SBIN=$ROOT/sbin#" \
+  -e "s#^VERSIONS=.*#VERSIONS=$ROOT/var/lib/xpf/versions#" \
+  -e "s#^BINARY_FLOOR=.*#BINARY_FLOOR=$ROOT/var/lib/xpf/binary-floor#" \
+  -e "s#^XPF_RC_REINSTALL_MARKER=.*#XPF_RC_REINSTALL_MARKER=$ROOT/var/lib/xpf/.rc-reinstall#" \
+  "$PREINST" > "$ROOT/preinst"
+mkdir -p "$ROOT/sbin" "$ROOT/usr/local/share/xpf/staged" "$ROOT/var/lib/dpkg"
+: > "$ROOT/var/lib/dpkg/diversions"
 printf '#!/bin/sh\necho "  WARNING: x has no terminal catch-all term; xpf accepts traffic matching no term"\n' > "$ROOT/sbin/cli"
 chmod +x "$ROOT/preinst" "$ROOT/sbin/cli"
-if sh "$ROOT/preinst" install >/dev/null 2>&1; then echo "PASS install_skips_gate"; else echo "FAIL install_skips_gate"; FAILED=$((FAILED + 1)); fi
+if DPKG_ADMINDIR="$ROOT/var/lib/dpkg" sh "$ROOT/preinst" install >/dev/null 2>&1; then echo "PASS install_skips_gate"; else echo "FAIL install_skips_gate"; FAILED=$((FAILED + 1)); fi
 rm -rf "$ROOT"
 
 if [ "$FAILED" -ne 0 ]; then

@@ -33,8 +33,8 @@
 
 set -e
 
-STAGED=/usr/local/share/xpf/staged
-SBIN=/usr/local/sbin
+STAGED="${DPKG_ROOT:-}/usr/local/share/xpf/staged"
+SBIN="${DPKG_ROOT:-}/usr/local/sbin"
 # Managed-binary set (#1982). The single source of truth is the Go manifest
 # pkg/upgrade/manifest; this literal is kept self-contained on purpose (no
 # build-time sed into the tracked checkout). The drift canary
@@ -42,13 +42,16 @@ SBIN=/usr/local/sbin
 # list diverges from manifest.Names(). Edit both together.
 BINS="xpfd cli xpf-userspace-dp xpf-day0-config"
 
-XPF_RUN_DIR=/run/xpf
-XPF_NODE_ID_FILE=/etc/xpf/node-id
-XPF_CONFIGDB_DIR=/etc/xpf/.configdb
+XPF_RUN_DIR="${DPKG_ROOT:-}/run/xpf"
+XPF_NODE_ID_FILE="${DPKG_ROOT:-}/etc/xpf/node-id"
+XPF_CONFIGDB_DIR="${DPKG_ROOT:-}/etc/xpf/.configdb"
 
-XPF_VERSIONS_DIR=/var/lib/xpf/versions
-XPF_UPGRADE_STATUS=/var/lib/xpf/upgrade-deferred
-XPF_UPGRADE_STATUS_UNREADABLE=/var/lib/dpkg/info/xpf.upgrade-deferred-unreadable
+XPF_VERSIONS_DIR="${DPKG_ROOT:-}/var/lib/xpf/versions"
+XPF_UPGRADE_STATUS="${DPKG_ROOT:-}/var/lib/xpf/upgrade-deferred"
+XPF_UPGRADE_STATUS_UNREADABLE="${DPKG_ROOT:-}/var/lib/xpf-state/upgrade-deferred-unreadable"
+XPF_RC_REINSTALL_MARKER="${DPKG_ROOT:-}/var/lib/xpf/.rc-reinstall"
+APT_FLOOR_CHECK_SRC="${DPKG_ROOT:-}/usr/local/lib/xpf/apt-binary-floor-check"
+APT_FLOOR_CHECK_PERSIST="${DPKG_ROOT:-}/var/lib/xpf/apt-binary-floor-check"
 XPF_PROC_DIR=/proc
 XPF_SYSTEMD_RUN_DIR=/run/systemd/system
 SYSTEMD_ETC_DIR="${DPKG_ROOT:-}/etc/systemd/system"
@@ -258,9 +261,11 @@ record_upgrade_failure() {
         echo "xpf: WARNING upgrade status is present but directory sync failed; durability across a crash is uncertain" >&2
         return 0
     fi
-    if rm -f "$XPF_UPGRADE_STATUS_UNREADABLE" 2>/dev/null; then
-        sync -f "$(dirname "$XPF_UPGRADE_STATUS_UNREADABLE")" 2>/dev/null || \
-            echo "xpf: WARNING could not sync removal of unreadable-status marker" >&2
+    if [ -e "$XPF_UPGRADE_STATUS_UNREADABLE" ] || [ -L "$XPF_UPGRADE_STATUS_UNREADABLE" ]; then
+        if rm -f "$XPF_UPGRADE_STATUS_UNREADABLE" 2>/dev/null; then
+            sync -f "$(dirname "$XPF_UPGRADE_STATUS_UNREADABLE")" 2>/dev/null || \
+                echo "xpf: WARNING could not sync removal of unreadable-status marker" >&2
+        fi
     fi
 }
 
@@ -312,13 +317,23 @@ clear_upgrade_failure() {
 sbin_link_is_owned() {
     [ -L "$SBIN/$1" ] || return 1
     _own_existing=$(readlink "$SBIN/$1" 2>/dev/null || true)
-    [ "$_own_existing" = "$STAGED/$1" ] || [ "$_own_existing" = "$XPF_VERSIONS_DIR/current/$1" ]
+    if [ "$_own_existing" = "$STAGED/$1" ] || [ "$_own_existing" = "$XPF_VERSIONS_DIR/current/$1" ]; then
+        return 0
+    fi
+    if [ -n "${DPKG_ROOT:-}" ]; then
+        [ "$_own_existing" = "/usr/local/share/xpf/staged/$1" ] || [ "$_own_existing" = "/var/lib/xpf/versions/current/$1" ]
+        return $?
+    fi
+    return 1
 }
 
 establish_sbin_link() {
     _b="$1"
     _link="$SBIN/$_b"
     _target="$STAGED/$_b"
+    if [ -n "${DPKG_ROOT:-}" ]; then
+        _target="/usr/local/share/xpf/staged/$_b"
+    fi
     if [ -L "$_link" ]; then
         if sbin_link_is_owned "$_b"; then
             : # our own link from a prior attempt; recreated below
@@ -404,10 +419,35 @@ prepare_boot_fence_requires_restore() {
     rmdir "$(dirname "$_link_state")" 2>/dev/null || true
 }
 
+# #20151: maintain a copy of the APT binary-floor hook helper outside dpkg's
+# file list (/var/lib/xpf/apt-binary-floor-check) so a refused raw-dpkg replay
+# of a pre-floor .deb (or rc-state remove) that deletes the package-payload
+# helper under /usr/local/lib/xpf cannot make 90xpf-binary-floor a silent no-op.
+sync_persistent_apt_floor_check() {
+    if [ -f "$APT_FLOOR_CHECK_SRC" ] && [ -x "$APT_FLOOR_CHECK_SRC" ]; then
+        mkdir -p "$(dirname "$APT_FLOOR_CHECK_PERSIST")" 2>/dev/null || true
+        if cp -f "$APT_FLOOR_CHECK_SRC" "$APT_FLOOR_CHECK_PERSIST.tmp.$$" 2>/dev/null && \
+           chmod 0755 "$APT_FLOOR_CHECK_PERSIST.tmp.$$" 2>/dev/null && \
+           mv -f "$APT_FLOOR_CHECK_PERSIST.tmp.$$" "$APT_FLOOR_CHECK_PERSIST" 2>/dev/null; then
+            :
+        else
+            rm -f "$APT_FLOOR_CHECK_PERSIST.tmp.$$" 2>/dev/null || true
+        fi
+    fi
+}
+
 case "$1" in
     configure)
+        sync_persistent_apt_floor_check
         # $2 is the previously-configured version, empty on first install.
-        if [ -z "$2" ]; then
+        # #20150: reinstall from config-files (rc) state (after `apt remove`,
+        # without purge) passes non-empty $2 matching the pre-removal version
+        # while prerm/postrm stopped xpfd and removed its live barrier and sbin
+        # links. preinst install <old> and postrm remove write
+        # $XPF_RC_REINSTALL_MARKER so rc-state reinstall takes the same
+        # seed/barrier/start path instead of treating the remove-stopped daemon
+        # as an administratively stopped in-place upgrade.
+        if [ -z "$2" ] || [ -f "$XPF_RC_REINSTALL_MARKER" ]; then
             # === #1964 first-install seed (mechanism A) ===
             #
             # Seed the versioned runtime layout BEFORE the debhelper-
@@ -435,6 +475,9 @@ case "$1" in
                 establish_sbin_link "$b"
             done
 
+            if [ -n "${DPKG_ROOT:-}" ]; then
+                echo "xpf: DPKG_ROOT is set — skipping live seed-runtime, input barrier, and service start" >&2
+            else
             if "$STAGED/xpfd" seed-runtime; then
                 :
             else
@@ -591,6 +634,8 @@ case "$1" in
                     deb-systemd-invoke start 'xpfd.service' >/dev/null || true
                 fi
             fi
+            fi
+            rm -f "$XPF_RC_REINSTALL_MARKER"
         else
             # Upgrade: do NOT touch the live symlinks. Only recover one that
             # is COMPLETELY absent (not even a broken symlink); never repoint
@@ -620,7 +665,11 @@ case "$1" in
             # fix prevents. On a legacy/never-seeded host (no versions/current)
             # all absent links are likewise left for the preinst migration +
             # the cut to establish, never pointed direct to staged here.
-            CURRENT_DIR=/var/lib/xpf/versions/current
+            CURRENT_DIR="$XPF_VERSIONS_DIR/current"
+            _current_link_base="$CURRENT_DIR"
+            if [ -n "${DPKG_ROOT:-}" ]; then
+                _current_link_base="/var/lib/xpf/versions/current"
+            fi
             for b in $BINS; do
                 if [ ! -e "$SBIN/$b" ] && [ ! -L "$SBIN/$b" ]; then
                     if [ -e "$CURRENT_DIR/$b" ]; then
@@ -628,7 +677,7 @@ case "$1" in
                         # ln -sfnT replaces a pre-existing symlink atomically
                         # and FAILS (under set -e) rather than nesting a link
                         # INSIDE a real directory at the link path.
-                        ln -sfnT "$CURRENT_DIR/$b" "$SBIN/$b"
+                        ln -sfnT "$_current_link_base/$b" "$SBIN/$b"
                     else
                         echo "xpf: sbin link $b absent and no" \
                              "$CURRENT_DIR/$b yet — leaving absent until the" \
@@ -638,6 +687,9 @@ case "$1" in
                 fi
             done
 
+            if [ -n "${DPKG_ROOT:-}" ]; then
+                echo "xpf: DPKG_ROOT is set — staged only; publish and cut over inside the target root" >&2
+            else
             # === #1981 Option B: PUBLISH the staged generation BEFORE the cut.
             #
             # dpkg has finished unpacking staged/ (Debian Policy 6.7: postinst
@@ -765,14 +817,14 @@ case "$1" in
                 echo "xpf: xpfd.service is not active (active=$XPFD_ACTIVE_STATE," \
                      "enabled=$XPFD_ENABLED_STATE) — staged only; not starting an" \
                      "administratively stopped/disabled daemon; cut over with: xpfd upgrade" >&2
-            elif ! flock -n /run/xpf/upgrade.lock true 2>/dev/null && [ -e /run/xpf/upgrade.lock ]; then
+            elif ! flock -n "$XPF_RUN_DIR/upgrade.lock" true 2>/dev/null && [ -e "$XPF_RUN_DIR/upgrade.lock" ]; then
                 # Another mutator acquired the host-wide lock after preinst.
                 # Do not race it or fail dpkg: persist the skew and leave the
                 # operator the correct recovery command.
                 record_upgrade_failure cut-deferred "$CUT_HINT"
                 echo "xpf: another upgrade is in progress — staged only;" \
                      "run '$CUT_HINT' after it completes." >&2
-                cat /run/xpf/upgrade.lock 2>/dev/null >&2 || true
+                cat "$XPF_RUN_DIR/upgrade.lock" 2>/dev/null >&2 || true
             else
                 echo "xpf: standalone node — performing verified in-place cut-over" >&2
                 # Run the staged binary's upgrade subcommand: it copies
@@ -805,8 +857,8 @@ case "$1" in
                 elif [ "$cut_rc" -ne 0 ]; then
                     echo "xpf: WARNING in-place cut-over did not complete." >&2
                     # Record every failed cut, not only lock contention.
-                    if [ -e /run/xpf/upgrade.lock ] && \
-                       ! flock -n /run/xpf/upgrade.lock true 2>/dev/null; then
+                    if [ -e "$XPF_RUN_DIR/upgrade.lock" ] && \
+                       ! flock -n "$XPF_RUN_DIR/upgrade.lock" true 2>/dev/null; then
                         record_upgrade_failure cut-deferred "$CUT_HINT"
                         echo "xpf: another upgrade is in progress — staged only;" \
                              "run '$CUT_HINT' after it completes." >&2
@@ -826,7 +878,7 @@ case "$1" in
                     # Boot-guard the systemctl calls (#1965): in a
                     # non-booted env (docker/chroot/bake) systemctl exits
                     # non-zero and, under set -e, would fail the postinst.
-                    if [ "$XPFD_PRIOR_ACTIVE" = "1" ] && [ -d /run/systemd/system ] && ! systemctl is-active --quiet xpfd; then
+                    if [ -z "${DPKG_ROOT:-}" ] && [ "$XPFD_PRIOR_ACTIVE" = "1" ] && [ -d "$XPF_SYSTEMD_RUN_DIR" ] && ! systemctl is-active --quiet xpfd; then
                         ensure_legacy_boot_gate_compat_dropin reload
                         echo "xpf: unit not active after a failed cut-over; restarting" >&2
                         systemctl start xpfd 2>/dev/null || \
@@ -849,6 +901,7 @@ case "$1" in
                 fi
             fi
             ensure_legacy_boot_gate_compat_dropin
+            fi
         fi
         # #19210: on a live booted systemd box where xpf's slow-path TUN
         # devices already exist (including clustered stage-only upgrades that
@@ -858,7 +911,7 @@ case "$1" in
         # the per-TUN sysctl paths under $XPF_PROC_DIR so foreign,
         # never-committed hosts and chroots/bakes (even those bind-mounting
         # host /proc) are a no-op (#10733/#16455).
-        if [ -d "$XPF_SYSTEMD_RUN_DIR" ] && \
+        if [ -z "${DPKG_ROOT:-}" ] && [ -d "$XPF_SYSTEMD_RUN_DIR" ] && \
            { [ -e "$XPF_PROC_DIR/sys/net/ipv4/conf/xpf-usp0/rp_filter" ] || \
              [ -e "$XPF_PROC_DIR/sys/net/ipv4/conf/xpf-usp1/rp_filter" ] || \
              [ -e "$XPF_PROC_DIR/sys/net/ipv4/conf/xpf-usp2/rp_filter" ]; }; then
@@ -898,11 +951,24 @@ case "$1" in
         # path. An empty override is ignored (falls back to the default)
         # so a stray empty env var cannot disable the refresh.
         UEFI_SLOTS_BIN="${XPF_UEFI_SLOTS_BIN:-/usr/local/sbin/xpf-uefi-slots}"
-        if [ -x "$UEFI_SLOTS_BIN" ]; then
+        if { [ -z "${DPKG_ROOT:-}" ] || [ -n "${XPF_UEFI_SLOTS_BIN:-}" ]; } && [ -x "$UEFI_SLOTS_BIN" ]; then
             "$UEFI_SLOTS_BIN" --sync-only || true
         fi
         ;;
-    abort-upgrade|abort-remove|abort-deconfigure)
+    abort-upgrade)
+        # #20151: if a failed downgrade unwinds back to this package, lift any
+        # xpf-binary-floor-guard quarantine diversion installed during the
+        # aborted transaction so this healthy >= floor package is not left
+        # diverted.
+        if command -v dpkg-divert >/dev/null 2>&1; then
+            if dpkg-divert --listpackage /usr/local/share/xpf/staged/xpfd 2>/dev/null | grep -qx 'xpf-binary-floor-guard'; then
+                dpkg-divert --package xpf-binary-floor-guard \
+                    --no-rename --remove /usr/local/share/xpf/staged/xpfd >/dev/null 2>&1 || true
+            fi
+        fi
+        rm -f "$STAGED/xpfd.below-floor-quarantined"
+        ;;
+    abort-remove|abort-deconfigure)
         ;;
     *)
         echo "postinst called with unknown argument \`$1'" >&2

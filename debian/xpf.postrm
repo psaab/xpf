@@ -61,19 +61,21 @@
 set -e
 
 STAGED="${DPKG_ROOT:-}/usr/local/share/xpf/staged"
-SBIN=/usr/local/sbin
-VERSIONS=/var/lib/xpf/versions
+SBIN="${DPKG_ROOT:-}/usr/local/sbin"
+VERSIONS="${DPKG_ROOT:-}/var/lib/xpf/versions"
 CURRENT="$VERSIONS/current"
 # #1981 Option B staged-generation root: maintainer-script-managed runtime
 # state (a sibling of versions/), NEVER a dpkg payload file — so dpkg never
 # removes it. We must remove it on purge (else an orphan dir survives, a Policy
 # violation) and on a pre-B downgrade (the old postrm never learns about it).
-STAGED_GEN=/var/lib/xpf/staged-gen
+STAGED_GEN="${DPKG_ROOT:-}/var/lib/xpf/staged-gen"
 BINARY_FLOOR="${DPKG_ROOT:-}/var/lib/xpf/binary-floor"
-KERNEL_FLOOR=/var/lib/xpf/kernel-floor
-XPF_UPGRADE_STATUS=/var/lib/xpf/upgrade-deferred
-XPF_UPGRADE_STATUS_UNREADABLE=/var/lib/dpkg/info/xpf.upgrade-deferred-unreadable
-DROPIN=/etc/systemd/system/xpfd.service.d/10-xpf-version.conf
+KERNEL_FLOOR="${DPKG_ROOT:-}/var/lib/xpf/kernel-floor"
+XPF_UPGRADE_STATUS="${DPKG_ROOT:-}/var/lib/xpf/upgrade-deferred"
+XPF_UPGRADE_STATUS_UNREADABLE="${DPKG_ROOT:-}/var/lib/xpf-state/upgrade-deferred-unreadable"
+XPF_RC_REINSTALL_MARKER="${DPKG_ROOT:-}/var/lib/xpf/.rc-reinstall"
+APT_FLOOR_CHECK_PERSIST="${DPKG_ROOT:-}/var/lib/xpf/apt-binary-floor-check"
+DROPIN="${DPKG_ROOT:-}/etc/systemd/system/xpfd.service.d/10-xpf-version.conf"
 # #10758/#10751 legacy Requires-link cleanup. Both boot-fence units use
 # RequiredBy=systemd-networkd.service, creating links under /etc/systemd.
 # Their Requires edges propagate a generated prerm stop to networkd, and
@@ -90,7 +92,7 @@ INPUT_CLOSED_XPFD_REQUIRES_LINK="$SYSTEMD_ETC_DIR/xpfd.service.requires/xpf-inpu
 # completed first handoff (daemon/input_barrier_gate_10751.go). A
 # purge+reinstall in one boot would otherwise see a previous daemon's marker
 # and skip the fresh-install barrier injection.
-EARLY_INPUT_HANDOFF_MARKER=/run/xpf/early-input-handoff.done
+EARLY_INPUT_HANDOFF_MARKER="${DPKG_ROOT:-}/run/xpf/early-input-handoff.done"
 # apt source that the Tailscale-style install.sh writes (#1924, H-16). It is
 # NOT a dpkg payload file (install.sh writes it, not the package), so dpkg
 # never removes it — but its Signed-By keyring IS package payload
@@ -98,13 +100,13 @@ EARLY_INPUT_HANDOFF_MARKER=/run/xpf/early-input-handoff.done
 # and would leave this source pointing at a now-missing keyring, breaking every
 # later `apt update`. We purge it here, but ONLY if WE wrote it (its marker
 # comment is present) so an operator-authored source is never touched.
-XPF_APT_SRC=/etc/apt/sources.list.d/xpf.sources
+XPF_APT_SRC="${DPKG_ROOT:-}/etc/apt/sources.list.d/xpf.sources"
 XPF_APT_SRC_MARKER="Managed by install.sh"
 
 # Persistent channel preference written by install.sh (#11133), not a package
 # payload file. Remove it with the installer-owned source on remove/purge, but
 # only when its exact marker is present.
-XPF_APT_PREF=/etc/apt/preferences.d/xpf-channel.pref
+XPF_APT_PREF="${DPKG_ROOT:-}/etc/apt/preferences.d/xpf-channel.pref"
 XPF_APT_PREF_MARKER="# xpf appliance channel pin; Managed by install.sh (#11133)"
 
 # #1985 hardened-layout version floor. This is the first package whose postrm
@@ -169,9 +171,12 @@ TRANSIT_IPV6_SYSCTL=/proc/sys/net/ipv6/conf/all/forwarding
 # runtime state under /var/lib/xpf (NOT /etc/xpf, which postrm never
 # touches). Absent on a never-owned host: xpf never wrote the sysctls there
 # and removal must not write them either (#10733 contract).
-TRANSIT_OWNED_FILE=/var/lib/xpf/transit-gate-owned
+TRANSIT_OWNED_FILE="${DPKG_ROOT:-}/var/lib/xpf/transit-gate-owned"
 
 cleanup_transit_state() {
+    # #20567: under chrootless dpkg (DPKG_ROOT non-empty), never execute target
+    # binaries or mutate host nftables/procfs sysctls.
+    [ -z "${DPKG_ROOT:-}" ] || return 0
     # Keep the removal commands before unlinking /usr/local/sbin/xpfd: the
     # versioned runtime remains available until the purge tree cleanup below.
     # Only invoke a package-owned link; an operator-repointed xpfd is not ours.
@@ -251,8 +256,13 @@ link_is_owned() {
     _t=$(readlink "$1" 2>/dev/null || true)
     case "$_t" in
         "$STAGED"/*|"$CURRENT"/*) return 0 ;;
-        *) return 1 ;;
     esac
+    if [ -n "${DPKG_ROOT:-}" ]; then
+        case "$_t" in
+            /usr/local/share/xpf/staged/*|/var/lib/xpf/versions/current/*) return 0 ;;
+        esac
+    fi
+    return 1
 }
 
 # remove_owned_sbin_links removes each sbin link we own.
@@ -303,7 +313,7 @@ remove_runtime_dropin() {
     # Boot-guard the daemon-reload: in a non-booted env (docker/chroot/bake)
     # systemctl exits non-zero and, under set -e, would fail the maintainer
     # script — guard on /run/systemd/system.
-    if [ -d /run/systemd/system ]; then
+    if [ -z "${DPKG_ROOT:-}" ] && [ -d /run/systemd/system ]; then
         systemctl daemon-reload 2>/dev/null || true
     fi
 }
@@ -386,10 +396,14 @@ remove_legacy_barrier_requires_links() {
 # (atomic). It SKIPS a foreign/operator-repointed link (Codex) — a downgrade
 # must not clobber an operator's custom target.
 repoint_owned_sbin_to_staged() {
+    _staged_target="$STAGED"
+    if [ -n "${DPKG_ROOT:-}" ]; then
+        _staged_target="/usr/local/share/xpf/staged"
+    fi
     for b in $BINS; do
         link="$SBIN/$b"
         if link_is_owned "$link"; then
-            atomic_symlink "$link" "$STAGED/$b"
+            atomic_symlink "$link" "$_staged_target/$b"
         else
             echo "xpf: leaving non-package sbin link $link untouched on downgrade" >&2
         fi
@@ -618,6 +632,30 @@ disarm_below_floor_staged() {
     for _b in $BINS; do
         rm -f "$STAGED/$_b"
     done
+    # #20151: a raw `dpkg -i` of a pre-#19395 .deb swallows old-prerm/old-postrm
+    # exit 1 via Policy §6.6 failed-upgrade, replacing this package's maintainer
+    # scripts with the pre-floor scripts. Install a dpkg-divert owned by
+    # synthetic package `xpf-binary-floor-guard` so any subsequent raw-dpkg
+    # replay of a pre-floor .deb unpacks staged/xpfd to the quarantined name
+    # instead of $STAGED/xpfd, preventing publish/cut across unlimited replays.
+    # An authorized package (>= floor or XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1)
+    # lifts the diversion in preinst before unpack; purge lifts it too.
+    if command -v dpkg-divert >/dev/null 2>&1; then
+        dpkg-divert --package xpf-binary-floor-guard \
+            --divert /usr/local/share/xpf/staged/xpfd.below-floor-quarantined \
+            --no-rename --add /usr/local/share/xpf/staged/xpfd >/dev/null 2>&1 || true
+        echo "xpf: installed persistent binary-floor quarantine diversion (xpf-binary-floor-guard) on /usr/local/share/xpf/staged/xpfd; installing a package >= floor lifts it automatically, or clear manually after purge/override with: dpkg-divert --package xpf-binary-floor-guard --no-rename --remove /usr/local/share/xpf/staged/xpfd" >&2
+    fi
+}
+
+clear_binary_floor_diversion() {
+    if command -v dpkg-divert >/dev/null 2>&1; then
+        if dpkg-divert --listpackage /usr/local/share/xpf/staged/xpfd 2>/dev/null | grep -qx 'xpf-binary-floor-guard'; then
+            dpkg-divert --package xpf-binary-floor-guard \
+                --no-rename --remove /usr/local/share/xpf/staged/xpfd >/dev/null 2>&1 || true
+        fi
+    fi
+    rm -f "$STAGED/xpfd.below-floor-quarantined"
 }
 
 case "$1" in
@@ -642,6 +680,15 @@ case "$1" in
         # untouched.
         remove_install_sh_apt_source
         remove_install_sh_apt_pin
+        if [ "$1" = "remove" ]; then
+            # #20150: record that xpf entered config-files (rc) state via
+            # remove so a subsequent `apt install` (postinst configure <old>)
+            # re-seeds the new version, restores the #10751 live input barrier,
+            # and starts xpfd.service instead of treating the remove-stopped
+            # daemon as an administratively stopped in-place upgrade.
+            mkdir -p "$(dirname "$XPF_RC_REINSTALL_MARKER")" 2>/dev/null || true
+            printf 'removed\n' > "$XPF_RC_REINSTALL_MARKER" 2>/dev/null || true
+        fi
         if [ "$1" = "purge" ]; then
             # versions/, staged-gen/, channel floors and postinst status files
             # are package-derived runtime artifacts, not operator configuration.
@@ -651,6 +698,10 @@ case "$1" in
             rm -f "$BINARY_FLOOR" "$KERNEL_FLOOR"
             rm -f "$XPF_UPGRADE_STATUS" "$XPF_UPGRADE_STATUS".*
             rm -f "$XPF_UPGRADE_STATUS_UNREADABLE"
+            rmdir "$(dirname "$XPF_UPGRADE_STATUS_UNREADABLE")" 2>/dev/null || true
+            rm -f "$XPF_RC_REINSTALL_MARKER"
+            rm -f "$APT_FLOOR_CHECK_PERSIST"
+            clear_binary_floor_diversion
             # #14620: the transit ownership record is package-derived
             # runtime state; purge consumes it (after the restore above).
             rm -f "$TRANSIT_OWNED_FILE"

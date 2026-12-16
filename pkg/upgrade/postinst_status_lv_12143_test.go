@@ -466,26 +466,47 @@ func TestClearPreQuarantineRaceRestoresNewerRecord12143(t *testing.T) {
 }
 
 // TestClearRechecksUnreadableMarkerBeforeQuarantine12143 pins the MINOR-B
-// re-check: a marker installed between the gate read and the locked re-read
+// re-check inside clearBinaryUpgradeStatusIfUnchanged: a marker installed
+// AFTER the gate read (ReadBinaryUpgradeStatus) and BEFORE the locked re-read
 // must fail the clear with the marker error and retain the record. Kills the
-// MB0 mutant (re-check deleted). The seam redirects only the re-check: the
-// gate read (ReadBinaryUpgradeStatus) stays on the production constant, so a
-// scratch marker installed before the call is invisible to the gate and
-// visible to the re-check, deterministically (no hook: the pre-quarantine
-// hook fires after the re-check).
+// MB0 mutant (deleting the re-check in clearBinaryUpgradeStatusIfUnchanged):
+// ReadBinaryUpgradeStatus captures expected while the scratch marker is absent,
+// then the marker is installed before clearBinaryUpgradeStatusIfUnchanged runs
+// directly, guaranteeing the test reaches the locked re-check rather than
+// short-circuiting on the outer gate read.
 func TestClearRechecksUnreadableMarkerBeforeQuarantine12143(t *testing.T) {
-	r, cfg, s := statusProcessEnv12143(t, "2.0.0")
-	seedInitialCurrent(t, r, cfg, "1.0.0")
-	if err := r.Run(Options{}); err != nil {
-		t.Fatalf("initial cut: %v", err)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "upgrade-deferred")
+	writePendingVersionStatus12143(t, path, "3.0.0", "2.0.0")
+	marker := filepath.Join(dir, "upgrade-deferred-unreadable")
+	previousPath := binaryUpgradeStatusUnreadablePath
+	binaryUpgradeStatusUnreadablePath = marker
+	t.Cleanup(func() { binaryUpgradeStatusUnreadablePath = previousPath })
+
+	expected := ReadBinaryUpgradeStatus(path)
+	if expected.ReadErr != nil || !expected.Recorded {
+		t.Fatalf("pending status before clear = %+v", expected)
 	}
-	stageStatusVersion12143(t, cfg, "4.0.0")
-	s.stagedVersion = "4.0.0"
-	publishStagedGen(t, r)
-	if err := r.Run(Options{}); err != nil {
-		t.Fatalf("healthy 4.0.0 cut: %v", err)
+	// Install the marker AFTER the gate read (simulating a writer failure
+	// between ReadBinaryUpgradeStatus and clearBinaryUpgradeStatusIfUnchanged).
+	if err := os.WriteFile(marker, []byte("unpersisted 5.0.0"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	proof := r.LastCommittedCut()
+	cleared, err := clearBinaryUpgradeStatusIfUnchanged(path, expected)
+	if err == nil || cleared || !strings.Contains(err.Error(), marker) {
+		t.Fatalf("marker re-check: cleared=%t err=%v; want (false, marker error)", cleared, err)
+	}
+	after := readBinaryUpgradeStatus(path, "")
+	if after.ReadErr != nil || !after.Recorded || after.StagedVersion != "3.0.0" {
+		t.Fatalf("marker re-check: after=%+v; want the 3.0.0 record retained", after)
+	}
+}
+
+// TestClearRecheckMarkerStatErrorFailsClosed12143 pins the re-check's
+// non-ENOENT branch inside clearBinaryUpgradeStatusIfUnchanged: a marker stat
+// error occurring after the gate read must fail the clear closed and retain
+// the record (kills ERR0: stat error treated as "no marker").
+func TestClearRecheckMarkerStatErrorFailsClosed12143(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "upgrade-deferred")
 	writePendingVersionStatus12143(t, path, "3.0.0", "2.0.0")
@@ -493,53 +514,15 @@ func TestClearRechecksUnreadableMarkerBeforeQuarantine12143(t *testing.T) {
 	if expected.ReadErr != nil || !expected.Recorded {
 		t.Fatalf("pending status before clear = %+v", expected)
 	}
-	marker := filepath.Join(dir, "upgrade-deferred-unreadable")
-	previousPath := binaryUpgradeStatusUnreadablePath
-	binaryUpgradeStatusUnreadablePath = marker
-	t.Cleanup(func() { binaryUpgradeStatusUnreadablePath = previousPath })
-	// Install the marker AFTER the expected-read (simulating a writer
-	// failure between the gate read and the locked re-read) but BEFORE the
-	// clear runs: the re-check inside the clear must observe it.
-	if err := os.WriteFile(marker, []byte("unpersisted 5.0.0"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cleared, err := r.ClearBinaryUpgradeStatusIfCurrent(path, proof)
-	if err == nil || cleared || !strings.Contains(err.Error(), marker) {
-		t.Fatalf("marker re-check: cleared=%t err=%v; want (false, marker error)", cleared, err)
-	}
-	after := ReadBinaryUpgradeStatus(path)
-	if after.ReadErr != nil || !after.Recorded || after.StagedVersion != "3.0.0" {
-		t.Fatalf("marker re-check: after=%+v; want the 3.0.0 record retained", after)
-	}
-}
-
-// TestClearRecheckMarkerStatErrorFailsClosed12143 pins the re-check's
-// non-ENOENT branch: a marker stat error must fail the clear closed and
-// retain the record (kills ERR0: stat error treated as "no marker").
-func TestClearRecheckMarkerStatErrorFailsClosed12143(t *testing.T) {
-	r, cfg, s := statusProcessEnv12143(t, "2.0.0")
-	seedInitialCurrent(t, r, cfg, "1.0.0")
-	if err := r.Run(Options{}); err != nil {
-		t.Fatalf("initial cut: %v", err)
-	}
-	stageStatusVersion12143(t, cfg, "4.0.0")
-	s.stagedVersion = "4.0.0"
-	publishStagedGen(t, r)
-	if err := r.Run(Options{}); err != nil {
-		t.Fatalf("healthy 4.0.0 cut: %v", err)
-	}
-	proof := r.LastCommittedCut()
-	path := filepath.Join(t.TempDir(), "upgrade-deferred")
-	writePendingVersionStatus12143(t, path, "3.0.0", "2.0.0")
 	previousPath := binaryUpgradeStatusUnreadablePath
 	// ENOTDIR: the marker's parent is the regular status file.
 	binaryUpgradeStatusUnreadablePath = filepath.Join(path, "marker")
 	t.Cleanup(func() { binaryUpgradeStatusUnreadablePath = previousPath })
-	cleared, err := r.ClearBinaryUpgradeStatusIfCurrent(path, proof)
+	cleared, err := clearBinaryUpgradeStatusIfUnchanged(path, expected)
 	if cleared || !errors.Is(err, syscall.ENOTDIR) {
 		t.Fatalf("marker stat error: cleared=%t err=%v; want (false, ENOTDIR)", cleared, err)
 	}
-	after := ReadBinaryUpgradeStatus(path)
+	after := readBinaryUpgradeStatus(path, "")
 	if after.ReadErr != nil || !after.Recorded || after.StagedVersion != "3.0.0" {
 		t.Fatalf("marker stat error: after=%+v; want the 3.0.0 record retained", after)
 	}
