@@ -230,9 +230,9 @@ func (c *xpfCollector) emitCoSQueueTelemetry(
 		c.emitConstMetric(ch, c.cosDrainInvocationsTotal,
 			prometheus.CounterValue, float64(queue.DrainInvocations), ifindexLabel, queueLabel)
 		c.emitConstMetric(ch, c.cosOwnerPPS,
-			prometheus.GaugeValue, float64(queue.OwnerPPS), ifindexLabel, queueLabel)
+			prometheus.CounterValue, float64(queue.OwnerPPS), ifindexLabel, queueLabel)
 		c.emitConstMetric(ch, c.cosPeerPPS,
-			prometheus.GaugeValue, float64(queue.PeerPPS), ifindexLabel, queueLabel)
+			prometheus.CounterValue, float64(queue.PeerPPS), ifindexLabel, queueLabel)
 	}
 	if metrics&cosDrainPhaseMetric != 0 {
 		c.emitConstMetric(ch, c.cosDrainGuaranteeSentBytes,

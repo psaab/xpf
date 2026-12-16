@@ -8,9 +8,9 @@ func (c *xpfCollector) initCoSDescriptors() {
 	//   queue_id:     CoS queue id 0-255
 	//   bucket_hi_ns: upper bound of the histogram bucket (ns),
 	//                 formatted as the power-of-two.
-	// The histogram metrics are counters (monotonic bucket counts
-	// in the Rust dataplane); owner/peer pps are gauges since the
-	// Rust side re-uses them across the window.
+	// The histogram metrics and owner/peer packet totals are monotonic counters
+	// in the Rust dataplane (reset only on binding/dataplane rebuild; use
+	// rate() for packets-per-second, #20442).
 	c.cosDrainLatencyBucket = prometheus.NewDesc(
 		"xpf_cos_drain_latency_ns_bucket",
 		"CoS owner-drain latency histogram — power-of-two ns buckets (#709).",
@@ -27,13 +27,13 @@ func (c *xpfCollector) initCoSDescriptors() {
 		[]string{"ifindex", "queue_id", "bucket_hi_ns"}, nil,
 	)
 	c.cosOwnerPPS = prometheus.NewDesc(
-		"xpf_cos_owner_pps",
-		"CoS owner-local pps (window accumulator, cleared by operator) (#709).",
+		"xpf_cos_owner_packets_total",
+		"Cumulative owner-local packets drained per (ifindex, queue_id) since binding build; compute rate() for pps (#709, #20442).",
 		[]string{"ifindex", "queue_id"}, nil,
 	)
 	c.cosPeerPPS = prometheus.NewDesc(
-		"xpf_cos_peer_pps",
-		"CoS peer-redirected pps (window accumulator, cleared by operator) (#709).",
+		"xpf_cos_peer_packets_total",
+		"Cumulative peer-redirected packets drained per (ifindex, queue_id) since binding build; compute rate() for pps (#709, #20442).",
 		[]string{"ifindex", "queue_id"}, nil,
 	)
 	c.cosDrainGuaranteeSentBytes = prometheus.NewDesc(

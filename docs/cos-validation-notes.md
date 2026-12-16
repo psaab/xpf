@@ -563,12 +563,13 @@ Field meanings (from `BindingLiveState` in `userspace-dp/src/afxdp/umem.rs`):
   peer workers use to deliver packets to the owner). Sampled 1-in-256
   on each producer to keep the common case allocation- and
   timer-free.
-- `owner_pps` — packets the owner sourced itself on the window
-  (accumulator, cleared by
-  `clear statistics class-of-service`).
-- `peer_pps` — packets peer workers redirected into the owner's
-  MPSC inbox on the same window. Ratio tells the operator whether
-  the owner is sourcing the bulk of the work itself or acting
+- `owner_pps` — cumulative packets the owner sourced itself since
+  binding build (monotonic counter; subtract two snapshots to compute
+  a window packet rate — CoS statistics clear is not implemented).
+- `peer_pps` — cumulative packets peer workers redirected into the
+  owner's MPSC inbox since binding build (monotonic counter; subtract
+  two snapshots for a window rate). The ratio tells the operator
+  whether the owner is sourcing the bulk of the work itself or acting
   mostly as a fan-in point for peer redirects.
 
 ### What the shape means for #709
@@ -615,8 +616,8 @@ without reading them is how we ship dormant code.
   `xpf_cos_drain_latency_ns_bucket{ifindex, queue_id, bucket_hi_ns}`,
   `xpf_cos_redirect_acquire_ns_bucket{...}`,
   `xpf_cos_drain_invocations_total{ifindex, queue_id}`,
-  `xpf_cos_owner_pps{ifindex, queue_id}`,
-  `xpf_cos_peer_pps{...}`,
+  `xpf_cos_owner_packets_total{ifindex, queue_id}`,
+  `xpf_cos_peer_packets_total{...}`,
   `xpf_userspace_cos_drain_guarantee_sent_bytes_total{...}`,
   `xpf_userspace_cos_drain_surplus_sent_bytes_total{...}`, and
   `xpf_userspace_cos_drain_nonexact_sent_bytes_while_exact_backlogged_total{...}`.

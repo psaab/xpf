@@ -598,7 +598,7 @@ type xpfCollector struct {
 	// #709: CoS owner-profile telemetry (userspace dataplane only).
 	// Cardinality estimate per plan §5: num_queues (≤ 64) × num_interfaces
 	// (≤ 8) × DRAIN_HIST_BUCKETS (16) = ≤ 8192 series for each of the
-	// two histograms. The two gauges (owner_pps, peer_pps) add 512
+	// two histograms. The two counters (owner/peer packets) add 512
 	// more. Total ≤ 16896 series — within the envelope the plan
 	// flagged.
 	cosDrainLatencyBucket    *prometheus.Desc
