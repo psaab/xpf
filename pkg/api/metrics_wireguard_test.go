@@ -1,6 +1,7 @@
 package api
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -345,4 +346,77 @@ func descFQName(s string) string {
 		return s
 	}
 	return s[i:j]
+}
+
+// TestWGHandshakeRxDropsHelpMatchesEmittedReasons20466 enforces bidirectional
+// parity between the reason values documented in xpf_userspace_wg_handshake_rx_drops_total
+// HELP and the exact reason values emitted by emitWireguardTelemetry (#20466).
+func TestWGHandshakeRxDropsHelpMatchesEmittedReasons20466(t *testing.T) {
+	c := &xpfCollector{}
+	c.initWireGuardDescriptors()
+
+	help := c.wgHandshakeRxDropsTotal.String()
+	const startMarker = "by reason ("
+	startIdx := strings.Index(help, startMarker)
+	if startIdx < 0 {
+		t.Fatalf("HELP missing %q enumeration: %s", startMarker, help)
+	}
+	rest := help[startIdx+len(startMarker):]
+	endIdx := strings.IndexByte(rest, ')')
+	if endIdx < 0 {
+		t.Fatalf("HELP missing closing ')' for reason enumeration: %s", help)
+	}
+	documented := make(map[string]bool)
+	for _, raw := range strings.Split(rest[:endIdx], "|") {
+		reason := strings.TrimSpace(raw)
+		if reason == "" {
+			t.Fatalf("empty reason token in HELP enumeration: %s", help)
+		}
+		if documented[reason] {
+			t.Fatalf("duplicate reason %q in HELP enumeration: %s", reason, help)
+		}
+		documented[reason] = true
+	}
+
+	ch := make(chan prometheus.Metric, 128)
+	c.emitWireguardTelemetry(ch, dpuserspace.ProcessStatus{
+		WgTunnels: []dpuserspace.WgTunnelStatus{{
+			Tunnel:                      "wg0",
+			HsRxDropsReplayedInit:       3,
+			HsRxUnderLoadAdmissionDrops: 4,
+		}},
+	})
+	close(ch)
+
+	emitted := make(map[string]bool)
+	for m := range ch {
+		if descFQName(m.Desc().String()) != "xpf_userspace_wg_handshake_rx_drops_total" {
+			continue
+		}
+		var pb dto.Metric
+		if err := m.Write(&pb); err != nil {
+			t.Fatalf("metric Write: %v", err)
+		}
+		for _, lp := range pb.GetLabel() {
+			if lp.GetName() == "reason" {
+				emitted[lp.GetValue()] = true
+			}
+		}
+	}
+
+	for reason := range emitted {
+		if !documented[reason] {
+			t.Errorf("emitted reason %q is missing from xpf_userspace_wg_handshake_rx_drops_total HELP", reason)
+		}
+	}
+	for reason := range documented {
+		if !emitted[reason] {
+			t.Errorf("HELP documents reason %q which emitWireguardTelemetry does not emit", reason)
+		}
+	}
+	for _, required := range []string{"replayed_init", "under_load_admission"} {
+		if !documented[required] || !emitted[required] {
+			t.Errorf("security-relevant reason %q must be both documented (%v) and emitted (%v)", required, documented[required], emitted[required])
+		}
+	}
 }

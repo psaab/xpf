@@ -25,7 +25,7 @@ func (c *xpfCollector) initWireGuardDescriptors() {
 	)
 	c.wgHandshakeRxDropsTotal = prometheus.NewDesc(
 		"xpf_userspace_wg_handshake_rx_drops_total",
-		"Inbound WireGuard handshake-path datagrams dropped, by reason (mac1_mismatch | malformed | crypto | unknown_peer | stale_response | index_exhausted | cookie_unsupported | under_load_no_mac2 | cookie_reply_budget | unknown_type). mac1_mismatch is the wrong-key-peer signature; under_load_no_mac2 is the #4094 responder under-load DoS mitigation refusing a forged/unprimed initiation and issuing a cookie challenge; cookie_reply_budget is that same path when the per-window cookie-reply budget clamps (#1865, #4094).",
+		"Inbound WireGuard handshake-path datagrams dropped, by reason (mac1_mismatch | malformed | crypto | unknown_peer | stale_response | index_exhausted | replayed_init | cookie_unsupported | under_load_no_mac2 | under_load_admission | cookie_reply_budget | unknown_type). mac1_mismatch is the wrong-key-peer signature; replayed_init is the #4092 anti-replay refusal of a stale/replayed initiation timestamp; under_load_no_mac2 is the #4094 responder under-load DoS mitigation refusing a forged/unprimed initiation and issuing a cookie challenge; under_load_admission is the #9908 responder admission-exhaustion drop of a valid-MAC2 initiation before Noise; cookie_reply_budget is the #4094 path when the per-window cookie-reply budget clamps (#1865, #4092, #4094, #9908).",
 		[]string{"tunnel", "reason"}, nil,
 	)
 	c.wgCookieRepliesTotal = prometheus.NewDesc(
