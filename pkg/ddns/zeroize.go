@@ -25,13 +25,17 @@ const ZeroizeAbandonCommand = "request system zeroize abandon-published-records"
 // Provider credentials, URLs, ClientIDs, and BackendFingerprints are omitted
 // by construction so abandoning records cannot leak secrets into logs.
 type AbandonedRecord struct {
-	Surface     string
-	FQDN        string
-	ForwardType string
-	Address     string
-	Provider    string
-	Interface   string
-	Unit        int
+	Surface            string
+	FQDN               string
+	ForwardType        string
+	Address            string
+	PublishPending     bool
+	ConfirmedAddress   string
+	DesiredAddress     string
+	AmbiguousAddresses []string
+	Provider           string
+	Interface          string
+	Unit               int
 }
 
 // AbandonedStateReport summarizes what EraseStateAbandon found and discarded
@@ -46,6 +50,34 @@ type AbandonedStateReport struct {
 
 func abandonedRecordFromOwned(surface string, owned ownedRecord) AbandonedRecord {
 	sc := owned.scopeOf()
+	rec := AbandonedRecord{
+		Surface:        surface,
+		FQDN:           owned.FQDN,
+		ForwardType:    owned.ForwardType,
+		PublishPending: owned.PublishPending,
+		Provider:       sc.PolicyID,
+		Interface:      sc.Interface,
+		Unit:           sc.Unit,
+	}
+	if owned.PublishPending {
+		// #20386: for a pending Surface A row, AddrText is the UNCONFIRMED
+		// desired address while PriorAddrText holds the last-confirmed live
+		// value and ambiguousCandidates holds any other plausible wire values.
+		// Record every bounded cleanup candidate explicitly and prefer the
+		// last-confirmed address as the primary Address when known so the audit
+		// never hides the live record behind a phantom desired address.
+		rec.ConfirmedAddress = owned.PriorAddrText
+		rec.DesiredAddress = owned.AddrText
+		rec.AmbiguousAddresses = owned.ambiguousCandidates()
+		if rec.ConfirmedAddress != "" {
+			rec.Address = rec.ConfirmedAddress
+		} else if owned.Address != "" {
+			rec.Address = owned.Address
+		} else {
+			rec.Address = rec.DesiredAddress
+		}
+		return rec
+	}
 	addr := owned.Address
 	if addr == "" {
 		addr = owned.AddrText
@@ -53,18 +85,27 @@ func abandonedRecordFromOwned(surface string, owned ownedRecord) AbandonedRecord
 	if addr == "" {
 		addr = owned.PriorAddrText
 	}
-	return AbandonedRecord{
-		Surface:     surface,
-		FQDN:        owned.FQDN,
-		ForwardType: owned.ForwardType,
-		Address:     addr,
-		Provider:    sc.PolicyID,
-		Interface:   sc.Interface,
-		Unit:        sc.Unit,
-	}
+	rec.Address = addr
+	return rec
 }
 
 func logAbandonedRecord(rec AbandonedRecord) {
+	if rec.PublishPending {
+		slog.Warn("ddns: abandoning locally tracked pending published record for factory reset without remote withdrawal",
+			"surface", rec.Surface,
+			"fqdn", rec.FQDN,
+			"type", rec.ForwardType,
+			"publish_pending", true,
+			"address", rec.Address,
+			"confirmed_address", rec.ConfirmedAddress,
+			"desired_unconfirmed_address", rec.DesiredAddress,
+			"ambiguous_addresses", strings.Join(rec.AmbiguousAddresses, ","),
+			"provider", rec.Provider,
+			"interface", rec.Interface,
+			"unit", rec.Unit,
+		)
+		return
+	}
 	slog.Warn("ddns: abandoning locally tracked published record for factory reset without remote withdrawal",
 		"surface", rec.Surface,
 		"fqdn", rec.FQDN,
