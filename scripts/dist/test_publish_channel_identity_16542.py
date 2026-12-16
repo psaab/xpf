@@ -26,6 +26,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
@@ -161,6 +162,21 @@ class GateLatestChannelTests(unittest.TestCase):
             "date": self._fresh_date()})
         with self.assertRaisesRegex(SystemExit, "channel field None"):
             self._gate("stable", {self.VER})
+
+    def test_make_latest_refuses_existing_pointer_missing_channel_20489(self):
+        """Regression for #20489: make_latest enforces same channel binding as gate_latest."""
+        self._write_pointer("stable", {
+            "version": self.VER,
+            "manifest": f"xpf-{self.VER}.SHA256SUMS",
+            "date": self._fresh_date()})
+        next_ver = "0.0.2+g1654202"
+        (self.dist / f"xpf-{next_ver}.SHA256SUMS").write_text("dummy\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {
+            "XPF_SIGN_SECKEY": str(self.sec),
+            "XPF_IMAGE_PUBKEY": str(self.pub),
+        }):
+            with self.assertRaisesRegex(SystemExit, "channel field None"):
+                publish.make_latest(str(self.dist), "stable", next_ver)
 
     def test_non_target_wrong_channel_refused_via_gate_latest(self):
         self._write_pointer("stable", {

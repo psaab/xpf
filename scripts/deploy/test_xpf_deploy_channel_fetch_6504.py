@@ -230,11 +230,24 @@ class ResolveChannelVersionTests(unittest.TestCase):
         self._publish_pointer("edge", body={"channel": "stable"})
         self.assertIn("says it is for channel", self._refused("edge"))
 
-    def test_a_pointer_without_a_channel_field_is_accepted(self):
-        # Absence is not disagreement: an older pointer that predates the
-        # field must not be refused for lacking it.
+    def test_a_pointer_without_a_channel_field_is_refused_20489(self):
+        # #20489: channel-less pointers must be refused identically across
+        # publish gate, make_latest, and deploy fetch.
         self._publish_pointer(body={"channel": None})
-        self.assertEqual(self._resolve(), VER)
+        self.assertIn("channel field None", self._refused())
+
+        # Also verify omitting the `channel` key completely is refused.
+        path = self.host / "stable" / "latest.json"
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        doc.pop("channel", None)
+        path.write_text(json.dumps(doc) + "\n", encoding="utf-8")
+        subprocess.run(
+            ["minisign", "-S", "-s", str(self.sec), "-m", str(path),
+             "-x", str(path) + ".minisig"],
+            input=b"", check=True, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.assertIn("channel field None", self._refused())
 
     def test_nothing_unverified_is_left_behind_in_the_cwd(self):
         # The pointer and its signature are downloaded into a PRIVATE temp

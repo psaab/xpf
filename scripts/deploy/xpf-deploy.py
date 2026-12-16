@@ -1715,15 +1715,17 @@ def _resolve_channel_version(base, channel, sign_mod, dry_run=False,
         if not ver:
             die(f"channel pointer {channel}/latest.json names no version "
                 f"(got {doc!r})")
-        # The pointer's own channel field must agree with the one requested:
-        # a stable pointer served at edge/ could otherwise silently deliver the
-        # wrong channel even when its signature is valid.
-        got_chan = doc.get("channel")
-        if got_chan is not None and got_chan != channel:
+        # The pointer's own channel field must be present and agree with the
+        # requested channel (#16542, #20489): a stable or channel-less pointer
+        # served at edge/ could otherwise silently deliver the wrong channel
+        # even when its signature is valid.
+        try:
+            sign_mod.validate_latest_channel(doc, channel)
+        except sign_mod.SignError as e:
             die(f"channel pointer at {channel}/latest.json says it is for "
-                f"channel {got_chan!r} — refusing (a mis-synced or swapped "
-                "pointer verifies fine; the signature says who wrote it, not "
-                "where it belongs).")
+                f"channel {doc.get('channel')!r} ({e}) — refusing (a "
+                "mis-synced, channel-less, or swapped pointer verifies fine; "
+                "the signature says who wrote it, not where it belongs).")
         ver = validate_version(ver, f"version from {channel}/latest.json")
         print(f"==> channel '{channel}' -> version {ver} (signature OK)")
         return ver

@@ -863,13 +863,13 @@ def _gate_one_latest(dist, channel, pub, require_present):
         die(f"{channel}/latest.json is not valid JSON after verify: {e}")
     if not isinstance(data, dict):
         die(f"{channel}/latest.json is not a JSON object")
-    got_chan = data.get("channel")
-    if got_chan != channel:
-        die(f"{channel}/latest.json channel field {got_chan!r} does not "
-            f"match channel {channel!r} — refusing to publish a pointer "
-            "that every client would refuse (a mis-synced or swapped "
+    try:
+        sign.validate_latest_channel(data, channel)
+    except sign.SignError as e:
+        die(f"{channel}/latest.json {e} — refusing to publish a pointer "
+            "that every client refuses (a mis-synced or swapped "
             "pointer verifies fine; the signature says who wrote it, not "
-            "where it belongs) (#16542).")
+            "where it belongs) (#16542, #20489).")
     try:
         sign.validate_latest_date(data.get("date"))
     except sign.SignError as e:
@@ -1465,10 +1465,10 @@ def make_latest(dist, channel, version):
             die(f"{channel}/latest.json is not valid JSON after verify: {e}")
         if not isinstance(previous, dict):
             die(f"{channel}/latest.json is not a JSON object")
-        old_channel = previous.get("channel")
-        if old_channel is not None and old_channel != channel:
-            die(f"{channel}/latest.json says it is for channel "
-                f"{old_channel!r}; refusing to replace it.")
+        try:
+            sign.validate_latest_channel(previous, channel)
+        except sign.SignError as e:
+            die(f"{channel}/latest.json {e}; refusing to replace it (#20489).")
         try:
             old_version = sign.validate_version(
                 previous.get("version"), "version in existing latest.json")

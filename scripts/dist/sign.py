@@ -418,6 +418,20 @@ def validate_latest_date(value, now=None):
     return issued
 
 
+def validate_latest_channel(doc, expected_channel):
+    """Require latest.json's `channel` field to equal `expected_channel` (#16542, #20489).
+
+    Shared across publish.py's gate_latest, publish.py's make_latest
+    previous-pointer check, and xpf-deploy.py's channel fetch so missing and
+    mismatched `channel` fields are refused identically everywhere.
+    """
+    got = doc.get("channel") if isinstance(doc, dict) else None
+    if got != expected_channel:
+        raise SignError(
+            f"channel field {got!r} does not match channel {expected_channel!r}")
+    return got
+
+
 def parse_sidecar_fields(text):
     """Parse a bake `.manifest` sidecar (key: value lines) into a dict, keys
     verbatim. Moved from publish._parse_manifest_fields (#9920): the strict
