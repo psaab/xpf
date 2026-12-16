@@ -164,21 +164,47 @@ for _d do
     esac
 done
 unset _d _r _out_resolved
+# Filter blank-line-separated stanzas in a reprepro conf/distributions file,
+# dropping only the stanza whose Codename matches $2 while retaining all
+# foreign-suite stanzas intact (#20569).
+filter_distributions_stanzas() {
+    _fds_src="$1"; _fds_drop="$2"; _fds_dst="$3"
+    awk -v drop="$_fds_drop" '
+        BEGIN { RS = ""; ORS = "" }
+        {
+            n = split($0, lines, "\n")
+            codename = ""
+            for (i = 1; i <= n; i++) {
+                if (lines[i] ~ /^Codename:[[:space:]]*/) {
+                    codename = substr(lines[i], 10)
+                    sub(/^[[:space:]]+/, "", codename)
+                    sub(/[[:space:]]+$/, "", codename)
+                    break
+                }
+            }
+            if (codename != drop) {
+                if (out > 0) print "\n"
+                print $0 "\n"
+                out++
+            }
+        }
+    ' "$_fds_src" > "$_fds_dst"
+}
+
 # A flat rebuild can reuse output from an earlier reprepro build. Remove only
-# this suite's mode marker; retain foreign-suite stanzas in a mixed tree.
-# Reject a symlinked conf directory before reading or unlinking its child.
+# this suite's mode marker; retain foreign-suite stanzas in a mixed tree (#20569).
+# Reject a symlinked conf directory or distributions file before reading/writing.
 if [ "$TOOL" != reprepro ] && [ -d "$APT/conf" ]; then
     [ ! -L "$APT/conf" ] || die "apt conf path is a symlink; refusing to remove stale reprepro marker"
-    if awk -v suite="$SUITE" '
-        /^Codename:/ {
-            codename = substr($0, 10)
-            sub(/^[[:space:]]+/, "", codename)
-            sub(/[[:space:]]+$/, "", codename)
-            if (codename == suite) found = 1
-        }
-        END { exit !found }
-    ' "$APT/conf/distributions"; then
-        rm -f "$APT/conf/distributions"
+    if [ -e "$APT/conf/distributions" ] || [ -L "$APT/conf/distributions" ]; then
+        [ ! -L "$APT/conf/distributions" ] || die "apt conf/distributions is a symlink; refusing to modify"
+        _dist_tmp="$APT/conf/.distributions.tmp.$$"
+        filter_distributions_stanzas "$APT/conf/distributions" "$SUITE" "$_dist_tmp"
+        if [ -s "$_dist_tmp" ]; then
+            mv -f "$_dist_tmp" "$APT/conf/distributions"
+        else
+            rm -f "$_dist_tmp" "$APT/conf/distributions"
+        fi
     fi
 fi
 
@@ -198,8 +224,23 @@ if [ "$TOOL" = "reprepro" ]; then
     command -v reprepro >/dev/null 2>&1 || die "reprepro not found (apt-get install reprepro)"
     [ -n "${XPF_GPG_KEY:-}" ] || die "reprepro path requires XPF_GPG_KEY (signs Release)"
     CONF="$APT/conf"
+    [ ! -L "$CONF" ] || die "apt conf path is a symlink; refusing to write"
     mkdir -p "$CONF"
-    cat > "$CONF/distributions" <<EOF
+    if [ -e "$CONF/distributions" ] || [ -L "$CONF/distributions" ]; then
+        [ ! -L "$CONF/distributions" ] || die "apt conf/distributions is a symlink; refusing to write"
+    fi
+    # #20569: upsert only $SUITE's stanza in conf/distributions so two-channel
+    # reprepro trees retain both stable and edge stanzas for reprepro and
+    # publish.py's gate_apt classification.
+    _dist_tmp="$CONF/.distributions.tmp.$$"
+    : > "$_dist_tmp"
+    if [ -f "$CONF/distributions" ]; then
+        filter_distributions_stanzas "$CONF/distributions" "$SUITE" "$_dist_tmp"
+        if [ -s "$_dist_tmp" ]; then
+            printf '\n' >> "$_dist_tmp"
+        fi
+    fi
+    cat >> "$_dist_tmp" <<EOF
 Origin: $ORIGIN
 Label: $ORIGIN
 Suite: $SUITE
@@ -210,6 +251,7 @@ Description: xpf firewall appliance ($SUITE channel)
 SignWith: $XPF_GPG_KEY
 ValidFor: ${VALID_DAYS}d
 EOF
+    mv -f "$_dist_tmp" "$CONF/distributions"
     # #19427: validate all debs BEFORE calling reprepro includedeb so a bad
     # xpf_*.deb cannot leave earlier packages (e.g. xpf-appliance) partially
     # committed in $APT/db, and fail closed if dpkg-deb is absent or errors.

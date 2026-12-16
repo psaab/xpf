@@ -475,6 +475,82 @@ class RealRepreproTests(unittest.TestCase):
         self.assertNotEqual(rc, 0, "unstamped real repo shipped silently")
         self.assertIn("exactly 1", out)
 
+    def test_two_channel_reprepro_retains_both_stanzas_and_passes_gate_20569(self):
+        """Regression for #20569: stable then edge reprepro builds keep both stanzas."""
+        outdir = os.path.join(self.dir, "out-two-channel")
+        env = dict(self.env)
+        env.pop("XPF_DEB_VERSION", None)
+        env.update({"XPF_APT_TOOL": "reprepro", "XPF_GPG_KEY": self.fpr,
+                    "XPF_ARCHIVE_PUBKEY": self.archive_pub})
+
+        for suite in ("stable", "edge", "stable"):
+            built = subprocess.run(
+                ["sh", str(_BUILDER), "--out", outdir, "--suite", suite,
+                 "--debs", self.deb],
+                capture_output=True, text=True, env=env, timeout=180)
+            self.assertEqual(built.returncode, 0,
+                             f"reprepro build failed for {suite}:\n"
+                             + (built.stdout or "") + (built.stderr or ""))
+
+        dist_conf = Path(outdir, "apt/conf/distributions").read_text(encoding="utf-8")
+        codenames = [
+            line.split(":", 1)[1].strip()
+            for line in dist_conf.splitlines()
+            if line.startswith("Codename:")
+        ]
+        self.assertEqual(sorted(codenames), ["edge", "stable"],
+                         f"expected exactly stable+edge stanzas, got {codenames}\n{dist_conf}")
+
+        for channel in ("stable", "edge"):
+            gated = subprocess.run(
+                ["python3", str(_DIST / "publish.py"), "--dist", outdir,
+                 "--channel", channel, "--no-image"],
+                capture_output=True, text=True, env=env, timeout=120)
+            self.assertEqual(gated.returncode, 0,
+                             f"gate_apt failed for {channel}:\n"
+                             + (gated.stdout or "") + (gated.stderr or ""))
+            self.assertIn("gate PASSED", gated.stdout)
+
+    @unittest.skipUnless(shutil.which("apt-ftparchive"),
+                         "needs apt-ftparchive for mixed flat/reprepro test")
+    def test_flat_rebuild_one_suite_keeps_foreign_reprepro_stanza_20569(self):
+        """Mixed-tree flat rebuild of edge preserves stable's reprepro stanza."""
+        outdir = os.path.join(self.dir, "out-mixed-20569")
+        env = dict(self.env)
+        env.pop("XPF_DEB_VERSION", None)
+        env.update({"XPF_APT_TOOL": "reprepro", "XPF_GPG_KEY": self.fpr,
+                    "XPF_ARCHIVE_PUBKEY": self.archive_pub})
+        for suite in ("stable", "edge"):
+            built = subprocess.run(
+                ["sh", str(_BUILDER), "--out", outdir, "--suite", suite,
+                 "--debs", self.deb],
+                capture_output=True, text=True, env=env, timeout=180)
+            self.assertEqual(built.returncode, 0,
+                             (built.stdout or "") + (built.stderr or ""))
+
+        flat_env = dict(env, XPF_APT_TOOL="flat")
+        flat = subprocess.run(
+            ["sh", str(_BUILDER), "--out", outdir, "--suite", "edge",
+             "--debs", self.deb],
+            capture_output=True, text=True, env=flat_env, timeout=180)
+        self.assertEqual(flat.returncode, 0,
+                         (flat.stdout or "") + (flat.stderr or ""))
+        dist_conf = Path(outdir, "apt/conf/distributions").read_text(encoding="utf-8")
+        codenames = [
+            line.split(":", 1)[1].strip()
+            for line in dist_conf.splitlines()
+            if line.startswith("Codename:")
+        ]
+        self.assertEqual(codenames, ["stable"])
+        for channel in ("stable", "edge"):
+            gated = subprocess.run(
+                ["python3", str(_DIST / "publish.py"), "--dist", outdir,
+                 "--channel", channel, "--no-image"],
+                capture_output=True, text=True, env=flat_env, timeout=120)
+            self.assertEqual(gated.returncode, 0,
+                             (gated.stdout or "") + (gated.stderr or ""))
+            self.assertIn("gate PASSED", gated.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
