@@ -516,62 +516,129 @@ fn build_qinq_frame(
 
 #[test]
 fn l2_qinq_shape_contract_9888() {
-    // The L2 canary extended to the double-tag shape: parser-contract
-    // coverage only, not steering enforcement. Complete-L2-header QinQ
-    // frames never reach userspace in production — the shim drops them
-    // with the qinq_drop counter, a disposition the Go BPF cells (which
-    // run the real program) own — so what is pinned here is each
-    // parser's CONTRACT on the unreachable shape, not a shared L3
-    // offset: the offset parsers return the single-unwrap answer
-    // (l3=18, inner TPID as ethertype) while the CoS classifier refuses
-    // to guess (None). Scope (Kimi #17258): this pins the learning,
-    // forwarding and CoS readers named below; NAT64 carries its own
-    // QinQ assertion (nat64_tests.rs) and ICMP/mirror have no QinQ
-    // expectation — a nested-tag change there does not red here.
-    // A steering change that delivered this shape to userspace would NOT
-    // red here (this test never executes the shim); that regression
-    // belongs to the Go cells.
-    let outers = [0x8100u16, 0x88a8u16];
+    // Post-#19587/#20224/#20529 QinQ and legacy-0x9100 L2 parser contract
+    // across all six registered L2 readers (`L2_READERS`).
+    //
+    // Unlike `l2_offset_canary_all_parsers_agree` (which asserts a single
+    // shared offset across all six readers for single-tag [None, 0x8100,
+    // 0x88a8] shapes), double-tag and legacy-0x9100 shapes have an explicit
+    // per-reader contract:
+    // - Forwarding (`frame_l3_offset`) and NAT64 (`nat64/frames.rs`) delegate
+    //   to `frame::qinq::parse_ethernet_tags`, recognizing `{0x8100, 0x88a8,
+    //   0x9100}` outer TPIDs and unwrapping a nested `0x8100` C-tag to L3=22
+    //   (while non-0x8100 inner tags stop at L3=18).
+    // - Learning (`parse_eth_offsets`), ICMP reply single-tag view
+    //   (`ingress_reply_l2`), and mirror (`mirror_output_frame`) stay
+    //   single-unwrap on `{0x8100, 0x88a8}` (L3=18) and treat `0x9100` as an
+    //   unrecognized EtherType (L3=14).
+    // - CoS ECN (`ethernet_l3`) refuses both stacked tags and legacy `0x9100`
+    //   (`None`) rather than stamping into a tag word.
+    //
+    // A deliberate divergence in ANY of the six readers on 22-byte stacked or
+    // 0x9100 shapes reddens this contract canary. Shim steering enforcement
+    // remains owned by the Go BPF cells (`qinq_disposition_9888_test.go` and
+    // `routing_dataplane_parity_19587_test.go`).
+    let outers = [0x8100u16, 0x88a8u16, 0x9100u16];
     let inners = [0x8100u16, 0x88a8u16, 0x9100u16];
     for &outer in &outers {
         for &inner in &inners {
             let f = build_qinq_frame(outer, inner, 0x0800, 64);
+            let want_qinq_l3 = if inner == 0x8100 { 22 } else { 18 };
+            let want_single_l3 = if outer == 0x9100 { 14 } else { 18 };
+            let want_single_eth = if outer == 0x9100 { outer } else { inner };
 
-            // Learning parser: single unwrap, inner TPID returned as-is.
+            // 1. Learning parser (`parse_eth_offsets` / `parser_l2_view_for_test`).
             let (a_l3, a_ethertype) =
                 parse_eth_offsets(&f).expect("parse_eth_offsets parses a double-tagged frame");
             assert_eq!(
-                a_l3, 18,
+                a_l3, want_single_l3,
                 "parse_eth_offsets l3 for {outer:#06x}/{inner:#06x}"
             );
             assert_eq!(
-                a_ethertype, inner,
-                "parse_eth_offsets must return the inner TPID as-is for {outer:#06x}/{inner:#06x}"
+                a_ethertype, want_single_eth,
+                "parse_eth_offsets ethertype for {outer:#06x}/{inner:#06x}"
+            );
+            assert_eq!(
+                crate::afxdp::parser_l2_view_for_test(&f).l3_offset,
+                Some(want_single_l3),
+                "parser_l2_view_for_test l3 for {outer:#06x}/{inner:#06x}"
             );
 
-            // Forwarding parser: same single-unwrap offset.
+            // 2. Forwarding parser (`frame_l3_offset` / `forwarding_l2_view_for_test`).
             let b_l3 = frame_l3_offset(&f).expect("frame_l3_offset parses a double-tagged frame");
-            assert_eq!(b_l3, 18, "frame_l3_offset l3 for {outer:#06x}/{inner:#06x}");
+            assert_eq!(
+                b_l3, want_qinq_l3,
+                "frame_l3_offset l3 for {outer:#06x}/{inner:#06x}"
+            );
+            assert_eq!(
+                crate::afxdp::forwarding_l2_view_for_test(&f).l3_offset,
+                Some(want_qinq_l3),
+                "forwarding_l2_view_for_test l3 for {outer:#06x}/{inner:#06x}"
+            );
 
-            // CoS ECN parser: refuses the nested stack rather than stamping
-            // into the inner tag.
+            // 3. CoS ECN parser (`ethernet_l3` / `cos_l2_view_for_test`).
             assert_eq!(
                 ethernet_l3(&f),
                 None,
                 "ethernet_l3 must reject the QinQ stack {outer:#06x}/{inner:#06x}"
             );
+            assert_eq!(
+                crate::afxdp::cos_l2_view_for_test(&f).l3_offset,
+                None,
+                "cos_l2_view_for_test must reject {outer:#06x}/{inner:#06x}"
+            );
+
+            // 4. NAT64 parser (`nat64_l2_view_for_test`): aligned with canonical QinQ parser (#20224).
+            assert_eq!(
+                crate::afxdp::nat64_l2_view_for_test(&f).l3_offset,
+                Some(want_qinq_l3),
+                "nat64_l2_view_for_test l3 for {outer:#06x}/{inner:#06x}"
+            );
+
+            // 5. ICMP single-tag reply reader (`icmp_l2_view_for_test`).
+            assert_eq!(
+                crate::afxdp::icmp_l2_view_for_test(&f).l3_offset,
+                Some(want_single_l3),
+                "icmp_l2_view_for_test l3 for {outer:#06x}/{inner:#06x}"
+            );
+
+            // 6. Mirror single-tag reader (`mirror_l2_view_for_test`).
+            assert_eq!(
+                crate::afxdp::mirror_l2_view_for_test(&f).l3_offset,
+                Some(want_single_l3),
+                "mirror_l2_view_for_test l3 for {outer:#06x}/{inner:#06x}"
+            );
         }
     }
 
-    // A legacy 0x9100 outer is not a recognised tag to any userspace
-    // parser: the ethertype at 12..14 is returned as the L3 discriminator
-    // (l3=14), which is non-IP, so no parser treats the tag bytes as IP.
-    // (The shim drops this shape too — it never unwraps 0x9100.)
-    let legacy = build_l2_frame(Some(0x9100), 0x0800, 64);
-    let (l3, ethertype) = parse_eth_offsets(&legacy).expect("parses");
-    assert_eq!((l3, ethertype), (14, 0x9100));
-    assert_eq!(frame_l3_offset(&legacy), Some(14));
-    assert_eq!(ethernet_l3(&legacy), None);
+    // Single legacy 0x9100 outer tag across IPv4 and IPv6:
+    // - Forwarding (`frame_l3_offset`) and NAT64 recognize 0x9100 as an outer
+    //   TPID via `qinq::parse_ethernet_tags` -> Some(18).
+    // - Learning, ICMP single-tag view, and mirror treat 0x9100 as non-VLAN ->
+    //   Some(14) (and ethertype 0x9100 for learning).
+    // - CoS ECN declines (`None`).
+    for inner_family in [0x0800u16, 0x86ddu16] {
+        let legacy = build_l2_frame(Some(0x9100), inner_family, 64);
+        let (l3, ethertype) = parse_eth_offsets(&legacy).expect("parses");
+        assert_eq!((l3, ethertype), (14, 0x9100));
+        assert_eq!(crate::afxdp::parser_l2_view_for_test(&legacy).l3_offset, Some(14));
+        assert_eq!(frame_l3_offset(&legacy), Some(18));
+        assert_eq!(
+            crate::afxdp::forwarding_l2_view_for_test(&legacy).l3_offset,
+            Some(18)
+        );
+        assert_eq!(ethernet_l3(&legacy), None);
+        assert_eq!(crate::afxdp::cos_l2_view_for_test(&legacy).l3_offset, None);
+        assert_eq!(
+            crate::afxdp::nat64_l2_view_for_test(&legacy).l3_offset,
+            Some(18)
+        );
+        assert_eq!(crate::afxdp::icmp_l2_view_for_test(&legacy).l3_offset, Some(14));
+        assert_eq!(
+            crate::afxdp::mirror_l2_view_for_test(&legacy).l3_offset,
+            Some(14)
+        );
+    }
 
     // The trap this shape sets for neighbor learning: a double tag hiding
     // an ARP reply at offset 22 must NOT classify as a Reply. The learning

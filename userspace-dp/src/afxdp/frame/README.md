@@ -453,19 +453,31 @@ inspect or rewrite a packet sitting in a UMEM frame.
   work made NDP learning walk IPv6 extension headers instead of assuming
   the ICMPv6 message sits at a fixed L3+40 offset.
 
-  The L2 contract is pinned by a unified single-tag canary over the six
-  readers listed above (`parser_tests.rs::l2_offset_canary_all_parsers_agree`)
-  and by the source census `test_support/source_scan.rs::tpid_reader_census_17258`.
-  `nat64_tests.rs::nat64_l2_offset_canary` remains as a NAT64-specific check,
-  and `l2_qinq_shape_contract_9888` remains separate because QinQ is not in the
-  unified table. The canary is the contract; these callers remain separate
-  implementations and do not require a shared `parse_l2` parser.
+  The L2 contract is pinned by two complementary canaries over the six
+  readers listed above and by the source census
+  `test_support/source_scan.rs::tpid_reader_census_17258`:
+  - `parser_tests.rs::l2_offset_canary_all_parsers_agree` drives the unified
+    single-tag shapes (`[None, Some(0x8100), Some(0x88a8)]`) where all six
+    registered readers agree on 14/18-byte L3 offsets.
+  - `parser_tests.rs::l2_qinq_shape_contract_9888` (#19587/#20224/#20529)
+    drives stacked QinQ (`{0x8100, 0x88a8, 0x9100}` outer × `{0x8100, 0x88a8,
+    0x9100}` inner) and single legacy `0x9100`-outer frames across all six
+    registered readers with explicit per-reader expectations: forwarding
+    (`frame_l3_offset`) and NAT64 (`nat64/frames.rs::frame_l3_offset`) unwrap
+    stacked `*/0x8100` to L3=22 and single `0x9100` to L3=18 via
+    `frame::qinq::parse_ethernet_tags`; learning, ICMP single-tag view, and
+    mirror stay single-unwrap (`18` on `0x8100`/`0x88a8`, `14` on `0x9100`);
+    and CoS ECN declines (`None`). `nat64_tests.rs::nat64_l2_offset_canary`
+    remains as a NAT64-specific check. The canaries are the contract; these
+    callers remain separate implementations and do not require a shared
+    `parse_l2` parser.
 
-  The 0x88a8 canary rows protect a latent contract: the XDP shim drops
-  802.1ad-tagged frames today, so userspace does not currently receive those
-  frames. A future steering change must keep each registered reader aligned
-  with the same 14/18-byte single-tag contract. The QinQ behavior remains the
-  separate contract documented above.
+  For interfaces without QinQ enabled, the XDP shim still drops single
+  `0x88a8` S-tags (`stag_drop`) and stacked/legacy-`0x9100` frames
+  (`qinq_drop`); on QinQ-enabled interfaces (#19587), stacked outer+inner
+  `0x8100` frames reach userspace at L3=22. A future steering change must
+  keep each registered reader aligned with both the single-tag unified table
+  and the per-reader QinQ/legacy-`0x9100` contract.
 
   There is no PR-2 parser-unification requirement or follow-up in this
   contract. The XDP shim `parse_l2`/`parse_ipv6` remains deliberately separate
