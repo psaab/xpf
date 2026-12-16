@@ -2,7 +2,6 @@ package userspace
 
 import (
 	"encoding/binary"
-	"strings"
 
 	"github.com/psaab/xpf/pkg/config"
 )
@@ -73,22 +72,6 @@ func buildUserspaceLocalBloom(
 	return val
 }
 
-func isManagementVRFInterfaceName(name string) bool {
-	if idx := strings.IndexByte(name, '.'); idx >= 0 {
-		name = name[:idx]
-	}
-	return strings.HasPrefix(name, "fxp") ||
-		strings.HasPrefix(name, "fab") ||
-		strings.HasPrefix(name, "em")
-}
-
-func isManagementVRFInterfaceSnapshot(iface InterfaceSnapshot) bool {
-	return isManagementVRFInterfaceName(iface.Name) ||
-		(iface.LinuxName != "" && isManagementVRFInterfaceName(iface.LinuxName)) ||
-		iface.RoutingInstance == "mgmt" ||
-		iface.RoutingInstance == "mgmt_junos"
-}
-
 // snapshotNoPassToKernel reports whether `userspace-dp` is guaranteed never to
 // publish `USERSPACE_SESSION_ACTION_PASS_TO_KERNEL` entries into
 // `userspace_sessions` for this snapshot. Mirrors
@@ -113,7 +96,10 @@ func snapshotNoPassToKernel(snapshot *ConfigSnapshot) bool {
 		if iface.RoutingDomain == 0 || iface.AdminDisabled || iface.Ifindex <= 0 {
 			continue
 		}
-		if isManagementVRFInterfaceSnapshot(iface) {
+		// #19308/#20352: delegate to the management-VRF SSOT (fxp*/fab*/em*
+		// or reserved ManagementVRFInstanceName "mgmt") so operator VRFs like
+		// "mgmt_junos" are counted as routing domains just as Rust does.
+		if isManagementVRFInterface(iface) {
 			continue
 		}
 		return true
