@@ -554,6 +554,26 @@ func itoaSmall(n int) string {
 // without touching host routing state (#19701).
 var flowRouteMetaLookup = flowexport.RouteMetaLookup
 
+// flowNextHopDstIP returns the post-NAT destination IP when valid and matching
+// the record's address family (inbound DNAT, static NAT, NPTv6), falling back
+// to the original DstIP when untranslated (#20378). Forwarding selects the
+// egress route after destination translation, so IE 15/62 must key on this IP.
+func flowNextHopDstIP(fr *flowexport.FlowRecord) net.IP {
+	if fr == nil {
+		return nil
+	}
+	if len(fr.NATDstIP) > 0 && !fr.NATDstIP.IsUnspecified() {
+		if fr.IsIPv6 {
+			if fr.NATDstIP.To4() == nil {
+				return fr.NATDstIP.To16()
+			}
+		} else if ip4 := fr.NATDstIP.To4(); ip4 != nil {
+			return ip4
+		}
+	}
+	return fr.DstIP
+}
+
 // enrichFlowRoutingMetadata populates IPFIX routing metadata (IngressVRFID,
 // NextHopIP, SrcAS, DstAS) from the daemon's bounded forwarding snapshot,
 // cached non-blocking FIB metadata, and in-memory GeoIP ASN tables without
@@ -567,6 +587,7 @@ func (d *Daemon) enrichFlowRoutingMetadata(fr *flowexport.FlowRecord) {
 	if scopeIf == 0 && fr.InIface == "" {
 		scopeIf = int(fr.OutIf)
 	}
+	nhDst := flowNextHopDstIP(fr)
 
 	var cachedNH net.IP
 	var cachedVRF uint32
@@ -577,8 +598,8 @@ func (d *Daemon) enrichFlowRoutingMetadata(fr *flowexport.FlowRecord) {
 			return
 		}
 		cachedQueried = true
-		if len(fr.DstIP) > 0 {
-			cachedNH, cachedVRF, cachedOK = flowRouteMetaLookup(fr.DstIP, scopeIf)
+		if len(nhDst) > 0 {
+			cachedNH, cachedVRF, cachedOK = flowRouteMetaLookup(nhDst, scopeIf)
 		}
 	}
 
@@ -603,6 +624,7 @@ func (d *Daemon) enrichFlowRoutingMetadata(fr *flowexport.FlowRecord) {
 
 	// 2. NextHopIP (IE 15 / IE 62): explicit -> authoritative cached FIB lookup
 	// (even when cachedNH == nil for connected routes) -> snapshot LPM fallback.
+	// Keyed on post-NAT destination nhDst for inbound DNAT/static-NAT/NPTv6 (#20378).
 	if len(fr.NextHopIP) == 0 || fr.NextHopIP.IsUnspecified() {
 		queryCached()
 		if cachedOK {
@@ -616,7 +638,7 @@ func (d *Daemon) enrichFlowRoutingMetadata(fr *flowexport.FlowRecord) {
 				}
 			}
 		} else if snap != nil {
-			if nh := snap.lookupNextHop(fr.IngressVRFID, fr.DstIP, fr.IsIPv6); nh != nil {
+			if nh := snap.lookupNextHop(fr.IngressVRFID, nhDst, fr.IsIPv6); nh != nil {
 				fr.NextHopIP = nh
 			}
 		}
