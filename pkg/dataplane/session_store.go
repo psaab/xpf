@@ -201,33 +201,38 @@ type ScopedSessionKeyV6 struct {
 // ran. An optional interface whose miss is a silent downgrade to the OLD
 // behaviour has exactly that failure mode: the fix would be inert and every test
 // that supplies its own double would still pass.
-type sessionDomainBatchDeleter interface {
+// SessionDomainBatchDeleter is the #9364 optional capability: a dataplane that
+// can delete a batch of sessions scoped by routing domain, avoiding the bare
+// key-only fallback. Exported so pkg/dataplane/userspace asserts its published
+// *LegacyDataPlaneAdapter and *Manager directly against the exact interface
+// this store type-asserts (#20462).
+type SessionDomainBatchDeleter interface {
 	BatchDeleteSessionsScoped([]ScopedSessionKey) (int, error)
 	BatchDeleteSessionsScopedV6([]ScopedSessionKeyV6) (int, error)
 }
 
-// sessionScopedDeleter is the singular scoped-delete capability (#14965):
+// SessionScopedDeleter is the singular scoped-delete capability (#14965):
 // one key carrying its routing domain and PurgeTunnelVariants option, so the
 // per-key batch-retry recovery in batchDeleteExactV4/V6 does not silently
 // fall back to the bare DeleteSession — which re-derives the domain from
 // the surviving mirror row (wrong tenant when the tuple collides, and
 // nothing when the row is already gone) and cannot carry the tunnel-variant
 // flag at all. Implemented by the userspace Manager and LegacyDataPlaneAdapter;
-// dataplanes without it keep the bare DeleteSession fallback.
-type sessionScopedDeleter interface {
+// dataplanes without it keep the bare DeleteSession fallback. Exported so
+// pkg/dataplane/userspace binds directly against this canonical type (#20462).
+type SessionScopedDeleter interface {
 	DeleteSessionScoped(ScopedSessionKey) error
 	DeleteSessionScopedV6(ScopedSessionKeyV6) error
 }
 
-// peerSyncedSessionDeleter (#9714) is the optional capability a dataplane offers
+// PeerSyncedSessionDeleter (#9714) is the optional capability a dataplane offers
 // for deletes made on behalf of the PEER. It marks the helper request so the
 // helper can refuse a peer delete of a key it holds as a LOCAL session whose
 // owner redundancy group is locally active (a dual-primary split). The store uses
 // it only for DeleteReasonClusterStale and only when the dataplane implements it.
-// A miss falls back to the unmarked delete, which is the #9714 defect, so the
-// capability is pinned at compile time on both published types
-// (peer_synced_session_delete_published_9714.go and its userspace twin).
-type peerSyncedSessionDeleter interface {
+// Exported so pkg/dataplane/userspace binds *LegacyDataPlaneAdapter and *Manager
+// directly against this exact interface at compile time (#20462).
+type PeerSyncedSessionDeleter interface {
 	// BatchDeletePeerSyncedSessionsScoped asks the helper FIRST. It returns how
 	// many BPF mirror rows it deleted and the keys the helper REFUSED, which keep
 	// their mirror rows. forwardOnly (#9752 round 3) marks the helper request
@@ -556,7 +561,7 @@ func (s dataPlaneSessionStore) DeleteBatchKnownExactV4(entries []SessionEntryV4,
 	}
 	// #9714: a delete made on behalf of the PEER asks the helper first; see
 	// deletePeerBatchKnownExactV4.
-	if peerDeleter, ok := s.dp.(peerSyncedSessionDeleter); ok && reason == DeleteReasonClusterStale {
+	if peerDeleter, ok := s.dp.(PeerSyncedSessionDeleter); ok && reason == DeleteReasonClusterStale {
 		return s.deletePeerBatchKnownExactV4(peerDeleter, entries, forwardOnly)
 	}
 
@@ -620,7 +625,7 @@ func (s dataPlaneSessionStore) DeleteBatchKnownExactV6(entries []SessionEntryV6,
 	}
 	// #9714: a delete made on behalf of the PEER asks the helper first; see
 	// deletePeerBatchKnownExactV6.
-	if peerDeleter, ok := s.dp.(peerSyncedSessionDeleter); ok && reason == DeleteReasonClusterStale {
+	if peerDeleter, ok := s.dp.(PeerSyncedSessionDeleter); ok && reason == DeleteReasonClusterStale {
 		return s.deletePeerBatchKnownExactV6(peerDeleter, entries, forwardOnly)
 	}
 
@@ -794,7 +799,7 @@ func (s dataPlaneSessionStore) batchDeleteExactV6(keys []ScopedSessionKeyV6, out
 // is the reading that argues for deleting a guard doing its job. #9146 split
 // `syncDeleteV4Locked` out of `DeleteSession` for the same reason.
 func (s dataPlaneSessionStore) batchDeleteChunkV4(chunk []ScopedSessionKey) (int, error) {
-	if scoped, ok := s.dp.(sessionDomainBatchDeleter); ok {
+	if scoped, ok := s.dp.(SessionDomainBatchDeleter); ok {
 		return scoped.BatchDeleteSessionsScoped(chunk)
 	}
 	return s.dp.BatchDeleteSessions(bareSessionKeys(chunk))
@@ -802,7 +807,7 @@ func (s dataPlaneSessionStore) batchDeleteChunkV4(chunk []ScopedSessionKey) (int
 
 // batchDeleteChunkV6 is the IPv6 analogue of batchDeleteChunkV4 (#9364).
 func (s dataPlaneSessionStore) batchDeleteChunkV6(chunk []ScopedSessionKeyV6) (int, error) {
-	if scoped, ok := s.dp.(sessionDomainBatchDeleter); ok {
+	if scoped, ok := s.dp.(SessionDomainBatchDeleter); ok {
 		return scoped.BatchDeleteSessionsScopedV6(chunk)
 	}
 	return s.dp.BatchDeleteSessionsV6(bareSessionKeysV6(chunk))
@@ -812,7 +817,7 @@ func (s dataPlaneSessionStore) batchDeleteChunkV6(chunk []ScopedSessionKeyV6) (i
 // the sessionScopedDeleter capability and falling back to the bare
 // DeleteSession for dataplanes that cannot carry scope.
 func (s dataPlaneSessionStore) deleteSessionScopedV4(sk ScopedSessionKey) error {
-	if scoped, ok := s.dp.(sessionScopedDeleter); ok {
+	if scoped, ok := s.dp.(SessionScopedDeleter); ok {
 		return scoped.DeleteSessionScoped(sk)
 	}
 	return s.dp.DeleteSession(sk.Key)
@@ -820,7 +825,7 @@ func (s dataPlaneSessionStore) deleteSessionScopedV4(sk ScopedSessionKey) error 
 
 // deleteSessionScopedV6 is the IPv6 analogue of deleteSessionScopedV4 (#14965).
 func (s dataPlaneSessionStore) deleteSessionScopedV6(sk ScopedSessionKeyV6) error {
-	if scoped, ok := s.dp.(sessionScopedDeleter); ok {
+	if scoped, ok := s.dp.(SessionScopedDeleter); ok {
 		return scoped.DeleteSessionScopedV6(sk)
 	}
 	return s.dp.DeleteSessionV6(sk.Key)
@@ -832,7 +837,7 @@ func (s dataPlaneSessionStore) deleteSessionScopedV6(sk ScopedSessionKeyV6) erro
 // split) keeps everything this node holds for it. The helper-applied forward
 // keys whose mirror delete succeeded are the exact set returned to the caller;
 // reverse companions are never included.
-func (s dataPlaneSessionStore) deletePeerBatchKnownExactV4(dp peerSyncedSessionDeleter, entries []SessionEntryV4, forwardOnly bool) ([]SessionKey, error) {
+func (s dataPlaneSessionStore) deletePeerBatchKnownExactV4(dp PeerSyncedSessionDeleter, entries []SessionEntryV4, forwardOnly bool) ([]SessionKey, error) {
 	forwardKeys := make([]ScopedSessionKey, 0, len(entries))
 	for _, entry := range entries {
 		forwardKeys = append(forwardKeys, ScopedSessionKey{
@@ -922,7 +927,7 @@ func (s dataPlaneSessionStore) deletePeerBatchKnownExactV4(dp peerSyncedSessionD
 
 // deletePeerBatchKnownExactV6 is the IPv6 analogue of
 // deletePeerBatchKnownExactV4 (#10598).
-func (s dataPlaneSessionStore) deletePeerBatchKnownExactV6(dp peerSyncedSessionDeleter, entries []SessionEntryV6, forwardOnly bool) ([]SessionKeyV6, error) {
+func (s dataPlaneSessionStore) deletePeerBatchKnownExactV6(dp PeerSyncedSessionDeleter, entries []SessionEntryV6, forwardOnly bool) ([]SessionKeyV6, error) {
 	forwardKeys := make([]ScopedSessionKeyV6, 0, len(entries))
 	for _, entry := range entries {
 		forwardKeys = append(forwardKeys, ScopedSessionKeyV6{
@@ -1041,7 +1046,7 @@ func (s dataPlaneSessionStore) DeleteWithCompanionsV4(key SessionKey, reason Del
 // The helper's refusal is not an error here: a key the mirror could not find has
 // no reverse half of its own for the store to keep.
 func (s dataPlaneSessionStore) deleteSessionV4For(key SessionKey, peer, forwardOnly bool) error {
-	if peerDeleter, ok := s.dp.(peerSyncedSessionDeleter); peer && ok {
+	if peerDeleter, ok := s.dp.(PeerSyncedSessionDeleter); peer && ok {
 		_, err := peerDeleter.DeletePeerSyncedSession(key, forwardOnly)
 		return err
 	}
@@ -1050,7 +1055,7 @@ func (s dataPlaneSessionStore) deleteSessionV4For(key SessionKey, peer, forwardO
 
 // deleteSessionV6For is the IPv6 analogue of deleteSessionV4For (#9714).
 func (s dataPlaneSessionStore) deleteSessionV6For(key SessionKeyV6, peer, forwardOnly bool) error {
-	if peerDeleter, ok := s.dp.(peerSyncedSessionDeleter); peer && ok {
+	if peerDeleter, ok := s.dp.(PeerSyncedSessionDeleter); peer && ok {
 		_, err := peerDeleter.DeletePeerSyncedSessionV6(key, forwardOnly)
 		return err
 	}
@@ -1080,7 +1085,7 @@ func (s dataPlaneSessionStore) DeleteClusterScopedV4(key SessionKey, domain uint
 	if s.dp == nil {
 		return errors.New("nil dataplane")
 	}
-	peerDeleter, ok := s.dp.(peerSyncedSessionDeleter)
+	peerDeleter, ok := s.dp.(PeerSyncedSessionDeleter)
 	if !ok {
 		return errors.New("dataplane cannot apply scoped deletes")
 	}
@@ -1093,7 +1098,7 @@ func (s dataPlaneSessionStore) DeleteClusterScopedV6(key SessionKeyV6, domain ui
 	if s.dp == nil {
 		return errors.New("nil dataplane")
 	}
-	peerDeleter, ok := s.dp.(peerSyncedSessionDeleter)
+	peerDeleter, ok := s.dp.(PeerSyncedSessionDeleter)
 	if !ok {
 		return errors.New("dataplane cannot apply scoped deletes")
 	}
