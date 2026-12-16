@@ -27,17 +27,21 @@ func (s *Server) bridgeDataplane19575() (bridgeDataplaneProvider19575, bool) {
 	return p, ok
 }
 
+func l2DataplaneError(err error) error {
+	if errors.Is(err, dpuserspace.ErrUserspaceHelperNotRunning) {
+		return status.Errorf(codes.Unavailable, "L2 userspace dataplane helper not running: %v", err)
+	}
+	return dataplaneActionError(err)
+}
+
 func (s *Server) showBridgeMACTable(bdFilter string, buf *strings.Builder) (*pb.ShowTextResponse, error) {
 	var entries []dpuserspace.L2MacEntryStatus
 	if p, ok := s.bridgeDataplane19575(); ok {
 		got, err := p.ReadBridgeMACTable(bdFilter)
 		if err != nil {
-			if !errors.Is(err, dpuserspace.ErrUserspaceHelperNotRunning) {
-				return nil, dataplaneActionError(err)
-			}
-		} else {
-			entries = got
+			return nil, l2DataplaneError(err)
 		}
+		entries = got
 	}
 	buf.WriteString(dpuserspace.FormatBridgeMACTable(entries, bdFilter))
 	return &pb.ShowTextResponse{Output: buf.String()}, nil
@@ -45,22 +49,23 @@ func (s *Server) showBridgeMACTable(bdFilter string, buf *strings.Builder) (*pb.
 
 func (s *Server) showBridgeDomains(bdFilter string, cfg *config.Config, buf *strings.Builder) (*pb.ShowTextResponse, error) {
 	var domains []dpuserspace.L2BridgeDomainStatus
+	configOnly := false
 	if p, ok := s.bridgeDataplane19575(); ok {
 		got, err := p.ReadBridgeDomains(bdFilter)
 		if err != nil {
-			if !errors.Is(err, dpuserspace.ErrUserspaceHelperNotRunning) {
-				return nil, dataplaneActionError(err)
-			}
-		} else {
-			domains = got
+			return nil, l2DataplaneError(err)
 		}
-	}
-	if len(domains) == 0 && cfg != nil && len(cfg.BridgeDomains) > 0 {
+		domains = got
+	} else if cfg != nil && len(cfg.BridgeDomains) > 0 {
 		domains = dpuserspace.BuildConfigFallbackBridgeDomains(cfg, bdFilter)
+		configOnly = len(domains) > 0
 	}
 	var l2Stats *dpuserspace.L2StatsStatus
 	if st, err := s.userspaceDataplaneStatus(); err == nil && st.L2Stats != nil {
 		l2Stats = st.L2Stats
+	}
+	if configOnly {
+		buf.WriteString("Note: dataplane not attached — showing configuration only\n")
 	}
 	buf.WriteString(dpuserspace.FormatBridgeDomains(domains, l2Stats, bdFilter))
 	return &pb.ShowTextResponse{Output: buf.String()}, nil
@@ -74,7 +79,7 @@ func (s *Server) clearBridgeMACTableAction(target string) (*pb.SystemActionRespo
 	bdFilter := strings.TrimSpace(target)
 	cleared, err := p.ClearBridgeMACTable(bdFilter)
 	if err != nil {
-		return nil, dataplaneActionError(err)
+		return nil, l2DataplaneError(err)
 	}
 	if bdFilter != "" {
 		return &pb.SystemActionResponse{
