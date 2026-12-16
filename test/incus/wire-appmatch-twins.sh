@@ -57,6 +57,46 @@ T8080=8080
 U53=53
 U5353=5353
 
+# wire_twins_parse_leg_sum <legs|tcplegs> <port> <sent-output>
+#
+# #20260: sum every exact `<port>=<count>` entry on matching `SENT <kind>=...`
+# lines so bracketed permit legs (`--leg 53:750 --leg 5353:1000 --leg 53:750`)
+# sum accurately to 1500 while exact-token matching prevents 53 matching 5353
+# or 80 matching 8080. Fails closed to 0 on missing/malformed output.
+wire_twins_parse_leg_sum() {
+	local kind="$1" port="$2" text="$3" v
+	v="$(awk -v kind="$kind" -v port="$port" '
+		$1 == "SENT" && index($2, kind "=") == 1 {
+			payload = substr($2, length(kind) + 2)
+			n = split(payload, pairs, ",")
+			for (i = 1; i <= n; i++) {
+				if (split(pairs[i], kv, "=") == 2 && kv[1] == port && kv[2] ~ /^[0-9]+$/) {
+					sum += kv[2]
+					found = 1
+				}
+			}
+		}
+		END { if (found) print sum; else print 0 }
+	' <<<"$text" 2>/dev/null || echo 0)"
+	[[ "$v" =~ ^[0-9]+$ ]] || v=0
+	printf '%s' "$v"
+}
+
+# wire_twins_capture_alive <local-log>
+#
+# #20260: verify the detached tcpdump recorded for <local-log> is STILL ALIVE
+# before stopping it. wire_capture_stop returns 0 for an already-dead pid, so
+# without this pre-stop liveness check a capture that died before/during the
+# UDP/5353 deny leg looked cleanly stopped and produced a false PASS.
+wire_twins_capture_alive() {
+	local local_log="$1" base pidfile pid
+	base="$(wire_capture_remote_base "$local_log")"
+	pidfile="${base}.remote.pid"
+	pid="$(wire_capture_remote_pid "$pidfile")"
+	[[ "$pid" =~ ^[0-9]+$ ]] || return 1
+	"$WIRE_CAPTURE_EXEC" sh -c "kill -0 $pid 2>/dev/null" >/dev/null 2>&1
+}
+
 if [[ "$MODE" == "selftest" ]]; then
 	pass=0
 	fail=0
@@ -91,6 +131,79 @@ if [[ "$MODE" == "selftest" ]]; then
 		pass=$((pass + 1))
 	else
 		echo "  FAIL  capture stop survives a dead starter exec, fails loud on an unkillable capture, and is watchdog-bounded with no stop (#16329)"
+		fail=$((fail + 1))
+	fi
+	# #20260: bracketed leg parser + mid-window capture death refusal.
+	s53="$(wire_twins_parse_leg_sum legs 53 "SENT legs=53=750,5353=1000,53=750")"
+	s5353="$(wire_twins_parse_leg_sum legs 5353 "SENT legs=53=750,5353=1000,53=750")"
+	s80="$(wire_twins_parse_leg_sum tcplegs 80 "SENT tcplegs=80=1500,8080=1000")"
+	if [[ "$s53" == "1500" && "$s5353" == "1000" && "$s80" == "1500" ]]; then
+		echo "  PASS  bracketed SENT legs parser sums split UDP/53 legs without matching 5353 (#20260)"
+		pass=$((pass + 1))
+	else
+		echo "  FAIL  bracketed SENT legs parser got 53=$s53 5353=$s5353 80=$s80 (#20260)"
+		fail=$((fail + 1))
+	fi
+	cell "blackout before trailing UDP/53 leg (only 750 lead observed) cannot PASS (#20260)" FAIL 1 -- 1500 1400 1000 0 1500 750 1000 0 0
+	# Prove wire_twins_capture_alive detects mid-window capture death even when
+	# wire_capture_stop returns 0 for the dead PID (#20260).
+	cap_tmp_base="${TMPDIR:-/var/worktrees/.cache/tmpdir}"
+	mkdir -p "$cap_tmp_base" || {
+		echo "  FAIL  cannot create temp base $cap_tmp_base (#20260)" >&2
+		fail=$((fail + 1))
+	}
+	if cap_t="$(mktemp -d "${cap_tmp_base}/xpf-twins-20260.XXXXXX")"; then
+		mkdir -p "$cap_t/bin" "$cap_t/remote"
+		cat >"$cap_t/bin/tcpdump" <<'STUB_TD'
+#!/usr/bin/env bash
+out=""
+while (($#)); do
+	case "$1" in
+	-w) out="$2"; shift 2 ;;
+	-i) shift 2 ;;
+	*) shift ;;
+	esac
+done
+trap 'exit 0' TERM INT
+printf 'tcpdump: listening on any, link-type LINUX_SLL\n' >&2
+: >"$out"
+while :; do sleep 0.2; done
+STUB_TD
+		chmod +x "$cap_t/bin/tcpdump"
+		_tw_exec() { (cd "$cap_t/remote" && PATH="$cap_t/bin:$PATH" "$@"); }
+		_tw_pull() { cp "$cap_t/remote$1" "$2"; }
+		WIRE_CAPTURE_EXEC=_tw_exec
+		WIRE_CAPTURE_PULL=_tw_pull
+		wire_capture_set_remote_base "$cap_t/remote/cap"
+		cap_log="$cap_t/cap.txt"
+		cap_ok=1
+		wire_capture_start "$cap_log" 30 any "udp" || cap_ok=0
+		wire_capture_ready "$cap_log" || cap_ok=0
+		wire_twins_capture_alive "$cap_log" || cap_ok=0
+		# Simulate capture dying mid-window (after UDP/53 lead, before/during UDP/5353).
+		cap_pid="$(wire_capture_remote_pid "$cap_t/remote/cap.remote.pid")"
+		kill -9 "$cap_pid" 2>/dev/null || true
+		for _ in {1..20}; do kill -0 "$cap_pid" 2>/dev/null || break; sleep 0.05; done
+		if wire_twins_capture_alive "$cap_log"; then cap_ok=0; fi
+		wire_capture_stop "$cap_log" || cap_ok=0
+		rm -rf "$cap_t"
+		if ((cap_ok == 1)); then
+			echo "  PASS  wire_twins_capture_alive detects mid-window capture death before stop (#20260)"
+			pass=$((pass + 1))
+		else
+			echo "  FAIL  wire_twins_capture_alive did not detect mid-window capture death (#20260)"
+			fail=$((fail + 1))
+		fi
+	else
+		echo "  FAIL  mktemp -d failed under $cap_tmp_base (#20260)" >&2
+		fail=$((fail + 1))
+	fi
+	if grep -q -- '--leg \$U53:\$U53_LEAD --leg \$U5353:\$DENY_N --leg \$U53:\$U53_TAIL' "$0" &&
+		grep -q 'wire_twins_capture_alive "\$CAPLOG"' "$0"; then
+		echo "  PASS  live Phase 2 brackets UDP/5353 with trailing UDP/53 and checks pre-stop capture liveness (#20260)"
+		pass=$((pass + 1))
+	else
+		echo "  FAIL  live Phase 2 missing bracketed UDP/53 tail or pre-stop liveness check (#20260)"
 		fail=$((fail + 1))
 	fi
 	cell "non-numeric input maps to VOID harness-void" VOID 2 -- 1500 x 1000 0 1500 1350 1000 0 0
@@ -192,12 +305,9 @@ wire_twins_capture_pull() { $SG "incus file pull ${SINK_EXEC}$1 $2" ; }
 
 # parse_leg <port> — offered count for one twin from the SENT legs= line.
 # Anchored on `legs=` with an optional comma-terminated prefix so port 80
-# never matches inside 8080. Reads the global SENT_LINE.
+# never matches inside 8080. Reads the global SENT_LINE (summing split legs).
 parse_leg() {
-	local v
-	v=$(sed -E "s/^.*legs=(.*,)?${1}=([0-9]+).*/\2/;t;d" <<<"$SENT_LINE" 2>/dev/null | head -1 || echo "")
-	[[ "$v" =~ ^[0-9]+$ ]] || v=0
-	printf '%s' "$v"
+	wire_twins_parse_leg_sum legs "$1" "$SENT_LINE"
 }
 
 # start_listener <port> <seconds> — sink-side TCP acceptor for the tcp/80
@@ -217,12 +327,9 @@ stop_listener() {
 }
 
 # parse_tcpleg <port> — offered count from the SENT tcplegs= line (global
-# SENT_TCP). Same anchoring discipline as parse_leg.
+# SENT_TCP). Same exact-token summing discipline as parse_leg.
 parse_tcpleg() {
-	local v
-	v=$(sed -E "s/^.*tcplegs=(.*,)?${1}=([0-9]+).*/\2/;t;d" <<<"$SENT_TCP" 2>/dev/null | head -1 || echo "")
-	[[ "$v" =~ ^[0-9]+$ ]] || v=0
-	printf '%s' "$v"
+	wire_twins_parse_leg_sum tcplegs "$1" "$SENT_TCP"
 }
 
 echo "=== wire_appmatch_twins: permit+deny twins on the wire ==="
@@ -403,7 +510,12 @@ sleep 3
 start_listener $T80 600
 SENT_TCP="$($SG "incus exec $CLUSTER_LAN_HOST -- timeout $STEP_TIMEOUT python3 $REMOTE_PROBE --dst $SINK --tcp-leg $T80:$PERMIT_N --tcp-leg $T8080:$DENY_N" 2>&1 || true)"
 echo "sender tcp: $SENT_TCP"
-SENT_LINE="$($SG "incus exec $CLUSTER_LAN_HOST -- timeout $STEP_TIMEOUT python3 $REMOTE_PROBE --dst $SINK --leg $U53:$PERMIT_N --leg $U5353:$DENY_N --rate 200" 2>&1 || true)"
+# #20260: bracket the UDP deny twin (5353) with leading + trailing UDP/53
+# permit halves (750 + 750 = 1500) so UDP/53 cannot reach the 1000-frame floor
+# unless frames sent AFTER 5353 also traversed the firewall and capture.
+U53_LEAD=$((PERMIT_N / 2))
+U53_TAIL=$((PERMIT_N - U53_LEAD))
+SENT_LINE="$($SG "incus exec $CLUSTER_LAN_HOST -- timeout $STEP_TIMEOUT python3 $REMOTE_PROBE --dst $SINK --leg $U53:$U53_LEAD --leg $U5353:$DENY_N --leg $U53:$U53_TAIL --rate 200" 2>&1 || true)"
 echo "sender udp: $SENT_LINE"
 stop_listener
 T80O=$(parse_tcpleg $T80)
@@ -411,10 +523,21 @@ T88O=$(parse_tcpleg $T8080)
 U53O=$(parse_leg $U53)
 U35O=$(parse_leg $U5353)
 sleep 5
+# #20260: verify the capture stayed alive through the deny tail + drain BEFORE
+# stopping it; an already-dead capture leaves the deny tail unmeasured -> VOID.
+CAP_ALIVE_BEFORE_STOP=0
+if wire_twins_capture_alive "$CAPLOG"; then
+	CAP_ALIVE_BEFORE_STOP=1
+fi
 # Verified stop BEFORE counting (#16329): unverified window = VOID.
 if ! wire_capture_stop "$CAPLOG"; then
 	echo "capture on $SINK_EXEC could not be stopped/verified; window unverified"
 	emit VOID harness-void "tcp80_offered=$T80O tcp80_observed=0 tcp8080_offered=$T88O tcp8080_observed=0 udp53_offered=$U53O udp53_observed=0 udp5353_offered=$U35O udp5353_observed=0 deny_leaked=0 permit_missing=0 cksum_bad=0"
+	exit 2
+fi
+if ((CAP_ALIVE_BEFORE_STOP == 0)); then
+	echo "capture on $SINK_EXEC died before stop; UDP deny tail unverified"
+	emit VOID capture-died "tcp80_offered=$T80O tcp80_observed=0 tcp8080_offered=$T88O tcp8080_observed=0 udp53_offered=$U53O udp53_observed=0 udp5353_offered=$U35O udp5353_observed=0 deny_leaked=0 permit_missing=0 cksum_bad=0"
 	exit 2
 fi
 if ! wire_capture_fetch "$CAPLOG"; then
