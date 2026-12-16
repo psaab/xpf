@@ -1044,6 +1044,7 @@ func (m *Manager) AllFeeds() map[string]FeedInfo {
 		result[name] = FeedInfo{
 			URL:                         fs.url,
 			Prefixes:                    len(fs.prefixes),
+			prefixes:                    fs.prefixes,
 			LastFetch:                   fs.lastFetch,
 			LastSuccess:                 fs.lastSuccess,
 			LastError:                   fs.lastError,
@@ -1076,8 +1077,12 @@ func (m *Manager) AllFeeds() map[string]FeedInfo {
 
 // FeedInfo holds display information about a feed.
 type FeedInfo struct {
-	URL       string
-	Prefixes  int
+	URL      string
+	Prefixes int
+	// prefixes shares the immutable canonical prefix slice for binding-level
+	// #14392 union-coverage checks in BindingEnforcement without copying on
+	// AllFeeds() (#20560). Unexported so callers cannot mutate feedState.
+	prefixes  []string
 	LastFetch time.Time // last successful fetch (alias of LastSuccess for show-path compat)
 
 	// Additive status fields (#2050).
