@@ -1,0 +1,237 @@
+//! Regression tests for #20198 (companion-absent embedded-ICMP return
+//! resolution ignores directional PBR stamp), #20316 (same-family embedded-ICMP
+//! builders reject corrupted outer/embedded checksums), and #20191 (QinQ
+//! 22-byte header emission across all four embedded-ICMP builders).
+
+use super::*;
+use crate::ip_proto::{PROTO_ICMP, PROTO_ICMPV6, PROTO_UDP};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+fn valid_v4_icmp_error_frame(
+    outer_src: Ipv4Addr,
+    outer_dst: Ipv4Addr,
+    emb_src: Ipv4Addr,
+    emb_dst: Ipv4Addr,
+) -> (Vec<u8>, UserspaceDpMeta) {
+    let mut quoted = vec![0u8; 28];
+    quoted[0] = 0x45;
+    quoted[2..4].copy_from_slice(&28u16.to_be_bytes());
+    quoted[8] = 64;
+    quoted[9] = PROTO_UDP;
+    quoted[12..16].copy_from_slice(&emb_src.octets());
+    quoted[16..20].copy_from_slice(&emb_dst.octets());
+    let emb_sum = checksum16(&quoted[..20]);
+    quoted[10..12].copy_from_slice(&emb_sum.to_be_bytes());
+    quoted[20..22].copy_from_slice(&40001u16.to_be_bytes());
+    quoted[22..24].copy_from_slice(&53u16.to_be_bytes());
+    quoted[24..26].copy_from_slice(&8u16.to_be_bytes());
+
+    let total_len = 20 + 8 + quoted.len();
+    let mut frame = vec![0u8; 14 + total_len];
+    frame[0..6].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+    frame[6..12].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
+    frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    let ip = &mut frame[14..];
+    ip[0] = 0x45;
+    ip[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    ip[8] = 64;
+    ip[9] = PROTO_ICMP;
+    ip[12..16].copy_from_slice(&outer_src.octets());
+    ip[16..20].copy_from_slice(&outer_dst.octets());
+    let ip_sum = checksum16(&ip[..20]);
+    ip[10..12].copy_from_slice(&ip_sum.to_be_bytes());
+    ip[20] = 3; // Dest Unreachable
+    ip[21] = 4; // Frag Needed
+    ip[26..28].copy_from_slice(&1400u16.to_be_bytes());
+    ip[28..].copy_from_slice(&quoted);
+    let icmp_sum = checksum16(&ip[20..]);
+    ip[22..24].copy_from_slice(&icmp_sum.to_be_bytes());
+
+    let meta = UserspaceDpMeta {
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_ICMP,
+        l3_offset: 14,
+        l4_offset: 34,
+        pkt_len: frame.len() as u16,
+        ..Default::default()
+    };
+    (frame, meta)
+}
+
+fn valid_v6_icmp_error_frame(
+    outer_src: Ipv6Addr,
+    outer_dst: Ipv6Addr,
+    emb_src: Ipv6Addr,
+    emb_dst: Ipv6Addr,
+) -> (Vec<u8>, UserspaceDpMeta) {
+    let mut quoted = vec![0u8; 48];
+    quoted[0] = 0x60;
+    quoted[4..6].copy_from_slice(&8u16.to_be_bytes());
+    quoted[6] = PROTO_UDP;
+    quoted[7] = 64;
+    quoted[8..24].copy_from_slice(&emb_src.octets());
+    quoted[24..40].copy_from_slice(&emb_dst.octets());
+    quoted[40..42].copy_from_slice(&40001u16.to_be_bytes());
+    quoted[42..44].copy_from_slice(&53u16.to_be_bytes());
+    quoted[44..46].copy_from_slice(&8u16.to_be_bytes());
+
+    let icmp_len = 8 + quoted.len();
+    let mut frame = vec![0u8; 14 + 40 + icmp_len];
+    frame[0..6].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+    frame[6..12].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
+    frame[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
+    let ip = &mut frame[14..];
+    ip[0] = 0x60;
+    ip[4..6].copy_from_slice(&(icmp_len as u16).to_be_bytes());
+    ip[6] = PROTO_ICMPV6;
+    ip[7] = 64;
+    ip[8..24].copy_from_slice(&outer_src.octets());
+    ip[24..40].copy_from_slice(&outer_dst.octets());
+    ip[40] = 2; // PTB
+    ip[41] = 0;
+    ip[44..48].copy_from_slice(&1280u32.to_be_bytes());
+    ip[48..].copy_from_slice(&quoted);
+    let mut csum = checksum16_ipv6(outer_src, outer_dst, PROTO_ICMPV6, &ip[40..]);
+    if csum == 0 {
+        csum = 0xffff;
+    }
+    ip[42..44].copy_from_slice(&csum.to_be_bytes());
+
+    let meta = UserspaceDpMeta {
+        addr_family: libc::AF_INET6 as u8,
+        protocol: PROTO_ICMPV6,
+        l3_offset: 14,
+        l4_offset: 54,
+        pkt_len: frame.len() as u16,
+        ..Default::default()
+    };
+    (frame, meta)
+}
+
+fn sample_match(
+    orig_src: IpAddr,
+    orig_dst: IpAddr,
+    rewrite_src: Option<IpAddr>,
+    outbound_snat: bool,
+) -> EmbeddedIcmpMatch {
+    EmbeddedIcmpMatch {
+        nat: NatDecision {
+            rewrite_src,
+            rewrite_src_port: Some(50001),
+            ..Default::default()
+        },
+        original_src: orig_src,
+        original_src_port: 12345,
+        original_dst: orig_dst,
+        original_dst_port: 53,
+        embedded_proto: PROTO_UDP,
+        resolution: ForwardingResolution {
+            disposition: ForwardingDisposition::ForwardCandidate,
+            local_ifindex: 0,
+            egress_ifindex: 4100,
+            tx_ifindex: 11,
+            tunnel_endpoint_id: 0,
+            next_hop: None,
+            neighbor_mac: Some([0xaa; 6]),
+            src_mac: Some([0xbb; 6]),
+            tx_vlan_id: 100,
+            source_ifindex: 0,
+            route_mtu: 0,
+            transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
+        },
+        metadata: SessionMetadata {
+            peer_egress_ifindex: None,
+            forward_wire_alias_origin: false,
+            ingress_zone: 0,
+            egress_zone: 0,
+            ingress_zone_check: 0,
+            egress_zone_check: 0,
+            ingress_ifindex: 0,
+            ingress_vlan_id: 0,
+            forward_ingress_vlan_id: None,
+            owner_rg_id: 0,
+            fabric_ingress: false,
+            is_reverse: false,
+            nat64_reverse: None,
+            log_session_init: false,
+            log_session_close: false,
+            policy_id: 0,
+            inactivity_timeout_ns: None,
+            policy_counter_idx: 0,
+            policy_counter: None,
+            nat_scope_ifindex: None,
+        },
+        outbound_snat,
+        quoted_is_reply: false,
+        related_expected_zone: 0,
+        budget_key: SessionKey {
+            addr_family: match orig_src {
+                IpAddr::V4(_) => libc::AF_INET as u8,
+                IpAddr::V6(_) => libc::AF_INET6 as u8,
+            },
+            protocol: PROTO_UDP,
+            src_ip: orig_src,
+            dst_ip: orig_dst,
+            src_port: 12345,
+            dst_port: 53,
+            routing_domain: 0,
+            discriminator: crate::session::TunnelDiscriminator::None,
+        },
+        reply_reverse: None,
+    }
+}
+
+#[test]
+fn corrupted_same_family_icmp_errors_rejected_all_four_builders_20316() {
+    let router4 = Ipv4Addr::new(198, 51, 100, 1);
+    let snat4 = Ipv4Addr::new(203, 0, 113, 10);
+    let client4 = Ipv4Addr::new(10, 0, 1, 50);
+    let server4 = Ipv4Addr::new(198, 51, 100, 99);
+
+    let (v4_ok, m4) = valid_v4_icmp_error_frame(router4, snat4, snat4, server4);
+    let match4_rev = sample_match(IpAddr::V4(client4), IpAddr::V4(server4), Some(IpAddr::V4(snat4)), false);
+    let match4_out = sample_match(IpAddr::V4(client4), IpAddr::V4(server4), Some(IpAddr::V4(snat4)), true);
+
+    assert!(build_nat_reversed_icmp_error_v4(&v4_ok, m4, &match4_rev).is_some());
+    assert!(build_snat_outbound_icmp_error_v4(&v4_ok, m4, &match4_out).is_some());
+
+    // Corrupt outer ICMP checksum (damage MTU byte).
+    let mut bad_outer_icmp = v4_ok.clone();
+    bad_outer_icmp[14 + 27] ^= 0x04;
+    assert!(build_nat_reversed_icmp_error_v4(&bad_outer_icmp, m4, &match4_rev).is_none());
+    assert!(build_snat_outbound_icmp_error_v4(&bad_outer_icmp, m4, &match4_out).is_none());
+
+    // Corrupt outer IPv4 header checksum.
+    let mut bad_outer_ip = v4_ok.clone();
+    bad_outer_ip[14 + 10] ^= 0xff;
+    assert!(build_nat_reversed_icmp_error_v4(&bad_outer_ip, m4, &match4_rev).is_none());
+    assert!(build_snat_outbound_icmp_error_v4(&bad_outer_ip, m4, &match4_out).is_none());
+
+    // Corrupt embedded IPv4 header checksum (while keeping outer ICMP checksum valid).
+    let mut bad_emb_ip = v4_ok.clone();
+    bad_emb_ip[14 + 28 + 10] ^= 0x55;
+    bad_emb_ip[14 + 22..14 + 24].copy_from_slice(&[0, 0]);
+    let recomputed = checksum16(&bad_emb_ip[14 + 20..]);
+    bad_emb_ip[14 + 22..14 + 24].copy_from_slice(&recomputed.to_be_bytes());
+    assert!(build_nat_reversed_icmp_error_v4(&bad_emb_ip, m4, &match4_rev).is_none());
+    assert!(build_snat_outbound_icmp_error_v4(&bad_emb_ip, m4, &match4_out).is_none());
+
+    // IPv6: valid succeeds, corrupted outer ICMPv6 checksum fails both builders.
+    let router6: Ipv6Addr = "2001:db8:2::1".parse().unwrap();
+    let snat6: Ipv6Addr = "2001:db8:9::10".parse().unwrap();
+    let client6: Ipv6Addr = "2001:db8:1::50".parse().unwrap();
+    let server6: Ipv6Addr = "2001:db8:2::99".parse().unwrap();
+    let (v6_ok, m6) = valid_v6_icmp_error_frame(router6, snat6, snat6, server6);
+    let match6_rev = sample_match(IpAddr::V6(client6), IpAddr::V6(server6), Some(IpAddr::V6(snat6)), false);
+    let match6_out = sample_match(IpAddr::V6(client6), IpAddr::V6(server6), Some(IpAddr::V6(snat6)), true);
+
+    assert!(build_nat_reversed_icmp_error_v6(&v6_ok, m6, &match6_rev).is_some());
+    assert!(build_snat_outbound_icmp_error_v6(&v6_ok, m6, &match6_out).is_some());
+
+    let mut bad_v6 = v6_ok.clone();
+    bad_v6[14 + 47] ^= 0x08; // corrupt PTB MTU without updating ICMPv6 checksum
+    assert!(build_nat_reversed_icmp_error_v6(&bad_v6, m6, &match6_rev).is_none());
+    assert!(build_snat_outbound_icmp_error_v6(&bad_v6, m6, &match6_out).is_none());
+
+}

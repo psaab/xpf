@@ -74,6 +74,44 @@ pub(in crate::afxdp::icmp_embed) fn domain_scoped_fallback_resolution(
         .resolution
 }
 
+/// #20198: resolve the companion-absent return-to-client target through the
+/// forward flow's NATIVE routing domain / ingress interface (never the
+/// directional PBR installing table), matching `shared_ops/reverse_synth.rs`
+/// (#10312). Unresolvable nonzero domains fail closed to `TableUnavailable`.
+pub(in crate::afxdp::icmp_embed) fn native_domain_fallback_resolution(
+    ctx: &NatMatchCtx<'_>,
+    forward_key: &SessionKey,
+    ingress_ifindex: i32,
+    ingress_vlan_id: u16,
+    target: IpAddr,
+) -> ForwardingResolution {
+    match crate::afxdp::forwarding::native_route_table_for_flow_target(
+        ctx.forwarding,
+        forward_key.routing_domain,
+        ingress_ifindex,
+        ingress_vlan_id,
+        None,
+        target,
+    ) {
+        crate::afxdp::forwarding::NativeRouteTable::Default => {
+            lookup_forwarding_resolution_with_dynamic(ctx.forwarding, ctx.dynamic_neighbors, target)
+                .resolution
+        }
+        crate::afxdp::forwarding::NativeRouteTable::Table { table, .. } => {
+            lookup_forwarding_resolution_in_table_with_dynamic(
+                ctx.forwarding,
+                ctx.dynamic_neighbors,
+                target,
+                Some(&table),
+            )
+            .resolution
+        }
+        crate::afxdp::forwarding::NativeRouteTable::Unresolvable { .. } => {
+            crate::afxdp::forwarding::table_unavailable_resolution()
+        }
+    }
+}
+
 /// #19164 v3: a matched reverse session, handed to the poll arm so the error's
 /// return route is the verdict a REPLY on that reverse would get
 /// (`session_glue::reverse_reply_resolution`), with the HA state and arrival the
@@ -113,10 +151,32 @@ impl ReplyReverse {
 /// Mirrors `icmp_embed.rs:460-483` semantics; the 10-param free
 /// function collapses to 5 params behind `NatMatchCtx`.
 #[inline]
+#[cfg(test)]
 pub(in crate::afxdp::icmp_embed) fn embedded_icmp_return_resolution(
     ctx: &mut NatMatchCtx<'_>,
     forward_key: &SessionKey,
     forward_decision: SessionDecision,
+    original_src: IpAddr,
+    now_ns: u64,
+) -> (ForwardingResolution, Option<ReplyReverse>) {
+    embedded_icmp_return_resolution_with_ingress(
+        ctx,
+        forward_key,
+        forward_decision,
+        0,
+        0,
+        original_src,
+        now_ns,
+    )
+}
+
+#[inline]
+pub(in crate::afxdp::icmp_embed) fn embedded_icmp_return_resolution_with_ingress(
+    ctx: &mut NatMatchCtx<'_>,
+    forward_key: &SessionKey,
+    forward_decision: SessionDecision,
+    ingress_ifindex: i32,
+    ingress_vlan_id: u16,
     original_src: IpAddr,
     now_ns: u64,
 ) -> (ForwardingResolution, Option<ReplyReverse>) {
@@ -141,8 +201,17 @@ pub(in crate::afxdp::icmp_embed) fn embedded_icmp_return_resolution(
             .then(|| ReplyReverse::new(reverse, &reverse_key));
         return (stored, reply_reverse);
     }
+    // #20198: resolve the return target in the client's NATIVE routing domain /
+    // ingress table rather than `forward_decision`'s directional PBR installing
+    // table, matching `reverse_synth.rs` (#10312).
     (
-        domain_scoped_fallback_resolution(ctx, forward_key, Some(forward_decision), original_src),
+        native_domain_fallback_resolution(
+            ctx,
+            forward_key,
+            ingress_ifindex,
+            ingress_vlan_id,
+            original_src,
+        ),
         None,
     )
 }

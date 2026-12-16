@@ -1932,6 +1932,21 @@ fn icmpv6_te_prefers_reverse_session_resolution_for_client_return_path() {
 }
 
 /// #13650: embedded-ICMP NAT builders must not rewrite bytes 4..6 of a
+fn recompute_outer_icmp_v4_checksum_20316(frame: &mut [u8]) {
+    frame[14 + 22..14 + 24].copy_from_slice(&[0, 0]);
+    let sum = checksum16(&frame[14 + 20..]);
+    frame[14 + 22..14 + 24].copy_from_slice(&sum.to_be_bytes());
+}
+
+fn recompute_outer_icmp_v6_checksum_20316(frame: &mut [u8], src: Ipv6Addr, dst: Ipv6Addr) {
+    frame[14 + 42..14 + 44].copy_from_slice(&[0, 0]);
+    let mut sum = checksum16_ipv6(src, dst, PROTO_ICMPV6, &frame[14 + 40..]);
+    if sum == 0 {
+        sum = 0xffff;
+    }
+    frame[14 + 42..14 + 44].copy_from_slice(&sum.to_be_bytes());
+}
+
 /// QUOTED ICMP/ICMPv6 message unless it is identifier-bearing. For a
 /// quoted Destination-Unreachable those bytes are the unused/MTU word,
 /// not an echo Identifier. Echo quotes keep the rewrite (control), and
@@ -1949,6 +1964,7 @@ fn icmp_embed_builder_nonbearing_quoted_icmp_keeps_word_13650() {
     let emb_l4 = 14 + 20 + 8 + 20;
     frame[emb_l4] = 3;
     frame[emb_l4 + 4..emb_l4 + 6].copy_from_slice(&0x1234u16.to_be_bytes());
+    recompute_outer_icmp_v4_checksum_20316(&mut frame);
     let m4 = EmbeddedIcmpMatch {
         reply_reverse: None,
         nat: NatDecision {
@@ -1979,6 +1995,7 @@ fn icmp_embed_builder_nonbearing_quoted_icmp_keeps_word_13650() {
     let mut echo_frame = frame.clone();
     echo_frame[emb_l4] = 8;
     echo_frame[emb_l4 + 4..emb_l4 + 6].copy_from_slice(&snat_port.to_be_bytes());
+    recompute_outer_icmp_v4_checksum_20316(&mut echo_frame);
     let out_echo = build_nat_reversed_icmp_error_v4(&echo_frame, icmp_err_meta_v4(), &m4)
         .expect("v4 echo reversal builds");
     assert_eq!(
@@ -2005,6 +2022,7 @@ fn icmp_embed_builder_nonbearing_quoted_icmp_keeps_word_13650() {
     frame6[emb6_l4 + 2..emb6_l4 + 4].copy_from_slice(&[0, 0]);
     let valid_csum = checksum16_ipv6(snat6, server6, PROTO_ICMPV6, &frame6[emb6_l4..emb6_l4 + 8]);
     frame6[emb6_l4 + 2..emb6_l4 + 4].copy_from_slice(&valid_csum.to_be_bytes());
+    recompute_outer_icmp_v6_checksum_20316(&mut frame6, router6, snat6);
     let mut m6 = icmpv6_te_match_fixture(snat6, client6, snat_port, client_port);
     m6.embedded_proto = PROTO_ICMPV6;
     m6.original_dst = IpAddr::V6(server6);
@@ -2027,6 +2045,7 @@ fn icmp_embed_builder_nonbearing_quoted_icmp_keeps_word_13650() {
     echo6[emb6_l4 + 2..emb6_l4 + 4].copy_from_slice(&[0, 0]);
     let ec = checksum16_ipv6(snat6, server6, PROTO_ICMPV6, &echo6[emb6_l4..emb6_l4 + 8]);
     echo6[emb6_l4 + 2..emb6_l4 + 4].copy_from_slice(&ec.to_be_bytes());
+    recompute_outer_icmp_v6_checksum_20316(&mut echo6, router6, snat6);
     let out6_echo =
         build_nat_reversed_icmp_error_v6(&echo6, meta6, &m6).expect("v6 echo reversal builds");
     assert_eq!(
@@ -2085,6 +2104,7 @@ fn icmp_embed_v6_truncated_quote_incremental_checksum_13650() {
     let orig_csum = checksum16_ipv6(snat6, server6, PROTO_ICMPV6, &full_echo);
     frame6[emb_l4..emb_l4 + 8].copy_from_slice(&full_echo[..8]);
     frame6[emb_l4 + 2..emb_l4 + 4].copy_from_slice(&orig_csum.to_be_bytes());
+    recompute_outer_icmp_v6_checksum_20316(&mut frame6, router6, snat6);
     let mut m6 = icmpv6_te_match_fixture(snat6, client6, snat_port, client_port);
     m6.embedded_proto = PROTO_ICMPV6;
     m6.original_dst = IpAddr::V6(server6);
@@ -2121,6 +2141,7 @@ fn icmp_embed_v6_truncated_quote_incremental_checksum_13650() {
     full_err[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
     let err_csum = checksum16_ipv6(snat6, server6, PROTO_ICMPV6, &full_err);
     f2[emb_l4 + 2..emb_l4 + 4].copy_from_slice(&err_csum.to_be_bytes());
+    recompute_outer_icmp_v6_checksum_20316(&mut f2, router6, snat6);
     let out2 = build_nat_reversed_icmp_error_v6(&f2, meta6, &m6).expect("v6 non-echo builds");
     assert_eq!(&out2[emb_l4 + 4..emb_l4 + 6], &0x1234u16.to_be_bytes());
     let mut wo2 = crate::afxdp::frame::ipv6_words_from_octets(snat6.octets()).to_vec();
@@ -2166,6 +2187,7 @@ fn icmp_embed_v6_snat_outbound_non_echo_addr_delta_13650() {
     hdr[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
     let c0 = checksum16_ipv6(snat6, server6, PROTO_ICMPV6, &hdr);
     f[emb_l4 + 2..emb_l4 + 4].copy_from_slice(&c0.to_be_bytes());
+    recompute_outer_icmp_v6_checksum_20316(&mut f, router6, snat6);
     let mut m6 = icmpv6_te_match_fixture(snat6, client6, snat_port, client_port);
     m6.embedded_proto = PROTO_ICMPV6;
     m6.original_dst = IpAddr::V6(server6);
@@ -2222,6 +2244,7 @@ fn icmp_embed_v6_addr_delta_without_port_rewrite_13650() {
     // translated dst in this synthetic match (rewrite_dst=server6)
     let c0 = checksum16_ipv6(snat6, server6, PROTO_ICMPV6, &hdr);
     f[emb_l4 + 2..emb_l4 + 4].copy_from_slice(&c0.to_be_bytes());
+    recompute_outer_icmp_v6_checksum_20316(&mut f, router6, snat6);
     let mut m = icmpv6_te_match_fixture(snat6, client6, snat_port, client_port);
     m.embedded_proto = PROTO_ICMPV6;
     m.nat.rewrite_src = None;
@@ -2259,6 +2282,7 @@ fn icmp_embed_v6_addr_delta_without_port_rewrite_13650() {
     f2[emb_l4] = 1;
     f2[emb_l4 + 4..emb_l4 + 6].copy_from_slice(&0x1234u16.to_be_bytes());
     f2[emb_l4 + 2..emb_l4 + 4].copy_from_slice(&c1.to_be_bytes());
+    recompute_outer_icmp_v6_checksum_20316(&mut f2, router6, snat6);
     let mut m2 = icmpv6_te_match_fixture(snat6, client6, snat_port, client_port);
     m2.embedded_proto = PROTO_ICMPV6;
     m2.original_dst = IpAddr::V6(server6);
@@ -2311,6 +2335,7 @@ fn icmp_embed_v6_zero_quoted_checksum_adjusted_13773() {
             0,
             "fixture: quoted checksum genuinely zero"
         );
+        recompute_outer_icmp_v6_checksum_20316(&mut f, router6, snat6);
         f
     };
     // Reverse: adjust source address and echo identifier.

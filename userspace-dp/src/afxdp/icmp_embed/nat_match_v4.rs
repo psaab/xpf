@@ -3,7 +3,7 @@ use super::parse::{embedded_reply_key, parse_embedded_v4};
 use super::outer_error_atomic;
 use super::return_resolution::{
     ReplyReverse, domain_scoped_fallback_resolution, embedded_icmp_quoted_reply_resolution,
-    embedded_icmp_return_resolution,
+    embedded_icmp_return_resolution_with_ingress,
 };
 
 /// IPv4-outer branch of `try_embedded_icmp_nat_match_from_frame`.
@@ -148,10 +148,12 @@ pub(in crate::afxdp::icmp_embed) fn match_outer_v4(
         // no-op.
         let original_dst = fwd.key.dst_ip;
         let original_dst_port = fwd.key.dst_port;
-        let (resolution, reply_reverse) = embedded_icmp_return_resolution(
+        let (resolution, reply_reverse) = embedded_icmp_return_resolution_with_ingress(
             ctx,
             &fwd.key,
             fwd.decision,
+            fwd.metadata.ingress_ifindex as i32,
+            fwd.metadata.ingress_vlan_id,
             original_src,
             now_ns,
         );
@@ -458,8 +460,15 @@ pub(in crate::afxdp::icmp_embed) fn match_outer_v4(
     } else if quoted_is_reply {
         (sl_decision.resolution, None, resolved.lookup.metadata)
     } else {
-        let (resolution, reply_reverse) =
-            embedded_icmp_return_resolution(ctx, &embedded_key, sl_decision, emb_src, now_ns);
+        let (resolution, reply_reverse) = embedded_icmp_return_resolution_with_ingress(
+            ctx,
+            &embedded_key,
+            sl_decision,
+            resolved.lookup.metadata.ingress_ifindex as i32,
+            resolved.lookup.metadata.ingress_vlan_id,
+            emb_src,
+            now_ns,
+        );
         (
             resolution,
             (!quoted_is_reply).then_some(reply_reverse).flatten(),

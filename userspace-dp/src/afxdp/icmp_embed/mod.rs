@@ -62,6 +62,8 @@ mod parse;
 mod return_resolution;
 pub(in crate::afxdp) use self::return_resolution::ReplyReverse;
 mod session_match;
+#[cfg(test)]
+mod tests_20198_20316;
 // #9901 (F-077): the quoted-L4 floor counter lives in the private `parse`
 // submodule; the status vertical (`afxdp/coordinator/status.rs`) reads it
 // through this re-export at the same visibility.
@@ -1697,8 +1699,12 @@ mod return_resolution_15771 {
         assert_tenant(&resolution, "quoted-reply v6");
     }
 
-    /// A stamped installing table (PBR or native install stamp) scopes the
-    /// return fallback even when the key itself carries domain 0.
+    /// #20198: a directional PBR installing-table stamp on the forward decision
+    /// must NOT hijack companion-absent return-to-client resolution onto the
+    /// PBR table: the client belongs to its native routing domain (`domain 0` ->
+    /// default table), matching `reverse_synth.rs` (#10312). Meanwhile
+    /// `domain_scoped_fallback_resolution` still honors the installing stamp
+    /// for forward/quoted-reply resolution.
     #[test]
     fn return_resolution_stamped_install_table_scopes_fallback_15771() {
         let (domain, check) = tenant_identity();
@@ -1715,7 +1721,20 @@ mod return_resolution_15771 {
             1_000,
         )
         .0;
-        assert_tenant(&resolution, "stamped return v4");
+        assert_eq!(
+            resolution.egress_ifindex, DEFAULT_EGRESS,
+            "return-to-client must ignore forward PBR stamp and resolve in native table (#20198)"
+        );
+        assert_eq!(resolution.neighbor_mac, Some(DEFAULT_MAC));
+
+        // Forward/quoted-reply fallback still honors the stamped installing table.
+        let fwd_res = super::return_resolution::domain_scoped_fallback_resolution(
+            &h.ctx(),
+            &key,
+            Some(decision),
+            IpAddr::V4(v4_target()),
+        );
+        assert_tenant(&fwd_res, "stamped quoted-reply v4");
     }
 
     /// An unresolvable stamp must fail closed, never probe the default table.

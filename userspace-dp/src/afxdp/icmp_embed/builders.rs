@@ -1,6 +1,67 @@
 use super::parse::parse_embedded_v6_l4;
 use super::*;
 
+/// #20316: validate the inbound IPv4 outer header checksum, outer ICMPv4
+/// checksum, and embedded IPv4 header checksum (RFC 5508 §4.1 REQ-3) before
+/// mutating/recomputing, so corrupted errors are dropped rather than healed.
+#[inline]
+fn inbound_icmp_error_v4_checksums_valid(payload: &[u8], ihl: usize) -> bool {
+    let Some(outer_ip) = payload.get(..ihl) else {
+        return false;
+    };
+    if checksum16(outer_ip) != 0 {
+        return false;
+    }
+    let Some(outer_icmp) = payload.get(ihl..) else {
+        return false;
+    };
+    if outer_icmp.len() < 8 || checksum16(outer_icmp) != 0 {
+        return false;
+    }
+    let emb_ip_offset = ihl + 8;
+    let Some(emb_ip_head) = payload.get(emb_ip_offset..emb_ip_offset + 20) else {
+        return false;
+    };
+    let emb_ihl = ((emb_ip_head[0] & 0x0f) as usize) * 4;
+    if emb_ihl < 20 {
+        return false;
+    }
+    let Some(emb_ip) = payload.get(emb_ip_offset..emb_ip_offset + emb_ihl) else {
+        return false;
+    };
+    checksum16(emb_ip) == 0
+}
+
+/// #20316: validate the inbound outer ICMPv6 checksum over the original IPv6
+/// pseudo-header before mutating/recomputing.
+#[inline]
+fn inbound_icmp_error_v6_checksum_valid(payload: &[u8], icmp_offset: usize) -> bool {
+    let Some(src_slice) = payload.get(8..24) else {
+        return false;
+    };
+    let Some(dst_slice) = payload.get(24..40) else {
+        return false;
+    };
+    let (Ok(src_octets), Ok(dst_octets)) = (
+        <[u8; 16]>::try_from(src_slice),
+        <[u8; 16]>::try_from(dst_slice),
+    ) else {
+        return false;
+    };
+    let Some(icmp6_data) = payload.get(icmp_offset..) else {
+        return false;
+    };
+    if icmp6_data.len() < 8 {
+        return false;
+    }
+    checksum16_ipv6(
+        Ipv6Addr::from(src_octets),
+        Ipv6Addr::from(dst_octets),
+        PROTO_ICMPV6,
+        icmp6_data,
+    ) == 0
+}
+
 /// Rewrite an IPv4 ICMP error packet so it appears to originate from
 /// (and be addressed to) the original pre-NAT client. Mirrors
 /// `icmp_embed.rs:531-643` literally.
@@ -55,6 +116,9 @@ pub(in crate::afxdp::icmp_embed) fn build_nat_reversed_icmp_error_v4(
     } else {
         packet
     };
+    if !inbound_icmp_error_v4_checksums_valid(payload, ihl) {
+        return None;
+    }
 
     let out_eth_len = if vlan_id > 0 { 18 } else { 14 };
     let mut out = vec![0u8; out_eth_len + payload.len()];
@@ -229,6 +293,11 @@ pub(in crate::afxdp::icmp_embed) fn build_nat_reversed_icmp_error_v6(
     } else {
         packet
     };
+    let pre_icmp_offset =
+        v6_rel_l4_offset(payload, meta.l3_offset, meta.l4_offset, meta.addr_family)?;
+    if !inbound_icmp_error_v6_checksum_valid(payload, pre_icmp_offset) {
+        return None;
+    }
 
     let out_eth_len = if vlan_id > 0 { 18 } else { 14 };
     let mut out = vec![0u8; out_eth_len + payload.len()];
@@ -440,6 +509,9 @@ pub(in crate::afxdp::icmp_embed) fn build_snat_outbound_icmp_error_v4(
     } else {
         packet
     };
+    if !inbound_icmp_error_v4_checksums_valid(payload, ihl) {
+        return None;
+    }
 
     let out_eth_len = if vlan_id > 0 { 18 } else { 14 };
     let mut out = vec![0u8; out_eth_len + payload.len()];
@@ -592,6 +664,11 @@ pub(in crate::afxdp::icmp_embed) fn build_snat_outbound_icmp_error_v6(
     } else {
         packet
     };
+    let pre_icmp_offset =
+        v6_rel_l4_offset(payload, meta.l3_offset, meta.l4_offset, meta.addr_family)?;
+    if !inbound_icmp_error_v6_checksum_valid(payload, pre_icmp_offset) {
+        return None;
+    }
 
     let out_eth_len = if vlan_id > 0 { 18 } else { 14 };
     let mut out = vec![0u8; out_eth_len + payload.len()];
