@@ -160,28 +160,30 @@ type flowSteeringBalancer struct {
 	// stateMu guards configuration, capability cache, rate baselines, pending
 	// deletions, and managed hardware rules. NEVER held across SIOCETHTOOL
 	// ioctls, `statusFn()`, or goroutine joins.
-	stateMu              sync.Mutex
-	configGen            uint64
-	enabled              bool
-	workers              int
-	allowed              []string
-	ifaceProbe           map[string]flowSteerProbeEntry
-	installBackoff       map[string]flowSteerBackoffEntry
-	installedFlowTypes   map[string]map[string]bool
-	unsupportedFlowTypes map[string]map[string]bool
-	ineffectiveUntil     map[string]map[flowSteerTuple]time.Time
-	prevBytes            map[flowSteerBaselineKey]flowSteerBaseline
-	prevWorkerRuntime    map[uint32]flowSteerWorkerSample
-	lastWorkerCPU        map[uint32]float64
-	workerCPUEpoch       uint64
-	lastCPUMoveEpoch     map[string]map[uint32]uint64
-	lastStatusPID        int
-	lastStatusHasMeas    bool
-	lastStatusMeasSeq    uint64
-	lastStatusObsSeq     uint64
-	statusSnapCount      uint64
-	managedRules         map[string]map[flowSteerTuple]*managedFlowRule
-	pendingDeletes       []pendingRuleDelete
+	stateMu               sync.Mutex
+	configGen             uint64
+	enabled               bool
+	workers               int
+	allowed               []string
+	ifaceProbe            map[string]flowSteerProbeEntry
+	installBackoff        map[string]flowSteerBackoffEntry
+	installedFlowTypes    map[string]map[string]bool
+	unsupportedFlowTypes  map[string]map[string]bool
+	ineffectiveUntil      map[string]map[flowSteerTuple]time.Time
+	prevBytes             map[flowSteerBaselineKey]flowSteerBaseline
+	prevWorkerRuntime     map[uint32]flowSteerWorkerSample
+	lastWorkerCPU         map[uint32]float64
+	workerCPUEpoch        uint64
+	lastCPUMoveEpoch      map[string]map[uint32]uint64
+	lastStatusPID         int
+	lastStatusHasMeas     bool
+	lastStatusMeasSeq     uint64
+	lastStatusObsSeq      uint64
+	statusSnapCount       uint64
+	managedRules          map[string]map[flowSteerTuple]*managedFlowRule
+	pendingDeletes        []pendingRuleDelete
+	ntupleOwned           map[string]bool
+	pendingNtupleRestores map[string]struct{}
 }
 
 func newFlowSteeringBalancer(nic flowSteerNIC, statusFn flowSteerStatusFn) *flowSteeringBalancer {
@@ -189,21 +191,23 @@ func newFlowSteeringBalancer(nic flowSteerNIC, statusFn flowSteerStatusFn) *flow
 		nic = newIoctlFlowSteerNIC()
 	}
 	return &flowSteeringBalancer{
-		nic:                  nic,
-		statusFn:             statusFn,
-		nowFn:                time.Now,
-		tickInterval:         flowSteerTickInterval,
-		reconcileCh:          make(chan struct{}, 1),
-		ifaceProbe:           make(map[string]flowSteerProbeEntry),
-		installBackoff:       make(map[string]flowSteerBackoffEntry),
-		installedFlowTypes:   make(map[string]map[string]bool),
-		unsupportedFlowTypes: make(map[string]map[string]bool),
-		ineffectiveUntil:     make(map[string]map[flowSteerTuple]time.Time),
-		prevBytes:            make(map[flowSteerBaselineKey]flowSteerBaseline),
-		prevWorkerRuntime:    make(map[uint32]flowSteerWorkerSample),
-		lastWorkerCPU:        make(map[uint32]float64),
-		lastCPUMoveEpoch:     make(map[string]map[uint32]uint64),
-		managedRules:         make(map[string]map[flowSteerTuple]*managedFlowRule),
+		nic:                   nic,
+		statusFn:              statusFn,
+		nowFn:                 time.Now,
+		tickInterval:          flowSteerTickInterval,
+		reconcileCh:           make(chan struct{}, 1),
+		ifaceProbe:            make(map[string]flowSteerProbeEntry),
+		installBackoff:        make(map[string]flowSteerBackoffEntry),
+		installedFlowTypes:    make(map[string]map[string]bool),
+		unsupportedFlowTypes:  make(map[string]map[string]bool),
+		ineffectiveUntil:      make(map[string]map[flowSteerTuple]time.Time),
+		prevBytes:             make(map[flowSteerBaselineKey]flowSteerBaseline),
+		prevWorkerRuntime:     make(map[uint32]flowSteerWorkerSample),
+		lastWorkerCPU:         make(map[uint32]float64),
+		lastCPUMoveEpoch:      make(map[string]map[uint32]uint64),
+		managedRules:          make(map[string]map[flowSteerTuple]*managedFlowRule),
+		ntupleOwned:           make(map[string]bool),
+		pendingNtupleRestores: make(map[string]struct{}),
 	}
 }
 
@@ -329,10 +333,13 @@ func (b *flowSteeringBalancer) StopWithBudget(budget time.Duration) bool {
 		return false
 	}
 
-	// Snapshot and clear all managed + pending rules under stateMu, then run
-	// rule deletions off-lock under the remaining shutdown budget.
+	// Snapshot and clear all managed + pending rules and owned ntuple feature
+	// bits under stateMu, then run deletions and feature restores off-lock
+	// under the remaining shutdown budget (#20281).
 	b.stateMu.Lock()
 	toDelete := b.collectAllDeletesLocked()
+	b.enqueueAllNtupleRestoresLocked()
+	toRestore := b.collectAllNtupleRestoresLocked()
 	b.enabled = false
 	b.workers = 0
 	b.allowed = nil
@@ -342,20 +349,36 @@ func (b *flowSteeringBalancer) StopWithBudget(budget time.Duration) bool {
 	clear(b.lastCPUMoveEpoch)
 	b.stateMu.Unlock()
 
-	if len(toDelete) == 0 {
+	if len(toDelete) == 0 && len(toRestore) == 0 {
 		return true
 	}
 
 	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), rem)
 	defer cleanupCancel()
+	failedDeleteIface := make(map[string]bool)
 	for _, del := range toDelete {
 		if cleanupCtx.Err() != nil {
 			return false
 		}
 		if err := b.nic.deleteRule(cleanupCtx, del.iface, del.ruleID); err != nil {
 			if !isEthtoolRuleAbsentErr(err) {
+				failedDeleteIface[del.iface] = true
 				slog.Warn("flow-steering: failed to delete ntuple rule during shutdown cleanup",
 					"iface", del.iface, "rule_id", del.ruleID, "err", err)
+			}
+		}
+	}
+	if restorer, ok := b.nic.(flowSteerNtupleRestorer); ok {
+		for _, iface := range toRestore {
+			if cleanupCtx.Err() != nil {
+				return false
+			}
+			if failedDeleteIface[iface] {
+				continue
+			}
+			if err := restorer.disableNtuple(cleanupCtx, iface); err != nil {
+				slog.Warn("flow-steering: failed to restore rx-ntuple-filter during shutdown cleanup",
+					"iface", iface, "err", err)
 			}
 		}
 	}
@@ -382,6 +405,7 @@ func (b *flowSteeringBalancer) Reconcile(enabled bool, workers int, allowed []st
 	if !enabled || workers <= 1 || len(cleanAllowed) == 0 {
 		b.configGen++
 		b.enqueueAllManagedRulesLocked()
+		b.enqueueAllNtupleRestoresLocked()
 		b.enabled = false
 		b.workers = workers
 		b.allowed = nil
@@ -415,6 +439,11 @@ func (b *flowSteeringBalancer) Reconcile(enabled bool, workers int, allowed []st
 	for iface := range b.managedRules {
 		if !allowedSet[iface] {
 			b.enqueueInterfaceManagedRulesLocked(iface)
+		}
+	}
+	for iface := range b.ntupleOwned {
+		if !allowedSet[iface] {
+			b.enqueueInterfaceNtupleRestoreLocked(iface)
 		}
 	}
 	for iface := range b.ifaceProbe {
@@ -523,6 +552,10 @@ func (b *flowSteeringBalancer) tick(ctx context.Context) {
 	// interface removal, worker shrink, or prior transient delete retry debt)
 	// off-lock BEFORE checking b.enabled so disables flush immediately.
 	b.drainPendingDeletes(ctx)
+	if ctx.Err() != nil || b.stopped.Load() {
+		return
+	}
+	b.drainPendingNtupleRestores(ctx)
 	if ctx.Err() != nil || b.stopped.Load() {
 		return
 	}
@@ -1283,6 +1316,7 @@ func (b *flowSteeringBalancer) executeMoveBatchesOffLock(
 							"iface", iface, "rule_id", mv.oldRuleID, "err", err)
 						b.markInterfacePermanentUnsupported(iface, planGen)
 						b.drainPendingDeletes(ctx)
+						b.drainPendingNtupleRestores(ctx)
 						break
 					}
 					if isEthtoolRuleAbsentErr(err) {
@@ -1325,6 +1359,7 @@ func (b *flowSteeringBalancer) executeMoveBatchesOffLock(
 						"iface", iface, "flow_type", mv.tuple.flowType, "err", err)
 					b.markInterfacePermanentUnsupported(iface, planGen)
 					b.drainPendingDeletes(ctx)
+					b.drainPendingNtupleRestores(ctx)
 					break
 				}
 				if isEthtoolNoSpaceErr(err) {
@@ -1399,8 +1434,95 @@ func (b *flowSteeringBalancer) markInterfacePermanentUnsupported(iface string, g
 	}
 	b.ifaceProbe[iface] = flowSteerProbeEntry{status: flowSteerProbeUnsupportedPermanent}
 	// Enqueue any already-managed rules on iface for deletion so disabling the
-	// interface never strands rules installed earlier (#20279).
+	// interface never strands rules installed earlier (#20279), and queue
+	// rx-ntuple-filter restoration if we turned it on (#20281).
 	b.enqueueInterfaceManagedRulesLocked(iface)
+	b.enqueueInterfaceNtupleRestoreLocked(iface)
+}
+
+func (b *flowSteeringBalancer) enqueueInterfaceNtupleRestoreLocked(iface string) {
+	if !b.ntupleOwned[iface] {
+		return
+	}
+	delete(b.ntupleOwned, iface)
+	b.pendingNtupleRestores[iface] = struct{}{}
+}
+
+func (b *flowSteeringBalancer) enqueueAllNtupleRestoresLocked() {
+	for iface := range b.ntupleOwned {
+		b.pendingNtupleRestores[iface] = struct{}{}
+	}
+	clear(b.ntupleOwned)
+}
+
+func (b *flowSteeringBalancer) collectAllNtupleRestoresLocked() []string {
+	if len(b.pendingNtupleRestores) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(b.pendingNtupleRestores))
+	for iface := range b.pendingNtupleRestores {
+		out = append(out, iface)
+	}
+	sort.Strings(out)
+	clear(b.pendingNtupleRestores)
+	return out
+}
+
+func (b *flowSteeringBalancer) drainPendingNtupleRestores(ctx context.Context) {
+	restorer, ok := b.nic.(flowSteerNtupleRestorer)
+	if !ok {
+		return
+	}
+	b.stateMu.Lock()
+	if len(b.pendingNtupleRestores) == 0 {
+		b.stateMu.Unlock()
+		return
+	}
+	pendingDeleteIfaces := make(map[string]bool, len(b.pendingDeletes))
+	for _, del := range b.pendingDeletes {
+		pendingDeleteIfaces[del.iface] = true
+	}
+	var ready []string
+	for iface := range b.pendingNtupleRestores {
+		if len(b.managedRules[iface]) > 0 || pendingDeleteIfaces[iface] {
+			// Wait until every daemon-owned rule on iface is deleted first.
+			continue
+		}
+		ready = append(ready, iface)
+	}
+	sort.Strings(ready)
+	for _, iface := range ready {
+		delete(b.pendingNtupleRestores, iface)
+	}
+	b.stateMu.Unlock()
+
+	var requeue []string
+	for i, iface := range ready {
+		if ctx.Err() != nil || b.stopped.Load() {
+			requeue = append(requeue, ready[i:]...)
+			break
+		}
+		if err := restorer.disableNtuple(ctx, iface); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				requeue = append(requeue, ready[i:]...)
+				break
+			}
+			slog.Warn("flow-steering: failed to restore rx-ntuple-filter, retaining retry debt",
+				"iface", iface, "err", err)
+			requeue = append(requeue, iface)
+		} else {
+			slog.Debug("flow-steering: restored rx-ntuple-filter to off", "iface", iface)
+		}
+	}
+	if len(requeue) > 0 {
+		b.stateMu.Lock()
+		for _, iface := range requeue {
+			if !b.ntupleOwned[iface] {
+				b.pendingNtupleRestores[iface] = struct{}{}
+			}
+		}
+		b.stateMu.Unlock()
+	}
 }
 
 // recordPerFlowTypeUnsupported distinguishes a per-flow-type driver refusal
@@ -1502,22 +1624,40 @@ func (b *flowSteeringBalancer) probeInterface(ctx context.Context, iface string,
 }
 
 func (b *flowSteeringBalancer) commitProbeOutcome(iface string, gen uint64, outcome flowSteerProbeStatus, now time.Time) {
+	ownedNow := false
+	if restorer, ok := b.nic.(flowSteerNtupleRestorer); ok {
+		ownedNow = restorer.ntupleEnabledByUs(iface)
+	}
+
 	b.stateMu.Lock()
 	defer b.stateMu.Unlock()
 	if b.stopped.Load() || !b.enabled || b.configGen != gen || !slices.Contains(b.allowed, iface) {
+		if ownedNow {
+			b.pendingNtupleRestores[iface] = struct{}{}
+		}
 		return
 	}
 	switch outcome {
 	case flowSteerProbeSupported:
 		b.ifaceProbe[iface] = flowSteerProbeEntry{status: flowSteerProbeSupported}
+		if ownedNow {
+			b.ntupleOwned[iface] = true
+			delete(b.pendingNtupleRestores, iface)
+		}
 	case flowSteerProbeUnsupportedPermanent:
 		b.ifaceProbe[iface] = flowSteerProbeEntry{status: flowSteerProbeUnsupportedPermanent}
+		if ownedNow {
+			b.pendingNtupleRestores[iface] = struct{}{}
+		}
 	case flowSteerProbeTransientFail:
 		prev := b.ifaceProbe[iface]
 		prev.status = flowSteerProbeTransientFail
 		prev.failures++
 		prev.nextAttempt = now.Add(expBackoff(flowSteerProbeBackoffInit, flowSteerProbeBackoffMax, prev.failures))
 		b.ifaceProbe[iface] = prev
+		if ownedNow {
+			b.pendingNtupleRestores[iface] = struct{}{}
+		}
 	}
 }
 

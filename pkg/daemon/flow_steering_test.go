@@ -39,6 +39,8 @@ type fakeFlowSteerNIC struct {
 	probeStatus      map[string]flowSteerProbeStatus
 	probeErr         map[string]error
 	probeNeedsEnable map[string]bool
+	ntupleOwned      map[string]bool
+	disableErr       error
 	addErr           error
 	delErr           error
 	onCall           func(ctx context.Context, call fakeNICCall) // optional hook (called unlocked)
@@ -54,6 +56,7 @@ func newFakeFlowSteerNIC() *fakeFlowSteerNIC {
 		probeStatus:      make(map[string]flowSteerProbeStatus),
 		probeErr:         make(map[string]error),
 		probeNeedsEnable: make(map[string]bool),
+		ntupleOwned:      make(map[string]bool),
 		nextRuleID:       100,
 		activeRules:      make(map[string]map[uint32]fakeSteerRule),
 	}
@@ -111,6 +114,9 @@ func (f *fakeFlowSteerNIC) probeAndEnableNtuple(
 		f.mu.Lock()
 		f.calls = append(f.calls, fakeNICCall{op: "enable", iface: iface})
 		f.probeNeedsEnable[iface] = false
+		if status == flowSteerProbeSupported {
+			f.ntupleOwned[iface] = true
+		}
 		f.mu.Unlock()
 	}
 	return status, err
@@ -177,6 +183,27 @@ func (f *fakeFlowSteerNIC) deleteRule(ctx context.Context, iface string, ruleID 
 	if m := f.activeRules[iface]; m != nil {
 		delete(m, ruleID)
 	}
+	return nil
+}
+
+func (f *fakeFlowSteerNIC) ntupleEnabledByUs(iface string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.ntupleOwned[iface]
+}
+
+func (f *fakeFlowSteerNIC) disableNtuple(ctx context.Context, iface string) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, fakeNICCall{op: "disable", iface: iface})
+	if f.disableErr != nil {
+		return f.disableErr
+	}
+	delete(f.ntupleOwned, iface)
+	f.probeNeedsEnable[iface] = true
 	return nil
 }
 

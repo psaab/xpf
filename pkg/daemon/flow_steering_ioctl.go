@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"runtime"
 	"strings"
+	"sync"
 	"unsafe"
 
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
@@ -133,6 +134,14 @@ type flowSteerNIC interface {
 	readQueueCount(iface string) (int, error)
 }
 
+// flowSteerNtupleRestorer is optionally implemented by flowSteerNIC backends
+// that track xpf-owned OFF->ON rx-ntuple-filter transitions and can restore
+// the feature bit back to OFF on disable, release, or shutdown (#20281).
+type flowSteerNtupleRestorer interface {
+	ntupleEnabledByUs(iface string) bool
+	disableNtuple(ctx context.Context, iface string) error
+}
+
 // ifreqEthtool matches Linux `struct ifreq` for SIOCETHTOOL (40 bytes on 64-bit
 // Linux: 16-byte NUL-terminated ifr_name + ifr_data pointer at offset 16).
 type ifreqEthtool struct {
@@ -157,13 +166,95 @@ func validEthtoolIfaceName(iface string) bool {
 type ioctlFlowSteerNIC struct {
 	ioctlFn      func(iface string, payload []byte) (uintptr, error)
 	queueCountFn func(iface string) (int, error)
+	ntupleMu     sync.Mutex
+	enabledByUs  map[string]bool
 }
 
 func newIoctlFlowSteerNIC() *ioctlFlowSteerNIC {
 	return &ioctlFlowSteerNIC{
 		ioctlFn:      siocEthtool,
 		queueCountFn: (realRSSExecutor{}).readQueueCount,
+		enabledByUs:  make(map[string]bool),
 	}
+}
+
+func (n *ioctlFlowSteerNIC) setNtupleEnabledByUs(iface string, owned bool) {
+	n.ntupleMu.Lock()
+	defer n.ntupleMu.Unlock()
+	if n.enabledByUs == nil {
+		n.enabledByUs = make(map[string]bool)
+	}
+	if owned {
+		n.enabledByUs[iface] = true
+	} else {
+		delete(n.enabledByUs, iface)
+	}
+}
+
+func (n *ioctlFlowSteerNIC) ntupleEnabledByUs(iface string) bool {
+	n.ntupleMu.Lock()
+	defer n.ntupleMu.Unlock()
+	return n.enabledByUs[iface]
+}
+
+// disableNtuple restores rx-ntuple-filter back to OFF when xpf enabled it (#20281).
+func (n *ioctlFlowSteerNIC) disableNtuple(ctx context.Context, iface string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !validEthtoolIfaceName(iface) {
+		n.setNtupleEnabledByUs(iface, false)
+		return nil
+	}
+	featCount, err := n.getFeatureStringCount(ctx, iface)
+	if err != nil {
+		if isEthtoolPermanentUnsupportedErr(err) || isEthtoolRuleAbsentErr(err) {
+			n.setNtupleEnabledByUs(iface, false)
+			return nil
+		}
+		return err
+	}
+	if featCount == 0 || featCount > ethtoolMaxFeatureStrings {
+		n.setNtupleEnabledByUs(iface, false)
+		return nil
+	}
+	featIdx, found, err := n.findFeatureIndex(ctx, iface, featCount, ntupleFeatureName)
+	if err != nil {
+		if isEthtoolPermanentUnsupportedErr(err) || isEthtoolRuleAbsentErr(err) {
+			n.setNtupleEnabledByUs(iface, false)
+			return nil
+		}
+		return err
+	}
+	if !found {
+		n.setNtupleEnabledByUs(iface, false)
+		return nil
+	}
+	blocks := (featCount + 31) / 32
+	_, active, _, err := n.getFeatureBit(ctx, iface, blocks, featIdx)
+	if err != nil {
+		if isEthtoolPermanentUnsupportedErr(err) || isEthtoolRuleAbsentErr(err) {
+			n.setNtupleEnabledByUs(iface, false)
+			return nil
+		}
+		return err
+	}
+	if !active {
+		n.setNtupleEnabledByUs(iface, false)
+		return nil
+	}
+	if _, err := n.setFeatureBit(ctx, iface, blocks, featIdx, false); err != nil {
+		if isEthtoolPermanentUnsupportedErr(err) || isEthtoolRuleAbsentErr(err) {
+			n.setNtupleEnabledByUs(iface, false)
+			return nil
+		}
+		return err
+	}
+	n.setNtupleEnabledByUs(iface, false)
+	return nil
 }
 
 func siocEthtool(iface string, payload []byte) (uintptr, error) {
@@ -268,6 +359,19 @@ func (n *ioctlFlowSteerNIC) probeAndEnableNtuple(
 		return flowSteerProbeTransientFail, err
 	}
 
+	enabledHere := false
+	rollbackEnable := func() {
+		if !enabledHere {
+			return
+		}
+		// Roll back an OFF->ON transition if confirmation getFeatureBit or any
+		// later probe stage fails so rx-ntuple-filter is never stranded ON as
+		// operator-owned (#20281).
+		if _, rbErr := n.setFeatureBit(ctx, iface, blocks, featIdx, false); rbErr != nil {
+			n.setNtupleEnabledByUs(iface, true)
+		}
+		enabledHere = false
+	}
 	if !active {
 		if !avail || neverChanged {
 			return flowSteerProbeUnsupportedPermanent, nil
@@ -280,7 +384,7 @@ func (n *ioctlFlowSteerNIC) probeAndEnableNtuple(
 		if preEnableCheck != nil && !preEnableCheck() {
 			return flowSteerProbeTransientFail, context.Canceled
 		}
-		r1, err := n.enableFeatureBit(ctx, iface, blocks, featIdx)
+		r1, err := n.setFeatureBit(ctx, iface, blocks, featIdx, true)
 		if err != nil {
 			if isEthtoolPermanentUnsupportedErr(err) {
 				return flowSteerProbeUnsupportedPermanent, err
@@ -290,20 +394,24 @@ func (n *ioctlFlowSteerNIC) probeAndEnableNtuple(
 		if r1&ethtoolFUnsupported != 0 {
 			return flowSteerProbeUnsupportedPermanent, unix.EOPNOTSUPP
 		}
+		enabledHere = true
 		_, nowActive, _, err := n.getFeatureBit(ctx, iface, blocks, featIdx)
 		if err != nil {
+			rollbackEnable()
 			if isEthtoolPermanentUnsupportedErr(err) {
 				return flowSteerProbeUnsupportedPermanent, err
 			}
 			return flowSteerProbeTransientFail, err
 		}
 		if !nowActive {
+			enabledHere = false
 			return flowSteerProbeUnsupportedPermanent, nil
 		}
 	}
 
 	special, ruleCnt, err := n.getRxRuleCount(ctx, iface)
 	if err != nil {
+		rollbackEnable()
 		if isEthtoolPermanentUnsupportedErr(err) {
 			return flowSteerProbeUnsupportedPermanent, err
 		}
@@ -312,16 +420,21 @@ func (n *ioctlFlowSteerNIC) probeAndEnableNtuple(
 	if !special {
 		tableSize, _, err := n.getRxRuleAll(ctx, iface, ruleCnt)
 		if err != nil {
+			rollbackEnable()
 			if isEthtoolPermanentUnsupportedErr(err) {
 				return flowSteerProbeUnsupportedPermanent, err
 			}
 			return flowSteerProbeTransientFail, err
 		}
 		if tableSize == 0 {
+			rollbackEnable()
 			return flowSteerProbeUnsupportedPermanent, unix.EOPNOTSUPP
 		}
 	}
 
+	if enabledHere {
+		n.setNtupleEnabledByUs(iface, true)
+	}
 	return flowSteerProbeSupported, nil
 }
 
@@ -499,6 +612,16 @@ func (n *ioctlFlowSteerNIC) enableFeatureBit(
 	blocks uint32,
 	featIdx uint32,
 ) (uintptr, error) {
+	return n.setFeatureBit(ctx, iface, blocks, featIdx, true)
+}
+
+func (n *ioctlFlowSteerNIC) setFeatureBit(
+	ctx context.Context,
+	iface string,
+	blocks uint32,
+	featIdx uint32,
+	enable bool,
+) (uintptr, error) {
 	b := featIdx / 32
 	if b >= blocks {
 		return 0, unix.EINVAL
@@ -509,7 +632,11 @@ func (n *ioctlFlowSteerNIC) enableFeatureBit(
 	mask := uint32(1) << (featIdx % 32)
 	base := ethtoolSFeaturesHdrSize + int(b)*ethtoolSFeaturesBlockSize
 	binary.NativeEndian.PutUint32(buf[base+ethtoolSFeatValidOff:base+ethtoolSFeatValidOff+4], mask)
-	binary.NativeEndian.PutUint32(buf[base+ethtoolSFeatReqOff:base+ethtoolSFeatReqOff+4], mask)
+	req := uint32(0)
+	if enable {
+		req = mask
+	}
+	binary.NativeEndian.PutUint32(buf[base+ethtoolSFeatReqOff:base+ethtoolSFeatReqOff+4], req)
 	return n.doIoctl(ctx, iface, buf)
 }
 
