@@ -323,38 +323,44 @@ longer bypasses the model by skipping `checkPermission`. The remote `cli`
 client is still not itself an authorization boundary — it carries no class and
 makes no decision — but the server it speaks to is.
 
-The class **name** is resolved once, at shell start, and is not re-evaluated
-mid-session. That matches Junos (your class is bound at login). The class's
-**permissions** are not bound: `resolveClassPerms` (`pkg/cli/permissions.go`)
-reads `store.ActiveConfig()` on every check, so a custom class's permission set
-is whatever the **currently active** config says.
+Since `#16071`, **both** the console user's class **name** and the class's
+**permissions** are re-evaluated mid-session on the next command without a
+daemon restart: `pkg/cli/cli_dispatch.go` invokes the daemon's
+`consoleClassRefresher` (`pkg/daemon/cli_rbac.go`) at every command dispatch
+before pricing the command (re-running `applyCLILoginClass` whenever the
+active config's `system login` projection changes), and `resolveClassPerms`
+(`pkg/cli/permissions.go`) reads `store.ActiveConfig()` on every permission
+check. (Before `#16071`, the class name was resolved only once at shell start
+and stayed static until restart.)
 
-An earlier revision called that "not an escalation path" on the grounds that
-"changing `system login` requires `configure`, which none of the restricted
-classes hold". The premise is false for **custom** classes, which may carry
-`configure` (see below), and the conclusion does not follow. Measured by driving
-the real store and checker: a session bound to a custom class holding
-`[view configure]` is denied `request system reboot` and gets
-`showConfigRedacted == true`; after that same session commits
-`set system login class <its-own-class> permissions all`, the command check
-returns **allowed** while `showConfigRedacted` remains **true** — PermAll grants
-command authorization but does not change the custom class's identity or grant
-cleartext secret display.
+An earlier revision called mid-session permission re-evaluation "not an
+escalation path" on the grounds that "changing `system login` requires
+`configure`, which none of the restricted classes hold". The premise was false
+for **custom** classes, which may carry `configure` (see below), and the
+conclusion did not follow. Measured by driving the real store and checker: a
+session bound to a custom class holding `[view configure]` was denied
+`request system reboot` and got `showConfigRedacted == true`; after that same
+session committed `set system login class <its-own-class> permissions all`,
+the command check returned **allowed** while `showConfigRedacted` remained
+**true** — PermAll grants command authorization but does not change the custom
+class's identity or grant cleartext secret display.
 
-The accurate statement of the boundary is the asymmetry:
+With `#16071` in place, mid-session `system login` changes apply on the next
+command as follows:
 
 | Change | Takes effect mid-session? |
 |---|---|
-| widening the bound class's permissions | **yes**, immediately |
-| narrowing the bound class's permissions | **yes**, immediately |
-| moving the user to a different class | no — the class NAME is bound |
-| deleting the user from `system login` | no — same reason |
+| widening the bound class's permissions | **yes**, immediately (next command) |
+| narrowing the bound class's permissions | **yes**, immediately (next command) |
+| moving the user to a different class | **yes**, on the next command (`#16071`, `consoleClassRefresher`) |
+| deleting the user from `system login` (stanza still present) | **yes**, on the next command (`#16071` — re-resolves as unconfigured user, fail-closed) |
+| adding a first `system login` stanza | **yes**, on the next command (`#16071`) |
+| removing the entire `system login` stanza | **yes**, on the next command (`#16071` — calls `SetUserClass("")`, returning the shell to the unset legacy mode; distinct from a dropped-by-packing stanza, which remains fail-closed) |
 
-The widening row is not a boundary being crossed that could not be crossed
-otherwise: a class holding `configure` can already author a `super-user` account
-and use it. What is worth stating plainly is that it happens **immediately and
-in the same session**, and that the narrowing row is what makes a mid-session
-revocation of a class's permissions actually effective.
+The narrowing, re-class, and user-deletion rows make mid-session revocation
+effective on the very next command without restarting `xpfd`. (See `#16080`
+and `#19258` below for why a non-PermAll class can no longer self-widen
+`system login`.)
 
 **Superseded in part by #16080 and #19258.** Since #16080 (extended by #19258)
 a class holding `configure` without `all`/`super-user` (PermAll) can no longer
