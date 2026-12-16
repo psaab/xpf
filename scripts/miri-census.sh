@@ -63,7 +63,7 @@
 #   to break silently, and its breakage would look like a clean board.
 set -u
 
-REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
+REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$REPO_ROOT" || exit 1
 
 REGISTRY=userspace-dp/MIRI.registry
@@ -81,6 +81,170 @@ note_fail() {
 [ -f "$UNREG" ] || { echo "miri census: missing $UNREG" >&2; exit 1; }
 
 strip_comments() { grep -v '^[[:space:]]*#' "$1" | grep -v '^[[:space:]]*$'; }
+
+# Expand `#[path = "..."]` module inclusions transitively from covered `.rs`
+# files (#20493) so a registered module covers its `#[path]` sibling test
+# modules (e.g. `cos.rs` -> `cos_flow_fair_tests.rs`). Uses a Rust-aware
+# lexical scan handling line comments, nested `/* /* */ */` block comments,
+# normal/raw string literals (e.g. `"/*"`), and `#[cfg(...not(miri)...)]`
+# exclusions on the declaring `mod` item.
+expand_path_includes() {
+	_frontier="$1"
+	_all="$1"
+	while [ -n "$_frontier" ]; do
+		_next=""
+		for _src in $_frontier; do
+			case "$_src" in *.rs) ;; *) continue ;; esac
+			[ -f "$_src" ] || continue
+			_dir=$(dirname "$_src")
+			_incs=$(awk '
+				{ src = src $0 "\n" }
+				END {
+					n = length(src)
+					i = 1
+					nattr = 0
+					hdr = ""
+					while (i <= n) {
+						c = substr(src, i, 1)
+						c2 = (i < n) ? substr(src, i, 2) : ""
+						# Line comment
+						if (c2 == "//") {
+							i += 2
+							while (i <= n && substr(src, i, 1) != "\n") i++
+							continue
+						}
+						# Nested Rust block comment /* ... */
+						if (c2 == "/*") {
+							depth = 1
+							i += 2
+							while (i <= n && depth > 0) {
+								t2 = (i < n) ? substr(src, i, 2) : ""
+								if (t2 == "/*") { depth++; i += 2 }
+								else if (t2 == "*/") { depth--; i += 2 }
+								else { i++ }
+							}
+							continue
+						}
+						# Raw string literal r"..." or r#"..."# (not preceded by ident char)
+						if (c == "r") {
+							prev = (i > 1) ? substr(src, i - 1, 1) : ""
+							if (prev !~ /[A-Za-z0-9_]/) {
+								j = i + 1
+								hashes = 0
+								while (j <= n && substr(src, j, 1) == "#") { hashes++; j++ }
+								if (j <= n && substr(src, j, 1) == "\"") {
+									j++
+									endpat = "\""
+									for (k = 0; k < hashes; k++) endpat = endpat "#"
+									elen = length(endpat)
+									while (j <= n && substr(src, j, elen) != endpat) j++
+									i = (j <= n) ? j + elen : n + 1
+									continue
+								}
+							}
+						}
+						# Normal string literal "..."
+						if (c == "\"") {
+							i++
+							while (i <= n) {
+								sc = substr(src, i, 1)
+								if (sc == "\\") { i += 2; continue }
+								i++
+								if (sc == "\"") break
+							}
+							continue
+						}
+						# Outer attribute #[...]
+						if (c2 == "#[") {
+							astart = i
+							bdepth = 1
+							i += 2
+							while (i <= n && bdepth > 0) {
+								ac = substr(src, i, 1)
+								ac2 = (i < n) ? substr(src, i, 2) : ""
+								if (ac2 == "//") {
+									i += 2
+									while (i <= n && substr(src, i, 1) != "\n") i++
+								} else if (ac2 == "/*") {
+									cd = 1; i += 2
+									while (i <= n && cd > 0) {
+										t2 = (i < n) ? substr(src, i, 2) : ""
+										if (t2 == "/*") { cd++; i += 2 }
+										else if (t2 == "*/") { cd--; i += 2 }
+										else { i++ }
+									}
+								} else if (ac == "\"") {
+									i++
+									while (i <= n) {
+										sc = substr(src, i, 1)
+										if (sc == "\\") { i += 2; continue }
+										i++
+										if (sc == "\"") break
+									}
+								} else if (ac == "[") {
+									bdepth++; i++
+								} else if (ac == "]") {
+									bdepth--; i++
+								} else {
+									i++
+								}
+							}
+							nattr++
+							attrs[nattr] = substr(src, astart, i - astart)
+							continue
+						}
+						# End of item header
+						if (c == ";" || c == "{" || c == "}") {
+							if (nattr > 0 && hdr ~ /(^|[^A-Za-z0-9_])mod([[:space:]]|$)/) {
+								excluded = 0
+								for (k = 1; k <= nattr; k++) {
+									a = attrs[k]
+									if (a ~ /^#\[[[:space:]]*cfg[[:space:]]*\(/ && a ~ /not[[:space:]]*\([[:space:]]*miri[[:space:]]*\)/) {
+										excluded = 1
+									}
+								}
+								if (!excluded) {
+									for (k = 1; k <= nattr; k++) {
+										a = attrs[k]
+										if (match(a, /^#\[[[:space:]]*path[[:space:]]*=[[:space:]]*"[^"]+"[[:space:]]*\]$/)) {
+											p = a
+											sub(/^[^"]*"/, "", p)
+											sub(/"[^"]*$/, "", p)
+											print p
+										}
+									}
+								}
+							}
+							nattr = 0
+							hdr = ""
+							i++
+							continue
+						}
+						if (nattr > 0) {
+							hdr = hdr c
+						}
+						i++
+					}
+				}
+			' "$_src")
+			for _inc in $_incs; do
+				_cand="$_dir/$_inc"
+				[ -f "$_cand" ] || continue
+				_norm=$(CDPATH= cd -- "$(dirname "$_cand")" 2>/dev/null && printf '%s/%s' "$(pwd)" "$(basename "$_cand")")
+				_norm=${_norm#"$REPO_ROOT/"}
+				case "$_norm" in userspace-dp/src/*) ;; *) continue ;; esac
+				if ! printf '%s\n' "$_all" | grep -qxF "$_norm"; then
+					_all="$_all
+$_norm"
+					_next="$_next
+$_norm"
+				fi
+			done
+		done
+		_frontier="$_next"
+	done
+	printf '%s\n' "$_all"
+}
 
 # ---------------------------------------------------------------- registry ---
 # Resolve each registered module path to the file or directory it names, and
@@ -138,6 +302,9 @@ if [ "$n_registered" -eq 0 ]; then
 fi
 
 covered_paths=$(printf '%s\n' "$covered_paths" | grep . | sort -u)
+if [ -n "$covered_paths" ]; then
+	covered_paths=$(expand_path_includes "$covered_paths" | grep . | sort -u)
+fi
 
 # ------------------------------------------------------------- declarations ---
 declared_paths=""

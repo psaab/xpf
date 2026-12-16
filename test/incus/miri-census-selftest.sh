@@ -180,6 +180,61 @@ untracked_cell() {
 untracked_cell "UNTRACKED file mentioning Miri (never staged)" "UNTRACKED file mentions Miri" \
 	sh -c 'printf "// this also runs under Miri.\n" >userspace-dp/src/afxdp/frame/untracked.rs'
 
+# --- #20493: #[path = "..."] sibling test modules ----------------------------
+# A sibling file included via #[path = "..."] from a registered module is
+# covered by that module, fails if the module is unregistered, cannot be
+# declared in MIRI.unregistered, and is not covered by a commented-out #[path].
+d=$(mk_sandbox)
+printf '#[cfg(test)]\n#[path = "cos_flow_fair_tests.rs"]\nmod flow_fair_state_tests;\n' \
+	>>"$d/userspace-dp/src/afxdp/types/cos.rs"
+printf '// Miri sibling coverage test.\n' >"$d/userspace-dp/src/afxdp/types/cos_flow_fair_tests.rs"
+git -C "$d" add -A >/dev/null 2>&1
+rc=$(run_census "$d")
+if [ "$rc" = "0" ] && grep -q "2 covered by 1 registered module" "$d/out"; then
+	ok "#[path] sibling test module classifies as COVERED by its registered parent (#20493)"
+else
+	bad "#[path] sibling test module failed to classify as COVERED: rc=$rc $(tail -n 5 "$d/out")"
+fi
+rm -rf "$d"
+
+cell "#[path] sibling becomes UNCOVERED when parent module is unregistered (#20493)" "cos_flow_fair_tests.rs" \
+	sh -c 'printf "#[cfg(test)]\n#[path = \"cos_flow_fair_tests.rs\"]\nmod flow_fair_state_tests;\n" >>userspace-dp/src/afxdp/types/cos.rs &&
+	       printf "// Miri sibling coverage test.\n" >userspace-dp/src/afxdp/types/cos_flow_fair_tests.rs &&
+	       sed -i "/^afxdp::types::cos::/d" userspace-dp/MIRI.registry'
+
+cell "#[path]-covered sibling cannot be declared in MIRI.unregistered (#20493)" "IS covered by a registered module" \
+	sh -c 'printf "#[cfg(test)]\n#[path = \"cos_flow_fair_tests.rs\"]\nmod flow_fair_state_tests;\n" >>userspace-dp/src/afxdp/types/cos.rs &&
+	       printf "// Miri sibling coverage test.\n" >userspace-dp/src/afxdp/types/cos_flow_fair_tests.rs &&
+	       echo "userspace-dp/src/afxdp/types/cos_flow_fair_tests.rs  wrongly declared" >>userspace-dp/MIRI.unregistered'
+
+cell "commented-out #[path] does NOT grant coverage (#20493)" "cos_fake_tests.rs" \
+	sh -c 'printf "// #[path = \"cos_fake_tests.rs\"]\n" >>userspace-dp/src/afxdp/types/cos.rs &&
+	       printf "// Miri fake sibling.\n" >userspace-dp/src/afxdp/types/cos_fake_tests.rs'
+
+cell "nested block comment /* /* */ #[path] */ does NOT grant coverage (#20493)" "cos_nested_comment.rs" \
+	sh -c 'printf "/* outer /* inner */ #[path = \"cos_nested_comment.rs\"] mod nested; */\n" >>userspace-dp/src/afxdp/types/cos.rs &&
+	       printf "// Miri nested comment sibling.\n" >userspace-dp/src/afxdp/types/cos_nested_comment.rs'
+
+cell "#[cfg(all(test, not(miri)))] #[path] does NOT grant coverage (#20493)" "cos_not_miri.rs" \
+	sh -c 'printf "#[cfg(all(test, not(miri)))]\n#[path = \"cos_not_miri.rs\"]\nmod not_miri;\n" >>userspace-dp/src/afxdp/types/cos.rs &&
+	       printf "// Miri excluded sibling.\n" >userspace-dp/src/afxdp/types/cos_not_miri.rs'
+
+# String literal containing "/*" must not swallow a subsequent real #[path], and
+# CDPATH set in the environment must not corrupt path normalization (#20493).
+d=$(mk_sandbox)
+printf 'const STR: &str = "/* not a comment";\n#[cfg(test)]\n#[path = "cos_flow_fair_tests.rs"]\nmod flow_fair_state_tests;\n' \
+	>>"$d/userspace-dp/src/afxdp/types/cos.rs"
+printf '// Miri sibling after slash-star string.\n' >"$d/userspace-dp/src/afxdp/types/cos_flow_fair_tests.rs"
+git -C "$d" add -A >/dev/null 2>&1
+CDPATH=.:/tmp sh "$d/scripts/miri-census.sh" >"$d/out" 2>&1
+rc=$?
+if [ "$rc" = "0" ] && grep -q "2 covered by 1 registered module" "$d/out"; then
+	ok "string literal \"/*\" and non-empty CDPATH do not break #[path] coverage (#20493)"
+else
+	bad "string literal \"/*\" or CDPATH broke #[path] coverage: rc=$rc $(tail -n 5 "$d/out")"
+fi
+rm -rf "$d"
+
 echo ""
 echo "miri leg scoring cells -- the real scripts/miri-leg.sh over a stub cargo:"
 
