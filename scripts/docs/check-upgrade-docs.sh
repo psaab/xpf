@@ -55,12 +55,31 @@ if [ ! -f "$doc_install" ]; then
 	echo "       docs canary cannot run its phrase-1 check. If the doc moved," >&2
 	echo "       update doc_install in scripts/docs/check-upgrade-docs.sh." >&2
 	status=1
-elif grep -nF -- "$phrase_staging" "$doc_install"; then
-	echo "ERROR ($doc_install): the literal \"$phrase_staging\" describes the" >&2
-	echo "       pre-#1964 layout. On a normal install the sbin symlinks resolve" >&2
-	echo "       THROUGH versions/current (xpfd seed-runtime); only the degraded" >&2
-	echo "       fallback points at staged/*. Reword without this literal." >&2
-	status=1
+else
+	# Distinguish grep's three outcomes explicitly (matching phrase 2 below)
+	# so a grep ERROR (exit >=2: unreadable file, etc.) fails closed rather
+	# than falling through as a clean no-match (#20492).
+	rc=0
+	matches="$(grep -nF -- "$phrase_staging" "$doc_install")" || rc=$?
+	case "$rc" in
+		0)
+			printf '%s\n' "$matches" >&2
+			echo "ERROR ($doc_install): the literal \"$phrase_staging\" describes the" >&2
+			echo "       pre-#1964 layout. On a normal install the sbin symlinks resolve" >&2
+			echo "       THROUGH versions/current (xpfd seed-runtime); only the degraded" >&2
+			echo "       fallback points at staged/*. Reword without this literal." >&2
+			status=1
+			;;
+		1)
+			# No match — the good case.
+			;;
+		*)
+			# grep itself failed (exit >=2).
+			echo "ERROR: grep failed (exit $rc) scanning $doc_install for" >&2
+			echo "       \"$phrase_staging\" — cannot verify the phrase-1 guard." >&2
+			status=1
+			;;
+	esac
 fi
 
 # Phrase 2: banned across all live docs. manifest.Managed is a phantom symbol;

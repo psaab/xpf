@@ -22,22 +22,62 @@ mkroot() {
 	printf '%s\n' "$r"
 }
 
-# expect WANT_RC NAME ROOT
+# expect WANT_RC NAME ROOT [WANT_SUBSTR]
 expect() {
-	local want=$1 name=$2 root=$3 out rc
+	local want=$1 name=$2 root=$3 substr=${4:-} out rc
 	out="$(DOCS_CHECK_ROOT="$root" bash "$guard" 2>&1)"
 	rc=$?
-	if [ "$rc" -eq "$want" ]; then
-		echo "ok   $name (rc=$rc)"
-	else
+	if [ "$rc" -ne "$want" ]; then
 		echo "FAIL $name: want rc=$want, got rc=$rc"
 		printf '%s\n' "$out" | sed 's/^/      /'
 		fail=1
+	elif [ -n "$substr" ] && ! printf '%s\n' "$out" | grep -qF -- "$substr"; then
+		echo "FAIL $name: rc=$rc ok, but output missing expected substring: $substr"
+		printf '%s\n' "$out" | sed 's/^/      /'
+		fail=1
+	else
+		echo "ok   $name (rc=$rc)"
 	fi
 }
 
 r=$(mkroot clean)
 expect 0 "clean tree passes" "$r"
+
+r=$(mkroot phrase1)
+echo 'first install creates symlinks into the staging path' >"$r/docs/install-images.md"
+expect 1 "POSITIVE CONTROL: phrase 1 in install-images.md fails" "$r" "pre-#1964 layout"
+
+r=$(mkroot phrase1_greperr)
+shimdir="$tmp/shim-bin"
+mkdir -p "$shimdir"
+real_grep="$(command -v grep)"
+cat >"$shimdir/grep" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+	if [ "\$arg" = "symlinks into the staging path" ]; then
+		echo "grep: simulated read error" >&2
+		exit 2
+	fi
+done
+exec "$real_grep" "\$@"
+EOF
+chmod +x "$shimdir/grep"
+out="$(PATH="$shimdir:$PATH" DOCS_CHECK_ROOT="$r" bash "$guard" 2>&1)"
+rc=$?
+if [ "$rc" -eq 1 ] && printf '%s\n' "$out" | grep -qF -- "cannot verify the phrase-1 guard"; then
+	echo "ok   fail-closed: phrase-1 grep error (rc=2) fails guard alone (rc=$rc)"
+else
+	echo "FAIL fail-closed: phrase-1 grep error (rc=2) want rc=1 + phrase-1 error, got rc=$rc"
+	printf '%s\n' "$out" | sed 's/^/      /'
+	fail=1
+fi
+
+if [ "$(id -u)" -ne 0 ]; then
+	r=$(mkroot phrase1_unreadable)
+	chmod 000 "$r/docs/install-images.md"
+	expect 1 "fail-closed: unreadable install-images.md fails phrase-1 guard" "$r" "cannot verify the phrase-1 guard"
+	chmod 600 "$r/docs/install-images.md"
+fi
 
 r=$(mkroot live)
 echo 'edit manifest.Managed to add a binary' >"$r/docs/upgrade.md"
