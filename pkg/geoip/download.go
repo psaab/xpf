@@ -374,6 +374,7 @@ func Download(ctx context.Context, req DownloadRequest) (DownloadResult, error) 
 		return DownloadResult{URL: redacted}, fmt.Errorf("downloaded file is not a valid geoip database: %w", err)
 	}
 	meta := db.Meta()
+	validateKind := KindCountry
 	if req.Provider == ProviderIPinfo {
 		// #19713: IPinfo combined mode skips separate ASN download and relies on
 		// one KindBoth MMDB for both country and ASN lookups. Reject single-kind
@@ -383,6 +384,7 @@ func Download(ctx context.Context, req DownloadRequest) (DownloadResult, error) 
 			return DownloadResult{URL: redacted}, fmt.Errorf("downloaded ipinfo database %q answers %s, expected %s",
 				meta.Type, meta.Kind, KindBoth)
 		}
+		validateKind = KindBoth
 	} else {
 		wantKind := KindCountry
 		if req.ASN {
@@ -393,6 +395,19 @@ func Download(ctx context.Context, req DownloadRequest) (DownloadResult, error) 
 			return DownloadResult{URL: redacted}, fmt.Errorf("downloaded database %q answers %s, expected %s",
 				meta.Type, meta.Kind, wantKind)
 		}
+		if req.ASN {
+			validateKind = KindASN
+		} else if meta.Kind == KindBoth {
+			validateKind = KindBoth
+		}
+	}
+	// #20046: Decode every record for the promised product(s) and require at
+	// least one usable row BEFORE replacing req.Dest so tree-valid files with
+	// corrupt data-section pointers or wrong/empty schemas never clobber the
+	// last-known-good file on disk.
+	if err := validateDatabaseRecords(ctx, db, validateKind); err != nil {
+		_ = db.Close()
+		return DownloadResult{URL: redacted}, err
 	}
 	_ = db.Close()
 
@@ -424,6 +439,33 @@ func Download(ctx context.Context, req DownloadRequest) (DownloadResult, error) 
 		SHA256: gotSHA,
 		Meta:   meta,
 	}, nil
+}
+
+func validateDatabaseRecords(ctx context.Context, db *DB, want Kind) error {
+	meta := db.Meta()
+	if want == KindCountry || want == KindBoth {
+		rows := 0
+		if err := db.EachCountryContext(ctx, func(netip.Prefix, CountryCode) {
+			rows++
+		}); err != nil {
+			return fmt.Errorf("downloaded database %q failed country record decode: %w", meta.Type, err)
+		}
+		if rows == 0 {
+			return fmt.Errorf("downloaded database %q (%s) contains no usable country records", meta.Type, meta.Kind)
+		}
+	}
+	if want == KindASN || want == KindBoth {
+		rows := 0
+		if err := db.EachASNContext(ctx, func(netip.Prefix, uint32) {
+			rows++
+		}); err != nil {
+			return fmt.Errorf("downloaded database %q failed ASN record decode: %w", meta.Type, err)
+		}
+		if rows == 0 {
+			return fmt.Errorf("downloaded database %q (%s) contains no usable ASN records", meta.Type, meta.Kind)
+		}
+	}
+	return nil
 }
 
 func openArchiveReader(rawURL, contentType string, body io.Reader) (io.Reader, io.Closer, error) {

@@ -643,10 +643,11 @@ func (m *Manager) needsReload() bool {
 // is a no-op. If opening or walking fails, the last-known-good state is
 // preserved untouched.
 func (m *Manager) ReloadFromDisk() error {
-	return m.reloadFromDisk(context.Background(), nil)
+	_, err := m.reloadFromDisk(context.Background(), nil)
+	return err
 }
 
-func (m *Manager) reloadFromDisk(ctx context.Context, partialErr error) error {
+func (m *Manager) reloadFromDisk(ctx context.Context, partialErr error) (bool, error) {
 	m.mu.RLock()
 	cfg := m.cfg
 	prevCountry := m.country
@@ -657,7 +658,7 @@ func (m *Manager) reloadFromDisk(ctx context.Context, partialErr error) error {
 
 	countryPath, asnPath := activeLoadPaths(cfg)
 	if countryPath == "" && asnPath == "" {
-		return nil
+		return false, nil
 	}
 	cStamp := statFileStamp(countryPath)
 	aStamp := statFileStamp(asnPath)
@@ -673,7 +674,7 @@ func (m *Manager) reloadFromDisk(ctx context.Context, partialErr error) error {
 			m.status.LastError = RedactURL(partialErr.Error())
 			m.mu.Unlock()
 		}
-		return nil
+		return true, nil
 	}
 
 	var newCountry *DB
@@ -684,13 +685,13 @@ func (m *Manager) reloadFromDisk(ctx context.Context, partialErr error) error {
 		newCountry, err = Open(countryPath)
 		if err != nil {
 			m.recordError(err)
-			return err
+			return false, err
 		}
 		if !newCountry.Meta().Kind.Answers(KindCountry) {
 			_ = newCountry.Close()
 			err = fmt.Errorf("geoip country-db %s answers %s, not country", countryPath, newCountry.Meta().Kind)
 			m.recordError(err)
-			return err
+			return false, err
 		}
 	}
 
@@ -704,7 +705,7 @@ func (m *Manager) reloadFromDisk(ctx context.Context, partialErr error) error {
 					_ = newCountry.Close()
 				}
 				m.recordError(err)
-				return err
+				return false, err
 			}
 			if !newASN.Meta().Kind.Answers(KindASN) {
 				_ = newASN.Close()
@@ -713,7 +714,7 @@ func (m *Manager) reloadFromDisk(ctx context.Context, partialErr error) error {
 				}
 				err = fmt.Errorf("geoip asn-db %s answers %s, not asn", asnPath, newASN.Meta().Kind)
 				m.recordError(err)
-				return err
+				return false, err
 			}
 		}
 	} else if newCountry != nil && newCountry.Meta().Kind == KindBoth {
@@ -730,7 +731,7 @@ func (m *Manager) reloadFromDisk(ctx context.Context, partialErr error) error {
 			_ = newCountry.Close()
 		}
 		m.recordError(err)
-		return err
+		return false, err
 	}
 
 	m.loopMu.Lock()
@@ -743,7 +744,7 @@ func (m *Manager) reloadFromDisk(ctx context.Context, partialErr error) error {
 		if newCountry != nil {
 			_ = newCountry.Close()
 		}
-		return nil
+		return false, nil
 	}
 
 	m.mu.Lock()
@@ -790,9 +791,9 @@ func (m *Manager) reloadFromDisk(ctx context.Context, partialErr error) error {
 	// snapshot intact; ErrSyncDeferred means the helper is not running yet and
 	// replayPendingGeoIPLocked will deliver it once started.
 	if pushErr := m.dispatchSnapshotWithOutcome(partialErr); pushErr != nil {
-		return pushErr
+		return true, pushErr
 	}
-	return nil
+	return true, nil
 }
 
 // RefreshNow triggers an immediate auto-update download cycle (respecting ETag
@@ -844,6 +845,51 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 		aETag = ""
 		aETagURL = ""
 	}
+	type pendingETag struct {
+		update bool
+		etag   string
+		url    string
+		scope  etagScope
+		stamp  fileStamp
+	}
+	var pendCountry, pendASN pendingETag
+	commitETags := func() {
+		if !pendCountry.update && !pendASN.update {
+			return
+		}
+		m.mu.Lock()
+		if pendCountry.update {
+			if pendCountry.etag != "" {
+				m.countryETag = pendCountry.etag
+				m.countryETagURL = pendCountry.url
+				m.countryETagScope = pendCountry.scope
+				m.countryETagStamp = pendCountry.stamp
+			} else {
+				// #19710: HTTP 200 without an ETag (whether bytes changed or
+				// matched) must clear stale cached ETag so future refreshes do
+				// not send an obsolete validator.
+				m.countryETag = ""
+				m.countryETagURL = ""
+				m.countryETagScope = etagScope{}
+				m.countryETagStamp = fileStamp{}
+			}
+		}
+		if pendASN.update {
+			if pendASN.etag != "" {
+				m.asnETag = pendASN.etag
+				m.asnETagURL = pendASN.url
+				m.asnETagScope = pendASN.scope
+				m.asnETagStamp = pendASN.stamp
+			} else {
+				m.asnETag = ""
+				m.asnETagURL = ""
+				m.asnETagScope = etagScope{}
+				m.asnETagStamp = fileStamp{}
+			}
+		}
+		m.mu.Unlock()
+	}
+
 	if willDownloadCountry {
 		res, err := DownloadWithFallback(ctx, DownloadRequest{
 			Provider:       cfg.Provider,
@@ -859,23 +905,15 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 		if err != nil {
 			firstErr = err
 		} else {
-			newStamp := statFileStamp(countryDest)
-			m.mu.Lock()
-			if res.ETag != "" {
-				m.countryETag = res.ETag
-				m.countryETagURL = res.URL
-				m.countryETagScope = cScope
-				m.countryETagStamp = newStamp
-			} else {
-				// #19710: HTTP 200 without an ETag (whether bytes changed or
-				// matched) must clear stale cached ETag so future refreshes do
-				// not send an obsolete validator.
-				m.countryETag = ""
-				m.countryETagURL = ""
-				m.countryETagScope = etagScope{}
-				m.countryETagStamp = fileStamp{}
+			// #20046: Stage ETag update and commit only after reloadFromDisk
+			// confirms the downloaded file loads cleanly.
+			pendCountry = pendingETag{
+				update: true,
+				etag:   res.ETag,
+				url:    res.URL,
+				scope:  cScope,
+				stamp:  statFileStamp(countryDest),
 			}
-			m.mu.Unlock()
 			if !res.NotModified {
 				changed = true
 			}
@@ -901,20 +939,13 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 					firstErr = err
 				}
 			} else {
-				newStamp := statFileStamp(asnDest)
-				m.mu.Lock()
-				if res.ETag != "" {
-					m.asnETag = res.ETag
-					m.asnETagURL = res.URL
-					m.asnETagScope = aScope
-					m.asnETagStamp = newStamp
-				} else {
-					m.asnETag = ""
-					m.asnETagURL = ""
-					m.asnETagScope = etagScope{}
-					m.asnETagStamp = fileStamp{}
+				pendASN = pendingETag{
+					update: true,
+					etag:   res.ETag,
+					url:    res.URL,
+					scope:  aScope,
+					stamp:  statFileStamp(asnDest),
 				}
-				m.mu.Unlock()
 				if !res.NotModified {
 					changed = true
 				}
@@ -923,16 +954,22 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 	}
 
 	if changed || m.needsReload() {
-		if err := m.reloadFromDisk(ctx, firstErr); err != nil {
+		loaded, err := m.reloadFromDisk(ctx, firstErr)
+		if loaded {
+			commitETags()
+		}
+		if err != nil {
 			if firstErr != nil {
 				return firstErr
 			}
 			return err
 		}
 	} else if firstErr != nil {
+		commitETags()
 		m.recordError(firstErr)
 		return firstErr
 	} else {
+		commitETags()
 		// #19715: even when disk/HTTP bytes are unchanged, retry pushing the
 		// latest snapshot if the dataplane has not yet acknowledged it.
 		m.mu.RLock()
@@ -1106,6 +1143,9 @@ func buildTableSnapshotContext(ctx context.Context, countryDB, asnDB *DB) (*Tabl
 		if err != nil {
 			return nil, 0, 0, err
 		}
+		if len(snap.CountryV4) == 0 && len(snap.CountryV6) == 0 {
+			return nil, 0, 0, fmt.Errorf("geoip country database %q contains no usable country records", countryDB.Meta().Type)
+		}
 	}
 	if asnDB != nil {
 		err := asnDB.EachASNContext(ctx, func(p netip.Prefix, asn uint32) {
@@ -1119,6 +1159,9 @@ func buildTableSnapshotContext(ctx context.Context, countryDB, asnDB *DB) (*Tabl
 		})
 		if err != nil {
 			return nil, 0, 0, err
+		}
+		if len(snap.ASNV4) == 0 && len(snap.ASNV6) == 0 {
+			return nil, 0, 0, fmt.Errorf("geoip ASN database %q contains no usable ASN records", asnDB.Meta().Type)
 		}
 	}
 	return snap, len(countrySeen), len(asnSeen), nil
