@@ -236,15 +236,107 @@ func (f *frrBestpathFlag) UnmarshalJSON(data []byte) error {
 	return fmt.Errorf("invalid frr bestpath flag: %s", trimmed)
 }
 
+type frrExtCommField string
+
+func (f *frrExtCommField) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*f = ""
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		*f = frrExtCommField(s)
+		return nil
+	}
+	var obj struct {
+		String string `json:"string"`
+	}
+	if err := json.Unmarshal(data, &obj); err == nil {
+		*f = frrExtCommField(obj.String)
+		return nil
+	}
+	return fmt.Errorf("invalid frr extendedCommunity: %s", trimmed)
+}
+
+type frrUint32Field uint32
+
+func (f *frrUint32Field) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*f = 0
+		return nil
+	}
+	var n uint32
+	if err := json.Unmarshal(data, &n); err == nil {
+		*f = frrUint32Field(n)
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			*f = 0
+			return nil
+		}
+		if v, err := strconv.ParseUint(s, 10, 32); err == nil {
+			*f = frrUint32Field(v)
+			return nil
+		}
+	}
+	return fmt.Errorf("invalid frr uint32 field: %s", trimmed)
+}
+
+type frrVNIField []uint32
+
+func (f *frrVNIField) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*f = nil
+		return nil
+	}
+	var n uint32
+	if err := json.Unmarshal(data, &n); err == nil {
+		*f = frrVNIField{n}
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			*f = nil
+			return nil
+		}
+		toks := strings.FieldsFunc(s, func(r rune) bool {
+			return r == '/' || r == ',' || r == ' ' || r == '\t'
+		})
+		if len(toks) == 0 {
+			*f = nil
+			return nil
+		}
+		out := make([]uint32, 0, len(toks))
+		for _, tok := range toks {
+			v, err := strconv.ParseUint(tok, 10, 32)
+			if err != nil {
+				return fmt.Errorf("invalid frr vni field: %s", trimmed)
+			}
+			out = append(out, uint32(v))
+		}
+		*f = frrVNIField(out)
+		return nil
+	}
+	return fmt.Errorf("invalid frr vni field: %s", trimmed)
+}
+
 type frrEVPNRoutePath19576 struct {
 	Valid    bool             `json:"valid"`
 	Bestpath frrBestpathFlag  `json:"bestpath"`
 	Local    bool             `json:"local"`
 	Nexthops []frrEVPNNextHop `json:"nexthops"`
-	ExtComm  string           `json:"extendedCommunity"`
-	VNI      uint32           `json:"vni"`
-	VNIs     []uint32         `json:"vnis"`
-	Labels   []uint32         `json:"labels"`
+	ExtComm  frrExtCommField  `json:"extendedCommunity"`
+	VNI      frrVNIField      `json:"vni"`
+	VNIs     []frrUint32Field `json:"vnis"`
+	Labels   []frrUint32Field `json:"labels"`
 }
 
 type frrEVPNNextHop struct {
@@ -445,16 +537,18 @@ func extractFRREVPNVNIs19576(p frrEVPNRoutePath19576) []uint32 {
 		}
 		vnis = append(vnis, v)
 	}
-	add(p.VNI)
-	for _, v := range p.VNIs {
+	for _, v := range p.VNI {
 		add(v)
 	}
+	for _, v := range p.VNIs {
+		add(uint32(v))
+	}
 	for _, l := range p.Labels {
-		add(l)
+		add(uint32(l))
 	}
 	// Parse `RT:<asn>:<vni>` fallback only when explicit VNI/label fields are absent.
 	if len(vnis) == 0 && p.ExtComm != "" {
-		for _, tok := range strings.Fields(p.ExtComm) {
+		for _, tok := range strings.Fields(string(p.ExtComm)) {
 			if strings.HasPrefix(tok, "RT:") {
 				parts := strings.Split(tok, ":")
 				if len(parts) == 3 {
