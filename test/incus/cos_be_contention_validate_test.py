@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 from pathlib import Path
 import sys
@@ -124,16 +126,17 @@ def _write_manifest(root: Path, cell: dict | None = None) -> None:
     )
 
 
-def _validate(root: Path) -> dict:
-    return cos_validate.validate_artifacts(
-        root,
-        max_exact_drop_ratio=0.15,
-        wrong_queue_sent_bytes_tolerance=0,
-        min_expected_sent_bytes=1,
-        min_contender_bps=100_000_000.0,
-        min_exact_baseline_cap_ratio=0.70,
-        min_contended_root_pressure_ratio=0.90,
-    )
+def _validate(root: Path, **overrides) -> dict:
+    kwargs = {
+        "max_exact_drop_ratio": 0.15,
+        "wrong_queue_sent_bytes_tolerance": 0,
+        "min_expected_sent_bytes": 1,
+        "min_contender_bps": 100_000_000.0,
+        "min_exact_baseline_cap_ratio": 0.70,
+        "min_contended_root_pressure_ratio": 0.90,
+    }
+    kwargs.update(overrides)
+    return cos_validate.validate_artifacts(root, **kwargs)
 
 
 class CoSBEContentionValidateTests(unittest.TestCase):
@@ -706,6 +709,83 @@ class CoSBEContentionValidateTests(unittest.TestCase):
                     for reason in summary["failure_reasons"]
                 )
             )
+
+
+    def test_rejects_invalid_max_exact_drop_ratio_overrides(self) -> None:
+        """#20498: NaN, +/-inf, negative, and >=1.0 ratios must fail closed (rc 2)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Validation runs before reading manifest.json; missing manifest proves
+            # threshold rejection happens upfront rather than falling through.
+            for bad in (float("nan"), float("inf"), float("-inf"), -0.01, 1.0, 15.0, True):
+                with self.subTest(max_exact_drop_ratio=bad):
+                    with self.assertRaisesRegex(
+                        cos_validate.ValidationError, "max_exact_drop_ratio"
+                    ):
+                        _validate(root, max_exact_drop_ratio=bad)
+            for raw in ("nan", "inf", "-inf", "-0.1", "1.0", "15"):
+                with self.subTest(cli_max_exact_drop_ratio=raw):
+                    err = io.StringIO()
+                    with contextlib.redirect_stderr(err):
+                        rc = cos_validate.main([str(root), f"--max-exact-drop-ratio={raw}"])
+                    self.assertEqual(rc, 2)
+                    self.assertIn("max_exact_drop_ratio", err.getvalue())
+                    self.assertFalse((root / "summary.json").exists())
+
+    def test_zero_max_exact_drop_ratio_remains_valid_strict_bound(self) -> None:
+        """#20498: 0.0 is the valid zero-drop strict bound (not disabled)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_manifest(root)
+            _write_phase(
+                root / "cell" / "baseline",
+                before=_status(q2=0),
+                during=_status(q2=100),
+                after=_status(q2=200),
+                exact_bps=1_000_000_000,
+            )
+            _write_phase(
+                root / "cell" / "contended",
+                before=_status(q0=0, q2=200),
+                during=_status(q0=100, q2=400),
+                after=_status(q0=200, q2=600),
+                exact_bps=999_000_000,
+                contender_bps=24_000_000_000,
+            )
+            summary = _validate(root, max_exact_drop_ratio=0.0)
+            self.assertEqual(summary["verdict"], "FAIL")
+            self.assertTrue(
+                any("exact throughput dropped" in r for r in summary["failure_reasons"])
+            )
+
+    def test_rejects_nonpositive_min_expected_sent_bytes_and_negative_tolerance(
+        self,
+    ) -> None:
+        """#20498: min_expected_sent_bytes <= 0 or negative tolerance must fail closed."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for bad in (0, -1, True, 1.5):
+                with self.subTest(min_expected_sent_bytes=bad):
+                    with self.assertRaisesRegex(
+                        cos_validate.ValidationError, "min_expected_sent_bytes"
+                    ):
+                        _validate(root, min_expected_sent_bytes=bad)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = cos_validate.main([str(root), "--min-expected-sent-bytes=0"])
+            self.assertEqual(rc, 2)
+            self.assertIn("min_expected_sent_bytes", err.getvalue())
+            for bad in (-1, True, 1.5):
+                with self.subTest(wrong_queue_sent_bytes_tolerance=bad):
+                    with self.assertRaisesRegex(
+                        cos_validate.ValidationError, "wrong_queue_sent_bytes_tolerance"
+                    ):
+                        _validate(root, wrong_queue_sent_bytes_tolerance=bad)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = cos_validate.main([str(root), "--wrong-queue-sent-bytes-tolerance=-1"])
+            self.assertEqual(rc, 2)
+            self.assertIn("wrong_queue_sent_bytes_tolerance", err.getvalue())
 
 
 if __name__ == "__main__":

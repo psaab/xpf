@@ -89,6 +89,20 @@ def _nonnegative_int(value: Any, field: str) -> int:
     return value
 
 
+def _positive_int(value: Any, field: str) -> int:
+    out = _nonnegative_int(value, field)
+    if out < 1:
+        raise ValidationError(f"{field} must be at least 1")
+    return out
+
+
+def _drop_ratio(value: Any, field: str) -> float:
+    out = _finite_nonnegative_number(value, field)
+    if out >= 1.0:
+        raise ValidationError(f"{field} must be strictly less than 1.0")
+    return out
+
+
 def _forwarding_class(raw: Any, port: Any, field: str) -> str:
     if raw is not None:
         if not isinstance(raw, str) or raw == "":
@@ -442,6 +456,18 @@ def validate_artifacts(
     min_exact_baseline_cap_ratio: float,
     min_contended_root_pressure_ratio: float,
 ) -> dict[str, Any]:
+    max_exact_drop_ratio = _drop_ratio(
+        max_exact_drop_ratio,
+        "max_exact_drop_ratio",
+    )
+    wrong_queue_sent_bytes_tolerance = _nonnegative_int(
+        wrong_queue_sent_bytes_tolerance,
+        "wrong_queue_sent_bytes_tolerance",
+    )
+    min_expected_sent_bytes = _positive_int(
+        min_expected_sent_bytes,
+        "min_expected_sent_bytes",
+    )
     min_contender_bps = _finite_nonnegative_number(
         min_contender_bps,
         "min_contender_bps",
