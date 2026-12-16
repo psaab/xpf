@@ -10,38 +10,18 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=test/incus/ipsec-9506-fixture.sh
 source "${SCRIPT_DIR}/ipsec-9506-fixture.sh"
 
-fix9506_require_lock || exit 2
-fix9506_cluster_env
-
 shape=v4_native
 count=2
 old_selector=10.0.61.0/24
 new_selector=10.0.61.0/25
-workdir="$(mktemp -d "${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-ipsec-10878.XXXXXX")"
-chmod 0700 "$workdir"
-fixture_active=0
 
-cleanup() {
-    local rc=$? cleanup_rc=0
-    trap - EXIT INT TERM
-    set +e
-	if ((fixture_active)); then
-		if fix9506_teardown "$count" "$workdir"; then
-			:
-		else
-			cleanup_rc=$?
-		fi
-	fi
-    rm -rf "$workdir" || true
-    if ((cleanup_rc != 0)); then
-        echo "10878: fixture teardown failed" >&2
-        exit 1
-    fi
-    exit "$rc"
-}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+verify_only_dir=""
+if [[ "${1:-}" == "--verify-dir" ]]; then
+    verify_only_dir="${2:?usage: $0 --verify-dir <artifact-dir>}"
+elif [[ $# -gt 0 ]]; then
+    echo "usage: $0 [--verify-dir <artifact-dir>]" >&2
+    exit 2
+fi
 
 append_selectors() {
     local set_file="$1" selector="$2" i vpn peer_ts
@@ -86,10 +66,11 @@ wait_for_selectors() {
 }
 
 assert_old_spis_removed() {
-    python3 - "$workdir/before-fw0-xfrm-state.txt" \
-        "$workdir/after-fw0-xfrm-state.txt" "$FIX9506_FW_WAN4" \
-        "$FIX9506_PEER_WAN4" "$workdir/before-fw1-xfrm-state.txt" \
-        "$workdir/after-fw1-xfrm-state.txt" "$FIX9506_FW_LAN4" \
+    local dir="${1:-$workdir}"
+    python3 - "$dir/before-fw0-xfrm-state.txt" \
+        "$dir/after-fw0-xfrm-state.txt" "$FIX9506_FW_WAN4" \
+        "$FIX9506_PEER_WAN4" "$dir/before-fw1-xfrm-state.txt" \
+        "$dir/after-fw1-xfrm-state.txt" "$FIX9506_FW_LAN4" \
         "$FIX9506_PEER_LAN4" <<'PY'
 import re
 import sys
@@ -127,6 +108,159 @@ for node, before_path, after_path, endpoint_a, endpoint_b in pairs:
     print(f"10878: {node} old fixture ESP SPIs absent; replacement SPIs present")
 PY
 }
+
+# #20579: PSK rotation must replace the IKE SA itself, not merely rekey or
+# replace the CHILD SA under the pre-change IKE SA. Parse top-level IKE SA
+# blocks from `swanctl --list-sas`, scoped by the fixture's outer endpoint pair,
+# and fail if any baseline IKE SA SPI pair survives on either firewall.
+assert_old_ike_sas_replaced() {
+    local dir="${1:-$workdir}"
+    python3 - "$dir/before-fw0-sas.txt" \
+        "$dir/after-fw0-sas.txt" "$FIX9506_FW_WAN4" \
+        "$FIX9506_PEER_WAN4" "$dir/before-fw1-sas.txt" \
+        "$dir/after-fw1-sas.txt" "$FIX9506_FW_LAN4" \
+        "$FIX9506_PEER_LAN4" <<'PY'
+import re
+import sys
+
+IKE_HEADER_RE = re.compile(
+    r"^(\S+):\s+#(\d+),\s+([A-Z_]+),\s+IKEv\d+,\s+"
+    r"([0-9a-fA-F]+)_i\*?\s+([0-9a-fA-F]+)_r\*?"
+)
+LOCAL_IP_RE = re.compile(r"^\s+local\s+.*@\s*([0-9a-fA-F.:]+)\[\d+\]")
+REMOTE_IP_RE = re.compile(r"^\s+remote\s+.*@\s*([0-9a-fA-F.:]+)\[\d+\]")
+
+
+def tunnel_ike_sas(path, endpoint_a, endpoint_b):
+    text = open(path, encoding="utf-8").read()
+    blocks = []
+    cur = None
+    for line in text.splitlines():
+        if line and not line[0].isspace():
+            if cur is not None:
+                blocks.append(cur)
+                cur = None
+            m = IKE_HEADER_RE.match(line)
+            if m:
+                cur = {
+                    "name": m.group(1),
+                    "uid": m.group(2),
+                    "state": m.group(3),
+                    "spi_pair": f"{m.group(4).lower()}_i/{m.group(5).lower()}_r",
+                    "local_ip": None,
+                    "remote_ip": None,
+                }
+            continue
+        if cur is not None:
+            if cur["local_ip"] is None:
+                lm = LOCAL_IP_RE.match(line)
+                if lm:
+                    cur["local_ip"] = lm.group(1)
+            if cur["remote_ip"] is None:
+                rm = REMOTE_IP_RE.match(line)
+                if rm:
+                    cur["remote_ip"] = rm.group(1)
+    if cur is not None:
+        blocks.append(cur)
+
+    want_endpoints = {endpoint_a, endpoint_b}
+    established = set()
+    any_state = set()
+    for blk in blocks:
+        if {blk["local_ip"], blk["remote_ip"]} != want_endpoints:
+            continue
+        any_state.add(blk["spi_pair"])
+        if blk["state"] == "ESTABLISHED":
+            established.add(blk["spi_pair"])
+    return established, any_state
+
+
+pairs = [
+    ("fw0", sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]),
+    ("fw1", sys.argv[5], sys.argv[6], sys.argv[7], sys.argv[8]),
+]
+for node, before_path, after_path, endpoint_a, endpoint_b in pairs:
+    old_est, old_any = tunnel_ike_sas(before_path, endpoint_a, endpoint_b)
+    new_est, new_any = tunnel_ike_sas(after_path, endpoint_a, endpoint_b)
+    if not old_est:
+        raise SystemExit(
+            f"10878: {node} baseline has no ESTABLISHED fixture IKE SA for "
+            f"{endpoint_a}<->{endpoint_b}"
+        )
+    if not new_est:
+        raise SystemExit(
+            f"10878: {node} post-change has no ESTABLISHED fixture IKE SA for "
+            f"{endpoint_a}<->{endpoint_b}"
+        )
+    stale = old_est & new_any
+    if stale:
+        raise SystemExit(
+            f"10878: {node} retained pre-change IKE SA SPI(s) across PSK rotation "
+            f"(CHILD-only replacement?): {sorted(stale)}"
+        )
+    reused = old_any & new_est
+    if reused:
+        raise SystemExit(
+            f"10878: {node} post-change ESTABLISHED IKE SA reuses pre-change SPI(s): "
+            f"{sorted(reused)}"
+        )
+    print(f"10878: {node} old fixture IKE SA(s) absent; replacement IKE SA(s) established")
+PY
+}
+
+verify_post_change_state() {
+    local dir="${1:-$workdir}" node
+    for node in fw0 fw1; do
+        if ! grep -Fq 'ESTABLISHED' "$dir/after-${node}-sas.txt" ||
+            ! grep -Fq "$new_selector" "$dir/after-${node}-sas.txt" ||
+            ! grep -Fq "$new_selector" "$dir/after-${node}-xfrm-policy.txt"; then
+            echo "10878: ${node} missing expected post-change selector ${new_selector} or ESTABLISHED SA" >&2
+            return 1
+        fi
+        if grep -Fq "$old_selector" "$dir/after-${node}-sas.txt" ||
+            grep -Fq "$old_selector" "$dir/after-${node}-xfrm-policy.txt"; then
+            echo "10878: ${node} still exposes old selector ${old_selector}" >&2
+            return 1
+        fi
+    done
+    assert_old_spis_removed "$dir"
+    assert_old_ike_sas_replaced "$dir"
+}
+
+if [[ -n "$verify_only_dir" ]]; then
+    verify_post_change_state "$verify_only_dir"
+    echo "10878: PASS — rotated PSK and narrowed selector replaced the live IKE and CHILD SAs; old SPIs and /24 selector are absent"
+    exit 0
+fi
+
+fix9506_require_lock || exit 2
+fix9506_cluster_env
+
+workdir="$(mktemp -d "${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-ipsec-10878.XXXXXX")"
+chmod 0700 "$workdir"
+fixture_active=0
+
+cleanup() {
+    local rc=$? cleanup_rc=0
+    trap - EXIT INT TERM
+    set +e
+	if ((fixture_active)); then
+		if fix9506_teardown "$count" "$workdir"; then
+			:
+		else
+			cleanup_rc=$?
+		fi
+	fi
+    rm -rf "$workdir" || true
+    if ((cleanup_rc != 0)); then
+        echo "10878: fixture teardown failed" >&2
+        exit 1
+    fi
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Establish the old connection under its initial key, then load an explicit
 # /24 proxy-ID through the normal CLI commit path so both the baseline and the
@@ -184,15 +318,8 @@ append_selectors "$set_file" "$new_selector"
 fix9506_commit_file "$FIX9506_NODE0" "$set_file" rotate-10878
 wait_for_selectors after "$new_selector"
 
-# The old /24 proxy-ID must be absent from both live strongSwan selectors and
-# kernel policies after the replacement, not merely hidden by a new SA.
-for node in fw0 fw1; do
-    if grep -Fq "$old_selector" "$workdir/after-${node}-sas.txt" ||
-        grep -Fq "$old_selector" "$workdir/after-${node}-xfrm-policy.txt"; then
-        echo "10878: ${node} still exposes old selector ${old_selector}" >&2
-        exit 1
-    fi
-done
-assert_old_spis_removed
+# The old /24 proxy-ID, old ESP SPIs, and old IKE SAs must all be replaced on
+# both nodes (#10878, #20579).
+verify_post_change_state "$workdir"
 
-echo "10878: PASS — rotated PSK and narrowed selector replaced the live SAs; old SPIs and /24 selector are absent"
+echo "10878: PASS — rotated PSK and narrowed selector replaced the live IKE and CHILD SAs; old SPIs and /24 selector are absent"
