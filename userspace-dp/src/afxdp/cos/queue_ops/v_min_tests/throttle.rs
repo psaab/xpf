@@ -1,12 +1,9 @@
 use super::*;
 
-/// #942 (deferred): pin the cos_queue_v_min_continue throttle
-/// behavior in isolation. The Prepared flow-fair scratch builder
-/// does NOT actually call this in production yet — wiring it
-/// caused a severe shared_exact regression that bisection traced
-/// to this exact wiring (see plan.md "#942 deferred"). The
-/// underlying cos_queue_v_min_continue function still works
-/// correctly when called directly, as this test confirms.
+/// #942 / #13062 / #20441: pin the `cos_queue_v_min_continue` throttle
+/// predicate in isolation. Both Local and Prepared flow-fair drains wire this
+/// gate in production (`queue_service/drain.rs` and `queue_service/settle.rs`;
+/// see `prepared_drain.rs` for the end-to-end Prepared drain tests).
 #[test]
 fn vmin_throttle_function_fires_on_lag_breach() {
     let mut root = test_cos_runtime_with_queues(

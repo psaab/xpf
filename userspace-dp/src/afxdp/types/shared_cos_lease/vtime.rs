@@ -7,12 +7,13 @@
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// #917 — cross-worker MQFQ V_min synchronization. Per-worker
+/// #917 / #20196 — cross-worker MQFQ V_min synchronization. Per-worker
 /// slot of the most recent committed `queue_vtime` for a
-/// shared_exact CoS queue. Each worker writes its OWN slot
-/// (Release store, single-writer) and reads peers' slots
+/// shared_exact CoS queue. Each worker is the single writer to its OWN slot
+/// (Release store on `vtime`, single-writer Relaxed `active_runtimes` count
+/// across sibling bindings on that worker per #20196) and reads peers' slots
 /// (Acquire load) on each scheduling decision (subject to
-/// the K-cadence throttle in tx.rs). The minimum across
+/// the K-cadence throttle in `cos/queue_ops/v_min.rs`). The minimum across
 /// participating workers' slots is the cross-worker V_min;
 /// a worker whose local `queue_vtime` advances more than
 /// `LAG_THRESHOLD` past V_min throttles itself for one
@@ -58,19 +59,29 @@ impl PaddedVtimeSlot {
         }
     }
 
-    /// Worker calls this on commit boundary publish. Six call
-    /// sites total:
-    ///   - 4 post-settle TX-ring commit sites in
-    ///     `cos/queue_service/service.rs` (each immediately after
-    ///     `settle_*`/commit), via the `publish_committed_queue_vtime`
-    ///     helper.
-    ///   - 1 demote-restore site in `tx/cos_classify.rs:641` (after
-    ///     `demote_prepared_cos_queue_to_local` restores the saved
-    ///     `queue_vtime`), via the same helper.
-    ///   - 1 direct call in `cos/queue_ops/push.rs:126` on the
-    ///     rollback path of `cos_queue_push_front`, restoring the
-    ///     pre-pop `queue_vtime` so peers don't see the inflated
-    ///     speculative value.
+    /// Worker calls this on commit boundary publish. Production writers
+    /// (#20441 inventory — no fragile line numbers):
+    ///   - Post-settle TX-ring commit sites in `cos/queue_service/service.rs`,
+    ///     `cos/queue_service/service_prepared.rs`,
+    ///     `cos/queue_service/submit_local.rs`, and
+    ///     `cos/queue_service/submit_prepared.rs`, via
+    ///     `cos/queue_ops/v_min.rs::publish_committed_queue_vtime`.
+    ///   - Demote-restore in `tx/cos_classify.rs`
+    ///     (`restore_flow_fair_frontier`, called by
+    ///     `demote_prepared_cos_queue_to_local`) and floor-refresh republish in
+    ///     `cos/builders.rs` (`refresh_cos_runtime_shared_root_leases`),
+    ///     via `publish_committed_queue_vtime`.
+    ///   - Direct rollback republish in `cos/queue_ops/push.rs`
+    ///     (`republish_worker_vtime_slot`) restoring the pre-pop `queue_vtime`
+    ///     so peers do not observe a speculative value.
+    ///   - Vacate / participation-release writers:
+    ///     `cos/queue_ops/accounting.rs` (last-bucket drain),
+    ///     `cos/queue_ops/v_min.rs` (`publish_committed_queue_vtime` when no
+    ///     buckets/siblings remain active), `cos/builders.rs`
+    ///     (`refresh_cos_runtime_shared_root_leases` old-floor release),
+    ///     `worker/cos/mod.rs` (`vacate_all_shared_exact_slots_for_binding`),
+    ///     `cos/queue_ops/mod.rs` (`Drop for CoSQueueRuntime`), and
+    ///     `coordinator/status.rs` (`vacate_worker_v_min_slots` for dead workers).
     ///
     /// Release ordering ensures any prior writes to
     /// `flow_bucket_*_finish_bytes` and `queue_vtime` are
@@ -89,14 +100,15 @@ impl PaddedVtimeSlot {
     /// The test `vmin_no_first_enqueue_publish` enforces this
     /// invariant.
     pub(in crate::afxdp) fn publish(&self, vtime: u64) {
-        // #4269 (R-8b): clamp a live vtime strictly below the
-        // NOT_PARTICIPATING sentinel. `queue_vtime` is a saturating
-        // cumulative served-bytes counter; if it ever reached u64::MAX it
-        // would be indistinguishable from the sentinel, and peers would
-        // skip a genuinely-participating worker in the V_min reduction.
-        // Unreachable in practice (~46 yr at 100G) but the clamp is a
-        // one-instruction defense that keeps the sentinel domain disjoint
-        // from the live domain in release builds too.
+        // #4269 (R-8b) / #20441: clamp a live vtime strictly below the
+        // NOT_PARTICIPATING sentinel. On the hot MQFQ pop path (`pop.rs`,
+        // `push_snapshot == true`, #913) `queue_vtime` tracks served-finish
+        // virtual time (`vtime = max(vtime, served_finish)`); only the
+        // no-snapshot drain-all/teardown path uses additive `vtime += bytes`.
+        // In either mode, if it ever saturated to u64::MAX it would alias the
+        // sentinel and peers would skip a genuinely-participating worker.
+        // The clamp is a one-instruction defense keeping live and sentinel
+        // domains disjoint in release builds too.
         let vtime = vtime.min(NOT_PARTICIPATING - 1);
         debug_assert_ne!(
             vtime, NOT_PARTICIPATING,
@@ -245,10 +257,12 @@ impl SharedCoSQueueVtimeFloor {
     /// committed vtime across participating peers (excluding
     /// `worker_id`'s own slot), or `None` if no peer participates.
     ///
-    /// `queue_vtime` is cumulative served-bytes with no shared epoch, so
-    /// a worker whose runtime was just rebuilt (config commit / XDP
-    /// rebind / per-binding reset) restarts at 0 on a baseline that no
-    /// longer matches its surviving peers. Publishing that near-zero
+    /// `queue_vtime` is a monotonic served-finish virtual-time frontier
+    /// (`vtime = max(vtime, served_finish)` on hot MQFQ pops per #913, with
+    /// additive `vtime += bytes` only on no-snapshot teardown/drain-all) with
+    /// no shared epoch, so a worker whose runtime was just rebuilt (config
+    /// commit / XDP rebind / per-binding reset) restarts at 0 on a baseline
+    /// that no longer matches its surviving peers. Publishing that near-zero
     /// value pins the cross-worker V_min to ~0 and traps every survivor
     /// in the throttle → hard-cap → suspend duty cycle. Seeding the
     /// rejoiner to this frontier re-anchors it on the survivors'

@@ -6,16 +6,20 @@ use super::*;
 // implement the suspension / continuation handshake that prevents
 // runaway flows from monopolizing a shared-exact queue.
 //
-// Publish-only-on-commit invariant (#940 + #941):
+// Publish-only-on-commit invariant (#940 + #941 + #20441):
 //
 // Slots are written ONLY at commit boundaries — post-settle TX-ring
-// commit sites in `cos/queue_service/service.rs`, the rollback path in
-// `cos_queue_push_front`, and the demote-restore site at
-// `tx/cos_classify.rs:641`. The original #939 implementation also
-// published on speculative pop AND on first-enqueue (bucket-count
-// 0 → ≥1 transition); both were removed. Tests
-// `vmin_pop_snapshot_does_not_publish` and `vmin_no_first_enqueue_publish`
-// enforce the absence.
+// commit sites in `cos/queue_service/{service,service_prepared,
+// submit_local,submit_prepared}.rs`, floor-refresh republish in
+// `cos/builders.rs` (`refresh_cos_runtime_shared_root_leases`), the
+// rollback path in `cos/queue_ops/push.rs` (`cos_queue_push_front` /
+// `republish_worker_vtime_slot`), and the demote-restore site in
+// `tx/cos_classify.rs` (`restore_flow_fair_frontier`, called by
+// `demote_prepared_cos_queue_to_local`). The original #939
+// implementation also published on speculative pop AND on
+// first-enqueue (bucket-count 0 → ≥1 transition); both were removed.
+// Tests `vmin_pop_snapshot_does_not_publish` and
+// `vmin_no_first_enqueue_publish` enforce the absence.
 //
 // Why no first-enqueue publish: a worker that has just (re-)entered a
 // queue via enqueue has no committed work to broadcast. Its
