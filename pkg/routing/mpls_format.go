@@ -137,13 +137,23 @@ func FormatMPLSLSPs(cfg *config.Config) string {
 	if cfg != nil && cfg.Protocols.MPLS != nil {
 		lsps = cfg.Protocols.MPLS.LSPs
 	}
-	fmt.Fprintf(&b, "MPLS LSPs: %d configured\n", len(lsps))
+	inactive := 0
+	for _, lsp := range lsps {
+		if lsp != nil && !mplsLSPIsInstallable(lsp) {
+			inactive++
+		}
+	}
+	if inactive > 0 {
+		fmt.Fprintf(&b, "MPLS LSPs: %d configured (%d inactive)\n", len(lsps), inactive)
+	} else {
+		fmt.Fprintf(&b, "MPLS LSPs: %d configured\n", len(lsps))
+	}
 	if len(lsps) == 0 {
 		b.WriteString("  (no MPLS LSPs configured)\n")
 		return b.String()
 	}
-	fmt.Fprintf(&b, "  %-20s %-18s %-18s %-16s %-10s\n",
-		"Name", "To", "Next-Hop", "Labels", "TTL-Mode")
+	fmt.Fprintf(&b, "  %-20s %-18s %-18s %-16s %-10s %-20s\n",
+		"Name", "To", "Next-Hop", "Labels", "TTL-Mode", "State")
 	for _, lsp := range lsps {
 		if lsp == nil {
 			continue
@@ -156,18 +166,41 @@ func FormatMPLSLSPs(cfg *config.Config) string {
 		if len(parts) > 0 {
 			lblStr = strings.Join(parts, "/")
 		}
+		toStr := termsafe.SanitizeForDisplay(lsp.To)
+		if toStr == "" {
+			toStr = "-"
+		}
+		nhStr := termsafe.SanitizeForDisplay(lsp.NextHop)
+		if nhStr == "" {
+			nhStr = termsafe.SanitizeForDisplay(lsp.Interface)
+		}
+		if nhStr == "" {
+			nhStr = "-"
+		}
 		ttl := termsafe.SanitizeForDisplay(lsp.TTLMode)
 		if ttl == "" {
 			ttl = "uniform"
 		}
-		fmt.Fprintf(&b, "  %-20s %-18s %-18s %-16s %-10s\n",
+		state := "configured"
+		if !mplsLSPIsInstallable(lsp) {
+			state = "inactive (incomplete)"
+		}
+		fmt.Fprintf(&b, "  %-20s %-18s %-18s %-16s %-10s %-20s\n",
 			termsafe.SanitizeForDisplay(lsp.Name),
-			termsafe.SanitizeForDisplay(lsp.To),
-			termsafe.SanitizeForDisplay(lsp.NextHop),
+			toStr,
+			nhStr,
 			lblStr,
-			ttl)
+			ttl,
+			state)
 	}
 	return b.String()
+}
+
+func mplsLSPIsInstallable(lsp *config.MPLSLSPConfig) bool {
+	return lsp != nil &&
+		strings.TrimSpace(lsp.To) != "" &&
+		len(lsp.OutLabels) > 0 &&
+		(strings.TrimSpace(lsp.NextHop) != "" || strings.TrimSpace(lsp.Interface) != "")
 }
 
 // FormatMPLSInterfaces renders `show mpls interface` with terminal display

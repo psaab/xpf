@@ -3,6 +3,7 @@ package userspace
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 
@@ -166,7 +167,17 @@ func collectConfiguredMPLSLSPs(cfg *config.Config, out *[]MplsImpositionRouteSna
 		return
 	}
 	for _, lsp := range cfg.Protocols.MPLS.LSPs {
-		if lsp == nil || len(lsp.OutLabels) == 0 || (lsp.NextHop == "" && lsp.Interface == "") {
+		if lsp == nil {
+			continue
+		}
+		if strings.TrimSpace(lsp.To) == "" || len(lsp.OutLabels) == 0 ||
+			(strings.TrimSpace(lsp.NextHop) == "" && strings.TrimSpace(lsp.Interface) == "") {
+			slog.Warn("userspace: skipping incomplete static MPLS LSP (signalled LSPs are unsupported)",
+				"lsp", lsp.Name,
+				"to", lsp.To,
+				"labels", len(lsp.OutLabels),
+				"next_hop", lsp.NextHop,
+				"interface", lsp.Interface)
 			continue
 		}
 		table := "inet.0"

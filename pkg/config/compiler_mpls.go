@@ -404,10 +404,13 @@ func finalizeMPLSConfig(cfg *Config) {
 
 // validateMPLSConfig validates cross-section MPLS invariants after P5 derivations:
 // static-route imposition labels, swap/PHP nexthop presence and parallel slice
-// arity, and VRF existence for `vrf-pop` targets. Strict commits fail closed;
-// tolerant loads/peer-syncs (#1960, #20119) warn and quarantine only the
-// offending label-route, LSP, or static-route label stack so unrelated
-// forwarding configuration still boots cleanly.
+// arity, VRF existence for `vrf-pop` targets, and static LSP completeness
+// (#20415). Strict commits fail closed; tolerant loads/peer-syncs (#1960,
+// #20119) warn and quarantine only the offending label-route, syntactically
+// invalid LSP, or static-route label stack so unrelated forwarding
+// configuration still boots cleanly, while retaining incomplete static LSPs
+// with a warning so `show mpls lsp` renders them inactive and the dataplane
+// logs on skip.
 func validateMPLSConfig(cfg *Config, tolerant bool) ([]string, error) {
 	if cfg == nil {
 		return nil, nil
@@ -490,6 +493,12 @@ func validateMPLSConfig(cfg *Config, tolerant bool) ([]string, error) {
 			warnings = append(warnings, fmt.Sprintf("protocols mpls %v (downgraded to warning on tolerant path; label-switched-path %q quarantined)", lspErr, lsp.Name))
 			continue
 		}
+		if msg := incompleteStaticMPLSLSPMessage(lsp); msg != "" {
+			if !tolerant {
+				return nil, fmt.Errorf("%s", msg)
+			}
+			warnings = append(warnings, msg)
+		}
 		if tolerant {
 			keptLSPs = append(keptLSPs, lsp)
 		}
@@ -498,6 +507,29 @@ func validateMPLSConfig(cfg *Config, tolerant bool) ([]string, error) {
 		cfg.Protocols.MPLS.LSPs = keptLSPs
 	}
 	return warnings, nil
+}
+
+// incompleteStaticMPLSLSPMessage reports the missing static-LSP requirements
+// for lsp, or "" if lsp is complete enough to install an imposition route
+// (#20415).
+func incompleteStaticMPLSLSPMessage(lsp *MPLSLSPConfig) string {
+	var missing []string
+	if strings.TrimSpace(lsp.To) == "" {
+		missing = append(missing, "to")
+	}
+	if len(lsp.OutLabels) == 0 {
+		missing = append(missing, "label/out-labels")
+	}
+	if strings.TrimSpace(lsp.NextHop) == "" && strings.TrimSpace(lsp.Interface) == "" {
+		missing = append(missing, "next-hop or interface")
+	}
+	if len(missing) == 0 {
+		return ""
+	}
+	return fmt.Sprintf(
+		"label-switched-path %s: missing required %s (signalled LSPs are not supported; static LSPs require destination, outgoing label, and next-hop or interface)",
+		lsp.Name, strings.Join(missing, ", "),
+	)
 }
 
 func validateStaticRouteLabels(scope string, routes []*StaticRoute, tolerant bool) ([]*StaticRoute, []string, error) {
