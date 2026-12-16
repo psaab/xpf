@@ -200,11 +200,31 @@ func TestCaptureHandlerValidationAndConflict(t *testing.T) {
 		t.Fatalf("unconfigured interface with nil store status = %d, want 400", w.Code)
 	}
 
-	// Concurrent active capture -> 409 Conflict.
-	dp.startErr = errors.New("capture session already active; stop it first")
+	// Missing interface must be refused with 400 (CLI parity, #20138).
 	r = httptest.NewRequest(http.MethodPost, "/api/v1/capture?direction=rx", nil)
 	w = httptest.NewRecorder()
 	s.captureHandler(w, r)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("missing interface status = %d, want 400", w.Code)
+	}
+
+	// Concurrent active capture -> 409 Conflict.
+	store := authzStore(t, `
+interfaces {
+    ge-0/0/0 {
+        unit 0 {
+            family inet {
+                address 10.0.1.1/24;
+            }
+        }
+    }
+}
+`)
+	sWithStore := &Server{dp: dp, store: store}
+	dp.startErr = errors.New("capture session already active; stop it first")
+	r = httptest.NewRequest(http.MethodPost, "/api/v1/capture?interface=ge-0/0/0&direction=rx", nil)
+	w = httptest.NewRecorder()
+	sWithStore.captureHandler(w, r)
 	if w.Code != http.StatusConflict {
 		t.Fatalf("already active capture status = %d, want 409", w.Code)
 	}
@@ -338,8 +358,19 @@ func TestCaptureHandlerDrainsMultiBatchTimeoutBacklogWithoutExtraPoll19680(t *te
 			{SessionID: 77, Armed: false, CapturedTotal: 2, PendingPackets: 0, Packets: []dpuserspace.CapturePacketWire{pkt}},
 		},
 	}
-	s := &Server{dp: dp}
-	r := httptest.NewRequest(http.MethodPost, "/api/v1/capture?direction=rx&count=10&timeout=5", nil)
+	store := authzStore(t, `
+interfaces {
+    ge-0/0/0 {
+        unit 0 {
+            family inet {
+                address 10.0.1.1/24;
+            }
+        }
+    }
+}
+`)
+	s := &Server{dp: dp, store: store}
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/capture?interface=ge-0/0/0&direction=rx&count=10&timeout=5", nil)
 	w := httptest.NewRecorder()
 	s.captureHandler(w, r)
 
@@ -358,8 +389,8 @@ func TestCaptureHandlerDrainsMultiBatchTimeoutBacklogWithoutExtraPoll19680(t *te
 			{SessionID: 77, Armed: false, CapturedTotal: 1, PendingPackets: 0, Packets: []dpuserspace.CapturePacketWire{pkt}},
 		},
 	}
-	sRace := &Server{dp: dpRace}
-	rRace := httptest.NewRequest(http.MethodPost, "/api/v1/capture?direction=rx&count=10&timeout=5", nil)
+	sRace := &Server{dp: dpRace, store: store}
+	rRace := httptest.NewRequest(http.MethodPost, "/api/v1/capture?interface=ge-0/0/0&direction=rx&count=10&timeout=5", nil)
 	wRace := httptest.NewRecorder()
 	sRace.captureHandler(wRace, rRace)
 	if wRace.Code != http.StatusOK {
@@ -379,8 +410,19 @@ func TestCaptureStartProtocolErrorNoFollowUp_19863(t *testing.T) {
 			Reason: "helper returned capture start response with zero session_id",
 		},
 	}
-	s := &Server{dp: dp}
-	r := httptest.NewRequest(http.MethodPost, "/api/v1/capture?direction=rx&count=1&timeout=5", nil)
+	store := authzStore(t, `
+interfaces {
+    ge-0/0/0 {
+        unit 0 {
+            family inet {
+                address 10.0.1.1/24;
+            }
+        }
+    }
+}
+`)
+	s := &Server{dp: dp, store: store}
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/capture?interface=ge-0/0/0&direction=rx&count=1&timeout=5", nil)
 	w := httptest.NewRecorder()
 	s.captureHandler(w, r)
 

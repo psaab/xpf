@@ -67,7 +67,7 @@ type parsedCaptureREST struct {
 // only when `allowHost` is explicitly set and the OS device exists.
 func resolveCaptureInterface(cfg *config.Config, requested string, allowHost bool) (string, error) {
 	if requested == "" {
-		return "", nil
+		return "", fmt.Errorf("interface is required")
 	}
 	if cfg != nil && cfg.Interfaces.Interfaces != nil {
 		if _, ok := config.LookupInterface(cfg, requested); ok {
@@ -219,16 +219,16 @@ func (s *Server) parseCaptureRESTRequest(w http.ResponseWriter, r *http.Request)
 
 	allowHost := body.AllowHostInterface || strings.EqualFold(strings.TrimSpace(q.Get("allow_host_interface")), "true")
 	ifaceReq := pick(body.Interface, "interface")
-	resolvedIface := ifaceReq
-	if ifaceReq != "" {
-		var cfg *config.Config
-		if s.store != nil {
-			cfg = s.store.ActiveConfig()
-		}
-		resolvedIface, err = resolveCaptureInterface(cfg, ifaceReq, allowHost)
-		if err != nil {
-			return parsedCaptureREST{}, http.StatusBadRequest, err.Error()
-		}
+	if ifaceReq == "" {
+		return parsedCaptureREST{}, http.StatusBadRequest, "interface is required"
+	}
+	var cfg *config.Config
+	if s.store != nil {
+		cfg = s.store.ActiveConfig()
+	}
+	resolvedIface, err := resolveCaptureInterface(cfg, ifaceReq, allowHost)
+	if err != nil {
+		return parsedCaptureREST{}, http.StatusBadRequest, err.Error()
 	}
 
 	return parsedCaptureREST{
@@ -563,11 +563,14 @@ func captureFormsFromRequest(r *http.Request, base string) ([]string, bool) {
 		}
 		return strings.TrimSpace(q.Get(key))
 	}
-	parts := []string{"monitor", "traffic"}
-	if iface := pick(body.Interface, "interface"); iface != "" {
-		parts = append(parts, "interface", iface)
+	iface := pick(body.Interface, "interface")
+	if iface == "" {
+		// Mirror CLI parity (#20138): REST capture requires a nonempty
+		// interface; an empty interface cannot produce a scoped command form
+		// and must fail closed for restricted classes.
+		return nil, false
 	}
-	parts = append(parts, "dataplane")
+	parts := []string{"monitor", "traffic", "interface", iface, "dataplane"}
 	if dir := pick(body.Direction, "direction"); dir != "" {
 		parts = append(parts, "direction", dir)
 	}
