@@ -477,6 +477,9 @@ func validateRPMDestinationInterfaceRef(cfg *Config, probeName, testName, ref st
 	if IsLoopbackIngress(s.Base) {
 		return fail("is a loopback interface and not a valid RPM egress interface")
 	}
+	if IsLogicalTunnelInterface(s.Base) {
+		return fail("is a logical-tunnel (lt-*) interface with no kernel netdev; RPM probes cannot bind to it (#20122)")
+	}
 	if !s.HasUnit {
 		if IsSecureTunnelIfName(s.Base) {
 			if _, bound := cfg.SecureTunnelNetdevForRef(s.Base); bound {
@@ -520,6 +523,9 @@ func validateRPMDestinationInterfaceRef(cfg *Config, probeName, testName, ref st
 		return fail("is a redundant-ethernet member of %q", ifc.RedundantParent)
 	}
 	if _, ok := LookupUnit(ifc, unitNum); ok {
+		if IsLogicalTunnelInterface(stanzaKey) {
+			return fail("is a logical-tunnel (lt-*) interface with no kernel netdev; RPM probes cannot bind to it (#20122)")
+		}
 		if stanzaKey == "irb" {
 			bridges := IRBToBridge(cfg.BridgeDomains)
 			if bridges[ref] == "" && bridges[s.Literal] == "" {
