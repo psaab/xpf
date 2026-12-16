@@ -95,6 +95,9 @@ func (m *Manager) syncSnapshotLocked() error {
 		if m.pktioSyncPending && m.lastPktIOSync != nil {
 			m.replayCachedPktIOLocked()
 		}
+		if m.hasPendingTailscaleReplayLocked() {
+			m.flushPendingTailscaleReplayLocked(true)
+		}
 		return nil
 	}
 	// #8597 K82: the catch-up below presupposes the helper is holding a snapshot

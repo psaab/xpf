@@ -54,9 +54,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::afxdp::TunnelKind;
 
-/// #20021: sentinel `tunnel_endpoint_id` tagging a DERP-decapped Tailscale
-/// inner packet queued through the shared `#10597` worker ingress boundary.
-pub(in crate::afxdp) const TAILSCALE_DERP_TUNNEL_ENDPOINT_ID: u16 = u16::MAX;
+/// #20021: `UserspaceDpMeta.meta_flags` bit tagging a DERP-decapped Tailscale
+/// inner packet injected via `WgUncoveredIngressQueue`. Mutually exclusive with
+/// `LOOPBACK_REINJECT_INGRESS_FLAG` (`0x10`), so bit `0x08` never collides with
+/// `LOOPBACK_HOP_COUNT_MASK` (`0x0F`, only read when `0x10` is set).
+pub(in crate::afxdp) const TAILSCALE_DERP_INGRESS_FLAG: u8 = 0x08;
 
 /// Per-worker forward-queue depth. Mirrors `IPSEC_INNER_QUEUE_DEPTH`: deep
 /// enough to absorb a WG control-thread burst (`WG_RX_BURST` is 64) without
@@ -129,17 +131,53 @@ pub(crate) struct WgUncoveredDescriptor {
     pub(in crate::afxdp) fib_generation: u32,
 }
 
+pub(in crate::afxdp) use crate::afxdp::tailscale::TailscaleDerpDescriptor;
+
+/// Discriminated worker-batch item drained from [`WgUncoveredIngressQueue`].
+#[derive(Debug)]
+pub(in crate::afxdp) enum WgUncoveredBatchItem {
+    WireGuard(WgUncoveredDescriptor),
+    TailscaleDerp(TailscaleDerpDescriptor),
+}
+
+pub(in crate::afxdp) enum InjectedDescriptorView<'a> {
+    WireGuard(&'a WgUncoveredDescriptor),
+    TailscaleDerp(&'a TailscaleDerpDescriptor),
+}
+
+pub(in crate::afxdp) trait AsInjectedDescriptor {
+    fn as_injected_view(&self) -> InjectedDescriptorView<'_>;
+}
+
+impl AsInjectedDescriptor for WgUncoveredDescriptor {
+    fn as_injected_view(&self) -> InjectedDescriptorView<'_> { InjectedDescriptorView::WireGuard(self) }
+}
+impl AsInjectedDescriptor for TailscaleDerpDescriptor {
+    fn as_injected_view(&self) -> InjectedDescriptorView<'_> { InjectedDescriptorView::TailscaleDerp(self) }
+}
+impl AsInjectedDescriptor for WgUncoveredBatchItem {
+    fn as_injected_view(&self) -> InjectedDescriptorView<'_> {
+        match self {
+            Self::WireGuard(d) => InjectedDescriptorView::WireGuard(d),
+            Self::TailscaleDerp(d) => InjectedDescriptorView::TailscaleDerp(d),
+        }
+    }
+}
+
 /// Per-worker bounded MPSC ingress queue carrying
-/// [`WgUncoveredDescriptor`]s from WG control threads to one worker.
-/// #17291: thin newtype over the shared [`BoundedInbox`].
+/// [`WgUncoveredDescriptor`]s from WG control threads and
+/// [`TailscaleDerpDescriptor`]s from Tailscale DERP injection to one worker.
+/// #17291: thin wrapper over the shared [`BoundedInbox`].
 pub(crate) struct WgUncoveredIngressQueue {
     inbox: BoundedInbox<WgUncoveredDescriptor, WG_UNCOVERED_QUEUE_DEPTH>,
+    tailscale_derp: BoundedInbox<TailscaleDerpDescriptor, WG_UNCOVERED_QUEUE_DEPTH>,
 }
 
 impl WgUncoveredIngressQueue {
     pub(in crate::afxdp) fn new() -> Self {
         Self {
             inbox: BoundedInbox::new(&WG_UNCOVERED_QUEUE_POISON_RECOVERIES),
+            tailscale_derp: BoundedInbox::new(&WG_UNCOVERED_QUEUE_POISON_RECOVERIES),
         }
     }
 
@@ -154,21 +192,26 @@ impl WgUncoveredIngressQueue {
         self.inbox.try_push(desc)
     }
 
-    /// Append up to `budget` descriptors into `batch` without clearing prior
-    /// entries, returning the count moved. Called only by the owning worker;
-    /// an empty queue returns `0` without taking the mutex (`#15151`).
-    pub(in crate::afxdp) fn drain_into(
-        &self,
-        batch: &mut Vec<WgUncoveredDescriptor>,
-        budget: usize,
-    ) -> usize {
+    pub(in crate::afxdp) fn try_enqueue_tailscale_derp(&self, desc: TailscaleDerpDescriptor) -> Result<(), Refused<TailscaleDerpDescriptor>> {
+        self.tailscale_derp.try_push(desc)
+    }
+
+    pub(in crate::afxdp) fn drain_into(&self, batch: &mut Vec<WgUncoveredDescriptor>, budget: usize) -> usize {
         self.inbox.drain_append_into(batch, budget)
+    }
+
+    pub(in crate::afxdp) fn drain_tailscale_derp_into(&self, batch: &mut Vec<TailscaleDerpDescriptor>, budget: usize) -> usize {
+        self.tailscale_derp.drain_append_into(batch, budget)
     }
 
     /// Close the queue and hand back its backlog for orphan accounting. The
     /// closed flag is set BEFORE draining (under the same lock the producer
     /// re-checks), so no enqueue can land after the drain.
     pub(in crate::afxdp) fn close_and_drain(&self) -> Vec<WgUncoveredDescriptor> {
+        let derp_orphans = self.tailscale_derp.close_and_drain();
+        if !derp_orphans.is_empty() {
+            WG_UNCOVERED_QUEUE_ORPHAN_TOTAL.fetch_add(derp_orphans.len() as u64, Ordering::Relaxed);
+        }
         self.inbox.close_and_drain()
     }
 
@@ -179,7 +222,7 @@ impl WgUncoveredIngressQueue {
 
     #[inline]
     pub(in crate::afxdp) fn len(&self) -> usize {
-        self.inbox.pending_len()
+        self.inbox.pending_len() + self.tailscale_derp.pending_len()
     }
 
     #[cfg(test)]
@@ -309,20 +352,23 @@ pub(in crate::afxdp) fn wg_uncovered_flow_hash(inner: &[u8]) -> u64 {
 /// pipeline, and apply the worker-side attachment/generation fence. This is
 /// deliberately separate from queue draining so unit cells can prove stale
 /// descriptors are rejected before any policy/session work.
-pub(in crate::afxdp) fn build_injected_packet(
-    descriptor: &WgUncoveredDescriptor,
+pub(in crate::afxdp) fn build_injected_packet<T: AsInjectedDescriptor>(
+    descriptor: &T,
     forwarding: &crate::afxdp::ForwardingState,
     validation: crate::afxdp::ValidationState,
     rx_queue_index: u32,
 ) -> Option<(Vec<u8>, crate::afxdp::UserspaceDpMeta)> {
-    if descriptor.tunnel_endpoint_id == TAILSCALE_DERP_TUNNEL_ENDPOINT_ID {
-        return forwarding.tailscale.build_derp_injected_packet(
-            descriptor,
-            forwarding,
-            validation,
-            rx_queue_index,
-        );
-    }
+    let descriptor = match descriptor.as_injected_view() {
+        InjectedDescriptorView::TailscaleDerp(ts) => {
+            return forwarding.tailscale.build_derp_injected_packet(
+                ts,
+                forwarding,
+                validation,
+                rx_queue_index,
+            );
+        }
+        InjectedDescriptorView::WireGuard(wg) => wg,
+    };
     if descriptor.config_generation != validation.config_generation
         || descriptor.fib_generation != validation.fib_generation
     {
@@ -416,7 +462,7 @@ pub(in crate::afxdp) fn steer_uncovered_queue(
 /// exactly once no matter how many bindings poll per tick; cleared (not
 /// reallocated) after each pass.
 pub(in crate::afxdp) struct WgUncoveredInjectedBatch {
-    items: Vec<WgUncoveredDescriptor>,
+    items: Vec<WgUncoveredBatchItem>,
     cursor: usize,
 }
 
@@ -430,29 +476,28 @@ impl WgUncoveredInjectedBatch {
 
     pub(in crate::afxdp) fn drain_from(&mut self, queue: &WgUncoveredIngressQueue) -> usize {
         self.clear();
-        queue.drain_into(&mut self.items, WG_UNCOVERED_DRAIN_BUDGET)
+        let (mut wg_tmp, mut ts_tmp) = (Vec::new(), Vec::new());
+        let wg_n = queue.drain_into(&mut wg_tmp, WG_UNCOVERED_DRAIN_BUDGET);
+        self.items.extend(wg_tmp.into_iter().map(WgUncoveredBatchItem::WireGuard));
+        let rem = WG_UNCOVERED_DRAIN_BUDGET.saturating_sub(wg_n);
+        let ts_n = if rem > 0 { queue.drain_tailscale_derp_into(&mut ts_tmp, rem) } else { 0 };
+        self.items.extend(ts_tmp.into_iter().map(WgUncoveredBatchItem::TailscaleDerp));
+        wg_n + ts_n
     }
 
     #[cfg(test)]
     pub(in crate::afxdp) fn push_drained(&mut self, desc: WgUncoveredDescriptor) {
-        self.items.push(desc);
+        self.items.push(WgUncoveredBatchItem::WireGuard(desc));
     }
 
-    pub(in crate::afxdp) fn next(&mut self) -> Option<WgUncoveredDescriptor> {
+    pub(in crate::afxdp) fn next(&mut self) -> Option<WgUncoveredBatchItem> {
         if self.cursor >= self.items.len() {
             return None;
         }
-        // Descriptors move out of order-safe storage: swap-remove would
-        // reorder; the cursor walk preserves drain (FIFO) order. The slot is
-        // left as a moved-from hole only transiently — `clear` truncates.
-        // (Items are `Vec`-owned; move out via index replace with a dummy is
-        // avoided by draining from the front through the cursor window.)
         let desc = self.items.get_mut(self.cursor).map(|slot| {
-            // SAFETY-free move-out: replace with an empty placeholder; the
-            // prefix below the cursor is dead until `clear`.
             std::mem::replace(
                 slot,
-                WgUncoveredDescriptor {
+                WgUncoveredBatchItem::WireGuard(WgUncoveredDescriptor {
                     tunnel_endpoint_id: 0,
                     logical_ifindex: 0,
                     tunnel_name: String::new(),
@@ -460,7 +505,7 @@ impl WgUncoveredInjectedBatch {
                     outer_ecn: None,
                     config_generation: 0,
                     fib_generation: 0,
-                },
+                }),
             )
         });
         if desc.is_some() {
@@ -707,9 +752,13 @@ mod tests {
         batch.push_drained(test_descriptor(1));
         batch.push_drained(test_descriptor(2));
         assert_eq!(batch.remaining(), 2);
-        assert_eq!(batch.next().unwrap().tunnel_endpoint_id, 1);
+        let wg_id = |item: WgUncoveredBatchItem| match item {
+            WgUncoveredBatchItem::WireGuard(d) => d.tunnel_endpoint_id,
+            WgUncoveredBatchItem::TailscaleDerp(_) => panic!("unexpected tailscale derp item"),
+        };
+        assert_eq!(wg_id(batch.next().unwrap()), 1);
         assert!(!batch.is_empty());
-        assert_eq!(batch.next().unwrap().tunnel_endpoint_id, 2);
+        assert_eq!(wg_id(batch.next().unwrap()), 2);
         assert!(batch.is_empty());
         assert!(batch.next().is_none());
         batch.clear();

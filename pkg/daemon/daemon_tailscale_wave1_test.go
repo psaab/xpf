@@ -126,6 +126,21 @@ func TestDaemonTailscaleCreatesLogicalInterfaceTs0_19970(t *testing.T) {
 	if err != nil || idx2 != 50 || ops.addCnt != 1 {
 		t.Fatalf("second ensureTailscaleLogicalLink: idx=%d addCnt=%d err=%v", idx2, ops.addCnt, err)
 	}
+
+	// Drifted MTU on an existing reused TUN link MUST be reconciled back to 1280 (#19970).
+	ops.links["ts0"].LinkAttrs.MTU = 1500
+	if _, err := ensureTailscaleLogicalLink(tc, ops); err != nil {
+		t.Fatalf("reconcile drifted MTU: %v", err)
+	}
+	if ops.links["ts0"].LinkAttrs.MTU != defaultTailscaleTunMTU || ops.mtuCnt != 2 {
+		t.Fatalf("drifted MTU was not reconciled: mtu=%d mtuCnt=%d", ops.links["ts0"].LinkAttrs.MTU, ops.mtuCnt)
+	}
+
+	// Missing VRF MUST return an error instead of silently warning (#19970).
+	missingVRFCfg := &config.TailscaleConfig{Interface: "ts0", RoutingInstance: "nonexistent"}
+	if _, err := ensureTailscaleLogicalLink(missingVRFCfg, ops); err == nil {
+		t.Fatal("expected error when configured RoutingInstance VRF does not exist")
+	}
 }
 
 type daemonReleaseRetryDP struct {

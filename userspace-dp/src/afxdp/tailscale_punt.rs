@@ -2,8 +2,10 @@
 //! atomic counters, datagram classifier, and outer L2/L3/UDP wire framing for
 //! native Tailscale AF_XDP termination (#19578).
 
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Mutex;
+use std::sync::{Mutex, TryLockError};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use zeroize::Zeroizing;
@@ -185,15 +187,14 @@ const DISCO_REFILL_INTERVAL_NS: u64 = 62_500_000; // 16 tokens/sec per source IP
 
 #[derive(Clone, Copy, Default)]
 struct DiscoSourceBucket {
-    src_hash: u64,
     tokens: u32,
     last_refill_ns: u64,
     initialized: bool,
 }
 
 #[inline]
-fn hash_src_ip(ip: IpAddr) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
+fn hash_src_ip(seed: u64, ip: IpAddr) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325 ^ seed;
     match ip {
         IpAddr::V4(v4) => {
             for b in v4.octets() {
@@ -208,13 +209,13 @@ fn hash_src_ip(ip: IpAddr) -> u64 {
             }
         }
     }
-    h
+    h ^ (h >> 33)
 }
 
 /// Three-tier fixed-slot queue backing (#20022):
 /// - `slots`: pre-allocated `Box<[PuntSlot]>` of length `cap` (zero RX heap alloc)
 /// - `free`: O(1) free slot ring
-/// - `disco`: O(1) bounded DISCO queue (capped at cap/2 + per-source token bucket)
+/// - `disco`: O(1) bounded DISCO queue (capped at cap/2 + keyed per-bucket token bucket)
 /// - `derp_egress`: O(1) protected internal DERP egress ring (never evicted by DISCO)
 /// - `bulk`: O(1) STUN / WG handshake / Control / untrusted DERP queue
 struct TwoTierPuntInner {
@@ -223,7 +224,9 @@ struct TwoTierPuntInner {
     free: IndexRing,
     disco: IndexRing,
     derp_egress: IndexRing,
+    stun: IndexRing,
     bulk: IndexRing,
+    disco_hash_seed: u64,
     disco_limiter: [DiscoSourceBucket; DISCO_LIMITER_BUCKETS],
     drain_turn: u8,
 }
@@ -235,13 +238,16 @@ impl TwoTierPuntInner {
         for i in 0..cap {
             let _ = free.push_back(i as u32);
         }
+        let disco_hash_seed = RandomState::new().build_hasher().finish();
         Self {
             capacity: cap,
             slots: vec![PuntSlot::default(); cap].into_boxed_slice(),
             free,
             disco: IndexRing::new(cap),
             derp_egress: IndexRing::new(cap),
+            stun: IndexRing::new(cap),
             bulk: IndexRing::new(cap),
+            disco_hash_seed,
             disco_limiter: [DiscoSourceBucket::default(); DISCO_LIMITER_BUCKETS],
             drain_turn: 0,
         }
@@ -249,36 +255,40 @@ impl TwoTierPuntInner {
 
     #[inline]
     fn total_len(&self) -> usize {
-        self.disco.len() + self.derp_egress.len() + self.bulk.len()
+        self.disco.len() + self.derp_egress.len() + self.stun.len() + self.bulk.len()
     }
 
+    /// Check whether a DISCO frame from `src_ip` has a token available without
+    /// consuming it yet (so a subsequent slot failure never burns a token),
+    /// using keyed hashing without resetting tokens on hash collision (#20022).
     #[inline]
-    fn allow_disco_source(&mut self, src_ip: IpAddr, now_ns: u64) -> bool {
-        let h = hash_src_ip(src_ip);
-        let bucket = &mut self.disco_limiter[(h as usize) & (DISCO_LIMITER_BUCKETS - 1)];
-        if !bucket.initialized || bucket.src_hash != h {
-            bucket.src_hash = h;
-            bucket.tokens = DISCO_BUCKET_BURST - 1;
+    fn disco_bucket_refill_and_check(&mut self, src_ip: IpAddr, now_ns: u64) -> Option<usize> {
+        let h = hash_src_ip(self.disco_hash_seed, src_ip);
+        let idx = (h as usize) & (DISCO_LIMITER_BUCKETS - 1);
+        let bucket = &mut self.disco_limiter[idx];
+        if !bucket.initialized {
+            bucket.tokens = DISCO_BUCKET_BURST;
             bucket.last_refill_ns = now_ns;
             bucket.initialized = true;
-            return true;
+            return Some(idx);
         }
         let elapsed = now_ns.saturating_sub(bucket.last_refill_ns);
-        let refill = (elapsed / DISCO_REFILL_INTERVAL_NS) as u32;
-        if refill > 0 {
+        let steps = elapsed / DISCO_REFILL_INTERVAL_NS;
+        if steps > 0 {
+            let refill = steps.min(DISCO_BUCKET_BURST as u64) as u32;
             bucket.tokens = bucket
                 .tokens
                 .saturating_add(refill)
                 .min(DISCO_BUCKET_BURST);
-            bucket.last_refill_ns = bucket
-                .last_refill_ns
-                .saturating_add((refill as u64).saturating_mul(DISCO_REFILL_INTERVAL_NS));
+            bucket.last_refill_ns = if steps >= DISCO_BUCKET_BURST as u64 {
+                now_ns
+            } else {
+                bucket
+                    .last_refill_ns
+                    .saturating_add(steps.saturating_mul(DISCO_REFILL_INTERVAL_NS))
+            };
         }
-        if bucket.tokens == 0 {
-            return false;
-        }
-        bucket.tokens -= 1;
-        true
+        (bucket.tokens > 0).then_some(idx)
     }
 
     #[inline]
@@ -428,6 +438,14 @@ impl DiscoPriorityPuntQueue {
                     dropped += 1;
                 }
             }
+            while let Some(old_idx) = q.stun.pop_front() {
+                if let Some(new_idx) = next.free.pop_front() {
+                    next.slots[new_idx as usize] = q.slots[old_idx as usize].clone();
+                    let _ = next.stun.push_back(new_idx);
+                } else {
+                    dropped += 1;
+                }
+            }
             while let Some(old_idx) = q.bulk.pop_front() {
                 if let Some(new_idx) = next.free.pop_front() {
                     next.slots[new_idx as usize] = q.slots[old_idx as usize].clone();
@@ -460,6 +478,7 @@ impl DiscoPriorityPuntQueue {
     }
 
     /// Admit a punted frame in O(1) with zero heap allocations (#20022).
+    /// Control-thread / cold-path entry point (takes queue mutex).
     pub(super) fn enqueue_slice(
         &self,
         src_ip: IpAddr,
@@ -469,20 +488,73 @@ impl DiscoPriorityPuntQueue {
         class: TailscaleDatagramClass,
         payload: &[u8],
     ) -> Result<TailscaleDatagramClass, bool> {
-        let now_ns = crate::afxdp::monotonic_nanos();
+        let now_ns = if class == TailscaleDatagramClass::Disco {
+            crate::afxdp::monotonic_nanos()
+        } else {
+            0
+        };
         let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let cap = q.capacity.max(1);
-        let total = q.total_len();
+        self.enqueue_locked(&mut q, src_ip, src_port, dst_ip, dst_port, class, payload, now_ns)
+    }
 
-        if class == TailscaleDatagramClass::Disco {
-            // Bound unauthenticated DISCO per source IP and cap total DISCO
-            // share at half queue capacity so spoofed floods cannot starve
-            // STUN, DerpEgress, or genuine peers (#20022).
-            let disco_cap = (cap / 2).max(2);
-            if q.disco.len() >= disco_cap || !q.allow_disco_source(src_ip, now_ns) {
+    /// Non-blocking AF_XDP worker fast-path admission (#20022, HPC §4/§8):
+    /// uses `try_lock()` so workers never stall behind control-plane `drain()`,
+    /// and skips clock syscalls completely for non-DISCO frames.
+    pub(super) fn try_enqueue_slice(
+        &self,
+        src_ip: IpAddr,
+        src_port: u16,
+        dst_ip: IpAddr,
+        dst_port: u16,
+        class: TailscaleDatagramClass,
+        payload: &[u8],
+    ) -> Result<TailscaleDatagramClass, bool> {
+        let now_ns = if class == TailscaleDatagramClass::Disco {
+            crate::afxdp::monotonic_nanos()
+        } else {
+            0
+        };
+        let mut q = match self.inner.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => {
                 self.counters.queue_drops.fetch_add(1, Ordering::Relaxed);
                 return Err(false);
             }
+        };
+        self.enqueue_locked(&mut q, src_ip, src_port, dst_ip, dst_port, class, payload, now_ns)
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "internal O(1) punt slot writer")]
+    fn enqueue_locked(
+        &self,
+        q: &mut TwoTierPuntInner,
+        src_ip: IpAddr,
+        src_port: u16,
+        dst_ip: IpAddr,
+        dst_port: u16,
+        class: TailscaleDatagramClass,
+        payload: &[u8],
+        now_ns: u64,
+    ) -> Result<TailscaleDatagramClass, bool> {
+        let cap = q.capacity.max(1);
+        let total = q.total_len();
+
+        let mut disco_bucket_idx: Option<usize> = None;
+        if class == TailscaleDatagramClass::Disco {
+            // Bound unauthenticated DISCO per keyed hash bucket and cap total
+            // DISCO share at half queue capacity (#20022). Check token without
+            // burning it until a slot is secured.
+            let disco_cap = (cap / 2).max(2);
+            if q.disco.len() >= disco_cap {
+                self.counters.queue_drops.fetch_add(1, Ordering::Relaxed);
+                return Err(false);
+            }
+            let Some(idx) = q.disco_bucket_refill_and_check(src_ip, now_ns) else {
+                self.counters.queue_drops.fetch_add(1, Ordering::Relaxed);
+                return Err(false);
+            };
+            disco_bucket_idx = Some(idx);
         }
 
         if class.is_bulk_sheddable()
@@ -496,7 +568,7 @@ impl DiscoPriorityPuntQueue {
         let slot_idx = if let Some(idx) = q.free.pop_front() {
             idx
         } else if class == TailscaleDatagramClass::Disco {
-            // Never evict protected internal `derp_egress` for unverified DISCO.
+            // Never evict protected `derp_egress` or `stun` for unverified DISCO (#20022).
             if let Some(victim_idx) = q.bulk.pop_front() {
                 self.counters
                     .disco_evictions
@@ -508,8 +580,8 @@ impl DiscoPriorityPuntQueue {
             }
         } else if class == TailscaleDatagramClass::DerpEgress {
             // Internally originated relay traffic may reclaim a slot from
-            // untrusted bulk or excess DISCO under saturation (#20022).
-            if let Some(victim_idx) = q.bulk.pop_front().or_else(|| q.disco.pop_front()) {
+            // excess DISCO or evictable bulk (never STUN) under saturation (#20022).
+            if let Some(victim_idx) = q.disco.pop_front().or_else(|| q.bulk.pop_front()) {
                 self.counters.queue_drops.fetch_add(1, Ordering::Relaxed);
                 victim_idx
             } else {
@@ -521,6 +593,10 @@ impl DiscoPriorityPuntQueue {
             return Err(false);
         };
 
+        if let Some(bidx) = disco_bucket_idx {
+            q.disco_limiter[bidx].tokens = q.disco_limiter[bidx].tokens.saturating_sub(1);
+        }
+
         q.write_slot(slot_idx, src_ip, src_port, dst_ip, dst_port, class, payload);
         match class {
             TailscaleDatagramClass::Disco => {
@@ -530,18 +606,16 @@ impl DiscoPriorityPuntQueue {
             TailscaleDatagramClass::DerpEgress => {
                 let _ = q.derp_egress.push_back(slot_idx);
             }
+            TailscaleDatagramClass::Stun => {
+                let _ = q.stun.push_back(slot_idx);
+                self.counters.stun_punted.fetch_add(1, Ordering::Relaxed);
+            }
             _ => {
                 let _ = q.bulk.push_back(slot_idx);
-                match class {
-                    TailscaleDatagramClass::Stun => {
-                        self.counters.stun_punted.fetch_add(1, Ordering::Relaxed);
-                    }
-                    TailscaleDatagramClass::WgHandshake => {
-                        self.counters
-                            .handshake_punted
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                    _ => {}
+                if class == TailscaleDatagramClass::WgHandshake {
+                    self.counters
+                        .handshake_punted
+                        .fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -551,52 +625,63 @@ impl DiscoPriorityPuntQueue {
 
     pub(super) fn drain(&self, interface: &str, max: usize) -> Vec<TailscalePuntPacketWire> {
         let limit = if max == 0 { 256 } else { max.min(4096) };
-        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let count = q.total_len().min(limit);
-        let mut out = Vec::with_capacity(count);
+        let est = (self.depth.load(Ordering::Relaxed) as usize).min(limit);
+        let mut raw: Vec<PuntSlot> = Vec::with_capacity(est);
 
-        // Weighted fair schedule (#20022): 2 DISCO -> 1 DerpEgress -> 1 bulk,
-        // preventing sustained unauthenticated DISCO floods from starving
-        // relay egress or STUN while preserving low-latency DISCO priority.
-        while out.len() < limit {
-            let phase = q.drain_turn & 3;
-            q.drain_turn = q.drain_turn.wrapping_add(1);
-            let idx = match phase {
-                0 | 1 => q
-                    .disco
-                    .pop_front()
-                    .or_else(|| q.derp_egress.pop_front())
-                    .or_else(|| q.bulk.pop_front()),
-                2 => q
-                    .derp_egress
-                    .pop_front()
-                    .or_else(|| q.bulk.pop_front())
-                    .or_else(|| q.disco.pop_front()),
-                _ => q
-                    .bulk
-                    .pop_front()
-                    .or_else(|| q.derp_egress.pop_front())
-                    .or_else(|| q.disco.pop_front()),
-            };
-            let Some(idx) = idx else {
-                break;
-            };
-            {
-                let e = &q.slots[idx as usize];
-                let plen = (e.payload_len as usize).min(MAX_PUNT_PAYLOAD_BYTES);
-                out.push(TailscalePuntPacketWire {
-                    interface: interface.to_string(),
-                    src_ip: e.src_ip.to_string(),
-                    src_port: e.src_port,
-                    dst_ip: e.dst_ip.to_string(),
-                    dst_port: e.dst_port,
-                    kind: e.class.as_wire_str().to_string(),
-                    payload_hex: encode_hex(&e.payload[..plen]),
-                });
+        // Hold the mutex ONLY for O(1) ring pops and raw slot copies; release
+        // BEFORE any String heap allocations or hex encoding (HPC §4, #20022).
+        {
+            let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let want = q.total_len().min(limit);
+            if raw.capacity() < want {
+                raw.reserve(want - raw.len());
             }
-            let _ = q.free.push_back(idx);
+            // Weighted fair schedule (#20022): 2 DISCO -> 1 DerpEgress -> 1 STUN/bulk.
+            while raw.len() < limit {
+                let phase = q.drain_turn & 3;
+                q.drain_turn = q.drain_turn.wrapping_add(1);
+                let idx = match phase {
+                    0 | 1 => q
+                        .disco
+                        .pop_front()
+                        .or_else(|| q.derp_egress.pop_front())
+                        .or_else(|| q.stun.pop_front())
+                        .or_else(|| q.bulk.pop_front()),
+                    2 => q
+                        .derp_egress
+                        .pop_front()
+                        .or_else(|| q.stun.pop_front())
+                        .or_else(|| q.bulk.pop_front())
+                        .or_else(|| q.disco.pop_front()),
+                    _ => q
+                        .stun
+                        .pop_front()
+                        .or_else(|| q.bulk.pop_front())
+                        .or_else(|| q.derp_egress.pop_front())
+                        .or_else(|| q.disco.pop_front()),
+                };
+                let Some(idx) = idx else {
+                    break;
+                };
+                raw.push(q.slots[idx as usize].clone());
+                let _ = q.free.push_back(idx);
+            }
+            self.depth.store(q.total_len() as u32, Ordering::Relaxed);
         }
-        self.depth.store(q.total_len() as u32, Ordering::Relaxed);
+
+        let mut out = Vec::with_capacity(raw.len());
+        for e in &raw {
+            let plen = (e.payload_len as usize).min(MAX_PUNT_PAYLOAD_BYTES);
+            out.push(TailscalePuntPacketWire {
+                interface: interface.to_string(),
+                src_ip: e.src_ip.to_string(),
+                src_port: e.src_port,
+                dst_ip: e.dst_ip.to_string(),
+                dst_port: e.dst_port,
+                kind: e.class.as_wire_str().to_string(),
+                payload_hex: encode_hex(&e.payload[..plen]),
+            });
+        }
         out
     }
 
@@ -606,7 +691,7 @@ impl DiscoPriorityPuntQueue {
     }
 
     /// Enqueue a `"DERP" || peer_pubkey[32] || wg_payload` egress relay fallback
-    /// frame for a peer that has a DERP region but no direct UDP endpoint (#19619).
+    /// frame (control-thread path).
     pub(super) fn enqueue_derp_egress_fallback(
         &self,
         peer_pubkey: &[u8; 32],
@@ -621,6 +706,30 @@ impl DiscoPriorityPuntQueue {
         buf[4..36].copy_from_slice(peer_pubkey);
         buf[36..total_len].copy_from_slice(wg_payload);
         self.enqueue_slice(
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            0,
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            0,
+            TailscaleDatagramClass::DerpEgress,
+            &buf[..total_len],
+        )
+    }
+
+    /// Non-blocking AF_XDP worker TX DERP egress admission (#20022, HPC §4).
+    pub(super) fn try_enqueue_derp_egress_fallback(
+        &self,
+        peer_pubkey: &[u8; 32],
+        wg_payload: &[u8],
+    ) -> Result<TailscaleDatagramClass, bool> {
+        let total_len = DERP_FRAME_MAGIC.len() + 32 + wg_payload.len();
+        if total_len > MAX_PUNT_PAYLOAD_BYTES {
+            return Err(false);
+        }
+        let mut buf = [0u8; MAX_PUNT_PAYLOAD_BYTES];
+        buf[..4].copy_from_slice(&DERP_FRAME_MAGIC);
+        buf[4..36].copy_from_slice(peer_pubkey);
+        buf[36..total_len].copy_from_slice(wg_payload);
+        self.try_enqueue_slice(
             IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             0,
             IpAddr::V4(Ipv4Addr::UNSPECIFIED),

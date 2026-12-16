@@ -360,10 +360,20 @@ func (s *ts2021NetmapState) applyDelta(resp *ts2021MapResponse) bool {
 	}
 	if resp.PacketFilters != nil {
 		s.hasPacketFilter = true
+		s.packetFilter = nil
 		if s.packetFilters == nil {
 			s.packetFilters = make(map[string][]FilterRule, len(resp.PacketFilters))
 		}
+		if wildcardRules, hasWildcard := resp.PacketFilters["*"]; hasWildcard {
+			clear(s.packetFilters)
+			if len(wildcardRules) > 0 {
+				s.packetFilters["*"] = ts2021FilterRulesToDomain(wildcardRules)
+			}
+		}
 		for k, rules := range resp.PacketFilters {
+			if k == "*" {
+				continue
+			}
 			if len(rules) == 0 {
 				delete(s.packetFilters, k)
 			} else {
@@ -445,6 +455,10 @@ type TS2021ControlClient struct {
 	streamLastErr         error
 	streamAuthExpired     bool
 	streamConsecutiveErrs int
+	pubCtx                context.Context
+	pubCancel             context.CancelFunc
+	pubWG                 sync.WaitGroup
+	closed                bool
 
 	reconnects atomic.Uint64
 	keepAlives atomic.Uint64
@@ -478,12 +492,15 @@ func NewTS2021ControlClient(loginServer string, opts ...TS2021Option) *TS2021Con
 	}
 	initErr := validateControlBaseURL(base)
 
+	pubCtx, pubCancel := context.WithCancel(context.Background())
 	c := &TS2021ControlClient{
 		baseURL:       base,
 		initErr:       initErr,
 		capVer:        ts2021DefaultCapVer,
 		reconnectBase: defaultTS2021ReconnectBase,
 		reconnectMax:  defaultTS2021ReconnectMax,
+		pubCtx:        pubCtx,
+		pubCancel:     pubCancel,
 		h2Transport: &http2.Transport{
 			AllowHTTP:       true,
 			ReadIdleTimeout: 30 * time.Second,
@@ -526,13 +543,21 @@ func (c *TS2021ControlClient) SetPreferredDERP(regionID uint16) {
 	}
 	c.mu.Lock()
 	c.preferredDERP = regionID
-	needPublish := regionID > 0 && regionID != c.publishedDERP &&
+	needPublish := !c.closed && regionID > 0 && regionID != c.publishedDERP &&
 		c.lastReg.PublicKeyHex != "" && c.netmap.initialized && !c.streamAuthExpired
 	regSnap := c.lastReg
+	parentCtx := c.pubCtx
+	if needPublish {
+		if parentCtx == nil {
+			parentCtx = context.Background()
+		}
+		c.pubWG.Add(1)
+	}
 	c.mu.Unlock()
 	if needPublish {
 		go func() {
-			pctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer c.pubWG.Done()
+			pctx, cancel := context.WithTimeout(parentCtx, 3*time.Second)
 			defer cancel()
 			_, _ = c.fetchMapOneShot(pctx, regSnap, true)
 		}()
@@ -902,9 +927,6 @@ func (c *TS2021ControlClient) buildMapRequest(req RegisterRequest, stream, omitP
 			prefDERP = home.RegionID
 		}
 	}
-	if prefDERP > 0 {
-		c.publishedDERP = prefDERP
-	}
 	c.mu.Unlock()
 
 	hi := &ts2021Hostinfo{
@@ -1065,6 +1087,11 @@ func (c *TS2021ControlClient) streamMapOnce(
 		}
 		return fmt.Errorf("tailscale ts2021 /machine/map HTTP %d", resp.StatusCode)
 	}
+	if mr.Hostinfo != nil && mr.Hostinfo.NetInfo != nil && mr.Hostinfo.NetInfo.PreferredDERP > 0 {
+		c.mu.Lock()
+		c.publishedDERP = uint16(mr.Hostinfo.NetInfo.PreferredDERP)
+		c.mu.Unlock()
+	}
 
 	gotFrame := false
 	for {
@@ -1181,23 +1208,47 @@ func (c *TS2021ControlClient) fetchMapOneShot(ctx context.Context, req RegisterR
 	if resp.StatusCode != http.StatusOK {
 		drainAndCloseBody(resp.Body)
 		if isTS2021AuthRejectedStatus(resp.StatusCode) {
-			return nil, fmt.Errorf("%w: /machine/map HTTP %d", ErrControlAuthExpired, resp.StatusCode)
+			authErr := fmt.Errorf("%w: /machine/map HTTP %d", ErrControlAuthExpired, resp.StatusCode)
+			c.mu.Lock()
+			c.streamAuthExpired = true
+			c.streamLastErr = authErr
+			c.netmap.initialized = false
+			c.mu.Unlock()
+			return nil, authErr
 		}
 		return nil, fmt.Errorf("tailscale ts2021 /machine/map HTTP %d", resp.StatusCode)
+	}
+	sentDERP := uint16(0)
+	if mr.Hostinfo != nil && mr.Hostinfo.NetInfo != nil && mr.Hostinfo.NetInfo.PreferredDERP > 0 {
+		sentDERP = uint16(mr.Hostinfo.NetInfo.PreferredDERP)
 	}
 	frame, err := readTS2021MapFrame(resp.Body)
 	if err != nil {
 		// Some servers may return empty body for OmitPeers metadata updates.
 		if omitPeers && errors.Is(err, io.EOF) {
-			c.mu.RLock()
+			c.mu.Lock()
+			if sentDERP > 0 {
+				c.publishedDERP = sentDERP
+			}
 			snap := c.netmap.snapshot()
-			c.mu.RUnlock()
+			c.mu.Unlock()
 			return snap, nil
 		}
 		return nil, err
 	}
 	c.mu.Lock()
+	if sentDERP > 0 {
+		c.publishedDERP = sentDERP
+	}
 	c.netmap.applyDelta(frame)
+	if c.netmap.selfExpired {
+		authErr := fmt.Errorf("%w: node key expired in map response", ErrControlAuthExpired)
+		c.streamAuthExpired = true
+		c.streamLastErr = authErr
+		c.netmap.initialized = false
+		c.mu.Unlock()
+		return nil, authErr
+	}
 	snap := c.netmap.snapshot()
 	c.mu.Unlock()
 	return snap, nil
@@ -1265,7 +1316,15 @@ func (c *TS2021ControlClient) Close() error {
 	if c == nil {
 		return nil
 	}
+	c.mu.Lock()
+	c.closed = true
+	cancel := c.pubCancel
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	c.CloseIdleConnections()
+	c.pubWG.Wait()
 	c.mu.Lock()
 	c.machinePriv.Zero()
 	c.mu.Unlock()
@@ -1370,67 +1429,6 @@ func ts2021NodeToPeerInfo(n *ts2021Node) PeerInfo {
 	}
 	p.AdvertisedRoutes = normalizePrefixes(routes)
 	return p
-}
-
-func ts2021DERPMapToRegions(dm *ts2021DERPMap) []DERPRegion {
-	if dm == nil || len(dm.Regions) == 0 {
-		return nil
-	}
-	ids := make([]int, 0, len(dm.Regions))
-	for id := range dm.Regions {
-		ids = append(ids, id)
-	}
-	sort.Ints(ids)
-
-	out := make([]DERPRegion, 0, len(ids))
-	for _, id := range ids {
-		reg := dm.Regions[id]
-		if reg == nil || reg.RegionID <= 0 || reg.RegionID > 65535 {
-			continue
-		}
-		dr := DERPRegion{
-			RegionID:   uint16(reg.RegionID),
-			RegionCode: reg.RegionCode,
-			RegionName: reg.RegionName,
-			Avoid:      reg.Avoid,
-		}
-		var chosen *ts2021DERPNode
-		for _, n := range reg.Nodes {
-			if n == nil {
-				continue
-			}
-			if !n.STUNOnly {
-				chosen = n
-				break
-			}
-			if chosen == nil {
-				chosen = n
-			}
-		}
-		if chosen != nil {
-			dr.HostName = strings.TrimSpace(chosen.HostName)
-			if ip4, err := netip.ParseAddr(strings.TrimSpace(chosen.IPv4)); err == nil && ip4.Is4() {
-				dr.IPv4 = ip4.String()
-			}
-			if ip6, err := netip.ParseAddr(strings.TrimSpace(chosen.IPv6)); err == nil && ip6.Is6() && !ip6.Is4In6() {
-				dr.IPv6 = ip6.String()
-			}
-			if !chosen.STUNOnly {
-				if chosen.DERPPort > 0 && chosen.DERPPort <= 65535 {
-					dr.DERPPort = uint16(chosen.DERPPort)
-				} else {
-					dr.DERPPort = 443
-				}
-			}
-			if chosen.STUNPort == 0 {
-				dr.STUNPort = 3478
-			} else if chosen.STUNPort > 0 && chosen.STUNPort <= 65535 {
-				dr.STUNPort = uint16(chosen.STUNPort)
-			}
-		}
-		out = append(out, dr)
-	}
-	return out
 }
 
 func isTailscaleControlHost(rawURL string) bool {

@@ -2370,7 +2370,7 @@ fn derp_only_noise_ik_handshake_and_egress_fallback_bidirectional_19619() {
     .expect("inject encrypted data into B");
 
     let mut drained_descs = Vec::new();
-    let n_drained = worker_q.drain_into(&mut drained_descs, 8);
+    let n_drained = worker_q.drain_tailscale_derp_into(&mut drained_descs, 8);
     assert_eq!(
         n_drained, 1,
         "DERP-relayed decrypted inner packet MUST be delivered to worker ingress queue (#20021)"

@@ -798,10 +798,13 @@ impl Coordinator {
         let bpf_maps = Arc::new(ArcSwap::from_pointee(BpfMaps::default()));
         let ha = HaState::new();
         let wg_uncovered_queues = Arc::new(EpochArcSwap::from_pointee(BTreeMap::new()));
-        let tailscale = Arc::new(crate::afxdp::tailscale::TailscaleRuntime::new(
-            Arc::clone(&ha.rg_runtime),
-            Arc::clone(&wg_uncovered_queues),
-        ));
+        let tailscale = Arc::new(
+            crate::afxdp::tailscale::TailscaleRuntime::new(
+                Arc::clone(&ha.rg_runtime),
+                Arc::clone(&wg_uncovered_queues),
+            )
+            .with_runtime_view(ha.runtime_reader()),
+        );
         let neighbors = NeighborManager::new();
         let mut forwarding = ForwardingState::default();
         forwarding.ipsec_sa = neighbors.ipsec_sa_monitor.store.clone();

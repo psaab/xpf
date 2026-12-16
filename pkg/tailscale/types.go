@@ -270,7 +270,7 @@ type NetPortRange struct {
 type FilterRule struct {
 	SrcIPs   []string       `json:"src_ips,omitempty"`
 	DstPorts []NetPortRange `json:"dst_ports,omitempty"`
-	IPProto  []uint8        `json:"ip_proto,omitempty"`
+	IPProto  []uint16       `json:"ip_proto,omitempty"`
 }
 
 // MapResponse is returned by a Tailscale/Headscale coordination server.

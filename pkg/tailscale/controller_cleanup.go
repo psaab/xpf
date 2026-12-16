@@ -28,7 +28,7 @@ type pendingDataplaneRelease struct {
 func (c *Controller) HasPendingRelease() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.pendingRelease != nil && c.cfg == nil
+	return c.pendingRelease != nil && (c.cfg == nil || !c.haActive)
 }
 
 // RetryPendingRelease retries any owed dataplane release / route withdrawal
@@ -41,7 +41,7 @@ func (c *Controller) RetryPendingRelease(ctx context.Context) error {
 
 func (c *Controller) retryPendingReleaseOp(_ context.Context) error {
 	c.mu.Lock()
-	if c.pendingRelease == nil || c.cfg != nil {
+	if c.pendingRelease == nil || (c.cfg != nil && c.haActive) {
 		c.mu.Unlock()
 		return nil
 	}
@@ -75,7 +75,7 @@ func (c *Controller) retryPendingReleaseOp(_ context.Context) error {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.cfg != nil || c.pendingRelease == nil || c.pendingRelease.gen != pending.gen {
+	if (c.cfg != nil && c.haActive) || c.pendingRelease == nil || c.pendingRelease.gen != pending.gen {
 		return nil
 	}
 	if pending.releaseDP || pending.withdrawRoutes {
@@ -126,12 +126,16 @@ func (c *Controller) invalidateExpiredSessionOp(cfg *config.TailscaleConfig, cau
 
 // buildWirePeers validates and converts peers for userspace-dp sync (#20163):
 // invalid/unspecified/zoned endpoints degrade to DERP-only (""), while peers
-// exceeding maxDataplaneAllowedIPsPerPeer are omitted and reported rather than
-// poisoning the whole snapshot and preventing eviction of revoked peers.
-func buildWirePeers(peers []PeerInfo) (wirePeers []dpuserspace.TailscalePeerWire, refused []string) {
+// with invalid/zero pubkeys or exceeding maxDataplaneAllowedIPsPerPeer are
+// omitted and reported rather than poisoning the whole snapshot or installing
+// blackhole routes for un-admitted peers.
+func buildWirePeers(peers []PeerInfo) (wirePeers []dpuserspace.TailscalePeerWire, admitted []PeerInfo, refused []string) {
 	wirePeers = make([]dpuserspace.TailscalePeerWire, 0, len(peers))
+	admitted = make([]PeerInfo, 0, len(peers))
 	for _, p := range peers {
-		if _, err := ParseKeyHex(p.PublicKeyHex); err != nil {
+		k, err := ParseKeyHex(p.PublicKeyHex)
+		if err != nil || k.IsZero() {
+			refused = append(refused, fmt.Sprintf("peer %q refused: invalid or zero public key", p.PublicKeyHex))
 			continue
 		}
 		if len(p.AllowedIPs) > maxDataplaneAllowedIPsPerPeer {
@@ -162,6 +166,7 @@ func buildWirePeers(peers []PeerInfo) (wirePeers []dpuserspace.TailscalePeerWire
 			AllowedIPs:   allowed,
 			DERPRegion:   p.DERPRegion,
 		})
+		admitted = append(admitted, p)
 	}
-	return wirePeers, refused
+	return wirePeers, admitted, refused
 }

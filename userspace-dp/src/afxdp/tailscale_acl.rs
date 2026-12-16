@@ -102,7 +102,20 @@ struct CompiledDstPort {
 struct CompiledFilterRule {
     src_ips: Vec<IpRange>,
     dst_ports: Vec<CompiledDstPort>,
-    ip_proto: Vec<u8>,
+    /// Inline 256-bit IP protocol mask (O(1), zero pointer chasing).
+    ip_proto_mask: [u64; 4],
+    /// True when the wire rule left `ip_proto` empty (default TCP/UDP/ICMPv4/ICMPv6).
+    default_protos: bool,
+}
+
+#[inline]
+fn proto_mask_set(mask: &mut [u64; 4], proto: u8) {
+    mask[(proto >> 6) as usize] |= 1u64 << (proto & 63);
+}
+
+#[inline]
+fn proto_mask_contains(mask: &[u64; 4], proto: u8) -> bool {
+    (mask[(proto >> 6) as usize] & (1u64 << (proto & 63))) != 0
 }
 
 #[derive(Clone, Debug, Default)]
@@ -147,10 +160,23 @@ impl CompiledPacketFilter {
                 // Fail-closed: a rule with no valid source or destination matches nothing.
                 continue;
             }
+            let mut ip_proto_mask = [0u64; 4];
+            let default_protos = r.ip_proto.is_empty();
+            if default_protos {
+                proto_mask_set(&mut ip_proto_mask, PROTO_TCP);
+                proto_mask_set(&mut ip_proto_mask, PROTO_UDP);
+                proto_mask_set(&mut ip_proto_mask, PROTO_ICMP);
+                proto_mask_set(&mut ip_proto_mask, PROTO_ICMPV6);
+            } else {
+                for &p in &r.ip_proto {
+                    proto_mask_set(&mut ip_proto_mask, p);
+                }
+            }
             rules.push(CompiledFilterRule {
                 src_ips,
                 dst_ports,
-                ip_proto: r.ip_proto.clone(),
+                ip_proto_mask,
+                default_protos,
             });
         }
         Self {
@@ -175,6 +201,12 @@ impl CompiledPacketFilter {
         if self.rules.is_empty() {
             return false;
         }
+        // Fail closed on non-first fragments lacking L4 headers so sentinel 255
+        // (`SHIM_PROTO_FRAGMENT_NO_L4`) can neither match explicit `ip_proto: [255]`
+        // nor bypass port-restricted ACL rules (#19966).
+        if protocol == crate::session::SHIM_PROTO_FRAGMENT_NO_L4 {
+            return false;
+        }
         let Some((src_ip, dst_ip)) = parse_inner_ips(inner, inner_family) else {
             return false;
         };
@@ -190,12 +222,7 @@ impl CompiledPacketFilter {
         };
 
         for rule in &self.rules {
-            let proto_ok = if rule.ip_proto.is_empty() {
-                matches!(protocol, PROTO_TCP | PROTO_UDP | PROTO_ICMP | PROTO_ICMPV6)
-            } else {
-                rule.ip_proto.contains(&protocol)
-            };
-            if !proto_ok {
+            if !proto_mask_contains(&rule.ip_proto_mask, protocol) {
                 continue;
             }
             if !rule.src_ips.iter().any(|r| r.contains(src_ip)) {
@@ -207,7 +234,18 @@ impl CompiledPacketFilter {
                 }
                 match dst_port {
                     Some(port) => port >= dp.first && port <= dp.last,
-                    None => dp.first == 0 || dp.last == u16::MAX,
+                    None => {
+                        if rule.default_protos {
+                            // Default empty ip_proto (TCP/UDP/ICMPv4/ICMPv6):
+                            // portless protocols require exact wildcard 0..=65535.
+                            dp.first == 0 && dp.last == u16::MAX
+                        } else {
+                            // Explicit portless ip_proto: allow wildcard 0..=65535
+                            // or zero-port sentinel 0..=0; reject partial ranges.
+                            (dp.first == 0 && dp.last == u16::MAX)
+                                || (dp.first == 0 && dp.last == 0)
+                        }
+                    }
                 }
             });
             if dst_ok {

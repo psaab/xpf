@@ -179,11 +179,12 @@ func (d *Daemon) reconcileTailscale(ctx context.Context, cfg *config.Config) {
 		return
 	}
 
-	// #19970: provision the logical Tailscale TUN netdev (default ts0) before
-	// reconciling routes and dataplane claims so clean hosts work from config alone.
-	if _, err := ensureTailscaleLogicalLink(tc, activeTailscaleLinkOps()); err != nil {
+	// #19970: idempotent check for the logical Tailscale TUN netdev (default ts0),
+	// also provisioned earlier in applyInterfaceReconcile before ConfigSnapshot.
+	_, linkErr := ensureTailscaleLogicalLink(tc, activeTailscaleLinkOps())
+	if linkErr != nil {
 		slog.Warn("tailscale logical interface provisioning failed",
-			"interface", tc.Interface, "err", tailscale.SanitizeError(err.Error()))
+			"interface", tc.Interface, "err", tailscale.SanitizeError(linkErr.Error()))
 	}
 
 	transport := d.getOrCreateTailscaleTransport()
@@ -215,6 +216,9 @@ func (d *Daemon) reconcileTailscale(ctx context.Context, cfg *config.Config) {
 	transport.Configure(tc, haActive)
 	if err := ctrl.Reconcile(ctx, tc, haActive); err != nil {
 		slog.Warn("tailscale reconcile failed", "interface", tc.Interface, "err", tailscale.SanitizeError(err.Error()))
+	}
+	if linkErr != nil {
+		ctrl.RecordLinkError(linkErr)
 	}
 	if haActive {
 		d.ensureTailscaleLoopLocked(ctrl)

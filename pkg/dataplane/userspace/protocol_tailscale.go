@@ -48,10 +48,12 @@ type TailscalePeerSyncRequest struct {
 
 // TailscaleFilterRuleWire is one control-plane tailnet ACL filter rule pushed
 // to `userspace-dp` for inner-packet enforcement on decapsulation (#19966).
+// IPProto uses []uint16 (not []uint8) because Go encoding/json marshals []byte
+// as a base64 string rather than a JSON number array expected by Rust Vec<u8>.
 type TailscaleFilterRuleWire struct {
 	SrcIPs   []string                    `json:"src_ips,omitempty"`
 	DstPorts []TailscaleNetPortRangeWire `json:"dst_ports,omitempty"`
-	IPProto  []uint8                     `json:"ip_proto,omitempty"`
+	IPProto  []uint16                    `json:"ip_proto,omitempty"`
 }
 
 // TailscaleNetPortRangeWire matches one destination IP/CIDR/range and port range.

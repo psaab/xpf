@@ -3,7 +3,10 @@ package userspace
 import (
 	"errors"
 	"log/slog"
+	"time"
 )
+
+const tailscaleReplayRetryBackoff = 250 * time.Millisecond
 
 // tailscaleReplayCache retains the desired Tailscale AF_XDP claim, peer
 // metadata (WITHOUT raw symmetric session keys!), and any owed retry debt
@@ -16,6 +19,9 @@ type tailscaleReplayCache struct {
 	claimPending   bool
 	peersPending   bool
 	releasePending *TailscaleClaimRequest
+	replayGen      uint64
+	replayInFlight bool
+	nextRetryAt    time.Time
 	replayHook     func()
 }
 
@@ -33,7 +39,7 @@ func cloneTailscalePacketFilter(rules []TailscaleFilterRuleWire) []TailscaleFilt
 		out[i] = TailscaleFilterRuleWire{
 			SrcIPs:   append([]string(nil), r.SrcIPs...),
 			DstPorts: append([]TailscaleNetPortRangeWire(nil), r.DstPorts...),
-			IPProto:  append([]uint8(nil), r.IPProto...),
+			IPProto:  append([]uint16(nil), r.IPProto...),
 		}
 	}
 	return out
@@ -92,12 +98,18 @@ func (m *Manager) replayTailscaleStateLocked() {
 	if m.tailscaleReplay.peers != nil {
 		m.tailscaleReplay.peersPending = true
 	}
+	m.tailscaleReplay.replayGen++
+	m.tailscaleReplay.nextRetryAt = time.Time{}
 	m.flushPendingTailscaleReplayLocked(true)
 }
 
 // flushPendingTailscaleReplayLocked retries any owed Tailscale release, claim,
 // or peer-sync replay debt on the running helper. Caller holds m.mu.
 func (m *Manager) flushPendingTailscaleReplayLocked(fireHook bool) {
+	m.flushPendingTailscaleReplayOptsLocked(fireHook, true)
+}
+
+func (m *Manager) flushPendingTailscaleReplayOptsLocked(fireHook, includePeers bool) {
 	if m.tailscaleReplay == nil || (m.proc == nil && m.controlLockedTransportHook == nil) {
 		return
 	}
@@ -139,7 +151,7 @@ func (m *Manager) flushPendingTailscaleReplayLocked(fireHook bool) {
 		rc.claimPending = false
 		hookNeeded = true
 	}
-	if rc.peersPending && rc.peers != nil && !rc.claimPending {
+	if includePeers && rc.peersPending && rc.peers != nil && !rc.claimPending {
 		peers := *cloneTailscalePeerSyncForReplay(*rc.peers)
 		if _, err := m.requestDetailedLocked(ControlRequest{
 			Type:           "tailscale_sync_peers",
@@ -157,6 +169,121 @@ func (m *Manager) flushPendingTailscaleReplayLocked(fireHook bool) {
 	}
 	if fireHook && hookNeeded && rc.replayHook != nil {
 		hook := rc.replayHook
+		go hook()
+	}
+}
+
+// flushPendingTailscaleReplayOffLock retries pending Tailscale release/claim/peer
+// replay debt WITHOUT holding m.mu across socket IPC, preserving the `#19620`
+// lock invariant for steady-state TailscaleDrainPunt and TailscaleStatus callers.
+func (m *Manager) flushPendingTailscaleReplayOffLock(fireHook bool) {
+	now := time.Now()
+	m.mu.Lock()
+	if m.tailscaleReplay == nil || (m.proc == nil && m.controlLockedTransportHook == nil) ||
+		!m.hasPendingTailscaleReplayLocked() {
+		m.mu.Unlock()
+		return
+	}
+	rc := m.tailscaleReplay
+	if rc.replayInFlight || (!rc.nextRetryAt.IsZero() && now.Before(rc.nextRetryAt)) {
+		m.mu.Unlock()
+		return
+	}
+	rc.replayInFlight = true
+	gen := rc.replayGen
+	sock := m.cfg.ControlSocket
+	var relSnap *TailscaleClaimRequest
+	var claimSnap *TailscaleClaimRequest
+	var peersSnap *TailscalePeerSyncRequest
+	if rc.releasePending != nil {
+		relSnap = cloneTailscaleClaim(*rc.releasePending)
+	} else {
+		if rc.claimPending && rc.claim != nil {
+			claimSnap = cloneTailscaleClaim(*rc.claim)
+		}
+		if rc.peersPending && rc.peers != nil {
+			peersSnap = cloneTailscalePeerSyncForReplay(*rc.peers)
+		}
+	}
+	hook := rc.replayHook
+	m.mu.Unlock()
+
+	var (
+		relCleared   bool
+		claimCleared bool
+		peersCleared bool
+		anyErr       bool
+		hookNeeded   bool
+	)
+	if relSnap != nil {
+		if _, err := m.requestDetailedAtSocket(ControlRequest{
+			Type:           "tailscale_claim",
+			SuppressStatus: true,
+			Tailscale:      &TailscaleControlRequest{Claim: relSnap},
+		}, sock); err != nil {
+			slog.Warn("userspace: failed to flush pending tailscale release",
+				"interface", relSnap.Interface, "err", err)
+			anyErr = true
+		} else {
+			relCleared = true
+		}
+	} else {
+		claimOK := claimSnap == nil
+		if claimSnap != nil {
+			if _, err := m.requestDetailedAtSocket(ControlRequest{
+				Type:           "tailscale_claim",
+				SuppressStatus: true,
+				Tailscale:      &TailscaleControlRequest{Claim: claimSnap},
+			}, sock); err != nil {
+				slog.Warn("userspace: failed to replay tailscale claim",
+					"interface", claimSnap.Interface, "err", err)
+				anyErr = true
+				hookNeeded = true
+			} else {
+				claimCleared = true
+				claimOK = true
+				hookNeeded = true
+			}
+		}
+		if claimOK && peersSnap != nil {
+			if _, err := m.requestDetailedAtSocket(ControlRequest{
+				Type:           "tailscale_sync_peers",
+				SuppressStatus: true,
+				Tailscale:      &TailscaleControlRequest{PeerSync: peersSnap},
+			}, sock); err != nil {
+				slog.Warn("userspace: failed to replay tailscale peers",
+					"interface", peersSnap.Interface, "peers", len(peersSnap.Peers), "err", err)
+				anyErr = true
+			} else {
+				peersCleared = true
+				hookNeeded = true
+			}
+		}
+	}
+
+	m.mu.Lock()
+	if m.tailscaleReplay != nil {
+		m.tailscaleReplay.replayInFlight = false
+		if m.tailscaleReplay.replayGen == gen {
+			if relCleared {
+				m.tailscaleReplay.releasePending = nil
+			}
+			if claimCleared {
+				m.tailscaleReplay.claimPending = false
+			}
+			if peersCleared {
+				m.tailscaleReplay.peersPending = false
+			}
+			if anyErr {
+				m.tailscaleReplay.nextRetryAt = time.Now().Add(tailscaleReplayRetryBackoff)
+			} else {
+				m.tailscaleReplay.nextRetryAt = time.Time{}
+			}
+		}
+	}
+	m.mu.Unlock()
+
+	if fireHook && hookNeeded && hook != nil {
 		go hook()
 	}
 }
@@ -186,6 +313,8 @@ func (m *Manager) TailscaleClaim(req TailscaleClaimRequest) (*TailscaleStatusWir
 		m.tailscaleReplay.peers = nil
 		m.tailscaleReplay.claimPending = false
 		m.tailscaleReplay.peersPending = false
+		m.tailscaleReplay.replayGen++
+		m.tailscaleReplay.nextRetryAt = time.Time{}
 		if m.proc == nil && m.controlLockedTransportHook == nil {
 			m.tailscaleReplay.releasePending = nil
 			return nil, nil
@@ -210,6 +339,8 @@ func (m *Manager) TailscaleClaim(req TailscaleClaimRequest) (*TailscaleStatusWir
 
 	m.tailscaleReplay.releasePending = nil
 	m.tailscaleReplay.claim = cloneTailscaleClaim(req)
+	m.tailscaleReplay.replayGen++
+	m.tailscaleReplay.nextRetryAt = time.Time{}
 	if m.proc == nil && m.controlLockedTransportHook == nil {
 		m.tailscaleReplay.claimPending = true
 		return nil, errors.New("userspace dataplane helper not running")
@@ -246,10 +377,10 @@ func (m *Manager) TailscaleSyncPeers(req TailscalePeerSyncRequest) (*TailscaleSt
 		m.tailscaleReplay.peersPending = true
 		return nil, errors.New("userspace dataplane helper not running")
 	}
-	// If a prior helper-respawn claim replay failed (#20181), flush it before
-	// syncing peers so the helper has an active claim ready.
+	// If a prior helper-respawn claim replay failed (#20181), flush claim (NOT
+	// stale peers) before syncing the fresh peer snapshot.
 	if m.tailscaleReplay.claimPending && m.tailscaleReplay.claim != nil {
-		m.flushPendingTailscaleReplayLocked(false)
+		m.flushPendingTailscaleReplayOptsLocked(false, false)
 	}
 	resp, err := m.requestDetailedLocked(ControlRequest{
 		Type:           "tailscale_sync_peers",
@@ -264,6 +395,8 @@ func (m *Manager) TailscaleSyncPeers(req TailscalePeerSyncRequest) (*TailscaleSt
 	}
 	m.tailscaleReplay.peers = cloneTailscalePeerSyncForReplay(req)
 	m.tailscaleReplay.peersPending = false
+	m.tailscaleReplay.replayGen++
+	m.tailscaleReplay.nextRetryAt = time.Time{}
 	if resp.Tailscale == nil {
 		return nil, nil
 	}
@@ -278,11 +411,13 @@ func (m *Manager) TailscaleDrainPunt(max uint32) ([]TailscalePuntPacketWire, *Ta
 		m.mu.Unlock()
 		return nil, nil, errors.New("userspace dataplane helper not running")
 	}
-	if m.hasPendingTailscaleReplayLocked() {
-		m.flushPendingTailscaleReplayLocked(true)
-	}
+	needFlush := m.hasPendingTailscaleReplayLocked()
 	sock := m.cfg.ControlSocket
 	m.mu.Unlock()
+
+	if needFlush {
+		m.flushPendingTailscaleReplayOffLock(true)
+	}
 
 	resp, err := m.requestDetailedAtSocket(ControlRequest{
 		Type:           "tailscale_drain_punt",
@@ -335,11 +470,13 @@ func (m *Manager) TailscaleStatus() (*TailscaleStatusWire, error) {
 		m.mu.Unlock()
 		return nil, errors.New("userspace dataplane helper not running")
 	}
-	if m.hasPendingTailscaleReplayLocked() {
-		m.flushPendingTailscaleReplayLocked(true)
-	}
+	needFlush := m.hasPendingTailscaleReplayLocked()
 	sock := m.cfg.ControlSocket
 	m.mu.Unlock()
+
+	if needFlush {
+		m.flushPendingTailscaleReplayOffLock(true)
+	}
 
 	resp, err := m.requestDetailedAtSocket(ControlRequest{
 		Type:           "tailscale_status",

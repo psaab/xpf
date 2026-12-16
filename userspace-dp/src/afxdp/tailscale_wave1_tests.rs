@@ -11,12 +11,15 @@ use crate::afxdp::poll_stages::{WgDecapStage, stage_wg_decap};
 use crate::afxdp::wg::WgWorkerScratch;
 use crate::afxdp::wg::engine::WgEngine;
 use crate::afxdp::wg::session::REKEY_TIMEOUT_NS;
-use crate::afxdp::wg_uncovered_forward::{WgUncoveredIngressQueue, build_injected_packet};
+use crate::afxdp::wg_uncovered_forward::{
+    TAILSCALE_DERP_INGRESS_FLAG, WG_UNCOVERED_NONLOCAL_TOTAL, WgUncoveredIngressQueue,
+    build_injected_packet,
+};
 use crate::afxdp::{
     ForwardPacketMeta, ForwardingDisposition, ForwardingResolution, ForwardingState,
     SessionDecision, UserspaceDpMeta, ValidationState,
 };
-use crate::ip_proto::{PROTO_TCP, PROTO_UDP};
+use crate::ip_proto::{PROTO_ICMP, PROTO_TCP, PROTO_UDP};
 use crate::policy::{PolicyAction, PolicyCounterStore, evaluate_policy};
 use crate::protocol::{
     ConfigSnapshot, PolicyRuleSnapshot, TailscaleClaimRequest, TailscaleDerpInjectRequest,
@@ -257,6 +260,75 @@ fn tailnet_packet_filter_enforces_tcp_port_and_empty_deny_all_19966() {
         ),
         "empty enforced PacketFilter must fail closed and deny TCP/443 (#19966)"
     );
+
+    // 4. Portless ICMPv4 MUST NOT bypass partial port ranges (0..=443 or 1024..=65535)
+    //    and non-first fragment sentinel 255 (`SHIM_PROTO_FRAGMENT_NO_L4`) MUST fail closed (#19966).
+    let partial_pf = super::acl::CompiledPacketFilter::from_wire(
+        true,
+        &[
+            TailscaleFilterRuleWire {
+                src_ips: vec!["100.64.0.2/32".into()],
+                dst_ports: vec![
+                    TailscaleNetPortRangeWire {
+                        ip: "10.0.0.0/8".into(),
+                        port_first: 0,
+                        port_last: 443,
+                    },
+                    TailscaleNetPortRangeWire {
+                        ip: "10.0.0.0/8".into(),
+                        port_first: 1024,
+                        port_last: 65535,
+                    },
+                ],
+                ip_proto: vec![], // default TCP/UDP/ICMPv4/ICMPv6
+            },
+            TailscaleFilterRuleWire {
+                src_ips: vec!["*".into()],
+                dst_ports: vec![TailscaleNetPortRangeWire {
+                    ip: "*".into(),
+                    port_first: 0,
+                    port_last: 65535,
+                }],
+                ip_proto: vec![crate::session::SHIM_PROTO_FRAGMENT_NO_L4],
+            },
+        ],
+    );
+    let mut icmp_pkt = vec![0u8; 28];
+    icmp_pkt[0] = 0x45;
+    icmp_pkt[2..4].copy_from_slice(&28u16.to_be_bytes());
+    icmp_pkt[8] = 64;
+    icmp_pkt[9] = PROTO_ICMP;
+    icmp_pkt[12..16].copy_from_slice(&[100, 64, 0, 2]);
+    icmp_pkt[16..20].copy_from_slice(&[10, 1, 2, 3]);
+    assert!(
+        !partial_pf.allows(&icmp_pkt, libc::AF_INET as u8, PROTO_ICMP, 20),
+        "ICMPv4 must NOT bypass partial port ranges 0..=443 or 1024..=65535 (#19966)"
+    );
+    assert!(
+        !partial_pf.allows(
+            &icmp_pkt,
+            libc::AF_INET as u8,
+            crate::session::SHIM_PROTO_FRAGMENT_NO_L4,
+            20
+        ),
+        "SHIM_PROTO_FRAGMENT_NO_L4 (255) must fail closed even if ip_proto:[255] exists (#19966)"
+    );
+    let explicit_icmp_pf = super::acl::CompiledPacketFilter::from_wire(
+        true,
+        &[TailscaleFilterRuleWire {
+            src_ips: vec!["100.64.0.2/32".into()],
+            dst_ports: vec![TailscaleNetPortRangeWire {
+                ip: "10.0.0.0/8".into(),
+                port_first: 0,
+                port_last: 0,
+            }],
+            ip_proto: vec![PROTO_ICMP],
+        }],
+    );
+    assert!(
+        explicit_icmp_pf.allows(&icmp_pkt, libc::AF_INET as u8, PROTO_ICMP, 20),
+        "explicit ip_proto:[1] with 0..=0 must permit ICMPv4 (#19966)"
+    );
 }
 
 #[test]
@@ -323,6 +395,37 @@ fn unreachable_direct_endpoint_falls_back_to_derp_and_resumes_on_direct_rx_19968
     let mut fwd = ForwardingState::default();
     fwd.tailscale = Arc::clone(&rt);
     fwd.ifindex_to_name.insert(77, "ts0".into());
+    fwd.egress.insert(
+        5,
+        crate::afxdp::EgressInterface {
+            bind_ifindex: 5,
+            vlan_id: 0,
+            mtu: 1500,
+            src_mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+            zone_id: 2,
+            redundancy_group: 0,
+            primary_v4: Some(Ipv4Addr::new(198, 51, 100, 1)),
+            primary_v6: None,
+        },
+    );
+    fwd.routes_v4.insert(
+        "inet.0".into(),
+        vec![crate::afxdp::types::RouteEntryV4::single(
+            crate::prefix::PrefixV4::from_net("198.51.100.0/24".parse().expect("prefix")),
+            5,
+            0,
+            None,
+            false,
+            String::new(),
+            1,
+        )],
+    );
+    fwd.neighbors.insert(
+        (5, IpAddr::V4(Ipv4Addr::new(198, 51, 100, 250))),
+        crate::afxdp::NeighborEntry {
+            mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x02],
+        },
+    );
     let inner_ip = ipv4_tcp_packet([100, 64, 0, 1], [100, 64, 0, 71], 12345, 443);
     let mut inner_eth = vec![0u8; 14 + inner_ip.len()];
     inner_eth[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
@@ -386,8 +489,36 @@ fn unreachable_direct_endpoint_falls_back_to_derp_and_resumes_on_direct_rx_19968
     rt.clear_peer_direct_failed(&peer_pk);
     assert!(
         !rt.is_relay_only_egress_candidate(&decision, &fwd, &inner_eth, libc::AF_INET as u8, 14),
-        "clearing direct_failed after direct authentication must resume direct path"
+        "clearing direct_failed after direct authentication must resume direct path when underlay is routable"
     );
+    assert_eq!(
+        rt.egress_physical_ifindex(&decision, &fwd, &inner_eth, libc::AF_INET as u8, 14, None),
+        Some(5),
+        "direct path must resolve physical underlay NIC 5 after recovery"
+    );
+
+    // Unroutable direct endpoint (no underlay route) with direct_failed==false MUST still
+    // select DERP relay fallback instead of dropping at missing_egress_binding (#19968).
+    let mut fwd_unroutable = ForwardingState::default();
+    fwd_unroutable.tailscale = Arc::clone(&rt);
+    fwd_unroutable.ifindex_to_name.insert(77, "ts0".into());
+    assert!(
+        rt.is_relay_only_egress_candidate(
+            &decision,
+            &fwd_unroutable,
+            &inner_eth,
+            libc::AF_INET as u8,
+            14
+        ),
+        "unroutable advertised endpoint with DERP region must be relay-eligible (#19968)"
+    );
+    assert!(
+        rt.encap_egress_frame(&inner_eth, in_meta, &decision, &fwd_unroutable, None)
+            .is_none()
+    );
+    let fallback_punts = rt.drain_punted(8);
+    assert_eq!(fallback_punts.len(), 1);
+    assert_eq!(fallback_punts[0].kind, "derp_egress");
 }
 
 #[test]
@@ -472,28 +603,157 @@ fn derp_injected_data_fails_closed_without_worker_queue_and_delivers_with_queue_
         payload_hex: encode_hex(&wg2[..o2.len]),
     })
     .expect("inject with queue");
-    assert_eq!(rt.status().wg_fastpath_rx_packets, 1);
+    assert_eq!(
+        rt.status().wg_fastpath_rx_packets,
+        0,
+        "rx_packets must not increment before worker delivery succeeds (#20021)"
+    );
 
     let mut drained = Vec::new();
-    assert_eq!(wq.drain_into(&mut drained, 4), 1);
-    let mut fwd = ForwardingState::default();
+    assert_eq!(wq.drain_tailscale_derp_into(&mut drained, 4), 1);
+
+    // 2a. Unzoned ts0 (absent from ifindex_to_zone_id) MUST fail closed without incrementing rx_packets (#20021).
+    let mut unzoned_fwd = ForwardingState::default();
+    unzoned_fwd.tailscale = Arc::clone(&rt);
+    unzoned_fwd.ifindex_to_name.insert(88, "ts0".into());
+    unzoned_fwd.zone_name_to_id.insert("tailscale".into(), 9);
+    assert!(
+        build_injected_packet(
+            &drained[0],
+            &unzoned_fwd,
+            ValidationState {
+                snapshot_installed: true,
+                config_generation: 7,
+                fib_generation: 9,
+                neighbor_generation: 0,
+            },
+            0,
+        )
+        .is_none(),
+        "ts0 absent from ifindex_to_zone_id must fail closed (#20021)"
+    );
+    assert_eq!(rt.status().wg_fastpath_rx_packets, 0);
+
+    // 2b. Zoned ts0 (present in snap.interfaces / ifindex_to_zone_id) delivers frame
+    //     with TAILSCALE_DERP_INGRESS_FLAG and forwards transit out trust NIC 6 (#20021)!
+    let snap = ConfigSnapshot {
+        default_policy: "permit".into(),
+        zones: vec![
+            ZoneSnapshot {
+                name: "tailscale".into(),
+                id: 9,
+                ..Default::default()
+            },
+            ZoneSnapshot {
+                name: "trust".into(),
+                id: 2,
+                ..Default::default()
+            },
+        ],
+        interfaces: vec![
+            crate::protocol::InterfaceSnapshot {
+                name: "ts0.0".into(),
+                linux_name: "ts0".into(),
+                zone: "tailscale".into(),
+                egress_zone: "tailscale".into(),
+                ifindex: 88,
+                mtu: 1280,
+                tunnel: true,
+                addresses: vec![crate::protocol::InterfaceAddressSnapshot {
+                    family: "inet".into(),
+                    address: "100.64.0.1/32".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            crate::protocol::InterfaceSnapshot {
+                name: "ge-0/0/1.0".into(),
+                linux_name: "ge-0-0-1".into(),
+                zone: "trust".into(),
+                egress_zone: "trust".into(),
+                ifindex: 6,
+                mtu: 1500,
+                hardware_addr: "02:00:00:00:00:06".into(),
+                addresses: vec![crate::protocol::InterfaceAddressSnapshot {
+                    family: "inet".into(),
+                    address: "10.5.5.1/24".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let mut fwd = crate::afxdp::forwarding_build::build_forwarding_state(&snap);
     fwd.tailscale = Arc::clone(&rt);
-    fwd.ifindex_to_name.insert(88, "ts0".into());
-    fwd.zone_name_to_id.insert("tailscale".into(), 9);
+    fwd.neighbors.insert(
+        (6, IpAddr::V4(Ipv4Addr::new(10, 5, 5, 5))),
+        crate::afxdp::NeighborEntry {
+            mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x55],
+        },
+    );
     let (eth, meta) = build_injected_packet(
         &drained[0],
         &fwd,
         ValidationState {
-            config_generation: 3,
-            fib_generation: 4,
-            ..Default::default()
+            snapshot_installed: true,
+            config_generation: 7,
+            fib_generation: 9,
+            neighbor_generation: 0,
         },
         0,
     )
     .expect("build_injected_packet");
     assert_eq!(meta.ingress_ifindex, 88);
-    assert_eq!(meta.ingress_zone, 9, "zone fallback from claim.zone must apply (#19970)");
+    assert_eq!(meta.ingress_zone, 9, "zoned ts0 ingress zone must be 9 (#20021)");
+    assert_ne!(
+        meta.meta_flags & TAILSCALE_DERP_INGRESS_FLAG,
+        0,
+        "DERP-injected packet must carry TAILSCALE_DERP_INGRESS_FLAG so transit is not WG-local-only (#20021)"
+    );
     assert_eq!(&eth[14..], inner.as_slice());
+    assert_eq!(rt.status().wg_fastpath_rx_packets, 1);
+
+    // 3. Drive the DERP-decapped TRANSIT packet (100.64.0.81 -> 10.5.5.5) through the
+    //    real worker poll_descriptor path and prove positive transit forwarding (#20021)!
+    //    Standalone node (empty ha_state) matches redundancy_group: 0 on ts0.0 and ge-0/0/1.0.
+    let nonlocal_before = WG_UNCOVERED_NONLOCAL_TOTAL.load(Ordering::Relaxed);
+    let ha_state = BTreeMap::new();
+    let mut binding = crate::afxdp::worker::BindingWorker::new_for_mirror_test(0, 0, 6, 0);
+    let mut sessions = crate::session::SessionTable::new();
+    let deliveries = Arc::new(arc_swap::ArcSwap::from_pointee(BTreeMap::new()));
+    let (_batch, dbg) = crate::afxdp::tests_support::txn_run_descriptor_with_injected(
+        &mut binding,
+        &mut sessions,
+        &fwd,
+        &ha_state,
+        (eth, meta),
+        &deliveries,
+    );
+    let diag = format!(
+        "rx={} tx={} forward={} local={} no_route={} missing_neigh={} policy_deny={} ha_inactive={} other={} session_create={} sessions={}",
+        dbg.rx,
+        dbg.tx,
+        dbg.forward,
+        dbg.local,
+        dbg.no_route,
+        dbg.missing_neigh,
+        dbg.policy_deny,
+        dbg.ha_inactive,
+        dbg.disposition_other,
+        dbg.session_create,
+        sessions.len()
+    );
+    assert_eq!(
+        WG_UNCOVERED_NONLOCAL_TOTAL.load(Ordering::Relaxed) - nonlocal_before,
+        0,
+        "DERP-decapped Tailscale transit packet MUST NOT be dropped as WG_UNCOVERED_NONLOCAL_TOTAL (#20021); {diag}"
+    );
+    assert_eq!(dbg.ha_inactive, 0, "standalone trust egress must not be HAInactive (#20021); {diag}");
+    assert_eq!(dbg.policy_deny, 0, "permitted DERP transit packet must not be policy-denied (#20021); {diag}");
+    assert_eq!(dbg.forward, 1, "permitted DERP transit packet must forward out trust egress NIC 6 (#20021); {diag}");
+    assert_eq!(dbg.tx, 1, "permitted DERP transit packet must queue TX out trust egress NIC 6 (#20021); {diag}");
+    assert_eq!(sessions.len(), 2, "permitted DERP transit flow must install forward + reverse sessions (#20021); {diag}");
 }
 
 #[test]

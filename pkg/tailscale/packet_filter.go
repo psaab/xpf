@@ -31,8 +31,8 @@ func ts2021FilterRulesToDomain(in []ts2021FilterRule) []FilterRule {
 	if in == nil {
 		return nil
 	}
-	out := make([]FilterRule, len(in))
-	for i, r := range in {
+	out := make([]FilterRule, 0, len(in))
+	for _, r := range in {
 		fr := FilterRule{
 			SrcIPs: make([]string, 0, len(r.SrcIPs)),
 		}
@@ -52,14 +52,19 @@ func ts2021FilterRulesToDomain(in []ts2021FilterRule) []FilterRule {
 			}
 		}
 		if len(r.IPProto) > 0 {
-			fr.IPProto = make([]uint8, 0, len(r.IPProto))
+			fr.IPProto = make([]uint16, 0, len(r.IPProto))
 			for _, p := range r.IPProto {
 				if p >= 0 && p <= 255 {
-					fr.IPProto = append(fr.IPProto, uint8(p))
+					fr.IPProto = append(fr.IPProto, uint16(p))
 				}
 			}
+			// Fail closed: never widen a rule whose explicit IPProto entries
+			// were all out of range into an empty slice (default TCP/UDP/ICMP).
+			if len(fr.IPProto) == 0 {
+				continue
+			}
 		}
-		out[i] = fr
+		out = append(out, fr)
 	}
 	return out
 }
@@ -73,7 +78,7 @@ func cloneFilterRules(in []FilterRule) []FilterRule {
 		out[i] = FilterRule{
 			SrcIPs:   append([]string(nil), r.SrcIPs...),
 			DstPorts: append([]NetPortRange(nil), r.DstPorts...),
-			IPProto:  append([]uint8(nil), r.IPProto...),
+			IPProto:  append([]uint16(nil), r.IPProto...),
 		}
 	}
 	return out
@@ -87,7 +92,7 @@ func filterRulesToWire(in []FilterRule) []dpuserspace.TailscaleFilterRuleWire {
 	for i, r := range in {
 		w := dpuserspace.TailscaleFilterRuleWire{
 			SrcIPs:  append([]string(nil), r.SrcIPs...),
-			IPProto: append([]uint8(nil), r.IPProto...),
+			IPProto: append([]uint16(nil), r.IPProto...),
 		}
 		if len(r.DstPorts) > 0 {
 			w.DstPorts = make([]dpuserspace.TailscaleNetPortRangeWire, len(r.DstPorts))
@@ -141,4 +146,65 @@ func sanitizeEndpoint(ep netip.AddrPort) (netip.AddrPort, bool) {
 		return netip.AddrPort{}, false
 	}
 	return netip.AddrPortFrom(addr, ep.Port()), true
+}
+
+func ts2021DERPMapToRegions(dm *ts2021DERPMap) []DERPRegion {
+	if dm == nil || len(dm.Regions) == 0 {
+		return nil
+	}
+	ids := make([]int, 0, len(dm.Regions))
+	for id := range dm.Regions {
+		ids = append(ids, id)
+	}
+	sort.Ints(ids)
+
+	out := make([]DERPRegion, 0, len(ids))
+	for _, id := range ids {
+		reg := dm.Regions[id]
+		if reg == nil || reg.RegionID <= 0 || reg.RegionID > 65535 {
+			continue
+		}
+		dr := DERPRegion{
+			RegionID:   uint16(reg.RegionID),
+			RegionCode: reg.RegionCode,
+			RegionName: reg.RegionName,
+			Avoid:      reg.Avoid,
+		}
+		var chosen *ts2021DERPNode
+		for _, n := range reg.Nodes {
+			if n == nil {
+				continue
+			}
+			if !n.STUNOnly {
+				chosen = n
+				break
+			}
+			if chosen == nil {
+				chosen = n
+			}
+		}
+		if chosen != nil {
+			dr.HostName = strings.TrimSpace(chosen.HostName)
+			if ip4, err := netip.ParseAddr(strings.TrimSpace(chosen.IPv4)); err == nil && ip4.Is4() {
+				dr.IPv4 = ip4.String()
+			}
+			if ip6, err := netip.ParseAddr(strings.TrimSpace(chosen.IPv6)); err == nil && ip6.Is6() && !ip6.Is4In6() {
+				dr.IPv6 = ip6.String()
+			}
+			if !chosen.STUNOnly {
+				if chosen.DERPPort > 0 && chosen.DERPPort <= 65535 {
+					dr.DERPPort = uint16(chosen.DERPPort)
+				} else {
+					dr.DERPPort = 443
+				}
+			}
+			if chosen.STUNPort == 0 {
+				dr.STUNPort = 3478
+			} else if chosen.STUNPort > 0 && chosen.STUNPort <= 65535 {
+				dr.STUNPort = uint16(chosen.STUNPort)
+			}
+		}
+		out = append(out, dr)
+	}
+	return out
 }

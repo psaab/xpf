@@ -1521,7 +1521,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 // transit frames (#19587).
                 let is_wg_local_only_injected = is_injected
                     && (meta.meta_flags
-                        & crate::afxdp::loopback_pair::LOOPBACK_REINJECT_INGRESS_FLAG)
+                        & (crate::afxdp::loopback_pair::LOOPBACK_REINJECT_INGRESS_FLAG
+                            | crate::afxdp::wg_uncovered_forward::TAILSCALE_DERP_INGRESS_FLAG))
                         == 0;
                 let (qinq_has_inner, mut qinq_logical_override) = if !is_injected
                     && bvi_ingress_ifindex.is_none()

@@ -32,6 +32,7 @@ use rustc_hash::FxHashMap;
 use zeroize::Zeroizing;
 
 use self::acl::CompiledPacketFilter;
+pub(in crate::afxdp) use self::handshake::TailscaleDerpDescriptor;
 use self::handshake::{
     TailscaleControlThreadHandle, TailscaleHandshakeShared, is_valid_wg_handshake_frame,
     spawn_tailscale_control_thread, stop_tailscale_control_thread,
@@ -125,6 +126,11 @@ pub(crate) struct TailscaleRuntime {
     /// Shared per-worker logical-ingress MPSC queues (`#10597`) for DERP-decapped
     /// plaintext adjudication (#20021).
     pub(super) wg_uncovered_queues: Arc<EpochArcSwap<BTreeMap<u32, Arc<WgUncoveredIngressQueue>>>>,
+    /// Read-only handle to the coordinator's published `(config_generation, fib_generation)`
+    /// rotation gate for `#7167` / `#20021` DERP descriptor fencing.
+    pub(super) runtime_view: Option<crate::afxdp::types::RuntimeViewReader>,
+    /// Monotonic claim generation bumped on release or claim identity rotation (#20021).
+    pub(super) claim_generation: AtomicU64,
     /// Authoritative HA RG runtime shared with `Coordinator.ha.rg_runtime` (10s lease-aware).
     ha_rg_runtime: Arc<EpochArcSwap<BTreeMap<i32, HAGroupRuntime>>>,
     /// Standalone active flag used ONLY when `ha_rg_id == 0`.
@@ -179,6 +185,8 @@ impl TailscaleRuntime {
             peers: Arc::new(ArcSwap::from_pointee(FxHashMap::default())),
             packet_filter: Arc::new(ArcSwap::from_pointee(CompiledPacketFilter::unenforced())),
             wg_uncovered_queues,
+            runtime_view: None,
+            claim_generation: AtomicU64::new(1),
             ha_rg_runtime,
             standalone_ha_active: Arc::new(AtomicBool::new(false)),
             control_lock: Mutex::new(()),
@@ -194,9 +202,28 @@ impl TailscaleRuntime {
         }
     }
 
+    pub(in crate::afxdp) fn with_runtime_view(
+        mut self,
+        runtime_view: crate::afxdp::types::RuntimeViewReader,
+    ) -> Self {
+        self.runtime_view = Some(runtime_view);
+        self
+    }
+
     #[inline]
     pub(super) fn claim_snapshot(&self) -> Option<Arc<TailscaleClaimConfig>> {
         self.claim.load_full()
+    }
+
+    #[inline]
+    pub(super) fn mark_peer_direct_failed(&self, pubkey: &[u8; 32]) {
+        let guard = self.peers.load();
+        if let Some(p) = guard.get(pubkey)
+            && p.derp_region > 0
+            && !p.direct_failed.load(Ordering::Relaxed)
+        {
+            p.direct_failed.store(true, Ordering::Release);
+        }
     }
 
     #[inline]
@@ -302,6 +329,7 @@ impl TailscaleRuntime {
         let _ctrl = self.control_lock.lock().unwrap_or_else(|e| e.into_inner());
 
         if req.release {
+            self.claim_generation.fetch_add(1, Ordering::AcqRel);
             self.claimed_fast.store(false, Ordering::Release);
             self.claim.store(None);
             self.wg_engine.store(None);
@@ -407,6 +435,16 @@ impl TailscaleRuntime {
             transport_addr6,
             req.routing_instance.clone(),
         );
+        let prev_claim = self.claim.load_full();
+        let identity_changed = prev_claim.as_ref().is_none_or(|p| {
+            p.interface != cfg.interface
+                || p.logical_ifindex != cfg.logical_ifindex
+                || p.zone != cfg.zone
+                || p.routing_instance != cfg.routing_instance
+        });
+        if identity_changed {
+            self.claim_generation.fetch_add(1, Ordering::AcqRel);
+        }
         self.claim.store(Some(cfg));
         self.claimed_fast.store(true, Ordering::Release);
 
@@ -973,7 +1011,7 @@ impl TailscaleRuntime {
 
         let _ = self
             .punt_queue
-            .enqueue_slice(src_ip, src_port, dst_ip, dst_port, class, record);
+            .try_enqueue_slice(src_ip, src_port, dst_ip, dst_port, class, record);
         WgDecapStage::Buffered
     }
 
@@ -1088,14 +1126,24 @@ impl TailscaleRuntime {
         let Some((peer_pubkey, peer_endpoint)) = engine.peer_for_dest(inner_dst) else {
             return false;
         };
-        let use_derp = peer_endpoint.is_none() || self.peer_prefers_derp_fallback(&peer_pubkey);
-        if !use_derp {
-            return false;
-        }
-        self.peers
+        let has_derp = self
+            .peers
             .load()
             .get(&peer_pubkey)
-            .is_some_and(|p| p.derp_region > 0)
+            .is_some_and(|p| p.derp_region > 0);
+        if !has_derp {
+            return false;
+        }
+        if peer_endpoint.is_none() || self.peer_prefers_derp_fallback(&peer_pubkey) {
+            return true;
+        }
+        // #19968: if the advertised direct endpoint has no resolvable underlay
+        // egress route, treat the peer as DERP relay-eligible instead of
+        // dropping at `missing_egress_binding`.
+        peer_endpoint.is_some_and(|ep| {
+            self.resolve_underlay_egress(claim, forwarding, ep.ip(), None)
+                .is_none()
+        })
     }
 
     /// Compute inner MTU for PMTUD/PTB on a Tailscale logical egress flow.
@@ -1105,6 +1153,7 @@ impl TailscaleRuntime {
         inner_dst: Option<IpAddr>,
         dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
     ) -> usize {
+        const DERP_INNER_MTU: usize = 1280;
         let Some(inner_dst) = inner_dst else {
             return 0;
         };
@@ -1116,13 +1165,24 @@ impl TailscaleRuntime {
         let Some(engine) = engine_guard.as_ref() else {
             return 0;
         };
-        let Some((peer_pubkey, Some(peer_endpoint))) = engine.peer_for_dest(inner_dst) else {
+        let Some((peer_pubkey, peer_endpoint)) = engine.peer_for_dest(inner_dst) else {
             return 0;
+        };
+        let has_derp = self
+            .peers
+            .load()
+            .get(&peer_pubkey)
+            .is_some_and(|p| p.derp_region > 0);
+        if self.peer_prefers_derp_fallback(&peer_pubkey) {
+            return if has_derp { DERP_INNER_MTU } else { 0 };
+        }
+        let Some(peer_endpoint) = peer_endpoint else {
+            return if has_derp { DERP_INNER_MTU } else { 0 };
         };
         let Some(judged_outer) =
             self.resolve_underlay_egress(claim, forwarding, peer_endpoint.ip(), dynamic_neighbors)
         else {
-            return 0;
+            return if has_derp { DERP_INNER_MTU } else { 0 };
         };
         let egress = forwarding.egress.get(&judged_outer.egress_ifindex);
         let interface_mtu = egress.map(|e| e.mtu).filter(|m| *m > 0).unwrap_or(1500);
@@ -1170,12 +1230,15 @@ impl TailscaleRuntime {
         let effective_direct = if self.peer_prefers_derp_fallback(&peer_pubkey) {
             None
         } else {
-            peer_endpoint
+            peer_endpoint.and_then(|ep| {
+                self.resolve_underlay_egress(claim, forwarding, ep.ip(), dynamic_neighbors)
+                    .map(|j| (ep, j))
+            })
         };
-        let Some(peer_endpoint) = effective_direct else {
-            // Relay-only peer (no direct UDP endpoint): if a DERP region is
-            // assigned, encrypt and enqueue onto the DERP punt path so the Go
-            // controller relays it via DERPTransport (#19619).
+        let Some((peer_endpoint, judged_outer)) = effective_direct else {
+            // Relay-only, direct-failed, or unroutable-endpoint peer (#19619/#19968):
+            // if a DERP region is assigned, latch direct_failed when an endpoint was
+            // unroutable so handshakes also use DERP, then encap onto derp_egress.
             let derp_region = self
                 .peers
                 .load()
@@ -1183,13 +1246,16 @@ impl TailscaleRuntime {
                 .map(|p| p.derp_region)
                 .unwrap_or(0);
             if derp_region > 0 {
+                if peer_endpoint.is_some() {
+                    self.mark_peer_direct_failed(&peer_pubkey);
+                }
                 let mut wg_buf = [0u8; 1984];
                 match engine.try_encap_capped(&peer_pubkey, inner_packet, &mut wg_buf, 1420) {
                     Ok(outcome) => {
                         engine.note_encap_sent(&peer_pubkey, outcome);
                         let _ = self
                             .punt_queue
-                            .enqueue_derp_egress_fallback(&peer_pubkey, &wg_buf[..outcome.len]);
+                            .try_enqueue_derp_egress_fallback(&peer_pubkey, &wg_buf[..outcome.len]);
                         self.bump_peer_tx(&peer_pubkey, 1);
                     }
                     Err(EncapError::NoSession) => {
@@ -1207,8 +1273,6 @@ impl TailscaleRuntime {
         let outer_v6 = peer_endpoint.is_ipv6();
         let outer_ip_len = if outer_v6 { 40 } else { 20 };
 
-        let judged_outer =
-            self.resolve_underlay_egress(claim, forwarding, peer_endpoint.ip(), dynamic_neighbors)?;
         let phys_ifindex = judged_outer.egress_ifindex;
         let egress = forwarding.egress.get(&phys_ifindex);
         let interface_mtu = egress.map(|e| e.mtu).filter(|m| *m > 0).unwrap_or(1500);

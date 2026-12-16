@@ -389,16 +389,19 @@ func checkStandbyTakeoverReadiness(cfg *config.TailscaleConfig) error {
 			}
 			np, err1 := ParseKeyHex(wire.NodePrivHex)
 			dp, err2 := ParseKeyHex(wire.DiscoPrivHex)
+			npInvalid := err1 != nil || np.IsZero()
+			dpInvalid := err2 != nil || dp.IsZero()
 			np.Zero()
 			dp.Zero()
-			if err1 != nil || err2 != nil || strings.TrimSpace(wire.NodePrivHex) == "" || strings.TrimSpace(wire.DiscoPrivHex) == "" {
-				return fmt.Errorf("tailscale standby invalid keys in %q", statePath)
+			if npInvalid || dpInvalid || strings.TrimSpace(wire.NodePrivHex) == "" || strings.TrimSpace(wire.DiscoPrivHex) == "" {
+				return fmt.Errorf("tailscale standby invalid or zero keys in %q", statePath)
 			}
 			if strings.TrimSpace(wire.MachinePrivHex) != "" {
 				mp, err3 := ParseKeyHex(wire.MachinePrivHex)
+				mpInvalid := err3 != nil || mp.IsZero()
 				mp.Zero()
-				if err3 != nil {
-					return fmt.Errorf("tailscale standby invalid machine key in %q", statePath)
+				if mpInvalid {
+					return fmt.Errorf("tailscale standby invalid or zero machine key in %q", statePath)
 				}
 			}
 			hasPersistedIdentity = true
@@ -412,8 +415,8 @@ func checkStandbyTakeoverReadiness(cfg *config.TailscaleConfig) error {
 	if cfg.AuthKeyFile != "" && authKey == "" {
 		return fmt.Errorf("tailscale auth-key-file %q is empty", cfg.AuthKeyFile)
 	}
-	if !hasPersistedIdentity && authKey == "" && cfg.Ephemeral {
-		return errors.New("tailscale standby ephemeral node requires a readable auth-key or auth-key-file for takeover")
+	if !hasPersistedIdentity && authKey == "" {
+		return errors.New("tailscale standby without persisted identity requires a readable auth-key or auth-key-file for takeover")
 	}
 	return nil
 }

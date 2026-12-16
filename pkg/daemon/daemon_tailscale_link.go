@@ -92,6 +92,7 @@ func ensureTailscaleLogicalLink(tc *config.TailscaleConfig, ops tailscaleLinkOps
 	}
 
 	link, err := ops.LinkByName(name)
+	created := false
 	if err != nil {
 		if !isTailscaleLinkNotFound(err) {
 			return 0, fmt.Errorf("tailscale lookup logical interface %q: %w", name, err)
@@ -111,6 +112,7 @@ func ensureTailscaleLogicalLink(tc *config.TailscaleConfig, ops tailscaleLinkOps
 				return 0, fmt.Errorf("tailscale create logical interface %q: %w", name, addErr)
 			}
 		} else {
+			created = true
 			for _, f := range tun.Fds {
 				if f != nil {
 					_ = f.Close()
@@ -122,11 +124,19 @@ func ensureTailscaleLogicalLink(tc *config.TailscaleConfig, ops tailscaleLinkOps
 			} else {
 				link = tun
 			}
-			if mtuErr := ops.LinkSetMTU(link, defaultTailscaleTunMTU); mtuErr != nil {
-				slog.Warn("tailscale failed to set logical interface mtu",
-					"interface", name, "mtu", defaultTailscaleTunMTU, "err", mtuErr)
-			}
 			slog.Info("tailscale logical interface created", "interface", name, "ifindex", link.Attrs().Index, "mtu", defaultTailscaleTunMTU)
+		}
+	}
+
+	if !created {
+		if tuntap, ok := link.(*netlink.Tuntap); !ok || tuntap.Mode != netlink.TUNTAP_MODE_TUN {
+			return link.Attrs().Index, fmt.Errorf("tailscale logical interface %q exists with type %q (expected tun)", name, link.Type())
+		}
+	}
+
+	if created || link.Attrs().MTU != defaultTailscaleTunMTU {
+		if mtuErr := ops.LinkSetMTU(link, defaultTailscaleTunMTU); mtuErr != nil {
+			return link.Attrs().Index, fmt.Errorf("tailscale set logical interface %q mtu %d: %w", name, defaultTailscaleTunMTU, mtuErr)
 		}
 	}
 
@@ -140,16 +150,17 @@ func ensureTailscaleLogicalLink(tc *config.TailscaleConfig, ops tailscaleLinkOps
 		if vErr != nil && vrfName != ri {
 			vrfLink, vErr = ops.LinkByName(ri)
 		}
-		if vErr == nil && vrfLink != nil && link.Attrs().MasterIndex != vrfLink.Attrs().Index {
+		if vErr != nil || vrfLink == nil {
+			return link.Attrs().Index, fmt.Errorf("tailscale lookup VRF %q for logical interface %q: %w", ri, name, vErr)
+		}
+		if link.Attrs().MasterIndex != vrfLink.Attrs().Index {
 			if mErr := ops.LinkSetMaster(link, vrfLink); mErr != nil {
-				slog.Warn("tailscale failed to bind logical interface to VRF",
-					"interface", name, "vrf", vrfLink.Attrs().Name, "err", mErr)
+				return link.Attrs().Index, fmt.Errorf("tailscale bind logical interface %q to VRF %q: %w", name, vrfLink.Attrs().Name, mErr)
 			}
 		}
 	} else if link.Attrs().MasterIndex > 0 {
 		if nmErr := ops.LinkSetNoMaster(link); nmErr != nil {
-			slog.Warn("tailscale failed to unbind logical interface from VRF",
-				"interface", name, "err", nmErr)
+			return link.Attrs().Index, fmt.Errorf("tailscale unbind logical interface %q from VRF: %w", name, nmErr)
 		}
 	}
 

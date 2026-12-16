@@ -293,8 +293,10 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 		c.haGen++
 		c.pendingCleanup = nil
 	}
+	var existingPendingRelease *pendingDataplaneRelease
 	if c.pendingRelease != nil {
-		c.pendingRelease = nil
+		cp := *c.pendingRelease
+		existingPendingRelease = &cp
 	}
 	curHAGen := c.haGen
 	var existingPending *pendingStandbyCleanup
@@ -364,6 +366,35 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 			}
 		}
 		var dpStatus *dpuserspace.TailscaleStatusWire
+		if existingPendingRelease != nil {
+			if existingPendingRelease.releaseDP && dp != nil {
+				if _, err := dp.TailscaleClaim(dpuserspace.TailscaleClaimRequest{
+					Interface: existingPendingRelease.iface,
+					Release:   true,
+				}); err != nil {
+					demoteErrs = append(demoteErrs, fmt.Sprintf("release pending dataplane claim: %s", SanitizeError(err.Error())))
+				} else {
+					existingPendingRelease.releaseDP = false
+				}
+			}
+			if existingPendingRelease.withdrawRoutes && routes != nil {
+				if err := routes.SyncTailscaleRoutes(existingPendingRelease.iface, existingPendingRelease.routingInstance, nil); err != nil {
+					demoteErrs = append(demoteErrs, fmt.Sprintf("withdraw pending routes: %s", SanitizeError(err.Error())))
+				} else {
+					existingPendingRelease.withdrawRoutes = false
+				}
+			}
+			c.mu.Lock()
+			if c.pendingRelease != nil && c.pendingRelease.gen == existingPendingRelease.gen {
+				if !existingPendingRelease.releaseDP && !existingPendingRelease.withdrawRoutes {
+					c.pendingRelease = nil
+				} else {
+					cp := *existingPendingRelease
+					c.pendingRelease = &cp
+				}
+			}
+			c.mu.Unlock()
+		}
 		if dp != nil && (wasDPActive || !curID.nodePriv.IsZero()) {
 			// Clear active peer sessions on demotion and fence dataplane standby.
 			if _, err := dp.TailscaleSyncPeers(dpuserspace.TailscalePeerSyncRequest{
@@ -562,7 +593,11 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 			AdvertisedRoutes: advertised,
 		})
 		if err != nil {
-			c.recordError(err)
+			if errors.Is(err, ErrControlAuthExpired) {
+				c.invalidateExpiredSessionOp(nextCfg, err)
+			} else {
+				c.recordError(err)
+			}
 			return fmt.Errorf("tailscale update routes: %w", err)
 		}
 	}
@@ -598,6 +633,7 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 	c.mu.Lock()
 	c.dataplaneActive = dp != nil
 	c.claimedLogicalIdx = claimedLogicalIdx
+	c.pendingRelease = nil
 	if dpStatus != nil {
 		c.lastDPStatus = dpStatus
 	}
@@ -990,7 +1026,6 @@ func (c *Controller) applyMapOp(cfg *config.TailscaleConfig, m *MapResponse, fro
 	if m == nil {
 		return nil
 	}
-	accepted := computeAcceptedRoutes(cfg, m.Peers)
 	now := c.nowFn()
 
 	c.mu.Lock()
@@ -1052,7 +1087,10 @@ func (c *Controller) applyMapOp(cfg *config.TailscaleConfig, m *MapResponse, fro
 		}
 	}
 
-	wirePeers, refusedPeers := buildWirePeers(mergedPeers)
+	wirePeers, admittedPeers, refusedPeers := buildWirePeers(mergedPeers)
+	// Compute accepted kernel routes ONLY from peers admitted to userspace-dp
+	// so a refused oversized/invalid peer never installs blackhole routes (#20163).
+	accepted := computeAcceptedRoutes(cfg, admittedPeers)
 
 	c.selfIPs = append([]netip.Addr(nil), m.Self.TailnetIPs...)
 	c.peers = mergedPeers
@@ -1127,6 +1165,19 @@ func (c *Controller) recordError(err error) {
 	}
 	c.mu.Lock()
 	c.lastErr = SanitizeError(err.Error())
+	c.mu.Unlock()
+}
+
+// RecordLinkError records a logical-interface provisioning error on Status()
+// without overwriting a more specific reconciliation error (#19970).
+func (c *Controller) RecordLinkError(err error) {
+	if c == nil || err == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.lastErr == "" {
+		c.lastErr = SanitizeError(err.Error())
+	}
 	c.mu.Unlock()
 }
 

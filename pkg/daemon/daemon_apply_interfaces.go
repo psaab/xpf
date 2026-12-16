@@ -538,6 +538,17 @@ func (d *Daemon) applyInterfaceReconcile(cfg *config.Config) error {
 		errs = append(errs, fmt.Errorf("apply xfrmi interfaces: %w", err))
 	}
 
+	// 1.6. Provision persistent Tailscale logical TUN interface (default ts0)
+	// BEFORE dataplane ConfigSnapshot compilation so compileZones() and
+	// ifindex_to_zone_id discover it on the first commit (#19970).
+	if tc := cfg.EffectiveTailscaleConfig(); tc != nil {
+		if _, err := ensureTailscaleLogicalLink(tc, activeTailscaleLinkOps()); err != nil {
+			slog.Warn("failed to provision tailscale logical interface",
+				"interface", tc.Interface, "err", err)
+			errs = append(errs, fmt.Errorf("apply tailscale logical interface: %w", err))
+		}
+	}
+
 	// #16420: bind freshly created xfrmi (and any tunnel created above) into
 	// their routing-instance VRF NOW, before stageIpsecCapture samples the
 	// live MasterIndex for the NFQUEUE divert. Step 0a ran before ApplyXfrmi

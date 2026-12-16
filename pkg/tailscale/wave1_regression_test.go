@@ -114,7 +114,14 @@ func TestTS2021PacketFilterNilVsEmptyAndIncremental19966(t *testing.T) {
 		t.Fatalf("empty PacketFilter semantics broken: has=%v len=%d", snap3.HasPacketFilter, len(snap3.PacketFilter))
 	}
 
-	// 4. Incremental PacketFilters map merges named sets and forwards to dataplane sync.
+	// 4. Incremental PacketFilters clears legacy PacketFilter and merges named sets.
+	st.applyDelta(&ts2021MapResponse{
+		PacketFilter: []ts2021FilterRule{{
+			SrcIPs:   []string{"100.64.0.9/32"},
+			DstPorts: []ts2021NetPortRange{{IP: "*", Ports: ts2021PortRange{First: 80, Last: 80}}},
+			IPProto:  []int{6},
+		}},
+	})
 	st.applyDelta(&ts2021MapResponse{
 		PacketFilters: map[string][]ts2021FilterRule{
 			"ssh": {{
@@ -122,11 +129,29 @@ func TestTS2021PacketFilterNilVsEmptyAndIncremental19966(t *testing.T) {
 				DstPorts: []ts2021NetPortRange{{IP: "*", Ports: ts2021PortRange{First: 22, Last: 22}}},
 				IPProto:  []int{6},
 			}},
+			// Out-of-range IPProto must fail closed (omitted, never widened to empty []).
+			"invalid-proto": {{
+				SrcIPs:   []string{"*"},
+				DstPorts: []ts2021NetPortRange{{IP: "*", Ports: ts2021PortRange{First: 0, Last: 65535}}},
+				IPProto:  []int{-1, 999},
+			}},
 		},
 	})
 	snap4 := st.snapshot()
 	if !snap4.HasPacketFilter || len(snap4.PacketFilter) != 1 || snap4.PacketFilter[0].DstPorts[0].Ports.First != 22 {
-		t.Fatalf("incremental PacketFilters failed: %+v", snap4.PacketFilter)
+		t.Fatalf("incremental PacketFilters failed (must drop invalid-proto rule and legacy): %+v", snap4.PacketFilter)
+	}
+
+	// 5. Upstream "*" wildcard deletion clears ALL named sets without resurrecting legacy PacketFilter!
+	st.applyDelta(&ts2021MapResponse{
+		PacketFilters: map[string][]ts2021FilterRule{
+			"*": nil,
+		},
+	})
+	snap5 := st.snapshot()
+	if !snap5.HasPacketFilter || len(snap5.PacketFilter) != 0 {
+		t.Fatalf("wildcard PacketFilters clear resurrected rules: has=%v len=%d (%+v)",
+			snap5.HasPacketFilter, len(snap5.PacketFilter), snap5.PacketFilter)
 	}
 
 	// Verify Controller forwards PacketFilterEnforced + rules to DataplaneClient.
@@ -475,7 +500,7 @@ func TestPeerSyncPerPeerFaultIsolation20163(t *testing.T) {
 
 	dp := &fakeDataplane{}
 	ctrl := NewController(WithDataplane(dp))
-	cfg := &config.TailscaleConfig{Interface: "ts0"}
+	cfg := &config.TailscaleConfig{Interface: "ts0", AcceptRoutes: true}
 	ctrl.mu.Lock()
 	ctrl.cfg = cfg
 	ctrl.haActive = true
@@ -501,7 +526,14 @@ func TestPeerSyncPerPeerFaultIsolation20163(t *testing.T) {
 
 	if err := ctrl.applyMapOp(cfg, &MapResponse{
 		Peers: []PeerInfo{
-			{PublicKeyHex: pkA.Hex(), ActiveEndpoint: netip.MustParseAddrPort("198.51.100.10:41641"), AllowedIPs: []netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")}},
+			{
+				PublicKeyHex:   pkA.Hex(),
+				ActiveEndpoint: netip.MustParseAddrPort("198.51.100.10:41641"),
+				AllowedIPs: []netip.Prefix{
+					netip.MustParsePrefix("100.64.0.1/32"),
+					netip.MustParsePrefix("10.99.0.0/24"),
+				},
+			},
 			{PublicKeyHex: pkC.Hex(), AllowedIPs: tooMany},
 			{PublicKeyHex: pkD.Hex(), ActiveEndpoint: unspecV4, Endpoints: []netip.AddrPort{unspecV4, zonedV6}, DERPRegion: 900, AllowedIPs: []netip.Prefix{netip.MustParsePrefix("100.64.0.4/32")}},
 		},
@@ -526,6 +558,11 @@ func TestPeerSyncPerPeerFaultIsolation20163(t *testing.T) {
 	}
 	if !strings.Contains(ctrl.Status().LastError, "exceeds cap 256") {
 		t.Fatalf("expected refusal reason in LastError, got %q", ctrl.Status().LastError)
+	}
+	// Refused oversized peer C's routes MUST NOT be installed into accepted routes (#20163).
+	gotAccepted := ctrl.Status().AcceptedRoutes
+	if len(gotAccepted) != 1 || gotAccepted[0] != "10.99.0.0/24" {
+		t.Fatalf("AcceptedRoutes = %+v, want strictly [10.99.0.0/24] from admitted peer A", gotAccepted)
 	}
 }
 
@@ -559,6 +596,37 @@ func TestStandbyTakeoverReadinessValidation20175(t *testing.T) {
 	if !strings.Contains(st.TakeoverReadinessError, "missing-auth.key") {
 		t.Fatalf("TakeoverReadinessError = %q, want auth-key-file error", st.TakeoverReadinessError)
 	}
+
+	// Fresh persistent standby with NO persisted identity AND NO auth-key MUST NOT be TakeoverReady (#20175).
+	noAuthCfg := &config.TailscaleConfig{
+		Interface:       "ts0",
+		Hostname:        "ha-standby",
+		StateDir:        stateDir,
+		RedundancyGroup: 1,
+	}
+	if err := ctrl.Reconcile(ctx, noAuthCfg, false); err != nil {
+		t.Fatalf("standby Reconcile without auth key: %v", err)
+	}
+	if ctrl.Status().TakeoverReady {
+		t.Fatal("fresh persistent standby with no persisted identity and no auth key must report TakeoverReady=false")
+	}
+
+	// All-zero 64-hex persisted keys MUST fail standby readiness (#20175).
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	zeroHex := strings.Repeat("00", 32)
+	zeroJSON := `{"node_priv_hex":"` + zeroHex + `","disco_priv_hex":"` + zeroHex + `"}`
+	if err := os.WriteFile(filepath.Join(stateDir, "node-identity.json"), []byte(zeroJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.Reconcile(ctx, noAuthCfg, false); err != nil {
+		t.Fatalf("standby Reconcile with zero keys: %v", err)
+	}
+	if ctrl.Status().TakeoverReady {
+		t.Fatal("standby with all-zero persisted keys must report TakeoverReady=false")
+	}
+	_ = os.RemoveAll(stateDir)
 
 	// Provision valid readable 0600 auth-key-file -> TakeoverReady becomes true!
 	if err := os.WriteFile(missingKey, []byte("tskey-valid-standby\n"), 0o600); err != nil {

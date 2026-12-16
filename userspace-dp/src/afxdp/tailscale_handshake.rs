@@ -434,7 +434,7 @@ fn drive_handshake_tick_with_derp_and_families(
         } else {
             None
         };
-        let use_derp = derp_available && (direct_endpoint.is_none() || direct_failed);
+        let mut use_derp = derp_available && (direct_endpoint.is_none() || direct_failed);
         let has_path = direct_endpoint.is_some() || derp_available;
 
         let actions = engine.timer_pass_for_peer(&peer_pubkey, now_ns, has_path);
@@ -450,6 +450,7 @@ fn drive_handshake_tick_with_derp_and_families(
                     if let Some(meta) = peer_meta {
                         meta.direct_failed.store(true, Ordering::Release);
                     }
+                    use_derp = true;
                 }
                 engine.abort_pending_for_peer(&peer_pubkey);
                 engine.clear_t7_arm(&peer_pubkey);
@@ -472,6 +473,7 @@ fn drive_handshake_tick_with_derp_and_families(
                             if let Some(meta) = peer_meta {
                                 meta.direct_failed.store(true, Ordering::Release);
                             }
+                            use_derp = true;
                             send_via_derp = true;
                         }
                     }
@@ -703,8 +705,16 @@ fn drain_control_socket(
                 // Only decap 32-byte empty WireGuard confirmation keepalives on
                 // the control UDP socket so responder `next -> current` promotion
                 // works without ever decrypting & discarding real user data (#19608).
+                // An authenticated direct keepalive also proves direct reachability (#19968).
                 let mut tmp = [0u8; 64];
-                let _ = engine.try_decap(pkt, &mut tmp);
+                if let Err(crate::afxdp::wg::engine::DecapError::Keepalive(pk)) =
+                    engine.try_decap(pkt, &mut tmp)
+                {
+                    if let Some(meta) = peers.get(&pk) {
+                        meta.direct_failed.store(false, Ordering::Release);
+                    }
+                    engine.note_worker_observed_endpoint(&pk, from);
+                }
             }
             TailscaleDatagramClass::Disco | TailscaleDatagramClass::Stun => {
                 let dst_ip = sock
@@ -851,6 +861,20 @@ pub(super) fn stop_tailscale_control_thread(
     }
 }
 
+/// #20021: DERP-decapped Tailscale inner packet queued through the shared
+/// per-worker ingress queue (distinct from `WgUncoveredDescriptor` so no real
+/// WireGuard `tunnel_endpoint_id` in `1..=65535` can ever collide).
+#[derive(Debug)]
+pub(in crate::afxdp) struct TailscaleDerpDescriptor {
+    pub(in crate::afxdp) claim_generation: u64,
+    pub(in crate::afxdp) logical_ifindex: i32,
+    pub(in crate::afxdp) interface_name: String,
+    pub(in crate::afxdp) peer_pubkey: [u8; 32],
+    pub(in crate::afxdp) inner: Vec<u8>,
+    pub(in crate::afxdp) config_generation: u64,
+    pub(in crate::afxdp) fib_generation: u32,
+}
+
 impl super::TailscaleRuntime {
     /// Inject an inbound DERP-relayed WireGuard handshake or encrypted transport
     /// payload delivered by the Go controller's `DERPRecvHandler` (#19619).
@@ -887,6 +911,9 @@ impl super::TailscaleRuntime {
             let replies =
                 process_inbound_derp_handshake_msg(engine, from_pub, &payload, monotonic_nanos());
             for (pk, reply) in replies {
+                // #19968: a session negotiated over DERP routes TX via DERP
+                // until authenticated direct UDP RX proves direct reachability.
+                self.mark_peer_direct_failed(&pk);
                 let _ = self.punt_queue.enqueue_derp_egress_fallback(&pk, &reply);
             }
             return Ok(self.status_summary());
@@ -948,7 +975,8 @@ impl super::TailscaleRuntime {
 
                     // Route authenticated plaintext through the shared `#10597`
                     // worker logical-ingress queue instead of discarding it (#20021).
-                    // Count RX success ONLY after worker-queue admission succeeds.
+                    // RX packet/byte counters are credited in `build_derp_injected_packet`
+                    // ONLY when worker delivery succeeds (never on stale/drop).
                     let queues = self.wg_uncovered_queues.load();
                     let flow_hash =
                         crate::afxdp::wg_uncovered_forward::wg_uncovered_flow_hash(inner);
@@ -962,25 +990,24 @@ impl super::TailscaleRuntime {
                             .fetch_add(1, Ordering::Relaxed);
                         return Ok(self.status_summary());
                     };
-                    let desc = crate::afxdp::wg_uncovered_forward::WgUncoveredDescriptor {
-                        tunnel_endpoint_id:
-                            crate::afxdp::wg_uncovered_forward::TAILSCALE_DERP_TUNNEL_ENDPOINT_ID,
+                    let (config_generation, fib_generation) = self
+                        .runtime_view
+                        .as_ref()
+                        .map(|rv| {
+                            let v = rv.load().validation();
+                            (v.config_generation, v.fib_generation)
+                        })
+                        .unwrap_or((0, 0));
+                    let desc = TailscaleDerpDescriptor {
+                        claim_generation: self.claim_generation.load(Ordering::Acquire),
                         logical_ifindex: claim.logical_ifindex,
-                        tunnel_name: claim.interface.clone(),
+                        interface_name: claim.interface.clone(),
+                        peer_pubkey: outcome.peer_pubkey,
                         inner: inner.to_vec(),
-                        outer_ecn: None,
-                        config_generation: 0,
-                        fib_generation: 0,
+                        config_generation,
+                        fib_generation,
                     };
-                    if queue.try_enqueue(desc).is_ok() {
-                        self.rx_counters
-                            .wg_fastpath_rx_packets
-                            .fetch_add(1, Ordering::Relaxed);
-                        self.rx_counters
-                            .wg_fastpath_rx_bytes
-                            .fetch_add(outcome.len as u64, Ordering::Relaxed);
-                        self.bump_peer_rx(&outcome.peer_pubkey);
-                    } else {
+                    if queue.try_enqueue_tailscale_derp(desc).is_err() {
                         self.rx_counters
                             .wg_fastpath_drops
                             .fetch_add(1, Ordering::Relaxed);
@@ -1001,29 +1028,75 @@ impl super::TailscaleRuntime {
     }
 
     /// Worker-side builder for DERP-decapped Tailscale inner packets queued
-    /// via `inject_derp_payload` (#20021). Revalidates active claim, HA state,
-    /// logical ifindex, and Tailnet ACL before building the synthetic Ethernet
-    /// logical-ingress packet for full worker policy/NAT/session adjudication.
+    /// via `inject_derp_payload` (#20021). Revalidates claim generation,
+    /// `#7167` config/FIB generation, HA state, logical ifindex, zone, and
+    /// Tailnet ACL before building the synthetic Ethernet logical-ingress
+    /// packet for full worker transit/local policy/NAT/session adjudication.
     pub(in crate::afxdp) fn build_derp_injected_packet(
         &self,
-        descriptor: &crate::afxdp::wg_uncovered_forward::WgUncoveredDescriptor,
+        descriptor: &TailscaleDerpDescriptor,
         forwarding: &crate::afxdp::ForwardingState,
         validation: crate::afxdp::ValidationState,
         rx_queue_index: u32,
     ) -> Option<(Vec<u8>, crate::afxdp::UserspaceDpMeta)> {
+        if descriptor.claim_generation != self.claim_generation.load(Ordering::Acquire) {
+            crate::afxdp::wg_uncovered_forward::WG_UNCOVERED_STALE_TOTAL
+                .fetch_add(1, Ordering::Relaxed);
+            self.rx_counters
+                .wg_fastpath_drops
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        if (self.runtime_view.is_some()
+            || descriptor.config_generation != 0
+            || descriptor.fib_generation != 0)
+            && (descriptor.config_generation != validation.config_generation
+                || descriptor.fib_generation != validation.fib_generation)
+        {
+            crate::afxdp::wg_uncovered_forward::WG_UNCOVERED_STALE_TOTAL
+                .fetch_add(1, Ordering::Relaxed);
+            self.rx_counters
+                .wg_fastpath_drops
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
         let Some(claim) = self.claim_snapshot() else {
             crate::afxdp::wg_uncovered_forward::WG_UNCOVERED_STALE_TOTAL
                 .fetch_add(1, Ordering::Relaxed);
+            self.rx_counters
+                .wg_fastpath_drops
+                .fetch_add(1, Ordering::Relaxed);
             return None;
         };
-        if !self.is_ha_active_for(&claim) || claim.interface != descriptor.tunnel_name {
+        if !self.is_ha_active_for(&claim) || claim.interface != descriptor.interface_name {
             crate::afxdp::wg_uncovered_forward::WG_UNCOVERED_STALE_TOTAL
+                .fetch_add(1, Ordering::Relaxed);
+            self.rx_counters
+                .wg_fastpath_drops
                 .fetch_add(1, Ordering::Relaxed);
             return None;
         }
         let Some(logical_ifindex) = super::resolve_tailscale_logical_ifindex(&claim, forwarding)
         else {
             crate::afxdp::wg_uncovered_forward::WG_UNCOVERED_STALE_TOTAL
+                .fetch_add(1, Ordering::Relaxed);
+            self.rx_counters
+                .wg_fastpath_drops
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        // Fail closed unless `logical_ifindex` is bound to a non-zero security
+        // zone in `forwarding.ifindex_to_zone_id` (the exact map `poll_descriptor`
+        // consults for non-fabric ingress): never admit zone-0 DERP packets into
+        // policy (#20021).
+        let Some(zone_id) = forwarding
+            .ifindex_to_zone_id
+            .get(&logical_ifindex)
+            .copied()
+            .filter(|&z| z != 0)
+        else {
+            self.rx_counters
+                .wg_fastpath_drops
                 .fetch_add(1, Ordering::Relaxed);
             return None;
         };
@@ -1033,6 +1106,9 @@ impl super::TailscaleRuntime {
             _ => {
                 crate::afxdp::wg_uncovered_forward::WG_UNCOVERED_MALFORMED_TOTAL
                     .fetch_add(1, Ordering::Relaxed);
+                self.rx_counters
+                    .wg_fastpath_drops
+                    .fetch_add(1, Ordering::Relaxed);
                 return None;
             }
         };
@@ -1041,10 +1117,16 @@ impl super::TailscaleRuntime {
         else {
             crate::afxdp::wg_uncovered_forward::WG_UNCOVERED_MALFORMED_TOTAL
                 .fetch_add(1, Ordering::Relaxed);
+            self.rx_counters
+                .wg_fastpath_drops
+                .fetch_add(1, Ordering::Relaxed);
             return None;
         };
         let Some(inner) = descriptor.inner.get(..inner_len) else {
             crate::afxdp::wg_uncovered_forward::WG_UNCOVERED_MALFORMED_TOTAL
+                .fetch_add(1, Ordering::Relaxed);
+            self.rx_counters
+                .wg_fastpath_drops
                 .fetch_add(1, Ordering::Relaxed);
             return None;
         };
@@ -1052,6 +1134,9 @@ impl super::TailscaleRuntime {
             crate::afxdp::frame::parse_inner_protocol_and_offsets(inner, inner_family)
         else {
             crate::afxdp::wg_uncovered_forward::WG_UNCOVERED_MALFORMED_TOTAL
+                .fetch_add(1, Ordering::Relaxed);
+            self.rx_counters
+                .wg_fastpath_drops
                 .fetch_add(1, Ordering::Relaxed);
             return None;
         };
@@ -1065,7 +1150,7 @@ impl super::TailscaleRuntime {
                 .fetch_add(1, Ordering::Relaxed);
             return None;
         }
-        let (packet, mut inner_meta) =
+        let Some((packet, mut inner_meta)) =
             crate::afxdp::logical_ingress::build_logical_ingress_ethernet_packet(
                 forwarding,
                 &crate::afxdp::logical_ingress::LogicalIngressParams {
@@ -1076,20 +1161,31 @@ impl super::TailscaleRuntime {
                     rel_l4_offset,
                     payload_offset,
                     logical_ifindex,
-                    outer_ecn: descriptor.outer_ecn,
+                    outer_ecn: None,
                     ecn_illegal_drops: &crate::afxdp::gre::WG_DECAP_ECN_ILLEGAL_DROPS,
-                    meta_flags: crate::afxdp::icmp::TUNNEL_DECAP_INGRESS_FLAG,
+                    meta_flags: crate::afxdp::icmp::TUNNEL_DECAP_INGRESS_FLAG
+                        | crate::afxdp::wg_uncovered_forward::TAILSCALE_DERP_INGRESS_FLAG,
                     rx_queue_index,
                     config_generation: validation.config_generation,
                     fib_generation: validation.fib_generation,
                 },
-            )?;
-        if inner_meta.ingress_zone == 0
-            && !claim.zone.is_empty()
-            && let Some(&zid) = forwarding.zone_name_to_id.get(&claim.zone)
-        {
-            inner_meta.ingress_zone = zid;
+            )
+        else {
+            self.rx_counters
+                .wg_fastpath_drops
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        if inner_meta.ingress_zone == 0 {
+            inner_meta.ingress_zone = zone_id;
         }
+        self.rx_counters
+            .wg_fastpath_rx_packets
+            .fetch_add(1, Ordering::Relaxed);
+        self.rx_counters
+            .wg_fastpath_rx_bytes
+            .fetch_add(inner.len() as u64, Ordering::Relaxed);
+        self.bump_peer_rx(&descriptor.peer_pubkey);
         Some((packet, inner_meta))
     }
 }
