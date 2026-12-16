@@ -832,6 +832,18 @@ func (m *Manager) SetLinkHealth(iface string, up bool) {
 	}
 }
 
+// RepushProgram re-sends the active forwarding-groups program to userspace-dp
+// so interface-name -> ifindex bindings are re-resolved after netdev
+// recreation without requiring a full config commit (#20164).
+func (m *Manager) RepushProgram() {
+	m.mu.Lock()
+	shouldPush := m.onProgramChanged != nil && m.program.Load() != nil
+	m.mu.Unlock()
+	if shouldPush {
+		m.pushLatestProgramSerialized()
+	}
+}
+
 // SetEligibility installs a compiled per-destination eligibility table and
 // freshness state for a routing table and pushes it to userspace-dp.
 func (m *Manager) SetEligibility(table string, tab *EligTable, state EligState) {

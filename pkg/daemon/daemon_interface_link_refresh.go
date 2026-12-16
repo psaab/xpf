@@ -241,6 +241,12 @@ func (d *Daemon) refreshInterfaceRowsForLink(ctx context.Context, linuxName stri
 	// closures, and it also runs on the dedup path because the closures can
 	// be stale even when the snapshot content is unchanged.
 	d.refreshIngressFoldClosures(cfg, nil, nil)
+	// #20164 (X04-F2): re-push the forwarding-groups program after interface
+	// rows refresh so recreated policy attach-interfaces and group members
+	// re-resolve their new ifindexes without waiting for a commit.
+	if mgr := d.fwdMgr.Load(); mgr != nil {
+		mgr.RepushProgram()
+	}
 	if published {
 		d.pendingFIBBump = true
 	}
