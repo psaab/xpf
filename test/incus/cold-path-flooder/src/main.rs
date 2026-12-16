@@ -130,6 +130,72 @@ struct Args {
     allow_oversubscribe: bool,
 }
 
+/// Compute the 3-span cohort cardinality in u128 so `3 * u32::MAX` cannot
+/// wrap a u64 and bypass the bounded-cohort cap (#20499).
+fn cohort_cardinality(src_ip_span: u32, src_port_span: u32, dst_port_span: u32) -> u128 {
+    src_ip_span as u128 * src_port_span as u128 * dst_port_span as u128
+}
+
+/// Enforce the bounded-cohort cap (`<= 131_072`) using u128 arithmetic (#20499).
+fn validate_bounded_cohort(
+    src_ip_span: u32,
+    src_port_span: u32,
+    dst_port_span: u32,
+) -> Result<u128, String> {
+    let cohort = cohort_cardinality(src_ip_span, src_port_span, dst_port_span);
+    if cohort > 131_072 {
+        return Err(format!(
+            "bounded cohort {} > DEFAULT_MAX_SESSIONS 131072; \
+             either narrow the spans or omit --cohort bounded \
+             (default is unbounded)",
+            cohort
+        ));
+    }
+    Ok(cohort)
+}
+
+/// Combine span offsets with configured bases into `(src_ip, src_port, dst_port)` (#20499).
+#[inline]
+fn derive_tuple_from_offsets(
+    args: &Args,
+    src_ip_off: u32,
+    src_port_v: u32,
+    dst_port_v: u32,
+) -> (u32, u16, u16) {
+    let src_port = args.src_port_base.wrapping_add(src_port_v as u16);
+    let dst_port = args.dst_port_base.wrapping_add(dst_port_v as u16);
+    let src_ip = args.src_ip_base.wrapping_add(src_ip_off);
+    (src_ip, src_port, dst_port)
+}
+
+/// Derive `(src_ip, src_port, dst_port)` for one unbounded PRNG draw `s` (#20499).
+#[inline]
+fn derive_unbounded_tuple(args: &Args, s: u64) -> (u32, u16, u16) {
+    let src_ip_off = (s as u32) % args.src_ip_span;
+    let src_port_v = ((s >> 16) as u32) % args.src_port_span;
+    let dst_port_v = ((s >> 32) as u32) % args.dst_port_span;
+    derive_tuple_from_offsets(args, src_ip_off, src_port_v, dst_port_v)
+}
+
+/// Build the per-worker CPU pin plan (`None` when `no_cpu_pin` is set) (#20499).
+fn build_cpu_pin_plan(
+    threads: u32,
+    cpu_base: u32,
+    no_cpu_pin: bool,
+    allowed_cpus: &[i32],
+) -> Vec<Option<i32>> {
+    (0..threads)
+        .map(|tid| {
+            if no_cpu_pin {
+                None
+            } else {
+                let idx = (cpu_base as usize + tid as usize) % allowed_cpus.len();
+                Some(allowed_cpus[idx])
+            }
+        })
+        .collect()
+}
+
 fn default_dst_ip(env_target: Option<&str>) -> Result<Ipv4Addr, String> {
     match env_target {
         Some(value) => value
@@ -306,18 +372,11 @@ impl Args {
             if !user_set_dst_port_span {
                 args.dst_port_span = BOUNDED_DST_PORT_SPAN;
             }
-            // Cohort multiplier u128 to avoid u64 overflow at 3×u32::MAX.
-            let cohort = args.src_ip_span as u128
-                * args.src_port_span as u128
-                * args.dst_port_span as u128;
-            if cohort > 131_072 {
-                return Err(format!(
-                    "bounded cohort {} > DEFAULT_MAX_SESSIONS 131072; \
-                     either narrow the spans or omit --cohort bounded \
-                     (default is unbounded)",
-                    cohort
-                ));
-            }
+            validate_bounded_cohort(
+                args.src_ip_span,
+                args.src_port_span,
+                args.dst_port_span,
+            )?;
         }
 
         validate_args(&args)?;
@@ -1202,7 +1261,7 @@ fn worker_loop(args: &Args, mut ctx: WorkerCtx) {
         // Refill all batch slots with fresh tuples.
         for slot in ctx.ring.slots.iter_mut() {
             let s = prng.next();
-            let (src_ip_off, src_port_v, dst_port_v) = if bounded {
+            let (src_ip, src_port, dst_port) = if bounded {
                 // Sequential non-repeating sweep of this worker's slice.
                 let (ip_off, sp_v, dp_v) = decompose_tuple_index(
                     seq_idx, args.src_port_span, args.dst_port_span,
@@ -1214,17 +1273,10 @@ fn worker_loop(args: &Args, mut ctx: WorkerCtx) {
                 if seq_idx >= slice_end {
                     seq_idx = slice_base;
                 }
-                (ip_off, sp_v, dp_v)
+                derive_tuple_from_offsets(args, ip_off, sp_v, dp_v)
             } else {
-                (
-                    (s as u32) % args.src_ip_span,
-                    (s >> 16) as u32 % args.src_port_span,
-                    (s >> 32) as u32 % args.dst_port_span,
-                )
+                derive_unbounded_tuple(args, s)
             };
-            let src_port = args.src_port_base.wrapping_add(src_port_v as u16);
-            let dst_port = args.dst_port_base.wrapping_add(dst_port_v as u16);
-            let src_ip = args.src_ip_base.wrapping_add(src_ip_off);
             let ip_id = (s >> 48) as u16;
             slot.fill_packet(src_ip, ip_id, src_port, dst_port);
         }
@@ -1723,16 +1775,12 @@ fn main() {
 
     // CPU pinning plan: build a Vec<Option<i32>> of pin targets, one
     // per worker. None = skip pin (--no-cpu-pin).
-    let pin_cpus: Vec<Option<i32>> = (0..args.threads)
-        .map(|tid| {
-            if args.no_cpu_pin {
-                None
-            } else {
-                let idx = (args.cpu_base as usize + tid as usize) % allowed_cpus.len();
-                Some(allowed_cpus[idx])
-            }
-        })
-        .collect();
+    let pin_cpus = build_cpu_pin_plan(
+        args.threads,
+        args.cpu_base,
+        args.no_cpu_pin,
+        &allowed_cpus,
+    );
 
     eprintln!(
         "cold-path-flooder v2: iface={} ifindex={} src_mac={:02x?} dst_mac={:02x?} \
@@ -1890,12 +1938,21 @@ mod tests {
 
     #[test]
     fn bounded_cohort_overflow_check_uses_u128() {
-        let s1: u32 = u32::MAX;
-        let s2: u32 = u32::MAX;
-        let s3: u32 = u32::MAX;
-        let cohort: u128 = s1 as u128 * s2 as u128 * s3 as u128;
-        assert!(cohort > 131_072);
-        assert!(cohort > u64::MAX as u128);
+        // Drive the real production cohort_cardinality / validate_bounded_cohort
+        // helpers (#20499). Includes a 2^64-wrapping triple (2^22 * 2^22 * 2^20)
+        // that wraps to 0 under u64 wrapping math and must still be rejected.
+        let max_cohort = cohort_cardinality(u32::MAX, u32::MAX, u32::MAX);
+        assert!(max_cohort > u64::MAX as u128);
+        assert!(validate_bounded_cohort(u32::MAX, u32::MAX, u32::MAX).is_err());
+        assert!(validate_bounded_cohort(1 << 22, 1 << 22, 1 << 20).is_err());
+        assert_eq!(
+            validate_bounded_cohort(
+                BOUNDED_SRC_IP_SPAN,
+                BOUNDED_SRC_PORT_SPAN,
+                BOUNDED_DST_PORT_SPAN,
+            ),
+            Ok(131_072)
+        );
     }
 
     #[test]
@@ -2124,14 +2181,13 @@ mod tests {
         let mut prng = Xorshift64(args.seed);
         for _ in 0..16_384 {
             let s = prng.next();
-            let src_port_v = ((s >> 16) as u32 % args.src_port_span) as u16;
-            let src_port = args.src_port_base.wrapping_add(src_port_v);
+            let (_src_ip, src_port, _dst_port) = derive_unbounded_tuple(&args, s);
             assert!(
                 src_port >= 1024,
-                "src_port < 1024: {} (base {} + v {})",
+                "src_port < 1024: {} (base {}, span {})",
                 src_port,
                 args.src_port_base,
-                src_port_v
+                args.src_port_span
             );
         }
 
@@ -2391,20 +2447,14 @@ mod tests {
 
     #[test]
     fn cpu_base_modulo_maps_into_allowed_cpus() {
-        // Synthetic allowed_cpus.
+        // Drive the real production build_cpu_pin_plan helper (#20499).
         let allowed: Vec<i32> = vec![2, 4, 6, 8];
-        let cpu_base = 1u32;
-        // Thread 0 -> idx (1+0) % 4 = 1 -> allowed[1] = 4
-        // Thread 1 -> idx (1+1) % 4 = 2 -> allowed[2] = 6
-        // Thread 2 -> idx (1+2) % 4 = 3 -> allowed[3] = 8
-        // Thread 3 -> idx (1+3) % 4 = 0 -> allowed[0] = 2
-        let pins: Vec<i32> = (0..4u32)
-            .map(|tid| {
-                let idx = (cpu_base as usize + tid as usize) % allowed.len();
-                allowed[idx]
-            })
-            .collect();
-        assert_eq!(pins, vec![4, 6, 8, 2]);
+        let pins = build_cpu_pin_plan(4, 1, false, &allowed);
+        assert_eq!(pins, vec![Some(4), Some(6), Some(8), Some(2)]);
+        assert_eq!(
+            build_cpu_pin_plan(4, 1, true, &allowed),
+            vec![None, None, None, None]
+        );
     }
 
     #[test]
