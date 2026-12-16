@@ -129,6 +129,7 @@ pub(crate) struct L2Slot {
     endpoint: L2Endpoint,
     last_seen_ns: u64,
     static_epoch: u64,
+    vlan_id: u16,
     is_static: bool,
     evpn_imported: bool,
 }
@@ -140,6 +141,7 @@ impl Default for L2Slot {
             endpoint: L2Endpoint::Bvi { irb_ifindex: 0 },
             last_seen_ns: 0,
             static_epoch: 0,
+            vlan_id: 0,
             is_static: false,
             evpn_imported: false,
         }
@@ -273,14 +275,25 @@ pub(crate) fn mac_is_learnable(mac: [u8; 6]) -> bool {
 }
 
 #[inline(always)]
-fn fibonacci_slot(key: u64, slot_seed: u64) -> usize {
-    // Seeded 64-bit golden ratio multiplier; top 9 bits index 512 slots.
-    (((key ^ slot_seed).wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 55) as usize
+fn mix_vlan_into_hash_key(key: u64, vlan_id: u16) -> u64 {
+    if vlan_id == 0 {
+        key
+    } else {
+        key ^ u64::from(vlan_id).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    }
 }
 
 #[inline(always)]
-fn shard_for_key(key: u64, seed: u64) -> usize {
-    let mixed = (key ^ seed).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+fn fibonacci_slot(key: u64, vlan_id: u16, slot_seed: u64) -> usize {
+    // Seeded 64-bit golden ratio multiplier; top 9 bits index 512 slots.
+    let k = mix_vlan_into_hash_key(key, vlan_id);
+    (((k ^ slot_seed).wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 55) as usize
+}
+
+#[inline(always)]
+fn shard_for_key(key: u64, vlan_id: u16, seed: u64) -> usize {
+    let k = mix_vlan_into_hash_key(key, vlan_id);
+    let mixed = (k ^ seed).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     ((mixed ^ (mixed >> 32)) as usize) & (L2_FIB_NUM_SHARDS - 1)
 }
 
@@ -305,11 +318,11 @@ impl L2FibShard {
     }
 
     #[inline]
-    fn lookup_slot(&self, key: u64) -> Option<&L2Slot> {
-        let mut idx = fibonacci_slot(key, self.slot_seed);
+    fn lookup_slot(&self, key: u64, vlan_id: u16) -> Option<&L2Slot> {
+        let mut idx = fibonacci_slot(key, vlan_id, self.slot_seed);
         for _ in 0..L2_FIB_SHARD_SLOTS {
             let slot = &self.slots[idx & L2_FIB_SHARD_MASK];
-            if slot.key == key {
+            if slot.key == key && slot.vlan_id == vlan_id {
                 return Some(slot);
             }
             if slot.key == 0 {
@@ -320,23 +333,19 @@ impl L2FibShard {
         None
     }
 
-    #[inline]
-    fn lookup(&self, key: u64) -> Option<(L2Endpoint, bool)> {
-        self.lookup_slot(key).map(|s| (s.endpoint, s.is_static))
-    }
-
     fn learn(
         &mut self,
         key: u64,
+        vlan_id: u16,
         endpoint: L2Endpoint,
         now_ns: u64,
         limits: Option<&DomainLimitsEntry>,
     ) -> L2LearnOutcome {
-        let mut idx = fibonacci_slot(key, self.slot_seed);
+        let mut idx = fibonacci_slot(key, vlan_id, self.slot_seed);
         for _ in 0..L2_FIB_SHARD_SLOTS {
             let slot_idx = idx & L2_FIB_SHARD_MASK;
             let slot = &mut self.slots[slot_idx];
-            if slot.key == key {
+            if slot.key == key && slot.vlan_id == vlan_id {
                 if slot.is_static {
                     // Remote->local EVPN MAC mobility (#19809): a dynamic learn on a
                     // local bridge port preempts an EVPN-imported RemoteVtep entry so
@@ -384,6 +393,7 @@ impl L2FibShard {
                     endpoint,
                     last_seen_ns: now_ns,
                     static_epoch: 0,
+                    vlan_id,
                     is_static: false,
                     evpn_imported: false,
                 };
@@ -395,20 +405,22 @@ impl L2FibShard {
         L2LearnOutcome::TableFull
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn insert_static(
         &mut self,
         key: u64,
+        vlan_id: u16,
         endpoint: L2Endpoint,
         now_ns: u64,
         epoch: u64,
         evpn_imported: bool,
         limits: Option<&DomainLimitsEntry>,
     ) -> bool {
-        let mut idx = fibonacci_slot(key, self.slot_seed);
+        let mut idx = fibonacci_slot(key, vlan_id, self.slot_seed);
         for _ in 0..L2_FIB_SHARD_SLOTS {
             let slot_idx = idx & L2_FIB_SHARD_MASK;
             let slot = &mut self.slots[slot_idx];
-            if slot.key == key {
+            if slot.key == key && slot.vlan_id == vlan_id {
                 if !slot.is_static
                     && let Some(lim) = limits
                 {
@@ -431,6 +443,7 @@ impl L2FibShard {
                     endpoint,
                     last_seen_ns: now_ns,
                     static_epoch: epoch,
+                    vlan_id,
                     is_static: true,
                     evpn_imported,
                 };
@@ -488,7 +501,7 @@ impl L2FibShard {
                 if s.key == 0 {
                     return (removed_bd, was_static);
                 }
-                let h = fibonacci_slot(s.key, self.slot_seed);
+                let h = fibonacci_slot(s.key, s.vlan_id, self.slot_seed);
                 if (j.wrapping_sub(h) & L2_FIB_SHARD_MASK)
                     >= (j.wrapping_sub(i) & L2_FIB_SHARD_MASK)
                 {
@@ -503,13 +516,14 @@ impl L2FibShard {
     fn delete(
         &mut self,
         key: u64,
+        vlan_id: u16,
         limits_map: &FxHashMap<u16, Arc<DomainLimitsEntry>>,
     ) -> bool {
-        let mut idx = fibonacci_slot(key, self.slot_seed);
+        let mut idx = fibonacci_slot(key, vlan_id, self.slot_seed);
         for _ in 0..L2_FIB_SHARD_SLOTS {
             let slot_idx = idx & L2_FIB_SHARD_MASK;
-            let k = self.slots[slot_idx].key;
-            if k == key {
+            let s = &self.slots[slot_idx];
+            if s.key == key && s.vlan_id == vlan_id {
                 let (bd_id, was_static) = self.delete_at(slot_idx);
                 if let Some(lim) = limits_map.get(&bd_id) {
                     if was_static {
@@ -520,7 +534,7 @@ impl L2FibShard {
                 }
                 return true;
             }
-            if k == 0 {
+            if s.key == 0 {
                 return false;
             }
             idx = idx.wrapping_add(1);
@@ -578,27 +592,31 @@ const _: () = assert!(std::mem::size_of::<L2Slot>() <= 64);
 const L2_LOCAL_CACHE_SLOTS: usize = 512;
 const L2_LOCAL_CACHE_MASK: usize = L2_LOCAL_CACHE_SLOTS - 1;
 
-static NEXT_L2_FIB_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_L2_FIB_ID: AtomicU32 = AtomicU32::new(1);
 
 #[derive(Clone, Copy, Debug)]
 struct LocalFibCacheSlot {
-    fib_id: u64,
     key: u64,
     fib_epoch: u64,
-    endpoint: L2Endpoint,
     last_refresh_ns: u64,
+    endpoint: L2Endpoint,
+    fib_id: u32,
+    vlan_id: u16,
     is_static: bool,
     evpn_imported: bool,
 }
 
+const _: () = assert!(std::mem::size_of::<LocalFibCacheSlot>() <= 64);
+
 impl Default for LocalFibCacheSlot {
     fn default() -> Self {
         Self {
-            fib_id: 0,
             key: 0,
             fib_epoch: 0,
-            endpoint: L2Endpoint::Bvi { irb_ifindex: 0 },
             last_refresh_ns: 0,
+            endpoint: L2Endpoint::Bvi { irb_ifindex: 0 },
+            fib_id: 0,
+            vlan_id: 0,
             is_static: false,
             evpn_imported: false,
         }
@@ -620,8 +638,9 @@ impl LocalFibCache {
     }
 
     #[inline(always)]
-    fn slot_idx(key: u64, seed: u64) -> usize {
-        let mixed = (key ^ seed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    fn slot_idx(key: u64, vlan_id: u16, seed: u64) -> usize {
+        let k = mix_vlan_into_hash_key(key, vlan_id);
+        let mixed = (k ^ seed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         ((mixed ^ (mixed >> 32)) as usize) & L2_LOCAL_CACHE_MASK
     }
 }
@@ -639,7 +658,7 @@ struct AlignedAtomicU64(AtomicU64);
 pub(crate) struct ShardedL2Fib {
     shards: Box<[PaddedShard; L2_FIB_NUM_SHARDS]>,
     hash_seed: u64,
-    fib_id: u64,
+    fib_id: u32,
     /// Bumped under shard write lock on every structural FDB mutation (#20413).
     mut_epoch: AlignedAtomicU64,
     limits: ArcSwap<FxHashMap<u16, Arc<DomainLimitsEntry>>>,
@@ -659,6 +678,7 @@ impl Default for ShardedL2Fib {
 /// sweep holds the owning shard's write lock (#19659).
 pub(crate) struct DeferredStaticUpsert {
     pub(crate) bd_id: u16,
+    pub(crate) vlan_id: u16,
     pub(crate) mac: [u8; 6],
     pub(crate) endpoint: L2Endpoint,
     /// True for BVI and configured static MACs: allowed to evict a dynamic MAC
@@ -759,24 +779,39 @@ impl ShardedL2Fib {
     /// L1 cache (#20413); falls back to shard read lock only on cold/post-write misses.
     #[inline]
     pub(crate) fn lookup(&self, bd_id: u16, mac: [u8; 6]) -> Option<(L2Endpoint, bool)> {
+        self.lookup_vlan(bd_id, 0, mac)
+    }
+
+    /// VLAN-scoped unicast MAC lookup (#20028): `vlan_id == 0` for single-VLAN
+    /// bridge domains, or the member's domain VID for multi-VLAN `vlan-id-list` BDs.
+    #[inline]
+    pub(crate) fn lookup_vlan(
+        &self,
+        bd_id: u16,
+        vlan_id: u16,
+        mac: [u8; 6],
+    ) -> Option<(L2Endpoint, bool)> {
         if bd_id == 0 {
             return None;
         }
         let key = pack_l2_key(bd_id, mac);
         let cur_epoch = self.mut_epoch.0.load(Ordering::Acquire);
-        let cache_idx = LocalFibCache::slot_idx(key, self.hash_seed);
+        let cache_idx = LocalFibCache::slot_idx(key, vlan_id, self.hash_seed);
         let cached = L2_LOCAL_FIB_CACHE.with(|cell| {
             let guard = cell.borrow();
             let cache = guard.as_ref()?;
             let s = &cache.slots[cache_idx];
-            (s.fib_id == self.fib_id && s.key == key && s.fib_epoch == cur_epoch)
+            (s.fib_id == self.fib_id
+                && s.key == key
+                && s.vlan_id == vlan_id
+                && s.fib_epoch == cur_epoch)
                 .then_some((s.endpoint, s.is_static))
         });
         if cached.is_some() {
             return cached;
         }
 
-        let shard = &self.shards[shard_for_key(key, self.hash_seed)];
+        let shard = &self.shards[shard_for_key(key, vlan_id, self.hash_seed)];
         #[cfg(test)]
         self.shard_read_locks_for_test
             .fetch_add(1, Ordering::Relaxed);
@@ -784,7 +819,7 @@ impl ShardedL2Fib {
             let guard = shard.lock.read().unwrap_or_else(|e| e.into_inner());
             let snap_epoch = self.mut_epoch.0.load(Ordering::Acquire);
             let hit = guard
-                .lookup_slot(key)
+                .lookup_slot(key, vlan_id)
                 .map(|s| (s.endpoint, s.is_static, s.evpn_imported, s.last_seen_ns));
             (hit, snap_epoch)
         };
@@ -793,11 +828,12 @@ impl ShardedL2Fib {
                 let mut guard = cell.borrow_mut();
                 let cache = guard.get_or_insert_with(LocalFibCache::new);
                 cache.slots[cache_idx] = LocalFibCacheSlot {
-                    fib_id: self.fib_id,
                     key,
                     fib_epoch: snap_epoch,
-                    endpoint,
                     last_refresh_ns: last_seen_ns,
+                    endpoint,
+                    fib_id: self.fib_id,
+                    vlan_id,
                     is_static,
                     evpn_imported,
                 };
@@ -817,17 +853,34 @@ impl ShardedL2Fib {
         endpoint: L2Endpoint,
         now_ns: u64,
     ) -> L2LearnOutcome {
+        self.learn_vlan(bd_id, 0, mac, endpoint, now_ns)
+    }
+
+    /// VLAN-scoped source-MAC learning (#20028).
+    #[inline]
+    pub(crate) fn learn_vlan(
+        &self,
+        bd_id: u16,
+        vlan_id: u16,
+        mac: [u8; 6],
+        endpoint: L2Endpoint,
+        now_ns: u64,
+    ) -> L2LearnOutcome {
         if bd_id == 0 || !mac_is_learnable(mac) {
             return L2LearnOutcome::InvalidSourceMac;
         }
         let key = pack_l2_key(bd_id, mac);
         let cur_epoch = self.mut_epoch.0.load(Ordering::Acquire);
-        let cache_idx = LocalFibCache::slot_idx(key, self.hash_seed);
+        let cache_idx = LocalFibCache::slot_idx(key, vlan_id, self.hash_seed);
         let fast = L2_LOCAL_FIB_CACHE.with(|cell| {
             let guard = cell.borrow();
             let cache = guard.as_ref()?;
             let s = &cache.slots[cache_idx];
-            if s.fib_id == self.fib_id && s.key == key && s.fib_epoch == cur_epoch {
+            if s.fib_id == self.fib_id
+                && s.key == key
+                && s.vlan_id == vlan_id
+                && s.fib_epoch == cur_epoch
+            {
                 if s.is_static {
                     if !(s.evpn_imported && matches!(endpoint, L2Endpoint::LocalPort { .. })) {
                         return Some(L2LearnOutcome::StaticProtected);
@@ -844,14 +897,14 @@ impl ShardedL2Fib {
             return outcome;
         }
 
-        let shard = &self.shards[shard_for_key(key, self.hash_seed)];
+        let shard = &self.shards[shard_for_key(key, vlan_id, self.hash_seed)];
         #[cfg(test)]
         self.shard_read_locks_for_test
             .fetch_add(1, Ordering::Relaxed);
         let read_hit = {
             let guard = shard.lock.read().unwrap_or_else(|e| e.into_inner());
             let snap_epoch = self.mut_epoch.0.load(Ordering::Acquire);
-            guard.lookup_slot(key).and_then(|slot| {
+            guard.lookup_slot(key, vlan_id).and_then(|slot| {
                 if slot.is_static {
                     if !(slot.evpn_imported && matches!(endpoint, L2Endpoint::LocalPort { .. })) {
                         return Some((
@@ -883,11 +936,12 @@ impl ShardedL2Fib {
                 let mut guard = cell.borrow_mut();
                 let cache = guard.get_or_insert_with(LocalFibCache::new);
                 cache.slots[cache_idx] = LocalFibCacheSlot {
-                    fib_id: self.fib_id,
                     key,
                     fib_epoch: snap_epoch,
-                    endpoint: ep,
                     last_refresh_ns: last_seen_ns,
+                    endpoint: ep,
+                    fib_id: self.fib_id,
+                    vlan_id,
                     is_static,
                     evpn_imported,
                 };
@@ -903,7 +957,7 @@ impl ShardedL2Fib {
         };
         let (outcome, post_epoch) = {
             let mut guard = shard.lock.write().unwrap_or_else(|e| e.into_inner());
-            let outcome = guard.learn(key, endpoint, now_ns, Some(&entry));
+            let outcome = guard.learn(key, vlan_id, endpoint, now_ns, Some(&entry));
             if matches!(
                 outcome,
                 L2LearnOutcome::Learned | L2LearnOutcome::Moved { .. }
@@ -920,11 +974,12 @@ impl ShardedL2Fib {
                 let mut guard = cell.borrow_mut();
                 let cache = guard.get_or_insert_with(LocalFibCache::new);
                 cache.slots[cache_idx] = LocalFibCacheSlot {
-                    fib_id: self.fib_id,
                     key,
                     fib_epoch: post_epoch,
-                    endpoint,
                     last_refresh_ns: now_ns,
+                    endpoint,
+                    fib_id: self.fib_id,
+                    vlan_id,
                     is_static: false,
                     evpn_imported: false,
                 };
@@ -942,7 +997,20 @@ impl ShardedL2Fib {
         now_ns: u64,
         epoch: u64,
     ) -> bool {
-        self.insert_static_with_epoch_kind(bd_id, mac, endpoint, now_ns, epoch, false)
+        self.insert_static_with_epoch_kind(bd_id, 0, mac, endpoint, now_ns, epoch, false)
+    }
+
+    /// VLAN-scoped static (or BVI) MAC install with explicit generation epoch (#20028).
+    pub(crate) fn insert_static_with_epoch_vlan(
+        &self,
+        bd_id: u16,
+        vlan_id: u16,
+        mac: [u8; 6],
+        endpoint: L2Endpoint,
+        now_ns: u64,
+        epoch: u64,
+    ) -> bool {
+        self.insert_static_with_epoch_kind(bd_id, vlan_id, mac, endpoint, now_ns, epoch, false)
     }
 
     /// Install an EVPN Type-2 imported remote MAC entry with explicit generation epoch.
@@ -957,12 +1025,14 @@ impl ShardedL2Fib {
         now_ns: u64,
         epoch: u64,
     ) -> bool {
-        self.insert_static_with_epoch_kind(bd_id, mac, endpoint, now_ns, epoch, true)
+        self.insert_static_with_epoch_kind(bd_id, 0, mac, endpoint, now_ns, epoch, true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn insert_static_with_epoch_kind(
         &self,
         bd_id: u16,
+        vlan_id: u16,
         mac: [u8; 6],
         endpoint: L2Endpoint,
         now_ns: u64,
@@ -974,9 +1044,10 @@ impl ShardedL2Fib {
         }
         let entry = self.ensure_domain_entry(bd_id);
         let key = pack_l2_key(bd_id, mac);
-        let shard = &self.shards[shard_for_key(key, self.hash_seed)];
+        let shard = &self.shards[shard_for_key(key, vlan_id, self.hash_seed)];
         let mut guard = shard.lock.write().unwrap_or_else(|e| e.into_inner());
-        let ok = guard.insert_static(key, endpoint, now_ns, epoch, evpn_imported, Some(&entry));
+        let ok =
+            guard.insert_static(key, vlan_id, endpoint, now_ns, epoch, evpn_imported, Some(&entry));
         if ok {
             self.bump_mut_epoch();
         }
@@ -1032,7 +1103,7 @@ impl ShardedL2Fib {
             }
             let _ = self.ensure_domain_entry(item.bd_id);
             let key = pack_l2_key(item.bd_id, item.mac);
-            let shard_idx = shard_for_key(key, self.hash_seed);
+            let shard_idx = shard_for_key(key, item.vlan_id, self.hash_seed);
             per_shard.entry(shard_idx).or_default().push(idx);
         }
 
@@ -1056,6 +1127,7 @@ impl ShardedL2Fib {
                     let lim = limits_map.get(&item.bd_id).map(|e| e.as_ref());
                     let mut ok = guard.insert_static(
                         key,
+                        item.vlan_id,
                         item.endpoint,
                         now_ns,
                         active_epoch,
@@ -1066,6 +1138,7 @@ impl ShardedL2Fib {
                         mutated = true;
                         ok = guard.insert_static(
                             key,
+                            item.vlan_id,
                             item.endpoint,
                             now_ns,
                             active_epoch,
@@ -1094,9 +1167,9 @@ impl ShardedL2Fib {
         }
         let limits_map = self.limits.load();
         let key = pack_l2_key(bd_id, mac);
-        let shard = &self.shards[shard_for_key(key, self.hash_seed)];
+        let shard = &self.shards[shard_for_key(key, 0, self.hash_seed)];
         let mut guard = shard.lock.write().unwrap_or_else(|e| e.into_inner());
-        let deleted = guard.delete(key, &limits_map);
+        let deleted = guard.delete(key, 0, &limits_map);
         if deleted {
             self.bump_mut_epoch();
         }
@@ -1229,7 +1302,7 @@ impl ShardedL2Fib {
 
     #[cfg(test)]
     pub(crate) fn shard_index_for(&self, bd_id: u16, mac: [u8; 6]) -> usize {
-        shard_for_key(pack_l2_key(bd_id, mac), self.hash_seed)
+        shard_for_key(pack_l2_key(bd_id, mac), 0, self.hash_seed)
     }
 
     /// Count live entries (dynamic + static) in one bridge domain in O(1).

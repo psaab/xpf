@@ -13,12 +13,13 @@
 //!   recycles the ingress UMEM RX frame across ALL `PendingForwardFrame` variants.
 
 use super::super::*;
-use crate::afxdp::cos::redirect_pool::{PooledBuffer, recycle};
+use crate::afxdp::cos::redirect_pool::{PooledBuffer, recycle, recycle_vec};
 use crate::afxdp::worker::WorkerTxPipeline;
 use crate::l2::{
     L2IngressAction, L2TxTarget, L3ToBviAction, SharedL2Runtime, evaluate_l2_ingress,
     evaluate_l3_to_bvi_egress,
 };
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::Ordering;
 
 /// Outcome of inspecting an incoming descriptor against the L2 bridge-domain table.
@@ -30,8 +31,85 @@ pub(in crate::afxdp) enum L2PollOutcome {
     /// Frame was addressed to the domain's BVI MAC: enter L3 pipeline on `irb_ifindex`.
     BviTerminate {
         irb_ifindex: i32,
-        untagged_frame: Option<Vec<u8>>,
+        untagged_frame: Option<PooledBuffer>,
     },
+}
+
+/// #20413: RAII guard for a pooled VLAN-stripped BVI frame held across stages in
+/// `poll_binding_process_descriptor_in_view`. Automatically recycles back to
+/// `redirect_pool` on drop (early drops, unsupported EtherTypes, tunnel decap).
+pub(super) struct PooledBviFrame(Option<PooledBuffer>);
+
+impl PooledBviFrame {
+    #[inline]
+    pub(super) fn none() -> Self {
+        Self(None)
+    }
+
+    #[inline]
+    pub(super) fn set(&mut self, buf: PooledBuffer) {
+        if let Some(old) = self.0.replace(buf) {
+            recycle(old);
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_slice(&self) -> Option<&[u8]> {
+        self.0.as_ref().map(|b| b.as_slice())
+    }
+
+    #[inline]
+    pub(super) fn take(&mut self) -> Option<PooledBuffer> {
+        self.0.take()
+    }
+}
+
+impl Drop for PooledBviFrame {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(buf) = self.0.take() {
+            recycle(buf);
+        }
+    }
+}
+
+/// #20413: RAII wrapper around `owned_packet_frame` in the poll loop so any
+/// pooled BVI/decap buffer not moved into a queued `PendingForwardFrame` is
+/// recycled back into `redirect_pool` at the end of every poll iteration with
+/// zero `malloc`/`free` churn.
+pub(super) struct RecycledOwnedFrame(Option<Vec<u8>>);
+
+impl RecycledOwnedFrame {
+    #[inline]
+    pub(super) fn new(buf: Option<Vec<u8>>) -> Self {
+        Self(buf)
+    }
+}
+
+impl Deref for RecycledOwnedFrame {
+    type Target = Option<Vec<u8>>;
+    #[inline]
+    fn deref(&self) -> &Option<Vec<u8>> {
+        &self.0
+    }
+}
+
+impl DerefMut for RecycledOwnedFrame {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Option<Vec<u8>> {
+        &mut self.0
+    }
+}
+
+impl Drop for RecycledOwnedFrame {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(buf) = self.0.take()
+            && buf.capacity() > 0
+        {
+            recycle_vec(buf);
+        }
+    }
 }
 
 /// Build a `TxRequest` carrying an already-pooled L2 frame buffer.
@@ -112,18 +190,26 @@ pub(super) fn enqueue_l2_tx_target_split(
 }
 
 #[inline]
-pub(super) fn record_bvi_neighbor_hint(
-    worker_ctx: &WorkerContext<'_>,
+fn record_bvi_neighbor_hint_in(
+    forwarding: &ForwardingState,
+    dynamic_neighbors: &ShardedNeighborMap,
     hint: crate::l2::forward::L2BviNeighborHint,
 ) {
     if neighbor_mac_is_learnable(hint.mac)
         && neighbor_ip_is_learnable(hint.ip)
-        && !worker_ctx.forwarding.owns_configured_ip(hint.ip)
+        && !forwarding.owns_configured_ip(hint.ip)
     {
-        let _ = worker_ctx
-            .dynamic_neighbors
+        let _ = dynamic_neighbors
             .insert_if_changed((hint.irb_ifindex, hint.ip), NeighborEntry { mac: hint.mac });
     }
+}
+
+#[inline]
+pub(super) fn record_bvi_neighbor_hint(
+    worker_ctx: &WorkerContext<'_>,
+    hint: crate::l2::forward::L2BviNeighborHint,
+) {
+    record_bvi_neighbor_hint_in(worker_ctx.forwarding, worker_ctx.dynamic_neighbors, hint);
 }
 
 /// Evaluate L2 ingress on a worker binding when `forwarding.l2.has_bridge_domains` is true.
@@ -304,18 +390,25 @@ pub(in crate::afxdp) fn try_handle_l2_ingress(
                 .map(|b| b.as_slice())
                 .unwrap_or(raw_frame);
             obs_batch.capture_bvi_in(irb_ifindex, ingress_queue_id, cap_slice);
-            handle_bvi_terminate_arp_local(worker_ctx, irb_ifindex, raw_frame, untagged_frame)
+            handle_bvi_terminate_arp_local(
+                worker_ctx.forwarding,
+                worker_ctx.dynamic_neighbors,
+                irb_ifindex,
+                raw_frame,
+                untagged_frame,
+            )
         }
     }
 }
 
 fn handle_bvi_terminate_arp_local(
-    worker_ctx: &WorkerContext<'_>,
+    forwarding: &ForwardingState,
+    dynamic_neighbors: &ShardedNeighborMap,
     irb_ifindex: i32,
     raw_frame: &[u8],
     untagged_frame: Option<PooledBuffer>,
 ) -> L2PollOutcome {
-    if try_learn_bvi_arp_or_ndp(worker_ctx, irb_ifindex, raw_frame) {
+    if try_learn_bvi_arp_or_ndp(forwarding, dynamic_neighbors, irb_ifindex, raw_frame) {
         if let Some(buf) = untagged_frame {
             recycle(buf);
         }
@@ -323,7 +416,7 @@ fn handle_bvi_terminate_arp_local(
     }
     L2PollOutcome::BviTerminate {
         irb_ifindex,
-        untagged_frame: untagged_frame.map(Vec::from),
+        untagged_frame,
     }
 }
 
@@ -332,9 +425,15 @@ fn handle_bvi_terminate_arp_local(
 pub(super) fn handle_bvi_terminate_arp(
     worker_ctx: &WorkerContext<'_>,
     irb_ifindex: i32,
-    untagged_frame: Vec<u8>,
+    untagged_frame: PooledBuffer,
 ) -> L2PollOutcome {
-    if try_learn_bvi_arp_or_ndp(worker_ctx, irb_ifindex, &untagged_frame) {
+    if try_learn_bvi_arp_or_ndp(
+        worker_ctx.forwarding,
+        worker_ctx.dynamic_neighbors,
+        irb_ifindex,
+        &untagged_frame,
+    ) {
+        recycle(untagged_frame);
         return L2PollOutcome::Consumed;
     }
     L2PollOutcome::BviTerminate {
@@ -344,15 +443,17 @@ pub(super) fn handle_bvi_terminate_arp(
 }
 
 fn try_learn_bvi_arp_or_ndp(
-    worker_ctx: &WorkerContext<'_>,
+    forwarding: &ForwardingState,
+    dynamic_neighbors: &ShardedNeighborMap,
     irb_ifindex: i32,
     frame: &[u8],
 ) -> bool {
     if let super::super::parser::ArpClassification::Reply(arp) =
         super::super::parser::classify_arp(frame)
     {
-        record_bvi_neighbor_hint(
-            worker_ctx,
+        record_bvi_neighbor_hint_in(
+            forwarding,
+            dynamic_neighbors,
             crate::l2::forward::L2BviNeighborHint {
                 irb_ifindex,
                 ip: arp.sender_ip,
@@ -364,8 +465,9 @@ fn try_learn_bvi_arp_or_ndp(
     if let Some(na) = super::super::parser::parse_ndp_neighbor_advert(frame)
         && let Some(mac) = na.target_mac
     {
-        record_bvi_neighbor_hint(
-            worker_ctx,
+        record_bvi_neighbor_hint_in(
+            forwarding,
+            dynamic_neighbors,
             crate::l2::forward::L2BviNeighborHint {
                 irb_ifindex,
                 ip: na.target_ip,
@@ -690,5 +792,108 @@ pub(in crate::afxdp) fn dispatch_l3_to_bvi_forward(
         .push_back(source_offset);
     if ingress_binding.tx_pipeline.pending_fill_frames.len() >= FILL_BATCH_SIZE {
         let _ = drain_pending_fill(ingress_binding, now_ns);
+    }
+}
+
+#[cfg(test)]
+mod tests_20413_bvi_pool {
+    use super::*;
+    use crate::l2::forward::strip_outer_vlan_for_bvi_pooled;
+
+    fn tagged_ipv4_bvi_frame() -> Vec<u8> {
+        let mut f = vec![0u8; 64];
+        f[0..6].copy_from_slice(&[0x02, 0x00, 0x5e, 0x00, 0x01, 0x10]);
+        f[6..12].copy_from_slice(&[0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01]);
+        f[12..14].copy_from_slice(&0x8100u16.to_be_bytes());
+        f[14..16].copy_from_slice(&100u16.to_be_bytes());
+        f[16..18].copy_from_slice(&0x0800u16.to_be_bytes());
+        f[18] = 0x45;
+        f
+    }
+
+    fn tagged_ipv6_bvi_frame() -> Vec<u8> {
+        let mut f = vec![0u8; 80];
+        f[0..6].copy_from_slice(&[0x02, 0x00, 0x5e, 0x00, 0x01, 0x10]);
+        f[6..12].copy_from_slice(&[0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02]);
+        f[12..14].copy_from_slice(&0x8100u16.to_be_bytes());
+        f[14..16].copy_from_slice(&100u16.to_be_bytes());
+        f[16..18].copy_from_slice(&0x86DDu16.to_be_bytes());
+        f[18] = 0x60;
+        f
+    }
+
+    #[test]
+    fn bvi_l3_handoff_routed_v4_and_v6_recycles_pooled_buffer_without_pool_drain_20413() {
+        let forwarding = ForwardingState::default();
+        let dyn_neigh = ShardedNeighborMap::default();
+
+        for raw in [tagged_ipv4_bvi_frame(), tagged_ipv6_bvi_frame()] {
+            // Warm the pool with one stripped frame and return it via RecycledOwnedFrame::drop.
+            let warm_ptr = {
+                let pooled = strip_outer_vlan_for_bvi_pooled(&raw).expect("tagged frame stripped");
+                let out = handle_bvi_terminate_arp_local(
+                    &forwarding,
+                    &dyn_neigh,
+                    500,
+                    &raw,
+                    Some(pooled),
+                );
+                let L2PollOutcome::BviTerminate {
+                    untagged_frame: Some(buf),
+                    ..
+                } = out
+                else {
+                    panic!("expected BviTerminate with PooledBuffer");
+                };
+                let mut guard = PooledBviFrame::none();
+                guard.set(buf);
+                let promoted = RecycledOwnedFrame::new(guard.take().map(Vec::from));
+                promoted.as_ref().unwrap().as_ptr()
+            };
+
+            // 100 routed tagged-IRB iterations must reuse the exact same pooled allocation
+            // across all three ownership exits: local RecycledOwnedFrame::drop,
+            // PendingForwardFrame::Owned::drop, and PrebuiltTransitIngress::Owned::drop.
+            for i in 0..100 {
+                let pooled = strip_outer_vlan_for_bvi_pooled(&raw).expect("tagged frame stripped");
+                let out = handle_bvi_terminate_arp_local(
+                    &forwarding,
+                    &dyn_neigh,
+                    500,
+                    &raw,
+                    Some(pooled),
+                );
+                let L2PollOutcome::BviTerminate {
+                    untagged_frame: Some(buf),
+                    ..
+                } = out
+                else {
+                    panic!("expected BviTerminate at iter {i}");
+                };
+                let mut guard = PooledBviFrame::none();
+                guard.set(buf);
+                let mut promoted = RecycledOwnedFrame::new(guard.take().map(Vec::from));
+                assert_eq!(
+                    promoted.as_ref().unwrap().as_ptr(),
+                    warm_ptr,
+                    "routed tagged-IRB iteration {i} drained redirect_pool and heap-allocated"
+                );
+                match i % 3 {
+                    0 => {
+                        // Drop via RecycledOwnedFrame directly (inline TX / local drop path).
+                    }
+                    1 => {
+                        // Move into PendingForwardFrame::Owned and drop (queued TX path).
+                        let owned = PendingForwardFrame::Owned(promoted.take().unwrap());
+                        drop(owned);
+                    }
+                    _ => {
+                        // Move into PrebuiltTransitIngress::Owned and drop (LB/mirror path).
+                        let ingress = PrebuiltTransitIngress::Owned(promoted.take().unwrap());
+                        drop(ingress);
+                    }
+                }
+            }
+        }
     }
 }

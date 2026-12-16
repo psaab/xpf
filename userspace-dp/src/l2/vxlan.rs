@@ -18,7 +18,7 @@ use super::acl::{L2AclVerdict, L2FrameFields};
 use super::fib::{L2Endpoint, L2LearnOutcome, mac_is_learnable};
 use super::forward::{
     L2BviNeighborHint, L2BviPunt, L2DropReason, L2TxTarget, MAX_BUM_FLOOD_MEMBERS,
-    prepare_egress_member, strip_outer_vlan_for_bvi,
+    prepare_egress_member, strip_outer_vlan_for_bvi_pooled,
 };
 use super::ndp::{
     build_untagged_arp_reply_for_bvi, build_untagged_ndp_advert_for_bvi, parse_arp_request_for_ip,
@@ -26,7 +26,7 @@ use super::ndp::{
 };
 use super::vlan::L2_MAX_FRAME_BYTES;
 use super::{BridgeDomainRuntime, L2State, SharedL2Runtime};
-use crate::afxdp::cos::redirect_pool::{PooledBuffer, checkout_with_capacity};
+use crate::afxdp::cos::redirect_pool::{PooledBuffer, checkout, checkout_with_capacity};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -240,16 +240,6 @@ impl VxlanDomainRuntime {
         }
         self.fallback_vtep_set.contains(&remote_vtep)
     }
-
-    /// Canonical underlay FIB table name matching `self.local_vtep`'s address family.
-    #[inline]
-    pub(crate) fn underlay_table_for_local(&self) -> &str {
-        if self.local_vtep.is_ipv6() {
-            &self.underlay_table_v6
-        } else {
-            &self.underlay_table_v4
-        }
-    }
 }
 
 /// Per-snapshot VXLAN lookup tables embedded in [`L2State`].
@@ -348,7 +338,7 @@ pub(crate) enum VxlanDecapAction {
     BviTerminate {
         irb_ifindex: i32,
         bd_id: u16,
-        untagged_frame: Vec<u8>,
+        untagged_frame: PooledBuffer,
     },
     /// Inner frame was a BVI ARP Request or NDP NS: reply must be VXLAN-encapped back to `remote_vtep`.
     BviOverlayReply {
@@ -1094,7 +1084,7 @@ pub(crate) fn evaluate_vxlan_decap(
             }
             runtime.stats.local().bvi_punt.fetch_add(1, Ordering::Relaxed);
             let untagged =
-                strip_outer_vlan_for_bvi(inner_frame).unwrap_or_else(|| inner_frame.to_vec());
+                strip_outer_vlan_for_bvi_pooled(inner_frame).unwrap_or_else(|| checkout(inner_frame));
             return VxlanDecapAction::BviTerminate {
                 irb_ifindex: bvi.irb_ifindex,
                 bd_id: bd.bd_id,
@@ -1139,8 +1129,8 @@ pub(crate) fn evaluate_vxlan_decap(
                         }
                     }
                     runtime.stats.local().bvi_punt.fetch_add(1, Ordering::Relaxed);
-                    let untagged = strip_outer_vlan_for_bvi(inner_frame)
-                        .unwrap_or_else(|| inner_frame.to_vec());
+                    let untagged = strip_outer_vlan_for_bvi_pooled(inner_frame)
+                        .unwrap_or_else(|| checkout(inner_frame));
                     return VxlanDecapAction::BviTerminate {
                         irb_ifindex,
                         bd_id: bd.bd_id,

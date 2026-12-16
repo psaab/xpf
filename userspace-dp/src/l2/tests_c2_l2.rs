@@ -111,14 +111,17 @@ fn l2_pps_policer_enforces_packet_rate_and_mark_only_policer_does_not_discard_19
 
 #[test]
 fn multi_vlan_bridge_domain_isolates_fdb_and_bum_flooding_per_vlan_20028() {
-    use crate::protocol::{BridgeDomainSnapshot, BridgeMemberSnapshot};
+    use crate::protocol::{
+        BridgeDomainSnapshot, BridgeMemberSnapshot, BridgeStaticMacSnapshot, BridgeVxlanSnapshot,
+        InterfaceSnapshot,
+    };
 
-    let mk_member = |name: &str, ifx: i32, vid: i32| BridgeMemberSnapshot {
+    let mk_member = |name: &str, ifx: i32, vid: i32, native_vid: i32| BridgeMemberSnapshot {
         name: name.into(),
         ifindex: ifx,
         bind_ifindex: ifx,
         vlan_id: vid,
-        native_vlan_id: 0,
+        native_vlan_id: native_vid,
         mtu: 1500,
         redundancy_group: 0,
         split_horizon_group: 0,
@@ -128,16 +131,37 @@ fn multi_vlan_bridge_domain_isolates_fdb_and_bum_flooding_per_vlan_20028() {
         ..Default::default()
     };
 
+    let static_mac_100 = [0x02, 0xcc, 0x00, 0x00, 0x01, 0x00];
     let snap = ConfigSnapshot {
+        interfaces: vec![InterfaceSnapshot {
+            name: "irb.100".into(),
+            ifindex: 501,
+            hardware_addr: "02:00:5e:00:01:20".into(),
+            ..Default::default()
+        }],
         bridge_domains: vec![BridgeDomainSnapshot {
             name: "bd-multi".into(),
             vlan_ids: vec![100, 200],
+            routing_interface: "irb.100".into(),
             members: vec![
-                mk_member("ge-0/0/1.0", 11, 100),
-                mk_member("ge-0/0/1.0", 11, 200),
-                mk_member("ge-0/0/2.0", 12, 100),
-                mk_member("ge-0/0/2.0", 12, 200),
+                mk_member("ge-0/0/1.0", 11, 100, 0),
+                mk_member("ge-0/0/1.0", 11, 200, 0),
+                mk_member("ge-0/0/2.0", 12, 100, 0),
+                mk_member("ge-0/0/2.0", 12, 200, 0),
+                // Access port carrying untagged wire frames belonging to VLAN 100.
+                mk_member("ge-0/0/3.0", 13, 0, 100),
             ],
+            static_macs: vec![BridgeStaticMacSnapshot {
+                mac: "02:cc:00:00:01:00".into(),
+                interface: "ge-0/0/1.0".into(),
+                vlan_id: 100,
+            }],
+            vxlan: Some(BridgeVxlanSnapshot {
+                vni: 10100,
+                local_vtep: "10.255.0.1".into(),
+                dst_port: 4789,
+                ..Default::default()
+            }),
             ..Default::default()
         }],
         ..Default::default()
@@ -145,20 +169,29 @@ fn multi_vlan_bridge_domain_isolates_fdb_and_bum_flooding_per_vlan_20028() {
 
     let rt = SharedL2Runtime::new();
     let state = build_l2_state(&snap, &rt);
-    assert_eq!(state.domains.len(), 2, "multi-VLAN BD must expand into one logical domain per VID");
+    let t0 = 10_000_000_000u64;
+    rt.reconcile_static_and_evpn_macs(&state, t0);
+
+    // Must preserve ONE BridgeDomainRuntime under exact name `bd-multi` so CLI,
+    // EVPN sync, VXLAN decap_index, IRB lookup, and bridge_domain_count stay intact.
+    assert_eq!(state.domains.len(), 1);
+    assert!(state.domain_id_by_name("bd-multi").is_some());
+    assert!(state.lookup_bvi(501).is_some(), "IRB binding must stay intact on multi-VLAN BD");
+    assert!(state.vxlan.has_vxlan, "VXLAN endpoint index must stay intact on multi-VLAN BD");
 
     let mac_a = [0x02, 0xaa, 0x00, 0x00, 0x01, 0x00];
     let mac_b = [0x02, 0xbb, 0x00, 0x00, 0x02, 0x00];
-    let t0 = 10_000_000_000u64;
 
-    // 1. Broadcast on port 11 VLAN 100 must flood ONLY to port 12 VLAN 100 (never VLAN 200).
+    // 1. Broadcast on port 11 VLAN 100 must flood ONLY to VLAN 100 members (port 12 tagged
+    //    VLAN 100 + access port 13 native VLAN 100), NEVER to VLAN 200 members.
     let bum_100 = eth_frame([0xff; 6], mac_a, Some(100), 64);
     match evaluate_l2_ingress(&state, &rt, 11, 100, &bum_100, t0, |_| true) {
         L2IngressAction::FloodTx { targets, .. } => {
-            assert_eq!(targets.len(), 1, "VLAN 100 BUM must not leak into VLAN 200");
-            assert_eq!(targets[0].bind_ifindex, 12);
-            assert_eq!(targets[0].vlan_id, 100);
-            assert_eq!(u16::from_be_bytes([targets[0].frame_bytes[14], targets[0].frame_bytes[15]]) & 0x0fff, 100);
+            assert_eq!(targets.len(), 2, "VLAN 100 BUM must reach port 12 + access port 13 only");
+            let mut ifxs: Vec<i32> = targets.iter().map(|t| t.bind_ifindex).collect();
+            ifxs.sort_unstable();
+            assert_eq!(ifxs, vec![12, 13]);
+            assert!(targets.iter().all(|t| t.vlan_id == 100 || t.vlan_id == 0));
         }
         other => panic!("expected FloodTx for VLAN 100 broadcast, got {other:?}"),
     }
@@ -167,7 +200,7 @@ fn multi_vlan_bridge_domain_isolates_fdb_and_bum_flooding_per_vlan_20028() {
     let uni_200 = eth_frame(mac_a, mac_b, Some(200), 64);
     match evaluate_l2_ingress(&state, &rt, 12, 200, &uni_200, t0 + 1_000, |_| true) {
         L2IngressAction::FloodTx { targets, .. } => {
-            assert_eq!(targets.len(), 1);
+            assert_eq!(targets.len(), 1, "VLAN 200 flood must reach port 11 VLAN 200 only");
             assert_eq!(targets[0].bind_ifindex, 11);
             assert_eq!(targets[0].vlan_id, 200);
         }
@@ -183,6 +216,18 @@ fn multi_vlan_bridge_domain_isolates_fdb_and_bum_flooding_per_vlan_20028() {
         }
         other => panic!("expected UnicastTx within VLAN 100, got {other:?}"),
     }
+
+    // 4. Static MAC scoped to VLAN 100 switches on VLAN 100 and does NOT leak to VLAN 200.
+    let static_on_100 = eth_frame(static_mac_100, mac_b, Some(100), 64);
+    assert!(matches!(
+        evaluate_l2_ingress(&state, &rt, 12, 100, &static_on_100, t0 + 3_000, |_| true),
+        L2IngressAction::UnicastTx(t) if t.bind_ifindex == 11 && t.vlan_id == 100
+    ));
+    let static_on_200 = eth_frame(static_mac_100, mac_b, Some(200), 64);
+    assert!(matches!(
+        evaluate_l2_ingress(&state, &rt, 12, 200, &static_on_200, t0 + 4_000, |_| true),
+        L2IngressAction::FloodTx { .. }
+    ));
 }
 
 #[test]

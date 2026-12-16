@@ -1421,7 +1421,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 // #19575: native userspace L2 switching & IRB/BVI termination.
                 // Zero-overhead fast bypass when no bridge domains are configured
                 // (`l2.has_bridge_domains == false` is a single predicted-not-taken branch).
-                let mut bvi_untagged_frame: Option<Vec<u8>> = None;
+                let mut bvi_untagged_frame = l2_bridge::PooledBviFrame::none();
                 let mut bvi_ingress_ifindex: Option<i32> = None;
                 let mut meta = meta;
                 if !is_injected && worker_ctx.forwarding.l2.has_bridge_domains {
@@ -1464,7 +1464,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     meta.payload_offset -= 4;
                                 }
                                 meta.pkt_len = untagged.len().min(u16::MAX as usize) as u16;
-                                bvi_untagged_frame = Some(untagged);
+                                bvi_untagged_frame.set(untagged);
                             }
                         }
                     }
@@ -1483,7 +1483,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     binding.scratch.scratch_recycle.push(desc.addr);
                     continue;
                 }
-                let pre_decap_frame = bvi_untagged_frame.as_deref().unwrap_or(raw_frame);
+                let pre_decap_frame = bvi_untagged_frame.as_slice().unwrap_or(raw_frame);
                 // #11669: drop embedded-v4 identities before native ingress
                 // guards can recycle the descriptor without reaching the
                 // mapped-v6 gate. Tunnel plaintext is checked again after
@@ -1666,7 +1666,10 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 // #19576 stage 5c: RFC 7348 VXLAN overlay decap on configured local VTEPs.
                 // Zero overhead when VXLAN is unconfigured (`has_vxlan == false` inline check)
                 // and zero hijacking of transit UDP/4789 packets (`NotBridged` falls through).
-                let mut vxlan_bvi_frame: Option<(i32, Vec<u8>)> = None;
+                let mut vxlan_bvi_frame: Option<(
+                    i32,
+                    crate::afxdp::cos::redirect_pool::PooledBuffer,
+                )> = None;
                 if !is_injected
                     && !fabric_link_ingress
                     && worker_ctx.forwarding.has_vxlan
@@ -1720,16 +1723,17 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 let mut tunnel_outer_pbr_route_override = None;
                 let mut gre_buffered = false;
                 let mut mpls_vrf_disposition: Option<(String, u32)> = None;
-                let (mut meta, mut owned_packet_frame, outer_input_filter_drop) = if let Some((
+                let (mut meta, owned_packet_frame_raw, outer_input_filter_drop) = if let Some((
                     irb_ifindex,
                     inner_eth,
                 )) = vxlan_bvi_frame
                 {
                     if let Some(inner_meta) =
-                        vxlan_stage::build_vxlan_bvi_inner_meta(meta, &inner_eth, irb_ifindex)
+                        vxlan_stage::build_vxlan_bvi_inner_meta(meta, inner_eth.as_slice(), irb_ifindex)
                     {
-                        (inner_meta, Some(inner_eth), false)
+                        (inner_meta, Some(Vec::from(inner_eth)), false)
                     } else {
+                        crate::afxdp::cos::redirect_pool::recycle(inner_eth);
                         binding.scratch.scratch_recycle.push(desc.addr);
                         continue;
                     }
@@ -1797,6 +1801,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         }
                     }
                 };
+                let mut owned_packet_frame =
+                    l2_bridge::RecycledOwnedFrame::new(owned_packet_frame_raw);
                 if gre_buffered {
                     binding.scratch.scratch_recycle.push(desc.addr);
                     continue;
@@ -1883,7 +1889,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     }
                     if wg_frame.is_some() {
                         meta = wg_meta;
-                        owned_packet_frame = wg_frame;
+                        *owned_packet_frame = wg_frame;
                     }
                 }
                 // #19575: if tagged-VLAN IRB BVI termination stripped an outer tag and
@@ -1894,7 +1900,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 if owned_packet_frame.is_none()
                     && let Some(untagged) = bvi_untagged_frame.take()
                 {
-                    owned_packet_frame = Some(untagged);
+                    *owned_packet_frame = Some(Vec::from(untagged));
                 }
                 if owned_packet_frame.is_some() {
                     // The underlay gate applies to the outer packet only; a
@@ -3147,7 +3153,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         worker_id as usize,
                         desc,
                         raw_frame,
-                        &mut owned_packet_frame,
+                        &mut *owned_packet_frame,
                         &mut overlap_admission_9950,
                         meta,
                         flow,
@@ -3205,7 +3211,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         desc,
                         area,
                         raw_frame,
-                        &mut owned_packet_frame,
+                        &mut *owned_packet_frame,
                         meta,
                         flow,
                         fabric_ingress_for_session,

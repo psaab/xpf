@@ -280,6 +280,29 @@ impl L2MemberRuntime {
             }
         }
     }
+
+    /// Effective domain VLAN identity of this member for multi-VLAN bridge-domain
+    /// FDB/BUM isolation (#20028).
+    #[inline]
+    pub(crate) fn effective_vlan_id(&self, ingress_vlan_id: u16) -> u16 {
+        if self.vlan_id != 0 {
+            self.vlan_id
+        } else if self.native_vlan_id != 0 {
+            self.native_vlan_id
+        } else {
+            ingress_vlan_id
+        }
+    }
+
+    /// True iff this member participates in BUM flooding for `vid` inside a
+    /// multi-VLAN bridge domain (#20028).
+    #[inline]
+    pub(crate) fn participates_in_vlan(&self, vid: u16) -> bool {
+        if vid == 0 {
+            return true;
+        }
+        self.vlan_id == vid || (self.vlan_id == 0 && self.native_vlan_id == vid)
+    }
 }
 
 /// Bridge Virtual Interface (IRB) binding attached to a bridge domain.
@@ -298,6 +321,7 @@ pub(crate) struct L2BviRuntime {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct L2StaticMacRuntime {
     pub(crate) mac: [u8; 6],
+    pub(crate) vlan_id: u16,
     pub(crate) endpoint: L2Endpoint,
     pub(crate) member_name: String,
 }
@@ -319,6 +343,12 @@ pub(crate) struct BridgeDomainRuntime {
 }
 
 impl BridgeDomainRuntime {
+    /// True when this bridge domain carries multiple distinct VLANs (`vlan-id-list`
+    /// with > 1 VID), requiring per-VLAN FDB and BUM flood isolation (#20028).
+    #[inline]
+    pub(crate) fn is_multi_vlan(&self) -> bool {
+        self.vlan_ids.len() > 1
+    }
     #[inline]
     pub(crate) fn find_member_by_endpoint(&self, ep: L2Endpoint) -> Option<&L2MemberRuntime> {
         match ep {
@@ -748,11 +778,12 @@ impl SharedL2Runtime {
     pub(crate) fn reconcile_static_and_evpn_macs(&self, state: &L2State, now_ns: u64) {
         let live_evpn = self.evpn_domains.load();
         let epoch = self.fib.next_static_epoch();
-        let mut deferred_evpn: Vec<(u16, [u8; 6], L2Endpoint)> = Vec::new();
-        let mut deferred_static: Vec<(u16, [u8; 6], L2Endpoint)> = Vec::new();
-        let mut deferred_bvi: Vec<(u16, [u8; 6], L2Endpoint)> = Vec::new();
+        let mut deferred_evpn: Vec<(u16, u16, [u8; 6], L2Endpoint)> = Vec::new();
+        let mut deferred_static: Vec<(u16, u16, [u8; 6], L2Endpoint)> = Vec::new();
+        let mut deferred_bvi: Vec<(u16, u16, [u8; 6], L2Endpoint)> = Vec::new();
 
         for bd in &state.domains {
+            let multi_vlan = bd.is_multi_vlan();
             self.fib
                 .set_domain_limits(bd.bd_id, bd.mac_table_size, bd.mac_aging_ns);
             if let Some(vx) = &bd.vxlan
@@ -774,16 +805,17 @@ impl SharedL2Runtime {
                         .fib
                         .insert_evpn_with_epoch(bd.bd_id, mac, ep, now_ns, epoch)
                     {
-                        deferred_evpn.push((bd.bd_id, mac, ep));
+                        deferred_evpn.push((bd.bd_id, 0, mac, ep));
                     }
                 }
             }
             for sm in &bd.static_macs {
+                let vid = if multi_vlan { sm.vlan_id } else { 0 };
                 if !self
                     .fib
-                    .insert_static_with_epoch(bd.bd_id, sm.mac, sm.endpoint, now_ns, epoch)
+                    .insert_static_with_epoch_vlan(bd.bd_id, vid, sm.mac, sm.endpoint, now_ns, epoch)
                 {
-                    deferred_static.push((bd.bd_id, sm.mac, sm.endpoint));
+                    deferred_static.push((bd.bd_id, vid, sm.mac, sm.endpoint));
                 }
             }
             if let Some(bvi) = &bd.bvi {
@@ -794,7 +826,17 @@ impl SharedL2Runtime {
                     .fib
                     .insert_static_with_epoch(bd.bd_id, bvi.mac, ep, now_ns, epoch)
                 {
-                    deferred_bvi.push((bd.bd_id, bvi.mac, ep));
+                    deferred_bvi.push((bd.bd_id, 0, bvi.mac, ep));
+                }
+                if multi_vlan {
+                    for &vid in &bd.vlan_ids {
+                        if !self
+                            .fib
+                            .insert_static_with_epoch_vlan(bd.bd_id, vid, bvi.mac, ep, now_ns, epoch)
+                        {
+                            deferred_bvi.push((bd.bd_id, vid, bvi.mac, ep));
+                        }
+                    }
                 }
             }
         }
@@ -802,47 +844,59 @@ impl SharedL2Runtime {
             let _ = self.fib.sweep_stale_static_entries(epoch);
             return;
         }
-        let mut bvi_keys: FxHashSet<(u16, [u8; 6])> = FxHashSet::default();
-        let mut static_keys: FxHashSet<(u16, [u8; 6])> = FxHashSet::default();
+        let mut bvi_keys: FxHashSet<(u16, u16, [u8; 6])> = FxHashSet::default();
+        let mut static_keys: FxHashSet<(u16, u16, [u8; 6])> = FxHashSet::default();
         for bd in &state.domains {
+            let multi_vlan = bd.is_multi_vlan();
             if let Some(bvi) = &bd.bvi {
-                bvi_keys.insert((bd.bd_id, bvi.mac));
+                bvi_keys.insert((bd.bd_id, 0, bvi.mac));
+                if multi_vlan {
+                    for &vid in &bd.vlan_ids {
+                        bvi_keys.insert((bd.bd_id, vid, bvi.mac));
+                    }
+                }
             }
             if !deferred_evpn.is_empty() {
                 for sm in &bd.static_macs {
-                    static_keys.insert((bd.bd_id, sm.mac));
+                    let vid = if multi_vlan { sm.vlan_id } else { 0 };
+                    static_keys.insert((bd.bd_id, vid, sm.mac));
                 }
             }
         }
         let mut ordered =
             Vec::with_capacity(deferred_bvi.len() + deferred_static.len() + deferred_evpn.len());
-        for (bd_id, mac, endpoint) in deferred_bvi {
+        for (bd_id, vlan_id, mac, endpoint) in deferred_bvi {
             ordered.push(fib::DeferredStaticUpsert {
                 bd_id,
+                vlan_id,
                 mac,
                 endpoint,
                 high_priority: true,
                 evpn_imported: false,
             });
         }
-        for (bd_id, mac, endpoint) in deferred_static {
-            if bvi_keys.contains(&(bd_id, mac)) {
+        for (bd_id, vlan_id, mac, endpoint) in deferred_static {
+            if bvi_keys.contains(&(bd_id, vlan_id, mac)) {
                 continue;
             }
             ordered.push(fib::DeferredStaticUpsert {
                 bd_id,
+                vlan_id,
                 mac,
                 endpoint,
                 high_priority: true,
                 evpn_imported: false,
             });
         }
-        for (bd_id, mac, endpoint) in deferred_evpn {
-            if bvi_keys.contains(&(bd_id, mac)) || static_keys.contains(&(bd_id, mac)) {
+        for (bd_id, vlan_id, mac, endpoint) in deferred_evpn {
+            if bvi_keys.contains(&(bd_id, vlan_id, mac))
+                || static_keys.contains(&(bd_id, vlan_id, mac))
+            {
                 continue;
             }
             ordered.push(fib::DeferredStaticUpsert {
                 bd_id,
+                vlan_id,
                 mac,
                 endpoint,
                 high_priority: false,

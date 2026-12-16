@@ -230,7 +230,7 @@ fn mpls_swap_unresolved_nexthop_triggers_budgeted_probe_and_forwards_after_learn
             &mut out,
             |budget, key, ts| {
                 if !f.ifindex_to_name.contains_key(&key.0) {
-                    return ProbeAttemptOutcome::Skipped;
+                    return ProbeAttemptOutcome::SkippedOrFailed;
                 }
                 if budget.admit(key, f.is_priority_neighbor_key(&key), false, ts) {
                     probed.push(key);

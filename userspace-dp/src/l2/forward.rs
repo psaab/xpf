@@ -346,10 +346,19 @@ pub(crate) fn evaluate_l2_ingress(
         return L2IngressAction::Drop(drop_reason);
     }
 
+    // #20028: isolate FDB and BUM flooding per VID on multi-VLAN `vlan-id-list`
+    // bridge domains while keeping single-VLAN/untagged BDs unified at `vid = 0`.
+    let fdb_vlan_id = if bd.is_multi_vlan() {
+        ingress_member.effective_vlan_id(ingress_vlan_id)
+    } else {
+        0
+    };
     let ingress_ep = ingress_member.to_endpoint();
     record_learn_outcome(
         runtime,
-        runtime.fib.learn(bd.bd_id, fields.src_mac, ingress_ep, now_ns),
+        runtime
+            .fib
+            .learn_vlan(bd.bd_id, fdb_vlan_id, fields.src_mac, ingress_ep, now_ns),
     );
 
     let is_bum_dst = (fields.dst_mac[0] & 0x01) != 0;
@@ -360,6 +369,7 @@ pub(crate) fn evaluate_l2_ingress(
             bd,
             ingress_member,
             ingress_ep,
+            fdb_vlan_id,
             fields.dst_mac,
             raw_frame,
             now_ns,
@@ -374,6 +384,7 @@ pub(crate) fn evaluate_l2_ingress(
         runtime,
         bd,
         ingress_member,
+        fdb_vlan_id,
         raw_frame,
         is_bum_dst,
         now_ns,
@@ -424,6 +435,7 @@ fn evaluate_l2_unicast(
     bd: &BridgeDomainRuntime,
     ingress_member: &L2MemberRuntime,
     ingress_ep: L2Endpoint,
+    fdb_vlan_id: u16,
     dst_mac: [u8; 6],
     raw_frame: &[u8],
     now_ns: u64,
@@ -444,7 +456,7 @@ fn evaluate_l2_unicast(
         ));
     }
 
-    let (dst_ep, is_static) = runtime.fib.lookup(bd.bd_id, dst_mac)?;
+    let (dst_ep, is_static) = runtime.fib.lookup_vlan(bd.bd_id, fdb_vlan_id, dst_mac)?;
     if let L2Endpoint::Bvi { irb_ifindex } = dst_ep {
         if let Some(bvi) = &bd.bvi {
             return Some(handle_bvi_unicast(
@@ -575,6 +587,7 @@ fn evaluate_l2_bum_flood(
     runtime: &SharedL2Runtime,
     bd: &BridgeDomainRuntime,
     ingress_member: &L2MemberRuntime,
+    fdb_vlan_id: u16,
     raw_frame: &[u8],
     is_bum_dst: bool,
     now_ns: u64,
@@ -603,6 +616,9 @@ fn evaluate_l2_bum_flood(
             && member.vlan_id == ingress_member.vlan_id
             && member.remote_vtep == ingress_member.remote_vtep
         {
+            continue;
+        }
+        if fdb_vlan_id != 0 && !member.participates_in_vlan(fdb_vlan_id) {
             continue;
         }
         if ingress_member.split_horizon_group != 0
@@ -731,7 +747,15 @@ pub(crate) fn evaluate_l3_to_bvi_egress(
     runtime.stats.local().bvi_inject.fetch_add(1, Ordering::Relaxed);
 
     if (dst_mac[0] & 0x01) == 0
-        && let Some((dst_ep, is_static)) = runtime.fib.lookup(bd.bd_id, dst_mac)
+        && let Some((dst_ep, is_static)) = if bd.is_multi_vlan() {
+            runtime.fib.lookup(bd.bd_id, dst_mac).or_else(|| {
+                bd.vlan_ids
+                    .iter()
+                    .find_map(|&vid| runtime.fib.lookup_vlan(bd.bd_id, vid, dst_mac))
+            })
+        } else {
+            runtime.fib.lookup(bd.bd_id, dst_mac)
+        }
     {
         if let L2Endpoint::RemoteVtep { vni, vtep_ip, .. } = dst_ep
             && let Some(vx) = &bd.vxlan

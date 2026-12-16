@@ -122,6 +122,28 @@ impl Default for PendingForwardFrame {
     }
 }
 
+impl Drop for PrebuiltTransitIngress {
+    #[inline]
+    fn drop(&mut self) {
+        if let Self::Owned(buf) = self
+            && buf.capacity() > 0
+        {
+            crate::afxdp::cos::redirect_pool::recycle_vec(std::mem::take(buf));
+        }
+    }
+}
+
+impl Drop for PendingForwardFrame {
+    #[inline]
+    fn drop(&mut self) {
+        if let Self::Owned(buf) = self
+            && buf.capacity() > 0
+        {
+            crate::afxdp::cos::redirect_pool::recycle_vec(std::mem::take(buf));
+        }
+    }
+}
+
 pub(in crate::afxdp) struct PendingForwardRequest {
     pub(in crate::afxdp) target_ifindex: i32,
     pub(in crate::afxdp) target_binding_index: Option<usize>,

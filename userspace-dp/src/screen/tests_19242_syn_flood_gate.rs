@@ -83,13 +83,12 @@ fn trigger_cookie_activation(
     let pkt = syn_pkt(src, dst.0, dst.1);
     let now_ns = now_secs * NANOS_PER_SEC;
     let mut last = SynFloodGate::Admit { alarm: false };
-    // With `syn_flood_threshold = 1`, at most 2 SYNs drive any CMS cell over
-    // threshold (`> 1`).
+    // With `syn_flood_threshold = 1`, always send 2 SYNs so the per-dst CMS
+    // cell genuinely crosses `over_attack` (`> 1`) rather than stopping early
+    // on a #20061 8x zone-ceiling challenge on SYN #1 (which intentionally does
+    // not insert into `syn_cookie_active_per_dst`).
     for _ in 0..2 {
         last = zstate.syn_flood_gate(&pkt, now_ns, now_secs, true, false, true);
-        if matches!(last, SynFloodGate::MintChallenge) {
-            return last;
-        }
     }
     last
 }

@@ -341,10 +341,10 @@ pub(crate) fn process_mpls_ingress<F>(
     ingress_ifindex: i32,
     lfib: &MplsLfib,
     out_buf: &mut [u8],
-    resolve_path: F,
+    mut resolve_path: F,
 ) -> MplsIngressOutcome
 where
-    F: Fn(&MplsNexthop) -> Option<[u8; 6]>,
+    F: FnMut(&MplsNexthop) -> Option<[u8; 6]>,
 {
     if !lfib.is_interface_enabled(ingress_ifindex) {
         lfib.stats.disabled_if_drops.inc();
@@ -418,7 +418,7 @@ where
                 entry,
                 lfib,
                 out_buf,
-                &resolve_path,
+                &mut resolve_path,
             )
         }
         MplsAction::Php {
@@ -448,7 +448,7 @@ where
                 entry,
                 lfib,
                 out_buf,
-                &resolve_path,
+                &mut resolve_path,
             )
         }
         MplsAction::Pop {
@@ -506,10 +506,10 @@ fn handle_swap_action<F>(
     entry: &super::lfib::MplsLfibEntry,
     lfib: &MplsLfib,
     out_buf: &mut [u8],
-    resolve_path: &F,
+    resolve_path: &mut F,
 ) -> MplsIngressOutcome
 where
-    F: Fn(&MplsNexthop) -> Option<[u8; 6]>,
+    F: FnMut(&MplsNexthop) -> Option<[u8; 6]>,
 {
     let flow_hash = mpls_flow_hash(frame, hdr.l2_len);
     let Some((path, dst_mac)) = MplsLfib::select_nexthop_resolved(paths, flow_hash, |p| {
@@ -609,10 +609,10 @@ fn handle_php_action<F>(
     entry: &super::lfib::MplsLfibEntry,
     lfib: &MplsLfib,
     out_buf: &mut [u8],
-    resolve_path: &F,
+    resolve_path: &mut F,
 ) -> MplsIngressOutcome
 where
-    F: Fn(&MplsNexthop) -> Option<[u8; 6]>,
+    F: FnMut(&MplsNexthop) -> Option<[u8; 6]>,
 {
     let flow_hash = mpls_flow_hash(frame, hdr.l2_len);
     let Some((path, dst_mac)) = MplsLfib::select_nexthop_resolved(paths, flow_hash, |p| {

@@ -35,54 +35,6 @@ pub(crate) fn build_l2_state(snapshot: &ConfigSnapshot, runtime: &SharedL2Runtim
         if bd_snap.name.is_empty() || state.domains.len() >= (u16::MAX as usize - 1) {
             continue;
         }
-        // #20028: Junos `vlan-id-list` expands a multi-VLAN bridge domain into
-        // one independent logical bridge domain per listed VLAN so FDB learning
-        // and BUM flooding never cross VLAN boundaries. Single-VLAN (or untagged)
-        // domains keep their exact name and access+trunk bridging semantics.
-        let mut unique_vlans: Vec<u16> = Vec::with_capacity(bd_snap.vlan_ids.len());
-        for &v in &bd_snap.vlan_ids {
-            if (1..=4094).contains(&v) {
-                let vid = v as u16;
-                if !unique_vlans.contains(&vid) {
-                    unique_vlans.push(vid);
-                }
-            }
-        }
-        if unique_vlans.len() > 1 {
-            for vid in unique_vlans {
-                if state.domains.len() >= (u16::MAX as usize - 1) {
-                    break;
-                }
-                let vid_i32 = i32::from(vid);
-                let mut sub_snap = bd_snap.clone();
-                sub_snap.name = format!("{}#vlan{}", bd_snap.name, vid);
-                sub_snap.vlan_ids = vec![vid_i32];
-                sub_snap.members.retain(|m| {
-                    m.vlan_id == vid_i32 || (m.vlan_id == 0 && m.native_vlan_id == vid_i32)
-                });
-                sub_snap
-                    .static_macs
-                    .retain(|sm| sm.vlan_id == vid_i32 || sm.vlan_id == 0);
-                sub_snap.routing_interface.clear();
-                let bd_idx = state.domains.len() as u16;
-                let bd_id = runtime.resolve_or_alloc_bd_id(&sub_snap.name);
-                if bd_id == 0 {
-                    continue;
-                }
-                let bd = compile_bridge_domain(
-                    snapshot,
-                    &sub_snap,
-                    bd_idx,
-                    bd_id,
-                    bd_idx.saturating_add(1),
-                    &mut state,
-                );
-                state.domain_by_name.insert(bd.name.clone(), bd_idx);
-                state.domain_by_id.insert(bd.bd_id, bd_idx);
-                state.domains.push(bd);
-            }
-            continue;
-        }
         let bd_idx = state.domains.len() as u16;
         let bd_id = runtime.resolve_or_alloc_bd_id(&bd_snap.name);
         if bd_id == 0 {
@@ -106,11 +58,15 @@ fn compile_bridge_domain(
     ordinal: u16,
     state: &mut L2State,
 ) -> BridgeDomainRuntime {
-    let vlan_ids: Vec<u16> = bd_snap
-        .vlan_ids
-        .iter()
-        .filter_map(|&v| (1..=4094).contains(&v).then_some(v as u16))
-        .collect();
+    let mut vlan_ids: Vec<u16> = Vec::with_capacity(bd_snap.vlan_ids.len());
+    for &v in &bd_snap.vlan_ids {
+        if (1..=4094).contains(&v) {
+            let vid = v as u16;
+            if !vlan_ids.contains(&vid) {
+                vlan_ids.push(vid);
+            }
+        }
+    }
     let mac_aging_secs = if bd_snap.mac_aging_seconds > 0 {
         u64::from(bd_snap.mac_aging_seconds)
     } else {
@@ -413,8 +369,16 @@ fn compile_bd_static_macs(
                 })
             });
         if let Some(m) = target_member {
+            let resolved_vid = if want_vid != 0 {
+                want_vid
+            } else if m.vlan_id != 0 {
+                m.vlan_id
+            } else {
+                m.native_vlan_id
+            };
             out.push(L2StaticMacRuntime {
                 mac,
+                vlan_id: resolved_vid,
                 endpoint: m.to_endpoint(),
                 member_name: m.name.clone(),
             });
