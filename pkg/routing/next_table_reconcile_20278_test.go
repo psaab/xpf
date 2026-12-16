@@ -69,3 +69,51 @@ func TestNextTableApplyUnchangedAvoidsFullBandReplacement20278(t *testing.T) {
 		t.Fatalf("changed Apply did not reconcile rules: adds=%d dels=%d", ops.adds, ops.dels)
 	}
 }
+
+type dupListingRuleOps20278 struct {
+	*countingRuleOps20278
+	injectDupOnce bool
+}
+
+func (d *dupListingRuleOps20278) RuleList(family int) ([]netlink.Rule, error) {
+	rules, err := d.countingRuleOps20278.RuleList(family)
+	if err != nil || !d.injectDupOnce || len(rules) == 0 {
+		return rules, err
+	}
+	d.injectDupOnce = false
+	// Duplicate the first installed rule to simulate duplicate kernel FIB entries.
+	dup := make([]netlink.Rule, 0, len(rules)+1)
+	dup = append(dup, rules[0])
+	dup = append(dup, rules...)
+	return dup, nil
+}
+
+// TestNextTableApplyReconcilesDuplicateKernelRules20278 proves #20278 does not
+// skip clear()+install when the kernel rule table contains duplicate next-table
+// FIB rules matching the desired keys.
+func TestNextTableApplyReconcilesDuplicateKernelRules20278(t *testing.T) {
+	instances := []*config.RoutingInstanceConfig{{Name: "dmz-vr", TableID: 101}}
+	iifs := []string{"ge-0-0-0"}
+	routes := []*config.StaticRoute{
+		{Destination: "10.1.0.0/24", NextTable: "dmz-vr"},
+	}
+
+	base := &countingRuleOps20278{fakeRuleOps: newFakeRuleOps()}
+	ops := &dupListingRuleOps20278{countingRuleOps20278: base}
+	nt := &nextTableManager{ops: ops}
+
+	if err := nt.Apply(routes, instances, iifs); err != nil {
+		t.Fatalf("initial Apply: %v", err)
+	}
+
+	// Inject a duplicate kernel entry on the next RuleList; Apply must NOT
+	// short-circuit and must invoke clear()+install.
+	base.adds, base.dels = 0, 0
+	ops.injectDupOnce = true
+	if err := nt.Apply(routes, instances, iifs); err != nil {
+		t.Fatalf("duplicate-rule Apply: %v", err)
+	}
+	if base.dels == 0 || base.adds == 0 {
+		t.Fatalf("duplicate kernel rules must trigger reconciliation, got adds=%d dels=%d", base.adds, base.dels)
+	}
+}

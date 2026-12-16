@@ -104,31 +104,34 @@ func nextTableAlreadyInstalled20278(
 				continue
 			}
 			if isNextTableMainCarveoutShape(r) {
-				// If there are no eligible leaks at all, stale carve-outs must
-				// be cleared by the full clear() path.
-				if len(eligible) == 0 {
-					return false, nil
-				}
 				continue
 			}
 			if isNextTableMissTerminatorShape(r) {
-				installed[nextTableRuleKey20278{
+				k := nextTableRuleKey20278{
 					family:   family,
 					priority: r.Priority,
 					dst:      r.Dst.String(),
 					iif:      r.IifName,
 					table:    0,
-				}] = struct{}{}
+				}
+				if _, dup := installed[k]; dup {
+					return false, nil
+				}
+				installed[k] = struct{}{}
 				continue
 			}
 			if leakShape {
-				installed[nextTableRuleKey20278{
+				k := nextTableRuleKey20278{
 					family:   family,
 					priority: r.Priority,
 					dst:      r.Dst.String(),
 					iif:      r.IifName,
 					table:    r.Table,
-				}] = struct{}{}
+				}
+				if _, dup := installed[k]; dup {
+					return false, nil
+				}
+				installed[k] = struct{}{}
 			}
 		}
 	}
