@@ -8,6 +8,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const webuiDir = path.resolve(here, '..', 'webui');
 const indexHTML = fs.readFileSync(path.join(webuiDir, 'index.html'), 'utf8');
 const appJS = fs.readFileSync(path.join(webuiDir, 'app.js'), 'utf8');
+const featuresJS = fs.readFileSync(path.join(webuiDir, 'features.js'), 'utf8');
 
 // Extract every element id declared in webui/index.html so tests fail if
 // app.js references a missing or renamed DOM element.
@@ -351,4 +352,98 @@ function okJSON(data) {
   assert.equal(ctx.isRateFresh({ t: 1030 }, 1000, 1), false, 'future-skewed sample must not be treated as fresh');
 }
 
-console.log('ALL WebUI DOM behavioral tests PASSED (#19765-#19770, #19772, #19773, #19775, #19776, #20360)');
+// #20194: Failed feature-panel and flow-exporter API reads must render unavailable, not absent/zero
+{
+  // 1. Flow exporters in app.js: null => unavailable; empty collectors => no flow exporters configured.
+  const { ctx, byId } = loadApp(async () => okJSON({}));
+  ctx.renderSessionsAndNAT(null, [], null);
+  assert.match(byId.get('export-table').allText(), /flow exporter data unavailable/);
+  assert.doesNotMatch(byId.get('export-table').allText(), /no flow exporters configured/);
+
+  ctx.renderSessionsAndNAT(null, [], { collectors: [] });
+  assert.match(byId.get('export-table').allText(), /no flow exporters configured/);
+
+  // Defense in depth: older servers emitting {"collectors": null} when unconfigured.
+  ctx.renderSessionsAndNAT(null, [], { collectors: null });
+  assert.match(byId.get('export-table').allText(), /no flow exporters configured/);
+  assert.doesNotMatch(byId.get('export-table').allText(), /flow exporter data unavailable/);
+
+  // 2. features.js: inject 403/503/bad-JSON/timeout errors per endpoint while preserving healthy siblings.
+  async function runFeaturesOnce(fetchImpl) {
+    const fById = new Map(htmlIds.map((id) => [id, new FakeEl('div', id)]));
+    let visHandler = null;
+    const fDoc = {
+      hidden: true,
+      getElementById: (id) => {
+        const e = fById.get(id);
+        assert.ok(e, 'features.js referenced missing index.html id: ' + id);
+        return e;
+      },
+      createElement: (tag) => new FakeEl(tag),
+      addEventListener: (ev, fn) => { if (ev === 'visibilitychange') visHandler = fn; },
+    };
+    const fCtx = vm.createContext({
+      document: fDoc,
+      fetch: fetchImpl,
+      setInterval: () => 0,
+      setTimeout,
+      clearTimeout,
+      AbortController,
+      Number, String, Boolean, Array, Object, Math, Map, Set, Promise, Error, Date,
+      console,
+    });
+    vm.runInContext(featuresJS, fCtx, { filename: 'features.js' });
+    fDoc.hidden = false;
+    assert.ok(visHandler, 'features.js did not register visibilitychange handler');
+    visHandler();
+    // Drain cross-realm microtasks from fetchData / Promise.allSettled.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    return fById;
+  }
+
+  // 2a. 403 on /api/v1/state/lb only; sibling panels healthy.
+  const f1 = await runFeaturesOnce(async (url) => {
+    if (url === '/api/v1/state/lb') return { ok: false, status: 403, json: async () => ({ success: false }) };
+    if (url === '/api/v1/state/lb/agents') return okJSON([{ name: 'agent-a', ttl_seconds: 30, vips: 1, backends: 2, expires_at: '2026-12-16T11:00:00Z' }]);
+    if (url === '/api/v1/state/forwarding') return okJSON({ enabled: false, groups: [], policies: [] });
+    if (url === '/api/v1/state/bmp') return okJSON({ configured: false, state: 'off', peers: [] });
+    if (url === '/api/v1/routing/ephemeral/sources') return okJSON([]);
+    if (url === '/api/v1/routing/ephemeral/routes') return okJSON([]);
+    throw new Error('unexpected url: ' + url);
+  });
+  assert.match(f1.get('lb-kv').allText(), /unavailable.*HTTP 403/);
+  assert.doesNotMatch(f1.get('lb-kv').allText(), /enabled \| no/);
+  assert.match(f1.get('lb-vip-table').allText(), /load-balancer data unavailable.*HTTP 403/);
+  assert.doesNotMatch(f1.get('lb-vip-table').allText(), /no load-balancer VIPs configured/);
+  assert.match(f1.get('lb-agent-table').allText(), /agent-a/, 'healthy sibling agent table must survive LB failure');
+  assert.match(f1.get('fwd-group-table').allText(), /no forwarding groups configured/, 'healthy empty forwarding keeps normal text');
+  assert.match(f1.get('bmp-peer-table').allText(), /no BMP peers connected/, 'healthy empty BMP keeps normal text');
+  assert.match(f1.get('cni-source-table').allText(), /no CNI \/ ephemeral route sources active/);
+  assert.match(f1.get('cni-route-table').allText(), /no ephemeral routes installed/);
+
+  // 2b. Remaining 5 endpoints fail via 503, malformed JSON, AbortError timeout, and 403.
+  const f2 = await runFeaturesOnce(async (url) => {
+    if (url === '/api/v1/state/lb') return okJSON({ enabled: false, vips: [], dnat_sessions_active: 0, dataplane_stats_ok: false });
+    if (url === '/api/v1/state/lb/agents') return { ok: false, status: 503, json: async () => ({}) };
+    if (url === '/api/v1/state/forwarding') return { ok: false, status: 503, json: async () => ({}) };
+    if (url === '/api/v1/state/bmp') return { ok: true, status: 200, json: async () => { throw new SyntaxError('bad json'); } };
+    if (url === '/api/v1/routing/ephemeral/sources') {
+      const abortErr = new Error('aborted');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+    if (url === '/api/v1/routing/ephemeral/routes') return { ok: false, status: 403, json: async () => ({}) };
+    throw new Error('unexpected url: ' + url);
+  });
+  assert.match(f2.get('lb-vip-table').allText(), /no load-balancer VIPs configured/);
+  assert.match(f2.get('lb-agent-table').allText(), /health agent data unavailable.*HTTP 503/);
+  assert.match(f2.get('fwd-kv').allText(), /unavailable.*HTTP 503/);
+  assert.match(f2.get('fwd-group-table').allText(), /forwarding group data unavailable.*HTTP 503/);
+  assert.match(f2.get('bmp-kv').allText(), /unavailable.*bad json/);
+  assert.match(f2.get('bmp-peer-table').allText(), /BMP data unavailable.*bad json/);
+  assert.match(f2.get('cni-kv').allText(), /unavailable.*timeout/);
+  assert.match(f2.get('cni-source-table').allText(), /ephemeral source data unavailable.*timeout/);
+  assert.match(f2.get('cni-route-table').allText(), /ephemeral route data unavailable.*HTTP 403/);
+}
+
+console.log('ALL WebUI DOM behavioral tests PASSED (#19765-#19770, #19772, #19773, #19775, #19776, #20194, #20360)');

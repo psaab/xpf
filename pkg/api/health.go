@@ -190,6 +190,9 @@ func (s *Server) flowExportersHandler(w http.ResponseWriter, _ *http.Request) {
 	if s.flowCollectorHealthFn != nil {
 		collectors = s.flowCollectorHealthFn()
 	}
+	if collectors == nil {
+		collectors = []flowexport.ExporterCollectorHealth{}
+	}
 	writeOK(w, map[string]any{"collectors": collectors})
 }
 

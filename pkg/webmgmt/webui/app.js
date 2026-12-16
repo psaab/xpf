@@ -387,7 +387,9 @@ function renderSessionsAndNAT(sess, pools, exporters) {
   fill(tbody('nat-table'), natRows, poolsAvailable ? 'no NAT pools configured' : 'NAT pool data unavailable', 4);
 
   const expRows = [];
-  const collectors = (exporters && exporters.collectors) || [];
+  const hasCollectors = Boolean(exporters && Object.prototype.hasOwnProperty.call(exporters, 'collectors'));
+  const exportersAvailable = Boolean(hasCollectors && (exporters.collectors === null || Array.isArray(exporters.collectors)));
+  const collectors = (exportersAvailable && Array.isArray(exporters.collectors)) ? exporters.collectors : [];
   for (const c of collectors) {
     const tr = el('tr');
     tr.appendChild(td(c.protocol || '—'));
@@ -397,7 +399,7 @@ function renderSessionsAndNAT(sess, pools, exporters) {
     tr.appendChild(td(count(c.write_failures || 0), 'num' + ((c.write_failures || 0) > 0 ? ' bad' : '')));
     expRows.push(tr);
   }
-  fill(tbody('export-table'), expRows, 'no flow exporters configured', 5);
+  fill(tbody('export-table'), expRows, exportersAvailable ? 'no flow exporters configured' : 'flow exporter data unavailable', 5);
 }
 
 function renderRouting(bgp, ospf, routes) {

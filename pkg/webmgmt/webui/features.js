@@ -68,16 +68,45 @@
     for (const row of rows) body.appendChild(row);
   }
 
-  function renderLB(state, agents) {
+  function formatErrReason(err) {
+    if (!err) return 'request failed';
+    if (err.name === 'AbortError') return 'timeout';
+    const msg = typeof err.message === 'string' ? err.message : '';
+    const httpMatch = msg.match(/HTTP \d+/);
+    if (httpMatch) return httpMatch[0];
+    return msg || 'request failed';
+  }
+
+  function settledResult(res) {
+    if (res && res.status === 'fulfilled') {
+      return { ok: true, value: res.value, reason: '' };
+    }
+    return { ok: false, value: null, reason: formatErrReason(res ? res.reason : null) };
+  }
+
+  function renderLB(stateRes, agentsRes) {
+    const stateOk = Boolean(stateRes && stateRes.ok);
+    const agentsOk = Boolean(agentsRes && agentsRes.ok);
+    const state = stateOk ? stateRes.value : null;
+    const agents = agentsOk ? agentsRes.value : null;
     const vips = (state && Array.isArray(state.vips)) ? state.vips : [];
     const agentList = Array.isArray(agents) ? agents : [];
-    renderKV('lb-kv', [
-      ['enabled', state && state.enabled ? 'yes' : 'no', state && state.enabled ? 'good' : ''],
-      ['vips', fmtCount(vips.length)],
-      ['dnat sessions', fmtCount(state ? state.dnat_sessions_active : 0)],
-      ['health agents', fmtCount(state ? state.agents_active : agentList.length)],
-      ['dp stats', state && state.dataplane_stats_ok ? 'live' : 'n/a'],
-    ]);
+
+    if (!stateOk) {
+      renderKV('lb-kv', [
+        ['status', 'unavailable (' + (stateRes ? stateRes.reason : 'request failed') + ')', 'bad'],
+        ['health agents', agentsOk ? fmtCount(agentList.length) : 'unavailable', agentsOk ? '' : 'bad'],
+      ]);
+    } else {
+      const hasAgentsActive = state && state.agents_active !== undefined && state.agents_active !== null;
+      renderKV('lb-kv', [
+        ['enabled', state && state.enabled ? 'yes' : 'no', state && state.enabled ? 'good' : ''],
+        ['vips', fmtCount(vips.length)],
+        ['dnat sessions', fmtCount(state ? state.dnat_sessions_active : 0)],
+        ['health agents', hasAgentsActive ? fmtCount(state.agents_active) : (agentsOk ? fmtCount(agentList.length) : 'unavailable'), (!hasAgentsActive && !agentsOk) ? 'bad' : ''],
+        ['dp stats', state && state.dataplane_stats_ok ? 'live' : 'n/a'],
+      ]);
+    }
 
     const vipRows = [];
     for (const v of vips) {
@@ -97,7 +126,12 @@
       tr.appendChild(cell(backSummary, 'mono'));
       vipRows.push(tr);
     }
-    renderRows('lb-vip-table', vipRows, 'no load-balancer VIPs configured', 5);
+    renderRows(
+      'lb-vip-table',
+      vipRows,
+      stateOk ? 'no load-balancer VIPs configured' : ('load-balancer data unavailable (' + (stateRes ? stateRes.reason : 'request failed') + ')'),
+      5,
+    );
 
     const agentRows = [];
     for (const a of agentList) {
@@ -109,20 +143,36 @@
       tr.appendChild(cell(a.expires_at || '—', 'mono'));
       agentRows.push(tr);
     }
-    renderRows('lb-agent-table', agentRows, 'no health agents registered', 5);
+    renderRows(
+      'lb-agent-table',
+      agentRows,
+      agentsOk ? 'no health agents registered' : ('health agent data unavailable (' + (agentsRes ? agentsRes.reason : 'request failed') + ')'),
+      5,
+    );
   }
 
-  function renderForwardingAndBMP(fwd, bmp) {
+  function renderForwardingAndBMP(fwdRes, bmpRes) {
+    const fwdOk = Boolean(fwdRes && fwdRes.ok);
+    const bmpOk = Boolean(bmpRes && bmpRes.ok);
+    const fwd = fwdOk ? fwdRes.value : null;
+    const bmp = bmpOk ? bmpRes.value : null;
+
     const groups = (fwd && Array.isArray(fwd.groups)) ? fwd.groups : [];
     const policies = (fwd && Array.isArray(fwd.policies)) ? fwd.policies : [];
-    renderKV('fwd-kv', [
-      ['enabled', fwd && fwd.enabled ? 'yes' : 'no', fwd && fwd.enabled ? 'good' : ''],
-      ['groups', fmtCount(groups.length)],
-      ['policies', fmtCount(policies.length)],
-      ['redecided', fmtCount(fwd ? fwd.redecided : 0)],
-      ['app resteered', fmtCount(fwd ? fwd.app_resteered : 0)],
-      ['no member', fmtCount(fwd ? fwd.no_member : 0)],
-    ]);
+    if (!fwdOk) {
+      renderKV('fwd-kv', [
+        ['status', 'unavailable (' + (fwdRes ? fwdRes.reason : 'request failed') + ')', 'bad'],
+      ]);
+    } else {
+      renderKV('fwd-kv', [
+        ['enabled', fwd && fwd.enabled ? 'yes' : 'no', fwd && fwd.enabled ? 'good' : ''],
+        ['groups', fmtCount(groups.length)],
+        ['policies', fmtCount(policies.length)],
+        ['redecided', fmtCount(fwd ? fwd.redecided : 0)],
+        ['app resteered', fmtCount(fwd ? fwd.app_resteered : 0)],
+        ['no member', fmtCount(fwd ? fwd.no_member : 0)],
+      ]);
+    }
 
     const memberRows = [];
     for (const g of groups) {
@@ -142,16 +192,27 @@
         memberRows.push(tr);
       }
     }
-    renderRows('fwd-group-table', memberRows, 'no forwarding groups configured', 6);
+    renderRows(
+      'fwd-group-table',
+      memberRows,
+      fwdOk ? 'no forwarding groups configured' : ('forwarding group data unavailable (' + (fwdRes ? fwdRes.reason : 'request failed') + ')'),
+      6,
+    );
 
     const bmpStats = (bmp && bmp.stats) ? bmp.stats : {};
-    renderKV('bmp-kv', [
-      ['configured', bmp && bmp.configured ? 'yes' : 'no'],
-      ['state', (bmp && bmp.state) ? bmp.state : 'off', bmp && bmp.state === 'fresh' ? 'good' : ''],
-      ['listen', bmp && bmp.listen ? bmp.listen : '—'],
-      ['prefixes', fmtCount(bmp ? bmp.prefix_count : 0)],
-      ['messages', fmtCount(bmpStats.messages || 0)],
-    ]);
+    if (!bmpOk) {
+      renderKV('bmp-kv', [
+        ['status', 'unavailable (' + (bmpRes ? bmpRes.reason : 'request failed') + ')', 'bad'],
+      ]);
+    } else {
+      renderKV('bmp-kv', [
+        ['configured', bmp && bmp.configured ? 'yes' : 'no'],
+        ['state', (bmp && bmp.state) ? bmp.state : 'off', bmp && bmp.state === 'fresh' ? 'good' : ''],
+        ['listen', bmp && bmp.listen ? bmp.listen : '—'],
+        ['prefixes', fmtCount(bmp ? bmp.prefix_count : 0)],
+        ['messages', fmtCount(bmpStats.messages || 0)],
+      ]);
+    }
 
     const peers = (bmp && Array.isArray(bmp.peers)) ? bmp.peers : [];
     const peerRows = [];
@@ -166,20 +227,27 @@
       tr.appendChild(cell(p.bound ? 'yes' : 'no'));
       peerRows.push(tr);
     }
-    renderRows('bmp-peer-table', peerRows, 'no BMP peers connected', 5);
+    renderRows(
+      'bmp-peer-table',
+      peerRows,
+      bmpOk ? 'no BMP peers connected' : ('BMP data unavailable (' + (bmpRes ? bmpRes.reason : 'request failed') + ')'),
+      5,
+    );
   }
 
-  function renderCNI(sources, routes) {
-    const srcList = Array.isArray(sources) ? sources : [];
-    const routeList = Array.isArray(routes) ? routes : [];
+  function renderCNI(sourcesRes, routesRes) {
+    const srcOk = Boolean(sourcesRes && sourcesRes.ok);
+    const routesOk = Boolean(routesRes && routesRes.ok);
+    const srcList = (srcOk && Array.isArray(sourcesRes.value)) ? sourcesRes.value : [];
+    const routeList = (routesOk && Array.isArray(routesRes.value)) ? routesRes.value : [];
     let activeCount = 0;
     for (const r of routeList) {
       if (r && r.active) activeCount += 1;
     }
     renderKV('cni-kv', [
-      ['ephemeral sources', fmtCount(srcList.length)],
-      ['ephemeral routes', fmtCount(routeList.length)],
-      ['active routes', fmtCount(activeCount), activeCount > 0 ? 'good' : ''],
+      ['ephemeral sources', srcOk ? fmtCount(srcList.length) : ('unavailable (' + (sourcesRes ? sourcesRes.reason : 'request failed') + ')'), srcOk ? '' : 'bad'],
+      ['ephemeral routes', routesOk ? fmtCount(routeList.length) : ('unavailable (' + (routesRes ? routesRes.reason : 'request failed') + ')'), routesOk ? '' : 'bad'],
+      ['active routes', routesOk ? fmtCount(activeCount) : 'unavailable', routesOk ? (activeCount > 0 ? 'good' : '') : 'bad'],
     ]);
 
     const srcRows = [];
@@ -192,7 +260,12 @@
       tr.appendChild(cell(s.expires_at || '—', 'mono'));
       srcRows.push(tr);
     }
-    renderRows('cni-source-table', srcRows, 'no CNI / ephemeral route sources active', 5);
+    renderRows(
+      'cni-source-table',
+      srcRows,
+      srcOk ? 'no CNI / ephemeral route sources active' : ('ephemeral source data unavailable (' + (sourcesRes ? sourcesRes.reason : 'request failed') + ')'),
+      5,
+    );
 
     const routeRows = [];
     const shownRoutes = routeList.slice(0, MAX_EPHEMERAL_ROUTE_ROWS);
@@ -218,7 +291,12 @@
       tr.appendChild(td);
       routeRows.push(tr);
     }
-    renderRows('cni-route-table', routeRows, 'no ephemeral routes installed', 5);
+    renderRows(
+      'cni-route-table',
+      routeRows,
+      routesOk ? 'no ephemeral routes installed' : ('ephemeral route data unavailable (' + (routesRes ? routesRes.reason : 'request failed') + ')'),
+      5,
+    );
   }
 
   async function pollFeatures() {
@@ -230,18 +308,9 @@
       fetchData('/api/v1/routing/ephemeral/sources'),
       fetchData('/api/v1/routing/ephemeral/routes'),
     ]);
-    renderLB(
-      lbState.status === 'fulfilled' ? lbState.value : null,
-      lbAgents.status === 'fulfilled' ? lbAgents.value : null,
-    );
-    renderForwardingAndBMP(
-      fwdState.status === 'fulfilled' ? fwdState.value : null,
-      bmpState.status === 'fulfilled' ? bmpState.value : null,
-    );
-    renderCNI(
-      ephSources.status === 'fulfilled' ? ephSources.value : null,
-      ephRoutes.status === 'fulfilled' ? ephRoutes.value : null,
-    );
+    renderLB(settledResult(lbState), settledResult(lbAgents));
+    renderForwardingAndBMP(settledResult(fwdState), settledResult(bmpState));
+    renderCNI(settledResult(ephSources), settledResult(ephRoutes));
   }
 
   let busy = false;
