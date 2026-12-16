@@ -349,7 +349,7 @@ var restRoutesWithoutArgumentForms = map[string]string{
 	"POST /api/v1/flows/export/test":                 "no body selectors; the bare charge is argument-complete (#19588)",
 	"GET /api/v1/trace":                              "no query/body selectors; the bare charge is argument-complete",
 	"GET /api/v1/dataplane/profile":                  "no query/body selectors; the bare charge is argument-complete",
-	"GET /api/v1/state/forwarding":                   "no query/body selectors; the bare charge is argument-complete (#19579)",
+	"GET /api/v1/state/forwarding":                   "no query/body selectors; composite bare charges (show forwarding-groups + show forwarding-policy) are argument-complete (#19579, #20428)",
 	"GET /api/v1/cni/ports":                          "no query/body selectors; the bare charge is argument-complete (#19808)",
 }
 

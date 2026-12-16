@@ -267,6 +267,14 @@ var restNoCommandExempt14146 = map[string]bool{
 // here is no longer reported on-box-only.
 const restSurfaceName9952 = "the REST surface"
 
+// restCompositeExtraCommands lists additional canonical commands that must also
+// be authorized for composite REST routes returning multiple CLI command views
+// in one payload (#19577, #20428).
+var restCompositeExtraCommands = map[string][]string{
+	"GET /api/v1/state/mpls":       {"show mpls lsp", "show mpls interface"},
+	"GET /api/v1/state/forwarding": {"show forwarding-policy"},
+}
+
 var allRESTCanonicalCommands9952 = sync.OnceValue(func() []string {
 	seen := make(map[string]bool)
 	for _, commands := range []map[string]string{
@@ -278,6 +286,11 @@ var allRESTCanonicalCommands9952 = sync.OnceValue(func() []string {
 		restNATRuleCommands15076,
 	} {
 		for _, command := range commands {
+			seen[command] = true
+		}
+	}
+	for _, extras := range restCompositeExtraCommands {
+		for _, command := range extras {
 			seen[command] = true
 		}
 	}
@@ -456,10 +469,10 @@ func (s *Server) authorizeRESTCommand(r *http.Request, cfg *config.Config, p aut
 	if err := evaluateRESTForms9952(rules, class, cmd, route, r, cfg); err != nil {
 		return err
 	}
-	// #19577: GET /api/v1/state/mpls returns labels, LSPs, and interfaces in one
-	// composite payload; enforce command-regex scope across all three CLI twins.
-	if route == "GET /api/v1/state/mpls" {
-		for _, extraCmd := range []string{"show mpls lsp", "show mpls interface"} {
+	// #19577 / #20428: enforce command-regex scope across every CLI twin
+	// exposed by composite state endpoints (MPLS and forwarding state).
+	if extras := restCompositeExtraCommands[route]; len(extras) > 0 {
+		for _, extraCmd := range extras {
 			if err := evaluateRESTForms9952(rules, class, extraCmd, route, r, cfg); err != nil {
 				return err
 			}
