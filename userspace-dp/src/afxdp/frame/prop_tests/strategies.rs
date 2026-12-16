@@ -396,17 +396,31 @@ pub(super) fn arb_garbage_frame() -> impl Strategy<Value = Vec<u8>> {
     )
         .prop_map(|(mut frame, stamp_sel, kind_sel)| {
             if stamp_sel % 4 == 0 && frame.len() >= 15 {
-                let et: u16 = match kind_sel % 4 {
+                let et: u16 = match kind_sel % 6 {
                     0 => 0x0800,
                     1 => 0x86dd,
                     2 => 0x8100,
+                    3 => 0x88a8,
+                    4 => 0x9100,
                     _ => 0x88a8,
                 };
                 frame[12..14].copy_from_slice(&et.to_be_bytes());
-                match kind_sel % 3 {
-                    0 => frame[14] = 0x45,
-                    1 => frame[14] = 0x60,
-                    _ => {}
+                // #20444: deliberately stamp stacked QinQ (outer TPID + inner 0x8100)
+                // across both truncated (18..21) and complete (>=22) lengths so P-I2
+                // exercises offset 22 and truncated-stack None arms deterministically.
+                if matches!(kind_sel % 6, 4 | 5) && frame.len() >= 18 {
+                    frame[16..18].copy_from_slice(&0x8100u16.to_be_bytes());
+                    if frame.len() >= 23 {
+                        let inner_et: u16 = if stamp_sel & 0x80 == 0 { 0x0800 } else { 0x86dd };
+                        frame[20..22].copy_from_slice(&inner_et.to_be_bytes());
+                        frame[22] = if inner_et == 0x0800 { 0x45 } else { 0x60 };
+                    }
+                } else {
+                    match kind_sel % 3 {
+                        0 => frame[14] = 0x45,
+                        1 => frame[14] = 0x60,
+                        _ => {}
+                    }
                 }
             }
             frame

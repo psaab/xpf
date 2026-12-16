@@ -56,21 +56,38 @@ proptest! {
 
     /// P-I2: every returned offset stays inside the frame and respects
     /// the layering floor (l4 >= l3 >= 14; rel offsets >= fixed header
-    /// size).
+    /// size), including stacked 22-byte QinQ frames and 18..21-byte
+    /// truncated stacked frames (#20444).
     #[test]
     fn parse_offsets_in_bounds(
         frame in arb_garbage_frame(),
         af in super::strategies::arb_af(),
     ) {
         if let Some(l3) = frame_l3_offset(&frame) {
-            prop_assert!(l3 == 14 || l3 == 18);
+            prop_assert!(l3 == 14 || l3 == 18 || l3 == 22);
             prop_assert!(l3 <= frame.len());
             if let Some(l4) = frame_l4_offset(&frame, af) {
                 prop_assert!(l4 <= frame.len());
                 prop_assert!(l4 >= l3 + 20);
             }
         } else {
-            prop_assert!(frame.len() < 18);
+            let truncated_for_shape = frame.len() < 14
+                || (frame.len() < 18
+                    && crate::afxdp::frame::qinq::is_outer_vlan_tpid(u16::from_be_bytes([
+                        frame[12], frame[13],
+                    ])))
+                || (frame.len() >= 18
+                    && frame.len() < 22
+                    && crate::afxdp::frame::qinq::is_outer_vlan_tpid(u16::from_be_bytes([
+                        frame[12], frame[13],
+                    ]))
+                    && u16::from_be_bytes([frame[16], frame[17]])
+                        == crate::afxdp::frame::qinq::ETHERTYPE_8021Q);
+            prop_assert!(
+                truncated_for_shape,
+                "unexpected None for frame len {}",
+                frame.len()
+            );
         }
         if let Some(rel) = packet_rel_l4_offset(&frame, af) {
             prop_assert!(rel <= frame.len());
@@ -745,4 +762,35 @@ fn pin_p_i4_ah_oracle_is_family_gated_v4() {
         parse_session_flow_from_bytes(&frame, frame_led_meta(pkt.meta)).as_ref(),
         Some(&pkt.session_flow())
     );
+}
+
+/// #20444: deterministic P-I2 pin for stacked QinQ frames (complete >= 22B
+/// yields Some(22); truncated 18..=21B stacked frames yield None).
+#[test]
+fn parse_offsets_in_bounds_qinq_stacked_complete_and_truncated_20444() {
+    for outer_tpid in [0x8100u16, 0x88a8u16, 0x9100u16] {
+        // Complete stacked QinQ frame: 22-byte Ethernet + 20-byte IPv4 header.
+        let mut complete = vec![0u8; 42];
+        complete[12..14].copy_from_slice(&outer_tpid.to_be_bytes());
+        complete[14..16].copy_from_slice(&100u16.to_be_bytes());
+        complete[16..18].copy_from_slice(&0x8100u16.to_be_bytes());
+        complete[18..20].copy_from_slice(&200u16.to_be_bytes());
+        complete[20..22].copy_from_slice(&0x0800u16.to_be_bytes());
+        complete[22] = 0x45;
+        assert_eq!(
+            frame_l3_offset(&complete),
+            Some(22),
+            "complete stacked QinQ outer={outer_tpid:#06x} must yield offset 22 (#20444)"
+        );
+
+        // Truncated stacked QinQ frames of length 18..=21 must yield None.
+        for trunc_len in 18..=21 {
+            let truncated = &complete[..trunc_len];
+            assert_eq!(
+                frame_l3_offset(truncated),
+                None,
+                "truncated stacked QinQ outer={outer_tpid:#06x} len={trunc_len} must yield None (#20444)"
+            );
+        }
+    }
 }

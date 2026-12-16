@@ -507,6 +507,7 @@ xpf-userspace-dp	afxdp::frame::prop_tests::inspect::parse_no_panic_on_mangled_ex
 xpf-userspace-dp	afxdp::frame::prop_tests::inspect::parse_offset_consistency_garbage
 xpf-userspace-dp	afxdp::frame::prop_tests::inspect::parse_offset_consistency_mangled_ext
 xpf-userspace-dp	afxdp::frame::prop_tests::inspect::parse_offsets_in_bounds
+xpf-userspace-dp	afxdp::frame::prop_tests::inspect::parse_offsets_in_bounds_qinq_stacked_complete_and_truncated_20444
 xpf-userspace-dp	afxdp::frame::prop_tests::inspect::parse_valid_round_trip
 xpf-userspace-dp	afxdp::frame::prop_tests::inspect::pin_af_constants
 xpf-userspace-dp	afxdp::frame::prop_tests::inspect::pin_ext_walk_bound_fail_closed
