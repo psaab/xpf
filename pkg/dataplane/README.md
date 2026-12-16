@@ -3085,14 +3085,16 @@ round trips (#18711). The snapshot carries:
   because a stalled tick loop publishes nothing new;
 - `Checked`: false when there is no configured member or no shim program.
 
-## Arm-coverage proof (#5275, observe-only)
+## Arm-coverage proof (#5275, gated by `pkg/daemon` since #7191)
 
-`armproof.go` computes whether the dataplane is genuinely armed for the
-surfaces the current config requires. **It gates nothing.** It reports what a
-gating build would have decided (`ArmCoverageReport.WouldGate`) so the
-divergence rate can be measured across real deployments before the gate is ever
-load-bearing — the eventual fix refuses to publish ownership, forwarding and
-route/VIP advertisement until the proof passes.
+`armproof.go` computes and publishes whether the dataplane is genuinely armed
+for the surfaces the current config requires. `pkg/dataplane` itself computes
+and publishes the report without disarming locally; **`pkg/daemon`
+(`evaluateArmCoverage`, `pkg/daemon/daemon_arm_coverage_7191.go`) actively
+consumes `Ran && Uncovered > 0` (`ArmCoverageReport.WouldGate`) on the apply
+tail and disarms forwarding whenever any required surface is uncovered**
+(#7191, #9804, #20460). Treat `Uncovered` / `WouldGate` semantics as a live
+production gate contract, not observe-only telemetry.
 
 Why a measurement phase: "armed" today is weaker than the proof.
 `attachUserspaceShimXDP` treats a **native** XDP attach failure as a warning —

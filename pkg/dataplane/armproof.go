@@ -13,7 +13,7 @@ import (
 	"github.com/vishvananda/netlink"
 )
 
-// #5275 PR1 — OBSERVE-ONLY dataplane arm-coverage proof.
+// #5275 / #7191 / #20460 — dataplane arm-coverage proof.
 //
 // A config that COMPILES but whose dataplane fails to ARM degrades a cold-booted
 // firewall to an UNCOVERED one: ownership and route/VIP advertisement are
@@ -27,11 +27,13 @@ import (
 // kernel-proven XDP links the gate refuses to open — so the degraded box
 // advertises but cannot forward: outage plus uncovered zone, not a bypass.)
 //
-// The eventual fix gates release on a positive arm proof. THIS FILE DOES NOT
-// GATE ANYTHING. It computes the proof and reports what a gating build would
-// have decided, so the divergence rate can be measured across the real fleet
-// before the gate is ever load-bearing. `WouldGate` is a diagnostic, never a
-// control input; nothing here returns an error that any caller acts on.
+// GATING CONTRACT (#7191/#9804/#20460): this file computes and publishes the
+// proof; pkg/dataplane does not disarm forwarding locally. Downstream,
+// pkg/daemon's apply-tail gate (evaluateArmCoverage, daemon_arm_coverage_7191.go)
+// actively branches on Ran && Uncovered > 0 (the same predicate as WouldGate)
+// and disarms forwarding via markDataplaneArmFailedWithOrigin. Maintainers must
+// treat Uncovered / WouldGate as a live production control input, not
+// observe-only telemetry.
 //
 // SIDE EFFECTS, stated exactly (an "observe-only" claim that is not literally
 // true is worse than no claim): the proof writes NO Go state — not the Manager,
@@ -150,19 +152,14 @@ type ArmCoverageReport struct {
 	Uncovered int
 	// Ran reports that the proof executed against real inputs. False means it
 	// did not run at all (no compile result, or no instance lookup) — which is
-	// a DIFFERENT unknown from "ran and enumerated nothing", and by this file's
-	// own DidGate rationale the two must never be indistinguishable.
+	// a DIFFERENT unknown from "ran and enumerated nothing", so the two must
+	// never be indistinguishable.
 	Ran bool
-	// WouldGate reports whether a GATING build would have refused to release
-	// ownership on this proof. Observe-only: no caller may branch on it.
+	// WouldGate reports whether the proof found uncovered required surfaces
+	// (Uncovered > 0). pkg/dataplane computes this without gating locally;
+	// pkg/daemon's #7191 apply-tail coverage gate consumes the same
+	// Ran && Uncovered > 0 verdict to disarm forwarding (#20460).
 	WouldGate bool
-	// DidGate reports whether anything was ACTUALLY withheld. It is
-	// unconditionally false in this phase, and is a distinct field rather than
-	// an omission on purpose: the divergence rate has to be readable directly
-	// from a record that says "would have gated, did not", not inferred from
-	// the ABSENCE of an enforcement line. An absence is indistinguishable from
-	// a proof that never ran. The gating PR is what makes this field vary.
-	DidGate bool
 }
 
 // SurfaceSummary renders one compact, greppable token per surface —
@@ -497,9 +494,6 @@ func classifyArmCoverage(result *CompileResult, lookup instanceLookup) ArmCovera
 		}
 	}
 	rep.WouldGate = rep.Uncovered > 0
-	// Observe-only phase: nothing is ever withheld. Set explicitly so the
-	// record carries the fact rather than leaving it to be inferred.
-	rep.DidGate = false
 	return rep
 }
 
@@ -956,24 +950,26 @@ func (m *Manager) attachedInstance(ifidx int) (progID uint32, generic bool, ok b
 	return progID, generic, true
 }
 
-// LogArmCoverage emits the observe-only proof result (#5275 PR1).
+// LogArmCoverage emits the arm-coverage proof summary and per-surface records
+// (#5275, #7191, #20460).
 //
 // One SUMMARY line per COMPILE — never per packet or per poll tick — plus one
-// line for each surface a gating build would refuse on and each the compiler
-// declined to arm (the loop at the tail). A fully-covered box stays at the one
-// line. Not one line per apply: a single daemon apply compiles TWICE on the
-// RETH deferred-MAC path (daemon_apply_dataplane.go calls
-// reapplyAfterDeferredMAC), so seq is folded into the stage label to keep the
-// two records distinguishable.
+// line for each uncovered surface (which triggers pkg/daemon's #7191 apply-tail
+// disarm) and each surface the compiler declined to arm (the loop at the tail).
+// A fully-covered box stays at the one line. Not one line per apply: a single
+// daemon apply compiles TWICE on the RETH deferred-MAC path
+// (daemon_apply_dataplane.go calls reapplyAfterDeferredMAC), so seq is folded
+// into the stage label to keep the two records distinguishable.
 //
 // The line is emitted UNCONDITIONALLY, including when the proof enumerated no
 // surfaces at all. Suppressing it would make "nothing to arm", "the proof did
-// not run" and "the build has no proof" identical in a log archive — the very
-// failure mode this file's DidGate rationale exists to reject. `ran` separates
-// the first two; the absence of the line separates the third.
+// not run" and "the build has no proof" identical in a log archive. `ran`
+// separates the first two; the absence of the line separates the third.
 //
-// It states plainly that nothing was gated, so an operator reading a WOULD-GATE
-// line does not believe traffic was affected.
+// This package computes and publishes the proof; pkg/daemon's apply-tail
+// evaluateArmCoverage gate (#7191) acts on `uncovered > 0`, so these logs
+// identify `gate_owner=daemon-apply-tail` and never claim the build is
+// ungated (#20460).
 func (rep ArmCoverageReport) LogArmCoverage(stage string, seq uint64) {
 	// One label for the whole proof run, so the summary line and every
 	// per-surface line below correlate to the SAME compile.
@@ -986,33 +982,25 @@ func (rep ArmCoverageReport) LogArmCoverage(stage string, seq uint64) {
 		"delegated", rep.Delegated,
 		"skipped", rep.Skipped,
 		"uncovered", rep.Uncovered,
-		// Both are emitted every time. would_gate is the measurement;
-		// did_gate is the fact that nothing was withheld. Reporting only the
-		// first would make "the proof said refuse" and "the proof refused"
-		// indistinguishable in a log archive.
 		"would_gate", rep.WouldGate,
-		"did_gate", rep.DidGate,
+		"gate_owner", "daemon-apply-tail",
 		// Per-surface branch, so the direct/delegated/skipped/uncovered mix is
 		// recoverable per box without one line per interface.
 		"surfaces", rep.SurfaceSummary())
-	// Only the surfaces a gating build would have refused on are worth a
-	// per-surface line; a fully-covered box stays at one line. A SKIPPED
-	// surface gets one too — the compiler declined to arm it and said so only
-	// in its own terms, so the proof restates it in the proof's.
+	// Only uncovered surfaces and compiler-declined skips emit per-surface
+	// lines; a fully-covered box stays at one line.
 	//
-	// The two levels are not cosmetic. WARN is the would-gate set: a surface a
-	// gating build would refuse on. A skip is the benign branch — the dominant
-	// member is a clean `disable`, which is a legitimate operator action and is
-	// excluded from would_gate for exactly that reason — so it is INFO. Logging
-	// it at WARN would put a routine commit's expected output at the same level
-	// as an UNCOVERED surface and train operators to ignore both. (Pre-#10302
-	// this read "the policy-free-router condition": the fence now drops the
-	// unshimmed transit, so UNCOVERED means a blackholed zone member rather
-	// than a bypass — but it still outranks a benign skip.)
+	// The two levels are not cosmetic. WARN is the uncovered set that causes
+	// pkg/daemon's #7191 apply-tail coverage gate to disarm forwarding. A skip
+	// is the benign branch — the dominant member is a clean `disable`, which is
+	// a legitimate operator action and is excluded from uncovered/would_gate —
+	// so it is INFO. Logging it at WARN would put a routine commit's expected
+	// output at the same level as an UNCOVERED surface and train operators to
+	// ignore both.
 	for _, s := range rep.Surfaces {
 		switch s.Kind {
 		case CoverageUncovered:
-			slog.Warn("dataplane arm-coverage: surface WOULD fail a gating proof (NOT gated in this build)",
+			slog.Warn("dataplane arm-coverage: surface uncovered; daemon apply-tail coverage gate (#7191) disarms forwarding",
 				"issue", "#5275",
 				"stage", label,
 				"surface", s.label(),

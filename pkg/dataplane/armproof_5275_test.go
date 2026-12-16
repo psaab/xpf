@@ -786,14 +786,14 @@ func TestArmProofDeclinedSurfaceLogsAtInfo(t *testing.T) {
 				t.Fatalf("a declined surface is the benign branch and must log at INFO, not "+
 					"alongside the would-gate set; got %q", line)
 			}
-		case strings.Contains(line, "WOULD fail a gating proof"):
+		case strings.Contains(line, "surface uncovered"):
 			if !strings.Contains(line, "level=WARN") {
-				t.Fatalf("a would-gate surface must stay at WARN — demoting it hides the "+
-					"blackholed-zone-member condition this PR exists to measure; got %q", line)
+				t.Fatalf("an uncovered surface must stay at WARN — demoting it hides the "+
+					"blackholed-zone-member condition that triggers the #7191 daemon disarm; got %q", line)
 			}
 		}
 	}
-	if !strings.Contains(buf.String(), "DECLINED to arm") || !strings.Contains(buf.String(), "WOULD fail a gating proof") {
+	if !strings.Contains(buf.String(), "DECLINED to arm") || !strings.Contains(buf.String(), "surface uncovered") {
 		t.Fatalf("this cell needs BOTH per-surface lines present to compare their levels; got %q", buf.String())
 	}
 }
@@ -1444,19 +1444,28 @@ func TestArmProofDelegatedSummaryCarriesTheDelegateMode(t *testing.T) {
 	}
 }
 
-// TestArmProofDidGateIsDistinctFromWouldGate pins that the two are separate
-// fields. Reporting only would_gate makes "the proof said refuse" and "the
-// proof refused" indistinguishable in a log archive — and an absent
-// enforcement line is also indistinguishable from a proof that never ran.
-func TestArmProofDidGateIsDistinctFromWouldGate(t *testing.T) {
-	// A box the gating build would refuse.
+// TestArmProofLogsReflectActiveDaemonGate20460 pins #20460: since #7191/#9804
+// pkg/daemon actively disarms forwarding when Ran && Uncovered > 0. The proof
+// logs must identify the active daemon apply-tail coverage gate and must never
+// emit the obsolete false diagnostics `did_gate=false` or `NOT gated in this
+// build`.
+func TestArmProofLogsReflectActiveDaemonGate20460(t *testing.T) {
+	buf := captureLogs(t)
 	rep := classifyArmCoverage(newProofResult([]int{10}), lookupFrom(nil, nil))
-	if !rep.WouldGate {
-		t.Fatal("precondition: an unattached surface must be would-gate")
+	if !rep.WouldGate || rep.Uncovered != 1 {
+		t.Fatalf("precondition: an unattached surface must set Uncovered=1 and WouldGate=true; got %+v", rep)
 	}
-	if rep.DidGate {
-		t.Fatal("OBSERVE-ONLY VIOLATION: the proof reported that it actually withheld " +
-			"something — this phase must never gate")
+	rep.LogArmCoverage("post-attach", 7)
+	out := buf.String()
+	for _, forbidden := range []string{"did_gate=false", "NOT gated in this build"} {
+		if strings.Contains(out, forbidden) {
+			t.Fatalf("arm-coverage log emitted obsolete false observe-only claim %q:\n%s", forbidden, out)
+		}
+	}
+	for _, want := range []string{"gate_owner=daemon-apply-tail", "would_gate=true", "daemon apply-tail coverage gate (#7191) disarms forwarding"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("arm-coverage log missing %q:\n%s", want, out)
+		}
 	}
 }
 
