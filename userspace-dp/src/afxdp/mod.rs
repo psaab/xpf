@@ -933,6 +933,9 @@ mod tests_learned_route_asymmetry_19187;
 #[path = "tests_mpls_alt_builders_19972.rs"]
 mod tests_mpls_alt_builders_19972;
 #[cfg(test)]
+#[path = "tests_irb_retry_bvi_20159.rs"]
+mod tests_irb_retry_bvi_20159;
+#[cfg(test)]
 #[path = "tests_demotion_window_fib_18637.rs"]
 mod tests_demotion_window_fib_18637;
 #[cfg(test)]

@@ -94,3 +94,69 @@ pub(super) fn dispatch_retry_mpls_labelled(
     binding.tx_pipeline.pending_fill_frames.push_back(pkt.addr);
     enqueued
 }
+
+/// #20159: L3 -> IRB/BVI egress bridging on deferred neighbor replay.
+/// Mirrors `tx/dispatch/mod.rs` before generic `target_index` lookup so
+/// virtual `irb.<unit>` egress bridges onto its member port(s) instead of
+/// dropping as `missing_egress_binding`. `dispatch_l3_to_bvi_forward`
+/// unconditionally recycles `pkt.addr`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#20159: bridges retry_pending_neigh state into dispatch_l3_to_bvi_forward"
+)]
+pub(super) fn dispatch_retry_bvi(
+    left: &mut [BindingWorker],
+    binding: &mut BindingWorker,
+    right: &mut [BindingWorker],
+    ingress_umem: &UmemAreaHandle,
+    ingress_queue: u32,
+    pkt: PendingNeighPacket,
+    decision: SessionDecision,
+    cos_queue_id: Option<u8>,
+    dscp_rewrite: Option<u8>,
+    expected_ports: Option<(u16, u16)>,
+    retry_overlap_admissions: &mut Option<Box<crate::fragment_overlap::OverlapAdmissionTokens>>,
+    now_ns: u64,
+    forwarding: &ForwardingState,
+    dynamic_neighbors: &Arc<ShardedNeighborMap>,
+    counters: &mut BatchCounters,
+    recent_exceptions: &Arc<Mutex<ExceptionEventRing>>,
+) {
+    let ingress_ident = binding.identity();
+    let mut bvi_request = PendingForwardRequest {
+        target_ifindex: decision.resolution.egress_ifindex,
+        target_binding_index: None,
+        ingress_queue_id: ingress_queue,
+        desc: pkt.desc,
+        frame: PendingForwardFrame::Live,
+        meta: pkt.meta.into(),
+        decision,
+        apply_nat_on_fabric: false,
+        expected_ports,
+        flow_key: pkt.flow_key,
+        nat64_reverse: None,
+        overlap_admissions: None,
+        cos_queue_id,
+        dscp_rewrite,
+        cos_tx_selection_resolved: true,
+    };
+    let enqueued = crate::afxdp::poll_descriptor::l2_bridge::dispatch_l3_to_bvi_forward(
+        left,
+        binding,
+        right,
+        ingress_umem,
+        &mut bvi_request,
+        pkt.addr,
+        now_ns,
+        forwarding,
+        &ingress_ident,
+        recent_exceptions,
+        Some(dynamic_neighbors),
+    );
+    if enqueued {
+        if let Some(mut admissions) = retry_overlap_admissions.take() {
+            admissions.commit();
+        }
+        counters.touched = true;
+    }
+}

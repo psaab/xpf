@@ -955,6 +955,36 @@ pub(super) fn retry_pending_neigh(
             binding.tx_pipeline.pending_fill_frames.push_back(pkt.addr);
             continue;
         }
+        // #20159: L3 -> IRB/BVI egress bridging on deferred neighbor replay.
+        // Mirror the immediate dispatcher before generic `target_index` lookup
+        // because virtual `irb.<unit>` has no AF_XDP binding.
+        if forwarding.l2.has_bridge_domains
+            && forwarding
+                .l2
+                .bvi_by_ifindex
+                .contains_key(&decision.resolution.egress_ifindex)
+        {
+            let ingress_area = UmemAreaHandle::from_umem(&ingress_umem);
+            retry_ext::dispatch_retry_bvi(
+                left,
+                binding,
+                right,
+                &ingress_area,
+                ingress_queue,
+                pkt,
+                decision,
+                cos.queue_id,
+                cos.dscp_rewrite,
+                expected_ports,
+                &mut retry_overlap_admissions_10659,
+                now_ns,
+                forwarding,
+                dynamic_neighbors,
+                counters,
+                recent_exceptions,
+            );
+            continue;
+        }
         let target_ifindex = if decision.resolution.tx_ifindex > 0 {
             decision.resolution.tx_ifindex
         } else {

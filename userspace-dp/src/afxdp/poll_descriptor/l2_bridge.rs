@@ -614,8 +614,9 @@ pub(in crate::afxdp) fn dispatch_l3_to_bvi_forward(
     ingress_ident: &BindingIdentity,
     recent_exceptions: &Arc<Mutex<ExceptionEventRing>>,
     dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
-) {
+) -> bool {
     let now_secs = now_ns / 1_000_000_000;
+    let mut enqueued = false;
     let (owned_buf, borrowed_slice) =
         resolve_l3_to_bvi_frame(ingress_area, request, forwarding, dynamic_neighbors);
     let routed_slice = owned_buf.as_ref().map(|b| b.as_slice()).or(borrowed_slice);
@@ -639,7 +640,7 @@ pub(in crate::afxdp) fn dispatch_l3_to_bvi_forward(
                     bytes,
                     now_ns,
                 );
-                let _ = enqueue_l2_tx_target_split(
+                enqueued = enqueue_l2_tx_target_split(
                     left,
                     ingress_binding.ifindex,
                     &mut ingress_binding.tx_pipeline,
@@ -668,6 +669,7 @@ pub(in crate::afxdp) fn dispatch_l3_to_bvi_forward(
                     &ha_check,
                 ) {
                     Ok(()) => {
+                        enqueued = true;
                         crate::afxdp::capture::capture_bvi_out(
                             ingress_binding.telemetry.observability.as_deref(),
                             ingress_binding.worker_id,
@@ -743,6 +745,7 @@ pub(in crate::afxdp) fn dispatch_l3_to_bvi_forward(
                     }
                 }
                 if any_sent || any_vxlan_sent {
+                    enqueued = true;
                     crate::afxdp::capture::capture_bvi_out(
                         ingress_binding.telemetry.observability.as_deref(),
                         ingress_binding.worker_id,
@@ -793,6 +796,7 @@ pub(in crate::afxdp) fn dispatch_l3_to_bvi_forward(
     if ingress_binding.tx_pipeline.pending_fill_frames.len() >= FILL_BATCH_SIZE {
         let _ = drain_pending_fill(ingress_binding, now_ns);
     }
+    enqueued
 }
 
 #[cfg(test)]
