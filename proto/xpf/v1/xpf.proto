@@ -688,6 +688,12 @@ message SessionEntry {
   // pre-#16697 peer; renderers then treat ha_active as unknown rather than
   // guessing Backup. ha_active is retained for compatibility.
   string ha_state = 31;
+  // #20368: resolved dataplane app_id and authoritative L7 application
+  // category computed server-side from (cfg, application, app_id) so remote
+  // CLI and peer session views never misclassify L4 apps named like built-in
+  // DPI protocols (ssh/dns/http) or lose custom L7 categories.
+  uint32 app_id = 32;
+  string application_category = 33;
 }
 
 message GetSessionSummaryRequest {

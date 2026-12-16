@@ -290,7 +290,7 @@ func (s *Server) getSessionsCursor(ctx context.Context, req *pb.GetSessionsReque
 			se := sessionEntryV4(key, val, now, filter.zoneNames, filter.policyNames, filter.zoneIfaces, filter.egressIfaces, true)
 			s.stampSessionHAState(se, val.IngressZone, val.EgressZone, filter.zoneNames)
 			if !noEnrich {
-				se.Application = appid.ResolveSessionNameWithIndex(filter.appNames, filter.cfg, filter.appFallback, key.Protocol, ntohs(key.SrcPort), ntohs(key.DstPort), val.AppID)
+				filter.stampSessionAppFields(se, key.Protocol, ntohs(key.SrcPort), ntohs(key.DstPort), val.AppID)
 			}
 			all = append(all, se)
 			lastV4Key = key
@@ -351,7 +351,7 @@ func (s *Server) getSessionsCursor(ctx context.Context, req *pb.GetSessionsReque
 			se := sessionEntryV6(key, val, now, filter.zoneNames, filter.policyNames, filter.zoneIfaces, filter.egressIfaces, true)
 			s.stampSessionHAState(se, val.IngressZone, val.EgressZone, filter.zoneNames)
 			if !noEnrich {
-				se.Application = appid.ResolveSessionNameWithIndex(filter.appNames, filter.cfg, filter.appFallback, key.Protocol, ntohs(key.SrcPort), ntohs(key.DstPort), val.AppID)
+				filter.stampSessionAppFields(se, key.Protocol, ntohs(key.SrcPort), ntohs(key.DstPort), val.AppID)
 			}
 			all = append(all, se)
 			lastV6Key = key
@@ -524,6 +524,7 @@ type sessionFilter struct {
 	untaggedUnitZeroKeys map[sessionEgressKey]struct{}
 	policyNames          map[uint32]string
 	appNames             map[config.AssignedAppID]string
+	appCategories        map[config.AssignedAppID]string
 	hasFilters           bool // true if any filter narrows results
 }
 
@@ -1022,7 +1023,7 @@ func (s *Server) getSessionsLegacy(ctx context.Context, req *pb.GetSessionsReque
 			se := sessionEntryV4(key, val, now, filter.zoneNames, filter.policyNames, filter.zoneIfaces, filter.egressIfaces, true)
 			s.stampSessionHAState(se, val.IngressZone, val.EgressZone, filter.zoneNames)
 			if !noEnrich {
-				se.Application = appid.ResolveSessionNameWithIndex(filter.appNames, filter.cfg, filter.appFallback, key.Protocol, ntohs(key.SrcPort), ntohs(key.DstPort), val.AppID)
+				filter.stampSessionAppFields(se, key.Protocol, ntohs(key.SrcPort), ntohs(key.DstPort), val.AppID)
 			}
 			all = append(all, se)
 		}
@@ -1051,7 +1052,7 @@ func (s *Server) getSessionsLegacy(ctx context.Context, req *pb.GetSessionsReque
 			se := sessionEntryV6(key, val, now, filter.zoneNames, filter.policyNames, filter.zoneIfaces, filter.egressIfaces, true)
 			s.stampSessionHAState(se, val.IngressZone, val.EgressZone, filter.zoneNames)
 			if !noEnrich {
-				se.Application = appid.ResolveSessionNameWithIndex(filter.appNames, filter.cfg, filter.appFallback, key.Protocol, ntohs(key.SrcPort), ntohs(key.DstPort), val.AppID)
+				filter.stampSessionAppFields(se, key.Protocol, ntohs(key.SrcPort), ntohs(key.DstPort), val.AppID)
 			}
 			all = append(all, se)
 		}

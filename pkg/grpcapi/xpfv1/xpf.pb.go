@@ -4326,9 +4326,15 @@ type SessionEntry struct {
 	// (ownership unresolvable — no RETH owner or unknown RG). Empty from a
 	// pre-#16697 peer; renderers then treat ha_active as unknown rather than
 	// guessing Backup. ha_active is retained for compatibility.
-	HaState       string `protobuf:"bytes,31,opt,name=ha_state,json=haState,proto3" json:"ha_state,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	HaState string `protobuf:"bytes,31,opt,name=ha_state,json=haState,proto3" json:"ha_state,omitempty"`
+	// #20368: resolved dataplane app_id and authoritative L7 application
+	// category computed server-side from (cfg, application, app_id) so remote
+	// CLI and peer session views never misclassify L4 apps named like built-in
+	// DPI protocols (ssh/dns/http) or lose custom L7 categories.
+	AppId               uint32 `protobuf:"varint,32,opt,name=app_id,json=appId,proto3" json:"app_id,omitempty"`
+	ApplicationCategory string `protobuf:"bytes,33,opt,name=application_category,json=applicationCategory,proto3" json:"application_category,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *SessionEntry) Reset() {
@@ -4574,6 +4580,20 @@ func (x *SessionEntry) GetOrigin() string {
 func (x *SessionEntry) GetHaState() string {
 	if x != nil {
 		return x.HaState
+	}
+	return ""
+}
+
+func (x *SessionEntry) GetAppId() uint32 {
+	if x != nil {
+		return x.AppId
+	}
+	return 0
+}
+
+func (x *SessionEntry) GetApplicationCategory() string {
+	if x != nil {
+		return x.ApplicationCategory
 	}
 	return ""
 }
@@ -11396,7 +11416,7 @@ const file_xpf_proto_rawDesc = "" +
 	"\n" +
 	"peer_error\x18\t \x01(\tR\tpeerError\x12#\n" +
 	"\rtotal_omitted\x18\n" +
-	" \x01(\bR\ftotalOmitted\"\xf0\a\n" +
+	" \x01(\bR\ftotalOmitted\"\xba\b\n" +
 	"\fSessionEntry\x12\x19\n" +
 	"\bsrc_addr\x18\x01 \x01(\tR\asrcAddr\x12\x19\n" +
 	"\bdst_addr\x18\x02 \x01(\tR\adstAddr\x12\x19\n" +
@@ -11439,7 +11459,9 @@ const file_xpf_proto_rawDesc = "" +
 	"natDstPort\x12\x1b\n" +
 	"\tha_active\x18\x1d \x01(\bR\bhaActive\x12\x16\n" +
 	"\x06origin\x18\x1e \x01(\tR\x06origin\x12\x19\n" +
-	"\bha_state\x18\x1f \x01(\tR\ahaState\"\x9d\x03\n" +
+	"\bha_state\x18\x1f \x01(\tR\ahaState\x12\x15\n" +
+	"\x06app_id\x18  \x01(\rR\x05appId\x121\n" +
+	"\x14application_category\x18! \x01(\tR\x13applicationCategory\"\x9d\x03\n" +
 	"\x18GetSessionSummaryRequest\x12!\n" +
 	"\finclude_peer\x18\x01 \x01(\bR\vincludePeer\x12\x12\n" +
 	"\x04zone\x18\x02 \x01(\rR\x04zone\x12\x1a\n" +

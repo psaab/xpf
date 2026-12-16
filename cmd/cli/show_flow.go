@@ -2,11 +2,13 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
 	"github.com/psaab/xpf/pkg/appid"
 	"github.com/psaab/xpf/pkg/cliterm"
+	"github.com/psaab/xpf/pkg/config"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
 	"github.com/psaab/xpf/pkg/termsafe"
 )
@@ -371,17 +373,31 @@ func printSessionEntries(resp *pb.GetSessionsResponse, brief bool) {
 		fmt.Printf("  Out: %s/%d --> %s/%d;%s, Conn Tag: 0x0, If: %s, Zone: %s, Pkts: %d, Bytes: %d,\n",
 			outSrcAddr, outSrcPort, outDstAddr, outDstPort,
 			se.Protocol, outIf, outZone, se.RevPackets, se.RevBytes)
-		if se.Application != "" {
-			safeApp := termsafe.SanitizeForDisplay(se.Application)
-			if cat := appid.CategoryForApp(nil, se.Application, 0); cat != "" {
-				fmt.Printf("  Application: %s (Category: %s)\n", safeApp, termsafe.SanitizeForDisplay(cat))
-			} else {
-				fmt.Printf("  Application: %s\n", safeApp)
-			}
+		if line := formatRemoteSessionApplicationLine(se); line != "" {
+			fmt.Print(line)
 		}
 		fmt.Println()
 	}
 	printSessionFooter(resp)
+}
+
+// formatRemoteSessionApplicationLine formats the detailed remote flow session
+// Application line using the server-authoritative ApplicationCategory (with
+// non-zero AppId fallback for mixed-version servers), avoiding appID=0
+// name-based fallback that misclassifies L4 apps named ssh/dns/http (#20368).
+func formatRemoteSessionApplicationLine(se *pb.SessionEntry) string {
+	if se == nil || se.Application == "" {
+		return ""
+	}
+	safeApp := termsafe.SanitizeForDisplay(se.Application)
+	cat := se.GetApplicationCategory()
+	if cat == "" && se.GetAppId() != 0 && se.GetAppId() <= math.MaxUint16 {
+		cat = appid.CategoryForApp(nil, se.Application, config.AssignedAppID(se.GetAppId()))
+	}
+	if cat != "" {
+		return fmt.Sprintf("  Application: %s (Category: %s)\n", safeApp, termsafe.SanitizeForDisplay(cat))
+	}
+	return fmt.Sprintf("  Application: %s\n", safeApp)
 }
 
 // maxSessionLimit mirrors the daemon's hard ceiling in
