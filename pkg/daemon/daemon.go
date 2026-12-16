@@ -2066,11 +2066,13 @@ type Daemon struct {
 	// reconciliation (ProtoDHCPv6PD-stamped IPv6 router addresses on
 	// update-router-advertisement netdevs). Lock order: applySem ->
 	// raReconcileMu -> pdAddrReconcileMu -> {dhcp.mu, rgStatesMu}.
-	pdAddrReconcileMu sync.Mutex
-	pdAddrActive      atomic.Bool
-	pdAddrBootCleaned atomic.Bool
-	pdAddrDirty       atomic.Bool // #19761: true while latest reconcileDHCPv6PDAddresses returned converged=false
-	raApplyFn         func([]*config.RAInterfaceConfig) error
+	pdAddrReconcileMu       sync.Mutex
+	pdAddrActive            atomic.Bool
+	pdAddrBootCleaned       atomic.Bool
+	pdAddrDirty             atomic.Bool   // #19761: true while latest reconcileDHCPv6PDAddresses returned converged=false
+	pdHostInboundSeq        atomic.Uint64 // #20001: incremented whenever reconcileDHCPv6PDAddresses adds/removes a PD LAN address
+	pdHostInboundAppliedSeq atomic.Uint64 // #20001: highest pdHostInboundSeq covered by a successful applyHostInboundFilter
+	raApplyFn               func([]*config.RAInterfaceConfig) error
 	// raStatusFn supplies live sender source addresses so ownership changes can
 	// silently stop a sender even after its RA config was removed. Nil means
 	// use d.ra.Status.

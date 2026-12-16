@@ -1088,7 +1088,7 @@ func mergeHostInboundAddressLists(first, second []string) []string {
 	return out
 }
 
-func (d *Daemon) applyHostInboundFilterWithOverlay(cfg *config.Config, overlay *xnft.HostInputFenceOverlay) error {
+func (d *Daemon) applyHostInboundFilterWithOverlay(cfg *config.Config, overlay *xnft.HostInputFenceOverlay) (retErr error) {
 	// #14969: a superseded abandoned closeout owner abstains before
 	// rendering/installing stale host-inbound state (see applyLo0Filter).
 	if seamErr := checkHostAuthSeam14969(); seamErr != nil {
@@ -1102,6 +1102,17 @@ func (d *Daemon) applyHostInboundFilterWithOverlay(cfg *config.Config, overlay *
 	if err := d.requireEarlyInputProtectionPreApply(cfg); err != nil {
 		return err
 	}
+
+	// #20001: sample pdHostInboundSeq BEFORE taking the kernel address snapshot
+	// below so a concurrent PD address install during this apply stays pending
+	// for a follow-up rebuild, while any change already present in snaps1 is
+	// discharged when this apply returns nil.
+	pdSeq := d.pdHostInboundSeq.Load()
+	defer func() {
+		if retErr == nil {
+			d.markPDHostInboundApplied(pdSeq)
+		}
+	}()
 
 	// #10751 R4-2: ONE address snapshot feeds the install inputs (views,
 	// unzoned, fence scope) AND the handoff checks below. Sampling piecemeal

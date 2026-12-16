@@ -47,6 +47,17 @@ import (
 // The digest is updated only on a successful apply, so a transient apply error
 // is retried on the next pass rather than being latched as converged.
 func (d *Daemon) reconcileClusterRAServices(reason string) {
+	d.reconcileClusterRAServicesLocked(reason)
+	// #20001: rebuild xpf_hostinbound OUTSIDE raReconcileMu/pdAddrReconcileMu
+	// (obeying lock order applySem -> raReconcileMu -> pdAddrReconcileMu)
+	// whenever PD LAN addresses changed on promotion/demotion or a prior
+	// rebuild failed and left debt pending.
+	if d.pdHostInboundNeedsRefresh() {
+		d.reconcilePDHostInbound(reason)
+	}
+}
+
+func (d *Daemon) reconcileClusterRAServicesLocked(reason string) {
 	d.raReconcileMu.Lock()
 	defer d.raReconcileMu.Unlock()
 	// #17693: a retained refused rollback target is not authorized to publish
@@ -191,6 +202,18 @@ func (d *Daemon) syncStandaloneRAHash(desired []*config.RAInterfaceConfig) {
 // health report; a digest match can coexist with an asynchronous sender failure,
 // which raDeadSenderReassertLoop owns (#6793).
 func (d *Daemon) reconcileStandaloneRAServices(reason string) bool {
+	converged := d.reconcileStandaloneRAServicesLocked(reason)
+	// #20001: rebuild xpf_hostinbound outside raReconcileMu whenever a
+	// standalone PD renew/reconcile added or removed a PD LAN address.
+	if d.pdHostInboundNeedsRefresh() {
+		if !d.reconcilePDHostInbound(reason) {
+			return false
+		}
+	}
+	return converged
+}
+
+func (d *Daemon) reconcileStandaloneRAServicesLocked(reason string) bool {
 	d.raReconcileMu.Lock()
 	defer d.raReconcileMu.Unlock()
 	if d.store == nil {
@@ -369,9 +392,14 @@ func (d *Daemon) reassertDeadRASendersOnce(ctx context.Context) {
 		// Cluster mode owns RA through the digest-gated reconcile; drive THAT
 		// rather than applying a standalone desired set here, or the two owners
 		// would disagree about which RGs this node advertises for.
+		// Caller already holds applySem: invoke the locked helper and
+		// reconcilePDHostInboundHeld directly so we never re-acquire applySem (#20001).
 		slog.Info("ra: re-driving the cluster reconcile for a dead sender",
 			"interfaces", dead)
-		d.reconcileClusterRAServices("dead-sender-reassert")
+		d.reconcileClusterRAServicesLocked("dead-sender-reassert")
+		if d.pdHostInboundNeedsRefresh() {
+			d.reconcilePDHostInboundHeld(cfg, "dead-sender-reassert")
+		}
 		return
 	}
 	raConfigs := d.buildRAConfigs(cfg)
@@ -463,7 +491,16 @@ func (d *Daemon) reconcileStandaloneRAOnce(ctx context.Context) bool {
 		return ctx.Err() != nil
 	}
 	defer permit.Release()
-	return d.reconcileStandaloneRAServices("pd-renewal")
+	// Caller already holds applySem: invoke reconcileStandaloneRAServicesLocked
+	// and reconcilePDHostInboundHeld directly so we never self-deadlock on
+	// applySem (#20001).
+	converged := d.reconcileStandaloneRAServicesLocked("pd-renewal")
+	if d.pdHostInboundNeedsRefresh() && d.store != nil {
+		if cfg := d.store.ActiveConfig(); cfg != nil && !d.reconcilePDHostInboundHeld(cfg, "pd-renewal") {
+			return false
+		}
+	}
+	return converged
 }
 
 // desiredClusterRA returns the desired cluster RA set: buildRAConfigs entries

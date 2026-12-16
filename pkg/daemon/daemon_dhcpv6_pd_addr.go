@@ -660,8 +660,86 @@ func (d *Daemon) reconcileDHCPv6PDAddresses(cfg *config.Config) (converged bool)
 
 	d.pdAddrActive.Store(len(desired) > 0 || remainingStamped > 0)
 	d.pdAddrDirty.Store(!converged)
+	if len(changedNetdevs) > 0 {
+		// #20001: any added or removed PD LAN address changes the set of local
+		// destination addresses covered by inet xpf_hostinbound. Record the
+		// change so callers outside applySem/raReconcileMu rebuild host-inbound
+		// rules from a fresh kernel snapshot and retry on failure.
+		d.pdHostInboundSeq.Add(1)
+	}
 	d.queueDHCPv6PDSnapshotRefresh(cfg, changedNetdevs)
 	return converged
+}
+
+// pdHostInboundNeedsRefresh reports whether a PD LAN address change has not
+// yet been covered by a subsequent successful applyHostInboundFilter (#20001).
+func (d *Daemon) pdHostInboundNeedsRefresh() bool {
+	if d == nil {
+		return false
+	}
+	return d.pdHostInboundSeq.Load() > d.pdHostInboundAppliedSeq.Load()
+}
+
+// markPDHostInboundApplied advances pdHostInboundAppliedSeq monotonically to
+// seq after applyHostInboundFilterWithOverlay succeeds (#20001).
+func (d *Daemon) markPDHostInboundApplied(seq uint64) {
+	if d == nil || seq == 0 {
+		return
+	}
+	for {
+		cur := d.pdHostInboundAppliedSeq.Load()
+		if cur >= seq {
+			return
+		}
+		if d.pdHostInboundAppliedSeq.CompareAndSwap(cur, seq) {
+			return
+		}
+	}
+}
+
+// reconcilePDHostInboundHeld rebuilds inet xpf_hostinbound when
+// reconcileDHCPv6PDAddresses added or removed a PD LAN address (#20001).
+// Callers MUST already hold applySem and MUST NOT hold raReconcileMu or
+// pdAddrReconcileMu (lock order: applySem -> raReconcileMu -> pdAddrReconcileMu).
+func (d *Daemon) reconcilePDHostInboundHeld(cfg *config.Config, reason string) bool {
+	if d == nil || cfg == nil || d.opts.NoDataplane {
+		return true
+	}
+	if !d.pdHostInboundNeedsRefresh() {
+		return true
+	}
+	beginHostAuthAuthority14969()
+	if err := d.applyHostInboundFilter(cfg); err != nil {
+		slog.Warn("dhcpv6-pd: failed to rebuild host-inbound filter after PD LAN address change; will retry",
+			"reason", reason, "err", err)
+		return false
+	}
+	return true
+}
+
+// reconcilePDHostInbound rebuilds inet xpf_hostinbound under applySem whenever
+// reconcileDHCPv6PDAddresses added or removed a PD LAN address outside an
+// applySem-held path (e.g. HA RG promotion or periodic cluster RA reconcile,
+// #20001). Callers MUST NOT hold applySem, raReconcileMu, or pdAddrReconcileMu.
+func (d *Daemon) reconcilePDHostInbound(reason string) bool {
+	if d == nil || d.store == nil || d.opts.NoDataplane || !d.hasApplyLock() {
+		return true
+	}
+	if !d.pdHostInboundNeedsRefresh() {
+		return true
+	}
+	permit, ok := d.acquireApplyForBackground(d.applyCancelCtx(), applyBgOpts{
+		who:             "reconcilePDHostInbound",
+		retestFence:     true,
+		retestBootstrap: true,
+		retestReset:     true,
+		retestCtx:       true,
+	})
+	if !ok {
+		return false
+	}
+	defer permit.Release()
+	return d.reconcilePDHostInboundHeld(d.store.ActiveConfig(), reason)
 }
 
 // removeDHCPv6PDAddressesForRG removes any ProtoDHCPv6PD-stamped IPv6 addresses

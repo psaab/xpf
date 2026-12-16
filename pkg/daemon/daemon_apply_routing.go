@@ -84,8 +84,12 @@ func (d *Daemon) applyServicesReconcile(cfg *config.Config) (error, error) {
 	// CURRENTLY the active owner for — owner-gated + serialized so a commit
 	// racing a demotion can't re-arm RA on a now-inactive node. Hash-gated:
 	// a no-op when the effective RA set for the owned RGs did not change.
+	// #20001: applyServicesReconcile already holds applySem and the commit
+	// tail (daemon_apply_tail.go) runs applyHostInboundFilter(cfg) under this
+	// same permit, so call reconcileClusterRAServicesLocked directly here to
+	// avoid re-acquiring applySem or duplicating the nft host-inbound install.
 	if isCluster {
-		d.reconcileClusterRAServices("commit")
+		d.reconcileClusterRAServicesLocked("commit")
 	}
 
 	// 6. Apply IPsec config
