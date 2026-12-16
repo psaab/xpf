@@ -58,6 +58,7 @@ func (d *Daemon) transitGateWatch(refreshWake chan string) nlWatch[netlink.LinkU
 		d.reassertTransitGate("link-subscribe")
 		d.queueInterfaceLinkSnapshotResync(refreshWake)
 		d.rssKeyReapplier().QueueResync()
+		d.resyncForwardingLinkHealth()
 	}
 	return nlWatch[netlink.LinkUpdate]{
 		Name:           "transit-gate-link",

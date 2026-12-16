@@ -154,7 +154,7 @@ func (d *Daemon) reconcileBMPAndForwarding(cfg *config.Config) {
 	if err := mgr.ApplyConfig(prog); err != nil {
 		slog.Warn("forwarding groups reconcile failed", "err", err)
 	} else if len(prog.Groups) > 0 {
-		d.syncForwardingLinkHealth(mgr)
+		d.syncForwardingLinkHealthWithConfig(mgr, cfg)
 	}
 
 	d.bmpReconcileMu.Lock()
@@ -282,9 +282,20 @@ func (d *Daemon) reconcileBMPAndForwarding(cfg *config.Config) {
 	slog.Info("bmp receiver listening", "listen", srv.Addr().String(), "table", tbl)
 }
 
+func (d *Daemon) forwardingActiveConfig() *config.Config {
+	if d == nil || d.store == nil {
+		return nil
+	}
+	return d.store.ActiveConfig()
+}
+
 // syncForwardingLinkHealth seeds member link-up state from the kernel netlink
 // link table for all currently configured forwarding group member interfaces.
 func (d *Daemon) syncForwardingLinkHealth(mgr *forwarding.Manager) {
+	d.syncForwardingLinkHealthWithConfig(mgr, d.forwardingActiveConfig())
+}
+
+func (d *Daemon) syncForwardingLinkHealthWithConfig(mgr *forwarding.Manager, cfg *config.Config) {
 	if mgr == nil {
 		return
 	}
@@ -306,9 +317,22 @@ func (d *Daemon) syncForwardingLinkHealth(mgr *forwarding.Manager) {
 		}
 	}
 	for _, mIface := range mgr.MemberInterfaces() {
-		if up, ok := matchKernelLinkHealth(mIface, byName); ok {
+		if up, ok := matchKernelLinkHealth(cfg, mIface, byName); ok {
 			mgr.SetLinkHealth(mIface, up)
+		} else {
+			// Treat an interface absent from the kernel link census as down
+			// so a dropped RTM_DELLINK never leaves a vanished member live (#20169).
+			mgr.SetLinkHealth(mIface, false)
 		}
+	}
+}
+
+func (d *Daemon) resyncForwardingLinkHealth() {
+	if d == nil {
+		return
+	}
+	if mgr := d.fwdMgr.Load(); mgr != nil {
+		d.syncForwardingLinkHealth(mgr)
 	}
 }
 
@@ -327,15 +351,21 @@ func (d *Daemon) updateForwardingLinkHealth(update netlink.LinkUpdate) {
 	if attrs == nil || attrs.Name == "" || attrs.Name == "lo" {
 		return
 	}
+	cfg := d.forwardingActiveConfig()
 	up := update.Header.Type != unix.RTM_DELLINK && linkOperUp(attrs)
 	for _, mIface := range mgr.MemberInterfaces() {
-		if memberIfaceMatchesLinux(mIface, attrs.Name) {
+		if memberIfaceMatchesLinux(cfg, mIface, attrs.Name) {
 			mgr.SetLinkHealth(mIface, up)
 		}
 	}
 }
 
-func memberIfaceMatchesLinux(memberIface, linuxName string) bool {
+func memberIfaceMatchesLinux(cfg *config.Config, memberIface, linuxName string) bool {
+	if cfg != nil {
+		if resolved := cfg.ResolveKernelIfName(memberIface); resolved != "" && resolved == linuxName {
+			return true
+		}
+	}
 	if memberIface == linuxName {
 		return true
 	}
@@ -352,7 +382,14 @@ func memberIfaceMatchesLinux(memberIface, linuxName string) bool {
 	return false
 }
 
-func matchKernelLinkHealth(memberIface string, byName map[string]bool) (bool, bool) {
+func matchKernelLinkHealth(cfg *config.Config, memberIface string, byName map[string]bool) (bool, bool) {
+	if cfg != nil {
+		if resolved := cfg.ResolveKernelIfName(memberIface); resolved != "" {
+			if up, ok := byName[resolved]; ok {
+				return up, true
+			}
+		}
+	}
 	if up, ok := byName[memberIface]; ok {
 		return up, true
 	}
