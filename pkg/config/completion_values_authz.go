@@ -362,7 +362,7 @@ func ProvideValuesAuthorized(
 		return nil
 	}
 	if !restricted {
-		return ProvideValues(cfg, hint, path, catalogueSuppressed)
+		return provideValuesWithFilter(cfg, hint, path, catalogueSuppressed, nil, nil)
 	}
 	if hint == ValueHintNone {
 		return nil
@@ -411,6 +411,23 @@ func ProvideValuesAuthorized(
 		return rootsAllowed() && ConfigCursorCandidateAllowed(rules, path, name)
 	}
 
+	return provideValuesWithFilter(cfg, hint, path, catalogueSuppressed, candAllowed, builtinAllowed)
+}
+
+// provideValuesWithFilter is the single canonical live-value completion switch
+// shared by ProvideValues (candAllowed == nil, builtinAllowed == nil) and
+// ProvideValuesAuthorized (#16160, #19371, #20327).
+func provideValuesWithFilter(
+	cfg *Config,
+	hint ValueHint,
+	path []string,
+	catalogueSuppressed bool,
+	candAllowed func(name string, owningPaths []string) bool,
+	builtinAllowed func(name string) bool,
+) []SchemaCompletion {
+	if cfg == nil {
+		return nil
+	}
 	switch hint {
 	case ValueHintZoneName:
 		var out []SchemaCompletion
@@ -418,7 +435,7 @@ func ProvideValuesAuthorized(
 			if zone == nil {
 				continue
 			}
-			if !candAllowed(name, []string{ZoneConfigPath(cfg, name)}) {
+			if candAllowed != nil && !candAllowed(name, []string{ZoneConfigPath(cfg, name)}) {
 				continue
 			}
 			desc := zone.Description
@@ -437,14 +454,14 @@ func ProvideValuesAuthorized(
 	case ValueHintPoolName:
 		var out []SchemaCompletion
 		for name := range cfg.Security.NAT.SourcePools {
-			if !candAllowed(name, []string{"security nat source pool " + name}) {
+			if candAllowed != nil && !candAllowed(name, []string{"security nat source pool " + name}) {
 				continue
 			}
 			out = append(out, SchemaCompletion{Name: name, Desc: "source pool"})
 		}
 		if cfg.Security.NAT.Destination != nil {
 			for name := range cfg.Security.NAT.Destination.Pools {
-				if !candAllowed(name, []string{"security nat destination pool " + name}) {
+				if candAllowed != nil && !candAllowed(name, []string{"security nat destination pool " + name}) {
 					continue
 				}
 				out = append(out, SchemaCompletion{Name: name, Desc: "destination pool"})
@@ -454,7 +471,7 @@ func ProvideValuesAuthorized(
 	case ValueHintScreenProfile:
 		var out []SchemaCompletion
 		for name := range cfg.Security.Screen {
-			if !candAllowed(name, []string{"security screen ids-option " + name}) {
+			if candAllowed != nil && !candAllowed(name, []string{"security screen ids-option " + name}) {
 				continue
 			}
 			out = append(out, SchemaCompletion{Name: name, Desc: "screen profile"})
@@ -463,7 +480,7 @@ func ProvideValuesAuthorized(
 	case ValueHintStreamName:
 		var out []SchemaCompletion
 		for name := range cfg.Security.Log.Streams {
-			if !candAllowed(name, []string{"security log stream " + name}) {
+			if candAllowed != nil && !candAllowed(name, []string{"security log stream " + name}) {
 				continue
 			}
 			out = append(out, SchemaCompletion{Name: name, Desc: "log stream"})
@@ -475,7 +492,7 @@ func ProvideValuesAuthorized(
 			if iface == nil {
 				continue
 			}
-			if !candAllowed(name, InterfaceConfigPaths(cfg, name)) {
+			if candAllowed != nil && !candAllowed(name, InterfaceConfigPaths(cfg, name)) {
 				continue
 			}
 			desc := iface.Description
@@ -492,7 +509,7 @@ func ProvideValuesAuthorized(
 			{Name: "any-ipv4", Desc: "Any IPv4 address"},
 			{Name: "any-ipv6", Desc: "Any IPv6 address"},
 		} {
-			if builtinAllowed(lit.Name) {
+			if builtinAllowed == nil || builtinAllowed(lit.Name) {
 				out = append(out, lit)
 			}
 		}
@@ -508,8 +525,8 @@ func ProvideValuesAuthorized(
 	return nil
 }
 
-// provideAuthorizedAddressBookValues returns authorized address and address-set
-// candidates from cfg.Security.AddressBook.
+// provideAuthorizedAddressBookValues returns address and address-set
+// candidates from cfg.Security.AddressBook, filtered by candAllowed when non-nil.
 func provideAuthorizedAddressBookValues(
 	cfg *Config,
 	candAllowed func(name string, owningPaths []string) bool,
@@ -522,7 +539,7 @@ func provideAuthorizedAddressBookValues(
 		if addr == nil {
 			continue
 		}
-		if !candAllowed(addr.Name, AddressBookEntryConfigPaths(cfg, addr.Name, "address")) {
+		if candAllowed != nil && !candAllowed(addr.Name, AddressBookEntryConfigPaths(cfg, addr.Name, "address")) {
 			continue
 		}
 		out = append(out, SchemaCompletion{Name: addr.Name, Desc: addr.Value})
@@ -531,7 +548,7 @@ func provideAuthorizedAddressBookValues(
 		if as == nil {
 			continue
 		}
-		if !candAllowed(as.Name, AddressBookEntryConfigPaths(cfg, as.Name, "address-set")) {
+		if candAllowed != nil && !candAllowed(as.Name, AddressBookEntryConfigPaths(cfg, as.Name, "address-set")) {
 			continue
 		}
 		out = append(out, SchemaCompletion{Name: as.Name, Desc: "address-set"})
@@ -539,10 +556,11 @@ func provideAuthorizedAddressBookValues(
 	return out
 }
 
-// provideAuthorizedAppValues returns authorized application, application-set,
-// and predefined catalogue candidates. Configured names (across both
-// Applications and ApplicationSets) are tracked in a single unified set so a
-// denied custom override is never re-emitted via either predefined catalogue.
+// provideAuthorizedAppValues returns application, application-set, and
+// predefined catalogue candidates, filtered by candAllowed/builtinAllowed when
+// non-nil. Configured names (across both Applications and ApplicationSets) are
+// tracked in a single unified set so a custom override shadows either
+// predefined catalogue entry consistently.
 func provideAuthorizedAppValues(
 	cfg *Config,
 	catalogueSuppressed bool,
@@ -551,7 +569,7 @@ func provideAuthorizedAppValues(
 	builtinAllowed func(name string) bool,
 ) []SchemaCompletion {
 	var out []SchemaCompletion
-	if includeAny && !catalogueSuppressed && builtinAllowed("any") {
+	if includeAny && !catalogueSuppressed && (builtinAllowed == nil || builtinAllowed("any")) {
 		out = append(out, SchemaCompletion{Name: "any", Desc: "Any application"})
 	}
 	configuredNames := configuredAppNameSet(cfg)
@@ -559,7 +577,7 @@ func provideAuthorizedAppValues(
 		if app == nil {
 			continue
 		}
-		if !candAllowed(app.Name, applicationOwningPaths(app)) {
+		if candAllowed != nil && !candAllowed(app.Name, applicationOwningPaths(app)) {
 			continue
 		}
 		out = append(out, SchemaCompletion{Name: app.Name, Desc: app.Description})
@@ -568,7 +586,7 @@ func provideAuthorizedAppValues(
 		if as == nil {
 			continue
 		}
-		if !candAllowed(as.Name, applicationSetOwningPaths(as)) {
+		if candAllowed != nil && !candAllowed(as.Name, applicationSetOwningPaths(as)) {
 			continue
 		}
 		out = append(out, SchemaCompletion{Name: as.Name, Desc: "application-set"})
@@ -584,7 +602,7 @@ func provideAuthorizedAppValues(
 		if _, shadowed := configuredNames[name]; shadowed {
 			continue
 		}
-		if !builtinAllowed(name) {
+		if builtinAllowed != nil && !builtinAllowed(name) {
 			continue
 		}
 		out = append(out, SchemaCompletion{Name: name, Desc: "predefined"})
@@ -597,7 +615,7 @@ func provideAuthorizedAppValues(
 		if _, exists := emitted[name]; exists {
 			continue
 		}
-		if !builtinAllowed(name) {
+		if builtinAllowed != nil && !builtinAllowed(name) {
 			continue
 		}
 		out = append(out, SchemaCompletion{Name: name, Desc: "predefined application-set"})
@@ -606,9 +624,10 @@ func provideAuthorizedAppValues(
 	return out
 }
 
-// provideAuthorizedAppSetValues returns authorized application-set and
-// predefined application-set candidates. Implicit term-app sets are priced
-// under `applications application <name>`, and predefined sets shadowed by any
+// provideAuthorizedAppSetValues returns application-set and predefined
+// application-set candidates, filtered by candAllowed/builtinAllowed when
+// non-nil. Implicit term-app sets are priced under
+// `applications application <name>`, and predefined sets shadowed by any
 // configured application or application-set name are omitted.
 func provideAuthorizedAppSetValues(
 	cfg *Config,
@@ -622,7 +641,7 @@ func provideAuthorizedAppSetValues(
 		if as == nil {
 			continue
 		}
-		if !candAllowed(as.Name, applicationSetOwningPaths(as)) {
+		if candAllowed != nil && !candAllowed(as.Name, applicationSetOwningPaths(as)) {
 			continue
 		}
 		out = append(out, SchemaCompletion{Name: as.Name, Desc: "application-set"})
@@ -634,7 +653,7 @@ func provideAuthorizedAppSetValues(
 		if _, shadowed := configuredNames[name]; shadowed {
 			continue
 		}
-		if !builtinAllowed(name) {
+		if builtinAllowed != nil && !builtinAllowed(name) {
 			continue
 		}
 		out = append(out, SchemaCompletion{Name: name, Desc: "predefined application-set"})
@@ -642,9 +661,9 @@ func provideAuthorizedAppSetValues(
 	return out
 }
 
-// provideAuthorizedPolicyNameValues returns authorized policy-name candidates
-// for the zone pair or global policy list named by path (after stripping any
-// leading `groups <name>` pairs).
+// provideAuthorizedPolicyNameValues returns policy-name candidates for the
+// zone pair or global policy list named by path (after stripping any leading
+// `groups <name>` pairs), filtered by candAllowed when non-nil.
 func provideAuthorizedPolicyNameValues(
 	cfg *Config,
 	path []string,
@@ -683,7 +702,7 @@ func provideAuthorizedPolicyNameValues(
 		if pol == nil {
 			continue
 		}
-		if !candAllowed(pol.Name, []string{owningPrefix + pol.Name}) {
+		if candAllowed != nil && !candAllowed(pol.Name, []string{owningPrefix + pol.Name}) {
 			continue
 		}
 		desc := pol.Description
@@ -695,9 +714,9 @@ func provideAuthorizedPolicyNameValues(
 	return out
 }
 
-// provideAuthorizedUnitNumberValues returns authorized logical unit numbers for
-// the interface named by path (after stripping any leading `groups <name>`
-// pairs).
+// provideAuthorizedUnitNumberValues returns logical unit numbers for the
+// interface named by path (after stripping any leading `groups <name>` pairs),
+// filtered by candAllowed when non-nil.
 func provideAuthorizedUnitNumberValues(
 	cfg *Config,
 	path []string,
@@ -724,7 +743,7 @@ func provideAuthorizedUnitNumberValues(
 			continue
 		}
 		numStr := fmt.Sprintf("%d", num)
-		if !candAllowed(numStr, []string{"interfaces " + ifaceName + " unit " + numStr}) {
+		if candAllowed != nil && !candAllowed(numStr, []string{"interfaces " + ifaceName + " unit " + numStr}) {
 			continue
 		}
 		desc := unit.Description
