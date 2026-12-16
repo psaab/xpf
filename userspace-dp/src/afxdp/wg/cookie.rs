@@ -1,5 +1,5 @@
-//! WireGuard responder-side cookie-reply / MAC2 under-load DoS mitigation
-//! (#4094 PR-A, WG whitepaper §5.4.7 / wireguard-go `device/cookie.go`).
+//! WireGuard responder-side AND initiator-side cookie-reply / MAC2 under-load
+//! DoS mitigation (#4094, WG whitepaper §5.4.7 / wireguard-go `device/cookie.go`).
 //!
 //! ## The attack this defends against
 //!
@@ -56,10 +56,23 @@
 //!   random 24-byte nonce and the triggering initiation's MAC1 as AEAD
 //!   associated data. This keeps the cookie opaque on the wire (only a
 //!   holder of the responder's public key — i.e. a real configured peer —
-//!   can decrypt it and derive a valid MAC2). Decrypting the reply is
-//!   PR-B (the xpf-as-initiator interop half); this module is responder-
-//!   only, plus a `#[cfg(test)]` decrypt mirror that doubles as the PR-B
-//!   reference.
+//!   can decrypt it and derive a valid MAC2).
+//!
+//! ## Production roles & live attack surface (#20518)
+//!
+//! Both halves of the §5.4.7 cookie protocol are **live production code** on
+//! untrusted network input:
+//! - **Responder ([`CookieChecker`])**: verifies MAC2 under load, enforces
+//!   the per-source handshake token bucket, and builds encrypted type-3
+//!   cookie replies.
+//! - **Initiator ([`InitiatorCookie`] + [`CookieChecker::decrypt_cookie_reply`])**:
+//!   parses and authenticates untrusted inbound type-3 cookie replies on the
+//!   production control path (`coordinator/wg_control/dispatch.rs` and
+//!   `tailscale_handshake.rs` -> `WgEngine::consume_cookie_reply` ->
+//!   `InitiatorCookie::consume_reply`) and stamps MAC2 on outbound retried
+//!   initiations via `InitiatorCookie::add_macs`. Decryption fails closed on
+//!   bad length, non-canonical type word, missing prior `last_mac1`, or AEAD
+//!   authentication failure.
 //!
 //! ## Secret rotation window
 //!
@@ -664,7 +677,7 @@ impl CookieChecker {
         Ok(WG_MSG_COOKIE_LEN)
     }
 
-    // --- initiator-side cookie-reply decrypt (#4094 PR-B) + test peek ---
+    // --- production initiator-side cookie-reply decrypt ---
 
     /// Decrypt a type-3 CookieReply as the xpf-as-initiator half (#4094
     /// PR-B): recover the 16-byte cookie with the RESPONDER's public-key-
@@ -889,8 +902,8 @@ fn fill_random(buf: &mut [u8]) -> bool {
 }
 
 /// Stamp `mac2` (keyed-BLAKE2s-128 over `msg[0..132]` with `cookie` as the
-/// key) into a type-1 initiation's MAC2 slot. This is what a real
-/// initiator does with a decrypted cookie; used by tests and, later, PR-B.
+/// key) into a type-1 initiation's MAC2 slot. Test helper mirroring the
+/// production initiator MAC2 computation in [`InitiatorCookie::add_macs`].
 #[cfg(test)]
 pub(crate) fn stamp_initiation_mac2(msg: &mut [u8; WG_MSG_INIT_LEN], cookie: &[u8; WG_COOKIE_LEN]) {
     let mac2 = keyed_blake2s_128(cookie, &msg[..M1_MAC2]);
