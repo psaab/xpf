@@ -852,6 +852,21 @@ func compileSystem(node *Node, sys *SystemConfig, cfg *Config, opts compileOpts,
 				sys.LicenseAutoUpdate = sys.LicenseAutoUpdateURLs[0]
 			}
 		case "processes":
+			// #20536: read packed `processes <name> disable;` (including chained
+			// pairs) and half-packed `processes <name> { disable; }` alongside
+			// braced/flat-set children so DisabledProcesses is shape-invariant.
+			if len(child.Keys) >= 2 {
+				if len(child.Keys) == 2 && child.FindChild("disable") != nil {
+					sys.DisabledProcesses = append(sys.DisabledProcesses, child.Keys[1])
+				} else {
+					for i := 1; i+1 < len(child.Keys); i++ {
+						if child.Keys[i+1] == "disable" {
+							sys.DisabledProcesses = append(sys.DisabledProcesses, child.Keys[i])
+							i++
+						}
+					}
+				}
+			}
 			for _, proc := range child.Children {
 				if proc.FindChild("disable") != nil || nodeVal(proc) == "disable" {
 					sys.DisabledProcesses = append(sys.DisabledProcesses, proc.Name())

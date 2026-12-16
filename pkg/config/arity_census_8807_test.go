@@ -411,7 +411,8 @@ var arityAdjudicated8807 = map[string]arityVerdict8807{
 		"`use-ocsp` is a bare mode flag under `security pki ca-profile revocation-check` (args:0 by " +
 		"design); the compiler reads the MODE from the parent node's Keys/children, never a value " +
 		"under a use-ocsp leaf. No argument is dropped."},
-	"ssh": {"false-pairing", "group_root_login_14447.go:37-52 reads Keys[1] to recognize the `root-login` child keyword in packed `system services ssh root-login <value>` forms; the schema SSH node is a zero-argument container, and the matched token is the child name, not an SSH value argument."},
+	"ssh":       {"false-pairing", "group_root_login_14447.go:37-52 reads Keys[1] to recognize the `root-login` child keyword in packed `system services ssh root-login <value>` forms; the schema SSH node is a zero-argument container, and the matched token is the child name, not an SSH value argument."},
+	"processes": {"measured-benign", "#20536: compiler_system.go `case \"processes\"` reads Keys[1:] for packed `system { processes <name> disable; }` and half-packed `system { processes <name> { disable; } }` alongside braced/flat-set children; `system processes` is an opaque args:0 container in schema_system.go, and all spellings now compile identically into DisabledProcesses (system_processes_packed_20536_test.go)."},
 }
 
 // arityGenuineFloor8807 is a RATCHET, not an equality. It fails in BOTH
