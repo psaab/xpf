@@ -27,10 +27,14 @@ build from source for development.
 | **(B) Incus appliance image** | You run incus and want a VM appliance | [below](#b-incus-appliance-image) |
 | **(C) KVM / QEMU / libvirt** | You run libvirt/KVM/QEMU | [below](#c-kvm--qemu--libvirt) |
 
-All paths give you the same firewall. After it boots, the **mgmt
-interface `fxp0` comes up on DHCP** and you reach the box over SSH (once
-your day-0 config sets credentials) or via the hypervisor console. First
-contact is always `cli`.
+All paths give you the same firewall. On the **prebuilt appliance images
+(paths B and C)**, a factory boot brings the **mgmt interface `fxp0` up on
+DHCP**, and you reach the box over SSH (once your day-0 config sets
+credentials) or via the hypervisor console. On an existing host using the
+**`.deb` path (A)**, first-boot safe bootstrap preserves your existing
+management path — it may keep static addressing on `fxp0` or leave all NIC
+names untouched (see [below](#a-debian-package-deb)). First contact is always
+`cli`.
 
 > **Interface naming is positional, like vSRX.** The first vNIC is `fxp0`
 > (out-of-band mgmt); the rest map to `ge-0/0/N` in attach order (cluster
@@ -66,6 +70,25 @@ The `xpf` package ships the binary set (`xpfd`, `xpf-userspace-dp`,
 networking tooling) in one shot, install the **`xpf-appliance`**
 metapackage instead — e.g. `sudo apt install xpf-appliance` from a hosted
 apt repo.
+
+> **CAUTION — safe bootstrap & interface takeover on `.deb` hosts (#1879, #1922):**
+> Before a config is committed, `xpfd` boots in **bootstrap mode** and
+> suppresses the full interface rename loop so an install on a remote host
+> does not cut off management. It identifies the management lifeline from the
+> host's default route:
+> - If there is no default route, or the default-route interface is not a PCI
+>   NIC (e.g., bond, VLAN, bridge, or VMBus-only), or it is not enumeration
+>   index 0, `xpfd` **refuses to rename any interface** — every NIC stays
+>   unchanged under its kernel name and `fxp0` will not exist yet.
+> - If the default-route PCI NIC is enumeration index 0 and uses **static**
+>   IPv4/IPv6 addressing, bootstrap renames only that NIC to `fxp0` and
+>   **preserves its static `Address=`/`Gateway=` addressing** rather than
+>   switching it to DHCP.
+> - Once you commit a config in positional mode, `xpfd` owns and renames host
+>   interfaces. Keep console access available, or pin your management NIC
+>   explicitly (`set chassis device-map interface fxp0 pci <mgmt PCI>` and
+>   `commit confirmed`) before relying on remote access. See
+>   [`docs/distribution.md`](docs/distribution.md#caution--interface-takeover-1879).
 
 Then configure the firewall (see [Configuration](#configuration)) and:
 
@@ -152,7 +175,12 @@ Every path uses the same **day-0 config drive**: a volume labeled
 (`0`/`1`) for cluster members. At first boot the loader re-validates it
 with the real commit-check gate and installs it as `/etc/xpf/xpf.conf`. A
 rejected config logs loudly (`journalctl -u xpf-day0-config`) and leaves
-the box factory-default (fxp0 DHCP + console login). Set SSH credentials
+the box in bootstrap mode: appliance images (paths B and C, carrying
+`/etc/xpf/appliance`) fall back to factory-default `fxp0` DHCP + console
+login, whereas a `.deb` host (path A) enters `.deb` safe bootstrap
+(preserving existing static addressing on an index-0 lifeline or leaving
+every NIC untouched without `fxp0`; see
+[above](#a-debian-package-deb)). Set SSH credentials
 via `system root-authentication` / `system login user ...` in that
 config. Full first-boot, credentials, upgrade, and recovery contract:
 [`docs/install-images.md`](docs/install-images.md).
