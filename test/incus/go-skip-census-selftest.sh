@@ -234,6 +234,97 @@ echo "$out" | grep -qE "^ +priv-absent +2( |$)" && ok "NetnsUnavailable classifi
 echo "$out" | grep -qE "^ +other +2( |$)" && ok "RequireGitCheckout classifies in other and its definition shape is not counted" ||
 	bad "testguard skip helpers misclassified other: $out"
 
+# ── 10. Package-local skip helpers expand to callers & classify priv (#20503) ──
+# Adding a new test calling an existing skip helper (directly or transitively)
+# must grow the census, name the caller site, and classify RemoveMemlock /
+# "load userspace XDP collection" as priv-absent rather than other.
+mkdir -p "$WORK/pkg/zeta"
+cat > "$WORK/pkg/zeta/helper_test.go" <<'GO'
+package zeta
+func loadUserspaceXDPTestCollection(t *testing.T) {
+	t.Helper()
+	if err != nil {
+		t.Skipf("RemoveMemlock: %v", err)
+	}
+	if err2 != nil {
+		t.Skipf("load userspace XDP collection: %v", err2)
+	}
+}
+func outerShimHelper(t *testing.T) {
+	t.Helper()
+	loadUserspaceXDPTestCollection(t)
+}
+func TestCallerA(t *testing.T) {
+	loadUserspaceXDPTestCollection(t)
+}
+func TestCallerB(t *testing.T) {
+	outerShimHelper(t)
+}
+GO
+cat > "$WORK/zfloors" <<'F'
+total = 2
+priv-absent = 2
+priv-present = 0
+other = 0
+unparsed = 0
+F
+out=$( GO_SKIP_ROOT="$WORK" GO_SKIP_DIRS=pkg/zeta GO_SKIP_FLOORS="$WORK/zfloors" \
+	sh "$ROOT/scripts/go-skip-census.sh" 2>&1 ); rc=$?
+[ "$rc" = "0" ] && ok "helper expansion (#20503): direct and transitive callers counted as priv-absent" ||
+	bad "helper expansion (#20503) baseline failed: $out"
+echo "$out" | grep -q "pkg/zeta/helper_test.go:16  via loadUserspaceXDPTestCollection:" &&
+	ok "helper expansion (#20503): direct caller site named in priv-absent" ||
+	bad "helper expansion (#20503): direct caller site not named: $out"
+echo "$out" | grep -q "pkg/zeta/helper_test.go:19  via outerShimHelper:" &&
+	ok "helper expansion (#20503): transitive caller site named in priv-absent" ||
+	bad "helper expansion (#20503): transitive caller site not named: $out"
+
+cat >> "$WORK/pkg/zeta/helper_test.go" <<'GO'
+func TestCallerC(t *testing.T) {
+	loadUserspaceXDPTestCollection(t)
+}
+GO
+out=$( GO_SKIP_ROOT="$WORK" GO_SKIP_DIRS=pkg/zeta GO_SKIP_FLOORS="$WORK/zfloors" \
+	sh "$ROOT/scripts/go-skip-census.sh" 2>&1 ); rc=$?
+[ "$rc" != "0" ] && ok "helper expansion (#20503): adding a new caller to an existing helper reds the ratchet" ||
+	bad "helper expansion (#20503): new caller escaped the ratchet: $out"
+echo "$out" | grep -q "priv-absent grew 2 -> 3" &&
+	ok "helper expansion (#20503): new caller grew priv-absent 2 -> 3" ||
+	bad "helper expansion (#20503): missing priv-absent growth delta: $out"
+
+# ── 11. Pure-transitive leaf helper is NOT double-counted, and helper spans
+# stop at top-level methods (`func (r *T) ...`) (#20503) ──
+mkdir -p "$WORK/pkg/eta"
+cat > "$WORK/pkg/eta/trans_test.go" <<'GO'
+package eta
+func innerLeafHelper(t *testing.T) {
+	t.Helper()
+	t.Skipf("RemoveMemlock: %v", err)
+	t.Skipf("load userspace XDP collection: %v", err2)
+}
+func (s *fakeRunner) methodAfterHelper(t *testing.T) {
+	t.Skip("standalone method skip")
+}
+func outerOnlyHelper(t *testing.T) {
+	t.Helper()
+	innerLeafHelper(t)
+}
+func TestTransitiveOnly(t *testing.T) {
+	outerOnlyHelper(t)
+}
+GO
+cat > "$WORK/etafloors" <<'F'
+total = 2
+priv-absent = 1
+priv-present = 0
+other = 1
+unparsed = 0
+F
+out=$( GO_SKIP_ROOT="$WORK" GO_SKIP_DIRS=pkg/eta GO_SKIP_FLOORS="$WORK/etafloors" \
+	sh "$ROOT/scripts/go-skip-census.sh" 2>&1 ); rc=$?
+[ "$rc" = "0" ] && ok "transitive-only leaf helper is not double-counted and method after helper stays separate (#20503)" ||
+	bad "transitive-only leaf helper / method boundary check failed (#20503): $out"
+
 echo "  go-skip census selftest: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ] || exit 1
 # An empty sweep is not a pass: if the cells stopped executing, PASS is 0 and

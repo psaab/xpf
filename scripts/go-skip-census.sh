@@ -131,20 +131,66 @@ def _blank(m):
 
 ROOT_WORDS = re.compile(
     r'\broot\b|privileg|CAP_[A-Z_]+|euid|geteuid|\bsudo\b|unshare|netns|'
-    r'network namespace', re.I)
+    r'network namespace|RemoveMemlock|load userspace XDP collection', re.I)
 
 # Both directions of privilege dependence are counted, and kept apart.
 HAVE_PRIV = re.compile(
     r'running as root|running with privileg|root bypass|as root:', re.I)
+
+TOP_FUNC = re.compile(r'(?m)^func\b')
+FUNC_DEF = re.compile(r'func\s+([A-Za-z_]\w*)(?:\[[^\]]*\])?\s*\(([^)]*)\)')
+TESTING_PARAM = re.compile(r'\btesting\.(?:TB|T|B|F)\b')
+BUCKET_PRIORITY = ("priv-absent", "priv-present", "unparsed", "other")
+
+
+def _classify_call(m, orig):
+    kind = m.group(1) or m.group(2) or m.group(3) or m.group(4)
+    if kind == "RequireChildPass":
+        return "priv-absent", "re-executed child skipped or its netns was unavailable (testguard.RequireChildPass)"
+    if kind == "RequireGitCheckout":
+        return "other", "git checkout unavailable (testguard.RequireGitCheckout; runs in make test-git-leg)"
+    if kind == "SkipNow":
+        # No message by construction: it cannot be classified, and
+        # saying so is the point.
+        return "unparsed", "t.SkipNow() carries no message"
+    lit = LITERAL.match(orig[m.end():])
+    if not lit:
+        return "unparsed", "non-literal skip message"
+    msg = (lit.group(1) or lit.group(2) or "").replace("\\n", " ")
+    if ROOT_WORDS.search(msg):
+        target = "priv-present" if HAVE_PRIV.search(msg) else "priv-absent"
+    else:
+        target = "other"
+    return target, msg[:110]
+
+
+def _pick_bucket(entries):
+    by_bucket = {}
+    for b, msg in entries:
+        by_bucket.setdefault(b, msg)
+    for b in BUCKET_PRIORITY:
+        if b in by_bucket:
+            return b, by_bucket[b]
+    return "other", ""
+
 
 buckets = {"priv-absent": [], "priv-present": [], "other": [], "unparsed": []}
 per_pkg = {}
 
 for d in scan_dirs:
     for dirpath, _dirs, files in os.walk(d):
-        for fn in files:
-            if not fn.endswith("_test.go"):
-                continue
+        test_files = [fn for fn in sorted(files) if fn.endswith("_test.go")]
+        if not test_files:
+            continue
+        pkg_files = []
+        # Map helper function name -> list of (path, body_start, body_end)
+        helper_spans = {}
+        # Per-file spans of helper functions to distinguish helper vs caller code.
+        file_helper_ranges = {}
+        helper_direct = {}
+        helper_direct_sites = {}
+
+        for fn in test_files:
             path = os.path.join(dirpath, fn)
             try:
                 orig = open(path, encoding="utf-8").read()
@@ -156,33 +202,122 @@ for d in scan_dirs:
             # the message literal is recovered from `orig` at the same
             # offset, where its contents are intact.
             src = STRIP.sub(_blank, orig)
+            pkg_files.append((path, orig, src))
+            ranges = []
+            top_funcs = list(TOP_FUNC.finditer(src))
+            for idx, tf in enumerate(top_funcs):
+                span_start = tf.start()
+                span_end = top_funcs[idx + 1].start() if idx + 1 < len(top_funcs) else len(src)
+                fm = FUNC_DEF.match(src, span_start, span_end)
+                if not fm:
+                    continue
+                fname, params = fm.group(1), fm.group(2)
+                if fname.startswith(("Test", "Benchmark", "Fuzz", "Example")):
+                    continue
+                if not TESTING_PARAM.search(params):
+                    continue
+                ranges.append((span_start, span_end, fname))
+                helper_spans.setdefault(fname, []).append((path, fm.end(), span_end, src))
+            file_helper_ranges[path] = ranges
+
+        def _enclosing_helper(path, pos):
+            for start, end, fname in file_helper_ranges[path]:
+                if start <= pos < end:
+                    return fname
+            return None
+
+        # 1. Classify direct skip calls: record test-body calls immediately,
+        #    and accumulate helper-body skips for transitive caller expansion (#20503).
+        for path, orig, src in pkg_files:
             for m in CALL.finditer(src):
                 line = src.count("\n", 0, m.start()) + 1
                 site = f"{path}:{line}"
-                pkg = dirpath
-                per_pkg[pkg] = per_pkg.get(pkg, 0) + 1
-                kind = m.group(1) or m.group(2) or m.group(3) or m.group(4)
-                if kind == "RequireChildPass":
-                    buckets["priv-absent"].append((site, "re-executed child skipped or its netns was unavailable (testguard.RequireChildPass)"))
-                    continue
-                if kind == "RequireGitCheckout":
-                    buckets["other"].append((site, "git checkout unavailable (testguard.RequireGitCheckout; runs in make test-git-leg)"))
-                    continue
-                if kind == "SkipNow":
-                    # No message by construction: it cannot be classified, and
-                    # saying so is the point.
-                    buckets["unparsed"].append((site, "t.SkipNow() carries no message"))
-                    continue
-                lit = LITERAL.match(orig[m.end():])
-                if not lit:
-                    buckets["unparsed"].append((site, "non-literal skip message"))
-                    continue
-                msg = (lit.group(1) or lit.group(2) or "").replace("\\n", " ")
-                if ROOT_WORDS.search(msg):
-                    target = "priv-present" if HAVE_PRIV.search(msg) else "priv-absent"
+                target, msg = _classify_call(m, orig)
+                owner_helper = _enclosing_helper(path, m.start())
+                if owner_helper is not None:
+                    helper_direct.setdefault(owner_helper, []).append((target, msg))
+                    helper_direct_sites.setdefault(owner_helper, []).append((site, target, msg))
                 else:
-                    target = "other"
-                buckets[target].append((site, msg[:110]))
+                    per_pkg[dirpath] = per_pkg.get(dirpath, 0) + 1
+                    buckets[target].append((site, msg))
+
+        if not helper_direct:
+            continue
+
+        # 2. Transitive closure across package-local helpers: if helper A calls
+        #    skip-helper B, A is also a skip-helper inheriting B's bucket.
+        helper_resolved = {h: _pick_bucket(entries) for h, entries in helper_direct.items()}
+        helper_edges = {}
+        all_helper_names = sorted(helper_spans.keys())
+        if len(all_helper_names) > 1:
+            helper_call_rx = re.compile(
+                r'(?<!\.)\b(' + '|'.join(re.escape(h) for h in all_helper_names) + r')\s*\('
+            )
+            for h, spans in helper_spans.items():
+                callees = set()
+                for _path, bstart, bend, src in spans:
+                    for cm in helper_call_rx.finditer(src, bstart, bend):
+                        callee = cm.group(1)
+                        if callee != h:
+                            callees.add(callee)
+                if callees:
+                    helper_edges[h] = callees
+            changed_hp = True
+            while changed_hp:
+                changed_hp = False
+                for h, callees in helper_edges.items():
+                    inherited = list(helper_direct.get(h, ()))
+                    for callee in callees:
+                        if callee in helper_resolved:
+                            inherited.append(helper_resolved[callee])
+                    if inherited:
+                        picked = _pick_bucket(inherited)
+                        if helper_resolved.get(h) != picked:
+                            helper_resolved[h] = picked
+                            changed_hp = True
+
+        # 3. Expand skip-helper calls in non-helper functions into caller sites
+        #    so every test cell routed through a shared skip helper is counted
+        #    and named in the ratchet (#20503).
+        skip_helper_names = sorted(helper_resolved.keys())
+        skip_call_rx = re.compile(
+            r'(?<!\.)\b(' + '|'.join(re.escape(h) for h in skip_helper_names) + r')\s*\('
+        )
+        helpers_with_callers = set()
+        for path, _orig, src in pkg_files:
+            for cm in skip_call_rx.finditer(src):
+                if _enclosing_helper(path, cm.start()) is not None:
+                    continue
+                line_start = src.rfind("\n", 0, cm.start()) + 1
+                if src[line_start:cm.start()].lstrip().startswith("func "):
+                    continue
+                hname = cm.group(1)
+                helpers_with_callers.add(hname)
+                line = src.count("\n", 0, cm.start()) + 1
+                site = f"{path}:{line}"
+                hb, hmsg = helper_resolved[hname]
+                per_pkg[dirpath] = per_pkg.get(dirpath, 0) + 1
+                buckets[hb].append((site, f"via {hname}: {hmsg}"[:110]))
+
+        # Propagate caller reachability transitively over helper_edges so a
+        # leaf helper invoked only through an outer helper is not double-counted
+        # alongside its expanded outer-helper callers (#20503).
+        queue = list(helpers_with_callers)
+        while queue:
+            cur = queue.pop()
+            for callee in helper_edges.get(cur, ()):
+                if callee not in helpers_with_callers:
+                    helpers_with_callers.add(callee)
+                    queue.append(callee)
+
+        # Retain direct skip sites for any skip-helper that had no non-helper
+        # caller (direct or transitive) in the package so no skip site vanishes.
+        for hname, sites in helper_direct_sites.items():
+            if hname in helpers_with_callers:
+                continue
+            for site, target, msg in sites:
+                per_pkg[dirpath] = per_pkg.get(dirpath, 0) + 1
+                buckets[target].append((site, msg))
 
 total = sum(len(v) for v in buckets.values())
 

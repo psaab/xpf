@@ -304,16 +304,30 @@
 #     RemoveMemlock guard for kernel HASH map reconcile/prune-first cells).
 # Net delta on top of #18615: +10 total (683 -> 693), +9 priv-absent
 # (149 -> 158), +1 other (515 -> 516).
-total        = 693
+# #20503 recount at d3d1a5e1dc:
+#   - pre-existing master drift before #20503 (+13 total: 693 -> 706;
+#     +2 priv-absent: 158 -> 160; +2 priv-present: 18 -> 20; +9 other: 516 -> 525;
+#     unparsed unchanged at 1).
+#   - #20503 helper-caller expansion + privilege reclassification:
+#     package-local skip helpers (including loadUserspaceXDPTestCollection,
+#     skipIfBPFMapUnavailable, enterPrivateNetns*, newBuildPlan, etc.) are now
+#     expanded transitively to their caller sites in Test*/Benchmark*/Fuzz*
+#     functions (with transitive caller reachability so leaf helpers called
+#     only via outer helpers are not double-counted), and RemoveMemlock /
+#     "load userspace XDP collection" skips classify as priv-absent rather than
+#     other. Net delta from #20503 on top of the 706 direct-site baseline:
+#     +598 total (706 -> 1304), +388 priv-absent (160 -> 548), +210 other
+#     (525 -> 735); priv-present (20) and unparsed (1) unchanged.
+total        = 1304
 
 # Privilege-dependent, split by DIRECTION because that split is the finding:
 # no single run examines both groups. Running the suite as root does not close
 # the gap, it swaps which subjects go unexamined.
-priv-absent  = 158
-priv-present = 18
+priv-absent  = 548
+priv-present = 20
 
 # Everything else: environment-, tool- and fixture-gated skips.
-other        = 516
+other        = 735
 
 # Skips this census counted but could NOT classify: `t.SkipNow()` (no message
 # by construction) and non-literal messages. Deliberately a REPORTED bucket
