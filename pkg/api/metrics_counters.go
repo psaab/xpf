@@ -1201,4 +1201,5 @@ func (c *xpfCollector) collectFilterCounters(ch chan<- prometheus.Metric, dp api
 
 	emitFilters("inet", cfg.Firewall.FiltersInet)
 	emitFilters("inet6", cfg.Firewall.FiltersInet6)
+	emitFilters("bridge", cfg.Firewall.FiltersBridge)
 }
