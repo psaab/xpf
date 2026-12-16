@@ -226,27 +226,37 @@ fn acquire_via_lease(
                 recent_flows,
                 cpu_saturated,
             );
-        // Prevent small-lease (`max_total_leased == 4096`) multi-worker
-        // OutstandingCap deadlock: if this worker holds sub-frame tokens
-        // (`< 1500 B`) and its full top-up ask exceeded remaining outstanding
-        // room, retry for ONLY the exact shortfall needed to reach 1 MTU frame.
-        if granted == 0
-            && cause == AcquireV8ShortfallCause::OutstandingCap
-            && queue.hot.tokens < 1_500
-        {
-            let min_frame_need = (1_500 - queue.hot.tokens).min(requested);
-            if min_frame_need > 0 && min_frame_need < requested {
-                let retry = lease.acquire_v8_with_room_epoch_flows_and_cpu_sat(
-                    worker_id,
-                    now_ns,
-                    min_frame_need,
-                    recent_flows,
-                    cpu_saturated,
-                );
-                granted = retry.0;
-                cause = retry.1;
-                room = retry.2;
-                epoch_end_ns = retry.3;
+        // #20096: Prevent small-lease (`max_total_leased >= tx_frame_capacity()`)
+        // multi-worker OutstandingCap deadlock: if this worker holds fewer
+        // tokens than the actual queued L2 head length (falling back to 1518 B
+        // Ethernet+VLAN MTU when no item is queued yet) and its full top-up ask
+        // exceeded remaining outstanding room, retry for ONLY the exact
+        // shortfall needed to send that head frame. Using the real head length
+        // handles 1514 B untagged, 1518 B VLAN, 1522 B QinQ, and jumbo frames
+        // instead of parking permanently at a hardcoded 1500 B ceiling.
+        if granted == 0 && cause == AcquireV8ShortfallCause::OutstandingCap {
+            const DEFAULT_ONE_FRAME_TARGET_BYTES: u64 = 1_518;
+            let cap_bps = super::queue_ops::compute_drain_target_bps(queue);
+            let one_frame_target = super::queue_ops::cos_queue_front_with_cap(queue, cap_bps)
+                .map(super::queue_ops::cos_item_len)
+                .unwrap_or(DEFAULT_ONE_FRAME_TARGET_BYTES);
+            if queue.hot.tokens < one_frame_target {
+                let min_frame_need = one_frame_target
+                    .saturating_sub(queue.hot.tokens)
+                    .min(requested);
+                if min_frame_need > 0 && min_frame_need < requested {
+                    let retry = lease.acquire_v8_with_room_epoch_flows_and_cpu_sat(
+                        worker_id,
+                        now_ns,
+                        min_frame_need,
+                        recent_flows,
+                        cpu_saturated,
+                    );
+                    granted = retry.0;
+                    cause = retry.1;
+                    room = retry.2;
+                    epoch_end_ns = retry.3;
+                }
             }
         }
         let mut telemetry = CoSQueueLeaseAcquireTelemetry::default();

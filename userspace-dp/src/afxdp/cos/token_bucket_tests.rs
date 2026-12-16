@@ -1160,8 +1160,8 @@ fn maybe_top_up_cos_queue_lease_forwards_per_queue_cpu_sat_mask_on_primary_and_r
     );
 
     // Case 3: Small-burst OutstandingCap 1-MTU retry path (`max_total_leased == 4096`):
-    // worker 1 holds 3000 B leaving 1096 B headroom; worker 0 holds 500 B (< 1500 B)
-    // and requests full top-up (hits OutstandingCap) then retries for 1000 B.
+    // worker 1 holds 3000 B leaving 1096 B headroom; worker 0 holds 500 B (< 1518 B)
+    // and requests full top-up (hits OutstandingCap) then retries for 1018 B.
     let lease_small = Arc::new(SharedCoSQueueLease::new_v8(RATE_10G, 4_096, 2, 1));
     lease_small.rehydrate_worker_active_count(0, 1);
     lease_small.rehydrate_worker_active_count(1, 1);
@@ -1175,12 +1175,108 @@ fn maybe_top_up_cos_queue_lease_forwards_per_queue_cpu_sat_mask_on_primary_and_r
     let tel_retry =
         maybe_top_up_cos_queue_lease(&mut root_small.queues[0], Some(&lease_small), NOW_NS);
     assert_eq!(
-        tel_retry.v8_granted_bytes, 1_000,
-        "OutstandingCap retry must grant exact 1-MTU deficit (1500 - 500 = 1000 B)"
+        tel_retry.v8_granted_bytes, 1_018,
+        "OutstandingCap retry must grant exact 1-MTU deficit (1518 - 500 = 1018 B)"
     );
     assert_eq!(tel_retry.v8_shortfall_cause, AcquireV8ShortfallCause::None);
     assert!(
         lease_small.v8_worker_demand_cpu_saturated_for_test(0),
         "OutstandingCap retry path must preserve bit-31 CPU-saturation flag for queue 10"
     );
+}
+
+#[test]
+fn outstanding_cap_retry_covers_1514_and_1518_mtu_heads_without_deadlock_20096() {
+    // #20096 regression: two workers share a 32,768 B exact lease (and a 4,096 B
+    // small lease), each holding 1,500 tokens with a 1,514 B untagged or 1,518 B
+    // VLAN head queued. Previously the retry stopped at 1,500 B, so both workers
+    // stalled permanently across epoch rotations.
+    const RATE_10G: u64 = 10_000_000_000 / 8;
+    const NOW_NS: u64 = 1_000_000_000;
+
+    for head_len in [1_514usize, 1_518usize] {
+        let cfg = crate::afxdp::CoSInterfaceConfig {
+            queue_id_bitmap: [1u64, 0, 0, 0],
+            shaping_rate_bytes: RATE_10G,
+            burst_bytes: 32_768,
+            default_queue: 0,
+            dscp_classifier: String::new(),
+            ieee8021_classifier: String::new(),
+            inet_precedence_classifier: String::new(),
+            dscp_queue_by_dscp: [u8::MAX; 64],
+            ieee8021_queue_by_pcp: [u8::MAX; 8],
+            inet_precedence_queue_by_prec: [u8::MAX; 8],
+            queue_by_forwarding_class: crate::afxdp::FastMap::default(),
+            queues: vec![CoSQueueConfig {
+                queue_id: 0,
+                forwarding_class: "exact-mtu".into(),
+                priority: 5,
+                transmit_rate_bytes: RATE_10G,
+                guarantee_enabled: true,
+                exact: true,
+                surplus_sharing: false,
+                equal_flow_enforcement: false,
+                equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
+                surplus_weight: 1,
+                buffer_bytes: 32_768,
+                codel_target_ns: 0,
+            }],
+            oversubscription_policy: crate::afxdp::CoSOversubscriptionPolicy::GuaranteeRate,
+            oversubscription_guarantee_fraction: 0.7,
+            priority_low_min_share_bytes: 0,
+        };
+
+        let lease = Arc::new(SharedCoSQueueLease::new_v8(RATE_10G, 32_768, 2, 1));
+        lease.rehydrate_worker_active_count(0, 1);
+        lease.rehydrate_worker_active_count(1, 1);
+
+        let mut root_w0 = crate::afxdp::cos::builders::build_cos_interface_runtime(&cfg, NOW_NS);
+        let mut root_w1 = crate::afxdp::cos::builders::build_cos_interface_runtime(&cfg, NOW_NS);
+        root_w0.queues[0].v_min.worker_id = 0;
+        root_w1.queues[0].v_min.worker_id = 1;
+        root_w0.queues[0].hot.tokens = 1_500;
+        root_w1.queues[0].hot.tokens = 1_500;
+        root_w0.queues[0]
+            .hot
+            .items
+            .push_back(test_cos_item(head_len));
+        root_w0.queues[0].hot.queued_bytes = head_len as u64;
+        root_w1.queues[0]
+            .hot
+            .items
+            .push_back(test_cos_item(head_len));
+        root_w1.queues[0].hot.queued_bytes = head_len as u64;
+
+        // Park both workers' existing 1,500 B leases in outstanding accounting
+        // so full 31,268 B top-ups hit OutstandingCap (32,768 - 3,000 = 29,768 < 31,268).
+        assert_eq!(lease.acquire_v8(0, NOW_NS, 1_500), 1_500);
+        assert_eq!(lease.acquire_v8(1, NOW_NS, 1_500), 1_500);
+
+        let deficit = (head_len as u64) - 1_500;
+        let tel0 = maybe_top_up_cos_queue_lease(
+            &mut root_w0.queues[0],
+            Some(&lease),
+            NOW_NS + 500_000,
+        );
+        assert_eq!(
+            tel0.v8_granted_bytes, deficit,
+            "head_len={head_len}: worker 0 must receive exact deficit ({deficit} B) to reach full L2 head"
+        );
+        assert_eq!(tel0.v8_shortfall_cause, AcquireV8ShortfallCause::None);
+        assert!(
+            root_w0.queues[0].hot.tokens >= head_len as u64,
+            "head_len={head_len}: worker 0 must now be able to transmit its head"
+        );
+
+        let tel1 = maybe_top_up_cos_queue_lease(
+            &mut root_w1.queues[0],
+            Some(&lease),
+            NOW_NS + 1_000_000,
+        );
+        assert_eq!(
+            tel1.v8_granted_bytes, deficit,
+            "head_len={head_len}: worker 1 must also make progress without OutstandingCap deadlock"
+        );
+        assert!(root_w1.queues[0].hot.tokens >= head_len as u64);
+    }
 }
