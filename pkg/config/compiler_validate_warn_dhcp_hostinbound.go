@@ -115,13 +115,26 @@ func validateDHCPServerHostInboundBypassWarnings(cfg *Config) []string {
 		return nil
 	}
 
+	// #20473: DHCPv4 bypasses the netfilter input hook ONLY on the default
+	// `raw` (AF_PACKET) socket type. When `dhcp-socket-type udp` is selected
+	// (#7318), Kea binds a UDP socket that traverses netfilter, so omitting
+	// `host-inbound-traffic system-services dhcp` drops relayed/renewing
+	// DHCPv4 requests rather than serving them regardless.
+	v4Mechanism := "the client sends to the 255.255.255.255 broadcast, which the XDP shim passes to the kernel without entering the AF_XDP userspace dataplane, while Kea's AF_PACKET raw socket receives before the netfilter input hook"
+	v4ServesDespiteMissing := true
+	if cfg.System.DHCPServer.DHCPLocalServer != nil &&
+		cfg.System.DHCPServer.DHCPLocalServer.SocketType == DHCPSocketTypeUDP {
+		v4Mechanism = "dhcp-socket-type udp is configured, so Kea binds a UDP socket that traverses the netfilter input hook where the zone's host-inbound-traffic governs relayed and renewing DHCPv4 requests (#7318)"
+		v4ServesDespiteMissing = false
+	}
+
 	families := []dhcpHostInboundFamily{
 		{
 			srv:                         cfg.System.DHCPServer.DHCPLocalServer,
 			stanza:                      "dhcp-local-server",
 			token:                       "dhcp",
-			mechanism:                   "the client sends to the 255.255.255.255 broadcast, which the XDP shim passes to the kernel without entering the AF_XDP userspace dataplane, while Kea's AF_PACKET raw socket receives before the netfilter input hook",
-			servesDespiteMissingService: true,
+			mechanism:                   v4Mechanism,
+			servesDespiteMissingService: v4ServesDespiteMissing,
 		},
 		{
 			srv:                         cfg.System.DHCPServer.DHCPv6LocalServer,
