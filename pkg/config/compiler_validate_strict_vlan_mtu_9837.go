@@ -26,17 +26,20 @@ import (
 // child path too) — rather than the `vlan-tagging` flag, which the dataplane
 // never consults. Two cases need no check and are unchanged:
 //   - an untagged unit's MTU replaces the parent's, so it cannot exceed it;
-//   - a tagged unit on an interface with no interface-level `mtu` AND no
-//     referenced sibling override is limited by the parent's RUNNING MTU,
-//     which the commit cannot see — that case stays a runtime warning. A
-//     referenced sibling override pins the parent to a commit-visible value,
-//     so that sub-case IS checked.
-
+//   - a tagged unit on an UNZONED or externally MTU-owned parent with no
+//     interface-level `mtu` AND no enabled referenced sibling override is
+//     limited by the parent's RUNNING MTU, which the commit cannot see — that
+//     case stays a runtime warning. When the parent IS zone-referenced and
+//     planner-owned, planPhysDesired materialises Linux's default 1500 MTU on
+//     it (#20456), and disabled untagged siblings are skipped, so both cases
+//     are commit-visible and checked here.
+//
 // The effective parent preserves the planner's own precedence
 // (compiler_iface_desired.go: the unit-level MTU overrides the interface
 // level, lowest unit number wins between units, and a tagged unit contributes
-// only the interface-level value): the lowest-numbered REFERENCED untagged
-// non-tunnel sibling with an MTU wins, else the interface-level `mtu`. Only a
+// only the interface-level value): the lowest-numbered REFERENCED enabled
+// untagged non-tunnel sibling with an MTU wins, else the interface-level
+// `mtu`, else 1500 on a zone-referenced planner-owned parent (#20456). Only a
 // referenced sibling counts, because planPhysDesired iterates security-zone
 // references — an unzoned sibling never reaches the parent plan. A per-unit
 // tunnel sibling is excluded: it resolves to its own tunnel device, not this
@@ -44,7 +47,7 @@ import (
 // runtime-fine, since the parent runs 1500 — would newly refuse against 1400.
 // The tagged side stays shape-based (no zone requirement), matching the
 // issue's mandate; the sibling side is runtime-based, matching the kernel.
-
+//
 // The compiled unit MTU is the MIN of its family MTUs, independent of authored
 // order. The gate judges that same compiled value the dataplane writes, so a
 // mixed-family unit now has one order-independent commit verdict as well as
@@ -80,10 +83,12 @@ func validateVlanUnitMTUStrict(cfg *Config) error {
 		// what the planner selects between competing unit MTUs. This runs
 		// BEFORE the unknown-parent skip: with no interface-level `mtu`, a
 		// referenced sibling still pins the parent to a commit-visible value.
+		// #20456: skip disabled siblings (planPhysDesired skips unit.Disable
+		// before applying unit MTU overrides, mirroring vrrpEffectiveParentMTU).
 		parentMTU, parentUnit := ifc.MTU, -1
 		for _, un := range unitNums {
 			sib := ifc.Units[un]
-			if sib == nil || sib.VlanID > 0 || sib.Tunnel != nil || sib.MTU <= 0 {
+			if sib == nil || sib.Disable || sib.VlanID > 0 || sib.Tunnel != nil || sib.MTU <= 0 {
 				continue
 			}
 			if !referenced[ifName][un] {
@@ -92,15 +97,31 @@ func validateVlanUnitMTUStrict(cfg *Config) error {
 			parentMTU, parentUnit = sib.MTU, un
 			break
 		}
+		parentDefaulted := false
 		if parentMTU <= 0 {
-			// No interface-level `mtu` and no referenced sibling override:
-			// the parent runs whatever it runs, which the commit cannot see.
-			continue
+			// #20456: when a physical/RETH parent is zone-referenced and not
+			// externally MTU-owned, planPhysDesired materialises Linux's
+			// default physical MTU (1500) on the parent link. Unzoned or
+			// externally owned parents keep their running MTU unknown here.
+			if len(referenced[ifName]) == 0 || vlanParentMTUExternallyOwned20456(cfg, ifName, ifc) {
+				continue
+			}
+			parentMTU = defaultVlanParentMTU20456
+			parentDefaulted = true
 		}
 		for _, un := range unitNums {
 			unit := ifc.Units[un]
 			if unit == nil || unit.VlanID <= 0 || unit.MTU <= parentMTU {
 				continue
+			}
+			if parentDefaulted {
+				return fmt.Errorf("interfaces %s unit %d: family mtu %d exceeds "+
+					"default parent mtu %d (no interface mtu configured; planner "+
+					"materialises %d on zone-referenced parent) — Linux refuses a "+
+					"VLAN child MTU above its parent's, so the committed MTU would "+
+					"never be realised; lower the unit's family mtu or configure "+
+					"interface mtu (#9837, #20456)",
+					ifName, un, unit.MTU, parentMTU, parentMTU)
 			}
 			if parentUnit < 0 {
 				return fmt.Errorf("interfaces %s unit %d: family mtu %d exceeds "+
@@ -122,6 +143,44 @@ func validateVlanUnitMTUStrict(cfg *Config) error {
 		}
 	}
 	return nil
+}
+
+const defaultVlanParentMTU20456 = 1500
+
+func vlanParentMTUExternallyOwned20456(cfg *Config, ifName string, ifc *InterfaceConfig) bool {
+	if ifc == nil {
+		return true
+	}
+	if ifName == "irb" || IsLoopbackIfName(ifName) || IsLogicalTunnelInterface(ifName) || IsSecureTunnelIfName(ifName) {
+		return true
+	}
+	phys := LinuxIfName(ifName)
+	if phys == "lo" {
+		return true
+	}
+	for _, other := range cfg.Interfaces.Interfaces {
+		if other == nil {
+			continue
+		}
+		if other.LocalFabricMember != "" && LinuxIfName(other.LocalFabricMember) == phys {
+			return true
+		}
+		if len(other.FabricMembers) > 0 && len(other.Name) <= 15 &&
+			other.Name != "" && other.Name == LinuxIfName(other.Name) && LinuxIfName(other.Name) == phys {
+			return true
+		}
+		if other.Tunnel != nil && other.Tunnel.Name != "" &&
+			TunnelHasUsableEndpoints(other.Tunnel) && LinuxIfName(other.Tunnel.Name) == phys {
+			return true
+		}
+		for _, u := range other.Units {
+			if u != nil && u.Tunnel != nil && u.Tunnel.Name != "" &&
+				TunnelHasUsableEndpoints(u.Tunnel) && LinuxIfName(u.Tunnel.Name) == phys {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // vlanUnitMTUReferencedUnits9837 collects, per interface, the unit numbers
