@@ -61,7 +61,7 @@ func SourceNATPoolReportableAddresses(pool *NATPool, poolName string, overBudget
 	if reason := SourceNATPoolDisarmedReason(pool, poolName, overBudget); reason != "" {
 		return 0, reason
 	}
-	total := sourceNATPoolUniqueAddressCount(SourceNATPoolMembers(pool))
+	total := sourceNATPoolEffectiveUniqueAddressCount(pool)
 	maxInt := uint64(^uint(0) >> 1)
 	if total > maxInt {
 		return int(maxInt), ""
@@ -101,6 +101,7 @@ func SourceNATPoolExpandedAddresses(pool *NATPool) ([]netip.Addr, bool) {
 		return nil, false
 	}
 	members := SourceNATPoolMembers(pool)
+	excludes := sourceNATPoolExcludeIntervals(pool.ExcludeAddresses)
 	seen := make(map[netip.Addr]struct{})
 	var out []netip.Addr
 	for _, member := range members {
@@ -119,7 +120,7 @@ func SourceNATPoolExpandedAddresses(pool *NATPool) ([]netip.Addr, bool) {
 			last = netip.AddrFrom16(interval.hi)
 		}
 		for {
-			if _, dup := seen[cur]; !dup {
+			if _, dup := seen[cur]; !dup && !sourceNATPoolAddrExcluded(cur, excludes) {
 				seen[cur] = struct{}{}
 				out = append(out, cur)
 			}

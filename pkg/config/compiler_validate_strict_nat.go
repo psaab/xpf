@@ -1899,6 +1899,19 @@ func validateSourceNATPoolAddressGrammarStrict(cfg *Config, lenient bool) error 
 						name, rs.Name, rule.Name, a, reason, outcome)
 				}
 			}
+			// #20286: an all-excluded pool commits zero effective addresses and
+			// becomes EmptyPool in the dataplane, dropping every flow on the rule.
+			if len(pool.ExcludeAddresses) > 0 && sourceNATPoolEffectiveUniqueAddressCount(pool) == 0 {
+				outcome := "the commit is refused"
+				if lenient {
+					outcome = "the rule commits but the dataplane marks the pool " +
+						"unusable (EmptyPool) and drops it at runtime, silently stopping translation"
+				}
+				return fmt.Errorf(
+					"source-nat pool %q (referenced by rule-set %q rule %q) has all "+
+						"pool addresses excluded by pool `exclude`; %s (#20286)",
+					name, rs.Name, rule.Name, outcome)
+			}
 		}
 	}
 	return nil
@@ -5239,6 +5252,11 @@ func SourceNATPoolUnusableReason(pool *NATPool) string {
 			break
 		}
 	}
+	// #20286: if every valid member is subtracted by ExcludeAddresses, the
+	// runtime pool allocator has 0 usable addresses and stamps EmptyPool.
+	if reason == "" && len(pool.ExcludeAddresses) > 0 && sourceNATPoolEffectiveUniqueAddressCount(pool) == 0 {
+		reason = "empty_pool"
+	}
 	// #5875: an IPv6 member carrying a `%<zone>` qualifier is not
 	// dataplane-representable (std::net::IpAddr has no zone model).
 	for _, a := range members {
@@ -5406,7 +5424,7 @@ func sourceNATAggregateReferencedCharges(cfg *Config) []sourceNATAggregatePoolCh
 			// expanded address cardinality as Rust's first-occurrence dedupe:
 			// overlapping and repeated members contribute no extra allocator
 			// slots or port capacity.
-			poolAddrs := sourceNATPoolUniqueAddressCount(SourceNATPoolMembers(pool))
+			poolAddrs := sourceNATPoolEffectiveUniqueAddressCount(pool)
 			// Port range: CONSULT the shared resolver rather than recompute
 			// from the raw fields (#6812 F2 round 3). SourceNATPoolPortRange is
 			// what the snapshot builder ships to the dataplane
