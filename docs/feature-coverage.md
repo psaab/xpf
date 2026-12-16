@@ -834,20 +834,28 @@ the userspace dataplane admission boundary is in
 - **gRPC API**: 48+ RPCs (config, sessions, stats, routes, IPsec, DHCP,
   cluster).
 - **REST API**: HTTP on port 8080 (health, Prometheus, config). Broad
-  surface parity with gRPC, but NOT parity of the cluster guards: the
-  configure-mode entry point (`pkg/api/config.go`) has no RG0 check,
-  where gRPC guards on `IsLocalPrimary(0)` and the interactive CLI has
-  its own check (#6890).
+  surface parity with gRPC. Configure-mode mutations enter through
+  `configstore.Store` (`pkg/api/config.go` calls `EnterConfigureSession` and
+  returns HTTP 409 on `ErrClusterReadOnly`), so once the store's cluster
+  read-only gate is armed a seated secondary rejects REST configure too
+  (`#6890` closed; REST has no separate transport-level `IsLocalPrimary(0)`
+  pre-check ahead of the store gate during the brief pre-first-reconcile
+  window).
 - **Config management**: candidate/active with commit model, 50 rollback
   slots, `load override`/`load merge`, `show | display set`.
-- **Configure mode protection**: the RG0 primary is the intended config
-  authority, and on a secondary **whose read-only gate is armed** the
-  configstore rejects every user mutation (`ErrClusterReadOnly`) at every
-  entry point. Arming happens only on an RG0 transition
-  (`applyRG0OwnershipTransition`) and `clusterReadOnly` starts `false`,
-  so a node that cold-starts as secondary and never transitions is NOT
-  gated — see `pkg/configstore/README.md` "Cluster read-only gate" and
-  #6890 (#6889 is the dropped-event variant).
+- **Configure mode protection**: the RG0 primary is the config authority.
+  Once armed, `configstore.Store` rejects every user mutation
+  (`ErrClusterReadOnly`) across every entry point (console CLI, remote CLI,
+  gRPC, and REST). `reconcileRG0ConfigOwnership` (`pkg/daemon/daemon_ha.go`,
+  invoked at the top of `reconcileRGState`) derives the gate from local RG0
+  state (`StatePrimary` -> writable; `StateSecondary` / `StateSecondaryHold`
+  -> read-only; `StateLost` / `StateDisabled` untouched), closing both the
+  cold-start never-transitioned secondary (`#6890`) and dropped-event
+  (`#6889`) gaps. `clusterReadOnly` starts `false` before the first reconcile
+  pass, so gating converges on the first reconcile pass (and within one
+  reconcile pass after a dropped event) rather than instantaneously — see
+  `pkg/cluster/README.md` and `pkg/configstore/README.md` "Cluster read-only
+  gate".
 - **DHCP server**: Kea integration with lease display; static / fixed /
   reserved host bindings (`static-binding <mac> { fixed-address; host-name; }`
   under `dhcp-local-server`/`dhcpv6-local-server` → Kea per-subnet
