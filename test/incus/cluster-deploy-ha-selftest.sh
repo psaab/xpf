@@ -444,6 +444,141 @@ run_20254_tests() {
 }
 run_20254_tests
 
+# ── #20255: deploy_canonical_reset preflights MemTotal & conflicts BEFORE stopping xpfd ──
+
+run_20255_case() {
+	local name="$1" mode="$2"
+	local d="$WORK/20255-$name"
+	mkdir -p "$d"
+	local conf="$d/cluster.conf"
+	printf 'system { host-name fw; }\n' >"$conf"
+	local rc=0
+	(
+		source "$ROOT/test/incus/deploy-lib.sh"
+		info() { echo "INFO: $*"; }
+		warn() { echo "WARN: $*" >&2; }
+		die()  { echo "DIE: $*" >&2; exit 1; }
+		sleep() { :; }
+		DEPLOY_CANONICAL_RESET_STAGGER_S=0
+		XPF_CLUSTER_HUGEPAGES=1440
+		incus() {
+			local sub="$1"; shift
+			if [[ "$sub" == "file" ]]; then
+				printf 'PUSH %s\n' "$*" >>"$d/events.log"
+				return 0
+			fi
+			while [[ "${1:-}" == -* && "$1" != "--" ]]; do shift; done
+			local inst="$1"; shift
+			[[ "${1:-}" == "--" ]] && shift
+			printf 'EXEC %s %s\n' "$inst" "$*" >>"$d/events.log"
+			case "$*" in
+			"cat /proc/meminfo")
+				if [[ "$mode" == "undersized_fw0" && "$inst" == "loss:fw0" ]]; then
+					# 4 GiB VM cannot fit 1440 x 2 MiB (2880 MiB) + 2048 MiB floor
+					printf 'MemTotal:       4194304 kB\nHugePages_Total:       0\nHugePages_Free:        0\n'
+				else
+					printf 'MemTotal:      16777216 kB\nHugePages_Total:    1440\nHugePages_Free:     1440\n'
+				fi
+				return 0
+				;;
+			"rm -f /etc/sysctl.d/90-xpf-hugepages.conf")
+				: >"$d/removed-90-${inst//:/_}"
+				return 0
+				;;
+			*"vm/nr_hugepages"*)
+				if [[ "$mode" == "conflict_fw1" && "$inst" == "loss:fw1" ]]; then
+					printf '/etc/sysctl.d/95-stray-hugepages.conf\n'
+				elif [[ "$mode" == "stale_90_ok" && ! -f "$d/removed-90-${inst//:/_}" ]]; then
+					printf '/etc/sysctl.d/90-xpf-hugepages.conf\n'
+				fi
+				return 0
+				;;
+			"rm -rf /etc/xpf/.configdb")
+				if [[ "$mode" == "clear_fail" && "$inst" == "loss:fw1" ]]; then
+					return 1
+				fi
+				return 0
+				;;
+			"sysctl -w vm.nr_hugepages="*)
+				if [[ "$mode" == "late_fail" ]]; then
+					return 1
+				fi
+				return 0
+				;;
+			"systemctl start xpfd")
+				if [[ "$mode" == "late_fail" && "$inst" == "loss:fw0" ]]; then
+					return 1
+				fi
+				return 0
+				;;
+			esac
+			return 0
+		}
+		deploy_reassert_primary_node0() { :; }
+		deploy_verify_manual_clear() { :; }
+		deploy_verify_canonical_config_parity() { :; }
+		deploy_canonical_reset loss:fw0 loss:fw1 "$conf" ""
+		if declare -F _cr_late_fail >/dev/null 2>&1; then
+			echo "LEAKED_CR_LATE_FAIL" >&2
+			exit 1
+		fi
+	) >"$d/out.log" 2>"$d/err.log" || rc=$?
+	CASE_RC="$rc"
+	CASE_DIR="$d"
+}
+
+# (4a) Undersized VM (4 GiB) -> refuses BEFORE stopping either xpfd or clearing config DB
+run_20255_case "undersized" undersized_fw0
+if [[ "$CASE_RC" -ne 0 ]] &&
+	! grep -q 'systemctl stop xpfd' "$CASE_DIR/events.log" &&
+	! grep -q 'rm -rf /etc/xpf/\.configdb' "$CASE_DIR/events.log" &&
+	grep -Fq 'failed pre-stop hugepage MemTotal check' "$CASE_DIR/err.log"; then
+	ok "#20255 undersized VM refuses canonical reset BEFORE any systemctl stop or DB clear"
+else
+	bad "#20255 undersized VM unexpected (rc=$CASE_RC) events=$(cat "$CASE_DIR/events.log") err=$(cat "$CASE_DIR/err.log")"
+fi
+
+# (4b) Conflicting sysctl file on fw1 -> refuses BEFORE stopping either xpfd
+run_20255_case "conflict" conflict_fw1
+if [[ "$CASE_RC" -ne 0 ]] &&
+	! grep -q 'systemctl stop xpfd' "$CASE_DIR/events.log" &&
+	! grep -q 'rm -rf /etc/xpf/\.configdb' "$CASE_DIR/events.log" &&
+	grep -Fq '95-stray-hugepages.conf' "$CASE_DIR/err.log"; then
+	ok "#20255 conflicting hugepage sysctl refuses canonical reset BEFORE any systemctl stop"
+else
+	bad "#20255 conflict unexpected (rc=$CASE_RC) events=$(cat "$CASE_DIR/events.log") err=$(cat "$CASE_DIR/err.log")"
+fi
+
+# (4c) Known removable 90-xpf-hugepages.conf is NOT falsely rejected in preflight
+run_20255_case "stale90" stale_90_ok
+if [[ "$CASE_RC" -eq 0 ]]; then
+	ok "#20255 known removable 90-xpf-hugepages.conf passes pre-stop conflict preflight"
+else
+	bad "#20255 stale 90-xpf-hugepages.conf unexpectedly failed (rc=$CASE_RC) err=$(cat "$CASE_DIR/err.log")"
+fi
+
+# (4d) Late Step 2 provisioning failure -> attempts best-effort restart of both nodes and reports restart error
+run_20255_case "latefail" late_fail
+if [[ "$CASE_RC" -ne 0 ]] &&
+	grep -q '^EXEC loss:fw1 systemctl start xpfd$' "$CASE_DIR/events.log" &&
+	grep -q '^EXEC loss:fw0 systemctl start xpfd$' "$CASE_DIR/events.log" &&
+	grep -Fq 'failed to restart xpfd on loss:fw0' "$CASE_DIR/err.log"; then
+	ok "#20255 late Step 2 failure attempts restart of both nodes and reports restart failure explicitly"
+else
+	bad "#20255 late failure recovery unexpected (rc=$CASE_RC) events=$(cat "$CASE_DIR/events.log") err=$(cat "$CASE_DIR/err.log")"
+fi
+
+# (4e) deploy_clear_config_state failure triggers _cr_late_fail best-effort restart of BOTH nodes
+run_20255_case "clearfail" clear_fail
+if [[ "$CASE_RC" -ne 0 ]] &&
+	grep -q '^EXEC loss:fw1 systemctl start xpfd$' "$CASE_DIR/events.log" &&
+	grep -q '^EXEC loss:fw0 systemctl start xpfd$' "$CASE_DIR/events.log" &&
+	grep -Fq 'failed to clear /etc/xpf/.configdb on loss:fw1' "$CASE_DIR/err.log"; then
+	ok "#20255 deploy_clear_config_state failure triggers best-effort restart of both nodes before dying"
+else
+	bad "#20255 deploy_clear_config_state failure did not trigger recovery (rc=$CASE_RC) events=$(cat "$CASE_DIR/events.log") err=$(cat "$CASE_DIR/err.log")"
+fi
+
 echo "----------------------------------------"
 echo "cluster-deploy-ha selftest: $PASS passed, $FAIL failed"
 [[ "$FAIL" -eq 0 ]]

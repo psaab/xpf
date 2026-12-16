@@ -2829,11 +2829,11 @@ DEPLOY_CONFIG_PARITY_DELAY="${DEPLOY_CONFIG_PARITY_DELAY:-2}"
 deploy_clear_config_state() {
 	local rinst="$1"
 	incus exec -n "$rinst" -- rm -rf /etc/xpf/.configdb \
-		|| die "canonical reset: failed to clear /etc/xpf/.configdb on $rinst"
+		|| { echo "FATAL: canonical reset: failed to clear /etc/xpf/.configdb on $rinst" >&2; return 1; }
 	incus exec -n "$rinst" -- rm -f /etc/xpf/rescue.conf \
-		|| die "canonical reset: failed to clear /etc/xpf/rescue.conf on $rinst"
+		|| { echo "FATAL: canonical reset: failed to clear /etc/xpf/rescue.conf on $rinst" >&2; return 1; }
 	incus exec -n "$rinst" -- bash -c 'set -e; find /etc/xpf -maxdepth 1 -type f -regextype posix-extended -regex ".*/xpf[.]conf[.][0-9]+" -delete; remaining=$(find /etc/xpf -maxdepth 1 -type f -regextype posix-extended -regex ".*/xpf[.]conf[.][0-9]+" -print -quit); if [ -n "$remaining" ]; then echo "refusing: rollback slot survived canonical reset: $remaining" >&2; exit 1; fi' \
-		|| die "canonical reset: failed to clear numbered rollback slots on $rinst"
+		|| { echo "FATAL: canonical reset: failed to clear numbered rollback slots on $rinst" >&2; return 1; }
 }
 
 # deploy_canonical_conf_has_cos <conf_path>: rc 0 iff the canonical config file
@@ -3075,6 +3075,17 @@ deploy_canonical_reset() {
 		|| die "canonical reset: refusing to stop cluster — $cluster_conf failed pre-stop config/key render validation"
 	hp_pages=$(deploy_hugepages_target "$cluster_conf") \
 		|| die "canonical reset: refusing to stop cluster — invalid hugepage target for $cluster_conf"
+	# #20255: preflight MemTotal and unknown conflicting sysctl files before stopping xpfd.
+	local hp_conflicts stale_path="${DEPLOY_HUGEPAGES_SYSCTL_ROOT:-}${DEPLOY_HUGEPAGES_STALE_CONF}"
+	for rinst in "$r1" "$r0"; do
+		deploy_check_hugepage_memtotal "$rinst" "$hp_pages" \
+			|| die "canonical reset: refusing to stop cluster — $rinst failed pre-stop hugepage MemTotal check (${hp_pages} pages)"
+		hp_conflicts=$(_deploy_hugepages_conflicting_files "$rinst") \
+			|| die "canonical reset: refusing to stop cluster — failed to scan hugepage sysctl conflicts on $rinst"
+		hp_conflicts=$(printf '%s\n' "$hp_conflicts" | grep -Fvxe "$stale_path" || true)
+		[[ -z "$hp_conflicts" ]] \
+			|| die "canonical reset: refusing to stop cluster — conflicting hugepage sysctl file(s) on $rinst: ${hp_conflicts//$'\n'/, }"
+	done
 
 	# Step 1: stop xpfd on BOTH nodes (node1, then node0) BEFORE any config/DB
 	# mutation so neither peer can sync stale in-memory config back.
@@ -3084,6 +3095,18 @@ deploy_canonical_reset() {
 	incus exec -n "$r0" -- systemctl stop xpfd \
 		|| die "canonical reset: failed to stop xpfd on $r0 — aborting before config/DB mutation"
 
+	# #20255: on late Step 2 failure while stopped, best-effort restart both units.
+	_cr_late_fail() {
+		local msg="$1" n
+		warn "canonical reset: late failure while xpfd stopped ($msg); attempting best-effort restart of $r1 and $r0"
+		for n in "$r1" "$r0"; do
+			incus exec -n "$n" -- systemctl start xpfd >/dev/null 2>&1 \
+				|| warn "canonical reset recovery: failed to restart xpfd on $n"
+		done
+		unset -f _cr_late_fail
+		die "$msg"
+	}
+
 	# Step 2: push rendered canonical config, clear DB/rescue/rollback state,
 	# and provision persistent+live 2 MiB hugepages (#18789) on BOTH nodes while
 	# both daemons are stopped (UMEM is released, so pool reservation succeeds
@@ -3091,18 +3114,20 @@ deploy_canonical_reset() {
 	for rinst in "$r1" "$r0"; do
 		info "Canonical reset: pushing canonical config and clearing DB/rollback state on $rinst..."
 		incus exec -n "$rinst" -- mkdir -p /etc/xpf \
-			|| die "canonical reset: failed to ensure /etc/xpf on $rinst"
+			|| _cr_late_fail "canonical reset: failed to ensure /etc/xpf on $rinst"
 		push_rc=0
 		deploy_push_cluster_conf "$cluster_conf" "$key_file" "$rinst" /etc/xpf/xpf.conf || push_rc=$?
 		case "$push_rc" in
 		0) ;;
-		2) die "canonical reset: refusing to push $cluster_conf to $rinst (see the cluster key message above)" ;;
-		*) die "canonical reset: pushing $cluster_conf to $rinst failed (exit $push_rc)" ;;
+		2) _cr_late_fail "canonical reset: refusing to push $cluster_conf to $rinst (see the cluster key message above)" ;;
+		*) _cr_late_fail "canonical reset: pushing $cluster_conf to $rinst failed (exit $push_rc)" ;;
 		esac
-		deploy_clear_config_state "$rinst"
+		deploy_clear_config_state "$rinst" \
+			|| _cr_late_fail "canonical reset: failed to clear config state on $rinst"
 		deploy_provision_hugepages "$rinst" "$hp_pages" \
-			|| die "canonical reset: failed to provision 2 MiB hugepages (${hp_pages}) on $rinst (#18789)"
+			|| _cr_late_fail "canonical reset: failed to provision 2 MiB hugepages (${hp_pages}) on $rinst (#18789)"
 	done
+	unset -f _cr_late_fail
 
 	# Step 3: start node1 alone, stagger, then start node0.
 	info "Canonical reset: starting xpfd on $r1 alone..."
