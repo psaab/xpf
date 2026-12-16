@@ -56,15 +56,68 @@ type Client struct {
 // Option configures New or NewUnix.
 type Option func(*Client)
 
+// canonicalRedirectOrigin normalizes a URL's scheme and host:port (applying
+// standard default ports for http/https) for strict same-origin redirect checks
+// (#20419).
+func canonicalRedirectOrigin(u *url.URL) (scheme, hostPort string) {
+	if u == nil {
+		return "", ""
+	}
+	scheme = strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" {
+		switch scheme {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		}
+	}
+	if port != "" {
+		return scheme, net.JoinHostPort(host, port)
+	}
+	return scheme, host
+}
+
+// defaultCheckRedirect enforces a same-origin redirect policy so SDK
+// credentials (X-API-Key, X-Config-Session, Authorization) and replayable
+// 307/308 JSON request bodies are never sent to a different host, port, or
+// scheme (including HTTPS-to-HTTP downgrades) (#20419).
+func defaultCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if len(via) == 0 {
+		return nil
+	}
+	origScheme, origHost := canonicalRedirectOrigin(via[0].URL)
+	nextScheme, nextHost := canonicalRedirectOrigin(req.URL)
+	if origScheme != nextScheme || origHost != nextHost {
+		req.Header.Del("X-API-Key")
+		req.Header.Del(ConfigSessionHeader)
+		req.Header.Del("Authorization")
+		req.Header.Del("Cookie")
+		return fmt.Errorf("client: refusing cross-origin redirect from %s://%s to %s://%s",
+			origScheme, origHost, nextScheme, nextHost)
+	}
+	return nil
+}
+
 // WithHTTPClient overrides the underlying *http.Client (useful for custom TLS
 // roots or httptest servers) without mutating the caller-provided client.
-// When combined with NewUnix, the Unix domain socket dialer is preserved on a
-// cloned client/transport and non-*http.Transport RoundTrippers fail closed so
-// traffic can never escape to TCP host "xpf:80" (#20390).
+// If hc.CheckRedirect is nil, the SDK installs its default same-origin
+// redirect policy so credentials and bodies cannot leak across origins
+// (#20419). When combined with NewUnix, the Unix domain socket dialer is
+// preserved on a cloned client/transport and non-*http.Transport RoundTrippers
+// fail closed so traffic can never escape to TCP host "xpf:80" (#20390).
 func WithHTTPClient(hc *http.Client) Option {
 	return func(c *Client) {
 		if hc != nil {
 			cloned := *hc
+			if cloned.CheckRedirect == nil {
+				cloned.CheckRedirect = defaultCheckRedirect
+			}
 			c.httpClient = &cloned
 		}
 	}
@@ -75,7 +128,7 @@ func WithHTTPClient(hc *http.Client) Option {
 func WithTimeout(d time.Duration) Option {
 	return func(c *Client) {
 		if c.httpClient == nil {
-			c.httpClient = &http.Client{Timeout: d}
+			c.httpClient = &http.Client{Timeout: d, CheckRedirect: defaultCheckRedirect}
 			return
 		}
 		cloned := *c.httpClient
@@ -111,8 +164,11 @@ func WithConfigSession(sessionID string) Option {
 // "http://127.0.0.1:8080").
 func New(baseURL string, opts ...Option) *Client {
 	c := &Client{
-		baseURL:    strings.TrimRight(baseURL, "/"),
-		httpClient: &http.Client{Timeout: 30 * time.Second},
+		baseURL: strings.TrimRight(baseURL, "/"),
+		httpClient: &http.Client{
+			Timeout:       30 * time.Second,
+			CheckRedirect: defaultCheckRedirect,
+		},
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -143,7 +199,8 @@ func NewUnix(sockPath string, opts ...Option) *Client {
 	c := &Client{
 		baseURL: "http://xpf",
 		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
+			Timeout:       30 * time.Second,
+			CheckRedirect: defaultCheckRedirect,
 		},
 	}
 	for _, opt := range opts {
@@ -151,9 +208,12 @@ func NewUnix(sockPath string, opts ...Option) *Client {
 			opt(c)
 		}
 	}
-	hc := &http.Client{Timeout: 30 * time.Second}
+	hc := &http.Client{Timeout: 30 * time.Second, CheckRedirect: defaultCheckRedirect}
 	if c.httpClient != nil {
 		cloned := *c.httpClient
+		if cloned.CheckRedirect == nil {
+			cloned.CheckRedirect = defaultCheckRedirect
+		}
 		hc = &cloned
 	}
 	switch tr := hc.Transport.(type) {
