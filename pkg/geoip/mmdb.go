@@ -2,6 +2,7 @@ package geoip
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -51,6 +52,14 @@ const (
 	// maxCollectionItems caps map pairs or array elements decoded in a single
 	// container to prevent OOM allocation bombs.
 	maxCollectionItems = 65536
+
+	// maxRecordBytes caps cumulative key and scalar payload bytes examined or
+	// materialized while decoding a single data-section record (#20048).
+	maxRecordBytes = 256 * 1024
+
+	// maxMapKeyBytes caps any single MMDB map key compared during record
+	// lookup; legitimate GeoIP schema keys are short ASCII identifiers (#20048).
+	maxMapKeyBytes = 256
 )
 
 var metadataMarker = []byte("\xab\xcd\xefMaxMind.com")
@@ -563,9 +572,14 @@ func (d *DB) lookupNode(ip netip.Addr) (dataOff uint64, pfx netip.Prefix, found 
 // walkNetworks visits every data-bearing network in the search tree, skipping
 // IPv6 transition aliases onto the IPv4 subtree and enforcing MaxNetworks and
 // maxWalkSteps.
-func (d *DB) walkNetworks(fn func(pfx netip.Prefix, dataOff uint64) error) error {
+func (d *DB) walkNetworks(ctx context.Context, fn func(pfx netip.Prefix, dataOff uint64) error) error {
 	if len(d.buf) == 0 {
 		return errors.New("geoip database is closed")
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 	nc := d.meta.NodeCount
 	v6 := d.meta.IPVersion == 6
@@ -595,6 +609,11 @@ func (d *DB) walkNetworks(fn func(pfx netip.Prefix, dataOff uint64) error) error
 		stack = stack[:len(stack)-1]
 		for {
 			steps++
+			if ctx != nil && steps&0x3ff == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
 			if steps > stepCap {
 				return fmt.Errorf("geoip database %s: search-tree walk exceeded %d steps", d.path, stepCap)
 			}
@@ -669,12 +688,18 @@ func (d *DB) walkNetworks(fn func(pfx netip.Prefix, dataOff uint64) error) error
 // EachCountry calls fn for every network in the database that has a valid
 // country code. Shared data-section offsets are decoded at most once.
 func (d *DB) EachCountry(fn func(netip.Prefix, CountryCode)) error {
+	return d.EachCountryContext(context.Background(), fn)
+}
+
+// EachCountryContext is like EachCountry but aborts promptly if ctx is canceled
+// or expires while walking large or hostile databases (#20048).
+func (d *DB) EachCountryContext(ctx context.Context, fn func(netip.Prefix, CountryCode)) error {
 	if d.kind == KindASN {
 		return fmt.Errorf("geoip database %s is an ASN database and carries no countries", d.path)
 	}
 	dataSlice := d.buf[d.dataStart:d.dataEnd]
 	cache := make(map[uint64]CountryCode)
-	return d.walkNetworks(func(pfx netip.Prefix, dataOff uint64) error {
+	return d.walkNetworks(ctx, func(pfx netip.Prefix, dataOff uint64) error {
 		cc, cached := cache[dataOff]
 		if !cached {
 			iso, err := d.decodeCountryAt(dataSlice, dataOff)
@@ -699,12 +724,18 @@ func (d *DB) EachCountry(fn func(netip.Prefix, CountryCode)) error {
 // EachASN calls fn for every network in the database that has a non-zero ASN.
 // Shared data-section offsets are decoded at most once.
 func (d *DB) EachASN(fn func(netip.Prefix, uint32)) error {
+	return d.EachASNContext(context.Background(), fn)
+}
+
+// EachASNContext is like EachASN but aborts promptly if ctx is canceled or
+// expires while walking large or hostile databases (#20048).
+func (d *DB) EachASNContext(ctx context.Context, fn func(netip.Prefix, uint32)) error {
 	if d.kind == KindCountry {
 		return fmt.Errorf("geoip database %s is a country database and carries no AS numbers", d.path)
 	}
 	dataSlice := d.buf[d.dataStart:d.dataEnd]
 	cache := make(map[uint64]uint32)
-	return d.walkNetworks(func(pfx netip.Prefix, dataOff uint64) error {
+	return d.walkNetworks(ctx, func(pfx netip.Prefix, dataOff uint64) error {
 		asn, cached := cache[dataOff]
 		if !cached {
 			parsed, _, err := d.decodeASNAt(dataSlice, dataOff)
@@ -780,6 +811,7 @@ type mmdbDecoder struct {
 	stepsLeft int
 	nodesLeft int
 	bytesLeft int
+	maxBytes  int
 }
 
 func newRecordDecoder(data []byte) mmdbDecoder {
@@ -787,7 +819,18 @@ func newRecordDecoder(data []byte) mmdbDecoder {
 		data:      data,
 		stepsLeft: maxDecodeSteps,
 		nodesLeft: maxMetadataNodes,
+		bytesLeft: maxRecordBytes,
+		maxBytes:  maxRecordBytes,
+	}
+}
+
+func newMetadataDecoder(data []byte) mmdbDecoder {
+	return mmdbDecoder{
+		data:      data,
+		stepsLeft: maxDecodeSteps,
+		nodesLeft: maxMetadataNodes,
 		bytesLeft: maxMetadataBytes,
+		maxBytes:  maxMetadataBytes,
 	}
 }
 
@@ -809,7 +852,7 @@ func (dec *mmdbDecoder) consumeNode() error {
 
 func (dec *mmdbDecoder) consumeBytes(n uint64) error {
 	if n > uint64(dec.bytesLeft) {
-		return fmt.Errorf("mmdb decoded payload budget (%d bytes) exceeded", maxMetadataBytes)
+		return fmt.Errorf("mmdb decoded payload budget (%d bytes) exceeded", dec.maxBytes)
 	}
 	dec.bytesLeft -= int(n)
 	return nil
@@ -920,11 +963,11 @@ func (dec *mmdbDecoder) lookupMapPath(off uint64, keys ...string) (any, bool, er
 		foundKey := false
 		var valOff uint64
 		for pair := uint64(0); pair < size; pair++ {
-			k, afterKey, err := dec.decodeString(pos, 0)
+			matched, afterKey, err := dec.matchMapKey(pos, wantKey)
 			if err != nil {
 				return nil, false, err
 			}
-			if k == wantKey {
+			if matched {
 				foundKey = true
 				valOff = afterKey
 				break
@@ -1082,6 +1125,53 @@ func (dec *mmdbDecoder) decodeString(off uint64, hops int) (string, uint64, erro
 	return dec.decodeStringDirect(off)
 }
 
+// matchMapKey compares a map key string at off against wantKey in place
+// without allocating, while enforcing maxMapKeyBytes and the decoder's step
+// and byte budgets (#20048).
+func (dec *mmdbDecoder) matchMapKey(off uint64, wantKey string) (bool, uint64, error) {
+	if err := dec.consumeStep(); err != nil {
+		return false, 0, err
+	}
+	if off >= uint64(len(dec.data)) {
+		return false, 0, fmt.Errorf("mmdb string offset %d out of bounds", off)
+	}
+	strOff := off
+	var after uint64
+	isPtr := dec.data[off]>>5 == mmdbTypePointer
+	if isPtr {
+		target, afterPtr, err := dec.readPointer(off)
+		if err != nil {
+			return false, 0, err
+		}
+		resolved, err := dec.resolvePointer(target, 1)
+		if err != nil {
+			return false, 0, err
+		}
+		strOff = resolved
+		after = afterPtr
+	}
+	typ, size, pos, err := dec.readHeader(strOff)
+	if err != nil {
+		return false, 0, err
+	}
+	if typ != mmdbTypeString {
+		return false, 0, fmt.Errorf("mmdb expected string (type 2), got type %d at offset %d", typ, strOff)
+	}
+	if size > maxMapKeyBytes {
+		return false, 0, fmt.Errorf("mmdb map key length %d exceeds limit %d at offset %d", size, maxMapKeyBytes, strOff)
+	}
+	if size > uint64(len(dec.data))-pos {
+		return false, 0, fmt.Errorf("mmdb string length %d exceeds remaining bytes at offset %d", size, strOff)
+	}
+	if err := dec.consumeBytes(size); err != nil {
+		return false, 0, err
+	}
+	if !isPtr {
+		after = pos + size
+	}
+	return len(wantKey) == int(size) && string(dec.data[pos:pos+size]) == wantKey, after, nil
+}
+
 func (dec *mmdbDecoder) decodeStringDirect(off uint64) (string, uint64, error) {
 	typ, size, pos, err := dec.readHeader(off)
 	if err != nil {
@@ -1092,6 +1182,9 @@ func (dec *mmdbDecoder) decodeStringDirect(off uint64) (string, uint64, error) {
 	}
 	if size > uint64(len(dec.data))-pos {
 		return "", 0, fmt.Errorf("mmdb string length %d exceeds remaining bytes at offset %d", size, off)
+	}
+	if err := dec.consumeBytes(size); err != nil {
+		return "", 0, err
 	}
 	return string(dec.data[pos : pos+size]), pos + size, nil
 }
@@ -1126,6 +1219,9 @@ func (dec *mmdbDecoder) decodeScalarDirect(off uint64) (any, uint64, error) {
 	case mmdbTypeString:
 		if size > uint64(len(dec.data))-pos {
 			return nil, 0, fmt.Errorf("mmdb string out of bounds at offset %d", off)
+		}
+		if err := dec.consumeBytes(size); err != nil {
+			return nil, 0, err
 		}
 		return string(dec.data[pos : pos+size]), pos + size, nil
 	case mmdbTypeUint16, mmdbTypeUint32, mmdbTypeUint64:
@@ -1167,6 +1263,9 @@ func (dec *mmdbDecoder) decodeScalarDirect(off uint64) (any, uint64, error) {
 	case mmdbTypeBytes, mmdbTypeUint128:
 		if size > uint64(len(dec.data))-pos {
 			return nil, 0, fmt.Errorf("mmdb bytes out of bounds at offset %d", off)
+		}
+		if err := dec.consumeBytes(size); err != nil {
+			return nil, 0, err
 		}
 		out := make([]byte, size)
 		copy(out, dec.data[pos:pos+size])
@@ -1290,9 +1389,6 @@ func (dec *mmdbDecoder) decodeFull(off uint64, depth int, hops int) (any, uint64
 			if err != nil {
 				return nil, 0, err
 			}
-			if err := dec.consumeBytes(uint64(len(k))); err != nil {
-				return nil, 0, err
-			}
 			v, next, err := dec.decodeFull(next, depth+1, hops)
 			if err != nil {
 				return nil, 0, err
@@ -1321,22 +1417,12 @@ func (dec *mmdbDecoder) decodeFull(off uint64, depth int, hops int) (any, uint64
 		if err != nil {
 			return nil, 0, err
 		}
-		switch sv := v.(type) {
-		case string:
-			if err := dec.consumeBytes(uint64(len(sv))); err != nil {
-				return nil, 0, err
-			}
-		case []byte:
-			if err := dec.consumeBytes(uint64(len(sv))); err != nil {
-				return nil, 0, err
-			}
-		}
 		return v, next, nil
 	}
 }
 
 func parseMetadata(metaBytes []byte) (Metadata, error) {
-	dec := newRecordDecoder(metaBytes)
+	dec := newMetadataDecoder(metaBytes)
 	raw, _, err := dec.decodeFull(0, 0, 0)
 	if err != nil {
 		return Metadata{}, err

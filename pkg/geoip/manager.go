@@ -643,10 +643,10 @@ func (m *Manager) needsReload() bool {
 // is a no-op. If opening or walking fails, the last-known-good state is
 // preserved untouched.
 func (m *Manager) ReloadFromDisk() error {
-	return m.reloadFromDisk(nil)
+	return m.reloadFromDisk(context.Background(), nil)
 }
 
-func (m *Manager) reloadFromDisk(partialErr error) error {
+func (m *Manager) reloadFromDisk(ctx context.Context, partialErr error) error {
 	m.mu.RLock()
 	cfg := m.cfg
 	prevCountry := m.country
@@ -721,7 +721,7 @@ func (m *Manager) reloadFromDisk(partialErr error) error {
 		newASN = newCountry
 	}
 
-	snap, countries, asns, err := buildTableSnapshot(newCountry, newASN)
+	snap, countries, asns, err := buildTableSnapshotContext(ctx, newCountry, newASN)
 	if err != nil {
 		if newASN != nil && newASN != newCountry {
 			_ = newASN.Close()
@@ -923,7 +923,7 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 	}
 
 	if changed || m.needsReload() {
-		if err := m.reloadFromDisk(firstErr); err != nil {
+		if err := m.reloadFromDisk(ctx, firstErr); err != nil {
 			if firstErr != nil {
 				return firstErr
 			}
@@ -1085,12 +1085,16 @@ func (m *Manager) stopLoop() {
 }
 
 func buildTableSnapshot(countryDB, asnDB *DB) (*TableSnapshot, int, int, error) {
+	return buildTableSnapshotContext(context.Background(), countryDB, asnDB)
+}
+
+func buildTableSnapshotContext(ctx context.Context, countryDB, asnDB *DB) (*TableSnapshot, int, int, error) {
 	snap := &TableSnapshot{}
 	countrySeen := make(map[CountryCode]struct{}, 256)
 	asnSeen := make(map[uint32]struct{}, 1024)
 
 	if countryDB != nil {
-		err := countryDB.EachCountry(func(p netip.Prefix, cc CountryCode) {
+		err := countryDB.EachCountryContext(ctx, func(p netip.Prefix, cc CountryCode) {
 			countrySeen[cc] = struct{}{}
 			entry := CountryPrefixEntry{Prefix: p.String(), Country: cc.String()}
 			if p.Addr().Is4() {
@@ -1104,7 +1108,7 @@ func buildTableSnapshot(countryDB, asnDB *DB) (*TableSnapshot, int, int, error) 
 		}
 	}
 	if asnDB != nil {
-		err := asnDB.EachASN(func(p netip.Prefix, asn uint32) {
+		err := asnDB.EachASNContext(ctx, func(p netip.Prefix, asn uint32) {
 			asnSeen[asn] = struct{}{}
 			entry := ASNPrefixEntry{Prefix: p.String(), ASN: asn}
 			if p.Addr().Is4() {
