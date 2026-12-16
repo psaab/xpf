@@ -100,14 +100,14 @@ func (d *Daemon) reconcileClusterRAServices(reason string) {
 	if d.directVIPShuttingDown.Load() {
 		return
 	}
-	// #19359/#19761: converge RG-owned PD LAN IPv6 addresses on promotion/demotion,
-	// refresh kernel lifetimes on PD renewal before applying RA, and retry any
-	// outstanding PD address debt (pdAddrDirty) even when the RA digest is
-	// unchanged. Keep lastRAReconcileHash unlatched on transient netlink errors
-	// so the 2s cluster reconcile retries automatically.
-	pdConverged := true
+	// #19359/#19761/#20350: converge RG-owned PD LAN IPv6 addresses on
+	// promotion/demotion, refresh kernel lifetimes on PD renewal before applying
+	// RA, and retry any outstanding PD address debt (pdAddrDirty) even when the
+	// RA digest is unchanged. pdAddrDirty owns PD retry independently of
+	// lastRAReconcileHash so persistent PD debt does not re-drive unchanged RA
+	// applies or repeat the Info log every 2s.
 	if newHash != d.lastRAReconcileHash || pdDirty {
-		pdConverged = d.reconcileDHCPv6PDAddresses(cfg)
+		d.reconcileDHCPv6PDAddresses(cfg)
 	}
 	if newHash == d.lastRAReconcileHash && !d.raHasDeadSenders() && !owedGoodbyes {
 		return
@@ -123,7 +123,7 @@ func (d *Daemon) reconcileClusterRAServices(reason string) {
 	} else if d.lastRAReconcileHash != "" {
 		slog.Info("ra: cluster RA withdrawn (no active owner)", "reason", reason)
 	}
-	if pdConverged && !d.raHasOwedGoodbyes() {
+	if !d.raHasOwedGoodbyes() {
 		d.lastRAReconcileHash = newHash
 	}
 }

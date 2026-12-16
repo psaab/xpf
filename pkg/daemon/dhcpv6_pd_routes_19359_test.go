@@ -726,18 +726,21 @@ func TestDHCPv6PDTransientErrorKeepsRADigestUnlatchedAndRetries19359(t *testing.
 		d.getOrCreateRGState(1).SetVRRP("reth1", true)
 
 		d.reconcileClusterRAServices("promote-transient-err")
-		if d.lastRAReconcileHash != "" {
-			t.Fatalf("lastRAReconcileHash latched %q despite failed PD dump; 2s tick would never retry", d.lastRAReconcileHash)
+		if !d.pdAddrDirty.Load() {
+			t.Fatal("pdAddrDirty stayed false despite failed PD dump; 2s tick would never retry")
+		}
+		if d.lastRAReconcileHash == "" {
+			t.Fatal("lastRAReconcileHash stayed empty after successful RA apply; 2s tick would re-apply and log Info every tick (#20350)")
 		}
 		if fk.has("ge-0-0-1", "2600:1234:1000::1/64", vipstamp.ProtoDHCPv6PD) {
 			t.Fatal("unexpected install while dump failed")
 		}
 
-		// Clear transient error -> next 2s tick retries, installs address, and latches hash.
+		// Clear transient error -> next 2s tick retries PD via pdAddrDirty and converges.
 		fk.dumpErr = nil
 		d.reconcileClusterRAServices("reconcile-retry")
-		if d.lastRAReconcileHash == "" {
-			t.Fatal("lastRAReconcileHash stayed empty after retry converged")
+		if d.pdAddrDirty.Load() {
+			t.Fatal("pdAddrDirty remained true after retry converged")
 		}
 		if !fk.has("ge-0-0-1", "2600:1234:1000::1/64", vipstamp.ProtoDHCPv6PD) {
 			t.Fatal("retry tick did not install PD LAN address")
