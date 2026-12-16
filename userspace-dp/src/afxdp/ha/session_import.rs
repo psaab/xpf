@@ -1251,6 +1251,10 @@ impl crate::afxdp::ha::SessionDomain {
         self.sessions
             .owner_rg_indexes
             .clear(&self.sessions.synced, &self.sessions.forward_wire);
+        // #20173: clear standby LB DNAT bindings when clearing the HA session mirror.
+        if let Some(lb) = self.runtime_view().forwarding.lb.as_ref() {
+            lb.clear_dnat_store();
+        }
         drop(fence);
         Ok(counts)
     }

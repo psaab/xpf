@@ -348,11 +348,6 @@ impl InlineHostBuf {
     }
 
     #[inline]
-    pub(crate) fn len(&self) -> usize {
-        self.len as usize
-    }
-
-    #[inline]
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.buf[..self.len as usize]
     }

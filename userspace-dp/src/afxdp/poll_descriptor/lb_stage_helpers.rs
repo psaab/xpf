@@ -10,8 +10,53 @@ use crate::afxdp::icmp_ptb::{
     build_frag_needed_v4, build_packet_too_big_v6, clamp_next_hop_mtu,
 };
 use crate::afxdp::neighbor_probe_budget::{NeighborProbeBudget, try_trigger_budgeted_kernel_probe};
+use crate::afxdp::{PROTO_ICMP, PROTO_ICMPV6, reject_icmp_reply_suppressed};
+use crate::lb::DnatHaMeta;
 use crate::lb::packet::LbPacketError;
 use std::net::IpAddr;
+
+/// Resolve real non-zero ingress/egress zone IDs and logical/TX ifindexes for
+/// stateful LB DNAT HA delta replication (#20173).
+#[inline]
+pub(super) fn resolve_lb_ha_meta(
+    forwarding: &ForwardingState,
+    meta: UserspaceDpMeta,
+    ingress_zone_override: Option<u32>,
+    fabric_arrival_zone: Option<u32>,
+    egress_ifindex: i32,
+    tx_ifindex: i32,
+) -> DnatHaMeta {
+    let ingress_logical = resolve_ingress_logical_ifindex(
+        forwarding,
+        meta.ingress_ifindex as i32,
+        meta.ingress_vlan_id,
+    )
+    .unwrap_or(meta.ingress_ifindex as i32);
+    let ingress_zone = ingress_zone_override
+        .or(fabric_arrival_zone)
+        .or_else(|| forwarding.ifindex_to_zone_id.get(&ingress_logical).copied())
+        .or_else(|| {
+            forwarding
+                .ifindex_to_zone_id
+                .get(&(meta.ingress_ifindex as i32))
+                .copied()
+        })
+        .unwrap_or(0);
+    let egress_zone = forwarding
+        .ifindex_to_zone_id
+        .get(&egress_ifindex)
+        .copied()
+        .or_else(|| forwarding.ifindex_to_zone_id.get(&tx_ifindex).copied())
+        .unwrap_or(0);
+    DnatHaMeta {
+        ingress_zone,
+        egress_zone,
+        ingress_ifindex: ingress_logical,
+        ingress_vlan_id: meta.ingress_vlan_id,
+        egress_ifindex,
+        tx_ifindex,
+    }
+}
 
 #[inline]
 pub(super) fn trigger_lb_neighbor_probe(
@@ -128,6 +173,18 @@ pub(super) fn handle_lb_packet_error(
             scratch.scratch_recycle.push(desc.addr);
         }
         LbPacketError::MtuExceeded { mtu, .. } => {
+            // RFC 1122 s3.2.2 / RFC 4443 s2.4(e): never emit an ICMP Frag-Needed /
+            // Packet Too Big error in response to an inbound ICMP error message (#20032).
+            if matches!(meta.protocol, PROTO_ICMP | PROTO_ICMPV6)
+                && packet_frame
+                    .get(meta.l4_offset as usize)
+                    .is_none_or(|&icmp_type| {
+                        reject_icmp_reply_suppressed(meta.protocol, icmp_type)
+                    })
+            {
+                scratch.scratch_recycle.push(desc.addr);
+                return;
+            }
             let inner_mtu =
                 clamp_next_hop_mtu(mtu.saturating_sub(encap_overhead) as usize, meta.addr_family);
             let ingress_ifindex = resolve_ingress_logical_ifindex(

@@ -94,7 +94,6 @@ pub(super) fn try_handle_lb_icmp_v4(
             tx_vlan_id,
             mtu,
             resolution,
-            ..
         } => (tx_ifindex, dst_mac, src_mac, tx_vlan_id, mtu, resolution),
         LbEgressOutcome::MissingNeighbor {
             egress_ifindex,
@@ -163,22 +162,11 @@ pub(super) fn try_handle_lb_icmp_v4(
             }
         },
     };
-    if let Err(err) = rw_res {
+    // RFC 1122 s3.2.2 / RFC 4443 s2.4(e): NEVER emit an ICMP error in response
+    // to an ICMP error message (recycle & drop cleanly on MTU/TTL/rewrite error, #20032).
+    if rw_res.is_err() {
         redirect_pool::recycle(wire);
-        handle_lb_packet_error(
-            err,
-            false,
-            if plan.mode == LbMode::DsrEncap { 20 } else { 0 },
-            scratch,
-            binding_index,
-            desc,
-            packet_frame,
-            meta,
-            flow,
-            now_secs,
-            counters,
-            worker_ctx,
-        );
+        scratch.scratch_recycle.push(desc.addr);
         return true;
     }
 
@@ -291,7 +279,6 @@ pub(super) fn try_handle_lb_icmp_v6(
             tx_vlan_id,
             mtu,
             resolution,
-            ..
         } => (tx_ifindex, dst_mac, src_mac, tx_vlan_id, mtu, resolution),
         LbEgressOutcome::MissingNeighbor {
             egress_ifindex,
@@ -360,22 +347,11 @@ pub(super) fn try_handle_lb_icmp_v6(
             }
         },
     };
-    if let Err(err) = rw_res {
+    // RFC 1122 s3.2.2 / RFC 4443 s2.4(e): NEVER emit an ICMPv6 error in response
+    // to an ICMPv6 error message (recycle & drop cleanly on MTU/TTL/rewrite error, #20032).
+    if rw_res.is_err() {
         redirect_pool::recycle(wire);
-        handle_lb_packet_error(
-            err,
-            true,
-            if plan.mode == LbMode::DsrEncap { 40 } else { 0 },
-            scratch,
-            binding_index,
-            desc,
-            packet_frame,
-            meta,
-            flow,
-            now_secs,
-            counters,
-            worker_ctx,
-        );
+        scratch.scratch_recycle.push(desc.addr);
         return true;
     }
 

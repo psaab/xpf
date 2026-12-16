@@ -1281,5 +1281,59 @@ mod dpi_tests_reverse_pbr {
         assert!(matches!(disp_bypass, DpiHookDisposition::Continue { .. }));
         assert_eq!(sessions.dpi.stats.packets_inspected, before_pkts);
         assert_eq!(sessions.dpi.stats.flows_bypassed_finalized, 1);
+
+        // 4. `pending_action: "deny"` fail-closed arm on an incomplete/pending payload.
+        let mut deny_snap = snap.clone();
+        deny_snap.dpi_config.as_mut().unwrap().pending_action = "deny".into();
+        let deny_forwarding = crate::afxdp::forwarding_build::build_forwarding_state(&deny_snap);
+        let pending_key = SessionKey {
+            addr_family: libc::AF_INET as u8,
+            protocol: PROTO_TCP,
+            src_ip: IpAddr::V4(client_ip),
+            dst_ip: IpAddr::V4(server_ip),
+            src_port: 55004,
+            dst_port: 443,
+            discriminator: Default::default(),
+            routing_domain: 0,
+        };
+        assert!(sessions.install_with_protocol_with_origin(
+            pending_key.clone(),
+            decision,
+            meta_sess.clone(),
+            SessionOrigin::ForwardFlow,
+            4_000_000_000,
+            PROTO_TCP,
+            0x02,
+        ));
+        let partial_ch = &build_tls_client_hello_20426("blocked.example.com")[..18];
+        let (pend_frame, pend_meta) =
+            build_ipv4_tcp_eth_frame(client_ip, server_ip, 55004, 443, 0x18, partial_ch);
+        let pend_flow = SessionFlow {
+            src_ip: IpAddr::V4(client_ip),
+            dst_ip: IpAddr::V4(server_ip),
+            forward_key: pending_key.clone(),
+        };
+        let disp_pending_deny = inspect_session_packet_dpi(
+            &mut sessions,
+            &deny_forwarding,
+            &dynamic_neighbors,
+            &ha_state,
+            -1,
+            -1,
+            &pending_key,
+            &pend_flow,
+            decision,
+            &meta_sess,
+            20426_14,
+            &pend_frame,
+            pend_meta,
+            4_000_000_000,
+            4,
+            true,
+        );
+        assert!(
+            matches!(disp_pending_deny, DpiHookDisposition::Deny { app_id: 0, .. }),
+            "expected DpiHookDisposition::Deny(app_id=0) for pending_action=deny, got {disp_pending_deny:?}"
+        );
     }
 }

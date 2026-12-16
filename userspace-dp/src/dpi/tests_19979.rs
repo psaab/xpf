@@ -184,3 +184,103 @@ fn max_packets_one_survives_tcp_handshake_and_classifies_first_payload_19979() {
         DpiPacketOutcome::FinalizedNow { verdict, .. } if verdict.app_id == 0
     ));
 }
+
+#[test]
+fn empty_packets_do_not_alloc_slots_on_syn_flood_or_pin_last_touch_19979() {
+    let cat = DpiCatalog::with_defaults(true);
+    let mut worker = DpiWorkerState::with_capacity(16);
+
+    // 1. Seed a legitimate flow with a split TLS ClientHello (claims slot + reasm buffer).
+    let ch = build_tls_client_hello_minimal("protected.example.com");
+    let split = 20;
+    let legit_sid = 19979_100u64;
+    let p1 = worker.inspect_packet(&cat, legit_sid, PROTO_TCP, 48000, 443, &ch[..split], true);
+    assert!(matches!(
+        p1,
+        DpiPacketOutcome::StillPending {
+            packets_inspected: 1,
+            pending_appid: true
+        }
+    ));
+
+    // 2. Flood 512 distinct bare-SYN sessions with `pending_appid == true`:
+    //    NONE may allocate a `DpiFlowSlot` or evict the legitimate flow/reasm buffer.
+    for flood_sid in 200_000u64..200_512u64 {
+        let out = worker.inspect_packet(&cat, flood_sid, PROTO_TCP, 40000, 443, &[], true);
+        assert!(matches!(
+            out,
+            DpiPacketOutcome::StillPending {
+                packets_inspected: 0,
+                pending_appid: true
+            }
+        ));
+        assert!(
+            worker.flow_classification(flood_sid).is_none(),
+            "empty SYN with pending_appid=true must NOT allocate a DpiFlowSlot"
+        );
+    }
+
+    // 3. Fragment 2 of the legitimate TLS flow MUST still reassemble & extract SNI.
+    let p2 = worker.inspect_packet(&cat, legit_sid, PROTO_TCP, 48000, 443, &ch[split..], true);
+    match p2 {
+        DpiPacketOutcome::FinalizedNow { verdict, .. } => {
+            assert_eq!(verdict.proto, L7Proto::Tls);
+            assert_eq!(verdict.host.as_str(), "protected.example.com");
+        }
+        other => panic!("SYN flood with pending_appid=true evicted live reasm slot: {other:?}"),
+    }
+
+    // 4. Empty-packet bare-ACK trickler must NOT refresh `last_touch`:
+    //    Insert 8 pending flows in a 16-slot table that collide on the same home bucket,
+    //    send 50 empty ACKs to the oldest trickler, then insert a 9th colliding flow —
+    //    the oldest trickler MUST be the evicted victim (not a newer payload flow).
+    let mut trickler_worker = DpiWorkerState::with_capacity(16);
+    let mut colliding = Vec::new();
+    let hash_bucket = |sid: u64| ((sid.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize) & 15;
+    let target_bucket = hash_bucket(1);
+    for cand in 1u64..1000u64 {
+        if hash_bucket(cand) == target_bucket {
+            colliding.push(cand);
+            if colliding.len() == 9 {
+                break;
+            }
+        }
+    }
+    assert_eq!(colliding.len(), 9);
+    // Fill all 8 probe-window slots with payload-bearing pending flows (oldest = colliding[0]).
+    for &sid in &colliding[..8] {
+        let out = trickler_worker.inspect_packet(&cat, sid, PROTO_TCP, 41000, 9999, b"aaaa", true);
+        assert!(matches!(out, DpiPacketOutcome::StillPending { .. }));
+    }
+    // Trickler sends 50 empty ACKs after all newer flows were inserted.
+    for _ in 0..50 {
+        let out = trickler_worker.inspect_packet(
+            &cat,
+            colliding[0],
+            PROTO_TCP,
+            41000,
+            9999,
+            &[],
+            true,
+        );
+        assert!(matches!(
+            out,
+            DpiPacketOutcome::StillPending {
+                packets_inspected: 1,
+                pending_appid: true
+            }
+        ));
+    }
+    // 9th colliding flow MUST evict colliding[0] (oldest payload touch), NOT colliding[1..8].
+    let _ = trickler_worker.inspect_packet(&cat, colliding[8], PROTO_TCP, 41000, 9999, b"bbbb", true);
+    assert!(
+        trickler_worker.flow_classification(colliding[0]).is_none(),
+        "empty ACK trickler must not refresh last_touch to pin its slot"
+    );
+    for &newer_sid in &colliding[1..=8] {
+        assert!(
+            trickler_worker.flow_classification(newer_sid).is_some(),
+            "newer payload-bearing flow {newer_sid} must survive trickler eviction"
+        );
+    }
+}

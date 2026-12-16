@@ -57,7 +57,7 @@ pub(crate) fn aggregate_worker_stats() -> DpiWorkerStats {
 }
 
 /// Default per-worker DPI flow slot capacity (power of two).
-/// 4096 slots * ~96 bytes = ~384 KiB per worker — fits comfortably in L2/L3.
+/// 4096 slots * 296 bytes = ~1.16 MiB per worker — fixed slab, zero hot-path allocs.
 pub(crate) const DEFAULT_DPI_WORKER_SLOTS: usize = 4096;
 const MAX_PROBE_DIST: usize = 8;
 
@@ -72,10 +72,6 @@ struct DpiFlowSlot {
     reasm_gen: u32,
     app_id: u16,
     category_id: u16,
-    /// Bounded count of payload-less packets observed before finalization (#19979).
-    /// Tracked separately so bare TCP SYN/ACK/window-update packets never consume
-    /// the L7 dissection `packets_inspected` budget.
-    empty_packets_seen: u16,
     /// Index into `DpiWorkerState::reasm` (`NO_REASM_SLOT` = none, #19976).
     reasm_idx: u16,
     packets_inspected: u8,
@@ -87,6 +83,9 @@ struct DpiFlowSlot {
     host: InlineHostBuf,
 }
 
+const _: () = assert!(std::mem::align_of::<DpiFlowSlot>() == 8);
+const _: () = assert!(std::mem::size_of::<DpiFlowSlot>() <= 296);
+
 impl Default for DpiFlowSlot {
     fn default() -> Self {
         Self {
@@ -96,7 +95,6 @@ impl Default for DpiFlowSlot {
             reasm_gen: 0,
             app_id: 0,
             category_id: 0,
-            empty_packets_seen: 0,
             reasm_idx: NO_REASM_SLOT,
             packets_inspected: 0,
             state: DpiClassificationState::None,
@@ -237,7 +235,6 @@ impl DpiWorkerState {
             reasm_gen: 0,
             app_id: 0,
             category_id: 0,
-            empty_packets_seen: 0,
             reasm_idx: NO_REASM_SLOT,
             packets_inspected: 0,
             state: DpiClassificationState::Pending,
@@ -246,19 +243,6 @@ impl DpiWorkerState {
             host: InlineHostBuf::empty(),
         };
         Some(idx)
-    }
-
-    /// Mark a newly-created session as awaiting late-binding AppID resolution.
-    pub(crate) fn mark_pending_appid(&mut self, session_id: u64) {
-        if session_id == 0 {
-            return;
-        }
-        if let Some(idx) = self.find_or_alloc_slot(session_id) {
-            self.slots[idx].pending_appid = true;
-            if self.slots[idx].state == DpiClassificationState::None {
-                self.slots[idx].state = DpiClassificationState::Pending;
-            }
-        }
     }
 
     /// Clear a slot when its session closes/expires using backward-shift deletion
@@ -295,6 +279,7 @@ impl DpiWorkerState {
     }
 
     /// Look up the resolved L7 `(app_id, category_id, proto, host)` for a session.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn flow_classification(
         &self,
@@ -313,6 +298,7 @@ impl DpiWorkerState {
 
     /// Fast-path packet inspection entry point (standalone wrapper assuming no
     /// pre-existing `SessionEntry` finalized state).
+    #[cfg(test)]
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn inspect_packet(
@@ -383,9 +369,9 @@ impl DpiWorkerState {
         // Fast check for already-finalized elephant flows (zero payload work).
         if let Some(idx) = self.find_slot(session_id) {
             let slot = &mut self.slots[idx];
-            self.touch_seq = self.touch_seq.wrapping_add(1);
-            slot.last_touch = self.touch_seq;
             if slot.state.is_finalized() {
+                self.touch_seq = self.touch_seq.wrapping_add(1);
+                slot.last_touch = self.touch_seq;
                 self.stats.flows_bypassed_finalized =
                     self.stats.flows_bypassed_finalized.saturating_add(1);
                 return DpiPacketOutcome::AlreadyFinalized {
@@ -398,16 +384,28 @@ impl DpiWorkerState {
             if pending_appid {
                 slot.pending_appid = true;
             }
+            // #19979: Payload-less packets (bare TCP SYN/SYN-ACK/ACK/window-update)
+            // must NOT refresh `last_touch` (preventing bare-ACK tricklers from
+            // pinning slots forever) and must NOT consume `packets_inspected`.
+            if l4_payload.is_empty() {
+                return DpiPacketOutcome::StillPending {
+                    packets_inspected: slot.packets_inspected,
+                    pending_appid: slot.pending_appid,
+                };
+            }
+            self.touch_seq = self.touch_seq.wrapping_add(1);
+            slot.last_touch = self.touch_seq;
             return self.inspect_slot(catalog, idx, ip_proto, src_port, dst_port, l4_payload);
         }
 
-        // #19979: Bare TCP SYN/ACK/window-update packets carrying no L4 payload
-        // must not churn the slot table or spend the L7 dissection packet budget
-        // when no slot exists and pending_appid is not set.
-        if l4_payload.is_empty() && !pending_appid {
+        // #19979: Never allocate a `DpiFlowSlot` on payload-less packets — even
+        // when `pending_appid == true` (`SessionEntry` already persists
+        // `pending_appid`), preventing bare TCP SYN floods from churning the
+        // 4096-slot table and evicting `HandshakeReasmPool` buffers.
+        if l4_payload.is_empty() {
             return DpiPacketOutcome::StillPending {
                 packets_inspected: 0,
-                pending_appid: false,
+                pending_appid,
             };
         }
 
@@ -430,14 +428,8 @@ impl DpiWorkerState {
         dst_port: u16,
         l4_payload: &[u8],
     ) -> DpiPacketOutcome {
-        // #19979: Do not charge payload-less packets (bare TCP SYN, SYN-ACK,
-        // ACK, window updates) against `max_packets`. Otherwise a client can
-        // exhaust `max_packets` before sending any L7 payload and force
-        // `FinalizedUnknown`, bypassing SNI/AppID deny policies (and
-        // `max_packets=1..=3` would be exhausted by the TCP handshake alone).
         if l4_payload.is_empty() {
-            let slot = &mut self.slots[idx];
-            slot.empty_packets_seen = slot.empty_packets_seen.saturating_add(1);
+            let slot = &self.slots[idx];
             return DpiPacketOutcome::StillPending {
                 packets_inspected: slot.packets_inspected,
                 pending_appid: slot.pending_appid,
@@ -634,12 +626,24 @@ impl DpiWorkerState {
                 self.slots[idx].reasm_gen = rgen;
                 if let Some(rslot) = self.reasm.get_mut(ridx, rgen, sid, touch) {
                     let stream = rslot.append_tls(inspect_slice);
-                    if let TlsStreamOutcome::Complete(res) = dissect_tls_stream(stream) {
-                        let verdict = catalog.resolve_verdict(&res, ip_proto, dst_port, stream);
-                        self.slots[idx].reasm_idx = NO_REASM_SLOT;
-                        self.slots[idx].reasm_gen = 0;
-                        self.reasm.release(ridx, rgen, sid);
-                        return verdict;
+                    match dissect_tls_stream(stream) {
+                        TlsStreamOutcome::Complete(res) => {
+                            let verdict =
+                                catalog.resolve_verdict(&res, ip_proto, dst_port, stream);
+                            self.slots[idx].reasm_idx = NO_REASM_SLOT;
+                            self.slots[idx].reasm_gen = 0;
+                            self.reasm.release(ridx, rgen, sid);
+                            return verdict;
+                        }
+                        TlsStreamOutcome::NotTls => {
+                            self.slots[idx].reasm_idx = NO_REASM_SLOT;
+                            self.slots[idx].reasm_gen = 0;
+                            self.reasm.release(ridx, rgen, sid);
+                            return catalog.resolve_verdict(
+                                &dissected, ip_proto, dst_port, inspect_slice,
+                            );
+                        }
+                        TlsStreamOutcome::NeedMore => {}
                     }
                 }
             }

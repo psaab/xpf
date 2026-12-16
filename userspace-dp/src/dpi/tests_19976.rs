@@ -366,6 +366,78 @@ fn split_tls_client_hello_before_and_within_sni_enforces_hostname_policy_19976()
         }
         other => panic!("complete SNI-less ClientHello must finalize on packet 1, got {other:?}"),
     }
+
+    // Case 6: 2-byte TLS record fragmentation SNI bypass (#19976):
+    // Both (a) 2-byte record chunks packed into >= 9-byte TCP segments AND
+    // (b) a single 2-byte TLS record (7 bytes) as packet 1 followed by packed 2-byte records.
+    let mut tiny_records = Vec::new();
+    for chunk in hs.chunks(2) {
+        tiny_records.extend_from_slice(&wrap_tls_record(chunk));
+    }
+    // (a) Packed >= 9-byte segments starting with rec_len == 2.
+    let half = (tiny_records.len() / 2).max(14);
+    let out_frag_a1 = worker.inspect_packet(
+        &cat,
+        19976_06,
+        PROTO_TCP,
+        50005,
+        443,
+        &tiny_records[..half],
+        true,
+    );
+    assert!(
+        matches!(out_frag_a1, DpiPacketOutcome::StillPending { .. }),
+        "first half of 2-byte TLS records must stay pending, got {out_frag_a1:?}"
+    );
+    let out_frag_a2 = worker.inspect_packet(
+        &cat,
+        19976_06,
+        PROTO_TCP,
+        50005,
+        443,
+        &tiny_records[half..],
+        true,
+    );
+    match out_frag_a2 {
+        DpiPacketOutcome::FinalizedNow { verdict, .. } => {
+            assert_eq!(verdict.proto, L7Proto::Tls);
+            assert_eq!(verdict.host.as_str(), "blocked.example.com");
+            assert_eq!(verdict.app_id, 60201);
+        }
+        other => panic!("2-byte TLS record fragmentation (packed) must extract SNI, got {other:?}"),
+    }
+
+    // (b) Single 2-byte TLS record (7 bytes) on packet 1, rest on packet 2.
+    let out_frag_b1 = worker.inspect_packet(
+        &cat,
+        19976_07,
+        PROTO_TCP,
+        50006,
+        443,
+        &tiny_records[..7],
+        true,
+    );
+    assert!(
+        matches!(out_frag_b1, DpiPacketOutcome::StillPending { .. }),
+        "single 2-byte TLS record must stay pending, got {out_frag_b1:?}"
+    );
+    let out_frag_b2 = worker.inspect_packet(
+        &cat,
+        19976_07,
+        PROTO_TCP,
+        50006,
+        443,
+        &tiny_records[7..],
+        true,
+    );
+    match out_frag_b2 {
+        DpiPacketOutcome::FinalizedNow { verdict, .. } => {
+            assert_eq!(verdict.proto, L7Proto::Tls);
+            assert_eq!(verdict.host.as_str(), "blocked.example.com");
+            assert_eq!(verdict.app_id, 60201);
+        }
+        other => panic!("2-byte TLS record fragmentation (7B pkt1) must extract SNI, got {other:?}"),
+    }
 }
 
 #[test]
@@ -424,6 +496,37 @@ fn split_and_reordered_quic_initial_crypto_enforces_sni_and_over_budget_unknown_
     assert_eq!(v_reordered.proto, L7Proto::Quic);
     assert_eq!(v_reordered.host.as_str(), "blocked.quic.example");
     assert_eq!(v_reordered.app_id, 60201);
+
+    // Reordered QUIC 0-RTT Long Header arriving BEFORE Initial must NOT finalize
+    // generic QUIC with empty SNI; it stays pending so the subsequent Initial
+    // supplies the SNI and enforces the deny policy (#19976).
+    let mut zero_rtt = vec![
+        0xd0, // Long header (0x80) | fixed (0x40) | 0-RTT type (0x10)
+        0x00, 0x00, 0x00, 0x01, // QUIC v1
+        dcid.len() as u8,
+    ];
+    zero_rtt.extend_from_slice(&dcid);
+    zero_rtt.push(0x00); // SCID len
+    zero_rtt.extend_from_slice(&[0x40, 0x10]); // length varint
+    zero_rtt.extend_from_slice(&[0xaa; 16]); // opaque encrypted 0-RTT payload
+    let z1 = worker.inspect_packet(&cat, 19976_13, PROTO_UDP, 55003, 443, &zero_rtt, true);
+    assert!(
+        matches!(z1, DpiPacketOutcome::StillPending { packets_inspected: 1, .. }),
+        "QUIC 0-RTT arriving before Initial must stay pending, got {z1:?}"
+    );
+    let full_init = build_quic_v1_initial_with_crypto(&dcid, 1, 0, &hs);
+    let z2 = worker.inspect_packet(&cat, 19976_13, PROTO_UDP, 55003, 443, &full_init, true);
+    let v_zero_rtt = match z2 {
+        DpiPacketOutcome::FinalizedNow { verdict, .. } => verdict,
+        other => panic!("expected FinalizedNow after Initial following 0-RTT, got {other:?}"),
+    };
+    assert_eq!(v_zero_rtt.proto, L7Proto::Quic);
+    assert_eq!(v_zero_rtt.host.as_str(), "blocked.quic.example");
+    assert_eq!(v_zero_rtt.app_id, 60201);
+    assert_eq!(
+        evaluate_late_binding_policy(&policy, &cat, &ctx, &v_zero_rtt).action,
+        LateBindingAction::Deny
+    );
 
     // Over-budget incomplete TLS handshake finalizes Unknown (app_id == 0), NOT generic TLS.
     cat.max_packets = 2;

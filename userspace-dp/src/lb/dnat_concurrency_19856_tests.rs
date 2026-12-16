@@ -74,14 +74,16 @@ fn dnat_timestamp_update_is_monotonic_across_worker_skew_v4_and_v6_19856() {
         .expect("bare-SYN replacement v4");
     assert!(rep_rec.is_new);
     assert!(
-        store.peek_reverse_v4(k4_tcp, t_rep + LB_DNAT_IDLE_NS).is_some(),
-        "v4 replacement must survive through t_rep + 120s"
+        store
+            .peek_reverse_v4(k4_tcp, t_rep + LB_DNAT_EMBRYONIC_IDLE_NS)
+            .is_some(),
+        "v4 embryonic bare-SYN replacement must survive through t_rep + 30s"
     );
     assert!(
         store
-            .peek_reverse_v4(k4_tcp, t_rep + LB_DNAT_IDLE_NS + 1)
+            .peek_reverse_v4(k4_tcp, t_rep + LB_DNAT_EMBRYONIC_IDLE_NS + 1)
             .is_none(),
-        "v4 replacement must expire based on its own initial timestamp, not prior gen's t2"
+        "v4 embryonic replacement must expire based on its own initial timestamp, not prior gen's t2"
     );
 
     // IPv6: identical monotonic guarantee and replacement independence.
@@ -116,10 +118,14 @@ fn dnat_timestamp_update_is_monotonic_across_worker_skew_v4_and_v6_19856() {
         .record_forward_v6(k6_tcp, vip6, 80, None, 0, TCP_FLAG_SYN, t_rep)
         .expect("bare-SYN replacement v6");
     assert!(rep6.is_new);
-    assert!(store.peek_reverse_v6(k6_tcp, t_rep + LB_DNAT_IDLE_NS).is_some());
     assert!(
         store
-            .peek_reverse_v6(k6_tcp, t_rep + LB_DNAT_IDLE_NS + 1)
+            .peek_reverse_v6(k6_tcp, t_rep + LB_DNAT_EMBRYONIC_IDLE_NS)
+            .is_some()
+    );
+    assert!(
+        store
+            .peek_reverse_v6(k6_tcp, t_rep + LB_DNAT_EMBRYONIC_IDLE_NS + 1)
             .is_none()
     );
 }

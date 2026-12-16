@@ -7,7 +7,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use super::flow_cache::WorkerLbFlowCache;
 use super::icmp::{
-    PROTO_ICMP, PROTO_ICMPV6, rewrite_dnat_icmpv4_error, rewrite_dnat_icmpv6_error,
+    PROTO_ICMP, PROTO_ICMPV6, icmpv6_checksum, parse_icmpv4_frag_needed_quote,
+    parse_icmpv6_ptb_quote, rewrite_dnat_icmpv4_error, rewrite_dnat_icmpv6_error,
 };
 use super::{LbBackendConfig, LbEngine, LbMode, LbProgram, LbVipConfig, MAGLEV_M, PROTO_TCP};
 
@@ -229,6 +230,42 @@ fn icmpv4_frag_needed_dnat_snat_pat_rewrites_outer_dst_and_quoted_tuple_20032() 
     );
     // Verify outer ICMPv4 checksum valid (ones complement over whole ICMP message == 0).
     assert_eq!(ones_complement(&valid_icmp[34..]), 0);
+
+    // Quoted IPv4 declared-length slack smuggling (#20032): outer frame carries >= 28B
+    // of quote, but quoted IPv4 total_len declares only 24 bytes (< 20 + 8) -> reject.
+    let mut smuggled_v4 = build_icmpv4_frag_needed_frame(
+        router,
+        vip,
+        vip,
+        client_a,
+        PROTO_TCP,
+        443,
+        shared_sport,
+        1400,
+    );
+    let q_off = 14 + 20 + 8;
+    smuggled_v4[q_off + 2..q_off + 4].copy_from_slice(&24u16.to_be_bytes());
+    assert!(
+        parse_icmpv4_frag_needed_quote(&smuggled_v4, 14, 34, vip).is_none(),
+        "quoted IPv4 declared total_len < emb_ihl + 8 must be rejected"
+    );
+
+    // Outer IPv4 non-atomic fragment (MF bit set) must be rejected.
+    let mut frag_outer_v4 = build_icmpv4_frag_needed_frame(
+        router,
+        vip,
+        vip,
+        client_a,
+        PROTO_TCP,
+        443,
+        shared_sport,
+        1400,
+    );
+    frag_outer_v4[14 + 6] |= 0x20; // MF = 1
+    assert!(
+        parse_icmpv4_frag_needed_quote(&frag_outer_v4, 14, 34, vip).is_none(),
+        "fragmented outer IPv4 ICMP error must be rejected"
+    );
 }
 
 #[test]
@@ -331,4 +368,56 @@ fn icmpv6_ptb_dnat_and_dsr_resolve_pinned_backend_across_workers_and_drain_20032
     assert_eq!(dsr_plan.mode, LbMode::DsrEncap);
     assert_eq!(dsr_plan.backend_ip, dsr_be);
     assert_eq!(dsr_plan.encap_source, Some(encap_src6));
+
+    // Quoted IPv6 declared-length slack smuggling (#20032): quoted payload_len == 4 (< 8) -> reject.
+    let mut smuggled_v6 =
+        build_icmpv6_ptb_frame(router6, vip6, vip6, client6, PROTO_TCP, 443, 51000, 1280);
+    smuggled_v6[54 + 8 + 4..54 + 8 + 6].copy_from_slice(&4u16.to_be_bytes());
+    assert!(
+        parse_icmpv6_ptb_quote(&smuggled_v6, 14, 54, vip6).is_none(),
+        "quoted IPv6 declared payload_len < 8 must be rejected"
+    );
+
+    // Outer IPv6 non-atomic fragment (frag_off == 0 && M == 1) must be rejected (#20032).
+    let mut non_atomic_v6 = Vec::new();
+    non_atomic_v6.extend_from_slice(&ptb_dsr[..14]); // Eth
+    let mut ipv6_hdr = ptb_dsr[14..54].to_vec();
+    let old_plen = u16::from_be_bytes([ipv6_hdr[4], ipv6_hdr[5]]);
+    ipv6_hdr[4..6].copy_from_slice(&(old_plen + 8).to_be_bytes());
+    ipv6_hdr[6] = 44; // Fragment extension header
+    non_atomic_v6.extend_from_slice(&ipv6_hdr);
+    // Fragment header: next=58 (ICMPv6), res=0, offset=0 | M=1 (0x0001), id=1
+    non_atomic_v6.extend_from_slice(&[PROTO_ICMPV6, 0, 0x00, 0x01, 0, 0, 0, 1]);
+    non_atomic_v6.extend_from_slice(&ptb_dsr[54..]);
+    assert!(
+        parse_icmpv6_ptb_quote(&non_atomic_v6, 14, 62, dsr_vip6).is_none(),
+        "outer IPv6 non-atomic first fragment (M=1) must be rejected"
+    );
+
+    // Outer IPv6 AH (51) extension header must walk cleanly to ICMPv6 PTB (#20032).
+    let mut ah_v6 = Vec::new();
+    ah_v6.extend_from_slice(&ptb_dsr[..14]);
+    let mut ah_ip = ptb_dsr[14..54].to_vec();
+    ah_ip[4..6].copy_from_slice(&(old_plen + 12).to_be_bytes());
+    ah_ip[6] = 51; // AH
+    ah_v6.extend_from_slice(&ah_ip);
+    // AH header: next=58, payload_len=1 -> (1+2)*4 = 12 bytes
+    ah_v6.extend_from_slice(&[PROTO_ICMPV6, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2]);
+    ah_v6.extend_from_slice(&ptb_dsr[54..]);
+    assert!(
+        parse_icmpv6_ptb_quote(&ah_v6, 14, 66, dsr_vip6).is_some(),
+        "outer IPv6 with AH (51) extension header must parse ICMPv6 PTB"
+    );
+
+    // `icmpv6_checksum` must canonicalize 0x0000 -> 0xFFFF (#20032).
+    // Construct a payload whose pseudo-header + payload 1's-complement sum equals 0xFFFF.
+    let zero_src = Ipv6Addr::UNSPECIFIED;
+    let zero_dst = Ipv6Addr::UNSPECIFIED;
+    // Pseudo-header sum for len=4, next_hdr=58: 4 + 58 = 62 (0x003e).
+    // Payload `[0xff, 0xc1, 0x00, 0x00]` -> sum = 0x003e + 0xffc1 = 0xffff -> !(0xffff) = 0x0000 -> 0xffff!
+    assert_eq!(
+        icmpv6_checksum(zero_src, zero_dst, &[0xff, 0xc1, 0x00, 0x00]),
+        0xffff,
+        "icmpv6_checksum must canonicalize 0x0000 to 0xFFFF"
+    );
 }

@@ -4,8 +4,8 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use super::dnat::{
-    DnatReverseKeyV4, DnatReverseKeyV6, LB_DNAT_FULL_SCAN_BACKOFF_NS, LB_DNAT_MAX_PER_SHARD,
-    LbDnatStore,
+    DnatReverseKeyV4, DnatReverseKeyV6, LB_DNAT_EMBRYONIC_IDLE_NS, LB_DNAT_FULL_SCAN_BACKOFF_NS,
+    LB_DNAT_MAX_PER_SHARD, LbDnatStore,
 };
 
 const PROTO_TCP: u8 = 6;
@@ -186,4 +186,50 @@ fn dnat_spoofed_embryonic_flood_sheds_in_o1_and_admits_legitimate_flows_20031() 
     }
     assert_eq!(store.full_shard_scans(), 0);
     assert_eq!(store.embryonic_evictions(), 110);
+
+    // #20031: 4,096 spoofed SYNs + 4,096 bare-SYN retransmits of k_0 must NOT
+    // orphan the other 4,095 embryonic keys out of `new_fifo` — legitimate new
+    // flows must still shed embryonic entries in O(1) with 0 full scans!
+    let store_retrans = LbDnatStore::new();
+    let rkeys = keys_in_same_shard_v4(LB_DNAT_MAX_PER_SHARD + 16, backend);
+    for &k in &rkeys[..LB_DNAT_MAX_PER_SHARD] {
+        assert!(
+            store_retrans
+                .record_forward_v4(k, vip, 0, None, 0, TCP_SYN, t0)
+                .is_some()
+        );
+    }
+    for step in 0..LB_DNAT_MAX_PER_SHARD {
+        assert!(
+            store_retrans
+                .record_forward_v4(rkeys[0], vip, 0, None, 0, TCP_SYN, t0 + 1 + step as u64)
+                .is_some()
+        );
+    }
+    for &legit in &rkeys[LB_DNAT_MAX_PER_SHARD..] {
+        assert!(
+            store_retrans
+                .record_forward_v4(legit, vip, 0, None, 0, TCP_SYN, t0 + 10_000)
+                .is_some(),
+            "legitimate flow must shed embryonic entry after 4096 bare-SYN retransmits of k_0"
+        );
+    }
+    assert_eq!(store_retrans.full_shard_scans(), 0);
+    assert_eq!(store_retrans.embryonic_evictions(), 16);
+    assert_eq!(store_retrans.saturation_drops(), 0);
+
+    // Embryonic `New` entries age out at shortened 30s timeout (not 120s).
+    assert!(
+        store_retrans
+            .peek_reverse_v4(rkeys[LB_DNAT_MAX_PER_SHARD], t0 + 10_000 + LB_DNAT_EMBRYONIC_IDLE_NS)
+            .is_some()
+    );
+    assert!(
+        store_retrans
+            .peek_reverse_v4(
+                rkeys[LB_DNAT_MAX_PER_SHARD],
+                t0 + 10_000 + LB_DNAT_EMBRYONIC_IDLE_NS + 1
+            )
+            .is_none()
+    );
 }

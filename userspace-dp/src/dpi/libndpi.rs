@@ -8,9 +8,11 @@
 //! and does NOT load a native shared library or claim native classification:
 //! `active_backend_name()` always reports `"pure-rust-l7"` honestly.
 
+#[cfg(test)]
 use super::{DissectResult, inspect_l4_payload};
 
 /// Per-worker L7 packet inspection backend trait (strictly thread-local; not `Sync`).
+#[cfg(test)]
 pub(crate) trait DpiBackend {
     fn backend_name(&self) -> &'static str;
     fn inspect_packet(
@@ -23,9 +25,11 @@ pub(crate) trait DpiBackend {
 }
 
 /// Default pure-Rust zero-alloc L7 signature backend.
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct PureRustBackend;
 
+#[cfg(test)]
 impl DpiBackend for PureRustBackend {
     fn backend_name(&self) -> &'static str {
         "pure-rust-l7"

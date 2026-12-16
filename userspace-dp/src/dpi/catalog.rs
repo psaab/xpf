@@ -15,16 +15,6 @@ pub(crate) const DEFAULT_DPI_MAX_BYTES: u32 = 65_536;
 /// Matches Go's `config.MaxDPICustomApps` (`60064..=60489`).
 pub(crate) const MAX_DPI_CUSTOM_APPS: usize = 426;
 
-/// Snapshot binding mapping one built-in L7 protocol key (e.g. `"tls"`) to its
-/// Go-assigned stable `app_id` and category name.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct DpiProtocolBindingConfig {
-    pub(crate) proto_key: String,
-    pub(crate) app_id: u16,
-    pub(crate) name: String,
-    pub(crate) category: String,
-}
-
 /// Hostname / SNI pattern matching mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HostPatternKind {
@@ -520,6 +510,7 @@ impl DpiCatalog {
         cat
     }
 
+    #[cfg(test)]
     pub(crate) fn add_custom_rule(&mut self, mut rule: DpiCustomRule, category_name: &str) {
         let trimmed_cat = category_name.trim();
         let cat_id = self.intern_category(if trimmed_cat.is_empty() {

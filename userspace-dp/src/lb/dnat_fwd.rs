@@ -327,6 +327,14 @@ impl DnatFwdBucketV4 {
         }
         self.unlock(s);
     }
+
+    pub(crate) fn clear(&self) {
+        let s = self.lock();
+        for slot in &self.slots {
+            slot.generation.store(0, Ordering::Relaxed);
+        }
+        self.unlock(s);
+    }
 }
 
 #[derive(Default)]
@@ -597,6 +605,14 @@ impl DnatFwdBucketV6 {
                 slot.generation.store(0, Ordering::Relaxed);
                 break;
             }
+        }
+        self.unlock(s);
+    }
+
+    pub(crate) fn clear(&self) {
+        let s = self.lock();
+        for slot in &self.slots {
+            slot.generation.store(0, Ordering::Relaxed);
         }
         self.unlock(s);
     }

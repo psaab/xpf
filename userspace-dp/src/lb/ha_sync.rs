@@ -21,7 +21,10 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
+use rustc_hash::FxHashMap;
+
 use crate::afxdp::{ForwardingDisposition, ForwardingResolution, SyncedSessionEntry};
+use crate::event_stream::EventStreamWorkerHandle;
 use crate::nat::NatDecision;
 use crate::session::{
     ExportProvenance, SessionCounters, SessionDecision, SessionDelta, SessionDeltaKind,
@@ -29,8 +32,9 @@ use crate::session::{
 };
 
 use super::dnat::{
-    DnatForwardKeyV4, DnatForwardKeyV6, DnatForwardRecord, DnatReverseEntryV4, DnatReverseEntryV6,
-    DnatReverseKeyV4, DnatReverseKeyV6, LB_DNAT_MAX_PER_SHARD, LB_DNAT_REAP_STACK_CAP, LbDnatStore,
+    DnatForwardKeyV4, DnatForwardKeyV6, DnatForwardRecord, DnatHaMeta, DnatReverseEntryV4,
+    DnatReverseEntryV6, DnatReverseKeyV4, DnatReverseKeyV6, DnatReverseReceiptV4,
+    DnatReverseReceiptV6, LB_DNAT_MAX_PER_SHARD, LB_DNAT_REAP_STACK_CAP, LbDnatStore,
     LbDnatTcpState,
 };
 use super::{
@@ -113,12 +117,33 @@ fn delta_kind_for_record(rec: DnatForwardRecord) -> Option<SessionDeltaKind> {
 }
 
 #[inline]
-fn empty_lb_resolution() -> ForwardingResolution {
+fn reverse_delta_kind(
+    proto: u8,
+    prev: LbDnatTcpState,
+    next: LbDnatTcpState,
+) -> Option<SessionDeltaKind> {
+    if next == prev {
+        return None;
+    }
+    if next == LbDnatTcpState::Reset {
+        return Some(SessionDeltaKind::Close);
+    }
+    if next == LbDnatTcpState::Closing {
+        return Some(SessionDeltaKind::Update);
+    }
+    if proto != PROTO_TCP && prev == LbDnatTcpState::New && next == LbDnatTcpState::Replied {
+        return Some(SessionDeltaKind::Update);
+    }
+    None
+}
+
+#[inline]
+fn lb_resolution_from_meta(ha_meta: DnatHaMeta) -> ForwardingResolution {
     ForwardingResolution {
         disposition: ForwardingDisposition::ForwardCandidate,
         local_ifindex: 0,
-        egress_ifindex: 0,
-        tx_ifindex: 0,
+        egress_ifindex: ha_meta.egress_ifindex,
+        tx_ifindex: ha_meta.tx_ifindex,
         tunnel_endpoint_id: 0,
         next_hop: None,
         neighbor_mac: None,
@@ -132,16 +157,16 @@ fn empty_lb_resolution() -> ForwardingResolution {
 }
 
 #[inline]
-fn empty_lb_metadata(owner_rg_id: i32) -> SessionMetadata {
+fn lb_metadata_from_meta(owner_rg_id: i32, ha_meta: DnatHaMeta) -> SessionMetadata {
     SessionMetadata {
         peer_egress_ifindex: None,
         forward_wire_alias_origin: false,
-        ingress_zone: 0,
-        egress_zone: 0,
+        ingress_zone: ha_meta.ingress_zone,
+        egress_zone: ha_meta.egress_zone,
         ingress_zone_check: 0,
         egress_zone_check: 0,
-        ingress_ifindex: 0,
-        ingress_vlan_id: 0,
+        ingress_ifindex: ha_meta.ingress_ifindex,
+        ingress_vlan_id: ha_meta.ingress_vlan_id,
         forward_ingress_vlan_id: None,
         owner_rg_id,
         fabric_ingress: false,
@@ -164,6 +189,7 @@ pub(crate) fn build_dnat_ha_delta_v4(
     plan: &LbForwardPlanV4,
     rec: DnatForwardRecord,
     translated_sport: Option<u16>,
+    ha_meta: DnatHaMeta,
     now_ns: u64,
 ) -> Option<SessionDelta> {
     if plan.mode != LbMode::Dnat {
@@ -184,7 +210,7 @@ pub(crate) fn build_dnat_ha_delta_v4(
         routing_domain: plan.flow_key.routing_domain,
     };
     let decision = SessionDecision {
-        resolution: empty_lb_resolution(),
+        resolution: lb_resolution_from_meta(ha_meta),
         nat: NatDecision {
             rewrite_src: plan.snat_source.map(IpAddr::V4),
             rewrite_dst: Some(IpAddr::V4(plan.backend_ip)),
@@ -195,7 +221,7 @@ pub(crate) fn build_dnat_ha_delta_v4(
         install_table_domain: 0,
         install_table_check: 0,
     };
-    let metadata = empty_lb_metadata(plan.redundancy_group);
+    let metadata = lb_metadata_from_meta(plan.redundancy_group, ha_meta);
     Some(SessionDelta {
         kind,
         key,
@@ -227,6 +253,7 @@ pub(crate) fn build_dnat_ha_delta_v6(
     plan: &LbForwardPlanV6,
     rec: DnatForwardRecord,
     translated_sport: Option<u16>,
+    ha_meta: DnatHaMeta,
     now_ns: u64,
 ) -> Option<SessionDelta> {
     if plan.mode != LbMode::Dnat {
@@ -247,7 +274,7 @@ pub(crate) fn build_dnat_ha_delta_v6(
         routing_domain: plan.flow_key.routing_domain,
     };
     let decision = SessionDecision {
-        resolution: empty_lb_resolution(),
+        resolution: lb_resolution_from_meta(ha_meta),
         nat: NatDecision {
             rewrite_src: plan.snat_source.map(IpAddr::V6),
             rewrite_dst: Some(IpAddr::V6(plan.backend_ip)),
@@ -258,7 +285,7 @@ pub(crate) fn build_dnat_ha_delta_v6(
         install_table_domain: 0,
         install_table_check: 0,
     };
-    let metadata = empty_lb_metadata(plan.redundancy_group);
+    let metadata = lb_metadata_from_meta(plan.redundancy_group, ha_meta);
     Some(SessionDelta {
         kind,
         key,
@@ -285,7 +312,440 @@ pub(crate) fn build_dnat_ha_delta_v6(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_dnat_delta_from_parts_v4(
+    kind: SessionDeltaKind,
+    rkey: DnatReverseKeyV4,
+    vip_ip: Ipv4Addr,
+    vip_port: u16,
+    orig_client_ip: Option<Ipv4Addr>,
+    orig_client_port: u16,
+    redundancy_group: i32,
+    ha_meta: DnatHaMeta,
+    generation: u64,
+    state: LbDnatTcpState,
+    now_ns: u64,
+    bulk_resync: bool,
+) -> SessionDelta {
+    let (tcp_handshake_state, tcp_close_class) = wire_tcp_state_from_dnat(rkey.proto, state);
+    let client_ip = orig_client_ip.unwrap_or(Ipv4Addr::from(rkey.client_ip));
+    let client_port = if orig_client_port != 0 {
+        orig_client_port
+    } else {
+        rkey.client_port
+    };
+    let dst_port = if vip_port != 0 {
+        vip_port
+    } else {
+        rkey.backend_port
+    };
+    let key = SessionKey {
+        addr_family: libc::AF_INET as u8,
+        protocol: rkey.proto,
+        src_ip: IpAddr::V4(client_ip),
+        dst_ip: IpAddr::V4(vip_ip),
+        src_port: client_port,
+        dst_port,
+        discriminator: Default::default(),
+        routing_domain: rkey.routing_domain,
+    };
+    let decision = SessionDecision {
+        resolution: lb_resolution_from_meta(ha_meta),
+        nat: NatDecision {
+            rewrite_src: orig_client_ip.map(|_| IpAddr::V4(Ipv4Addr::from(rkey.client_ip))),
+            rewrite_dst: Some(IpAddr::V4(Ipv4Addr::from(rkey.backend_ip))),
+            rewrite_src_port: (orig_client_port != 0).then_some(rkey.client_port),
+            rewrite_dst_port: (vip_port != 0).then_some(rkey.backend_port),
+            ..Default::default()
+        },
+        install_table_domain: 0,
+        install_table_check: 0,
+    };
+    let metadata = lb_metadata_from_meta(redundancy_group, ha_meta);
+    SessionDelta {
+        kind,
+        key,
+        decision,
+        metadata,
+        source_nat_static: None,
+        policy_generation: 0,
+        origin: SessionOrigin::ForwardFlow,
+        fabric_redirect_sync: false,
+        provenance: ExportProvenance::Incremental,
+        created_ns: now_ns,
+        last_seen_ns: now_ns,
+        counters: SessionCounters::default(),
+        observed_tos: 0,
+        observed_tcp_flags: 0,
+        session_id: generation,
+        bulk_resync,
+        is_admission: false,
+        tcp_close_class,
+        tcp_handshake_state,
+        purge_retirement: false,
+        pptp_call_ids: 0,
+        app_id: 0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_dnat_delta_from_parts_v6(
+    kind: SessionDeltaKind,
+    rkey: DnatReverseKeyV6,
+    vip_ip: Ipv6Addr,
+    vip_port: u16,
+    orig_client_ip: Option<Ipv6Addr>,
+    orig_client_port: u16,
+    redundancy_group: i32,
+    ha_meta: DnatHaMeta,
+    generation: u64,
+    state: LbDnatTcpState,
+    now_ns: u64,
+    bulk_resync: bool,
+) -> SessionDelta {
+    let (tcp_handshake_state, tcp_close_class) = wire_tcp_state_from_dnat(rkey.proto, state);
+    let client_ip = orig_client_ip.unwrap_or(Ipv6Addr::from(rkey.client_ip));
+    let client_port = if orig_client_port != 0 {
+        orig_client_port
+    } else {
+        rkey.client_port
+    };
+    let dst_port = if vip_port != 0 {
+        vip_port
+    } else {
+        rkey.backend_port
+    };
+    let key = SessionKey {
+        addr_family: libc::AF_INET6 as u8,
+        protocol: rkey.proto,
+        src_ip: IpAddr::V6(client_ip),
+        dst_ip: IpAddr::V6(vip_ip),
+        src_port: client_port,
+        dst_port,
+        discriminator: Default::default(),
+        routing_domain: rkey.routing_domain,
+    };
+    let decision = SessionDecision {
+        resolution: lb_resolution_from_meta(ha_meta),
+        nat: NatDecision {
+            rewrite_src: orig_client_ip.map(|_| IpAddr::V6(Ipv6Addr::from(rkey.client_ip))),
+            rewrite_dst: Some(IpAddr::V6(Ipv6Addr::from(rkey.backend_ip))),
+            rewrite_src_port: (orig_client_port != 0).then_some(rkey.client_port),
+            rewrite_dst_port: (vip_port != 0).then_some(rkey.backend_port),
+            ..Default::default()
+        },
+        install_table_domain: 0,
+        install_table_check: 0,
+    };
+    let metadata = lb_metadata_from_meta(redundancy_group, ha_meta);
+    SessionDelta {
+        kind,
+        key,
+        decision,
+        metadata,
+        source_nat_static: None,
+        policy_generation: 0,
+        origin: SessionOrigin::ForwardFlow,
+        fabric_redirect_sync: false,
+        provenance: ExportProvenance::Incremental,
+        created_ns: now_ns,
+        last_seen_ns: now_ns,
+        counters: SessionCounters::default(),
+        observed_tos: 0,
+        observed_tcp_flags: 0,
+        session_id: generation,
+        bulk_resync,
+        is_admission: false,
+        tcp_close_class,
+        tcp_handshake_state,
+        purge_retirement: false,
+        pptp_call_ids: 0,
+        app_id: 0,
+    }
+}
+
+/// Stack-allocated snapshot of an expired IPv4 DNAT binding for off-lock HA Close emission.
+#[derive(Clone, Copy)]
+pub(crate) struct ExpiredDnatV4 {
+    rkey: DnatReverseKeyV4,
+    vip_ip: Ipv4Addr,
+    vip_port: u16,
+    orig_client_ip: Option<Ipv4Addr>,
+    orig_client_port: u16,
+    redundancy_group: i32,
+    ha_meta: DnatHaMeta,
+    generation: u64,
+    state: LbDnatTcpState,
+}
+
+impl ExpiredDnatV4 {
+    #[inline]
+    pub(crate) fn from_entry(rkey: DnatReverseKeyV4, e: &DnatReverseEntryV4) -> Self {
+        Self {
+            rkey,
+            vip_ip: e.vip_ip,
+            vip_port: e.vip_port,
+            orig_client_ip: e.orig_client_ip,
+            orig_client_port: e.orig_client_port,
+            redundancy_group: e.redundancy_group,
+            ha_meta: e.ha_meta,
+            generation: e.generation,
+            state: e.tcp_state(),
+        }
+    }
+}
+
+/// Stack-allocated snapshot of an expired IPv6 DNAT binding for off-lock HA Close emission.
+#[derive(Clone, Copy)]
+pub(crate) struct ExpiredDnatV6 {
+    rkey: DnatReverseKeyV6,
+    vip_ip: Ipv6Addr,
+    vip_port: u16,
+    orig_client_ip: Option<Ipv6Addr>,
+    orig_client_port: u16,
+    redundancy_group: i32,
+    ha_meta: DnatHaMeta,
+    generation: u64,
+    state: LbDnatTcpState,
+}
+
+impl ExpiredDnatV6 {
+    #[inline]
+    pub(crate) fn from_entry(rkey: DnatReverseKeyV6, e: &DnatReverseEntryV6) -> Self {
+        Self {
+            rkey,
+            vip_ip: e.vip_ip,
+            vip_port: e.vip_port,
+            orig_client_ip: e.orig_client_ip,
+            orig_client_port: e.orig_client_port,
+            redundancy_group: e.redundancy_group,
+            ha_meta: e.ha_meta,
+            generation: e.generation,
+            state: e.tcp_state(),
+        }
+    }
+}
+
+pub(crate) fn emit_expired_dnat_deltas_v4(
+    es: &EventStreamWorkerHandle,
+    expired: &[Option<ExpiredDnatV4>],
+    now_ns: u64,
+) {
+    let empty_zones = FxHashMap::default();
+    for item in expired.iter().flatten() {
+        let delta = build_dnat_delta_from_parts_v4(
+            SessionDeltaKind::Close,
+            item.rkey,
+            item.vip_ip,
+            item.vip_port,
+            item.orig_client_ip,
+            item.orig_client_port,
+            item.redundancy_group,
+            item.ha_meta,
+            item.generation,
+            item.state,
+            now_ns,
+            false,
+        );
+        es.push_delta(&delta, &empty_zones);
+    }
+}
+
+pub(crate) fn emit_expired_dnat_deltas_v6(
+    es: &EventStreamWorkerHandle,
+    expired: &[Option<ExpiredDnatV6>],
+    now_ns: u64,
+) {
+    let empty_zones = FxHashMap::default();
+    for item in expired.iter().flatten() {
+        let delta = build_dnat_delta_from_parts_v6(
+            SessionDeltaKind::Close,
+            item.rkey,
+            item.vip_ip,
+            item.vip_port,
+            item.orig_client_ip,
+            item.orig_client_port,
+            item.redundancy_group,
+            item.ha_meta,
+            item.generation,
+            item.state,
+            now_ns,
+            false,
+        );
+        es.push_delta(&delta, &empty_zones);
+    }
+}
+
 impl LbDnatStore {
+    /// Advance reverse IPv4 DNAT state under a shared read lock and emit an HA
+    /// lifecycle delta on backend TCP `RST`/`FIN` or UDP reply (`New -> Replied`) (#20173).
+    pub(crate) fn advance_reverse_v4_with_delta(
+        &self,
+        receipt: DnatReverseReceiptV4,
+        tcp_flags: u8,
+        now_ns: u64,
+    ) -> (bool, Option<SessionDelta>) {
+        let shard = &self.shards_v4[receipt.key.shard_idx()];
+        let r = shard.inner.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = r.map.get(&receipt.key)
+            && entry.generation == receipt.generation
+            && !entry.is_expired(receipt.key.proto, now_ns)
+        {
+            let prev = entry.tcp_state();
+            entry.advance_reverse(receipt.key.proto, tcp_flags, now_ns);
+            let next = entry.tcp_state();
+            let delta = reverse_delta_kind(receipt.key.proto, prev, next).map(|kind| {
+                build_dnat_delta_from_parts_v4(
+                    kind,
+                    receipt.key,
+                    entry.vip_ip,
+                    entry.vip_port,
+                    entry.orig_client_ip,
+                    entry.orig_client_port,
+                    entry.redundancy_group,
+                    entry.ha_meta,
+                    entry.generation,
+                    next,
+                    now_ns,
+                    false,
+                )
+            });
+            return (true, delta);
+        }
+        (false, None)
+    }
+
+    /// Advance reverse IPv6 DNAT state under a shared read lock and emit an HA
+    /// lifecycle delta on backend TCP `RST`/`FIN` or UDP reply (`New -> Replied`) (#20173).
+    pub(crate) fn advance_reverse_v6_with_delta(
+        &self,
+        receipt: DnatReverseReceiptV6,
+        tcp_flags: u8,
+        now_ns: u64,
+    ) -> (bool, Option<SessionDelta>) {
+        let shard = &self.shards_v6[receipt.key.shard_idx()];
+        let r = shard.inner.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = r.map.get(&receipt.key)
+            && entry.generation == receipt.generation
+            && !entry.is_expired(receipt.key.proto, now_ns)
+        {
+            let prev = entry.tcp_state();
+            entry.advance_reverse(receipt.key.proto, tcp_flags, now_ns);
+            let next = entry.tcp_state();
+            let delta = reverse_delta_kind(receipt.key.proto, prev, next).map(|kind| {
+                build_dnat_delta_from_parts_v6(
+                    kind,
+                    receipt.key,
+                    entry.vip_ip,
+                    entry.vip_port,
+                    entry.orig_client_ip,
+                    entry.orig_client_port,
+                    entry.redundancy_group,
+                    entry.ha_meta,
+                    entry.generation,
+                    next,
+                    now_ns,
+                    false,
+                )
+            });
+            return (true, delta);
+        }
+        (false, None)
+    }
+
+    /// Collect all live qualifying DNAT bindings as `Open` `SessionDelta`s with
+    /// `bulk_resync = true` for `ExportOwnerRGSessions` and peer-connect resyncs (#20173).
+    pub(crate) fn collect_export_deltas(
+        &self,
+        rg_qualifies: impl Fn(i32) -> bool,
+        now_ns: u64,
+    ) -> Vec<SessionDelta> {
+        let mut out = Vec::new();
+        if self.has_active_v4() {
+            for shard in self.shards_v4.iter() {
+                let r = shard.inner.read().unwrap_or_else(|e| e.into_inner());
+                for (&rkey, entry) in &r.map {
+                    if entry.is_expired(rkey.proto, now_ns) || entry.is_reset() {
+                        continue;
+                    }
+                    if !rg_qualifies(entry.redundancy_group) {
+                        continue;
+                    }
+                    out.push(build_dnat_delta_from_parts_v4(
+                        SessionDeltaKind::Open,
+                        rkey,
+                        entry.vip_ip,
+                        entry.vip_port,
+                        entry.orig_client_ip,
+                        entry.orig_client_port,
+                        entry.redundancy_group,
+                        entry.ha_meta,
+                        entry.generation,
+                        entry.tcp_state(),
+                        now_ns,
+                        true,
+                    ));
+                }
+            }
+        }
+        if self.has_active_v6() {
+            for shard in self.shards_v6.iter() {
+                let r = shard.inner.read().unwrap_or_else(|e| e.into_inner());
+                for (&rkey, entry) in &r.map {
+                    if entry.is_expired(rkey.proto, now_ns) || entry.is_reset() {
+                        continue;
+                    }
+                    if !rg_qualifies(entry.redundancy_group) {
+                        continue;
+                    }
+                    out.push(build_dnat_delta_from_parts_v6(
+                        SessionDeltaKind::Open,
+                        rkey,
+                        entry.vip_ip,
+                        entry.vip_port,
+                        entry.orig_client_ip,
+                        entry.orig_client_port,
+                        entry.redundancy_group,
+                        entry.ha_meta,
+                        entry.generation,
+                        entry.tcp_state(),
+                        now_ns,
+                        true,
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    /// Clear every DNAT reverse shard and forward bucket on standby `clear_mirror` (#20173).
+    pub(crate) fn clear_all(&self) {
+        for shard in self.shards_v4.iter() {
+            let mut g = shard.inner.write().unwrap_or_else(|e| e.into_inner());
+            g.map.clear();
+            g.new_fifo.clear();
+            g.last_full_scan_ns = 0;
+        }
+        self.active_v4.store(0, Ordering::Relaxed);
+        if let Some(table) = self.fwd_v4.get() {
+            for b in table.iter() {
+                b.clear();
+            }
+        }
+        for shard in self.shards_v6.iter() {
+            let mut g = shard.inner.write().unwrap_or_else(|e| e.into_inner());
+            g.map.clear();
+            g.new_fifo.clear();
+            g.last_full_scan_ns = 0;
+        }
+        self.active_v6.store(0, Ordering::Relaxed);
+        if let Some(table) = self.fwd_v6.get() {
+            for b in table.iter() {
+                b.clear();
+            }
+        }
+    }
+
     /// Hydrate an HA-replicated IPv4 DNAT reverse + forward binding on standby (#20173).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn import_synced_binding_v4(
@@ -296,6 +756,7 @@ impl LbDnatStore {
         orig_client_ip: Option<Ipv4Addr>,
         orig_client_port: u16,
         redundancy_group: i32,
+        ha_meta: DnatHaMeta,
         tcp_state: LbDnatTcpState,
         now_ns: u64,
     ) -> bool {
@@ -320,7 +781,12 @@ impl LbDnatStore {
                 if !expired && !same_owner {
                     return false;
                 }
-                if !expired && same_owner {
+                let existing_state = existing.tcp_state();
+                // Allow a fresh re-open (`New`) to replace a `Closing`/`Reset` entry
+                // rather than leaving `is_reset()` stuck true via `fetch_max` (#20173).
+                let is_reopen = tcp_state == LbDnatTcpState::New
+                    && matches!(existing_state, LbDnatTcpState::Closing | LbDnatTcpState::Reset);
+                if !expired && same_owner && !is_reopen {
                     existing
                         .state
                         .fetch_max(tcp_state as u8, Ordering::Relaxed);
@@ -336,6 +802,7 @@ impl LbDnatStore {
                         (existing.forward_key(&rkey), rkey, existing.generation);
                     expired_len += 1;
                 }
+                let already_embryonic = !expired && same_owner && existing_state == LbDnatTcpState::New;
                 entry_gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
                 let entry = DnatReverseEntryV4 {
                     vip_ip,
@@ -343,14 +810,15 @@ impl LbDnatStore {
                     orig_client_ip,
                     orig_client_port,
                     redundancy_group,
+                    ha_meta,
                     generation: entry_gen,
                     state: AtomicU8::new(tcp_state as u8),
                     last_seen_ns: AtomicU64::new(now_ns),
                 };
                 inserted_fwd = entry.forward_key(&rkey);
                 guard.map.insert(rkey, entry);
-                if tcp_state == LbDnatTcpState::New {
-                    guard.push_embryonic(rkey, entry_gen);
+                if tcp_state == LbDnatTcpState::New && !already_embryonic {
+                    guard.push_embryonic(rkey);
                 }
             } else {
                 if guard.map.len() >= LB_DNAT_MAX_PER_SHARD
@@ -377,6 +845,7 @@ impl LbDnatStore {
                     orig_client_ip,
                     orig_client_port,
                     redundancy_group,
+                    ha_meta,
                     generation: entry_gen,
                     state: AtomicU8::new(tcp_state as u8),
                     last_seen_ns: AtomicU64::new(now_ns),
@@ -384,7 +853,7 @@ impl LbDnatStore {
                 inserted_fwd = entry.forward_key(&rkey);
                 guard.map.insert(rkey, entry);
                 if tcp_state == LbDnatTcpState::New {
-                    guard.push_embryonic(rkey, entry_gen);
+                    guard.push_embryonic(rkey);
                 }
                 self.active_v4.fetch_add(1, Ordering::Relaxed);
             }
@@ -406,6 +875,7 @@ impl LbDnatStore {
         orig_client_ip: Option<Ipv6Addr>,
         orig_client_port: u16,
         redundancy_group: i32,
+        ha_meta: DnatHaMeta,
         tcp_state: LbDnatTcpState,
         now_ns: u64,
     ) -> bool {
@@ -430,7 +900,10 @@ impl LbDnatStore {
                 if !expired && !same_owner {
                     return false;
                 }
-                if !expired && same_owner {
+                let existing_state = existing.tcp_state();
+                let is_reopen = tcp_state == LbDnatTcpState::New
+                    && matches!(existing_state, LbDnatTcpState::Closing | LbDnatTcpState::Reset);
+                if !expired && same_owner && !is_reopen {
                     existing
                         .state
                         .fetch_max(tcp_state as u8, Ordering::Relaxed);
@@ -446,6 +919,7 @@ impl LbDnatStore {
                         (existing.forward_key(&rkey), rkey, existing.generation);
                     expired_len += 1;
                 }
+                let already_embryonic = !expired && same_owner && existing_state == LbDnatTcpState::New;
                 entry_gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
                 let entry = DnatReverseEntryV6 {
                     vip_ip,
@@ -453,14 +927,15 @@ impl LbDnatStore {
                     orig_client_ip,
                     orig_client_port,
                     redundancy_group,
+                    ha_meta,
                     generation: entry_gen,
                     state: AtomicU8::new(tcp_state as u8),
                     last_seen_ns: AtomicU64::new(now_ns),
                 };
                 inserted_fwd = entry.forward_key(&rkey);
                 guard.map.insert(rkey, entry);
-                if tcp_state == LbDnatTcpState::New {
-                    guard.push_embryonic(rkey, entry_gen);
+                if tcp_state == LbDnatTcpState::New && !already_embryonic {
+                    guard.push_embryonic(rkey);
                 }
             } else {
                 if guard.map.len() >= LB_DNAT_MAX_PER_SHARD
@@ -487,6 +962,7 @@ impl LbDnatStore {
                     orig_client_ip,
                     orig_client_port,
                     redundancy_group,
+                    ha_meta,
                     generation: entry_gen,
                     state: AtomicU8::new(tcp_state as u8),
                     last_seen_ns: AtomicU64::new(now_ns),
@@ -494,7 +970,7 @@ impl LbDnatStore {
                 inserted_fwd = entry.forward_key(&rkey);
                 guard.map.insert(rkey, entry);
                 if tcp_state == LbDnatTcpState::New {
-                    guard.push_embryonic(rkey, entry_gen);
+                    guard.push_embryonic(rkey);
                 }
                 self.active_v6.fetch_add(1, Ordering::Relaxed);
             }
@@ -507,61 +983,131 @@ impl LbDnatStore {
     }
 
     /// Retract a replicated IPv4 DNAT binding on HA Close/delete (#20173).
+    /// Fast path resolves via `fwd_v4`; if the lossy 4-way forward cache evicted
+    /// the hint, falls back to a read-first shard scan so reverse entries never leak.
     pub(crate) fn remove_synced_forward_v4(&self, fwd_key: DnatForwardKeyV4) -> bool {
-        let Some(table) = self.fwd_v4.get() else {
-            return false;
-        };
-        let Some((rkey, fwd_gen)) = table[fwd_key.bucket_idx()].read_match(fwd_key) else {
-            return false;
-        };
-        let removed = {
-            let shard = &self.shards_v4[rkey.shard_idx()];
-            let mut guard = shard.inner.write().unwrap_or_else(|e| e.into_inner());
-            let matches = guard
-                .map
-                .get(&rkey)
-                .is_some_and(|e| e.generation == fwd_gen && e.forward_key(&rkey) == fwd_key);
-            if matches {
-                guard.map.remove(&rkey);
-                self.active_v4.fetch_sub(1, Ordering::Relaxed);
-                true
-            } else {
-                false
+        if let Some(table) = self.fwd_v4.get()
+            && let Some((rkey, fwd_gen)) = table[fwd_key.bucket_idx()].read_match(fwd_key)
+        {
+            let removed = {
+                let shard = &self.shards_v4[rkey.shard_idx()];
+                let mut guard = shard.inner.write().unwrap_or_else(|e| e.into_inner());
+                let matches = guard
+                    .map
+                    .get(&rkey)
+                    .is_some_and(|e| e.generation == fwd_gen && e.forward_key(&rkey) == fwd_key);
+                if matches {
+                    guard.map.remove(&rkey);
+                    self.active_v4.fetch_sub(1, Ordering::Relaxed);
+                    true
+                } else {
+                    false
+                }
+            };
+            if removed {
+                self.remove_forward_if_matches_v4(fwd_key, rkey, fwd_gen);
+                return true;
             }
-        };
-        if removed {
-            self.remove_forward_if_matches_v4(fwd_key, rkey, fwd_gen);
         }
-        removed
+        if !self.has_active_v4() {
+            return false;
+        }
+        for shard in self.shards_v4.iter() {
+            let matched = {
+                let r = shard.inner.read().unwrap_or_else(|e| e.into_inner());
+                r.map
+                    .iter()
+                    .find_map(|(&rk, e)| (e.forward_key(&rk) == fwd_key).then_some(rk))
+            };
+            if let Some(rk) = matched {
+                let removed_gen = {
+                    let mut guard = shard.inner.write().unwrap_or_else(|e| e.into_inner());
+                    if guard
+                        .map
+                        .get(&rk)
+                        .is_some_and(|e| e.forward_key(&rk) == fwd_key)
+                    {
+                        let old = guard.map.remove(&rk);
+                        if let Some(e) = old {
+                            self.active_v4.fetch_sub(1, Ordering::Relaxed);
+                            Some(e.generation)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(old_gen) = removed_gen {
+                    self.remove_forward_if_matches_v4(fwd_key, rk, old_gen);
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Retract a replicated IPv6 DNAT binding on HA Close/delete (#20173).
     pub(crate) fn remove_synced_forward_v6(&self, fwd_key: DnatForwardKeyV6) -> bool {
-        let Some(table) = self.fwd_v6.get() else {
-            return false;
-        };
-        let Some((rkey, fwd_gen)) = table[fwd_key.bucket_idx()].read_match(fwd_key) else {
-            return false;
-        };
-        let removed = {
-            let shard = &self.shards_v6[rkey.shard_idx()];
-            let mut guard = shard.inner.write().unwrap_or_else(|e| e.into_inner());
-            let matches = guard
-                .map
-                .get(&rkey)
-                .is_some_and(|e| e.generation == fwd_gen && e.forward_key(&rkey) == fwd_key);
-            if matches {
-                guard.map.remove(&rkey);
-                self.active_v6.fetch_sub(1, Ordering::Relaxed);
-                true
-            } else {
-                false
+        if let Some(table) = self.fwd_v6.get()
+            && let Some((rkey, fwd_gen)) = table[fwd_key.bucket_idx()].read_match(fwd_key)
+        {
+            let removed = {
+                let shard = &self.shards_v6[rkey.shard_idx()];
+                let mut guard = shard.inner.write().unwrap_or_else(|e| e.into_inner());
+                let matches = guard
+                    .map
+                    .get(&rkey)
+                    .is_some_and(|e| e.generation == fwd_gen && e.forward_key(&rkey) == fwd_key);
+                if matches {
+                    guard.map.remove(&rkey);
+                    self.active_v6.fetch_sub(1, Ordering::Relaxed);
+                    true
+                } else {
+                    false
+                }
+            };
+            if removed {
+                self.remove_forward_if_matches_v6(fwd_key, rkey, fwd_gen);
+                return true;
             }
-        };
-        if removed {
-            self.remove_forward_if_matches_v6(fwd_key, rkey, fwd_gen);
         }
-        removed
+        if !self.has_active_v6() {
+            return false;
+        }
+        for shard in self.shards_v6.iter() {
+            let matched = {
+                let r = shard.inner.read().unwrap_or_else(|e| e.into_inner());
+                r.map
+                    .iter()
+                    .find_map(|(&rk, e)| (e.forward_key(&rk) == fwd_key).then_some(rk))
+            };
+            if let Some(rk) = matched {
+                let removed_gen = {
+                    let mut guard = shard.inner.write().unwrap_or_else(|e| e.into_inner());
+                    if guard
+                        .map
+                        .get(&rk)
+                        .is_some_and(|e| e.forward_key(&rk) == fwd_key)
+                    {
+                        let old = guard.map.remove(&rk);
+                        if let Some(e) = old {
+                            self.active_v6.fetch_sub(1, Ordering::Relaxed);
+                            Some(e.generation)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(old_gen) = removed_gen {
+                    self.remove_forward_if_matches_v6(fwd_key, rk, old_gen);
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -586,6 +1132,14 @@ impl LbEngine {
             entry.tcp_handshake_state,
             entry.tcp_close_class,
         );
+        let ha_meta = DnatHaMeta {
+            ingress_zone: entry.metadata.ingress_zone,
+            egress_zone: entry.metadata.egress_zone,
+            ingress_ifindex: entry.metadata.ingress_ifindex,
+            ingress_vlan_id: entry.metadata.ingress_vlan_id,
+            egress_ifindex: entry.decision.resolution.egress_ifindex,
+            tx_ifindex: entry.decision.resolution.tx_ifindex,
+        };
         match (entry.key.src_ip, entry.key.dst_ip, rewrite_dst) {
             (IpAddr::V4(client_ip), IpAddr::V4(vip_ip), IpAddr::V4(backend_ip)) => {
                 let vip_key = VipKeyV4 {
@@ -639,6 +1193,7 @@ impl LbEngine {
                     orig_client_ip,
                     orig_client_port,
                     rg,
+                    ha_meta,
                     state,
                     now_ns,
                 ))
@@ -695,6 +1250,7 @@ impl LbEngine {
                     orig_client_ip,
                     orig_client_port,
                     rg,
+                    ha_meta,
                     state,
                     now_ns,
                 ))
@@ -728,5 +1284,19 @@ impl LbEngine {
             }
             _ => false,
         }
+    }
+
+    /// Collect live DNAT bindings for HA bulk export (`ExportOwnerRGSessions` / resync, #20173).
+    pub(crate) fn collect_export_deltas(
+        &self,
+        rg_qualifies: impl Fn(i32) -> bool,
+        now_ns: u64,
+    ) -> Vec<SessionDelta> {
+        self.dnat.collect_export_deltas(rg_qualifies, now_ns)
+    }
+
+    /// Clear all standby DNAT state during `SessionDomain::clear_mirror` (#20173).
+    pub(crate) fn clear_dnat_store(&self) {
+        self.dnat.clear_all();
     }
 }

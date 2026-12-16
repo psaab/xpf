@@ -81,6 +81,11 @@ pub(crate) fn parse_icmpv4_frag_needed_quote(
 ) -> Option<QuotedLbTupleV4> {
     let l3_len = validated_l3_len(frame, l3_off, false).ok()?;
     let declared_end = l3_off.checked_add(l3_len)?;
+    // Reject fragmented outer IPv4 ICMP errors (MF or non-zero fragment offset).
+    let outer_frag = u16::from_be_bytes([frame[l3_off + 6], frame[l3_off + 7]]);
+    if (outer_frag & 0x3fff) != 0 {
+        return None;
+    }
     if l4_off <= l3_off || l4_off.checked_add(8)? > declared_end {
         return None;
     }
@@ -98,6 +103,12 @@ pub(crate) fn parse_icmpv4_frag_needed_quote(
     if emb_ihl < 20 {
         return None;
     }
+    // Bound quoted L4 reads by BOTH outer declared_end AND quoted IPv4 total_len (#20032).
+    let inner_total_len = u16::from_be_bytes([frame[emb_ip + 2], frame[emb_ip + 3]]) as usize;
+    if inner_total_len < emb_ihl {
+        return None;
+    }
+    let quote_end = declared_end.min(emb_ip.checked_add(inner_total_len)?);
     // Non-first fragments have no L4 port header in the quote.
     let emb_frag = u16::from_be_bytes([frame[emb_ip + 6], frame[emb_ip + 7]]);
     if (emb_frag & 0x1fff) != 0 {
@@ -124,7 +135,7 @@ pub(crate) fn parse_icmpv4_frag_needed_quote(
         frame[emb_ip + 19],
     );
     let emb_l4 = emb_ip.checked_add(emb_ihl)?;
-    if emb_l4.checked_add(8)? > declared_end {
+    if emb_l4.checked_add(8)? > quote_end {
         return None;
     }
     let vip_port = u16::from_be_bytes([frame[emb_l4], frame[emb_l4 + 1]]);
@@ -139,7 +150,15 @@ pub(crate) fn parse_icmpv4_frag_needed_quote(
 }
 
 /// Walk IPv6 extension headers starting at `ip_off` (returns `(l4_off, proto)`).
-fn walk_ipv6_to_l4(buf: &[u8], ip_off: usize, end: usize) -> Option<(usize, u8)> {
+/// When `require_atomic_frag` is true (outer IPv6 header), rejects non-atomic
+/// fragments (`frag_off != 0` or `M == 1`). Handles Hop-by-Hop (0), Routing (43),
+/// Fragment (44), AH (51), and Destination Options (60).
+fn walk_ipv6_to_l4(
+    buf: &[u8],
+    ip_off: usize,
+    end: usize,
+    require_atomic_frag: bool,
+) -> Option<(usize, u8)> {
     if ip_off.checked_add(40)? > end || (buf[ip_off] >> 4) != 6 {
         return None;
     }
@@ -160,16 +179,31 @@ fn walk_ipv6_to_l4(buf: &[u8], ip_off: usize, end: usize) -> Option<(usize, u8)>
                 }
             }
             44 => {
-                // Fragment header: allow only first fragment (offset == 0).
+                // Fragment header: never allow non-first fragments; for outer headers
+                // also reject non-atomic first fragments (M == 1).
                 if off.checked_add(8)? > end {
                     return None;
                 }
-                let frag_off = u16::from_be_bytes([buf[off + 2], buf[off + 3]]) >> 3;
-                if frag_off != 0 {
+                let frag_field = u16::from_be_bytes([buf[off + 2], buf[off + 3]]);
+                let frag_off = frag_field >> 3;
+                let more_frags = (frag_field & 0x0001) != 0;
+                if frag_off != 0 || (require_atomic_frag && more_frags) {
                     return None;
                 }
                 next_hdr = buf[off];
                 off = off.checked_add(8)?;
+            }
+            51 => {
+                // Authentication Header (RFC 4302): length in 32-bit words minus 2.
+                if off.checked_add(8)? > end {
+                    return None;
+                }
+                let hdr_len = (buf[off + 1] as usize + 2) * 4;
+                next_hdr = buf[off];
+                off = off.checked_add(hdr_len)?;
+                if off > end {
+                    return None;
+                }
             }
             _ => return Some((off, next_hdr)),
         }
@@ -187,6 +221,11 @@ pub(crate) fn parse_icmpv6_ptb_quote(
 ) -> Option<QuotedLbTupleV6> {
     let l3_len = validated_l3_len(frame, l3_off, true).ok()?;
     let declared_end = l3_off.checked_add(l3_len)?;
+    // Reject outer IPv6 non-atomic fragments (`frag_off != 0` or `M == 1`).
+    let (outer_l4, outer_proto) = walk_ipv6_to_l4(frame, l3_off, declared_end, true)?;
+    if outer_proto != PROTO_ICMPV6 || outer_l4 != l4_off {
+        return None;
+    }
     if l4_off <= l3_off || l4_off.checked_add(8)? > declared_end {
         return None;
     }
@@ -194,7 +233,13 @@ pub(crate) fn parse_icmpv6_ptb_quote(
         return None;
     }
     let emb_ip = l4_off + 8;
-    let (emb_l4, emb_proto) = walk_ipv6_to_l4(frame, emb_ip, declared_end)?;
+    if emb_ip.checked_add(40)? > declared_end || (frame[emb_ip] >> 4) != 6 {
+        return None;
+    }
+    // Bound quoted L4 reads by BOTH outer declared_end AND quoted IPv6 payload_len (#20032).
+    let inner_payload_len = u16::from_be_bytes([frame[emb_ip + 4], frame[emb_ip + 5]]) as usize;
+    let quote_end = declared_end.min(emb_ip.checked_add(40)?.checked_add(inner_payload_len)?);
+    let (emb_l4, emb_proto) = walk_ipv6_to_l4(frame, emb_ip, quote_end, false)?;
     if emb_proto != PROTO_TCP && emb_proto != PROTO_UDP {
         return None;
     }
@@ -203,7 +248,7 @@ pub(crate) fn parse_icmpv6_ptb_quote(
         return None;
     }
     let emb_dst = Ipv6Addr::from(<[u8; 16]>::try_from(&frame[emb_ip + 24..emb_ip + 40]).ok()?);
-    if emb_l4.checked_add(8)? > declared_end {
+    if emb_l4.checked_add(8)? > quote_end {
         return None;
     }
     let vip_port = u16::from_be_bytes([frame[emb_l4], frame[emb_l4 + 1]]);
@@ -229,10 +274,11 @@ fn ones_complement_checksum(data: &[u8]) -> u16 {
     while (sum >> 16) != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
-    !(sum as u16)
+    let csum = !(sum as u16);
+    if csum == 0 { 0xffff } else { csum }
 }
 
-fn icmpv6_checksum(src: Ipv6Addr, dst: Ipv6Addr, payload: &[u8]) -> u16 {
+pub(super) fn icmpv6_checksum(src: Ipv6Addr, dst: Ipv6Addr, payload: &[u8]) -> u16 {
     let mut sum: u32 = 0;
     for c in src.octets().chunks_exact(2) {
         sum += u32::from(u16::from_be_bytes([c[0], c[1]]));
@@ -254,7 +300,8 @@ fn icmpv6_checksum(src: Ipv6Addr, dst: Ipv6Addr, payload: &[u8]) -> u16 {
     while (sum >> 16) != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
-    !(sum as u16)
+    let csum = !(sum as u16);
+    if csum == 0 { 0xffff } else { csum }
 }
 
 /// Rewrite an IPv4 ICMP Fragmentation Needed packet in-place for DNAT delivery
@@ -286,7 +333,16 @@ pub(crate) fn rewrite_dnat_icmpv4_error(
         return Err(LbPacketError::Truncated);
     }
     let emb_ihl = ((buf[emb_ip] & 0x0f) as usize) * 4;
-    if emb_ihl < 20 || emb_ip + emb_ihl + 8 > declared_end {
+    let inner_total_len = u16::from_be_bytes([buf[emb_ip + 2], buf[emb_ip + 3]]) as usize;
+    if emb_ihl < 20 || inner_total_len < emb_ihl {
+        return Err(LbPacketError::Truncated);
+    }
+    let quote_end = declared_end.min(
+        emb_ip
+            .checked_add(inner_total_len)
+            .ok_or(LbPacketError::Truncated)?,
+    );
+    if emb_ip + emb_ihl + 8 > quote_end {
         return Err(LbPacketError::Truncated);
     }
     // Quoted reply packet: src was VIP -> backend_ip; dst was client -> translated_client_ip.
@@ -318,7 +374,7 @@ pub(crate) fn rewrite_dnat_icmpv6_error(
     let l3_len = validated_l3_len(buf, l3_off, true)?;
     let declared_end = l3_off.checked_add(l3_len).ok_or(LbPacketError::Truncated)?;
     let (icmp_off, outer_proto) =
-        walk_ipv6_to_l4(buf, l3_off, declared_end).ok_or(LbPacketError::Truncated)?;
+        walk_ipv6_to_l4(buf, l3_off, declared_end, true).ok_or(LbPacketError::Truncated)?;
     if outer_proto != PROTO_ICMPV6 || icmp_off + 8 > declared_end {
         return Err(LbPacketError::Truncated);
     }
@@ -332,9 +388,19 @@ pub(crate) fn rewrite_dnat_icmpv6_error(
     buf[l3_off + 24..l3_off + 40].copy_from_slice(&plan.backend_ip.octets());
 
     let emb_ip = icmp_off + 8;
+    if emb_ip + 40 > declared_end || (buf[emb_ip] >> 4) != 6 {
+        return Err(LbPacketError::Truncated);
+    }
+    let inner_payload_len = u16::from_be_bytes([buf[emb_ip + 4], buf[emb_ip + 5]]) as usize;
+    let quote_end = declared_end.min(
+        emb_ip
+            .checked_add(40)
+            .and_then(|v| v.checked_add(inner_payload_len))
+            .ok_or(LbPacketError::Truncated)?,
+    );
     let (emb_l4, emb_proto) =
-        walk_ipv6_to_l4(buf, emb_ip, declared_end).ok_or(LbPacketError::Truncated)?;
-    if (emb_proto != PROTO_TCP && emb_proto != PROTO_UDP) || emb_l4 + 8 > declared_end {
+        walk_ipv6_to_l4(buf, emb_ip, quote_end, false).ok_or(LbPacketError::Truncated)?;
+    if (emb_proto != PROTO_TCP && emb_proto != PROTO_UDP) || emb_l4 + 8 > quote_end {
         return Err(LbPacketError::Truncated);
     }
     buf[emb_ip + 8..emb_ip + 24].copy_from_slice(&plan.backend_ip.octets());

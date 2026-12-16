@@ -19,7 +19,9 @@ pub(crate) const NO_REASM_SLOT: u16 = u16::MAX;
 const MAX_CRYPTO_RANGES: usize = 8;
 
 /// Maximum contiguous TLS `0x16` handshake records coalesced for one ClientHello.
-const MAX_TLS_RECORDS: usize = 8;
+/// Sized to allow even 1-byte TLS record fragmentation across the entire 4 KiB
+/// reassembly buffer (`4096 / 6 = 682` minimum 1-byte records).
+const MAX_TLS_RECORDS: usize = 684;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ReasmMode {
@@ -40,6 +42,9 @@ pub(crate) struct ReasmSlot {
     ranges: [(u16, u16); MAX_CRYPTO_RANGES],
     buf: [u8; DPI_REASM_BUF_CAP],
 }
+
+const _: () = assert!(std::mem::align_of::<ReasmSlot>() == 8);
+const _: () = assert!(std::mem::size_of::<ReasmSlot>() <= 4160);
 
 impl Default for ReasmSlot {
     fn default() -> Self {
@@ -225,12 +230,14 @@ impl HandshakeReasmPool {
     }
 }
 
-/// Returns true when a short initial TCP payload (< 9 bytes) is a valid prefix
-/// of a TLS handshake record (`0x16, 0x03, 0x00..=0x04, ...`) so packet 1
-/// enters bounded TLS reassembly instead of losing the record header.
+/// Returns true when an initial TCP payload is a valid prefix of a TLS
+/// handshake record (`0x16, 0x03, 0x00..=0x04, ...`) that single-packet
+/// `dissect_tls` could not parse directly — either a short prefix (< 9 bytes)
+/// or a fragmented 1..=3-byte TLS record (`rec_len in 1..=3`) even when
+/// multiple tiny records are packed into a >= 9 byte TCP segment (#19976).
 #[inline]
 pub(crate) fn is_tls_record_prefix(payload: &[u8]) -> bool {
-    if payload.is_empty() || payload.len() >= 9 {
+    if payload.is_empty() {
         return false;
     }
     if payload[0] != 0x16 {
@@ -244,7 +251,12 @@ pub(crate) fn is_tls_record_prefix(payload: &[u8]) -> bool {
     }
     if payload.len() >= 5 {
         let rec_len = u16::from_be_bytes([payload[3], payload[4]]) as usize;
-        if rec_len < 4 || rec_len > 16384 + 256 {
+        if rec_len < 1 || rec_len > 16384 + 256 {
+            return false;
+        }
+        // Standard records with `rec_len >= 4` and `payload.len() >= 9` are already
+        // handled by `dissect_tls`; only `rec_len in 1..=3` reaches here at >= 9 bytes.
+        if payload.len() >= 9 && rec_len >= 4 {
             return false;
         }
     }

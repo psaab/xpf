@@ -331,4 +331,139 @@ fn dsr_graceful_drain_preserves_fin_and_idle_121s_v6_20034() {
         .expect("v6 expired");
     assert_eq!(d_expired.backend_ip, active);
     assert!(!d_expired.from_cache);
+
+    // #20034: 30s keepalive refresh for active UDP/TCP flows sending faster than
+    // once per 30s — verify packets every 10s from t=0..130s actually refresh
+    // `dsr_affinity` so an RSS shift to a cold worker at t=130s stays pinned to
+    // the drained backend (previously `now - prev_last_seen_ns == 10s < 30s`
+    // starved shared refresh and expired `dsr_affinity` at 120s!).
+    let udp_vip = Ipv4Addr::new(198, 51, 100, 134);
+    let udp_be1 = Ipv4Addr::new(10, 0, 134, 1);
+    let udp_be2 = Ipv4Addr::new(10, 0, 134, 2);
+    let udp_client = Ipv4Addr::new(192, 0, 2, 134);
+    let udp_eng = LbEngine::new();
+    udp_eng.update_program(LbProgram {
+        vips: vec![LbVipConfig {
+            name: "dsr-udp-keepalive".into(),
+            addr: IpAddr::V4(udp_vip),
+            proto: super::PROTO_UDP,
+            port: 5353,
+            mode: LbMode::DsrL2,
+            encap_source: None,
+            snat_source: None,
+            redundancy_group: 0,
+            backends: vec![
+                LbBackendConfig {
+                    addr: IpAddr::V4(udp_be1),
+                    weight: 100,
+                    target_port: 0,
+                    mac: None,
+                    egress_ifindex: 0,
+                },
+                LbBackendConfig {
+                    addr: IpAddr::V4(udp_be2),
+                    weight: 100,
+                    target_port: 0,
+                    mac: None,
+                    egress_ifindex: 0,
+                },
+            ],
+        }],
+        table_size: MAGLEV_M,
+    });
+    let mut fc_udp = WorkerLbFlowCache::default();
+    let t_udp0 = 5_000_000_000u64;
+    let udp_chosen = {
+        let g = udp_eng.load_table();
+        udp_eng
+            .select_forward_v4(
+                g.as_deref().unwrap(),
+                &mut fc_udp,
+                0,
+                udp_client,
+                udp_vip,
+                55555,
+                5353,
+                super::PROTO_UDP,
+                0,
+                100,
+                t_udp0,
+            )
+            .expect("initial UDP DSR")
+            .backend_ip
+    };
+    // Drain `udp_chosen` (weight = 0).
+    udp_eng.update_program(LbProgram {
+        vips: vec![LbVipConfig {
+            name: "dsr-udp-keepalive".into(),
+            addr: IpAddr::V4(udp_vip),
+            proto: super::PROTO_UDP,
+            port: 5353,
+            mode: LbMode::DsrL2,
+            encap_source: None,
+            snat_source: None,
+            redundancy_group: 0,
+            backends: vec![
+                LbBackendConfig {
+                    addr: IpAddr::V4(udp_be1),
+                    weight: if udp_be1 == udp_chosen { 0 } else { 100 },
+                    target_port: 0,
+                    mac: None,
+                    egress_ifindex: 0,
+                },
+                LbBackendConfig {
+                    addr: IpAddr::V4(udp_be2),
+                    weight: if udp_be2 == udp_chosen { 0 } else { 100 },
+                    target_port: 0,
+                    mac: None,
+                    egress_ifindex: 0,
+                },
+            ],
+        }],
+        table_size: MAGLEV_M,
+    });
+    let g_udp_post = udp_eng.load_table();
+    let t_udp_post = g_udp_post.as_deref().unwrap();
+    // Send 1 packet every 10s for 130s (faster than the 30s keepalive interval).
+    for step in 1..=13u64 {
+        let ts = t_udp0 + step * 10_000_000_000;
+        let d = udp_eng
+            .select_forward_v4(
+                t_udp_post,
+                &mut fc_udp,
+                0,
+                udp_client,
+                udp_vip,
+                55555,
+                5353,
+                super::PROTO_UDP,
+                0,
+                100,
+                ts,
+            )
+            .expect("active UDP packet");
+        assert_eq!(d.backend_ip, udp_chosen);
+    }
+    // At t = 135s (> 120s UDP idle TTL from t=0), RSS shifts to a COLD worker:
+    // `dsr_affinity` MUST have been refreshed (around t=120s) and keep flow pinned!
+    let cold_udp_fc = WorkerLbFlowCache::default();
+    let d_rss = udp_eng
+        .plan_forward_v4(
+            t_udp_post,
+            &cold_udp_fc,
+            0,
+            udp_client,
+            udp_vip,
+            55555,
+            5353,
+            super::PROTO_UDP,
+            0,
+            t_udp0 + 135_000_000_000,
+        )
+        .expect("cold-worker RSS shift after 135s of 10s-cadence UDP");
+    assert_eq!(
+        d_rss.backend_ip, udp_chosen,
+        "active flow sending every 10s must refresh dsr_affinity past 120s"
+    );
+    assert!(d_rss.from_cache);
 }

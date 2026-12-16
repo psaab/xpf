@@ -144,6 +144,9 @@ struct DsrBucketV4 {
     slots: [DsrSlotV4; WAYS],
 }
 
+const _: () = assert!(std::mem::align_of::<DsrBucketV4>() == 64);
+const _: () = assert!(std::mem::size_of::<DsrBucketV4>() == 192);
+
 impl Default for DsrBucketV4 {
     fn default() -> Self {
         Self {
@@ -172,19 +175,23 @@ impl DsrBucketV4 {
                 std::hint::spin_loop();
                 continue;
             }
+            let odd = s.wrapping_add(1);
             if self
                 .seq
-                .compare_exchange_weak(s, s + 1, Ordering::Acquire, Ordering::Relaxed)
+                .compare_exchange_weak(s, odd, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
             {
-                return s + 1;
+                // Pair with reader's Acquire load of `seq` so relaxed slot writes
+                // cannot be reordered before the odd sequence becomes visible.
+                fence(Ordering::Release);
+                return odd;
             }
         }
     }
 
     #[inline(always)]
     fn unlock_write(&self, odd: u64) {
-        self.seq.store(odd + 1, Ordering::Release);
+        self.seq.store(odd.wrapping_add(1), Ordering::Release);
     }
 
     #[inline]
@@ -302,6 +309,9 @@ struct DsrBucketV6 {
     slots: [DsrSlotV6; WAYS],
 }
 
+const _: () = assert!(std::mem::align_of::<DsrBucketV6>() == 64);
+const _: () = assert!(std::mem::size_of::<DsrBucketV6>() == 320);
+
 impl Default for DsrBucketV6 {
     fn default() -> Self {
         Self {
@@ -330,19 +340,23 @@ impl DsrBucketV6 {
                 std::hint::spin_loop();
                 continue;
             }
+            let odd = s.wrapping_add(1);
             if self
                 .seq
-                .compare_exchange_weak(s, s + 1, Ordering::Acquire, Ordering::Relaxed)
+                .compare_exchange_weak(s, odd, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
             {
-                return s + 1;
+                // Pair with reader's Acquire load of `seq` so relaxed slot writes
+                // cannot be reordered before the odd sequence becomes visible.
+                fence(Ordering::Release);
+                return odd;
             }
         }
     }
 
     #[inline(always)]
     fn unlock_write(&self, odd: u64) {
-        self.seq.store(odd + 1, Ordering::Release);
+        self.seq.store(odd.wrapping_add(1), Ordering::Release);
     }
 
     #[inline]

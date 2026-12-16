@@ -385,7 +385,10 @@ pub(crate) fn dissect_quic(payload: &[u8]) -> Option<DissectResult> {
         (is_v1 && pkt_type == 0) || (is_v2 && pkt_type == 1) || (is_draft && pkt_type == 0);
 
     let mut host = InlineHostBuf::empty();
-    let mut final_confidence = !is_initial;
+    // #19976: Non-Initial Long Headers (0-RTT, Handshake, Retry) must NOT
+    // prematurely finalize generic QUIC with an empty SNI before a reordered
+    // Initial packet can supply the ClientHello SNI (or budget exhausts).
+    let mut final_confidence = false;
     if is_initial {
         match extract_quic_initial_result(payload, version, dcid, after_cids) {
             QuicInitialOutcome::CompleteWithSni(sni) => {

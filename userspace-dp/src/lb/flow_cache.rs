@@ -23,8 +23,6 @@ pub(crate) const LB_FLOW_CACHE_WAYS: usize = 4;
 /// Power-of-two number of sets per worker (16K * 4 = 65,536 total slots).
 pub(crate) const LB_FLOW_CACHE_SETS: usize = 1 << 14;
 const LB_FLOW_CACHE_SET_MASK: usize = LB_FLOW_CACHE_SETS - 1;
-/// Total slot capacity per worker (preserved at 65,536).
-pub(crate) const LB_FLOW_CACHE_SIZE: usize = LB_FLOW_CACHE_SETS * LB_FLOW_CACHE_WAYS;
 
 /// Short idle TTL for UDP, embryonic SYN, and TCP FIN closing flows (120 seconds).
 pub(crate) const LB_FLOW_CACHE_IDLE_NS: u64 = 120 * 1_000_000_000;
@@ -70,9 +68,14 @@ struct LbFlowEntryV4 {
     key: LbFlowKeyV4,
     backend_ip: u32,
     last_seen_ns: u64,
+    /// Last timestamp when shared DSR affinity was refreshed for this entry (#20034).
+    last_shared_sync_ns: u64,
     valid: bool,
     established_tcp: bool,
 }
+
+const _: () = assert!(std::mem::align_of::<LbFlowEntryV4>() == 8);
+const _: () = assert!(std::mem::size_of::<LbFlowEntryV4>() <= 48);
 
 impl LbFlowEntryV4 {
     #[inline(always)]
@@ -85,8 +88,7 @@ impl LbFlowEntryV4 {
 /// so DSR commits know whether shared affinity state needs an off-hot-path sync.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FlowCacheUpdate {
-    pub(crate) state_changed: bool,
-    pub(crate) prev_last_seen_ns: u64,
+    pub(crate) needs_shared_sync: bool,
 }
 
 pub(crate) struct FlowCacheV4 {
@@ -121,6 +123,7 @@ impl FlowCacheV4 {
         backend: Ipv4Addr,
         established_tcp: bool,
         now_ns: u64,
+        shared_sync_interval_ns: u64,
     ) -> FlowCacheUpdate {
         let set = &mut self.sets[(hash as usize) & LB_FLOW_CACHE_SET_MASK];
         let be_u32 = u32::from(backend);
@@ -130,14 +133,19 @@ impl FlowCacheV4 {
             if entry.valid && entry.key == key {
                 let prev_est = entry.established_tcp;
                 let prev_be = entry.backend_ip;
-                let prev_seen = entry.last_seen_ns;
                 entry.backend_ip = be_u32;
                 entry.last_seen_ns = now_ns;
                 entry.established_tcp = established_tcp;
-                return FlowCacheUpdate {
-                    state_changed: prev_est != established_tcp || prev_be != be_u32,
-                    prev_last_seen_ns: prev_seen,
-                };
+                let state_changed = prev_est != established_tcp || prev_be != be_u32;
+                let sync_due = shared_sync_interval_ns > 0
+                    && (entry.last_shared_sync_ns == 0
+                        || now_ns.saturating_sub(entry.last_shared_sync_ns)
+                            >= shared_sync_interval_ns);
+                let needs_shared_sync = state_changed || sync_due;
+                if needs_shared_sync {
+                    entry.last_shared_sync_ns = now_ns;
+                }
+                return FlowCacheUpdate { needs_shared_sync };
             }
         }
 
@@ -161,19 +169,17 @@ impl FlowCacheV4 {
             key,
             backend_ip: be_u32,
             last_seen_ns: now_ns,
+            last_shared_sync_ns: if shared_sync_interval_ns > 0 {
+                now_ns
+            } else {
+                0
+            },
             valid: true,
             established_tcp,
         };
         FlowCacheUpdate {
-            state_changed: true,
-            prev_last_seen_ns: 0,
+            needs_shared_sync: true,
         }
-    }
-
-    #[cfg(test)]
-    #[inline(always)]
-    pub(crate) fn insert(&mut self, key: LbFlowKeyV4, hash: u32, backend: Ipv4Addr, now_ns: u64) {
-        let _ = self.insert_tracked(key, hash, backend, false, now_ns);
     }
 
     #[inline(always)]
@@ -203,9 +209,14 @@ struct LbFlowEntryV6 {
     key: LbFlowKeyV6,
     backend_ip: [u8; 16],
     last_seen_ns: u64,
+    /// Last timestamp when shared DSR affinity was refreshed for this entry (#20034).
+    last_shared_sync_ns: u64,
     valid: bool,
     established_tcp: bool,
 }
+
+const _: () = assert!(std::mem::align_of::<LbFlowEntryV6>() == 8);
+const _: () = assert!(std::mem::size_of::<LbFlowEntryV6>() <= 80);
 
 impl LbFlowEntryV6 {
     #[inline(always)]
@@ -246,6 +257,7 @@ impl FlowCacheV6 {
         backend: Ipv6Addr,
         established_tcp: bool,
         now_ns: u64,
+        shared_sync_interval_ns: u64,
     ) -> FlowCacheUpdate {
         let set = &mut self.sets[(hash as usize) & LB_FLOW_CACHE_SET_MASK];
         let be_octets = backend.octets();
@@ -254,14 +266,19 @@ impl FlowCacheV6 {
             if entry.valid && entry.key == key {
                 let prev_est = entry.established_tcp;
                 let prev_be = entry.backend_ip;
-                let prev_seen = entry.last_seen_ns;
                 entry.backend_ip = be_octets;
                 entry.last_seen_ns = now_ns;
                 entry.established_tcp = established_tcp;
-                return FlowCacheUpdate {
-                    state_changed: prev_est != established_tcp || prev_be != be_octets,
-                    prev_last_seen_ns: prev_seen,
-                };
+                let state_changed = prev_est != established_tcp || prev_be != be_octets;
+                let sync_due = shared_sync_interval_ns > 0
+                    && (entry.last_shared_sync_ns == 0
+                        || now_ns.saturating_sub(entry.last_shared_sync_ns)
+                            >= shared_sync_interval_ns);
+                let needs_shared_sync = state_changed || sync_due;
+                if needs_shared_sync {
+                    entry.last_shared_sync_ns = now_ns;
+                }
+                return FlowCacheUpdate { needs_shared_sync };
             }
         }
 
@@ -284,19 +301,17 @@ impl FlowCacheV6 {
             key,
             backend_ip: be_octets,
             last_seen_ns: now_ns,
+            last_shared_sync_ns: if shared_sync_interval_ns > 0 {
+                now_ns
+            } else {
+                0
+            },
             valid: true,
             established_tcp,
         };
         FlowCacheUpdate {
-            state_changed: true,
-            prev_last_seen_ns: 0,
+            needs_shared_sync: true,
         }
-    }
-
-    #[cfg(test)]
-    #[inline(always)]
-    pub(crate) fn insert(&mut self, key: LbFlowKeyV6, hash: u32, backend: Ipv6Addr, now_ns: u64) {
-        let _ = self.insert_tracked(key, hash, backend, false, now_ns);
     }
 
     #[inline(always)]

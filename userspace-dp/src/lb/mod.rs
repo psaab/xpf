@@ -49,9 +49,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub(crate) use dnat::{
-    DnatForwardKeyV4, DnatForwardKeyV6, DnatForwardRecord, DnatReverseKeyV4, DnatReverseKeyV6,
-    DnatReverseMatchV4, DnatReverseMatchV6, DnatReverseReceiptV4, DnatReverseReceiptV6,
-    LbDnatStore,
+    DnatForwardKeyV4, DnatForwardKeyV6, DnatForwardRecord, DnatHaMeta, DnatReverseKeyV4,
+    DnatReverseKeyV6, DnatReverseMatchV4, DnatReverseMatchV6, DnatReverseReceiptV4,
+    DnatReverseReceiptV6, LbDnatStore,
 };
 pub(crate) use flow_cache::{
     LbFlowKeyV4, LbFlowKeyV6, WorkerLbFlowCache, is_established_tcp_packet,
@@ -63,7 +63,6 @@ pub(crate) use maglev::{
 
 pub(crate) const PROTO_TCP: u8 = 6;
 pub(crate) const PROTO_UDP: u8 = 17;
-const TCP_FLAG_FIN: u8 = 0x01;
 const TCP_FLAG_SYN: u8 = 0x02;
 const TCP_FLAG_RST: u8 = 0x04;
 const TCP_FLAG_ACK: u8 = 0x10;
@@ -398,6 +397,7 @@ pub(crate) struct LbEngine {
     table: ArcSwapOption<LbTable>,
     dnat: Arc<LbDnatStore>,
     dsr_affinity: Arc<dsr_affinity::LbDsrAffinityStore>,
+    ha_event_stream: ArcSwapOption<crate::event_stream::EventStreamWorkerHandle>,
     update_state: AlignedUpdateState,
 }
 
@@ -422,20 +422,23 @@ impl LbEngine {
             table: ArcSwapOption::empty(),
             dnat: Arc::new(LbDnatStore::new()),
             dsr_affinity: Arc::new(dsr_affinity::LbDsrAffinityStore::default()),
+            ha_event_stream: ArcSwapOption::empty(),
             update_state: AlignedUpdateState {
                 cache: Mutex::new(MaglevTableCache::default()),
             },
         }
     }
 
-    #[inline(always)]
-    pub(crate) fn dnat_saturation_drops(&self) -> u64 {
-        self.dnat.saturation_drops()
-    }
-
-    #[inline(always)]
-    pub(crate) fn dnat_embryonic_evictions(&self) -> u64 {
-        self.dnat.embryonic_evictions()
+    /// Attach the HA event-stream handle once so off-hot-path DNAT expiry sweeps
+    /// emit HA `Close` deltas (#20173).
+    #[inline]
+    pub(crate) fn attach_event_stream_if_unset(
+        &self,
+        es: &crate::event_stream::EventStreamWorkerHandle,
+    ) {
+        if self.ha_event_stream.load().is_none() {
+            self.ha_event_stream.store(Some(Arc::new(es.clone())));
+        }
     }
 
     /// 1-instruction fast-path check. Returns `false` when 0 VIPs are configured
@@ -456,7 +459,8 @@ impl LbEngine {
     /// Incremental off-hot-path DNAT expiry sweep (called from worker housekeeping).
     #[inline]
     pub(crate) fn housekeeping_tick(&self, now_ns: u64) {
-        self.dnat.sweep_one_shard(now_ns);
+        let es = self.ha_event_stream.load();
+        self.dnat.sweep_one_shard(now_ns, es.as_deref());
     }
 
     #[cfg(test)]
@@ -766,6 +770,7 @@ impl LbEngine {
         flow_cache: &mut WorkerLbFlowCache,
         plan: &LbForwardPlanV4,
         worker_id: usize,
+        ha_meta: DnatHaMeta,
         tcp_flags: u8,
         l3_bytes: u64,
         now_ns: u64,
@@ -793,12 +798,13 @@ impl LbEngine {
                 backend_port: be_port,
                 client_port: plan.flow_key.src_port,
             };
-            let rec = self.dnat.record_forward_v4(
+            let rec = self.dnat.record_forward_v4_with_meta(
                 rkey,
                 plan.vip_ip,
                 restore_vip_port,
                 orig_client,
                 plan.redundancy_group,
+                ha_meta,
                 tcp_flags,
                 now_ns,
             )?;
@@ -819,19 +825,20 @@ impl LbEngine {
             }
         } else {
             let est_tcp = is_established_tcp_packet(plan.flow_key.proto, tcp_flags);
+            let sync_interval = if plan.mode != LbMode::Dnat {
+                dsr_affinity::LB_DSR_SHARED_REFRESH_NS
+            } else {
+                0
+            };
             let upd = cache.insert_tracked(
                 plan.flow_key,
                 plan.flow_hash,
                 plan.backend_ip,
                 est_tcp,
                 now_ns,
+                sync_interval,
             );
-            if plan.mode != LbMode::Dnat
-                && (!plan.from_cache
-                    || upd.state_changed
-                    || now_ns.saturating_sub(upd.prev_last_seen_ns)
-                        >= dsr_affinity::LB_DSR_SHARED_REFRESH_NS)
-            {
+            if plan.mode != LbMode::Dnat && (!plan.from_cache || upd.needs_shared_sync) {
                 self.dsr_affinity
                     .upsert_v4(plan.flow_key, plan.backend_ip, est_tcp, now_ns);
             }
@@ -865,7 +872,14 @@ impl LbEngine {
             table, flow_cache, 0, src_ip, dst_ip, src_port, dst_port, proto, tcp_flags, now_ns,
         )?;
         let committed = self.commit_forward_v4(
-            table, flow_cache, &plan, worker_id, tcp_flags, l3_bytes, now_ns,
+            table,
+            flow_cache,
+            &plan,
+            worker_id,
+            DnatHaMeta::default(),
+            tcp_flags,
+            l3_bytes,
+            now_ns,
         )?;
         Some(LbForwardDecisionV4 {
             mode: plan.mode,
@@ -911,15 +925,16 @@ impl LbEngine {
     }
 
     /// Commit IPv4 reverse DNAT state transition and timestamp after ACL/HA/rewrite pass,
-    /// fenced by the peeked generation receipt (#19858).
+    /// fenced by the peeked generation receipt (#19858), returning any HA lifecycle delta (#20173).
     #[inline]
     pub(crate) fn advance_reverse_dnat_v4(
         &self,
         receipt: DnatReverseReceiptV4,
         tcp_flags: u8,
         now_ns: u64,
-    ) -> bool {
-        self.dnat.advance_reverse_v4(receipt, tcp_flags, now_ns)
+    ) -> (bool, Option<crate::session::SessionDelta>) {
+        self.dnat
+            .advance_reverse_v4_with_delta(receipt, tcp_flags, now_ns)
     }
 
     /// Hot-path IPv4 reverse DNAT lookup (test convenience combining peek + advance).
@@ -1054,6 +1069,7 @@ impl LbEngine {
         flow_cache: &mut WorkerLbFlowCache,
         plan: &LbForwardPlanV6,
         worker_id: usize,
+        ha_meta: DnatHaMeta,
         tcp_flags: u8,
         l3_bytes: u64,
         now_ns: u64,
@@ -1081,12 +1097,13 @@ impl LbEngine {
                 backend_port: be_port,
                 client_port: plan.flow_key.src_port,
             };
-            let rec = self.dnat.record_forward_v6(
+            let rec = self.dnat.record_forward_v6_with_meta(
                 rkey,
                 plan.vip_ip,
                 restore_vip_port,
                 orig_client,
                 plan.redundancy_group,
+                ha_meta,
                 tcp_flags,
                 now_ns,
             )?;
@@ -1103,19 +1120,20 @@ impl LbEngine {
             }
         } else {
             let est_tcp = is_established_tcp_packet(plan.flow_key.proto, tcp_flags);
+            let sync_interval = if plan.mode != LbMode::Dnat {
+                dsr_affinity::LB_DSR_SHARED_REFRESH_NS
+            } else {
+                0
+            };
             let upd = cache.insert_tracked(
                 plan.flow_key,
                 plan.flow_hash,
                 plan.backend_ip,
                 est_tcp,
                 now_ns,
+                sync_interval,
             );
-            if plan.mode != LbMode::Dnat
-                && (!plan.from_cache
-                    || upd.state_changed
-                    || now_ns.saturating_sub(upd.prev_last_seen_ns)
-                        >= dsr_affinity::LB_DSR_SHARED_REFRESH_NS)
-            {
+            if plan.mode != LbMode::Dnat && (!plan.from_cache || upd.needs_shared_sync) {
                 self.dsr_affinity
                     .upsert_v6(plan.flow_key, plan.backend_ip, est_tcp, now_ns);
             }
@@ -1148,7 +1166,14 @@ impl LbEngine {
             table, flow_cache, 0, src_ip, dst_ip, src_port, dst_port, proto, tcp_flags, now_ns,
         )?;
         let committed = self.commit_forward_v6(
-            table, flow_cache, &plan, worker_id, tcp_flags, l3_bytes, now_ns,
+            table,
+            flow_cache,
+            &plan,
+            worker_id,
+            DnatHaMeta::default(),
+            tcp_flags,
+            l3_bytes,
+            now_ns,
         )?;
         Some(LbForwardDecisionV6 {
             mode: plan.mode,
@@ -1194,15 +1219,16 @@ impl LbEngine {
     }
 
     /// Commit IPv6 reverse DNAT state transition and timestamp after ACL/HA/rewrite pass,
-    /// fenced by the peeked generation receipt (#19858).
+    /// fenced by the peeked generation receipt (#19858), returning any HA lifecycle delta (#20173).
     #[inline]
     pub(crate) fn advance_reverse_dnat_v6(
         &self,
         receipt: DnatReverseReceiptV6,
         tcp_flags: u8,
         now_ns: u64,
-    ) -> bool {
-        self.dnat.advance_reverse_v6(receipt, tcp_flags, now_ns)
+    ) -> (bool, Option<crate::session::SessionDelta>) {
+        self.dnat
+            .advance_reverse_v6_with_delta(receipt, tcp_flags, now_ns)
     }
 
     /// Hot-path IPv6 reverse DNAT lookup (test convenience combining peek + advance).

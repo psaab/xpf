@@ -461,12 +461,25 @@ impl crate::afxdp::Coordinator {
         // post-failover exports include every active-RG session even when zero
         // workers have materialized it yet.
         let ha_state = self.ha.rg_runtime.load();
-        let shared_deltas = collect_shared_export_deltas(
+        let mut shared_deltas = collect_shared_export_deltas(
             &self.sessions.synced,
             &self.sessions.forward_wire,
             ha_state.as_ref(),
             Some(owner_rgs),
         );
+        // #20173: include live stateful LB DNAT bindings in owner-RG bulk exports.
+        shared_deltas.extend(self.lb.collect_export_deltas(
+            |rg| {
+                if !owner_rgs.contains(&rg) {
+                    return false;
+                }
+                if rg > 0 && !ha_state.is_empty() && !ha_state.get(&rg).is_some_and(|r| r.active) {
+                    return false;
+                }
+                true
+            },
+            now_ns,
+        ));
         let shared_ident = BindingIdentity {
             slot: 0,
             queue_id: 0,
@@ -551,12 +564,17 @@ impl crate::afxdp::Coordinator {
         // would otherwise pin coordinator state across the (blocking) push.
         let zone_name_to_id = self.forwarding.zone_name_to_id.clone();
         let ha_state = self.ha.rg_runtime.load();
-        let deltas = collect_shared_export_deltas(
+        let mut deltas = collect_shared_export_deltas(
             &self.sessions.synced,
             &self.sessions.forward_wire,
             ha_state.as_ref(),
             None,
         );
+        // #20173: include live stateful LB DNAT bindings in peer-connect bulk resyncs.
+        deltas.extend(self.lb.collect_export_deltas(
+            |rg| rg <= 0 || ha_state.get(&rg).is_some_and(|r| r.active),
+            crate::afxdp::neighbor::monotonic_nanos(),
+        ));
 
         Ok(AllSessionsExport {
             handle,

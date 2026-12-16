@@ -60,7 +60,6 @@ fn is_nonzero_mac(mac: [u8; 6]) -> bool {
 enum LbEgressOutcome {
     Ready {
         tx_ifindex: i32,
-        egress_ifindex: i32,
         dst_mac: [u8; 6],
         src_mac: [u8; 6],
         tx_vlan_id: u16,
@@ -161,7 +160,6 @@ fn resolve_egress_for_lb(
         eff_res.neighbor_mac = Some(dst_mac);
         return LbEgressOutcome::Ready {
             tx_ifindex,
-            egress_ifindex: override_ifindex,
             dst_mac,
             src_mac: egress.src_mac,
             tx_vlan_id: egress.vlan_id,
@@ -239,7 +237,6 @@ fn resolve_egress_for_lb(
     eff_res.neighbor_mac = Some(dst_mac);
     LbEgressOutcome::Ready {
         tx_ifindex,
-        egress_ifindex: res.egress_ifindex,
         dst_mac,
         src_mac,
         tx_vlan_id: res.tx_vlan_id,
@@ -392,7 +389,6 @@ pub(super) fn stage_lb_intercept(
                             tx_vlan_id,
                             mtu,
                             resolution,
-                            ..
                         } => (tx_ifindex, dst_mac, src_mac, tx_vlan_id, mtu, resolution),
                         LbEgressOutcome::MissingNeighbor {
                             egress_ifindex,
@@ -494,6 +490,7 @@ pub(super) fn stage_lb_intercept(
                                 lb_flow_cache,
                                 &plan,
                                 worker_id,
+                                crate::lb::DnatHaMeta::default(),
                                 tcp_flags,
                                 l3_len as u64,
                                 now_ns,
@@ -546,6 +543,7 @@ pub(super) fn stage_lb_intercept(
                                 lb_flow_cache,
                                 &plan,
                                 worker_id,
+                                crate::lb::DnatHaMeta::default(),
                                 tcp_flags,
                                 l3_len as u64,
                                 now_ns,
@@ -626,11 +624,20 @@ pub(super) fn stage_lb_intercept(
                             );
                             return true;
                         }
+                        let ha_meta = resolve_lb_ha_meta(
+                            worker_ctx.forwarding,
+                            meta,
+                            ingress_zone_override,
+                            fabric_arrival_zone,
+                            eff_res.egress_ifindex,
+                            tx_ifindex,
+                        );
                         let Some(committed) = lb.commit_forward_v4(
                             table,
                             lb_flow_cache,
                             &plan,
                             worker_id,
+                            ha_meta,
                             tcp_flags,
                             l3_len as u64,
                             now_ns,
@@ -640,16 +647,19 @@ pub(super) fn stage_lb_intercept(
                             scratch.scratch_recycle.push(desc.addr);
                             return true;
                         };
-                        if let Some(es) = worker_ctx.event_stream
-                            && let Some(rec) = committed.dnat_record
-                            && let Some(delta) = crate::lb::ha_sync::build_dnat_ha_delta_v4(
-                                &plan,
-                                rec,
-                                committed.translated_sport,
-                                now_ns,
-                            )
-                        {
-                            es.push_delta(&delta, &worker_ctx.forwarding.zone_name_to_id);
+                        if let Some(es) = worker_ctx.event_stream {
+                            lb.attach_event_stream_if_unset(es);
+                            if let Some(rec) = committed.dnat_record
+                                && let Some(delta) = crate::lb::ha_sync::build_dnat_ha_delta_v4(
+                                    &plan,
+                                    rec,
+                                    committed.translated_sport,
+                                    ha_meta,
+                                    now_ns,
+                                )
+                            {
+                                es.push_delta(&delta, &worker_ctx.forwarding.zone_name_to_id);
+                            }
                         }
                         let new_dport = (plan.target_port != 0).then_some(plan.target_port);
                         if let Err(err) = rewrite_dnat_v4(
@@ -825,7 +835,13 @@ pub(super) fn stage_lb_intercept(
                     );
                     return true;
                 }
-                let _ = lb.advance_reverse_dnat_v4(rev.receipt, tcp_flags, now_ns);
+                let (_, rev_delta) = lb.advance_reverse_dnat_v4(rev.receipt, tcp_flags, now_ns);
+                if let Some(es) = worker_ctx.event_stream {
+                    lb.attach_event_stream_if_unset(es);
+                    if let Some(delta) = rev_delta {
+                        es.push_delta(&delta, &worker_ctx.forwarding.zone_name_to_id);
+                    }
+                }
                 let wire_len = wire.buf.len();
                 let pooled = redirect_pool::PooledBuffer::new(wire.buf, wire_len);
                 let ingress_source = match owned_packet_frame.take() {
@@ -946,7 +962,6 @@ pub(super) fn stage_lb_intercept(
                             tx_vlan_id,
                             mtu,
                             resolution,
-                            ..
                         } => (tx_ifindex, dst_mac, src_mac, tx_vlan_id, mtu, resolution),
                         LbEgressOutcome::MissingNeighbor {
                             egress_ifindex,
@@ -1048,6 +1063,7 @@ pub(super) fn stage_lb_intercept(
                                 lb_flow_cache,
                                 &plan,
                                 worker_id,
+                                crate::lb::DnatHaMeta::default(),
                                 tcp_flags,
                                 l3_len as u64,
                                 now_ns,
@@ -1100,6 +1116,7 @@ pub(super) fn stage_lb_intercept(
                                 lb_flow_cache,
                                 &plan,
                                 worker_id,
+                                crate::lb::DnatHaMeta::default(),
                                 tcp_flags,
                                 l3_len as u64,
                                 now_ns,
@@ -1176,11 +1193,20 @@ pub(super) fn stage_lb_intercept(
                             );
                             return true;
                         }
+                        let ha_meta = resolve_lb_ha_meta(
+                            worker_ctx.forwarding,
+                            meta,
+                            ingress_zone_override,
+                            fabric_arrival_zone,
+                            eff_res.egress_ifindex,
+                            tx_ifindex,
+                        );
                         let Some(committed) = lb.commit_forward_v6(
                             table,
                             lb_flow_cache,
                             &plan,
                             worker_id,
+                            ha_meta,
                             tcp_flags,
                             l3_len as u64,
                             now_ns,
@@ -1190,16 +1216,19 @@ pub(super) fn stage_lb_intercept(
                             scratch.scratch_recycle.push(desc.addr);
                             return true;
                         };
-                        if let Some(es) = worker_ctx.event_stream
-                            && let Some(rec) = committed.dnat_record
-                            && let Some(delta) = crate::lb::ha_sync::build_dnat_ha_delta_v6(
-                                &plan,
-                                rec,
-                                committed.translated_sport,
-                                now_ns,
-                            )
-                        {
-                            es.push_delta(&delta, &worker_ctx.forwarding.zone_name_to_id);
+                        if let Some(es) = worker_ctx.event_stream {
+                            lb.attach_event_stream_if_unset(es);
+                            if let Some(rec) = committed.dnat_record
+                                && let Some(delta) = crate::lb::ha_sync::build_dnat_ha_delta_v6(
+                                    &plan,
+                                    rec,
+                                    committed.translated_sport,
+                                    ha_meta,
+                                    now_ns,
+                                )
+                            {
+                                es.push_delta(&delta, &worker_ctx.forwarding.zone_name_to_id);
+                            }
                         }
                         let new_dport = (plan.target_port != 0).then_some(plan.target_port);
                         if let Err(err) = rewrite_dnat_v6_at(
@@ -1381,7 +1410,13 @@ pub(super) fn stage_lb_intercept(
                     );
                     return true;
                 }
-                let _ = lb.advance_reverse_dnat_v6(rev.receipt, tcp_flags, now_ns);
+                let (_, rev_delta) = lb.advance_reverse_dnat_v6(rev.receipt, tcp_flags, now_ns);
+                if let Some(es) = worker_ctx.event_stream {
+                    lb.attach_event_stream_if_unset(es);
+                    if let Some(delta) = rev_delta {
+                        es.push_delta(&delta, &worker_ctx.forwarding.zone_name_to_id);
+                    }
+                }
                 let wire_len = wire.buf.len();
                 let pooled = redirect_pool::PooledBuffer::new(wire.buf, wire_len);
                 let ingress_source = match owned_packet_frame.take() {
