@@ -151,5 +151,80 @@ class CaptureColdStallSynFilterTest(unittest.TestCase):
             self.assertNotIn("40007", joined)
 
 
+class CaptureColdStallMembershipTest(unittest.TestCase):
+    NEXTHOP_V4 = "172.16.80.202"
+    NEXTHOP_V6 = "2001:559:8585:80::200"
+
+    def _run_render(
+        self,
+        metrics_body: str,
+        *,
+        scrape_rc: int = 0,
+        dpidx: str = "6",
+    ) -> str:
+        with tempfile.TemporaryDirectory(prefix="cold-stall-member-") as td:
+            sample_dir = pathlib.Path(td) / "t0prime"
+            sample_dir.mkdir()
+            (sample_dir / "metrics.prom").write_text(metrics_body, encoding="utf-8")
+            cmd = (
+                f'set -euo pipefail; '
+                f'source "{SCRIPT}"; '
+                f'DP_IFACE="ge-0-0-2"; '
+                f'NEXTHOP_V4="{self.NEXTHOP_V4}"; '
+                f'NEXTHOP_V6="{self.NEXTHOP_V6}"; '
+                f'render_membership_report "t0prime" "{sample_dir}" "{scrape_rc}" "{dpidx}"'
+            )
+            proc = subprocess.run(
+                ["bash", "-c", cmd],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            return (sample_dir / "membership.txt").read_text(encoding="utf-8")
+
+    def test_missing_family_reports_dump_disabled_never_absent_or_h2(self) -> None:
+        metrics = (
+            "# HELP xpf_daemon_up daemon up\n"
+            "# TYPE xpf_daemon_up gauge\n"
+            "xpf_daemon_up 1\n"
+        )
+        out = self._run_render(metrics, scrape_rc=0, dpidx="6")
+        self.assertIn("UNKNOWN", out)
+        self.assertIn("DUMP DISABLED", out)
+        self.assertNotIn("ABSENT", out)
+        self.assertNotIn("H2 candidate", out)
+
+    def test_scrape_failure_reports_unknown_never_absent_or_h2(self) -> None:
+        out = self._run_render("401 Unauthorized\n", scrape_rc=22, dpidx="6")
+        self.assertIn("UNKNOWN", out)
+        self.assertIn("metrics scrape failed (rc=22)", out)
+        self.assertNotIn("ABSENT", out)
+        self.assertNotIn("H2 candidate", out)
+
+    def test_empty_dpidx_reports_unknown_never_absent_or_h2(self) -> None:
+        metrics = (
+            'xpf_userspace_dynamic_neighbor_present{ifindex="6",ip="172.16.80.1"} 1\n'
+        )
+        out = self._run_render(metrics, scrape_rc=0, dpidx="")
+        self.assertIn("UNKNOWN", out)
+        self.assertIn("DPIDX unavailable", out)
+        self.assertNotIn("ABSENT", out)
+        self.assertNotIn("H2 candidate", out)
+
+    def test_family_present_distinguishes_present_from_genuine_absent_h2(self) -> None:
+        metrics = (
+            "# HELP xpf_userspace_dynamic_neighbor_present debug dump\n"
+            "# TYPE xpf_userspace_dynamic_neighbor_present gauge\n"
+            f'xpf_userspace_dynamic_neighbor_present{{ifindex="6",ip="{self.NEXTHOP_V4}"}} 1\n'
+            f'xpf_userspace_dynamic_neighbor_present{{ifindex="9",ip="{self.NEXTHOP_V6}"}} 1\n'
+        )
+        out = self._run_render(metrics, scrape_rc=0, dpidx="6")
+        self.assertIn(f"PRESENT  {self.NEXTHOP_V4}   (ifindex 6)", out)
+        self.assertIn(
+            f"ABSENT   {self.NEXTHOP_V6}   (ifindex 6)  <-- H2 candidate",
+            out,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

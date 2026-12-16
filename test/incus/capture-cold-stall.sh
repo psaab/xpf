@@ -62,6 +62,44 @@ cl() { sg incus-admin -c "incus exec $HOST -- $*"; }
 
 ts() { date -u +%Y-%m-%dT%H:%M:%S.%3NZ; }
 
+# Render dynamic_neighbors membership classification for NEXTHOP_V4/V6 (#20497).
+# Honors the producer HELP contract in pkg/api/metrics_descriptors_neighbor.go:
+# an absent xpf_userspace_dynamic_neighbor_present family means the debug dump
+# is disabled (or unobserved), NOT that dynamic_neighbors is empty. Only an
+# attested healthy scrape + resolved DPIDX + present metric family may emit
+# ABSENT <-- H2 candidate.
+render_membership_report() {
+  local label="$1" dir="$2" scrape_rc="$3" dpidx="$4"
+  grep '^xpf_userspace_dynamic_neighbor_present' "$dir/metrics.prom" \
+    > "$dir/dynamic_neighbor_keys.txt" 2>/dev/null || true
+  {
+    echo "# dynamic_neighbors membership for next-hops at $label (ifindex=${dpidx:-<unavailable>} iface=$DP_IFACE scrape_rc=$scrape_rc)"
+    if [ "$scrape_rc" -ne 0 ] || [ ! -s "$dir/metrics.prom" ]; then
+      for nh in "$NEXTHOP_V4" "$NEXTHOP_V6"; do
+        echo "UNKNOWN  $nh   (ifindex ${dpidx:-<unavailable>})  -- metrics scrape failed (rc=$scrape_rc)"
+      done
+    elif [ -z "$dpidx" ]; then
+      for nh in "$NEXTHOP_V4" "$NEXTHOP_V6"; do
+        echo "UNKNOWN  $nh   (ifindex <unavailable>)  -- DPIDX unavailable for $DP_IFACE"
+      done
+    elif ! grep -Eq '^xpf_userspace_dynamic_neighbor_present\{' "$dir/dynamic_neighbor_keys.txt" 2>/dev/null; then
+      for nh in "$NEXTHOP_V4" "$NEXTHOP_V6"; do
+        echo "UNKNOWN  $nh   (ifindex $dpidx)  -- DUMP DISABLED (xpf_userspace_dynamic_neighbor_present family absent; XPF_DEBUG_NEIGHBOR_KEYS unset or empty)"
+      done
+    else
+      for nh in "$NEXTHOP_V4" "$NEXTHOP_V6"; do
+        if grep -E '^xpf_userspace_dynamic_neighbor_present\{' "$dir/dynamic_neighbor_keys.txt" 2>/dev/null \
+             | grep -F "ip=\"$nh\"" \
+             | grep -Fq "ifindex=\"$dpidx\""; then
+          echo "PRESENT  $nh   (ifindex $dpidx)"
+        else
+          echo "ABSENT   $nh   (ifindex $dpidx)  <-- H2 candidate (cross-check ip neigh NUD)"
+        fi
+      done
+    fi
+  } | tee "$dir/membership.txt" | sed 's/^/    /'
+}
+
 # A reusable point-in-time sample of the cold-path state on the firewall.
 #   $1 = label (t0prime, t0, t1). Records keyed dynamic_neighbors
 # membership (item 3 / H2), `ip neigh` NUD/lladdr (item 2), and a full
@@ -69,10 +107,11 @@ ts() { date -u +%Y-%m-%dT%H:%M:%S.%3NZ; }
 sample() {
   local label="$1"
   local dir="$ART/$label"
+  local scrape_rc=0
   mkdir -p "$dir"
   echo "[$(ts)] sample $label" | tee -a "$ART/timeline.log"
 
-  fw "curl -s $METRICS_URL" > "$dir/metrics.prom" 2>"$dir/metrics.err" || true
+  fw "curl -sf $METRICS_URL" > "$dir/metrics.prom" 2>"$dir/metrics.err" || scrape_rc=$?
 
   # Keyed dynamic_neighbors membership (the H2 fingerprint). PR-1 dumps
   # every present key as xpf_userspace_dynamic_neighbor_present{ifindex,ip}.
@@ -80,21 +119,9 @@ sample() {
   # false-PRESENT if the same IP exists on another interface (Codex r1).
   # DPIDX is the kernel ifindex of the data-path egress; cache it once.
   if [ -z "${DPIDX:-}" ]; then
-    DPIDX=$(fw "cat /sys/class/net/$DP_IFACE/ifindex" 2>/dev/null | tr -d '[:space:]')
+    DPIDX=$(fw "cat /sys/class/net/$DP_IFACE/ifindex" 2>/dev/null | tr -d '[:space:]' || true)
   fi
-  grep 'xpf_userspace_dynamic_neighbor_present' "$dir/metrics.prom" \
-    > "$dir/dynamic_neighbor_keys.txt" 2>/dev/null || true
-  {
-    echo "# dynamic_neighbors membership for next-hops at $label (ifindex=$DPIDX iface=$DP_IFACE)"
-    for nh in "$NEXTHOP_V4" "$NEXTHOP_V6"; do
-      if [ -n "$DPIDX" ] && grep -F "ip=\"$nh\"" "$dir/dynamic_neighbor_keys.txt" 2>/dev/null \
-           | grep -Fq "ifindex=\"$DPIDX\""; then
-        echo "PRESENT  $nh   (ifindex $DPIDX)"
-      else
-        echo "ABSENT   $nh   (ifindex $DPIDX)  <-- H2 candidate (cross-check ip neigh NUD)"
-      fi
-    done
-  } | tee "$dir/membership.txt" | sed 's/^/    /'
+  render_membership_report "$label" "$dir" "$scrape_rc" "$DPIDX"
 
   # Kernel neighbor NUD state / lladdr for the next-hops (item 2).
   fw "ip -s neigh show" > "$dir/ip_neigh_v4.txt" 2>/dev/null || true
