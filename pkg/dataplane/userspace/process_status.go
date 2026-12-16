@@ -76,28 +76,7 @@ func (m *Manager) syncSnapshotLocked() error {
 			!m.applySnapshotOutcomeUnknown && m.partialOutcomeUnknown == 0 {
 			m.notifyPolicySnapshotCommitterLocked(m.lastSnapshot.Generation)
 		}
-		if m.lbSyncPending && m.lastLBSync != nil {
-			m.replayCachedLBLocked()
-		}
-		if m.pbaSyncPending {
-			m.replayCachedPBALeasesLocked()
-		}
-		if m.evpnSyncPending {
-			m.replayCachedEVPNLocked()
-		}
-		if m.mplsSyncPending {
-			m.replayCachedMPLSLocked()
-		}
-		if m.geoIPSyncPending {
-			m.replayPendingGeoIPLocked()
-		}
-		m.replayPendingForwardingGroupsLocked()
-		if m.pktioSyncPending && m.lastPktIOSync != nil {
-			m.replayCachedPktIOLocked()
-		}
-		if m.hasPendingTailscaleReplayLocked() {
-			m.flushPendingTailscaleReplayLocked(true)
-		}
+		m.runSteadyStateReplaysLocked()
 		return nil
 	}
 	// #8597 K82: the catch-up below presupposes the helper is holding a snapshot
@@ -428,15 +407,7 @@ func (m *Manager) syncSnapshotLocked() error {
 	if err := m.applyHelperStatusLocked(&status); err != nil {
 		return fmt.Errorf("sync helper status: %w", err)
 	}
-	if m.pbaSyncPending {
-		m.replayCachedPBALeasesLocked()
-	}
-	if m.evpnSyncPending {
-		m.replayCachedEVPNLocked()
-	}
-	if m.mplsSyncPending {
-		m.replayCachedMPLSLocked()
-	}
+	m.runPostSnapshotReplaysLocked()
 	// #10034: Compile's successful apply tail also replays the HA inventory.
 	// A timeout-but-landed apply_snapshot is adopted as retry debt and
 	// converges through this function, so repeat that tail here before

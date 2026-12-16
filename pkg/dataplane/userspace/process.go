@@ -605,31 +605,7 @@ func (m *Manager) ensureProcessLocked(cfg config.UserspaceConfig) (retErr error)
 				m.bringUpGen = 0
 				m.clearBringUpRetryTimerLocked()
 				m.notifyHelperSupervisorLocked()
-				if m.lastLBSync != nil {
-					m.lbSyncPending = true
-					m.replayCachedLBLocked()
-				}
-				m.replayTailscaleStateLocked()
-				m.armPBASyncReplayOnBringUpLocked()
-				// Arm deferred EVPN replay on helper restart (#20165): do NOT replay
-				// before apply_snapshot installs L2 bridge domains, or sync_evpn_fdb
-				// skips every unknown domain, stores an empty live map, and clears
-				// evpnSyncPending.
-				if len(m.lastEvpnDomains) > 0 {
-					m.evpnSyncPending = true
-				}
-				// Arm deferred MPLS replay on helper restart (#19810): do NOT replay
-				// before apply_snapshot populates self.forwarding.egress, or swap/php
-				// routes would resolve against empty egress and clear mplsSyncPending.
-				if m.mplsDynamicSynced {
-					m.mplsSyncPending = true
-				}
-				if m.lastPktIOSync != nil {
-					m.pktioSyncPending = true
-					m.replayCachedPktIOLocked()
-				}
-				m.resetForwardingGroupsHelperAckLocked()
-				m.resetGeoIPHelperAckLocked()
+				m.runBringUpReplaysLocked()
 				m.notifyHelperGenChangedLocked(m.procGen)
 				return nil
 			}
