@@ -491,9 +491,12 @@ STATUS="$(cli_read 'show services ip-monitoring status')" || void "cannot read i
 INITIAL_POLICY_STATE="$(fbf_ipmon_policy_state fbf-fallback "$STATUS" 2>/dev/null)" \
 	|| void "ip-monitoring status omits or ambiguously reports fbf-fallback"
 [[ "$INITIAL_POLICY_STATE" == PASS ]] || void "ISP-B was not healthy before injection (fbf-fallback status: $INITIAL_POLICY_STATE)"
-fbf_ipmon_route_action_present ISP-B 0.0.0.0/0 "$ISP_B_GW4" APPLIED "$STATUS" \
-	|| void "ip-monitoring did not report the healthy ISP-B default as APPLIED"
-pass "initial ip-monitoring health is PASS with ISP-B route action APPLIED"
+# #20249: a healthy PASS policy installs no preferred-route overlay
+# (pkg/ipmon/display.go prints `(none applied)`); static ISP-B default routes
+# are already verified in the live PBR FIB tables by discover_isp_b_table above.
+fbf_ipmon_policy_no_route_action fbf-fallback "$STATUS" \
+	|| void "healthy fbf-fallback unexpectedly reported a fallback route action before injection"
+pass "initial ip-monitoring health is PASS with no fallback override applied"
 
 # ---- Phase 3: retain the original healthy IPv4/IPv6 steering matrix ----
 BEFORE4="$(metric_value inet fbf-steer)" || void "cannot read IPv4 steering counter"

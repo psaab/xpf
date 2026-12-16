@@ -238,17 +238,22 @@ case "$command" in
 					;;
 				'show services ip-monitoring status')
 					if [[ ! -f "${FBF_FAKE_STATE_DIR}/committed" ]]; then
-						printf 'No ip-monitoring policies configured\n'
+						printf 'No IP monitoring policies configured\n'
 					elif [[ ${FBF_FAKE_SCENARIO} == disabled-transition &&
 						-f "${FBF_FAKE_STATE_DIR}/poisoned" ]]; then
 						printf 'Policy - fbf-fallback (Status: PASS)\n'
-						printf 'Route-Action\nISP-B 0.0.0.0/0 172.16.80.1 APPLIED\n'
+						printf '  Route-Action:\n'
+						printf '    (none applied)\n'
 					elif [[ -f "${FBF_FAKE_STATE_DIR}/poisoned" ]]; then
 						printf 'Policy - fbf-fallback (Status: FAIL)\n'
-						printf 'Route-Action\nISP-B 0.0.0.0/0 172.16.50.1 APPLIED\n'
+						printf '  Route-Action:\n'
+						printf '    route-instance    route             next-hop         state\n'
+						printf '    ----------------- ----------------- ---------------- --------------------\n'
+						printf '    ISP-B             0.0.0.0/0         172.16.50.1      APPLIED\n'
 					else
 						printf 'Policy - fbf-fallback (Status: PASS)\n'
-						printf 'Route-Action\nISP-B 0.0.0.0/0 172.16.80.1 APPLIED\n'
+						printf '  Route-Action:\n'
+						printf '    (none applied)\n'
 					fi
 					;;
 				*)

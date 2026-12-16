@@ -270,6 +270,51 @@ fbf_ipmon_route_action_present() {
 	' <<<"$output"
 }
 
+# fbf_ipmon_policy_no_route_action <policy-name> <show-services-ip-monitoring-status>
+#
+# #20249: a healthy PASS ip-monitoring policy applies NO preferred-route
+# overlay (pkg/ipmon/ipmon.go computeOverlayLocked skips !st.failed, and
+# pkg/ipmon/display.go renders `Route-Action:\n    (none applied)`).
+# Return 0 iff POLICY appears unambiguously once, its Route-Action(s)
+# subsection renders `(none applied)`, and it has no APPLIED/PENDING/
+# suppressed/unresolved route-action rows (scoped to that policy alone).
+fbf_ipmon_policy_no_route_action() {
+	local policy="${1:-}" output="${2:-}"
+	[[ -n "${policy//[[:space:]]/}" && -n "${output//[[:space:]]/}" ]] || return 1
+	awk -v policy="$policy" '
+		{ sub(/\r$/, "") }
+		$1 == "Policy" && $2 == "-" {
+			if ($3 == policy) {
+				in_policy = 1
+				in_ra = 0
+				count++
+			} else {
+				in_policy = 0
+				in_ra = 0
+			}
+			next
+		}
+		!in_policy { next }
+		/^[[:space:]]*Route-Actions?:[[:space:]]*$/ {
+			in_ra = 1
+			saw_ra = 1
+			next
+		}
+		in_ra && /^[[:space:]]*(Last state change:|Recovery hold-down|Transitions:)/ {
+			in_ra = 0
+			next
+		}
+		in_ra && NF {
+			if ($0 ~ /^[[:space:]]*\(none applied\)[[:space:]]*$/) {
+				saw_none = 1
+			} else {
+				saw_other = 1
+			}
+		}
+		END { exit !(count == 1 && saw_ra && saw_none && !saw_other) }
+	' <<<"$output"
+}
+
 # fbf_commit_history_latest_owned <marker> <show-system-commit-history>
 #
 # #20248: pkg/configstore/commit_history_render.go (#16721) renders commit

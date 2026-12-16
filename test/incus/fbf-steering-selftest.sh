@@ -545,6 +545,32 @@ check_ch CH_PRE16721_NO_PRINC  NO  "fbf-steering-test-42" "$HIST_OLD_NO_PRINCIPA
 check_ch CH_EMPTY_HISTORY      NO  "fbf-steering-test-42" "No commit history available"
 check_ch CH_EMPTY_MARKER       NO  ""                     "$HIST_OWNED"
 
+# --- #20249: healthy PASS policy renders `(none applied)` scoped per policy --
+check_nra() {
+	local name="$1" want="$2" policy="$3" status="$4" got
+	if fbf_ipmon_policy_no_route_action "$policy" "$status"; then got=YES; else got=NO; fi
+	if [[ "$got" == "$want" ]]; then
+		pass=$((pass + 1)); printf 'ok   %-26s -> %s\n' "$name" "$got"
+	else
+		fail=$((fail + 1)); printf 'FAIL %-26s -> want %s got %s\n' "$name" "$want" "$got"
+	fi
+}
+
+IPMON_HEALTHY_REAL=$'Policy - fbf-fallback (Status: PASS)\n  RPM Probes:\n    Probe name           Test Name        Address          Status\n    ---------------------- --------------- ---------------- ---------\n    FBF-ISP-B              isp-b-gw         -                PASS\n  Route-Action:\n    (none applied)\n  Transitions: 0\n'
+IPMON_HEALTHY_PLURAL=$'Policy - fbf-fallback (Status: PASS)\n  Route-Actions:\n    (none applied)\n  Transitions: 0\n'
+IPMON_HEALTHY_WITH_OTHER=$'Policy - other-pol (Status: FAIL)\n  Route-Action:\n    route-instance    route             next-hop         state\n    ----------------- ----------------- ---------------- --------------------\n    ISP-B             0.0.0.0/0         172.16.80.1      APPLIED\n\nPolicy - fbf-fallback (Status: PASS)\n  Route-Action:\n    (none applied)\n  Transitions: 0\n'
+IPMON_APPLIED_OVERRIDE=$'Policy - fbf-fallback (Status: PASS)\n  Route-Action:\n    route-instance    route             next-hop         state\n    ----------------- ----------------- ---------------- --------------------\n    ISP-B             0.0.0.0/0         172.16.50.1      APPLIED\n'
+IPMON_PENDING_OVERRIDE=$'Policy - fbf-fallback (Status: PASS)\n  Route-Action:\n    ISP-B             0.0.0.0/0         172.16.50.1      PENDING\n'
+IPMON_NO_RA_SECTION=$'Policy - fbf-fallback (Status: PASS)\n  Transitions: 0\n'
+
+check_nra IPMON_HEALTHY_NONE_APPLIED YES fbf-fallback "$IPMON_HEALTHY_REAL"
+check_nra IPMON_HEALTHY_PLURAL_RA    YES fbf-fallback "$IPMON_HEALTHY_PLURAL"
+check_nra IPMON_HEALTHY_SCOPED       YES fbf-fallback "$IPMON_HEALTHY_WITH_OTHER"
+check_nra IPMON_APPLIED_REJECTED     NO  fbf-fallback "$IPMON_APPLIED_OVERRIDE"
+check_nra IPMON_PENDING_REJECTED     NO  fbf-fallback "$IPMON_PENDING_OVERRIDE"
+check_nra IPMON_MISSING_RA_SECTION   NO  fbf-fallback "$IPMON_NO_RA_SECTION"
+check_nra IPMON_MISSING_POLICY_NRA   NO  fbf-fallback "No IP monitoring policies configured"
+
 printf '\n%d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"
 if (( fail != 0 )); then
 	exit 1
