@@ -270,12 +270,24 @@ func buildNAT64SnapshotsWithFeeds(cfg *config.Config, feedOverlay map[string][]s
 			}
 			realNames = append(realNames, n)
 		}
-		if resolved, poisoned := appendNATAddressNamesPoisoned(cfg, feedOverlay, sourceAddrs, realNames); poisoned != "" {
+		if resolved, poisoned, unavailableDNS := appendNATTranslateAddressNames20133(cfg, feedOverlay, sourceAddrs, realNames); poisoned != "" {
 			slog.Warn("userspace snapshot: NAT64 rule-set has poisoned source address-name closure; shipping fail-closed",
 				"rule-set", rs.Name, "address_name", poisoned)
 			sourceAddrs = []string{natUnresolvedAddressNamePrefix + poisoned}
 			wildcardAuthored = false
+		} else if wildcardAuthored && len(unavailableDNS) > 0 {
+			// #16873: wildcard ("any") paired with an unavailable/unresolved DNS
+			// name must still fail closed to never-match rather than silently
+			// widening to unconstrained ::/0 (poison wins over wildcard).
+			slog.Warn("userspace snapshot: NAT64 rule-set has wildcard paired with unavailable DNS source address-name; shipping fail-closed (#16873)",
+				"rule-set", rs.Name, "address_names", unavailableDNS)
+			sourceAddrs = []string{natUnresolvedAddressNamePrefix + unavailableDNS[0]}
+			wildcardAuthored = false
 		} else {
+			if len(unavailableDNS) > 0 {
+				slog.Warn("userspace snapshot: NAT64 rule-set has unavailable DNS source address-name; keeping static subset and match-none sentinel (#20133)",
+					"rule-set", rs.Name, "address_names", unavailableDNS)
+			}
 			sourceAddrs = resolved
 			for _, a := range sourceAddrs {
 				if a == "::/0" {

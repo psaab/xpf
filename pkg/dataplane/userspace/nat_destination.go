@@ -175,7 +175,16 @@ func buildDestinationNATSnapshotsWithFeeds(cfg *config.Config, natCounterIDs map
 			poisonedDNAT := false
 			for _, name := range rule.Match.DestinationAddressNameList() {
 				var p bool
-				destAddrs, p = appendNATDestinationAddressNamePoisoned(cfg, feedOverlay, destAddrs, name)
+				if !isOff {
+					var dnsUnavail bool
+					destAddrs, p, dnsUnavail = appendNATTranslateSingleAddressName20133(cfg, feedOverlay, destAddrs, name)
+					if dnsUnavail {
+						slog.Warn("userspace snapshot: destination NAT rule has unavailable DNS destination address-name; keeping static subset without poisoning (#20133)",
+							"ruleset", rs.Name, "rule", rule.Name, "address_name", name)
+					}
+				} else {
+					destAddrs, p = appendNATDestinationAddressNamePoisoned(cfg, feedOverlay, destAddrs, name)
+				}
 				poisonedDNAT = poisonedDNAT || p
 			}
 			if len(destAddrs) == 0 {
@@ -213,7 +222,16 @@ func buildDestinationNATSnapshotsWithFeeds(cfg *config.Config, natCounterIDs map
 			// #3431: resolve EVERY name of a bracket list / repeated leaf.
 			for _, name := range rule.Match.SourceAddressNameList() {
 				var p bool
-				sourceAddrs, p = appendNATSourceAddressNamePoisoned(cfg, feedOverlay, sourceAddrs, name)
+				if !isOff {
+					var dnsUnavail bool
+					sourceAddrs, p, dnsUnavail = appendNATTranslateSingleAddressName20133(cfg, feedOverlay, sourceAddrs, name)
+					if dnsUnavail {
+						slog.Warn("userspace snapshot: destination NAT rule has unavailable DNS source address-name; keeping static subset without poisoning (#20133)",
+							"ruleset", rs.Name, "rule", rule.Name, "address_name", name)
+					}
+				} else {
+					sourceAddrs, p = appendNATSourceAddressNamePoisoned(cfg, feedOverlay, sourceAddrs, name)
+				}
 				poisonedDNAT = poisonedDNAT || p
 			}
 			if poisonedDNAT {

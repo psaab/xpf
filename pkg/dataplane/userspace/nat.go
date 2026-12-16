@@ -138,6 +138,127 @@ func appendNATAddressNamesPoisoned(cfg *config.Config, feedOverlay map[string][]
 	return addrs, ""
 }
 
+// expandNATStaticSubsetOnUnavailableDNS20133 extracts all usable static and
+// ready-feed prefixes from a closure whose ONLY failure is unavailable
+// dns-name resolution (already proven by AddressBook.DNSResolutionUnavailableOnly),
+// skipping only the unavailable dns-name leaves so mixed literal/static +
+// unavailable-DNS translate rules keep translating their static members (#20133).
+func expandNATStaticSubsetOnUnavailableDNS20133(
+	ab *config.AddressBook,
+	feedOverlay map[string][]string,
+	bindings map[string]*config.AddressBinding,
+	name string,
+	visited map[string]bool,
+) []string {
+	if ab == nil || visited[name] {
+		return nil
+	}
+	visited[name] = true
+	defer func() { delete(visited, name) }()
+
+	feedName := dynamicAddressLookupName(name)
+	feeds, feedBound := feedOverlay[feedName]
+	out := append([]string(nil), feeds...)
+	if feedBound && len(feeds) == 0 && bindings[feedName] != nil && bindings[feedName].FailMode == "drop" {
+		return out
+	}
+	if addr, ok := ab.Addresses[name]; ok {
+		if addr != nil {
+			if values := addr.UsableValues(); len(values) > 0 {
+				out = append(out, values...)
+			}
+		}
+		return out
+	}
+	if set, ok := ab.AddressSets[name]; ok && set != nil {
+		for _, member := range set.Addresses {
+			out = append(out, expandNATStaticSubsetOnUnavailableDNS20133(ab, feedOverlay, bindings, member, visited)...)
+		}
+		for _, nested := range set.AddressSets {
+			out = append(out, expandNATStaticSubsetOnUnavailableDNS20133(ab, feedOverlay, bindings, nested, visited)...)
+		}
+	}
+	return out
+}
+
+func resolveNATStaticSubsetOnUnavailableDNS20133(cfg *config.Config, feedOverlay map[string][]string, name string) []string {
+	if cfg == nil || cfg.Security.AddressBook == nil || name == "" {
+		return nil
+	}
+	visited := make(map[string]bool)
+	out := expandNATStaticSubsetOnUnavailableDNS20133(
+		cfg.Security.AddressBook, feedOverlay, cfg.Security.DynamicAddress.AddressBindings, name, visited)
+	sort.Strings(out)
+	return slices.Compact(out)
+}
+
+// appendNATTranslateAddressNames20133 resolves a translate (non-off) rule's
+// address-name list while preserving literal prefixes and surviving static
+// members when a name fails SOLELY due to unavailable dns-name resolution
+// (#20133, #19445). Hard static poison (undefined, tainted, colliding, empty
+// set, unready feed) still returns (nil, poisonedName, nil) to fail closed.
+func appendNATTranslateAddressNames20133(
+	cfg *config.Config,
+	feedOverlay map[string][]string,
+	addrs []string,
+	names []string,
+) (resolved []string, hardPoisoned string, unavailableDNS []string) {
+	ab := (*config.AddressBook)(nil)
+	if cfg != nil {
+		ab = cfg.Security.AddressBook
+	}
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+		values, poisoned := resolveNATAddressNamePrefixesStatus(cfg, feedOverlay, name)
+		if poisoned {
+			if ab != nil && ab.DNSResolutionUnavailableOnly(name) {
+				surviving := resolveNATStaticSubsetOnUnavailableDNS20133(cfg, feedOverlay, name)
+				addrs = append(addrs, surviving...)
+				addrs = append(addrs, natUnresolvedAddressNamePrefix+name)
+				unavailableDNS = append(unavailableDNS, name)
+				continue
+			}
+			return nil, name, nil
+		}
+		if len(values) == 0 {
+			addrs = append(addrs, natUnresolvedAddressNamePrefix+name)
+		} else {
+			addrs = append(addrs, values...)
+		}
+	}
+	return addrs, "", unavailableDNS
+}
+
+// appendNATTranslateSingleAddressName20133 resolves one DNAT translate (non-off)
+// address-name entry: preserves surviving static prefixes on unavailable-only
+// DNS without poisoning the DNAT rule, while still appending the match-none
+// sentinel so a pure-DNS constraint never collapses to wildcard (#20133).
+func appendNATTranslateSingleAddressName20133(
+	cfg *config.Config,
+	feedOverlay map[string][]string,
+	addrs []string,
+	name string,
+) (out []string, poisoned bool, dnsUnavailable bool) {
+	if name == "" {
+		return addrs, false, false
+	}
+	values, isPoisoned := resolveNATAddressNamePrefixesStatus(cfg, feedOverlay, name)
+	if isPoisoned {
+		if cfg != nil && cfg.Security.AddressBook != nil && cfg.Security.AddressBook.DNSResolutionUnavailableOnly(name) {
+			surviving := resolveNATStaticSubsetOnUnavailableDNS20133(cfg, feedOverlay, name)
+			addrs = append(addrs, surviving...)
+			return append(addrs, natUnresolvedAddressNamePrefix+name), false, true
+		}
+		return append(addrs, natUnresolvedAddressNamePrefix+name), true, false
+	}
+	if len(values) > 0 {
+		return append(addrs, values...), false, false
+	}
+	return append(addrs, natUnresolvedAddressNamePrefix+name), natAddressNameEmptyPoisons(cfg, feedOverlay, name), false
+}
+
 // appendNATSourceAddressName resolves a DNAT rule's `match source-address-name
 // <book-entry>` into source prefixes for the destination-translation key
 // (#2416). A direct feed reference unions its live prefixes with a usable
