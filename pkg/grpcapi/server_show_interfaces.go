@@ -119,6 +119,27 @@ var (
 	}
 )
 
+// summaryIfaceFilterMatches reports whether filter selects zone member ifName
+// on an exact physical-name or logical-unit boundary, accepting either authored
+// slash spelling or Linux dash spelling (#20555). Unlike bare HasPrefix,
+// "reth0.5" never matches "reth0.50" and "ge-0/0/1" never matches "ge-0/0/10".
+func summaryIfaceFilterMatches(filter, ifName string) bool {
+	if filter == "" {
+		return true
+	}
+	matchBoundary := func(candidate, target string) bool {
+		if target == candidate {
+			return true
+		}
+		if !strings.ContainsRune(candidate, '.') && strings.HasPrefix(target, candidate+".") {
+			return true
+		}
+		return false
+	}
+	return matchBoundary(filter, ifName) ||
+		matchBoundary(config.LinuxIfName(filter), config.LinuxIfName(ifName))
+}
+
 func (s *Server) ShowInterfacesDetail(_ context.Context, req *pb.ShowInterfacesDetailRequest) (*pb.ShowInterfacesDetailResponse, error) {
 	cfg := s.store.ActiveConfig()
 	if cfg == nil {
@@ -166,7 +187,7 @@ func (s *Server) ShowInterfacesDetail(_ context.Context, req *pb.ShowInterfacesD
 	var logicals []logicalIface
 
 	for ifName, zone := range ifaceZone {
-		if filterName != "" && !strings.HasPrefix(ifName, filterName) {
+		if filterName != "" && !summaryIfaceFilterMatches(filterName, ifName) {
 			continue
 		}
 		parts := strings.SplitN(ifName, ".", 2)
@@ -593,7 +614,7 @@ func (s *Server) showInterfacesTerse(cfg *config.Config, filterName string) (*pb
 		if ifCfg == nil { // #5886: skip present-but-nil InterfaceConfig
 			continue
 		}
-		if filterName != "" && !strings.HasPrefix(physName, filterName) {
+		if filterName != "" && !summaryIfaceFilterMatches(filterName, physName) {
 			continue
 		}
 		seen[physName] = true
@@ -620,7 +641,7 @@ func (s *Server) showInterfacesTerse(cfg *config.Config, filterName string) (*pb
 	for ifName := range ifaceZoneName {
 		parts := strings.SplitN(ifName, ".", 2)
 		physName := parts[0]
-		if filterName != "" && !strings.HasPrefix(physName, filterName) {
+		if filterName != "" && !summaryIfaceFilterMatches(filterName, physName) {
 			continue
 		}
 		if !seen[physName] {
@@ -686,7 +707,7 @@ func (s *Server) showInterfacesTerse(cfg *config.Config, filterName string) (*pb
 						if _, isLocal := cfg.Interfaces.Interfaces[physName]; isLocal {
 							continue // shared (reth, fxp, fab, etc.)
 						}
-						if filterName != "" && !strings.HasPrefix(physName, filterName) {
+						if filterName != "" && !summaryIfaceFilterMatches(filterName, physName) {
 							continue
 						}
 						peerIfaces[physName] = true
