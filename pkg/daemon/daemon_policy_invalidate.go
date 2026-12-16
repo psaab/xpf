@@ -1021,17 +1021,55 @@ func policyMatchOrActionChanged(oldPol, newPol *config.Policy) bool {
 	}
 	om, nm := oldPol.Match, newPol.Match
 	if om.SourceAddressExcluded != nm.SourceAddressExcluded ||
-		om.DestinationAddressExcluded != nm.DestinationAddressExcluded {
+		om.DestinationAddressExcluded != nm.DestinationAddressExcluded ||
+		om.SourceCountryExcluded != nm.SourceCountryExcluded ||
+		om.DestinationCountryExcluded != nm.DestinationCountryExcluded ||
+		om.SourceASNExcluded != nm.SourceASNExcluded ||
+		om.DestinationASNExcluded != nm.DestinationASNExcluded {
 		return true
 	}
-	// #4626 M03: a global policy's from/to-zone scope is a zone SET; compare as
-	// sets (like the address/application lists) so a pure reordering of the
-	// scope does not trigger a needless session clear.
+	// #4626 M03 / #20239: compare all multi-valued match predicates (including
+	// global from/to-zone scope, GeoIP country/ASN, and L7 dynamic-application /
+	// application-category lists) as sets so reordering does not clear sessions
+	// while any predicate addition, removal, or exclusion flip does.
 	return !sameStringSet(om.FromZones, nm.FromZones) ||
 		!sameStringSet(om.ToZones, nm.ToZones) ||
 		!sameStringSet(om.SourceAddresses, nm.SourceAddresses) ||
 		!sameStringSet(om.DestinationAddresses, nm.DestinationAddresses) ||
-		!sameStringSet(om.Applications, nm.Applications)
+		!sameStringSet(om.Applications, nm.Applications) ||
+		!sameStringSet(om.DynamicApplications, nm.DynamicApplications) ||
+		!sameStringSet(om.ApplicationCategories, nm.ApplicationCategories) ||
+		!sameStringSet(om.SourceCountries, nm.SourceCountries) ||
+		!sameStringSet(om.DestinationCountries, nm.DestinationCountries) ||
+		!sameUint32Set(om.SourceASNs, nm.SourceASNs) ||
+		!sameUint32Set(om.DestinationASNs, nm.DestinationASNs) ||
+		!sameStringSet(om.UnknownCountries, nm.UnknownCountries) ||
+		!sameStringSet(om.UnknownASNs, nm.UnknownASNs)
+}
+
+// sameUint32Set reports whether two uint32 slices contain the same elements
+// irrespective of order or duplicates (#20239).
+func sameUint32Set(a, b []uint32) bool {
+	if len(a) == 0 && len(b) == 0 {
+		return true
+	}
+	sa := make(map[uint32]struct{}, len(a))
+	for _, v := range a {
+		sa[v] = struct{}{}
+	}
+	sb := make(map[uint32]struct{}, len(b))
+	for _, v := range b {
+		sb[v] = struct{}{}
+	}
+	if len(sa) != len(sb) {
+		return false
+	}
+	for k := range sa {
+		if _, ok := sb[k]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // sameStringSet reports whether two string slices contain the same elements
