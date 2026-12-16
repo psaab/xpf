@@ -305,11 +305,6 @@ func TestTunnelPropertySwitchIsSingle17236(t *testing.T) {
 		// property switch (no key/ttl/routing-instance/wireguard/
 		// clear-dont-fragment-bit); called only from the helper.
 		{file: "tunnel_flat_run_9156.go", kind: "switch"},
-		// tunnelid.go:171: astTunnelModeWireguard compares a node's
-		// Name() to "mode" and its VALUE to "wireguard" (a value, not
-		// a leaf name) to answer one boolean; it reads no other leaf
-		// and writes no TunnelConfig field.
-		{file: "tunnelid.go", kind: "if-chain"},
 	}
 	var tunnelSites []tunnelDispatchSite17236
 	for _, s := range sites {
@@ -362,7 +357,6 @@ func TestTunnelPropertySwitchIsSingle17236(t *testing.T) {
 		file, kind string
 	}{
 		{"compiler_system.go", "switch"},
-		{"tunnelid.go", "if-chain"},
 	} {
 		n := 0
 		for _, s := range sites {

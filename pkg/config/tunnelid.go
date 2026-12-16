@@ -144,27 +144,20 @@ func collectTunnelEndpointNamesAST(ifacesNode *Node, out map[string]struct{}) {
 	}
 }
 
-// astTunnelModeWireguard reports whether a tunnel AST node carries an
-// explicit `mode wireguard` — the exact extraction the compiler uses
-// for TunnelConfig.Mode (nodeVal, compiler_interfaces.go), so the
-// collision gate's single-endpoint selection matches the compiled
-// outcome by construction. The compiler's prefix-derived default mode
-// is only ever gre/ipip, so wireguard is always explicit. The braced
-// form `mode { wireguard; }` (#14440) is honoured via nodeVal, which
-// reads the braced child shape as well as Keys[1].
-
 // astTunnelModeWireguardMerged14450 reports the merged (#14450)
 // WireGuard selection over duplicate interface `tunnel` blocks: the
 // last block's explicit mode wins (nodeVal, so the braced form counts
-// too), exactly as the compiler's merged TunnelConfig.Mode. A later
-// `mode gre` therefore un-selects the single-endpoint WireGuard
-// naming an earlier block selected.
+// too, plus tunnelRunChildren9156 for flat-run statements), matching
+// the compiler's merged TunnelConfig.Mode. A later `mode gre` therefore
+// un-selects the single-endpoint WireGuard naming an earlier block selected.
 func astTunnelModeWireguardMerged14450(nodes []*Node) bool {
 	wireguard := false
 	for _, n := range nodes {
+		if n == nil {
+			continue
+		}
 		// Braced `mode { wireguard; }` (#14440): the raw child's nodeVal
-		// carries the value the run expansion flattens away, as in
-		// astTunnelModeWireguard.
+		// carries the value the run expansion flattens away.
 		for _, prop := range n.Children {
 			if prop.Name() == "mode" && nodeVal(prop) != "" {
 				wireguard = nodeVal(prop) == "wireguard"
@@ -179,16 +172,14 @@ func astTunnelModeWireguardMerged14450(nodes []*Node) bool {
 	return wireguard
 }
 
+// astTunnelModeWireguard reports whether a single tunnel AST node resolves
+// to `mode wireguard` using the same run-expanded, last-wins semantics as
+// astTunnelModeWireguardMerged14450 and the compiler (#20539).
 func astTunnelModeWireguard(tunnelNode *Node) bool {
 	if tunnelNode == nil {
 		return false
 	}
-	for _, prop := range tunnelNode.Children {
-		if prop.Name() == "mode" && nodeVal(prop) == "wireguard" {
-			return true
-		}
-	}
-	return false
+	return astTunnelModeWireguardMerged14450([]*Node{tunnelNode})
 }
 
 // emitNodeExpandedTunnelNames returns the concrete tunnel-endpoint names

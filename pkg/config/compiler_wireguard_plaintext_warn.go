@@ -99,10 +99,11 @@ import (
 // the advisory while still excluded from ingress binding. The two are joined at
 // the `tunnel` stanza: an interface stops matching this advisory at exactly the
 // moment it stops setting `Tunnel=true`, so the warning cannot outlive the
-// exclusion it describes. `astTunnelModeWireguard` is the SAME `mode wireguard`
-// extraction the tunnel-endpoint collision gate uses (tunnelid.go), which is in
-// turn the extraction the compiler uses for TunnelConfig.Mode — so "is this a
-// WireGuard tunnel" has one answer here, in the compiler, and in the snapshot.
+// exclusion it describes. `astTunnelModeWireguardMerged14450` is the SAME
+// run-expanded, last-wins `mode wireguard` extraction the tunnel-endpoint
+// collision gate uses (tunnelid.go), which mirrors the compiler's merged
+// TunnelConfig.Mode (#20539) — so "is this a WireGuard tunnel" has one answer
+// here, in the compiler, and in the snapshot.
 //
 // Keyed on the tunnel MODE, never on the `wg` name shape. Nothing reserves the
 // `wg` prefix — schema_interfaces.go accepts a wildcard interface name — so a
@@ -175,48 +176,81 @@ func warnWireGuardPlaintextUnadjudicatedAST(nodes []*Node) []string {
 		})
 	}
 
+	type unitTunnelEntry struct {
+		ref      string
+		ifName   string
+		unitName string
+		nodes    []*Node
+	}
+	ifaceOrder := []string{}
+	ifaceTunnels := map[string][]*Node{}
+	unitOrder := []string{}
+	unitTunnels := map[string]*unitTunnelEntry{}
+
 	// #3562 shape: iterate EVERY top-level `interfaces` node with forEachChild.
 	// parseStatements APPENDS a repeated top-level block rather than merging it
 	// and the compiler compiles every one (#5691), so a WireGuard tunnel living
-	// in a second `interfaces {}` stanza must not be missed here either.
+	// in a second `interfaces {}` stanza must not be missed here either, and a
+	// later `mode gre` override across sibling/duplicate blocks must clear an
+	// earlier `mode wireguard` (#20539).
 	_ = forEachChild(nodes, "interfaces", func(interfaces *Node) error {
 		for _, iface := range interfaces.Children {
 			name := iface.Name()
 			if name == "" {
 				continue
 			}
-			// Interface-level `tunnel mode wireguard`. This is ONE persistent
-			// wgN TUN shared by every unit of the interface (Config.TunnelNameMap:
-			// "the persistent wgN TUN is one shared device"), so it is reported
-			// once against the interface reference, not once per unit.
+			// Interface-level `tunnel` blocks. Collect in compiler order so
+			// astTunnelModeWireguardMerged14450 applies flat-run expansion and
+			// last-wins mode resolution across duplicate blocks (#20539).
 			_ = forEachChild(iface.Children, "tunnel", func(tunnel *Node) error {
-				if astTunnelModeWireguard(tunnel) {
-					add(name, fmt.Sprintf("interfaces %s tunnel mode wireguard", name))
+				if _, exists := ifaceTunnels[name]; !exists {
+					ifaceOrder = append(ifaceOrder, name)
 				}
+				ifaceTunnels[name] = append(ifaceTunnels[name], tunnel)
 				return nil
 			})
-			// Per-unit `tunnel mode wireguard`. A unit that carries its own
-			// tunnel stanza gets its own device, so it is its own finding.
-			// The ref is stored RAW — never canonicalized at write. zoneFor
-			// resolves spellings at lookup through the declared-aware splitter,
-			// so padded and malformed unit tokens reach the malformed-skip path
-			// exactly as authored (#2463: warn+skip, don't coerce).
+			// Per-unit `tunnel` blocks. A unit that carries its own tunnel
+			// stanza gets its own device, so it is its own finding. The ref is
+			// stored RAW — never canonicalized at write. zoneFor resolves
+			// spellings at lookup through the declared-aware splitter, so padded
+			// and malformed unit tokens reach the malformed-skip path exactly as
+			// authored (#2463: warn+skip, don't coerce).
 			for _, unit := range namedInstances(iface.FindChildren("unit")) {
 				if unit.name == "" {
 					continue
 				}
 				ref := name + "." + unit.name
 				_ = forEachChild(unit.node.Children, "tunnel", func(tunnel *Node) error {
-					if astTunnelModeWireguard(tunnel) {
-						add(ref, fmt.Sprintf("interfaces %s unit %s tunnel mode wireguard",
-							name, unit.name))
+					entry, exists := unitTunnels[ref]
+					if !exists {
+						entry = &unitTunnelEntry{
+							ref:      ref,
+							ifName:   name,
+							unitName: unit.name,
+						}
+						unitTunnels[ref] = entry
+						unitOrder = append(unitOrder, ref)
 					}
+					entry.nodes = append(entry.nodes, tunnel)
 					return nil
 				})
 			}
 		}
 		return nil
 	})
+
+	for _, name := range ifaceOrder {
+		if astTunnelModeWireguardMerged14450(ifaceTunnels[name]) {
+			add(name, fmt.Sprintf("interfaces %s tunnel mode wireguard", name))
+		}
+	}
+	for _, ref := range unitOrder {
+		entry := unitTunnels[ref]
+		if astTunnelModeWireguardMerged14450(entry.nodes) {
+			add(entry.ref, fmt.Sprintf("interfaces %s unit %s tunnel mode wireguard",
+				entry.ifName, entry.unitName))
+		}
+	}
 
 	return renderPlaintextUnadjudicatedAdvisory(findings, wireGuardPlaintextAdvisoryWording())
 }
