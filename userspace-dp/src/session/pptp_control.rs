@@ -250,6 +250,8 @@ pub(crate) struct PptpControlInbox {
     /// inbox mutex acquisitions (#16240, #19303).
     #[cfg(test)]
     lock_acquisitions: AtomicU64,
+    /// #20296: node-wide shared PPTP GRE liveness clocks shared by every worker.
+    shared_liveness: std::sync::Arc<crate::session::pptp_liveness::PptpSharedLiveness>,
 }
 
 impl Default for PptpControlInbox {
@@ -265,6 +267,9 @@ impl Default for PptpControlInbox {
             pending_call_forgets_count: AtomicUsize::new(0),
             #[cfg(test)]
             lock_acquisitions: AtomicU64::new(0),
+            shared_liveness: std::sync::Arc::new(
+                crate::session::pptp_liveness::PptpSharedLiveness::default(),
+            ),
         }
     }
 }
@@ -658,6 +663,13 @@ pub(crate) struct PendingCallInstall {
 }
 
 impl PptpControlInbox {
+    /// #20296: handle to the node-wide shared PPTP GRE liveness clock registry.
+    pub(crate) fn shared_liveness(
+        &self,
+    ) -> std::sync::Arc<crate::session::pptp_liveness::PptpSharedLiveness> {
+        std::sync::Arc::clone(&self.shared_liveness)
+    }
+
     /// Copy a control segment in from the data path. Never blocks on work,
     /// never parses.
     ///
@@ -676,10 +688,6 @@ impl PptpControlInbox {
 
     pub(crate) fn push_in_domain(&self, routing_domain: u32, seg: PendingControlSegment) -> bool {
         let mut inner = self.lock_inner();
-        if inner.pending.len() >= PENDING_CONTROL_CAPACITY {
-            inner.dropped = inner.dropped.saturating_add(1);
-            return false;
-        }
         let control = crate::session::pptp::ControlChannelId::new_in_domain(
             routing_domain,
             seg.src,
@@ -687,6 +695,69 @@ impl PptpControlInbox {
             seg.dst,
             seg.dst_port,
         );
+        if inner.pending.len() >= PENDING_CONTROL_CAPACITY {
+            // #20077: max-min per-channel fairness on a saturated inbox.
+            // A single flooding TCP/1723 channel cannot starve other clients'
+            // call setup or teardown: if the incoming channel holds strictly
+            // fewer buffered segments than the heaviest channel (or carries a
+            // teardown message while another channel holds >= 2 segments),
+            // evict the newest excess segment of that heaviest channel
+            // (preferring non-teardown segments first) and admit this segment
+            // instead. Global capacity stays pinned at 64.
+            let incoming_count = inner
+                .pending_segment_channels
+                .get(&control)
+                .copied()
+                .unwrap_or(0);
+            let incoming_teardown = is_teardown_control_header(&seg.payload);
+            let victim = inner
+                .pending_segment_channels
+                .iter()
+                .filter(|(c, _)| **c != control)
+                .max_by_key(|(_, count)| **count)
+                .map(|(c, count)| (*c, *count));
+            let Some((victim_ctrl, victim_count)) = victim else {
+                inner.dropped = inner.dropped.saturating_add(1);
+                return false;
+            };
+            let can_preempt = victim_count > incoming_count.saturating_add(1)
+                || (incoming_teardown && victim_count > 1 && incoming_count < 4);
+            if !can_preempt {
+                inner.dropped = inner.dropped.saturating_add(1);
+                return false;
+            }
+            // Prefer evicting the newest NON-teardown segment of `victim_ctrl`
+            // so a legitimate teardown on `victim_ctrl` is preserved if present.
+            let victim_pos = inner
+                .pending
+                .iter()
+                .rposition(|(dom, s)| {
+                    crate::session::pptp::ControlChannelId::new_in_domain(
+                        *dom, s.src, s.src_port, s.dst, s.dst_port,
+                    ) == victim_ctrl
+                        && !is_teardown_control_header(&s.payload)
+                })
+                .or_else(|| {
+                    inner.pending.iter().rposition(|(dom, s)| {
+                        crate::session::pptp::ControlChannelId::new_in_domain(
+                            *dom, s.src, s.src_port, s.dst, s.dst_port,
+                        ) == victim_ctrl
+                    })
+                });
+            if let Some(pos) = victim_pos {
+                inner.pending.remove(pos);
+                if let Some(cnt) = inner.pending_segment_channels.get_mut(&victim_ctrl) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        inner.pending_segment_channels.remove(&victim_ctrl);
+                    }
+                }
+                inner.dropped = inner.dropped.saturating_add(1);
+            } else {
+                inner.dropped = inner.dropped.saturating_add(1);
+                return false;
+            }
+        }
         // Epoch is publisher-stamped at capture (the view under which
         // the segment was buffered); the inbox never infers it.
         inner.pending.push((routing_domain, seg));
@@ -1600,6 +1671,26 @@ const RESULT_CONNECTED: u8 = 1;
 /// arbitrary TCP/1723 streams cannot starve the 64-slot control inbox. Inspects
 /// only the 12-byte RFC 2637 §2.1 header so truncated control prefixes still
 /// pass to `parse_control_segment` -> [`ControlParse::Truncated`].
+#[inline]
+fn is_teardown_control_header(payload: &[u8]) -> bool {
+    if payload.len() < CONTROL_HEADER_LEN {
+        return false;
+    }
+    let msg_type = u16::from_be_bytes([payload[2], payload[3]]);
+    let cookie = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+    if msg_type != MSG_TYPE_CONTROL || cookie != MAGIC_COOKIE {
+        return false;
+    }
+    let ctrl_type = u16::from_be_bytes([payload[8], payload[9]]);
+    matches!(
+        ctrl_type,
+        CTRL_STOP_CONTROL_REQUEST
+            | CTRL_STOP_CONTROL_REPLY
+            | CTRL_CALL_CLEAR_REQUEST
+            | CTRL_CALL_DISCONNECT_NOTIFY
+    )
+}
+
 #[inline]
 pub(crate) fn is_relevant_control_header(payload: &[u8]) -> bool {
     if payload.len() < CONTROL_HEADER_LEN {

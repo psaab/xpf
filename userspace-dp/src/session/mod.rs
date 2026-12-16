@@ -264,6 +264,7 @@ pub(crate) use sibling_counters::{SessionCounterRegistry, SiblingCounterSnapshot
 pub(crate) use sibling_counters::worker_counter_slot_layout_for_test;
 pub(crate) mod pptp;
 pub(crate) mod pptp_control;
+pub(crate) mod pptp_liveness;
 // #7188: `WireDiscriminator` is exported alongside the class enum because the
 // HA session-sync receiver has to distinguish "the peer stated a class" from
 // "the peer could not state one" — two answers a plain `TunnelDiscriminator`
@@ -11569,6 +11570,9 @@ mod opening_state_sync_10888_tests;
 #[cfg(test)]
 #[path = "reimport_idle_anchor_16043_tests.rs"]
 mod reimport_idle_anchor_16043_tests;
+#[cfg(test)]
+#[path = "pptp_ha_fairness_20076_tests.rs"]
+mod pptp_ha_fairness_20076_tests;
 // #16218: promoted/demoted opening rows must survive the failover GC pass.
 #[cfg(test)]
 #[path = "promoted_opening_gc_16218_tests.rs"]

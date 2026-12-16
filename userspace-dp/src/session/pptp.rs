@@ -44,13 +44,13 @@ use rustc_hash::FxHashMap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct PptpCall {
     pub(crate) routing_domain: u32,
-    lo: IpAddr,
-    hi: IpAddr,
+    pub(super) lo: IpAddr,
+    pub(super) hi: IpAddr,
     /// Call ID allocated BY the peer at `lo` — so it appears in packets sent TO
     /// `lo`, i.e. those whose destination is `lo`.
-    lo_call_id: u16,
+    pub(super) lo_call_id: u16,
     /// Call ID allocated BY the peer at `hi`.
-    hi_call_id: u16,
+    pub(super) hi_call_id: u16,
 }
 
 impl PptpCall {
@@ -253,6 +253,12 @@ impl ControlChannelId {
             None
         }
     }
+
+    /// #20076: endpoint IP pair of this control channel.
+    #[inline]
+    pub(super) fn peer_ips(&self) -> (IpAddr, IpAddr) {
+        super::pptp_liveness::control_channel_peer_ips(self.lo.0, self.hi.0)
+    }
 }
 
 /// A per-call disconnect observed on its PPTP control channel.
@@ -273,7 +279,7 @@ pub(crate) struct PptpCallDisconnect {
 /// opposite peer spoofing a reverse-direction reply) can perform an idempotent
 /// retransmission refresh.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LearnedFrom {
+pub(super) enum LearnedFrom {
     Unknown,
     Lo,
     Hi,
@@ -300,21 +306,28 @@ impl LearnedFrom {
 }
 
 /// A learned association plus the state that bounds its life.
-#[derive(Clone, Copy, Debug)]
-struct AssociationRecord {
-    call: PptpCall,
+#[derive(Clone, Debug)]
+pub(super) struct AssociationRecord {
+    pub(super) call: PptpCall,
     /// The channel that taught it. Removing the channel removes the call.
-    control: Option<ControlChannelId>,
+    pub(super) control: Option<ControlChannelId>,
     /// #19304: original paired reply sender on `control` (for retransmit validation).
-    learned_from: LearnedFrom,
+    pub(super) learned_from: LearnedFrom,
     /// Stable install time, used to keep a delayed close from deleting a call
     /// learned on a reused TCP tuple.
-    learned_ns: u64,
+    pub(super) learned_ns: u64,
     /// Last time a data packet resolved through it, or install time.
     ///
     /// This is what makes the lifetime independent of ever seeing a teardown:
     /// a call whose peer vanished stops refreshing and expires on its own.
-    last_seen_ns: u64,
+    pub(super) last_seen_ns: u64,
+    /// #20296: node-wide shared activity clock across all worker replicas of
+    /// this call (lock-free throttled atomic `fetch_max` on GRE hits).
+    pub(super) shared_last_seen: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    /// #20296: last timestamp published to `shared_last_seen`, tracked
+    /// independently of `last_seen_ns` so sub-second (>1 pps) GRE streams still
+    /// refresh the shared clock every ~1 s.
+    pub(super) last_shared_publish_ns: u64,
 }
 
 /// #19304: hard cap on active PPTP call associations per TCP/1723 control
@@ -401,16 +414,23 @@ pub(crate) struct PptpAssociations {
     /// client's call to a PAC from colliding with another client's call on the
     /// same PAC Call ID. Two entries per call — one per peer direction — make
     /// both directions resolve to one handle.
-    by_allocator: FxHashMap<(u32, IpAddr, IpAddr, u16), u32>,
+    pub(super) by_allocator: FxHashMap<(u32, IpAddr, IpAddr, u16), u32>,
     /// #19304: O(1) secondary index `(routing-domain, allocator, call-id) ->
     /// owning handle(s)` for unique-owner SNAT embedded-ICMP fallback.
     by_dst_call: FxHashMap<(u32, IpAddr, u16), DstCallHandles>,
     /// `handle -> record`, for teardown, expiry and collision detection.
-    by_handle: FxHashMap<u32, AssociationRecord>,
+    pub(super) by_handle: FxHashMap<u32, AssociationRecord>,
     /// #19303: secondary index `control_channel -> handles` so channel presence
     /// probes and channel teardowns are O(1) / O(calls on channel) instead of
     /// scanning every association in `by_handle`.
-    by_control: FxHashMap<ControlChannelId, Vec<u32>>,
+    pub(super) by_control: FxHashMap<ControlChannelId, Vec<u32>>,
+    /// #20076: O(1) count of control-less HA-synced associations per canonical
+    /// `(routing_domain, lo_ip, hi_ip)` peer pair so `has_control_channel`
+    /// returns `true` for post-failover CDN, StopControl, and TCP/1723 FIN/RST
+    /// teardown without scanning `by_handle`.
+    control_less_by_peers: FxHashMap<(u32, IpAddr, IpAddr), usize>,
+    /// #20296: optional node-wide shared GRE liveness clock registry.
+    pub(super) shared_liveness: Option<std::sync::Arc<super::pptp_liveness::PptpSharedLiveness>>,
     /// Version-1 packets that resolved to no association.
     ///
     /// **Expected non-zero during startup and after a restart**, and after any
@@ -419,7 +439,7 @@ pub(crate) struct PptpAssociations {
     /// counter is a "PPTP is running unattributed" signal, NOT an error rate,
     /// and reading it as one is how a routinely non-zero counter gets ignored.
     unassociated: u64,
-    expired_idle: u64,
+    pub(super) expired_idle: u64,
     handle_collisions: u64,
     allocator_collisions: u64,
 }
@@ -470,6 +490,7 @@ impl PptpAssociations {
                 // <= disconnected_ns fences for a close stamped before the
                 // replication. Only a real (re)learn on a control channel
                 // restarts the fence clock; last_seen always refreshes.
+                let was_control_less_synced = Self::is_control_less_synced(existing);
                 let is_local_learn = control.is_some();
                 let old_control = existing.control;
                 let new_control = control.or(old_control);
@@ -485,6 +506,7 @@ impl PptpAssociations {
                         limit: MAX_CALLS_PER_CONTROL_CHANNEL,
                     });
                 }
+                let mut now_control_less_synced = was_control_less_synced;
                 self.by_handle.entry(handle).and_modify(|r| {
                     r.control = new_control;
                     if learned_from != LearnedFrom::Unknown {
@@ -494,7 +516,11 @@ impl PptpAssociations {
                         r.learned_ns = now_ns;
                     }
                     r.last_seen_ns = now_ns;
+                    now_control_less_synced = Self::is_control_less_synced(r);
                 });
+                if was_control_less_synced && !now_control_less_synced {
+                    self.dec_control_less_peer(call);
+                }
                 if old_control != new_control {
                     if let Some(prev) = old_control {
                         self.unlink_control_handle(prev, handle);
@@ -514,6 +540,10 @@ impl PptpAssociations {
             }
             None => {}
         }
+        // #20076: if a live control-bound call collides on a reused call-ID
+        // alias with a stale control-less HA-synced record, evict that stale
+        // synced record before checking for real live collisions.
+        self.evict_stale_synced_collision_owners(call, handle, control, now_ns);
         // A new handle, but the peer-scoped aliases it needs may belong to
         // another call between the same two peers. Each side's
         // `(allocator, peer, call-id it allocated)` must be unowned or owned
@@ -547,16 +577,24 @@ impl PptpAssociations {
                 limit: MAX_CALLS_PER_CONTROL_CHANNEL,
             });
         }
-        self.by_handle.insert(
-            handle,
-            AssociationRecord {
-                call,
-                control,
-                learned_from,
-                learned_ns: now_ns,
-                last_seen_ns: now_ns,
-            },
-        );
+        let shared_last_seen = self
+            .shared_liveness
+            .as_ref()
+            .map(|liveness| liveness.attach(call, now_ns));
+        let rec = AssociationRecord {
+            call,
+            control,
+            learned_from,
+            learned_ns: now_ns,
+            last_seen_ns: now_ns,
+            shared_last_seen,
+            last_shared_publish_ns: now_ns,
+        };
+        let is_control_less_synced = Self::is_control_less_synced(&rec);
+        self.by_handle.insert(handle, rec);
+        if is_control_less_synced {
+            self.inc_control_less_peer(call);
+        }
         self.by_allocator.insert(
             (call.routing_domain, call.lo, call.hi, call.lo_call_id),
             handle,
@@ -665,11 +703,40 @@ impl PptpAssociations {
         }
     }
 
-    /// #19303: O(1) check whether this worker currently holds any local PPTP
-    /// association bound to `control` (short-circuits without hashing when empty).
+    fn inc_control_less_peer(&mut self, call: PptpCall) {
+        *self
+            .control_less_by_peers
+            .entry((call.routing_domain, call.lo, call.hi))
+            .or_insert(0) += 1;
+    }
+
+    fn dec_control_less_peer(&mut self, call: PptpCall) {
+        let key = (call.routing_domain, call.lo, call.hi);
+        if let Some(count) = self.control_less_by_peers.get_mut(&key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.control_less_by_peers.remove(&key);
+            }
+        }
+    }
+
+    /// #19303 / #20076: O(1) check whether this worker holds any local PPTP
+    /// association bound to `control`, OR any post-failover control-less synced
+    /// association between `control`'s exact peer pair in its routing domain
+    /// (short-circuits without hashing when both maps are empty).
     #[inline]
     pub(crate) fn has_control_channel(&self, control: ControlChannelId) -> bool {
-        !self.by_control.is_empty() && self.by_control.contains_key(&control)
+        if !self.by_control.is_empty() && self.by_control.contains_key(&control) {
+            return true;
+        }
+        if !self.control_less_by_peers.is_empty() {
+            let (a, b) = control.peer_ips();
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            return self
+                .control_less_by_peers
+                .contains_key(&(control.routing_domain, lo, hi));
+        }
+        false
     }
 
     /// #19304: O(1) non-touching peer-scoped lookup used by embedded-ICMP
@@ -777,6 +844,17 @@ impl PptpAssociations {
             return None;
         }
         rec.last_seen_ns = now_ns;
+        // #20296: throttled lock-free update to the node-wide call liveness
+        // clock so sibling worker replicas never prematurely expire live calls,
+        // comparing against dedicated `last_shared_publish_ns` so sub-second
+        // (>1 pps) GRE streams still publish every ~1 s.
+        if let Some(shared) = rec.shared_last_seen.as_ref()
+            && now_ns.saturating_sub(rec.last_shared_publish_ns)
+                >= super::pptp_liveness::PPTP_SHARED_LIVENESS_THROTTLE_NS
+        {
+            shared.fetch_max(now_ns, std::sync::atomic::Ordering::Release);
+            rec.last_shared_publish_ns = now_ns;
+        }
         Some(handle)
     }
     /// The call behind this handle, for the HA sync producer (#13965).
@@ -802,81 +880,20 @@ impl PptpAssociations {
     }
 
 
-    /// Drop every association idle longer than `timeout_ns`. Returns how many.
-    ///
-    /// The lifetime bound that does NOT depend on a teardown arriving. Without
-    /// it, a Call-Disconnect-Notify lost to a dropped packet, a restarted peer
-    /// or a control channel torn down mid-call leaves an association that
-    /// re-pairs a REUSED 16-bit call id onto a dead handle — a mis-attribution,
-    /// not a leak.
-    pub(crate) fn expire_idle(&mut self, now_ns: u64, timeout_ns: u64) -> usize {
-        let stale: Vec<u32> = self
-            .by_handle
-            .iter()
-            .filter(|(_, rec)| now_ns.saturating_sub(rec.last_seen_ns) > timeout_ns)
-            .map(|(handle, _)| *handle)
-            .collect();
-        for handle in &stale {
-            self.remove(*handle);
-        }
-        self.expired_idle = self.expired_idle.saturating_add(stale.len() as u64);
-        stale.len()
-    }
-
-    /// Drop every association learned on a control channel. Returns how many.
-    ///
-    /// An association must not outlive the channel that taught it: once the
-    /// control session is gone the calls it set up cannot be renegotiated or
-    /// torn down through it, so keeping them serves nothing and risks pairing a
-    /// reused call id. Production callers invoke this on FIN/RST or the control
-    /// session's own timeout, not waiting for per-call notifies that will never
-    /// arrive. The timeout sweep remains the fallback if no close is observed.
-    pub(crate) fn forget_control_channel(&mut self, control: ControlChannelId) -> usize {
-        let Some(doomed) = self.by_control.remove(&control) else {
-            return 0;
-        };
-        let mut removed = 0;
-        for handle in doomed {
-            if self.remove(handle) {
-                removed += 1;
-            }
-        }
-        removed
-    }
-
-    /// Drop associations on this channel learned no later than the close.
-    ///
-    /// Peer-worker commands can be delayed by a full queue; the stable learn
-    /// time keeps an old close from deleting calls on a later reused tuple.
-    pub(crate) fn forget_control_channel_learned_by(
-        &mut self,
-        control: ControlChannelId,
-        closed_ns: u64,
-    ) -> usize {
-        let Some(candidates) = self.by_control.get(&control) else {
-            return 0;
-        };
-        let doomed: Vec<u32> = candidates
-            .iter()
-            .copied()
-            .filter(|handle| {
-                self.by_handle.get(handle).is_some_and(|rec| {
-                    rec.control == Some(control) && rec.learned_ns <= closed_ns
-                })
-            })
-            .collect();
-        for handle in &doomed {
-            self.remove(*handle);
-        }
-        doomed.len()
-    }
-
     /// Forget a call, by handle. Returns whether anything was removed.
     pub(crate) fn remove(&mut self, handle: u32) -> bool {
         let Some(rec) = self.by_handle.remove(&handle) else {
             return false;
         };
         let call = rec.call;
+        let was_control_less_synced = Self::is_control_less_synced(&rec);
+        drop(rec.shared_last_seen);
+        if was_control_less_synced {
+            self.dec_control_less_peer(call);
+        }
+        if let Some(liveness) = self.shared_liveness.as_ref() {
+            liveness.prune_if_unused(&call);
+        }
         self.by_allocator
             .remove(&(call.routing_domain, call.lo, call.hi, call.lo_call_id));
         self.by_allocator
@@ -887,29 +904,6 @@ impl PptpAssociations {
             self.unlink_control_handle(c, handle);
         }
         true
-    }
-
-    /// Forget a call named by a CDN from its allocator and control channel.
-    ///
-    /// The notice timestamp fences delayed worker commands after a call id is
-    /// reused. A stale notice, or one from another control channel, is inert.
-    pub(crate) fn forget_call_disconnected_by(&mut self, disconnect: PptpCallDisconnect) -> bool {
-        let Some(peer) = disconnect.control.peer_of(disconnect.allocator) else {
-            return false;
-        };
-        let Some(&handle) = self.by_allocator.get(&(
-            disconnect.control.routing_domain,
-            disconnect.allocator,
-            peer,
-            disconnect.call_id,
-        )) else {
-            return false;
-        };
-        let matches_notice = self.by_handle.get(&handle).is_some_and(|record| {
-            record.control == Some(disconnect.control)
-                && record.learned_ns <= disconnect.disconnected_ns
-        });
-        matches_notice && self.remove(handle)
     }
 
     /// Count a version-1 packet that resolved to nothing.
@@ -942,6 +936,7 @@ impl PptpAssociations {
         &self,
         call: PptpCall,
         control: ControlChannelId,
+        now_ns: u64,
     ) -> Option<PptpInstallError> {
         let handle = call.handle();
         match self.by_handle.get(&handle) {
@@ -975,6 +970,10 @@ impl PptpAssociations {
                 .by_allocator
                 .get(&(call.routing_domain, allocator, peer, call_id))
                 && *owner != handle
+                && !self
+                    .by_handle
+                    .get(owner)
+                    .is_some_and(|rec| Self::is_control_less_synced(rec) && rec.learned_ns <= now_ns)
             {
                 return Some(PptpInstallError::AllocatorCollision {
                     allocator,
@@ -1027,6 +1026,8 @@ impl PptpAssociations {
                 learned_from: LearnedFrom::Unknown,
                 learned_ns: 0,
                 last_seen_ns: 0,
+                shared_last_seen: None,
+                last_shared_publish_ns: 0,
             },
         );
         self.by_allocator.insert(

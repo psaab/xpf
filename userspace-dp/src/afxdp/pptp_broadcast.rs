@@ -91,7 +91,7 @@ fn install_collision_is_transient(
     use crate::session::pptp::PptpInstallError;
     let err = match sessions
         .pptp()
-        .install_error_for_control(retry.call, retry.control)
+        .install_error_for_control(retry.call, retry.control, retry.learned_ns)
     {
         Some(e) => e,
         None => return true,
@@ -211,7 +211,7 @@ fn retry_pending_pptp_call_installs(
                     // counting install when the alias/slot has actually freed.
                     if sessions
                         .pptp()
-                        .install_error_for_control(retry.call, retry.control)
+                        .install_error_for_control(retry.call, retry.control, retry.learned_ns)
                         .is_some()
                     {
                         if install_collision_is_transient(
