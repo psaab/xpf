@@ -29,6 +29,7 @@ pkg/authz.HostAddrScansForTest	cross-package seam: called by tests in pkg/api
 pkg/authz.SetPasswdPathForTest	cross-package seam: called by tests in pkg/api, pkg/daemon, pkg/grpcapi
 pkg/authz.SetProcNetTCPPathsForTest	called by in-package tests only (exported as-is; #17342 seeded without renames)
 pkg/authz.SocketScansForTest	cross-package seam: called by tests in pkg/api
+pkg/cli.(CLI).ExecForTest	cross-package seam: called by tests in pkg/daemon (#17323, #19959)
 pkg/clockskew.(Monitor).SetTickForTest	called by in-package tests only (exported as-is; #17342 seeded without renames); also named in non-test code in pkg/daemon
 pkg/cluster.(Manager).BuildHeartbeatForTesting	cross-package seam: called by tests in pkg/grpcapi
 pkg/cluster.(Manager).ClearPeerGroupStateForTesting	cross-package seam: called by tests in pkg/daemon
@@ -37,6 +38,7 @@ pkg/cluster.(Manager).HandlePeerHeartbeatForTesting	cross-package seam: called b
 pkg/cluster.(Manager).HandlePeerTimeoutForTesting	cross-package seam: called by tests in pkg/daemon
 pkg/cluster.(Manager).NotePeerWallClockForTesting	cross-package seam: called by tests in pkg/cli, pkg/daemon, pkg/grpcapi
 pkg/cluster.(Manager).PeerNeverSeenSyncFreshForTesting	cross-package seam: called by tests in pkg/daemon
+pkg/cluster.(Manager).SetDualActiveHoldDurationForTesting	cross-package seam: called by tests in pkg/cli, pkg/grpcapi (#19029)
 pkg/cluster.(Manager).SetFakePeerSyncSourceForTesting	called by in-package tests only (exported as-is; #17342 seeded without renames)
 pkg/cluster.(Manager).SetGroupStateForTesting	cross-package seam: called by tests in pkg/cli, pkg/daemon, pkg/grpcapi and 1 more
 pkg/cluster.(Manager).SetHBSuppressStartForTesting	cross-package seam: called by tests in pkg/daemon
@@ -44,7 +46,9 @@ pkg/cluster.(Manager).SetHeartbeatEndpointForTesting	cross-package seam: called 
 pkg/cluster.(Manager).SetMonitorForTesting	cross-package seam: called by tests in pkg/cli, pkg/grpcapi (#19495)
 pkg/cluster.(Manager).SetPeerGroupStateForTesting	cross-package seam: called by tests in pkg/cli, pkg/daemon, pkg/grpcapi and 1 more
 pkg/cluster.(Manager).SetPeerHeartbeatAgeForTesting	cross-package seam: called by tests in pkg/daemon
+pkg/cluster.(Manager).SetPreAbortedRemoteTransferOutTTLForTesting	called by in-package tests only (exported as-is; #19344, registered by #20457)
 pkg/cluster.(Manager).SetUnconfirmedTakeoverForTesting	cross-package seam: called by tests in pkg/cli, pkg/grpcapi
+pkg/cluster.(Manager).TriggerPeerNeverSeenForTesting	cross-package seam: called by tests in pkg/daemon (#19116)
 pkg/cluster.(SessionSync).AckConfigApplyForTesting	cross-package seam: called by tests in pkg/daemon
 pkg/cluster.(SessionSync).ApplyQueuedMessagesForTesting	cross-package seam: called by tests in pkg/daemon
 pkg/cluster.(SessionSync).ConfigGenCounterForTesting	cross-package seam: called by tests in pkg/daemon
@@ -99,10 +103,16 @@ pkg/configstore.HoldCommitCheckSlotForTest	cross-package seam: called by tests i
 pkg/daemon.(dhcpApplier).ApplyFailedForTesting	interface method: the daemon's dhcpServer field is this interface, so the #6535 converger cells in pkg/daemon read the production Manager's ApplyFailedForTesting through it
 pkg/dataplane.(Manager).SetDetachDebtForTest	cross-package seam: called by tests in pkg/api, pkg/dataplane/userspace
 pkg/dataplane.(Manager).SetLinkForTest	cross-package seam: called by tests in pkg/dataplane/userspace
+pkg/dataplane.(RSSKeyReapplier).SetListLinksForTest	cross-package seam: called by tests in pkg/daemon (#19097)
+pkg/dataplane.(RSSKeyReapplier).SetRetryBackoffForTest	called by in-package tests only (exported as-is; #19097, registered by #20457)
 pkg/dataplane.GuardProductionPinDirForTest	cross-package seam: called by tests in pkg/dataplane/userspace (#19110)
 pkg/dataplane.SetDetachXDPFlagClearFnForTest	cross-package seam: called by tests in pkg/dataplane/userspace
 pkg/dataplane.SetLegacyMapPinPathForTest	cross-package seam: called by tests in pkg/dataplane/userspace (#17316)
 pkg/dataplane.SetLinkPinPathForTest	cross-package seam: called by tests in pkg/dataplane/userspace (#19110)
+pkg/dataplane.SetProxyARPSeamsForTesting	cross-package seam: called by tests in pkg/daemon
+pkg/dataplane.SetRSSBootKeyPathForTest	cross-package seam: called by tests in pkg/daemon (#19097)
+pkg/dataplane.SetRunEthtoolContextForTest	called by in-package tests only (exported as-is; #19097, registered by #20457)
+pkg/dataplane.SetRunEthtoolForTest	cross-package seam: called by tests in pkg/daemon (#19097)
 pkg/dataplane.SetXDPOccupancyBudgetForTest	cross-package seam: called by tests in pkg/dataplane/userspace (#19110)
 pkg/dataplane.SetXDPTransitionSeamForTest	cross-package seam: called by tests in pkg/dataplane/userspace
 pkg/dataplane/userspace.(BringUpRetryFixtureForTest).FireLastRetryForTest	cross-package seam: called by tests in pkg/daemon (#19267)
@@ -122,6 +132,7 @@ pkg/dataplane/userspace.(PolicySnapshotRecoveryFixtureForTest).StateForTest	cros
 pkg/dataplane/userspace.(PolicySnapshotRecoveryFixtureForTest).TickForTest	cross-package seam: called by tests in pkg/daemon
 pkg/dataplane/userspace.NewBringUpRetryFixtureForTest	cross-package seam: called by tests in pkg/daemon (#19267)
 pkg/dataplane/userspace.NewModeManagerForTest	cross-package seam: called by tests in pkg/daemon (#18711)
+pkg/dataplane/userspace.NewPktIOControlSocketManagerForTest	cross-package seam: called by tests in pkg/daemon (#19808)
 pkg/dataplane/userspace.NewPolicySnapshotRecoveryFixtureForTest	cross-package seam: called by tests in pkg/daemon
 pkg/dataplane/userspace.NewSessionInventoryOverflowManagerForTest	cross-package seam: called by tests in pkg/cluster
 pkg/dataplane/userspace.StableRethLinkLocalTargetsForTest	cross-package seam: called by tests in pkg/daemon
@@ -144,11 +155,14 @@ pkg/dhcp.(Manager).SetKernelHasAddressForTesting	called by in-package tests only
 pkg/dhcp.(Manager).SetStateDirForTesting	called by in-package tests only (exported as-is; #17342 seeded without renames)
 pkg/dhcp.NewManagerForTesting	cross-package seam: called by tests in pkg/api, pkg/cli, pkg/daemon and 1 more
 pkg/dhcp.NewManagerForTestingWithHooks	called by in-package tests only (exported as-is; #17342 seeded without renames); also named in non-test code in pkg/dhcp
+pkg/dhcp.SetClockForTesting	cross-package seam: called by tests in pkg/daemon
 pkg/dhcp.SetRecompileDebounceForTesting	cross-package seam: called by tests in pkg/daemon
 pkg/dhcpserver.(Manager).ApplyFailedForTesting	cross-package seam: called by tests in pkg/daemon; also named in non-test code in pkg/daemon
+pkg/dhcpserver.(Manager).HasPendingPreSeedForTesting	cross-package seam: called by tests in pkg/daemon
 pkg/dhcpserver.(Manager).SetKeaOwnerLookupForTesting	called by in-package tests only (exported as-is; #17342 seeded without renames)
 pkg/dhcpserver.(Manager).SetLeaseSyncSeamsForTesting	cross-package seam: called by tests in pkg/cli, pkg/cluster, pkg/daemon and 1 more
 pkg/dhcpserver.(Manager).SetUnitActiveForTesting	cross-package seam: called by tests in pkg/cli, pkg/grpcapi
+pkg/dhcpserver.(Manager).SetUnitStateForTesting	called by in-package tests only (exported as-is; registered by #20457)
 pkg/dhcpserver.(Manager).SetWarnForTesting	called by in-package tests only (exported as-is; #17342 seeded without renames)
 pkg/dhcpserver.NewDDNSManagerForTesting	cross-package seam: called by tests in pkg/daemon
 pkg/dhcpserver.NewManagerForTesting	cross-package seam: called by tests in pkg/daemon
@@ -156,8 +170,10 @@ pkg/factoryreset.RedirectWipePathsForTesting	cross-package seam: called by tests
 pkg/frr.ManagedSectionMarkersForTest	cross-package seam: called by tests in pkg/daemon
 pkg/frr.NewForTest	cross-package seam: called by tests in pkg/api, pkg/cli, pkg/daemon and 1 more
 pkg/frr.SetFRRGroupResolverForTest	cross-package seam: called by tests in pkg/daemon, pkg/factoryreset
+pkg/fsatomic.ResetPendingMkdirSyncForTesting	cross-package seam: called by tests in pkg/configstore (#19944)
 pkg/fsatomic.SetAfterRemoveSyncDirForTesting	cross-package seam: called by tests in pkg/configstore (#17283)
 pkg/fsatomic.SetAfterRenameSyncDirForTesting	cross-package seam: called by tests in pkg/cluster, pkg/configstore, pkg/upgrade
+pkg/fsatomic.SetMkdirSyncDirForTesting	cross-package seam: called by tests in pkg/configstore (#19944)
 pkg/fsatomic.SetRemoveFileForTesting	cross-package seam: called by tests in pkg/configstore (#17283)
 pkg/fsatomic.SetRenameFileForTesting	cross-package seam: called by tests in pkg/cluster, pkg/configstore, pkg/upgrade
 pkg/ipsec.(Manager).SetSwanctlForTesting	cross-package seam: called by tests in pkg/daemon
@@ -175,17 +191,24 @@ pkg/logging.SetTraceLogDirForTest	cross-package seam: called by tests in pkg/dae
 pkg/natpoolalarm.(Monitor).SetTickForTest	called by in-package tests only (exported as-is; #17342 seeded without renames); also named in non-test code in pkg/daemon
 pkg/networkd.ResetReloadDebtForTest	cross-package seam: called by tests in pkg/dataplane
 pkg/osident.SetPasswdPathForTest	called only from non-test code in pkg/authz (a seam that wraps it)
+pkg/ra.InstallFakeListenForTesting	cross-package seam: called by tests in pkg/daemon
 pkg/ra.SetClaimWaitTimeoutForTesting	cross-package seam: called by tests in pkg/daemon (#19904)
+pkg/ra.SetClockForTesting	cross-package seam: called by tests in pkg/daemon
+pkg/routing.NewManagerWithEphemeralNetlinkForTest	cross-package seam: called by tests in pkg/daemon (#19596)
+pkg/routing.NewManagerWithEphemeralRIBForTest	cross-package seam: called by tests in pkg/api, pkg/daemon (#19593, #19597)
 pkg/routing.NewManagerWithLinkAndTermOpsForTest	cross-package seam: called by tests in pkg/daemon; also named in non-test code in pkg/routing
 pkg/routing.NewManagerWithLinkOpsForTest	cross-package seam: called by tests in pkg/cli, pkg/cluster, pkg/daemon and 2 more; also named in non-test code in pkg/routing
 pkg/routing.NewManagerWithLinkTermAndRuleOpsForTest	cross-package seam: called by tests in pkg/daemon
 pkg/routing.NewManagerWithRouteListerForTest	cross-package seam: called by tests in pkg/cli, pkg/daemon, pkg/grpcapi
 pkg/routing.NewManagerWithRuleAndMainRoutesForTest	cross-package seam: called by tests in pkg/daemon (#19426)
 pkg/routing.NewManagerWithRuleOpsForTest	cross-package seam: called by tests in pkg/daemon
+pkg/routing.SetClusterNull0VerifierForTest	cross-package seam: called by tests in pkg/daemon, pkg/dataplane/userspace (#19081)
 pkg/routing.SetLearnedRouteListFnForTest	cross-package seam: called by tests in pkg/dataplane/userspace
 pkg/scheduler.(Scheduler).LatchRepublishForTesting	cross-package seam: called by tests in pkg/daemon
 pkg/scheduler.(Scheduler).SetTickIntervalForTesting	cross-package seam: called by tests in pkg/daemon
 pkg/upgrade.(SignalGuard).DeliverForTest	called by in-package tests only (exported as-is; #17342 seeded without renames)
+pkg/vrrp.(Manager).ConfigureBuildSeamsForTesting	cross-package seam: called by tests in pkg/api, pkg/cli, pkg/grpcapi (#19656)
 pkg/vrrp.(Manager).SeedInstanceForTesting	cross-package seam: called by tests in pkg/daemon
+pkg/vrrp.(Manager).SetTrackDownForTesting	cross-package seam: called by tests in pkg/api, pkg/cli, pkg/grpcapi (#19655)
 pkg/vrrp.SendGARPReservedModeForTesting	cross-package seam: called by tests in pkg/daemon
 pkg/vrrp.SetGARPSeamsForTesting	cross-package seam: called by tests in pkg/daemon
