@@ -271,39 +271,24 @@ func (s *SessionSync) handleBulkAck(conn net.Conn, payload []byte) bool {
 	epoch := binary.LittleEndian.Uint64(payload[:8])
 	stats := s.Stats()
 	slog.Info("cluster sync: bulk ack received", "epoch", epoch, "local", connLocalAddrString(conn), "remote", connRemoteAddrString(conn), "sessions_sent", stats.SessionsSent, "sessions_received", stats.SessionsReceived, "sessions_installed", stats.SessionsInstalled, "queue_len", len(s.sendCh), "queue_cap", cap(s.sendCh))
-	// #9508: load the capture BEFORE the pending epoch (barrierFence.pendingBulk).
+	// #9508/#20128: serialize pending-ack inspection/clear and retry-debt
+	// discharge under leaf pendingBulkAckMu with the sender's record/abort
+	// paths so an in-flight BulkAck(E1) can never race past or clear retry
+	// debt armed by a newer aborted bulk E2 > E1.
+	s.pendingBulkAckMu.Lock()
 	fenceCapture := s.fence.pendingBulk.Load()
 	pending := s.pendingBulkAckEpoch.Load()
-	// #9177 V053: `!=`, not `<`. The authority here is LOCAL --
-	// pendingBulkAckEpoch is set by our OWN send path under bulkSendMu
-	// (sync_bulk.go, record-then-send) BEFORE the BulkEnd write, so it is by
-	// construction the largest epoch this node has ever put on the wire. A
-	// conforming peer cannot echo a larger one, so a FUTURE epoch is not an
-	// ack for anything; accepting it cleared `pending`, latched
-	// bulkEverCompleted / outboundBulkAcked and fired OnBulkSyncAckReceived,
-	// releasing the #3912 failover gate on a bulk that never completed.
-	// Reachability is honest: this needs a non-conforming or compromised
-	// peer past the #5303 pre-auth admission. It is fixed because the
-	// comparator has no reason to be loose and the tightening costs one
-	// operator and no new input.
 	if pending == 0 || epoch != pending {
-		// #5272: a BulkAck with no matching pending outbound bulk (we
-		// never sent a bulk we are awaiting the ack for, or this ack is
-		// for a stale/older epoch) is spurious or replayed. Setting
-		// bulkEverCompleted / outboundBulkAcked and firing
-		// OnBulkSyncAckReceived would release the outbound-bulk safety
-		// gate (and suppress the #4090/#4360 stranded-bulk re-drive) with
-		// no real outbound transfer having been acknowledged. Ignore it.
-		// The gate is LOCAL pending-outbound state (recorded before we
-		// write the BulkEnd, #3912) — no wire field, no version bump — so
-		// a legacy peer's legitimate ack of our outbound bulk still
-		// completes.
+		s.pendingBulkAckMu.Unlock()
 		slog.Debug("cluster sync: ignoring BulkAck with no pending outbound bulk", "got", epoch, "pending", pending)
 		return false
 	}
 	owed := s.pendingBulkOwed.Load() // #9626: the debt this bulk was sent to pay
-	s.clearPendingBulkAck()
-	s.bulkAckRetryOwed.Store(false)
+	s.clearPendingBulkAckLocked()
+	if epoch >= s.bulkAckRetryOwedEpoch.Load() {
+		s.bulkAckRetryOwed.Store(false)
+	}
+	s.pendingBulkAckMu.Unlock()
 	s.bulkEverCompleted.Store(true)
 	// #4360: the peer acked OUR outbound bulk — record it on the
 	// outbound-only flag so a stranded outbound bulk can be re-driven on a

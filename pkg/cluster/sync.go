@@ -1738,7 +1738,15 @@ type SessionSync struct {
 	// re-arms it after a failed source/write attempt. A matching BulkAck
 	// (sync_conn_read.go) or storing a replacement pending bulk (sync_bulk.go)
 	// clears it; clearPendingBulkAck deliberately does not.
-	bulkAckRetryOwed atomic.Bool
+	// pendingBulkAckMu is a leaf mutex serializing transitions of
+	// (pendingBulkAckEpoch, pendingBulkAckSince, pendingBulkOwed,
+	// bulkAckRetryOwed, bulkAckRetryOwedEpoch) between the bulk sender and
+	// handleBulkAck so an in-flight BulkAck(E1) can never race past or wipe
+	// retry debt armed by a newer aborted bulk E2 > E1 (#20128). Never acquire
+	// any other lock while holding pendingBulkAckMu.
+	pendingBulkAckMu      sync.Mutex
+	bulkAckRetryOwed      atomic.Bool
+	bulkAckRetryOwedEpoch atomic.Uint64
 	// bulkRequestInFlight coalesces concurrent inbound syncMsgBulkRequest
 	// handlers; ordinary bulks still serialize through bulkSendMu.
 	bulkRequestInFlight atomic.Bool

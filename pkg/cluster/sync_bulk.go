@@ -478,7 +478,15 @@ func (s *SessionSync) bulkSyncWindow(walk *bulkWalk) error {
 		s.onStreamMoved(false)
 	}
 	if err != nil {
-		s.clearPendingBulkAck()
+		// #20128: BulkStart never crossed the wire, so the stale-install cut
+		// was not published; only preserve retry debt if we are clearing a
+		// previously pending bulk-ack epoch.
+		s.pendingBulkAckMu.Lock()
+		if s.pendingBulkAckEpoch.Load() != 0 {
+			s.armBulkAckRetryOwedLocked(epoch)
+		}
+		s.clearPendingBulkAckLocked()
+		s.pendingBulkAckMu.Unlock()
 		s.disconnectConn(conn, "bulk start write failed", err)
 		return err
 	}
@@ -502,6 +510,7 @@ func (s *SessionSync) bulkSyncWindow(walk *bulkWalk) error {
 	// Send owned v4 forward sessions.
 	fenced := false
 	fencedByIpsec := false
+	var writeErr error
 	err = walk.forEachV4(func(key dataplane.SessionKey, val dataplane.SessionValue) bool {
 		announced := s.installTableAnnouncedV4(key)
 		if !walk.stampedAtDecision {
@@ -532,11 +541,12 @@ func (s *SessionSync) bulkSyncWindow(walk *bulkWalk) error {
 		}
 		msg := s.encodeSessionV4PayloadForPeer(key, val)
 		s.writeMu.Lock()
-		err := s.writeFrameLocked(conn, syncMsgSessionV4, msg, nil)
+		werr := s.writeFrameLocked(conn, syncMsgSessionV4, msg, nil)
 		s.writeMu.Unlock()
-		if err != nil {
-			s.disconnectConn(conn, "bulk sync v4 session write failed", err)
-			slog.Warn("bulk sync v4 write error", "err", err)
+		if werr != nil {
+			writeErr = werr
+			s.disconnectConn(conn, "bulk sync v4 session write failed", werr)
+			slog.Warn("bulk sync v4 write error", "err", werr)
 			return false
 		}
 		count++
@@ -552,16 +562,19 @@ func (s *SessionSync) bulkSyncWindow(walk *bulkWalk) error {
 	if fenced {
 		if fencedByIpsec {
 			s.peerIncarnationState().bulkFencedForIpsecPeer.Store(true)
-			s.clearPendingBulkAck()
+			s.abortPostBulkStartLocked(epoch)
 			return fmt.Errorf("bulk sync v4: %w", errBulkFencedForIpsecPeer)
-		} else {
-			s.peerIncarnationState().bulkFencedForPeer.Store(true)
 		}
-		s.clearPendingBulkAck()
+		s.peerIncarnationState().bulkFencedForPeer.Store(true)
+		s.abortPostBulkStartLocked(epoch)
 		return fmt.Errorf("bulk sync v4: %w", errBulkFencedForPeer)
 	}
+	if writeErr != nil {
+		s.abortPostBulkStartLocked(epoch)
+		return fmt.Errorf("bulk sync v4 write: %w", writeErr)
+	}
 	if err != nil {
-		s.clearPendingBulkAck()
+		s.abortPostBulkStartLocked(epoch)
 		return fmt.Errorf("bulk sync v4 iterate: %w", err)
 	}
 	slog.Info("cluster sync: bulk sync iterated v4",
@@ -574,6 +587,7 @@ func (s *SessionSync) bulkSyncWindow(walk *bulkWalk) error {
 	slog.Info("cluster sync: bulk sync iterating v6", "epoch", epoch, "source", walk.source, "sessions", count, "skipped", walk.skipped)
 	fenced = false
 	fencedByIpsec = false
+	writeErr = nil
 	err = walk.forEachV6(func(key dataplane.SessionKeyV6, val dataplane.SessionValueV6) bool {
 		announced := s.installTableAnnouncedV6(key)
 		if !walk.stampedAtDecision {
@@ -597,11 +611,12 @@ func (s *SessionSync) bulkSyncWindow(walk *bulkWalk) error {
 		}
 		msg := s.encodeSessionV6PayloadForPeer(key, val)
 		s.writeMu.Lock()
-		err := s.writeFrameLocked(conn, syncMsgSessionV6, msg, nil)
+		werr := s.writeFrameLocked(conn, syncMsgSessionV6, msg, nil)
 		s.writeMu.Unlock()
-		if err != nil {
-			s.disconnectConn(conn, "bulk sync v6 session write failed", err)
-			slog.Warn("bulk sync v6 write error", "err", err)
+		if werr != nil {
+			writeErr = werr
+			s.disconnectConn(conn, "bulk sync v6 session write failed", werr)
+			slog.Warn("bulk sync v6 write error", "err", werr)
 			return false
 		}
 		count++
@@ -613,16 +628,19 @@ func (s *SessionSync) bulkSyncWindow(walk *bulkWalk) error {
 	if fenced {
 		if fencedByIpsec {
 			s.peerIncarnationState().bulkFencedForIpsecPeer.Store(true)
-			s.clearPendingBulkAck()
+			s.abortPostBulkStartLocked(epoch)
 			return fmt.Errorf("bulk sync v6: %w", errBulkFencedForIpsecPeer)
-		} else {
-			s.peerIncarnationState().bulkFencedForPeer.Store(true)
 		}
-		s.clearPendingBulkAck()
+		s.peerIncarnationState().bulkFencedForPeer.Store(true)
+		s.abortPostBulkStartLocked(epoch)
 		return fmt.Errorf("bulk sync v6: %w", errBulkFencedForPeer)
 	}
+	if writeErr != nil {
+		s.abortPostBulkStartLocked(epoch)
+		return fmt.Errorf("bulk sync v6 write: %w", writeErr)
+	}
 	if err != nil {
-		s.clearPendingBulkAck()
+		s.abortPostBulkStartLocked(epoch)
 		return fmt.Errorf("bulk sync v6 iterate: %w", err)
 	}
 	slog.Info("cluster sync: bulk sync iterated v6",
@@ -631,6 +649,13 @@ func (s *SessionSync) bulkSyncWindow(walk *bulkWalk) error {
 		"sessions", count,
 		"skipped", walk.skipped)
 	if walk.holdBulkStart && !s.waitQueuedFrameWatermark(walk.queuedFrameWatermark, walk.queuedFrameFailures) {
+		// #20128 / #10283: stamp retry debt for this aborted epoch without
+		// clobbering any prior pending ack epoch; handleBulkAck(E1) for an
+		// older E1 < epoch will leave bulkAckRetryOwed armed.
+		s.pendingBulkAckMu.Lock()
+		s.armBulkAckRetryOwedLocked(epoch)
+		s.pendingBulkAckMu.Unlock()
+		s.wakeSyncSweep()
 		return fmt.Errorf("bulk sync queued incremental watermark did not complete")
 	}
 	// #19346: for store-mirror walks read AFTER BulkStart, verify the sender
@@ -639,7 +664,7 @@ func (s *SessionSync) bulkSyncWindow(walk *bulkWalk) error {
 	// against an incomplete walk.
 	if walk.readsDuringWindow && walk.hasOwnerRGClaim {
 		if err := s.verifySenderClaimedRGsStillOwned(walk.ownerRGIDs, walk.ownerRGGens, walk.ownerRG0FromFallback); err != nil {
-			s.clearPendingBulkAck()
+			s.abortPostBulkStartLocked(epoch)
 			return fmt.Errorf("bulk sync aborted before BulkEnd: %w", err)
 		}
 	}
@@ -657,6 +682,8 @@ func (s *SessionSync) bulkSyncWindow(walk *bulkWalk) error {
 	// ever observe the pending epoch already in place.
 	// #9626: the debt stamp BEFORE the epoch, so an ack that observes the epoch
 	// also observes the generation this bulk pays.
+	// #20128: serialize with handleBulkAck under leaf pendingBulkAckMu.
+	s.pendingBulkAckMu.Lock()
 	s.pendingBulkOwed.Store(owed)
 	s.pendingBulkAckEpoch.Store(epoch)
 	s.fence.pendingBulk.Store(walk.fence) // #9508: AFTER the epoch; see barrierFence.pendingBulk
@@ -665,9 +692,13 @@ func (s *SessionSync) bulkSyncWindow(walk *bulkWalk) error {
 	// of D read as a younger ack (negative ages clamp to 0) and suppressed
 	// retries and fence re-primes for D + 35s.
 	s.pendingBulkAckSince.Store(s.nowMono())
-	// This new pending bulk now carries the retry obligation. Readiness remains
-	// blocked by its ack epoch rather than the separate retry latch.
-	s.bulkAckRetryOwed.Store(false)
+	// This new pending bulk now carries the retry obligation for all epochs
+	// up to epoch. Readiness remains blocked by its ack epoch rather than the
+	// separate retry latch.
+	if epoch >= s.bulkAckRetryOwedEpoch.Load() {
+		s.bulkAckRetryOwed.Store(false)
+	}
+	s.pendingBulkAckMu.Unlock()
 
 	// Send bulk end marker with matching epoch, plus this node's boot
 	// incarnation (#9174 V013). The payload grows 8 -> 24 bytes as a
@@ -689,7 +720,7 @@ func (s *SessionSync) bulkSyncWindow(walk *bulkWalk) error {
 	err = s.writeFrameLocked(conn, syncMsgBulkEnd, endPayload, nil)
 	s.writeMu.Unlock()
 	if err != nil {
-		s.clearPendingBulkAck()
+		s.abortPostBulkStartLocked(epoch)
 		s.disconnectConn(conn, "bulk end write failed", err)
 		return err
 	}
@@ -784,12 +815,35 @@ const BulkAckPendingRetryAfter = 35 * time.Second
 // disconnect and BulkAck paths may call this while holding s.mu or from a read
 // loop, so this helper intentionally remains lock-free.
 func (s *SessionSync) clearPendingBulkAck() {
+	s.pendingBulkAckMu.Lock()
+	s.clearPendingBulkAckLocked()
+	s.pendingBulkAckMu.Unlock()
+}
+
+func (s *SessionSync) clearPendingBulkAckLocked() {
 	s.pendingBulkAckEpoch.Store(0)
 	s.pendingBulkAckSince.Store(0)
 	s.pendingBulkOwed.Store(0)
-	// A caller handling a successful matching BulkAck or completing a replacement
-	// bulk clears bulkAckRetryOwed only after it has established equivalent
-	// pending state. Source/write failures must not erase retry readiness debt.
+}
+
+func (s *SessionSync) armBulkAckRetryOwedLocked(epoch uint64) {
+	if epoch > s.bulkAckRetryOwedEpoch.Load() {
+		s.bulkAckRetryOwedEpoch.Store(epoch)
+	}
+	s.bulkAckRetryOwed.Store(true)
+}
+
+// abortPostBulkStartLocked records retry debt for aborted epoch after
+// BulkStart crossed the wire (and after advanceSupersededInstallCut may have
+// discarded pre-snapshot queued installs) without completing BulkEnd (#20128).
+// Serialized under leaf pendingBulkAckMu so a concurrent BulkAck(E1) for an
+// older epoch E1 < epoch can never wipe this retry debt.
+func (s *SessionSync) abortPostBulkStartLocked(epoch uint64) {
+	s.pendingBulkAckMu.Lock()
+	s.armBulkAckRetryOwedLocked(epoch)
+	s.clearPendingBulkAckLocked()
+	s.pendingBulkAckMu.Unlock()
+	s.wakeSyncSweep()
 }
 
 // armColdPrimeLocked records a cold-prime obligation under a NEW generation
