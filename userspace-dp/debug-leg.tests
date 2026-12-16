@@ -2754,6 +2754,7 @@ xpf-userspace-dp	afxdp::types::session_index::o1_backfill_19305_tests::multi_own
 xpf-userspace-dp	afxdp::types::session_index::o1_backfill_19305_tests::pinned_front_ha_burst_close_is_strictly_o1_worst_case_19305
 xpf-userspace-dp	afxdp::types::session_index::o1_backfill_19305_tests::re_enqueue_after_dequeue_preserves_fifo_order_19305
 xpf-userspace-dp	afxdp::types::session_index::o1_backfill_19305_tests::reset_to_owner_purges_obsolete_queued_claims_in_o1_19305
+xpf-userspace-dp	afxdp::types::session_index::o1_backfill_19305_tests::wire_forget_backfills_queued_claims_and_unblocks_new_aliases_20094
 xpf-userspace-dp	afxdp::types::session_index::rt_flow_close_claims_19068_tests::rt_flow_close_claims_bounded_ring_eviction_19068
 xpf-userspace-dp	afxdp::types::session_index::rt_flow_close_claims_19068_tests::rt_flow_close_claims_concurrent_single_winner_19068
 xpf-userspace-dp	afxdp::types::session_index::rt_flow_close_claims_19068_tests::rt_flow_close_claims_dedup_and_zero_passthrough_19068

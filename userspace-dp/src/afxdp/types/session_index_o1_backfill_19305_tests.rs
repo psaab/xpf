@@ -238,22 +238,26 @@ fn forget_and_remember_do_not_scan_unrecorded_queue_19305() {
         "forget(absent) must be O(1); got hashes={hashes} eqs={eqs}"
     );
 
-    // 3. `forget` on a recorded alias frees one alias slot without running
-    // backfill, leaving `!saturated() && unrecorded_len() > 0`.
+    // 3. #20094: `forget` on a recorded alias frees one alias slot and
+    // immediately backfills one queued claim in O(1) (no stranded queue).
     let (_, hashes, eqs) = measure_key_work(|| {
         idx.forget(&pairs[0].0);
     });
-    assert_eq!(idx.len(), cap - 1);
-    assert!(!idx.saturated());
-    assert_eq!(idx.unrecorded_len(), cap - 1);
+    assert_eq!(idx.len(), cap);
+    assert!(idx.saturated());
+    assert_eq!(idx.unrecorded_len(), cap - 2);
     assert!(
         hashes <= 64 && eqs <= 64,
-        "forget(recorded) must be O(1); got hashes={hashes} eqs={eqs}"
+        "forget(recorded) with O(1) backfill must stay O(1); got hashes={hashes} eqs={eqs}"
     );
 
-    // 4. `observe` of a brand-new alias while `!saturated() && unrecorded > 0`
-    // must check per-key queued membership in O(1) (no `unrecorded.iter().any`)
+    // 4. Directly open one alias slot without backfill to exercise `remember()`'s
+    // defensive `!saturated() && unrecorded > 0` branch: a brand-new alias must
+    // check per-key queued membership in O(1) (no `unrecorded.iter().any`)
     // and queue the newcomer behind waiting claims instead of stealing capacity.
+    assert!(idx.aliases.remove(&pairs[1].0).is_some());
+    assert_eq!(idx.len(), cap - 1);
+    assert!(!idx.saturated());
     let newcomer_alias = session_key_19305(9, 2);
     let newcomer_owner = session_key_19305(10, 2);
     let (_, hashes, eqs) = measure_key_work(|| {
@@ -264,7 +268,7 @@ fn forget_and_remember_do_not_scan_unrecorded_queue_19305() {
         cap - 1,
         "new alias must not steal capacity while queued claims wait"
     );
-    assert_eq!(idx.unrecorded_len(), cap);
+    assert_eq!(idx.unrecorded_len(), cap - 1);
     assert!(!idx.is_unique_for(&newcomer_alias, &newcomer_owner));
     assert!(
         hashes <= 64 && eqs <= 64,
@@ -279,7 +283,7 @@ fn forget_and_remember_do_not_scan_unrecorded_queue_19305() {
         idx.observe(pairs[tail_queued].0.clone(), pairs[tail_queued].1.clone());
     });
     assert_eq!(idx.len(), cap);
-    assert_eq!(idx.unrecorded_len(), cap - 1);
+    assert_eq!(idx.unrecorded_len(), cap - 2);
     assert!(
         hashes <= 64 && eqs <= 64,
         "remember() queued-alias tail exception must be O(1); got hashes={hashes} eqs={eqs}"
@@ -324,25 +328,72 @@ fn re_enqueue_after_dequeue_preserves_fifo_order_19305() {
     idx.forget_owner(&fill[1].0, &fill[1].1);
     assert_eq!(idx.len(), cap);
     assert_eq!(idx.unrecorded_len(), 1);
-
-    // Black-box check: `forget(B)` does NOT trigger backfill. If B was
-    // properly backfilled into `aliases`, forgetting B drops `aliases.len()`
-    // to `cap - 1` (`!saturated()`) while leaving A still queued (len == 1).
-    idx.forget(&b_a);
-    assert_eq!(
-        idx.len(),
-        cap - 1,
+    assert!(
+        !idx.is_queued_unrecorded(&b_a) && idx.is_queued_unrecorded(&a_a),
         "B must have been backfilled ahead of re-enqueued A"
     );
-    assert!(!idx.saturated());
-    assert_eq!(idx.unrecorded_len(), 1);
-    assert!(!idx.is_unique_for(&a_a, &a_o));
 
-    // Free one more fill slot -> A backfills and resolves uniquely.
+    // #20094: `forget(B)` frees B's slot and immediately backfills A (no stranded queue).
+    idx.forget(&b_a);
+    assert_eq!(idx.len(), cap);
+    assert_eq!(idx.unrecorded_len(), 0);
+    assert!(!idx.is_queued_unrecorded(&a_a));
+
+    // Free one more fill slot -> index drops below saturation and X/A resolve uniquely.
     idx.forget_owner(&fill[2].0, &fill[2].1);
+    assert!(!idx.saturated());
     assert_eq!(idx.unrecorded_len(), 0);
     assert!(idx.is_unique_for(&x_a, &x_o));
     assert!(idx.is_unique_for(&a_a, &a_o));
+    assert!(!idx.is_unique_for(&b_a, &b_o));
+}
+
+#[test]
+fn wire_forget_backfills_queued_claims_and_unblocks_new_aliases_20094() {
+    let cap = SharedNatAmbiguityIndex::MAX_KEYS;
+    let mut idx = SharedNatAmbiguityIndex::default();
+    let mut fill = Vec::with_capacity(cap);
+    for i in 0..cap as u32 {
+        let alias = session_key_19305(21, i);
+        let owner = session_key_19305(22, i);
+        idx.observe(alias.clone(), owner.clone());
+        fill.push((alias, owner));
+    }
+    assert!(idx.saturated());
+
+    // While saturated, observe two overflow wire aliases.
+    let (sat_a1, sat_o1) = (session_key_19305(23, 1), session_key_19305(24, 1));
+    let (sat_a2, sat_o2) = (session_key_19305(23, 2), session_key_19305(24, 2));
+    idx.observe(sat_a1.clone(), sat_o1.clone());
+    idx.observe(sat_a2.clone(), sat_o2.clone());
+    assert_eq!(idx.unrecorded_len(), 2);
+
+    // Wire-side retirement calls `forget` (not `forget_owner`). Retiring 4 fill
+    // entries must backfill BOTH saturated-era aliases and leave spare room
+    // below saturation with an empty unrecorded queue.
+    idx.forget(&fill[0].0);
+    idx.forget(&fill[1].0);
+    idx.forget(&fill[2].0);
+    idx.forget(&fill[3].0);
+    assert!(!idx.saturated());
+    assert_eq!(idx.len(), cap - 2);
+    assert_eq!(
+        idx.unrecorded_len(),
+        0,
+        "#20094: wire forget must drain queued claims once capacity is free"
+    );
+    assert!(idx.is_unique_for(&sat_a1, &sat_o1));
+    assert!(idx.is_unique_for(&sat_a2, &sat_o2));
+
+    // A brand-new post-saturation SNAT wire alias must record immediately and
+    // resolve uniquely on first observe (never stranded behind a dead queue).
+    let (fresh_a, fresh_o) = (session_key_19305(25, 1), session_key_19305(26, 1));
+    idx.observe(fresh_a.clone(), fresh_o.clone());
+    assert!(!idx.saturated());
+    assert!(
+        idx.is_unique_for(&fresh_a, &fresh_o),
+        "#20094: post-saturation new wire alias must be uniquely resolvable immediately"
+    );
 }
 
 #[test]
@@ -404,9 +455,10 @@ fn reset_to_owner_purges_obsolete_queued_claims_in_o1_19305() {
     assert!(!idx.is_unique_for(&target_alias, &old_owner_2));
 
     // Also test non-saturated `reset_to_owner` when queued claims still wait:
-    // re-saturate, queue a competing owner for `target_alias_2`, drop 1 slot via
-    // `forget`, then call `reset_to_owner` and confirm it installs directly and
-    // purges the queued competing owner in O(1).
+    // re-saturate, queue a competing owner for `target_alias_2`, open 1 alias
+    // slot directly (since #20094 `forget` now backfills automatically), then
+    // call `reset_to_owner` and confirm it installs directly, purges the queued
+    // competing owner in O(1), and drains cleanly when remaining entries forget.
     let target_alias_2 = session_key_19305(11, 2);
     let stale_owner = session_key_19305(12, 4);
     let fresh_survivor = session_key_19305(12, 5);
@@ -416,7 +468,7 @@ fn reset_to_owner_purges_obsolete_queued_claims_in_o1_19305() {
     assert!(idx.saturated());
     idx.observe(target_alias_2.clone(), stale_owner.clone());
     assert!(idx.unrecorded_len() >= 1);
-    idx.forget(&session_key_19305(15, 0));
+    assert!(idx.aliases.remove(&session_key_19305(15, 0)).is_some());
     assert!(!idx.saturated());
     let queued_mid = idx.unrecorded_len();
     let (_, hashes, eqs) = measure_key_work(|| {
@@ -424,8 +476,13 @@ fn reset_to_owner_purges_obsolete_queued_claims_in_o1_19305() {
     });
     assert_eq!(idx.unrecorded_len(), queued_mid - 1);
     assert!(hashes <= 64 && eqs <= 64);
-    idx.forget(&session_key_19305(15, 1));
+    // Drain the remaining queued claims plus 1 extra slot via `forget` (#20094).
+    let drain_count = idx.unrecorded_len() + 1;
+    for i in 0..drain_count as u32 {
+        idx.forget(&session_key_19305(13, 4 + i));
+    }
     assert!(!idx.saturated());
+    assert_eq!(idx.unrecorded_len(), 0);
     assert!(idx.is_unique_for(&target_alias_2, &fresh_survivor));
     assert!(!idx.is_unique_for(&target_alias_2, &stale_owner));
 }

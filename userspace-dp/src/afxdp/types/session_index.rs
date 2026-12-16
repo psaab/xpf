@@ -562,16 +562,27 @@ impl SharedNatAmbiguityIndex {
                 self.aliases.insert(key, Some(owner));
             }
         }
+        // #20094: if capacity remains below saturation while queued claims wait,
+        // backfill immediately so new wire claims are never stranded behind them.
+        self.backfill_unrecorded();
     }
 
-    /// #14383: drop the record for `key` entirely. Used when a removal
-    /// leaves no surviving owner for the alias.
+    /// #14383 / #20094: drop the record for `key` entirely. Used when a removal
+    /// leaves no surviving owner for the alias. Backfills queued live claims in
+    /// O(1) per freed slot so wire-alias retirements never leave an unsaturated
+    /// index stranded behind unserviced queued claims.
     pub(in crate::afxdp) fn forget(&mut self, key: &SessionKey) {
         self.aliases.remove(key);
         self.owners.remove(key);
         // #16564/#19305: queued claims for a forgotten alias are dead;
         // unlink directly via `unrecorded_by_key` without scanning the FIFO.
         self.remove_all_unrecorded_for_key(key);
+        self.backfill_unrecorded();
+    }
+
+    #[cfg(test)]
+    pub(in crate::afxdp) fn is_queued_unrecorded(&self, key: &SessionKey) -> bool {
+        self.unrecorded_by_key.contains_key(key)
     }
 
     pub(in crate::afxdp) fn unique_owner(&self, key: &SessionKey) -> Option<&SessionKey> {
