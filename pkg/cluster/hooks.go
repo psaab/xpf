@@ -125,6 +125,17 @@ func (m *Manager) SetHeartbeatVRFDeviceFunc(fn func(controlIface string) string)
 	m.hbVRFDeviceFn = fn
 }
 
+// SetHeartbeatControlKernelNameFunc registers the live authored-ref -> Linux
+// kernel netdev resolver (cfg.ResolveKernelIfName) used by the
+// duplicate-identity watcher (#20542) so VLAN-tagged control units
+// (<base>.<vlan>) and device-map aliases resolve to the exact netdev that
+// holds the heartbeat address. Runs without m.mu held.
+func (m *Manager) SetHeartbeatControlKernelNameFunc(fn func(controlIface string) string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.hbControlKernelNameFn = fn
+}
+
 // SetRGForwardingFunc registers the callback that reports a redundancy group's
 // DATAPLANE-side state (applied rg_active and VRRP mastership) for
 // `show chassis cluster status`.

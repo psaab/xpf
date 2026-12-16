@@ -2005,6 +2005,13 @@ func (d *Daemon) startClusterComms(ctx context.Context) {
 				d.noteClusterTransportBinding(commsGen, device)
 				return device
 			})
+			d.cluster.SetHeartbeatControlKernelNameFunc(func(controlIface string) string {
+				var activeCfg *config.Config
+				if d.store != nil {
+					activeCfg = d.store.ActiveConfig()
+				}
+				return resolveClusterKernelIfName(activeCfg, controlIface)
+			})
 		}
 		d.clusterCommsMu.Unlock()
 	}

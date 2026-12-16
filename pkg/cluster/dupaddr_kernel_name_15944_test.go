@@ -44,10 +44,14 @@ func TestDuplicateIdentityBroadcastAddrResolvesKernelName15944(t *testing.T) {
 		}
 	}
 
-	// Unit-suffixed VLAN spelling: the control address lives on the
-	// parent device, so the unit netdev suffix is stripped.
-	if got := duplicateIdentityKernelName("ge-0/0/1.100"); got != "ge-0-0-1" {
-		t.Fatalf("duplicateIdentityKernelName(ge-0/0/1.100) = %q, want ge-0-0-1", got)
+	// Non-zero VLAN-tagged unit spelling: the control address lives on the
+	// VLAN netdev (<base>.<vlan>), so the suffix is preserved (#20542).
+	if got := duplicateIdentityKernelName("ge-0/0/1.100"); got != "ge-0-0-1.100" {
+		t.Fatalf("duplicateIdentityKernelName(ge-0/0/1.100) = %q, want ge-0-0-1.100", got)
+	}
+	// Untagged unit 0 with leading zeros collapses to parent.
+	if got := duplicateIdentityKernelName("ge-0/0/1.00"); got != "ge-0-0-1" {
+		t.Fatalf("duplicateIdentityKernelName(ge-0/0/1.00) = %q, want ge-0-0-1", got)
 	}
 	// Non-numeric dotted names are not unit refs and pass through.
 	if got := duplicateIdentityKernelName("vrf-mgmt"); got != "vrf-mgmt" {

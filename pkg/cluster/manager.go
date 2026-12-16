@@ -739,13 +739,14 @@ type Manager struct {
 	// Noise_NNpsk0 proves only peer acceptance, not peer signing choice), so
 	// an unrefreshable stale ID from a prior connection or prior key epoch
 	// never locks out Step-5 finalize in fabric-transport mode.
-	syncPeerControlKeyID string
-	hbInterval           time.Duration
-	hbThreshold          int
-	hbLocalAddr          string // last StartHeartbeat localAddr (for restart)
-	hbPeerAddr           string // last StartHeartbeat peerAddr (for restart)
-	hbVRFDevice          string // last StartHeartbeat vrfDevice (for status/direct callers)
-	hbVRFDeviceFn        func(controlIface string) string
+	syncPeerControlKeyID  string
+	hbInterval            time.Duration
+	hbThreshold           int
+	hbLocalAddr           string // last StartHeartbeat localAddr (for restart)
+	hbPeerAddr            string // last StartHeartbeat peerAddr (for restart)
+	hbVRFDevice           string // last StartHeartbeat vrfDevice (for status/direct callers)
+	hbVRFDeviceFn         func(controlIface string) string
+	hbControlKernelNameFn func(controlIface string) string
 	// hbControlIface is the control INTERFACE this heartbeat was started on
 	// (#8987). Recorded alongside the other StartHeartbeat args so a restart
 	// carries it unchanged and it can never describe a different heartbeat than

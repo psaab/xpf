@@ -37,12 +37,21 @@ var interfaceAddrsByName = func(kernelName string) ([]net.Addr, error) {
 // the authored spelling verbatim never matched, degrading heartbeat /
 // sync address selection to the fallback. A nil cfg (tests, hand-built
 // callers) resolves with LinuxIfName only.
-var clusterInterfaceAddrsByName = func(cfg *config.Config, ifname string) ([]net.Addr, error) {
-	kernelName := config.LinuxIfName(ifname)
+// resolveClusterKernelIfName resolves an AUTHORED Junos interface ref
+// (e.g. "ge-0/0/0.0", "ge-0/0/0.100", or a device-map-aliased spelling) to
+// its Linux kernel ifname via cfg.ResolveKernelIfName, falling back to
+// LinuxIfName when cfg is nil (#15944 / #20542). Shared by heartbeat/sync
+// address selection and the duplicate-identity watcher so VLAN-tagged control
+// units and aliases always resolve to the same kernel netdev.
+func resolveClusterKernelIfName(cfg *config.Config, ifname string) string {
 	if cfg != nil {
-		kernelName = cfg.ResolveKernelIfName(ifname)
+		return cfg.ResolveKernelIfName(ifname)
 	}
-	return interfaceAddrsByName(kernelName)
+	return config.LinuxIfName(ifname)
+}
+
+var clusterInterfaceAddrsByName = func(cfg *config.Config, ifname string) ([]net.Addr, error) {
+	return interfaceAddrsByName(resolveClusterKernelIfName(cfg, ifname))
 }
 
 func resolveInterfaceAddr(cfg *config.Config, ifname, fallback string) string {

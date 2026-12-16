@@ -81,28 +81,23 @@ var duplicateIdentityInterfaceByName = func(kernelName string) ([]net.Addr, erro
 	return iface.Addrs()
 }
 
-// duplicateIdentityKernelName maps an AUTHORED Junos control-interface
-// ref to its Linux kernel ifname. #15944 H23-02: the watcher previously
-// passed the authored spelling ("ge-0/0/0.0", a unit-suffixed or
-// device-map-aliased name) verbatim to net.InterfaceByName, which
-// expects the kernel name ("ge-0-0-0"), so the lookup failed and the
-// duplicate-identity beacon silently never started. The daemon
-// resolves heartbeat addresses through cfg.ResolveKernelIfName before
-// StartHeartbeat, so the kernel name is what normally arrives here;
-// this translation (LinuxIfName plus unit-suffix stripping to the
-// physical device, which is where the control address lives) covers
-// authored spellings that reach the watcher directly. An
-// already-kernel name passes through unchanged.
+// duplicateIdentityKernelName maps an authored or partially-resolved control
+// interface ref to its Linux kernel ifname (#15944 / #20542). Slashed Junos
+// names are translated via LinuxIfName and untagged unit 0 (".0" / ".00") is
+// stripped to the parent device, while non-zero VLAN sub-interface suffixes
+// (e.g. "ge-0-0-0.100") are preserved because tagged control addresses live on
+// the VLAN netdev. When the daemon wires SetHeartbeatControlKernelNameFunc
+// (cfg.ResolveKernelIfName), unit-to-vlan-id mappings and device-map aliases
+// are resolved before this fallback normalization runs.
 func duplicateIdentityKernelName(iface string) string {
 	name := iface
 	if strings.Contains(name, "/") {
 		name = config.LinuxIfName(name)
 	}
 	if i := strings.LastIndexByte(name, '.'); i > 0 {
-		// A dotted suffix on a physical device names a unit/VLAN
-		// netdev ("ge-0-0-0.0" is not one); the control address is
-		// assigned to the parent device the unit rides on.
-		if _, err := strconv.Atoi(name[i+1:]); err == nil {
+		// Strip only untagged unit 0 (e.g. "ge-0-0-0.0" -> "ge-0-0-0");
+		// preserve non-zero VLAN netdevs ("ge-0-0-0.100", #20542).
+		if unit, err := strconv.Atoi(name[i+1:]); err == nil && unit == 0 {
 			name = name[:i]
 		}
 	}
@@ -110,14 +105,18 @@ func duplicateIdentityKernelName(iface string) string {
 }
 
 // duplicateIdentityBroadcastAddr derives the IPv4 subnet broadcast for a local
-// address assigned to iface. Prefix lengths /31 and /32 have no host broadcast
-// and cannot carry this detector's beacon.
+// address assigned to iface (normalizing authored refs via
+// duplicateIdentityKernelName). Prefix lengths /31 and /32 have no host
+// broadcast and cannot carry this detector's beacon.
 func duplicateIdentityBroadcastAddr(iface string, localIP net.IP) (*net.UDPAddr, error) {
+	return duplicateIdentityBroadcastAddrOnKernel(duplicateIdentityKernelName(iface), localIP)
+}
+
+func duplicateIdentityBroadcastAddrOnKernel(kernelName string, localIP net.IP) (*net.UDPAddr, error) {
 	local4 := localIP.To4()
 	if local4 == nil {
 		return nil, fmt.Errorf("control-link address %s is not IPv4", localIP)
 	}
-	kernelName := duplicateIdentityKernelName(iface)
 	addrs, err := duplicateIdentityInterfaceByName(kernelName)
 	if err != nil {
 		return nil, fmt.Errorf("control interface %s: %w", kernelName, err)
@@ -342,7 +341,22 @@ func prepareDuplicateIdentityWatcher(mgr *Manager, iface, localAddr, vrfDevice s
 			"iface", iface)
 		return nil
 	}
-	broadcast, err := duplicateIdentityBroadcastAddr(iface, net.ParseIP(localAddr))
+	mgr.mu.RLock()
+	kernelNameFn := mgr.hbControlKernelNameFn
+	mgr.mu.RUnlock()
+	var broadcast *net.UDPAddr
+	var err error
+	if kernelNameFn != nil {
+		if resolved := kernelNameFn(iface); resolved != "" {
+			// Trust the config-resolved kernel netdev verbatim (preserving
+			// declared dotted names and VLAN netdevs without suffix stripping).
+			broadcast, err = duplicateIdentityBroadcastAddrOnKernel(resolved, net.ParseIP(localAddr))
+		} else {
+			broadcast, err = duplicateIdentityBroadcastAddr(iface, net.ParseIP(localAddr))
+		}
+	} else {
+		broadcast, err = duplicateIdentityBroadcastAddr(iface, net.ParseIP(localAddr))
+	}
 	if err != nil {
 		reason := "no usable IPv4 broadcast address"
 		if net.ParseIP(localAddr).To4() == nil {
