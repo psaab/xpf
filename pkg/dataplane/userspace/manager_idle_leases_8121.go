@@ -1,6 +1,7 @@
 package userspace
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -8,6 +9,18 @@ import (
 	"sync/atomic"
 	"time"
 )
+
+// idleLeaseImportChunkBudgetBytes20199 caps the serialized byte size of one
+// `import_idle_leases` control request (#20199). Half the 64 MiB control cap
+// mirrors Rust's LEASE_EXPORT_PAGE_BUDGET so a full 16 MiB binary cluster sync
+// frame whose JSON expansion exceeds 64 MiB is split into additive chunks
+// instead of failing pre-dial.
+const idleLeaseImportChunkBudgetBytes20199 = MaxControlRequestBytes / 2
+
+// idleLeaseImportChunkBudget is production-equal to
+// idleLeaseImportChunkBudgetBytes20199; unit tests in package userspace may
+// temporarily lower it to test multi-chunk splitting without multi-MiB frames.
+var idleLeaseImportChunkBudget = idleLeaseImportChunkBudgetBytes20199
 
 // ErrPersistentNatLeaseScopeProtocolIncompatible means the helper has not
 // proved that it understands the persistent-lease routing scope and
@@ -400,13 +413,7 @@ func (m *Manager) ImportPersistentNatLeaseBatch(batch PersistentNatLeaseBatch) e
 	if err := m.ensurePersistentNatLeasePermissionProtocolLocked(); err != nil {
 		return err
 	}
-	_, err := m.requestDetailedLocked(ControlRequest{
-		Type:                     "import_idle_leases",
-		SuppressStatus:           true,
-		IdleLeases:               batch.Leases,
-		ClearGenerationValidated: true,
-	})
-	return err
+	return m.sendImportIdleLeasesChunkedLocked(batch.Leases, true)
 }
 
 // prunePersistentNatLocalClearFencesLocked drops fences that have reached
@@ -454,12 +461,92 @@ func (m *Manager) importIdleLeasesLocked(leases []IdleLeaseWire) error {
 	if err := m.ensurePersistentNatLeasePermissionProtocolLocked(); err != nil {
 		return err
 	}
-	_, err := m.requestDetailedLocked(ControlRequest{
-		Type:           "import_idle_leases",
-		SuppressStatus: true,
-		IdleLeases:     leases,
-	})
-	return err
+	return m.sendImportIdleLeasesChunkedLocked(leases, false)
+}
+
+// splitIdleLeaseImportChunks20199 partitions leases into contiguous slices
+// whose JSON ControlRequest fits within budget (never exceeding
+// MaxControlRequestBytes). Because `import_idle_leases` is strictly additive
+// on the helper side (clears happen via a separate verb before the chunks),
+// splitting preserves generation-barrier semantics and reconstructs the entire
+// batch without dropping leases (#20199).
+func splitIdleLeaseImportChunks20199(leases []IdleLeaseWire, clearGenValidated bool, budget int) ([][]IdleLeaseWire, error) {
+	if len(leases) == 0 {
+		return nil, nil
+	}
+	if budget <= 0 || budget > MaxControlRequestBytes {
+		budget = MaxControlRequestBytes
+	}
+	// Envelope overhead for ControlRequest without leases, plus `"idle_leases":[]`
+	// and a small margin for trailing newline / framing.
+	baseReq := ControlRequest{
+		Type:                     "import_idle_leases",
+		SuppressStatus:           true,
+		ClearGenerationValidated: clearGenValidated,
+	}
+	envBody, err := marshalControlRequest(&baseReq)
+	if err != nil {
+		return nil, fmt.Errorf("marshal import_idle_leases envelope: %w", err)
+	}
+	const listKeyOverhead = len(`,"idle_leases":[]`) + 32
+	envBytes := len(envBody) + listKeyOverhead
+
+	var chunks [][]IdleLeaseWire
+	start := 0
+	curBytes := envBytes
+	for i := range leases {
+		item, err := json.Marshal(&leases[i])
+		if err != nil {
+			return nil, fmt.Errorf("marshal idle lease %d: %w", i, err)
+		}
+		itemBytes := len(item)
+		if envBytes+itemBytes > MaxControlRequestBytes {
+			return nil, &knownUnsentError{
+				msg: fmt.Sprintf(
+					"single idle lease record %d is %d bytes (envelope %d), exceeding control cap %d",
+					i, itemBytes, envBytes, MaxControlRequestBytes),
+				cause: errControlRequestTooLarge,
+			}
+		}
+		addBytes := itemBytes
+		if i > start {
+			addBytes++ // JSON array comma separator
+		}
+		if i > start && curBytes+addBytes > budget {
+			chunks = append(chunks, leases[start:i])
+			start = i
+			curBytes = envBytes + itemBytes
+			continue
+		}
+		curBytes += addBytes
+	}
+	if start < len(leases) {
+		chunks = append(chunks, leases[start:])
+	}
+	return chunks, nil
+}
+
+func (m *Manager) sendImportIdleLeasesChunkedLocked(leases []IdleLeaseWire, clearGenValidated bool) error {
+	chunks, err := splitIdleLeaseImportChunks20199(leases, clearGenValidated, idleLeaseImportChunkBudget)
+	if err != nil {
+		slog.Warn("userspace: failed to chunk persistent-NAT idle lease import",
+			"leases", len(leases), "err", err)
+		return err
+	}
+	for idx, chunk := range chunks {
+		if _, err := m.requestDetailedLocked(ControlRequest{
+			Type:                     "import_idle_leases",
+			SuppressStatus:           true,
+			IdleLeases:               chunk,
+			ClearGenerationValidated: clearGenValidated,
+		}); err != nil {
+			slog.Warn("userspace: persistent-NAT idle lease import chunk failed",
+				"chunk", idx+1, "chunks", len(chunks), "chunk_leases", len(chunk),
+				"total_leases", len(leases), "err", err)
+			return err
+		}
+	}
+	return nil
 }
 
 // ExportPersistentLeaseDisplay returns every persistent-NAT lease this node
