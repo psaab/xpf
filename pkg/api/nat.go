@@ -516,6 +516,19 @@ func (s *Server) natPoolStatsHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) natRuleStatsHandler(w http.ResponseWriter, r *http.Request) {
+	// #20185: this endpoint serves source NAT rules only. Reject unsupported
+	// ?type= / ?nat_type= selectors instead of silently serving source rules
+	// under a destination selector.
+	sel := r.URL.Query().Get("type")
+	if sel == "" {
+		sel = r.URL.Query().Get("nat_type")
+	}
+	if sel != "" && sel != "source" {
+		writeError(w, http.StatusBadRequest,
+			fmt.Sprintf("unsupported NAT rule type %q: use source (or GET /api/v1/security/nat/destination for destination NAT)", sel))
+		return
+	}
+
 	cfg := s.store.ActiveConfig()
 	if cfg == nil {
 		writeOK(w, []NATRuleStatsInfo{})

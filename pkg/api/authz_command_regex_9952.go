@@ -321,12 +321,13 @@ var restBGPCommands15076 = map[string]string{
 }
 
 // restNATRuleCommands15076 maps the NAT rules selector to the command
-// gRPC charges for GetNATRuleStats. The REST handler always serves
-// source rules; `type`/`nat_type` are not handler inputs, so a
-// destination (or unknown) selector names a different command than the
-// one served and must be charged as that command — denying under a
-// destination deny and refusing under a source-only allow — rather
-// than silently receiving the source charge (#15076).
+// gRPC charges for GetNATRuleStats. The REST handler serves source NAT
+// rules only and rejects non-source `type`/`nat_type` selectors with
+// 400 (#20185); for restricted classes the gate charges both the
+// selected command (#15076, denying under a destination deny or
+// source-only allow) and `show security nat source rule` whenever the
+// selector differs (#20185, denying under a source deny or
+// destination-only allow).
 var restNATRuleCommands15076 = map[string]string{
 	"":            "show security nat source rule",
 	"source":      "show security nat source rule",
@@ -433,7 +434,18 @@ func (s *Server) authorizeRESTCommand(r *http.Request, cfg *config.Config, p aut
 				"request has no canonical command to evaluate, so the restriction cannot be "+
 				"applied to it", class)
 		}
-		return evaluateRESTForms9952(rules, class, cmd, route, r, cfg)
+		if err := evaluateRESTForms9952(rules, class, cmd, route, r, cfg); err != nil {
+			return err
+		}
+		// #20185: GET /api/v1/security/nat/rules only serves source NAT rules;
+		// charging a caller-selected destination command alone would let a
+		// class denied source NAT rules (or allowed only destination NAT) pass
+		// the gate via ?type=destination. Always also charge the served source
+		// command (including ?rule_set= forms) whenever cmd differs.
+		if route == "GET /api/v1/security/nat/rules" && cmd != "show security nat source rule" {
+			return evaluateRESTForms9952(rules, class, "show security nat source rule", route, r, cfg)
+		}
+		return nil
 	}
 
 	cmd, mapped := restRouteCommand[route]
