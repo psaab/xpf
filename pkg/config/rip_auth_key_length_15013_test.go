@@ -148,11 +148,115 @@ func TestValidateRIPAuthKeyLength15013(t *testing.T) {
 	if err := ValidateRIPAuthKeyLength(""); err == nil {
 		t.Error("empty key accepted by validator")
 	}
-	// Rune count, not bytes: 16 multi-byte runes (32 bytes) is legal.
-	if err := ValidateRIPAuthKeyLength(strings.Repeat("é", 16)); err != nil {
-		t.Errorf("16-rune key rejected: %v", err)
+	// Byte count, not runes (#20116): ripd checks strlen(password) <= 16.
+	// 8 two-byte UTF-8 runes (16 bytes) is legal; 9 runes (18 bytes) is rejected.
+	if err := ValidateRIPAuthKeyLength(strings.Repeat("é", 8)); err != nil {
+		t.Errorf("16-byte multibyte key rejected: %v", err)
 	}
-	if err := ValidateRIPAuthKeyLength(strings.Repeat("é", 17)); err == nil {
-		t.Error("17-rune key accepted by validator")
+	if err := ValidateRIPAuthKeyLength(strings.Repeat("é", 9)); err == nil {
+		t.Error("18-byte multibyte key (9 runes) accepted by validator")
+	} else if !strings.Contains(err.Error(), "18 bytes") {
+		t.Errorf("multibyte rejection should name bytes, got: %v", err)
 	}
+	// Valid Junos $9$ blob (34 encoded chars -> 10 plaintext bytes) is accepted (#20116).
+	if err := ValidateRIPAuthKeyLength(junos9Blob15051); err != nil {
+		t.Errorf("valid $9$ RIP key (10-byte plaintext) rejected by validator: %v", err)
+	}
+}
+
+// TestRIPAuthKeyJunos9AndMultibyteBytes_20116 verifies that SchemaValidate
+// and strict CompileConfig measure decoded bytes: valid Junos $9$ RIP keys
+// whose plaintext is <=16 bytes commit cleanly, while >16-byte multibyte keys
+// (e.g. 9 'é' runes = 18 UTF-8 bytes) are rejected by both gates and warned
+// on lenient load.
+func TestRIPAuthKeyJunos9AndMultibyteBytes_20116(t *testing.T) {
+	t.Run("valid_junos9_commits_global_and_vrf", func(t *testing.T) {
+		for _, lines := range [][]string{
+			{
+				"set protocols rip authentication-type md5",
+				"set protocols rip authentication-key \"" + junos9Blob15051 + "\"",
+				"set protocols rip neighbor ge-0/0/1",
+			},
+			{
+				"set routing-instances VRF-A instance-type vrf",
+				"set routing-instances VRF-A protocols rip authentication-type md5",
+				"set routing-instances VRF-A protocols rip authentication-key \"" + junos9Blob15051 + "\"",
+				"set routing-instances VRF-A protocols rip neighbor ge-0/0/1",
+			},
+		} {
+			tree := flatTreeFromSets(t, lines...)
+			if err := SchemaValidate(tree); err != nil {
+				t.Fatalf("SchemaValidate rejected valid $9$ RIP key: %v", err)
+			}
+			cfg, err := CompileConfig(tree)
+			if err != nil {
+				t.Fatalf("CompileConfig rejected valid $9$ RIP key: %v", err)
+			}
+			var got string
+			if cfg.Protocols.RIP != nil {
+				got = cfg.Protocols.RIP.AuthKey.Reveal()
+			} else if len(cfg.RoutingInstances) > 0 && cfg.RoutingInstances[0].RIP != nil {
+				got = cfg.RoutingInstances[0].RIP.AuthKey.Reveal()
+			}
+			if got != junos9Plain15051 {
+				t.Fatalf("decoded RIP AuthKey = %q, want %q", got, junos9Plain15051)
+			}
+		}
+	})
+
+	t.Run("multibyte_18_bytes_rejected_strict_and_schema", func(t *testing.T) {
+		key18 := strings.Repeat("é", 9) // 9 runes, 18 UTF-8 bytes
+		tree := flatTreeFromSets(t,
+			"set protocols rip authentication-type md5",
+			`set protocols rip authentication-key "`+key18+`"`,
+			"set protocols rip neighbor ge-0/0/1",
+		)
+		if err := SchemaValidate(tree); err == nil || !strings.Contains(err.Error(), "18 bytes") {
+			t.Fatalf("SchemaValidate: got err=%v, want 18-byte rejection", err)
+		}
+		if _, err := CompileConfig(tree); err == nil || !strings.Contains(err.Error(), "18 bytes") {
+			t.Fatalf("CompileConfig: got err=%v, want 18-byte rejection", err)
+		}
+		cfg, err := CompileConfigLenient(tree)
+		if err != nil {
+			t.Fatalf("CompileConfigLenient rejected: %v", err)
+		}
+		var warned bool
+		for _, w := range cfg.Warnings {
+			if strings.Contains(w, "18 bytes") && strings.Contains(w, "16-byte") {
+				warned = true
+			}
+		}
+		if !warned {
+			t.Fatalf("expected 18-byte warning on lenient compile, got %v", cfg.Warnings)
+		}
+	})
+
+	t.Run("overlong_junos9_17_decoded_bytes_rejected_strict_and_schema", func(t *testing.T) {
+		blob17 := encodeJunos9ForTest19296(t, strings.Repeat("a", 17))
+		tree := flatTreeFromSets(t,
+			"set protocols rip authentication-type md5",
+			`set protocols rip authentication-key "`+blob17+`"`,
+			"set protocols rip neighbor ge-0/0/1",
+		)
+		if err := SchemaValidate(tree); err == nil || !strings.Contains(err.Error(), "17 bytes") {
+			t.Fatalf("SchemaValidate: got err=%v, want 17-byte rejection", err)
+		}
+		if _, err := CompileConfig(tree); err == nil || !strings.Contains(err.Error(), "17 bytes") {
+			t.Fatalf("CompileConfig: got err=%v, want 17-byte rejection", err)
+		}
+		cfg, err := CompileConfigLenient(tree)
+		if err != nil {
+			t.Fatalf("CompileConfigLenient rejected: %v", err)
+		}
+		var warned bool
+		for _, w := range cfg.Warnings {
+			if strings.Contains(w, "17 bytes") && strings.Contains(w, "16-byte") {
+				warned = true
+			}
+		}
+		if !warned {
+			t.Fatalf("expected 17-byte warning on lenient compile, got %v", cfg.Warnings)
+		}
+	})
 }

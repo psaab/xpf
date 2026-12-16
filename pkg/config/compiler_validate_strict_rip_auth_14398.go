@@ -42,48 +42,51 @@ import (
 // non-convergence and RIP stayed down on enrolled interfaces.
 // Strict rejects >16; lenient warns (#1960) and the renderer omits
 // RIP enrollment for an over-long key rather than emitting a line
-// ripd will reject forever. The bound is in characters (runes),
-// matching the operator-visible length FRR counts.
+// ripd will reject forever. The bound is in decoded bytes (#20116),
+// matching FRR ripd's strlen(password) > 16 check and the OSPF/BGP/IS-IS
+// byte-length helpers (#17680, #19296).
 const MaxRIPAuthKeyLen = 16
 
 // ValidateRIPAuthKeyLength is the setSchema typed-leaf validator for
 // `protocols rip authentication-key` (shared by the global and
 // routing-instance copies via schemaProtocols). It rejects an empty
-// value and any key longer than MaxRIPAuthKeyLen characters. The
-// compiled gate validateRIPAuthKeyLengthStrict below is the backstop
-// for values that bypass SchemaValidate (programmatic trees,
-// tolerant loads downgraded to warnings).
+// value and any key whose post-`$9$`-decode byte length exceeds
+// MaxRIPAuthKeyLen bytes. The compiled gate
+// validateRIPAuthKeyLengthStrict below is the backstop for values that
+// bypass SchemaValidate (programmatic trees, tolerant loads downgraded
+// to warnings).
 func ValidateRIPAuthKeyLength(raw string) error {
 	if raw == "" {
-		return fmt.Errorf("missing RIP authentication key (expected 1..%d characters)", MaxRIPAuthKeyLen)
+		return fmt.Errorf("missing RIP authentication key (expected 1..%d bytes)", MaxRIPAuthKeyLen)
 	}
-	if n := len([]rune(raw)); n > MaxRIPAuthKeyLen {
-		return fmt.Errorf("RIP authentication key is %d characters, exceeding the %d-character maximum "+
+	if n := keyByteLength19296(raw); n > MaxRIPAuthKeyLen {
+		return fmt.Errorf("RIP authentication key is %d bytes, exceeding the %d-byte maximum "+
 			"accepted by FRR ripd (ip rip authentication string); a longer key is rejected on every "+
-			"frr-reload and RIP never comes up — shorten the key to at most %d characters (#15013)",
+			"frr-reload and RIP never comes up — shorten the key to at most %d bytes (#15013)",
 			n, MaxRIPAuthKeyLen, MaxRIPAuthKeyLen)
 	}
 	return validateFRRAuthKeyNotIPv619496("RIP authentication-key", raw)
 }
 
 // validateRIPAuthKeyLengthStrict rejects a compiled RIP key longer
-// than MaxRIPAuthKeyLen, globally and per routing instance. Strict
-// returns an error; lenient appends a warning and logs (never the
-// key itself — only its length) so a persisted config still boots
+// than MaxRIPAuthKeyLen bytes, globally and per routing instance.
+// Honors Secret provenance so Junos9Decoded keys are never double-decoded
+// and lenient-retained Junos9Undecodable blobs are skipped here (#20116).
+// Strict returns an error; lenient appends a warning and logs (never the
+// key itself — only its byte length) so a persisted config still boots
 // while pkg/frr withholds RIP enrollment for the over-long key.
 func validateRIPAuthKeyLengthStrict(cfg *Config, lenient bool) ([]string, error) {
 	if cfg == nil {
 		return nil, nil
 	}
 	var warnings []string
-	report := func(scope string, rip *RIPConfig) error {
-		n := len([]rune(rip.AuthKey.Reveal()))
-		msg := fmt.Sprintf("%s: `authentication-key` is %d characters, exceeding the %d-character maximum "+
+	report := func(scope string, n int) error {
+		msg := fmt.Sprintf("%s: `authentication-key` is %d bytes, exceeding the %d-byte maximum "+
 			"accepted by FRR ripd (ip rip authentication string); ripd rejects the rendered line on every "+
 			"frr-reload, so the reload never converges and RIP stays down. Shorten the key to at most %d "+
-			"characters (#15013)", scope, n, MaxRIPAuthKeyLen, MaxRIPAuthKeyLen)
+			"bytes (#15013)", scope, n, MaxRIPAuthKeyLen, MaxRIPAuthKeyLen)
 		if lenient {
-			slog.Warn("config: rip authentication-key exceeds the FRR 16-character maximum; RIP will not be enrolled for this key",
+			slog.Warn("config: rip authentication-key exceeds the FRR 16-byte maximum; RIP will not be enrolled for this key",
 				"scope", scope, "key_len", n, "max", MaxRIPAuthKeyLen, "issue", "#15013")
 			warnings = append(warnings, msg)
 			return nil
@@ -91,13 +94,14 @@ func validateRIPAuthKeyLengthStrict(cfg *Config, lenient bool) ([]string, error)
 		return fmt.Errorf("%s", msg)
 	}
 	check := func(scope string, rip *RIPConfig) error {
-		if rip == nil || rip.AuthKey.Reveal() == "" {
+		if rip == nil {
 			return nil
 		}
-		if len([]rune(rip.AuthKey.Reveal())) <= MaxRIPAuthKeyLen {
+		n, ok := compiledKeyByteLength19296(rip.AuthKey)
+		if !ok || n <= MaxRIPAuthKeyLen {
 			return nil
 		}
-		return report(scope, rip)
+		return report(scope, n)
 	}
 	if err := check("protocols rip", cfg.Protocols.RIP); err != nil {
 		return warnings, err

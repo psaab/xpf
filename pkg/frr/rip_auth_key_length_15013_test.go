@@ -85,3 +85,27 @@ func TestRIPOverlongKeyDoesNotEnrollVRF15013(t *testing.T) {
 		t.Errorf("16-char VRF RIP key no longer enrolls:\n%s", got)
 	}
 }
+
+// TestRIPMultibyteOver16BytesDoesNotEnroll_20116 verifies that the FRR RIP
+// render belt counts UTF-8 bytes rather than runes: a 9-rune (18-byte) key
+// is withheld fail-closed while an 8-rune (16-byte) key enrolls normally.
+func TestRIPMultibyteOver16BytesDoesNotEnroll_20116(t *testing.T) {
+	m := New()
+	key18 := strings.Repeat("é", 9) // 9 runes, 18 bytes
+	rip := &config.RIPConfig{
+		AuthType:   "md5",
+		AuthKey:    config.NewSecret(key18),
+		Interfaces: []string{"trust0"},
+	}
+	got := m.generateProtocols(nil, nil, nil, rip, nil, "", 0, nil, nil)
+	if strings.Contains(got, "network trust0") || strings.Contains(got, "ip rip authentication") || strings.Contains(got, "router rip") {
+		t.Fatalf("18-byte multibyte RIP key enrolled trust0:\n%s", got)
+	}
+
+	key16 := strings.Repeat("é", 8) // 8 runes, 16 bytes
+	rip.AuthKey = config.NewSecret(key16)
+	got = m.generateProtocols(nil, nil, nil, rip, nil, "", 0, nil, nil)
+	if !strings.Contains(got, " network trust0\n") || !strings.Contains(got, " ip rip authentication string "+key16+"\n") {
+		t.Errorf("16-byte multibyte RIP key failed to enroll:\n%s", got)
+	}
+}

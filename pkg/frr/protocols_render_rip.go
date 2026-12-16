@@ -62,19 +62,19 @@ func (m *Manager) renderRIP16125(b *strings.Builder, rip *config.RIPConfig, vrfS
 			ripAuthTok14977, ripAuthTokOK14977 = authTokenOrOmit("rip", &rip.AuthKey)
 		}
 		ripUnrecognized14977 := rip.AuthKey.Reveal() != "" && config.AuthTypeUnrecognized(rip.AuthType)
-		// #15013 (A12-01): an over-long key (>16 characters) is
-		// rejected by ripd on EVERY frr-reload, so emitting it would
-		// brick the reload forever. Fail closed exactly like the
-		// unrenderable-token arm: omit RIP enrollment entirely
+		// #15013 (A12-01), #20116: an over-long key (>16 bytes) is
+		// rejected by ripd (strlen(password) > 16) on EVERY frr-reload,
+		// so emitting it would brick the reload forever. Fail closed
+		// exactly like the unrenderable-token arm: omit RIP enrollment entirely.
 		ripResolvedKey15990, ripResolvedOK15990 := "", true
 		if rip.AuthKey.Reveal() != "" {
 			ripResolvedKey15990, ripResolvedOK15990 = resolvedAuthSecret(&rip.AuthKey)
 		}
-		ripKeyTooLong15013 := rip.AuthKey.Reveal() != "" && ripResolvedOK15990 && len([]rune(ripResolvedKey15990)) > config.MaxRIPAuthKeyLen
+		ripKeyTooLong15013 := rip.AuthKey.Reveal() != "" && ripResolvedOK15990 && len(ripResolvedKey15990) > config.MaxRIPAuthKeyLen
 		if ripKeyTooLong15013 {
-			slog.Warn("frr: rip authentication-key exceeds the 16-character maximum accepted by ripd; "+
+			slog.Warn("frr: rip authentication-key exceeds the 16-byte maximum accepted by ripd; "+
 				"NOT enrolling any interface in RIP rather than rendering a line ripd rejects on every reload (#15013)",
-				"key_len", len([]rune(ripResolvedKey15990)), "max", config.MaxRIPAuthKeyLen)
+				"key_len", len(ripResolvedKey15990), "max", config.MaxRIPAuthKeyLen)
 		}
 		ripFailClosed14977 := ripKeylessAuth14398 || !ripAuthTokOK14977 || ripUnrecognized14977 || ripKeyTooLong15013
 		if !ripAuthTokOK14977 {
