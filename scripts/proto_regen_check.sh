@@ -9,7 +9,7 @@
 # .github/workflows/test.yml proto job); never as a local prerequisite.
 #
 # Pins (keep in sync with proto/README.md):
-#   protoc             v3.21.12  (release zip, no `go install` path exists)
+#   protoc             libprotoc 3.21.12 (GitHub release v21.12 zip, no `go install` path exists)
 #   protoc-gen-go      v1.36.11  (== go.mod google.golang.org/protobuf)
 #   protoc-gen-go-grpc v1.6.1    (grpc/cmd/protoc-gen-go-grpc submodule)
 # Plugins are `go install`ed at the pinned versions above (network in
@@ -23,6 +23,10 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT"
 
 PROTOC_VERSION=3.21.12
+# Upstream protobuf dropped the leading "3." from GitHub release tags/assets
+# starting at v21.x while `protoc --version` still prints `libprotoc 3.21.12`
+# (#20246).
+PROTOC_RELEASE=21.12
 # #16477: the pinned parent does not exist on a clean CI runner; the
 # mkdir -p below only creates it when the parent chain is creatable.
 SCRATCH=${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-proto-regen.$$
@@ -39,8 +43,8 @@ elif command -v protoc >/dev/null 2>&1 && [ "$(protoc --version)" = "libprotoc $
 	protoc_bin=$(command -v protoc)
 else
 	case "$(uname -s)-$(uname -m)" in
-	Linux-x86_64) asset=protoc-$PROTOC_VERSION-linux-x86_64.zip ;;
-	Linux-aarch64) asset=protoc-$PROTOC_VERSION-linux-aarch_64.zip ;;
+	Linux-x86_64) asset=protoc-$PROTOC_RELEASE-linux-x86_64.zip ;;
+	Linux-aarch64) asset=protoc-$PROTOC_RELEASE-linux-aarch_64.zip ;;
 	*) echo "proto-regen-check: no pinned protoc asset for $(uname -s)-$(uname -m); set PROTOC" >&2; exit 2 ;;
 	esac
 	if ! command -v curl >/dev/null 2>&1 || ! command -v unzip >/dev/null 2>&1; then
@@ -48,7 +52,7 @@ else
 		exit 2
 	fi
 	curl -fsSL -o "$SCRATCH/protoc.zip" \
-		"https://github.com/protocolbuffers/protobuf/releases/download/v$PROTOC_VERSION/$asset"
+		"https://github.com/protocolbuffers/protobuf/releases/download/v$PROTOC_RELEASE/$asset"
 	unzip -q -o "$SCRATCH/protoc.zip" -d "$SCRATCH/protoc-dist"
 	protoc_bin=$SCRATCH/protoc-dist/bin/protoc
 fi
