@@ -603,7 +603,9 @@ func (s *Server) showText(ctx context.Context, req *pb.ShowTextRequest) (*pb.Sho
 
 	case "ntp":
 		// #1043 Phase 7: case body extracted to server_show_system.go
-		s.showNTP(ctx, &buf)
+		if err := s.showNTP(ctx, &buf); err != nil {
+			return nil, err
+		}
 
 	case "system-syslog":
 		// #1043 Phase 7: case body extracted to server_show_system.go

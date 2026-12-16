@@ -20,6 +20,7 @@ package grpcapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -387,18 +388,22 @@ func (s *Server) showSystemServices(ctx context.Context, buf *strings.Builder) {
 	}
 }
 
+// ntpExecCombinedOutput is the limited exec helper used by showNTP so tests
+// can observe fallback short-circuiting on errDiagBusy (#20465).
+var ntpExecCombinedOutput = combinedOutputTimeout
+
 // showNTP renders configured NTP servers and chronyc/ntpq tracking. The
 // handler ctx is plumbed in (#1805) so the NTP execs are bounded by the
 // request lifetime in addition to the per-exec timeout.
-func (s *Server) showNTP(ctx context.Context, buf *strings.Builder) {
+func (s *Server) showNTP(ctx context.Context, buf *strings.Builder) error {
 	cfg := s.store.ActiveConfig()
 	if cfg == nil {
 		fmt.Fprintln(buf, "No active configuration")
-		return
+		return nil
 	}
 	if len(cfg.System.NTPServers) == 0 {
 		fmt.Fprintln(buf, "No NTP servers configured")
-		return
+		return nil
 	}
 	fmt.Fprintln(buf, "NTP servers:")
 	for _, server := range cfg.System.NTPServers {
@@ -414,16 +419,32 @@ func (s *Server) showNTP(ctx context.Context, buf *strings.Builder) {
 	// (40s on the chronyc success path). That is deliberate — each
 	// step only runs because the previous binary failed, and the
 	// request ctx still cancels the whole chain on client disconnect.
-	if out, err := combinedOutputTimeout(ctx, "chronyc", "tracking"); err == nil {
+	// #20465: propagate errDiagBusy through diagExecError (ResourceExhausted)
+	// immediately at every limited call instead of treating admission refusal
+	// as a binary failure and silently returning bare config with no sync state.
+	if out, err := ntpExecCombinedOutput(ctx, "chronyc", "tracking"); err == nil {
 		writeChronyTracking(buf, termsafe.SanitizeBlockForDisplay(string(out)))
-		if src, err := combinedOutputTimeout(ctx, "chronyc", "-n", "sources"); err == nil {
+		if src, err := ntpExecCombinedOutput(ctx, "chronyc", "-n", "sources"); err == nil {
 			fmt.Fprintf(buf, "\nNTP sources:\n%s", termsafe.SanitizeBlockForDisplay(string(src)))
+		} else if errors.Is(err, errDiagBusy) {
+			return diagExecError("chronyc sources", err)
 		}
-	} else if out, err := combinedOutputTimeout(ctx, "ntpq", "-pn"); err == nil {
-		fmt.Fprintf(buf, "\nNTP peers:\n%s\n", termsafe.SanitizeBlockForDisplay(string(out)))
-	} else if out, err := combinedOutputTimeout(ctx, "timedatectl", "show", "--property=NTPSynchronized", "--value"); err == nil {
-		fmt.Fprintf(buf, "\nNTP synchronized: %s\n", termsafe.SanitizeForDisplay(strings.TrimSpace(string(out))))
+		return nil
+	} else if errors.Is(err, errDiagBusy) {
+		return diagExecError("chronyc tracking", err)
 	}
+	if out, err := ntpExecCombinedOutput(ctx, "ntpq", "-pn"); err == nil {
+		fmt.Fprintf(buf, "\nNTP peers:\n%s\n", termsafe.SanitizeBlockForDisplay(string(out)))
+		return nil
+	} else if errors.Is(err, errDiagBusy) {
+		return diagExecError("ntpq", err)
+	}
+	if out, err := ntpExecCombinedOutput(ctx, "timedatectl", "show", "--property=NTPSynchronized", "--value"); err == nil {
+		fmt.Fprintf(buf, "\nNTP synchronized: %s\n", termsafe.SanitizeForDisplay(strings.TrimSpace(string(out))))
+	} else if errors.Is(err, errDiagBusy) {
+		return diagExecError("timedatectl", err)
+	}
+	return nil
 }
 
 // showSystemSyslog renders configured syslog hosts/files/users.
