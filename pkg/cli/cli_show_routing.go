@@ -342,6 +342,42 @@ func (c *CLI) showRouteDetail() error {
 	return nil
 }
 
+// configuredProtocolVRFs inspects the active configuration and returns whether
+// the default instance should be queried/cleared plus the sorted list of
+// non-forwarding routing instances that configure BGP (forBGP=true) or OSPF
+// (forBGP=false). When no active config exists or neither default nor any VRF
+// configures the protocol, includeDefault stays true so direct FRR queries
+// keep their historical behavior (#20553).
+func (c *CLI) configuredProtocolVRFs(forBGP bool) (includeDefault bool, vrfs []string) {
+	if c == nil || c.store == nil {
+		return true, nil
+	}
+	cfg := c.store.ActiveConfig()
+	if cfg == nil {
+		return true, nil
+	}
+	if forBGP {
+		includeDefault = cfg.Protocols.BGP != nil
+	} else {
+		includeDefault = cfg.Protocols.OSPF != nil
+	}
+	seen := make(map[string]bool)
+	for _, ri := range cfg.RoutingInstances {
+		if ri == nil || ri.Name == "" || ri.InstanceType == "forwarding" || seen[ri.Name] {
+			continue
+		}
+		if (forBGP && ri.BGP != nil) || (!forBGP && ri.OSPF != nil) {
+			seen[ri.Name] = true
+			vrfs = append(vrfs, ri.Name)
+		}
+	}
+	sort.Strings(vrfs)
+	if !includeDefault && len(vrfs) == 0 {
+		includeDefault = true
+	}
+	return includeDefault, vrfs
+}
+
 func (c *CLI) showOSPF(args []string) error {
 	if c.frr == nil {
 		fmt.Println("FRR manager not available")
@@ -363,20 +399,65 @@ func (c *CLI) showOSPF(args []string) error {
 			fmt.Print(termsafe.SanitizeBlockForDisplay(output))
 			return nil
 		}
-		neighbors, err := c.frr.GetOSPFNeighbors(context.Background())
-		if err != nil {
-			return fmt.Errorf("OSPF neighbors: %w", err)
+		includeDefault, ospfVRFs := c.configuredProtocolVRFs(false)
+		var neighbors []frr.OSPFNeighbor
+		var queryErrs []string
+		if includeDefault {
+			n, err := c.frr.GetOSPFNeighbors(context.Background())
+			if err != nil {
+				queryErrs = append(queryErrs, fmt.Sprintf("default: %v", err))
+			} else {
+				neighbors = append(neighbors, n...)
+			}
+		}
+		for _, vrf := range ospfVRFs {
+			n, err := c.frr.GetOSPFNeighborsVRF(context.Background(), vrf)
+			if err != nil {
+				queryErrs = append(queryErrs, fmt.Sprintf("%s: %v", vrf, err))
+				continue
+			}
+			neighbors = append(neighbors, n...)
 		}
 		if len(neighbors) == 0 {
+			if len(queryErrs) > 0 {
+				return fmt.Errorf("OSPF neighbors: %s", strings.Join(queryErrs, "; "))
+			}
 			fmt.Println("No OSPF neighbors")
 			return nil
 		}
-		fmt.Printf("  %-18s %-10s %-16s %-18s %s\n",
-			"Neighbor ID", "Priority", "State", "Address", "Interface")
-		for _, n := range neighbors {
+		showInstance := len(ospfVRFs) > 0
+		if !showInstance {
+			for _, n := range neighbors {
+				if n.Instance != "" {
+					showInstance = true
+					break
+				}
+			}
+		}
+		if showInstance {
+			fmt.Printf("  %-18s %-14s %-10s %-16s %-18s %s\n",
+				"Neighbor ID", "Instance", "Priority", "State", "Address", "Interface")
+			for _, n := range neighbors {
+				inst := n.Instance
+				if inst == "" {
+					inst = "default"
+				}
+				fmt.Printf("  %-18s %-14s %-10s %-16s %-18s %s\n",
+					termsafe.SanitizeRowForDisplay(
+						n.NeighborID, inst, n.Priority, n.State, n.Address, n.Interface)...)
+			}
+		} else {
 			fmt.Printf("  %-18s %-10s %-16s %-18s %s\n",
-				termsafe.SanitizeRowForDisplay(
-					n.NeighborID, n.Priority, n.State, n.Address, n.Interface)...)
+				"Neighbor ID", "Priority", "State", "Address", "Interface")
+			for _, n := range neighbors {
+				fmt.Printf("  %-18s %-10s %-16s %-18s %s\n",
+					termsafe.SanitizeRowForDisplay(
+						n.NeighborID, n.Priority, n.State, n.Address, n.Interface)...)
+			}
+		}
+		if len(queryErrs) > 0 {
+			fmt.Printf("warning: partial OSPF neighbor display (%s)\n",
+				termsafe.SanitizeForDisplay(strings.Join(queryErrs, "; ")))
 		}
 		return nil
 
@@ -440,18 +521,61 @@ func (c *CLI) showBGP(args []string) error {
 		return nil
 
 	case "routes":
-		routes, err := c.frr.GetBGPRoutes(context.Background())
-		if err != nil {
-			return fmt.Errorf("BGP routes: %w", err)
+		includeDefault, bgpVRFs := c.configuredProtocolVRFs(true)
+		var routes []frr.BGPRoute
+		var queryErrs []string
+		if includeDefault {
+			r, err := c.frr.GetBGPRoutes(context.Background())
+			if err != nil {
+				queryErrs = append(queryErrs, fmt.Sprintf("default: %v", err))
+			} else {
+				routes = append(routes, r...)
+			}
+		}
+		for _, vrf := range bgpVRFs {
+			r, err := c.frr.GetBGPRoutesVRF(context.Background(), vrf)
+			if err != nil {
+				queryErrs = append(queryErrs, fmt.Sprintf("%s: %v", vrf, err))
+				continue
+			}
+			routes = append(routes, r...)
 		}
 		if len(routes) == 0 {
+			if len(queryErrs) > 0 {
+				return fmt.Errorf("BGP routes: %s", strings.Join(queryErrs, "; "))
+			}
 			fmt.Println("No BGP routes")
 			return nil
 		}
-		fmt.Printf("  %-24s %-20s %s\n", "Network", "Next-hop", "Path")
-		for _, r := range routes {
-			fmt.Printf("  %-24s %-20s %s\n",
-				termsafe.SanitizeRowForDisplay(r.Network, r.NextHop, r.Path)...)
+		showInstance := len(bgpVRFs) > 0
+		if !showInstance {
+			for _, r := range routes {
+				if r.Instance != "" {
+					showInstance = true
+					break
+				}
+			}
+		}
+		if showInstance {
+			fmt.Printf("  %-14s %-24s %-20s %s\n", "Instance", "Network", "Next-hop", "Path")
+			for _, r := range routes {
+				inst := r.Instance
+				if inst == "" {
+					inst = "default"
+				}
+				fmt.Printf("  %-14s %-24s %-20s %s\n",
+					termsafe.SanitizeRowForDisplay(inst, r.Network, r.NextHop, r.Path)...)
+			}
+		} else {
+			fmt.Printf("  %-24s %-20s %s\n", "Network", "Next-hop", "Path")
+			for _, r := range routes {
+				fmt.Printf("  %-24s %-20s %s\n",
+					termsafe.SanitizeRowForDisplay(r.Network, r.NextHop, r.Path)...)
+			}
+		}
+		if len(queryErrs) > 0 {
+			fmt.Printf("warning: partial BGP route display (%s)\n",
+				termsafe.SanitizeForDisplay(strings.Join(queryErrs, "; ")))
 		}
 		return nil
 

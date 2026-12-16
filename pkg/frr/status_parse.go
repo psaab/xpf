@@ -151,6 +151,17 @@ func routingInstanceName(vrfName string) string {
 	return strings.TrimPrefix(vrfName, "vrf-")
 }
 
+// authoredInstanceName normalizes a caller-supplied bare routing-instance name
+// without stripping a literal "vrf-" prefix (#16664, #20553): instances named
+// "vrf-mgmt" or "vrf-a" keep their exact authored identity rather than
+// collapsing into "mgmt" or "a".
+func authoredInstanceName(vrf string) string {
+	if vrf == "" || vrf == "default" {
+		return ""
+	}
+	return vrf
+}
+
 func vrfShowCommand(vrf, base, suffix string) (string, error) {
 	if vrf == "" {
 		return base + " " + suffix, nil
@@ -254,6 +265,7 @@ type OSPFNeighbor struct {
 	State      string
 	Address    string
 	Interface  string
+	Instance   string
 }
 
 // GetOSPFNeighbors queries FRR for OSPF neighbor state.
@@ -271,7 +283,11 @@ func (m *Manager) GetOSPFNeighborsVRF(ctx context.Context, vrf string) ([]OSPFNe
 	if err != nil {
 		return nil, err
 	}
+	if warn := vtyshWarningLine(output); warn != "" {
+		return nil, fmt.Errorf("%s: %s", command, warn)
+	}
 
+	inst := authoredInstanceName(vrf)
 	var neighbors []OSPFNeighbor
 	lines := strings.Split(output, "\n")
 	for _, line := range lines {
@@ -287,6 +303,7 @@ func (m *Manager) GetOSPFNeighborsVRF(ctx context.Context, vrf string) ([]OSPFNe
 			NeighborID: fields[0],
 			Priority:   fields[1],
 			State:      fields[2],
+			Instance:   inst,
 		}
 		if len(fields) >= 5 {
 			n.Address = fields[len(fields)-2]
@@ -581,10 +598,11 @@ func bgpAFILabel(key string) string {
 
 // BGPRoute represents a BGP route.
 type BGPRoute struct {
-	Network string
-	NextHop string
-	Metric  string
-	Path    string
+	Network  string
+	NextHop  string
+	Metric   string
+	Path     string
+	Instance string
 }
 
 // MaxBGPRoutes is the shared production route-count ceiling for BGP diagnostics.
@@ -612,7 +630,7 @@ func parseBGPRouteLine(line string) (BGPRoute, bool) {
 		return BGPRoute{}, false
 	}
 	fields := strings.Fields(line)
-	if len(fields) < 3 {
+	if len(fields) < 3 || fields[0] == "Network" {
 		return BGPRoute{}, false
 	}
 	r := BGPRoute{
@@ -625,18 +643,35 @@ func parseBGPRouteLine(line string) (BGPRoute, bool) {
 	return r, true
 }
 
-// GetBGPRoutes queries FRR for BGP routes and returns them as a slice. It
-// buffers the entire table and remains for the local CLI; REST and gRPC use
-// StreamBGPRoutes so large tables are not materialized in their handlers.
+// GetBGPRoutes queries FRR for default-VRF BGP routes and returns them as a
+// slice. It buffers the entire table and remains for the local CLI; REST and
+// gRPC use StreamBGPRoutes so large tables are not materialized in their
+// handlers.
 func (m *Manager) GetBGPRoutes(ctx context.Context) ([]BGPRoute, error) {
-	output, err := m.vtysh(ctx, bgpRoutesCommand)
+	return m.GetBGPRoutesVRF(ctx, "")
+}
+
+// GetBGPRoutesVRF queries FRR for IPv4 unicast BGP routes in one routing
+// instance ("" = default VRF, non-empty = bare routing-instance name
+// normalized to FRR's "vrf-<name>") and stamps Instance on each route (#20553).
+func (m *Manager) GetBGPRoutesVRF(ctx context.Context, vrf string) ([]BGPRoute, error) {
+	command, err := vrfShowCommand(vrf, "show bgp", "ipv4 unicast")
 	if err != nil {
 		return nil, err
 	}
+	output, err := m.vtysh(ctx, command)
+	if err != nil {
+		return nil, err
+	}
+	if warn := vtyshWarningLine(output); warn != "" {
+		return nil, fmt.Errorf("%s: %s", command, warn)
+	}
 
+	inst := authoredInstanceName(vrf)
 	var routes []BGPRoute
 	for _, line := range strings.Split(output, "\n") {
 		if r, ok := parseBGPRouteLine(line); ok {
+			r.Instance = inst
 			routes = append(routes, r)
 		}
 	}

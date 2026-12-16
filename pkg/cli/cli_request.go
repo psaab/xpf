@@ -150,15 +150,20 @@ func (c *CLI) handleRequestProtocols(args []string) error {
 		if c.frr == nil {
 			return fmt.Errorf("FRR manager not available")
 		}
-		output, err := c.frr.ExecVtysh(context.Background(), "clear bgp * soft")
-		if err != nil {
-			return fmt.Errorf("clear BGP: %w", err)
-		}
-		if output != "" {
+		includeDefault, bgpVRFs := c.configuredProtocolVRFs(true)
+		res, err := c.frr.ClearBGPSoft(context.Background(), includeDefault, bgpVRFs)
+		if res.Output != "" {
 			// #6468 D2: see the OSPF clear above — same guard, same reason.
-			fmt.Print(termsafe.SanitizeBlockForDisplay(output))
+			fmt.Print(termsafe.SanitizeBlockForDisplay(res.Output))
 		}
-		fmt.Println("BGP sessions cleared (soft reset)")
+		if err != nil {
+			return err
+		}
+		if len(res.Cleared) == 1 && res.Cleared[0] == "default" {
+			fmt.Println("BGP sessions cleared (soft reset)")
+		} else {
+			fmt.Printf("BGP sessions cleared (soft reset: %s)\n", strings.Join(res.Cleared, ", "))
+		}
 		return nil
 	default:
 		return fmt.Errorf("unknown request protocols target: %s", args[0])
