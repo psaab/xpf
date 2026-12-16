@@ -463,15 +463,26 @@ func TestEVPNLocalMACExportHAStandbyGatingAndDemotion19809(t *testing.T) {
 	exp.mu.Unlock()
 
 	// 1. Standby node MUST NOT poll dataplane or mutate kernel FDB.
+	// The first standby pass performs a one-time read-only target check for
+	// crash-orphaned rows on dedicated ports (#20421); steady-state standby
+	// passes perform zero kernel calls.
 	if err := exp.ExportOnce(context.Background()); err != nil {
 		t.Fatalf("standby ExportOnce: %v", err)
 	}
-	if backend.programCalls != 0 || backend.withdrawCall != 0 || backend.resolveCalls != 0 || backend.listCalls != 0 {
-		t.Fatalf("standby node touched kernel FDB: prog=%d withdraw=%d resolve=%d list=%d",
-			backend.programCalls, backend.withdrawCall, backend.resolveCalls, backend.listCalls)
+	if backend.programCalls != 0 || backend.withdrawCall != 0 || backend.listCalls != 0 {
+		t.Fatalf("standby node mutated kernel FDB: prog=%d withdraw=%d list=%d",
+			backend.programCalls, backend.withdrawCall, backend.listCalls)
 	}
 	if src.calls != 0 {
 		t.Fatalf("standby node polled dataplane source (%d calls)", src.calls)
+	}
+	resolveAfterFirst := backend.resolveCalls
+	if err := exp.ExportOnce(context.Background()); err != nil {
+		t.Fatalf("steady-state standby ExportOnce: %v", err)
+	}
+	if backend.resolveCalls != resolveAfterFirst || backend.listCalls != 0 || backend.programCalls != 0 || backend.withdrawCall != 0 {
+		t.Fatalf("steady-state standby pass touched kernel: resolve %d->%d list=%d prog=%d withdraw=%d",
+			resolveAfterFirst, backend.resolveCalls, backend.listCalls, backend.programCalls, backend.withdrawCall)
 	}
 
 	// 2. Promote RG1 only: MAC on RG1 exports, MAC on standby RG2 stays suppressed.

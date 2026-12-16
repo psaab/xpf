@@ -101,6 +101,114 @@ func (e *EVPNLocalMACExporter) logMissingTargetRateLimited(bd string, vni uint32
 	}
 }
 
+func (e *EVPNLocalMACExporter) markStartupOrphanSwept(vni uint32) {
+	e.mu.Lock()
+	if e.startupOrphanSwept == nil {
+		e.startupOrphanSwept = make(map[uint32]bool)
+	}
+	e.startupOrphanSwept[vni] = true
+	e.mu.Unlock()
+}
+
+// sweepStandbyOrphansOnce inspects existing kernel twins for inactive EVPN
+// domains once after process startup so exporter-shaped static local FDB rows
+// left behind on dedicated twin ports by a crashed predecessor are withdrawn
+// even when this node returns in HA standby (#20421). Foreign static rows on
+// fallback ports are never touched, and missing twins are never created.
+func (e *EVPNLocalMACExporter) sweepStandbyOrphansOnce(
+	ctx context.Context,
+	inactiveDomains []EVPNLocalExportDomain,
+) error {
+	if len(inactiveDomains) == 0 {
+		return nil
+	}
+	e.mu.Lock()
+	var unswept []EVPNLocalExportDomain
+	for _, d := range inactiveDomains {
+		if d.VNI > 0 && !e.startupOrphanSwept[d.VNI] {
+			unswept = append(unswept, d)
+		}
+	}
+	e.mu.Unlock()
+	if len(unswept) == 0 {
+		return nil
+	}
+
+	var (
+		targets map[uint32]EVPNLocalFDBTarget
+		err     error
+	)
+	if resolver, ok := e.backend.(evpnExistingTargetResolver); ok {
+		targets, err = resolver.ResolveExistingTargets(ctx, unswept)
+	} else {
+		targets, err = e.backend.ResolveTargets(ctx, unswept)
+	}
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	dedicatedTargets := make(map[int]EVPNLocalFDBTarget)
+	var dedicatedVNIs []uint32
+	for _, d := range unswept {
+		t, ok := targets[d.VNI]
+		if !ok || !t.DedicatedPort || t.LocalIfindex <= 0 {
+			// No dedicated twin port to sweep; mark complete without touching
+			// fallback bridge ports or creating new twins on standby.
+			e.markStartupOrphanSwept(d.VNI)
+			continue
+		}
+		dedicatedTargets[t.LocalIfindex] = t
+		dedicatedVNIs = append(dedicatedVNIs, d.VNI)
+	}
+	if len(dedicatedVNIs) == 0 {
+		return nil
+	}
+
+	fdbRows, err := e.backend.ListBridgeFDB(ctx)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	orphansByVNI := make(map[uint32]map[[6]byte]int, len(dedicatedVNIs))
+	for _, row := range fdbRows {
+		t, ok := dedicatedTargets[row.LinkIndex]
+		if !ok || row.Vlan != 0 {
+			continue
+		}
+		if !IsExportedLocalFDBEntry(row.Flags, row.State, len(row.MAC)) {
+			continue
+		}
+		if orphansByVNI[t.VNI] == nil {
+			orphansByVNI[t.VNI] = make(map[[6]byte]int)
+		}
+		orphansByVNI[t.VNI][row.MAC] = 0
+	}
+
+	var firstErr error
+	for _, vni := range dedicatedVNIs {
+		t := targets[vni]
+		vniFailed := false
+		for _, mac := range sortedMACKeys19809(orphansByVNI[vni]) {
+			if err := e.backend.WithdrawLocalMAC(ctx, t, mac); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				vniFailed = true
+			}
+		}
+		if !vniFailed {
+			e.markStartupOrphanSwept(vni)
+		}
+	}
+	return firstErr
+}
+
 // retireInactiveEntries withdraws exported MACs for any VNI no longer active
 // OR any individual MAC whose redundancy group became standby, retaining any
 // MAC whose WithdrawLocalMAC fails so subsequent passes retry cleanly (#19809).

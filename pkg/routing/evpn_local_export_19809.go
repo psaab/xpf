@@ -275,6 +275,7 @@ type EVPNLocalMACExporter struct {
 	lastNotified             map[uint32]map[string]bool
 	lastTruncLog             map[uint32]time.Time
 	lastMissingTargetLog     map[uint32]time.Time
+	startupOrphanSwept       map[uint32]bool
 	revalidateCursor         map[uint32][6]byte
 	revalidateBatch          int
 	cancel                   context.CancelFunc
@@ -310,6 +311,7 @@ func NewEVPNLocalMACExporter(
 		pendingRetire:        make(map[pendingRetireKey19809]EVPNLocalFDBTarget),
 		lastTruncLog:         make(map[uint32]time.Time),
 		lastMissingTargetLog: make(map[uint32]time.Time),
+		startupOrphanSwept:   make(map[uint32]bool),
 		revalidateCursor:     make(map[uint32][6]byte),
 		revalidateBatch:      evpnTruncatedRevalidateBatch,
 	}
@@ -419,6 +421,11 @@ func (e *EVPNLocalMACExporter) Apply(parentCtx context.Context, cfg *config.Conf
 	for vni := range e.revalidateCursor {
 		if _, keep := desired[vni]; !keep {
 			delete(e.revalidateCursor, vni)
+		}
+	}
+	for vni := range e.startupOrphanSwept {
+		if _, keep := desired[vni]; !keep {
+			delete(e.startupOrphanSwept, vni)
 		}
 	}
 	if len(desired) == 0 {
@@ -616,34 +623,49 @@ func (e *EVPNLocalMACExporter) ExportOnce(ctx context.Context) error {
 	}
 
 	activeDomains := make([]EVPNLocalExportDomain, 0, len(desired))
+	inactiveDomains := make([]EVPNLocalExportDomain, 0, len(desired))
 	activeByVNI := make(map[uint32]EVPNLocalExportDomain, len(desired))
 	for _, d := range desired {
 		if e.isDomainActive(d) {
 			activeDomains = append(activeDomains, d)
 			activeByVNI[d.VNI] = d
+		} else {
+			inactiveDomains = append(inactiveDomains, d)
 		}
 	}
 	sort.Slice(activeDomains, func(i, j int) bool {
 		return activeDomains[i].VNI < activeDomains[j].VNI
 	})
+	sort.Slice(inactiveDomains, func(i, j int) bool {
+		return inactiveDomains[i].VNI < inactiveDomains[j].VNI
+	})
 
-	// HA standby fast-path: if zero EVPN domains are active on this node, never
-	// mutate kernel bridge FDB when nothing was previously exported; if we were
-	// previously active and just demoted, retire cleanly and retry on error.
+	// HA standby fast-path: if zero EVPN domains are active on this node, retire
+	// any previously exported entries, run the one-time crash-recovery orphan
+	// sweep on dedicated twin ports (#20421), and avoid dataplane polling or
+	// steady-state kernel mutations.
 	if len(activeDomains) == 0 {
+		var firstErr error
 		if hadExported {
-			return e.retireAll(ctx)
+			firstErr = e.retireAll(ctx)
 		}
-		return nil
+		if sweepErr := e.sweepStandbyOrphansOnce(ctx, inactiveDomains); sweepErr != nil && firstErr == nil {
+			firstErr = sweepErr
+		}
+		return firstErr
 	}
 
 	// Retire any previously exported VNI or member-RG MAC that was removed or
 	// demoted to standby BEFORE polling the dataplane so demotion retirement
 	// succeeds even if the helper is restarting (#19809). Also retry any
-	// outstanding old-port retirements left over from target migration (#19879).
+	// outstanding old-port retirements left over from target migration (#19879)
+	// and perform one-time crash-orphan cleanup for inactive domains (#20421).
 	retireErr := e.retireInactiveEntries(ctx, activeByVNI)
 	if pendingErr := e.retryPendingRetirements(ctx); pendingErr != nil && retireErr == nil {
 		retireErr = pendingErr
+	}
+	if sweepErr := e.sweepStandbyOrphansOnce(ctx, inactiveDomains); sweepErr != nil && retireErr == nil {
+		retireErr = sweepErr
 	}
 
 	if e.source == nil {
@@ -943,6 +965,7 @@ func (e *EVPNLocalMACExporter) ExportOnce(ctx context.Context) error {
 					nowPublished[mac] = toWithdraw[mac]
 				}
 			}
+			e.markStartupOrphanSwept(vni)
 		}
 
 		if len(nowPublished) > 0 || len(nowObserved) > 0 {
