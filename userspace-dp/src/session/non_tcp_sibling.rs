@@ -29,11 +29,15 @@ impl SessionTable {
     /// (`ForwardFlow` / `ReverseFlow` / `LocalMiss` / `MissingNeighborSeed`).
     ///
     /// Strict bounds:
-    /// - Requires exact canonical incarnation `(expected_session_id, 0)`,
-    ///   `shared_established`, and nonzero `shared_sibling_last_seen_ns`
-    ///   (real packet timestamp from a different worker namespace).
+    /// - Requires exact canonical incarnation `(expected_session_id, 0)` and
+    ///   nonzero `shared_sibling_last_seen_ns` (real packet timestamp from a
+    ///   different worker namespace).
+    /// - #20057: keeps an unestablished one-way flow with an application
+    ///   inactivity-timeout alive from fresh sibling packet evidence WITHOUT
+    ///   promoting `established = true` until `shared_established` confirms
+    ///   bidirectional reply evidence.
     /// - Promotes unestablished app-timeout rows (`inactivity_timeout_ns`)
-    ///   once sibling reply evidence confirms establishment so `T > global`
+    ///   only once `shared_established` confirms establishment so `T > global`
     ///   survives pauses and `T < global` is not held for the global window.
     /// - Re-stamps from `last_seen_ns.max(sibling_last_seen_ns)` when
     ///   `sibling_age_ns <= effective_expires_after_ns` (`#4380` exact idle
@@ -57,7 +61,6 @@ impl SessionTable {
         hint_still_queued: bool,
     ) -> NonTcpSiblingAction {
         if expected_session_id == 0
-            || !shared.shared_established
             || shared.shared_incarnation != Some((expected_session_id, 0))
         {
             return NonTcpSiblingAction::Reap;
@@ -76,10 +79,20 @@ impl SessionTable {
                     return None;
                 }
                 let app_timeout_ns = entry.metadata.inactivity_timeout_ns;
+                // #19300 / #20057: require `shared_established` unless the local
+                // owner itself is an unestablished application-timeout non-TCP
+                // flow (a one-way moved flow whose shared row legitimately stays
+                // `!established` until a real reply arrives).
+                if !shared.shared_established && (entry.established || app_timeout_ns.is_none()) {
+                    return None;
+                }
                 Some((
                     entry.effective_last_seen_ns(),
                     entry.expires_after_ns,
-                    !entry.established && app_timeout_ns.is_some(),
+                    // #20057: only promote an unestablished app-timeout row to
+                    // established when `shared_established` proves reply traffic;
+                    // a one-way moved flow stays unestablished on its current window.
+                    shared.shared_established && !entry.established && app_timeout_ns.is_some(),
                     app_timeout_ns,
                 ))
             })
@@ -127,7 +140,10 @@ impl SessionTable {
             if let Some(ck) = verified_companion {
                 let mut rebucket = false;
                 if let Some(cm) = self.entry_by_key_mut(&ck) {
-                    if !cm.established && cm.metadata.inactivity_timeout_ns.is_some() {
+                    if shared.shared_established
+                        && !cm.established
+                        && cm.metadata.inactivity_timeout_ns.is_some()
+                    {
                         cm.established = true;
                         cm.expires_after_ns = session_timeout_ns(
                             ck.protocol,
@@ -150,7 +166,8 @@ impl SessionTable {
             }
             return NonTcpSiblingAction::KeepAlive;
         }
-        if let Some(ref ck) = verified_companion
+        if shared.shared_established
+            && let Some(ref ck) = verified_companion
             && let Some(cm) = self.entry_by_key_mut(ck)
             && !cm.established
             && cm.metadata.inactivity_timeout_ns.is_some()

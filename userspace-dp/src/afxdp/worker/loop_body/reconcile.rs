@@ -333,19 +333,40 @@ pub(super) fn rematch_bound_first_policy_sessions(
                     } else {
                         to_id
                     };
-                    retained = sessions.rebind_zones_pair(
+                    let remote_shared_rev = find_remote_shared_reverse_companion(
+                        sessions,
+                        shared_sessions,
                         &key,
-                        from_id,
-                        crate::session::zone_vintage_check_for_id(
-                            &new_forwarding.zone_id_to_name,
-                            from_id,
-                        ),
-                        zone_egress,
-                        crate::session::zone_vintage_check_for_id(
-                            &new_forwarding.zone_id_to_name,
-                            zone_egress,
-                        ),
                     );
+                    retained = if remote_shared_rev.is_some() {
+                        sessions.rebind_zones_pair_with_remote_reverse(
+                            &key,
+                            from_id,
+                            crate::session::zone_vintage_check_for_id(
+                                &new_forwarding.zone_id_to_name,
+                                from_id,
+                            ),
+                            zone_egress,
+                            crate::session::zone_vintage_check_for_id(
+                                &new_forwarding.zone_id_to_name,
+                                zone_egress,
+                            ),
+                        )
+                    } else {
+                        sessions.rebind_zones_pair(
+                            &key,
+                            from_id,
+                            crate::session::zone_vintage_check_for_id(
+                                &new_forwarding.zone_id_to_name,
+                                from_id,
+                            ),
+                            zone_egress,
+                            crate::session::zone_vintage_check_for_id(
+                                &new_forwarding.zone_id_to_name,
+                                zone_egress,
+                            ),
+                        )
+                    };
                     if retained {
                         metadata.ingress_zone = from_id;
                         metadata.ingress_zone_check = crate::session::zone_vintage_check_for_id(
@@ -359,7 +380,22 @@ pub(super) fn rematch_bound_first_policy_sessions(
                         );
                     }
                     if retained {
-                        let entries = sessions.policy_rebind_pair_entries(&key);
+                        let entries = if let Some(shared_rev) = remote_shared_rev {
+                            sessions
+                                .policy_rebind_pair_entries_with_remote_reverse(&key)
+                                .map(|mut entries| {
+                                    if let Some(fwd) = entries.first() {
+                                        entries.push(build_remote_reverse_rebind_entry(
+                                            shared_rev,
+                                            &fwd.metadata,
+                                            false,
+                                        ));
+                                    }
+                                    entries
+                                })
+                        } else {
+                            sessions.policy_rebind_pair_entries(&key)
+                        };
                         if let Some(entries) = entries {
                             let bpf_ok = entries.iter().all(|entry| {
                                 restamp_bpf_conntrack_policy(
@@ -597,25 +633,52 @@ pub(super) fn rebind_policy_sessions_from_snapshot(
             discriminator,
             routing_domain: record.routing_domain,
         };
-        if sessions.rebind_policy_pair(
-            &key,
-            record.policy_id,
-            policy_counter_idx,
-            rule.hit_counter.clone(),
-            record.ingress_zone,
-            crate::session::zone_vintage_check_for_id(
-                &forwarding.zone_id_to_name,
+        let remote_shared_rev =
+            find_remote_shared_reverse_companion(sessions, shared_sessions, &key);
+        let ingress_check =
+            crate::session::zone_vintage_check_for_id(&forwarding.zone_id_to_name, record.ingress_zone);
+        let egress_check =
+            crate::session::zone_vintage_check_for_id(&forwarding.zone_id_to_name, record.egress_zone);
+        let rebound_ok = if remote_shared_rev.is_some() {
+            sessions.rebind_policy_pair_with_remote_reverse(
+                &key,
+                record.policy_id,
+                policy_counter_idx,
+                rule.hit_counter.clone(),
                 record.ingress_zone,
-            ),
-            record.egress_zone,
-            crate::session::zone_vintage_check_for_id(
-                &forwarding.zone_id_to_name,
+                ingress_check,
                 record.egress_zone,
-            ),
-        ) {
-            let Some(entries) = sessions.policy_rebind_pair_entries(&key) else {
+                egress_check,
+            )
+        } else {
+            sessions.rebind_policy_pair(
+                &key,
+                record.policy_id,
+                policy_counter_idx,
+                rule.hit_counter.clone(),
+                record.ingress_zone,
+                ingress_check,
+                record.egress_zone,
+                egress_check,
+            )
+        };
+        if rebound_ok {
+            let Some(mut entries) = (if remote_shared_rev.is_some() {
+                sessions.policy_rebind_pair_entries_with_remote_reverse(&key)
+            } else {
+                sessions.policy_rebind_pair_entries(&key)
+            }) else {
                 continue;
             };
+            if let Some(shared_rev) = remote_shared_rev
+                && let Some(fwd) = entries.first()
+            {
+                entries.push(build_remote_reverse_rebind_entry(
+                    shared_rev,
+                    &fwd.metadata,
+                    true,
+                ));
+            }
             // Restamp both map rows before publishing any shared alias. If a
             // live BPF row cannot be read or updated, tear down the newly
             // rebound pair rather than exposing a split policy identity.
@@ -670,9 +733,76 @@ pub(super) fn rebind_policy_sessions_from_snapshot(
                 );
             }
             rebound += 1;
+        } else if let Some(shared_fwd) = shared_sessions
+            .get_cloned(&key)
+            .filter(|fwd| !fwd.metadata.is_reverse)
+        {
+            // #20090: reverse-only split-RSS worker updates its local reverse
+            // row's policy/zone metadata when the forward half lives elsewhere.
+            let rev_key = crate::session::reverse_session_key(&key, shared_fwd.decision.nat);
+            if rev_key != key
+                && sessions.rebind_remote_reverse_only(
+                    &rev_key,
+                    &key,
+                    shared_fwd.session_id,
+                    record.policy_id,
+                    policy_counter_idx,
+                    rule.hit_counter.clone(),
+                    record.ingress_zone,
+                    ingress_check,
+                    record.egress_zone,
+                    egress_check,
+                )
+            {
+                rebound += 1;
+            }
         }
     }
     rebound
+}
+
+/// #20090: when a worker holds only a lazily-materialized forward transit row
+/// (its reverse half lives only in `shared_sessions` or on another RSS worker),
+/// look up the matching shared reverse companion so policy/zone rebind succeeds
+/// and restamps both halves coherently instead of tearing down a permitted flow.
+fn find_remote_shared_reverse_companion(
+    sessions: &crate::session::SessionTable,
+    shared_sessions: &Arc<crate::afxdp::shared_ops::ShardedSharedSessions>,
+    forward_key: &SessionKey,
+) -> Option<SyncedSessionEntry> {
+    let (rev_key, fwd_session_id) = sessions.remote_reverse_lookup_info(forward_key)?;
+    shared_sessions.get_cloned(&rev_key).filter(|rev| {
+        rev.metadata.is_reverse
+            && crate::session::reverse_session_key(&rev.key, rev.decision.nat) == *forward_key
+            && (fwd_session_id == 0 || rev.session_id == 0 || rev.session_id == fwd_session_id)
+    })
+}
+
+fn build_remote_reverse_rebind_entry(
+    shared_rev: SyncedSessionEntry,
+    fwd_meta: &crate::session::SessionMetadata,
+    update_policy: bool,
+) -> crate::session::PolicyRebindEntry {
+    let mut rev_meta = shared_rev.metadata;
+    rev_meta.ingress_zone = fwd_meta.egress_zone;
+    rev_meta.ingress_zone_check = fwd_meta.egress_zone_check;
+    rev_meta.egress_zone = fwd_meta.ingress_zone;
+    rev_meta.egress_zone_check = fwd_meta.ingress_zone_check;
+    if update_policy {
+        rev_meta.policy_id = fwd_meta.policy_id;
+        rev_meta.policy_counter_idx = fwd_meta.policy_counter_idx;
+        rev_meta.policy_counter = fwd_meta.policy_counter.clone();
+    }
+    crate::session::PolicyRebindEntry {
+        key: shared_rev.key,
+        decision: shared_rev.decision,
+        metadata: rev_meta,
+        origin: shared_rev.origin,
+        protocol: shared_rev.protocol,
+        tcp_flags: shared_rev.tcp_flags,
+        session_id: shared_rev.session_id,
+        tcp_close_class: shared_rev.tcp_close_class,
+    }
 }
 
 /// #6592: refresh the worker's per-tick `(validation, forwarding)` view from

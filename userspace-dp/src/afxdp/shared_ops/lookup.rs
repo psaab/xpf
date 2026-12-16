@@ -1232,7 +1232,12 @@ fn retire_shared_tcp_pair_for_syn(
         shared_forward_wire_sessions,
         shared_owner_rg_indexes,
         forward_key,
-        |entry| entry.tcp_close_class != 0,
+        |entry| {
+            matches!(
+                crate::session::TcpCloseClass::from_wire(entry.tcp_close_class),
+                Some(crate::session::TcpCloseClass::TimeWait | crate::session::TcpCloseClass::Reset)
+            )
+        },
     ) {
         release_removed_shared_forward_authority(forwarding, &removed, now_ns);
     }
@@ -1243,7 +1248,15 @@ fn retire_shared_tcp_pair_for_syn(
             shared_forward_wire_sessions,
             shared_owner_rg_indexes,
             reverse_key,
-            |entry| entry.tcp_close_class != 0,
+            |entry| {
+                matches!(
+                    crate::session::TcpCloseClass::from_wire(entry.tcp_close_class),
+                    Some(
+                        crate::session::TcpCloseClass::TimeWait
+                            | crate::session::TcpCloseClass::Reset
+                    )
+                )
+            },
         );
     }
 }
@@ -1261,7 +1274,10 @@ fn shared_closing_tcp_entry_for_syn(
     let entry = lookup_shared_session(shared_sessions, key).or_else(|| {
         lookup_shared_forward_wire_match(shared_forward_wire_sessions, shared_owner_rg_indexes, key)
     })?;
-    if entry.tcp_close_class == 0 {
+    if !matches!(
+        crate::session::TcpCloseClass::from_wire(entry.tcp_close_class),
+        Some(crate::session::TcpCloseClass::TimeWait | crate::session::TcpCloseClass::Reset)
+    ) {
         return None;
     }
     let reverse_key = reverse_session_key(&entry.key, entry.decision.nat);
@@ -1390,7 +1406,12 @@ pub(in crate::afxdp) fn probe_closing_syn_candidate(
     let closing = hit
         .shared_entry
         .as_ref()
-        .is_some_and(|entry| entry.tcp_close_class != 0)
+        .is_some_and(|entry| {
+            matches!(
+                crate::session::TcpCloseClass::from_wire(entry.tcp_close_class),
+                Some(crate::session::TcpCloseClass::TimeWait | crate::session::TcpCloseClass::Reset)
+            )
+        })
         || (hit.shared_entry.is_none()
             && sessions.is_closing_tcp_pair_for_syn(&canonical_key, tcp_flags));
     closing.then(|| ClosingSynCandidate {

@@ -337,21 +337,54 @@ impl SessionTable {
         // SYN-ACK). RFC 7323 §2.3 forces `shift = 0` on SYN segments, so
         // establishing bilateral `tcp_ws_negotiated` immediately after does
         // not affect SYN window accounting.
-        let (seq_applied, ack_mirror) = if let Some(entry) = self.entry_by_key_mut(&canonical_key)
+        let (mut seq_applied, mut ack_mirror) =
+            if let Some(entry) = self.entry_by_key_mut(&canonical_key) {
+                entry.note_tcp_seq_scaled(
+                    seq,
+                    ack,
+                    window,
+                    window_scale,
+                    payload_len,
+                    tcp_flags,
+                    max_window,
+                    peer_bounds,
+                )
+            } else {
+                return;
+            };
+        // #20075: cold-path stale-tracker recovery when a worker regains a TCP
+        // flow after another worker served > `seq_max_jump` bytes in this same
+        // direction. Re-read companion `peer_bounds` after resync so a
+        // concurrently re-anchored companion never leaves stale `companion_sent`.
+        if !seq_applied
+            && !is_syn
+            && let Some(h) = self.handle_for_key(&canonical_key)
+            && self.try_resync_stale_tcp_seq_for_handle(h as usize)
         {
-            entry.note_tcp_seq_scaled(
-                seq,
-                ack,
-                window,
-                window_scale,
-                payload_len,
-                tcp_flags,
-                max_window,
-                peer_bounds,
-            )
-        } else {
-            return;
-        };
+            let refreshed_peer_bounds = if companion_key != canonical_key {
+                self.entry_by_key_quiet(&companion_key)
+                    .map(|c| TcpSeqPeerBounds {
+                        peer_wnd: if c.tcp_seq_seen { c.tcp_rcv_wnd } else { 0 },
+                        peer_ws_max: c.tcp_ws_max(),
+                        companion_sent: c.tcp_seq_seen.then_some(c.tcp_rcv_nxt),
+                    })
+                    .unwrap_or_default()
+            } else {
+                TcpSeqPeerBounds::default()
+            };
+            if let Some(entry) = self.entry_by_key_mut(&canonical_key) {
+                (seq_applied, ack_mirror) = entry.note_tcp_seq_scaled(
+                    seq,
+                    ack,
+                    window,
+                    window_scale,
+                    payload_len,
+                    tcp_flags,
+                    max_window,
+                    refreshed_peer_bounds,
+                );
+            }
+        }
         if !seq_applied {
             return;
         }
@@ -600,6 +633,12 @@ impl SessionTable {
         let behind = entry.tcp_rcv_nxt.wrapping_sub(seq);
         if behind < wnd || seq == entry.tcp_rcv_nxt {
             SeqVerdict::Valid
+        } else if self.entry_tcp_seq_stale_from_sibling(&record.key, entry) {
+            // #20075: another worker served this direction of the incarnation
+            // since this worker's last resync, so `tcp_rcv_nxt` is provably
+            // stale; fail open to `Unknown` for this returning FIN (same as
+            // fresh HA/SharedPromote) so the real FIN is not silently dropped.
+            SeqVerdict::Unknown
         } else {
             SeqVerdict::Invalid
         }
@@ -1635,7 +1674,16 @@ impl SessionTable {
         }
         let (handle, via_alias) = self.resolve_lookup_handle(key)?;
         let record = self.entries.get(handle as usize)?;
-        if !Self::lookup_record_matches_key(record, key, via_alias) || !record.entry.closing {
+        // #20219: only a COMPLETED close (both FINs -> TimeWait, or RST -> Reset)
+        // releases the 5-tuple for bare-SYN reuse. A 1-FIN half-close (`Closing`)
+        // is still live for the peer's remaining data and must survive a bare SYN.
+        if !Self::lookup_record_matches_key(record, key, via_alias)
+            || !record.entry.closing
+            || !matches!(
+                record.entry.tcp_close_class(),
+                TcpCloseClass::TimeWait | TcpCloseClass::Reset
+            )
+        {
             return None;
         }
         let canonical = record.key.clone();

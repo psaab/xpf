@@ -324,6 +324,22 @@ fn reused_tuple_completes_handshake_after_close(close_flags: u8) {
     let old_reverse = install_forward_reverse_pair(&mut table, &forward, now, TCP_ACK);
     let old_session_id = table.session_id_for(&forward);
     assert!(table.lookup(&forward, now + 1_000_000, close_flags).is_some());
+    if close_flags == TCP_FIN {
+        // #20219: a single FIN is half-closed (CLOSING) — a bare SYN MUST NOT
+        // evict the live half-closed pair before the peer finishes sending.
+        assert!(
+            table
+                .evict_closing_tcp_pair_for_syn(&forward, crate::tcp_flags::TCP_SYN)
+                .is_none(),
+            "#20219: bare SYN must not evict a 1-FIN half-closed TCP pair"
+        );
+        // Complete the close with the reverse FIN -> TIME_WAIT, then reuse works.
+        assert!(
+            table
+                .lookup(&old_reverse, now + 2_000_000, TCP_FIN)
+                .is_some()
+        );
+    }
     let _ = table.drain_deltas(8);
 
     let reuse = now + 10_000_000;

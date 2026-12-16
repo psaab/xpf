@@ -1461,6 +1461,16 @@ impl SessionEntry {
         }
         ack_accepted
     }
+    /// #20075: clear local TCP sequence/ACK watermarks so a worker regaining a
+    /// flow after cross-worker service re-anchors cleanly on the next accepted
+    /// segment instead of dropping legitimate data/FIN against stale `rcv_nxt`.
+    #[inline]
+    pub(crate) fn reset_tcp_seq_for_resync(&mut self) {
+        self.tcp_seq_seen = false;
+        self.tcp_ack_high_seen = false;
+        self.set_tcp_peer_rcv_nxt_seen(false);
+    }
+
     /// Validate an incoming RST/FIN seq against the peer direction's window.
     /// Caller passes the companion (sender-direction) entry's tracked state
     /// via `tcp_rst_seq_valid_on` on the table; this is the per-entry check:
@@ -1690,6 +1700,8 @@ macro_rules! debug_log {
 // the module boundary into `expire`.
 mod expire;
 mod non_tcp_sibling;
+mod policy_rebind;
+mod tcp_seq_resync;
 use non_tcp_sibling::NonTcpSiblingAction;
 #[cfg(test)]
 pub(crate) use expire::PromoteFence;
@@ -3312,6 +3324,15 @@ pub(crate) struct SessionTable {
     /// #19063 cell seam: shared-row reads made by the restore fence.
     #[cfg(test)]
     promote_fence_shared_reads: u64,
+    /// #20075: cold-path test counter of authority-gated stale TCP tracker resyncs
+    /// after cross-worker service advanced the stream beyond `seq_max_jump`.
+    #[cfg(test)]
+    tcp_seq_stale_resyncs: u64,
+    /// #20075: directional sibling packet watermark `(session_id, sibling_pkts)`
+    /// keyed by `(forward_key, is_reverse)` so each cross-worker return in a
+    /// direction authorizes at most one resync in that same direction and
+    /// immediately re-arms fail-closed jump protection.
+    last_resync_sibling_packets: HashMap<(SessionKey, bool), (u64, u64), HotPathSeededState>,
     /// #9856: terminal-removal harvests awaiting export (`remove_entry`
     /// with `RemovalKind::Terminal`). Drained every tick by the worker
     /// loop (`take_tombstones_into`) — pushed when a window is open,
@@ -3567,7 +3588,7 @@ impl SessionTable {
             #[cfg(test)]
             probe_cost_probes: ProbeCostProbes::default(),
             ct_slice_emit_marks: HashMap::with_hasher(state.clone()),
-            promote_fence_holds: HashMap::with_hasher(state),
+            promote_fence_holds: HashMap::with_hasher(state.clone()),
             live_served_registry: None,
             live_served_slots: Vec::new(),
             counter_table_id: sibling_counters::next_counter_table_id(),
@@ -3578,6 +3599,9 @@ impl SessionTable {
             progress_refused_epochs: Vec::new(),
             #[cfg(test)]
             promote_fence_shared_reads: 0,
+            #[cfg(test)]
+            tcp_seq_stale_resyncs: 0,
+            last_resync_sibling_packets: HashMap::with_hasher(state),
             // #4915: monotonic session-id counter starts at 1 (0 = "unknown"
             // sentinel on the wire); the node/worker namespace defaults to 0
             // until `set_session_id_namespace` is called at worker setup.
@@ -3935,6 +3959,8 @@ impl SessionTable {
         if record.entry.session_id == 0
             || record.entry.origin.is_local_tun_origin()
             || record.entry.origin == SessionOrigin::FabricPuntSeed
+            || record.entry.decision.resolution.disposition
+                == crate::afxdp::ForwardingDisposition::FabricRedirect
             || !(record.entry.origin.is_peer_synced()
                 || record.entry.origin == SessionOrigin::SharedPromote)
         {
@@ -6943,6 +6969,7 @@ impl SessionTable {
         // or after handshake completion below). Prevents unvalidated wrong-ACK
         // hits on an incomplete handshake from advancing seq/ack state.
         let mut tcp_seq_applied = false;
+        let mut tcp_seq_resync_candidate = false;
         // #15947 fold / #18533: the deferring arm's rollback record (it is
         // the sole caller that can roll back). The probed record is copied
         // out of the borrow below BEFORE it is mutated; every other piece is
@@ -7091,7 +7118,11 @@ impl SessionTable {
                     entry.counters.account(false, len);
                     entry.observed_tos = dscp << 2;
                     entry.observed_tcp_flags |= tcp_flags;
-                    if entry.origin.is_peer_synced() || entry.origin == SessionOrigin::SharedPromote {
+                    if (entry.origin.is_peer_synced()
+                        || entry.origin == SessionOrigin::SharedPromote)
+                        && entry.decision.resolution.disposition
+                            != crate::afxdp::ForwardingDisposition::FabricRedirect
+                    {
                         sibling_counter_target = Some((probed_handle, false));
                     }
                 } else {
@@ -7115,6 +7146,9 @@ impl SessionTable {
                         tcp_flags,
                         hit_seq.max_window,
                     );
+                    if !tcp_seq_applied && !crate::tcp_flags::is_initial_syn(tcp_flags) {
+                        tcp_seq_resync_candidate = true;
+                    }
                 }
                 }
                 (probed, ack_validation_candidate, probed_handle, probed_opening_unpending)
@@ -7174,6 +7208,23 @@ impl SessionTable {
                 );
             }
         };
+        // #20075: cold-path stale-tracker recovery for established flow-cache
+        // hits that missed the sequence window after cross-worker service in
+        // this same direction. Zero cost on in-window cache hits.
+        if tcp_seq_resync_candidate
+            && let Some(hit_seq) = tcp_seq
+            && self.try_resync_stale_tcp_seq_for_handle(probed_handle)
+            && let Some(record) = self.entries.get_mut(probed_handle)
+        {
+            tcp_seq_applied = record.entry.note_tcp_seq_cache_hit(
+                hit_seq.seq,
+                hit_seq.ack,
+                hit_seq.window,
+                payload_len,
+                tcp_flags,
+                hit_seq.max_window,
+            );
+        }
         #[cfg(test)]
         if probe_undo.is_some() {
             self.probe_cost_probes
@@ -7894,8 +7945,10 @@ impl SessionTable {
                     record.entry.observed_tos = dscp << 2;
                     record.entry.observed_tcp_flags |= tcp_flags;
                     let live_session_id = non_terminal.then_some(record.entry.session_id);
-                    let sibling_counter_eligible = record.entry.origin.is_peer_synced()
-                        || record.entry.origin == SessionOrigin::SharedPromote;
+                    let sibling_counter_eligible = (record.entry.origin.is_peer_synced()
+                        || record.entry.origin == SessionOrigin::SharedPromote)
+                        && record.entry.decision.resolution.disposition
+                            != crate::afxdp::ForwardingDisposition::FabricRedirect;
                     // #16223: an admitted forward hit on a promoted pair
                     // restamps the node-level served evidence so sibling
                     // replica tables / GC consult live serving counters.
@@ -7936,7 +7989,10 @@ impl SessionTable {
             let was_unreplied = entry.counters.rev_packets == 0;
             first_rev_pkt = was_unreplied;
             entry.counters.account(true, len);
-            if entry.origin.is_peer_synced() || entry.origin == SessionOrigin::SharedPromote {
+            if (entry.origin.is_peer_synced() || entry.origin == SessionOrigin::SharedPromote)
+                && entry.decision.resolution.disposition
+                    != crate::afxdp::ForwardingDisposition::FabricRedirect
+            {
                 sibling_counter_target = Some(fwd_handle);
             }
             if was_unreplied && fwd_key.protocol != PROTO_TCP {
@@ -7972,7 +8028,10 @@ impl SessionTable {
             let entry = &mut record.entry;
             let was_unreplied = entry.counters.rev_packets == 0;
             entry.counters.account(true, len);
-            if entry.origin.is_peer_synced() || entry.origin == SessionOrigin::SharedPromote {
+            if (entry.origin.is_peer_synced() || entry.origin == SessionOrigin::SharedPromote)
+                && entry.decision.resolution.disposition
+                    != crate::afxdp::ForwardingDisposition::FabricRedirect
+            {
                 sibling_counter_target = Some(rev_handle);
             }
             if was_unreplied && fwd_key.protocol != PROTO_TCP {
@@ -9486,183 +9545,6 @@ impl SessionTable {
         self.push_to_wheel(key, now_ns);
     }
 
-    /// Rebind both halves of a retained policy session to the new rule
-    /// identity selected by commit-time rematching. A LocalDelivery session
-    /// can be a single LocalMiss entry; in that case it has no reverse
-    /// companion to update. Policy and zone fields are not secondary-index
-    /// inputs; changing the forward ingress zone also transfers its counted
-    /// zone/IP pair.
-    pub(crate) fn rebind_policy_pair(
-        &mut self,
-        key: &SessionKey,
-        policy_id: u32,
-        policy_counter_idx: u32,
-        policy_counter: std::sync::Arc<crate::policy::PolicyRuleCounter>,
-        ingress_zone: u32,
-        ingress_zone_check: u32,
-        egress_zone: u32,
-        egress_zone_check: u32,
-    ) -> bool {
-        // #18562: the forward entry's policy and zone pair are rewritten in place.
-        self.retire_punt_seed_row_before_rewrite(key);
-        let Some(forward) = self.entry_by_key(key) else {
-            return false;
-        };
-        if forward.metadata.is_reverse {
-            return false;
-        }
-        let old_ingress_zone = forward.metadata.ingress_zone;
-        let forward_counted = self.session_limit_counted(key, forward.origin, false);
-        let single_local_delivery = forward.decision.resolution.disposition
-            == crate::afxdp::ForwardingDisposition::LocalDelivery;
-        let companion_key = reverse_session_key(key, forward.decision.nat);
-        if companion_key != *key {
-            match self.entry_by_key(&companion_key) {
-                Some(companion) if companion.metadata.is_reverse => {}
-                Some(_) => return false,
-                None if !single_local_delivery => return false,
-                None => {}
-            }
-        }
-
-        // A non-NAT flow has an identical reverse key. Mutate it once; a
-        // second pass would swap the zones back and leave the pair unchanged.
-        let mut rebound = false;
-        let policy_generation = self.forwarding_revalidation_gen.config_generation;
-        if let Some(record) = self.entry_by_key_mut(key) {
-            record.metadata.policy_id = policy_id;
-            record.policy_generation = policy_generation;
-            record.metadata.policy_counter_idx = policy_counter_idx;
-            record.metadata.policy_counter = Some(policy_counter.clone());
-            record.metadata.ingress_zone = ingress_zone;
-            record.metadata.ingress_zone_check = ingress_zone_check;
-            record.metadata.egress_zone = egress_zone;
-            record.metadata.egress_zone_check = egress_zone_check;
-            rebound = true;
-        }
-        if companion_key != *key {
-            if let Some(record) = self.entry_by_key_mut(&companion_key) {
-                record.metadata.policy_id = policy_id;
-                record.policy_generation = policy_generation;
-                record.metadata.policy_counter_idx = policy_counter_idx;
-                record.metadata.policy_counter = Some(policy_counter);
-                record.metadata.ingress_zone = egress_zone;
-                record.metadata.ingress_zone_check = egress_zone_check;
-                record.metadata.egress_zone = ingress_zone;
-                record.metadata.egress_zone_check = ingress_zone_check;
-                rebound = true;
-            }
-        }
-        if rebound && forward_counted && old_ingress_zone != ingress_zone {
-            self.session_limit_dec(old_ingress_zone, key.src_ip, key.dst_ip);
-            self.session_limit_inc(ingress_zone, key.src_ip, key.dst_ip);
-        }
-        rebound
-    }
-    /// #13655: restamp only the zone identity of a retained pair, leaving
-    /// policy identity (policy_id/policy_counter) untouched for later
-    /// packet-scoped adjudication. Uses the same pair/companion validation
-    /// and counted transfer as `rebind_policy_pair`. LocalDelivery rows
-    /// may be single entries; their egress is the real local-interface zone,
-    /// so callers pass it through unchanged.
-    pub(crate) fn rebind_zones_pair(
-        &mut self,
-        key: &SessionKey,
-        ingress_zone: u32,
-        ingress_zone_check: u32,
-        egress_zone: u32,
-        egress_zone_check: u32,
-    ) -> bool {
-        // #18562: the forward entry's zone pair is rewritten in place.
-        self.retire_punt_seed_row_before_rewrite(key);
-        let Some(forward) = self.entry_by_key(key) else {
-            return false;
-        };
-        if forward.metadata.is_reverse {
-            return false;
-        }
-        let old_ingress_zone = forward.metadata.ingress_zone;
-        let forward_counted = self.session_limit_counted(key, forward.origin, false);
-        let single_local_delivery = forward.decision.resolution.disposition
-            == crate::afxdp::ForwardingDisposition::LocalDelivery;
-        let companion_key = reverse_session_key(key, forward.decision.nat);
-        if companion_key != *key {
-            match self.entry_by_key(&companion_key) {
-                Some(companion) if companion.metadata.is_reverse => {}
-                Some(_) => return false,
-                None if !single_local_delivery => return false,
-                None => {}
-            }
-        }
-        let mut rebound = false;
-        if let Some(record) = self.entry_by_key_mut(key) {
-            record.metadata.ingress_zone = ingress_zone;
-            record.metadata.ingress_zone_check = ingress_zone_check;
-            record.metadata.egress_zone = egress_zone;
-            record.metadata.egress_zone_check = egress_zone_check;
-            rebound = true;
-        }
-        if companion_key != *key
-            && let Some(record) = self.entry_by_key_mut(&companion_key)
-        {
-            record.metadata.ingress_zone = egress_zone;
-            record.metadata.ingress_zone_check = egress_zone_check;
-            record.metadata.egress_zone = ingress_zone;
-            record.metadata.egress_zone_check = ingress_zone_check;
-            rebound = true;
-        }
-        if rebound && forward_counted && old_ingress_zone != ingress_zone {
-            self.session_limit_dec(old_ingress_zone, key.src_ip, key.dst_ip);
-            self.session_limit_inc(ingress_zone, key.src_ip, key.dst_ip);
-        }
-        rebound
-    }
-
-    /// Return the live rebind entries after a policy rebind so mirror layers
-    /// can be restamped with the same policy identity. LocalDelivery rows may
-    /// legitimately have no reverse companion.
-    pub(crate) fn policy_rebind_pair_entries(
-        &self,
-        key: &SessionKey,
-    ) -> Option<Vec<PolicyRebindEntry>> {
-        let forward = self.entry_by_key(key)?;
-        if forward.metadata.is_reverse {
-            return None;
-        }
-        let single_local_delivery = forward.decision.resolution.disposition
-            == crate::afxdp::ForwardingDisposition::LocalDelivery;
-        let companion_key = reverse_session_key(key, forward.decision.nat);
-        if companion_key != *key {
-            match self.entry_by_key(&companion_key) {
-                Some(companion) if companion.metadata.is_reverse => {}
-                Some(_) => return None,
-                None if !single_local_delivery => return None,
-                None => {}
-            }
-        }
-
-        let mut entries = Vec::with_capacity(2);
-        let mut append_entry = |candidate: &SessionKey| {
-            if let Some(entry) = self.entry_by_key(candidate) {
-                entries.push(PolicyRebindEntry {
-                    key: candidate.clone(),
-                    decision: entry.decision,
-                    metadata: entry.metadata.clone(),
-                    origin: entry.origin,
-                    protocol: candidate.protocol,
-                    tcp_flags: entry.observed_tcp_flags,
-                    session_id: entry.session_id,
-                    tcp_close_class: entry.tcp_close_class_wire(),
-                });
-            }
-        };
-        append_entry(key);
-        if companion_key != *key {
-            append_entry(&companion_key);
-        }
-        Some(entries)
-    }
-
     /// Thin wrapper for local-only refresh (non-HA-activation path).
     /// Keeps the existing origin; skips peer-synced entries.
     #[cfg(test)]
@@ -10555,13 +10437,39 @@ impl SessionTable {
         // a reincarnated tuple cannot inherit a promoted stamp. Quiet
         // probe: removal of a never-installed key is routine (install
         // replacement) and must not count as a #7919 lookup miss.
-        if !self
-            .entry_by_key_quiet(key)
-            .is_some_and(|e| e.metadata.is_reverse)
+        // #16223 / #20220: node-served evidence dies with its forward session so
+        // a reincarnated tuple cannot inherit a promoted stamp. On a reverse-only
+        // split-RSS worker (no local forward row), removing the reverse row must
+        // also remove the forward-keyed stamp written by `apply_handshake_relay_reverse_only`.
+        let orphan_forward_stamp_key = self.entry_by_key_quiet(key).and_then(|e| {
+            if !e.metadata.is_reverse {
+                Some(key.clone())
+            } else {
+                let fwd = reverse_session_key(key, e.decision.nat);
+                (fwd != *key && self.entry_by_key_quiet(&fwd).is_none()).then_some(fwd)
+            }
+        });
+        if let Some(stamp_key) = orphan_forward_stamp_key.as_ref() {
+            self.node_served_stamps.remove(stamp_key);
+            self.ct_slice_emit_marks.remove(stamp_key);
+            self.promote_fence_holds.remove(stamp_key);
+            self.last_resync_sibling_packets
+                .remove(&(stamp_key.clone(), false));
+            self.last_resync_sibling_packets
+                .remove(&(stamp_key.clone(), true));
+        } else if let Some(entry) = self.entry_by_key_quiet(key)
+            && entry.metadata.is_reverse
         {
+            let fwd = reverse_session_key(key, entry.decision.nat);
+            self.last_resync_sibling_packets.remove(&(fwd, true));
+        } else if self.entry_by_key_quiet(key).is_none() {
             self.node_served_stamps.remove(key);
             self.ct_slice_emit_marks.remove(key);
             self.promote_fence_holds.remove(key);
+            self.last_resync_sibling_packets
+                .remove(&(key.clone(), false));
+            self.last_resync_sibling_packets
+                .remove(&(key.clone(), true));
         }
         // The pressure-shed index contains only forward opening entries.
         // Remove by key here so every terminal and replacement path keeps it
@@ -10639,9 +10547,26 @@ impl SessionTable {
         // `SharedPromote` row always detaches (never folds into `retired` on
         // `Replace`/`Transfer` or `Terminal`, preventing failback double-count
         // and standby retired-slot leaks).
-        let fold_into_retired =
-            retire_sibling_counters && (removed_is_reverse || removed_origin.is_peer_synced());
+        let fold_into_retired = retire_sibling_counters
+            && decision.resolution.disposition
+                != crate::afxdp::ForwardingDisposition::FabricRedirect
+            && (removed_is_reverse || removed_origin.is_peer_synced());
         self.clear_sibling_counter_slot_for_handle(handle as usize, fold_into_retired);
+        // #20295: peer-driven final delete leaves no local closer to harvest
+        // retired sibling counts; drop the incarnation once no live slot remains.
+        if matches!(kind, RemovalKind::Terminal)
+            && !retire_sibling_counters
+            && removed_origin.is_peer_synced()
+            && removed_session_id != 0
+            && let Some(registry) = self.shared_counters.as_ref()
+        {
+            let fwd_key = if removed_is_reverse {
+                reverse_session_key(key, decision.nat)
+            } else {
+                key.clone()
+            };
+            registry.remove_incarnation_if_no_live_slots(&fwd_key, removed_session_id);
+        }
         // #19583: reclaim worker-local DPI slot, app_id, and CoS override on removal.
         self.dpi.remove_session(removed_session_id);
         if !self.dpi_app_ids.is_empty() {
@@ -11570,6 +11495,9 @@ mod opening_state_sync_10888_tests;
 #[cfg(test)]
 #[path = "reimport_idle_anchor_16043_tests.rs"]
 mod reimport_idle_anchor_16043_tests;
+#[cfg(test)]
+#[path = "session_ha_batch3_20057_tests.rs"]
+mod session_ha_batch3_20057_tests;
 #[cfg(test)]
 #[path = "pptp_ha_fairness_20076_tests.rs"]
 mod pptp_ha_fairness_20076_tests;

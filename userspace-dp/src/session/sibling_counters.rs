@@ -740,6 +740,74 @@ impl SessionCounterRegistry {
         self.active_count.fetch_sub(1, Ordering::Release);
     }
 
+    /// #20295: remove a peer-deleted incarnation if no worker still holds a live
+    /// slot for it (preventing peer-driven final deletes from stranding
+    /// retired-only registry entries when no local close will ever harvest them).
+    pub(crate) fn remove_incarnation_if_no_live_slots(
+        &self,
+        forward_key: &SessionKey,
+        session_id: u64,
+    ) {
+        if session_id == 0 || !self.has_any() {
+            return;
+        }
+        let key = CounterIncarnationKey {
+            forward_key: forward_key.clone(),
+            session_id,
+        };
+        let mut shard = self.shards[shard_index(session_id)]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let should_remove = shard
+            .entries
+            .get(&key)
+            .is_some_and(|inc| inc.live_slots.is_empty());
+        if should_remove && let Some(incarnation) = shard.entries.remove(&key) {
+            if incarnation.retired_only_seq != 0 {
+                shard.retired_only_count = shard.retired_only_count.saturating_sub(1);
+            }
+            self.active_count.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    /// #20075: cold-path directional packet count served by OTHER tables (or
+    /// retired sibling slots) for `(forward_key, session_id)` in the requested
+    /// direction (`!is_reverse => fwd_packets`, `is_reverse => rev_packets`).
+    ///
+    /// Strictly directional so split-RSS reverse traffic on Worker B NEVER
+    /// authorizes an out-of-window forward segment or blind FIN on Worker A.
+    pub(crate) fn sibling_packet_total_excluding(
+        &self,
+        forward_key: &SessionKey,
+        session_id: u64,
+        exclude_table_id: u64,
+        is_reverse: bool,
+    ) -> u64 {
+        if session_id == 0 || !self.has_any() {
+            return 0;
+        }
+        let key = CounterIncarnationKey {
+            forward_key: forward_key.clone(),
+            session_id,
+        };
+        let shard = self.shards[shard_index(session_id)]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(inc) = shard.entries.get(&key) else {
+            return 0;
+        };
+        let pick = |c: &SessionCounters| if is_reverse { c.rev_packets } else { c.fwd_packets };
+        let mut total = pick(&inc.retired.counters);
+        for slot in &inc.live_slots {
+            if slot.table_id == exclude_table_id {
+                continue;
+            }
+            let snap = slot.page.slots[slot.slot_offset as usize].snapshot();
+            total = total.saturating_add(pick(&snap.counters));
+        }
+        total
+    }
+
     /// Harvest ALL sibling counters (retired + still-live slots from other
     /// workers) for `(forward_key, session_id)` and remove the incarnation
     /// atomically so it can never be double-harvested or leaked.
