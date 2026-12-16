@@ -250,6 +250,9 @@ type EphemeralRIB struct {
 	// routes whose withdrawal failed transiently, preserving multiple or
 	// out-of-band priorities independently of r.programmed (#19596).
 	residualDirty map[ephResidualKey]*ephRepairEntry
+	// kernelVerifyPending requests a kernel readback of r.programmed on the
+	// next reaper sweep after a route-listener gap or overflow (#20055).
+	kernelVerifyPending bool
 
 	closed       bool
 	shuttingDown bool
@@ -713,10 +716,15 @@ func (r *EphemeralRIB) RegisterSource(name string, preference int, ttl time.Dura
 	snap := sourceSnapshotLocked(s)
 	notifyFn = r.onChange
 	if len(touched) == 0 {
-		// Pure source creation or lease renewal: never fail or stall on
-		// unrelated dirty repair debt.
+		hasRoutes := len(s.routes) > 0
 		r.ensureReaperLocked()
 		r.mu.Unlock()
+		if hasRoutes {
+			// Best-effort kernel readback & reinstall for this source's routes
+			// on unchanged renewal (#20055). Never fails the lease renewal on
+			// transient apply errors (preserves #19594 isolation).
+			notifyOps = r.reconcileSourceMissingProgrammed(name, now)
+		}
 		return snap, nil
 	}
 	r.mu.Unlock()
@@ -895,6 +903,7 @@ func (r *EphemeralRIB) applyRoutes(source string, routes []EphemeralRoute, syncA
 	notifyFn = r.onChange
 	r.mu.Unlock()
 
+	r.invalidateMissingKernelRoutesForKeys(touched)
 	ops, err := r.executeTransaction(source, touched, syncAll, rollback, now)
 	notifyOps = ops
 	if err != nil {

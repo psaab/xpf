@@ -340,7 +340,14 @@ func (r *EphemeralRIB) executeTransaction(
 		r.mu.Lock()
 		for _, k := range allKeys {
 			r.syncKeyActiveLocked(k)
-			delete(r.dirty, k)
+			prog, hasProg := r.programmed[k]
+			if len(computeKeyDelta(prog, hasProg, r.desiredBestLocked(k))) > 0 {
+				owner := r.resolveDirtyOwnerLocked(k, source)
+				r.recordDirtyLocked(k, owner, now, nil)
+				r.ensureReaperLocked()
+			} else {
+				delete(r.dirty, k)
+			}
 		}
 		r.mu.Unlock()
 		return executed, nil
@@ -429,6 +436,21 @@ func (r *EphemeralRIB) reconcileExpiryAndDirty(
 		key          ephRouteKey
 		originSource string
 		ops          []EphemeralFIBOp
+	}
+
+	r.mu.Lock()
+	if r.closed || r.shuttingDown {
+		r.mu.Unlock()
+		return nil, "", nil
+	}
+	verifyKernel := r.kernelVerifyPending
+	if verifyKernel {
+		r.kernelVerifyPending = false
+	}
+	r.mu.Unlock()
+
+	if verifyKernel {
+		r.invalidateMissingKernelRoutesForKeys(nil)
 	}
 
 	r.mu.Lock()
@@ -616,6 +638,7 @@ type ephemeralResidualRoute struct {
 
 type ephemeralResidualApplier interface {
 	listResidualEphemeralRoutes() ([]ephemeralResidualRoute, error)
+	listResidualEphemeralRoutesByFamily(family int) ([]ephemeralResidualRoute, error)
 	deleteResidualEphemeralRoute(rt ephemeralResidualRoute) error
 }
 
@@ -698,7 +721,7 @@ func residualRoutePrefix(r netlink.Route, family int) (netip.Prefix, bool) {
 	}
 }
 
-func (a *netlinkEphemeralApplier) listResidualEphemeralRoutes() ([]ephemeralResidualRoute, error) {
+func (a *netlinkEphemeralApplier) listResidualEphemeralRoutesByFamily(family int) ([]ephemeralResidualRoute, error) {
 	if a == nil || a.handle == nil {
 		return nil, fmt.Errorf("%w: netlink handle unavailable", ErrEphemeralFIBApply)
 	}
@@ -708,30 +731,44 @@ func (a *netlinkEphemeralApplier) listResidualEphemeralRoutes() ([]ephemeralResi
 	}
 	const filterMask = netlink.RT_FILTER_TABLE | netlink.RT_FILTER_PROTOCOL
 
+	routes, err := a.handle.RouteListFiltered(family, filter, filterMask)
+	if err != nil {
+		return nil, fmt.Errorf("list residual ephemeral routes (%s): %w", familyName(family), err)
+	}
+	var out []ephemeralResidualRoute
+	for _, rt := range routes {
+		// Defense in depth: only ever consider owned protocol-0x59 routes
+		// in non-reserved routing tables.
+		if int(rt.Protocol) != RTProtoEphemeral || isReservedEphemeralTableID(rt.Table) {
+			continue
+		}
+		pfx, ok := residualRoutePrefix(rt, family)
+		if !ok {
+			continue
+		}
+		out = append(out, ephemeralResidualRoute{
+			tableID:  rt.Table,
+			prefix:   pfx,
+			priority: rt.Priority,
+		})
+	}
+	sortResidualRoutes(out)
+	return out, nil
+}
+
+func (a *netlinkEphemeralApplier) listResidualEphemeralRoutes() ([]ephemeralResidualRoute, error) {
+	if a == nil || a.handle == nil {
+		return nil, fmt.Errorf("%w: netlink handle unavailable", ErrEphemeralFIBApply)
+	}
 	var out []ephemeralResidualRoute
 	var errs error
 	for _, family := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
-		routes, err := a.handle.RouteListFiltered(family, filter, filterMask)
+		routes, err := a.listResidualEphemeralRoutesByFamily(family)
 		if err != nil {
-			errs = errors.Join(errs, fmt.Errorf("list residual ephemeral routes (%s): %w", familyName(family), err))
+			errs = errors.Join(errs, err)
 			continue
 		}
-		for _, rt := range routes {
-			// Defense in depth: only ever consider owned protocol-0x59 routes
-			// in non-reserved routing tables.
-			if int(rt.Protocol) != RTProtoEphemeral || isReservedEphemeralTableID(rt.Table) {
-				continue
-			}
-			pfx, ok := residualRoutePrefix(rt, family)
-			if !ok {
-				continue
-			}
-			out = append(out, ephemeralResidualRoute{
-				tableID:  rt.Table,
-				prefix:   pfx,
-				priority: rt.Priority,
-			})
-		}
+		out = append(out, routes...)
 	}
 	sortResidualRoutes(out)
 	return out, errs
@@ -826,4 +863,307 @@ func (r *EphemeralRIB) ReconcileResidualRoutes() (int, error) {
 	}
 
 	return removed, errs
+}
+
+// InvalidateKernelRoute removes a confirmed kernel route from r.programmed when
+// Linux withdraws it out of band (for example on link deletion/recreation),
+// immediately flipping Active to false and queuing repair debt for the reaper
+// if a desired winner still exists (#20055).
+//
+// Serialized under r.applyMu so r.programmed mutations cannot race in-flight
+// transactions. When the applier supports kernel readback, the route's absence
+// in Linux is verified before invalidating so a delayed self-emitted
+// RTM_DELROUTE (e.g. from delete+readd or IPv6 RouteReplace) cannot drop a
+// live programmed entry.
+func (r *EphemeralRIB) InvalidateKernelRoute(tableID int, prefix netip.Prefix, priority int) bool {
+	if r == nil || !prefix.IsValid() || prefix.Addr().Is4In6() {
+		return false
+	}
+	k := ephRouteKey{tableID: tableID, prefix: prefix.Masked()}
+
+	r.applyMu.Lock()
+	defer r.applyMu.Unlock()
+
+	r.mu.Lock()
+	if r.closed || r.shuttingDown {
+		r.mu.Unlock()
+		return false
+	}
+	prog, hasProg := r.programmed[k]
+	if !hasProg {
+		r.mu.Unlock()
+		return false
+	}
+	progPrio := EphemeralRoutePriority(prog.Preference, prog.Metric)
+	if priority > 0 && progPrio != priority {
+		r.mu.Unlock()
+		return false
+	}
+	applier := r.applier
+	r.mu.Unlock()
+
+	if residualApplier, ok := applier.(ephemeralResidualApplier); ok {
+		fam := netlink.FAMILY_V4
+		if k.prefix.Addr().Is6() {
+			fam = netlink.FAMILY_V6
+		}
+		if routes, err := residualApplier.listResidualEphemeralRoutesByFamily(fam); err == nil {
+			for _, rt := range routes {
+				if rt.tableID == k.tableID && rt.prefix == k.prefix && rt.priority == progPrio {
+					return false
+				}
+			}
+		}
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || r.shuttingDown {
+		return false
+	}
+	prog, hasProg = r.programmed[k]
+	if !hasProg {
+		return false
+	}
+	if priority > 0 && EphemeralRoutePriority(prog.Preference, prog.Metric) != priority {
+		return false
+	}
+	delete(r.programmed, k)
+	r.syncKeyActiveLocked(k)
+	if desired := r.desiredBestLocked(k); desired != nil {
+		entry := r.dirty[k]
+		if entry == nil {
+			entry = &ephRepairEntry{originSource: desired.Source}
+			r.dirty[k] = entry
+		}
+		entry.lastErr = "kernel ephemeral route removed out of band"
+		entry.nextRetryAt = r.nowFn()
+		r.ensureReaperLocked()
+	}
+	return true
+}
+
+// HandleKernelRouteDelete processes a kernel RTM_DELROUTE event for an owned
+// RTProtoEphemeral route and invalidates matching r.programmed state (#20055).
+func (r *EphemeralRIB) HandleKernelRouteDelete(rt netlink.Route) bool {
+	if r == nil || int(rt.Protocol) != RTProtoEphemeral {
+		return false
+	}
+	family := rt.Family
+	if family == 0 && rt.Dst != nil {
+		if rt.Dst.IP.To4() != nil {
+			family = netlink.FAMILY_V4
+		} else {
+			family = netlink.FAMILY_V6
+		}
+	}
+	pfx, ok := residualRoutePrefix(rt, family)
+	if !ok {
+		return false
+	}
+	return r.InvalidateKernelRoute(rt.Table, pfx, rt.Priority)
+}
+
+// RequestKernelVerify schedules a kernel readback verification of r.programmed
+// on the next reaper sweep (used after route-listener gaps or overflows, #20055).
+func (r *EphemeralRIB) RequestKernelVerify() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || r.shuttingDown {
+		return
+	}
+	r.kernelVerifyPending = true
+	r.ensureReaperLocked()
+}
+
+// invalidateMissingKernelRoutesForKeys reads back RTProtoEphemeral kernel
+// routes for the families touched by keys (or all programmed keys when keys is
+// nil) and invalidates any r.programmed entry absent from Linux (#20055).
+// Caller MUST hold r.applyMu and MUST NOT hold r.mu.
+func (r *EphemeralRIB) invalidateMissingKernelRoutesForKeys(keys []ephRouteKey) []ephRouteKey {
+	r.mu.Lock()
+	if r.closed || r.shuttingDown {
+		r.mu.Unlock()
+		return nil
+	}
+	applier := r.applier
+	var checkKeys []ephRouteKey
+	needV4, needV6 := false, false
+	if len(keys) == 0 {
+		for k := range r.programmed {
+			checkKeys = append(checkKeys, k)
+			if k.prefix.Addr().Is6() {
+				needV6 = true
+			} else {
+				needV4 = true
+			}
+		}
+	} else {
+		seen := make(map[ephRouteKey]struct{}, len(keys))
+		for _, k := range keys {
+			if _, dup := seen[k]; dup {
+				continue
+			}
+			if _, hasProg := r.programmed[k]; hasProg {
+				seen[k] = struct{}{}
+				checkKeys = append(checkKeys, k)
+				if k.prefix.Addr().Is6() {
+					needV6 = true
+				} else {
+					needV4 = true
+				}
+			}
+		}
+	}
+	r.mu.Unlock()
+
+	if len(checkKeys) == 0 {
+		return nil
+	}
+	residualApplier, ok := applier.(ephemeralResidualApplier)
+	if !ok {
+		return nil
+	}
+
+	present := make(map[ephResidualKey]bool)
+	checkedFamily := map[int]bool{}
+	for _, family := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
+		if (family == netlink.FAMILY_V4 && !needV4) || (family == netlink.FAMILY_V6 && !needV6) {
+			continue
+		}
+		routes, err := residualApplier.listResidualEphemeralRoutesByFamily(family)
+		if err != nil {
+			continue
+		}
+		checkedFamily[family] = true
+		for _, rt := range routes {
+			present[ephResidualKey{tableID: rt.tableID, prefix: rt.prefix, priority: rt.priority}] = true
+		}
+	}
+	if len(checkedFamily) == 0 {
+		return nil
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || r.shuttingDown {
+		return nil
+	}
+	now := r.nowFn()
+	var missing []ephRouteKey
+	for _, k := range checkKeys {
+		fam := netlink.FAMILY_V4
+		if k.prefix.Addr().Is6() {
+			fam = netlink.FAMILY_V6
+		}
+		if !checkedFamily[fam] {
+			continue
+		}
+		prog, hasProg := r.programmed[k]
+		if !hasProg {
+			continue
+		}
+		rk := ephResidualKey{
+			tableID:  k.tableID,
+			prefix:   k.prefix,
+			priority: EphemeralRoutePriority(prog.Preference, prog.Metric),
+		}
+		if present[rk] {
+			continue
+		}
+		delete(r.programmed, k)
+		r.syncKeyActiveLocked(k)
+		if desired := r.desiredBestLocked(k); desired != nil {
+			entry := r.dirty[k]
+			if entry == nil {
+				entry = &ephRepairEntry{originSource: desired.Source}
+				r.dirty[k] = entry
+			}
+			entry.lastErr = "kernel ephemeral route missing on readback"
+			entry.nextRetryAt = now
+			r.ensureReaperLocked()
+		}
+		missing = append(missing, k)
+	}
+	sortRouteKeys(missing)
+	return missing
+}
+
+// reconcileSourceMissingProgrammed verifies source's currently programmed
+// routes against Linux on lease renewal and attempts best-effort reinstallation
+// for any missing or dirty keys owned by source (#20055). Failures leave Active
+// false and retain reaper repair debt without failing the lease renewal.
+// Caller MUST hold r.applyMu and MUST NOT hold r.mu.
+func (r *EphemeralRIB) reconcileSourceMissingProgrammed(source string, now time.Time) []EphemeralFIBOp {
+	r.mu.Lock()
+	if r.closed || r.shuttingDown {
+		r.mu.Unlock()
+		return nil
+	}
+	s := r.sources[source]
+	if s == nil || len(s.routes) == 0 {
+		r.mu.Unlock()
+		return nil
+	}
+	sourceKeys := make([]ephRouteKey, 0, len(s.routes))
+	for k := range s.routes {
+		sourceKeys = append(sourceKeys, k)
+	}
+	applier := r.applier
+	r.mu.Unlock()
+
+	r.invalidateMissingKernelRoutesForKeys(sourceKeys)
+
+	r.mu.Lock()
+	if r.closed || r.shuttingDown {
+		r.mu.Unlock()
+		return nil
+	}
+	type repairItem struct {
+		key ephRouteKey
+		ops []EphemeralFIBOp
+	}
+	sortRouteKeys(sourceKeys)
+	var items []repairItem
+	for _, k := range sourceKeys {
+		desired := r.desiredBestLocked(k)
+		if desired == nil || desired.Source != source {
+			continue
+		}
+		prog, hasProg := r.programmed[k]
+		ops := computeKeyDelta(prog, hasProg, desired)
+		if len(ops) > 0 {
+			items = append(items, repairItem{key: k, ops: ops})
+		}
+	}
+	r.mu.Unlock()
+
+	if len(items) == 0 {
+		return nil
+	}
+	var succeeded []EphemeralFIBOp
+	for _, item := range items {
+		var keyErr error
+		for _, op := range item.ops {
+			if err := r.applyOpUpdateProgrammed(applier, op); err != nil {
+				keyErr = err
+				break
+			}
+			succeeded = append(succeeded, op)
+		}
+		r.mu.Lock()
+		r.syncKeyActiveLocked(item.key)
+		prog, hasProg := r.programmed[item.key]
+		if len(computeKeyDelta(prog, hasProg, r.desiredBestLocked(item.key))) > 0 {
+			r.recordDirtyLocked(item.key, source, now, keyErr)
+			r.ensureReaperLocked()
+		} else {
+			delete(r.dirty, item.key)
+		}
+		r.mu.Unlock()
+	}
+	return succeeded
 }

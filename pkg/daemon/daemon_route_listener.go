@@ -116,6 +116,13 @@ func (d *Daemon) routeListener(ctx context.Context, loop *coalesce.Loop) {
 		},
 		OnReceiveError: d.routeListenerErrorCallback(loop),
 		OnEvent: func(upd netlink.RouteUpdate) {
+			if upd.Type == unix.RTM_DELROUTE && int(upd.Route.Protocol) == routing.RTProtoEphemeral {
+				if d.routing != nil {
+					if rib := d.routing.EphemeralRIB(); rib != nil {
+						rib.HandleKernelRouteDelete(upd.Route)
+					}
+				}
+			}
 			if !routeEventWarrantsRefresh(upd.Route.Table, d.importedRouteTableIDs()) {
 				return
 			}
@@ -156,6 +163,11 @@ func (d *Daemon) routeUpdateAffectsCarveouts(upd netlink.RouteUpdate) bool {
 // A missing loop is a no-op, and a present loop receives exactly one catch-up
 // mark for the subscription gap.
 func (d *Daemon) routeListenerCatchUp(loop *coalesce.Loop) {
+	if d != nil && d.routing != nil {
+		if rib := d.routing.EphemeralRIB(); rib != nil {
+			rib.RequestKernelVerify()
+		}
+	}
 	if loop == nil {
 		return
 	}
@@ -200,6 +212,11 @@ func (d *Daemon) routeListenerErrorCallback(loop *coalesce.Loop) func(error) {
 		// nlWatch already logs the receive error under watcher=route;
 		// this callback's job is the counter + the refresh mark.
 		d.routeListenerErrors.Add(1)
+		if d != nil && d.routing != nil {
+			if rib := d.routing.EphemeralRIB(); rib != nil {
+				rib.RequestKernelVerify()
+			}
+		}
 		d.routeListenerCarveoutDirty.Store(true)
 		loop.Mark()
 	}
