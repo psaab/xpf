@@ -938,6 +938,8 @@ xpf-userspace-dp	afxdp::frame::tests_shim_wg_classify_8274::local_destination_is
 xpf-userspace-dp	afxdp::frame::tests_shim_wg_classify_8274::only_type_four_is_claimed_by_the_worker_8274
 xpf-userspace-dp	afxdp::frame::tests_shim_wg_classify_8274::steered_set_membership_9587
 xpf-userspace-dp	afxdp::frame::tests_shim_wg_classify_8274::unreadable_payload_stays_kernel_steered_8274
+xpf-userspace-dp	afxdp::frame::tests_tcp_addr_20225_20443::invalid_rfc1812_sources_refused_by_icmp_and_tcp_reply_builders_20443
+xpf-userspace-dp	afxdp::frame::tests_tcp_addr_20225_20443::qinq_tcp_reject_and_syn_cookie_replies_preserve_stacked_tags_20225
 xpf-userspace-dp	afxdp::frame::tests_ttl_descriptor_dscp::adjust_l4_checksum_port_preserves_udp_zero_both_families
 xpf-userspace-dp	afxdp::frame::tests_ttl_descriptor_dscp::apply_descriptor_fabric_redirect_skips_nat_when_flag_is_false
 xpf-userspace-dp	afxdp::frame::tests_ttl_descriptor_dscp::apply_descriptor_ipv4_dnat_removes_vlan

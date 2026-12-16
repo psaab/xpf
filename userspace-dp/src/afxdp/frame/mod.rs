@@ -3074,6 +3074,10 @@ mod tests_10661_atomic_chain;
 #[path = "tests_frame_qinq_dscp_20097_20098.rs"]
 mod tests_frame_qinq_dscp_20097_20098;
 
+#[cfg(test)]
+#[path = "tests_tcp_addr_20225_20443.rs"]
+mod tests_tcp_addr_20225_20443;
+
 // #1824: proptest property harness (parse no-panic/bounds, NAT
 // round-trip + descriptor-vs-generic differential, TSO reassembly).
 // `not(miri)` because proptest case loops are intractable under the

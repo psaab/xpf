@@ -228,8 +228,12 @@ pub(in crate::afxdp) fn source_is_invalid_for_icmp_error(addr_family: u8, packet
             let Some(src) = packet.get(12..16) else {
                 return true;
             };
-            let src = Ipv4Addr::new(src[0], src[1], src[2], src[3]);
-            src.is_unspecified() || src.is_loopback() || src.is_multicast() || src.is_broadcast()
+            // #20443: RFC 1812 §4.3.2.7 / §5.3.7 forbid originating ICMP errors
+            // (and reflected replies) to "this network" (0.0.0.0/8), loopback
+            // (127.0.0.0/8), multicast (224.0.0.0/4), and Class E reserved +
+            // limited broadcast (240.0.0.0/4, including 255.255.255.255).
+            let o0 = src[0];
+            o0 == 0 || o0 == 127 || o0 >= 224
         }
         libc::AF_INET6 => {
             // IPv6 source is header bytes 8..24. IPv6 has no broadcast;

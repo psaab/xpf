@@ -607,10 +607,10 @@ pub(in crate::afxdp) fn clamp_tcp_mss(packet: &mut [u8], max_mss: u16) -> bool {
 }
 
 /// Maximum wire length of a synthesized SYN-cookie or TCP-reject reply frame:
-/// 18-byte VLAN Ethernet header + 40-byte IPv6 header + 24-byte TCP header
-/// (including the 4-byte MSS option).
+/// 22-byte QinQ Ethernet header + 40-byte IPv6 header + 24-byte TCP header
+/// (including the 4-byte MSS option) (#20225).
 pub(in crate::afxdp) const SYN_COOKIE_REPLY_MAX_FRAME_LEN: usize =
-    18 + 40 + TCP_MIN_HEADER_LEN + TCP_MSS_OPTION_LEN;
+    22 + 40 + TCP_MIN_HEADER_LEN + TCP_MSS_OPTION_LEN;
 
 /// Build the SYN-cookie challenge reply for a threshold-exceeded SYN directly
 /// into caller-provided stack/reusable storage (`out.len() >= frame_len`).
@@ -881,6 +881,13 @@ fn parse_tcp_reply_source(frame: &[u8]) -> Option<TcpReplySource> {
         6 => libc::AF_INET6 as u8,
         _ => return None,
     };
+    // #20443: refuse reflected TCP replies (policy/filter reject RST,
+    // SYN-cookie SYN+ACK, and cookie ACK-RST) to forbidden L3 source classes
+    // (0/8, 127/8, 224/4, 240/4 in IPv4; ::, ::1, ff00::/8 in IPv6), matching
+    // the shared ICMP error gate beside the L2 group/broadcast refusal above.
+    if crate::afxdp::frame::inspect::source_is_invalid_for_icmp_error(addr_family, ip) {
+        return None;
+    }
     // #8597 K37: DECLINE a non-first fragment, the same gate `clamp_tcp_mss`
     // takes 250 lines above.
     //
@@ -1087,16 +1094,14 @@ fn build_syn_cookie_tcp_reply_v6(
 }
 
 fn write_reply_eth_header(frame: &[u8], out: &mut [u8], l3: usize) -> Option<()> {
-    if l3 != 14 && l3 != 18 {
+    // #20225: support untagged (14B), single-tag VLAN (18B), and stacked QinQ (22B)
+    // Ethernet headers, preserving both outer S-TAG and inner C-TAG on replies.
+    if l3 != 14 && l3 != 18 && l3 != 22 {
         return None;
     }
     out.get_mut(0..6)?.copy_from_slice(frame.get(6..12)?);
     out.get_mut(6..12)?.copy_from_slice(frame.get(0..6)?);
-    if l3 == 18 {
-        out.get_mut(12..18)?.copy_from_slice(frame.get(12..18)?);
-    } else {
-        out.get_mut(12..14)?.copy_from_slice(frame.get(12..14)?);
-    }
+    out.get_mut(12..l3)?.copy_from_slice(frame.get(12..l3)?);
     Some(())
 }
 
