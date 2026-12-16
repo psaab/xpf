@@ -85,27 +85,59 @@ def _split_go_flags(raw):
     return fields
 
 
-def _check_go_flags(root):
-    # Read the EFFECTIVE flags: `go env GOFLAGS` merges `go env -w`
-    # persisted flags that os.environ cannot see. Run it with cwd=root:
-    # relative GOENV paths resolve from the caller directory, so a query
-    # anywhere else can inspect a different env file than the build
-    # consumes (Astra F2). On ANY discovery failure refuse: falling back
-    # to possibly-empty os.environ would certify persisted redirections
-    # as clean (Astra F1).
+def _query_go_env(root):
+    # Read effective Go env vars from cwd=root so relative GOENV paths and
+    # parent `go.work` discovery resolve from the probed repository root
+    # (Astra F2, #20482). Keeping GOFLAGS as argv[2] preserves compatibility
+    # with unit tests that stub `["go", "env", "GOFLAGS", ...]`. On ANY
+    # discovery failure refuse (Astra F1).
+    vars_to_query = ("GOFLAGS", "GOWORK", "GOROOT", "GOMODCACHE", "GOCACHE")
     try:
         env_result = subprocess.run(
-            ["go", "env", "GOFLAGS"],
+            ["go", "env", *vars_to_query],
             cwd=root,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, check=False)
     except OSError as e:
-        raise ProvenanceError(f"cannot discover effective GOFLAGS for provenance: {e}") from e
-    if env_result.returncode != 0:
         raise ProvenanceError(
-            "cannot discover effective GOFLAGS for provenance: "
-            f"go env exited {env_result.returncode}: {env_result.stderr.strip()}")
-    raw = env_result.stdout.strip()
+            f"cannot discover effective GOFLAGS/GOWORK for provenance: {e}") from e
+    if env_result.returncode != 0:
+        detail = os.fsdecode(env_result.stderr).strip()
+        raise ProvenanceError(
+            "cannot discover effective GOFLAGS/GOWORK for provenance: "
+            f"go env exited {env_result.returncode}: {detail}")
+    raw_out = os.fsdecode(env_result.stdout)
+    if not raw_out.strip():
+        return {k: "" for k in vars_to_query}
+    lines = raw_out.splitlines()
+    if len(lines) == len(vars_to_query):
+        return {k: v.strip() for k, v in zip(vars_to_query, lines)}
+    # Fallback when a variable (e.g., quoted GOFLAGS) contains an embedded newline.
+    try:
+        json_result = subprocess.run(
+            ["go", "env", "-json", *vars_to_query],
+            cwd=root,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, check=False)
+    except OSError as e:
+        raise ProvenanceError(
+            f"cannot discover effective GOFLAGS/GOWORK for provenance: {e}") from e
+    if json_result.returncode != 0:
+        detail = os.fsdecode(json_result.stderr).strip()
+        raise ProvenanceError(
+            "cannot discover effective GOFLAGS/GOWORK for provenance: "
+            f"go env -json exited {json_result.returncode}: {detail}")
+    try:
+        parsed = json.loads(os.fsdecode(json_result.stdout))
+    except (json.JSONDecodeError, TypeError) as e:
+        raise ProvenanceError(
+            f"cannot discover effective GOFLAGS/GOWORK for provenance: {e}") from e
+    return {k: str(parsed.get(k) or "").strip() for k in vars_to_query}
+
+
+def _check_go_flags(root):
+    go_env = _query_go_env(root)
+    raw = go_env.get("GOFLAGS", "")
     if not raw:
         # go env succeeded but reports no flags. Reachable only with
         # whitespace-only GOFLAGS (go env echoes it, .strip() empties
@@ -125,6 +157,21 @@ def _check_go_flags(root):
                     "provenance cannot attest; unset that flag before "
                     "building")
 
+    # #20482: Refuse active Go workspaces (explicit GOWORK, GOENV file, or
+    # auto-discovered go.work in root or any parent directory). A workspace
+    # can substitute mutable out-of-root modules into packaged Go builds.
+    gowork = go_env.get("GOWORK", "")
+    if not gowork:
+        env_gowork = os.environ.get("GOWORK", "").strip()
+        if env_gowork not in ("", "off", "auto"):
+            gowork = env_gowork
+    if gowork not in ("", "off"):
+        raise ProvenanceError(
+            f"active Go workspace (GOWORK={gowork}) redirects build inputs "
+            "that source provenance cannot attest; set GOWORK=off or remove "
+            "go.work before building")
+    return go_env
+
 
 def _warn_scan_failure(command, result):
     detail = os.fsdecode(result.stderr).strip()
@@ -136,7 +183,16 @@ def _warn_scan_failure(command, result):
               "build inputs", file=sys.stderr)
 
 
-def _compiled_sources(root):
+def _path_within(base, path):
+    if not base:
+        return False
+    try:
+        return os.path.commonpath((base, path)) == base
+    except ValueError:
+        return False
+
+
+def _compiled_sources(root, go_env=None):
     """Return repo-relative files consumed by the packaged Makefile Go builds."""
     try:
         result = subprocess.run(
@@ -157,6 +213,13 @@ def _compiled_sources(root):
         print(f"WARNING: cannot decode compiled Go input list: {e}",
               file=sys.stderr)
         return None
+    real_root = os.path.realpath(root)
+    trusted_external = []
+    if isinstance(go_env, dict):
+        for key in ("GOROOT", "GOMODCACHE", "GOCACHE"):
+            val = str(go_env.get(key) or "").strip()
+            if val:
+                trusted_external.append(os.path.realpath(val))
     decoder = json.JSONDecoder()
     offset = 0
     sources = set()
@@ -174,6 +237,7 @@ def _compiled_sources(root):
             directory = package.get("Dir")
             if not directory:
                 continue
+            is_standard = bool(package.get("Standard"))
             for field in (
                     "CompiledGoFiles", "GoFiles", "CgoFiles",
                     "EmbedFiles", "CFiles", "CXXFiles", "MFiles",
@@ -183,11 +247,20 @@ def _compiled_sources(root):
                     path = name if os.path.isabs(name) else os.path.join(
                         directory, name)
                     path = os.path.abspath(path)
-                    try:
-                        if os.path.commonpath((root, path)) == root:
-                            sources.add(os.path.relpath(path, root))
-                    except ValueError:
+                    real_path = os.path.realpath(path)
+                    if _path_within(real_root, real_path):
+                        sources.add(os.path.relpath(real_path, real_root))
                         continue
+                    if is_standard or any(
+                            _path_within(base, real_path)
+                            for base in trusted_external):
+                        continue
+                    # #20482: Never silently drop an out-of-root non-stdlib,
+                    # non-module-cache compiled source (e.g., local replace
+                    # or workspace module outside the repository root).
+                    raise ProvenanceError(
+                        f"compiled Go input {path!r} lies outside repository "
+                        f"root {root!r} and cannot be attested")
     except (UnicodeDecodeError, json.JSONDecodeError, TypeError) as e:
         print(f"WARNING: cannot parse compiled Go input list: {e}",
               file=sys.stderr)
@@ -195,8 +268,8 @@ def _compiled_sources(root):
     return sources
 
 
-def _ignored_compiled_sources(root):
-    sources = _compiled_sources(root)
+def _ignored_compiled_sources(root, go_env=None):
+    sources = _compiled_sources(root, go_env=go_env)
     if sources is None:
         return None
     if not sources:
@@ -251,7 +324,7 @@ def source_tree_dirty(root):
     if not os.path.isdir(root):
         raise ProvenanceError(
             f"cannot attest build inputs: root {root!r} is not a directory")
-    _check_go_flags(root)
+    go_env = _check_go_flags(root)
     try:
         tracked = subprocess.run(
             ["git", "-C", root, "diff", "HEAD", "--quiet"],
@@ -266,7 +339,7 @@ def source_tree_dirty(root):
         *UNTRACKED_BUILD_INPUTS)
     if untracked is None:
         return True
-    ignored_compiled = _ignored_compiled_sources(root)
+    ignored_compiled = _ignored_compiled_sources(root, go_env=go_env)
     if ignored_compiled is None:
         return True
     return tracked.returncode != 0 or bool(untracked) or ignored_compiled

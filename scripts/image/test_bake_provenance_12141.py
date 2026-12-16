@@ -742,6 +742,105 @@ class BuildProvenanceTests(unittest.TestCase):
             f"debian/rules packaged Go targets {sorted(packaged_go_pkgs)}",
         )
 
+    def test_parent_and_explicit_gowork_are_refused_20482(self):
+        """Regression for #20482: parent go.work and explicit GOWORK must refuse."""
+        ws_root = Path(tempfile.mkdtemp(prefix="xpf-gowork-20482."))
+        self.addCleanup(shutil.rmtree, ws_root, ignore_errors=True)
+        # Create a sibling repo + out-of-root dependency module under ws_root.
+        repo = ws_root / "repo"
+        shutil.copytree(self.root, repo)
+        dep = ws_root / "depfork"
+        dep.mkdir()
+        (dep / "go.mod").write_text("module example.invalid/depfork\n\ngo 1.24\n")
+        (dep / "dep.go").write_text("package depfork\nvar Value = 42\n")
+        go_work = ws_root / "go.work"
+        go_work.write_text("go 1.24\n\nuse (\n\t./repo\n\t./depfork\n)\n")
+
+        # 1. Parent-discovered go.work (GOWORK unset / auto): must refuse.
+        env_auto = self.probe_env()
+        env_auto.pop("GOWORK", None)
+        env_auto["GOENV"] = "off"
+        res_auto = subprocess.run(
+            [sys.executable, str(_HERE / "build_provenance.py"),
+             "--dirty-suffix", "--root", str(repo)],
+            cwd=str(repo), env=env_auto, capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(res_auto.returncode, 0,
+                            f"parent go.work should refuse, got stdout={res_auto.stdout!r}")
+        self.assertIn("active Go workspace", res_auto.stderr)
+
+        # 2. Explicit GOWORK env var pointing outside root: must refuse.
+        env_explicit = self.probe_env()
+        env_explicit["GOWORK"] = str(go_work)
+        env_explicit["GOENV"] = "off"
+        res_explicit = subprocess.run(
+            [sys.executable, str(_HERE / "build_provenance.py"),
+             "--dirty-suffix", "--root", str(self.root)],
+            cwd=str(self.root), env=env_explicit, capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(res_explicit.returncode, 0)
+        self.assertIn("active Go workspace", res_explicit.stderr)
+
+        # 3. GOENV file setting GOWORK=... discovered from root: must refuse.
+        goenv = ws_root / "goenv"
+        goenv.write_text(f"GOWORK={go_work}\n")
+        env_persist = self.probe_env()
+        env_persist.pop("GOWORK", None)
+        env_persist["GOENV"] = str(goenv)
+        res_persist = subprocess.run(
+            [sys.executable, str(_HERE / "build_provenance.py"),
+             "--dirty-suffix", "--root", str(self.root)],
+            cwd=str(self.root), env=env_persist, capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(res_persist.returncode, 0)
+        self.assertIn("active Go workspace", res_persist.stderr)
+
+        # 4. With GOWORK=off, the clean module build succeeds as clean.
+        env_off = self.probe_env()
+        env_off["GOWORK"] = "off"
+        env_off["GOENV"] = "off"
+        res_off = subprocess.run(
+            [sys.executable, str(_HERE / "build_provenance.py"),
+             "--dirty-suffix", "--root", str(repo)],
+            cwd=str(repo), env=env_off, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(res_off.returncode, 0, res_off.stderr)
+        self.assertEqual(res_off.stdout.strip(), "")
+
+    def test_out_of_root_compiled_replace_source_is_refused_20482(self):
+        """Regression for #20482: out-of-root local replace cannot score clean."""
+        dep = self.root.parent / f"{self.root.name}-localdep"
+        dep.mkdir()
+        self.addCleanup(shutil.rmtree, dep, ignore_errors=True)
+        (dep / "go.mod").write_text("module example.invalid/localdep\n\ngo 1.24\n")
+        (dep / "dep.go").write_text("package localdep\nvar Tag = \"external\"\n")
+
+        (self.root / "go.mod").write_text(
+            "module fixture.local/xpf\n\n"
+            "go 1.24\n\n"
+            "require example.invalid/localdep v0.0.0\n\n"
+            f"replace example.invalid/localdep => {dep}\n"
+        )
+        (self.root / "pkg/app.go").write_text(
+            "package pkg\n"
+            'import _ "fixture.local/xpf/pkg/dataplane"\n'
+            'import "example.invalid/localdep"\n'
+            "var Value = localdep.Tag\n"
+        )
+        self.git("add", "go.mod", "pkg/app.go")
+        self.git("commit", "-qm", "add out-of-root local replace")
+
+        env = self.probe_env()
+        env["GOENV"] = "off"
+        res = subprocess.run(
+            [sys.executable, str(_HERE / "build_provenance.py"),
+             "--dirty-suffix", "--root", str(self.root)],
+            cwd=str(self.root), env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(res.returncode, 0,
+                            f"out-of-root replace should refuse, got stdout={res.stdout!r}")
+        self.assertIn("lies outside repository root", res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
