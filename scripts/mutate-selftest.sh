@@ -1543,6 +1543,85 @@ ck "e2e preflight git-status failure emits FATAL diagnostic (#19573)" "0" "$r"
 ck "e2e preflight git-status failure invokes make ZERO times (#19573)" "0" \
 	"$([ -f "$pf_dir/make.calls" ] && wc -l < "$pf_dir/make.calls" | tr -d ' ' || echo 0)"
 
+echo "== race-leg-only kill attribution (#20396) =="
+ck "empty failing-name list turns KILLED into VOID, never ESCAPED (#20396)" \
+	"VOID(count-based kill unattributed: no failing test names)" \
+	"$(mutation_verdict_for_target KILLED TestRaceTarget)"
+ck "mutation_go_failed_names_text parses top-level, subtest, and spliced names (#20396)" \
+	$'TestParent/subtest\nTestRemoteFailoverDisarmsSupersededBarrier8000\nTestTopLevel' \
+	"$(mutation_go_failed_names_text "$W/anchor.log")"
+cat > "$W/punct.log" <<'EOF'
+    --- FAIL: TestMatrix/case=foo:bar+1,2#3 (0.01s)
+    foo_test.go:10: expected --- FAIL: TestProseNoDuration
+EOF
+ck "mutation_go_failed_names_text keeps punctuated subtests and rejects duration-less prose (#20396)" \
+	"TestMatrix/case=foo:bar+1,2#3" \
+	"$(mutation_go_failed_names_text "$W/punct.log")"
+
+r20396_dir="$W/e2e-20396"
+r20396_repo="$r20396_dir/repo"
+r20396_bin="$r20396_dir/bin"
+mkdir -p "$r20396_repo/pkg/cluster" "$r20396_bin" "$r20396_dir/work"
+cat > "$r20396_repo/pkg/cluster/race.go" <<'EOF'
+package cluster
+func guard() bool { return true }
+EOF
+git -C "$r20396_repo" init -q
+git -C "$r20396_repo" config user.name "mutate-selftest"
+git -C "$r20396_repo" config user.email "mutate-selftest@example.invalid"
+git -C "$r20396_repo" add pkg/cluster/race.go
+git -C "$r20396_repo" commit -q -m "base"
+
+cat > "$r20396_bin/make" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+cat > "$GOTESTJSON" <<'JSON'
+{"Action":"run","Package":"github.com/psaab/xpf/pkg/cluster","Test":"TestRaceGuard"}
+{"Action":"pass","Package":"github.com/psaab/xpf/pkg/cluster","Test":"TestRaceGuard"}
+{"Action":"pass","Package":"github.com/psaab/xpf/pkg/cluster"}
+JSON
+case "${RACE_MODE}" in
+target)
+	echo "=================="
+	echo "WARNING: DATA RACE"
+	echo "=================="
+	echo "--- FAIL: TestRaceGuard (0.02s)"
+	echo "FAIL	github.com/psaab/xpf/pkg/cluster	0.10s"
+	echo "ok  	github.com/psaab/xpf/pkg/cluster	0.05s"
+	exit 1
+	;;
+other)
+	echo "WARNING: DATA RACE"
+	echo "--- FAIL: TestOtherRace (0.01s)"
+	echo "FAIL	github.com/psaab/xpf/pkg/cluster	0.10s"
+	echo "ok  	github.com/psaab/xpf/pkg/cluster	0.05s"
+	exit 1
+	;;
+unattributed)
+	echo "WARNING: DATA RACE"
+	echo "FAIL	github.com/psaab/xpf/pkg/cluster	0.10s"
+	echo "ok  	github.com/psaab/xpf/pkg/cluster	0.05s"
+	exit 1
+	;;
+esac
+EOF
+chmod +x "$r20396_bin/make"
+
+printf 'R1\tpkg/cluster/race.go\treturn true\treturn false\tTestRaceGuard\n' > "$r20396_dir/t.tsv"
+printf 'R2\tpkg/cluster/race.go\treturn true\treturn false\tTestRaceGuard\tDATA RACE\n' > "$r20396_dir/t-expect.tsv"
+
+for case_spec in \
+	"target|$r20396_dir/t.tsv|KILLED|race-only target kill scores KILLED" \
+	"target|$r20396_dir/t-expect.tsv|KILLED|race-only target kill with expect stays KILLED" \
+	"other|$r20396_dir/t.tsv|ESCAPED(other tests failed: TestOtherRace)|race-only other test kill scores ESCAPED(other)" \
+	"unattributed|$r20396_dir/t.tsv|VOID(count-based kill unattributed: no failing test names)|race-only unattributed kill scores VOID"; do
+	IFS='|' read -r rmode rspec rwant rdesc <<< "$case_spec"
+	PATH="$r20396_bin:$PATH" REPO="$r20396_repo" RACE_MODE="$rmode" \
+		MUTATE_WORKDIR="$r20396_dir/work" GOTESTJSON_LOG="$r20396_dir/gotest.json" \
+		bash "$here/mutate.sh" "$rspec" "$r20396_dir/out.tsv" > "$r20396_dir/run.stdout" 2>&1
+	ck "e2e $rdesc (#20396)" "$rwant" "$(awk -F'\t' 'NR==2 { print $8 }' "$r20396_dir/out.tsv")"
+done
+
 echo
 if [ "$fails" -eq 0 ]; then
 	echo "mutate-selftest: all checks passed"

@@ -479,6 +479,30 @@ mutation_go_failed_names_json() {
 		sort -u
 }
 
+# mutation_go_failed_names_text LOG -> sorted unique failing test names from
+# text-mode `go test` output (such as `-race` legs that run with `-json=false`
+# before GOTESTJSON is written, #20396). Handles top-level, indented subtest,
+# and mid-line spliced `--- FAIL: Name (0.01s)` records while ignoring prose
+# and truncated splice fragments.
+mutation_go_failed_names_text() {
+	awk '
+	{
+		n = split($0, parts, /--- FAIL: /)
+		for (i = 2; i <= n; i++) {
+			seg = parts[i]
+			if (match(seg, /^[^[:space:]]+[[:space:]]+\([0-9]+(\.[0-9]+)?s\)/)) {
+				name = substr(seg, 1, RLENGTH)
+				sub(/[[:space:]]+\(.*$/, "", name)
+				names[name] = 1
+			}
+		}
+	}
+	END {
+		for (name in names) print name
+	}
+	' "$1" | sort -u
+}
+
 mutation_rust_collected() {
 	awk '
 	{
@@ -613,6 +637,10 @@ mutation_verdict_for_target() {
 	local verdict="$1" target="$2"
 	shift 2
 	if [ "$verdict" != KILLED ]; then printf '%s\n' "$verdict"; return; fi
+	if [ "$#" -eq 0 ]; then
+		printf 'VOID(count-based kill unattributed: no failing test names)\n'
+		return
+	fi
 	local n
 	for n in "$@"; do
 		if [ "$n" = "$target" ]; then printf 'KILLED\n'; return; fi

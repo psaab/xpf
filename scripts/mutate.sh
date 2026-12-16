@@ -228,16 +228,45 @@ PY
 	# be read as "no failing tests", which is the indistinguishable-from-healthy
 	# value this whole mechanism exists to avoid.
 	attributed=no
+	target_in_json=no
+	expect_checked=no
 	if [ "$lang" = go ] && [ -n "${target:-}" ] && [ -s "$GOTESTJSON_LOG" ] && [[ "$verdict" != VOID* && "$verdict" != REFUSED* ]]; then
-		# shellcheck disable=SC2046  # deliberate word-splitting: the helper
-		# takes the failing names as separate arguments.
-		verdict=$(mutation_verdict_for_target "$verdict" "$target" \
-			$(mutation_go_failed_names_json "$GOTESTJSON_LOG"))
-		attributed=yes
+		# #20396: `-race` legs inside `make test-go` run with `-json=false`
+		# before $GOTESTJSON_LOG is truncated and written by the non-race legs.
+		# Merge failing names from both $GOTESTJSON_LOG and the merged text
+		# $log so a race-leg-only kill is attributed by name (never turned into
+		# `ESCAPED(other tests failed: )`), and fail closed as VOID if a
+		# count-based kill has no attributable test names at all.
+		_json_failed=()
+		while IFS= read -r _fn; do
+			[ -n "$_fn" ] && _json_failed+=("$_fn")
+		done < <(mutation_go_failed_names_json "$GOTESTJSON_LOG")
+		for _fn in "${_json_failed[@]}"; do
+			if [ "$_fn" = "$target" ]; then
+				target_in_json=yes
+				break
+			fi
+		done
+		_all_failed=()
+		while IFS= read -r _fn; do
+			[ -n "$_fn" ] && _all_failed+=("$_fn")
+		done < <({ printf '%s\n' "${_json_failed[@]}"; mutation_go_failed_names_text "$log"; } | sort -u)
+		verdict=$(mutation_verdict_for_target "$verdict" "$target" "${_all_failed[@]}")
+		case "$verdict" in
+		VOID*|REFUSED*) attributed=no ;;
+		*) attributed=yes ;;
+		esac
 		# #9564: the name proves WHICH test failed; the expected message proves
-		# it failed for the reason the cell exists.
+		# it failed for the reason the cell exists. Only consult $GOTESTJSON_LOG
+		# when the target actually failed in the JSON stream; a race-only kill
+		# has no failing JSON events and must not be turned into KILLED-WRONG-MSG.
 		if [ -n "${expect:-}" ]; then
-			verdict=$(mutation_verdict_for_message "$verdict" "$target" "$expect" "$GOTESTJSON_LOG")
+			if [ "$target_in_json" = yes ]; then
+				verdict=$(mutation_verdict_for_message "$verdict" "$target" "$expect" "$GOTESTJSON_LOG")
+				expect_checked=yes
+			elif [ "$verdict" = KILLED ]; then
+				echo "[$label] note: $target failed only in a non-JSON leg (e.g. -race); expect message check skipped (#20396)"
+			fi
 		fi
 	elif [ -n "${expect:-}" ]; then
 		case "$verdict" in
@@ -277,8 +306,12 @@ PY
 			echo "         ^ add a 5th TAB column naming the target test to attribute it (#8231)"
 		fi
 	elif [ "$verdict" = KILLED ]; then
-		echo "         ^ attributed by NAME to $target (#8231)"
-		[ -n "${expect:-}" ] && echo "         ^ and by MESSAGE: its output contains the expected text (#9564)"
+		if [ "$target_in_json" = yes ]; then
+			echo "         ^ attributed by NAME to $target (#8231)"
+			[ "$expect_checked" = yes ] && echo "         ^ and by MESSAGE: its output contains the expected text (#9564)"
+		else
+			echo "         ^ attributed by NAME to $target from non-JSON leg (e.g. -race, #20396)"
+		fi
 	elif [ "$verdict" = KILLED-WRONG-MSG ]; then
 		echo "         ^ $target failed, but its output lacks the expected message: $expect (#9564)"
 	fi
