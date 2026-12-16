@@ -1227,8 +1227,10 @@ func compileExpanded(tree *ConfigTree, opts compileOpts) (*Config, error) {
 	// read is populated in the same order. Do NOT reorder or split the
 	// sub-steps.
 	resolveDerivedConfig(cfg, opts)
-	if err := validateMPLSConfig(cfg); err != nil {
+	if mplsWarns, err := validateMPLSConfig(cfg, opts.lenientMPLSConfig20119); err != nil {
 		return nil, err
+	} else if len(mplsWarns) > 0 {
+		cfg.Warnings = append(cfg.Warnings, mplsWarns...)
 	}
 
 	// #12069: resolve community names used as `then community add|set`

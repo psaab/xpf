@@ -404,16 +404,31 @@ func finalizeMPLSConfig(cfg *Config) {
 
 // validateMPLSConfig validates cross-section MPLS invariants after P5 derivations:
 // static-route imposition labels, swap/PHP nexthop presence and parallel slice
-// arity, and VRF existence for `vrf-pop` targets.
-func validateMPLSConfig(cfg *Config) error {
+// arity, and VRF existence for `vrf-pop` targets. Strict commits fail closed;
+// tolerant loads/peer-syncs (#1960, #20119) warn and quarantine only the
+// offending label-route, LSP, or static-route label stack so unrelated
+// forwarding configuration still boots cleanly.
+func validateMPLSConfig(cfg *Config, tolerant bool) ([]string, error) {
 	if cfg == nil {
+		return nil, nil
+	}
+	var warnings []string
+	checkStatic := func(scope string, routes *[]*StaticRoute) error {
+		kept, warns, err := validateStaticRouteLabels(scope, *routes, tolerant)
+		if err != nil {
+			return err
+		}
+		if tolerant {
+			*routes = kept
+		}
+		warnings = append(warnings, warns...)
 		return nil
 	}
-	if err := validateStaticRouteLabels("routing-options static", cfg.RoutingOptions.StaticRoutes); err != nil {
-		return err
+	if err := checkStatic("routing-options static", &cfg.RoutingOptions.StaticRoutes); err != nil {
+		return nil, err
 	}
-	if err := validateStaticRouteLabels("routing-options rib inet6.0 static", cfg.RoutingOptions.Inet6StaticRoutes); err != nil {
-		return err
+	if err := checkStatic("routing-options rib inet6.0 static", &cfg.RoutingOptions.Inet6StaticRoutes); err != nil {
+		return nil, err
 	}
 	knownVRFs := make(map[string]struct{}, len(cfg.RoutingInstances))
 	for _, ri := range cfg.RoutingInstances {
@@ -421,58 +436,104 @@ func validateMPLSConfig(cfg *Config) error {
 			continue
 		}
 		knownVRFs[ri.Name] = struct{}{}
-		if err := validateStaticRouteLabels("routing-instances "+ri.Name+" static", ri.StaticRoutes); err != nil {
-			return err
+		if err := checkStatic("routing-instances "+ri.Name+" static", &ri.StaticRoutes); err != nil {
+			return nil, err
 		}
-		if err := validateStaticRouteLabels("routing-instances "+ri.Name+" inet6 static", ri.Inet6StaticRoutes); err != nil {
-			return err
+		if err := checkStatic("routing-instances "+ri.Name+" inet6 static", &ri.Inet6StaticRoutes); err != nil {
+			return nil, err
 		}
 	}
 	if cfg.Protocols.MPLS == nil {
-		return nil
+		return warnings, nil
 	}
+	var keptLabelRoutes []*MPLSLabelRoute
 	for _, lr := range cfg.Protocols.MPLS.LabelRoutes {
 		if lr == nil {
 			continue
 		}
 		if err := validateMPLSLabelRoute(lr, knownVRFs); err != nil {
-			return err
+			if !tolerant {
+				return nil, err
+			}
+			warnings = append(warnings, fmt.Sprintf("protocols mpls %v (downgraded to warning on tolerant path; label-route %d quarantined)", err, lr.InLabel))
+			continue
+		}
+		if tolerant {
+			keptLabelRoutes = append(keptLabelRoutes, lr)
 		}
 	}
+	if tolerant {
+		cfg.Protocols.MPLS.LabelRoutes = keptLabelRoutes
+	}
+	var keptLSPs []*MPLSLSPConfig
 	for _, lsp := range cfg.Protocols.MPLS.LSPs {
 		if lsp == nil {
 			continue
 		}
+		var lspErr error
 		if len(lsp.OutLabels) > MaxMPLSStackDepth {
-			return fmt.Errorf("label-switched-path %s: label stack depth %d exceeds maximum %d", lsp.Name, len(lsp.OutLabels), MaxMPLSStackDepth)
-		}
-		if lsp.To != "" {
+			lspErr = fmt.Errorf("label-switched-path %s: label stack depth %d exceeds maximum %d", lsp.Name, len(lsp.OutLabels), MaxMPLSStackDepth)
+		} else if lsp.To != "" {
 			if err := ValidateMPLSLSPDestination(lsp.To); err != nil {
-				return fmt.Errorf("label-switched-path %s: %w", lsp.Name, err)
+				lspErr = fmt.Errorf("label-switched-path %s: %w", lsp.Name, err)
 			}
 		}
-		if lsp.NextHop != "" {
+		if lspErr == nil && lsp.NextHop != "" {
 			if err := ValidateMPLSNextHop(lsp.NextHop); err != nil {
-				return fmt.Errorf("label-switched-path %s: %w", lsp.Name, err)
+				lspErr = fmt.Errorf("label-switched-path %s: %w", lsp.Name, err)
 			}
+		}
+		if lspErr != nil {
+			if !tolerant {
+				return nil, lspErr
+			}
+			warnings = append(warnings, fmt.Sprintf("protocols mpls %v (downgraded to warning on tolerant path; label-switched-path %q quarantined)", lspErr, lsp.Name))
+			continue
+		}
+		if tolerant {
+			keptLSPs = append(keptLSPs, lsp)
 		}
 	}
-	return nil
+	if tolerant {
+		cfg.Protocols.MPLS.LSPs = keptLSPs
+	}
+	return warnings, nil
 }
 
-func validateStaticRouteLabels(scope string, routes []*StaticRoute) error {
+func validateStaticRouteLabels(scope string, routes []*StaticRoute, tolerant bool) ([]*StaticRoute, []string, error) {
+	if len(routes) == 0 {
+		return routes, nil, nil
+	}
+	var kept []*StaticRoute
+	if tolerant {
+		kept = make([]*StaticRoute, 0, len(routes))
+	}
+	var warnings []string
 	for _, sr := range routes {
 		if sr == nil {
 			continue
 		}
+		var routeErr error
 		if len(sr.invalidLabels) > 0 {
-			return fmt.Errorf("%s route %s: invalid MPLS imposition label(s): %s", scope, sr.Destination, strings.Join(sr.invalidLabels, ", "))
+			routeErr = fmt.Errorf("%s route %s: invalid MPLS imposition label(s): %s", scope, sr.Destination, strings.Join(sr.invalidLabels, ", "))
+		} else if len(sr.Labels) > MaxMPLSStackDepth {
+			routeErr = fmt.Errorf("%s route %s: MPLS label stack depth %d exceeds maximum %d", scope, sr.Destination, len(sr.Labels), MaxMPLSStackDepth)
 		}
-		if len(sr.Labels) > MaxMPLSStackDepth {
-			return fmt.Errorf("%s route %s: MPLS label stack depth %d exceeds maximum %d", scope, sr.Destination, len(sr.Labels), MaxMPLSStackDepth)
+		if routeErr != nil {
+			if !tolerant {
+				return routes, nil, routeErr
+			}
+			warnings = append(warnings, fmt.Sprintf("%v (downgraded to warning on tolerant path; static route %s quarantined)", routeErr, sr.Destination))
+			continue
+		}
+		if tolerant {
+			kept = append(kept, sr)
 		}
 	}
-	return nil
+	if tolerant {
+		return kept, warnings, nil
+	}
+	return routes, warnings, nil
 }
 
 func validateMPLSLabelRoute(lr *MPLSLabelRoute, knownVRFs map[string]struct{}) error {

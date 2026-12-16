@@ -4076,6 +4076,10 @@ type compileOpts struct {
 	// (validateGeoIPStrict, #19584) from a hard compile error to a warning on
 	// the tolerant load / peer-sync path.
 	lenientGeoIP bool
+	// lenientMPLSConfig20119 downgrades invalid MPLS label-routes, LSPs, and
+	// static-route label stacks in validateMPLSConfig (#20119) to warnings
+	// with per-entry quarantine on tolerant load / peer-sync paths (#1960).
+	lenientMPLSConfig20119 bool
 }
 
 // strictCompileOpts returns the compileOpts for the strict commit /
@@ -4477,5 +4481,6 @@ func lenientCompileOpts() (o compileOpts) {
 	o.lenientSystemAAA10831 = true
 	o.lenientSystemTimeZone = true
 	o.lenientGeoIP = true
+	o.lenientMPLSConfig20119 = true
 	return o
 }

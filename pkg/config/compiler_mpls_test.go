@@ -226,3 +226,141 @@ func TestMPLSLSPDestinationPrefixStrictValidation19668(t *testing.T) {
 		}
 	}
 }
+
+// TestMPLSLenientQuarantinesInterfaceOnlySwapPHP_20119 verifies that a
+// pre-#19665 persisted config carrying an interface-only swap or php
+// label-route still rejects on strict commit, but compiles cleanly on
+// tolerant load and per-node tolerant sync with a warning while
+// quarantining only the unusable label-route and preserving valid sibling
+// label-routes, zones, policies, and static routes.
+func TestMPLSLenientQuarantinesInterfaceOnlySwapPHP_20119(t *testing.T) {
+	sets := []string{
+		"set interfaces ge-0/0/1 unit 0 family inet address 10.0.1.1/24",
+		"set security zones security-zone trust interfaces ge-0/0/1.0",
+		"set routing-options static route 192.0.2.0/24 next-hop 10.0.1.254",
+		// Legacy pre-#19665 interface-only swap and php label routes:
+		"set mpls label-route 100 swap 200",
+		"set mpls label-route 100 interface ge-0/0/1.0",
+		"set mpls label-route 300 php",
+		"set mpls label-route 300 interface ge-0/0/1.0",
+		// Valid sibling label route that must survive tolerant quarantine:
+		"set mpls label-route 400 swap 401",
+		"set mpls label-route 400 next-hop 10.0.1.2",
+	}
+	tree := flatTreeFromSets(t, sets...)
+
+	// Strict commit must still reject the interface-only routes (#19665).
+	if _, err := CompileConfig(tree); err == nil || !strings.Contains(err.Error(), "at least one next-hop") {
+		t.Fatalf("strict CompileConfig: got err=%v, want next-hop rejection", err)
+	}
+
+	// Tolerant load and per-node peer-sync must both succeed with warnings.
+	for _, tc := range []struct {
+		name    string
+		compile func(*ConfigTree) (*Config, error)
+	}{
+		{name: "CompileConfigLenient", compile: CompileConfigLenient},
+		{name: "CompileConfigForNodeLenient", compile: func(tr *ConfigTree) (*Config, error) {
+			return CompileConfigForNodeLenient(tr, 0)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := tc.compile(tree)
+			if err != nil {
+				t.Fatalf("%s failed on pre-#19665 interface-only MPLS route: %v", tc.name, err)
+			}
+			if cfg.Protocols.MPLS == nil || len(cfg.Protocols.MPLS.LabelRoutes) != 1 || cfg.Protocols.MPLS.LabelRoutes[0].InLabel != 400 {
+				t.Fatalf("expected only valid sibling label-route 400 to survive, got %+v", cfg.Protocols.MPLS)
+			}
+			if cfg.Security.Zones["trust"] == nil {
+				t.Fatalf("unrelated security zone trust was lost")
+			}
+			if len(cfg.RoutingOptions.StaticRoutes) != 1 || cfg.RoutingOptions.StaticRoutes[0].Destination != "192.0.2.0/24" {
+				t.Fatalf("unrelated static route was lost: %+v", cfg.RoutingOptions.StaticRoutes)
+			}
+			var found100, found300 bool
+			for _, w := range cfg.Warnings {
+				if strings.Contains(w, "label-route 100") && strings.Contains(w, "quarantined") {
+					found100 = true
+				}
+				if strings.Contains(w, "label-route 300") && strings.Contains(w, "quarantined") {
+					found300 = true
+				}
+			}
+			if !found100 || !found300 {
+				t.Fatalf("expected quarantine warnings for label-route 100 and 300, got %v", cfg.Warnings)
+			}
+		})
+	}
+}
+
+// TestMPLSLenientQuarantinesInvalidStaticRouteAndLSP_20119 verifies that on
+// tolerant load:
+//   - a static route with an invalid MPLS imposition label or an over-deep
+//     label stack is DROPPED completely (never leaked as an unlabeled IP
+//     route) while valid sibling static routes survive;
+//   - an LSP with an invalid destination (`to not-an-ip`) is quarantined
+//     while valid sibling LSPs survive.
+func TestMPLSLenientQuarantinesInvalidStaticRouteAndLSP_20119(t *testing.T) {
+	t.Run("static_route_invalid_label_and_overdeep_stack_dropped", func(t *testing.T) {
+		sets := []string{
+			"set routing-options static route 192.0.2.0/24 next-hop 10.0.1.1",
+			"set routing-options static route 198.51.100.0/24 next-hop 10.0.1.2 label 9999999",
+			"set routing-options static route 203.0.113.0/24 next-hop 10.0.1.3 label [ 101 102 103 104 105 106 107 108 109 110 111 112 113 ]",
+		}
+		tree := flatTreeFromSets(t, sets...)
+		if _, err := CompileConfig(tree); err == nil {
+			t.Fatal("strict CompileConfig accepted static routes with invalid/over-deep MPLS labels")
+		}
+		cfg, err := CompileConfigLenient(tree)
+		if err != nil {
+			t.Fatalf("CompileConfigLenient failed: %v", err)
+		}
+		if len(cfg.RoutingOptions.StaticRoutes) != 1 || cfg.RoutingOptions.StaticRoutes[0].Destination != "192.0.2.0/24" {
+			t.Fatalf("expected only valid sibling 192.0.2.0/24 to survive (no unlabeled leak), got %+v", cfg.RoutingOptions.StaticRoutes)
+		}
+		var warnBad, warnDeep bool
+		for _, w := range cfg.Warnings {
+			if strings.Contains(w, "198.51.100.0/24") && strings.Contains(w, "quarantined") {
+				warnBad = true
+			}
+			if strings.Contains(w, "203.0.113.0/24") && strings.Contains(w, "quarantined") {
+				warnDeep = true
+			}
+		}
+		if !warnBad || !warnDeep {
+			t.Fatalf("expected quarantine warnings for both offending static routes, got %v", cfg.Warnings)
+		}
+	})
+
+	t.Run("invalid_lsp_destination_quarantined_sibling_kept", func(t *testing.T) {
+		sets := []string{
+			"set protocols mpls label-switched-path lsp-bad to not-an-ip",
+			"set protocols mpls label-switched-path lsp-bad next-hop 10.0.0.2",
+			"set protocols mpls label-switched-path lsp-bad label 1005",
+			"set protocols mpls label-switched-path lsp-good to 10.255.0.2",
+			"set protocols mpls label-switched-path lsp-good next-hop 10.0.0.2",
+			"set protocols mpls label-switched-path lsp-good label 1001",
+		}
+		tree := flatTreeFromSets(t, sets...)
+		if _, err := CompileConfig(tree); err == nil {
+			t.Fatal("strict CompileConfig accepted LSP with invalid destination")
+		}
+		cfg, err := CompileConfigLenient(tree)
+		if err != nil {
+			t.Fatalf("CompileConfigLenient failed: %v", err)
+		}
+		if cfg.Protocols.MPLS == nil || len(cfg.Protocols.MPLS.LSPs) != 1 || cfg.Protocols.MPLS.LSPs[0].Name != "lsp-good" {
+			t.Fatalf("expected only valid sibling lsp-good to survive, got %+v", cfg.Protocols.MPLS)
+		}
+		var warned bool
+		for _, w := range cfg.Warnings {
+			if strings.Contains(w, "lsp-bad") && strings.Contains(w, "quarantined") {
+				warned = true
+			}
+		}
+		if !warned {
+			t.Fatalf("expected quarantine warning for lsp-bad, got %v", cfg.Warnings)
+		}
+	})
+}
