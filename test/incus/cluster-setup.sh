@@ -1167,6 +1167,32 @@ deploy_rolling_deb() {
 	info "Rolling deb deploy complete."
 }
 
+# #20577: gate raw rolling deploy Phase 2 on the secondary reaching `secondary`
+# (not `secondary-hold`/`lost`/`primary`) AND `Takeover ready: yes` on EVERY RG,
+# failing closed on timeout instead of warning and restarting the primary.
+deploy_rolling_wait_secondary_sync() {
+	local secondary="$1"
+	local retries="${2:-${XPF_ROLLING_SYNC_RETRIES:-30}}"
+	local interval="${3:-${XPF_ROLLING_SYNC_INTERVAL:-2}}"
+	local vm_sec rinst sec_node status_out
+	vm_sec=$(vm_name "$secondary")
+	rinst=$(r "$vm_sec")
+	sec_node="node${secondary}"
+	info "Waiting for ${sec_node} to reach secondary and takeover-ready on every RG..."
+	while (( retries > 0 )); do
+		status_out=$(incus exec "$rinst" -- cli -c "show chassis cluster status" 2>/dev/null || true)
+		if [[ -n "$status_out" ]] &&
+			printf '%s\n' "$status_out" | deploy_node_role_every_rg_ok "$sec_node" secondary &&
+			printf '%s\n' "$status_out" | deploy_takeover_ready_every_rg; then
+			info "${sec_node} is secondary and takeover-ready for every RG."
+			return 0
+		fi
+		sleep "$interval"
+		(( retries-- ))
+	done
+	die "Timed out waiting for ${sec_node} to become secondary and takeover-ready on every RG — aborting before deploying primary (node$(( secondary == 0 ? 1 : 0 )))"
+}
+
 # Rolling deploy: secondary first, wait for sync, then primary.
 # This preserves traffic flow — the primary continues forwarding while
 # the secondary upgrades, then the upgraded secondary takes over when
@@ -1188,21 +1214,10 @@ deploy_rolling() {
 	info "Phase 1: Deploying to secondary (node${secondary})..."
 	deploy_vm "$secondary"
 
-	# Wait for the secondary to come up and establish session sync.
-	info "Waiting for node${secondary} to sync..."
-	local vm_sec
-	vm_sec=$(vm_name "$secondary")
-	local retries=30
-	while (( retries > 0 )); do
-		if incus exec "$(r "$vm_sec")" -- cli -c "show chassis cluster status" 2>/dev/null | grep -q "primary\|secondary"; then
-			break
-		fi
-		sleep 2
-		(( retries-- ))
-	done
-	if (( retries == 0 )); then
-		warn "Timed out waiting for node${secondary} — continuing anyway"
-	fi
+	# Wait for the secondary to come up, settle as secondary (not secondary-hold),
+	# and become takeover-ready on every RG (#20577). Aborts before touching
+	# primary on timeout.
+	deploy_rolling_wait_secondary_sync "$secondary"
 	# Extra settle time for session sync bulk transfer.
 	sleep 5
 

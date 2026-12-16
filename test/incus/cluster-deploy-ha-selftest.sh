@@ -157,6 +157,120 @@ else
 	bad "#20155 direct unset deploy redirected to loss (rc=$CASE_RC) log=$(cat "$CASE_LOG") out=$(cat "$CASE_OUT")"
 fi
 
+# ── #20577: raw rolling deploy wait_secondary_sync requires secondary + takeover-ready on every RG and dies on timeout ──
+
+run_20577_case() {
+	local name="$1" seq_dir="$2"
+	local out_file="$WORK/20577-${name}.out"
+	local primary_touched="$WORK/20577-${name}.primary"
+	rm -f "$primary_touched"
+	local rc=0
+	(
+		# Source deploy-lib.sh and extract deploy_rolling_wait_secondary_sync + deploy_rolling
+		# from cluster-setup.sh to drive the real production functions hermetically.
+		# shellcheck source=test/incus/deploy-lib.sh
+		source "$ROOT/test/incus/deploy-lib.sh"
+		eval "$(awk '/^deploy_rolling_wait_secondary_sync\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "$ROOT/test/incus/cluster-setup.sh")"
+		eval "$(awk '/^deploy_rolling\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "$ROOT/test/incus/cluster-setup.sh")"
+		info() { echo "INFO: $*"; }
+		warn() { echo "WARN: $*" >&2; }
+		die()  { echo "DIE: $*" >&2; exit 1; }
+		vm_name() { echo "xpf-fw$1"; }
+		r() { echo "$1"; }
+		sleep() { :; }
+		rolling_detect_secondary() { echo 1; }
+		deploy_vm() {
+			echo "DEPLOY_VM node$1"
+			[[ "$1" == "0" ]] && : >"$primary_touched"
+		}
+		reassert_primary_node0() { echo "REASSERT"; }
+		printf '0\n' >"${seq_dir}/poll_idx"
+		incus() {
+			local poll_idx
+			poll_idx=$(cat "${seq_dir}/poll_idx")
+			poll_idx=$((poll_idx + 1))
+			printf '%s\n' "$poll_idx" >"${seq_dir}/poll_idx"
+			local f="${seq_dir}/${poll_idx}.txt"
+			[[ -f "$f" ]] || f="${seq_dir}/last.txt"
+			cat "$f"
+		}
+		XPF_ROLLING_SYNC_RETRIES=3 XPF_ROLLING_SYNC_INTERVAL=0 deploy_rolling
+	) >"$out_file" 2>&1 || rc=$?
+	CASE_RC="$rc"
+	CASE_OUT="$out_file"
+	CASE_PRIMARY_TOUCHED=0
+	[[ -f "$primary_touched" ]] && CASE_PRIMARY_TOUCHED=1
+}
+
+mk_status_20577() {
+	local n1_role="$1" tr0="$2" tr1="$3" tr2="$4"
+	cat <<EOF
+Redundancy group: 0 , Failover count: 0
+node1  100      ${n1_role}        no       no       None
+  Takeover ready: ${tr0}
+node0  200      primary        no       no       None
+
+Redundancy group: 1 , Failover count: 0
+node1  100      ${n1_role}        no       no       None
+  Takeover ready: ${tr1}
+node0  200      primary        no       no       None
+
+Redundancy group: 2 , Failover count: 0
+node1  100      ${n1_role}        no       no       None
+  Takeover ready: ${tr2}
+node0  200      primary        no       no       None
+EOF
+}
+
+# (2a) secondary-hold held through all retries -> aborts BEFORE deploying primary
+d20577_hold="$WORK/seq-hold"
+mkdir -p "$d20577_hold"
+mk_status_20577 secondary-hold yes yes yes >"$d20577_hold/last.txt"
+run_20577_case "secondary-hold" "$d20577_hold"
+if [[ "$CASE_RC" -ne 0 && "$CASE_PRIMARY_TOUCHED" -eq 0 ]] &&
+	grep -Fq 'Timed out waiting for node1 to become secondary and takeover-ready' "$CASE_OUT"; then
+	ok "#20577 secondary-hold never advances rolling deploy and aborts before primary"
+else
+	bad "#20577 secondary-hold unexpected (rc=$CASE_RC primary=$CASE_PRIMARY_TOUCHED): $(cat "$CASE_OUT")"
+fi
+
+# (2b) RG0 ready but RG1/RG2 still in session sync hold -> aborts BEFORE deploying primary
+d20577_partial="$WORK/seq-partial"
+mkdir -p "$d20577_partial"
+mk_status_20577 secondary yes "no (session sync startup hold)" "no (session sync startup hold)" >"$d20577_partial/last.txt"
+run_20577_case "partial-rg" "$d20577_partial"
+if [[ "$CASE_RC" -ne 0 && "$CASE_PRIMARY_TOUCHED" -eq 0 ]]; then
+	ok "#20577 partial RG0-only takeover-ready aborts before deploying primary"
+else
+	bad "#20577 partial RG0-only unexpected (rc=$CASE_RC primary=$CASE_PRIMARY_TOUCHED): $(cat "$CASE_OUT")"
+fi
+
+# (2c) Peer lost row -> aborts BEFORE deploying primary
+d20577_lost="$WORK/seq-lost"
+mkdir -p "$d20577_lost"
+mk_status_20577 lost "no (peer lost)" "no (peer lost)" "no (peer lost)" >"$d20577_lost/last.txt"
+run_20577_case "lost" "$d20577_lost"
+if [[ "$CASE_RC" -ne 0 && "$CASE_PRIMARY_TOUCHED" -eq 0 ]]; then
+	ok "#20577 lost secondary aborts before deploying primary"
+else
+	bad "#20577 lost secondary unexpected (rc=$CASE_RC primary=$CASE_PRIMARY_TOUCHED): $(cat "$CASE_OUT")"
+fi
+
+# (2d) Sequence: poll 1 secondary-hold -> poll 2 RG1 not ready -> poll 3 all secondary + takeover-ready -> advances to primary!
+d20577_conv="$WORK/seq-converge"
+mkdir -p "$d20577_conv"
+mk_status_20577 secondary-hold yes yes yes >"$d20577_conv/1.txt"
+mk_status_20577 secondary yes "no (bulk sync in progress)" yes >"$d20577_conv/2.txt"
+mk_status_20577 secondary yes yes yes >"$d20577_conv/3.txt"
+cp "$d20577_conv/3.txt" "$d20577_conv/last.txt"
+run_20577_case "converge" "$d20577_conv"
+if [[ "$CASE_RC" -eq 0 && "$CASE_PRIMARY_TOUCHED" -eq 1 ]] &&
+	grep -Fq 'node1 is secondary and takeover-ready for every RG' "$CASE_OUT"; then
+	ok "#20577 waits through secondary-hold and partial sync, then advances once all RGs are secondary + takeover-ready"
+else
+	bad "#20577 converge unexpected (rc=$CASE_RC primary=$CASE_PRIMARY_TOUCHED): $(cat "$CASE_OUT")"
+fi
+
 echo "----------------------------------------"
 echo "cluster-deploy-ha selftest: $PASS passed, $FAIL failed"
 [[ "$FAIL" -eq 0 ]]
