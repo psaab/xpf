@@ -2389,6 +2389,7 @@ func pbrTermL4(term *config.FirewallFilterTerm) (protos []int, sports, dports []
 	for _, f := range term.ValuelessFrom {
 		unrep = append(unrep, "valueless from-match "+f)
 	}
+	unrep = append(unrep, pbrExtraUnrepresentableMatches(term)...)
 
 	// Representable: `from protocol` → one FRA_IP_PROTO value per protocol.
 	for _, p := range term.Protocols {
