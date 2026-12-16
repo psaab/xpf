@@ -181,6 +181,8 @@ func (d *Daemon) setupInterfaceNaming() error {
 			// as before — both are interface-scoped.
 			d.applyStep0Tunables(userspaceDP, claimHostTunables, governor, netdevBudget,
 				coalesceExplicit, coalesceEnable, coalesceRX, coalesceTX, rssAllowed)
+			busyPollMode := userspaceDP && (bootCfg == nil || bootCfg.System.UserspaceDataplane == nil || bootCfg.System.UserspaceDataplane.PollMode != "interrupt")
+			d.applyBusyPollTunables(userspaceDP, claimHostTunables, busyPollMode)
 		}
 	}
 	return nil

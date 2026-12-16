@@ -32,6 +32,7 @@ func TestUserspaceOperationalAndHACountersEmit13280(t *testing.T) {
 		TunnelPurgeDeleteRefused:           34,
 		SyncedReverseRederived:             24,
 		PeerDeleteRefusedLocalOwned:        25,
+		WorkerSyncedNATReserveRefused:      39,
 		SessionDeleteReplicaDropped:        26,
 		SessionDeleteReplicaDropRepaired:   27,
 		TupleGatePoisonRecoveries:          35,
@@ -65,10 +66,10 @@ func TestUserspaceOperationalAndHACountersEmit13280(t *testing.T) {
 	// (668ab4cdc4) TupleGate poison counter (+1) + #19153 materialize
 	// divergence drops (+1) + #19173 flow-cache replaced evictions (+1)
 	// + #19149 synced-promotion deferred permit (+1)
-	// + 1 S5 reinjected + 4 S5 completion outcomes = 40. The stale 36
-	// omitted only the #18281 series.
-	if len(got) != 40 {
-		t.Fatalf("emitted %d metrics, want 40 counters / labeled series / gauges", len(got))
+	// + #19315/#20308 worker synced NAT reserve refused (+1)
+	// + 1 S5 reinjected + 4 S5 completion outcomes = 41.
+	if len(got) != 41 {
+		t.Fatalf("emitted %d metrics, want 41 counters / labeled series / gauges", len(got))
 	}
 	// #15104: the four ambiguity gauges carry live values, not counters.
 	for _, gauge := range []struct {
@@ -114,6 +115,7 @@ func TestUserspaceOperationalAndHACountersEmit13280(t *testing.T) {
 		{c.userspaceTunnelPurgeDeleteRefused, 34},
 		{c.userspaceSyncedReverseRederived, 24},
 		{c.userspacePeerDeleteRefusedLocalOwned, 25},
+		{c.userspaceWorkerSyncedNATReserveRefused, 39},
 		{c.userspaceSessionDeleteReplicaDropped, 26},
 		{c.userspaceSessionDeleteReplicaDropRepaired, 27},
 		{c.userspaceTupleGatePoison, 35},

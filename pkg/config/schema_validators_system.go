@@ -228,15 +228,19 @@ func validateScrypt(fields []string) error {
 // rounds ring sizes up to a power of two (xsk_ffi.rs next_power_of_two), so
 // requiring it at commit keeps the configured number honest about the size
 // actually allocated.
+// MinRingEntries is the inclusive lower bound for the AF_XDP `ring-entries`
+// per-queue knob (#20540). Must agree with Rust's `MIN_RING_ENTRIES = 64`
+// (`userspace-dp/src/afxdp/mod.rs`), because bring-up cannot allocate rings
+// smaller than the 64-descriptor RX/TX/fill batch size.
+const MinRingEntries = int64(64)
+
 const MaxRingEntries = int64(16384)
 
-// ValidateRingEntries accepts a bare integer in [1, MaxRingEntries] that is
-// also a power of two. It is the typed-leaf gate for `system dataplane
-// ring-entries` (#2524). Before #2524 the leaf used ValidateIntegerMin(1):
-// any large value committed and was passed to the dataplane, where it sized
-// per-binding UMEM preallocations and could OOM at bring-up. The power-of-two
-// requirement matches the helper's own rounding so the operator-visible
-// number equals the allocated ring depth.
+// ValidateRingEntries accepts a bare integer in [MinRingEntries, MaxRingEntries]
+// that is also a power of two. It is the typed-leaf gate for `system dataplane
+// ring-entries` (#2524/#20540). Both the lower bound (64) and upper bound
+// (16384) match the Rust helper so the operator-visible status number always
+// equals the allocated ring depth.
 func ValidateRingEntries(raw string) error {
 	if strings.TrimSpace(raw) == "" {
 		return fmt.Errorf("missing value (expected integer)")
@@ -245,11 +249,11 @@ func ValidateRingEntries(raw string) error {
 	if err != nil {
 		return fmt.Errorf("not an integer: %q", raw)
 	}
-	if v < 1 || v > MaxRingEntries {
-		return fmt.Errorf("ring-entries out of range [1..%d] (got %d)", MaxRingEntries, v)
+	if v < MinRingEntries || v > MaxRingEntries {
+		return fmt.Errorf("ring-entries out of range [%d..%d] (got %d)", MinRingEntries, MaxRingEntries, v)
 	}
 	if v&(v-1) != 0 {
-		return fmt.Errorf("ring-entries must be a power of two in [1..%d] (got %d)", MaxRingEntries, v)
+		return fmt.Errorf("ring-entries must be a power of two in [%d..%d] (got %d)", MinRingEntries, MaxRingEntries, v)
 	}
 	return nil
 }

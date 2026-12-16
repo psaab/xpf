@@ -55,6 +55,10 @@ pub(crate) struct Args {
     pub(crate) workers: usize,
     pub(crate) ring_entries: usize,
     pub(crate) poll_mode: PollMode,
+    /// #20532: explicit opt-in mirroring `#801` `claim-host-tunables`. When
+    /// `false` (default), the helper never writes host-global
+    /// `/proc/sys/net/core/busy_poll` or `busy_read`.
+    pub(crate) claim_host_tunables: bool,
 }
 
 pub(crate) struct ServerState {

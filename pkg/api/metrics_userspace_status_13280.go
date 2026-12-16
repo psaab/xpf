@@ -42,6 +42,8 @@ func (c *xpfCollector) emitUserspaceStatus13280(ch chan<- prometheus.Metric, sta
 
 	c.emitConstMetric(ch, c.userspacePeerDeleteRefusedLocalOwned,
 		prometheus.CounterValue, float64(status.PeerDeleteRefusedLocalOwned))
+	c.emitConstMetric(ch, c.userspaceWorkerSyncedNATReserveRefused,
+		prometheus.CounterValue, float64(status.WorkerSyncedNATReserveRefused))
 	c.emitConstMetric(ch, c.userspaceSessionDeleteReplicaDropped,
 		prometheus.CounterValue, float64(status.SessionDeleteReplicaDropped))
 	c.emitConstMetric(ch, c.userspaceSessionDeleteReplicaDropRepaired,

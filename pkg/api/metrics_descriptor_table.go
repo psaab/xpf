@@ -649,6 +649,7 @@ var collectorDescUserspaceStatus13280 = []int{
 	xpfCollectorDescFieldIndex("userspaceTunnelPurgeDeleteRefused"),
 	xpfCollectorDescFieldIndex("userspaceSyncedReverseRederived"),
 	xpfCollectorDescFieldIndex("userspacePeerDeleteRefusedLocalOwned"),
+	xpfCollectorDescFieldIndex("userspaceWorkerSyncedNATReserveRefused"),
 	xpfCollectorDescFieldIndex("userspaceSessionDeleteReplicaDropped"),
 	xpfCollectorDescFieldIndex("userspaceSessionDeleteReplicaDropRepaired"),
 	xpfCollectorDescFieldIndex("userspaceS5Reinject"),

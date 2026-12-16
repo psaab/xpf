@@ -499,9 +499,9 @@ var schemaSystem = &schemaNode{desc: "System configuration", children: map[strin
 			args:          1,
 			desc:          "AF_XDP ring entries per queue",
 			valueType:     ValueInteger,
-			valueDesc:     "AF_XDP ring entries per queue (power of two in [1..16384])",
+			valueDesc:     "AF_XDP ring entries per queue (power of two in [64..16384])",
 			valueExamples: []string{"1024", "2048"},
-			// #2524: bound [1..MaxRingEntries] AND power-of-two. The
+			// #2524/#20540: bound [MinRingEntries..MaxRingEntries] AND power-of-two. The
 			// helper preallocates ~3×ring_entries UMEM frames per binding
 			// (bind.rs), so an unbounded value OOM'd at bring-up instead
 			// of failing as a clean commit error.

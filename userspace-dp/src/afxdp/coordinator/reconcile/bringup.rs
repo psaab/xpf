@@ -357,22 +357,29 @@ pub(super) fn bring_up_workers(
     Ok(())
 }
 
-/// #2524: clamp the configured ring depth to the shared sanity ceiling
-/// ([`MAX_RING_ENTRIES`]) with a floor of 64 — the helper-side backstop for the
-/// Go commit-time bound. The Go gate rejects any normally-committed value >
-/// MAX_RING_ENTRIES, so a clamp here only fires on a config persisted by an
-/// older binary (before the bound landed). Warn so an operator on the
-/// stale-binary path can see the configured ring depth was capped rather than
-/// silently running a smaller ring than configured.
+/// #2524/#20540: clamp the configured ring depth to
+/// `[MIN_RING_ENTRIES..=MAX_RING_ENTRIES]` — the helper-side backstop for the
+/// Go commit-time bound and Rust CLI bound. Both boundaries reject values
+/// outside `[64..=16384]`, so a clamp here only fires on a config persisted by
+/// an older binary or direct test call. Warn on BOTH the floor and ceiling arms
+/// so an operator can always see when the allocated ring depth diverges.
 fn clamp_ring_entries(ring_entries: usize) -> u32 {
-    if ring_entries > MAX_RING_ENTRIES as usize {
+    let min = MIN_RING_ENTRIES as usize;
+    let max = MAX_RING_ENTRIES as usize;
+    if ring_entries < min {
+        eprintln!(
+            "xpf-dp: ring-entries {ring_entries} below MIN_RING_ENTRIES {}; \
+             raising to floor (config predates the #20540 commit-time bound)",
+            MIN_RING_ENTRIES
+        );
+    } else if ring_entries > max {
         eprintln!(
             "xpf-dp: ring-entries {ring_entries} exceeds MAX_RING_ENTRIES {}; \
              capping (config predates the #2524 commit-time bound)",
             MAX_RING_ENTRIES
         );
     }
-    ring_entries.max(64).min(MAX_RING_ENTRIES as usize) as u32
+    ring_entries.clamp(min, max) as u32
 }
 
 /// #6240 phase: PLAN. Build the per-worker `BindingPlan` lists from the

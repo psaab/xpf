@@ -842,6 +842,7 @@ type xpfCollector struct {
 	userspaceTunnelPurgeDeleteRefused         *prometheus.Desc
 	userspaceSyncedReverseRederived           *prometheus.Desc
 	userspacePeerDeleteRefusedLocalOwned      *prometheus.Desc
+	userspaceWorkerSyncedNATReserveRefused    *prometheus.Desc
 	userspaceS5Reinject                       *prometheus.Desc
 	userspaceS5ReinjectCompletions            *prometheus.Desc
 	userspaceSessionDeleteReplicaDropped      *prometheus.Desc

@@ -607,6 +607,8 @@ func (d *Daemon) applyTailReconcilesWithContext(ctx context.Context, cfg *config
 		// #801 B1 + B2: opt-in gate + restore-on-disable.
 		d.applyStep0Tunables(userspaceDP, claimHostTunables, governor, netdevBudget,
 			coalesceExplicit, coalesceEnable, coalesceRX, coalesceTX, rssAllowed)
+		busyPollMode := userspaceDP && (cfg.System.UserspaceDataplane == nil || cfg.System.UserspaceDataplane.PollMode != "interrupt")
+		d.applyBusyPollTunables(userspaceDP, claimHostTunables, busyPollMode)
 	}
 	// #1778 + #2987 + #4433 + #5083 + #5310 + #5679 + #5696: deferred reconcile failures —
 	// every reconcile step above has run; surface the networkd write failure, the

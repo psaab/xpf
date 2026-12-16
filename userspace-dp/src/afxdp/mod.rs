@@ -453,6 +453,11 @@ const MAX_RESERVED_TX_FRAMES: u32 = 8192;
 /// preallocation (binding_frame_count_for_driver sizes ~3×ring_entries
 /// frames per binding). Bring-up clamps to this ceiling. Must match the
 /// Go MaxRingEntries.
+/// #20540: minimum supported AF_XDP ring depth (must agree with Go's
+/// `pkg/config.MinRingEntries`). Sub-64 rings are smaller than the fixed
+/// 64-descriptor RX/TX/fill batch size and were previously silently floored to
+/// 64 at bring-up while status reported the configured value.
+pub(crate) const MIN_RING_ENTRIES: u32 = 64;
 pub(crate) const MAX_RING_ENTRIES: u32 = 16384;
 const TX_BATCH_SIZE: usize = 64;
 const _: () = assert!(

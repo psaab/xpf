@@ -702,6 +702,11 @@ type ProcessStatus struct {
 	// a storm exactly when the cluster is already in trouble. Decodes to 0
 	// for an older helper that does not send the key.
 	PeerDeleteRefusedLocalOwned uint64 `json:"peer_delete_refused_local_owned,omitempty"`
+	// #19315/#20308: worker-side synced/re-earned NAT port reservation refusals.
+	// Nonzero means a worker installed or re-earned a forward NAT session whose
+	// translated port could not be reserved in the local allocator. Surfaced as
+	// xpf_userspace_worker_synced_nat_reserve_refused_total.
+	WorkerSyncedNATReserveRefused uint64 `json:"worker_synced_nat_reserve_refused,omitempty"`
 	// #2402/#6641: shared-session mutex poison recoveries (a worker
 	// thread panicked while holding a shared-session or owner-RG-index
 	// mutex; the committed map was recovered and the poison cleared --

@@ -651,6 +651,10 @@ type priorHostTunables struct {
 	// neighGCThresh maps a neighbor gc_thresh{1,2,3} sysctl path → the
 	// original value captured before xpfd raised it (#19232).
 	neighGCThresh map[string]string
+	// busyPoll maps /proc/sys/net/core/busy_{poll,read} → original value
+	// captured before xpfd raised it under claim-host-tunables + busy-poll
+	// mode (#20532). Restored on interrupt mode, claim disable, or shutdown.
+	busyPoll map[string]string
 	// rssOwned is the set of interfaces (any driver, #15253) whose RSS
 	// indirection table xpfd may have moved away from the kernel
 	// default (#6801; the capability-probed apply set since #9040).
@@ -689,6 +693,7 @@ func newPriorHostTunables() *priorHostTunables {
 		mlx5Adaptive:  map[string]mlx5CoalesceState{},
 		neighRetrans:  map[string]string{},
 		neighGCThresh: map[string]string{},
+		busyPoll:      map[string]string{},
 		rssOwned:      map[string]struct{}{},
 	}
 }
@@ -981,6 +986,84 @@ func restoreNeighGCThresholds(p *priorHostTunables, fs hostTunableFS) map[string
 	if restored > 0 {
 		slog.Info("linksetup: neigh gc_thresh restored to pre-xpfd value",
 			"restored", restored, "total", len(p.neighGCThresh))
+	}
+	return retained
+}
+
+var busyPollSysctlPaths = []string{
+	"/proc/sys/net/core/busy_poll",
+	"/proc/sys/net/core/busy_read",
+}
+
+const defaultBusyPollTarget = 50
+
+// applyBusyPollSysctls raises net.core.busy_poll and net.core.busy_read to 50
+// (raise-only: never lowers an operator's higher setting) and captures the
+// pre-xpfd values in capture.busyPoll so they are restored on interrupt mode,
+// claim-host-tunables disable, or daemon shutdown (#20532).
+func applyBusyPollSysctls(fs hostTunableFS, capture *priorHostTunables) {
+	if capture != nil && capture.busyPoll == nil {
+		capture.busyPoll = map[string]string{}
+	}
+	for _, path := range busyPollSysctlPaths {
+		raw, err := fs.readFile(path)
+		if err != nil {
+			slog.Debug("linksetup: busy_poll sysctl read failed", "path", path, "err", err)
+			continue
+		}
+		curStr := strings.TrimSpace(string(raw))
+		curVal, err := strconv.Atoi(curStr)
+		if err != nil {
+			slog.Debug("linksetup: busy_poll sysctl non-integer", "path", path, "value", curStr)
+			continue
+		}
+		if curVal >= defaultBusyPollTarget {
+			continue
+		}
+		capturedNew := false
+		if capture != nil {
+			if _, already := capture.busyPoll[path]; !already {
+				capture.busyPoll[path] = curStr
+				capturedNew = true
+			}
+		}
+		if err := fs.writeFile(path, []byte(strconv.Itoa(defaultBusyPollTarget))); err != nil {
+			slog.Warn("linksetup: busy_poll sysctl write failed",
+				"path", path, "want", defaultBusyPollTarget, "err", err)
+			if capturedNew {
+				delete(capture.busyPoll, path)
+			}
+		}
+	}
+}
+
+// restoreBusyPollSysctls reverts any busy_poll/busy_read sysctls raised by
+// xpfd back to their captured pre-xpfd values (#20532). Returns any entries
+// whose restore write failed so callers retain #5114 retry debt.
+func restoreBusyPollSysctls(p *priorHostTunables, fs hostTunableFS) map[string]string {
+	if p == nil || len(p.busyPoll) == 0 {
+		return map[string]string{}
+	}
+	retained := map[string]string{}
+	for _, path := range busyPollSysctlPaths {
+		priorVal, ok := p.busyPoll[path]
+		if !ok || priorVal == "" {
+			continue
+		}
+		// Preserve an external operator change if the live value no longer
+		// equals our raised target.
+		if raw, err := fs.readFile(path); err == nil {
+			if cur := strings.TrimSpace(string(raw)); cur != strconv.Itoa(defaultBusyPollTarget) {
+				slog.Info("linksetup: busy_poll sysctl externally modified; preserving operator value",
+					"path", path, "current", cur, "captured_prior", priorVal)
+				continue
+			}
+		}
+		if err := fs.writeFile(path, []byte(priorVal)); err != nil {
+			slog.Warn("linksetup: busy_poll sysctl restore failed",
+				"path", path, "want", priorVal, "err", err)
+			retained[path] = priorVal
+		}
 	}
 	return retained
 }

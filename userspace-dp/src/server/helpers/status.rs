@@ -341,6 +341,9 @@ fn project_status_inner(state: &mut ServerState, consume_cos_sojourn_window: boo
     // assigns reaches no operator through status, gRPC or Prometheus.
     state.status.peer_delete_refused_local_owned =
         state.afxdp.peer_delete_refused_local_owned_total();
+    // #19315/#20308: worker-side synced/re-earned NAT port reservation refusals.
+    state.status.worker_synced_nat_reserve_refused =
+        state.afxdp.worker_synced_nat_reserve_refused_total();
     state.status.shared_session_poison_recoveries =
         state.afxdp.shared_session_poison_recoveries_total();
     // #19173: replaced-row flow-cache refusals (process-global, cold).

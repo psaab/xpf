@@ -35,9 +35,24 @@ func ringEntriesCheck(t *testing.T, val string) error {
 }
 
 func TestSchema2524_AcceptsValidPowersOfTwo(t *testing.T) {
-	for _, v := range []string{"1", "2", "1024", "2048", "8192", "16384"} {
+	for _, v := range []string{"64", "128", "1024", "2048", "8192", "16384"} {
 		if err := ringEntriesCheck(t, v); err != nil {
 			t.Errorf("ring-entries %s: expected accept, got %v", v, err)
+		}
+	}
+}
+
+func TestSchema2524_RejectsBelowMin_20540(t *testing.T) {
+	// #20540: powers of two below MinRingEntries (64) were previously accepted
+	// at commit and silently floored to 64 at bring-up while status reported
+	// the configured value. All must be rejected at commit.
+	for _, v := range []string{"1", "2", "4", "8", "16", "32"} {
+		err := ringEntriesCheck(t, v)
+		if err == nil {
+			t.Fatalf("ring-entries %s: expected out-of-range error, got nil", v)
+		}
+		if !strings.Contains(err.Error(), "out of range") {
+			t.Fatalf("ring-entries %s: expected out-of-range error, got %v", v, err)
 		}
 	}
 }
@@ -62,7 +77,7 @@ func TestSchema2524_RejectsOversized(t *testing.T) {
 func TestSchema2524_RejectsNonPowerOfTwo(t *testing.T) {
 	// In-range but not a power of two — accepted before the fix, rejected
 	// after (RED on revert to ValidateIntegerMin(1)).
-	for _, v := range []string{"3", "1000", "3000", "1023", "12345"} {
+	for _, v := range []string{"65", "1000", "3000", "1023", "12345"} {
 		err := ringEntriesCheck(t, v)
 		if err == nil {
 			t.Fatalf("ring-entries %s: expected power-of-two error, got nil", v)
@@ -85,16 +100,19 @@ func TestSchema2524_RejectsZeroAndGarbage(t *testing.T) {
 // boundary (MaxRingEntries) and the power-of-two predicate are pinned
 // independent of the schema wiring.
 func TestSchema2524_ValidatorUnit(t *testing.T) {
+	if config.MinRingEntries != 64 {
+		t.Fatalf("MinRingEntries = %d, want 64", config.MinRingEntries)
+	}
 	if config.MaxRingEntries != 16384 {
 		t.Fatalf("MaxRingEntries = %d, want 16384", config.MaxRingEntries)
 	}
-	good := []string{"1", "16384"}
+	good := []string{"64", "16384"}
 	for _, v := range good {
 		if err := config.ValidateRingEntries(v); err != nil {
 			t.Errorf("ValidateRingEntries(%q): unexpected error: %v", v, err)
 		}
 	}
-	bad := []string{"0", "16385", "24576", "asd", ""}
+	bad := []string{"0", "1", "32", "16385", "24576", "asd", ""}
 	for _, v := range bad {
 		if err := config.ValidateRingEntries(v); err == nil {
 			t.Errorf("ValidateRingEntries(%q): expected error, got nil", v)

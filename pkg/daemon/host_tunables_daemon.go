@@ -245,6 +245,31 @@ func (d *Daemon) applyStep0TunablesWith(userspaceDP, claimHostTunables bool,
 	d.priorTunablesMu.Unlock()
 }
 
+// applyBusyPollTunables reconciles host-global net.core.busy_poll / busy_read
+// (#20532): applies raise-only (to 50) ONLY when userspace-dp is active,
+// claim-host-tunables is explicitly true, AND poll-mode is busy-poll; restores
+// captured priors whenever any of those conditions turns false (including
+// switching to interrupt mode or disabling claim-host-tunables).
+func (d *Daemon) applyBusyPollTunables(userspaceDP, claimHostTunables, busyPollMode bool) {
+	d.applyBusyPollTunablesWith(userspaceDP, claimHostTunables, busyPollMode, realHostTunableFS{})
+}
+
+func (d *Daemon) applyBusyPollTunablesWith(userspaceDP, claimHostTunables, busyPollMode bool, fs hostTunableFS) {
+	d.priorTunablesMu.Lock()
+	prior := d.priorTunables
+	if prior == nil {
+		prior = newPriorHostTunables()
+		d.priorTunables = prior
+	}
+	d.priorTunablesMu.Unlock()
+
+	if userspaceDP && claimHostTunables && busyPollMode {
+		applyBusyPollSysctls(fs, prior)
+	} else if len(prior.busyPoll) > 0 {
+		prior.busyPoll = restoreBusyPollSysctls(prior, fs)
+	}
+}
+
 // restoreStep0TunablesOnShutdown is called from the daemon's shutdown
 // path. It restores every captured tunable so the host reverts to its
 // pre-xpfd state when xpfd exits — matching D3's cleanup contract and
@@ -364,6 +389,8 @@ func restoreStep0Captures(prior *priorHostTunables, active bool,
 	restoreNeighRetransTime(prior, fs)
 	// #19232: restore any neighbor gc_thresh* values xpfd raised.
 	restoreNeighGCThresholds(prior, fs)
+	// #20532: restore any net.core.busy_poll / busy_read values xpfd raised.
+	restoreBusyPollSysctls(prior, fs)
 	// #7619: and the RSS indirection table, which this path did not restore.
 	restoreOwnedRSSOnShutdown(prior, execer, rssShutdownRestoreBudget)
 }
@@ -399,6 +426,7 @@ func step0RestoreHasCaptures(prior *priorHostTunables, active bool) bool {
 		len(prior.mlx5Adaptive) > 0 ||
 		len(prior.neighRetrans) > 0 ||
 		len(prior.neighGCThresh) > 0 ||
+		len(prior.busyPoll) > 0 ||
 		len(prior.rssOwned) > 0
 }
 

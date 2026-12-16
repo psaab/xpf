@@ -93,6 +93,11 @@ func (c *xpfCollector) initUserspaceStatus13280Descriptors() {
 		"Peer session deletes refused because the session is owned by a locally active redundancy group.",
 		nil, nil,
 	)
+	c.userspaceWorkerSyncedNATReserveRefused = prometheus.NewDesc(
+		"xpf_userspace_worker_synced_nat_reserve_refused_total",
+		"Worker-side synced or re-earned forward NAT port reservations refused by the local allocator.",
+		nil, nil,
+	)
 	c.userspaceSessionDeleteReplicaDropped = prometheus.NewDesc(
 		"xpf_userspace_session_delete_replica_dropped_total",
 		"Session replica-delete updates dropped at worker queue capacity.",

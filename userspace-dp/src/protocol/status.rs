@@ -804,6 +804,11 @@ pub(crate) struct ProcessStatus {
     /// storm exactly when the cluster is already in trouble.
     #[serde(rename = "peer_delete_refused_local_owned", default)]
     pub peer_delete_refused_local_owned: u64,
+    /// #19315/#20308: worker-side synced/re-earned NAT port reservation
+    /// refusals (`afxdp::WORKER_SYNCED_NAT_RESERVE_REFUSED`). Surfaced as
+    /// `xpf_userspace_worker_synced_nat_reserve_refused_total`.
+    #[serde(rename = "worker_synced_nat_reserve_refused", default)]
+    pub worker_synced_nat_reserve_refused: u64,
     /// #2402/#6641: total shared-session mutex poison recoveries (a
     /// worker thread panicked while holding a shared-session or
     /// owner-RG-index mutex; the committed map was recovered and the

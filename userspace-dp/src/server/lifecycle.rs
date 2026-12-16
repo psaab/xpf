@@ -66,6 +66,96 @@ fn raise_sysctl(path: &str, target: i64) {
     }
 }
 
+// Target for the host-global NAPI busy-poll sysctls (#20532). Applied ONLY
+// when explicitly opted in via `--claim-host-tunables` in `PollMode::BusyPoll`,
+// raise-only (never lowering a higher operator value), and restored on drop.
+const BUSY_POLL_TARGET: i64 = 50;
+const BUSY_POLL_SYSCTL_PATHS: [&str; 2] = [
+    "/proc/sys/net/core/busy_poll",
+    "/proc/sys/net/core/busy_read",
+];
+
+/// #20532: RAII guard for host-global `net.core.busy_poll` / `busy_read`.
+/// Enforces opt-in gating (`claim_host_tunables`), raise-only semantics (never
+/// lowers a pre-existing value >= 50), and best-effort restore of exact
+/// captured prior values on drop (preserving any later operator modification).
+struct BusyPollSysctlGuard {
+    captured: Vec<(String, String, i64)>,
+}
+
+impl BusyPollSysctlGuard {
+    fn apply(poll_mode: PollMode, claim_host_tunables: bool) -> Self {
+        Self::apply_to_paths(poll_mode, claim_host_tunables, &BUSY_POLL_SYSCTL_PATHS)
+    }
+
+    fn apply_to_paths(poll_mode: PollMode, claim_host_tunables: bool, paths: &[&str]) -> Self {
+        if !claim_host_tunables {
+            eprintln!(
+                "xpf-userspace-dp: claim-host-tunables disabled — skipping host-global busy_poll sysctls (#20532)"
+            );
+            return Self {
+                captured: Vec::new(),
+            };
+        }
+        if poll_mode != PollMode::BusyPoll {
+            eprintln!("xpf-userspace-dp: interrupt mode — skipping busy_poll sysctls");
+            return Self {
+                captured: Vec::new(),
+            };
+        }
+        let mut captured = Vec::new();
+        for &path in paths {
+            let current = match fs::read_to_string(path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("warn: read {path}: {e}");
+                    continue;
+                }
+            };
+            let prior_trimmed = current.trim().to_string();
+            match raise_only_value(&prior_trimmed, BUSY_POLL_TARGET) {
+                Some(val) => {
+                    if let Err(e) = fs::write(path, val.to_string()) {
+                        eprintln!("warn: set {path}: {e}");
+                    } else {
+                        eprintln!("set {path}={val} (raised from {prior_trimmed})");
+                        captured.push((path.to_string(), prior_trimmed, val));
+                    }
+                }
+                None => {
+                    eprintln!("keep {path}={prior_trimmed} (>= target {BUSY_POLL_TARGET})");
+                }
+            }
+        }
+        Self { captured }
+    }
+}
+
+impl Drop for BusyPollSysctlGuard {
+    fn drop(&mut self) {
+        for (path, prior, written) in self.captured.drain(..) {
+            match fs::read_to_string(&path) {
+                Ok(cur) if cur.trim().parse::<i64>().ok() == Some(written) => {
+                    if let Err(e) = fs::write(&path, &prior) {
+                        eprintln!("warn: restore {path}={prior}: {e}");
+                    } else {
+                        eprintln!("restored {path}={prior} (#20532)");
+                    }
+                }
+                Ok(cur) => {
+                    eprintln!(
+                        "keep externally modified {path}={} (skipping restore to {prior})",
+                        cur.trim()
+                    );
+                }
+                Err(e) => {
+                    eprintln!("warn: read {path} before restore: {e}");
+                }
+            }
+        }
+    }
+}
+
 /// Human-readable file-type label for a diagnostic, so a refusal names what
 /// was actually found at the path rather than a bare errno.
 fn describe_file_type(ft: &std::fs::FileType) -> &'static str {
@@ -350,22 +440,9 @@ pub(crate) fn run() -> Result<(), String> {
     }
     let args = parse_args()?;
     validate_socket_paths(&args.control_socket, &args.state_file)?;
-    // Enable NAPI busy polling sysctls only in busy-poll mode.
-    // In interrupt mode, skip these so the kernel uses normal interrupt delivery.
-    if args.poll_mode == PollMode::BusyPoll {
-        for (path, val) in &[
-            ("/proc/sys/net/core/busy_poll", "50"),
-            ("/proc/sys/net/core/busy_read", "50"),
-        ] {
-            if let Err(e) = fs::write(path, val) {
-                eprintln!("warn: set {path}: {e}");
-            } else {
-                eprintln!("set {path}={val}");
-            }
-        }
-    } else {
-        eprintln!("xpf-userspace-dp: interrupt mode — skipping busy_poll sysctls");
-    }
+    // #20532: host-global NAPI busy_poll/busy_read writes are gated on explicit
+    // --claim-host-tunables opt-in, raise-only, and captured/restored on exit.
+    let _busy_poll_guard = BusyPollSysctlGuard::apply(args.poll_mode, args.claim_host_tunables);
     if let Some(parent) = Path::new(&args.control_socket).parent() {
         create_runtime_dir(parent).map_err(|e| format!("create control dir: {e}"))?;
     }
@@ -584,6 +661,7 @@ pub(crate) fn run() -> Result<(), String> {
             ha_transition_demote_stale_skipped: 0,
             ha_transition_refresh_stale_skipped: 0,
             peer_delete_refused_local_owned: 0,
+            worker_synced_nat_reserve_refused: 0,
             shared_session_poison_recoveries: 0,
             flow_cache_replaced_evictions: 0,
             synced_promotion_deferred_permit: 0,
@@ -1213,24 +1291,26 @@ pub(crate) fn derive_event_socket_path(control_socket: &str) -> String {
     }
 }
 
-/// #2524: parse and bound the `--ring-entries` CLI value. Accepts a power
-/// of two in [1..MAX_RING_ENTRIES]; otherwise returns a clean startup error
-/// so an out-of-range value cannot drive an enormous per-binding UMEM
-/// preallocation (binding_frame_count_for_driver ~3×ring_entries frames).
-/// Independent backstop for the Go commit-time gate (ValidateRingEntries).
+/// #2524/#20540: parse and bound the `--ring-entries` CLI value. Accepts a
+/// power of two in `[MIN_RING_ENTRIES..=MAX_RING_ENTRIES]` (`[64..=16384]`);
+/// otherwise returns a clean startup error so an out-of-range value cannot
+/// silently floor to 64 (diverging from status) or drive an enormous
+/// per-binding UMEM preallocation. Independent backstop for Go's
+/// `ValidateRingEntries`.
 fn validate_ring_entries_arg(val: &str) -> Result<usize, String> {
     let parsed = val
         .parse::<usize>()
         .map_err(|e| format!("parse --ring-entries: {e}"))?;
+    let min = crate::afxdp::MIN_RING_ENTRIES as usize;
     let max = crate::afxdp::MAX_RING_ENTRIES as usize;
-    if parsed < 1 || parsed > max {
+    if parsed < min || parsed > max {
         return Err(format!(
-            "--ring-entries out of range [1..{max}] (got {parsed})"
+            "--ring-entries out of range [{min}..{max}] (got {parsed})"
         ));
     }
     if parsed & (parsed - 1) != 0 {
         return Err(format!(
-            "--ring-entries must be a power of two in [1..{max}] (got {parsed})"
+            "--ring-entries must be a power of two in [{min}..{max}] (got {parsed})"
         ));
     }
     Ok(parsed)
@@ -1252,6 +1332,7 @@ pub(crate) fn parse_args() -> Result<Args, String> {
     let mut workers = 1usize;
     let mut ring_entries = 4096usize;
     let mut poll_mode = PollMode::BusyPoll;
+    let mut claim_host_tunables = false;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -1267,13 +1348,14 @@ pub(crate) fn parse_args() -> Result<Args, String> {
                     .map_err(|e| format!("parse --workers: {e}"))?
                     .max(1)
             }
-            // #2524: fail-closed at the CLI boundary — reject an
-            // out-of-range or non-power-of-two value with a clean startup
-            // error instead of letting it drive an enormous per-binding
-            // UMEM preallocation. Mirrors the Go commit gate (pkg/config
-            // ValidateRingEntries, MaxRingEntries).
+            // #2524/#20540: fail-closed at the CLI boundary — reject an
+            // out-of-range (< 64 or > 16384) or non-power-of-two value with a
+            // clean startup error. Mirrors Go's `ValidateRingEntries`.
             "--ring-entries" => ring_entries = validate_ring_entries_arg(&val)?,
             "--poll-mode" => poll_mode = PollMode::from_str(&val),
+            "--claim-host-tunables" => {
+                claim_host_tunables = matches!(val.as_str(), "true" | "1" | "yes")
+            }
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -1284,21 +1366,85 @@ pub(crate) fn parse_args() -> Result<Args, String> {
         workers,
         ring_entries,
         poll_mode,
+        claim_host_tunables,
     })
 }
 
 #[cfg(test)]
 mod ring_entries_tests {
-    use super::validate_ring_entries_arg;
+    use super::{BusyPollSysctlGuard, PollMode, validate_ring_entries_arg};
 
     #[test]
     fn accepts_powers_of_two_in_range() {
-        for v in ["1", "2", "1024", "4096", "8192", "16384"] {
+        for v in ["64", "128", "1024", "4096", "8192", "16384"] {
             assert!(
                 validate_ring_entries_arg(v).is_ok(),
                 "expected {v} to be accepted"
             );
         }
+    }
+
+    #[test]
+    fn rejects_below_min_20540() {
+        for v in ["1", "2", "4", "8", "16", "32"] {
+            let err = validate_ring_entries_arg(v).unwrap_err();
+            assert!(err.contains("out of range"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn busy_poll_sysctl_guard_respects_opt_in_raise_only_and_restore_20532() {
+        let dir = std::env::temp_dir().join(format!(
+            "xpf-busy-poll-20532-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let bp = dir.join("busy_poll");
+        let br = dir.join("busy_read");
+        let bp_s = bp.to_string_lossy().into_owned();
+        let br_s = br.to_string_lossy().into_owned();
+        let paths = [bp_s.as_str(), br_s.as_str()];
+
+        // 1. Default claim_host_tunables=false never modifies either sysctl.
+        std::fs::write(&bp, "0\n").unwrap();
+        std::fs::write(&br, "0\n").unwrap();
+        {
+            let _g = BusyPollSysctlGuard::apply_to_paths(PollMode::BusyPoll, false, &paths);
+            assert_eq!(std::fs::read_to_string(&bp).unwrap().trim(), "0");
+            assert_eq!(std::fs::read_to_string(&br).unwrap().trim(), "0");
+        }
+
+        // 2. Interrupt mode with claim_host_tunables=true never modifies either sysctl.
+        {
+            let _g = BusyPollSysctlGuard::apply_to_paths(PollMode::Interrupt, true, &paths);
+            assert_eq!(std::fs::read_to_string(&bp).unwrap().trim(), "0");
+            assert_eq!(std::fs::read_to_string(&br).unwrap().trim(), "0");
+        }
+
+        // 3. Opted-in BusyPoll raises 0 -> 50, keeps higher prior 100 untouched
+        //    (raise-only), and restores exact captured 0 on drop.
+        std::fs::write(&bp, "0\n").unwrap();
+        std::fs::write(&br, "100\n").unwrap();
+        {
+            let _g = BusyPollSysctlGuard::apply_to_paths(PollMode::BusyPoll, true, &paths);
+            assert_eq!(std::fs::read_to_string(&bp).unwrap().trim(), "50");
+            assert_eq!(std::fs::read_to_string(&br).unwrap().trim(), "100");
+        }
+        assert_eq!(std::fs::read_to_string(&bp).unwrap().trim(), "0");
+        assert_eq!(std::fs::read_to_string(&br).unwrap().trim(), "100");
+
+        // 4. External operator change while running is preserved on drop.
+        std::fs::write(&bp, "0\n").unwrap();
+        std::fs::write(&br, "0\n").unwrap();
+        {
+            let _g = BusyPollSysctlGuard::apply_to_paths(PollMode::BusyPoll, true, &paths);
+            assert_eq!(std::fs::read_to_string(&bp).unwrap().trim(), "50");
+            std::fs::write(&bp, "200").unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&bp).unwrap().trim(), "200");
+        assert_eq!(std::fs::read_to_string(&br).unwrap().trim(), "0");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1312,7 +1458,7 @@ mod ring_entries_tests {
 
     #[test]
     fn rejects_non_power_of_two() {
-        for v in ["3", "1000", "1023", "12345"] {
+        for v in ["65", "1000", "1023", "12345"] {
             let err = validate_ring_entries_arg(v).unwrap_err();
             assert!(err.contains("power of two"), "got: {err}");
         }

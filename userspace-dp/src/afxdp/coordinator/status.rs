@@ -892,18 +892,11 @@ impl super::Coordinator {
         crate::afxdp::PEER_DELETE_REFUSED_LOCAL_OWNED.load(Ordering::Relaxed)
     }
 
-    /// #19315: worker-side synced/re-earned NAT port reservation refusals
+    /// #19315/#20308: worker-side synced/re-earned NAT port reservation refusals
     /// (`handle_upsert_synced` and `reserve_reearned_forward_nat_for_worker`).
     ///
     /// Non-zero means a worker installed or re-earned a forward NAT session
     /// whose translated port could not be reserved in the local allocator.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "#19315: coordinator status accessor ready for ProcessStatus/metrics wiring; read by nat_gen_teardown_quarantine_19315_tests"
-        )
-    )]
     pub fn worker_synced_nat_reserve_refused_total(&self) -> u64 {
         crate::afxdp::WORKER_SYNCED_NAT_RESERVE_REFUSED.load(Ordering::Relaxed)
     }
