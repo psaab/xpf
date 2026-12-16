@@ -1085,7 +1085,22 @@ def compare(
     if newest.get("verdict") == "VOID":
         result["outcome"] = VOID
         result["void_reason"] = newest.get("void_reason")
-        result["note"] = "the newest row is VOID — nothing was measured, so there is nothing to compare"
+        # #20501: a same-scope VOID measured nothing, so it must not clear an
+        # earlier measured FAIL that has no intervening measured PASS.
+        last_measured = next(
+            (r for r in reversed(prior) if r.get("verdict") in ("PASS", "FAIL")),
+            None,
+        )
+        if last_measured is not None and last_measured.get("verdict") == "FAIL":
+            result["prior_unresolved_fail"] = True
+            result["prior_unresolved_fail_ts"] = last_measured.get("ts")
+            result["note"] = (
+                "the newest row is VOID — nothing was measured, so the prior "
+                f"measured FAIL at {last_measured.get('ts')} remains unresolved"
+            )
+        else:
+            result["prior_unresolved_fail"] = False
+            result["note"] = "the newest row is VOID — nothing was measured, so there is nothing to compare"
         return result
 
     headline = newest.get("headline_metric")
@@ -1262,7 +1277,9 @@ def compare_all(
     red = {
         pair: res
         for pair, res in results.items()
-        if res.get("outcome") == REGRESSION or res.get("verdict") == "FAIL"
+        if res.get("outcome") == REGRESSION
+        or res.get("verdict") == "FAIL"
+        or res.get("prior_unresolved_fail")
     }
     undetermined = {
         pair: res
@@ -1369,7 +1386,13 @@ def render_all(agg: Dict, declared: Optional[Dict[Tuple[str, str], str]] = None)
         f"{warn_window} with window FAILs, {warn_drift} DRIFT-flagged"
     )
     for pair in undeclared_red:
-        out.append(f"  RED: {pair[0]} @ {pair[1]} — {red[pair].get('outcome')}/{red[pair].get('verdict')}")
+        r = red[pair]
+        extra = (
+            f" (unresolved prior FAIL @ {r.get('prior_unresolved_fail_ts')})"
+            if r.get("prior_unresolved_fail")
+            else ""
+        )
+        out.append(f"  RED: {pair[0]} @ {pair[1]} — {r.get('outcome')}/{r.get('verdict')}{extra}")
     for pair in stale:
         out.append(f"  STALE: {pair[0]} @ {pair[1]} — declared red but no longer red ({declared[pair][:80]})")
     return "\n".join(out)

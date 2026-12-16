@@ -156,14 +156,19 @@ MUTATIONS = {
     ),
     "aggregate-ignores-fail-verdict": (
         PY_FILE, "py",
-        '        if res.get("outcome") == REGRESSION or res.get("verdict") == "FAIL"',
-        '        if res.get("outcome") == REGRESSION',
+        '        if res.get("outcome") == REGRESSION\n'
+        '        or res.get("verdict") == "FAIL"\n'
+        '        or res.get("prior_unresolved_fail")',
+        '        if res.get("outcome") == REGRESSION\n'
+        '        or res.get("prior_unresolved_fail")',
         "the verdict half of the aggregate's red condition: newest-FAIL pairs "
         "drop out of the red set (#9922 F-086)",
     ),
     "aggregate-never-red": (
         PY_FILE, "py",
-        '        if res.get("outcome") == REGRESSION or res.get("verdict") == "FAIL"',
+        '        if res.get("outcome") == REGRESSION\n'
+        '        or res.get("verdict") == "FAIL"\n'
+        '        or res.get("prior_unresolved_fail")',
         "        if False",
         "the aggregate's red condition itself: every pair reads non-red "
         "(#9922 F-086)",
