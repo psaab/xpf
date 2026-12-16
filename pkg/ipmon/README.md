@@ -256,7 +256,11 @@ routing-instance, tracked unit, metric, and reason — shown by
   failing/pending actuation (#3757). `RoutesApplied()` and
   `xpf_ipmon_routes_applied` report applied; `xpf_ipmon_routes_desired`
   reports desired. A sustained `desired > applied` gap means the
-  actuator has not converged the failover routes.
+  actuator has not converged the failover routes; conversely, routes
+  still present in `AppliedRoutes` after leaving `Routes` (pending or
+  failing withdrawal, `#20207`) are rendered by `FormatStatus` as
+  `WITHDRAWING (still applied)` rather than omitted behind
+  `(none applied)`.
 - **Suppressed vs unresolved (M9/M10).** A FAILED policy's resolvable
   candidate that lost winner resolution to another policy is reported in
   `PolicyStatus.SuppressedRoutes` (`suppressed by policy <name>`),

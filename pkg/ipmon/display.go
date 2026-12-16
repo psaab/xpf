@@ -66,18 +66,33 @@ func FormatStatus(w io.Writer, statuses []PolicyStatus) {
 			}
 		}
 
-		// #3761 H8/M9/M10: distinguish APPLIED (live in the FIB) from
-		// PENDING (desired, actuation not yet converged), SUPPRESSED (lost
+		// #3761 H8/M9/M10, #20207: distinguish APPLIED (desired and live in
+		// the FIB), PENDING (desired, actuation not yet converged),
+		// WITHDRAWING (still live in the last converged FIB overlay, no
+		// longer desired — withdrawal pending or failing), SUPPRESSED (lost
 		// winner resolution to another policy), and UNRESOLVED (no DHCP
-		// next-hop). A bare "(none applied)" hid all three apart.
+		// next-hop). A bare "(none applied)" must only appear when neither
+		// desired nor last-applied routes exist.
 		appliedKey := func(r config.RouteOverlayEntry) string {
 			return r.RoutingInstance + "|" + r.Destination + "|" + r.NextHop
 		}
-		applied := make(map[string]bool, len(ps.AppliedRoutes))
-		for _, r := range ps.AppliedRoutes {
-			applied[appliedKey(r)] = true
+		desired := make(map[string]bool, len(ps.Routes))
+		for _, r := range ps.Routes {
+			desired[appliedKey(r)] = true
 		}
-		rows := len(ps.Routes) + len(ps.SuppressedRoutes) + len(ps.UnresolvedRoutes)
+		applied := make(map[string]bool, len(ps.AppliedRoutes))
+		var staleApplied []config.RouteOverlayEntry
+		for _, r := range ps.AppliedRoutes {
+			k := appliedKey(r)
+			if applied[k] {
+				continue
+			}
+			applied[k] = true
+			if !desired[k] {
+				staleApplied = append(staleApplied, r)
+			}
+		}
+		rows := len(ps.Routes) + len(staleApplied) + len(ps.SuppressedRoutes) + len(ps.UnresolvedRoutes)
 		fmt.Fprintf(w, "  Route-Action%s:\n", pluralSuffix(rows))
 		if rows == 0 {
 			fmt.Fprintf(w, "    (none applied)\n")
@@ -90,6 +105,10 @@ func FormatStatus(w io.Writer, statuses []PolicyStatus) {
 					st = "APPLIED"
 				}
 				fmt.Fprintf(w, "    %-17s %-17s %-16s %s\n", riName(r.RoutingInstance), r.Destination, r.NextHop, st)
+			}
+			for _, r := range staleApplied {
+				fmt.Fprintf(w, "    %-17s %-17s %-16s %s\n",
+					riName(r.RoutingInstance), r.Destination, r.NextHop, "WITHDRAWING (still applied)")
 			}
 			for _, s := range ps.SuppressedRoutes {
 				fmt.Fprintf(w, "    %-17s %-17s %-16s suppressed by policy %s\n",
