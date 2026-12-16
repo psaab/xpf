@@ -14,6 +14,9 @@ Run it unbuffered (`python3 -u`), so a monitored log shows every verdict as it l
 """
 import os, re, subprocess, sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from mutate_score_lib import aggregate_final_verdict, score_rust_cargo_outputs
+
 REPO = "/var/tmp/wt-9582"
 RS = "userspace-dp/src/"
 RUST_FILTERS = ["9582"]
@@ -95,25 +98,16 @@ def restore(backups):
 
 
 def run_rust(target):
-    tgt = re.compile(target)
-    executed, killers = set(), []
+    runs = []
     for flt in RUST_FILTERS:
         try:
             p = subprocess.run(["nice", "-n", "5", "cargo", "test", "-j", "6", "--bin", "xpf-userspace-dp", "--", flt],
                                cwd=os.path.join(REPO, "userspace-dp"), capture_output=True, text=True, timeout=TIMEOUT)
         except subprocess.TimeoutExpired:
             return "VOID(hang)", []
-        blob = p.stdout + p.stderr
-        if "could not compile" in blob or re.search(r"^error\[E\d+\]", blob, re.M):
-            return "VOID(build)", []
-        for m in re.finditer(r"^test (\S+) \.\.\. (ok|FAILED)$", blob, re.M):
-            if tgt.search(m.group(1)):
-                executed.add(m.group(1))
-                if m.group(2) == "FAILED":
-                    killers.append(m.group(1))
-    if not executed:
-        return "VOID(target cells did not execute)", []
-    return ("KILLED" if killers else "SURVIVED"), sorted(set(killers))
+        runs.append((p.stdout, p.stderr, p.returncode))
+    v, killers, others = score_rust_cargo_outputs(runs, target)
+    return v, killers or others[:4]
 
 
 def main():
@@ -131,7 +125,7 @@ def main():
     print("=== BASELINE ===")
     v, k = run_rust(r"9582")
     print(f"  rust: {v} {k}")
-    if v != "SURVIVED":
+    if v != "ESCAPED":
         print("BASELINE NOT CLEAN — refusing to score"); return 2
     results = []
     for name, edits, target in MUTANTS:
@@ -147,10 +141,11 @@ def main():
         results.append((name, verdict, killers))
     print("\n=== MATRIX ===")
     for name, verdict, killers in results:
-        final = "KILLED" if verdict.startswith("KILLED") else ("VOID" if verdict.startswith("VOID") else "SURVIVED")
+        final = aggregate_final_verdict([verdict])
         print(f"{final:9s} {name}")
         print(f"{'':9s}   [rust] {verdict} {killers}")
     return 0
 
 
-sys.exit(main())
+if __name__ == "__main__":
+    sys.exit(main())

@@ -24,6 +24,9 @@ fixture (#9500 — a PASSING test emits that string).
 """
 import json, os, subprocess, sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from mutate_score_lib import score_go_test_json
+
 REPO = "/var/tmp/wt-9364"
 PKGS = ["./pkg/dataplane/", "./pkg/dataplane/userspace/"]
 MIN_TESTS = 50
@@ -86,41 +89,19 @@ def build():
     return p.returncode, p.stdout + p.stderr
 
 
-def run_tests():
+def run_tests(target=r"9364"):
     env = dict(os.environ)
     env.pop("TMPDIR", None)
     env.pop("GOTMPDIR", None)
-    p = subprocess.run(["go", "test", "-json", "-count=1", f"-timeout={TIMEOUT-120}s"] + PKGS,
-                       cwd=REPO, capture_output=True, text=True, timeout=TIMEOUT, env=env)
-    blob = p.stdout + p.stderr
-    if [l for l in blob.splitlines()
-            if "no space left on device" in l and "injected:" not in l]:
-        return None, None, None, "DISK-FULL"
-    if "panic: test timed out" in blob:
-        return None, None, None, "HANG"
-    failed, ran, skipped = set(), set(), set()
-    build_fail = "[build failed]" in blob
-    for line in p.stdout.splitlines():
-        try:
-            ev = json.loads(line)
-        except Exception:
-            continue
-        t = ev.get("Test")
-        if t:
-            a = ev.get("Action")
-            if a == "run":
-                ran.add(t)
-            elif a == "fail":
-                failed.add(t)
-            elif a == "skip":
-                skipped.add(t)
-    if build_fail:
-        return None, None, None, "BUILD-FAILED"
-    return failed, ran, skipped, None
-
-
-def nine(s):
-    return sorted(t for t in s if "9364" in t)
+    try:
+        p = subprocess.run(["go", "test", "-json", "-count=1", f"-timeout={TIMEOUT-120}s"] + PKGS,
+                           cwd=REPO, capture_output=True, text=True, timeout=TIMEOUT, env=env)
+    except subprocess.TimeoutExpired:
+        return "VOID(hang)", [], []
+    return score_go_test_json(
+        p.stdout, p.stderr, p.returncode, target,
+        min_tests=MIN_TESTS, require_no_target_skips=True,
+    )
 
 
 def main():
@@ -132,18 +113,10 @@ def main():
     if rc != 0:
         print("BASELINE VOID: tree does not build\n" + out[:600])
         return 2
-    failed, ran, skipped, void = run_tests()
-    if void:
-        print(f"BASELINE VOID: {void}")
-        return 2
-    mine_ran, mine_skipped = nine(ran), nine(skipped)
-    print(f"baseline: {len(ran)} ran, {len(failed)} failed; #9364 cells ran={len(mine_ran)} skipped={len(mine_skipped)}")
-    if len(ran) < MIN_TESTS or failed:
-        print(f"BASELINE VOID (failed={sorted(failed)})")
-        return 2
-    # #9337: a matrix scored on skipped target cells reports every mutant as surviving.
-    if not mine_ran or mine_skipped:
-        print(f"BASELINE VOID: #9364 cells did not all EXECUTE (ran={mine_ran} skipped={mine_skipped})")
+    verdict, killers, others = run_tests()
+    print(f"baseline: {verdict} killers={killers} others={others}")
+    if verdict != "ESCAPED":
+        print(f"BASELINE VOID: {verdict}")
         return 2
 
     results = []
@@ -173,49 +146,37 @@ def main():
         if not ok:
             for f, orig in backup.items():
                 open(f, "w").write(orig)
-            results.append((name, "VOID-NOT-APPLIED", []))
+            results.append((name, "VOID(not applied)", []))
             continue
 
         verdict, killers = None, []
-        rc, out = build()
-        if rc != 0:
-            if any(g in out for g in GUARD_FILES):
-                verdict, killers = "KILLED(compile)", ["the compile-time belt refused the published type"]
-                print(f"  {verdict}: {out.strip().splitlines()[-1][:170]}")
+        try:
+            rc, out = build()
+            if rc != 0:
+                if any(g in out for g in GUARD_FILES):
+                    verdict, killers = "KILLED(compile)", ["the compile-time belt refused the published type"]
+                    print(f"  {verdict}: {out.strip().splitlines()[-1][:170]}")
+                else:
+                    verdict = "VOID(build)"
+                    print(f"  {verdict}:\n{out[:500]}")
             else:
-                verdict = "VOID-BUILD-BROKE-FOR-ANOTHER-REASON"
-                print(f"  {verdict}:\n{out[:500]}")
-        else:
-            try:
-                failed, ran, skipped, void = run_tests()
-            except subprocess.TimeoutExpired:
-                failed, ran, skipped, void = None, None, None, "HANG"
-            if void:
-                verdict = f"VOID-{void}"
-            elif len(ran) < MIN_TESTS:
-                verdict = "VOID-COLLECTED-NOTHING"
-            elif nine(skipped):
-                verdict = "VOID-TARGET-CELLS-SKIPPED"
-            elif failed:
-                mine, other = nine(failed), sorted(t for t in failed if "9364" not in t)
-                verdict, killers = "KILLED", mine or other
-                print(f"  KILLED; #9364 cells: {mine}")
-                if other:
-                    print(f"  also red (collateral): {other}")
-            else:
-                verdict = "SURVIVED"
-            if verdict != "KILLED":
-                print(f"  {verdict}")
-        for f, orig in backup.items():
-            open(f, "w").write(orig)
+                verdict, killers, others = run_tests()
+                print(f"  {verdict}; #9364 cells: {killers}")
+                if others:
+                    print(f"  collateral failures: {others}")
+                killers = killers or others
+        finally:
+            for f, orig in backup.items():
+                open(f, "w").write(orig)
         results.append((name, verdict, killers))
 
     print("\n=== MATRIX ===")
     for name, verdict, killers in results:
         print(f"{verdict:40s} {name}")
         for k in killers:
-            print(f"{'':40s}   killed by {k}")
+            print(f"{'':40s}   {k}")
     return 0
 
 
-sys.exit(main())
+if __name__ == "__main__":
+    sys.exit(main())

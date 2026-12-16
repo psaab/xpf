@@ -20,6 +20,9 @@ Discipline (each rule burned a lane in this campaign):
 """
 import json, os, re, subprocess, sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from mutate_score_lib import aggregate_final_verdict, score_go_test_json, score_rust_cargo_outputs
+
 REPO = "/var/tmp/wt-9546"
 GO_PKGS = ["./pkg/dataplane/", "./pkg/dataplane/userspace/"]
 RUST_FILTERS = ["routing_domain_row_9546", "bpf_map"]
@@ -126,68 +129,25 @@ def run_go(target, priv=False):
         p = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, timeout=TIMEOUT)
     except subprocess.TimeoutExpired:
         return "VOID(hang)", []
-    blob = p.stdout + p.stderr
-    if [l for l in blob.splitlines() if "no space left on device" in l and "injected:" not in l]:
-        return "VOID(enospc)", []
-    if "panic: test timed out" in blob:
-        return "VOID(hang)", []
-    if "[build failed]" in blob or "build failed" in p.stderr:
-        return "VOID(build)", []
-    ran, failed, skipped = set(), set(), set()
-    for line in p.stdout.splitlines():
-        try:
-            e = json.loads(line)
-        except Exception:
-            continue
-        t, a = e.get("Test"), e.get("Action")
-        if not t:
-            continue
-        if a == "run": ran.add(t)
-        elif a == "fail": failed.add(t)
-        elif a == "skip": skipped.add(t)
-    tgt = re.compile(target)
-    tran = {t for t in ran if tgt.search(t)}
-    tskip = {t for t in skipped if tgt.search(t)}
-    if not priv and len(ran) < MIN_GO:
-        return f"VOID(collected {len(ran)})", []
-    # `go test -json` emits `run` BEFORE `skip`, so executed = ran - skipped.
-    texec = tran - tskip
-    if not texec:
-        return f"VOID(no target cell executed; skipped={sorted(tskip)[:3]})", []
-    if priv and tskip:
-        # The privileged leg exists FOR the BPF cells; a skip there IS the
-        # #9337 void. The unprivileged leg is expected to skip them.
-        return f"VOID(privileged target cells skipped: {sorted(tskip)[:3]})", []
-    killers = sorted(t for t in failed if tgt.search(t))
-    return ("KILLED" if killers else ("SURVIVED" if not failed else "KILLED(collateral only)")), killers or sorted(failed)[:4]
+    v, killers, others = score_go_test_json(
+        p.stdout, p.stderr, p.returncode, target,
+        min_tests=1 if priv else MIN_GO,
+        require_no_target_skips=priv,
+    )
+    return v, killers or others[:4]
 
 
 def run_rust(target):
-    tgt = re.compile(target)
-    executed, killers = set(), []
+    runs = []
     for flt in RUST_FILTERS:
         try:
             p = subprocess.run(["cargo", "test", flt], cwd=os.path.join(REPO, "userspace-dp"),
                                capture_output=True, text=True, timeout=TIMEOUT)
         except subprocess.TimeoutExpired:
             return "VOID(hang)", []
-        blob = p.stdout + p.stderr
-        # A COMPILE failure is `error[E....]` or `could not compile`. A TEST
-        # failure makes cargo print `error: test failed, to rerun pass ...`, so
-        # matching a bare `^error:` misread every Rust KILL as VOID(build) —
-        # which is how J3-J5 first scored. Confirmed by reproducing J3: that one
-        # line, no compile marker, and exactly the target cell FAILED.
-        if "could not compile" in blob or re.search(r"^error\[E\d+\]", blob, re.M):
-            return "VOID(build)", []
-        for m in re.finditer(r"^test (\S+) \.\.\. (ok|FAILED)$", blob, re.M):
-            name, res = m.group(1), m.group(2)
-            if tgt.search(name):
-                executed.add(name)
-                if res == "FAILED":
-                    killers.append(name)
-    if not executed:
-        return "VOID(target cells did not execute)", []
-    return ("KILLED" if killers else "SURVIVED"), sorted(set(killers))
+        runs.append((p.stdout, p.stderr, p.returncode))
+    v, killers, others = score_rust_cargo_outputs(runs, target)
+    return v, killers or others[:4]
 
 
 def main():
@@ -201,8 +161,8 @@ def main():
         else:
             v, k = run_rust(r"9546|bpf_conntrack_struct_sizes_match_c")
         base[leg] = v
-        print(f"  {leg}: {v} {k if v != 'SURVIVED' else ''}")
-        if v != "SURVIVED":
+        print(f"  {leg}: {v} {k if v != 'ESCAPED' else ''}")
+        if v != "ESCAPED":
             print("BASELINE NOT CLEAN — refusing to score"); return 2
 
     results = []
@@ -224,9 +184,7 @@ def main():
             restore(backups)
         for leg, v, k in verdicts:
             print(f"  [{leg}] {v} {k}")
-        kills = [v for _, v, _ in verdicts if v.startswith("KILLED")]
-        voids = [v for _, v, _ in verdicts if v.startswith("VOID")]
-        final = "KILLED" if kills else ("VOID" if voids else "SURVIVED")
+        final = aggregate_final_verdict([v for _, v, _ in verdicts])
         results.append((name, final, verdicts))
 
     print("\n=== MATRIX ===")
@@ -237,4 +195,5 @@ def main():
     return 0
 
 
-sys.exit(main())
+if __name__ == "__main__":
+    sys.exit(main())

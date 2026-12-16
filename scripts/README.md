@@ -177,9 +177,10 @@ All five are `DIAGNOSTIC:` in `test/incus/HARNESSES.unreached`
 `mutate-9177.py`, `mutate-9364.py`, `mutate-9412.py`, `mutate-9452.py`,
 `mutate-9482.py`, `mutate-9507.py`, `mutate-9508.py`, `mutate-9509.py`,
 `mutate-9546.py`, `mutate-9551.py`, `mutate-9582.py` — historical,
-issue-scoped drivers over `mutate.sh`; kept as the evidence trail for
-their issues, not entry points. Each header states its scoring carve-out
-(e.g. a compile-time guard whose kill signal *is* a build failure).
+issue-scoped mutation matrices sharing `mutate_score_lib.py` (canonical
+`mutate-lib.sh` verdict semantics, #20494); kept as the evidence trail for
+their issues, not active CI entry points. Each header states its scoring
+carve-out (e.g. a compile-time guard whose kill signal *is* a build failure).
 
 ## Adding a script
 

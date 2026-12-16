@@ -22,6 +22,9 @@ Not in the matrix, and why:
 """
 import json, os, re, subprocess, sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from mutate_score_lib import aggregate_final_verdict, score_go_test_json
+
 REPO = "/var/tmp/wt-9508"
 PKG = "./pkg/cluster/"
 TIMEOUT = 1200
@@ -116,34 +119,10 @@ def run_go(target):
         p = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, timeout=TIMEOUT, env=env)
     except subprocess.TimeoutExpired:
         return "VOID(hang)", [], []
-    blob = p.stdout + p.stderr
-    if [l for l in blob.splitlines() if "no space left on device" in l and "injected:" not in l]:
-        return "VOID(enospc)", [], []
-    if "panic: test timed out" in blob:
-        return "VOID(hang)", [], []
-    if "[build failed]" in blob or "build failed" in p.stderr:
-        return "VOID(build)", [], []
-    ran, failed, skipped = set(), set(), set()
-    for line in p.stdout.splitlines():
-        try:
-            e = json.loads(line)
-        except Exception:
-            continue
-        t, a = e.get("Test"), e.get("Action")
-        if not t:
-            continue
-        {"run": ran, "fail": failed, "skip": skipped}.get(a, set()).add(t)
-    if len(ran) < MIN_GO:
-        return f"VOID(collected {len(ran)})", [], []
-    tgt = re.compile(r"^(?:" + target + r")$")
-    executed = {t for t in ran if tgt.search(t)} - {t for t in skipped if tgt.search(t)}
-    if not executed:
-        return "VOID(no target cell executed)", [], []
-    killers = sorted(t for t in failed if tgt.search(t))
-    others = sorted(t for t in failed if not tgt.search(t))
-    if killers:
-        return "KILLED", killers, others
-    return ("SURVIVED" if not failed else "SURVIVED(other failures only)"), [], others
+    return score_go_test_json(
+        p.stdout, p.stderr, p.returncode, target,
+        min_tests=MIN_GO, anchor_target=True,
+    )
 
 
 def main():
@@ -165,7 +144,7 @@ def main():
     print("=== BASELINE ===")
     v, k, o = run_go(r".*")
     print(f"  go: {v} killers={k} other_failures={o}")
-    if v != "SURVIVED":
+    if v != "ESCAPED":
         print("BASELINE NOT CLEAN — refusing to score"); return 2
     results = []
     for name, edits, target in MUTANTS:
@@ -181,10 +160,11 @@ def main():
         results.append((name, verdict, killers, others))
     print("\n=== MATRIX ===")
     for name, verdict, killers, others in results:
-        final = "KILLED" if verdict == "KILLED" else ("VOID" if verdict.startswith("VOID") else "SURVIVED")
+        final = aggregate_final_verdict([verdict])
         print(f"{final:9s} {name}")
         print(f"{'':9s}   [go] {verdict} killers={killers} other_failures={others}")
     return 0
 
 
-sys.exit(main())
+if __name__ == "__main__":
+    sys.exit(main())

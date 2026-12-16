@@ -20,6 +20,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from mutate_score_lib import score_python_unittest_output
+
 ROOT = Path(__file__).resolve().parent.parent
 TEST = "scripts/test_close_keyword_lint.py"
 L = "scripts/close_keyword_lint.py"
@@ -184,24 +187,13 @@ def restore(path):
         raise SystemExit(f"RESTORE FAILED for {path}")
 
 
-def run_cells(timeout=240):
+def run_cells(expect_test=None, timeout=240):
     try:
         p = subprocess.run([sys.executable, "-m", "unittest", "-v", TEST], cwd=ROOT,
                            capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return "VOID(hang)", [], 0
-    out = p.stdout + p.stderr
-    m = re.search(r"^Ran (\d+) tests?", out, re.M)
-    ran = int(m.group(1)) if m else 0
-    # Normalise to Class.test. unittest qualifies names by how the file was
-    # loaded (`scripts.test_close_keyword_lint.X.y` under `-m unittest <path>`).
-    # v1 stripped only the module name, left a `scripts.` prefix, and so scored
-    # all 45 real kills as KILLED-BY-OTHER-CELL.
-    failed = sorted({".".join(q.split(".")[-2:])
-                     for q in re.findall(r"^(?:FAIL|ERROR): \w+ \(([\w.]+)\)", out, re.M)})
-    if "_FailedTest" in out or ran < 50:
-        return f"VOID(ran={ran} or load failure)", failed, ran
-    return ("KILLED" if failed else "SURVIVED"), failed, ran
+    return score_python_unittest_output(p.stdout, p.stderr, p.returncode, expect_test=expect_test, min_tests=50)
 
 
 def main():
@@ -209,7 +201,7 @@ def main():
         raise SystemExit("ABORT: commit before running the matrix (tree is dirty)")
     v, failed, ran = run_cells()
     print(f"BASELINE: {v} ran={ran} failed={failed}")
-    if v != "SURVIVED":
+    if v != "ESCAPED":
         raise SystemExit("ABORT: baseline is not clean")
     rows = []
     for name, path, old, new, expect in MUTANTS:
@@ -224,12 +216,9 @@ def main():
             continue
         (ROOT / path).write_text(mutated)
         try:
-            v, failed, ran = run_cells()
+            verdict, failed, ran = run_cells(expect_test=expect)
         finally:
             restore(path)
-        verdict = v
-        if v == "KILLED" and expect not in failed:
-            verdict = "KILLED-BY-OTHER-CELL"
         rows.append((name, verdict, failed, expect))
         print(f"{name}: applied {before}->{after}; {verdict} ran={ran}; expected={expect}; failed={failed}")
     if git("status", "--porcelain").stdout.strip():

@@ -20,6 +20,9 @@ that string, so an unfiltered grep condemns healthy runs).
 """
 import json, os, subprocess, sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from mutate_score_lib import score_go_test_json
+
 REPO = "/var/tmp/wt-9482"
 PKGS = ["./pkg/daemon/", "./pkg/dataplane/userspace/"]
 MIN_TESTS = 50
@@ -71,34 +74,16 @@ def build():
     return p.returncode, p.stdout + p.stderr
 
 
-def run_tests():
+def run_tests(target=r"9482"):
     env = dict(os.environ)
     env.pop("TMPDIR", None)
     env.pop("GOTMPDIR", None)
-    p = subprocess.run(["go", "test", "-json", "-count=1", f"-timeout={TIMEOUT-120}s"] + PKGS,
-                       cwd=REPO, capture_output=True, text=True, timeout=TIMEOUT, env=env)
-    blob = p.stdout + p.stderr
-    real_enospc = [l for l in blob.splitlines()
-                   if "no space left on device" in l and "injected:" not in l]
-    if real_enospc:
-        return None, None, "DISK-FULL"
-    if "panic: test timed out" in blob:
-        return None, None, "HANG"
-    failed, ran = set(), set()
-    build_fail = "[build failed]" in blob
-    for line in p.stdout.splitlines():
-        try:
-            ev = json.loads(line)
-        except Exception:
-            continue
-        if ev.get("Test"):
-            if ev.get("Action") == "run":
-                ran.add(ev["Test"])
-            if ev.get("Action") == "fail":
-                failed.add(ev["Test"])
-    if build_fail:
-        return None, None, "BUILD-FAILED"
-    return failed, ran, None
+    try:
+        p = subprocess.run(["go", "test", "-json", "-count=1", f"-timeout={TIMEOUT-120}s"] + PKGS,
+                           cwd=REPO, capture_output=True, text=True, timeout=TIMEOUT, env=env)
+    except subprocess.TimeoutExpired:
+        return "VOID(hang)", [], []
+    return score_go_test_json(p.stdout, p.stderr, p.returncode, target, min_tests=MIN_TESTS)
 
 
 def main():
@@ -110,13 +95,10 @@ def main():
     if rc != 0:
         print("BASELINE VOID: tree does not build\n" + out[:800])
         return 2
-    failed, ran, void = run_tests()
-    if void:
-        print(f"BASELINE VOID: {void}")
-        return 2
-    print(f"baseline: {len(ran)} tests ran, {len(failed)} failed")
-    if len(ran) < MIN_TESTS or failed:
-        print(f"BASELINE VOID (ran={len(ran)} failed={sorted(failed)})")
+    verdict, killers, others = run_tests()
+    print(f"baseline: {verdict} killers={killers} others={others}")
+    if verdict != "ESCAPED":
+        print(f"BASELINE VOID: {verdict}")
         return 2
 
     results = []
@@ -146,51 +128,38 @@ def main():
         if not ok:
             for f, orig in backup.items():
                 open(f, "w").write(orig)
-            results.append((name, "VOID-NOT-APPLIED", []))
+            results.append((name, "VOID(not applied)", []))
             continue
 
         verdict, killers = None, []
-        rc, out = build()
-        if rc != 0:
-            if GUARD_FILE in out and GUARD_METHOD in out:
-                verdict = "KILLED(compile)"
-                killers = [f"{GUARD_FILE}: the compile-time belt refused the published type"]
-                print(f"  {verdict}: {out.strip().splitlines()[-1][:200]}")
+        try:
+            rc, out = build()
+            if rc != 0:
+                if GUARD_FILE in out and GUARD_METHOD in out:
+                    verdict = "KILLED(compile)"
+                    killers = [f"{GUARD_FILE}: the compile-time belt refused the published type"]
+                    print(f"  {verdict}: {out.strip().splitlines()[-1][:200]}")
+                else:
+                    verdict = "VOID(build)"
+                    print(f"  {verdict}:\n{out[:600]}")
             else:
-                verdict = "VOID-BUILD-BROKE-FOR-ANOTHER-REASON"
-                print(f"  {verdict}:\n{out[:600]}")
-        else:
-            try:
-                failed, ran, void = run_tests()
-            except subprocess.TimeoutExpired:
-                failed, ran, void = None, None, "HANG"
-            if void:
-                verdict = f"VOID-{void}"
-                print(f"  {verdict}")
-            elif len(ran) < MIN_TESTS:
-                verdict = "VOID-COLLECTED-NOTHING"
-                print(f"  {verdict}: only {len(ran)} tests ran")
-            elif failed:
-                mine = sorted(t for t in failed if "9482" in t)
-                other = sorted(t for t in failed if "9482" not in t)
-                verdict = "KILLED"
-                killers = mine or other
-                print(f"  KILLED; #9482 cells: {mine}")
-                if other:
-                    print(f"  also red (collateral): {other}")
-            else:
-                verdict = "SURVIVED"
-                print(f"  SURVIVED ({len(ran)} tests ran, none failed)")
-        for f, orig in backup.items():
-            open(f, "w").write(orig)
+                verdict, killers, others = run_tests()
+                print(f"  {verdict}; #9482 cells: {killers}")
+                if others:
+                    print(f"  collateral failures: {others}")
+                killers = killers or others
+        finally:
+            for f, orig in backup.items():
+                open(f, "w").write(orig)
         results.append((name, verdict, killers))
 
     print("\n=== MATRIX ===")
     for name, verdict, killers in results:
         print(f"{verdict:42s} {name}")
         for k in killers:
-            print(f"{'':42s}   killed by {k}")
+            print(f"{'':42s}   {k}")
     return 0
 
 
-sys.exit(main())
+if __name__ == "__main__":
+    sys.exit(main())
