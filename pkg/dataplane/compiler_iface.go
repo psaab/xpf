@@ -2138,10 +2138,19 @@ func buildInterfaceNetworkdModels(cfg *config.Config, result *CompileResult, see
 					KeepForeignStatic: !ifaceDisabled && interfaceCarriesStandaloneVRRP(effectiveCfg),
 				})
 			}
-			// VLAN sub-interfaces get their own .network file
-			for _, unit := range effectiveCfg.Units {
-				if unit.VlanID > 0 {
+			// VLAN sub-interfaces get their own .network file in deterministic
+			// unit-number order (#20120). Stacked QinQ units emit an IsVLANParent
+			// carrier row for "<parent>.<outer>" plus a dedicated stacked inner
+			// row per (outer, inner) so shared-outer units never clobber each other.
+			for _, unitNum := range sortedUnitNumbers20120(effectiveCfg.Units) {
+				unit := effectiveCfg.Units[unitNum]
+				if unit != nil && unit.VlanID > 0 {
 					subName := fmt.Sprintf("%s.%d", linuxName, unit.VlanID)
+					if unit.InnerVlanID > 0 {
+						outerMTU := vlanParentMTU(effectiveCfg, linuxName, physPlans)
+						ensureQinQOuterCarrierNetworkdModel20120(cfg, result, seen, ifCfg, effectiveCfg, linuxName, unit.VlanID, outerMTU, mgmtVRFName)
+						subName = config.QinQSubInterfaceName(linuxName, unit.VlanID, unit.InnerVlanID)
+					}
 					if !seen[subName] {
 						seen[subName] = true
 						addrs := unit.Addresses
