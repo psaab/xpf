@@ -180,6 +180,24 @@ func WriteTerm(buf *strings.Builder, term *config.FirewallFilterTerm, leadingBla
 	if len(term.DestASNsExcept) > 0 {
 		fmt.Fprintf(buf, "    from destination-asn-except %s\n", joinUint32s(term.DestASNsExcept))
 	}
+	if len(term.SourceMACs) > 0 {
+		fmt.Fprintf(buf, "    from source-mac-address %s\n", strings.Join(term.SourceMACs, ", "))
+	}
+	if len(term.DestMACs) > 0 {
+		fmt.Fprintf(buf, "    from destination-mac-address %s\n", strings.Join(term.DestMACs, ", "))
+	}
+	if len(term.EtherTypes) > 0 {
+		fmt.Fprintf(buf, "    from ether-type %s\n", strings.Join(term.EtherTypes, ", "))
+	}
+	if len(term.VlanIDs) > 0 {
+		fmt.Fprintf(buf, "    from vlan-id %s\n", joinInts(term.VlanIDs))
+	}
+	if len(term.InnerVlanIDs) > 0 {
+		fmt.Fprintf(buf, "    from inner-vlan-id %s\n", joinInts(term.InnerVlanIDs))
+	}
+	if len(term.VlanPCPs) > 0 {
+		fmt.Fprintf(buf, "    from vlan-pcp %s\n", joinInts(term.VlanPCPs))
+	}
 	if term.IsFragment {
 		buf.WriteString("    from is-fragment\n")
 	}
@@ -250,11 +268,22 @@ func writeThenAction(buf *strings.Builder, term *config.FirewallFilterTerm) {
 	}
 }
 
-// WriteAllFilters renders the complete raw all-filters view (both families,
-// sorted, suppressed-member clones hidden) without hit counts. An empty
-// config renders the no-filters notice.
+// HasAnyFilters reports whether cfg configures at least one firewall filter in
+// any supported family (inet, inet6, or bridge) (#20284).
+func HasAnyFilters(cfg *config.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	return len(cfg.Firewall.FiltersInet) > 0 ||
+		len(cfg.Firewall.FiltersInet6) > 0 ||
+		len(cfg.Firewall.FiltersBridge) > 0
+}
+
+// WriteAllFilters renders the complete raw all-filters view (inet, inet6, and
+// bridge families, sorted, suppressed-member clones hidden) without hit counts.
+// An empty config renders the no-filters notice (#20284).
 func WriteAllFilters(buf *strings.Builder, cfg *config.Config) {
-	if cfg == nil || (len(cfg.Firewall.FiltersInet) == 0 && len(cfg.Firewall.FiltersInet6) == 0) {
+	if !HasAnyFilters(cfg) {
 		buf.WriteString("No firewall filters configured\n")
 		return
 	}
@@ -272,12 +301,21 @@ func WriteAllFilters(buf *strings.Builder, cfg *config.Config) {
 	}
 	writeFamily("inet", cfg.Firewall.FiltersInet)
 	writeFamily("inet6", cfg.Firewall.FiltersInet6)
+	writeFamily("bridge", cfg.Firewall.FiltersBridge)
 }
 
 func joinUint32s(vals []uint32) string {
 	parts := make([]string, len(vals))
 	for i, v := range vals {
 		parts[i] = strconv.FormatUint(uint64(v), 10)
+	}
+	return strings.Join(parts, ", ")
+}
+
+func joinInts(vals []int) string {
+	parts := make([]string, len(vals))
+	for i, v := range vals {
+		parts[i] = strconv.Itoa(v)
 	}
 	return strings.Join(parts, ", ")
 }
