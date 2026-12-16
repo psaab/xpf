@@ -56,11 +56,11 @@ func (s *Store) SetAsQuotedGroupedPlantClass(sessionID, plantClass string, path 
 }
 
 func (s *Store) setAsQuotedGroupedPlantClass(sessionID, plantClass string, path []string, quoted, grouped []bool, closed ...bool) error {
-	_, err := s.setAsQuotedGroupedPlantClassIfMatch(sessionID, plantClass, path, quoted, grouped, nil, closed...)
+	_, err := s.setAsQuotedGroupedPlantClassIfMatch(sessionID, plantClass, path, quoted, grouped, nil, false, closed...)
 	return err
 }
 
-func (s *Store) setAsQuotedGroupedPlantClassIfMatch(sessionID, plantClass string, path []string, quoted, grouped []bool, ifMatch []string, closed ...bool) (string, error) {
+func (s *Store) setAsQuotedGroupedPlantClassIfMatch(sessionID, plantClass string, path []string, quoted, grouped []bool, ifMatch []string, wantETag bool, closed ...bool) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -91,6 +91,9 @@ func (s *Store) setAsQuotedGroupedPlantClassIfMatch(sessionID, plantClass string
 	s.touchConfigLockLocked()       // #4476: refresh the config-lock idle lease
 	s.bumpCandidateMutationLocked() // #5848: candidate changed — advance the generation
 	s.dirty = true
+	if !wantETag {
+		return "", nil
+	}
 	return s.candidateETagLocked(), nil
 }
 
@@ -144,11 +147,11 @@ func (s *Store) DeleteAsGroupedPlantClass(sessionID, plantClass string, path []s
 }
 
 func (s *Store) deleteAsGroupedPlantClass(sessionID, plantClass string, path []string, grouped []bool) error {
-	_, err := s.deleteAsGroupedPlantClassIfMatch(sessionID, plantClass, path, grouped, nil)
+	_, err := s.deleteAsGroupedPlantClassIfMatch(sessionID, plantClass, path, grouped, nil, false)
 	return err
 }
 
-func (s *Store) deleteAsGroupedPlantClassIfMatch(sessionID, plantClass string, path []string, grouped []bool, ifMatch []string) (string, error) {
+func (s *Store) deleteAsGroupedPlantClassIfMatch(sessionID, plantClass string, path []string, grouped []bool, ifMatch []string, wantETag bool) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -172,6 +175,9 @@ func (s *Store) deleteAsGroupedPlantClassIfMatch(sessionID, plantClass string, p
 	s.touchConfigLockLocked()       // #4476: refresh the config-lock idle lease
 	s.bumpCandidateMutationLocked() // #5848: candidate changed — advance the generation
 	s.dirty = true
+	if !wantETag {
+		return "", nil
+	}
 	return s.candidateETagLocked(), nil
 }
 
@@ -221,11 +227,11 @@ func (s *Store) DeactivateFromInputAs(sessionID, input string) error {
 // DeactivateFromInputAsPlantClass binds the authenticated planting class
 // atomically with a deactivate mutation.
 func (s *Store) DeactivateFromInputAsPlantClass(sessionID, plantClass, input string) error {
-	_, err := s.deactivateFromInputAsPlantClassIfMatch(sessionID, plantClass, input, nil)
+	_, err := s.deactivateFromInputAsPlantClassIfMatch(sessionID, plantClass, input, nil, false)
 	return err
 }
 
-func (s *Store) deactivateFromInputAsPlantClassIfMatch(sessionID, plantClass, input string, ifMatch []string) (string, error) {
+func (s *Store) deactivateFromInputAsPlantClassIfMatch(sessionID, plantClass, input string, ifMatch []string, wantETag bool) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.ensureWritableLocked(); err != nil {
@@ -248,6 +254,9 @@ func (s *Store) deactivateFromInputAsPlantClassIfMatch(sessionID, plantClass, in
 	s.touchConfigLockLocked()       // #4476: refresh the config-lock idle lease
 	s.bumpCandidateMutationLocked() // #5848: candidate changed — advance the generation
 	s.dirty = true
+	if !wantETag {
+		return "", nil
+	}
 	return s.candidateETagLocked(), nil
 }
 
@@ -266,11 +275,11 @@ func (s *Store) ActivateFromInputAs(sessionID, input string) error {
 // ActivateFromInputAsPlantClass binds the authenticated planting class
 // atomically with an activate mutation.
 func (s *Store) ActivateFromInputAsPlantClass(sessionID, plantClass, input string) error {
-	_, err := s.activateFromInputAsPlantClassIfMatch(sessionID, plantClass, input, nil)
+	_, err := s.activateFromInputAsPlantClassIfMatch(sessionID, plantClass, input, nil, false)
 	return err
 }
 
-func (s *Store) activateFromInputAsPlantClassIfMatch(sessionID, plantClass, input string, ifMatch []string) (string, error) {
+func (s *Store) activateFromInputAsPlantClassIfMatch(sessionID, plantClass, input string, ifMatch []string, wantETag bool) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.ensureWritableLocked(); err != nil {
@@ -293,6 +302,9 @@ func (s *Store) activateFromInputAsPlantClassIfMatch(sessionID, plantClass, inpu
 	s.touchConfigLockLocked()       // #4476: refresh the config-lock idle lease
 	s.bumpCandidateMutationLocked() // #5848: candidate changed — advance the generation
 	s.dirty = true
+	if !wantETag {
+		return "", nil
+	}
 	return s.candidateETagLocked(), nil
 }
 
@@ -436,11 +448,11 @@ func (s *Store) AnnotateAs(sessionID string, path []string, comment string) erro
 // AnnotateAsPlantClass binds the authenticated planting class atomically with
 // the annotation mutation.
 func (s *Store) AnnotateAsPlantClass(sessionID, plantClass string, path []string, comment string) error {
-	_, err := s.annotateAsPlantClassIfMatch(sessionID, plantClass, path, comment, nil)
+	_, err := s.annotateAsPlantClassIfMatch(sessionID, plantClass, path, comment, nil, false)
 	return err
 }
 
-func (s *Store) annotateAsPlantClassIfMatch(sessionID, plantClass string, path []string, comment string, ifMatch []string) (string, error) {
+func (s *Store) annotateAsPlantClassIfMatch(sessionID, plantClass string, path []string, comment string, ifMatch []string, wantETag bool) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -472,6 +484,9 @@ func (s *Store) annotateAsPlantClassIfMatch(sessionID, plantClass string, path [
 	s.touchConfigLockLocked()       // #4476: refresh the config-lock idle lease
 	s.bumpCandidateMutationLocked() // #5848: candidate changed — advance the generation
 	s.dirty = true
+	if !wantETag {
+		return "", nil
+	}
 	return s.candidateETagLocked(), nil
 }
 
@@ -487,11 +502,11 @@ func (s *Store) LoadOverrideAs(sessionID, content string) error {
 // LoadOverrideAsPlantClass binds the authenticated planting class atomically
 // with the complete replacement candidate.
 func (s *Store) LoadOverrideAsPlantClass(sessionID, plantClass, content string) error {
-	_, err := s.loadOverrideAsPlantClassIfMatch(sessionID, plantClass, content, nil)
+	_, err := s.loadOverrideAsPlantClassIfMatch(sessionID, plantClass, content, nil, false)
 	return err
 }
 
-func (s *Store) loadOverrideAsPlantClassIfMatch(sessionID, plantClass, content string, ifMatch []string) (string, error) {
+func (s *Store) loadOverrideAsPlantClassIfMatch(sessionID, plantClass, content string, ifMatch []string, wantETag bool) (string, error) {
 	if err := checkConfigSize(content); err != nil {
 		return "", err
 	}
@@ -499,6 +514,9 @@ func (s *Store) loadOverrideAsPlantClassIfMatch(sessionID, plantClass, content s
 	defer s.mu.Unlock()
 	if err := s.loadOverrideLocked(sessionID, plantClass, content, ifMatch); err != nil {
 		return "", err
+	}
+	if !wantETag {
+		return "", nil
 	}
 	return s.candidateETagLocked(), nil
 }
@@ -559,15 +577,18 @@ func (s *Store) loadOverrideLocked(sessionID, plantClass, content string, ifMatc
 // LoadRescueAsPlantClass replaces the candidate with the saved rescue config.
 // It never promotes or persists that candidate.
 func (s *Store) LoadRescueAsPlantClass(sessionID, plantClass string) error {
-	_, err := s.loadRescueAsPlantClassIfMatch(sessionID, plantClass, nil)
+	_, err := s.loadRescueAsPlantClassIfMatch(sessionID, plantClass, nil, false)
 	return err
 }
 
-func (s *Store) loadRescueAsPlantClassIfMatch(sessionID, plantClass string, ifMatch []string) (string, error) {
+func (s *Store) loadRescueAsPlantClassIfMatch(sessionID, plantClass string, ifMatch []string, wantETag bool) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.loadRescueLocked(sessionID, plantClass, ifMatch); err != nil {
 		return "", err
+	}
+	if !wantETag {
+		return "", nil
 	}
 	return s.candidateETagLocked(), nil
 }
@@ -734,11 +755,11 @@ func (s *Store) LoadMergeAs(sessionID, content string) error {
 // LoadMergeAsPlantClass binds the authenticated planting class atomically
 // with the complete merge candidate.
 func (s *Store) LoadMergeAsPlantClass(sessionID, plantClass, content string) error {
-	_, err := s.loadMergeAsPlantClassIfMatch(sessionID, plantClass, content, nil)
+	_, err := s.loadMergeAsPlantClassIfMatch(sessionID, plantClass, content, nil, false)
 	return err
 }
 
-func (s *Store) loadMergeAsPlantClassIfMatch(sessionID, plantClass, content string, ifMatch []string) (string, error) {
+func (s *Store) loadMergeAsPlantClassIfMatch(sessionID, plantClass, content string, ifMatch []string, wantETag bool) (string, error) {
 	if err := checkConfigSize(content); err != nil {
 		return "", err
 	}
@@ -746,6 +767,9 @@ func (s *Store) loadMergeAsPlantClassIfMatch(sessionID, plantClass, content stri
 	defer s.mu.Unlock()
 	if err := s.loadMergeLocked(sessionID, plantClass, content, ifMatch); err != nil {
 		return "", err
+	}
+	if !wantETag {
+		return "", nil
 	}
 	return s.candidateETagLocked(), nil
 }
@@ -1046,11 +1070,11 @@ func (s *Store) LoadSetAs(sessionID, content string) (int, error) {
 // LoadSetAsPlantClass binds the authenticated planting class atomically with
 // the complete flat-script candidate mutation.
 func (s *Store) LoadSetAsPlantClass(sessionID, plantClass, content string) (int, error) {
-	count, _, err := s.loadSetAsPlantClassIfMatch(sessionID, plantClass, content, nil)
+	count, _, err := s.loadSetAsPlantClassIfMatch(sessionID, plantClass, content, nil, false)
 	return count, err
 }
 
-func (s *Store) loadSetAsPlantClassIfMatch(sessionID, plantClass, content string, ifMatch []string) (int, string, error) {
+func (s *Store) loadSetAsPlantClassIfMatch(sessionID, plantClass, content string, ifMatch []string, wantETag bool) (int, string, error) {
 	if err := checkConfigSize(content); err != nil {
 		return 0, "", err
 	}
@@ -1098,5 +1122,8 @@ func (s *Store) loadSetAsPlantClassIfMatch(sessionID, plantClass, content string
 	s.touchConfigLockLocked()       // #4476: refresh the config-lock idle lease
 	s.bumpCandidateMutationLocked() // #5848: candidate changed — advance the generation
 	s.dirty = true
+	if !wantETag {
+		return count, "", nil
+	}
 	return count, s.candidateETagLocked(), nil
 }

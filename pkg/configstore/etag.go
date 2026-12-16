@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 
 	"github.com/psaab/xpf/pkg/config"
 )
@@ -192,7 +193,10 @@ func (s *Store) activeETagLocked() string {
 	return ConfigTreeETag(s.active)
 }
 
+var candidateETagComputeCount atomic.Int64
+
 func (s *Store) candidateETagLocked() string {
+	candidateETagComputeCount.Add(1)
 	if s.candidate != nil {
 		return ConfigTreeETag(s.candidate)
 	}
@@ -256,7 +260,7 @@ func (s *Store) SetFromInputAsPlantClassIfMatch(sessionID, plantClass, input str
 	if err != nil {
 		return "", err
 	}
-	return s.setAsQuotedGroupedPlantClassIfMatch(sessionID, plantClass, path, quoted, grouped, ifMatch, closed)
+	return s.setAsQuotedGroupedPlantClassIfMatch(sessionID, plantClass, path, quoted, grouped, ifMatch, true, closed)
 }
 
 // DeleteFromInputAsPlantClassIfMatch atomically verifies session ownership and
@@ -267,49 +271,49 @@ func (s *Store) DeleteFromInputAsPlantClassIfMatch(sessionID, plantClass, input 
 	if err != nil {
 		return "", err
 	}
-	return s.deleteAsGroupedPlantClassIfMatch(sessionID, plantClass, path, grouped, ifMatch)
+	return s.deleteAsGroupedPlantClassIfMatch(sessionID, plantClass, path, grouped, ifMatch, true)
 }
 
 // DeactivateFromInputAsPlantClassIfMatch atomically verifies session ownership
 // and If-Match preconditions before deactivating a candidate node.
 func (s *Store) DeactivateFromInputAsPlantClassIfMatch(sessionID, plantClass, input string, ifMatch []string) (string, error) {
-	return s.deactivateFromInputAsPlantClassIfMatch(sessionID, plantClass, input, ifMatch)
+	return s.deactivateFromInputAsPlantClassIfMatch(sessionID, plantClass, input, ifMatch, true)
 }
 
 // ActivateFromInputAsPlantClassIfMatch atomically verifies session ownership
 // and If-Match preconditions before activating a candidate node.
 func (s *Store) ActivateFromInputAsPlantClassIfMatch(sessionID, plantClass, input string, ifMatch []string) (string, error) {
-	return s.activateFromInputAsPlantClassIfMatch(sessionID, plantClass, input, ifMatch)
+	return s.activateFromInputAsPlantClassIfMatch(sessionID, plantClass, input, ifMatch, true)
 }
 
 // AnnotateAsPlantClassIfMatch atomically verifies session ownership and
 // If-Match preconditions before annotating a candidate node.
 func (s *Store) AnnotateAsPlantClassIfMatch(sessionID, plantClass string, path []string, comment string, ifMatch []string) (string, error) {
-	return s.annotateAsPlantClassIfMatch(sessionID, plantClass, path, comment, ifMatch)
+	return s.annotateAsPlantClassIfMatch(sessionID, plantClass, path, comment, ifMatch, true)
 }
 
 // LoadOverrideAsPlantClassIfMatch atomically verifies session ownership and
 // If-Match preconditions before replacing the candidate configuration.
 func (s *Store) LoadOverrideAsPlantClassIfMatch(sessionID, plantClass, content string, ifMatch []string) (string, error) {
-	return s.loadOverrideAsPlantClassIfMatch(sessionID, plantClass, content, ifMatch)
+	return s.loadOverrideAsPlantClassIfMatch(sessionID, plantClass, content, ifMatch, true)
 }
 
 // LoadMergeAsPlantClassIfMatch atomically verifies session ownership and
 // If-Match preconditions before merging content into the candidate tree.
 func (s *Store) LoadMergeAsPlantClassIfMatch(sessionID, plantClass, content string, ifMatch []string) (string, error) {
-	return s.loadMergeAsPlantClassIfMatch(sessionID, plantClass, content, ifMatch)
+	return s.loadMergeAsPlantClassIfMatch(sessionID, plantClass, content, ifMatch, true)
 }
 
 // LoadSetAsPlantClassIfMatch atomically verifies session ownership and
 // If-Match preconditions before replaying flat set/delete commands.
 func (s *Store) LoadSetAsPlantClassIfMatch(sessionID, plantClass, content string, ifMatch []string) (int, string, error) {
-	return s.loadSetAsPlantClassIfMatch(sessionID, plantClass, content, ifMatch)
+	return s.loadSetAsPlantClassIfMatch(sessionID, plantClass, content, ifMatch, true)
 }
 
 // LoadRescueAsPlantClassIfMatch atomically verifies session ownership and
 // If-Match preconditions before loading the saved rescue configuration.
 func (s *Store) LoadRescueAsPlantClassIfMatch(sessionID, plantClass string, ifMatch []string) (string, error) {
-	return s.loadRescueAsPlantClassIfMatch(sessionID, plantClass, ifMatch)
+	return s.loadRescueAsPlantClassIfMatch(sessionID, plantClass, ifMatch, true)
 }
 
 // RollbackAsPlantClassIfMatch atomically verifies session ownership and
