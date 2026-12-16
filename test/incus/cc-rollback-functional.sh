@@ -24,11 +24,13 @@
 # survives the timeout (observation-path evidence, not a store/dataplane
 # divergence reproduction, which needs product hooks).
 #
-# Runs against loss:xpf-userspace-fw0. Invoke inside the cluster lock cell.
+# Runs against the selected cluster's FW0 (default loss:xpf-userspace-fw0).
+# Invoke inside the cluster lock cell.
 set -uo pipefail
 
-NODE="${NODE:-loss:xpf-userspace-fw0}"
-HOST="${HOST:-loss:cluster-userspace-host}"   # lan-side container, 10.0.61.102
+# Target refs (NODE, HOST, TARGET, B_HOST, B_SINK_REF) resolve from the
+# selected cluster env AFTER cluster-env.sh is sourced below (#20212);
+# explicit caller overrides are validated against the held cluster.
 TARGET="${TARGET:-}"
 SG="sg incus-admin -c"
 
@@ -84,6 +86,25 @@ HOST="${HOST:-$CLUSTER_LAN_HOST}"
 B_HOST="${B_HOST:-$HOST}"
 B_SINK="${B_SINK:-${MOUSE_TARGET_V4}}"
 B_SINK_REF="${B_SINK_REF:-${MOUSE_TARGET_REF}}"
+
+# #20212: refuse explicit overrides that point outside the held cluster env
+# before issuing any incus exec or config commit.
+if [[ "$NODE" != "$FW0" && "$NODE" != "$FW1" ]]; then
+	echo "ERROR: NODE=${NODE} is outside the held cluster env (${BPFRX_CLUSTER_ENV:-legacy}: expected ${FW0} or ${FW1}); refusing cross-cluster mutation" >&2
+	exit 2
+fi
+if [[ "$HOST" != "$CLUSTER_LAN_HOST" ]]; then
+	echo "ERROR: HOST=${HOST} is outside the held cluster env (${BPFRX_CLUSTER_ENV:-legacy}: expected ${CLUSTER_LAN_HOST}); refusing cross-cluster run" >&2
+	exit 2
+fi
+if [[ "$B_HOST" != "$CLUSTER_LAN_HOST" ]]; then
+	echo "ERROR: B_HOST=${B_HOST} is outside the held cluster env (${BPFRX_CLUSTER_ENV:-legacy}: expected ${CLUSTER_LAN_HOST}); refusing cross-cluster run" >&2
+	exit 2
+fi
+if [[ -n "$B_SINK_REF" && "$B_SINK_REF" != "$MOUSE_TARGET_REF" ]]; then
+	echo "ERROR: B_SINK_REF=${B_SINK_REF} is outside the held cluster env (${BPFRX_CLUSTER_ENV:-legacy}: expected ${MOUSE_TARGET_REF}); refusing cross-cluster run" >&2
+	exit 2
+fi
 B_PORT="${B_PORT:-54911}"
 B_SRC_PORT="${B_SRC_PORT:-54913}"
 B_POL="armb-9531-permit"

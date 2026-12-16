@@ -308,6 +308,7 @@ scripts/tracked-artefact-census.sh
 scripts/tracked-artefact-census-selftest.sh
 test/incus/test-wire-properties.sh
 test/incus/test-wire-properties-selftest.sh
+test/incus/cc-rollback-functional-selftest.sh
 test/incus/test-ha-crash.sh
 test/incus/test-ha-crash-selftest.sh
 test/xsk-repro/selftest-probe-filter_6898.sh
@@ -682,6 +683,8 @@ run_bash test/incus/wire-routing-separation.sh --selftest
 # --selftest arms need no cluster, lock, or network.
 run_bash test/incus/wire-nat-frag-needed.sh --selftest
 run_bash test/incus/t12-g2-9506.sh --selftest
+# #20212: cc-rollback-functional.sh cluster-env target resolution and cross-cluster override refusal.
+run_bash test/incus/cc-rollback-functional-selftest.sh
 # #19549: standalone on-wire properties gate (PMTUD reflection oracle, egress
 # MTU restore trap, and dual-stack IPv6 checksum check) under a fake incus.
 run_bash test/incus/test-wire-properties-selftest.sh
