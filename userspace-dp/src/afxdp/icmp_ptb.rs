@@ -101,12 +101,15 @@ pub(in crate::afxdp) enum EgressMtuDecision {
 /// Compute the egress-MTU decision for a forwarded L3 frame that the TCP
 /// segmentation path did NOT handle.
 ///
-/// `frame` is the frame as it will leave the egress interface (post-NAT /
-/// post-header-rewrite). `l3_offset` is where the L3 header starts in that
-/// frame. The decision compares the IP-DECLARED L3 datagram length (the same
-/// length authority the PTB builders quote — IPv4 `total_len`, IPv6
-/// `40 + payload_len`, each clamped to the buffer) against the resolved
-/// egress MTU. It deliberately does NOT use the raw buffer length
+/// `frame` is the pre-NAT / pre-encap ingress (or decapsulated inner) frame
+/// whose IP-declared L3 length is checked against `mtu`: plain NAT44/NAT66
+/// preserves L3 datagram length, while size-changing paths (NAT64, native GRE,
+/// WireGuard) pass this same pre-translation/pre-encap inner frame together
+/// with a derived inner MTU (see `compute_forwarded_egress_ptb`). `l3_offset`
+/// is where the L3 header starts in that frame. The decision compares the
+/// IP-DECLARED L3 datagram length (the same length authority the PTB builders
+/// quote — IPv4 `total_len`, IPv6 `40 + payload_len`, each clamped to the
+/// buffer) against `mtu`. It deliberately does NOT use the raw buffer length
 /// (`frame.len() - l3_offset`): ethernet padding / trailing bytes beyond the
 /// IP datagram would otherwise mis-fire or mis-size the PTB (#2783).
 ///

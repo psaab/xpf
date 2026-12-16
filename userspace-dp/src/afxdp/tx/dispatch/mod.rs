@@ -649,12 +649,15 @@ pub(in crate::afxdp) fn compute_forwarded_egress_ptb_with_dynamic_and_dscp(
                     .get(&ingress_ident.ifindex)
                     .copied()
                     .unwrap_or(0);
-                // #9901 (F-074): key the limiter's per-source tier on the META
-                // addrs — NOT frame bytes: `source_frame` is the post-NAT
-                // egress frame, while the meta addrs are the shim-stamped
-                // pre-NAT L3 tuple. `l3_addrs_unfiltered` (not `l3_addrs`,
-                // which bumps the #7890 filter-enforcement witness) + drop an
-                // unspecified source to the shared overflow tier.
+                // #9901 (F-074) / #20317: key the limiter's per-source tier on
+                // the shim-stamped pre-NAT META addrs rather than re-parsing
+                // `source_frame` bytes (`source_frame` is also the pre-NAT /
+                // pre-encap ingress or decapsulated inner packet that the PTB
+                // builders above address from; reading `meta` avoids redundant
+                // header parsing and matches TE/reject). Use
+                // `l3_addrs_unfiltered` (not `l3_addrs`, which bumps the #7890
+                // filter-enforcement witness) + drop an unspecified source to
+                // the shared overflow tier.
                 let ptb_src = meta
                     .l3_addrs_unfiltered()
                     .map(|(src, _)| src)
