@@ -36,13 +36,16 @@ import (
 //     stanza are separate definitions — same-identity clones are already
 //     rejected by #10654, distinct ones decap into their own bucket and
 //     their filters apply normally.
-//   - Input filters only (v4 + v6). Output filters apply at egress by
-//     resolution, not by decap row, so they are unaffected. Per-unit
-//     host-inbound overrides are the same class but exotic on tunnel
-//     units; intentionally not covered.
-//   - Bases WITHOUT a #7509 contest only. A contested parent's transit
-//     is DENIED, so "policed under unit N's filter" would misdescribe
-//     the consequence — #7509 already warns there.
+//   - Input filters (v4 + v6) are decapsulated on the first-sorting unit row
+//     (shadow advisory below, gated on non-contested bases because #7509
+//     already denies contested transit).
+//   - Output filters (v4 + v6) share one kernel netdev ifindex across all
+//     inheriting GRE units, and the Rust filter compiler (#16847) refuses the
+//     ENTIRE snapshot with InterfaceFilterSharedIfindexConflict whenever
+//     inheriting units do not all name the same output filter (including one
+//     named filter vs an unfiltered `<none>` sibling). The output-conflict
+//     advisory below reports that exact constraint before apply time (#20521).
+//   - Per-unit host-inbound overrides are intentionally not covered here.
 func appendGreUnitFilterShadowAdvisoryLocked(cfg *Config, opts compileOpts) {
 	_ = opts
 	if cfg == nil || cfg.Interfaces.Interfaces == nil {
@@ -66,9 +69,6 @@ func appendGreUnitFilterShadowAdvisoryLocked(cfg *Config, opts compileOpts) {
 		if len(ifc.Units) < 2 {
 			continue
 		}
-		if _, isContested := contested[base]; isContested {
-			continue
-		}
 		unitNums := make([]int, 0, len(ifc.Units))
 		for unitNum, unit := range ifc.Units {
 			if unit == nil || unit.Tunnel != nil {
@@ -81,24 +81,69 @@ func appendGreUnitFilterShadowAdvisoryLocked(cfg *Config, opts compileOpts) {
 		}
 		sort.Ints(unitNums)
 		first := ifc.Units[unitNums[0]]
-		var shadowed []string
-		for _, unitNum := range unitNums[1:] {
-			unit := ifc.Units[unitNum]
-			if unit.FilterInputV4 != first.FilterInputV4 ||
-				unit.FilterInputV6 != first.FilterInputV6 {
-				shadowed = append(shadowed, fmt.Sprintf("%s.%d", base, unitNum))
+
+		// #10816: input-filter shadow advisory (skip #7509 contested parents).
+		if _, isContested := contested[base]; !isContested {
+			var shadowed []string
+			for _, unitNum := range unitNums[1:] {
+				unit := ifc.Units[unitNum]
+				if unit.FilterInputV4 != first.FilterInputV4 ||
+					unit.FilterInputV6 != first.FilterInputV6 {
+					shadowed = append(shadowed, fmt.Sprintf("%s.%d", base, unitNum))
+				}
+			}
+			if len(shadowed) > 0 {
+				cfg.Warnings = append(cfg.Warnings, fmt.Sprintf(
+					"interface %s: inheriting GRE units carry different input filters "+
+						"but share one decap identity: inbound frames attribute to the "+
+						"first-sorting unit row (%s.%d), so the input filter on %s never "+
+						"sees a packet (#10816). Use one input filter across the "+
+						"inheriting units, or give each filtered unit its own tunnel "+
+						"definition with a distinct outer pair or GRE key.",
+					base, base, unitNums[0], strings.Join(shadowed, ", ")))
 			}
 		}
-		if len(shadowed) == 0 {
-			continue
+
+		// #20521 / #16847: GRE output filters share one kernel netdev ifindex
+		// across inheriting units; Rust rejects the whole snapshot with
+		// InterfaceFilterSharedIfindexConflict on any disagreeing output claim
+		// (including a named filter vs an unfiltered `<none>` sibling).
+		type outputHook struct {
+			family string
+			get    func(*InterfaceUnit) string
 		}
-		cfg.Warnings = append(cfg.Warnings, fmt.Sprintf(
-			"interface %s: inheriting GRE units carry different input filters "+
-				"but share one decap identity: inbound frames attribute to the "+
-				"first-sorting unit row (%s.%d), so the input filter on %s never "+
-				"sees a packet (#10816). Use one input filter across the "+
-				"inheriting units, or give each filtered unit its own tunnel "+
-				"definition with a distinct outer pair or GRE key.",
-			base, base, unitNums[0], strings.Join(shadowed, ", ")))
+		outHooks := []outputHook{
+			{"inet", func(u *InterfaceUnit) string { return u.FilterOutputV4 }},
+			{"inet6", func(u *InterfaceUnit) string { return u.FilterOutputV6 }},
+		}
+		renderName := func(name string) string {
+			if name == "" {
+				return "<none>"
+			}
+			return name
+		}
+		var outConflicts []string
+		for _, h := range outHooks {
+			firstName := h.get(first)
+			for _, unitNum := range unitNums[1:] {
+				name := h.get(ifc.Units[unitNum])
+				if name != firstName {
+					outConflicts = append(outConflicts, fmt.Sprintf(
+						"%s output: %s.%d names %q, %s.%d names %q",
+						h.family, base, unitNums[0], renderName(firstName), base, unitNum, renderName(name)))
+					break
+				}
+			}
+		}
+		if len(outConflicts) > 0 {
+			cfg.Warnings = append(cfg.Warnings, fmt.Sprintf(
+				"interface %s: inheriting GRE units sharing one tunnel device (one ifindex) "+
+					"do not all name the same output filter (%s) — the dataplane keys "+
+					"interface output filters by ifindex alone, so the snapshot will be "+
+					"refused with InterfaceFilterSharedIfindexConflict (#16847/#20521). "+
+					"Name the same output filter per family on every inheriting unit of %s, "+
+					"or give each filtered unit its own tunnel definition.",
+				base, strings.Join(outConflicts, "; "), base))
+		}
 	}
 }
