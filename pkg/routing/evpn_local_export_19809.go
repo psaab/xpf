@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"sort"
 	"strings"
 	"sync"
@@ -67,6 +68,8 @@ type EVPNLocalMACRevalidator interface {
 type EVPNLocalExportDomain struct {
 	BridgeDomain    string
 	VNI             uint32
+	LocalVTEP       netip.Addr
+	DstPort         int
 	UnderlayRG      int
 	MemberRGs       []int
 	MacAgingSeconds uint64
@@ -123,69 +126,14 @@ type NetlinkEVPNLocalFDBBackend struct{}
 // ResolveTargets locates each VNI's Linux VXLAN device, its master bridge, and a
 // non-VXLAN bridge port (preferring `bdl<vni>` or alias `xpf-evpn:<bd>`, then any
 // dummy port, then any non-VXLAN enslaved port) so FRR zebra sees published MACs
-// as local stations rather than remote VXLAN endpoints.
+// as local stations rather than remote VXLAN endpoints. When no kernel twin
+// exists yet for a configured EVPN VNI, it declaratively creates and enslaves
+// `br<vni>`, `vx<vni>`, and `bdl<vni>` (#20024).
 func (NetlinkEVPNLocalFDBBackend) ResolveTargets(
 	ctx context.Context,
 	domains []EVPNLocalExportDomain,
 ) (map[uint32]EVPNLocalFDBTarget, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if len(domains) == 0 {
-		return nil, nil
-	}
-	wantByVNI := make(map[uint32]EVPNLocalExportDomain, len(domains))
-	for _, d := range domains {
-		if d.VNI > 0 {
-			wantByVNI[d.VNI] = d
-		}
-	}
-	links, err := netlink.LinkList()
-	if err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	vxlanByVNI := make(map[uint32]*netlink.Vxlan, len(wantByVNI))
-	portsByBridge := make(map[int][]netlink.Link)
-	for _, l := range links {
-		if l == nil {
-			continue
-		}
-		attrs := l.Attrs()
-		if attrs.MasterIndex > 0 {
-			portsByBridge[attrs.MasterIndex] = append(portsByBridge[attrs.MasterIndex], l)
-		}
-		if vx, ok := l.(*netlink.Vxlan); ok && vx != nil {
-			vni := uint32(vx.VxlanId)
-			if _, want := wantByVNI[vni]; want && attrs.MasterIndex > 0 {
-				vxlanByVNI[vni] = vx
-			}
-		}
-	}
-
-	targets := make(map[uint32]EVPNLocalFDBTarget, len(vxlanByVNI))
-	for vni, vx := range vxlanByVNI {
-		dom := wantByVNI[vni]
-		brIdx := vx.Attrs().MasterIndex
-		vxIdx := vx.Attrs().Index
-		loc, dedicated := selectLocalExportPort19809(portsByBridge[brIdx], vxIdx, dom)
-		if loc == nil {
-			continue
-		}
-		targets[vni] = EVPNLocalFDBTarget{
-			VNI:           vni,
-			BridgeDomain:  dom.BridgeDomain,
-			BridgeIfindex: brIdx,
-			VxlanIfindex:  vxIdx,
-			LocalIfindex:  loc.Attrs().Index,
-			LocalPortName: loc.Attrs().Name,
-			DedicatedPort: dedicated,
-		}
-	}
-	return targets, nil
+	return reconcileNetlinkEVPNTargets20024(ctx, domains)
 }
 
 func selectLocalExportPort19809(ports []netlink.Link, vxlanIfindex int, dom EVPNLocalExportDomain) (netlink.Link, bool) {
@@ -326,6 +274,7 @@ type EVPNLocalMACExporter struct {
 	pendingRetire            map[pendingRetireKey19809]EVPNLocalFDBTarget
 	lastNotified             map[uint32]map[string]bool
 	lastTruncLog             map[uint32]time.Time
+	lastMissingTargetLog     map[uint32]time.Time
 	revalidateCursor         map[uint32][6]byte
 	revalidateBatch          int
 	cancel                   context.CancelFunc
@@ -350,18 +299,19 @@ func NewEVPNLocalMACExporter(
 		exportInterval = defaultEVPNLocalExportInterval
 	}
 	return &EVPNLocalMACExporter{
-		source:           source,
-		backend:          backend,
-		exportInterval:   exportInterval,
-		isActiveFn:       isActiveFn,
-		onExportedChange: onExportedChange,
-		nudgeCh:          make(chan struct{}, 1),
-		desired:          make(map[uint32]EVPNLocalExportDomain),
-		exported:         make(map[uint32]*exportedVNIRecord19809),
-		pendingRetire:    make(map[pendingRetireKey19809]EVPNLocalFDBTarget),
-		lastTruncLog:     make(map[uint32]time.Time),
-		revalidateCursor: make(map[uint32][6]byte),
-		revalidateBatch:  evpnTruncatedRevalidateBatch,
+		source:               source,
+		backend:              backend,
+		exportInterval:       exportInterval,
+		isActiveFn:           isActiveFn,
+		onExportedChange:     onExportedChange,
+		nudgeCh:              make(chan struct{}, 1),
+		desired:              make(map[uint32]EVPNLocalExportDomain),
+		exported:             make(map[uint32]*exportedVNIRecord19809),
+		pendingRetire:        make(map[pendingRetireKey19809]EVPNLocalFDBTarget),
+		lastTruncLog:         make(map[uint32]time.Time),
+		lastMissingTargetLog: make(map[uint32]time.Time),
+		revalidateCursor:     make(map[uint32][6]byte),
+		revalidateBatch:      evpnTruncatedRevalidateBatch,
 	}
 }
 
@@ -824,7 +774,8 @@ func (e *EVPNLocalMACExporter) ExportOnce(ctx context.Context) error {
 
 		target, hasTarget := targets[vni]
 		if !hasTarget {
-			// Twin disappeared: retire previously exported MACs on old target, retaining failures.
+			// Twin missing or disappeared: retire previously exported MACs on old target,
+			// retaining failures, and surface the missing target loudly (#20024).
 			if prev := prevExported[vni]; prev != nil && len(prev.macs) > 0 {
 				surviving := make(map[[6]byte]int)
 				for _, mac := range sortedMACKeys19809(prev.macs) {
@@ -838,6 +789,10 @@ func (e *EVPNLocalMACExporter) ExportOnce(ctx context.Context) error {
 				if len(surviving) > 0 {
 					nextExported[vni] = &exportedVNIRecord19809{target: prev.target, macs: surviving}
 				}
+			}
+			e.logMissingTargetRateLimited(dom.BridgeDomain, vni)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("evpn local export target missing for bridge-domain %q vni %d", dom.BridgeDomain, vni)
 			}
 			continue
 		}
@@ -1019,9 +974,12 @@ func extractEVPNLocalExportDomains19809(cfg *config.Config) map[uint32]EVPNLocal
 		if bd.MacAgingSeconds > 0 {
 			agingSec = uint64(bd.MacAgingSeconds)
 		}
+		localIP, _ := config.ResolveBridgeVXLANLocalIP(cfg, bd.VXLAN)
 		out[bd.VXLAN.VNI] = EVPNLocalExportDomain{
 			BridgeDomain:    bd.Name,
 			VNI:             bd.VXLAN.VNI,
+			LocalVTEP:       localIP,
+			DstPort:         bd.VXLAN.EffectiveDstPort(),
 			UnderlayRG:      resolveEVPNUnderlayRG19809(cfg, bd.VXLAN),
 			MemberRGs:       collectEVPNMemberRGs19809(cfg, bd),
 			MacAgingSeconds: agingSec,

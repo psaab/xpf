@@ -83,6 +83,24 @@ func (e *EVPNLocalMACExporter) logTruncationRateLimited(bd string, vni uint32, c
 	}
 }
 
+func (e *EVPNLocalMACExporter) logMissingTargetRateLimited(bd string, vni uint32) {
+	now := time.Now()
+	e.mu.Lock()
+	if e.lastMissingTargetLog == nil {
+		e.lastMissingTargetLog = make(map[uint32]time.Time)
+	}
+	last := e.lastMissingTargetLog[vni]
+	shouldLog := last.IsZero() || now.Sub(last) >= evpnTruncWarnMinInterval
+	if shouldLog {
+		e.lastMissingTargetLog[vni] = now
+	}
+	e.mu.Unlock()
+	if shouldLog {
+		slog.Warn("evpn local mac export has no resolved kernel bridge/vxlan twin; skipping local Type-2 export",
+			"bridge_domain", bd, "vni", vni)
+	}
+}
+
 // retireInactiveEntries withdraws exported MACs for any VNI no longer active
 // OR any individual MAC whose redundancy group became standby, retaining any
 // MAC whose WithdrawLocalMAC fails so subsequent passes retry cleanly (#19809).
