@@ -526,6 +526,9 @@ func (s *Server) GetNATRuleStats(_ context.Context, req *pb.GetNATRuleStatsReque
 					action := natshow.DestRuleAction(rule)
 					// #8580: same singular-only copy, destination side.
 					// #15226: the complete port set, not ":<first port>".
+					// #20552: include SourceMatch so remote destination rule
+					// views show enforced source-address restrictions.
+					srcMatch := natshow.RuleMatchSource(rule)
 					dstMatch := natshow.RuleMatchDestinationWithPorts(rule)
 					hitPkts, hitBytes, err := readCounter(dataplane.NATCounterTypeDest, rs.Name, rule.Name)
 					if err != nil {
@@ -547,6 +550,7 @@ func (s *Server) GetNATRuleStats(_ context.Context, req *pb.GetNATRuleStatsReque
 						FromRoutingInstance: rs.FromRoutingInstance,
 						ToRoutingInstance:   rs.ToRoutingInstance,
 						Action:              action,
+						SourceMatch:         srcMatch,
 						DestinationMatch:    dstMatch,
 						HitPackets:          hitPkts,
 						HitBytes:            hitBytes,
