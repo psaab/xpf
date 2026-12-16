@@ -663,6 +663,11 @@ type priorHostTunables struct {
 	// releaseUnboundNICTunables for the `owned - current` teardown that
 	// consumes it.
 	rssOwned map[string]struct{}
+
+	// Optional NIC crash-journal hooks wired by Daemon so mlx5 coalescence
+	// mutations survive SIGKILL and clear on graceful restore (#20270).
+	onCoalesceMutate  func(iface string, pre mlx5CoalesceState) bool
+	onCoalesceRestore func(iface string)
 }
 
 // mlx5CoalesceState captures the four fields xpfd writes via ethtool -C.
@@ -756,6 +761,19 @@ func (p *priorHostTunables) captureMlx5Coalesce(iface string, s mlx5CoalesceStat
 		return
 	}
 	p.mlx5Adaptive[iface] = s
+}
+
+func (p *priorHostTunables) recordCoalesceJournal(iface string, s mlx5CoalesceState) bool {
+	if p != nil && p.onCoalesceMutate != nil {
+		return p.onCoalesceMutate(iface, s)
+	}
+	return false
+}
+
+func (p *priorHostTunables) forgetCoalesceJournal(iface string) {
+	if p != nil && p.onCoalesceRestore != nil {
+		p.onCoalesceRestore(iface)
+	}
 }
 
 // claimRSSOwnership records that xpfd holds the RSS indirection table of

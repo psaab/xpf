@@ -209,6 +209,7 @@ func releaseUnboundNICTunables(prior *priorHostTunables, current []string, users
 					"iface", iface, "err", err)
 			} else {
 				delete(prior.mlx5Adaptive, iface)
+				prior.forgetCoalesceJournal(iface)
 			}
 		}
 	}

@@ -1181,8 +1181,10 @@ func (d *Daemon) reDisableRxVlanAfterLinkCycle(linuxName string) error {
 	if rxvlanState == dataplane.RxVlanOffloadNeedsDisable {
 		// #6871: renew after the preceding query and before this 20s command.
 		d.renewLinkCycleLease()
+		d.journalRecordFeatures(linuxName, []string{"rxvlan"})
 		out, err := runCommandTimeout("ethtool", "-K", linuxName, "rxvlan", "off")
 		if err != nil {
+			d.journalForgetFeatures(linuxName, []string{"rxvlan"})
 			slog.Error("failed to re-disable rxvlan after RETH MAC; the NIC may strip 802.1Q "+
 				"tags into skb->vlan_tci before XDP, so tagged frames parse as vlan_id=0 and "+
 				"bypass both VLAN subinterface steering and the #10656 unknown-VID drop on plain "+
@@ -1198,8 +1200,10 @@ func (d *Daemon) reDisableRxVlanAfterLinkCycle(linuxName string) error {
 		// This is another external command when the C-tag knob also needed
 		// disabling; renew again so one lease interval never contains both.
 		d.renewLinkCycleLease()
+		d.journalRecordFeatures(linuxName, []string{"rx-vlan-stag-hw-parse"})
 		out, err := runCommandTimeout("ethtool", "-K", linuxName, "rx-vlan-stag-hw-parse", "off")
 		if err != nil {
+			d.journalForgetFeatures(linuxName, []string{"rx-vlan-stag-hw-parse"})
 			slog.Error("failed to re-disable S-tag HW-parse after RETH MAC; the NIC may strip 0x88a8 "+
 				"into skb->vlan_tci before XDP, so the single-S-tag in-frame drop is bypassed and "+
 				"the frame adjudicates as untagged/unit-0 in the parent's zone; failing apply closed",

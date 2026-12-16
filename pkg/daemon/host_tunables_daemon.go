@@ -115,6 +115,12 @@ func (d *Daemon) applyStep0TunablesWith(userspaceDP, claimHostTunables bool,
 	if prior == nil {
 		prior = newPriorHostTunables()
 	}
+	if prior.onCoalesceMutate == nil {
+		prior.onCoalesceMutate = d.journalRecordCoalesce
+	}
+	if prior.onCoalesceRestore == nil {
+		prior.onCoalesceRestore = d.journalForgetCoalesce
+	}
 
 	// #6801: hand back every NIC that LEFT the userspace-dp allowlist
 	// before re-applying anything to the set xpfd retains. Both
@@ -348,7 +354,9 @@ func restoreStep0Captures(prior *priorHostTunables, active bool,
 	}
 	// Coalescence restore always runs when captures exist.
 	for iface, s := range prior.mlx5Adaptive {
-		restoreMlx5Coalesce(iface, s, execer)
+		if err := restoreMlx5Coalesce(iface, s, execer); err == nil {
+			prior.forgetCoalesceJournal(iface)
+		}
 	}
 	// #1636: neigh retrans_time_ms restore runs unconditionally (the
 	// apply was never gated on claim-host-tunables) so a co-tenant's

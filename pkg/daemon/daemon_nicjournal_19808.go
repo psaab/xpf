@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/psaab/xpf/pkg/dataplane"
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	"github.com/psaab/xpf/pkg/nicjournal"
 )
@@ -29,7 +30,49 @@ func (d *Daemon) initAndRecoverNICJournal() []nicjournal.RestoreReport {
 	d.nicJournal = ctrl
 	d.nicJournalMu.Unlock()
 
+	dataplane.SetRxVlanJournalHooks(
+		func(iface string, features []string) { _ = ctrl.RecordFeatures(iface, features) },
+		func(iface string, features []string) { _ = ctrl.ForgetFeatures(iface, features) },
+	)
+
 	return ctrl.RecoverOnStartup()
+}
+
+func (d *Daemon) journalRecordFeatures(ifname string, features []string) {
+	if ctrl := d.NICJournal(); ctrl != nil {
+		if err := ctrl.RecordFeatures(ifname, features); err != nil {
+			slog.Debug("nicjournal: feature record skipped", "ifname", ifname, "features", features, "err", err)
+		}
+	}
+}
+
+func (d *Daemon) journalForgetFeatures(ifname string, features []string) {
+	if ctrl := d.NICJournal(); ctrl != nil {
+		_ = ctrl.ForgetFeatures(ifname, features)
+	}
+}
+
+func (d *Daemon) journalRecordCoalesce(ifname string, s mlx5CoalesceState) bool {
+	if ctrl := d.NICJournal(); ctrl != nil {
+		recordedNew, err := ctrl.RecordCoalesce(ifname, nicjournal.CoalesceState{
+			AdaptiveRX: s.adaptiveRX,
+			AdaptiveTX: s.adaptiveTX,
+			RXUsecs:    s.rxUsecs,
+			TXUsecs:    s.txUsecs,
+		})
+		if err != nil {
+			slog.Debug("nicjournal: coalesce record skipped", "ifname", ifname, "err", err)
+			return false
+		}
+		return recordedNew
+	}
+	return false
+}
+
+func (d *Daemon) journalForgetCoalesce(ifname string) {
+	if ctrl := d.NICJournal(); ctrl != nil {
+		_ = ctrl.ForgetCoalesce(ifname)
+	}
 }
 
 // NICJournal returns the daemon's crash-recovery NIC journal controller.

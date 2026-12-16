@@ -158,7 +158,20 @@ func applyCoalescenceOne(iface string, adaptiveEnable bool, rxUsecs, txUsecs int
 		"rx-usecs", strconv.Itoa(rxUsecs),
 		"tx-usecs", strconv.Itoa(txUsecs),
 	}
+	// Persist the original pre-xpfd coalescence settings in the crash journal
+	// BEFORE writing hardware via ethtool -C (#20270). Only roll back on write
+	// error when this call newly created the journal Coalesce entry (never wipe
+	// a pre-existing or dead-owner inherited Coalesce entry).
+	recordedNew := false
+	if capture != nil && parsed {
+		if orig, ok := capture.mlx5Adaptive[iface]; ok {
+			recordedNew = capture.recordCoalesceJournal(iface, orig)
+		}
+	}
 	if out, err := execer.runEthtool(args...); err != nil {
+		if capture != nil && recordedNew {
+			capture.forgetCoalesceJournal(iface)
+		}
 		if isExecNotFound(err) {
 			slog.Warn("linksetup: ethtool binary not found, coalescence not applied",
 				"iface", iface)

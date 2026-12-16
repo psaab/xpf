@@ -475,6 +475,7 @@ func (d *Daemon) rxVlanAuditOnce(ctx context.Context, onlyName string, state *rx
 			continue
 		}
 
+		d.journalRecordFeatures(parent, []string{"rxvlan"})
 		_, disableErr := runCommandTimeout("ethtool", "-K", parent, "rxvlan", "off")
 		if disableErr == nil {
 			if state.forcedDown[parent] {
@@ -490,6 +491,7 @@ func (d *Daemon) rxVlanAuditOnce(ctx context.Context, onlyName string, state *rx
 			}
 			continue
 		}
+		d.journalForgetFeatures(parent, []string{"rxvlan"})
 
 		if alreadyQuarantined {
 			allSafe = false

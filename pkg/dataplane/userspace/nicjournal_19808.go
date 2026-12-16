@@ -360,6 +360,46 @@ func (c *NICJournalController) RestoreAllOnShutdownContext(ctx context.Context) 
 	return c.journal.RestoreAllContext(ctx)
 }
 
+// RecordFeatures persists pre-mutation ethtool -K feature flags that were on
+// before xpf disables them (such as rxvlan and rx-vlan-stag-hw-parse, #20270).
+func (c *NICJournalController) RecordFeatures(ifName string, featuresOn []string) error {
+	if c == nil || c.journal == nil || len(featuresOn) == 0 {
+		return nil
+	}
+	return c.journal.Record(nicjournal.NicSnapshot{
+		Ifname:     ifName,
+		FeaturesOn: featuresOn,
+	})
+}
+
+// ForgetFeatures clears specific feature flags from ifName's journal entry
+// when a disable failed or the feature was explicitly restored (#20270).
+func (c *NICJournalController) ForgetFeatures(ifName string, features []string) error {
+	if c == nil || c.journal == nil || len(features) == 0 {
+		return nil
+	}
+	return c.journal.ForgetFeatures(ifName, features)
+}
+
+// RecordCoalesce persists pre-mutation mlx5 interrupt-coalescence parameters
+// before xpf modifies them via ethtool -C (#20270). Returns recordedNew=true
+// only when no earlier Coalesce snapshot existed for ifName.
+func (c *NICJournalController) RecordCoalesce(ifName string, state nicjournal.CoalesceState) (bool, error) {
+	if c == nil || c.journal == nil {
+		return false, nil
+	}
+	return c.journal.RecordCoalesce(ifName, state)
+}
+
+// ForgetCoalesce clears saved coalescence parameters from ifName's journal
+// entry after graceful restoration succeeds (#20270).
+func (c *NICJournalController) ForgetCoalesce(ifName string) error {
+	if c == nil || c.journal == nil {
+		return nil
+	}
+	return c.journal.ForgetCoalesce(ifName)
+}
+
 // LastFindings returns a snapshot of the most recent lower-device GRO findings.
 func (c *NICJournalController) LastFindings() []nicjournal.LowerGROFinding {
 	if c == nil {

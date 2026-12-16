@@ -4,10 +4,49 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/vishvananda/netlink"
 )
+
+type rxVlanJournalHooks struct {
+	record func(iface string, features []string)
+	forget func(iface string, features []string)
+}
+
+var (
+	rxVlanJournalMu sync.RWMutex
+	rxVlanJournal   rxVlanJournalHooks
+)
+
+// SetRxVlanJournalHooks registers callbacks invoked around rxvlan and
+// rx-vlan-stag-hw-parse ethtool -K disable mutations so the NIC crash journal
+// records pre-mutation offloads before writing hardware and clears them if the
+// ethtool -K call fails (#20270).
+func SetRxVlanJournalHooks(record, forget func(iface string, features []string)) {
+	rxVlanJournalMu.Lock()
+	rxVlanJournal = rxVlanJournalHooks{record: record, forget: forget}
+	rxVlanJournalMu.Unlock()
+}
+
+func journalRxVlanRecord(iface string, features []string) {
+	rxVlanJournalMu.RLock()
+	fn := rxVlanJournal.record
+	rxVlanJournalMu.RUnlock()
+	if fn != nil {
+		fn(iface, features)
+	}
+}
+
+func journalRxVlanForget(iface string, features []string) {
+	rxVlanJournalMu.RLock()
+	fn := rxVlanJournal.forget
+	rxVlanJournalMu.RUnlock()
+	if fn != nil {
+		fn(iface, features)
+	}
+}
 
 // #10915: the S-tag (802.1ad) RX-strip offload, `rx-vlan-stag-hw-parse`.
 //
@@ -134,7 +173,9 @@ func (r *CompileResult) ensureRxVlanParsePreconditions(iface string) (rxvlanErr,
 	// attempt to disable. Success => off; failure => the caller may fail
 	// closed.
 	if rxvlanState == RxVlanOffloadNeedsDisable {
+		journalRxVlanRecord(iface, []string{"rxvlan"})
 		if out, err := runEthtool("-K", iface, "rxvlan", "off"); err != nil {
+			journalRxVlanForget(iface, []string{"rxvlan"})
 			slog.Warn("failed to disable rxvlan offload (HW-stripped tags cannot be parsed by XDP)",
 				"interface", iface, "err", err, "output", strings.TrimSpace(string(out)))
 			rxvlanErr = fmt.Errorf("disable rx-vlan-offload on %s: %w (output: %s)",
@@ -142,7 +183,9 @@ func (r *CompileResult) ensureRxVlanParsePreconditions(iface string) (rxvlanErr,
 		}
 	}
 	if stagState == RxVlanStagHwParseNeedsDisable {
+		journalRxVlanRecord(iface, []string{"rx-vlan-stag-hw-parse"})
 		if out, err := runEthtool("-K", iface, "rx-vlan-stag-hw-parse", "off"); err != nil {
+			journalRxVlanForget(iface, []string{"rx-vlan-stag-hw-parse"})
 			slog.Warn("failed to disable S-tag HW-parse offload (HW-stripped S-tags bypass the XDP in-frame drop)",
 				"interface", iface, "err", err, "output", strings.TrimSpace(string(out)))
 			stagErr = fmt.Errorf("disable rx-vlan-stag-hw-parse on %s: %w (output: %s)",

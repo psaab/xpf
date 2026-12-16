@@ -40,22 +40,32 @@ type RingState struct {
 	TXPending uint32 `json:"tx_pending,omitempty"`
 }
 
+// CoalesceState captures pre-mutation ethtool -C interrupt-coalescence settings
+// so crash recovery can restore adaptive/usecs values after SIGKILL (#20270).
+type CoalesceState struct {
+	AdaptiveRX bool `json:"adaptive_rx"`
+	AdaptiveTX bool `json:"adaptive_tx"`
+	RXUsecs    int  `json:"rx_usecs"`
+	TXUsecs    int  `json:"tx_usecs"`
+}
+
 // NicSnapshot records the original host NIC settings prior to xpf mutation.
 type NicSnapshot struct {
-	Ifname      string        `json:"ifname"`
-	Ifindex     int           `json:"ifindex"`
-	PID         int           `json:"pid"`
-	PIDStart    uint64        `json:"pid_start"`
-	RecordedAt  time.Time     `json:"recorded_at"`
-	Channels    *ChannelState `json:"channels,omitempty"`
-	Rings       *RingState    `json:"rings,omitempty"`
-	FeaturesOn  []string      `json:"features_on,omitempty"`
-	Promisc     *bool         `json:"promisc,omitempty"`
-	XDPAttached bool          `json:"xdp_attached,omitempty"`
+	Ifname      string         `json:"ifname"`
+	Ifindex     int            `json:"ifindex"`
+	PID         int            `json:"pid"`
+	PIDStart    uint64         `json:"pid_start"`
+	RecordedAt  time.Time      `json:"recorded_at"`
+	Channels    *ChannelState  `json:"channels,omitempty"`
+	Rings       *RingState     `json:"rings,omitempty"`
+	Coalesce    *CoalesceState `json:"coalesce,omitempty"`
+	FeaturesOn  []string       `json:"features_on,omitempty"`
+	Promisc     *bool          `json:"promisc,omitempty"`
+	XDPAttached bool           `json:"xdp_attached,omitempty"`
 }
 
 func (s NicSnapshot) isEmpty() bool {
-	return s.Channels == nil && s.Rings == nil && len(s.FeaturesOn) == 0 && s.Promisc == nil && !s.XDPAttached
+	return s.Channels == nil && s.Rings == nil && s.Coalesce == nil && len(s.FeaturesOn) == 0 && s.Promisc == nil && !s.XDPAttached
 }
 
 // JournalFile is the on-disk JSON schema for /run/xpf/nic-journal.json.
@@ -101,6 +111,12 @@ type ContextNicOps interface {
 	RestoreChannelsContext(ctx context.Context, ifname string, ch ChannelState) error
 	RestoreRingsContext(ctx context.Context, ifname string, rings RingState) error
 	RestoreFeaturesContext(ctx context.Context, ifname string, featuresOn []string) error
+}
+
+// CoalesceNicOps is optionally implemented by NicOps backends that restore
+// ethtool -C interrupt-coalescence parameters (#20270).
+type CoalesceNicOps interface {
+	RestoreCoalesceContext(ctx context.Context, ifname string, c CoalesceState) error
 }
 
 // Journal coordinates flocked, atomic persistence and recovery of NIC mutations.
@@ -181,8 +197,15 @@ func (j *Journal) Record(snap NicSnapshot) error {
 		}
 		staged := cloneEntries(j.entries)
 		merged := cloneSnapshot(snap)
-		if prev, ok := staged[snap.Ifname]; ok && prev.Ifindex == ifi && prev.PID == pid && prev.PIDStart == pidStart {
-			merged = mergeOriginalSnapshot(prev, snap)
+		if prev, ok := staged[snap.Ifname]; ok && prev.Ifindex == ifi {
+			// Merge original pre-xpf values both for repeated Records by the
+			// same process AND when inheriting an un-restored stale entry left
+			// by a dead owner after partial recovery failure (#20270).
+			if (prev.PID == pid && prev.PIDStart == pidStart) || !j.ownerAlive(prev.PID, prev.PIDStart) {
+				merged = mergeOriginalSnapshot(prev, snap)
+				merged.PID = pid
+				merged.PIDStart = pidStart
+			}
 		}
 		staged[snap.Ifname] = merged
 		if err := j.writeAtomic(staged); err != nil {
@@ -191,6 +214,59 @@ func (j *Journal) Record(snap NicSnapshot) error {
 		j.entries = staged
 		return nil
 	})
+}
+
+// RecordCoalesce persists pre-mutation coalescence settings for ifname and
+// reports whether this call newly recorded Coalesce (false when an existing
+// same-owner or inherited dead-owner entry already preserved an earlier
+// Coalesce snapshot, so callers must not forget it on a failed ethtool -C,
+// #20270).
+func (j *Journal) RecordCoalesce(ifname string, state CoalesceState) (recordedNew bool, err error) {
+	if err := ValidateIfname(ifname); err != nil {
+		return false, fmt.Errorf("nicjournal: %w", err)
+	}
+	ifi, err := j.ops.Ifindex(ifname)
+	if err != nil {
+		return false, fmt.Errorf("nicjournal: lookup ifindex %q: %w", ifname, err)
+	}
+	pid := j.pidFn()
+	pidStart, err := j.ops.ProcStartTime(pid)
+	if err != nil || pidStart == 0 {
+		return false, fmt.Errorf("nicjournal: read proc starttime for pid %d: %w", pid, err)
+	}
+	cp := state
+	snap := NicSnapshot{
+		Ifname:     ifname,
+		Ifindex:    ifi,
+		PID:        pid,
+		PIDStart:   pidStart,
+		RecordedAt: j.nowFn().UTC(),
+		Coalesce:   &cp,
+	}
+	err = j.withFileLock(true, func() error {
+		if err := j.loadLocked(); err != nil {
+			return err
+		}
+		staged := cloneEntries(j.entries)
+		merged := cloneSnapshot(snap)
+		hadCoalesce := false
+		if prev, ok := staged[ifname]; ok && prev.Ifindex == ifi {
+			if (prev.PID == pid && prev.PIDStart == pidStart) || !j.ownerAlive(prev.PID, prev.PIDStart) {
+				hadCoalesce = prev.Coalesce != nil
+				merged = mergeOriginalSnapshot(prev, snap)
+				merged.PID = pid
+				merged.PIDStart = pidStart
+			}
+		}
+		staged[ifname] = merged
+		if err := j.writeAtomic(staged); err != nil {
+			return err
+		}
+		j.entries = staged
+		recordedNew = !hadCoalesce
+		return nil
+	})
+	return recordedNew, err
 }
 
 // Forget removes an interface entry owned by the current process.
@@ -248,6 +324,36 @@ func (j *Journal) ForgetFeatures(ifname string, features []string) error {
 			}
 		}
 		cur.FeaturesOn = kept
+		if cur.isEmpty() {
+			delete(staged, ifname)
+		} else {
+			staged[ifname] = cur
+		}
+		if err := j.writeAtomic(staged); err != nil {
+			return err
+		}
+		j.entries = staged
+		return nil
+	})
+}
+
+// ForgetCoalesce removes the saved coalescence state from ifname's journal
+// entry (preserving other fields), deleting the entry only when empty (#20270).
+func (j *Journal) ForgetCoalesce(ifname string) error {
+	if err := ValidateIfname(ifname); err != nil {
+		return fmt.Errorf("nicjournal: %w", err)
+	}
+	pid := j.pidFn()
+	return j.withFileLock(true, func() error {
+		if err := j.loadLocked(); err != nil {
+			return err
+		}
+		cur, ok := j.entries[ifname]
+		if !ok || cur.PID != pid || cur.Coalesce == nil {
+			return nil
+		}
+		staged := cloneEntries(j.entries)
+		cur.Coalesce = nil
 		if cur.isEmpty() {
 			delete(staged, ifname)
 		} else {
@@ -523,6 +629,19 @@ func (j *Journal) applyRestoreContext(ctx context.Context, snap NicSnapshot) (Re
 			errs = append(errs, fmt.Errorf("restore rings: %w", err))
 		}
 	}
+	if snap.Coalesce != nil {
+		var err error
+		if coalOps, ok := j.ops.(CoalesceNicOps); ok {
+			err = coalOps.RestoreCoalesceContext(ctx, snap.Ifname, *snap.Coalesce)
+		} else {
+			err = errors.New("coalesce restore unsupported by nic ops")
+		}
+		if err != nil {
+			c := *snap.Coalesce
+			rem.Coalesce = &c
+			errs = append(errs, fmt.Errorf("restore coalesce: %w", err))
+		}
+	}
 	if len(snap.FeaturesOn) > 0 {
 		var err error
 		if hasCtxOps {
@@ -564,13 +683,28 @@ func (j *Journal) applyRestoreContext(ctx context.Context, snap NicSnapshot) (Re
 func RestoreHint(snap NicSnapshot) string {
 	var cmds []string
 	if snap.XDPAttached {
-		cmds = append(cmds, fmt.Sprintf("ip link set dev %s xdp off", snap.Ifname))
+		if snap.Ifindex > 0 {
+			cmds = append(cmds, fmt.Sprintf("rm -f %s/xdp_%d; ip link set dev %s xdp off", defaultLinkPinDir, snap.Ifindex, snap.Ifname))
+		} else {
+			cmds = append(cmds, fmt.Sprintf("ip link set dev %s xdp off", snap.Ifname))
+		}
 	}
 	if snap.Channels != nil && snap.Channels.Combined > 0 {
 		cmds = append(cmds, fmt.Sprintf("ethtool -L %s combined %d", snap.Ifname, snap.Channels.Combined))
 	}
 	if snap.Rings != nil && (snap.Rings.RXPending > 0 || snap.Rings.TXPending > 0) {
 		cmds = append(cmds, fmt.Sprintf("ethtool -G %s rx %d tx %d", snap.Ifname, snap.Rings.RXPending, snap.Rings.TXPending))
+	}
+	if snap.Coalesce != nil {
+		adaptRX, adaptTX := "off", "off"
+		if snap.Coalesce.AdaptiveRX {
+			adaptRX = "on"
+		}
+		if snap.Coalesce.AdaptiveTX {
+			adaptTX = "on"
+		}
+		cmds = append(cmds, fmt.Sprintf("ethtool -C %s adaptive-rx %s adaptive-tx %s rx-usecs %d tx-usecs %d",
+			snap.Ifname, adaptRX, adaptTX, snap.Coalesce.RXUsecs, snap.Coalesce.TXUsecs))
 	}
 	if len(snap.FeaturesOn) > 0 {
 		parts := make([]string, 0, len(snap.FeaturesOn))
@@ -701,6 +835,10 @@ func mergeOriginalSnapshot(prev, next NicSnapshot) NicSnapshot {
 		r := *next.Rings
 		out.Rings = &r
 	}
+	if out.Coalesce == nil && next.Coalesce != nil {
+		c := *next.Coalesce
+		out.Coalesce = &c
+	}
 	if out.Promisc == nil && next.Promisc != nil {
 		p := *next.Promisc
 		out.Promisc = &p
@@ -741,6 +879,10 @@ func cloneSnapshot(s NicSnapshot) NicSnapshot {
 	if s.Rings != nil {
 		r := *s.Rings
 		out.Rings = &r
+	}
+	if s.Coalesce != nil {
+		c := *s.Coalesce
+		out.Coalesce = &c
 	}
 	if s.Promisc != nil {
 		p := *s.Promisc

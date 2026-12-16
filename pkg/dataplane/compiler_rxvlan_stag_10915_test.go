@@ -197,3 +197,49 @@ func TestRxVlanStagHwParseFailClosedWiredIntoCompile_10915(t *testing.T) {
 		t.Fatalf("compileZones must fail closed on S-tag disable failure for a plain parent; got %v", err)
 	}
 }
+
+func TestEnsureRxVlanJournalHooks20270(t *testing.T) {
+	t.Cleanup(func() { SetRxVlanJournalHooks(nil, nil) })
+
+	var events []string
+	SetRxVlanJournalHooks(
+		func(iface string, features []string) {
+			events = append(events, "record:"+iface+":"+strings.Join(features, ","))
+		},
+		func(iface string, features []string) {
+			events = append(events, "forget:"+iface+":"+strings.Join(features, ","))
+		},
+	)
+
+	mockEthtool(t, func(args ...string) ([]byte, error) {
+		if len(args) == 2 && args[0] == "-k" {
+			return []byte("rx-vlan-offload: on\nrx-vlan-stag-hw-parse: on\n"), nil
+		}
+		if len(args) == 4 && args[0] == "-K" {
+			events = append(events, "ethtool:"+args[1]+":"+args[2])
+			if args[2] == "rx-vlan-stag-hw-parse" {
+				return []byte("busy"), errors.New("refused")
+			}
+			return nil, nil
+		}
+		return nil, errors.New("unexpected call")
+	})
+
+	rxErr, stagErr := EnsureRxVlanParsePreconditions("ge-0-0-0")
+	if rxErr != nil {
+		t.Fatalf("unexpected rxvlan error: %v", rxErr)
+	}
+	if stagErr == nil {
+		t.Fatal("expected S-tag disable error")
+	}
+	want := []string{
+		"record:ge-0-0-0:rxvlan",
+		"ethtool:ge-0-0-0:rxvlan",
+		"record:ge-0-0-0:rx-vlan-stag-hw-parse",
+		"ethtool:ge-0-0-0:rx-vlan-stag-hw-parse",
+		"forget:ge-0-0-0:rx-vlan-stag-hw-parse",
+	}
+	if strings.Join(events, "|") != strings.Join(want, "|") {
+		t.Fatalf("journal/ethtool order = %v, want %v", events, want)
+	}
+}

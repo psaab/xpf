@@ -13,13 +13,15 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cilium/ebpf/link"
 	"github.com/vishvananda/netlink"
 )
 
 const (
-	maxLowerBFSDepth = 16
-	maxLowerBFSNodes = 64
-	ethtoolTimeout   = 10 * time.Second
+	maxLowerBFSDepth  = 16
+	maxLowerBFSNodes  = 64
+	ethtoolTimeout    = 10 * time.Second
+	defaultLinkPinDir = "/sys/fs/bpf/xpf/links"
 )
 
 // ValidateIfname enforces strict Linux IFNAMSIZ safety and rejects path
@@ -370,12 +372,19 @@ func formatGROOffCmd(dev string, names []string) string {
 
 // LinuxNicOps implements NicOps against live Linux /sys, /proc, netlink, and ethtool.
 type LinuxNicOps struct {
-	SysNetRoot string
+	SysNetRoot      string
+	LinkPinDir      string
+	detachPinnedXDP func(pinPath string) error
+	linkByName      func(ifname string) (netlink.Link, error)
+	linkSetXdpFd    func(l netlink.Link, fd int) error
 }
 
 // NewLinuxNicOps returns the default live Linux NicOps implementation.
 func NewLinuxNicOps() *LinuxNicOps {
-	return &LinuxNicOps{SysNetRoot: "/sys/class/net"}
+	return &LinuxNicOps{
+		SysNetRoot: "/sys/class/net",
+		LinkPinDir: defaultLinkPinDir,
+	}
 }
 
 func (o *LinuxNicOps) Ifindex(ifname string) (int, error) {
@@ -466,6 +475,26 @@ func (o *LinuxNicOps) RestoreRingsContext(ctx context.Context, ifname string, ri
 	return runEthtoolContext(ctx, args...)
 }
 
+// RestoreCoalesceContext restores ethtool -C adaptive-rx/tx and rx/tx-usecs (#20270).
+func (o *LinuxNicOps) RestoreCoalesceContext(ctx context.Context, ifname string, c CoalesceState) error {
+	if err := ValidateIfname(ifname); err != nil {
+		return err
+	}
+	adaptRX, adaptTX := "off", "off"
+	if c.AdaptiveRX {
+		adaptRX = "on"
+	}
+	if c.AdaptiveTX {
+		adaptTX = "on"
+	}
+	return runEthtoolContext(ctx, "-C", ifname,
+		"adaptive-rx", adaptRX,
+		"adaptive-tx", adaptTX,
+		"rx-usecs", strconv.Itoa(c.RXUsecs),
+		"tx-usecs", strconv.Itoa(c.TXUsecs),
+	)
+}
+
 func (o *LinuxNicOps) RestoreFeatures(ifname string, featuresOn []string) error {
 	return o.RestoreFeaturesContext(context.Background(), ifname, featuresOn)
 }
@@ -507,15 +536,81 @@ func (o *LinuxNicOps) RestorePromisc(ifname string, on bool) error {
 	return netlink.SetPromiscOff(link)
 }
 
+type pinnedLinkHandle interface {
+	Detach() error
+	Unpin() error
+	Close() error
+}
+
+var loadPinnedLinkFn = func(pinPath string) (pinnedLinkHandle, error) {
+	return link.LoadPinnedLink(pinPath, nil)
+}
+
+func defaultDetachPinnedXDP(pinPath string) error {
+	pinned, err := loadPinnedLinkFn(pinPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		rmErr := os.Remove(pinPath)
+		if errors.Is(rmErr, os.ErrNotExist) {
+			rmErr = nil
+		}
+		return fmt.Errorf("load pinned xdp link %s: %w", pinPath, errors.Join(err, rmErr))
+	}
+	defer func() { _ = pinned.Close() }()
+
+	// Detach synchronously BEFORE Unpin/Close (matching pkg/dataplane/shim_pins.go)
+	// so the kernel drops the bpf_link immediately before any subsequent netlink
+	// IFLA_XDP_FD=-1 check (#20270).
+	detErr := pinned.Detach()
+	unpinErr := pinned.Unpin()
+	if unpinErr != nil {
+		if rmErr := os.Remove(pinPath); rmErr == nil || errors.Is(rmErr, os.ErrNotExist) {
+			unpinErr = nil
+		} else {
+			unpinErr = errors.Join(unpinErr, rmErr)
+		}
+	}
+	return errors.Join(detErr, unpinErr)
+}
+
 func (o *LinuxNicOps) DetachXDP(ifname string) error {
 	if err := ValidateIfname(ifname); err != nil {
 		return err
 	}
-	link, err := netlink.LinkByName(ifname)
+	byName := o.linkByName
+	if byName == nil {
+		byName = netlink.LinkByName
+	}
+	nlLink, err := byName(ifname)
 	if err != nil {
 		return err
 	}
-	return netlink.LinkSetXdpFd(link, -1)
+	// Reclaim any pinned bpf_link for this ifindex BEFORE issuing legacy
+	// netlink IFLA_XDP_FD=-1, which the kernel rejects with EBUSY while a
+	// bpf_link remains attached (#20270).
+	var pinErr error
+	if ifindex := nlLink.Attrs().Index; ifindex > 0 {
+		pinDir := o.LinkPinDir
+		if pinDir == "" {
+			pinDir = defaultLinkPinDir
+		}
+		pinPath := filepath.Join(pinDir, fmt.Sprintf("xdp_%d", ifindex))
+		detachPin := o.detachPinnedXDP
+		if detachPin == nil {
+			detachPin = defaultDetachPinnedXDP
+		}
+		pinErr = detachPin(pinPath)
+	}
+	setXdp := o.linkSetXdpFd
+	if setXdp == nil {
+		setXdp = netlink.LinkSetXdpFd
+	}
+	if err := setXdp(nlLink, -1); err != nil {
+		return errors.Join(pinErr, err)
+	}
+	return pinErr
 }
 
 // LinuxLowerGROOps implements LowerGROOps using ethtool -k / -K on Linux.
