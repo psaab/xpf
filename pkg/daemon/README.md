@@ -1152,9 +1152,10 @@ explicit-config test seam.
     `fabricIPVLANReassertLoop` (#6791) / `hostInboundConntrackReassertLoop`
     (#6802), 30s, taking `applySem` before acting (#4001) and re-checking the
     gate INSIDE the semaphore because the commit it queued behind may already
-    have rebound the listener. Its gate is
-    `effectiveHTTPListener().State == StateFailed` — deliberately the SAME
-    question `show system services` answers, so the box can never report a dead
+    have rebound the listener. Its gate (`mgmtListenerDown`) checks
+    `StateFailed || StateStale` across all configured HTTP and HTTPS listener
+    rows (#14582, #14583) — deliberately the SAME question `show system
+    services` answers, so the box can never report a dead or stale-bound
     listener nothing is retrying, or retry one it reports healthy. Pinned by
     `mgmt_listener_reassert_6803_test.go` (dead-leg rebind on an UNCHANGED
     config, paired against a healthy leg that must NOT be bounced; the gate

@@ -236,11 +236,12 @@ func (c *xpfCollector) initControlPlaneDescriptors() {
 	)
 	c.managementListenerDown = prometheus.NewDesc(
 		"xpf_management_listener_down",
-		"1 while a management listener the configuration asks for is not "+
-			"serving (#6803). This is the failure an operator is least able to "+
-			"observe by other means, because the channel they would use to look "+
-			"is the channel that is down. The daemon rebinds it autonomously "+
-			"every 30s; 0 once it is serving.",
+		"1 while any configured web-management listener (HTTP or HTTPS) is "+
+			"failed or stale (#6803, #14582, #14583). This is the failure an "+
+			"operator is least able to observe by other means, because the "+
+			"channel they would use to look is the channel that is down or "+
+			"bound to a stale address. The daemon rebinds it autonomously "+
+			"every 30s; 0 once all configured web-management legs are serving.",
 		nil, nil,
 	)
 	// #8195: the state of EACH management listener, with its address.
@@ -250,10 +251,11 @@ func (c *xpfCollector) initControlPlaneDescriptors() {
 	// Three things it cannot:
 	//
 	//   1. It is a bare 0/1 with NO ADDRESS, so an operator cannot tell WHICH
-	//      endpoint failed to bind, which is the first question asked.
-	//   2. It reads the HTTP leg only (mgmtListenerDown ->
-	//      effectiveHTTPListener), so the gRPC listener is absent entirely.
-	//   3. It collapses three states into two. StateDisabled — a listener the
+	//      endpoint failed or went stale, which is the first question asked.
+	//   2. It reads the web-management legs only (mgmtListenerDown checks
+	//      StateFailed || StateStale across configured HTTP and HTTPS rows,
+	//      #14582/#14583), so the gRPC listener is absent entirely.
+	//   3. It collapses four states into two. StateDisabled — a listener the
 	//      configuration deliberately turned off — is indistinguishable from
 	//      StateListening at 0, and telling a genuinely-off listener from a
 	//      serving one is the distinction `show system services` already draws.
@@ -262,7 +264,7 @@ func (c *xpfCollector) initControlPlaneDescriptors() {
 	// is `show system services`, reachable over the gRPC listener itself — so
 	// when it fails, the surface that reports the failure is the surface that
 	// is down. That circularity is why a metric, scraped over the SEPARATE
-	// HTTP listener, is the right shape rather than another CLI verb.
+	// HTTP/HTTPS listener, is the right shape rather than another CLI verb.
 	//
 	// Emitted as a state set: one series per (surface, state) with value 1 for
 	// the current state and 0 for the others, the standard Prometheus encoding
@@ -271,12 +273,14 @@ func (c *xpfCollector) initControlPlaneDescriptors() {
 	c.managementListenerState = prometheus.NewDesc(
 		"xpf_management_listener_state",
 		"1 for the management listener's CURRENT state, 0 for its other states "+
-			"(#8195). Labelled by surface (grpc/http), the bind address, and the "+
-			"state (listening/failed/disabled). Complements "+
-			"xpf_management_listener_down, which is HTTP-only, address-less and "+
-			"cannot distinguish a deliberately disabled listener from a serving "+
-			"one. The gRPC row is the load-bearing one: its only other consumer "+
-			"is `show system services`, which is reached OVER the gRPC listener.",
+			"(#8195, #14582, #14583). Labelled by surface (grpc/http/https), "+
+			"the bind address, and the state (listening/failed/disabled/stale). "+
+			"Complements xpf_management_listener_down, which aggregates web-"+
+			"management (HTTP/HTTPS) Failed or Stale states without an address, "+
+			"excludes gRPC, and cannot distinguish a deliberately disabled "+
+			"listener from a serving one. The gRPC row is the load-bearing "+
+			"one: its only other consumer is `show system services`, which is "+
+			"reached OVER the gRPC listener.",
 		[]string{"surface", "address", "state"}, nil,
 	)
 	// #8397: a COUNTER of unexpected exits by userspace helpers that reached

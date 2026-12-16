@@ -1,6 +1,7 @@
 package api
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -178,5 +179,99 @@ func TestManagementListenerStateAbsentWithoutTheSeam8195(t *testing.T) {
 				"do not know), and it reads as healthy",
 				len(mf.GetMetric()))
 		}
+	}
+}
+
+// TestManagementListenerStateHelpMatchesEmittedDomains20463 enforces parity
+// between the surface/state label domains documented in
+// xpf_management_listener_state HELP and the actual domains emitted by
+// Collect() (#20463).
+func TestManagementListenerStateHelpMatchesEmittedDomains20463(t *testing.T) {
+	ls := sysservices.Listeners{
+		GRPC:  sysservices.Listener{Addr: "127.0.0.1:50051", State: sysservices.StateListening},
+		HTTP:  sysservices.Listener{Addr: "127.0.0.1:8080", State: sysservices.StateFailed},
+		HTTPS: sysservices.Listener{Addr: "127.0.0.1:8443", State: sysservices.StateStale},
+	}
+	s := &Server{managementListenersFn: func() sysservices.Listeners { return ls }}
+	c := newCollector(s)
+	reg := prometheus.NewPedanticRegistry()
+	reg.MustRegister(c)
+	mfs, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+
+	emittedSurfaces := map[string]bool{}
+	emittedStates := map[string]bool{}
+	var stateHelp, downHelp string
+	for _, mf := range mfs {
+		switch mf.GetName() {
+		case "xpf_management_listener_state":
+			stateHelp = mf.GetHelp()
+			for _, m := range mf.GetMetric() {
+				for _, lp := range m.GetLabel() {
+					if lp.GetName() == "surface" {
+						emittedSurfaces[lp.GetValue()] = true
+					}
+					if lp.GetName() == "state" {
+						emittedStates[lp.GetValue()] = true
+					}
+				}
+			}
+		case "xpf_management_listener_down":
+			downHelp = mf.GetHelp()
+		}
+	}
+	if downHelp == "" {
+		downHelp = c.managementListenerDown.String()
+	}
+
+	extractSlashDomain := func(help, prefix string) map[string]bool {
+		idx := strings.Index(help, prefix)
+		if idx < 0 {
+			t.Fatalf("HELP missing %q: %q", prefix, help)
+		}
+		rest := help[idx+len(prefix):]
+		end := strings.IndexByte(rest, ')')
+		if end < 0 {
+			t.Fatalf("HELP missing ')' after %q: %q", prefix, help)
+		}
+		out := map[string]bool{}
+		for _, tok := range strings.Split(rest[:end], "/") {
+			tok = strings.TrimSpace(tok)
+			if tok != "" {
+				out[tok] = true
+			}
+		}
+		return out
+	}
+
+	docSurfaces := extractSlashDomain(stateHelp, "surface (")
+	docStates := extractSlashDomain(stateHelp, "state (")
+	for surface := range emittedSurfaces {
+		if !docSurfaces[surface] {
+			t.Errorf("emitted surface %q missing from xpf_management_listener_state HELP %q", surface, stateHelp)
+		}
+	}
+	for surface := range docSurfaces {
+		if !emittedSurfaces[surface] {
+			t.Errorf("HELP surface %q not emitted by Collect()", surface)
+		}
+	}
+	for state := range emittedStates {
+		if !docStates[state] {
+			t.Errorf("emitted state %q missing from xpf_management_listener_state HELP %q", state, stateHelp)
+		}
+	}
+	for state := range docStates {
+		if !emittedStates[state] {
+			t.Errorf("HELP state %q not emitted by Collect()", state)
+		}
+	}
+	if strings.Contains(stateHelp, "HTTP-only") {
+		t.Errorf("xpf_management_listener_state HELP still describes down gauge as HTTP-only: %q", stateHelp)
+	}
+	if !strings.Contains(downHelp, "HTTP or HTTPS") || !strings.Contains(downHelp, "stale") {
+		t.Errorf("xpf_management_listener_down HELP should document HTTP/HTTPS and stale coverage: %q", downHelp)
 	}
 }
