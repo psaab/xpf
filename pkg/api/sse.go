@@ -612,9 +612,10 @@ func formatLogMessage(rec logging.EventRecord) string {
 			rec.Type, rec.ScreenCheck, rec.SrcAddr, rec.DstAddr, rec.Protocol, act, rec.InZone)
 	}
 	if rec.Type == "SESSION_CLOSE" {
+		totalPkts, totalBytes := rec.TotalSessionCounters()
 		return fmt.Sprintf("RT_FLOW %s src=%s dst=%s proto=%s%s policy=%d zone=%d->%d pkts=%d bytes=%d",
 			rec.Type, rec.SrcAddr, rec.DstAddr, rec.Protocol, act,
-			rec.PolicyID, rec.InZone, rec.OutZone, rec.SessionPkts, rec.SessionBytes)
+			rec.PolicyID, rec.InZone, rec.OutZone, totalPkts, totalBytes)
 	}
 	if rec.Type == "FILTER_LOG" {
 		source := rec.Reason

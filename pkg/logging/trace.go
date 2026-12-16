@@ -636,9 +636,10 @@ func (tw *TraceWriter) formatTrace(rec EventRecord) string {
 		act = " action=" + rec.Action
 	}
 	if rec.Type == "SESSION_CLOSE" {
+		totalPkts, totalBytes := rec.TotalSessionCounters()
 		return fmt.Sprintf("%s %-14s %s -> %s proto=%s%s policy=%d zone=%d->%d pkts=%d bytes=%d\n",
 			ts, rec.Type, rec.SrcAddr, rec.DstAddr, rec.Protocol, act,
-			rec.PolicyID, rec.InZone, rec.OutZone, rec.SessionPkts, rec.SessionBytes)
+			rec.PolicyID, rec.InZone, rec.OutZone, totalPkts, totalBytes)
 	}
 	if rec.Type == "SCREEN_DROP" {
 		return fmt.Sprintf("%s %-14s %s -> %s proto=%s screen=%s zone=%d\n",

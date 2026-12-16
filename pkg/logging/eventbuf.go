@@ -107,6 +107,15 @@ type EventRecord struct {
 	Overrun bool
 }
 
+// TotalSessionCounters returns bidirectional (client->server + server->client)
+// packet and byte totals for a SESSION_CLOSE record using saturating uint64
+// arithmetic so unqualified pkts=/bytes= fields never underreport asymmetric
+// traffic or wrap on overflow (#20474).
+func (r EventRecord) TotalSessionCounters() (pkts, bytes uint64) {
+	return addBytesSaturating(r.SessionPkts, r.RevSessionPkts),
+		addBytesSaturating(r.SessionBytes, r.RevSessionBytes)
+}
+
 // EventBuffer is a thread-safe circular buffer for recent events.
 type EventBuffer struct {
 	mu    sync.RWMutex

@@ -51,7 +51,7 @@ func TestStandardSessionCloseOmitsAction(t *testing.T) {
 	got := formatSyslogMsg(rec)
 
 	const want = "RT_FLOW SESSION_CLOSE src=10.0.1.5:51000 dst=10.0.2.7:443 " +
-		"proto=TCP policy=7 zone=trust->untrust pkts=12 bytes=3456"
+		"proto=TCP policy=7 zone=trust->untrust pkts=22 bytes=5504"
 	if got != want {
 		t.Errorf("standard SESSION_CLOSE line mismatch:\n got: %s\nwant: %s", got, want)
 	}

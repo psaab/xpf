@@ -37,10 +37,13 @@ func formatSyslogMsg(rec EventRecord) string {
 		// (#2513). Omit action entirely — like the structured RT_FLOW_SESSION_
 		// CLOSE line, which carries a close reason instead. The close reason is
 		// surfaced on the structured line; the standard line keeps the volume
-		// counters operators use here.
+		// counters operators use here, summing both directions with saturating
+		// arithmetic so unqualified pkts=/bytes= match the bidirectional total
+		// (#20474).
+		totalPkts, totalBytes := rec.TotalSessionCounters()
 		return fmt.Sprintf("RT_FLOW %s src=%s dst=%s proto=%s policy=%d zone=%s->%s pkts=%d bytes=%d",
 			rec.Type, rec.SrcAddr, rec.DstAddr, rec.Protocol,
-			rec.PolicyID, inZone, outZone, rec.SessionPkts, rec.SessionBytes)
+			rec.PolicyID, inZone, outZone, totalPkts, totalBytes)
 	}
 	if rec.Type == "SESSION_OPEN" {
 		// A session open (RT_FLOW_SESSION_CREATE) is a permit-and-create
