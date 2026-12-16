@@ -43,27 +43,28 @@ type BuiltinL7Protocol struct {
 	Name     string
 	Category string
 	AppID    config.AssignedAppID
+	Aliases  []string
 }
 
 // BuiltinL7Protocols lists all built-in L7 protocols classified by the
 // pure-Rust zero-alloc DPI engine in `userspace-dp/src/dpi/`.
 var BuiltinL7Protocols = []BuiltinL7Protocol{
-	{Key: "tls", Name: "junos:TLS", Category: "encrypted", AppID: 60001},
+	{Key: "tls", Name: "junos:TLS", Category: "encrypted", AppID: 60001, Aliases: []string{"ssl", "https"}},
 	{Key: "http", Name: "junos:HTTP", Category: "web", AppID: 60002},
-	{Key: "http2", Name: "junos:HTTP2", Category: "web", AppID: 60003},
-	{Key: "quic", Name: "junos:QUIC", Category: "web", AppID: 60004},
+	{Key: "http2", Name: "junos:HTTP2", Category: "web", AppID: 60003, Aliases: []string{"h2"}},
+	{Key: "quic", Name: "junos:QUIC", Category: "web", AppID: 60004, Aliases: []string{"http3"}},
 	{Key: "dns", Name: "junos:DNS", Category: "infrastructure", AppID: 60005},
 	{Key: "ssh", Name: "junos:SSH", Category: "remote-access", AppID: 60006},
-	{Key: "wireguard", Name: "junos:WIREGUARD", Category: "vpn", AppID: 60007},
+	{Key: "wireguard", Name: "junos:WIREGUARD", Category: "vpn", AppID: 60007, Aliases: []string{"wg"}},
 	{Key: "ntp", Name: "junos:NTP", Category: "infrastructure", AppID: 60008},
 	{Key: "bgp", Name: "junos:BGP", Category: "routing", AppID: 60009},
 	{Key: "smtp", Name: "junos:SMTP", Category: "mail", AppID: 60010},
 	{Key: "redis", Name: "junos:REDIS", Category: "database", AppID: 60011},
-	{Key: "postgres", Name: "junos:POSTGRES", Category: "database", AppID: 60012},
+	{Key: "postgres", Name: "junos:POSTGRES", Category: "database", AppID: 60012, Aliases: []string{"postgresql"}},
 	{Key: "mysql", Name: "junos:MYSQL", Category: "database", AppID: 60013},
 	{Key: "mqtt", Name: "junos:MQTT", Category: "iot", AppID: 60014},
 	{Key: "kafka", Name: "junos:KAFKA", Category: "messaging", AppID: 60015},
-	{Key: "smb", Name: "junos:SMB", Category: "file-sharing", AppID: 60016},
+	{Key: "smb", Name: "junos:SMB", Category: "file-sharing", AppID: 60016, Aliases: []string{"smb2", "cifs"}},
 	{Key: "ldap", Name: "junos:LDAP", Category: "directory", AppID: 60017},
 	{Key: "sip", Name: "junos:SIP", Category: "voip", AppID: 60018},
 	{Key: "rtmp", Name: "junos:RTMP", Category: "media", AppID: 60019},
@@ -74,16 +75,40 @@ var BuiltinL7Protocols = []BuiltinL7Protocol{
 }
 
 var (
-	builtinL7ByID   = make(map[config.AssignedAppID]BuiltinL7Protocol, len(BuiltinL7Protocols))
-	builtinL7ByName = make(map[string]BuiltinL7Protocol, len(BuiltinL7Protocols)*2)
+	builtinL7ByID    = make(map[config.AssignedAppID]BuiltinL7Protocol, len(BuiltinL7Protocols))
+	builtinL7ByName  = make(map[string]BuiltinL7Protocol, len(BuiltinL7Protocols)*2)
+	builtinL7ByAlias = make(map[string]BuiltinL7Protocol, len(BuiltinL7Protocols)*2)
 )
 
 func init() {
 	for _, p := range BuiltinL7Protocols {
 		builtinL7ByID[p.AppID] = p
 		builtinL7ByName[strings.ToLower(p.Name)] = p
-		builtinL7ByName[strings.ToLower(p.Key)] = p
+		keyLower := strings.ToLower(p.Key)
+		builtinL7ByName[keyLower] = p
+		builtinL7ByAlias[keyLower] = p
+		for _, alias := range p.Aliases {
+			builtinL7ByAlias[strings.ToLower(alias)] = p
+		}
 	}
+}
+
+// LookupBuiltinL7Protocol resolves a short key, canonical "junos:*"/"junos-*"
+// name, or accepted alias (e.g. "https", "h2", "http3", "wg", "postgresql",
+// "smb2", "cifs") to its BuiltinL7Protocol entry, mirroring
+// userspace-dp/src/dpi/mod.rs L7Proto::from_name (#20111).
+func LookupBuiltinL7Protocol(name string) (BuiltinL7Protocol, bool) {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return BuiltinL7Protocol{}, false
+	}
+	if rest, ok := strings.CutPrefix(lower, "junos:"); ok {
+		lower = rest
+	} else if rest, ok := strings.CutPrefix(lower, "junos-"); ok {
+		lower = rest
+	}
+	p, ok := builtinL7ByAlias[lower]
+	return p, ok
 }
 
 // CustomAppAssignment binds a custom L7 application name to its deterministic AppID.
@@ -220,7 +245,7 @@ func CategoryForApp(cfg *config.Config, appName string, appID config.AssignedApp
 	}
 	trimmedName := strings.TrimSpace(appName)
 	if appID == 0 {
-		if p, ok := builtinL7ByName[strings.ToLower(trimmedName)]; ok {
+		if p, ok := LookupBuiltinL7Protocol(trimmedName); ok {
 			return p.Category
 		}
 	}

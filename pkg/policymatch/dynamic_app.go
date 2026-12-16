@@ -3,6 +3,7 @@ package policymatch
 import (
 	"strings"
 
+	"github.com/psaab/xpf/pkg/appid"
 	"github.com/psaab/xpf/pkg/config"
 )
 
@@ -78,17 +79,25 @@ func evalDynamicAppMatch(cfg *config.Config, pol *config.Policy, qApp, qCat stri
 
 	catOutcome := ruleMatchYes
 	if len(pol.Match.ApplicationCategories) > 0 && !dynamicListContainsAny(pol.Match.ApplicationCategories) {
-		effCat := qCat
-		if effCat == "" && qApp != "" {
-			effCat = resolveDynamicAppCategory(cfg, qApp)
+		var effCats []string
+		if qCat != "" {
+			effCats = []string{qCat}
+		} else if qApp != "" {
+			effCats = resolveDynamicAppCategories(cfg, qApp)
 		}
-		if effCat == "" {
+		if len(effCats) == 0 {
 			catOutcome = ruleMatchDynamicIndeterminate
 		} else {
 			matched := false
 			for _, cat := range pol.Match.ApplicationCategories {
-				if strings.EqualFold(strings.TrimSpace(cat), effCat) {
-					matched = true
+				want := strings.TrimSpace(cat)
+				for _, got := range effCats {
+					if strings.EqualFold(want, got) {
+						matched = true
+						break
+					}
+				}
+				if matched {
 					break
 				}
 			}
@@ -146,8 +155,16 @@ func dynamicAppTokenMatches(cfg *config.Config, ruleToken, qApp string) bool {
 	if strings.EqualFold(rt, qa) {
 		return true
 	}
-	if rp := canonicalL7Proto(rt); rp != "" && rp == canonicalL7Proto(qa) {
-		return true
+	if rp := canonicalL7Proto(rt); rp != "" {
+		if rp == canonicalL7Proto(qa) {
+			return true
+		}
+		// #20111: Mirror policy_dpi.rs where a flow classified as a custom app
+		// retains its underlying base L7Proto and matches rules referencing
+		// that protocol.
+		if bp := resolveCustomAppBaseProto(cfg, qa); bp != "" && rp == bp {
+			return true
+		}
 	}
 	return false
 }
@@ -279,82 +296,66 @@ func matchHostPattern(pattern, host string) bool {
 	}
 }
 
-// canonicalL7Proto mirrors userspace-dp/src/dpi/mod.rs L7Proto::from_name.
+// canonicalL7Proto resolves built-in L7 protocol names and aliases through the
+// shared pkg/appid catalog SSOT, mirroring userspace-dp/src/dpi/mod.rs (#20111).
 func canonicalL7Proto(name string) string {
-	s := strings.TrimSpace(name)
-	lower := strings.ToLower(s)
-	switch {
-	case strings.HasPrefix(lower, "junos:"):
-		lower = lower[6:]
-	case strings.HasPrefix(lower, "junos-"):
-		lower = lower[6:]
+	if p, ok := appid.LookupBuiltinL7Protocol(name); ok {
+		return p.Key
 	}
-	switch lower {
-	case "tls", "ssl", "https":
-		return "tls"
-	case "http":
-		return "http"
-	case "http2", "h2":
-		return "http2"
-	case "quic", "http3":
-		return "quic"
-	case "dns":
-		return "dns"
-	case "ssh":
-		return "ssh"
-	case "wireguard", "wg":
-		return "wireguard"
-	case "ntp":
-		return "ntp"
-	case "bgp":
-		return "bgp"
-	case "smtp":
-		return "smtp"
-	case "redis":
-		return "redis"
-	case "postgres", "postgresql":
-		return "postgres"
-	case "mysql":
-		return "mysql"
-	default:
-		return ""
-	}
+	return ""
 }
 
-// resolveDynamicAppCategory resolves the DPI category for a named dynamic
-// application from configured custom applications or the built-in L7Proto
-// default_category table (userspace-dp/src/dpi/mod.rs).
-func resolveDynamicAppCategory(cfg *config.Config, qApp string) string {
-	if cfg != nil && cfg.Services.AppID != nil {
-		for name, app := range cfg.Services.AppID.CustomApps {
-			if app == nil {
-				continue
-			}
-			if strings.EqualFold(name, qApp) || strings.EqualFold(app.Name, qApp) {
-				if cat := strings.TrimSpace(app.Category); cat != "" {
-					return cat
-				}
-			}
-		}
-	}
-	switch canonicalL7Proto(qApp) {
-	case "tls":
-		return "encrypted"
-	case "http", "http2", "quic":
-		return "web"
-	case "dns", "ntp":
-		return "infrastructure"
-	case "ssh":
-		return "remote-access"
-	case "wireguard":
-		return "vpn"
-	case "bgp":
-		return "routing"
-	case "smtp":
-		return "mail"
-	case "redis", "postgres", "mysql":
-		return "database"
-	default:
+// resolveCustomAppBaseProto returns the canonical base L7 protocol key (if any)
+// configured on a matching custom L7 application (#20111).
+func resolveCustomAppBaseProto(cfg *config.Config, qApp string) string {
+	if cfg == nil || cfg.Services.AppID == nil {
 		return ""
 	}
+	qa := strings.TrimSpace(qApp)
+	if qa == "" {
+		return ""
+	}
+	for _, c := range appid.CustomL7Assignments(cfg) {
+		if c.App == nil {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(c.Name), qa) || strings.EqualFold(strings.TrimSpace(c.App.Name), qa) {
+			if p := strings.TrimSpace(c.App.Protocol); p != "" {
+				return canonicalL7Proto(p)
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
+// resolveDynamicAppCategories returns the DPI categories that match qApp in
+// userspace-dp/src/policy_dpi.rs (#20111):
+//   - Built-in L7 protocols and aliases resolve via pkg/appid.CategoryForApp.
+//   - Custom applications resolve their explicit category (or "custom" default
+//     via pkg/appid.CategoryForApp) AND fall back to their base L7 protocol's
+//     default category when one is configured, mirroring policy_dpi.rs:136-154.
+func resolveDynamicAppCategories(cfg *config.Config, qApp string) []string {
+	var cats []string
+	appendUnique := func(cat string) {
+		cat = strings.TrimSpace(cat)
+		if cat == "" {
+			return
+		}
+		for _, existing := range cats {
+			if strings.EqualFold(existing, cat) {
+				return
+			}
+		}
+		cats = append(cats, cat)
+	}
+	if cat := appid.CategoryForApp(cfg, qApp, 0); cat != "" {
+		appendUnique(cat)
+	}
+	if bp := resolveCustomAppBaseProto(cfg, qApp); bp != "" {
+		if p, ok := appid.LookupBuiltinL7Protocol(bp); ok {
+			appendUnique(p.Category)
+		}
+	}
+	return cats
 }
