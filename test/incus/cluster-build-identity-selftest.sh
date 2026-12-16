@@ -125,13 +125,40 @@ rc=0; xpf_assert_cluster_build_unchanged 2>/dev/null || rc=$?
 ok "unsampleable cluster reports UNKNOWN and the assert refuses to measure"
 
 # 6: a PARTIAL sample is not a clean bill either -- one node known and
-#    unchanged, the other unreachable, must not pass the assert silently.
+#    unchanged, the other unreachable (either at current sample or in the
+#    baseline), must return UNKNOWN (2) and fail the measurement assert (#20403).
+#    If the known node changed while the other is unreachable, CHANGED (1)
+#    must still win so the diagnostic is not hidden behind UNKNOWN.
 set_sha node0 "$B"; set_sha node1 "$B"
 xpf_cluster_build_record "$XPF_CLUSTER_BUILD_BASELINE"
 drop_node node1
-out=$(xpf_cluster_build_diff 2>&1 >/dev/null || true)
-[[ "$out" == *"UNKNOWN"* ]] || fail "a partial sample must SAY it is partial; got: $out"
-ok "partial sample is reported as unknown rather than passed over"
+rc=0; out=$(xpf_cluster_build_diff 2>&1 >/dev/null) || rc=$?
+[[ "$out" == *"UNKNOWN"* ]] || fail "a partial current sample must SAY it is unknown; got: $out"
+[[ "$rc" == 2 ]] || fail "partial current sample (one known unchanged, one unknown) must return 2, got rc=$rc (#20403)"
+rc=0; xpf_assert_cluster_build_unchanged 2>/dev/null || rc=$?
+[[ "$rc" == 1 ]] || fail "assert must FAIL on partial current sample, got rc=$rc (#20403)"
+
+# 6b: baseline-unknown variant -- node1 unreachable at baseline, reachable now
+set_sha node0 "$B"; drop_node node1
+xpf_cluster_build_record "$XPF_CLUSTER_BUILD_BASELINE"
+set_sha node1 "$B"
+rc=0; out=$(xpf_cluster_build_diff 2>&1 >/dev/null) || rc=$?
+[[ "$out" == *"UNKNOWN"* ]] || fail "a partial baseline sample must SAY it is unknown; got: $out"
+[[ "$rc" == 2 ]] || fail "partial baseline sample (one known unchanged, one unknown) must return 2, got rc=$rc (#20403)"
+rc=0; xpf_assert_cluster_build_unchanged 2>/dev/null || rc=$?
+[[ "$rc" == 1 ]] || fail "assert must FAIL on partial baseline sample, got rc=$rc (#20403)"
+
+# 6c: known node CHANGED + sibling UNKNOWN -> CHANGED (1) wins over UNKNOWN (2)
+set_sha node0 "$A"; set_sha node1 "$A"
+xpf_cluster_build_record "$XPF_CLUSTER_BUILD_BASELINE"
+set_sha node0 "$B"; drop_node node1
+rc=0; out=$(xpf_cluster_build_diff 2>&1 >/dev/null) || rc=$?
+[[ "$rc" == 1 ]] || fail "known node CHANGED plus sibling UNKNOWN must return 1, got rc=$rc (#20403)"
+[[ "$out" == *"BUILD CHANGED"* && "$out" == *"UNKNOWN"* ]] \
+	|| fail "mixed changed+unknown must report both diagnostics; got: $out"
+rc=0; xpf_assert_cluster_build_unchanged 2>/dev/null || rc=$?
+[[ "$rc" == 1 ]] || fail "assert must FAIL on mixed changed+unknown, got rc=$rc (#20403)"
+ok "partial samples (current-unknown, baseline-unknown, changed+unknown) fail closed"
 
 # 7: boundary report is ADVISORY by default and FATAL under STRICT --
 #    the deliberate severity split, so a deploy path nobody wired cannot

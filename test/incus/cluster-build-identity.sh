@@ -109,14 +109,16 @@ xpf_cluster_rebaseline_build() {
 }
 
 # Compare current identity against the baseline.
-#   0 = unchanged, 1 = CHANGED, 2 = cannot tell (missing baseline / no sample)
+#   0 = unchanged (all baseline nodes known and equal),
+#   1 = CHANGED (at least one known node changed),
+#   2 = cannot tell (missing baseline / no sample / any node unknown)
 # Prints a per-node report naming BOTH shas on a change: knowing WHICH
 # build was measured is what makes the diagnostic actionable — that is how
 # the originating run was traced to a specific sibling branch.
 xpf_cluster_build_diff() {
 	local base="${1:-${XPF_CLUSTER_BUILD_BASELINE:-}}"
 	[[ -n "$base" && -s "$base" ]] || return 2
-	local now ref was is rc=0 sampled=0
+	local now ref was is rc=0 sampled=0 any_unknown=0
 	now="$(xpf_cluster_build_probe)"
 	while read -r ref was; do
 		[[ -n "$ref" ]] || continue
@@ -124,6 +126,7 @@ xpf_cluster_build_diff() {
 		[[ -n "$is" ]] || is="unknown"
 		if [[ "$was" == "unknown" || "$is" == "unknown" ]]; then
 			echo "  ${ref}: build identity UNKNOWN (was=${was} now=${is}) — not a clean bill" >&2
+			any_unknown=1
 			continue
 		fi
 		sampled=1
@@ -132,8 +135,9 @@ xpf_cluster_build_diff() {
 			rc=1
 		fi
 	done <"$base"
-	[[ "$sampled" == 1 ]] || return 2
-	return "$rc"
+	[[ "$rc" == 1 ]] && return 1
+	[[ "$sampled" == 1 && "$any_unknown" == 0 ]] || return 2
+	return 0
 }
 
 # Boundary report — advisory unless XPF_CLUSTER_BUILD_STRICT=1.
