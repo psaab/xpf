@@ -268,7 +268,11 @@ func (s *Scheduler) SetHeartbeatFn(fn func(ctx context.Context)) {
 // evaluate checks each scheduler against the current time and fires the
 // callback when active state or its action-aware fail-closed disposition changes.
 func (s *Scheduler) evaluate(ctx context.Context, now time.Time, notify bool) {
-	now = now.In(s.loc)
+	// #20450: keep the raw monotonic-bearing instant `now` for drift
+	// detection, lastEval, and unsafeUntil. Time.In strips Go's monotonic
+	// reading (via setLoc -> stripMono), so use a converted copy only for
+	// local schedule-window evaluation.
+	localNow := now.In(s.loc)
 	s.mu.Lock()
 
 	policyFailClosedBefore := s.republishFailClosed || s.zoneUnavailable ||
@@ -302,7 +306,7 @@ func (s *Scheduler) evaluate(ctx context.Context, now time.Time, notify bool) {
 	for name, sched := range s.schedulers {
 		cur := false
 		if !wallClockUnsafe && !s.zoneUnavailable {
-			cur = isWithinWindow(now, sched)
+			cur = isWithinWindow(localNow, sched)
 		}
 		if failClosed {
 			cur = false
@@ -409,8 +413,9 @@ func (s *Scheduler) recordRepublishResultLocked(err error, now time.Time) {
 		// would expose (inactive, failClosed=false) — the fail-open encoding
 		// for scheduled deny/reject — to every ActiveStateWithFailClosed
 		// consumer until the next evaluate. Recompute the authoritative map
-		// from the most recent evaluation instant (lastEval, converted to
-		// the committed zone by evaluate) so the pair stays consistent.
+		// from the most recent evaluation instant (lastEval, preserving its
+		// monotonic clock for unsafeUntil while converting a copy to the
+		// committed s.loc for window matching) so the pair stays consistent.
 		// Recovery-hold and zone-unavailable states still force inactive;
 		// their deny eligibility is carried by PolicyFailClosed, not this
 		// latch. The recovery-pending flag above still owes exactly one
@@ -430,12 +435,16 @@ func (s *Scheduler) recomputeActiveLocked() {
 		return
 	}
 	now := s.lastEval
+	localNow := now
+	if s.loc != nil {
+		localNow = now.In(s.loc)
+	}
 	wallClockUnsafe := !s.unsafeUntil.IsZero() && now.Before(s.unsafeUntil)
 	newActive := make(map[string]bool, len(s.schedulers))
 	for name, sched := range s.schedulers {
 		cur := false
 		if !wallClockUnsafe && !s.zoneUnavailable {
-			cur = isWithinWindow(now, sched)
+			cur = isWithinWindow(localNow, sched)
 		}
 		newActive[name] = cur
 	}

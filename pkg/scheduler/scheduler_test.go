@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -309,8 +310,14 @@ func TestScheduler_MonotonicAdvanceDoesNotFailClosed(t *testing.T) {
 	}
 
 	// time.Add preserves Go's monotonic reading. This exercises the real
-	// monotonic path; time.Date-only tests would silently skip it.
+	// monotonic path; verify s.lastEval retains its monotonic component (#20450).
+	if !strings.Contains(s.lastEval.String(), "m=") {
+		t.Fatalf("lastEval lost monotonic reading after priming: %s", s.lastEval.String())
+	}
 	s.evaluate(context.Background(), start.Add(time.Minute), true)
+	if !strings.Contains(s.lastEval.String(), "m=") {
+		t.Fatalf("lastEval lost monotonic reading after evaluate: %s", s.lastEval.String())
+	}
 	if s.IsActive("business-hours") == false {
 		t.Fatal("monotonic time advance with matching wall time should stay active")
 	}
