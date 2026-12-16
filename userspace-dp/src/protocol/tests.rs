@@ -2983,6 +2983,11 @@ fn wire_invariant_default_specimens() {
         pkts: 100,
         bytes: 64000,
     };
+    let populated_fg_term_stats = ForwardingGroupTermStatsWire {
+        policy: "steer".into(),
+        term: "all".into(),
+        hits: 7,
+    };
     let populated_fg_stats = ForwardingGroupsStatsResponse {
         redecided: 3,
         app_resteered: 1,
@@ -2990,6 +2995,7 @@ fn wire_invariant_default_specimens() {
         no_member_drops: 4,
         groups: vec![populated_fg_group_stats.clone()],
         members: vec![populated_fg_member_stats.clone()],
+        terms: vec![populated_fg_term_stats.clone()],
     };
     s.insert(
         "forwarding_group_elig_entry_wire".into(),
@@ -3006,6 +3012,10 @@ fn wire_invariant_default_specimens() {
     s.insert(
         "forwarding_group_stats_wire".into(),
         dump(&populated_fg_group_stats),
+    );
+    s.insert(
+        "forwarding_group_term_stats_wire".into(),
+        dump(&populated_fg_term_stats),
     );
     s.insert("forwarding_group_wire".into(), dump(&populated_fg_group));
     s.insert(

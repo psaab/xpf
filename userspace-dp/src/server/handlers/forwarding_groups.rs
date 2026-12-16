@@ -9,7 +9,8 @@ use crate::forwarding_groups::policy::{
 };
 use crate::protocol::{
     ControlResponse, ForwardingGroupMemberStatsWire, ForwardingGroupStatsWire,
-    ForwardingGroupsEligRequest, ForwardingGroupsInstallRequest, ForwardingGroupsStatsResponse,
+    ForwardingGroupTermStatsWire, ForwardingGroupsEligRequest, ForwardingGroupsInstallRequest,
+    ForwardingGroupsStatsResponse,
 };
 use ipnet::IpNet;
 use std::net::IpAddr;
@@ -239,6 +240,15 @@ pub(crate) fn stats(guard: &ServerState, response: &mut ControlResponse) {
                 id: m.id,
                 pkts: m.pkts,
                 bytes: m.bytes,
+            })
+            .collect(),
+        terms: snap
+            .terms
+            .into_iter()
+            .map(|t| ForwardingGroupTermStatsWire {
+                policy: t.policy,
+                term: t.term,
+                hits: t.hits,
             })
             .collect(),
     });

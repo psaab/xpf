@@ -97,10 +97,17 @@ func TestManagerApplyConfigAtomicAndMixedFamilyGuard(t *testing.T) {
 		t.Fatalf("expected error for duplicate interface policy attachment")
 	}
 
-	// Mixed v4/v6 in SelectMember fails closed to DecisionUseFIB without panic.
-	dec, mem := mgr.SelectMember("ge-0/0/0.0", netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("2001:db8::1"), 6, 1234, 443, "")
-	if dec != DecisionUseFIB || mem != nil {
-		t.Fatalf("mixed v4/v6 SelectMember = (%d, %v), want (DecisionUseFIB, nil)", dec, mem)
+	// Mixed v4/v6 in Explain rejects cleanly without panic.
+	if _, err := mgr.Explain(ExplainRequest{
+		Interface:  "ge-0/0/0.0",
+		Src:        netip.MustParseAddr("10.0.0.1"),
+		Dst:        netip.MustParseAddr("2001:db8::1"),
+		Proto:      6,
+		SrcPort:    1234,
+		DstPort:    443,
+		SrcPortSet: true,
+	}); err == nil {
+		t.Fatalf("expected error for mixed v4/v6 Explain")
 	}
 }
 

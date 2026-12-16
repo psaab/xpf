@@ -267,15 +267,12 @@ func (m *Manager) State() StateSnapshot {
 	}
 
 	out := StateSnapshot{
-		Enabled:      enabled,
-		Redecided:    m.redecided.Load(),
-		AppResteered: m.appSteer.Load(),
-		NoMember:     m.noMember.Load(),
+		Enabled: enabled,
 	}
 	if dpOverlay != nil {
-		out.Redecided += dpOverlay.Redecided
-		out.AppResteered += dpOverlay.AppResteered
-		out.NoMember += dpOverlay.NoMember
+		out.Redecided = dpOverlay.Redecided
+		out.AppResteered = dpOverlay.AppResteered
+		out.NoMember = dpOverlay.NoMember
 	}
 
 	m.mu.RLock()
@@ -305,16 +302,11 @@ func (m *Manager) State() StateSnapshot {
 			DegradedWeightPct: g.DegradedWeightPct,
 			EligState:         eligStateStr,
 		}
-		if gc := m.groupCnt[g.Name]; gc != nil {
-			gs.Decisions = gc.decisions.Load()
-			gs.Fallbacks = gc.fallbacks.Load()
-			gs.Drops = gc.drops.Load()
-		}
 		if dpOverlay != nil {
 			if dg, ok := dpOverlay.Groups[g.Name]; ok {
-				gs.Decisions += dg.Decisions
-				gs.Fallbacks += dg.Fallbacks
-				gs.Drops += dg.Drops
+				gs.Decisions = dg.Decisions
+				gs.Fallbacks = dg.Fallbacks
+				gs.Drops = dg.Drops
 			}
 		}
 
@@ -347,14 +339,10 @@ func (m *Manager) State() StateSnapshot {
 			if total6 > 0 {
 				ms.SharePct6 = (counts6[cm.ID] * 100) / total6
 			}
-			if mc := m.memberCnt[cm.ID]; mc != nil {
-				ms.Packets = mc.packets.Load()
-				ms.Bytes = mc.bytes.Load()
-			}
 			if dpOverlay != nil {
 				if dm, ok := dpOverlay.Members[cm.ID]; ok {
-					ms.Packets += dm.Packets
-					ms.Bytes += dm.Bytes
+					ms.Packets = dm.Packets
+					ms.Bytes = dm.Bytes
 				}
 			}
 			if cm.EligBound {
@@ -392,8 +380,8 @@ func (m *Manager) State() StateSnapshot {
 			if ts.Group == "" {
 				ts.Group = "fib"
 			}
-			if tc := m.termCnt[p.Name+"/"+t.Name]; tc != nil {
-				ts.Hits = tc.hits.Load()
+			if dpOverlay != nil {
+				ts.Hits = dpOverlay.Terms[p.Name+"/"+t.Name]
 			}
 			ps.Terms = append(ps.Terms, ts)
 		}

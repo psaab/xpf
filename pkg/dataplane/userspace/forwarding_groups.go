@@ -92,6 +92,7 @@ type ForwardingGroupsStatsResponse struct {
 	NoMemberDrops uint64                           `json:"no_member_drops"`
 	Groups        []ForwardingGroupStatsWire       `json:"groups,omitempty"`
 	Members       []ForwardingGroupMemberStatsWire `json:"members,omitempty"`
+	Terms         []ForwardingGroupTermStatsWire   `json:"terms,omitempty"`
 }
 
 // ForwardingGroupStatsWire holds per-group dataplane counters.
@@ -107,6 +108,13 @@ type ForwardingGroupMemberStatsWire struct {
 	ID    uint16 `json:"id"`
 	Pkts  uint64 `json:"pkts"`
 	Bytes uint64 `json:"bytes"`
+}
+
+// ForwardingGroupTermStatsWire holds per-policy-term dataplane counters (#20273).
+type ForwardingGroupTermStatsWire struct {
+	Policy string `json:"policy"`
+	Term   string `json:"term"`
+	Hits   uint64 `json:"hits"`
 }
 
 func formatPortRangeWire(r forwarding.PortRange) string {
@@ -511,6 +519,7 @@ func (m *Manager) ForwardingGroupsStats() (*forwarding.DataplaneStatsOverlay, er
 		NoMember:     st.NoMemberDrops,
 		Groups:       make(map[string]forwarding.GroupCounterOverlay, len(st.Groups)),
 		Members:      make(map[uint16]forwarding.MemberCounterOverlay, len(st.Members)),
+		Terms:        make(map[string]uint64, len(st.Terms)),
 	}
 	for _, g := range st.Groups {
 		ov.Groups[g.Name] = forwarding.GroupCounterOverlay{
@@ -524,6 +533,9 @@ func (m *Manager) ForwardingGroupsStats() (*forwarding.DataplaneStatsOverlay, er
 			Packets: mem.Pkts,
 			Bytes:   mem.Bytes,
 		}
+	}
+	for _, term := range st.Terms {
+		ov.Terms[term.Policy+"/"+term.Term] = term.Hits
 	}
 	return ov, nil
 }

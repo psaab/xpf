@@ -1928,7 +1928,14 @@
         }
       ],
       "no_member_drops": 4,
-      "redecided": 3
+      "redecided": 3,
+      "terms": [
+        {
+          "hits": 7,
+          "policy": "steer",
+          "term": "all"
+        }
+      ]
     },
     "idle_leases": [
       {
@@ -3562,6 +3569,11 @@
     "hits": 10,
     "name": "transit"
   },
+  "forwarding_group_term_stats_wire": {
+    "hits": 7,
+    "policy": "steer",
+    "term": "all"
+  },
   "forwarding_group_wire": {
     "fallback_drop": true,
     "gated": true,
@@ -3663,7 +3675,14 @@
       }
     ],
     "no_member_drops": 4,
-    "redecided": 3
+    "redecided": 3,
+    "terms": [
+      {
+        "hits": 7,
+        "policy": "steer",
+        "term": "all"
+      }
+    ]
   },
   "forwarding_policy_term_wire": {
     "app_ids": [

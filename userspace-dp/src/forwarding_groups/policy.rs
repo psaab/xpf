@@ -128,6 +128,14 @@ pub(crate) struct StatsSnapshot {
     pub(crate) no_member_drops: u64,
     pub(crate) groups: Vec<GroupStatsSnapshot>,
     pub(crate) members: Vec<MemberStatsSnapshot>,
+    pub(crate) terms: Vec<TermStatsSnapshot>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TermStatsSnapshot {
+    pub(crate) policy: String,
+    pub(crate) term: String,
+    pub(crate) hits: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -506,7 +514,6 @@ pub(crate) struct CompiledGroup {
 /// Read-only compiled policy term (atomics live separately in `term_counters`).
 #[derive(Debug)]
 struct CompiledTerm {
-    #[cfg(test)]
     name: String,
     src_prefixes: Vec<IpNet>,
     dst_prefixes: Vec<IpNet>,
@@ -553,7 +560,6 @@ impl CompiledTerm {
 
 #[derive(Debug)]
 struct CompiledPolicy {
-    #[cfg(test)]
     name: String,
     terms: Vec<CompiledTerm>,
     has_apps: bool,
@@ -616,7 +622,7 @@ pub(crate) struct CompiledForwardingProgram {
     groups: Vec<CompiledGroup>,
     group_counters: Vec<Arc<GroupCounters>>,
     policies: Vec<CompiledPolicy>,
-    term_counters: Vec<PaddedAtomicU64>,
+    term_counters: Vec<Arc<PaddedAtomicU64>>,
     /// Linear small map `(ingress_ifindex, policy_idx)` — zero hashing overhead
     /// and cache-line friendly for typical interface attachment counts.
     ifindex_policies: Vec<(i32, usize)>,
@@ -644,12 +650,22 @@ impl CompiledForwardingProgram {
         let mut member_counters: Vec<Option<Arc<MemberCounters>>> = Vec::with_capacity(max_id + 1);
         member_counters.resize_with(max_id + 1, || None);
 
-        // Preserve prior group counters by name and member counters by ID across reloads.
+        // Preserve prior group counters by name, member counters by ID, and
+        // term counters by (policy, term) across reloads.
         let mut prev_group_counters: HashMap<&str, Arc<GroupCounters>> = HashMap::new();
+        let mut prev_term_counters: HashMap<(&str, &str), Arc<PaddedAtomicU64>> = HashMap::new();
         if let Some(old) = prev {
             for (idx, og) in old.groups.iter().enumerate() {
                 if let Some(c) = old.group_counters.get(idx) {
                     prev_group_counters.insert(og.name.as_str(), Arc::clone(c));
+                }
+            }
+            for op in &old.policies {
+                for ot in &op.terms {
+                    if let Some(c) = old.term_counters.get(ot.counter_idx) {
+                        prev_term_counters
+                            .insert((op.name.as_str(), ot.name.as_str()), Arc::clone(c));
+                    }
                 }
             }
         }
@@ -749,9 +765,12 @@ impl CompiledForwardingProgram {
                     has_apps = true;
                 }
                 let counter_idx = term_counters.len();
-                term_counters.push(PaddedAtomicU64::new(0));
+                let tctr = prev_term_counters
+                    .get(&(p.name.as_str(), t.name.as_str()))
+                    .map(Arc::clone)
+                    .unwrap_or_else(|| Arc::new(PaddedAtomicU64::new(0)));
+                term_counters.push(tctr);
                 terms.push(CompiledTerm {
-                    #[cfg(test)]
                     name: t.name.clone(),
                     src_prefixes: t.src_prefixes.clone(),
                     dst_prefixes: t.dst_prefixes.clone(),
@@ -767,7 +786,6 @@ impl CompiledForwardingProgram {
                 ifindex_policies.push((ifidx, p_idx));
             }
             policies.push(CompiledPolicy {
-                #[cfg(test)]
                 name: p.name.clone(),
                 terms,
                 has_apps,
@@ -1084,7 +1102,7 @@ impl CompiledForwardingProgram {
         }
     }
 
-    /// Snapshot all engine, group, and member counters for control-socket observability.
+    /// Snapshot all engine, group, member, and term counters for control-socket observability.
     pub(crate) fn stats_snapshot(&self) -> StatsSnapshot {
         let mut out = StatsSnapshot {
             redecided: self.counters.redecided.load(),
@@ -1093,6 +1111,7 @@ impl CompiledForwardingProgram {
             no_member_drops: self.counters.no_member_drops.load(),
             groups: Vec::with_capacity(self.groups.len()),
             members: Vec::new(),
+            terms: Vec::with_capacity(self.term_counters.len()),
         };
         for (i, g) in self.groups.iter().enumerate() {
             let ctr = &self.group_counters[i];
@@ -1110,6 +1129,15 @@ impl CompiledForwardingProgram {
                     id: id as u16,
                     pkts,
                     bytes,
+                });
+            }
+        }
+        for p in &self.policies {
+            for t in &p.terms {
+                out.terms.push(TermStatsSnapshot {
+                    policy: p.name.clone(),
+                    term: t.name.clone(),
+                    hits: self.term_counters[t.counter_idx].load(),
                 });
             }
         }

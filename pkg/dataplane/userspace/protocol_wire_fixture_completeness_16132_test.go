@@ -130,6 +130,7 @@ func wireSpecimenTypes() map[string]any {
 		"forwarding_group_member_stats_wire":            &ForwardingGroupMemberStatsWire{},
 		"forwarding_group_member_wire":                  &ForwardingGroupMemberWire{},
 		"forwarding_group_stats_wire":                   &ForwardingGroupStatsWire{},
+		"forwarding_group_term_stats_wire":              &ForwardingGroupTermStatsWire{},
 		"forwarding_group_wire":                         &ForwardingGroupWire{},
 		"forwarding_groups_elig_request":                &ForwardingGroupsEligRequest{},
 		"forwarding_groups_install_request":             &ForwardingGroupsInstallRequest{},

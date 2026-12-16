@@ -530,21 +530,6 @@ type compiledProgram struct {
 	TableIndex  map[string]uint8
 }
 
-type groupCounters struct {
-	decisions atomic.Uint64
-	fallbacks atomic.Uint64
-	drops     atomic.Uint64
-}
-
-type memberCounters struct {
-	packets atomic.Uint64
-	bytes   atomic.Uint64
-}
-
-type termCounters struct {
-	hits atomic.Uint64
-}
-
 // DataplaneStatsOverlay holds live dataplane counters read back from
 // userspace-dp so State() and Prometheus metrics reflect real packet traffic.
 type DataplaneStatsOverlay struct {
@@ -553,6 +538,7 @@ type DataplaneStatsOverlay struct {
 	NoMember     uint64
 	Groups       map[string]GroupCounterOverlay
 	Members      map[uint16]MemberCounterOverlay
+	Terms        map[string]uint64
 }
 
 // GroupCounterOverlay holds per-group dataplane counters.
@@ -593,13 +579,6 @@ type Manager struct {
 
 	program atomic.Pointer[compiledProgram]
 
-	groupCnt  map[string]*groupCounters
-	memberCnt map[uint16]*memberCounters
-	termCnt   map[string]*termCounters
-	redecided atomic.Uint64
-	appSteer  atomic.Uint64
-	noMember  atomic.Uint64
-
 	onTargetsChanged func(table string, targets map[netip.Addr]uint32)
 	onProgramChanged func(snap ProgramDataplaneSpec)
 	onEligChanged    func(tableIdx uint8, table string, entries []EligPrefixEntry, state EligState)
@@ -616,9 +595,6 @@ func NewManager() *Manager {
 		adminOverrides: make(map[MemberRef]adminOverride),
 		linkHealth:     make(map[string]bool),
 		eligViews:      make(map[string]*EligView),
-		groupCnt:       make(map[string]*groupCounters),
-		memberCnt:      make(map[uint16]*memberCounters),
-		termCnt:        make(map[string]*termCounters),
 	}
 	m.program.Store(&compiledProgram{
 		GroupByName: make(map[string]int),
@@ -1117,18 +1093,12 @@ func (m *Manager) compileWithConfigLocked(cfg ProgramConfig, nextTableIDs map[st
 			Gated:             g.BGPEligibility,
 			DegradedWeightPct: degPct,
 		}
-		if _, ok := m.groupCnt[g.Name]; !ok {
-			m.groupCnt[g.Name] = &groupCounters{}
-		}
 
 		var elig4, w4, elig6, w6 []uint16
 		for _, ms := range g.Members {
 			id, err := m.allocMemberIDLocked(g.Name, ms)
 			if err != nil {
 				return nil, nil, err
-			}
-			if _, ok := m.memberCnt[id]; !ok {
-				m.memberCnt[id] = &memberCounters{}
 			}
 			ref := MemberRef{Group: g.Name, Member: ms.Name}
 			ov := m.adminOverrides[ref]
@@ -1318,10 +1288,6 @@ func (m *Manager) compileWithConfigLocked(cfg ProgramConfig, nextTableIDs map[st
 				GroupIndex:   gi,
 				GroupName:    term.Group,
 			})
-			tk := p.Name + "/" + term.Name
-			if _, ok := m.termCnt[tk]; !ok {
-				m.termCnt[tk] = &termCounters{}
-			}
 		}
 		prog.Policies = append(prog.Policies, cp)
 	}
@@ -1333,136 +1299,6 @@ func (m *Manager) compileWithConfigLocked(cfg ProgramConfig, nextTableIDs map[st
 	}
 
 	return prog, recycledSlots, nil
-}
-
-// SelectMember evaluates the policy for a packet/flow, updates counters, and
-// returns the chosen member ID (or DecisionUseFIB / DecisionUseDrop / DecisionFallbackFIB).
-// Uses a single eligibility trie lookup per destination.
-func (m *Manager) SelectMember(iface string, src, dst netip.Addr, proto uint8, sport, dport uint16, app string) (uint16, *compiledMember) {
-	if !src.IsValid() || !dst.IsValid() {
-		return DecisionUseFIB, nil
-	}
-	src = src.Unmap()
-	dst = dst.Unmap()
-	if src.Is4() != dst.Is4() {
-		return DecisionUseFIB, nil
-	}
-	prog := m.program.Load()
-	if prog == nil {
-		return DecisionUseFIB, nil
-	}
-	pol := prog.PolicyByIf[iface]
-	if pol == nil {
-		return DecisionUseFIB, nil
-	}
-	v6 := src.Is6()
-	hasL4 := proto == 6 || proto == 17
-
-	matchedIdx := -1
-	for i := range pol.Terms {
-		if pol.Terms[i].matches(src, dst, proto, hasL4, sport, dport, app) {
-			matchedIdx = i
-			break
-		}
-	}
-	if matchedIdx < 0 {
-		return DecisionUseFIB, nil
-	}
-	term := &pol.Terms[matchedIdx]
-	m.mu.RLock()
-	tc := m.termCnt[pol.Name+"/"+term.Name]
-	var gc *groupCounters
-	var eligView *EligView
-	if term.GroupIndex >= 0 && term.GroupIndex < len(prog.Groups) {
-		g := &prog.Groups[term.GroupIndex]
-		gc = m.groupCnt[g.Name]
-		eligView = m.eligViews[g.Table]
-	}
-	m.mu.RUnlock()
-
-	if tc != nil {
-		tc.hits.Add(1)
-	}
-	if term.GroupIndex < 0 || term.GroupIndex >= len(prog.Groups) {
-		return DecisionUseFIB, nil
-	}
-	g := &prog.Groups[term.GroupIndex]
-
-	var flowHash uint32
-	if v6 {
-		flowHash = FlowHash6(src.As16(), dst.As16(), proto, hasL4, sport, dport)
-	} else {
-		flowHash = FlowHash4(BE32Addr(src), BE32Addr(dst), proto, hasL4, sport, dport)
-	}
-
-	var chosen uint16
-	if g.Gated {
-		sel, selW := g.Sel4, g.SelW4
-		if v6 {
-			sel, selW = g.Sel6, g.SelW6
-		}
-		// Single trie lookup per routing table instead of 2*M lookups.
-		dstMask := eligView.LookupMask(dst)
-		var total uint32
-		for i, id := range sel {
-			cm := prog.MemberByID[id]
-			if cm != nil && (!cm.EligBound || (dstMask&cm.EligBit) != 0) {
-				total += uint32(selW[i])
-			}
-		}
-		if total > 0 {
-			pick := flowHash % total
-			for i, id := range sel {
-				cm := prog.MemberByID[id]
-				if cm == nil || (cm.EligBound && (dstMask&cm.EligBit) == 0) {
-					continue
-				}
-				w := uint32(selW[i])
-				if pick < w {
-					chosen = id
-					break
-				}
-				pick -= w
-			}
-		}
-	} else {
-		buckets := g.Buckets4
-		if v6 {
-			buckets = g.Buckets6
-		}
-		if len(buckets) > 0 {
-			chosen = buckets[flowHash%uint32(len(buckets))]
-		}
-	}
-
-	if chosen == 0 {
-		if g.FallbackDrop {
-			if gc != nil {
-				gc.drops.Add(1)
-			}
-			m.noMember.Add(1)
-			return DecisionUseDrop, nil
-		}
-		if gc != nil {
-			gc.fallbacks.Add(1)
-		}
-		return DecisionFallbackFIB, nil
-	}
-	if gc != nil {
-		gc.decisions.Add(1)
-	}
-	return chosen, prog.MemberByID[chosen]
-}
-
-// RecordMemberTraffic increments per-member packet/byte counters.
-func (m *Manager) RecordMemberTraffic(memberID uint16, pkts, bytes uint64) {
-	m.mu.RLock()
-	mc := m.memberCnt[memberID]
-	m.mu.RUnlock()
-	if mc != nil {
-		mc.packets.Add(pkts)
-		mc.bytes.Add(bytes)
-	}
 }
 
 func cloneAllTargets(in map[string]map[netip.Addr]uint32) map[string]map[netip.Addr]uint32 {

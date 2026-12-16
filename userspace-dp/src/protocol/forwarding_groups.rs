@@ -173,6 +173,12 @@ pub(crate) struct ForwardingGroupsStatsResponse {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub members: Vec<ForwardingGroupMemberStatsWire>,
+    #[serde(
+        default,
+        deserialize_with = "null_tolerant_vec",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub terms: Vec<ForwardingGroupTermStatsWire>,
 }
 
 /// Per-group counter snapshot.
@@ -197,4 +203,15 @@ pub(crate) struct ForwardingGroupMemberStatsWire {
     pub pkts: u64,
     #[serde(default)]
     pub bytes: u64,
+}
+
+/// Per-policy-term counter snapshot (#20273).
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub(crate) struct ForwardingGroupTermStatsWire {
+    #[serde(default)]
+    pub policy: String,
+    #[serde(default)]
+    pub term: String,
+    #[serde(default)]
+    pub hits: u64,
 }

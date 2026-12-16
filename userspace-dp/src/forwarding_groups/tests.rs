@@ -603,3 +603,95 @@ fn equal_weight_no_skew_reload_preserves_counters_and_dpi_preserves_draining() {
         "member 5 byte counter must survive program reload"
     );
 }
+
+#[test]
+fn term_hit_counters_export_and_survive_reload_20273() {
+    let engine = ForwardingGroupEngine::new();
+    let mut spec = ProgramSpec {
+        groups: vec![GroupSpec {
+            name: "wan".to_string(),
+            fallback: FallbackAction::Fib,
+            gated: false,
+            members: vec![MemberSpec {
+                id: 4,
+                name: "isp-a".to_string(),
+                next_hop: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+                egress_ifindex: 20,
+                weight: 100,
+                live: true,
+                eligible: true,
+                elig_tab: 0,
+                elig_bit: 0,
+            }],
+        }],
+        policies: vec![PolicySpec {
+            name: "lan-steer".to_string(),
+            ingress_ifindexes: vec![10],
+            terms: vec![
+                TermSpec {
+                    name: "video".to_string(),
+                    src_prefixes: vec![],
+                    dst_prefixes: vec![],
+                    protocols: vec![6],
+                    src_ports: vec![],
+                    dst_ports: vec![],
+                    app_ids: vec![77],
+                    group_index: Some(0),
+                },
+                TermSpec {
+                    name: "default".to_string(),
+                    src_prefixes: vec![],
+                    dst_prefixes: vec![],
+                    protocols: vec![],
+                    src_ports: vec![],
+                    dst_ports: vec![],
+                    app_ids: vec![],
+                    group_index: Some(0),
+                },
+            ],
+        }],
+    };
+    engine.install_program(&spec);
+
+    let mut pkt = PacketTuple {
+        ingress_ifindex: 10,
+        src_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+        dst_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
+        proto: 6,
+        src_port: 40000,
+        dst_port: 443,
+        app_id: 0,
+    };
+    // Initial flow hits default term.
+    let out1 = engine
+        .evaluate_packet(&pkt, 100, FwdDecision::UNDECIDED, false)
+        .unwrap();
+    // Late DPI settles with app_id=77 and hits video term.
+    pkt.app_id = 77;
+    let _out2 = engine
+        .evaluate_packet(&pkt, 100, out1.decision, true)
+        .unwrap();
+
+    // Reload program and evaluate one more new flow hitting default.
+    spec.groups[0].members[0].weight = 50;
+    engine.install_program(&spec);
+    pkt.app_id = 0;
+    pkt.src_port = 40001;
+    let _out3 = engine
+        .evaluate_packet(&pkt, 100, FwdDecision::UNDECIDED, false)
+        .unwrap();
+
+    let snap = engine.stats_snapshot();
+    let video = snap
+        .terms
+        .iter()
+        .find(|t| t.policy == "lan-steer" && t.term == "video")
+        .expect("video term counter must be exported");
+    let def = snap
+        .terms
+        .iter()
+        .find(|t| t.policy == "lan-steer" && t.term == "default")
+        .expect("default term counter must be exported");
+    assert_eq!(video.hits, 1, "video term hits must survive reload");
+    assert_eq!(def.hits, 2, "default term hits must accumulate across reload");
+}
