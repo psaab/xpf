@@ -1568,11 +1568,15 @@ deploy_reassert_prime_liveness() {
 	local lan="${CLUSTER_LAN_HOST:-}" target="${IPERF_TARGET4:-${IPERF_TARGET:-}}"
 	[[ "$DEPLOY_REASSERT_PRIME_LIVENESS" == "1" ]] || return 1
 	[[ -n "$lan" && -n "$target" ]] || return 1
+	# #20589: preflight remote execution so a stopped/unreachable LAN host
+	# returns 1 (fallback regime) instead of falsely reporting traffic supplied.
+	incus exec "$lan" -- true >/dev/null 2>&1 || return 1
+	local rc=0
 	incus exec "$lan" -- ping -c "$DEPLOY_REASSERT_PRIME_COUNT" -i 0.05 -W 1 "$target" \
-		>/dev/null 2>&1 || true
-	# Ping REPLIES are not required: a one-way packet still drives RX on the
-	# firewall, which is all liveness needs. What matters is that we were able
-	# to issue traffic at all.
+		>/dev/null 2>&1 || rc=$?
+	# Ping rc=0 (replies) or rc=1 (sent, no replies) both drove RX on the
+	# firewall; rc>=2 (exec/network/usage failure) did not supply traffic.
+	(( rc <= 1 )) || return 1
 	return 0
 }
 

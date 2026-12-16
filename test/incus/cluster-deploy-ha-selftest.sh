@@ -578,6 +578,89 @@ if [[ "$CASE_RC" -ne 0 ]] &&
 else
 	bad "#20255 deploy_clear_config_state failure did not trigger recovery (rc=$CASE_RC) events=$(cat "$CASE_DIR/events.log") err=$(cat "$CASE_DIR/err.log")"
 fi
+# ── #20589: deploy_reassert_prime_liveness returns 1 when LAN host incus exec fails ──
+
+run_20589_tests() {
+	local rc=0 out=""
+
+	# (5a) Stopped/unreachable LAN host (incus exec fails) -> prime returns 1, reassert uses fallback + NOT-an-HA-regression diagnosis
+	out=$(
+		exec 2>&1
+		source "$ROOT/test/incus/deploy-lib.sh"
+		info() { echo "INFO: $*"; }
+		die()  { echo "DIE: $*" >&2; exit 1; }
+		sleep() { :; }
+		CLUSTER_LAN_HOST="loss:lan-host" IPERF_TARGET4="172.16.80.200"
+		DEPLOY_REASSERT_PRIME_LIVENESS=1
+		DEPLOY_REASSERT_READ_TRIES=1 DEPLOY_REASSERT_READ_DELAY=0
+		DEPLOY_REASSERT_TRANSFER_TRIES=1 DEPLOY_REASSERT_TRANSFER_DELAY=0
+		DEPLOY_REASSERT_VERIFY_TRIES=2 DEPLOY_REASSERT_VERIFY_DELAY=0
+		incus() {
+			local inst="$2"
+			if [[ "$inst" == "loss:lan-host" ]]; then
+				echo "Error: Instance is not running" >&2
+				return 1
+			fi
+			if [[ "$*" == *"show chassis cluster status"* ]]; then
+				printf 'Redundancy group: 0 , Failover count: 0\nnode0  200  secondary  no  no  None\nnode1  100  primary  no  no  None\n'
+			fi
+			return 0
+		}
+		deploy_reassert_prime_liveness && { echo "UNEXPECTED_PRIME_ZERO"; exit 99; }
+		deploy_reassert_primary_node0 "loss:fw0" "loss:fw1"
+	) 2>&1 || rc=$?
+	if [[ "$rc" -eq 1 ]] &&
+		grep -Fq '(fallback regime)' <<<"$out" &&
+		grep -Fq 'NOT an HA regression (#7962)' <<<"$out" &&
+		! grep -Fq 'REAL dataplane/HA signal' <<<"$out"; then
+		ok "#20589 failed LAN-host incus exec returns 1 and selects fallback regime + NOT-an-HA-regression diagnosis"
+	else
+		bad "#20589 failed LAN-host exec unexpected (rc=$rc): $out"
+	fi
+
+	# (5b) Reachable LAN host, ping sent packets with 0 replies (rc=1) -> prime returns 0 (primed regime)
+	rc=0
+	(
+		source "$ROOT/test/incus/deploy-lib.sh"
+		CLUSTER_LAN_HOST="loss:lan-host" IPERF_TARGET4="172.16.80.200"
+		DEPLOY_REASSERT_PRIME_LIVENESS=1
+		incus() {
+			case "$*" in
+			*"-- true"*) return 0 ;;
+			*"-- ping "*) return 1 ;;
+			esac
+			return 0
+		}
+		deploy_reassert_prime_liveness
+	) || rc=$?
+	if [[ "$rc" -eq 0 ]]; then
+		ok "#20589 launched ping with 0 replies (rc=1) retains primed regime (returns 0)"
+	else
+		bad "#20589 launched ping rc=1 should return 0, got rc=$rc"
+	fi
+
+	# (5c) Reachable LAN host, ping exited rc=2 (unreachable/usage error) -> prime returns 1 (fallback)
+	rc=0
+	(
+		source "$ROOT/test/incus/deploy-lib.sh"
+		CLUSTER_LAN_HOST="loss:lan-host" IPERF_TARGET4="172.16.80.200"
+		DEPLOY_REASSERT_PRIME_LIVENESS=1
+		incus() {
+			case "$*" in
+			*"-- true"*) return 0 ;;
+			*"-- ping "*) return 2 ;;
+			esac
+			return 0
+		}
+		deploy_reassert_prime_liveness
+	) || rc=$?
+	if [[ "$rc" -eq 1 ]]; then
+		ok "#20589 ping error rc=2 returns 1 (fallback regime)"
+	else
+		bad "#20589 ping error rc=2 should return 1, got rc=$rc"
+	fi
+}
+run_20589_tests
 
 echo "----------------------------------------"
 echo "cluster-deploy-ha selftest: $PASS passed, $FAIL failed"
