@@ -176,15 +176,22 @@ pub(crate) fn dissect_tls(payload: &[u8]) -> Option<DissectResult> {
         return None;
     }
     let mut host = InlineHostBuf::empty();
+    let mut final_confidence = true;
     if hs_type == 0x01 {
-        if let Some(sni) = parse_tls_client_hello_sni(&hs[4..]) {
+        let body_avail = hs.len().saturating_sub(4);
+        let body = &hs[4..4 + body_avail.min(hs_len)];
+        if let Some(sni) = parse_tls_client_hello_sni(body) {
             host = sni;
+        } else if body_avail < hs_len {
+            // #19976: Truncated ClientHello without SNI yet — keep pending for
+            // bounded TCP reassembly rather than finalizing generic TLS with empty host.
+            final_confidence = false;
         }
     }
     Some(DissectResult {
         proto: L7Proto::Tls,
         host,
-        final_confidence: true,
+        final_confidence,
     })
 }
 
@@ -378,52 +385,182 @@ pub(crate) fn dissect_quic(payload: &[u8]) -> Option<DissectResult> {
         (is_v1 && pkt_type == 0) || (is_v2 && pkt_type == 1) || (is_draft && pkt_type == 0);
 
     let mut host = InlineHostBuf::empty();
+    let mut final_confidence = !is_initial;
     if is_initial {
-        if let Some(sni) = extract_quic_initial_sni(payload, version, dcid, after_cids) {
-            host = sni;
+        match extract_quic_initial_result(payload, version, dcid, after_cids) {
+            QuicInitialOutcome::CompleteWithSni(sni) => {
+                host = sni;
+                final_confidence = true;
+            }
+            QuicInitialOutcome::CompleteNoSni => {
+                final_confidence = true;
+            }
+            QuicInitialOutcome::Incomplete => {
+                // #19976: Do not finalize QUIC with empty SNI when CRYPTO is split
+                // across Initial packets, out-of-order, or incomplete.
+                final_confidence = false;
+            }
         }
     }
     Some(DissectResult {
         proto: L7Proto::Quic,
         host,
-        final_confidence: true,
+        final_confidence,
     })
 }
 
-/// Extract SNI from a QUIC Initial packet strictly via RFC 9001 v1 / RFC 9369 v2
-/// header-protection removal + AES-128-GCM decryption into a fixed stack buffer
-/// (ZERO heap allocations, NO unauthenticated cleartext SNI fallback).
-fn extract_quic_initial_sni(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuicInitialOutcome {
+    CompleteWithSni(InlineHostBuf),
+    CompleteNoSni,
+    Incomplete,
+}
+
+/// Decrypt all QUIC v1/v2 Initial packets coalesced in `payload` and invoke
+/// `on_crypto(offset, data)` for every decrypted CRYPTO (0x06) frame.
+/// Returns `true` if `payload` began with a valid QUIC Initial header.
+pub(crate) fn extract_quic_initial_crypto_frames<F>(payload: &[u8], mut on_crypto: F) -> bool
+where
+    F: FnMut(usize, &[u8]),
+{
+    let mut cursor = 0usize;
+    let mut saw_initial = false;
+    let mut coalesced = 0usize;
+    while cursor + 18 <= payload.len() && coalesced < 4 {
+        let slice = &payload[cursor..];
+        if (slice[0] & 0xC0) != 0xC0 {
+            break;
+        }
+        let version = u32::from_be_bytes([slice[1], slice[2], slice[3], slice[4]]);
+        let is_v1 = version == 0x0000_0001;
+        let is_v2 = version == 0x6b33_43cf;
+        if !is_v1 && !is_v2 {
+            break;
+        }
+        let dcid_len = slice[5] as usize;
+        if dcid_len > 20 || 6 + dcid_len + 1 > slice.len() {
+            break;
+        }
+        let dcid = &slice[6..6 + dcid_len];
+        let scid_len_pos = 6 + dcid_len;
+        let scid_len = slice[scid_len_pos] as usize;
+        if scid_len > 20 || scid_len_pos + 1 + scid_len > slice.len() {
+            break;
+        }
+        let after_cids = scid_len_pos + 1 + scid_len;
+        let pkt_type = (slice[0] & 0x30) >> 4;
+        let is_initial = (is_v1 && pkt_type == 0) || (is_v2 && pkt_type == 1);
+        if !is_initial {
+            break;
+        }
+        saw_initial = true;
+        let Some((token_len, off1)) = decode_quic_varint(slice, after_cids) else {
+            break;
+        };
+        let Some(token_end) = off1.checked_add(token_len as usize) else {
+            break;
+        };
+        if token_end >= slice.len() {
+            break;
+        }
+        let Some((pkt_len_u64, pn_offset)) = decode_quic_varint(slice, token_end) else {
+            break;
+        };
+        let pkt_len = pkt_len_u64 as usize;
+        let Some(pkt_end) = pn_offset.checked_add(pkt_len) else {
+            break;
+        };
+        if pkt_len < 20 || pkt_end > slice.len() {
+            break;
+        }
+        if pkt_len <= 1536 {
+            let _ = decrypt_quic_initial_for_crypto(
+                &slice[..pkt_end],
+                version,
+                dcid,
+                pn_offset,
+                pkt_len,
+                &mut on_crypto,
+            );
+        }
+        cursor = cursor.saturating_add(pkt_end);
+        coalesced += 1;
+    }
+    saw_initial
+}
+
+/// Extract SNI / completion status from a single QUIC Initial packet strictly via
+/// RFC 9001 v1 / RFC 9369 v2 header-protection removal + AES-128-GCM decryption
+/// into a fixed stack buffer (ZERO heap allocations, NO cleartext fallback).
+fn extract_quic_initial_result(
     payload: &[u8],
     version: u32,
     dcid: &[u8],
     after_cids: usize,
-) -> Option<InlineHostBuf> {
-    let (token_len, off1) = decode_quic_varint(payload, after_cids)?;
-    let token_end = off1.checked_add(token_len as usize)?;
+) -> QuicInitialOutcome {
+    let Some((token_len, off1)) = decode_quic_varint(payload, after_cids) else {
+        return QuicInitialOutcome::Incomplete;
+    };
+    let Some(token_end) = off1.checked_add(token_len as usize) else {
+        return QuicInitialOutcome::Incomplete;
+    };
     if token_end >= payload.len() {
-        return None;
+        return QuicInitialOutcome::Incomplete;
     }
-    let (pkt_len, pn_offset) = decode_quic_varint(payload, token_end)?;
+    let Some((pkt_len, pn_offset)) = decode_quic_varint(payload, token_end) else {
+        return QuicInitialOutcome::Incomplete;
+    };
     let pkt_len = pkt_len as usize;
-    let pkt_end = pn_offset.checked_add(pkt_len)?;
+    let Some(pkt_end) = pn_offset.checked_add(pkt_len) else {
+        return QuicInitialOutcome::Incomplete;
+    };
     if pkt_len < 20 || pkt_end > payload.len() {
-        return None;
+        return QuicInitialOutcome::Incomplete;
     }
     // Attempt RFC 9001/9369 decryption on stack (cap 1536 bytes per Initial datagram).
     if (version == 0x0000_0001 || version == 0x6b33_43cf) && pkt_len <= 1536 {
-        return decrypt_quic_initial_and_parse_sni(payload, version, dcid, pn_offset, pkt_len);
+        let mut outcome = QuicInitialOutcome::Incomplete;
+        let _ = decrypt_quic_initial_for_crypto(
+            &payload[..pkt_end],
+            version,
+            dcid,
+            pn_offset,
+            pkt_len,
+            &mut |offset, crypto| {
+                if offset == 0 && matches!(outcome, QuicInitialOutcome::Incomplete) {
+                    if crypto.len() >= 4 && crypto[0] == 0x01 {
+                        let hs_len = ((crypto[1] as usize) << 16)
+                            | ((crypto[2] as usize) << 8)
+                            | (crypto[3] as usize);
+                        if (34..=65535).contains(&hs_len) {
+                            let body_avail = crypto.len() - 4;
+                            let body = &crypto[4..4 + body_avail.min(hs_len)];
+                            if let Some(sni) = parse_tls_client_hello_sni(body) {
+                                outcome = QuicInitialOutcome::CompleteWithSni(sni);
+                            } else if body_avail >= hs_len {
+                                outcome = QuicInitialOutcome::CompleteNoSni;
+                            }
+                        }
+                    }
+                }
+            },
+        );
+        return outcome;
     }
-    None
+    QuicInitialOutcome::Incomplete
 }
 
-fn decrypt_quic_initial_and_parse_sni(
+fn decrypt_quic_initial_for_crypto<F>(
     payload: &[u8],
     version: u32,
     dcid: &[u8],
     pn_offset: usize,
     pkt_len: usize,
-) -> Option<InlineHostBuf> {
+    on_crypto: &mut F,
+) -> Option<()>
+where
+    F: FnMut(usize, &[u8]),
+{
     // RFC 9001 §5.2 (v1) and RFC 9369 §5.1 (v2) initial salts.
     const SALT_V1: [u8; 20] = [
         0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c,
@@ -504,7 +641,8 @@ fn decrypt_quic_initial_and_parse_sni(
             &mut pt_buf[..ct_len],
         )
         .ok()?;
-    parse_quic_crypto_frames_for_sni(plaintext)
+    walk_quic_crypto_frames(plaintext, on_crypto);
+    Some(())
 }
 
 /// Custom HKDF output length wrapper for stack-only TLS 1.3 / QUIC label expansion.
@@ -536,8 +674,11 @@ fn hkdf_expand_label(prk: &hkdf::Prk, label: &[u8], out: &mut [u8]) -> Option<()
     okm.fill(out).ok()
 }
 
-/// Walk decrypted QUIC Initial frames looking for CRYPTO (0x06) carrying TLS ClientHello.
-fn parse_quic_crypto_frames_for_sni(frames: &[u8]) -> Option<InlineHostBuf> {
+/// Walk decrypted QUIC Initial frames emitting every CRYPTO (0x06) `(offset, data)` slice.
+fn walk_quic_crypto_frames<F>(frames: &[u8], on_crypto: &mut F)
+where
+    F: FnMut(usize, &[u8]),
+{
     let mut pos = 0usize;
     let mut steps = 0usize;
     while pos < frames.len() && steps < 64 {
@@ -558,26 +699,32 @@ fn parse_quic_crypto_frames_for_sni(frames: &[u8]) -> Option<InlineHostBuf> {
             0x02 | 0x03 => {
                 // ACK (0x02) / ACK_ECN (0x03) frame (RFC 9000 §19.3).
                 let has_ecn = frames[pos] == 0x03;
-                pos = skip_quic_ack_frame(frames, pos + 1, has_ecn)?;
+                let Some(next) = skip_quic_ack_frame(frames, pos + 1, has_ecn) else {
+                    break;
+                };
+                pos = next;
             }
             0x06 => {
                 // CRYPTO frame: type(1) + offset(varint) + length(varint) + data
-                let (_offset, p1) = decode_quic_varint(frames, pos + 1)?;
-                let (clen, p2) = decode_quic_varint(frames, p1)?;
+                let Some((offset, p1)) = decode_quic_varint(frames, pos + 1) else {
+                    break;
+                };
+                let Some((clen, p2)) = decode_quic_varint(frames, p1) else {
+                    break;
+                };
                 let clen = clen as usize;
-                let end = p2.checked_add(clen)?.min(frames.len());
-                let crypto = &frames[p2..end];
-                if crypto.len() >= 4 && crypto[0] == 0x01 {
-                    if let Some(sni) = parse_tls_client_hello_sni(&crypto[4..]) {
-                        return Some(sni);
-                    }
+                let Some(end_raw) = p2.checked_add(clen) else {
+                    break;
+                };
+                let end = end_raw.min(frames.len());
+                if let Ok(off_usize) = usize::try_from(offset) {
+                    on_crypto(off_usize, &frames[p2..end]);
                 }
                 pos = end;
             }
             _ => break,
         }
     }
-    None
 }
 
 fn skip_quic_ack_frame(frames: &[u8], start: usize, has_ecn: bool) -> Option<usize> {

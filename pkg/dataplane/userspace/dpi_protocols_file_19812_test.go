@@ -56,3 +56,36 @@ func TestBuildDPIConfigSnapshotProtocolsFile_19812(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildDPIConfigSnapshotRejectsInvalidHostPatterns_20269(t *testing.T) {
+	cfg := &config.Config{
+		Services: config.ServicesConfig{
+			ApplicationIdentification: true,
+			AppID: &config.AppIDConfig{
+				CustomApps: map[string]*config.AppIDCustomApp{
+					"bad-host-only": {
+						Protocol:        "tcp",
+						DestinationPort: 80,
+						Hostnames:       []string{"**", "*."},
+					},
+					"bad-sni-only": {
+						Protocol:        "tcp",
+						DestinationPort: 443,
+						SNIs:            []string{"*.*.example.com", "foo*bar.com"},
+					},
+					"good-host": {
+						Protocol:  "tcp",
+						Hostnames: []string{"*.valid.example"},
+					},
+				},
+			},
+		},
+	}
+	snap := buildDPIConfigSnapshot(cfg)
+	if snap == nil {
+		t.Fatalf("expected non-nil snapshot")
+	}
+	if len(snap.CustomSignatures) != 1 || snap.CustomSignatures[0].Name != "good-host" {
+		t.Fatalf("expected only good-host to be emitted, got %+v", snap.CustomSignatures)
+	}
+}

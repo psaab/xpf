@@ -55,12 +55,21 @@ func buildDPIConfigSnapshot(cfg *config.Config) *DpiConfigSnapshot {
 			if c.App == nil {
 				continue
 			}
+			validHosts := filterValidDPIHostPatterns(c.Name, "hostname", c.App.Hostnames)
+			validSNIs := filterValidDPIHostPatterns(c.Name, "sni", c.App.SNIs)
+			if (len(c.App.Hostnames) > 0 && len(validHosts) == 0) ||
+				(len(c.App.SNIs) > 0 && len(validSNIs) == 0) {
+				slog.Warn("dpi: skipping custom application with no valid hostname/sni patterns",
+					"app", c.Name,
+				)
+				continue
+			}
 			sig := DpiCustomSignatureSnapshot{
 				AppID:            c.AppID,
 				Name:             c.Name,
 				Category:         c.App.Category,
-				Hostnames:        append([]string(nil), c.App.Hostnames...),
-				SNIPatterns:      append([]string(nil), c.App.SNIs...),
+				Hostnames:        validHosts,
+				SNIPatterns:      validSNIs,
 				PayloadPrefixHex: c.App.PayloadPrefix,
 			}
 			switch strings.ToLower(strings.TrimSpace(c.App.Protocol)) {
@@ -142,6 +151,26 @@ func buildDPIConfigSnapshot(cfg *config.Config) *DpiConfigSnapshot {
 		}
 	}
 	return snap
+}
+
+func filterValidDPIHostPatterns(appName, field string, patterns []string) []string {
+	if len(patterns) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(patterns))
+	for _, pat := range patterns {
+		if err := appid.ValidateHostPattern(pat); err != nil {
+			slog.Warn("dpi: skipping invalid host pattern unsupported by dataplane",
+				"app", appName,
+				"field", field,
+				"pattern", pat,
+				"err", err,
+			)
+			continue
+		}
+		out = append(out, pat)
+	}
+	return out
 }
 
 // ToAppIDStats converts the wire DpiStatusSnapshot reported by the Rust helper

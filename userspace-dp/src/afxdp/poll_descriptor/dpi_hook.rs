@@ -756,4 +756,530 @@ mod dpi_tests_reverse_pbr {
         );
         assert_eq!((tbl_domain, tbl_check), crate::session::install_table_identity("blue"));
     }
+
+    fn build_ipv4_tcp_eth_frame(
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        src_port: u16,
+        dst_port: u16,
+        tcp_flags: u8,
+        payload: &[u8],
+    ) -> (Vec<u8>, UserspaceDpMeta) {
+        let total_len = (20 + 20 + payload.len()) as u16;
+        let mut frame = Vec::with_capacity(14 + total_len as usize);
+        frame.extend_from_slice(&[0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01]);
+        frame.extend_from_slice(&[0x02, 0x11, 0x22, 0x33, 0x44, 0x01]);
+        frame.extend_from_slice(&0x0800u16.to_be_bytes());
+        // IPv4 header
+        frame.extend_from_slice(&[0x45, 0x00]);
+        frame.extend_from_slice(&total_len.to_be_bytes());
+        frame.extend_from_slice(&[0x00, 0x01, 0x40, 0x00, 64, PROTO_TCP, 0x00, 0x00]);
+        frame.extend_from_slice(&src_ip.octets());
+        frame.extend_from_slice(&dst_ip.octets());
+        // TCP header (20 bytes)
+        frame.extend_from_slice(&src_port.to_be_bytes());
+        frame.extend_from_slice(&dst_port.to_be_bytes());
+        frame.extend_from_slice(&1u32.to_be_bytes());
+        frame.extend_from_slice(&1u32.to_be_bytes());
+        frame.push(0x50); // data offset = 20 bytes
+        frame.push(tcp_flags);
+        frame.extend_from_slice(&65535u16.to_be_bytes());
+        frame.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+        frame.extend_from_slice(payload);
+
+        let meta = UserspaceDpMeta {
+            addr_family: libc::AF_INET as u8,
+            protocol: PROTO_TCP,
+            l3_offset: 14,
+            l4_offset: 34,
+            ..Default::default()
+        };
+        (frame, meta)
+    }
+
+    fn build_tls_client_hello_20426(sni: &str) -> Vec<u8> {
+        let sni_bytes = sni.as_bytes();
+        let sni_entry_len = 1 + 2 + sni_bytes.len();
+        let sni_ext_len = 2 + sni_entry_len;
+        let exts_total = 4 + sni_ext_len;
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0x22; 32]);
+        body.push(0);
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&[0x13, 0x01]);
+        body.push(1);
+        body.push(0);
+        body.extend_from_slice(&(exts_total as u16).to_be_bytes());
+        body.extend_from_slice(&0x0000u16.to_be_bytes());
+        body.extend_from_slice(&(sni_ext_len as u16).to_be_bytes());
+        body.extend_from_slice(&(sni_entry_len as u16).to_be_bytes());
+        body.push(0x00);
+        body.extend_from_slice(&(sni_bytes.len() as u16).to_be_bytes());
+        body.extend_from_slice(sni_bytes);
+
+        let hs_len = body.len();
+        let mut hs = Vec::with_capacity(4 + hs_len);
+        hs.push(0x01);
+        hs.push(((hs_len >> 16) & 0xff) as u8);
+        hs.push(((hs_len >> 8) & 0xff) as u8);
+        hs.push((hs_len & 0xff) as u8);
+        hs.extend_from_slice(&body);
+
+        let mut rec = Vec::with_capacity(5 + hs.len());
+        rec.push(0x16);
+        rec.extend_from_slice(&[0x03, 0x01]);
+        rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&hs);
+        rec
+    }
+
+    /// #20426: Drives the ACTUAL production HA seeding + materialization +
+    /// `inspect_session_packet_dpi` chain:
+    /// `SessionDomain::upsert_synced_session` -> `record_synced_dpi_app_id` ->
+    /// `materialize_current_shared_under_permit` -> `inspect_session_packet_dpi`.
+    /// Removing `materialize.rs:811-814` immediately fails this test.
+    #[test]
+    fn dpi_ha_sync_record_materialize_and_midstream_bypass_20426() {
+        use crate::afxdp::SyncedSessionEntry;
+        use crate::afxdp::bpf_map::global_tuple_gate;
+        use crate::afxdp::coordinator::Coordinator;
+        use crate::afxdp::session_glue::{
+            CapturedIncarnation, MaterializeInstall, MaterializeOutcome,
+            materialize_current_shared_under_permit,
+        };
+        use crate::protocol::DpiConfigSnapshot;
+        use crate::session::reverse_session_key;
+
+        let mut snap = crate::afxdp::test_fixtures::policy_deny_snapshot();
+        snap.dpi_config = Some(DpiConfigSnapshot {
+            enabled: true,
+            ..Default::default()
+        });
+        let forwarding = crate::afxdp::forwarding_build::build_forwarding_state(&snap);
+        assert!(forwarding.has_dpi);
+        let tls_app_id = forwarding.dpi_catalog.app_id_for_proto(crate::dpi::L7Proto::Tls);
+        assert_ne!(tls_app_id, 0);
+
+        let coordinator = Coordinator::new();
+        let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
+        let ha_state = std::collections::BTreeMap::new();
+
+        let client_ip = Ipv4Addr::new(10, 0, 1, 20);
+        let server_ip = Ipv4Addr::new(198, 51, 100, 44);
+        let mk_entry = |sport: u16, sid: u64| {
+            let key = SessionKey {
+                addr_family: libc::AF_INET as u8,
+                protocol: PROTO_TCP,
+                src_ip: IpAddr::V4(client_ip),
+                dst_ip: IpAddr::V4(server_ip),
+                src_port: sport,
+                dst_port: 443,
+                discriminator: Default::default(),
+                routing_domain: 0,
+            };
+            let decision = SessionDecision {
+                resolution: ForwardingResolution {
+                    disposition: ForwardingDisposition::ForwardCandidate,
+                    local_ifindex: 0,
+                    egress_ifindex: 12,
+                    tx_ifindex: 12,
+                    tunnel_endpoint_id: 0,
+                    next_hop: None,
+                    neighbor_mac: None,
+                    src_mac: None,
+                    tx_vlan_id: 0,
+                    source_ifindex: 0,
+                    route_mtu: 0,
+                    transport_route_mtu: 0,
+                    outer_egress_ifindex: 0,
+                },
+                nat: crate::nat::NatDecision::default(),
+                install_table_domain: 0,
+                install_table_check: 0,
+            };
+            let metadata = SessionMetadata {
+                peer_egress_ifindex: None,
+                forward_wire_alias_origin: false,
+                ingress_zone: 1,
+                egress_zone: 2,
+                ingress_zone_check: 0,
+                egress_zone_check: 0,
+                ingress_ifindex: 0,
+                ingress_vlan_id: 0,
+                forward_ingress_vlan_id: None,
+                owner_rg_id: 1,
+                fabric_ingress: false,
+                is_reverse: false,
+                nat64_reverse: None,
+                log_session_init: false,
+                log_session_close: false,
+                policy_id: 0,
+                inactivity_timeout_ns: None,
+                policy_counter_idx: 0,
+                policy_counter: None,
+                nat_scope_ifindex: None,
+            };
+            SyncedSessionEntry {
+                key,
+                decision,
+                metadata,
+                source_nat_static: None,
+                leak_incarnation: 0,
+                origin: SessionOrigin::SyncImport,
+                protocol: PROTO_TCP,
+                tcp_flags: 0x10,
+                generation: 1,
+                session_id: sid,
+                tcp_close_class: 0,
+                tcp_handshake_state: 0,
+                rev_packets: 0,
+                fwd_packets: 0,
+                sibling_last_seen_ns: 0,
+                last_served_ns: 0,
+                pptp_call_ids: 0,
+                persistent_lease_hold: None,
+                created_ns: 0,
+                last_activity_ns: 0,
+                first_held_ns: 0,
+                expires_after_ns: 0,
+                seen_rg_epoch: 0,
+                materialized_workers: 0,
+            }
+        };
+
+        // 1. Seeded synced session: upsert + record_synced_dpi_app_id -> materialize -> bypass.
+        let seeded_entry = mk_entry(54001, 20426_01);
+        assert_eq!(
+            coordinator
+                .session_domain
+                .upsert_synced_session(seeded_entry.clone()),
+            crate::afxdp::SyncedImportOutcome::Applied
+        );
+        coordinator
+            .session_domain
+            .record_synced_dpi_app_id(&seeded_entry.key, tls_app_id);
+
+        let mut sessions = SessionTable::new();
+        let comp = reverse_session_key(&seeded_entry.key, seeded_entry.decision.nat);
+        let permits = global_tuple_gate()
+            .try_acquire_installs([seeded_entry.key.clone(), comp])
+            .expect("pair unleased");
+        let (mat_outcome, _) = materialize_current_shared_under_permit(
+            &mut sessions,
+            &coordinator.session_domain.sessions.synced,
+            &forwarding,
+            &seeded_entry.key,
+            Some(CapturedIncarnation::of(&seeded_entry)),
+            None,
+            MaterializeInstall {
+                now_ns: 1_000_000_000,
+                tcp_flags: 0x10,
+                fabric_adopted: false,
+                worker_id: 0,
+            },
+            &permits,
+        );
+        drop(permits);
+        assert!(matches!(mat_outcome, MaterializeOutcome::Installed(_)));
+        assert_eq!(
+            sessions.dpi_state_for(&seeded_entry.key),
+            (tls_app_id, true, false),
+            "materialization must adopt HA-synced app_id onto SessionEntry"
+        );
+
+        let midstream_tls = [0x17, 0x03, 0x03, 0x00, 0x20, 0xaa, 0xbb, 0xcc, 0xdd];
+        let (frame, meta) =
+            build_ipv4_tcp_eth_frame(client_ip, server_ip, 54001, 443, 0x18, &midstream_tls);
+        let flow = SessionFlow {
+            src_ip: IpAddr::V4(client_ip),
+            dst_ip: IpAddr::V4(server_ip),
+            forward_key: seeded_entry.key.clone(),
+        };
+        let disp = inspect_session_packet_dpi(
+            &mut sessions,
+            &forwarding,
+            &dynamic_neighbors,
+            &ha_state,
+            -1,
+            -1,
+            &seeded_entry.key,
+            &flow,
+            seeded_entry.decision,
+            &seeded_entry.metadata,
+            seeded_entry.session_id,
+            &frame,
+            meta,
+            2_000_000_000,
+            2,
+            false,
+        );
+        assert!(matches!(disp, DpiHookDisposition::Continue { .. }));
+        assert_eq!(
+            sessions.dpi.stats.packets_inspected, 0,
+            "HA-seeded mid-stream TLS packet must bypass DPI inspection completely"
+        );
+        assert_eq!(sessions.dpi.stats.flows_bypassed_finalized, 1);
+
+        // 2. Negative control: unseeded synced session MUST inspect mid-stream payload.
+        let unseeded_entry = mk_entry(54002, 20426_02);
+        assert_eq!(
+            coordinator
+                .session_domain
+                .upsert_synced_session(unseeded_entry.clone()),
+            crate::afxdp::SyncedImportOutcome::Applied
+        );
+        let comp2 = reverse_session_key(&unseeded_entry.key, unseeded_entry.decision.nat);
+        let permits2 = global_tuple_gate()
+            .try_acquire_installs([unseeded_entry.key.clone(), comp2])
+            .expect("pair2 unleased");
+        let (mat2, _) = materialize_current_shared_under_permit(
+            &mut sessions,
+            &coordinator.session_domain.sessions.synced,
+            &forwarding,
+            &unseeded_entry.key,
+            Some(CapturedIncarnation::of(&unseeded_entry)),
+            None,
+            MaterializeInstall {
+                now_ns: 1_000_000_000,
+                tcp_flags: 0x10,
+                fabric_adopted: false,
+                worker_id: 0,
+            },
+            &permits2,
+        );
+        drop(permits2);
+        assert!(matches!(mat2, MaterializeOutcome::Installed(_)));
+        assert_eq!(sessions.dpi_state_for(&unseeded_entry.key), (0, false, false));
+
+        let (frame2, meta2) =
+            build_ipv4_tcp_eth_frame(client_ip, server_ip, 54002, 443, 0x18, &midstream_tls);
+        let flow2 = SessionFlow {
+            src_ip: IpAddr::V4(client_ip),
+            dst_ip: IpAddr::V4(server_ip),
+            forward_key: unseeded_entry.key.clone(),
+        };
+        let disp2 = inspect_session_packet_dpi(
+            &mut sessions,
+            &forwarding,
+            &dynamic_neighbors,
+            &ha_state,
+            -1,
+            -1,
+            &unseeded_entry.key,
+            &flow2,
+            unseeded_entry.decision,
+            &unseeded_entry.metadata,
+            unseeded_entry.session_id,
+            &frame2,
+            meta2,
+            2_000_000_000,
+            2,
+            false,
+        );
+        assert_eq!(disp2, DpiHookDisposition::Pending);
+        assert_eq!(sessions.dpi.stats.packets_inspected, 1);
+    }
+
+    /// #20426: Drives `inspect_session_packet_dpi` directly through live
+    /// late-binding `Deny`, `Reject`, `Continue`, and `pending-action deny` arms.
+    /// Turning `LateBindingAction::Deny`/`Reject` into `Continue` fails immediately.
+    #[test]
+    fn dpi_hook_live_late_binding_deny_reject_and_pending_enforcement_20426() {
+        use crate::protocol::{
+            DpiConfigSnapshot, DpiCustomSignatureSnapshot, PolicyRuleSnapshot,
+        };
+
+        let mut snap = crate::afxdp::test_fixtures::policy_deny_snapshot();
+        snap.dpi_config = Some(DpiConfigSnapshot {
+            enabled: true,
+            pending_action: "permit".into(),
+            custom_signatures: vec![
+                DpiCustomSignatureSnapshot {
+                    app_id: 60251,
+                    name: "blocked-sni".into(),
+                    category: "blocked".into(),
+                    sni_patterns: vec!["blocked.example.com".into()],
+                    ..Default::default()
+                },
+                DpiCustomSignatureSnapshot {
+                    app_id: 60252,
+                    name: "rejected-sni".into(),
+                    category: "blocked".into(),
+                    sni_patterns: vec!["rejected.example.com".into()],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        snap.policies = vec![
+            PolicyRuleSnapshot {
+                name: "deny-blocked".into(),
+                from_zone: "lan".into(),
+                to_zone: "wan".into(),
+                action: "deny".into(),
+                dynamic_applications: vec!["blocked-sni".into()],
+                ..Default::default()
+            },
+            PolicyRuleSnapshot {
+                name: "reject-rejected".into(),
+                from_zone: "lan".into(),
+                to_zone: "wan".into(),
+                action: "reject".into(),
+                dynamic_applications: vec!["rejected-sni".into()],
+                ..Default::default()
+            },
+            PolicyRuleSnapshot {
+                name: "permit-rest".into(),
+                from_zone: "lan".into(),
+                to_zone: "wan".into(),
+                action: "permit".into(),
+                ..Default::default()
+            },
+        ];
+
+        let forwarding = crate::afxdp::forwarding_build::build_forwarding_state(&snap);
+        let dynamic_neighbors = Arc::new(ShardedNeighborMap::default());
+        let ha_state = std::collections::BTreeMap::new();
+        let mut sessions = SessionTable::new();
+
+        let client_ip = Ipv4Addr::new(10, 0, 1, 30);
+        let server_ip = Ipv4Addr::new(198, 51, 100, 44);
+        let decision = SessionDecision {
+            resolution: ForwardingResolution {
+                disposition: ForwardingDisposition::ForwardCandidate,
+                local_ifindex: 0,
+                egress_ifindex: 12,
+                tx_ifindex: 12,
+                tunnel_endpoint_id: 0,
+                next_hop: None,
+                neighbor_mac: None,
+                src_mac: None,
+                tx_vlan_id: 0,
+                source_ifindex: 0,
+                route_mtu: 0,
+                transport_route_mtu: 0,
+                outer_egress_ifindex: 0,
+            },
+            nat: crate::nat::NatDecision::default(),
+            install_table_domain: 0,
+            install_table_check: 0,
+        };
+        let meta_sess = SessionMetadata {
+            peer_egress_ifindex: None,
+            forward_wire_alias_origin: false,
+            ingress_zone: 1,
+            egress_zone: 2,
+            ingress_zone_check: 0,
+            egress_zone_check: 0,
+            ingress_ifindex: 0,
+            ingress_vlan_id: 0,
+            forward_ingress_vlan_id: None,
+            owner_rg_id: 0,
+            fabric_ingress: false,
+            is_reverse: false,
+            nat64_reverse: None,
+            log_session_init: false,
+            log_session_close: false,
+            policy_id: 0,
+            inactivity_timeout_ns: None,
+            policy_counter_idx: 2,
+            policy_counter: None,
+            nat_scope_ifindex: None,
+        };
+
+        let run_sni = |sessions: &mut SessionTable, sport: u16, sid: u64, sni: &str| {
+            let key = SessionKey {
+                addr_family: libc::AF_INET as u8,
+                protocol: PROTO_TCP,
+                src_ip: IpAddr::V4(client_ip),
+                dst_ip: IpAddr::V4(server_ip),
+                src_port: sport,
+                dst_port: 443,
+                discriminator: Default::default(),
+                routing_domain: 0,
+            };
+            assert!(sessions.install_with_protocol_with_origin(
+                key.clone(),
+                decision,
+                meta_sess.clone(),
+                SessionOrigin::ForwardFlow,
+                1_000_000_000,
+                PROTO_TCP,
+                0x02,
+            ));
+            let ch = build_tls_client_hello_20426(sni);
+            let (frame, pkt_meta) =
+                build_ipv4_tcp_eth_frame(client_ip, server_ip, sport, 443, 0x18, &ch);
+            let flow = SessionFlow {
+                src_ip: IpAddr::V4(client_ip),
+                dst_ip: IpAddr::V4(server_ip),
+                forward_key: key.clone(),
+            };
+            let disp = inspect_session_packet_dpi(
+                sessions,
+                &forwarding,
+                &dynamic_neighbors,
+                &ha_state,
+                -1,
+                -1,
+                &key,
+                &flow,
+                decision,
+                &meta_sess,
+                sid,
+                &frame,
+                pkt_meta,
+                2_000_000_000,
+                2,
+                true,
+            );
+            (key, flow, disp)
+        };
+
+        // 1. Late-binding Deny arm.
+        let (_, _, disp_deny) = run_sni(&mut sessions, 55001, 20426_11, "blocked.example.com");
+        assert!(
+            matches!(disp_deny, DpiHookDisposition::Deny { app_id: 60251, .. }),
+            "expected DpiHookDisposition::Deny for blocked-sni, got {disp_deny:?}"
+        );
+        assert_eq!(sessions.dpi.stats.late_binding_denies, 1);
+
+        // 2. Late-binding Reject arm.
+        let (_, _, disp_reject) = run_sni(&mut sessions, 55002, 20426_12, "rejected.example.com");
+        assert!(
+            matches!(disp_reject, DpiHookDisposition::Reject { app_id: 60252, .. }),
+            "expected DpiHookDisposition::Reject for rejected-sni, got {disp_reject:?}"
+        );
+        assert_eq!(sessions.dpi.stats.late_binding_rejects, 1);
+
+        // 3. Allowed SNI finalizes Continue and subsequent packets bypass DPI.
+        let (ok_key, ok_flow, disp_ok) =
+            run_sni(&mut sessions, 55003, 20426_13, "allowed.example.com");
+        assert!(matches!(disp_ok, DpiHookDisposition::Continue { .. }));
+        let before_pkts = sessions.dpi.stats.packets_inspected;
+        let (mid_frame, mid_meta) =
+            build_ipv4_tcp_eth_frame(client_ip, server_ip, 55003, 443, 0x18, &[0x17, 0x03, 0x03]);
+        let disp_bypass = inspect_session_packet_dpi(
+            &mut sessions,
+            &forwarding,
+            &dynamic_neighbors,
+            &ha_state,
+            -1,
+            -1,
+            &ok_key,
+            &ok_flow,
+            decision,
+            &meta_sess,
+            20426_13,
+            &mid_frame,
+            mid_meta,
+            3_000_000_000,
+            3,
+            false,
+        );
+        assert!(matches!(disp_bypass, DpiHookDisposition::Continue { .. }));
+        assert_eq!(sessions.dpi.stats.packets_inspected, before_pkts);
+        assert_eq!(sessions.dpi.stats.flows_bypassed_finalized, 1);
+    }
 }

@@ -75,7 +75,7 @@ func LoadProtocolsFile(path string) ([]ProtocolsFileRule, error) {
 }
 
 // ParseProtocolsFile parses an nDPI-compatible custom protocols file string into
-// validated ProtocolsFileRule entries matching userspace-dp/src/dpi/protocols_file.rs.
+// validated ProtocolsFileRule entries matching Rust HostPattern::parse (#20269).
 func ParseProtocolsFile(content string) ([]ProtocolsFileRule, error) {
 	if len(content) > MaxProtocolsFileBytes {
 		return nil, fmt.Errorf("protocols-file exceeds maximum size (%d > %d bytes)", len(content), MaxProtocolsFileBytes)
@@ -184,11 +184,17 @@ func parseProtocolsFileAtom(atom, appName string, appID config.AssignedAppID, ca
 		if err != nil {
 			return ProtocolsFileRule{}, err
 		}
+		if err := ValidateHostPattern(pat); err != nil {
+			return ProtocolsFileRule{}, fmt.Errorf("invalid host pattern %q: %w", pat, err)
+		}
 		rule.Hostnames = []string{pat}
 	case "sni":
 		pat, err := unquoteProtocolsVal(val)
 		if err != nil {
 			return ProtocolsFileRule{}, err
+		}
+		if err := ValidateHostPattern(pat); err != nil {
+			return ProtocolsFileRule{}, fmt.Errorf("invalid sni pattern %q: %w", pat, err)
 		}
 		rule.SNIPatterns = []string{pat}
 	case "ip", "cidr":
@@ -273,6 +279,42 @@ func validateIPOrCIDR(spec string) error {
 	}
 	if _, err := netip.ParseAddr(spec); err != nil {
 		return fmt.Errorf("invalid IP %q: %w", spec, err)
+	}
+	return nil
+}
+
+// ValidateHostPattern enforces the exact hostname/SNI pattern grammar accepted
+// by Rust `HostPattern::parse` in `userspace-dp/src/dpi/catalog.rs` (#20269),
+// preventing Go from accepting inert patterns (such as "**", "*.", or ".") that
+// the dataplane would silently drop.
+func ValidateHostPattern(raw string) error {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), ".")
+	if len(trimmed) == 0 || len(trimmed) > 255 || trimmed == "*" {
+		return fmt.Errorf("empty or wildcard-only host pattern")
+	}
+	if strings.HasPrefix(trimmed, "*") && strings.HasSuffix(trimmed, "*") {
+		inner := strings.TrimSpace(trimmed[1 : len(trimmed)-1])
+		if len(inner) == 0 || strings.Contains(inner, "*") {
+			return fmt.Errorf("invalid substring host pattern")
+		}
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "*.") {
+		rest := strings.TrimLeft(trimmed[2:], ".")
+		if len(rest) == 0 || strings.Contains(rest, "*") {
+			return fmt.Errorf("invalid suffix host pattern")
+		}
+		return nil
+	}
+	if strings.HasPrefix(trimmed, ".") {
+		rest := trimmed[1:]
+		if len(rest) == 0 || strings.Contains(rest, "*") {
+			return fmt.Errorf("invalid leading-dot suffix host pattern")
+		}
+		return nil
+	}
+	if strings.Contains(trimmed, "*") {
+		return fmt.Errorf("unexpected wildcard in exact host pattern")
 	}
 	return nil
 }

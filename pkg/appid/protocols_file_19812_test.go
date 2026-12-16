@@ -130,10 +130,38 @@ func TestParseProtocolsFileValidation_19812(t *testing.T) {
 		"bogus:123@UnknownKind",
 		"tcp:80@bad name!",
 		`host:"unterminated@Quote`,
+		`host:"**"@WildcardOnly`,
+		`host:"*."@EmptySuffix`,
+		`host:"."@DotOnly`,
+		`host:"*"@SingleStar`,
+		`host:"foo*bar"@MidStar`,
+		`sni:"**"@WildcardSNI`,
+		`sni:"* *"@BlankSubstr`,
 	}
 	for _, bad := range badInputs {
 		if _, err := ParseProtocolsFile(bad); err == nil {
 			t.Errorf("ParseProtocolsFile(%q) unexpectedly succeeded", bad)
+		}
+	}
+}
+
+func TestValidateHostPatternParity_20269(t *testing.T) {
+	for _, valid := range []string{
+		"example.com",
+		"*.example.com",
+		".example.com",
+		"*cdn-edge*",
+		"api.partner.example.",
+	} {
+		if err := ValidateHostPattern(valid); err != nil {
+			t.Errorf("ValidateHostPattern(%q) failed: %v", valid, err)
+		}
+	}
+	for _, invalid := range []string{
+		"", "   ", ".", "...", "*", "**", "* *", "*.", "*...", "foo*bar", "*a*b*",
+	} {
+		if err := ValidateHostPattern(invalid); err == nil {
+			t.Errorf("ValidateHostPattern(%q) unexpectedly succeeded", invalid)
 		}
 	}
 }

@@ -9,10 +9,18 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use super::dissectors::{DissectResult, extract_quic_initial_crypto_frames};
+use super::reassembly::{
+    HandshakeReasmPool, NO_REASM_SLOT, ReasmMode, TlsStreamOutcome, dissect_quic_crypto_stream,
+    dissect_tls_stream, is_tls_record_prefix,
+};
 use super::{
     DpiCatalog, DpiClassificationState, DpiVerdict, DpiWorkerStats, InlineHostBuf, L7Proto,
     inspect_l4_payload,
 };
+
+const PROTO_TCP: u8 = 6;
+const PROTO_UDP: u8 = 17;
 
 /// Cold-path (~1 Hz) per-worker DPI telemetry hub read by `Coordinator::dpi_status`.
 /// Never touched on the packet fast path; workers publish a copy of their local
@@ -54,15 +62,22 @@ pub(crate) const DEFAULT_DPI_WORKER_SLOTS: usize = 4096;
 const MAX_PROBE_DIST: usize = 8;
 
 /// Compact per-flow DPI state stored inline in the owning worker's slab.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 struct DpiFlowSlot {
     /// Session identifier (`0` = empty slot).
     session_id: u64,
     /// Monotonic touch sequence for LRU-style slot reclamation within a probe bucket.
     last_touch: u64,
     bytes_inspected: u32,
+    reasm_gen: u32,
     app_id: u16,
     category_id: u16,
+    /// Bounded count of payload-less packets observed before finalization (#19979).
+    /// Tracked separately so bare TCP SYN/ACK/window-update packets never consume
+    /// the L7 dissection `packets_inspected` budget.
+    empty_packets_seen: u16,
+    /// Index into `DpiWorkerState::reasm` (`NO_REASM_SLOT` = none, #19976).
+    reasm_idx: u16,
     packets_inspected: u8,
     state: DpiClassificationState,
     proto: L7Proto,
@@ -70,6 +85,26 @@ struct DpiFlowSlot {
     /// for a `dynamic-application` / `application-category` policy.
     pending_appid: bool,
     host: InlineHostBuf,
+}
+
+impl Default for DpiFlowSlot {
+    fn default() -> Self {
+        Self {
+            session_id: 0,
+            last_touch: 0,
+            bytes_inspected: 0,
+            reasm_gen: 0,
+            app_id: 0,
+            category_id: 0,
+            empty_packets_seen: 0,
+            reasm_idx: NO_REASM_SLOT,
+            packets_inspected: 0,
+            state: DpiClassificationState::None,
+            proto: L7Proto::Unknown,
+            pending_appid: false,
+            host: InlineHostBuf::empty(),
+        }
+    }
 }
 
 /// Outcome returned by [`DpiWorkerState::inspect_packet`] on the fast path.
@@ -104,6 +139,7 @@ pub(crate) struct DpiWorkerState {
     slots: Vec<DpiFlowSlot>,
     mask: usize,
     touch_seq: u64,
+    reasm: HandshakeReasmPool,
     pub(crate) stats: DpiWorkerStats,
 }
 
@@ -116,10 +152,12 @@ impl Default for DpiWorkerState {
 impl DpiWorkerState {
     pub(crate) fn with_capacity(requested: usize) -> Self {
         let cap = requested.max(16).next_power_of_two();
+        let reasm_cap = (cap / 32).clamp(8, 64);
         Self {
             slots: vec![DpiFlowSlot::default(); cap],
             mask: cap - 1,
             touch_seq: 0,
+            reasm: HandshakeReasmPool::with_capacity(reasm_cap),
             stats: DpiWorkerStats::default(),
         }
     }
@@ -185,13 +223,22 @@ impl DpiWorkerState {
             self.stats.table_capacity_skips = self.stats.table_capacity_skips.saturating_add(1);
             return None;
         };
+        // Release any handshake reassembly buffer held by an evicted slot.
+        let prev = self.slots[idx];
+        if prev.session_id != 0 && prev.reasm_idx != NO_REASM_SLOT {
+            self.reasm
+                .release(prev.reasm_idx, prev.reasm_gen, prev.session_id);
+        }
         self.touch_seq = self.touch_seq.wrapping_add(1);
         self.slots[idx] = DpiFlowSlot {
             session_id,
             last_touch: self.touch_seq,
             bytes_inspected: 0,
+            reasm_gen: 0,
             app_id: 0,
             category_id: 0,
+            empty_packets_seen: 0,
+            reasm_idx: NO_REASM_SLOT,
             packets_inspected: 0,
             state: DpiClassificationState::Pending,
             proto: L7Proto::Unknown,
@@ -214,26 +261,6 @@ impl DpiWorkerState {
         }
     }
 
-    /// Pre-seed a session imported via HA session sync with its peer-resolved
-    /// `app_id` so post-failover mid-stream packets bypass DPI completely.
-    pub(crate) fn seed_synced_app_id(
-        &mut self,
-        session_id: u64,
-        app_id: u16,
-        catalog: &DpiCatalog,
-    ) {
-        if session_id == 0 || app_id == 0 {
-            return;
-        }
-        if let Some(idx) = self.find_or_alloc_slot(session_id) {
-            let slot = &mut self.slots[idx];
-            slot.app_id = app_id;
-            slot.category_id = catalog.category_id_for_app(app_id);
-            slot.state = DpiClassificationState::Classified;
-            slot.pending_appid = false;
-        }
-    }
-
     /// Clear a slot when its session closes/expires using backward-shift deletion
     /// so open-addressing probe chains for displaced entries remain intact.
     pub(crate) fn remove_session(&mut self, session_id: u64) {
@@ -243,6 +270,11 @@ impl DpiWorkerState {
         let Some(mut hole) = self.find_slot(session_id) else {
             return;
         };
+        let removed = self.slots[hole];
+        if removed.reasm_idx != NO_REASM_SLOT {
+            self.reasm
+                .release(removed.reasm_idx, removed.reasm_gen, removed.session_id);
+        }
         self.slots[hole] = DpiFlowSlot::default();
         let mut scan = (hole + 1) & self.mask;
         for _ in 0..self.slots.len() {
@@ -369,6 +401,16 @@ impl DpiWorkerState {
             return self.inspect_slot(catalog, idx, ip_proto, src_port, dst_port, l4_payload);
         }
 
+        // #19979: Bare TCP SYN/ACK/window-update packets carrying no L4 payload
+        // must not churn the slot table or spend the L7 dissection packet budget
+        // when no slot exists and pending_appid is not set.
+        if l4_payload.is_empty() && !pending_appid {
+            return DpiPacketOutcome::StillPending {
+                packets_inspected: 0,
+                pending_appid: false,
+            };
+        }
+
         let Some(idx) = self.find_or_alloc_slot(session_id) else {
             return DpiPacketOutcome::StillPending {
                 packets_inspected: 0,
@@ -388,6 +430,20 @@ impl DpiWorkerState {
         dst_port: u16,
         l4_payload: &[u8],
     ) -> DpiPacketOutcome {
+        // #19979: Do not charge payload-less packets (bare TCP SYN, SYN-ACK,
+        // ACK, window updates) against `max_packets`. Otherwise a client can
+        // exhaust `max_packets` before sending any L7 payload and force
+        // `FinalizedUnknown`, bypassing SNI/AppID deny policies (and
+        // `max_packets=1..=3` would be exhausted by the TCP handshake alone).
+        if l4_payload.is_empty() {
+            let slot = &mut self.slots[idx];
+            slot.empty_packets_seen = slot.empty_packets_seen.saturating_add(1);
+            return DpiPacketOutcome::StillPending {
+                packets_inspected: slot.packets_inspected,
+                pending_appid: slot.pending_appid,
+            };
+        }
+
         // #19636: Clamp the submitted payload slice to the remaining per-flow
         // byte budget BEFORE accounting and dissection so neither counters nor
         // dissectors exceed catalog.max_bytes.
@@ -410,10 +466,10 @@ impl DpiWorkerState {
             .bytes_inspected
             .saturating_add(u64::from(payload_len));
 
-        // Only run payload dissectors when there is actual L4 payload (skip bare TCP SYN/ACK).
+        // Run payload dissectors (with bounded zero-alloc TLS/QUIC ClientHello
+        // reassembly for split handshakes, #19976).
         let verdict = if !inspect_slice.is_empty() {
-            let dissected = inspect_l4_payload(ip_proto, src_port, dst_port, inspect_slice);
-            catalog.resolve_verdict(&dissected, ip_proto, dst_port, inspect_slice)
+            self.dissect_and_resolve(catalog, idx, ip_proto, src_port, dst_port, inspect_slice)
         } else {
             DpiVerdict::default()
         };
@@ -432,6 +488,11 @@ impl DpiWorkerState {
             || slot.bytes_inspected >= catalog.max_bytes;
 
         if verdict.finalized || budget_exhausted {
+            let reasm_idx = slot.reasm_idx;
+            let reasm_gen = slot.reasm_gen;
+            let sid = slot.session_id;
+            slot.reasm_idx = NO_REASM_SLOT;
+            slot.reasm_gen = 0;
             let was_pending_appid = slot.pending_appid;
             slot.pending_appid = false;
             if slot.app_id != 0 {
@@ -454,15 +515,19 @@ impl DpiWorkerState {
                         self.stats.flows_budget_exhausted.saturating_add(1);
                 }
             }
+            let out_verdict = DpiVerdict {
+                proto: slot.proto,
+                app_id: slot.app_id,
+                category_id: slot.category_id,
+                finalized: true,
+                custom_match: verdict.custom_match,
+                host: slot.host,
+            };
+            if reasm_idx != NO_REASM_SLOT {
+                self.reasm.release(reasm_idx, reasm_gen, sid);
+            }
             return DpiPacketOutcome::FinalizedNow {
-                verdict: DpiVerdict {
-                    proto: slot.proto,
-                    app_id: slot.app_id,
-                    category_id: slot.category_id,
-                    finalized: true,
-                    custom_match: verdict.custom_match,
-                    host: slot.host,
-                },
+                verdict: out_verdict,
                 was_pending_appid,
             };
         }
@@ -471,5 +536,144 @@ impl DpiWorkerState {
             packets_inspected: slot.packets_inspected,
             pending_appid: slot.pending_appid,
         }
+    }
+
+    fn dissect_and_resolve(
+        &mut self,
+        catalog: &DpiCatalog,
+        idx: usize,
+        ip_proto: u8,
+        src_port: u16,
+        dst_port: u16,
+        inspect_slice: &[u8],
+    ) -> DpiVerdict {
+        let sid = self.slots[idx].session_id;
+        let reasm_idx = self.slots[idx].reasm_idx;
+        let reasm_gen = self.slots[idx].reasm_gen;
+        let touch = self.slots[idx].last_touch;
+
+        // 1. Continue in-progress handshake reassembly when already active (#19976).
+        if reasm_idx != NO_REASM_SLOT {
+            if let Some(rslot) = self.reasm.get_mut(reasm_idx, reasm_gen, sid, touch) {
+                match (ip_proto, rslot.mode) {
+                    (PROTO_TCP, ReasmMode::TlsStream) => {
+                        let stream = rslot.append_tls(inspect_slice);
+                        match dissect_tls_stream(stream) {
+                            TlsStreamOutcome::Complete(res) => {
+                                let verdict =
+                                    catalog.resolve_verdict(&res, ip_proto, dst_port, stream);
+                                self.slots[idx].reasm_idx = NO_REASM_SLOT;
+                                self.slots[idx].reasm_gen = 0;
+                                self.reasm.release(reasm_idx, reasm_gen, sid);
+                                return verdict;
+                            }
+                            TlsStreamOutcome::NeedMore => {
+                                let pending = DissectResult {
+                                    proto: L7Proto::Tls,
+                                    host: InlineHostBuf::empty(),
+                                    final_confidence: false,
+                                };
+                                return catalog.resolve_verdict(
+                                    &pending, ip_proto, dst_port, inspect_slice,
+                                );
+                            }
+                            TlsStreamOutcome::NotTls => {
+                                // False-positive 0x16 prefix: fall back on accumulated bytes.
+                                let dissected =
+                                    inspect_l4_payload(ip_proto, src_port, dst_port, stream);
+                                let verdict =
+                                    catalog.resolve_verdict(&dissected, ip_proto, dst_port, stream);
+                                self.slots[idx].reasm_idx = NO_REASM_SLOT;
+                                self.slots[idx].reasm_gen = 0;
+                                self.reasm.release(reasm_idx, reasm_gen, sid);
+                                return verdict;
+                            }
+                        }
+                    }
+                    (PROTO_UDP, ReasmMode::QuicCrypto) => {
+                        let _ = extract_quic_initial_crypto_frames(inspect_slice, |off, data| {
+                            rslot.insert_quic_crypto(off, data);
+                        });
+                        if let Some(res) = dissect_quic_crypto_stream(rslot.quic_contiguous_prefix())
+                        {
+                            let verdict =
+                                catalog.resolve_verdict(&res, ip_proto, dst_port, inspect_slice);
+                            self.slots[idx].reasm_idx = NO_REASM_SLOT;
+                            self.slots[idx].reasm_gen = 0;
+                            self.reasm.release(reasm_idx, reasm_gen, sid);
+                            return verdict;
+                        }
+                        let pending = DissectResult {
+                            proto: L7Proto::Quic,
+                            host: InlineHostBuf::empty(),
+                            final_confidence: false,
+                        };
+                        return catalog.resolve_verdict(&pending, ip_proto, dst_port, inspect_slice);
+                    }
+                    _ => {}
+                }
+            } else {
+                // Reassembly slot was reclaimed by pool pressure; detach stale ref.
+                self.slots[idx].reasm_idx = NO_REASM_SLOT;
+                self.slots[idx].reasm_gen = 0;
+            }
+        }
+
+        // 2. Single-packet fast path (zero reassembly overhead for complete handshakes).
+        let dissected = inspect_l4_payload(ip_proto, src_port, dst_port, inspect_slice);
+
+        // 3. Initiate bounded TLS ClientHello reassembly on truncated or short-prefix record.
+        if ip_proto == PROTO_TCP
+            && ((dissected.proto == L7Proto::Tls && !dissected.final_confidence)
+                || (dissected.proto == L7Proto::Unknown
+                    && self.slots[idx].packets_inspected == 1
+                    && is_tls_record_prefix(inspect_slice)))
+        {
+            if let Some((ridx, rgen)) = self.reasm.claim(sid, ReasmMode::TlsStream, touch) {
+                self.slots[idx].reasm_idx = ridx;
+                self.slots[idx].reasm_gen = rgen;
+                if let Some(rslot) = self.reasm.get_mut(ridx, rgen, sid, touch) {
+                    let stream = rslot.append_tls(inspect_slice);
+                    if let TlsStreamOutcome::Complete(res) = dissect_tls_stream(stream) {
+                        let verdict = catalog.resolve_verdict(&res, ip_proto, dst_port, stream);
+                        self.slots[idx].reasm_idx = NO_REASM_SLOT;
+                        self.slots[idx].reasm_gen = 0;
+                        self.reasm.release(ridx, rgen, sid);
+                        return verdict;
+                    }
+                }
+            }
+            let pending = DissectResult {
+                proto: L7Proto::Tls,
+                host: InlineHostBuf::empty(),
+                final_confidence: false,
+            };
+            return catalog.resolve_verdict(&pending, ip_proto, dst_port, inspect_slice);
+        }
+
+        // 4. Initiate bounded QUIC Initial CRYPTO reassembly when Initial CRYPTO is split/offset.
+        if ip_proto == PROTO_UDP && dissected.proto == L7Proto::Quic && !dissected.final_confidence
+        {
+            if let Some((ridx, rgen)) = self.reasm.claim(sid, ReasmMode::QuicCrypto, touch) {
+                self.slots[idx].reasm_idx = ridx;
+                self.slots[idx].reasm_gen = rgen;
+                if let Some(rslot) = self.reasm.get_mut(ridx, rgen, sid, touch) {
+                    let _ = extract_quic_initial_crypto_frames(inspect_slice, |off, data| {
+                        rslot.insert_quic_crypto(off, data);
+                    });
+                    if let Some(res) = dissect_quic_crypto_stream(rslot.quic_contiguous_prefix()) {
+                        let verdict =
+                            catalog.resolve_verdict(&res, ip_proto, dst_port, inspect_slice);
+                        self.slots[idx].reasm_idx = NO_REASM_SLOT;
+                        self.slots[idx].reasm_gen = 0;
+                        self.reasm.release(ridx, rgen, sid);
+                        return verdict;
+                    }
+                }
+            }
+            return catalog.resolve_verdict(&dissected, ip_proto, dst_port, inspect_slice);
+        }
+
+        catalog.resolve_verdict(&dissected, ip_proto, dst_port, inspect_slice)
     }
 }

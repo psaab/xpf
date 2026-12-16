@@ -1,12 +1,11 @@
-//! #19812 fail-on-revert tests for expanded built-in L7 dissectors,
-//! nDPI-compatible `protocols-file` parsing/matching, and optional `--features libndpi` loader.
-
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+//! #19812/#20269 fail-on-revert tests for expanded built-in L7 dissectors,
+//! Go-to-snapshot `protocols-file` wire boundary matching, host-pattern grammar
+//! fail-closed validation, and honest backend naming.
 
 use super::L7Proto;
-use super::catalog::DpiCatalog;
+use super::catalog::{DpiCatalog, HostPattern};
 use super::dissectors::inspect_l4_payload;
-use super::protocols_file::{deterministic_custom_app_id, parse_protocols_file};
+use super::libndpi::{DpiBackend, PureRustBackend, active_backend_name};
 
 const PROTO_TCP: u8 = 6;
 const PROTO_UDP: u8 = 17;
@@ -131,128 +130,15 @@ fn dpi_expanded_builtin_dissectors_identify_wire_protocols_19812() {
 }
 
 #[test]
-fn dpi_protocols_file_parses_and_matches_port_host_sni_ip_and_prefix_rules_19812() {
-    let spec = r#"
-# nDPI-compatible custom protocols file
-tcp:8443,tcp:8444-8450@CorpPortal:internal
-udp:5500-5510@VoiceRelay:voip
-host:"*.corp.example.com"@CorpWeb:internal
-host:"*cdn-edge*"@EdgeCdn:web
-sni:"api.partner.example"@PartnerApi:partner
-ip:10.77.0.0/16@InternalNet:corp
-ip:[2001:db8:cafe::/48]:9443@V6Vault:security
-hex:deadbeef@BinaryProto:custom
-prefix:"XPF\x01"@XpfControl:infra
-"#;
-
-    let mut cat = DpiCatalog::with_defaults(true);
-    let loaded = cat
-        .load_protocols_file_str(spec)
-        .expect("valid protocols-file must load");
-    assert_eq!(loaded, 10);
-
-    // 1. Port range match (tcp:8444-8450 -> CorpPortal)
-    let unknown = inspect_l4_payload(PROTO_TCP, 50000, 8447, b"opaque-payload");
-    let v = cat.resolve_verdict(&unknown, PROTO_TCP, 8447, b"opaque-payload");
-    assert!(v.custom_match);
-    assert_eq!(v.app_id, deterministic_custom_app_id("CorpPortal"));
-
-    // 2. Host suffix match (HTTP Host -> CorpWeb)
-    let http = inspect_l4_payload(
-        PROTO_TCP,
-        50000,
-        80,
-        b"GET / HTTP/1.1\r\nHost: app.corp.example.com\r\n\r\n",
-    );
-    let v = cat.resolve_verdict(&http, PROTO_TCP, 80, b"GET / HTTP/1.1\r\n");
-    assert!(v.custom_match);
-    assert_eq!(v.app_id, deterministic_custom_app_id("CorpWeb"));
-
-    // 3. Host substring match (*cdn-edge* -> EdgeCdn)
-    let http_sub = inspect_l4_payload(
-        PROTO_TCP,
-        50000,
-        80,
-        b"GET / HTTP/1.1\r\nHost: us-west-cdn-edge-01.example.net\r\n\r\n",
-    );
-    let v = cat.resolve_verdict(&http_sub, PROTO_TCP, 80, b"GET / HTTP/1.1\r\n");
-    assert!(v.custom_match);
-    assert_eq!(v.app_id, deterministic_custom_app_id("EdgeCdn"));
-
-    // 4. IP/CIDR match (10.77.5.4 -> InternalNet; 10.78.5.4 must NOT match)
-    let v_ip_hit = cat.resolve_verdict_with_dst_ip(
-        &unknown,
-        PROTO_TCP,
-        12345,
-        Some(IpAddr::V4(Ipv4Addr::new(10, 77, 5, 4))),
-        b"opaque",
-    );
-    assert!(v_ip_hit.custom_match);
-    assert_eq!(v_ip_hit.app_id, deterministic_custom_app_id("InternalNet"));
-
-    let v_ip_miss = cat.resolve_verdict_with_dst_ip(
-        &unknown,
-        PROTO_TCP,
-        12345,
-        Some(IpAddr::V4(Ipv4Addr::new(10, 78, 5, 4))),
-        b"opaque",
-    );
-    assert!(!v_ip_miss.custom_match);
-    assert_eq!(v_ip_miss.app_id, 0);
-
-    // 5. IPv6 CIDR + port match ([2001:db8:cafe::/48]:9443 -> V6Vault)
-    let v6_addr = IpAddr::V6("2001:db8:cafe::42".parse::<Ipv6Addr>().unwrap());
-    let v6_hit = cat.resolve_verdict_with_dst_ip(&unknown, PROTO_TCP, 9443, Some(v6_addr), b"x");
-    assert!(v6_hit.custom_match);
-    assert_eq!(v6_hit.app_id, deterministic_custom_app_id("V6Vault"));
-
-    // 6. Hex & escaped string payload prefix rules
-    let v_hex = cat.resolve_verdict(&unknown, PROTO_UDP, 40000, b"\xde\xad\xbe\xef\x00\x01");
-    assert!(v_hex.custom_match);
-    assert_eq!(v_hex.app_id, deterministic_custom_app_id("BinaryProto"));
-
-    let v_pfx = cat.resolve_verdict(&unknown, PROTO_TCP, 40001, b"XPF\x01hello");
-    assert!(v_pfx.custom_match);
-    assert_eq!(v_pfx.app_id, deterministic_custom_app_id("XpfControl"));
-}
-
-#[test]
-fn dpi_protocols_file_rejects_malformed_inputs_19812() {
-    for bad in [
-        "tcp:8080",                  // missing @AppName
-        "tcp:0@ZeroPort",            // invalid port 0
-        "tcp:9000-8000@BadRange",    // inverted range
-        "ip:999.0.0.1/24@BadIp",     // invalid IP
-        "ip:10.0.0.0/33@BadCidr",    // invalid prefix len
-        "hex:zz@BadHex",             // non-hex
-        "bogus:123@UnknownKind",     // unsupported rule prefix
-        "tcp:80@bad name!",          // invalid app name chars
-        "host:\"unterminated@Quote", // unterminated quote
-    ] {
-        assert!(
-            parse_protocols_file(bad).is_err(),
-            "malformed protocols-file line {bad:?} must fail validation"
-        );
-    }
-}
-
-#[test]
-fn dpi_protocols_file_appid_parity_multi_atom_and_fs_hardening_19812() {
-    use super::protocols_file::{
-        MAX_PROTOCOLS_FILE_BYTES, MAX_PROTOCOLS_FILE_LINE_BYTES, load_protocols_file_from_path,
-    };
+fn dpi_snapshot_protocols_file_wire_boundary_and_host_grammar_20269() {
     use crate::protocol::{DpiConfigSnapshot, DpiCustomSignatureSnapshot};
-    use std::os::unix::fs::symlink;
 
-    // Golden AppID parity with Go config.CustomL7CandidateID ("dpi-custom:" FNV-1a).
-    assert_eq!(deterministic_custom_app_id("CorpPortal"), 60326);
-    assert_eq!(deterministic_custom_app_id("CorpWeb"), 60160);
-    assert_eq!(deterministic_custom_app_id("VoiceRelay"), 60281);
-
-    // Multi-atom snapshot rules sharing the SAME (app_id, name) MUST both be admitted.
+    // Drive the actual production wire boundary (`DpiCatalog::from_snapshot`)
+    // matching the exact `DpiCustomSignatureSnapshot` emitted by Go `dpi_builder.go`.
     let snap = DpiConfigSnapshot {
         enabled: true,
         custom_signatures: vec![
+            // Multi-atom CorpPortal sharing app_id 60326.
             DpiCustomSignatureSnapshot {
                 app_id: 60326,
                 name: "CorpPortal".to_string(),
@@ -271,74 +157,126 @@ fn dpi_protocols_file_appid_parity_multi_atom_and_fs_hardening_19812() {
                 dst_port_high: 8450,
                 ..Default::default()
             },
+            // Host suffix + substring rules.
+            DpiCustomSignatureSnapshot {
+                app_id: 60160,
+                name: "CorpWeb".to_string(),
+                category: "internal".to_string(),
+                hostnames: vec!["*.corp.example.com".to_string()],
+                ..Default::default()
+            },
+            DpiCustomSignatureSnapshot {
+                app_id: 60161,
+                name: "EdgeCdn".to_string(),
+                category: "web".to_string(),
+                hostnames: vec!["*cdn-edge*".to_string()],
+                ..Default::default()
+            },
+            // Hex payload prefix rule.
+            DpiCustomSignatureSnapshot {
+                app_id: 60162,
+                name: "BinaryProto".to_string(),
+                category: "custom".to_string(),
+                payload_prefix_hex: "deadbeef".to_string(),
+                ..Default::default()
+            },
+            // Invalid host pattern ("**") combined with port MUST fail closed
+            // and never broaden into a wildcard port-80 match (#20269).
+            DpiCustomSignatureSnapshot {
+                app_id: 60163,
+                name: "InvalidHostRule".to_string(),
+                category: "custom".to_string(),
+                ip_proto: PROTO_TCP,
+                dst_port_low: 80,
+                dst_port_high: 80,
+                hostnames: vec!["**".to_string()],
+                ..Default::default()
+            },
+            // Invalid SNI pattern ("*.") combined with base_protocol MUST fail closed (#20269).
+            DpiCustomSignatureSnapshot {
+                app_id: 60164,
+                name: "InvalidSniRule".to_string(),
+                category: "custom".to_string(),
+                base_protocol: "tls".to_string(),
+                sni_patterns: vec!["*.".to_string()],
+                ..Default::default()
+            },
         ],
         ..Default::default()
     };
+
     let cat = DpiCatalog::from_snapshot(&snap);
+
+    // 1. Multi-atom port range match.
     let unk = inspect_l4_payload(PROTO_TCP, 50000, 8443, b"opaque");
-    assert_eq!(
-        cat.resolve_verdict(&unk, PROTO_TCP, 8443, b"opaque").app_id,
-        60326
+    assert_eq!(cat.resolve_verdict(&unk, PROTO_TCP, 8443, b"opaque").app_id, 60326);
+    assert_eq!(cat.resolve_verdict(&unk, PROTO_TCP, 8448, b"opaque").app_id, 60326);
+
+    // 2. Host suffix + substring match.
+    let http = inspect_l4_payload(
+        PROTO_TCP,
+        50000,
+        80,
+        b"GET / HTTP/1.1\r\nHost: app.corp.example.com\r\n\r\n",
     );
-    assert_eq!(
-        cat.resolve_verdict(&unk, PROTO_TCP, 8448, b"opaque").app_id,
-        60326
+    let v_web = cat.resolve_verdict(&http, PROTO_TCP, 80, b"GET / HTTP/1.1\r\n");
+    assert!(v_web.custom_match);
+    assert_eq!(v_web.app_id, 60160);
+
+    let http_sub = inspect_l4_payload(
+        PROTO_TCP,
+        50000,
+        80,
+        b"GET / HTTP/1.1\r\nHost: us-west-cdn-edge-01.example.net\r\n\r\n",
+    );
+    let v_cdn = cat.resolve_verdict(&http_sub, PROTO_TCP, 80, b"GET / HTTP/1.1\r\n");
+    assert!(v_cdn.custom_match);
+    assert_eq!(v_cdn.app_id, 60161);
+
+    // 3. Invalid host-pattern rule ("**") did NOT broaden to match arbitrary port 80.
+    let http_other = inspect_l4_payload(
+        PROTO_TCP,
+        50000,
+        80,
+        b"GET / HTTP/1.1\r\nHost: unrelated.example.org\r\n\r\n",
+    );
+    let v_other = cat.resolve_verdict(&http_other, PROTO_TCP, 80, b"GET / HTTP/1.1\r\n");
+    assert_ne!(
+        v_other.app_id, 60163,
+        "invalid host pattern rule must fail closed, never match port 80 wildcard"
     );
 
-    // Relative paths, symlinks, oversize files, and oversize lines must all fail closed.
-    assert!(load_protocols_file_from_path(std::path::Path::new("relative/protocols.txt")).is_err());
+    // 4. Hex prefix rule matches.
+    let v_hex = cat.resolve_verdict(&unk, PROTO_UDP, 40000, b"\xde\xad\xbe\xef\x00\x01");
+    assert!(v_hex.custom_match);
+    assert_eq!(v_hex.app_id, 60162);
 
-    let tmp_dir = std::env::temp_dir().join(format!("xpf-dpi-19812-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    std::fs::create_dir_all(&tmp_dir).expect("mkdir");
-    let real_path = tmp_dir.join("real.txt");
-    let link_path = tmp_dir.join("link.txt");
-    let big_path = tmp_dir.join("oversize.txt");
-    std::fs::write(&real_path, "tcp:8443@CorpPortal:internal\n").expect("write real");
-    symlink(&real_path, &link_path).expect("symlink");
-    std::fs::write(&big_path, vec![b'#'; MAX_PROTOCOLS_FILE_BYTES + 16]).expect("write big");
-
-    assert!(load_protocols_file_from_path(&real_path).is_ok());
-    assert!(
-        load_protocols_file_from_path(&link_path).is_err(),
-        "O_NOFOLLOW must reject symlink protocols-file"
-    );
-    assert!(
-        load_protocols_file_from_path(&big_path).is_err(),
-        "bounded take() must reject >256 KiB protocols-file"
-    );
-    let long_line = format!(
-        "tcp:80@A #{}\n",
-        "x".repeat(MAX_PROTOCOLS_FILE_LINE_BYTES + 8)
-    );
-    assert!(parse_protocols_file(&long_line).is_err());
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    // 5. HostPattern::parse grammar matches Go appid.ValidateHostPattern exactly.
+    for bad in ["", " ", ".", "...", "*", "**", "* *", "*.", "*...", "foo*bar", "*a*b*"] {
+        assert!(
+            HostPattern::parse(bad).is_none(),
+            "HostPattern::parse({bad:?}) must reject invalid pattern"
+        );
+    }
+    for good in ["example.com", "*.example.com", ".example.com", "*cdn-edge*"] {
+        assert!(
+            HostPattern::parse(good).is_some(),
+            "HostPattern::parse({good:?}) must accept valid pattern"
+        );
+    }
 }
 
-#[cfg(feature = "libndpi")]
 #[test]
-fn dpi_libndpi_dynamic_loader_gracefully_falls_back_when_absent_19812() {
-    use super::libndpi::{
-        DEFAULT_LIBNDPI_CANDIDATES, DpiBackend, LibNdpiBackend, active_backend_name,
-        is_libndpi_v5_revision,
-    };
-
-    // Must never probe ABI-incompatible libndpi.so.4; must require 5.x revision.
-    assert!(!DEFAULT_LIBNDPI_CANDIDATES.contains(&"libndpi.so.4"));
-    assert!(is_libndpi_v5_revision("5.0.0-4200"));
-    assert!(!is_libndpi_v5_revision("4.12.0"));
-    assert!(!is_libndpi_v5_revision(""));
-
-    let mut backend = LibNdpiBackend::try_load_from_paths(&["/nonexistent/libndpi.so.999"]);
-    assert!(!backend.is_native_loaded());
+fn dpi_backend_honestly_reports_pure_rust_without_fake_libndpi_claim_20269() {
+    let mut backend = PureRustBackend;
     assert_eq!(backend.backend_name(), "pure-rust-l7");
     assert_eq!(active_backend_name(), "pure-rust-l7");
     let res = backend.inspect_packet(
         PROTO_TCP,
         50000,
         80,
-        b"GET / HTTP/1.1\r\nHost: fallback.example\r\n\r\n",
+        b"GET / HTTP/1.1\r\nHost: honest.example\r\n\r\n",
     );
     assert_eq!(res.proto, L7Proto::Http);
-    assert_eq!(res.host.as_str(), "fallback.example");
+    assert_eq!(res.host.as_str(), "honest.example");
 }

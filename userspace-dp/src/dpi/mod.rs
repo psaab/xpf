@@ -21,7 +21,7 @@ pub(crate) mod dissectors;
 pub(crate) mod dissectors_ext;
 pub(crate) mod late_binding;
 pub(crate) mod libndpi;
-pub(crate) mod protocols_file;
+pub(crate) mod reassembly;
 pub(crate) mod worker;
 
 #[cfg(test)]
@@ -30,6 +30,12 @@ mod dpi_tests;
 
 #[cfg(test)]
 mod parity_19812_tests;
+
+#[cfg(test)]
+mod tests_19976;
+
+#[cfg(test)]
+mod tests_19979;
 
 pub(crate) use catalog::DpiCatalog;
 pub(crate) use dissectors::{DissectResult, HostSource, inspect_l4_payload};

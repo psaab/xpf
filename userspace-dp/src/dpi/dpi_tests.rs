@@ -17,7 +17,7 @@ use crate::dpi::late_binding::{
 };
 use crate::dpi::libndpi::{DpiBackend, PureRustBackend, active_backend_name};
 use crate::dpi::worker::{DpiPacketOutcome, DpiWorkerState};
-use crate::dpi::{DpiClassificationState, DpiPendingAction, DpiVerdict, L7Proto};
+use crate::dpi::{DpiPendingAction, DpiVerdict, L7Proto};
 use crate::policy::{PolicyCounterStore, parse_policy_state_with_counters};
 use crate::protocol::{
     DpiConfigSnapshot, DpiCustomSignatureSnapshot, DpiProtocolBindingSnapshot, PolicyRuleSnapshot,
@@ -362,7 +362,6 @@ fn dpi_custom_sni_suffix_overlay_overrides_generic_tls() {
             ip_proto: PROTO_TCP,
             dst_port_low: 0,
             dst_port_high: 0,
-            dst_ip_prefix: None,
             host_patterns: Vec::new(),
             sni_patterns: vec![HostPattern::parse("*.github.com").expect("pattern")],
             payload_prefix: Vec::new(),
@@ -719,9 +718,9 @@ fn dpi_security_hardening_quic_spoof_host_truncation_dns_caa_and_backward_shift(
     // 4. DpiWorkerState backward-shift deletion preserves displaced probe-chain entries.
     let cat = DpiCatalog::with_defaults(true);
     let mut worker = DpiWorkerState::with_capacity(16);
-    // Insert 12 sessions to force probe collisions in a 16-slot table.
+    // Insert 12 sessions via real packet inspection to force probe collisions in a 16-slot table.
     for sid in 1u64..=12 {
-        worker.seed_synced_app_id(sid, 60001, &cat);
+        let _ = worker.inspect_packet(&cat, sid, PROTO_TCP, 40000, 22, b"SSH-2.0-test\r\n", false);
     }
     // Delete half and verify every remaining session is still reachable!
     for sid in (1u64..=12).step_by(2) {
@@ -803,18 +802,22 @@ fn dpi_ha_synced_app_id_seeds_finalized_and_skips_midstream_reinspection() {
     let cat = DpiCatalog::with_defaults(true);
     let mut standby_worker = DpiWorkerState::with_capacity(64);
     let tls_id = cat.app_id_for_proto(L7Proto::Tls);
-    standby_worker.seed_synced_app_id(8888, tls_id, &cat);
 
-    let (app_id, _, _, _, state) = standby_worker
-        .flow_classification(8888)
-        .expect("seeded flow must exist");
-    assert_eq!(app_id, tls_id);
-    assert_eq!(state, DpiClassificationState::Classified);
-
-    // Mid-stream encrypted TLS application data (no ClientHello!) must NOT re-inspect.
+    // Production failover bypass uses authoritative SessionEntry state passed
+    // into `inspect_packet_with_session_state` (seeded via HA sync -> materialize,
+    // also covered end-to-end by `dpi_ha_sync_record_materialize_and_midstream_bypass_20426`).
     let midstream_tls = [0x17, 0x03, 0x03, 0x00, 0x20, 0xaa, 0xbb, 0xcc];
-    let out =
-        standby_worker.inspect_packet(&cat, 8888, PROTO_TCP, 44000, 443, &midstream_tls, false);
+    let out = standby_worker.inspect_packet_with_session_state(
+        &cat,
+        8888,
+        tls_id,
+        true,
+        PROTO_TCP,
+        44000,
+        443,
+        &midstream_tls,
+        false,
+    );
     assert!(matches!(
         out,
         DpiPacketOutcome::AlreadyFinalized { app_id, .. } if app_id == tls_id
@@ -825,7 +828,7 @@ fn dpi_ha_synced_app_id_seeds_finalized_and_skips_midstream_reinspection() {
     // Backend seam sanity check.
     let mut backend = PureRustBackend;
     assert_eq!(backend.backend_name(), "pure-rust-l7");
-    assert!(!active_backend_name().is_empty());
+    assert_eq!(active_backend_name(), "pure-rust-l7");
     let _ = backend.inspect_packet(PROTO_TCP, 44000, 443, &midstream_tls);
     let _ = DpiVerdict::default();
 }
