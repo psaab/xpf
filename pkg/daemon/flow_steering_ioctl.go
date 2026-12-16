@@ -28,6 +28,7 @@ const (
 
 	ethtoolGStrings    = 0x0000001b // ETHTOOL_GSTRINGS
 	ethtoolGRxClsRlCnt = 0x0000002e // ETHTOOL_GRXCLSRLCNT
+	ethtoolGRxClsRule  = 0x0000002f // ETHTOOL_GRXCLSRULE
 	ethtoolGRxClsRlAll = 0x00000030 // ETHTOOL_GRXCLSRLALL
 	ethtoolSRxClsRlDel = 0x00000031 // ETHTOOL_SRXCLSRLDEL
 	ethtoolSRxClsRlIns = 0x00000032 // ETHTOOL_SRXCLSRLINS
@@ -140,6 +141,13 @@ type flowSteerNIC interface {
 type flowSteerNtupleRestorer interface {
 	ntupleEnabledByUs(iface string) bool
 	disableNtuple(ctx context.Context, iface string) error
+}
+
+// flowSteerRuleReader is optionally implemented by flowSteerNIC backends that
+// can inspect a live hardware ntuple slot via ETHTOOL_GRXCLSRULE to verify
+// exact (tuple, queue) ownership before deleting a journaled orphan (#20059).
+type flowSteerRuleReader interface {
+	readRule(ctx context.Context, iface string, ruleID uint32) (flowSteerTuple, uint32, bool, error)
 }
 
 // ifreqEthtool matches Linux `struct ifreq` for SIOCETHTOOL (40 bytes on 64-bit
@@ -535,6 +543,102 @@ func (n *ioctlFlowSteerNIC) deleteRule(ctx context.Context, iface string, ruleID
 	buf := encodeRxNFCDelete(ruleID)
 	_, err := n.doIoctl(ctx, iface, buf)
 	return err
+}
+
+// readRule inspects one RX class rule slot via ETHTOOL_GRXCLSRULE (#20059).
+// Returns (tuple, queue, true, nil) when the slot holds an exact 5-tuple rule
+// matching xpf's mask layout, (zero, 0, false, nil) when absent or a different
+// rule shape (such as an operator wildcard/FLOW_EXT rule), or an error on I/O
+// failure.
+func (n *ioctlFlowSteerNIC) readRule(ctx context.Context, iface string, ruleID uint32) (flowSteerTuple, uint32, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return flowSteerTuple{}, 0, false, err
+	}
+	if !validEthtoolIfaceName(iface) {
+		return flowSteerTuple{}, 0, false, unix.EINVAL
+	}
+	buf := make([]byte, ethtoolRxNFCHdrSize)
+	binary.NativeEndian.PutUint32(buf[0:4], ethtoolGRxClsRule)
+	binary.NativeEndian.PutUint32(buf[ethtoolFSLocationOff:ethtoolFSLocationOff+4], ruleID)
+	if _, err := n.doIoctl(ctx, iface, buf); err != nil {
+		if isEthtoolRuleAbsentErr(err) {
+			return flowSteerTuple{}, 0, false, nil
+		}
+		return flowSteerTuple{}, 0, false, err
+	}
+	tup, queue, ok := decodeRxNFCRule(buf)
+	return tup, queue, ok, nil
+}
+
+func decodeRxNFCRule(buf []byte) (flowSteerTuple, uint32, bool) {
+	if len(buf) < ethtoolRxNFCHdrSize {
+		return flowSteerTuple{}, 0, false
+	}
+	ringCookie := binary.NativeEndian.Uint64(buf[ethtoolFSRingCookieOff : ethtoolFSRingCookieOff+8])
+	if ringCookie > uint64(^uint32(0)) {
+		return flowSteerTuple{}, 0, false
+	}
+	rawFT := binary.NativeEndian.Uint32(buf[ethtoolFSFlowTypeOff : ethtoolFSFlowTypeOff+4])
+	switch rawFT {
+	case ethtoolTCPV4Flow, ethtoolUDPV4Flow:
+		// Verify exact 5-tuple masks (all 0xff on IPs/ports, 0x00 on TOS).
+		for i := 0; i < 4; i++ {
+			if buf[ethtoolFSMUOff+ethtoolIP4SrcRelOff+i] != 0xff || buf[ethtoolFSMUOff+ethtoolIP4DstRelOff+i] != 0xff {
+				return flowSteerTuple{}, 0, false
+			}
+		}
+		if buf[ethtoolFSMUOff+ethtoolIP4PSrcRelOff] != 0xff || buf[ethtoolFSMUOff+ethtoolIP4PSrcRelOff+1] != 0xff ||
+			buf[ethtoolFSMUOff+ethtoolIP4PDstRelOff] != 0xff || buf[ethtoolFSMUOff+ethtoolIP4PDstRelOff+1] != 0xff ||
+			buf[ethtoolFSMUOff+ethtoolIP4TOSRelOff] != 0x00 {
+			return flowSteerTuple{}, 0, false
+		}
+		var src4, dst4 [4]byte
+		copy(src4[:], buf[ethtoolFSHUOff+ethtoolIP4SrcRelOff:ethtoolFSHUOff+ethtoolIP4SrcRelOff+4])
+		copy(dst4[:], buf[ethtoolFSHUOff+ethtoolIP4DstRelOff:ethtoolFSHUOff+ethtoolIP4DstRelOff+4])
+		ft := "tcp4"
+		if rawFT == ethtoolUDPV4Flow {
+			ft = "udp4"
+		}
+		return flowSteerTuple{
+			flowType: ft,
+			srcIP:    netip.AddrFrom4(src4).String(),
+			dstIP:    netip.AddrFrom4(dst4).String(),
+			srcPort:  binary.BigEndian.Uint16(buf[ethtoolFSHUOff+ethtoolIP4PSrcRelOff : ethtoolFSHUOff+ethtoolIP4PSrcRelOff+2]),
+			dstPort:  binary.BigEndian.Uint16(buf[ethtoolFSHUOff+ethtoolIP4PDstRelOff : ethtoolFSHUOff+ethtoolIP4PDstRelOff+2]),
+		}, uint32(ringCookie), true
+
+	case ethtoolTCPV6Flow, ethtoolUDPV6Flow:
+		for i := 0; i < 16; i++ {
+			if buf[ethtoolFSMUOff+ethtoolIP6SrcRelOff+i] != 0xff || buf[ethtoolFSMUOff+ethtoolIP6DstRelOff+i] != 0xff {
+				return flowSteerTuple{}, 0, false
+			}
+		}
+		if buf[ethtoolFSMUOff+ethtoolIP6PSrcRelOff] != 0xff || buf[ethtoolFSMUOff+ethtoolIP6PSrcRelOff+1] != 0xff ||
+			buf[ethtoolFSMUOff+ethtoolIP6PDstRelOff] != 0xff || buf[ethtoolFSMUOff+ethtoolIP6PDstRelOff+1] != 0xff ||
+			buf[ethtoolFSMUOff+ethtoolIP6TClassRelOff] != 0x00 {
+			return flowSteerTuple{}, 0, false
+		}
+		var src6, dst6 [16]byte
+		copy(src6[:], buf[ethtoolFSHUOff+ethtoolIP6SrcRelOff:ethtoolFSHUOff+ethtoolIP6SrcRelOff+16])
+		copy(dst6[:], buf[ethtoolFSHUOff+ethtoolIP6DstRelOff:ethtoolFSHUOff+ethtoolIP6DstRelOff+16])
+		ft := "tcp6"
+		if rawFT == ethtoolUDPV6Flow {
+			ft = "udp6"
+		}
+		return flowSteerTuple{
+			flowType: ft,
+			srcIP:    netip.AddrFrom16(src6).String(),
+			dstIP:    netip.AddrFrom16(dst6).String(),
+			srcPort:  binary.BigEndian.Uint16(buf[ethtoolFSHUOff+ethtoolIP6PSrcRelOff : ethtoolFSHUOff+ethtoolIP6PSrcRelOff+2]),
+			dstPort:  binary.BigEndian.Uint16(buf[ethtoolFSHUOff+ethtoolIP6PDstRelOff : ethtoolFSHUOff+ethtoolIP6PDstRelOff+2]),
+		}, uint32(ringCookie), true
+
+	default:
+		return flowSteerTuple{}, 0, false
+	}
 }
 
 func (n *ioctlFlowSteerNIC) getFeatureStringCount(ctx context.Context, iface string) (uint32, error) {

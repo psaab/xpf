@@ -126,6 +126,8 @@ type flowSteerBackoffEntry struct {
 type pendingRuleDelete struct {
 	iface       string
 	ruleID      uint32
+	tuple       flowSteerTuple
+	targetQueue uint32
 	retries     int
 	nextAttempt time.Time
 }
@@ -189,6 +191,13 @@ type flowSteeringBalancer struct {
 	pendingDeletes        []pendingRuleDelete
 	ntupleOwned           map[string]bool
 	pendingNtupleRestores map[string]struct{}
+
+	// journalMu serializes atomic writes/reads of journalPath off stateMu (#20059).
+	journalMu          sync.Mutex
+	journalPath        string
+	journalReconciled  bool
+	journalPIDFn       func() int
+	journalProcStartFn func(pid int) (uint64, error)
 }
 
 func newFlowSteeringBalancer(nic flowSteerNIC, statusFn flowSteerStatusFn) *flowSteeringBalancer {
@@ -355,24 +364,30 @@ func (b *flowSteeringBalancer) StopWithBudget(budget time.Duration) bool {
 	b.stateMu.Unlock()
 
 	if len(toDelete) == 0 && len(toRestore) == 0 {
+		b.persistRemainingDeletes(nil)
 		return true
 	}
 
 	cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), rem)
 	defer cleanupCancel()
 	failedDeleteIface := make(map[string]bool)
-	for _, del := range toDelete {
+	var remainingDeletes []pendingRuleDelete
+	for i, del := range toDelete {
 		if cleanupCtx.Err() != nil {
+			remainingDeletes = append(remainingDeletes, toDelete[i:]...)
+			b.persistRemainingDeletes(remainingDeletes)
 			return false
 		}
 		if err := b.nic.deleteRule(cleanupCtx, del.iface, del.ruleID); err != nil {
 			if !isEthtoolRuleAbsentErr(err) {
 				failedDeleteIface[del.iface] = true
+				remainingDeletes = append(remainingDeletes, del)
 				slog.Warn("flow-steering: failed to delete ntuple rule during shutdown cleanup",
 					"iface", del.iface, "rule_id", del.ruleID, "err", err)
 			}
 		}
 	}
+	b.persistRemainingDeletes(remainingDeletes)
 	if restorer, ok := b.nic.(flowSteerNtupleRestorer); ok {
 		for _, iface := range toRestore {
 			if cleanupCtx.Err() != nil {
@@ -501,8 +516,10 @@ func (b *flowSteeringBalancer) Reconcile(enabled bool, workers int, allowed []st
 			for _, tuple := range toPurge {
 				rule := rules[tuple]
 				b.pendingDeletes = append(b.pendingDeletes, pendingRuleDelete{
-					iface:  iface,
-					ruleID: rule.ruleID,
+					iface:       iface,
+					ruleID:      rule.ruleID,
+					tuple:       tuple,
+					targetQueue: rule.targetQueue,
 				})
 				delete(rules, tuple)
 			}
@@ -553,9 +570,14 @@ func (b *flowSteeringBalancer) tick(ctx context.Context) {
 		return
 	}
 
-	// Phase 0: drain any queued rule deletions (from Reconcile kill-switch,
-	// interface removal, worker shrink, or prior transient delete retry debt)
-	// off-lock BEFORE checking b.enabled so disables flush immediately.
+	// Phase 0: reconcile any crash/over-budget orphans persisted by a prior
+	// daemon (#20059), then drain queued rule deletions and feature restores
+	// off-lock BEFORE checking b.enabled so disables and startup recovery flush
+	// immediately.
+	b.reconcileJournalOrphans(ctx)
+	if ctx.Err() != nil || b.stopped.Load() {
+		return
+	}
 	b.drainPendingDeletes(ctx)
 	if ctx.Err() != nil || b.stopped.Load() {
 		return
@@ -635,6 +657,11 @@ func (b *flowSteeringBalancer) tick(ctx context.Context) {
 	// (ZERO ioctl calls while holding stateMu!).
 	deletesToRun, moveBatches, planGen, planSnap := b.computeTickPlan(status)
 	if ctx.Err() != nil || b.stopped.Load() {
+		if len(deletesToRun) > 0 {
+			b.stateMu.Lock()
+			b.pendingDeletes = append(b.pendingDeletes, deletesToRun...)
+			b.stateMu.Unlock()
+		}
 		return
 	}
 
@@ -952,8 +979,10 @@ func (b *flowSteeringBalancer) computeTickPlan(
 				for _, tuple := range ineffectiveTuples {
 					rule := rules[tuple]
 					deletesToRun = append(deletesToRun, pendingRuleDelete{
-						iface:  iface,
-						ruleID: rule.ruleID,
+						iface:       iface,
+						ruleID:      rule.ruleID,
+						tuple:       tuple,
+						targetQueue: rule.targetQueue,
 					})
 					delete(rules, tuple)
 					b.ineffectiveUntil[iface][tuple] = now.Add(flowSteerIneffectiveBackoff)
@@ -1183,7 +1212,7 @@ func (b *flowSteeringBalancer) collectInvalidQueueRuleDeletesLocked(
 	out := make([]pendingRuleDelete, 0, len(toDelete))
 	for _, tuple := range toDelete {
 		rule := rules[tuple]
-		out = append(out, pendingRuleDelete{iface: iface, ruleID: rule.ruleID})
+		out = append(out, pendingRuleDelete{iface: iface, ruleID: rule.ruleID, tuple: tuple, targetQueue: rule.targetQueue})
 		delete(rules, tuple)
 	}
 	if len(rules) == 0 {
@@ -1274,7 +1303,7 @@ func (b *flowSteeringBalancer) removeManagedTuplesLocked(
 	out := make([]pendingRuleDelete, 0, len(toDelete))
 	for _, tuple := range toDelete {
 		rule := rules[tuple]
-		out = append(out, pendingRuleDelete{iface: iface, ruleID: rule.ruleID})
+		out = append(out, pendingRuleDelete{iface: iface, ruleID: rule.ruleID, tuple: tuple, targetQueue: rule.targetQueue})
 		delete(rules, tuple)
 	}
 	if len(rules) == 0 {
@@ -1311,8 +1340,10 @@ func (b *flowSteeringBalancer) enqueueInterfaceManagedRulesLocked(iface string) 
 	for _, tuple := range tuples {
 		rule := rules[tuple]
 		b.pendingDeletes = append(b.pendingDeletes, pendingRuleDelete{
-			iface:  iface,
-			ruleID: rule.ruleID,
+			iface:       iface,
+			ruleID:      rule.ruleID,
+			tuple:       tuple,
+			targetQueue: rule.targetQueue,
 		})
 	}
 	delete(b.managedRules, iface)
@@ -1397,6 +1428,7 @@ func (b *flowSteeringBalancer) executeDeletesOffLock(ctx context.Context, delete
 		b.pendingDeletes = append(b.pendingDeletes, requeue...)
 		b.stateMu.Unlock()
 	}
+	b.persistJournalSnapshot()
 }
 
 func (b *flowSteeringBalancer) executeMoveBatchesOffLock(
@@ -1439,9 +1471,12 @@ func (b *flowSteeringBalancer) executeMoveBatchesOffLock(
 						b.enqueuePendingDelete(pendingRuleDelete{
 							iface:       iface,
 							ruleID:      mv.oldRuleID,
+							tuple:       mv.tuple,
+							targetQueue: mv.fromQueue,
 							retries:     1,
 							nextAttempt: b.now().Add(flowSteerDeleteRetryInit),
 						})
+						b.persistJournalSnapshot()
 						slog.Warn("flow-steering: transient delete failure before re-steer; deferring replace",
 							"iface", iface, "rule_id", mv.oldRuleID, "err", err)
 						continue
@@ -1493,12 +1528,14 @@ func (b *flowSteeringBalancer) executeMoveBatchesOffLock(
 			committed := b.commitInstalledRule(iface, planGen, mv, ruleID, planSnap, b.now())
 			if !committed {
 				if ctx.Err() == nil {
-					b.executeDeletesOffLock(ctx, []pendingRuleDelete{{iface: iface, ruleID: ruleID}})
+					b.executeDeletesOffLock(ctx, []pendingRuleDelete{{iface: iface, ruleID: ruleID, tuple: mv.tuple, targetQueue: mv.toQueue}})
 				} else {
-					b.enqueuePendingDelete(pendingRuleDelete{iface: iface, ruleID: ruleID})
+					b.enqueuePendingDelete(pendingRuleDelete{iface: iface, ruleID: ruleID, tuple: mv.tuple, targetQueue: mv.toQueue})
+					b.persistJournalSnapshot()
 				}
 				return
 			}
+			b.persistJournalSnapshot()
 			slog.Debug("flow-steering: steered elephant flow",
 				"iface", iface, "rule_id", ruleID,
 				"flow_type", mv.tuple.flowType,
@@ -1823,10 +1860,16 @@ func (d *Daemon) reconcileFlowSteering(enabled bool, workers int, allowed []stri
 	b := d.flowSteering
 	if b == nil {
 		if !enabled || workers <= 1 || len(allowed) == 0 {
+			parentCtx := d.daemonCtx
 			d.flowSteeringMu.Unlock()
+			// Even when flow steering starts disabled, reclaim any orphan
+			// rules journaled by a prior crashed daemon asynchronously off
+			// d.applySem (#20059).
+			scheduleDisabledFlowSteerOrphanCleanup(parentCtx, defaultFlowSteerJournalPath)
 			return
 		}
 		b = newFlowSteeringBalancer(newIoctlFlowSteerNIC(), d.userspaceDataplaneStatus)
+		b.journalPath = defaultFlowSteerJournalPath
 		d.flowSteering = b
 	}
 	parentCtx := d.daemonCtx

@@ -207,6 +207,19 @@ func (f *fakeFlowSteerNIC) disableNtuple(ctx context.Context, iface string) erro
 	return nil
 }
 
+func (f *fakeFlowSteerNIC) readRule(ctx context.Context, iface string, ruleID uint32) (flowSteerTuple, uint32, bool, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return flowSteerTuple{}, 0, false, ctx.Err()
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	r, ok := f.activeRules[iface][ruleID]
+	if !ok {
+		return flowSteerTuple{}, 0, false, nil
+	}
+	return r.tuple, r.queue, true, nil
+}
+
 func (f *fakeFlowSteerNIC) readQueueCount(iface string) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
