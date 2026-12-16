@@ -162,3 +162,51 @@ pub(in crate::afxdp) fn write_eth_header_or_qinq(
         super::write_eth_header_slice(buf, dst_mac, src_mac, vlan_id, ether_type)
     }
 }
+
+/// Crate-visible L3-offset entry point for top-level `crate::nat64` (#20224),
+/// sharing the single canonical stacked-tag Ethernet parser SSOT.
+#[inline]
+pub(crate) fn parse_ethernet_tags_l3_offset(frame: &[u8]) -> Option<usize> {
+    parse_ethernet_tags(frame).map(|parsed| parsed.l3_offset)
+}
+
+/// Crate-visible QinQ-aware Ethernet header length for `crate::nat64` (#20191).
+/// `qinq` carries `(outer_tpid, outer_vlan_id, inner_vlan_id)`.
+#[inline]
+pub(crate) fn eth_header_len_with_qinq_parts(
+    vlan_id: u16,
+    qinq: Option<(u16, u16, u16)>,
+) -> usize {
+    eth_header_len_with_qinq(
+        vlan_id,
+        qinq.map(|(outer_tpid, outer_vlan_id, inner_vlan_id)| QinqEgressTag {
+            outer_tpid,
+            outer_vlan_id,
+            inner_vlan_id,
+        }),
+    )
+}
+
+/// Crate-visible QinQ-aware Ethernet header writer for `crate::nat64` (#20191).
+#[inline]
+pub(crate) fn write_eth_header_or_qinq_parts(
+    buf: &mut [u8],
+    dst_mac: [u8; 6],
+    src_mac: [u8; 6],
+    vlan_id: u16,
+    qinq: Option<(u16, u16, u16)>,
+    ether_type: u16,
+) -> Option<()> {
+    write_eth_header_or_qinq(
+        buf,
+        dst_mac,
+        src_mac,
+        vlan_id,
+        qinq.map(|(outer_tpid, outer_vlan_id, inner_vlan_id)| QinqEgressTag {
+            outer_tpid,
+            outer_vlan_id,
+            inner_vlan_id,
+        }),
+        ether_type,
+    )
+}

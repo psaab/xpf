@@ -1973,10 +1973,9 @@ fn nat64_l2_offset_canary() {
     };
     assert_eq!(frame_l3_offset(&untagged), Some(14));
 
-    // #9888: a QinQ double tag is NOT unwound — single-unwrap offset 18,
-    // matching frame/inspect::frame_l3_offset. Unreachable in production
-    // (the shim drops this shape with qinq_drop); pinned so a future
-    // steering change cannot silently reinterpret the inner tag as IP.
+    // #19587/#20224: NAT64 delegates L2 tag parsing to the canonical stacked-tag
+    // parser (`afxdp::frame::qinq::parse_ethernet_tags`), so a QinQ double tag
+    // (outer TPID + inner 0x8100) resolves to L3 offset 22.
     let mut qinq = vec![0u8; 12];
     qinq.extend_from_slice(&0x8100u16.to_be_bytes()); // outer TPID
     qinq.extend_from_slice(&0x0064u16.to_be_bytes()); // outer TCI VID 100
@@ -1984,7 +1983,7 @@ fn nat64_l2_offset_canary() {
     qinq.extend_from_slice(&0x00c8u16.to_be_bytes()); // inner TCI VID 200
     qinq.extend_from_slice(&0x0800u16.to_be_bytes()); // payload ethertype
     qinq.extend_from_slice(&[0u8; 64]);
-    assert_eq!(frame_l3_offset(&qinq), Some(18));
+    assert_eq!(frame_l3_offset(&qinq), Some(22));
 }
 
 #[test]

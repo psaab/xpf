@@ -589,6 +589,7 @@ pub(super) fn try_nat64_icmp_error_match_from_frame(
     nat64_match::try_nat64_icmp_error_match(frame, meta, &mut ctx, now_ns)
 }
 
+#[cfg(any(test, feature = "fuzz-harness"))]
 pub(super) fn build_nat_reversed_icmp_error_v4(
     frame: &[u8],
     meta: UserspaceDpMeta,
@@ -597,9 +598,19 @@ pub(super) fn build_nat_reversed_icmp_error_v4(
     builders::build_nat_reversed_icmp_error_v4(frame, meta, icmp_match)
 }
 
+pub(super) fn build_nat_reversed_icmp_error_v4_with_qinq(
+    frame: &[u8],
+    meta: UserspaceDpMeta,
+    icmp_match: &EmbeddedIcmpMatch,
+    qinq: Option<crate::afxdp::types::QinqEgressTag>,
+) -> Option<Vec<u8>> {
+    builders::build_nat_reversed_icmp_error_v4_with_qinq(frame, meta, icmp_match, qinq)
+}
+
 /// #6474: OUTBOUND ICMP error through source NAT — rewrite the outer
 /// source and the embedded quote to the session's external identity
 /// (RFC 5508 §4). See [`builders::build_snat_outbound_icmp_error_v4`].
+#[cfg(any(test, feature = "fuzz-harness"))]
 pub(super) fn build_snat_outbound_icmp_error_v4(
     frame: &[u8],
     meta: UserspaceDpMeta,
@@ -608,7 +619,17 @@ pub(super) fn build_snat_outbound_icmp_error_v4(
     builders::build_snat_outbound_icmp_error_v4(frame, meta, icmp_match)
 }
 
+pub(super) fn build_snat_outbound_icmp_error_v4_with_qinq(
+    frame: &[u8],
+    meta: UserspaceDpMeta,
+    icmp_match: &EmbeddedIcmpMatch,
+    qinq: Option<crate::afxdp::types::QinqEgressTag>,
+) -> Option<Vec<u8>> {
+    builders::build_snat_outbound_icmp_error_v4_with_qinq(frame, meta, icmp_match, qinq)
+}
+
 /// #6474: IPv6 twin of [`build_snat_outbound_icmp_error_v4`].
+#[cfg(any(test, feature = "fuzz-harness"))]
 pub(super) fn build_snat_outbound_icmp_error_v6(
     frame: &[u8],
     meta: UserspaceDpMeta,
@@ -617,12 +638,31 @@ pub(super) fn build_snat_outbound_icmp_error_v6(
     builders::build_snat_outbound_icmp_error_v6(frame, meta, icmp_match)
 }
 
+pub(super) fn build_snat_outbound_icmp_error_v6_with_qinq(
+    frame: &[u8],
+    meta: UserspaceDpMeta,
+    icmp_match: &EmbeddedIcmpMatch,
+    qinq: Option<crate::afxdp::types::QinqEgressTag>,
+) -> Option<Vec<u8>> {
+    builders::build_snat_outbound_icmp_error_v6_with_qinq(frame, meta, icmp_match, qinq)
+}
+
+#[cfg(any(test, feature = "fuzz-harness"))]
 pub(super) fn build_nat_reversed_icmp_error_v6(
     frame: &[u8],
     meta: UserspaceDpMeta,
     icmp_match: &EmbeddedIcmpMatch,
 ) -> Option<Vec<u8>> {
     builders::build_nat_reversed_icmp_error_v6(frame, meta, icmp_match)
+}
+
+pub(super) fn build_nat_reversed_icmp_error_v6_with_qinq(
+    frame: &[u8],
+    meta: UserspaceDpMeta,
+    icmp_match: &EmbeddedIcmpMatch,
+    qinq: Option<crate::afxdp::types::QinqEgressTag>,
+) -> Option<Vec<u8>> {
+    builders::build_nat_reversed_icmp_error_v6_with_qinq(frame, meta, icmp_match, qinq)
 }
 
 /// Fuzz entrypoint exercising RFC 5508 embedded ICMPv4/ICMPv6 parsing and

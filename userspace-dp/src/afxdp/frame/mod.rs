@@ -179,7 +179,8 @@ pub(crate) use inspect::forwarding_l2_view_for_test;
 //     the clamp helpers, which are only used inside frame/mod.rs).
 #[allow(unused_imports)]
 pub(in crate::afxdp) use tcp::{
-    SYN_COOKIE_REPLY_MAX_FRAME_LEN, build_reject_rst_frame, build_syn_cookie_ack_rst_frame_into,
+    SYN_COOKIE_REPLY_MAX_FRAME_LEN, build_reject_rst_frame, build_reject_rst_frame_with_vlan,
+    build_syn_cookie_ack_rst_frame_into,
     build_syn_cookie_syn_ack_frame_into, extract_tcp_seq_ack_window,
     extract_tcp_seq_ack_window_from_meta, extract_tcp_seq_ack_window_scale, frame_has_tcp_rst,
     tcp_payload_offset, tcp_payload_offset_from_l3,
@@ -490,11 +491,18 @@ pub(super) fn build_nat64_forwarded_frames_with_dscp(
     // only for a non-IP ingress family, which `build_nat64_inner_frame`
     // rejects anyway, so fall back to the ingress meta there (the build
     // then fails closed as before).
-    let translated_meta = nat64_translated_meta(meta, decision);
+    let translated_meta = nat64_translated_meta(meta, decision, forwarding);
     let mss_meta = translated_meta.unwrap_or(meta);
     let selected_tcp_mss =
         crate::afxdp::forwarding::select_tcp_mss(forwarding, decision, &mss_meta);
-    let mut inner = build_nat64_inner_frame(frame, meta, decision, nat64_reverse, no_v6_frag_header)?;
+    let mut inner = build_nat64_inner_frame(
+        frame,
+        meta,
+        decision,
+        nat64_reverse,
+        no_v6_frag_header,
+        forwarding,
+    )?;
     if selected_tcp_mss > 0 {
         if let Some(l3) = frame_l3_offset(&inner) {
             let _ = tcp::clamp_tcp_mss_frame(&mut inner, l3, selected_tcp_mss);
@@ -851,6 +859,7 @@ pub(super) fn build_nat64_l3_packet_for_slow_path(
 fn nat64_translated_meta(
     meta: ForwardPacketMeta,
     decision: &SessionDecision,
+    forwarding: &ForwardingState,
 ) -> Option<ForwardPacketMeta> {
     let translated_family = match meta.addr_family as i32 {
         libc::AF_INET6 => libc::AF_INET as u8,
@@ -860,12 +869,12 @@ fn nat64_translated_meta(
     let mut out = meta;
     out.addr_family = translated_family;
     // The built frame carries its own ethernet header, sized by the egress
-    // VLAN rather than by the ingress one `meta.l3_offset` describes.
-    out.l3_offset = if decision.resolution.tx_vlan_id > 0 {
-        18
-    } else {
-        14
-    };
+    // VLAN / stacked QinQ tag rather than by the ingress one `meta.l3_offset`
+    // describes (#20191).
+    let qinq_tag = forwarding
+        .parity
+        .qinq_egress_tag(decision.resolution.egress_ifindex);
+    out.l3_offset = qinq::eth_header_len_with_qinq(decision.resolution.tx_vlan_id, qinq_tag) as u16;
     Some(out)
 }
 
@@ -875,10 +884,16 @@ fn build_nat64_inner_frame(
     decision: &SessionDecision,
     nat64_reverse: Option<&Nat64ReverseInfo>,
     no_v6_frag_header: bool,
+    forwarding: &ForwardingState,
 ) -> Option<crate::afxdp::cos::redirect_pool::PooledBuffer> {
     let dst_mac = decision.resolution.neighbor_mac?;
     let src_mac = decision.resolution.src_mac?;
     let vlan_id = decision.resolution.tx_vlan_id;
+    let qinq_tag = forwarding
+        .parity
+        .qinq_egress_tag(decision.resolution.egress_ifindex);
+    let qinq_parts = qinq_tag.map(|t| (t.outer_tpid, t.outer_vlan_id, t.inner_vlan_id));
+    let v6_to_v4_l2_extra = if qinq_tag.is_some() { 8 } else { 4 };
 
     match meta.addr_family as i32 {
         libc::AF_INET6 => {
@@ -901,11 +916,11 @@ fn build_nat64_inner_frame(
             if let Some(l3) = frame_l3_offset(frame)
                 && is_non_first_fragment(frame.get(l3..)?, libc::AF_INET6 as u8)
             {
-                let capacity = frame.len().checked_add(4)?;
+                let capacity = frame.len().checked_add(v6_to_v4_l2_extra)?;
                 let mut out = crate::afxdp::cos::redirect_pool::checkout_with_capacity(capacity);
                 crate::afxdp::cos::redirect_pool::extend_pooled_for_build(&mut out, capacity);
-                let Some(written) = crate::nat64::build_nat64_v6_to_v4_nonfirst_frame_into(
-                    &mut out, frame, snat_v4, dst_v4, dst_mac, src_mac, vlan_id,
+                let Some(written) = crate::nat64::build_nat64_v6_to_v4_nonfirst_frame_into_with_qinq(
+                    &mut out, frame, snat_v4, dst_v4, dst_mac, src_mac, vlan_id, qinq_parts,
                 ) else {
                     crate::afxdp::cos::redirect_pool::recycle(out);
                     return None;
@@ -913,10 +928,10 @@ fn build_nat64_inner_frame(
                 out.truncate(written);
                 return Some(out);
             }
-            let capacity = frame.len().checked_add(4)?;
+            let capacity = frame.len().checked_add(v6_to_v4_l2_extra)?;
             let mut out = crate::afxdp::cos::redirect_pool::checkout_with_capacity(capacity);
             crate::afxdp::cos::redirect_pool::extend_pooled_for_build(&mut out, capacity);
-            let Some(written) = crate::nat64::build_nat64_v6_to_v4_frame_into(
+            let Some(written) = crate::nat64::build_nat64_v6_to_v4_frame_into_with_qinq(
                 &mut out,
                 frame,
                 snat_v4,
@@ -924,6 +939,7 @@ fn build_nat64_inner_frame(
                 dst_mac,
                 src_mac,
                 vlan_id,
+                qinq_parts,
                 no_v6_frag_header,
             ) else {
                 crate::afxdp::cos::redirect_pool::recycle(out);
@@ -968,7 +984,7 @@ fn build_nat64_inner_frame(
                     .is_some_and(|l3p| is_non_first_fragment(l3p, libc::AF_INET as u8))
             });
             let written = if reverse_non_first {
-                crate::nat64::build_nat64_v4_to_v6_nonfirst_frame_into(
+                crate::nat64::build_nat64_v4_to_v6_nonfirst_frame_into_with_qinq(
                     &mut out,
                     frame,
                     info.orig_dst_v6,
@@ -976,9 +992,10 @@ fn build_nat64_inner_frame(
                     dst_mac,
                     src_mac,
                     vlan_id,
+                    qinq_parts,
                 )
             } else {
-                crate::nat64::build_nat64_v4_to_v6_frame_into(
+                crate::nat64::build_nat64_v4_to_v6_frame_into_with_qinq(
                     &mut out,
                     frame,
                     info.orig_dst_v6,
@@ -986,6 +1003,7 @@ fn build_nat64_inner_frame(
                     dst_mac,
                     src_mac,
                     vlan_id,
+                    qinq_parts,
                 )
             };
             let Some(written) = written else {

@@ -267,7 +267,9 @@ use self::icmp::{
 };
 #[cfg(test)]
 use self::icmp_embed::{
-    EmbeddedIcmpMatch, try_embedded_icmp_nat_match_from_frame,
+    EmbeddedIcmpMatch, build_nat_reversed_icmp_error_v4, build_nat_reversed_icmp_error_v6,
+    build_snat_outbound_icmp_error_v4, build_snat_outbound_icmp_error_v6,
+    try_embedded_icmp_nat_match_from_frame,
     try_embedded_icmp_nat_match_from_frame_with_ingress_zone,
     try_embedded_icmp_nat_match_from_frame_without_ingress_zone,
     try_embedded_icmp_session_match_from_frame,
@@ -275,17 +277,19 @@ use self::icmp_embed::{
 use self::icmp_embed::{
     EmbeddedMatchOutcome,
     Nat64IcmpErrorMatch,
-    build_nat_reversed_icmp_error_v4,
-    build_nat_reversed_icmp_error_v6,
-    build_snat_outbound_icmp_error_v4,
-    build_snat_outbound_icmp_error_v6,
+    build_nat_reversed_icmp_error_v4_with_qinq,
+    build_nat_reversed_icmp_error_v6_with_qinq,
+    build_snat_outbound_icmp_error_v4_with_qinq,
+    build_snat_outbound_icmp_error_v6_with_qinq,
     finalize_embedded_icmp_resolution_parts,
     // #8271: production names the frame slice explicitly; it also supplies the
     try_embedded_icmp_nat_match_from_frame_with_owner_indexes,
     try_nat64_icmp_error_match_from_frame,
 };
+#[cfg(test)]
+use self::icmp_ptb::build_frag_needed_v4;
 use self::icmp_ptb::{
-    EgressMtuDecision, build_frag_needed_v4, build_packet_too_big_v6,
+    EgressMtuDecision, build_frag_needed_v4_with_phys, build_packet_too_big_v6_with_phys,
     forwarded_egress_mtu_decision, ptb_reply_suppressed,
 };
 #[cfg(test)]
@@ -326,7 +330,12 @@ pub(crate) use self::types::forwarding::{ForwardingDisposition, ForwardingResolu
 // shared writer instead of a private hardcoded copy, so any future
 // VLAN/TPID/PCP/DEI/ethertype change in the shared module propagates
 // to NAT64 automatically.
+#[cfg(test)]
 pub(crate) use self::frame::write_eth_header_slice;
+// #20191/#20224: expose canonical stacked-QinQ L2 parse/size/write helpers to `crate::nat64`.
+pub(crate) use self::frame::qinq::{
+    eth_header_len_with_qinq_parts, parse_ethernet_tags_l3_offset, write_eth_header_or_qinq_parts,
+};
 // #4435: same rationale as the writer above — expose the canonical
 // IPv6 ext-header loop bound so `crate::nat64`'s private walkers stay
 // in lockstep with the forwarding/screen paths (one const, no skew).

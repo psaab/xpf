@@ -1317,6 +1317,61 @@ pub(super) fn retry_pending_neigh_with_sessions(
             }
             continue;
         }
+        // #20191: QinQ egress is excluded from in-place rewrite (which emits only
+        // 14/18B L2 headers). Build via the pooled copy builder so stacked S-TAG +
+        // C-TAG headers are emitted identically to immediate TX dispatch.
+        if forwarding
+            .parity
+            .qinq_egress_tag(decision.resolution.egress_ifindex)
+            .is_some()
+        {
+            let built = area
+                .slice(pkt.desc.addr as usize, pkt.desc.len as usize)
+                .and_then(|raw| {
+                    crate::afxdp::frame::build_forwarded_frame_from_frame_with_options(
+                        raw,
+                        pkt.meta,
+                        &decision,
+                        forwarding,
+                        crate::afxdp::frame::ForwardFrameBuildOptions {
+                            apply_nat_on_fabric: false,
+                            expected_ports,
+                            dscp_rewrite: cos.dscp_rewrite,
+                            allow_sub1280_outer_frag: false,
+                        },
+                        Some(dynamic_neighbors),
+                    )
+                });
+            if let Some((built_bytes, _)) = built {
+                let target_binding = if target_idx == binding_index {
+                    Some(&mut *binding)
+                } else {
+                    binding_by_index_mut(left, binding_index, binding, right, target_idx)
+                };
+                if let Some(target) = target_binding {
+                    target.tx_pipeline.pending_tx_local.push_back(TxRequest {
+                        bytes: built_bytes,
+                        expected_ports: None,
+                        expected_addr_family: pkt.meta.addr_family,
+                        expected_protocol: pkt.meta.protocol,
+                        flow_key: pkt.flow_key.clone(),
+                        egress_ifindex: decision.resolution.egress_ifindex,
+                        cos_queue_id: cos.queue_id,
+                        dscp_rewrite: cos.dscp_rewrite,
+                        mirror_clone: false,
+                        overlap_admissions: retry_overlap_admissions_10659.take(),
+                        enqueue_ns: 0,
+                    });
+                    bound_pending_tx_local(target);
+                    target.tx_counters.pending_copy_tx_packets += 1;
+                    counters.touched = true;
+                }
+            } else {
+                counters.record_forward_build_failure();
+            }
+            recycle_pending_neigh_source(binding, &pkt, now_ns);
+            continue;
+        }
         let selected_tcp_mss = select_tcp_mss(forwarding, &decision, &pkt.meta.into());
         let Some(rewrite_result) = rewrite_forwarded_frame_in_place(
             &*area,

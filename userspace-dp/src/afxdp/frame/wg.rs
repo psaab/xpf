@@ -21,9 +21,7 @@
 use super::super::wg::{EncapError, POLY1305_TAG_LEN, WG_DATA_HEADER_LEN, padded_len_capped};
 use super::super::*;
 use super::checksum::checksum16_ipv6;
-use super::headers::{
-    write_eth_header_slice, write_ipv4_tunnel_header, write_ipv6_header, write_udp_header,
-};
+use super::headers::{write_ipv4_tunnel_header, write_ipv6_header, write_udp_header};
 use std::net::IpAddr;
 
 /// Inner budget for `outer_mtu` (mirrors `wg_control::mtu::wg_inner_budget`).
@@ -871,8 +869,16 @@ pub(super) fn wg_encap_frame(
         Some(_) => forwarding.egress_tx_vlan_id(physical_egress_ifindex),
         None => decision.resolution.tx_vlan_id,
     };
+    let qinq_tag = forwarding
+        .parity
+        .qinq_egress_tag(physical_egress_ifindex)
+        .or_else(|| {
+            forwarding
+                .parity
+                .qinq_egress_tag(outer_resolution.resolution.egress_ifindex)
+        });
     let dst_mac = outer_resolution.resolution.neighbor_mac?;
-    let outer_eth_len = if vlan_id > 0 { 18 } else { 14 };
+    let outer_eth_len = super::qinq::eth_header_len_with_qinq(vlan_id, qinq_tag);
     let inner_budget = wg_inner_budget(outer_mtu, outer_v6);
     let wg_record_len = WG_DATA_HEADER_LEN + padded_len_capped(inner_packet.len(), inner_budget) + POLY1305_TAG_LEN;
     // #16512: an IPv6 inner in (budget, 1280] on a sub-1280 tunnel is
@@ -965,11 +971,12 @@ pub(super) fn wg_encap_frame(
         let frame_len = outer_eth_len + outer_ip_len + udp_len;
         out.truncate(frame_len);
 
-        write_eth_header_slice(
+        super::qinq::write_eth_header_or_qinq(
             out.get_mut(..outer_eth_len)?,
             dst_mac,
             src_mac,
             vlan_id,
+            qinq_tag,
             if outer_v6 { 0x86dd } else { 0x0800 },
         )?;
 

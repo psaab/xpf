@@ -615,24 +615,27 @@ pub(in crate::afxdp) fn compute_forwarded_egress_ptb_with_dynamic_and_dscp(
                 // cookie (#3035) precedent; the PHYSICAL index stays for the XSK
                 // transmit and the #5856 per-zone bucket below. Untagged: logical
                 // == physical (no-op).
-                let logical_ingress = resolve_ingress_logical_ifindex(
-                    forwarding,
-                    ingress_ident.ifindex,
-                    ptb_meta.ingress_vlan_id,
-                )
-                .unwrap_or(ingress_ident.ifindex);
+                let logical_ingress =
+                    crate::afxdp::icmp::resolve_generated_reply_logical_ingress(
+                        forwarding,
+                        ingress_ident.ifindex,
+                        ptb_meta,
+                        source_frame,
+                    );
                 let built = match meta.addr_family as i32 {
-                    libc::AF_INET => build_frag_needed_v4(
+                    libc::AF_INET => build_frag_needed_v4_with_phys(
                         source_frame,
                         ptb_meta,
                         logical_ingress,
+                        ingress_ident.ifindex,
                         forwarding,
                         next_hop_mtu,
                     ),
-                    libc::AF_INET6 => build_packet_too_big_v6(
+                    libc::AF_INET6 => build_packet_too_big_v6_with_phys(
                         source_frame,
                         ptb_meta,
                         logical_ingress,
+                        ingress_ident.ifindex,
                         forwarding,
                         next_hop_mtu as u32,
                     ),
@@ -656,11 +659,20 @@ pub(in crate::afxdp) fn compute_forwarded_egress_ptb_with_dynamic_and_dscp(
                 // reject path), so VLAN sub-interfaces on one physical port share
                 // that port's limiter (unzoned / unknown → the shared
                 // `PACKET_TOO_BIG_FALLBACK_LIMITER`).
-                let from_zone_id = forwarding
-                    .ifindex_to_zone_id
-                    .get(&ingress_ident.ifindex)
-                    .copied()
-                    .unwrap_or(0);
+                let from_zone_id = if forwarding.l2.lookup_bvi(logical_ingress).is_some() {
+                    forwarding
+                        .ifindex_to_zone_id
+                        .get(&logical_ingress)
+                        .or_else(|| forwarding.ifindex_to_zone_id.get(&ingress_ident.ifindex))
+                        .copied()
+                        .unwrap_or(0)
+                } else {
+                    forwarding
+                        .ifindex_to_zone_id
+                        .get(&ingress_ident.ifindex)
+                        .copied()
+                        .unwrap_or(0)
+                };
                 // #9901 (F-074) / #20317: key the limiter's per-source tier on
                 // the shim-stamped pre-NAT META addrs rather than re-parsing
                 // `source_frame` bytes (`source_frame` is also the pre-NAT /
@@ -843,9 +855,12 @@ pub(in crate::afxdp) fn enqueue_forwarded_ptb_reply(
     dbg: &mut DebugPollCounters,
     counters: &mut BatchCounters,
 ) {
-    let logical_ingress =
-        resolve_ingress_logical_ifindex(forwarding, ingress_ident.ifindex, meta.ingress_vlan_id)
-            .unwrap_or(ingress_ident.ifindex);
+    let logical_ingress = crate::afxdp::icmp::resolve_generated_reply_logical_ingress(
+        forwarding,
+        ingress_ident.ifindex,
+        meta.into(),
+        &ptb_bytes,
+    );
     // #15268: the PTB's zone token was already taken in
     // `compute_forwarded_egress_ptb_with_dynamic`, so admission is the
     // successful settle below.

@@ -65,10 +65,20 @@ fn inbound_icmp_error_v6_checksum_valid(payload: &[u8], icmp_offset: usize) -> b
 /// Rewrite an IPv4 ICMP error packet so it appears to originate from
 /// (and be addressed to) the original pre-NAT client. Mirrors
 /// `icmp_embed.rs:531-643` literally.
+#[cfg(any(test, feature = "fuzz-harness"))]
 pub(in crate::afxdp::icmp_embed) fn build_nat_reversed_icmp_error_v4(
     frame: &[u8],
     meta: UserspaceDpMeta,
     icmp_match: &EmbeddedIcmpMatch,
+) -> Option<Vec<u8>> {
+    build_nat_reversed_icmp_error_v4_with_qinq(frame, meta, icmp_match, None)
+}
+
+pub(in crate::afxdp::icmp_embed) fn build_nat_reversed_icmp_error_v4_with_qinq(
+    frame: &[u8],
+    meta: UserspaceDpMeta,
+    icmp_match: &EmbeddedIcmpMatch,
+    qinq: Option<crate::afxdp::types::QinqEgressTag>,
 ) -> Option<Vec<u8>> {
     let l3 = meta.l3_offset as usize;
     let l4 = meta.l4_offset as usize;
@@ -120,13 +130,14 @@ pub(in crate::afxdp::icmp_embed) fn build_nat_reversed_icmp_error_v4(
         return None;
     }
 
-    let out_eth_len = if vlan_id > 0 { 18 } else { 14 };
+    let out_eth_len = crate::afxdp::frame::qinq::eth_header_len_with_qinq(vlan_id, qinq);
     let mut out = vec![0u8; out_eth_len + payload.len()];
-    write_eth_header_slice(
+    crate::afxdp::frame::qinq::write_eth_header_or_qinq(
         out.get_mut(..out_eth_len)?,
         dst_mac,
         src_mac,
         vlan_id,
+        qinq,
         0x0800,
     )?;
     out.get_mut(out_eth_len..)?.copy_from_slice(payload);
@@ -250,10 +261,20 @@ pub(in crate::afxdp::icmp_embed) fn build_nat_reversed_icmp_error_v4(
 /// Rewrite an IPv6 ICMPv6 error packet so it appears to originate
 /// from (and be addressed to) the original pre-NAT client. Mirrors
 /// `icmp_embed.rs:645-734` literally.
+#[cfg(any(test, feature = "fuzz-harness"))]
 pub(in crate::afxdp::icmp_embed) fn build_nat_reversed_icmp_error_v6(
     frame: &[u8],
     meta: UserspaceDpMeta,
     icmp_match: &EmbeddedIcmpMatch,
+) -> Option<Vec<u8>> {
+    build_nat_reversed_icmp_error_v6_with_qinq(frame, meta, icmp_match, None)
+}
+
+pub(in crate::afxdp::icmp_embed) fn build_nat_reversed_icmp_error_v6_with_qinq(
+    frame: &[u8],
+    meta: UserspaceDpMeta,
+    icmp_match: &EmbeddedIcmpMatch,
+    qinq: Option<crate::afxdp::types::QinqEgressTag>,
 ) -> Option<Vec<u8>> {
     let l3 = meta.l3_offset as usize;
     let l4 = meta.l4_offset as usize;
@@ -299,13 +320,14 @@ pub(in crate::afxdp::icmp_embed) fn build_nat_reversed_icmp_error_v6(
         return None;
     }
 
-    let out_eth_len = if vlan_id > 0 { 18 } else { 14 };
+    let out_eth_len = crate::afxdp::frame::qinq::eth_header_len_with_qinq(vlan_id, qinq);
     let mut out = vec![0u8; out_eth_len + payload.len()];
-    write_eth_header_slice(
+    crate::afxdp::frame::qinq::write_eth_header_or_qinq(
         out.get_mut(..out_eth_len)?,
         dst_mac,
         src_mac,
         vlan_id,
+        qinq,
         0x86dd,
     )?;
     out.get_mut(out_eth_len..)?.copy_from_slice(payload);
@@ -470,10 +492,20 @@ pub(in crate::afxdp::icmp_embed) fn build_nat_reversed_icmp_error_v6(
 /// `nat.rewrite_dst`, and embedded source port to `nat.rewrite_dst_port` (when
 /// port-translated) so the server accepts the error and associates it with its
 /// socket while the private client remains translated to `nat.rewrite_src`.
+#[cfg(any(test, feature = "fuzz-harness"))]
 pub(in crate::afxdp::icmp_embed) fn build_snat_outbound_icmp_error_v4(
     frame: &[u8],
     meta: UserspaceDpMeta,
     icmp_match: &EmbeddedIcmpMatch,
+) -> Option<Vec<u8>> {
+    build_snat_outbound_icmp_error_v4_with_qinq(frame, meta, icmp_match, None)
+}
+
+pub(in crate::afxdp::icmp_embed) fn build_snat_outbound_icmp_error_v4_with_qinq(
+    frame: &[u8],
+    meta: UserspaceDpMeta,
+    icmp_match: &EmbeddedIcmpMatch,
+    qinq: Option<crate::afxdp::types::QinqEgressTag>,
 ) -> Option<Vec<u8>> {
     let l3 = meta.l3_offset as usize;
     let l4 = meta.l4_offset as usize;
@@ -513,13 +545,14 @@ pub(in crate::afxdp::icmp_embed) fn build_snat_outbound_icmp_error_v4(
         return None;
     }
 
-    let out_eth_len = if vlan_id > 0 { 18 } else { 14 };
+    let out_eth_len = crate::afxdp::frame::qinq::eth_header_len_with_qinq(vlan_id, qinq);
     let mut out = vec![0u8; out_eth_len + payload.len()];
-    write_eth_header_slice(
+    crate::afxdp::frame::qinq::write_eth_header_or_qinq(
         out.get_mut(..out_eth_len)?,
         dst_mac,
         src_mac,
         vlan_id,
+        qinq,
         0x0800,
     )?;
     out.get_mut(out_eth_len..)?.copy_from_slice(payload);
@@ -631,10 +664,20 @@ pub(in crate::afxdp::icmp_embed) fn build_snat_outbound_icmp_error_v4(
 /// #14665 / #19316: composed SNAT66+DNAT66 additionally rewrites outer
 /// destination, quoted source, and quoted source port to the real DNAT server
 /// (`nat.rewrite_dst` / `nat.rewrite_dst_port`) — see the v4 twin.
+#[cfg(any(test, feature = "fuzz-harness"))]
 pub(in crate::afxdp::icmp_embed) fn build_snat_outbound_icmp_error_v6(
     frame: &[u8],
     meta: UserspaceDpMeta,
     icmp_match: &EmbeddedIcmpMatch,
+) -> Option<Vec<u8>> {
+    build_snat_outbound_icmp_error_v6_with_qinq(frame, meta, icmp_match, None)
+}
+
+pub(in crate::afxdp::icmp_embed) fn build_snat_outbound_icmp_error_v6_with_qinq(
+    frame: &[u8],
+    meta: UserspaceDpMeta,
+    icmp_match: &EmbeddedIcmpMatch,
+    qinq: Option<crate::afxdp::types::QinqEgressTag>,
 ) -> Option<Vec<u8>> {
     let l3 = meta.l3_offset as usize;
     let l4 = meta.l4_offset as usize;
@@ -670,13 +713,14 @@ pub(in crate::afxdp::icmp_embed) fn build_snat_outbound_icmp_error_v6(
         return None;
     }
 
-    let out_eth_len = if vlan_id > 0 { 18 } else { 14 };
+    let out_eth_len = crate::afxdp::frame::qinq::eth_header_len_with_qinq(vlan_id, qinq);
     let mut out = vec![0u8; out_eth_len + payload.len()];
-    write_eth_header_slice(
+    crate::afxdp::frame::qinq::write_eth_header_or_qinq(
         out.get_mut(..out_eth_len)?,
         dst_mac,
         src_mac,
         vlan_id,
+        qinq,
         0x86dd,
     )?;
     out.get_mut(out_eth_len..)?.copy_from_slice(payload);

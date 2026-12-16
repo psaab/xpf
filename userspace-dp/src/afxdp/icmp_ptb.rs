@@ -678,18 +678,46 @@ pub(in crate::afxdp) fn build_frag_needed_v4(
     forwarding: &ForwardingState,
     next_hop_mtu: u16,
 ) -> Option<Vec<u8>> {
+    build_frag_needed_v4_with_phys(
+        frame,
+        meta,
+        ingress_ifindex,
+        ingress_ifindex,
+        forwarding,
+        next_hop_mtu,
+    )
+}
+
+pub(in crate::afxdp) fn build_frag_needed_v4_with_phys(
+    frame: &[u8],
+    meta: UserspaceDpMeta,
+    ingress_ifindex: i32,
+    physical_ifindex: i32,
+    forwarding: &ForwardingState,
+    next_hop_mtu: u16,
+) -> Option<Vec<u8>> {
     // #14642: never reflect a tunnel-decap synthetic zero-MAC header.
     if meta.meta_flags & super::icmp::TUNNEL_DECAP_INGRESS_FLAG != 0 {
         return None;
     }
-    let egress = forwarding.egress.get(&ingress_ifindex)?;
-    let (dst_mac, fallback_src_mac, ingress_tag) = super::icmp::ingress_reply_l2(frame)?;
+    // #20158/#20191: resolve logical ingress supporting IRB/BVI (rebound on
+    // `meta.ingress_ifindex`) and stacked QinQ frames even when caller passed
+    // the physical bind port.
+    let effective_ingress = super::icmp::resolve_generated_reply_logical_ingress(
+        forwarding,
+        ingress_ifindex,
+        meta,
+        frame,
+    );
+    let egress = forwarding.egress.get(&effective_ingress)?;
+    let (dst_mac, fallback_src_mac, ingress_tag, ingress_qinq) =
+        super::icmp::ingress_reply_l2_with_qinq(frame)?;
     // Cross-interface fallbacks must be non-link-local because link-local scope
     // is tied to its source interface; prefer lo0 within the same RI.
     let src_ip = egress.primary_v4.or_else(|| {
         let routing_instance = forwarding
             .ifindex_to_routing_instance
-            .get(&ingress_ifindex)
+            .get(&effective_ingress)
             .map(String::as_str)
             .unwrap_or("");
         let mut loopback_primary: Option<Ipv4Addr> = None;
@@ -728,7 +756,7 @@ pub(in crate::afxdp) fn build_frag_needed_v4(
                 .get(&connected.ifindex)
                 .and_then(|candidate| candidate.primary_v4)
                 .unwrap_or(connected.host);
-            if connected.ifindex != ingress_ifindex && source.is_link_local() {
+            if connected.ifindex != effective_ingress && source.is_link_local() {
                 continue;
             }
             let candidate = if is_loopback {
@@ -744,7 +772,7 @@ pub(in crate::afxdp) fn build_frag_needed_v4(
     })?;
     let src_mac = egress.src_mac;
     let l3 = match meta.l3_offset {
-        14 | 18 => meta.l3_offset as usize,
+        14 | 18 | 22 => meta.l3_offset as usize,
         _ => frame_l3_offset(frame)?,
     };
     let packet = frame.get(l3..)?;
@@ -759,11 +787,9 @@ pub(in crate::afxdp) fn build_frag_needed_v4(
     let total_len = u16::from_be_bytes([packet[2], packet[3]]) as usize;
     let packet_len = total_len.min(packet.len());
     let quoted_len = packet_len.min(ihl.saturating_add(8));
-    let tag = super::icmp::reflected_egress_tag(forwarding, ingress_ifindex, ingress_tag);
-    let eth_len = tag.header_len();
     let total_len = 20usize.checked_add(8)?.checked_add(quoted_len)?;
-    let mut out = Vec::with_capacity(eth_len + total_len);
-    write_eth_header_tagged(
+    let mut out = Vec::with_capacity(22 + total_len);
+    super::icmp::write_reflected_eth_header(
         &mut out,
         dst_mac,
         if src_mac == [0; 6] {
@@ -771,9 +797,13 @@ pub(in crate::afxdp) fn build_frag_needed_v4(
         } else {
             src_mac
         },
-        tag,
+        forwarding,
+        effective_ingress,
+        physical_ifindex,
+        ingress_tag,
+        ingress_qinq,
         0x0800,
-    );
+    )?;
     let ip_start = out.len();
     out.resize(ip_start + 20, 0);
     write_ipv4_header(
@@ -808,18 +838,37 @@ pub(in crate::afxdp) fn build_packet_too_big_v6(
     forwarding: &ForwardingState,
     mtu: u32,
 ) -> Option<Vec<u8>> {
+    build_packet_too_big_v6_with_phys(frame, meta, ingress_ifindex, ingress_ifindex, forwarding, mtu)
+}
+
+pub(in crate::afxdp) fn build_packet_too_big_v6_with_phys(
+    frame: &[u8],
+    meta: UserspaceDpMeta,
+    ingress_ifindex: i32,
+    physical_ifindex: i32,
+    forwarding: &ForwardingState,
+    mtu: u32,
+) -> Option<Vec<u8>> {
     // #14642: never reflect a tunnel-decap synthetic zero-MAC header.
     if meta.meta_flags & super::icmp::TUNNEL_DECAP_INGRESS_FLAG != 0 {
         return None;
     }
-    let egress = forwarding.egress.get(&ingress_ifindex)?;
-    let (dst_mac, fallback_src_mac, ingress_tag) = super::icmp::ingress_reply_l2(frame)?;
+    // #20158/#20191: resolve logical ingress supporting IRB/BVI and stacked QinQ.
+    let effective_ingress = super::icmp::resolve_generated_reply_logical_ingress(
+        forwarding,
+        ingress_ifindex,
+        meta,
+        frame,
+    );
+    let egress = forwarding.egress.get(&effective_ingress)?;
+    let (dst_mac, fallback_src_mac, ingress_tag, ingress_qinq) =
+        super::icmp::ingress_reply_l2_with_qinq(frame)?;
     // Cross-interface fallbacks must be non-link-local because link-local scope
     // is tied to its source interface; prefer lo0 within the same RI.
     let src_ip = egress.primary_v6.or_else(|| {
         let routing_instance = forwarding
             .ifindex_to_routing_instance
-            .get(&ingress_ifindex)
+            .get(&effective_ingress)
             .map(String::as_str)
             .unwrap_or("");
         let mut loopback_primary: Option<Ipv6Addr> = None;
@@ -858,7 +907,7 @@ pub(in crate::afxdp) fn build_packet_too_big_v6(
                 .get(&connected.ifindex)
                 .and_then(|candidate| candidate.primary_v6)
                 .unwrap_or(connected.host);
-            if connected.ifindex != ingress_ifindex && source.is_unicast_link_local() {
+            if connected.ifindex != effective_ingress && source.is_unicast_link_local() {
                 continue;
             }
             let candidate = if is_loopback {
@@ -874,7 +923,7 @@ pub(in crate::afxdp) fn build_packet_too_big_v6(
     })?;
     let src_mac = egress.src_mac;
     let l3 = match meta.l3_offset {
-        14 | 18 => meta.l3_offset as usize,
+        14 | 18 | 22 => meta.l3_offset as usize,
         _ => frame_l3_offset(frame)?,
     };
     let packet = frame.get(l3..)?;
@@ -886,13 +935,11 @@ pub(in crate::afxdp) fn build_packet_too_big_v6(
     let packet_len = (40 + payload_len).min(packet.len());
     // RFC 4443 §3.2: the error must not exceed the IPv6 minimum MTU. Cap
     // the quote so eth + 40 (outer IP) + 8 (ICMPv6 header) + quote <= 1280.
-    let tag = super::icmp::reflected_egress_tag(forwarding, ingress_ifindex, ingress_tag);
-    let eth_len = tag.header_len();
     let max_quote = 1280usize.saturating_sub(40 + 8);
     let quoted_len = packet_len.min(max_quote);
     let outer_payload_len = 8usize.checked_add(quoted_len)?;
-    let mut out = Vec::with_capacity(eth_len + 40 + outer_payload_len);
-    write_eth_header_tagged(
+    let mut out = Vec::with_capacity(22 + 40 + outer_payload_len);
+    super::icmp::write_reflected_eth_header(
         &mut out,
         dst_mac,
         if src_mac == [0; 6] {
@@ -900,9 +947,13 @@ pub(in crate::afxdp) fn build_packet_too_big_v6(
         } else {
             src_mac
         },
-        tag,
+        forwarding,
+        effective_ingress,
+        physical_ifindex,
+        ingress_tag,
+        ingress_qinq,
         0x86dd,
-    );
+    )?;
     let ip_start = out.len();
     out.resize(ip_start + 40, 0);
     write_ipv6_header(

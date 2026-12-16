@@ -60,10 +60,10 @@ pub(super) const NAT64_FRAGMENT_HEADER_LEN: u32 = 8;
 pub(crate) const NAT64_V4_TO_V6_MAX_L3_DELTA: usize =
     2 * NAT64_HEADER_DELTA as usize + NAT64_FRAGMENT_HEADER_LEN as usize;
 
-/// #19441: worst-case Ethernet-frame byte growth of an IPv4→IPv6 NAT64
-/// translation, adding up to 4 bytes for inserting an 802.1Q VLAN tag on an
-/// untagged ingress frame.
-pub(crate) const NAT64_V4_TO_V6_MAX_FRAME_DELTA: usize = NAT64_V4_TO_V6_MAX_L3_DELTA + 4;
+/// #19441/#20191: worst-case Ethernet-frame byte growth of an IPv4→IPv6 NAT64
+/// translation, adding up to 8 bytes for inserting a stacked QinQ header (22B)
+/// on an untagged ingress frame (14B).
+pub(crate) const NAT64_V4_TO_V6_MAX_FRAME_DELTA: usize = NAT64_V4_TO_V6_MAX_L3_DELTA + 8;
 
 /// Maximum translated embedded IPv6 packet size inside an ICMPv6 error
 /// message so the outer IPv6 packet stays within `IPV6_MIN_MTU` (1280 bytes)

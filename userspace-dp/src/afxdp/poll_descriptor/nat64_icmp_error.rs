@@ -162,6 +162,11 @@ pub(super) fn try_translate_nat64_icmp_error(
                 sessions.refund_icmp_error_not_delivered(&budget_key, now_ns);
                 return EmbeddedIcmpReversal::NotHandled;
             };
+            let qinq_parts = worker_ctx
+                .forwarding
+                .parity
+                .qinq_egress_tag(icmp_resolution.egress_ifindex)
+                .map(|t| (t.outer_tpid, t.outer_vlan_id, t.inner_vlan_id));
             let Some(capacity) =
                 packet_frame.len().checked_add(crate::nat64::NAT64_V4_TO_V6_MAX_FRAME_DELTA)
             else {
@@ -171,7 +176,7 @@ pub(super) fn try_translate_nat64_icmp_error(
             let mut rewritten_frame =
                 crate::afxdp::cos::redirect_pool::checkout_with_capacity(capacity);
             crate::afxdp::cos::redirect_pool::extend_pooled_for_build(&mut rewritten_frame, capacity);
-            let Some(written) = crate::nat64::build_nat64_v4_to_v6_icmp_error_frame_into(
+            let Some(written) = crate::nat64::build_nat64_v4_to_v6_icmp_error_frame_into_with_qinq(
                 &mut rewritten_frame,
                 packet_frame,
                 src_v6,
@@ -180,6 +185,7 @@ pub(super) fn try_translate_nat64_icmp_error(
                 dst_mac,
                 src_mac,
                 icmp_resolution.tx_vlan_id,
+                qinq_parts,
             ) else {
                 crate::afxdp::cos::redirect_pool::recycle(rewritten_frame);
                 // #14123: frame-build failure after a charged match — refund.
@@ -285,14 +291,20 @@ pub(super) fn try_translate_nat64_icmp_error(
                 sessions.refund_icmp_error_not_delivered(&budget_key, now_ns);
                 return EmbeddedIcmpReversal::NotHandled;
             };
-            let Some(capacity) = packet_frame.len().checked_add(4) else {
+            let qinq_parts = worker_ctx
+                .forwarding
+                .parity
+                .qinq_egress_tag(icmp_resolution.egress_ifindex)
+                .map(|t| (t.outer_tpid, t.outer_vlan_id, t.inner_vlan_id));
+            let l2_extra = if qinq_parts.is_some() { 8 } else { 4 };
+            let Some(capacity) = packet_frame.len().checked_add(l2_extra) else {
                 sessions.refund_icmp_error_not_delivered(&budget_key, now_ns);
                 return EmbeddedIcmpReversal::NotHandled;
             };
             let mut rewritten_frame =
                 crate::afxdp::cos::redirect_pool::checkout_with_capacity(capacity);
             crate::afxdp::cos::redirect_pool::extend_pooled_for_build(&mut rewritten_frame, capacity);
-            let Some(written) = crate::nat64::build_nat64_v6_to_v4_icmp_error_frame_into(
+            let Some(written) = crate::nat64::build_nat64_v6_to_v4_icmp_error_frame_into_with_qinq(
                 &mut rewritten_frame,
                 packet_frame,
                 pool_v4,
@@ -301,6 +313,7 @@ pub(super) fn try_translate_nat64_icmp_error(
                 dst_mac,
                 src_mac,
                 icmp_resolution.tx_vlan_id,
+                qinq_parts,
                 worker_ctx.forwarding.nat64.no_v6_frag_header,
             ) else {
                 crate::afxdp::cos::redirect_pool::recycle(rewritten_frame);

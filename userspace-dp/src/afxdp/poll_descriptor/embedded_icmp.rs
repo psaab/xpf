@@ -360,19 +360,42 @@ pub(in crate::afxdp) fn try_reverse_embedded_icmp_error(
         sessions.refund_icmp_error_not_delivered(&icmp_match.budget_key, now_ns);
         return EmbeddedIcmpReversal::Dropped;
     }
+    let qinq_egress = worker_ctx
+        .forwarding
+        .parity
+        .qinq_egress_tag(icmp_resolution.egress_ifindex);
     let rewritten = match meta.addr_family as i32 {
-        // #6474: an OUTBOUND error through source NAT takes the re-NAT
-        // builders (external outer source + associable quote), never the
-        // #5690 reversal (which would leak the internal source and leave
-        // the quote in pre-NAT form).
+        // #6474/#20191: an OUTBOUND error through source NAT takes the re-NAT
+        // builders (external outer source + associable quote), preserving QinQ
+        // stacked egress tags when the egress unit is a QinQ sub-interface.
         libc::AF_INET if icmp_match.outbound_snat => {
-            build_snat_outbound_icmp_error_v4(packet_frame, meta, &icmp_match)
+            build_snat_outbound_icmp_error_v4_with_qinq(
+                packet_frame,
+                meta,
+                &icmp_match,
+                qinq_egress,
+            )
         }
         libc::AF_INET6 if icmp_match.outbound_snat => {
-            build_snat_outbound_icmp_error_v6(packet_frame, meta, &icmp_match)
+            build_snat_outbound_icmp_error_v6_with_qinq(
+                packet_frame,
+                meta,
+                &icmp_match,
+                qinq_egress,
+            )
         }
-        libc::AF_INET => build_nat_reversed_icmp_error_v4(packet_frame, meta, &icmp_match),
-        libc::AF_INET6 => build_nat_reversed_icmp_error_v6(packet_frame, meta, &icmp_match),
+        libc::AF_INET => build_nat_reversed_icmp_error_v4_with_qinq(
+            packet_frame,
+            meta,
+            &icmp_match,
+            qinq_egress,
+        ),
+        libc::AF_INET6 => build_nat_reversed_icmp_error_v6_with_qinq(
+            packet_frame,
+            meta,
+            &icmp_match,
+            qinq_egress,
+        ),
         _ => None,
     };
     let Some(rewritten_frame) = rewritten else {

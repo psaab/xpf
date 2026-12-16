@@ -166,6 +166,7 @@ use crate::NAT64RuleSnapshot;
 // #2844: shared SSOT in-place Ethernet-header writer (one writer for
 // the whole dataplane). Re-exported `pub(crate)` from `crate::afxdp`
 // because NAT64 lives outside `crate::afxdp`.
+#[cfg(test)]
 use crate::afxdp::write_eth_header_slice;
 // #4435: the single canonical IPv6 extension-header loop bound, shared
 // with the forwarding/screen paths. The private walkers below use this

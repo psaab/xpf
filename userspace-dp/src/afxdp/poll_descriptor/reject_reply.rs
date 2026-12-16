@@ -23,7 +23,6 @@ use super::filter::emit_generated_reply_filter_log;
 use super::worker::WorkerTxPipeline;
 use super::*;
 use crate::afxdp::event_emit::emit_policy_deny_event;
-use crate::afxdp::icmp::build_reject_icmp_unreachable;
 use crate::afxdp::icmp_ratelimit::allow_generated_reject;
 use crate::afxdp::tx::classify_generated_reply_deferred;
 use crate::event_stream::EventStreamWorkerHandle;
@@ -380,16 +379,33 @@ fn enqueue_reject_reply(
     // physical `ingress_ifindex` is still used for the
     // `TxRequest.egress_ifindex` (the XSK transmit device) below. For a
     // non-VLAN port the logical and physical indexes coincide, so this is a
-    let logical_ingress_ifindex =
-        resolve_ingress_logical_ifindex(forwarding, ingress_ifindex, meta.ingress_vlan_id)
-            .unwrap_or(ingress_ifindex);
+    // #20158/#20191: resolve logical ingress supporting IRB/BVI (rebound on
+    // `meta.ingress_ifindex`) and stacked QinQ frames, and re-apply the
+    // originating tagged bridge member's VLAN onto stripped BVI TCP RSTs.
+    let logical_ingress_ifindex = crate::afxdp::icmp::resolve_generated_reply_logical_ingress(
+        forwarding,
+        ingress_ifindex,
+        meta,
+        packet_frame,
+    );
+    let bvi_reply = crate::afxdp::icmp::resolve_bvi_reply_member_for_frame(
+        forwarding,
+        logical_ingress_ifindex,
+        ingress_ifindex,
+        packet_frame,
+    );
     let bytes = if !matches!(source, RejectReplySource::Route) && meta.protocol == PROTO_TCP {
-        build_reject_rst_frame(packet_frame)
+        if let Some((_, bvi_vid)) = bvi_reply {
+            build_reject_rst_frame_with_vlan(packet_frame, bvi_vid)
+        } else {
+            build_reject_rst_frame(packet_frame)
+        }
     } else {
-        build_reject_icmp_unreachable(
+        crate::afxdp::icmp::build_reject_icmp_unreachable_with_phys(
             packet_frame,
             meta,
             logical_ingress_ifindex,
+            ingress_ifindex,
             forwarding,
             reject_message,
         )

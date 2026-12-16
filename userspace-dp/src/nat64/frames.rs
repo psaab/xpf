@@ -226,6 +226,26 @@ pub(crate) fn write_v4_to_v6_nonfirst_into_preserve_ttl(
 /// fields come from the packet's Fragment Header).
 /// Write a non-first IPv6 fragment's translated Ethernet frame into a caller
 /// buffer. `out` must hold the input frame length (the translation shrinks).
+pub(crate) fn build_nat64_v6_to_v4_nonfirst_frame_into_with_qinq(
+    out: &mut [u8],
+    frame: &[u8],
+    snat_v4: Ipv4Addr,
+    dst_v4: Ipv4Addr,
+    eth_dst: [u8; 6],
+    eth_src: [u8; 6],
+    vlan_id: u16,
+    qinq: Option<(u16, u16, u16)>,
+) -> Option<usize> {
+    let l3 = frame_l3_offset(frame)?;
+    let ipv6_packet = frame.get(l3..)?;
+    let eth_len = crate::afxdp::eth_header_len_with_qinq_parts(vlan_id, qinq);
+    let out = out.get_mut(..eth_len.checked_add(ipv6_packet.len())?)?;
+    crate::afxdp::write_eth_header_or_qinq_parts(out, eth_dst, eth_src, vlan_id, qinq, 0x0800)?;
+    let written = write_v6_to_v4_nonfirst_into(&mut out[eth_len..], ipv6_packet, snat_v4, dst_v4)?;
+    Some(eth_len + written)
+}
+
+#[cfg(test)]
 pub(crate) fn build_nat64_v6_to_v4_nonfirst_frame_into(
     out: &mut [u8],
     frame: &[u8],
@@ -235,13 +255,9 @@ pub(crate) fn build_nat64_v6_to_v4_nonfirst_frame_into(
     eth_src: [u8; 6],
     vlan_id: u16,
 ) -> Option<usize> {
-    let l3 = frame_l3_offset(frame)?;
-    let ipv6_packet = frame.get(l3..)?;
-    let eth_len: usize = if vlan_id > 0 { 18 } else { 14 };
-    let out = out.get_mut(..eth_len.checked_add(ipv6_packet.len())?)?;
-    write_eth_header_slice(out, eth_dst, eth_src, vlan_id, 0x0800)?;
-    let written = write_v6_to_v4_nonfirst_into(&mut out[eth_len..], ipv6_packet, snat_v4, dst_v4)?;
-    Some(eth_len + written)
+    build_nat64_v6_to_v4_nonfirst_frame_into_with_qinq(
+        out, frame, snat_v4, dst_v4, eth_dst, eth_src, vlan_id, None,
+    )
 }
 
 #[cfg(test)]
@@ -269,18 +285,34 @@ pub(crate) fn build_nat64_v6_to_v4_nonfirst_frame(
 /// header vs 20 IPv4 header); the `2 * NAT64_HEADER_DELTA` over-allocation is a
 /// safe upper bound (there is no ICMP-error embedded-packet growth on a
 /// TCP/UDP fragment) and the result is truncated to the exact length.
+pub(crate) fn build_nat64_v4_to_v6_nonfirst_frame_into_with_qinq(
+    out: &mut [u8],
+    frame: &[u8],
+    src_v6: Ipv6Addr,
+    dst_v6: Ipv6Addr,
+    eth_dst: [u8; 6],
+    eth_src: [u8; 6],
+    vlan_id: u16,
+    qinq: Option<(u16, u16, u16)>,
+) -> Option<usize> {
+    let l3 = frame_l3_offset(frame)?;
+    let packet = frame.get(l3..)?;
+    let eth_len = crate::afxdp::eth_header_len_with_qinq_parts(vlan_id, qinq);
+    let l3_capacity = packet.len().checked_add(2 * NAT64_HEADER_DELTA as usize)?;
+    let out = out.get_mut(..eth_len.checked_add(l3_capacity)?)?;
+    crate::afxdp::write_eth_header_or_qinq_parts(out, eth_dst, eth_src, vlan_id, qinq, 0x86dd)?;
+    let written = write_v4_to_v6_nonfirst_into(&mut out[eth_len..], packet, src_v6, dst_v6)?;
+    Some(eth_len + written)
+}
+
+#[cfg(test)]
 pub(crate) fn build_nat64_v4_to_v6_nonfirst_frame_into(
     out: &mut [u8], frame: &[u8], src_v6: Ipv6Addr, dst_v6: Ipv6Addr,
     eth_dst: [u8; 6], eth_src: [u8; 6], vlan_id: u16,
 ) -> Option<usize> {
-    let l3 = frame_l3_offset(frame)?;
-    let packet = frame.get(l3..)?;
-    let eth_len: usize = if vlan_id > 0 { 18 } else { 14 };
-    let l3_capacity = packet.len().checked_add(2 * NAT64_HEADER_DELTA as usize)?;
-    let out = out.get_mut(..eth_len.checked_add(l3_capacity)?)?;
-    write_eth_header_slice(out, eth_dst, eth_src, vlan_id, 0x86dd)?;
-    let written = write_v4_to_v6_nonfirst_into(&mut out[eth_len..], packet, src_v6, dst_v6)?;
-    Some(eth_len + written)
+    build_nat64_v4_to_v6_nonfirst_frame_into_with_qinq(
+        out, frame, src_v6, dst_v6, eth_dst, eth_src, vlan_id, None,
+    )
 }
 
 #[cfg(test)]
@@ -308,19 +340,36 @@ pub(crate) fn build_nat64_v4_to_v6_nonfirst_frame(
 ///
 /// `eth_dst`, `eth_src` are the new L2 addresses for the forwarded frame.
 /// `vlan_id` is inserted if > 0.
-pub(crate) fn build_nat64_v6_to_v4_frame_into(
-    out: &mut [u8], frame: &[u8], snat_v4: Ipv4Addr, dst_v4: Ipv4Addr,
-    eth_dst: [u8; 6], eth_src: [u8; 6], vlan_id: u16, no_v6_frag_header: bool,
+pub(crate) fn build_nat64_v6_to_v4_frame_into_with_qinq(
+    out: &mut [u8],
+    frame: &[u8],
+    snat_v4: Ipv4Addr,
+    dst_v4: Ipv4Addr,
+    eth_dst: [u8; 6],
+    eth_src: [u8; 6],
+    vlan_id: u16,
+    qinq: Option<(u16, u16, u16)>,
+    no_v6_frag_header: bool,
 ) -> Option<usize> {
     let l3 = frame_l3_offset(frame)?;
     let packet = frame.get(l3..)?;
-    let eth_len: usize = if vlan_id > 0 { 18 } else { 14 };
+    let eth_len = crate::afxdp::eth_header_len_with_qinq_parts(vlan_id, qinq);
     let out = out.get_mut(..eth_len.checked_add(packet.len())?)?;
-    write_eth_header_slice(out, eth_dst, eth_src, vlan_id, 0x0800)?;
+    crate::afxdp::write_eth_header_or_qinq_parts(out, eth_dst, eth_src, vlan_id, qinq, 0x0800)?;
     let written = write_v6_to_v4_into(
         &mut out[eth_len..], packet, snat_v4, dst_v4, no_v6_frag_header,
     )?;
     Some(eth_len + written)
+}
+
+#[cfg(test)]
+pub(crate) fn build_nat64_v6_to_v4_frame_into(
+    out: &mut [u8], frame: &[u8], snat_v4: Ipv4Addr, dst_v4: Ipv4Addr,
+    eth_dst: [u8; 6], eth_src: [u8; 6], vlan_id: u16, no_v6_frag_header: bool,
+) -> Option<usize> {
+    build_nat64_v6_to_v4_frame_into_with_qinq(
+        out, frame, snat_v4, dst_v4, eth_dst, eth_src, vlan_id, None, no_v6_frag_header,
+    )
 }
 
 #[cfg(test)]
@@ -359,18 +408,34 @@ pub(crate) fn build_nat64_v6_to_v4_frame(
 /// for an ICMPv4 error quoting a first fragment; #19441).
 ///
 /// `src_v6` and `dst_v6` are the restored IPv6 addresses.
+pub(crate) fn build_nat64_v4_to_v6_frame_into_with_qinq(
+    out: &mut [u8],
+    frame: &[u8],
+    src_v6: Ipv6Addr,
+    dst_v6: Ipv6Addr,
+    eth_dst: [u8; 6],
+    eth_src: [u8; 6],
+    vlan_id: u16,
+    qinq: Option<(u16, u16, u16)>,
+) -> Option<usize> {
+    let l3 = frame_l3_offset(frame)?;
+    let packet = frame.get(l3..)?;
+    let eth_len = crate::afxdp::eth_header_len_with_qinq_parts(vlan_id, qinq);
+    let capacity = packet.len().checked_add(NAT64_V4_TO_V6_MAX_L3_DELTA)?;
+    let out = out.get_mut(..eth_len.checked_add(capacity)?)?;
+    crate::afxdp::write_eth_header_or_qinq_parts(out, eth_dst, eth_src, vlan_id, qinq, 0x86dd)?;
+    let written = write_v4_to_v6_into(&mut out[eth_len..], packet, src_v6, dst_v6)?;
+    Some(eth_len + written)
+}
+
+#[cfg(test)]
 pub(crate) fn build_nat64_v4_to_v6_frame_into(
     out: &mut [u8], frame: &[u8], src_v6: Ipv6Addr, dst_v6: Ipv6Addr,
     eth_dst: [u8; 6], eth_src: [u8; 6], vlan_id: u16,
 ) -> Option<usize> {
-    let l3 = frame_l3_offset(frame)?;
-    let packet = frame.get(l3..)?;
-    let eth_len: usize = if vlan_id > 0 { 18 } else { 14 };
-    let capacity = packet.len().checked_add(NAT64_V4_TO_V6_MAX_L3_DELTA)?;
-    let out = out.get_mut(..eth_len.checked_add(capacity)?)?;
-    write_eth_header_slice(out, eth_dst, eth_src, vlan_id, 0x86dd)?;
-    let written = write_v4_to_v6_into(&mut out[eth_len..], packet, src_v6, dst_v6)?;
-    Some(eth_len + written)
+    build_nat64_v4_to_v6_frame_into_with_qinq(
+        out, frame, src_v6, dst_v6, eth_dst, eth_src, vlan_id, None,
+    )
 }
 
 #[cfg(test)]
@@ -408,20 +473,47 @@ pub(crate) fn build_nat64_v4_to_v6_frame(
 /// [`write_v6_to_v4_icmp_error_into`] so the embedded quote's L4 destination
 /// port / echo id is restored to the session's translated (pool) value —
 /// the tuple the v4 server associates the error with.
+pub(crate) fn build_nat64_v6_to_v4_icmp_error_frame_into_with_qinq(
+    out: &mut [u8],
+    frame: &[u8],
+    snat_v4: Ipv4Addr,
+    dst_v4: Ipv4Addr,
+    embedded_dst_port: Option<u16>,
+    eth_dst: [u8; 6],
+    eth_src: [u8; 6],
+    vlan_id: u16,
+    qinq: Option<(u16, u16, u16)>,
+    no_v6_frag_header: bool,
+) -> Option<usize> {
+    let l3 = frame_l3_offset(frame)?;
+    let packet = frame.get(l3..)?;
+    let eth_len = crate::afxdp::eth_header_len_with_qinq_parts(vlan_id, qinq);
+    let out = out.get_mut(..eth_len.checked_add(packet.len())?)?;
+    crate::afxdp::write_eth_header_or_qinq_parts(out, eth_dst, eth_src, vlan_id, qinq, 0x0800)?;
+    let written = write_v6_to_v4_icmp_error_into(
+        &mut out[eth_len..], packet, snat_v4, dst_v4, no_v6_frag_header, embedded_dst_port,
+    )?;
+    Some(eth_len + written)
+}
+
+#[cfg(test)]
 pub(crate) fn build_nat64_v6_to_v4_icmp_error_frame_into(
     out: &mut [u8], frame: &[u8], snat_v4: Ipv4Addr, dst_v4: Ipv4Addr,
     embedded_dst_port: Option<u16>, eth_dst: [u8; 6], eth_src: [u8; 6],
     vlan_id: u16, no_v6_frag_header: bool,
 ) -> Option<usize> {
-    let l3 = frame_l3_offset(frame)?;
-    let packet = frame.get(l3..)?;
-    let eth_len: usize = if vlan_id > 0 { 18 } else { 14 };
-    let out = out.get_mut(..eth_len.checked_add(packet.len())?)?;
-    write_eth_header_slice(out, eth_dst, eth_src, vlan_id, 0x0800)?;
-    let written = write_v6_to_v4_icmp_error_into(
-        &mut out[eth_len..], packet, snat_v4, dst_v4, no_v6_frag_header, embedded_dst_port,
-    )?;
-    Some(eth_len + written)
+    build_nat64_v6_to_v4_icmp_error_frame_into_with_qinq(
+        out,
+        frame,
+        snat_v4,
+        dst_v4,
+        embedded_dst_port,
+        eth_dst,
+        eth_src,
+        vlan_id,
+        None,
+        no_v6_frag_header,
+    )
 }
 
 #[cfg(test)]
@@ -460,20 +552,45 @@ pub(crate) fn build_nat64_v6_to_v4_icmp_error_frame(
 /// [`write_v4_to_v6_icmp_error_into`] so the embedded quote's L4 source
 /// port / echo id is restored to the ORIGINAL v6 client value — the tuple
 /// the client associates the error with.
-pub(crate) fn build_nat64_v4_to_v6_icmp_error_frame_into(
-    out: &mut [u8], frame: &[u8], src_v6: Ipv6Addr, dst_v6: Ipv6Addr,
-    embedded_src_port: Option<u16>, eth_dst: [u8; 6], eth_src: [u8; 6], vlan_id: u16,
+pub(crate) fn build_nat64_v4_to_v6_icmp_error_frame_into_with_qinq(
+    out: &mut [u8],
+    frame: &[u8],
+    src_v6: Ipv6Addr,
+    dst_v6: Ipv6Addr,
+    embedded_src_port: Option<u16>,
+    eth_dst: [u8; 6],
+    eth_src: [u8; 6],
+    vlan_id: u16,
+    qinq: Option<(u16, u16, u16)>,
 ) -> Option<usize> {
     let l3 = frame_l3_offset(frame)?;
     let packet = frame.get(l3..)?;
-    let eth_len: usize = if vlan_id > 0 { 18 } else { 14 };
+    let eth_len = crate::afxdp::eth_header_len_with_qinq_parts(vlan_id, qinq);
     let capacity = packet.len().checked_add(NAT64_V4_TO_V6_MAX_L3_DELTA)?;
     let out = out.get_mut(..eth_len.checked_add(capacity)?)?;
-    write_eth_header_slice(out, eth_dst, eth_src, vlan_id, 0x86dd)?;
+    crate::afxdp::write_eth_header_or_qinq_parts(out, eth_dst, eth_src, vlan_id, qinq, 0x86dd)?;
     let written = write_v4_to_v6_icmp_error_into(
         &mut out[eth_len..], packet, src_v6, dst_v6, embedded_src_port,
     )?;
     Some(eth_len + written)
+}
+
+#[cfg(test)]
+pub(crate) fn build_nat64_v4_to_v6_icmp_error_frame_into(
+    out: &mut [u8], frame: &[u8], src_v6: Ipv6Addr, dst_v6: Ipv6Addr,
+    embedded_src_port: Option<u16>, eth_dst: [u8; 6], eth_src: [u8; 6], vlan_id: u16,
+) -> Option<usize> {
+    build_nat64_v4_to_v6_icmp_error_frame_into_with_qinq(
+        out,
+        frame,
+        src_v6,
+        dst_v6,
+        embedded_src_port,
+        eth_dst,
+        eth_src,
+        vlan_id,
+        None,
+    )
 }
 
 #[cfg(test)]
@@ -502,29 +619,14 @@ pub(crate) fn build_nat64_v4_to_v6_icmp_error_frame(
     Some(out)
 }
 
-/// Find the L3 offset by checking Ethernet type/VLAN.
+/// Find the L3 offset by delegating to the canonical stacked-tag Ethernet
+/// parser (`afxdp::frame::qinq::parse_ethernet_tags`, #20224).
 ///
-/// #2150: a single 0x88a8 (802.1ad) tag carries the same 4-byte
-/// TPID+TCI layout as 0x8100, so the L3 header sits at offset 18, not
-/// 14. The previous `== 0x8100` check treated a 0x88a8-tagged frame as
-/// untagged (l3=14) and read the IP header 4 bytes into the VLAN tag,
-/// corrupting any NAT64 translation of a provider-tagged frame. This
-/// now matches the canonical L2 contract
-/// (`afxdp/frame/inspect.rs::frame_l3_offset`,
-/// `afxdp/cos/ecn.rs::ethernet_l3`, `afxdp/parser.rs::parse_eth_offsets`).
+/// Handles untagged (14), single-tagged 0x8100/0x88a8/0x9100 (18), and
+/// stacked QinQ (outer TPID + inner 0x8100 -> 22) in lockstep with
+/// `afxdp::frame::inspect::frame_l3_offset` and the XDP shim (#19587).
 pub(super) fn frame_l3_offset(frame: &[u8]) -> Option<usize> {
-    if frame.len() < 14 {
-        return None;
-    }
-    let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
-    if matches!(ethertype, 0x8100 | 0x88a8) {
-        if frame.len() < 18 {
-            return None;
-        }
-        Some(18)
-    } else {
-        Some(14)
-    }
+    crate::afxdp::parse_ethernet_tags_l3_offset(frame)
 }
 
 #[cfg(test)]

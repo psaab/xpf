@@ -721,6 +721,29 @@ pub(in crate::afxdp) fn build_reject_rst_frame(frame: &[u8]) -> Option<Vec<u8>> 
     Some(buf[..len].to_vec())
 }
 
+/// #20158: build a TCP reject RST and, when `vlan_id > 0` on an untagged
+/// trigger (e.g. a `BviTerminate`-stripped IRB frame), push the originating
+/// bridge-domain member's 802.1Q tag onto the reflected frame so it leaves
+/// tagged on the physical member port instead of native/untagged.
+pub(in crate::afxdp) fn build_reject_rst_frame_with_vlan(
+    frame: &[u8],
+    vlan_id: u16,
+) -> Option<Vec<u8>> {
+    let rst = build_reject_rst_frame(frame)?;
+    if vlan_id == 0 || frame_l3_offset(&rst) != Some(14) {
+        return Some(rst);
+    }
+    let mut tagged = Vec::with_capacity((rst.len() + 4).max(ETHERNET_MIN_FRAME_LEN));
+    tagged.extend_from_slice(&rst[0..12]);
+    tagged.extend_from_slice(&0x8100u16.to_be_bytes());
+    tagged.extend_from_slice(&(vlan_id & 0x0fff).to_be_bytes());
+    tagged.extend_from_slice(&rst[12..]);
+    if tagged.len() < ETHERNET_MIN_FRAME_LEN {
+        tagged.resize(ETHERNET_MIN_FRAME_LEN, 0);
+    }
+    Some(tagged)
+}
+
 /// Sequence space consumed by an inbound TCP segment: 1 for each of the
 /// SYN and FIN control bits, plus the TCP payload byte count derived
 /// from the IP total/payload length minus the L3 and TCP header lengths.

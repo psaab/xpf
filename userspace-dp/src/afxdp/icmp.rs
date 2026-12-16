@@ -294,30 +294,56 @@ pub(super) fn build_local_time_exceeded_request(
     // transmit (`target_ifindex`/`tx_ifindex`) and the #5856 per-zone rate-limit
     // bucket below. For an untagged port logical == physical, so this is a
     // literal no-op there.
-    let logical_ingress = resolve_ingress_logical_ifindex(
+    // #6102/#20158/#20191: resolve the LOGICAL ingress unit (supporting IRB/BVI
+    // rebound via `meta.ingress_ifindex`, stacked QinQ via frame tags, and
+    // standard single-tag / untagged interfaces).
+    let logical_ingress = resolve_generated_reply_logical_ingress(
         forwarding,
         ingress_ident.ifindex,
-        meta.ingress_vlan_id,
-    )
-    .unwrap_or(ingress_ident.ifindex);
+        meta,
+        frame,
+    );
+    let bvi_reply = resolve_bvi_reply_member_for_frame(
+        forwarding,
+        logical_ingress,
+        ingress_ident.ifindex,
+        frame,
+    );
     // #5567: prove the reply FEASIBLE before touching the rate-limit token.
     // The egress lookup below and the v4/v6 builder each return None (a drop)
     // when the reply CANNOT be produced — no egress object for the ingress
     // unit, no primary address of the inbound family, or an unparseable
     // trigger. Building first makes the build itself the feasibility proof.
     let egress = forwarding.egress.get(&logical_ingress)?;
-    let target_ifindex = if egress.bind_ifindex > 0 {
+    // #20158: for IRB ingress, `egress.bind_ifindex` is the synthetic IRB
+    // ifindex itself (no AF_XDP binding); transmit on the originating/FDB-
+    // resolved physical bridge member port instead.
+    let target_ifindex = if let Some((bvi_bind_ifindex, _)) = bvi_reply {
+        bvi_bind_ifindex
+    } else if egress.bind_ifindex > 0 {
         egress.bind_ifindex
     } else {
         ingress_ident.ifindex
     };
     let prebuilt_frame = match meta.addr_family as i32 {
-        libc::AF_INET => {
-            build_local_time_exceeded_v4(frame, meta, logical_ingress, forwarding)
-        }
-        libc::AF_INET6 => {
-            build_local_time_exceeded_v6(frame, meta, logical_ingress, forwarding)
-        }
+        libc::AF_INET => build_local_icmp_error_v4_with_phys(
+            frame,
+            meta,
+            logical_ingress,
+            ingress_ident.ifindex,
+            forwarding,
+            11,
+            0,
+        ),
+        libc::AF_INET6 => build_local_icmp_error_v6_with_phys(
+            frame,
+            meta,
+            logical_ingress,
+            ingress_ident.ifindex,
+            forwarding,
+            3,
+            0,
+        ),
         _ => return None,
     }?;
 
@@ -357,11 +383,20 @@ pub(super) fn build_local_time_exceeded_request(
     // #3656 H11 build-before-consume ordering. The trigger-packet disposition is
     // unchanged: an unbuildable attempt still returns None (drop) here, exactly
     // as before, only without spending a token.
-    let from_zone_id = forwarding
-        .ifindex_to_zone_id
-        .get(&ingress_ident.ifindex)
-        .copied()
-        .unwrap_or(0);
+    let from_zone_id = if bvi_reply.is_some() {
+        forwarding
+            .ifindex_to_zone_id
+            .get(&logical_ingress)
+            .or_else(|| forwarding.ifindex_to_zone_id.get(&ingress_ident.ifindex))
+            .copied()
+            .unwrap_or(0)
+    } else {
+        forwarding
+            .ifindex_to_zone_id
+            .get(&ingress_ident.ifindex)
+            .copied()
+            .unwrap_or(0)
+    };
     let now_ns = monotonic_nanos();
     // #2238: classify the GENERATED ICMP/ICMPv6 error by its OWN egress
     // 5-tuple, NOT the triggering inbound packet's tuple/ingress. Pre-#2238
@@ -517,7 +552,9 @@ pub(super) fn build_local_time_exceeded_request(
             next_hop: None,
             neighbor_mac: None,
             src_mac: Some(egress.src_mac),
-            tx_vlan_id: forwarding.egress_tx_vlan_id(logical_ingress),
+            tx_vlan_id: bvi_reply
+                .map(|(_, vid)| vid)
+                .unwrap_or_else(|| forwarding.egress_tx_vlan_id(logical_ingress)),
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
@@ -583,6 +620,151 @@ pub(crate) fn icmp_l2_view_for_test(frame: &[u8]) -> crate::afxdp::L2View {
     }
 }
 
+/// #20158/#20191: resolve the logical ingress unit for locally generated ICMP
+/// and TCP reject replies.
+/// - When `BviTerminate` rebound `meta.ingress_ifindex` to an IRB unit, honor
+///   that IRB directly (the physical bridge member port has no L3 address).
+/// - Otherwise resolve stacked QinQ (`(physical, outer, inner)`) before falling
+///   back to standard `(physical, vlan)` / physical identity.
+#[inline]
+pub(in crate::afxdp) fn resolve_generated_reply_logical_ingress(
+    forwarding: &ForwardingState,
+    physical_ifindex: i32,
+    meta: UserspaceDpMeta,
+    frame: &[u8],
+) -> i32 {
+    let meta_ifx = meta.ingress_ifindex as i32;
+    if meta_ifx > 0 && forwarding.l2.lookup_bvi(meta_ifx).is_some() {
+        return meta_ifx;
+    }
+    resolve_ingress_logical_ifindex_with_frame(
+        forwarding,
+        physical_ifindex,
+        meta.ingress_vlan_id,
+        frame,
+    )
+    .unwrap_or(physical_ifindex)
+}
+
+/// #20158: for an IRB/BVI-terminated trigger, resolve `(tx_bind_ifindex, vlan_id)`
+/// on the originating bridge-domain member so generated ICMP errors and TCP RSTs
+/// leave tagged on the member port instead of untagged on the physical parent.
+pub(in crate::afxdp) fn resolve_bvi_reply_member(
+    forwarding: &ForwardingState,
+    logical_ingress: i32,
+    physical_ifindex: i32,
+    reply_dst_mac: [u8; 6],
+) -> Option<(i32, u16)> {
+    let (bd, _) = forwarding.l2.lookup_bvi(logical_ingress)?;
+    if let Some((crate::l2::L2Endpoint::LocalPort { bind_ifindex, vlan_id, .. }, _)) =
+        forwarding.l2_runtime.fib.lookup(bd.bd_id, reply_dst_mac)
+    {
+        let member = bd
+            .members
+            .iter()
+            .find(|m| m.bind_ifindex == bind_ifindex && (m.vlan_id == vlan_id || vlan_id == 0))
+            .or_else(|| bd.members.iter().find(|m| m.bind_ifindex == bind_ifindex));
+        let wire_vid = if vlan_id == 0 || member.is_some_and(|m| m.native_vlan_id == vlan_id) {
+            0
+        } else {
+            vlan_id
+        };
+        let tx_if = if bind_ifindex > 0 {
+            bind_ifindex
+        } else {
+            physical_ifindex
+        };
+        return Some((tx_if, wire_vid));
+    }
+    if let Some(member) = bd.members.iter().find(|m| m.bind_ifindex == physical_ifindex) {
+        let vid = if member.vlan_id > 0 {
+            member.vlan_id
+        } else if bd.vlan_ids.len() == 1 {
+            bd.vlan_ids[0]
+        } else {
+            0
+        };
+        let wire_vid = if vid > 0 && vid != member.native_vlan_id {
+            vid
+        } else {
+            0
+        };
+        return Some((member.bind_ifindex, wire_vid));
+    }
+    Some((physical_ifindex, 0))
+}
+
+/// Convenience wrapper extracting `reply_dst_mac` (= inbound source MAC) from `frame`.
+pub(in crate::afxdp) fn resolve_bvi_reply_member_for_frame(
+    forwarding: &ForwardingState,
+    logical_ingress: i32,
+    physical_ifindex: i32,
+    frame: &[u8],
+) -> Option<(i32, u16)> {
+    let reply_dst_mac = <[u8; 6]>::try_from(frame.get(6..12)?).ok()?;
+    resolve_bvi_reply_member(forwarding, logical_ingress, physical_ifindex, reply_dst_mac)
+}
+
+/// #20191: parse the inbound L2 header for a reflected local-origin reply,
+/// preserving stacked 802.1ad QinQ tags (`Option<QinqEgressTag>`) in addition
+/// to single-tag 802.1Q/802.1ad (`TxVlanTag`).
+pub(super) fn ingress_reply_l2_with_qinq(
+    frame: &[u8],
+) -> Option<([u8; 6], [u8; 6], TxVlanTag, Option<crate::afxdp::types::QinqEgressTag>)> {
+    let (dst_mac, src_mac, ingress_tag) = ingress_reply_l2(frame)?;
+    let qinq = crate::afxdp::frame::qinq::parse_ethernet_tags(frame).and_then(|parsed| {
+        (parsed.inner_vlan_id > 0).then_some(crate::afxdp::types::QinqEgressTag {
+            outer_tpid: parsed.outer_tpid,
+            outer_vlan_id: parsed.outer_vlan_id,
+            inner_vlan_id: parsed.inner_vlan_id,
+        })
+    });
+    Some((dst_mac, src_mac, ingress_tag, qinq))
+}
+
+/// #20158/#20191: write the reflected Ethernet header for a locally generated
+/// ICMP error, supporting IRB member VLAN tagging, stacked QinQ double tags,
+/// and single-tag / untagged reflection.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn write_reflected_eth_header(
+    out: &mut Vec<u8>,
+    dst_mac: [u8; 6],
+    src_mac: [u8; 6],
+    forwarding: &ForwardingState,
+    ingress_ifindex: i32,
+    physical_ifindex: i32,
+    ingress_tag: TxVlanTag,
+    ingress_qinq: Option<crate::afxdp::types::QinqEgressTag>,
+    ether_type: u16,
+) -> Option<()> {
+    if let Some((_, bvi_vid)) =
+        resolve_bvi_reply_member(forwarding, ingress_ifindex, physical_ifindex, dst_mac)
+    {
+        write_eth_header_tagged(out, dst_mac, src_mac, TxVlanTag::from(bvi_vid), ether_type);
+        return Some(());
+    }
+    if !forwarding
+        .native_vlan_egress_ifindexes
+        .contains(&ingress_ifindex)
+        && let Some(qinq) = ingress_qinq.or_else(|| forwarding.parity.qinq_egress_tag(ingress_ifindex))
+    {
+        let start = out.len();
+        let len = crate::afxdp::frame::qinq::eth_header_len_with_qinq(0, Some(qinq));
+        out.resize(start + len, 0);
+        crate::afxdp::frame::qinq::write_eth_header_qinq_slice(
+            &mut out[start..start + len],
+            dst_mac,
+            src_mac,
+            qinq,
+            ether_type,
+        )?;
+        return Some(());
+    }
+    let tag = reflected_egress_tag(forwarding, ingress_ifindex, ingress_tag);
+    write_eth_header_tagged(out, dst_mac, src_mac, tag, ether_type);
+    Some(())
+}
+
 /// Pick the L2 tag for a reflected error. Native-VLAN units always transmit
 /// untagged, even when a tagged frame arrived on that unit; other interfaces
 /// retain the historical full-tag reflection behavior.
@@ -627,16 +809,43 @@ pub(super) fn build_local_icmp_error_v4(
     icmp_type: u8,
     icmp_code: u8,
 ) -> Option<Vec<u8>> {
+    build_local_icmp_error_v4_with_phys(
+        frame,
+        meta,
+        ingress_ifindex,
+        ingress_ifindex,
+        forwarding,
+        icmp_type,
+        icmp_code,
+    )
+}
+
+pub(super) fn build_local_icmp_error_v4_with_phys(
+    frame: &[u8],
+    meta: UserspaceDpMeta,
+    ingress_ifindex: i32,
+    physical_ifindex: i32,
+    forwarding: &ForwardingState,
+    icmp_type: u8,
+    icmp_code: u8,
+) -> Option<Vec<u8>> {
     // #14642: never reflect a tunnel-decap synthetic zero-MAC header.
     if meta.meta_flags & TUNNEL_DECAP_INGRESS_FLAG != 0 {
         return None;
     }
-    let egress = forwarding.egress.get(&ingress_ifindex)?;
-    let (dst_mac, fallback_src_mac, ingress_tag) = ingress_reply_l2(frame)?;
+    let effective_ingress =
+        if meta.ingress_ifindex > 0 && forwarding.l2.lookup_bvi(meta.ingress_ifindex as i32).is_some()
+        {
+            meta.ingress_ifindex as i32
+        } else {
+            ingress_ifindex
+        };
+    let egress = forwarding.egress.get(&effective_ingress)?;
+    let (dst_mac, fallback_src_mac, ingress_tag, ingress_qinq) = ingress_reply_l2_with_qinq(frame)?;
     let src_ip = egress.primary_v4?;
     let src_mac = egress.src_mac;
     let l3 = match meta.l3_offset {
-        14 | 18 => meta.l3_offset as usize,
+        14 | 18 | 22 => meta.l3_offset as usize,
         _ => frame_l3_offset(frame)?,
     };
     let packet = frame.get(l3..)?;
@@ -651,16 +860,9 @@ pub(super) fn build_local_icmp_error_v4(
     let total_len = u16::from_be_bytes([packet[2], packet[3]]) as usize;
     let packet_len = total_len.min(packet.len());
     let quoted_len = packet_len.min(ihl.saturating_add(8));
-    // #2149: reflect the inbound tag verbatim (TPID + PCP + DEI + VID)
-    // when one was present, so a priority-tagged VLAN-0 inbound error
-    // is reflected with its priority intact. Fall back to the egress
-    // interface's configured VID (bare 802.1Q, PCP 0) when ingress was
-    // untagged.
-    let tag = reflected_egress_tag(forwarding, ingress_ifindex, ingress_tag);
-    let eth_len = tag.header_len();
     let total_len = 20usize.checked_add(8)?.checked_add(quoted_len)?;
-    let mut out = Vec::with_capacity(eth_len + total_len);
-    write_eth_header_tagged(
+    let mut out = Vec::with_capacity(22 + total_len);
+    write_reflected_eth_header(
         &mut out,
         dst_mac,
         if src_mac == [0; 6] {
@@ -668,9 +870,13 @@ pub(super) fn build_local_icmp_error_v4(
         } else {
             src_mac
         },
-        tag,
+        forwarding,
+        effective_ingress,
+        physical_ifindex,
+        ingress_tag,
+        ingress_qinq,
         0x0800,
-    );
+    )?;
     // #1440: consolidated IPv4 outer builder. Sets DF=1 + computes
     // header checksum. Wire-byte change vs previous open-code:
     // ip[6..8] = 0x4000 (was 0x0000).
@@ -723,16 +929,43 @@ pub(super) fn build_local_icmp_error_v6(
     icmp_type: u8,
     icmp_code: u8,
 ) -> Option<Vec<u8>> {
+    build_local_icmp_error_v6_with_phys(
+        frame,
+        meta,
+        ingress_ifindex,
+        ingress_ifindex,
+        forwarding,
+        icmp_type,
+        icmp_code,
+    )
+}
+
+pub(super) fn build_local_icmp_error_v6_with_phys(
+    frame: &[u8],
+    meta: UserspaceDpMeta,
+    ingress_ifindex: i32,
+    physical_ifindex: i32,
+    forwarding: &ForwardingState,
+    icmp_type: u8,
+    icmp_code: u8,
+) -> Option<Vec<u8>> {
     // #14642: never reflect a tunnel-decap synthetic zero-MAC header.
     if meta.meta_flags & TUNNEL_DECAP_INGRESS_FLAG != 0 {
         return None;
     }
-    let egress = forwarding.egress.get(&ingress_ifindex)?;
-    let (dst_mac, fallback_src_mac, ingress_tag) = ingress_reply_l2(frame)?;
+    let effective_ingress =
+        if meta.ingress_ifindex > 0 && forwarding.l2.lookup_bvi(meta.ingress_ifindex as i32).is_some()
+        {
+            meta.ingress_ifindex as i32
+        } else {
+            ingress_ifindex
+        };
+    let egress = forwarding.egress.get(&effective_ingress)?;
+    let (dst_mac, fallback_src_mac, ingress_tag, ingress_qinq) = ingress_reply_l2_with_qinq(frame)?;
     let src_ip = egress.primary_v6?;
     let src_mac = egress.src_mac;
     let l3 = match meta.l3_offset {
-        14 | 18 => meta.l3_offset as usize,
+        14 | 18 | 22 => meta.l3_offset as usize,
         _ => frame_l3_offset(frame)?,
     };
     let packet = frame.get(l3..)?;
@@ -742,28 +975,14 @@ pub(super) fn build_local_icmp_error_v6(
     let dst_ip = Ipv6Addr::from(<[u8; 16]>::try_from(packet.get(8..24)?).ok()?);
     let payload_len = u16::from_be_bytes([packet[4], packet[5]]) as usize;
     let packet_len = (40 + payload_len).min(packet.len());
-    // #2242: RFC 4443 §2.4(c)/§3.1 — include as much of the invoking
-    // packet as possible without the ICMPv6 error exceeding the IPv6
-    // minimum MTU (1280). The total error datagram is
-    //   40 (outer IPv6) + 8 (ICMPv6 header) + quoted_len <= 1280,
-    // so quote up to 1280 - 40 - 8 = 1232 bytes. The previous fixed
-    // 48-byte cap stopped just past the IPv6 base header and omitted the
-    // transport header whenever extension headers pushed it past byte 48,
-    // breaking PMTUD/traceroute diagnostics and receiver-side
-    // error<->socket demux. Bounded by the actual invoking-packet length.
     const ICMP6_MIN_MTU: usize = 1280;
     const OUTER_V6_LEN: usize = 40;
     const ICMP6_HDR_LEN: usize = 8;
     const MAX_V6_QUOTE: usize = ICMP6_MIN_MTU - OUTER_V6_LEN - ICMP6_HDR_LEN; // 1232
     let quoted_len = packet_len.min(MAX_V6_QUOTE);
-    // #2149: preserve the inbound tag (TPID + PCP + DEI + VID) on the
-    // reflected error; fall back to the egress configured VID when
-    // ingress was untagged. See the v4 builder for the rationale.
-    let tag = reflected_egress_tag(forwarding, ingress_ifindex, ingress_tag);
-    let eth_len = tag.header_len();
     let outer_payload_len = 8usize.checked_add(quoted_len)?;
-    let mut out = Vec::with_capacity(eth_len + 40 + outer_payload_len);
-    write_eth_header_tagged(
+    let mut out = Vec::with_capacity(22 + 40 + outer_payload_len);
+    write_reflected_eth_header(
         &mut out,
         dst_mac,
         if src_mac == [0; 6] {
@@ -771,9 +990,13 @@ pub(super) fn build_local_icmp_error_v6(
         } else {
             src_mac
         },
-        tag,
+        forwarding,
+        effective_ingress,
+        physical_ifindex,
+        ingress_tag,
+        ingress_qinq,
         0x86dd,
-    );
+    )?;
     // #1440: consolidated IPv6 outer builder.
     let ip_start = out.len();
     out.resize(ip_start + 40, 0);
@@ -837,10 +1060,29 @@ pub(super) fn reject_icmp_reply_suppressed(protocol: u8, icmp_type: u8) -> bool 
 ///     source is unspecified/loopback/multicast/broadcast,
 /// or when the ingress interface has no primary address of the inbound
 /// family, or the frame is otherwise unparseable.
+#[cfg(test)]
 pub(super) fn build_reject_icmp_unreachable(
     frame: &[u8],
     meta: UserspaceDpMeta,
     ingress_ifindex: i32,
+    forwarding: &ForwardingState,
+    reject_message: crate::filter::RejectMessage,
+) -> Option<Vec<u8>> {
+    build_reject_icmp_unreachable_with_phys(
+        frame,
+        meta,
+        ingress_ifindex,
+        ingress_ifindex,
+        forwarding,
+        reject_message,
+    )
+}
+
+pub(in crate::afxdp) fn build_reject_icmp_unreachable_with_phys(
+    frame: &[u8],
+    meta: UserspaceDpMeta,
+    ingress_ifindex: i32,
+    physical_ifindex: i32,
     forwarding: &ForwardingState,
     reject_message: crate::filter::RejectMessage,
 ) -> Option<Vec<u8>> {
@@ -856,10 +1098,11 @@ pub(super) fn build_reject_icmp_unreachable(
         // caller's resolved message type: #6854 resolves a filter term's
         // configured value, with 13 ("communication administratively
         // prohibited") as the default; policy UDP rejects pass code 3.
-        libc::AF_INET => build_local_icmp_error_v4(
+        libc::AF_INET => build_local_icmp_error_v4_with_phys(
             frame,
             meta,
             ingress_ifindex,
+            physical_ifindex,
             forwarding,
             3,
             reject_message.v4_code,
@@ -867,10 +1110,11 @@ pub(super) fn build_reject_icmp_unreachable(
         // ICMPv6 Destination Unreachable (type 1). Most RFC 792 codes have no
         // ICMPv6 counterpart and deliberately resolve to 1 rather than an
         // invented code — see `RejectMessage`.
-        libc::AF_INET6 => build_local_icmp_error_v6(
+        libc::AF_INET6 => build_local_icmp_error_v6_with_phys(
             frame,
             meta,
             ingress_ifindex,
+            physical_ifindex,
             forwarding,
             1,
             reject_message.v6_code,
@@ -917,3 +1161,7 @@ pub(super) fn is_icmp_error(protocol: u8, icmp_type: u8) -> bool {
 #[cfg(test)]
 #[path = "icmp_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests_irb_qinq_20158_20191.rs"]
+mod tests_irb_qinq_20158_20191;

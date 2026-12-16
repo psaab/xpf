@@ -4,6 +4,7 @@
 //! 22-byte header emission across all four embedded-ICMP builders).
 
 use super::*;
+use crate::afxdp::types::QinqEgressTag;
 use crate::ip_proto::{PROTO_ICMP, PROTO_ICMPV6, PROTO_UDP};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -234,4 +235,18 @@ fn corrupted_same_family_icmp_errors_rejected_all_four_builders_20316() {
     assert!(build_nat_reversed_icmp_error_v6(&bad_v6, m6, &match6_rev).is_none());
     assert!(build_snat_outbound_icmp_error_v6(&bad_v6, m6, &match6_out).is_none());
 
+    // #20191: QinQ 22-byte header emitted across all four same-family builders.
+    let qinq = Some(QinqEgressTag {
+        outer_tpid: 0x88a8,
+        outer_vlan_id: 100,
+        inner_vlan_id: 200,
+    });
+    let q4_rev = build_nat_reversed_icmp_error_v4_with_qinq(&v4_ok, m4, &match4_rev, qinq).unwrap();
+    let q4_out = build_snat_outbound_icmp_error_v4_with_qinq(&v4_ok, m4, &match4_out, qinq).unwrap();
+    let q6_rev = build_nat_reversed_icmp_error_v6_with_qinq(&v6_ok, m6, &match6_rev, qinq).unwrap();
+    let q6_out = build_snat_outbound_icmp_error_v6_with_qinq(&v6_ok, m6, &match6_out, qinq).unwrap();
+    assert_eq!(&q4_rev[12..22], &[0x88, 0xa8, 0x00, 0x64, 0x81, 0x00, 0x00, 0xc8, 0x08, 0x00]);
+    assert_eq!(&q4_out[12..22], &[0x88, 0xa8, 0x00, 0x64, 0x81, 0x00, 0x00, 0xc8, 0x08, 0x00]);
+    assert_eq!(&q6_rev[12..22], &[0x88, 0xa8, 0x00, 0x64, 0x81, 0x00, 0x00, 0xc8, 0x86, 0xdd]);
+    assert_eq!(&q6_out[12..22], &[0x88, 0xa8, 0x00, 0x64, 0x81, 0x00, 0x00, 0xc8, 0x86, 0xdd]);
 }
