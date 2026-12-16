@@ -1621,6 +1621,13 @@ impl Coordinator {
                         .neighbors
                         .get(&key)
                         .copied()
+                        .filter(|prior| {
+                            self.forwarding.parity.is_permanent_neighbor(&key)
+                                || !self
+                                    .neighbors
+                                    .dynamic
+                                    .is_verified_dropped_mac(&key, prior.mac)
+                        })
                         .map(|prior| (*ifindex, *ip, prior));
                 }
                 Some((*ifindex, *ip, *entry))
@@ -1790,7 +1797,15 @@ impl Coordinator {
                     self.forwarding.neighbors.remove(key);
                 }
             }
+            self.neighbors
+                .dynamic
+                .clear_verified_dropped_macs_batch(old_manager_keys.iter().copied());
         }
+        // #20078: every accepted manager row (updated to G2, restored to G, or
+        // marked permanent) supersedes any prior verified-dropped tombstone.
+        self.neighbors
+            .dynamic
+            .clear_verified_dropped_macs_batch(neighbors.iter().map(|(ifindex, ip, _)| (*ifindex, *ip)));
         for (ifindex, ip, entry) in neighbors {
             let key = (*ifindex, *ip);
             if permanent_keys.contains(&key) {

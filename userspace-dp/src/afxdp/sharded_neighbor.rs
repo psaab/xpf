@@ -26,6 +26,8 @@
 
 #[path = "sharded_neighbor_permanent.rs"]
 mod permanent;
+#[path = "sharded_neighbor_verified_drop.rs"]
+mod verified_drop;
 
 use super::types::{FastMap, FastSet, NeighborEntry};
 use crate::sharded::{ShardedMap, shard_index_with_seed};
@@ -422,6 +424,15 @@ pub(crate) struct ShardedNeighborMap {
     /// skip locking when empty.
     active_verifications: AtomicUsize,
     refused_probe_verifications: Mutex<FastMap<(i32, IpAddr), HeldMacVerification>>,
+    /// #20078: verified-dead held MACs evicted after the 5 s verification
+    /// window so non-permanent static rows in `forwarding.neighbors` do not
+    /// blackhole lookup ahead of freshly resolved `dynamic_neighbors`.
+    /// Fast-path reads (`is_verified_dropped_mac`) are 100% lock-free via
+    /// `has_verified_drops` fast-skip + `ArcSwap` RCU snapshot; cold writes
+    /// serialize under `verified_dropped_write_lock`.
+    has_verified_drops: AtomicUsize,
+    verified_dropped_macs: arc_swap::ArcSwap<FastMap<(i32, IpAddr), [u8; 6]>>,
+    verified_dropped_write_lock: Mutex<()>,
 }
 
 const _: () = assert!(std::mem::align_of::<ShardedNeighborMap>() >= 64);
@@ -466,6 +477,9 @@ impl ShardedNeighborMap {
             rx_learn_overwrite_refusals: AtomicU64::new(0),
             active_verifications: AtomicUsize::new(0),
             refused_probe_verifications: Mutex::new(FastMap::default()),
+            has_verified_drops: AtomicUsize::new(0),
+            verified_dropped_macs: arc_swap::ArcSwap::from_pointee(FastMap::default()),
+            verified_dropped_write_lock: Mutex::new(()),
         }
     }
     /// #10854: refused pre-policy transit learns that would overwrite a
@@ -834,6 +848,7 @@ impl ShardedNeighborMap {
         }
         shard.insert(key, NeighborRecord::authoritative(val));
         drop(shard);
+        self.clear_verified_dropped_mac_if_matching(&key, val.mac);
         // #7156: AFTER the map write, Release-ordered — a worker that observes
         // this generation is guaranteed to see the entry it announces.
         self.insert_generation.fetch_add(1, Ordering::Release);
@@ -920,6 +935,8 @@ impl ShardedNeighborMap {
         if changed_mac {
             self.take_arp_reply_solicited(&key, now_ns);
         }
+        drop(shard);
+        self.clear_verified_dropped_mac_if_matching(&key, val.mac);
         // #7156: AFTER the map write, Release-ordered — a worker that observes
         // this generation is guaranteed to see the entry it announces.
         self.insert_generation.fetch_add(1, Ordering::Release);
@@ -1138,6 +1155,8 @@ impl ShardedNeighborMap {
             let _ = self.take_matching_neighbor_probe_at_idx(idx, &key, val.mac, now_ns);
         }
         shard.insert(key, NeighborRecord::xsk_learned(val, now_ns));
+        drop(shard);
+        self.clear_verified_dropped_mac_if_matching(&key, val.mac);
         // #7156: AFTER the map write, Release-ordered — a worker that observes
         // this generation is guaranteed to see the entry it announces.
         self.insert_generation.fetch_add(1, Ordering::Release);
@@ -1218,6 +1237,8 @@ impl ShardedNeighborMap {
                     None => (NeighborRecord::authoritative(val), false),
                 };
                 shard.insert(key, record);
+                drop(shard);
+                self.clear_verified_dropped_mac_if_matching(&key, val.mac);
                 return Some(changed);
             }
             // #15247: an XSK re-advert refreshes the lease so a live
@@ -1239,6 +1260,8 @@ impl ShardedNeighborMap {
                         record.last_rx_learned_ns.map(|seen| seen.max(now_ns));
                 }
             }
+            drop(shard);
+            self.clear_verified_dropped_mac_if_matching(&key, val.mac);
             return Some(false);
         }
         // #5673: a NEW learn (no prior entry for this key) that would grow
@@ -1271,6 +1294,8 @@ impl ShardedNeighborMap {
             None => NeighborRecord::authoritative(val),
         };
         shard.insert(key, record);
+        drop(shard);
+        self.clear_verified_dropped_mac_if_matching(&key, val.mac);
         // #7156: AFTER the map write, Release-ordered — a worker that observes
         // this generation is guaranteed to see the entry it announces.
         self.insert_generation.fetch_add(1, Ordering::Release);
@@ -1932,6 +1957,8 @@ impl ShardedNeighborMap {
             .unwrap_or_else(|e| e.into_inner());
         map.clear();
         self.active_verifications.store(0, Ordering::Release);
+        drop(map);
+        self.clear_all_verified_dropped_macs();
     }
 
     /// #19231: cheap acquire check for the monitor loop and RX observer.
@@ -2083,22 +2110,29 @@ impl ShardedNeighborMap {
         confirmed: bool,
         now_ns: u64,
     ) {
-        let mut shard = self.lock_shard(shard_idx(key));
-        if let Some(record) = shard.get_mut(key)
-            && record.entry.mac == mac
+        let mut matched = false;
         {
-            let was_peer_synced = record.is_peer_synced();
-            if was_peer_synced {
-                // #18621: clear the future expiry deadline stored in
-                // `last_seen_ns` before promoting to locally confirmed.
-                record.last_seen_ns = now_ns;
-            } else {
-                record.last_seen_ns = record.last_seen_ns.max(now_ns);
+            let mut shard = self.lock_shard(shard_idx(key));
+            if let Some(record) = shard.get_mut(key)
+                && record.entry.mac == mac
+            {
+                let was_peer_synced = record.is_peer_synced();
+                if was_peer_synced {
+                    // #18621: clear the future expiry deadline stored in
+                    // `last_seen_ns` before promoting to locally confirmed.
+                    record.last_seen_ns = now_ns;
+                } else {
+                    record.last_seen_ns = record.last_seen_ns.max(now_ns);
+                }
+                record.flags &= NEIGH_FLAG_PERMANENT;
+                if confirmed || record.last_rx_learned_ns.is_none() || record.is_permanent() {
+                    record.last_rx_learned_ns = None;
+                }
+                matched = true;
             }
-            record.flags &= NEIGH_FLAG_PERMANENT;
-            if confirmed || record.last_rx_learned_ns.is_none() || record.is_permanent() {
-                record.last_rx_learned_ns = None;
-            }
+        }
+        if matched {
+            self.clear_verified_dropped_mac_if_matching(key, mac);
         }
     }
 
@@ -2509,6 +2543,11 @@ impl ShardedNeighborMap {
             !keys.is_empty()
         });
         self.bump_insert_generation_9071(installed);
+        if installed {
+            for key in keys {
+                self.clear_verified_dropped_mac_if_matching(key, val.mac);
+            }
+        }
         installed
     }
 

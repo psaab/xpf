@@ -1287,7 +1287,9 @@ pub(crate) fn fenced_neighbor_mac(
     if dynamic_entry.is_some_and(|entry| entry.mac == candidate_mac) {
         return candidate_mac;
     }
-    let prior_static = previous.and_then(|prev| prev.neighbors.get(&key).copied());
+    let prior_static = previous
+        .and_then(|prev| prev.neighbors.get(&key).copied())
+        .filter(|prior| !dynamic.is_some_and(|map| map.is_verified_dropped_mac(&key, prior.mac)));
     let prior = prior_static.or(dynamic_entry);
     match prior {
         Some(prior) if prior.mac != candidate_mac => prior.mac,
@@ -1352,12 +1354,23 @@ pub(super) fn populate_neighbors(
             .state
             .split('|')
             .any(|token| token.trim().eq_ignore_ascii_case("permanent"));
-        let mac = fenced_neighbor_mac(previous, dynamic, (neigh.ifindex, ip), mac, permanent);
+        let key = (neigh.ifindex, ip);
+        let mac = fenced_neighbor_mac(previous, dynamic, key, mac, permanent);
         state
             .neighbors
-            .insert((neigh.ifindex, ip), NeighborEntry { mac });
+            .insert(key, NeighborEntry { mac });
         if permanent {
-            state.parity.permanent_neighbors.insert((neigh.ifindex, ip));
+            state.parity.permanent_neighbors.insert(key);
+            if let Some(dyn_map) = dynamic {
+                dyn_map.clear_verified_dropped_mac(&key);
+            }
+        } else if let Some(dyn_map) = dynamic
+            && previous.and_then(|prev| prev.neighbors.get(&key)).map(|e| e.mac) != Some(mac)
+        {
+            // #20078: a fresh config snapshot that newly installs, updates, or
+            // restores `key` (as opposed to repeating an unchanged stale row)
+            // supersedes any prior verified-dropped tombstone.
+            dyn_map.clear_verified_dropped_mac(&key);
         }
     }
     // #19231 (variant 4b): retain a previously-installed static neighbor row

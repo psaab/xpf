@@ -196,14 +196,7 @@ fn pending_neighbor_mac(
     dynamic_neighbors: &Arc<ShardedNeighborMap>,
     key: (i32, IpAddr),
 ) -> Option<[u8; 6]> {
-    if is_connected_v4_directed_broadcast(forwarding, key.0, key.1) {
-        return None;
-    }
-    forwarding
-        .neighbors
-        .get(&key)
-        .map(|entry| entry.mac)
-        .or_else(|| dynamic_neighbors.get(&key).map(|entry| entry.mac))
+    lookup_neighbor_entry(forwarding, Some(dynamic_neighbors), key.0, key.1).map(|entry| entry.mac)
 }
 
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]

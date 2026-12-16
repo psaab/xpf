@@ -1304,6 +1304,9 @@ pub(super) fn handle_refused_probe_with_solicit(
                 held_mac,
                 verify_started_ns,
             );
+            if dropped {
+                dynamic_neighbors.record_verified_dropped_mac(key, held_mac);
+            }
             dropped
         }
         RefusedProbeAction::VerifyStarted | RefusedProbeAction::VerifyRestarted => {
@@ -1403,6 +1406,7 @@ pub(super) fn sweep_refused_probe_verifications(
                     v.verify_started_ns,
                 );
                 if dropped {
+                    dynamic_neighbors.record_verified_dropped_mac(key, v.held_mac);
                     on_drop(key, now_ns);
                 }
             }
@@ -2274,6 +2278,7 @@ pub(super) fn parse_neighbor_msg_with_verify_at(
                         // aligned with the held MAC and clears any pending
                         // verification / kernel-divergence state.
                         clear_refused_probe_verification(dynamic_neighbors.as_ref(), &key);
+                        dynamic_neighbors.clear_verified_dropped_mac_if_matching(&key, mac);
                         changed
                     }
                     None => {
@@ -2336,6 +2341,7 @@ pub(super) fn parse_neighbor_msg_with_verify_at(
                         // and accepted MAC change (changed == true) both clear
                         // pending verification / kernel-divergence state.
                         clear_refused_probe_verification(dynamic_neighbors.as_ref(), &key);
+                        dynamic_neighbors.clear_verified_dropped_mac_if_matching(&key, mac);
                         changed
                     }
                     None => {

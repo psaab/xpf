@@ -15,6 +15,7 @@ impl ShardedNeighborMap {
         let changed = shard.get(&key).is_some_and(|prev| prev.entry != val);
         shard.insert(key, NeighborRecord::permanent(val));
         drop(shard);
+        self.clear_verified_dropped_mac(&key);
         if changed {
             self.bump_shard_epoch(idx);
         }
@@ -61,6 +62,9 @@ impl ShardedNeighborMap {
             }
         });
         self.bump_insert_generation_9071(installed_any);
+        self.clear_verified_dropped_macs_batch(
+            entries.iter().map(|(ifindex, ip, _)| (*ifindex, *ip)),
+        );
     }
 
     pub(crate) fn is_permanent(&self, key: &(i32, IpAddr)) -> bool {

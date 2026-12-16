@@ -192,8 +192,14 @@ pub(in crate::afxdp) fn lookup_neighbor_entry(
         return None;
     }
 
-    if let Some(entry) = state.neighbors.get(&(ifindex, target)).copied() {
-        return Some(entry);
+    let key = (ifindex, target);
+    if let Some(entry) = state.neighbors.get(&key).copied() {
+        let static_dead = !state.parity.is_permanent_neighbor(&key)
+            && dynamic_neighbors
+                .is_some_and(|dyn_map| dyn_map.is_verified_dropped_mac(&key, entry.mac));
+        if !static_dead {
+            return Some(entry);
+        }
     }
     let Some(dynamic_neighbors) = dynamic_neighbors else {
         return None;
