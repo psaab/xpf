@@ -211,10 +211,13 @@ func portsCover(by, admitted []PortRange) bool {
 	return true
 }
 
-// zoneAdmittedTokens returns the zone's EFFECTIVE host-inbound tokens: the
-// zone level, plus every per-interface override, since the coarse gate admits
-// the union across the zone's local addresses.
-func zoneAdmittedTokens(z *ZoneConfig) (svc, proto []string) {
+// zoneAdmittedTokens returns the zone's EFFECTIVE host-inbound tokens across
+// its non-lifeline interfaces, honoring #6515 per-interface REPLACE semantics
+// and #7490 ZoneLevelSystemServicesFor DHCP server/relay withholding (#20538).
+// Zone-level tokens contribute only for interfaces that do NOT declare a
+// per-interface host-inbound override (or when the zone has no interfaces bound
+// at all).
+func zoneAdmittedTokens(cfg *Config, z *ZoneConfig) (svc, proto []string) {
 	if z == nil {
 		return nil, nil
 	}
@@ -229,11 +232,25 @@ func zoneAdmittedTokens(z *ZoneConfig) (svc, proto []string) {
 			*dst = append(*dst, t)
 		}
 	}
-	if z.HostInboundTraffic != nil {
-		add(&svc, seenSvc, z.HostInboundTraffic.SystemServices)
-		add(&proto, seenProto, z.HostInboundTraffic.Protocols)
+	if len(z.Interfaces) == 0 {
+		if z.HostInboundTraffic != nil {
+			add(&svc, seenSvc, z.HostInboundTraffic.SystemServices)
+			add(&proto, seenProto, z.HostInboundTraffic.Protocols)
+		}
+		for _, ref := range z.SortedInterfaceHostInboundRefs() {
+			s, p, _ := z.InterfaceHostInboundEffective(ref)
+			add(&svc, seenSvc, s)
+			add(&proto, seenProto, p)
+		}
+		return svc, proto
 	}
-	for _, ref := range z.SortedInterfaceHostInboundRefs() {
+	lifelines := HostInboundLifelineSet(cfg)
+	seenRef := map[string]bool{}
+	for _, ref := range z.Interfaces {
+		if ref == "" || seenRef[ref] || HostInboundLifelineInterface(ref, lifelines) {
+			continue
+		}
+		seenRef[ref] = true
 		s, p, _ := z.InterfaceHostInboundEffective(ref)
 		add(&svc, seenSvc, s)
 		add(&proto, seenProto, p)
@@ -264,7 +281,7 @@ func junosHostPermitApplicationGap(cfg *Config, z *ZoneConfig, m PolicyMatch) (b
 		return false, ""
 	}
 
-	svc, proto := zoneAdmittedTokens(z)
+	svc, proto := zoneAdmittedTokens(cfg, z)
 	var uncovered []string
 
 	// FAMILY HANDLING, and it is the difference between a useful advisory and a
