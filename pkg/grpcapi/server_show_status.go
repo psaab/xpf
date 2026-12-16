@@ -2,7 +2,9 @@ package grpcapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"strconv"
 	"strings"
@@ -19,6 +21,11 @@ import (
 
 	"github.com/psaab/xpf/pkg/termsafe"
 )
+
+// statusSessionCountBudget bounds the optional session-table walk inside
+// loopback GetStatus so a slow walk under churn never exhausts the remote
+// CLI's startupProbeTimeout (5s) and refuses CLI/SSH logins (#20464).
+var statusSessionCountBudget = 1500 * time.Millisecond
 
 func (s *Server) GetStatus(ctx context.Context, _ *pb.GetStatusRequest) (*pb.GetStatusResponse, error) {
 	if err := ctx.Err(); err != nil {
@@ -82,11 +89,35 @@ func (s *Server) GetStatus(ctx context.Context, _ *pb.GetStatusRequest) (*pb.Get
 	if resp.DataplaneLoaded && !isFabricProbe {
 		if release, err := sessionWalkLimiter.Acquire(); err == nil {
 			defer release()
-			v4, v6, err := backendSessionCountContext(ctx, s.dp)
-			if err != nil {
-				return nil, sessionCountStatus(ctx, err)
+			budget := statusSessionCountBudget
+			if deadline, ok := ctx.Deadline(); ok {
+				if rem := time.Until(deadline); rem > 0 {
+					if half := rem / 2; half < budget {
+						budget = half
+					}
+				} else {
+					budget = 0
+				}
 			}
-			resp.SessionCount = int32(v4 + v6)
+			if budget > 0 {
+				walkCtx, cancel := context.WithTimeout(ctx, budget)
+				v4, v6, err := backendSessionCountContext(walkCtx, s.dp)
+				cancel()
+				if err != nil {
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return nil, status.FromContextError(ctxErr).Err()
+					}
+					if errors.Is(err, dataplane.ErrNotPublished) {
+						return nil, sessionCountStatus(ctx, err)
+					}
+					// #20464: degrade walk errors (e.g. ErrIterationAborted,
+					// map read failures, or sub-budget timeout) like limiter
+					// saturation so GetStatus never refuses CLI/SSH logins.
+					slog.Warn("GetStatus session count degraded", "err", err)
+				} else {
+					resp.SessionCount = int32(v4 + v6)
+				}
+			}
 		}
 	}
 	return resp, nil

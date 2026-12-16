@@ -251,8 +251,9 @@ func (d *failingCountDP19456) SessionCountContext(context.Context) (int, int, er
 	return 0, 0, d.err
 }
 
-// #19456: when SessionWalkLimiter is NOT saturated, a genuine session-count
-// error still fails GetStatus with codes.Internal and releases the slot.
+// #19456/#20464: when SessionWalkLimiter is NOT saturated, a session-count
+// walk error degrades SessionCount to 0 instead of failing GetStatus so
+// CLI/SSH login probes remain available, and releases the acquired slot.
 func TestGetStatusNonSaturatedCountErrorMapsInternal_19456(t *testing.T) {
 	s := &Server{
 		startTime: time.Now().Add(-time.Minute),
@@ -261,8 +262,11 @@ func TestGetStatusNonSaturatedCountErrorMapsInternal_19456(t *testing.T) {
 	}
 
 	resp, err := s.GetStatus(context.Background(), &pb.GetStatusRequest{})
-	if resp != nil || status.Code(err) != codes.Internal {
-		t.Fatalf("GetStatus(non-saturated count error) = (%v, %v), want (nil, Internal)", resp, err)
+	if err != nil || resp == nil {
+		t.Fatalf("GetStatus(non-saturated count error) = (%v, %v), want degraded response with nil err", resp, err)
+	}
+	if !resp.DataplaneLoaded || resp.SessionCount != 0 {
+		t.Fatalf("GetStatus(non-saturated count error) = %+v, want DataplaneLoaded=true, SessionCount=0", resp)
 	}
 	if got := diagcmd.SessionWalkLimiter.InFlight(); got != 0 {
 		t.Fatalf("SessionWalkLimiter leaked %d slot(s) after count error", got)
