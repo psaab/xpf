@@ -155,3 +155,34 @@ func TestGetBGPRoutesVRFAndOSPFInstance20553(t *testing.T) {
 		t.Fatalf("ClearBGPSoft(empty-only) cmds=%v cleared=%v, want default", emptyVRFExec.cmds, res.Cleared)
 	}
 }
+
+func TestStreamBGPRoutesVRFAndWarningDetection20553(t *testing.T) {
+	bgpOut := "   Network          Next Hop            Metric LocPrf Weight Path\n" +
+		"*> 198.51.100.0/24  10.10.0.2                0    100      0 65100 i\n" +
+		"*> 203.0.113.0/24   10.10.0.2                0    100      0 65101 i\n"
+	fake := &fakeExecutor{vtyshResp: map[string]string{
+		"show bgp vrf vrf-vrf-mgmt ipv4 unicast": bgpOut,
+		"show bgp vrf vrf-missing ipv4 unicast":  "% BGP instance not found\n",
+	}}
+	m := &Manager{exec: fake}
+
+	var got []BGPRoute
+	trunc, err := m.StreamBGPRoutesVRF(context.Background(), "vrf-mgmt", 1, func(r BGPRoute) error {
+		got = append(got, r)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("StreamBGPRoutesVRF(vrf-mgmt, limit=1): %v", err)
+	}
+	if !trunc || len(got) != 1 || got[0].Network != "198.51.100.0/24" || got[0].Instance != "vrf-mgmt" {
+		t.Fatalf("got=(%v, %+v), want truncated=true with 1 route stamped vrf-mgmt", trunc, got)
+	}
+
+	got = nil
+	if trunc, err := m.StreamBGPRoutesVRF(context.Background(), "missing", 10, func(r BGPRoute) error {
+		got = append(got, r)
+		return nil
+	}); err == nil || trunc || len(got) != 0 {
+		t.Fatalf("StreamBGPRoutesVRF(missing) = (trunc=%v, err=%v, got=%+v), want warning error", trunc, err, got)
+	}
+}

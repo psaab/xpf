@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/diagcmd"
@@ -23,6 +24,7 @@ import (
 const (
 	maxGRPCRoutes               = frr.MaxBGPRoutes
 	maxGRPCBGPOutputBytes       = 8 << 20
+	maxGRPCBGPPartialWarnBytes  = 1024
 	maxConcurrentGRPCRIBStreams = 2
 	bgpGRPCStreamBudget         = 10 * time.Minute
 )
@@ -117,17 +119,7 @@ func (s *Server) GetOSPFStatus(ctx context.Context, req *pb.GetOSPFStatusRequest
 	case "routes":
 		output, err = s.frr.GetOSPFRoutes(ctx)
 	default:
-		neighbors, nerr := s.frr.GetOSPFNeighbors(ctx)
-		if nerr != nil {
-			return nil, frrStatusErr("", nerr)
-		}
-		var b strings.Builder
-		for _, n := range neighbors {
-			fmt.Fprintf(&b, "%-18s %-10s %-16s %-18s %s\n",
-				termsafe.SanitizeRowForDisplay(
-					n.NeighborID, n.Priority, n.State, n.Address, n.Interface)...)
-		}
-		output = b.String()
+		output, err = s.getOSPFStatusNeighbors(ctx)
 	}
 	if err != nil {
 		return nil, frrStatusErr("", err)
@@ -246,6 +238,138 @@ func (s *Server) GetBGPStatus(ctx context.Context, req *pb.GetBGPStatusRequest) 
 	return &pb.GetBGPStatusResponse{Output: termsafe.SanitizeBlockForDisplay(b.String())}, nil
 }
 
+// configuredProtocolVRFs mirrors pkg/cli's VRF discovery (#20553): returns
+// whether the default instance has BGP (forBGP=true) or OSPF (forBGP=false)
+// configured plus the sorted non-forwarding routing-instance names with that
+// protocol configured. If neither default nor any VRF is configured (e.g.
+// unit tests without an active config), includeDefault defaults to true so
+// default-VRF callers keep their historical behavior.
+func (s *Server) configuredProtocolVRFs(forBGP bool) (includeDefault bool, vrfs []string) {
+	if s == nil || s.store == nil {
+		return true, nil
+	}
+	cfg := s.store.ActiveConfig()
+	if cfg == nil {
+		return true, nil
+	}
+	if forBGP {
+		includeDefault = cfg.Protocols.BGP != nil
+	} else {
+		includeDefault = cfg.Protocols.OSPF != nil
+	}
+	seen := make(map[string]bool)
+	for _, ri := range cfg.RoutingInstances {
+		if ri == nil || ri.Name == "" || ri.InstanceType == "forwarding" || seen[ri.Name] {
+			continue
+		}
+		if (forBGP && ri.BGP != nil) || (!forBGP && ri.OSPF != nil) {
+			seen[ri.Name] = true
+			vrfs = append(vrfs, ri.Name)
+		}
+	}
+	sort.Strings(vrfs)
+	if !includeDefault && len(vrfs) == 0 {
+		includeDefault = true
+	}
+	return includeDefault, vrfs
+}
+
+// clearBGPSoft soft-clears BGP sessions across the default instance (when
+// configured) and every configured BGP routing-instance VRF via
+// s.frr.ClearBGPSoft, failing on vtysh process errors or '%'-prefixed
+// warnings (#20553).
+func (s *Server) clearBGPSoft(ctx context.Context) (*pb.SystemActionResponse, error) {
+	includeDefault, bgpVRFs := s.configuredProtocolVRFs(true)
+	res, err := s.frr.ClearBGPSoft(ctx, includeDefault, bgpVRFs)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "%s", termsafe.SanitizeForDisplay(err.Error()))
+	}
+	summary := "BGP sessions cleared (soft reset)"
+	if !(len(res.Cleared) == 1 && res.Cleared[0] == "default") {
+		summary = fmt.Sprintf("BGP sessions cleared (soft reset: %s)", strings.Join(res.Cleared, ", "))
+	}
+	if res.Output != "" {
+		out := strings.TrimRight(termsafe.SanitizeBlockForDisplay(res.Output), "\n")
+		if out != "" {
+			return &pb.SystemActionResponse{Message: out + "\n" + summary}, nil
+		}
+	}
+	return &pb.SystemActionResponse{Message: summary}, nil
+}
+
+func (s *Server) getOSPFStatusNeighbors(ctx context.Context) (string, error) {
+	includeDefault, ospfVRFs := s.configuredProtocolVRFs(false)
+	var neighbors []frr.OSPFNeighbor
+	var queryErrs []string
+	var firstErr error
+	if includeDefault {
+		n, err := s.frr.GetOSPFNeighbors(ctx)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			queryErrs = append(queryErrs, fmt.Sprintf("default: %v", err))
+		} else {
+			neighbors = append(neighbors, n...)
+		}
+	}
+	for _, vrf := range ospfVRFs {
+		n, err := s.frr.GetOSPFNeighborsVRF(ctx, vrf)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			queryErrs = append(queryErrs, fmt.Sprintf("%s: %v", vrf, err))
+			continue
+		}
+		neighbors = append(neighbors, n...)
+	}
+	if len(neighbors) == 0 && len(queryErrs) > 0 {
+		if len(queryErrs) == 1 {
+			return "", firstErr
+		}
+		return "", fmt.Errorf("OSPF neighbors: %s", strings.Join(queryErrs, "; "))
+	}
+
+	showInstance := len(ospfVRFs) > 0
+	if !showInstance {
+		for _, n := range neighbors {
+			if n.Instance != "" {
+				showInstance = true
+				break
+			}
+		}
+	}
+
+	var b strings.Builder
+	if showInstance {
+		if len(neighbors) > 0 {
+			fmt.Fprintf(&b, "%-18s %-14s %-10s %-16s %-18s %s\n",
+				"Neighbor ID", "Instance", "Priority", "State", "Address", "Interface")
+			for _, n := range neighbors {
+				inst := n.Instance
+				if inst == "" {
+					inst = "default"
+				}
+				fmt.Fprintf(&b, "%-18s %-14s %-10s %-16s %-18s %s\n",
+					termsafe.SanitizeRowForDisplay(
+						n.NeighborID, inst, n.Priority, n.State, n.Address, n.Interface)...)
+			}
+		}
+	} else {
+		for _, n := range neighbors {
+			fmt.Fprintf(&b, "%-18s %-10s %-16s %-18s %s\n",
+				termsafe.SanitizeRowForDisplay(
+					n.NeighborID, n.Priority, n.State, n.Address, n.Interface)...)
+		}
+	}
+	if len(queryErrs) > 0 {
+		fmt.Fprintf(&b, "warning: partial OSPF neighbor display (%s)\n",
+			termsafe.SanitizeForDisplay(strings.Join(queryErrs, "; ")))
+	}
+	return b.String(), nil
+}
+
 func (s *Server) getBGPStatusRoutes(ctx context.Context) (*pb.GetBGPStatusResponse, error) {
 	release, err := grpcBGPStreamLimiter.Acquire()
 	if err != nil {
@@ -259,42 +383,176 @@ func (s *Server) getBGPStatusRoutes(ctx context.Context) (*pb.GetBGPStatusRespon
 		return nil, frrStatusErr("", err)
 	}
 
+	includeDefault, bgpVRFs := s.configuredProtocolVRFs(true)
+	showInstance := len(bgpVRFs) > 0
+
+	vrfTargets := make([]string, 0, len(bgpVRFs)+1)
+	if includeDefault {
+		vrfTargets = append(vrfTargets, "")
+	}
+	vrfTargets = append(vrfTargets, bgpVRFs...)
+
 	notice := fmt.Sprintf("... table truncated at %d routes or %d response bytes; use the CLI 'show route protocol bgp' for the full table\n",
 		maxGRPCRoutes, maxGRPCBGPOutputBytes)
+	// Reserve a fixed budget for a partial-display warning when multiple VRFs
+	// are queried so len(resp.Output) <= maxGRPCBGPOutputBytes always holds
+	// even if one VRF fails while another fills the byte cap (#20553).
+	warnReserve := 0
+	if len(vrfTargets) > 1 {
+		warnReserve = maxGRPCBGPPartialWarnBytes
+	}
+	bodyLimit := maxGRPCBGPOutputBytes - len(notice) - warnReserve
+	instanceHeader := fmt.Sprintf("%-14s %-24s %-20s %s\n", "Instance", "Network", "Next-hop", "Path")
+
 	var b strings.Builder
 	b.Grow(64 << 10)
+	emitted := 0
+	headerWritten := false
+	routeTruncated := false
 	byteTruncated := false
-	routeTruncated, err := s.frr.StreamBGPRoutes(streamCtx, maxGRPCRoutes, func(r frr.BGPRoute) error {
-		cells := termsafe.SanitizeRowForDisplay(r.Network, r.NextHop, r.Path)
-		networkWidth := len(cells[0].(string))
-		if networkWidth < 24 {
-			networkWidth = 24
-		}
-		nextHopWidth := len(cells[1].(string))
-		if nextHopWidth < 20 {
-			nextHopWidth = 20
-		}
-		// Include the two separators and trailing newline. Byte lengths may
-		// overestimate Unicode display width, which only truncates earlier.
-		lineBytes := networkWidth + nextHopWidth + len(cells[2].(string)) + 3
-		if b.Len()+lineBytes > maxGRPCBGPOutputBytes-len(notice) {
-			byteTruncated = true
+
+	emitRoute := func(r frr.BGPRoute) error {
+		if emitted >= maxGRPCRoutes {
+			routeTruncated = true
 			return errGRPCBGPOutputLimit
 		}
-		fmt.Fprintf(&b, "%-24s %-20s %s\n", cells...)
+		if showInstance {
+			headerBytes := 0
+			if !headerWritten {
+				headerBytes = len(instanceHeader)
+			}
+			inst := r.Instance
+			if inst == "" {
+				inst = "default"
+			}
+			cells := termsafe.SanitizeRowForDisplay(inst, r.Network, r.NextHop, r.Path)
+			instWidth := len(cells[0].(string))
+			if instWidth < 14 {
+				instWidth = 14
+			}
+			networkWidth := len(cells[1].(string))
+			if networkWidth < 24 {
+				networkWidth = 24
+			}
+			nextHopWidth := len(cells[2].(string))
+			if nextHopWidth < 20 {
+				nextHopWidth = 20
+			}
+			lineBytes := instWidth + networkWidth + nextHopWidth + len(cells[3].(string)) + 4
+			if b.Len()+headerBytes+lineBytes > bodyLimit {
+				byteTruncated = true
+				return errGRPCBGPOutputLimit
+			}
+			if !headerWritten {
+				b.WriteString(instanceHeader)
+				headerWritten = true
+			}
+			fmt.Fprintf(&b, "%-14s %-24s %-20s %s\n", cells...)
+		} else {
+			cells := termsafe.SanitizeRowForDisplay(r.Network, r.NextHop, r.Path)
+			networkWidth := len(cells[0].(string))
+			if networkWidth < 24 {
+				networkWidth = 24
+			}
+			nextHopWidth := len(cells[1].(string))
+			if nextHopWidth < 20 {
+				nextHopWidth = 20
+			}
+			// Include the two separators and trailing newline. Byte lengths may
+			// overestimate Unicode display width, which only truncates earlier.
+			lineBytes := networkWidth + nextHopWidth + len(cells[2].(string)) + 3
+			if b.Len()+lineBytes > bodyLimit {
+				byteTruncated = true
+				return errGRPCBGPOutputLimit
+			}
+			fmt.Fprintf(&b, "%-24s %-20s %s\n", cells...)
+		}
+		emitted++
 		return nil
-	})
-	if errors.Is(err, errGRPCBGPOutputLimit) {
-		err = nil
-		routeTruncated = true
 	}
-	if err != nil {
-		return nil, frrStatusErr("", err)
+
+	var queryErrs []string
+	var firstErr error
+
+	for _, vrf := range vrfTargets {
+		if routeTruncated || byteTruncated {
+			break
+		}
+		remaining := maxGRPCRoutes - emitted
+		if remaining <= 0 {
+			// Pass 1 (never 0, which StreamBGPRoutesVRF treats as unbounded):
+			// if this VRF has any route, emitRoute immediately returns
+			// errGRPCBGPOutputLimit and stops vtysh; if empty, it finishes
+			// cleanly without marking truncated (#20553).
+			remaining = 1
+		}
+		vrfTrunc, err := s.frr.StreamBGPRoutesVRF(streamCtx, vrf, remaining, emitRoute)
+		if errors.Is(err, errGRPCBGPOutputLimit) {
+			err = nil
+			routeTruncated = true
+		} else if vrfTrunc {
+			routeTruncated = true
+		}
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			label := vrf
+			if label == "" {
+				label = "default"
+			}
+			queryErrs = append(queryErrs, fmt.Sprintf("%s: %v", label, err))
+		}
+	}
+
+	if emitted == 0 && len(queryErrs) > 0 {
+		if len(queryErrs) == 1 {
+			return nil, frrStatusErr("", firstErr)
+		}
+		return nil, frrStatusErr("", fmt.Errorf("BGP routes: %s", strings.Join(queryErrs, "; ")))
 	}
 	if routeTruncated || byteTruncated {
 		b.WriteString(notice)
 	}
+	if len(queryErrs) > 0 {
+		appendBoundedPartialBGPWarn(&b, queryErrs, maxGRPCBGPOutputBytes)
+	}
 	return &pb.GetBGPStatusResponse{Output: termsafe.SanitizeBlockForDisplay(b.String())}, nil
+}
+
+// appendBoundedPartialBGPWarn appends a sanitized partial-display warning to b
+// without ever allowing b.Len() to exceed maxBytes (#20553).
+func appendBoundedPartialBGPWarn(b *strings.Builder, queryErrs []string, maxBytes int) {
+	avail := maxBytes - b.Len()
+	if avail <= 0 {
+		return
+	}
+	const prefix = "warning: partial BGP route display ("
+	const suffix = ")\n"
+	const ellipsis = "..."
+	sanitized := termsafe.SanitizeForDisplay(strings.Join(queryErrs, "; "))
+	if len(prefix)+len(sanitized)+len(suffix) <= avail {
+		b.WriteString(prefix)
+		b.WriteString(sanitized)
+		b.WriteString(suffix)
+		return
+	}
+	maxDetail := avail - len(prefix) - len(ellipsis) - len(suffix)
+	if maxDetail > 0 {
+		cut := maxDetail
+		for cut > 0 && !utf8.RuneStart(sanitized[cut]) {
+			cut--
+		}
+		b.WriteString(prefix)
+		b.WriteString(sanitized[:cut])
+		b.WriteString(ellipsis)
+		b.WriteString(suffix)
+		return
+	}
+	const shortWarn = "warning: partial BGP route display\n"
+	if len(shortWarn) <= avail {
+		b.WriteString(shortWarn)
+	}
 }
 
 func (s *Server) GetRIPStatus(ctx context.Context, _ *pb.GetRIPStatusRequest) (*pb.GetRIPStatusResponse, error) {

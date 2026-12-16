@@ -1066,10 +1066,7 @@ func (s *Server) SystemAction(ctx context.Context, req *pb.SystemActionRequest) 
 		if s.frr == nil {
 			return nil, status.Errorf(codes.FailedPrecondition, "FRR manager not available")
 		}
-		if _, err := s.frr.ExecVtysh(ctx, "clear bgp * soft"); err != nil {
-			return nil, status.Errorf(codes.Internal, "clear BGP: %v", err)
-		}
-		return &pb.SystemActionResponse{Message: "BGP sessions cleared (soft reset)"}, nil
+		return s.clearBGPSoft(ctx)
 
 	case "ipsec-sa-clear":
 		if s.ipsec == nil {

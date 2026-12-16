@@ -8,13 +8,17 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/diagcmd"
 	"github.com/psaab/xpf/pkg/frr"
+	"github.com/psaab/xpf/pkg/termsafe"
 )
+
+var errRESTBGPRouteCap = errors.New("REST BGP route cap reached")
 
 // maxBGPRoutes bounds how many BGP routes the REST
 // /api/routing/bgp?type=routes endpoint renders into a single JSON response.
@@ -242,7 +246,38 @@ func writeFRRError(w http.ResponseWriter, err error) {
 			"FRR status concurrency limit reached; retry shortly")
 		return
 	}
-	writeError(w, http.StatusInternalServerError, err.Error())
+	writeError(w, http.StatusInternalServerError, termsafe.SanitizeForDisplay(err.Error()))
+}
+
+// configuredProtocolVRFs mirrors pkg/cli and pkg/grpcapi VRF discovery (#20553).
+func (s *Server) configuredProtocolVRFs(forBGP bool) (includeDefault bool, vrfs []string) {
+	if s == nil || s.store == nil {
+		return true, nil
+	}
+	cfg := s.store.ActiveConfig()
+	if cfg == nil {
+		return true, nil
+	}
+	if forBGP {
+		includeDefault = cfg.Protocols.BGP != nil
+	} else {
+		includeDefault = cfg.Protocols.OSPF != nil
+	}
+	seen := make(map[string]bool)
+	for _, ri := range cfg.RoutingInstances {
+		if ri == nil || ri.Name == "" || ri.InstanceType == "forwarding" || seen[ri.Name] {
+			continue
+		}
+		if (forBGP && ri.BGP != nil) || (!forBGP && ri.OSPF != nil) {
+			seen[ri.Name] = true
+			vrfs = append(vrfs, ri.Name)
+		}
+	}
+	sort.Strings(vrfs)
+	if !includeDefault && len(vrfs) == 0 {
+		includeDefault = true
+	}
+	return includeDefault, vrfs
 }
 
 func (s *Server) ospfHandler(w http.ResponseWriter, r *http.Request) {
@@ -260,17 +295,76 @@ func (s *Server) ospfHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		writeOK(w, TextResponse{Output: output})
 	default:
-		neighbors, err := s.frr.GetOSPFNeighbors(r.Context())
-		if err != nil {
-			writeFRRError(w, err)
+		includeDefault, ospfVRFs := s.configuredProtocolVRFs(false)
+		var neighbors []frr.OSPFNeighbor
+		var queryErrs []string
+		var firstErr error
+		if includeDefault {
+			n, err := s.frr.GetOSPFNeighbors(r.Context())
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				queryErrs = append(queryErrs, fmt.Sprintf("default: %v", err))
+			} else {
+				neighbors = append(neighbors, n...)
+			}
+		}
+		for _, vrf := range ospfVRFs {
+			n, err := s.frr.GetOSPFNeighborsVRF(r.Context(), vrf)
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				queryErrs = append(queryErrs, fmt.Sprintf("%s: %v", vrf, err))
+				continue
+			}
+			neighbors = append(neighbors, n...)
+		}
+		if len(neighbors) == 0 && len(queryErrs) > 0 {
+			if len(queryErrs) == 1 {
+				writeFRRError(w, firstErr)
+			} else {
+				writeFRRError(w, fmt.Errorf("OSPF neighbors: %s", strings.Join(queryErrs, "; ")))
+			}
 			return
 		}
-		var b strings.Builder
-		for _, n := range neighbors {
-			fmt.Fprintf(&b, "%-18s %-10s %-16s %-18s %s\n",
-				n.NeighborID, n.Priority, n.State, n.Address, n.Interface)
+		showInstance := len(ospfVRFs) > 0
+		if !showInstance {
+			for _, n := range neighbors {
+				if n.Instance != "" {
+					showInstance = true
+					break
+				}
+			}
 		}
-		writeOK(w, TextResponse{Output: b.String()})
+		var b strings.Builder
+		if showInstance {
+			if len(neighbors) > 0 {
+				fmt.Fprintf(&b, "%-18s %-14s %-10s %-16s %-18s %s\n",
+					"Neighbor ID", "Instance", "Priority", "State", "Address", "Interface")
+				for _, n := range neighbors {
+					inst := n.Instance
+					if inst == "" {
+						inst = "default"
+					}
+					fmt.Fprintf(&b, "%-18s %-14s %-10s %-16s %-18s %s\n",
+						termsafe.SanitizeRowForDisplay(
+							n.NeighborID, inst, n.Priority, n.State, n.Address, n.Interface)...)
+				}
+			}
+		} else {
+			for _, n := range neighbors {
+				fmt.Fprintf(&b, "%-18s %-10s %-16s %-18s %s\n",
+					termsafe.SanitizeRowForDisplay(
+						n.NeighborID, n.Priority, n.State, n.Address, n.Interface)...)
+			}
+		}
+		if len(queryErrs) > 0 {
+			fmt.Fprintf(&b, "warning: partial OSPF neighbor display (%s)\n",
+				termsafe.SanitizeForDisplay(strings.Join(queryErrs, "; ")))
+		}
+		writeOK(w, TextResponse{Output: termsafe.SanitizeBlockForDisplay(b.String())})
 	}
 }
 
@@ -333,8 +427,20 @@ func (s *Server) bgpHandler(w http.ResponseWriter, r *http.Request) {
 			rc: http.NewResponseController(w),
 			d:  bgpStreamWriteDeadline,
 		})
+		includeDefault, bgpVRFs := s.configuredProtocolVRFs(true)
+		showInstance := len(bgpVRFs) > 0
+		vrfTargets := make([]string, 0, len(bgpVRFs)+1)
+		if includeDefault {
+			vrfTargets = append(vrfTargets, "")
+		}
+		vrfTargets = append(vrfTargets, bgpVRFs...)
+
 		emitted := 0
 		started := false
+		headerWritten := false
+		truncated := false
+		var queryErrs []string
+		var firstErr error
 		// emitPrefix lazily writes the 200 status + envelope prefix on the
 		// first route (or on an empty/complete table). Deferring it lets an
 		// upstream vtysh START failure — detected before any route is
@@ -350,50 +456,99 @@ func (s *Server) bgpHandler(w http.ResponseWriter, r *http.Request) {
 			// empty (omitempty) — matches encoding/json field order.
 			io.WriteString(bw, `{"success":true,"data":{"output":"`)
 		}
-		truncated, err := s.frr.StreamBGPRoutes(streamCtx, maxBGPRoutes, func(route frr.BGPRoute) error {
-			emitPrefix()
-			writeJSONStringFragment(bw, fmt.Sprintf("%-24s %-20s %s\n",
-				route.Network, route.NextHop, route.Path))
-			emitted++
-			// Periodically push bytes onto the wire so a very large table
-			// streams out instead of parking in buffers.
-			if emitted%1024 == 0 {
-				// Abort if the client has disconnected: continuing to format
-				// and JSON-escape every remaining route and write to a dead
-				// connection is pure CPU/GC waste (#5232). Returning an error
-				// stops the scan and cancels vtysh upstream. The un-flushed
-				// bufio tail and closing envelope are intentionally dropped:
-				// the connection is gone.
-				// #6809: check the BUDGETED context, not r.Context(). It is
-				// derived from it, so a disconnect still lands here; the
-				// elapsed backstop now does too.
-				if cerr := streamCtx.Err(); cerr != nil {
-					return cerr
-				}
-				// A downstream write failure is also terminal: propagate it so
-				// the scan stops and vtysh is cancelled instead of dumping the
-				// rest of the table into a broken pipe. Since #6809 that
-				// includes a write-deadline expiry, which is what converts a
-				// blocked handler into an ordinary terminal write error.
-				if ferr := bw.Flush(); ferr != nil {
-					return ferr
-				}
-				if f, ok := w.(http.Flusher); ok {
-					f.Flush()
-				}
+		var writeErr error
+		for _, vrf := range vrfTargets {
+			if truncated {
+				break
 			}
-			return nil
-		})
-		if err != nil {
-			if !started {
-				// vtysh failed to start before any bytes were written — we can
-				// still send a proper error status.
-				writeError(w, http.StatusInternalServerError, err.Error())
-				return
+			remaining := maxBGPRoutes - emitted
+			if remaining <= 0 {
+				remaining = 1
 			}
-			// Client disconnect or write failure mid-stream: headers + a
-			// partial body are already on the wire, so we cannot switch to an
-			// error status. The scan is aborted and vtysh cancelled; stop.
+			vrfTrunc, err := s.frr.StreamBGPRoutesVRF(streamCtx, vrf, remaining, func(route frr.BGPRoute) error {
+				if emitted >= maxBGPRoutes {
+					truncated = true
+					return errRESTBGPRouteCap
+				}
+				emitPrefix()
+				if showInstance {
+					if !headerWritten {
+						writeJSONStringFragment(bw, fmt.Sprintf("%-14s %-24s %-20s %s\n",
+							"Instance", "Network", "Next-hop", "Path"))
+						headerWritten = true
+					}
+					inst := route.Instance
+					if inst == "" {
+						inst = "default"
+					}
+					writeJSONStringFragment(bw, fmt.Sprintf("%-14s %-24s %-20s %s\n",
+						termsafe.SanitizeRowForDisplay(inst, route.Network, route.NextHop, route.Path)...))
+				} else {
+					writeJSONStringFragment(bw, fmt.Sprintf("%-24s %-20s %s\n",
+						termsafe.SanitizeRowForDisplay(route.Network, route.NextHop, route.Path)...))
+				}
+				emitted++
+				// Periodically push bytes onto the wire so a very large table
+				// streams out instead of parking in buffers.
+				if emitted%1024 == 0 {
+					// Abort if the client has disconnected: continuing to format
+					// and JSON-escape every remaining route and write to a dead
+					// connection is pure CPU/GC waste (#5232). Returning an error
+					// stops the scan and cancels vtysh upstream. The un-flushed
+					// bufio tail and closing envelope are intentionally dropped:
+					// the connection is gone.
+					// #6809: check the BUDGETED context, not r.Context(). It is
+					// derived from it, so a disconnect still lands here; the
+					// elapsed backstop now does too.
+					if cerr := streamCtx.Err(); cerr != nil {
+						writeErr = cerr
+						return cerr
+					}
+					// A downstream write failure is also terminal: propagate it so
+					// the scan stops and vtysh is cancelled instead of dumping the
+					// rest of the table into a broken pipe. Since #6809 that
+					// includes a write-deadline expiry, which is what converts a
+					// blocked handler into an ordinary terminal write error.
+					if ferr := bw.Flush(); ferr != nil {
+						writeErr = ferr
+						return ferr
+					}
+					if f, ok := w.(http.Flusher); ok {
+						f.Flush()
+					}
+				}
+				return nil
+			})
+			if errors.Is(err, errRESTBGPRouteCap) {
+				truncated = true
+				break
+			}
+			if vrfTrunc {
+				truncated = true
+			}
+			if err != nil {
+				if started && (writeErr != nil || streamCtx.Err() != nil) {
+					// Client disconnect or write failure mid-stream: headers + a
+					// partial body are already on the wire, so we cannot switch to an
+					// error status. The scan is aborted and vtysh cancelled; stop.
+					return
+				}
+				if firstErr == nil {
+					firstErr = err
+				}
+				label := vrf
+				if label == "" {
+					label = "default"
+				}
+				queryErrs = append(queryErrs, fmt.Sprintf("%s: %v", label, err))
+			}
+		}
+		if !started && len(queryErrs) > 0 {
+			if len(queryErrs) == 1 {
+				writeError(w, http.StatusInternalServerError, termsafe.SanitizeForDisplay(firstErr.Error()))
+			} else {
+				writeError(w, http.StatusInternalServerError, termsafe.SanitizeForDisplay("BGP routes: "+strings.Join(queryErrs, "; ")))
+			}
 			return
 		}
 		// Empty or fully-drained table: emit the (possibly empty) envelope.
@@ -404,6 +559,11 @@ func (s *Server) bgpHandler(w http.ResponseWriter, r *http.Request) {
 			writeJSONStringFragment(bw, fmt.Sprintf(
 				"... table truncated at %d routes; use the CLI 'show route protocol bgp' for the full table\n",
 				maxBGPRoutes))
+		}
+		if len(queryErrs) > 0 {
+			writeJSONStringFragment(bw, fmt.Sprintf(
+				"warning: partial BGP route display (%s)\n",
+				termsafe.SanitizeForDisplay(strings.Join(queryErrs, "; "))))
 		}
 		// json.Encoder appends a trailing newline; preserve it for
 		// byte-equivalence with the previous buffered response.

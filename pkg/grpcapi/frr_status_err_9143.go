@@ -7,6 +7,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/psaab/xpf/pkg/frr"
+	"github.com/psaab/xpf/pkg/termsafe"
 )
 
 // frrStatusErr maps an FRR operational-read failure onto a gRPC status (#9143).
@@ -22,15 +23,18 @@ import (
 // exists to avoid on the peer surfaces.
 //
 // Any other error keeps codes.Internal, including a non-FRR error handed to it,
-// because errors.Is is false for those. prefix "" emits the bare error, matching
-// the historical `status.Errorf(codes.Internal, "%v", err)` message verbatim.
+// because errors.Is is false for those. Error text is sanitized via
+// termsafe.SanitizeForDisplay (#20553) so vtysh warnings containing raw
+// control bytes or Unicode line separators cannot reach operator terminals;
+// clean ASCII error strings pass through byte-identically.
 func frrStatusErr(prefix string, err error) error {
 	code := codes.Internal
 	if errors.Is(err, frr.ErrVtyshBusy) {
 		code = codes.ResourceExhausted
 	}
+	msg := termsafe.SanitizeForDisplay(err.Error())
 	if prefix == "" {
-		return status.Errorf(code, "%v", err)
+		return status.Errorf(code, "%s", msg)
 	}
-	return status.Errorf(code, "%s: %v", prefix, err)
+	return status.Errorf(code, "%s: %s", prefix, msg)
 }

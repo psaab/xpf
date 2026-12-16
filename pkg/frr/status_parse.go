@@ -610,10 +610,6 @@ type BGPRoute struct {
 // gRPC uses the constant directly.
 const MaxBGPRoutes = 100000
 
-// bgpRoutesCommand is the vtysh query behind both GetBGPRoutes and
-// StreamBGPRoutes; keep the two paths reading the same table.
-const bgpRoutesCommand = "show bgp ipv4 unicast"
-
 // maxBGPScanLine bounds a single `show bgp ipv4 unicast` line the streaming
 // scanner will accept before erroring. FRR route lines are short (well under
 // 1 KiB even with a long AS path); 1 MiB is a generous ceiling that still
@@ -678,34 +674,57 @@ func (m *Manager) GetBGPRoutesVRF(ctx context.Context, vrf string) ([]BGPRoute, 
 	return routes, nil
 }
 
-// StreamBGPRoutes queries FRR for BGP routes and delivers them to fn one at a
-// time, scanning vtysh stdout incrementally so the full table is never
-// buffered in memory (#5056). It stops after limit routes have been delivered
-// (limit <= 0 means unbounded) and reports truncated=true when it stopped
-// because the cap was reached with more routes still pending.
+// StreamBGPRoutes queries FRR for default-VRF BGP routes and delivers them to
+// fn one at a time (#5056). Delegates to StreamBGPRoutesVRF with vrf="".
+func (m *Manager) StreamBGPRoutes(ctx context.Context, limit int, fn func(BGPRoute) error) (bool, error) {
+	return m.StreamBGPRoutesVRF(ctx, "", limit, fn)
+}
+
+// StreamBGPRoutesVRF queries FRR for IPv4 unicast BGP routes in one routing
+// instance ("" = default VRF, non-empty = bare routing-instance name
+// normalized to FRR's "vrf-<name>") and delivers them to fn one at a time,
+// scanning vtysh stdout incrementally so the full table is never buffered in
+// memory (#5056, #20553). It stamps Instance via authoredInstanceName(vrf),
+// stops after limit routes have been delivered (limit <= 0 means unbounded),
+// reports truncated=true when stopped at the cap with more routes pending, and
+// returns an error when zero routes were parsed and FRR emitted a '%'-prefixed
+// warning line on exit 0.
 //
 // fn is invoked for each parsed route; if it returns an error (e.g. a
 // downstream client write failed) the scan stops, the vtysh process is
 // cancelled, and that error is returned. ctx cancellation (client disconnect)
 // likewise kills vtysh so it does not keep dumping a table nobody will read.
-func (m *Manager) StreamBGPRoutes(ctx context.Context, limit int, fn func(BGPRoute) error) (bool, error) {
+func (m *Manager) StreamBGPRoutesVRF(ctx context.Context, vrf string, limit int, fn func(BGPRoute) error) (bool, error) {
+	command, err := vrfShowCommand(vrf, "show bgp", "ipv4 unicast")
+	if err != nil {
+		return false, err
+	}
+
 	// A private cancel wraps the caller's ctx so an early stop (cap reached,
 	// callback error) kills vtysh even when the caller's ctx is still live.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	rc, finish, err := m.executor().VtyshStream(ctx, bgpRoutesCommand)
+	rc, finish, err := m.executor().VtyshStream(ctx, command)
 	if err != nil {
 		return false, err
 	}
 
+	inst := authoredInstanceName(vrf)
 	truncated := false
 	var cbErr error
 	count := 0
+	firstWarn := ""
 	scanner := bufio.NewScanner(rc)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxBGPScanLine)
 	for scanner.Scan() {
-		route, ok := parseBGPRouteLine(scanner.Text())
+		line := scanner.Text()
+		if firstWarn == "" {
+			if w := vtyshWarningLine(line); w != "" {
+				firstWarn = w
+			}
+		}
+		route, ok := parseBGPRouteLine(line)
 		if !ok {
 			continue
 		}
@@ -713,6 +732,7 @@ func (m *Manager) StreamBGPRoutes(ctx context.Context, limit int, fn func(BGPRou
 			truncated = true
 			break
 		}
+		route.Instance = inst
 		if err := fn(route); err != nil {
 			cbErr = err
 			break
@@ -735,8 +755,12 @@ func (m *Manager) StreamBGPRoutes(ctx context.Context, limit int, fn func(BGPRou
 		// We deliberately killed vtysh early; its resulting non-zero exit is
 		// expected, not a real failure.
 		return true, nil
-	default:
+	case waitErr != nil:
 		return false, waitErr
+	case count == 0 && firstWarn != "":
+		return false, fmt.Errorf("%s: %s", command, firstWarn)
+	default:
+		return false, nil
 	}
 }
 

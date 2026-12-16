@@ -107,8 +107,8 @@ func TestStreamBGPRoutesIsExemptFromTheVtyshFunnel9755(t *testing.T) {
 // second caller for the bounded gRPC unary response.
 func TestStreamPathKeepsEveryCallerBounded9755(t *testing.T) {
 	inFRR := callSitesOfSelector9755(t, ".", "VtyshStream")
-	if len(inFRR) != 1 || inFRR[0] != "StreamBGPRoutes" {
-		t.Fatalf("VtyshStream call sites in pkg/frr: %v, want exactly [StreamBGPRoutes].\n"+
+	if len(inFRR) != 1 || inFRR[0] != "StreamBGPRoutesVRF" {
+		t.Fatalf("VtyshStream call sites in pkg/frr: %v, want exactly [StreamBGPRoutesVRF].\n"+
 			"Every other operational read goes through Manager.vtysh and takes a VtyshLimiter slot; "+
 			"a new direct streaming call inherits neither that bound nor a deadline", inFRR)
 	}
@@ -122,9 +122,12 @@ func TestStreamPathKeepsEveryCallerBounded9755(t *testing.T) {
 		{dir: "../grpcapi", limiter: "grpcBGPStreamLimiter", budget: "bgpGRPCStreamBudget"},
 	}
 	for _, owner := range owners {
-		callers := callersAcrossPkg9755(t, owner.dir, "StreamBGPRoutes")
+		callers := append(
+			callersAcrossPkg9755(t, owner.dir, "StreamBGPRoutes"),
+			callersAcrossPkg9755(t, owner.dir, "StreamBGPRoutesVRF")...,
+		)
 		if len(callers) != 1 {
-			t.Fatalf("StreamBGPRoutes callers under %s: %v, want exactly one", owner.dir, callers)
+			t.Fatalf("StreamBGPRoutes* callers under %s: %v, want exactly one", owner.dir, callers)
 		}
 		file := strings.SplitN(callers[0], ":", 2)[0]
 		src, err := os.ReadFile(filepath.Join(owner.dir, file))
@@ -132,11 +135,11 @@ func TestStreamPathKeepsEveryCallerBounded9755(t *testing.T) {
 			t.Fatalf("read %s/%s: %v", owner.dir, file, err)
 		}
 		if !strings.Contains(string(src), owner.limiter) {
-			t.Fatalf("%s/%s calls StreamBGPRoutes without its bounded admission %s",
+			t.Fatalf("%s/%s calls StreamBGPRoutes* without its bounded admission %s",
 				owner.dir, file, owner.limiter)
 		}
 		if !strings.Contains(string(src), owner.budget) {
-			t.Fatalf("%s/%s calls StreamBGPRoutes without its elapsed bound %s",
+			t.Fatalf("%s/%s calls StreamBGPRoutes* without its elapsed bound %s",
 				owner.dir, file, owner.budget)
 		}
 	}
