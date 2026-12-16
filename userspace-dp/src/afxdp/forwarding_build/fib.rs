@@ -1263,20 +1263,58 @@ pub(crate) fn fenced_neighbor_mac(
     candidate_mac: [u8; 6],
     permanent: bool,
 ) -> [u8; 6] {
+    fenced_neighbor_mac_inner(previous, dynamic, key, candidate_mac, permanent, false)
+}
+
+/// #20080: config-snapshot variant of `fenced_neighbor_mac`. A full config
+/// snapshot is authoritative for the set of currently configured permanent
+/// static ARP/ND entries: when a key was permanent in `previous` (or in
+/// `dynamic` before `sync_permanent_neighbors` runs) and the new snapshot
+/// carries a non-permanent kernel row for it, the operator just withdrew the
+/// static entry, so the new kernel candidate must replace the withdrawn MAC
+/// rather than resurrecting it.
+pub(crate) fn fenced_neighbor_mac_for_snapshot(
+    previous: Option<&ForwardingState>,
+    dynamic: Option<&crate::afxdp::ShardedNeighborMap>,
+    key: (i32, IpAddr),
+    candidate_mac: [u8; 6],
+    permanent: bool,
+) -> [u8; 6] {
+    fenced_neighbor_mac_inner(previous, dynamic, key, candidate_mac, permanent, true)
+}
+
+fn fenced_neighbor_mac_inner(
+    previous: Option<&ForwardingState>,
+    dynamic: Option<&crate::afxdp::ShardedNeighborMap>,
+    key: (i32, IpAddr),
+    candidate_mac: [u8; 6],
+    permanent: bool,
+    authoritative_permanent_set: bool,
+) -> [u8; 6] {
     if permanent {
         return candidate_mac;
     }
-    // #19587: a non-permanent dynamic/kernel candidate must NEVER override a
-    // configured permanent static ARP/ND entry held in either static or
-    // dynamic neighbor tables.
-    if previous.is_some_and(|prev| prev.parity.is_permanent_neighbor(&key)) {
-        if let Some(prior) = previous.and_then(|prev| prev.neighbors.get(&key).copied()) {
-            return prior.mac;
+    let prev_was_permanent = previous.is_some_and(|prev| prev.parity.is_permanent_neighbor(&key));
+    let dyn_was_permanent = dynamic.is_some_and(|map| map.is_permanent(&key));
+    if authoritative_permanent_set {
+        // #20080: static entry was deleted in this config snapshot; accept the
+        // current kernel candidate immediately instead of re-pinning the
+        // withdrawn static MAC.
+        if prev_was_permanent || dyn_was_permanent {
+            return candidate_mac;
         }
-    }
-    if dynamic.is_some_and(|map| map.is_permanent(&key)) {
-        if let Some(prior) = dynamic.and_then(|map| map.get(&key)) {
-            return prior.mac;
+    } else {
+        // #19587: a non-permanent dynamic/kernel update must NEVER override a
+        // currently configured permanent static ARP/ND entry.
+        if prev_was_permanent {
+            if let Some(prior) = previous.and_then(|prev| prev.neighbors.get(&key).copied()) {
+                return prior.mac;
+            }
+        }
+        if dyn_was_permanent {
+            if let Some(prior) = dynamic.and_then(|map| map.get(&key)) {
+                return prior.mac;
+            }
         }
     }
     // #18621: peer-synced standby neighbor hints are unpinned hints, never
@@ -1355,7 +1393,7 @@ pub(super) fn populate_neighbors(
             .split('|')
             .any(|token| token.trim().eq_ignore_ascii_case("permanent"));
         let key = (neigh.ifindex, ip);
-        let mac = fenced_neighbor_mac(previous, dynamic, key, mac, permanent);
+        let mac = fenced_neighbor_mac_for_snapshot(previous, dynamic, key, mac, permanent);
         state
             .neighbors
             .insert(key, NeighborEntry { mac });
@@ -1381,6 +1419,7 @@ pub(super) fn populate_neighbors(
     if let (Some(prev), Some(dyn_map)) = (previous, dynamic) {
         for (key, prior) in &prev.neighbors {
             if state.neighbors.contains_key(key)
+                || prev.parity.is_permanent_neighbor(key)
                 || !state.egress.contains_key(&key.0)
                 || crate::afxdp::forwarding::is_connected_v4_directed_broadcast(state, key.0, key.1)
             {

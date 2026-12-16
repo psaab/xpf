@@ -53,7 +53,7 @@ mod tests_mgmt_vrf_19308;
 pub(crate) use fib::neighbor_family_mismatch;
 // #16555: the single #13951 neighbor-MAC accept rule, shared with the
 // coordinator mirror verb and the server neighbor handler.
-pub(crate) use fib::fenced_neighbor_mac;
+pub(crate) use fib::{fenced_neighbor_mac, fenced_neighbor_mac_for_snapshot};
 pub(in crate::afxdp) use interfaces::{
     connected_route_tables, is_host_inbound_lifeline, pick_interface_v4, pick_interface_v6,
 };

@@ -1290,7 +1290,8 @@ impl Coordinator {
             let usable = crate::afxdp::forwarding::classify_neighbor_state(&neigh.state)
                 == crate::afxdp::forwarding::NeighborStateClass::Usable;
             if !usable {
-                if let Some(entry) = self.forwarding.neighbors.get(&key)
+                if !self.forwarding.parity.is_permanent_neighbor(&key)
+                    && let Some(entry) = self.forwarding.neighbors.get(&key)
                     && dynamic.is_kernel_diverged_for_held(&key, entry.mac)
                 {
                     replace_unusable.push((idx, key, entry.mac));
@@ -1305,7 +1306,7 @@ impl Coordinator {
                 .state
                 .split('|')
                 .any(|token| token.trim().eq_ignore_ascii_case("permanent"));
-            let fenced = crate::afxdp::forwarding_build::fenced_neighbor_mac(
+            let fenced = crate::afxdp::forwarding_build::fenced_neighbor_mac_for_snapshot(
                 Some(&self.forwarding),
                 Some(dynamic),
                 key,
@@ -1357,6 +1358,7 @@ impl Coordinator {
                     continue;
                 }
                 if let Some(entry) = self.forwarding.neighbors.get(&key)
+                    && !self.forwarding.parity.is_permanent_neighbor(&key)
                     && dynamic.is_kernel_diverged_for_held(&key, entry.mac)
                 {
                     usable_keys.insert(key);
