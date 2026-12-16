@@ -264,6 +264,21 @@ func vrrpEffectiveUntaggedRethMTU(ifc *InterfaceConfig, unitNums []int, parentMT
 	return DefaultVRRPEffectiveMTU
 }
 
+// vrrpOwnerInterfaceActive reports whether ifc can own runtime VRRP instances
+// (explicit vrrp-group or RETH-derived). Mirrors pkg/vrrp.CollectInstances and
+// RethVIPsByRG (#16590, #16834, #20343): a disabled interface owns no runtime
+// VRRP instances.
+func vrrpOwnerInterfaceActive(ifc *InterfaceConfig) bool {
+	return ifc != nil && !ifc.Disable
+}
+
+// vrrpOwnerUnitActive reports whether unit can own runtime VRRP instances.
+// Mirrors pkg/vrrp.CollectInstances and RethVIPsByRG (#16590, #16834, #20343):
+// a disabled unit owns no runtime VRRP instances or RETH VIPs.
+func vrrpOwnerUnitActive(unit *InterfaceUnit) bool {
+	return unit != nil && !unit.Disable
+}
+
 // validateVRRPVIPCountStrict hard-rejects, at commit / commit-check, a VRRP
 // virtual-address set whose per-family cardinality exceeds what a single VRRPv3
 // advertisement can express (#6779).
@@ -320,7 +335,7 @@ func validateVRRPVIPCountStrict(cfg *Config) error {
 
 	for _, ifName := range names {
 		ifc := cfg.Interfaces.Interfaces[ifName]
-		if ifc == nil {
+		if !vrrpOwnerInterfaceActive(ifc) {
 			continue
 		}
 		unitNums := make([]int, 0, len(ifc.Units))
@@ -334,7 +349,7 @@ func validateVRRPVIPCountStrict(cfg *Config) error {
 		// group's own virtual-address list.
 		for _, un := range unitNums {
 			unit := ifc.Units[un]
-			if unit == nil || len(unit.VRRPGroups) == 0 {
+			if !vrrpOwnerUnitActive(unit) || len(unit.VRRPGroups) == 0 {
 				continue
 			}
 			unitMTU := vrrpEffectiveUnitMTU(ifName, un, unit, parentMTU, referenced)
@@ -367,7 +382,7 @@ func validateVRRPVIPCountStrict(cfg *Config) error {
 			var untagged []string
 			for _, un := range unitNums {
 				unit := ifc.Units[un]
-				if unit == nil || unit.Disable || len(unit.Addresses) == 0 {
+				if !vrrpOwnerUnitActive(unit) || len(unit.Addresses) == 0 {
 					continue
 				}
 				if unit.VlanID <= 0 {
@@ -394,7 +409,7 @@ func validateVRRPVIPCountStrict(cfg *Config) error {
 		// Untagged: every enabled unit's addresses land in ONE instance.
 		var all []string
 		for _, un := range unitNums {
-			if unit := ifc.Units[un]; unit != nil && !unit.Disable {
+			if unit := ifc.Units[un]; vrrpOwnerUnitActive(unit) {
 				all = append(all, unit.Addresses...)
 			}
 		}

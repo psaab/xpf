@@ -155,7 +155,7 @@ func validateVRRPInstanceIdentityStrict(cfg *Config) error {
 
 	for _, ifName := range names {
 		ifc := cfg.Interfaces.Interfaces[ifName]
-		if ifc == nil {
+		if !vrrpOwnerInterfaceActive(ifc) {
 			continue
 		}
 		unitNums := make([]int, 0, len(ifc.Units))
@@ -166,7 +166,7 @@ func validateVRRPInstanceIdentityStrict(cfg *Config) error {
 
 		for _, un := range unitNums {
 			unit := ifc.Units[un]
-			if unit == nil || len(unit.VRRPGroups) == 0 {
+			if !vrrpOwnerUnitActive(unit) || len(unit.VRRPGroups) == 0 {
 				continue
 			}
 			kernelIf := cfg.ResolveKernelIfName(fmt.Sprintf("%s.%d", ifName, un))
@@ -207,7 +207,7 @@ func validateVRRPInstanceIdentityStrict(cfg *Config) error {
 		if ifc.TaggingEnabled() {
 			for _, un := range unitNums {
 				unit := ifc.Units[un]
-				if unit == nil || len(unit.Addresses) == 0 {
+				if !vrrpOwnerUnitActive(unit) || len(unit.Addresses) == 0 {
 					continue
 				}
 				id := identity{
@@ -222,7 +222,7 @@ func validateVRRPInstanceIdentityStrict(cfg *Config) error {
 		}
 		var all []string
 		for _, un := range unitNums {
-			if unit := ifc.Units[un]; unit != nil {
+			if unit := ifc.Units[un]; vrrpOwnerUnitActive(unit) {
 				all = append(all, unit.Addresses...)
 			}
 		}
