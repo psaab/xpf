@@ -9,6 +9,25 @@ import (
 	"github.com/psaab/xpf/pkg/config"
 )
 
+// SetScopeGate installs the live per-RG HA writer gate consulted by
+// WithdrawForReset so zeroizing a standby node never deletes shared DHCP-lease
+// DDNS records still served by the surviving RG master (#20147). Nil clears it.
+func (m *Manager) SetScopeGate(gate ScopeGate) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.resetGate = gate
+	m.mu.Unlock()
+}
+
+func (m *Manager) effectiveResetGateLocked() ScopeGate {
+	if m.resetGate != nil {
+		return m.resetGate
+	}
+	return m.lastGate
+}
+
 // WithdrawForReset removes records owned by the DHCP-lease DDNS surface before
 // a factory reset can erase its durable cleanup authority. Every delete uses
 // only a live backend whose BackendFingerprint matches the stored record; an
@@ -29,8 +48,18 @@ func (m *Manager) WithdrawForReset(ctx context.Context, cfg *config.DHCPServerCo
 		return fmt.Errorf("ddns: cannot withdraw for factory reset while ownership state is degraded: %s", m.degradedReason)
 	}
 
+	resetGate := m.effectiveResetGateLocked()
+	var skippedStandby []ownedRecord
 	var errs []error
 	for _, owned := range m.state.all() {
+		if resetGate != nil && !resetGate(owned.scopeOf()) {
+			// #20147: this node is not the RG writer for this scope; the HA peer
+			// still serves the shared record. Defer releasing local ownership
+			// until all owned-RG withdrawals succeed so an aborted reset never
+			// prematurely drops standby state.
+			skippedStandby = append(skippedStandby, owned)
+			continue
+		}
 		if owned.BackendFingerprint == "" {
 			errs = append(errs, fmt.Errorf("ddns: cannot prove the publish backend for %s during factory reset", owned.FQDN))
 			continue
@@ -75,6 +104,18 @@ func (m *Manager) WithdrawForReset(ctx context.Context, cfg *config.DHCPServerCo
 			errs = append(errs, fmt.Errorf("ddns: factory-reset withdrawal for %s: %w", owned.FQDN, err))
 		}
 	}
+	if len(errs) == 0 {
+		for _, owned := range skippedStandby {
+			slog.Warn("ddns: skipping factory-reset wire withdrawal for peer-mastered HA scope; releasing local ownership only",
+				"fqdn", owned.FQDN,
+				"type", owned.ForwardType,
+				"address", owned.Address,
+				"interface", owned.scopeOf().Interface,
+				"rg", owned.scopeOf().RGOwner,
+			)
+			m.state.delete(owned.scopeOf(), owned.Identity, owned.Address)
+		}
+	}
 	if err := m.state.save(); err != nil {
 		errs = append(errs, fmt.Errorf("ddns: persist factory-reset withdrawals: %w", err))
 	}
@@ -101,8 +142,20 @@ func (m *SurfaceAManager) WithdrawForReset(ctx context.Context, catalog map[stri
 	ctx = withResetWithdraw(ctx)
 	siblingIdx, unregisterSibling := m.registerSiblingIndexLocked(catalog)
 	defer unregisterSibling()
+	resetGate := m.effectiveResetGateLocked()
+	var skippedStandby []ownedRecord
 	var errs []error
 	for _, owned := range m.state.all() {
+		sc := owned.scopeOf()
+		if resetGate != nil && !resetGate(sc) {
+			// #20147: this node is not the RG writer for this scope; the
+			// surviving HA peer master still serves the shared record. Never
+			// issue a wire delete (which would blackhole the public RR for up
+			// to 24h forced-refresh); defer releasing local ownership until all
+			// owned-RG withdrawals succeed so an aborted reset retains state.
+			skippedStandby = append(skippedStandby, owned)
+			continue
+		}
 		if targets := m.withdrawTargets(owned); len(targets) == 0 {
 			errs = append(errs, fmt.Errorf("ddns surface-a: cannot safely withdraw %s for factory reset: no parseable published address is recorded", owned.FQDN))
 			continue
@@ -140,6 +193,22 @@ func (m *SurfaceAManager) WithdrawForReset(ctx context.Context, catalog map[stri
 		attachCloudflarePriorInstallIDs(backend, resolvedProv, priorIDs...)
 		if err := m.withdrawOwnedLockedCtx(ctx, ctx, owned, backend, siblingIdx); err != nil {
 			errs = append(errs, fmt.Errorf("ddns surface-a: factory-reset withdrawal for %s: %w", owned.FQDN, err))
+		}
+	}
+	if len(errs) == 0 {
+		for _, owned := range skippedStandby {
+			sc := owned.scopeOf()
+			rec := abandonedRecordFromOwned("surface-a", owned)
+			slog.Warn("ddns surface-a: skipping factory-reset wire withdrawal for peer-mastered HA scope; releasing local ownership only",
+				"fqdn", rec.FQDN,
+				"type", rec.ForwardType,
+				"address", rec.Address,
+				"provider", rec.Provider,
+				"interface", rec.Interface,
+				"unit", rec.Unit,
+				"rg", sc.RGOwner,
+			)
+			m.stateDeleteLocked(sc, owned.Identity, owned.Address)
 		}
 	}
 	if err := m.state.save(); err != nil {

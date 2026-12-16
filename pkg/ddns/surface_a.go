@@ -550,6 +550,32 @@ type SurfaceAManager struct {
 	// m.mu is dropped across providerIO/observeIO cannot clobber each other's
 	// index (#19912, #19914). Guarded by mu.
 	activeSiblingIndexes map[*surfaceASiblingIndex]struct{}
+
+	// resetGate is the live per-RG HA writer gate installed by the daemon so
+	// WithdrawForReset skips scopes currently mastered by the HA peer (#20147).
+	// lastGate records the most recent gate passed to Reconcile as a fallback
+	// when SetScopeGate was not explicitly wired.
+	resetGate ScopeGate
+	lastGate  ScopeGate
+}
+
+// SetScopeGate installs the live per-RG HA writer gate consulted by
+// WithdrawForReset so zeroizing a standby node never deletes shared DDNS
+// records still served by the surviving RG master (#20147). Nil clears it.
+func (m *SurfaceAManager) SetScopeGate(gate ScopeGate) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.resetGate = gate
+	m.mu.Unlock()
+}
+
+func (m *SurfaceAManager) effectiveResetGateLocked() ScopeGate {
+	if m.resetGate != nil {
+		return m.resetGate
+	}
+	return m.lastGate
 }
 
 // NewSurfaceAManager constructs the production Surface A manager (plan §5.5). It
@@ -919,6 +945,7 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 	// #5070: refresh the per-pass interface-name resolver (read by resolveBackend
 	// + CheckIPClient under this same lock).
 	m.ifResolver = firstResolver(resolveIf)
+	m.lastGate = gate
 
 	// FAIL CLOSED (#2971, mirroring the DHCP-lease #2650 gate): the ownership
 	// state could not be loaded, so we cannot prove which router records this
@@ -1108,7 +1135,7 @@ func (m *SurfaceAManager) Reconcile(ctx context.Context, scopes []SurfaceAScope,
 		}
 		truncatedBudget := budget < minBudget
 		pass1Attempted++
-		if remainingPass1 > 1 {
+		if !m.isSettledLocalScopeLocked(sc, startNow) && remainingPass1 > 1 {
 			remainingPass1--
 		}
 		_, scopeForce := m.forceRefreshPending[sid]

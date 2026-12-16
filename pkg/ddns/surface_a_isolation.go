@@ -308,9 +308,48 @@ func (m *SurfaceAManager) isUnwithdrawableOrphanLocked(owned ownedRecord, catalo
 	return false
 }
 
-// countPass1WorkLocked counts admitted Pass 1 scopes that are not already
-// locally skippable with zero I/O (e.g. backed-off checkip scopes) (#19517).
-// Caller holds m.mu.
+// isSettledLocalScopeLocked reports whether a local (interface/DHCP) scope is
+// already settled in durable ownership and runtime state with no pending crash
+// recovery, no forced refresh, no active retry backoff, and no endpoint
+// change — meaning it is expected to take the zero-wire-I/O unchanged skip in
+// Pass 1 (#20387). Local scopes still execute their local observation so
+// address changes and #4423 M03 address-loss withdrawals remain prompt, but
+// excluding them from the Pass 1 wire-work denominator prevents 30+ settled
+// local scopes from dividing a 60s pass down to a 2s floor (1s checkip observe)
+// and falsely arming observe backoff on healthy checkip endpoints. Caller holds
+// m.mu.
+func (m *SurfaceAManager) isSettledLocalScopeLocked(sc SurfaceAScope, now time.Time) bool {
+	if sc.Source == AddressSourceCheckIP || m.state == nil {
+		return false
+	}
+	sid := sc.scopeID()
+	if _, forced := m.forceRefreshPending[sid]; forced {
+		return false
+	}
+	rt := m.runtime[sid]
+	if rt == nil || rt.lastPublished.IsZero() || !rt.nextEligible.IsZero() {
+		return false
+	}
+	forced := sc.ForcedRefresh
+	if forced <= 0 {
+		forced = defaultForcedRefresh
+	}
+	if now.Sub(rt.lastPublished) >= forced {
+		return false
+	}
+	ownedRec, owned := m.state.get(sc.effectiveKey(), surfaceAIdentity, "")
+	if !owned || ownedRec.PublishPending {
+		return false
+	}
+	if m.backend == nil && needsRepublish(ownedRec, true, ownedRec.BackendFingerprint, backendFingerprint(sc.Provider)) {
+		return false
+	}
+	return true
+}
+
+// countPass1WorkLocked counts admitted Pass 1 scopes that are expected to
+// perform wire I/O, excluding backed-off checkip scopes (#19517) and already-
+// settled local interface/DHCP scopes (#20387). Caller holds m.mu.
 func (m *SurfaceAManager) countPass1WorkLocked(scopes []SurfaceAScope, admit func(ScopeKey) bool, now time.Time) int {
 	n := 0
 	for _, sc := range scopes {
@@ -318,6 +357,9 @@ func (m *SurfaceAManager) countPass1WorkLocked(scopes []SurfaceAScope, admit fun
 			continue
 		}
 		if backedOff, _, _ := m.checkIPScopeBackedOffLocked(sc, m.runtime[sc.scopeID()], now); backedOff {
+			continue
+		}
+		if m.isSettledLocalScopeLocked(sc, now) {
 			continue
 		}
 		n++

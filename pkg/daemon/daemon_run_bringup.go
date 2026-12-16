@@ -153,6 +153,11 @@ func (d *Daemon) initManagers(failClosed bool) error {
 		// manager's mu can consult the peer with no lock-order cycle / deadlock.
 		d.ddns.SetSurfaceACoownerSource(d.surfaceA.mgr.WireRRClaims)
 		d.surfaceA.mgr.SetLeaseCoownerSource(d.ddns.WireRRClaims)
+		// #20147: install live per-RG HA writer gates at construction so a
+		// post-boot factory reset before the first reconcile pass never sees a
+		// nil gate and deletes peer-mastered DNS records.
+		d.ddns.SetScopeGate(d.ddnsResetScopeGate())
+		d.surfaceA.mgr.SetScopeGate(d.surfaceAResetScopeGate())
 		// #15992: seed the unsigned-posture gauges from persisted
 		// ownership + the boot config's endpoints BEFORE the first
 		// reconcile or scrape, so a restart with persisted ownership

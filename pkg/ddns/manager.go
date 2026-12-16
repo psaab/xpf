@@ -203,7 +203,7 @@ func policyFromConfig(c *config.DHCPDynamicDNSConfig) ddnsPolicy {
 	}
 	p := ddnsPolicy{
 		enabled:        c.Enabled,
-		domain:         c.Domain,
+		domain:         sanitizeDomain(c.Domain),
 		ttl:            c.TTLSeconds,
 		hostnameSource: c.HostnameSource,
 		conflictPolicy: c.ConflictPolicy,
@@ -512,6 +512,11 @@ type Manager struct {
 	// m.mu (held) → lock-free peer read (no peer mutex). Nil in tests / standalone
 	// / a not-yet-wired boot ⇒ exactly the pre-#5748 Surface-B-only scan.
 	surfaceACoowners func() []WireRRClaim
+
+	// resetGate / lastGate track the per-RG HA writer gate so WithdrawForReset
+	// skips scopes currently mastered by the HA peer (#20147).
+	resetGate ScopeGate
+	lastGate  ScopeGate
 
 	// wireRRClaims is the LOCK-FREE snapshot of the wire RRs THIS (Surface B lease)
 	// surface currently owns, published for the Surface A teardown guard to consult
@@ -960,6 +965,7 @@ func (m *Manager) ReconcileScoped(ctx context.Context, cfg *config.DHCPServerCon
 	// runs BEFORE the unlock (LIFO), i.e. still under m.mu. A degraded pass returns
 	// early below with an unchanged (empty) store, so the rebuild is a harmless nop.
 	defer m.rebuildWireRRClaimsLocked()
+	m.lastGate = opts.Gate
 
 	// #5070: refresh the interface-name resolver for THIS pass so a
 	// destination-interface binding resolves to the local node's real kernel
@@ -1375,6 +1381,10 @@ var sameDeviceClientCheck = sameDeviceClient
 // LOCK-FREE snapshot read (see the field doc), so this runs while m.mu is held
 // with no lock-order cycle. Nil accessor ⇒ pre-#5748 Surface-B-only behavior.
 func (m *Manager) wireRRSharedWithOther(owned ownedRecord) bool {
+	return m.wireRRSharedWithOtherLease(owned) || m.wireRRSharedWithSurfaceA(owned)
+}
+
+func (m *Manager) wireRRSharedWithOtherLease(owned ownedRecord) bool {
 	if owned.Address == "" {
 		return false
 	}
@@ -1390,16 +1400,21 @@ func (m *Manager) wireRRSharedWithOther(owned ownedRecord) bool {
 			return true
 		}
 	}
+	return false
+}
+
+func (m *Manager) wireRRSharedWithSurfaceA(owned ownedRecord) bool {
+	if owned.Address == "" || m.surfaceACoowners == nil {
+		return false
+	}
 	// Cross-surface (#5748): a Surface A router/interface record may co-own the
 	// SAME wire RR (canonical FQDN + forward type + rdata). Its rdata lives in
 	// AddrText, already normalized into the Rdata field of each WireRRClaim; build
 	// the same canonical claim for this lease record and compare by value.
-	if m.surfaceACoowners != nil {
-		ownedClaim := wireRRClaim(owned.FQDN, owned.ForwardType, owned.Address, m.authorityForRecordLocked(owned))
-		for _, c := range m.surfaceACoowners() {
-			if c.coOwns(ownedClaim) {
-				return true
-			}
+	ownedClaim := wireRRClaim(owned.FQDN, owned.ForwardType, owned.Address, m.authorityForRecordLocked(owned))
+	for _, c := range m.surfaceACoowners() {
+		if c.coOwns(ownedClaim) {
+			return true
 		}
 	}
 	return false
@@ -2134,8 +2149,38 @@ func (m *Manager) deleteOwnedLocked(ctx context.Context, updater DNSUpdater, own
 	// the wire op and independent of the backend (a nop updater must not orphan
 	// a co-owned RR either) — dropping a claim on a still-co-owned RR can never
 	// leak a stale record, so it needs no write-ahead.
-	if m.wireRRSharedWithOther(owned) {
-		slog.Debug("ddns: skipping wire delete — RR still co-owned by another scope; "+
+	// #5709 / #5748 / #20385: if another lease scope still co-owns this wire RR,
+	// skip the entire delete (the surviving lease owns forward, PTR, and DHCID).
+	// If ONLY Surface A co-owns the forward A/AAAA RR, Surface A has no PTR or
+	// DHCID metadata: remove the lease's auxiliary PTR and DHCID records while
+	// leaving the co-owned forward A/AAAA intact for Surface A (#20385).
+	if sharedLease := m.wireRRSharedWithOtherLease(owned); sharedLease || m.wireRRSharedWithSurfaceA(owned) {
+		if !sharedLease {
+			if isNopUpdater(updater) && (owned.PTRName != "" || owned.ClientID != "") {
+				// #2699 / #20385: only Surface A co-owns the forward A/AAAA RR,
+				// so Surface A has no PTR or DHCID metadata. With a nop backend
+				// we cannot withdraw the lease's auxiliary PTR/DHCID yet — keep
+				// ownership for retry once a live backend is available.
+				m.skippedNoBackend.Add(1)
+				m.deleteFail.Add(1)
+				slog.Warn("ddns: cannot withdraw lease auxiliary records under Surface A co-ownership — no live backend wired; "+
+					"keeping ownership for retry",
+					"fqdn", owned.FQDN, "address", owned.Address, "type", owned.ForwardType)
+				return errDDNSNoBackendToWithdraw
+			}
+			if auxDel, ok := updater.(leaseAuxiliaryDeleter); ok {
+				rec.ForwardType = owned.ForwardType
+				rec.PTRName = owned.PTRName
+				rec.ClientID = owned.ClientID
+				rec.KeepForwardDHCID = m.dhcidSharedWithOther(owned) || keepDHCIDForMove
+				rec.KeepSiblingMarker = m.markerSharedWithSibling(owned)
+				if err := m.providerIO(func() error { return auxDel.DeleteLeaseAuxiliary(ctx, rec) }); err != nil {
+					m.deleteFail.Add(1)
+					return err
+				}
+			}
+		}
+		slog.Debug("ddns: skipping forward wire delete — RR still co-owned by another scope; "+
 			"releasing this scope's claim only",
 			"fqdn", owned.FQDN, "type", owned.ForwardType, "address", owned.Address,
 			"scope", owned.scopeOf().scopePrefix())

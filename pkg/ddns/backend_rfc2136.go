@@ -462,7 +462,7 @@ func newRFC2136Updater(pol ddnsPolicy, ep config.RFC2136Endpoint, client dnsExch
 	}
 	u := &rfc2136Updater{
 		server:         server,
-		defaultDomain:  pol.domain,
+		defaultDomain:  sanitizeDomain(pol.domain),
 		conflictPolicy: pol.conflictPolicy,
 		forwardZones:   pol.forwardZones,
 		reverseZones:   pol.reverseZones,

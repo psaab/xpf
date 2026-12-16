@@ -130,6 +130,7 @@ func (d *Daemon) runSurfaceADDNSReconcileLoop(ctx context.Context) {
 	if d.surfaceA.mgr == nil {
 		return
 	}
+	d.surfaceA.mgr.SetScopeGate(d.surfaceAResetScopeGate())
 	// Immediate first pass so a restart re-publishes / withdraws without
 	// waiting a full tick (the durable store + current addresses drive it).
 	d.runGuardedSurfaceADDNSReconcile(ctx)
@@ -180,6 +181,7 @@ func (d *Daemon) reconcileSurfaceAOnce(ctx context.Context) {
 	if d.surfaceA.mgr == nil {
 		return
 	}
+	d.surfaceA.mgr.SetScopeGate(d.surfaceAResetScopeGate())
 	cfg := d.store.ActiveConfig()
 	if cfg == nil {
 		return
@@ -925,6 +927,17 @@ func (d *Daemon) surfaceAGate() ddns.ScopeGate {
 			return rg0Writer
 		}
 		return master[s.RGOwner]
+	}
+}
+
+// surfaceAResetScopeGate returns a live per-RG HA writer gate for
+// SurfaceAManager.WithdrawForReset (#20147). It queries d.surfaceAGate() at
+// invocation time so a node demoted to standby skips wire deletion of shared
+// records still served by the surviving RG master.
+func (d *Daemon) surfaceAResetScopeGate() ddns.ScopeGate {
+	return func(s ddns.ScopeKey) bool {
+		g := d.surfaceAGate()
+		return g == nil || g(s)
 	}
 }
 

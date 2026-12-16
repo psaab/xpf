@@ -105,11 +105,13 @@ func (d *Daemon) withdrawDDNSForReset() error {
 		}
 	}
 	if d.ddns != nil {
+		d.ddns.SetScopeGate(d.ddnsResetScopeGate())
 		if err := d.ddns.WithdrawForReset(ctx, dhcpCfg); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	if d.surfaceA.mgr != nil {
+		d.surfaceA.mgr.SetScopeGate(d.surfaceAResetScopeGate())
 		d.surfaceA.mgr.SetClusterInstallIdentity(clusterInstallIdentityForConfig(cfg))
 		if err := d.surfaceA.mgr.WithdrawForReset(ctx, catalog); err != nil {
 			errs = append(errs, err)

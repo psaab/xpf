@@ -120,6 +120,7 @@ func (d *Daemon) reconcileDDNSOnce(ctx context.Context) {
 	if d.ddns == nil {
 		return
 	}
+	d.ddns.SetScopeGate(d.ddnsResetScopeGate())
 	cfg := d.store.ActiveConfig()
 	if cfg == nil {
 		return
@@ -148,6 +149,20 @@ func (d *Daemon) reconcileDDNSOnce(ctx context.Context) {
 		// counted (by the manager) and retried next cycle; it NEVER
 		// propagates to the Kea apply path or to commit.
 		slog.Warn("ddns: reconcile pass had errors (retrying next cycle)", "err", err)
+	}
+}
+
+// ddnsResetScopeGate returns a live per-RG HA writer gate for Surface B
+// (DHCP-lease DDNS) factory-reset withdrawals (#20147). It mirrors the Surface
+// B reconcile gate (ddnsReconcileOptions): standalone nodes and non-RETH local
+// pools (RGOwner == 0, not HA-shared) are always admitted, while RG-owned
+// scopes are admitted only when this node currently masters that RG.
+func (d *Daemon) ddnsResetScopeGate() ddns.ScopeGate {
+	return func(s ddns.ScopeKey) bool {
+		if d.cluster == nil || s.RGOwner == 0 {
+			return true
+		}
+		return d.snapshotRethMasterState()[s.RGOwner]
 	}
 }
 

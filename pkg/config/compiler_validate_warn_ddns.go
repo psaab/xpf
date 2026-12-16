@@ -79,6 +79,17 @@ func ddnsBackendWarningsForPolicy(d *DHCPDynamicDNSConfig, label string) []strin
 			"records will be published or withdrawn until it is corrected",
 			label, d.ConflictPolicy))
 	}
+	// #20476: warn when the operator-configured domain would be structurally
+	// rewritten by pkg/ddns sanitizeDomain (non-LDH characters, empty labels,
+	// leading/trailing dashes, or oversized labels). Canonical case-folding and
+	// a single trailing dot pass cleanly.
+	if d.Domain != "" {
+		if err := ValidateDDNSHostname(d.Domain); err != nil {
+			warnings = append(warnings, fmt.Sprintf("%s domain %q is not a canonical LDH DNS domain (%v); "+
+				"it will be sanitized before publishing — fix the domain to match the authoritative zone",
+				label, d.Domain, err))
+		}
+	}
 
 	backend := d.Backend
 	if backend == "" {
