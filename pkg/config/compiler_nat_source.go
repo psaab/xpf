@@ -1185,21 +1185,21 @@ func compileNATSource(node *Node, sec *SecurityConfig) error {
 				}
 				pool.PersistentNAT = pnat
 			case "port-overloading-factor":
-				// #4291: source-pool port-overloading-factor <n>. Accepted +
-				// recorded for the advisory (ValidateConfig); not enforced —
-				// the SNAT allocator has no factor-scaled port budget. Flat-set
-				// collapses ["port-overloading-factor","<n>"] onto Keys; the
-				// hierarchical shape carries the value as nodeVal.
+				// #4291 / #19581: source-pool port-overloading-factor <n>.
+				// Enforced in userspace-dp since #19581 (scales concurrent
+				// translations per external port across distinct remote
+				// endpoints). Flat-set collapses
+				// ["port-overloading-factor","<n>"] onto Keys; the hierarchical
+				// shape carries the value as nodeVal.
 				if v := nodeVal(prop); v != "" {
 					if n, err := strconv.Atoi(v); err == nil {
 						pool.PortOverloadingFactor = n
 					}
 				}
 			case "routing-instance":
-				// #4292: source-pool translation-target routing-instance.
-				// Accepted + recorded for the advisory; not enforced (the
-				// dataplane does not route the post-translation packet against
-				// a non-ingress table).
+				// #4292 / #19581: source-pool translation-target routing-instance.
+				// Enforced in userspace-dp since #19581 (cross-VRF pool egress
+				// FIB lookup).
 				if v := nodeVal(prop); v != "" {
 					pool.RoutingInstance = v
 				}

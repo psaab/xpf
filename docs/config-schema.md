@@ -12537,20 +12537,24 @@ reserved for whole-dataplane selection where a rewrite shim
     `prefix-name` AND any unhandled/misspelled target keyword — reusing the
     `lenientFirewallRefs` downgrade (warn on load / peer-sync, #1960; the
     dataplane fails closed since the empty prefix does not parse as an IP).
-  - **Accepted-only NAT knobs (typed + advisory, not enforced).** Three
-    knobs are now schema-typed so they complete and commit, but the
-    userspace dataplane does not enforce them — commit emits an accepted-only
-    advisory (`ValidateConfig`, mirroring the #2078/#4231 doctrine) instead
-    of the prior silent drop: `security nat source interface port-overloading`
-    (enum `{off}`) and pool `port-overloading-factor <n>` (`ValueInteger`
-    1..32) (#4291 — the SNAT allocator always overloads source ports, so
-    `off` hardens nothing); and the NAT translation-TARGET routing-instance —
-    the source/destination pool `routing-instance <ri>` leaf and the free-form
-    `then static-nat {inet|prefix <ip>} routing-instance <ri>` trailing token
-    (#4292 — the dataplane routes the post-translation packet against the
-    ingress / default instance; DISTINCT from the enforced #3096 from/to SCOPE
-    routing-instance). Full enforcement of all three is a userspace-dp
-    follow-up.
+  - **NAT enforcement split (`#19581`) vs. remaining accepted-only NAT knobs
+    (typed + advisory, not enforced).** Source-pool `port-overloading-factor
+    <n>` (`ValueInteger` 1..32) and source-pool `routing-instance <ri>` are
+    now **enforced** in `userspace-dp` (`#19581`, advisories removed), along
+    with the `#19581` source-pool `port block-allocation` subtree
+    (`block-size` 1..65535 default 64, `maximum-blocks-per-host` 1..1024
+    default 8, `active-block-timeout` 0..86400 default 0, `block-hold-down`
+    0..86400 default 120) and pool `exclude <prefix>`. The remaining arms
+    stay accepted-only and emit a commit-time advisory (`ValidateConfig`,
+    mirroring the #2078/#4231 doctrine) instead of silently dropping:
+    `security nat source interface port-overloading` (enum `{off}`, #4291 —
+    interface NAT always overloads source ports, so `off` hardens nothing),
+    source-pool `port no-random-allocation` (#15675), and the NAT
+    translation-TARGET routing-instance on destination pools (`security nat
+    destination pool <name> routing-instance <ri>`) and static NAT (`then
+    static-nat {inet|prefix <ip>} routing-instance <ri>`, #4292 — DISTINCT
+    from the enforced #3096 from/to SCOPE routing-instance and the enforced
+    #19581 source-pool `routing-instance`).
   - `protocols router-advertisement interface` — typed the
     second-denominated leaves (`max/min-advertisement-interval`,
     `default-lifetime`, `link-mtu`; the latter was tightened from

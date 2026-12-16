@@ -8,6 +8,15 @@ a public IP address. The mapping is purely mathematical -- no per-session state
 is needed for reverse lookup, enabling ISP compliance logging without per-session
 overhead.
 
+> **Dynamic CGNAT / PBA (`#19581`):** For dynamic Port Block Allocation
+> (`port block-allocation`, RFC 6888), per-pool `port-overloading-factor`,
+> `exclude <prefix>`, cross-VRF source-pool `routing-instance`, automatic
+> RFC 4787 hairpinning, RFC 8158 IPFIX / RFC 5424 `npblock` attribution
+> logging, HA PBA lease replication, `show security nat consistency`, and
+> `request security nat test-logging`, see the Source NAT row in
+> [`docs/feature-coverage.md`](feature-coverage.md) and
+> [`docs/config-schema.md`](config-schema.md).
+
 **Commits:** `74e1d17` (IPv4 CGNAT, eBPF — historical), `439cd3f` (IPv6/NAPT64
 extension, eBPF — historical), #4560 (commit-time advisory), #4559 (userspace
 port of BOTH mode 1 and mode 2 — the current runtime path)

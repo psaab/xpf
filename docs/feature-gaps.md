@@ -277,24 +277,35 @@ xpf has SNAT (interface + pool, address-persistent, source-nat off bypass), DNAT
 > peer-sync downgrades to a warning (#1960) and the dataplane fails closed
 > (the empty prefix does not parse as an IP).
 
-> **Accepted-only NAT knobs (advisory, not enforced).** Three NAT knobs are
-> now schema-typed and committed but the userspace AF_XDP dataplane does not
-> enforce them; each emits a commit-time accepted-only advisory (mirroring
-> the #2078 / #4231 doctrine) instead of the prior silent drop:
-> - `security nat source interface port-overloading off` and pool
->   `port-overloading-factor <n>` (#4291, fable-167 N-2) — the SNAT allocator
->   always overloads source ports, so `off` hardened NOTHING; the advisory
->   makes the false hardening operator-visible. Unique-src-port-per-mapping
->   and factor-scaled port budgeting are a userspace-dp SNAT-allocator
->   follow-up.
-> - the NAT translation-**target** routing-instance — `then static-nat
->   {inet|prefix <ip>} routing-instance <ri>` and a source / destination
->   pool `routing-instance <ri>` (#4292, fable-167 N-3) — the dataplane
->   routes the post-translation packet against the ingress / default routing
->   instance, so the target RI was silently dropped. This is DISTINCT from
->   the #3096 from/to **scope** routing-instance, which IS enforced. Placing
->   the translated packet in a non-ingress table (cross-VRF NAT) is a
->   userspace-dp follow-up.
+> **Source-pool CGNAT/PBA knobs enforced (`#19581`) vs. remaining accepted-only
+> NAT knobs (advisory, not enforced).**
+> - **Enforced in `userspace-dp` (`#19581`, advisories removed):**
+>   - `security nat source pool <name> port-overloading-factor <1..32>` — enforced
+>     in the userspace SNAT/PBA allocator (scales concurrent translations per
+>     external port across distinct remote endpoints).
+>   - `security nat source pool <name> routing-instance <ri>` — enforced in
+>     `userspace-dp` via cross-VRF pool egress FIB lookup.
+>   - Together with dynamic Port Block Allocation (`port block-allocation {
+>     block-size; maximum-blocks-per-host; active-block-timeout;
+>     block-hold-down; }`), pool `exclude <prefix>`, automatic RFC 4787
+>     hairpinning, RFC 8158 IPFIX + RFC 5424 `npblock` syslog attribution
+>     logging, HA PBA block-lease replication, `show security nat consistency`,
+>     and `request security nat test-logging` (see `docs/feature-coverage.md`).
+> - **Still accepted-only (schema-typed, emit commit-time advisories in
+>   `ValidateConfig`, mirroring the #2078 / #4231 doctrine):**
+>   - `security nat source interface port-overloading off` (#4291, fable-167
+>     N-2) — the SNAT allocator always overloads source ports on interface NAT,
+>     so `off` hardens nothing; the advisory makes that operator-visible.
+>   - `security nat source pool <name> port no-random-allocation` (#15675) — the
+>     SNAT allocator always seeds a random port offset, so sequential allocation
+>     is not enforced; emits an advisory when explicitly authored.
+>   - Translation-**target** routing-instance on static NAT (`then static-nat
+>     {inet|prefix <ip>} routing-instance <ri>`) and **destination** NAT pools
+>     (`security nat destination pool <name> routing-instance <ri>`) (#4292,
+>     fable-167 N-3) — the dataplane still routes post-translation packets for
+>     those two arms against the ingress / default routing instance. This is
+>     DISTINCT from the enforced #3096 from/to **scope** routing-instance and
+>     the enforced `#19581` **source-pool** `routing-instance`.
 
 > **NAT64 inbound policy now matches the real internal IPv4 host (#2358,
 > resolved).** For inbound NAT64 flows the security policy is evaluated

@@ -925,16 +925,13 @@ func validateConfig(cfg *Config, includeJunosHostWarnings bool) []string {
 		}
 	}
 
-	// #4291 (fable-167 N-2): the NAT `port-overloading` knobs are now typed +
-	// committed (schema leaves + compileNAT) but the userspace AF_XDP SNAT
-	// allocator enforces neither. `security nat source interface port-overloading
-	// off` disables source-port reuse across destinations (a src-port-uniqueness
-	// hardening posture) — xpf's allocator always overloads source ports, so
-	// `off` hardens NOTHING. `port-overloading-factor <n>` scales the concurrent
-	// translations per pool address — xpf has no factor-scaled port budget.
-	// Mirror the #2078/#4231 accepted-only doctrine: warn so an operator is not
-	// silently misled into believing `off` is a real control. Full enforcement is
-	// a userspace-dp SNAT-allocator follow-up.
+	// #4291 (fable-167 N-2) / #19581: `security nat source interface
+	// port-overloading off` is typed + committed but accepted-only — xpf's
+	// interface-NAT allocator always overloads source ports, so `off` hardens
+	// NOTHING. Mirror the #2078/#4231 accepted-only doctrine: warn so an
+	// operator is not silently misled into believing `off` is a real control.
+	// Source-pool `port-overloading-factor <n>` IS enforced in userspace-dp
+	// since #19581 and no longer warns here.
 	{
 		var poParts []string
 		if cfg.Security.NAT.SourceInterfacePortOverloadingOff {
@@ -971,16 +968,14 @@ func validateConfig(cfg *Config, includeJunosHostWarnings bool) []string {
 		}
 	}
 
-	// #4292 (fable-167 N-3): NAT translation-TARGET routing-instance is now typed
-	// + recorded (compileNAT) but not enforced. `then static-nat {inet|prefix
-	// <ip>} routing-instance <ri>` and a source / destination NAT pool
-	// `routing-instance <ri>` would place the TRANSLATED packet in a different
-	// routing table (cross-VRF NAT) — distinct from the #3096 from/to SCOPE
-	// routing-instance, which IS enforced. The dataplane does not route the
-	// post-translation packet against a non-ingress table, so the target RI is
-	// dropped. Mirror the #2078/#4231 accepted-only doctrine: warn so the dropped
-	// target is operator-visible. Full enforcement is a cross-VRF-NAT userspace-dp
-	// follow-up.
+	// #4292 (fable-167 N-3) / #19581: NAT translation-TARGET routing-instance
+	// for static NAT (`then static-nat {inet|prefix <ip>} routing-instance
+	// <ri>`) and destination NAT pools (`routing-instance <ri>`) is typed +
+	// recorded (compileNAT) but not enforced — distinct from both the enforced
+	// #3096 from/to SCOPE routing-instance and the enforced #19581 source-pool
+	// `routing-instance`. Mirror the #2078/#4231 accepted-only doctrine: warn
+	// on the still-advisory static and destination-pool arms so the dropped
+	// target is operator-visible.
 	{
 		targetRISeen := make(map[string]bool)
 		var targetRIParts []string

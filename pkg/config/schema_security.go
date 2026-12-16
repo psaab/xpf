@@ -818,10 +818,10 @@ var schemaSecurity = &schemaNode{desc: "Security configuration", closedWorld: tr
 						children:      nil,
 					},
 				}},
-				// #4291: per-pool port-overloading-factor. Typed so the knob
-				// completes and commits; accepted-but-unenforced (advisory in
-				// ValidateConfig) — the SNAT allocator has no factor-scaled port
-				// budget.
+				// #4291 / #19581: per-pool port-overloading-factor (1..32).
+				// Enforced in the userspace-dp SNAT/PBA allocator since #19581
+				// (scales concurrent translations per external port across
+				// distinct remote endpoints).
 				"port-overloading-factor": {
 					desc:          "Concurrent translations per external port (1..32)",
 					args:          1,
