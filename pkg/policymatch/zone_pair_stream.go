@@ -266,7 +266,7 @@ func ConfigZonePairStanzas(cfg *config.Config) iter.Seq[ZonePairStanza] {
 		if cfg == nil {
 			return
 		}
-		scrubbed := config.QuarantinedZoneNames(config.ZoneQuarantineNamesForConfig(cfg))
+		scrubbed := config.PolicyScrubQuarantinedZoneNamesForConfig(cfg)
 		for setIdx, zpp := range cfg.Security.Policies {
 			st := ZonePairStanza{SetIdx: setIdx}
 			if zpp == nil {

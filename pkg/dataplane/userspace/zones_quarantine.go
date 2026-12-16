@@ -215,24 +215,14 @@ func quarantineCollidingZones(snap *ConfigSnapshot) []ZoneIDCollision {
 	// paths below, and a poisoned zone's Interfaces were already cleared by
 	// compileZones so it authors no zone-pair endpoint that lowering would
 	// emit. Scrubbing on the broader set would drop junos-host context rules.
-	policyQuarantined := config.QuarantinedZoneNames(names)
+	var policyQuarantined map[string]struct{}
 	if snap.Config != nil {
-		// #13099: add poisoned zones — a poisoned zone is equally absent from
-		// the published snapshot, so its (hand-built / synced) policies dangle.
-		// #14329: reserved sentinels are excluded — a poisoned junos-global /
-		// any / junos-host definition must not erase global / wildcard / host
-		// policies here; those go through their dedicated poison paths.
-		for name := range config.ZoneQuarantineExclusionsForConfig(snap.Config) {
-			if config.IsReservedZoneName(name) {
-				continue
-			}
-			if z := snap.Config.Security.Zones[name]; z != nil && z.DroppedEnforcementChild {
-				if policyQuarantined == nil {
-					policyQuarantined = make(map[string]struct{})
-				}
-				policyQuarantined[name] = struct{}{}
-			}
-		}
+		// #13099/#14329/#20449: shared policy-scrub quarantine SSOT (collision
+		// losers + non-reserved DroppedEnforcementChild poisoned zones,
+		// excluding reserved sentinels).
+		policyQuarantined = config.PolicyScrubQuarantinedZoneNamesForConfig(snap.Config)
+	} else {
+		policyQuarantined = config.QuarantinedZoneNames(names)
 	}
 	snap.Policies = scrubPoliciesForQuarantinedZones(snap.Policies, policyQuarantined)
 	poisonDefinedAnyZonePairPolicies(snap.Policies, definedAny)
@@ -342,21 +332,7 @@ func scrubPoliciesForQuarantinedZones(policies []PolicyRuleSnapshot, quarantined
 // re-scrub policies against collisions contributed by peer-only node views as
 // well as the effective config's local zones.
 func quarantinedZoneNamesForConfig(cfg *config.Config) map[string]struct{} {
-	out := config.QuarantinedZoneNames(config.ZoneQuarantineNamesForConfig(cfg))
-	// #13099: partial republish must also scrub poisoned-zone policies.
-	// #14329: reserved sentinels excluded (dedicated poison paths govern).
-	for name := range config.ZoneQuarantineExclusionsForConfig(cfg) {
-		if config.IsReservedZoneName(name) {
-			continue
-		}
-		if z := cfg.Security.Zones[name]; z != nil && z.DroppedEnforcementChild {
-			if out == nil {
-				out = make(map[string]struct{})
-			}
-			out[name] = struct{}{}
-		}
-	}
-	return out
+	return config.PolicyScrubQuarantinedZoneNamesForConfig(cfg)
 }
 
 // policySnapshotAfterZoneQuarantine returns the policy and zone views the

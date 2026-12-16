@@ -52,7 +52,7 @@ func (s *Server) showZonesDetail(cfg *config.Config, filter string, buf *strings
 	// for — the per-reference qualifier below uses the same verdict the
 	// dataplane would publish, not the broader exclusions set that gates the
 	// zone-level annotations.
-	scrubbedSets := config.QuarantinedZoneNames(quarantineNames)
+	scrubbedSets := config.PolicyScrubQuarantinedZoneNamesForConfig(cfg)
 	zoneNames := make([]string, 0, len(allZoneNames))
 	for _, name := range allZoneNames {
 		if filter != "" && name != filter {

@@ -312,6 +312,19 @@ func ZoneQuarantineExclusionsForConfig(cfg *Config) map[string]struct{} {
 	return zoneQuarantineExclusionsForNames(ZoneQuarantineNamesForConfig(cfg), poisonedZoneNamesForConfig(cfg))
 }
 
+// PolicyScrubQuarantinedZoneNamesForConfig returns the exact non-reserved set
+// of zone names whose policy references are scrubbed by the dataplane builder
+// (#13099, #14329, #20449): StableZoneID collision losers plus non-reserved
+// DroppedEnforcementChild-poisoned zones. Reserved sentinels (any, junos-host,
+// junos-global) are excluded so wildcard, host, and global policy paths stay
+// intact.
+func PolicyScrubQuarantinedZoneNamesForConfig(cfg *Config) map[string]struct{} {
+	if cfg == nil {
+		return nil
+	}
+	return quarantinedZoneNamesExcluding(ZoneQuarantineNamesForConfig(cfg), poisonedZoneNamesForConfig(cfg))
+}
+
 // UserspaceSynCookieProtectionActive reports whether cfg activates userspace-dp
 // SYN-cookie protection on at least one installed zone (#17311).
 //

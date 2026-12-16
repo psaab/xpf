@@ -127,7 +127,7 @@ func ZoneDetailPolicySummary(cfg *config.Config, zone string, schedActive map[st
 	runtimeIDs := dpuserspace.RuntimePolicyIDs(cfg)
 	lines := []string{"  Policy summary (evaluation order: zone-pair, global, default-policy):"}
 	_, viewedExcluded := excluded[zone]
-	scrubbed := config.QuarantinedZoneNames(config.ZoneQuarantineNamesForConfig(cfg))
+	scrubbed := config.PolicyScrubQuarantinedZoneNamesForConfig(cfg)
 
 	// Tier 1: zone-pair policies. Track policySetID across ALL zone-pair sets
 	// (matching or not, nil or not) exactly like the runtime walker so the
