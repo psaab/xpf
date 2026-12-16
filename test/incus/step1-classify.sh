@@ -95,15 +95,18 @@ classify_cell() {
 	n_min=$(echo "$n_arr" | jq 'min')
 
 	# --- Per-flow rate spread (Y) ---
-	# read each stream's sender.bits_per_second, trim <0.5*median, compute max/min.
-	local y_ratio
-	y_ratio=$(jq -r '
-	  [.end.streams[].sender.bits_per_second // 0] | sort |
-	  (length) as $n |
-	  (.[$n/2 | floor]) as $med |
-	  map(select(. >= 0.5 * $med)) |
-	  (if length > 1 then (max / (min | if . == 0 then 1 else . end)) else 1 end)
-	' "$iperf")
+	# Single-source the statistic from step1-rate-spread-analysis.py (#20510)
+	# so Verdict-B application uses the exact same 16-stream positive-finite
+	# admission gate and statistical median as threshold-Y derivation.
+	local y_ratio y_err
+	if ! y_ratio=$(python3 "${SCRIPT_DIR}/step1-rate-spread-analysis.py" \
+		--single-cell "$iperf" 2>"$dir/.rate-spread.err"); then
+		y_err=$(tr '\n' ' ' < "$dir/.rate-spread.err" | sed 's/[[:space:]]*$//')
+		rm -f "$dir/.rate-spread.err"
+		echo "SUSPECT: rate-spread admission failed (${y_err:-invalid streams})" > "$dir/verdict.txt"
+		return 0
+	fi
+	rm -f "$dir/.rate-spread.err"
 
 	# --- Park rate (B-direct) ---
 	# Sum queue_token_starvation_parks delta across cos_interfaces.queues on this cell's port's

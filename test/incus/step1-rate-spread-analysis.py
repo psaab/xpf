@@ -104,12 +104,14 @@ def trimmed_min(rates: List[float], floor_ratio: float = 0.5) -> float:
     return min(kept) if kept else min(rates)
 
 
-def cell_spread(rates: List[float]) -> Tuple[float, float, float, int]:
+def cell_spread(
+    rates: List[float], floor_ratio: float = 0.5
+) -> Tuple[float, float, float, int]:
     """Return (max/min ratio, max bps, trimmed_min bps, n_streams)."""
     if not rates:
         return (math.nan, math.nan, math.nan, 0)
     mx = max(rates)
-    mn = trimmed_min(rates)
+    mn = trimmed_min(rates, floor_ratio=floor_ratio)
     ratio = mx / mn if mn > 0 else math.inf
     return (ratio, mx, mn, len(rates))
 
@@ -130,6 +132,16 @@ def main(argv: List[str] | None = None) -> int:
         nargs="*",
         default=["p5201-fwd", "p5202-fwd", "p5203-fwd", "p5204-fwd"],
         help="Cell basenames to analyze (default: 4 forward shaped cells).",
+    )
+    p.add_argument(
+        "--single-cell",
+        type=Path,
+        default=None,
+        help=(
+            "Compute and print the validated max/min spread ratio for one "
+            "iperf3.json file using the exact same admission and median rules "
+            "as threshold-Y derivation (used by step1-classify.sh, #20510)."
+        ),
     )
     p.add_argument("--floor-ratio", type=float, default=0.5)
     p.add_argument(
@@ -159,6 +171,21 @@ def main(argv: List[str] | None = None) -> int:
         help="Deterministic RNG seed for the bootstrap.",
     )
     args = p.parse_args(argv)
+    expected_streams = args.expected_streams if args.expected_streams > 0 else None
+
+    if args.single_cell is not None:
+        try:
+            rates = load_per_flow_rates(
+                args.single_cell, expected_streams=expected_streams
+            )
+        except (RateSpreadError, OSError, json.JSONDecodeError) as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        ratio, _mx, _mn, _n = cell_spread(rates, floor_ratio=args.floor_ratio)
+        # Fixed-point decimal (never scientific notation) so GNU `bc -l` in
+        # step1-classify.sh can compare arbitrarily large spread ratios (#20510).
+        print(f"{ratio:.12f}")
+        return 0
 
     if not args.evidence_dir.is_dir():
         print(f"error: {args.evidence_dir} is not a directory", file=sys.stderr)
@@ -172,7 +199,6 @@ def main(argv: List[str] | None = None) -> int:
     # C175-HC-128: every requested cell must be present. Silently
     # skipping a missing cell let Y be derived from whichever cells
     # happened to exist (as few as two), i.e. from partial evidence.
-    expected_streams = args.expected_streams if args.expected_streams > 0 else None
     missing = [
         name
         for name in args.cells
@@ -196,7 +222,7 @@ def main(argv: List[str] | None = None) -> int:
         except RateSpreadError as e:
             print(f"error: {e}", file=sys.stderr)
             return 2
-        ratio, mx, mn, n = cell_spread(rates)
+        ratio, mx, mn, n = cell_spread(rates, floor_ratio=args.floor_ratio)
         print(f"{name:<12}  {n:>3}  {mx/1e9:>10.4f}  {mn/1e9:>10.4f}  {ratio:>7.4f}")
         ratios.append(ratio)
 
