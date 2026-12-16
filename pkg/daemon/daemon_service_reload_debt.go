@@ -274,6 +274,24 @@ func (d *Daemon) chronyReloadOwed() (sources, threshold bool) {
 	return d.svcReloadDebt.chronySources, d.svcReloadDebt.chronyThreshold
 }
 
+// latchChronyReloadOwed records that an on-disk chrony managed file was
+// mutated so a subsequent file-reconcile error cannot return early and drop
+// the owed reload (#20547). It ORs into existing debt and does not increment
+// runtime-reload failure counters (no reload attempt failed yet).
+func (d *Daemon) latchChronyReloadOwed(sources, threshold bool) {
+	if !sources && !threshold {
+		return
+	}
+	d.svcReloadDebt.mu.Lock()
+	defer d.svcReloadDebt.mu.Unlock()
+	if sources {
+		d.svcReloadDebt.chronySources = true
+	}
+	if threshold {
+		d.svcReloadDebt.chronyThreshold = true
+	}
+}
+
 // noteChronyReloadResult records the outcome of one chrony runtime reload.
 //
 // Plain assignment is correct — not an OR — because every caller folds the

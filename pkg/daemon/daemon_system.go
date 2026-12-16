@@ -1728,10 +1728,19 @@ func (d *Daemon) applySystemNTP(cfg *config.Config) {
 		slog.Warn("failed to reconcile chrony sources", "err", err)
 		return
 	}
+	// #20547: latch owed reload debt immediately after each successful
+	// on-disk mutation so an error on a later chrony file cannot return
+	// early and orphan the already-converged write without a reload.
+	if sourcesChanged {
+		d.latchChronyReloadOwed(true, false)
+	}
 	thresholdChanged, err := reconcileManagedFile(chronyThresholdPath, renderChronyThreshold(cfg.System.NTPThreshold, cfg.System.NTPThresholdAction))
 	if err != nil {
 		slog.Warn("failed to reconcile chrony threshold config", "err", err)
 		return
+	}
+	if thresholdChanged {
+		d.latchChronyReloadOwed(false, true)
 	}
 	acq := renderChronyAcquisition(cfg)
 	acqChanged, err := reconcileManagedFile(chronyAcquisitionPath, acq)
@@ -1741,6 +1750,7 @@ func (d *Daemon) applySystemNTP(cfg *config.Config) {
 	}
 	if acqChanged {
 		chronyAcqRestartOwed.Store(true)
+		d.latchChronyReloadOwed(false, true)
 	}
 	// #18584: the bound device is the VRF this daemon creates, so a chronyd
 	// that started before it existed (every boot: chrony.service does not
