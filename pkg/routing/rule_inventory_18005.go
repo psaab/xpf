@@ -67,6 +67,20 @@ func DesiredPolicyRulePriorityCounts(cfg *config.Config) []PolicyRulePriorityCou
 		add(shape.family, shape.priority, 1)
 	}
 
+	// Build instance name -> table ID map unconditionally so both global
+	// next-table leaks and per-instance next-table leaks (#20056) share the
+	// same routing-instance index even when default-instance statics/ingress
+	// are empty.
+	tableIDs := make(map[string]int, len(cfg.RoutingInstances))
+	definedInstances := make(map[string]struct{}, len(cfg.RoutingInstances))
+	for _, inst := range cfg.RoutingInstances {
+		if inst == nil {
+			continue
+		}
+		tableIDs[inst.Name] = inst.TableID
+		definedInstances[inst.Name] = struct{}{}
+	}
+
 	// Match daemon.applyPolicyRoutingRules' combined default-instance static
 	// route input and its IPv4-first admission order.
 	allRoutes := make([]*config.StaticRoute, 0,
@@ -76,15 +90,6 @@ func DesiredPolicyRulePriorityCounts(cfg *config.Config) []PolicyRulePriorityCou
 	if len(allRoutes) > 0 {
 		ingressIfaces := DefaultInstanceIngressIfaces(cfg)
 		if len(ingressIfaces) != 0 {
-			tableIDs := make(map[string]int)
-			definedInstances := make(map[string]struct{}, len(cfg.RoutingInstances))
-			for _, inst := range cfg.RoutingInstances {
-				if inst == nil {
-					continue
-				}
-				tableIDs[inst.Name] = inst.TableID
-				definedInstances[inst.Name] = struct{}{}
-			}
 			orderedRoutes := nextTableFamilyOrdered(allRoutes)
 			admitted := nextTableAdmittedRoutes(orderedRoutes, tableIDs, len(ingressIfaces))
 			for _, route := range admitted {
@@ -114,6 +119,14 @@ func DesiredPolicyRulePriorityCounts(cfg *config.Config) []PolicyRulePriorityCou
 				add(rule.Family, rule.Priority, 1)
 			}
 		}
+	}
+
+	// Per-instance next-table static routes (#20056) install one lookup and
+	// one unreachable-shadow rule for both iif and oif vrf-<source> (2 rules
+	// per priority), independent of default-instance statics or ingress.
+	for _, spec := range collectPerInstanceNextTableSpecs(cfg.RoutingInstances, tableIDs) {
+		add(spec.family, spec.lookupPriority, 2)
+		add(spec.family, spec.shadowPriority, 2)
 	}
 
 	// Rib-group forward leaks and peer returns use the same admission helper

@@ -314,7 +314,9 @@ func (d *Daemon) applyPolicyRoutingRules(cfg *config.Config) error {
 		// allRoutes is the DEFAULT instance's routing-options statics and
 		// ingressIfaces its kernel ifname set, derived by the shared
 		// nextTableApplyInputs (#9420 scoping, #1781 fresh-slice hazard);
-		// the #17971 route-listener churn refresh feeds the reconciler the
+		// ApplyNextTableRules also installs source-VRF-scoped rules for
+		// per-instance next-table statics from cfg.RoutingInstances (#20056).
+		// The #17971 route-listener churn refresh feeds the reconciler the
 		// identical inputs through the same helper.
 		allRoutes, ingressIfaces := nextTableApplyInputs(cfg)
 		if err := d.routing.ApplyNextTableRules(
@@ -409,13 +411,14 @@ func (d *Daemon) applyPolicyRoutingRules(cfg *config.Config) error {
 	return errors.Join(errs...)
 }
 
-// nextTableApplyInputs derives the next-table reconciler's inputs from the
+// nextTableApplyInputs derives the default-instance next-table inputs from the
 // active config: the DEFAULT instance's routing-options statics (v4 then v6,
 // in a fresh slice — appending onto the config's own slice can mutate the
 // shared active-config object, #1781 r1) and the default instance's ingress
-// ifname set (#9420). Both the commit path (applyPolicyRoutingRules) and the
-// route-listener churn refresh (#17971) must feed the reconciler identical
-// inputs or the two derivation sites drift.
+// ifname set (#9420). Per-instance next-table statics are read directly from
+// cfg.RoutingInstances by ApplyNextTableRules (#20056). Both the commit path
+// (applyPolicyRoutingRules) and the route-listener churn refresh (#17971) must
+// feed the reconciler identical inputs or the two derivation sites drift.
 func nextTableApplyInputs(cfg *config.Config) ([]*config.StaticRoute, []string) {
 	allRoutes := make([]*config.StaticRoute, 0,
 		len(cfg.RoutingOptions.StaticRoutes)+len(cfg.RoutingOptions.Inet6StaticRoutes))

@@ -1361,22 +1361,17 @@ func validatePerInstanceInterfaceRoutesRibGroupStrict(cfg *Config) error {
 // ".inet" suffix) carries no family/index claim and is left to the
 // definedness check, preserving the historically accepted shorthand.
 //
-// The GLOBAL inet.0 + inet6.0 static routes are validated for target
-// DEFINEDNESS — those are exactly the routes daemon_apply feeds to
-// ApplyNextTableRules (daemon_apply.go). A next-table authored UNDER a
-// routing-instance is a different case (#5830): it is not programmed on the
-// kernel/FRR plane AT ALL (daemon_apply passes only the global statics; the
-// FRR renderer emits nothing for a NextTable route) yet the userspace FIB used
-// to publish it as a live route — a split-brain that leaked traffic in the
-// userspace dataplane with no kernel/FRR equivalent and, for an undefined
-// target, bypassed the definedness gate above. So the second loop rejects ANY
-// per-instance next-table as an unsupported forwarding disposition (defined or
-// undefined target); the userspace snapshot no longer publishes it
-// (pkg/dataplane/userspace/routes.go). Supporting per-instance next-table for
-// real needs source-table-scoped (iif/fwmark) ip rules — a feature deferred
-// alongside the rib-group VRF->VRF Phase-2 work, not a bug fix. Routes are
-// walked inet.0 then inet6.0 in declaration order so the first-reported error
-// is deterministic.
+// Both the GLOBAL inet.0 + inet6.0 static routes and per-instance next-table
+// static routes (#19587, #20056) are validated for target DEFINEDNESS and
+// unicast table suffix compatibility, followed by cross-table cycle detection.
+// Global routes target defined routing instances and are programmed in the
+// 30000-30999 ip-rule band scoped to DefaultInstanceIngressIfaces; per-instance
+// routes may target another defined routing instance or the default table
+// (`inet.0` / `inet6.0`) and are programmed on the kernel plane via
+// source-VRF-scoped (iif/oif vrf-<source>) lookup + unreachable-shadow ip rules
+// in (1000, 2000) alongside direct userspace FIB publication. Routes are walked
+// inet.0 then inet6.0 in declaration order so the first-reported error is
+// deterministic.
 //
 // Strict on commit / commit-check (hard reject so the typo is operator-
 // visible); the call site downgrades this to a warning on the tolerant load /

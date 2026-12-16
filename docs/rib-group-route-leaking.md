@@ -231,8 +231,18 @@ routing-instances {
 
 This installs a route in `blue`'s own table, so it resolves before the miss
 terminator. The peer prefix and next-hop must match the deployment's reachable
-peer and connected topology. Per-instance `next-table` is unsupported (#5830)
-and rejected at commit; do not rely on it as a substitute.
+peer and connected topology.
+
+Per-instance `next-table` static routes (`routing-instances <src>
+routing-options static route <prefix> next-table <target>`) are also supported
+on both planes (#19587, #20056): on the kernel plane `nextTableManager.Apply`
+installs source-VRF-scoped (`iif vrf-<src>` and `oif vrf-<src>`) target-lookup
+and fail-closed `unreachable` shadow ip rules in `(1000, 2000)` at LPM-ordered
+slots `+1` (lookup) and `+3` (shadow) relative to `RibGroupReturnRulePriority`
+(`+0`), so they run after `l3mdev` (1000), before the VRF miss terminator
+(2000), and never collide with current (`+0`) or legacy (`1500`) rib-group
+return rules. Targets naming `inet.0` / `inet6.0` look up Linux table 254
+(`main`); named routing instances look up that instance's Linux routing table.
 
 ### Lookup contract
 

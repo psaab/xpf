@@ -84,3 +84,39 @@ func RibGroupReturnRulePriority(prefixLength, addressBits int) int {
 	}
 	return RibGroupReturnRulePriorityBase + (addressBits-prefixLength)*scale
 }
+
+// Per-instance next-table ip rules (#20056) share the (1000, 2000) VRF-context
+// window (after l3mdev at 1000 and before the VRF miss terminator at 2000)
+// using disjoint per-prefix slots +1 (target lookup) and +3 (fail-closed
+// unreachable shadow) relative to RibGroupReturnRulePriority (+0). Because
+// LegacyRibGroupReturnRulePriority (1500) has remainder 2 mod 7 (IPv6) and
+// 23 mod 28 (IPv4) relative to 1001, slots +1 and +3 never collide with either
+// current (+0) or legacy (1500) rib-group return rules, and stay strictly
+// inside [1002, 1900] ⊂ (1000, 2000).
+const (
+	perInstanceNextTableLookupSlot = 1
+	perInstanceNextTableShadowSlot = 3
+)
+
+// PerInstanceNextTableLookupPriority returns the LPM-ordered target-table
+// lookup priority in (1000, 2000) for a per-instance next-table route.
+func PerInstanceNextTableLookupPriority(prefixLength, addressBits int) int {
+	return RibGroupReturnRulePriority(prefixLength, addressBits) + perInstanceNextTableLookupSlot
+}
+
+// PerInstanceNextTableShadowPriority returns the LPM-ordered fail-closed
+// unreachable shadow priority in (1000, 2000) for a per-instance next-table
+// route.
+func PerInstanceNextTableShadowPriority(prefixLength, addressBits int) int {
+	return RibGroupReturnRulePriority(prefixLength, addressBits) + perInstanceNextTableShadowSlot
+}
+
+// IsPerInstanceNextTableRulePriority reports whether priority matches either
+// the lookup or unreachable-shadow slot for a per-instance next-table prefix.
+func IsPerInstanceNextTableRulePriority(priority, prefixLength, addressBits int) bool {
+	if addressBits <= 0 {
+		return false
+	}
+	return priority == PerInstanceNextTableLookupPriority(prefixLength, addressBits) ||
+		priority == PerInstanceNextTableShadowPriority(prefixLength, addressBits)
+}

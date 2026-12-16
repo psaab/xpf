@@ -12,6 +12,7 @@ type nextTableRuleKey20278 struct {
 	priority int
 	dst      string
 	iif      string
+	oif      string
 	table    int
 }
 
@@ -27,6 +28,7 @@ type nextTableRuleKey20278 struct {
 func nextTableAlreadyInstalled20278(
 	ops ruleOps,
 	routes []*config.StaticRoute,
+	instances []*config.RoutingInstanceConfig,
 	tableIDs map[string]int,
 	ingressIfaces []string,
 ) (bool, []*config.StaticRoute) {
@@ -71,11 +73,37 @@ func nextTableAlreadyInstalled20278(
 		}
 	}
 
-	// Zero eligible leaks (teardown) or empty ingress with eligible leaks
-	// (#9420 fail-closed) take the clear() path directly with zero extra
-	// RuleList calls (#19426).
-	if len(eligible) == 0 || len(ingressIfaces) == 0 {
+	perInstSpecs := collectPerInstanceNextTableSpecs(instances, tableIDs)
+
+	// Zero eligible global and per-instance leaks (teardown) or empty ingress
+	// with eligible global leaks (#9420 fail-closed) take the clear() path
+	// directly with zero extra RuleList calls (#19426, #20056).
+	if (len(eligible) == 0 && len(perInstSpecs) == 0) || (len(eligible) > 0 && len(ingressIfaces) == 0) {
 		return false, nil
+	}
+
+	for _, spec := range perInstSpecs {
+		for _, sel := range []struct{ iif, oif string }{
+			{iif: spec.vrfName},
+			{oif: spec.vrfName},
+		} {
+			desired[nextTableRuleKey20278{
+				family:   spec.family,
+				priority: spec.shadowPriority,
+				dst:      spec.dstKey,
+				iif:      sel.iif,
+				oif:      sel.oif,
+				table:    0,
+			}] = struct{}{}
+			desired[nextTableRuleKey20278{
+				family:   spec.family,
+				priority: spec.lookupPriority,
+				dst:      spec.dstKey,
+				iif:      sel.iif,
+				oif:      sel.oif,
+				table:    spec.targetTableID,
+			}] = struct{}{}
+		}
 	}
 
 	installed := make(map[nextTableRuleKey20278]struct{}, len(desired))
@@ -97,6 +125,36 @@ func nextTableAlreadyInstalled20278(
 				(r.Priority == config.NextTableMissTerminatorPriority && isNextTableMissTerminatorShape(r)) {
 				return false, nil
 			}
+			if isPerInstanceNextTableShadowShape(r) {
+				k := nextTableRuleKey20278{
+					family:   family,
+					priority: r.Priority,
+					dst:      perInstanceRuleDstKey(r.Dst, family),
+					iif:      r.IifName,
+					oif:      r.OifName,
+					table:    0,
+				}
+				if _, dup := installed[k]; dup {
+					return false, nil
+				}
+				installed[k] = struct{}{}
+				continue
+			}
+			if isPerInstanceNextTableLookupShape(r) {
+				k := nextTableRuleKey20278{
+					family:   family,
+					priority: r.Priority,
+					dst:      perInstanceRuleDstKey(r.Dst, family),
+					iif:      r.IifName,
+					oif:      r.OifName,
+					table:    r.Table,
+				}
+				if _, dup := installed[k]; dup {
+					return false, nil
+				}
+				installed[k] = struct{}{}
+				continue
+			}
 			inCurrentWindow := r.Priority >= nextTableRulePriority &&
 				r.Priority < nextTableRulePriority+config.RouteLeakRulePriorityWindow &&
 				r.Dst != nil && r.IifName != ""
@@ -104,6 +162,12 @@ func nextTableAlreadyInstalled20278(
 				continue
 			}
 			if isNextTableMainCarveoutShape(r) {
+				if len(eligible) == 0 {
+					// When only per-instance next-table routes remain (no
+					// global eligible leaks), any surviving global slot-0
+					// main carve-out rule is stale and must be cleared (#20056).
+					return false, nil
+				}
 				continue
 			}
 			if isNextTableMissTerminatorShape(r) {

@@ -1184,8 +1184,9 @@ func (c *CLI) showRoutingInstances(detail bool) error {
 		fmt.Println("No routing instances configured")
 		return nil
 	}
-	// #7357: a per-instance `next-table` is never programmed (#5830), so this
-	// surface must not print it as a live forwarding decision.
+	// #7357/#19587/#20056: mark static routes excluded by the shared
+	// StaticRouteExclusions predicate (e.g. no-install, undefined next-table,
+	// family mismatch) so unprogrammed rows are not shown as live.
 	staticExcluded := config.StaticRouteExclusions(cfg)
 
 	if !detail {

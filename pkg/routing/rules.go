@@ -164,7 +164,7 @@ func (n *nextTableManager) Apply(routes []*config.StaticRoute, instances []*conf
 	// so unchanged applies perform zero full-band replacement work.
 	var errs []error
 	var installedLeakRoutes []*config.StaticRoute
-	if unchanged, eligible := nextTableAlreadyInstalled20278(n.ops, routes, tableIDs, ingressIfaces); unchanged {
+	if unchanged, eligible := nextTableAlreadyInstalled20278(n.ops, routes, instances, tableIDs, ingressIfaces); unchanged {
 		installedLeakRoutes = eligible
 		definedInstances := make(map[string]struct{}, len(tableIDs))
 		for name := range tableIDs {
@@ -219,6 +219,10 @@ func (n *nextTableManager) Apply(routes []*config.StaticRoute, instances []*conf
 				"(fail-safe under-steer) rather than installing a global iif-less "+
 				"rule that would steer traffic from every other routing instance "+
 				"into the target table (#9420)"))
+		// Per-instance next-table rules are scoped to their own source VRF
+		// devices (iif/oif vrf-<source>) and do not depend on default-instance
+		// ingress interfaces (#20056).
+		errs = append(errs, n.applyPerInstanceNextTableRules(instances, tableIDs)...)
 		return errors.Join(errs...)
 	}
 
@@ -323,6 +327,10 @@ func (n *nextTableManager) Apply(routes []*config.StaticRoute, instances []*conf
 			"destination", sr.Destination, "instance", sr.NextTable, "table", tableID,
 			"ingress_interfaces", len(ingressIfaces))
 	}
+	// Per-instance next-table rules (#20056): source-VRF-scoped (iif/oif
+	// vrf-<source>) lookup + unreachable-shadow pairs in (1000, 2000).
+	errs = append(errs, n.applyPerInstanceNextTableRules(instances, tableIDs)...)
+
 	// Desired rules are re-added; surface any clear/add/return failure.
 	// Install main-table exceptions (configured statics plus the dynamic
 	// #17971 set enumerated from the live main-table dump) only after every
@@ -373,12 +381,13 @@ func hasEligibleNextTableRoute(routes []*config.StaticRoute, tableIDs map[string
 // instance and is NOT management-class (fxp/em/fab, #12061) — i.e. the
 // ingress interfaces of the DEFAULT routing instance.
 //
-// This is the #9420 scoping set for next-table leak rules. next-table statics
-// are authored in the default instance's routing-options
-// (daemon_apply_routing.go reads cfg.RoutingOptions.StaticRoutes and
-// Inet6StaticRoutes; a per-instance static's next-table is not passed to the
-// applier), so the default instance IS the authoring instance and its ingress
-// interfaces are the only ones whose traffic the leak may steer.
+// This is the #9420 scoping set for default-instance next-table leak rules.
+// Default-instance next-table statics are authored in the default instance's
+// routing-options (daemon_apply_routing.go reads cfg.RoutingOptions.StaticRoutes
+// and Inet6StaticRoutes), so the default instance's ingress interfaces are the
+// only ones whose traffic a global leak may steer. Per-instance next-table
+// statics are instead scoped to their authoring VRF device (iif/oif vrf-<name>)
+// in (1000, 2000) (#20056).
 //
 // The kernel ifname is resolved via cfg.ResolveKernelIfName — the same
 // Junos-ref → Linux-name mapping #5117 already paid the cost of for unit-0
@@ -696,7 +705,8 @@ func (n *nextTableManager) clear() error {
 			r.Priority < legacyNextTableRulePriority+maxNextTableRules &&
 			r.Dst != nil && leakShape
 		return inCurrent || inCurrentProbe || inCurrentCarveout || inCurrentShadow ||
-			inPrevious || inLegacy || isNextTableMissTerminatorShape(r)
+			inPrevious || inLegacy || isNextTableMissTerminatorShape(r) ||
+			isPerInstanceNextTableRuleShape(r)
 	}
 	var errs []error
 	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
@@ -713,7 +723,7 @@ func (n *nextTableManager) clear() error {
 			// delete must be attempted under the unreachable action; a
 			// lookup/carve-out delete under RTN_UNICAST.
 			firstAction, secondAction := uint8(unix.RTN_UNICAST), uint8(nl.FR_ACT_UNREACHABLE)
-			if isNextTableMissTerminatorShape(r) {
+			if isNextTableMissTerminatorShape(r) || isPerInstanceNextTableShadowShape(r) {
 				firstAction, secondAction = secondAction, firstAction
 			}
 			candidate := r
@@ -1149,7 +1159,7 @@ func (rg *ribGroupManager) clear() error {
 	return clearMatchingRules(rg.ops, "rib-group", func(r netlink.Rule) bool {
 		// Slot-0 main-table exceptions are owned by nextTableManager. Keep
 		// them even if future rib-group ownership matching broadens.
-		if isNextTableMainCarveoutShape(r) {
+		if isNextTableMainCarveoutShape(r) || isPerInstanceNextTableRuleShape(r) {
 			return false
 		}
 		inCurrent := r.Priority >= ribGroupLeakRulePriority &&

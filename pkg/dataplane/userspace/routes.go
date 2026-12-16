@@ -584,7 +584,7 @@ func buildRouteSnapshotsWithRGPrimary(cfg *config.Config, interfaces []Interface
 			// below.
 			if ipRuleHasUnsupportedRouteLeakSelectors(
 				rule,
-				routing.IsRibGroupReturnRulePriority(rule.Priority),
+				routing.IsRibGroupReturnRulePriority(rule.Priority) && !routing.IsPerInstanceNextTableRulePriority(rule.Priority, rule.Dst),
 			) {
 				continue
 			}
