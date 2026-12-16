@@ -68,6 +68,14 @@ func neutralizePackedNamelessTerms17257(cfg *Config, firewallSites []firewallNam
 					filters map[string]*FirewallFilter
 				}{"inet6", cfg.Firewall.FiltersInet6},
 			)
+		case "bridge", "ethernet-switching":
+			// #19575 / #20454: bridge and ethernet-switching filters compile
+			// into FiltersBridge; retain the unconstrained discard placeholder
+			// at its authored ordinal so later accept terms cannot bypass it.
+			pools = append(pools, struct {
+				family  string
+				filters map[string]*FirewallFilter
+			}{"bridge", cfg.Firewall.FiltersBridge})
 		default:
 			// Undeclared family tokens are quarantined by compileFirewall.
 			continue
@@ -147,6 +155,7 @@ func NamelessTermAlarmWarnings17257(cfg *Config) []string {
 	}{
 		{name: "inet", filters: cfg.Firewall.FiltersInet},
 		{name: "inet6", filters: cfg.Firewall.FiltersInet6},
+		{name: "bridge", filters: cfg.Firewall.FiltersBridge},
 	} {
 		names := make([]string, 0, len(family.filters))
 		for name := range family.filters {

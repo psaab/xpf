@@ -668,11 +668,12 @@ func compileFirewall(node *Node, fw *FirewallConfig) error {
 				dests = []map[string]*FirewallFilter{fw.FiltersBridge}
 			default:
 				// Unreachable today: the quarantine above skips every undeclared
-				// token, and the only declared families are inet/inet6/any. A 4th
-				// declared family lands here until it gets its own arm — fold into
-				// IPv4 (the pre-quarantine default) so the filter still installs
-				// somewhere rather than voiding silently; the dest-arms test forces
-				// the explicit arm at dev time.
+				// token, and the declared families are inet/inet6/any/bridge/
+				// ethernet-switching. Any future declared family lands here until
+				// it gets its own arm — fold into IPv4 (the pre-quarantine
+				// default) so the filter still installs somewhere rather than
+				// voiding silently; the dest-arms test forces the explicit arm
+				// at dev time.
 				dests = []map[string]*FirewallFilter{fw.FiltersInet}
 			}
 
