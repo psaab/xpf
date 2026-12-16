@@ -450,7 +450,7 @@ if [[ "$FAMILY" == "4" ]]; then
   TARGET_PID=$!
   TARGET_CAPTURE_READY=0
   for _ in {1..40}; do
-    if grep -q '^tcpdump: listening on ' "$TARGET_OUT"; then
+    if grep -Eq '^(tcpdump: )?listening on ' "$TARGET_OUT"; then
       TARGET_CAPTURE_READY=1
       break
     fi

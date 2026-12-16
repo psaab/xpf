@@ -111,6 +111,7 @@ class CaptureIperfActiveFwTests(unittest.TestCase):
         fw1_sleep: int = 0,
         status_probe_timeout: int | None = None,
         family: str = "6",
+        tcpdump_banner_mode: str = "text",
         stdin_text: str | None = None,
         check_stdin: bool = False,
         run_timeout: int = 15,
@@ -184,8 +185,24 @@ class CaptureIperfActiveFwTests(unittest.TestCase):
                         exit 0
                         ;;
                       *"tcpdump -ni "*)
-                        printf 'tcpdump: listening on eth0, link-type EN10MB\\n'
-                        exit 0
+                        case "${{TCPDUMP_BANNER_MODE:-text}}" in
+                          text)
+                            printf 'tcpdump: verbose output suppressed, use -v[v]... for full protocol decode\\n'
+                            printf 'listening on eth0, link-type EN10MB (Ethernet), snapshot length 262144 bytes\\n'
+                            exit 0
+                            ;;
+                          prefixed)
+                            printf 'tcpdump: listening on eth0, link-type EN10MB\\n'
+                            exit 0
+                            ;;
+                          dead)
+                            printf 'tcpdump: eth0: No such device exists\\n'
+                            exit 1
+                            ;;
+                          *)
+                            exit 1
+                            ;;
+                        esac
                         ;;
                       *"iperf3 "*)
                         printf '%s\\n' '{_FAKE_IPERF_JSON}'
@@ -215,6 +232,7 @@ class CaptureIperfActiveFwTests(unittest.TestCase):
                 "FW1_STATUS_RC": str(fw1_rc),
                 "FW0_SLEEP_SEC": str(fw0_sleep),
                 "FW1_SLEEP_SEC": str(fw1_sleep),
+                "TCPDUMP_BANNER_MODE": tcpdump_banner_mode,
             }
             if "TMPDIR" in os.environ:
                 env["TMPDIR"] = os.environ["TMPDIR"]
@@ -1010,6 +1028,72 @@ class CaptureIperfActiveFwTests(unittest.TestCase):
         self.assertEqual(lines[3], "NO_U")
         self.assertEqual(lines[4], "NO_PIPEFAIL")
         self.assertTrue(lines[5].startswith("INVALID "), lines[5])
+
+    # ---- family 4 tcpdump readiness banner (#20409) ----------------------
+
+    def test_family4_accepts_real_non_verbose_tcpdump_banner(self) -> None:
+        fw0 = _status(
+            "node0",
+            [
+                (0, [("node0", 200, "primary"), ("node1", 100, "secondary")]),
+                (1, [("node0", 200, "primary"), ("node1", 100, "secondary")]),
+                (2, [("node0", 200, "primary"), ("node1", 100, "secondary")]),
+            ],
+        )
+        fw1 = _status(
+            "node1",
+            [
+                (0, [("node1", 100, "secondary"), ("node0", 200, "primary")]),
+                (1, [("node1", 100, "secondary"), ("node0", 200, "primary")]),
+                (2, [("node1", 100, "secondary"), ("node0", 200, "primary")]),
+            ],
+        )
+        res = self._run_capture(
+            fw0_status=fw0,
+            fw1_status=fw1,
+            family="4",
+            tcpdump_banner_mode="text",
+        )
+        self.assertEqual(res.proc.returncode, 0, res.proc.stderr)
+        self._assert_captured_only_on(
+            res,
+            active_vm="xpf-userspace-fw0",
+            standby_vm="xpf-userspace-fw1",
+            lan_if="ge-0-0-1",
+            wan_if="ge-0-0-2",
+            family="4",
+        )
+
+    def test_family4_accepts_prefixed_tcpdump_banner(self) -> None:
+        fw0 = _status("node0", [(1, [("node0", 200, "primary")])])
+        fw1 = _status("node1", [(1, [("node1", 100, "secondary")])])
+        res = self._run_capture(
+            fw0_status=fw0,
+            fw1_status=fw1,
+            family="4",
+            tcpdump_banner_mode="prefixed",
+        )
+        self.assertEqual(res.proc.returncode, 0, res.proc.stderr)
+        self.assertTrue(
+            any("iperf3 " in line for line in res.incus_lines),
+            f"expected iperf3 to run after prefixed banner: {res.incus_lines}",
+        )
+
+    def test_family4_dead_tcpdump_fails_closed_before_iperf(self) -> None:
+        fw0 = _status("node0", [(1, [("node0", 200, "primary")])])
+        fw1 = _status("node1", [(1, [("node1", 100, "secondary")])])
+        res = self._run_capture(
+            fw0_status=fw0,
+            fw1_status=fw1,
+            family="4",
+            tcpdump_banner_mode="dead",
+        )
+        self.assertEqual(res.proc.returncode, 1)
+        self.assertIn("did not confirm capture readiness", res.proc.stderr)
+        self.assertFalse(
+            any("iperf3 " in line for line in res.incus_lines),
+            f"iperf3 must not run when target tcpdump fails: {res.incus_lines}",
+        )
 
 
 if __name__ == "__main__":
