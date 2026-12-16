@@ -571,3 +571,118 @@ func validateForwardingGroupsAndPolicies(fo *ForwardingOptionsConfig) error {
 	}
 	return nil
 }
+
+// ForwardingInterfaceSpec describes one configured interface and its alias
+// spellings (unit name, bare IFD name, Linux kernel name) that resolve to the
+// same dataplane ifindex (#20371).
+type ForwardingInterfaceSpec struct {
+	Name    string
+	Aliases []string
+}
+
+// ForwardingInterfaceSpecs builds the deterministic configured-interface alias
+// inventory matching userspace-dp's resolve_forwarding_ifindex (#20371).
+func ForwardingInterfaceSpecs(cfg *Config) []ForwardingInterfaceSpec {
+	if cfg == nil || len(cfg.Interfaces.Interfaces) == 0 {
+		return nil
+	}
+	tunMap := cfg.TunnelNameMap()
+	ifNames := make([]string, 0, len(cfg.Interfaces.Interfaces))
+	for name := range cfg.Interfaces.Interfaces {
+		ifNames = append(ifNames, name)
+	}
+	sort.Strings(ifNames)
+
+	// Emit standalone interfaces first, then RETH interfaces so RETH units
+	// claim their backing kernel device name cleanly.
+	var regular, reths []string
+	for _, name := range ifNames {
+		ifc := cfg.Interfaces.Interfaces[name]
+		if ifc == nil {
+			continue
+		}
+		if strings.HasPrefix(name, "reth") {
+			reths = append(reths, name)
+		} else {
+			regular = append(regular, name)
+		}
+	}
+	ordered := append(regular, reths...)
+
+	var specs []ForwardingInterfaceSpec
+	for _, ifName := range ordered {
+		ifc := cfg.Interfaces.Interfaces[ifName]
+		if ifc == nil || ifc.RedundantParent != "" {
+			continue
+		}
+		if len(ifc.Units) == 0 {
+			kern := cfg.ResolveKernelIfNameWith(ifName, tunMap)
+			aliases := []string{LinuxIfName(ifName), kern, ifName + ".0", LinuxIfName(ifName) + ".0"}
+			if kern != "" && !strings.Contains(kern, ".") {
+				aliases = append(aliases, kern+".0")
+			}
+			specs = append(specs, ForwardingInterfaceSpec{
+				Name:    ifName,
+				Aliases: aliases,
+			})
+			continue
+		}
+		unitNums := make([]int, 0, len(ifc.Units))
+		for u := range ifc.Units {
+			unitNums = append(unitNums, u)
+		}
+		sort.Ints(unitNums)
+		hasUntaggedUnit0 := false
+		for _, u := range unitNums {
+			unit := ifc.Units[u]
+			unitName := fmt.Sprintf("%s.%d", ifName, u)
+			kern := cfg.ResolveKernelIfNameWith(unitName, tunMap)
+			aliases := []string{LinuxIfName(unitName), kern}
+			if u == 0 && (unit == nil || unit.VlanID == 0) {
+				hasUntaggedUnit0 = true
+				aliases = append(aliases, ifName, LinuxIfName(ifName))
+				if kern != "" && !strings.Contains(kern, ".") {
+					aliases = append(aliases, kern+".0")
+				}
+			}
+			specs = append(specs, ForwardingInterfaceSpec{
+				Name:    unitName,
+				Aliases: aliases,
+			})
+		}
+		if !hasUntaggedUnit0 {
+			kern := cfg.ResolveKernelIfNameWith(ifName, tunMap)
+			aliases := []string{LinuxIfName(ifName), kern}
+			if ifc.Units[0] == nil {
+				aliases = append(aliases, ifName+".0", LinuxIfName(ifName)+".0")
+				if kern != "" && !strings.Contains(kern, ".") {
+					aliases = append(aliases, kern+".0")
+				}
+			}
+			specs = append(specs, ForwardingInterfaceSpec{
+				Name:    ifName,
+				Aliases: aliases,
+			})
+		}
+	}
+	return specs
+}
+
+// ResolveForwardingInterface resolves iface against cfg's configured interface
+// inventory using the same alias set as userspace-dp (#20371).
+func ResolveForwardingInterface(cfg *Config, iface string) (string, bool) {
+	if cfg == nil || iface == "" {
+		return "", false
+	}
+	for _, spec := range ForwardingInterfaceSpecs(cfg) {
+		if spec.Name == iface {
+			return spec.Name, true
+		}
+		for _, alias := range spec.Aliases {
+			if alias == iface {
+				return spec.Name, true
+			}
+		}
+	}
+	return "", false
+}

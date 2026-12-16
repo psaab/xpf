@@ -211,8 +211,9 @@ type PolicySpec struct {
 
 // ProgramConfig is the complete desired forwarding-group and policy program.
 type ProgramConfig struct {
-	Groups   []GroupSpec
-	Policies []PolicySpec
+	Groups     []GroupSpec
+	Policies   []PolicySpec
+	Interfaces []InterfaceSpec
 }
 
 type adminOverride struct {
@@ -526,6 +527,7 @@ type compiledProgram struct {
 	MemberByID  map[uint16]*compiledMember
 	Policies    []compiledPolicy
 	PolicyByIf  map[string]*compiledPolicy
+	KnownIfaces map[string]string
 	EligTargets map[string]map[netip.Addr]uint32
 	TableIndex  map[string]uint8
 }
@@ -600,6 +602,7 @@ func NewManager() *Manager {
 		GroupByName: make(map[string]int),
 		MemberByID:  make(map[uint16]*compiledMember),
 		PolicyByIf:  make(map[string]*compiledPolicy),
+		KnownIfaces: make(map[string]string),
 		EligTargets: make(map[string]map[netip.Addr]uint32),
 		TableIndex:  make(map[string]uint8),
 	})
@@ -1015,10 +1018,12 @@ func (m *Manager) allocMemberIDLocked(group string, ms MemberSpec) (uint16, erro
 }
 
 func (m *Manager) compileWithConfigLocked(cfg ProgramConfig, nextTableIDs map[string]uint8, nextEligBits map[string]map[netip.Addr]uint32) (*compiledProgram, map[uint8]bool, error) {
+	ifaceIdx := newIfaceAliasIndex(cfg.Interfaces)
 	prog := &compiledProgram{
 		GroupByName: make(map[string]int, len(cfg.Groups)),
 		MemberByID:  make(map[uint16]*compiledMember),
 		PolicyByIf:  make(map[string]*compiledPolicy),
+		KnownIfaces: ifaceIdx.aliasToCanon,
 		EligTargets: make(map[string]map[netip.Addr]uint32),
 		TableIndex:  make(map[string]uint8),
 	}
@@ -1096,6 +1101,9 @@ func (m *Manager) compileWithConfigLocked(cfg ProgramConfig, nextTableIDs map[st
 
 		var elig4, w4, elig6, w6 []uint16
 		for _, ms := range g.Members {
+			if ms.Interface != "" {
+				ifaceIdx.ensureKnown(ms.Interface)
+			}
 			id, err := m.allocMemberIDLocked(g.Name, ms)
 			if err != nil {
 				return nil, nil, err
@@ -1243,11 +1251,12 @@ func (m *Manager) compileWithConfigLocked(cfg ProgramConfig, nextTableIDs map[st
 	seenAttach := make(map[string]string)
 	for _, p := range cfg.Policies {
 		for _, iface := range p.Interfaces {
-			if prev, dup := seenAttach[iface]; dup {
+			canon := ifaceIdx.ensureKnown(iface)
+			if prev, dup := seenAttach[canon]; dup {
 				return nil, nil, fmt.Errorf("interface %q is attached to multiple forwarding policies (%q and %q)",
 					iface, prev, p.Name)
 			}
-			seenAttach[iface] = p.Name
+			seenAttach[canon] = p.Name
 		}
 		cp := compiledPolicy{
 			Name:       p.Name,
@@ -1294,6 +1303,10 @@ func (m *Manager) compileWithConfigLocked(cfg ProgramConfig, nextTableIDs map[st
 	for pi := range prog.Policies {
 		cp := &prog.Policies[pi]
 		for _, iface := range cp.Interfaces {
+			canon := ifaceIdx.ensureKnown(iface)
+			for _, alias := range ifaceIdx.aliasesOf(canon) {
+				prog.PolicyByIf[alias] = cp
+			}
 			prog.PolicyByIf[iface] = cp
 		}
 	}

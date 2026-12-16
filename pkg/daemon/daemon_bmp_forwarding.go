@@ -605,6 +605,12 @@ func matchKernelLinkHealth(cfg *config.Config, memberIface string, byName map[st
 
 func buildForwardingProgramConfig(cfg *config.Config) forwarding.ProgramConfig {
 	var out forwarding.ProgramConfig
+	for _, ispec := range config.ForwardingInterfaceSpecs(cfg) {
+		out.Interfaces = append(out.Interfaces, forwarding.InterfaceSpec{
+			Name:    ispec.Name,
+			Aliases: ispec.Aliases,
+		})
+	}
 	fo := cfg.ForwardingOptions
 
 	gNames := make([]string, 0, len(fo.ForwardingGroups))

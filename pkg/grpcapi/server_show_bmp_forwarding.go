@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/forwarding"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
 	"google.golang.org/grpc/codes"
@@ -232,6 +233,13 @@ func (s *Server) showTestForwarding(req *pb.ShowTextRequest, buf *strings.Builde
 		proto = uint8(n)
 	}
 	if s.forwardingMgrFn == nil || s.forwardingMgrFn() == nil {
+		if s.store != nil {
+			if cfg := s.store.ActiveConfig(); cfg != nil && len(cfg.Interfaces.Interfaces) > 0 {
+				if _, ok := config.ResolveForwardingInterface(cfg, iface); !ok {
+					return nil, status.Errorf(codes.InvalidArgument, "unknown interface %q", iface)
+				}
+			}
+		}
 		buf.WriteString("Decision: fib (no forwarding groups configured)\n")
 		return &pb.ShowTextResponse{Output: buf.String()}, nil
 	}

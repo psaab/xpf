@@ -93,10 +93,17 @@ func (m *Manager) Explain(req ExplainRequest) (ExplainResult, error) {
 
 	prog := m.program.Load()
 	if prog == nil {
-		out.Note = "no forwarding policy is attached to this interface: traffic is routed normally"
-		return out, nil
+		return ExplainResult{}, fmt.Errorf("unknown interface %q", req.Interface)
 	}
+	canon, known := prog.KnownIfaces[req.Interface]
+	if !known {
+		return ExplainResult{}, fmt.Errorf("unknown interface %q", req.Interface)
+	}
+	out.Interface = canon
 	pol := prog.PolicyByIf[req.Interface]
+	if pol == nil {
+		pol = prog.PolicyByIf[canon]
+	}
 	if pol == nil {
 		out.Note = "no forwarding policy is attached to this interface: traffic is routed normally"
 		return out, nil

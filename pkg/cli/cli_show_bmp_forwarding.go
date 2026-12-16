@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/psaab/xpf/pkg/cmdtree"
+	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/forwarding"
 )
 
@@ -272,6 +273,13 @@ func (c *CLI) testForwarding(args []string) error {
 	}
 
 	if c.forwardingMgrFn == nil || c.forwardingMgrFn() == nil {
+		if c.store != nil {
+			if cfg := c.store.ActiveConfig(); cfg != nil && len(cfg.Interfaces.Interfaces) > 0 {
+				if _, ok := config.ResolveForwardingInterface(cfg, iface); !ok {
+					return fmt.Errorf("unknown interface %q", iface)
+				}
+			}
+		}
 		fmt.Println("Decision: fib (no forwarding groups configured)")
 		return nil
 	}

@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/psaab/xpf/pkg/bmp"
+	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/forwarding"
 )
 
@@ -235,8 +236,19 @@ func (s *Server) forwardingExplainHandler(w http.ResponseWriter, r *http.Request
 
 	mgr := s.forwardingMgr()
 	if mgr == nil {
+		resolvedIf := body.Interface
+		if s.store != nil {
+			if cfg := s.store.ActiveConfig(); cfg != nil && len(cfg.Interfaces.Interfaces) > 0 {
+				canon, ok := config.ResolveForwardingInterface(cfg, body.Interface)
+				if !ok {
+					writeError(w, http.StatusBadRequest, "unknown interface "+strconv.Quote(body.Interface))
+					return
+				}
+				resolvedIf = canon
+			}
+		}
 		writeOK(w, forwarding.ExplainResult{
-			Interface: body.Interface,
+			Interface: resolvedIf,
 			Decision:  "fib",
 			Definite:  true,
 			Note:      "forwarding groups are not configured: traffic is routed normally",
