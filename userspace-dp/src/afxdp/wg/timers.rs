@@ -10,14 +10,18 @@
 //! control-loop half (poll(2) timeout, handshake attempt machine,
 //! keepalive emission).
 //!
-//! Clock discipline: `WgEngine::now_ns()` is a per-use CLOCK_MONOTONIC
-//! read (vDSO). In S2a no AF_XDP steady-state path calls it — decap is
-//! control-thread-only and the worker transit encap (frame/wg.rs)
-//! already heap-allocates per packet. S3 flag: if decap ever moves
-//! onto AF_XDP workers, this must convert to a published coarse clock
-//! WITH a hard publisher-cadence bound (an unbounded publisher lets a
-//! stalled control thread ship packets past REJECT_AFTER_TIME — the
-//! reason a cached-clock design was rejected at plan review).
+//! Clock discipline (#20265): `WgEngine::now_ns()` is an exact per-use
+//! `CLOCK_MONOTONIC` read (vDSO). Both control-thread paths and AF_XDP worker
+//! decap (`poll_stages::stage_wg_decap` ->
+//! `wg::decap::try_wg_decap_from_frame_with_input_filter` ->
+//! `WgEngine::try_decap`) read `now_ns()` on session-matching, non-short
+//! transport records (malformed headers, unknown receiver indices, and short
+//! records reject before reading the clock so unauthenticated UDP floods do
+//! not pay clock reads). Exact per-record clock reads are retained intentionally
+//! (resolving the earlier S3 coarse-clock note): an unbounded cached clock
+//! would let a stalled publisher ship or accept packets past
+//! `REJECT_AFTER_TIME`, whereas the direct `CLOCK_MONOTONIC` read preserves
+//! strict expiry correctness without cross-thread publication coupling.
 
 use super::counters::WgCounters;
 use super::engine::WgEngine;
