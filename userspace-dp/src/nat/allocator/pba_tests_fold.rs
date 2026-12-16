@@ -21,7 +21,6 @@ fn pba_steal_expired_imported_hold_down_prunes_prev_shard_and_audits_clean_20017
         active_block_timeout_ns: 0,
         block_hold_down_ns: 10 * 1_000_000_000,
         port_overloading_factor: 1,
-        ..PbaConfig::default()
     };
     let alloc = PortAllocator::new_with_pba_ips(pool_ips, 10000, 10063, cfg);
     let sub_a = IpAddr::V4(Ipv4Addr::new(100, 64, 10, 1));
@@ -78,14 +77,14 @@ fn pba_steal_expired_imported_hold_down_prunes_prev_shard_and_audits_clean_20017
     );
     let logs = alloc.drain_nat_logs(64);
     assert!(
-        logs.iter().all(|ev| ev.kind != NatLogKind::BlockFree),
+        logs.iter().all(|ev| ev.kind_enum() != Some(NatLogKind::BlockFree)),
         "stealing an imported hold-down must not emit a spurious BlockFree: {logs:?}"
     );
 
     // Verify `u64::MAX` hold-down clamping in `PbaAddrGrid` never collides with
     // the all-Owned `u64::MAX` sentinel (#20162).
     let grid = PbaAddrGrid::new(10000, 10063, 64);
-    let occ = AddressOccupancy::new(10000, 10063);
+    let occ = AddressOccupancy::new(10000, 64);
     let next_gen = CacheAlignedAtomicU64::new(0);
     let owner_a = PbaSubscriberKey {
         ip: sub_a,
@@ -123,7 +122,6 @@ fn pba_standby_synced_reserve_preserves_imported_gen_for_primary_renewal_20017()
         active_block_timeout_ns: 0,
         block_hold_down_ns: 60 * 1_000_000_000,
         port_overloading_factor: 1,
-        ..PbaConfig::default()
     };
     let standby = PortAllocator::new_with_pba_ips(pool_ips, 10000, 10063, cfg);
     let sub_a = IpAddr::V4(Ipv4Addr::new(100, 64, 11, 1));
@@ -141,7 +139,7 @@ fn pba_standby_synced_reserve_preserves_imported_gen_for_primary_renewal_20017()
         remaining_hold_down_ns: 60 * 1_000_000_000,
         state: 2,
     };
-    assert_eq!(standby.import_pba_leases(&[hd], t0), 1);
+    assert_eq!(standby.import_pba_leases(&[hd.clone()], t0), 1);
 
     // 2. A synced flow for sub_a arrives BEFORE the primary's renewed ACTIVE
     //    PBA sync record (gen 6). Standby reactivates the imported block WITHOUT
@@ -176,7 +174,7 @@ fn pba_standby_synced_reserve_preserves_imported_gen_for_primary_renewal_20017()
         generation: 6,
         remaining_hold_down_ns: 0,
         state: 1, // ACTIVE
-        ..hd
+        ..hd.clone()
     };
     assert_eq!(
         standby.import_pba_leases(&[renewed], t0 + 2_000_000_000),
@@ -222,7 +220,6 @@ fn pba_geometry_widening_blocks_both_prior_subscribers_until_max_hold_down_20018
             active_block_timeout_ns: 0,
             block_hold_down_ns: hd_ns,
             port_overloading_factor: 1,
-            ..PbaConfig::default()
         },
     );
     let sub1 = IpAddr::V4(Ipv4Addr::new(100, 64, 12, 1));
@@ -285,7 +282,6 @@ fn pba_geometry_widening_blocks_both_prior_subscribers_until_max_hold_down_20018
             active_block_timeout_ns: 0,
             block_hold_down_ns: hd_ns,
             port_overloading_factor: 1,
-            ..PbaConfig::default()
         },
     );
     let mut map = FxHashMap::default();
@@ -297,7 +293,7 @@ fn pba_geometry_widening_blocks_both_prior_subscribers_until_max_hold_down_20018
     assert_eq!(
         reseed_logs
             .iter()
-            .filter(|e| e.kind == NatLogKind::BlockFree)
+            .filter(|e| e.kind_enum() == Some(NatLogKind::BlockFree))
             .count(),
         2
     );
@@ -350,7 +346,7 @@ fn pba_geometry_widening_blocks_both_prior_subscribers_until_max_hold_down_20018
     assert_eq!(
         post_logs
             .iter()
-            .filter(|e| e.kind == NatLogKind::BlockFree)
+            .filter(|e| e.kind_enum() == Some(NatLogKind::BlockFree))
             .count(),
         0,
         "expired geometry-change quarantine must not emit duplicate BlockFree"
@@ -368,7 +364,6 @@ fn pba_concurrent_synced_overload_respects_factor_and_avoids_port_bit_uaf_19964(
         active_block_timeout_ns: 0,
         block_hold_down_ns: 0,
         port_overloading_factor: 2,
-        ..PbaConfig::default()
     };
     let standby = Arc::new(PortAllocator::new_with_pba_ips(pool_ips, 10000, 10063, cfg));
     let sub = IpAddr::V4(Ipv4Addr::new(100, 64, 13, 1));

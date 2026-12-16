@@ -1118,6 +1118,11 @@ impl PbaEngine {
     }
 
     /// #20013: undo `try_convert_flow_to_pcp_hold` when `live` validation fails.
+    /// Only restores `remote` into `overloaded_ports` when `restore_remote` is
+    /// `true` (the exact live flow is still present with `persistent_key.is_none()`);
+    /// when `false` (flow vanished or changed tuple concurrently), only releases
+    /// `pcp_held_ports` and prunes empty subscriber state without resurrecting
+    /// a dead flow.
     pub(crate) fn rollback_pcp_hold(
         &self,
         sub_key: PbaSubscriberKey,
@@ -1125,20 +1130,33 @@ impl PbaEngine {
         port: u16,
         remote: RemoteEndpoint,
         held_pba_block: bool,
+        restore_remote: bool,
     ) {
         if !self.config.enabled() && self.config.effective_overload_factor() <= 1 {
             return;
         }
         let shard = &self.shards[sub_key.shard_index()];
         let mut subs = shard.subscribers.lock().unwrap_or_else(|e| e.into_inner());
-        let sub = subs.entry(sub_key).or_default();
-        let remotes = sub.overloaded_ports.entry((addr_index, port)).or_default();
-        if !remotes.contains(&remote) {
-            remotes.push(remote);
-            sub.active_flows = sub.active_flows.saturating_add(1);
-        }
-        if held_pba_block {
-            sub.pcp_held_ports = sub.pcp_held_ports.saturating_sub(1);
+        if restore_remote {
+            let sub = subs.entry(sub_key).or_default();
+            let remotes = sub.overloaded_ports.entry((addr_index, port)).or_default();
+            if !remotes.contains(&remote) {
+                remotes.push(remote);
+                sub.active_flows = sub.active_flows.saturating_add(1);
+            }
+            if held_pba_block {
+                sub.pcp_held_ports = sub.pcp_held_ports.saturating_sub(1);
+            }
+            if sub.is_empty() {
+                subs.remove(&sub_key);
+            }
+        } else if let Some(sub) = subs.get_mut(&sub_key) {
+            if held_pba_block {
+                sub.pcp_held_ports = sub.pcp_held_ports.saturating_sub(1);
+            }
+            if sub.is_empty() {
+                subs.remove(&sub_key);
+            }
         }
     }
 

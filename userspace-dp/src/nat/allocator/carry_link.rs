@@ -39,8 +39,9 @@
 use super::{
     DeterministicV6, LiveAllocation, NatHolder, PersistentNatPermit, PersistentSourceKey,
     PortAllocator, PortAllocatorLiveState, PortAllocatorShared, ReserveQuarantinePolicy,
-    RetirePortQuarantine, RevalidationReserveResult, TranslatedTuple,
-    DETERMINISTIC_NAT64_BIB_TIMEOUT_NS, MAX_NAT_HOLDER_WORKERS,
+    RetirePortQuarantine, RevalidationReserveResult, ReverseIdentityBaseKey,
+    ReverseIdentityHostKey, TranslatedTuple, DETERMINISTIC_NAT64_BIB_TIMEOUT_NS,
+    MAX_NAT_HOLDER_WORKERS,
 };
 use crate::nat::idle_lease_sync_8121::DeterministicPortedIdentity;
 use crate::nat::source::SourceNatFlowKey;

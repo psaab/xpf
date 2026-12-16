@@ -1011,8 +1011,8 @@ fn pcp_peer_never_widens_persistent_nat_or_breaks_map_coexistence_20013() {
             false,
             true,
             PersistentNatPermit::TargetHostPort,
-            300 * 1_000_000_000,
             0,
+            300 * 1_000_000_000,
             t0,
             NatHolder::Worker(0),
             0,
@@ -1046,8 +1046,8 @@ fn pcp_peer_never_widens_persistent_nat_or_breaks_map_coexistence_20013() {
             remote_unauth.0,
             remote_unauth.1,
             t0 + 2_000_000_000,
-            "trust",
-            "untrust",
+            "",
+            "",
         ),
         PersistentInbound::Denied,
         "unauthorized Internet remote must remain Denied after refused PEER"
@@ -1078,8 +1078,8 @@ fn pcp_peer_never_widens_persistent_nat_or_breaks_map_coexistence_20013() {
             remote_unauth.0,
             remote_unauth.1,
             t0 + 5_000_000_000,
-            "trust",
-            "untrust",
+            "",
+            "",
         ),
         PersistentInbound::Denied,
         "idle persistent-NAT lease must stay non-wildcard after PEER for another remote"
@@ -1302,7 +1302,6 @@ fn pcp_peer_pba_hold_preserves_block_accounting_until_unpin_or_expiry_20013() {
             active_block_timeout_ns: active_timeout_ns,
             block_hold_down_ns: 0,
             port_overloading_factor: 1,
-            ..PbaConfig::default()
         };
         let alloc =
             PortAllocator::new_with_pba_ips(Arc::from(pool_ips.as_slice()), 44000, 44127, cfg);
@@ -1377,7 +1376,8 @@ fn pcp_peer_pba_hold_preserves_block_accounting_until_unpin_or_expiry_20013() {
         assert_eq!(alloc.shared.occupancy[0].occupied_count(), 0);
         let logs = alloc.drain_nat_logs(64);
         assert!(
-            logs.iter().any(|ev| ev.kind == super::super::pba::NatLogKind::BlockFree),
+            logs.iter()
+                .any(|ev| ev.kind_enum() == Some(super::super::pba::NatLogKind::BlockFree)),
             "BlockFree must emit once PCP PEER releases PBA block"
         );
         assert!(alloc.audit_consistency("pba-pcp").violations.is_empty());

@@ -409,7 +409,10 @@ impl PortAllocator {
     /// - Shares per-subscriber (`MAX_PERSISTENT_LEASES_PER_SOURCE`) and pool
     ///   (`max_tracked_flows`) quotas with CGNAT/persistent-NAT, running
     ///   pressure GC before refusing.
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "#19582: scoped PCP pin takes explicit zone/rule/exclusion parameters"
+    )]
     pub(crate) fn pin_pcp_mapping_scoped(
         &self,
         pool_ips: &[IpAddr],
@@ -432,7 +435,10 @@ impl PortAllocator {
         )
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "#19582: internal PCP pin implementation shares scoped/import parameters"
+    )]
     fn pin_pcp_mapping_inner(
         &self,
         pool_ips: &[IpAddr],
@@ -570,6 +576,7 @@ impl PortAllocator {
         // Fast-check existing lease / live dynamic flow adoption (RFC 6887 §12.3
         // PEER) / clear-fence before claiming any new port bit.
         let mut rollback_hold = pcp_peer_candidate;
+        let mut restore_remote = false;
         let mut adopted_hairpin_remove: Option<(SourceNatFlowKey, TranslatedTuple)> = None;
         let adopted_result: Option<Result<PcpPinGrant, PcpPinError>> = {
             let mut live = self.lock_live();
@@ -581,6 +588,14 @@ impl PortAllocator {
                 }
             }
             if let Some(existing) = live.persistent_by_source.get(&key).copied() {
+                if let Some((flow_key, expected_ai, expected_port, _)) = pcp_peer_candidate {
+                    let shard = self.shared.flows.shard_guard(&flow_key);
+                    restore_remote = shard.map.get(&flow_key).is_some_and(|s| {
+                        s.addr_index == expected_ai
+                            && s.translated.port == expected_port
+                            && s.persistent_key.is_none()
+                    });
+                }
                 if !existing.revoked {
                     let res = self.renew_or_adopt_existing_pcp_locked(
                         &mut live,
@@ -591,8 +606,8 @@ impl PortAllocator {
                         expires_at_ns,
                         imported,
                         allowed_egress_scope,
-                        allowed_to_zone,
-                        allowed_rule,
+                        allowed_to_zone.clone(),
+                        allowed_rule.clone(),
                     );
                     Some(res)
                 } else {
@@ -604,16 +619,17 @@ impl PortAllocator {
                 let mut shard = self.shared.flows.get_mut_shard(&flow_key);
                 if let Some(slot) = shard.map.get_mut(&flow_key) {
                     let flow_alloc = *slot;
+                    let same_live_dynamic = !flow_alloc.address_only
+                        && !flow_alloc.deterministic
+                        && flow_alloc.persistent_key.is_none()
+                        && flow_alloc.addr_index == expected_ai
+                        && flow_alloc.translated.port == expected_port;
                     let rev = ReverseIdentityBaseKey {
                         protocol: req.protocol,
                         translated_ip: flow_alloc.translated.ip,
                         translated_port: flow_alloc.translated.port,
                     };
-                    if flow_alloc.address_only
-                        || flow_alloc.deterministic
-                        || flow_alloc.persistent_key.is_some()
-                        || flow_alloc.addr_index != expected_ai
-                        || flow_alloc.translated.port != expected_port
+                    if !same_live_dynamic
                         || !flow_alloc.origin_pcp_scope.matches_allowed(
                             allowed_to_zone.as_deref(),
                             allowed_rule.as_deref(),
@@ -622,12 +638,15 @@ impl PortAllocator {
                         || live.persistent_by_translated.contains_key(&rev)
                         || live.address_only_owner_counts_by_base.contains_key(&rev)
                     {
+                        restore_remote = same_live_dynamic;
                         Some(Err(PcpPinError::CannotProvideExternal))
                     } else if live.persistent_source_at_lease_cap(&key) {
+                        restore_remote = true;
                         Some(Err(PcpPinError::QuotaExceeded))
                     } else if self.shared.max_tracked_flows > 0
                         && live.persistent_by_source.len() >= self.shared.max_tracked_flows
                     {
+                        restore_remote = true;
                         Some(Err(PcpPinError::NoResources))
                     } else {
                         slot.persistent_key = Some(key);
@@ -688,7 +707,7 @@ impl PortAllocator {
             }
         };
         if let Some((flow_key, ai, port, held_pba_block)) = rollback_hold {
-            self.rollback_pcp_hold(&flow_key, ai, port, held_pba_block);
+            self.rollback_pcp_hold(&flow_key, ai, port, held_pba_block, restore_remote);
         }
         if let Some(res) = adopted_result {
             if let Some((flow_key, translated)) = adopted_hairpin_remove {
@@ -816,8 +835,8 @@ impl PortAllocator {
                         expires_at_ns,
                         imported,
                         allowed_egress_scope,
-                        allowed_to_zone,
-                        allowed_rule,
+                        allowed_to_zone.clone(),
+                        allowed_rule.clone(),
                     );
                     drop(live);
                     let _ = self.shared.occupancy[addr_index]
@@ -924,7 +943,10 @@ impl PortAllocator {
         })
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "#19582: unlocked PCP candidate claim takes explicit probe/PBA/exclusion context"
+    )]
     fn claim_pcp_candidate_unlocked(
         &self,
         pool_ips: &[IpAddr],
@@ -993,7 +1015,10 @@ impl PortAllocator {
         None
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "#19582: PCP renewal/adoption carries explicit zone/rule/lifetime metadata"
+    )]
     fn renew_or_adopt_existing_pcp_locked(
         &self,
         live: &mut PortAllocatorLiveState,
@@ -1198,7 +1223,10 @@ impl PortAllocator {
     /// external IP:port, 96-bit nonce, and FILTER list. Marks the lease
     /// `imported: true`, honors persistent-NAT clear fences, and never shortens
     /// an unexpired local deadline.
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "#19582: PCP pin import carries explicit zone/rule/exclusion parameters"
+    )]
     pub(crate) fn import_pcp_lease_scoped(
         &self,
         pool_ips: &[IpAddr],

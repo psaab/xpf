@@ -7,7 +7,7 @@ use super::*;
 
 /// Maximum stored `until_ns` for any `HoldDown`/`Quarantined` slot so it never
 /// collides with the `u64::MAX` sentinel ("all slots Owned") in `full_until_ns` (#20162).
-pub(super) const MAX_HOLD_DOWN_UNTIL_NS: u64 = u64::MAX - 1;
+pub(in crate::nat::allocator) const MAX_HOLD_DOWN_UNTIL_NS: u64 = u64::MAX - 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::nat::allocator) enum GridSlotState {
@@ -28,7 +28,7 @@ pub(in crate::nat::allocator) enum GridSlotState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ClaimedSlotPrev {
+pub(in crate::nat::allocator) enum ClaimedSlotPrev {
     Fresh,
     ReclaimedOwn,
     ReclaimedQuarantine,
@@ -74,7 +74,7 @@ pub(in crate::nat::allocator) struct PbaAddrGrid {
 const _: () = assert!(std::mem::align_of::<PbaAddrGrid>() == 64);
 
 impl PbaAddrGrid {
-    pub(super) fn new(port_low: u16, port_high: u16, block_size: u16) -> Self {
+    pub(in crate::nat::allocator) fn new(port_low: u16, port_high: u16, block_size: u16) -> Self {
         let num_blocks = if block_size == 0 || port_high < port_low {
             0
         } else {
@@ -200,7 +200,7 @@ impl PbaAddrGrid {
     /// that has zero occupied ports in `occupancy` (preserving coexistence with
     /// `#19582` PCP pins). Uses `full_until_ns` for a lock-free O(1) fast
     /// rejection when no slot is claimable (#20162).
-    pub(super) fn claim_block(
+    pub(in crate::nat::allocator) fn claim_block(
         &self,
         owner: PbaSubscriberKey,
         owner_has_hold_down: bool,
@@ -286,7 +286,7 @@ impl PbaAddrGrid {
     /// `hold_down_ns == 0`). When `imported == true` (standby block, #20017),
     /// preserves the peer's generation floor and `imported: true` flag without
     /// bumping `next_gen`.
-    pub(super) fn transition_to_hold_down(
+    pub(in crate::nat::allocator) fn transition_to_hold_down(
         &self,
         block_idx: usize,
         owner: PbaSubscriberKey,

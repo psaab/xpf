@@ -404,6 +404,7 @@ impl PortAllocator {
         addr_index: usize,
         port: u16,
         held_pba_block: bool,
+        restore_remote: bool,
     ) {
         if !self.has_pba_or_overload() {
             return;
@@ -413,9 +414,14 @@ impl PortAllocator {
             routing_scope: flow.routing_scope,
         };
         let remote: RemoteEndpoint = (flow.protocol, flow.dst_ip, flow.dst_port);
-        self.shared
-            .pba
-            .rollback_pcp_hold(sub_key, addr_index, port, remote, held_pba_block);
+        self.shared.pba.rollback_pcp_hold(
+            sub_key,
+            addr_index,
+            port,
+            remote,
+            held_pba_block,
+            restore_remote,
+        );
     }
 
     /// Reconcile an HA-synced `reserve_flow` reservation with PBA / overloaded
