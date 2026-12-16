@@ -829,8 +829,21 @@ func (s *Server) MonitorInterface(req *pb.MonitorInterfaceRequest, stream grpc.S
 	// by peer credentials (#5278), not the fabric PSK.
 	if fabricAuthStreamContext(stream.Context()) {
 		tok, present := fabricAuthArgsTokenFromMetadata(stream.Context())
-		if !present || !verifyFabricStreamArgsToken(s.fabricAcceptedKeys(), tok, pb.BpfrxService_MonitorInterface_FullMethodName, req) {
-			if emit, suppressed := denyaudit.Note(denyaudit.SurfaceFabricAuth, "stream args-bound token missing or mismatch"); emit {
+		graceAdmitted := fabricAuthStreamGraceContext(stream.Context())
+		switch {
+		case graceAdmitted && !present:
+			// #20551: unarmed read-only rollout grace admitted this tokenless
+			// MonitorInterface stream at fabricAuthStreamInterceptor; honor
+			// that decision unless the caller supplied a token (which must
+			// still verify below).
+		case !present:
+			if emit, suppressed := denyaudit.Note(denyaudit.SurfaceFabricAuth, "stream args-bound token missing"); emit {
+				slog.Warn("fabric MonitorInterface rejected call: stream args-bound token missing",
+					"suppressed_since_last", suppressed)
+			}
+			return status.Error(codes.Unauthenticated, "fabric RPC authentication failed: missing stream args-bound token")
+		case !verifyFabricStreamArgsToken(s.fabricAcceptedKeys(), tok, pb.BpfrxService_MonitorInterface_FullMethodName, req):
+			if emit, suppressed := denyaudit.Note(denyaudit.SurfaceFabricAuth, "stream args-bound token mismatch"); emit {
 				slog.Warn("fabric MonitorInterface rejected call: stream is not bound to these arguments",
 					"suppressed_since_last", suppressed)
 			}

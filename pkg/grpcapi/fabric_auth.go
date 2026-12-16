@@ -930,6 +930,13 @@ func (s *Server) fabricAuthStreamInterceptor(srv interface{}, ss grpc.ServerStre
 		if w, ok := captureFabricStreamMintWindow(s.fabricAcceptedKeys(), token, info.FullMethod); ok {
 			ctx = withFabricStreamMintWindow(ctx, w)
 		}
+	} else {
+		// #20551: checkFabricAuth only admits a tokenless stream on a keyed
+		// server during unarmed read-only rollout grace (#11487/#16033). Stamp
+		// an unforgeable server-side marker so MonitorInterface knows this
+		// stream was explicitly grace-admitted rather than a legacy armed
+		// stream missing its #16031 args-bound token.
+		ctx = withFabricAuthStreamGraceContext(ctx)
 	}
 	// #13050: stamp the fabric-listener marker into the context the handler
 	// (and every later interceptor deriving from it, e.g. the #5883
@@ -966,6 +973,21 @@ func withFabricAuthStreamContext(ctx context.Context) context.Context {
 // by loopback peer credentials (#5278) rather than the fabric PSK.
 func fabricAuthStreamContext(ctx context.Context) bool {
 	on, _ := ctx.Value(fabricAuthStreamContextKey{}).(bool)
+	return on
+}
+
+// fabricAuthStreamGraceContextKey marks a fabric stream that was explicitly
+// admitted without a connection token under unarmed read-only rollout grace
+// (#20551). Only fabricAuthStreamInterceptor sets it; it cannot be forged from
+// client metadata.
+type fabricAuthStreamGraceContextKey struct{}
+
+func withFabricAuthStreamGraceContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, fabricAuthStreamGraceContextKey{}, true)
+}
+
+func fabricAuthStreamGraceContext(ctx context.Context) bool {
+	on, _ := ctx.Value(fabricAuthStreamGraceContextKey{}).(bool)
 	return on
 }
 
