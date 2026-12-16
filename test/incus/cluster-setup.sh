@@ -119,6 +119,11 @@ require_cluster_cell() { # require_cluster_cell <purpose words...>
 		die "$with_cluster is missing or not executable — refusing unlocked cluster mutation"
 	fi
 	if ! xpf_cluster_lock_held; then
+		# #20155: preserve an unset BPFRX_CLUSTER_ENV as explicitly empty across
+		# the with-cluster.sh re-exec so with-cluster.sh does not treat unset as
+		# "default to loss-userspace-cluster.env" and redirect a legacy local
+		# mutation (e.g. destroy/stop/restart) onto the shared loss cluster.
+		BPFRX_CLUSTER_ENV="${BPFRX_CLUSTER_ENV:-}" \
 		XPF_CLUSTER_SETUP_LOCK_CHECKED="${XPF_CLUSTER_LOCK}:$$" \
 			exec "$with_cluster" "cluster-setup $*" \
 			-- "${SCRIPT_DIR}/cluster-setup.sh" "${ORIG_ARGS[@]}"
@@ -805,6 +810,9 @@ cmd_deploy() {
 	fi
 	if ! xpf_cluster_lock_held; then
 		_branch=$(git -C "$PROJECT_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?')
+		# #20155: preserve an unset BPFRX_CLUSTER_ENV as explicitly empty so
+		# with-cluster.sh never redirects a direct local deploy onto loss.
+		BPFRX_CLUSTER_ENV="${BPFRX_CLUSTER_ENV:-}" \
 		XPF_CLUSTER_SETUP_LOCK_CHECKED="${XPF_CLUSTER_LOCK}:$$" \
 			exec "$with_cluster" \
 			"cluster-setup deploy ${target} (${_branch})" \

@@ -314,6 +314,7 @@ test/incus/t12-g2-9506-helpers.sh
 test/incus/test-ha-crash.sh
 test/incus/test-ha-crash-selftest.sh
 test/incus/setup-deploy-selftest.sh
+test/incus/cluster-deploy-ha-selftest.sh
 test/xsk-repro/selftest-probe-filter_6898.sh
 test/xsk-repro/selftest-veth-netns_19574.sh
 debian/xpf.apt-binary-floor-check
@@ -616,6 +617,7 @@ run_bash test/incus/newflow-ceiling-selftest.sh
 # than a longer list alone.
 run_bash test/incus/deploy-lib-selftest.sh
 run_bash test/incus/setup-deploy-selftest.sh
+run_bash test/incus/cluster-deploy-ha-selftest.sh
 run_bash test/incus/cluster-build-identity-selftest.sh
 run_bash test/incus/cluster-cell-selftest.sh
 run_bash test/incus/cluster-env-selftest.sh
