@@ -682,6 +682,12 @@ func (d *Daemon) withdrawAbandonedServicesForBootstrap() []bootstrapTeardownStep
 			err:  err,
 		})
 	}
+	if err := d.clearIPsecForBootstrap(); err != nil {
+		steps = append(steps, bootstrapTeardownStep{
+			name: "clear IPsec connections",
+			err:  err,
+		})
+	}
 	return steps
 }
 
