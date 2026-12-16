@@ -2094,3 +2094,6 @@ mod tests_qinq_wcmp_19726;
 #[cfg(test)]
 #[path = "tests_gre_seq_continuity_20100.rs"]
 mod tests_gre_seq_continuity_20100;
+#[cfg(test)]
+#[path = "tests_wg_nondefault_underlay_rg_20227.rs"]
+mod tests_wg_nondefault_underlay_rg_20227;

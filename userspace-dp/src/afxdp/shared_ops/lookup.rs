@@ -401,26 +401,57 @@ pub(in crate::afxdp) fn fabric_adoption_gate_for_wire(
             let Some(next_hop) = resolution.next_hop else {
                 return false;
             };
+            let has_active_peer_outer = || {
+                forwarding
+                    .wireguard_peer_outer_egress_rgs
+                    .iter()
+                    .any(|(&(ep_id, _), &peer_rg)| {
+                        ep_id == resolution.tunnel_endpoint_id
+                            && (peer_rg == 0
+                                || (peer_rg > 0 && forwarding_active_rgs.contains(&peer_rg)))
+                    })
+            };
             match forwarding
                 .wireguard_peer_outer_egress_rgs
                 .get(&(resolution.tunnel_endpoint_id, next_hop))
                 .copied()
             {
-                Some(rg) if rg >= 0 => Some(rg),
-                Some(_) => None,
+                Some(0) => Some(0),
+                Some(rg) if rg > 0 && forwarding_active_rgs.contains(&rg) => Some(rg),
+                Some(rg) => {
+                    if has_active_peer_outer() {
+                        Some(0)
+                    } else if rg >= 0 {
+                        Some(rg)
+                    } else {
+                        None
+                    }
+                }
                 None => {
-                    let outer_egress = crate::afxdp::forwarding::lookup_forwarding_resolution_inner(
-                        forwarding,
-                        None,
-                        next_hop,
-                        Some(&endpoint.transport_table),
-                    )
-                    .resolution
-                    .egress_ifindex;
-                    forwarding
-                        .egress
-                        .get(&outer_egress)
-                        .map(|e| e.redundancy_group.max(0))
+                    // #20227: mirror ha.rs — defer to per-packet selected-peer
+                    // judgment ONLY when an indexed peer uses an active/non-RETH
+                    // underlay; fail closed when all indexed peers are inactive/-1.
+                    let has_indexed_peer_outer = forwarding
+                        .wireguard_peer_outer_egress_rgs
+                        .keys()
+                        .any(|&(ep_id, _)| ep_id == resolution.tunnel_endpoint_id);
+                    if has_indexed_peer_outer {
+                        has_active_peer_outer().then_some(0)
+                    } else {
+                        let outer_egress =
+                            crate::afxdp::forwarding::lookup_forwarding_resolution_inner(
+                                forwarding,
+                                None,
+                                next_hop,
+                                Some(&endpoint.transport_table),
+                            )
+                            .resolution
+                            .egress_ifindex;
+                        forwarding
+                            .egress
+                            .get(&outer_egress)
+                            .map(|e| e.redundancy_group.max(0))
+                    }
                 }
             }
         } else if endpoint.kind == TunnelKind::Gre {

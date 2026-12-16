@@ -646,7 +646,9 @@ pub(in crate::afxdp) fn wg_transit_selected_peer_inactive_rg_for_dst(
         || ha_state.is_empty()
         || !matches!(
             resolution.disposition,
-            ForwardingDisposition::ForwardCandidate | ForwardingDisposition::MissingNeighbor
+            ForwardingDisposition::ForwardCandidate
+                | ForwardingDisposition::MissingNeighbor
+                | ForwardingDisposition::HAInactive
         )
     {
         return None;

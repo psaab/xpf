@@ -338,28 +338,71 @@ pub(in crate::afxdp) fn enforce_ha_resolution_snapshot(
                     ..resolution
                 };
             };
+            let has_active_peer_outer = || {
+                forwarding
+                    .wireguard_peer_outer_egress_rgs
+                    .iter()
+                    .any(|(&(ep_id, _), &peer_rg)| {
+                        ep_id == resolution.tunnel_endpoint_id
+                            && (peer_rg == 0
+                                || (peer_rg > 0
+                                    && (ha_state.is_empty()
+                                        || ha_state
+                                            .get(&peer_rg)
+                                            .is_some_and(|g| g.is_forwarding_active(now_secs)))))
+                    })
+            };
             match forwarding
                 .wireguard_peer_outer_egress_rgs
                 .get(&(resolution.tunnel_endpoint_id, next_hop))
                 .copied()
             {
-                Some(rg_id) if rg_id >= 0 => Some(rg_id),
-                Some(_) => None,
+                Some(0) => Some(0),
+                Some(rg_id)
+                    if rg_id > 0
+                        && (ha_state.is_empty()
+                            || ha_state
+                                .get(&rg_id)
+                                .is_some_and(|g| g.is_forwarding_active(now_secs))) =>
+                {
+                    Some(rg_id)
+                }
+                Some(rg_id) => {
+                    // #20227: defer to per-packet selected-peer gate (#19171) only
+                    // when another configured peer uses an active/non-RETH outer underlay.
+                    if has_active_peer_outer() {
+                        Some(0)
+                    } else if rg_id >= 0 {
+                        Some(rg_id)
+                    } else {
+                        None
+                    }
+                }
                 None => {
-                    // Runtime-learned/roaming endpoints are absent from the
-                    // config-derived index; resolve only this cold fallback.
-                    let outer_egress_ifindex = super::lookup_forwarding_resolution_inner(
-                        forwarding,
-                        None,
-                        next_hop,
-                        Some(&endpoint.transport_table),
-                    )
-                    .resolution
-                    .egress_ifindex;
-                    forwarding
-                        .egress
-                        .get(&outer_egress_ifindex)
-                        .map(|egress| egress.redundancy_group.max(0))
+                    // #20227: defer to the per-packet selected-peer gate ONLY when an
+                    // indexed peer uses an active/non-RETH underlay (or standalone).
+                    // When all configured peers use inactive / unresolved (-1) RGs,
+                    // fail closed (`None` -> `HAInactive`).
+                    let has_indexed_peer_outer = forwarding
+                        .wireguard_peer_outer_egress_rgs
+                        .keys()
+                        .any(|&(ep_id, _)| ep_id == resolution.tunnel_endpoint_id);
+                    if has_indexed_peer_outer {
+                        has_active_peer_outer().then_some(0)
+                    } else {
+                        let outer_egress_ifindex = super::lookup_forwarding_resolution_inner(
+                            forwarding,
+                            None,
+                            next_hop,
+                            Some(&endpoint.transport_table),
+                        )
+                        .resolution
+                        .egress_ifindex;
+                        forwarding
+                            .egress
+                            .get(&outer_egress_ifindex)
+                            .map(|egress| egress.redundancy_group.max(0))
+                    }
                 }
             }
         } else if endpoint.kind == TunnelKind::Gre {
