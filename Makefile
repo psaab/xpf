@@ -315,27 +315,29 @@ vm-test-root:
 	@echo "  NOTE: some cells skip BECAUSE you are root (10 at last census)."
 	@echo "  No single run examines every cell; see 'make go-skip-census'."
 
-# #18603: the helper-only `userspace_ctrl_gen` map against a real pinned BPF
-# array (open with 16B/flags=0 shape check, single-syscall BPF_EXIST update,
+# #18603, #20565: the helper-only `userspace_ctrl_gen` map against a real pinned
+# BPF array (open with 16B/flags=0 shape check, single-syscall BPF_EXIST update,
 # wrong-shape refusal). The cell needs CAP_BPF and bpffs; unprivileged it SKIPs
 # (like the #10868 XFRM lifecycle cells), and this leg sets
 # XPF_REQUIRE_CTRL_ROW_ROOT=1 so a missing privilege fails it instead.
+# List-before-exact (#20565, mirroring test-rust Leg 3): require each expected
+# full test path exactly once in `--list` before running, then require both
+# per-cell `ok` lines and the exact executed pass count so a rename or silent
+# 0-passed run cannot exit 0.
+CTRL_ROW_ROOT_CELLS_18603 := afxdp::bpf_map::ctrl_row::ctrl_gen_root_tests::ctrl_gen_root_18603
 .PHONY: test-ctrl-row-root
 test-ctrl-row-root:
-	XPF_REQUIRE_CTRL_ROW_ROOT=1 CARGO="$(CARGO)" userspace-dp/build_support/dp-cargo.sh test --manifest-path userspace-dp/Cargo.toml --release \
-		--bin xpf-userspace-dp -- --exact afxdp::bpf_map::ctrl_row::ctrl_gen_root_tests::ctrl_gen_root_18603
+	XPF_REQUIRE_CTRL_ROW_ROOT=1 CARGO="$(CARGO)" sh -c 'set -eu; listed="$$(userspace-dp/build_support/dp-cargo.sh test --manifest-path userspace-dp/Cargo.toml --release --bin xpf-userspace-dp -- --list)"; want=0; for cell in $(CTRL_ROW_ROOT_CELLS_18603); do want=$$((want + 1)); count=$$(printf "%s\n" "$$listed" | grep -c -F -x "$$cell: test" || true); if [ "$$count" != "1" ]; then echo "test-ctrl-row-root (#20565): expected exactly one listed cell $$cell, found $$count" >&2; exit 1; fi; done; rc=0; out="$$(userspace-dp/build_support/dp-cargo.sh test --manifest-path userspace-dp/Cargo.toml --release --bin xpf-userspace-dp -- --test-threads=1 --exact $(CTRL_ROW_ROOT_CELLS_18603) 2>&1)" || rc=$$?; printf "%s\n" "$$out"; if [ "$$rc" -ne 0 ]; then exit "$$rc"; fi; for cell in $(CTRL_ROW_ROOT_CELLS_18603); do if ! printf "%s\n" "$$out" | grep -q -F -x "test $$cell ... ok"; then echo "test-ctrl-row-root (#20565): expected PASS witness for $$cell" >&2; exit 1; fi; done; if ! printf "%s\n" "$$out" | grep -q -E "^test result: ok\. $${want} passed; 0 failed; 0 ignored;"; then echo "test-ctrl-row-root (#20565): expected $${want} passed, 0 failed, 0 ignored" >&2; exit 1; fi'
 
-# #19469: real BPF_MAP_TYPE_ARRAY verification for userspace_heartbeat slot
-# zeroing (`clear_heartbeat_slot`, `BindingWorker::drop` / bind rollback, and
-# `WorkerManager::stop_and_clear`). Unprivileged runs SKIP cleanly; this root
-# leg sets XPF_REQUIRE_HEARTBEAT_ARRAY_ROOT=1 so missing CAP_BPF fails it.
+# #19469, #20565: real BPF_MAP_TYPE_ARRAY verification for userspace_heartbeat
+# slot zeroing (`clear_heartbeat_slot`, `BindingWorker::drop` / bind rollback,
+# and `WorkerManager::stop_and_clear`). Unprivileged runs SKIP cleanly; this
+# root leg sets XPF_REQUIRE_HEARTBEAT_ARRAY_ROOT=1 so missing CAP_BPF fails it,
+# and verifies `--list` plus exact executed PASS witnesses before passing.
+HEARTBEAT_ARRAY_ROOT_CELLS_19469 := afxdp::bpf_map::ha::heartbeat_clear_19469_tests::clear_heartbeat_slot_writes_zero_on_real_bpf_array_19469 afxdp::coordinator::worker_manager::heartbeat_teardown_19469_tests::stop_and_clear_zeroes_heartbeat_array_slots_after_joining_workers_19469 afxdp::worker::heartbeat_drop_19469_tests::binding_worker_drop_and_bind_rollback_zero_real_bpf_array_19469
 .PHONY: test-heartbeat-array-root
 test-heartbeat-array-root:
-	XPF_REQUIRE_HEARTBEAT_ARRAY_ROOT=1 CARGO="$(CARGO)" userspace-dp/build_support/dp-cargo.sh test --manifest-path userspace-dp/Cargo.toml --release \
-		--bin xpf-userspace-dp -- --test-threads=1 --exact \
-		afxdp::bpf_map::ha::heartbeat_clear_19469_tests::clear_heartbeat_slot_writes_zero_on_real_bpf_array_19469 \
-		afxdp::coordinator::worker_manager::heartbeat_teardown_19469_tests::stop_and_clear_zeroes_heartbeat_array_slots_after_joining_workers_19469 \
-		afxdp::worker::heartbeat_drop_19469_tests::binding_worker_drop_and_bind_rollback_zero_real_bpf_array_19469
+	XPF_REQUIRE_HEARTBEAT_ARRAY_ROOT=1 CARGO="$(CARGO)" sh -c 'set -eu; listed="$$(userspace-dp/build_support/dp-cargo.sh test --manifest-path userspace-dp/Cargo.toml --release --bin xpf-userspace-dp -- --list)"; want=0; for cell in $(HEARTBEAT_ARRAY_ROOT_CELLS_19469); do want=$$((want + 1)); count=$$(printf "%s\n" "$$listed" | grep -c -F -x "$$cell: test" || true); if [ "$$count" != "1" ]; then echo "test-heartbeat-array-root (#20565): expected exactly one listed cell $$cell, found $$count" >&2; exit 1; fi; done; rc=0; out="$$(userspace-dp/build_support/dp-cargo.sh test --manifest-path userspace-dp/Cargo.toml --release --bin xpf-userspace-dp -- --test-threads=1 --exact $(HEARTBEAT_ARRAY_ROOT_CELLS_19469) 2>&1)" || rc=$$?; printf "%s\n" "$$out"; if [ "$$rc" -ne 0 ]; then exit "$$rc"; fi; for cell in $(HEARTBEAT_ARRAY_ROOT_CELLS_19469); do if ! printf "%s\n" "$$out" | grep -q -F -x "test $$cell ... ok"; then echo "test-heartbeat-array-root (#20565): expected PASS witness for $$cell" >&2; exit 1; fi; done; if ! printf "%s\n" "$$out" | grep -q -E "^test result: ok\. $${want} passed; 0 failed; 0 ignored;"; then echo "test-heartbeat-array-root (#20565): expected $${want} passed, 0 failed, 0 ignored" >&2; exit 1; fi'
 
 # #19077: 4484 Case 1 (`frr.conf` group migration from root:root 0644 to
 # root:<frr-gid> 0640) needs a gid the process can fchown its own file to.

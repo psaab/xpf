@@ -570,6 +570,8 @@ run_bash scripts/deb-cargo-isolation-selftest.sh
 # summary mutations must each be caught. SKIPs (77) the cargo half without the
 # pinned toolchain.
 run_bash scripts/test-rust-leg1-selftest.sh
+# #20565: privileged Rust root legs enforce list-before-exact + PASS witnesses.
+run_bash scripts/test-root-rust-legs-selftest.sh
 # #18738: the shim-ext-parity acceptance harness's signal handling and ROWS
 # filter, against a stub cargo in a throwaway checkout. Seconds; no Rust build.
 run_shell test/mutation/selftest-shim-ext-parity-acceptance.sh
