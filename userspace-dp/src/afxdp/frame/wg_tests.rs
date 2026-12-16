@@ -3984,3 +3984,32 @@ fn wg_mapped_and_compat_v6_source_matches_encap_and_decap_19237() {
         assert_eq!(&decapped.frame[14..14 + reply_inner.len()], &reply_inner[..]);
     }
 }
+
+#[test]
+fn wg_encap_frame_emits_22b_qinq_underlay_header_20191() {
+    let mut state = build_forwarding_state(&wg_outer_mtu_snapshot());
+    install_v4_peer_next_hop_neighbor(&mut state);
+    state.parity.qinq_egress.insert(
+        12,
+        crate::afxdp::types::QinqEgressTag {
+            outer_tpid: 0x88a8,
+            outer_vlan_id: 100,
+            inner_vlan_id: 200,
+        },
+    );
+    let peer_ep: std::net::SocketAddr = "203.0.113.7:51820".parse().unwrap();
+    state
+        .wg_engines
+        .insert(1, Arc::new(established_initiator_engine(peer_ep, "10.123.0.0/24")));
+
+    let decision = wg_encap_decision();
+    let frame = inner_v4_frame();
+    let (out, _commit) = wg_encap_frame(&frame, inner_v4_meta(), &decision, &state, None)
+        .expect("wg_encap_frame must build over stacked QinQ underlay (#20191)");
+    assert_eq!(
+        &out[12..22],
+        &[0x88, 0xa8, 0x00, 0x64, 0x81, 0x00, 0x00, 0xc8, 0x08, 0x00],
+        "WG underlay over QinQ unit must emit 22-byte S-TAG (0x88a8/100) + C-TAG (0x8100/200) (#20191)"
+    );
+    assert_eq!(out[22] >> 4, 4, "outer IPv4 header must start at offset 22");
+}

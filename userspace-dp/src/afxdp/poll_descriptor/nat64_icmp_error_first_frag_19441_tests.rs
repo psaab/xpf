@@ -492,3 +492,193 @@ fn poll_nat64_icmp_error_quoted_first_frag_v4_to_v6_oversized_1280_19441() {
     assert_eq!(u16::from_be_bytes([emb[48], emb[49]]), CLIENT_PORT);
     assert_eq!(u16::from_be_bytes([emb[50], emb[51]]), SERVER_PORT);
 }
+
+#[test]
+fn poll_nat64_icmp_error_drops_corrupted_checksum_and_emits_qinq_20290_20191() {
+    // 1. Corrupted inbound ICMPv4 error quoting a live NAT64 session MUST return
+    //    `EmbeddedIcmpReversal::Dropped` (never `NotHandled` which would fall
+    //    through to flowless L3 forwarding) and enqueue zero frames (#20290).
+    let mut bad_v4 = build_icmpv4_error_frame(PROTO_UDP, false, 0);
+    bad_v4[14 + 27] ^= 0x04;
+    let (outcome, forwards) = run_nat64_icmp_error_direct(&bad_v4, PROTO_UDP, 0);
+    assert!(
+        matches!(outcome, EmbeddedIcmpReversal::Dropped),
+        "corrupted NAT64 ICMPv4 error must return Dropped, not NotHandled (#20290)"
+    );
+    assert!(forwards.is_empty());
+
+    // 2. Valid NAT64 ICMPv4 error with QinQ egress on client interface (ifindex 24)
+    //    emits a 22-byte stacked S-TAG (0x88a8/100) + C-TAG (0x8100/200) header (#20191).
+    let ok_v4 = build_icmpv4_error_frame(PROTO_UDP, false, 0);
+    let mut snapshot = nat64_snapshot(lan_to_wan_permit("8.8.8.8/32", "permit-nat64-v4"));
+    snapshot.policies.clear();
+    let mut forwarding = build_forwarding_state(&snapshot);
+    forwarding.parity.qinq_egress.insert(
+        24,
+        crate::afxdp::types::QinqEgressTag {
+            outer_tpid: 0x88a8,
+            outer_vlan_id: 100,
+            inner_vlan_id: 200,
+        },
+    );
+    let mut binding = BindingWorker::new_for_mirror_test(0, 0, 12, 0);
+    binding.interface = Arc::<str>::from("reth0.80");
+    let mut sessions = SessionTable::new();
+    let now_ns = crate::afxdp::neighbor::monotonic_nanos();
+    install_nat64_session_pair(&mut sessions, PROTO_UDP, 100, now_ns.saturating_sub(1));
+    let meta = UserspaceDpMeta {
+        magic: USERSPACE_META_MAGIC,
+        version: USERSPACE_META_VERSION,
+        length: std::mem::size_of::<UserspaceDpMeta>() as u16,
+        ingress_ifindex: 12,
+        ingress_vlan_id: 0,
+        ingress_vlan_present: 0,
+        l3_offset: 14,
+        l4_offset: 34,
+        payload_offset: 42,
+        pkt_len: ok_v4.len() as u16,
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_ICMP,
+        config_generation: 7,
+        fib_generation: 9,
+        ..UserspaceDpMeta::default()
+    };
+    let ident = binding.identity();
+    let binding_lookup = WorkerBindingLookup::from_bindings(std::slice::from_ref(&binding));
+    let mirror_targets = MirrorTargetMap::default();
+    let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
+    let shared_sessions = Arc::new(crate::afxdp::ShardedSharedSessions::new());
+    let shared_nat_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_forward_wire_sessions = Arc::new(Mutex::new(FastMap::default()));
+    let shared_owner_rg_indexes = SharedSessionOwnerRgIndexes::default();
+    let ike_exchanges = Arc::new(crate::afxdp::forwarding::IkeExchangeTable::new());
+    let local_tunnel_deliveries = Arc::new(ArcSwap::from_pointee(BTreeMap::new()));
+    let recent_exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
+    let last_resolution = Arc::new(Mutex::new(None));
+    let peer_worker_commands = Vec::new();
+    let rg_epochs = std::array::from_fn(|_| AtomicU32::new(0));
+    let pptp_control = Arc::new(crate::session::pptp_control::PptpControlInbox::default());
+    let ha_state = BTreeMap::new();
+    let worker_ctx = WorkerContext {
+        pptp_control: &pptp_control,
+        ident: &ident,
+        binding_lookup: &binding_lookup,
+        mirror_targets: &mirror_targets,
+        forwarding: &forwarding,
+        ha_state: &ha_state,
+        forwarding_active_rgs: &*EMPTY_FWD_ACTIVE_RGS_16217,
+        dynamic_neighbors: &dynamic_neighbors,
+        neighbor_resolver: None,
+        shared_sessions: &shared_sessions,
+        shared_nat_sessions: &shared_nat_sessions,
+        shared_forward_wire_sessions: &shared_forward_wire_sessions,
+        shared_owner_rg_indexes: &shared_owner_rg_indexes,
+        ike_exchanges: &ike_exchanges,
+        slow_path: None,
+        event_stream: None,
+        local_tunnel_deliveries: &local_tunnel_deliveries,
+        recent_exceptions: &recent_exceptions,
+        last_resolution: &last_resolution,
+        peer_worker_commands: &peer_worker_commands,
+        worker_commands_by_id: crate::afxdp::empty_worker_commands_by_id(),
+        rg_epochs: &rg_epochs,
+        cold_path_sample_mask: 0xff,
+    };
+    let mut scratch_forwards = Vec::new();
+    let q_outcome = super::try_translate_nat64_icmp_error(
+        XdpDesc {
+            addr: 128,
+            len: ok_v4.len() as u32,
+            options: 0,
+        },
+        &ok_v4,
+        meta,
+        0,
+        &mut sessions,
+        &worker_ctx,
+        &mut scratch_forwards,
+        now_ns,
+        now_ns / 1_000_000_000,
+        None,
+        None,
+    );
+    assert!(matches!(q_outcome, EmbeddedIcmpReversal::Queued { .. }));
+    let PendingForwardFrame::PrebuiltTransit { frame: ref wire, .. } = scratch_forwards[0].frame
+    else {
+        panic!("expected PrebuiltTransit QinQ NAT64 ICMPv6 error");
+    };
+    assert_eq!(
+        &wire[12..22],
+        &[0x88, 0xa8, 0x00, 0x64, 0x81, 0x00, 0x00, 0xc8, 0x86, 0xdd],
+        "NAT64 ICMP error on QinQ egress must carry 22-byte S-TAG + C-TAG (#20191)"
+    );
+
+    // 3. Corrupted inbound ICMPv6 error (V6ToV4 arm) quoting the live NAT64
+    //    translated reply MUST also return `Dropped` (never `NotHandled`) (#20290).
+    let mut bad_v6 = vec![0u8; 14 + 40 + 8 + 40 + 8];
+    bad_v6[0..6].copy_from_slice(&LAN_SRC_MAC);
+    bad_v6[6..12].copy_from_slice(&CLIENT_MAC);
+    bad_v6[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
+    let o6 = &mut bad_v6[14..54];
+    o6[0] = 0x60;
+    o6[4..6].copy_from_slice(&(8u16 + 40 + 8).to_be_bytes());
+    o6[6] = PROTO_ICMPV6;
+    o6[7] = 64;
+    o6[8..24].copy_from_slice(&CLIENT_V6.octets());
+    o6[24..40].copy_from_slice(&PREF64_SERVER_V6.octets());
+    bad_v6[54] = 3; // ICMPv6 Time Exceeded
+    bad_v6[55] = 0;
+    let e6 = &mut bad_v6[62..102];
+    e6[0] = 0x60;
+    e6[4..6].copy_from_slice(&8u16.to_be_bytes());
+    e6[6] = PROTO_UDP;
+    e6[7] = 64;
+    e6[8..24].copy_from_slice(&PREF64_SERVER_V6.octets());
+    e6[24..40].copy_from_slice(&CLIENT_V6.octets());
+    bad_v6[102..104].copy_from_slice(&SERVER_PORT.to_be_bytes());
+    bad_v6[104..106].copy_from_slice(&CLIENT_PORT.to_be_bytes());
+    bad_v6[106..108].copy_from_slice(&8u16.to_be_bytes());
+    let v6_sum = checksum16_ipv6(CLIENT_V6, PREF64_SERVER_V6, PROTO_ICMPV6, &bad_v6[54..]);
+    bad_v6[56..58].copy_from_slice(&v6_sum.to_be_bytes());
+    bad_v6[56] ^= 0xff; // corrupt outer ICMPv6 checksum
+    let v6_meta = UserspaceDpMeta {
+        magic: USERSPACE_META_MAGIC,
+        version: USERSPACE_META_VERSION,
+        length: std::mem::size_of::<UserspaceDpMeta>() as u16,
+        ingress_ifindex: 24,
+        ingress_vlan_id: 0,
+        ingress_vlan_present: 0,
+        l3_offset: 14,
+        l4_offset: 54,
+        payload_offset: 62,
+        pkt_len: bad_v6.len() as u16,
+        addr_family: libc::AF_INET6 as u8,
+        protocol: PROTO_ICMPV6,
+        config_generation: 7,
+        fib_generation: 9,
+        ..UserspaceDpMeta::default()
+    };
+    let mut v6_forwards = Vec::new();
+    let v6_outcome = super::try_translate_nat64_icmp_error(
+        XdpDesc {
+            addr: 128,
+            len: bad_v6.len() as u32,
+            options: 0,
+        },
+        &bad_v6,
+        v6_meta,
+        0,
+        &mut sessions,
+        &worker_ctx,
+        &mut v6_forwards,
+        now_ns,
+        now_ns / 1_000_000_000,
+        None,
+        None,
+    );
+    assert!(
+        matches!(v6_outcome, EmbeddedIcmpReversal::Dropped),
+        "corrupted NAT64 ICMPv6 (V6ToV4) error must return Dropped, not NotHandled (#20290)"
+    );
+    assert!(v6_forwards.is_empty());
+}

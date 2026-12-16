@@ -1317,22 +1317,14 @@ pub(super) fn retry_pending_neigh_with_sessions(
             }
             continue;
         }
-        // #20191: QinQ egress is excluded from in-place rewrite (which emits only
-        // 14/18B L2 headers). Build via the pooled copy builder so stacked S-TAG +
-        // C-TAG headers are emitted identically to immediate TX dispatch.
-        if forwarding
-            .parity
-            .qinq_egress_tag(decision.resolution.egress_ifindex)
-            .is_some()
-        {
+        // #20191: QinQ egress is excluded from in-place rewrite (14/18B only).
+        // Build via the pooled copy builder so stacked S-TAG + C-TAG headers match immediate TX.
+        if forwarding.parity.qinq_egress_tag(decision.resolution.egress_ifindex).is_some() {
             let built = area
                 .slice(pkt.desc.addr as usize, pkt.desc.len as usize)
                 .and_then(|raw| {
                     crate::afxdp::frame::build_forwarded_frame_from_frame_with_options(
-                        raw,
-                        pkt.meta,
-                        &decision,
-                        forwarding,
+                        raw, pkt.meta, &decision, forwarding,
                         crate::afxdp::frame::ForwardFrameBuildOptions {
                             apply_nat_on_fabric: false,
                             expected_ports,
@@ -1348,7 +1340,9 @@ pub(super) fn retry_pending_neigh_with_sessions(
                 } else {
                     binding_by_index_mut(left, binding_index, binding, right, target_idx)
                 };
-                if let Some(target) = target_binding {
+                let forwarded = if let Some(target) = target_binding {
+                    #[cfg(any(test, feature = "debug-log"))]
+                    let len = built_bytes.len();
                     target.tx_pipeline.pending_tx_local.push_back(TxRequest {
                         bytes: built_bytes,
                         expected_ports: None,
@@ -1364,10 +1358,37 @@ pub(super) fn retry_pending_neigh_with_sessions(
                     });
                     bound_pending_tx_local(target);
                     target.tx_counters.pending_copy_tx_packets += 1;
+                    dbg_count! {
+                        dbg.enqueue_ok += 1;
+                        dbg.enqueue_copy += 1;
+                        dbg.tx_bytes_total += len as u64;
+                        dbg.tx_max_frame = dbg.tx_max_frame.max(len as u32);
+                    }
                     counters.touched = true;
+                    true
+                } else {
+                    crate::afxdp::cos::redirect_pool::recycle(built_bytes);
+                    counters.record_no_egress_binding_drop();
+                    record_exception(
+                        recent_exceptions, &binding.identity(), "missing_egress_binding",
+                        pkt.meta.pkt_len as u32, Some(pkt.meta), None, forwarding,
+                    );
+                    false
+                };
+                if forwarded {
+                    if let Some(staged) = staged_mirror {
+                        commit_staged_mirror_clone(
+                            left, binding_index, binding, right, binding_lookup, mirror_targets,
+                            forwarding, ingress_queue, staged, source_frame, now_ns,
+                        );
+                    }
                 }
             } else {
                 counters.record_forward_build_failure();
+                record_exception(
+                    recent_exceptions, &binding.identity(), "forward_build_failed",
+                    pkt.meta.pkt_len as u32, Some(pkt.meta), None, forwarding,
+                );
             }
             recycle_pending_neigh_source(binding, &pkt, now_ns);
             continue;

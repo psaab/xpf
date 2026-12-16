@@ -250,3 +250,171 @@ fn corrupted_same_family_icmp_errors_rejected_all_four_builders_20316() {
     assert_eq!(&q6_rev[12..22], &[0x88, 0xa8, 0x00, 0x64, 0x81, 0x00, 0x00, 0xc8, 0x86, 0xdd]);
     assert_eq!(&q6_out[12..22], &[0x88, 0xa8, 0x00, 0x64, 0x81, 0x00, 0x00, 0xc8, 0x86, 0xdd]);
 }
+
+#[test]
+fn embedded_icmp_return_resolution_with_ingress_uses_ingress_domain_20198() {
+    use crate::afxdp::icmp_embed::return_resolution::embedded_icmp_return_resolution_with_ingress;
+    use crate::prefix::PrefixV4;
+
+    let (lan_domain, lan_check) = crate::session::install_table_identity("lan-vrf");
+    let (pbr_domain, pbr_check) = crate::session::install_table_identity("isp2-pbr");
+    let client_v4 = Ipv4Addr::new(10, 77, 1, 50);
+    let server_v4 = Ipv4Addr::new(198, 51, 100, 20);
+    let lan_egress = 11;
+    let pbr_wan_egress = 22;
+    let default_egress = 99;
+    let phys_ingress = 7;
+    let vlan_id = 80u16;
+    let logical_ingress = 7080;
+
+    let mut forwarding = ForwardingState::default();
+    forwarding.has_routing_domains = true;
+    forwarding
+        .ingress_logical_ifindex
+        .insert((phys_ingress, vlan_id), logical_ingress);
+    forwarding
+        .ifindex_to_routing_domain
+        .insert(logical_ingress, lan_domain);
+    forwarding.install_tables.insert(
+        lan_domain,
+        InstallTables {
+            v4: Some("lan-vrf.inet.0".to_string()),
+            v6: None,
+            h2: lan_check,
+        },
+    );
+    forwarding.install_tables.insert(
+        pbr_domain,
+        InstallTables {
+            v4: Some("isp2-pbr.inet.0".to_string()),
+            v6: None,
+            h2: pbr_check,
+        },
+    );
+    for (ifx, mac_last) in [(lan_egress, 11u8), (pbr_wan_egress, 22u8), (default_egress, 99u8)] {
+        forwarding.egress.insert(
+            ifx,
+            EgressInterface {
+                bind_ifindex: 0,
+                vlan_id: 0,
+                mtu: 1500,
+                src_mac: [0x02, 0xaa, 0, 0, 0, mac_last],
+                zone_id: 0,
+                redundancy_group: 0,
+                primary_v4: None,
+                primary_v6: None,
+            },
+        );
+    }
+    forwarding.routes_v4.insert(
+        "lan-vrf.inet.0".to_string(),
+        vec![RouteEntryV4::single(
+            PrefixV4::from_net("10.77.1.0/24".parse().unwrap()),
+            lan_egress,
+            0,
+            Some(client_v4),
+            false,
+            String::new(),
+            0,
+        )],
+    );
+    forwarding.routes_v4.insert(
+        "isp2-pbr.inet.0".to_string(),
+        vec![RouteEntryV4::single(
+            PrefixV4::from_net("0.0.0.0/0".parse().unwrap()),
+            pbr_wan_egress,
+            0,
+            Some(client_v4),
+            false,
+            String::new(),
+            0,
+        )],
+    );
+    forwarding.routes_v4.insert(
+        "inet.0".to_string(),
+        vec![RouteEntryV4::single(
+            PrefixV4::from_net("10.77.1.0/24".parse().unwrap()),
+            default_egress,
+            0,
+            Some(client_v4),
+            false,
+            String::new(),
+            0,
+        )],
+    );
+
+    let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
+    for (ifx, mac_last) in [(lan_egress, 11u8), (pbr_wan_egress, 22u8), (default_egress, 99u8)] {
+        dynamic_neighbors.insert(
+            (ifx, IpAddr::V4(client_v4)),
+            NeighborEntry {
+                mac: [0x02, 0, 0, 0, 0, mac_last],
+            },
+        );
+    }
+    let mut sessions = SessionTable::new();
+    let shared_sessions = Arc::new(ShardedSharedSessions::new());
+    let shared_nat = Arc::new(Mutex::new(FastMap::default()));
+    let shared_fwd_wire = Arc::new(Mutex::new(FastMap::default()));
+    let owner_rgs = SharedSessionOwnerRgIndexes::default();
+    let mut ctx = NatMatchCtx {
+        sessions: &mut sessions,
+        shared_sessions: &shared_sessions,
+        shared_nat_sessions: &shared_nat,
+        shared_forward_wire_sessions: &shared_fwd_wire,
+        shared_owner_rg_indexes: Some(&owner_rgs),
+        forwarding: &forwarding,
+        dynamic_neighbors: &dynamic_neighbors,
+        ingress_zone_override: None,
+    };
+
+    // Forward key carries routing_domain = 0; forward decision carries the
+    // directional PBR WAN table stamp. Passing non-zero (phys_ingress, vlan_id)
+    // must resolve the client in `lan-vrf.inet.0` (egress 11), NOT `isp2-pbr`
+    // (egress 22) and NOT `inet.0` (egress 99).
+    let fwd_key = SessionKey {
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_UDP,
+        src_ip: IpAddr::V4(client_v4),
+        dst_ip: IpAddr::V4(server_v4),
+        src_port: 40001,
+        dst_port: 53,
+        routing_domain: 0,
+        discriminator: crate::session::TunnelDiscriminator::None,
+    };
+    let fwd_decision = SessionDecision {
+        resolution: ForwardingResolution {
+            disposition: ForwardingDisposition::ForwardCandidate,
+            local_ifindex: 0,
+            egress_ifindex: pbr_wan_egress,
+            tx_ifindex: pbr_wan_egress,
+            tunnel_endpoint_id: 0,
+            next_hop: None,
+            neighbor_mac: None,
+            src_mac: None,
+            tx_vlan_id: 0,
+            source_ifindex: 0,
+            route_mtu: 0,
+            transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
+        },
+        nat: NatDecision::default(),
+        install_table_domain: pbr_domain,
+        install_table_check: pbr_check,
+    };
+    let (res, reply_rev) = embedded_icmp_return_resolution_with_ingress(
+        &mut ctx,
+        &fwd_key,
+        fwd_decision,
+        phys_ingress,
+        vlan_id,
+        IpAddr::V4(client_v4),
+        1_000,
+    );
+    assert!(reply_rev.is_none());
+    assert_eq!(
+        res.egress_ifindex, lan_egress,
+        "non-zero (ingress_ifindex, ingress_vlan_id) must resolve client in its native ingress VRF (#20198)"
+    );
+    assert_eq!(res.neighbor_mac, Some([0x02, 0, 0, 0, 0, 11]));
+}

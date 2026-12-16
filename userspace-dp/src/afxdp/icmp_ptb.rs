@@ -803,6 +803,7 @@ pub(in crate::afxdp) fn build_frag_needed_v4_with_phys(
         ingress_tag,
         ingress_qinq,
         0x0800,
+        true,
     )?;
     let ip_start = out.len();
     out.resize(ip_start + 20, 0);
@@ -953,6 +954,7 @@ pub(in crate::afxdp) fn build_packet_too_big_v6_with_phys(
         ingress_tag,
         ingress_qinq,
         0x86dd,
+        true,
     )?;
     let ip_start = out.len();
     out.resize(ip_start + 40, 0);

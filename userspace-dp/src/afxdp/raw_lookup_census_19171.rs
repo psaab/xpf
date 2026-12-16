@@ -286,6 +286,8 @@ const RAW_LOOKUP_CALLERS: &[(&str, &str, &str, usize, Class)] = &[
     ("afxdp/gre.rs", "gre_transport_tunnel_member_live", "resolve_tunnel_outer", 1, Class::ReadOnly),
     ("afxdp/icmp_embed/return_resolution.rs", "domain_scoped_fallback_resolution", "lookup_forwarding_resolution_in_table_with_dynamic", 2, Class::Judged),
     ("afxdp/icmp_embed/return_resolution.rs", "domain_scoped_fallback_resolution", "lookup_forwarding_resolution_with_dynamic", 1, Class::Judged),
+    ("afxdp/icmp_embed/return_resolution.rs", "native_domain_fallback_resolution", "lookup_forwarding_resolution_in_table_with_dynamic", 1, Class::Judged),
+    ("afxdp/icmp_embed/return_resolution.rs", "native_domain_fallback_resolution", "lookup_forwarding_resolution_with_dynamic", 1, Class::Judged),
     ("afxdp/ipsec_inner.rs", "d14_zone_gate", "lookup_forwarding_resolution", 1, Class::ReadOnly),
     ("afxdp/loopback_pair.rs", "forward_across_loopback_chain", "lookup_forwarding_resolution_inner_ecmp", 1, Class::TestOnly),
     ("afxdp/neighbor_probe_budget.rs", "populate_priority_neighbor_keys", "lookup_forwarding_resolution_inner", 1, Class::ReadOnly),

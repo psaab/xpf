@@ -193,7 +193,7 @@ fn irb_generated_replies_source_from_irb_and_preserve_member_vlan_20158() {
     let mut counters = BatchCounters::default();
     let dyn_neigh = Arc::new(ShardedNeighborMap::new());
     let ha_state = BTreeMap::new();
-    let te_req = build_local_time_exceeded_request(
+    let mut te_req = build_local_time_exceeded_request(
         &v4_frame,
         XdpDesc {
             addr: 0,
@@ -213,11 +213,52 @@ fn irb_generated_replies_source_from_irb_and_preserve_member_vlan_20158() {
     .expect("IRB IPv4 Time Exceeded must build (#20158)");
     assert_eq!(te_req.target_ifindex, phys_ifx, "TX must go out physical member port");
     assert_eq!(te_req.decision.resolution.egress_ifindex, irb_ifx);
-    let PendingForwardFrame::Prebuilt(te_bytes) = te_req.frame else {
-        panic!("expected prebuilt TE frame");
-    };
-    assert_eq!(&te_bytes[12..18], &[0x81, 0x00, 0x00, 110, 0x08, 0x00]);
-    assert_eq!(&te_bytes[18 + 12..18 + 16], &irb_v4.octets());
+    assert_eq!(
+        te_req.decision.resolution.tx_vlan_id, 0,
+        "IRB TE prebuilt must stay untagged before dispatch_l3_to_bvi_forward (#20158)"
+    );
+    {
+        let PendingForwardFrame::Prebuilt(ref te_bytes) = te_req.frame else {
+            panic!("expected prebuilt TE frame");
+        };
+        assert_eq!(
+            &te_bytes[12..14],
+            &[0x08, 0x00],
+            "IRB TE prebuilt frame must be untagged so Push(110) in dispatch_l3_to_bvi_forward does not double-tag"
+        );
+        assert_eq!(&te_bytes[14 + 12..14 + 16], &irb_v4.octets());
+    }
+    // End-to-end L3->BVI dispatch with L2VlanRewriteAction::Push(110): must emit
+    // EXACTLY ONE 0x8100 VID 110 tag (no double-tagging!).
+    let mut binding = BindingWorker::new_for_mirror_test(0, 0, phys_ifx, 0);
+    let ingress_area = crate::afxdp::umem::UmemAreaHandle::from_umem(&binding.umem);
+    let recent_exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
+    let mut empty_left: Vec<BindingWorker> = Vec::new();
+    let mut empty_right: Vec<BindingWorker> = Vec::new();
+    crate::afxdp::poll_descriptor::l2_bridge::dispatch_l3_to_bvi_forward(
+        &mut empty_left,
+        &mut binding,
+        &mut empty_right,
+        &ingress_area,
+        &mut te_req,
+        0,
+        2_000_000_000,
+        &forwarding,
+        &ident,
+        &recent_exceptions,
+        Some(&dyn_neigh),
+    );
+    let tx_te = binding
+        .tx_pipeline
+        .pending_tx_local
+        .pop_front()
+        .expect("dispatch_l3_to_bvi_forward must enqueue IRB Time Exceeded onto physical member");
+    assert_eq!(
+        &tx_te.bytes.buf[12..18],
+        &[0x81, 0x00, 0x00, 110, 0x08, 0x00],
+        "IRB TE after Push(110) must carry exactly ONE 0x8100 VID 110 tag (no double-tag; #20158)"
+    );
+    assert_eq!(&tx_te.bytes.buf[18 + 12..18 + 16], &irb_v4.octets());
 
     // 2. IPv4 DF PTB (`build_frag_needed_v4`, even when caller passes physical ifindex).
     let ptb4 = build_frag_needed_v4(&v4_frame, v4_meta, phys_ifx, &forwarding, 1400)
@@ -360,7 +401,7 @@ fn qinq_local_icmp_te_ptb_and_nat64_emit_stacked_22b_header_20191() {
         &mut counters,
     )
     .expect("QinQ IPv4 Time Exceeded must build (#20191)");
-    let PendingForwardFrame::Prebuilt(te_bytes) = te_req.frame else {
+    let PendingForwardFrame::Prebuilt(ref te_bytes) = te_req.frame else {
         panic!("expected prebuilt QinQ TE frame");
     };
     assert_eq!(
@@ -432,4 +473,362 @@ fn qinq_local_icmp_te_ptb_and_nat64_emit_stacked_22b_header_20191() {
         &nat64_out.buf[12..22],
         &[0x88, 0xa8, 0x00, 0x64, 0x81, 0x00, 0x00, 0xc8, 0x08, 0x00]
     );
+}
+
+#[test]
+fn resolve_bvi_reply_member_honors_rewrite_actions_and_trunk_20158() {
+    let phys_ifx = 7;
+    let irb_ifx = 9001;
+    let client_mac = TEST_LAN_MAC;
+    let irb_v4 = Ipv4Addr::new(10, 110, 0, 1);
+    let irb_v6: Ipv6Addr = "2001:db8:110::1".parse().unwrap();
+
+    // Test Pop, Push(220), Swap(330), Preserve, MatchMemberVlan (tagged + native),
+    // and trunk member (member.vlan_id == 0) with FDB-learned VID and bd.vlan_ids fallback.
+    let cases = [
+        ("Pop", 110u16, 0u16, L2VlanRewriteAction::Pop, 110u16, 0u16),
+        ("Push", 110, 0, L2VlanRewriteAction::Push(220), 110, 220),
+        ("Swap", 110, 0, L2VlanRewriteAction::Swap(330), 110, 330),
+        ("Preserve", 110, 0, L2VlanRewriteAction::Preserve, 110, 0),
+        ("MatchMemberVlan_tagged", 110, 0, L2VlanRewriteAction::MatchMemberVlan, 110, 110),
+        ("MatchMemberVlan_native", 110, 110, L2VlanRewriteAction::MatchMemberVlan, 110, 0),
+        ("Trunk_vlan0_fib_vid", 0, 0, L2VlanRewriteAction::MatchMemberVlan, 110, 110),
+        ("Trunk_vlan0_bd_fallback", 0, 0, L2VlanRewriteAction::MatchMemberVlan, 0, 110),
+        ("Trunk_vlan0_native_match", 0, 110, L2VlanRewriteAction::MatchMemberVlan, 110, 0),
+    ];
+
+    for (name, member_vlan, native_vlan, action, fib_vid, want_wire_vid) in cases {
+        let mut fwd = build_irb_forwarding_20158(phys_ifx, irb_ifx, 110, irb_v4, irb_v6, client_mac);
+        {
+            let m = &mut fwd.l2.domains[0].members[0];
+            m.vlan_id = member_vlan;
+            m.native_vlan_id = native_vlan;
+            m.egress_vlan_rewrite = action;
+        }
+        fwd.l2_runtime.fib.learn(
+            1,
+            client_mac,
+            crate::l2::L2Endpoint::LocalPort {
+                ifindex: 500,
+                bind_ifindex: phys_ifx,
+                vlan_id: fib_vid,
+                redundancy_group: 0,
+                split_horizon_group: 0,
+            },
+            2_000,
+        );
+        let resolved = resolve_bvi_reply_member(&fwd, irb_ifx, phys_ifx, client_mac)
+            .expect("BVI member must resolve");
+        assert_eq!(
+            resolved,
+            (phys_ifx, want_wire_vid),
+            "case {name}: expected wire VID {want_wire_vid}, got {resolved:?} (#20158)"
+        );
+    }
+}
+
+#[test]
+fn try_reverse_embedded_icmp_error_drops_corrupted_checksum_not_leaked_20316() {
+    use crate::afxdp::poll_descriptor::{
+        EmbeddedIcmpArrival, EmbeddedIcmpReversal, try_reverse_embedded_icmp_error,
+    };
+    use crate::afxdp::types::WorkerContext;
+    use std::sync::atomic::AtomicU32;
+
+    let client4 = Ipv4Addr::new(10, 0, 61, 102);
+    let snat4 = Ipv4Addr::new(203, 0, 113, 10);
+    let router4 = Ipv4Addr::new(198, 51, 100, 1);
+    let server4 = Ipv4Addr::new(198, 51, 100, 99);
+
+    let mut forwarding = ForwardingState::default();
+    let mut sessions = SessionTable::new();
+    let now_ns = 5_000_000_000u64;
+    let fwd_key = SessionKey {
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_UDP,
+        src_ip: IpAddr::V4(client4),
+        dst_ip: IpAddr::V4(server4),
+        src_port: 40001,
+        dst_port: 53,
+        routing_domain: 0,
+        discriminator: crate::session::TunnelDiscriminator::None,
+    };
+    let fwd_decision = SessionDecision {
+        resolution: ForwardingResolution {
+            disposition: ForwardingDisposition::ForwardCandidate,
+            local_ifindex: 0,
+            egress_ifindex: 12,
+            tx_ifindex: 12,
+            tunnel_endpoint_id: 0,
+            next_hop: Some(IpAddr::V4(router4)),
+            neighbor_mac: Some([0xaa; 6]),
+            src_mac: Some([0xbb; 6]),
+            tx_vlan_id: 0,
+            source_ifindex: 0,
+            route_mtu: 0,
+            transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
+        },
+        nat: NatDecision {
+            rewrite_src: Some(IpAddr::V4(snat4)),
+            rewrite_src_port: Some(50001),
+            ..NatDecision::default()
+        },
+        install_table_domain: 0,
+        install_table_check: 0,
+    };
+    let rev_key = SessionKey {
+        addr_family: libc::AF_INET as u8,
+        protocol: PROTO_UDP,
+        src_ip: IpAddr::V4(server4),
+        dst_ip: IpAddr::V4(snat4),
+        src_port: 53,
+        dst_port: 50001,
+        routing_domain: 0,
+        discriminator: crate::session::TunnelDiscriminator::None,
+    };
+    let rev_decision = SessionDecision {
+        resolution: ForwardingResolution {
+            disposition: ForwardingDisposition::ForwardCandidate,
+            local_ifindex: 0,
+            egress_ifindex: 11,
+            tx_ifindex: 11,
+            tunnel_endpoint_id: 0,
+            next_hop: Some(IpAddr::V4(client4)),
+            neighbor_mac: Some(TEST_LAN_MAC),
+            src_mac: Some([0x02, 0xbf, 0x72, 0x00, 0x10, 0x01]),
+            tx_vlan_id: 0,
+            source_ifindex: 0,
+            route_mtu: 0,
+            transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
+        },
+        nat: NatDecision {
+            rewrite_dst: Some(IpAddr::V4(client4)),
+            rewrite_dst_port: Some(40001),
+            ..NatDecision::default()
+        },
+        install_table_domain: 0,
+        install_table_check: 0,
+    };
+    let base_meta = crate::session::SessionMetadata {
+        peer_egress_ifindex: None,
+        forward_wire_alias_origin: false,
+        ingress_zone: 1,
+        egress_zone: 2,
+        ingress_zone_check: 0,
+        egress_zone_check: 0,
+        ingress_ifindex: 11,
+        ingress_vlan_id: 0,
+        forward_ingress_vlan_id: None,
+        owner_rg_id: 0,
+        fabric_ingress: false,
+        is_reverse: false,
+        nat64_reverse: None,
+        log_session_init: false,
+        log_session_close: false,
+        policy_id: 1,
+        inactivity_timeout_ns: None,
+        policy_counter_idx: 0,
+        policy_counter: None,
+        nat_scope_ifindex: None,
+    };
+    assert!(sessions.install_with_protocol(fwd_key, fwd_decision, base_meta.clone(), now_ns, PROTO_UDP, 0));
+    let mut rev_meta = base_meta;
+    rev_meta.ingress_zone = 2;
+    rev_meta.egress_zone = 1;
+    rev_meta.is_reverse = true;
+    assert!(sessions.install_with_protocol(rev_key, rev_decision, rev_meta, now_ns, PROTO_UDP, 0));
+
+    // Build a valid ICMPv4 Dest Unreachable / Frag Needed error quoting SNATed UDP flow.
+    let mut quoted = vec![0u8; 28];
+    quoted[0] = 0x45;
+    quoted[2..4].copy_from_slice(&28u16.to_be_bytes());
+    quoted[8] = 64;
+    quoted[9] = PROTO_UDP;
+    quoted[12..16].copy_from_slice(&snat4.octets());
+    quoted[16..20].copy_from_slice(&server4.octets());
+    let qsum = checksum16(&quoted[..20]);
+    quoted[10..12].copy_from_slice(&qsum.to_be_bytes());
+    quoted[20..22].copy_from_slice(&50001u16.to_be_bytes());
+    quoted[22..24].copy_from_slice(&53u16.to_be_bytes());
+    quoted[24..26].copy_from_slice(&8u16.to_be_bytes());
+
+    let total_len = 20 + 8 + quoted.len();
+    let mut ok_frame = vec![0u8; 14 + total_len];
+    ok_frame[0..6].copy_from_slice(&[0xbb; 6]);
+    ok_frame[6..12].copy_from_slice(&[0xaa; 6]);
+    ok_frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    let ip = &mut ok_frame[14..];
+    ip[0] = 0x45;
+    ip[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    ip[8] = 64;
+    ip[9] = crate::ip_proto::PROTO_ICMP;
+    ip[12..16].copy_from_slice(&router4.octets());
+    ip[16..20].copy_from_slice(&snat4.octets());
+    let ip_sum = checksum16(&ip[..20]);
+    ip[10..12].copy_from_slice(&ip_sum.to_be_bytes());
+    ip[20] = 3;
+    ip[21] = 4;
+    ip[26..28].copy_from_slice(&1400u16.to_be_bytes());
+    ip[28..].copy_from_slice(&quoted);
+    let icmp_sum = checksum16(&ip[20..]);
+    ip[22..24].copy_from_slice(&icmp_sum.to_be_bytes());
+
+    forwarding.routes_v4.insert(
+        "inet.0".to_string(),
+        vec![RouteEntryV4::single(
+            crate::prefix::PrefixV4::from_net("10.0.61.0/24".parse().unwrap()),
+            11,
+            0,
+            Some(client4),
+            false,
+            String::new(),
+            0,
+        )],
+    );
+    forwarding.egress.insert(
+        11,
+        EgressInterface {
+            bind_ifindex: 11,
+            vlan_id: 0,
+            mtu: 1500,
+            src_mac: [0x02, 0xbf, 0x72, 0x00, 0x10, 0x01],
+            zone_id: 1,
+            redundancy_group: 0,
+            primary_v4: Some(Ipv4Addr::new(10, 0, 61, 1)),
+            primary_v6: None,
+        },
+    );
+    let bindings = vec![
+        BindingWorker::new_for_mirror_test(0, 0, 12, 0),
+        BindingWorker::new_for_mirror_test(1, 0, 11, 0),
+    ];
+    let ident = bindings[0].identity();
+    let binding_lookup = WorkerBindingLookup::from_bindings(&bindings);
+    let mirror_targets = MirrorTargetMap::default();
+    let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
+    dynamic_neighbors.insert(
+        (11, IpAddr::V4(client4)),
+        NeighborEntry { mac: TEST_LAN_MAC },
+    );
+    let shared_sessions = Arc::new(ShardedSharedSessions::new());
+    let shared_nat = Arc::new(Mutex::new(FastMap::default()));
+    let shared_fwd_wire = Arc::new(Mutex::new(FastMap::default()));
+    let shared_owner_rgs = SharedSessionOwnerRgIndexes::default();
+    let ike_exchanges = Arc::new(crate::afxdp::forwarding::IkeExchangeTable::new());
+    let local_tunnel_deliveries = Arc::new(arc_swap::ArcSwap::from_pointee(BTreeMap::new()));
+    let recent_exceptions = Arc::new(Mutex::new(ExceptionEventRing::new()));
+    let last_resolution = Arc::new(Mutex::new(None));
+    let peer_worker_commands = Vec::new();
+    let rg_epochs = std::array::from_fn(|_| AtomicU32::new(0));
+    let pptp_control = Arc::new(crate::session::pptp_control::PptpControlInbox::default());
+    let ha_state = BTreeMap::new();
+    let worker_ctx = WorkerContext {
+        pptp_control: &pptp_control,
+        ident: &ident,
+        binding_lookup: &binding_lookup,
+        mirror_targets: &mirror_targets,
+        forwarding: &forwarding,
+        ha_state: &ha_state,
+        forwarding_active_rgs: &*crate::afxdp::EMPTY_FWD_ACTIVE_RGS_16217,
+        dynamic_neighbors: &dynamic_neighbors,
+        neighbor_resolver: None,
+        shared_sessions: &shared_sessions,
+        shared_nat_sessions: &shared_nat,
+        shared_forward_wire_sessions: &shared_fwd_wire,
+        shared_owner_rg_indexes: &shared_owner_rgs,
+        ike_exchanges: &ike_exchanges,
+        slow_path: None,
+        event_stream: None,
+        local_tunnel_deliveries: &local_tunnel_deliveries,
+        recent_exceptions: &recent_exceptions,
+        last_resolution: &last_resolution,
+        peer_worker_commands: &peer_worker_commands,
+        worker_commands_by_id: crate::afxdp::empty_worker_commands_by_id(),
+        rg_epochs: &rg_epochs,
+        cold_path_sample_mask: 0xff,
+    };
+
+    let meta = UserspaceDpMeta {
+        ingress_ifindex: 12,
+        addr_family: libc::AF_INET as u8,
+        protocol: crate::ip_proto::PROTO_ICMP,
+        l3_offset: 14,
+        l4_offset: 34,
+        payload_offset: 42,
+        pkt_len: ok_frame.len() as u16,
+        ..Default::default()
+    };
+    let desc = XdpDesc {
+        addr: 0,
+        len: ok_frame.len() as u32,
+        options: 0,
+    };
+
+    // Control: valid checksum queues the reversed ICMP error.
+    let mut scratch = Vec::new();
+    let ok_outcome = try_reverse_embedded_icmp_error(
+        desc,
+        &ok_frame,
+        meta,
+        0,
+        &mut sessions,
+        &worker_ctx,
+        &mut scratch,
+        now_ns + 1,
+        5,
+        None,
+        None,
+        EmbeddedIcmpArrival::default(),
+    );
+    assert!(
+        matches!(ok_outcome, EmbeddedIcmpReversal::Queued { .. }),
+        "valid checksum control must queue (#20316)"
+    );
+    assert_eq!(scratch.len(), 1);
+
+    // Corrupted outer ICMP checksum MUST return Dropped (NOT NotHandled!) and queue nothing.
+    let mut bad_icmp = ok_frame.clone();
+    bad_icmp[14 + 27] ^= 0x04;
+    scratch.clear();
+    let bad_icmp_out = try_reverse_embedded_icmp_error(
+        desc,
+        &bad_icmp,
+        meta,
+        0,
+        &mut sessions,
+        &worker_ctx,
+        &mut scratch,
+        now_ns + 2,
+        5,
+        None,
+        None,
+        EmbeddedIcmpArrival::default(),
+    );
+    assert!(
+        matches!(bad_icmp_out, EmbeddedIcmpReversal::Dropped),
+        "corrupted outer ICMP checksum must return Dropped, not NotHandled (#20316)"
+    );
+    assert!(scratch.is_empty());
+
+    // Corrupted outer IPv4 checksum MUST return Dropped.
+    let mut bad_ip = ok_frame.clone();
+    bad_ip[14 + 10] ^= 0xff;
+    let bad_ip_out = try_reverse_embedded_icmp_error(
+        desc,
+        &bad_ip,
+        meta,
+        0,
+        &mut sessions,
+        &worker_ctx,
+        &mut scratch,
+        now_ns + 3,
+        5,
+        None,
+        None,
+        EmbeddedIcmpArrival::default(),
+    );
+    assert!(matches!(bad_ip_out, EmbeddedIcmpReversal::Dropped));
+    assert!(scratch.is_empty());
 }

@@ -360,6 +360,14 @@ pub(in crate::afxdp) fn try_reverse_embedded_icmp_error(
         sessions.refund_icmp_error_not_delivered(&icmp_match.budget_key, now_ns);
         return EmbeddedIcmpReversal::Dropped;
     }
+    if !crate::afxdp::icmp_embed::inbound_embedded_icmp_checksum_valid(packet_frame, meta) {
+        // #20316: a matched ICMP error with a corrupted outer IPv4, outer ICMP,
+        // or embedded IPv4 checksum MUST be dropped (and its F-077 token
+        // refunded), never returned as `NotHandled` (which would fall through
+        // to flowless L3 forwarding and leak an untranslated error onto WAN).
+        sessions.refund_icmp_error_not_delivered(&icmp_match.budget_key, now_ns);
+        return EmbeddedIcmpReversal::Dropped;
+    }
     let qinq_egress = worker_ctx
         .forwarding
         .parity

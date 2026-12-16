@@ -115,6 +115,15 @@ pub(super) fn try_translate_nat64_icmp_error(
                 sessions.refund_icmp_error_not_delivered(&budget_key, now_ns);
                 return EmbeddedIcmpReversal::Dropped;
             };
+            // #20290: reject corrupted inbound ICMPv4 errors as Dropped (not
+            // NotHandled) so they never leak onto flowless L3 forwarding.
+            if !crate::nat64::inbound_nat64_icmp_error_checksum_valid(
+                packet_frame,
+                meta.addr_family,
+            ) {
+                sessions.refund_icmp_error_not_delivered(&budget_key, now_ns);
+                return EmbeddedIcmpReversal::Dropped;
+            }
             let mut src_v6_octets = [0u8; 16];
             src_v6_octets[..12].copy_from_slice(&orig_dst_v6.octets()[..12]);
             src_v6_octets[12..].copy_from_slice(&router_v4.octets());
@@ -254,6 +263,15 @@ pub(super) fn try_translate_nat64_icmp_error(
                 sessions.refund_icmp_error_not_delivered(&budget_key, now_ns);
                 return EmbeddedIcmpReversal::Dropped;
             };
+            // #20290: reject corrupted inbound ICMPv6 errors as Dropped (not
+            // NotHandled) so they never leak onto flowless L3 forwarding.
+            if !crate::nat64::inbound_nat64_icmp_error_checksum_valid(
+                packet_frame,
+                meta.addr_family,
+            ) {
+                sessions.refund_icmp_error_not_delivered(&budget_key, now_ns);
+                return EmbeddedIcmpReversal::Dropped;
+            }
             // #16053: as the V4ToV6 arm — raw-zone finalize, then
             // owner-RG-gated promotion of the withheld ambiguous claim.
             let raw_arrival_zone = actual_embedded_icmp_ingress_zone(

@@ -629,6 +629,69 @@ pub(super) fn frame_l3_offset(frame: &[u8]) -> Option<usize> {
     crate::afxdp::parse_ethernet_tags_l3_offset(frame)
 }
 
+/// #20290: validate the inbound ICMPv4/ICMPv6 checksum on a NAT64-matched
+/// ICMP error frame before translation so `poll_descriptor/nat64_icmp_error.rs`
+/// can deterministically return `EmbeddedIcmpReversal::Dropped` (refunding the
+/// F-077 budget token) instead of `NotHandled` (which would fall through to
+/// flowless L3 forwarding and leak a corrupted/untranslated error).
+pub(crate) fn inbound_nat64_icmp_error_checksum_valid(frame: &[u8], addr_family: u8) -> bool {
+    let Some(l3) = frame_l3_offset(frame) else {
+        return false;
+    };
+    let Some(packet) = frame.get(l3..) else {
+        return false;
+    };
+    match addr_family as i32 {
+        libc::AF_INET => {
+            if packet.len() < 20 {
+                return false;
+            }
+            let ihl = ((packet[0] & 0x0f) as usize) * 4;
+            if ihl < 20 || packet.len() < ihl + 8 {
+                return false;
+            }
+            let total_len = u16::from_be_bytes([packet[2], packet[3]]) as usize;
+            if total_len < ihl + 8 || total_len > packet.len() {
+                return false;
+            }
+            if packet[9] != PROTO_ICMP {
+                return false;
+            }
+            icmpv4_checksum_valid(&packet[ihl..total_len])
+        }
+        libc::AF_INET6 => {
+            if packet.len() < 48 {
+                return false;
+            }
+            let payload_len = u16::from_be_bytes([packet[4], packet[5]]) as usize;
+            let Some(l4_end) = 40usize.checked_add(payload_len) else {
+                return false;
+            };
+            let Some((l4_offset, l4_protocol)) = ipv6_l4_offset_and_protocol(packet) else {
+                return false;
+            };
+            if l4_protocol != PROTO_ICMPV6 || l4_offset > l4_end {
+                return false;
+            }
+            let Some(l4_payload) = packet.get(l4_offset..l4_end) else {
+                return false;
+            };
+            let (Ok(src_octets), Ok(dst_octets)) = (
+                <[u8; 16]>::try_from(&packet[8..24]),
+                <[u8; 16]>::try_from(&packet[24..40]),
+            ) else {
+                return false;
+            };
+            icmpv6_checksum_valid(
+                Ipv6Addr::from(src_octets),
+                Ipv6Addr::from(dst_octets),
+                l4_payload,
+            )
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn nat64_l2_view_for_test(frame: &[u8]) -> crate::afxdp::L2View {
     crate::afxdp::L2View {

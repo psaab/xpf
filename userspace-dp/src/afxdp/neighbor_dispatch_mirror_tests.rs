@@ -1780,3 +1780,122 @@
             "#19537: evicted prepared frame must be recycled to pending_fill_frames"
         );
     }
+
+    #[test]
+    fn retry_pending_neigh_qinq_egress_emits_22b_and_commits_mirror_20191() {
+        let mut bindings = vec![
+            BindingWorker::new_for_mirror_test(0, 0, 11, 0),
+            BindingWorker::new_for_mirror_test(1, 0, 22, 0),
+            BindingWorker::new_for_mirror_test(2, 0, 33, 0),
+        ];
+        let original_frame = build_ipv4_test_packet(0);
+        // SAFETY: single-threaded test over a newly created UMEM allocation.
+        unsafe {
+            bindings[0]
+                .umem
+                .area()
+                .slice_mut_unchecked(0, original_frame.len())
+        }
+        .expect("ingress frame")
+        .copy_from_slice(&original_frame);
+
+        let next_hop = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let meta = pending_neighbor_meta(original_frame.len());
+        push_pending(
+            &mut bindings[0],
+            PendingNeighPacket {
+                addr: 0,
+                desc: XdpDesc {
+                    addr: 0,
+                    len: original_frame.len() as u32,
+                    options: 0,
+                },
+                meta,
+                fabric_ingress_zone: None,
+                decision: resolved_neighbor_decision(next_hop),
+                flow_key: Some(test_session_key(12345, 443)),
+                queued_ns: 0,
+                probe_attempts: 0,
+                dpi_app_id: 0,
+            },
+        );
+
+        let mut forwarding = ForwardingState::default();
+        forwarding.neighbors.insert(
+            (80, next_hop),
+            NeighborEntry {
+                mac: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
+            },
+        );
+        forwarding.parity.qinq_egress.insert(
+            80,
+            crate::afxdp::types::QinqEgressTag {
+                outer_tpid: 0x88a8,
+                outer_vlan_id: 100,
+                inner_vlan_id: 200,
+            },
+        );
+        forwarding.mirror_configs.insert(
+            11,
+            MirrorRuntimeConfig {
+                output_ifindex: 33,
+                rate: 2,
+            },
+        );
+
+        let lookup = WorkerBindingLookup::from_bindings(&bindings);
+        let mirror_targets = MirrorTargetMap::default();
+        let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
+        let mut shared_recycles = Vec::new();
+        let area = bindings[0].umem.area() as *const MmapArea;
+        let (left, rest) = bindings.split_at_mut(0);
+        let (binding, right) = rest.split_first_mut().expect("ingress binding");
+        let recent_exceptions = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::afxdp::ExceptionEventRing::new(),
+        ));
+        let mut retry_dbg = crate::afxdp::DebugPollCounters::default();
+        let mut counters = BatchCounters::default();
+        retry_pending_neigh(
+            binding,
+            left,
+            0,
+            right,
+            &lookup,
+            &mirror_targets,
+            &forwarding,
+            &dynamic_neighbors,
+            None,
+            1,
+            // SAFETY: single-threaded test; `area` outlives this call.
+            unsafe { &*area },
+            &mut shared_recycles,
+            None,
+            &mut counters,
+            &recent_exceptions,
+            &mut retry_dbg,
+        );
+
+        assert!(binding.pending_neigh.is_empty());
+        assert!(counters.touched);
+        assert_eq!(retry_dbg.enqueue_ok, 1);
+        assert_eq!(retry_dbg.enqueue_copy, 1);
+        assert_eq!(right[0].tx_counters.pending_copy_tx_packets, 1);
+        let tx = right[0]
+            .tx_pipeline
+            .pending_tx_local
+            .front()
+            .expect("QinQ deferred retry must enqueue copy TX request (#20191)");
+        assert_eq!(
+            &tx.bytes[12..22],
+            &[0x88, 0xa8, 0x00, 0x64, 0x81, 0x00, 0x00, 0xc8, 0x08, 0x00],
+            "QinQ deferred retry must emit 22-byte S-TAG + C-TAG header (#20191)"
+        );
+        assert_eq!(tx.bytes[22] >> 4, 4);
+        assert_eq!(
+            binding.mirror_sample_counter, 1,
+            "QinQ deferred retry must commit staged mirror clone (#20191)"
+        );
+        assert_eq!(binding.live.mirrored_packets.load(Ordering::Relaxed), 1);
+        assert_eq!(right[1].tx_pipeline.pending_tx_prepared.len(), 1);
+        assert!(binding.tx_pipeline.pending_fill_frames.contains(&0));
+    }

@@ -55,6 +55,7 @@ use super::*;
 use crate::session::TunnelDiscriminator;
 
 mod builders;
+pub(in crate::afxdp) use self::builders::inbound_embedded_icmp_checksum_valid;
 mod nat64_match;
 mod nat_match_v4;
 mod nat_match_v6;

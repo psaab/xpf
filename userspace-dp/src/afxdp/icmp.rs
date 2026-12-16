@@ -325,6 +325,13 @@ pub(super) fn build_local_time_exceeded_request(
     } else {
         ingress_ident.ifindex
     };
+    // #20158: for IRB ingress, `build_local_time_exceeded_request` returns a
+    // `PendingForwardRequest` with `egress_ifindex = irb_ifx`, which
+    // `enqueue_pending_forwards` routes into `dispatch_l3_to_bvi_forward` ->
+    // `prepare_egress_member` -> `rewrite_l2_vlan`. Keep the prebuilt IRB frame
+    // untagged (`apply_bvi_vlan = false`) so `L2VlanRewriteAction::Push(vid)`
+    // never double-tags it and `Pop`/`Swap`/`MatchMemberVlan` + `capture_bvi_out`
+    // behave identically to routed L3->BVI frames (`l2_bridge.rs:382`).
     let prebuilt_frame = match meta.addr_family as i32 {
         libc::AF_INET => build_local_icmp_error_v4_with_phys(
             frame,
@@ -334,6 +341,7 @@ pub(super) fn build_local_time_exceeded_request(
             forwarding,
             11,
             0,
+            false,
         ),
         libc::AF_INET6 => build_local_icmp_error_v6_with_phys(
             frame,
@@ -343,6 +351,7 @@ pub(super) fn build_local_time_exceeded_request(
             forwarding,
             3,
             0,
+            false,
         ),
         _ => return None,
     }?;
@@ -552,9 +561,11 @@ pub(super) fn build_local_time_exceeded_request(
             next_hop: None,
             neighbor_mac: None,
             src_mac: Some(egress.src_mac),
-            tx_vlan_id: bvi_reply
-                .map(|(_, vid)| vid)
-                .unwrap_or_else(|| forwarding.egress_tx_vlan_id(logical_ingress)),
+            tx_vlan_id: if bvi_reply.is_some() {
+                0
+            } else {
+                forwarding.egress_tx_vlan_id(logical_ingress)
+            },
             source_ifindex: 0,
             route_mtu: 0,
             transport_route_mtu: 0,
@@ -646,6 +657,37 @@ pub(in crate::afxdp) fn resolve_generated_reply_logical_ingress(
     .unwrap_or(physical_ifindex)
 }
 
+/// Compute the wire VLAN tag a bridge member emits for an untagged L3 reply
+/// (mirroring `l2::forward::prepare_egress_member` + `l2::vlan::rewrite_l2_vlan`,
+/// #20158). Honors explicit `Pop`/`Push`/`Swap`/`Preserve` actions as well as
+/// `MatchMemberVlan` with `effective_member_egress_vlan` and trunk
+/// (`member.vlan_id == 0`) fallback via FDB-learned `fib_vlan_id` / `bd.vlan_ids`.
+#[inline]
+fn bvi_member_reply_wire_vlan(
+    bd: &crate::l2::BridgeDomainRuntime,
+    member: &crate::l2::L2MemberRuntime,
+    fib_vlan_id: u16,
+) -> u16 {
+    match member.egress_vlan_rewrite {
+        crate::l2::L2VlanRewriteAction::Pop | crate::l2::L2VlanRewriteAction::Preserve => 0,
+        crate::l2::L2VlanRewriteAction::Push(vid) | crate::l2::L2VlanRewriteAction::Swap(vid) => {
+            vid
+        }
+        crate::l2::L2VlanRewriteAction::MatchMemberVlan => {
+            let base_vid = if member.vlan_id > 0 {
+                member.vlan_id
+            } else if fib_vlan_id > 0 {
+                fib_vlan_id
+            } else if bd.vlan_ids.len() == 1 {
+                bd.vlan_ids[0]
+            } else {
+                0
+            };
+            crate::l2::vlan::effective_member_egress_vlan(base_vid, member.native_vlan_id)
+        }
+    }
+}
+
 /// #20158: for an IRB/BVI-terminated trigger, resolve `(tx_bind_ifindex, vlan_id)`
 /// on the originating bridge-domain member so generated ICMP errors and TCP RSTs
 /// leave tagged on the member port instead of untagged on the physical parent.
@@ -664,10 +706,9 @@ pub(in crate::afxdp) fn resolve_bvi_reply_member(
             .iter()
             .find(|m| m.bind_ifindex == bind_ifindex && (m.vlan_id == vlan_id || vlan_id == 0))
             .or_else(|| bd.members.iter().find(|m| m.bind_ifindex == bind_ifindex));
-        let wire_vid = if vlan_id == 0 || member.is_some_and(|m| m.native_vlan_id == vlan_id) {
-            0
-        } else {
-            vlan_id
+        let wire_vid = match member {
+            Some(m) => bvi_member_reply_wire_vlan(bd, m, vlan_id),
+            None => vlan_id,
         };
         let tx_if = if bind_ifindex > 0 {
             bind_ifindex
@@ -677,18 +718,7 @@ pub(in crate::afxdp) fn resolve_bvi_reply_member(
         return Some((tx_if, wire_vid));
     }
     if let Some(member) = bd.members.iter().find(|m| m.bind_ifindex == physical_ifindex) {
-        let vid = if member.vlan_id > 0 {
-            member.vlan_id
-        } else if bd.vlan_ids.len() == 1 {
-            bd.vlan_ids[0]
-        } else {
-            0
-        };
-        let wire_vid = if vid > 0 && vid != member.native_vlan_id {
-            vid
-        } else {
-            0
-        };
+        let wire_vid = bvi_member_reply_wire_vlan(bd, member, 0);
         return Some((member.bind_ifindex, wire_vid));
     }
     Some((physical_ifindex, 0))
@@ -736,11 +766,17 @@ pub(super) fn write_reflected_eth_header(
     ingress_tag: TxVlanTag,
     ingress_qinq: Option<crate::afxdp::types::QinqEgressTag>,
     ether_type: u16,
+    apply_bvi_vlan: bool,
 ) -> Option<()> {
     if let Some((_, bvi_vid)) =
         resolve_bvi_reply_member(forwarding, ingress_ifindex, physical_ifindex, dst_mac)
     {
-        write_eth_header_tagged(out, dst_mac, src_mac, TxVlanTag::from(bvi_vid), ether_type);
+        let tag = if apply_bvi_vlan {
+            TxVlanTag::from(bvi_vid)
+        } else {
+            TxVlanTag::NONE
+        };
+        write_eth_header_tagged(out, dst_mac, src_mac, tag, ether_type);
         return Some(());
     }
     if !forwarding
@@ -817,9 +853,11 @@ pub(super) fn build_local_icmp_error_v4(
         forwarding,
         icmp_type,
         icmp_code,
+        true,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_local_icmp_error_v4_with_phys(
     frame: &[u8],
     meta: UserspaceDpMeta,
@@ -828,6 +866,7 @@ pub(super) fn build_local_icmp_error_v4_with_phys(
     forwarding: &ForwardingState,
     icmp_type: u8,
     icmp_code: u8,
+    apply_bvi_vlan: bool,
 ) -> Option<Vec<u8>> {
     // #14642: never reflect a tunnel-decap synthetic zero-MAC header.
     if meta.meta_flags & TUNNEL_DECAP_INGRESS_FLAG != 0 {
@@ -876,6 +915,7 @@ pub(super) fn build_local_icmp_error_v4_with_phys(
         ingress_tag,
         ingress_qinq,
         0x0800,
+        apply_bvi_vlan,
     )?;
     // #1440: consolidated IPv4 outer builder. Sets DF=1 + computes
     // header checksum. Wire-byte change vs previous open-code:
@@ -937,9 +977,11 @@ pub(super) fn build_local_icmp_error_v6(
         forwarding,
         icmp_type,
         icmp_code,
+        true,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_local_icmp_error_v6_with_phys(
     frame: &[u8],
     meta: UserspaceDpMeta,
@@ -948,6 +990,7 @@ pub(super) fn build_local_icmp_error_v6_with_phys(
     forwarding: &ForwardingState,
     icmp_type: u8,
     icmp_code: u8,
+    apply_bvi_vlan: bool,
 ) -> Option<Vec<u8>> {
     // #14642: never reflect a tunnel-decap synthetic zero-MAC header.
     if meta.meta_flags & TUNNEL_DECAP_INGRESS_FLAG != 0 {
@@ -996,6 +1039,7 @@ pub(super) fn build_local_icmp_error_v6_with_phys(
         ingress_tag,
         ingress_qinq,
         0x86dd,
+        apply_bvi_vlan,
     )?;
     // #1440: consolidated IPv6 outer builder.
     let ip_start = out.len();
@@ -1106,6 +1150,7 @@ pub(in crate::afxdp) fn build_reject_icmp_unreachable_with_phys(
             forwarding,
             3,
             reject_message.v4_code,
+            true,
         ),
         // ICMPv6 Destination Unreachable (type 1). Most RFC 792 codes have no
         // ICMPv6 counterpart and deliberately resolve to 1 rather than an
@@ -1118,6 +1163,7 @@ pub(in crate::afxdp) fn build_reject_icmp_unreachable_with_phys(
             forwarding,
             1,
             reject_message.v6_code,
+            true,
         ),
         _ => None,
     }

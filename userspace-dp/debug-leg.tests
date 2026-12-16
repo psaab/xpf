@@ -987,6 +987,7 @@ xpf-userspace-dp	afxdp::frame::wg::tests::wg_encap_builds_when_zeroed_decision_h
 xpf-userspace-dp	afxdp::frame::wg::tests::wg_encap_dynamic_only_neighbor_resolves_outer_dst_mac_14657
 xpf-userspace-dp	afxdp::frame::wg::tests::wg_encap_dynamic_only_neighbor_via_forwarded_builder_14657
 xpf-userspace-dp	afxdp::frame::wg::tests::wg_encap_dynamic_only_neighbor_via_nat64_builder_14657
+xpf-userspace-dp	afxdp::frame::wg::tests::wg_encap_frame_emits_22b_qinq_underlay_header_20191
 xpf-userspace-dp	afxdp::frame::wg::tests::wg_encap_frame_falls_back_to_egress_primary_when_source_unspecified_or_cross_family_19237
 xpf-userspace-dp	afxdp::frame::wg::tests::wg_encap_frame_resolves_outer_route_once_v4
 xpf-userspace-dp	afxdp::frame::wg::tests::wg_encap_frame_sources_outer_from_physical_wan_primary_v4
@@ -1194,6 +1195,7 @@ xpf-userspace-dp	afxdp::ha::tests::upsert_synced_session_rolls_back_source_nat_w
 xpf-userspace-dp	afxdp::ha::tests::upsert_synced_session_skips_pre_publish_reserve_with_no_workers_6600
 xpf-userspace-dp	afxdp::icmp::tests::native_vlan_reflected_error_untags_but_other_egress_reflects_priority_13979
 xpf-userspace-dp	afxdp::icmp::tests_irb_qinq_20158_20191::qinq_local_icmp_te_ptb_and_nat64_emit_stacked_22b_header_20191
+xpf-userspace-dp	afxdp::icmp::tests_irb_qinq_20158_20191::try_reverse_embedded_icmp_error_drops_corrupted_checksum_not_leaked_20316
 xpf-userspace-dp	afxdp::icmp_embed::parse::embedded_discriminator_wiring_9031_tests::no_same_family_embedded_key_defaults_its_discriminator_9031
 xpf-userspace-dp	afxdp::icmp_embed::parse::embedded_gre_discriminator_9031_tests::a_checksummed_quote_reads_the_key_past_the_checksum_9031
 xpf-userspace-dp	afxdp::icmp_embed::parse::embedded_gre_discriminator_9031_tests::a_key_in_slack_past_the_declared_quote_is_not_read_9031
@@ -1342,6 +1344,7 @@ xpf-userspace-dp	afxdp::poll_descriptor::interface_nat_host_reply_19214_tests::i
 xpf-userspace-dp	afxdp::poll_descriptor::interface_nat_host_reply_19214_tests::junos_host_deny_reject_and_permit_counter_parity_19214
 xpf-userspace-dp	afxdp::poll_descriptor::interface_nat_host_reply_19214_tests::predicate_negative_invariants_non_ifnat_proto_vrf_ambiguous_tunnel_19214
 xpf-userspace-dp	afxdp::poll_descriptor::miss_local_policer_15949_tests::snat_excluded_local_target_still_meters_15949
+xpf-userspace-dp	afxdp::poll_descriptor::nat64_icmp_error::first_frag_19441_tests::poll_nat64_icmp_error_drops_corrupted_checksum_and_emits_qinq_20290_20191
 xpf-userspace-dp	afxdp::poll_descriptor::nat64_icmp_error::first_frag_19441_tests::poll_nat64_icmp_error_quoted_first_frag_v4_to_v6_oversized_1280_19441
 xpf-userspace-dp	afxdp::poll_descriptor::nat64_icmp_error::first_frag_19441_tests::poll_nat64_icmp_error_quoted_first_frag_v4_to_v6_untagged_and_vlan_19441
 xpf-userspace-dp	afxdp::poll_descriptor::persistent_inbound_hold_16619_tests::acquire_persistent_inbound_hold_with_snat_takes_hold_16619
@@ -3277,6 +3280,7 @@ xpf-userspace-dp	nat64::tests::write_v4_to_v6_into_writes_caller_buffer_without_
 xpf-userspace-dp	nat64::tests::write_v6_to_v4_into_byte_identical_to_vec_translator
 xpf-userspace-dp	nat64::tests::write_v6_to_v4_into_writes_caller_buffer_without_realloc
 xpf-userspace-dp	nat64::tests_20224_20290_20291_20440::corrupted_icmp_rejected_both_directions_valid_preserved_20290
+xpf-userspace-dp	nat64::tests_20224_20290_20291_20440::deterministic_nat64_state_reseed_reports_real_bib_drops_and_invalid_20440
 xpf-userspace-dp	nat64::tests_20224_20290_20291_20440::deterministic_pool_change_report_names_nat64_bibs_and_invalid_count_20440
 xpf-userspace-dp	nat64::tests_20224_20290_20291_20440::protocol_unreachable_emits_ipv6_next_header_pointer_6_20291
 xpf-userspace-dp	nat64::tests_20224_20290_20291_20440::qinq_ingress_frames_translate_at_offset_22_both_directions_20224

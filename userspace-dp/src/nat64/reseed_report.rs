@@ -11,31 +11,22 @@
 
 use crate::nat::ReseedOutcome;
 
-/// Format the NAT64 dropped-binding warning when a pool change drops
-/// deterministic BIBs (or persistent bindings), or `None` when none dropped.
+/// Format the NAT64 dropped-binding warning when a deterministic pool change
+/// drops deterministic BIBs, or `None` when none dropped.
 pub(crate) fn nat64_dropped_binding_note(
     rule_name: &str,
-    is_deterministic: bool,
     outcome: &ReseedOutcome,
 ) -> Option<String> {
     if outcome.dropped_persistent_on_retained == 0 && outcome.dropped_persistent_on_removed == 0 {
         return None;
     }
-    if is_deterministic {
-        Some(format!(
-            "xpf nat64: deterministic pool for rule {rule_name:?} changed: DROPPED {} \
-             deterministic BIB(s) on RETAINED addresses and {} on removed addresses — \
-             invalidated deterministic NAT64 bindings are torn down and re-evaluated \
-             on the next packet (#20440)",
-            outcome.dropped_persistent_on_retained, outcome.dropped_persistent_on_removed,
-        ))
-    } else {
-        Some(format!(
-            "xpf nat64: pool for rule {rule_name:?} changed: DROPPED {} persistent \
-             binding(s) on RETAINED addresses and {} on removed addresses (#7560/#20440)",
-            outcome.dropped_persistent_on_retained, outcome.dropped_persistent_on_removed,
-        ))
-    }
+    Some(format!(
+        "xpf nat64: deterministic pool for rule {rule_name:?} changed: DROPPED {} \
+         deterministic BIB(s) on RETAINED addresses and {} on removed addresses — \
+         invalidated deterministic NAT64 bindings are torn down and re-evaluated \
+         on the next packet (#20440)",
+        outcome.dropped_persistent_on_retained, outcome.dropped_persistent_on_removed,
+    ))
 }
 
 /// Format the NAT64 `#6765` pool-change carry/skip summary, including
@@ -92,7 +83,7 @@ pub(super) fn report_nat64_pool_change(
         || outcome.reseeded_deterministic > 0
         || outcome.skipped_deterministic_invalid > 0
     {
-        if let Some(note) = nat64_dropped_binding_note(rule_name, true, outcome) {
+        if let Some(note) = nat64_dropped_binding_note(rule_name, outcome) {
             eprintln!("{note}");
         }
     } else {

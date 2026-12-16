@@ -62,6 +62,58 @@ fn inbound_icmp_error_v6_checksum_valid(payload: &[u8], icmp_offset: usize) -> b
     ) == 0
 }
 
+/// #20316: validate inbound outer/embedded checksums on a frame before
+/// same-family embedded-ICMP reversal so `poll_descriptor/embedded_icmp.rs`
+/// can deterministically return `EmbeddedIcmpReversal::Dropped` (never
+/// `NotHandled`, which would fall through to flowless L3 forwarding and leak
+/// an untranslated private-IP error onto WAN).
+pub(in crate::afxdp) fn inbound_embedded_icmp_checksum_valid(
+    frame: &[u8],
+    meta: UserspaceDpMeta,
+) -> bool {
+    let l3 = meta.l3_offset as usize;
+    let Some(packet) = frame.get(l3..) else {
+        return false;
+    };
+    match meta.addr_family as i32 {
+        libc::AF_INET => {
+            if packet.len() < 20 {
+                return false;
+            }
+            let ihl = ((packet[0] & 0x0f) as usize) * 4;
+            if ihl < 20 || packet.len() < ihl + 8 {
+                return false;
+            }
+            let total_len = u16::from_be_bytes([packet[2], packet[3]]) as usize;
+            let payload = if total_len >= ihl && total_len <= packet.len() {
+                &packet[..total_len]
+            } else {
+                packet
+            };
+            inbound_icmp_error_v4_checksums_valid(payload, ihl)
+        }
+        libc::AF_INET6 => {
+            if packet.len() < 48 {
+                return false;
+            }
+            let payload_len = u16::from_be_bytes([packet[4], packet[5]]) as usize;
+            let total_len = 40usize.saturating_add(payload_len);
+            let payload = if total_len <= packet.len() {
+                &packet[..total_len]
+            } else {
+                packet
+            };
+            let Some(pre_icmp_offset) =
+                v6_rel_l4_offset(payload, meta.l3_offset, meta.l4_offset, meta.addr_family)
+            else {
+                return false;
+            };
+            inbound_icmp_error_v6_checksum_valid(payload, pre_icmp_offset)
+        }
+        _ => false,
+    }
+}
+
 /// Rewrite an IPv4 ICMP error packet so it appears to originate from
 /// (and be addressed to) the original pre-NAT client. Mirrors
 /// `icmp_embed.rs:531-643` literally.

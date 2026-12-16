@@ -267,7 +267,7 @@ fn deterministic_pool_change_report_names_nat64_bibs_and_invalid_count_20440() {
         dropped_persistent_on_removed: 1,
     };
 
-    let note = nat64_dropped_binding_note("nat64-det-rule", true, &outcome)
+    let note = nat64_dropped_binding_note("nat64-det-rule", &outcome)
         .expect("deterministic BIB drops must emit NAT64 note (#20440)");
     assert!(note.contains("xpf nat64:"), "got: {note}");
     assert!(note.contains("nat64-det-rule"), "got: {note}");
@@ -286,6 +286,77 @@ fn deterministic_pool_change_report_names_nat64_bibs_and_invalid_count_20440() {
     assert!(summary.contains("2 deterministic invalid"), "got: {summary}");
 
     // Silent when nothing dropped or carried.
-    assert!(nat64_dropped_binding_note("nat64-det-rule", true, &ReseedOutcome::default()).is_none());
+    assert!(nat64_dropped_binding_note("nat64-det-rule", &ReseedOutcome::default()).is_none());
     assert!(nat64_pool_change_summary("nat64-det-rule", 4, true, &ReseedOutcome::default()).is_none());
+}
+
+#[test]
+fn deterministic_nat64_state_reseed_reports_real_bib_drops_and_invalid_20440() {
+    let snap_pool = |pool: &[&str], block_size: u16, blocks_per_ip: u16| NAT64RuleSnapshot {
+        name: "napt64-det-20440".to_string(),
+        prefix: "64:ff9b::/96".to_string(),
+        pool_addresses: pool.iter().map(|s| s.to_string()).collect(),
+        deterministic_block_size: block_size,
+        deterministic_blocks_per_ip: blocks_per_ip,
+        deterministic_host_prefix_len: 32,
+        deterministic_host_base_v6: "2001:db8::".to_string(),
+        ..Default::default()
+    };
+
+    // Initial pool [A, B] with block_size=32, blocks_per_ip=2016.
+    // Allocate a real deterministic BIB on A (sub0) and another on B (sub_b).
+    let state1 = Nat64State::from_snapshots(&[snap_pool(&["198.51.100.1", "198.51.100.2"], 32, 2016)]);
+    let dst = Ipv4Addr::new(8, 8, 8, 8);
+    let sub0: Ipv6Addr = "2001:db8:0:5::".parse().unwrap();
+    let sub_b: Ipv6Addr = "2001:db8:0:7e5::".parse().unwrap();
+    let _ = state1
+        .allocate_source(0, PROTO_TCP, sub0, dst, 40001, 443, 1_000_000_000)
+        .expect("sub0 deterministic BIB on pool A");
+    let _ = state1
+        .allocate_source(0, PROTO_TCP, sub_b, dst, 40001, 443, 1_000_000_000)
+        .expect("sub_b deterministic BIB on pool B");
+
+    // Edit geometry: shrink to [A] AND change block_size 32 -> 64 (blocks_per_ip 1008)
+    // so sub0's existing block on retained address A becomes deterministic-invalid
+    // AND sub_b's BIB on removed address B is dropped!
+    let new_snap = snap_pool(&["198.51.100.1"], 64, 1008);
+    let state2 = Nat64State::from_snapshots_with_previous(
+        &[new_snap.clone()],
+        Some(&state1),
+        2,
+        2_000_000_000,
+    );
+    assert_eq!(state2.prefixes[0].port_allocator.live_flow_count(), 0);
+
+    // Also run the exact allocator reseed directly to capture and assert the real ReseedOutcome.
+    let fresh_state = Nat64State::from_snapshots(&[new_snap]);
+    let prev = &state1.prefixes[0];
+    let next = &fresh_state.prefixes[0];
+    let map = crate::nat::retained_pool_index_map_v4(&prev.pool_v4, &next.pool_v4);
+    let new_params = next.deterministic_v6.expect("new deterministic params");
+    let real_outcome = next.port_allocator.reseed_retained_deterministic_v6_from(
+        &prev.port_allocator,
+        &map,
+        &next.pool_v4,
+        new_params,
+        2_000_000_000,
+    );
+    assert!(
+        real_outcome.skipped_deterministic_invalid >= 1,
+        "geometry edit on retained address must record skipped_deterministic_invalid: {real_outcome:?}"
+    );
+    assert!(
+        real_outcome.dropped_persistent_on_retained >= 1
+            || real_outcome.dropped_persistent_on_removed >= 1,
+        "geometry edit + shrink must record dropped deterministic BIBs: {real_outcome:?}"
+    );
+    let note = nat64_dropped_binding_note("napt64-det-20440", &real_outcome)
+        .expect("real deterministic reseed must produce NAT64 BIB drop note");
+    assert!(note.contains("xpf nat64: deterministic pool for rule \"napt64-det-20440\""));
+    assert!(note.contains("deterministic BIB(s)"));
+    assert!(!note.contains("source-nat pool"));
+    let summary = nat64_pool_change_summary("napt64-det-20440", map.len(), true, &real_outcome)
+        .expect("real deterministic reseed must produce summary");
+    assert!(summary.contains("napt64-det-20440"));
+    assert!(summary.contains(&format!("{} deterministic invalid", real_outcome.skipped_deterministic_invalid)));
 }
