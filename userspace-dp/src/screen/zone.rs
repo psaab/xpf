@@ -86,13 +86,14 @@ pub(super) struct ZoneScreenState {
     icmp_counter: TokenBucket,
     /// #4112 SECONDARY per-zone UDP flood ceiling (`TokenBucket` shaper).
     udp_counter: TokenBucket,
-    /// #14635 PRIMARY per-(dst,port) count-all attack/alarm sketch.
-    syn_attack_sketch: SynRateSketch<RateCounter>,
-    /// #14635 PRIMARY per-(dst,port) cookie-OFF token-bucket drop sketch.
-    syn_off_attack_sketch: SynRateSketch<TokenBucket>,
-    /// #14635 SECONDARY zone-wide ceilings (8x threshold), count only
+    /// #14635/#20282 PRIMARY per-(dst,port) count-all attack/alarm sketch.
+    /// `Some` iff `syn_flood_threshold > 0 && (syn_cookie || syn_flood_alarm_threshold > 0)`.
+    pub(super) syn_attack_sketch: Option<SynRateSketch<RateCounter>>,
+    /// #14635/#20282 PRIMARY per-(dst,port) cookie-OFF token-bucket drop sketch.
+    /// `Some` iff `syn_flood_threshold > 0 && !syn_cookie`.
+    pub(super) syn_off_attack_sketch: Option<SynRateSketch<TokenBucket>>,
+    /// #14635 SECONDARY zone-wide ceiling (8x threshold), counts only
     /// per-dst admitted packets.
-    syn_zone_counter: RateCounter,
     syn_zone_off_bucket: TokenBucket,
     /// #4112/#5805 per-DESTINATION-IP ICMP flood sketch (PRIMARY cap). `Some`
     /// iff `icmp_flood_threshold > 0`. Monotonic-ns `TokenBucket` cells.
@@ -201,6 +202,11 @@ impl ZoneScreenState {
     /// alarm-last `u64::MAX`). `Some ⟺ threshold configured` is the invariant.
     /// `zone` is the zone's name; its SYN-cookie tag is derived from it here.
     pub(super) fn from_profile(zone: &str, profile: ScreenProfile) -> Self {
+        let syn_attack_sketch = (profile.syn_flood_threshold > 0
+            && (profile.syn_cookie || profile.syn_flood_alarm_threshold > 0))
+            .then(SynRateSketch::for_syn_dst_port);
+        let syn_off_attack_sketch = (profile.syn_flood_threshold > 0 && !profile.syn_cookie)
+            .then(SynRateSketch::for_syn_dst_port_token);
         let icmp_dst_sketch =
             (profile.icmp_flood_threshold > 0).then(SynRateSketch::for_flood_dst);
         let udp_dst_sketch =
@@ -221,9 +227,8 @@ impl ZoneScreenState {
             profile,
             icmp_counter: TokenBucket::default(),
             udp_counter: TokenBucket::default(),
-            syn_attack_sketch: SynRateSketch::for_syn_dst_port(),
-            syn_off_attack_sketch: SynRateSketch::for_syn_dst_port_token(),
-            syn_zone_counter: RateCounter::default(),
+            syn_attack_sketch,
+            syn_off_attack_sketch,
             syn_zone_off_bucket: TokenBucket::default(),
             icmp_dst_sketch,
             udp_dst_sketch,
@@ -297,6 +302,17 @@ impl ZoneScreenState {
     /// invalidates the validated-client cache via
     /// `syn_cookie_profile_signature`.
     pub(super) fn reconcile_substate(&mut self, activation_slice_changed: bool) {
+        reconcile_flood_sketch(
+            &mut self.syn_attack_sketch,
+            self.profile.syn_flood_threshold > 0
+                && (self.profile.syn_cookie || self.profile.syn_flood_alarm_threshold > 0),
+            SynRateSketch::for_syn_dst_port,
+        );
+        reconcile_flood_sketch(
+            &mut self.syn_off_attack_sketch,
+            self.profile.syn_flood_threshold > 0 && !self.profile.syn_cookie,
+            SynRateSketch::for_syn_dst_port_token,
+        );
         reconcile_flood_sketch(
             &mut self.icmp_dst_sketch,
             self.profile.icmp_flood_threshold > 0,
@@ -554,13 +570,16 @@ impl ZoneScreenState {
         } else {
             u32::MAX
         };
-        let (over_attack, over_alarm) = self.syn_attack_sketch.increment_ip_port_and_classify(
-            &pkt.dst_ip,
-            pkt.dst_port,
-            now_secs,
-            syn_flood_threshold,
-            alarm_arg,
-        );
+        let (over_attack, over_alarm) =
+            self.syn_attack_sketch.as_mut().map_or((false, false), |sketch| {
+                sketch.increment_ip_port_and_classify(
+                    &pkt.dst_ip,
+                    pkt.dst_port,
+                    now_secs,
+                    syn_flood_threshold,
+                    alarm_arg,
+                )
+            });
         let dst_key = (pkt.dst_ip, pkt.dst_port);
         if syn_dst_threshold > 0
             && let Some(sketch) = self.syn_dst_sketch.as_mut()
@@ -595,12 +614,14 @@ impl ZoneScreenState {
                 return SynFloodGate::MintChallenge;
             }
         } else {
-            let per_dst_over = self.syn_off_attack_sketch.increment_ip_port_token(
-                &pkt.dst_ip,
-                pkt.dst_port,
-                now_ns,
-                syn_flood_threshold,
-            );
+            let per_dst_over = self.syn_off_attack_sketch.as_mut().is_some_and(|sketch| {
+                sketch.increment_ip_port_token(
+                    &pkt.dst_ip,
+                    pkt.dst_port,
+                    now_ns,
+                    syn_flood_threshold,
+                )
+            });
             if per_dst_over {
                 return SynFloodGate::DropAggregate;
             }
@@ -610,9 +631,6 @@ impl ZoneScreenState {
             ) {
                 return SynFloodGate::DropAggregate;
             }
-            let _ = self
-                .syn_zone_counter
-                .increment_and_classify(now_secs, u32::MAX, u32::MAX);
         }
         // Alarm band: per (dst,port) in enforce mode. The pre-#14635 zone-wide
         // <=1/sec audit cadence is preserved only in alarm-without-drop mode,

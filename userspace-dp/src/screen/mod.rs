@@ -1887,3 +1887,6 @@ mod tests_19242_syn_flood_gate;
 #[cfg(test)]
 #[path = "tests_19241_syncookie_shared_whitelist.rs"]
 mod tests_19241_syncookie_shared_whitelist;
+#[cfg(test)]
+#[path = "tests_20282_syn_sketch_alloc.rs"]
+mod tests_20282_syn_sketch_alloc;
