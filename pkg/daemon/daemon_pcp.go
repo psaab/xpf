@@ -1150,7 +1150,12 @@ func (d *Daemon) reconcilePCP(cfg *config.Config) {
 			d.reconcilePCPHelperGenerationNow()
 		})
 	}
-	backendRef.reconcileHelperGeneration(srvRef, time.Now())
+	now := time.Now()
+	backendRef.reconcileHelperGeneration(srvRef, now)
+	// #20009: revalidate active leases against the newly committed NAT rules
+	// and pools so removed pool addresses, shrunk port ranges, or renamed/
+	// retargeted rules do not leave phantom unrenewable leases until expiry.
+	logPCPRevalidatedLeases(srvRef.RevalidateLeases(now, backendRef.leaseValidForConfig))
 	// #19736: tie the single expiry ticker to Server lifetime rather than
 	// Listener lifetime so leases expire even when zero bindings resolve.
 	d.pcpSrv.StartExpiry(context.Background(), time.Second, time.Now)

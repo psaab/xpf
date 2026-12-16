@@ -4,7 +4,6 @@ import (
 	"container/heap"
 	"container/list"
 	"context"
-	"encoding/hex"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -175,11 +174,12 @@ type LeaseEvent struct {
 }
 
 // FormatAttribution formats an RFC 8158-style structured attribution record for
-// syslog/audit emission.
+// syslog/audit emission. The 96-bit mapping nonce is omitted because it
+// authorizes renewal and deletion (#20418).
 func (e LeaseEvent) FormatAttribution() string {
 	l := e.Lease
 	return fmt.Sprintf(
-		"PCP_NAT_EVENT action=%s opcode=%s proto=%d vrf=%d pool=%s client=%s internal=%s external=%s remote=%s filters=%d nonce=%s lifetime=%ds",
+		"PCP_NAT_EVENT action=%s opcode=%s proto=%d vrf=%d pool=%s client=%s internal=%s external=%s remote=%s filters=%d lifetime=%ds",
 		e.Kind.String(),
 		OpcodeName(l.Opcode),
 		l.Proto,
@@ -190,7 +190,6 @@ func (e LeaseEvent) FormatAttribution() string {
 		l.External.String(),
 		l.Remote.String(),
 		len(l.Filters),
-		hex.EncodeToString(l.Nonce[:]),
 		l.LifetimeSec,
 	)
 }
@@ -281,55 +280,6 @@ func (h *leaseHeap) Pop() any {
 func (h leaseHeap) peek() *lease     { return h[0] }
 func (h *leaseHeap) remove(l *lease) { heap.Remove(h, l.heapIdx) }
 func (h *leaseHeap) fix(l *lease)    { heap.Fix(h, l.heapIdx) }
-
-type clientBucketKey struct {
-	vrf  uint32
-	addr netip.Addr
-}
-
-type bucket struct {
-	key    clientBucketKey
-	tokens float64
-	last   time.Time
-}
-
-func (b *bucket) take(now time.Time, rate, burst float64) bool {
-	if rate <= 0 {
-		return true
-	}
-	if b.last.IsZero() {
-		b.tokens = burst
-	} else if el := now.Sub(b.last); el > 0 {
-		b.tokens += el.Seconds() * rate
-		if b.tokens > burst {
-			b.tokens = burst
-		}
-	}
-	if now.After(b.last) {
-		b.last = now
-	}
-	if b.tokens < 1 {
-		return false
-	}
-	b.tokens--
-	return true
-}
-
-func (b *bucket) isIdleRefilled(now time.Time, rate, burst float64) bool {
-	if b.last.IsZero() {
-		return true
-	}
-	el := now.Sub(b.last)
-	if el <= 0 {
-		return false
-	}
-	if rate <= 0 {
-		return el >= 10*time.Second
-	}
-	return b.tokens+el.Seconds()*rate >= burst
-}
-
-const maxClientBuckets = 4096
 
 // Stats holds atomic counters and live gauges for CLI and Prometheus export.
 type Stats struct {
@@ -881,37 +831,6 @@ func (s *Server) Handle(now time.Time, pkt []byte, src netip.AddrPort, inIf uint
 	return s.handleMapping(now, &req, srcAddr, clientSub, inIf, epoch, cfg)
 }
 
-func (s *Server) admitLocked(vrf uint32, client netip.Addr, now time.Time) bool {
-	if !s.global.take(now, s.cfg.RateGlobal, 4*s.cfg.RateGlobal) {
-		return false
-	}
-	if s.cfg.RatePerClient <= 0 {
-		return true
-	}
-	rate := s.cfg.RatePerClient
-	burst := 4 * rate
-	ck := clientBucketKey{vrf: vrf, addr: client}
-	if elem, ok := s.clients[ck]; ok {
-		s.clientLRU.MoveToFront(elem)
-		return elem.Value.(*bucket).take(now, rate, burst)
-	}
-	// Inline memory bound: never allow unbounded map growth between Expire ticks,
-	// and never evict an active throttled bucket (only reclaim idle/refilled tail).
-	if len(s.clients) >= maxClientBuckets {
-		back := s.clientLRU.Back()
-		if back == nil || !back.Value.(*bucket).isIdleRefilled(now, rate, burst) {
-			return false
-		}
-		ev := back.Value.(*bucket)
-		s.clientLRU.Remove(back)
-		delete(s.clients, ev.key)
-	}
-	b := &bucket{key: ck}
-	elem := s.clientLRU.PushFront(b)
-	s.clients[ck] = elem
-	return b.take(now, rate, burst)
-}
-
 func thirdPartyClientAllowed(cfg Config, client netip.Addr) bool {
 	if len(cfg.ThirdPartyPrefixes) == 0 {
 		return false
@@ -1231,124 +1150,178 @@ func (s *Server) handleMapping(now time.Time, req *Request, client netip.Addr, c
 			s.stats.nonceMismatch.Add(1)
 			return s.errorReplyLifetime(req, ResultNotAuthorized, epoch, rem)
 		}
-		if preferFailure && (askedPCPPort || (suggested != 0 && suggested != existing.grant.ExtPort) ||
-			(suggestedIP.IsValid() && suggestedIP != existing.grant.ExtAddr)) {
-			delete(s.inFlight, key)
+		// #20009: if the subscriber's NAT rule or pool changed under an existing
+		// lease, retire the stale lease and fall through to create a compliant
+		// replacement under the current NAT authority (respecting PREFER_FAILURE).
+		if existing.rule != sub.Rule || existing.pool != sub.Pool {
+			var syncEv *SyncEvent
+			hook := s.syncHook
+			if hook != nil {
+				ev := SyncEvent{Kind: LeaseCleared, Lease: existing.syncRecord(now, epoch)}
+				syncEv = &ev
+			}
+			oldGrant, oldLog := s.unlinkLocked(existing, LeaseCleared)
+			delete(s.leases, key)
 			s.mu.Unlock()
-			return s.errorReply(req, ResultCannotProvideExternal, epoch)
-		}
 
-		nextOpcode := existing.opcode
-		nextRemote := existing.remote
-		nextFilters := existing.filters
-		if req.Opcode == OpPeer {
-			if existing.opcode == OpPeer {
-				nextRemote = remote
+			s.backend.Unpin(oldGrant)
+			s.backend.Log(oldLog)
+			s.stats.cleared.Add(1)
+			if syncEv != nil && hook != nil {
+				hook(*syncEv)
+			}
+
+			s.mu.Lock()
+			if s.resetGen != startGen || s.leases[key] != nil {
+				delete(s.inFlight, key)
+				s.mu.Unlock()
+				return s.errorReply(req, ResultNoResources, epoch)
 			}
 		} else {
-			if existing.opcode == OpPeer {
-				nextOpcode = OpMap
-				nextRemote = netip.AddrPort{}
+			if preferFailure && (askedPCPPort || (suggested != 0 && suggested != existing.grant.ExtPort) ||
+				(suggestedIP.IsValid() && suggestedIP != existing.grant.ExtAddr)) {
+				delete(s.inFlight, key)
+				s.mu.Unlock()
+				return s.errorReply(req, ResultCannotProvideExternal, epoch)
 			}
-			if sawFilterOpt {
-				if sawFilterClear {
-					nextFilters = slices.Clone(parsedFilters)
-				} else {
-					nextFilters = mergeFilters(existing.filters, parsedFilters)
-					if len(nextFilters) > cfg.MaxFiltersPerMapping {
-						delete(s.inFlight, key)
-						s.mu.Unlock()
-						return s.errorReply(req, ResultExcessiveRemotePeers, epoch)
+
+			nextOpcode := existing.opcode
+			nextRemote := existing.remote
+			nextFilters := existing.filters
+			if req.Opcode == OpPeer {
+				if existing.opcode == OpPeer {
+					nextRemote = remote
+				}
+			} else {
+				if existing.opcode == OpPeer {
+					nextOpcode = OpMap
+					nextRemote = netip.AddrPort{}
+				}
+				if sawFilterOpt {
+					if sawFilterClear {
+						nextFilters = slices.Clone(parsedFilters)
+					} else {
+						nextFilters = mergeFilters(existing.filters, parsedFilters)
+						if len(nextFilters) > cfg.MaxFiltersPerMapping {
+							delete(s.inFlight, key)
+							s.mu.Unlock()
+							return s.errorReply(req, ResultExcessiveRemotePeers, epoch)
+						}
 					}
 				}
 			}
-		}
-		grant := existing.grant
-		rule := existing.rule
-		pool := existing.pool
-		s.mu.Unlock()
-
-		refreshedGrant, st := s.backend.Renew(PinRenewReq{
-			Grant:       grant,
-			Proto:       req.Protocol,
-			InAddr:      target,
-			InPort:      req.InternalPort,
-			VRF:         sub.VRF,
-			Rule:        rule,
-			Pool:        pool,
-			LifetimeSec: lifetime,
-			Nonce:       req.Nonce,
-			Opcode:      nextOpcode,
-			Filters:     nextFilters,
-			Remote:      nextRemote,
-		})
-
-		s.mu.Lock()
-		delete(s.inFlight, key)
-		if st != PinOK {
-			var expGrant *PinGrant
-			var expLog *LeaseEvent
-			var expSync *SyncEvent
-			hook := s.syncHook
-			if cur := s.leases[key]; cur != nil && s.resetGen == startGen && !cur.expires.After(now) {
-				if hook != nil {
-					ev := SyncEvent{Kind: LeaseExpired, Lease: cur.syncRecord(now, epoch)}
-					expSync = &ev
-				}
-				g, ev := s.unlinkLocked(cur, LeaseExpired)
-				expGrant = &g
-				expLog = &ev
-				delete(s.leases, key)
-			}
+			grant := existing.grant
+			rule := existing.rule
+			pool := existing.pool
 			s.mu.Unlock()
-			if expGrant != nil {
-				s.backend.Unpin(*expGrant)
-				s.backend.Log(*expLog)
-				s.stats.expired.Add(1)
-				if expSync != nil && hook != nil {
-					hook(*expSync)
-				}
-			}
-			return s.pinErrorReply(req, st, epoch)
-		}
-		cur := s.leases[key]
-		if cur == nil || s.resetGen != startGen {
-			s.mu.Unlock()
-			// Lease vanished (e.g. cleared or reset) while Renew succeeded on
-			// the helper: fenced-release the refreshed incarnation (#19870).
-			s.backend.Unpin(refreshedGrant)
-			return s.errorReply(req, ResultNoResources, epoch)
-		}
-		cur.grant = refreshedGrant
-		cur.opcode = nextOpcode
-		cur.remote = nextRemote
-		cur.filters = nextFilters
-		cur.lifetimeSec = lifetime
-		cur.expires = now.Add(time.Duration(lifetime) * time.Second)
-		s.expiry.fix(cur)
-		info := cur.info()
-		var syncEv *SyncEvent
-		if s.syncHook != nil {
-			ev := SyncEvent{Kind: LeaseRefreshed, Lease: cur.syncRecord(now, epoch)}
-			syncEv = &ev
-		}
-		hook := s.syncHook
-		extPort := cur.grant.ExtPort
-		extAddr := cur.grant.ExtAddr
-		s.mu.Unlock()
 
-		s.stats.refreshed.Add(1)
-		s.backend.Log(LeaseEvent{Kind: LeaseRefreshed, Lease: info})
-		if syncEv != nil && hook != nil {
-			hook(*syncEv)
+			refreshedGrant, st := s.backend.Renew(PinRenewReq{
+				Grant:       grant,
+				Proto:       req.Protocol,
+				InAddr:      target,
+				InPort:      req.InternalPort,
+				VRF:         sub.VRF,
+				Rule:        rule,
+				Pool:        pool,
+				LifetimeSec: lifetime,
+				Nonce:       req.Nonce,
+				Opcode:      nextOpcode,
+				Filters:     nextFilters,
+				Remote:      nextRemote,
+			})
+
+			s.mu.Lock()
+			if st != PinOK {
+				staleSelectorOrTuple := st == PinCannotProvideExternal || st == PinNoResources
+				var dropGrant *PinGrant
+				var dropLog *LeaseEvent
+				var dropSync *SyncEvent
+				var dropKind LeaseEventKind
+				hook := s.syncHook
+				cur := s.leases[key]
+				sameGen := s.resetGen == startGen
+				if cur != nil && sameGen && (!cur.expires.After(now) || staleSelectorOrTuple) {
+					dropKind = LeaseExpired
+					if cur.expires.After(now) {
+						dropKind = LeaseCleared
+					}
+					if hook != nil {
+						ev := SyncEvent{Kind: dropKind, Lease: cur.syncRecord(now, epoch)}
+						dropSync = &ev
+					}
+					g, ev := s.unlinkLocked(cur, dropKind)
+					dropGrant = &g
+					dropLog = &ev
+					delete(s.leases, key)
+				}
+				reallocate := staleSelectorOrTuple && !preferFailure && sameGen && dropGrant != nil
+				if !reallocate {
+					delete(s.inFlight, key)
+				}
+				s.mu.Unlock()
+				if dropGrant != nil {
+					s.backend.Unpin(*dropGrant)
+					s.backend.Log(*dropLog)
+					if dropKind == LeaseExpired {
+						s.stats.expired.Add(1)
+					} else {
+						s.stats.cleared.Add(1)
+					}
+					if dropSync != nil && hook != nil {
+						hook(*dropSync)
+					}
+				}
+				if !reallocate {
+					return s.pinErrorReply(req, st, epoch)
+				}
+				s.mu.Lock()
+				if s.resetGen != startGen || s.leases[key] != nil {
+					delete(s.inFlight, key)
+					s.mu.Unlock()
+					return s.errorReply(req, ResultNoResources, epoch)
+				}
+			} else {
+				delete(s.inFlight, key)
+				cur := s.leases[key]
+				if cur == nil || s.resetGen != startGen {
+					s.mu.Unlock()
+					// Lease vanished (e.g. cleared or reset) while Renew succeeded on
+					// the helper: fenced-release the refreshed incarnation (#19870).
+					s.backend.Unpin(refreshedGrant)
+					return s.errorReply(req, ResultNoResources, epoch)
+				}
+				cur.grant = refreshedGrant
+				cur.opcode = nextOpcode
+				cur.remote = nextRemote
+				cur.filters = nextFilters
+				cur.lifetimeSec = lifetime
+				cur.expires = now.Add(time.Duration(lifetime) * time.Second)
+				s.expiry.fix(cur)
+				info := cur.info()
+				var syncEv *SyncEvent
+				if s.syncHook != nil {
+					ev := SyncEvent{Kind: LeaseRefreshed, Lease: cur.syncRecord(now, epoch)}
+					syncEv = &ev
+				}
+				hook := s.syncHook
+				extPort := cur.grant.ExtPort
+				extAddr := cur.grant.ExtAddr
+				s.mu.Unlock()
+
+				s.stats.refreshed.Add(1)
+				s.backend.Log(LeaseEvent{Kind: LeaseRefreshed, Lease: info})
+				if syncEv != nil && hook != nil {
+					hook(*syncEv)
+				}
+				return s.reply(req, Response{
+					Lifetime:     lifetime,
+					Epoch:        epoch,
+					ExternalPort: extPort,
+					ExternalIP:   extAddr,
+					Options:      echo,
+				})
+			}
 		}
-		return s.reply(req, Response{
-			Lifetime:     lifetime,
-			Epoch:        epoch,
-			ExternalPort: extPort,
-			ExternalIP:   extAddr,
-			Options:      echo,
-		})
 	}
 
 	// Create path pre-checks under lock.
