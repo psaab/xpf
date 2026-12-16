@@ -375,10 +375,9 @@ func (d *Daemon) initManagers(failClosed bool) error {
 			d.onClusterPeerConfirmedAbsent()
 		}
 	}
-	// #19808: start optional LCP TAP mirrors and K8s reconciler AFTER all
-	// core managers (including d.lb and d.dhcp) have initialized cleanly.
+	// #19808/#19981: initialize optional LCP TAP mirrors here; K8s reconciler
+	// starts after setupDataplaneAndInitialConfig publishes the dataplane.
 	d.initLCPMirrorsFromEnv()
-	d.startK8sReconcilerIfConfigured(d.daemonCtx)
 	return nil
 }
 

@@ -142,6 +142,7 @@ type Daemon struct {
 	lcpOpener            lcp.TapOpener
 	lcpSink              lcp.RawTxSink
 	k8sMu                sync.Mutex
+	k8sPolicyApplyMu     sync.Mutex
 	k8sReconciler        *k8s.Reconciler
 	k8sLastSnapshot      k8s.ReconcileSnapshot
 	k8sLastPolicyStanzas string

@@ -319,6 +319,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if startupErr != nil {
 		return startupErr
 	}
+	// #19808/#19981: start optional K8s reconciler AFTER dataplane-setup has
+	// published the dataplane so initial NetworkPolicy overlays enforce cleanly.
+	d.startK8sReconcilerIfConfigured(d.daemonCtx)
 	// The gate's periodic kernel-truth census starts after startup has completed
 	// and remains joined through the normal shutdown WaitGroup. Writer events
 	// may wake it sooner, but never replace this tick.

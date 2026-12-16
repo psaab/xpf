@@ -231,7 +231,8 @@ func (d *Daemon) applyDataplaneAndHACore(ctx context.Context, cfg *config.Config
 		if manager, ok := rt.(*dataplane.Manager); ok {
 			dataplane.SetRethRecoveryExclusions(manager, d.lastRethMembers)
 		}
-		applyResult, err = rt.ApplyConfig(context.Background(), cfg)
+		dpCfg := d.mergeK8sPolicyOverlay(cfg)
+		applyResult, err = rt.ApplyConfig(context.Background(), dpCfg)
 		var publishedTailErr *dpuserspace.PublishedSnapshotTailError
 		publishedTail := errors.As(err, &publishedTailErr)
 		d.retainRxVlanAppliedParents(cfg, (err == nil || publishedTail) &&
@@ -1628,7 +1629,7 @@ func (d *Daemon) reapplyAfterDeferredMAC(cfg *config.Config) (rearmBlocked bool)
 			}
 		}
 	}
-	res, err := rt.ApplyConfig(context.Background(), cfg)
+	res, err := rt.ApplyConfig(context.Background(), d.mergeK8sPolicyOverlay(cfg))
 	d.retainRxVlanAppliedParents(cfg, err == nil && (res == nil || !res.SnapshotPublishDeferred))
 	// #9725: this re-apply can remove the last link even when it reports an
 	// error. Re-read the kernel census on both outcomes; an independent tick

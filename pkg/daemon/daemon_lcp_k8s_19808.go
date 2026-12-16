@@ -430,17 +430,27 @@ func (d *Daemon) K8sLastSnapshot() k8s.ReconcileSnapshot {
 	return d.k8sLastSnapshot
 }
 
-// K8sPolicyOverlay holds the typed XPF security address-book and policy rules
-// compiled from Kubernetes NetworkPolicy resources (#19808).
+// K8sPolicyOverlay holds the typed XPF security address-book, application
+// definitions, and policy rules compiled from Kubernetes NetworkPolicy
+// resources (#19808, #19981).
 type K8sPolicyOverlay struct {
-	AddressBook *config.AddressBook
-	Policies    []*config.Policy
-	Stanzas     string
+	AddressBook  *config.AddressBook
+	Applications map[string]*config.Application
+	Policies     []*config.Policy
+	Stanzas      string
+}
+
+var errK8sPolicyNotEnforced = errors.New("k8s: compiled NetworkPolicy overlay cannot be enforced: no active dataplane or config store")
+
+func k8sSanitizeIP(ip netip.Addr) string {
+	ip = ip.Unmap()
+	r := strings.NewReplacer(".", "-", ":", "-")
+	return r.Replace(ip.String())
 }
 
 // CompileK8sPolicyOverlay translates a compiled Kubernetes NetworkPolicy state
-// into typed XPF AddressBook + Policy entries alongside its deterministic
-// rendered stanza form (#19808).
+// into typed XPF AddressBook + Application + Policy entries alongside its
+// deterministic rendered stanza form (#19808, #19981).
 func CompileK8sPolicyOverlay(st *k8s.CompiledState) *K8sPolicyOverlay {
 	if st == nil {
 		return nil
@@ -450,6 +460,7 @@ func CompileK8sPolicyOverlay(st *k8s.CompiledState) *K8sPolicyOverlay {
 		Addresses:   make(map[string]*config.Address),
 		AddressSets: make(map[string]*config.AddressSet),
 	}
+	apps := make(map[string]*config.Application)
 	setNames := make([]string, 0, len(st.PrefixSets))
 	for name := range st.PrefixSets {
 		setNames = append(setNames, name)
@@ -475,7 +486,8 @@ func CompileK8sPolicyOverlay(st *k8s.CompiledState) *K8sPolicyOverlay {
 	var policies []*config.Policy
 	for _, ip := range podIPs {
 		pp := st.PodPolicies[ip]
-		podAddrName := fmt.Sprintf("k8s-pod-%s-%s", pp.PodNamespace, pp.PodName)
+		ipTag := k8sSanitizeIP(ip)
+		podAddrName := fmt.Sprintf("k8s-pod-%s-%s-%s", pp.PodNamespace, pp.PodName, ipTag)
 		bits := 32
 		if ip.Is6() {
 			bits = 128
@@ -488,21 +500,29 @@ func CompileK8sPolicyOverlay(st *k8s.CompiledState) *K8sPolicyOverlay {
 			for idx, r := range pp.Ingress.Rules {
 				src := r.PeerSet
 				if src == "" {
-					src = fmt.Sprintf("%s-in-%d", podAddrName, idx)
-					book.Addresses[src] = &config.Address{Name: src, Value: r.InlinePrefix.String()}
+					if r.InlinePrefix.IsValid() {
+						src = fmt.Sprintf("%s-in-%d", podAddrName, idx)
+						book.Addresses[src] = &config.Address{Name: src, Value: r.InlinePrefix.String()}
+					} else {
+						src = "any"
+					}
+				}
+				appName, appDef := k8sRuleApplication(r)
+				if appDef != nil {
+					apps[appName] = appDef
 				}
 				policies = append(policies, &config.Policy{
-					Name: fmt.Sprintf("k8s-in-allow-%s-%s-%d", pp.PodNamespace, pp.PodName, idx),
+					Name: fmt.Sprintf("k8s-in-allow-%s-%s-%s-%d", pp.PodNamespace, pp.PodName, ipTag, idx),
 					Match: config.PolicyMatch{
 						SourceAddresses:      []string{src},
 						DestinationAddresses: []string{podAddrName},
-						Applications:         []string{k8sRuleApplicationLabel(r)},
+						Applications:         []string{appName},
 					},
 					Action: config.PolicyPermit,
 				})
 			}
 			policies = append(policies, &config.Policy{
-				Name: fmt.Sprintf("k8s-in-deny-%s-%s", pp.PodNamespace, pp.PodName),
+				Name: fmt.Sprintf("k8s-in-deny-%s-%s-%s", pp.PodNamespace, pp.PodName, ipTag),
 				Match: config.PolicyMatch{
 					SourceAddresses:      []string{"any"},
 					DestinationAddresses: []string{podAddrName},
@@ -515,21 +535,29 @@ func CompileK8sPolicyOverlay(st *k8s.CompiledState) *K8sPolicyOverlay {
 			for idx, r := range pp.Egress.Rules {
 				dst := r.PeerSet
 				if dst == "" {
-					dst = fmt.Sprintf("%s-eg-%d", podAddrName, idx)
-					book.Addresses[dst] = &config.Address{Name: dst, Value: r.InlinePrefix.String()}
+					if r.InlinePrefix.IsValid() {
+						dst = fmt.Sprintf("%s-eg-%d", podAddrName, idx)
+						book.Addresses[dst] = &config.Address{Name: dst, Value: r.InlinePrefix.String()}
+					} else {
+						dst = "any"
+					}
+				}
+				appName, appDef := k8sRuleApplication(r)
+				if appDef != nil {
+					apps[appName] = appDef
 				}
 				policies = append(policies, &config.Policy{
-					Name: fmt.Sprintf("k8s-eg-allow-%s-%s-%d", pp.PodNamespace, pp.PodName, idx),
+					Name: fmt.Sprintf("k8s-eg-allow-%s-%s-%s-%d", pp.PodNamespace, pp.PodName, ipTag, idx),
 					Match: config.PolicyMatch{
 						SourceAddresses:      []string{podAddrName},
 						DestinationAddresses: []string{dst},
-						Applications:         []string{k8sRuleApplicationLabel(r)},
+						Applications:         []string{appName},
 					},
 					Action: config.PolicyPermit,
 				})
 			}
 			policies = append(policies, &config.Policy{
-				Name: fmt.Sprintf("k8s-eg-deny-%s-%s", pp.PodNamespace, pp.PodName),
+				Name: fmt.Sprintf("k8s-eg-deny-%s-%s-%s", pp.PodNamespace, pp.PodName, ipTag),
 				Match: config.PolicyMatch{
 					SourceAddresses:      []string{podAddrName},
 					DestinationAddresses: []string{"any"},
@@ -540,14 +568,18 @@ func CompileK8sPolicyOverlay(st *k8s.CompiledState) *K8sPolicyOverlay {
 		}
 	}
 	return &K8sPolicyOverlay{
-		AddressBook: book,
-		Policies:    policies,
-		Stanzas:     st.RenderXPFPolicyStanzas(),
+		AddressBook:  book,
+		Applications: apps,
+		Policies:     policies,
+		Stanzas:      st.RenderXPFPolicyStanzas(),
 	}
 }
 
-func k8sRuleApplicationLabel(r k8s.PolicyRule) string {
-	proto := "any"
+func k8sRuleApplication(r k8s.PolicyRule) (string, *config.Application) {
+	if r.Protocol == k8s.ProtoAny && r.PortLo == 0 && r.PortHi == 0 {
+		return "any", nil
+	}
+	proto := "tcp"
 	switch r.Protocol {
 	case k8s.ProtoTCP:
 		proto = "tcp"
@@ -556,13 +588,137 @@ func k8sRuleApplicationLabel(r k8s.PolicyRule) string {
 	case k8s.ProtoSCTP:
 		proto = "sctp"
 	}
-	if r.PortLo == 0 && r.PortHi == 0 {
-		return proto
+	var dstPort string
+	switch {
+	case r.PortLo == 0 && r.PortHi == 0:
+		dstPort = ""
+	case r.PortLo == r.PortHi:
+		dstPort = fmt.Sprintf("%d", r.PortLo)
+	default:
+		dstPort = fmt.Sprintf("%d-%d", r.PortLo, r.PortHi)
 	}
-	if r.PortLo == r.PortHi {
-		return fmt.Sprintf("%s-%d", proto, r.PortLo)
+	name := "k8s-app-" + proto
+	if dstPort != "" {
+		name += "-" + dstPort
 	}
-	return fmt.Sprintf("%s-%d-%d", proto, r.PortLo, r.PortHi)
+	return name, &config.Application{
+		Name:            name,
+		Protocol:        proto,
+		DestinationPort: dstPort,
+	}
+}
+
+// mergeK8sPolicyOverlay clones cfg and transactionally folds the active
+// Kubernetes NetworkPolicy overlay (address book, custom applications, and
+// global rules prepended before broad fallback rules) into the copy passed to
+// the dataplane. Zero overhead when no K8s NetworkPolicy rules are active (#19981).
+func (d *Daemon) mergeK8sPolicyOverlay(cfg *config.Config) *config.Config {
+	if d == nil || cfg == nil {
+		return cfg
+	}
+	overlay := d.K8sPolicyOverlay()
+	if overlay == nil || len(overlay.Policies) == 0 {
+		return cfg
+	}
+	clone := cfg.CloneForDNSRefresh()
+	if clone == nil {
+		return cfg
+	}
+	if overlay.AddressBook != nil {
+		if clone.Security.AddressBook == nil {
+			clone.Security.AddressBook = &config.AddressBook{
+				Addresses:   make(map[string]*config.Address),
+				AddressSets: make(map[string]*config.AddressSet),
+			}
+		}
+		if clone.Security.AddressBook.Addresses == nil {
+			clone.Security.AddressBook.Addresses = make(map[string]*config.Address)
+		}
+		if clone.Security.AddressBook.AddressSets == nil {
+			clone.Security.AddressBook.AddressSets = make(map[string]*config.AddressSet)
+		}
+		for name, addr := range overlay.AddressBook.Addresses {
+			if addr == nil {
+				continue
+			}
+			cp := *addr
+			clone.Security.AddressBook.Addresses[name] = &cp
+		}
+		for name, set := range overlay.AddressBook.AddressSets {
+			if set == nil {
+				continue
+			}
+			cp := *set
+			cp.Addresses = append([]string(nil), set.Addresses...)
+			cp.AddressSets = append([]string(nil), set.AddressSets...)
+			clone.Security.AddressBook.AddressSets[name] = &cp
+		}
+	}
+	if len(overlay.Applications) > 0 {
+		if clone.Applications.Applications == nil {
+			clone.Applications.Applications = make(map[string]*config.Application)
+		}
+		for name, app := range overlay.Applications {
+			if app == nil {
+				continue
+			}
+			cp := *app
+			clone.Applications.Applications[name] = &cp
+		}
+	}
+	clonePolicies := func() []*config.Policy {
+		out := make([]*config.Policy, 0, len(overlay.Policies))
+		for _, p := range overlay.Policies {
+			if p == nil {
+				continue
+			}
+			cp := *p
+			cp.Match.SourceAddresses = append([]string(nil), p.Match.SourceAddresses...)
+			cp.Match.DestinationAddresses = append([]string(nil), p.Match.DestinationAddresses...)
+			cp.Match.Applications = append([]string(nil), p.Match.Applications...)
+			out = append(out, &cp)
+		}
+		return out
+	}
+	mergedGlobal := append(clonePolicies(), clone.Security.GlobalPolicies...)
+	clone.Security.GlobalPolicies = mergedGlobal
+	// Prepend K8s NetworkPolicy rules ahead of every zone-pair policy set too,
+	// because userspace-dp evaluates zone-pair policies before junos-global so
+	// a zone-pair permit (e.g. trust->trust or k8s-pods->k8s-pods) must not
+	// bypass K8s default-deny isolation (#19981).
+	if len(clone.Security.Policies) > 0 {
+		zppCopy := make([]*config.ZonePairPolicies, len(clone.Security.Policies))
+		for i, zpp := range clone.Security.Policies {
+			if zpp == nil {
+				continue
+			}
+			cp := *zpp
+			cp.Policies = append(clonePolicies(), zpp.Policies...)
+			zppCopy[i] = &cp
+		}
+		clone.Security.Policies = zppCopy
+	}
+	return clone
+}
+
+var errK8sDataplanePending = errors.New("k8s network policy dataplane not initialized yet")
+
+func (d *Daemon) applyK8sPolicyOverlay(_ *k8s.CompiledState, _ *K8sPolicyOverlay, _ string) error {
+	if d == nil {
+		return errK8sPolicyNotEnforced
+	}
+	if d.dataplane() == nil && d.applyBodyForTest == nil {
+		return errK8sDataplanePending
+	}
+	if d.store != nil && d.store.ActiveConfig() != nil {
+		return d.applyActiveConfigResult()
+	}
+	if rt := d.dataplane(); rt != nil {
+		merged := d.mergeK8sPolicyOverlay(&config.Config{})
+		_, err := rt.ApplyConfig(context.Background(), merged)
+		return err
+	}
+	return errK8sPolicyNotEnforced
 }
 
 // SetK8sPolicyApplier configures a callback invoked whenever the Kubernetes
@@ -601,26 +757,61 @@ func (d *Daemon) onK8sPolicyUpdate(st *k8s.CompiledState) {
 	if d == nil || st == nil {
 		return
 	}
+	d.k8sPolicyApplyMu.Lock()
+	defer d.k8sPolicyApplyMu.Unlock()
+
 	overlay := CompileK8sPolicyOverlay(st)
 	rendered := overlay.Stanzas
+
 	d.k8sMu.Lock()
 	changed := rendered != d.k8sLastPolicyStanzas
-	d.k8sLastPolicyStanzas = rendered
-	d.k8sLastPolicyOverlay = overlay
+	prevOverlay := d.k8sLastPolicyOverlay
+	prevStanzas := d.k8sLastPolicyStanzas
 	hook := d.k8sPolicyHook
 	applier := d.k8sPolicyApplier
+	if changed {
+		d.k8sLastPolicyOverlay = overlay
+	}
 	d.k8sMu.Unlock()
 
-	if applier != nil && changed {
-		if err := applier(st, overlay, rendered); err != nil {
-			slog.Warn("k8s: policy overlay applier failed", "err", err)
+	if changed {
+		if applier == nil {
+			applier = d.applyK8sPolicyOverlay
 		}
+		if err := applier(st, overlay, rendered); err != nil {
+			if errors.Is(err, errK8sDataplanePending) {
+				// Retain the compiled overlay as pending so the initial
+				// setupDataplaneAndInitialConfig apply merges it immediately,
+				// while keeping k8sLastPolicyStanzas at prevStanzas so a live
+				// retry enforces once the dataplane is published (#19981).
+				d.k8sMu.Lock()
+				d.k8sLastPolicyStanzas = prevStanzas
+				d.k8sMu.Unlock()
+				slog.Info("k8s: dataplane not initialized yet; retaining NetworkPolicy overlay pending initial apply")
+				if hook != nil {
+					hook(st, rendered)
+				}
+				return
+			}
+			d.k8sMu.Lock()
+			d.k8sLastPolicyOverlay = prevOverlay
+			d.k8sLastPolicyStanzas = prevStanzas
+			d.k8sMu.Unlock()
+			slog.Warn("k8s: failed to enforce compiled NetworkPolicy overlay; retaining previous policy", "err", err)
+			if hook != nil {
+				hook(st, rendered)
+			}
+			return
+		}
+		d.k8sMu.Lock()
+		d.k8sLastPolicyStanzas = rendered
+		d.k8sMu.Unlock()
 	}
 	if hook != nil {
 		hook(st, rendered)
 	}
 	if changed {
-		slog.Info("k8s: compiled NetworkPolicy state updated",
+		slog.Info("k8s: enforced compiled NetworkPolicy overlay",
 			"prefix_sets", len(st.PrefixSets),
 			"pod_policies", len(st.PodPolicies),
 			"compiled_rules", len(overlay.Policies))
