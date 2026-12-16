@@ -226,6 +226,121 @@ func (s *Server) authorizeRESTConfigLoad(r *http.Request, cfg *config.Config, p 
 	}
 }
 
+// safeSyntheticConfigToken reports whether tok is a single-token identifier
+// safe to interpolate into a synthetic configuration line adjudicated by
+// config.AuthorizeConfigMutation without introducing token-splitting or
+// comment syntax (#20186).
+func safeSyntheticConfigToken(tok string) bool {
+	if tok == "" || tok == "." || tok == ".." {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == ':'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// runtimeConfigMutationLine maps non-/api/v1/config/* PermConfig runtime
+// mutation routes onto the synthetic Junos configuration line adjudicated
+// against a restricted login class's `*-configuration` regexes (#19580,
+// #20186). Returns (line, matched, err): matched=true with err!=nil fails
+// closed for restricted classes.
+func runtimeConfigMutationLine(r *http.Request) (string, bool, error) {
+	if lbLine, isLB := lbConfigMutationLine(r.Method, r.URL.Path); isLB {
+		return lbLine, true, nil
+	}
+	route := canonicalMutationRouteKey(r.Method, r.URL.Path)
+	switch route {
+	case "PUT /api/v1/routing/ephemeral/sources/{source}",
+		"DELETE /api/v1/routing/ephemeral/sources/{source}",
+		"POST /api/v1/routing/ephemeral/sources/{source}/routes",
+		"POST /api/v1/routing/ephemeral/sources/{source}/routes:sync",
+		"DELETE /api/v1/routing/ephemeral/sources/{source}/routes":
+		rest := strings.TrimPrefix(r.URL.Path, "/api/v1/routing/ephemeral/sources/")
+		source, tail, _ := strings.Cut(rest, "/")
+		if !safeSyntheticConfigToken(source) {
+			return "", true, fmt.Errorf("permission denied: ephemeral source %q cannot be adjudicated as a configuration path", source)
+		}
+		verb := "set"
+		if r.Method == http.MethodDelete {
+			verb = "delete"
+		}
+		if tail == "routes" || tail == "routes:sync" {
+			return verb + " routing-options ephemeral source " + source + " route", true, nil
+		}
+		return verb + " routing-options ephemeral source " + source, true, nil
+	case routeForwardingMemberAdminPut, routeForwardingMemberAdminDelete:
+		rest := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/forwarding/groups/"), "/admin")
+		parts := strings.Split(rest, "/")
+		if len(parts) != 3 || parts[1] != "members" ||
+			!safeSyntheticConfigToken(parts[0]) || !safeSyntheticConfigToken(parts[2]) {
+			return "", true, fmt.Errorf("permission denied: forwarding member path %q cannot be adjudicated as a configuration path", r.URL.Path)
+		}
+		verb := "set"
+		if r.Method == http.MethodDelete {
+			verb = "delete"
+		}
+		return verb + " forwarding-options forwarding-group " + parts[0] + " member " + parts[2], true, nil
+	case "POST /api/v1/cni/attach":
+		var req CNIAttachRequest
+		if err := decodeRESTConfigBody(r, &req); err != nil {
+			return "", true, err
+		}
+		hostIf := strings.TrimSpace(req.HostIf)
+		if hostIf == "" {
+			return "set interfaces cni", true, nil
+		}
+		if !safeSyntheticConfigToken(hostIf) {
+			return "", true, fmt.Errorf("permission denied: CNI host_if %q cannot be adjudicated as a configuration path", hostIf)
+		}
+		return "set interfaces cni " + hostIf, true, nil
+	case "POST /api/v1/cni/detach":
+		var req CNIDetachRequest
+		if err := decodeRESTConfigBody(r, &req); err != nil {
+			return "", true, err
+		}
+		hostIf := strings.TrimSpace(req.HostIf)
+		if hostIf == "" {
+			return "delete interfaces cni", true, nil
+		}
+		if !safeSyntheticConfigToken(hostIf) {
+			return "", true, fmt.Errorf("permission denied: CNI host_if %q cannot be adjudicated as a configuration path", hostIf)
+		}
+		return "delete interfaces cni " + hostIf, true, nil
+	default:
+		return "", false, nil
+	}
+}
+
+// isRuntimeConfigMutationRoute20186 reports whether a canonical PermConfig
+// mutation route is adjudicated by runtimeConfigMutationLine (used to avoid
+// decoding request bodies for unrestricted classes while keeping the route
+// census complete, #20186).
+func isRuntimeConfigMutationRoute20186(route string) bool {
+	switch route {
+	case "PUT /api/v1/lb/agents/{name}",
+		"DELETE /api/v1/lb/agents/{name}",
+		"POST /api/v1/lb/agents/{name}/vips/{vip}/backends:sync",
+		"PUT /api/v1/routing/ephemeral/sources/{source}",
+		"DELETE /api/v1/routing/ephemeral/sources/{source}",
+		"POST /api/v1/routing/ephemeral/sources/{source}/routes",
+		"POST /api/v1/routing/ephemeral/sources/{source}/routes:sync",
+		"DELETE /api/v1/routing/ephemeral/sources/{source}/routes",
+		routeForwardingMemberAdminPut,
+		routeForwardingMemberAdminDelete,
+		"POST /api/v1/cni/attach",
+		"POST /api/v1/cni/detach":
+		return true
+	default:
+		return false
+	}
+}
+
 // authorizeRESTConfigMutation adjudicates a config-mutating REST request
 // against the caller's `*-configuration` regexes.
 //
@@ -234,21 +349,39 @@ func (s *Server) authorizeRESTConfigLoad(r *http.Request, cfg *config.Config, p 
 // its handler uses; a wider gate-only struct would turn an unknown field with
 // the wrong JSON type into a gate/handler disagreement (#10306).
 func (s *Server) authorizeRESTConfigMutation(r *http.Request, cfg *config.Config, p authz.Principal) error {
-	// #19580: LB health-agent mutations carry PermConfig; enforce a restricted
-	// login class's `*-configuration` regexes against `services load-balancer`
-	// so `deny-configuration` / `allow-configuration` cannot be bypassed.
-	if lbLine, isLB := lbConfigMutationLine(r.Method, r.URL.Path); isLB {
+	// #19580 / #20186: runtime PermConfig mutations (LB health-agents,
+	// ephemeral RIB, forwarding-group member admin, CNI attach/detach) enforce
+	// a restricted login class's `*-configuration` regexes against their
+	// canonical configuration subtree so `deny-configuration` /
+	// `allow-configuration` cannot be bypassed.
+	canonRoute := canonicalMutationRouteKey(r.Method, r.URL.Path)
+	if isRuntimeConfigMutationRoute20186(canonRoute) {
 		if p.Class == "" || p.Superuser {
 			return nil
 		}
-		restricted, err := restConfigClassRestricted(cfg, p.Class)
+		// Check configuration regexes directly (rather than
+		// restConfigClassRestricted, which also fires the #16080 credential
+		// surcharge for every non-PermAll class): runtime routes never mutate
+		// credential leaves, so a non-regex PermConfig class must bypass gate
+		// body-decoding and token checks so handlers preserve 400s and
+		// non-regex identifiers (#20186).
+		_, restricted, err := config.ConfigurationLoginRegexesFor(cfg, p.Class)
 		if err != nil {
-			return err
+			return fmt.Errorf(
+				"permission denied: login class %q has an invalid configuration regex: %w",
+				p.Class, err)
 		}
 		if !restricted {
 			return nil
 		}
-		return config.AuthorizeConfigMutation(cfg, p.Class, nil, lbLine)
+		line, matched, err := runtimeConfigMutationLine(r)
+		if err != nil {
+			return err
+		}
+		if !matched {
+			return fmt.Errorf("permission denied: runtime PermConfig route %s has no configuration charge", canonRoute)
+		}
+		return config.AuthorizeConfigMutation(cfg, p.Class, nil, line)
 	}
 	route, gated := restConfigMutationRoutes[r.Method+" "+r.URL.Path]
 	if !gated || p.Class == "" {

@@ -1310,6 +1310,28 @@ unrestricted classes are unaffected.
 An unrestricted class (no `*-configuration` leaves) is never affected, and
 a group whose expanded paths are all allowed inherits exactly as before.
 
+#### Runtime `PermConfig` REST mutations are adjudicated against synthetic configuration subtrees (#19580, #20186)
+
+Non-`/api/v1/config/*` REST mutation endpoints that carry `PermConfig` also
+enforce `allow-configuration` and `deny-configuration` in
+`authorizeRESTConfigMutation` (`pkg/api/authz_config_regex_9154.go`) against
+the canonical configuration subtree they affect:
+
+* **LB health-agent mutations** (`PUT/DELETE /api/v1/lb/agents/{name}`,
+  `POST /api/v1/lb/agents/{name}/vips/{vip}/backends:sync`):
+  `set|delete services load-balancer` and `set services load-balancer vip <vip>`.
+* **Ephemeral RIB lease & route mutations**
+  (`PUT/DELETE /api/v1/routing/ephemeral/sources/{source}`,
+  `POST/DELETE /api/v1/routing/ephemeral/sources/{source}/routes`,
+  `POST /api/v1/routing/ephemeral/sources/{source}/routes:sync`):
+  `set|delete routing-options ephemeral source <source> [route]`.
+* **Forwarding-group member admin mutations**
+  (`PUT/DELETE /api/v1/forwarding/groups/{group}/members/{member}/admin`):
+  `set|delete forwarding-options forwarding-group <group> member <member>`.
+* **CNI pod port lifecycle mutations**
+  (`POST /api/v1/cni/attach`, `POST /api/v1/cni/detach`):
+  `set|delete interfaces cni [<host_if>]`.
+
 #### A flat `set` line is adjudicated as the statements it executes (#16598)
 
 A flat `set` line is not necessarily one statement: the store re-splits
