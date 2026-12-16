@@ -99,6 +99,12 @@ func validateLogicalTunnelPairsStrict(cfg *Config) error {
 						ifName, uNum,
 					)
 				}
+				if unit.Encapsulation != "" && unit.Encapsulation != "ethernet" {
+					return fmt.Errorf(
+						"interfaces %s unit %d: unsupported unit-level encapsulation %q on non-logical-tunnel interface (only `ethernet` is supported) (#20329)",
+						ifName, uNum, unit.Encapsulation,
+					)
+				}
 				continue
 			}
 			if !isLT {
