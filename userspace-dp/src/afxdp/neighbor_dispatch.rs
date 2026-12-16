@@ -991,6 +991,18 @@ pub(super) fn retry_pending_neigh(
         if let Some(staged) = staged_mirror.as_mut() {
             snapshot_staged_mirror_clone(staged, source_frame);
         }
+        // #19972: detect MPLS label imposition once for this deferred retry so
+        // both TCP segmentation (above) and normal retry (below) preserve labels.
+        let retry_mpls_overhead = if forwarding.has_mpls {
+            crate::afxdp::mpls_stage::mpls_imposition_overhead_for_frame(
+                source_frame,
+                pkt.meta.into(),
+                &decision,
+                forwarding,
+            )
+        } else {
+            0
+        };
         // Match the immediate TX path's TCP segmentation before PMTU/PTB:
         // without this deferred path submits the oversized whole frame even
         // when the ordinary dispatcher can split it to the egress MTU.
@@ -1033,7 +1045,9 @@ pub(super) fn retry_pending_neigh(
                         flow_key: pkt.flow_key.clone(),
                         egress_ifindex: decision.resolution.egress_ifindex,
                         cos_queue_id: cos.queue_id,
-                        dscp_rewrite: if decision.resolution.tunnel_endpoint_id != 0 {
+                        dscp_rewrite: if decision.resolution.tunnel_endpoint_id != 0
+                            || retry_mpls_overhead > 0
+                        {
                             None
                         } else {
                             cos.dscp_rewrite
@@ -1159,6 +1173,45 @@ pub(super) fn retry_pending_neigh(
         if mtu_signalled {
             counters.touched = true;
             binding.tx_pipeline.pending_fill_frames.push_back(pkt.addr);
+            continue;
+        }
+        // #19972: labelled routes cannot rewrite in place (label stack grows L2
+        // headroom and flips EtherType to 0x8847); delegate to generic labelled builder.
+        if retry_mpls_overhead > 0 {
+            if retry_ext::dispatch_retry_mpls_labelled(
+                left,
+                binding_index,
+                binding,
+                right,
+                target_idx,
+                forwarding,
+                dynamic_neighbors,
+                source_frame,
+                &pkt,
+                &decision,
+                cos.queue_id,
+                cos.dscp_rewrite,
+                expected_ports,
+                &mut retry_overlap_admissions_10659,
+                counters,
+                recent_exceptions,
+                dbg,
+            ) && let Some(staged) = staged_mirror
+            {
+                commit_staged_mirror_clone(
+                    left,
+                    binding_index,
+                    binding,
+                    right,
+                    binding_lookup,
+                    mirror_targets,
+                    forwarding,
+                    ingress_queue,
+                    staged,
+                    source_frame,
+                    now_ns,
+                );
+            }
             continue;
         }
         let selected_tcp_mss = select_tcp_mss(forwarding, &decision, &pkt.meta.into());
@@ -1402,6 +1455,8 @@ pub(in crate::afxdp) fn enqueue_replayed_outer_fragments(
 
 #[path = "neighbor_dispatch_qinq.rs"]
 mod qinq;
+#[path = "neighbor_dispatch_retry_ext.rs"]
+mod retry_ext;
 pub(in crate::afxdp) use qinq::{
     learn_dynamic_neighbor_after_admission_ref_with_logical,
     learn_dynamic_neighbor_after_admission_with_logical,

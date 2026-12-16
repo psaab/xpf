@@ -279,6 +279,18 @@ pub(in crate::afxdp) fn segment_forwarded_tcp_frames_from_frame_with_dscp(
             decision.resolution.route_mtu as usize,
         )
     };
+    let mpls_overhead = if decision.resolution.tunnel_endpoint_id == 0 && forwarding.has_mpls {
+        crate::afxdp::mpls_stage::mpls_imposition_overhead_for_frame(
+            frame, meta, decision, forwarding,
+        )
+    } else {
+        0
+    };
+    let mtu = if mpls_overhead > 0 {
+        mtu.checked_sub(mpls_overhead)?
+    } else {
+        mtu
+    };
     if mtu == 0 {
         return None;
     }
@@ -523,13 +535,32 @@ pub(in crate::afxdp) fn segment_forwarded_tcp_frames_from_frame_with_dscp(
             };
             out.push(seg);
         } else {
+            let alloc_len = frame_len.saturating_add(mpls_overhead);
             let mut frame_out =
-                crate::afxdp::cos::redirect_pool::checkout_with_capacity(frame_len);
-            crate::afxdp::cos::redirect_pool::extend_pooled_for_build(&mut frame_out, frame_len);
-            if populate_segment(&mut frame_out).is_none() {
+                crate::afxdp::cos::redirect_pool::checkout_with_capacity(alloc_len);
+            crate::afxdp::cos::redirect_pool::extend_pooled_for_build(&mut frame_out, alloc_len);
+            if populate_segment(&mut frame_out[..frame_len]).is_none() {
                 crate::afxdp::cos::redirect_pool::recycle(frame_out);
                 recycle_all(out);
                 return None;
+            }
+            if mpls_overhead > 0 {
+                if let Some(dscp) = dscp_rewrite {
+                    let _ = super::apply_dscp_rewrite_to_frame(&mut frame_out[..frame_len], dscp);
+                }
+                let Ok(new_len) = crate::afxdp::mpls_stage::maybe_impose_mpls_on_built_frame(
+                    &mut frame_out,
+                    frame_len,
+                    eth_len,
+                    meta,
+                    decision,
+                    forwarding,
+                ) else {
+                    crate::afxdp::cos::redirect_pool::recycle(frame_out);
+                    recycle_all(out);
+                    return None;
+                };
+                frame_out.truncate(new_len);
             }
             out.push((frame_out, None));
         }

@@ -314,13 +314,35 @@ pub(in crate::afxdp) fn compute_forwarded_egress_ptb_with_dynamic_and_dscp(
             )
         }
     } else if is_nat64 || uses_native_tunnel {
+        // #19972: untunnelled NAT64 over a labelled MPLS egress must account
+        // for label-stack overhead in the post-translation MTU budget so
+        // oversized packets trigger PMTUD instead of silent downstream drops.
+        let effective_egress_mtu = if is_nat64
+            && !uses_native_tunnel
+            && forwarding.has_mpls
+            && decision.resolution.disposition != ForwardingDisposition::FabricRedirect
+        {
+            mpls_imposition_overhead = crate::afxdp::mpls_stage::mpls_imposition_overhead_for_frame(
+                source_frame,
+                meta,
+                decision,
+                forwarding,
+            );
+            if mpls_imposition_overhead > 0 && egress_mtu > 0 {
+                egress_mtu.saturating_sub(mpls_imposition_overhead).max(1)
+            } else {
+                egress_mtu
+            }
+        } else {
+            egress_mtu
+        };
         (
             crate::afxdp::icmp_ptb::post_transform_inner_mtu(
                 decision,
                 forwarding,
                 is_nat64,
                 meta.addr_family,
-                egress_mtu,
+                effective_egress_mtu,
                 inner_dst,
                 dynamic_neighbors,
             ),
@@ -1332,6 +1354,9 @@ fn enqueue_copy_fallback_frame(
                     }
                     break;
                 }
+                let frame_is_mpls = forwarding.has_mpls
+                    && crate::afxdp::qinq::parse_ethernet_tags(&frame)
+                        .is_some_and(|eth| eth.inner_ethertype == 0x8847);
                 let req = TxRequest {
                     bytes: frame,
                     expected_ports,
@@ -1345,13 +1370,18 @@ fn enqueue_copy_fallback_frame(
                     flow_key: flow_key.clone(),
                     egress_ifindex: request.decision.resolution.egress_ifindex,
                     cos_queue_id: request.cos_queue_id,
-                    // #19326 / #19578: native tunnel (and Tailscale) encap already
-                    // rewrote both inner and outer DSCP before enqueue.
+                    // #19326 / #19578 / #19972: native tunnel, Tailscale, NAT64,
+                    // and plain copy-fallback frames with MPLS imposition already
+                    // applied DSCP rewrite before encap/imposition. Clearing
+                    // `dscp_rewrite` here guarantees TX drain never runs DSCP
+                    // rewrite over an EtherType 0x8847 MPLS label stack.
                     dscp_rewrite: if request.decision.resolution.tunnel_endpoint_id != 0
                         || forwarding.tailscale.matches_egress_ifindex_in(
                             forwarding,
                             request.decision.resolution.egress_ifindex,
-                        ) {
+                        )
+                        || frame_is_mpls
+                    {
                         None
                     } else {
                         request.dscp_rewrite
@@ -2252,7 +2282,15 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                                         || forwarding.tailscale.matches_egress_ifindex_in(
                                             forwarding,
                                             request.decision.resolution.egress_ifindex,
-                                        ) {
+                                        )
+                                        || (forwarding.has_mpls
+                                            && crate::afxdp::mpls_stage::mpls_imposition_overhead_for_frame(
+                                                source_frame,
+                                                request.meta,
+                                                &request.decision,
+                                                forwarding,
+                                            ) > 0)
+                                    {
                                         None
                                     } else {
                                         request.dscp_rewrite
@@ -3253,7 +3291,14 @@ fn forwarded_tcp_may_need_segmentation(
     // (real_mtu, 1280] and it was submitted OVERSIZE to AF_XDP TX. Treat 0 (no
     // egress entry / unknown MTU) as "don't segment" — forward unchanged,
     // matching the builders' now-live `mtu == 0` guard.
-    let mtu = forwarded_egress_mtu(decision, forwarding);
+    let mpls_overhead = if forwarding.has_mpls {
+        crate::afxdp::mpls_stage::mpls_imposition_overhead_for_frame(
+            frame, meta, decision, forwarding,
+        )
+    } else {
+        0
+    };
+    let mtu = forwarded_egress_mtu(decision, forwarding).saturating_sub(mpls_overhead);
     if mtu == 0 {
         return false;
     }

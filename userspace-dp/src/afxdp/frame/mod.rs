@@ -221,7 +221,9 @@ pub(in crate::afxdp) use tcp_segmentation::{
 // stay in this file and forward into the orchestrator after
 // converting the meta type via .into().
 mod build;
-pub(in crate::afxdp) use build::build_forwarded_frame_into_from_frame;
+pub(in crate::afxdp) use build::{
+    build_forwarded_frame_into_from_frame, build_forwarded_frame_into_from_frame_with_dscp,
+};
 
 // #1352 — extracted apply_rewrite_descriptor orchestrator + per-AF helpers.
 mod rewrite;
@@ -273,7 +275,14 @@ pub(in crate::afxdp) fn v6_rel_l4_offset(
 /// `afxdp/README.md`.
 pub(in crate::afxdp) fn apply_dscp_rewrite_to_frame(frame: &mut [u8], dscp: u8) -> Option<()> {
     let dscp = dscp & 0x3f;
-    let l3 = frame_l3_offset(frame)?;
+    // #19972: require an explicit IPv4/IPv6 inner EtherType so post-MPLS-imposition
+    // frames (0x8847) whose top label happens to start with nibble 4 or 6 can
+    // never be misparsed as IP headers and corrupted in place.
+    let eth = crate::afxdp::qinq::parse_ethernet_tags(frame)?;
+    if eth.inner_ethertype != 0x0800 && eth.inner_ethertype != 0x86dd {
+        return None;
+    }
+    let l3 = eth.l3_offset;
     let ip = frame.get_mut(l3..)?;
     match ip.first()? >> 4 {
         4 => {
@@ -484,22 +493,41 @@ pub(super) fn build_nat64_forwarded_frames_with_dscp(
             let _ = tcp::clamp_tcp_mss_frame(&mut inner, l3, selected_tcp_mss);
         }
     }
-    // #19326: rewrite the translated inner IP DSCP BEFORE fragmentation and
-    // GRE/WireGuard encap so every fragment inherits the remarked DSCP, WG
-    // AEAD authenticates the remarked inner header, and the #2303 uniform-model
-    // encapsulator copies the remarked inner DSCP+ECN onto the outer header.
-    if decision.resolution.tunnel_endpoint_id != 0 {
+    // #19972: account for IP-to-MPLS label stack overhead on untunnelled NAT64
+    // egress so fragmentation respects the post-imposition MTU and every emitted
+    // frame carries EtherType 0x8847 with its label stack.
+    let nat64_mpls_overhead =
+        build::nat64_mpls_imposition_overhead(&inner, translated_meta, decision, forwarding);
+    // #19326/#19972: rewrite the translated inner IP DSCP BEFORE fragmentation
+    // and GRE/WireGuard encap or MPLS imposition so every fragment inherits the
+    // remarked DSCP before outer headers/labels are added.
+    if decision.resolution.tunnel_endpoint_id != 0 || nat64_mpls_overhead > 0 {
         if let Some(dscp) = dscp_rewrite {
             let _ = apply_dscp_rewrite_to_frame(&mut inner, dscp);
         }
     }
+    let Some((eff_v4_mtu, eff_v6_mtu)) =
+        build::adjust_nat64_mtus_for_mpls(v4_egress_mtu, v6_egress_mtu, nat64_mpls_overhead)
+    else {
+        crate::afxdp::cos::redirect_pool::recycle(inner);
+        return None;
+    };
     let inner_frames = if meta.addr_family as i32 == libc::AF_INET6 {
-        fragment_nat64_ipv4_frame(inner, v4_egress_mtu)?
+        fragment_nat64_ipv4_frame(inner, eff_v4_mtu)?
     } else {
-        fragment_nat64_ipv6_frame(inner, v6_egress_mtu)?
+        fragment_nat64_ipv6_frame(inner, eff_v6_mtu)?
     };
     if decision.resolution.tunnel_endpoint_id == 0 {
-        return Some(inner_frames.into_iter().map(|frame| (frame, None)).collect());
+        if nat64_mpls_overhead == 0 {
+            return Some(inner_frames.into_iter().map(|frame| (frame, None)).collect());
+        }
+        return build::impose_mpls_on_nat64_frames(
+            inner_frames,
+            nat64_mpls_overhead,
+            translated_meta?,
+            decision,
+            forwarding,
+        );
     }
     let inner_meta = translated_meta?;
     let kind = forwarding.tunnel_endpoints.get(&decision.resolution.tunnel_endpoint_id)
@@ -1218,7 +1246,7 @@ fn build_forwarded_frame_from_frame_inner(
     // state heap allocations.
     let mut out = crate::afxdp::cos::redirect_pool::checkout_with_capacity(capacity);
     crate::afxdp::cos::redirect_pool::extend_pooled_for_build(&mut out, capacity);
-    let Some(written) = build_forwarded_frame_into_from_frame(
+    let Some(written) = build_forwarded_frame_into_from_frame_with_dscp(
         &mut out,
         frame,
         meta,
@@ -1226,6 +1254,7 @@ fn build_forwarded_frame_from_frame_inner(
         forwarding,
         options.apply_nat_on_fabric,
         options.expected_ports,
+        options.dscp_rewrite,
     ) else {
         crate::afxdp::cos::redirect_pool::recycle(out);
         return None;

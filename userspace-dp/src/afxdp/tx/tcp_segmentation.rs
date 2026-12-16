@@ -23,6 +23,10 @@ pub(super) fn segment_forwarded_tcp_frames_into_prepared(
         || forwarding
             .tailscale
             .matches_egress_ifindex_in(forwarding, decision.resolution.egress_ifindex)
+        || (forwarding.has_mpls
+            && crate::afxdp::mpls_stage::mpls_imposition_overhead_for_frame(
+                frame, meta, decision, forwarding,
+            ) > 0)
     {
         return None;
     }

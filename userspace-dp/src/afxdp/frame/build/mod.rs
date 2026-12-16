@@ -19,10 +19,11 @@ use ipv4::build_forwarded_frame_into_ipv4;
 use ipv6::build_forwarded_frame_into_ipv6;
 
 use super::{
-    decode_frame_summary, frame_has_tcp_rst, ipv6_ah_sighted, nibble_checked_l3, select_tcp_mss,
-    trim_l3_payload, verify_built_frame_checksums, write_eth_header_slice, ForwardPacketMeta,
-    ForwardingDisposition, ForwardingState, SessionDecision,
+    decode_frame_summary, frame_has_tcp_rst, frame_l3_offset, ipv6_ah_sighted, nibble_checked_l3,
+    select_tcp_mss, trim_l3_payload, verify_built_frame_checksums, write_eth_header_slice,
+    ForwardPacketMeta, ForwardingDisposition, ForwardingState, SessionDecision,
 };
+use smallvec::SmallVec;
 
 #[inline(never)]
 pub(in crate::afxdp) fn build_forwarded_frame_into_from_frame(
@@ -33,6 +34,28 @@ pub(in crate::afxdp) fn build_forwarded_frame_into_from_frame(
     forwarding: &ForwardingState,
     apply_nat_on_fabric: bool,
     expected_ports: Option<(u16, u16)>,
+) -> Option<usize> {
+    build_forwarded_frame_into_from_frame_with_dscp(
+        out,
+        frame,
+        meta,
+        decision,
+        forwarding,
+        apply_nat_on_fabric,
+        expected_ports,
+        None,
+    )
+}
+
+pub(in crate::afxdp) fn build_forwarded_frame_into_from_frame_with_dscp(
+    out: &mut [u8],
+    frame: &[u8],
+    meta: ForwardPacketMeta,
+    decision: &SessionDecision,
+    forwarding: &ForwardingState,
+    apply_nat_on_fabric: bool,
+    expected_ports: Option<(u16, u16)>,
+    dscp_rewrite: Option<u8>,
 ) -> Option<usize> {
     let dst_mac = decision.resolution.neighbor_mac?;
     // Trust the stamped L3 offset only when the nibble at it matches the
@@ -220,6 +243,12 @@ pub(in crate::afxdp) fn build_forwarded_frame_into_from_frame(
             });
         }
     }
+    // #19972: apply DSCP rewrite on the built IP header BEFORE MPLS label
+    // imposition so labelled copy-fallback and deferred-retry frames carry the
+    // rewritten inner DSCP and never run DSCP rewrite over EtherType 0x8847.
+    if let Some(dscp) = dscp_rewrite {
+        let _ = super::apply_dscp_rewrite_to_frame(&mut out[..frame_len], dscp);
+    }
     // #19577: IP-to-MPLS label imposition for labelled egress routes.
     // Single predicted-false inline boolean check when MPLS is disabled.
     // Skipped for tunnel-inner plaintext (`tunnel_endpoint_id != 0`) and
@@ -236,4 +265,114 @@ pub(in crate::afxdp) fn build_forwarded_frame_into_from_frame(
         .ok();
     }
     Some(frame_len)
+}
+
+/// #19972: compute MPLS imposition overhead for a translated untunnelled NAT64 frame.
+pub(super) fn nat64_mpls_imposition_overhead(
+    inner: &[u8],
+    translated_meta: Option<ForwardPacketMeta>,
+    decision: &SessionDecision,
+    forwarding: &ForwardingState,
+) -> usize {
+    if decision.resolution.tunnel_endpoint_id != 0
+        || !forwarding.has_mpls
+        || !forwarding.mpls.has_imposition
+    {
+        return 0;
+    }
+    let (Some(mut inner_meta), Some(eth_len)) = (translated_meta, frame_l3_offset(inner)) else {
+        return 0;
+    };
+    inner_meta.l3_offset = eth_len as u16;
+    crate::afxdp::mpls_stage::mpls_imposition_overhead_for_frame(
+        inner, inner_meta, decision, forwarding,
+    )
+}
+
+/// #19972: adjust NAT64 fragmentation MTUs for MPLS label stack overhead, failing closed
+/// if the remaining budget cannot carry a minimum-size IPv4/IPv6 datagram.
+pub(super) fn adjust_nat64_mtus_for_mpls(
+    v4_mtu: usize,
+    v6_mtu: usize,
+    mpls_overhead: usize,
+) -> Option<(usize, usize)> {
+    if mpls_overhead == 0 {
+        return Some((v4_mtu, v6_mtu));
+    }
+    let v4 = if v4_mtu > 0 {
+        let rem = v4_mtu.saturating_sub(mpls_overhead);
+        if rem < 68 {
+            return None;
+        }
+        rem
+    } else {
+        0
+    };
+    let v6 = if v6_mtu > 0 {
+        let rem = v6_mtu.saturating_sub(mpls_overhead);
+        if rem < 1280 {
+            return None;
+        }
+        rem
+    } else {
+        0
+    };
+    Some((v4, v6))
+}
+
+/// #19972: impose MPLS labels on every untunnelled NAT64 output frame (single or fragmented).
+pub(super) fn impose_mpls_on_nat64_frames(
+    inner_frames: SmallVec<[crate::afxdp::cos::redirect_pool::PooledBuffer; 1]>,
+    mpls_overhead: usize,
+    inner_meta: ForwardPacketMeta,
+    decision: &SessionDecision,
+    forwarding: &ForwardingState,
+) -> Option<SmallVec<[(crate::afxdp::cos::redirect_pool::PooledBuffer, Option<super::wg::WgEncapCommit>); 1]>>
+{
+    let mut out_frames: SmallVec<
+        [(crate::afxdp::cos::redirect_pool::PooledBuffer, Option<super::wg::WgEncapCommit>); 1],
+    > = SmallVec::new();
+    let mut iter = inner_frames.into_iter();
+    while let Some(frame) = iter.next() {
+        let Some(eth_len) = frame_l3_offset(&frame) else {
+            crate::afxdp::cos::redirect_pool::recycle(frame);
+            for rem in iter {
+                crate::afxdp::cos::redirect_pool::recycle(rem);
+            }
+            for (built, _) in out_frames {
+                crate::afxdp::cos::redirect_pool::recycle(built);
+            }
+            return None;
+        };
+        let frame_len = frame.len();
+        let target_len = frame_len.saturating_add(mpls_overhead);
+        let mut out = crate::afxdp::cos::redirect_pool::checkout_with_capacity(target_len);
+        crate::afxdp::cos::redirect_pool::extend_pooled_for_build(&mut out, target_len);
+        out[..frame_len].copy_from_slice(&frame);
+        crate::afxdp::cos::redirect_pool::recycle(frame);
+        match crate::afxdp::mpls_stage::maybe_impose_mpls_on_built_frame(
+            &mut out,
+            frame_len,
+            eth_len,
+            inner_meta,
+            decision,
+            forwarding,
+        ) {
+            Ok(new_len) => {
+                out.truncate(new_len);
+                out_frames.push((out, None));
+            }
+            Err(()) => {
+                crate::afxdp::cos::redirect_pool::recycle(out);
+                for rem in iter {
+                    crate::afxdp::cos::redirect_pool::recycle(rem);
+                }
+                for (built, _) in out_frames {
+                    crate::afxdp::cos::redirect_pool::recycle(built);
+                }
+                return None;
+            }
+        }
+    }
+    Some(out_frames)
 }
