@@ -379,6 +379,28 @@ impl MplsLfib {
         egress_ifindex: i32,
         next_hop: Option<IpAddr>,
     ) -> Option<&MplsImpositionEntry> {
+        self.lookup_imposition_with_min_prefix_len(
+            dst_ip,
+            routing_domain,
+            egress_ifindex,
+            next_hop,
+            0,
+        )
+    }
+
+    /// #20029: Prefix-bound LPM lookup requiring the matched imposition rule to
+    /// be at least as specific as the winning FIB route (`rule.prefix_len >=
+    /// min_prefix_len`). Because rules are sorted descending by `prefix_len`,
+    /// the scan terminates immediately once `rule.prefix_len < min_prefix_len`.
+    #[inline]
+    pub(crate) fn lookup_imposition_with_min_prefix_len(
+        &self,
+        dst_ip: IpAddr,
+        routing_domain: u32,
+        egress_ifindex: i32,
+        next_hop: Option<IpAddr>,
+        min_prefix_len: u8,
+    ) -> Option<&MplsImpositionEntry> {
         if !self.has_imposition {
             return None;
         }
@@ -391,6 +413,9 @@ impl MplsLfib {
                     _ => None,
                 };
                 for rule in rules {
+                    if rule.prefix_len < min_prefix_len {
+                        break;
+                    }
                     if (dst_bits & rule.mask) != rule.net {
                         continue;
                     }
@@ -414,6 +439,9 @@ impl MplsLfib {
                     _ => None,
                 };
                 for rule in rules {
+                    if rule.prefix_len < min_prefix_len {
+                        break;
+                    }
                     if (dst_bits & rule.mask) != rule.net {
                         continue;
                     }

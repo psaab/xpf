@@ -1,8 +1,22 @@
 //! Campaign 2 regression tests for `afxdp::mpls_stage` (#19973, #20029, #20424, #20430).
 
 use super::*;
-use crate::mpls::{MplsAction, MplsDropReason, MplsLfibBuilder, MplsNexthop, MplsTtlMode};
+use crate::mpls::lfib::MplsDropReason;
+use crate::mpls::{MplsAction, MplsLfibBuilder, MplsNexthop, MplsTtlMode};
 use smallvec::smallvec;
+
+fn test_egress(src_mac: [u8; 6]) -> EgressInterface {
+    EgressInterface {
+        bind_ifindex: 10,
+        vlan_id: 0,
+        mtu: 1500,
+        src_mac,
+        zone_id: 0,
+        redundancy_group: 0,
+        primary_v4: None,
+        primary_v6: None,
+    }
+}
 
 #[test]
 fn mpls_ttl_exceeded_v6_selects_global_or_lo0_never_ll_offlink_20424() {
@@ -29,13 +43,7 @@ fn mpls_ttl_exceeded_v6_selects_global_or_lo0_never_ll_offlink_20424() {
 
     let base_fwd = |connected: Vec<ConnectedRouteV6>, add_lo0_name: bool| -> ForwardingState {
         let mut fwd = ForwardingState::default();
-        fwd.egress.insert(
-            10,
-            EgressInterface {
-                src_mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
-                ..Default::default()
-            },
-        );
+        fwd.egress.insert(10, test_egress([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]));
         if add_lo0_name {
             fwd.ifindex_to_config_name.insert(1, "lo0.0".to_string());
         }
@@ -50,20 +58,22 @@ fn mpls_ttl_exceeded_v6_selects_global_or_lo0_never_ll_offlink_20424() {
                 table: "inet6.0".into(),
                 ifindex: 10,
                 host: ll_self,
-                prefix: ipnet::Ipv6Net::new(ll_self, 64).unwrap(),
+                prefix: PrefixV6::from_net(ipnet::Ipv6Net::new(ll_self, 64).unwrap()),
+                scope: 0,
                 tunnel_endpoint_id: 0,
             },
             ConnectedRouteV6 {
                 table: "inet6.0".into(),
                 ifindex: 10,
                 host: global_self,
-                prefix: ipnet::Ipv6Net::new(global_self, 64).unwrap(),
+                prefix: PrefixV6::from_net(ipnet::Ipv6Net::new(global_self, 64).unwrap()),
+                scope: 0,
                 tunnel_endpoint_id: 0,
             },
         ],
         false,
     );
-    let mut tx = crate::afxdp::worker::WorkerTxPipeline::default();
+    let mut tx = crate::afxdp::worker::WorkerTxPipeline::empty_for_test();
     let f_off = make_v6_mpls_frame(offlink_src);
     maybe_emit_mpls_ttl_exceeded(&f_off, 14, 18, 10, &fwd_dual, &mut tx);
     let req = tx.pending_tx_local.pop_front().expect("emits ICMPv6 TE");
@@ -76,14 +86,16 @@ fn mpls_ttl_exceeded_v6_selects_global_or_lo0_never_ll_offlink_20424() {
                 table: "inet6.0".into(),
                 ifindex: 10,
                 host: ll_self,
-                prefix: ipnet::Ipv6Net::new(ll_self, 64).unwrap(),
+                prefix: PrefixV6::from_net(ipnet::Ipv6Net::new(ll_self, 64).unwrap()),
+                scope: 0,
                 tunnel_endpoint_id: 0,
             },
             ConnectedRouteV6 {
                 table: "inet6.0".into(),
                 ifindex: 1,
                 host: lo0_self,
-                prefix: ipnet::Ipv6Net::new(lo0_self, 128).unwrap(),
+                prefix: PrefixV6::from_net(ipnet::Ipv6Net::new(lo0_self, 128).unwrap()),
+                scope: 0,
                 tunnel_endpoint_id: 0,
             },
         ],
@@ -99,14 +111,15 @@ fn mpls_ttl_exceeded_v6_selects_global_or_lo0_never_ll_offlink_20424() {
             table: "inet6.0".into(),
             ifindex: 10,
             host: ll_self,
-            prefix: ipnet::Ipv6Net::new(ll_self, 64).unwrap(),
+            prefix: PrefixV6::from_net(ipnet::Ipv6Net::new(ll_self, 64).unwrap()),
+            scope: 0,
             tunnel_endpoint_id: 0,
         }],
         false,
     );
     maybe_emit_mpls_ttl_exceeded(&f_off, 14, 18, 10, &fwd_ll_only, &mut tx);
     assert!(tx.pending_tx_local.is_empty(), "must not emit LL-sourced TE off-link");
-    assert_eq!(fwd_ll_only.mpls.stats.ttl_exceeded_icmp_tx.get(), 0);
+    assert_eq!(fwd_ll_only.mpls.stats.ttl_exceeded_icmp_tx.load(), 0);
 
     let f_on = make_v6_mpls_frame(onlink_src);
     maybe_emit_mpls_ttl_exceeded(&f_on, 14, 18, 10, &fwd_ll_only, &mut tx);
@@ -117,18 +130,12 @@ fn mpls_ttl_exceeded_v6_selects_global_or_lo0_never_ll_offlink_20424() {
 #[test]
 fn mpls_ttl_exceeded_suppressed_and_unbuildable_spend_no_token_20430() {
     let mut fwd = ForwardingState::default();
-    fwd.egress.insert(
-        10,
-        EgressInterface {
-            src_mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
-            ..Default::default()
-        },
-    );
+    fwd.egress.insert(10, test_egress([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]));
     fwd.connected_v4.push(ConnectedRouteV4 {
         table: "inet.0".into(),
         ifindex: 10,
         host: Ipv4Addr::new(10, 0, 1, 1),
-        prefix: ipnet::Ipv4Net::new(Ipv4Addr::new(10, 0, 1, 0), 24).unwrap(),
+        prefix: PrefixV4::from_net(ipnet::Ipv4Net::new(Ipv4Addr::new(10, 0, 1, 0), 24).unwrap()),
         tunnel_endpoint_id: 0,
     });
     let mk_v4 = |src: [u8; 4], dst: [u8; 4]| {
@@ -145,7 +152,7 @@ fn mpls_ttl_exceeded_suppressed_and_unbuildable_spend_no_token_20430() {
         f[34..38].copy_from_slice(&dst);
         f
     };
-    let mut tx = crate::afxdp::worker::WorkerTxPipeline::default();
+    let mut tx = crate::afxdp::worker::WorkerTxPipeline::empty_for_test();
     for _ in 0..256 {
         maybe_emit_mpls_ttl_exceeded(&mk_v4([192, 0, 2, 10], [10, 0, 1, 255]), 14, 18, 10, &fwd, &mut tx);
         maybe_emit_mpls_ttl_exceeded(&mk_v4([192, 0, 2, 10], [224, 0, 0, 1]), 14, 18, 10, &fwd, &mut tx);
@@ -186,7 +193,7 @@ fn mpls_swap_unresolved_nexthop_triggers_budgeted_probe_and_forwards_after_learn
         vec!["10.0.2.2".into()],
         vec!["ge-0/0/2.0".into()],
         String::new(),
-        crate::mpls::MplsRouteSource::Static,
+        "static".into(),
     )
     .unwrap();
     fwd.mpls = Arc::new(b.build());
@@ -267,4 +274,209 @@ fn mpls_swap_unresolved_nexthop_triggers_budgeted_probe_and_forwards_after_learn
         matches!(out3, MplsIngressOutcome::Transmit { egress_ifindex: 20, .. }),
         "learned neighbor must immediately restore MPLS swap forwarding: {out3:?}"
     );
+}
+
+#[test]
+fn mpls_imposition_respects_unlabelled_more_specific_and_next_table_leak_20029() {
+    use crate::mpls::MplsImpositionEntry;
+
+    // 1. Labelled 0.0.0.0/0 (label 100) + unlabelled 10.9.0.0/16 via the SAME
+    //    next hop 192.0.2.1 on egress 20: 10.9.1.1 must stay plain IPv4 (0x0800),
+    //    while 10.8.1.1 must impose label 100 (0x8847).
+    let nh_v4 = Ipv4Addr::new(192, 0, 2, 1);
+    let mut fwd = ForwardingState::default();
+    fwd.routes_v4.insert(
+        "inet.0".to_string(),
+        vec![
+            RouteEntryV4 {
+                prefix: PrefixV4::from_net(ipnet::Ipv4Net::new(Ipv4Addr::new(10, 9, 0, 0), 16).unwrap()),
+                next_hops: vec![RouteNextHopV4 {
+                    next_hop: Some(nh_v4),
+                    ifindex: 20,
+                    logical_interface_id: 20,
+                    tunnel_endpoint_id: 0,
+                    link_down: false,
+                    weight: 1,
+                }],
+                discard: false,
+                reject: false,
+                flags: 0,
+                next_table: String::new(),
+                preference: 5,
+                mtu: 0,
+                rule_priority: 0,
+            },
+            RouteEntryV4 {
+                prefix: PrefixV4::from_net(ipnet::Ipv4Net::new(Ipv4Addr::UNSPECIFIED, 0).unwrap()),
+                next_hops: vec![RouteNextHopV4 {
+                    next_hop: Some(nh_v4),
+                    ifindex: 20,
+                    logical_interface_id: 20,
+                    tunnel_endpoint_id: 0,
+                    link_down: false,
+                    weight: 1,
+                }],
+                discard: false,
+                reject: false,
+                flags: 0,
+                next_table: String::new(),
+                preference: 5,
+                mtu: 0,
+                rule_priority: 0,
+            },
+        ],
+    );
+    // 2. Next-table leak from VRF blue (domain 7) into VRF red (domain 9),
+    //    where red.inet.0 holds a labelled 10.50.0.0/16 route (label 500).
+    fwd.has_routing_domains = true;
+    fwd.ifindex_to_routing_domain.insert(11, 7);
+    fwd.install_tables.insert(
+        7,
+        InstallTables {
+            v4: Some("blue.inet.0".into()),
+            v6: Some("blue.inet6.0".into()),
+            h2: 7,
+        },
+    );
+    fwd.install_tables.insert(
+        9,
+        InstallTables {
+            v4: Some("red.inet.0".into()),
+            v6: Some("red.inet6.0".into()),
+            h2: 9,
+        },
+    );
+    fwd.leak_rules_v4.insert(
+        "blue.inet.0".to_string(),
+        vec![LeakRuleV4 {
+            prefix: PrefixV4::from_net(ipnet::Ipv4Net::new(Ipv4Addr::new(10, 50, 0, 0), 16).unwrap()),
+            next_table: "red.inet.0".into(),
+            rule_priority: 100,
+            post_table: false,
+            incarnation: 1,
+        }],
+    );
+    fwd.routes_v4.insert(
+        "red.inet.0".to_string(),
+        vec![RouteEntryV4 {
+            prefix: PrefixV4::from_net(ipnet::Ipv4Net::new(Ipv4Addr::new(10, 50, 0, 0), 16).unwrap()),
+            next_hops: vec![RouteNextHopV4 {
+                next_hop: Some(nh_v4),
+                ifindex: 20,
+                logical_interface_id: 20,
+                tunnel_endpoint_id: 0,
+                link_down: false,
+                weight: 1,
+            }],
+            discard: false,
+            reject: false,
+            flags: 0,
+            next_table: String::new(),
+            preference: 5,
+            mtu: 0,
+            rule_priority: 0,
+        }],
+    );
+
+    let mut b = MplsLfibBuilder::new();
+    b.add_imposition_v4(
+        0,
+        Ipv4Addr::UNSPECIFIED,
+        0,
+        Some(nh_v4),
+        20,
+        MplsImpositionEntry {
+            out_labels: smallvec![100],
+            ttl_mode: MplsTtlMode::Uniform,
+            exp_override: None,
+        },
+    );
+    b.add_imposition_v4(
+        9,
+        Ipv4Addr::new(10, 50, 0, 0),
+        16,
+        Some(nh_v4),
+        20,
+        MplsImpositionEntry {
+            out_labels: smallvec![500],
+            ttl_mode: MplsTtlMode::Uniform,
+            exp_override: None,
+        },
+    );
+    fwd.mpls = Arc::new(b.build());
+    fwd.has_mpls = true;
+
+    let decision = SessionDecision {
+        resolution: ForwardingResolution {
+            disposition: ForwardingDisposition::ForwardCandidate,
+            local_ifindex: 0,
+            egress_ifindex: 20,
+            tx_ifindex: 20,
+            tunnel_endpoint_id: 0,
+            next_hop: Some(IpAddr::V4(nh_v4)),
+            neighbor_mac: None,
+            src_mac: None,
+            tx_vlan_id: 0,
+            source_ifindex: 0,
+            route_mtu: 0,
+            transport_route_mtu: 0,
+            outer_egress_ifindex: 0,
+        },
+        nat: crate::nat::NatDecision::default(),
+        install_table_domain: 0,
+        install_table_check: 0,
+    };
+
+    let build_v4_pkt = |dst: [u8; 4]| -> Vec<u8> {
+        let mut p = vec![0u8; 64];
+        p[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        p[14] = 0x45;
+        p[16..18].copy_from_slice(&20u16.to_be_bytes());
+        p[22] = 64;
+        p[23] = 17;
+        p[26..30].copy_from_slice(&[10, 1, 1, 1]);
+        p[30..34].copy_from_slice(&dst);
+        p
+    };
+    let meta_global = ForwardPacketMeta {
+        addr_family: libc::AF_INET as u8,
+        l3_offset: 14,
+        ingress_ifindex: 10,
+        ..Default::default()
+    };
+
+    // Unlabelled more-specific 10.9.1.1 must NOT inherit 0/0's label 100.
+    let dst_unlabelled = IpAddr::V4(Ipv4Addr::new(10, 9, 1, 1));
+    assert!(!decision_has_mpls_imposition(&decision, dst_unlabelled, 0, &fwd));
+    let mut pkt_unlabelled = build_v4_pkt([10, 9, 1, 1]);
+    assert_eq!(mpls_imposition_overhead_for_frame(&pkt_unlabelled, meta_global, &decision, &fwd), 0);
+    let len_unlabelled = maybe_impose_mpls_on_built_frame(&mut pkt_unlabelled, 34, 14, meta_global, &decision, &fwd).unwrap();
+    assert_eq!(len_unlabelled, 34);
+    assert_eq!(u16::from_be_bytes([pkt_unlabelled[12], pkt_unlabelled[13]]), 0x0800);
+
+    // Default-matched 10.8.1.1 MUST impose label 100 (0x8847).
+    let dst_default = IpAddr::V4(Ipv4Addr::new(10, 8, 1, 1));
+    assert!(decision_has_mpls_imposition(&decision, dst_default, 0, &fwd));
+    let mut pkt_default = build_v4_pkt([10, 8, 1, 1]);
+    assert_eq!(mpls_imposition_overhead_for_frame(&pkt_default, meta_global, &decision, &fwd), 4);
+    let len_default = maybe_impose_mpls_on_built_frame(&mut pkt_default, 34, 14, meta_global, &decision, &fwd).unwrap();
+    assert_eq!(len_default, 38);
+    assert_eq!(u16::from_be_bytes([pkt_default[12], pkt_default[13]]), 0x8847);
+    assert_eq!(u32::from_be_bytes([pkt_default[14], pkt_default[15], pkt_default[16], pkt_default[17]]) >> 12, 100);
+
+    // Leaked VRF blue (ifindex 11 -> domain 7) -> VRF red (domain 9) MUST push label 500.
+    let meta_blue = ForwardPacketMeta {
+        addr_family: libc::AF_INET as u8,
+        l3_offset: 14,
+        ingress_ifindex: 11,
+        ..Default::default()
+    };
+    let dst_leaked = IpAddr::V4(Ipv4Addr::new(10, 50, 1, 1));
+    assert!(decision_has_mpls_imposition(&decision, dst_leaked, 7, &fwd));
+    let mut pkt_leaked = build_v4_pkt([10, 50, 1, 1]);
+    assert_eq!(mpls_imposition_overhead_for_frame(&pkt_leaked, meta_blue, &decision, &fwd), 4);
+    let len_leaked = maybe_impose_mpls_on_built_frame(&mut pkt_leaked, 34, 14, meta_blue, &decision, &fwd).unwrap();
+    assert_eq!(len_leaked, 38);
+    assert_eq!(u16::from_be_bytes([pkt_leaked[12], pkt_leaked[13]]), 0x8847);
+    assert_eq!(u32::from_be_bytes([pkt_leaked[14], pkt_leaked[15], pkt_leaked[16], pkt_leaked[17]]) >> 12, 500);
 }

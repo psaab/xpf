@@ -554,24 +554,14 @@ fn select_mpls_icmp_local_v4(
     ingress_ifindex: i32,
 ) -> Option<Ipv4Addr> {
     let is_peer_owned = |ifidx: i32, host: Ipv4Addr| {
-        forwarding
-            .connected_v4_peer_owned
-            .iter()
-            .any(|held| held.ifindex == ifidx && held.host == host)
+        forwarding.connected_v4_peer_owned.iter().any(|h| h.ifindex == ifidx && h.host == host)
     };
-    if let Some(primary) = forwarding
-        .egress
-        .get(&ingress_ifindex)
-        .and_then(|e| e.primary_v4)
-        && !is_peer_owned(ingress_ifindex, primary)
+    if let Some(p) = forwarding.egress.get(&ingress_ifindex).and_then(|e| e.primary_v4)
+        && !is_peer_owned(ingress_ifindex, p)
     {
-        return Some(primary);
+        return Some(p);
     }
-    forwarding
-        .connected_v4
-        .iter()
-        .find(|c| c.ifindex == ingress_ifindex && !is_peer_owned(c.ifindex, c.host))
-        .map(|c| c.host)
+    forwarding.connected_v4.iter().find(|c| c.ifindex == ingress_ifindex && !is_peer_owned(c.ifindex, c.host)).map(|c| c.host)
 }
 
 /// #20424: Scope-aware IPv6 source selection for MPLS ICMPv6 Time Exceeded
@@ -587,82 +577,40 @@ fn select_mpls_icmp_local_v6(
     let reply_dst_is_ll =
         matches!(inner_src_ip, Some(IpAddr::V6(v6)) if v6.is_unicast_link_local());
     let is_peer_owned = |ifidx: i32, host: Ipv6Addr| {
-        forwarding
-            .connected_v6_peer_owned
-            .iter()
-            .any(|held| held.ifindex == ifidx && held.host == host)
+        forwarding.connected_v6_peer_owned.iter().any(|h| h.ifindex == ifidx && h.host == host)
     };
-    if let Some(primary) = forwarding
-        .egress
-        .get(&ingress_ifindex)
-        .and_then(|e| e.primary_v6)
-        && !is_peer_owned(ingress_ifindex, primary)
-        && (!primary.is_unicast_link_local() || reply_dst_is_ll)
+    if let Some(p) = forwarding.egress.get(&ingress_ifindex).and_then(|e| e.primary_v6)
+        && !is_peer_owned(ingress_ifindex, p)
+        && (!p.is_unicast_link_local() || reply_dst_is_ll)
     {
-        return Some(primary);
+        return Some(p);
     }
     let mut ingress_ll: Option<Ipv6Addr> = None;
     for c in &forwarding.connected_v6 {
-        if c.ifindex != ingress_ifindex || is_peer_owned(c.ifindex, c.host) {
-            continue;
-        }
-        if !c.host.is_unicast_link_local() {
-            return Some(c.host);
-        }
-        if reply_dst_is_ll && ingress_ll.is_none() {
-            ingress_ll = Some(c.host);
-        }
+        if c.ifindex != ingress_ifindex || is_peer_owned(c.ifindex, c.host) { continue; }
+        if !c.host.is_unicast_link_local() { return Some(c.host); }
+        if reply_dst_is_ll && ingress_ll.is_none() { ingress_ll = Some(c.host); }
     }
-    if ingress_ll.is_some() {
-        return ingress_ll;
-    }
-    let routing_instance = forwarding
-        .ifindex_to_routing_instance
-        .get(&ingress_ifindex)
-        .map(String::as_str)
-        .unwrap_or("");
-    let mut loopback_primary: Option<Ipv6Addr> = None;
-    let mut interface_primary: Option<Ipv6Addr> = None;
+    if ingress_ll.is_some() { return ingress_ll; }
+    let routing_instance = forwarding.ifindex_to_routing_instance.get(&ingress_ifindex).map(String::as_str).unwrap_or("");
+    let (mut loopback_primary, mut interface_primary) = (None, None);
     for connected in &forwarding.connected_v6 {
-        if is_peer_owned(connected.ifindex, connected.host) {
-            continue;
-        }
-        let connected_in_instance = if routing_instance.is_empty() {
+        if is_peer_owned(connected.ifindex, connected.host) { continue; }
+        let in_inst = if routing_instance.is_empty() {
             connected.table.is_empty() || connected.table == "inet6.0"
         } else {
             connected.table.strip_suffix(".inet6.0") == Some(routing_instance)
         };
-        let connected_instance = forwarding
-            .ifindex_to_routing_instance
-            .get(&connected.ifindex)
-            .map(String::as_str)
-            .unwrap_or("");
-        if !connected_in_instance || connected_instance != routing_instance {
-            continue;
-        }
-        let source = forwarding
-            .egress
-            .get(&connected.ifindex)
+        let conn_inst = forwarding.ifindex_to_routing_instance.get(&connected.ifindex).map(String::as_str).unwrap_or("");
+        if !in_inst || conn_inst != routing_instance { continue; }
+        let source = forwarding.egress.get(&connected.ifindex)
             .and_then(|e| e.primary_v6)
             .filter(|a| !a.is_unicast_link_local() && !is_peer_owned(connected.ifindex, *a))
             .unwrap_or(connected.host);
-        if source.is_unicast_link_local() {
-            continue;
-        }
-        let name = forwarding
-            .ifindex_to_config_name
-            .get(&connected.ifindex)
-            .map(String::as_str)
-            .unwrap_or("");
-        let is_loopback = name == "lo0" || name.starts_with("lo0.");
-        let slot = if is_loopback {
-            &mut loopback_primary
-        } else {
-            &mut interface_primary
-        };
-        if slot.is_none() {
-            *slot = Some(source);
-        }
+        if source.is_unicast_link_local() { continue; }
+        let name = forwarding.ifindex_to_config_name.get(&connected.ifindex).map(String::as_str).unwrap_or("");
+        let slot = if name == "lo0" || name.starts_with("lo0.") { &mut loopback_primary } else { &mut interface_primary };
+        if slot.is_none() { *slot = Some(source); }
     }
     loopback_primary.or(interface_primary)
 }
@@ -769,6 +717,34 @@ pub(in crate::afxdp) fn extract_frame_dst_ip(
     }
 }
 
+/// #20029: resolve the winning FIB route's `(resolving_domain, prefix_len)`
+/// before querying `MplsLfib` so an unlabelled more-specific route never
+/// inherits a broader labelled route's stack and leaked / next-table routes
+/// impose labels from the target table.
+#[inline]
+fn lookup_resolved_imposition<'a>(
+    dst_ip: IpAddr,
+    initial_domain: u32,
+    egress_ifindex: i32,
+    next_hop: Option<IpAddr>,
+    forwarding: &'a ForwardingState,
+) -> Option<&'a crate::mpls::MplsImpositionEntry> {
+    let (domain, min_prefix_len) =
+        crate::afxdp::forwarding::resolve_winning_route_for_mpls_imposition(
+            forwarding,
+            dst_ip,
+            initial_domain,
+        )
+        .unwrap_or((initial_domain, 0));
+    forwarding.mpls.lookup_imposition_with_min_prefix_len(
+        dst_ip,
+        domain,
+        egress_ifindex,
+        next_hop,
+        min_prefix_len,
+    )
+}
+
 /// Fast zero-alloc check used by `flow_cache_hit.rs` and `tx/dispatch/mod.rs` to
 /// disable in-place UMEM rewrite on routes requiring IP-to-MPLS label imposition.
 #[inline]
@@ -790,15 +766,14 @@ pub(in crate::afxdp) fn decision_has_mpls_imposition(
     } else {
         routing_domain
     };
-    forwarding
-        .mpls
-        .lookup_imposition(
-            effective_dst,
-            domain,
-            decision.resolution.egress_ifindex,
-            decision.resolution.next_hop,
-        )
-        .is_some()
+    lookup_resolved_imposition(
+        effective_dst,
+        domain,
+        decision.resolution.egress_ifindex,
+        decision.resolution.next_hop,
+        forwarding,
+    )
+    .is_some()
 }
 
 /// Derives the effective routing domain for IP-to-MPLS label imposition.
@@ -847,16 +822,15 @@ pub(in crate::afxdp) fn mpls_imposition_overhead_for_frame(
         return 0;
     };
     let domain = effective_imposition_domain(decision, meta, forwarding);
-    forwarding
-        .mpls
-        .lookup_imposition(
-            dst_ip,
-            domain,
-            decision.resolution.egress_ifindex,
-            decision.resolution.next_hop,
-        )
-        .map(|imp| imp.out_labels.len() * MPLS_LABEL_BYTES)
-        .unwrap_or(0)
+    lookup_resolved_imposition(
+        dst_ip,
+        domain,
+        decision.resolution.egress_ifindex,
+        decision.resolution.next_hop,
+        forwarding,
+    )
+    .map(|imp| imp.out_labels.len() * MPLS_LABEL_BYTES)
+    .unwrap_or(0)
 }
 
 /// Applies an MPLS VRF-pop target routing table as fallback ONLY when stateless
@@ -910,11 +884,12 @@ pub(in crate::afxdp) fn maybe_impose_mpls_on_built_frame(
         return Ok(frame_len);
     };
     let domain = effective_imposition_domain(decision, meta, forwarding);
-    let Some(imp) = forwarding.mpls.lookup_imposition(
+    let Some(imp) = lookup_resolved_imposition(
         dst_ip,
         domain,
         decision.resolution.egress_ifindex,
         decision.resolution.next_hop,
+        forwarding,
     ) else {
         return Ok(frame_len);
     };
