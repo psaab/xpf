@@ -160,26 +160,28 @@ type flowSteeringBalancer struct {
 	// stateMu guards configuration, capability cache, rate baselines, pending
 	// deletions, and managed hardware rules. NEVER held across SIOCETHTOOL
 	// ioctls, `statusFn()`, or goroutine joins.
-	stateMu           sync.Mutex
-	configGen         uint64
-	enabled           bool
-	workers           int
-	allowed           []string
-	ifaceProbe        map[string]flowSteerProbeEntry
-	installBackoff    map[string]flowSteerBackoffEntry
-	ineffectiveUntil  map[string]map[flowSteerTuple]time.Time
-	prevBytes         map[flowSteerBaselineKey]flowSteerBaseline
-	prevWorkerRuntime map[uint32]flowSteerWorkerSample
-	lastWorkerCPU     map[uint32]float64
-	workerCPUEpoch    uint64
-	lastCPUMoveEpoch  map[string]map[uint32]uint64
-	lastStatusPID     int
-	lastStatusHasMeas bool
-	lastStatusMeasSeq uint64
-	lastStatusObsSeq  uint64
-	statusSnapCount   uint64
-	managedRules      map[string]map[flowSteerTuple]*managedFlowRule
-	pendingDeletes    []pendingRuleDelete
+	stateMu              sync.Mutex
+	configGen            uint64
+	enabled              bool
+	workers              int
+	allowed              []string
+	ifaceProbe           map[string]flowSteerProbeEntry
+	installBackoff       map[string]flowSteerBackoffEntry
+	installedFlowTypes   map[string]map[string]bool
+	unsupportedFlowTypes map[string]map[string]bool
+	ineffectiveUntil     map[string]map[flowSteerTuple]time.Time
+	prevBytes            map[flowSteerBaselineKey]flowSteerBaseline
+	prevWorkerRuntime    map[uint32]flowSteerWorkerSample
+	lastWorkerCPU        map[uint32]float64
+	workerCPUEpoch       uint64
+	lastCPUMoveEpoch     map[string]map[uint32]uint64
+	lastStatusPID        int
+	lastStatusHasMeas    bool
+	lastStatusMeasSeq    uint64
+	lastStatusObsSeq     uint64
+	statusSnapCount      uint64
+	managedRules         map[string]map[flowSteerTuple]*managedFlowRule
+	pendingDeletes       []pendingRuleDelete
 }
 
 func newFlowSteeringBalancer(nic flowSteerNIC, statusFn flowSteerStatusFn) *flowSteeringBalancer {
@@ -187,19 +189,21 @@ func newFlowSteeringBalancer(nic flowSteerNIC, statusFn flowSteerStatusFn) *flow
 		nic = newIoctlFlowSteerNIC()
 	}
 	return &flowSteeringBalancer{
-		nic:               nic,
-		statusFn:          statusFn,
-		nowFn:             time.Now,
-		tickInterval:      flowSteerTickInterval,
-		reconcileCh:       make(chan struct{}, 1),
-		ifaceProbe:        make(map[string]flowSteerProbeEntry),
-		installBackoff:    make(map[string]flowSteerBackoffEntry),
-		ineffectiveUntil:  make(map[string]map[flowSteerTuple]time.Time),
-		prevBytes:         make(map[flowSteerBaselineKey]flowSteerBaseline),
-		prevWorkerRuntime: make(map[uint32]flowSteerWorkerSample),
-		lastWorkerCPU:     make(map[uint32]float64),
-		lastCPUMoveEpoch:  make(map[string]map[uint32]uint64),
-		managedRules:      make(map[string]map[flowSteerTuple]*managedFlowRule),
+		nic:                  nic,
+		statusFn:             statusFn,
+		nowFn:                time.Now,
+		tickInterval:         flowSteerTickInterval,
+		reconcileCh:          make(chan struct{}, 1),
+		ifaceProbe:           make(map[string]flowSteerProbeEntry),
+		installBackoff:       make(map[string]flowSteerBackoffEntry),
+		installedFlowTypes:   make(map[string]map[string]bool),
+		unsupportedFlowTypes: make(map[string]map[string]bool),
+		ineffectiveUntil:     make(map[string]map[flowSteerTuple]time.Time),
+		prevBytes:            make(map[flowSteerBaselineKey]flowSteerBaseline),
+		prevWorkerRuntime:    make(map[uint32]flowSteerWorkerSample),
+		lastWorkerCPU:        make(map[uint32]float64),
+		lastCPUMoveEpoch:     make(map[string]map[uint32]uint64),
+		managedRules:         make(map[string]map[flowSteerTuple]*managedFlowRule),
 	}
 }
 
@@ -385,6 +389,8 @@ func (b *flowSteeringBalancer) Reconcile(enabled bool, workers int, allowed []st
 		// probes NIC capabilities fresh.
 		clear(b.ifaceProbe)
 		clear(b.installBackoff)
+		clear(b.installedFlowTypes)
+		clear(b.unsupportedFlowTypes)
 		clear(b.ineffectiveUntil)
 		clear(b.prevBytes)
 		clear(b.prevWorkerRuntime)
@@ -419,6 +425,16 @@ func (b *flowSteeringBalancer) Reconcile(enabled bool, workers int, allowed []st
 	for iface := range b.installBackoff {
 		if !allowedSet[iface] {
 			delete(b.installBackoff, iface)
+		}
+	}
+	for iface := range b.installedFlowTypes {
+		if !allowedSet[iface] {
+			delete(b.installedFlowTypes, iface)
+		}
+	}
+	for iface := range b.unsupportedFlowTypes {
+		if !allowedSet[iface] {
+			delete(b.unsupportedFlowTypes, iface)
 		}
 	}
 	for iface := range b.ineffectiveUntil {
@@ -927,6 +943,7 @@ func (b *flowSteeringBalancer) computeTickPlan(
 			elephantsByQueue,
 			b.managedRules[iface],
 			b.ineffectiveUntil[iface],
+			b.unsupportedFlowTypes[iface],
 			now,
 		)
 		if len(moves) > 0 {
@@ -1265,6 +1282,7 @@ func (b *flowSteeringBalancer) executeMoveBatchesOffLock(
 						slog.Warn("flow-steering: ntuple rule delete unsupported during replace, disabling interface",
 							"iface", iface, "rule_id", mv.oldRuleID, "err", err)
 						b.markInterfacePermanentUnsupported(iface, planGen)
+						b.drainPendingDeletes(ctx)
 						break
 					}
 					if isEthtoolRuleAbsentErr(err) {
@@ -1298,9 +1316,15 @@ func (b *flowSteeringBalancer) executeMoveBatchesOffLock(
 					return
 				}
 				if isEthtoolPermanentUnsupportedErr(err) {
-					slog.Warn("flow-steering: ntuple rule install unsupported, disabling interface",
-						"iface", iface, "err", err)
+					if b.recordPerFlowTypeUnsupported(iface, planGen, mv.tuple.flowType) {
+						slog.Warn("flow-steering: ntuple rule install unsupported for flow type, skipping flow type",
+							"iface", iface, "flow_type", mv.tuple.flowType, "err", err)
+						continue
+					}
+					slog.Warn("flow-steering: ntuple rule install unsupported, disabling interface and reclaiming rules",
+						"iface", iface, "flow_type", mv.tuple.flowType, "err", err)
 					b.markInterfacePermanentUnsupported(iface, planGen)
+					b.drainPendingDeletes(ctx)
 					break
 				}
 				if isEthtoolNoSpaceErr(err) {
@@ -1374,6 +1398,30 @@ func (b *flowSteeringBalancer) markInterfacePermanentUnsupported(iface string, g
 		return
 	}
 	b.ifaceProbe[iface] = flowSteerProbeEntry{status: flowSteerProbeUnsupportedPermanent}
+	// Enqueue any already-managed rules on iface for deletion so disabling the
+	// interface never strands rules installed earlier (#20279).
+	b.enqueueInterfaceManagedRulesLocked(iface)
+}
+
+// recordPerFlowTypeUnsupported distinguishes a per-flow-type driver refusal
+// (for example, i40e rejecting UDP after accepting TCP) from whole-interface
+// incapacity (#20279). Returns true iff iface has already succeeded on another
+// flow type and flowType was recorded as unsupported without disabling iface.
+func (b *flowSteeringBalancer) recordPerFlowTypeUnsupported(iface string, gen uint64, flowType string) bool {
+	b.stateMu.Lock()
+	defer b.stateMu.Unlock()
+	if b.configGen != gen || flowType == "" {
+		return false
+	}
+	installed := b.installedFlowTypes[iface]
+	if len(installed) == 0 || installed[flowType] {
+		return false
+	}
+	if b.unsupportedFlowTypes[iface] == nil {
+		b.unsupportedFlowTypes[iface] = make(map[string]bool)
+	}
+	b.unsupportedFlowTypes[iface][flowType] = true
+	return true
 }
 
 func (b *flowSteeringBalancer) recordInstallBackoff(iface string, initDelay, maxDelay time.Duration) {
@@ -1416,6 +1464,10 @@ func (b *flowSteeringBalancer) commitInstalledRule(
 		steeredSnap: snap,
 		missedTicks: 0,
 	}
+	if b.installedFlowTypes[iface] == nil {
+		b.installedFlowTypes[iface] = make(map[string]bool)
+	}
+	b.installedFlowTypes[iface][mv.tuple.flowType] = true
 	delete(b.installBackoff, iface)
 	if b.workerCPUEpoch > 0 {
 		if b.lastCPUMoveEpoch[iface] == nil {

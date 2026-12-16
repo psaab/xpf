@@ -80,6 +80,7 @@ func planRebalanceMoves(
 	elephantsByQueue map[uint32][]activeElephant,
 	managed map[flowSteerTuple]*managedFlowRule,
 	ineffectiveUntil map[flowSteerTuple]time.Time,
+	unsupportedFlowTypes map[string]bool,
 	now time.Time,
 ) []plannedSteerMove {
 	if len(validQueues) < 2 {
@@ -117,6 +118,9 @@ func planRebalanceMoves(
 
 	isEligible := func(el activeElephant) bool {
 		if movedTuples[el.tuple] {
+			return false
+		}
+		if unsupportedFlowTypes[el.tuple.flowType] {
 			return false
 		}
 		if until, ok := ineffectiveUntil[el.tuple]; ok && now.Before(until) {
