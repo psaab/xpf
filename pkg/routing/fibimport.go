@@ -426,11 +426,12 @@ func ImportLearnedRoutes(tableIDs []int) ([]LearnedRoute, error) {
 //     real default was HA-filtered away. RTN_PROHIBIT stays excluded: it
 //     is a policy-refusal (ICMP administratively-prohibited), not a
 //     routing decision FRR or the operator's statics produce here.
-//   - A UNICAST ROUTE NEEDS A GATEWAY. Gateway-less unicast routes are directly
-//     connected and already reach the FIB from the interface snapshot.
-//     Requiring a gateway keeps the importer clear of the Rust side's
-//     bare-gateway ifindex inference, where a wrongly-shaped connected route
-//     would resolve to the wrong egress. Blackhole routes carry no gateway and
+//   - A UNICAST ROUTE NEEDS A GATEWAY, EXCEPT INTERFACE-ONLY EPHEMERAL ROUTES.
+//     Ordinary gateway-less unicast routes are directly connected and already
+//     reach the FIB from the interface snapshot. Owned RTProtoEphemeral (0x59)
+//     routes installed by CNI or Tailscale carry an explicit LinkIndex without
+//     a gateway (`dev <iface> proto 0x59`) and are imported as `@<netdev>`
+//     device-bound next hops (#19988). Blackhole routes carry no gateway and
 //     are handled separately.
 //   - AN ECMP ROUTE'S LIVE LEGS ARE IMPORTED WHOLE OR NOT AT ALL. Kernel
 //     multipath legs live in RTA_MULTIPATH with route.Gw nil. Every live leg
@@ -633,6 +634,7 @@ func nexthopDeadOrLinkDown(flags int) bool {
 // route the kernel can use; link-local legs keep the #9512 refusal. Legs
 // with no LinkIndex stay bare, unchanged.
 func learnedRouteNextHops(r netlink.Route, linkName func(int) (string, bool)) (nhs []string, weights []uint32, ok bool, unscoped net.IP) {
+	isEphemeral := int(r.Protocol) == RTProtoEphemeral
 	if len(r.MultiPath) > 0 {
 		nhs = make([]string, 0, len(r.MultiPath))
 		weights = make([]uint32, 0, len(r.MultiPath))
@@ -640,8 +642,20 @@ func learnedRouteNextHops(r netlink.Route, linkName func(int) (string, bool)) (n
 			if nh != nil && nexthopDeadOrLinkDown(nh.Flags) {
 				continue
 			}
-			if nh == nil || nh.Gw == nil {
+			if nh == nil {
 				return nil, nil, false, nil
+			}
+			if nh.Gw == nil {
+				if !isEphemeral || nh.LinkIndex <= 0 || linkName == nil {
+					return nil, nil, false, nil
+				}
+				name, found := linkName(nh.LinkIndex)
+				if !found || name == "" {
+					return nil, nil, false, nil
+				}
+				nhs = append(nhs, "@"+name)
+				weights = append(weights, uint32(nh.Hops)+1)
+				continue
 			}
 			leg, scoped := scopeLearnedGateway(nh.Gw, nh.LinkIndex, linkName)
 			if !scoped {
@@ -656,7 +670,17 @@ func learnedRouteNextHops(r netlink.Route, linkName func(int) (string, bool)) (n
 		return nhs, weights, true, nil
 	}
 	if r.Gw == nil {
-		return nil, nil, true, nil
+		if !isEphemeral || r.LinkIndex <= 0 {
+			return nil, nil, true, nil
+		}
+		if nexthopDeadOrLinkDown(r.Flags) || linkName == nil {
+			return nil, nil, false, nil
+		}
+		name, found := linkName(r.LinkIndex)
+		if !found || name == "" {
+			return nil, nil, false, nil
+		}
+		return []string{"@" + name}, []uint32{1}, true, nil
 	}
 	if nexthopDeadOrLinkDown(r.Flags) {
 		return nil, nil, false, nil
