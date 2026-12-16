@@ -37,10 +37,10 @@
 //!   and one branch on a hot field already inside `PortAllocatorLiveState`.
 
 use super::{
-    DeterministicV6, LiveAllocation, NatHolder, PersistentSourceKey, PortAllocator,
-    PortAllocatorLiveState, PortAllocatorShared, ReserveQuarantinePolicy, RetirePortQuarantine,
-    RevalidationReserveResult, TranslatedTuple, DETERMINISTIC_NAT64_BIB_TIMEOUT_NS,
-    MAX_NAT_HOLDER_WORKERS,
+    DeterministicV6, LiveAllocation, NatHolder, PersistentNatPermit, PersistentSourceKey,
+    PortAllocator, PortAllocatorLiveState, PortAllocatorShared, ReserveQuarantinePolicy,
+    RetirePortQuarantine, RevalidationReserveResult, TranslatedTuple,
+    DETERMINISTIC_NAT64_BIB_TIMEOUT_NS, MAX_NAT_HOLDER_WORKERS,
 };
 use crate::nat::idle_lease_sync_8121::DeterministicPortedIdentity;
 use crate::nat::source::SourceNatFlowKey;
@@ -399,6 +399,48 @@ fn apply_single_target_reserve(
 }
 
 impl PortAllocator {
+    /// #20066: record a persistent-NAT permission grant on `self` and propagate
+    /// it to every live carry target holding `key` (strict DAG `prev -> target`
+    /// order; called with `self.live` held and NO flow shard lock held).
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn record_and_propagate_persistent_permission_locked(
+        &self,
+        live: &mut PortAllocatorLiveState,
+        key: PersistentSourceKey,
+        permit: PersistentNatPermit,
+        flow: SourceNatFlowKey,
+        egress_scope: u32,
+        mint_from_zone: Option<&str>,
+        permit_epoch: u64,
+    ) {
+        live.record_persistent_permission_with_zones(
+            key,
+            permit,
+            flow,
+            egress_scope,
+            mint_from_zone,
+            permit_epoch,
+        );
+        if live.carry_targets.is_empty() {
+            return;
+        }
+        let targets = live_carry_targets(self, live);
+        for (target, _, _) in targets {
+            let mut target_live = target.lock_live();
+            if target_live.persistent_by_source.contains_key(&key) {
+                target.record_and_propagate_persistent_permission_locked(
+                    &mut target_live,
+                    key,
+                    permit,
+                    flow,
+                    egress_scope,
+                    mint_from_zone,
+                    permit_epoch,
+                );
+            }
+        }
+    }
+
     /// Strict carry propagation for probing window mints and lease
     /// reactivations. Must be called with `self.live` write guard held and NO
     /// flow shard guard held.

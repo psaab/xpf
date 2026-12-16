@@ -687,3 +687,775 @@ fn audit_consistency_excludes_address_only_flows_but_catches_missing_pat_bit_198
     assert!(alloc.shared.flows.remove_in_shard(&mut shard, &pat_flow).is_some());
     assert_eq!(alloc.shared.flows.counts(), (0, 0));
 }
+
+#[test]
+fn pba_overloaded_port_ha_synced_reserve_admits_distinct_remotes_and_enforces_bounds_19964() {
+    let v4_ips = [Ipv4Addr::new(203, 0, 113, 1)];
+    let pool_ips: Arc<[IpAddr]> = vec![IpAddr::V4(v4_ips[0])].into();
+    let cfg = PbaConfig {
+        block_size: 4,
+        max_blocks_per_host: 1,
+        active_block_timeout_ns: 0,
+        block_hold_down_ns: 120_000_000_000,
+        port_overloading_factor: 2,
+    };
+    let active = PortAllocator::new_with_pba_ips(pool_ips.clone(), 10000, 10015, cfg);
+    let standby = PortAllocator::new_with_pba_ips(pool_ips, 10000, 10015, cfg);
+    let sub1 = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 10));
+    let sub2 = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 20));
+    let now_ns = 10_000_000_000;
+
+    let mut active_flows = Vec::new();
+    for i in 0..5u16 {
+        let flow = SourceNatFlowKey {
+            protocol: 6,
+            src_ip: sub1,
+            dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1 + i as u8)),
+            src_port: 40000 + i,
+            dst_port: 443,
+            routing_scope: 0,
+        };
+        let tup = active
+            .allocate(&AllocRequest {
+                flow,
+                family_addresses: PoolAddressFamily::V4(&v4_ips),
+                family_offset: 0,
+                address_persistent: false,
+                persistent: None,
+                now_ns,
+                holder: NatHolder::Worker(0),
+                egress_scope: 0,
+                mint_from_zone: Some("trust"),
+                pcp_scope: None,
+                excluded: None,
+            })
+            .expect("active overloaded alloc must succeed");
+        active_flows.push((flow, tup));
+    }
+    // Verify active actually shared a port (5 flows across 4 ports in 1 block).
+    let distinct_ports: std::collections::HashSet<u16> =
+        active_flows.iter().map(|(_, t)| t.port).collect();
+    assert_eq!(distinct_ports.len(), 4);
+
+    // Import PBA lease and all 5 flows onto fresh standby.
+    let exported = active.export_pba_leases(now_ns);
+    assert_eq!(standby.import_pba_leases(&exported, now_ns), 1);
+    let mut accepted = 0usize;
+    for &(flow, tup) in &active_flows {
+        let mut prev = None;
+        if standby.reserve_flow_maybe_persistent(
+            flow,
+            tup,
+            0,
+            false,
+            now_ns,
+            NatHolder::SharedAuthority,
+            None,
+            false,
+            &mut prev,
+        ) {
+            accepted += 1;
+        }
+    }
+    assert_eq!(accepted, 5, "all 5 overloaded flows must import on standby");
+    assert_eq!(standby.shared.occupancy[0].occupied_count(), 4);
+    assert!(standby.audit_consistency("overload-ha").violations.is_empty());
+
+    // Find the shared port and the two flows sharing it.
+    let shared_port = active_flows[4].1.port;
+    let shared_tup = active_flows[4].1;
+    let mut prev = None;
+    // Duplicate 5-tuple (same remote) on shared port MUST be refused.
+    let dup_remote_flow = SourceNatFlowKey {
+        protocol: 6,
+        src_ip: sub1,
+        dst_ip: active_flows[4].0.dst_ip,
+        src_port: 49999,
+        dst_port: 443,
+        routing_scope: 0,
+    };
+    assert!(
+        !standby.reserve_flow_maybe_persistent(
+            dup_remote_flow,
+            shared_tup,
+            0,
+            false,
+            now_ns,
+            NatHolder::SharedAuthority,
+            None,
+            false,
+            &mut prev,
+        ),
+        "duplicate remote on overloaded port must be refused"
+    );
+    // 3rd distinct remote exceeding factor=2 MUST be refused.
+    let over_factor_flow = SourceNatFlowKey {
+        protocol: 6,
+        src_ip: sub1,
+        dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99)),
+        src_port: 49998,
+        dst_port: 443,
+        routing_scope: 0,
+    };
+    assert!(
+        !standby.reserve_flow_maybe_persistent(
+            over_factor_flow,
+            shared_tup,
+            0,
+            false,
+            now_ns,
+            NatHolder::SharedAuthority,
+            None,
+            false,
+            &mut prev,
+        ),
+        "exceeding port-overloading-factor must be refused"
+    );
+    // Foreign subscriber trying to share sub1's occupied port MUST be refused.
+    let foreign_flow = SourceNatFlowKey {
+        protocol: 6,
+        src_ip: sub2,
+        dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 88)),
+        src_port: 49997,
+        dst_port: 443,
+        routing_scope: 0,
+    };
+    assert!(
+        !standby.reserve_flow_maybe_persistent(
+            foreign_flow,
+            shared_tup,
+            0,
+            false,
+            now_ns,
+            NatHolder::SharedAuthority,
+            None,
+            false,
+            &mut prev,
+        ),
+        "foreign subscriber must not share another subscriber's overloaded port"
+    );
+
+    // Release one of the two flows sharing `shared_port` -> bit must stay occupied.
+    assert!(standby.release_flow(
+        active_flows[4].0,
+        shared_tup,
+        now_ns + 1_000_000_000,
+        NatHolder::SharedAuthority,
+    ));
+    let off = standby.shared.occupancy[0]
+        .offset_of(shared_port)
+        .expect("port offset");
+    assert!(
+        standby.shared.occupancy[0].is_occupied(off),
+        "sibling overloaded flow must retain occupancy bit"
+    );
+    // Release the sibling sharing `shared_port` -> bit frees cleanly.
+    let sibling = active_flows[..4]
+        .iter()
+        .find(|(_, t)| t.port == shared_port)
+        .expect("sibling on shared port");
+    assert!(standby.release_flow(
+        sibling.0,
+        sibling.1,
+        now_ns + 2_000_000_000,
+        NatHolder::SharedAuthority,
+    ));
+    assert!(
+        !standby.shared.occupancy[0].is_occupied(off),
+        "last overloaded flow closing must free occupancy bit"
+    );
+}
+
+#[test]
+fn pba_ha_synced_reserve_reconciles_pba_accounting_and_hairpin_index_20015() {
+    let v4_ips = [Ipv4Addr::new(203, 0, 113, 2)];
+    let pool_ips: Arc<[IpAddr]> = vec![IpAddr::V4(v4_ips[0])].into();
+    let cfg = PbaConfig {
+        block_size: 16,
+        max_blocks_per_host: 2,
+        active_block_timeout_ns: 0,
+        block_hold_down_ns: 120_000_000_000,
+        port_overloading_factor: 1,
+    };
+    let active = PortAllocator::new_with_pba_ips(pool_ips.clone(), 10000, 10031, cfg);
+    let standby = PortAllocator::new_with_pba_ips(pool_ips, 10000, 10031, cfg);
+    let sub = IpAddr::V4(Ipv4Addr::new(100, 64, 1, 10));
+    let now_ns = 10_000_000_000;
+
+    let mut flows = Vec::new();
+    for i in 0..10u16 {
+        let flow = SourceNatFlowKey {
+            protocol: 6,
+            src_ip: sub,
+            dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10 + i as u8)),
+            src_port: 41000 + i,
+            dst_port: 443,
+            routing_scope: 0,
+        };
+        let tup = active
+            .allocate(&AllocRequest {
+                flow,
+                family_addresses: PoolAddressFamily::V4(&v4_ips),
+                family_offset: 0,
+                address_persistent: false,
+                persistent: None,
+                now_ns,
+                holder: NatHolder::Worker(0),
+                egress_scope: 0,
+                mint_from_zone: Some("trust"),
+                pcp_scope: None,
+                excluded: None,
+            })
+            .expect("active alloc");
+        flows.push((flow, tup));
+    }
+
+    let exported = active.export_pba_leases(now_ns);
+    assert_eq!(standby.import_pba_leases(&exported, now_ns), 1);
+    for &(flow, tup) in &flows {
+        let mut prev = None;
+        assert!(standby.reserve_flow_maybe_persistent(
+            flow,
+            tup,
+            0,
+            false,
+            now_ns,
+            NatHolder::SharedAuthority,
+            None,
+            false,
+            &mut prev,
+        ));
+    }
+    // Idempotent refresh must not double-count active_ports or hairpin refcount.
+    let mut prev = None;
+    assert!(standby.reserve_flow_maybe_persistent(
+        flows[0].0,
+        flows[0].1,
+        0,
+        false,
+        now_ns,
+        NatHolder::SharedAuthority,
+        None,
+        false,
+        &mut prev,
+    ));
+    // All 10 imported flows must be hairpin-resolvable on standby.
+    for &(flow, tup) in &flows {
+        assert_eq!(
+            standby.lookup_hairpin_target(
+                flow.protocol,
+                tup.ip,
+                tup.port,
+                IpAddr::V4(Ipv4Addr::new(100, 64, 1, 99)),
+                55555,
+                0,
+                now_ns,
+            ),
+            Some((flow.src_ip, flow.src_port)),
+            "imported flow must be indexed for hairpinning"
+        );
+    }
+    // Releasing 1 flow with active_block_timeout_ns=0 MUST keep block ACTIVE (9 active_ports).
+    assert!(standby.release_flow(
+        flows[0].0,
+        flows[0].1,
+        now_ns + 1_000_000_000,
+        NatHolder::SharedAuthority,
+    ));
+    let snap = standby.pba_snapshot();
+    assert_eq!(snap.pba_active_blocks, 1, "block must remain ACTIVE with 9 live flows");
+    assert_eq!(snap.pba_quarantined_blocks, 0, "block must not enter premature HoldDown");
+    assert!(
+        standby
+            .lookup_hairpin_target(
+                flows[0].0.protocol,
+                flows[0].1.ip,
+                flows[0].1.port,
+                IpAddr::V4(Ipv4Addr::new(100, 64, 1, 99)),
+                55555,
+                0,
+                now_ns + 1_000_000_000,
+            )
+            .is_none(),
+        "released flow must leave hairpin index cleanly"
+    );
+    assert_eq!(
+        standby.lookup_hairpin_target(
+            flows[1].0.protocol,
+            flows[1].1.ip,
+            flows[1].1.port,
+            IpAddr::V4(Ipv4Addr::new(100, 64, 1, 99)),
+            55555,
+            0,
+            now_ns + 1_000_000_000,
+        ),
+        Some((flows[1].0.src_ip, flows[1].0.src_port)),
+        "surviving flows must remain hairpin-resolvable"
+    );
+}
+
+#[test]
+fn pba_imported_leases_promote_on_activation_and_replicate_back_20016() {
+    let v4_ips = [Ipv4Addr::new(203, 0, 113, 3)];
+    let pool_ips: Arc<[IpAddr]> = vec![IpAddr::V4(v4_ips[0])].into();
+    let cfg = PbaConfig {
+        block_size: 4,
+        max_blocks_per_host: 2,
+        active_block_timeout_ns: 0,
+        block_hold_down_ns: 120_000_000_000,
+        port_overloading_factor: 1,
+    };
+    let node_a = PortAllocator::new_with_pba_ips(pool_ips.clone(), 10000, 10015, cfg);
+    let node_b = PortAllocator::new_with_pba_ips(pool_ips.clone(), 10000, 10015, cfg);
+    let node_a_restarted = PortAllocator::new_with_pba_ips(pool_ips, 10000, 10015, cfg);
+    let now_ns = 10_000_000_000;
+
+    let f_active = SourceNatFlowKey {
+        protocol: 6,
+        src_ip: IpAddr::V4(Ipv4Addr::new(100, 64, 2, 1)),
+        dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+        src_port: 40001,
+        dst_port: 443,
+        routing_scope: 0,
+    };
+    let f_hd = SourceNatFlowKey {
+        protocol: 6,
+        src_ip: IpAddr::V4(Ipv4Addr::new(100, 64, 2, 2)),
+        dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
+        src_port: 40002,
+        dst_port: 443,
+        routing_scope: 0,
+    };
+    let _t_active = node_a
+        .allocate(&AllocRequest {
+            flow: f_active,
+            family_addresses: PoolAddressFamily::V4(&v4_ips),
+            family_offset: 0,
+            address_persistent: false,
+            persistent: None,
+            now_ns,
+            holder: NatHolder::Worker(0),
+            egress_scope: 0,
+            mint_from_zone: Some("trust"),
+            pcp_scope: None,
+            excluded: None,
+        })
+        .expect("active block alloc");
+    let t_hd = node_a
+        .allocate(&AllocRequest {
+            flow: f_hd,
+            family_addresses: PoolAddressFamily::V4(&v4_ips),
+            family_offset: 0,
+            address_persistent: false,
+            persistent: None,
+            now_ns,
+            holder: NatHolder::Worker(0),
+            egress_scope: 0,
+            mint_from_zone: Some("trust"),
+            pcp_scope: None,
+            excluded: None,
+        })
+        .expect("hold-down block alloc");
+    assert!(node_a.release_flow(f_hd, t_hd, now_ns + 1_000_000_000, NatHolder::Worker(0)));
+
+    let a_export = node_a.export_pba_leases(now_ns + 2_000_000_000);
+    assert_eq!(a_export.len(), 2);
+    assert_eq!(node_b.import_pba_leases(&a_export, now_ns + 2_000_000_000), 2);
+
+    // Pre-activation standby MUST NOT echo imported blocks.
+    assert!(node_b.export_pba_leases(now_ns + 3_000_000_000).is_empty());
+
+    // Full RG activation promotes all imported PBA blocks on B.
+    assert_eq!(node_b.promote_imported_pba_leases(), 2);
+    let b_export = node_b.export_pba_leases(now_ns + 4_000_000_000);
+    assert_eq!(b_export.len(), 2, "promoted ACTIVE and HOLD_DOWN blocks must export");
+    assert_eq!(
+        node_a_restarted.import_pba_leases(&b_export, now_ns + 4_000_000_000),
+        2
+    );
+    let snap = node_a_restarted.pba_snapshot();
+    assert_eq!(snap.pba_active_blocks, 1);
+    assert_eq!(snap.pba_quarantined_blocks, 1);
+    assert!(node_a_restarted.audit_consistency("failback").violations.is_empty());
+}
+
+#[test]
+fn pba_reclaim_hold_down_bumps_generation_and_beats_standby_expiry_20017() {
+    let v4_ips = [Ipv4Addr::new(203, 0, 113, 4)];
+    let pool_ips: Arc<[IpAddr]> = vec![IpAddr::V4(v4_ips[0])].into();
+    let cfg = PbaConfig {
+        block_size: 4,
+        max_blocks_per_host: 1,
+        active_block_timeout_ns: 0,
+        block_hold_down_ns: 5_000_000_000,
+        port_overloading_factor: 1,
+    };
+    let active = PortAllocator::new_with_pba_ips(pool_ips.clone(), 10000, 10007, cfg);
+    let standby = PortAllocator::new_with_pba_ips(pool_ips, 10000, 10007, cfg);
+    let sub1 = IpAddr::V4(Ipv4Addr::new(100, 64, 3, 1));
+    let sub2 = IpAddr::V4(Ipv4Addr::new(100, 64, 3, 2));
+
+    let f1 = SourceNatFlowKey {
+        protocol: 6,
+        src_ip: sub1,
+        dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+        src_port: 40001,
+        dst_port: 443,
+        routing_scope: 0,
+    };
+    let f2 = SourceNatFlowKey {
+        protocol: 6,
+        src_ip: sub2,
+        dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
+        src_port: 40002,
+        dst_port: 443,
+        routing_scope: 0,
+    };
+    let t1 = active
+        .allocate(&AllocRequest {
+            flow: f1,
+            family_addresses: PoolAddressFamily::V4(&v4_ips),
+            family_offset: 0,
+            address_persistent: false,
+            persistent: None,
+            now_ns: 1_000_000_000,
+            holder: NatHolder::Worker(0),
+            egress_scope: 0,
+            mint_from_zone: Some("trust"),
+            pcp_scope: None,
+            excluded: None,
+        })
+        .expect("sub1 alloc");
+    let t2 = active
+        .allocate(&AllocRequest {
+            flow: f2,
+            family_addresses: PoolAddressFamily::V4(&v4_ips),
+            family_offset: 0,
+            address_persistent: false,
+            persistent: None,
+            now_ns: 1_000_000_000,
+            holder: NatHolder::Worker(0),
+            egress_scope: 0,
+            mint_from_zone: Some("trust"),
+            pcp_scope: None,
+            excluded: None,
+        })
+        .expect("sub2 alloc");
+
+    // Release both into 5s hold-down at t=10s (expires at t=15s).
+    assert!(active.release_flow(f1, t1, 10_000_000_000, NatHolder::Worker(0)));
+    assert!(active.release_flow(f2, t2, 10_000_000_000, NatHolder::Worker(0)));
+    let hd_export = active.export_pba_leases(10_000_000_000);
+    assert_eq!(hd_export.len(), 2);
+    let sub1_hd_gen = hd_export
+        .iter()
+        .find(|r| r.subscriber_ip == sub1)
+        .expect("sub1 hold-down")
+        .generation;
+    assert_eq!(standby.import_pba_leases(&hd_export, 10_000_000_000), 2);
+
+    // At t=14s (before expiry), active reclaims sub1's hold-down block.
+    let f1_reclaim = SourceNatFlowKey {
+        src_port: 40010,
+        ..f1
+    };
+    let _t1_reclaim = active
+        .allocate(&AllocRequest {
+            flow: f1_reclaim,
+            family_addresses: PoolAddressFamily::V4(&v4_ips),
+            family_offset: 0,
+            address_persistent: false,
+            persistent: None,
+            now_ns: 14_000_000_000,
+            holder: NatHolder::Worker(0),
+            egress_scope: 0,
+            mint_from_zone: Some("trust"),
+            pcp_scope: None,
+            excluded: None,
+        })
+        .expect("reclaim hold-down");
+    let renewed = active.export_pba_leases(14_000_000_000);
+    let sub1_renewed = renewed
+        .iter()
+        .find(|r| r.subscriber_ip == sub1)
+        .expect("sub1 renewed")
+        .clone();
+    assert_eq!(sub1_renewed.state, PBA_STATE_ACTIVE);
+    assert!(
+        sub1_renewed.generation > sub1_hd_gen,
+        "reclaim must strictly advance generation ({} > {})",
+        sub1_renewed.generation,
+        sub1_hd_gen
+    );
+
+    // At t=15s, standby sweeps BOTH imported hold-down blocks: must emit zero
+    // false BlockFree logs and must not bump slot generation above peer.
+    assert_eq!(standby.sweep_pba_expired(15_000_000_000), 2);
+    assert!(
+        standby.drain_nat_logs(32).is_empty(),
+        "standby expiring imported hold-down must not emit false BlockFree"
+    );
+
+    // At t=20s, active's renewed ACTIVE record MUST be accepted by standby.
+    assert_eq!(
+        standby.import_pba_leases(&[sub1_renewed], 20_000_000_000),
+        1,
+        "standby must accept renewed ACTIVE block after local expiry"
+    );
+    assert_eq!(standby.pba_snapshot().pba_active_blocks, 1);
+    assert!(standby.audit_consistency("reclaim-gen").violations.is_empty());
+}
+
+#[test]
+fn pba_pool_edit_preserves_undrained_logs_and_quarantines_on_block_size_change_20018() {
+    let v4_ips = [Ipv4Addr::new(203, 0, 113, 5)];
+    let pool_ips: Arc<[IpAddr]> = vec![IpAddr::V4(v4_ips[0])].into();
+    let cfg1 = PbaConfig {
+        block_size: 4,
+        max_blocks_per_host: 2,
+        active_block_timeout_ns: 0,
+        block_hold_down_ns: 120_000_000_000,
+        port_overloading_factor: 1,
+    };
+    let prev = PortAllocator::new_with_pba_ips(pool_ips.clone(), 10000, 10015, cfg1);
+    let sub1 = IpAddr::V4(Ipv4Addr::new(100, 64, 4, 1));
+    let sub2 = IpAddr::V4(Ipv4Addr::new(100, 64, 4, 2));
+    let f1 = SourceNatFlowKey {
+        protocol: 6,
+        src_ip: sub1,
+        dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+        src_port: 40001,
+        dst_port: 443,
+        routing_scope: 0,
+    };
+    let t1 = prev
+        .allocate(&AllocRequest {
+            flow: f1,
+            family_addresses: PoolAddressFamily::V4(&v4_ips),
+            family_offset: 0,
+            address_persistent: false,
+            persistent: None,
+            now_ns: 1_000_000_000,
+            holder: NatHolder::Worker(0),
+            egress_scope: 0,
+            mint_from_zone: Some("trust"),
+            pcp_scope: None,
+            excluded: None,
+        })
+        .expect("prev alloc");
+
+    // Edit max_blocks_per_host (same block_size) WITHOUT draining prev logs first.
+    let cfg2 = PbaConfig {
+        max_blocks_per_host: 4,
+        ..cfg1
+    };
+    let same_geom = PortAllocator::new_with_pba_ips(pool_ips.clone(), 10000, 10015, cfg2);
+    let mut index_map = rustc_hash::FxHashMap::default();
+    index_map.insert(0usize, 0usize);
+    same_geom.reseed_retained_from(&prev, &index_map, 2_000_000_000);
+    let carried_logs = same_geom.drain_nat_logs(32);
+    assert!(
+        carried_logs
+            .iter()
+            .any(|ev| ev.kind_enum() == Some(NatLogKind::BlockAlloc)
+                && ev.subscriber_ip() == sub1),
+        "undrained BlockAlloc must survive PBA knob edit"
+    );
+
+    // Release f1 into HoldDown (expires at 123s), then change block_size 4 -> 8.
+    assert!(same_geom.release_flow(f1, t1, 3_000_000_000, NatHolder::Worker(0)));
+    assert_eq!(same_geom.pba_snapshot().pba_quarantined_blocks, 1);
+
+    let cfg3 = PbaConfig {
+        block_size: 8,
+        ..cfg2
+    };
+    let resized = PortAllocator::new_with_pba_ips(pool_ips, 10000, 10015, cfg3);
+    resized.reseed_retained_from(&same_geom, &index_map, 4_000_000_000);
+    let resize_logs = resized.drain_nat_logs(32);
+    assert!(
+        resize_logs
+            .iter()
+            .any(|ev| ev.kind_enum() == Some(NatLogKind::BlockFree) && ev.subscriber_ip() == sub1),
+        "block-size change must emit explicit BlockFree for abandoned old block"
+    );
+    assert_eq!(
+        resized.pba_snapshot().pba_quarantined_blocks,
+        1,
+        "overlapping new-geometry block must preserve hold-down quarantine"
+    );
+    assert!(resized.audit_consistency("resized").violations.is_empty());
+
+    // Another subscriber allocating before 123s MUST NOT get ports inside the
+    // quarantined overlapping block [10000..10007].
+    let f2 = SourceNatFlowKey {
+        protocol: 6,
+        src_ip: sub2,
+        dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
+        src_port: 40002,
+        dst_port: 443,
+        routing_scope: 0,
+    };
+    let t2 = resized
+        .allocate(&AllocRequest {
+            flow: f2,
+            family_addresses: PoolAddressFamily::V4(&v4_ips),
+            family_offset: 0,
+            address_persistent: false,
+            persistent: None,
+            now_ns: 5_000_000_000,
+            holder: NatHolder::Worker(0),
+            egress_scope: 0,
+            mint_from_zone: Some("trust"),
+            pcp_scope: None,
+            excluded: None,
+        })
+        .expect("sub2 should get second non-quarantined block");
+    assert!(
+        t2.port >= 10008,
+        "sub2 must not reuse quarantined range [10000..10007], got {}",
+        t2.port
+    );
+}
+
+#[test]
+fn pba_exhausted_grid_rejects_in_constant_time_and_reclaims_on_expiry_20162() {
+    let v4_ips = [Ipv4Addr::new(203, 0, 113, 10), Ipv4Addr::new(203, 0, 113, 11)];
+    let pool_ips: Arc<[IpAddr]> = v4_ips.iter().copied().map(IpAddr::V4).collect();
+    let cfg = PbaConfig {
+        block_size: 4,
+        max_blocks_per_host: 1,
+        active_block_timeout_ns: 0,
+        block_hold_down_ns: 60_000_000_000,
+        port_overloading_factor: 1,
+    };
+    // 2 addresses * 4 blocks/address = 8 total blocks.
+    let alloc = PortAllocator::new_with_pba_ips(pool_ips, 10000, 10015, cfg);
+    let now_ns = 10_000_000_000;
+    let mut first_flow = None;
+    for i in 0..8u8 {
+        let flow = SourceNatFlowKey {
+            protocol: 6,
+            src_ip: IpAddr::V4(Ipv4Addr::new(100, 64, 5, 1 + i)),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            src_port: 40000 + u16::from(i),
+            dst_port: 443,
+            routing_scope: 0,
+        };
+        let tup = alloc
+            .allocate(&AllocRequest {
+                flow,
+                family_addresses: PoolAddressFamily::V4(&v4_ips),
+                family_offset: 0,
+                address_persistent: false,
+                persistent: None,
+                now_ns,
+                holder: NatHolder::Worker(0),
+                egress_scope: 0,
+                mint_from_zone: Some("trust"),
+                pcp_scope: None,
+                excluded: None,
+            })
+            .expect("fill block");
+        if first_flow.is_none() {
+            first_flow = Some((flow, tup));
+        }
+    }
+    let visits_after_fill = alloc.debug_pba_claim_slot_visits();
+
+    // 50 failed allocations on a 100% Owned pool MUST do ZERO slot visits.
+    for i in 0..50u16 {
+        let flow = SourceNatFlowKey {
+            protocol: 6,
+            src_ip: IpAddr::V4(Ipv4Addr::new(100, 64, 6, (1 + (i % 200)) as u8)),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
+            src_port: 50000 + i,
+            dst_port: 443,
+            routing_scope: 0,
+        };
+        assert_eq!(
+            alloc.allocate(&AllocRequest {
+                flow,
+                family_addresses: PoolAddressFamily::V4(&v4_ips),
+                family_offset: 0,
+                address_persistent: false,
+                persistent: None,
+                now_ns: now_ns + 1_000_000_000,
+                holder: NatHolder::Worker(0),
+                egress_scope: 0,
+                mint_from_zone: Some("trust"),
+                pcp_scope: None,
+                excluded: None,
+            }),
+            Err(super::super::source::SourceNatFailureReason::AllocatorExhausted)
+        );
+    }
+    assert_eq!(
+        alloc.debug_pba_claim_slot_visits(),
+        visits_after_fill,
+        "fully-owned pool exhaustion must perform zero grid slot visits"
+    );
+
+    // Release 1 block into 60s HoldDown (expires at 72s): before expiry,
+    // repeated unplaceable attempts must ALSO do zero slot visits.
+    let (f0, t0) = first_flow.expect("first flow");
+    assert!(alloc.release_flow(f0, t0, 12_000_000_000, NatHolder::Worker(0)));
+    let visits_before_hd_fail = alloc.debug_pba_claim_slot_visits();
+    for i in 0..20u16 {
+        let flow = SourceNatFlowKey {
+            protocol: 6,
+            src_ip: IpAddr::V4(Ipv4Addr::new(100, 64, 7, (1 + i) as u8)),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3)),
+            src_port: 51000 + i,
+            dst_port: 443,
+            routing_scope: 0,
+        };
+        assert_eq!(
+            alloc.allocate(&AllocRequest {
+                flow,
+                family_addresses: PoolAddressFamily::V4(&v4_ips),
+                family_offset: 0,
+                address_persistent: false,
+                persistent: None,
+                now_ns: 50_000_000_000,
+                holder: NatHolder::Worker(0),
+                egress_scope: 0,
+                mint_from_zone: Some("trust"),
+                pcp_scope: None,
+                excluded: None,
+            }),
+            Err(super::super::source::SourceNatFailureReason::AllocatorExhausted)
+        );
+    }
+    assert_eq!(
+        alloc.debug_pba_claim_slot_visits(),
+        visits_before_hd_fail,
+        "unexpired hold-down exhaustion must perform zero grid slot visits"
+    );
+
+    // After hold-down expiry (73s > 72s), a new subscriber immediately reclaims it.
+    let f_after = SourceNatFlowKey {
+        protocol: 6,
+        src_ip: IpAddr::V4(Ipv4Addr::new(100, 64, 8, 1)),
+        dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 4)),
+        src_port: 52000,
+        dst_port: 443,
+        routing_scope: 0,
+    };
+    let reclaimed = alloc
+        .allocate(&AllocRequest {
+            flow: f_after,
+            family_addresses: PoolAddressFamily::V4(&v4_ips),
+            family_offset: 0,
+            address_persistent: false,
+            persistent: None,
+            now_ns: 73_000_000_000,
+            holder: NatHolder::Worker(0),
+            egress_scope: 0,
+            mint_from_zone: Some("trust"),
+            pcp_scope: None,
+            excluded: None,
+        })
+        .expect("expired hold-down block must be reclaimable after expiry");
+    assert_eq!(reclaimed.ip, t0.ip);
+}
