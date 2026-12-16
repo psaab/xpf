@@ -512,7 +512,17 @@ func (m *Manager) ApplyConfig(cfg ManagerConfig) error {
 		m.asnETagScope = etagScope{}
 		m.asnETagStamp = fileStamp{}
 	}
-	m.status.Configured = cfg.CountryDBPath != "" || cfg.ASNDBPath != "" || cfg.AutoUpdate
+	wasConfigured := m.status.Configured
+	nowConfigured := cfg.CountryDBPath != "" || cfg.ASNDBPath != "" || cfg.AutoUpdate
+	m.status.Configured = nowConfigured
+	if !wasConfigured && nowConfigured {
+		// #20358: Clear any prior removal convergence status when GeoIP is
+		// freshly enabled or re-enabled so refresh-health metrics stay omitted
+		// until a new load or refresh actually completes.
+		m.status.LastRefresh = time.Time{}
+		m.status.LastRefreshStatus = ""
+		m.status.LastError = ""
+	}
 	m.status.AutoUpdateEnabled = cfg.AutoUpdate && autoErr == nil
 	m.status.Provider = string(cfg.Provider)
 	m.status.Interval = cfg.Interval
@@ -561,7 +571,16 @@ func (m *Manager) ApplyConfig(cfg ManagerConfig) error {
 		m.mu.Unlock()
 		needDispatch := empty != nil ||
 			(existingSnap != nil && existingSnap.Generation > 0 && m.AcknowledgedGeneration() < existingSnap.Generation)
-		if needDispatch {
+		if !needDispatch {
+			// #20358: Clear stale refresh outcome when unconfigured with no
+			// pending empty-snapshot push (keep #19818 convergence status when
+			// an empty snapshot is dispatched below).
+			m.mu.Lock()
+			m.status.LastRefresh = time.Time{}
+			m.status.LastRefreshStatus = ""
+			m.status.LastError = ""
+			m.mu.Unlock()
+		} else {
 			if pushErr := m.dispatchSnapshotWithOutcome(nil); pushErr != nil {
 				loadErr = pushErr
 			} else {

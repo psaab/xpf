@@ -36,12 +36,12 @@ func (c *xpfCollector) initGeoIPDescriptors() {
 	)
 	c.geoIPLastRefreshTimestampSeconds = prometheus.NewDesc(
 		"xpf_geoip_last_refresh_timestamp_seconds",
-		"Unix timestamp of the last GeoIP database load or auto-update refresh attempt (0 if never refreshed) (#19584).",
+		"Unix timestamp of the last GeoIP database load or auto-update refresh attempt when GeoIP is configured (0 if never refreshed; omitted when unconfigured) (#19584, #20358).",
 		nil, nil,
 	)
 	c.geoIPLastRefreshSuccess = prometheus.NewDesc(
 		"xpf_geoip_last_refresh_success",
-		"1 if the last GeoIP database load/refresh succeeded (ok or up-to-date), 0 otherwise (#19584).",
+		"1 if the last GeoIP database load/refresh succeeded (ok or up-to-date), 0 otherwise (emitted only when GeoIP is configured) (#19584, #20358).",
 		nil, nil,
 	)
 }
@@ -81,15 +81,17 @@ func (c *xpfCollector) emitGeoIPMetrics(ch chan<- prometheus.Metric) {
 	c.emitConstMetric(ch, c.geoIPDataplaneRecordsTotal, prometheus.GaugeValue, float64(st.HelperNetsASNV4), "asn", "ipv4")
 	c.emitConstMetric(ch, c.geoIPDataplaneRecordsTotal, prometheus.GaugeValue, float64(st.HelperNetsASNV6), "asn", "ipv6")
 
-	lastTS := 0.0
-	if !st.LastRefresh.IsZero() {
-		lastTS = float64(st.LastRefresh.Unix())
-	}
-	c.emitConstMetric(ch, c.geoIPLastRefreshTimestampSeconds, prometheus.GaugeValue, lastTS)
+	if st.Configured && (!st.LastRefresh.IsZero() || st.LastRefreshStatus != "" || st.LastError != "") {
+		lastTS := 0.0
+		if !st.LastRefresh.IsZero() {
+			lastTS = float64(st.LastRefresh.Unix())
+		}
+		c.emitConstMetric(ch, c.geoIPLastRefreshTimestampSeconds, prometheus.GaugeValue, lastTS)
 
-	success := 0.0
-	if (st.LastRefreshStatus == "ok" || st.LastRefreshStatus == "up-to-date") && st.LastError == "" {
-		success = 1.0
+		success := 0.0
+		if (st.LastRefreshStatus == "ok" || st.LastRefreshStatus == "up-to-date") && st.LastError == "" {
+			success = 1.0
+		}
+		c.emitConstMetric(ch, c.geoIPLastRefreshSuccess, prometheus.GaugeValue, success)
 	}
-	c.emitConstMetric(ch, c.geoIPLastRefreshSuccess, prometheus.GaugeValue, success)
 }
