@@ -221,10 +221,16 @@ case "$command" in
 					;;
 				'show system commit history')
 					if [[ -f "${FBF_FAKE_STATE_DIR}/commit-marker" ]]; then
-						printf '  0  2026-04-01 00:00:00  commit  %s\n' \
-							"$(<"${FBF_FAKE_STATE_DIR}/commit-marker")"
+						# RenderCommitHistory (#16721): newest-first with %2d slot and principal column.
 						if [[ ${FBF_FAKE_SCENARIO} == foreign-latest ]]; then
-							printf '  1  2026-04-01 00:01:00  commit  external-change\n'
+							printf '   0  2026-04-01 00:02:00  commit  root  external-change\n'
+							printf '   1  2026-04-01 00:01:00  commit  root  %s\n' \
+								"$(<"${FBF_FAKE_STATE_DIR}/commit-marker")"
+							printf '   2  2026-04-01 00:00:00  commit  root  baseline-config\n'
+						else
+							printf '   0  2026-04-01 00:01:00  commit  root  %s\n' \
+								"$(<"${FBF_FAKE_STATE_DIR}/commit-marker")"
+							printf '   1  2026-04-01 00:00:00  commit  root  baseline-config\n'
 						fi
 					else
 						printf 'No commit history available\n'

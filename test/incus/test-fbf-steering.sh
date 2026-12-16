@@ -236,7 +236,7 @@ verify_restored_overlay() {
 }
 
 restore_config() {
-	local current_config history latest
+	local current_config history
 	(( CONFIG_ATTEMPTED )) || return 0
 	current_config="$(cli_read 'show configuration | display set')" || {
 		echo "FAIL: cannot inspect configuration during cleanup" >&2
@@ -247,8 +247,7 @@ restore_config() {
 			echo "FAIL: cannot inspect commit ownership before rollback" >&2
 			return 1
 		}
-		latest="$(awk 'NF { line = $0 } END { print line }' <<<"$history")"
-		if [[ -z "$COMMIT_MARKER" || "$latest" != *"  commit  ${COMMIT_MARKER}" ]]; then
+		if ! fbf_commit_history_latest_owned "$COMMIT_MARKER" "$history"; then
 			echo "FAIL: latest commit is not owned by marker ${COMMIT_MARKER:-missing}; refusing rollback 1" >&2
 			return 1
 		fi

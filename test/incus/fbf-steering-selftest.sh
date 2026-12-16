@@ -518,6 +518,33 @@ else
 	printf 'SKIP: real tcpdump -r pcap canary requires python3 and tcpdump\n'
 fi
 
+# --- #20248: newest-first RenderCommitHistory (#16721) ownership check ------
+check_ch() {
+	local name="$1" want="$2" marker="$3" hist="$4" got
+	if fbf_commit_history_latest_owned "$marker" "$hist"; then got=YES; else got=NO; fi
+	if [[ "$got" == "$want" ]]; then
+		pass=$((pass + 1)); printf 'ok   %-26s -> %s\n' "$name" "$got"
+	else
+		fail=$((fail + 1)); printf 'FAIL %-26s -> want %s got %s\n' "$name" "$want" "$got"
+	fi
+}
+
+HIST_OWNED=$'   0  2026-04-01 00:01:00  commit  root  fbf-steering-test-42\n   1  2026-04-01 00:00:00  commit  root  baseline-config'
+HIST_OWNED_USER=$'   0  2026-04-01 00:01:00  commit  cli:ps  fbf-steering-test-42\n   1  2026-04-01 00:00:00  commit  unknown  baseline-config'
+HIST_FOREIGN_TOP=$'   0  2026-04-01 00:02:00  commit  root  external-change\n   1  2026-04-01 00:01:00  commit  root  fbf-steering-test-42\n   2  2026-04-01 00:00:00  commit  root  baseline-config'
+HIST_PENDING=$'   0  2026-04-01 00:01:00  commit  root  fbf-steering-test-42\n   1  2026-04-01 00:00:00  commit  root  baseline-config\n<rollback pending>'
+HIST_UNLABELLED_TOP=$'      2026-04-01 00:02:00  auto_rollback  unknown  timeout\n   0  2026-04-01 00:01:00  commit  root  fbf-steering-test-42'
+HIST_OLD_NO_PRINCIPAL=$'  0  2026-04-01 00:01:00  commit  fbf-steering-test-42'
+
+check_ch CH_OWNED_NEWEST       YES "fbf-steering-test-42" "$HIST_OWNED"
+check_ch CH_OWNED_PRINCIPAL    YES "fbf-steering-test-42" "$HIST_OWNED_USER"
+check_ch CH_FOREIGN_NEWEST     NO  "fbf-steering-test-42" "$HIST_FOREIGN_TOP"
+check_ch CH_ROLLBACK_PENDING   NO  "fbf-steering-test-42" "$HIST_PENDING"
+check_ch CH_UNLABELLED_TOP     NO  "fbf-steering-test-42" "$HIST_UNLABELLED_TOP"
+check_ch CH_PRE16721_NO_PRINC  NO  "fbf-steering-test-42" "$HIST_OLD_NO_PRINCIPAL"
+check_ch CH_EMPTY_HISTORY      NO  "fbf-steering-test-42" "No commit history available"
+check_ch CH_EMPTY_MARKER       NO  ""                     "$HIST_OWNED"
+
 printf '\n%d passed, %d failed, %d skipped\n' "$pass" "$fail" "$skipped"
 if (( fail != 0 )); then
 	exit 1

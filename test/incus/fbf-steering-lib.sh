@@ -270,6 +270,39 @@ fbf_ipmon_route_action_present() {
 	' <<<"$output"
 }
 
+# fbf_commit_history_latest_owned <marker> <show-system-commit-history>
+#
+# #20248: pkg/configstore/commit_history_render.go (#16721) renders commit
+# history MOST-RECENT-FIRST in the format:
+#   "  %2d  YYYY-MM-DD HH:MM:SS  <action>  <principal>[  <detail>]"
+# Return 0 iff there is no pending confirm window and the FIRST (newest)
+# non-empty history entry is rollback slot 0, action "commit", a non-empty
+# principal, and exact detail matching <marker>.
+fbf_commit_history_latest_owned() {
+	local marker="${1:-}" history="${2:-}"
+	[[ -n "${marker//[[:space:]]/}" && -n "${history//[[:space:]]/}" ]] || return 1
+	awk -v marker="$marker" '
+		{ sub(/\r$/, "") }
+		/^[[:space:]]*<rollback pending>[[:space:]]*$/ { pending = 1; next }
+		NF && !seen {
+			seen = 1
+			line = $0
+			sub(/^[[:space:]]+/, "", line)
+			n = split(line, f, "  ")
+			if (n >= 5 &&
+			    f[1] == "0" &&
+			    f[2] ~ /^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}$/ &&
+			    f[3] == "commit" &&
+			    f[4] != "") {
+				detail = f[5]
+				for (i = 6; i <= n; i++) detail = detail "  " f[i]
+				if (detail == marker) ok = 1
+			}
+		}
+		END { exit !(ok && !pending) }
+	' <<<"$history"
+}
+
 # fbf_table_transition_verdict <old-gateway> <new-gateway> <routes> [nexthops]
 #
 # Print PASS only when readable, complete route evidence has the new default
