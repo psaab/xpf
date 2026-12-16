@@ -856,3 +856,98 @@ fn pcp_unpin_incarnation_fences_same_nonce_recreation_and_hairpin_remote_19735()
     assert!(alloc.unpin_pcp_mapping(key, Some(nonce), Some(g2.incarnation), t0 + 4));
     assert_eq!(alloc.pcp_pinned_count(), 0);
 }
+
+#[test]
+fn pcp_peer_adopts_existing_dynamic_flow_and_extends_lifetime_20013() {
+    use super::super::pba::PbaConfig;
+    use super::super::{AllocRequest, PoolAddressFamily};
+    use std::sync::Arc;
+    let v4_ips = [Ipv4Addr::new(198, 51, 100, 10)];
+    let pool_ips: Vec<IpAddr> = vec![IpAddr::V4(v4_ips[0])];
+    let alloc = PortAllocator::new_with_pba_ips(
+        Arc::from(pool_ips.as_slice()),
+        10000,
+        10063,
+        PbaConfig::default(),
+    );
+    let t0 = 10_000_000_000u64;
+    let flow = SourceNatFlowKey {
+        protocol: 17,
+        src_ip: v4(100, 64, 1, 20),
+        src_port: 51234,
+        dst_ip: v4(203, 0, 113, 9),
+        dst_port: 3478,
+        routing_scope: 7,
+    };
+
+    // 1. Allocate an ordinary dynamic UDP flow.
+    let dyn_tup = alloc
+        .allocate(&AllocRequest {
+            flow,
+            family_addresses: PoolAddressFamily::V4(&v4_ips),
+            family_offset: 0,
+            address_persistent: false,
+            persistent: None,
+            now_ns: t0,
+            holder: NatHolder::Worker(0),
+            egress_scope: 0,
+            mint_from_zone: Some("trust"),
+            pcp_scope: None,
+            excluded: None,
+        })
+        .expect("dynamic UDP flow alloc");
+    assert_eq!(alloc.shared.occupancy[0].occupied_count(), 1);
+
+    // 2. Client issues PCP PEER for that exact 5-tuple and routing_scope:
+    //    MUST return the existing external endpoint and claim ZERO extra ports!
+    let nonce = [0x42u8; 12];
+    let grant = alloc
+        .pin_pcp_mapping_scoped(
+            &pool_ips,
+            &PcpPinRequest {
+                protocol: 17,
+                internal_ip: flow.src_ip,
+                internal_port: flow.src_port,
+                routing_scope: flow.routing_scope,
+                remote: Some((flow.dst_ip, flow.dst_port)),
+                suggested_ip: None,
+                suggested_port: 0,
+                prefer_failure: false,
+                lifetime_ns: 600 * 1_000_000_000,
+                nonce,
+                opcode: 2,
+                filters: vec![],
+            },
+            t0 + 1_000_000_000,
+            None,
+            Some("untrust".into()),
+            Some("rs/r".into()),
+            None,
+        )
+        .expect("PEER must adopt existing dynamic flow");
+    assert_eq!(grant.translated_ip, dyn_tup.ip);
+    assert_eq!(grant.translated_port, dyn_tup.port);
+    assert!(!grant.created);
+    assert_eq!(
+        alloc.shared.occupancy[0].occupied_count(),
+        1,
+        "PEER adoption must not burn a second pool port"
+    );
+    assert_eq!(alloc.pcp_pinned_count(), 1);
+
+    // 3. Releasing the live flow leaves the PCP PEER lease pinned until expiry,
+    //    then expiry frees the port bit cleanly.
+    assert!(alloc.release_flow(flow, dyn_tup, t0 + 2_000_000_000, NatHolder::Worker(0)));
+    assert_eq!(
+        alloc.shared.occupancy[0].occupied_count(),
+        1,
+        "PCP PEER lifetime must keep port reserved after dynamic flow closes"
+    );
+    alloc.gc_expired_chunked(t0 + 700 * 1_000_000_000, 64);
+    assert_eq!(
+        alloc.shared.occupancy[0].occupied_count(),
+        0,
+        "expired adopted PCP PEER lease must release its port cleanly"
+    );
+    assert_eq!(alloc.pcp_pinned_count(), 0);
+}

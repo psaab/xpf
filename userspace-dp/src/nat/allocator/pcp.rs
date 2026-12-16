@@ -7,7 +7,7 @@ use super::{
     ALLOCATION_GC_BUDGET, MAX_PERSISTENT_NAT_LEASE_LIFETIME_NS,
     MIN_PERSISTENT_NAT_LEASE_TIMEOUT_NS, PERSISTENT_NAT_EGRESS_UNSCOPED, PersistentLease,
     PersistentSourceKey, PortAllocator, PortAllocatorLiveState, ReverseIdentityBaseKey,
-    TranslatedTuple, lease_table, occupancy, quarantine_tag,
+    SourceNatFlowKey, TranslatedTuple, lease_table, occupancy, quarantine_tag,
 };
 use rustc_hash::FxHashSet;
 use std::net::IpAddr;
@@ -406,9 +406,10 @@ impl PortAllocator {
             remote: req.remote,
         };
 
-        // Fast-check existing lease / clear-fence / pressure GC before claiming
-        // any new port bit.
-        let need_gc = {
+        // Fast-check existing lease / live dynamic flow (RFC 6887 §12.3 PEER) /
+        // clear-fence / pressure GC before claiming any new port bit.
+        let mut pba_detach: Option<(SourceNatFlowKey, TranslatedTuple, usize)> = None;
+        let adopted_result: Option<Result<PcpPinGrant, PcpPinError>> = {
             let mut live = self.lock_live();
             self.reclaim_expired_pcp_key_locked(&mut live, key, now_ns);
             if imported {
@@ -434,6 +435,169 @@ impl PortAllocator {
                 }
                 return Err(PcpPinError::NoResources);
             }
+            // #20013 (RFC 6887 §12.2-12.3): local PEER for an existing connection
+            // MUST inspect the live flow table (and any non-PCP remote-less
+            // persistent-NAT lease) and adopt that exact external endpoint instead
+            // of minting a second port. HA standby imports (`imported == true`)
+            // carry authoritative per-key records and skip live-flow adoption so
+            // MAP + PEER leases coexist across failover (#19733).
+            if let Some((remote_ip, remote_port)) = req.remote.filter(|_| !imported) {
+                let flow_key = SourceNatFlowKey {
+                    protocol: req.protocol,
+                    src_ip: req.internal_ip,
+                    src_port: req.internal_port,
+                    dst_ip: remote_ip,
+                    dst_port: remote_port,
+                    routing_scope: req.routing_scope,
+                };
+                let existing_flow = {
+                    let mut shard = self.shared.flows.get_mut_shard(&flow_key);
+                    shard.map.get_mut(&flow_key).map(|slot| {
+                        let copy = *slot;
+                        if !copy.address_only
+                            && !copy.deterministic
+                            && copy.persistent_key.is_none()
+                        {
+                            // Validate PREFER_FAILURE before mutating `slot`.
+                            let prefer_fail_mismatch = req.prefer_failure
+                                && (is_reserved_pcp_port(req.suggested_port)
+                                    || (req.suggested_port != 0
+                                        && req.suggested_port != copy.translated.port)
+                                    || req
+                                        .suggested_ip
+                                        .is_some_and(|ip| ip != copy.translated.ip));
+                            if !prefer_fail_mismatch {
+                                slot.persistent_key = Some(key);
+                            }
+                        }
+                        copy
+                    })
+                };
+                if let Some(flow_alloc) = existing_flow {
+                    if flow_alloc.address_only || flow_alloc.deterministic {
+                        return Err(PcpPinError::CannotProvideExternal);
+                    }
+                    if let Some(existing_pkey) = flow_alloc.persistent_key {
+                        if let Some(existing_lease) =
+                            live.persistent_by_source.get(&existing_pkey).copied()
+                        {
+                            if !existing_lease.revoked {
+                                return self.renew_or_adopt_existing_pcp_locked(
+                                    &mut live,
+                                    existing_pkey,
+                                    existing_lease,
+                                    req,
+                                    lifetime_ns,
+                                    expires_at_ns,
+                                    imported,
+                                    allowed_egress_scope,
+                                    allowed_to_zone,
+                                    allowed_rule,
+                                );
+                            }
+                        }
+                        return Err(PcpPinError::NoResources);
+                    }
+                    if req.prefer_failure
+                        && (is_reserved_pcp_port(req.suggested_port)
+                            || (req.suggested_port != 0
+                                && req.suggested_port != flow_alloc.translated.port)
+                            || req
+                                .suggested_ip
+                                .is_some_and(|ip| ip != flow_alloc.translated.ip))
+                    {
+                        return Err(PcpPinError::CannotProvideExternal);
+                    }
+                    // Adopt the ordinary dynamic flow into a PCP PEER lease without
+                    // claiming a second port bit. `slot.persistent_key = Some(key)`
+                    // was stamped above while holding `live` and `shard`.
+                    let lease = PersistentLease {
+                        translated: flow_alloc.translated,
+                        incarnation: 0,
+                        addr_index: flow_alloc.addr_index,
+                        expires_at_ns,
+                        timeout_ns: lifetime_ns,
+                        active_flows: 1,
+                        inbound_flows: 0,
+                        completed_flows: 0,
+                        activation_saw_completion: false,
+                        activation_previous_expires_at_ns: 0,
+                        activation_had_previous_lease: false,
+                        activation_previous_timeout_ns: 0,
+                        deterministic: false,
+                        deterministic_identity: None,
+                        address_only: false,
+                        imported,
+                        revoked: false,
+                        pcp_pinned: true,
+                    };
+                    let _ = live.insert_persistent_lease(key, lease);
+                    let pcp_incarnation = next_pcp_pin_incarnation();
+                    live.pcp_metadata.insert(
+                        key,
+                        PcpLeaseMeta {
+                            nonce: req.nonce,
+                            opcode: req.opcode,
+                            filters: req.filters.clone(),
+                            expires_at_ns,
+                            allowed_egress_scope,
+                            allowed_to_zone: allowed_to_zone.clone(),
+                            allowed_rule: allowed_rule.clone(),
+                            incarnation: pcp_incarnation,
+                        },
+                    );
+                    self.sync_pcp_pinned_count_locked(&live);
+                    pba_detach = Some((flow_key, flow_alloc.translated, flow_alloc.addr_index));
+                    Some(Ok(PcpPinGrant {
+                        translated_ip: flow_alloc.translated.ip,
+                        translated_port: flow_alloc.translated.port,
+                        addr_index: flow_alloc.addr_index,
+                        created: false,
+                        incarnation: pcp_incarnation,
+                    }))
+                } else {
+                    let remote_less_key = PersistentSourceKey {
+                        remote: None,
+                        ..key
+                    };
+                    self.reclaim_expired_pcp_key_locked(&mut live, remote_less_key, now_ns);
+                    if let Some(existing) =
+                        live.persistent_by_source.get(&remote_less_key).copied()
+                    {
+                        if !existing.revoked
+                            && !existing.pcp_pinned
+                            && !existing.address_only
+                            && !existing.deterministic
+                        {
+                            return self.renew_or_adopt_existing_pcp_locked(
+                                &mut live,
+                                remote_less_key,
+                                existing,
+                                req,
+                                lifetime_ns,
+                                expires_at_ns,
+                                imported,
+                                allowed_egress_scope,
+                                allowed_to_zone,
+                                allowed_rule,
+                            );
+                        }
+                    }
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(res) = adopted_result {
+            if let Some((flow_key, translated, addr_index)) = pba_detach {
+                self.remove_hairpin_live_entry(&flow_key, translated);
+                self.detach_pba_for_pcp_adoption(&flow_key, addr_index, translated.port, now_ns);
+            }
+            return res;
+        }
+        let need_gc = {
+            let live = self.lock_live();
             live.persistent_source_at_lease_cap(&key)
                 || (self.shared.max_tracked_flows > 0
                     && live.persistent_by_source.len() >= self.shared.max_tracked_flows)
