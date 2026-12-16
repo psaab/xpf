@@ -13,7 +13,11 @@ COMPARE_GATE_SCRIPT="${COMPARE_GATE_SCRIPT:-$SCRIPT_DIR/compare-gate.sh}"
 if [[ "$COMPARE_GATE_SCRIPT" != /* ]]; then
 	COMPARE_GATE_SCRIPT="$PR_ROOT/$COMPARE_GATE_SCRIPT"
 fi
-OLD_COMPARE_GATE_SCRIPT="${XPF_OLD_COMPARE_GATE_SCRIPT:-/var/worktrees/.cache/gate-docs-loss/compare-gate.sh}"
+# #20588: never depend on a mutable host-local comparator under /var/worktrees.
+# By default the RED-on-revert proof synthesizes a controlled pre-#18977 revert
+# of COMPARE_GATE_SCRIPT inside $T; an explicit XPF_OLD_COMPARE_GATE_SCRIPT
+# override must exist (missing fails closed rather than SKIP-PASSing).
+OLD_COMPARE_GATE_SCRIPT="${XPF_OLD_COMPARE_GATE_SCRIPT:-}"
 MODE="${1:-all}"
 T="$(mktemp -d "${TMPDIR:-/tmp}/xpf-compare-gate-selftest.XXXXXX")"
 trap 'rm -rf "$T"' EXIT
@@ -713,8 +717,60 @@ case_incident() {
 	assert_rejected_before_verdict 'incident 8-header/missing-running-sha fixture'
 }
 
-if [[ "$MODE" != all && "$MODE" != incident-only ]]; then
-	fail "usage: $0 [all|incident-only]"
+if [[ "$MODE" != all && "$MODE" != incident-only && "$MODE" != revert-only ]]; then
+	fail "usage: $0 [all|incident-only|revert-only]"
+fi
+
+run_red_on_revert_proof() {
+	# #20588: build a hermetic controlled revert of the repo's compare-gate.sh
+	# under $T that computes and prints the verdict BEFORE validating PR
+	# identity (the exact #18977 verdict-before-abort defect), with zero
+	# host-local file dependency.
+	local revert_script
+	if [[ -n "$OLD_COMPARE_GATE_SCRIPT" ]]; then
+		[[ -f "$OLD_COMPARE_GATE_SCRIPT" ]] \
+			|| fail "explicit XPF_OLD_COMPARE_GATE_SCRIPT does not exist: $OLD_COMPARE_GATE_SCRIPT"
+		revert_script="$(readlink -f "$OLD_COMPARE_GATE_SCRIPT")"
+	else
+		revert_script="$T/reverted-compare-gate.sh"
+		python3 - "$COMPARE_GATE_SCRIPT" "$revert_script" <<'PY'
+import pathlib, sys
+src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+old_call = 'validate_pr_identity "PR" "$PR_OUT" "$PR_DEB" "$PR_DEB_VERSION" "$PR_SHA"'
+emit_anchor = 'if [[ "$verdict" == VOID ]]; then'
+if old_call not in src or emit_anchor not in src:
+    raise SystemExit("failed to locate pre-verdict identity / emit anchors for revert mutation")
+mutated = src.replace(
+    old_call,
+    'VALIDATED_XPFD_SHA="" VALIDATED_HELPER_SHA="" VALIDATED_RUN_SHA0="" VALIDATED_RUN_SHA1="" VALIDATED_RUN_HELPER0="" VALIDATED_RUN_HELPER1=""',
+    1,
+).replace(
+    emit_anchor,
+    '[[ -f "$OUT/gate-decision.txt" ]] && cat "$OUT/gate-decision.txt"\n'
+    + old_call
+    + "\n"
+    + emit_anchor,
+    1,
+)
+pathlib.Path(sys.argv[2]).write_text(mutated, encoding="utf-8")
+PY
+		chmod 0755 "$revert_script"
+	fi
+	local saved_script="$COMPARE_GATE_SCRIPT"
+	COMPARE_GATE_SCRIPT="$revert_script"
+	setup_window revert-red incident fail
+	run_gate
+	COMPARE_GATE_SCRIPT="$saved_script"
+	[[ "$GATE_RC" -ne 0 ]] || fail 'reverted comparator unexpectedly emitted a successful judgment for incident fixture'
+	grep -qx 'verdict=FAIL' "$RUN/stdout" || fail 'reverted comparator did not reproduce verdict-before-abort behavior'
+	[[ "$(ledger_count)" -eq 0 ]] || fail 'reverted comparator unexpectedly wrote an incident shard'
+	ok 'RED-on-revert: hermetic reverted comparator prints verdict=FAIL before aborting without a shard'
+}
+
+if [[ "$MODE" == revert-only ]]; then
+	run_red_on_revert_proof
+	printf 'ALL %d REVERT CASE PASS\n' "$PASS"
+	exit 0
 fi
 
 case_incident
@@ -728,6 +784,7 @@ fi
 VERSION2="9.9.1+g${BUILD_SHA:0:12}"
 RUNTIME_VERSION2="working-${VERSION2}"
 mkdir -p "$T/pkg2/DEBIAN" "$T/pkg2/usr/local/share/xpf/staged"
+chmod 0755 "$T/pkg2/DEBIAN"
 cat >"$T/pkg2/DEBIAN/control" <<EOF
 Package: xpf
 Version: $VERSION2
@@ -1378,21 +1435,8 @@ run_gate_repeat
 assert_judged VOID 'repeat control non-zero post-health fails closed to VOID' 'repeat fresh master control post-throughput forwarding health did not pass'
 ok 'repeat control non-zero post-health emits VOID'
 
-# Prove case 3 is RED against the pre-fix ephemeral comparator when it is
-# available: the old implementation computes/prints verdict=FAIL from this
-# same incident-shaped identity, then aborts when it indexes empty ids[0].
-# That is precisely the behavior the incident assertion above forbids.
-if [[ -f "$OLD_COMPARE_GATE_SCRIPT" ]]; then
-	OLD_COMPARE_GATE_SCRIPT="$(readlink -f "$OLD_COMPARE_GATE_SCRIPT")"
-	COMPARE_GATE_SCRIPT="$OLD_COMPARE_GATE_SCRIPT"
-	setup_window revert-red incident fail
-	run_gate
-	[[ "$GATE_RC" -ne 0 ]] || fail 'old comparator unexpectedly emitted a successful judgment for incident fixture'
-	grep -qx 'verdict=FAIL' "$RUN/stdout" || fail 'old comparator did not reproduce verdict-before-abort behavior'
-	[[ "$(ledger_count)" -eq 0 ]] || fail 'old comparator unexpectedly wrote an incident shard'
-	ok 'RED-on-revert: old comparator prints verdict=FAIL before aborting without a shard'
-else
-	printf 'SKIP: RED-on-revert proof unavailable; old comparator copy not present at %s\n' "$OLD_COMPARE_GATE_SCRIPT"
-fi
+# #20588: hermetic RED-on-revert proof — runs deterministically on every host
+# without consulting /var/worktrees or printing SKIP-and-PASS.
+run_red_on_revert_proof
 
 printf 'ALL %d CASES PASS\n' "$PASS"

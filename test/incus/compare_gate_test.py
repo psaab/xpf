@@ -548,5 +548,42 @@ class ControlIdentityAndPair2HealthTests20586(CompareGateBase):
             self.assertEqual(shards_fail[-1]["verdict"], "FAIL")
 
 
+class HermeticRevertProofTests20588(unittest.TestCase):
+    def test_selftest_has_no_host_worktree_dependency_and_runs_hermetic_revert(self) -> None:
+        """#20588: RED-on-revert proof must be hermetic (no /var/worktrees, no SKIP-PASS)."""
+        selftest_path = SCRIPT_DIR / "compare-gate-selftest.sh"
+        text = selftest_path.read_text(encoding="utf-8")
+        self.assertNotIn("/var/worktrees/.cache/gate-docs-loss", text)
+        self.assertNotIn("SKIP: RED-on-revert", text)
+
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        if "TMPDIR" in os.environ:
+            env["TMPDIR"] = os.environ["TMPDIR"]
+        proc = subprocess.run(
+            ["bash", str(selftest_path), "revert-only"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+        self.assertIn("RED-on-revert: hermetic reverted comparator prints verdict=FAIL", proc.stdout)
+        self.assertNotIn("SKIP:", proc.stdout)
+
+        # An explicit missing XPF_OLD_COMPARE_GATE_SCRIPT override must FAIL (never SKIP-PASS).
+        env_bad = dict(env, XPF_OLD_COMPARE_GATE_SCRIPT="/nonexistent/old-compare-gate.sh")
+        proc_bad = subprocess.run(
+            ["bash", str(selftest_path), "revert-only"],
+            env=env_bad,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+        )
+        self.assertNotEqual(proc_bad.returncode, 0)
+        self.assertIn("does not exist", proc_bad.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
