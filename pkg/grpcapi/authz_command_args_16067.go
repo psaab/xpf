@@ -1,11 +1,15 @@
 package grpcapi
 
 import (
+	"encoding/json"
+	"io"
+	"net/netip"
 	"strconv"
 	"strings"
 
 	"github.com/psaab/xpf/pkg/argforms"
 	"github.com/psaab/xpf/pkg/config"
+	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	"github.com/psaab/xpf/pkg/diagcmd"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
 )
@@ -245,19 +249,7 @@ func rpcArgumentForms(cfg *config.Config, fullMethod string, req any, base strin
 		if !isAction || sa == nil {
 			return nil, false
 		}
-		switch sa.GetAction() {
-		case "clear-bridge-mac-table", "clear-ethernet-switching-table":
-			target := strings.TrimSpace(sa.GetTarget())
-			if target == "" {
-				return argforms.ChargeForms(base), true
-			}
-			if !argforms.IsSingleBridgeDomainToken(target) {
-				return nil, false
-			}
-			return argforms.CanonicalForms(base+" "+target, base)
-		default:
-			return argforms.ChargeForms(base), true
-		}
+		return systemActionArgumentForms(sa, base)
 	}
 	if _, named := methodsWithoutArgumentForms[method]; named {
 		return argforms.ChargeForms(base), true
@@ -473,6 +465,217 @@ var argumentSampleCommands16067 = []string{
 	"show evpn database bridge-domain bd100",
 	"clear bridge mac-table bd100",
 	"clear ethernet-switching table bd100",
+	"request dhcp renew ge-0/0/0",
+	"clear security nat pcp address 100.64.1.2",
+	"request security packet-trace start interface ge-0/0/0",
+	"request dataplane profile start stride 16",
+}
+
+func isSingleAuthzToken(s string) bool {
+	return s != "" && strings.TrimSpace(s) == s && len(strings.Fields(s)) == 1
+}
+
+func mergeArgForms(groups ...[]string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, g := range groups {
+		for _, f := range g {
+			if f != "" && !seen[f] {
+				seen[f] = true
+				out = append(out, f)
+			}
+		}
+	}
+	return out
+}
+
+// systemActionArgumentForms reconstructs the canonical argument-bearing
+// command forms for every SystemAction verb that consumes Target (or fails
+// closed on malformed/unnameable targets so restricted login classes cannot
+// bypass anchored argument denies) (#20423).
+func systemActionArgumentForms(sa *pb.SystemActionRequest, base string) ([]string, bool) {
+	action := sa.GetAction()
+	switch action {
+	case "clear-bridge-mac-table", "clear-ethernet-switching-table":
+		target := strings.TrimSpace(sa.GetTarget())
+		if target == "" {
+			return argforms.ChargeForms(base), true
+		}
+		if !argforms.IsSingleBridgeDomainToken(target) {
+			return nil, false
+		}
+		return argforms.CanonicalForms(base+" "+target, base)
+
+	case "dhcp-renew":
+		target := sa.GetTarget()
+		if !isSingleAuthzToken(target) {
+			return nil, false
+		}
+		return argforms.CanonicalForms(base+" "+target, base)
+
+	case "clear-nat-pcp":
+		target := sa.GetTarget()
+		if target == "" {
+			return argforms.ChargeForms(base), true
+		}
+		parsed, err := netip.ParseAddr(target)
+		if err != nil {
+			return nil, false
+		}
+		// pkg/cmdtree's `clear security nat pcp address` leaf uses
+		// RequiresValue without ValueType/DynamicFn, so Canonicalize does not
+		// accept the trailing IP token; netip.ParseAddr already guarantees a
+		// canonical single-token IP spelling.
+		return mergeArgForms([]string{base + " address " + parsed.Unmap().String()}, argforms.ChargeForms(base)), true
+
+	case "security-packet-trace-start":
+		return packetTraceStartArgumentForms(sa.GetTarget(), base)
+
+	case "dataplane-profile-start":
+		return dataplaneProfileStartArgumentForms(sa.GetTarget(), base)
+
+	case "dynamic-address-shrink-ack":
+		target := sa.GetTarget()
+		if target == "" {
+			return argforms.ChargeForms(base), true
+		}
+		if !isSingleAuthzToken(target) {
+			return nil, false
+		}
+		return argforms.CanonicalForms(base+" "+target, base)
+
+	default:
+		if sa.GetTarget() == "" {
+			return argforms.ChargeForms(base), true
+		}
+		// Internal/non-CLI target payloads that do not correspond to
+		// operator-typed command arguments.
+		if action == "in-service-upgrade" ||
+			strings.HasPrefix(action, "cluster-failover:") ||
+			strings.HasPrefix(action, "userspace-inject:") {
+			return argforms.ChargeForms(base), true
+		}
+		return nil, false
+	}
+}
+
+func decodeStrictJSON(raw string, dst any) bool {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return false
+	}
+	var trailing any
+	return dec.Decode(&trailing) == io.EOF
+}
+
+func packetTraceStartArgumentForms(target, base string) ([]string, bool) {
+	if strings.TrimSpace(target) == "" {
+		return argforms.ChargeForms(base), true
+	}
+	var req dpuserspace.TraceControlRequest
+	if !decodeStrictJSON(target, &req) {
+		return nil, false
+	}
+	if req.IngressIfindex != 0 || req.MaxPackets > 1024 || req.TimeoutSecs > 600 {
+		return nil, false
+	}
+	for _, v := range []string{req.Interface, req.Zone, req.Protocol, req.SrcPrefix, req.DstPrefix} {
+		if v != "" && !isSingleAuthzToken(v) {
+			return nil, false
+		}
+	}
+	build := func(includeDefaults bool) string {
+		parts := []string{base}
+		if req.Interface != "" {
+			parts = append(parts, "interface", req.Interface)
+		}
+		if req.Zone != "" {
+			parts = append(parts, "zone", req.Zone)
+		}
+		if req.Protocol != "" {
+			parts = append(parts, "protocol", req.Protocol)
+		}
+		if req.SrcPrefix != "" {
+			parts = append(parts, "source-prefix", req.SrcPrefix)
+		}
+		if req.DstPrefix != "" {
+			parts = append(parts, "destination-prefix", req.DstPrefix)
+		}
+		if req.SrcPort != 0 {
+			parts = append(parts, "source-port", strconv.Itoa(int(req.SrcPort)))
+		}
+		if req.DstPort != 0 {
+			parts = append(parts, "destination-port", strconv.Itoa(int(req.DstPort)))
+		}
+		if req.MaxPackets != 0 && (includeDefaults || req.MaxPackets != 64) {
+			parts = append(parts, "count", strconv.Itoa(int(req.MaxPackets)))
+		}
+		if req.TimeoutSecs != 0 && (includeDefaults || req.TimeoutSecs != 60) {
+			parts = append(parts, "timeout", strconv.Itoa(int(req.TimeoutSecs)))
+		}
+		return strings.Join(parts, " ")
+	}
+	full := build(true)
+	if full == base {
+		return argforms.ChargeForms(base), true
+	}
+	fullForms, ok := argforms.CanonicalForms(full, base)
+	if !ok {
+		return nil, false
+	}
+	noDef := build(false)
+	if noDef == full || noDef == base {
+		return fullForms, true
+	}
+	noDefForms, ok := argforms.CanonicalForms(noDef, base)
+	if !ok {
+		return nil, false
+	}
+	return mergeArgForms(noDefForms, fullForms), true
+}
+
+func dataplaneProfileStartArgumentForms(target, base string) ([]string, bool) {
+	if strings.TrimSpace(target) == "" {
+		return argforms.ChargeForms(base), true
+	}
+	var req dpuserspace.ProfileControlRequest
+	if !decodeStrictJSON(target, &req) {
+		return nil, false
+	}
+	if req.Stride > 1024 || req.TimeoutSecs > 600 {
+		return nil, false
+	}
+	build := func(includeDefaults bool) string {
+		parts := []string{base}
+		if req.Stride != 0 && (includeDefaults || req.Stride != 16) {
+			parts = append(parts, "stride", strconv.Itoa(int(req.Stride)))
+		}
+		if req.TimeoutSecs != 0 && (includeDefaults || req.TimeoutSecs != 60) {
+			parts = append(parts, "timeout", strconv.Itoa(int(req.TimeoutSecs)))
+		}
+		if req.Reset {
+			parts = append(parts, "reset")
+		}
+		return strings.Join(parts, " ")
+	}
+	full := build(true)
+	if full == base {
+		return argforms.ChargeForms(base), true
+	}
+	fullForms, ok := argforms.CanonicalForms(full, base)
+	if !ok {
+		return nil, false
+	}
+	noDef := build(false)
+	if noDef == full || noDef == base {
+		return fullForms, true
+	}
+	noDefForms, ok := argforms.CanonicalForms(noDef, base)
+	if !ok {
+		return nil, false
+	}
+	return mergeArgForms(noDefForms, fullForms), true
 }
 
 func init() {
