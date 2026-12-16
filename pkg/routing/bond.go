@@ -12,6 +12,16 @@ import (
 	"github.com/vishvananda/netlink"
 )
 
+const (
+	// defaultBondMiimonMS matches pkg/networkd's MIIMonitorSec=100ms so
+	// runtime-created and adopted bonds actively detect member link loss (#20241).
+	defaultBondMiimonMS = 100
+)
+
+type bondLinkModifier interface {
+	LinkModify(netlink.Link) error
+}
+
 // bondManager owns Linux bond device lifecycle for interfaces with
 // fabric-options member-interfaces. The mu field replaces the bonds
 // slice of the former shared Manager.ifaceMu.
@@ -245,7 +255,7 @@ func (b *bondManager) Apply(interfaces []*config.InterfaceConfig) error {
 				// error, so b.bonds[name] is never left == sig with a foreign link
 				// presented as satisfied.
 				if link, err := b.ops.LinkByName(name); err == nil {
-					if _, isBond := link.(*netlink.Bond); isBond {
+					if bondLink, isBond := link.(*netlink.Bond); isBond {
 						// #9872: the bond owner converges the live MTU. The
 						// dataplane no longer plans a fabric bond's MTU from a
 						// tagged ref, and the signature carries no units — so a
@@ -253,6 +263,9 @@ func (b *bondManager) Apply(interfaces []*config.InterfaceConfig) error {
 						// existed would otherwise stick forever once the unit
 						// is removed (same sig → KEEP, no correction anywhere).
 						if err := b.reconcileBondMTU(name, link, sig); err != nil {
+							errs = append(errs, err)
+						}
+						if err := b.reconcileBondMonitor(name, bondLink); err != nil {
 							errs = append(errs, err)
 						}
 						if err := b.ops.LinkSetUp(link); err != nil {
@@ -421,7 +434,7 @@ func (b *bondManager) createLocked(name string, ifc *config.InterfaceConfig, sig
 	// so the commit fails closed and the next reconcile retries the delete first,
 	// exactly like the #5119 changed-signature and xfrm #5310 recreate paths.
 	if existing, err := b.ops.LinkByName(name); err == nil {
-		if _, isBond := existing.(*netlink.Bond); isBond {
+		if existingBond, isBond := existing.(*netlink.Bond); isBond {
 			var errs []error
 			trackSig := sig
 			observed, ok := b.observedMembers(existing)
@@ -439,6 +452,9 @@ func (b *bondManager) createLocked(name string, ifc *config.InterfaceConfig, sig
 			// outlived tracking, so its live MTU is whatever the last writer
 			// (possibly a since-removed unit override) left behind.
 			if err := b.reconcileBondMTU(name, existing, sig); err != nil {
+				errs = append(errs, err)
+			}
+			if err := b.reconcileBondMonitor(name, existingBond); err != nil {
 				errs = append(errs, err)
 			}
 			if err := b.ops.LinkSetUp(existing); err != nil {
@@ -465,6 +481,11 @@ func (b *bondManager) createLocked(name string, ifc *config.InterfaceConfig, sig
 	} else {
 		bond.Mode = netlink.BOND_MODE_802_3AD
 	}
+	bond.Miimon = defaultBondMiimonMS
+	// Leave bond.ArpInterval at NewLinkBond's unset sentinel (-1) so netlink
+	// omits IFLA_BOND_ARP_INTERVAL: Linux bonding.ko rejects even arp_interval=0
+	// with -EACCES in 802.3ad/tlb/alb modes, and new bonds already default to
+	// arp_interval=0 (#20241).
 	if ifc.MTU > 0 {
 		bond.LinkAttrs.MTU = ifc.MTU
 	}
@@ -536,6 +557,33 @@ func (b *bondManager) reconcileBondMTU(name string, link netlink.Link, sig bondS
 	if err := b.ops.LinkSetMTU(link, sig.mtu); err != nil {
 		slog.Warn("failed to converge bond MTU", "name", name, "mtu", sig.mtu, "err", err)
 		return fmt.Errorf("bond %s: set MTU %d: %w", name, sig.mtu, err)
+	}
+	return nil
+}
+
+// reconcileBondMonitor enables MII link monitoring on an adopted or kept bond
+// that currently has both MII and ARP monitoring disabled (miimon==0 &&
+// arp_interval==0), matching networkd's MIIMonitorSec=100ms without flapping
+// the bond (#20241).
+func (b *bondManager) reconcileBondMonitor(name string, existing *netlink.Bond) error {
+	if existing == nil || existing.Miimon > 0 || existing.ArpInterval > 0 {
+		return nil
+	}
+	mod, ok := b.ops.(bondLinkModifier)
+	if !ok {
+		return nil
+	}
+	patch := netlink.NewLinkBond(netlink.LinkAttrs{
+		Name:  name,
+		Index: existing.Attrs().Index,
+	})
+	patch.Miimon = defaultBondMiimonMS
+	// Leave patch.ArpInterval unset (-1): existing.ArpInterval is already 0
+	// and Linux bonding.ko rejects IFLA_BOND_ARP_INTERVAL=0 with -EACCES on
+	// 802.3ad bonds (#20241).
+	if err := mod.LinkModify(patch); err != nil {
+		slog.Warn("failed to converge bond MII monitor", "name", name, "miimon", defaultBondMiimonMS, "err", err)
+		return fmt.Errorf("bond %s: set miimon %d: %w", name, defaultBondMiimonMS, err)
 	}
 	return nil
 }
