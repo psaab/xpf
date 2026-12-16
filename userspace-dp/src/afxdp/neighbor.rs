@@ -1217,36 +1217,55 @@ fn trigger_post_drop_resolution(
     }
 }
 
-/// #16505 / #19231: production side effects for a refused probe (or diverged
-/// `NUD_FAILED`/`RTM_DELNEIGH`). Delegates to [`handle_refused_probe_with_solicit`]
-/// with the real `AF_PACKET` unicast held-MAC solicitor.
+/// #19232/#20299: shared GC-aware held-MAC solicitation helper used by ALL
+/// three production verification paths (startup dump, steady-state monitor, and
+/// periodic verification sweep). When kernel GC evicted a live non-diverged
+/// entry, also nudge the kernel to recreate NUD_REACHABLE so kernel and
+/// dataplane re-sync instead of aging out at the 30 s GC grace window. The
+/// probe token remains MAC-bound to `Some(held_mac)` (never wildcard).
+pub(super) fn solicit_with_gc_reprobe_hooks(
+    dynamic_neighbors: &ShardedNeighborMap,
+    key: (i32, IpAddr),
+    held_mac: [u8; 6],
+    af_packet_solicit: impl FnOnce(i32, IpAddr, [u8; 6]) -> bool,
+    kernel_reprobe: impl FnOnce(i32, IpAddr),
+) -> bool {
+    let reprobe_kernel_if_gc = dynamic_neighbors.is_kernel_gc_evicted_for_held(&key, held_mac)
+        && !dynamic_neighbors.is_kernel_diverged_for_held(&key, held_mac);
+    let ok = af_packet_solicit(key.0, key.1, held_mac);
+    if reprobe_kernel_if_gc {
+        kernel_reprobe(key.0, key.1);
+    }
+    ok
+}
+
+fn trigger_kernel_arp_probe_by_ifindex(ifindex: i32, target: IpAddr) {
+    let mut name_buf = [0 as libc::c_char; libc::IFNAMSIZ];
+    let name_ptr = unsafe { libc::if_indextoname(ifindex as u32, name_buf.as_mut_ptr()) };
+    if !name_ptr.is_null()
+        && let Ok(name) = unsafe { std::ffi::CStr::from_ptr(name_buf.as_ptr()) }.to_str()
+    {
+        let _ = trigger_kernel_arp_probe(name, ifindex, target);
+    }
+}
+
+/// #16505 / #19231 / #20299: production side effects for a refused probe (or
+/// diverged `NUD_FAILED`/`RTM_DELNEIGH`). Delegates to
+/// [`handle_refused_probe_with_solicit`] with the shared GC-aware solicitor.
 pub(super) fn handle_refused_probe(
     dynamic_neighbors: &ShardedNeighborMap,
     key: (i32, IpAddr),
     held_mac: [u8; 6],
     now_ns: u64,
 ) {
-    let reprobe_kernel_if_gc =
-        dynamic_neighbors.is_kernel_gc_evicted_for_held(&key, held_mac)
-            && !dynamic_neighbors.is_kernel_diverged_for_held(&key, held_mac);
     let solicit = |ifindex: i32, target: IpAddr, mac: [u8; 6]| -> bool {
-        let ok = send_held_mac_solicitation(ifindex, target, mac);
-        // #19232: when kernel GC evicted a live non-diverged entry, also nudge
-        // the kernel to recreate NUD_REACHABLE so kernel and dataplane re-sync
-        // immediately. The probe token remains MAC-bound to `Some(held_mac)`
-        // (never wildcard), so an attacker cannot hijack the re-probe.
-        if reprobe_kernel_if_gc {
-            let mut name_buf = [0 as libc::c_char; libc::IFNAMSIZ];
-            let name_ptr =
-                unsafe { libc::if_indextoname(ifindex as u32, name_buf.as_mut_ptr()) };
-            if !name_ptr.is_null()
-                && let Ok(name) =
-                    unsafe { std::ffi::CStr::from_ptr(name_buf.as_ptr()) }.to_str()
-            {
-                let _ = trigger_kernel_arp_probe(name, ifindex, target);
-            }
-        }
-        ok
+        solicit_with_gc_reprobe_hooks(
+            dynamic_neighbors,
+            (ifindex, target),
+            mac,
+            send_held_mac_solicitation,
+            trigger_kernel_arp_probe_by_ifindex,
+        )
     };
     let _ = handle_refused_probe_with_solicit(
         dynamic_neighbors,
@@ -2960,7 +2979,13 @@ fn neigh_monitor_steady_state(
                 last_verify_sweep_ns = now;
                 let tx_fd = tx_pkt_fd.ensure_tx_open();
                 let solicit = |ifindex: i32, target: IpAddr, held_mac: [u8; 6]| {
-                    send_held_mac_solicitation_on_fd(tx_fd, ifindex, target, held_mac)
+                    solicit_with_gc_reprobe_hooks(
+                        dynamic_neighbors.as_ref(),
+                        (ifindex, target),
+                        held_mac,
+                        |i, t, m| send_held_mac_solicitation_on_fd(tx_fd, i, t, m),
+                        trigger_kernel_arp_probe_by_ifindex,
+                    )
                 };
                 let on_drop = |key: (i32, IpAddr), drop_now_ns: u64| {
                     let seq = getneigh_seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
@@ -3101,7 +3126,13 @@ fn neigh_monitor_steady_state(
                 reply_rx_fd.ensure_reply_rx_open();
                 let tx_fd = tx_pkt_fd.ensure_tx_open();
                 let solicit = |ifindex: i32, target: IpAddr, mac: [u8; 6]| {
-                    send_held_mac_solicitation_on_fd(tx_fd, ifindex, target, mac)
+                    solicit_with_gc_reprobe_hooks(
+                        map,
+                        (ifindex, target),
+                        mac,
+                        |i, t, m| send_held_mac_solicitation_on_fd(tx_fd, i, t, m),
+                        trigger_kernel_arp_probe_by_ifindex,
+                    )
                 };
                 if handle_refused_probe_with_solicit(
                     map,

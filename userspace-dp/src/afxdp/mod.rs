@@ -948,6 +948,9 @@ mod tests_static_arp_delete_20080;
 #[path = "tests_reconcile_spoof_launder_20081.rs"]
 mod tests_reconcile_spoof_launder_20081;
 #[cfg(test)]
+#[path = "tests_neighbor_gc_reprobe_20299.rs"]
+mod tests_neighbor_gc_reprobe_20299;
+#[cfg(test)]
 #[path = "tests_demotion_window_fib_18637.rs"]
 mod tests_demotion_window_fib_18637;
 #[cfg(test)]
