@@ -178,8 +178,8 @@ fn dnat_raced_ack_cannot_erase_fin_and_reset_remains_terminal_v4_and_v6_19857() 
     assert!(store.advance_reverse_v4(rev4.receipt, TCP_FLAG_ACK, t0));
     {
         let shard = &store.shards_v4[k4_race.shard_idx()];
-        let r = shard.map.read().unwrap();
-        let entry = r.get(&k4_race).unwrap();
+        let r = shard.inner.read().unwrap();
+        let entry = r.map.get(&k4_race).unwrap();
         assert_eq!(
             LbDnatTcpState::from_u8(entry.state.load(Ordering::Relaxed)),
             LbDnatTcpState::Replied
@@ -213,8 +213,8 @@ fn dnat_raced_ack_cannot_erase_fin_and_reset_remains_terminal_v4_and_v6_19857() 
     assert!(store.advance_reverse_v6(rev6.receipt, TCP_FLAG_ACK, t0));
     {
         let shard = &store.shards_v6[k6_race.shard_idx()];
-        let r = shard.map.read().unwrap();
-        let entry = r.get(&k6_race).unwrap();
+        let r = shard.inner.read().unwrap();
+        let entry = r.map.get(&k6_race).unwrap();
         let mut fired = false;
         promote_tcp_state_to_closing_with_hook(&entry.state, || {
             if !fired {
@@ -323,8 +323,8 @@ fn dnat_stale_reverse_completion_cannot_mutate_replacement_generation_v4_and_v6_
     );
     {
         let shard = &store.shards_v4[k4.shard_idx()];
-        let r = shard.map.read().unwrap();
-        let entry = r.get(&k4).unwrap();
+        let r = shard.inner.read().unwrap();
+        let entry = r.map.get(&k4).unwrap();
         assert_eq!(
             LbDnatTcpState::from_u8(entry.state.load(Ordering::Relaxed)),
             LbDnatTcpState::New,
@@ -375,8 +375,8 @@ fn dnat_stale_reverse_completion_cannot_mutate_replacement_generation_v4_and_v6_
     );
     {
         let shard = &store.shards_v6[k6.shard_idx()];
-        let r = shard.map.read().unwrap();
-        let entry = r.get(&k6).unwrap();
+        let r = shard.inner.read().unwrap();
+        let entry = r.map.get(&k6).unwrap();
         assert_eq!(
             LbDnatTcpState::from_u8(entry.state.load(Ordering::Relaxed)),
             LbDnatTcpState::New,

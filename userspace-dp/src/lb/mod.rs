@@ -23,12 +23,23 @@
 //!   with read-lock-only reverse lookup and incremental housekeeping expiry.
 
 pub(crate) mod dnat;
+pub(crate) mod dsr_affinity;
 pub(crate) mod flow_cache;
+pub(crate) mod ha_sync;
+pub(crate) mod icmp;
 pub(crate) mod maglev;
 pub(crate) mod packet;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_20031;
+#[cfg(test)]
+mod tests_20032;
+#[cfg(test)]
+mod tests_20034;
+#[cfg(test)]
+mod tests_20173;
 
 use arc_swap::ArcSwapOption;
 use rustc_hash::FxHashMap;
@@ -38,10 +49,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub(crate) use dnat::{
-    DnatForwardKeyV4, DnatForwardKeyV6, DnatReverseKeyV4, DnatReverseKeyV6, DnatReverseMatchV4,
-    DnatReverseMatchV6, DnatReverseReceiptV4, DnatReverseReceiptV6, LbDnatStore,
+    DnatForwardKeyV4, DnatForwardKeyV6, DnatForwardRecord, DnatReverseKeyV4, DnatReverseKeyV6,
+    DnatReverseMatchV4, DnatReverseMatchV6, DnatReverseReceiptV4, DnatReverseReceiptV6,
+    LbDnatStore,
 };
-pub(crate) use flow_cache::{LbFlowKeyV4, LbFlowKeyV6, WorkerLbFlowCache};
+pub(crate) use flow_cache::{
+    LbFlowKeyV4, LbFlowKeyV6, WorkerLbFlowCache, is_established_tcp_packet,
+};
 pub(crate) use maglev::{
     MAGLEV_M, MaglevTableCache, flow_hash_v4, flow_hash_v6, maglev_id_v4, maglev_id_v6,
     validate_table_size,
@@ -299,6 +313,9 @@ pub(crate) struct LbForwardPlanV6 {
 pub(crate) struct LbCommitResult {
     /// Non-`None` when SNAT PAT remapped the client's source port to avoid collision.
     pub(crate) translated_sport: Option<u16>,
+    /// Populated for `LbMode::Dnat` commits so callers can emit async HA deltas
+    /// off the DNAT shard lock (#20173).
+    pub(crate) dnat_record: Option<DnatForwardRecord>,
 }
 
 /// Decision returned by `LbEngine::select_forward_v4` (convenience wrapper for tests).
@@ -380,6 +397,7 @@ pub(crate) struct LbEngine {
     has_vips: AtomicBool,
     table: ArcSwapOption<LbTable>,
     dnat: Arc<LbDnatStore>,
+    dsr_affinity: Arc<dsr_affinity::LbDsrAffinityStore>,
     update_state: AlignedUpdateState,
 }
 
@@ -403,10 +421,21 @@ impl LbEngine {
             has_vips: AtomicBool::new(false),
             table: ArcSwapOption::empty(),
             dnat: Arc::new(LbDnatStore::new()),
+            dsr_affinity: Arc::new(dsr_affinity::LbDsrAffinityStore::default()),
             update_state: AlignedUpdateState {
                 cache: Mutex::new(MaglevTableCache::default()),
             },
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn dnat_saturation_drops(&self) -> u64 {
+        self.dnat.saturation_drops()
+    }
+
+    #[inline(always)]
+    pub(crate) fn dnat_embryonic_evictions(&self) -> u64 {
+        self.dnat.embryonic_evictions()
     }
 
     /// 1-instruction fast-path check. Returns `false` when 0 VIPs are configured
@@ -689,7 +718,7 @@ impl LbEngine {
                             now_ns,
                         )
                     } else {
-                        None
+                        self.dsr_affinity.lookup_v4(fkey, now_ns)
                     }
                 });
             if let Some(pinned_ip) = pinned_ip
@@ -745,6 +774,7 @@ impl LbEngine {
         let be = vip.backends.get(plan.backend_idx)?;
         let mut new_conn = !plan.from_cache;
         let mut translated_sport = None;
+        let mut dnat_record = None;
 
         if plan.mode == LbMode::Dnat {
             let src_ip = Ipv4Addr::from(plan.flow_key.src_ip);
@@ -774,25 +804,44 @@ impl LbEngine {
             )?;
             new_conn = rec.is_new;
             translated_sport = rec.translated_sport;
+            dnat_record = Some(rec);
         }
 
         let cache = flow_cache.v4_mut();
-        // For stateful DNAT, keep flow-cache affinity across TCP FIN so 4-way
-        // graceful close and half-closed (SHUT_WR) streams finish on the same
-        // backend (bare SYN always bypasses affinity); invalidate immediately on RST (#19724).
-        let invalidate_flags = if plan.mode == LbMode::Dnat {
-            TCP_FLAG_RST
-        } else {
-            TCP_FLAG_FIN | TCP_FLAG_RST
-        };
-        if plan.flow_key.proto == PROTO_TCP && (tcp_flags & invalidate_flags) != 0 {
+        // Keep flow-cache affinity across TCP FIN for BOTH DNAT and DSR so 4-way
+        // graceful close and half-closed (SHUT_WR) streams finish on the pinned
+        // backend during drain (bare SYN always bypasses affinity); invalidate
+        // immediately on RST (#19724, #20034).
+        if plan.flow_key.proto == PROTO_TCP && (tcp_flags & TCP_FLAG_RST) != 0 {
             cache.invalidate(plan.flow_key, plan.flow_hash);
+            if plan.mode != LbMode::Dnat {
+                self.dsr_affinity.invalidate_v4(plan.flow_key);
+            }
         } else {
-            cache.insert(plan.flow_key, plan.flow_hash, plan.backend_ip, now_ns);
+            let est_tcp = is_established_tcp_packet(plan.flow_key.proto, tcp_flags);
+            let upd = cache.insert_tracked(
+                plan.flow_key,
+                plan.flow_hash,
+                plan.backend_ip,
+                est_tcp,
+                now_ns,
+            );
+            if plan.mode != LbMode::Dnat
+                && (!plan.from_cache
+                    || upd.state_changed
+                    || now_ns.saturating_sub(upd.prev_last_seen_ns)
+                        >= dsr_affinity::LB_DSR_SHARED_REFRESH_NS)
+            {
+                self.dsr_affinity
+                    .upsert_v4(plan.flow_key, plan.backend_ip, est_tcp, now_ns);
+            }
         }
         be.counters.record_packet(worker_id, l3_bytes, new_conn);
 
-        Some(LbCommitResult { translated_sport })
+        Some(LbCommitResult {
+            translated_sport,
+            dnat_record,
+        })
     }
 
     /// Combined plan + commit helper for unit tests.
@@ -959,7 +1008,7 @@ impl LbEngine {
                             now_ns,
                         )
                     } else {
-                        None
+                        self.dsr_affinity.lookup_v6(fkey, now_ns)
                     }
                 });
             if let Some(pinned_ip) = pinned_ip
@@ -1013,6 +1062,7 @@ impl LbEngine {
         let be = vip.backends.get(plan.backend_idx)?;
         let mut new_conn = !plan.from_cache;
         let mut translated_sport = None;
+        let mut dnat_record = None;
 
         if plan.mode == LbMode::Dnat {
             let src_ip = Ipv6Addr::from(plan.flow_key.src_ip);
@@ -1042,22 +1092,40 @@ impl LbEngine {
             )?;
             new_conn = rec.is_new;
             translated_sport = rec.translated_sport;
+            dnat_record = Some(rec);
         }
 
         let cache = flow_cache.v6_mut();
-        let invalidate_flags = if plan.mode == LbMode::Dnat {
-            TCP_FLAG_RST
-        } else {
-            TCP_FLAG_FIN | TCP_FLAG_RST
-        };
-        if plan.flow_key.proto == PROTO_TCP && (tcp_flags & invalidate_flags) != 0 {
+        if plan.flow_key.proto == PROTO_TCP && (tcp_flags & TCP_FLAG_RST) != 0 {
             cache.invalidate(plan.flow_key, plan.flow_hash);
+            if plan.mode != LbMode::Dnat {
+                self.dsr_affinity.invalidate_v6(plan.flow_key);
+            }
         } else {
-            cache.insert(plan.flow_key, plan.flow_hash, plan.backend_ip, now_ns);
+            let est_tcp = is_established_tcp_packet(plan.flow_key.proto, tcp_flags);
+            let upd = cache.insert_tracked(
+                plan.flow_key,
+                plan.flow_hash,
+                plan.backend_ip,
+                est_tcp,
+                now_ns,
+            );
+            if plan.mode != LbMode::Dnat
+                && (!plan.from_cache
+                    || upd.state_changed
+                    || now_ns.saturating_sub(upd.prev_last_seen_ns)
+                        >= dsr_affinity::LB_DSR_SHARED_REFRESH_NS)
+            {
+                self.dsr_affinity
+                    .upsert_v6(plan.flow_key, plan.backend_ip, est_tcp, now_ns);
+            }
         }
         be.counters.record_packet(worker_id, l3_bytes, new_conn);
 
-        Some(LbCommitResult { translated_sport })
+        Some(LbCommitResult {
+            translated_sport,
+            dnat_record,
+        })
     }
 
     #[cfg(test)]

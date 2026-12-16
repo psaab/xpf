@@ -1,25 +1,59 @@
-//! Per-worker lock-free direct-mapped flow-affinity cache for the L4 load balancer.
+//! Per-worker lock-free 4-way set-associative flow-affinity cache for the L4
+//! load balancer (#19580, #20034).
 //!
 //! Pins established flows to the stable backend IP address first selected for
 //! them so Maglev table rebuilds (backend additions, weight changes, or
 //! `weight == 0` graceful drains) do not disrupt in-flight TCP connections.
 //!
-//! Includes routing-domain isolation, idle TTL expiry (`LB_FLOW_CACHE_IDLE_NS`),
-//! and explicit invalidation on TCP FIN/RST so stale slots never pin newly
-//! reused 5-tuples to a drained backend.
-//!
-//! Zero heap allocations on lookup/insert. Lazily allocated per address family
-//! only when a worker actually processes a VIP packet, so deployments with 0
-//! VIPs pay zero memory overhead.
+//! Features (#20034):
+//! - 4-way set-associative layout (16K sets * 4 ways = 65,536 slots) eliminates
+//!   single-slot direct-map collision evictions while preserving the exact same
+//!   capacity and zero fast-path heap allocations.
+//! - TCP state-aware idle TTL: 7440s (RFC 5382 REQ-5) for established TCP ACK
+//!   flows and 120s for UDP, embryonic SYN, and FIN closing / half-closed flows.
+//! - Established TCP entries are protected over short-lived/expired entries
+//!   during victim selection; TCP RST invalidates immediately while bare SYN
+//!   bypasses affinity to select an active backend.
+//! - Lazily allocated per address family on first VIP hit (0 bytes when unused).
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-/// Power-of-two capacity per worker (~64K entries).
-pub(crate) const LB_FLOW_CACHE_SIZE: usize = 1 << 16;
-const LB_FLOW_CACHE_MASK: usize = LB_FLOW_CACHE_SIZE - 1;
+/// Number of ways per cache set (#20034).
+pub(crate) const LB_FLOW_CACHE_WAYS: usize = 4;
+/// Power-of-two number of sets per worker (16K * 4 = 65,536 total slots).
+pub(crate) const LB_FLOW_CACHE_SETS: usize = 1 << 14;
+const LB_FLOW_CACHE_SET_MASK: usize = LB_FLOW_CACHE_SETS - 1;
+/// Total slot capacity per worker (preserved at 65,536).
+pub(crate) const LB_FLOW_CACHE_SIZE: usize = LB_FLOW_CACHE_SETS * LB_FLOW_CACHE_WAYS;
 
-/// Idle TTL for pinned flow-affinity entries (120 seconds).
+/// Short idle TTL for UDP, embryonic SYN, and TCP FIN closing flows (120 seconds).
 pub(crate) const LB_FLOW_CACHE_IDLE_NS: u64 = 120 * 1_000_000_000;
+/// RFC 5382 REQ-5 idle TTL for established TCP flows (2h 4m = 7440 seconds, #20034).
+pub(crate) const LB_FLOW_CACHE_TCP_ESTABLISHED_IDLE_NS: u64 = 7440 * 1_000_000_000;
+
+const PROTO_TCP: u8 = 6;
+const TCP_FLAG_FIN: u8 = 0x01;
+const TCP_FLAG_SYN: u8 = 0x02;
+const TCP_FLAG_RST: u8 = 0x04;
+const TCP_FLAG_ACK: u8 = 0x10;
+
+/// Returns true when a forward packet indicates an established TCP flow
+/// (ACK set, with no SYN/FIN/RST) eligible for the 7440s idle TTL (#20034).
+#[inline(always)]
+pub(crate) const fn is_established_tcp_packet(proto: u8, tcp_flags: u8) -> bool {
+    proto == PROTO_TCP
+        && (tcp_flags & TCP_FLAG_ACK) != 0
+        && (tcp_flags & (TCP_FLAG_SYN | TCP_FLAG_FIN | TCP_FLAG_RST)) == 0
+}
+
+#[inline(always)]
+const fn idle_limit_ns(established_tcp: bool) -> u64 {
+    if established_tcp {
+        LB_FLOW_CACHE_TCP_ESTABLISHED_IDLE_NS
+    } else {
+        LB_FLOW_CACHE_IDLE_NS
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LbFlowKeyV4 {
@@ -37,48 +71,119 @@ struct LbFlowEntryV4 {
     backend_ip: u32,
     last_seen_ns: u64,
     valid: bool,
+    established_tcp: bool,
+}
+
+impl LbFlowEntryV4 {
+    #[inline(always)]
+    fn is_live(&self, now_ns: u64) -> bool {
+        self.valid && now_ns.saturating_sub(self.last_seen_ns) <= idle_limit_ns(self.established_tcp)
+    }
+}
+
+/// Outcome returned by `FlowCacheV4::insert_tracked` / `FlowCacheV6::insert_tracked`
+/// so DSR commits know whether shared affinity state needs an off-hot-path sync.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FlowCacheUpdate {
+    pub(crate) state_changed: bool,
+    pub(crate) prev_last_seen_ns: u64,
 }
 
 pub(crate) struct FlowCacheV4 {
-    entries: Box<[LbFlowEntryV4; LB_FLOW_CACHE_SIZE]>,
+    sets: Box<[[LbFlowEntryV4; LB_FLOW_CACHE_WAYS]; LB_FLOW_CACHE_SETS]>,
 }
 
 impl FlowCacheV4 {
     pub(crate) fn new() -> Self {
-        let entries = vec![LbFlowEntryV4::default(); LB_FLOW_CACHE_SIZE]
+        let sets = vec![[LbFlowEntryV4::default(); LB_FLOW_CACHE_WAYS]; LB_FLOW_CACHE_SETS]
             .into_boxed_slice()
             .try_into()
-            .unwrap_or_else(|_| unreachable!("exact LB_FLOW_CACHE_SIZE allocation"));
-        Self { entries }
+            .unwrap_or_else(|_| unreachable!("exact LB_FLOW_CACHE_SETS allocation"));
+        Self { sets }
     }
 
     #[inline(always)]
     pub(crate) fn lookup(&self, key: LbFlowKeyV4, hash: u32, now_ns: u64) -> Option<Ipv4Addr> {
-        let entry = &self.entries[(hash as usize) & LB_FLOW_CACHE_MASK];
-        if entry.valid
-            && entry.key == key
-            && now_ns.saturating_sub(entry.last_seen_ns) <= LB_FLOW_CACHE_IDLE_NS
-        {
-            Some(Ipv4Addr::from(entry.backend_ip))
-        } else {
-            None
+        let set = &self.sets[(hash as usize) & LB_FLOW_CACHE_SET_MASK];
+        for entry in set {
+            if entry.valid && entry.key == key && entry.is_live(now_ns) {
+                return Some(Ipv4Addr::from(entry.backend_ip));
+            }
         }
+        None
     }
 
     #[inline(always)]
+    pub(crate) fn insert_tracked(
+        &mut self,
+        key: LbFlowKeyV4,
+        hash: u32,
+        backend: Ipv4Addr,
+        established_tcp: bool,
+        now_ns: u64,
+    ) -> FlowCacheUpdate {
+        let set = &mut self.sets[(hash as usize) & LB_FLOW_CACHE_SET_MASK];
+        let be_u32 = u32::from(backend);
+
+        // 1. Update matching key in place.
+        for entry in set.iter_mut() {
+            if entry.valid && entry.key == key {
+                let prev_est = entry.established_tcp;
+                let prev_be = entry.backend_ip;
+                let prev_seen = entry.last_seen_ns;
+                entry.backend_ip = be_u32;
+                entry.last_seen_ns = now_ns;
+                entry.established_tcp = established_tcp;
+                return FlowCacheUpdate {
+                    state_changed: prev_est != established_tcp || prev_be != be_u32,
+                    prev_last_seen_ns: prev_seen,
+                };
+            }
+        }
+
+        // 2. Claim an empty/expired slot, else oldest non-established slot, else oldest slot.
+        let mut victim = 0usize;
+        let mut best_priority = u8::MAX;
+        let mut oldest_ts = u64::MAX;
+        for (i, entry) in set.iter().enumerate() {
+            if !entry.is_live(now_ns) {
+                victim = i;
+                break;
+            }
+            let prio = if entry.established_tcp { 2 } else { 1 };
+            if prio < best_priority || (prio == best_priority && entry.last_seen_ns < oldest_ts) {
+                best_priority = prio;
+                oldest_ts = entry.last_seen_ns;
+                victim = i;
+            }
+        }
+        set[victim] = LbFlowEntryV4 {
+            key,
+            backend_ip: be_u32,
+            last_seen_ns: now_ns,
+            valid: true,
+            established_tcp,
+        };
+        FlowCacheUpdate {
+            state_changed: true,
+            prev_last_seen_ns: 0,
+        }
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
     pub(crate) fn insert(&mut self, key: LbFlowKeyV4, hash: u32, backend: Ipv4Addr, now_ns: u64) {
-        let entry = &mut self.entries[(hash as usize) & LB_FLOW_CACHE_MASK];
-        entry.key = key;
-        entry.backend_ip = u32::from(backend);
-        entry.last_seen_ns = now_ns;
-        entry.valid = true;
+        let _ = self.insert_tracked(key, hash, backend, false, now_ns);
     }
 
     #[inline(always)]
     pub(crate) fn invalidate(&mut self, key: LbFlowKeyV4, hash: u32) {
-        let entry = &mut self.entries[(hash as usize) & LB_FLOW_CACHE_MASK];
-        if entry.valid && entry.key == key {
-            entry.valid = false;
+        let set = &mut self.sets[(hash as usize) & LB_FLOW_CACHE_SET_MASK];
+        for entry in set.iter_mut() {
+            if entry.valid && entry.key == key {
+                entry.valid = false;
+                return;
+            }
         }
     }
 }
@@ -99,48 +204,109 @@ struct LbFlowEntryV6 {
     backend_ip: [u8; 16],
     last_seen_ns: u64,
     valid: bool,
+    established_tcp: bool,
+}
+
+impl LbFlowEntryV6 {
+    #[inline(always)]
+    fn is_live(&self, now_ns: u64) -> bool {
+        self.valid && now_ns.saturating_sub(self.last_seen_ns) <= idle_limit_ns(self.established_tcp)
+    }
 }
 
 pub(crate) struct FlowCacheV6 {
-    entries: Box<[LbFlowEntryV6; LB_FLOW_CACHE_SIZE]>,
+    sets: Box<[[LbFlowEntryV6; LB_FLOW_CACHE_WAYS]; LB_FLOW_CACHE_SETS]>,
 }
 
 impl FlowCacheV6 {
     pub(crate) fn new() -> Self {
-        let entries = vec![LbFlowEntryV6::default(); LB_FLOW_CACHE_SIZE]
+        let sets = vec![[LbFlowEntryV6::default(); LB_FLOW_CACHE_WAYS]; LB_FLOW_CACHE_SETS]
             .into_boxed_slice()
             .try_into()
-            .unwrap_or_else(|_| unreachable!("exact LB_FLOW_CACHE_SIZE allocation"));
-        Self { entries }
+            .unwrap_or_else(|_| unreachable!("exact LB_FLOW_CACHE_SETS allocation"));
+        Self { sets }
     }
 
     #[inline(always)]
     pub(crate) fn lookup(&self, key: LbFlowKeyV6, hash: u32, now_ns: u64) -> Option<Ipv6Addr> {
-        let entry = &self.entries[(hash as usize) & LB_FLOW_CACHE_MASK];
-        if entry.valid
-            && entry.key == key
-            && now_ns.saturating_sub(entry.last_seen_ns) <= LB_FLOW_CACHE_IDLE_NS
-        {
-            Some(Ipv6Addr::from(entry.backend_ip))
-        } else {
-            None
+        let set = &self.sets[(hash as usize) & LB_FLOW_CACHE_SET_MASK];
+        for entry in set {
+            if entry.valid && entry.key == key && entry.is_live(now_ns) {
+                return Some(Ipv6Addr::from(entry.backend_ip));
+            }
         }
+        None
     }
 
     #[inline(always)]
+    pub(crate) fn insert_tracked(
+        &mut self,
+        key: LbFlowKeyV6,
+        hash: u32,
+        backend: Ipv6Addr,
+        established_tcp: bool,
+        now_ns: u64,
+    ) -> FlowCacheUpdate {
+        let set = &mut self.sets[(hash as usize) & LB_FLOW_CACHE_SET_MASK];
+        let be_octets = backend.octets();
+
+        for entry in set.iter_mut() {
+            if entry.valid && entry.key == key {
+                let prev_est = entry.established_tcp;
+                let prev_be = entry.backend_ip;
+                let prev_seen = entry.last_seen_ns;
+                entry.backend_ip = be_octets;
+                entry.last_seen_ns = now_ns;
+                entry.established_tcp = established_tcp;
+                return FlowCacheUpdate {
+                    state_changed: prev_est != established_tcp || prev_be != be_octets,
+                    prev_last_seen_ns: prev_seen,
+                };
+            }
+        }
+
+        let mut victim = 0usize;
+        let mut best_priority = u8::MAX;
+        let mut oldest_ts = u64::MAX;
+        for (i, entry) in set.iter().enumerate() {
+            if !entry.is_live(now_ns) {
+                victim = i;
+                break;
+            }
+            let prio = if entry.established_tcp { 2 } else { 1 };
+            if prio < best_priority || (prio == best_priority && entry.last_seen_ns < oldest_ts) {
+                best_priority = prio;
+                oldest_ts = entry.last_seen_ns;
+                victim = i;
+            }
+        }
+        set[victim] = LbFlowEntryV6 {
+            key,
+            backend_ip: be_octets,
+            last_seen_ns: now_ns,
+            valid: true,
+            established_tcp,
+        };
+        FlowCacheUpdate {
+            state_changed: true,
+            prev_last_seen_ns: 0,
+        }
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
     pub(crate) fn insert(&mut self, key: LbFlowKeyV6, hash: u32, backend: Ipv6Addr, now_ns: u64) {
-        let entry = &mut self.entries[(hash as usize) & LB_FLOW_CACHE_MASK];
-        entry.key = key;
-        entry.backend_ip = backend.octets();
-        entry.last_seen_ns = now_ns;
-        entry.valid = true;
+        let _ = self.insert_tracked(key, hash, backend, false, now_ns);
     }
 
     #[inline(always)]
     pub(crate) fn invalidate(&mut self, key: LbFlowKeyV6, hash: u32) {
-        let entry = &mut self.entries[(hash as usize) & LB_FLOW_CACHE_MASK];
-        if entry.valid && entry.key == key {
-            entry.valid = false;
+        let set = &mut self.sets[(hash as usize) & LB_FLOW_CACHE_SET_MASK];
+        for entry in set.iter_mut() {
+            if entry.valid && entry.key == key {
+                entry.valid = false;
+                return;
+            }
         }
     }
 }

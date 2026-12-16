@@ -1435,6 +1435,19 @@ impl crate::afxdp::ha::SessionDomain {
         // the pairing defect #6592 closed, reintroduced at a different layer.
         let view = self.runtime_view();
         let forwarding = view.forwarding();
+        // #20173: Hydrate HA-replicated stateful LB DNAT bindings directly into
+        // `LbDnatStore` ONLY when matching a configured `LbMode::Dnat` VIP and
+        // known backend (never polluting ordinary session tables or standby state).
+        if let Some(lb) = forwarding.lb.as_ref()
+            && lb.has_vips()
+            && let Some(imported) = lb.try_import_synced_dnat_session(&entry, monotonic_nanos())
+        {
+            return if imported {
+                SyncedImportOutcome::Applied
+            } else {
+                SyncedImportOutcome::RejectedCapacity
+            };
+        }
         // #11070: a peer's positional counter index is meaningful only in its
         // policy ordering. Rebind by stable rule ID against this snapshot, and
         // fail closed to unattributed when absent or unresolved.
@@ -2842,6 +2855,13 @@ impl crate::afxdp::ha::SessionDomain {
         // the pairing defect #6592 closed, reintroduced at a different layer.
         let view = self.runtime_view();
         let forwarding = view.forwarding();
+        // #20173: Retract replicated stateful LB DNAT binding on peer delete.
+        if let Some(lb) = forwarding.lb.as_ref()
+            && lb.has_vips()
+            && lb.remove_synced_dnat_session(&key)
+        {
+            return SyncedDeleteOutcome::Applied;
+        }
 
         // #5154: RECOVER the poison on this read (same policy as the write
         // below, which reaches the map through `remove_shared_session` ->

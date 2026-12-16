@@ -635,10 +635,22 @@ pub(super) fn stage_lb_intercept(
                             l3_len as u64,
                             now_ns,
                         ) else {
+                            counters.cold().nat_alloc_fail += 1;
                             redirect_pool::recycle(wire);
                             scratch.scratch_recycle.push(desc.addr);
                             return true;
                         };
+                        if let Some(es) = worker_ctx.event_stream
+                            && let Some(rec) = committed.dnat_record
+                            && let Some(delta) = crate::lb::ha_sync::build_dnat_ha_delta_v4(
+                                &plan,
+                                rec,
+                                committed.translated_sport,
+                                now_ns,
+                            )
+                        {
+                            es.push_delta(&delta, &worker_ctx.forwarding.zone_name_to_id);
+                        }
                         let new_dport = (plan.target_port != 0).then_some(plan.target_port);
                         if let Err(err) = rewrite_dnat_v4(
                             &mut wire.buf,
@@ -832,6 +844,40 @@ pub(super) fn stage_lb_intercept(
                     overlap_admissions.take(),
                     worker_ctx,
                 );
+                return true;
+            }
+            // 3. Cold-path ICMPv4 Fragmentation Needed addressed to a VIP (#20032).
+            if proto == crate::lb::icmp::PROTO_ICMP
+                && let Some(table) = guard.as_deref()
+                && lb_stage_icmp::try_handle_lb_icmp_v4(
+                    lb,
+                    table,
+                    lb_flow_cache,
+                    routing_domain,
+                    dst_v4,
+                    scratch,
+                    neigh_probe_budget,
+                    resolver_throttle,
+                    tx_pipeline,
+                    binding_index,
+                    desc,
+                    raw_frame,
+                    owned_packet_frame,
+                    overlap_admissions,
+                    meta,
+                    flow,
+                    ingress_zone_override,
+                    fabric_arrival_zone,
+                    tunnel_outer_filter_accepted,
+                    l3_off,
+                    l4_off,
+                    now_ns,
+                    now_secs,
+                    batch_ha,
+                    counters,
+                    worker_ctx,
+                )
+            {
                 return true;
             }
             false
@@ -1139,10 +1185,22 @@ pub(super) fn stage_lb_intercept(
                             l3_len as u64,
                             now_ns,
                         ) else {
+                            counters.cold().nat_alloc_fail += 1;
                             redirect_pool::recycle(wire);
                             scratch.scratch_recycle.push(desc.addr);
                             return true;
                         };
+                        if let Some(es) = worker_ctx.event_stream
+                            && let Some(rec) = committed.dnat_record
+                            && let Some(delta) = crate::lb::ha_sync::build_dnat_ha_delta_v6(
+                                &plan,
+                                rec,
+                                committed.translated_sport,
+                                now_ns,
+                            )
+                        {
+                            es.push_delta(&delta, &worker_ctx.forwarding.zone_name_to_id);
+                        }
                         let new_dport = (plan.target_port != 0).then_some(plan.target_port);
                         if let Err(err) = rewrite_dnat_v6_at(
                             &mut wire.buf,
@@ -1344,12 +1402,48 @@ pub(super) fn stage_lb_intercept(
                 );
                 return true;
             }
+            // 3. Cold-path ICMPv6 Packet Too Big addressed to a VIP (#20032).
+            if proto == crate::lb::icmp::PROTO_ICMPV6
+                && let Some(table) = guard.as_deref()
+                && lb_stage_icmp::try_handle_lb_icmp_v6(
+                    lb,
+                    table,
+                    lb_flow_cache,
+                    routing_domain,
+                    dst_v6,
+                    scratch,
+                    neigh_probe_budget,
+                    resolver_throttle,
+                    tx_pipeline,
+                    binding_index,
+                    desc,
+                    raw_frame,
+                    owned_packet_frame,
+                    overlap_admissions,
+                    meta,
+                    flow,
+                    ingress_zone_override,
+                    fabric_arrival_zone,
+                    tunnel_outer_filter_accepted,
+                    l3_off,
+                    l4_off,
+                    now_ns,
+                    now_secs,
+                    batch_ha,
+                    counters,
+                    worker_ctx,
+                )
+            {
+                return true;
+            }
             false
         }
         _ => false,
     }
 }
 
+#[path = "lb_stage_icmp.rs"]
+mod lb_stage_icmp;
 
 #[cfg(test)]
 #[path = "lb_stage_tests.rs"]

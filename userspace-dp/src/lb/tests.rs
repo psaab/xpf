@@ -1512,7 +1512,7 @@ fn flow_cache_bare_syn_rehash_fin_invalidation_ttl_and_vrf_isolation() {
     assert_eq!(d_syn.backend_ip, be2);
     assert!(!d_syn.from_cache);
 
-    // FIN invalidates cache slot so subsequent packet re-hashes to be2.
+    // FIN preserves DSR affinity for half-close (#20034); RST invalidates immediately.
     let _ = engine.select_forward_v4(
         table,
         &mut fc,
@@ -1540,10 +1540,40 @@ fn flow_cache_bare_syn_rehash_fin_invalidation_ttl_and_vrf_isolation() {
             t0 + 4_000_000,
         )
         .unwrap();
-    assert_eq!(after_fin.backend_ip, be2);
-    assert!(!after_fin.from_cache);
+    assert_eq!(after_fin.backend_ip, be1);
+    assert!(after_fin.from_cache);
 
-    // Flow cache idle TTL expires after 120s.
+    let _ = engine.select_forward_v4(
+        table,
+        &mut fc,
+        0,
+        client,
+        vip,
+        42000,
+        80,
+        PROTO_TCP,
+        0x14, // RST-ACK
+        52,
+        t0 + 5_000_000,
+    );
+    let after_rst = engine
+        .plan_forward_v4(
+            table,
+            &fc,
+            0,
+            client,
+            vip,
+            42000,
+            80,
+            PROTO_TCP,
+            0x10,
+            t0 + 6_000_000,
+        )
+        .unwrap();
+    assert_eq!(after_rst.backend_ip, be2);
+    assert!(!after_rst.from_cache);
+
+    // Established TCP affinity survives >120s idle and expires after 7440s (#20034).
     let _ = engine.select_forward_v4(
         table, &mut fc, 0, client, vip, 42001, 80, PROTO_TCP, 0x10, 60, t0,
     );
@@ -1558,7 +1588,7 @@ fn flow_cache_bare_syn_rehash_fin_invalidation_ttl_and_vrf_isolation() {
             80,
             PROTO_TCP,
             0x10,
-            t0 + flow_cache::LB_FLOW_CACHE_IDLE_NS + 1,
+            t0 + flow_cache::LB_FLOW_CACHE_TCP_ESTABLISHED_IDLE_NS + 1,
         )
         .unwrap();
     assert!(!after_ttl.from_cache);
