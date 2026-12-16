@@ -473,7 +473,14 @@ func nextIPv6WakeDelay(lease *Lease, now time.Time, pds []DelegatedPrefix) time.
 			if !dhcpExpiry.IsZero() && dhcpExpiry.Before(expiry) {
 				expiry = dhcpExpiry
 			}
-			if remaining := expiry.Sub(now); remaining < delay {
+			remaining := expiry.Sub(now)
+			// #20145: wake raCollectWindow (2s) before RA expiry whenever
+			// remaining > raCollectWindow so RS collection finishes before a
+			// short-lifetime router (e.g. 30s) expires and never flaps.
+			if remaining > raCollectWindow {
+				remaining -= raCollectWindow
+			}
+			if remaining < delay {
 				delay = remaining
 			}
 		}
@@ -568,14 +575,12 @@ func (m *Manager) refreshIPv6RouterState(ctx context.Context, key clientKey, ifa
 	if lease == nil {
 		return nil, false
 	}
-	expired := *lease
-	expired.ClasslessRoutes = append([]LeaseRoute(nil), lease.ClasslessRoutes...)
-	expired.raRouteExpires = cloneRARouteExpiries(lease.raRouteExpires)
-	expireIPv6RouterState(&expired, m.now())
-	if leaseContentChanged(lease, &expired) {
-		lease = m.commitRouterAdvertisementState(key, &expired, lease)
-	}
-
+	// #20145: observe Router Advertisements BEFORE expiring/committing prior
+	// router state. A live short-lifetime router (e.g. 30s) then refreshes its
+	// expiry continuously without an intermediate cleared-gateway commit or
+	// recompile flap during the 2s RS collection window, while silence or
+	// explicit RouterLifetime=0 still expires/withdraws via
+	// applyIPv6RouterAdvertisements.
 	routers := m.observedRouterAdvertisements(ctx, ifaceName)
 	if ctx.Err() != nil {
 		return lease, false
