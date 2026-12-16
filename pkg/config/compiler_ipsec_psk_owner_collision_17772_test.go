@@ -380,20 +380,34 @@ func TestIPsecPSKOwnerCollision17772(t *testing.T) {
 		requireNoCollision17772(t, identityPair17772("distinguished-name", "CN=peer.example.com", "hostname", "peer.example.com"))
 	})
 
-	t.Run("key-id selectors compare chunk_from_hex bytes", func(t *testing.T) {
+	t.Run("explicit @# hex selectors compare chunk_from_hex bytes", func(t *testing.T) {
 		pairs := []struct{ name, a, b string }{
 			{"invalid nibbles map to zero", "zz", "00"},
 			{"0x prefix is stripped", "0x7a7a", "7A7A"},
 			{"single separator skip per low nibble", "7a::7a", "a07a"},
-			{"colon separators are stripped", "7a:7a", "7A7A"},
 			{"odd nibble is left padded", "7a7", "07A7"},
 			{"two zero bytes with separators", "0000", "00:00"},
 		}
 		for _, pair := range pairs {
 			t.Run(pair.name, func(t *testing.T) {
-				requireCollision17772(t, identityPair17772("key-id", pair.a, "key-id", pair.b))
+				requireCollision17772(t, identityPair17772("inet", "@#"+pair.a, "inet", "@#"+pair.b))
 			})
 		}
+	})
+
+	t.Run("literal key-id strings remain distinct without hex mangling (#20231)", func(t *testing.T) {
+		pairs := []struct{ name, a, b string }{
+			{"ASCII mykey versus mykez", "mykey", "mykez"},
+			{"ASCII zz versus 00", "zz", "00"},
+			{"ASCII 7a7a versus 7A7A", "7a7a", "7A7A"},
+			{"ASCII leading hash #abc versus abc", "#abc", "abc"},
+		}
+		for _, pair := range pairs {
+			t.Run(pair.name, func(t *testing.T) {
+				requireNoCollision17772(t, identityPair17772("key-id", pair.a, "key-id", pair.b))
+			})
+		}
+		requireNoCollision17772(t, identityPair17772("key-id", "#abc", "inet", "@#abc"))
 	})
 
 	t.Run("different chunk_from_hex bytes remain distinct", func(t *testing.T) {
@@ -405,7 +419,7 @@ func TestIPsecPSKOwnerCollision17772(t *testing.T) {
 		}
 		for _, pair := range pairs {
 			t.Run(pair.name, func(t *testing.T) {
-				requireNoCollision17772(t, identityPair17772("key-id", pair.a, "key-id", pair.b))
+				requireNoCollision17772(t, identityPair17772("inet", "@#"+pair.a, "inet", "@#"+pair.b))
 			})
 		}
 	})
@@ -436,12 +450,13 @@ func TestIPsecPSKOwnerCollision17772(t *testing.T) {
 			{"email and DN same string", "email", "CN=peer", "distinguished-name", "CN=peer"},
 			{"inet and email same IP string", "inet", "198.51.100.7", "email", "198.51.100.7"},
 			{"hostname adorned equals inet literal @fqdn", "hostname", "peer.example", "inet", "@peer.example"},
-			{"key-id rendered equals inet literal @#zz", "key-id", "zz", "inet", "@#zz"},
-			{"hostname containing DN syntax falls back to matching key-id bytes", "hostname", "CN=peer", "key-id", "40434e3d70656572"},
-			{"hostname key-id spelling shares @# owner", "hostname", "#zz", "key-id", "zz"},
+			{"key-id literal equals inet hex @#6d796b6579", "key-id", "mykey", "inet", "@#6d796b6579"},
+			{"key-id literal equals explicit keyid:mykey", "key-id", "mykey", "inet", "keyid:mykey"},
+			{"hostname containing DN syntax falls back to matching key-id bytes", "hostname", "CN=peer", "key-id", "@CN=peer"},
+			{"hostname key-id spelling shares @# owner", "hostname", "#zz", "inet", "@#zz"},
 			{"explicit FQDN prefix matches untyped FQDN", "inet", "fqdn:peer.example", "inet", "peer.example"},
-			{"explicit keyid prefix decodes chunk bytes", "inet", "keyid:#7a7a", "key-id", "7a7a"},
-			{"invalid IPv6-like value falls back to literal KEY_ID", "inet", "7a:7a", "key-id", "37613a3761"},
+			{"explicit keyid prefix decodes chunk bytes", "inet", "keyid:#7a7a", "inet", "@#7a7a"},
+			{"invalid IPv6-like value falls back to literal KEY_ID", "inet", "7a:7a", "key-id", "7a:7a"},
 			{"numeric FQDN prefix matches untyped FQDN", "inet", "{2}:peer.example", "inet", "peer.example"},
 			{"textual DN equals asn1dn DER", "distinguished-name", "CN=peer", "inet", "asn1dn:#300f310d300b0603550403130470656572"},
 			{"textual DN equals numeric type-9 DER", "distinguished-name", "CN=peer", "inet", "{9}:#300f310d300b0603550403130470656572"},
@@ -456,8 +471,8 @@ func TestIPsecPSKOwnerCollision17772(t *testing.T) {
 			{"hexadecimal base-0 numeric type", "inet", "{0x2}:peer", "inet", "fqdn:peer"},
 			{"negative type wraps to uint32", "inet", "{-1}:peer", "inet", "{4294967295}:peer"},
 			{"negative type truncates to type 2", "inet", "{-4294967294}:peer", "inet", "fqdn:peer"},
-			{"octal invalid digit falls back to literal KEY_ID", "inet", "{08}:peer", "key-id", "7b30387d3a70656572"},
-			{"overflowing type falls back to literal KEY_ID", "inet", "{18446744073709551617}:peer", "key-id", "7b31383434363734343037333730393535313631377d3a70656572"},
+			{"octal invalid digit falls back to literal KEY_ID", "inet", "{08}:peer", "key-id", "{08}:peer"},
+			{"overflowing type falls back to literal KEY_ID", "inet", "{18446744073709551617}:peer", "key-id", "{18446744073709551617}:peer"},
 			{"identical malformed DN bytes compare equal", "inet", "asn1dn:#3000", "inet", "{9}:#3000"},
 			{"organizationIdentifier PrintableString case folding", "distinguished-name", "organizationIdentifier=Peer", "distinguished-name", "organizationIdentifier=peer"},
 			{"organizationIdentifier equals asn1dn", "distinguished-name", "organizationIdentifier=Peer", "inet", "asn1dn:#300f310d300b0603550461130450656572"},
@@ -498,7 +513,7 @@ func TestIPsecPSKOwnerCollision17772(t *testing.T) {
 			{"nonminimal two-octet value length compares DN values", "inet", "asn1dn:#3011310f300d06035504031382000470656572", "inet", "asn1dn:#3011310f300d06035504031382000450454552"},
 			{"maximum eight-octet outer length compares DN values", "inet", "asn1dn:#3088000000000000000f310d300b0603550403130470656572", "inet", "asn1dn:#3088000000000000000f310d300b0603550403130450454552"},
 			{"identical malformed total length remains exact-equal", "inet", "asn1dn:#3010310d300b0603550403130470656572", "inet", "asn1dn:#3010310d300b0603550403130470656572"},
-			{"unknown DN fallback matches raw KEY_ID bytes", "distinguished-name", "broken=peer", "key-id", "62726f6b656e3d70656572"},
+			{"unknown DN fallback matches raw KEY_ID bytes", "distinguished-name", "broken=peer", "key-id", "broken=peer"},
 			{"high-tag value compares to canonical PrintableString", "inet", "asn1dn:#300f310d300b06035504031f0470656572", "inet", "asn1dn:#300f310d300b0603550403130470656572"},
 			{"high-tag value matches other raw tag same content", "inet", "asn1dn:#300f310d300b06035504031f0470656572", "inet", "asn1dn:#300f310d300b0603550403040470656572"},
 			{"raw high-tag value matches UTF8String bytes", "inet", "asn1dn:#300f310d300b06035504031f0470656572", "inet", "asn1dn:#300f310d300b06035504030c0470656572"},

@@ -195,7 +195,7 @@ func TestPSKIdentityCollisionRender17772(t *testing.T) {
 		}
 	})
 
-	t.Run("key-id spellings compare chunk_from_hex bytes", func(t *testing.T) {
+	t.Run("explicit @# hex selectors compare chunk_from_hex bytes", func(t *testing.T) {
 		pairs := []struct{ name, a, b string }{
 			{"invalid nibble maps to zero", "zz", "00"},
 			{"hex case", "7a7a", "7A7A"},
@@ -208,8 +208,8 @@ func TestPSKIdentityCollisionRender17772(t *testing.T) {
 			pair := pair
 			t.Run(pair.name, func(t *testing.T) {
 				cfg := build(map[string]*config.IPsecGateway{
-					"gw-a": {Name: "gw-a", Address: "203.0.113.1", RemoteIDType: "key-id", RemoteIDValue: pair.a},
-					"gw-b": {Name: "gw-b", Address: "203.0.113.2", RemoteIDType: "key-id", RemoteIDValue: pair.b},
+					"gw-a": {Name: "gw-a", Address: "203.0.113.1", RemoteIDType: "inet", RemoteIDValue: "@#" + pair.a},
+					"gw-b": {Name: "gw-b", Address: "203.0.113.2", RemoteIDType: "inet", RemoteIDValue: "@#" + pair.b},
 				}, map[string]*config.IPsecVPN{
 					"a": {Gateway: "gw-a", PSK: config.NewSecret("secret-a")},
 					"b": {Gateway: "gw-b", PSK: config.NewSecret("secret-b")},
@@ -221,8 +221,8 @@ func TestPSKIdentityCollisionRender17772(t *testing.T) {
 
 	t.Run("typed DER identities and syntax fallbacks collide", func(t *testing.T) {
 		pairs := []struct{ name, aType, a, bType, b string }{
-			{"hostname selector falls back to literal KEY_ID", "hostname", "CN=peer", "key-id", "40434e3d70656572"},
-			{"unsupported DN falls back to literal KEY_ID", "distinguished-name", "broken=peer", "key-id", "62726f6b656e3d70656572"},
+			{"hostname selector falls back to literal KEY_ID", "hostname", "CN=peer", "key-id", "@CN=peer"},
+			{"unsupported DN falls back to literal KEY_ID", "distinguished-name", "broken=peer", "key-id", "broken=peer"},
 			{"textual DN equals asn1dn DER", "distinguished-name", "CN=peer", "inet", "asn1dn:#300f310d300b0603550403130470656572"},
 			{"textual DN equals numeric type-9 DER", "distinguished-name", "CN=peer", "inet", "{9}:#300f310d300b0603550403130470656572"},
 			{"cross-tag exact DN value equals", "distinguished-name", "CN=Peer", "inet", "asn1dn:#300f310d300b06035504030c0450656572"},
@@ -237,8 +237,8 @@ func TestPSKIdentityCollisionRender17772(t *testing.T) {
 			{"hexadecimal base-0 numeric type", "inet", "{0x2}:peer", "inet", "fqdn:peer"},
 			{"negative type wraps to uint32", "inet", "{-1}:peer", "inet", "{4294967295}:peer"},
 			{"negative type truncates to type 2", "inet", "{-4294967294}:peer", "inet", "fqdn:peer"},
-			{"octal invalid digit falls back to literal KEY_ID", "inet", "{08}:peer", "key-id", "7b30387d3a70656572"},
-			{"overflowing type falls back to literal KEY_ID", "inet", "{18446744073709551617}:peer", "key-id", "7b31383434363734343037333730393535313631377d3a70656572"},
+			{"octal invalid digit falls back to literal KEY_ID", "inet", "{08}:peer", "key-id", "{08}:peer"},
+			{"overflowing type falls back to literal KEY_ID", "inet", "{18446744073709551617}:peer", "key-id", "{18446744073709551617}:peer"},
 			{"identical malformed DN bytes compare equal", "inet", "asn1dn:#3000", "inet", "{9}:#3000"},
 			{"organizationIdentifier PrintableString case folding", "distinguished-name", "organizationIdentifier=Peer", "distinguished-name", "organizationIdentifier=peer"},
 			{"organizationIdentifier equals asn1dn", "distinguished-name", "organizationIdentifier=Peer", "inet", "asn1dn:#300f310d300b0603550461130450656572"},
@@ -352,7 +352,9 @@ func TestPSKIdentityCollisionRender17772(t *testing.T) {
 
 	t.Run("distinct strongSwan identities render both secrets", func(t *testing.T) {
 		pairs := []struct{ name, aType, a, bType, b string }{
-			{"one zero byte versus two", "key-id", "zz", "key-id", "0000"},
+			{"ASCII key-id mykey versus mykez (#20231)", "key-id", "mykey", "key-id", "mykez"},
+			{"ASCII key-id zz versus 00 (#20231)", "key-id", "zz", "key-id", "00"},
+			{"one zero byte versus two", "inet", "@#zz", "inet", "@#0000"},
 			{"FQDN non-ASCII bytes remain distinct", "hostname", "é.example", "hostname", "ê.example"},
 			{"RFC822 non-ASCII bytes remain distinct", "rfc822", "user@é.example", "rfc822", "user@ê.example"},
 			{"odd padded bytes versus ASCII hex text", "key-id", "7a7", "key-id", "376137"},
@@ -538,12 +540,13 @@ func TestPSKIdentityCollisionRender17772(t *testing.T) {
 			{"email and DN same string", "email", "CN=peer", "distinguished-name", "CN=peer"},
 			{"inet and email same IP string", "inet", "198.51.100.7", "email", "198.51.100.7"},
 			{"hostname adorned equals inet literal @fqdn", "hostname", "peer.example", "inet", "@peer.example"},
-			{"key-id rendered equals inet literal @#zz", "key-id", "zz", "inet", "@#zz"},
-			{"hostname starting hash equals key-id rendered", "hostname", "#zz", "key-id", "zz"},
-			{"hostname containing DN syntax falls back to matching key-id bytes", "hostname", "CN=peer", "key-id", "40434e3d70656572"},
+			{"key-id literal equals inet hex @#6d796b6579", "key-id", "mykey", "inet", "@#6d796b6579"},
+			{"key-id literal equals explicit keyid:mykey", "key-id", "mykey", "inet", "keyid:mykey"},
+			{"hostname starting hash equals inet @#zz", "hostname", "#zz", "inet", "@#zz"},
+			{"hostname containing DN syntax falls back to matching key-id bytes", "hostname", "CN=peer", "key-id", "@CN=peer"},
 			{"explicit FQDN prefix matches untyped FQDN", "inet", "fqdn:peer.example", "inet", "peer.example"},
-			{"explicit keyid prefix decodes chunk bytes", "inet", "keyid:#7a7a", "key-id", "7a7a"},
-			{"invalid IPv6-like value falls back to literal KEY_ID", "inet", "7a:7a", "key-id", "37613a3761"},
+			{"explicit keyid prefix decodes chunk bytes", "inet", "keyid:#7a7a", "inet", "@#7a7a"},
+			{"invalid IPv6-like value falls back to literal KEY_ID", "inet", "7a:7a", "key-id", "7a:7a"},
 			{"numeric FQDN prefix matches untyped FQDN", "inet", "{2}:peer.example", "inet", "peer.example"},
 		}
 		for _, pair := range pairs {

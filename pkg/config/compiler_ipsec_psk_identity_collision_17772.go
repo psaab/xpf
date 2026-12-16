@@ -390,11 +390,14 @@ func FormatIPsecIdentity(idType, idValue string) string {
 	case "hostname", "fqdn":
 		return "@" + idValue
 	case "key-id":
-		// KEY_ID: @#<value>, decoded by strongSwan's chunk_from_hex().
+		// Junos `key-id <string>` carries literal ASCII KEY_ID bytes (not hex).
+		// Hex-encode the literal bytes into strongSwan's `@#<hex>` form so
+		// chunk_from_hex() reconstructs the exact bytes without mangling
+		// non-hex characters or misinterpreting a leading '#' (#20231).
 		if idValue == "" {
 			return ""
 		}
-		return "@#" + idValue
+		return "@#" + hex.EncodeToString([]byte(idValue))
 	default: // "distinguished-name", "inet", "inet6", "user-at-hostname", "email", etc.
 		// DN as-is (contains '='); empty = cert-derived DN, caller omits id.
 		return idValue

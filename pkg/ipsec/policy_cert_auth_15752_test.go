@@ -110,7 +110,9 @@ func TestFormatIdentity15752(t *testing.T) {
 	cases := []struct{ typ, val, want string }{
 		{"hostname", "vpn.example.com", "@vpn.example.com"},
 		{"fqdn", "peer.example.com", "@peer.example.com"},
-		{"key-id", "mykey", "@#mykey"},
+		{"key-id", "mykey", "@#6d796b6579"},
+		{"key-id", "mykez", "@#6d796b657a"},
+		{"key-id", "#abc", "@#23616263"},
 		{"distinguished-name", "CN=peer", "CN=peer"},
 		{"distinguished-name", "", ""},
 		{"inet", "10.0.0.1", "10.0.0.1"},
@@ -122,7 +124,7 @@ func TestFormatIdentity15752(t *testing.T) {
 			t.Errorf("formatIdentity(%q,%q) = %q, want %q", tc.typ, tc.val, got, tc.want)
 		}
 	}
-	// Rendered: DN remote id as-is, key-id local id as @#.
+	// Rendered: DN remote id as-is, key-id local id as hex-encoded @# literal bytes (#20231).
 	m := &Manager{configDir: "/tmp", configPath: "/tmp/xpf.conf"}
 	cfg := certCfg15752("pre-shared-keys", "", "")
 	cfg.Gateways["gw1"].LocalIDType = "key-id"
@@ -137,6 +139,6 @@ func TestFormatIdentity15752(t *testing.T) {
 		t.Fatalf("must render:\n%s", text)
 	}
 	doc := parseSwanctlDoc(t, text)
-	doc.at(t, "connections", "gw1", "local").requireSetting(t, "id", `"@#mykey"`)
+	doc.at(t, "connections", "gw1", "local").requireSetting(t, "id", `"@#6d796b6579"`)
 	doc.at(t, "connections", "gw1", "remote").requireSetting(t, "id", `"CN=peer"`)
 }
