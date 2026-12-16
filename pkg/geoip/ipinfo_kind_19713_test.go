@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 )
 
 // TestIPinfoDownloadRejectsSingleKindBeforeRename_19713 pins #19713:
@@ -46,7 +45,6 @@ func TestIPinfoDownloadRejectsSingleKindBeforeRename_19713(t *testing.T) {
 		AutoUpdate:    true,
 		Provider:      ProviderIPinfo,
 		URL:           "https://geoip.example.com/ipinfo.mmdb",
-		Interval:      24 * time.Hour,
 	}
 	_ = mgr.ApplyConfig(cfg)
 	if err := mgr.RefreshNow(context.Background()); err != nil {

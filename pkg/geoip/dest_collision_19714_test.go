@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 )
 
 // TestRefreshNowRefusesCollidingDestinationsBeforeMutation_19714 pins #19714
@@ -58,7 +57,6 @@ func TestRefreshNowRefusesCollidingDestinationsBeforeMutation_19714(t *testing.T
 		Provider:      ProviderCustom,
 		URL:           "https://geo.example.com/c.mmdb",
 		ASNURL:        "https://geo.example.com/a.mmdb",
-		Interval:      time.Hour,
 	})
 	err = mgrDual.RefreshNow(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "same download destination") {

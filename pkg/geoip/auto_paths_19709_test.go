@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/netip"
 	"testing"
-	"time"
 )
 
 // TestAutoUpdateRetainsAndLoadsDefaultStateDirAcrossReapplyRestartAnd304_19709
@@ -57,7 +56,6 @@ func TestAutoUpdateRetainsAndLoadsDefaultStateDirAcrossReapplyRestartAnd304_1970
 		Provider:   ProviderCustom,
 		URL:        "https://geoip.example.com/country.mmdb",
 		ASNURL:     "https://geoip.example.com/asn.mmdb",
-		Interval:   24 * time.Hour,
 	}
 
 	var pushed []*TableSnapshot

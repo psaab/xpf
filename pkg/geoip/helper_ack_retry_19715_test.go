@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"path/filepath"
 	"testing"
-	"time"
 )
 
 // TestUnchangedRefreshRetriesUnacknowledgedHelperPush_19715 pins #19715:
@@ -59,7 +58,6 @@ func TestUnchangedRefreshRetriesUnacknowledgedHelperPush_19715(t *testing.T) {
 		AutoUpdate:    true,
 		Provider:      ProviderCustom,
 		URL:           "https://geoip.example.com/country.mmdb",
-		Interval:      time.Hour,
 	})
 
 	// 1. Initial download loads locally (gen=1), helper push fails -> ackedGen stays 0,

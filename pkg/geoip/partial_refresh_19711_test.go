@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 // TestPartialDownloadFailureRetainsErrorStatusAfterReload_19711 pins #19711:
@@ -75,7 +74,6 @@ func TestPartialDownloadFailureRetainsErrorStatusAfterReload_19711(t *testing.T)
 		Provider:      ProviderCustom,
 		URL:           "https://geoip.example.com/country.mmdb",
 		ASNURL:        "https://geoip.example.com/asn.mmdb",
-		Interval:      24 * time.Hour,
 	}
 	_ = mgr.ApplyConfig(cfg)
 	if err := mgr.RefreshNow(context.Background()); err != nil {

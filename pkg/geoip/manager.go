@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -175,9 +176,19 @@ type Manager struct {
 	// goroutine can never dispatch a stale generation after a newer one (#19715).
 	dispatchMu sync.Mutex
 
+	// refreshSem serializes RefreshNow cycles strictly outside mu and
+	// dispatchMu while remaining context-cancellable so Close/ApplyConfig
+	// cannot stall behind an external RefreshNow (#20045).
+	refreshSemOnce sync.Once
+	refreshSem     chan struct{}
+
 	// newTicker is an injectable timer seam for deterministic scheduler tests
 	// (#19708); nil uses time.NewTicker.
 	newTicker func(time.Duration) (<-chan time.Time, func())
+
+	// newTimer is an injectable one-shot timer seam for deterministic catch-up
+	// and retry-backoff tests (#20045); nil uses time.NewTimer.
+	newTimer func(time.Duration) (<-chan time.Time, func())
 
 	// nowFn is an injectable UTC clock seam for deterministic monthly URL and
 	// refresh tests (#19817); nil uses time.Now().UTC().
@@ -229,8 +240,34 @@ func scheduleConfigOf(cfg ManagerConfig) refreshScheduleConfig {
 // whenever the active TableSnapshot changes.
 func NewManager(onUpdate func(*TableSnapshot)) *Manager {
 	return &Manager{
-		onUpdate: onUpdate,
+		onUpdate:   onUpdate,
+		refreshSem: make(chan struct{}, 1),
 	}
+}
+
+func (m *Manager) acquireRefresh(ctx context.Context) error {
+	m.refreshSemOnce.Do(func() {
+		if m.refreshSem == nil {
+			m.refreshSem = make(chan struct{}, 1)
+		}
+	})
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		select {
+		case m.refreshSem <- struct{}{}:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	m.refreshSem <- struct{}{}
+	return nil
+}
+
+func (m *Manager) releaseRefresh() {
+	<-m.refreshSem
 }
 
 // SetOnUpdate sets or replaces the reload callback.
@@ -799,6 +836,11 @@ func (m *Manager) reloadFromDisk(ctx context.Context, partialErr error) (bool, e
 // RefreshNow triggers an immediate auto-update download cycle (respecting ETag
 // and preserving last-known-good on error) and reloads from disk if updated.
 func (m *Manager) RefreshNow(ctx context.Context) error {
+	if err := m.acquireRefresh(ctx); err != nil {
+		return err
+	}
+	defer m.releaseRefresh()
+
 	m.mu.RLock()
 	cfg := m.cfg
 	cETag := m.countryETag
@@ -905,6 +947,25 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 		if err != nil {
 			firstErr = err
 		} else {
+			newStamp := statFileStamp(countryDest)
+			// #20045: On confirmed 304 / identical-SHA up-to-date verification,
+			// refresh on-disk mtime so subsequent restarts see the confirmed
+			// freshness age instead of re-downloading immediately. Preserve
+			// m.countryStamp when already loaded from the same file so
+			// needsReload() does not trigger a redundant reload.
+			if res.NotModified && newStamp.valid && os.Chtimes(countryDest, now, now) == nil {
+				if updated := statFileStamp(countryDest); updated.valid {
+					m.mu.Lock()
+					if m.countryStamp == cCurStamp {
+						m.countryStamp = updated
+					}
+					if m.asn == m.country && m.asnStamp == cCurStamp {
+						m.asnStamp = updated
+					}
+					m.mu.Unlock()
+					newStamp = updated
+				}
+			}
 			// #20046: Stage ETag update and commit only after reloadFromDisk
 			// confirms the downloaded file loads cleanly.
 			pendCountry = pendingETag{
@@ -912,7 +973,7 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 				etag:   res.ETag,
 				url:    res.URL,
 				scope:  cScope,
-				stamp:  statFileStamp(countryDest),
+				stamp:  newStamp,
 			}
 			if !res.NotModified {
 				changed = true
@@ -939,12 +1000,23 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 					firstErr = err
 				}
 			} else {
+				newStamp := statFileStamp(asnDest)
+				if res.NotModified && newStamp.valid && os.Chtimes(asnDest, now, now) == nil {
+					if updated := statFileStamp(asnDest); updated.valid {
+						m.mu.Lock()
+						if m.asnStamp == aCurStamp {
+							m.asnStamp = updated
+						}
+						m.mu.Unlock()
+						newStamp = updated
+					}
+				}
 				pendASN = pendingETag{
 					update: true,
 					etag:   res.ETag,
 					url:    res.URL,
 					scope:  aScope,
-					stamp:  statFileStamp(asnDest),
+					stamp:  newStamp,
 				}
 				if !res.NotModified {
 					changed = true
@@ -1056,6 +1128,82 @@ func (m *Manager) recordError(err error) {
 	m.mu.Unlock()
 }
 
+const (
+	geoIPRetryBaseDelay = 30 * time.Second
+	geoIPRetryMaxDelay  = 15 * time.Minute
+)
+
+func requiredAutoDestinations(cfg ManagerConfig) []string {
+	if !cfg.AutoUpdate {
+		return nil
+	}
+	countryDest, asnDest := resolveAutoPaths(cfg)
+	var dests []string
+	if countryDest != "" && (cfg.Provider != ProviderCustom || cfg.URL != "") {
+		dests = append(dests, countryDest)
+	}
+	if cfg.Provider != ProviderIPinfo && asnDest != "" && (cfg.Provider != ProviderCustom || cfg.ASNURL != "") {
+		dests = append(dests, asnDest)
+	}
+	return dests
+}
+
+// autoRefreshDue inspects required auto-update destinations against now and
+// cfg.Interval. It returns dueNow=true if any required destination is missing
+// or older than cfg.Interval, or otherwise the shortest remaining duration
+// until the oldest destination becomes due (#20045).
+func autoRefreshDue(cfg ManagerConfig, now time.Time) (dueNow bool, nextDue time.Duration) {
+	dests := requiredAutoDestinations(cfg)
+	if len(dests) == 0 || cfg.Interval <= 0 {
+		return false, 0
+	}
+	minRem := cfg.Interval
+	for _, dest := range dests {
+		st, err := os.Stat(dest)
+		if err != nil {
+			return true, 0
+		}
+		age := now.Sub(st.ModTime().UTC())
+		if age >= cfg.Interval {
+			return true, 0
+		}
+		if age > 0 {
+			if rem := cfg.Interval - age; rem < minRem {
+				minRem = rem
+			}
+		}
+	}
+	return false, minRem
+}
+
+func nextGeoIPRetryDelay(prev, interval time.Duration, addJitter bool) time.Duration {
+	maxDelay := geoIPRetryMaxDelay
+	if interval > 0 && interval < maxDelay {
+		maxDelay = interval
+	}
+	base := geoIPRetryBaseDelay
+	if base > maxDelay {
+		base = maxDelay
+	}
+	d := base
+	if prev > 0 {
+		d = prev * 2
+		if d > maxDelay {
+			d = maxDelay
+		}
+	}
+	if addJitter && d > 0 {
+		jitterSpan := d / 5
+		if jitterSpan > 0 {
+			d += time.Duration(rand.Int64N(int64(jitterSpan) + 1))
+			if d > maxDelay {
+				d = maxDelay
+			}
+		}
+	}
+	return d
+}
+
 func (m *Manager) startLoop(sched refreshScheduleConfig) {
 	for {
 		m.loopMu.Lock()
@@ -1081,25 +1229,115 @@ func (m *Manager) startLoop(sched refreshScheduleConfig) {
 		m.loopCancel = cancel
 		m.loopDone = done
 		tickerFactory := m.newTicker
+		timerFactory := m.newTimer
 		m.loopMu.Unlock()
 
 		go func() {
 			defer close(done)
 			var ch <-chan time.Time
-			var stop func()
-			if tickerFactory != nil {
-				ch, stop = tickerFactory(sched.Interval)
-			} else {
-				t := time.NewTicker(sched.Interval)
-				ch, stop = t.C, t.Stop
+			var stopTicker func()
+			resetTicker := func() {
+				if stopTicker != nil {
+					stopTicker()
+					stopTicker = nil
+				}
+				if tickerFactory != nil {
+					ch, stopTicker = tickerFactory(sched.Interval)
+				} else {
+					t := time.NewTicker(sched.Interval)
+					ch, stopTicker = t.C, t.Stop
+				}
 			}
-			defer stop()
+			resetTicker()
+			defer func() {
+				if stopTicker != nil {
+					stopTicker()
+				}
+			}()
+
+			var oneShotCh <-chan time.Time
+			var stopOneShot func()
+			disarmOneShot := func() {
+				if stopOneShot != nil {
+					stopOneShot()
+					stopOneShot = nil
+				}
+				oneShotCh = nil
+			}
+			defer disarmOneShot()
+
+			armOneShot := func(d time.Duration) {
+				disarmOneShot()
+				if d <= 0 {
+					return
+				}
+				if timerFactory != nil {
+					oneShotCh, stopOneShot = timerFactory(d)
+					return
+				}
+				t := time.NewTimer(d)
+				oneShotCh = t.C
+				stopOneShot = func() {
+					if !t.Stop() {
+						select {
+						case <-t.C:
+						default:
+						}
+					}
+				}
+			}
+
+			var retryDelay time.Duration
+			runRefresh := func() {
+				if ctx.Err() != nil {
+					return
+				}
+				err := m.RefreshNow(ctx)
+				if err == nil {
+					retryDelay = 0
+					disarmOneShot()
+					return
+				}
+				if ctx.Err() != nil {
+					return
+				}
+				m.mu.RLock()
+				curCfg := m.cfg
+				m.mu.RUnlock()
+				if stillDue, _ := autoRefreshDue(curCfg, m.now()); stillDue {
+					retryDelay = nextGeoIPRetryDelay(retryDelay, sched.Interval, timerFactory == nil)
+					armOneShot(retryDelay)
+				} else {
+					retryDelay = 0
+					disarmOneShot()
+				}
+			}
+
+			// #20045: On loop startup, fetch immediately if any required
+			// destination is missing or overdue, or arm a remaining-age timer
+			// so restarts do not push out an already-aged DB by a full interval.
+			m.mu.RLock()
+			initCfg := m.cfg
+			m.mu.RUnlock()
+			dueNow, nextDue := autoRefreshDue(initCfg, m.now())
+			if dueNow {
+				runRefresh()
+			} else if nextDue > 0 && nextDue < sched.Interval {
+				armOneShot(nextDue)
+			}
+
 			for {
 				select {
 				case <-ctx.Done():
 					return
 				case <-ch:
-					_ = m.RefreshNow(ctx)
+					runRefresh()
+				case <-oneShotCh:
+					disarmOneShot()
+					runRefresh()
+					// #20045: Reset periodic ticker after catch-up/retry so a
+					// duplicate refresh does not fire at the old T+Interval.
+					resetTicker()
 				}
 			}
 		}()

@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 )
 
 // TestDownloadDestinationMigrationInvalidatesETagAndFetches_19710 pins #19710:
@@ -57,7 +56,6 @@ func TestDownloadDestinationMigrationInvalidatesETagAndFetches_19710(t *testing.
 		AutoUpdate:    true,
 		Provider:      ProviderCustom,
 		URL:           "https://geoip.example.com/country.mmdb",
-		Interval:      24 * time.Hour,
 	}
 	_ = mgr.ApplyConfig(cfg1)
 	if err := mgr.RefreshNow(context.Background()); err != nil {

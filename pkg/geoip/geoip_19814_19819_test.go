@@ -230,7 +230,6 @@ func TestMonthlyDBIPValidatorScopedByEffectiveURLAndFallback_19817(t *testing.T)
 		StateDir:   t.TempDir(),
 		AutoUpdate: true,
 		Provider:   ProviderDBIP,
-		Interval:   24 * time.Hour,
 	}
 	if err := mgr.ApplyConfig(cfg); err != nil {
 		t.Fatalf("ApplyConfig: %v", err)

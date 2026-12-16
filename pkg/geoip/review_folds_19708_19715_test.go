@@ -21,6 +21,12 @@ import (
 // fix: concurrent ApplyConfig and Close calls serialize via configMu and never
 // leak an unstoppable refresh goroutine or resurrect one after Close().
 func TestConcurrentApplyConfigAndCloseNoGoroutineLeak_19708(t *testing.T) {
+	origDo := httpDo
+	t.Cleanup(func() { httpDo = origDo })
+	httpDo = func(_ *http.Request) (*http.Response, error) {
+		return nil, errors.New("offline test stub")
+	}
+
 	var liveTickers atomic.Int64
 	var startedTickers atomic.Int64
 
@@ -35,6 +41,9 @@ func TestConcurrentApplyConfigAndCloseNoGoroutineLeak_19708(t *testing.T) {
 				liveTickers.Add(-1)
 			})
 		}
+	}
+	mgr.newTimer = func(_ time.Duration) (<-chan time.Time, func()) {
+		return make(chan time.Time), func() {}
 	}
 
 	dir := t.TempDir()
@@ -188,7 +197,6 @@ func TestPartialRefreshAtomicStatusNoTornOKWindow_19711(t *testing.T) {
 		Provider:   ProviderCustom,
 		URL:        "https://geo.example.com/country.mmdb",
 		ASNURL:     "https://geo.example.com/asn.mmdb?token=secret-tok",
-		Interval:   time.Hour,
 	})
 
 	if err := mgr.RefreshNow(context.Background()); err == nil {
@@ -279,7 +287,6 @@ func TestDownloadDestinationCollisionRelativeAndSymlink_19714(t *testing.T) {
 		Provider:      ProviderCustom,
 		URL:           "https://geo.example.com/c.mmdb",
 		ASNURL:        "https://geo.example.com/a.mmdb",
-		Interval:      time.Hour,
 	})
 	err := mgr.RefreshNow(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "same download destination") {
@@ -333,7 +340,6 @@ func TestETagClearedOn200WithoutETagAndInvalidatedOnSHAOrDiskMutation_19710(t *t
 		Provider:       ProviderCustom,
 		URL:            "https://geo.example.com/c.mmdb",
 		ExpectedSHA256: hexV1,
-		Interval:       time.Hour,
 	}
 	_ = mgr.ApplyConfig(cfg)
 
