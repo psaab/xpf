@@ -152,6 +152,15 @@ func (r *Runner) RollbackTo(target string, opts RollbackOptions) error {
 		}
 	}
 	if j.State == StateRollingBack {
+		if !j.OperatorRollback {
+			// #20148: journal belongs to an automatic forward-cut rollback
+			// (flip.go), which tracks DB restoration in AutoRollbackDBRestored
+			// and removes .old on swap completion rather than OperatorRollback /
+			// RollbackDBRestored / retained-.old. Delegate to the auto-rollback
+			// resume path so a healthy already-rolled-back daemon completes via
+			// the no-stop fast path and post-rollback commits survive.
+			return r.rollbackWithOptions(j, opts)
+		}
 		return r.executeRollback(plan, j, opts)
 	}
 	priorState := j.State
@@ -204,6 +213,18 @@ func (r *Runner) rollbackInvocationPlan(target string, allowParkedForward bool) 
 		}
 		if target != "" && target != j.PreviousVersion {
 			return rollbackPlan{}, nil, fmt.Errorf("rollback journal is already targeting %s (requested %s); resume the journaled rollback first", j.PreviousVersion, target)
+		}
+		if !j.OperatorRollback {
+			if err := ValidateVersionSegment(j.TargetVersion); err != nil {
+				return rollbackPlan{}, nil, fmt.Errorf("rollback journal target version unsafe: %w", err)
+			}
+			if err := ValidateVersionSegment(j.PreviousVersion); err != nil {
+				return rollbackPlan{}, nil, fmt.Errorf("rollback journal previous version unsafe: %w", err)
+			}
+			if err := r.validateRestorableVersion(j.PreviousVersion); err != nil {
+				return rollbackPlan{}, nil, fmt.Errorf("refusing auto-rollback journal resume: target %s is not restorable (%w)", j.PreviousVersion, err)
+			}
+			return rollbackPlan{fromVersion: j.TargetVersion, toVersion: j.PreviousVersion, snapshotDir: j.DBSnapshotPath}, j, nil
 		}
 		if err := r.validateOperatorRollbackJournal(j); err != nil {
 			return rollbackPlan{}, nil, err

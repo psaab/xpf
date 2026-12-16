@@ -402,6 +402,10 @@ func (r *Runner) releaseUnsupportedBootBarriersForRollback(ver string) {
 // If there is no previous version (first cut) or no DB snapshot, rollback
 // is best-effort and surfaces a clear error.
 func (r *Runner) rollback(j *Journal) error {
+	return r.rollbackWithOptions(j, RollbackOptions{})
+}
+
+func (r *Runner) rollbackWithOptions(j *Journal, opts RollbackOptions) error {
 	r.beginStatusGeneration()
 
 	if j.PreviousVersion == "" {
@@ -499,10 +503,22 @@ func (r *Runner) rollback(j *Journal) error {
 	// take the fast path (#19394).
 	if dbAlreadyRestored && swapState == dbSwapClean {
 		if cur, cerr := r.readCurrentVersion(); cerr == nil && cur == j.PreviousVersion {
-			if herr := r.cfg.Sys.HelperHealthy(j.PreviousVersion, r.cfg.StartHealthDeadline); herr == nil {
+			if opts.SkipHealthCheck {
+				if exe, rerr := r.cfg.Sys.RunningUnitExe(r.cfg.Unit); rerr == nil && r.exeMatchesVersion(exe, j.PreviousVersion) {
+					r.releaseUnsupportedBootBarriersForRollback(j.PreviousVersion)
+					r.logf("upgrade: rollback: rolled-back daemon %s is already running; completing the rollback without stopping it", j.PreviousVersion)
+					if err := r.clearJournal(); err != nil {
+						return err
+					}
+					return r.finishCommittedRollback(j.PreviousVersion, opts.SignalGuard)
+				}
+			} else if herr := r.cfg.Sys.HelperHealthy(j.PreviousVersion, r.cfg.StartHealthDeadline); herr == nil {
 				r.releaseUnsupportedBootBarriersForRollback(j.PreviousVersion)
 				r.logf("upgrade: rollback: rolled-back daemon %s is already running and healthy; completing the rollback without stopping it", j.PreviousVersion)
-				return r.clearJournal()
+				if err := r.clearJournal(); err != nil {
+					return err
+				}
+				return r.finishCommittedRollback(j.PreviousVersion, opts.SignalGuard)
 			} else {
 				r.logf("upgrade: rollback: rolled-back daemon %s did not re-prove healthy (%v); resuming the full rollback", j.PreviousVersion, herr)
 			}
@@ -510,6 +526,7 @@ func (r *Runner) rollback(j *Journal) error {
 	}
 
 	// 1. stop the failed new daemon.
+	r.logDeferredSignal(opts.SignalGuard, "rollback STOP")
 	if err := r.cfg.Sys.StopUnit(r.cfg.Unit); err != nil {
 		return fmt.Errorf("rollback: stop failed new daemon: %w", err)
 	}
@@ -593,14 +610,19 @@ func (r *Runner) rollback(j *Journal) error {
 	//    declared clean and the journal — the only resume record — was
 	//    destroyed. On failure the journal stays at StateRollingBack so a
 	//    re-run resumes the rollback once the helper recovers.
-	if err := r.cfg.Sys.HelperHealthy(j.PreviousVersion, r.cfg.StartHealthDeadline); err != nil {
-		return fmt.Errorf("rollback: previous version %s started but helper health did not confirm: %w; rollback journal is preserved for operator recovery", j.PreviousVersion, err)
+	if !opts.SkipHealthCheck {
+		if err := r.cfg.Sys.HelperHealthy(j.PreviousVersion, r.cfg.StartHealthDeadline); err != nil {
+			return fmt.Errorf("rollback: previous version %s started but helper health did not confirm: %w; rollback journal is preserved for operator recovery", j.PreviousVersion, err)
+		}
 	}
 	// 6. Terminal: clear the journal. The previous version is live and
 	//    helper-healthy; the failed cut is abandoned. A re-run of
 	//    `xpfd upgrade` starts fresh against whatever is now staged (it
 	//    will not resume the failed target).
-	return r.clearJournal()
+	if err := r.clearJournal(); err != nil {
+		return err
+	}
+	return r.finishCommittedRollback(j.PreviousVersion, opts.SignalGuard)
 }
 
 // dbSwapDiskState classifies the on-disk state of ConfigDBDir and its sibling
