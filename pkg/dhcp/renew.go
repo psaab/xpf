@@ -14,6 +14,7 @@ import (
 	"github.com/insomniacslk/dhcp/dhcpv4/nclient4"
 	"github.com/insomniacslk/dhcp/dhcpv6"
 	"github.com/insomniacslk/dhcp/dhcpv6/nclient6"
+	"github.com/insomniacslk/dhcp/iana"
 )
 
 // leaseInterfaceMatches binds a renewal to the interface that owns the
@@ -155,14 +156,26 @@ func v6ReplyTearsDownHeldBinding(req, resp *dhcpv6.Message) bool {
 	if !v6MessageStatusOK(resp) {
 		return true
 	}
+	unheldIANonOK := false
+	keptAnyHeld := false
 	for _, want := range req.Options.IANA() {
 		heldAddrs := v6HeldIANAAddrs(want)
 		for _, got := range resp.Options.IANA() {
 			if got.IaId != want.IaId {
 				continue
 			}
-			if !v6StatusOK(got.Options.Status()) {
-				return true
+			if st := got.Options.Status(); !v6StatusOK(st) {
+				// #20146: an empty requested IA_NA (len(heldAddrs) == 0, emitted
+				// by #19384 when ia-na is configured with no held address) holds
+				// nothing to tear down. Tolerate a partner's NoAddrsAvail (non-
+				// NoBinding) status when another requested IA extends a held
+				// binding, while keeping strict rejection for any held IA_NA,
+				// non-granting StatusNoBinding (#19384), or non-extending reply.
+				if len(heldAddrs) > 0 || (st != nil && st.StatusCode == iana.StatusNoBinding) {
+					return true
+				}
+				unheldIANonOK = true
+				continue
 			}
 			hasLive := false
 			for _, addr := range got.Options.Addresses() {
@@ -178,8 +191,11 @@ func v6ReplyTearsDownHeldBinding(req, resp *dhcpv6.Message) bool {
 			// renew. RFC 8415 §18.2.10.1 leaves an omitted held lease
 			// unchanged; xpf's single-address lease would instead swap
 			// to the offered one and remove the held address.
-			if hasLive && len(heldAddrs) > 0 && !v6ReplyKeepsHeldAddr(got, heldAddrs) {
-				return true
+			if hasLive && len(heldAddrs) > 0 {
+				if !v6ReplyKeepsHeldAddr(got, heldAddrs) {
+					return true
+				}
+				keptAnyHeld = true
 			}
 		}
 	}
@@ -189,8 +205,12 @@ func v6ReplyTearsDownHeldBinding(req, resp *dhcpv6.Message) bool {
 			if got.IaId != want.IaId {
 				continue
 			}
-			if !v6StatusOK(got.Options.Status()) {
-				return true
+			if st := got.Options.Status(); !v6StatusOK(st) {
+				if len(heldPrefixes) > 0 || (st != nil && st.StatusCode == iana.StatusNoBinding) {
+					return true
+				}
+				unheldIANonOK = true
+				continue
 			}
 			hasLive := false
 			for _, prefix := range got.Options.Prefixes() {
@@ -210,12 +230,15 @@ func v6ReplyTearsDownHeldBinding(req, resp *dhcpv6.Message) bool {
 			// held prefix), and admitting it would hand the delegation
 			// set to a non-granting server. Subset renewals that keep at
 			// least one held prefix still pass.
-			if hasLive && len(heldPrefixes) > 0 && !v6ReplyKeepsAnyHeldPrefix(got, heldPrefixes) {
-				return true
+			if hasLive && len(heldPrefixes) > 0 {
+				if !v6ReplyKeepsAnyHeldPrefix(got, heldPrefixes) {
+					return true
+				}
+				keptAnyHeld = true
 			}
 		}
 	}
-	return false
+	return unheldIANonOK && !keptAnyHeld
 }
 
 // v6HeldIANAAddrs returns the live addresses the RENEW/REBIND request
