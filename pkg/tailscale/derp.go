@@ -16,6 +16,14 @@ type DERPTransport interface {
 	Ready() bool
 }
 
+// RegionAwareDERPTransport is optionally implemented by multi-region DERP
+// clients (e.g., *NetworkDERPClient) so egress relays are routed directly to
+// the destination peer's home DERP region (#20020).
+type RegionAwareDERPTransport interface {
+	DERPTransport
+	SendToRegion(ctx context.Context, regionID uint16, srcPubHex, dstPubHex string, payload []byte) error
+}
+
 // DERPFrame is one relayed payload tagged with the sender's public key hex.
 type DERPFrame struct {
 	FromPubHex string `json:"from_pub_hex"`

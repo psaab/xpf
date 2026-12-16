@@ -152,6 +152,7 @@ mod tests {
                         allowed_ips: vec!["100.64.0.2/32".into()],
                         ..Default::default()
                     }],
+                    ..Default::default()
                 }),
                 ..Default::default()
             }),

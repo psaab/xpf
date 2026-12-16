@@ -254,12 +254,33 @@ type PeerInfo struct {
 	LastSeen         time.Time        `json:"last_seen,omitempty"`
 }
 
+// PortRange matches a destination port range [First, Last] in a Tailnet ACL.
+type PortRange struct {
+	First uint16 `json:"first"`
+	Last  uint16 `json:"last"`
+}
+
+// NetPortRange matches one destination IP/CIDR/range and port range in a Tailnet ACL.
+type NetPortRange struct {
+	IP    string    `json:"ip"`
+	Ports PortRange `json:"ports"`
+}
+
+// FilterRule is one destination-side Tailnet ACL PacketFilter rule (#19966).
+type FilterRule struct {
+	SrcIPs   []string       `json:"src_ips,omitempty"`
+	DstPorts []NetPortRange `json:"dst_ports,omitempty"`
+	IPProto  []uint8        `json:"ip_proto,omitempty"`
+}
+
 // MapResponse is returned by a Tailscale/Headscale coordination server.
 type MapResponse struct {
-	Self        PeerInfo     `json:"self"`
-	Peers       []PeerInfo   `json:"peers"`
-	DERPRegions []DERPRegion `json:"derp_regions,omitempty"`
-	MapVersion  uint64       `json:"map_version"`
+	Self            PeerInfo     `json:"self"`
+	Peers           []PeerInfo   `json:"peers"`
+	DERPRegions     []DERPRegion `json:"derp_regions,omitempty"`
+	HasPacketFilter bool         `json:"has_packet_filter,omitempty"`
+	PacketFilter    []FilterRule `json:"packet_filter,omitempty"`
+	MapVersion      uint64       `json:"map_version"`
 }
 
 // PeerStatus is the operator-visible status of one Tailscale peer.
@@ -282,45 +303,50 @@ type PeerStatus struct {
 // rendered by `show services tailscale status` / `show tailscale status` and
 // exported via Prometheus `xpf_tailscale_*` metrics.
 type Status struct {
-	Enabled             bool         `json:"enabled"`
-	State               string       `json:"state"`
-	Interface           string       `json:"interface"`
-	Hostname            string       `json:"hostname"`
-	LoginServer         string       `json:"login_server,omitempty"`
-	PublicKeyHex        string       `json:"public_key_hex,omitempty"`
-	TailnetIPs          []string     `json:"tailnet_ips,omitempty"`
-	ListenPort          uint16       `json:"listen_port"`
-	Zone                string       `json:"zone,omitempty"`
-	RoutingInstance     string       `json:"routing_instance,omitempty"`
-	HARGID              int          `json:"ha_rg_id"`
-	HAActive            bool         `json:"ha_active"`
-	NoTransportChecksum bool         `json:"no_transport_checksum"`
-	AdvertiseExitNode   bool         `json:"advertise_exit_node"`
-	AcceptRoutes        bool         `json:"accept_routes"`
-	AdvertisedRoutes    []string     `json:"advertised_routes,omitempty"`
-	AcceptedRoutes      []string     `json:"accepted_routes,omitempty"`
-	DataplaneClaimed    bool         `json:"dataplane_claimed"`
-	DERPReady           bool         `json:"derp_ready"`
-	DERPBulkShed        bool         `json:"derp_bulk_shed"`
-	DirectPeers         int          `json:"direct_peers"`
-	DERPPeers           int          `json:"derp_peers"`
-	UnconfirmedPeers    int          `json:"unconfirmed_peers"`
-	OfflinePeers        int          `json:"offline_peers"`
-	FastPathRxPackets   uint64       `json:"fastpath_rx_packets"`
-	FastPathRxBytes     uint64       `json:"fastpath_rx_bytes"`
-	FastPathTxPackets   uint64       `json:"fastpath_tx_packets"`
-	FastPathTxBytes     uint64       `json:"fastpath_tx_bytes"`
-	FastPathDrops       uint64       `json:"fastpath_drops"`
-	DiscoAdmitted       uint64       `json:"disco_admitted"`
-	DiscoEvictions      uint64       `json:"disco_evictions"`
-	StunPunted          uint64       `json:"stun_punted"`
-	HandshakePunted     uint64       `json:"handshake_punted"`
-	DERPShed            uint64       `json:"derp_shed"`
-	PuntQueueDepth      uint32       `json:"punt_queue_depth"`
-	PuntQueueDrops      uint64       `json:"punt_queue_drops"`
-	HAStandbyDrops      uint64       `json:"ha_standby_drops"`
-	Peers               []PeerStatus `json:"peers,omitempty"`
-	LastError           string       `json:"last_error,omitempty"`
+	Enabled                bool         `json:"enabled"`
+	State                  string       `json:"state"`
+	Interface              string       `json:"interface"`
+	Hostname               string       `json:"hostname"`
+	LoginServer            string       `json:"login_server,omitempty"`
+	ControlProtocol        string       `json:"control_protocol,omitempty"`
+	PublicKeyHex           string       `json:"public_key_hex,omitempty"`
+	TailnetIPs             []string     `json:"tailnet_ips,omitempty"`
+	ListenPort             uint16       `json:"listen_port"`
+	Zone                   string       `json:"zone,omitempty"`
+	RoutingInstance        string       `json:"routing_instance,omitempty"`
+	HARGID                 int          `json:"ha_rg_id"`
+	HAActive               bool         `json:"ha_active"`
+	TakeoverReady          bool         `json:"takeover_ready,omitempty"`
+	TakeoverReadinessError string       `json:"takeover_readiness_error,omitempty"`
+	NoTransportChecksum    bool         `json:"no_transport_checksum"`
+	AdvertiseExitNode      bool         `json:"advertise_exit_node"`
+	AcceptRoutes           bool         `json:"accept_routes"`
+	AdvertisedRoutes       []string     `json:"advertised_routes,omitempty"`
+	AcceptedRoutes         []string     `json:"accepted_routes,omitempty"`
+	PacketFilterEnforced   bool         `json:"packet_filter_enforced,omitempty"`
+	PacketFilterRules      int          `json:"packet_filter_rules,omitempty"`
+	DataplaneClaimed       bool         `json:"dataplane_claimed"`
+	DERPReady              bool         `json:"derp_ready"`
+	DERPBulkShed           bool         `json:"derp_bulk_shed"`
+	DirectPeers            int          `json:"direct_peers"`
+	DERPPeers              int          `json:"derp_peers"`
+	UnconfirmedPeers       int          `json:"unconfirmed_peers"`
+	OfflinePeers           int          `json:"offline_peers"`
+	FastPathRxPackets      uint64       `json:"fastpath_rx_packets"`
+	FastPathRxBytes        uint64       `json:"fastpath_rx_bytes"`
+	FastPathTxPackets      uint64       `json:"fastpath_tx_packets"`
+	FastPathTxBytes        uint64       `json:"fastpath_tx_bytes"`
+	FastPathDrops          uint64       `json:"fastpath_drops"`
+	DiscoAdmitted          uint64       `json:"disco_admitted"`
+	DiscoEvictions         uint64       `json:"disco_evictions"`
+	StunPunted             uint64       `json:"stun_punted"`
+	HandshakePunted        uint64       `json:"handshake_punted"`
+	DERPShed               uint64       `json:"derp_shed"`
+	PuntQueueDepth         uint32       `json:"punt_queue_depth"`
+	PuntQueueDrops         uint64       `json:"punt_queue_drops"`
+	HAStandbyDrops         uint64       `json:"ha_standby_drops"`
+	Peers                  []PeerStatus `json:"peers,omitempty"`
+	LastError              string       `json:"last_error,omitempty"`
 }
 
 // StatusFromConfig builds a consistent redacted configured-only fallback Status
@@ -378,6 +404,9 @@ func RenderStatus(st Status) string {
 	} else {
 		b.WriteString("  Login server:       https://controlplane.tailscale.com (default)\n")
 	}
+	if st.ControlProtocol != "" {
+		fmt.Fprintf(&b, "  Control protocol:   %s\n", termsafe.SanitizeForDisplay(st.ControlProtocol))
+	}
 	if st.PublicKeyHex != "" {
 		k, err := ParseKeyHex(st.PublicKeyHex)
 		if err == nil {
@@ -396,6 +425,16 @@ func RenderStatus(st Status) string {
 	}
 	fmt.Fprintf(&b, "  HA gating:          rg=%d active=%v standby-drops=%d\n",
 		st.HARGID, st.HAActive, st.HAStandbyDrops)
+	if !st.HAActive && st.State == "standby" {
+		if st.TakeoverReady {
+			b.WriteString("  Takeover readiness: ready\n")
+		} else {
+			fmt.Fprintf(&b, "  Takeover readiness: not-ready (%s)\n", SanitizeError(st.TakeoverReadinessError))
+		}
+	}
+	if st.PacketFilterEnforced {
+		fmt.Fprintf(&b, "  Tailnet ACLs:       enforced (%d rules)\n", st.PacketFilterRules)
+	}
 	fmt.Fprintf(&b, "  Routes:             exit-node=%v accept-routes=%v advertised=%d accepted=%d\n",
 		st.AdvertiseExitNode, st.AcceptRoutes, len(st.AdvertisedRoutes), len(st.AcceptedRoutes))
 	if len(st.AdvertisedRoutes) > 0 {

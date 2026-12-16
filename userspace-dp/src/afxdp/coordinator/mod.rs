@@ -797,9 +797,11 @@ impl Coordinator {
         // at construction observes every later change.
         let bpf_maps = Arc::new(ArcSwap::from_pointee(BpfMaps::default()));
         let ha = HaState::new();
-        let tailscale = Arc::new(crate::afxdp::tailscale::TailscaleRuntime::new(Arc::clone(
-            &ha.rg_runtime,
-        )));
+        let wg_uncovered_queues = Arc::new(EpochArcSwap::from_pointee(BTreeMap::new()));
+        let tailscale = Arc::new(crate::afxdp::tailscale::TailscaleRuntime::new(
+            Arc::clone(&ha.rg_runtime),
+            Arc::clone(&wg_uncovered_queues),
+        ));
         let neighbors = NeighborManager::new();
         let mut forwarding = ForwardingState::default();
         forwarding.ipsec_sa = neighbors.ipsec_sa_monitor.store.clone();
@@ -849,7 +851,7 @@ impl Coordinator {
             reinject_target,
             slow_path: None,
             local_tunnel_deliveries: Arc::new(ArcSwap::from_pointee(BTreeMap::new())),
-            wg_uncovered_queues: Arc::new(EpochArcSwap::from_pointee(BTreeMap::new())),
+            wg_uncovered_queues,
             tunnel_sources: tunnel_registry::TunnelThreadRegistry::new(),
             wg_control_threads: tunnel_registry::TunnelThreadRegistry::new(),
             last_slow_path_status: SlowPathStatus::default(),

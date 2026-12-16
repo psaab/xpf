@@ -150,14 +150,41 @@ impl fmt::Debug for TailscaleClaimRequest {
     }
 }
 
-/// Syncs Tailscale peers, AllowedIPs, endpoints, and pre-negotiated WireGuard
-/// fast-path session keys into `userspace-dp`'s `#19592` lock-free `WgEngine`.
+/// Syncs Tailscale peers, AllowedIPs, endpoints, tailnet PacketFilter ACLs
+/// (#19966), and pre-negotiated WireGuard fast-path session keys into
+/// `userspace-dp`'s `#19592` lock-free `WgEngine`.
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub(crate) struct TailscalePeerSyncRequest {
     #[serde(default)]
     pub interface: String,
     #[serde(default, deserialize_with = "null_tolerant_vec")]
     pub peers: Vec<TailscalePeerWire>,
+    #[serde(default)]
+    pub packet_filter_enforced: bool,
+    #[serde(default, deserialize_with = "null_tolerant_vec")]
+    pub packet_filter: Vec<TailscaleFilterRuleWire>,
+}
+
+/// One control-plane Tailnet ACL PacketFilter rule (#19966).
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub(crate) struct TailscaleFilterRuleWire {
+    #[serde(default, deserialize_with = "null_tolerant_vec")]
+    pub src_ips: Vec<String>,
+    #[serde(default, deserialize_with = "null_tolerant_vec")]
+    pub dst_ports: Vec<TailscaleNetPortRangeWire>,
+    #[serde(default, deserialize_with = "null_tolerant_vec")]
+    pub ip_proto: Vec<u8>,
+}
+
+/// Destination IP/CIDR/range and port range in a Tailnet ACL PacketFilter rule.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub(crate) struct TailscaleNetPortRangeWire {
+    #[serde(default)]
+    pub ip: String,
+    #[serde(default)]
+    pub port_first: u16,
+    #[serde(default)]
+    pub port_last: u16,
 }
 
 /// One Tailscale peer record pushed from the Go coordination plane.

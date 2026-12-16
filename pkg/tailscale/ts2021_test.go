@@ -119,6 +119,8 @@ type mockTS2021Server struct {
 	registerCalls   atomic.Uint64
 	deregisterCalls atomic.Uint64
 	mapStreamCalls  atomic.Uint64
+	failNextKey404  atomic.Int32
+	rejectMapStatus atomic.Int32
 }
 
 func newMockTS2021Server(t *testing.T, requiredAuth string, useTLS bool) *mockTS2021Server {
@@ -239,6 +241,10 @@ func (s *mockTS2021Server) handleKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.keyCalls.Add(1)
+	if s.failNextKey404.Add(-1) >= 0 {
+		http.Error(w, "transient proxy 404", http.StatusNotFound)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(ts2021KeyResponse{
 		PublicKey: formatTypedKey("mkey:", s.serverPub),
@@ -379,6 +385,10 @@ func (s *mockTS2021Server) handleNoiseRegister(w http.ResponseWriter, r *http.Re
 }
 
 func (s *mockTS2021Server) handleNoiseMap(w http.ResponseWriter, r *http.Request) {
+	if code := int(s.rejectMapStatus.Load()); code != 0 {
+		http.Error(w, "rejected", code)
+		return
+	}
 	var req ts2021MapRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)

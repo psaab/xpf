@@ -54,6 +54,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::afxdp::TunnelKind;
 
+/// #20021: sentinel `tunnel_endpoint_id` tagging a DERP-decapped Tailscale
+/// inner packet queued through the shared `#10597` worker ingress boundary.
+pub(in crate::afxdp) const TAILSCALE_DERP_TUNNEL_ENDPOINT_ID: u16 = u16::MAX;
+
 /// Per-worker forward-queue depth. Mirrors `IPSEC_INNER_QUEUE_DEPTH`: deep
 /// enough to absorb a WG control-thread burst (`WG_RX_BURST` is 64) without
 /// shedding, shallow enough that a wedged worker's backlog stays bounded.
@@ -311,6 +315,14 @@ pub(in crate::afxdp) fn build_injected_packet(
     validation: crate::afxdp::ValidationState,
     rx_queue_index: u32,
 ) -> Option<(Vec<u8>, crate::afxdp::UserspaceDpMeta)> {
+    if descriptor.tunnel_endpoint_id == TAILSCALE_DERP_TUNNEL_ENDPOINT_ID {
+        return forwarding.tailscale.build_derp_injected_packet(
+            descriptor,
+            forwarding,
+            validation,
+            rx_queue_index,
+        );
+    }
     if descriptor.config_generation != validation.config_generation
         || descriptor.fib_generation != validation.fib_generation
     {

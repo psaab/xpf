@@ -41,6 +41,9 @@ const MAX_INBOUND_HANDSHAKES: usize = 256;
 const MAX_HANDSHAKE_FRAME_BYTES: usize = 256;
 const MAX_INBOUND_DRAIN_PER_TICK: usize = 64;
 const CONTROL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// After this many unanswered direct 5s initiation attempts, a peer with a
+/// configured DERP region latches `direct_failed` and falls back to DERP (#19968).
+const DIRECT_HANDSHAKE_FALLBACK_RETRIES: u32 = 2;
 
 /// Control-thread bind identity: `(listen_port, transport_addr, transport_addr6, routing_instance)`.
 pub(super) type TailscaleBindKey = (u16, Option<Ipv4Addr>, Option<Ipv6Addr>, String);
@@ -116,6 +119,7 @@ struct TailscaleHandshakeAttempt {
     started_ns: u64,
     last_tx_ns: u64,
     baseline_session: Option<u32>,
+    direct_retries: u32,
 }
 
 /// Shared state between `TailscaleRuntime` and its supervised `tailscale-wg-ctrl` thread.
@@ -285,6 +289,29 @@ fn process_inbound_handshake_inner(
 }
 
 /// Process one direct-UDP inbound WireGuard handshake/cookie frame and return
+/// `(dst, payload)` replies, clearing `direct_failed` for the authenticated
+/// peer when a direct handshake arrives (#19968).
+pub(super) fn process_inbound_handshake_msg_with_peers(
+    engine: &WgEngine,
+    peers: Option<&FxHashMap<[u8; 32], Arc<TailscalePeerMeta>>>,
+    from: SocketAddr,
+    msg: &[u8],
+    now_ns: u64,
+) -> Vec<(SocketAddr, Vec<u8>)> {
+    process_inbound_handshake_inner(engine, Some(from), msg, now_ns)
+        .into_iter()
+        .filter_map(|(pk, dst, payload)| {
+            if let (Some(peer_pk), Some(map)) = (pk, peers)
+                && let Some(meta) = map.get(&peer_pk)
+            {
+                meta.direct_failed.store(false, Ordering::Release);
+            }
+            dst.map(|d| (d, payload))
+        })
+        .collect()
+}
+
+/// Process one direct-UDP inbound WireGuard handshake/cookie frame and return
 /// `(dst, payload)` replies.
 pub(super) fn process_inbound_handshake_msg(
     engine: &WgEngine,
@@ -292,10 +319,7 @@ pub(super) fn process_inbound_handshake_msg(
     msg: &[u8],
     now_ns: u64,
 ) -> Vec<(SocketAddr, Vec<u8>)> {
-    process_inbound_handshake_inner(engine, Some(from), msg, now_ns)
-        .into_iter()
-        .filter_map(|(_, dst, payload)| dst.map(|d| (d, payload)))
-        .collect()
+    process_inbound_handshake_msg_with_peers(engine, None, from, msg, now_ns)
 }
 
 /// Process one DERP-relayed inbound WireGuard handshake/cookie frame without
@@ -316,8 +340,8 @@ pub(super) fn process_inbound_derp_handshake_msg(
 /// Drain up to `MAX_INBOUND_DRAIN_PER_TICK` queued inbound handshakes, adopt
 /// worker-observed roaming endpoints, run `expire_sessions` + per-peer
 /// `timer_pass_for_peer` + handshake attempt state machine (supporting BOTH
-/// direct-UDP and DERP-only peers), and return all direct-UDP `(dst, payload)`
-/// datagrams to transmit.
+/// direct-UDP and DERP-only/DERP-fallback peers), and return all direct-UDP
+/// `(dst, payload)` datagrams to transmit.
 pub(super) fn drive_handshake_tick_with_derp(
     engine: &WgEngine,
     shared: &TailscaleHandshakeShared,
@@ -325,6 +349,26 @@ pub(super) fn drive_handshake_tick_with_derp(
     punt_queue: Option<&DiscoPriorityPuntQueue>,
     stop: Option<&AtomicBool>,
     now_ns: u64,
+) -> Vec<(SocketAddr, Vec<u8>)> {
+    drive_handshake_tick_with_derp_and_families(
+        engine,
+        shared,
+        peers,
+        punt_queue,
+        stop,
+        now_ns,
+        (true, true),
+    )
+}
+
+fn drive_handshake_tick_with_derp_and_families(
+    engine: &WgEngine,
+    shared: &TailscaleHandshakeShared,
+    peers: Option<&FxHashMap<[u8; 32], Arc<TailscalePeerMeta>>>,
+    punt_queue: Option<&DiscoPriorityPuntQueue>,
+    stop: Option<&AtomicBool>,
+    now_ns: u64,
+    (has_sock4, has_sock6): (bool, bool),
 ) -> Vec<(SocketAddr, Vec<u8>)> {
     let mut outbound = Vec::new();
 
@@ -342,8 +386,9 @@ pub(super) fn drive_handshake_tick_with_derp(
             break;
         };
         let len = (slot.len as usize).min(MAX_HANDSHAKE_FRAME_BYTES);
-        outbound.extend(process_inbound_handshake_msg(
+        outbound.extend(process_inbound_handshake_msg_with_peers(
             engine,
+            peers,
             slot.from,
             &slot.data[..len],
             now_ns,
@@ -367,17 +412,30 @@ pub(super) fn drive_handshake_tick_with_derp(
             break;
         }
         // Adopt any authenticated worker-observed roaming endpoint (#19608).
+        let peer_meta = peers.and_then(|map| map.get(&peer_pubkey));
         if let Some(obs) = engine.take_worker_observed_endpoint(&peer_pubkey) {
             engine.adopt_live_endpoint(&peer_pubkey, obs);
             effective_endpoint = Some(obs);
+            if let Some(meta) = peer_meta {
+                meta.direct_failed.store(false, Ordering::Release);
+            }
         }
 
-        let derp_region = peers
-            .and_then(|map| map.get(&peer_pubkey))
-            .map(|p| p.derp_region)
-            .unwrap_or(0);
-        let can_derp = effective_endpoint.is_none() && derp_region > 0 && punt_queue.is_some();
-        let has_path = effective_endpoint.is_some() || can_derp;
+        let derp_region = peer_meta.map(|p| p.derp_region).unwrap_or(0);
+        let direct_failed = peer_meta.is_some_and(|p| p.direct_failed.load(Ordering::Acquire));
+        let derp_available = derp_region > 0 && punt_queue.is_some();
+        // #20023: never count/send a direct handshake for a family with no bound socket.
+        let direct_sock_ok = effective_endpoint.is_some_and(|ep| match ep {
+            SocketAddr::V4(_) => has_sock4,
+            SocketAddr::V6(_) => has_sock6,
+        });
+        let direct_endpoint = if direct_sock_ok {
+            effective_endpoint
+        } else {
+            None
+        };
+        let use_derp = derp_available && (direct_endpoint.is_none() || direct_failed);
+        let has_path = direct_endpoint.is_some() || derp_available;
 
         let actions = engine.timer_pass_for_peer(&peer_pubkey, now_ns, has_path);
 
@@ -388,6 +446,11 @@ pub(super) fn drive_handshake_tick_with_derp(
             if current.is_some() && current != att.baseline_session {
                 attempts.remove(&peer_pubkey);
             } else if now_ns.saturating_sub(att.started_ns) >= REKEY_ATTEMPT_TIME_NS {
+                if effective_endpoint.is_some() && derp_available && !direct_failed {
+                    if let Some(meta) = peer_meta {
+                        meta.direct_failed.store(true, Ordering::Release);
+                    }
+                }
                 engine.abort_pending_for_peer(&peer_pubkey);
                 engine.clear_t7_arm(&peer_pubkey);
                 let _ = engine.take_rekey_request(&peer_pubkey);
@@ -401,16 +464,33 @@ pub(super) fn drive_handshake_tick_with_derp(
         if !gave_up {
             if let Some(att) = attempts.get_mut(&peer_pubkey) {
                 if now_ns.saturating_sub(att.last_tx_ns) >= REKEY_TIMEOUT_NS {
+                    let mut send_via_derp = use_derp;
+                    if !send_via_derp && effective_endpoint.is_some() {
+                        att.direct_retries = att.direct_retries.saturating_add(1);
+                        if derp_available && att.direct_retries >= DIRECT_HANDSHAKE_FALLBACK_RETRIES
+                        {
+                            if let Some(meta) = peer_meta {
+                                meta.direct_failed.store(true, Ordering::Release);
+                            }
+                            send_via_derp = true;
+                        }
+                    }
                     if has_path
                         && engine
                             .create_initiation(&peer_pubkey, &mut init_buf)
                             .is_ok()
                     {
-                        engine.note_handshake_sent(&peer_pubkey, now_ns);
-                        if let Some(ep) = effective_endpoint {
+                        if send_via_derp {
+                            if let Some(pq) = punt_queue
+                                && pq
+                                    .enqueue_derp_egress_fallback(&peer_pubkey, &init_buf)
+                                    .is_ok()
+                            {
+                                engine.note_handshake_sent(&peer_pubkey, now_ns);
+                            }
+                        } else if let Some(ep) = direct_endpoint {
+                            engine.note_handshake_sent(&peer_pubkey, now_ns);
                             outbound.push((ep, init_buf.to_vec()));
-                        } else if let Some(pq) = punt_queue {
-                            let _ = pq.enqueue_derp_egress_fallback(&peer_pubkey, &init_buf);
                         }
                     }
                     att.last_tx_ns = now_ns;
@@ -428,20 +508,31 @@ pub(super) fn drive_handshake_tick_with_derp(
                         .create_initiation(&peer_pubkey, &mut init_buf)
                         .is_ok()
                     {
-                        engine.note_handshake_sent(&peer_pubkey, now_ns);
-                        if let Some(ep) = effective_endpoint {
+                        let mut queued = false;
+                        if use_derp {
+                            if let Some(pq) = punt_queue
+                                && pq
+                                    .enqueue_derp_egress_fallback(&peer_pubkey, &init_buf)
+                                    .is_ok()
+                            {
+                                queued = true;
+                            }
+                        } else if let Some(ep) = direct_endpoint {
                             outbound.push((ep, init_buf.to_vec()));
-                        } else if let Some(pq) = punt_queue {
-                            let _ = pq.enqueue_derp_egress_fallback(&peer_pubkey, &init_buf);
+                            queued = true;
                         }
-                        attempts.insert(
-                            peer_pubkey,
-                            TailscaleHandshakeAttempt {
-                                started_ns: now_ns,
-                                last_tx_ns: now_ns,
-                                baseline_session: baseline,
-                            },
-                        );
+                        if queued {
+                            engine.note_handshake_sent(&peer_pubkey, now_ns);
+                            attempts.insert(
+                                peer_pubkey,
+                                TailscaleHandshakeAttempt {
+                                    started_ns: now_ns,
+                                    last_tx_ns: now_ns,
+                                    baseline_session: baseline,
+                                    direct_retries: 0,
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -457,10 +548,12 @@ pub(super) fn drive_handshake_tick_with_derp(
                         engine.note_t8_attempt(&peer_pubkey, now_ns);
                     }
                     let slice = &ka_buf[..outcome.len];
-                    if let Some(ep) = effective_endpoint {
+                    if use_derp {
+                        if let Some(pq) = punt_queue {
+                            let _ = pq.enqueue_derp_egress_fallback(&peer_pubkey, slice);
+                        }
+                    } else if let Some(ep) = direct_endpoint {
                         outbound.push((ep, slice.to_vec()));
-                    } else if let Some(pq) = punt_queue {
-                        let _ = pq.enqueue_derp_egress_fallback(&peer_pubkey, slice);
                     }
                 }
                 Err(_) => match ka_kind {
@@ -487,24 +580,22 @@ pub(super) fn drive_handshake_tick_for_engine(
 }
 
 /// Dual-stack outer UDP control sockets (`SO_REUSEADDR` + `SO_REUSEPORT`).
-struct TailscaleControlSockets {
-    sock4: Option<UdpSocket>,
-    sock6: Option<UdpSocket>,
+pub(super) struct TailscaleControlSockets {
+    pub(super) sock4: Option<UdpSocket>,
+    pub(super) sock6: Option<UdpSocket>,
 }
 
 impl TailscaleControlSockets {
-    fn send_to(&self, payload: &[u8], dst: SocketAddr) {
+    pub(super) fn send_to(&self, payload: &[u8], dst: SocketAddr) -> bool {
         match dst {
-            SocketAddr::V4(_) => {
-                if let Some(ref s) = self.sock4 {
-                    let _ = s.send_to(payload, dst);
-                }
-            }
-            SocketAddr::V6(_) => {
-                if let Some(ref s) = self.sock6 {
-                    let _ = s.send_to(payload, dst);
-                }
-            }
+            SocketAddr::V4(_) => self
+                .sock4
+                .as_ref()
+                .is_some_and(|s| s.send_to(payload, dst).is_ok()),
+            SocketAddr::V6(_) => self
+                .sock6
+                .as_ref()
+                .is_some_and(|s| s.send_to(payload, dst).is_ok()),
         }
     }
 }
@@ -518,8 +609,10 @@ fn bind_reuseport_udp(addr: SocketAddr, vrf_dev: Option<&str>) -> Option<UdpSock
 
 /// Bind dual-stack IPv4 and IPv6 outer UDP control sockets on `listen_port` with
 /// `SO_REUSEADDR` + `SO_REUSEPORT` (NEVER silently falling back to `:0` when
-/// `listen_port > 0`, #19608/#19617/#19618).
-fn bind_tailscale_control_udp(
+/// `listen_port > 0`, #19608/#19617/#19618). Each family binds independently
+/// (explicit address or wildcard) so pinning one family never disables the
+/// other (#20023).
+pub(super) fn bind_tailscale_control_udp(
     listen_port: u16,
     transport_addr: Option<Ipv4Addr>,
     transport_addr6: Option<Ipv6Addr>,
@@ -544,13 +637,11 @@ fn bind_tailscale_control_udp(
                 vrf_dev,
             )
         })
-    } else if transport_addr6.is_none() {
+    } else {
         bind_reuseport_udp(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), listen_port),
             vrf_dev,
         )
-    } else {
-        None
     };
 
     let sock6 = if let Some(v6) = transport_addr6 {
@@ -560,22 +651,25 @@ fn bind_tailscale_control_udp(
                 vrf_dev,
             )
         })
-    } else if transport_addr.is_none() {
+    } else {
         bind_reuseport_udp(
             SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), listen_port),
             vrf_dev,
         )
-    } else {
-        None
     };
 
     TailscaleControlSockets { sock4, sock6 }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "control socket drain context"
+)]
 fn drain_control_socket(
     sock: &UdpSocket,
     sockets: &TailscaleControlSockets,
     engine: &WgEngine,
+    peers: &FxHashMap<[u8; 32], Arc<TailscalePeerMeta>>,
     punt_queue: &DiscoPriorityPuntQueue,
     listen_port: u16,
     rx_buf: &mut [u8; 2048],
@@ -594,9 +688,15 @@ fn drain_control_socket(
         let class = classify_tailscale_payload(pkt);
         match class {
             TailscaleDatagramClass::WgHandshake if is_valid_wg_handshake_frame(pkt) => {
-                let replies = process_inbound_handshake_msg(engine, from, pkt, monotonic_nanos());
+                let replies = process_inbound_handshake_msg_with_peers(
+                    engine,
+                    Some(peers),
+                    from,
+                    pkt,
+                    monotonic_nanos(),
+                );
                 for (dst, payload) in replies {
-                    sockets.send_to(&payload, dst);
+                    let _ = sockets.send_to(&payload, dst);
                 }
             }
             TailscaleDatagramClass::WgTransportData if pkt.len() == WG_KEEPALIVE_LEN => {
@@ -669,11 +769,13 @@ pub(super) fn spawn_tailscale_control_thread(
                 if ha_active {
                     let engine_guard = wg_engine.load();
                     if let Some(engine) = engine_guard.as_ref() {
+                        let peers_guard = peers.load();
                         if let Some(ref s4) = sockets.sock4 {
                             drain_control_socket(
                                 s4,
                                 &sockets,
                                 engine,
+                                peers_guard.as_ref(),
                                 &punt_queue,
                                 listen_port,
                                 &mut rx_buf,
@@ -685,6 +787,7 @@ pub(super) fn spawn_tailscale_control_thread(
                                 s6,
                                 &sockets,
                                 engine,
+                                peers_guard.as_ref(),
                                 &punt_queue,
                                 listen_port,
                                 &mut rx_buf,
@@ -693,17 +796,17 @@ pub(super) fn spawn_tailscale_control_thread(
                         }
 
                         // Drive queued AF_XDP inbound handshakes + initiation/rekey timers.
-                        let peers_guard = peers.load();
-                        let outbound = drive_handshake_tick_with_derp(
+                        let outbound = drive_handshake_tick_with_derp_and_families(
                             engine,
                             &shared,
                             Some(peers_guard.as_ref()),
                             Some(&punt_queue),
                             Some(&stop_clone),
                             monotonic_nanos(),
+                            (sockets.sock4.is_some(), sockets.sock6.is_some()),
                         );
                         for (dst, payload) in outbound {
-                            sockets.send_to(&payload, dst);
+                            let _ = sockets.send_to(&payload, dst);
                         }
                     }
                 }
@@ -792,13 +895,96 @@ impl super::TailscaleRuntime {
             let mut decapped = [0u8; super::punt::MAX_PUNT_PAYLOAD_BYTES];
             match engine.try_decap(&payload, &mut decapped) {
                 Ok(outcome) => {
-                    self.rx_counters
-                        .wg_fastpath_rx_packets
-                        .fetch_add(1, Ordering::Relaxed);
-                    self.rx_counters
-                        .wg_fastpath_rx_bytes
-                        .fetch_add(outcome.len as u64, Ordering::Relaxed);
-                    self.bump_peer_rx(&outcome.peer_pubkey);
+                    let Some(inner) = decapped.get(..outcome.len) else {
+                        self.rx_counters
+                            .wg_fastpath_drops
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Ok(self.status_summary());
+                    };
+                    let (inner_family, _) = match inner.first().map(|b| b >> 4) {
+                        Some(4) => (libc::AF_INET as u8, 0x0800u16),
+                        Some(6) => (libc::AF_INET6 as u8, 0x86ddu16),
+                        _ => {
+                            self.rx_counters
+                                .wg_fastpath_drops
+                                .fetch_add(1, Ordering::Relaxed);
+                            return Ok(self.status_summary());
+                        }
+                    };
+                    let Some(inner_len) =
+                        crate::afxdp::frame::packet_trimmed_len(inner, inner_family)
+                    else {
+                        self.rx_counters
+                            .wg_fastpath_drops
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Ok(self.status_summary());
+                    };
+                    let Some(inner) = inner.get(..inner_len) else {
+                        self.rx_counters
+                            .wg_fastpath_drops
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Ok(self.status_summary());
+                    };
+                    let Some((protocol, rel_l4_offset, _payload_offset)) =
+                        crate::afxdp::frame::parse_inner_protocol_and_offsets(inner, inner_family)
+                    else {
+                        self.rx_counters
+                            .wg_fastpath_drops
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Ok(self.status_summary());
+                    };
+
+                    // Enforce Tailnet ACL (PacketFilter) on DERP-decapped inner packets (#19966).
+                    if !self
+                        .packet_filter
+                        .load()
+                        .allows(inner, inner_family, protocol, rel_l4_offset)
+                    {
+                        self.rx_counters
+                            .wg_fastpath_drops
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Ok(self.status_summary());
+                    }
+
+                    // Route authenticated plaintext through the shared `#10597`
+                    // worker logical-ingress queue instead of discarding it (#20021).
+                    // Count RX success ONLY after worker-queue admission succeeds.
+                    let queues = self.wg_uncovered_queues.load();
+                    let flow_hash =
+                        crate::afxdp::wg_uncovered_forward::wg_uncovered_flow_hash(inner);
+                    let Some((_worker_id, queue)) =
+                        crate::afxdp::wg_uncovered_forward::steer_uncovered_queue(
+                            &queues, flow_hash,
+                        )
+                    else {
+                        self.rx_counters
+                            .wg_fastpath_drops
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Ok(self.status_summary());
+                    };
+                    let desc = crate::afxdp::wg_uncovered_forward::WgUncoveredDescriptor {
+                        tunnel_endpoint_id:
+                            crate::afxdp::wg_uncovered_forward::TAILSCALE_DERP_TUNNEL_ENDPOINT_ID,
+                        logical_ifindex: claim.logical_ifindex,
+                        tunnel_name: claim.interface.clone(),
+                        inner: inner.to_vec(),
+                        outer_ecn: None,
+                        config_generation: 0,
+                        fib_generation: 0,
+                    };
+                    if queue.try_enqueue(desc).is_ok() {
+                        self.rx_counters
+                            .wg_fastpath_rx_packets
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.rx_counters
+                            .wg_fastpath_rx_bytes
+                            .fetch_add(outcome.len as u64, Ordering::Relaxed);
+                        self.bump_peer_rx(&outcome.peer_pubkey);
+                    } else {
+                        self.rx_counters
+                            .wg_fastpath_drops
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 Err(crate::afxdp::wg::engine::DecapError::Keepalive(_)) => {
                     // Validated 0-byte WireGuard confirmation keepalive promoted
@@ -812,5 +998,98 @@ impl super::TailscaleRuntime {
             }
         }
         Ok(self.status_summary())
+    }
+
+    /// Worker-side builder for DERP-decapped Tailscale inner packets queued
+    /// via `inject_derp_payload` (#20021). Revalidates active claim, HA state,
+    /// logical ifindex, and Tailnet ACL before building the synthetic Ethernet
+    /// logical-ingress packet for full worker policy/NAT/session adjudication.
+    pub(in crate::afxdp) fn build_derp_injected_packet(
+        &self,
+        descriptor: &crate::afxdp::wg_uncovered_forward::WgUncoveredDescriptor,
+        forwarding: &crate::afxdp::ForwardingState,
+        validation: crate::afxdp::ValidationState,
+        rx_queue_index: u32,
+    ) -> Option<(Vec<u8>, crate::afxdp::UserspaceDpMeta)> {
+        let Some(claim) = self.claim_snapshot() else {
+            crate::afxdp::wg_uncovered_forward::WG_UNCOVERED_STALE_TOTAL
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        if !self.is_ha_active_for(&claim) || claim.interface != descriptor.tunnel_name {
+            crate::afxdp::wg_uncovered_forward::WG_UNCOVERED_STALE_TOTAL
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let Some(logical_ifindex) = super::resolve_tailscale_logical_ifindex(&claim, forwarding)
+        else {
+            crate::afxdp::wg_uncovered_forward::WG_UNCOVERED_STALE_TOTAL
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        let (inner_family, inner_eth_proto) = match descriptor.inner.first().map(|b| b >> 4) {
+            Some(4) => (libc::AF_INET as u8, 0x0800u16),
+            Some(6) => (libc::AF_INET6 as u8, 0x86ddu16),
+            _ => {
+                crate::afxdp::wg_uncovered_forward::WG_UNCOVERED_MALFORMED_TOTAL
+                    .fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+        };
+        let Some(inner_len) =
+            crate::afxdp::frame::packet_trimmed_len(&descriptor.inner, inner_family)
+        else {
+            crate::afxdp::wg_uncovered_forward::WG_UNCOVERED_MALFORMED_TOTAL
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        let Some(inner) = descriptor.inner.get(..inner_len) else {
+            crate::afxdp::wg_uncovered_forward::WG_UNCOVERED_MALFORMED_TOTAL
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        let Some((protocol, rel_l4_offset, payload_offset)) =
+            crate::afxdp::frame::parse_inner_protocol_and_offsets(inner, inner_family)
+        else {
+            crate::afxdp::wg_uncovered_forward::WG_UNCOVERED_MALFORMED_TOTAL
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        if !self
+            .packet_filter
+            .load()
+            .allows(inner, inner_family, protocol, rel_l4_offset)
+        {
+            self.rx_counters
+                .wg_fastpath_drops
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let (packet, mut inner_meta) =
+            crate::afxdp::logical_ingress::build_logical_ingress_ethernet_packet(
+                forwarding,
+                &crate::afxdp::logical_ingress::LogicalIngressParams {
+                    inner_packet: inner,
+                    inner_family,
+                    inner_eth_proto,
+                    protocol,
+                    rel_l4_offset,
+                    payload_offset,
+                    logical_ifindex,
+                    outer_ecn: descriptor.outer_ecn,
+                    ecn_illegal_drops: &crate::afxdp::gre::WG_DECAP_ECN_ILLEGAL_DROPS,
+                    meta_flags: crate::afxdp::icmp::TUNNEL_DECAP_INGRESS_FLAG,
+                    rx_queue_index,
+                    config_generation: validation.config_generation,
+                    fib_generation: validation.fib_generation,
+                },
+            )?;
+        if inner_meta.ingress_zone == 0
+            && !claim.zone.is_empty()
+            && let Some(&zid) = forwarding.zone_name_to_id.get(&claim.zone)
+        {
+            inner_meta.ingress_zone = zid;
+        }
+        Some((packet, inner_meta))
     }
 }

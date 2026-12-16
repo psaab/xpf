@@ -153,35 +153,6 @@ func TestDaemonTailscaleScheduleHAReconcileNonBlocking(t *testing.T) {
 	d.stopTailscale(500 * time.Millisecond)
 }
 
-func TestDaemonTailscalePolicyCheckerPrefixMatching(t *testing.T) {
-	store := commitTestConfig(t,
-		"security zones security-zone tailscale",
-		"security zones security-zone trust",
-		"security address-book global address ts-clients 100.64.1.0/24",
-		"security address-book global address corp-lan 10.20.0.0/16",
-		"security address-book global address-set allowed-dst address corp-lan",
-		"security policies default-policy deny-all",
-		"security policies from-zone tailscale to-zone trust policy allow-ts-to-corp match source-address ts-clients",
-		"security policies from-zone tailscale to-zone trust policy allow-ts-to-corp match destination-address allowed-dst",
-		"security policies from-zone tailscale to-zone trust policy allow-ts-to-corp match application any",
-		"security policies from-zone tailscale to-zone trust policy allow-ts-to-corp then permit",
-	)
-	pc := &daemonTailscalePolicyChecker{daemon: &Daemon{store: store}}
-
-	if !pc.AllowZoneTransit("tailscale", "trust", netip.MustParseAddr("100.64.1.10"), netip.MustParseAddr("10.20.5.5")) {
-		t.Fatal("expected matching src/dst prefixes to be permitted")
-	}
-	if pc.AllowZoneTransit("tailscale", "trust", netip.MustParseAddr("100.64.2.10"), netip.MustParseAddr("10.20.5.5")) {
-		t.Fatal("non-matching source prefix must fail closed")
-	}
-	if pc.AllowZoneTransit("tailscale", "trust", netip.MustParseAddr("100.64.1.10"), netip.MustParseAddr("192.168.1.1")) {
-		t.Fatal("non-matching destination prefix must fail closed")
-	}
-	if pc.AllowZoneTransit("tailscale", "untrust", netip.MustParseAddr("100.64.1.10"), netip.MustParseAddr("10.20.5.5")) {
-		t.Fatal("unmatched zone pair must fail closed under default-policy deny")
-	}
-}
-
 func TestDaemonTailscaleRetriesFailedInitialRegistration19612(t *testing.T) {
 	origBase := tailscaleRetryBaseInterval
 	origMax := tailscaleRetryMaxInterval
@@ -538,9 +509,9 @@ func TestDaemonTailscaleSendsAuthenticatedDiscoPongAndSurfacesErrors19617(t *tes
 	dp := &daemonTestTailscaleDP{}
 	ctrl.SetDataplane(dp)
 	_, localDiscoPub := ctrl.IdentityKeys()
-	shared, err := tailscale.DeriveSharedSecret(peerDiscoPriv, localDiscoPub)
+	shared, err := tailscale.DeriveDiscoShared(peerDiscoPriv, localDiscoPub)
 	if err != nil {
-		t.Fatalf("DeriveSharedSecret: %v", err)
+		t.Fatalf("DeriveDiscoShared: %v", err)
 	}
 
 	var txID [12]byte
@@ -817,7 +788,7 @@ func TestDaemonTailscaleDisableReenableRebindsDiscoSender19617(t *testing.T) {
 	}
 
 	_, daemonDiscoPub := ctrl.IdentityKeys()
-	shared, err := tailscale.DeriveSharedSecret(peerDiscoPriv, daemonDiscoPub)
+	shared, err := tailscale.DeriveDiscoShared(peerDiscoPriv, daemonDiscoPub)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -97,14 +97,6 @@ func (r *fakeRouteMgr) SyncTailscaleRoutes(iface, ri string, prefixes []netip.Pr
 	return nil
 }
 
-type allowMapPolicy struct {
-	allow map[string]bool
-}
-
-func (p allowMapPolicy) AllowZoneTransit(fromZone, toZone string, _, _ netip.Addr) bool {
-	return p.allow[fromZone+"->"+toZone]
-}
-
 func TestDiscoPriorityEvictionAndDERPBulkShedding(t *testing.T) {
 	q := NewTransportQueue(8, true)
 	from := netip.MustParseAddrPort("198.51.100.1:41641")
@@ -148,7 +140,7 @@ func TestDiscoPriorityEvictionAndDERPBulkShedding(t *testing.T) {
 	shared[0] = 0x42
 	var txID [12]byte
 	txID[0] = 7
-	discoWire, err := MarshalDiscoPacket(pub, shared, DiscoMsgPing, txID, from)
+	discoWire, err := MarshalDiscoPacket(pub, shared, DiscoMsgPong, txID, from)
 	if err != nil {
 		t.Fatalf("MarshalDiscoPacket: %v", err)
 	}
@@ -163,7 +155,7 @@ func TestDiscoPriorityEvictionAndDERPBulkShedding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UnmarshalDiscoPacket: %v", err)
 	}
-	if pkt.Type != DiscoMsgPing || pkt.SenderKey != pub || pkt.Src != from {
+	if pkt.Type != DiscoMsgPong || pkt.SenderKey != pub || pkt.Src != from {
 		t.Fatalf("decoded DISCO mismatch: %+v", pkt)
 	}
 
@@ -261,13 +253,11 @@ func TestControllerEndToEndAuthenticatedDiscoSTUNRekeyAndHAFencing(t *testing.T)
 
 	dp := &fakeDataplane{}
 	rm := &fakeRouteMgr{}
-	pol := allowMapPolicy{allow: map[string]bool{"tailscale->lan": true, "tailscale->untrust": true}}
 	var sentPongs [][]byte
 	var sentPongTo []netip.AddrPort
 	ctrl := NewController(
 		WithDataplane(dp),
 		WithRouteManager(rm),
-		WithPolicyChecker(pol),
 		WithDERPRelay(ctrlSrv.DERP()),
 		WithDiscoSender(func(to netip.AddrPort, payload []byte) error {
 			sentPongTo = append(sentPongTo, to)
@@ -310,9 +300,6 @@ func TestControllerEndToEndAuthenticatedDiscoSTUNRekeyAndHAFencing(t *testing.T)
 	}
 	if err := ctrl.RelayViaDERP(peerPub.Hex(), []byte("blocked-on-standby")); err == nil {
 		t.Fatal("standby must refuse RelayViaDERP")
-	}
-	if ok, _ := ctrl.EvaluateForwarding(netip.MustParseAddr("100.64.0.1"), netip.MustParseAddr("10.77.0.5"), "lan"); ok {
-		t.Fatal("standby must refuse transit forwarding")
 	}
 
 	// 2. HA ACTIVE PROMOTION: registers BEFORE active claim, syncs peer WG keys, accepts peer routes!
@@ -362,12 +349,12 @@ func TestControllerEndToEndAuthenticatedDiscoSTUNRekeyAndHAFencing(t *testing.T)
 		t.Fatalf("forged DISCO must not trigger pong, got %d", len(sentPongs))
 	}
 
-	// 4. POSITIVE SECURITY TEST: AEAD-authenticated DISCO ping MUST update endpoint,
+	// 4. POSITIVE SECURITY TEST: NaCl-box authenticated DISCO ping MUST update endpoint,
 	//    push updated endpoint to userspace-dp, and emit an authenticated DISCO pong!
 	_, localDiscoPub := ctrl.IdentityKeys()
-	sharedDisco, err := DeriveSharedSecret(peerDiscoPriv, localDiscoPub)
+	sharedDisco, err := DeriveDiscoShared(peerDiscoPriv, localDiscoPub)
 	if err != nil {
-		t.Fatalf("DeriveSharedSecret disco: %v", err)
+		t.Fatalf("DeriveDiscoShared disco: %v", err)
 	}
 	roamEP := netip.MustParseAddrPort("198.51.100.99:49999")
 	var discoTx [12]byte

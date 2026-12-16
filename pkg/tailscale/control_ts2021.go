@@ -27,7 +27,25 @@ const (
 
 	defaultTS2021ReconnectBase = 200 * time.Millisecond
 	defaultTS2021ReconnectMax  = 30 * time.Second
+
+	// maxTS2021SilentStreamErrors bounds how many consecutive non-auth stream
+	// failures may be masked by a cached netmap before FetchMap surfaces the error (#19969).
+	maxTS2021SilentStreamErrors = 3
 )
+
+// ErrControlAuthExpired indicates that the coordination server rejected or
+// expired the node's session/key (HTTP 401/403/404/410, NodeKeyExpired, or
+// self Node expiry), requiring registration invalidation and re-registration (#19969).
+var ErrControlAuthExpired = errors.New("tailscale: control session authorization expired or rejected")
+
+func isTS2021AuthRejectedStatus(code int) bool {
+	switch code {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusGone:
+		return true
+	default:
+		return false
+	}
+}
 
 // ts2021KeyResponse matches tailcfg.OverTLSPublicKeyResponse from GET /key?v=<capver>.
 type ts2021KeyResponse struct {
@@ -151,13 +169,15 @@ type ts2021DERPNode struct {
 
 // ts2021MapResponse matches tailcfg.MapResponse streamed from POST /machine/map.
 type ts2021MapResponse struct {
-	KeepAlive         bool                `json:"KeepAlive,omitempty"`
-	Node              *ts2021Node         `json:"Node,omitempty"`
-	DERPMap           *ts2021DERPMap      `json:"DERPMap,omitempty"`
-	Peers             []*ts2021Node       `json:"Peers,omitempty"`
-	PeersChanged      []*ts2021Node       `json:"PeersChanged,omitempty"`
-	PeersRemoved      []uint64            `json:"PeersRemoved,omitempty"`
-	PeersChangedPatch []*ts2021PeerChange `json:"PeersChangedPatch,omitempty"`
+	KeepAlive         bool                          `json:"KeepAlive,omitempty"`
+	Node              *ts2021Node                   `json:"Node,omitempty"`
+	DERPMap           *ts2021DERPMap                `json:"DERPMap,omitempty"`
+	Peers             []*ts2021Node                 `json:"Peers,omitempty"`
+	PeersChanged      []*ts2021Node                 `json:"PeersChanged,omitempty"`
+	PeersRemoved      []uint64                      `json:"PeersRemoved,omitempty"`
+	PeersChangedPatch []*ts2021PeerChange           `json:"PeersChangedPatch,omitempty"`
+	PacketFilter      []ts2021FilterRule            `json:"PacketFilter,omitempty"`
+	PacketFilters     map[string][]ts2021FilterRule `json:"PacketFilters,omitempty"`
 }
 
 // TS2021Option customizes a TS2021ControlClient.
@@ -210,11 +230,15 @@ func WithTS2021MapUpdateCallback(fn func()) TS2021Option {
 }
 
 type ts2021NetmapState struct {
-	initialized bool
-	self        PeerInfo
-	peersByID   map[uint64]PeerInfo
-	derpRegions []DERPRegion
-	mapVersion  uint64
+	initialized     bool
+	selfExpired     bool
+	self            PeerInfo
+	peersByID       map[uint64]PeerInfo
+	derpRegions     []DERPRegion
+	hasPacketFilter bool
+	packetFilter    []FilterRule
+	packetFilters   map[string][]FilterRule
+	mapVersion      uint64
 }
 
 func isTS2021NodeExpired(expired bool, keyExpiry *time.Time, now time.Time) bool {
@@ -234,7 +258,9 @@ func (s *ts2021NetmapState) applyDelta(resp *ts2021MapResponse) bool {
 		resp.Peers == nil &&
 		len(resp.PeersChanged) == 0 &&
 		len(resp.PeersRemoved) == 0 &&
-		len(resp.PeersChangedPatch) == 0 {
+		len(resp.PeersChangedPatch) == 0 &&
+		resp.PacketFilter == nil &&
+		resp.PacketFilters == nil {
 		return false
 	}
 	now := time.Now()
@@ -242,6 +268,7 @@ func (s *ts2021NetmapState) applyDelta(resp *ts2021MapResponse) bool {
 		s.peersByID = make(map[uint64]PeerInfo)
 	}
 	if resp.Node != nil {
+		s.selfExpired = isTS2021NodeExpired(resp.Node.Expired, resp.Node.KeyExpiry, now)
 		s.self = ts2021NodeToPeerInfo(resp.Node)
 	}
 	if resp.Peers != nil {
@@ -301,7 +328,13 @@ func (s *ts2021NetmapState) applyDelta(resp *ts2021MapResponse) bool {
 			p.Online = *patch.Online
 		}
 		if patch.Endpoints != nil {
-			p.Endpoints = append([]netip.AddrPort(nil), patch.Endpoints...)
+			clean := make([]netip.AddrPort, 0, len(patch.Endpoints))
+			for _, ep := range patch.Endpoints {
+				if valid, ok := sanitizeEndpoint(ep); ok {
+					clean = append(clean, valid)
+				}
+			}
+			p.Endpoints = clean
 			if len(p.Endpoints) > 0 {
 				p.ActiveEndpoint = p.Endpoints[0]
 			} else {
@@ -318,6 +351,25 @@ func (s *ts2021NetmapState) applyDelta(resp *ts2021MapResponse) bool {
 	}
 	if resp.DERPMap != nil {
 		s.derpRegions = ts2021DERPMapToRegions(resp.DERPMap)
+	}
+	if resp.PacketFilter != nil {
+		s.hasPacketFilter = true
+		s.packetFilter = ts2021FilterRulesToDomain(resp.PacketFilter)
+		// Legacy full PacketFilter replaces incremental named PacketFilters.
+		s.packetFilters = nil
+	}
+	if resp.PacketFilters != nil {
+		s.hasPacketFilter = true
+		if s.packetFilters == nil {
+			s.packetFilters = make(map[string][]FilterRule, len(resp.PacketFilters))
+		}
+		for k, rules := range resp.PacketFilters {
+			if len(rules) == 0 {
+				delete(s.packetFilters, k)
+			} else {
+				s.packetFilters[k] = ts2021FilterRulesToDomain(rules)
+			}
+		}
 	}
 	s.mapVersion++
 	s.initialized = true
@@ -342,11 +394,17 @@ func (s *ts2021NetmapState) snapshot() *MapResponse {
 	self.AllowedIPs = append([]netip.Prefix(nil), s.self.AllowedIPs...)
 	self.AdvertisedRoutes = append([]netip.Prefix(nil), s.self.AdvertisedRoutes...)
 
+	var pf []FilterRule
+	if s.hasPacketFilter {
+		pf = combinePacketFilters(s.packetFilter, s.packetFilters)
+	}
 	return &MapResponse{
-		Self:        self,
-		Peers:       peers,
-		DERPRegions: append([]DERPRegion(nil), s.derpRegions...),
-		MapVersion:  s.mapVersion,
+		Self:            self,
+		Peers:           peers,
+		DERPRegions:     append([]DERPRegion(nil), s.derpRegions...),
+		HasPacketFilter: s.hasPacketFilter,
+		PacketFilter:    pf,
+		MapVersion:      s.mapVersion,
 	}
 }
 
@@ -374,15 +432,19 @@ type TS2021ControlClient struct {
 	noiseConn *ts2021Conn
 	h2Conn    *http2.ClientConn
 
-	mu            sync.RWMutex
-	machinePriv   Key
-	machinePub    Key
-	serverPub     Key
-	preferredDERP uint16
-	lastReg       RegisterRequest
-	netmap        ts2021NetmapState
-	onMapUpdate   func()
-	stream        ts2021StreamState
+	mu                    sync.RWMutex
+	machinePriv           Key
+	machinePub            Key
+	serverPub             Key
+	preferredDERP         uint16
+	publishedDERP         uint16
+	lastReg               RegisterRequest
+	netmap                ts2021NetmapState
+	onMapUpdate           func()
+	stream                ts2021StreamState
+	streamLastErr         error
+	streamAuthExpired     bool
+	streamConsecutiveErrs int
 
 	reconnects atomic.Uint64
 	keepAlives atomic.Uint64
@@ -455,14 +517,26 @@ func (c *TS2021ControlClient) SetTLSConfig(cfg *tls.Config) {
 	}
 }
 
-// SetPreferredDERP sets the preferred home DERP region advertised in Hostinfo.NetInfo.
+// SetPreferredDERP sets the preferred home DERP region advertised in
+// Hostinfo.NetInfo and prompts an immediate OmitPeers map update when the
+// control session is already established and the preference changed (#20020).
 func (c *TS2021ControlClient) SetPreferredDERP(regionID uint16) {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
 	c.preferredDERP = regionID
+	needPublish := regionID > 0 && regionID != c.publishedDERP &&
+		c.lastReg.PublicKeyHex != "" && c.netmap.initialized && !c.streamAuthExpired
+	regSnap := c.lastReg
 	c.mu.Unlock()
+	if needPublish {
+		go func() {
+			pctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_, _ = c.fetchMapOneShot(pctx, regSnap, true)
+		}()
+	}
 }
 
 // SetMachineKey binds the node's persistent MachineKey for Noise IK handshakes.
@@ -698,6 +772,9 @@ func (c *TS2021ControlClient) Register(ctx context.Context, req RegisterRequest)
 	if err := c.postJSON(ctx, "/machine/register", regWire, &regResp); err != nil {
 		return nil, err
 	}
+	if regResp.NodeKeyExpired {
+		return nil, fmt.Errorf("%w: node key expired", ErrControlAuthExpired)
+	}
 	if regResp.Error != "" {
 		return nil, fmt.Errorf("tailscale ts2021 register rejected: %s", SanitizeError(regResp.Error))
 	}
@@ -715,6 +792,10 @@ func (c *TS2021ControlClient) Register(ctx context.Context, req RegisterRequest)
 
 	c.mu.Lock()
 	c.lastReg = reqCopy
+	c.streamLastErr = nil
+	c.streamAuthExpired = false
+	c.streamConsecutiveErrs = 0
+	c.netmap.selfExpired = false
 	c.mu.Unlock()
 
 	return c.startMapStreamAndWaitInitial(ctx, reqCopy)
@@ -814,14 +895,17 @@ func (c *TS2021ControlClient) buildMapRequest(req RegisterRequest, stream, omitP
 	if err != nil {
 		return ts2021MapRequest{}, err
 	}
-	c.mu.RLock()
+	c.mu.Lock()
 	prefDERP := c.preferredDERP
 	if prefDERP == 0 && len(c.netmap.derpRegions) > 0 {
 		if home, ok := SelectHomeDERPRegion(c.netmap.derpRegions, 0); ok {
 			prefDERP = home.RegionID
 		}
 	}
-	c.mu.RUnlock()
+	if prefDERP > 0 {
+		c.publishedDERP = prefDERP
+	}
+	c.mu.Unlock()
 
 	hi := &ts2021Hostinfo{
 		Hostname:    req.Hostname,
@@ -897,6 +981,30 @@ func (c *TS2021ControlClient) runMapStream(
 			firstCh <- firstMapResult{err: err}
 			return
 		}
+		if errors.Is(err, ErrControlAuthExpired) {
+			// Terminal auth/key expiry (#19969): invalidate cached netmap,
+			// surface error to Controller, wake update loop, and stop retrying
+			// map streams until re-registration succeeds.
+			c.mu.Lock()
+			c.streamAuthExpired = true
+			c.streamLastErr = err
+			c.netmap.initialized = false
+			cb := c.onMapUpdate
+			c.mu.Unlock()
+			if cb != nil {
+				cb()
+			}
+			return
+		}
+		c.mu.Lock()
+		c.streamConsecutiveErrs++
+		c.streamLastErr = err
+		cb := c.onMapUpdate
+		notifyErr := c.streamConsecutiveErrs == maxTS2021SilentStreamErrors
+		c.mu.Unlock()
+		if notifyErr && cb != nil {
+			cb()
+		}
 
 		c.reconnects.Add(1)
 		timer := time.NewTimer(backoff)
@@ -952,6 +1060,9 @@ func (c *TS2021ControlClient) streamMapOnce(
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		drainAndCloseBody(resp.Body)
+		if isTS2021AuthRejectedStatus(resp.StatusCode) {
+			return fmt.Errorf("%w: /machine/map HTTP %d", ErrControlAuthExpired, resp.StatusCode)
+		}
 		return fmt.Errorf("tailscale ts2021 /machine/map HTTP %d", resp.StatusCode)
 	}
 
@@ -969,20 +1080,34 @@ func (c *TS2021ControlClient) streamMapOnce(
 		}
 		if frame.KeepAlive && frame.Node == nil && frame.DERPMap == nil &&
 			frame.Peers == nil && len(frame.PeersChanged) == 0 &&
-			len(frame.PeersRemoved) == 0 && len(frame.PeersChangedPatch) == 0 {
+			len(frame.PeersRemoved) == 0 && len(frame.PeersChangedPatch) == 0 &&
+			frame.PacketFilter == nil && frame.PacketFilters == nil {
 			c.keepAlives.Add(1)
+			c.mu.Lock()
+			c.streamConsecutiveErrs = 0
+			c.streamLastErr = nil
+			c.mu.Unlock()
 			continue
 		}
 
 		c.mu.Lock()
 		changed := c.netmap.applyDelta(frame)
+		selfExpired := c.netmap.selfExpired
+		if !selfExpired {
+			c.streamConsecutiveErrs = 0
+			c.streamLastErr = nil
+		}
 		var snap *MapResponse
-		if !*sentFirst && c.netmap.initialized {
+		if !*sentFirst && c.netmap.initialized && !selfExpired {
 			snap = c.netmap.snapshot()
 		}
 		cb := c.onMapUpdate
 		c.mu.Unlock()
 
+		if selfExpired {
+			c.dropH2Conn(cc)
+			return fmt.Errorf("%w: self node key expired in map stream", ErrControlAuthExpired)
+		}
 		if snap != nil && !*sentFirst {
 			*sentFirst = true
 			firstCh <- firstMapResult{snap: snap}
@@ -1000,6 +1125,19 @@ func (c *TS2021ControlClient) FetchMap(ctx context.Context, pubKeyHex string) (*
 		return nil, c.initErr
 	}
 	c.mu.RLock()
+	if c.streamAuthExpired {
+		err := c.streamLastErr
+		c.mu.RUnlock()
+		if err == nil {
+			err = ErrControlAuthExpired
+		}
+		return nil, err
+	}
+	if c.streamConsecutiveErrs >= maxTS2021SilentStreamErrors && c.streamLastErr != nil {
+		err := c.streamLastErr
+		c.mu.RUnlock()
+		return nil, err
+	}
 	if c.netmap.initialized {
 		snap := c.netmap.snapshot()
 		c.mu.RUnlock()
@@ -1042,6 +1180,9 @@ func (c *TS2021ControlClient) fetchMapOneShot(ctx context.Context, req RegisterR
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		drainAndCloseBody(resp.Body)
+		if isTS2021AuthRejectedStatus(resp.StatusCode) {
+			return nil, fmt.Errorf("%w: /machine/map HTTP %d", ErrControlAuthExpired, resp.StatusCode)
+		}
 		return nil, fmt.Errorf("tailscale ts2021 /machine/map HTTP %d", resp.StatusCode)
 	}
 	frame, err := readTS2021MapFrame(resp.Body)
@@ -1173,9 +1314,15 @@ func ts2021NodeToPeerInfo(n *ts2021Node) PeerInfo {
 	if n == nil {
 		return PeerInfo{}
 	}
+	cleanEndpoints := make([]netip.AddrPort, 0, len(n.Endpoints))
+	for _, ep := range n.Endpoints {
+		if valid, ok := sanitizeEndpoint(ep); ok {
+			cleanEndpoints = append(cleanEndpoints, valid)
+		}
+	}
 	p := PeerInfo{
 		NodeID:     n.ID,
-		Endpoints:  append([]netip.AddrPort(nil), n.Endpoints...),
+		Endpoints:  cleanEndpoints,
 		AllowedIPs: normalizePrefixes(n.AllowedIPs),
 		Online:     true,
 	}
@@ -1213,18 +1360,12 @@ func ts2021NodeToPeerInfo(n *ts2021Node) PeerInfo {
 			p.DERPRegion = ap.Port()
 		}
 	}
-	// Advertised routes: non-tailnet prefixes in AllowedIPs (plus Hostinfo.RoutableIPs).
+	// Approved routes ONLY: derive strictly from control-approved AllowedIPs
+	// (never union self-reported Hostinfo.RoutableIPs, #19965).
 	var routes []netip.Prefix
 	for _, a := range p.AllowedIPs {
 		if !TailnetV4.Contains(a.Addr()) && !TailnetV6.Contains(a.Addr()) {
 			routes = append(routes, a)
-		}
-	}
-	if n.Hostinfo != nil {
-		for _, r := range n.Hostinfo.RoutableIPs {
-			if r.IsValid() && !TailnetV4.Contains(r.Addr()) && !TailnetV6.Contains(r.Addr()) {
-				routes = append(routes, r)
-			}
 		}
 	}
 	p.AdvertisedRoutes = normalizePrefixes(routes)

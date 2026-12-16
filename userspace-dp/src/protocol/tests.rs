@@ -3279,6 +3279,14 @@ fn wire_invariant_default_specimens() {
         dump(&TailscalePeerSyncRequest::default()),
     );
     s.insert(
+        "tailscale_filter_rule_wire".into(),
+        dump(&TailscaleFilterRuleWire::default()),
+    );
+    s.insert(
+        "tailscale_net_port_range_wire".into(),
+        dump(&TailscaleNetPortRangeWire::default()),
+    );
+    s.insert(
         "tailscale_peer_wire".into(),
         dump(&TailscalePeerWire::default()),
     );
@@ -4332,6 +4340,16 @@ fn wire_invariant_default_specimens() {
                         initiator: true,
                         remove: false,
                         ..Default::default()
+                    }],
+                    packet_filter_enforced: true,
+                    packet_filter: vec![TailscaleFilterRuleWire {
+                        src_ips: vec!["100.64.0.2/32".into()],
+                        dst_ports: vec![TailscaleNetPortRangeWire {
+                            ip: "10.0.0.0/8".into(),
+                            port_first: 443,
+                            port_last: 443,
+                        }],
+                        ip_proto: vec![6],
                     }],
                 }),
                 derp_inject: Some(TailscaleDerpInjectRequest {

@@ -65,11 +65,16 @@ type mockDERPServer struct {
 
 func newMockDERPServer(t *testing.T) *mockDERPServer {
 	t.Helper()
+	srvTLS, cliTLS := newLoopbackTLSConfig(t)
+	return newMockDERPServerWithTLS(t, srvTLS, cliTLS)
+}
+
+func newMockDERPServerWithTLS(t *testing.T, srvTLS, cliTLS *tls.Config) *mockDERPServer {
+	t.Helper()
 	priv, pub, err := GenerateKeypair()
 	if err != nil {
 		t.Fatalf("generate mock DERP server key: %v", err)
 	}
-	srvTLS, cliTLS := newLoopbackTLSConfig(t)
 	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen mock DERP: %v", err)

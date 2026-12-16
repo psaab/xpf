@@ -74,7 +74,9 @@ impl TailscaleDatagramClass {
 
     #[inline]
     fn is_bulk_sheddable(self) -> bool {
-        matches!(self, Self::Derp | Self::DerpEgress | Self::Control)
+        // #20022: ONLY untrusted inbound Derp/Control frames are bulk-shed;
+        // internally originated DerpEgress is protected in its own ring.
+        matches!(self, Self::Derp | Self::Control)
     }
 }
 
@@ -175,17 +177,55 @@ impl IndexRing {
     }
 }
 
-/// Two-tier fixed-slot queue backing:
+/// Fixed-size direct-mapped per-source DISCO rate-limiter bucket (zero heap
+/// allocs on RX, O(1) lookup, #20022).
+const DISCO_LIMITER_BUCKETS: usize = 64;
+const DISCO_BUCKET_BURST: u32 = 8;
+const DISCO_REFILL_INTERVAL_NS: u64 = 62_500_000; // 16 tokens/sec per source IP
+
+#[derive(Clone, Copy, Default)]
+struct DiscoSourceBucket {
+    src_hash: u64,
+    tokens: u32,
+    last_refill_ns: u64,
+    initialized: bool,
+}
+
+#[inline]
+fn hash_src_ip(ip: IpAddr) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    match ip {
+        IpAddr::V4(v4) => {
+            for b in v4.octets() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        }
+        IpAddr::V6(v6) => {
+            for b in v6.octets() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        }
+    }
+    h
+}
+
+/// Three-tier fixed-slot queue backing (#20022):
 /// - `slots`: pre-allocated `Box<[PuntSlot]>` of length `cap` (zero RX heap alloc)
 /// - `free`: O(1) free slot ring
-/// - `disco`: O(1) high-priority DISCO queue
-/// - `bulk`: O(1) STUN / WG handshake / Control / DERP queue
+/// - `disco`: O(1) bounded DISCO queue (capped at cap/2 + per-source token bucket)
+/// - `derp_egress`: O(1) protected internal DERP egress ring (never evicted by DISCO)
+/// - `bulk`: O(1) STUN / WG handshake / Control / untrusted DERP queue
 struct TwoTierPuntInner {
     capacity: usize,
     slots: Box<[PuntSlot]>,
     free: IndexRing,
     disco: IndexRing,
+    derp_egress: IndexRing,
     bulk: IndexRing,
+    disco_limiter: [DiscoSourceBucket; DISCO_LIMITER_BUCKETS],
+    drain_turn: u8,
 }
 
 impl TwoTierPuntInner {
@@ -200,13 +240,45 @@ impl TwoTierPuntInner {
             slots: vec![PuntSlot::default(); cap].into_boxed_slice(),
             free,
             disco: IndexRing::new(cap),
+            derp_egress: IndexRing::new(cap),
             bulk: IndexRing::new(cap),
+            disco_limiter: [DiscoSourceBucket::default(); DISCO_LIMITER_BUCKETS],
+            drain_turn: 0,
         }
     }
 
     #[inline]
     fn total_len(&self) -> usize {
-        self.disco.len() + self.bulk.len()
+        self.disco.len() + self.derp_egress.len() + self.bulk.len()
+    }
+
+    #[inline]
+    fn allow_disco_source(&mut self, src_ip: IpAddr, now_ns: u64) -> bool {
+        let h = hash_src_ip(src_ip);
+        let bucket = &mut self.disco_limiter[(h as usize) & (DISCO_LIMITER_BUCKETS - 1)];
+        if !bucket.initialized || bucket.src_hash != h {
+            bucket.src_hash = h;
+            bucket.tokens = DISCO_BUCKET_BURST - 1;
+            bucket.last_refill_ns = now_ns;
+            bucket.initialized = true;
+            return true;
+        }
+        let elapsed = now_ns.saturating_sub(bucket.last_refill_ns);
+        let refill = (elapsed / DISCO_REFILL_INTERVAL_NS) as u32;
+        if refill > 0 {
+            bucket.tokens = bucket
+                .tokens
+                .saturating_add(refill)
+                .min(DISCO_BUCKET_BURST);
+            bucket.last_refill_ns = bucket
+                .last_refill_ns
+                .saturating_add((refill as u64).saturating_mul(DISCO_REFILL_INTERVAL_NS));
+        }
+        if bucket.tokens == 0 {
+            return false;
+        }
+        bucket.tokens -= 1;
+        true
     }
 
     #[inline]
@@ -340,6 +412,14 @@ impl DiscoPriorityPuntQueue {
             }
             let mut dropped: u64 = 0;
 
+            while let Some(old_idx) = q.derp_egress.pop_front() {
+                if let Some(new_idx) = next.free.pop_front() {
+                    next.slots[new_idx as usize] = q.slots[old_idx as usize].clone();
+                    let _ = next.derp_egress.push_back(new_idx);
+                } else {
+                    dropped += 1;
+                }
+            }
             while let Some(old_idx) = q.disco.pop_front() {
                 if let Some(new_idx) = next.free.pop_front() {
                     next.slots[new_idx as usize] = q.slots[old_idx as usize].clone();
@@ -379,7 +459,7 @@ impl DiscoPriorityPuntQueue {
         drop(old);
     }
 
-    /// Admit a punted frame in O(1) with zero heap allocations.
+    /// Admit a punted frame in O(1) with zero heap allocations (#20022).
     pub(super) fn enqueue_slice(
         &self,
         src_ip: IpAddr,
@@ -389,9 +469,21 @@ impl DiscoPriorityPuntQueue {
         class: TailscaleDatagramClass,
         payload: &[u8],
     ) -> Result<TailscaleDatagramClass, bool> {
+        let now_ns = crate::afxdp::monotonic_nanos();
         let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let cap = q.capacity.max(1);
         let total = q.total_len();
+
+        if class == TailscaleDatagramClass::Disco {
+            // Bound unauthenticated DISCO per source IP and cap total DISCO
+            // share at half queue capacity so spoofed floods cannot starve
+            // STUN, DerpEgress, or genuine peers (#20022).
+            let disco_cap = (cap / 2).max(2);
+            if q.disco.len() >= disco_cap || !q.allow_disco_source(src_ip, now_ns) {
+                self.counters.queue_drops.fetch_add(1, Ordering::Relaxed);
+                return Err(false);
+            }
+        }
 
         if class.is_bulk_sheddable()
             && self.derp_bulk_shed.load(Ordering::Relaxed)
@@ -404,10 +496,21 @@ impl DiscoPriorityPuntQueue {
         let slot_idx = if let Some(idx) = q.free.pop_front() {
             idx
         } else if class == TailscaleDatagramClass::Disco {
+            // Never evict protected internal `derp_egress` for unverified DISCO.
             if let Some(victim_idx) = q.bulk.pop_front() {
                 self.counters
                     .disco_evictions
                     .fetch_add(1, Ordering::Relaxed);
+                victim_idx
+            } else {
+                self.counters.queue_drops.fetch_add(1, Ordering::Relaxed);
+                return Err(false);
+            }
+        } else if class == TailscaleDatagramClass::DerpEgress {
+            // Internally originated relay traffic may reclaim a slot from
+            // untrusted bulk or excess DISCO under saturation (#20022).
+            if let Some(victim_idx) = q.bulk.pop_front().or_else(|| q.disco.pop_front()) {
+                self.counters.queue_drops.fetch_add(1, Ordering::Relaxed);
                 victim_idx
             } else {
                 self.counters.queue_drops.fetch_add(1, Ordering::Relaxed);
@@ -419,21 +522,27 @@ impl DiscoPriorityPuntQueue {
         };
 
         q.write_slot(slot_idx, src_ip, src_port, dst_ip, dst_port, class, payload);
-        if class == TailscaleDatagramClass::Disco {
-            let _ = q.disco.push_back(slot_idx);
-            self.counters.disco_admitted.fetch_add(1, Ordering::Relaxed);
-        } else {
-            let _ = q.bulk.push_back(slot_idx);
-            match class {
-                TailscaleDatagramClass::Stun => {
-                    self.counters.stun_punted.fetch_add(1, Ordering::Relaxed);
+        match class {
+            TailscaleDatagramClass::Disco => {
+                let _ = q.disco.push_back(slot_idx);
+                self.counters.disco_admitted.fetch_add(1, Ordering::Relaxed);
+            }
+            TailscaleDatagramClass::DerpEgress => {
+                let _ = q.derp_egress.push_back(slot_idx);
+            }
+            _ => {
+                let _ = q.bulk.push_back(slot_idx);
+                match class {
+                    TailscaleDatagramClass::Stun => {
+                        self.counters.stun_punted.fetch_add(1, Ordering::Relaxed);
+                    }
+                    TailscaleDatagramClass::WgHandshake => {
+                        self.counters
+                            .handshake_punted
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {}
                 }
-                TailscaleDatagramClass::WgHandshake => {
-                    self.counters
-                        .handshake_punted
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                _ => {}
             }
         }
         self.depth.store(q.total_len() as u32, Ordering::Relaxed);
@@ -446,10 +555,31 @@ impl DiscoPriorityPuntQueue {
         let count = q.total_len().min(limit);
         let mut out = Vec::with_capacity(count);
 
+        // Weighted fair schedule (#20022): 2 DISCO -> 1 DerpEgress -> 1 bulk,
+        // preventing sustained unauthenticated DISCO floods from starving
+        // relay egress or STUN while preserving low-latency DISCO priority.
         while out.len() < limit {
-            let idx = match q.disco.pop_front().or_else(|| q.bulk.pop_front()) {
-                Some(i) => i,
-                None => break,
+            let phase = q.drain_turn & 3;
+            q.drain_turn = q.drain_turn.wrapping_add(1);
+            let idx = match phase {
+                0 | 1 => q
+                    .disco
+                    .pop_front()
+                    .or_else(|| q.derp_egress.pop_front())
+                    .or_else(|| q.bulk.pop_front()),
+                2 => q
+                    .derp_egress
+                    .pop_front()
+                    .or_else(|| q.bulk.pop_front())
+                    .or_else(|| q.disco.pop_front()),
+                _ => q
+                    .bulk
+                    .pop_front()
+                    .or_else(|| q.derp_egress.pop_front())
+                    .or_else(|| q.disco.pop_front()),
+            };
+            let Some(idx) = idx else {
+                break;
             };
             {
                 let e = &q.slots[idx as usize];

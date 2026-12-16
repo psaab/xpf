@@ -466,6 +466,7 @@ fn responder_and_initiator_bidirectional_fastpath_and_idempotent_resync() {
             initiator: true,
             remove: false,
         }],
+        ..Default::default()
     };
     let sync_b = TailscalePeerSyncRequest {
         interface: "ts0".into(),
@@ -481,6 +482,7 @@ fn responder_and_initiator_bidirectional_fastpath_and_idempotent_resync() {
             initiator: false, // RESPONDER role!
             remove: false,
         }],
+        ..Default::default()
     };
 
     node_a.sync_peers(&sync_a).expect("sync A");
@@ -568,7 +570,7 @@ fn responder_and_initiator_bidirectional_fastpath_and_idempotent_resync() {
 #[test]
 fn real_afxdp_stage_wg_decap_decaps_and_punts_with_filter_and_ecn() {
     let ha_map = Arc::new(EpochArcSwap::from_pointee(BTreeMap::new()));
-    let ts_rx = Arc::new(TailscaleRuntime::new(Arc::clone(&ha_map)));
+    let ts_rx = Arc::new(TailscaleRuntime::new(Arc::clone(&ha_map), Arc::new(crate::afxdp::EpochArcSwap::from_pointee(std::collections::BTreeMap::new()))));
     let ts_tx = TailscaleRuntime::default();
 
     let key_tx = [0x33u8; 32];
@@ -601,6 +603,7 @@ fn real_afxdp_stage_wg_decap_decaps_and_punts_with_filter_and_ecn() {
                 initiator: false,
                 remove: false,
             }],
+            ..Default::default()
         })
         .expect("sync rx");
 
@@ -629,6 +632,7 @@ fn real_afxdp_stage_wg_decap_decaps_and_punts_with_filter_and_ecn() {
                 initiator: true,
                 remove: false,
             }],
+            ..Default::default()
         })
         .expect("sync tx");
 
@@ -884,7 +888,7 @@ fn disco_priority_o1_queue_evicts_bulk_and_sheds_real_derp_control() {
 #[test]
 fn ha_rg_runtime_lease_fail_closed_gates_data_and_punts() {
     let ha_map = Arc::new(EpochArcSwap::from_pointee(BTreeMap::new()));
-    let rt = TailscaleRuntime::new(Arc::clone(&ha_map));
+    let rt = TailscaleRuntime::new(Arc::clone(&ha_map), Arc::new(crate::afxdp::EpochArcSwap::from_pointee(std::collections::BTreeMap::new())));
     rt.apply_claim(&TailscaleClaimRequest {
         interface: "ts0".into(),
         listen_port: 41641,
@@ -968,6 +972,7 @@ fn sync_peers_validates_atomically_before_mutating() {
         rt.sync_peers(&TailscalePeerSyncRequest {
             interface: "ts1".into(),
             peers: vec![],
+            ..Default::default()
         })
         .is_err()
     );
@@ -990,7 +995,7 @@ fn sync_peers_validates_atomically_before_mutating() {
                     ..Default::default()
                 },
             ],
-        })
+        ..Default::default() })
         .expect_err("partial keys must fail");
     assert!(err.contains("partial session key material"));
     assert_eq!(
@@ -999,18 +1004,19 @@ fn sync_peers_validates_atomically_before_mutating() {
         "failed batch must not partially mutate peer table"
     );
 
-    // Endpoint with port 0 rejected.
-    assert!(
-        rt.sync_peers(&TailscalePeerSyncRequest {
-            interface: "ts0".into(),
-            peers: vec![TailscalePeerWire {
-                public_key_hex: encode_hex(&[0x12u8; 32]),
-                endpoint: "198.51.100.1:0".into(),
-                ..Default::default()
-            }],
-        })
-        .is_err()
-    );
+    // #20163: Endpoint with port 0 degrades that peer to DERP-only (empty endpoint)
+    // instead of rejecting the entire batch and preserving revoked peers.
+    rt.sync_peers(&TailscalePeerSyncRequest {
+        interface: "ts0".into(),
+        peers: vec![TailscalePeerWire {
+            public_key_hex: encode_hex(&[0x12u8; 32]),
+            endpoint: "198.51.100.1:0".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    })
+    .expect("port-0 endpoint must degrade to DERP-only instead of wedging peer sync");
+    assert_eq!(rt.status().peers[0].endpoint, "");
 
     // Install peer A with local_index 7001, then attempt a batch adding peer B
     // reusing local_index 7001 + peer C (Noise-only): MUST fail BEFORE mutating WgEngine!
@@ -1030,7 +1036,7 @@ fn sync_peers_validates_atomically_before_mutating() {
             initiator: true,
             ..Default::default()
         }],
-    })
+    ..Default::default() })
     .expect("install peer A");
 
     let collision_err = rt
@@ -1055,7 +1061,7 @@ fn sync_peers_validates_atomically_before_mutating() {
                     ..Default::default()
                 },
             ],
-        })
+        ..Default::default() })
         .expect_err("foreign local_index collision must fail atomically");
     assert!(collision_err.contains("already owned by another peer"));
     assert_eq!(rt.status().peer_count, 1);
@@ -1084,7 +1090,7 @@ fn sync_peers_validates_atomically_before_mutating() {
                 ..Default::default()
             },
         ],
-    })
+    ..Default::default() })
     .expect("Noise-only sync succeeds");
     let st = rt.status();
     assert_eq!(st.peer_count, 2);
@@ -1208,7 +1214,7 @@ fn live_afxdp_egress_target_and_l3_encap_to_decap_roundtrip() {
                 initiator: true,
                 ..Default::default()
             }],
-        })
+        ..Default::default() })
         .expect("sync tx");
 
     ts_rx
@@ -1237,7 +1243,7 @@ fn live_afxdp_egress_target_and_l3_encap_to_decap_roundtrip() {
                 initiator: false,
                 ..Default::default()
             }],
-        })
+        ..Default::default() })
         .expect("sync rx");
 
     // Populate TX ForwardingState:
@@ -1417,6 +1423,7 @@ fn sync_peers_snapshot_replaces_and_evicts_departed_peers_19610() {
     rt.sync_peers(&TailscalePeerSyncRequest {
         interface: "ts0".into(),
         peers: vec![mk_peer(pk_a, 1), mk_peer(pk_b, 2)],
+        ..Default::default()
     })
     .expect("sync A+B");
     rt.bump_peer_rx(&pk_a);
@@ -1428,6 +1435,7 @@ fn sync_peers_snapshot_replaces_and_evicts_departed_peers_19610() {
         .sync_peers(&TailscalePeerSyncRequest {
             interface: "ts0".into(),
             peers: vec![mk_peer(pk_b, 2)],
+            ..Default::default()
         })
         .expect("sync B");
     assert_eq!(st_b.peer_count, 1);
@@ -1446,6 +1454,7 @@ fn sync_peers_snapshot_replaces_and_evicts_departed_peers_19610() {
         .sync_peers(&TailscalePeerSyncRequest {
             interface: "ts0".into(),
             peers: vec![],
+            ..Default::default()
         })
         .expect("sync empty");
     assert_eq!(st_empty.peer_count, 0);
@@ -1461,6 +1470,7 @@ fn sync_peers_snapshot_replaces_and_evicts_departed_peers_19610() {
         .sync_peers(&TailscalePeerSyncRequest {
             interface: "ts0".into(),
             peers: vec![mk_peer(pk_a, 1), mk_peer(pk_c, 3)],
+            ..Default::default()
         })
         .expect("sync A+C");
     assert_eq!(st_ac.peer_count, 2);
@@ -1485,7 +1495,7 @@ fn sync_peers_snapshot_replaces_and_evicts_departed_peers_19610() {
                     allowed_ips: vec!["100.64.9.9/32".into()],
                     ..Default::default()
                 }],
-            })
+            ..Default::default() })
             .expect("churn sync must not hit cumulative 4096 cap");
         assert_eq!(st.peer_count, 1);
     }
@@ -1566,6 +1576,7 @@ fn drain_punt_status_summary_is_peer_count_independent_19620() {
     rt.sync_peers(&TailscalePeerSyncRequest {
         interface: "ts0".into(),
         peers: build_peers(1),
+        ..Default::default()
     })
     .expect("sync 1");
     let sum_small = rt.status_summary();
@@ -1579,6 +1590,7 @@ fn drain_punt_status_summary_is_peer_count_independent_19620() {
     rt.sync_peers(&TailscalePeerSyncRequest {
         interface: "ts0".into(),
         peers: build_peers(256),
+        ..Default::default()
     })
     .expect("sync 256");
     let sum_large = rt.status_summary();
@@ -1717,7 +1729,7 @@ fn production_metadata_only_noise_ik_handshake_rekey_and_helper_restart_19608() 
             derp_region: 900,
             ..Default::default()
         }],
-    };
+    ..Default::default() };
     let sync_b_req = TailscalePeerSyncRequest {
         interface: "ts0".into(),
         peers: vec![TailscalePeerWire {
@@ -1727,7 +1739,7 @@ fn production_metadata_only_noise_ik_handshake_rekey_and_helper_restart_19608() 
             derp_region: 900,
             ..Default::default()
         }],
-    };
+    ..Default::default() };
     node_a.sync_peers(&sync_a_req).expect("sync A");
     node_b.sync_peers(&sync_b_req).expect("sync B");
 
@@ -2007,7 +2019,7 @@ fn tailscale_control_thread_negotiates_over_real_udp_sockets_19608() {
             allowed_ips: vec!["100.64.0.2/32".into()],
             ..Default::default()
         }],
-    })
+    ..Default::default() })
     .expect("sync A");
     rt_b.sync_peers(&TailscalePeerSyncRequest {
         interface: "ts0".into(),
@@ -2017,7 +2029,7 @@ fn tailscale_control_thread_negotiates_over_real_udp_sockets_19608() {
             allowed_ips: vec!["100.64.0.1/32".into()],
             ..Default::default()
         }],
-    })
+    ..Default::default() })
     .expect("sync B");
 
     // Arm handshake request on A (as NoSession on first egress does) and notify!
@@ -2122,7 +2134,7 @@ fn sync_peers_updates_and_clears_wg_live_endpoint_19608() {
             allowed_ips: vec!["100.64.0.2/32".into()],
             ..Default::default()
         }],
-    })
+    ..Default::default() })
     .expect("initial sync");
 
     // Simulate handshake learning a live_endpoint override.
@@ -2138,7 +2150,7 @@ fn sync_peers_updates_and_clears_wg_live_endpoint_19608() {
             allowed_ips: vec!["100.64.0.2/32".into()],
             ..Default::default()
         }],
-    })
+    ..Default::default() })
     .expect("roam sync");
     let eps = eng.peer_endpoints();
     assert_eq!(
@@ -2157,7 +2169,7 @@ fn sync_peers_updates_and_clears_wg_live_endpoint_19608() {
             derp_region: 900,
             ..Default::default()
         }],
-    })
+    ..Default::default() })
     .expect("derp-only sync");
     let eps_derp = eng.peer_endpoints();
     assert_eq!(
@@ -2203,7 +2215,7 @@ fn derp_only_noise_ik_handshake_and_egress_fallback_bidirectional_19619() {
             derp_region: 900,
             ..Default::default()
         }],
-    })
+    ..Default::default() })
     .expect("sync A");
     rt_b.sync_peers(&TailscalePeerSyncRequest {
         interface: "ts0".into(),
@@ -2214,7 +2226,7 @@ fn derp_only_noise_ik_handshake_and_egress_fallback_bidirectional_19619() {
             derp_region: 900,
             ..Default::default()
         }],
-    })
+    ..Default::default() })
     .expect("sync B");
 
     let mut fwd_a = ForwardingState::default();
@@ -2331,7 +2343,14 @@ fn derp_only_noise_ik_handshake_and_egress_fallback_bidirectional_19619() {
         "B must have DERP session"
     );
 
-    // Now send real inner IPv4 packet from A -> encap_egress_frame -> `derp_egress` -> B decrypts!
+    // #20021: Attach a live worker WgUncoveredIngressQueue to rt_b so DERP-relayed
+    // decrypted plaintext is queued into real worker logical-ingress adjudication.
+    let worker_q = Arc::new(crate::afxdp::wg_uncovered_forward::WgUncoveredIngressQueue::new());
+    let mut qmap = BTreeMap::new();
+    qmap.insert(0u32, Arc::clone(&worker_q));
+    rt_b.wg_uncovered_queues.store(Arc::new(qmap));
+
+    // Now send real inner IPv4 packet from A -> encap_egress_frame -> `derp_egress` -> B decrypts -> worker queue!
     assert!(
         rt_a.encap_egress_frame(&inner_eth, in_meta, &decision, &fwd_a, None)
             .is_none()
@@ -2350,10 +2369,35 @@ fn derp_only_noise_ik_handshake_and_egress_fallback_bidirectional_19619() {
     })
     .expect("inject encrypted data into B");
 
-    let st_b = rt_b.status();
+    let mut drained_descs = Vec::new();
+    let n_drained = worker_q.drain_into(&mut drained_descs, 8);
+    assert_eq!(
+        n_drained, 1,
+        "DERP-relayed decrypted inner packet MUST be delivered to worker ingress queue (#20021)"
+    );
+    let mut fwd_b = ForwardingState::default();
+    fwd_b.tailscale = Arc::new(rt_b);
+    fwd_b.ifindex_to_name.insert(88, "ts0".into());
+    fwd_b.ifindex_to_zone_id.insert(88, 3);
+    let (injected_eth, injected_meta) = crate::afxdp::wg_uncovered_forward::build_injected_packet(
+        &drained_descs[0],
+        &fwd_b,
+        crate::afxdp::ValidationState {
+            config_generation: 1,
+            fib_generation: 1,
+            ..Default::default()
+        },
+        0,
+    )
+    .expect("build_injected_packet must build logical-ingress frame for Tailscale DERP");
+    assert_eq!(injected_meta.ingress_ifindex, 88);
+    assert_eq!(injected_meta.ingress_zone, 3);
+    assert_eq!(&injected_eth[14..], inner_ip.as_slice());
+
+    let st_b = fwd_b.tailscale.status();
     assert_eq!(
         st_b.wg_fastpath_rx_packets, 1,
-        "B should have decrypted the DERP-relayed data packet"
+        "B should have decrypted and queued the DERP-relayed data packet"
     );
     assert_eq!(
         st_b.wg_fastpath_drops, 0,
@@ -2418,7 +2462,7 @@ fn drain_punt_summary_omits_peers_while_status_includes_them_19620() {
                 ..Default::default()
             },
         ],
-    })
+    ..Default::default() })
     .expect("sync");
 
     let summary = rt.status_summary();
@@ -2458,7 +2502,7 @@ fn expired_wg_session_reports_has_session_false_19626() {
             initiator: true,
             ..Default::default()
         }],
-    })
+    ..Default::default() })
     .expect("sync");
 
     assert!(

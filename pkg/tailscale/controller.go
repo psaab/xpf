@@ -2,7 +2,6 @@ package tailscale
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
@@ -54,12 +53,6 @@ type RouteManager interface {
 	SyncTailscaleRoutes(iface, routingInstance string, prefixes []netip.Prefix) error
 }
 
-// PolicyChecker evaluates zone security policy and exit-node SNAT eligibility
-// for packets traversing the native Tailscale interface.
-type PolicyChecker interface {
-	AllowZoneTransit(fromZone, toZone string, src, dst netip.Addr) bool
-}
-
 // DiscoSender sends outbound authenticated DISCO control frames (e.g. pongs).
 type DiscoSender func(to netip.AddrPort, payload []byte) error
 
@@ -84,14 +77,13 @@ type learnedEndpoint struct {
 type Controller struct {
 	// opMu serializes mutating control/reconcile operations (which perform
 	// network/IPC/file I/O unlocked), while mu protects only short in-memory
-	// snapshots so Status() and EvaluateForwarding() NEVER block on I/O.
+	// snapshots so Status() NEVER blocks on I/O.
 	opMu sync.Mutex
 	mu   sync.Mutex
 
 	cfg              *config.TailscaleConfig
 	dp               DataplaneClient
 	routes           RouteManager
-	policy           PolicyChecker
 	control          ControlClient
 	controlServerURL string
 	controlProto     string
@@ -115,32 +107,38 @@ type Controller struct {
 	identityPersisted bool
 	identityStateDir  string
 
-	registered        bool
-	dataplaneActive   bool
-	claimedLogicalIdx int32
-	haActive          bool
-	haGen             uint64
-	pendingCleanup    *pendingStandbyCleanup
-	ackedRegCfg       *config.TailscaleConfig
-	ackedNodePub      Key
-	ackedEndpoints    []netip.AddrPort
-	lastAuthKeyHash   [32]byte
-	pendingSTUN       map[[12]byte]time.Time
-	reflexiveAddr     netip.AddrPort
+	registered           bool
+	dataplaneActive      bool
+	claimedLogicalIdx    int32
+	haActive             bool
+	haGen                uint64
+	standbyTakeoverReady bool
+	standbyReadinessErr  string
+	pendingCleanup       *pendingStandbyCleanup
+	pendingRelease       *pendingDataplaneRelease
+	ackedRegCfg          *config.TailscaleConfig
+	ackedNodePub         Key
+	ackedEndpoints       []netip.AddrPort
+	lastAuthKeyHash      [32]byte
+	pendingSTUN          map[[12]byte]time.Time
+	reflexiveAddr        netip.AddrPort
 
-	selfIPs          []netip.Addr
-	peers            []PeerInfo
-	derpRegions      []DERPRegion
-	learnedEndpoints map[string]learnedEndpoint
-	mapEndpoints     map[string]netip.AddrPort
-	peerDERPActive   map[string]time.Time
-	acceptedRoutes   []netip.Prefix
-	advertised       []netip.Prefix
-	lastDPStatus     *dpuserspace.TailscaleStatusWire
-	lastErr          string
-	discoResponses   uint64
-	derpFallbacks    uint64
-	derpRxPackets    uint64
+	selfIPs           []netip.Addr
+	peers             []PeerInfo
+	derpRegions       []DERPRegion
+	hasPacketFilter   bool
+	packetFilter      []FilterRule
+	learnedEndpoints  map[string]learnedEndpoint
+	mapEndpoints      map[string]netip.AddrPort
+	peerDERPActive    map[string]time.Time
+	acceptedRoutes    []netip.Prefix
+	advertised        []netip.Prefix
+	lastDPStatus      *dpuserspace.TailscaleStatusWire
+	lastErr           string
+	discoResponses    uint64
+	discoAuthFailures uint64
+	derpFallbacks     uint64
+	derpRxPackets     uint64
 }
 
 // ControllerOption customizes a Controller (for tests or custom control clients).
@@ -152,10 +150,6 @@ func WithDataplane(dp DataplaneClient) ControllerOption {
 
 func WithRouteManager(rm RouteManager) ControllerOption {
 	return func(c *Controller) { c.routes = rm }
-}
-
-func WithPolicyChecker(pc PolicyChecker) ControllerOption {
-	return func(c *Controller) { c.policy = pc }
 }
 
 func WithControlFactory(fn func(loginServer string) ControlClient) ControllerOption {
@@ -205,13 +199,6 @@ func (c *Controller) SetRouteManager(rm RouteManager) {
 	c.mu.Unlock()
 }
 
-// SetPolicyChecker binds or replaces the zone policy checker.
-func (c *Controller) SetPolicyChecker(pc PolicyChecker) {
-	c.mu.Lock()
-	c.policy = pc
-	c.mu.Unlock()
-}
-
 // SetDiscoSender binds or replaces the outbound DISCO/UDP control reply sender (#19617).
 func (c *Controller) SetDiscoSender(fn DiscoSender) {
 	c.mu.Lock()
@@ -231,46 +218,6 @@ func (c *Controller) MachineKey() Key {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.machinePub
-}
-
-// NewSTUNProbe mints a crypto/rand STUN transaction ID, records it in the
-// controller's pending table, and returns the 20-byte RFC 5389 Binding Request.
-func (c *Controller) NewSTUNProbe() ([12]byte, []byte, error) {
-	var txID [12]byte
-	if _, err := rand.Read(txID[:]); err != nil {
-		return txID, nil, err
-	}
-	now := c.nowFn()
-	c.mu.Lock()
-	for id, ts := range c.pendingSTUN {
-		if now.Sub(ts) > stunProbeTTL {
-			delete(c.pendingSTUN, id)
-		}
-	}
-	if len(c.pendingSTUN) >= maxPendingSTUNProbes {
-		// Evict oldest pending txID.
-		var oldest [12]byte
-		var oldestTS time.Time
-		first := true
-		for id, ts := range c.pendingSTUN {
-			if first || ts.Before(oldestTS) {
-				oldest, oldestTS, first = id, ts, false
-			}
-		}
-		if !first {
-			delete(c.pendingSTUN, oldest)
-		}
-	}
-	c.pendingSTUN[txID] = now
-	c.mu.Unlock()
-	return txID, BuildSTUNBindingRequest(txID), nil
-}
-
-// ReflexiveEndpoint returns the most recent verified STUN reflexive address.
-func (c *Controller) ReflexiveEndpoint() netip.AddrPort {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.reflexiveAddr
 }
 
 // Reconcile aligns the live Tailscale node, AF_XDP UDP claim, peer WireGuard
@@ -345,6 +292,9 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 	if haActive && (!wasHAActive || c.pendingCleanup != nil) {
 		c.haGen++
 		c.pendingCleanup = nil
+	}
+	if c.pendingRelease != nil {
+		c.pendingRelease = nil
 	}
 	curHAGen := c.haGen
 	var existingPending *pendingStandbyCleanup
@@ -437,15 +387,27 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 				demoteErrs = append(demoteErrs, fmt.Sprintf("withdraw local routes: %s", SanitizeError(err.Error())))
 			}
 		}
+		// Read-only standby takeover readiness check (#20175): validate local
+		// identity integrity and auth-key readability without writing state-dir
+		// or logging in to control.
+		readinessErr := checkStandbyTakeoverReadiness(nextCfg)
 		c.mu.Lock()
 		c.registered = false
 		c.dataplaneActive = false
 		c.claimedLogicalIdx = 0
+		c.standbyTakeoverReady = readinessErr == nil
+		if readinessErr != nil {
+			c.standbyReadinessErr = SanitizeError(readinessErr.Error())
+		} else {
+			c.standbyReadinessErr = ""
+		}
 		c.ackedRegCfg = nil
 		c.ackedNodePub.Zero()
 		c.ackedEndpoints = nil
 		c.advertised = nil
 		c.acceptedRoutes = nil
+		c.hasPacketFilter = false
+		c.packetFilter = nil
 		c.selfIPs = nil
 		c.peers = nil
 		c.derpRegions = nil
@@ -482,6 +444,9 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 			closeDERPTransport(oldDERP)
 			closeIdleControlClient(ctrl)
 			return fmt.Errorf("tailscale standby demotion incomplete: %s", strings.Join(demoteErrs, "; "))
+		}
+		if readinessErr != nil {
+			c.lastErr = c.standbyReadinessErr
 		}
 		c.mu.Unlock()
 		closeDERPTransport(oldDERP)
@@ -680,6 +645,10 @@ func (c *Controller) SyncMap(ctx context.Context) error {
 	}
 	mapResp, err := ctrl.FetchMap(ctx, nodePub.Hex())
 	if err != nil {
+		if errors.Is(err, ErrControlAuthExpired) {
+			c.invalidateExpiredSessionOp(cfg, err)
+			return err
+		}
 		c.recordError(err)
 		return err
 	}
@@ -724,6 +693,11 @@ func (c *Controller) DrainAndProcessPuntsContext(ctx context.Context, max uint32
 		// Re-check active ownership so a concurrent HA demotion/Stop cannot have
 		// its cleared status overwritten by an in-flight drain (#19620).
 		if c.haActive && c.cfg != nil {
+			// If helper lost our claim (e.g. failed post-respawn replay #20181),
+			// mark dataplaneActive false so active reconcile immediately re-claims.
+			if !st.Claimed && c.dataplaneActive {
+				c.dataplaneActive = false
+			}
 			// Preserve cached per-peer rows when drain returns a compact O(1) summary (#19620).
 			if len(st.Peers) == 0 && st.PeerCount > 0 && c.lastDPStatus != nil && len(c.lastDPStatus.Peers) > 0 {
 				merged := *st
@@ -755,22 +729,24 @@ func (c *Controller) DrainAndProcessPuntsContext(ctx context.Context, max uint32
 		from := netip.AddrPortFrom(srcIP, pkt.SrcPort)
 		switch pkt.Kind {
 		case "disco":
-			updated, pong := c.processAuthenticatedDisco(from, raw, discoPriv, discoPub)
+			updated, replies := c.processAuthenticatedDisco(from, raw, discoPriv, discoPub, discoSendFn)
 			if updated {
 				endpointsUpdated = true
 			}
-			if len(pong) > 0 {
-				if discoSendFn == nil {
-					err := errors.New("tailscale disco reply dropped: no DISCO sender configured")
-					c.recordError(err)
-					sendErrs = append(sendErrs, err)
-					continue
-				}
-				if err := discoSendFn(from, pong); err != nil {
-					wrapped := fmt.Errorf("tailscale disco reply to %s: %w", from, err)
-					c.recordError(wrapped)
-					sendErrs = append(sendErrs, wrapped)
-					continue
+			for _, pong := range replies {
+				if len(pong) > 0 {
+					if discoSendFn == nil {
+						err := errors.New("tailscale disco reply dropped: no DISCO sender configured")
+						c.recordError(err)
+						sendErrs = append(sendErrs, err)
+						continue
+					}
+					if err := discoSendFn(from, pong); err != nil {
+						wrapped := fmt.Errorf("tailscale disco reply to %s: %w", from, err)
+						c.recordError(wrapped)
+						sendErrs = append(sendErrs, wrapped)
+						continue
+					}
 				}
 			}
 		case "stun":
@@ -804,128 +780,6 @@ func (c *Controller) DrainAndProcessPuntsContext(ctx context.Context, max uint32
 		c.opMu.Unlock()
 	}
 	return processed, errors.Join(sendErrs...)
-}
-
-// HandleInboundSTUN validates an RFC 5389 STUN Binding Response against pending
-// transaction IDs and records any verified reflexive endpoint change (#19618).
-func (c *Controller) HandleInboundSTUN(raw []byte) bool {
-	txID, mapped, ok := ParseSTUNBindingResponse(raw)
-	if !ok || !mapped.IsValid() {
-		return false
-	}
-	return c.acceptVerifiedSTUN(txID, mapped)
-}
-
-// ProbeSTUN sends bounded RFC 5389 STUN Binding Requests from an active node to
-// coordinator-advertised STUN services over the active UDP transport (#19618).
-func (c *Controller) ProbeSTUN(ctx context.Context) error {
-	c.mu.Lock()
-	cfg := cloneTailscaleConfig(c.cfg)
-	haActive := c.haActive
-	registered := c.registered
-	sendFn := c.discoSendFn
-	regions := append([]DERPRegion(nil), c.derpRegions...)
-	c.mu.Unlock()
-
-	if cfg == nil || !haActive || !registered || sendFn == nil || len(regions) == 0 {
-		return nil
-	}
-
-	const maxSTUNProbesPerPass = 4
-	sent := 0
-	var errs []error
-	for _, r := range regions {
-		if sent >= maxSTUNProbesPerPass {
-			break
-		}
-		if r.HostName == "" || r.STUNPort == 0 {
-			continue
-		}
-		var targetIP netip.Addr
-		if parsed, err := netip.ParseAddr(strings.TrimSpace(r.HostName)); err == nil {
-			targetIP = parsed.Unmap()
-		} else {
-			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", r.HostName)
-			if err != nil || len(ips) == 0 {
-				continue
-			}
-			targetIP = ips[0].Unmap()
-		}
-		_, probeBytes, err := c.NewSTUNProbe()
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		target := netip.AddrPortFrom(targetIP, r.STUNPort)
-		if err := sendFn(target, probeBytes); err != nil {
-			errs = append(errs, fmt.Errorf("tailscale stun probe to %s: %w", target, err))
-			continue
-		}
-		sent++
-	}
-	return errors.Join(errs...)
-}
-
-// RepublishEndpointsIfChanged re-registers with the coordination server when a
-// verified STUN reflexive endpoint changed the node's advertised endpoint list (#19618).
-func (c *Controller) RepublishEndpointsIfChanged(ctx context.Context) error {
-	// Fast-path check under c.mu before taking c.opMu so idle punt ticks never
-	// contend with or stall behind slow registration/map ops (#19618/#19620).
-	c.mu.Lock()
-	if c.cfg == nil || !c.haActive || !c.registered || !c.reflexiveAddr.IsValid() ||
-		endpointsEqual(c.ackedEndpoints, effectiveEndpoints(c.cfg, c.reflexiveAddr)) {
-		c.mu.Unlock()
-		return nil
-	}
-	c.mu.Unlock()
-
-	c.opMu.Lock()
-	defer c.opMu.Unlock()
-
-	c.mu.Lock()
-	if c.cfg == nil || !c.haActive || !c.registered || !c.reflexiveAddr.IsValid() {
-		c.mu.Unlock()
-		return nil
-	}
-	cfg := cloneTailscaleConfig(c.cfg)
-	want := effectiveEndpoints(cfg, c.reflexiveAddr)
-	if endpointsEqual(c.ackedEndpoints, want) {
-		c.mu.Unlock()
-		return nil
-	}
-	c.mu.Unlock()
-
-	return c.reconcileOp(ctx, cfg, true)
-}
-
-// EvaluateForwarding checks zone security policy and whether exit-node SNAT
-// applies to an inner packet arriving from a Tailscale peer destined to dst.
-func (c *Controller) EvaluateForwarding(src, dst netip.Addr, egressZone string) (permitted bool, exitNodeSNAT bool) {
-	c.mu.Lock()
-	cfg := cloneTailscaleConfig(c.cfg)
-	policy := c.policy
-	haActive := c.haActive
-	c.mu.Unlock()
-
-	if cfg == nil || !haActive {
-		return false, false
-	}
-	if policy != nil && !policy.AllowZoneTransit(cfg.Zone, egressZone, src, dst) {
-		return false, false
-	}
-	if cfg.AdvertiseExitNode && !TailnetV4.Contains(dst) && !TailnetV6.Contains(dst) {
-		inAdvertisedSubnet := false
-		for _, r := range cfg.AdvertiseRoutes {
-			if p, err := netip.ParsePrefix(r); err == nil && p.Contains(dst) {
-				inAdvertisedSubnet = true
-				break
-			}
-		}
-		if !inAdvertisedSubnet {
-			exitNodeSNAT = true
-		}
-	}
-	return true, exitNodeSNAT
 }
 
 // HasPendingStandbyCleanup reports whether an earlier HA demotion left remote
@@ -1012,7 +866,16 @@ func (c *Controller) stopOp(ctx context.Context) error {
 		cp := *c.pendingCleanup
 		pending = &cp
 	}
+	var pendingRel *pendingDataplaneRelease
+	if c.pendingRelease != nil {
+		cp := *c.pendingRelease
+		pendingRel = &cp
+	}
 	c.mu.Unlock()
+
+	if cfg == nil && pendingRel != nil {
+		return c.retryPendingReleaseOp(ctx)
+	}
 
 	if registered && ctrl != nil && cfg != nil && !nodePub.IsZero() {
 		dctx, dcancel := boundedContext(ctx, stopDeregisterTimeout)
@@ -1038,14 +901,23 @@ func (c *Controller) stopOp(ctx context.Context) error {
 		}
 		dcancel()
 	}
+	var stopErrs []string
+	needReleaseRetry := false
+	needRouteRetry := false
 	if dp != nil && cfg != nil {
-		_, _ = dp.TailscaleClaim(dpuserspace.TailscaleClaimRequest{
+		if _, err := dp.TailscaleClaim(dpuserspace.TailscaleClaimRequest{
 			Interface: cfg.Interface,
 			Release:   true,
-		})
+		}); err != nil {
+			needReleaseRetry = true
+			stopErrs = append(stopErrs, fmt.Sprintf("release dataplane: %s", SanitizeError(err.Error())))
+		}
 	}
 	if routes != nil && cfg != nil {
-		_ = routes.SyncTailscaleRoutes(cfg.Interface, cfg.RoutingInstance, nil)
+		if err := routes.SyncTailscaleRoutes(cfg.Interface, cfg.RoutingInstance, nil); err != nil {
+			needRouteRetry = true
+			stopErrs = append(stopErrs, fmt.Sprintf("withdraw routes: %s", SanitizeError(err.Error())))
+		}
 	}
 
 	c.mu.Lock()
@@ -1054,7 +926,21 @@ func (c *Controller) stopOp(ctx context.Context) error {
 	c.claimedLogicalIdx = 0
 	c.haActive = false
 	c.haGen++
+	c.standbyTakeoverReady = false
+	c.standbyReadinessErr = ""
 	c.pendingCleanup = nil
+	if (needReleaseRetry || needRouteRetry) && cfg != nil {
+		c.pendingRelease = &pendingDataplaneRelease{
+			gen:             c.haGen,
+			iface:           cfg.Interface,
+			routingInstance: cfg.RoutingInstance,
+			releaseDP:       needReleaseRetry,
+			withdrawRoutes:  needRouteRetry,
+		}
+		c.lastErr = SanitizeError(strings.Join(stopErrs, "; "))
+	} else {
+		c.pendingRelease = nil
+	}
 	c.ackedRegCfg = nil
 	c.ackedNodePub.Zero()
 	c.ackedEndpoints = nil
@@ -1069,6 +955,8 @@ func (c *Controller) stopOp(ctx context.Context) error {
 	}
 	c.peers = nil
 	c.derpRegions = nil
+	c.hasPacketFilter = false
+	c.packetFilter = nil
 	clear(c.learnedEndpoints)
 	clear(c.mapEndpoints)
 	clear(c.peerDERPActive)
@@ -1091,6 +979,9 @@ func (c *Controller) stopOp(ctx context.Context) error {
 	closeDERPTransport(oldDERP)
 	if ctrl != nil {
 		closeControlClient(ctrl)
+	}
+	if len(stopErrs) > 0 {
+		return fmt.Errorf("tailscale stop incomplete: %s", strings.Join(stopErrs, "; "))
 	}
 	return nil
 }
@@ -1161,34 +1052,19 @@ func (c *Controller) applyMapOp(cfg *config.TailscaleConfig, m *MapResponse, fro
 		}
 	}
 
-	// Sync peers with PublicKey, Endpoint, AllowedIPs, and DERPRegion only
-	// (leaving raw symmetric key fields empty) so xpf-userspace-dp's WgEngine
-	// negotiates real WireGuard Noise IK handshakes with each remote peer.
-	wirePeers := make([]dpuserspace.TailscalePeerWire, 0, len(mergedPeers))
-	for _, p := range mergedPeers {
-		if _, err := ParseKeyHex(p.PublicKeyHex); err != nil {
-			continue
-		}
-		ep := ""
-		if p.ActiveEndpoint.IsValid() {
-			ep = p.ActiveEndpoint.String()
-		} else if len(p.Endpoints) > 0 {
-			ep = p.Endpoints[0].String()
-		}
-		allowed := make([]string, 0, len(p.AllowedIPs))
-		for _, a := range p.AllowedIPs {
-			allowed = append(allowed, a.String())
-		}
-		wirePeers = append(wirePeers, dpuserspace.TailscalePeerWire{
-			PublicKeyHex: p.PublicKeyHex,
-			Endpoint:     ep,
-			AllowedIPs:   allowed,
-			DERPRegion:   p.DERPRegion,
-		})
-	}
+	wirePeers, refusedPeers := buildWirePeers(mergedPeers)
 
 	c.selfIPs = append([]netip.Addr(nil), m.Self.TailnetIPs...)
 	c.peers = mergedPeers
+	if fromExternalMap && m.HasPacketFilter {
+		c.hasPacketFilter = true
+		c.packetFilter = cloneFilterRules(m.PacketFilter)
+	}
+	pfEnforced := c.hasPacketFilter
+	pfWire := filterRulesToWire(c.packetFilter)
+	if len(refusedPeers) > 0 {
+		c.lastErr = SanitizeError(strings.Join(refusedPeers, "; "))
+	}
 	var (
 		syncDERP    bool
 		ctrlForDERP ControlClient
@@ -1222,10 +1098,18 @@ func (c *Controller) applyMapOp(cfg *config.TailscaleConfig, m *MapResponse, fro
 	var dpErr error
 	if dp != nil {
 		st, err := dp.TailscaleSyncPeers(dpuserspace.TailscalePeerSyncRequest{
-			Interface: cfg.Interface,
-			Peers:     wirePeers,
+			Interface:            cfg.Interface,
+			Peers:                wirePeers,
+			PacketFilterEnforced: pfEnforced,
+			PacketFilter:         pfWire,
 		})
 		if err != nil {
+			if strings.Contains(err.Error(), "no Tailscale interface claimed") ||
+				strings.Contains(err.Error(), "no Tailscale WgEngine") {
+				c.mu.Lock()
+				c.dataplaneActive = false
+				c.mu.Unlock()
+			}
 			c.recordError(err)
 			dpErr = fmt.Errorf("tailscale sync peers: %w", err)
 		} else {
@@ -1235,109 +1119,6 @@ func (c *Controller) applyMapOp(cfg *config.TailscaleConfig, m *MapResponse, fro
 		}
 	}
 	return errors.Join(routeErr, dpErr)
-}
-
-// processAuthenticatedDisco verifies an inbound DISCO packet with full
-// XChaCha20-Poly1305 AEAD authentication using the peer's registered DISCO key
-// before updating ActiveEndpoint or building an authenticated DISCO pong.
-func (c *Controller) processAuthenticatedDisco(from netip.AddrPort, raw []byte, localDiscoPriv, localDiscoPub Key) (updated bool, pong []byte) {
-	if !IsDisco(raw) || len(raw) < len(DiscoMagic)+32 || localDiscoPriv.IsZero() {
-		return false, nil
-	}
-	var sender Key
-	copy(sender[:], raw[len(DiscoMagic):len(DiscoMagic)+32])
-	senderHex := sender.Hex()
-
-	c.mu.Lock()
-	peerIdx := -1
-	var peerDiscoPub Key
-	for i := range c.peers {
-		if c.peers[i].DiscoKeyHex != "" && c.peers[i].DiscoKeyHex == senderHex {
-			k, err := ParseKeyHex(c.peers[i].DiscoKeyHex)
-			if err == nil && !k.IsZero() {
-				peerIdx = i
-				peerDiscoPub = k
-				break
-			}
-		}
-	}
-	c.mu.Unlock()
-
-	if peerIdx < 0 {
-		return false, nil
-	}
-
-	// Derive X25519 ECDH shared secret and verify full XChaCha20-Poly1305 AEAD tag!
-	shared, err := DeriveSharedSecret(localDiscoPriv, peerDiscoPub)
-	if err != nil {
-		return false, nil
-	}
-	defer shared.Zero()
-
-	pkt, err := UnmarshalDiscoPacket(raw, shared)
-	if err != nil || pkt.SenderKey != peerDiscoPub {
-		// Unauthenticated / forged DISCO frame -> reject without touching peer state.
-		return false, nil
-	}
-
-	now := c.nowFn()
-	c.mu.Lock()
-	if c.learnedEndpoints == nil {
-		c.learnedEndpoints = make(map[string]learnedEndpoint)
-	}
-	for i := range c.peers {
-		if c.peers[i].DiscoKeyHex == senderHex {
-			pub := c.peers[i].PublicKeyHex
-			if from.IsValid() {
-				baseline := c.mapEndpoints[pub]
-				if !baseline.IsValid() {
-					if c.peers[i].ActiveEndpoint.IsValid() {
-						baseline = c.peers[i].ActiveEndpoint
-					} else if len(c.peers[i].Endpoints) > 0 {
-						baseline = c.peers[i].Endpoints[0]
-					}
-				}
-				c.learnedEndpoints[pub] = learnedEndpoint{
-					ep:          from,
-					learnedAt:   now,
-					mapBaseline: baseline,
-				}
-				if c.peers[i].ActiveEndpoint != from {
-					c.peers[i].ActiveEndpoint = from
-					updated = true
-				}
-			} else {
-				c.recordPeerDERPActiveLocked(pub, now)
-			}
-			c.peers[i].LastSeen = now.UTC()
-			c.discoResponses++
-			break
-		}
-	}
-	c.mu.Unlock()
-
-	if pkt.Type == DiscoMsgPing || pkt.Type == DiscoMsgCallMeMaybe {
-		if p, err := MarshalDiscoPacket(localDiscoPub, shared, DiscoMsgPong, pkt.TxID, from); err == nil {
-			pong = p
-		}
-	}
-	return updated, pong
-}
-
-func (c *Controller) acceptVerifiedSTUN(txID [12]byte, mapped netip.AddrPort) bool {
-	now := c.nowFn()
-	changed := false
-	c.mu.Lock()
-	ts, ok := c.pendingSTUN[txID]
-	if ok {
-		delete(c.pendingSTUN, txID)
-		if now.Sub(ts) <= stunProbeTTL && c.reflexiveAddr != mapped {
-			c.reflexiveAddr = mapped
-			changed = true
-		}
-	}
-	c.mu.Unlock()
-	return changed
 }
 
 func (c *Controller) recordError(err error) {
@@ -1448,9 +1229,9 @@ func configuredEndpoints(cfg *config.TailscaleConfig) []netip.AddrPort {
 	return out
 }
 
-// computeAcceptedRoutes returns deduplicated, sorted non-tailnet prefixes
-// advertised by peers when accept-routes is enabled (mirroring
-// ../teraplane/internal/engine/tailscale_routes.go).
+// computeAcceptedRoutes returns deduplicated, sorted non-tailnet, non-default
+// prefixes approved by the control plane in peer AllowedIPs when accept-routes
+// is enabled (#19965: never installs unapproved Hostinfo.RoutableIPs claims).
 func computeAcceptedRoutes(cfg *config.TailscaleConfig, peers []PeerInfo) []netip.Prefix {
 	if cfg == nil || !cfg.AcceptRoutes {
 		return nil
@@ -1458,9 +1239,14 @@ func computeAcceptedRoutes(cfg *config.TailscaleConfig, peers []PeerInfo) []neti
 	seen := make(map[netip.Prefix]bool)
 	var out []netip.Prefix
 	for _, p := range peers {
-		for _, r := range p.AdvertisedRoutes {
+		for _, r := range p.AllowedIPs {
+			if !r.IsValid() {
+				continue
+			}
 			m := r.Masked()
-			if TailnetV4.Contains(m.Addr()) || TailnetV6.Contains(m.Addr()) {
+			// Exclude /0 default routes (exit-node traffic requires explicit selection)
+			// and tailnet CGNAT/ULA ranges (installed separately).
+			if m.Bits() == 0 || TailnetV4.Contains(m.Addr()) || TailnetV6.Contains(m.Addr()) {
 				continue
 			}
 			if !seen[m] {

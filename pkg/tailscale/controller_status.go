@@ -25,8 +25,13 @@ func (c *Controller) Status() Status {
 	c.mu.Lock()
 	cfg := cloneTailscaleConfig(c.cfg)
 	dp := c.dp
+	ctrl := c.control
 	registered := c.registered
 	haActive := c.haActive
+	takeoverReady := c.standbyTakeoverReady
+	takeoverErr := c.standbyReadinessErr
+	hasPF := c.hasPacketFilter
+	pfRules := len(c.packetFilter)
 	pubHex := ""
 	if !c.nodePub.IsZero() {
 		pubHex = c.nodePub.Hex()
@@ -71,24 +76,38 @@ func (c *Controller) Status() Status {
 		}
 	}
 
+	resolvedProto := cfg.ControlProtocol
+	if ctrl != nil {
+		if rp, ok := ctrl.(interface{ ResolvedProtocol() string }); ok {
+			if p := rp.ResolvedProtocol(); p != "" {
+				resolvedProto = p
+			}
+		}
+	}
+
 	st := Status{
-		Enabled:             true,
-		State:               state,
-		Interface:           cfg.Interface,
-		Hostname:            cfg.Hostname,
-		LoginServer:         config.RedactURL(cfg.LoginServer),
-		PublicKeyHex:        pubHex,
-		ListenPort:          uint16(cfg.ListenPort),
-		Zone:                cfg.Zone,
-		RoutingInstance:     cfg.RoutingInstance,
-		HARGID:              cfg.RedundancyGroup,
-		HAActive:            haActive,
-		NoTransportChecksum: cfg.NoTransportChecksum,
-		AdvertiseExitNode:   cfg.AdvertiseExitNode,
-		AcceptRoutes:        cfg.AcceptRoutes,
-		DERPReady:           derpReady,
-		DERPBulkShed:        true,
-		LastError:           SanitizeError(lastErr),
+		Enabled:                true,
+		State:                  state,
+		Interface:              cfg.Interface,
+		Hostname:               cfg.Hostname,
+		LoginServer:            config.RedactURL(cfg.LoginServer),
+		ControlProtocol:        resolvedProto,
+		PublicKeyHex:           pubHex,
+		ListenPort:             uint16(cfg.ListenPort),
+		Zone:                   cfg.Zone,
+		RoutingInstance:        cfg.RoutingInstance,
+		HARGID:                 cfg.RedundancyGroup,
+		HAActive:               haActive,
+		TakeoverReady:          haActive || takeoverReady,
+		TakeoverReadinessError: SanitizeError(takeoverErr),
+		NoTransportChecksum:    cfg.NoTransportChecksum,
+		AdvertiseExitNode:      cfg.AdvertiseExitNode,
+		AcceptRoutes:           cfg.AcceptRoutes,
+		PacketFilterEnforced:   hasPF,
+		PacketFilterRules:      pfRules,
+		DERPReady:              derpReady,
+		DERPBulkShed:           true,
+		LastError:              SanitizeError(lastErr),
 	}
 	for _, ip := range selfIPs {
 		st.TailnetIPs = append(st.TailnetIPs, ip.String())

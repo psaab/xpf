@@ -1732,6 +1732,24 @@
       "max_punt_drain": 256,
       "peer_sync": {
         "interface": "ts0",
+        "packet_filter": [
+          {
+            "dst_ports": [
+              {
+                "ip": "10.0.0.0/8",
+                "port_first": 443,
+                "port_last": 443
+              }
+            ],
+            "ip_proto": [
+              6
+            ],
+            "src_ips": [
+              "100.64.0.2/32"
+            ]
+          }
+        ],
+        "packet_filter_enforced": true,
         "peers": [
           {
             "allowed_ips": [
@@ -7626,6 +7644,8 @@
     "max_punt_drain": 64,
     "peer_sync": {
       "interface": "",
+      "packet_filter": [],
+      "packet_filter_enforced": false,
       "peers": []
     }
   },
@@ -7672,6 +7692,16 @@
     "from_pub_hex": "",
     "payload_hex": ""
   },
+  "tailscale_filter_rule_wire": {
+    "dst_ports": [],
+    "ip_proto": [],
+    "src_ips": []
+  },
+  "tailscale_net_port_range_wire": {
+    "ip": "",
+    "port_first": 0,
+    "port_last": 0
+  },
   "tailscale_peer_status_wire": {
     "allowed_ips": [],
     "derp_region": 0,
@@ -7683,6 +7713,8 @@
   },
   "tailscale_peer_sync_request": {
     "interface": "",
+    "packet_filter": [],
+    "packet_filter_enforced": false,
     "peers": []
   },
   "tailscale_peer_wire": {

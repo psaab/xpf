@@ -288,6 +288,13 @@ func (c *Controller) RelayViaDERPContext(ctx context.Context, peerPubHex string,
 	tr, ready := c.activeDERPTransportLocked()
 	haActive := c.haActive
 	selfPub := c.nodePub.Hex()
+	var peerRegion uint16
+	for i := range c.peers {
+		if c.peers[i].PublicKeyHex == peerPubHex {
+			peerRegion = c.peers[i].DERPRegion
+			break
+		}
+	}
 	c.mu.Unlock()
 	if !haActive {
 		return errors.New("tailscale: DERP relay refused on HA standby")
@@ -300,7 +307,12 @@ func (c *Controller) RelayViaDERPContext(ctx context.Context, peerPubHex string,
 	}
 	rctx, cancel := context.WithTimeout(ctx, stopDeregisterTimeout)
 	defer cancel()
-	err := tr.Send(rctx, selfPub, peerPubHex, payload)
+	var err error
+	if rtr, ok := tr.(RegionAwareDERPTransport); ok && peerRegion > 0 {
+		err = rtr.SendToRegion(rctx, peerRegion, selfPub, peerPubHex, payload)
+	} else {
+		err = tr.Send(rctx, selfPub, peerPubHex, payload)
+	}
 	if err == nil {
 		now := c.nowFn()
 		c.mu.Lock()
@@ -331,6 +343,7 @@ func (c *Controller) DrainDERPRelay(ctx context.Context, max int) (int, error) {
 	selfPub := c.nodePub
 	discoPriv := c.discoPriv
 	discoPub := c.discoPub
+	discoSendFn := c.discoSendFn
 	recvFn := c.derpRecvFn
 	dp := c.dp
 	c.mu.Unlock()
@@ -369,12 +382,14 @@ func (c *Controller) DrainDERPRelay(ctx context.Context, max int) (int, error) {
 			c.mu.Unlock()
 		}
 		if IsDisco(f.Payload) {
-			_, pong := c.processAuthenticatedDisco(netip.AddrPort{}, f.Payload, discoPriv, discoPub)
-			if len(pong) > 0 && len(f.Payload) >= len(DiscoMagic)+32 {
-				var senderDisco Key
-				copy(senderDisco[:], f.Payload[len(DiscoMagic):len(DiscoMagic)+32])
-				if peerPub := c.peerPubByDiscoHex(senderDisco.Hex()); peerPub != "" {
-					_ = c.RelayViaDERPContext(ctx, peerPub, pong)
+			_, replies := c.processAuthenticatedDisco(netip.AddrPort{}, f.Payload, discoPriv, discoPub, discoSendFn)
+			for _, pong := range replies {
+				if len(pong) > 0 && len(f.Payload) >= len(DiscoMagic)+32 {
+					var senderDisco Key
+					copy(senderDisco[:], f.Payload[len(DiscoMagic):len(DiscoMagic)+32])
+					if peerPub := c.peerPubByDiscoHex(senderDisco.Hex()); peerPub != "" {
+						_ = c.RelayViaDERPContext(ctx, peerPub, pong)
+					}
 				}
 			}
 		} else {

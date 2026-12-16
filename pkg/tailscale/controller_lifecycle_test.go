@@ -251,7 +251,7 @@ func TestDiscoLearnedRoamingEndpointSurvivesStaleMapRefreshAndExpires19621(t *te
 
 	// Learn roaming endpoint B via authenticated DISCO ping.
 	_, localDiscoPub := ctrl.IdentityKeys()
-	shared, err := DeriveSharedSecret(peerDiscoPriv, localDiscoPub)
+	shared, err := DeriveDiscoShared(peerDiscoPriv, localDiscoPub)
 	if err != nil {
 		t.Fatal(err)
 	}

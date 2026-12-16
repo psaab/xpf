@@ -36,11 +36,29 @@ type TailscaleClaimRequest struct {
 	TailscaleLocalPrivkeyHex string `json:"tailscale_local_privkey_hex,omitempty"`
 }
 
-// TailscalePeerSyncRequest syncs Tailscale peers, AllowedIPs, endpoints, and
-// pre-negotiated WireGuard session keys into `#19592`'s lock-free `WgEngine`.
+// TailscalePeerSyncRequest syncs Tailscale peers, AllowedIPs, endpoints,
+// tailnet PacketFilter ACL rules (#19966), and pre-negotiated WireGuard
+// fast-path session keys into `#19592`'s lock-free `WgEngine`.
 type TailscalePeerSyncRequest struct {
-	Interface string              `json:"interface"`
-	Peers     []TailscalePeerWire `json:"peers"`
+	Interface            string                    `json:"interface"`
+	Peers                []TailscalePeerWire       `json:"peers"`
+	PacketFilterEnforced bool                      `json:"packet_filter_enforced,omitempty"`
+	PacketFilter         []TailscaleFilterRuleWire `json:"packet_filter,omitempty"`
+}
+
+// TailscaleFilterRuleWire is one control-plane tailnet ACL filter rule pushed
+// to `userspace-dp` for inner-packet enforcement on decapsulation (#19966).
+type TailscaleFilterRuleWire struct {
+	SrcIPs   []string                    `json:"src_ips,omitempty"`
+	DstPorts []TailscaleNetPortRangeWire `json:"dst_ports,omitempty"`
+	IPProto  []uint8                     `json:"ip_proto,omitempty"`
+}
+
+// TailscaleNetPortRangeWire matches one destination IP/CIDR/range and port range.
+type TailscaleNetPortRangeWire struct {
+	IP        string `json:"ip"`
+	PortFirst uint16 `json:"port_first"`
+	PortLast  uint16 `json:"port_last"`
 }
 
 // TailscalePeerWire describes one Tailscale peer pushed to `userspace-dp`.

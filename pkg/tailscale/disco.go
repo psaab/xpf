@@ -9,7 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"golang.org/x/crypto/chacha20poly1305"
+	"golang.org/x/crypto/nacl/box"
 )
 
 // DiscoMagic is Tailscale's 6-byte DISCO magic prefix: "TS💬" (54 53 F0 9F 92 AC).
@@ -19,6 +19,12 @@ const (
 	DiscoMsgPing        byte = 0x01
 	DiscoMsgPong        byte = 0x02
 	DiscoMsgCallMeMaybe byte = 0x03
+
+	discoNonceSize         = 24
+	discoPingMinBodyLen    = 12 + 32 // txID(12) + nodeKey(32)
+	discoPongBodyLen       = 12 + 16 + 2
+	discoEndpointWireLen   = 16 + 2
+	maxDiscoCallMeMaybeEPs = 64
 
 	// MaxQueuedDatagramBytes caps per-datagram memory in TransportQueue.
 	MaxQueuedDatagramBytes = 2048
@@ -47,23 +53,78 @@ type DiscoPacket struct {
 	Type      byte
 	Version   byte
 	TxID      [12]byte
+	NodeKey   Key
 	Src       netip.AddrPort
+	MyNumber  []netip.AddrPort
+	Padding   int
 }
 
-// MarshalDiscoPacket encrypts a DISCO control message with XChaCha20-Poly1305
-// prefixed by the 6-byte `TS💬` magic, 32-byte sender DISCO public key, and 24-byte nonce.
-func MarshalDiscoPacket(senderPub Key, sharedKey Key, msgType byte, txID [12]byte, src netip.AddrPort) ([]byte, error) {
-	aead, err := chacha20poly1305.NewX(sharedKey[:])
+// DeriveDiscoShared computes the NaCl-box precomputed shared key
+// (X25519 + HSalsa20, matching upstream tailscale/types/key/disco.go
+// DiscoPrivate.Shared) while rejecting zero, self-DH, and low-order keys (#19967).
+func DeriveDiscoShared(localPriv, peerPub Key) (Key, error) {
+	// Validate keys and reject low-order / self-DH points first.
+	raw, err := DeriveSharedSecret(localPriv, peerPub)
 	if err != nil {
-		return nil, err
+		return Key{}, err
 	}
-	var nonce [chacha20poly1305.NonceSizeX]byte
+	raw.Zero()
+
+	clamped := ClampPrivateKey(localPriv)
+	defer clamped.Zero()
+	privArr := [32]byte(clamped)
+	pubArr := [32]byte(peerPub)
+	defer clear(privArr[:])
+
+	var shared [32]byte
+	box.Precompute(&shared, &pubArr, &privArr)
+	return Key(shared), nil
+}
+
+func sealDiscoPlaintext(senderPub Key, sharedKey Key, plain []byte) ([]byte, error) {
+	if senderPub.IsZero() || sharedKey.IsZero() {
+		return nil, errors.New("tailscale: zero DISCO key")
+	}
+	var nonce [discoNonceSize]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return nil, err
 	}
-	// Plaintext: type(1) | ver(1) | txID(12) | srcAddr(16) | srcPort(2)
-	plain := make([]byte, 32)
-	plain[0] = msgType
+	keyArr := [32]byte(sharedKey)
+	defer clear(keyArr[:])
+
+	out := make([]byte, 0, len(DiscoMagic)+32+discoNonceSize+len(plain)+box.Overhead)
+	out = append(out, DiscoMagic...)
+	out = append(out, senderPub[:]...)
+	out = append(out, nonce[:]...)
+	out = box.SealAfterPrecomputation(out, plain, &nonce, &keyArr)
+	return out, nil
+}
+
+// MarshalDiscoPing encrypts an upstream-compatible Tailscale DISCO Ping frame
+// using NaCl box (HSalsa20 precomputed key, XSalsa20-Poly1305, no AAD) (#19967).
+// Plaintext layout: type(0x01) | ver(0) | txID(12) | nodeKey(32) | padding.
+func MarshalDiscoPing(senderPub, sharedKey Key, txID [12]byte, nodeKey Key, padding int) ([]byte, error) {
+	if padding < 0 {
+		padding = 0
+	}
+	if padding > MaxQueuedDatagramBytes-128 {
+		padding = MaxQueuedDatagramBytes - 128
+	}
+	plain := make([]byte, 2+discoPingMinBodyLen+padding)
+	plain[0] = DiscoMsgPing
+	plain[1] = 0
+	copy(plain[2:14], txID[:])
+	copy(plain[14:46], nodeKey[:])
+	defer clear(plain)
+	return sealDiscoPlaintext(senderPub, sharedKey, plain)
+}
+
+// MarshalDiscoPong encrypts an upstream-compatible Tailscale DISCO Pong frame
+// using NaCl box (no AAD) (#19967).
+// Plaintext layout: type(0x02) | ver(0) | txID(12) | srcAddr(16) | srcPort(2 BE).
+func MarshalDiscoPong(senderPub, sharedKey Key, txID [12]byte, src netip.AddrPort) ([]byte, error) {
+	plain := make([]byte, 2+discoPongBodyLen)
+	plain[0] = DiscoMsgPong
 	plain[1] = 0
 	copy(plain[2:14], txID[:])
 	if src.IsValid() {
@@ -71,55 +132,142 @@ func MarshalDiscoPacket(senderPub Key, sharedKey Key, msgType byte, txID [12]byt
 		copy(plain[14:30], a16[:])
 		binary.BigEndian.PutUint16(plain[30:32], src.Port())
 	}
-
-	out := make([]byte, 0, len(DiscoMagic)+32+len(nonce)+len(plain)+aead.Overhead())
-	out = append(out, DiscoMagic...)
-	out = append(out, senderPub[:]...)
-	out = append(out, nonce[:]...)
-	out = aead.Seal(out, nonce[:], plain, senderPub[:])
-	clear(plain)
-	return out, nil
+	defer clear(plain)
+	return sealDiscoPlaintext(senderPub, sharedKey, plain)
 }
 
-// UnmarshalDiscoPacket authenticates and decodes a DISCO packet.
+// MarshalDiscoCallMeMaybe encrypts an upstream-compatible Tailscale DISCO
+// CallMeMaybe frame carrying candidate endpoints using NaCl box (no AAD) (#19967).
+// Plaintext layout: type(0x03) | ver(0) | N * (addr(16) | port(2 BE)).
+func MarshalDiscoCallMeMaybe(senderPub, sharedKey Key, endpoints []netip.AddrPort) ([]byte, error) {
+	valid := make([]netip.AddrPort, 0, len(endpoints))
+	for _, ep := range endpoints {
+		if ep.IsValid() && ep.Port() > 0 && !ep.Addr().IsUnspecified() {
+			valid = append(valid, ep)
+			if len(valid) >= maxDiscoCallMeMaybeEPs {
+				break
+			}
+		}
+	}
+	plain := make([]byte, 2+len(valid)*discoEndpointWireLen)
+	plain[0] = DiscoMsgCallMeMaybe
+	plain[1] = 0
+	off := 2
+	for _, ep := range valid {
+		a16 := ep.Addr().As16()
+		copy(plain[off:off+16], a16[:])
+		binary.BigEndian.PutUint16(plain[off+16:off+18], ep.Port())
+		off += discoEndpointWireLen
+	}
+	defer clear(plain)
+	return sealDiscoPlaintext(senderPub, sharedKey, plain)
+}
+
+// MarshalDiscoPacket encrypts a DISCO control message with NaCl box
+// (XSalsa20-Poly1305 after box.Precompute, no AAD) prefixed by the 6-byte
+// `TS💬` magic, 32-byte sender DISCO public key, and 24-byte nonce (#19967).
+func MarshalDiscoPacket(senderPub Key, sharedKey Key, msgType byte, txID [12]byte, src netip.AddrPort) ([]byte, error) {
+	switch msgType {
+	case DiscoMsgPing:
+		return MarshalDiscoPing(senderPub, sharedKey, txID, Key{}, 0)
+	case DiscoMsgPong:
+		return MarshalDiscoPong(senderPub, sharedKey, txID, src)
+	case DiscoMsgCallMeMaybe:
+		var eps []netip.AddrPort
+		if src.IsValid() {
+			eps = []netip.AddrPort{src}
+		}
+		return MarshalDiscoCallMeMaybe(senderPub, sharedKey, eps)
+	default:
+		return nil, fmt.Errorf("tailscale: unsupported DISCO message type 0x%02x", msgType)
+	}
+}
+
+// UnmarshalDiscoPacket authenticates and decodes an upstream-compatible NaCl-box
+// DISCO packet (Ping, Pong, or CallMeMaybe) (#19967).
 func UnmarshalDiscoPacket(wire []byte, sharedKey Key) (*DiscoPacket, error) {
-	const headerLen = len(DiscoMagic) + 32 + chacha20poly1305.NonceSizeX
-	if !IsDisco(wire) || len(wire) < headerLen+chacha20poly1305.Overhead {
+	const headerLen = len(DiscoMagic) + 32 + discoNonceSize
+	if !IsDisco(wire) || len(wire) < headerLen+box.Overhead {
 		return nil, errors.New("tailscale: invalid DISCO packet header")
+	}
+	if sharedKey.IsZero() {
+		return nil, errors.New("tailscale: zero DISCO shared key")
 	}
 	var sender Key
 	copy(sender[:], wire[len(DiscoMagic):len(DiscoMagic)+32])
-	nonce := wire[len(DiscoMagic)+32 : headerLen]
-	ct := wire[headerLen:]
-	aead, err := chacha20poly1305.NewX(sharedKey[:])
-	if err != nil {
-		return nil, err
-	}
-	plain, err := aead.Open(nil, nonce, ct, sender[:])
-	if err != nil {
-		return nil, fmt.Errorf("tailscale: DISCO auth failed: %w", err)
+	var nonce [discoNonceSize]byte
+	copy(nonce[:], wire[len(DiscoMagic)+32:headerLen])
+	keyArr := [32]byte(sharedKey)
+	defer clear(keyArr[:])
+
+	plain, ok := box.OpenAfterPrecomputation(nil, wire[headerLen:], &nonce, &keyArr)
+	if !ok {
+		return nil, errors.New("tailscale: DISCO NaCl box auth failed")
 	}
 	defer clear(plain)
-	if len(plain) < 32 {
+	if len(plain) < 2 {
 		return nil, errors.New("tailscale: truncated DISCO plaintext")
 	}
-	var txID [12]byte
-	copy(txID[:], plain[2:14])
-	var addr16 [16]byte
-	copy(addr16[:], plain[14:30])
-	port := binary.BigEndian.Uint16(plain[30:32])
-	var ap netip.AddrPort
-	if port != 0 {
-		addr := netip.AddrFrom16(addr16).Unmap()
-		ap = netip.AddrPortFrom(addr, port)
-	}
-	return &DiscoPacket{
+	msgType := plain[0]
+	ver := plain[1]
+	body := plain[2:]
+
+	pkt := &DiscoPacket{
 		SenderKey: sender,
-		Type:      plain[0],
-		Version:   plain[1],
-		TxID:      txID,
-		Src:       ap,
-	}, nil
+		Type:      msgType,
+		Version:   ver,
+	}
+	switch msgType {
+	case DiscoMsgPing:
+		if len(body) < discoPingMinBodyLen {
+			return nil, errors.New("tailscale: truncated DISCO ping")
+		}
+		copy(pkt.TxID[:], body[0:12])
+		copy(pkt.NodeKey[:], body[12:44])
+		pkt.Padding = len(body) - discoPingMinBodyLen
+	case DiscoMsgPong:
+		if len(body) < discoPongBodyLen {
+			return nil, errors.New("tailscale: truncated DISCO pong")
+		}
+		copy(pkt.TxID[:], body[0:12])
+		var addr16 [16]byte
+		copy(addr16[:], body[12:28])
+		port := binary.BigEndian.Uint16(body[28:30])
+		if port != 0 {
+			addr := netip.AddrFrom16(addr16).Unmap()
+			pkt.Src = netip.AddrPortFrom(addr, port)
+		}
+	case DiscoMsgCallMeMaybe:
+		if len(body)%discoEndpointWireLen != 0 {
+			return nil, errors.New("tailscale: malformed DISCO call-me-maybe length")
+		}
+		n := len(body) / discoEndpointWireLen
+		if n > maxDiscoCallMeMaybeEPs {
+			n = maxDiscoCallMeMaybeEPs
+		}
+		if n > 0 {
+			pkt.MyNumber = make([]netip.AddrPort, 0, n)
+			for i := 0; i < n; i++ {
+				off := i * discoEndpointWireLen
+				var addr16 [16]byte
+				copy(addr16[:], body[off:off+16])
+				port := binary.BigEndian.Uint16(body[off+16 : off+18])
+				if port == 0 {
+					continue
+				}
+				addr := netip.AddrFrom16(addr16).Unmap()
+				if addr.IsValid() && !addr.IsUnspecified() {
+					pkt.MyNumber = append(pkt.MyNumber, netip.AddrPortFrom(addr, port))
+				}
+			}
+			if len(pkt.MyNumber) > 0 {
+				pkt.Src = pkt.MyNumber[0]
+			}
+		}
+	default:
+		return nil, fmt.Errorf("tailscale: unknown DISCO message type 0x%02x", msgType)
+	}
+	return pkt, nil
 }
 
 // BuildSTUNBindingRequest creates a minimal 20-byte RFC 5389 STUN Binding Request.

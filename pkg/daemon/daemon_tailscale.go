@@ -168,9 +168,22 @@ func (d *Daemon) reconcileTailscale(ctx context.Context, cfg *config.Config) {
 		ctrl := d.tailscale
 		d.tailscaleMu.Unlock()
 		if ctrl != nil {
-			_ = ctrl.Stop(ctx)
+			if err := ctrl.Stop(ctx); err != nil {
+				slog.Warn("tailscale stop incomplete; scheduling release retry",
+					"err", tailscale.SanitizeError(err.Error()))
+				if ctrl.HasPendingRelease() {
+					d.ensureTailscaleStandbyCleanupLoopLocked(ctrl)
+				}
+			}
 		}
 		return
+	}
+
+	// #19970: provision the logical Tailscale TUN netdev (default ts0) before
+	// reconciling routes and dataplane claims so clean hosts work from config alone.
+	if _, err := ensureTailscaleLogicalLink(tc, activeTailscaleLinkOps()); err != nil {
+		slog.Warn("tailscale logical interface provisioning failed",
+			"interface", tc.Interface, "err", tailscale.SanitizeError(err.Error()))
 	}
 
 	transport := d.getOrCreateTailscaleTransport()
@@ -178,7 +191,6 @@ func (d *Daemon) reconcileTailscale(ctx context.Context, cfg *config.Config) {
 	if d.tailscale == nil {
 		d.tailscale = tailscale.NewController(
 			tailscale.WithRouteManager(&daemonTailscaleRouteManager{daemon: d}),
-			tailscale.WithPolicyChecker(&daemonTailscalePolicyChecker{daemon: d}),
 			tailscale.WithDiscoSender(transport.Send),
 		)
 	}
@@ -206,7 +218,7 @@ func (d *Daemon) reconcileTailscale(ctx context.Context, cfg *config.Config) {
 	}
 	if haActive {
 		d.ensureTailscaleLoopLocked(ctrl)
-	} else if ctrl.HasPendingStandbyCleanup() {
+	} else if ctrl.HasPendingStandbyCleanup() || ctrl.HasPendingRelease() {
 		d.ensureTailscaleStandbyCleanupLoopLocked(ctrl)
 	} else {
 		d.stopTailscaleLoopLocked()
@@ -426,6 +438,9 @@ func (d *Daemon) ensureTailscaleLoopLocked(ctrl *tailscale.Controller) {
 				pubCtx, pubCancel := context.WithTimeout(loopCtx, 3*time.Second)
 				_ = ctrl.RepublishEndpointsIfChanged(pubCtx)
 				pubCancel()
+				if ctrl.NeedsActiveReconcile() && retryCh == nil {
+					armRetry(retryDelay)
+				}
 				// Throttle idle punt polling to 1/s on the shared helper socket (#19620),
 				// snapping back to active cadence immediately whenever frames are drained.
 				if tailscalePuntPollInterval >= 100*time.Millisecond && tailscaleIdlePuntPollInterval > tailscalePuntPollInterval {
@@ -445,6 +460,9 @@ func (d *Daemon) ensureTailscaleLoopLocked(ctrl *tailscale.Controller) {
 					_ = ctrl.SyncMap(syncCtx)
 					syncCancel()
 				}
+				if ctrl.NeedsActiveReconcile() && retryCh == nil {
+					armRetry(retryDelay)
+				}
 			case <-mapTicker.C:
 				if ctrl.NeedsActiveReconcile() {
 					if retryCh == nil {
@@ -456,6 +474,9 @@ func (d *Daemon) ensureTailscaleLoopLocked(ctrl *tailscale.Controller) {
 				_ = ctrl.RepublishEndpointsIfChanged(syncCtx)
 				_ = ctrl.SyncMap(syncCtx)
 				syncCancel()
+				if ctrl.NeedsActiveReconcile() && retryCh == nil {
+					armRetry(retryDelay)
+				}
 			}
 		}
 	}()
@@ -505,13 +526,23 @@ func (d *Daemon) ensureTailscaleStandbyCleanupLoopLocked(ctrl *tailscale.Control
 			case <-loopCtx.Done():
 				return
 			case <-timer.C:
-				if !ctrl.HasPendingStandbyCleanup() {
+				hasStandby := ctrl.HasPendingStandbyCleanup()
+				hasRelease := ctrl.HasPendingRelease()
+				if !hasStandby && !hasRelease {
 					return
 				}
 				retryCtx, retryCancel := context.WithTimeout(loopCtx, 5*time.Second)
-				err := ctrl.RetryPendingStandbyCleanup(retryCtx)
+				var err error
+				if hasStandby {
+					err = ctrl.RetryPendingStandbyCleanup(retryCtx)
+				}
+				if hasRelease {
+					if rErr := ctrl.RetryPendingRelease(retryCtx); rErr != nil {
+						err = errors.Join(err, rErr)
+					}
+				}
 				retryCancel()
-				if err == nil || !ctrl.HasPendingStandbyCleanup() {
+				if err == nil || (!ctrl.HasPendingStandbyCleanup() && !ctrl.HasPendingRelease()) {
 					return
 				}
 				delay *= 2
@@ -669,128 +700,4 @@ func (rm *daemonTailscaleRouteManager) SyncTailscaleRoutes(iface, routingInstanc
 		"routing_instance", routingInstance,
 		"prefix_count", len(prefixes))
 	return nil
-}
-
-// daemonTailscalePolicyChecker evaluates configured security policies for
-// Tailscale zone transit including source/destination address-book prefix
-// matching (fail-closed unless permitted by a matching zone-pair policy or
-// security.policies.default-policy permit-all).
-type daemonTailscalePolicyChecker struct {
-	daemon *Daemon
-}
-
-func (pc *daemonTailscalePolicyChecker) AllowZoneTransit(fromZone, toZone string, src, dst netip.Addr) bool {
-	if pc == nil || pc.daemon == nil || pc.daemon.store == nil || !src.IsValid() || !dst.IsValid() {
-		return false
-	}
-	cfg := pc.daemon.store.ActiveConfig()
-	if cfg == nil {
-		return false
-	}
-	for _, zp := range cfg.Security.Policies {
-		if zp == nil || zp.FromZone != fromZone || zp.ToZone != toZone {
-			continue
-		}
-		for _, p := range zp.Policies {
-			if p == nil {
-				continue
-			}
-			srcMatch := policyAddrListMatches(cfg, fromZone, p.Match.SourceAddresses, src)
-			if p.Match.SourceAddressExcluded {
-				srcMatch = !srcMatch
-			}
-			if !srcMatch {
-				continue
-			}
-			dstMatch := policyAddrListMatches(cfg, toZone, p.Match.DestinationAddresses, dst)
-			if p.Match.DestinationAddressExcluded {
-				dstMatch = !dstMatch
-			}
-			if !dstMatch {
-				continue
-			}
-			switch p.Action {
-			case config.PolicyPermit:
-				return true
-			case config.PolicyDeny, config.PolicyReject:
-				return false
-			}
-		}
-	}
-	return cfg.Security.DefaultPolicy == config.PolicyPermit
-}
-
-func policyAddrListMatches(cfg *config.Config, zone string, names []string, ip netip.Addr) bool {
-	if len(names) == 0 {
-		return false
-	}
-	var zoneBook *config.AddressBook
-	if cfg.Security.Zones != nil {
-		if z := cfg.Security.Zones[zone]; z != nil {
-			zoneBook = z.AddressBook
-		}
-	}
-	globalBook := cfg.Security.AddressBook
-	for _, raw := range names {
-		name := strings.TrimSpace(raw)
-		if name == "" {
-			continue
-		}
-		switch strings.ToLower(name) {
-		case "any":
-			return true
-		case "any-ipv4":
-			if ip.Is4() {
-				return true
-			}
-			continue
-		case "any-ipv6":
-			if ip.Is6() {
-				return true
-			}
-			continue
-		}
-		if pfx, err := netip.ParsePrefix(name); err == nil {
-			if pfx.Contains(ip) {
-				return true
-			}
-			continue
-		}
-		if zoneBook != nil && addressBookEntryMatches(zoneBook, name, ip, make(map[string]bool)) {
-			return true
-		}
-		if globalBook != nil && addressBookEntryMatches(globalBook, name, ip, make(map[string]bool)) {
-			return true
-		}
-	}
-	return false
-}
-
-func addressBookEntryMatches(book *config.AddressBook, name string, ip netip.Addr, visited map[string]bool) bool {
-	if book == nil || visited[name] {
-		return false
-	}
-	visited[name] = true
-	if book.Addresses != nil {
-		if addr := book.Addresses[name]; addr != nil {
-			if pfx, err := netip.ParsePrefix(strings.TrimSpace(addr.Value)); err == nil && pfx.Contains(ip) {
-				return true
-			}
-		}
-	}
-	if book.AddressSets != nil {
-		if set := book.AddressSets[name]; set != nil {
-			for _, member := range set.Addresses {
-				if addressBookEntryMatches(book, member, ip, visited) {
-					return true
-				}
-			}
-			for _, sub := range set.AddressSets {
-				if addressBookEntryMatches(book, sub, ip, visited) {
-					return true
-				}
-			}
-		}
-	}
-	return false
 }

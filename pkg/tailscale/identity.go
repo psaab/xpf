@@ -346,6 +346,78 @@ func writeFileAtomicNoFollow(dir, target string, data []byte) error {
 	return nil
 }
 
+// checkStandbyTakeoverReadiness validates local identity and auth-key takeover
+// prerequisites in strict read-only mode on an HA standby node (#20175).
+// It NEVER creates directories, NEVER writes node-identity.json, and NEVER
+// logs in to the coordination server.
+//
+// HA identity contract: each cluster member keeps its own per-node identity in
+// its local state-dir (independent subnet router failover). Standby readiness
+// verifies that if an identity file exists it is intact and safely permissioned,
+// and that the configured auth-key-file (or inline auth-key when no persisted
+// identity exists yet) is readable before RG promotion occurs.
+func checkStandbyTakeoverReadiness(cfg *config.TailscaleConfig) error {
+	if cfg == nil {
+		return nil
+	}
+	hasPersistedIdentity := false
+	if !cfg.Ephemeral && cfg.StateDir != "" {
+		if err := validateStateDir(cfg.StateDir); err != nil {
+			return err
+		}
+		statePath := filepath.Join(cfg.StateDir, "node-identity.json")
+		fi, statErr := os.Lstat(statePath)
+		if statErr != nil {
+			if !errors.Is(statErr, os.ErrNotExist) {
+				return fmt.Errorf("tailscale standby state-dir stat %q: %w", statePath, statErr)
+			}
+		} else {
+			if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+				return fmt.Errorf("tailscale standby state-dir: %q must be a regular non-symlink file", statePath)
+			}
+			if fi.Mode().Perm()&0o077 != 0 {
+				return fmt.Errorf("tailscale standby state-dir: %q permissions %04o are too permissive (require <= 0600)", statePath, fi.Mode().Perm())
+			}
+			raw, readErr := readRegularFileBounded(statePath, maxIdentityFileBytes)
+			if readErr != nil {
+				return fmt.Errorf("tailscale standby state-dir read %q: %w", statePath, readErr)
+			}
+			defer clear(raw)
+			var wire persistedIdentity
+			if err := json.Unmarshal(raw, &wire); err != nil {
+				return fmt.Errorf("tailscale standby corrupt identity %q: %w", statePath, err)
+			}
+			np, err1 := ParseKeyHex(wire.NodePrivHex)
+			dp, err2 := ParseKeyHex(wire.DiscoPrivHex)
+			np.Zero()
+			dp.Zero()
+			if err1 != nil || err2 != nil || strings.TrimSpace(wire.NodePrivHex) == "" || strings.TrimSpace(wire.DiscoPrivHex) == "" {
+				return fmt.Errorf("tailscale standby invalid keys in %q", statePath)
+			}
+			if strings.TrimSpace(wire.MachinePrivHex) != "" {
+				mp, err3 := ParseKeyHex(wire.MachinePrivHex)
+				mp.Zero()
+				if err3 != nil {
+					return fmt.Errorf("tailscale standby invalid machine key in %q", statePath)
+				}
+			}
+			hasPersistedIdentity = true
+		}
+	}
+
+	authKey, err := resolveAuthKey(cfg)
+	if err != nil {
+		return err
+	}
+	if cfg.AuthKeyFile != "" && authKey == "" {
+		return fmt.Errorf("tailscale auth-key-file %q is empty", cfg.AuthKeyFile)
+	}
+	if !hasPersistedIdentity && authKey == "" && cfg.Ephemeral {
+		return errors.New("tailscale standby ephemeral node requires a readable auth-key or auth-key-file for takeover")
+	}
+	return nil
+}
+
 // resolveAuthKey loads the auth key from AuthKeyFile (rejecting symlinks,
 // non-regular files like FIFOs/devices, overly permissive modes > 0600, and
 // oversized files > 4 KiB) or falls back to inline AuthKey.

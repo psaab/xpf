@@ -43,11 +43,12 @@ type AutoControlClient struct {
 	baseURL string
 	opts    []TS2021Option
 
-	mu       sync.Mutex
-	protocol string // "", "auto", "ts2021", "http"
-	resolved ControlClient
-	ts2021   *TS2021ControlClient
-	httpLab  *HTTPControlClient
+	mu            sync.Mutex
+	protocol      string // "", "auto", "ts2021", "http"
+	resolved      ControlClient
+	httpConfirmed bool
+	ts2021        *TS2021ControlClient
+	httpLab       *HTTPControlClient
 
 	machinePriv Key
 	machinePub  Key
@@ -99,6 +100,7 @@ func (c *AutoControlClient) SetProtocol(proto string) {
 		}
 		c.protocol = norm
 		c.resolved = nil
+		c.httpConfirmed = false
 	}
 	c.mu.Unlock()
 	if stopTS != nil {
@@ -270,6 +272,7 @@ func (c *AutoControlClient) resolve(ctx context.Context) (ControlClient, error) 
 		c.mu.Lock()
 		if c.resolved == nil {
 			c.resolved = c.ensureHTTPLocked()
+			c.httpConfirmed = false
 		}
 		r := c.resolved
 		c.mu.Unlock()
@@ -295,7 +298,24 @@ func (c *AutoControlClient) Register(ctx context.Context, req RegisterRequest) (
 	if err != nil {
 		return nil, err
 	}
-	return cli.Register(ctx, req)
+	resp, err := cli.Register(ctx, req)
+	if err != nil {
+		// #20217: if auto-mode fell back to the legacy lab HTTP client after a
+		// transient 404/405/501 on /key and lab registration fails before HTTP
+		// was ever confirmed, clear the latch so the next retry re-probes /key.
+		c.mu.Lock()
+		if c.protocol == "auto" && c.resolved == c.httpLab && !c.httpConfirmed {
+			c.resolved = nil
+		}
+		c.mu.Unlock()
+		return nil, err
+	}
+	c.mu.Lock()
+	if c.resolved == c.httpLab {
+		c.httpConfirmed = true
+	}
+	c.mu.Unlock()
+	return resp, nil
 }
 
 func (c *AutoControlClient) FetchMap(ctx context.Context, pubKeyHex string) (*MapResponse, error) {
