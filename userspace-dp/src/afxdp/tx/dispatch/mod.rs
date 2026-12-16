@@ -1744,14 +1744,24 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                 forwarding_active_rgs,
             )
         {
-            if matches!(&request.frame, PendingForwardFrame::Live) {
-                recycle_ingress_source_frame(
-                    ingress_binding,
-                    source_offset,
-                    source_is_tx_pool,
-                    now_ns,
-                );
+            // #19996: EVERY PendingForwardRequest holds a live ingress UMEM
+            // descriptor at `source_offset` regardless of `PendingForwardFrame`
+            // variant (`Live`, `Owned`, `Prebuilt`, `PrebuiltTransit`), matching
+            // the sibling BVI interceptor (`l2_bridge.rs`). Recycle any pooled
+            // prebuilt buffer and return `source_offset` origin-aware (#19995).
+            match &mut request.frame {
+                PendingForwardFrame::Prebuilt(buf)
+                | PendingForwardFrame::PrebuiltTransit { frame: buf, .. } => {
+                    crate::afxdp::cos::redirect_pool::recycle(core::mem::take(buf));
+                }
+                PendingForwardFrame::Live | PendingForwardFrame::Owned(_) => {}
             }
+            recycle_ingress_source_frame(
+                ingress_binding,
+                source_offset,
+                source_is_tx_pool,
+                now_ns,
+            );
             continue;
         }
         // #hb166 T-7: the deferred CoS-TX-selection resolution that used to

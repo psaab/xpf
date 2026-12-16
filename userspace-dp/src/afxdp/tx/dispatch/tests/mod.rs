@@ -125,3 +125,5 @@ mod tunnel_dscp_rewrite_19326;
 mod cache_hit_pending_gate_20429;
 #[path = "lt_umem_conservation_19995.rs"]
 mod lt_umem_conservation_19995;
+#[path = "lt_intercept_recycle_19996.rs"]
+mod lt_intercept_recycle_19996;

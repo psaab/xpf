@@ -209,7 +209,13 @@ pub(in crate::afxdp) fn try_intercept_pending_loopback_forward(
     {
         return false;
     }
-    let current_hops = loopback_hops_from_meta_flags(request.meta.meta_flags);
+    let extra_hops = match &request.frame {
+        PendingForwardFrame::PrebuiltTransit { ingress_meta, .. } => {
+            loopback_hops_from_meta_flags(ingress_meta.meta_flags)
+        }
+        _ => 0,
+    };
+    let current_hops = loopback_hops_from_meta_flags(request.meta.meta_flags).max(extra_hops);
     let live_area = UmemAreaHandle::from_umem(&ingress_binding.umem);
     let src_frame: Option<&[u8]> = match &request.frame {
         PendingForwardFrame::Live => live_area
