@@ -653,6 +653,123 @@ a6_hi_rc=0
 bash "$SCRIPT_DIR/wire-hostinbound-deny.sh" --selftest >/dev/null 2>&1 || a6_hi_rc=$?
 cell 0 "wire-hostinbound-deny.sh --selftest passes (#19431)" "$a6_hi_rc"
 
+# #20595: SENT parsers and B3/B4 evaluators shared by Part A regression cells
+# and Part B live netns cells so B3/B4 never discard prober status/output or
+# hard-code literal offered counts.
+wire_hermetic_sent() {
+	local pp pc
+	pp=$(sed -E 's/.*probe=([0-9]+).*/\1/;t;d' <<<"$1")
+	pc=$(sed -E 's/.*control=([0-9]+).*/\1/;t;d' <<<"$1")
+	[[ "$pp" =~ ^[0-9]+$ && "$pc" =~ ^[0-9]+$ ]] || { printf '0'; return 0; }
+	printf '%s' "$((10#$pp + 10#$pc))"
+}
+
+wire_hermetic_leg_sent() { # <legs|tcplegs> <port> <prober-output>
+	local kind="$1" port="$2" text="$3" v
+	v="$(awk -v kind="$kind" -v port="$port" '
+		$1 == "SENT" && index($2, kind "=") == 1 {
+			payload = substr($2, length(kind) + 2)
+			n = split(payload, pairs, ",")
+			for (i = 1; i <= n; i++) {
+				if (split(pairs[i], kv, "=") == 2 && kv[1] == port && kv[2] ~ /^[0-9]+$/) {
+					sum += kv[2]
+					found = 1
+				}
+			}
+		}
+		END { if (found) print sum; else print 0 }
+	' <<<"$text" 2>/dev/null || echo 0)"
+	[[ "$v" =~ ^[0-9]+$ ]] || v=0
+	printf '%s' "$v"
+}
+
+wire_hermetic_eval_b3() { # <prober_rc> <prober_out> <rf> <cobs> <ck> <ca> <ra> <cb2> <rb>
+	local prc="$1" pout="$2" rf="$3" cobs="$4" ck="$5" ca="$6" ra="$7" cb2="$8" rb="$9"
+	local o22 o443 o830
+	o22="$(wire_hermetic_leg_sent tcplegs 22 "$pout")"
+	o443="$(wire_hermetic_leg_sent tcplegs 443 "$pout")"
+	o830="$(wire_hermetic_leg_sent tcplegs 830 "$pout")"
+	if [[ "$prc" != "0" ]] && [[ "$rf" == "0" ]]; then
+		printf 'WIRE_GATE wire_hostinbound_deny VOID reason=prober-error reply_frames=0 control_offered=%s control_observed=%s cksum_bad=%s leg22_offered=%s leg443_offered=%s\n' \
+			"$o830" "$cobs" "$ck" "$o22" "$o443"
+		return 2
+	fi
+	wire_hostinbound_verdict "$rf" "$o830" "$cobs" "$ck" 2 "$o22" "$ca" "$ra" "$o443" "$cb2" "$rb"
+}
+
+wire_hermetic_eval_b4() { # <prober_rc> <prober_out> <t80b> <t88b> <u53b> <u35b> <ck>
+	local prc="$1" pout="$2" t80b="$3" t88b="$4" u53b="$5" u35b="$6" ck="$7"
+	local t80o t88o u53o u35o
+	t80o="$(wire_hermetic_leg_sent tcplegs 80 "$pout")"
+	t88o="$(wire_hermetic_leg_sent tcplegs 8080 "$pout")"
+	u53o="$(wire_hermetic_leg_sent legs 53 "$pout")"
+	u35o="$(wire_hermetic_leg_sent legs 5353 "$pout")"
+	if [[ "$prc" != "0" ]] && [[ "$t88b" == "0" && "$u35b" == "0" ]]; then
+		printf 'WIRE_GATE wire_appmatch_twins VOID reason=prober-error tcp80_offered=%s tcp80_observed=%s tcp8080_offered=%s tcp8080_observed=%s udp53_offered=%s udp53_observed=%s udp5353_offered=%s udp5353_observed=%s deny_leaked=0 permit_missing=0 cksum_bad=%s\n' \
+			"$t80o" "$t80b" "$t88o" "$t88b" "$u53o" "$u53b" "$u35o" "$u35b" "$ck"
+		return 2
+	fi
+	wire_twins_verdict "$t80o" "$t80b" "$t88o" "$t88b" "$u53o" "$u53b" "$u35o" "$u35b" "$ck"
+}
+
+echo "=== A9: B3/B4 SENT leg-mode parsing & skipped-deny-leg refusal (#20595) ==="
+cell 1500 "leg parser sums bracketed UDP/53 legs without matching 5353" \
+	"$(wire_hermetic_leg_sent legs 53 "SENT legs=53=750,5353=1000,53=750")"
+cell 1000 "leg parser extracts exact UDP/5353 offered count" \
+	"$(wire_hermetic_leg_sent legs 5353 "SENT legs=53=750,5353=1000,53=750")"
+cell 0 "leg parser fails closed to 0 when deny leg 5353 is omitted" \
+	"$(wire_hermetic_leg_sent legs 5353 "SENT legs=53=1500")"
+cell 1500 "tcpleg parser extracts exact TCP/80 count without matching 8080" \
+	"$(wire_hermetic_leg_sent tcplegs 80 "SENT tcplegs=80=1500,8080=1000")"
+cell 0 "tcpleg parser fails closed to 0 when deny leg 22 is omitted" \
+	"$(wire_hermetic_leg_sent tcplegs 22 "SENT tcplegs=443=1000,830=1500")"
+
+b3_full=$'SENT tcplegs=22=1000,443=1000,830=1500\n'
+out="$(wire_hermetic_eval_b3 0 "$b3_full" 0 1400 0 0 0 0 0)"; rc=$?
+cell PASS "B3 complete SENT tcplegs with live control -> PASS" "$(awk '{print $3}' <<<"$out")"
+cell 0 "…and B3 complete rc is 0" "$rc"
+
+b3_skip_deny=$'SENT tcplegs=443=1000,830=1500\n'
+out="$(wire_hermetic_eval_b3 0 "$b3_skip_deny" 0 1400 0 0 0 0 0)"; rc=$?
+cell VOID "B3 skipped deny leg 22 with live control 830 -> VOID, never PASS (#20595)" "$(awk '{print $3}' <<<"$out")"
+cell 2 "…and B3 skipped deny leg rc is 2" "$rc"
+
+b3_short_deny=$'SENT tcplegs=22=1000,443=500,830=1500\n'
+out="$(wire_hermetic_eval_b3 0 "$b3_short_deny" 0 1400 0 0 0 0 0)"; rc=$?
+cell VOID "B3 short deny leg 443 -> VOID under-sampled (#20595)" "$(awk '{print $3}' <<<"$out")"
+cell 2 "…and B3 short deny leg rc is 2" "$rc"
+
+out="$(wire_hermetic_eval_b3 1 "$b3_full" 0 1400 0 0 0 0 0)"; rc=$?
+cell VOID "B3 non-zero prober exit -> VOID prober-error (#20595)" "$(awk '{print $3}' <<<"$out")"
+cell 2 "…and B3 prober-error rc is 2" "$rc"
+
+b4_full=$'SENT tcplegs=80=1500,8080=1000\nSENT legs=53=750,5353=1000,53=750\n'
+out="$(wire_hermetic_eval_b4 0 "$b4_full" 1400 0 1350 0 0)"; rc=$?
+cell PASS "B4 complete SENT tcplegs+legs -> PASS" "$(awk '{print $3}' <<<"$out")"
+cell 0 "…and B4 complete rc is 0" "$rc"
+
+b4_skip_5353=$'SENT tcplegs=80=1500,8080=1000\nSENT legs=53=1500\n'
+out="$(wire_hermetic_eval_b4 0 "$b4_skip_5353" 1400 0 1350 0 0)"; rc=$?
+cell VOID "B4 skipped final UDP/5353 deny leg with live permits -> VOID, never PASS (#20595)" "$(awk '{print $3}' <<<"$out")"
+cell 2 "…and B4 skipped UDP/5353 rc is 2" "$rc"
+
+b4_short_8080=$'SENT tcplegs=80=1500,8080=400\nSENT legs=53=1500,5353=1000\n'
+out="$(wire_hermetic_eval_b4 0 "$b4_short_8080" 1400 0 1350 0 0)"; rc=$?
+cell VOID "B4 short TCP/8080 deny leg -> VOID under-sampled (#20595)" "$(awk '{print $3}' <<<"$out")"
+cell 2 "…and B4 short TCP/8080 rc is 2" "$rc"
+
+out="$(wire_hermetic_eval_b4 1 "$b4_full" 1400 0 1350 0 0)"; rc=$?
+cell VOID "B4 non-zero prober exit -> VOID prober-error (#20595)" "$(awk '{print $3}' <<<"$out")"
+cell 2 "…and B4 prober-error rc is 2" "$rc"
+
+if ! awk '/^# ── Part B:/,0' "$0" | grep -Eq 'wire_hostinbound_verdict "\$rf" 1500|wire_twins_verdict 1500'; then
+	PASS=$((PASS + 1))
+	echo "  PASS  B3/B4 do not pass literal offered counts into verdicts (#20595)"
+else
+	FAIL=$((FAIL + 1))
+	echo "  FAIL  B3/B4 still pass literal offered counts into verdicts (#20595)" >&2
+fi
+
 echo "  wire-gate-hermetic selftest part A: $PASS passed, $FAIL failed, $SKIP skipped"
 
 # ── Part B: live netns pipeline (privileged) ───────────────────────────
@@ -733,16 +850,6 @@ else
 		wait "$B_CAP_PID" 2>/dev/null || true
 		sleep 1
 	}
-	# wire_hermetic_sent <run-output> — offered sum of ONE probe/control-mode
-	# SENT line. The gate sends each leg as one run with --probe-port and
-	# --control-port set to the SAME port (the #9531 invocation shape), so the
-	# offered count for the leg is probe+control from that line.
-	wire_hermetic_sent() {
-		local pp pc
-		pp=$(sed -E 's/.*probe=([0-9]+).*/\1/;t;d' <<<"$1")
-		pc=$(sed -E 's/.*control=([0-9]+).*/\1/;t;d' <<<"$1")
-		printf '%s' "$((10#$pp + 10#$pc))"
-	}
 
 	if ! wire_hermetic_netns; then
 		echo "  FAIL  netns topology could not be created"
@@ -792,7 +899,8 @@ else
 		ip netns exec wghB sh -c "nohup python3 $ACCEPT --port 830 --duration 120 >/dev/null 2>&1 &"
 		sleep 2
 		wire_hermetic_cap wghA wghA0 hi.pass -nn -tt -vv -s 0 -- host 10.9.1.2 and '(' tcp port 22 or tcp port 443 or tcp port 830 ')'
-		ip netns exec wghA python3 "$PROBE" --dst 10.9.1.2 --tcp-timeout 0.2 --tcp-leg 22:1000 --tcp-leg 443:1000 --tcp-leg 830:1500 >/dev/null 2>&1
+		b3_rc=0
+		b3_out="$(ip netns exec wghA python3 "$PROBE" --dst 10.9.1.2 --tcp-timeout 0.2 --tcp-leg 22:1000 --tcp-leg 443:1000 --tcp-leg 830:1500 2>/dev/null)" || b3_rc=$?
 		wire_hermetic_capend wghA wghA0
 		wire_hermetic_nodrop
 		ca=$(wire_count_flag_replies "$B_DIR/hi.pass" 22 'S\.'); ra=$(wire_count_flag_replies "$B_DIR/hi.pass" 22 'R')
@@ -801,8 +909,8 @@ else
 		ck=$(wire_count_bad_cksum "$B_DIR/hi.pass" 'tcp|ip')
 		rf=$((ca + ra + cb2 + rb))
 		cobs=$((cc + rc2))
-		echo "  B3 replies 22=$ca/$ra 443=$cb2/$rb 830=$cc/$rc2 cksum=$ck"
-		out="$(wire_hostinbound_verdict "$rf" 1500 "$cobs" "$ck" 2 1000 "$ca" "$ra" 1000 "$cb2" "$rb")"
+		echo "  B3 prober_rc=$b3_rc sent=($(tr '\n' ' ' <<<"$b3_out")) replies 22=$ca/$ra 443=$cb2/$rb 830=$cc/$rc2 cksum=$ck"
+		out="$(wire_hermetic_eval_b3 "$b3_rc" "$b3_out" "$rf" "$cobs" "$ck" "$ca" "$ra" "$cb2" "$rb")"
 		rc=$?
 		cell PASS "live deny direction: zero probe replies, netconf control at floor -> PASS" "$(awk '{print $3}' <<<"$out")"
 		cell 0 "…and its rc is 0" "$rc"
@@ -814,7 +922,8 @@ else
 		ip netns exec wghB sh -c "nohup python3 $ACCEPT --port 80 --duration 120 >/dev/null 2>&1 &"
 		sleep 2
 		wire_hermetic_cap wghB wghB0 tw.pass -n -vv -- '(' tcp or udp ')' and dst host 10.9.1.2 and '(' dst port 80 or dst port 8080 or dst port 53 or dst port 5353 ')'
-		ip netns exec wghA python3 "$PROBE" --dst 10.9.1.2 --tcp-timeout 0.2 --tcp-leg 80:1500 --tcp-leg 8080:1000 --leg 53:1500 --leg 5353:1000 --rate 200 >/dev/null 2>&1
+		b4_rc=0
+		b4_out="$(ip netns exec wghA python3 "$PROBE" --dst 10.9.1.2 --tcp-timeout 0.2 --tcp-leg 80:1500 --tcp-leg 8080:1000 --leg 53:750 --leg 5353:1000 --leg 53:750 --rate 200 2>/dev/null)" || b4_rc=$?
 		wire_hermetic_capend wghB wghB0
 		wire_hermetic_teardown
 		t80b=$(wire_count_dst_frames "$B_DIR/tw.pass" 80)
@@ -822,8 +931,8 @@ else
 		u53b=$(wire_count_dst_frames "$B_DIR/tw.pass" 53)
 		u35b=$(wire_count_dst_frames "$B_DIR/tw.pass" 5353)
 		ck=$(wire_count_bad_cksum "$B_DIR/tw.pass" 'udp|ip|tcp')
-		echo "  B4 observed 80=$t80b 8080=$t88b 53=$u53b 5353=$u35b cksum=$ck"
-		out="$(wire_twins_verdict 1500 "$t80b" 1000 "$t88b" 1500 "$u53b" 1000 "$u35b" "$ck")"
+		echo "  B4 prober_rc=$b4_rc sent=($(tr '\n' ' ' <<<"$b4_out")) observed 80=$t80b 8080=$t88b 53=$u53b 5353=$u35b cksum=$ck"
+		out="$(wire_hermetic_eval_b4 "$b4_rc" "$b4_out" "$t80b" "$t88b" "$u53b" "$u35b" "$ck")"
 		rc=$?
 		cell PASS "live twins direction: permit twins emerge, deny twins zero -> PASS" "$(awk '{print $3}' <<<"$out")"
 		cell 0 "…and its rc is 0" "$rc"
