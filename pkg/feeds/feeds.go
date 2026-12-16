@@ -228,6 +228,8 @@ type feedState struct {
 	// the installed snapshot reviewed against the delta; the candidate old
 	// count may be the epoch high-water count instead.
 	shrinkRefused           bool
+	lastFailureClass        feedFailureClass
+	lastRetryAfter          time.Duration
 	shrinkRefusalCount      uint64
 	shrinkRefusalID         uint64
 	shrinkCandidateHash     [32]byte
@@ -1144,18 +1146,6 @@ type FeedInfo struct {
 	ShrinkGuardMinDrop          int
 }
 
-// needsFirstFetchRetry reports whether fs is still the live producer for its
-// feed name and has never installed a snapshot (excluding feeds whose snapshot
-// was dropped by an explicit hold-interval expiry). While true, refreshLoop
-// retries with bounded exponential backoff instead of waiting a full
-// update-interval (#19281).
-func (m *Manager) needsFirstFetchRetry(fs *feedState) bool {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	cur, ok := m.feeds[fs.name]
-	return ok && cur == fs && !fs.hasSnapshot && !fs.holdDropped
-}
-
 // firstFetchRetryBounds returns the effective (initial, max) backoff delays
 // for a feed with the given steady-state update interval, capping both at
 // interval when interval is shorter than the configured backoff bounds.
@@ -1264,17 +1254,24 @@ func (m *Manager) refreshLoop(ctx context.Context, fs *feedState, interval time.
 	// update-interval (default 3600s). Keeping the steady-state ticker stopped
 	// during first-fetch retry prevents double-fetches when interval is small
 	// and starts a clean full interval after the first snapshot installs.
+	var loggedSteadyDefer bool
 	scheduleNextFetch := func() {
 		if ctx.Err() != nil {
 			stopTicker()
 			stopRetryTimer()
 			return
 		}
-		if m.needsFirstFetchRetry(fs) {
+		mode, retryAfter, class := m.firstFetchRetryDecision(fs)
+		if mode != firstFetchModeSteady {
+			loggedSteadyDefer = false
 			stopTicker()
-			initial, maxDelay := m.firstFetchRetryBounds(interval)
 			firstAttempt := retryDelay == 0
+			initial, maxDelay := m.firstFetchRetryBounds(interval)
 			retryDelay = nextFirstFetchRetryDelay(retryDelay, initial, maxDelay)
+			nextDelay := retryDelay
+			if mode == firstFetchModeBackoffWithFloor && retryAfter > nextDelay {
+				nextDelay = retryAfter
+			}
 			if retryTimer != nil && !retryTimer.Stop() {
 				select {
 				case <-retryTimer.C:
@@ -1282,27 +1279,32 @@ func (m *Manager) refreshLoop(ctx context.Context, fs *feedState, interval time.
 				}
 			}
 			if retryTimer == nil {
-				retryTimer = time.NewTimer(retryDelay)
+				retryTimer = time.NewTimer(nextDelay)
 			} else {
-				retryTimer.Reset(retryDelay)
+				retryTimer.Reset(nextDelay)
 			}
 			retryCh = retryTimer.C
 			if firstAttempt {
-				slog.Warn("dynamic-address: initial feed fetch failed — scheduling exponential backoff retry",
-					"name", fs.name, "retry_in", retryDelay, "max_backoff", maxDelay)
+				slog.Warn("dynamic-address: initial feed fetch failed — scheduling retry",
+					"name", fs.name, "failure_class", class.String(), "retry_in", nextDelay)
 			} else {
 				slog.Debug("dynamic-address: initial feed fetch still pending — scheduling retry",
-					"name", fs.name, "retry_in", retryDelay)
+					"name", fs.name, "failure_class", class.String(), "retry_in", nextDelay)
 			}
 			m.mu.RLock()
 			hook := m.onFirstFetchRetryScheduled
 			m.mu.RUnlock()
 			if hook != nil {
-				hook(fs.name, retryDelay)
+				hook(fs.name, nextDelay)
 			}
 			return
 		}
 		stopRetryTimer()
+		if class != feedFailureNone && !loggedSteadyDefer {
+			loggedSteadyDefer = true
+			slog.Warn("dynamic-address: initial feed fetch deferred to steady-state update-interval",
+				"name", fs.name, "failure_class", class.String(), "update_interval", interval)
+		}
 		if ticker == nil && interval > 0 {
 			ticker = time.NewTicker(interval)
 			tickerCh = ticker.C
@@ -1930,6 +1932,8 @@ func (m *Manager) commitSnapshotLocked(fs *feedState, res fetchResult, priorHigh
 	fs.lastFetch = now
 	fs.lastSuccess = now
 	fs.lastError = ""
+	fs.lastFailureClass = feedFailureNone
+	fs.lastRetryAfter = 0
 	fs.staleSince = time.Time{}
 	fs.invalidLines = res.invalidLines
 	fs.invalidDigest = res.invalidDigest
@@ -2128,6 +2132,7 @@ func (m *Manager) recordFailureLocked(fs *feedState, ferr error) feedFailureTran
 	}
 	now := m.now()
 	fs.lastError = redactFeedURLInError9164(ferr.Error(), fs.url)
+	fs.lastFailureClass, fs.lastRetryAfter = classifyFeedFailure(ferr)
 	transition := feedFailureTransition{
 		current:      true,
 		lastError:    fs.lastError,

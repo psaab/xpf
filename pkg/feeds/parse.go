@@ -295,7 +295,7 @@ func parseFeed(r io.Reader) (fetchResult, error) {
 		// so the slice memory stays bounded during the loop and a huge feed is
 		// rejected rather than truncated-and-installed (#3934).
 		if len(prefixes) > maxFeedPrefixes {
-			return fetchResult{}, fmt.Errorf("feed exceeds max entry count %d", maxFeedPrefixes)
+			return fetchResult{}, wrapNonTransientError(fmt.Errorf("feed exceeds max entry count %d", maxFeedPrefixes))
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -307,26 +307,26 @@ func parseFeed(r io.Reader) (fetchResult, error) {
 		// Body exceeded the size cap (the LimitReader delivered the extra
 		// sentinel byte). Fail the whole fetch — never install a truncated set,
 		// and keep the last-good snapshot (#3934).
-		return fetchResult{}, fmt.Errorf("feed body exceeds max size %d bytes", maxFeedBodyBytes)
+		return fetchResult{}, wrapNonTransientError(fmt.Errorf("feed body exceeds max size %d bytes", maxFeedBodyBytes))
 	}
 
 	canon := canonicalize(prefixes)
 	if coversWholeAddressSpace(canon) {
-		return fetchResult{}, fmt.Errorf(
-			"feed prefix union covers a whole address space (IPv4 or IPv6); refusing the feed (#10711)")
+		return fetchResult{}, wrapNonTransientError(fmt.Errorf(
+			"feed prefix union covers a whole address space (IPv4 or IPv6); refusing the feed (#10711)"))
 	}
 	if len(canon) == 0 && refusedDefaultRoutes > 0 {
 		// #9248: say WHY, instead of the generic zero-prefix error below.
-		return fetchResult{}, fmt.Errorf("feed contained no usable prefixes: its %d whole-address-space "+
-			"entr(y/ies) (0.0.0.0/0, ::/0 or a mapped equivalent) are refused", refusedDefaultRoutes)
+		return fetchResult{}, wrapNonTransientError(fmt.Errorf("feed contained no usable prefixes: its %d whole-address-space "+
+			"entr(y/ies) (0.0.0.0/0, ::/0 or a mapped equivalent) are refused", refusedDefaultRoutes))
 	}
 	if len(canon) == 0 {
 		// Zero-prefix HTTP-200: suspect. Retain last-good rather than installing
 		// an empty set that would fail-open an enforced denylist.
 		if invalidLines > 0 {
-			return fetchResult{}, fmt.Errorf("feed returned no usable prefixes (%d malformed line(s))", invalidLines)
+			return fetchResult{}, wrapNonTransientError(fmt.Errorf("feed returned no usable prefixes (%d malformed line(s))", invalidLines))
 		}
-		return fetchResult{}, fmt.Errorf("feed returned no usable prefixes")
+		return fetchResult{}, wrapNonTransientError(fmt.Errorf("feed returned no usable prefixes"))
 	}
 
 	return fetchResult{

@@ -336,14 +336,14 @@ func (m *Manager) readFeed(ctx context.Context, fs *feedState) (fetchResult, err
 	defer cancelFetch()
 	req, err := http.NewRequestWithContext(fetchCtx, "GET", fs.url, nil)
 	if err != nil {
-		return fetchResult{}, fmt.Errorf("invalid URL: %w", err)
+		return fetchResult{}, wrapNonTransientError(fmt.Errorf("invalid URL: %w", err))
 	}
 	if req.URL.Hostname() == "" {
-		return fetchResult{}, fmt.Errorf("invalid URL: empty feed destination host")
+		return fetchResult{}, wrapNonTransientError(fmt.Errorf("invalid URL: empty feed destination host"))
 	}
 	port := feedOriginPort(req.URL)
 	if port == "" {
-		return fetchResult{}, fmt.Errorf("invalid URL: unsupported feed destination scheme")
+		return fetchResult{}, wrapNonTransientError(fmt.Errorf("invalid URL: unsupported feed destination scheme"))
 	}
 
 	// Resolve and validate exactly once under the same deadline as the request.
@@ -370,7 +370,12 @@ func (m *Manager) readFeed(ctx context.Context, fs *feedState) (fetchResult, err
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return fetchResult{}, fmt.Errorf("unexpected status %d", resp.StatusCode)
+		ra, hasRA := parseRetryAfter(resp.Header.Get("Retry-After"), m.now())
+		return fetchResult{}, &feedHTTPStatusError{
+			statusCode:    resp.StatusCode,
+			retryAfter:    ra,
+			hasRetryAfter: hasRA,
+		}
 	}
 
 	return parseFeed(resp.Body)
