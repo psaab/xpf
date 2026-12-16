@@ -385,12 +385,14 @@ info "injected at $T0"
 MOVED_AT=""
 FLAPS=0
 NONE_SEEN=0
+BOTH_SEEN=0
 last=0
 OBS_END=$(LC_ALL=C awk -v t="$T0" -v w="$((MOVE_DEADLINE + NO_FLAP))" 'BEGIN { printf "%.3f", t + w }')
 end=$(LC_ALL=C awk -v e="$OBS_END" 'BEGIN { n = int(e); if (e > n) n++; printf "%d", n }')
 while (($(date +%s) < end)); do
 	o=$(owner_of_rg "$RG")
 	[[ "$o" == none ]] && NONE_SEEN=$((NONE_SEEN + 1))
+	[[ "$o" == both ]] && BOTH_SEEN=$((BOTH_SEEN + 1))
 	if [[ "$o" != "$last" && "$o" != none ]]; then
 		if [[ "$o" == 1 && -z "$MOVED_AT" ]]; then
 			MOVED_AT=$(now)
@@ -402,6 +404,7 @@ while (($(date +%s) < end)); do
 	sleep 0.5
 done
 FINAL_OWNER=$(owner_of_rg "$RG")
+[[ "$FINAL_OWNER" == both ]] && BOTH_SEEN=$((BOTH_SEEN + 1))
 
 ERR_RE='has no XDP shim attached'
 DEBT_RE='charging the RG member-shim debt'
@@ -453,31 +456,31 @@ main)
 		fail "P4 RG$RG path loss invalid/unrecovered (${gap:-empty}; bound ${LOSS_BOUND}s, moved=${MOVED_AT:-no})"
 	fi
 	# P5
-	if [[ "$FLAPS" == 0 && "$FINAL_OWNER" == 1 ]]; then
-		pass "P5 no flap for ${NO_FLAP}s after the move"
+	if [[ "$FLAPS" == 0 && "$BOTH_SEEN" == 0 && "$FINAL_OWNER" == 1 ]]; then
+		pass "P5 no flap and no dual-primary for ${NO_FLAP}s after the move"
 	else
-		fail "P5 flaps=$FLAPS final owner=$FINAL_OWNER"
+		fail "P5 flaps=$FLAPS dual_primary_samples=$BOTH_SEEN final owner=$FINAL_OWNER"
 	fi
 	;;
 both)
-	if [[ -z "$MOVED_AT" && "$FINAL_OWNER" == 0 && -n "$debt0_rg" && -n "$debt1_rg" && -z "$req1_rg" ]]; then
-		pass "both: no move and no flap for ${NO_FLAP}s; debt on both nodes; no request"
+	if [[ -z "$MOVED_AT" && "$BOTH_SEEN" == 0 && "$FINAL_OWNER" == 0 && -n "$debt0_rg" && -n "$debt1_rg" && -z "$req1_rg" ]]; then
+		pass "both: no move, no flap, and no dual-primary for ${NO_FLAP}s; debt on both nodes; no request"
 	else
-		fail "both: moved=${MOVED_AT:-no} final=$FINAL_OWNER debt node0=${debt0_rg:-none} node1=${debt1_rg:-none} request=${req1_rg:-none}"
+		fail "both: moved=${MOVED_AT:-no} dual_primary_samples=$BOTH_SEEN final=$FINAL_OWNER debt node0=${debt0_rg:-none} node1=${debt1_rg:-none} request=${req1_rg:-none}"
 	fi
 	;;
 lone)
-	if [[ -z "$MOVED_AT" && "$FINAL_OWNER" == 0 && "$NONE_SEEN" == 0 && -n "$debt0_rg" ]]; then
-		pass "lone: node0 kept RG$RG with the debt, never ownerless"
+	if [[ -z "$MOVED_AT" && "$BOTH_SEEN" == 0 && "$FINAL_OWNER" == 0 && "$NONE_SEEN" == 0 && -n "$debt0_rg" ]]; then
+		pass "lone: node0 kept RG$RG with the debt, never ownerless or dual-primary"
 	else
-		fail "lone: moved=${MOVED_AT:-no} final=$FINAL_OWNER ownerless_samples=$NONE_SEEN debt=${debt0_rg:-none}"
+		fail "lone: moved=${MOVED_AT:-no} dual_primary_samples=$BOTH_SEEN final=$FINAL_OWNER ownerless_samples=$NONE_SEEN debt=${debt0_rg:-none}"
 	fi
 	;;
 standby)
-	if [[ -z "$MOVED_AT" && "$FINAL_OWNER" == 0 && -n "$debt1_rg" && -z "$debt0_rg" ]]; then
-		pass "standby: no move; node1 charged, node0 not"
+	if [[ -z "$MOVED_AT" && "$BOTH_SEEN" == 0 && "$FINAL_OWNER" == 0 && -n "$debt1_rg" && -z "$debt0_rg" ]]; then
+		pass "standby: no move and no dual-primary; node1 charged, node0 not"
 	else
-		fail "standby: moved=${MOVED_AT:-no} final=$FINAL_OWNER debt node1=${debt1_rg:-none} node0=${debt0_rg:-none}"
+		fail "standby: moved=${MOVED_AT:-no} dual_primary_samples=$BOTH_SEEN final=$FINAL_OWNER debt node1=${debt1_rg:-none} node0=${debt0_rg:-none}"
 	fi
 	;;
 esac

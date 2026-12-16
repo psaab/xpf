@@ -285,8 +285,13 @@ if [[ "$fmt" == "+%s" ]]; then
 		step=$(cat "$S/obs_step" 2>/dev/null || echo 0)
 		step=$((step + 1))
 		echo "$step" >"$S/obs_step"
-		if (( step == 1 )); then
-			t_next=$((t0_int + 12))
+		obs_steps="${FAKE_OBS_STEPS:-1}"
+		if (( step <= obs_steps )); then
+			if (( obs_steps > 1 && step == 1 )); then
+				t_next=$((t0_int + 11))
+			else
+				t_next=$((t0_int + 12))
+			fi
 			echo "${t_next}.000" >"$S/clock"
 			echo "$t_next"
 			exit 0
@@ -524,7 +529,23 @@ CFG
 		clk=$(cat "$S/clock")
 		rg1_n0="primary"
 		rg1_n1="secondary"
-		if [[ "$VARIANT" == "main" && "${clk%%.*}" -ge 1700000012 && ! -f "$S/restored_rg1" ]]; then
+		if [[ -n "${FAKE_OWNER_SEQ:-}" && ( -f "$S/detached_0" || -f "$S/detached_1" ) && ! -f "$S/restored_rg1" ]]; then
+			idx=$(cat "$S/owner_seq_idx" 2>/dev/null || echo 0)
+			idx=$((idx + 1))
+			echo "$idx" >"$S/owner_seq_idx"
+			read -r -a seq_arr <<<"$FAKE_OWNER_SEQ"
+			if (( idx <= ${#seq_arr[@]} )); then
+				tok="${seq_arr[$((idx - 1))]}"
+			else
+				tok="${seq_arr[$((${#seq_arr[@]} - 1))]}"
+			fi
+			case "$tok" in
+			0)    rg1_n0="primary";   rg1_n1="secondary" ;;
+			1)    rg1_n0="secondary"; rg1_n1="primary" ;;
+			both) rg1_n0="primary";   rg1_n1="primary" ;;
+			none) rg1_n0="secondary"; rg1_n1="secondary" ;;
+			esac
+		elif [[ "$VARIANT" == "main" && "${clk%%.*}" -ge 1700000012 && ! -f "$S/restored_rg1" ]]; then
 			rg1_n0="secondary"
 			rg1_n1="primary"
 		fi
@@ -578,6 +599,8 @@ J1
 		if [[ "$host" == *fw1* ]]; then
 			printf '1700000010.000 fw1 xpfd[1]: WARN charging the RG member-shim debt rg=1\n'
 		fi
+	elif [[ "$VARIANT" == "both" ]]; then
+		printf '1700000010.000 %s xpfd[1]: WARN charging the RG member-shim debt rg=1\n' "$host"
 	elif [[ "$VARIANT" == "lone" ]]; then
 		if [[ "$host" == *fw0* ]]; then
 			t0_int=$(cat "$S/t0_int" 2>/dev/null || echo "1700000000")
@@ -597,7 +620,7 @@ chmod +x "$WORK/bin/date" "$WORK/bin/sleep" "$WORK/bin/incus"
 run_e2e_case() {
 	local name="$1" variant="$2" rg1_mode="$3" rg2_mode="$4" offl="$5"
 	local want_rc="$6" want_verdict="$7" want_p4="$8" want_p6="$9" want_needle="${10:-}"
-	local adv_pre_t0="${11:-0}"
+	local adv_pre_t0="${11:-0}" owner_seq="${12:-}" obs_steps="${13:-1}"
 
 	local T="$WORK/e2e-$name" S="$WORK/state-$name"
 	mkdir -p "$T/test/incus" "$S"
@@ -626,6 +649,8 @@ run_e2e_case() {
 			FAKE_RG2_MODE="$rg2_mode" \
 			FAKE_OFFL="$offl" \
 			FAKE_ADVANCE_PRE_T0="$adv_pre_t0" \
+			FAKE_OWNER_SEQ="$owner_seq" \
+			FAKE_OBS_STEPS="$obs_steps" \
 			WAN_TARGET="172.16.80.200" \
 			RG2_TARGET="10.0.61.1" \
 			bash test/incus/member-shim-loss-failover.sh "${variant_args[@]}"
@@ -684,6 +709,13 @@ run_e2e_case "rg2-recover-then-blackhole" main recover-ok rg2-brief-then-blackho
 run_e2e_case "nonzero-offl-healthy" main recover-ok healthy 5.250 0 PASS PASS PASS "P4 RG1 path loss 12.10s"
 run_e2e_case "standby-rg2-dead" standby healthy pre-only 0.000 1 FAIL - FAIL "no post-T0 ping replies"
 run_e2e_case "lone-slow-stop-healthy" lone deadline-bounded deadline-bounded 0.000 0 PASS - PASS "P6 RG2-only path largest gap 0.10s" 1
+# #20408: dual-primary ('both') samples must FAIL in every arm, including pre-move and --standby/--both
+run_e2e_case "standby-healthy-control" standby healthy healthy 0.000 0 PASS - PASS "standby: no move and no dual-primary" 0 "0 0 0" 2
+run_e2e_case "standby-transient-dual-primary" standby healthy healthy 0.000 1 FAIL - PASS "dual_primary_samples=1" 0 "both 0 0" 2
+run_e2e_case "both-healthy-control" both healthy healthy 0.000 0 PASS - PASS "both: no move, no flap, and no dual-primary" 0 "0 0 0" 2
+run_e2e_case "both-transient-dual-primary" both healthy healthy 0.000 1 FAIL - PASS "dual_primary_samples=1" 0 "both 0 0" 2
+run_e2e_case "main-pre-move-dual-primary" main recover-ok healthy 0.000 1 FAIL PASS PASS "dual_primary_samples=1" 0 "both 1 1" 2
+run_e2e_case "main-transient-ownerless-distinct" main recover-ok healthy 0.000 0 PASS PASS PASS "P5 no flap and no dual-primary" 0 "none 1 1" 2
 
 echo ""
 echo "member-shim-loss-selftest: $PASS passed, $FAIL failed"
