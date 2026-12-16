@@ -31,8 +31,10 @@ func (d *Daemon) rgForwardingStatus(rgID int) (cluster.RGForwarding, bool) {
 	// failed rendered as healthy, which is the divergence this surface exists
 	// to show. It was reassuring enough that a reviewer checking this precise
 	// question would have stopped reading.
+	applied, unknown := s.AppliedState()
 	return cluster.RGForwarding{
-		Active:        s.AppliedActive(),
+		Active:        applied,
+		Unknown:       unknown,
 		AllVRRPMaster: s.AllVRRPMaster(),
 		AnyVRRPMaster: s.AnyVRRPMaster(),
 	}, true

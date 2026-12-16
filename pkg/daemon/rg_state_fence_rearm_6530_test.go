@@ -241,10 +241,10 @@ func TestInvalidateAppliedRearmsAnySecondWriter(t *testing.T) {
 }
 
 // TestInvalidateAppliedKeepsStructInvariant guards the internal invariant
-// reconcileLocked depends on: applyPending is true exactly when applied !=
-// active. If InvalidateApplied armed applyPending without moving applied, a
-// later edit that recomputed applyPending from the comparison would silently
-// disarm the re-arm.
+// reconcileLocked and status surfaces depend on (#6530, #20459):
+// InvalidateApplied arms applyPending and appliedUnknown without fabricating
+// applied=!active, and subsequent Reconcile passes keep applyPending true
+// until MarkApplied/RecordApplied confirms convergence.
 func TestInvalidateAppliedKeepsStructInvariant(t *testing.T) {
 	for _, primary := range []bool{true, false} {
 		s := newRGStateMachine()
@@ -254,14 +254,25 @@ func TestInvalidateAppliedKeepsStructInvariant(t *testing.T) {
 		s.InvalidateApplied()
 
 		s.mu.Lock()
-		applied, active, pending := s.applied, s.active, s.applyPending
+		applied, unknown, pending := s.applied, s.appliedUnknown, s.applyPending
 		s.mu.Unlock()
-		if applied == active {
-			t.Errorf("clusterPri=%t: applied=%t equals active=%t after InvalidateApplied; "+
-				"the struct claims a convergence it did not observe", primary, applied, active)
+		if applied != primary {
+			t.Errorf("clusterPri=%t: applied=%t changed after InvalidateApplied; must preserve last confirmed applied value (%t)", primary, applied, primary)
+		}
+		if !unknown {
+			t.Errorf("clusterPri=%t: appliedUnknown is false after InvalidateApplied", primary)
 		}
 		if !pending {
 			t.Errorf("clusterPri=%t: applyPending is false after InvalidateApplied", primary)
+		}
+		// Reconcile with unchanged desired value must keep retry debt armed.
+		s.Reconcile(primary, nil)
+		if !s.NeedsApply() {
+			t.Errorf("clusterPri=%t: Reconcile cleared applyPending while appliedUnknown was true", primary)
+		}
+		s.MarkApplied(primary)
+		if _, stillUnknown := s.AppliedState(); stillUnknown {
+			t.Errorf("clusterPri=%t: MarkApplied did not clear appliedUnknown", primary)
 		}
 	}
 }

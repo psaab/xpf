@@ -32,12 +32,13 @@ import (
 // identity: activationSeq below is, and exactly-once-per-activation
 // consumers must key to it, never to epoch (#17052).
 type rgStateMachine struct {
-	mu            sync.Mutex
-	clusterPri    bool            // cluster says Primary for this RG
-	vrrpInstances map[string]bool // per-interface VRRP master state
-	active        bool            // desired rg_active value
-	applied       bool            // last successfully applied rg_active value
-	applyPending  bool            // true when desired != applied
+	mu             sync.Mutex
+	clusterPri     bool            // cluster says Primary for this RG
+	vrrpInstances  map[string]bool // per-interface VRRP master state
+	active         bool            // desired rg_active value
+	applied        bool            // last successfully applied rg_active value (never synthesized)
+	appliedUnknown bool            // true after InvalidateApplied until MarkApplied/RecordApplied confirms (#20459)
+	applyPending   bool            // true when desired != applied or appliedUnknown
 	// invalidateSeq counts InvalidateApplied calls (#6799). It is the key that
 	// makes "did anything re-arm the debt while my apply was in flight?"
 	// answerable. Guarded by mu, like every field above.
@@ -198,6 +199,17 @@ func (s *rgStateMachine) AppliedActive() bool {
 	return s.applied
 }
 
+// AppliedState returns the last successfully applied rg_active value and
+// whether an out-of-band writer (such as a peer fence) has invalidated
+// convergence since that write (#20459). Reading both under one lock hold
+// prevents status surfaces from mixing a stale applied value with a cleared
+// unknown bit or fabricating a divergence from a synthetic sentinel.
+func (s *rgStateMachine) AppliedState() (active, unknown bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.applied, s.appliedUnknown
+}
+
 // Epoch returns the current epoch counter.
 func (s *rgStateMachine) Epoch() uint64 {
 	s.mu.Lock()
@@ -265,6 +277,7 @@ func (s *rgStateMachine) MarkApplied(active bool) {
 // Caller MUST hold s.mu.
 func (s *rgStateMachine) markAppliedLocked(active bool) {
 	s.applied = active
+	s.appliedUnknown = false
 	if s.applied == s.active {
 		s.applyPending = false
 	}
@@ -298,9 +311,11 @@ func (s *rgStateMachine) markAppliedLocked(active bool) {
 // Callers must invoke it AFTER their write so the reconcile pass that observes
 // the re-armed retry runs against settled dataplane state.
 //
-// applied is set to the negation of active rather than left alone, to preserve
-// the struct invariant reconcileLocked relies on (applyPending is true exactly
-// when applied != active); a later successful MarkApplied clears both together.
+// #20459: applied is NOT overwritten with !active. applied carries the last
+// confirmed successful apply for status surfaces (#8326); retry debt lives
+// independently in appliedUnknown + applyPending + invalidateSeq so fencing a
+// secondary RG never fabricates applied=true ("forwarding-not-owned DIVERGENCE")
+// and a failed fence on an owned RG never fabricates applied=false.
 //
 // It deliberately does not bump the epoch. An epoch-guarded record already fails
 // routinely — reconcileLocked bumps the epoch on every 2s pass — and
@@ -314,7 +329,7 @@ func (s *rgStateMachine) markAppliedLocked(active bool) {
 func (s *rgStateMachine) InvalidateApplied() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.applied = !s.active
+	s.appliedUnknown = true
 	s.applyPending = true
 	// #6799: stamp the invalidation so an apply that was ALREADY IN FLIGHT
 	// when this ran cannot stamp over the debt it just armed. The paragraph
@@ -499,7 +514,7 @@ func (s *rgStateMachine) reconcileLocked() rgTransition {
 		s.activationSeq++
 	}
 	s.active = desired
-	if s.active != s.applied {
+	if s.active != s.applied || s.appliedUnknown {
 		s.applyPending = true
 	}
 	return rgTransition{

@@ -1840,9 +1840,11 @@ future writer:
   still have partially landed, so "not known to have converged" is the only
   honest reading, and forcing a re-drive is the fail-closed one. It costs at
   most one idempotent re-apply on the next tick.
-- `InvalidateApplied` sets `applied = !active` rather than only flipping
-  `applyPending`, preserving the invariant `reconcileLocked` relies on
-  (`applyPending` is true exactly when `applied != active`).
+- `InvalidateApplied` marks `appliedUnknown = true` and `applyPending = true`
+  (and bumps `invalidateSeq`) without fabricating `applied = !active`
+  (#20459), so `applied` remains the last confirmed dataplane value and
+  status surfaces render `rg-active=unknown` rather than a false DIVERGENCE
+  line while `reconcileLocked` keeps `applyPending` armed until convergence.
 - The one deliberate exception is `daemon_run_shutdown.go`'s
   `SetRGActive(..., false)`: the daemon is exiting and there is no later
   reconcile pass to arm.

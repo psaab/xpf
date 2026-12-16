@@ -27,6 +27,13 @@ type RGForwarding struct {
 	// else is worse than no doc: it answers the reviewer's question wrongly.
 	Active bool
 
+	// Unknown reports that an out-of-band writer (such as a peer fence)
+	// invalidated convergence and the state machine has not yet re-applied
+	// (#20459). When true, Active remains the last confirmed applied value
+	// rather than a synthetic !desired sentinel, and status renders
+	// rg-active=unknown instead of fabricating a DIVERGENCE line.
+	Unknown bool
+
 	// AllVRRPMaster reports whether this node is VRRP master on EVERY member
 	// interface of the group. Partial mastership is the shape that produces a
 	// split forwarding path, so it is tracked separately from Active rather
@@ -57,6 +64,10 @@ const (
 	// member interfaces, so the forwarding path is split across the pair
 	// regardless of what ownership says.
 	RGForwardingPartialVRRP
+	// RGForwardingUnknown: an out-of-band writer (such as a peer fence)
+	// invalidated the applied record and reconciliation has not yet
+	// re-confirmed convergence (#20459).
+	RGForwardingUnknown
 )
 
 // ClassifyRGForwarding compares an RG's OWNERSHIP against its FORWARDING state.
@@ -73,6 +84,9 @@ func ClassifyRGForwarding(owned bool, fwd RGForwarding) RGForwardingVerdict {
 	// same wire condition under two different verdicts and hide half of them.
 	if fwd.AnyVRRPMaster && !fwd.AllVRRPMaster {
 		return RGForwardingPartialVRRP
+	}
+	if fwd.Unknown {
+		return RGForwardingUnknown
 	}
 	switch {
 	case owned && !fwd.Active:
@@ -100,6 +114,8 @@ func (v RGForwardingVerdict) String() string {
 		return "DIVERGENCE: this node is forwarding for a group it does not own"
 	case RGForwardingPartialVRRP:
 		return "DIVERGENCE: VRRP master on only some member interfaces"
+	case RGForwardingUnknown:
+		return "reconciling (applied state unconfirmed)"
 	default:
 		return "consistent"
 	}
@@ -108,7 +124,9 @@ func (v RGForwardingVerdict) String() string {
 // FormatRGForwarding renders the forwarding sub-line's value.
 func FormatRGForwarding(owned bool, fwd RGForwarding) string {
 	active := "inactive"
-	if fwd.Active {
+	if fwd.Unknown {
+		active = "unknown"
+	} else if fwd.Active {
 		active = "active"
 	}
 	vrrp := "none"
