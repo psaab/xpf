@@ -66,6 +66,10 @@ source ./cos-apply-lib.sh
 SUBJECT_CMD="${1:?usage: screen-probe.sh <subject-send-cmd> <witness-send-cmd>}"
 WITNESS_CMD="${2:?usage: screen-probe.sh <subject-send-cmd> <witness-send-cmd>}"
 PROFILE="${SCREEN_PROBE_PROFILE:-probe8336}"
+# #20258: cluster-setup.sh and Debian packages deploy /usr/local/sbin/cli.
+# Explicit override via SCREEN_PROBE_CLI_BIN supports bin-only make-install
+# layouts without silently invoking an unverified legacy /usr/local/bin/cli.
+CLI_BIN="${SCREEN_PROBE_CLI_BIN:-/usr/local/sbin/cli}"
 
 metrics() {
 	# The extractor lives in the lib and is label-aware (#12910): the
@@ -98,7 +102,7 @@ arm() {
 	printf 'arming screen profile %s on %s\n' "$PROFILE" "$FW0" >&2
 	local transcript
 	transcript="$(mktemp)"
-	incus exec "$FW0" -- /usr/local/bin/cli >"$transcript" 2>&1 <<-EOF || true
+	incus exec "$FW0" -- "$CLI_BIN" >"$transcript" 2>&1 <<-EOF || true
 	configure
 	set security screen ids-option $PROFILE ip tear-drop
 	set security zones security-zone lan screen $PROFILE
@@ -121,7 +125,7 @@ disarm() {
 	printf 'disarming screen profile %s\n' "$PROFILE" >&2
 	local transcript
 	transcript="$(mktemp)"
-	incus exec "$FW0" -- /usr/local/bin/cli >"$transcript" 2>&1 <<-EOF || true
+	incus exec "$FW0" -- "$CLI_BIN" >"$transcript" 2>&1 <<-EOF || true
 	configure
 	delete security zones security-zone lan screen
 	delete security screen ids-option $PROFILE
@@ -136,12 +140,27 @@ disarm() {
 }
 
 count_profile_on() {
-	local config
-	config="$(incus exec "$1" -- /usr/local/bin/cli -c \
+	local config cli_bin="${CLI_BIN:-/usr/local/sbin/cli}"
+	config="$(incus exec "$1" -- "$cli_bin" -c \
 		"show configuration | display set" 2>/dev/null)" || return 1
 	printf '%s\n' "$config" \
 		| { grep -Fc -- "$PROFILE" || true; } | tr -dc '0-9' | head -c 8
 }
+
+verify_cli_bin_on() {
+	local node="$1"
+	if ! incus exec "$node" -- test -x "$CLI_BIN" >/dev/null 2>&1; then
+		printf 'SCREEN PROBE: VOID CLI binary %s is missing or not executable on %s (#20258)\n' \
+			"$CLI_BIN" "$node"
+		return 1
+	fi
+}
+
+# #20258: verify the configured CLI binary exists on both cluster nodes BEFORE
+# arming or installing the disarm trap so a missing binary reports VOID (rc2)
+# instead of a false "shared cluster left armed" (rc3).
+verify_cli_bin_on "$FW0" || exit 2
+verify_cli_bin_on "$FW1" || exit 2
 
 # Disarm on ANY exit, including a failure mid-probe. A shared cluster left
 # armed is the worst outcome here -- worse than a failed measurement, because

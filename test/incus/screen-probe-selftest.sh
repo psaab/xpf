@@ -351,6 +351,191 @@ COUNT_EOF
 	rm -rf "$count_fixture"
 fi
 
+# --- #20258: screen-probe.sh must use deployed /usr/local/sbin/cli -----------
+#
+# Deployed cluster nodes install /usr/local/sbin/cli (never /usr/local/bin/cli).
+# Hardcoding /usr/local/bin/cli caused arm/disarm/count_profile_on to fail on
+# every clean cluster deployment and exit 3 ("shared cluster left armed").
+if awk '!/^[[:space:]]*#/ && /\/usr\/local\/bin\/cli/' "$LIVE" | grep -q .; then
+	printf 'FAIL screen-probe.sh still hardcodes /usr/local/bin/cli (#20258)\n'
+	fails=$((fails + 1))
+else
+	printf 'ok   screen-probe.sh does not hardcode /usr/local/bin/cli (#20258)\n'
+fi
+
+if [[ -z "${XPF_SCREEN_PROBE_CLI_TEST_SKIP:-}" ]]; then
+	cli_fixture="$(mktemp -d)"
+	mkdir -p "$cli_fixture/bin" "$cli_fixture/locks/xpf-cluster-state"
+	cat >"$cli_fixture/bin/sleep" <<'SLEEP_EOF'
+#!/usr/bin/env bash
+exit 0
+SLEEP_EOF
+	chmod +x "$cli_fixture/bin/sleep"
+	cat >"$cli_fixture/bin/incus" <<'INCUS_EOF'
+#!/usr/bin/env bash
+set -uo pipefail
+case "${1:-}" in
+	list)
+		arg2="${2:-}"
+		if [[ "$arg2" == *: ]]; then
+			name="${3:-}"
+		else
+			name="${arg2#*:}"
+		fi
+		printf '[{"name":"%s","type":"virtual-machine"}]\n' "$name"
+		exit 0
+		;;
+	exec)
+		shift
+		target="${1:-}"
+		shift || true
+		[[ "${1:-}" == "--" ]] && shift || true
+		cmd="$*"
+		if [[ "$cmd" == *"/proc/sys/kernel/random/boot_id"* ]]; then
+			printf '00000000-0000-0000-0000-000000000001\n'
+			exit 0
+		fi
+		if [[ "$cmd" == *"apt"* || "$cmd" == *"dpkg"* || "$cmd" == *"systemctl"* || "$cmd" == *"xpf-vm-target"* || "$cmd" == *"xpf-testguard-mark-vm"* || "$cmd" == *"mkdir -p /usr/local/bin /usr/local/sbin /etc/systemd/system"* ]]; then
+			exit 0
+		fi
+		if [[ "${1:-}" == "test" && "${2:-}" == "-x" ]]; then
+			path="${3:-}"
+			if [[ "$path" == "/usr/local/sbin/cli" && "${FAKE_HAS_SBIN:-1}" == "1" ]]; then
+				exit 0
+			fi
+			if [[ "$path" == "/usr/local/bin/cli" && "${FAKE_HAS_BIN:-0}" == "1" ]]; then
+				exit 0
+			fi
+			exit 1
+		fi
+		if [[ "${1:-}" == "curl" ]]; then
+			step="$(cat "$FAKE_STEP_FILE")"
+			case "$step" in
+				0)
+					printf 'xpf_screen_drops_total 10\nxpf_screen_drops_by_reason_total{reason="tear-drop"} 2\n'
+					printf '1' >"$FAKE_STEP_FILE"
+					;;
+				1)
+					printf 'xpf_screen_drops_total 11\nxpf_screen_drops_by_reason_total{reason="tear-drop"} 3\n'
+					printf '2' >"$FAKE_STEP_FILE"
+					;;
+				2)
+					printf 'xpf_screen_drops_total 11\nxpf_screen_drops_by_reason_total{reason="tear-drop"} 3\n'
+					printf '3' >"$FAKE_STEP_FILE"
+					;;
+				*)
+					printf 'xpf_screen_drops_total 12\nxpf_screen_drops_by_reason_total{reason="tear-drop"} 3\n'
+					;;
+			esac
+			exit 0
+		fi
+		if [[ "${1:-}" == "/usr/local/sbin/cli" || "${1:-}" == "/usr/local/bin/cli" ]]; then
+			cli_path="$1"
+			printf 'CLI %s %s\n' "$target" "$cli_path" >>"$FAKE_CLI_LOG"
+			if [[ "$cli_path" == "/usr/local/sbin/cli" && "${FAKE_HAS_SBIN:-1}" != "1" ]]; then
+				echo "Error: executable file not found in \$PATH" >&2
+				exit 127
+			fi
+			if [[ "$cli_path" == "/usr/local/bin/cli" && "${FAKE_HAS_BIN:-0}" != "1" ]]; then
+				echo "Error: executable file not found in \$PATH" >&2
+				exit 127
+			fi
+			if [[ "${2:-}" == "-c" ]]; then
+				# Clean config after disarm
+				printf 'set system host-name fw\n'
+				exit 0
+			fi
+			cat >/dev/null
+			printf 'commit complete\n'
+			exit 0
+		fi
+		exit 0
+		;;
+	*)
+		exit 0
+		;;
+esac
+INCUS_EOF
+	chmod +x "$cli_fixture/bin/incus"
+
+	run_probe_fixture() {
+		local tag="$1" has_sbin="$2" has_bin="$3"
+		shift 3
+		local log="$cli_fixture/${tag}.log"
+		local step="$cli_fixture/${tag}.step"
+		local out="$cli_fixture/${tag}.out"
+		: >"$log"
+		printf '0' >"$step"
+		local rc=0
+		env -i \
+			PATH="$cli_fixture/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+			HOME="${HOME:-/root}" \
+			XPF_WITH_CLUSTER_TEST_MODE=1 \
+			XPF_WITH_CLUSTER_TEST_ROOT="$cli_fixture/locks" \
+			XPF_CLUSTER_BUILD_PROBE=0 \
+			XPF_CLUSTER_APT_QUIET=0 \
+			XPF_CLUSTER_LOCK="$cli_fixture/locks/xpf-cluster.lock" \
+			XPF_CLUSTER_OWNER="$cli_fixture/locks/xpf-cluster.owner" \
+			XPF_CLUSTER_EPOCH="$cli_fixture/locks/xpf-cluster-state/epoch" \
+			FAKE_HAS_SBIN="$has_sbin" \
+			FAKE_HAS_BIN="$has_bin" \
+			FAKE_CLI_LOG="$log" \
+			FAKE_STEP_FILE="$step" \
+			"$@" \
+			bash ./screen-probe.sh "true" "true" >"$out" 2>&1 || rc=$?
+		PROBE_RC="$rc"
+		PROBE_LOG="$log"
+		PROBE_OUT="$out"
+	}
+
+	# 1. Clean deployed node (sbin-only): must arm, drop, disarm, exit 0
+	run_probe_fixture sbin_only 1 0
+	if [[ "$PROBE_RC" == "0" ]] &&
+		grep -q '^SCREEN PROBE: DROPPED ' "$PROBE_OUT" &&
+		grep -q '^SCREEN PROBE CLEANUP: PASS ' "$PROBE_OUT" &&
+		grep -q '/usr/local/sbin/cli' "$PROBE_LOG" &&
+		! grep -q '/usr/local/bin/cli' "$PROBE_LOG"; then
+		printf 'ok   sbin-only deployment arms, measures DROPPED, and cleans up rc0 (#20258)\n'
+	else
+		printf 'FAIL sbin-only deployment failed (rc=%s)\nlog:\n%s\nout:\n%s\n' "$PROBE_RC" "$(cat "$PROBE_LOG")" "$(cat "$PROBE_OUT")"
+		fails=$((fails + 1))
+	fi
+
+	# 2. Both sbin and legacy bin present: must invoke sbin, never legacy bin
+	run_probe_fixture both_present 1 1
+	if [[ "$PROBE_RC" == "0" ]] &&
+		grep -q '/usr/local/sbin/cli' "$PROBE_LOG" &&
+		! grep -q '/usr/local/bin/cli' "$PROBE_LOG"; then
+		printf 'ok   when legacy /usr/local/bin/cli coexists, screen-probe invokes /usr/local/sbin/cli (#20258)\n'
+	else
+		printf 'FAIL coexisting bin/cli was invoked or failed (rc=%s)\nlog:\n%s\n' "$PROBE_RC" "$(cat "$PROBE_LOG")"
+		fails=$((fails + 1))
+	fi
+
+	# 3. Explicit SCREEN_PROBE_CLI_BIN=/usr/local/bin/cli on bin-only layout succeeds
+	run_probe_fixture explicit_bin 0 1 SCREEN_PROBE_CLI_BIN=/usr/local/bin/cli
+	if [[ "$PROBE_RC" == "0" ]] &&
+		grep -q '/usr/local/bin/cli' "$PROBE_LOG"; then
+		printf 'ok   explicit SCREEN_PROBE_CLI_BIN=/usr/local/bin/cli works on bin-only layout (#20258)\n'
+	else
+		printf 'FAIL explicit SCREEN_PROBE_CLI_BIN override failed (rc=%s)\nlog:\n%s\nout:\n%s\n' "$PROBE_RC" "$(cat "$PROBE_LOG")" "$(cat "$PROBE_OUT")"
+		fails=$((fails + 1))
+	fi
+
+	# 4. Missing CLI binary fails before arming with VOID rc2, NOT false rc3 "left armed"
+	run_probe_fixture missing_cli 0 0
+	if [[ "$PROBE_RC" == "2" ]] &&
+		[[ ! -s "$PROBE_LOG" ]] &&
+		grep -qi 'missing\|not executable\|not found' "$PROBE_OUT"; then
+		printf 'ok   missing CLI fails before arming with rc2 VOID, not false rc3 left-armed (#20258)\n'
+	else
+		printf 'FAIL missing CLI did not fail-closed rc2 before arming (rc=%s)\nlog:\n%s\nout:\n%s\n' "$PROBE_RC" "$(cat "$PROBE_LOG")" "$(cat "$PROBE_OUT")"
+		fails=$((fails + 1))
+	fi
+
+	rm -rf "$cli_fixture"
+fi
+
 # --- totality --------------------------------------------------------------
 #
 # Every verdict call must produce exactly one line beginning with one of the
