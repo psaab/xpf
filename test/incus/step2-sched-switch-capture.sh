@@ -24,8 +24,6 @@
 #   3. `perf record` privilege smoke against one worker TID
 #   4. `perf script` parseability on the smoke sample
 
-set -euo pipefail
-
 usage() {
 	cat >&2 <<EOF
 usage: $0 <port> <direction> <cos-state> [--smoke-only]
@@ -37,47 +35,40 @@ EOF
 	exit 2
 }
 
-if [[ $# -lt 3 || $# -gt 4 ]]; then
-	usage
-fi
-
-PORT="$1"
-DIR="$2"
-COS="$3"
-SMOKE_ONLY=0
-if [[ $# -eq 4 ]]; then
-	if [[ "$4" == "--smoke-only" ]]; then
-		SMOKE_ONLY=1
-	else
-		usage
-	fi
-fi
-
-case "$PORT" in
-	5201|5202|5203) ;;
-	*) echo "error: port must be 5201, 5202, or 5203 (5203 for negative control), got '$PORT'" >&2; exit 2 ;;
-esac
-if [[ "$DIR" != "fwd" ]]; then
-	echo "error: direction must be 'fwd', got '$DIR'" >&2; exit 2
-fi
-if [[ "$COS" != "with-cos" && "$COS" != "no-cos" ]]; then
-	echo "error: cos-state must be 'with-cos' or 'no-cos', got '$COS'" >&2; exit 2
-fi
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# #13070 (D10-15): the shared incus wrapper replaces bare `incus exec`
-# (same command shape, plus the sg fallback for operators outside
-# incus-admin).
-# shellcheck source=cos-apply-lib.sh
-source "${SCRIPT_DIR}/cos-apply-lib.sh"
-REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-
-FW="loss:xpf-userspace-fw0"
-
-STEP1_OUTDIR="$REPO_ROOT/docs/pr/line-rate-investigation/step1-evidence/$COS/p${PORT}-${DIR}"
-STEP2_OUTDIR="$REPO_ROOT/docs/pr/819-step2-discriminator-design/evidence/p${PORT}-${DIR}-${COS}/sched-switch"
-
 log() { echo "[$(date +%H:%M:%S)] $*" >&2; }
+
+# #20512: clear all owned per-run verdict and report artifacts at run start so
+# a rerun in the same cell directory can never leave contradictory artifacts
+# (e.g. a prior run's `verdict.txt` beside a new `meta.json`, or a prior
+# `meta.json` beside a new failure `verdict.txt`).
+reset_step2_verdict_artifacts() {
+	local outdir="$1"
+	rm -f \
+		"$outdir/verdict.txt" \
+		"$outdir/correlation-report.md" \
+		"$outdir/correlation-report.meta.json" \
+		"$outdir/correlation-report.diag.json" \
+		"$outdir/off-cpu-hist-by-block.jsonl" \
+		"$outdir/perf-script.txt"
+}
+
+# #20512: read verdict from correlation-report.meta.json (5-key plan schema)
+# and suspect_reason from correlation-report.diag.json (where classifier writes it).
+render_step2_summary_line() {
+	local outdir="$1" cell="$2"
+	local verdict="UNKNOWN" suspect_reason=""
+	if [[ -s "$outdir/correlation-report.meta.json" ]]; then
+		verdict=$(jq -r '.verdict // "UNKNOWN"' "$outdir/correlation-report.meta.json" 2>/dev/null || echo UNKNOWN)
+	fi
+	if [[ -s "$outdir/correlation-report.diag.json" ]]; then
+		suspect_reason=$(jq -r '.suspect_reason // empty' "$outdir/correlation-report.diag.json" 2>/dev/null || echo "")
+	fi
+	if [[ -n "$suspect_reason" ]]; then
+		echo "[$(date +%H:%M:%S)] step2-sched-switch COMPLETE cell=${cell} outdir=${outdir} verdict=${verdict} suspect_reason=${suspect_reason}"
+	else
+		echo "[$(date +%H:%M:%S)] step2-sched-switch COMPLETE cell=${cell} outdir=${outdir} verdict=${verdict}"
+	fi
+}
 
 # Pyshell review MED M1: clean up background children on SIGINT/SIGTERM.
 # These PID holders are populated once we launch step1-capture.sh and
@@ -97,7 +88,6 @@ cleanup_on_signal() {
 	incus_exec "$FW" pkill -TERM perf 2>/dev/null || true
 	exit 130
 }
-trap cleanup_on_signal INT TERM
 
 # -- G8 preflight -----------------------------------------------------------
 
@@ -167,6 +157,49 @@ g8_preflight() {
 	return "$rc"
 }
 
+main() {
+if [[ $# -lt 3 || $# -gt 4 ]]; then
+	usage
+fi
+
+PORT="$1"
+DIR="$2"
+COS="$3"
+SMOKE_ONLY=0
+if [[ $# -eq 4 ]]; then
+	if [[ "$4" == "--smoke-only" ]]; then
+		SMOKE_ONLY=1
+	else
+		usage
+	fi
+fi
+
+case "$PORT" in
+	5201|5202|5203) ;;
+	*) echo "error: port must be 5201, 5202, or 5203 (5203 for negative control), got '$PORT'" >&2; exit 2 ;;
+esac
+if [[ "$DIR" != "fwd" ]]; then
+	echo "error: direction must be 'fwd', got '$DIR'" >&2; exit 2
+fi
+if [[ "$COS" != "with-cos" && "$COS" != "no-cos" ]]; then
+	echo "error: cos-state must be 'with-cos' or 'no-cos', got '$COS'" >&2; exit 2
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# #13070 (D10-15): the shared incus wrapper replaces bare `incus exec`
+# (same command shape, plus the sg fallback for operators outside
+# incus-admin).
+# shellcheck source=cos-apply-lib.sh
+source "${SCRIPT_DIR}/cos-apply-lib.sh"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+
+FW="loss:xpf-userspace-fw0"
+
+STEP1_OUTDIR="${STEP1_OUTDIR:-$REPO_ROOT/docs/pr/line-rate-investigation/step1-evidence/$COS/p${PORT}-${DIR}}"
+STEP2_OUTDIR="${STEP2_OUTDIR:-$REPO_ROOT/docs/pr/819-step2-discriminator-design/evidence/p${PORT}-${DIR}-${COS}/sched-switch}"
+
+trap cleanup_on_signal INT TERM
+
 g8_preflight
 if [[ "$SMOKE_ONLY" -eq 1 ]]; then
 	log "--smoke-only: G8 preflight passed, exiting 0"
@@ -177,6 +210,7 @@ fi
 
 log "mkdir -p $STEP2_OUTDIR"
 mkdir -p "$STEP2_OUTDIR"
+reset_step2_verdict_artifacts "$STEP2_OUTDIR"
 
 # -- step 2: launch step1-capture.sh in background --------------------------
 
@@ -301,14 +335,26 @@ log "rendering perf-script.txt from guest /tmp/sched-switch.perf.data (leaving r
 # full precision (default `perf script` format keeps microseconds).
 # Combined with `--mono-wall-offset-ns`, the reducer converts timestamps to
 # absolute unix wall-clock ns.
-incus_exec "$FW" perf script --ns -i /tmp/sched-switch.perf.data > "$STEP2_OUTDIR/perf-script.txt"
+PERF_SCRIPT_RC=0
+incus_exec "$FW" perf script --ns -i /tmp/sched-switch.perf.data > "$STEP2_OUTDIR/perf-script.txt" || PERF_SCRIPT_RC=$?
+if [[ "$PERF_SCRIPT_RC" -ne 0 ]]; then
+	echo "ERROR: perf script exited rc=$PERF_SCRIPT_RC" >&2
+	echo "SUSPECT: perf script rc=$PERF_SCRIPT_RC" > "$STEP2_OUTDIR/verdict.txt"
+	exit 1
+fi
 
 # -- step 8: step1 histogram classifier in single-cell scope ----------------
 
 log "invoking step1-histogram-classify.py --only-cell $COS/p${PORT}-${DIR}"
+HIST_RC=0
 python3 "$SCRIPT_DIR/step1-histogram-classify.py" \
 	--evidence-root "$REPO_ROOT/docs/pr/line-rate-investigation/step1-evidence" \
-	--only-cell "$COS/p${PORT}-${DIR}"
+	--only-cell "$COS/p${PORT}-${DIR}" || HIST_RC=$?
+if [[ "$HIST_RC" -ne 0 ]]; then
+	echo "ERROR: step1-histogram-classify.py exited rc=$HIST_RC" >&2
+	echo "SUSPECT: histogram classify rc=$HIST_RC" > "$STEP2_OUTDIR/verdict.txt"
+	exit 1
+fi
 
 if [[ ! -s "$STEP1_OUTDIR/hist-blocks.jsonl" ]]; then
 	echo "ERROR: hist-blocks.jsonl not produced at $STEP1_OUTDIR/hist-blocks.jsonl" >&2
@@ -342,25 +388,28 @@ fi
 # -- step 10: classifier -----------------------------------------------------
 
 log "running step2 classifier"
+CLASSIFY_RC=0
 python3 "$SCRIPT_DIR/step2-sched-switch-classify.py" \
 	--hist-blocks "$STEP1_OUTDIR/hist-blocks.jsonl" \
 	--off-cpu "$STEP2_OUTDIR/off-cpu-hist-by-block.jsonl" \
 	--cell "p${PORT}-${DIR}-${COS}" \
-	--out "$STEP2_OUTDIR/correlation-report.md"
+	--out "$STEP2_OUTDIR/correlation-report.md" || CLASSIFY_RC=$?
+if [[ "$CLASSIFY_RC" -ne 0 && "$CLASSIFY_RC" -ne 2 ]]; then
+	echo "ERROR: classifier exited rc=$CLASSIFY_RC" >&2
+	echo "SUSPECT: classifier rc=$CLASSIFY_RC" > "$STEP2_OUTDIR/verdict.txt"
+	exit 1
+fi
 
 # -- step 11: summary log line ----------------------------------------------
 
-VERDICT="UNKNOWN"
-SUSPECT_REASON=""
-if [[ -s "$STEP2_OUTDIR/correlation-report.meta.json" ]]; then
-	# Extract verdict + optional suspect_reason without a python dep.
-	VERDICT=$(jq -r '.verdict // "UNKNOWN"' "$STEP2_OUTDIR/correlation-report.meta.json" 2>/dev/null || echo UNKNOWN)
-	SUSPECT_REASON=$(jq -r '.suspect_reason // empty' "$STEP2_OUTDIR/correlation-report.meta.json" 2>/dev/null || echo "")
+render_step2_summary_line "$STEP2_OUTDIR" "p${PORT}-${DIR}-${COS}"
+if [[ "$CLASSIFY_RC" -eq 2 ]]; then
+	echo "INSUFFICIENT: classifier reported insufficient scheduler evidence" > "$STEP2_OUTDIR/verdict.txt"
+	exit 2
 fi
-# HIGH-2: surface SUSPECT in the summary so operators and CI notice
-# capture-invalid runs without opening the meta.json.
-if [[ -n "$SUSPECT_REASON" ]]; then
-	echo "[$(date +%H:%M:%S)] step2-sched-switch COMPLETE cell=p${PORT}-${DIR}-${COS} outdir=$STEP2_OUTDIR verdict=$VERDICT suspect_reason=$SUSPECT_REASON"
-else
-	echo "[$(date +%H:%M:%S)] step2-sched-switch COMPLETE cell=p${PORT}-${DIR}-${COS} outdir=$STEP2_OUTDIR verdict=$VERDICT"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+	set -euo pipefail
+	main "$@"
 fi
