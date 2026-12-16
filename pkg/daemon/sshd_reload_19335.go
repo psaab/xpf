@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"strings"
 	"time"
+
+	"github.com/psaab/xpf/pkg/sysservices"
 )
 
 // sshdReloadAggregateTimeout bounds the total wall-clock budget across all
@@ -114,52 +116,41 @@ func probeSystemdUnitState19335(deadline time.Time, unit string) (systemdUnitSta
 // unit errors are never silently swallowed.
 func reloadSSHDService() ([]byte, error) {
 	deadline := time.Now().Add(sshdReloadAggregateTimeout)
-	unit := "sshd.service"
-	reloadTarget := "sshd"
 
-	svc, out, ok, err := probeSystemdUnitState19335(deadline, unit)
+	unit, svc, rawOut, ok, err := sysservices.ResolveSSHDServiceUnit(func(u string) (sysservices.SystemdUnitStatus, string, bool, error) {
+		st, out, parsed, probeErr := probeSystemdUnitState19335(deadline, u)
+		return sysservices.SystemdUnitStatus{Load: st.load, Active: st.active, Sub: st.sub}, string(out), parsed, probeErr
+	})
+	out := []byte(rawOut)
 	if err != nil {
 		return out, err
 	}
-	// On Debian/Ubuntu with socket activation only (ssh.socket enabled,
-	// ssh.service never enabled), the [Install] Alias=sshd.service symlink may
-	// not exist while ssh.service itself is loaded. Fall back to ssh.service
-	// before treating the unit as missing.
-	if ok && svc.load == "not-found" {
-		fallbackSvc, fallbackOut, fallbackOK, fallbackErr := probeSystemdUnitState19335(deadline, "ssh.service")
-		if fallbackErr != nil {
-			return fallbackOut, fallbackErr
-		}
-		if !fallbackOK {
-			return fallbackOut, fmt.Errorf("unexpected systemctl show output for ssh.service: %q", strings.TrimSpace(string(fallbackOut)))
-		}
-		if fallbackSvc.load != "not-found" {
-			unit = "ssh.service"
-			reloadTarget = "ssh.service"
-			svc, out, ok = fallbackSvc, fallbackOut, fallbackOK
-		}
+	reloadTarget := "sshd"
+	if unit == sysservices.SSHDFallbackUnit {
+		reloadTarget = sysservices.SSHDFallbackUnit
 	}
 	if !ok {
-		// An empty probe output with nil error can come from a unit test
-		// stubbing runCommandTimeout to a no-op; falling through to reload
-		// preserves that seam while still failing closed on a real host.
-		if strings.TrimSpace(string(out)) == "" {
+		// An empty probe output with nil error on the primary unit can come
+		// from a unit test stubbing runCommandTimeout to a no-op; falling
+		// through to reload preserves that seam while still failing closed on
+		// a real host.
+		if unit == sysservices.SSHDPrimaryUnit && strings.TrimSpace(rawOut) == "" {
 			return runSSHDSystemctl19335(deadline, 0, "reload", reloadTarget)
 		}
-		return out, fmt.Errorf("unexpected systemctl show output for %s: %q", unit, strings.TrimSpace(string(out)))
+		return out, fmt.Errorf("unexpected systemctl show output for %s: %q", unit, strings.TrimSpace(rawOut))
 	}
 
-	if svc.load == "loaded" && (svc.active == "active" || svc.active == "reloading") {
+	if svc.Load == "loaded" && (svc.Active == "active" || svc.Active == "reloading") {
 		return runSSHDSystemctl19335(deadline, 0, "reload", reloadTarget)
 	}
 
-	if svc.load == "loaded" && svc.active == "inactive" && svc.sub == "dead" {
-		sock, sockOut, sockOK, sockErr := probeSystemdUnitState19335(deadline, "ssh.socket")
+	if svc.Load == "loaded" && svc.Active == "inactive" && svc.Sub == "dead" {
+		sock, sockOut, sockOK, sockErr := probeSystemdUnitState19335(deadline, sysservices.SSHDSocketUnit)
 		if sockErr != nil {
 			return sockOut, sockErr
 		}
 		if !sockOK {
-			return sockOut, fmt.Errorf("unexpected systemctl show output for ssh.socket: %q", strings.TrimSpace(string(sockOut)))
+			return sockOut, fmt.Errorf("unexpected systemctl show output for %s: %q", sysservices.SSHDSocketUnit, strings.TrimSpace(string(sockOut)))
 		}
 		if sock.load == "loaded" && sock.active == "active" && sock.sub == "listening" {
 			slog.Info("skipping sshd reload; service is inactive (socket-activated) and will load config on next connection",
@@ -172,9 +163,9 @@ func reloadSSHDService() ([]byte, error) {
 				"unit", unit)
 			return nil, nil
 		}
-		return sockOut, fmt.Errorf("cannot skip sshd reload: %s is inactive but ssh.socket is %s/%s (%s)",
-			unit, sock.load, sock.active, sock.sub)
+		return sockOut, fmt.Errorf("cannot skip sshd reload: %s is inactive but %s is %s/%s (%s)",
+			unit, sysservices.SSHDSocketUnit, sock.load, sock.active, sock.sub)
 	}
 
-	return out, fmt.Errorf("cannot reload %s: unit state is %s/%s (%s)", unit, svc.load, svc.active, svc.sub)
+	return out, fmt.Errorf("cannot reload %s: unit state is %s/%s (%s)", unit, svc.Load, svc.Active, svc.Sub)
 }
