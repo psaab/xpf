@@ -30,7 +30,7 @@ func NormalizePrefixListEntry(entry string) (normalized string, ok bool) {
 		if addr.Zone() != "" {
 			return "", false
 		}
-		if addr.Is4() || addr.Is4In6() {
+		if addr.Is4() {
 			return addr.String() + "/32", true
 		}
 		return addr.String() + "/128", true
