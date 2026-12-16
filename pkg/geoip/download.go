@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/psaab/xpf/pkg/fsatomic"
+	"github.com/psaab/xpf/pkg/termsafe"
 )
 
 // Provider identifies a GeoIP database download source.
@@ -540,6 +541,39 @@ func DefaultFileName(req DownloadRequest) string {
 	}
 }
 
+// indexFoldASCII returns the byte offset of the first ASCII case-insensitive
+// match of lowerNeedle (which must be lowercase ASCII) inside haystack, or -1.
+// Unlike strings.ToLower, ASCII byte folding preserves 1:1 byte offsets across
+// all UTF-8 sequences (including multi-byte runes such as U+0130 'İ' that
+// expand in Unicode ToLower) (#20420).
+func indexFoldASCII(haystack, lowerNeedle string) int {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return 0
+	}
+	if n > len(haystack) {
+		return -1
+	}
+	limit := len(haystack) - n
+	for i := 0; i <= limit; i++ {
+		match := true
+		for j := 0; j < n; j++ {
+			b := haystack[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != lowerNeedle[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return i
+		}
+	}
+	return -1
+}
+
 // RedactURL scrubs credentials (userinfo and sensitive query parameters such as
 // token, license_key, key, api_key) from a URL before display or logging.
 func RedactURL(raw string) string {
@@ -547,37 +581,70 @@ func RedactURL(raw string) string {
 		return ""
 	}
 	out := raw
-	if u, err := url.Parse(raw); err == nil && u.Scheme != "" && u.Host != "" {
-		if u.User != nil {
-			u.User = url.User("REDACTED")
+	// Only take the single-URL url.Parse fast path when raw has no whitespace
+	// and contains at most one "://"; free-text errors starting with a URL and
+	// referencing a redirect URL must run the multi-URL fallback scrubber (#20420).
+	singleURL := !strings.ContainsAny(raw, " \t\r\n")
+	if singleURL {
+		if idx := strings.Index(raw, "://"); idx >= 0 && strings.Contains(raw[idx+3:], "://") {
+			singleURL = false
 		}
-		if u.RawQuery != "" {
-			q := u.Query()
-			changed := false
-			for k := range q {
-				lk := strings.ToLower(k)
-				if lk == "token" || lk == "license_key" || lk == "key" || lk == "api_key" || lk == "apikey" || lk == "secret" {
-					q.Set(k, "REDACTED")
-					changed = true
+	}
+	if singleURL {
+		if u, err := url.Parse(raw); err == nil && u.Scheme != "" && u.Host != "" {
+			if u.User != nil {
+				u.User = url.User("REDACTED")
+			}
+			if u.RawQuery != "" {
+				q := u.Query()
+				changed := false
+				for k := range q {
+					lk := strings.ToLower(k)
+					if lk == "token" || lk == "license_key" || lk == "key" || lk == "api_key" || lk == "apikey" || lk == "secret" {
+						q.Set(k, "REDACTED")
+						changed = true
+					}
+				}
+				if changed {
+					u.RawQuery = q.Encode()
 				}
 			}
-			if changed {
-				u.RawQuery = q.Encode()
-			}
+			return u.String()
 		}
-		return u.String()
 	}
-	// Fallback case-insensitive multi-occurrence string redaction for malformed URLs.
+	// Fallback scrubbing for malformed URLs or free-text error sentences that
+	// embed URLs: strip any ://userinfo@ authority credentials and
+	// case-insensitive sensitive query parameter values without destroying
+	// normal colon-bearing diagnostics such as "fetch host: HTTP 401" (#20420).
+	searchFrom := 0
+	for searchFrom < len(out) {
+		rel := strings.Index(out[searchFrom:], "://")
+		if rel < 0 {
+			break
+		}
+		authStart := searchFrom + rel + 3
+		authEnd := strings.IndexAny(out[authStart:], "/?# \t\r\n\"'<>")
+		if authEnd < 0 {
+			authEnd = len(out)
+		} else {
+			authEnd += authStart
+		}
+		if atRel := strings.LastIndexByte(out[authStart:authEnd], '@'); atRel >= 0 {
+			out = out[:authStart] + "REDACTED" + out[authStart+atRel:]
+			searchFrom = authStart + len("REDACTED") + 1
+			continue
+		}
+		searchFrom = authEnd
+	}
 	for _, param := range []string{"token=", "license_key=", "api_key=", "apikey=", "key=", "secret="} {
 		searchFrom := 0
 		for searchFrom < len(out) {
-			lowerTail := strings.ToLower(out[searchFrom:])
-			rel := strings.Index(lowerTail, param)
+			rel := indexFoldASCII(out[searchFrom:], param)
 			if rel < 0 {
 				break
 			}
 			valStart := searchFrom + rel + len(param)
-			end := strings.IndexAny(out[valStart:], "& \t\r\n#")
+			end := strings.IndexAny(out[valStart:], "& \t\r\n#:\"';,)]")
 			if end < 0 {
 				out = out[:valStart] + "REDACTED"
 				break
@@ -587,6 +654,14 @@ func RedactURL(raw string) string {
 		}
 	}
 	return out
+}
+
+// FormatLastError prepares a stored GeoIP diagnostic string for local and
+// remote show renderers: it scrubs embedded URL credentials/query secrets and
+// terminal control sequences without running schemeless-authority URL redaction
+// over free text (#20420).
+func FormatLastError(raw string) string {
+	return termsafe.SanitizeForDisplay(RedactURL(raw))
 }
 
 func scrubURLError(err error) error {

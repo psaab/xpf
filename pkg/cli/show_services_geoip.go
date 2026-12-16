@@ -165,7 +165,7 @@ func formatGeoIPStatus(st geoip.Status) string {
 		fmt.Fprintf(&b, "  Last refresh:     %s (%s)\n", st.LastRefresh.Format("2006-01-02 15:04:05 UTC"), st.LastRefreshStatus)
 	}
 	if st.LastError != "" {
-		fmt.Fprintf(&b, "  Last error:       %s\n", config.RedactURL(st.LastError))
+		fmt.Fprintf(&b, "  Last error:       %s\n", geoip.FormatLastError(st.LastError))
 	}
 	return b.String()
 }

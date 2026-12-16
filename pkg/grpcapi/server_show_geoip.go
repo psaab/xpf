@@ -10,6 +10,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/geoip"
 )
 
 func (s *Server) showServicesGeoIPStatus(cfg *config.Config, buf *strings.Builder) {
@@ -64,7 +65,7 @@ func (s *Server) showServicesGeoIPStatus(cfg *config.Config, buf *strings.Builde
 		fmt.Fprintf(buf, "  Last refresh:      %s (%s)\n", st.LastRefresh.Format(time.RFC3339), st.LastRefreshStatus)
 	}
 	if st.LastError != "" {
-		fmt.Fprintf(buf, "  Last error:        %s\n", st.LastError)
+		fmt.Fprintf(buf, "  Last error:        %s\n", geoip.FormatLastError(st.LastError))
 	}
 }
 
