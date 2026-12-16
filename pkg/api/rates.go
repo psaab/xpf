@@ -100,8 +100,13 @@ type RatesResponse struct {
 
 // RateCounters is a raw cumulative counter snapshot for one interface on a tick.
 type RateCounters struct {
-	Name             string
-	Source           RateCounterSource
+	Name   string
+	Source RateCounterSource
+	// CoveredByParent is true when Source is RateSourceUnknown because this row
+	// is a logical child (e.g. VLAN unit) whose traffic is already counted by an
+	// AF_XDP-bound physical parent that succeeded on the same tick (#20437).
+	// The child row stays marked unavailable, while Total is not marked partial.
+	CoveredByParent  bool
 	RxPackets        uint64
 	RxBytes          uint64
 	TxPackets        uint64
@@ -398,7 +403,9 @@ func (h *RateHistory) Observe(now time.Time, rows []RateCounters, activeSessions
 			// interface's traffic and drops (#19776).
 			omittedSeries++
 			if cur.Source == RateSourceUnknown {
-				unknownCount++
+				if !cur.CoveredByParent {
+					unknownCount++
+				}
 				delete(h.overflowPrev, cur.Name)
 				delete(h.overflowMissed, cur.Name)
 				continue
@@ -448,7 +455,9 @@ func (h *RateHistory) Observe(now time.Time, rows []RateCounters, activeSessions
 		if cur.Source == RateSourceUnknown {
 			se.unavailable = true
 			se.hasLastSample = false
-			unknownCount++
+			if !cur.CoveredByParent {
+				unknownCount++
+			}
 			delete(h.prev, cur.Name)
 			continue
 		}
@@ -679,46 +688,56 @@ type rateBindingScopeProvider interface {
 	BindingIfindexScope() dpuserspace.BindingIfindexScope
 }
 
-// rateLinkOwnedByAFXDP reports whether link is an AF_XDP-bound physical parent
-// or a logical child of one, meaning host-stack kernel netlink counters bypass
-// its fast-path transit domain and must never be substituted for unavailable
-// AF_XDP measurements (#19774, #19373).
-func rateLinkOwnedByAFXDP(link netlink.Link, byIndex map[int]netlink.Link, scope dpuserspace.BindingIfindexScope) bool {
+// rateLinkAFXDPParent classifies link against AF_XDP binding scope:
+//   - (attrs.Index, false) if link itself is an AF_XDP-bound physical parent,
+//   - (parentIdx, true) if link is a logical child (e.g. VLAN unit) of a bound
+//     physical parent (#20437),
+//   - (0, false) if link is not owned by AF_XDP.
+func rateLinkAFXDPParent(link netlink.Link, byIndex map[int]netlink.Link, scope dpuserspace.BindingIfindexScope) (parentIdx int, isChild bool) {
 	if link == nil || len(scope.BoundParents) == 0 {
-		return false
+		return 0, false
 	}
 	attrs := link.Attrs()
 	if attrs == nil || attrs.Index <= 0 {
-		return false
+		return 0, false
 	}
 	if _, bound := scope.BoundParents[attrs.Index]; bound {
-		return true
+		return attrs.Index, false
 	}
-	if parentIdx, ok := scope.ChildParentByIfindex[attrs.Index]; ok && parentIdx > 0 && parentIdx != attrs.Index {
-		if _, bound := scope.BoundParents[parentIdx]; bound {
-			return true
+	if pIdx, ok := scope.ChildParentByIfindex[attrs.Index]; ok && pIdx > 0 && pIdx != attrs.Index {
+		if _, bound := scope.BoundParents[pIdx]; bound {
+			return pIdx, true
 		}
 	}
 	const maxDepth = 8
 	cur := attrs.ParentIndex
 	for depth := 0; depth < maxDepth; depth++ {
 		if cur <= 0 || cur == attrs.Index {
-			return false
+			return 0, false
 		}
 		if _, bound := scope.BoundParents[cur]; bound {
-			return true
+			return cur, true
 		}
 		parent, ok := byIndex[cur]
 		if !ok || parent == nil || parent.Attrs() == nil {
-			return false
+			return 0, false
 		}
 		next := parent.Attrs().ParentIndex
 		if next <= 0 || next == cur {
-			return false
+			return 0, false
 		}
 		cur = next
 	}
-	return false
+	return 0, false
+}
+
+// rateLinkOwnedByAFXDP reports whether link is an AF_XDP-bound physical parent
+// or a logical child of one, meaning host-stack kernel netlink counters bypass
+// its fast-path transit domain and must never be substituted for unavailable
+// AF_XDP measurements (#19774, #19373).
+func rateLinkOwnedByAFXDP(link netlink.Link, byIndex map[int]netlink.Link, scope dpuserspace.BindingIfindexScope) bool {
+	parentIdx, _ := rateLinkAFXDPParent(link, byIndex, scope)
+	return parentIdx > 0
 }
 
 func (s *Server) collectRateRows(cfg *config.Config, links []netlink.Link) []RateCounters {
@@ -757,6 +776,8 @@ func (s *Server) collectRateRows(cfg *config.Config, links []netlink.Link) []Rat
 
 	var rows []RateCounters
 	seenKernel := make(map[string]bool, len(names))
+	succeededDPByIfindex := make(map[int]bool, len(names))
+	childParentByRow := make(map[int]int)
 	for _, ifName := range names {
 		kernel := cfg.ResolveKernelIfName(ifName)
 		if kernel == "" || seenKernel[kernel] {
@@ -764,11 +785,13 @@ func (s *Server) collectRateRows(cfg *config.Config, links []netlink.Link) []Rat
 		}
 		seenKernel[kernel] = true
 		row := RateCounters{Name: ifName}
+		childParentIdx := 0
 		if link := linkByName[kernel]; link != nil && link.Attrs() != nil {
 			attrs := link.Attrs()
 			allowNetlinkFallback := !dpLoaded
 			if dpLoaded && attrs.Index > 0 {
 				ctrs, err := s.dp.ReadInterfaceCounters(attrs.Index)
+				parentIdx, isAFXDPChild := rateLinkAFXDPParent(link, linkByIndex, bindingScope)
 				switch {
 				case err == nil:
 					row.Source = RateSourceDataplane
@@ -776,10 +799,14 @@ func (s *Server) collectRateRows(cfg *config.Config, links []netlink.Link) []Rat
 					row.RxBytes = ctrs.RxBytes
 					row.TxPackets = ctrs.TxPackets
 					row.TxBytes = ctrs.TxBytes
-				case rateLinkOwnedByAFXDP(link, linkByIndex, bindingScope):
+					succeededDPByIfindex[attrs.Index] = true
+				case parentIdx > 0:
 					// #19774/#19373: never substitute host-stack netlink stats
 					// for an AF_XDP-bound parent or logical VLAN child.
 					allowNetlinkFallback = false
+					if isAFXDPChild && errors.Is(err, dataplane.ErrInterfaceCountersNotApplicable) {
+						childParentIdx = parentIdx
+					}
 				case errors.Is(err, dataplane.ErrInterfaceCountersNotApplicable):
 					// Kernel-only interface (e.g. fxp0/lo0): netlink stats are
 					// the authoritative traffic domain.
@@ -813,7 +840,15 @@ func (s *Server) collectRateRows(cfg *config.Config, links []netlink.Link) []Rat
 			row.HWDrops = hw.Total()
 			row.HWDropsSupported = true
 		}
+		if row.Source == RateSourceUnknown && childParentIdx > 0 {
+			childParentByRow[len(rows)] = childParentIdx
+		}
 		rows = append(rows, row)
+	}
+	for rowIdx, parentIdx := range childParentByRow {
+		if succeededDPByIfindex[parentIdx] {
+			rows[rowIdx].CoveredByParent = true
+		}
 	}
 	return rows
 }
