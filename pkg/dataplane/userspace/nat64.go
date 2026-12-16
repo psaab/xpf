@@ -149,6 +149,18 @@ func buildNAT64SnapshotsWithFeeds(cfg *config.Config, feedOverlay map[string][]s
 				if reason := config.SourceNATPoolUnusableReason(pool); reason != "" {
 					poolUnusable = true
 					poolUnusableReason = reason
+					// #19740 / #20286: preserve NAT64-specific exclude reasons
+					// when exclusions caused the unusable verdict on a non-empty pool.
+					if len(poolAddresses) > 0 && len(pool.ExcludeAddresses) > 0 &&
+						(reason == "empty_pool" || reason == "invalid_pool") {
+						if filtered, exErr := config.FilterSourceNATPoolExcludedV4Hosts(poolAddresses, pool.ExcludeAddresses); exErr != nil {
+							poolAddresses = []string{}
+							poolUnusableReason = "invalid_pool_exclude"
+						} else if len(filtered) == 0 {
+							poolAddresses = []string{}
+							poolUnusableReason = "all_addresses_excluded"
+						}
+					}
 				} else if pool.BlockAllocation != nil {
 					// #19741: lenient-load defense in depth — NAT64 does not
 					// enforce dynamic PBA subscriber block limits; fail closed
@@ -156,6 +168,20 @@ func buildNAT64SnapshotsWithFeeds(cfg *config.Config, feedOverlay map[string][]s
 					poolAddresses = []string{}
 					poolUnusable = true
 					poolUnusableReason = "nat64_pba_unsupported"
+				} else if pool.RoutingInstance != "" {
+					// #20069: lenient-load defense in depth — NAT64 does not
+					// honor source-pool routing-instance egress VRF override;
+					// fail closed instead of routing via the wrong VRF.
+					poolAddresses = []string{}
+					poolUnusable = true
+					poolUnusableReason = "nat64_routing_instance_unsupported"
+				} else if pool.PortOverloadingFactor > 0 {
+					// #20069: lenient-load defense in depth — NAT64 does not
+					// honor source-pool port-overloading-factor; fail closed
+					// instead of silently allocating without the factor.
+					poolAddresses = []string{}
+					poolUnusable = true
+					poolUnusableReason = "nat64_port_overloading_unsupported"
 				} else if len(pool.ExcludeAddresses) > 0 {
 					// #19740: apply source-pool address exclusions before
 					// publishing NAT64 pool members so NAT64 never mints
