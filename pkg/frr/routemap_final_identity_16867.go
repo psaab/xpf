@@ -232,6 +232,22 @@ func beltRouteMapIdentities16867(fc *FullConfig) []beltRouteMapIdentity16867 {
 			add("generated "+reserved.kind, reserved.name)
 		}
 	}
+	// #20202: register any active bare-token default-export maps emitted by
+	// renderBGPDefaultExport15157 so operator policies or composed chains
+	// deriving the same final rendered name fail closed.
+	if bareDefaults := collectBGPDefaultExportMaps20202(fc); len(bareDefaults) > 0 {
+		bareNames := make([]string, 0, len(bareDefaults))
+		for name := range bareDefaults {
+			if name == bgpDefaultExportName15157 {
+				continue
+			}
+			bareNames = append(bareNames, name)
+		}
+		sort.Strings(bareNames)
+		for _, name := range bareNames {
+			add("generated BGP bare-token default export", name)
+		}
+	}
 	if fc.ClusterMode {
 		add("generated cluster Null0 guard", clusterNull0DenyRouteMap15158)
 		// #19083: both static-NHT maps are emitted whenever ClusterMode is;

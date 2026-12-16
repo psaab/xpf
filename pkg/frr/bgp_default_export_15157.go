@@ -40,6 +40,7 @@ package frr
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/psaab/xpf/pkg/config"
@@ -92,70 +93,139 @@ func bgpNeighborNeedsDefaultExport15157(n *config.BGPNeighbor, bgp *config.BGPCo
 	return ref == ""
 }
 
+// bgpGlobalBareExportProtocols20202 delegates to the shared pkg/config SSOT
+// (#20202, #20113) so render-side default-export generation and commit-time
+// collision gating always compute the exact same bare-token protocol list.
+func bgpGlobalBareExportProtocols20202(bgp *config.BGPConfig, po *config.PolicyOptionsConfig) []string {
+	return config.BGPGlobalBareExportProtocols20202(bgp, po)
+}
+
+// bgpBareDefaultExportName20202 delegates to config.BGPBareDefaultExportName20202
+// so render and commit-time collision gates cannot drift on the generated name.
+func bgpBareDefaultExportName20202(protos []string) string {
+	return config.BGPBareDefaultExportName20202(protos)
+}
+
+// bgpNeighborDefaultExport20202 returns the generated #15157 default-export
+// route-map name and any inherited global bare-token source protocols for
+// neighbor n, or ("", nil) when n does not attach a default-export map.
+//
+// When another neighbor in the same BGP instance originates routes via a
+// defined export policy (#15157), a neighbor inheriting a global bare-token
+// export (e.g. `protocols bgp export static`) must keep advertising both BGP
+// routes and those explicitly exported global bare-token source protocols,
+// while still denying unrelated routes originated by other peers (#20202).
+func bgpNeighborDefaultExport20202(n *config.BGPNeighbor, bgp *config.BGPConfig, globalExportChain []string, po *config.PolicyOptionsConfig) (string, []string) {
+	if !bgpNeighborNeedsDefaultExport15157(n, bgp, globalExportChain, po) {
+		return "", nil
+	}
+	if !hasNonEmptyPolicy(n.Export) {
+		if protos := bgpGlobalBareExportProtocols20202(bgp, po); len(protos) > 0 {
+			return bgpBareDefaultExportName20202(protos), protos
+		}
+	}
+	return bgpDefaultExportName15157, nil
+}
+
 // bgpNeighborExportRef is what the neighbor export render sites in
 // protocols_render_bgp.go call: the normal chain reference or the #7625
 // emptied-chain deny (via bgpNeighborExportChainRef), else the generated
-// default-export map when #15157 requires it, else "".
+// default-export map when #15157/#20202 requires it, else "".
 func bgpNeighborExportRef(n *config.BGPNeighbor, bgp *config.BGPConfig, globalExportChain []string, po *config.PolicyOptionsConfig) string {
 	if ref := bgpNeighborExportChainRef(n, bgp, globalExportChain, po); ref != "" {
 		return ref
 	}
-	if bgpNeighborNeedsDefaultExport15157(n, bgp, globalExportChain, po) {
-		return bgpDefaultExportName15157
+	if name, _ := bgpNeighborDefaultExport20202(n, bgp, globalExportChain, po); name != "" {
+		return name
 	}
 	return ""
 }
 
 // bgpUsesDefaultExport15157 reports whether any neighbour in bgp
-// attaches the generated default-export map.
+// attaches the plain BGP-only generated default-export map.
 func bgpUsesDefaultExport15157(bgp *config.BGPConfig, po *config.PolicyOptionsConfig) bool {
 	if bgp == nil {
 		return false
 	}
 	globalExportChain := bgpGlobalExportChain(bgp, po)
 	for _, n := range bgp.Neighbors {
-		if bgpNeighborNeedsDefaultExport15157(n, bgp, globalExportChain, po) {
+		if name, _ := bgpNeighborDefaultExport20202(n, bgp, globalExportChain, po); name == bgpDefaultExportName15157 {
 			return true
 		}
 	}
 	return false
 }
 
-// renderBGPDefaultExport15157 emits the DEFINITION of the generated
-// default-export map when any attachment in fc references it (default
-// instance or any VRF), and "" when none does — so a config with no
-// #14586 origination, or where every neighbour carries its own export,
-// renders byte-identically to before. The definition is the Junos
-// default export policy: permit routes sourced from BGP itself, deny
-// everything else (redistributed/originated non-BGP routes included).
-func (m *Manager) renderBGPDefaultExport15157(fc *FullConfig) string {
+// collectBGPDefaultExportMaps20202 collects every generated #15157/#20202
+// default-export route-map referenced across fc.BGP and every VRF instance,
+// mapping route-map name -> extra bare-token source protocols (nil for the
+// plain BGP-only xpf-default-export-xpf-chain map).
+func collectBGPDefaultExportMaps20202(fc *FullConfig) map[string][]string {
 	if fc == nil {
-		return ""
+		return nil
 	}
-	used := bgpUsesDefaultExport15157(fc.BGP, fc.PolicyOptions)
-	if !used {
-		for _, inst := range fc.Instances {
-			if bgpUsesDefaultExport15157(inst.BGP, fc.PolicyOptions) {
-				used = true
-				break
+	maps := make(map[string][]string)
+	visit := func(bgp *config.BGPConfig) {
+		if bgp == nil {
+			return
+		}
+		globalExportChain := bgpGlobalExportChain(bgp, fc.PolicyOptions)
+		for _, n := range bgp.Neighbors {
+			if name, protos := bgpNeighborDefaultExport20202(n, bgp, globalExportChain, fc.PolicyOptions); name != "" {
+				if _, exists := maps[name]; !exists {
+					maps[name] = protos
+				}
 			}
 		}
 	}
-	if !used {
+	visit(fc.BGP)
+	for _, inst := range fc.Instances {
+		visit(inst.BGP)
+	}
+	return maps
+}
+
+// renderBGPDefaultExport15157 emits the DEFINITION of every generated
+// default-export map referenced in fc (default instance or any VRF), and ""
+// when none is referenced — so a config with no #14586 origination, or where
+// every neighbour carries its own export, renders byte-identically to before.
+// Plain empty exports permit routes sourced from BGP itself and deny the rest;
+// inherited global bare-token exports additionally permit their explicitly
+// redistributed source protocol(s) while still denying unrelated peer
+// originations (#20202).
+func (m *Manager) renderBGPDefaultExport15157(fc *FullConfig) string {
+	maps := collectBGPDefaultExportMaps20202(fc)
+	if len(maps) == 0 {
 		return ""
 	}
+	names := make([]string, 0, len(maps))
+	for name := range maps {
+		names = append(names, name)
+	}
+	sort.Strings(names)
 	var b strings.Builder
-	fmt.Fprintf(&b, "route-map %s permit 10\n", frrName(bgpDefaultExportName15157))
-	b.WriteString(" match source-protocol bgp\n")
-	b.WriteString("exit\n")
-	fmt.Fprintf(&b, "route-map %s deny 20\n", frrName(bgpDefaultExportName15157))
-	b.WriteString("exit\n")
-	b.WriteString("!\n")
+	for _, name := range names {
+		protos := maps[name]
+		seq := 10
+		fmt.Fprintf(&b, "route-map %s permit %d\n", frrName(name), seq)
+		b.WriteString(" match source-protocol bgp\n")
+		b.WriteString("exit\n")
+		seq += 10
+		for _, p := range protos {
+			fmt.Fprintf(&b, "route-map %s permit %d\n", frrName(name), seq)
+			fmt.Fprintf(&b, " match source-protocol %s\n", p)
+			b.WriteString("exit\n")
+			seq += 10
+		}
+		fmt.Fprintf(&b, "route-map %s deny %d\n", frrName(name), seq)
+		b.WriteString("exit\n")
+		b.WriteString("!\n")
+	}
 	return b.String()
 }
 
 // bgpDefaultExportCollision15157 is the render-side fail-closed guard
-// for the generated default-export name, mirroring
+// for every generated default-export name (#15157, #20202), mirroring
 // emptiedChainDenyCollision (#7625). FRR merges same-named route-map
 // definitions, so an operator policy-statement of this exact name
 // would fuse its (possibly permit) sequences into the default export
@@ -168,27 +238,26 @@ func bgpDefaultExportCollision15157(fc *FullConfig) error {
 	if fc == nil || fc.PolicyOptions == nil {
 		return nil
 	}
-	if _, ok := fc.PolicyOptions.PolicyStatements[bgpDefaultExportName15157]; !ok {
+	maps := collectBGPDefaultExportMaps20202(fc)
+	if len(maps) == 0 {
 		return nil
 	}
-	used := bgpUsesDefaultExport15157(fc.BGP, fc.PolicyOptions)
-	if !used {
-		for _, inst := range fc.Instances {
-			if bgpUsesDefaultExport15157(inst.BGP, fc.PolicyOptions) {
-				used = true
-				break
-			}
+	names := make([]string, 0, len(maps))
+	for name := range maps {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if _, ok := fc.PolicyOptions.PolicyStatements[name]; ok {
+			return fmt.Errorf(
+				"the reserved default-export route-map %q collides with an operator "+
+					"policy-statement of that exact name; FRR merges same-named route-maps, so "+
+					"the operator policy's sequences would fuse into the Junos default export "+
+					"and could reopen the cross-neighbour route leak it closes — refusing to "+
+					"render (rename the policy-statement, #15157)", name)
 		}
 	}
-	if !used {
-		return nil
-	}
-	return fmt.Errorf(
-		"the reserved default-export route-map %q collides with an operator "+
-			"policy-statement of that exact name; FRR merges same-named route-maps, so "+
-			"the operator policy's sequences would fuse into the Junos default export "+
-			"and could reopen the cross-neighbour route leak it closes — refusing to "+
-			"render (rename the policy-statement, #15157)", bgpDefaultExportName15157)
+	return nil
 }
 
 // bgpExportOriginationInstances15157 returns the set of BGP instances
