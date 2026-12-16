@@ -985,6 +985,190 @@ class FairnessCosActiveFwTests(unittest.TestCase):
             ).read_text(encoding="utf-8")
             self.assertIn("cos_ifindex=14\ncos_iface=explicit\n", meas_env)
 
+    # ---- #20406: split-RG / dual-primary active_fw_detect regressions ----
+
+    def _run_active_fw_detect(
+        self,
+        tmp_path: pathlib.Path,
+        fw0_stats: str,
+        fw1_stats: str,
+        extra_args: list[str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        fake_incus = tmp_path / "incus"
+        fw0_file = tmp_path / "fw0.stats"
+        fw1_file = tmp_path / "fw1.stats"
+        fw0_file.write_text(fw0_stats, encoding="utf-8")
+        fw1_file.write_text(fw1_stats, encoding="utf-8")
+        _write_exec(
+            fake_incus,
+            textwrap.dedent(
+                f"""\
+                #!/usr/bin/env bash
+                case "$2" in
+                    *fw0) cat "{fw0_file}" ;;
+                    *fw1) cat "{fw1_file}" ;;
+                    *) exit 1 ;;
+                esac
+                """
+            ),
+        )
+        args = " ".join(extra_args or [])
+        cmd = (
+            f'source "{HERE / "active-fw.sh"}"; '
+            f"active_fw_detect {args} loss:xpf-userspace-fw0 loss:xpf-userspace-fw1"
+        )
+        env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"}
+        return subprocess.run(
+            ["bash", "-c", cmd],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+
+    def test_active_fw_detect_two_rg_split_fails_closed_20406(self):
+        split_fw0 = (
+            "Enabled: true\n"
+            "Forwarding supported: true\n"
+            "HA groups: rg0 active=true watchdog=1; rg1 active=true watchdog=1; rg2 active=false watchdog=1\n"
+        )
+        split_fw1 = (
+            "Enabled: true\n"
+            "Forwarding supported: true\n"
+            "HA groups: rg0 active=false watchdog=1; rg1 active=false watchdog=1; rg2 active=true watchdog=1\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            # Both split orders must fail closed for whole-cluster primary detection.
+            for label, s0, s1 in (
+                ("rg1=fw0,rg2=fw1", split_fw0, split_fw1),
+                ("rg1=fw1,rg2=fw0", split_fw1, split_fw0),
+            ):
+                res = self._run_active_fw_detect(tmp_path, s0, s1)
+                self.assertNotEqual(res.returncode, 0, f"{label}: {res.stdout}{res.stderr}")
+                self.assertEqual(res.stdout.strip(), "", f"{label}: must print nothing on stdout")
+                self.assertIn("split/partial", res.stderr, f"{label}: {res.stderr}")
+
+            # Explicit --rg N selects the exact RG owner on split ownership.
+            res_rg1 = self._run_active_fw_detect(
+                tmp_path, split_fw0, split_fw1, ["--rg", "1"]
+            )
+            self.assertEqual(res_rg1.returncode, 0, res_rg1.stderr)
+            self.assertEqual(res_rg1.stdout.strip(), "loss:xpf-userspace-fw0")
+            res_rg2 = self._run_active_fw_detect(
+                tmp_path, split_fw0, split_fw1, ["--rg", "2"]
+            )
+            self.assertEqual(res_rg2.returncode, 0, res_rg2.stderr)
+            self.assertEqual(res_rg2.stdout.strip(), "loss:xpf-userspace-fw1")
+
+    def test_active_fw_detect_dual_primary_and_partial_split_brain_fail_closed_20406(self):
+        all_active = (
+            "Enabled: true\n"
+            "Forwarding supported: true\n"
+            "HA groups: rg0 active=true watchdog=1; rg1 active=true watchdog=1; rg2 active=true watchdog=1\n"
+        )
+        all_standby = (
+            "Enabled: true\n"
+            "Forwarding supported: false\n"
+            "HA groups: rg0 active=false watchdog=1; rg1 active=false watchdog=1; rg2 active=false watchdog=1\n"
+        )
+        partial = (
+            "Enabled: true\n"
+            "Forwarding supported: true\n"
+            "HA groups: rg0 active=false watchdog=1; rg1 active=true watchdog=1; rg2 active=false watchdog=1\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            # Full sole ownership on fw0 passes; on fw1 passes.
+            r0 = self._run_active_fw_detect(tmp_path, all_active, all_standby)
+            self.assertEqual(r0.returncode, 0, r0.stderr)
+            self.assertEqual(r0.stdout.strip(), "loss:xpf-userspace-fw0")
+            r1 = self._run_active_fw_detect(tmp_path, all_standby, all_active)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertEqual(r1.stdout.strip(), "loss:xpf-userspace-fw1")
+
+            # Dual-primary fails closed (whole-cluster and RG-scoped).
+            rd = self._run_active_fw_detect(tmp_path, all_active, all_active)
+            self.assertNotEqual(rd.returncode, 0, rd.stdout + rd.stderr)
+            self.assertIn("dual-primary", rd.stderr)
+            rd_rg2 = self._run_active_fw_detect(
+                tmp_path, all_active, all_active, ["--rg", "2"]
+            )
+            self.assertNotEqual(rd_rg2.returncode, 0, rd_rg2.stdout + rd_rg2.stderr)
+
+            # Partial split-brain (fw0 all active, fw1 partial) fails closed.
+            rp = self._run_active_fw_detect(tmp_path, all_active, partial)
+            self.assertNotEqual(rp.returncode, 0, rp.stdout + rp.stderr)
+            self.assertIn("split/partial", rp.stderr)
+
+            # Invalid stats on peer fails closed even if fw0 is active.
+            ri = self._run_active_fw_detect(tmp_path, all_active, "garbage output\n")
+            self.assertNotEqual(ri.returncode, 0, ri.stdout + ri.stderr)
+            self.assertIn("invalid", ri.stderr)
+
+    def test_headroom_fails_closed_void_on_split_rg_ownership_20406(self):
+        split_fw0 = (
+            "Enabled: true\n"
+            "Forwarding supported: true\n"
+            "HA groups: rg0 active=true watchdog=1; rg1 active=true watchdog=1; rg2 active=false watchdog=1\n"
+        )
+        split_fw1 = (
+            "Enabled: true\n"
+            "Forwarding supported: true\n"
+            "HA groups: rg0 active=false watchdog=1; rg1 active=false watchdog=1; rg2 active=true watchdog=1\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            fakes = self._make_headroom_fakes(tmp_path)
+            fw0_file = tmp_path / "fw0.stats"
+            fw1_file = tmp_path / "fw1.stats"
+            fw0_file.write_text(split_fw0, encoding="utf-8")
+            fw1_file.write_text(split_fw1, encoding="utf-8")
+            fake_incus = tmp_path / "incus"
+            _write_exec(
+                fake_incus,
+                textwrap.dedent(
+                    f"""\
+                    #!/usr/bin/env bash
+                    case "$*" in
+                        *"show chassis cluster data-plane statistics"*)
+                            case "$2" in
+                                *fw0) cat "{fw0_file}" ;;
+                                *fw1) cat "{fw1_file}" ;;
+                            esac
+                            ;;
+                    esac
+                    """
+                ),
+            )
+            env = {
+                **os.environ,
+                "PATH": f"{tmp_path}:{os.environ['PATH']}",
+                "APPLY_CONFIG": "0",
+                "APPLY_COS_CONFIG": str(fakes["fake_apply"]),
+                "APPLY_LOG": str(fakes["apply_log"]),
+                "ARTIFACT_ROOT": str(fakes["artifact_root"]),
+                "COS_IFINDEX": "14",
+                "METRICS_URL": "http://127.0.0.1:8080/metrics",
+                "SWEEP": str(fakes["fake_sweep"]),
+            }
+            env.pop("BPFRX_CLUSTER_ENV", None)
+            env.pop("TARGET_VM", None)
+            result = subprocess.run(
+                [str(HEADROOM)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn(
+                "COS_GATE fairness-cos-throughput-headroom VOID reason=active-primary-unavailable",
+                result.stdout,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
