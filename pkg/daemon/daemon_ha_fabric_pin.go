@@ -289,8 +289,8 @@ func (d *Daemon) seedFabricMemberSigs(generation uint64, cc *config.ClusterConfi
 		return
 	}
 	sigs := [2]string{
-		fabricMemberSignature(cfg, cc.FabricInterface),
-		fabricMemberSignature(cfg, cc.Fabric1Interface),
+		fabricPeerMemberSignature(cfg, cc, 0),
+		fabricPeerMemberSignature(cfg, cc, 1),
 	}
 	if sigs[0] == "" && sigs[1] == "" {
 		return
@@ -309,37 +309,93 @@ func (d *Daemon) seedFabricMemberSigs(generation uint64, cc *config.ClusterConfi
 	d.fabricMu.Unlock()
 }
 
-func fabricMemberSignature(cfg *config.Config, fabName string) string {
-	if cfg == nil || fabName == "" {
+// fabricPeerMemberSignature returns a canonical sorted signature of the
+// REMOTE PEER's fabric member-interfaces for slot (0 = primary fabric,
+// 1 = secondary fabric) (#19489, #20129).
+//
+// Keying the live member-swap rotation window on the remote peer's member
+// identity (rather than the local selected fab's full member list) fixes the
+// shipped single-fabric split-stanza topology where node 0 selects fab0
+// (ge-0/...) and node 1 selects fab1 (ge-7/...): a peer NIC swap changes the
+// observer's peer-member signature and authorizes rotation without opening a
+// spurious rotation window on the swapping node for its unchanged peer.
+func fabricPeerMemberSignature(cfg *config.Config, cc *config.ClusterConfig, slot int) string {
+	if cfg == nil {
 		return ""
 	}
-	ifCfg := cfg.Interfaces.Interfaces[fabName]
-	if ifCfg == nil {
+	if cc == nil {
+		cc = cfg.Chassis.Cluster
+	}
+	if cc == nil {
 		return ""
 	}
-	members := make([]string, 0, len(ifCfg.FabricMembers)+1)
-	seen := make(map[string]struct{}, len(ifCfg.FabricMembers)+1)
-	for _, m := range ifCfg.FabricMembers {
-		if m == "" {
-			continue
+	var localFab string
+	switch slot {
+	case 0:
+		localFab = cc.FabricInterface
+	case 1:
+		localFab = cc.Fabric1Interface
+	default:
+		return ""
+	}
+	if localFab == "" {
+		return ""
+	}
+
+	collectPeerMembers := func(fabName string) []string {
+		ifCfg := cfg.Interfaces.Interfaces[fabName]
+		if ifCfg == nil {
+			return nil
 		}
-		if _, dup := seen[m]; !dup {
-			seen[m] = struct{}{}
-			members = append(members, m)
+		var out []string
+		seen := make(map[string]struct{}, len(ifCfg.FabricMembers))
+		for _, m := range ifCfg.FabricMembers {
+			if m == "" {
+				continue
+			}
+			if ifSlot := config.InterfaceSlot(m); ifSlot >= 0 {
+				if config.SlotToNodeID(ifSlot) == cc.NodeID {
+					continue
+				}
+			} else if ifCfg.LocalFabricMember != "" && m == ifCfg.LocalFabricMember {
+				continue
+			}
+			if _, dup := seen[m]; !dup {
+				seen[m] = struct{}{}
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+
+	members := collectPeerMembers(localFab)
+	// Shipped single-fabric split-stanza topology (#20129): when slot 0 is the
+	// sole active fabric (Fabric1Interface == "") and localFab lists only local
+	// members, the remote peer's members live under the sibling fab stanza
+	// (fab0 <-> fab1).
+	if len(members) == 0 && slot == 0 && cc.Fabric1Interface == "" {
+		var siblingFab string
+		switch localFab {
+		case "fab0":
+			siblingFab = "fab1"
+		case "fab1":
+			siblingFab = "fab0"
+		}
+		if siblingFab != "" {
+			members = collectPeerMembers(siblingFab)
 		}
 	}
-	if ifCfg.LocalFabricMember != "" {
-		if _, dup := seen[ifCfg.LocalFabricMember]; !dup {
-			members = append(members, ifCfg.LocalFabricMember)
-		}
+	if len(members) == 0 {
+		return ""
 	}
 	sort.Strings(members)
 	return strings.Join(members, ",")
 }
 
 // reconcileFabricMemberPins opens a live peer-MAC rotation window when an
-// explicit config apply changes a fabric's member-interfaces set (for example
-// a live peer fabric NIC swap without rebooting the peer chassis) (#19489).
+// explicit config apply changes a fabric peer's member-interfaces set (for
+// example a live peer fabric NIC swap without rebooting the peer chassis)
+// (#19489, #20129).
 //
 // Crucially, on an RG0 primary committing BEFORE config-sync reaches the peer,
 // the old peer MAC stays pinned for hitless forwarding while memberSwapOldMAC
@@ -352,8 +408,8 @@ func (d *Daemon) reconcileFabricMemberPins(cfg *config.Config) {
 	}
 	cc := cfg.Chassis.Cluster
 	sigs := [2]string{
-		fabricMemberSignature(cfg, cc.FabricInterface),
-		fabricMemberSignature(cfg, cc.Fabric1Interface),
+		fabricPeerMemberSignature(cfg, cc, 0),
+		fabricPeerMemberSignature(cfg, cc, 1),
 	}
 	type swapped struct {
 		label  string

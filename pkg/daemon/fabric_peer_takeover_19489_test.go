@@ -1026,8 +1026,10 @@ func TestFabricPeerDualFabricSharedPinAndRateLimit19489(t *testing.T) {
 	gotSig := f.d.fabricSlots[0].memberSig
 	gotSig1 := f.d.fabricSlots[1].memberSig
 	f.d.fabricMu.RUnlock()
-	if gotSig != "ge-0/0/0,ge-7/0/0" || gotSig1 != "ge-0/0/1,ge-7/0/1" {
-		t.Fatalf("seedFabricMemberSigs boot memberSigs = (%q, %q), want (%q, %q)", gotSig, gotSig1, "ge-0/0/0,ge-7/0/0", "ge-0/0/1,ge-7/0/1")
+	// #20129: memberSig tracks only the remote peer's fabric members so local-
+	// only member edits do not open a peer-MAC rotation window.
+	if gotSig != "ge-7/0/0" || gotSig1 != "ge-7/0/1" {
+		t.Fatalf("seedFabricMemberSigs boot memberSigs = (%q, %q), want (%q, %q)", gotSig, gotSig1, "ge-7/0/0", "ge-7/0/1")
 	}
 
 	// Shared peer IP with UNPINNED slot 1: clearing slot 0 must NOT leak the
