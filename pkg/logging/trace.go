@@ -73,6 +73,9 @@ func sanitizeTraceFileName(name string) error {
 	if filepath.IsAbs(name) || name != filepath.Base(name) {
 		return fmt.Errorf("trace filename must be a bare name, not a path: %q", name)
 	}
+	if strings.HasPrefix(name, TraceLockFilePrefix) {
+		return fmt.Errorf("trace filename %q uses reserved lock prefix %q", name, TraceLockFilePrefix)
+	}
 	return nil
 }
 
@@ -132,32 +135,12 @@ func openTraceFile(name string) (*os.File, error) {
 	return openHardenedAuditLog(filepath.Join(traceLogDir, name), os.O_APPEND)
 }
 
-// ensureTraceLogDir creates traceLogDir 0700 after an #8482-style Lstat check
-// (mirrors cli.openTraceFile): MkdirAll stats THROUGH a symlink, so a
-// pre-existing symlink at traceLogDir would otherwise redirect the
-// O_NOFOLLOW file open to <target>/<name>. Fail closed on a symlinked or
-// non-directory trace dir and on any Lstat error that is not "absent".
-func ensureTraceLogDir() error {
-	if fi, err := os.Lstat(traceLogDir); err == nil {
-		if fi.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("trace dir %s is a symlink; refusing to write root-owned flow telemetry through it (#8482, #16576)", traceLogDir)
-		}
-		if !fi.IsDir() {
-			return fmt.Errorf("trace dir %s exists and is not a directory (mode %v); refusing to write flow telemetry (#8482, #16576)", traceLogDir, fi.Mode())
-		}
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("stat trace dir %s: %w", traceLogDir, err)
-	}
-	if err := os.MkdirAll(traceLogDir, 0o700); err != nil {
-		return fmt.Errorf("create trace dir: %w", err)
-	}
-	return nil
-}
-
 // TraceWriter writes matching flow events to a trace file with rotation.
 type TraceWriter struct {
-	mu   sync.Mutex
-	file *os.File
+	mu            sync.Mutex
+	file          *os.File
+	lock          *TraceFileLock // cross-process & cross-owner advisory lock (#20557)
+	seenRotateGen uint64         // last observed lock.RotateGen() (#20557)
 	// #9118 recovery bookkeeping for a writer wedged by a failed rotation
 	// reopen. See locallog_reopen_9118.go.
 	wedge    wedgeState9118
@@ -438,20 +421,28 @@ func NewTraceWriter(opts *config.FlowTraceoptions) (*TraceWriter, error) {
 	}
 
 	// Open trace file under the dedicated traceLogDir (O_NOFOLLOW,
-	// regular-file checked, 0600), creating it 0700 first (#16576, #8482).
-	if err := ensureTraceLogDir(); err != nil {
+	// regular-file checked, 0600), creating it 0700 first (#16576, #8482),
+	// after acquiring the cross-process & cross-owner advisory lock (#20557).
+	// Hold LockWrite across open + stat + RotateGen capture so a concurrent
+	// retiring writer's rotation cannot race the initial inode open.
+	lock, err := acquirePersistentTraceFileLock(traceLogDir, name)
+	if err != nil {
 		return nil, err
 	}
+	lock.LockWrite()
 	f, err := openTraceFile(name)
 	if err != nil {
+		lock.UnlockWrite()
+		_ = lock.Release()
 		return nil, fmt.Errorf("open trace file: %w", err)
 	}
 	tw.file = f
-
-	// Get current file size
-	if info, err := f.Stat(); err == nil {
+	tw.lock = lock
+	if info, statErr := f.Stat(); statErr == nil {
 		tw.written = info.Size()
 	}
+	tw.seenRotateGen = lock.RotateGen()
+	lock.UnlockWrite()
 
 	// #9025: start the writer goroutine last, once the handle and size are set,
 	// so it can never observe a half-built writer.
@@ -477,6 +468,10 @@ func (tw *TraceWriter) Close() {
 	if tw.file != nil {
 		tw.file.Close()
 		tw.file = nil
+	}
+	if tw.lock != nil {
+		_ = tw.lock.Release()
+		tw.lock = nil
 	}
 	tw.countsFinal.Store(true)
 }
@@ -516,6 +511,26 @@ func (tw *TraceWriter) HandleEvent(rec EventRecord, raw []byte) {
 func (tw *TraceWriter) writeLine(line string) {
 	tw.mu.Lock()
 	defer tw.mu.Unlock()
+	if tw.lock != nil {
+		tw.lock.LockWrite()
+		defer tw.lock.UnlockWrite()
+		// If a sibling reloaded TraceWriter rotated the active file after we
+		// opened tw.file, reopen the fresh active pathname rather than writing
+		// into the rotated `.1` archive inode (#20557).
+		if tw.file != nil && tw.seenRotateGen != tw.lock.RotateGen() {
+			_ = tw.file.Close()
+			tw.file = nil
+			if f, err := openTraceFile(tw.name); err == nil {
+				tw.file = f
+				if info, statErr := f.Stat(); statErr == nil {
+					tw.written = info.Size()
+				} else {
+					tw.written = 0
+				}
+				tw.seenRotateGen = tw.lock.RotateGen()
+			}
+		}
+	}
 
 	// #9118: try to recover a wedge first. rotate() is reached only from a
 	// successful write, so once the handle is nil nothing else can ever reopen
@@ -529,6 +544,9 @@ func (tw *TraceWriter) writeLine(line string) {
 		tw.droppedWrites.Add(1)
 		tw.warnRateLimited(&tw.lastDropWarn, "flow-trace write dropped: file unavailable after failed rotation", errFileUnavailable)
 		return
+	}
+	if tw.lock != nil {
+		tw.seenRotateGen = tw.lock.RotateGen()
 	}
 
 	n, err := tw.file.WriteString(line)
@@ -722,9 +740,16 @@ func (tw *TraceWriter) rotate() error {
 		}
 		return fmt.Errorf("rotate rename %s: %w", tw.path, renameErr)
 	}
-	// The active file rotated cleanly (fresh empty file); reset the byte count.
-	// shiftErr is non-nil only when a retained generation could not be shifted;
-	// surface it so the caller warns, but the active rotation itself succeeded.
+	// The active file rotated cleanly (fresh empty file); reset the byte count
+	// and advance the shared rotation generation so any same-process reloaded
+	// writer reopens the fresh active file instead of the rolled `.1` inode
+	// (#20557). shiftErr is non-nil only when a retained generation could not
+	// be shifted; surface it so the caller warns, but the active rotation
+	// itself succeeded.
 	tw.written = 0
+	if tw.lock != nil {
+		tw.lock.NoteRotation()
+		tw.seenRotateGen = tw.lock.RotateGen()
+	}
 	return shiftErr
 }

@@ -1059,10 +1059,15 @@ func (d *Daemon) reconcileFlowTrace(cfg *config.Config, er *logging.EventReader)
 	to := cfg.Security.Flow.Traceoptions
 	enabled := to != nil && to.File != ""
 
+	// Serialize build + pointer swap + old.Close() under traceReconMu so
+	// concurrent reconciles hand off the advisory TraceFileLock cleanly and
+	// never leak or double-close a writer (#3932, #19508, #20557).
+	d.traceReconMu.Lock()
 	var tw *logging.TraceWriter
 	if enabled {
 		w, err := logging.NewTraceWriter(to)
 		if err != nil {
+			d.traceReconMu.Unlock()
 			// Keep the current writer running rather than dropping tracing on a
 			// bad reconcile (mirrors the flowexport #3742 keep-old-on-build-
 			// failure posture). Nothing is swapped, so no callback/writer leak.
@@ -1080,11 +1085,9 @@ func (d *Daemon) reconcileFlowTrace(cfg *config.Config, er *logging.EventReader)
 
 	// Swap the live writer (possibly nil), fold retired counters atomically
 	// with the pointer swap (#19508), and close the one it replaced. The
-	// callback reads the pointer lock-free; traceReconMu serializes concurrent
-	// reconciles so exactly one writer is closed per swap, while traceStats's
-	// internal leaf lock linearizes Swap against /metrics scrapes without
-	// holding that lock across old.Close().
-	d.traceReconMu.Lock()
+	// callback reads the pointer lock-free; traceStats's internal leaf lock
+	// linearizes Swap against /metrics scrapes without holding that lock
+	// across old.Close().
 	old := d.traceStats.Swap(&d.traceWriterPtr, tw)
 	if old != nil && old != tw {
 		old.Close()

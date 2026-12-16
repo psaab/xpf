@@ -51,6 +51,9 @@ func sanitizeTraceFilename(name string) error {
 	if name != filepath.Base(name) {
 		return fmt.Errorf("trace filename must be a bare name, not a path: %q", name)
 	}
+	if strings.HasPrefix(name, logging.TraceLockFilePrefix) {
+		return fmt.Errorf("trace filename %q uses reserved lock prefix %q", name, logging.TraceLockFilePrefix)
+	}
 	return nil
 }
 
@@ -257,6 +260,7 @@ type traceWriter struct {
 	maxSize      int64
 	maxFiles     int
 	f            *os.File
+	lock         *logging.TraceFileLock
 	written      int64
 	beforeRotate func() error
 }
@@ -291,7 +295,20 @@ func (w *traceWriter) writeLine(line string) error {
 	return err
 }
 
-func (w *traceWriter) close() error { return w.f.Close() }
+func (w *traceWriter) close() error {
+	var err error
+	if w.f != nil {
+		err = w.f.Close()
+		w.f = nil
+	}
+	if w.lock != nil {
+		if lerr := w.lock.Release(); err == nil {
+			err = lerr
+		}
+		w.lock = nil
+	}
+	return err
+}
 
 // monitorFlowFilter holds the criteria for a single named flow filter.
 type monitorFlowFilter struct {
@@ -388,6 +405,7 @@ type monitorFlowState struct {
 	filters  map[string]*monitorFlowFilter
 	active   bool
 	cancel   context.CancelFunc // cancel the active monitor goroutine
+	done     chan struct{}      // closed after the monitor goroutine closes its writer & lock
 	sub      *logging.Subscription
 	dropped  uint64 // total event-buffer records lost by the current/last trace
 	// lastErr records the reason the writer goroutine last stopped on its
@@ -812,10 +830,18 @@ func (c *CLI) handleMonitorSecurityFlowStart() error {
 	}
 	maxSize, maxFiles := effectiveMonitorTraceRotation(c.monitorFlow.fileSize, c.monitorFlow.files)
 
+	fileLock, err := logging.AcquireConsoleTraceFileLock(traceLogDir, traceName)
+	if err != nil {
+		c.monitorFlow.active = false
+		c.monitorFlow.mu.Unlock()
+		return fmt.Errorf("failed to lock trace file: %w", err)
+	}
+
 	// Open trace file inside /var/log with a sanitized basename, O_NOFOLLOW,
 	// regular-file verification and mode 0600 (#3378).
 	logFile, _, err := openTraceFile(c.monitorFlow.filename)
 	if err != nil {
+		_ = fileLock.Release()
 		c.monitorFlow.active = false
 		c.monitorFlow.mu.Unlock()
 		return fmt.Errorf("failed to open trace file: %w", err)
@@ -827,21 +853,29 @@ func (c *CLI) handleMonitorSecurityFlowStart() error {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	c.monitorFlow.cancel = cancel
+	done := make(chan struct{})
+	c.monitorFlow.done = done
 	c.monitorFlow.mu.Unlock()
 
 	// Run the monitor goroutine in the background. The writer enforces the
 	// configured size/files rotation so the trace cannot grow unbounded under
 	// a deny storm or a broad filter (#3379).
 	writer := newTraceWriter(traceName, logFile, maxSize, maxFiles)
+	writer.lock = fileLock
 	writer.beforeRotate = func() error {
 		return c.checkTraceFileCollisionWithTraceoptions(traceName)
 	}
 	go func() {
+		defer close(done)
 		defer writer.close()
 		var gaps logging.EventGapTracker
 		writerFailed := false
 		recordWriterError := func(err error) {
 			writerFailed = true
+			// Release the active file and advisory lock BEFORE marking the
+			// monitor inactive so an immediate restart on the same filename
+			// observes the lock already released (#4883-B, #20557).
+			_ = writer.close()
 			// Rotation or write failed; stop tracing rather than grow the
 			// active file without bound. Clear the monitor state under the
 			// lock so show stops reporting Active and a fresh start is accepted.
@@ -911,23 +945,30 @@ func (c *CLI) handleMonitorSecurityFlowStart() error {
 	return nil
 }
 
-// handleMonitorSecurityFlowStop stops flow tracing.
+// handleMonitorSecurityFlowStop stops flow tracing and waits for the writer
+// goroutine to flush, close the trace file, and release its advisory lock.
 func (c *CLI) handleMonitorSecurityFlowStop() error {
 	if c.monitorFlow == nil {
 		return nil
 	}
 	c.monitorFlow.mu.Lock()
-	defer c.monitorFlow.mu.Unlock()
 
 	if c.monitorFlow.cancel != nil {
 		c.monitorFlow.cancel()
 		c.monitorFlow.cancel = nil
 	}
+	done := c.monitorFlow.done
+	c.monitorFlow.done = nil
 	if c.monitorFlow.sub != nil {
 		c.monitorFlow.dropped = c.monitorFlow.sub.Dropped()
 	}
 	c.monitorFlow.sub = nil
 	c.monitorFlow.active = false
+	c.monitorFlow.mu.Unlock()
+
+	if done != nil {
+		<-done
+	}
 	// Silent success per Junos behavior.
 	return nil
 }

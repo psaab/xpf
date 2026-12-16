@@ -38,6 +38,13 @@ func validateFlowTraceProtocol15679(raw string) error {
 	return nil
 }
 
+// FlowTraceLockFilePrefix is the reserved sidecar lockfile prefix used by
+// pkg/logging's advisory flow-trace locking (#20557). Operator-supplied
+// flow-trace filenames starting with this prefix are rejected at commit,
+// runtime, and console monitor entrypoints so an operator cannot hijack or
+// rotate a live lockfile.
+const FlowTraceLockFilePrefix = ".xpf-trace-lock-"
+
 // flowTraceFileNameError reports why an operator-supplied
 // `security flow traceoptions file <name>` value is unsafe, or nil if the
 // value is an acceptable bare basename. The persistent flow-trace file always
@@ -64,6 +71,9 @@ func flowTraceFileNameError(name string) error {
 	if filepath.IsAbs(name) || name != filepath.Base(name) {
 		return fmt.Errorf("trace filename %q must be a bare name, not a path "+
 			"(the file is written under /var/log/xpf-flow-trace)", name)
+	}
+	if strings.HasPrefix(name, FlowTraceLockFilePrefix) {
+		return fmt.Errorf("trace filename %q uses reserved lock prefix %q", name, FlowTraceLockFilePrefix)
 	}
 	return nil
 }
