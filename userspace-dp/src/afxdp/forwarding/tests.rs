@@ -6277,7 +6277,7 @@ fn learn_dynamic_neighbor_same_mac_relearn_is_noop_precheck() {
 }
 
 #[test]
-fn learn_dynamic_neighbor_mac_flip_updates_both_keys() {
+fn learn_dynamic_neighbor_refuses_mac_flip_on_both_keys_20300() {
     let state = build_forwarding_state(&nat_snapshot());
     let dynamic_neighbors = Arc::new(ShardedNeighborMap::new());
     let ip = IpAddr::V4(Ipv4Addr::new(172, 16, 80, 200));
@@ -6285,13 +6285,46 @@ fn learn_dynamic_neighbor_mac_flip_updates_both_keys() {
     learn_dynamic_neighbor(&state, &dynamic_neighbors, 11, 80, ip, LEARN_MAC_B);
     assert_eq!(
         dynamic_neighbors.get(&(11, ip)).map(|e| e.mac),
-        Some(LEARN_MAC_B)
+        Some(LEARN_MAC_A),
+        "RX source-learn must refuse replacing a live differing MAC on parent key"
     );
     assert_eq!(
         dynamic_neighbors.get(&(12, ip)).map(|e| e.mac),
-        Some(LEARN_MAC_B)
+        Some(LEARN_MAC_A),
+        "RX source-learn must refuse replacing a live differing MAC on logical key"
     );
     assert_eq!(dynamic_neighbors.len(), 2);
+    assert!(
+        dynamic_neighbors.rx_learn_overwrite_refusals() >= 1,
+        "refused RX MAC flip must increment rx_learn_overwrite_refusals"
+    );
+
+    // Production post-admission leg also enforces create/refresh-only.
+    let mut dedup = LearnedNeighborDedup::default();
+    let meta = UserspaceDpMeta {
+        ingress_ifindex: 11,
+        ingress_vlan_id: 80,
+        addr_family: libc::AF_INET as u8,
+        ..UserspaceDpMeta::default()
+    };
+    learn_dynamic_neighbor_after_admission_with_logical(
+        meta,
+        None,
+        ip,
+        LEARN_MAC_B,
+        1_000_000_000,
+        &mut dedup,
+        &state,
+        &dynamic_neighbors,
+    );
+    assert_eq!(
+        dynamic_neighbors.get(&(11, ip)).map(|e| e.mac),
+        Some(LEARN_MAC_A)
+    );
+    assert_eq!(
+        dynamic_neighbors.get(&(12, ip)).map(|e| e.mac),
+        Some(LEARN_MAC_A)
+    );
 }
 
 #[test]

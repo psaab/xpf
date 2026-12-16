@@ -1579,7 +1579,6 @@ fn learn_dynamic_neighbor_from_frame(
     last_learned_neighbor: &mut LearnedNeighborDedup,
     forwarding: &ForwardingState,
     dynamic_neighbors: &Arc<ShardedNeighborMap>,
-    allow_mac_change: bool,
 ) {
     let Some(frame) = area.slice(desc.addr as usize, desc.len as usize) else {
         return;
@@ -1604,7 +1603,6 @@ fn learn_dynamic_neighbor_from_frame(
         last_learned_neighbor,
         forwarding,
         dynamic_neighbors,
-        allow_mac_change,
         now_ns,
     );
 }
@@ -1621,7 +1619,6 @@ fn learn_dynamic_neighbor_with_mac(
     last_learned_neighbor: &mut LearnedNeighborDedup,
     forwarding: &ForwardingState,
     dynamic_neighbors: &Arc<ShardedNeighborMap>,
-    allow_mac_change: bool,
     now_ns: u64,
 ) -> bool {
     // #3075/#11337: skip xpf's own synthetic fabric-zone (V1) or
@@ -1687,7 +1684,6 @@ fn learn_dynamic_neighbor_with_mac(
         logical_override,
         src_ip,
         src_mac,
-        allow_mac_change,
         now_ns,
     ) {
         *last_learned_neighbor = refreshed;
@@ -1696,6 +1692,10 @@ fn learn_dynamic_neighbor_with_mac(
     false
 }
 
+/// Test helper matching the production create/refresh-only RX source-learn
+/// contract (#10854/#13644/#20300): creates missing entries and refreshes the
+/// same MAC, but refuses to replace an existing differing MAC.
+#[cfg(test)]
 pub(super) fn learn_dynamic_neighbor(
     forwarding: &ForwardingState,
     dynamic_neighbors: &Arc<ShardedNeighborMap>,
@@ -1712,7 +1712,6 @@ pub(super) fn learn_dynamic_neighbor(
         None,
         src_ip,
         src_mac,
-        true,
         monotonic_nanos(),
     );
 }
@@ -1858,7 +1857,6 @@ fn learn_dynamic_neighbor_with_mode(
     logical_override: Option<i32>,
     src_ip: IpAddr,
     src_mac: [u8; 6],
-    allow_mac_change: bool,
     now_ns: u64,
 ) -> Option<LearnedNeighborDedup> {
     // #4889: illegitimate source-IP CLASS gate on the #1787 RX source-MAC
@@ -1956,14 +1954,13 @@ fn learn_dynamic_neighbor_with_mode(
             forwarding.publish_epoch,
         ));
     }
-    // #10854: pre-policy source learning may create a missing entry or
+    // #10854/#13644/#20300: RX source learning may create a missing entry or
     // refresh the same MAC, but a transit packet must not replace a live
-    // binding before its screen and policy verdict. The all-shard method
-    // below repeats this guard atomically to close the precheck/write race.
-    if !allow_mac_change
-        && current[..n]
-            .iter()
-            .any(|mac| mac.is_some_and(|mac| mac != src_mac))
+    // binding. The all-shard method below repeats this guard atomically to
+    // close the precheck/write race.
+    if current[..n]
+        .iter()
+        .any(|mac| mac.is_some_and(|mac| mac != src_mac))
     {
         dynamic_neighbors.note_rx_learn_overwrite_refusal();
         return None;
@@ -1980,33 +1977,15 @@ fn learn_dynamic_neighbor_with_mode(
         dynamic_neighbors.note_learn_cap_drop();
         return None;
     }
-    // #949: multi-ifindex insert atomically vs readers — both
-    // ingress_ifindex and the resolved logical (VLAN sub-) ifindex
-    // get the same MAC under one bulk acquisition so a reader sees
-    // either both or neither, never a stale half. Genuine changes
-    // (first sighting, MAC flip, removed key) keep this exact path.
-    //
-    // #3169: route through the bump-aware bulk insert so a MAC CHANGE on
-    // an existing dynamic neighbor advances `mac_change_epoch` — without
-    // it a flow-cache `RewriteDescriptor.dst_mac` resolved from this map
-    // (lookup_neighbor_entry's dynamic_neighbors fallback) stays stale
-    // until session expiry, the #3048 blackhole class. The bump fires
-    // only on an actual MAC change; a first sighting or same-MAC re-learn
-    // adds a single Relaxed read per key and no bump.
-    let installed = if allow_mac_change {
-        dynamic_neighbors.learn_pair_if_changed_at(
-            &keys[..n],
-            NeighborEntry { mac: src_mac },
-            now_ns,
-        );
-        true
-    } else {
-        dynamic_neighbors.learn_pair_if_absent_or_same_at(
-            &keys[..n],
-            NeighborEntry { mac: src_mac },
-            now_ns,
-        )
-    };
+    // #10854/#13644/#20300: all production RX source-learn paths (both
+    // pre-admission and post-admission) are create/refresh-only and refuse to
+    // overwrite a live differing MAC. Genuine MAC moves converge through
+    // solicited ARP/NDP and the #19231 held-MAC verification path.
+    let installed = dynamic_neighbors.learn_pair_if_absent_or_same_at(
+        &keys[..n],
+        NeighborEntry { mac: src_mac },
+        now_ns,
+    );
     if installed {
         Some(rx_learn_dedup_state(
             dedup_ingress_ifindex,

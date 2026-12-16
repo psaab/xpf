@@ -409,14 +409,12 @@ pub(crate) struct ShardedNeighborMap {
     /// because they tried to replace a live differing LLA (solicited
     /// Override=1 still converges legitimate failover).
     na_unsolicited_override_refusals: AtomicU64,
-    /// #10854: cumulative count of pre-policy RX source-learns refused
+    /// #10854/#13644/#20300: cumulative count of RX source-learns refused
     /// because they tried to overwrite a live entry's differing MAC.
-    /// Source learning runs on RX before screen/policy admission, so the
-    /// pre-policy arm is create-only; an admitted packet re-learns through
-    /// the post-admission legs (slow-path forward choke + flow-cache-hit
-    /// forward), which is what keeps a refusal from wedging a genuine MAC
-    /// move. Relaxed — observability only, off the fast path except on a
-    /// refusal.
+    /// Both pre-admission and post-admission RX learning are create/refresh-only;
+    /// genuine MAC moves converge via solicited ARP/NDP and the #19231
+    /// held-MAC verification path rather than transit RX overwrites.
+    /// Relaxed — observability only, off the fast path except on a refusal.
     rx_learn_overwrite_refusals: AtomicU64,
     /// #19231: per-map refused-probe verification and kernel-divergence state.
     /// Cold control-plane/monitor state — never accessed on the forwarding
@@ -2394,10 +2392,16 @@ impl ShardedNeighborMap {
     /// `BulkShardGuard::get` under the same bulk lock as the insert and
     /// the bump, so a concurrent fast-path hit never observes the new MAC
     /// paired with the old epoch.
+    /// Test-only MAC-replacing pair writer (#20300). Production RX source-learn
+    /// paths are unconditionally create/refresh-only (`learn_pair_if_absent_or_same_at`)
+    /// so transit frames never replace a live differing MAC; genuine MAC moves
+    /// converge through solicited ARP/NDP and the #19231 verification path.
+    #[cfg(test)]
     pub(crate) fn learn_pair_if_changed(&self, keys: &[(i32, IpAddr)], val: NeighborEntry) {
         self.learn_pair_if_changed_at(keys, val, super::neighbor::monotonic_nanos());
     }
 
+    #[cfg(test)]
     pub(crate) fn learn_pair_if_changed_at(
         &self,
         keys: &[(i32, IpAddr)],
@@ -2459,15 +2463,16 @@ impl ShardedNeighborMap {
         // and the same "only when something changed" condition.
         self.bump_insert_generation_9071(installed);
     }
-    /// #10854: create-only variant for RX source-learns, which run before
-    /// screen and policy admission. Creates missing keys and refreshes the
-    /// same MAC, but atomically refuses a differing live MAC so an unadmitted
-    /// packet cannot poison a neighbor used by another flow. The admitted
-    /// forward path uses `learn_pair_if_changed` to allow genuine MAC moves.
+    /// #10854/#13644/#20300: create/refresh-only writer used by ALL production
+    /// RX source-learn paths (both pre-admission and post-admission). Creates
+    /// missing keys and refreshes the same MAC, but atomically refuses a
+    /// differing live MAC so transit packets cannot poison a neighbor used by
+    /// another flow. Genuine MAC moves converge via solicited ARP/NDP and the
+    /// #19231 held-MAC verification path.
     ///
-    /// Like `learn_pair_if_changed`, installs a VLAN physical/logical pair
-    /// atomically and enforces the per-shard cap. Same-MAC callers are
-    /// expected to elide this all-shard lock with their single-shard precheck.
+    /// Installs a VLAN physical/logical pair atomically and enforces the
+    /// per-shard cap. Same-MAC callers are expected to elide this all-shard
+    /// lock with their single-shard precheck.
     pub(crate) fn learn_pair_if_absent_or_same(
         &self,
         keys: &[(i32, IpAddr)],

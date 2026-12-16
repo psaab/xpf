@@ -67,7 +67,6 @@ pub(in crate::afxdp) fn learn_dynamic_neighbor_from_packet_with_logical(
         last_learned_neighbor,
         forwarding,
         dynamic_neighbors,
-        false,
     );
 }
 
@@ -138,7 +137,6 @@ pub(in crate::afxdp) fn learn_dynamic_neighbor_after_admission_ref_with_logical(
         last_learned_neighbor,
         forwarding,
         dynamic_neighbors,
-        false,
         now_ns,
     ) {
         PostAdmissionNeighborLearnOutcome::Learned
