@@ -33,20 +33,50 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// showInterfacesExtensive renders the Junos-style extensive interface
-// listing — admin/oper state, description, speed/duplex from sysfs,
-// MTU, MAC, kernel and BPF traffic counters, and address list.
-// showInterfacesExtensive renders `show interfaces [<name>] extensive`.
-//
-// #9065: filter is honoured here for the same reason the detail twin honours
-// its own — the remote CLI can now bind an interface name to this topic, and a
-// client that sends a selector the server ignores is worse than one that never
-// sent it: the operator asked about one interface, gets every interface, and
-// nothing says the selector was discarded. Exact-match on the kernel name,
-// matching showInterfacesDetail's rule so the two topics cannot disagree about
-// what a selector means.
+var (
+	netlinkLinkListGRPC = netlink.LinkList
+	netlinkAddrListGRPC = netlink.AddrList
+	readNICStatsGRPC    = nicstats.Read
+)
+
+// kernelToAuthoredMap builds a kernel-ifname -> authored-Junos-name reverse map
+// from the active config, mirroring pkg/cli/cli_show_interfaces_shared.go so
+// gRPC extensive/detail views resolve slash-authored interfaces identically to
+// the local CLI (#4984, #20242).
+func kernelToAuthoredMap(cfg *config.Config) map[string]string {
+	m := make(map[string]string)
+	if cfg == nil {
+		return m
+	}
+	config.RangeInterfaces(cfg, func(_ string, ifc *config.InterfaceConfig) {
+		m[config.LinuxIfName(ifc.Name)] = ifc.Name
+	})
+	return m
+}
+
+// authoredName resolves a kernel ifname to its authored Junos name via the
+// reverse map, returning the kernel name unchanged for an unmanaged device.
+func authoredName(kernelToAuthored map[string]string, kernelName string) string {
+	if a, ok := kernelToAuthored[kernelName]; ok {
+		return a
+	}
+	return kernelName
+}
+
+// ifaceFilterMatches reports whether an operator-supplied interface selector
+// matches a kernel netdev by either its authored Junos name or kernel dash
+// name (#4984, #20242).
+func ifaceFilterMatches(filter, kernelName, authored string) bool {
+	return filter == kernelName ||
+		filter == authored ||
+		config.LinuxIfName(filter) == kernelName
+}
+
+// showInterfacesExtensive renders `show interfaces [<name>] extensive` —
+// admin/oper state, description, speed/duplex from sysfs, MTU, MAC, kernel and
+// BPF traffic counters, and address list.
 func (s *Server) showInterfacesExtensive(cfg *config.Config, filter string, buf *strings.Builder) error {
-	linksList, err := netlink.LinkList()
+	linksList, err := netlinkLinkListGRPC()
 	if err != nil {
 		return status.Errorf(codes.Internal, "listing interfaces: %v", err)
 	}
@@ -56,6 +86,8 @@ func (s *Server) showInterfacesExtensive(cfg *config.Config, filter string, buf 
 	// Build config lookup for description/speed/duplex/zone
 	ifCfgMap := make(map[string]*config.InterfaceConfig)
 	ifZoneMap := make(map[string]string)
+	kernelToAuthored := kernelToAuthoredMap(cfg)
+	quarantineClaimants := config.ZoneInterfaceQuarantineClaimantsForRows(cfg)
 	// #4328: reth resolution — synthesize bondless reth aggregates (no kernel
 	// netdev) and annotate physical members with their aenet aggregation.
 	var rethMaps config.RethShowMaps
@@ -73,13 +105,9 @@ func (s *Server) showInterfacesExtensive(cfg *config.Config, filter string, buf 
 				continue
 			}
 			for _, ifName := range z.Interfaces {
-				// #14364/#16562: a zone binds a LOGICAL member
-				// ("ge-0/0/1.0", "eth0.0"), but the walk below queries
-				// the BARE kernel name (attrs.Name) — keying by the raw
-				// member missed every unit-qualified binding. Only a
-				// unit-0 (or bare) binding is attributed to the physical
-				// row via the shared config.PhysicalRowZoneKey; a
-				// non-zero unit's zone belongs to that logical unit.
+				// #14364/#16562/#20242: a zone binds a LOGICAL member
+				// ("ge-0/0/1.0", "eth0.0"); attribute unit-0/bare bindings
+				// under their authored base name and query via dispName.
 				if base, ok := config.PhysicalRowZoneKey(cfg, ifName); ok {
 					ifZoneMap[base] = z.Name
 				}
@@ -92,7 +120,8 @@ func (s *Server) showInterfacesExtensive(cfg *config.Config, filter string, buf 
 		if attrs.Name == "lo" {
 			continue
 		}
-		if filter != "" && attrs.Name != filter {
+		dispName := authoredName(kernelToAuthored, attrs.Name)
+		if filter != "" && !ifaceFilterMatches(filter, attrs.Name, dispName) {
 			continue
 		}
 		found = true
@@ -106,8 +135,8 @@ func (s *Server) showInterfacesExtensive(cfg *config.Config, filter string, buf 
 		if operUp {
 			linkStr = "Up"
 		}
-		fmt.Fprintf(buf, "Physical interface: %s, %s, Physical link is %s\n", attrs.Name, adminStr, linkStr)
-		if ifCfg, ok := ifCfgMap[attrs.Name]; ok {
+		fmt.Fprintf(buf, "Physical interface: %s, %s, Physical link is %s\n", dispName, adminStr, linkStr)
+		if ifCfg, ok := ifCfgMap[dispName]; ok {
 			if ifCfg.Description != "" {
 				fmt.Fprintf(buf, "  Description: %s\n", ifCfg.Description)
 			}
@@ -118,8 +147,8 @@ func (s *Server) showInterfacesExtensive(cfg *config.Config, filter string, buf 
 				fmt.Fprintf(buf, "  Duplex: %s\n", ifCfg.Duplex)
 			}
 		}
-		if zone, ok := ifZoneMap[attrs.Name]; ok {
-			if claimants := config.ZoneInterfaceQuarantineClaimantsForRows(cfg)[attrs.Name]; claimants != nil {
+		if zone, ok := ifZoneMap[dispName]; ok {
+			if claimants := quarantineClaimants[dispName]; claimants != nil {
 				fmt.Fprintf(buf, "  Security zone: (none) %s\n",
 					config.ZoneInterfaceQuarantineUnboundQualifierFor(claimants))
 			} else {
@@ -131,11 +160,11 @@ func (s *Server) showInterfacesExtensive(cfg *config.Config, filter string, buf 
 			}
 		}
 		// #4328: annotate a physical reth member with its aenet aggregation.
-		if rethName, ok := rethMaps.LookupMember(attrs.Name); ok && cfg != nil {
+		if rethName, ok := rethMaps.LookupMember(dispName); ok && cfg != nil {
 			fmt.Fprintf(buf, "  Redundant-ethernet: member of %s\n", rethName)
 			for _, ru := range cfg.RethShowUnits(rethName) {
 				fmt.Fprintf(buf, "  Logical interface %s.%d --> aenet %s.%d\n",
-					attrs.Name, ru.Unit, rethName, ru.Unit)
+					dispName, ru.Unit, rethName, ru.Unit)
 			}
 		}
 		// Speed/duplex from sysfs
@@ -182,8 +211,8 @@ func (s *Server) showInterfacesExtensive(cfg *config.Config, filter string, buf 
 			}
 		}
 		// Hardware NIC driver drop counters (ETHTOOL_GSTATS / ethtool -S, #19588)
-		writeExtensiveHWDrops(buf, nicstats.Read(attrs.Name))
-		addrs, _ := netlink.AddrList(link, netlink.FAMILY_ALL)
+		writeExtensiveHWDrops(buf, readNICStatsGRPC(attrs.Name))
+		addrs, _ := netlinkAddrListGRPC(link, netlink.FAMILY_ALL)
 		for _, a := range addrs {
 			fmt.Fprintf(buf, "  Address: %s\n", a.IPNet)
 		}
@@ -200,7 +229,7 @@ func (s *Server) showInterfacesExtensive(cfg *config.Config, filter string, buf 
 // showInterfacesDetail renders the Junos-style detail view, optionally
 // filtered to a single interface name (`filter`).
 func (s *Server) showInterfacesDetail(cfg *config.Config, filter string, buf *strings.Builder) error {
-	linksList, err := netlink.LinkList()
+	linksList, err := netlinkLinkListGRPC()
 	if err != nil {
 		return status.Errorf(codes.Internal, "listing interfaces: %v", err)
 	}
@@ -209,6 +238,8 @@ func (s *Server) showInterfacesDetail(cfg *config.Config, filter string, buf *st
 	})
 	ifZoneMap := make(map[string]string)
 	ifDescMap := make(map[string]string)
+	kernelToAuthored := kernelToAuthoredMap(cfg)
+	quarantineClaimants := config.ZoneInterfaceQuarantineClaimantsForRows(cfg)
 	// #4328: reth resolution — a bondless reth has no kernel netdev, so the
 	// netlink walk never emits it. Build the shared maps to synthesize the
 	// aggregate from config and annotate physical members with their aenet
@@ -221,7 +252,7 @@ func (s *Server) showInterfacesDetail(cfg *config.Config, filter string, buf *st
 				continue
 			}
 			for _, ifName := range z.Interfaces {
-				// #14364/#16562: see showInterfacesExtensive — only a
+				// #14364/#16562/#20242: see showInterfacesExtensive — only a
 				// unit-0 (or bare) binding is attributed to the physical
 				// row via the shared config.PhysicalRowZoneKey.
 				if base, ok := config.PhysicalRowZoneKey(cfg, ifName); ok {
@@ -245,7 +276,8 @@ func (s *Server) showInterfacesDetail(cfg *config.Config, filter string, buf *st
 		if attrs.Name == "lo" {
 			continue
 		}
-		if filter != "" && attrs.Name != filter {
+		dispName := authoredName(kernelToAuthored, attrs.Name)
+		if filter != "" && !ifaceFilterMatches(filter, attrs.Name, dispName) {
 			continue
 		}
 		found = true
@@ -259,8 +291,8 @@ func (s *Server) showInterfacesDetail(cfg *config.Config, filter string, buf *st
 		if operUp {
 			linkStr = "Up"
 		}
-		fmt.Fprintf(buf, "Physical interface: %s, %s, Physical link is %s\n", attrs.Name, adminStr, linkStr)
-		if desc, ok := ifDescMap[attrs.Name]; ok {
+		fmt.Fprintf(buf, "Physical interface: %s, %s, Physical link is %s\n", dispName, adminStr, linkStr)
+		if desc, ok := ifDescMap[dispName]; ok {
 			fmt.Fprintf(buf, "  Description: %s\n", desc)
 		}
 		fmt.Fprintf(buf, "  Interface index: %d, SNMP ifIndex: %d\n", attrs.Index, attrs.Index)
@@ -293,8 +325,8 @@ func (s *Server) showInterfacesDetail(cfg *config.Config, filter string, buf *st
 		if len(attrs.HardwareAddr) > 0 {
 			fmt.Fprintf(buf, "  Current address: %s\n", attrs.HardwareAddr)
 		}
-		if zone, ok := ifZoneMap[attrs.Name]; ok {
-			if claimants := config.ZoneInterfaceQuarantineClaimantsForRows(cfg)[attrs.Name]; claimants != nil {
+		if zone, ok := ifZoneMap[dispName]; ok {
+			if claimants := quarantineClaimants[dispName]; claimants != nil {
 				fmt.Fprintf(buf, "  Security zone: (none) %s\n",
 					config.ZoneInterfaceQuarantineUnboundQualifierFor(claimants))
 			} else {
@@ -305,16 +337,16 @@ func (s *Server) showInterfacesDetail(cfg *config.Config, filter string, buf *st
 				fmt.Fprintf(buf, "  Security zone: %s%s\n", zone, qualifier)
 			}
 		}
-		fmt.Fprintf(buf, "  Logical interface %s.0\n", attrs.Name)
+		fmt.Fprintf(buf, "  Logical interface %s.0\n", dispName)
 		// #4328: annotate a physical reth member with its aenet aggregation.
-		if rethName, ok := rethMaps.LookupMember(attrs.Name); ok && cfg != nil {
+		if rethName, ok := rethMaps.LookupMember(dispName); ok && cfg != nil {
 			fmt.Fprintf(buf, "    Redundant-ethernet: member of %s\n", rethName)
 			for _, ru := range cfg.RethShowUnits(rethName) {
 				fmt.Fprintf(buf, "    Logical interface %s.%d --> aenet %s.%d\n",
-					attrs.Name, ru.Unit, rethName, ru.Unit)
+					dispName, ru.Unit, rethName, ru.Unit)
 			}
 		}
-		addrs, _ := netlink.AddrList(link, netlink.FAMILY_ALL)
+		addrs, _ := netlinkAddrListGRPC(link, netlink.FAMILY_ALL)
 		if len(addrs) > 0 {
 			fmt.Fprintf(buf, "    Addresses:\n")
 			for _, a := range addrs {
@@ -340,19 +372,19 @@ func (s *Server) showInterfacesDetail(cfg *config.Config, filter string, buf *st
 	return nil
 }
 
-// showInterfacesStatistics renders the per-interface kernel
-// counter table (input/output packets/bytes/errors), excluding lo,
-// VRFs, XFRM, and GRE devices.
-// showInterfacesStatistics renders `show interfaces [<name>] statistics`.
+// showInterfacesStatistics renders `show interfaces [<name>] statistics`
+// (input/output packets/bytes/errors), excluding lo, VRFs, XFRM, and GRE
+// devices, resolving kernel dash-named netdevs to authored names (#20242).
 // filter is honoured for the #9065 reason recorded on showInterfacesExtensive.
-func (s *Server) showInterfacesStatistics(filter string, buf *strings.Builder) error {
-	linksList, err := netlink.LinkList()
+func (s *Server) showInterfacesStatistics(cfg *config.Config, filter string, buf *strings.Builder) error {
+	linksList, err := netlinkLinkListGRPC()
 	if err != nil {
 		return status.Errorf(codes.Internal, "listing interfaces: %v", err)
 	}
 	sort.Slice(linksList, func(i, j int) bool {
 		return linksList[i].Attrs().Name < linksList[j].Attrs().Name
 	})
+	kernelToAuthored := kernelToAuthoredMap(cfg)
 	fmt.Fprintf(buf, "%-16s %15s %15s %15s %15s %10s %10s\n",
 		"Interface", "Input packets", "Input bytes", "Output packets", "Output bytes", "In errors", "Out errors")
 	for _, link := range linksList {
@@ -361,7 +393,8 @@ func (s *Server) showInterfacesStatistics(filter string, buf *strings.Builder) e
 			strings.HasPrefix(name, "xfrm") || strings.HasPrefix(name, "gre-") {
 			continue
 		}
-		if filter != "" && name != filter {
+		dispName := authoredName(kernelToAuthored, name)
+		if filter != "" && !ifaceFilterMatches(filter, name, dispName) {
 			continue
 		}
 		st := link.Attrs().Statistics
@@ -369,7 +402,7 @@ func (s *Server) showInterfacesStatistics(filter string, buf *strings.Builder) e
 			continue
 		}
 		fmt.Fprintf(buf, "%-16s %15d %15d %15d %15d %10d %10d\n",
-			name, st.RxPackets, st.RxBytes, st.TxPackets, st.TxBytes,
+			dispName, st.RxPackets, st.RxBytes, st.TxPackets, st.TxBytes,
 			st.RxErrors, st.TxErrors)
 	}
 	return nil

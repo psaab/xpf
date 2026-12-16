@@ -527,7 +527,7 @@ func (s *Server) showText(ctx context.Context, req *pb.ShowTextRequest) (*pb.Sho
 
 	case "interfaces-statistics":
 		// #1043 Phase 6: case body extracted to server_show_interfaces_text.go
-		if err := s.showInterfacesStatistics(req.Filter, &buf); err != nil {
+		if err := s.showInterfacesStatistics(cfg, req.Filter, &buf); err != nil {
 			return nil, err
 		}
 
