@@ -39,9 +39,10 @@ type StatsFunc func() (*DataplaneStats, error)
 type IfIndexResolver func(ifname string) int32
 
 type agentEntry struct {
-	ttl      time.Duration
-	deadline time.Time // zero means no TTL expiry
-	backends map[string][]agentBackendSpec
+	ttl        time.Duration
+	deadline   time.Time // zero means no TTL expiry
+	backends   map[string][]agentBackendSpec
+	replicated bool // true when imported from HA peer (#20174)
 }
 
 type agentBackendSpec struct {
@@ -95,6 +96,8 @@ type Manager struct {
 	pushFn         PushFunc
 	statsFn        StatsFunc
 	ifIndexResolve IfIndexResolver
+	onAgentChange  func(AgentSyncSnapshot)
+	agentSyncSeq   uint64
 	lastDigest     string
 	syncPending    bool
 	nowFn          func() time.Time
@@ -185,6 +188,9 @@ func (m *Manager) SetConfig(cfg *config.LoadBalancerConfig) error {
 	// dataplane program (#19720).
 	if m.cfg == nil || len(m.cfg.VIPs) == 0 {
 		for _, a := range m.agents {
+			if a.replicated {
+				continue
+			}
 			clear(a.backends)
 		}
 	} else {
@@ -192,7 +198,9 @@ func (m *Manager) SetConfig(cfg *config.LoadBalancerConfig) error {
 			for vipName, bes := range a.backends {
 				vip, ok := m.cfg.VIPs[vipName]
 				if !ok || vip == nil {
-					delete(a.backends, vipName)
+					if !a.replicated {
+						delete(a.backends, vipName)
+					}
 					continue
 				}
 				vipAddr, err := netip.ParseAddr(strings.TrimSpace(vip.Address))
@@ -282,12 +290,15 @@ func (m *Manager) RegisterAgent(name string, ttlSeconds int) error {
 	}
 	a.ttl = time.Duration(ttlSeconds) * time.Second
 	a.deadline = now.Add(a.ttl)
+	a.replicated = false
 	m.mu.Unlock()
 
+	var syncErr error
 	if reconcileExpired {
-		return m.syncProgram(false)
+		syncErr = m.syncProgram(false)
 	}
-	return nil
+	m.notifyAgentChange()
+	return syncErr
 }
 
 // UnregisterAgent withdraws an agent and everything it pushed, falling back
@@ -304,7 +315,9 @@ func (m *Manager) UnregisterAgent(name string) error {
 	delete(m.agents, name)
 	m.mu.Unlock()
 
-	return m.syncProgram(false)
+	err := m.syncProgram(false)
+	m.notifyAgentChange()
+	return err
 }
 
 // SyncBackends declaratively replaces one agent's backend list for one VIP.
@@ -395,9 +408,12 @@ func (m *Manager) SyncBackends(agentName, vipName string, backends []BackendInpu
 	if a.ttl > 0 {
 		a.deadline = now.Add(a.ttl)
 	}
+	a.replicated = false
 	m.mu.Unlock()
 
-	return m.syncProgram(false)
+	err = m.syncProgram(false)
+	m.notifyAgentChange()
+	return err
 }
 
 // ExpireAt withdraws all health agents whose lease deadline is before `now`,
@@ -405,11 +421,14 @@ func (m *Manager) SyncBackends(agentName, vipName string, backends []BackendInpu
 // previously failed expiry push. Returns the number of expired agents.
 func (m *Manager) ExpireAt(now time.Time) int {
 	m.mu.Lock()
-	expired, needSync := m.expireLocked(now)
+	expired, localExpired, needSync := m.expireLocked(now)
 	m.mu.Unlock()
 
 	if needSync {
 		_ = m.syncProgram(false)
+	}
+	if localExpired > 0 {
+		m.notifyAgentChange()
 	}
 	return expired
 }
@@ -418,19 +437,26 @@ func (m *Manager) ExpireAt(now time.Time) int {
 // ticks serialize strictly against RegisterAgent / SyncBackends (#19721).
 func (m *Manager) expireNow() int {
 	m.mu.Lock()
-	expired, needSync := m.expireLocked(m.now())
+	expired, localExpired, needSync := m.expireLocked(m.now())
 	m.mu.Unlock()
 
 	if needSync {
 		_ = m.syncProgram(false)
 	}
+	if localExpired > 0 {
+		m.notifyAgentChange()
+	}
 	return expired
 }
 
-func (m *Manager) expireLocked(now time.Time) (int, bool) {
+func (m *Manager) expireLocked(now time.Time) (int, int, bool) {
 	expired := 0
+	localExpired := 0
 	for name, a := range m.agents {
 		if !a.deadline.IsZero() && now.After(a.deadline) {
+			if !a.replicated {
+				localExpired++
+			}
 			delete(m.agents, name)
 			expired++
 		}
@@ -438,7 +464,7 @@ func (m *Manager) expireLocked(now time.Time) (int, bool) {
 	if expired > 0 {
 		m.syncPending = true
 	}
-	return expired, m.syncPending
+	return expired, localExpired, m.syncPending
 }
 
 // Agents returns a sorted snapshot of registered health agents.

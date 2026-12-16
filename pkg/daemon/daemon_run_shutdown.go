@@ -648,6 +648,7 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 	}
 	if d.lb != nil {
 		budget.runStep("lb-stop", shutdownIPMonStopCap, 0, func() {
+			d.stopLBAgentPeerSync()
 			d.lb.Stop()
 		})
 	}

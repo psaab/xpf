@@ -475,6 +475,8 @@ func (s *SessionSync) handleMessage(conn net.Conn, msgType uint8, payload []byte
 		return s.handleRethNeighbors(conn, payload)
 	case syncMsgPBABlockLease:
 		return s.handlePBABlockLease(conn, payload)
+	case syncMsgLBAgentState:
+		return s.handleLBAgentState(conn, payload)
 	}
 	return false
 }

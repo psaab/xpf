@@ -247,6 +247,8 @@ var syncMsgDescriptors = []syncMsgDescriptor{
 	growableCap(syncMsgRethNeighbors, "RethNeighbors", maxRethNeighborSyncPayload),
 	// #19581: HA PBA dynamic port-block lease snapshot (type 55).
 	{id: syncMsgPBABlockLease, name: "PBABlockLease", encoderMax: maxSyncPayload, maxLen: maxSyncPayload},
+	// #20174: HA LB health-agent overlay snapshot (type 56).
+	growableCap(syncMsgLBAgentState, "LBAgentState", maxLBAgentSyncPayload),
 }
 
 var syncPayloadCapsByType = func() map[uint8]int {

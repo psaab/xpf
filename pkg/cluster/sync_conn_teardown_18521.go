@@ -867,6 +867,8 @@ func syncMsgName(t uint8) string {
 		return "reth_neighbors"
 	case syncMsgPBABlockLease:
 		return "pba_block_lease"
+	case syncMsgLBAgentState:
+		return "lb_agent_state"
 	case syncMsgFailover:
 		return "failover"
 	case syncMsgFailoverAck:

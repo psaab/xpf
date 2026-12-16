@@ -72,6 +72,7 @@ var wantHandleMessageLabels = []string{
 	"syncMsgHeartbeatAck",
 	"syncMsgIPsecSA",
 	"syncMsgIPsecSAChunk",
+	"syncMsgLBAgentState",
 	"syncMsgPBABlockLease",
 	"syncMsgPeerCapabilities",
 	"syncMsgPersistentNatLease",
@@ -155,14 +156,14 @@ func TestHandleMessageCaseCensus16168(t *testing.T) {
 	// Floors: a scan that matched nothing would sweep zero clauses
 	// and report a complete census — a check that fails to a value
 	// indistinguishable from healthy.
-	if clauses < 45 {
+	if clauses < 46 {
 		t.Fatalf("the AST scan found only %d handleMessage case clauses, which cannot be "+
 			"right — the scan is broken, and a broken scan reports a complete census", clauses)
 	}
-	if clauses != 45 {
-		t.Errorf("handleMessage has %d case clauses, want exactly 45", clauses)
+	if clauses != 46 {
+		t.Errorf("handleMessage has %d case clauses, want exactly 46", clauses)
 	}
-	if len(got) < 51 {
+	if len(got) < 52 {
 		t.Fatalf("the AST scan found only %d handleMessage case labels, which cannot be "+
 			"right — the scan is broken, and a broken scan reports a complete census", len(got))
 	}
@@ -205,8 +206,8 @@ func TestHandleMessageCaseCensus16168Mutations(t *testing.T) {
 		t.Fatalf("mutation setup failed: two-label DHCP chunk arm not found")
 	}
 	clauses, labels, _ := scanHandleMessageLabels(t, mut)
-	if clauses != 45 || len(labels) != 50 {
-		t.Errorf("label-drop mutation: got %d clauses / %d labels, want 45/50 — the census would not catch a dropped label", clauses, len(labels))
+	if clauses != 46 || len(labels) != 51 {
+		t.Errorf("label-drop mutation: got %d clauses / %d labels, want 46/51 — the census would not catch a dropped label", clauses, len(labels))
 	}
 
 	// Dropping a whole clause must change both counts.
@@ -215,8 +216,8 @@ func TestHandleMessageCaseCensus16168Mutations(t *testing.T) {
 		t.Fatalf("mutation setup failed: BarrierAck arm not found")
 	}
 	clauses, labels, _ = scanHandleMessageLabels(t, mut2)
-	if clauses != 44 || len(labels) != 50 {
-		t.Errorf("clause-drop mutation: got %d clauses / %d labels, want 44/50 — the census would not catch a dropped case", clauses, len(labels))
+	if clauses != 45 || len(labels) != 51 {
+		t.Errorf("clause-drop mutation: got %d clauses / %d labels, want 45/51 — the census would not catch a dropped case", clauses, len(labels))
 	}
 
 	// A case inside a /* */ block comment is not dispatch: it must
@@ -229,8 +230,8 @@ func TestHandleMessageCaseCensus16168Mutations(t *testing.T) {
 		t.Fatalf("mutation setup failed: BarrierAck arm not found for block-comment mutation")
 	}
 	clauses, labels, _ = scanHandleMessageLabels(t, mut3)
-	if clauses != 44 || len(labels) != 50 {
-		t.Errorf("block-comment mutation: got %d clauses / %d labels, want 44/50 — a commented-out case was counted as active dispatch", clauses, len(labels))
+	if clauses != 45 || len(labels) != 51 {
+		t.Errorf("block-comment mutation: got %d clauses / %d labels, want 45/51 — a commented-out case was counted as active dispatch", clauses, len(labels))
 	}
 
 	// Likewise, an extra case quoted inside a /* */ comment must not
@@ -242,8 +243,8 @@ func TestHandleMessageCaseCensus16168Mutations(t *testing.T) {
 		t.Fatalf("mutation setup failed: BarrierAck arm not found for quoted-case mutation")
 	}
 	clauses, labels, _ = scanHandleMessageLabels(t, mut4)
-	if clauses != 45 || len(labels) != 51 {
-		t.Errorf("quoted-case mutation: got %d clauses / %d labels, want 45/51 — a case inside a block comment was counted", clauses, len(labels))
+	if clauses != 46 || len(labels) != 52 {
+		t.Errorf("quoted-case mutation: got %d clauses / %d labels, want 46/52 — a case inside a block comment was counted", clauses, len(labels))
 	}
 
 	// A scan over an empty switch must hit the floor path (zero

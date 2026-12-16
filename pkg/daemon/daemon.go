@@ -120,14 +120,22 @@ type Daemon struct {
 	feedHistoryWipeSucceeded bool
 
 	// #19579: RFC 7854 BMP provenance receiver & intent-based forwarding groups.
-	bmpReconcileMu  sync.Mutex
-	bmpMu           sync.Mutex
-	bmpSrv          *bmp.Server
-	bmpCfg          *config.BMPConfig
-	bmpErr          string
-	bmpShuttingDown atomic.Bool
-	fwdMgrOnce      sync.Once
-	fwdMgr          atomic.Pointer[forwarding.Manager]
+	bmpReconcileMu sync.Mutex
+	bmpMu          sync.Mutex
+	bmpSrv         *bmp.Server
+
+	// #20174: async non-blocking HA peer LB health-agent replication worker.
+	lbSyncMu           sync.Mutex
+	lbAgentImportCh    chan lbAgentImportBatch
+	lbAgentSendNudgeCh chan struct{}
+	lbSyncCancel       context.CancelFunc
+	lbSyncDone         chan struct{}
+	lbSyncShuttingDown atomic.Bool
+	bmpCfg             *config.BMPConfig
+	bmpErr             string
+	bmpShuttingDown    atomic.Bool
+	fwdMgrOnce         sync.Once
+	fwdMgr             atomic.Pointer[forwarding.Manager]
 
 	// #19808: CNI ephemeral port manager, NIC crash-recovery journal, K8s reconciler.
 	cniMgrOnce           sync.Once

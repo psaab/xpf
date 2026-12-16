@@ -1316,6 +1316,11 @@ type SessionSync struct {
 	// arrives from the peer (#18621). Serialized by rethNeighApplyMu so
 	// callback order matches fullSetSeqGuard commit order.
 	OnRethNeighborsReceived func(snap RethNeighborSnapshot)
+	// OnLBAgentStateReceived is called when a full-set LB health-agent snapshot
+	// arrives from the peer (#20174). Serialized by lbAgentApplyMu; returning a
+	// non-nil error rejects the frame before advancing lbAgentRecvSeq or
+	// refreshing peer liveness.
+	OnLBAgentStateReceived func(payload []byte) error
 	// OnRemoteFailover is called when the peer requests a transfer-out for one RG.
 	// reqID is the request-scoped identifier carried on the wire; the demoted
 	// owner binds its auto-restore lease to it so a stale commit cannot clear a
@@ -2173,6 +2178,8 @@ type SessionSync struct {
 	persistentNatLeaseSeqCounter atomic.Uint64
 	// #18621: peer RETH neighbor snapshot full-set sequence counter.
 	rethNeighSeqCounter atomic.Uint64
+	// #20174: peer LB health-agent snapshot full-set sequence counter.
+	lbAgentSeqCounter atomic.Uint64
 
 	recvSeqMu                 sync.Mutex
 	ipsecRecvSeq              fullSetSeqGuard
@@ -2180,6 +2187,7 @@ type SessionSync struct {
 	dhcpV6RecvSeq             fullSetSeqGuard
 	persistentNatLeaseRecvSeq fullSetSeqGuard
 	rethNeighRecvSeq          fullSetSeqGuard
+	lbAgentRecvSeq            fullSetSeqGuard
 	// #10018: lease full-set commit and callback order must match the
 	// high-water mark order across the two fabric receive loops. Decode is
 	// performed without this lock, then the commit advances the guard and
@@ -2189,6 +2197,8 @@ type SessionSync struct {
 	// #18621: serializes RETH neighbor snapshot sequence advance + callback
 	// across the two fabric receive loops.
 	rethNeighApplyMu sync.Mutex
+	// #20174: serializes LB health-agent snapshot sequence advance + callback.
+	lbAgentApplyMu sync.Mutex
 	// IPsec commits are serialized with the sequence advance and callback so
 	// the held set follows the same order as its last-applied high-water.
 	ipsecApplyMu sync.Mutex

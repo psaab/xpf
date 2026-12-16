@@ -348,6 +348,9 @@ func (d *Daemon) wireSessionSyncConfigCallbacks(ss *cluster.SessionSync) {
 	// #18621: the standby installs peer-synced RETH neighbors as bounded hints
 	// so failover starts warm without cold ARP/ND misses.
 	d.wireRethNeighborSyncCallbacks(ss)
+	// #20174: replicate LB health-agent leases and backend drains to the HA peer
+	// so failover never resurrects drained/dead backends from static seeds.
+	d.wireLBAgentPeerSyncCallbacks(ss)
 
 	// #18648: bind this SessionSync's initial CurrentConfigGen() to the
 	// currently published store activeGen before ss.Start() can stamp any
@@ -380,6 +383,7 @@ func (d *Daemon) wireSessionSyncConfigCallbacks(ss *cluster.SessionSync) {
 		} else {
 			d.clearStandbyNeighborsCache()
 		}
+		d.syncLocalLBAgentsToPeer()
 	}
 	// #19452: when an established unauthenticated stream promotes in place to
 	// authenticated (#6628), re-push any unacknowledged config generation over
@@ -463,6 +467,9 @@ func (d *Daemon) wireSessionSyncPeerCallbacks(ss *cluster.SessionSync) {
 		// #19581: nudge a full PBA block lease re-push on peer reconnect so
 		// failover starts warm with zero block churn.
 		d.nudgePBABlockLeaseSync()
+		// #20174: nudge a full LB health-agent set re-push (including empty
+		// sets) on peer reconnect so standby converges immediately.
+		d.syncLocalLBAgentsToPeer()
 		d.reconcileConfigSyncToPeer("peer-connect")
 	}
 
