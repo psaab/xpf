@@ -29,6 +29,15 @@ type ipsecPeerFailoverState struct {
 	wg                  sync.WaitGroup
 	interval            time.Duration
 	lastAppliedPrepared *config.IPsecConfig
+	// Cached multi-address targets and change-only failure diagnostics (#20323)
+	// so steady-state 5s health ticks avoid full swanctl re-renders and do not
+	// repeat render-skip or persistent pass-failed WARNs every tick.
+	cachedPrepared     *config.IPsecConfig
+	cachedPassive      map[string]bool
+	cachedTargets      []ipsec.MultiAddrTarget
+	cachedTargetsValid bool
+	lastPassErrMsg     string
+	lastDeferredErrMsg string
 }
 
 // syncIPsecPeerFailoverLoop starts the background multi-address gateway
@@ -49,12 +58,75 @@ func (d *Daemon) syncIPsecPeerFailoverLoop(prepared *config.IPsecConfig, passive
 		return
 	}
 	targets := d.ipsec.MultiAddrTargets(prepared, passive)
+	d.storeIPsecPeerFailoverTargetsCache(prepared, passive, targets)
 	d.ipsec.PrunePeerFailoverTargets(targets)
 	if len(targets) == 0 {
 		d.disarmIPsecPeerFailoverLoop()
 		return
 	}
 	d.armIPsecPeerFailoverLoop()
+}
+
+func (d *Daemon) storeIPsecPeerFailoverTargetsCache(prepared *config.IPsecConfig, passive map[string]bool, targets []ipsec.MultiAddrTarget) {
+	s := &d.ipsecPeerFailover
+	s.mu.Lock()
+	s.cachedPrepared = prepared
+	s.cachedPassive = maps.Clone(passive)
+	s.cachedTargets = targets
+	s.cachedTargetsValid = true
+	s.mu.Unlock()
+}
+
+func (d *Daemon) cachedIPsecPeerFailoverTargets(prepared *config.IPsecConfig, passive map[string]bool) []ipsec.MultiAddrTarget {
+	s := &d.ipsecPeerFailover
+	s.mu.Lock()
+	if s.cachedTargetsValid && s.cachedPrepared == prepared && maps.Equal(s.cachedPassive, passive) {
+		targets := s.cachedTargets
+		s.mu.Unlock()
+		return targets
+	}
+	s.mu.Unlock()
+	targets := d.ipsec.MultiAddrTargets(prepared, passive)
+	d.storeIPsecPeerFailoverTargetsCache(prepared, passive, targets)
+	return targets
+}
+
+func (d *Daemon) recordIPsecFailoverPassErr(err error) {
+	s := &d.ipsecPeerFailover
+	s.mu.Lock()
+	if err == nil {
+		s.lastPassErrMsg = ""
+		s.mu.Unlock()
+		return
+	}
+	msg := err.Error()
+	warn := msg != s.lastPassErrMsg
+	s.lastPassErrMsg = msg
+	s.mu.Unlock()
+	if warn {
+		slog.Warn("IPsec multi-address gateway failover pass failed", "err", err)
+	} else {
+		slog.Debug("IPsec multi-address gateway failover pass failed (unchanged)", "err", err)
+	}
+}
+
+func (d *Daemon) recordIPsecDeferredInitErr(err error) {
+	s := &d.ipsecPeerFailover
+	s.mu.Lock()
+	if err == nil {
+		s.lastDeferredErrMsg = ""
+		s.mu.Unlock()
+		return
+	}
+	msg := err.Error()
+	warn := msg != s.lastDeferredErrMsg
+	s.lastDeferredErrMsg = msg
+	s.mu.Unlock()
+	if warn {
+		slog.Warn("IPsec multi-address gateway deferred failover initiation failed", "err", err)
+	} else {
+		slog.Debug("IPsec multi-address gateway deferred failover initiation failed (unchanged)", "err", err)
+	}
 }
 
 // resyncIPsecPeerFailoverAfterFailedReset re-arms the multi-address gateway
@@ -116,6 +188,12 @@ func (d *Daemon) disarmIPsecPeerFailoverLoop() {
 	cancel := s.cancel
 	s.cancel = nil
 	s.active = false
+	s.cachedPrepared = nil
+	s.cachedPassive = nil
+	s.cachedTargets = nil
+	s.cachedTargetsValid = false
+	s.lastPassErrMsg = ""
+	s.lastDeferredErrMsg = ""
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -231,9 +309,10 @@ func (d *Daemon) tryIPsecPeerFailoverTick(ctx context.Context) {
 	prepared := d.ipsecPeerFailover.lastAppliedPrepared
 	if prepared == nil {
 		prepared = ipsec.PrepareConfig(cfg)
+		d.ipsecPeerFailover.lastAppliedPrepared = prepared
 	}
 	passive := d.passiveIPsecVPNs(cfg)
-	targets := d.ipsec.MultiAddrTargets(prepared, passive)
+	targets := d.cachedIPsecPeerFailoverTargets(prepared, passive)
 	if len(targets) == 0 {
 		d.ipsec.PrunePeerFailoverTargets(nil)
 		return
@@ -245,15 +324,14 @@ func (d *Daemon) tryIPsecPeerFailoverTick(ctx context.Context) {
 	// ipsecStableMarkedGeneration reads.
 	decisions, err := d.ipsec.EvaluatePeerFailoverForTargets(targets)
 	if err != nil {
-		slog.Warn("IPsec multi-address gateway failover pass failed", "err", err)
+		d.recordIPsecFailoverPassErr(err)
 		return
 	}
 	if len(decisions) == 0 {
+		d.recordIPsecFailoverPassErr(nil)
 		// #20324: drain any post-rotation child initiations deferred by an
 		// earlier tick's budget cap (zero swanctl overhead when none exist).
-		if err := d.ipsec.DrainDeferredFailoverInitiatesContext(ctx, targets); err != nil {
-			slog.Warn("IPsec multi-address gateway deferred failover initiation failed", "err", err)
-		}
+		d.recordIPsecDeferredInitErr(d.ipsec.DrainDeferredFailoverInitiatesContext(ctx, targets))
 		return
 	}
 
@@ -264,13 +342,14 @@ func (d *Daemon) tryIPsecPeerFailoverTick(ctx context.Context) {
 		return applyErr
 	})
 	if err != nil {
-		slog.Warn("IPsec multi-address gateway failover pass failed", "err", err)
+		d.recordIPsecFailoverPassErr(err)
 		if len(applied) > 0 {
 			d.ipsecLastAppliedPassive = nil
 			d.ipsecLastAppliedValid = false
 		}
 		return
 	}
+	d.recordIPsecFailoverPassErr(nil)
 	if len(applied) > 0 {
 		d.ipsecLastAppliedCfg = cfg
 		d.ipsecPeerFailover.lastAppliedPrepared = prepared
