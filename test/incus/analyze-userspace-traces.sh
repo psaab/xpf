@@ -34,7 +34,7 @@ flag() { printf "  ${RED}!! %s${RESET}\n" "$*"; }
 star() { printf "  ${YELLOW}** %s${RESET}\n" "$*"; }
 
 # ── Pull journal ──────────────────────────────────────────────────────
-TMPFILE=$(mktemp /tmp/xpf-trace-XXXXXX.log)
+TMPFILE=$(mktemp "${TMPDIR:-/tmp}/xpf-trace-XXXXXX.log")
 trap 'rm -f "$TMPFILE"' EXIT
 
 echo "Pulling journal from ${REMOTE}:${INSTANCE} (since \"${SINCE}\")..."
@@ -53,6 +53,23 @@ echo "Captured ${TOTAL_LINES} journal lines."
 
 # ── Pre-extract commonly used data ───────────────────────────────────
 LAST_WORKER_LINE=$(grep 'DBG w[0-9]*:' "$TMPFILE" | tail -1 || true)
+
+# ── Helper: count lines matching a regex without duplicating '0' ──────
+# `grep -c` already prints `0` when it exits 1; chaining `|| echo 0`
+# produces `0\n0`, breaking integer tests and arithmetic under set -e.
+count_matches() {
+    local pat="$1"
+    local file="$2"
+    local n
+    n=$(grep -c -- "$pat" "$file" 2>/dev/null || true)
+    printf '%s\n' "${n:-0}"
+}
+
+sum_field() {
+    local pat="$1"
+    local file="$2"
+    { grep -oP -- "$pat" "$file" 2>/dev/null || true; } | awk '{s+=$1} END {print s+0}'
+}
 
 # ── Helper: extract timestamp from a journal line ─────────────────────
 # Journal format: "Mar 13 10:36:45 hostname xpfd[PID]: ..."
@@ -74,14 +91,14 @@ hdr "Worker Activity Summary"
 #         TCP_FWD:fin=.../rst=.../zwin=...
 #         bindings: [...]
 
-WORKER_LINES=$(grep -c 'DBG w[0-9]*:' "$TMPFILE" 2>/dev/null || echo 0)
+WORKER_LINES=$(count_matches 'DBG w[0-9]*:' "$TMPFILE")
 
 if [ "$WORKER_LINES" -eq 0 ]; then
     note "No worker stat lines found."
 else
     # For each worker, find peak rx, detect stalls, flag errors.
     # Collect unique worker IDs.
-    WORKER_IDS=$(grep -oP 'DBG w\K[0-9]+' "$TMPFILE" | sort -un)
+    WORKER_IDS=$({ grep -oP 'DBG w\K[0-9]+' "$TMPFILE" || true; } | sort -un)
 
     for WID in $WORKER_IDS; do
         # Extract all lines for this worker with timestamps
@@ -388,9 +405,9 @@ fi
 # ═══════════════════════════════════════════════════════════════════════
 hdr "RST Analysis"
 
-RX_RST_COUNT=$(grep -c 'RST_DETECT RX\[' "$TMPFILE" 2>/dev/null || echo 0)
-TX_RST_COUNT=$(grep -c 'RST_DETECT TX\[' "$TMPFILE" 2>/dev/null || echo 0)
-PREP_TX_RST_COUNT=$(grep -c 'RST_DETECT PREP_TX\[' "$TMPFILE" 2>/dev/null || echo 0)
+RX_RST_COUNT=$(count_matches 'RST_DETECT RX\[' "$TMPFILE")
+TX_RST_COUNT=$(count_matches 'RST_DETECT TX\[' "$TMPFILE")
+PREP_TX_RST_COUNT=$(count_matches 'RST_DETECT PREP_TX\[' "$TMPFILE")
 TOTAL_TX_RST=$((TX_RST_COUNT + PREP_TX_RST_COUNT))
 
 if [ "$RX_RST_COUNT" -eq 0 ] && [ "$TOTAL_TX_RST" -eq 0 ]; then
@@ -399,17 +416,19 @@ else
     # Count RX RSTs by interface/queue
     if [ "$RX_RST_COUNT" -gt 0 ]; then
         note "RX RSTs: ${RX_RST_COUNT}"
-        RX_RST_BY_IF=$(grep 'RST_DETECT RX\[' "$TMPFILE" | grep -oP 'if=\d+ q=\d+' | sort | uniq -c | sort -rn)
-        while IFS= read -r ifline; do
-            note "  ${ifline}"
-        done <<< "$RX_RST_BY_IF"
+        RX_RST_BY_IF=$(grep 'RST_DETECT RX\[' "$TMPFILE" | grep -oP 'if=\d+ q=\d+' | sort | uniq -c | sort -rn || true)
+        if [ -n "$RX_RST_BY_IF" ]; then
+            while IFS= read -r ifline; do
+                note "  ${ifline}"
+            done <<< "$RX_RST_BY_IF"
+        fi
 
         # Show first 3 RST summaries
         note ""
         note "First RX RSTs:"
         grep 'RST_DETECT RX\[' "$TMPFILE" | head -3 | while IFS= read -r line; do
             # Strip journal prefix, show just the RST_DETECT part
-            RST_PART=$(echo "$line" | grep -oP 'RST_DETECT RX\[.*')
+            RST_PART=$(echo "$line" | grep -oP 'RST_DETECT RX\[.*' || echo "$line")
             TSTAMP=$(extract_time "$line")
             note "  ${TSTAMP} ${RST_PART}"
         done
@@ -429,7 +448,7 @@ else
         note ""
         note "First TX RSTs:"
         grep -E 'RST_DETECT (TX|PREP_TX)\[' "$TMPFILE" | head -3 | while IFS= read -r line; do
-            RST_PART=$(echo "$line" | grep -oP 'RST_DETECT (TX|PREP_TX)\[.*')
+            RST_PART=$(echo "$line" | grep -oP 'RST_DETECT (TX|PREP_TX)\[.*' || echo "$line")
             TSTAMP=$(extract_time "$line")
             note "  ${TSTAMP} ${RST_PART}"
         done
@@ -452,9 +471,9 @@ fi
 # ═══════════════════════════════════════════════════════════════════════
 hdr "Stall Detection"
 
-STALL_DETECTED_COUNT=$(grep -c 'STALL_DETECTED' "$TMPFILE" 2>/dev/null || echo 0)
-STALL_BINDING_COUNT=$(grep -c 'STALL_BINDING' "$TMPFILE" 2>/dev/null || echo 0)
-STALL_SESSION_COUNT=$(grep -c 'STALL_SESSIONS' "$TMPFILE" 2>/dev/null || echo 0)
+STALL_DETECTED_COUNT=$(count_matches 'STALL_DETECTED' "$TMPFILE")
+STALL_BINDING_COUNT=$(count_matches 'STALL_BINDING' "$TMPFILE")
+STALL_SESSION_COUNT=$(count_matches 'STALL_SESSIONS' "$TMPFILE")
 
 if [ "$STALL_DETECTED_COUNT" -eq 0 ]; then
     ok "No stalls detected"
@@ -464,7 +483,7 @@ else
     # Show stall details
     grep 'STALL_DETECTED' "$TMPFILE" | while IFS= read -r line; do
         TSTAMP=$(extract_time "$line")
-        STALL_DETAIL=$(echo "$line" | grep -oP 'STALL_DETECTED:.*')
+        STALL_DETAIL=$(echo "$line" | grep -oP 'STALL_DETECTED:.*' || echo "$line")
         flag "${TSTAMP} ${STALL_DETAIL}"
     done
 
@@ -473,7 +492,7 @@ else
         note ""
         note "Stall binding state:"
         grep 'STALL_BINDING' "$TMPFILE" | while IFS= read -r line; do
-            BIND_DETAIL=$(echo "$line" | grep -oP 'STALL_BINDING\[.*')
+            BIND_DETAIL=$(echo "$line" | grep -oP 'STALL_BINDING\[.*' || echo "$line")
             note "  ${BIND_DETAIL}"
         done
     fi
@@ -483,7 +502,7 @@ else
         note ""
         note "Sessions at stall time:"
         grep 'STALL_SESSIONS' "$TMPFILE" | head -3 | while IFS= read -r line; do
-            SESS_DETAIL=$(echo "$line" | grep -oP 'STALL_SESSIONS:.*')
+            SESS_DETAIL=$(echo "$line" | grep -oP 'STALL_SESSIONS:.*' || echo "$line")
             note "  ${SESS_DETAIL}"
         done
     fi
@@ -494,7 +513,7 @@ fi
 # ═══════════════════════════════════════════════════════════════════════
 hdr "Oversized Frames"
 
-OVERSIZED_COUNT=$(grep -c 'OVERSIZED_RX' "$TMPFILE" 2>/dev/null || echo 0)
+OVERSIZED_COUNT=$(count_matches 'OVERSIZED_RX' "$TMPFILE")
 
 if [ "$OVERSIZED_COUNT" -eq 0 ]; then
     ok "No oversized frames"
@@ -512,7 +531,7 @@ else
     note "First oversized frames:"
     grep 'OVERSIZED_RX' "$TMPFILE" | head -5 | while IFS= read -r line; do
         TSTAMP=$(extract_time "$line")
-        DETAIL=$(echo "$line" | grep -oP 'OVERSIZED_RX\[.*')
+        DETAIL=$(echo "$line" | grep -oP 'OVERSIZED_RX\[.*' || echo "$line")
         note "  ${TSTAMP} ${DETAIL}"
     done
 fi
@@ -522,8 +541,8 @@ fi
 # ═══════════════════════════════════════════════════════════════════════
 hdr "Frame Build Debug"
 
-BUILT_COUNT=$(grep -c 'DBG BUILT_ETH' "$TMPFILE" 2>/dev/null || echo 0)
-BUILD_FAIL_COUNT=$(grep -c 'DBG BUILD_FAIL' "$TMPFILE" 2>/dev/null || echo 0)
+BUILT_COUNT=$(count_matches 'DBG BUILT_ETH' "$TMPFILE")
+BUILD_FAIL_COUNT=$(count_matches 'DBG BUILD_FAIL' "$TMPFILE")
 
 if [ "$BUILT_COUNT" -eq 0 ] && [ "$BUILD_FAIL_COUNT" -eq 0 ]; then
     ok "No frame build debug entries"
@@ -534,7 +553,7 @@ else
         note "First built frames:"
         grep 'DBG BUILT_ETH' "$TMPFILE" | head -5 | while IFS= read -r line; do
             TSTAMP=$(extract_time "$line")
-            DETAIL=$(echo "$line" | grep -oP 'BUILT_ETH\[.*')
+            DETAIL=$(echo "$line" | grep -oP 'BUILT_ETH\[.*' || echo "$line")
             note "  ${TSTAMP} ${DETAIL}"
         done
     fi
@@ -543,7 +562,7 @@ else
         err "${BUILD_FAIL_COUNT} BUILD_FAIL entries"
         grep 'DBG BUILD_FAIL' "$TMPFILE" | head -5 | while IFS= read -r line; do
             TSTAMP=$(extract_time "$line")
-            DETAIL=$(echo "$line" | grep -oP 'BUILD_FAIL:.*')
+            DETAIL=$(echo "$line" | grep -oP 'BUILD_FAIL:.*' || echo "$line")
             note "  ${TSTAMP} ${DETAIL}"
         done
     fi
@@ -554,7 +573,7 @@ fi
 # ═══════════════════════════════════════════════════════════════════════
 hdr "Poison Detection"
 
-POISON_COUNT=$(grep -c 'POISON_DETECTED' "$TMPFILE" 2>/dev/null || echo 0)
+POISON_COUNT=$(count_matches 'POISON_DETECTED' "$TMPFILE")
 
 if [ "$POISON_COUNT" -eq 0 ]; then
     ok "No poisoned frames detected"
@@ -562,7 +581,7 @@ else
     err "${POISON_COUNT} poisoned frame(s) detected -- kernel recycled descriptor without writing data"
     grep 'POISON_DETECTED' "$TMPFILE" | head -5 | while IFS= read -r line; do
         TSTAMP=$(extract_time "$line")
-        DETAIL=$(echo "$line" | grep -oP 'POISON_DETECTED:.*')
+        DETAIL=$(echo "$line" | grep -oP 'POISON_DETECTED:.*' || echo "$line")
         flag "${TSTAMP} ${DETAIL}"
     done
 fi
@@ -572,8 +591,8 @@ fi
 # ═══════════════════════════════════════════════════════════════════════
 hdr "TX Pipeline Errors"
 
-ENOBUFS_COUNT=$(grep -c 'TX_ENOBUFS' "$TMPFILE" 2>/dev/null || echo 0)
-RST_CORRUPT_COUNT=$(grep -c 'BUILD_RST_CORRUPT' "$TMPFILE" 2>/dev/null || echo 0)
+ENOBUFS_COUNT=$(count_matches 'TX_ENOBUFS' "$TMPFILE")
+RST_CORRUPT_COUNT=$(count_matches 'BUILD_RST_CORRUPT' "$TMPFILE")
 
 if [ "$ENOBUFS_COUNT" -eq 0 ] && [ "$RST_CORRUPT_COUNT" -eq 0 ]; then
     ok "No TX pipeline errors"
@@ -582,7 +601,7 @@ else
         err "${ENOBUFS_COUNT} ENOBUFS events (kernel TX drops)"
         grep 'TX_ENOBUFS' "$TMPFILE" | head -3 | while IFS= read -r line; do
             TSTAMP=$(extract_time "$line")
-            DETAIL=$(echo "$line" | grep -oP 'TX_ENOBUFS:.*')
+            DETAIL=$(echo "$line" | grep -oP 'TX_ENOBUFS:.*' || echo "$line")
             note "  ${TSTAMP} ${DETAIL}"
         done
     fi
@@ -591,7 +610,7 @@ else
         err "${RST_CORRUPT_COUNT} RST corruption events (frame build introduced RST)"
         grep 'BUILD_RST_CORRUPT' "$TMPFILE" | head -3 | while IFS= read -r line; do
             TSTAMP=$(extract_time "$line")
-            DETAIL=$(echo "$line" | grep -oP 'BUILD_RST_CORRUPT.*')
+            DETAIL=$(echo "$line" | grep -oP 'BUILD_RST_CORRUPT.*' || echo "$line")
             note "  ${TSTAMP} ${DETAIL}"
         done
     fi
@@ -602,11 +621,12 @@ fi
 # ═══════════════════════════════════════════════════════════════════════
 hdr "TCP Events"
 
-ZERO_WIN_COUNT=$(grep -c 'RX_TCP_ZERO_WIN' "$TMPFILE" 2>/dev/null || echo 0)
+ZERO_WIN_COUNT=$(count_matches 'RX_TCP_ZERO_WIN' "$TMPFILE")
 
 if [ -n "$LAST_WORKER_LINE" ]; then
     TCP_RX_FIN=$(echo "$LAST_WORKER_LINE" | grep -oP 'TCP_RX:fin=\K\d+' || echo "0")
-    TCP_RX_SYNACK=$(echo "$LAST_WORKER_LINE" | grep -oP 'synack=\K\d+' | head -1 || echo "0")
+    TCP_RX_SYNACK=$({ echo "$LAST_WORKER_LINE" | grep -oP 'synack=\K\d+' || true; } | head -1)
+    TCP_RX_SYNACK=${TCP_RX_SYNACK:-0}
     TCP_RX_ZWIN=$(echo "$LAST_WORKER_LINE" | grep -oP 'TCP_RX:fin=\d+/synack=\d+/zwin=\K\d+' || echo "0")
     TCP_FWD_FIN=$(echo "$LAST_WORKER_LINE" | grep -oP 'TCP_FWD:fin=\K\d+' || echo "0")
     TCP_FWD_RST=$(echo "$LAST_WORKER_LINE" | grep -oP 'TCP_FWD:fin=\d+/rst=\K\d+' || echo "0")
@@ -620,7 +640,7 @@ if [ "$ZERO_WIN_COUNT" -gt 0 ]; then
     warn "${ZERO_WIN_COUNT} zero-window TCP events"
     grep 'RX_TCP_ZERO_WIN' "$TMPFILE" | head -3 | while IFS= read -r line; do
         TSTAMP=$(extract_time "$line")
-        DETAIL=$(echo "$line" | grep -oP 'RX_TCP_ZERO_WIN\[.*')
+        DETAIL=$(echo "$line" | grep -oP 'RX_TCP_ZERO_WIN\[.*' || echo "$line")
         note "  ${TSTAMP} ${DETAIL}"
     done
 else
@@ -675,14 +695,14 @@ hdr "Error Summary"
 # Aggregate all error-related counters from ALL worker lines (not just last)
 if [ "$WORKER_LINES" -gt 0 ]; then
     # Sum up all error counters across all worker lines
-    ALL_BUILD_FAIL=$(grep -oP 'build_fail=\K[0-9]+' "$TMPFILE" | awk '{s+=$1} END {print s+0}')
-    ALL_TX_ERR=$(grep -oP ' tx_err=\K[0-9]+' "$TMPFILE" | awk '{s+=$1} END {print s+0}')
-    ALL_META_ERR=$(grep -oP 'meta_err=\K[0-9]+' "$TMPFILE" | awk '{s+=$1} END {print s+0}')
-    ALL_NO_ROUTE=$(grep 'DBG w[0-9]*:' "$TMPFILE" | grep -oP ' no_route=\K[0-9]+' | awk '{s+=$1} END {print s+0}')
-    ALL_MISS_NEIGH=$(grep -oP 'miss_neigh=\K[0-9]+' "$TMPFILE" | awk '{s+=$1} END {print s+0}')
-    ALL_HA_INACT=$(grep -oP 'ha_inact=\K[0-9]+' "$TMPFILE" | awk '{s+=$1} END {print s+0}')
-    ALL_POL_DENY=$(grep -oP 'pol_deny=\K[0-9]+' "$TMPFILE" | awk '{s+=$1} END {print s+0}')
-    ALL_NO_EGRESS=$(grep -oP 'no_egress=\K[0-9]+' "$TMPFILE" | awk '{s+=$1} END {print s+0}')
+    ALL_BUILD_FAIL=$(sum_field 'build_fail=\K[0-9]+' "$TMPFILE")
+    ALL_TX_ERR=$(sum_field ' tx_err=\K[0-9]+' "$TMPFILE")
+    ALL_META_ERR=$(sum_field 'meta_err=\K[0-9]+' "$TMPFILE")
+    ALL_NO_ROUTE=$({ grep 'DBG w[0-9]*:' "$TMPFILE" || true; } | { grep -oP ' no_route=\K[0-9]+' || true; } | awk '{s+=$1} END {print s+0}')
+    ALL_MISS_NEIGH=$(sum_field 'miss_neigh=\K[0-9]+' "$TMPFILE")
+    ALL_HA_INACT=$(sum_field 'ha_inact=\K[0-9]+' "$TMPFILE")
+    ALL_POL_DENY=$(sum_field 'pol_deny=\K[0-9]+' "$TMPFILE")
+    ALL_NO_EGRESS=$(sum_field 'no_egress=\K[0-9]+' "$TMPFILE")
 
     HAVE_ERRORS=0
 
