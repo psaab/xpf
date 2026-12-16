@@ -41,11 +41,6 @@ func compileLoadBalancer(lbNode *Node, svc *ServicesConfig) error {
 			return err
 		}
 	}
-	for name, vip := range svc.LoadBalancer.VIPs {
-		if err := validateCompiledLoadBalancerVIP(name, vip); err != nil {
-			return err
-		}
-	}
 	return nil
 }
 
@@ -305,6 +300,15 @@ func validateServicesLoadBalancer(cfg *Config, tolerant bool) ([]string, error) 
 		vip := vips[name]
 		if vip == nil {
 			continue
+		}
+		// #20330: run per-VIP mode defaulting and cross-field validation once
+		// after all services/load-balancer blocks have merged so block layout
+		// does not change the commit verdict.
+		if err := validateCompiledLoadBalancerVIP(name, vip); err != nil {
+			if !tolerant {
+				return nil, err
+			}
+			warnings = append(warnings, err.Error())
 		}
 		if vip.RedundancyGroup > 0 {
 			var rgMsg string
