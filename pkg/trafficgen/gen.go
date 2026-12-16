@@ -21,12 +21,12 @@ type GenConfig struct {
 	SrcMAC         [6]byte       // source MAC
 	Family         byte          // IP family: 4 (default) or 6
 	DstIP          uint32        // IPv4 destination (host order)
-	DstScatter     int           // spread dst across DstIP..DstIP+N-1 when > 0
+	DstScatter     int           // spread per-flow dst across DstIP..DstIP+N-1 when > 1 (constant per flow)
 	SrcIP          uint32        // IPv4 base source (per-flow = SrcIP + flow)
 	DstIP6         [16]byte      // IPv6 destination
 	SrcIP6         [16]byte      // IPv6 base source (low 32 bits += flow)
 	SrcPort        uint16        // base L4 source port / ICMP echo ID
-	SrcPortScatter int           // vary source port across SrcPort..SrcPort+N-1 when > 1
+	SrcPortScatter int           // spread per-flow source port across SrcPort..SrcPort+N-1 when > 1 (constant per flow)
 	DstPort        uint16        // L4 destination port
 	Proto          byte          // ProtoUDP (default), ProtoTCP, ProtoICMP, or ProtoGRE
 	TTL            byte          // IPv4 TTL or IPv6 hop limit (default 64)
@@ -194,7 +194,18 @@ func (g *Generator) Run(ctx context.Context) error {
 	}
 
 	flows := uint64(c.Flows)
-	sportN := uint64(c.SrcPortScatter)
+	sportN := uint64(0)
+	if c.SrcPortScatter > 1 {
+		sportN = uint64(c.SrcPortScatter)
+	}
+	sportDiv := uint64(1)
+	if sportN > 1 {
+		sportDiv = sportN
+	}
+	dstN := uint64(0)
+	if c.DstScatter > 1 {
+		dstN = uint64(c.DstScatter)
+	}
 	schedLen := uint64(len(tmpls))
 	var idx uint64
 
@@ -217,9 +228,11 @@ func (g *Generator) Run(ctx context.Context) error {
 			lf := uint16(idx % flows)
 			gf := c.FlowBase + lf
 			tmpl := tmpls[idx%schedLen]
+			// Bind scatter slots to the logical flow so each sequence space and
+			// TCP flag cadence stays on a single wire 5-tuple (#20391).
 			sport := c.SrcPort
 			if sportN > 1 {
-				sport += uint16((idx / flows) % sportN)
+				sport += uint16(uint64(lf) % sportN)
 			}
 			var n, po int
 			if v6 {
@@ -228,8 +241,8 @@ func (g *Generator) Run(ctx context.Context) error {
 				n, po = stampPacketV6(backing[bn], tmpl, gf, seq[lf], src6, sport, finalizeNow)
 			} else {
 				dst := c.DstIP
-				if c.DstScatter > 0 {
-					dst += uint32(idx % uint64(c.DstScatter))
+				if dstN > 1 {
+					dst += uint32((uint64(lf) / sportDiv) % dstN)
 				}
 				n, po = stampPacketV4(backing[bn], tmpl, gf, seq[lf], c.SrcIP+uint32(gf), dst, sport, tcpCadence(seq[lf]), finalizeNow)
 			}
