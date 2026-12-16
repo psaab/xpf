@@ -453,13 +453,13 @@ func TestEveryGuardedRouteDeclaresABodyTier_5561(t *testing.T) {
 	// is protected from nothing, while sitting in a table every reader — and
 	// every derivation in this file — treats as the set of live tiers.
 	//
-	// PermControl was exactly that from round 11 until round 19. Its share was
-	// documented as biting "once a route is added", which was not true either:
-	// the ladder's ordering is derived from the built-in login classes, and no
-	// built-in separates clear from control, so the row would still have been
-	// skipped. A vacuous row is a number nobody derived; the unlisted-permission
-	// fallback assigns the smallest share, which is the safe default a new tier
-	// should start from until someone chooses otherwise.
+	// Historically, PermControl was removed in #5561 round 19 because no route
+	// required it yet; #19588, #19586, and #19579 later added live PermControl
+	// routes and re-added the explicit 16 MiB operator-tier row (equal to
+	// PermClear, since no built-in class separates clear from control). A
+	// vacuous row for an unused permission is still rejected here so every
+	// entry in mutationBodyTierCeilings corresponds to live routes; any
+	// unlisted permission falls back to the smallest share until chosen.
 	required := map[config.LoginClassPermission]bool{}
 	for _, perm := range restMutationPermissions {
 		required[perm] = true
