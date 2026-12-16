@@ -267,6 +267,7 @@ pub(crate) struct L2AclPolicer {
 }
 
 impl L2AclPolicer {
+    #[cfg(test)]
     pub(crate) fn new(rate_bytes_per_sec: u64, burst_bytes: u64) -> Self {
         let burst = if burst_bytes == 0 {
             1500
@@ -296,6 +297,7 @@ impl L2AclPolicer {
 
     /// Build from configured `bandwidth_bps` so non-zero rates `1..=7 bps` clamp to
     /// `1 B/s` instead of truncating to `0` (unlimited).
+    #[cfg(test)]
     pub(crate) fn from_bandwidth_bps(bandwidth_bps: u64, burst_bytes: u64) -> Self {
         let rate_bytes_per_sec = if bandwidth_bps == 0 {
             0
