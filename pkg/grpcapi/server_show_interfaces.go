@@ -117,7 +117,16 @@ var (
 	ifaceAddrsGRPC         = func(ifi *net.Interface) ([]net.Addr, error) {
 		return ifi.Addrs()
 	}
+	readKernelStatGRPC = readKernelStatSysfs
 )
+
+func readKernelStatSysfs(ifaceName, statName string) (uint64, error) {
+	data, err := os.ReadFile(fmt.Sprintf("/sys/class/net/%s/statistics/%s", ifaceName, statName))
+	if err != nil {
+		return 0, err
+	}
+	return strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
+}
 
 // summaryIfaceFilterMatches reports whether filter selects zone member ifName
 // on an exact physical-name or logical-unit boundary, accepting either authored
@@ -367,8 +376,11 @@ func (s *Server) ShowInterfacesDetail(_ context.Context, req *pb.ShowInterfacesD
 			fmt.Fprintln(&buf, "  VLAN tagging: Enabled")
 		}
 
-		// Kernel link statistics via /sys/class/net
-		s.writeKernelStats(&buf, kernelLookup)
+		// Kernel link statistics via /sys/class/net (#20556: only when kernel
+		// device exists; unreadable stats are suppressed instead of zeroed).
+		if iface != nil {
+			s.writeKernelStats(&buf, kernelLookup)
+		}
 
 		// BPF traffic counters
 		if s.dp != nil && s.dp.IsLoaded() && iface != nil {
@@ -977,29 +989,34 @@ func (s *Server) showInterfacesTerse(cfg *config.Config, filterName string) (*pb
 }
 
 func (s *Server) writeKernelStats(buf *strings.Builder, ifaceName string) {
-	readStat := func(name string) uint64 {
-		data, err := os.ReadFile(fmt.Sprintf("/sys/class/net/%s/statistics/%s", ifaceName, name))
-		if err != nil {
-			return 0
-		}
-		var v uint64
-		fmt.Sscanf(strings.TrimSpace(string(data)), "%d", &v)
-		return v
+	rxPkts, err := readKernelStatGRPC(ifaceName, "rx_packets")
+	if err != nil {
+		return
 	}
-	rxPkts := readStat("rx_packets")
-	rxBytes := readStat("rx_bytes")
-	txPkts := readStat("tx_packets")
-	txBytes := readStat("tx_bytes")
-	fmt.Fprintf(buf, "  Input rate     : %d packets, %d bytes\n", rxPkts, rxBytes)
-	fmt.Fprintf(buf, "  Output rate    : %d packets, %d bytes\n", txPkts, txBytes)
-	rxErr := readStat("rx_errors")
-	txErr := readStat("tx_errors")
-	if rxErr > 0 || txErr > 0 {
+	rxBytes, err := readKernelStatGRPC(ifaceName, "rx_bytes")
+	if err != nil {
+		return
+	}
+	txPkts, err := readKernelStatGRPC(ifaceName, "tx_packets")
+	if err != nil {
+		return
+	}
+	txBytes, err := readKernelStatGRPC(ifaceName, "tx_bytes")
+	if err != nil {
+		return
+	}
+	// #20556: label cumulative since-boot kernel totals truthfully rather than
+	// as per-second rates, and never fabricate zeros when sysfs is unreadable.
+	fmt.Fprintf(buf, "  Input total    : %d packets, %d bytes\n", rxPkts, rxBytes)
+	fmt.Fprintf(buf, "  Output total   : %d packets, %d bytes\n", txPkts, txBytes)
+	rxErr, err1 := readKernelStatGRPC(ifaceName, "rx_errors")
+	txErr, err2 := readKernelStatGRPC(ifaceName, "tx_errors")
+	if err1 == nil && err2 == nil && (rxErr > 0 || txErr > 0) {
 		fmt.Fprintf(buf, "  Errors         : %d input, %d output\n", rxErr, txErr)
 	}
-	rxDrop := readStat("rx_dropped")
-	txDrop := readStat("tx_dropped")
-	if rxDrop > 0 || txDrop > 0 {
+	rxDrop, err1 := readKernelStatGRPC(ifaceName, "rx_dropped")
+	txDrop, err2 := readKernelStatGRPC(ifaceName, "tx_dropped")
+	if err1 == nil && err2 == nil && (rxDrop > 0 || txDrop > 0) {
 		fmt.Fprintf(buf, "  Drops          : %d input, %d output\n", rxDrop, txDrop)
 	}
 }
