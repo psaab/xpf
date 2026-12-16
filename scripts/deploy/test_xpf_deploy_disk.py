@@ -521,12 +521,100 @@ class GoldenAtomicReplaceTests(unittest.TestCase):
             self.assertTrue(held, "the temp images dir is writable, so the lock "
                                   "must actually be taken here")
             lockpath = os.path.join(self._imgdir, ".xpf-golden.lock")
-            fd = os.open(lockpath, os.O_CREAT | os.O_RDWR, 0o644)
+            fd = os.open(lockpath, os.O_CREAT | os.O_RDWR, 0o600)
             try:
                 with self.assertRaises(BlockingIOError):
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             finally:
                 os.close(fd)
+
+    def test_golden_lock_is_0600_and_tightens_preexisting_0644_20490(self):
+        """Regression for #20490: lock is created 0600 and tightened on every use."""
+        import stat
+        _, golden = self._paths()
+        lockpath = os.path.join(self._imgdir, ".xpf-golden.lock")
+        old_umask = os.umask(0o000)
+        try:
+            with xpf_deploy._golden_lock(golden) as held:
+                self.assertTrue(held)
+                self.assertEqual(stat.S_IMODE(os.stat(lockpath).st_mode), 0o600)
+            # Pre-existing 0644 lock file must be tightened back to 0600 on use.
+            os.chmod(lockpath, 0o644)
+            with xpf_deploy._golden_lock(golden) as held:
+                self.assertTrue(held)
+                self.assertEqual(stat.S_IMODE(os.stat(lockpath).st_mode), 0o600)
+        finally:
+            os.umask(old_umask)
+
+    def test_golden_lock_refuses_symlink_and_foreign_owner_20490(self):
+        """Regression for #20490: symlink or foreign-owned lock fails closed."""
+        import stat
+        from unittest import mock
+        _, golden = self._paths()
+        lockpath = os.path.join(self._imgdir, ".xpf-golden.lock")
+        decoy = os.path.join(self._imgdir, "decoy")
+        Path(decoy).write_text("decoy")
+        os.symlink(decoy, lockpath)
+        with self.assertRaises(SystemExit) as ctx_sym:
+            with xpf_deploy._golden_lock(golden):
+                pass
+        self.assertIn("symlinked golden lock", str(ctx_sym.exception))
+        os.unlink(lockpath)
+
+        # Planted directory at lockpath must fail closed (EISDIR), not fall back to yield False.
+        os.mkdir(lockpath)
+        with self.assertRaises(SystemExit) as ctx_dir:
+            with xpf_deploy._golden_lock(golden):
+                pass
+        self.assertIn("non-regular golden lock", str(ctx_dir.exception))
+        os.rmdir(lockpath)
+
+        # Foreign UID check via mocked fstat.
+        fake_st = os.stat_result((stat.S_IFREG | 0o600, 1, 1, 1,
+                                  os.geteuid() + 1, 0, 0, 0, 0, 0))
+        with mock.patch.object(xpf_deploy.os, "fstat", return_value=fake_st):
+            with self.assertRaises(SystemExit) as ctx_uid:
+                with xpf_deploy._golden_lock(golden):
+                    pass
+        self.assertIn("owned by uid", str(ctx_uid.exception))
+
+    def test_golden_lock_times_out_loudly_and_waits_for_release_20490(self):
+        """Regression for #20490: competing holder times out cleanly instead of hanging."""
+        import io
+        import threading
+        import time
+        from contextlib import redirect_stdout
+        _, golden = self._paths()
+        lockpath = os.path.join(self._imgdir, ".xpf-golden.lock")
+        # Create private lock first, then hold LOCK_EX from another fd.
+        with xpf_deploy._golden_lock(golden):
+            pass
+        holder = os.open(lockpath, os.O_RDWR)
+        try:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            out = io.StringIO()
+            started = time.monotonic()
+            with redirect_stdout(out):
+                with self.assertRaises(SystemExit) as ctx:
+                    with xpf_deploy._golden_lock(golden, timeout=0.2):
+                        pass
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 3.0)
+            self.assertIn("timed out", str(ctx.exception))
+            self.assertIn("waiting for golden lock", out.getvalue())
+
+            # Now release from a background thread before timeout -> acquires cleanly.
+            def releaser():
+                time.sleep(0.15)
+                fcntl.flock(holder, fcntl.LOCK_UN)
+
+            t = threading.Thread(target=releaser, daemon=True)
+            t.start()
+            with xpf_deploy._golden_lock(golden, timeout=2.0) as held:
+                self.assertTrue(held)
+            t.join(timeout=2.0)
+        finally:
+            os.close(holder)
 
 
 if __name__ == "__main__":

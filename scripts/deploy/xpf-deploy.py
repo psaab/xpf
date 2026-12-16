@@ -53,6 +53,7 @@ Examples:
 
 import argparse
 import contextlib
+import errno
 import fcntl
 import json
 import os
@@ -64,6 +65,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 try:
     import yaml
@@ -956,8 +958,11 @@ def _dependent_overlays(golden):
     return deps, unknown
 
 
+GOLDEN_LOCK_TIMEOUT_S = 30.0
+
+
 @contextlib.contextmanager
-def _golden_lock(golden):
+def _golden_lock(golden, timeout=GOLDEN_LOCK_TIMEOUT_S):
     """Serialize golden replacement against overlay creation (#6761).
 
     An exclusive flock on `<images-dir>/.xpf-golden.lock`, held across the
@@ -967,30 +972,71 @@ def _golden_lock(golden):
     backs onto a golden that is about to be replaced, and nothing ever looks
     again.
 
-    The lock file lives beside the golden so both operations on the same host
-    agree on it. If the directory is not writable by this user the lock cannot
-    be taken; that is not a reason to proceed unserialized, but it is also not
-    a reason to fail a first install on a root-owned images dir, so the lock is
-    best-effort and its absence is reported rather than silently ignored."""
+    #20490: Create/assert the lock 0600 (O_NOFOLLOW, owned by geteuid) and
+    acquire via a bounded LOCK_EX|LOCK_NB retry loop (matching #16050), so a
+    world-readable lock cannot be held by an unprivileged local user to hang
+    root deploy/fetch indefinitely. If the directory is not writable by this
+    user, fall back best-effort and report it loudly; active tampering
+    (symlink, non-regular file, wrong owner, chmod failure) and lock timeout
+    fail closed."""
     lockpath = os.path.join(os.path.dirname(os.path.realpath(golden)),
                             ".xpf-golden.lock")
     fd = None
+    locked = False
     try:
         try:
             os.makedirs(os.path.dirname(lockpath), exist_ok=True)
-            fd = os.open(lockpath, os.O_CREAT | os.O_RDWR, 0o644)
+            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(lockpath, flags, 0o600)
         except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                die(f"refusing to use symlinked golden lock {lockpath} (#20490)")
+            if exc.errno in (errno.EISDIR, errno.ENXIO):
+                die(f"refusing non-regular golden lock {lockpath}: {exc} (#20490)")
             print(f"==> note: golden lock {lockpath} unavailable ({exc}); "
                   f"proceeding WITHOUT serialization against overlay creation "
                   f"(#6761)")
             yield False
             return
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            die(f"refusing non-regular golden lock {lockpath} (#20490)")
+        if st.st_uid != os.geteuid():
+            die(f"refusing golden lock {lockpath} owned by uid {st.st_uid} "
+                f"(want {os.geteuid()}, #20490)")
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError as exc:
+            die(f"cannot tighten golden lock {lockpath} to 0600: {exc} (#20490)")
+        if stat.S_IMODE(os.fstat(fd).st_mode) != 0o600:
+            die(f"golden lock {lockpath} mode is not 0600 after fchmod (#20490)")
+
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        notified = False
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                    raise
+                now = time.monotonic()
+                if not notified:
+                    print(f"==> waiting for golden lock {lockpath} "
+                          f"(timeout {timeout:g}s)...")
+                    notified = True
+                if now >= deadline:
+                    die(f"timed out after {timeout:g}s waiting for golden lock "
+                        f"{lockpath} — another deploy/fetch holds the lock or a "
+                        f"stale holder is blocking it (#20490)")
+                time.sleep(min(0.05, max(0.0, deadline - now)))
         yield True
     finally:
         if fd is not None:
             try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                if locked:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
             finally:
                 os.close(fd)
 
