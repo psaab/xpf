@@ -485,20 +485,23 @@ was dead config.
 
 ## 11. ALG Enhancements
 
-xpf has ALG disable flags for DNS, FTP, SIP, TFTP. The vSRX supports many more ALGs.
+xpf models ALG disable flags for five protocols: DNS, FTP, SIP, TFTP, and PPTP
+(`#15655`). The vSRX supports many more ALGs.
 
 The `security alg <proto> disable` knobs reach the userspace dataplane via
-`FlowSnapshot.alg_disable_flags` (#2008 H3/H4): the bitfield is packed by
-`pkg/dataplane/userspace.algDisableFlags` (DNS=0x01, FTP=0x02, SIP=0x04,
-TFTP=0x08) and read in the session-create path by
-`alg_type_for_session` (`userspace-dp/src/afxdp/bpf_map/publish_conntrack.rs`).
-A session on a well-known ALG service port (DNS UDP/53, FTP TCP/21, SIP
-UDP+TCP/5060) is tagged with its ALG type in the conntrack `alg_type` field
-*unless* that ALG is disabled, in which case it is tagged `none`. This matches
-the Junos semantics of `alg disable` — the ALG is turned **off**, traffic is
-**never dropped**. (xpf does not yet implement the active ALG transforms
-themselves — payload doctoring / dynamic pinholes — so a non-disabled ALG only
-sets the type; see "DNS ALG with NAT" below.)
+`FlowSnapshot.alg_disable_flags` (#2008 H3/H4, #15655): the bitfield is packed
+by `pkg/dataplane/userspace.algDisableFlags` (DNS=0x01, FTP=0x02, SIP=0x04,
+TFTP=0x08, PPTP=0x10). For DNS/FTP/SIP, `alg_type_for_session`
+(`userspace-dp/src/afxdp/bpf_map/publish_conntrack.rs`) tags sessions on
+well-known ALG service ports (DNS UDP/53, FTP TCP/21, SIP UDP+TCP/5060) with
+their ALG type in conntrack *unless* that ALG is disabled, in which case it is
+tagged `none`. This matches the Junos semantics of `alg disable` — the ALG is
+turned **off**, traffic is **never dropped**. (xpf does not implement active
+payload doctoring / dynamic pinholes for DNS/FTP/SIP, and TFTP's wire bit has
+no dataplane consumer; see "DNS ALG with NAT" below.) PPTP (`0x10`, `#15655`)
+is distinct: when not disabled, the userspace dataplane performs RFC 2637
+TCP/1723 control-channel inspection and GRE v1 Call-ID data-channel association
+(partial implementation — no NAT Call-ID rewriting; see the PPTP section below).
 
 The per-application `alg` inert-pin advisory honors the same bitfield and the
 same service tuples (#12837): a pin is declared tagless only when its
@@ -506,20 +509,25 @@ protocol/port tuple is truly outside them (alias spellings such as
 `junos-tcp-any` resolve like the appid SSOT) or when the ALG's own global
 disable knob is set — the disabled case names the knob in the warning.
 
-The unimplemented ALG protos below (H.323, MGCP, SCCP, MSRPC, SunRPC, PPTP,
-RTSP, RSH, IKE-ESP) are **accepted-but-inert (#4232, fable-167 P-4a)**:
-`compileALG` recognizes only `dns`/`ftp`/`sip`/`tftp`, so a `security alg
-<proto>` stanza for any other proto (bare `disable` or a richer child) was
-silently dropped. Commit now emits an accepted-but-inert advisory naming the
-unrecognized protos, so an operator knows the stanza has no effect rather than
-believing an ALG was configured. A harder allowlist-reject at the `security
-alg <proto>` level is the deeper parity move and is deferred.
+The unimplemented ALG protos below (H.323, MGCP, SCCP, MSRPC, SunRPC, RTSP,
+RSH, IKE-ESP) are **accepted-but-inert (#4232, fable-167 P-4a)**:
+`compileALG` recognizes only `dns`/`ftp`/`sip`/`tftp`/`pptp`, so a
+`security alg <proto>` stanza for any other proto (bare `disable` or a richer
+child) was silently dropped. Commit now emits an accepted-but-inert advisory
+naming the unrecognized protos, so an operator knows the stanza has no effect
+rather than believing an ALG was configured. (Sub-statements of the five
+modeled protos other than `disable` similarly emit `#16814` accepted-but-inert
+advisories.) A harder allowlist-reject at the `security alg <proto>` level is
+the deeper parity move and is deferred.
 
-`show security alg` no longer fabricates rows for them (#7423 row 6), and no
-surface reports an ALG as `enabled`. It had
-printed sixteen rows cloned from the vSRX capture in `docs/junos-cli-reference.md`,
-eight claiming `Enabled` for protos with no code behind them. It now renders the
-four modeled ALGs by what they actually do (session tagging, never pinholing)
+`show security alg` no longer fabricates rows for unmodeled protos (#7423 row
+6), and no surface reports an ALG as `enabled`. It had printed sixteen rows
+cloned from the vSRX capture in `docs/junos-cli-reference.md`, eight claiming
+`Enabled` for protos with no code behind them. It now renders the five modeled
+ALGs (`ALGModeledProtos`: DNS, FTP, SIP, TFTP, PPTP) by what they actually do —
+DNS/FTP/SIP as `session-tagged (no data-channel pinholing)`, TFTP as
+`configured (not enforced)`, and PPTP as
+`control-inspected (GRE Call-ID association)` (or `disabled` when disabled) —
 plus any configured unmodeled proto marked `configured (not implemented)`, so
 the advisory at commit and the `show` surface afterwards agree. The wording is
 shared by the CLI, gRPC and REST renderers through `pkg/config/alg_status_7423.go`,

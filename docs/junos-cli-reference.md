@@ -2021,18 +2021,22 @@ captured, because it is still the correct record of what Junos prints.
 All three xpf surfaces — CLI, gRPC and REST — render this stanza, and they
 share one wording authority (`ALGStatusText` / `ALGModeledProtos` in
 `pkg/config/alg_status_7423.go`) rather than three copies. Only the CLI ever had
-the fabricated rows, but all three printed `enabled`, which overstates every one
-of them; fixing the CLI alone would have left the three describing the same four
-ALGs differently, which `flow_tcp_timeouts_6539.go` calls always-a-bug.
+the fabricated rows, but all three printed `enabled`, which overstated them;
+fixing the CLI alone would have left the three describing the modeled ALGs
+differently, which `flow_tcp_timeouts_6539.go` calls always-a-bug.
 
-xpf renders the four ALGs `security alg` actually models (dns/ftp/sip/tftp) and
-reports what they do rather than that they are on: they tag the conntrack row
-(`alg_type_for_session`) and never pinhole a data channel, so none is
-`Enabled`. TFTP is weaker again — its wire bit has no consumer at all. Any
-`security alg <proto>` the operator configured for an unmodeled proto is
-rendered too, marked `configured (not implemented)`, since that stanza is
-accepted at commit (#4232) and would otherwise be invisible here. See
-`renderALG` in `pkg/cli/cli_show_security_objects.go`.
+xpf renders the five ALGs `security alg` actually models
+(`dns`/`ftp`/`sip`/`tftp`/`pptp`, with PPTP added in `#15655`) and reports what
+each actually does rather than printing `Enabled`: DNS/FTP/SIP render as
+`session-tagged (no data-channel pinholing)` (`alg_type_for_session` stamps the
+conntrack row without pinholing a data channel), TFTP renders as
+`configured (not enforced)` (its wire bit has no dataplane consumer), and PPTP
+renders as `control-inspected (GRE Call-ID association)` (RFC 2637 TCP/1723
+control learning and GRE v1 Call-ID association; `pptp disable`, bit `0x10`,
+disables it). Any `security alg <proto>` the operator configured for an
+unmodeled proto is rendered too, marked `configured (not implemented)`, since
+that stanza is accepted at commit (#4232) and would otherwise be invisible here.
+See `renderALG` in `pkg/cli/cli_show_security_objects.go`.
 
 ---
 
