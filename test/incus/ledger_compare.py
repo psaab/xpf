@@ -1241,25 +1241,32 @@ def compare(
     return result
 
 
+# #20502: one-shot per-PR / per-issue comparison gate IDs (e.g.
+# `pr18930-loss-throughput`, `gate18866-loss-throughput`) never receive a
+# superseding run under the same key. Keeping immutable shards intact while
+# archiving them out of the recurring red-watch prevents them from permanently
+# redding `--all` and masking new recurring-gate regressions.
+_ONESHOT_PR_GATE_RE = re.compile(r"^(?:pr|gate)[0-9]+-")
+
+
+def is_oneshot_pr_gate(gate: str) -> bool:
+    return bool(_ONESHOT_PR_GATE_RE.match(gate))
+
+
 def compare_all(
     rows: Sequence[Dict],
     k: int = MIN_BASELINE_RUNS,
+    *,
+    include_oneshot: bool = False,
 ) -> Dict:
-    """Compare every (gate, env) pair in a stable measurement scope.
+    """Compare every recurring (gate, env) pair in a stable measurement scope.
 
     When a pair has cluster rows, the red-watch uses that live cluster series;
     a later hermetic fixture must not hide a cluster FAIL. Pairs with only
-    hermetic rows remain visible as hermetic comparisons.
-
-    #9922 F-086: ``compare()`` over one gate needs a human ``GATE=`` and no
-    automation ever ran it over real rows, so a gate failing every run stayed
-    green everywhere. This is the aggregate that runs it over all of them.
-
-    A pair is RED when its outcome is REGRESSION or its newest verdict is
-    FAIL. VOID / NO-BASELINE pairs are SURFACED, not failed: the aggregate
-    is a red-watch, not a baseline-completeness gate (thin baselines are the
-    normal state of young gates; completeness of a different kind — zero-row
-    gates — is the coverage census's job, F-087).
+    hermetic rows remain visible as hermetic comparisons. One-shot per-PR /
+    per-gate IDs (`pr<N>-*`, `gate<N>-*`) are evaluated into ``archived_oneshot``
+    unless ``include_oneshot=True`` so historical killed-PR comparisons stay
+    readable without permanently redding the recurring red-watch (#20502).
     """
     rows_by_pair: Dict[Tuple[str, str], List[Dict]] = {}
     for row in rows:
@@ -1268,12 +1275,15 @@ def compare_all(
             rows_by_pair.setdefault((gate, row.get("env")), []).append(row)
     pairs = sorted(rows_by_pair)
     results = {}
+    archived_oneshot = {}
     for pair in pairs:
         scopes = {_measurement_scope(r) for r in rows_by_pair[pair]}
         scope = "cluster" if "cluster" in scopes else "hermetic"
-        results[pair] = compare(
-            rows, pair[0], pair[1], k, measurement_scope=scope
-        )
+        res = compare(rows, pair[0], pair[1], k, measurement_scope=scope)
+        if not include_oneshot and is_oneshot_pr_gate(pair[0]):
+            archived_oneshot[pair] = res
+        else:
+            results[pair] = res
     red = {
         pair: res
         for pair, res in results.items()
@@ -1294,6 +1304,7 @@ def compare_all(
         "red": red,
         "undetermined": undetermined,
         "green": green,
+        "archived_oneshot": archived_oneshot,
         "k_required": k,
     }
 
@@ -1353,7 +1364,8 @@ def render_all(agg: Dict, declared: Optional[Dict[Tuple[str, str], str]] = None)
     declared = declared or {}
     out: List[str] = []
     pairs = agg.get("pairs") or {}
-    if not pairs:
+    archived = agg.get("archived_oneshot") or {}
+    if not pairs and not archived:
         return "ledger-compare-all: no (gate, env) pairs in the ledger"
     for pair in sorted(pairs):
         res = pairs[pair]
@@ -1379,11 +1391,12 @@ def render_all(agg: Dict, declared: Optional[Dict[Tuple[str, str], str]] = None)
     stale = sorted(p for p in declared if p not in red)
     warn_window = sum(1 for res in pairs.values() if res.get("window_fails"))
     warn_drift = sum(1 for res in pairs.values() if res.get("drift"))
+    archived_suffix = f", {len(archived)} archived one-shot" if archived else ""
     out.append(
         f"summary: {len(red)} red ({len(undeclared_red)} undeclared), "
         f"{len(undet)} undetermined, {len(green)} green, "
         f"{len(stale)} stale declaration(s), "
-        f"{warn_window} with window FAILs, {warn_drift} DRIFT-flagged"
+        f"{warn_window} with window FAILs, {warn_drift} DRIFT-flagged{archived_suffix}"
     )
     for pair in undeclared_red:
         r = red[pair]
@@ -1423,6 +1436,9 @@ def _jsonable_agg(agg: Dict, declared: Dict[Tuple[str, str], str]) -> Dict:
         "red": sorted(f"{p[0]} @ {p[1]}" for p in (agg.get("red") or {})),
         "undetermined": sorted(f"{p[0]} @ {p[1]}" for p in (agg.get("undetermined") or {})),
         "green": sorted(f"{p[0]} @ {p[1]}" for p in (agg.get("green") or {})),
+        "archived_oneshot": sorted(
+            f"{p[0]} @ {p[1]}" for p in (agg.get("archived_oneshot") or {})
+        ),
         "declared": {f"{p[0]} @ {p[1]}": reason for p, reason in declared.items()},
         "k_required": agg.get("k_required"),
     }
@@ -1749,6 +1765,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ),
     )
     p.add_argument(
+        "--include-oneshot",
+        action="store_true",
+        help="include archived one-shot pr<N>-*/gate<N>-* pairs in --all red-watch (#20502)",
+    )
+    p.add_argument(
         "--expected-red",
         default=None,
         metavar="FILE",
@@ -1884,7 +1905,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             result = {"outcome": LEDGER_CORRUPT, "gate": None, "env": None, "note": str(exc)}
             print(json.dumps(result, indent=2) if args.json else render(result))
             return 2
-        agg = compare_all(rows, args.k)
+        agg = compare_all(rows, args.k, include_oneshot=args.include_oneshot)
         if args.json:
             print(json.dumps(_jsonable_agg(agg, declared), indent=2))
         else:

@@ -95,5 +95,59 @@ class RedWatchFailToVoidTests(unittest.TestCase):
         self.assertEqual(lc.all_exit_status(agg), 0)
 
 
+class OneShotPrGateRedWatchTests(unittest.TestCase):
+    def test_oneshot_pr_and_gate_ids_are_archived_and_do_not_permanently_red_all(self) -> None:
+        """#20502: historical pr<N>-*/gate<N>-* FAILs archive out of red-watch while new recurring FAILs flip rc 0 -> 1."""
+        rows = [
+            _row("2026-12-01T01:00:00Z", gate="pr18930-loss-throughput", env="loss-userspace-cluster", verdict="FAIL", value=10.0),
+            _row("2026-12-01T02:00:00Z", gate="gate18866-loss-throughput", env="loss-userspace-cluster", verdict="FAIL", value=12.0),
+            _row("2026-12-01T03:00:00Z", gate="test-failover", env="loss-userspace-cluster", verdict="PASS", value=100.0),
+        ]
+        agg = lc.compare_all(rows)
+        self.assertEqual(agg["red"], {})
+        self.assertEqual(
+            sorted(agg["archived_oneshot"]),
+            [
+                ("gate18866-loss-throughput", "loss-userspace-cluster"),
+                ("pr18930-loss-throughput", "loss-userspace-cluster"),
+            ],
+        )
+        self.assertEqual(lc.all_exit_status(agg), 0)
+        self.assertIn("2 archived one-shot", lc.render_all(agg))
+
+        # Historical one-shot rows remain directly readable via single-gate compare()
+        # and via opt-in include_oneshot=True.
+        single = lc.compare(rows, "pr18930-loss-throughput", "loss-userspace-cluster")
+        self.assertEqual(single["verdict"], "FAIL")
+        agg_inc = lc.compare_all(rows, include_oneshot=True)
+        self.assertEqual(len(agg_inc["red"]), 2)
+        self.assertEqual(lc.all_exit_status(agg_inc), 1)
+
+        # Adding a new recurring-gate FAIL immediately flips exit status from 0 to 1.
+        rows_with_new_red = rows + [
+            _row("2026-12-02T01:00:00Z", gate="test-failover", env="loss-userspace-cluster", verdict="FAIL", value=5.0),
+        ]
+        agg_new_red = lc.compare_all(rows_with_new_red)
+        self.assertEqual(sorted(agg_new_red["red"]), [("test-failover", "loss-userspace-cluster")])
+        self.assertEqual(lc.all_exit_status(agg_new_red), 1)
+
+    def test_tracked_ledger_archives_oneshot_pairs_and_keeps_recurring_gates_active(self) -> None:
+        """#20502: durable invariants on tracked ledger — archive one-shot IDs, keep recurring gates in pairs."""
+        ledger_dir = Path(__file__).resolve().parents[1] / "results" / "ledger.d"
+        rows = lc.parse_ledger(lc.load_ledger_text(str(ledger_dir)))
+        agg = lc.compare_all(rows)
+        self.assertGreaterEqual(len(agg["archived_oneshot"]), 33)
+        self.assertFalse(any(lc.is_oneshot_pr_gate(g) for g, _ in agg["red"]))
+        self.assertFalse(any(lc.is_oneshot_pr_gate(g) for g, _ in agg["pairs"]))
+        # Recurring gates stay in agg["pairs"] (never archived), regardless of
+        # whether their latest live verdict is red or green.
+        for recurring in (
+            ("cos-be-contention-harness", "loss-userspace-cluster"),
+            ("wire_zone_matrix", "loss-userspace-cluster"),
+        ):
+            self.assertIn(recurring, agg["pairs"])
+            self.assertNotIn(recurring, agg["archived_oneshot"])
+
+
 if __name__ == "__main__":
     unittest.main()
