@@ -680,20 +680,27 @@ run_mtr_report() {
 	# dot-decimal loss column the classifier parses, so the verdict is
 	# locale-independent.
 	if [[ "$family" == "6" ]]; then
-		cmd="LC_ALL=C mtr -6 ${target} --report --report-cycles=${MTR_REPORT_CYCLES} > ${outfile} 2>&1 || true"
+		cmd="LC_ALL=C mtr -n -6 ${target} --report --report-cycles=${MTR_REPORT_CYCLES} > ${outfile} 2>&1 || true"
 	else
-		cmd="LC_ALL=C mtr ${target} --report --report-cycles=${MTR_REPORT_CYCLES} > ${outfile} 2>&1 || true"
+		cmd="LC_ALL=C mtr -n ${target} --report --report-cycles=${MTR_REPORT_CYCLES} > ${outfile} 2>&1 || true"
 	fi
 	run_host "$cmd"
 }
 
 validate_mtr_report() {
-	local label="$1" path="$2" allow_unresolved_destination="${3:-0}"
+	local label="$1" path="$2" allow_unresolved_destination="${3:-0}" expected_target="${4:-}"
 	local report result
 	report="$(run_host "cat ${path}")"
-	if ! result="$(python3 "${SCRIPT_DIR}/mtr_report_check.py" \
-		"$label" "$report" "$allow_unresolved_destination" 2>&1)"; then
-		die "$result"
+	if (( $# >= 4 )) || [[ "$allow_unresolved_destination" != "1" ]]; then
+		if ! result="$(python3 "${SCRIPT_DIR}/mtr_report_check.py" \
+			"$label" "$report" "$allow_unresolved_destination" "$expected_target" 2>&1)"; then
+			die "$result"
+		fi
+	else
+		if ! result="$(python3 "${SCRIPT_DIR}/mtr_report_check.py" \
+			"$label" "$report" "$allow_unresolved_destination" 2>&1)"; then
+			die "$result"
+		fi
 	fi
 	printf '%s\n' "$result" | tee -a "$summary_file"
 }
@@ -786,13 +793,13 @@ validate_traceroute_visibility() {
 	run_ttl_probe 4 "${MTR_V4_TARGET}" "${ttl_v4}"
 	validate_ttl_probe "ipv4" "${ttl_v4}"
 	run_mtr_report 4 "${MTR_V4_TARGET}" "${mtr_v4}"
-	validate_mtr_report "ipv4" "${mtr_v4}"
+	validate_mtr_report "ipv4" "${mtr_v4}" 0 "${MTR_V4_TARGET}"
 
 	info "validating IPv6 traceroute visibility via ${MTR_V6_TARGET}"
 	run_ttl_probe 6 "${MTR_V6_TARGET}" "${ttl_v6}"
 	validate_ttl_probe "ipv6" "${ttl_v6}"
 	run_mtr_report 6 "${MTR_V6_TARGET}" "${mtr_v6}"
-	validate_mtr_report "ipv6" "${mtr_v6}" 1
+	validate_mtr_report "ipv6" "${mtr_v6}" 1 "${MTR_V6_TARGET}"
 }
 
 run_iperf_json() {

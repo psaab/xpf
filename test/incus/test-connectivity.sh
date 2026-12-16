@@ -762,14 +762,14 @@ test_cluster() {
 		# destination/no-hop results are warnings, not reachability proof.
 		local mtr4_report mtr4_result mtr4_rc
 		mtr4_report=$(incus exec "$CLUSTER_LAN_HOST" -- sh -c \
-			'LC_ALL=C mtr 1.1.1.1 --report --report-cycles=1' 2>&1) || true
+			'LC_ALL=C mtr -n 1.1.1.1 --report --report-cycles=1' 2>&1) || true
 		if mtr4_result=$(python3 "${SCRIPT_DIR}/../../scripts/mtr_report_check.py" \
-			"cluster IPv4 public path" "$mtr4_report" 0 2>&1); then
-			pass "cluster: Group11 IPv4 MTR (LC_ALL=C mtr 1.1.1.1 --report --report-cycles=1): ${mtr4_result}"
+			"cluster IPv4 public path" "$mtr4_report" 0 "1.1.1.1" 2>&1); then
+			pass "cluster: Group11 IPv4 MTR (LC_ALL=C mtr -n 1.1.1.1 --report --report-cycles=1): ${mtr4_result}"
 		else
 			mtr4_rc=$?
 			if (( mtr4_rc == 1 )); then
-				fail "cluster: Group11 IPv4 MTR (LC_ALL=C mtr 1.1.1.1 --report --report-cycles=1): ${mtr4_result}"
+				fail "cluster: Group11 IPv4 MTR (LC_ALL=C mtr -n 1.1.1.1 --report --report-cycles=1): ${mtr4_result}"
 			else
 				void "cluster: Group11 IPv4 MTR classifier unavailable (status=${mtr4_rc}): ${mtr4_result}"
 			fi

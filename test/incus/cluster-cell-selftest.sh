@@ -571,7 +571,7 @@ incus() {
 	*"ping -6 -c 1 -W 2 -t 1 2001:4860:4860::8888"*)
 		printf 'From 2001:db8::1 icmp_seq=1 Time exceeded: Hop limit\n'
 		;;
-	*"mtr 1.1.1.1 --report --report-cycles=1"*)
+	*"mtr -n 1.1.1.1 --report --report-cycles=1"*)
 		if [[ "$TEST_MODE" == mtr4-fail ]]; then
 			printf ' 1.|-- 10.0.0.1 0.0%% 1 1.0 1.0 1.0 1.0 0.0\n 2.|-- ??? 100.0%% 1 0.0 0.0 0.0 0.0 0.0\n'
 		else

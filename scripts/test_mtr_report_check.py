@@ -164,6 +164,74 @@ class ClassifyIPv4Tests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("produced no hop lines", msg)
 
+    def test_router_ended_icmp_stop_fails_when_target_given(self) -> None:
+        # #20210: trace stops at an answering intermediate router, never
+        # reaching 1.1.1.1. Must fail hard instead of returning ok.
+        lines = [
+            HEADER,
+            hop(1, "10.0.61.1", "0.0%"),
+            hop(2, "172.16.50.1", "0.0%"),
+            hop(3, "198.51.100.1", "0.0%"),
+        ]
+        ok, msg = mtr.classify_mtr_report("ipv4", report(*lines), False, "1.1.1.1")
+        self.assertFalse(ok)
+        self.assertIn("does not match destination 1.1.1.1", msg)
+
+    def test_30_hop_forwarding_loop_fails_when_target_given(self) -> None:
+        lines = [HEADER] + [
+            hop(i, "10.0.61.1" if i % 2 else "172.16.50.1", "0.0%")
+            for i in range(1, 31)
+        ]
+        ok, msg = mtr.classify_mtr_report("ipv4", report(*lines), False, "1.1.1.1")
+        self.assertFalse(ok)
+        self.assertIn("does not match destination 1.1.1.1", msg)
+
+    def test_single_hop_target_fails_no_intermediate_router(self) -> None:
+        lines = [HEADER, hop(1, "1.1.1.1", "0.0%")]
+        ok, msg = mtr.classify_mtr_report("ipv4", report(*lines), False, "1.1.1.1")
+        self.assertFalse(ok)
+        self.assertIn("not beyond the first hop", msg)
+
+    def test_target_matching_numeric_and_show_ips_passes(self) -> None:
+        for final_host in ("1.1.1.1", "one.one.one.one (1.1.1.1)"):
+            with self.subTest(final_host=final_host):
+                lines = [HEADER, hop(1, "10.0.61.1", "0.0%"), hop(2, final_host, "0.0%")]
+                ok, msg = mtr.classify_mtr_report("ipv4", report(*lines), False, "1.1.1.1")
+                self.assertTrue(ok, msg)
+                self.assertEqual(msg, "ipv4 mtr: ok")
+
+    def test_empty_expected_target_fails_closed(self) -> None:
+        lines = [HEADER, hop(1, "10.0.61.1", "0.0%"), hop(2, "1.1.1.1", "0.0%")]
+        ok, msg = mtr.classify_mtr_report("ipv4", report(*lines), False, "")
+        self.assertFalse(ok)
+        self.assertIn("target is empty", msg)
+
+    def test_cli_main_enforces_fourth_arg_target(self) -> None:
+        bad_report = report(HEADER, hop(1, "10.0.61.1", "0.0%"), hop(2, "172.16.50.1", "0.0%"))
+        good_report = report(HEADER, hop(1, "10.0.61.1", "0.0%"), hop(2, "1.1.1.1", "0.0%"))
+        self.assertEqual(mtr.main(["ipv4", bad_report, "0", "1.1.1.1"]), 1)
+        self.assertEqual(mtr.main(["ipv4", good_report, "0", "1.1.1.1"]), 0)
+
+    def test_ipv6_with_target_preserves_observability_warning(self) -> None:
+        lines = [HEADER, hop(1, "2001:db8::1", "0.0%"), hop(2, "???", "100.0%")]
+        ok, msg = mtr.classify_mtr_report("ipv6", report(*lines), True, "2606:4700:4700::1111")
+        self.assertTrue(ok, msg)
+        self.assertIn("warning destination unresolved", msg)
+
+    def test_ha_validator_uses_numeric_mtr_and_passes_v4_target(self) -> None:
+        ha = Path(__file__).with_name("userspace-ha-validation.sh").read_text(encoding="utf-8")
+        self.assertIn('mtr -n ${target} --report', ha)
+        self.assertIn('validate_mtr_report "ipv4" "${mtr_v4}" 0 "${MTR_V4_TARGET}"', ha)
+        # Empty 4th arg must not silently degrade to a 3-arg call.
+        self.assertIn('if (( $# >= 4 )) || [[ "$allow_unresolved_destination" != "1" ]]; then', ha)
+
+    def test_connectivity_group11_uses_numeric_mtr_and_passes_target(self) -> None:
+        conn = (
+            Path(__file__).resolve().parent.parent / "test/incus/test-connectivity.sh"
+        ).read_text(encoding="utf-8")
+        self.assertIn("LC_ALL=C mtr -n 1.1.1.1 --report --report-cycles=1", conn)
+        self.assertIn('"cluster IPv4 public path" "$mtr4_report" 0 "1.1.1.1"', conn)
+
 
 if __name__ == "__main__":
     unittest.main()
