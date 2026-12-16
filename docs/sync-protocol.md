@@ -38,7 +38,7 @@ All multi-byte integers in the wire format are **little-endian**, matching the n
 | 2    | SessionV6        | Primary→Secondary | length-gated        | Create/update IPv6 session |
 | 3    | DeleteV4         | Primary→Secondary | 16 or 24 bytes      | Delete IPv4 session |
 | 4    | DeleteV6         | Primary→Secondary | 40 or 48 bytes      | Delete IPv6 session |
-| 5    | BulkStart        | Primary→Secondary | 8 or 24 bytes       | Marks start of bulk transfer: 8B epoch, plus the sender's 16B boot incarnation (#5084) when it has one |
+| 5    | BulkStart        | Primary→Secondary | 8, 24, or 32 + 4*N bytes | Marks start of bulk transfer: 8B epoch, optional 16B sender boot incarnation (#5084), and optional `#19346` `RGOW` sender RG-ownership claim tail (`8B header + 4B*N` sorted unique RG IDs, `0 <= N <= 256`; <= 280B for <= 62 RGs) |
 | 6    | BulkEnd          | Primary→Secondary | 8 or 24 bytes       | Marks end of bulk transfer: 8B epoch, plus the sender's 16B boot incarnation (#9174) when it has one |
 | 7    | Heartbeat        | Bidirectional     | 0                   | Keepalive (sent on 30s idle) |
 | 8    | Config           | Primary→Secondary | Variable (UTF-8) + 16B gen framing | Full config text + monotonic config generation (#3931) |
@@ -1143,6 +1143,71 @@ A node whose own `boot_id` is unreadable appends **nothing** rather than 16 zero
 bytes, so it presents as an un-incarnated (old-build) sender rather than as a
 distinct boot that changes on every read.
 
+### `BulkStart` sender RG ownership claim tail (`RGOW`, #19346)
+
+A sender with wired RG ownership context appends an `RGOW` ownership claim
+tail starting at fixed offset 24 (`epoch[0:8] || bootIncarnation[8:24]`; when
+`bootIncarnation` is unknown it writes 16 zero bytes so the tail still starts
+at offset 24 and `parseBootIncarnation` still reads unknown/fail-open):
+
+```
+Offset    Size    Field
+24        4       magic    "RGOW"
+28        1       version  1
+29        1       flags    0
+30        2       count    uint16 LE (0..256; maxBulkStartClaimRGs)
+32        4*N     rgIDs    N * uint32 LE, strictly increasing (sorted, deduplicated, <= MaxInt32)
+```
+
+Total payload length is `32 + 4*N` bytes (`32` bytes for an explicit empty
+claim `count == 0`, e.g. a standby cold-priming a primary under `#6031`;
+`<= 280` bytes for `<= 62` RGs, covering `config.MaxRedundancyGroups = 16`
+within pre-`#19346` receivers' 256-byte `#17093` extension reserve). Callers
+without RG ownership wiring emit the legacy 8- or 24-byte `BulkStart`
+(`hasClaim = false`).
+
+| receiver | sender | outcome |
+|---|---|---|
+| old | new (`RGOW`) | Old receiver reads `payload[:8]` and `payload[8:24]` and ignores trailing bytes (`<= 280B` for `<= 62` RGs fits the `#17093` reserve). |
+| new | old (`<= 24B`) | Decodes with `hasClaim = false`; preserves legacy reconciliation behavior. |
+| new | new (`RGOW`, `count == 0`) | Decodes with `hasClaim = true, claimed = {}` (distinct from legacy 24-byte `BulkStart`). |
+| new | malformed tail (`len > 24`) | `parseBulkStartOwnerClaim` fails closed on truncated header/entries, bad magic, `version != 1`, `flags != 0`, `count > 256`, `rgID > MaxInt32`, or non-strictly-increasing RG IDs; `handleBulkStart` rejects the frame before mutating incarnation state or opening a receive window. Trailing bytes past `32 + 4*count` are ignored per `#2170`/`#17093`. |
+
+**Sender-claim reconciliation and `BulkAck` posture (`sync_zone_rg.go`,
+`sync.go`):**
+- At `BulkEnd`, `reconcileStaleSessions` deletes a session absent from the
+  window only when the bulk-start ownership snapshot says the receiver is not
+  primary for that RG **and** the sender claimed that RG (`keepRG` retains
+  locally primary RGs, unknown RGs, and non-local RGs unclaimed by the sender;
+  unattributable multi-RG cluster-synced rows are similarly retained when any
+  non-local RG in their zone was unclaimed).
+- When `hasClaim == true` and any **eligible** non-local-primary RG on the
+  receiver was not claimed by the sender (`unclaimedNonLocalRGs()` non-empty),
+  the receiver latches `bulkIncomplete = true` atomically when closing the
+  window and **withholds `BulkAck`** and failover-hold release so a hand-off
+  gap bulk is never treated as an authoritative prime. Ineligible RGs
+  (`StateDisabled` or dual-ineligible) are omitted from the `BulkAck` blocker
+  so they do not deadlock rejoin, while their sessions stay protected from
+  pruning.
+
+### Quarantined unauthenticated config-sync ACK posture (#19452)
+
+When an unauthenticated `Config` frame applies locally in quarantined mode
+(super-user event-policy plant-class markers stripped per `#10870`), the
+callback returns `ErrConfigSyncQuarantined` (`pkg/cluster/sync_conn_config.go`).
+The stripped config takes effect on the standby (so firewall policy and any
+introduced control-link `authentication-key` activate), while `configApplyLoop`
+takes a distinct withheld-ACK posture:
+- **Withholds `syncMsgConfigApplyAck`** and emits **no NACK** (avoiding 30 s
+  wire-generation churn during unkeyed grace).
+- **Keeps `lastAppliedConfigGen` pinned** and leaves local send debt untouched,
+  so the primary retains its `#9530`/`#15212` unshared-commit /
+  `PeerConfigStale` guard (preventing a role flip from back-propagating the
+  stripped tree) and the standby stays `ConfigStale` (refusing manual
+  promotion) and remains eligible to re-apply the same wire generation once
+  the link authenticates (`#6628` `OnConnectionAuthUpgraded` / `#18521`
+  overdue-ACK re-push).
+
 ### The incarnation rides on `BulkEnd` too (#9174 V013)
 
 `BulkStart` carried the incarnation from #5084; `BulkEnd` did not, so the end
@@ -1418,6 +1483,28 @@ longer wired in production (`startClusterComms`); `doBulkSync` always ends with
 a lossless direct-write window under `writeMu`. `BulkSyncOverride` is retained
 only as a test/extension seam and is regression-proof: the trailing window is
 framed unconditionally, so an override can never re-send empty markers.
+
+#### Superseded queued-install drop across authoritative bulk (#19449)
+
+Before an authoritative bulk reads its snapshot source (under `bulkStartMu`),
+`capturePreBulkInstallCut` snapshots the accepted send-queue sequence
+(`queuedFrameSeq`) and sender generation counter (`genCounter`). Once
+`BulkStart` has crossed the wire (still under `bulkStartMu`, strictly before
+`sendLoop` can write any queued frame into the new bulk window),
+`advanceSupersededInstallCut` publishes `(cutSeq, cutGen)` monotonically. If
+snapshot capture or `BulkStart` fails, the cut is not advanced so a failed
+bulk never discards queued installs.
+
+When `sendLoop` pops a queued `SessionV4` or `SessionV6` install frame whose
+`frameSeq <= cutSeq` or nonzero `gen <= cutGen`,
+`shouldDropSupersededQueuedInstall` (`pkg/cluster/sync_conn_write.go`)
+deliberately drops it before taking `writeMu` (consuming zero wire auth
+sequence numbers per `#19450`, advancing `queuedFrameWriteStarted`, and
+marking the frame delivered so watermark waits do not hang). Live sessions
+from before the snapshot are carried by the bulk snapshot itself, while
+already-closed pre-snapshot sessions cannot be resurrected inside
+`BulkStart..BulkEnd`. Non-session frames (deletes, barriers, bulk requests)
+are never dropped by this cut.
 
 #### Table-truth window source (#6031)
 

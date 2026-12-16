@@ -6574,9 +6574,43 @@ it.
   `pkg/daemon/daemon_ha_userspace_admission_coldprime_19115_test.go`.
 
   **The stale-session reconcile judges ownership by the bulk-start snapshot
-  (#9655, #11012).** At BulkEnd, `reconcileStaleSessions` deletes a session
-  absent from the peer's authoritative bulk only when the bulk-start snapshot
-  says this node does not own that session.
+  and the sender's `RGOW` RG-ownership claim (#9655, #11012, #19346).** At
+  BulkEnd, `reconcileStaleSessions` deletes a session absent from the peer's
+  authoritative bulk only when the bulk-start snapshot says this node does not
+  own that session **and** (when the sender sent an `#19346` `RGOW` claim tail
+  in `BulkStart`) the sender explicitly claimed that session's RG.
+  - **`BulkStart` `RGOW` sender claim tail (#19346):** a sender with wired RG
+    ownership appends an `RGOW` claim tail after byte 24 (`8B` header +
+    `4B * count` sorted unique RG IDs; `count == 0` is emitted explicitly when
+    the sender owns 0 RGs). `handleBulkStart` parses the tail before touching
+    incarnation state or opening a receive window and fails closed on any
+    malformed/truncated/out-of-order tail; legacy `<= 24B` `BulkStart` frames
+    decode with `hasSenderClaim = false` and retain legacy behavior. During
+    reconciliation, `keepRG` retains sessions for non-local RGs that the sender
+    did not claim (and retains unattributable multi-RG cluster-synced rows in
+    any zone with an unclaimed non-local RG). Whenever `unclaimedNonLocalRGs()`
+    is non-empty (an eligible non-local-primary RG was unclaimed by the
+    sender), the receiver latches `bulkIncomplete = true` atomically at window
+    close and withholds `BulkAck` and failover-hold release; ineligible
+    (`StateDisabled` or dual-ineligible) RGs are excluded from the ACK blocker
+    while their sessions remain protected from pruning.
+  - **Superseded pre-snapshot queued installs are deliberately dropped (#19449):**
+    under `bulkStartMu`, `capturePreBulkInstallCut` snapshots `queuedFrameSeq`
+    and `genCounter` before reading the authoritative snapshot, and
+    `advanceSupersededInstallCut` publishes the cut only after `BulkStart`
+    crosses the wire. `sendLoop` drops any queued `SessionV4`/`SessionV6`
+    install with `frameSeq <= cutSeq` or nonzero `gen <= cutGen`
+    (`shouldDropSupersededQueuedInstall`) before `writeMu` (zero wire auth seq
+    consumed, write-started/delivered watermarks satisfied), while never
+    dropping deletes, barriers, or bulk requests.
+  - **Quarantined unauthenticated config apply withholds ACK (#19452):** when
+    an unauthenticated peer config applies locally with super-user event-policy
+    plant-class markers stripped (`#10870`), the callback returns
+    `ErrConfigSyncQuarantined`. `configApplyLoop` withholds
+    `syncMsgConfigApplyAck` (and emits no NACK), keeps `lastAppliedConfigGen`
+    pinned, and leaves local send debt untouched so the primary keeps its
+    `PeerConfigStale` guard and the standby stays `ConfigStale` and eligible to
+    re-apply the full tree once the link authenticates (`#6628` / `#18521`).
   - The zone map contains the complete, sorted set of positive RGs represented
     by each zone. Live bulk-store walks and periodic sweeps resolve a session's
     cluster-stable `IngressIfaceFold` to its ingress RG, using the local
