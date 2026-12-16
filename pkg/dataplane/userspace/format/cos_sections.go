@@ -593,25 +593,22 @@ func buildCoSQueueViews(cfg *config.Config, view cosInterfaceView) []cosQueueVie
 		}
 	}
 	configuredQueueCount := len(queueViews)
-	// #13088 (D7-09): the dataplane admits any unit with a shaping rate or
-	// a resolved scheduler map and then ALWAYS materializes a synthetic
-	// best-effort fallback queue for unclassified traffic
-	// (build_cos_iface_config, userspace-dp/src/afxdp/forwarding_build/
-	// cos.rs: lowest unused queue id — preferring 0 —, priority "low",
-	// guaranteed at the interface shaping rate, sized from the interface
-	// burst pool). The formatter modeled only the configured scheduler-map
-	// entries, so an admitted unit whose map omitted best-effort — or a
-	// shaped unit with no scheduler-map at all — rendered fewer queues
-	// than the dataplane actually shapes, down to "Queues: none" for the
-	// shaped-no-map case with runtime status unavailable. Mirror the
-	// dataplane fallback here so the config-only view matches what the
-	// runtime merge below overlays when a snapshot exists.
+	// #13088/#14637/#19310/#20526: mirror build_cos_iface_config in
+	// userspace-dp/src/afxdp/forwarding_build/cos.rs. Once an interface unit is
+	// admitted (shaping rate or resolved scheduler-map queues), synthesize a
+	// fallback best-effort queue ONLY when neither an explicit "best-effort"
+	// class nor a low-priority queue-0 class (including unset priority, which
+	// defaults to "low") is already present. Pick its queue ID through the
+	// global forwarding-class table so it never aliases another class's ID, and
+	// enable the full-root shaping-rate guarantee ONLY when no real queues exist
+	// (residual-only beside real queues).
 	//
 	// Placed AFTER configuredQueueCount so isOldJSONSyntheticDefaultQueue
 	// still sees the pre-synthesis "nothing configured" signal it keys on;
 	// the runtime merge overwrites these defaults with live values.
 	if view.cosUnit != nil &&
 		(view.cosUnit.ShapingRateBytes > 0 || configuredQueueCount > 0) {
+		hasRealQueues := configuredQueueCount > 0
 		hasBestEffort := false
 		for _, qv := range queueViews {
 			if qv.forwardingClass == "best-effort" {
@@ -619,21 +616,26 @@ func buildCoSQueueViews(cfg *config.Config, view cosInterfaceView) []cosQueueVie
 				break
 			}
 		}
-		if !hasBestEffort {
-			queueID := 0
-			for {
-				if _, taken := queueViews[queueID]; !taken {
-					break
-				}
-				queueID++
+		q0, hasQ0 := queueViews[0]
+		hasQueueZeroLow := hasQ0 && (q0.priority == "" || strings.EqualFold(q0.priority, "low"))
+		if !hasBestEffort && !hasQueueZeroLow {
+			var cosCfg *config.ClassOfServiceConfig
+			if cfg != nil {
+				cosCfg = cfg.ClassOfService
 			}
-			queueViews[queueID] = cosQueueView{
-				queueID:          queueID,
-				forwardingClass:  "best-effort",
-				priority:         "low",
-				transmitRate:     view.cosUnit.ShapingRateBytes,
-				guaranteeEnabled: true,
-				bufferBytes:      cosUnitBurstPoolBytes(view.cosUnit),
+			if queueID, ok := selectSyntheticBestEffortQueueID(queueViews, cosCfg); ok {
+				var transmitRate uint64
+				if !hasRealQueues {
+					transmitRate = view.cosUnit.ShapingRateBytes
+				}
+				queueViews[queueID] = cosQueueView{
+					queueID:          queueID,
+					forwardingClass:  "best-effort",
+					priority:         "low",
+					transmitRate:     transmitRate,
+					guaranteeEnabled: !hasRealQueues,
+					bufferBytes:      cosUnitBurstPoolBytes(view.cosUnit),
+				}
 			}
 		}
 	}
@@ -730,4 +732,47 @@ func isOldJSONSyntheticDefaultQueue(view cosInterfaceView, runtimeQueue userspac
 		runtimeQueue.QueueID == 0 &&
 		!runtimeQueue.Exact &&
 		runtimeQueue.TransmitRateBytes > 0
+}
+
+// selectSyntheticBestEffortQueueID mirrors select_synthetic_best_effort_queue_id
+// in userspace-dp/src/afxdp/forwarding_build/cos.rs (#19310/#20526):
+//  1. Prefer "best-effort"'s own global queue ID if it is neither already in
+//     queueViews nor claimed by any other global forwarding class.
+//  2. Otherwise pick the lowest queue ID in 0..255 not claimed by any other
+//     global forwarding class and not already in queueViews.
+//  3. Return (0, false) if all 256 IDs are claimed.
+func selectSyntheticBestEffortQueueID(
+	queueViews map[int]cosQueueView,
+	cosCfg *config.ClassOfServiceConfig,
+) (int, bool) {
+	var claimed [4]uint64
+	mark := func(id int) {
+		if id >= 0 && id <= 255 {
+			claimed[id>>6] |= uint64(1) << (id & 63)
+		}
+	}
+	isAvailable := func(id int) bool {
+		return id >= 0 && id <= 255 && (claimed[id>>6]&(uint64(1)<<(id&63))) == 0
+	}
+	if cosCfg != nil {
+		for name, fc := range cosCfg.ForwardingClasses {
+			if fc != nil && name != "" && name != "best-effort" {
+				mark(fc.Queue)
+			}
+		}
+	}
+	for id := range queueViews {
+		mark(id)
+	}
+	if cosCfg != nil {
+		if be := cosCfg.ForwardingClasses["best-effort"]; be != nil && isAvailable(be.Queue) {
+			return be.Queue, true
+		}
+	}
+	for id := 0; id <= 255; id++ {
+		if isAvailable(id) {
+			return id, true
+		}
+	}
+	return 0, false
 }
