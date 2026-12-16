@@ -276,6 +276,46 @@ contains "$sel" "github.com/psaab/xpf/cmd/shimverify" \
 contains "$sel" "github.com/psaab/xpf/cmd/shim-manifest" \
   "rename: destination cmd/shim-manifest selected"
 git -C "$tmp/clone" reset --quiet --hard HEAD^
+
+# 4c-20487. (#20487) Deleting or renaming away an entire top-level Go package
+#     leaves deleted .go paths with no HEAD owner in `go list ./...`. The
+#     selector must fall back to seeding every surviving package and exit 0,
+#     while a live unowned .go file still fails closed.
+mkdir -p "$tmp/clone/pkg/zz_removed_20487"
+cat > "$tmp/clone/pkg/zz_removed_20487/removed.go" <<'EOF20487'
+package zz_removed_20487
+
+func Removed() int { return 1 }
+EOF20487
+git -C "$tmp/clone" add pkg/zz_removed_20487/removed.go
+git -C "$tmp/clone" commit --quiet -m "selftest: add disposable top-level package (#20487)"
+pkg20487_base=$(git -C "$tmp/clone" rev-parse HEAD)
+
+git -C "$tmp/clone" rm -q pkg/zz_removed_20487/removed.go
+printf '\n// selftest sibling edit alongside whole-package deletion (#20487)\n' >> "$tmp/clone/pkg/memlockcensus/registry.go"
+git -C "$tmp/clone" add pkg/memlockcensus/registry.go
+git -C "$tmp/clone" commit --quiet -m "selftest: delete whole top-level package (#20487)"
+out=$(cd "$tmp/clone" && bash "$selector" --list HEAD^ HEAD 2>&1); rc=$?
+[ "$rc" -eq 0 ] && ok "whole-package delete (#20487): selector exits 0" || bad "whole-package delete (#20487): rc=$rc out=$out"
+sel=${out#Affected Go packages: }
+contains "$sel" "github.com/psaab/xpf/pkg/memlockcensus" \
+  "whole-package delete (#20487): edited surviving pkg/memlockcensus selected"
+contains "$sel" "github.com/psaab/xpf/pkg/dataplane/userspace" \
+  "whole-package delete (#20487): all-package fallback seeds surviving packages"
+git -C "$tmp/clone" reset --quiet --hard "$pkg20487_base"
+
+mkdir -p "$tmp/clone/pkg/zz_moved_20487"
+git -C "$tmp/clone" mv pkg/zz_removed_20487/removed.go pkg/zz_moved_20487/removed.go
+git -C "$tmp/clone" commit --quiet -m "selftest: rename away whole top-level package (#20487)"
+out=$(cd "$tmp/clone" && bash "$selector" --list HEAD^ HEAD 2>&1); rc=$?
+[ "$rc" -eq 0 ] && ok "whole-package rename (#20487): selector exits 0" || bad "whole-package rename (#20487): rc=$rc out=$out"
+sel=${out#Affected Go packages: }
+contains "$sel" "github.com/psaab/xpf/pkg/zz_moved_20487" \
+  "whole-package rename (#20487): destination package selected"
+contains "$sel" "github.com/psaab/xpf/pkg/dataplane/userspace" \
+  "whole-package rename (#20487): all-package fallback seeds surviving packages"
+git -C "$tmp/clone" reset --quiet --hard "$pkg20487_base"
+git -C "$tmp/clone" reset --quiet --hard HEAD^
 # 4d. (#16461) A change to a Go file another package's test reads by a
 #     multi-level relative path selects the reading package. pkg/grpcapi's
 #     clear-grammar parity canary (clear_counters_scope_9074_test.go)

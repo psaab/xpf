@@ -31,7 +31,7 @@ fi
 BASE=$1
 HEAD=$2
 
-if ! CHANGED=$(git diff --name-only --no-renames "$BASE" "$HEAD"); then
+if ! CHANGED=$(git diff --name-status --no-renames "$BASE" "$HEAD"); then
   echo "unable to diff repository paths between $BASE and $HEAD" >&2
   exit 1
 fi
@@ -70,7 +70,18 @@ import pathlib
 import subprocess
 import sys
 
-changed = [line.rstrip("\n") for line in sys.stdin if line.rstrip("\n")]
+changed_entries = []
+for raw_line in sys.stdin:
+    line = raw_line.rstrip("\n")
+    if not line:
+        continue
+    if "\t" in line:
+        status, path = line.split("\t", 1)
+    else:
+        status, path = "M", line
+    changed_entries.append((status, path))
+changed = [path for _status, path in changed_entries]
+deleted_paths = {path for status, path in changed_entries if status == "D"}
 module_changed = any(path in ("go.mod", "go.sum") for path in changed)
 vendored_changed = any(path.startswith("vendor/") for path in changed)
 fixture_dirs = {"testdata", "fixtures", "test-fixtures", "test_fixtures"}
@@ -171,6 +182,11 @@ else:
         if owner is not None:
             seeds.add(owner)
         elif fixture_dirs.intersection(pathlib.PurePosixPath(filename).parts):
+            seeds.update(packages)
+        elif filename.endswith(".go") and filename in deleted_paths:
+            # #20487: deleting or renaming away a whole top-level Go package
+            # leaves no HEAD owner in `go list ./...`. Fall back to seeding
+            # every surviving package instead of exiting 1 with zero tests run.
             seeds.update(packages)
         elif filename.endswith(".go"):
             unresolved.append(filename)
