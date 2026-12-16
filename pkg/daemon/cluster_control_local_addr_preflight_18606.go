@@ -173,13 +173,13 @@ func sameFreshBindInputs18606(a, b controlLinkAddrs18606) bool {
 	return true
 }
 
-// freshBindSelection18606 reproduces what a fresh comms start would bind:
-// the candidate's rendered addresses reordered the way networkd renders
-// them (each family's primary first, then preferred first within its
-// subnet — pkg/networkd generateNetwork, #15222/#15653), fed through the
-// same selectClusterBindAddr the live resolver uses. Returns "" when the
-// candidate selects nothing (the caller then has no fresh pick to compare).
-func freshBindSelection18606(candidate controlLinkAddrs18606, peer string) string {
+// orderedControlLinkAddrs18606 returns candidate.addrs reordered in the exact
+// deterministic order networkd renders Address= lines (each family's primary
+// first, then preferred first within its subnet — pkg/networkd generateNetwork,
+// #15222/#15653). Shared by both freshBindSelection18606 and runtime
+// resolveClusterInterfaceAddr (#20206) so startup binding never diverges from
+// preflight on Linux's newest-first IPv6 RTM_GETADDR ordering.
+func orderedControlLinkAddrs18606(candidate controlLinkAddrs18606) []string {
 	ordered := candidate.addrs
 	// Mirror generateNetwork's ordering exactly: with any v6 selection,
 	// primary is applied per-subnet for both families; otherwise the v4
@@ -199,6 +199,16 @@ func freshBindSelection18606(candidate controlLinkAddrs18606, peer string) strin
 	if candidate.preferredV6 != "" {
 		ordered = orderPreferredFirstPerSubnet18606(ordered, candidate.preferredV6)
 	}
+	return ordered
+}
+
+// freshBindSelection18606 reproduces what a fresh comms start would bind:
+// the candidate's rendered addresses in orderedControlLinkAddrs18606 order,
+// fed through the same selectClusterBindAddr the live resolver uses. Returns ""
+// when the candidate selects nothing (the caller then has no fresh pick to
+// compare).
+func freshBindSelection18606(candidate controlLinkAddrs18606, peer string) string {
+	ordered := orderedControlLinkAddrs18606(candidate)
 	var nets []net.Addr
 	for _, c := range ordered {
 		if ip, ipNet, err := net.ParseCIDR(c); err == nil {

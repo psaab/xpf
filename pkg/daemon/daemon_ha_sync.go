@@ -1573,7 +1573,7 @@ func (d *Daemon) warnFab1LocalAddressMismatch(cfg *config.Config) {
 	// the resolver's diagnostics.
 	currentHost := ""
 	if addrs, err := clusterInterfaceAddrsByName(cfg, cc.Fabric1Interface); err == nil && len(addrs) > 0 {
-		currentHost = normalizeFab1Host(selectClusterBindAddr(addrs, cc.Fabric1PeerAddress, ""))
+		currentHost = normalizeFab1Host(selectClusterBindAddr(orderLiveAddrsByConfig(cfg, cc.Fabric1Interface, addrs), cc.Fabric1PeerAddress, ""))
 	}
 
 	// The resolver ran without either lock. A stop/restart may have replaced

@@ -358,9 +358,52 @@ func selectClusterBindAddr(addrs []net.Addr, peerAddr, fallback string) string {
 	return fallback
 }
 
+// orderLiveAddrsByConfig reorders live kernel addresses according to the
+// deterministic config/networkd order used by freshBindSelection18606 (#20206).
+// Linux lists same-scope IPv6 addresses newest-first in RTM_GETADDR, so without
+// config-anchored ordering an admitted IPv6 append would move the control bind
+// on the next xpfd restart. Any live addresses not present in the configured
+// static list (e.g. dynamic addresses) remain appended in their original order.
+func orderLiveAddrsByConfig(cfg *config.Config, ifname string, live []net.Addr) []net.Addr {
+	if cfg == nil || len(live) <= 1 {
+		return live
+	}
+	ordered := orderedControlLinkAddrs18606(controlLinkState18606(cfg, ifname))
+	if len(ordered) == 0 {
+		return live
+	}
+	used := make([]bool, len(live))
+	result := make([]net.Addr, 0, len(live))
+	for _, cidr := range ordered {
+		cfgIP, _, err := net.ParseCIDR(cidr)
+		if err != nil {
+			continue
+		}
+		for i, a := range live {
+			if used[i] {
+				continue
+			}
+			ipNet, ok := a.(*net.IPNet)
+			if !ok || !ipNet.IP.Equal(cfgIP) {
+				continue
+			}
+			used[i] = true
+			result = append(result, a)
+			break
+		}
+	}
+	for i, a := range live {
+		if !used[i] {
+			result = append(result, a)
+		}
+	}
+	return result
+}
+
 // resolveClusterInterfaceAddr returns a usable control/fabric bind address for
 // the named interface. It prefers the same address family as the configured
-// peer and skips unscoped link-local IPv6 addresses.
+// peer, orders live addresses by the configured static selection order when cfg
+// is supplied (#20206), and skips unscoped link-local IPv6 addresses.
 //
 // #15944 H23-02: cfg resolves the authored Junos ref to its kernel
 // ifname before the lookup (see clusterInterfaceAddrsByName); a nil cfg
@@ -375,7 +418,7 @@ func resolveClusterInterfaceAddr(cfg *config.Config, ifname, peerAddr, fallback 
 		slog.Warn("cluster interface has no addresses, using fallback", "interface", ifname, "fallback", fallback)
 		return fallback
 	}
-	addr := selectClusterBindAddr(addrs, peerAddr, fallback)
+	addr := selectClusterBindAddr(orderLiveAddrsByConfig(cfg, ifname, addrs), peerAddr, fallback)
 	if addr == "" {
 		slog.Info("cluster interface has no usable bind address yet", "interface", ifname, "peer", peerAddr)
 	}
