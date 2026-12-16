@@ -53,8 +53,13 @@ use super::flow_hash::cos_flow_bucket_index;
 // #1035 P2: drain stage of the queue service pipeline split into
 // a sibling submodule.
 mod drain;
+#[cfg(test)]
 pub(in crate::afxdp) use drain::{
     drain_exact_local_fifo_items_to_scratch, drain_exact_local_items_to_scratch_flow_fair,
+};
+pub(in crate::afxdp) use drain::{
+    drain_exact_local_fifo_items_to_scratch_with_gre_seq,
+    drain_exact_local_items_to_scratch_flow_fair_with_gre_seq,
     drain_exact_prepared_fifo_items_to_scratch, drain_exact_prepared_items_to_scratch_flow_fair,
 };
 use drain::pop_committed_flow_bucket;

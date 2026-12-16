@@ -511,9 +511,22 @@ pub(super) fn build_cos_owner_worker_by_queue_with_fallback_ifindexes(
         let Some(iface) = forwarding.cos.interfaces.get(&egress_ifindex) else {
             continue;
         };
+        // #20099: pin all CoS queues of a sequence-numbered GRE egress to the
+        // single canonical lowest-worker TX owner so multi-queue CoS scheduling
+        // never splits sequenced GRE frames across TX rings.
+        let is_gre_seq = forwarding
+            .parity
+            .gre_seq_by_egress_ifindex
+            .as_ref()
+            .is_some_and(|m| m.contains_key(&egress_ifindex));
         for queue in &iface.queues {
-            let owner_worker_id = eligible_workers[*next_slot % eligible_workers.len()];
-            *next_slot += 1;
+            let owner_worker_id = if is_gre_seq {
+                eligible_workers[0]
+            } else {
+                let w = eligible_workers[*next_slot % eligible_workers.len()];
+                *next_slot += 1;
+                w
+            };
             owner_by_queue.insert((egress_ifindex, queue.queue_id), owner_worker_id);
         }
     }
@@ -888,4 +901,74 @@ fn shared_cos_owner_live_by_queue_match(
             next.get(key)
                 .is_some_and(|next_live| Arc::ptr_eq(live, next_live))
         })
+}
+
+#[cfg(test)]
+mod gre_seq_cos_owner_20099_tests {
+    use super::*;
+
+    #[test]
+    fn multi_queue_sequenced_gre_pins_all_cos_queues_to_canonical_worker_20099() {
+        let mut fw = ForwardingState::default();
+        fw.egress.insert(
+            50,
+            EgressInterface {
+                bind_ifindex: 10,
+                vlan_id: 0,
+                mtu: 1476,
+                src_mac: [0x02, 0, 0, 0, 0, 1],
+                zone_id: 1,
+                redundancy_group: 0,
+                primary_v4: None,
+                primary_v6: None,
+            },
+        );
+        let mut gre_map = FastMap::default();
+        gre_map.insert(50, Arc::new(crate::afxdp::GreSequenceState::new()));
+        fw.parity.gre_seq_by_egress_ifindex = Some(Arc::new(gre_map));
+        fw.cos.interfaces.insert(
+            50,
+            CoSInterfaceConfig {
+                queue_id_bitmap: [0; 4],
+                shaping_rate_bytes: 25_000_000_000 / 8,
+                burst_bytes: 256 * 1024,
+                default_queue: 0,
+                dscp_classifier: String::new(),
+                ieee8021_classifier: String::new(),
+                inet_precedence_classifier: String::new(),
+                dscp_queue_by_dscp: [u8::MAX; 64],
+                ieee8021_queue_by_pcp: [u8::MAX; 8],
+                inet_precedence_queue_by_prec: [u8::MAX; 8],
+                queue_by_forwarding_class: FastMap::default(),
+                oversubscription_policy: CoSOversubscriptionPolicy::Proportional,
+                oversubscription_guarantee_fraction: 0.0,
+                priority_low_min_share_bytes: 0,
+                queues: [0u8, 1, 2]
+                    .into_iter()
+                    .map(|queue_id| CoSQueueConfig {
+                        queue_id,
+                        forwarding_class: format!("q{queue_id}"),
+                        priority: 5,
+                        transmit_rate_bytes: 1_000_000_000 / 8,
+                        guarantee_enabled: true,
+                        exact: true,
+                        surplus_sharing: false,
+                        equal_flow_enforcement: false,
+                        equal_flow_target_policy: EqualFlowTargetPolicy::Slowest,
+                        surplus_weight: 1,
+                        buffer_bytes: 64 * 1024,
+                        codel_target_ns: 0,
+                    })
+                    .collect(),
+            },
+        );
+        let mut worker_ifindexes: BTreeMap<u32, std::collections::BTreeSet<i32>> = BTreeMap::new();
+        for w in [1u32, 2, 3] {
+            worker_ifindexes.entry(w).or_default().insert(10);
+        }
+        let owners = build_cos_owner_worker_by_queue_from_binding_ifindexes(&fw, &worker_ifindexes);
+        assert_eq!(owners.get(&(50, 0)), Some(&1));
+        assert_eq!(owners.get(&(50, 1)), Some(&1));
+        assert_eq!(owners.get(&(50, 2)), Some(&1));
+    }
 }

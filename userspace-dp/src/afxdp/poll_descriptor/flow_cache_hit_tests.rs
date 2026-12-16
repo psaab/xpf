@@ -591,6 +591,7 @@ fn scratch() -> WorkerScratch {
         scratch_rst_trigger_keeps: Vec::new(),
         scratch_filter_revoked_keys: Vec::new(),
         pmech_injected_replay_addrs: Vec::new(),
+        gre_seq_by_egress_ifindex: None,
     }
 }
 

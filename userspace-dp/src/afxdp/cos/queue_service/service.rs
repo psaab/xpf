@@ -96,13 +96,14 @@ pub(super) fn service_exact_local_queue_direct_with_wfq(
             Some(queue) => queue,
             None => return ExactServiceOutcome::NoProgress,
         };
-        drain_exact_local_fifo_items_to_scratch(
+        drain_exact_local_fifo_items_to_scratch_with_gre_seq(
             queue,
             &mut binding.tx_pipeline.free_tx_frames,
             &mut binding.scratch.scratch_exact_local_tx,
             binding.umem.area(),
             root_budget,
             secondary_budget,
+            binding.scratch.gre_seq_by_egress_ifindex.as_deref(),
         )
     };
     match build {
@@ -339,13 +340,14 @@ fn service_exact_local_queue_direct_flow_fair(
             Some(queue) => queue,
             None => return ExactServiceOutcome::NoProgress,
         };
-        drain_exact_local_items_to_scratch_flow_fair(
+        drain_exact_local_items_to_scratch_flow_fair_with_gre_seq(
             queue,
             &mut binding.tx_pipeline.free_tx_frames,
             &mut binding.scratch.scratch_local_tx,
             binding.umem.area(),
             root_budget,
             secondary_budget,
+            binding.scratch.gre_seq_by_egress_ifindex.as_deref(),
         )
     };
     match build {

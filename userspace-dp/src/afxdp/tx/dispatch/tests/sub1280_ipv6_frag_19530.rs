@@ -1205,6 +1205,7 @@ fn sub1280_retry_pending_neigh_delivers_gre_outer_frags_and_overlap_19530() {
             flow_key: None,
             cos_queue_id: None,
             dscp_rewrite: None,
+            mirror_targets: None,
         };
         let mut replay_dbg = DebugPollCounters::default();
         crate::afxdp::neighbor_dispatch::enqueue_replayed_outer_fragments(

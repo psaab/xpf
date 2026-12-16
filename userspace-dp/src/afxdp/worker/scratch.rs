@@ -149,6 +149,11 @@ pub(crate) struct WorkerScratch {
     /// keeping that capacity.
     pub(crate) scratch_filter_revoked_keys: Vec<SessionKey>,
     pub(crate) pmech_injected_replay_addrs: Vec<u64>,
+    /// #20099: cached `logical_ifindex -> Arc<GreSequenceState>` index mirrored
+    /// from `ForwardingState.parity.gre_seq_by_egress_ifindex` on config change
+    /// (`None` when no sequence-numbered GRE tunnel is configured).
+    pub(in crate::afxdp) gre_seq_by_egress_ifindex:
+        Option<Arc<FastMap<i32, Arc<crate::afxdp::GreSequenceState>>>>,
 }
 
 impl WorkerScratch {
@@ -192,6 +197,7 @@ impl WorkerScratch {
                 RX_BATCH_SIZE as usize * Self::REVOKED_KEYS_PER_DESCRIPTOR,
             ),
             pmech_injected_replay_addrs: Vec::new(),
+            gre_seq_by_egress_ifindex: None,
         }
     }
 }

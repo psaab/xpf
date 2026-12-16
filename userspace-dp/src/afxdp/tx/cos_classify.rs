@@ -2121,11 +2121,22 @@ pub(in crate::afxdp) fn enqueue_local_into_cos(
     if !ensure_cos_interface_runtime(binding, forwarding, egress_ifindex, now_ns) {
         return Err(req);
     }
+    // #20099: sequence-numbered GRE frames carry a zero placeholder until exact
+    // TX submission time (`drain_exact_local_*_with_gre_seq` / `transmit_batch`).
+    // Never promote them into `CoSPendingTxItem::Prepared` (whose drain paths do
+    // not stamp deferred GRE sequences); demote any pre-reload prepared items
+    // currently sitting in the queue once before enqueueing `Local`.
+    let is_gre_seq_egress = forwarding
+        .parity
+        .gre_seq_by_egress_ifindex
+        .as_ref()
+        .is_some_and(|m| m.contains_key(&egress_ifindex));
     // #19096: do not attempt UMEM preparation or demote an existing prepared
     // queue to local when the incoming local request exceeds one UMEM frame
     // (`tx_frame_capacity()`). `enqueue_cos_item` rejects it immediately before
     // admission so zero-copy prepared items on the queue stay untouched.
-    if req.bytes.len() <= tx_frame_capacity()
+    if !is_gre_seq_egress
+        && req.bytes.len() <= tx_frame_capacity()
         && binding
             .cos
             .cos_interfaces
@@ -2245,6 +2256,32 @@ pub(in crate::afxdp) fn enqueue_local_into_cos(
                         unreachable!("local request returned prepared item")
                     }
                 };
+            }
+        }
+    }
+    if is_gre_seq_egress && req.bytes.len() <= tx_frame_capacity() {
+        let has_pre_reload_prepared = binding
+            .cos
+            .cos_interfaces
+            .get(&egress_ifindex)
+            .and_then(|root| {
+                let idx = resolve_cos_queue_idx(root, req.cos_queue_id)?;
+                root.queues.get(idx)
+            })
+            .is_some_and(|q| q.hot.local_item_count == 0 && !cos_queue_is_empty(q));
+        if has_pre_reload_prepared {
+            let area = binding.umem.area();
+            let slot = binding.slot;
+            if let Some(root) = binding.cos.cos_interfaces.get_mut(&egress_ifindex) {
+                let _ = demote_prepared_cos_queue_to_local(
+                    area,
+                    &mut binding.tx_pipeline.free_tx_frames,
+                    &mut binding.tx_pipeline.pending_fill_frames,
+                    slot,
+                    root,
+                    req.cos_queue_id,
+                    shared_recycles.as_deref_mut(),
+                );
             }
         }
     }

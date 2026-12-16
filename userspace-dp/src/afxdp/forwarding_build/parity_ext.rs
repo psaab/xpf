@@ -29,6 +29,7 @@ pub(super) fn populate_parity_extensions(
 /// blackholes the tunnel until the counter catches up.
 fn carry_over_gre_seq_states(state: &mut ForwardingState, previous: Option<&ForwardingState>) {
     let Some(prev) = previous else {
+        crate::afxdp::gre_seq_tx::rebuild_gre_seq_tx_index(state);
         return;
     };
     let mut carried: Vec<(u16, crate::afxdp::types::GreSeqIdentity, Arc<crate::afxdp::types::GreSequenceState>)> =
@@ -57,6 +58,7 @@ fn carry_over_gre_seq_states(state: &mut ForwardingState, previous: Option<&Forw
         state.parity.gre_seq_states.insert(id, Arc::clone(&seq_state));
         state.parity.gre_seq_by_identity.insert(ident, seq_state);
     }
+    crate::afxdp::gre_seq_tx::rebuild_gre_seq_tx_index(state);
 }
 
 fn populate_qinq_maps(snapshot: &ConfigSnapshot, state: &mut ForwardingState) {

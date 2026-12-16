@@ -1896,8 +1896,9 @@ pub(crate) struct MirrorTargetMap {
 
 #[derive(Clone)]
 struct MirrorTargetIfEntry {
-    live: Arc<BindingLiveState>,
-    count: usize,
+    /// Ascending `slot`-ordered bindings for this interface so `canonical_tx_live`
+    /// selects the lowest bound slot regardless of insertion order (#20099).
+    slots: Vec<(u32, Arc<BindingLiveState>)>,
 }
 
 impl MirrorTargetMap {
@@ -1908,10 +1909,14 @@ impl MirrorTargetMap {
     ) {
         self.by_if_queue
             .insert((ident.ifindex, ident.queue_id), live.clone());
-        self.by_if
+        let entry = self
+            .by_if
             .entry(ident.ifindex)
-            .and_modify(|entry| entry.count = entry.count.saturating_add(1))
-            .or_insert(MirrorTargetIfEntry { live, count: 1 });
+            .or_insert_with(|| MirrorTargetIfEntry { slots: Vec::new() });
+        match entry.slots.binary_search_by_key(&ident.slot, |(s, _)| *s) {
+            Ok(idx) => entry.slots[idx].1 = live,
+            Err(idx) => entry.slots.insert(idx, (ident.slot, live)),
+        }
     }
 
     pub(in crate::afxdp) fn target_live(
@@ -1925,8 +1930,25 @@ impl MirrorTargetMap {
             .or_else(|| {
                 self.by_if
                     .get(&egress_ifindex)
-                    .filter(|entry| entry.count == 1)
-                    .map(|entry| entry.live.clone())
+                    .filter(|entry| entry.slots.len() == 1)
+                    .map(|entry| entry.slots[0].1.clone())
             })
+    }
+
+    /// #20099: canonical single-queue TX binding for `tx_ifindex` — the first
+    /// bound binding in ascending slot order, matching
+    /// `select_live_binding_for_ifindex(..., None)` in `tunnel.rs`.
+    #[inline]
+    pub(in crate::afxdp) fn canonical_tx_live(
+        &self,
+        tx_ifindex: i32,
+    ) -> Option<&Arc<BindingLiveState>> {
+        self.by_if.get(&tx_ifindex).and_then(|entry| {
+            entry
+                .slots
+                .iter()
+                .find(|(_, live)| live.bound.load(std::sync::atomic::Ordering::Relaxed))
+                .map(|(_, live)| live)
+        })
     }
 }

@@ -317,6 +317,15 @@ pub(in crate::afxdp) fn transmit_batch(
             }));
         };
         frame.copy_from_slice(&req.bytes);
+        if !req.mirror_clone
+            && let Some(gre_seq_map) = binding.scratch.gre_seq_by_egress_ifindex.as_deref()
+        {
+            crate::afxdp::gre_seq_tx::stamp_deferred_gre_seq_into_tx_frame(
+                frame,
+                req.egress_ifindex,
+                gre_seq_map,
+            );
+        }
         // RST detection: log when we're about to transmit a TCP RST
         if cfg!(feature = "debug-log") {
             if frame_has_tcp_rst(&req.bytes) {

@@ -53,6 +53,7 @@ xpf-userspace-dp	afxdp::coordinator::cgnat::tests::pba_multipart_import_expiry_e
 xpf-userspace-dp	afxdp::coordinator::cgnat::tests::pba_paged_export_snapshot_survives_inter_page_expiry_without_skip_19743
 xpf-userspace-dp	afxdp::coordinator::cos_backlog_dead_worker_19025_tests::dead_worker_sweep_clears_its_cos_backlog_slots_19025
 xpf-userspace-dp	afxdp::coordinator::cos_backlog_dead_worker_19025_tests::dead_worker_sweep_counts_and_clears_recent_only_exact_state_19023
+xpf-userspace-dp	afxdp::coordinator::cos_leases::gre_seq_cos_owner_20099_tests::multi_queue_sequenced_gre_pins_all_cos_queues_to_canonical_worker_20099
 xpf-userspace-dp	afxdp::coordinator::ctrl_stamp::ctrl_stamp_tests::ctrl_gen_is_written_after_the_view_is_published_18603
 xpf-userspace-dp	afxdp::coordinator::ctrl_stamp::ctrl_stamp_tests::ctrl_gen_mirror_matches_shim_struct_18603
 xpf-userspace-dp	afxdp::coordinator::ctrl_stamp::ctrl_stamp_tests::open_snapshot_maps_ctrl_gen_empty_vs_present_and_bad_pin_18603

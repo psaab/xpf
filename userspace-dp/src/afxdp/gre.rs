@@ -1735,28 +1735,36 @@ pub(in crate::afxdp) fn gre_encapped_outer_len(
     outer_ip_len + gre_len + inner_len
 }
 
+#[cfg(test)]
 pub(super) fn encapsulate_native_gre_frame(
     inner_frame: &[u8],
     inner_meta: impl Into<ForwardPacketMeta>,
     decision: &SessionDecision,
     forwarding: &ForwardingState,
 ) -> Option<crate::afxdp::cos::redirect_pool::PooledBuffer> {
-    encapsulate_native_gre_frame_inner(inner_frame, inner_meta.into(), decision, forwarding, false)
+    encapsulate_native_gre_frame_inner(inner_frame, inner_meta.into(), decision, forwarding, false, false)
+}
+
+pub(super) fn encapsulate_native_gre_frame_deferred(
+    inner_frame: &[u8],
+    inner_meta: impl Into<ForwardPacketMeta>,
+    decision: &SessionDecision,
+    forwarding: &ForwardingState,
+) -> Option<crate::afxdp::cos::redirect_pool::PooledBuffer> {
+    encapsulate_native_gre_frame_inner(inner_frame, inner_meta.into(), decision, forwarding, false, true)
 }
 
 /// #16512 / #19530: GRE outer builder for the sub-1280 IPv6 outer-fragmentation
 /// dispatcher. Admits only the `(inner_budget, 1280]` IPv6-inner band over an
 /// IPv4 outer (DF clear) past the whole-frame outer-MTU guard so the caller
 /// immediately splits the outer via `outer_frag::fragment_outer_ipv4_frame`.
-/// Non-fragmenting callers use `encapsulate_native_gre_frame`, keeping the
-/// fail-closed guard intact.
 pub(super) fn encapsulate_native_gre_frame_for_sub1280_outer_frag(
     inner_frame: &[u8],
     inner_meta: impl Into<ForwardPacketMeta>,
     decision: &SessionDecision,
     forwarding: &ForwardingState,
 ) -> Option<crate::afxdp::cos::redirect_pool::PooledBuffer> {
-    encapsulate_native_gre_frame_inner(inner_frame, inner_meta.into(), decision, forwarding, true)
+    encapsulate_native_gre_frame_inner(inner_frame, inner_meta.into(), decision, forwarding, true, true)
 }
 
 fn encapsulate_native_gre_frame_inner(
@@ -1765,6 +1773,7 @@ fn encapsulate_native_gre_frame_inner(
     decision: &SessionDecision,
     forwarding: &ForwardingState,
     allow_sub1280_outer_frag: bool,
+    defer_seq: bool,
 ) -> Option<crate::afxdp::cos::redirect_pool::PooledBuffer> {
     let endpoint = forwarding
         .tunnel_endpoints
@@ -1918,7 +1927,9 @@ fn encapsulate_native_gre_frame_inner(
             opt_off += 4;
         }
         if let Some(seq_state) = seq_state {
-            let seq = seq_state.next_tx_seq();
+            // #20099: production TX paths defer sequence allocation to the
+            // canonical single-queue TX submit point so wire order == seq order.
+            let seq = if defer_seq { 0 } else { seq_state.next_tx_seq() };
             out[opt_off..opt_off + 4].copy_from_slice(&seq.to_be_bytes());
         }
 

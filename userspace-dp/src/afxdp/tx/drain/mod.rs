@@ -128,6 +128,17 @@ pub(in crate::afxdp) fn drain_pending_tx_with_work(
     if !binding_has_pending_tx_work(binding) {
         return DrainTxOutcome::default();
     }
+    // #20099: mirror the immutable GRE sequence TX lookup table onto this
+    // binding (fast-exit `(None, None)` when no sequenced GRE tunnel exists).
+    let target_gre_seq = forwarding.parity.gre_seq_by_egress_ifindex.as_ref();
+    let gre_seq_changed = match (&binding.scratch.gre_seq_by_egress_ifindex, target_gre_seq) {
+        (None, None) => false,
+        (Some(cur), Some(tgt)) => !Arc::ptr_eq(cur, tgt),
+        _ => true,
+    };
+    if gre_seq_changed {
+        binding.scratch.gre_seq_by_egress_ifindex = target_gre_seq.cloned();
+    }
     let ctx = DrainCtx {
         forwarding,
         worker_id,
@@ -618,13 +629,23 @@ pub(super) fn ingest_cos_pending_tx_with_provenance(
         let mut fallback_req: Option<TxRequest> = None;
         let is_local_only;
         {
+            // #20099: sequenced GRE frames arrive already routed to their
+            // canonical single-queue TX binding; never re-redirect them away
+            // during CoS ingest even if a queue's CoS owner metadata lags.
+            let is_gre_seq_egress = binding
+                .scratch
+                .gre_seq_by_egress_ifindex
+                .as_ref()
+                .is_some_and(|m| m.contains_key(&key.0));
             let iface_fast_opt = binding.cos.cos_fast_interfaces.get(&key.0);
-            let decision = resolve_local_routing_decision(
-                iface_fast_opt,
-                key.1,
-                worker_id,
-                &binding.live,
-            );
+            let decision = if is_gre_seq_egress {
+                crate::afxdp::cos::cross_binding::LocalRoutingDecision {
+                    step1: None,
+                    step2: None,
+                }
+            } else {
+                resolve_local_routing_decision(iface_fast_opt, key.1, worker_id, &binding.live)
+            };
             is_local_only = decision.step1.is_none() && decision.step2.is_none();
             if is_local_only {
                 fallback_req = Some(req);

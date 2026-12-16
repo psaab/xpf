@@ -319,6 +319,11 @@ pub(in crate::afxdp) struct ParityForwardingExt {
     /// RFC 2890 GRE sequence states indexed by stable tunnel identity so
     /// reloads, link flaps, and ID renumbering retain monotonic sequence space (#20100).
     pub(in crate::afxdp) gre_seq_by_identity: FastMap<GreSeqIdentity, Arc<GreSequenceState>>,
+    /// #20099: `logical_ifindex -> Arc<GreSequenceState>` index cloned onto
+    /// bindings on config change for O(1) deferred TX-time sequence stamping
+    /// (`None` when no sequence-numbered GRE tunnel is configured).
+    pub(in crate::afxdp) gre_seq_by_egress_ifindex:
+        Option<Arc<FastMap<i32, Arc<GreSequenceState>>>>,
     /// Precomputed 256-slot static WCMP bucket tables built post-`sort_routes`
     /// and keyed by `(table_name_hash, sorted_route_index)` so same-preference
     /// QNH metric-tier rows on the same prefix never collide, while
@@ -495,6 +500,7 @@ impl GreSeqCache {
             forwarding.parity.gre_seq_states.insert(id, Arc::clone(&state));
             forwarding.parity.gre_seq_by_identity.insert(ident, state);
         }
+        crate::afxdp::gre_seq_tx::rebuild_gre_seq_tx_index(forwarding);
     }
 
     /// Record a peer-synced (or persisted) GRE TX sequence high-water mark and

@@ -78,10 +78,11 @@ pub(crate) use xsk_rings::WorkerXskRings;
 // `afxdp::cos` directory module imported below as `super::cos`.
 mod cos;
 pub(in crate::afxdp) use cos::COS_SHARED_EXACT_MIN_RATE_BYTES;
+pub(in crate::afxdp) use cos::build_worker_cos_fast_interfaces;
 pub(crate) use cos::merge_cos_queue_owner_profile_sum;
 use cos::{
-    build_worker_cos_fast_interfaces, build_worker_cos_owner_live_by_tx_ifindex,
-    cos_runtime_config_changed, publish_worker_cos_statuses, reset_worker_cos_runtimes,
+    build_worker_cos_owner_live_by_tx_ifindex, cos_runtime_config_changed,
+    publish_worker_cos_statuses, reset_worker_cos_runtimes,
     vacate_all_shared_exact_slots_for_binding,
 };
 #[cfg(test)]

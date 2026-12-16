@@ -560,8 +560,13 @@ pub(super) fn build_nat64_forwarded_frames_with_dscp(
             )
             .map(|(frame, commit)| (frame, Some(commit))),
             Some(TunnelKind::Gre) => {
-                encapsulate_native_gre_frame(&inner, inner_meta, decision, forwarding)
-                    .map(|frame| (frame, None))
+                crate::afxdp::gre::encapsulate_native_gre_frame_deferred(
+                    &inner,
+                    inner_meta,
+                    decision,
+                    forwarding,
+                )
+                .map(|frame| (frame, None))
             }
             Some(TunnelKind::Unknown) | None => None,
         };
@@ -1233,7 +1238,12 @@ fn build_forwarded_frame_from_frame_inner(
                             forwarding,
                         )
                     } else {
-                        encapsulate_native_gre_frame(inner, meta, decision, forwarding)
+                        crate::afxdp::gre::encapsulate_native_gre_frame_deferred(
+                            inner,
+                            meta,
+                            decision,
+                            forwarding,
+                        )
                     }
                     .map(|frame| (frame, None))
                 }

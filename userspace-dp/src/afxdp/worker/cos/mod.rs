@@ -191,7 +191,7 @@ fn queue_uses_shared_exact_service(_iface: &CoSInterfaceConfig, queue: &CoSQueue
     queue.transmit_rate_bytes >= COS_SHARED_EXACT_MIN_RATE_BYTES
 }
 
-pub(super) fn build_worker_cos_fast_interfaces(
+pub(in crate::afxdp) fn build_worker_cos_fast_interfaces(
     forwarding: &ForwardingState,
     current_worker_id: u32,
     tx_owner_live_by_tx_ifindex: &FastMap<i32, Arc<BindingLiveState>>,
@@ -207,10 +207,15 @@ pub(super) fn build_worker_cos_fast_interfaces(
         let tx_ifindex = resolve_tx_binding_ifindex(forwarding, egress_ifindex);
         let mut queue_index_by_id = [COS_FAST_QUEUE_INDEX_MISS; 256];
         let mut queue_fast_path = Vec::with_capacity(iface.queues.len());
+        let is_gre_seq = forwarding
+            .parity
+            .gre_seq_by_egress_ifindex
+            .as_ref()
+            .is_some_and(|m| m.contains_key(&egress_ifindex));
         for (queue_idx, queue) in iface.queues.iter().enumerate() {
             queue_index_by_id[usize::from(queue.queue_id)] = queue_idx as u16;
             let queue_key = (egress_ifindex, queue.queue_id);
-            let shared_exact = queue_uses_shared_exact_service(iface, queue);
+            let shared_exact = !is_gre_seq && queue_uses_shared_exact_service(iface, queue);
             queue_fast_path.push(WorkerCoSQueueFastPath {
                 shared_exact,
                 owner_worker_id: owner_worker_by_queue

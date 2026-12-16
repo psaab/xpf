@@ -43,7 +43,7 @@ mod slow_path;
 
 use cos::{
     cos_owner_live_for_request, enqueue_local_request_to_target_or_owner,
-    request_runs_under_shared_exact_policy,
+    enqueue_local_request_to_target_or_owner_with_gre_seq, request_runs_under_shared_exact_policy,
 };
 pub(in crate::afxdp) use shared_recycle::{
     SplitRecycleCurrent, apply_shared_recycles, apply_shared_recycles_split,
@@ -964,6 +964,7 @@ struct CopyFallbackInputs<'a> {
     is_nat64: bool,
     forwarding: &'a ForwardingState,
     dynamic_neighbors: Option<&'a Arc<ShardedNeighborMap>>,
+    mirror_targets: &'a MirrorTargetMap,
     ingress_ident: &'a BindingIdentity,
     recent_exceptions: &'a Arc<Mutex<ExceptionEventRing>>,
     now_ns: u64,
@@ -1424,7 +1425,17 @@ fn enqueue_copy_fallback_frame(
                     },
                     enqueue_ns: 0,
                 };
-                if let Err(rejected) = enqueue_local_request_to_target_or_owner(target_binding, req)
+                let gre_seq_owner = crate::afxdp::gre_seq_tx::gre_seq_tx_owner_live(
+                    forwarding,
+                    request.decision.resolution.tunnel_endpoint_id,
+                    target_binding.ifindex,
+                    inputs.mirror_targets,
+                );
+                if let Err(rejected) = enqueue_local_request_to_target_or_owner_with_gre_seq(
+                    target_binding,
+                    req,
+                    gre_seq_owner,
+                )
                 {
                     crate::afxdp::cos::redirect_pool::recycle(rejected.bytes);
                     for (rem, _) in frames_iter {
@@ -2344,10 +2355,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                             }
                             #[cfg(any(test, feature = "debug-log"))]
                             let seg_frame_len = frame.len();
-                            target_binding
-                                .tx_pipeline
-                                .pending_tx_local
-                                .push_back(TxRequest {
+                            let seg_req = TxRequest {
                                     bytes: frame,
                                     expected_ports,
                                     expected_addr_family: request.meta.addr_family,
@@ -2376,7 +2384,25 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                                     mirror_clone: false,
                                     overlap_admissions: None,
                                     enqueue_ns: 0,
-                                });
+                                };
+                            let gre_seq_owner = crate::afxdp::gre_seq_tx::gre_seq_tx_owner_live(
+                                forwarding,
+                                request.decision.resolution.tunnel_endpoint_id,
+                                target_binding.ifindex,
+                                mirror_targets,
+                            );
+                            if let Some(owner_live) = gre_seq_owner
+                                && !Arc::ptr_eq(owner_live, &target_binding.live)
+                            {
+                                if let Err(rejected) = owner_live.try_enqueue_tx_owned(seg_req) {
+                                    crate::afxdp::cos::redirect_pool::recycle(rejected.bytes);
+                                    build_failed = true;
+                                    break;
+                                }
+                            } else {
+                                target_binding.tx_pipeline.pending_tx_local.push_back(seg_req);
+                                bound_pending_tx_local(target_binding);
+                            }
                             if let Some(commit) = wg_commit {
                                 if let Some(engine) = forwarding
                                     .wg_engines
@@ -2385,7 +2411,6 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                                     engine.note_encap_sent(&commit.peer_pubkey, commit.outcome);
                                 }
                             }
-                            bound_pending_tx_local(target_binding);
                             target_binding.tx_counters.pending_copy_tx_packets += 1;
                             enqueued_any = true;
                             dbg_count! {
@@ -2594,6 +2619,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                                     is_nat64,
                                     forwarding,
                                     dynamic_neighbors,
+                                    mirror_targets,
                                     ingress_ident,
                                     recent_exceptions,
                                     now_ns,
@@ -2867,6 +2893,7 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                                 is_nat64,
                                 forwarding,
                                 dynamic_neighbors,
+                                mirror_targets,
                                 ingress_ident,
                                 recent_exceptions,
                                 now_ns,
@@ -2958,21 +2985,35 @@ pub(in crate::afxdp) fn enqueue_pending_forwards_with_dynamic(
                         overlap_admissions: overlap_admissions.take(),
                         enqueue_ns: 0,
                     };
-                    if enqueue_local_request_to_target_or_owner(target_binding, req).is_ok() {
-                        target_binding.tx_counters.pending_copy_tx_packets += 1;
-                        enqueued_any = true;
-                        dbg_count! {
-                            dbg.enqueue_ok += 1;
-                            dbg.enqueue_copy += 1;
-                            dbg.tx_bytes_total += frag_len as u64;
-                            if (frag_len as u32) > dbg.tx_max_frame {
-                                dbg.tx_max_frame = frag_len as u32;
+                    let gre_seq_owner = crate::afxdp::gre_seq_tx::gre_seq_tx_owner_live(
+                        forwarding,
+                        request.decision.resolution.tunnel_endpoint_id,
+                        target_binding.ifindex,
+                        mirror_targets,
+                    );
+                    match enqueue_local_request_to_target_or_owner_with_gre_seq(
+                        target_binding,
+                        req,
+                        gre_seq_owner,
+                    ) {
+                        Ok(()) => {
+                            target_binding.tx_counters.pending_copy_tx_packets += 1;
+                            enqueued_any = true;
+                            dbg_count! {
+                                dbg.enqueue_ok += 1;
+                                dbg.enqueue_copy += 1;
+                                dbg.tx_bytes_total += frag_len as u64;
+                                if (frag_len as u32) > dbg.tx_max_frame {
+                                    dbg.tx_max_frame = frag_len as u32;
+                                }
                             }
                         }
-                    } else {
-                        build_failed = true;
-                        enqueued_all = false;
-                        break;
+                        Err(rejected) => {
+                            crate::afxdp::cos::redirect_pool::recycle(rejected.bytes);
+                            build_failed = true;
+                            enqueued_all = false;
+                            break;
+                        }
                     }
                 }
                 if enqueued_all {

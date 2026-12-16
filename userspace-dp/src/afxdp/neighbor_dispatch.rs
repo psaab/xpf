@@ -1140,7 +1140,7 @@ pub(super) fn retry_pending_neigh_with_sessions(
                     } else {
                         None
                     };
-                    target.tx_pipeline.pending_tx_local.push_back(TxRequest {
+                    let seg_req = TxRequest {
                         bytes,
                         expected_ports: None,
                         expected_addr_family: pkt.meta.addr_family,
@@ -1158,7 +1158,14 @@ pub(super) fn retry_pending_neigh_with_sessions(
                         mirror_clone: false,
                         overlap_admissions: segment_overlap,
                         enqueue_ns: 0,
-                    });
+                    };
+                    enqueue_retry_local_tx_request(
+                        target,
+                        seg_req,
+                        forwarding,
+                        decision.resolution.tunnel_endpoint_id,
+                        Some(mirror_targets),
+                    );
                     if let Some(commit) = wg_commit {
                         if let Some(engine) = forwarding
                             .wg_engines
@@ -1167,7 +1174,6 @@ pub(super) fn retry_pending_neigh_with_sessions(
                             engine.note_encap_sent(&commit.peer_pubkey, commit.outcome);
                         }
                     }
-                    bound_pending_tx_local(target);
                     target.tx_counters.pending_copy_tx_packets += 1;
                     dbg_count! {
                         dbg.enqueue_ok += 1;
@@ -1241,6 +1247,7 @@ pub(super) fn retry_pending_neigh_with_sessions(
                 flow_key: pkt.flow_key.as_ref(),
                 cos_queue_id: cos.queue_id,
                 dscp_rewrite: None,
+                mirror_targets: Some(mirror_targets),
             };
             let delivered = if target_idx == binding_index {
                 enqueue_replayed_outer_fragments(
@@ -1343,7 +1350,7 @@ pub(super) fn retry_pending_neigh_with_sessions(
                 let forwarded = if let Some(target) = target_binding {
                     #[cfg(any(test, feature = "debug-log"))]
                     let len = built_bytes.len();
-                    target.tx_pipeline.pending_tx_local.push_back(TxRequest {
+                    let qinq_req = TxRequest {
                         bytes: built_bytes,
                         expected_ports: None,
                         expected_addr_family: pkt.meta.addr_family,
@@ -1355,8 +1362,14 @@ pub(super) fn retry_pending_neigh_with_sessions(
                         mirror_clone: false,
                         overlap_admissions: retry_overlap_admissions_10659.take(),
                         enqueue_ns: 0,
-                    });
-                    bound_pending_tx_local(target);
+                    };
+                    enqueue_retry_local_tx_request(
+                        target,
+                        qinq_req,
+                        forwarding,
+                        decision.resolution.tunnel_endpoint_id,
+                        Some(mirror_targets),
+                    );
                     target.tx_counters.pending_copy_tx_packets += 1;
                     dbg_count! {
                         dbg.enqueue_ok += 1;
@@ -1555,6 +1568,35 @@ pub(in crate::afxdp) struct OuterFragReplayTarget<'a> {
     pub(in crate::afxdp) flow_key: Option<&'a SessionKey>,
     pub(in crate::afxdp) cos_queue_id: Option<u8>,
     pub(in crate::afxdp) dscp_rewrite: Option<u8>,
+    pub(in crate::afxdp) mirror_targets: Option<&'a MirrorTargetMap>,
+}
+
+/// #20099: enqueue a neighbor-retry TX request onto its canonical sequenced-GRE
+/// TX owner binding when applicable, falling back to `target.tx_pipeline.pending_tx_local`.
+#[inline]
+fn enqueue_retry_local_tx_request(
+    target: &mut BindingWorker,
+    req: TxRequest,
+    forwarding: &ForwardingState,
+    tunnel_endpoint_id: u16,
+    mirror_targets: Option<&MirrorTargetMap>,
+) {
+    if let Some(mirror_targets) = mirror_targets
+        && let Some(owner_live) = crate::afxdp::gre_seq_tx::gre_seq_tx_owner_live(
+            forwarding,
+            tunnel_endpoint_id,
+            target.ifindex,
+            mirror_targets,
+        )
+        && !Arc::ptr_eq(owner_live, &target.live)
+    {
+        if let Err(rejected) = owner_live.try_enqueue_tx_owned(req) {
+            crate::afxdp::cos::redirect_pool::recycle(rejected.bytes);
+        }
+        return;
+    }
+    target.tx_pipeline.pending_tx_local.push_back(req);
+    bound_pending_tx_local(target);
 }
 
 /// #16512 / #19530: enqueue sub-1280 fragmented tunnel outers onto `target`
@@ -1574,7 +1616,7 @@ pub(in crate::afxdp) fn enqueue_replayed_outer_fragments(
     for frag in outer_fragments {
         #[cfg(any(test, feature = "debug-log"))]
         let len = frag.len();
-        target.tx_pipeline.pending_tx_local.push_back(TxRequest {
+        let req = TxRequest {
             bytes: frag.into(),
             expected_ports: None,
             expected_addr_family: ctx.meta.addr_family,
@@ -1586,8 +1628,14 @@ pub(in crate::afxdp) fn enqueue_replayed_outer_fragments(
             mirror_clone: false,
             overlap_admissions: overlap_admissions.take(),
             enqueue_ns: 0,
-        });
-        bound_pending_tx_local(target);
+        };
+        enqueue_retry_local_tx_request(
+            target,
+            req,
+            ctx.forwarding,
+            ctx.decision.resolution.tunnel_endpoint_id,
+            ctx.mirror_targets,
+        );
         target.tx_counters.pending_copy_tx_packets += 1;
         dbg_count! {
             dbg.enqueue_ok += 1;

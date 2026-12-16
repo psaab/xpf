@@ -466,11 +466,24 @@ pub(super) fn local_tunnel_source_loop(
                                 &mut local_sessions_last_prune_ns,
                                 &plan,
                             );
+                            // #20099: sequence-numbered GRE tunnels must serialize
+                            // onto one canonical TX binding (matching transit
+                            // `gre_seq_tx_owner_live`) so local-origin and RX
+                            // workers cannot invert wire sequence order.
+                            let select_flow_key = if forwarding
+                                .parity
+                                .gre_seq_state(tunnel_endpoint_id)
+                                .is_some()
+                            {
+                                None
+                            } else {
+                                plan.tx_request.flow_key.as_ref()
+                            };
                             if let Some(target_live) = select_live_binding_for_ifindex(
                                 &identities,
                                 &live,
                                 plan.tx_ifindex,
-                                plan.tx_request.flow_key.as_ref(),
+                                select_flow_key,
                             ) {
                                 if let Err(err) = target_live.enqueue_tx(plan.tx_request) {
                                     record_local_tunnel_exception(
@@ -846,8 +859,13 @@ pub(super) fn build_local_origin_tunnel_tx_request(
             now_ns,
         );
     }
-    let bytes = encapsulate_native_gre_frame(&inner_frame, meta, &decision, forwarding)
-        .ok_or_else(|| "encapsulate_native_gre_frame_failed".to_string())?;
+    let bytes = crate::afxdp::gre::encapsulate_native_gre_frame_deferred(
+        &inner_frame,
+        meta,
+        &decision,
+        forwarding,
+    )
+    .ok_or_else(|| "encapsulate_native_gre_frame_failed".to_string())?;
     let session_entry = match (firewall_self_originated, flow.as_ref()) {
         // #6224: LOCAL-ORIGIN (host-outbound) GRE encapsulation — the
         // firewall's own kernel-routed traffic read off the TUN device

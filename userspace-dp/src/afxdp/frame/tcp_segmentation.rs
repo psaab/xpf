@@ -787,8 +787,13 @@ fn encap_tunnel_segment(
         .map(|e| e.kind);
     match kind {
         Some(TunnelKind::Gre) => {
-            encapsulate_native_gre_frame(frame_out, meta, decision, forwarding)
-                .map(|frame| (frame, None))
+            crate::afxdp::gre::encapsulate_native_gre_frame_deferred(
+                frame_out,
+                meta,
+                decision,
+                forwarding,
+            )
+            .map(|frame| (frame, None))
         }
         Some(TunnelKind::WireGuard) => wg::wg_encap_frame(
             frame_out,

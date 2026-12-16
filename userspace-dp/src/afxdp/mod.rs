@@ -120,6 +120,7 @@ pub(crate) mod fuzz_hooks;
 mod gre;
 mod gre_discriminator;
 mod gre_reassembly;
+mod gre_seq_tx;
 mod outer_frag;
 mod ha;
 pub(crate) mod ipsec_inner;
@@ -253,6 +254,7 @@ use self::forwarding::*;
 pub(crate) use self::forwarding_build::neighbor_family_mismatch;
 use self::forwarding_build::*;
 use self::frame::*;
+#[cfg(test)]
 use self::gre::encapsulate_native_gre_frame;
 #[cfg(test)]
 use self::gre::try_native_gre_decap_from_frame;

@@ -13,6 +13,7 @@ use super::*;
 // existing `queue_service::drain::compute_drain_target_bps` paths stay valid.
 pub(in crate::afxdp) use crate::afxdp::cos::compute_drain_target_bps;
 
+#[cfg(test)]
 pub(in crate::afxdp) fn drain_exact_local_fifo_items_to_scratch(
     queue: &mut CoSQueueRuntime,
     free_tx_frames: &mut VecDeque<u64>,
@@ -20,6 +21,26 @@ pub(in crate::afxdp) fn drain_exact_local_fifo_items_to_scratch(
     area: &MmapArea,
     root_budget: u64,
     secondary_budget: u64,
+) -> ExactCoSScratchBuild {
+    drain_exact_local_fifo_items_to_scratch_with_gre_seq(
+        queue,
+        free_tx_frames,
+        scratch_local_tx,
+        area,
+        root_budget,
+        secondary_budget,
+        None,
+    )
+}
+
+pub(in crate::afxdp) fn drain_exact_local_fifo_items_to_scratch_with_gre_seq(
+    queue: &mut CoSQueueRuntime,
+    free_tx_frames: &mut VecDeque<u64>,
+    scratch_local_tx: &mut Vec<ExactLocalScratchTxRequest>,
+    area: &MmapArea,
+    root_budget: u64,
+    secondary_budget: u64,
+    gre_seq_by_egress: Option<&crate::afxdp::gre_seq_tx::GreSeqByEgressIfindex>,
 ) -> ExactCoSScratchBuild {
     debug_assert!(!queue.flow_fair());
     // #942: no V_min wiring needed here. This FIFO Local variant
@@ -75,6 +96,15 @@ pub(in crate::afxdp) fn drain_exact_local_fifo_items_to_scratch(
                     unsafe { area.slice_mut_unchecked(offset as usize, req.bytes.len()) }
                 {
                     frame.copy_from_slice(&req.bytes);
+                    if !req.mirror_clone
+                        && let Some(gre_seq_map) = gre_seq_by_egress
+                    {
+                        crate::afxdp::gre_seq_tx::stamp_deferred_gre_seq_into_tx_frame(
+                            frame,
+                            req.egress_ifindex,
+                            gre_seq_map,
+                        );
+                    }
                     // #19468: honour the per-packet DSCP rewrite resolved by
                     // the classifier (`req.dscp_rewrite`) verbatim with no
                     // per-queue fallback, so an unmarked class clamped or
@@ -124,6 +154,7 @@ pub(in crate::afxdp) fn drain_exact_local_fifo_items_to_scratch(
     ExactCoSScratchBuild::Ready
 }
 
+#[cfg(test)]
 pub(in crate::afxdp) fn drain_exact_local_items_to_scratch_flow_fair(
     queue: &mut CoSQueueRuntime,
     free_tx_frames: &mut VecDeque<u64>,
@@ -131,6 +162,26 @@ pub(in crate::afxdp) fn drain_exact_local_items_to_scratch_flow_fair(
     area: &MmapArea,
     root_budget: u64,
     secondary_budget: u64,
+) -> ExactCoSScratchBuild {
+    drain_exact_local_items_to_scratch_flow_fair_with_gre_seq(
+        queue,
+        free_tx_frames,
+        scratch_local_tx,
+        area,
+        root_budget,
+        secondary_budget,
+        None,
+    )
+}
+
+pub(in crate::afxdp) fn drain_exact_local_items_to_scratch_flow_fair_with_gre_seq(
+    queue: &mut CoSQueueRuntime,
+    free_tx_frames: &mut VecDeque<u64>,
+    scratch_local_tx: &mut Vec<(u64, TxRequest)>,
+    area: &MmapArea,
+    root_budget: u64,
+    secondary_budget: u64,
+    gre_seq_by_egress: Option<&crate::afxdp::gre_seq_tx::GreSeqByEgressIfindex>,
 ) -> ExactCoSScratchBuild {
     // #785 Phase 3 — Codex round-3 NEW-2 / Rust reviewer LOW:
     // clear the pop-snapshot stack at batch start. The bound
@@ -309,6 +360,15 @@ pub(in crate::afxdp) fn drain_exact_local_items_to_scratch_flow_fair(
             };
         };
         frame.copy_from_slice(&req.bytes);
+        if !req.mirror_clone
+            && let Some(gre_seq_map) = gre_seq_by_egress
+        {
+            crate::afxdp::gre_seq_tx::stamp_deferred_gre_seq_into_tx_frame(
+                frame,
+                req.egress_ifindex,
+                gre_seq_map,
+            );
+        }
         scratch_local_tx.push((offset, req));
     }
 

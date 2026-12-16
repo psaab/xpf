@@ -102,9 +102,30 @@ pub(super) fn enqueue_local_request_to_target_or_owner(
     target_binding: &mut BindingWorker,
     req: TxRequest,
 ) -> Result<(), TxRequest> {
+    enqueue_local_request_to_target_or_owner_with_gre_seq(target_binding, req, None)
+}
+
+/// #20099: enqueue a local TX request, routing sequence-numbered GRE frames
+/// onto the tunnel's canonical single-queue TX binding (`gre_seq_owner_live`)
+/// so multi-worker RX and local-origin producers serialize through one XSK TX
+/// ring and stamp sequence numbers in exact wire transmission order.
+#[inline]
+pub(super) fn enqueue_local_request_to_target_or_owner_with_gre_seq(
+    target_binding: &mut BindingWorker,
+    req: TxRequest,
+    gre_seq_owner_live: Option<&Arc<BindingLiveState>>,
+) -> Result<(), TxRequest> {
     #[cfg(test)]
     if FORCE_ENQUEUE_ERR.with(|c| c.get()) {
         return Err(req);
+    }
+    if let Some(owner_live) = gre_seq_owner_live {
+        if !Arc::ptr_eq(owner_live, &target_binding.live) {
+            return owner_live.try_enqueue_tx_owned(req);
+        }
+        target_binding.tx_pipeline.pending_tx_local.push_back(req);
+        bound_pending_tx_local(target_binding);
+        return Ok(());
     }
     // #1598 secondary fix: gate on the routing-level `shared_exact`
     // flag rather than on `shared_queue_lease.is_some()`. The lease is
