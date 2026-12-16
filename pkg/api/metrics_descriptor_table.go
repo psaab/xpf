@@ -292,6 +292,10 @@ var collectorDescNAT = []int{
 	xpfCollectorDescFieldIndex("natPCPLeaseEventsTotal"),
 	xpfCollectorDescFieldIndex("natPCPActiveLeases"),
 	xpfCollectorDescFieldIndex("natPCPEpochSeconds"),
+	xpfCollectorDescFieldIndex("natPCPListenerActiveBindings"),
+	xpfCollectorDescFieldIndex("natPCPListenerDesiredBindings"),
+	xpfCollectorDescFieldIndex("natPCPListenerDegraded"),
+	xpfCollectorDescFieldIndex("natPCPListenerRetrying"),
 }
 
 // initDHCPDescriptors (metrics_descriptors_dhcp.go).

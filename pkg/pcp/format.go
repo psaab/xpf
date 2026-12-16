@@ -8,6 +8,42 @@ import (
 	"time"
 )
 
+// ListenerDegraded reports whether the daemon-reported PCP listener has zero
+// active sockets or any failed/unresolved desired bindings (#20193).
+func (st *Stats) ListenerDegraded() bool {
+	if st == nil || !st.ListenerStateKnown {
+		return false
+	}
+	return st.BindingsActive == 0 ||
+		st.BindingsFailed > 0 ||
+		st.BindingsUnresolved > 0 ||
+		(st.BindingsDesired > 0 && st.BindingsActive < st.BindingsDesired)
+}
+
+// ListenerStatusSummary returns a concise operator status label describing the
+// live UDP listener state (#20193).
+func (st *Stats) ListenerStatusSummary() string {
+	if st == nil {
+		return "not running"
+	}
+	if !st.ListenerStateKnown {
+		return "running"
+	}
+	if st.BindingsActive == 0 {
+		if st.ListenerRetrying {
+			return "not listening (0 active sockets, retry active)"
+		}
+		return "not listening (0 active sockets)"
+	}
+	if st.ListenerDegraded() {
+		if st.ListenerRetrying {
+			return fmt.Sprintf("degraded (%d/%d sockets active, retry active)", st.BindingsActive, st.BindingsDesired)
+		}
+		return fmt.Sprintf("degraded (%d/%d sockets active)", st.BindingsActive, st.BindingsDesired)
+	}
+	return fmt.Sprintf("listening (%d active socket(s))", st.BindingsActive)
+}
+
 // FormatStats writes human-readable PCP runtime counters for `show security nat pcp`.
 func FormatStats(w io.Writer, st *Stats) {
 	if st == nil {
@@ -15,6 +51,11 @@ func FormatStats(w io.Writer, st *Stats) {
 		return
 	}
 	fmt.Fprintf(w, "PCP Statistics (Epoch: %ds, Active mappings: %d):\n", st.Epoch, st.Active)
+	if st.ListenerStateKnown {
+		fmt.Fprintf(w, "  Listener: %s (active=%d desired=%d failed=%d unresolved=%d retrying=%v)\n",
+			st.ListenerStatusSummary(), st.BindingsActive, st.BindingsDesired,
+			st.BindingsFailed, st.BindingsUnresolved, st.ListenerRetrying)
+	}
 	fmt.Fprintf(w, "  Requests: total=%d announce=%d map=%d peer=%d\n",
 		st.Requests, st.Announce, st.Map, st.Peer)
 	fmt.Fprintf(w, "  Leases: created=%d adopted=%d refreshed=%d deleted=%d expired=%d cleared=%d synced=%d\n",

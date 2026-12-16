@@ -266,12 +266,16 @@ type xpfCollector struct {
 	ifaceSNATOverlapQuarantined *prometheus.Desc
 
 	// RFC 6887 PCP server metrics (#19582)
-	natPCPRequestsTotal    *prometheus.Desc
-	natPCPResponsesTotal   *prometheus.Desc
-	natPCPDropsTotal       *prometheus.Desc
-	natPCPLeaseEventsTotal *prometheus.Desc
-	natPCPActiveLeases     *prometheus.Desc
-	natPCPEpochSeconds     *prometheus.Desc
+	natPCPRequestsTotal           *prometheus.Desc
+	natPCPResponsesTotal          *prometheus.Desc
+	natPCPDropsTotal              *prometheus.Desc
+	natPCPLeaseEventsTotal        *prometheus.Desc
+	natPCPActiveLeases            *prometheus.Desc
+	natPCPEpochSeconds            *prometheus.Desc
+	natPCPListenerActiveBindings  *prometheus.Desc
+	natPCPListenerDesiredBindings *prometheus.Desc
+	natPCPListenerDegraded        *prometheus.Desc
+	natPCPListenerRetrying        *prometheus.Desc
 
 	// #19581: CGNAT PBA, per-subscriber quota, hairpin, and attribution log metrics
 	userspaceSNATPoolPBAActiveBlocks          *prometheus.Desc

@@ -45,4 +45,18 @@ func (c *xpfCollector) collectPCPMetrics(ch chan<- prometheus.Metric) {
 
 	c.emitConstMetric(ch, c.natPCPActiveLeases, prometheus.GaugeValue, float64(st.Active))
 	c.emitConstMetric(ch, c.natPCPEpochSeconds, prometheus.GaugeValue, float64(st.Epoch))
+	if st.ListenerStateKnown {
+		c.emitConstMetric(ch, c.natPCPListenerActiveBindings, prometheus.GaugeValue, float64(st.BindingsActive))
+		c.emitConstMetric(ch, c.natPCPListenerDesiredBindings, prometheus.GaugeValue, float64(st.BindingsDesired))
+		degraded := 0.0
+		if st.ListenerDegraded() {
+			degraded = 1.0
+		}
+		c.emitConstMetric(ch, c.natPCPListenerDegraded, prometheus.GaugeValue, degraded)
+		retrying := 0.0
+		if st.ListenerRetrying {
+			retrying = 1.0
+		}
+		c.emitConstMetric(ch, c.natPCPListenerRetrying, prometheus.GaugeValue, retrying)
+	}
 }

@@ -208,6 +208,26 @@ func (c *xpfCollector) initNATDescriptors() {
 		"Current RFC 6887 PCP server monotonic epoch time in seconds.",
 		nil, nil,
 	)
+	c.natPCPListenerActiveBindings = prometheus.NewDesc(
+		"xpf_nat_pcp_listener_active_bindings",
+		"Current number of actively bound PCP UDP listener sockets (#20193).",
+		nil, nil,
+	)
+	c.natPCPListenerDesiredBindings = prometheus.NewDesc(
+		"xpf_nat_pcp_listener_desired_bindings",
+		"Current number of desired PCP UDP listener targets (#20193).",
+		nil, nil,
+	)
+	c.natPCPListenerDegraded = prometheus.NewDesc(
+		"xpf_nat_pcp_listener_degraded",
+		"1 when the PCP server has zero active UDP sockets or any failed/unresolved listener binding (#20193), 0 when healthy.",
+		nil, nil,
+	)
+	c.natPCPListenerRetrying = prometheus.NewDesc(
+		"xpf_nat_pcp_listener_retrying",
+		"1 while background PCP UDP listener rebind retry is active (#20193), 0 otherwise.",
+		nil, nil,
+	)
 	// #19581: CGNAT dynamic PBA, per-subscriber quotas, automatic hairpinning,
 	// and RFC 8158 attribution log counters/gauges per source NAT pool.
 	c.userspaceSNATPoolPBAActiveBlocks = prometheus.NewDesc(

@@ -32,11 +32,24 @@ func (s *Server) showNATPCP(cfg *config.Config, buf *strings.Builder, mode strin
 	if cfg != nil {
 		pcpCfg = cfg.Security.NAT.PCP
 	}
+	var st *pcp.Stats
+	if s.pcpStatsFn != nil && (mode == "summary" || mode == "statistics") {
+		st = s.pcpStatsFn()
+	}
 	if mode == "summary" {
 		if pcpCfg == nil || !pcpCfg.Enabled {
 			buf.WriteString("PCP (RFC 6887) server: disabled\n")
 		} else {
-			fmt.Fprintf(buf, "PCP (RFC 6887) server: enabled (UDP port %d)\n", pcpCfg.ListenPort)
+			switch {
+			case st != nil && st.ListenerStateKnown && st.BindingsActive == 0:
+				fmt.Fprintf(buf, "PCP (RFC 6887) server: enabled (UDP port %d) -- NOT LISTENING (%s)\n",
+					pcpCfg.ListenPort, st.ListenerStatusSummary())
+			case st != nil && st.ListenerDegraded():
+				fmt.Fprintf(buf, "PCP (RFC 6887) server: enabled (UDP port %d) -- DEGRADED (%s)\n",
+					pcpCfg.ListenPort, st.ListenerStatusSummary())
+			default:
+				fmt.Fprintf(buf, "PCP (RFC 6887) server: enabled (UDP port %d)\n", pcpCfg.ListenPort)
+			}
 			if len(pcpCfg.ListenInterfaces) > 0 {
 				fmt.Fprintf(buf, "  Listen interfaces: %s\n", strings.Join(pcpCfg.ListenInterfaces, ", "))
 			}
@@ -57,7 +70,7 @@ func (s *Server) showNATPCP(cfg *config.Config, buf *strings.Builder, mode strin
 		if s.pcpStatsFn == nil {
 			buf.WriteString("PCP runtime statistics unavailable\n")
 		} else {
-			pcp.FormatStats(buf, s.pcpStatsFn())
+			pcp.FormatStats(buf, st)
 		}
 		if mode == "summary" {
 			buf.WriteByte('\n')

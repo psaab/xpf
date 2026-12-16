@@ -504,13 +504,16 @@ type Daemon struct {
 	// HA-active node, and nudged on commit + MASTER transition.
 	ddns *dhcpserver.DDNSManager
 	// #19582: RFC 6887 PCP v2 server lifecycle and dataplane backend.
-	pcpMu           sync.Mutex
-	pcpShuttingDown atomic.Bool
-	pcpSrv          *pcp.Server
-	pcpLn           *pcp.Listener
-	pcpBackend      *daemonPCPBackend
-	pcpBindingsKey  string
-	pcpIfIndexFn    func(dev string) (uint16, bool)
+	pcpMu                 sync.Mutex
+	pcpShuttingDown       atomic.Bool
+	pcpSrv                *pcp.Server
+	pcpLn                 *pcp.Listener
+	pcpBackend            *daemonPCPBackend
+	pcpBindingsKey        string
+	pcpDesiredBindings    int
+	pcpFailedBindings     int
+	pcpUnresolvedBindings int
+	pcpIfIndexFn          func(dev string) (uint16, bool)
 	// #19581: CGNAT RFC 8158 attribution logging & HA PBA lease sync lifecycle.
 	cgnatMu             sync.Mutex
 	cgnatShuttingDown   atomic.Bool

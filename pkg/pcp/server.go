@@ -312,6 +312,14 @@ type Stats struct {
 
 	Active int
 	Epoch  uint32
+
+	// Listener binding status populated by the daemon (#20193).
+	ListenerStateKnown bool
+	BindingsDesired    int
+	BindingsActive     int
+	BindingsFailed     int
+	BindingsUnresolved int
+	ListenerRetrying   bool
 }
 
 type subKey struct {

@@ -1154,6 +1154,9 @@ func (d *Daemon) reconcilePCP(cfg *config.Config) {
 			d.pcpLn = nil
 			d.pcpBindingsKey = ""
 		}
+		d.pcpDesiredBindings = 0
+		d.pcpFailedBindings = 0
+		d.pcpUnresolvedBindings = 0
 		if d.pcpSrv != nil {
 			d.pcpSrv.StopExpiry()
 			d.pcpSrv.Clear(netip.Addr{}, time.Now())
@@ -1222,6 +1225,9 @@ func (d *Daemon) reconcilePCP(cfg *config.Config) {
 			d.pcpLn = nil
 			d.pcpBindingsKey = ""
 		}
+		d.pcpDesiredBindings = len(unresolved)
+		d.pcpFailedBindings = 0
+		d.pcpUnresolvedBindings = len(unresolved)
 		if retryableUnresolved {
 			d.pcpBackend.ensureListenerRetry(cfg, d.reconcilePCPListenerRetry)
 		} else {
@@ -1231,6 +1237,9 @@ func (d *Daemon) reconcilePCP(cfg *config.Config) {
 		return
 	}
 	if d.pcpLn != nil && d.pcpBindingsKey == bindKey && !retryableUnresolved {
+		d.pcpDesiredBindings = len(bindings) + len(unresolved)
+		d.pcpFailedBindings = 0
+		d.pcpUnresolvedBindings = len(unresolved)
 		return
 	}
 	// #19871: reconcile keyed sockets in place so a transient bind failure on
@@ -1244,6 +1253,9 @@ func (d *Daemon) reconcilePCP(cfg *config.Config) {
 		var err error
 		ln, err = pcp.NewReconcilingListener(d.pcpSrv, d.pcpBackend.listenerListenFn())
 		if err != nil {
+			d.pcpDesiredBindings = len(bindings) + len(unresolved)
+			d.pcpFailedBindings = len(bindings)
+			d.pcpUnresolvedBindings = len(unresolved)
 			slog.Warn("pcp: failed to initialize UDP listener", "err", err)
 			return
 		}
@@ -1251,6 +1263,9 @@ func (d *Daemon) reconcilePCP(cfg *config.Config) {
 		createdNew = true
 	}
 	failed, err := ln.Reconcile(bindings)
+	d.pcpDesiredBindings = len(bindings) + len(unresolved)
+	d.pcpFailedBindings = len(failed)
+	d.pcpUnresolvedBindings = len(unresolved)
 	if err != nil {
 		slog.Warn("pcp: failed to bind one or more UDP listener sockets; retaining healthy sockets and scheduling retry",
 			"failed", len(failed), "err", err)
@@ -1280,6 +1295,9 @@ func (d *Daemon) stopPCP() {
 	backend := d.pcpBackend
 	d.pcpLn = nil
 	d.pcpBindingsKey = ""
+	d.pcpDesiredBindings = 0
+	d.pcpFailedBindings = 0
+	d.pcpUnresolvedBindings = 0
 	var listenerRetryDone chan struct{}
 	if backend != nil {
 		listenerRetryDone = backend.stopListenerRetryAsync()
@@ -1302,10 +1320,16 @@ func (d *Daemon) stopPCP() {
 	}
 }
 
-// PCPStats returns a live counter snapshot for Prometheus and CLI (`show security nat pcp`).
+// PCPStats returns a live counter and listener-health snapshot for Prometheus,
+// gRPC, and CLI (`show security nat pcp`) (#20193).
 func (d *Daemon) PCPStats() *pcp.Stats {
 	d.pcpMu.Lock()
 	srv := d.pcpSrv
+	ln := d.pcpLn
+	backend := d.pcpBackend
+	desired := d.pcpDesiredBindings
+	failed := d.pcpFailedBindings
+	unresolved := d.pcpUnresolvedBindings
 	d.pcpMu.Unlock()
 	if srv == nil {
 		return nil
@@ -1313,6 +1337,16 @@ func (d *Daemon) PCPStats() *pcp.Stats {
 	now := time.Now()
 	srv.Expire(now)
 	st := srv.Stats(now)
+	active := 0
+	if ln != nil {
+		active = len(ln.ActiveBindings())
+	}
+	st.ListenerStateKnown = true
+	st.BindingsDesired = desired
+	st.BindingsActive = active
+	st.BindingsFailed = failed
+	st.BindingsUnresolved = unresolved
+	st.ListenerRetrying = backend.listenerRetryRunning()
 	return &st
 }
 
