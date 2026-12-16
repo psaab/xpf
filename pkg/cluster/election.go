@@ -946,7 +946,7 @@ func (m *Manager) runElection() {
 		// Preempt==true under an arm-debt/transfer hold). Disarming here
 		// prevents a stale timer from firing later or carrying over an
 		// already-expired NotReadySince window if the peer later restarts.
-		if m.peerAlive && peerGroup != nil && peerGroup.State == StatePrimary {
+		if m.peerPrimaryDisarmsDegradedFallbackLocked(rg) {
 			m.disarmDegradedFallbackLocked(rg)
 		}
 
@@ -1737,11 +1737,9 @@ func (m *Manager) readinessGateVerdictLocked(rg *RedundancyGroupState) (bool, st
 	if rg.IsReadyForTakeover(m.takeoverHoldTime) {
 		return true, ""
 	}
-	if m.peerAlive {
-		if pg, ok := m.peerGroups[rg.GroupID]; ok && pg.State == StatePrimary {
-			m.disarmDegradedFallbackLocked(rg)
-			return false, ""
-		}
+	if m.peerPrimaryDisarmsDegradedFallbackLocked(rg) {
+		m.disarmDegradedFallbackLocked(rg)
+		return false, ""
 	}
 	if reason, ok := m.degradedPromoteDueLocked(rg); ok {
 		return true, reason
