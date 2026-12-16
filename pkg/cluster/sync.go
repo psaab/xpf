@@ -2510,6 +2510,11 @@ func (s *SessionSync) initGenState() {
 	// its predecessor emitted within the same boot, while a cross-boot
 	// restart still restarts lower and is admitted via `switched`.
 	s.bulkSendNext.Store(seed)
+	// #20340: seed the PBA block-lease sync epoch from the same monotonic base
+	// (#15182 rule). Leaving pbaSyncEpoch zero caused a rebuilt sender
+	// SessionSync to restart at epoch 1 while a receiver retaining the same
+	// peer incarnation silently dropped every set below pbaLastRxEpoch.
+	s.pbaSyncEpoch.Store(seed)
 }
 
 // NewDualSessionSync creates a session sync manager with dual-fabric transport.
