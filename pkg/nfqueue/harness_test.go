@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
@@ -18,6 +17,7 @@ import (
 	"github.com/google/nftables"
 	"github.com/google/nftables/binaryutil"
 	"github.com/google/nftables/expr"
+	"github.com/psaab/xpf/internal/testguard"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -50,14 +50,12 @@ func requireNetNS(t *testing.T) bool {
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
 	}
-	cmd := exec.Command("unshare", "-Urn", self,
-		"-test.run", "^"+regexp.QuoteMeta(t.Name())+"$", "-test.v")
+	cmd := testguard.ReexecCommand(t, "unshare", append(testguard.UnshareFlags("-Urn"), self,
+		"-test.run", "^"+regexp.QuoteMeta(t.Name())+"$", "-test.count=1", "-test.v")...)
 	cmd.Env = append(os.Environ(), "XPF_NFQUEUE_IN_NETNS=1")
 	out, err := cmd.CombinedOutput()
 	t.Logf("netns re-exec output:\n%s", out)
-	if err != nil {
-		t.Fatalf("netns re-exec failed: %v", err)
-	}
+	testguard.RequireChildPass(t, t.Name(), out, err)
 	// Success: report PASS, not Skip. A skip is indistinguishable from a
 	// pass in every summary line (engineering-style "Time in tests (#8218)"
 	// clause 2), so a green netns child must end by the caller returning.

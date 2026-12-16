@@ -1,8 +1,6 @@
 package nfqueue
 
 import (
-	"os"
-	"os/exec"
 	"testing"
 	"time"
 )
@@ -32,21 +30,7 @@ import (
 // runs the body there. Set XPF_NFQUEUE_IN_NETNS=1 to run the body
 // directly when already isolated (re-exec child, cluster/CI runners).
 func TestNfqueueDivertHoldsAndReleases9506(t *testing.T) {
-	if os.Getenv("XPF_NFQUEUE_IN_NETNS") == "" {
-		self, err := os.Executable()
-		if err != nil {
-			t.Fatalf("os.Executable: %v", err)
-		}
-		cmd := exec.Command("unshare", "-Urn", self,
-			"-test.run", "^TestNfqueueDivertHoldsAndReleases9506$",
-			"-test.v",
-		)
-		cmd.Env = append(os.Environ(), "XPF_NFQUEUE_IN_NETNS=1")
-		out, err := cmd.CombinedOutput()
-		t.Logf("re-exec output:\n%s", out)
-		if err != nil {
-			t.Fatalf("netns re-exec failed: %v", err)
-		}
+	if !requireNetNS(t) {
 		return
 	}
 

@@ -318,12 +318,22 @@
 #     other. Net delta from #20503 on top of the 706 direct-site baseline:
 #     +598 total (706 -> 1304), +388 priv-absent (160 -> 548), +210 other
 #     (525 -> 735); priv-present (20) and unparsed (1) unchanged.
-total        = 1304
+# #20564 routes pkg/nfqueue requireNetNS (8 existing caller cells including
+# nfqueue_test.go TestNfqueueDivertHoldsAndReleases9506) and cmd/xpf-cni
+# TestCNICheckRealNetnsIPv4AndIPv619676 (1 existing netns cell) through
+# testguard.ReexecCommand + testguard.RequireChildPass instead of
+# exit-status-only child judgment. No new skip condition was introduced:
+# child SKIPs (such as M2 SO_SNDBUF in measure_memory_test.go) previously
+# turned into false-green parent PASSes and are now truthfully tracked via
+# testguard.RequireChildPass (FAIL under XPF_REQUIRE_NETNS=1, SKIP when
+# unprivileged). Net delta: +9 total (1304 -> 1313), +9 priv-absent
+# (548 -> 557); priv-present (20), other (735), and unparsed (1) unchanged.
+total        = 1313
 
 # Privilege-dependent, split by DIRECTION because that split is the finding:
 # no single run examines both groups. Running the suite as root does not close
 # the gap, it swaps which subjects go unexamined.
-priv-absent  = 548
+priv-absent  = 557
 priv-present = 20
 
 # Everything else: environment-, tool- and fixture-gated skips.
