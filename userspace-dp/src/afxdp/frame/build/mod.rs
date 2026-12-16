@@ -92,13 +92,7 @@ pub(in crate::afxdp) fn build_forwarded_frame_into_from_frame_with_dscp(
     let qinq_tag = forwarding
         .parity
         .qinq_egress_tag(decision.resolution.egress_ifindex);
-    let eth_len = if qinq_tag.is_some() {
-        22
-    } else if vlan_id > 0 {
-        18
-    } else {
-        14
-    };
+    let eth_len = super::qinq::eth_header_len_with_qinq(vlan_id, qinq_tag);
     let ether_type = match meta.addr_family as i32 {
         libc::AF_INET => 0x0800,
         libc::AF_INET6 => 0x86dd,

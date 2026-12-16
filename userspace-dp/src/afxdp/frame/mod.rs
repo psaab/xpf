@@ -275,16 +275,23 @@ pub(in crate::afxdp) fn v6_rel_l4_offset(
 /// `afxdp/README.md`.
 pub(in crate::afxdp) fn apply_dscp_rewrite_to_frame(frame: &mut [u8], dscp: u8) -> Option<()> {
     let dscp = dscp & 0x3f;
-    // #19972: require an explicit IPv4/IPv6 inner EtherType so post-MPLS-imposition
-    // frames (0x8847) whose top label happens to start with nibble 4 or 6 can
-    // never be misparsed as IP headers and corrupted in place.
-    let eth = crate::afxdp::qinq::parse_ethernet_tags(frame)?;
-    if eth.inner_ethertype != 0x0800 && eth.inner_ethertype != 0x86dd {
+    // #19972/#20098: validate the parsed inner EtherType AND matching IP version
+    // nibble before mutating L3 bytes. An imposed MPLS frame carries EtherType
+    // 0x8847/0x8848 whose top label word may begin with nibble 4 or 6; guessing
+    // IP from the payload nibble overwrote label bits and (in the IPv4 arm)
+    // wrote a checksum delta into bytes +10..+12. Mirror `cos/ecn.rs` by
+    // refusing non-IP EtherTypes and mismatched IP version nibbles.
+    let parsed = qinq::parse_ethernet_tags(frame)?;
+    let expected_version = match parsed.inner_ethertype {
+        0x0800 => 4u8,
+        0x86dd => 6u8,
+        _ => return None,
+    };
+    let ip = frame.get_mut(parsed.l3_offset..)?;
+    if (*ip.first()? >> 4) != expected_version {
         return None;
     }
-    let l3 = eth.l3_offset;
-    let ip = frame.get_mut(l3..)?;
-    match ip.first()? >> 4 {
+    match expected_version {
         4 => {
             if ip.len() < 20 {
                 return None;
@@ -1144,7 +1151,19 @@ fn build_forwarded_frame_from_frame_inner(
     } else {
         0
     };
-    let capacity = frame.len().saturating_add(4 + mpls_extra);
+    // #20097: untagged (14B) ingress forwarded out a stacked QinQ (22B) egress
+    // grows L2 by 8 bytes, not 4. Size copy-path capacity for the actual L2
+    // growth so pooled builds never under-allocate and fall back to slow path.
+    let l2_extra = if forwarding
+        .parity
+        .qinq_egress_tag(decision.resolution.egress_ifindex)
+        .is_some()
+    {
+        8
+    } else {
+        4
+    };
+    let capacity = frame.len().saturating_add(l2_extra + mpls_extra);
     if decision.resolution.tunnel_endpoint_id != 0 {
         // #2327: dispatch on the TYPED kind and FAIL CLOSED on an
         // unknown/missing mode before touching any buffer.
@@ -3050,6 +3069,10 @@ mod tests_shim_kernel_pass_17223;
 #[cfg(test)]
 #[path = "tests_10661_atomic_chain.rs"]
 mod tests_10661_atomic_chain;
+
+#[cfg(test)]
+#[path = "tests_frame_qinq_dscp_20097_20098.rs"]
+mod tests_frame_qinq_dscp_20097_20098;
 
 // #1824: proptest property harness (parse no-panic/bounds, NAT
 // round-trip + descriptor-vs-generic differential, TSO reassembly).

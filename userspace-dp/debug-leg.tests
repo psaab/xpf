@@ -709,6 +709,8 @@ xpf-userspace-dp	afxdp::frame::tests_fragment_term_extra::term_extra_tcp_flags_f
 xpf-userspace-dp	afxdp::frame::tests_fragment_term_extra::term_extra_truncated_icmp_v4_fails_closed_no_icmp_type_match
 xpf-userspace-dp	afxdp::frame::tests_fragment_term_extra::term_extra_truncated_icmp_v4_one_byte_short_fails_closed
 xpf-userspace-dp	afxdp::frame::tests_fragment_term_extra::term_extra_truncated_icmpv6_fails_closed
+xpf-userspace-dp	afxdp::frame::tests_frame_qinq_dscp_20097_20098::copy_builder_untagged_to_qinq_v4_and_v6_parity_20097
+xpf-userspace-dp	afxdp::frame::tests_frame_qinq_dscp_20097_20098::dscp_rewrite_refuses_imposed_mpls_labels_and_keeps_qinq_ip_20098
 xpf-userspace-dp	afxdp::frame::tests_inner_frag_15787::inner_v4_first_and_unfragmented_still_parse_l4_15787
 xpf-userspace-dp	afxdp::frame::tests_inner_frag_15787::inner_v4_nonfirst_fragment_is_no_l4_not_parsed_as_tcp_15787
 xpf-userspace-dp	afxdp::frame::tests_inner_frag_15787::inner_v4_nonfirst_fragment_is_no_l4_not_parsed_as_udp_15787
