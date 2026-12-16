@@ -732,10 +732,11 @@ func (t *tunnelManager) applyAnchorLocked(tc *config.TunnelConfig, adopting bool
 }
 
 // greAnchorOverheadV4/V6 is the per-packet outer encapsulation overhead
-// a native-GRE encap adds before the optional GRE key bytes: outer IP
+// a native-GRE encap adds before the optional GRE key/sequence bytes: outer IP
 // header + base GRE header. Must mirror userspace-dp forwarding/mss.rs
 // native_gre_inner_mtu: transport MTU minus outer IP (20 v4 / 40 v6)
-// minus GRE (4, +4 more when keyed — added in anchorDesiredMTU).
+// minus GRE (4, +4 when keyed, +4 when sequence-numbers enabled — added in
+// anchorDesiredMTU).
 const (
 	greOverheadV4 = 20 + 4 // 24
 	greOverheadV6 = 40 + 4 // 44
@@ -757,9 +758,10 @@ const greDefaultOuterMTU = 1500
 //     greDefaultOuterMTU minus the family overhead, where the family
 //     comes from the outer endpoints exactly as the snapshot emitter
 //     derives OuterFamily (destination first, then source; v6 if that
-//     endpoint parses as v6). A keyed tunnel charges the extra 4 GRE
-//     key bytes. This mirrors native_gre_inner_mtu for a 1500
-//     transport: 1476/1472 (v4 unkeyed/keyed), 1456/1452 (v6).
+//     endpoint parses as v6). A keyed tunnel charges 4 GRE key bytes and
+//     sequence-numbers charges 4 GRE sequence bytes (#20101). This mirrors
+//     native_gre_inner_mtu for a 1500 transport: 1476/1472/1468 (v4),
+//     1456/1452/1448 (v6).
 //   - Otherwise (IPIP — no native encap in the dataplane — or an
 //     unparseable/missing endpoint pair): no derived value; ok=false
 //     so callers preserve the pre-#16517 ownership behaviour exactly
@@ -796,6 +798,9 @@ func anchorDesiredMTU(tc *config.TunnelConfig) (int, bool) {
 		overhead = greOverheadV6
 	}
 	if tc.Key != 0 {
+		overhead += 4
+	}
+	if tc.SequenceNumbers {
 		overhead += 4
 	}
 	return greDefaultOuterMTU - overhead, true
