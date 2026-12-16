@@ -732,7 +732,14 @@ func compileApplications(node *Node, apps *ApplicationsConfig) error {
 	appendPacked := func(as *ApplicationSet, keys []string, bracketed []bool) {
 		appendPackedApplicationSetMembers14341(keys, bracketed,
 			func(values []string) { as.Applications = append(as.Applications, values...) },
-			func(kw string) { as.UnknownMembers = append(as.UnknownMembers, kw) })
+			func(kw string, values []string) {
+				as.UnknownMembers = append(as.UnknownMembers, kw)
+				// #20200: preserve the misspelled member statement's value run
+				// into UnknownMemberValues so #9595 tolerant-path refusal sees
+				// dropped real application references identically to the braced
+				// path.
+				as.UnknownMemberValues = append(as.UnknownMemberValues, values...)
+			})
 	}
 
 	for _, inst := range namedInstances(node.FindChildren("application-set")) {
@@ -1531,18 +1538,13 @@ func applicationSetMemberValues(member *Node) []string {
 // head, and records every unrecognized token via unknown so a typo cannot
 // silently yield a valid subset. Bracketed tokens (bracketed[i]==true) are
 // always values, even when their text equals a statement keyword.
-func appendPackedApplicationSetMembers14341(keys []string, bracketed []bool, appendMember func([]string), unknown func(string)) {
+func appendPackedApplicationSetMembers14341(keys []string, bracketed []bool, appendMember func([]string), unknown func(string, []string)) {
 	for i := 0; i < len(keys); {
 		if keys[i] == "description" && !keyBracketed12831(bracketed, i) {
 			i += 2 // the schema admits one metadata value
 			continue
 		}
 		kind := keys[i]
-		if kind != "application" && kind != "application-set" {
-			unknown(kind)
-			i++
-			continue
-		}
 		start := i + 1
 		i = start
 		for i < len(keys) {
@@ -1555,8 +1557,12 @@ func appendPackedApplicationSetMembers14341(keys []string, bracketed []bool, app
 			}
 			i++
 		}
+		if kind != "application" && kind != "application-set" {
+			unknown(kind, keys[start:i])
+			continue
+		}
 		if start == i {
-			unknown(kind)
+			unknown(kind, nil)
 			continue
 		}
 		appendMember(keys[start:i])
