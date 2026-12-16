@@ -152,6 +152,52 @@ func populateBridgeDomainBVI19575(
 	}
 }
 
+// isBridgeMemberAdminDisabled20131 reports whether an explicit or implicit
+// bridge-domain member (or its parent / redundant parent) is admin-disabled
+// and must be omitted from L2 ingress, learning, flooding, and BVI steering
+// (#20131).
+func isBridgeMemberAdminDisabled20131(
+	cfg *config.Config,
+	unitRef string,
+	ifaceByName map[string]InterfaceSnapshot,
+) bool {
+	if row, ok := ifaceByName[unitRef]; ok && row.AdminDisabled {
+		return true
+	}
+	baseName, unitNum := splitUnitRef19575(unitRef)
+	if parentRow, ok := ifaceByName[baseName]; ok && parentRow.AdminDisabled {
+		return true
+	}
+	if cfg == nil || cfg.Interfaces.Interfaces == nil {
+		return false
+	}
+	ifCfg := cfg.Interfaces.Interfaces[baseName]
+	if ifCfg == nil {
+		return false
+	}
+	if ifCfg.Disable {
+		return true
+	}
+	var redundantParent *config.InterfaceConfig
+	if ifCfg.RedundantParent != "" {
+		redundantParent = cfg.Interfaces.Interfaces[ifCfg.RedundantParent]
+		if redundantParent != nil && redundantParent.Disable {
+			return true
+		}
+	}
+	// Check the unit's own Disable flag even for bare refs like "ge-0/0/1"
+	// (where splitUnitRef19575 resolves unitNum == 0) (#20131).
+	if u := ifCfg.Units[unitNum]; u != nil && u.Disable {
+		return true
+	}
+	if redundantParent != nil {
+		if u := redundantParent.Units[unitNum]; u != nil && u.Disable {
+			return true
+		}
+	}
+	return false
+}
+
 func collectBridgeDomainMembers19575(
 	cfg *config.Config,
 	bd *config.BridgeDomainConfig,
@@ -168,6 +214,9 @@ func collectBridgeDomainMembers19575(
 	seenKey := make(map[string]bool)
 
 	addMember := func(unitRef string, explicitVlan int, forceAccess bool) {
+		if isBridgeMemberAdminDisabled20131(cfg, unitRef, ifaceByName) {
+			return
+		}
 		mem := buildBridgeMemberSnapshot19575(cfg, unitRef, explicitVlan, forceAccess, ifaceByName)
 		key := fmt.Sprintf("%s@%d", unitRef, mem.VlanID)
 		if seenKey[key] {
