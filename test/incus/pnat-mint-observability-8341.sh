@@ -35,11 +35,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/cluster-cell.sh"
 xpf_enter_destructive_cluster_cell "pnat-mint-observability-8341 $*" "$0" "$@"
 # cluster-env.sh resolves FW0/FW1/CLUSTER_LAN_HOST and remote-qualifies them
-# (#5024); deploy-lib.sh provides deploy_rolling_secondary_node.
+# (#5024); pnat-lib.sh provides the fail-closed every-RG selector (#20507).
 # shellcheck source=test/incus/cluster-env.sh
 source "${SCRIPT_DIR}/cluster-env.sh"
-# shellcheck source=test/incus/deploy-lib.sh
-source "${SCRIPT_DIR}/deploy-lib.sh"
 # shellcheck source=test/incus/cos-apply-lib.sh
 source "${SCRIPT_DIR}/cos-apply-lib.sh"
 # shellcheck source=test/incus/pnat-lib.sh
@@ -116,13 +114,7 @@ resolve_pool() {
 	info "pool: reusing ${POOL_NAME} at ${POOL_ADDR}/32 (proxy-ARPed on the unit carrying $TARGET); persistent-nat is added for this run only"
 }
 
-primary_node() {
-	local status secondary
-	status="$(fw_cli "$FW0" "show chassis cluster status" || true)"
-	secondary="$(printf '%s\n' "$status" | deploy_rolling_secondary_node)"
-	if [ "$secondary" = "0" ]; then echo "$FW1"; else echo "$FW0"; fi
-}
-PRIMARY="$(primary_node)"
+PRIMARY="$(pnat_require_measurement_node "$FW0" "$FW1")" || exit 2
 
 restore_config() {
 	info "Restoring interface SNAT on both nodes"

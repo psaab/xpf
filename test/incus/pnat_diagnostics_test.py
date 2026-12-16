@@ -109,5 +109,73 @@ class PnatDiagnosticsVerdictTest(unittest.TestCase):
         self.assertIn("VERDICT C:", vc)
 
 
+def _cluster_status(local: str, rg_states: list[tuple[int, str, str]]) -> str:
+    peer = "node1" if local == "node0" else "node0"
+    lines = [f"Node name: {local}", ""]
+    for rg, local_state, peer_state in rg_states:
+        lines.append(f"Redundancy group: {rg} , Failover count: 1")
+        lines.append(f"{local}   200      {local_state}        no       no       None")
+        lines.append(f"{peer}   100      {peer_state}      no       no       None")
+        lines.append("")
+    return "\n".join(lines)
+
+
+class PnatMeasurementNodeSelectionTest(unittest.TestCase):
+    def _run_select(self, s0: str, s1: str) -> str:
+        cmd = (
+            f'set -euo pipefail; source "{PNAT_LIB}"; '
+            'pnat_select_measurement_node "loss:xpf-userspace-fw0" "$S0" "loss:xpf-userspace-fw1" "$S1"'
+        )
+        proc = subprocess.run(
+            ["bash", "-c", cmd],
+            env={"PATH": "/usr/bin:/bin", "S0": s0, "S1": s1},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return proc.stdout.strip()
+
+    def test_split_rg0_on_fw0_data_rgs_on_fw1_refuses_instead_of_selecting_fw0(self) -> None:
+        s0 = _cluster_status("node0", [(0, "primary", "secondary"), (1, "secondary", "primary"), (2, "secondary", "primary")])
+        s1 = _cluster_status("node1", [(0, "secondary", "primary"), (1, "primary", "secondary"), (2, "primary", "secondary")])
+        out = self._run_select(s0, s1)
+        self.assertTrue(out.startswith("REFUSE "), f"expected REFUSE on split RGs, got: {out}")
+
+    def test_empty_unreadable_status_refuses_instead_of_defaulting_to_fw0(self) -> None:
+        out = self._run_select("", "")
+        self.assertTrue(out.startswith("REFUSE "), f"expected REFUSE on empty status, got: {out}")
+        self.assertIn("UNKNOWN", out)
+
+    def test_unified_all_rg_primary_selects_owner(self) -> None:
+        s0_fw1 = _cluster_status("node0", [(0, "secondary", "primary"), (1, "secondary", "primary"), (2, "secondary", "primary")])
+        s1_fw1 = _cluster_status("node1", [(0, "primary", "secondary"), (1, "primary", "secondary"), (2, "primary", "secondary")])
+        self.assertEqual(self._run_select(s0_fw1, s1_fw1), "SELECT loss:xpf-userspace-fw1")
+
+        s0_fw0 = _cluster_status("node0", [(0, "primary", "secondary"), (1, "primary", "secondary"), (2, "primary", "secondary")])
+        s1_fw0 = _cluster_status("node1", [(0, "secondary", "primary"), (1, "secondary", "primary"), (2, "secondary", "primary")])
+        self.assertEqual(self._run_select(s0_fw0, s1_fw0), "SELECT loss:xpf-userspace-fw0")
+
+    def test_split_brain_refuses(self) -> None:
+        s0 = _cluster_status("node0", [(0, "primary", "secondary"), (1, "primary", "secondary")])
+        s1 = _cluster_status("node1", [(0, "primary", "secondary"), (1, "primary", "secondary")])
+        out = self._run_select(s0, s1)
+        self.assertTrue(out.startswith("REFUSE "), f"expected REFUSE on split-brain, got: {out}")
+        self.assertIn("split-brain", out)
+
+    def test_all_pnat_diagnostics_use_shared_every_rg_selector(self) -> None:
+        incus_dir = PNAT_LIB.parent
+        for name in (
+            "pnat-counter-read-8447.sh",
+            "pnat-mint-observability-8341.sh",
+            "pnat-upstream-stage-8447.sh",
+            "pnat-wedge-recovery-8447.sh",
+            "pnat-catchall-outage-check-8341.sh",
+            "pnat-rule-shape-8447.sh",
+        ):
+            src = (incus_dir / name).read_text(encoding="utf-8")
+            self.assertNotIn("deploy_rolling_secondary_node", src, f"{name} still uses RG0-only helper")
+            self.assertIn("pnat_require_measurement_node", src, f"{name} missing fail-closed every-RG selector")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,44 @@
 # shellcheck shell=bash
 # Shared helpers for persistent-NAT failover and diagnostics scripts.
 
+_PNAT_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=test/incus/newflow-ceiling-lib.sh
+source "${_PNAT_LIB_DIR}/newflow-ceiling-lib.sh"
+
+# Select the single measurement/commit node for pnat diagnostics using the
+# fail-closed every-RG selector (#6962, #20507). Requires the selected node
+# to own EVERY redundancy group (RG0 + all data RGs) so both config commits
+# and whole-path dataplane counters land on the same verified owner. Split
+# ownership (e.g. RG0 on node0, RG1/RG2 on node1), split-brain, and unreadable
+# status all produce `REFUSE <reason>` instead of silently defaulting to FW0.
+pnat_select_measurement_node() {
+	local fw0="$1" status0="$2" fw1="$3" status1="$4"
+	local v0 v1
+	v0="$(newflow_cluster_primary_verdict "$status0")"
+	v1="$(newflow_cluster_primary_verdict "$status1")"
+	newflow_select_active_node "$fw0" "$v0" "$fw1" "$v1"
+}
+
+# Query both nodes via `fw_cli` and print the single every-RG primary node,
+# or emit a VOID diagnostic on stderr and return 2 on split/unknown status.
+pnat_require_measurement_node() {
+	local fw0="$1" fw1="$2"
+	local s0 s1 sel
+	s0="$(fw_cli "$fw0" "show chassis cluster status" || true)"
+	s1="$(fw_cli "$fw1" "show chassis cluster status" || true)"
+	sel="$(pnat_select_measurement_node "$fw0" "$s0" "$fw1" "$s1")"
+	case "$sel" in
+		SELECT\ *)
+			printf '%s\n' "${sel#SELECT }"
+			return 0
+			;;
+		*)
+			echo "VOID: ${sel#REFUSE }" >&2
+			return 2
+			;;
+	esac
+}
+
 # Map a firewall instance ref (e.g. loss:xpf-userspace-fw0, xpf-tcp-fw1) to its
 # CLI `node<N>:` session-section header prefix. Prints empty when unrecognized.
 pnat_node_header_for_instance() {

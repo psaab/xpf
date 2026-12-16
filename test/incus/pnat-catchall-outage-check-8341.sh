@@ -25,10 +25,10 @@ source "${SCRIPT_DIR}/cluster-cell.sh"
 xpf_enter_destructive_cluster_cell "pnat-catchall-outage-check-8341 $*" "$0" "$@"
 # shellcheck source=test/incus/cluster-env.sh
 source "${SCRIPT_DIR}/cluster-env.sh"
-# shellcheck source=test/incus/deploy-lib.sh
-source "${SCRIPT_DIR}/deploy-lib.sh"
 # shellcheck source=test/incus/cos-apply-lib.sh
 source "${SCRIPT_DIR}/cos-apply-lib.sh"
+# shellcheck source=test/incus/pnat-lib.sh
+source "${SCRIPT_DIR}/pnat-lib.sh"
 
 LAN_CLIENT="${LAN_CLIENT:-$CLUSTER_LAN_HOST}"
 TARGET="${TARGET:-$IPERF_TARGET4}"
@@ -46,13 +46,7 @@ PORT_A="${PORT_A:-5201}"; PORT_B="${PORT_B:-5202}"
 
 info() { echo "==> $*"; }
 fw_cli() { incus exec "$1" -- /usr/local/sbin/cli -c "$2" 2>/dev/null; }
-primary_node() {
-	local status secondary
-	status="$(fw_cli "$FW0" "show chassis cluster status" || true)"
-	secondary="$(printf '%s\n' "$status" | deploy_rolling_secondary_node)"
-	if [ "$secondary" = "0" ]; then echo "$FW1"; else echo "$FW0"; fi
-}
-PRIMARY="$(primary_node)"
+PRIMARY="$(pnat_require_measurement_node "$FW0" "$FW1")" || exit 2
 SRC_IP="$(incus exec "$LAN_CLIENT" -- bash -lc "ip -4 -o addr show scope global | awk 'NR==1{split(\$4,a,\"/\"); print a[1]}'")"
 
 restore_config() {
