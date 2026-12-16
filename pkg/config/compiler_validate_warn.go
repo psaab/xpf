@@ -110,13 +110,12 @@ func validateConfig(cfg *Config, includeJunosHostWarnings bool) []string {
 	// EBPF-typed configs after that gate; keeping the warning here
 	// would be dead code.
 
-	// #653: when `services application-identification` is enabled,
-	// emit a one-line warning at commit time so operators see what
-	// the knob actually does on xpf vs Junos vSRX. The runtime is
-	// port + protocol matching only — there is NO L7 DPI / signature
-	// engine. See `show services application-identification status`
-	// and docs/services-application-identification.md for the full
-	// contract.
+	// #653 / #19583: when `services application-identification` is enabled,
+	// emit a one-line informational warning at commit time pointing operators
+	// to `show services application-identification status` / `statistics` and
+	// docs/services-application-identification.md for the pure-Rust userspace
+	// L7 DPI engine contract (built-in/custom signatures, late-binding
+	// dynamic-application policy, and `pending-action` semantics).
 	if cfg.Services.ApplicationIdentification {
 		warnings = append(warnings,
 			"services application-identification is enabled (pure-Rust userspace "+

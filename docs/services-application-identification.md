@@ -7,17 +7,34 @@ vSRX feature of the same name. (#653)
 
 ## TL;DR
 
-- xpf parses `services application-identification` as a
-  Junos-compatible config knob.
-- The runtime does **port + protocol matching only** against
-  the configured `applications` catalog — *not* L7 deep packet
-  inspection, *not* signature-based identification, *not*
-  payload heuristics.
-- The knob's only runtime effect is to switch the "session app
-  name when no port match exists" behaviour from "guess from
-  built-in port heuristic" to **"`UNKNOWN` (honest)"**.
-- L7 features that depend on real AppID — dynamic-application
-  policies, AppTrack, AppFW, AppQoS — are **not implemented**.
+- `set services application-identification` enables xpf's **pure-Rust
+  zero-alloc per-worker L7 DPI engine** (`userspace-dp/src/dpi/`, `#19583`,
+  with an optional compile-time `--features libndpi` FFI hook), running on
+  top of the L3/L4 `applications` catalog.
+- Ships **23 built-in L7 protocols** (`TLS/SNI`, `HTTP`, `HTTP/2`, `QUIC`,
+  `DNS`, `SSH`, `WireGuard`, `NTP`, `BGP`, `SMTP`, `Redis`, `Postgres`,
+  `MySQL`, `MQTT`, `Kafka`, `SMB`, `LDAP`, `SIP`, `RTMP`, `STUN`, `SNMP`,
+  `gRPC`, `DoH`), **custom L7 signatures** (`services application-identification
+  application <name>` and `protocols-file`), **late-binding
+  `dynamic-application` / `application-category` security policy** (plus
+  policy CoS/PBR steering), and **HA session `app_id` replication**.
+- When enabled and neither L7 DPI nor the L3/L4 catalog matches a session,
+  the session label stays **`UNKNOWN` (honest)** rather than falling back to
+  a built-in port guess.
+- **Security-relevant early-packet behavior:** a `dynamic-application` /
+  `application-category` policy rule — including a `deny` or `reject` rule —
+  **provisionally permits** the initial L3/L4 packet (`pending_appid = true`)
+  so L7 payload can arrive for classification. While classification is
+  pending, `pending-action` defaults to `permit` (fail-open for early
+  payload packets); with `set services application-identification
+  pending-action deny`, empty-payload handshake packets pass and flows
+  classified on their first non-empty payload packet evaluate normally, but
+  any flow whose first non-empty payload packet still leaves DPI
+  `StillPending` is immediately denied and torn down (session deleted, not
+  held open awaiting later packets).
+- Broader Junos AppSecure features — downloadable signature packages,
+  Application System Cache, AppTrack, AppFW, AppQoS, APBR — remain **not
+  implemented** (see "What is missing vs Junos vSRX" below).
 
 ## Live status surface
 
@@ -25,14 +42,68 @@ vSRX feature of the same name. (#653)
 > show services application-identification status
 ```
 
-That command surfaces the contract documented here at runtime
-so an operator looking at a session that says `junos-http`
-knows it came from a `(proto=6, dst-port=80)` lookup, not L7
-inspection.
+That command (rendered by `pkg/appid/textrender.go`) surfaces the active
+engine mode, built-in/custom signature counts, inspection budgets
+(`max-packets` / `max-bytes`), `pending-action`, late-binding policy status,
+and HA `app_id` sync status.
 
-A commit-time warning fires if `services
-application-identification` is enabled, telling the operator
-upfront what they're getting and not getting.
+A commit-time informational warning fires when `services
+application-identification` is enabled, pointing operators to `show services
+application-identification status` and `statistics`.
+
+## L7 DPI engine and dynamic-application policy (#19583)
+
+When `set services application-identification` is configured,
+`pkg/dataplane/userspace/dpi_builder.go` ships `DpiConfigSnapshot` to the
+userspace dataplane (`dpi_config` is omitted when disabled so disabled
+deployments stay on a single predicted-not-taken branch):
+
+- **Built-in & custom L7 signatures:** 23 built-in protocols (`junos:TLS`
+  through `junos:DOH`, `pkg/appid/dpi_catalog.go`) plus custom overlays under
+  `set services application-identification application <name>` (`category`,
+  `protocol`, `destination-port`, `hostname`, `sni`, `payload-prefix`) and
+  `protocols-file <path>`.
+- **Inspection budget & zero steady-state cost:** controlled by
+  `max-packets <1..64>` (default `12`) and `max-bytes <256..262144>` (default
+  `65536`). Once a flow classifies or exhausts its budget, it is marked
+  finalized and subsequent packets bypass DPI.
+- **Late-binding `dynamic-application` / `application-category` policy and
+  provisional-permit semantics:**
+  - At session-create time (e.g., TCP SYN or UDP packet 1), no L7 payload has
+    been classified yet. When a rule carrying `match dynamic-application` or
+    `match application-category` matches on L3/L4 while DPI is enabled,
+    `userspace-dp/src/policy.rs::try_match_rule` returns
+    `PolicyAction::Permit` with `pending_appid = true` **regardless of
+    whether the rule's configured action is `permit`, `deny`, or `reject`**.
+    This avoids hard-denying a TCP SYN before L7 payload arrives.
+  - While the session remains `StillPending` in `dpi_hook.rs`, `pending-action`
+    (`set services application-identification pending-action <permit|deny>`,
+    default `permit`) governs packets carrying L4 payload:
+    - `permit` (default): pending payload packets pass until L7 classification
+      or budget exhaustion finalizes the rule's real verdict (`permit`,
+      `deny`, `reject`, or CoS/PBR steering). Operators authoring
+      `dynamic-application` deny rules must account for these initial packets
+      traversing before classification finalizes.
+    - `deny`: empty-payload handshake packets (such as TCP SYN/ACK) still
+      pass, and a flow whose first non-empty L4 payload packet classifies
+      immediately (`FinalizedNow`) evaluates its final policy verdict
+      normally. If a non-empty L4 payload packet (`!payload.is_empty()`)
+      still leaves DPI `StillPending`, `dpi_hook.rs` returns
+      `DpiHookDisposition::Deny`, which drops the packet, emits a policy-deny
+      event, removes DPI state, and immediately tears down the session
+      (`delete_terminal_filtered_session` in `poll_descriptor/mod.rs`) — the
+      session is NOT held open dropping payload packets until later packets
+      classify it.
+  - **Fail-closed when AppID is disabled:** `validatePolicyAppIDRefs`
+    (`pkg/config/compiler_appid.go`) rejects any policy using
+    `dynamic-application` or `application-category` at commit unless
+    `services application-identification` is enabled. On tolerant/peer-sync
+    load paths, `policy.rs` independently fails closed (`ApplicationNoMatch`
+    whenever `rule.has_dynamic_app_match() && !state.dpi_enabled`), never
+    widening a dynamic rule to an L3/L4 match-all.
+- **HA session `app_id` replication:** `pkg/cluster/sync_protocol.go` carries
+  `AppID` on the HA session-sync wire for both v4 and v6 sessions so
+  classified sessions retain their L7 `app_id` across failover.
 
 ## How session app names are assigned today
 
@@ -160,11 +231,11 @@ upfront what they're getting and not getting.
    idle sessions remain unchanged until an eligible hit; no refresh is
    done for `NoLocalEntry`/a lone reverse hit without an authoritative
    forward companion, type-dependent ICMP, `LocalDelivery`, `Decline`,
-   or the `stored_pair_only` permit path. AppID is not carried on the
-   HA session-sync wire. An HA-imported local row published with
-   `app_id == 0` (`UNKNOWN`) receives a current label after its first
-   eligible local stale-permit hit following failover, so show/clear
-   application filters can change for that flow at that point.
+   or the `stored_pair_only` permit path. Since `#19583`, `app_id` IS
+   carried on the HA session-sync wire (`pkg/cluster/sync_protocol.go`); an
+   HA-imported row arriving from an older peer without it (`app_id == 0`,
+   `UNKNOWN`) receives a current catalog label after its first eligible local
+   stale-permit hit following failover.
 4. **Show output**:
    `pkg/appid/runtime.go:ResolveSessionName` resolves the
    `app_id` back to a name via the `compiler.go` `AppNames`
@@ -312,18 +383,19 @@ not ship protocol-only catalog rows (which would overmatch); protocol-only
 `junos-ping` / `junos-icmp-all` rows can still resolve to the same `app_id` for
 `show security flow session` display — cosmetic naming, not enforcement.
 
-## What's parsed but not implemented
+## Implemented vs. parse-only configuration paths
 
-These config paths are accepted at commit time and their
-runtime effect is the L3/L4 catalog classification above
-(catalog ship + per-session `app_id` stamp + name resolution):
+These config paths are enforced at runtime:
 
-- `services application-identification` — enables catalog
-  classification and toggles the show-output `UNKNOWN` vs
-  port-guess behaviour for no-match sessions.
-- `applications application <name>` — populates the catalog
-  for port-based matching; a session matching it is stamped
-  with this application's `app_id`.
+- `services application-identification` — enables the per-worker L7 DPI
+  engine (`max-packets`, `max-bytes`, `pending-action`, `protocols-file`,
+  custom `application <name>` overlays), late-binding
+  `dynamic-application` / `application-category` policy evaluation, HA
+  `app_id` sync, and honest `UNKNOWN` show-output behavior for unclassified
+  sessions (`#19583`).
+- `applications application <name>` — populates the L3/L4 catalog
+  for initial port/protocol matching; a session matching it is stamped
+  with this application's `app_id` before L7 DPI restamps it when enabled.
   - **#2142 commit-time validation (fail-closed):** an application
     whose `destination-port` / `source-port` is malformed
     (not a valid numeric port, port range, or known service
@@ -499,63 +571,65 @@ runtime effect is the L3/L4 catalog classification above
   name still wins — the application is resolved first, matching the
   policy path `resolveUserspaceApplicationNames`.)
 
-These config paths are accepted with NO runtime effect today
-(parse-only):
+These `services application-identification` sub-stanzas remain accepted with
+NO runtime effect today (parse-only / accepted-only advisories under
+`#16079`):
 
-- `services application-identification application-system-cache`
+- `services application-identification application-system-cache` /
+  `no-application-system-cache`
 - `services application-identification download`
 - `services application-identification global-offload`
-- `services application-identification statistics`
-- `applications application <name> signature ...` (custom
-  L7 signatures — config schema present, runtime is port-only)
+- `services application-identification statistics` (config sub-stanza;
+  operational `show services application-identification statistics` IS
+  implemented)
+
+**Refused / poisoned unimplemented application match leaf (`#9603` /
+`#16002`):**
+
+- `applications application <name> signature ...` is **not** silently
+  accepted as parse-only. Under `#9603` / `#16002`
+  (`pkg/config/application_unimplemented_leaves_9603.go`,
+  `pkg/config/application_match_drops_9525.go`), `signature` is listed as an
+  unimplemented Junos application match leaf (`ApplicationMatchWidened` /
+  `ApplicationReferenceMatchDrops`): it is excluded from `pkg/appid` catalog
+  and fallback matching, and security-policy / DNAT references to such an
+  application are refused at strict commit and poisoned on tolerant load so a
+  dropped L7 signature never widens a rule to port-only match. Use
+  `services application-identification application <name>` for enforced
+  custom L7 signatures.
 
 ## What is missing vs Junos vSRX
 
 The vSRX feature set under `services
-application-identification` includes a full Junos AppID engine:
+application-identification` includes a full Junos AppSecure suite. xpf ships
+a bounded pure-Rust L7 DPI engine and late-binding policy (`#19583`), not full
+Junos 4000+ signature-package parity:
 
 | Feature | xpf today | Junos vSRX |
 |---|---|---|
 | Port + protocol matching | ✅ implemented | ✅ |
-| L7 DPI signature engine | ❌ not implemented | ✅ identifies 4000+ apps |
+| L7 DPI signature engine | ✅ implemented (bounded: 23 built-in protocols + optional `--features libndpi` FFI hook) | ✅ identifies 4000+ apps |
+| Custom L7 signatures | ✅ implemented (`services application-identification application <name>` + `protocols-file`) | ✅ user-defined byte-pattern matching |
+| Dynamic-application policy match | ✅ implemented (`match dynamic-application`, `match application-category`, late binding with `pending-action`) | ✅ `match dynamic-application` |
 | Signature package download | ❌ not supported | ✅ `request services application-identification download` |
 | Application System Cache | ❌ not supported | ✅ caches per-flow-tuple results |
-| Custom L7 signatures | ❌ not supported (parse-only) | ✅ user-defined byte-pattern matching |
-| Dynamic-application policy match | ❌ not implemented | ✅ `match dynamic-application` |
 | AppTrack logging | ❌ not implemented | ✅ |
 | Application Firewall (AppFW) | ❌ not implemented | ✅ |
-| Application QoS (AppQoS) | ❌ not implemented | ✅ |
-| Application Policy-Based Routing (APBR) | ❌ not implemented | ✅ |
+| Application QoS (AppQoS) | ❌ not implemented (policy CoS `forwarding-class` steering exists, not full `application-traffic-control`) | ✅ |
+| Application Policy-Based Routing (APBR) | ❌ not implemented (policy `routing-instance` steering exists, not Junos APBR profiles) | ✅ |
 
-These are tracked in `docs/feature-gaps.md` under "AppSecure
-suite". A real L7 DPI engine is a multi-month effort
-(signature compiler, packet-payload state machine, signature
-package format, on-the-fly download/auto-update).
+Remaining gaps are tracked in `docs/feature-gaps.md` under "AppSecure
+suite".
 
 ## Future direction
 
-If full L7 AppID parity is required, the implementation path
-would be:
+Remaining AppSecure parity work beyond `#19583`:
 
-1. **L7 DPI signature engine** — a packet-payload state
-   machine driven by signature definitions. Either home-grown
-   or via integration of an existing library (e.g.
-   `nDPI`, `libprotoident`).
-2. **Signature package format** — Junos uses a binary
-   signature package downloaded from a server URL. xpf would
-   need a compatible packaging format AND a compiler from
-   per-application signature definitions to runtime byte
-   patterns.
-3. **Application System Cache** — a `(5-tuple, app_id)` cache
-   that bypasses L7 inspection for already-classified flows.
-4. **Dynamic-application policy match** — wire L7 app_id back
-   into the policy lookup path, allowing policies to filter
-   on the L7 result (currently policy app match resolves to
-   the catalog port-based app_id at session-create time).
-5. **AppTrack / AppFW / AppQoS** — per-feature runtime hooks
-   that consume the L7 app_id.
-
-This is out of scope for #653; #653 is purely the
-contract-clarification piece. If/when this work is taken up,
-file a fresh issue with the L7 engine architecture as the
-starting point.
+1. **Signature package download & lifecycle** — downloadable/updatable
+   signature package format and `request services application-identification
+   download`.
+2. **Application System Cache** — a `(5-tuple, app_id)` cache that bypasses
+   L7 inspection for repeat connections to already-classified endpoints.
+3. **AppTrack / AppFW / AppQoS / APBR** — dedicated Junos AppSecure logging,
+   application-firewall profiles, `application-traffic-control`, and
+   zone-bound APBR profiles consuming the L7 `app_id`.

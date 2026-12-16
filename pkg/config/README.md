@@ -1656,31 +1656,33 @@ admission rejects that shared if_id (#17779); tolerant load keeps the common
 fold and warns.
 
 **Unsupported security-policy `match` leaves are rejected at commit (#3113,
-interim):** Junos SRX security policies match traffic with a rich `match`
-criteria set. Beyond the L3/L4 leaves xpf enforces, vSRX accepts unified-policy /
-identity / L7 leaves like `dynamic-application`, `url-category`, and
-`source-identity`. xpf's policy compiler (`compilePolicy`, `compiler_security.go`)
-only switches on the supported subset — `source-address`, `destination-address`,
-`source-address-excluded`, `destination-address-excluded`, and `application`; any
-other `match` child fell out of the switch with NO error and was SILENTLY DROPPED
-(the set-schema does not list the leaves and `schema_walk.go` returns nil for
-unknown keywords by design). Dropping a match criterion WIDENS the policy: a rule
-the operator wrote to match only one `dynamic-application` compiled as if that
-constraint were absent — a broad L3/L4 permit/deny over every application,
-permitting/denying traffic the operator never intended (a security fail-OPEN, not
-a cosmetic gap). `validatePolicyMatchLeavesStrict`
-(`compiler_policy_match.go`) hard-rejects a policy carrying an unsupported `match`
-leaf at commit, naming the policy scope (zone-pair or global), the policy, and the
-offending leaf, and directing the operator to remove it. It is an AST pre-walk in
-`compileExpanded` (not a typed validator) because the unsupported leaf is exactly
-what the compiler drops — by the time the typed `*Config` exists the leaf is gone
-from `PolicyMatch` — and because `SchemaValidate` returns nil for unknown keywords
-by design and cannot REJECT `match dynamic-application ...`. The allowlist is the
-EXACT set `compilePolicy` enforces (`supportedPolicyMatchLeaves`); keep the two in
-lockstep. Both zone-pair (`from-zone`/`to-zone`) and `global` policies are
-covered. This is the INTERIM contract: full support for those match types (typed
-fields + capability gate + Rust enforcement) is a substantial feature deferred to
-a follow-up. The tolerant load/peer-sync path downgrades to a warning
+updated #19583):** Junos SRX security policies match traffic with a rich `match`
+criteria set. Beyond the leaves xpf enforces (`supportedPolicyMatchLeaves` in
+`compiler_policy_match.go`: `source-address`, `destination-address`,
+`source-address-excluded`, `destination-address-excluded`, `application`,
+GeoIP/ASN country and ASN leaves, and — since `#19583` — L7 DPI
+`dynamic-application` and `application-category`, validated by
+`validatePolicyAppIDRefs` and requiring `services application-identification`),
+vSRX accepts still-unimplemented unified-policy / identity leaves such as
+`url-category`, `source-identity`, and `dynamic-application-group`. Any
+unsupported `match` child fell out of `compilePolicy`'s switch with NO error
+and was SILENTLY DROPPED (the set-schema does not list the leaves and
+`schema_walk.go` returns nil for unknown keywords by design). Dropping a match
+criterion WIDENS the policy: a rule the operator wrote to match only one
+`url-category` or `source-identity` compiled as if that constraint were
+absent — a broad L3/L4 permit/deny over every flow, permitting/denying traffic
+the operator never intended (a security fail-OPEN, not a cosmetic gap).
+`validatePolicyMatchLeavesStrict` (`compiler_policy_match.go`) hard-rejects a
+policy carrying an unsupported `match` leaf at commit, naming the policy scope
+(zone-pair or global), the policy, and the offending leaf, and directing the
+operator to remove it. It is an AST pre-walk in `compileExpanded` (not a typed
+validator) because the unsupported leaf is exactly what the compiler drops — by
+the time the typed `*Config` exists the leaf is gone from `PolicyMatch` — and
+because `SchemaValidate` returns nil for unknown keywords by design and cannot
+REJECT `match url-category ...`. The allowlist is the EXACT set `compilePolicy`
+enforces (`supportedPolicyMatchLeaves`); keep the two in lockstep. Both
+zone-pair (`from-zone`/`to-zone`) and `global` policies are covered. The
+tolerant load/peer-sync path downgrades to a warning
 (`lenientPolicyMatchLeaves`) so an already-persisted or peer-synced config an
 older binary silently accepted still boots — the leaf stays dropped (the
 pre-existing behaviour), now flagged (#1960 no-brick doctrine, same as
@@ -1691,20 +1693,18 @@ left a multi-value-leaf ESCAPE (#3142, codex-review-067 finding 067-01). `match
 application` is a `multi:true` leaf (`schema_security.go`), so the flat-set
 absorber collapses every trailing non-sibling token onto the application leaf's
 OWN node (`Keys[1:]` plus child sub-nodes — the #2419 collapse), not as a
-sibling of `match`. So `set ... policy p match application any dynamic-application
-junos:FTP` compiles to a single `application` leaf with tail tokens `[any
-dynamic-application junos:FTP]`; the direct-child scan saw only the supported
-`application` leaf and never the tail, so the unsupported `dynamic-application`
-criterion escaped the gate and the policy silently armed as a broad application
+sibling of `match`. So a collapsed tail carrying a known unsupported match
+dimension (`url-category`, `source-identity`, `dynamic-application-group`,
+etc.) escaped the direct-child scan and silently armed as a broad application
 match (`capabilities.go` short-circuits on the first `any`) — the same fail-open
 #3113 closes, reached via the multi-value path. `validatePolicyMatchLeavesStrict`
 now also scans the collapsed tail of a supported match leaf
 (`firewallMatchValues`) and rejects any token in `unsupportedPolicyMatchLeaves`
-(the KNOWN unsupported match dimensions: `dynamic-application`, `url-category`,
-`source-identity`). A legitimate application VALUE is never one of those keywords,
-so a real bracketed list like `match application [ junos-http junos-https ]` is
-NOT over-rejected — only a known unsupported match-leaf keyword masquerading as
-an application value is. Same strict-reject / lenient-warn split as #3113.
+(the KNOWN unsupported match dimensions). A legitimate application VALUE is
+never one of those keywords, so a real bracketed list like `match application
+[ junos-http junos-https ]` is NOT over-rejected — only a known unsupported
+match-leaf keyword masquerading as an application value is. Same strict-reject
+/ lenient-warn split as #3113.
 An operand under `*-address-excluded` is likewise dropped content (#15200):
 `source-address-excluded` / `destination-address-excluded` are boolean
 modifiers (the exclusion set is the sibling address leaf), so
