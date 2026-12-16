@@ -8920,28 +8920,32 @@ fn status_refresh_publishes_zone_traffic_counters_6983() {
     );
 }
 
-/// #6971: the two per-publish-tick counter refreshes in `worker_loop`.
+/// #6971 / #20312: the two per-publish-tick counter refreshes in `worker_loop`.
 ///
-/// Measured on this branch's mutation matrix: deleting EITHER line left the
-/// whole userspace-dp suite at 4850 collected / 0 failed. The callee arithmetic
-/// is now covered on both sides (`afxdp/worker/mod.rs` tests, one of which this
-/// branch adds), but a bound callee says nothing about production still calling
-/// it — which is the entire defect class here.
-///
-/// STRUCTURAL for the #6938 reason, unchanged: nothing drives `worker_loop`.
-///
-/// THE TICK ADJACENCY IS PART OF THE CLAIM, not decoration. Both refreshes must
-/// sit INSIDE the `WR_PUBLISH_INTERVAL_NS` block. Above it they would run every
-/// loop iteration — a per-packet-batch sum over every binding on the hot path,
-/// which is what the ~1 s cadence exists to avoid; in the per-RX-batch section
-/// ~32 KB further down they would leave the publish tick reading stale values.
-/// So the pin asserts position relative to the tick guard, not mere presence.
+/// Behavioral coverage now drives both the real spawned `worker_loop` across a
+/// `WR_PUBLISH_INTERVAL_NS` tick and `maybe_publish_worker_runtime_tick` with
+/// synthetic `BindingWorker` slices (`afxdp/worker/loop_body/publish_tick_20312_tests.rs`).
+/// Real worker-loop bringup tests (`first_policy_purge_rotation_9526_tests.rs`,
+/// `rebind_once_per_generation_15188_tests.rs`, `rx_poll_epoch_19032_tests.rs`,
+/// `publish_tick_20312_tests.rs`) run with empty `binding_plans` because
+/// `worker_loop_setup` opens real AF_XDP sockets; this pin stays as a secondary
+/// structural check that `worker_loop` still calls `maybe_publish_worker_runtime_tick`
+/// and both per-binding refreshes remain INSIDE its `WR_PUBLISH_INTERVAL_NS` block.
 #[test]
 fn worker_loop_refreshes_publish_tick_counters_6971() {
     let src = include_str!("../afxdp/worker/loop_body/mod.rs");
-    let tick = "if loop_now_ns.saturating_sub(wr_last_publish_ns) >= WR_PUBLISH_INTERVAL_NS {";
-    let cos = "refresh_worker_cos_queue_lease_runtime_counters(&mut wr_counters, &bindings);";
-    let newflow = "refresh_worker_new_flow_install_counters(&mut wr_counters, &bindings);";
+    let call = "maybe_publish_worker_runtime_tick(";
+    let tick = "if loop_now_ns.saturating_sub(*wr_last_publish_ns) >= WR_PUBLISH_INTERVAL_NS {";
+    let cos = "refresh_worker_cos_queue_lease_runtime_counters(wr_counters, bindings);";
+    let newflow = "refresh_worker_new_flow_install_counters(wr_counters, bindings);";
+
+    let loop_at = src
+        .find("pub(crate) fn worker_loop(")
+        .expect("worker_loop fn must exist (#20312)");
+    assert!(
+        src[loop_at..].contains(call),
+        "worker_loop no longer calls maybe_publish_worker_runtime_tick (#20312/#6971)"
+    );
 
     let tick_at = src.find(tick).unwrap_or_else(|| {
         panic!(
@@ -8992,17 +8996,16 @@ fn worker_loop_refreshes_publish_tick_counters_6971() {
 /// Own body, same reason as the two controls above.
 ///
 /// The plausible widening here is a shared prefix: both refreshes begin
-/// `refresh_worker_`, and they sit eleven lines apart, so a needle trimmed to
-/// that prefix would match the SIBLING and report a deleted refresh as wired.
+/// `refresh_worker_`, and they sit adjacent to each other, so a needle trimmed
+/// to that prefix would match the SIBLING and report a deleted refresh as wired.
 /// This runs each of the binder's two needles against a body containing only
 /// the other, and requires no match — then the converse, so the control cannot
 /// pass by matching nothing ever.
 #[test]
 fn publish_tick_refresh_guard_does_not_accept_its_sibling_6971() {
     const COS_ONLY: &str =
-        "refresh_worker_cos_queue_lease_runtime_counters(&mut wr_counters, &bindings);";
-    const NEWFLOW_ONLY: &str =
-        "refresh_worker_new_flow_install_counters(&mut wr_counters, &bindings);";
+        "refresh_worker_cos_queue_lease_runtime_counters(wr_counters, bindings);";
+    const NEWFLOW_ONLY: &str = "refresh_worker_new_flow_install_counters(wr_counters, bindings);";
 
     assert!(
         COS_ONLY.find(NEWFLOW_ONLY).is_none(),

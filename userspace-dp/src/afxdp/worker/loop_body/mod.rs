@@ -121,6 +121,10 @@ mod parked_close_remat_19047_tests;
 #[path = "umem_accounting_19419_tests.rs"]
 mod umem_accounting_19419_tests;
 
+#[cfg(test)]
+#[path = "publish_tick_20312_tests.rs"]
+mod publish_tick_20312_tests;
+
 // #13075 (D4-12): cold snapshot-rotation reconciliation (discriminator,
 // ancestry matchers, rematch/rebind walkers, the #6291/#6592 refresh seam,
 // #9856 export state) lives in reconcile.rs. `pub(super) use` keeps every
@@ -183,6 +187,107 @@ mod tests;
 pub(super) fn next_rx_poll_epoch(prev: u64) -> u64 {
     let next = prev.wrapping_add(1);
     if next == 0 { 1 } else { next }
+}
+
+const WR_PUBLISH_INTERVAL_NS: u64 = 1_000_000_000;
+
+/// #20312 / #6971: ~1 s worker-runtime counter publish block called from
+/// `worker_loop`. Kept `#[inline]` so production codegen is unchanged while
+/// tests can drive both the real spawned `worker_loop` and this exact publish
+/// gate with synthetic `BindingWorker` slices (whose AF_XDP sockets are not
+/// opened by unit-test bringup).
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#20312: worker_loop publish-tick state handed in by reference with zero allocation"
+)]
+fn maybe_publish_worker_runtime_tick(
+    worker_id: u32,
+    loop_now_ns: u64,
+    wr_last_publish_ns: &mut u64,
+    wr_counters: &mut crate::afxdp::worker_runtime::WorkerRuntimeCounters,
+    bindings: &[BindingWorker],
+    sessions: &SessionTable,
+    wr_prev_nat_collisions: &mut u64,
+    wr_prev_shared_displacements: &mut u64,
+    runtime_atomics: &crate::afxdp::worker_runtime::WorkerRuntimeAtomics,
+    cold_path_atomics: &crate::afxdp::cold_path_hist::WorkerColdPathAtomics,
+) -> bool {
+    if loop_now_ns.saturating_sub(*wr_last_publish_ns) >= WR_PUBLISH_INTERVAL_NS {
+        // Skip on transient clock_gettime failure (sample == 0):
+        // overwriting a previously-published nonzero value with 0
+        // would make the Prometheus counter go backwards and
+        // break `rate()` queries.
+        let sampled_cpu_ns = crate::afxdp::worker_runtime::sample_thread_cpu_ns();
+        if sampled_cpu_ns != 0 {
+            wr_counters.thread_cpu_ns = sampled_cpu_ns;
+        }
+        // #6971 / #20312: both per-binding refreshes must stay inside this
+        // ~1 s publish-tick block (covered behaviorally by
+        // `publish_tick_20312_tests` and structurally by
+        // `worker_loop_refreshes_publish_tick_counters_6971`).
+        refresh_worker_cos_queue_lease_runtime_counters(wr_counters, bindings);
+        refresh_worker_new_flow_install_counters(wr_counters, bindings);
+        wr_counters.session_table_entries = sessions.len() as u64;
+        wr_counters.max_sessions = sessions.max_sessions() as u64;
+        wr_counters.nat_reverse_key_collisions = sessions.nat_reverse_key_collisions();
+        wr_counters.nat_reverse_key_collisions_distinct_src =
+            sessions.nat_reverse_key_collisions_distinct_src();
+        // #1861: install-refusal trio from the worker's
+        // SessionTable (create_drops was write-only before).
+        wr_counters.session_create_drops = sessions.create_drops();
+        let pptp = sessions.pptp().counters();
+        wr_counters.pptp_unassociated_packets = pptp.unassociated;
+        wr_counters.pptp_expired_idle = pptp.expired_idle;
+        wr_counters.pptp_handle_collisions = pptp.handle_collisions;
+        wr_counters.pptp_allocator_collisions = pptp.allocator_collisions;
+        // #7919: (no handle, stale handle, key mismatch)
+        let (miss_nh, miss_sh, miss_km) = sessions.lookup_miss_counts();
+        wr_counters.session_lookup_miss_no_handle = miss_nh;
+        wr_counters.session_lookup_miss_stale_handle = miss_sh;
+        wr_counters.session_lookup_miss_key_mismatch = miss_km;
+        wr_counters.session_install_admission_refused = sessions.admission_refused();
+        wr_counters.session_install_partial = sessions.install_partial();
+        let gc = sessions.cumulative_pop_stats();
+        wr_counters.session_gc_scanned = gc.scanned as u64;
+        wr_counters.session_gc_dropped_gone = gc.dropped_gone as u64;
+        wr_counters.session_gc_dropped_stale = gc.dropped_stale as u64;
+        wr_counters.session_gc_re_bucketed = gc.re_bucketed as u64;
+        wr_counters.session_gc_held_standby = gc.held_standby as u64;
+        wr_counters.session_gc_reaped_stale_synced = gc.reaped_stale_synced as u64;
+        wr_counters.session_gc_healed_on_promote = gc.healed_on_promote as u64;
+        wr_counters.session_gc_aged_owner_rg_zero_active_node =
+            gc.aged_owner_rg_zero_active_node as u64;
+        wr_counters.session_gc_kept_alive_by_companion = gc.kept_alive_by_companion as u64;
+        wr_counters.session_gc_expired = gc.expired as u64;
+        // #1760 W1: durable artifact for the reverse-key-collision
+        // watch, rate-limited by the process-global 60s CAS throttle.
+        let shared_displacements = crate::afxdp::shared_ops::NAT_REVERSE_KEY_SHARED_DISPLACEMENTS
+            .load(Ordering::Relaxed);
+        if wr_counters.nat_reverse_key_collisions > *wr_prev_nat_collisions
+            || shared_displacements > *wr_prev_shared_displacements
+        {
+            if crate::afxdp::shared_ops::try_claim_nat_reverse_key_warn(loop_now_ns) {
+                eprintln!(
+                    "xpf-dp: NAT reverse-key collision detected (worker={} \
+                     local_total={} shared_total={}) — #1760 latent 1:N \
+                     reverse-path corruption; counts are displacement \
+                     events (>=1 means a real collision occurred; not a \
+                     pair census — standing collisions against an \
+                     already-unindexed session are not counted)",
+                    worker_id, wr_counters.nat_reverse_key_collisions, shared_displacements,
+                );
+                *wr_prev_nat_collisions = wr_counters.nat_reverse_key_collisions;
+                *wr_prev_shared_displacements = shared_displacements;
+            }
+        }
+        runtime_atomics.publish(wr_counters, loop_now_ns);
+        crate::dpi::worker::publish_worker_stats(worker_id, &sessions.dpi.stats);
+        reconcile::publish_worker_cold_path_counters(bindings, cold_path_atomics);
+        *wr_last_publish_ns = loop_now_ns;
+        return true;
+    }
+    false
 }
 
 pub(crate) fn worker_loop(
@@ -494,9 +599,7 @@ pub(crate) fn worker_loop(
     let mut pending_neigh_timer = PendingNeighTimer::new();
     // #869: worker-runtime telemetry.  Local counters, published to
     // `runtime_atomics` on the ~1s cadence below.
-    use crate::afxdp::worker_runtime::{
-        WorkerRuntimeCounters, WorkerRuntimeState, sample_thread_cpu_ns,
-    };
+    use crate::afxdp::worker_runtime::{WorkerRuntimeCounters, WorkerRuntimeState};
     let mut wr_counters = WorkerRuntimeCounters::default();
     let mut wr_state = WorkerRuntimeState::IdleBlock;
     let mut wr_last_loop_ns = monotonic_nanos();
@@ -525,7 +628,6 @@ pub(crate) fn worker_loop(
     // workers observe the same increment.
     let mut wr_prev_nat_collisions: u64 = 0;
     let mut wr_prev_shared_displacements: u64 = 0;
-    const WR_PUBLISH_INTERVAL_NS: u64 = 1_000_000_000;
     // Expiry closes that could not obtain the tuple gate remain outside the
     // session delta ring. This preserves the all-close guarantee for overflow
     // entries without competing with the ring's bounded capacity.
@@ -612,104 +714,18 @@ pub(crate) fn worker_loop(
                 &mut last_debug_state_check_ns,
                 loop_now_ns,
             );
-            if loop_now_ns.saturating_sub(wr_last_publish_ns) >= WR_PUBLISH_INTERVAL_NS {
-                // Skip on transient clock_gettime failure (sample == 0):
-                // overwriting a previously-published nonzero value with 0
-                // would make the Prometheus counter go backwards and
-                // break `rate()` queries.
-                let sampled_cpu_ns = sample_thread_cpu_ns();
-                if sampled_cpu_ns != 0 {
-                    wr_counters.thread_cpu_ns = sampled_cpu_ns;
-                }
-                refresh_worker_cos_queue_lease_runtime_counters(&mut wr_counters, &bindings);
-                // #4800: per-worker transit new-flow install count.
-                //
-                // REACHABILITY-BOUND SINCE #6971, structurally. Nothing drives
-                // `worker_loop` in any test, so deleting THIS LINE used to leave
-                // the whole suite green while the wire field pinned at 0 and both
-                // #4800 cross-worker analyzer gates (`active_workers < 3`,
-                // `max_worker_share > 0.60`) silently stopped discriminating. The
-                // `refresh_worker_cos_queue_lease_*` call above it had the same
-                // gap. Both are now pinned by
-                // `worker_loop_refreshes_publish_tick_counters_6971`
-                // (server/tests.rs), which also asserts they sit INSIDE this
-                // publish-tick block rather than merely existing — a source pin,
-                // because `worker_loop` takes five heavyweight parameters and is
-                // spawned only from coordinator bringup against real AF_XDP
-                // sockets, so no test can drive it and inventing a seam would
-                // just move the unbound boundary up one level.
-                refresh_worker_new_flow_install_counters(&mut wr_counters, &bindings);
-                wr_counters.session_table_entries = sessions.len() as u64;
-                wr_counters.max_sessions = sessions.max_sessions() as u64;
-                wr_counters.nat_reverse_key_collisions = sessions.nat_reverse_key_collisions();
-                wr_counters.nat_reverse_key_collisions_distinct_src =
-                    sessions.nat_reverse_key_collisions_distinct_src();
-                // #1861: install-refusal trio from the worker's
-                // SessionTable (create_drops was write-only before).
-                wr_counters.session_create_drops = sessions.create_drops();
-                let pptp = sessions.pptp().counters();
-                wr_counters.pptp_unassociated_packets = pptp.unassociated;
-                wr_counters.pptp_expired_idle = pptp.expired_idle;
-                wr_counters.pptp_handle_collisions = pptp.handle_collisions;
-                wr_counters.pptp_allocator_collisions = pptp.allocator_collisions;
-                // #7919: (no handle, stale handle, key mismatch)
-                let (miss_nh, miss_sh, miss_km) = sessions.lookup_miss_counts();
-                wr_counters.session_lookup_miss_no_handle = miss_nh;
-                wr_counters.session_lookup_miss_stale_handle = miss_sh;
-                wr_counters.session_lookup_miss_key_mismatch = miss_km;
-                wr_counters.session_install_admission_refused = sessions.admission_refused();
-                wr_counters.session_install_partial = sessions.install_partial();
-                let gc = sessions.cumulative_pop_stats();
-                wr_counters.session_gc_scanned = gc.scanned as u64;
-                wr_counters.session_gc_dropped_gone = gc.dropped_gone as u64;
-                wr_counters.session_gc_dropped_stale = gc.dropped_stale as u64;
-                wr_counters.session_gc_re_bucketed = gc.re_bucketed as u64;
-                wr_counters.session_gc_held_standby = gc.held_standby as u64;
-                wr_counters.session_gc_reaped_stale_synced = gc.reaped_stale_synced as u64;
-                wr_counters.session_gc_healed_on_promote = gc.healed_on_promote as u64;
-                wr_counters.session_gc_aged_owner_rg_zero_active_node =
-                    gc.aged_owner_rg_zero_active_node as u64;
-                wr_counters.session_gc_kept_alive_by_companion = gc.kept_alive_by_companion as u64;
-                wr_counters.session_gc_expired = gc.expired as u64;
-                // #1760 W1: durable artifact for the reverse-key-collision
-                // watch. The in-process counters reset on every restart
-                // and the lab has no long-term Prometheus store, so a
-                // collision that happened before a redeploy would be
-                // unobservable without a journald line. Rate-limited by
-                // the process-global 60s CAS throttle; honest-semantics
-                // text per docs/research/1760-reverse-key-v2/plan.md §2.3.
-                let shared_displacements =
-                    crate::afxdp::shared_ops::NAT_REVERSE_KEY_SHARED_DISPLACEMENTS
-                        .load(Ordering::Relaxed);
-                if wr_counters.nat_reverse_key_collisions > wr_prev_nat_collisions
-                    || shared_displacements > wr_prev_shared_displacements
-                {
-                    // Only consume the pending increment when the warn was
-                    // actually emitted: a throttled increment keeps the
-                    // prevs unchanged and retries on later publish ticks,
-                    // so a burst inside one 60s window (or during the
-                    // first window after start, when the CAS slot is
-                    // still warming) still produces its journald line
-                    // instead of being silently swallowed.
-                    if crate::afxdp::shared_ops::try_claim_nat_reverse_key_warn(loop_now_ns) {
-                        eprintln!(
-                            "xpf-dp: NAT reverse-key collision detected (worker={} \
-                             local_total={} shared_total={}) — #1760 latent 1:N \
-                             reverse-path corruption; counts are displacement \
-                             events (>=1 means a real collision occurred; not a \
-                             pair census — standing collisions against an \
-                             already-unindexed session are not counted)",
-                            worker_id, wr_counters.nat_reverse_key_collisions, shared_displacements,
-                        );
-                        wr_prev_nat_collisions = wr_counters.nat_reverse_key_collisions;
-                        wr_prev_shared_displacements = shared_displacements;
-                    }
-                }
-                runtime_atomics.publish(&wr_counters, loop_now_ns);
-                crate::dpi::worker::publish_worker_stats(worker_id, &sessions.dpi.stats);
-                reconcile::publish_worker_cold_path_counters(&bindings, &cold_path_atomics);
-                wr_last_publish_ns = loop_now_ns;
-            }
+            maybe_publish_worker_runtime_tick(
+                worker_id,
+                loop_now_ns,
+                &mut wr_last_publish_ns,
+                &mut wr_counters,
+                &bindings,
+                &sessions,
+                &mut wr_prev_nat_collisions,
+                &mut wr_prev_shared_displacements,
+                &runtime_atomics,
+                &cold_path_atomics,
+            );
         }
         let loop_now_secs = loop_now_ns / 1_000_000_000;
         let mut rebuild_cos_fast_interfaces = false;
