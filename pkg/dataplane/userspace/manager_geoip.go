@@ -1,6 +1,8 @@
 package userspace
 
 import (
+	"errors"
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -11,6 +13,12 @@ const (
 	geoIPRetryBaseBackoff = 2 * time.Second
 	geoIPRetryMaxBackoff  = 30 * time.Second
 )
+
+// geoIPControlRequestCap caps a serialized update_geoip request before it can
+// replace m.lastGeoIP (#19986). Production keeps this equal to
+// MaxControlRequestBytes; unit tests in package userspace may temporarily
+// lower it to exercise the over-cap path without allocating a 64 MiB table.
+var geoIPControlRequestCap = MaxControlRequestBytes
 
 // GeoIPSnapshotFromTable converts a pkg/geoip TableSnapshot into the
 // userspace-dp wire DTO.
@@ -139,6 +147,40 @@ func (m *Manager) resetGeoIPHelperAckLocked() {
 	m.geoIPSyncPending = m.lastGeoIP != nil
 }
 
+// preflightGeoIPUpdateSize validates that wire serializes within the
+// control-socket request cap BEFORE UpdateGeoIP replaces m.lastGeoIP (#19986).
+// Retaining an oversized table would attach it to every subsequent full
+// snapshot and fail unrelated config commits pre-dial (which cannot retain
+// the prior classifier plan and disables userspace ctrl).
+func preflightGeoIPUpdateSize(wire *GeoIPTableSnapshot) error {
+	req := ControlRequest{
+		Type:  "update_geoip",
+		GeoIP: wire,
+	}
+	body, err := marshalControlRequest(&req)
+	if err != nil {
+		return &knownUnsentError{
+			msg:   err.Error(),
+			cause: errors.Join(errControlRequestEncode, err),
+		}
+	}
+	capBytes := geoIPControlRequestCap
+	if capBytes <= 0 || capBytes > MaxControlRequestBytes {
+		capBytes = MaxControlRequestBytes
+	}
+	if len(body) > capBytes {
+		return &knownUnsentError{
+			msg: fmt.Sprintf(
+				"userspace control request %q is %d bytes, exceeding the dataplane "+
+					"control-socket limit of %d bytes; refusing oversized GeoIP table "+
+					"and retaining the previously active GeoIP table",
+				req.Type, len(body), capBytes),
+			cause: errControlRequestTooLarge,
+		}
+	}
+	return nil
+}
+
 // UpdateGeoIP atomically pushes a newly compiled GeoIP table to the running
 // Rust helper via the `update_geoip` control verb (zero locks, zero packet
 // drops, zero session resets). Retains the table on m.lastGeoIP so subsequent
@@ -149,12 +191,28 @@ func (m *Manager) UpdateGeoIP(src *geoip.TableSnapshot) error {
 	if wire == nil {
 		wire = &GeoIPTableSnapshot{}
 	}
+	// #19986: preflight the encoded size off-lock before replacing m.lastGeoIP
+	// so an over-cap table never poisons subsequent full snapshots.
+	if err := preflightGeoIPUpdateSize(wire); err != nil {
+		slog.Warn("userspace: rejecting oversized geoip table update; retaining previous table",
+			"generation", wire.Generation, "err", err)
+		return err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	// #19715: reject out-of-order stale generations so an older concurrent
 	// reload can never overwrite or resurrect a newer GeoIP table.
 	if wire.Generation != 0 && wire.Generation < m.geoIPDesiredGen {
 		return nil
+	}
+	prevGeoIP := m.lastGeoIP
+	prevDesiredGen := m.geoIPDesiredGen
+	prevSyncPending := m.geoIPSyncPending
+	prevRetryAttempts := m.geoIPRetryAttempts
+	prevNextRetryAt := m.geoIPNextRetryAt
+	var prevDigest string
+	if m.lastSnapshot != nil {
+		prevDigest = m.lastSnapshot.ContentDigest
 	}
 	m.lastGeoIP = wire
 	m.geoIPDesiredGen = wire.Generation
@@ -174,6 +232,19 @@ func (m *Manager) UpdateGeoIP(src *geoip.TableSnapshot) error {
 		GeoIP: wire,
 	}
 	if err := m.requestLocked(req, &status); err != nil {
+		if errors.Is(err, errControlRequestTooLarge) || errors.Is(err, errControlRequestEncode) {
+			m.lastGeoIP = prevGeoIP
+			m.geoIPDesiredGen = prevDesiredGen
+			m.geoIPSyncPending = prevSyncPending
+			m.geoIPRetryAttempts = prevRetryAttempts
+			m.geoIPNextRetryAt = prevNextRetryAt
+			if m.lastSnapshot != nil {
+				m.lastSnapshot.ContentDigest = prevDigest
+			}
+			slog.Warn("userspace: restored previous geoip table after deterministic send refusal",
+				"generation", wire.Generation, "err", err)
+			return err
+		}
 		m.geoIPRetryAttempts = 1
 		m.geoIPNextRetryAt = m.geoIPNow().Add(geoIPRetryDelay(m.geoIPRetryAttempts))
 		slog.Debug("userspace: failed to push geoip table update", "err", err)
