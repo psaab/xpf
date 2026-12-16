@@ -12,27 +12,76 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-SRC_EVIDENCE="$REPO_ROOT/docs/pr/line-rate-investigation/step1-evidence"
-DST_EVIDENCE="$REPO_ROOT/docs/pr/816-step1-rerun/evidence"
+CAPTURE_SCRIPT="${CAPTURE_SCRIPT:-$SCRIPT_DIR/step1-capture.sh}"
+SRC_EVIDENCE="${SRC_EVIDENCE:-$REPO_ROOT/docs/pr/line-rate-investigation/step1-evidence}"
+DST_EVIDENCE="${DST_EVIDENCE:-$REPO_ROOT/docs/pr/816-step1-rerun/evidence}"
+MAX_RETRIES="${MAX_RETRIES:-2}"
 
 log() { echo "[$(date +%H:%M:%S)] $*" >&2; }
+
+verdict_marker() {
+    local vf="$1"
+    [[ -f "$vf" ]] || return 1
+    if grep -Eq '^HALT\b' "$vf"; then
+        echo "HALT"
+        return 0
+    fi
+    if grep -Eq '^SUSPECT\b' "$vf"; then
+        echo "SUSPECT"
+        return 0
+    fi
+    return 1
+}
 
 run_cell() {
     local port="$1"
     local dir="$2"
     local cos="$3"
     local dest_dir="$4"
+    local src_dir="$SRC_EVIDENCE/$cos/p${port}-${dir}"
+    local attempts=$((MAX_RETRIES + 1))
+    local attempt=1 rc=0 marker=""
 
-    log "CAPTURE p${port}-${dir}-${cos} -> ${dest_dir}"
-    rm -rf "$SRC_EVIDENCE/$cos/p${port}-${dir}"
-    mkdir -p "$(dirname "$dest_dir")"
-    if ! bash "$SCRIPT_DIR/step1-capture.sh" "$port" "$dir" "$cos" 2>&1 | tail -40; then
-        log "FAIL cell $port/$dir/$cos — copying partial output"
+    while (( attempt <= attempts )); do
+        log "CAPTURE p${port}-${dir}-${cos} (attempt ${attempt}/${attempts}) -> ${dest_dir}"
+        rm -rf "$src_dir"
+        rc=0
+        bash "$CAPTURE_SCRIPT" "$port" "$dir" "$cos" 2>&1 | tail -40 || rc=${PIPESTATUS[0]}
+        marker="$(verdict_marker "$src_dir/verdict.txt" || true)"
+
+        # HALT (rc=3 or HALT verdict marker) is a hard-stop per plan §6:
+        # never retry and never copy invalid artifacts into the evidence pool.
+        if [[ "$rc" -eq 3 || "$marker" == "HALT" ]]; then
+            log "HALT cell $port/$dir/$cos (rc=$rc) — stopping orchestration without copying"
+            rm -rf "$dest_dir"
+            exit 3
+        fi
+
+        if [[ "$rc" -eq 0 && -z "$marker" ]]; then
+            rm -rf "$dest_dir"
+            mkdir -p "$dest_dir"
+            if [[ -d "$src_dir" ]]; then
+                cp -a "$src_dir/." "$dest_dir/"
+            fi
+            return 0
+        fi
+
+        log "SUSPECT/FAIL cell $port/$dir/$cos (attempt ${attempt}/${attempts}, rc=$rc, marker=${marker:-none})"
+        attempt=$((attempt + 1))
+    done
+
+    # All retries exhausted: exclude from the active baseline/matrix pool and
+    # preserve a quarantined copy under suspect/ for postmortem inspection.
+    log "EXCLUDED cell $port/$dir/$cos after ${attempts} attempt(s) — not copying into ${dest_dir}"
+    rm -rf "$dest_dir"
+    if [[ -d "$src_dir" ]]; then
+        local rel="${dest_dir#"$DST_EVIDENCE"/}"
+        local qdir="$DST_EVIDENCE/suspect/$rel"
+        rm -rf "$qdir"
+        mkdir -p "$qdir"
+        cp -a "$src_dir/." "$qdir/"
     fi
-    mkdir -p "$dest_dir"
-    if [[ -d "$SRC_EVIDENCE/$cos/p${port}-${dir}" ]]; then
-        cp -a "$SRC_EVIDENCE/$cos/p${port}-${dir}/." "$dest_dir/"
-    fi
+    return 0
 }
 
 # --- baseline pools (3 × 5 = 15 runs) ---

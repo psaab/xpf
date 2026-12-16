@@ -13,7 +13,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-EVIDENCE="$REPO_ROOT/docs/pr/line-rate-investigation/step1-evidence"
+EVIDENCE="${EVIDENCE:-$REPO_ROOT/docs/pr/line-rate-investigation/step1-evidence}"
 # #13070 (D10-15): Verdict D's per-port shaper cap comes from the shared
 # CoS schedule library (pinned to cos-iperf-config.set) instead of a
 # classify-local table.
@@ -42,6 +42,12 @@ classify_cell() {
 	local mpstat="$dir/mpstat.txt"
 	local ping_s="$dir/ping-small.txt"
 	local ping_l="$dir/ping-large.txt"
+
+	# Honor capture-level SUSPECT / HALT markers (#20509): never overwrite
+	# an invalidated capture with a measured A/B/C/D or SKIP verdict.
+	if [[ -f "$dir/verdict.txt" ]] && grep -Eq '^(SUSPECT|HALT)\b' "$dir/verdict.txt"; then
+		return 0
+	fi
 
 	if [[ ! -f "$iperf" ]]; then
 		echo "p${port}-${cdir}-${cos}: SKIP no-data" > "$dir/verdict.txt"

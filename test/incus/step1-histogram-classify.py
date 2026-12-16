@@ -451,6 +451,20 @@ def classify_cell(
     }
 
 
+def capture_verdict_marker(run_dir: Path) -> str | None:
+    """Return the first line of verdict.txt if capture marked it SUSPECT or HALT (#20509)."""
+    vf = run_dir / "verdict.txt"
+    if not vf.is_file():
+        return None
+    text = vf.read_text(encoding="utf-8", errors="replace").strip()
+    if not text:
+        return None
+    first = text.splitlines()[0].strip()
+    if first.startswith("SUSPECT") or first.startswith("HALT"):
+        return first
+    return None
+
+
 def gather_baseline(evidence_root: Path, pool: str) -> list[dict]:
     """Baseline pool: concatenate 12 blocks × 5 runs = 60 blocks per pool."""
     pool_dir = evidence_root / "baseline" / pool
@@ -459,6 +473,13 @@ def gather_baseline(evidence_root: Path, pool: str) -> list[dict]:
     all_blocks = []
     for run_dir in sorted(pool_dir.iterdir()):
         if not run_dir.is_dir():
+            continue
+        marker = capture_verdict_marker(run_dir)
+        if marker is not None:
+            print(
+                f"WARN: baseline {run_dir} excluded due to capture verdict ({marker})",
+                file=sys.stderr,
+            )
             continue
         try:
             snaps = load_snapshots(run_dir)
@@ -530,6 +551,63 @@ def main() -> int:
         if not cell_dir.is_dir():
             print(f"ERROR: cell dir missing {cell_dir}", file=sys.stderr)
             failed_cells.append(rel_dir)
+            continue
+        marker = capture_verdict_marker(cell_dir)
+        if marker is not None:
+            print(
+                f"WARN: cell {rel_dir} marked invalid by capture ({marker}); excluding from classification",
+                file=sys.stderr,
+            )
+            if args.only_cell is not None:
+                failed_cells.append(rel_dir)
+                continue
+            suspect_result = {
+                "cell": rel_dir,
+                "pool": pool,
+                "python_version": sys.version.split()[0],
+                "scipy_version": scipy.__version__,
+                "numpy_version": np.__version__,
+                "seed": SEED,
+                "n_resamples": N_RESAMPLES,
+                "B_cell": 0,
+                "B_base": len(baselines.get(pool, [])),
+                "mde_sigma_80pct": 0.79,
+                "suspect": True,
+                "suspect_reason": marker,
+                "invariants": {"capture_verdict": "FAIL"},
+                "channels": {
+                    "D1": {"p": None, "fire": False, "stat_obs": None},
+                    "D2": {"p": None, "fire": False, "stat_obs": None},
+                },
+                "exploratory": {
+                    "bucket_14_15_mass_fraction": None,
+                    "out_of_family_bucket_10_13_max": None,
+                    "bucket_mode_index": None,
+                },
+            }
+            with (cell_dir / "perm-test-results.json").open("w") as f:
+                json.dump(suspect_result, f, indent=2, default=str)
+            summary_rows.append(
+                {
+                    "cell": rel_dir,
+                    "pool": pool,
+                    "suspect": True,
+                    "suspect_reason": marker,
+                    "i11_pass": False,
+                    "i12_pass": False,
+                    "i13_pass": False,
+                    "verdict_abcd": marker,
+                    "p_D1": "",
+                    "stat_D1": "",
+                    "D1_fire": False,
+                    "p_D2": "",
+                    "stat_D2": "",
+                    "D2_fire": False,
+                    "b14_15": "",
+                    "oof_10_13_max": "",
+                    "mode_bucket": "",
+                }
+            )
             continue
         try:
             snaps = load_snapshots(cell_dir)
