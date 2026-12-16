@@ -74,7 +74,7 @@ func NewGeoIPSnapshotFromTable(snap *geoip.TableSnapshot) *GeoIPSnapshot {
 			cc, foundCC := lookupCountryLPM(c6, addr)
 			asn, foundASN := lookupASNLPM(a6, addr)
 			if !foundCC || !foundASN {
-				if v4, hasV4 := transitionV4Addr(addr); hasV4 {
+				if v4, hasV4 := geoip.TransitionV4Addr(addr); hasV4 {
 					if !foundCC {
 						cc, foundCC = lookupCountryLPM(c4, v4)
 					}
@@ -213,34 +213,6 @@ func lookupASNLPM(entries []geoASNEntry, addr netip.Addr) (uint32, bool) {
 		}
 	}
 	return 0, false
-}
-
-// transitionV4Addr extracts an embedded IPv4 address from IPv6 transition
-// ranges mirrored from userspace-dp/src/geoip/mod.rs:426-442:
-//   - 2002::/16 (6to4): bytes 2..6
-//   - 2001::/32 (Teredo): bytes 4..8
-//   - ::ffff:0:0/96 (IPv4-mapped): bytes 12..16
-//   - ::/96 (IPv4-compatible, non-zero): bytes 12..16
-func transitionV4Addr(addr netip.Addr) (netip.Addr, bool) {
-	if !addr.Is6() {
-		return netip.Addr{}, false
-	}
-	a := addr.As16()
-	if a[0] == 0x20 && a[1] == 0x02 {
-		return netip.AddrFrom4([4]byte{a[2], a[3], a[4], a[5]}), true
-	}
-	if a[0] == 0x20 && a[1] == 0x01 && a[2] == 0 && a[3] == 0 {
-		return netip.AddrFrom4([4]byte{a[4], a[5], a[6], a[7]}), true
-	}
-	if a[0]|a[1]|a[2]|a[3]|a[4]|a[5]|a[6]|a[7]|a[8]|a[9] == 0 {
-		if a[10] == 0xff && a[11] == 0xff {
-			return netip.AddrFrom4([4]byte{a[12], a[13], a[14], a[15]}), true
-		}
-		if a[10] == 0 && a[11] == 0 && (a[12]|a[13]|a[14]|a[15]) != 0 {
-			return netip.AddrFrom4([4]byte{a[12], a[13], a[14], a[15]}), true
-		}
-	}
-	return netip.Addr{}, false
 }
 
 // netIPToGeoAddr converts ip into a netip.Addr and reports whether it should

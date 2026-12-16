@@ -1111,32 +1111,15 @@ func (m *Manager) Status() Status {
 }
 
 // Lookup queries the currently loaded databases for ip (used by CLI
-// `show services geoip lookup <ip>`).
+// `show services geoip lookup <ip>`), matching LookupView and dataplane
+// transition-address fallback semantics (#20274).
 func (m *Manager) Lookup(ip netip.Addr) LookupResult {
 	m.mu.RLock()
 	cDB := m.country
 	aDB := m.asn
 	m.mu.RUnlock()
 
-	res := LookupResult{IP: ip}
-	if cDB != nil {
-		cc, pfx := cDB.LookupCountry(ip)
-		if cc != CountryUnknown {
-			res.Country = cc
-			res.CountryNet = pfx
-			res.FoundCountry = true
-		}
-	}
-	if aDB != nil {
-		asn, org, pfx := aDB.LookupASN(ip)
-		if asn != 0 {
-			res.ASN = asn
-			res.ASOrg = org
-			res.ASNNet = pfx
-			res.FoundASN = true
-		}
-	}
-	return res
+	return lookupDBsWithTransitionFallback(cDB, aDB, ip)
 }
 
 func (m *Manager) recordError(err error) {
