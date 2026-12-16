@@ -1029,8 +1029,8 @@ func (p *CapturePipeline) submitAdmitted(admitted []AdjudicatedFrame, pending []
 	p.mu.Unlock()
 	var transportCancelIDs []uint64
 	var cancelItems []*pendingReinject
-	for start := 0; start < len(admitted); start += reinjectMaxFrames {
-		end := min(start+reinjectMaxFrames, len(admitted))
+	for start, end := 0, 0; start < len(admitted); start = end {
+		end = nextReinjectSubmitChunkEnd(admitted, start)
 		responses, submitErr := p.submitter.SubmitAdjudicated(admitted[start:end])
 		if submitErr != nil {
 			for _, item := range pending[start:end] {

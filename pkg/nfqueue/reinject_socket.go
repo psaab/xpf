@@ -411,15 +411,14 @@ func (s *SocketReinjectSubmitter) SubmitAdjudicated(frames []AdjudicatedFrame) (
 	if len(frames) > reinjectMaxFrames {
 		return nil, fmt.Errorf("nfqueue: reinject batch %d exceeds cap %d", len(frames), reinjectMaxFrames)
 	}
+	payload, err := encodeSubmitBatch(frames)
+	if err != nil {
+		return nil, err
+	}
 	s.submitMu.Lock()
 	if err := s.ensureSubmitLocked(); err != nil {
 		s.submitMu.Unlock()
 		return nil, fmt.Errorf("nfqueue: connect reinject submit: %w", err)
-	}
-	payload, err := encodeSubmitBatch(frames)
-	if err != nil {
-		s.submitMu.Unlock()
-		return nil, err
 	}
 	admitPayload, err := s.roundTripLocked(s.submit, reinjectMsgSubmitBatch, payload)
 	if err != nil {
@@ -1210,6 +1209,9 @@ func encodeSubmitBatch(frames []AdjudicatedFrame) ([]byte, error) {
 		out = append(out, item.Frame.PMechPolicyIdentity[:]...)
 		putU64(&out, item.DeadlineMonoNS)
 		out = append(out, item.DeadlineClockID)
+	}
+	if len(out)+1 > reinjectMaxMessage {
+		return nil, errors.New("nfqueue: reinject message exceeds cap")
 	}
 	return out, nil
 }
