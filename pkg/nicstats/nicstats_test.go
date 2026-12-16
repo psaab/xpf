@@ -133,3 +133,108 @@ func TestReadGracefulNoOpOnVirtualOrAbsent(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeStatsKernelDriverNames20060(t *testing.T) {
+	tests := []struct {
+		name   string
+		driver string
+		names  []string
+		values []uint64
+		want   HWDrops
+	}{
+		{
+			name:   "ice upstream linux ethtool names with .nic suffix",
+			driver: "ice",
+			names: []string{
+				"rx_packets", "rx_bytes", "rx_dropped", "rx_discards",
+				"rx_alloc_fail", "rx_buf_failed", "rx_page_failed",
+				"rx_dropped.nic", "rx_crc_errors.nic", "tx_dropped_link_down.nic",
+				"tx_errors.nic",
+			},
+			values: []uint64{
+				100000, 999999, 5, 6,
+				17, 3, 2,
+				41, 13, 9,
+				1,
+			},
+			want: HWDrops{
+				Driver:        "ice",
+				Supported:     true,
+				RxOutOfBuffer: 17, // rx_alloc_fail (no double-count with rx_buf_failed)
+				RxDiscardsPhy: 41, // rx_dropped.nic (PF counter, no double-count with rx_discards/rx_dropped)
+				RxCRCErrors:   13, // rx_crc_errors.nic
+				TxDropped:     9,  // tx_dropped_link_down.nic
+			},
+		},
+		{
+			name:   "i40e upstream linux port.rx_discards",
+			driver: "i40e",
+			names: []string{
+				"rx_packets", "rx_alloc_fail", "rx_buf_failed", "rx_missed_errors",
+				"port.rx_discards", "port.rx_crc_errors", "port.tx_dropped_link_down",
+			},
+			values: []uint64{
+				50000, 12, 4, 23,
+				77, 8, 19,
+			},
+			want: HWDrops{
+				Driver:         "i40e",
+				Supported:      true,
+				RxOutOfBuffer:  12,
+				RxDiscardsPhy:  77, // port.rx_discards
+				RxMissedErrors: 23,
+				RxCRCErrors:    8,
+				TxDropped:      19,
+			},
+		},
+		{
+			name:   "virtio_net upstream linux rxN_drops and txN_hw_drops",
+			driver: "virtio_net",
+			names: []string{
+				"rx0_packets", "rx0_bytes", "rx0_drops", "rx0_xdp_drops", "rx0_hw_drop_overruns",
+				"rx1_packets", "rx1_bytes", "rx1_drops", "rx1_xdp_drops", "rx1_hw_drop_overruns",
+				"tx0_packets", "tx0_bytes", "tx0_hw_drops", "tx0_xdp_tx_drops",
+				"tx1_packets", "tx1_bytes", "tx1_hw_drops",
+			},
+			values: []uint64{
+				1000, 64000, 14, 999, 2,
+				2000, 128000, 26, 888, 3,
+				3000, 192000, 5, 777,
+				4000, 256000, 7,
+			},
+			want: HWDrops{
+				Driver:        "virtio_net",
+				Supported:     true,
+				RxOutOfBuffer: 40, // rx0_drops + rx1_drops (excludes rx*_xdp_drops)
+				RxDiscardsPhy: 5,  // rx0_hw_drop_overruns + rx1_hw_drop_overruns
+				TxDropped:     12, // tx0_hw_drops + tx1_hw_drops (excludes tx*_xdp_tx_drops)
+			},
+		},
+		{
+			name:   "ena upstream linux queue_N_rx_page_alloc_fail and skb_alloc_fail",
+			driver: "ena",
+			names: []string{
+				"queue_0_rx_cnt", "queue_0_rx_empty_rx_ring", "queue_0_rx_page_alloc_fail", "queue_0_rx_skb_alloc_fail",
+				"queue_1_rx_cnt", "queue_1_rx_empty_rx_ring", "queue_1_rx_page_alloc_fail", "queue_1_rx_skb_alloc_fail",
+			},
+			values: []uint64{
+				10000, 31, 4, 1,
+				20000, 19, 2, 3,
+			},
+			want: HWDrops{
+				Driver:        "ena",
+				Supported:     true,
+				RxOutOfBuffer: 10, // page_alloc_fail (4+2) + skb_alloc_fail (1+3), not shadowed by empty_rx_ring
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := NormalizeStats(tc.driver, tc.names, tc.values)
+			if got != tc.want {
+				t.Fatalf("NormalizeStats(%s) = %+v, want %+v", tc.driver, got, tc.want)
+			}
+		})
+	}
+}

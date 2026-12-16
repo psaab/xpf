@@ -111,21 +111,29 @@ func resolveDropIndices(driver string, names []string) *resolvedIndices {
 		r.txDropped = pickFirst("tx_discards_phy", "tx_dropped")
 
 	case "ice":
-		r.rxOutOfBuffer = pickFirst("rx_buf_alloc_fail", "rx_alloc_fail", "rx_out_of_buffer")
-		r.rxDiscardsPhy = pickFirst("rx_discards", "rx_discards_phy")
+		// Linux ice_ethtool.c exports VSI counters (rx_alloc_fail, rx_buf_failed,
+		// rx_discards, rx_dropped) alongside PF hardware counters suffixed with
+		// ".nic" (rx_dropped.nic, rx_crc_errors.nic, tx_dropped_link_down.nic).
+		// Prefer PF ".nic" counters where present so PF and VSI counters are
+		// never double-counted (#20060).
+		r.rxOutOfBuffer = pickFirst("rx_alloc_fail", "rx_buf_failed", "rx_buf_alloc_fail", "rx_out_of_buffer")
+		r.rxDiscardsPhy = pickFirst("rx_dropped.nic", "rx_discards", "rx_dropped", "rx_discards_phy")
 		r.rxMissedErrors = pickFirst("rx_missed_errors")
-		r.rxCRCErrors = pickFirst("rx_crc_errors")
-		r.txDropped = pickFirst("tx_dropped_link_down", "tx_dropped")
+		r.rxCRCErrors = pickFirst("rx_crc_errors.nic", "rx_crc_errors")
+		r.txDropped = pickFirst("tx_dropped_link_down.nic", "tx_dropped_link_down", "tx_discards", "tx_dropped")
 
 	case "i40e":
-		r.rxOutOfBuffer = pickFirst("rx_alloc_fail", "rx_buff_failed", "rx_out_of_buffer")
-		r.rxDiscardsPhy = pickFirst("port.rx_dropped", "rx_discards", "rx_discards_phy")
+		// Linux i40e_ethtool.c exports port.rx_discards (not port.rx_dropped),
+		// port.rx_crc_errors, port.tx_dropped_link_down, rx_missed_errors, and
+		// rx_alloc_fail/rx_buf_failed (#20060).
+		r.rxOutOfBuffer = pickFirst("rx_alloc_fail", "rx_buf_failed", "rx_buff_failed", "rx_out_of_buffer")
+		r.rxDiscardsPhy = pickFirst("port.rx_discards", "rx_discards", "port.rx_dropped", "rx_discards_phy")
 		r.rxMissedErrors = pickFirst("rx_missed_errors")
 		r.rxCRCErrors = pickFirst("port.rx_crc_errors", "rx_crc_errors")
-		r.txDropped = pickFirst("port.tx_dropped_link_down", "tx_dropped")
+		r.txDropped = pickFirst("port.tx_dropped_link_down", "tx_dropped_link_down", "tx_discards", "tx_dropped")
 
 	case "ixgbe":
-		r.rxOutOfBuffer = pickFirst("alloc_rx_buff_failed", "rx_out_of_buffer")
+		r.rxOutOfBuffer = pickFirst("alloc_rx_buff_failed", "rx_no_buffer_count", "rx_out_of_buffer")
 		r.rxDiscardsPhy = pickFirst("rx_discards_phy")
 		r.rxMissedErrors = pickFirst("rx_missed_errors")
 		r.rxCRCErrors = pickFirst("rx_crc_errors")
@@ -136,6 +144,18 @@ func resolveDropIndices(driver string, names []string) *resolvedIndices {
 		if len(r.rxOutOfBuffer) == 0 {
 			r.rxOutOfBuffer = matchPerQueue("queue_", "_rx_drops")
 		}
+		if len(r.rxOutOfBuffer) == 0 {
+			// Upstream Linux ena_ethtool.c exports queue_N_rx_page_alloc_fail
+			// and queue_N_rx_skb_alloc_fail alongside queue_N_rx_empty_rx_ring;
+			// prefer the actual RX allocation-failure counters so they are not
+			// shadowed by empty_rx_ring (#20060).
+			allocFail := matchPerQueue("queue_", "_rx_page_alloc_fail")
+			allocFail = append(allocFail, matchPerQueue("queue_", "_rx_skb_alloc_fail")...)
+			r.rxOutOfBuffer = allocFail
+		}
+		if len(r.rxOutOfBuffer) == 0 {
+			r.rxOutOfBuffer = matchPerQueue("queue_", "_rx_empty_rx_ring")
+		}
 		r.rxDiscardsPhy = pickFirst("rx_discards_phy")
 		r.rxMissedErrors = pickFirst("rx_missed_errors")
 		r.rxCRCErrors = pickFirst("rx_crc_errors")
@@ -145,8 +165,27 @@ func resolveDropIndices(driver string, names []string) *resolvedIndices {
 		}
 
 	case "virtio_net":
-		r.rxOutOfBuffer = matchPerQueue("rx_queue_", "_drops")
-		r.txDropped = matchPerQueue("tx_queue_", "_drops")
+		// Linux virtio_net.c formats per-queue stats as rx%u_%s / tx%u_%s
+		// (e.g. rx0_drops, tx0_drops) and hardware queue stats as
+		// rx%u_hw_drop_overruns / tx%u_hw_drops / tx%u_hw_drop_malformed; keep
+		// legacy rx_queue_%u_drops as fallback without matching rx%u_xdp_drops
+		// (#20060).
+		r.rxOutOfBuffer = matchPerQueue("rx", "_drops")
+		if len(r.rxOutOfBuffer) == 0 {
+			r.rxOutOfBuffer = matchPerQueue("rx_queue_", "_drops")
+		}
+		r.rxDiscardsPhy = matchPerQueue("rx", "_hw_drop_overruns")
+		r.txDropped = matchPerQueue("tx", "_drops")
+		if len(r.txDropped) == 0 {
+			hwTx := matchPerQueue("tx", "_hw_drops")
+			if len(hwTx) == 0 {
+				hwTx = matchPerQueue("tx", "_hw_drop_malformed")
+			}
+			r.txDropped = hwTx
+		}
+		if len(r.txDropped) == 0 {
+			r.txDropped = matchPerQueue("tx_queue_", "_drops")
+		}
 
 	default:
 		r.rxOutOfBuffer = pickFirst("rx_out_of_buffer")
