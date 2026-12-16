@@ -11,6 +11,7 @@ import (
 
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/geoip"
+	"github.com/psaab/xpf/pkg/termsafe"
 )
 
 func (s *Server) showServicesGeoIPStatus(cfg *config.Config, buf *strings.Builder) {
@@ -32,22 +33,26 @@ func (s *Server) showServicesGeoIPStatus(cfg *config.Config, buf *strings.Builde
 	fmt.Fprintf(buf, "  Reload count:      %d\n", st.ReloadCount)
 	if st.CountryDB != nil {
 		fmt.Fprintf(buf, "  Country DB:        %s (%s, built %s, %d nodes)\n",
-			st.CountryDB.Path, st.CountryDB.Type, st.CountryDB.Build.Format(time.RFC3339), st.CountryDB.Nodes)
+			termsafe.SanitizeForDisplay(st.CountryDB.Path),
+			termsafe.SanitizeForDisplay(st.CountryDB.Type),
+			st.CountryDB.Build.Format(time.RFC3339), st.CountryDB.Nodes)
 		fmt.Fprintf(buf, "    Countries:       %d (IPv4 nets: %d, IPv6 nets: %d)\n",
 			st.Countries, st.NetsCountryV4, st.NetsCountryV6)
 		if st.CountryDB.Attribution != "" {
-			fmt.Fprintf(buf, "    Attribution:     %s\n", st.CountryDB.Attribution)
+			fmt.Fprintf(buf, "    Attribution:     %s\n", termsafe.SanitizeForDisplay(st.CountryDB.Attribution))
 		}
 	} else {
 		fmt.Fprintln(buf, "  Country DB:        not loaded")
 	}
 	if st.ASNDB != nil {
 		fmt.Fprintf(buf, "  ASN DB:            %s (%s, built %s, %d nodes)\n",
-			st.ASNDB.Path, st.ASNDB.Type, st.ASNDB.Build.Format(time.RFC3339), st.ASNDB.Nodes)
+			termsafe.SanitizeForDisplay(st.ASNDB.Path),
+			termsafe.SanitizeForDisplay(st.ASNDB.Type),
+			st.ASNDB.Build.Format(time.RFC3339), st.ASNDB.Nodes)
 		fmt.Fprintf(buf, "    ASNs:            %d (IPv4 nets: %d, IPv6 nets: %d)\n",
 			st.ASNs, st.NetsASNV4, st.NetsASNV6)
 		if st.ASNDB.Attribution != "" && (st.CountryDB == nil || st.ASNDB.Attribution != st.CountryDB.Attribution) {
-			fmt.Fprintf(buf, "    Attribution:     %s\n", st.ASNDB.Attribution)
+			fmt.Fprintf(buf, "    Attribution:     %s\n", termsafe.SanitizeForDisplay(st.ASNDB.Attribution))
 		}
 	} else {
 		fmt.Fprintln(buf, "  ASN DB:            not loaded")
@@ -57,12 +62,15 @@ func (s *Server) showServicesGeoIPStatus(cfg *config.Config, buf *strings.Builde
 		if prov == "" {
 			prov = "custom"
 		}
-		fmt.Fprintf(buf, "  Auto-update:       enabled (provider: %s, interval: %s)\n", prov, st.Interval)
+		fmt.Fprintf(buf, "  Auto-update:       enabled (provider: %s, interval: %s)\n",
+			termsafe.SanitizeForDisplay(prov), st.Interval)
 	} else {
 		fmt.Fprintln(buf, "  Auto-update:       disabled")
 	}
 	if !st.LastRefresh.IsZero() {
-		fmt.Fprintf(buf, "  Last refresh:      %s (%s)\n", st.LastRefresh.Format(time.RFC3339), st.LastRefreshStatus)
+		fmt.Fprintf(buf, "  Last refresh:      %s (%s)\n",
+			st.LastRefresh.Format(time.RFC3339),
+			termsafe.SanitizeForDisplay(st.LastRefreshStatus))
 	}
 	if st.LastError != "" {
 		fmt.Fprintf(buf, "  Last error:        %s\n", geoip.FormatLastError(st.LastError))
@@ -81,7 +89,7 @@ func (s *Server) showServicesGeoIPLookup(rawIP string, buf *strings.Builder) err
 	res := s.geoIPLookupFn(ip)
 	fmt.Fprintf(buf, "GeoIP Lookup: %s\n", res.IP)
 	if res.FoundCountry {
-		fmt.Fprintf(buf, "  Country:   %s", res.Country.String())
+		fmt.Fprintf(buf, "  Country:   %s", termsafe.SanitizeForDisplay(res.Country.String()))
 		if res.CountryNet.IsValid() {
 			fmt.Fprintf(buf, " (network %s)", res.CountryNet)
 		}
@@ -92,7 +100,7 @@ func (s *Server) showServicesGeoIPLookup(rawIP string, buf *strings.Builder) err
 	if res.FoundASN {
 		fmt.Fprintf(buf, "  ASN:       AS%d", res.ASN)
 		if res.ASOrg != "" {
-			fmt.Fprintf(buf, " (%s)", res.ASOrg)
+			fmt.Fprintf(buf, " (%s)", termsafe.SanitizeForDisplay(res.ASOrg))
 		}
 		if res.ASNNet.IsValid() {
 			fmt.Fprintf(buf, " (network %s)", res.ASNNet)
