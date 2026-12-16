@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -157,8 +158,8 @@ func PlanConfigImpactAtPathForNode(oldTree, newTree *ConfigTree, path []string, 
 	}
 	oldEff, oldDiag := effectiveTreeForImpactForNode(oldTree, nodeID)
 	newEff, newDiag := effectiveTreeForImpactForNode(newTree, nodeID)
-	oldScoped := wrapScopedSelectionForImpact(selectScoped(oldEff, path, scopedCleartext))
-	newScoped := wrapScopedSelectionForImpact(selectScoped(newEff, path, scopedCleartext))
+	oldScoped := selectScopedTreeForImpact(oldEff, path)
+	newScoped := selectScopedTreeForImpact(newEff, path)
 	plan := planConfigImpactEffective(oldScoped, newScoped)
 	plan.Warnings = appendExpansionWarningsForImpact(oldTree == newTree, oldDiag, newDiag)
 	return plan
@@ -205,21 +206,44 @@ func appendExpansionWarningsForImpact(sameTree bool, oldDiag, newDiag impactEffe
 	return warnings
 }
 
-func wrapScopedSelectionForImpact(sel scopedSelection) *ConfigTree {
-	if len(sel.matches) == 0 {
+// selectScopedTreeForImpact narrows tree to path and rebuilds the ancestor
+// chain using each matched node's true AST ancestor key tuples rather than
+// splitting compound keys into single-token nodes (#20367). Preserving real
+// node boundaries (such as compound `unit <n>` nodes) ensures scoped impact
+// below `unit <n>` retains the exact same restart classification as unscoped
+// planning.
+func selectScopedTreeForImpact(tree *ConfigTree, path []string) *ConfigTree {
+	if tree == nil || len(path) == 0 {
 		return &ConfigTree{}
 	}
-	if len(sel.displayPrefix) == 0 {
-		return &ConfigTree{Children: sel.matches}
+	rendered := navigateRenderedMatches(tree.Children, path)
+	if len(rendered) == 0 {
+		return &ConfigTree{}
 	}
 	root := &ConfigTree{}
-	cur := &root.Children
-	for _, tok := range sel.displayPrefix {
-		parent := &Node{Keys: []string{tok}}
-		*cur = append(*cur, parent)
-		cur = &parent.Children
+	for _, m := range rendered {
+		cur := &root.Children
+		for i := 0; i < len(m.ancestors)-1; i++ {
+			start := 0
+			if i > 0 {
+				start = len(m.ancestors[i-1])
+			}
+			ancKeys := m.ancestors[i][start:]
+			var parent *Node
+			for _, existing := range *cur {
+				if existing != nil && !existing.IsLeaf && slices.Equal(existing.Keys, ancKeys) {
+					parent = existing
+					break
+				}
+			}
+			if parent == nil {
+				parent = &Node{Keys: append([]string(nil), ancKeys...)}
+				*cur = append(*cur, parent)
+			}
+			cur = &parent.Children
+		}
+		*cur = append(*cur, m.node)
 	}
-	*cur = sel.matches
 	return root
 }
 
