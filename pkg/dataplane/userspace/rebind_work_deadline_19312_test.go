@@ -64,7 +64,7 @@ func TestRebindGetsWorkDeadlineFloor19312(t *testing.T) {
 	}
 
 	// Unrelated small verbs must stay on controlBaseDeadline (no floor leakage).
-	for _, verb := range []string{"status", "apply_snapshot", "drain_session_deltas"} {
+	for _, verb := range []string{"status", "drain_session_deltas", "update_ha_state"} {
 		if d := controlWorkDeadline(verb, smallBody); d != controlBaseDeadline {
 			t.Errorf("%q with small body = %v, want %v base unchanged", verb, d, controlBaseDeadline)
 		}

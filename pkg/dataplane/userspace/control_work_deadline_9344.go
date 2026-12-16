@@ -64,6 +64,16 @@ var controlVerbDeadlineFloors9344 = map[string]time.Duration{
 	// the export_owner_rg_sessions pattern without raising the #7675 reachable
 	// bound (67 s) or slowing unrelated verbs.
 	"rebind": workerStartupBarrierTimeout19312 + controlBaseDeadline,
+	// #20108: apply_snapshot (plan-change / deferred arm) and the three
+	// binding/queue/forwarding arm verbs synchronously run the same
+	// tear_down + bring_up_workers path (10 s startup barrier) PLUS an
+	// optional 2 s Deferred::Settle wait before writing their response.
+	// Without a work floor, small-body requests hit controlBaseDeadline (3 s)
+	// and Go abandons round trips the helper completes live.
+	"apply_snapshot":       workerStartupBarrierTimeout19312 + bindingSettleTimeout20108 + controlBaseDeadline,
+	"set_forwarding_state": workerStartupBarrierTimeout19312 + bindingSettleTimeout20108 + controlBaseDeadline,
+	"set_queue_state":      workerStartupBarrierTimeout19312 + bindingSettleTimeout20108 + controlBaseDeadline,
+	"set_binding_state":    workerStartupBarrierTimeout19312 + bindingSettleTimeout20108 + controlBaseDeadline,
 }
 
 const (
@@ -92,6 +102,10 @@ const ownerRGExportAckWait = 15 * time.Second
 // TestRebindWorkDeadlineMatchesHelperBarrier19312 reads the Rust constant
 // directly to keep the rebind work-deadline floor in lockstep.
 const workerStartupBarrierTimeout19312 = 10 * time.Second
+
+// bindingSettleTimeout20108 mirrors Deferred::Settle(Duration::from_secs(2))
+// in userspace-dp/src/server/helpers/status.rs and handlers/snapshot.rs.
+const bindingSettleTimeout20108 = 2 * time.Second
 const (
 	// Two helper-side JSON traversals (per-route sizing and full-response
 	// cap counting), response encoding/write, and Go response

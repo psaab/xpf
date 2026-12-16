@@ -952,6 +952,13 @@ func auditForwardingStateEmitters19493(
 					if _, isTypeSpec := n.(*ast.TypeSpec); isTypeSpec {
 						return false
 					}
+					if vs, isValSpec := n.(*ast.ValueSpec); isValSpec &&
+						name == "control_work_deadline_9344.go" &&
+						len(vs.Names) == 1 && vs.Names[0].Name == "controlVerbDeadlineFloors9344" {
+						// Pure verb -> time.Duration deadline floor table (#20108),
+						// not a ControlRequest/ForwardingControlRequest emitter.
+						return false
+					}
 					switch x := n.(type) {
 					case *ast.BasicLit:
 						if isSetForwardingStateStr19493(x) {

@@ -677,7 +677,7 @@ func TestExportOwnerRGSessionsGetsAWorkDeadlineFloor9344(t *testing.T) {
 			"legitimately performing", got, ownerRGExportAckWait)
 	}
 	// The status poll runs 1/s and every session install shares this socket.
-	for _, verb := range []string{"status", "apply_snapshot", "drain_session_deltas"} {
+	for _, verb := range []string{"status", "drain_session_deltas", "update_ha_state"} {
 		if d := controlWorkDeadline(verb, smallBody); d != controlBaseDeadline {
 			t.Errorf("%q with a small body = %v, want the %v base unchanged — a floor "+
 				"that leaks to the frequent verbs trades a rare timeout for a slow "+
@@ -758,7 +758,7 @@ func TestFibDumpGetsAResponseWorkDeadlineFloor11840(t *testing.T) {
 	if wantFloor >= controlMaxDeadline/3 {
 		t.Errorf("fib_dump floor %v is not far below controlMaxDeadline %v", wantFloor, controlMaxDeadline)
 	}
-	for _, verb := range []string{"status", "apply_snapshot", "drain_session_deltas"} {
+	for _, verb := range []string{"status", "drain_session_deltas", "update_ha_state"} {
 		if d := controlWorkDeadline(verb, 60); d != controlBaseDeadline {
 			t.Errorf("%q with a small body = %v, want the %v base unchanged",
 				verb, d, controlBaseDeadline)
