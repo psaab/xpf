@@ -11,6 +11,7 @@ package testlog
 import (
 	"bytes"
 	"context"
+	"log"
 	"log/slog"
 	"maps"
 	"sync"
@@ -63,14 +64,33 @@ func (b *SyncBuffer) Reset() {
 	b.buf.Reset()
 }
 
+// installDefault swaps the process-global slog default logger and registers a
+// t.Cleanup hook that restores slog.Default along with the standard log
+// package's writer, flags, and prefix. slog.SetDefault redirects log output and
+// clears log flags when installing a non-default handler, but intentionally
+// skips restoring them when returning to Go's original defaultHandler (#20479).
+func installDefault(t testing.TB, logger *slog.Logger) {
+	t.Helper()
+	prevLogger := slog.Default()
+	prevWriter := log.Writer()
+	prevFlags := log.Flags()
+	prevPrefix := log.Prefix()
+	slog.SetDefault(logger)
+	t.Cleanup(func() {
+		slog.SetDefault(prevLogger)
+		log.SetOutput(prevWriter)
+		log.SetFlags(prevFlags)
+		log.SetPrefix(prevPrefix)
+	})
+}
+
 // CaptureText installs a mutex-guarded slog.TextHandler at level as the
-// process-global slog default and restores the previous default via t.Cleanup.
+// process-global slog default and restores the previous default (including the
+// standard log writer, flags, and prefix) via t.Cleanup.
 func CaptureText(t testing.TB, level slog.Level) *SyncBuffer {
 	t.Helper()
 	buf := &SyncBuffer{}
-	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: level})))
-	t.Cleanup(func() { slog.SetDefault(prev) })
+	installDefault(t, slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: level})))
 	return buf
 }
 
@@ -96,13 +116,12 @@ func NewRecorder(level slog.Level) *Recorder {
 }
 
 // Capture installs a mutex-guarded structured slog.Handler at level as the
-// process-global slog default and restores the previous default via t.Cleanup.
+// process-global slog default and restores the previous default (including the
+// standard log writer, flags, and prefix) via t.Cleanup.
 func Capture(t testing.TB, level slog.Level) *Recorder {
 	t.Helper()
 	rec := NewRecorder(level)
-	prev := slog.Default()
-	slog.SetDefault(slog.New(rec.Handler()))
-	t.Cleanup(func() { slog.SetDefault(prev) })
+	installDefault(t, slog.New(rec.Handler()))
 	return rec
 }
 

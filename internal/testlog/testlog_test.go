@@ -2,6 +2,7 @@ package testlog
 
 import (
 	"context"
+	"log"
 	"log/slog"
 	"strings"
 	"sync"
@@ -214,5 +215,109 @@ func TestRecorderConcurrentWithAttrsBranching(t *testing.T) {
 		if r.Attrs["branch"] != r.Attrs["sub.tag"] {
 			t.Fatalf("branch/sub.tag cross-contamination across concurrent WithAttrs: %+v", r.Attrs)
 		}
+	}
+}
+
+func TestCaptureRestoresLogOutputAndFlags20479(t *testing.T) {
+	origLogger := slog.Default()
+	origWriter := log.Writer()
+	origFlags := log.Flags()
+	origPrefix := log.Prefix()
+	t.Cleanup(func() {
+		slog.SetDefault(origLogger)
+		log.SetOutput(origWriter)
+		log.SetFlags(origFlags)
+		log.SetPrefix(origPrefix)
+	})
+
+	sink := &SyncBuffer{}
+	const wantFlags = log.Ldate | log.Ltime | log.Lmicroseconds
+	const wantPrefix = "orig-prefix: "
+	log.SetOutput(sink)
+	log.SetFlags(wantFlags)
+	log.SetPrefix(wantPrefix)
+
+	var expiredRec *Recorder
+	var expiredBuf *SyncBuffer
+
+	t.Run("capture-structured", func(t *testing.T) {
+		expiredRec = Capture(t, slog.LevelInfo)
+		slog.Info("inside-capture")
+		log.Print("inside-log-capture")
+		if got := len(expiredRec.Records()); got != 2 {
+			t.Fatalf("inside capture records = %d, want 2: %+v", got, expiredRec.Records())
+		}
+	})
+
+	if slog.Default() != origLogger {
+		t.Fatal("Capture did not restore slog.Default")
+	}
+	if log.Writer() != sink {
+		t.Fatalf("Capture did not restore log.Writer: got %T, want original SyncBuffer", log.Writer())
+	}
+	if log.Flags() != wantFlags {
+		t.Fatalf("Capture did not restore log.Flags: got %d, want %d", log.Flags(), wantFlags)
+	}
+	if log.Prefix() != wantPrefix {
+		t.Fatalf("Capture did not restore log.Prefix: got %q, want %q", log.Prefix(), wantPrefix)
+	}
+
+	recCountAfterCleanup := len(expiredRec.Records())
+	log.Print("after-capture-log")
+	slog.Info("after-capture-slog")
+	if got := len(expiredRec.Records()); got != recCountAfterCleanup {
+		t.Fatalf("expired Recorder kept growing after cleanup: got %d, want %d", got, recCountAfterCleanup)
+	}
+	if got := sink.String(); !strings.Contains(got, "orig-prefix: ") || !strings.Contains(got, "after-capture-log") || !strings.Contains(got, "after-capture-slog") {
+		t.Fatalf("post-Capture output did not reach original log sink:\n%s", got)
+	}
+
+	sink.Reset()
+	t.Run("nested-capture-text-and-structured", func(t *testing.T) {
+		expiredBuf = CaptureText(t, slog.LevelInfo)
+		slog.Info("outer-before-inner")
+
+		var innerRec *Recorder
+		t.Run("inner", func(t *testing.T) {
+			innerRec = Capture(t, slog.LevelInfo)
+			slog.Info("inner-slog")
+			log.Print("inner-log")
+		})
+
+		innerCount := len(innerRec.Records())
+		if innerCount != 2 {
+			t.Fatalf("inner capture records = %d, want 2", innerCount)
+		}
+		slog.Info("outer-after-inner-slog")
+		log.Print("outer-after-inner-log")
+		if got := len(innerRec.Records()); got != innerCount {
+			t.Fatalf("inner expired Recorder grew after cleanup: got %d, want %d", got, innerCount)
+		}
+		if got := expiredBuf.String(); !strings.Contains(got, "outer-after-inner-slog") || !strings.Contains(got, "outer-after-inner-log") {
+			t.Fatalf("outer CaptureText did not regain log/slog routing after inner cleanup:\n%s", got)
+		}
+	})
+
+	if slog.Default() != origLogger {
+		t.Fatal("CaptureText did not restore slog.Default")
+	}
+	if log.Writer() != sink {
+		t.Fatalf("CaptureText did not restore log.Writer: got %T, want original SyncBuffer", log.Writer())
+	}
+	if log.Flags() != wantFlags {
+		t.Fatalf("CaptureText did not restore log.Flags: got %d, want %d", log.Flags(), wantFlags)
+	}
+	if log.Prefix() != wantPrefix {
+		t.Fatalf("CaptureText did not restore log.Prefix: got %q, want %q", log.Prefix(), wantPrefix)
+	}
+
+	bufLenAfterCleanup := expiredBuf.Len()
+	log.Print("after-nested-log")
+	slog.Info("after-nested-slog")
+	if got := expiredBuf.Len(); got != bufLenAfterCleanup {
+		t.Fatalf("expired SyncBuffer kept growing after cleanup: got %d, want %d", got, bufLenAfterCleanup)
+	}
+	if got := sink.String(); !strings.Contains(got, "orig-prefix: ") || !strings.Contains(got, "after-nested-log") || !strings.Contains(got, "after-nested-slog") {
+		t.Fatalf("post-CaptureText output did not reach original log sink:\n%s", got)
 	}
 }
