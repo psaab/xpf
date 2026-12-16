@@ -637,127 +637,54 @@ func (s *Server) configShowHandler(w http.ResponseWriter, r *http.Request) {
 	// #15657 V48-02: an UNRECOGNISED format is likewise refused (400)
 	// instead of silently rendering hierarchical text; "inheritance"
 	// renders the groups-expanded form like gRPC ShowConfig.
-	// #15995 fold: render the priced snapshot when the gate ran.
-	snaps, hasSnaps := restConfigReadSnapshotsFrom(r)
-	var output string
-	switch target {
+	// #15995 / #20136: render the body and derive its representation strong
+	// ETag from ONE immutable ConfigTree snapshot (either the gate's priced
+	// snapshot or a single ShowConfigSnapshot capture for unrestricted
+	// principals) so concurrent commits/rollbacks cannot pair generation A's
+	// body with generation B's ETag.
+	normTarget := target
+	switch normTarget {
 	case "", "active":
-		switch format {
-		case "", "text":
-			if hasSnaps && snaps.Present {
-				output = configstore.RenderShowRedacted(snaps.Primary, path, "text")
-			} else {
-				output = s.store.ShowActiveRedacted(path)
-			}
-		case "set":
-			if hasSnaps && snaps.Present {
-				output = configstore.RenderShowRedacted(snaps.Primary, path, "set")
-			} else {
-				output = s.store.ShowActiveSetRedacted(path)
-			}
-		case "json":
-			if hasSnaps && snaps.Present {
-				output = configstore.RenderShowRedacted(snaps.Primary, path, "json")
-			} else {
-				output = s.store.ShowActiveJSONRedacted(path)
-			}
-		case "xml":
-			if hasSnaps && snaps.Present {
-				output = configstore.RenderShowRedacted(snaps.Primary, path, "xml")
-			} else {
-				output = s.store.ShowActiveXMLRedacted(path)
-			}
-		case "inheritance":
-			var inh string
-			var err error
-			if hasSnaps && snaps.Present {
-				inh, err = configstore.RenderShowInheritanceRedacted(snaps.Primary, path, snaps.NodeID)
-			} else {
-				inh, err = s.store.ShowActiveInheritanceRedacted(path)
-			}
-			if err != nil {
-				writeError(w, http.StatusBadRequest, err.Error())
-				return
-			}
-			output = inh
-		default:
-			writeError(w, http.StatusBadRequest,
-				"unsupported format: "+format+"; use text, set, json, xml, or inheritance")
-			return
-		}
+		normTarget = "active"
 	case "candidate":
-		switch format {
-		case "", "text":
-			if hasSnaps && snaps.Present {
-				output = configstore.RenderShowRedacted(snaps.Primary, path, "text")
-			} else {
-				output = s.store.ShowCandidateRedacted(path)
-			}
-		case "set":
-			if hasSnaps && snaps.Present {
-				output = configstore.RenderShowRedacted(snaps.Primary, path, "set")
-			} else {
-				output = s.store.ShowCandidateSetRedacted(path)
-			}
-		case "json":
-			if hasSnaps && snaps.Present {
-				output = configstore.RenderShowRedacted(snaps.Primary, path, "json")
-			} else {
-				output = s.store.ShowCandidateJSONRedacted(path)
-			}
-		case "xml":
-			if hasSnaps && snaps.Present {
-				output = configstore.RenderShowRedacted(snaps.Primary, path, "xml")
-			} else {
-				output = s.store.ShowCandidateXMLRedacted(path)
-			}
-		case "inheritance":
-			var inh string
-			var err error
-			if hasSnaps && snaps.Present {
-				inh, err = configstore.RenderShowInheritanceRedacted(snaps.Primary, path, snaps.NodeID)
-			} else {
-				inh, err = s.store.ShowCandidateInheritanceRedacted(path)
-			}
-			if err != nil {
-				writeError(w, http.StatusBadRequest, err.Error())
-				return
-			}
-			output = inh
-		default:
-			writeError(w, http.StatusBadRequest,
-				"unsupported format: "+format+"; use text, set, json, xml, or inheritance")
-			return
-		}
 	default:
 		writeError(w, http.StatusBadRequest,
 			"unsupported target: "+target+"; use active or candidate")
 		return
 	}
-	normTarget := target
-	if normTarget == "" {
-		normTarget = "active"
-	}
 	normFormat := format
-	if normFormat == "" {
+	switch normFormat {
+	case "", "text":
 		normFormat = "text"
+	case "set", "json", "xml", "inheritance":
+	default:
+		writeError(w, http.StatusBadRequest,
+			"unsupported format: "+format+"; use text, set, json, xml, or inheritance")
+		return
+	}
+
+	var tree *config.ConfigTree
+	nodeID := -1
+	if snaps, hasSnaps := restConfigReadSnapshotsFrom(r); hasSnaps && snaps.Present {
+		tree = snaps.Primary
+		nodeID = snaps.NodeID
+	} else if s.store != nil {
+		_, tree, nodeID, _ = s.store.ShowConfigSnapshot(normTarget)
+	}
+
+	var output string
+	if normFormat == "inheritance" {
+		inh, err := configstore.RenderShowInheritanceRedacted(tree, path, nodeID)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		output = inh
+	} else {
+		output = configstore.RenderShowRedacted(tree, path, normFormat)
 	}
 	showVariant := "show|" + normTarget + "|" + normFormat + "|" + strings.Join(path, " ")
-	var etag string
-	switch target {
-	case "", "active":
-		if hasSnaps && snaps.Present {
-			etag = configstore.ConfigTreeETagVariant(snaps.Primary, showVariant)
-		} else {
-			etag = s.activeETagVariant(showVariant)
-		}
-	case "candidate":
-		if hasSnaps && snaps.Present {
-			etag = configstore.ConfigTreeETagVariant(snaps.Primary, showVariant)
-		} else {
-			etag = s.candidateETagVariant(showVariant)
-		}
-	}
+	etag := configstore.ConfigTreeETagVariant(tree, showVariant)
 	if checkIfNoneMatch(w, r, etag) {
 		return
 	}
@@ -770,46 +697,24 @@ func (s *Server) configExportHandler(w http.ResponseWriter, r *http.Request) {
 	if format == "" {
 		format = "set"
 	}
-	// #15994 fold2-2: render the snapshot the gate priced (active),
-	// not a second live-store read.
-	snaps, hasSnaps := restConfigReadSnapshotsFrom(r)
-	var output string
 	switch format {
-	case "set":
-		if hasSnaps && snaps.Present {
-			output = configstore.RenderShowRedacted(snaps.Primary, nil, "set")
-		} else {
-			output = s.store.ShowActiveSetRedacted(nil)
-		}
-	case "text":
-		if hasSnaps && snaps.Present {
-			output = configstore.RenderShowRedacted(snaps.Primary, nil, "text")
-		} else {
-			output = s.store.ShowActiveRedacted(nil)
-		}
-	case "json":
-		if hasSnaps && snaps.Present {
-			output = configstore.RenderShowRedacted(snaps.Primary, nil, "json")
-		} else {
-			output = s.store.ShowActiveJSONRedacted(nil)
-		}
-	case "xml":
-		if hasSnaps && snaps.Present {
-			output = configstore.RenderShowRedacted(snaps.Primary, nil, "xml")
-		} else {
-			output = s.store.ShowActiveXMLRedacted(nil)
-		}
+	case "set", "text", "json", "xml":
 	default:
 		writeError(w, http.StatusBadRequest, "unsupported format: "+format+"; use set, text, json, or xml")
 		return
 	}
-	exportVariant := "export|" + format
-	var etag string
-	if hasSnaps && snaps.Present {
-		etag = configstore.ConfigTreeETagVariant(snaps.Primary, exportVariant)
-	} else {
-		etag = s.activeETagVariant(exportVariant)
+	// #15994 / #20136: render the body and derive its strong ETag from one
+	// immutable active ConfigTree snapshot on both restricted and unrestricted
+	// paths so concurrent commits cannot pair an old body with a newer ETag.
+	var tree *config.ConfigTree
+	if snaps, hasSnaps := restConfigReadSnapshotsFrom(r); hasSnaps && snaps.Present {
+		tree = snaps.Primary
+	} else if s.store != nil {
+		_, tree, _, _ = s.store.ShowConfigSnapshot("active")
 	}
+	output := configstore.RenderShowRedacted(tree, nil, format)
+	exportVariant := "export|" + format
+	etag := configstore.ConfigTreeETagVariant(tree, exportVariant)
 	if checkIfNoneMatch(w, r, etag) {
 		return
 	}

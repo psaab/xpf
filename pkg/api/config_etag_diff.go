@@ -90,25 +90,6 @@ func (s *Server) candidateETag() string {
 	return s.store.CandidateETag()
 }
 
-func (s *Server) activeETagVariant(variant string) string {
-	if s == nil || s.store == nil {
-		return configstore.ConfigTreeETagVariant(nil, variant)
-	}
-	_, tree, _, _ := s.store.ShowConfigSnapshot("active")
-	return configstore.ConfigTreeETagVariant(tree, variant)
-}
-
-func (s *Server) candidateETagVariant(variant string) string {
-	if s == nil || s.store == nil {
-		return configstore.ConfigTreeETagVariant(nil, variant)
-	}
-	_, tree, _, _ := s.store.ShowConfigSnapshot("candidate")
-	if tree == nil {
-		_, tree, _, _ = s.store.ShowConfigSnapshot("active")
-	}
-	return configstore.ConfigTreeETagVariant(tree, variant)
-}
-
 // configDiffGetHandler handles GET /api/v1/config/diff, returning both the
 // redacted config diff and the structured restart-impact plan comparing active
 // (or ?rollback=N) against the current candidate.
