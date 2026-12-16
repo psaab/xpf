@@ -717,13 +717,14 @@ func (s *sender) rsReceiver(ch chan<- netip.Addr) {
 			continue
 		}
 
-		// RFC 4861 §6.1.1 Router Solicitation receive validation: silently
-		// discard an RS that fails the on-link / source-scope checks so an
-		// off-link or spoofed solicitation cannot trigger a multicast RA
-		// (RA-injection / DoS surface, #5095). Fail closed.
+		// RFC 4861 §4.1 & §6.1.1 Router Solicitation receive validation: silently
+		// discard an RS that fails the on-link hop-limit, unicast/unspecified
+		// source, or unspecified-source SLLA checks so an off-link or spoofed
+		// solicitation cannot trigger a multicast RA (RA-injection / DoS
+		// surface, #5095, #20545). Fail closed.
 		if !validRSReceive(cm, src, rs) {
 			slog.Debug("ra: discarding Router Solicitation failing RFC 4861 §6.1.1 "+
-				"receive validation (hop-limit, source scope, or unspecified-source option)",
+				"receive validation (hop-limit, invalid/multicast source, or unspecified-source option)",
 				"interface", s.cfg.Interface, "src", src)
 			continue
 		}
@@ -735,13 +736,14 @@ func (s *sender) rsReceiver(ch chan<- netip.Addr) {
 	}
 }
 
-// validRSReceive applies the RFC 4861 §6.1.1 Router Solicitation receive checks
-// that guard the RA-trigger path (#5095, #13126):
+// validRSReceive applies the RFC 4861 §4.1 & §6.1.1 Router Solicitation receive
+// checks that guard the RA-trigger path (#5095, #13126, #20545):
 //
 //   - the IP Hop Limit MUST be 255 — a value that IP forwarding would have
-//     decremented, so 255 proves the RS provably originated on-link;
-//   - the IP source address MUST be the unspecified address (::) or a
-//     link-local unicast (fe80::/10); and
+//     decremented, so 255 proves the RS originated on-link;
+//   - the IP source address MUST be an IPv6 unicast address assigned to the
+//     sending interface (link-local, ULA, or global per RFC 4861 §4.1) or the
+//     unspecified address (::) — never multicast, loopback, or non-IPv6; and
 //   - an unspecified source MUST NOT carry a Source Link-Layer Address option.
 //
 // A nil control message or solicitation means required receive information is
@@ -751,7 +753,7 @@ func validRSReceive(cm *ipv6.ControlMessage, src netip.Addr, rs *ndp.RouterSolic
 		return false
 	}
 	src = src.Unmap()
-	if !src.IsUnspecified() && !src.IsLinkLocalUnicast() {
+	if !src.IsValid() || !src.Is6() || src.IsMulticast() || src.IsLoopback() {
 		return false
 	}
 	if src.IsUnspecified() {

@@ -346,19 +346,21 @@ after HA failover. To make that **structural**, not flag-defended:
   backs off on a persistent non-deadline read error (so it cannot
   hot-loop at 100% CPU if the interface dies while `stopCh` is still
   open). It is a detached goroutine unblocked by the owner's `conn.Close`.
-- **RS receive validation (RFC 4861 §6.1.1, #5095).** Before forwarding a
-  Router Solicitation to the owner (which replies with a multicast RA),
-  `rsReceiver` runs `validRSReceive`: the IP **Hop Limit MUST be 255** (a
-  value forwarding would have decremented, so 255 proves the RS
-  originated on-link) and the **source MUST be the unspecified address or
-  a link-local unicast** (the only sources a conformant solicitor uses).
-  Anything else — wrong hop limit, or a global/ULA/multicast source — is
-  silently discarded so an off-link or spoofed RS cannot trigger an RA
-  (RA-injection / DoS surface). `openConn` enables
-  `ipv6.FlagHopLimit` via `SetControlMessage` so the received hop limit is
-  available; a **nil** control message (hop limit unknown) fails closed.
-  If the socket cannot report the hop limit, solicited RAs pause until the
-  next periodic RA rather than answering a possibly off-link solicitation.
+- **RS receive validation (RFC 4861 §4.1 & §6.1.1, #5095, #20545).** Before
+  forwarding a Router Solicitation to the owner (which replies with a multicast
+  RA), `rsReceiver` runs `validRSReceive`: the IP **Hop Limit MUST be 255** (a
+  value forwarding would have decremented, so 255 proves the RS originated
+  on-link), the **source MUST be an IPv6 unicast address (link-local, ULA, or
+  global per RFC 4861 §4.1) or the unspecified address (`::`)** (never
+  multicast, loopback, or non-IPv6), and an unspecified source **MUST NOT carry
+  a Source Link-Layer Address option**. Anything else — wrong hop limit,
+  multicast/loopback source, or `::` with SLLA — is silently discarded so an
+  off-link or malformed RS cannot trigger an RA (RA-injection / DoS surface).
+  `openConn` enables `ipv6.FlagHopLimit` via `SetControlMessage` so the
+  received hop limit is available; a **nil** control message (hop limit
+  unknown) fails closed. If the socket cannot report the hop limit, solicited
+  RAs pause until the next periodic RA rather than answering a possibly
+  off-link solicitation.
 
 `WithdrawOnce` (boot-as-secondary stale-route withdraw) uses a
 goodbye-ONLY path (`sendGoodbyeStandalone`) that never launches an owner
