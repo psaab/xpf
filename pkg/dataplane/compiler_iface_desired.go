@@ -68,6 +68,57 @@ type physDesired struct {
 	// (MASTER owns them). Canonicalised via netlink.ParseAddr so the
 	// planner compares in the same key space as existing addresses.
 	keepAddrs []string
+	// hasEnabledUnit reports whether at least one untagged zoned unit on this
+	// physical netdev is enabled (neither unit-disabled nor interface-disabled,
+	// #20353). Gates DHCPv6-PD delegated address preservation so disabling the
+	// interface or all its units withdraws delegated addresses too.
+	hasEnabledUnit bool
+}
+
+// effectivePhysKeepAddrs combines standalone-VRRP keepAddrs with DHCPv6-PD
+// delegated keep addresses only when the physical netdev has at least one
+// enabled untagged unit (#20353).
+func effectivePhysKeepAddrs(pd *physDesired, pdKeep []string) []string {
+	if pd == nil {
+		return nil
+	}
+	keepAddrs := pd.keepAddrs
+	if pd.hasEnabledUnit && len(pdKeep) > 0 {
+		keepAddrs = append(append([]string(nil), keepAddrs...), pdKeep...)
+	}
+	return keepAddrs
+}
+
+// planVLANUnitReconcile resolves desired addresses, keep set, primaries, and
+// skipAddrs for one VLAN sub-interface (#14575/#16833/#17866/#19478/#20353).
+// When vlanDisabled is true (interface-level, unit-level, or RETH member
+// disable), DHCP/DHCPv6 suppression is NOT applied so reconcileInterfaceAddresses
+// withdraws any pre-existing addresses instead of skipping reconciliation.
+func planVLANUnitReconcile(
+	effectiveCfg *config.InterfaceConfig,
+	unitNum int,
+	subName string,
+	vlanDisabled bool,
+	pdKeepAddrs map[string][]string,
+) (addrs, keepAddrs []string, primaryV4, primaryV6 string, skipAddrs bool) {
+	if effectiveCfg == nil {
+		return nil, nil, "", "", false
+	}
+	isDHCPSub := false
+	if unit, ok := effectiveCfg.Units[unitNum]; ok && unit != nil {
+		if !vlanDisabled {
+			addrs = unit.Addresses
+			primaryV4 = unit.PrimaryAddressForFamily(false)
+			primaryV6 = unit.PrimaryAddressForFamily(true)
+			keepAddrs = interfaceUnitStandaloneVRRPVIPs(effectiveCfg, unit)
+			if pdKeep := pdKeepAddrs[subName]; len(pdKeep) > 0 {
+				keepAddrs = append(append([]string(nil), keepAddrs...), pdKeep...)
+			}
+			isDHCPSub = unit.DHCP || unitHasDHCPv6(unit)
+		}
+	}
+	isReth := effectiveCfg.RedundancyGroup > 0
+	return addrs, keepAddrs, primaryV4, primaryV6, isDHCPSub || isReth
 }
 
 // unitHasDHCPv6 reports either representation of a DHCPv6-managed unit.
@@ -295,18 +346,24 @@ func planPhysDesired(cfg *config.Config) map[string]*physDesired {
 			if unit.Disable {
 				continue
 			}
-			if unit.DHCP || unitHasDHCPv6(unit) {
-				pd.skipAddrs = true
-			}
-			for _, a := range unit.Addresses {
-				if seenAddr[physName][a] {
-					continue
-				}
-				seenAddr[physName][a] = true
-				pd.addrs = append(pd.addrs, a)
-			}
+			// #17866/#19478/#20353: an interface-level disable clears
+			// addresses in networkd and the userspace snapshot; plan an empty
+			// address, primary, and standalone-VRRP keep set here without
+			// setting skipAddrs so reconcileInterfaceAddresses withdraws any
+			// pre-existing kernel addresses instead of re-adding or keeping them.
 			memberCfg, effectiveCfg := rethStanzaPair(cfg, cfgName)
 			if !effectiveInterfaceDisabled(memberCfg, effectiveCfg) {
+				pd.hasEnabledUnit = true
+				if unit.DHCP || unitHasDHCPv6(unit) {
+					pd.skipAddrs = true
+				}
+				for _, a := range unit.Addresses {
+					if seenAddr[physName][a] {
+						continue
+					}
+					seenAddr[physName][a] = true
+					pd.addrs = append(pd.addrs, a)
+				}
 				for _, vip := range interfaceUnitStandaloneVRRPVIPs(ifCfg, unit) {
 					if seenKeep[physName][vip] {
 						continue
@@ -314,12 +371,12 @@ func planPhysDesired(cfg *config.Config) map[string]*physDesired {
 					seenKeep[physName][vip] = true
 					pd.keepAddrs = append(pd.keepAddrs, vip)
 				}
-			}
-			if pd.primaryV4 == "" {
-				pd.primaryV4 = unit.PrimaryAddressForFamily(false)
-			}
-			if pd.primaryV6 == "" {
-				pd.primaryV6 = unit.PrimaryAddressForFamily(true)
+				if pd.primaryV4 == "" {
+					pd.primaryV4 = unit.PrimaryAddressForFamily(false)
+				}
+				if pd.primaryV6 == "" {
+					pd.primaryV6 = unit.PrimaryAddressForFamily(true)
+				}
 			}
 			if unit.MTU > 0 && !mtuOwned[physName] {
 				// Unit overrides interface level; lowest unit number wins

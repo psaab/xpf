@@ -1417,34 +1417,13 @@ func (st *zoneMapState) mapZoneInterface(dp DataPlane, cfg *config.Config, resul
 		st.writtenVlanIface[uint32(subIfindex)] = true
 
 		// Reconcile addresses on sub-interface (removes stale, adds missing).
-		// DHCP-managed and RETH sub-interfaces are skipped — DHCP client
-		// manages DHCP addresses, VRRP manages RETH VIP addresses.
-		var addrs []string
-		var keepAddrs []string
-		var subPrimaryV4, subPrimaryV6 string
-		isDHCPSub := false
-		isReth := false
-		if effectiveCfg != nil {
-			if unit, ok := effectiveCfg.Units[unitNum]; ok && unit != nil {
-				// #14575/#16833/#17866/#19478: a disabled unit, parent
-				// interface, or RETH local member reconciles to no addresses
-				// and keeps no standalone VRRP VIPs.
-				if !vlanDisabled {
-					addrs = unit.Addresses
-					subPrimaryV4 = unit.PrimaryAddressForFamily(false)
-					subPrimaryV6 = unit.PrimaryAddressForFamily(true)
-					keepAddrs = interfaceUnitStandaloneVRRPVIPs(effectiveCfg, unit)
-					if pdKeep := st.pdKeepAddrs[subName]; len(pdKeep) > 0 {
-						keepAddrs = append(append([]string(nil), keepAddrs...), pdKeep...)
-					}
-				}
-				isDHCPSub = unit.DHCP || unitHasDHCPv6(unit)
-			}
-			if effectiveCfg.RedundancyGroup > 0 {
-				isReth = true
-			}
-		}
-		if !isDHCPSub && !isReth {
+		// Enabled DHCP-managed and RETH sub-interfaces are skipped — DHCP
+		// client manages DHCP addresses, VRRP manages RETH VIP addresses.
+		// Disabled DHCP/DHCPv6 sub-interfaces still reconcile to empty (#20353).
+		addrs, keepAddrs, subPrimaryV4, subPrimaryV6, skipSubAddrs := planVLANUnitReconcile(
+			effectiveCfg, unitNum, subName, vlanDisabled, st.pdKeepAddrs,
+		)
+		if !skipSubAddrs {
 			if reconcileInterfaceAddresses(subName, addrs, keepAddrs, subPrimaryV4, subPrimaryV6) {
 				result.markHostMutated("reconciled VLAN sub-interface addresses")
 			}
@@ -1770,10 +1749,7 @@ func (st *zoneMapState) mapZoneInterface(dp DataPlane, cfg *config.Config, resul
 	if vlanID == 0 && !st.physReconciled[physName] {
 		st.physReconciled[physName] = true
 		if pd := st.physDesired[physName]; pd != nil && !pd.skipAddrs {
-			keepAddrs := pd.keepAddrs
-			if pdKeep := st.pdKeepAddrs[physName]; len(pdKeep) > 0 {
-				keepAddrs = append(append([]string(nil), keepAddrs...), pdKeep...)
-			}
+			keepAddrs := effectivePhysKeepAddrs(pd, st.pdKeepAddrs[physName])
 			if reconcileInterfaceAddresses(physName, pd.addrs, keepAddrs, pd.primaryV4, pd.primaryV6) {
 				result.markHostMutated("reconciled interface addresses")
 			}
