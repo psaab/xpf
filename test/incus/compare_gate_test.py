@@ -57,21 +57,23 @@ def _build_deb(root: pathlib.Path, name: str, version: str, tag: str) -> tuple[p
     )
 
 
-def _write_summary(path: pathlib.Path, *, no_flow_cell: str | None = None) -> None:
+def _write_summary(
+    path: pathlib.Path, *, no_flow_cell: str | None = None, no_flow_rc: int = 1
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     rows = ["cell\tcommand_rc\treceiver_bps\treceiver_bytes\tretransmits"]
     for v in (4, 6):
         for direction in ("push", "reverse"):
             cell = f"single-v{v}-{direction}"
             if cell == no_flow_cell:
-                rows.append(f"{cell}\t1\t0\t0\t0")
+                rows.append(f"{cell}\t{no_flow_rc}\t0\t0\t0")
             else:
                 rows.append(f"{cell}\t0\t1000000000\t100000000\t1")
     for v in (4, 6):
         for i in range(1, 6):
             cell = f"multi-v{v}-r{i}"
             if cell == no_flow_cell:
-                rows.append(f"{cell}\t1\t0\t0\t0")
+                rows.append(f"{cell}\t{no_flow_rc}\t0\t0\t0")
             else:
                 rows.append(f"{cell}\t0\t1000000000\t100000000\t2")
     path.write_text("\n".join(rows) + "\n", encoding="utf-8")
@@ -304,6 +306,94 @@ class ConnectivityExceptionTests20157(CompareGateBase):
             self.assertIn("verdict=VOID", proc3.stdout)
             self.assertIn("not a regular file", proc3.stdout)
             self.assertEqual(shards3[-1]["verdict"], "VOID")
+
+
+class StickyConnectivityFailOverPrNoFlowTests20405(CompareGateBase):
+    def test_pr_throughput_noflow_preserves_new_pr_cluster_connectivity_fail(self) -> None:
+        """#20405: PR no-flow + new PR cluster FAIL must emit FAIL with no-flow demoted to note."""
+        with tempfile.TemporaryDirectory() as td:
+            win = self._make_window(pathlib.Path(td))
+            _write_summary(
+                pathlib.Path(win["pr"]) / "throughput" / "summary.tsv",
+                no_flow_cell="multi-v4-r1",
+            )
+            (pathlib.Path(win["pr"]) / "throughput-result.txt").write_text(
+                "throughput_rc=1\n", encoding="utf-8"
+            )
+            _write_connectivity(
+                pathlib.Path(win["pr"]) / "connectivity" / "connectivity.log",
+                ["cluster: LAN host → internet (1.1.1.1)"],
+            )
+            proc, shards = self._run_gate(win)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("verdict=FAIL", proc.stdout)
+            self.assertIn("FAIL: connectivity failures worsened vs baseline:", proc.stdout)
+            self.assertIn("throughput_pr_ordinary_void=PR: invalid/no-flow multi-v4-r1", proc.stdout)
+            self.assertEqual(shards[-1]["verdict"], "FAIL")
+
+    def test_pr_noflow_without_connectivity_fail_remains_void(self) -> None:
+        """#20405: PR no-flow with clean connectivity still emits VOID."""
+        with tempfile.TemporaryDirectory() as td:
+            win = self._make_window(pathlib.Path(td))
+            _write_summary(
+                pathlib.Path(win["pr"]) / "throughput" / "summary.tsv",
+                no_flow_cell="multi-v4-r1",
+            )
+            proc, shards = self._run_gate(win)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("verdict=VOID", proc.stdout)
+            self.assertEqual(shards[-1]["verdict"], "VOID")
+
+    def test_control_noflow_still_voids_even_with_new_pr_connectivity_fail(self) -> None:
+        """#20405: control invalidation stays global VOID (Precedence rule 2)."""
+        with tempfile.TemporaryDirectory() as td:
+            win = self._make_window(pathlib.Path(td))
+            _write_summary(
+                pathlib.Path(win["ctrl"]) / "throughput" / "summary.tsv",
+                no_flow_cell="multi-v4-r1",
+            )
+            _write_connectivity(
+                pathlib.Path(win["pr"]) / "connectivity" / "connectivity.log",
+                ["cluster: LAN host → internet (1.1.1.1)"],
+            )
+            proc, shards = self._run_gate(win)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("verdict=VOID", proc.stdout)
+            self.assertEqual(shards[-1]["verdict"], "VOID")
+
+    def test_pr_throughput_rc77_f158_remains_global_void_over_connectivity_fail(self) -> None:
+        """#20405: F-158 rc=77 (throughput_rc=77 or command_rc=77) is global VOID (Precedence rule 2)."""
+        with tempfile.TemporaryDirectory() as td:
+            win = self._make_window(pathlib.Path(td))
+            (pathlib.Path(win["pr"]) / "throughput-result.txt").write_text(
+                "throughput_rc=77\n", encoding="utf-8"
+            )
+            _write_connectivity(
+                pathlib.Path(win["pr"]) / "connectivity" / "connectivity.log",
+                ["cluster: LAN host → internet (1.1.1.1)"],
+            )
+            proc, shards = self._run_gate(win)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("verdict=VOID", proc.stdout)
+            self.assertIn("F-158", proc.stdout)
+            self.assertNotIn("FAIL:", proc.stdout)
+            self.assertEqual(shards[-1]["verdict"], "VOID")
+
+            # command_rc=77 inside summary.tsv also stays global VOID even with connectivity FAIL.
+            (pathlib.Path(win["pr"]) / "throughput-result.txt").write_text(
+                "throughput_rc=1\n", encoding="utf-8"
+            )
+            _write_summary(
+                pathlib.Path(win["pr"]) / "throughput" / "summary.tsv",
+                no_flow_cell="multi-v4-r1",
+                no_flow_rc=77,
+            )
+            proc2, shards2 = self._run_gate(win)
+            self.assertEqual(proc2.returncode, 0, proc2.stderr)
+            self.assertIn("verdict=VOID", proc2.stdout)
+            self.assertIn("F-158", proc2.stdout)
+            self.assertNotIn("FAIL:", proc2.stdout)
+            self.assertEqual(shards2[-1]["verdict"], "VOID")
 
 
 if __name__ == "__main__":

@@ -353,7 +353,7 @@ def cluster_cell_key(desc):
             cut=idx
     return f'cluster: {rest[:cut].strip()}'
 
-def read_summary(cell,name):
+def read_summary(cell,name,pr_noflow_voids=None):
     path=cell/'throughput'/'summary.tsv'
     if not path.is_file():
         voids.append(f'{name}: missing {path}')
@@ -382,8 +382,15 @@ def read_summary(cell,name):
             if raw_retr is None or raw_retr.strip()=='':
                 voids.append(f'{name}: missing/empty retransmits for {n}')
                 continue
-            if int(r['command_rc'])!=0 or int(r['receiver_bps'])<=0 or int(r['receiver_bytes'])<=0 or int(raw_retr)<0:
-                voids.append(f'{name}: invalid/no-flow {n} rc={r["command_rc"]} receiver_bps={r["receiver_bps"]} bytes={r["receiver_bytes"]} retransmits={raw_retr}')
+            cmd_rc=int(r['command_rc'])
+            if cmd_rc==77:
+                voids.append(f'{name}: throughput cell {n} exited rc=77 (F-158 lock-contention invocation VOID)')
+            elif cmd_rc!=0 or int(r['receiver_bps'])<=0 or int(r['receiver_bytes'])<=0 or int(raw_retr)<0:
+                msg=f'{name}: invalid/no-flow {n} rc={r["command_rc"]} receiver_bps={r["receiver_bps"]} bytes={r["receiver_bytes"]} retransmits={raw_retr}'
+                if pr_noflow_voids is not None:
+                    pr_noflow_voids.append(msg)
+                else:
+                    voids.append(msg)
         return d
     except Exception as e:
         voids.append(f'{name}: cannot parse {path}: {e}')
@@ -589,10 +596,11 @@ def is_worse(pr_vals,master_vals):
     mm,mq=median_q3(master_vals)
     return (pm>mm and pq>mq),(pm,pq,mm,mq)
 
+pr_throughput_voids=[]
 b=read_summary(baseline,'baseline')
-p=read_summary(pr,'PR')
+p=read_summary(pr,'PR',pr_throughput_voids)
 c=read_summary(control,'fresh master control')
-p2=read_summary(repeat_pr,'repeat PR') if has_repeat else {}
+p2=read_summary(repeat_pr,'repeat PR',pr_throughput_voids) if has_repeat else {}
 c2=read_summary(repeat_control,'repeat fresh master control') if has_repeat else {}
 
 base_conn=inspect_connectivity(baseline,'baseline')
@@ -729,6 +737,7 @@ else:
                 f'unrecognized verdict={pcmp_verdicts[0]!r}'
             )
 
+pr_throughput_incomplete=False
 if not voids:
     if pr_ordinary_voids:
         # Precedence rule 1 (test-connectivity.sh): a measured PR cluster FAIL
@@ -738,6 +747,16 @@ if not voids:
             notes.extend(f'connectivity_pr_ordinary_void={e}' for e in pr_ordinary_voids)
         else:
             voids.extend(pr_ordinary_voids)
+    # #20405: PR throughput no-flow is a PR-side measurement failure, not a
+    # baseline/control/F-158 global invalidation; apply the same sticky
+    # connectivity-FAIL precedence so a measured new PR cluster FAIL is never
+    # discarded as VOID.
+    if pr_throughput_voids:
+        if not voids and new_pr_cluster_fails:
+            notes.extend(f'throughput_pr_ordinary_void={e}' for e in pr_throughput_voids)
+            pr_throughput_incomplete=True
+        else:
+            voids.extend(pr_throughput_voids)
     if pcmp_state=='VOID':
         if not voids and new_pr_cluster_fails:
             notes.append(f'connectivity_comparison_diagnostic={pcmp_msg}')
@@ -752,20 +771,38 @@ if not voids:
             issues.append(pcmp_msg)
 else:
     voids.extend(pr_ordinary_voids)
+    voids.extend(pr_throughput_voids)
     if pcmp_state=='VOID':
         voids.append(pcmp_msg)
 
 # A complete measured set is a precondition; an absent/invalid sample is VOID,
 # not a passing zero and not a product regression.
 if not voids:
-    for cell in (baseline,pr):
-        if rc_file(cell,'throughput-result.txt')!=0:
-            voids.append(f'{cell.name}: throughput runner did not complete successfully')
+    if rc_file(baseline,'throughput-result.txt')!=0:
+        voids.append(f'{baseline.name}: throughput runner did not complete successfully')
+    pr_tp_rc=rc_file(pr,'throughput-result.txt')
+    if not voids and pr_tp_rc==77:
+        voids.append(f'{pr.name}: throughput runner exited rc=77 (F-158 lock-contention invocation VOID)')
+    elif not voids and pr_tp_rc!=0:
+        msg=f'{pr.name}: throughput runner did not complete successfully'
+        if new_pr_cluster_fails:
+            notes.append(f'throughput_pr_ordinary_void={msg}')
+            pr_throughput_incomplete=True
+        else:
+            voids.append(msg)
     if rc_file(control,'throughput-result.txt')!=0:
         voids.append('fresh master control throughput runner did not complete successfully')
     if has_repeat:
-        if rc_file(repeat_pr,'throughput-result.txt')!=0:
-            voids.append('repeat PR throughput runner did not complete successfully')
+        rep_pr_tp_rc=rc_file(repeat_pr,'throughput-result.txt')
+        if not voids and rep_pr_tp_rc==77:
+            voids.append('repeat PR throughput runner exited rc=77 (F-158 lock-contention invocation VOID)')
+        elif not voids and rep_pr_tp_rc!=0:
+            msg='repeat PR throughput runner did not complete successfully'
+            if new_pr_cluster_fails:
+                notes.append(f'throughput_pr_ordinary_void={msg}')
+                pr_throughput_incomplete=True
+            else:
+                voids.append(msg)
         if rc_file(repeat_control,'throughput-result.txt')!=0:
             voids.append('repeat fresh master control throughput runner did not complete successfully')
     if rc_file(baseline,'post-health-result.txt')!=0:
@@ -786,6 +823,7 @@ if not voids:
     lines.extend((f'connectivity_baseline_failures={sorted(bf.elements())}',f'connectivity_pr_failures={sorted(pf.elements())}',
                   f'connectivity_control_failures={sorted(cf.elements())}'))
     lines.extend(notes)
+if not voids and not pr_throughput_incomplete:
     for name in sorted(n for n in expected if n.startswith('single-')):
         base_retr=int(b[name]['retransmits'])
         pr_retr=int(p[name]['retransmits'])
