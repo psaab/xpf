@@ -50,201 +50,31 @@ type neighborProbeTarget struct {
 	linkIndex  int
 }
 
-// collectNeighborProbeTargets returns the deduped target list
-// xpfd actively cares about: static-route next-hops, DHCP gateways,
-// backup router, DNAT pool addresses, static NAT translated
-// addresses, address-book host entries (/32 and /128 only).
-//
-// #1197: extracted from resolveNeighborsInner so both that
-// function and forceProbeNeighbors share one source of truth for
-// the configured-target set.
+// configuredNeighborTargetOpts selects the optional target subsets included
+// by collectConfiguredNeighborTargetsWith (#20348). Both the 15s fill-missing
+// / failed-neighbor-priority collector (collectNeighborProbeTargets) and the
+// 5s critical-gateway / force-probe collector (collectCriticalGatewayTargetsWith)
+// share this single VRF-scoped, HA-ownership-gated derivation.
+type configuredNeighborTargetOpts struct {
+	includeNATAndHostEntries bool
+	includeFabricPeers       bool
+}
+
+// collectNeighborProbeTargets returns the deduped, VRF-scoped, HA-gated
+// configured target list xpfd actively warms: static-route next-hops, DHCP
+// gateways, backup router, DNAT pool addresses, static NAT translated
+// addresses, and address-book host entries (/32 and /128 only).
 func (d *Daemon) collectNeighborProbeTargets(cfg *config.Config) []neighborProbeTarget {
-	var targets []neighborProbeTarget
-	seen := make(map[string]bool)
-	if cfg == nil {
-		return nil
-	}
+	return d.collectNeighborProbeTargetsWith(cfg, defaultCriticalGatewayResolveOps())
+}
 
-	addByLink := func(ip net.IP, linkIndex int) {
-		key := fmt.Sprintf("%s@%d", ip, linkIndex)
-		if seen[key] {
-			return
-		}
-		seen[key] = true
-		targets = append(targets, neighborProbeTarget{neighborIP: ip, linkIndex: linkIndex})
-	}
-
-	addByIP := func(ipStr string) {
-		ip := net.ParseIP(ipStr)
-		if ip == nil {
-			return
-		}
-		routes, err := netlink.RouteGet(ip)
-		if err != nil || len(routes) == 0 {
-			return
-		}
-		neighborIP := ip
-		if gw := routes[0].Gw; gw != nil && !gw.IsUnspecified() {
-			neighborIP = gw
-		}
-		addByLink(neighborIP, routes[0].LinkIndex)
-	}
-
-	addByName := func(ipStr, ifName string) {
-		ip := net.ParseIP(ipStr)
-		if ip == nil {
-			return
-		}
-		resolved := resolveJunosIfName(cfg, ifName)
-		link, err := netlink.LinkByName(resolved)
-		if err != nil {
-			return
-		}
-		addByLink(ip, link.Attrs().Index)
-	}
-
-	addByIPOrConfig := func(ipStr string) {
-		ip := net.ParseIP(ipStr)
-		if ip == nil {
-			return
-		}
-		routes, err := netlink.RouteGet(ip)
-		if err == nil && len(routes) > 0 {
-			neighborIP := ip
-			if gw := routes[0].Gw; gw != nil && !gw.IsUnspecified() {
-				neighborIP = gw
-			}
-			addByLink(neighborIP, routes[0].LinkIndex)
-			return
-		}
-		for name, ifc := range cfg.Interfaces.Interfaces {
-			if ifc == nil {
-				continue
-			}
-			for unitNum, unit := range ifc.Units {
-				if unit == nil {
-					continue
-				}
-				for _, addrStr := range unit.Addresses {
-					_, ipNet, err := net.ParseCIDR(addrStr)
-					if err != nil || !ipNet.Contains(ip) {
-						continue
-					}
-					linuxName := resolveJunosIfName(cfg, name)
-					if unit.VlanID > 0 {
-						linuxName = fmt.Sprintf("%s.%d", linuxName, unit.VlanID)
-					} else if unitNum != 0 {
-						linuxName = fmt.Sprintf("%s.%d", linuxName, unitNum)
-					}
-					link, err := netlink.LinkByName(linuxName)
-					if err != nil {
-						continue
-					}
-					addByLink(ip, link.Attrs().Index)
-					return
-				}
-			}
-		}
-	}
-
-	// 1. Static route next-hops.
-	// Build the combined list in a fresh slice — appending Inet6StaticRoutes
-	// onto cfg.RoutingOptions.StaticRoutes directly would write into that
-	// slice's backing array when it has spare capacity (cap > len), mutating
-	// the shared active-config object. resolveNeighbors runs concurrently with
-	// VRRP-transition and config-apply callers (and, post-#1780, in a guarded
-	// goroutine), so that in-place append is a data race on shared config
-	// (AGY #1781 r1). A pre-sized copy avoids touching the config's arrays.
-	allStaticRoutes := make([]*config.StaticRoute, 0,
-		len(cfg.RoutingOptions.StaticRoutes)+len(cfg.RoutingOptions.Inet6StaticRoutes))
-	allStaticRoutes = append(allStaticRoutes, cfg.RoutingOptions.StaticRoutes...)
-	allStaticRoutes = append(allStaticRoutes, cfg.RoutingOptions.Inet6StaticRoutes...)
-	for _, sr := range allStaticRoutes {
-		if sr.Discard || sr.Reject {
-			continue
-		}
-		for _, nh := range sr.NextHops {
-			if nh.Address == "" {
-				continue
-			}
-			if nh.Interface != "" {
-				addByName(nh.Address, nh.Interface)
-			} else {
-				addByIPOrConfig(nh.Address)
-			}
-		}
-	}
-	for _, ri := range cfg.RoutingInstances {
-		// Same copy-safety as above: never append onto the config's own
-		// StaticRoutes backing array (AGY #1781 r1).
-		riStaticRoutes := make([]*config.StaticRoute, 0,
-			len(ri.StaticRoutes)+len(ri.Inet6StaticRoutes))
-		riStaticRoutes = append(riStaticRoutes, ri.StaticRoutes...)
-		riStaticRoutes = append(riStaticRoutes, ri.Inet6StaticRoutes...)
-		for _, sr := range riStaticRoutes {
-			if sr.Discard || sr.Reject {
-				continue
-			}
-			for _, nh := range sr.NextHops {
-				if nh.Address == "" {
-					continue
-				}
-				if nh.Interface != "" {
-					addByName(nh.Address, nh.Interface)
-				} else {
-					addByIPOrConfig(nh.Address)
-				}
-			}
-		}
-	}
-
-	// 2. DHCP-learned gateways
-	if d.dhcp != nil {
-		for _, lease := range d.dhcp.Leases() {
-			if lease.Gateway.IsValid() {
-				addByName(lease.Gateway.String(), lease.Interface)
-			}
-		}
-	}
-
-	// 3. Backup router next-hop
-	if cfg.System.BackupRouter != "" {
-		addByIP(cfg.System.BackupRouter)
-	}
-
-	// 4. DNAT pool addresses
-	if cfg.Security.NAT.Destination != nil {
-		for _, pool := range cfg.Security.NAT.Destination.Pools {
-			if pool.Address != "" {
-				addByIP(stripCIDR(pool.Address))
-			}
-		}
-	}
-
-	// 5. Static NAT translated addresses
-	for _, rs := range cfg.Security.NAT.Static {
-		for _, rule := range rs.Rules {
-			if rule.Then != "" {
-				addByIP(stripCIDR(rule.Then))
-			}
-		}
-	}
-
-	// 6. Address-book host entries (/32 and /128 only)
-	if cfg.Security.AddressBook != nil {
-		for _, addr := range cfg.Security.AddressBook.Addresses {
-			ip, ipNet, err := net.ParseCIDR(addr.Value)
-			if err != nil {
-				continue
-			}
-			ones, bits := ipNet.Mask.Size()
-			if ones == bits {
-				addByIP(ip.String())
-			}
-		}
-	}
-
-	return targets
+func (d *Daemon) collectNeighborProbeTargetsWith(
+	cfg *config.Config,
+	ops criticalGatewayResolveOps,
+) []neighborProbeTarget {
+	return d.collectConfiguredNeighborTargetsWith(cfg, configuredNeighborTargetOpts{
+		includeNATAndHostEntries: true,
+	}, ops)
 }
 
 // neighborResolveOps carries the netlink/probe operations
@@ -334,11 +164,10 @@ func resolveNeighborTargets(targets []neighborProbeTarget, ops neighborResolveOp
 }
 
 func (d *Daemon) resolveNeighborsInner(cfg *config.Config, waitForReplies bool) {
-	// #1197 v3 (Codex code-review #5): use the shared
-	// collectNeighborProbeTargets helper instead of duplicating
-	// the target-collection logic inline. This is the canonical
-	// target source — drift between resolveNeighborsInner and
-	// forceProbeNeighbors is impossible.
+	// #1197 / #20348: collectNeighborProbeTargets delegates to the single
+	// canonical VRF-scoped, HA-ownership-gated collector
+	// (collectConfiguredNeighborTargetsWith) shared with
+	// collectCriticalGatewayTargetsWith.
 	targets := d.collectNeighborProbeTargets(cfg)
 
 	listNeigh := d.neighListFn
@@ -676,6 +505,16 @@ func (d *Daemon) collectCriticalGatewayTargetsWith(
 	cfg *config.Config,
 	ops criticalGatewayResolveOps,
 ) []neighborProbeTarget {
+	return d.collectConfiguredNeighborTargetsWith(cfg, configuredNeighborTargetOpts{
+		includeFabricPeers: true,
+	}, ops)
+}
+
+func (d *Daemon) collectConfiguredNeighborTargetsWith(
+	cfg *config.Config,
+	opts configuredNeighborTargetOpts,
+	ops criticalGatewayResolveOps,
+) []neighborProbeTarget {
 	if cfg == nil {
 		return nil
 	}
@@ -897,6 +736,15 @@ func (d *Daemon) collectCriticalGatewayTargetsWith(
 		if ri == nil {
 			continue
 		}
+		// Forwarding instances have no bound interfaces (they are FBF target
+		// tables resolving next-hops in the default/main VRF), so route their
+		// static next-hops through addDefaultStatic with full neighborWarmPlan
+		// and HA RG ownership gating (#20348).
+		if ri.InstanceType == "forwarding" {
+			addDefaultStatic(ri.StaticRoutes)
+			addDefaultStatic(ri.Inet6StaticRoutes)
+			continue
+		}
 		var riPrefixes []riPrefix
 		for _, ifRef := range ri.Interfaces {
 			s := cfg.SplitInterfaceUnitRef(ifRef)
@@ -940,20 +788,56 @@ func (d *Daemon) collectCriticalGatewayTargetsWith(
 	if cfg.System.BackupRouter != "" {
 		addByIP(cfg.System.BackupRouter)
 	}
-	d.fabricMu.RLock()
-	var fabricSlots [2]struct {
-		peerIP  net.IP
-		overlay string
+	if opts.includeNATAndHostEntries {
+		if cfg.Security.NAT.Destination != nil {
+			for _, pool := range cfg.Security.NAT.Destination.Pools {
+				if pool != nil && pool.Address != "" {
+					addByIP(stripCIDR(pool.Address))
+				}
+			}
+		}
+		for _, rs := range cfg.Security.NAT.Static {
+			if rs == nil {
+				continue
+			}
+			for _, rule := range rs.Rules {
+				if rule != nil && rule.Then != "" {
+					addByIP(stripCIDR(rule.Then))
+				}
+			}
+		}
+		if cfg.Security.AddressBook != nil {
+			for _, addr := range cfg.Security.AddressBook.Addresses {
+				if addr == nil {
+					continue
+				}
+				ip, ipNet, err := net.ParseCIDR(addr.Value)
+				if err != nil {
+					continue
+				}
+				ones, bits := ipNet.Mask.Size()
+				if ones == bits {
+					addByIP(ip.String())
+				}
+			}
+		}
 	}
-	for i := range d.fabricSlots {
-		fabricSlots[i].peerIP = d.fabricSlots[i].peerIP
-		fabricSlots[i].overlay = d.fabricSlots[i].overlay
-	}
-	d.fabricMu.RUnlock()
-	for _, s := range fabricSlots {
-		if s.peerIP != nil && s.overlay != "" {
-			if link, err := ops.linkByName(s.overlay); err == nil {
-				add(s.peerIP, link.Attrs().Index)
+	if opts.includeFabricPeers {
+		d.fabricMu.RLock()
+		var fabricSlots [2]struct {
+			peerIP  net.IP
+			overlay string
+		}
+		for i := range d.fabricSlots {
+			fabricSlots[i].peerIP = d.fabricSlots[i].peerIP
+			fabricSlots[i].overlay = d.fabricSlots[i].overlay
+		}
+		d.fabricMu.RUnlock()
+		for _, s := range fabricSlots {
+			if s.peerIP != nil && s.overlay != "" {
+				if link, err := ops.linkByName(s.overlay); err == nil {
+					add(s.peerIP, link.Attrs().Index)
+				}
 			}
 		}
 	}

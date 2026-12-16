@@ -422,13 +422,13 @@ func (d *Daemon) forceProbeNeighbors(cfg *config.Config) {
 }
 
 // collectMonitoredNeighbors returns the deduped union of targets we want to
-// keep ARP/NDP-warm:
+// keep ARP/NDP-warm on steady-state force-probe revalidation:
 //  1. Snapshot keys (entries we've published to userspace-dp)
-//  2. Fabric peer IPs
+//  2. Critical configured route gateways via collectCriticalGatewayTargetsWith
+//     (backed by the same VRF-scoped, HA-gated collector as resolveNeighbors,
+//     #20348)
+//  3. Fabric peer IPs (elevated to criticalityFabric)
 //
-// resolveNeighbors owns the configured-target list; this collector adds
-// snapshot entries (including configured neighbors already published) and
-// fabric peers for steady-state revalidation.
 // Targets are returned in deterministic priority order: tier, criticality, link
 // index, then IP address.
 func (d *Daemon) collectMonitoredNeighbors(cfg *config.Config) []probeTarget {
@@ -543,25 +543,12 @@ func (d *Daemon) collectMonitoredNeighborsWith(
 		}
 	}
 
-	// (Source 2 removed per Copilot review.)
-	// Configured next-hops + NAT + address-book targets are
-	// covered by resolveNeighborsInner (which has skip-stale
-	// semantics — appropriate for "fill in missing" rather than
-	// "re-validate stale"). Including them here would duplicate
-	// every probe at all 3 call sites (startup, 15s tick, VRRP
-	// takeover) — exactly when minimizing ARP burst matters most.
-	//
-	// forceProbeNeighbors's job is to RE-VALIDATE entries we've
-	// already seen (snapshot keys) and the cluster fabric peers
-	// that must stay warm. Cold-start "fill missing" is
-	// resolveNeighbors's responsibility.
-
-	// Source 2 (#19232): configured route gateways (static routes, DHCP
-	// gateways, backup router) get criticalityNextHop so they are never
-	// crowded out by normal snapshot entries under cap pressure and still get
-	// re-probed if kernel GC evicted them from the snapshot. Cluster-owned
-	// addresses and standby RETHs are already filtered out by
-	// collectCriticalGatewayTargetsWith.
+	// Source 2 (#19232, #20348): configured route gateways (static routes, DHCP
+	// gateways, backup router) from the canonical VRF-scoped, HA-gated collector
+	// get criticalityNextHop so they are never crowded out by normal snapshot
+	// entries under cap pressure and still get re-probed if kernel GC evicted
+	// them from the snapshot. NAT and address-book host entries remain on
+	// resolveNeighborsInner's fill-missing pass so force-probe stays bounded.
 	for _, gw := range d.collectCriticalGatewayTargetsWith(cfg, gwOps) {
 		addTarget(gw.neighborIP, gw.linkIndex, criticalityNextHop)
 	}
@@ -589,8 +576,3 @@ func (d *Daemon) collectMonitoredNeighborsWith(
 	sortProbeTargets(targets)
 	return targets
 }
-
-// (collectResolveTargets was sketched here but removed: the
-// existing resolveNeighborsInner already covers configured
-// next-hops at activation, and snapshot keys cover the
-// steady-state set. Re-derivation here would just drift.)
