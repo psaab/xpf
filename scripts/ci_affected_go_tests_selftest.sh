@@ -78,7 +78,15 @@ contains "$sel" "github.com/psaab/xpf/pkg/memlockcensus" \
 scratch_root=${TMPDIR:-/var/worktrees/.cache/tmpdir}
 mkdir -p "$scratch_root" || exit 1
 tmp=$(TMPDIR="$scratch_root" mktemp -d) || exit 1
-trap 'rm -rf "$tmp"' EXIT
+decoy_pid=""
+cleanup_selftest() {
+  if [ -n "${decoy_pid:-}" ]; then
+    kill -TERM "$decoy_pid" 2>/dev/null || true
+    wait "$decoy_pid" 2>/dev/null || true
+  fi
+  rm -rf "$tmp"
+}
+trap cleanup_selftest EXIT
 git clone --quiet --no-hardlinks "$root" "$tmp/clone" 2>/dev/null
 git -C "$tmp/clone" checkout --quiet -B selftest HEAD
 git -C "$tmp/clone" config user.email selftest@example.invalid
@@ -541,15 +549,68 @@ EOF19090
 git -C "$tmp/clone" add pkg/policymatch/zz_interrupted_19090_test.go
 git -C "$tmp/clone" commit --quiet -m "selftest: a head run interrupted before its state check"
 interrupted_head=$(git -C "$tmp/clone" rev-parse HEAD)
+
+# #20488: walk only the process subtree rooted at $1 so a sibling lane's
+# concurrent `testguard-run.sh ... policymatch` process can never be signaled.
+find_descendant_pid() {
+  python3 - "$1" "$2" <<'PY'
+import re, subprocess, sys
+root = int(sys.argv[1])
+pat = re.compile(sys.argv[2])
+out = subprocess.check_output(["ps", "-eww", "-o", "pid=,ppid=,args="], text=True)
+children = {}
+args_by_pid = {}
+for line in out.splitlines():
+    parts = line.strip().split(None, 2)
+    if len(parts) < 3:
+        continue
+    pid, ppid, args = int(parts[0]), int(parts[1]), parts[2]
+    children.setdefault(ppid, []).append(pid)
+    args_by_pid[pid] = args
+queue = list(children.get(root, ()))
+seen = {root}
+matches = []
+while queue:
+    pid = queue.pop(0)
+    if pid in seen:
+        continue
+    seen.add(pid)
+    if pat.search(args_by_pid.get(pid, "")):
+        matches.append(pid)
+    queue.extend(children.get(pid, ()))
+if matches:
+    print(matches[0])
+PY
+}
+
+# Start an older same-user decoy matching the old host-wide pgrep pattern so
+# R4b proves it signals only its own descendant and leaves sibling lanes intact.
+# Keep the shell argv intact for 300s (> the 180s wait loop) and reap the sleep
+# child on TERM so no orphan sleep leaks on normal or early exit.
+cat > "$tmp/testguard-run.sh" <<'EOFDEC'
+#!/bin/sh
+trap 'kill "${spid:-}" 2>/dev/null || true; exit 0' TERM INT
+sleep 300 &
+spid=$!
+wait "$spid"
+EOFDEC
+chmod +x "$tmp/testguard-run.sh"
+sh "$tmp/testguard-run.sh" go test ./pkg/policymatch </dev/null >/dev/null 2>&1 &
+decoy_pid=$!
+
 rm -f "$tmp/started19090"
 (cd "$tmp/clone" && TG19090_STARTED="$tmp/started19090" \
   bash "$selector" --packages-file "$guard_packages" "$fixture_base" "$interrupted_head" >"$tmp/int19090.out" 2>&1) &
 ipid=$!
 i=0
 while [ ! -e "$tmp/started19090" ] && kill -0 "$ipid" 2>/dev/null && [ "$i" -lt 1800 ]; do sleep 0.1; i=$((i + 1)); done
-tg=$(pgrep -o -f 'testguard-run\.sh .*policymatch')
+tg=$(find_descendant_pid "$ipid" 'testguard-run\.sh .*policymatch')
 if [ -z "$tg" ]; then
   bad "R4b (#19090): FIXTURE: no head testguard-run process to interrupt"
+  wait "$ipid"
+elif [ "$tg" = "$decoy_pid" ]; then
+  bad "R4b (#20488): descendant lookup selected unrelated decoy pid $decoy_pid"
+  kill -TERM "$ipid" 2>/dev/null || true
   wait "$ipid"
 else
   kill -TERM "$tg"
@@ -561,7 +622,15 @@ else
         bad "R4b (#19090): named the incomplete check but exited $rc, want 1" ;;
     *) bad "R4b (#19090): an interrupted head run was not an incomplete-check FAIL: rc=$rc out=$(printf '%s' "$out" | tail -5)" ;;
   esac
+  if kill -0 "$decoy_pid" 2>/dev/null; then
+    ok "R4b (#20488): older matching decoy process survived (only own descendant signaled)"
+  else
+    bad "R4b (#20488): older matching decoy process was killed"
+  fi
 fi
+kill -TERM "$decoy_pid" 2>/dev/null || true
+wait "$decoy_pid" 2>/dev/null || true
+decoy_pid=""
 git -C "$tmp/clone" reset --quiet --hard "$fixture_base"
 
 # 4g. #16723 fold: the default two-SHA invocation (no --packages-file)
