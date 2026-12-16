@@ -76,6 +76,9 @@ type Options struct {
 	ColdPathSampleMask *uint64
 	// #19808: optional Unix domain socket path for local CNI plugin REST API.
 	CNISocket string
+	// #20040: optional persisted CNI port inventory path (defaults to cni-ports.json
+	// beside CNISocket when CNISocket is configured).
+	CNIStatePath string
 	// #19808: optional Kubernetes API reconciler config (nil = disabled unless XPF_K8S_ENABLED=1).
 	K8sConfig *k8s.ReconcilerConfig
 }

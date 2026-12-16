@@ -2,11 +2,13 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -19,6 +21,7 @@ import (
 	"github.com/psaab/xpf/pkg/fwdstatus"
 	"github.com/psaab/xpf/pkg/logging"
 	"github.com/psaab/xpf/pkg/routing"
+	"github.com/vishvananda/netlink"
 )
 
 const (
@@ -38,7 +41,10 @@ type cniDataplanePlumber interface {
 type daemonCNIPortManager struct {
 	d                 *Daemon
 	plumber           cniDataplanePlumber
+	rib               *routing.EphemeralRIB
 	nowFn             func() time.Time
+	hostLinkExists    func(api.CNIPortInfo) bool
+	statePath         string
 	maxPort           int
 	heartbeatInterval time.Duration
 
@@ -56,11 +62,37 @@ type daemonCNIPortManager struct {
 	hbDone   chan struct{}
 }
 
+type persistedCNIPortsFile struct {
+	Version int               `json:"version"`
+	Ports   []api.CNIPortInfo `json:"ports"`
+}
+
+func defaultCNIHostLinkExists(info api.CNIPortInfo) bool {
+	if strings.EqualFold(info.Mode, "memif") {
+		if info.MemifSock == "" {
+			return false
+		}
+		_, err := os.Stat(info.MemifSock)
+		return err == nil
+	}
+	if info.HostIf == "" {
+		return false
+	}
+	_, err := netlink.LinkByName(info.HostIf)
+	return err == nil
+}
+
 func newDaemonCNIPortManager(d *Daemon, plumber cniDataplanePlumber) *daemonCNIPortManager {
+	statePath := ""
+	if d != nil {
+		statePath = d.effectiveCNIStatePath()
+	}
 	return &daemonCNIPortManager{
 		d:                 d,
 		plumber:           plumber,
 		nowFn:             time.Now,
+		hostLinkExists:    defaultCNIHostLinkExists,
+		statePath:         statePath,
 		maxPort:           maxCNIEphemeralPorts,
 		heartbeatInterval: routing.MaxEphemeralTTL / 3,
 		ports:             make(map[string]api.CNIPortInfo),
@@ -79,6 +111,10 @@ func (d *Daemon) CNIManager() api.CNIManager {
 }
 
 func (m *daemonCNIPortManager) AttachPort(ctx context.Context, req api.CNIAttachRequest) (api.CNIPortInfo, error) {
+	return m.attachPort(ctx, req, true)
+}
+
+func (m *daemonCNIPortManager) attachPort(ctx context.Context, req api.CNIAttachRequest, persist bool) (api.CNIPortInfo, error) {
 	if m.shuttingDown.Load() {
 		return api.CNIPortInfo{}, api.ErrCNIShuttingDown
 	}
@@ -129,6 +165,11 @@ func (m *daemonCNIPortManager) AttachPort(ctx context.Context, req api.CNIAttach
 	m.ports[req.HostIf] = info
 	m.mu.Unlock()
 
+	if persist {
+		if err := m.persistPortsLocked(); err != nil {
+			slog.Warn("cni: failed to persist attached port state", "host_if", info.HostIf, "err", err)
+		}
+	}
 	m.ensureRouteHeartbeatLocked()
 
 	slog.Info("cni: attached ephemeral pod port",
@@ -158,6 +199,9 @@ func (m *daemonCNIPortManager) DetachPort(ctx context.Context, hostIf string) (b
 		m.mu.Lock()
 		delete(m.ports, hostIf)
 		m.mu.Unlock()
+		if err := m.persistPortsLocked(); err != nil {
+			slog.Warn("cni: failed to persist detached port state", "host_if", hostIf, "err", err)
+		}
 		slog.Info("cni: detached ephemeral pod port", "host_if", hostIf, "pod_ip", info.PodIP)
 	}
 	return existed, nil
@@ -210,6 +254,129 @@ func (m *daemonCNIPortManager) Close(ctx context.Context, preservePorts bool) er
 		m.mu.Lock()
 		delete(m.ports, p.HostIf)
 		m.mu.Unlock()
+	}
+	if err := m.persistPortsLocked(); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+func (m *daemonCNIPortManager) persistPortsLocked() error {
+	return m.persistPortSliceLocked(m.ListPorts())
+}
+
+func (m *daemonCNIPortManager) persistPortSliceLocked(snapshot []api.CNIPortInfo) error {
+	if m == nil || m.statePath == "" {
+		return nil
+	}
+	sort.Slice(snapshot, func(i, j int) bool { return snapshot[i].HostIf < snapshot[j].HostIf })
+	payload, err := json.Marshal(persistedCNIPortsFile{
+		Version: 1,
+		Ports:   snapshot,
+	})
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(m.statePath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmpPath := m.statePath + ".tmp"
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(payload); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return os.Rename(tmpPath, m.statePath)
+}
+
+// RestorePersistedPorts reloads previously attached CNI pod ports after a
+// daemon restart, re-plumbing dataplane attachments and re-programming pod
+// ephemeral host routes for every surviving host veth/memif socket while
+// pruning pods that disappeared during downtime (#20040).
+func (m *daemonCNIPortManager) RestorePersistedPorts(ctx context.Context) error {
+	if m == nil || m.statePath == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(m.statePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read persisted CNI ports %q: %w", m.statePath, err)
+	}
+	var file persistedCNIPortsFile
+	if err := json.Unmarshal(raw, &file); err != nil {
+		return fmt.Errorf("decode persisted CNI ports %q: %w", m.statePath, err)
+	}
+	existsFn := m.hostLinkExists
+	if existsFn == nil {
+		existsFn = defaultCNIHostLinkExists
+	}
+	var (
+		errs            []error
+		restored        int
+		pruned          int
+		failedSurviving = make(map[string]api.CNIPortInfo)
+	)
+	for _, p := range file.Ports {
+		if !existsFn(p) {
+			pruned++
+			slog.Info("cni: pruning vanished persisted pod port on startup",
+				"host_if", p.HostIf, "pod_ip", p.PodIP)
+			continue
+		}
+		req := api.CNIAttachRequest{
+			HostIf:    p.HostIf,
+			Mode:      p.Mode,
+			PodIP:     p.PodIP,
+			Gateway:   p.Gateway,
+			Zone:      p.Zone,
+			VRF:       p.VRF,
+			MemifSock: p.MemifSock,
+		}
+		// Do not rewrite cni-ports.json inside the loop so a mid-restore crash
+		// or transient attach failure never erases surviving pods from disk (#20040).
+		if _, err := m.attachPort(ctx, req, false); err != nil {
+			errs = append(errs, fmt.Errorf("restore CNI port %s (%s): %w", p.HostIf, p.PodIP, err))
+			failedSurviving[p.HostIf] = p
+			continue
+		}
+		restored++
+	}
+	m.opMu.Lock()
+	byHost := make(map[string]api.CNIPortInfo, len(failedSurviving)+len(m.ports))
+	for hostIf, p := range failedSurviving {
+		byHost[hostIf] = p
+	}
+	for _, p := range m.ListPorts() {
+		byHost[p.HostIf] = p
+	}
+	retained := make([]api.CNIPortInfo, 0, len(byHost))
+	for _, p := range byHost {
+		retained = append(retained, p)
+	}
+	persistErr := m.persistPortSliceLocked(retained)
+	m.opMu.Unlock()
+	if persistErr != nil {
+		errs = append(errs, persistErr)
+	}
+	if restored > 0 || pruned > 0 {
+		slog.Info("cni: reconciled persisted pod ports on startup",
+			"restored", restored, "pruned", pruned)
 	}
 	return errors.Join(errs...)
 }
@@ -337,6 +504,12 @@ func (m *daemonCNIPortManager) plumbDetach(ctx context.Context, hostIf string) e
 }
 
 func (m *daemonCNIPortManager) ephemeralRIB() *routing.EphemeralRIB {
+	if m.rib != nil {
+		if !m.rib.HasApplier() {
+			return nil
+		}
+		return m.rib
+	}
 	if m.d == nil || m.d.routing == nil {
 		return nil
 	}
@@ -399,6 +572,30 @@ func (d *Daemon) effectiveCNISocketPath() string {
 	return sockPath
 }
 
+func (d *Daemon) effectiveCNIStatePath() string {
+	if d == nil {
+		return ""
+	}
+	if p := strings.TrimSpace(d.opts.CNIStatePath); p != "" {
+		return p
+	}
+	if sock := d.effectiveCNISocketPath(); sock != "" {
+		return filepath.Join(filepath.Dir(sock), "cni-ports.json")
+	}
+	return ""
+}
+
+func (d *Daemon) restoreCNIPortsIfConfigured(ctx context.Context) error {
+	if d == nil || d.effectiveCNIStatePath() == "" {
+		return nil
+	}
+	mgr, ok := d.CNIManager().(*daemonCNIPortManager)
+	if !ok || mgr == nil {
+		return nil
+	}
+	return mgr.RestorePersistedPorts(ctx)
+}
+
 // startStandaloneCNIUnixSocketIfConfigured starts the CNI Unix REST listener
 // when APIAddr is empty (HTTP server disabled) but CNISocket / XPF_CNI_SOCKET
 // is explicitly configured (#19808).
@@ -422,6 +619,9 @@ func (d *Daemon) startCNIUnixSocketIfConfigured(ctx context.Context, srv *api.Se
 	sockPath := d.effectiveCNISocketPath()
 	if sockPath == "" {
 		return
+	}
+	if err := d.restoreCNIPortsIfConfigured(ctx); err != nil {
+		slog.Warn("cni: partial error restoring persisted pod ports at startup", "err", err)
 	}
 	ln, err := api.ListenUnix(sockPath)
 	if err != nil {

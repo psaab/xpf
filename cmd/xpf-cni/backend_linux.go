@@ -485,6 +485,23 @@ func (b *LinuxBackend) CheckPod(conf *NetConf, args CmdArgs) error {
 		if _, err := os.Stat(sock); err != nil {
 			return fmt.Errorf("memif socket %q missing: %w", sock, err)
 		}
+		if conf.Socket != "" {
+			var lease *netip.Prefix
+			if conf.IPAM.StaticIP == "" && (conf.IPAM.Subnet != "" || len(conf.IPAM.Ranges) > 0) {
+				var err error
+				lease, err = b.lookupLease(conf, args)
+				if err != nil {
+					return fmt.Errorf("lookup ipam lease: %w", err)
+				}
+			}
+			want, err := resolveExpectedPodState(conf, args, lease)
+			if err != nil {
+				return err
+			}
+			if err := b.ensureDaemonAttachment(conf, hostIf, want.PodIP, PodWireResult{MemifSock: sock}); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
 	var lease *netip.Prefix
@@ -552,7 +569,15 @@ func (b *LinuxBackend) CheckPod(conf *NetConf, args CmdArgs) error {
 	if err != nil {
 		return fmt.Errorf("list pod routes: %w", err)
 	}
-	return verifyPodLinkState(pl.Attrs().Index, addrs, routes, want)
+	if err := verifyPodLinkState(pl.Attrs().Index, addrs, routes, want); err != nil {
+		return err
+	}
+	if conf.Socket != "" {
+		if err := b.ensureDaemonAttachment(conf, hostIf, want.PodIP, PodWireResult{}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (b *LinuxBackend) TeardownPod(conf *NetConf, args CmdArgs) error {
@@ -615,6 +640,68 @@ func (b *LinuxBackend) DetachDataplane(conf *NetConf, hostIf string) error {
 		return err
 	}
 	return unixHTTPJSON(conf.Socket, http.MethodPost, "/api/v1/cni/detach", body)
+}
+
+type daemonCNIPortEntry struct {
+	HostIf string `json:"host_if"`
+	PodIP  string `json:"pod_ip"`
+}
+
+type daemonCNIPortsResponse struct {
+	Success bool                 `json:"success"`
+	Data    []daemonCNIPortEntry `json:"data"`
+	Error   string               `json:"error,omitempty"`
+}
+
+// ensureDaemonAttachment queries xpfd GET /api/v1/cni/ports during CNI CHECK
+// and re-attaches the pod port + host route if missing or drifted (for example
+// after an xpfd restart) (#20040).
+func (b *LinuxBackend) ensureDaemonAttachment(conf *NetConf, hostIf string, podIP netip.Prefix, wire PodWireResult) error {
+	raw, err := unixHTTPGet(conf.Socket, "/api/v1/cni/ports")
+	if err != nil {
+		return fmt.Errorf("query xpfd CNI ports: %w", err)
+	}
+	var resp daemonCNIPortsResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return fmt.Errorf("decode xpfd CNI ports response: %w", err)
+	}
+	wantIP := podIP.Addr().Unmap().String()
+	for _, p := range resp.Data {
+		if p.HostIf == hostIf && p.PodIP == wantIP {
+			return nil
+		}
+	}
+	if err := b.AttachDataplane(conf, hostIf, podIP, wire); err != nil {
+		return fmt.Errorf("repair missing xpfd CNI attachment for %s (%s): %w", hostIf, wantIP, err)
+	}
+	return nil
+}
+
+func unixHTTPGet(sockPath, path string) ([]byte, error) {
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
+		},
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Timeout: 10 * time.Second, Transport: transport}
+	req, err := http.NewRequest(http.MethodGet, "http://xpf"+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("xpfd GET %s returned HTTP %d: %s", path, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return body, nil
 }
 
 func unixHTTPJSON(sockPath, method, path string, body []byte) error {
