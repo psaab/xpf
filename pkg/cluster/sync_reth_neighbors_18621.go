@@ -45,6 +45,12 @@ const (
 	maxRethNeighborNameLen        = 64
 	maxRethOwnerRGIDs             = 256
 	rethNeighborHeaderLen         = 8 // version(1) + flags(1) + ownerRGCount(2) + entryCount(4)
+
+	// RethNeighborFlagIncomplete indicates that the sender omitted one or more
+	// owned RGs from OwnerRGIDs and Entries because collection failed on at
+	// least one unit/family or because the RG exceeded MaxSyncedRethNeighbors
+	// (#20345). Omitted RGs must not be pruned on the standby.
+	RethNeighborFlagIncomplete uint8 = 1 << 0
 )
 
 // SyncedRethNeighbor is one publishable unicast neighbor learned on a
@@ -61,11 +67,15 @@ type SyncedRethNeighbor struct {
 }
 
 // RethNeighborSnapshot is one full-set snapshot of publishable RETH neighbors
-// owned by the sender. OwnerRGIDs names every data RG (> 0) the sender is
-// currently primary for, allowing the standby to clear stale peer-synced hints
-// on an owned RG whose neighbor set became empty while leaving other RGs
-// untouched.
+// owned by the sender. OwnerRGIDs names ONLY the data RGs (> 0) for which the
+// sender completed full collection across all units and both IPv4/IPv6
+// families and whose complete entry set fit within MaxSyncedRethNeighbors
+// without truncation (#20345). This allows the standby to clear stale
+// peer-synced hints on completely collected RGs (including genuinely empty
+// ones) while preserving warm hints on any RG omitted due to collection
+// failure or cap overflow.
 type RethNeighborSnapshot struct {
+	Flags      uint8
 	OwnerRGIDs []int
 	Entries    []SyncedRethNeighbor
 }
@@ -211,7 +221,7 @@ func encodeRethNeighborSnapshot(snap RethNeighborSnapshot) ([]byte, error) {
 	// Pass 2: single allocation, write exact wire layout.
 	buf := make([]byte, totalLen)
 	buf[0] = rethNeighborWireVersion
-	buf[1] = 0 // reserved flags
+	buf[1] = snap.Flags
 	binary.LittleEndian.PutUint16(buf[2:4], uint16(len(snap.OwnerRGIDs)))
 	binary.LittleEndian.PutUint32(buf[4:8], uint32(len(snap.Entries)))
 	off := rethNeighborHeaderLen
@@ -321,6 +331,7 @@ func decodeRethNeighborSnapshot(data []byte) (RethNeighborSnapshot, bool) {
 
 	// Pass 2: validated; allocate exact slices and copy fields.
 	out := RethNeighborSnapshot{
+		Flags:      data[1],
 		OwnerRGIDs: make([]int, ownerCount),
 		Entries:    make([]SyncedRethNeighbor, entryCount),
 	}

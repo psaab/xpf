@@ -171,11 +171,13 @@ func (d *Daemon) buildOwnedRethNeighborSnapshot(cfg *config.Config) cluster.Reth
 	// Deterministic RETH ordering and locally-primary RG discovery.
 	rethNames := make([]string, 0, len(rgOwners))
 	ownerRGSet := make(map[int]struct{})
+	incompleteRG := make(map[int]bool)
 	for rethName, rg := range rgOwners {
 		if rg <= 0 || rg > 0xffff || !d.rethNeighborRGPrimary(rg) {
 			continue
 		}
 		if len(rethName) == 0 || len(rethName) > maxSyncedRethNameLen {
+			incompleteRG[rg] = true
 			continue
 		}
 		rethNames = append(rethNames, rethName)
@@ -185,16 +187,18 @@ func (d *Daemon) buildOwnedRethNeighborSnapshot(cfg *config.Config) cluster.Reth
 		return cluster.RethNeighborSnapshot{}
 	}
 	sort.Strings(rethNames)
-	ownerRGIDs := make([]int, 0, len(ownerRGSet))
+	candidateRGIDs := make([]int, 0, len(ownerRGSet))
 	for rg := range ownerRGSet {
-		ownerRGIDs = append(ownerRGIDs, rg)
+		candidateRGIDs = append(candidateRGIDs, rg)
 	}
-	sort.Ints(ownerRGIDs)
+	sort.Ints(candidateRGIDs)
 	var allowedOwnerRG map[int]struct{}
-	if len(ownerRGIDs) > maxSyncedOwnerRGIDs {
-		ownerRGIDs = ownerRGIDs[:maxSyncedOwnerRGIDs]
-		allowedOwnerRG = make(map[int]struct{}, len(ownerRGIDs))
-		for _, rg := range ownerRGIDs {
+	anyIncomplete := false
+	if len(candidateRGIDs) > maxSyncedOwnerRGIDs {
+		candidateRGIDs = candidateRGIDs[:maxSyncedOwnerRGIDs]
+		anyIncomplete = true
+		allowedOwnerRG = make(map[int]struct{}, len(candidateRGIDs))
+		for _, rg := range candidateRGIDs {
 			allowedOwnerRG[rg] = struct{}{}
 		}
 	}
@@ -209,7 +213,7 @@ func (d *Daemon) buildOwnedRethNeighborSnapshot(cfg *config.Config) cluster.Reth
 		addr     netip.Addr
 	}
 	seen := make(map[dedupKey]struct{})
-	entries := make([]cluster.SyncedRethNeighbor, 0)
+	entriesByRG := make(map[int][]cluster.SyncedRethNeighbor, len(candidateRGIDs))
 
 	for _, rethName := range rethNames {
 		rg := rgOwners[rethName]
@@ -221,8 +225,12 @@ func (d *Daemon) buildOwnedRethNeighborSnapshot(cfg *config.Config) cluster.Reth
 				continue
 			}
 		}
+		if incompleteRG[rg] {
+			continue
+		}
 		ifc := cfg.Interfaces.Interfaces[rethName]
 		if ifc == nil {
+			incompleteRG[rg] = true
 			continue
 		}
 		ifcName := ifc.Name
@@ -231,7 +239,11 @@ func (d *Daemon) buildOwnedRethNeighborSnapshot(cfg *config.Config) cluster.Reth
 		}
 		unitNums := make([]int, 0, len(ifc.Units))
 		for uNum, unit := range ifc.Units {
-			if unit == nil || uNum < 0 || uNum > 0xffff {
+			if unit == nil {
+				continue
+			}
+			if uNum < 0 || uNum > 0xffff {
+				incompleteRG[rg] = true
 				continue
 			}
 			unitNums = append(unitNums, uNum)
@@ -239,22 +251,36 @@ func (d *Daemon) buildOwnedRethNeighborSnapshot(cfg *config.Config) cluster.Reth
 		sort.Ints(unitNums)
 
 		for _, uNum := range unitNums {
+			if incompleteRG[rg] {
+				break
+			}
 			unit := ifc.Units[uNum]
 			if unit.VlanID < 0 || unit.VlanID > 4094 {
-				continue
+				incompleteRG[rg] = true
+				break
 			}
 			ifname := unitLinuxName(cfg, ifcName, uNum, unit)
 			link, err := d.rethNeighborLinkByName(ifname)
 			if err != nil || link == nil || link.Attrs() == nil || link.Attrs().Index <= 0 {
-				continue
+				// #20345: failed link lookup means this RG's collection is
+				// incomplete; omit it from authoritative OwnerRGIDs so the
+				// standby keeps its existing warm hints.
+				incompleteRG[rg] = true
+				break
 			}
 			ifindex := link.Attrs().Index
 			bcasts := unitDirectedBroadcastsV4(unit)
 
 			for _, fam := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
+				if incompleteRG[rg] {
+					break
+				}
 				neighs, err := d.rethNeighborList(ifindex, fam)
 				if err != nil {
-					continue
+					// #20345: failed family dump means this RG is partial;
+					// never claim full coverage for it.
+					incompleteRG[rg] = true
+					break
 				}
 				wireFam := uint8(4)
 				if fam == netlink.FAMILY_V6 {
@@ -300,6 +326,14 @@ func (d *Daemon) buildOwnedRethNeighborSnapshot(cfg *config.Config) cluster.Reth
 					}
 					seen[dk] = struct{}{}
 
+					// #20345: bound per-RG collection memory and mark the RG
+					// incomplete rather than truncating it silently under an
+					// authoritative OwnerRGIDs claim.
+					if len(entriesByRG[rg]) >= cluster.MaxSyncedRethNeighbors {
+						incompleteRG[rg] = true
+						break
+					}
+
 					var ipCopy net.IP
 					if wireFam == 4 {
 						a4 := addr.As4()
@@ -310,7 +344,7 @@ func (d *Daemon) buildOwnedRethNeighborSnapshot(cfg *config.Config) cluster.Reth
 					}
 					macCopy := make(net.HardwareAddr, 6)
 					copy(macCopy, n.HardwareAddr[:6])
-					entries = append(entries, cluster.SyncedRethNeighbor{
+					entriesByRG[rg] = append(entriesByRG[rg], cluster.SyncedRethNeighbor{
 						RethName: rethName,
 						Unit:     uint16(uNum),
 						VlanID:   uint16(unit.VlanID),
@@ -324,30 +358,55 @@ func (d *Daemon) buildOwnedRethNeighborSnapshot(cfg *config.Config) cluster.Reth
 		}
 	}
 
-	sort.Slice(entries, func(i, j int) bool {
-		if entries[i].RGID != entries[j].RGID {
-			return entries[i].RGID < entries[j].RGID
+	// #20345: pack ONLY completely collected whole RGs into the bounded
+	// snapshot. Any RG with a collection error or whose entries exceed the
+	// remaining MaxSyncedRethNeighbors budget is omitted from OwnerRGIDs and
+	// Entries so the standby preserves its prior warm PEER_SYNCED hints
+	// instead of pruning omitted entries. Complete empty RGs fit with 0
+	// entries and still prune stale hints.
+	completeOwnerRGIDs := make([]int, 0, len(candidateRGIDs))
+	entries := make([]cluster.SyncedRethNeighbor, 0)
+	var omittedRGs []int
+	for _, rg := range candidateRGIDs {
+		if incompleteRG[rg] {
+			anyIncomplete = true
+			omittedRGs = append(omittedRGs, rg)
+			continue
 		}
-		if entries[i].RethName != entries[j].RethName {
-			return entries[i].RethName < entries[j].RethName
+		rgEntries := entriesByRG[rg]
+		if len(entries)+len(rgEntries) > cluster.MaxSyncedRethNeighbors {
+			anyIncomplete = true
+			omittedRGs = append(omittedRGs, rg)
+			continue
 		}
-		if entries[i].Unit != entries[j].Unit {
-			return entries[i].Unit < entries[j].Unit
-		}
-		if entries[i].VlanID != entries[j].VlanID {
-			return entries[i].VlanID < entries[j].VlanID
-		}
-		if entries[i].Family != entries[j].Family {
-			return entries[i].Family < entries[j].Family
-		}
-		return bytes.Compare(entries[i].IP, entries[j].IP) < 0
-	})
-	if len(entries) > cluster.MaxSyncedRethNeighbors {
-		entries = entries[:cluster.MaxSyncedRethNeighbors]
+		sort.Slice(rgEntries, func(i, j int) bool {
+			if rgEntries[i].RethName != rgEntries[j].RethName {
+				return rgEntries[i].RethName < rgEntries[j].RethName
+			}
+			if rgEntries[i].Unit != rgEntries[j].Unit {
+				return rgEntries[i].Unit < rgEntries[j].Unit
+			}
+			if rgEntries[i].VlanID != rgEntries[j].VlanID {
+				return rgEntries[i].VlanID < rgEntries[j].VlanID
+			}
+			if rgEntries[i].Family != rgEntries[j].Family {
+				return rgEntries[i].Family < rgEntries[j].Family
+			}
+			return bytes.Compare(rgEntries[i].IP, rgEntries[j].IP) < 0
+		})
+		completeOwnerRGIDs = append(completeOwnerRGIDs, rg)
+		entries = append(entries, rgEntries...)
+	}
+	var flags uint8
+	if anyIncomplete {
+		flags |= cluster.RethNeighborFlagIncomplete
+		slog.Debug("cluster: omitted incomplete or cap-exceeding RGs from RETH neighbor sync snapshot (#20345)",
+			"omitted_rgs", omittedRGs, "complete_rgs", completeOwnerRGIDs, "entries", len(entries))
 	}
 
 	return cluster.RethNeighborSnapshot{
-		OwnerRGIDs: ownerRGIDs,
+		Flags:      flags,
+		OwnerRGIDs: completeOwnerRGIDs,
 		Entries:    entries,
 	}
 }
@@ -544,6 +603,12 @@ func (d *Daemon) applyReceivedRethNeighborsAtEpoch(snap cluster.RethNeighborSnap
 		if e.RGID == 0 || d.rethNeighborRGPrimary(int(e.RGID)) {
 			continue
 		}
+		// #20345: only accept entries for RGs explicitly declared complete in
+		// snap.OwnerRGIDs; never expand standbyRGSet from an unowned/partial
+		// entry and trigger Pass-1 pruning on an incomplete RG.
+		if _, authorized := standbyRGSet[int(e.RGID)]; !authorized {
+			continue
+		}
 		if !isSyncableUnicastMAC(e.MAC) {
 			continue
 		}
@@ -582,7 +647,6 @@ func (d *Daemon) applyReceivedRethNeighborsAtEpoch(snap cluster.RethNeighborSnap
 		if _, isBcast := ru.bcasts[addr]; isBcast {
 			continue
 		}
-		standbyRGSet[int(e.RGID)] = struct{}{}
 		resolved = append(resolved, dpuserspace.NeighborSnapshot{
 			Interface: ru.ifname,
 			Ifindex:   ru.ifindex,
@@ -655,6 +719,7 @@ func (d *Daemon) nudgeRethNeighborSyncImmediate() {
 func fingerprintRethNeighborSnapshot(snap cluster.RethNeighborSnapshot) uint64 {
 	h := fnv.New64a()
 	var buf [8]byte
+	_, _ = h.Write([]byte{snap.Flags})
 	binary.LittleEndian.PutUint32(buf[:4], uint32(len(snap.OwnerRGIDs)))
 	binary.LittleEndian.PutUint32(buf[4:8], uint32(len(snap.Entries)))
 	_, _ = h.Write(buf[:])
