@@ -8,10 +8,13 @@ import (
 )
 
 // renderBGPL2VPNEVPN19576 emits the FRR `address-family l2vpn evpn` block when
-// at least one valid BGP neighbor enables `family evpn signaling` (#19576) and
+// at least one valid BGP neighbor enables `family evpn signaling` (#19576),
 // attaches effective neighbor/group/global import and export route-maps
-// (#20114).
-func (m *Manager) renderBGPL2VPNEVPN19576(b *strings.Builder, bgp *config.BGPConfig, evpnNeighbors []*config.BGPNeighbor, globalExportChain, globalImportChain []string, policyOptions *config.PolicyOptionsConfig, carvedSingles, carvedComposed map[string]bool) {
+// (#20114), and programs `protocols evpn default-gateway` (#20266):
+//   - `advertise` -> `advertise-default-gw`
+//   - `no-gateway-community` -> `advertise-svi-ip`
+//   - `do-not-advertise` or unset -> neither (FRR default)
+func (m *Manager) renderBGPL2VPNEVPN19576(b *strings.Builder, bgp *config.BGPConfig, evpn *config.EVPNConfig, evpnNeighbors []*config.BGPNeighbor, globalExportChain, globalImportChain []string, policyOptions *config.PolicyOptionsConfig, carvedSingles, carvedComposed map[string]bool) {
 	if len(evpnNeighbors) == 0 || bgp == nil {
 		return
 	}
@@ -39,5 +42,13 @@ func (m *Manager) renderBGPL2VPNEVPN19576(b *strings.Builder, bgp *config.BGPCon
 		}
 	}
 	b.WriteString("  advertise-all-vni\n")
+	if evpn != nil {
+		switch evpn.DefaultGateway {
+		case "advertise":
+			b.WriteString("  advertise-default-gw\n")
+		case "no-gateway-community":
+			b.WriteString("  advertise-svi-ip\n")
+		}
+	}
 	b.WriteString(" exit-address-family\n")
 }

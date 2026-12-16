@@ -446,6 +446,7 @@ type InstanceConfig struct {
 	OSPF              *config.OSPFConfig
 	OSPFv3            *config.OSPFv3Config
 	BGP               *config.BGPConfig
+	EVPN              *config.EVPNConfig
 	RIP               *config.RIPConfig
 	ISIS              *config.ISISConfig
 	StaticRoutes      []*config.StaticRoute
@@ -500,6 +501,7 @@ type FullConfig struct {
 	OSPF              *config.OSPFConfig
 	OSPFv3            *config.OSPFv3Config
 	BGP               *config.BGPConfig
+	EVPN              *config.EVPNConfig
 	RIP               *config.RIPConfig
 	ISIS              *config.ISISConfig
 	StaticRoutes      []*config.StaticRoute
@@ -1075,7 +1077,7 @@ func (m *Manager) buildManagedSectionWithQNH11447(fc *FullConfig) (string, map[s
 		globalMetrics = qnhMetrics.global
 	}
 	if fc.OSPF != nil || fc.OSPFv3 != nil || fc.BGP != nil || fc.RIP != nil || fc.ISIS != nil {
-		b.WriteString(m.generateProtocolsSection19329(rOSPF, rOSPFv3, fc.BGP, rRIP, rISIS, "", ecmpMaxPaths, policyOptions, bgpAcceptDefault, bgpCarvedExport15157, bgpCarvedComposed15157, fc.InterfacePointToPoint, globalMetrics, fc.ClusterMode, bfdSec))
+		b.WriteString(m.generateProtocolsSection19329(rOSPF, rOSPFv3, fc.BGP, fc.EVPN, rRIP, rISIS, "", ecmpMaxPaths, policyOptions, bgpAcceptDefault, bgpCarvedExport15157, bgpCarvedComposed15157, fc.InterfacePointToPoint, globalMetrics, fc.ClusterMode, bfdSec))
 	}
 
 	// 11. Per-VRF dynamic protocols
@@ -1095,6 +1097,7 @@ func (m *Manager) buildManagedSectionWithQNH11447(fc *FullConfig) (string, map[s
 				resolveOSPFIfNames(resolveIfName, inst.OSPF),
 				resolveOSPFv3IfNames(resolveIfName, inst.OSPFv3),
 				inst.BGP,
+				nil,
 				resolveRIPIfNames(resolveIfName, inst.RIP),
 				resolveISISIfNames(resolveIfName, inst.ISIS),
 				inst.VRFName, ecmpMaxPaths, policyOptions, bgpAcceptDefault, bgpCarvedExport15157, bgpCarvedComposed15157, fc.InterfacePointToPoint, instanceMetrics, fc.ClusterMode, bfdSec))

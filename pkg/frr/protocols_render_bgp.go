@@ -21,7 +21,7 @@ import (
 // verbatim from generateProtocolsCluster15158 (#16125);
 // validNeighbors is the single renderable-neighbor set computed by
 // the caller pre-pass, and bfd is the shared BFD accumulator.
-func (m *Manager) renderBGP16125(b *strings.Builder, bgp *config.BGPConfig, validNeighbors []*config.BGPNeighbor, vrfName, vrfSuffix string, ecmpMaxPaths int, policyOptions *config.PolicyOptionsConfig, bgpAcceptDefault, carvedSingles, carvedComposed map[string]bool, qnhMetrics *qnhMetricScope11447, clusterMode bool, bfd *bfdSection) {
+func (m *Manager) renderBGP16125(b *strings.Builder, bgp *config.BGPConfig, validNeighbors []*config.BGPNeighbor, vrfName, vrfSuffix string, ecmpMaxPaths int, policyOptions *config.PolicyOptionsConfig, bgpAcceptDefault, carvedSingles, carvedComposed map[string]bool, qnhMetrics *qnhMetricScope11447, clusterMode bool, bfd *bfdSection, evpn ...*config.EVPNConfig) {
 	// #16572: `protocols bgp disable` renders no `router bgp` at all.
 	if bgp != nil && bgp.Disable {
 		return
@@ -531,7 +531,11 @@ func (m *Manager) renderBGP16125(b *strings.Builder, bgp *config.BGPConfig, vali
 					"vrf", sanitizeFRRValue(vrfName), "evpn_neighbors", len(evpnNeighbors))
 			}
 		} else {
-			m.renderBGPL2VPNEVPN19576(b, bgp, evpnNeighbors, globalExportChain, globalImportChain, policyOptions, carvedSingles, carvedComposed)
+			var evpnCfg *config.EVPNConfig
+			if len(evpn) > 0 {
+				evpnCfg = evpn[0]
+			}
+			m.renderBGPL2VPNEVPN19576(b, bgp, evpnCfg, evpnNeighbors, globalExportChain, globalImportChain, policyOptions, carvedSingles, carvedComposed)
 		}
 
 		b.WriteString("exit\n!\n")

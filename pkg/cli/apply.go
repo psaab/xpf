@@ -343,6 +343,7 @@ func (c *CLI) applyToDataplane(cfg *config.Config) error {
 			OSPF:                  cfg.Protocols.OSPF,
 			OSPFv3:                cfg.Protocols.OSPFv3,
 			BGP:                   cfg.Protocols.BGP,
+			EVPN:                  cfg.Protocols.EVPN,
 			RIP:                   cfg.Protocols.RIP,
 			ISIS:                  cfg.Protocols.ISIS,
 			StaticRoutes:          cfg.RoutingOptions.StaticRoutes,

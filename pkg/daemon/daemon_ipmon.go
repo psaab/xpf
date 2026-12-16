@@ -257,6 +257,7 @@ func (d *Daemon) assembleFRRConfigOwned(
 		OSPF:                    globalProtocols.OSPF,
 		OSPFv3:                  globalProtocols.OSPFv3,
 		BGP:                     globalProtocols.BGP,
+		EVPN:                    cfg.Protocols.EVPN,
 		RIP:                     globalProtocols.RIP,
 		ISIS:                    globalProtocols.ISIS,
 		StaticRoutes:            haState.filterStaticRoutes(cfg, staticRoutes, ipv6NextHopInterfaces[""], nil),

@@ -141,8 +141,8 @@ Last updated: 2026-02-13
 | **Route Flap Damping** | BGP route stability controls | Simple | No |
 | **Graceful Restart (GR)** | Non-stop routing during control plane restart | Medium | No — FRR supports GR but xpf doesn't configure it |
 | **OSPFv3** | OSPF for IPv6 | Medium | No — xpf configures OSPF (v2) but not OSPFv3 |
-| **VXLAN** | Virtual Extensible LAN for overlay networking | Complex | No |
-| **EVPN** | Ethernet VPN for data center overlays | Complex | No |
+| **VXLAN** | Virtual Extensible LAN for overlay networking | Complex | Partial (#19576) — L2 VXLAN VTEP encap/decap, static remote VTEPs, and ingress replication in userspace-dp; underlay PIM multicast and L3 VNI routing remain unimplemented |
+| **EVPN** | Ethernet VPN for data center overlays | Complex | Partial (#19576, #19809, #20266) — BGP `l2vpn evpn` signaling (`advertise-all-vni`, `default-gateway` -> `advertise-default-gw`/`advertise-svi-ip`) and Type-2/Type-3 FDB sync; EVPN Type-5 L3 VRF/symmetric IRB and ESI multihoming remain unimplemented |
 | **Source Routing (SRv6)** | Segment routing over IPv6 | Complex | No |
 
 ---

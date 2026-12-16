@@ -1166,7 +1166,7 @@ Features for specific use cases or carrier deployments:
 21. SSL Proxy - TLS inspection (consider mitmproxy integration)
 22. Multicast (PIM/IGMP)
 23. MPLS/LDP
-24. EVPN/VXLAN
+24. **EVPN/VXLAN (Partial — #19576, #19809, #20266)** - Basic L2 VXLAN VTEP encap/decap, ingress replication, BGP `l2vpn evpn` signaling (`advertise-all-vni`, `default-gateway`), and Type-2/Type-3 FDB sync are implemented; EVPN Type-5 L3 VRF/symmetric IRB, ESI multihoming, and underlay PIM multicast remain future parity work
 25. Geneve / AWS GWLB - cloud overlay and load-balancer insertion workflows
 26. Junos Telemetry Interface (JTI) - push telemetry / analytics pipelines
 27. Cloud-init / Bootstrap ISO - cloud and first-boot deployment parity
