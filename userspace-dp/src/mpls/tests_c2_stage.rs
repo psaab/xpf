@@ -164,6 +164,11 @@ fn mpls_ttl_exceeded_suppressed_and_unbuildable_spend_no_token_20430() {
 
 #[test]
 fn mpls_swap_unresolved_nexthop_triggers_budgeted_probe_and_forwards_after_learning_19973() {
+    use crate::afxdp::neighbor_probe_budget::ProbeAttemptOutcome;
+
+    reset_mpls_neigh_prober_for_test();
+    assert!(!mpls_neigh_has_outstanding_for_test());
+
     let nh_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 2, 2));
     let mut fwd = ForwardingState::default();
     fwd.ifindex_to_name.insert(20, "ge-0/0/2.0".to_string());
@@ -209,33 +214,46 @@ fn mpls_swap_unresolved_nexthop_triggers_budgeted_probe_and_forwards_after_learn
     frame[26] = 64;
 
     let dyn_neigh = Arc::new(ShardedNeighborMap::default());
-    let mut probed_keys = Vec::new();
+    let ha_map = BTreeMap::new();
+    let batch_ha = BatchHaTable::from_map(&ha_map);
+    let mut probed_keys: Vec<(i32, IpAddr)> = Vec::new();
+    let run_once = |f: &ForwardingState, now_ns: u64, probed: &mut Vec<(i32, IpAddr)>| {
+        let mut out = vec![0u8; frame.len() + 32];
+        resolve_and_probe_mpls_ingress_with(
+            &frame,
+            10,
+            now_ns / 1_000_000_000,
+            || now_ns,
+            &batch_ha,
+            &dyn_neigh,
+            f,
+            &mut out,
+            |budget, key, ts| {
+                if !f.ifindex_to_name.contains_key(&key.0) {
+                    return ProbeAttemptOutcome::Skipped;
+                }
+                if budget.admit(key, f.is_priority_neighbor_key(&key), false, ts) {
+                    probed.push(key);
+                    ProbeAttemptOutcome::Probed
+                } else {
+                    ProbeAttemptOutcome::BudgetDenied
+                }
+            },
+        )
+    };
     let t0 = 10_000_000_000u64;
 
-    // 1. Cold miss triggers ONE budgeted probe for (20, 10.0.2.2).
-    let (out1, probed1) = stage_mpls_no_neighbor_probe_for_test(
-        &frame,
-        10,
-        &fwd,
-        &dyn_neigh,
-        t0,
-        |k| probed_keys.push(k),
-    );
+    // 1. Cold miss triggers ONE budgeted probe for (20, 10.0.2.2) and marks outstanding.
+    let (out1, probed1) = run_once(&fwd, t0, &mut probed_keys);
     assert!(matches!(out1, MplsIngressOutcome::Drop(MplsDropReason::NoNeighbor)));
-    assert!(probed1);
+    assert_eq!(probed1, 1);
     assert_eq!(probed_keys, vec![(20, nh_ip)]);
+    assert!(mpls_neigh_has_outstanding_for_test());
 
     // 2. Immediate repeat within 500ms throttle window does NOT re-probe.
-    let (out2, probed2) = stage_mpls_no_neighbor_probe_for_test(
-        &frame,
-        10,
-        &fwd,
-        &dyn_neigh,
-        t0 + 100_000_000,
-        |k| probed_keys.push(k),
-    );
+    let (out2, probed2) = run_once(&fwd, t0 + 100_000_000, &mut probed_keys);
     assert!(matches!(out2, MplsIngressOutcome::Drop(MplsDropReason::NoNeighbor)));
-    assert!(!probed2, "repeat miss inside throttle window must not re-probe");
+    assert_eq!(probed2, 0, "repeat miss inside throttle window must not re-probe");
     assert_eq!(probed_keys.len(), 1);
 
     // 3. Link-down egress must NOT probe.
@@ -244,36 +262,113 @@ fn mpls_swap_unresolved_nexthop_triggers_budgeted_probe_and_forwards_after_learn
     fwd_down.egress_link_down.insert(20);
     fwd_down.mpls = Arc::clone(&fwd.mpls);
     fwd_down.has_mpls = true;
-    let (_, probed_down) = stage_mpls_no_neighbor_probe_for_test(
-        &frame,
-        10,
-        &fwd_down,
-        &dyn_neigh,
-        t0 + 1_000_000_000,
-        |k| probed_keys.push(k),
-    );
-    assert!(!probed_down, "link-down MPLS egress must not probe");
+    let (_, probed_down) = run_once(&fwd_down, t0 + 1_000_000_000, &mut probed_keys);
+    assert_eq!(probed_down, 0, "link-down MPLS egress must not probe");
 
-    // 4. After neighbor reply populates dynamic_neighbors, label 100 forwards cleanly!
+    // 4. After neighbor reply populates dynamic_neighbors, label 100 forwards AND
+    //    `mark_mpls_neighbor_resolved` clears `MPLS_NEIGH_HAS_OUTSTANDING` back to false.
     dyn_neigh.insert(
         (20, nh_ip),
         NeighborEntry {
             mac: [0x02, 0xcc, 0x00, 0x00, 0x00, 0x22],
         },
     );
-    let (out3, probed3) = stage_mpls_no_neighbor_probe_for_test(
-        &frame,
-        10,
-        &fwd,
-        &dyn_neigh,
-        t0 + 1_500_000_000,
-        |k| probed_keys.push(k),
-    );
-    assert!(!probed3);
+    let (out3, probed3) = run_once(&fwd, t0 + 1_500_000_000, &mut probed_keys);
+    assert_eq!(probed3, 0);
     assert!(
         matches!(out3, MplsIngressOutcome::Transmit { egress_ifindex: 20, .. }),
         "learned neighbor must immediately restore MPLS swap forwarding: {out3:?}"
     );
+    assert!(
+        !mpls_neigh_has_outstanding_for_test(),
+        "MPLS_NEIGH_HAS_OUTSTANDING must reset to false once all probed keys resolve"
+    );
+
+    // 5. WCMP cold-sibling & unreachable-primary probing: both paths unresolved -> probes BOTH;
+    //    when paths[0] is resolved and paths[1] is cold -> forwards via paths[0] AND still probes paths[1].
+    let nh_a = IpAddr::V4(Ipv4Addr::new(10, 0, 3, 2));
+    let nh_b = IpAddr::V4(Ipv4Addr::new(10, 0, 4, 2));
+    let mut fwd_wcmp = ForwardingState::default();
+    fwd_wcmp.ifindex_to_name.insert(21, "ge-0/0/3.0".to_string());
+    fwd_wcmp.ifindex_to_name.insert(22, "ge-0/0/4.0".to_string());
+    let mut bw = MplsLfibBuilder::new();
+    bw.add_enabled_interface(10, "ge-0/0/1.0".into());
+    bw.insert_route(
+        100,
+        MplsAction::Swap {
+            paths: smallvec![
+                MplsNexthop {
+                    egress_ifindex: 21,
+                    tx_ifindex: 21,
+                    vlan_id: 0,
+                    src_mac: [0x02, 0xaa, 0x00, 0x00, 0x00, 0x01],
+                    dst_mac: [0u8; 6],
+                    next_hop_ip: Some(nh_a),
+                    mtu: 1500,
+                    redundancy_group: 0,
+                    weight: 1,
+                    out_labels: smallvec![201],
+                    is_php: false,
+                },
+                MplsNexthop {
+                    egress_ifindex: 22,
+                    tx_ifindex: 22,
+                    vlan_id: 0,
+                    src_mac: [0x02, 0xaa, 0x00, 0x00, 0x00, 0x01],
+                    dst_mac: [0u8; 6],
+                    next_hop_ip: Some(nh_b),
+                    mtu: 1500,
+                    redundancy_group: 0,
+                    weight: 1,
+                    out_labels: smallvec![202],
+                    is_php: false,
+                },
+            ],
+            ttl_mode: MplsTtlMode::Uniform,
+            exp_override: None,
+            total_weight: 2,
+        },
+        vec![201],
+        vec!["10.0.3.2".into(), "10.0.4.2".into()],
+        vec!["ge-0/0/3.0".into(), "ge-0/0/4.0".into()],
+        String::new(),
+        "static".into(),
+    )
+    .unwrap();
+    fwd_wcmp.mpls = Arc::new(bw.build());
+    fwd_wcmp.has_mpls = true;
+
+    probed_keys.clear();
+    let (out_both_cold, probed_both) = run_once(&fwd_wcmp, t0 + 2_000_000_000, &mut probed_keys);
+    assert!(matches!(out_both_cold, MplsIngressOutcome::Drop(MplsDropReason::NoNeighbor)));
+    assert_eq!(probed_both, 2, "must probe BOTH unresolved WCMP siblings");
+    assert_eq!(probed_keys, vec![(21, nh_a), (22, nh_b)]);
+
+    // Resolve paths[0] only; after throttle window passes, paths[0] transmits AND paths[1] is STILL probed.
+    dyn_neigh.insert(
+        (21, nh_a),
+        NeighborEntry {
+            mac: [0x02, 0xcc, 0x00, 0x00, 0x00, 0x21],
+        },
+    );
+    probed_keys.clear();
+    let (out_partial, probed_partial) = run_once(&fwd_wcmp, t0 + 3_000_000_000, &mut probed_keys);
+    assert!(matches!(out_partial, MplsIngressOutcome::Transmit { egress_ifindex: 21, .. }));
+    assert_eq!(probed_partial, 1, "resolved paths[0] must still probe cold WCMP sibling paths[1]");
+    assert_eq!(probed_keys, vec![(22, nh_b)]);
+    assert!(mpls_neigh_has_outstanding_for_test());
+
+    // Resolve paths[1] -> zero outstanding left, fast-path bool resets to false.
+    dyn_neigh.insert(
+        (22, nh_b),
+        NeighborEntry {
+            mac: [0x02, 0xcc, 0x00, 0x00, 0x00, 0x22],
+        },
+    );
+    let (out_full, probed_full) = run_once(&fwd_wcmp, t0 + 4_000_000_000, &mut probed_keys);
+    assert!(matches!(out_full, MplsIngressOutcome::Transmit { .. }));
+    assert_eq!(probed_full, 0);
+    assert!(!mpls_neigh_has_outstanding_for_test());
 }
 
 #[test]
@@ -479,4 +574,68 @@ fn mpls_imposition_respects_unlabelled_more_specific_and_next_table_leak_20029()
     assert_eq!(len_leaked, 38);
     assert_eq!(u16::from_be_bytes([pkt_leaked[12], pkt_leaked[13]]), 0x8847);
     assert_eq!(u32::from_be_bytes([pkt_leaked[14], pkt_leaked[15], pkt_leaked[16], pkt_leaked[17]]) >> 12, 500);
+
+    // 3. VRF isolation: unmapped VRF domain 77 (no install_tables entry) must NEVER
+    //    fall back to inet.0 domain 0 and impose domain 0's 0/0 label 100.
+    assert!(
+        !decision_has_mpls_imposition(&decision, dst_default, 77, &fwd),
+        "unmapped VRF domain must not fall back to inet.0 imposition"
+    );
+
+    // 4. Connected-route equal-prefix precedence: directly connected /24 beats
+    //    a same-length /24 static route so NO MPLS label is imposed.
+    let mut fwd_conn = fwd.clone();
+    fwd_conn.connected_v4.push(ConnectedRouteV4 {
+        table: "inet.0".into(),
+        ifindex: 20,
+        host: Ipv4Addr::new(10, 8, 1, 254),
+        prefix: PrefixV4::from_net(ipnet::Ipv4Net::new(Ipv4Addr::new(10, 8, 1, 0), 24).unwrap()),
+        tunnel_endpoint_id: 0,
+    });
+    assert!(
+        !decision_has_mpls_imposition(&decision, dst_default, 0, &fwd_conn),
+        "directly connected route must suppress MPLS imposition"
+    );
+
+    // 5. Leak-loop precedence: a higher-priority next-table route resolving to
+    //    Terminal must return None immediately and NOT fall through to a
+    //    lower-priority pre-table leak into red.inet.0!
+    let mut fwd_term = fwd.clone();
+    fwd_term.routes_v4.insert(
+        "blue.inet.0".to_string(),
+        vec![RouteEntryV4 {
+            prefix: PrefixV4::from_net(ipnet::Ipv4Net::new(Ipv4Addr::new(10, 50, 0, 0), 16).unwrap()),
+            next_hops: Vec::new(),
+            discard: false,
+            reject: false,
+            flags: ROUTE_FLAG_NEXT_TABLE_ROUTE,
+            next_table: String::new(),
+            preference: 5,
+            mtu: 0,
+            rule_priority: 10,
+        }],
+    );
+    fwd_term.leak_rules_v4.insert(
+        "blue.inet.0".to_string(),
+        vec![
+            LeakRuleV4 {
+                prefix: PrefixV4::from_net(ipnet::Ipv4Net::new(Ipv4Addr::new(10, 50, 0, 0), 16).unwrap()),
+                next_table: "empty.inet.0".into(),
+                rule_priority: 50,
+                post_table: false,
+                incarnation: 1,
+            },
+            LeakRuleV4 {
+                prefix: PrefixV4::from_net(ipnet::Ipv4Net::new(Ipv4Addr::new(10, 50, 0, 0), 16).unwrap()),
+                next_table: "red.inet.0".into(),
+                rule_priority: 100,
+                post_table: false,
+                incarnation: 2,
+            },
+        ],
+    );
+    assert!(
+        !decision_has_mpls_imposition(&decision, dst_leaked, 7, &fwd_term),
+        "winning terminal next-table route must stop leak loop before leak #2"
+    );
 }

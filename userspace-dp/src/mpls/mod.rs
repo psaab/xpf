@@ -91,18 +91,6 @@ pub(crate) const fn lfib_key(label: u32, bos: bool) -> u32 {
     ((label & MPLS_LABEL_MAX) << 1) | (bos as u32)
 }
 
-/// Returns true if `label` is wire-legal as an outgoing MPLS swap label
-/// (0 = IPv4 explicit-null, 2 = IPv6 explicit-null, 3 = implicit-null PHP, or 16..=0xfffff).
-/// Rejects router-alert (1), reserved (4..=15), and out-of-range (> 0xfffff).
-#[inline(always)]
-pub(crate) const fn is_valid_out_label(label: u32) -> bool {
-    label <= MPLS_LABEL_MAX
-        && (label >= MPLS_LABEL_FIRST_UNRESERVED
-            || label == MPLS_LABEL_IPV4_EXPLICIT_NULL
-            || label == MPLS_LABEL_IPV6_EXPLICIT_NULL
-            || label == MPLS_LABEL_IMPLICIT_NULL)
-}
-
 /// Returns true if `label` is wire-legal to encode on the wire in a pushed/imposition stack.
 /// Rejects implicit-null (3), router-alert (1), reserved (4..=15), and out-of-range (> 0xfffff).
 #[inline(always)]

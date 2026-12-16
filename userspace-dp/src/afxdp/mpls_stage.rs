@@ -82,27 +82,24 @@ pub(in crate::afxdp) fn stage_mpls_ingress(
     let mut pooled = crate::afxdp::cos::redirect_pool::checkout_with_capacity(capacity);
     crate::afxdp::cos::redirect_pool::extend_pooled_for_build(&mut pooled, capacity);
 
-    let unresolved_nh: Cell<Option<(i32, IpAddr)>> = Cell::new(None);
-    let outcome = process_mpls_ingress(
+    let (outcome, _) = resolve_and_probe_mpls_ingress_with(
         raw_frame,
         logical_ingress_ifindex,
-        &forwarding.mpls,
+        now_secs,
+        crate::afxdp::neighbor::monotonic_nanos,
+        batch_ha,
+        dynamic_neighbors,
+        forwarding,
         &mut pooled,
-        |nh: &MplsNexthop| {
-            let mac = resolve_live_mpls_path_mac_tracking(
-                nh,
+        |budget, key, now_ns| {
+            crate::afxdp::neighbor_probe_budget::try_trigger_budgeted_kernel_probe(
+                budget,
                 forwarding,
-                batch_ha,
-                now_secs,
                 dynamic_neighbors,
-                Some(&unresolved_nh),
-            );
-            if mac.is_some()
-                && let Some(ip) = nh.next_hop_ip
-            {
-                mark_mpls_neighbor_resolved((nh.egress_ifindex, ip));
-            }
-            mac
+                key,
+                false,
+                now_ns,
+            )
         },
     );
 
@@ -158,29 +155,55 @@ pub(in crate::afxdp) fn stage_mpls_ingress(
             );
             MplsStageOutcome::HandledRecycle
         }
-        MplsIngressOutcome::Drop(reason) => {
+        MplsIngressOutcome::Drop(_reason) => {
             crate::afxdp::cos::redirect_pool::recycle(pooled);
-            if reason == crate::mpls::lfib::MplsDropReason::NoNeighbor
-                && let Some(key) = unresolved_nh.get()
-            {
-                trigger_mpls_neighbor_probe(
-                    key,
-                    forwarding,
-                    dynamic_neighbors,
-                    crate::afxdp::neighbor::monotonic_nanos(),
-                );
-            }
             MplsStageOutcome::HandledRecycle
         }
+    }
+}
+
+/// #19973: stack-allocated fixed collector of unresolved active link-up WCMP
+/// next-hop candidates (zero heap allocation).
+const MPLS_UNRESOLVED_CANDIDATES_CAP: usize = 8;
+
+struct UnresolvedMplsCandidates {
+    keys: [(i32, IpAddr); MPLS_UNRESOLVED_CANDIDATES_CAP],
+    len: usize,
+}
+
+impl UnresolvedMplsCandidates {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            keys: [(0, IpAddr::V4(Ipv4Addr::UNSPECIFIED)); MPLS_UNRESOLVED_CANDIDATES_CAP],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, key: (i32, IpAddr)) {
+        if self.len >= MPLS_UNRESOLVED_CANDIDATES_CAP {
+            return;
+        }
+        if self.keys[..self.len].contains(&key) {
+            return;
+        }
+        self.keys[self.len] = key;
+        self.len += 1;
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(i32, IpAddr)] {
+        &self.keys[..self.len]
     }
 }
 
 /// Checks HA active RG, egress operational link availability (#19667), and
 /// resolves authoritative live neighbor MAC for one WCMP candidate against
 /// `forwarding.neighbors` and `dynamic_neighbors` (#19666), allocation-free.
-/// Records the first unresolved active link-up `next_hop_ip` so #19973 can
-/// fire a budgeted ARP/NDP probe on `NoNeighbor` without probing standby,
-/// link-down, or static-MAC paths.
+/// Records up to 8 unresolved active link-up `next_hop_ip` candidates so #19973
+/// probes ALL unresolved WCMP siblings without probing standby, link-down, or
+/// static-MAC paths.
 #[cfg(test)]
 #[inline]
 fn resolve_live_mpls_path_mac(
@@ -200,7 +223,7 @@ fn resolve_live_mpls_path_mac_tracking(
     batch_ha: &BatchHaTable<'_>,
     now_secs: u64,
     dynamic_neighbors: &Arc<ShardedNeighborMap>,
-    unresolved_nh: Option<&Cell<Option<(i32, IpAddr)>>>,
+    unresolved: Option<&mut UnresolvedMplsCandidates>,
 ) -> Option<[u8; 6]> {
     if nh.redundancy_group > 0 && !batch_ha.is_forwarding_active(nh.redundancy_group, now_secs) {
         return None;
@@ -221,10 +244,9 @@ fn resolve_live_mpls_path_mac_tracking(
         .map(|entry| entry.mac)
         .filter(|&mac| is_valid_unicast_mac(mac));
         if mac.is_none()
-            && let Some(slot) = unresolved_nh
-            && slot.get().is_none()
+            && let Some(collector) = unresolved
         {
-            slot.set(Some((nh.egress_ifindex, ip)));
+            collector.push((nh.egress_ifindex, ip));
         }
         return mac;
     }
@@ -242,21 +264,23 @@ const MPLS_NEIGH_RECENT_CAP: usize = 32;
 
 struct MplsNeighborProber {
     budget: crate::afxdp::neighbor_probe_budget::NeighborProbeBudget,
-    recent: [(i32, IpAddr, u64); MPLS_NEIGH_RECENT_CAP],
+    recent: [(i32, IpAddr, u64, bool); MPLS_NEIGH_RECENT_CAP],
     cursor: usize,
+    outstanding_count: usize,
 }
 
 impl MplsNeighborProber {
     fn new() -> Self {
         Self {
             budget: crate::afxdp::neighbor_probe_budget::NeighborProbeBudget::new(),
-            recent: [(0, IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0); MPLS_NEIGH_RECENT_CAP],
+            recent: [(0, IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0, false); MPLS_NEIGH_RECENT_CAP],
             cursor: 0,
+            outstanding_count: 0,
         }
     }
 
     fn is_throttled(&self, key: (i32, IpAddr), now_ns: u64) -> bool {
-        self.recent.iter().any(|&(ifidx, ip, ts)| {
+        self.recent.iter().any(|&(ifidx, ip, ts, _)| {
             ifidx == key.0
                 && ip == key.1
                 && ts != 0
@@ -271,10 +295,30 @@ impl MplsNeighborProber {
             .find(|s| s.0 == key.0 && s.1 == key.1)
         {
             slot.2 = now_ns;
+            if !slot.3 {
+                slot.3 = true;
+                self.outstanding_count += 1;
+            }
             return;
         }
-        self.recent[self.cursor] = (key.0, key.1, now_ns);
+        let prev_outstanding = self.recent[self.cursor].3;
+        self.recent[self.cursor] = (key.0, key.1, now_ns, true);
         self.cursor = (self.cursor + 1) % MPLS_NEIGH_RECENT_CAP;
+        if !prev_outstanding {
+            self.outstanding_count += 1;
+        }
+    }
+
+    fn mark_resolved(&mut self, key: (i32, IpAddr)) -> bool {
+        self.budget.mark_resolved(key);
+        for slot in &mut self.recent {
+            if slot.3 && slot.0 == key.0 && slot.1 == key.1 {
+                slot.2 = 0;
+                slot.3 = false;
+                self.outstanding_count = self.outstanding_count.saturating_sub(1);
+            }
+        }
+        self.outstanding_count > 0
     }
 }
 
@@ -290,100 +334,116 @@ fn mark_mpls_neighbor_resolved(key: (i32, IpAddr)) {
     }
     MPLS_NEIGH_PROBER.with(|cell| {
         if let Some(prober) = cell.borrow_mut().as_mut() {
-            prober.budget.mark_resolved(key);
+            let still_outstanding = prober.mark_resolved(key);
+            MPLS_NEIGH_HAS_OUTSTANDING.set(still_outstanding);
         }
     });
 }
 
 #[cold]
 #[inline(never)]
-fn trigger_mpls_neighbor_probe(
-    key: (i32, IpAddr),
-    forwarding: &ForwardingState,
-    dynamic_neighbors: &ShardedNeighborMap,
+fn probe_unresolved_mpls_candidates_with<F>(
+    candidates: &[(i32, IpAddr)],
     now_ns: u64,
-) -> bool {
+    mut emit_probe: F,
+) -> usize
+where
+    F: FnMut(
+        &mut crate::afxdp::neighbor_probe_budget::NeighborProbeBudget,
+        (i32, IpAddr),
+        u64,
+    ) -> crate::afxdp::neighbor_probe_budget::ProbeAttemptOutcome,
+{
     MPLS_NEIGH_PROBER.with(|cell| {
         let mut guard = cell.borrow_mut();
         let prober = guard.get_or_insert_with(MplsNeighborProber::new);
-        if prober.is_throttled(key, now_ns) {
-            return false;
+        let mut probed = 0usize;
+        for &key in candidates {
+            if prober.is_throttled(key, now_ns) {
+                continue;
+            }
+            let outcome = emit_probe(&mut prober.budget, key, now_ns);
+            if outcome != crate::afxdp::neighbor_probe_budget::ProbeAttemptOutcome::BudgetDenied {
+                prober.record_probe(key, now_ns);
+                MPLS_NEIGH_HAS_OUTSTANDING.set(true);
+                if outcome == crate::afxdp::neighbor_probe_budget::ProbeAttemptOutcome::Probed {
+                    probed += 1;
+                }
+            }
         }
-        let outcome = crate::afxdp::neighbor_probe_budget::try_trigger_budgeted_kernel_probe(
-            &mut prober.budget,
-            forwarding,
-            dynamic_neighbors,
-            key,
-            false,
-            now_ns,
-        );
-        if outcome != crate::afxdp::neighbor_probe_budget::ProbeAttemptOutcome::BudgetDenied {
-            prober.record_probe(key, now_ns);
-            MPLS_NEIGH_HAS_OUTSTANDING.set(true);
-            return outcome == crate::afxdp::neighbor_probe_budget::ProbeAttemptOutcome::Probed;
-        }
-        false
+        probed
     })
 }
 
-/// Test-only helper exposing the exact #19973 probe admission & resolution gate
-/// with a deterministic injectable probe sink (avoids host netlink/raw sockets).
-#[cfg(test)]
-fn stage_mpls_no_neighbor_probe_for_test<F>(
+/// Shared production MPLS ingress resolution + WCMP neighbor-probe dispatch
+/// helper (#19973): probes ALL unresolved active link-up WCMP candidates on
+/// both `NoNeighbor` drops and partial-resolution `Transmit` outcomes.
+#[allow(clippy::too_many_arguments)]
+fn resolve_and_probe_mpls_ingress_with<F>(
     raw_frame: &[u8],
     logical_ingress_ifindex: i32,
-    forwarding: &ForwardingState,
+    now_secs: u64,
+    now_ns_fn: impl FnOnce() -> u64,
+    batch_ha: &BatchHaTable<'_>,
     dynamic_neighbors: &Arc<ShardedNeighborMap>,
-    now_ns: u64,
-    mut on_probe: F,
-) -> (crate::mpls::MplsIngressOutcome, bool)
+    forwarding: &ForwardingState,
+    out: &mut [u8],
+    emit_probe: F,
+) -> (MplsIngressOutcome, usize)
 where
-    F: FnMut((i32, IpAddr)),
+    F: FnMut(
+        &mut crate::afxdp::neighbor_probe_budget::NeighborProbeBudget,
+        (i32, IpAddr),
+        u64,
+    ) -> crate::afxdp::neighbor_probe_budget::ProbeAttemptOutcome,
 {
-    let ha_map = BTreeMap::new();
-    let batch_ha = BatchHaTable::from_map(&ha_map);
-    let unresolved_nh: Cell<Option<(i32, IpAddr)>> = Cell::new(None);
-    let mut out = vec![0u8; raw_frame.len() + 32];
+    let mut unresolved = UnresolvedMplsCandidates::new();
     let outcome = process_mpls_ingress(
         raw_frame,
         logical_ingress_ifindex,
         &forwarding.mpls,
-        &mut out,
+        out,
         |nh: &MplsNexthop| {
-            resolve_live_mpls_path_mac_tracking(
+            let mac = resolve_live_mpls_path_mac_tracking(
                 nh,
                 forwarding,
-                &batch_ha,
-                now_ns / 1_000_000_000,
+                batch_ha,
+                now_secs,
                 dynamic_neighbors,
-                Some(&unresolved_nh),
-            )
+                Some(&mut unresolved),
+            );
+            if mac.is_some()
+                && let Some(ip) = nh.next_hop_ip
+            {
+                mark_mpls_neighbor_resolved((nh.egress_ifindex, ip));
+            }
+            mac
         },
     );
-    let mut probed = false;
-    if let MplsIngressOutcome::Drop(crate::mpls::lfib::MplsDropReason::NoNeighbor) = outcome
-        && let Some(key) = unresolved_nh.get()
-    {
-        MPLS_NEIGH_PROBER.with(|cell| {
-            let mut guard = cell.borrow_mut();
-            let prober = guard.get_or_insert_with(MplsNeighborProber::new);
-            if !prober.is_throttled(key, now_ns)
-                && forwarding.ifindex_to_name.contains_key(&key.0)
-                && prober.budget.admit(
-                    key,
-                    forwarding.is_priority_neighbor_key(&key),
-                    false,
-                    now_ns,
-                )
-            {
-                prober.record_probe(key, now_ns);
-                MPLS_NEIGH_HAS_OUTSTANDING.set(true);
-                on_probe(key);
-                probed = true;
-            }
-        });
-    }
+    let probed = if !unresolved.as_slice().is_empty()
+        && matches!(
+            outcome,
+            MplsIngressOutcome::Transmit { .. }
+                | MplsIngressOutcome::Drop(crate::mpls::lfib::MplsDropReason::NoNeighbor)
+        ) {
+        probe_unresolved_mpls_candidates_with(unresolved.as_slice(), now_ns_fn(), emit_probe)
+    } else {
+        0
+    };
     (outcome, probed)
+}
+
+#[cfg(test)]
+fn mpls_neigh_has_outstanding_for_test() -> bool {
+    MPLS_NEIGH_HAS_OUTSTANDING.get()
+}
+
+#[cfg(test)]
+fn reset_mpls_neigh_prober_for_test() {
+    MPLS_NEIGH_HAS_OUTSTANDING.set(false);
+    MPLS_NEIGH_PROBER.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -729,13 +789,18 @@ fn lookup_resolved_imposition<'a>(
     next_hop: Option<IpAddr>,
     forwarding: &'a ForwardingState,
 ) -> Option<&'a crate::mpls::MplsImpositionEntry> {
+    if !forwarding
+        .mpls
+        .has_imposition_candidate(dst_ip, egress_ifindex, next_hop)
+    {
+        return None;
+    }
     let (domain, min_prefix_len) =
         crate::afxdp::forwarding::resolve_winning_route_for_mpls_imposition(
             forwarding,
             dst_ip,
             initial_domain,
-        )
-        .unwrap_or((initial_domain, 0));
+        )?;
     forwarding.mpls.lookup_imposition_with_min_prefix_len(
         dst_ip,
         domain,
@@ -913,553 +978,8 @@ pub(in crate::afxdp) fn maybe_impose_mpls_on_built_frame(
 }
 
 #[cfg(test)]
-mod mpls_stage_tests {
-    use super::*;
-    use crate::mpls::{MplsImpositionEntry, MplsLfibBuilder, MplsTtlMode};
-    use smallvec::smallvec;
-
-    #[test]
-    fn mpls_native_vrf_imposition_uses_ingress_vrf_domain_not_global() {
-        let mut forwarding = ForwardingState::default();
-        forwarding.has_routing_domains = true;
-        // Native VRF ingress interface ifindex 10 belongs to VRF domain 7.
-        forwarding.ifindex_to_routing_domain.insert(10, 7);
-
-        let mut b = MplsLfibBuilder::new();
-        // Global domain 0 rule pushes label 9999; VRF domain 7 pushes [700, 701].
-        b.add_imposition_v4(
-            0,
-            Ipv4Addr::new(10, 50, 0, 0),
-            16,
-            Some(Ipv4Addr::new(192, 0, 2, 1)),
-            20,
-            MplsImpositionEntry {
-                out_labels: smallvec![9999],
-                ttl_mode: MplsTtlMode::Uniform,
-                exp_override: None,
-            },
-        );
-        b.add_imposition_v4(
-            7,
-            Ipv4Addr::new(10, 50, 0, 0),
-            16,
-            Some(Ipv4Addr::new(192, 0, 2, 1)),
-            20,
-            MplsImpositionEntry {
-                out_labels: smallvec![700, 701],
-                ttl_mode: MplsTtlMode::Uniform,
-                exp_override: None,
-            },
-        );
-        forwarding.mpls = Arc::new(b.build());
-        forwarding.has_mpls = forwarding.mpls.has_mpls;
-
-        // Build a minimal Ethernet + IPv4 packet destined to 10.50.1.5.
-        let mut pkt = vec![0u8; 64];
-        pkt[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
-        pkt[14] = 0x45;
-        pkt[16..18].copy_from_slice(&20u16.to_be_bytes());
-        pkt[22] = 64; // TTL
-        pkt[23] = 17; // UDP
-        pkt[26..30].copy_from_slice(&[10, 1, 1, 1]);
-        pkt[30..34].copy_from_slice(&[10, 50, 1, 5]);
-        let frame_len = 34usize;
-
-        let decision = SessionDecision {
-            resolution: ForwardingResolution {
-                disposition: ForwardingDisposition::ForwardCandidate,
-                local_ifindex: 0,
-                egress_ifindex: 20,
-                tx_ifindex: 20,
-                tunnel_endpoint_id: 0,
-                next_hop: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
-                neighbor_mac: None,
-                src_mac: None,
-                tx_vlan_id: 0,
-                source_ifindex: 0,
-                route_mtu: 0,
-                transport_route_mtu: 0,
-                outer_egress_ifindex: 0,
-            },
-            nat: crate::nat::NatDecision::default(),
-            // Native VRF interface: install_table_domain is 0 (no PBR override).
-            install_table_domain: 0,
-            install_table_check: 0,
-        };
-
-        let mut meta = ForwardPacketMeta::default();
-        meta.ingress_ifindex = 10;
-        meta.addr_family = libc::AF_INET as u8;
-        meta.l3_offset = 14;
-
-        assert_eq!(effective_imposition_domain(&decision, meta, &forwarding), 7);
-        assert_eq!(
-            mpls_imposition_overhead_for_frame(&pkt[..frame_len], meta, &decision, &forwarding),
-            8,
-            "VRF domain 7 pushes 2 labels (8 bytes), not global domain 0's 1 label"
-        );
-
-        let new_len = maybe_impose_mpls_on_built_frame(
-            &mut pkt,
-            frame_len,
-            14,
-            meta,
-            &decision,
-            &forwarding,
-        )
-        .expect("imposition succeeds");
-        assert_eq!(new_len, frame_len + 8);
-        assert_eq!(u16::from_be_bytes([pkt[12], pkt[13]]), 0x8847);
-        let top = crate::mpls::MplsLabelWord::decode([pkt[14], pkt[15], pkt[16], pkt[17]]);
-        let inner = crate::mpls::MplsLabelWord::decode([pkt[18], pkt[19], pkt[20], pkt[21]]);
-        assert_eq!(top.label, 700);
-        assert_eq!(inner.label, 701);
-
-        // An interface NOT in domain 7 (e.g. ifindex 11 -> domain 0) resolves domain 0
-        // and picks domain 0's 1-label rule (4 bytes), never leaking domain 7's rule.
-        meta.ingress_ifindex = 11;
-        assert_eq!(effective_imposition_domain(&decision, meta, &forwarding), 0);
-        let mut pkt_g = vec![0u8; 64];
-        pkt_g[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
-        pkt_g[14] = 0x45;
-        pkt_g[16..18].copy_from_slice(&20u16.to_be_bytes());
-        pkt_g[22] = 64;
-        pkt_g[26..30].copy_from_slice(&[10, 1, 1, 1]);
-        pkt_g[30..34].copy_from_slice(&[10, 50, 1, 5]);
-        assert_eq!(
-            mpls_imposition_overhead_for_frame(&pkt_g[..frame_len], meta, &decision, &forwarding),
-            4
-        );
-
-        // And when ONLY domain 7 has a rule (domain 0 empty), domain 0 matches nothing.
-        let mut b_vrf_only = MplsLfibBuilder::new();
-        b_vrf_only.add_imposition_v4(
-            7,
-            Ipv4Addr::new(10, 50, 0, 0),
-            16,
-            Some(Ipv4Addr::new(192, 0, 2, 1)),
-            20,
-            MplsImpositionEntry {
-                out_labels: smallvec![700],
-                ttl_mode: MplsTtlMode::Uniform,
-                exp_override: None,
-            },
-        );
-        forwarding.mpls = Arc::new(b_vrf_only.build());
-        assert_eq!(
-            mpls_imposition_overhead_for_frame(&pkt_g[..frame_len], meta, &decision, &forwarding),
-            0,
-            "global domain 0 must never match VRF domain 7 imposition rule"
-        );
-        meta.ingress_ifindex = 10;
-        assert_eq!(
-            mpls_imposition_overhead_for_frame(&pkt_g[..frame_len], meta, &decision, &forwarding),
-            4,
-            "native VRF interface (domain 7, install_table_domain=0) must match VRF domain 7"
-        );
-    }
-
-    #[test]
-    fn mpls_live_neighbor_replacement_and_withdrawal_without_lfib_rebuild_19666() {
-        use crate::afxdp::forwarding_build::build_forwarding_state;
-        use crate::mpls::MplsLabelWord;
-        use crate::mpls::lfib::MplsDropReason;
-        use crate::protocol::{
-            ConfigSnapshot, InterfaceSnapshot, MplsConfigSnapshot, MplsLabelRouteSnapshot,
-            NeighborSnapshot,
-        };
-        use std::collections::BTreeMap;
-
-        let mac_a = [0x02, 0xaa, 0x00, 0x00, 0x00, 0x01];
-        let mac_b = [0x02, 0xbb, 0x00, 0x00, 0x00, 0x02];
-        let nh_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-
-        let snap = ConfigSnapshot {
-            interfaces: vec![
-                InterfaceSnapshot {
-                    name: "ge-0/0/0.0".into(),
-                    linux_name: "ge-0-0-0".into(),
-                    ifindex: 10,
-                    hardware_addr: "02:00:00:00:00:0a".into(),
-                    mtu: 1500,
-                    family_mpls: true,
-                    ..Default::default()
-                },
-                InterfaceSnapshot {
-                    name: "ge-0/0/1.0".into(),
-                    linux_name: "ge-0-0-1".into(),
-                    ifindex: 11,
-                    hardware_addr: "02:00:00:00:00:0b".into(),
-                    mtu: 1500,
-                    family_mpls: true,
-                    ..Default::default()
-                },
-            ],
-            neighbors: vec![NeighborSnapshot {
-                ifindex: 11,
-                ip: "10.0.0.2".into(),
-                mac: "02:aa:00:00:00:01".into(),
-                state: "permanent".into(),
-                ..Default::default()
-            }],
-            mpls: Some(MplsConfigSnapshot {
-                enabled_interfaces: vec!["ge-0/0/0.0".into(), "ge-0/0/1.0".into()],
-                label_routes: vec![MplsLabelRouteSnapshot {
-                    in_label: 100,
-                    action: "swap".into(),
-                    out_labels: vec![200],
-                    next_hops: vec!["10.0.0.2".into()],
-                    egress_interfaces: vec!["ge-0/0/1.0".into()],
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-
-        let mut forwarding = build_forwarding_state(&snap);
-        let original_lfib = Arc::clone(&forwarding.mpls);
-        let dynamic = Arc::new(ShardedNeighborMap::new());
-        dynamic.insert_permanent((11, nh_ip), NeighborEntry { mac: mac_a });
-        let ha_state: BTreeMap<i32, HAGroupRuntime> = BTreeMap::new();
-        let batch_ha = BatchHaTable::from_map(&ha_state);
-
-        // Build a minimal labeled IPv4 packet for label 100.
-        let mut pkt = vec![0u8; 14 + 4 + 20];
-        pkt[0..6].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x0a]);
-        pkt[6..12].copy_from_slice(&[0x02, 0x99, 0x00, 0x00, 0x00, 0x01]);
-        pkt[12..14].copy_from_slice(&0x8847u16.to_be_bytes());
-        let word = MplsLabelWord {
-            label: 100,
-            tc: 0,
-            bos: true,
-            ttl: 64,
-        };
-        pkt[14..18].copy_from_slice(&word.encode());
-        pkt[18] = 0x45;
-        pkt[20..22].copy_from_slice(&20u16.to_be_bytes());
-        pkt[26] = 64;
-
-        let mut out = vec![0u8; 128];
-        // 1. Initial forwarding uses MAC A.
-        match process_mpls_ingress(&pkt, 10, &forwarding.mpls, &mut out, |nh| {
-            resolve_live_mpls_path_mac(nh, &forwarding, &batch_ha, 10, &dynamic)
-        }) {
-            MplsIngressOutcome::Transmit { .. } => assert_eq!(&out[0..6], &mac_a),
-            other => panic!("initial MPLS swap must transmit with MAC A, got {other:?}"),
-        }
-
-        // 2. Incremental neighbor replacement (A -> B) WITHOUT rebuilding LFIB Arc.
-        forwarding
-            .neighbors
-            .insert((11, nh_ip), NeighborEntry { mac: mac_b });
-        dynamic.insert_permanent((11, nh_ip), NeighborEntry { mac: mac_b });
-        assert!(
-            Arc::ptr_eq(&forwarding.mpls, &original_lfib),
-            "LFIB Arc must not be rebuilt to observe incremental neighbor MAC replacement"
-        );
-        match process_mpls_ingress(&pkt, 10, &forwarding.mpls, &mut out, |nh| {
-            resolve_live_mpls_path_mac(nh, &forwarding, &batch_ha, 10, &dynamic)
-        }) {
-            MplsIngressOutcome::Transmit { .. } => {
-                assert_eq!(&out[0..6], &mac_b, "MPLS must immediately switch to MAC B");
-            }
-            other => panic!("replaced neighbor must transmit with MAC B, got {other:?}"),
-        }
-
-        // 3. Incremental withdrawal of a non-permanent neighbor WITHOUT rebuilding LFIB Arc
-        //    must stop selecting the path (Drop(NoNeighbor)), never falling back to copied MAC A.
-        let dynamic_withdrawn = Arc::new(ShardedNeighborMap::new());
-        dynamic_withdrawn.insert((11, nh_ip), NeighborEntry { mac: mac_b });
-        forwarding.neighbors.remove(&(11, nh_ip));
-        dynamic_withdrawn.remove(&(11, nh_ip));
-        assert!(Arc::ptr_eq(&forwarding.mpls, &original_lfib));
-        assert_eq!(
-            process_mpls_ingress(&pkt, 10, &forwarding.mpls, &mut out, |nh| {
-                resolve_live_mpls_path_mac(nh, &forwarding, &batch_ha, 10, &dynamic_withdrawn)
-            }),
-            MplsIngressOutcome::Drop(MplsDropReason::NoNeighbor),
-            "withdrawn neighbor must not fall back to stale copied dst_mac"
-        );
-    }
-
-    #[test]
-    fn mpls_wcmp_excludes_link_down_egress_and_restores_on_up_19667() {
-        use crate::afxdp::forwarding_build::build_forwarding_state;
-        use crate::mpls::MplsLabelWord;
-        use crate::protocol::{
-            ConfigSnapshot, InterfaceSnapshot, MplsConfigSnapshot, MplsLabelRouteSnapshot,
-            NeighborSnapshot,
-        };
-        use std::collections::BTreeMap;
-
-        let build_snap = |link11_up: bool| ConfigSnapshot {
-            interfaces: vec![
-                InterfaceSnapshot {
-                    name: "ge-0/0/0.0".into(),
-                    linux_name: "ge-0-0-0".into(),
-                    ifindex: 10,
-                    hardware_addr: "02:00:00:00:00:0a".into(),
-                    mtu: 1500,
-                    family_mpls: true,
-                    link_up: Some(true),
-                    ..Default::default()
-                },
-                InterfaceSnapshot {
-                    name: "ge-0/0/1.0".into(),
-                    linux_name: "ge-0-0-1".into(),
-                    ifindex: 11,
-                    hardware_addr: "02:00:00:00:00:0b".into(),
-                    mtu: 1500,
-                    family_mpls: true,
-                    link_up: Some(link11_up),
-                    ..Default::default()
-                },
-                InterfaceSnapshot {
-                    name: "ge-0/0/2.0".into(),
-                    linux_name: "ge-0-0-2".into(),
-                    ifindex: 12,
-                    hardware_addr: "02:00:00:00:00:0c".into(),
-                    mtu: 1500,
-                    family_mpls: true,
-                    link_up: Some(true),
-                    ..Default::default()
-                },
-            ],
-            neighbors: vec![
-                NeighborSnapshot {
-                    ifindex: 11,
-                    ip: "10.0.0.2".into(),
-                    mac: "02:aa:00:00:00:11".into(),
-                    state: "permanent".into(),
-                    ..Default::default()
-                },
-                NeighborSnapshot {
-                    ifindex: 12,
-                    ip: "10.0.0.6".into(),
-                    mac: "02:bb:00:00:00:12".into(),
-                    state: "permanent".into(),
-                    ..Default::default()
-                },
-            ],
-            mpls: Some(MplsConfigSnapshot {
-                enabled_interfaces: vec![
-                    "ge-0/0/0.0".into(),
-                    "ge-0/0/1.0".into(),
-                    "ge-0/0/2.0".into(),
-                ],
-                label_routes: vec![MplsLabelRouteSnapshot {
-                    in_label: 100,
-                    action: "swap".into(),
-                    out_labels: vec![200],
-                    path_out_labels: vec![vec![201], vec![202]],
-                    next_hops: vec!["10.0.0.2".into(), "10.0.0.6".into()],
-                    next_hop_weights: vec![3, 1],
-                    egress_interfaces: vec!["ge-0/0/1.0".into(), "ge-0/0/2.0".into()],
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-
-        let dynamic = Arc::new(ShardedNeighborMap::new());
-        let ha_state: BTreeMap<i32, HAGroupRuntime> = BTreeMap::new();
-        let batch_ha = BatchHaTable::from_map(&ha_state);
-        let run_flows = |fwd: &ForwardingState| -> (usize, usize) {
-            let mut hit_11 = 0usize;
-            let mut hit_12 = 0usize;
-            let mut out = vec![0u8; 128];
-            for i in 1u8..=64 {
-                let mut pkt = vec![0u8; 14 + 4 + 20];
-                pkt[0..6].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x0a]);
-                pkt[6..12].copy_from_slice(&[0x02, 0x99, 0x00, 0x00, 0x00, i]);
-                pkt[12..14].copy_from_slice(&0x8847u16.to_be_bytes());
-                let word = MplsLabelWord {
-                    label: 100,
-                    tc: 0,
-                    bos: true,
-                    ttl: 64,
-                };
-                pkt[14..18].copy_from_slice(&word.encode());
-                pkt[18] = 0x45;
-                pkt[20..22].copy_from_slice(&20u16.to_be_bytes());
-                pkt[26] = 64;
-                pkt[30..34].copy_from_slice(&[10, 1, 0, i]);
-                pkt[34..38].copy_from_slice(&[10, 2, 0, i]);
-                match process_mpls_ingress(&pkt, 10, &fwd.mpls, &mut out, |nh| {
-                    resolve_live_mpls_path_mac(nh, fwd, &batch_ha, 10, &dynamic)
-                }) {
-                    MplsIngressOutcome::Transmit {
-                        egress_ifindex: 11 | 110,
-                        ..
-                    } => hit_11 += 1,
-                    MplsIngressOutcome::Transmit {
-                        egress_ifindex: 12, ..
-                    } => hit_12 += 1,
-                    other => panic!("unexpected MPLS outcome: {other:?}"),
-                }
-            }
-            (hit_11, hit_12)
-        };
-
-        // 1. Both links up -> both weighted paths receive flows.
-        let fwd_up = build_forwarding_state(&build_snap(true));
-        let (up11, up12) = run_flows(&fwd_up);
-        assert!(
-            up11 > 0 && up12 > 0,
-            "expected both up links selected, got ({up11}, {up12})"
-        );
-
-        // 2. Link 11 carrier down (permanent neighbor still present) -> ZERO selections on 11, ALL 64 on 12.
-        let fwd_down = build_forwarding_state(&build_snap(false));
-        assert!(fwd_down.egress_link_down.contains(&11));
-        let (down11, down12) = run_flows(&fwd_down);
-        assert_eq!(
-            down11, 0,
-            "carrier-down link 11 must receive zero WCMP selections"
-        );
-        assert_eq!(
-            down12, 64,
-            "healthy alternate link 12 must receive all 64 flows"
-        );
-
-        // 3. Link 11 carrier restored -> weighted selection resumes on 11.
-        let fwd_back = build_forwarding_state(&build_snap(true));
-        assert!(!fwd_back.egress_link_down.contains(&11));
-        let (back11, back12) = run_flows(&fwd_back);
-        assert!(
-            back11 > 0 && back12 > 0,
-            "expected link 11 restored in WCMP, got ({back11}, {back12})"
-        );
-
-        // 4. Verify single-evaluation HPC invariant (#19666/#19667): each candidate
-        //    resolves at most once per packet (2 calls for 2-way WCMP, not 2*N+1 = 5).
-        let resolve_calls = std::cell::Cell::new(0usize);
-        let mut pkt1 = vec![0u8; 14 + 4 + 20];
-        pkt1[0..6].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x0a]);
-        pkt1[6..12].copy_from_slice(&[0x02, 0x99, 0x00, 0x00, 0x00, 0x01]);
-        pkt1[12..14].copy_from_slice(&0x8847u16.to_be_bytes());
-        pkt1[14..18].copy_from_slice(
-            &MplsLabelWord {
-                label: 100,
-                tc: 0,
-                bos: true,
-                ttl: 64,
-            }
-            .encode(),
-        );
-        pkt1[18] = 0x45;
-        pkt1[20..22].copy_from_slice(&20u16.to_be_bytes());
-        pkt1[26] = 64;
-        let mut out1 = vec![0u8; 128];
-        let _ = process_mpls_ingress(&pkt1, 10, &fwd_back.mpls, &mut out1, |nh| {
-            resolve_calls.set(resolve_calls.get() + 1);
-            resolve_live_mpls_path_mac(nh, &fwd_back, &batch_ha, 10, &dynamic)
-        });
-        assert_eq!(
-            resolve_calls.get(),
-            2,
-            "select_nexthop_resolved must evaluate each WCMP candidate at most once"
-        );
-
-        // 5. Parent physical tx_ifindex carrier-down excludes a VLAN subinterface path
-        //    even when the subinterface row itself reports link_up = Some(true).
-        let snap_vlan_parent_down = ConfigSnapshot {
-            interfaces: vec![
-                InterfaceSnapshot {
-                    name: "ge-0/0/0.0".into(),
-                    linux_name: "ge-0-0-0".into(),
-                    ifindex: 10,
-                    hardware_addr: "02:00:00:00:00:0a".into(),
-                    mtu: 1500,
-                    family_mpls: true,
-                    link_up: Some(true),
-                    ..Default::default()
-                },
-                InterfaceSnapshot {
-                    name: "ge-0/0/1".into(),
-                    linux_name: "ge-0-0-1".into(),
-                    ifindex: 11,
-                    hardware_addr: "02:00:00:00:00:0b".into(),
-                    mtu: 1500,
-                    link_up: Some(false),
-                    ..Default::default()
-                },
-                InterfaceSnapshot {
-                    name: "ge-0/0/1.100".into(),
-                    linux_name: "ge-0-0-1.100".into(),
-                    parent_linux_name: "ge-0-0-1".into(),
-                    ifindex: 110,
-                    parent_ifindex: 11,
-                    vlan_id: 100,
-                    hardware_addr: "02:00:00:00:00:0b".into(),
-                    mtu: 1500,
-                    family_mpls: true,
-                    link_up: Some(true),
-                    ..Default::default()
-                },
-                InterfaceSnapshot {
-                    name: "ge-0/0/2.0".into(),
-                    linux_name: "ge-0-0-2".into(),
-                    ifindex: 12,
-                    hardware_addr: "02:00:00:00:00:0c".into(),
-                    mtu: 1500,
-                    family_mpls: true,
-                    link_up: Some(true),
-                    ..Default::default()
-                },
-            ],
-            neighbors: vec![
-                NeighborSnapshot {
-                    ifindex: 110,
-                    ip: "10.0.0.2".into(),
-                    mac: "02:aa:00:00:00:11".into(),
-                    state: "permanent".into(),
-                    ..Default::default()
-                },
-                NeighborSnapshot {
-                    ifindex: 12,
-                    ip: "10.0.0.6".into(),
-                    mac: "02:bb:00:00:00:12".into(),
-                    state: "permanent".into(),
-                    ..Default::default()
-                },
-            ],
-            mpls: Some(MplsConfigSnapshot {
-                enabled_interfaces: vec![
-                    "ge-0/0/0.0".into(),
-                    "ge-0/0/1.100".into(),
-                    "ge-0/0/2.0".into(),
-                ],
-                label_routes: vec![MplsLabelRouteSnapshot {
-                    in_label: 100,
-                    action: "swap".into(),
-                    out_labels: vec![200],
-                    path_out_labels: vec![vec![201], vec![202]],
-                    next_hops: vec!["10.0.0.2".into(), "10.0.0.6".into()],
-                    next_hop_weights: vec![3, 1],
-                    egress_interfaces: vec!["ge-0/0/1.100".into(), "ge-0/0/2.0".into()],
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let fwd_parent_down = build_forwarding_state(&snap_vlan_parent_down);
-        assert!(fwd_parent_down.egress_link_down.contains(&11));
-        assert!(!fwd_parent_down.egress_link_down.contains(&110));
-        let (p_sub, p_alt) = run_flows(&fwd_parent_down);
-        assert_eq!(
-            p_sub, 0,
-            "VLAN subinterface on carrier-down parent tx_ifindex must be excluded"
-        );
-        assert_eq!(
-            p_alt, 64,
-            "healthy alternate link 12 must receive all 64 flows"
-        );
-    }
-}
+#[path = "../mpls/tests_stage.rs"]
+mod mpls_stage_tests;
 
 #[cfg(test)]
 #[path = "../mpls/tests_c2_stage.rs"]

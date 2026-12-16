@@ -1914,99 +1914,96 @@ fn no_route_lookup_result(resolution: ForwardingResolution) -> ForwardingLookupR
 /// #20029: resolve winning FIB route `(resolving_domain, prefix_len)` for MPLS
 /// imposition across leaks and `next-table` handoffs (zero heap allocations).
 pub(in crate::afxdp) fn resolve_winning_route_for_mpls_imposition(
-    state: &ForwardingState,
-    dst_ip: IpAddr,
-    initial_domain: u32,
+    state: &ForwardingState, dst_ip: IpAddr, initial_domain: u32,
 ) -> Option<(u32, u8)> {
-    let default_tbl = if dst_ip.is_ipv6() { DEFAULT_V6_TABLE } else { DEFAULT_V4_TABLE };
     let start_table = if initial_domain == 0 {
-        default_tbl
+        if dst_ip.is_ipv6() { DEFAULT_V6_TABLE } else { DEFAULT_V4_TABLE }
     } else {
-        state
-            .install_tables
-            .get(&initial_domain)
-            .and_then(|t| if dst_ip.is_ipv6() { t.v6.as_deref() } else { t.v4.as_deref() })
-            .unwrap_or(default_tbl)
+        state.install_tables.get(&initial_domain)
+            .and_then(|t| if dst_ip.is_ipv6() { t.v6.as_deref() } else { t.v4.as_deref() })?
     };
-    resolve_mpls_winner_inner(state, dst_ip, start_table, 0, true, initial_domain)
+    match resolve_mpls_winner_inner(state, dst_ip, start_table, 0, true) {
+        MplsWinner::Route(d, plen) => Some((d, plen)),
+        MplsWinner::NoImposition | MplsWinner::Miss => None,
+    }
 }
 
-fn table_to_mpls_domain(state: &ForwardingState, table: &str, fallback: u32) -> u32 {
-    if table == DEFAULT_V4_TABLE || table == DEFAULT_V6_TABLE {
-        return 0;
-    }
+fn table_to_mpls_domain(state: &ForwardingState, table: &str) -> Option<u32> {
+    if table == DEFAULT_V4_TABLE || table == DEFAULT_V6_TABLE { return Some(0); }
     state.install_tables.iter().find_map(|(&d, t)| {
         (t.v4.as_deref() == Some(table) || t.v6.as_deref() == Some(table)).then_some(d)
-    }).unwrap_or(fallback)
+    })
 }
 
-fn find_matching_leak_hit(
-    state: &ForwardingState,
-    dst_ip: IpAddr,
-    table: &str,
-    post: bool,
-    mut f: impl FnMut(u8, u32, &str) -> Option<(u32, u8)>,
-) -> Option<(u32, u8)> {
-    match dst_ip {
-        IpAddr::V4(ip) => state.leak_rules_v4.get(table)?.iter()
-            .filter(|l| l.post_table == post && l.prefix.contains(ip))
-            .find_map(|l| f(l.prefix.prefix_len(), l.rule_priority, &l.next_table)),
-        IpAddr::V6(ip) => state.leak_rules_v6.get(table)?.iter()
-            .filter(|l| l.post_table == post && l.prefix.contains(ip))
-            .find_map(|l| f(l.prefix.prefix_len(), l.rule_priority, &l.next_table)),
+enum MplsWinner { Route(u32, u8), NoImposition, Miss }
+
+fn direct_source_mpls_winner(state: &ForwardingState, dst_ip: IpAddr, table: &str) -> MplsWinner {
+    let (conn_best, route_best) = match dst_ip {
+        IpAddr::V4(ip) => (
+            state.connected_v4.iter().filter(|c| c.table == table && c.prefix.contains(ip)).map(|c| c.prefix.prefix_len()).max(),
+            state.routes_v4.get(table).and_then(|rs| rs.iter().find(|r| r.next_table.is_empty() && !r.all_next_hops_link_down() && r.prefix.contains(ip)).map(|r| r.prefix.prefix_len())),
+        ),
+        IpAddr::V6(ip) => (
+            state.connected_v6.iter().filter(|c| c.table == table && c.prefix.contains(ip)).map(|c| c.prefix.prefix_len()).max(),
+            state.routes_v6.get(table).and_then(|rs| rs.iter().find(|r| r.next_table.is_empty() && !r.all_next_hops_link_down() && r.prefix.contains(ip)).map(|r| r.prefix.prefix_len())),
+        ),
+    };
+    if let Some(c_len) = conn_best && route_best.is_none_or(|r_len| c_len >= r_len) {
+        return MplsWinner::NoImposition;
     }
+    route_best.map_or(MplsWinner::Miss, |r_len| {
+        table_to_mpls_domain(state, table).map_or(MplsWinner::NoImposition, |d| MplsWinner::Route(d, r_len))
+    })
 }
 
-fn resolve_mpls_winner_inner(
-    state: &ForwardingState,
-    dst_ip: IpAddr,
-    table: &str,
-    depth: usize,
-    eval_leaks: bool,
-    fallback_dom: u32,
-) -> Option<(u32, u8)> {
-    if depth > MAX_NEXT_TABLE_DEPTH {
-        return None;
-    }
+fn resolve_mpls_winner_inner(state: &ForwardingState, dst_ip: IpAddr, table: &str, depth: usize, eval_leaks: bool) -> MplsWinner {
+    if depth > MAX_NEXT_TABLE_DEPTH { return MplsWinner::NoImposition; }
     let is_v6 = dst_ip.is_ipv6();
     let resolve_jnt = |w: JunosNextTable| match w {
-        JunosNextTable::HandOff(next) => resolve_mpls_winner_inner(state, dst_ip, &next, depth + 1, true, fallback_dom),
-        JunosNextTable::Terminal => None,
-        JunosNextTable::SourceTable { prefix_len } => Some((table_to_mpls_domain(state, table, fallback_dom), prefix_len)),
+        JunosNextTable::HandOff(next) => resolve_mpls_winner_inner(state, dst_ip, &next, depth + 1, true),
+        JunosNextTable::Terminal => MplsWinner::NoImposition,
+        JunosNextTable::SourceTable { .. } => direct_source_mpls_winner(state, dst_ip, table),
     };
+    macro_rules! scan_leaks {
+        ($leaks:expr, $ip:expr, $post:expr, $cfg_nt:expr) => {
+            if let Some(leaks) = $leaks {
+                for l in leaks.iter().filter(|l| l.post_table == $post && l.prefix.contains($ip)) {
+                    if !$post && $cfg_nt.as_ref().is_some_and(|(p, w)| match w {
+                        JunosNextTable::SourceTable { prefix_len } => *prefix_len >= l.prefix.prefix_len(),
+                        _ => *p <= l.rule_priority,
+                    }) {
+                        return resolve_jnt($cfg_nt.take().unwrap().1);
+                    }
+                    match resolve_mpls_winner_inner(state, dst_ip, canonical_next_table(&l.next_table, is_v6).as_ref(), depth + 1, false) {
+                        MplsWinner::Miss => {}
+                        hit => return hit,
+                    }
+                }
+            }
+        };
+    }
     if eval_leaks {
         let mut cfg_nt = match dst_ip {
             IpAddr::V4(ip) => junos_next_table_winner_v4(state, ip, table),
             IpAddr::V6(ip) => junos_next_table_winner_v6(state, ip, table),
         };
-        let mut cfg_won_terminal = false;
-        if let Some(hit) = find_matching_leak_hit(state, dst_ip, table, false, |plen, prio, next_tbl| {
-            if cfg_nt.as_ref().is_some_and(|(p, w)| match w {
-                JunosNextTable::SourceTable { prefix_len } => *prefix_len >= plen,
-                _ => *p <= prio,
-            }) {
-                let res = resolve_jnt(cfg_nt.take().unwrap().1);
-                cfg_won_terminal = res.is_none();
-                return res;
-            }
-            resolve_mpls_winner_inner(state, dst_ip, canonical_next_table(next_tbl, is_v6).as_ref(), depth + 1, false, fallback_dom)
-        }) {
-            return Some(hit);
+        match dst_ip {
+            IpAddr::V4(ip) => scan_leaks!(state.leak_rules_v4.get(table), ip, false, cfg_nt),
+            IpAddr::V6(ip) => scan_leaks!(state.leak_rules_v6.get(table), ip, false, cfg_nt),
         }
-        if cfg_won_terminal { return None; }
         if let Some((_, w)) = cfg_nt { return resolve_jnt(w); }
     }
-    let best = match dst_ip {
-        IpAddr::V4(ip) => state.connected_v4.iter().find(|c| c.table == table && c.prefix.contains(ip)).map(|c| c.prefix.prefix_len())
-            .into_iter().chain(state.routes_v4.get(table).and_then(|rs| rs.iter().find(|r| r.next_table.is_empty() && !r.all_next_hops_link_down() && r.prefix.contains(ip)).map(|r| r.prefix.prefix_len()))).max(),
-        IpAddr::V6(ip) => state.connected_v6.iter().find(|c| c.table == table && c.prefix.contains(ip)).map(|c| c.prefix.prefix_len())
-            .into_iter().chain(state.routes_v6.get(table).and_then(|rs| rs.iter().find(|r| r.next_table.is_empty() && !r.all_next_hops_link_down() && r.prefix.contains(ip)).map(|r| r.prefix.prefix_len()))).max(),
-    };
-    if let Some(plen) = best { return Some((table_to_mpls_domain(state, table, fallback_dom), plen)); }
-    if !eval_leaks { return None; }
-    find_matching_leak_hit(state, dst_ip, table, true, |_, _, next_tbl| {
-        resolve_mpls_winner_inner(state, dst_ip, canonical_next_table(next_tbl, is_v6).as_ref(), depth + 1, false, fallback_dom)
-    })
+    match direct_source_mpls_winner(state, dst_ip, table) {
+        MplsWinner::Miss => {}
+        hit => return hit,
+    }
+    if !eval_leaks { return MplsWinner::Miss; }
+    let mut no_cfg: Option<(u32, JunosNextTable)> = None;
+    match dst_ip {
+        IpAddr::V4(ip) => scan_leaks!(state.leak_rules_v4.get(table), ip, true, no_cfg),
+        IpAddr::V6(ip) => scan_leaks!(state.leak_rules_v6.get(table), ip, true, no_cfg),
+    }
+    MplsWinner::Miss
 }
 
 /// #19213 / #11326: return `true` iff `dst` resolves directly in the default

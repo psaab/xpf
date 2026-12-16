@@ -371,6 +371,7 @@ impl MplsLfib {
     /// Matches longest prefix in `routing_domain` (0 = global `inet.0`/`inet6.0`);
     /// when a rule specifies `next_hop` or `egress_ifindex`, requires those to match
     /// the resolved forwarding nexthop/egress interface as well.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn lookup_imposition(
         &self,
@@ -460,29 +461,55 @@ impl MplsLfib {
         }
     }
 
-    /// Weighted ECMP/WCMP nexthop selection over all paths.
-    #[inline(always)]
-    pub(crate) fn select_nexthop<'a>(
-        paths: &'a [MplsNexthop],
-        total_weight: u32,
-        flow_hash: u32,
-    ) -> Option<&'a MplsNexthop> {
-        if paths.is_empty() {
-            return None;
+    /// #20029: fast zero-alloc pre-filter before walking FIB tables — returns
+    /// `true` iff ANY routing domain contains an imposition rule matching
+    /// `(dst_ip, egress_ifindex, next_hop)` so non-imposition flows skip FIB walks.
+    #[inline]
+    pub(crate) fn has_imposition_candidate(
+        &self,
+        dst_ip: IpAddr,
+        egress_ifindex: i32,
+        next_hop: Option<IpAddr>,
+    ) -> bool {
+        if !self.has_imposition {
+            return false;
         }
-        if paths.len() == 1 || total_weight <= 1 {
-            return Some(&paths[0]);
-        }
-        let target = flow_hash % total_weight;
-        let mut acc = 0u32;
-        for path in paths {
-            let w = u32::from(path.weight.max(1));
-            acc += w;
-            if target < acc {
-                return Some(path);
+        match dst_ip {
+            IpAddr::V4(v4) => {
+                if self.imposition_v4.is_empty() {
+                    return false;
+                }
+                let dst_bits = u32::from(v4);
+                let nh_v4 = match next_hop {
+                    Some(IpAddr::V4(ip)) => Some(ip),
+                    _ => None,
+                };
+                self.imposition_v4.values().any(|rules| {
+                    rules.iter().any(|rule| {
+                        (dst_bits & rule.mask) == rule.net
+                            && rule.next_hop.is_none_or(|req_nh| nh_v4 == Some(req_nh))
+                            && (rule.egress_ifindex <= 0 || rule.egress_ifindex == egress_ifindex)
+                    })
+                })
+            }
+            IpAddr::V6(v6) => {
+                if self.imposition_v6.is_empty() {
+                    return false;
+                }
+                let dst_bits = u128::from(v6);
+                let nh_v6 = match next_hop {
+                    Some(IpAddr::V6(ip)) => Some(ip),
+                    _ => None,
+                };
+                self.imposition_v6.values().any(|rules| {
+                    rules.iter().any(|rule| {
+                        (dst_bits & rule.mask) == rule.net
+                            && rule.next_hop.is_none_or(|req_nh| nh_v6 == Some(req_nh))
+                            && (rule.egress_ifindex <= 0 || rule.egress_ifindex == egress_ifindex)
+                    })
+                })
             }
         }
-        Some(&paths[0])
     }
 
     /// Stack-buffered, zero-allocation weighted ECMP/WCMP nexthop selection that
