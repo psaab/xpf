@@ -1833,9 +1833,26 @@ def sign_manifest_step_from_snapshot(out_dir, sums, ver, snapshot, work=None,
         _fsync_dir(sums_dir)
         sig_names = ", ".join(os.path.basename(path) for path in final_sigs)
         info(f"signed manifest: {sig_names}")
-        pub_src = sign.DEFAULT_IMAGE_PUBKEY
-        if os.path.isfile(pub_src):
-            shutil.copyfile(pub_src, os.path.join(out_dir, "xpf-image.pub"))
+        # #20568: publish ONLY a real configured verifying pubkey matching the
+        # canonical manifest signature; never copy the shredded placeholder or
+        # an unrelated key into dist/xpf-image.pub.
+        pub_out = os.path.join(out_dir, "xpf-image.pub")
+        pub_src = None
+        try:
+            candidates = sign.resolve_image_pubkeys()
+        except sign.SignError:
+            candidates = []
+        sig_kid = sign.minisign_key_id(sums + ".minisig")
+        if sig_kid:
+            pub_src = next(
+                (p for p in candidates if sign.minisign_key_id(p) == sig_kid),
+                None)
+        elif candidates:
+            pub_src = candidates[0]
+        if pub_src is not None:
+            shutil.copyfile(pub_src, pub_out)
+        else:
+            _evict_stale_cache(pub_out)
     except (sign.SignError, OSError) as e:
         die(f"image signing FAILED: {e}")
     finally:

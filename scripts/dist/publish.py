@@ -594,6 +594,28 @@ def gate_images(dist, require_installer=True):
                     "xpf-image.pub, xpf-<ver>.manifest). Refusing to publish "
                     "unverified bytes — build .deb packages OUTSIDE dist/ (see "
                     "DEB_OUT) and remove any stray file.")
+    # (b2) #20568: if dist/xpf-image.pub is present, bind its bytes strictly to
+    # the configured real verifying key set (never allow the placeholder or an
+    # unbound/mismatched key to ship by filename alone).
+    hosted_pub = os.path.join(dist, "xpf-image.pub")
+    if os.path.isfile(hosted_pub):
+        try:
+            sign.require_real_pubkey(hosted_pub)
+        except sign.SignError as e:
+            die(f"xpf-image.pub in the publish set is invalid: {e}")
+        try:
+            with open(hosted_pub, "rb") as f:
+                hosted_bytes = f.read()
+            expected_pub_bytes = set()
+            for p in pub:
+                with open(p, "rb") as f:
+                    expected_pub_bytes.add(f.read())
+        except OSError as e:
+            die(f"cannot read xpf-image.pub for publish binding check: {e}")
+        if hosted_bytes not in expected_pub_bytes:
+            die("xpf-image.pub in the publish set does not match any "
+                "configured verifying image public key — refusing to publish "
+                "an unbound or mismatched trust anchor (#20568).")
     # (c) install.sh — PRESENT (mandatory unless --no-installer), stamped
     # (no placeholder key, no unsubstituted marker), AND signed. Presence is
     # mandatory by default because a missing installer makes the Tier-A
