@@ -810,12 +810,8 @@ func isXPFConfigArchiveSnapshot(name string) bool {
 // deleted. An error while checking a marker is treated as present so a
 // permission/namespace failure cannot be laundered into a blind bootstrap.
 func (s *Store) absentActiveHasRecoveryMarkers() bool {
-	for i := 1; i <= s.history.MaxSize(); i++ {
-		if _, err := os.Lstat(s.rollbackPath(i)); err == nil {
-			return true
-		} else if !os.IsNotExist(err) {
-			return true
-		}
+	if hasSlot, _ := hasNumberedRollbackSlotsReadOnly(filepath.Dir(s.filePath), filepath.Base(s.filePath), s.history.MaxSize()); hasSlot {
+		return true
 	}
 	entries, err := os.ReadDir(s.db.dir)
 	if err != nil {
@@ -863,13 +859,8 @@ func TransitGateOwnedOnDisk(configFile string) bool {
 	} else if !os.IsNotExist(err) {
 		return true
 	}
-	for i := 1; i <= defaultRollbackHistoryMax; i++ {
-		slot := filepath.Join(dir, fmt.Sprintf("%s.%d", filepath.Base(configFile), i))
-		if _, err := os.Lstat(slot); err == nil {
-			return true
-		} else if !os.IsNotExist(err) {
-			return true
-		}
+	if hasSlot, _ := hasNumberedRollbackSlotsReadOnly(dir, filepath.Base(configFile), defaultRollbackHistoryMax); hasSlot {
+		return true
 	}
 	present, committed, err := readActiveCommittedMarker(dbDir)
 	if err != nil {

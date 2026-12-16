@@ -1,6 +1,10 @@
 package configstore
 
-import "path/filepath"
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+)
 
 // configDBDirName is the single source of truth for the config DB directory
 // name under the configuration root (#17289). Every non-test path builder in
@@ -8,9 +12,15 @@ import "path/filepath"
 // repeating this literal.
 const configDBDirName = ".configdb"
 
+// defaultConfigFileBase is the canonical configuration filename whose numbered
+// text rollback slots (`xpf.conf.1`..`xpf.conf.50`) sit alongside `.configdb`
+// (#20332).
+const defaultConfigFileBase = "xpf.conf"
+
 // defaultRollbackHistoryMax is the fixed numbered rollback-slot retention
-// shared by Store construction (New) and read-only boot probes
-// (TransitGateOwnedOnDisk) so their slot bounds cannot drift (#17289).
+// shared by Store construction (New) and read-only boot/upgrade probes
+// (TransitGateOwnedOnDisk, HasHistoryArtifactsReadOnly) so their slot bounds
+// cannot drift (#17289, #20332).
 const defaultRollbackHistoryMax = 50
 
 // dbDirIn returns the config DB directory inside configDir.
@@ -53,4 +63,30 @@ func isHistoryArtifactName(name string) bool {
 		}
 	}
 	return false
+}
+
+// hasNumberedRollbackSlotsReadOnly reports, READ-ONLY, whether any canonical
+// numbered text rollback slot (`<baseName>.1`..`<baseName>.<maxSlots>`) exists
+// in configDir (#10297, #20332). A stat error other than ENOENT returns
+// (true, err) so callers fail closed rather than treating an unobservable slot
+// as absent history.
+func hasNumberedRollbackSlotsReadOnly(configDir, baseName string, maxSlots int) (bool, error) {
+	if configDir == "" {
+		return false, nil
+	}
+	if baseName == "" {
+		baseName = defaultConfigFileBase
+	}
+	if maxSlots <= 0 {
+		maxSlots = defaultRollbackHistoryMax
+	}
+	for i := 1; i <= maxSlots; i++ {
+		slot := filepath.Join(configDir, fmt.Sprintf("%s.%d", baseName, i))
+		if _, err := os.Lstat(slot); err == nil {
+			return true, nil
+		} else if !os.IsNotExist(err) {
+			return true, fmt.Errorf("stat rollback slot %s: %w", slot, err)
+		}
+	}
+	return false, nil
 }

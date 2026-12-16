@@ -287,12 +287,13 @@ func ReadActiveReadOnly(dbDir string) (*config.ConfigTree, error) {
 	return tree, nil
 }
 
-// HasHistoryArtifactsReadOnly reports, READ-ONLY, whether dbDir contains any
-// canonical #10297 recovery/history artifact (confirm.json,
-// first-commit-teardown.json, api-auth-migration.json) without creating,
-// chmodding, or sweeping dbDir (#19402). Returns (false, nil) when dbDir does
-// not exist or has no history artifacts; returns a non-nil error if dbDir is
-// symlinked, not a directory, or unreadable so callers fail closed.
+// HasHistoryArtifactsReadOnly reports, READ-ONLY, whether dbDir or its parent
+// config directory contains any canonical #10297 recovery/history marker
+// (`.configdb` artifacts in historyArtifactNames OR sibling numbered text
+// rollback slots `xpf.conf.1`..`xpf.conf.50`, #20332) without creating,
+// chmodding, or sweeping dbDir (#19402). Returns (false, nil) when no markers
+// exist; returns a non-nil error if dbDir is symlinked, not a directory, or
+// unreadable (or a rollback slot cannot be stated) so callers fail closed.
 func HasHistoryArtifactsReadOnly(dbDir string) (bool, error) {
 	if dbDir == "" {
 		return false, fmt.Errorf("%w: config db dir path is empty", ErrConfigDBDirInvalid)
@@ -300,24 +301,37 @@ func HasHistoryArtifactsReadOnly(dbDir string) (bool, error) {
 	clean := filepath.Clean(dbDir)
 	fi, err := os.Lstat(clean)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return false, nil
+		if !os.IsNotExist(err) {
+			return false, fmt.Errorf("stat config db dir %s: %w", clean, err)
 		}
-		return false, fmt.Errorf("stat config db dir %s: %w", clean, err)
+	} else {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return false, fmt.Errorf("%w: %w", ErrConfigDBDirInvalid, refuseSymlinkedDBDir(clean))
+		}
+		if !fi.IsDir() {
+			return false, fmt.Errorf("%w: config db dir %s is not a directory (mode %s)",
+				ErrConfigDBDirInvalid, clean, fi.Mode())
+		}
+		entries, rerr := os.ReadDir(clean)
+		if rerr != nil {
+			return false, fmt.Errorf("read config db dir %s: %w", clean, rerr)
+		}
+		for _, entry := range entries {
+			if isHistoryArtifactName(entry.Name()) {
+				return true, nil
+			}
+		}
 	}
-	if fi.Mode()&os.ModeSymlink != 0 {
-		return false, fmt.Errorf("%w: %w", ErrConfigDBDirInvalid, refuseSymlinkedDBDir(clean))
-	}
-	if !fi.IsDir() {
-		return false, fmt.Errorf("%w: config db dir %s is not a directory (mode %s)",
-			ErrConfigDBDirInvalid, clean, fi.Mode())
-	}
-	entries, err := os.ReadDir(clean)
-	if err != nil {
-		return false, fmt.Errorf("read config db dir %s: %w", clean, err)
-	}
-	for _, entry := range entries {
-		if isHistoryArtifactName(entry.Name()) {
+	// #20332: inspect canonical numbered text rollback slots (`xpf.conf.N`) in
+	// the parent config directory alongside `.configdb`, matching the boot
+	// predicates (Store.absentActiveHasRecoveryMarkers / TransitGateOwnedOnDisk).
+	parent := filepath.Dir(clean)
+	if parent != "" && parent != clean {
+		hasSlot, serr := hasNumberedRollbackSlotsReadOnly(parent, defaultConfigFileBase, defaultRollbackHistoryMax)
+		if serr != nil {
+			return false, serr
+		}
+		if hasSlot {
 			return true, nil
 		}
 	}
