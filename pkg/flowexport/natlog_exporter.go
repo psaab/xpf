@@ -47,20 +47,24 @@ type NATAttributionExporter struct {
 	stopOnce sync.Once
 	doneCh   chan struct{}
 
-	sentIPFIX  atomic.Uint64
-	sentSyslog atomic.Uint64
-	dropped    atomic.Uint64
-	sendFailed atomic.Uint64
-	dialFailed atomic.Uint64
+	sentIPFIX        atomic.Uint64
+	sentSyslog       atomic.Uint64
+	dropped          atomic.Uint64
+	sendFailed       atomic.Uint64
+	dialFailed       atomic.Uint64
+	dataplaneEmitted atomic.Uint64
+	dataplaneDropped atomic.Uint64
 }
 
 // NATAttributionStats snapshots exporter counters for Prometheus / CLI.
 type NATAttributionStats struct {
-	SentIPFIX  uint64
-	SentSyslog uint64
-	Dropped    uint64
-	SendFailed uint64
-	DialFailed uint64
+	SentIPFIX        uint64
+	SentSyslog       uint64
+	Dropped          uint64
+	SendFailed       uint64
+	DialFailed       uint64
+	DataplaneEmitted uint64
+	DataplaneDropped uint64
 }
 
 // NewNATAttributionExporter creates a bounded non-blocking RFC 8158 exporter.
@@ -588,16 +592,33 @@ func (e *NATAttributionExporter) flushBatch(events []NATAttributionEvent, allowR
 	return ipfixSent, syslogSent
 }
 
+// RecordDataplaneTotals records the cumulative dataplane emitted and ring-drop
+// counters returned by DrainNATLogs so residual attribution loss is observable
+// through NATAttributionStats and logs (#20019).
+func (e *NATAttributionExporter) RecordDataplaneTotals(emitted, dropped uint64) {
+	if e == nil {
+		return
+	}
+	e.dataplaneEmitted.Store(emitted)
+	prev := e.dataplaneDropped.Swap(dropped)
+	if dropped > prev {
+		slog.Warn("flowexport: dataplane NAT attribution ring dropped events",
+			"dropped_total", dropped, "delta", dropped-prev)
+	}
+}
+
 // Stats returns a snapshot of exporter delivery and drop counters.
 func (e *NATAttributionExporter) Stats() NATAttributionStats {
 	if e == nil {
 		return NATAttributionStats{}
 	}
 	return NATAttributionStats{
-		SentIPFIX:  e.sentIPFIX.Load(),
-		SentSyslog: e.sentSyslog.Load(),
-		Dropped:    e.dropped.Load(),
-		SendFailed: e.sendFailed.Load(),
-		DialFailed: e.dialFailed.Load(),
+		SentIPFIX:        e.sentIPFIX.Load(),
+		SentSyslog:       e.sentSyslog.Load(),
+		Dropped:          e.dropped.Load(),
+		SendFailed:       e.sendFailed.Load(),
+		DialFailed:       e.dialFailed.Load(),
+		DataplaneEmitted: e.dataplaneEmitted.Load(),
+		DataplaneDropped: e.dataplaneDropped.Load(),
 	}
 }

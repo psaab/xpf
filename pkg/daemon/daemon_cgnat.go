@@ -52,7 +52,7 @@ func (d *Daemon) ensureNATAttributionExporter(cfg *config.Config) *flowexport.NA
 		exp = flowexport.NewNATAttributionExporter(
 			hostname,
 			flowexport.NATLogDefaultObservationDomainID,
-			4096,
+			16384,
 		)
 		d.natAttrExporter = exp
 		d.cgnatMu.Unlock()
@@ -479,13 +479,31 @@ func wireEventsToAttribution(events []dpuserspace.NATLogEventWire) []flowexport.
 	return out
 }
 
+const (
+	// natLogDrainPageSize is the per-RPC drain page limit, matching the
+	// userspace-dp coordinator's bounded fair-share page size.
+	natLogDrainPageSize uint32 = 512
+	// natLogDrainMaxPagesPerTick bounds per-tick work-conserving drain pages
+	// (up to 16 * 512 = 8,192 events/tick = a full per-pool ring) so allocation
+	// bursts drain promptly without monopolizing control IPC or starving PBA
+	// HA replication in the CGNAT select loop (#20019).
+	natLogDrainMaxPagesPerTick = 16
+)
+
+type natLogDrainer interface {
+	DrainNATLogs(max uint32) ([]dpuserspace.NATLogEventWire, uint64, uint64, error)
+}
+
 func (d *Daemon) drainAndExportNATLogs() {
 	mgr := d.userspaceManagerForCGNAT()
 	if mgr == nil {
 		return
 	}
-	events, _, _, err := mgr.DrainNATLogs(512)
-	if err != nil || len(events) == 0 {
+	d.drainAndExportNATLogsFrom(mgr)
+}
+
+func (d *Daemon) drainAndExportNATLogsFrom(drainer natLogDrainer) {
+	if d == nil || drainer == nil || d.cgnatShuttingDown.Load() {
 		return
 	}
 	d.cgnatMu.Lock()
@@ -494,8 +512,28 @@ func (d *Daemon) drainAndExportNATLogs() {
 	if exp == nil {
 		return
 	}
-	for _, ev := range wireEventsToAttribution(events) {
-		exp.Enqueue(ev)
+	for page := 0; page < natLogDrainMaxPagesPerTick; page++ {
+		if d.cgnatShuttingDown.Load() {
+			return
+		}
+		events, emitted, dropped, err := drainer.DrainNATLogs(natLogDrainPageSize)
+		if err != nil {
+			slog.Debug("cgnat: drain NAT attribution logs failed", "page", page, "err", err)
+			return
+		}
+		exp.RecordDataplaneTotals(emitted, dropped)
+		if len(events) == 0 {
+			return
+		}
+		queueFull := false
+		for _, ev := range wireEventsToAttribution(events) {
+			if !exp.Enqueue(ev) {
+				queueFull = true
+			}
+		}
+		if queueFull || len(events) < int(natLogDrainPageSize) {
+			return
+		}
 	}
 }
 
