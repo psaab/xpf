@@ -49,29 +49,43 @@ _HAS_SSH = (shutil.which("ssh-keygen") is not None
                  or shutil.which("sshd") is not None))
 
 
-def _directive(unit: Path, key: str) -> str:
+def _directives(unit: Path, key: str) -> list[str]:
+    out = []
     for line in unit.read_text().splitlines():
         line = line.strip()
         if line.startswith(key + "="):
-            return line[len(key) + 1:]
-    raise AssertionError(f"{unit.name}: no {key}= directive")
+            out.append(line[len(key) + 1:])
+    if not out:
+        raise AssertionError(f"{unit.name}: no {key}= directive")
+    return out
+
+
+def _directive(unit: Path, key: str) -> str:
+    return _directives(unit, key)[0]
 
 
 def _condition_holds(unit: Path, root: Path) -> bool:
-    """Evaluate the unit's ConditionPathExists against a fixture root.
+    """Evaluate all ConditionPathExists lines against a fixture root.
 
-    The production condition is an absolute path; retarget only its
-    leading '/' onto the fixture root, preserving the '!' negation and
-    the exact production path underneath.
+    Each production condition is an absolute path with optional `|`
+    (triggering/OR) and `!` (negation) prefixes; retarget only its
+    leading '/' onto the fixture root, preserving prefixes and the exact
+    production path underneath (#16445, #20486).
     """
-    cond = _directive(unit, "ConditionPathExists")
-    negated = cond.startswith("!")
-    raw = cond[1:] if negated else cond
-    assert raw.startswith("/"), cond
-    fixture = str(root) + raw
-    expr = f"ConditionPathExists={'!' if negated else ''}{fixture}"
+    exprs = []
+    for cond in _directives(unit, "ConditionPathExists"):
+        prefix = ""
+        rest = cond
+        if rest.startswith("|"):
+            prefix += "|"
+            rest = rest[1:]
+        if rest.startswith("!"):
+            prefix += "!"
+            rest = rest[1:]
+        assert rest.startswith("/"), cond
+        exprs.append(f"ConditionPathExists={prefix}{root}{rest}")
     res = subprocess.run(
-        ["systemd-analyze", "condition", expr],
+        ["systemd-analyze", "condition", *exprs],
         capture_output=True, text=True)
     # systemd-analyze condition: rc 0 iff all conditions succeed.
     return res.returncode == 0
@@ -107,6 +121,24 @@ class TestSSHHostkeysRegen16445(unittest.TestCase):
             _condition_holds(_REGEN_UNIT, self.root),
             "regen unit must run when host keys are absent, marker or not")
 
+        # Explicit fixture sshd_config pointing solely at the fixture's
+        # host-key paths (never host /etc/ssh via -f /dev/null, #20486).
+        sshd = shutil.which("sshd") or "/usr/sbin/sshd"
+        fixture_cfg = self.root / "sshd_config"
+        fixture_cfg.write_text(
+            f"HostKey {self.ssh_dir}/ssh_host_rsa_key\n"
+            f"HostKey {self.ssh_dir}/ssh_host_ecdsa_key\n"
+            f"HostKey {self.ssh_dir}/ssh_host_ed25519_key\n"
+        )
+        # Negative control BEFORE regeneration: with all fixture host keys
+        # absent, sshd -t must fail specifically because no host keys exist.
+        bad = subprocess.run(
+            [sshd, "-t", "-f", str(fixture_cfg)],
+            capture_output=True, text=True)
+        self.assertNotEqual(bad.returncode, 0,
+                            "sshd -t unexpectedly passed with no fixture host keys")
+        self.assertIn("no hostkeys available", bad.stderr.lower(), bad.stderr)
+
         # Run the unit's real ExecStart, retargeted at the fixture via
         # ssh-keygen -A's documented -f prefix (same generation logic,
         # fixture paths only).
@@ -115,32 +147,88 @@ class TestSSHHostkeysRegen16445(unittest.TestCase):
         subprocess.run(
             ["ssh-keygen", "-A", "-f", str(self.root)],
             check=True, capture_output=True, text=True)
-        key = self.ssh_dir / "ssh_host_ed25519_key"
-        self.assertTrue(key.is_file(), "ssh-keygen -A created no host key")
+        for name in ("ssh_host_rsa_key", "ssh_host_ecdsa_key", "ssh_host_ed25519_key"):
+            self.assertTrue((self.ssh_dir / name).is_file(),
+                            f"ssh-keygen -A did not create {name}")
 
-        # sshd -t with the regenerated key passes; without any host
-        # key it is the production failure (negative control).
-        sshd = shutil.which("sshd") or "/usr/sbin/sshd"
+        # Positive check AFTER regeneration: sshd -t with the fixture config passes.
         ok = subprocess.run(
-            [sshd, "-t", "-h", str(key)],
+            [sshd, "-t", "-f", str(fixture_cfg)],
             capture_output=True, text=True)
         self.assertEqual(ok.returncode, 0, ok.stderr)
-        bad = subprocess.run(
-            [sshd, "-t", "-f", "/dev/null"],
-            capture_output=True, text=True)
-        self.assertNotEqual(bad.returncode, 0,
-                            "sshd -t unexpectedly passed with no host key")
 
-    def test_existing_key_skips_regeneration(self):
-        key = self.ssh_dir / "ssh_host_ed25519_key"
-        subprocess.run(
-            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
-            check=True, capture_output=True, text=True)
-        before = key.read_bytes()
+    def test_partial_key_set_triggers_completion_without_rotating_survivors(self):
+        """Regression for #20486: any partial key set triggers completion without rotation."""
+        all_keys = (
+            ("rsa", "ssh_host_rsa_key"),
+            ("ecdsa", "ssh_host_ecdsa_key"),
+            ("ed25519", "ssh_host_ed25519_key"),
+        )
+        # Every non-empty proper subset (1 or 2 keys surviving an interrupted
+        # zeroize, including ed25519-only with ecdsa/rsa already erased).
+        subsets = [
+            ("ed25519",),
+            ("rsa",),
+            ("ecdsa",),
+            ("ed25519", "rsa"),
+            ("ed25519", "ecdsa"),
+            ("rsa", "ecdsa"),
+        ]
+        for present in subsets:
+            with self.subTest(present=present):
+                with tempfile.TemporaryDirectory(prefix="xpf-ssh-20486.") as td:
+                    root = Path(td)
+                    ssh_dir = root / "etc" / "ssh"
+                    ssh_dir.mkdir(parents=True)
+                    before = {}
+                    for ktype, fname in all_keys:
+                        if ktype not in present:
+                            continue
+                        kpath = ssh_dir / fname
+                        subprocess.run(
+                            ["ssh-keygen", "-q", "-t", ktype, "-N", "", "-f", str(kpath)],
+                            check=True, capture_output=True, text=True)
+                        before[fname] = kpath.read_bytes()
+
+                    # Partial set: condition MUST succeed so ssh-keygen -A completes it.
+                    self.assertTrue(
+                        _condition_holds(_REGEN_UNIT, root),
+                        f"regen unit skipped on partial key set {present}",
+                    )
+                    subprocess.run(
+                        ["ssh-keygen", "-A", "-f", str(root)],
+                        check=True, capture_output=True, text=True)
+                    for _ktype, fname in all_keys:
+                        self.assertTrue((ssh_dir / fname).is_file(),
+                                        f"missing {fname} after completion")
+                    for fname, orig_bytes in before.items():
+                        self.assertEqual(
+                            (ssh_dir / fname).read_bytes(), orig_bytes,
+                            f"surviving {fname} was rotated during completion",
+                        )
+                    # Once all standard keys exist, condition MUST fail (skip).
+                    self.assertFalse(
+                        _condition_holds(_REGEN_UNIT, root),
+                        "regen unit should skip once full key set exists",
+                    )
+
+    def test_complete_key_set_skips_regeneration(self):
+        before = {}
+        for ktype, fname in (
+            ("rsa", "ssh_host_rsa_key"),
+            ("ecdsa", "ssh_host_ecdsa_key"),
+            ("ed25519", "ssh_host_ed25519_key"),
+        ):
+            key = self.ssh_dir / fname
+            subprocess.run(
+                ["ssh-keygen", "-q", "-t", ktype, "-N", "", "-f", str(key)],
+                check=True, capture_output=True, text=True)
+            before[fname] = key.read_bytes()
         self.assertFalse(
             _condition_holds(_REGEN_UNIT, self.root),
-            "regen unit must be skipped when a host key already exists")
-        self.assertEqual(key.read_bytes(), before)
+            "regen unit must be skipped when all standard host keys exist")
+        for fname, orig_bytes in before.items():
+            self.assertEqual((self.ssh_dir / fname).read_bytes(), orig_bytes)
 
 
 if __name__ == "__main__":

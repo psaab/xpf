@@ -10,12 +10,14 @@
 # either: the reset rotates /etc/machine-id to a fresh real value, so
 # its ConditionFirstBoot=yes is false.
 #
-# This unit's gate is keyed on the identity itself, not on reset or
-# day-0 intent: whenever the host keys are absent it runs
-# `ssh-keygen -A` (which itself only creates missing key types, so a
-# partial key set is completed, never rotated), ordered Before=
-# ssh.service so sshd starts with per-instance keys. When any host key
-# exists the condition skips the unit and existing keys are untouched.
+# This unit's gate is keyed on the host keys themselves, not on reset or
+# day-0 intent: triggering conditions (`|!`) are ORed by systemd, so
+# whenever ANY standard host key (rsa, ecdsa, ed25519) is absent it runs
+# `ssh-keygen -A` (which only creates missing key types, so a partial
+# key set is completed without rotating surviving keys), ordered Before=
+# ssh.service so sshd starts with per-instance keys. When all standard
+# host keys exist, every triggering condition fails, the unit is skipped,
+# and existing keys remain untouched (#16445, #20486).
 # The day-0 loader's own gate is unchanged: with the pending marker
 # present the loader is still skipped.
 [Unit]
@@ -23,7 +25,9 @@ Description=xpf ssh host-key regeneration
 Documentation=https://github.com/psaab/xpf/blob/master/docs/install-images.md
 After=local-fs.target
 Before=ssh.service
-ConditionPathExists=!/etc/ssh/ssh_host_ed25519_key
+ConditionPathExists=|!/etc/ssh/ssh_host_rsa_key
+ConditionPathExists=|!/etc/ssh/ssh_host_ecdsa_key
+ConditionPathExists=|!/etc/ssh/ssh_host_ed25519_key
 
 [Service]
 Type=oneshot

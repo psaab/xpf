@@ -399,7 +399,9 @@ each VM its own copy-on-write overlay. Put the verified image there with
 Day-0 loader specifics (`scripts/image/xpf-day0-config`, oneshot unit
 `Before=xpfd.service`). SSH host-key regeneration is separate:
 `xpf-ssh-hostkeys.service` runs `ssh-keygen -A` `Before=ssh.service`
-whenever no host key exists (#16445) — including the boot after a
+whenever any standard host key (`rsa`, `ecdsa`, `ed25519`) is missing
+(#16445, #20486) — completing partial key sets without rotating
+survivors, including on the boot after a
 failed or interrupted factory reset, whose pending marker occupies the
 day-0 stamp path and therefore still skips the loader below:
 

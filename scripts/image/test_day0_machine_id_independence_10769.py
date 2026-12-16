@@ -53,8 +53,8 @@ class TestDay0MachineIdIndependence10769(unittest.TestCase):
         self.assertNotIn("ConditionFirstBoot", unit)
         self.assertNotIn("machine-id", unit)
         self.assertNotIn(".day0-config-applied", unit)
-        self.assertIn(
-            "ConditionPathExists=!/etc/ssh/ssh_host_ed25519_key", unit)
+        for key in ("ssh_host_rsa_key", "ssh_host_ecdsa_key", "ssh_host_ed25519_key"):
+            self.assertIn(f"ConditionPathExists=|!/etc/ssh/{key}", unit)
         self.assertIn("ExecStart=/usr/bin/ssh-keygen -A", unit)
         before = [ln for ln in unit.splitlines()
                   if ln.startswith("Before=")]
