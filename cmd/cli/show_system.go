@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/psaab/xpf/pkg/config"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
 )
 
@@ -61,24 +62,27 @@ func (c *ctl) handleShowSystem(args []string) error {
 			if err != nil {
 				return err
 			}
-			// #16723 (#13202 half): a bare token after the slot is not a
-			// pipe modifier and not, without a `| display`, a request the
-			// surface honours — `rollback 1 bogus` / `rollback 1 display
-			// set` used to fall through to ShowRollback with the token as
-			// an unchecked subtree path and exit 0. A subtree path is
-			// only meaningful WITH a display format (#15657); without a
-			// pipe, any trailing token is stray and errors before any RPC.
-			if len(pipe) == 0 && len(path) > 0 {
-				return fmt.Errorf("usage: show system rollback <N> [ | display <format> | | compare ]")
+			// #20468 (#15942 H2-04 parity with console): bare pre-pipe tokens
+			// starting at a real top-level config stanza scope ShowRollback to
+			// that subtree (hierarchical text default), while non-stanza stray
+			// tokens (`rollback 1 bogus`, `rollback 1 display set`,
+			// `rollback 1 bogus_compare_token`) still fail before any RPC
+			// (#13202/#16723).
+			if len(pipe) == 0 && len(path) > 0 && !config.IsTopLevelStanza(path[0]) {
+				return fmt.Errorf("usage: show system rollback <N> [<path>] [ | display <format> | | compare ]")
 			}
 			if len(pipe) > 0 && pipe[0] == "compare" {
 				if len(pipe) != 1 {
-					return fmt.Errorf("usage: show system rollback <N> | compare")
+					return fmt.Errorf("usage: show system rollback <N> [<path>] | compare")
 				}
-				if len(path) > 0 {
-					return fmt.Errorf("usage: show system rollback <N> | compare")
+				if len(path) > 0 && !config.IsTopLevelStanza(path[0]) {
+					return fmt.Errorf("usage: show system rollback <N> [<path>] | compare")
 				}
-				resp, err := c.client.ShowCompare(c.ctx(), &pb.ShowCompareRequest{RollbackN: n, ActiveBaseline: true})
+				resp, err := c.client.ShowCompare(c.ctx(), &pb.ShowCompareRequest{
+					RollbackN:      n,
+					Path:           path,
+					ActiveBaseline: true,
+				})
 				if err != nil {
 					return fmt.Errorf("%v", err)
 				}
