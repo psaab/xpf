@@ -339,25 +339,35 @@ func compileSNMP(node *Node, sys *SystemConfig, cfg *Config, lenient bool) error
 			if child.Name() != "community" {
 				continue
 			}
-			commChildren := child.Children
-			if len(child.Keys) < 2 && len(child.Children) > 0 {
-				commChildren = child.Children[0].Children
-			}
-			var stmts []*Node
-			var collectRefs func(nodes []*Node)
-			collectRefs = func(nodes []*Node) {
-				for _, n := range nodes {
-					stmts = append(stmts, n)
-					collectRefs(n.Children)
+			// #15706/#20537: expand two-level `community { c1 {...} c2 {...} }`
+			// via namedInstances (same peel the community loop below uses) so
+			// client-list-name references on the 2nd+ community are collected.
+			for _, commInst := range namedInstances([]*Node{child}) {
+				instNode := commInst.node
+				if commInst.name == "" || instNode == nil {
+					continue
 				}
-			}
-			collectRefs(expandFlatRun(commChildren, snmpCommunitySchema9416()))
-			for _, ref := range snmpCommunityListRefs(stmts) {
-				referenced[ref] = true
-			}
-			for i := 2; i+1 < len(child.Keys); i++ {
-				if child.Keys[i] == "client-list-name" {
-					referenced[child.Keys[i+1]] = true
+				commChildren := instNode.Children
+				var stmts []*Node
+				var collectRefs func(nodes []*Node)
+				collectRefs = func(nodes []*Node) {
+					for _, n := range nodes {
+						stmts = append(stmts, n)
+						collectRefs(n.Children)
+					}
+				}
+				collectRefs(expandFlatRun(commChildren, snmpCommunitySchema9416()))
+				for _, ref := range snmpCommunityListRefs(stmts) {
+					referenced[ref] = true
+				}
+				keyStart := 1
+				if instNode == child {
+					keyStart = 2
+				}
+				for i := keyStart; i+1 < len(instNode.Keys); i++ {
+					if instNode.Keys[i] == "client-list-name" {
+						referenced[instNode.Keys[i+1]] = true
+					}
 				}
 			}
 		}
