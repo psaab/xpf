@@ -281,6 +281,8 @@ func planConfigImpactEffective(oldEff, newEff *ConfigTree) *ImpactPlan {
 			changes = append(changes, diffChassisImpact(oNodes, nNodes)...)
 		case "forwarding-options":
 			changes = append(changes, diffForwardingOptionsImpact(oNodes, nNodes)...)
+		case "bridge-domains":
+			changes = append(changes, diffBridgeDomainsImpact(oNodes, nNodes)...)
 		case "services":
 			changes = append(changes, diffTopServicesImpact(oNodes, nNodes)...)
 		case "snmp":
@@ -798,6 +800,8 @@ func diffSecurityImpact(oRoots, nRoots []*Node) []ImpactChange {
 				RestartWhy:  "IPsec/IKE (" + prop + ") configuration changed",
 				RestartCost: "strongSwan/charon IKE/IPsec configuration reloaded",
 			})
+		case "zones":
+			out = append(out, diffSecurityZonesImpact(oNodes, nNodes)...)
 		default:
 			out = append(out, makeHotChange("security-"+prop, path, oNodes, nNodes))
 		}
