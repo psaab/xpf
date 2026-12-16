@@ -508,7 +508,7 @@ func (m *Manager) State() StateSnapshot {
 
 	var dpStats *DataplaneStats
 	statsOK := false
-	if es.statsFn != nil {
+	if es.statsFn != nil && len(prog.VIPs) > 0 {
 		if s, err := es.statsFn(); err == nil && s != nil {
 			dpStats = s
 			statsOK = true

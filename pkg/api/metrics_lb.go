@@ -2,9 +2,74 @@ package api
 
 import (
 	"strconv"
+	"sync"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"golang.org/x/sync/singleflight"
+
+	"github.com/psaab/xpf/pkg/lb"
 )
+
+// lbMetricsCacheTTL bounds scrape-driven lb_stats control-socket RPCs to at
+// most one round trip per window when VIPs are configured (#20137, matching
+// sessionGaugeTTL / #4162).
+const lbMetricsCacheTTL = 3 * time.Second
+
+type lbMetricsCache struct {
+	mu          sync.Mutex
+	sf          singleflight.Group
+	snap        lb.StateSnapshot
+	computedAt  time.Time
+	valid       bool
+	ttlOverride time.Duration
+}
+
+func (c *xpfCollector) lbMetricsTTLEffective() time.Duration {
+	if c.lbCache.ttlOverride > 0 {
+		return c.lbCache.ttlOverride
+	}
+	return lbMetricsCacheTTL
+}
+
+// lbStateCached returns the load-balancer state snapshot for /metrics scrapes,
+// coalescing concurrent scrapes with singleflight and caching healthy
+// configured snapshots for lbMetricsCacheTTL (#20137). Zero-VIP managers skip
+// the dataplane stats RPC in lb.Manager.State() directly and are not cached so
+// day-2 VIP creation appears on the next scrape immediately.
+func (c *xpfCollector) lbStateCached() lb.StateSnapshot {
+	ttl := c.lbMetricsTTLEffective()
+	c.lbCache.mu.Lock()
+	if c.lbCache.valid && time.Since(c.lbCache.computedAt) < ttl {
+		snap := c.lbCache.snap
+		c.lbCache.mu.Unlock()
+		return snap
+	}
+	c.lbCache.mu.Unlock()
+
+	v, _, _ := c.lbCache.sf.Do("lb-state", func() (any, error) {
+		c.lbCache.mu.Lock()
+		if c.lbCache.valid && time.Since(c.lbCache.computedAt) < ttl {
+			snap := c.lbCache.snap
+			c.lbCache.mu.Unlock()
+			return snap, nil
+		}
+		c.lbCache.mu.Unlock()
+
+		snap := c.deps.lbStateFn()
+		c.lbCache.mu.Lock()
+		if len(snap.VIPs) > 0 && snap.DataplaneStatsOK {
+			c.lbCache.snap = snap
+			c.lbCache.computedAt = time.Now()
+			c.lbCache.valid = true
+		} else {
+			c.lbCache.valid = false
+		}
+		c.lbCache.mu.Unlock()
+		return snap, nil
+	})
+	return v.(lb.StateSnapshot)
+}
 
 func (c *xpfCollector) initLBDescriptors() {
 	c.lbVIPsConfigured = prometheus.NewDesc(
@@ -48,9 +113,13 @@ func (c *xpfCollector) collectLBMetrics(ch chan<- prometheus.Metric) {
 	if c.deps.lbStateFn == nil {
 		return
 	}
-	st := c.deps.lbStateFn()
+	st := c.lbStateCached()
 	c.emitConstMetric(ch, c.lbVIPsConfigured, prometheus.GaugeValue, float64(len(st.VIPs)))
 	c.emitConstMetric(ch, c.lbAgentsActive, prometheus.GaugeValue, float64(st.AgentsActive))
+	if len(st.VIPs) == 0 {
+		c.emitConstMetric(ch, c.lbDNATSessionsActive, prometheus.GaugeValue, 0)
+		return
+	}
 	if st.DataplaneStatsOK {
 		c.emitConstMetric(ch, c.lbDNATSessionsActive, prometheus.GaugeValue, float64(st.DNATSessionsActive))
 	} else {

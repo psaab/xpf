@@ -42,6 +42,7 @@ type xpfCollector struct {
 	sessionGaugeComputedAt  time.Time
 	sessionGaugeValid       bool
 	sessionGaugeTTLOverride time.Duration
+	lbCache                 lbMetricsCache
 
 	userspaceHATakeoverReady            *prometheus.Desc
 	userspaceHATakeoverBlocker          *prometheus.Desc
