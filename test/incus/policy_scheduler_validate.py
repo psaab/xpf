@@ -127,18 +127,93 @@ def _policy_counter(label: str, status: dict[str, Any], rule_id: str) -> PolicyC
         ) from exc
 
 
+_DENY_RESERVED_RULE_IDS = (
+    "default-policy",
+    "unzoned-ingress-denied",
+    "unzoned-egress-denied",
+)
+
+
+def _zone_pair_sibling_keys(
+    counters: dict[str, PolicyCounter], rule_id: str
+) -> set[str]:
+    prefix, separator, _ = rule_id.partition("/")
+    if not separator or not prefix:
+        return set()
+    zone_pair_prefix = prefix + "/"
+    return {
+        candidate
+        for candidate in counters
+        if candidate.startswith(zone_pair_prefix) and candidate != rule_id
+    }
+
+
 def _fallthrough_packets(
     counters: dict[str, PolicyCounter], rule_id: str
 ) -> int:
-    prefix, separator, _ = rule_id.partition("/")
-    if not separator or not prefix:
-        return 0
-    zone_pair_prefix = prefix + "/"
     return sum(
-        counter.packets
-        for candidate, counter in counters.items()
-        if candidate.startswith(zone_pair_prefix) and candidate != rule_id
+        counters[candidate].packets
+        for candidate in _zone_pair_sibling_keys(counters, rule_id)
     )
+
+
+def _deny_witness_delta(
+    rebuild_counters: dict[str, PolicyCounter],
+    inactive_counters: dict[str, PolicyCounter],
+    rule_id: str,
+    deny_rule_ids: tuple[str, ...] | list[str] | None = None,
+) -> int:
+    """Compute positive deny-side counter progress during an inactive window.
+
+    #20506: a 100%-loss ping cannot by itself distinguish a firewall deny from
+    a dead target, broken route, or unreached dataplane. By default, credit
+    ONLY the firewall's reserved deny counters (default-policy,
+    unzoned-ingress-denied, unzoned-egress-denied) — never arbitrary sibling
+    zone-pair rules whose action is unknown (a sibling permit rule advancing
+    must not certify a 100%-loss dead target as a deny). Non-reserved explicit
+    deny rules are credited only when explicitly named via deny_rule_ids.
+    Fail closed on missing rebuild baseline, vanished inactive series, or any
+    counter regression.
+    """
+    explicit: set[str] = set()
+    if deny_rule_ids is not None:
+        for candidate in deny_rule_ids:
+            if not isinstance(candidate, str) or not candidate:
+                raise ValidationFailure(
+                    f"inactive: invalid explicit deny_rule_id {candidate!r}"
+                )
+            if candidate == rule_id:
+                raise ValidationFailure(
+                    f"inactive: explicit deny_rule_id must not equal scheduled rule_id {rule_id!r}"
+                )
+            explicit.add(candidate)
+
+    keys = set(_DENY_RESERVED_RULE_IDS) | explicit
+    total_delta = 0
+    for key in sorted(keys):
+        before = rebuild_counters.get(key)
+        after = inactive_counters.get(key)
+        if before is None and after is None:
+            if key in explicit:
+                raise ValidationFailure(
+                    f"inactive: explicit deny_rule_id {key!r} missing from both rebuild and inactive snapshots"
+                )
+            continue
+        if before is None:
+            raise ValidationFailure(
+                f"inactive: deny-side policy counter {key!r} is missing a rebuild baseline"
+            )
+        if after is None:
+            raise ValidationFailure(
+                f"inactive: deny-side policy counter {key!r} vanished in inactive snapshot"
+            )
+        if after.packets < before.packets:
+            raise ValidationFailure(
+                f"inactive: deny-side policy counter {key!r} went backward "
+                f"({after.packets} < {before.packets})"
+            )
+        total_delta += after.packets - before.packets
+    return total_delta
 
 
 def _read_text(path: Path) -> str:
@@ -202,7 +277,20 @@ def validate_artifacts(
     min_active_packets: int = 1,
     min_inactive_packets: int = 1,
     min_failover_packet_delta: int = 1,
+    deny_rule_ids: tuple[str, ...] | list[str] | None = None,
 ) -> dict[str, Any]:
+    if min_active_packets < 1:
+        raise ValidationFailure(
+            f"min_active_packets must be >= 1, got {min_active_packets}"
+        )
+    if min_inactive_packets < 1:
+        raise ValidationFailure(
+            f"min_inactive_packets must be >= 1, got {min_inactive_packets}"
+        )
+    if min_failover_packet_delta < 1:
+        raise ValidationFailure(
+            f"min_failover_packet_delta must be >= 1, got {min_failover_packet_delta}"
+        )
     active = _status_from_doc(root / active_status)
     rebuild = _status_from_doc(root / rebuild_status)
     inactive = _status_from_doc(root / inactive_status)
@@ -266,6 +354,22 @@ def validate_artifacts(
                 "offered traffic "
                 f"({fallthrough_delta} < {min_inactive_packets})"
             )
+        inactive_witness["fallthrough_counter_delta"] = fallthrough_delta
+    else:
+        deny_delta = _deny_witness_delta(
+            rebuild_counters,
+            inactive_counters,
+            rule_id,
+            deny_rule_ids=deny_rule_ids,
+        )
+        if deny_delta < min_inactive_packets:
+            raise ValidationFailure(
+                "inactive: deny-side policy counters did not advance by the "
+                "offered traffic "
+                f"({deny_delta} < {min_inactive_packets}); 100% loss with flat "
+                "counters is not decisive deny evidence"
+            )
+        inactive_witness["deny_counter_delta"] = deny_delta
     failover_counter: PolicyCounter | None = None
     if failover is not None:
         failover_counter = _policy_counter("failover", failover, rule_id)
@@ -331,6 +435,12 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--min-active-packets", type=int, default=1)
     parser.add_argument("--min-inactive-packets", type=int, default=1)
     parser.add_argument("--min-failover-packet-delta", type=int, default=1)
+    parser.add_argument(
+        "--deny-rule-id",
+        action="append",
+        default=[],
+        help="explicit non-reserved deny policy rule_id to credit during denied inactive windows",
+    )
     return parser.parse_args(argv)
 
 
@@ -349,6 +459,7 @@ def main(argv: list[str] | None = None) -> int:
             min_active_packets=args.min_active_packets,
             min_inactive_packets=args.min_inactive_packets,
             min_failover_packet_delta=args.min_failover_packet_delta,
+            deny_rule_ids=args.deny_rule_id or None,
         )
     except ValidationFailure as exc:
         print(f"FAIL: {exc}", file=sys.stderr)
