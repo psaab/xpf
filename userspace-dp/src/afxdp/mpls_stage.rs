@@ -274,16 +274,8 @@ fn maybe_emit_mpls_ttl_exceeded(
         return;
     }
 
-    let local_v4 = forwarding
-        .connected_v4
-        .iter()
-        .find(|c| c.ifindex == logical_ingress_ifindex)
-        .map(|c| c.host);
-    let local_v6 = forwarding
-        .connected_v6
-        .iter()
-        .find(|c| c.ifindex == logical_ingress_ifindex)
-        .map(|c| c.host);
+    let local_v4 = select_mpls_icmp_local_v4(forwarding, logical_ingress_ifindex);
+    let local_v6 = select_mpls_icmp_local_v6(forwarding, logical_ingress_ifindex, inner_src_ip);
 
     let mut icmp_buf = [0u8; 1400];
     let Some(len) = build_mpls_ttl_exceeded_icmp(
@@ -319,6 +311,125 @@ fn maybe_emit_mpls_ttl_exceeded(
         enqueue_ns: 0,
     });
     forwarding.mpls.stats.ttl_exceeded_icmp_tx.inc();
+}
+
+/// #20424: Scope-aware IPv4 source selection for MPLS ICMPv4 Time Exceeded.
+fn select_mpls_icmp_local_v4(
+    forwarding: &ForwardingState,
+    ingress_ifindex: i32,
+) -> Option<Ipv4Addr> {
+    let is_peer_owned = |ifidx: i32, host: Ipv4Addr| {
+        forwarding
+            .connected_v4_peer_owned
+            .iter()
+            .any(|held| held.ifindex == ifidx && held.host == host)
+    };
+    if let Some(primary) = forwarding
+        .egress
+        .get(&ingress_ifindex)
+        .and_then(|e| e.primary_v4)
+        && !is_peer_owned(ingress_ifindex, primary)
+    {
+        return Some(primary);
+    }
+    forwarding
+        .connected_v4
+        .iter()
+        .find(|c| c.ifindex == ingress_ifindex && !is_peer_owned(c.ifindex, c.host))
+        .map(|c| c.host)
+}
+
+/// #20424: Scope-aware IPv6 source selection for MPLS ICMPv6 Time Exceeded
+/// (mirrors `icmp_ptb::build_packet_too_big_v6`). Never selects a link-local
+/// source for an off-link traceroute origin (RFC 4291 §2.5.6) or a peer-owned
+/// HA address (#19171); prefers ingress `primary_v6` / non-LL connected row,
+/// then falls back to same-instance `lo0` and other non-LL addresses.
+fn select_mpls_icmp_local_v6(
+    forwarding: &ForwardingState,
+    ingress_ifindex: i32,
+    inner_src_ip: Option<IpAddr>,
+) -> Option<Ipv6Addr> {
+    let reply_dst_is_ll =
+        matches!(inner_src_ip, Some(IpAddr::V6(v6)) if v6.is_unicast_link_local());
+    let is_peer_owned = |ifidx: i32, host: Ipv6Addr| {
+        forwarding
+            .connected_v6_peer_owned
+            .iter()
+            .any(|held| held.ifindex == ifidx && held.host == host)
+    };
+    if let Some(primary) = forwarding
+        .egress
+        .get(&ingress_ifindex)
+        .and_then(|e| e.primary_v6)
+        && !is_peer_owned(ingress_ifindex, primary)
+        && (!primary.is_unicast_link_local() || reply_dst_is_ll)
+    {
+        return Some(primary);
+    }
+    let mut ingress_ll: Option<Ipv6Addr> = None;
+    for c in &forwarding.connected_v6 {
+        if c.ifindex != ingress_ifindex || is_peer_owned(c.ifindex, c.host) {
+            continue;
+        }
+        if !c.host.is_unicast_link_local() {
+            return Some(c.host);
+        }
+        if reply_dst_is_ll && ingress_ll.is_none() {
+            ingress_ll = Some(c.host);
+        }
+    }
+    if ingress_ll.is_some() {
+        return ingress_ll;
+    }
+    let routing_instance = forwarding
+        .ifindex_to_routing_instance
+        .get(&ingress_ifindex)
+        .map(String::as_str)
+        .unwrap_or("");
+    let mut loopback_primary: Option<Ipv6Addr> = None;
+    let mut interface_primary: Option<Ipv6Addr> = None;
+    for connected in &forwarding.connected_v6 {
+        if is_peer_owned(connected.ifindex, connected.host) {
+            continue;
+        }
+        let connected_in_instance = if routing_instance.is_empty() {
+            connected.table.is_empty() || connected.table == "inet6.0"
+        } else {
+            connected.table.strip_suffix(".inet6.0") == Some(routing_instance)
+        };
+        let connected_instance = forwarding
+            .ifindex_to_routing_instance
+            .get(&connected.ifindex)
+            .map(String::as_str)
+            .unwrap_or("");
+        if !connected_in_instance || connected_instance != routing_instance {
+            continue;
+        }
+        let source = forwarding
+            .egress
+            .get(&connected.ifindex)
+            .and_then(|e| e.primary_v6)
+            .filter(|a| !a.is_unicast_link_local() && !is_peer_owned(connected.ifindex, *a))
+            .unwrap_or(connected.host);
+        if source.is_unicast_link_local() {
+            continue;
+        }
+        let name = forwarding
+            .ifindex_to_config_name
+            .get(&connected.ifindex)
+            .map(String::as_str)
+            .unwrap_or("");
+        let is_loopback = name == "lo0" || name.starts_with("lo0.");
+        let slot = if is_loopback {
+            &mut loopback_primary
+        } else {
+            &mut interface_primary
+        };
+        if slot.is_none() {
+            *slot = Some(source);
+        }
+    }
+    loopback_primary.or(interface_primary)
 }
 
 fn extract_inner_src_ip(frame: &[u8], inner_offset: usize) -> Option<IpAddr> {
@@ -1137,5 +1248,117 @@ mod mpls_stage_tests {
             p_alt, 64,
             "healthy alternate link 12 must receive all 64 flows"
         );
+    }
+
+    #[test]
+    fn mpls_ttl_exceeded_v6_selects_global_or_lo0_never_ll_offlink_20424() {
+        let make_v6_mpls_frame = |src_v6: Ipv6Addr| -> Vec<u8> {
+            let mut f = vec![0u8; 14 + 4 + 40 + 8];
+            f[0..6].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+            f[6..12].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
+            f[12..14].copy_from_slice(&0x8847u16.to_be_bytes());
+            // Label 100, BoS=1, TTL=1
+            let word = (100u32 << 12) | (1 << 8) | 1;
+            f[14..18].copy_from_slice(&word.to_be_bytes());
+            let ip = &mut f[18..];
+            ip[0] = 0x60;
+            ip[4..6].copy_from_slice(&8u16.to_be_bytes());
+            ip[6] = 17; // UDP
+            ip[7] = 64;
+            ip[8..24].copy_from_slice(&src_v6.octets());
+            ip[24..40].copy_from_slice(&"2001:db8:2::2".parse::<Ipv6Addr>().unwrap().octets());
+            f
+        };
+        let offlink_src: Ipv6Addr = "2001:db8:99::1".parse().unwrap();
+        let onlink_src: Ipv6Addr = "fe80::99".parse().unwrap();
+        let ll_self: Ipv6Addr = "fe80::1".parse().unwrap();
+        let global_self: Ipv6Addr = "2001:db8:1::1".parse().unwrap();
+        let lo0_self: Ipv6Addr = "2001:db8:ff::1".parse().unwrap();
+
+        let base_fwd = |connected: Vec<ConnectedRouteV6>, add_lo0_name: bool| -> ForwardingState {
+            let mut fwd = ForwardingState::default();
+            fwd.egress.insert(
+                10,
+                EgressInterface {
+                    src_mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+                    ..Default::default()
+                },
+            );
+            if add_lo0_name {
+                fwd.ifindex_to_config_name.insert(1, "lo0.0".to_string());
+            }
+            fwd.connected_v6 = connected;
+            fwd
+        };
+
+        // 1. Dual-addressed ingress with fe80 listed BEFORE global: must pick global.
+        let fwd_dual = base_fwd(
+            vec![
+                ConnectedRouteV6 {
+                    table: "inet6.0".into(),
+                    ifindex: 10,
+                    host: ll_self,
+                    prefix: ipnet::Ipv6Net::new(ll_self, 64).unwrap(),
+                    tunnel_endpoint_id: 0,
+                },
+                ConnectedRouteV6 {
+                    table: "inet6.0".into(),
+                    ifindex: 10,
+                    host: global_self,
+                    prefix: ipnet::Ipv6Net::new(global_self, 64).unwrap(),
+                    tunnel_endpoint_id: 0,
+                },
+            ],
+            false,
+        );
+        let mut tx = crate::afxdp::worker::WorkerTxPipeline::default();
+        let f_off = make_v6_mpls_frame(offlink_src);
+        maybe_emit_mpls_ttl_exceeded(&f_off, 14, 18, 10, &fwd_dual, &mut tx);
+        let req = tx.pending_tx_local.pop_front().expect("emits ICMPv6 TE");
+        assert_eq!(&req.bytes[14 + 8..14 + 24], &global_self.octets());
+
+        // 2. LL-only core link with lo0 global: must pick lo0 global, not fe80.
+        let fwd_lo0 = base_fwd(
+            vec![
+                ConnectedRouteV6 {
+                    table: "inet6.0".into(),
+                    ifindex: 10,
+                    host: ll_self,
+                    prefix: ipnet::Ipv6Net::new(ll_self, 64).unwrap(),
+                    tunnel_endpoint_id: 0,
+                },
+                ConnectedRouteV6 {
+                    table: "inet6.0".into(),
+                    ifindex: 1,
+                    host: lo0_self,
+                    prefix: ipnet::Ipv6Net::new(lo0_self, 128).unwrap(),
+                    tunnel_endpoint_id: 0,
+                },
+            ],
+            true,
+        );
+        maybe_emit_mpls_ttl_exceeded(&f_off, 14, 18, 10, &fwd_lo0, &mut tx);
+        let req = tx.pending_tx_local.pop_front().expect("emits via lo0");
+        assert_eq!(&req.bytes[14 + 8..14 + 24], &lo0_self.octets());
+
+        // 3. LL-only link with NO global address: off-link origin declined, on-link allowed.
+        let fwd_ll_only = base_fwd(
+            vec![ConnectedRouteV6 {
+                table: "inet6.0".into(),
+                ifindex: 10,
+                host: ll_self,
+                prefix: ipnet::Ipv6Net::new(ll_self, 64).unwrap(),
+                tunnel_endpoint_id: 0,
+            }],
+            false,
+        );
+        maybe_emit_mpls_ttl_exceeded(&f_off, 14, 18, 10, &fwd_ll_only, &mut tx);
+        assert!(tx.pending_tx_local.is_empty(), "must not emit LL-sourced TE off-link");
+        assert_eq!(fwd_ll_only.mpls.stats.ttl_exceeded_icmp_tx.get(), 0);
+
+        let f_on = make_v6_mpls_frame(onlink_src);
+        maybe_emit_mpls_ttl_exceeded(&f_on, 14, 18, 10, &fwd_ll_only, &mut tx);
+        let req = tx.pending_tx_local.pop_front().expect("on-link LL origin allowed");
+        assert_eq!(&req.bytes[14 + 8..14 + 24], &ll_self.octets());
     }
 }
