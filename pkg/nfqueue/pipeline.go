@@ -1027,6 +1027,7 @@ func (p *CapturePipeline) submitAdmitted(admitted []AdjudicatedFrame, pending []
 		pending[i].deadlineArmed = true
 	}
 	p.mu.Unlock()
+	var transportCancelIDs []uint64
 	var cancelItems []*pendingReinject
 	for start := 0; start < len(admitted); start += reinjectMaxFrames {
 		end := min(start+reinjectMaxFrames, len(admitted))
@@ -1034,7 +1035,7 @@ func (p *CapturePipeline) submitAdmitted(admitted []AdjudicatedFrame, pending []
 		if submitErr != nil {
 			for _, item := range pending[start:end] {
 				if p.admissionFailedState(item, "TRANSPORT", submitErr) {
-					cancelItems = append(cancelItems, item)
+					transportCancelIDs = append(transportCancelIDs, item.lease.RequestID)
 				}
 			}
 			continue
@@ -1042,7 +1043,7 @@ func (p *CapturePipeline) submitAdmitted(admitted []AdjudicatedFrame, pending []
 		for i, item := range pending[start:end] {
 			if i >= len(responses) {
 				if p.admissionFailedState(item, "TRANSPORT", errors.New("missing admission response")) {
-					cancelItems = append(cancelItems, item)
+					transportCancelIDs = append(transportCancelIDs, item.lease.RequestID)
 				}
 				continue
 			}
@@ -1053,8 +1054,11 @@ func (p *CapturePipeline) submitAdmitted(admitted []AdjudicatedFrame, pending []
 	}
 	p.submitGate.RUnlock()
 	p.drainDeadlineCancelQueue()
-	if len(cancelItems) != 0 {
+	if len(transportCancelIDs) != 0 || len(cancelItems) != 0 {
 		p.uncertain(failureReason)
+	}
+	if len(transportCancelIDs) != 0 {
+		p.cancelUncertainRequestIDs(transportCancelIDs)
 	}
 	for _, item := range cancelItems {
 		p.cancelUncertainLease(item.lease)
@@ -1082,6 +1086,22 @@ func (p *CapturePipeline) uncertain(reason string) {
 		return
 	}
 	p.onUncertain(reason)
+}
+
+// cancelUncertainRequestIDs cancels request IDs whose admission round trip
+// failed with a transport error without sending queue-scoped tombstones, so a
+// transient submit stall does not poison the tunnel's queue epoch (#19987).
+func (p *CapturePipeline) cancelUncertainRequestIDs(requestIDs []uint64) {
+	if p == nil || p.submitter == nil || len(requestIDs) == 0 {
+		return
+	}
+	p.submitGate.Lock()
+	_, err := p.submitter.CancelReinject(requestIDs, 0, nil)
+	p.submitGate.Unlock()
+	if err != nil {
+		p.uncertain("uncertain admission cancellation")
+	}
+	p.drainDeadlineCancelQueue()
 }
 
 // cancelUncertainLease withdraws an admission whose positive response echoed
