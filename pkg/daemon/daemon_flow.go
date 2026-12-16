@@ -1160,6 +1160,14 @@ func (d *Daemon) monitorLinkState(ctx context.Context) {
 				}
 			}
 			if update.Header.Type == unix.RTM_DELLINK {
+				// #20346: Linux bridge-port detach (nomaster) emits an
+				// AF_BRIDGE RTM_DELLINK for the still-existing member
+				// interface. Do not retire its oper state, emit a false
+				// linkDown trap, or reset ifLastChange; only device-deletion
+				// notifications (non-AF_BRIDGE) retire link state.
+				if update.IfInfomsg.Family == unix.AF_BRIDGE {
+					return
+				}
 				d.retireLinkState(prevOper, attrs.Index, attrs.Name, linkAdminUp(attrs), seeded)
 				return
 			}
