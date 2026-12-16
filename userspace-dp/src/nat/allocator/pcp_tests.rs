@@ -1,8 +1,13 @@
 use super::*;
-use crate::nat::allocator::{NatHolder, PersistentInbound, PoolAddressFamily};
+use crate::nat::allocator::pba::PbaConfig;
+use crate::nat::allocator::{
+    AllocRequest, MAX_PERSISTENT_LEASES_PER_SOURCE, NatHolder, PersistentInbound,
+    PoolAddressFamily,
+};
 use crate::nat::source::{PersistentNatPermit, SourceNatFlowKey};
 use rustc_hash::FxHashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 
 fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(a, b, c, d))
@@ -859,9 +864,6 @@ fn pcp_unpin_incarnation_fences_same_nonce_recreation_and_hairpin_remote_19735()
 
 #[test]
 fn pcp_peer_adopts_existing_dynamic_flow_and_extends_lifetime_20013() {
-    use super::super::pba::PbaConfig;
-    use super::super::{AllocRequest, PoolAddressFamily};
-    use std::sync::Arc;
     let v4_ips = [Ipv4Addr::new(198, 51, 100, 10)];
     let pool_ips: Vec<IpAddr> = vec![IpAddr::V4(v4_ips[0])];
     let alloc = PortAllocator::new_with_pba_ips(
@@ -950,4 +952,434 @@ fn pcp_peer_adopts_existing_dynamic_flow_and_extends_lifetime_20013() {
         "expired adopted PCP PEER lease must release its port cleanly"
     );
     assert_eq!(alloc.pcp_pinned_count(), 0);
+}
+
+fn pcp_peer_test_req(
+    protocol: u8,
+    internal_ip: IpAddr,
+    internal_port: u16,
+    remote: Option<(IpAddr, u16)>,
+    nonce: [u8; 12],
+    opcode: u8,
+    lifetime_secs: u64,
+) -> PcpPinRequest {
+    PcpPinRequest {
+        protocol,
+        internal_ip,
+        internal_port,
+        routing_scope: 0,
+        remote,
+        suggested_ip: None,
+        suggested_port: 0,
+        prefer_failure: false,
+        lifetime_ns: lifetime_secs * 1_000_000_000,
+        nonce,
+        opcode,
+        filters: vec![],
+    }
+}
+
+#[test]
+fn pcp_peer_never_widens_persistent_nat_or_breaks_map_coexistence_20013() {
+    let pool_v4 = [Ipv4Addr::new(203, 0, 113, 81)];
+    let pool_ips = vec![IpAddr::V4(pool_v4[0])];
+    let alloc = PortAllocator::new_with_pba_ips(
+        Arc::from(pool_ips.as_slice()),
+        40000,
+        40031,
+        PbaConfig::default(),
+    );
+    let t0 = 10_000_000_000u64;
+    let sub = v4(100, 64, 1, 10);
+    let remote_ok = (v4(198, 51, 100, 10), 443u16);
+    let remote_unauth = (v4(198, 51, 100, 99), 9999u16);
+
+    // 1. Mint a strict TargetHostPort persistent-NAT flow (remote == None lease).
+    let f_persist = SourceNatFlowKey {
+        protocol: 17,
+        src_ip: sub,
+        src_port: 5060,
+        dst_ip: remote_ok.0,
+        dst_port: remote_ok.1,
+        routing_scope: 0,
+    };
+    let tup = alloc
+        .allocate_translation(
+            f_persist,
+            PoolAddressFamily::V4(&pool_v4),
+            0,
+            false,
+            true,
+            PersistentNatPermit::TargetHostPort,
+            300 * 1_000_000_000,
+            0,
+            t0,
+            NatHolder::Worker(0),
+            0,
+        )
+        .expect("mint persistent-NAT flow");
+
+    // A PCP PEER for the active persistent-NAT flow MUST NOT promote or widen
+    // the remote-less persistent-NAT lease into a wildcard `pcp_pinned` MAP.
+    let err = alloc
+        .pin_pcp_mapping_scoped(
+            &pool_ips,
+            &pcp_peer_test_req(17, sub, 5060, Some(remote_ok), [0x11; 12], 2, 600),
+            t0 + 1_000_000_000,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(err, PcpPinError::CannotProvideExternal);
+    assert_eq!(
+        alloc.pcp_pinned_count(),
+        0,
+        "PEER must never convert a remote-less persistent-NAT lease into a PCP pin"
+    );
+    assert_eq!(
+        alloc.persistent_inbound_lookup(
+            17,
+            tup.ip,
+            tup.port,
+            remote_unauth.0,
+            remote_unauth.1,
+            t0 + 2_000_000_000,
+            "trust",
+            "untrust",
+        ),
+        PersistentInbound::Denied,
+        "unauthorized Internet remote must remain Denied after refused PEER"
+    );
+
+    // 2. Even after the flow closes (idle remote-less persistent-NAT lease), a PEER
+    //    for a different remote must allocate its own remote-scoped PEER pin and
+    //    NEVER mutate the remote-less persistent-NAT lease into a wildcard pin.
+    assert!(alloc.release_flow(f_persist, tup, t0 + 3_000_000_000, NatHolder::Worker(0)));
+    let peer_other = alloc
+        .pin_pcp_mapping_scoped(
+            &pool_ips,
+            &pcp_peer_test_req(17, sub, 5060, Some((v4(198, 51, 100, 20), 5000)), [0x22; 12], 2, 600),
+            t0 + 4_000_000_000,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("PEER for distinct remote allocates its own remote-scoped lease");
+    assert_ne!(peer_other.translated_port, tup.port);
+    assert_eq!(alloc.pcp_pinned_count(), 1);
+    assert_eq!(
+        alloc.persistent_inbound_lookup(
+            17,
+            tup.ip,
+            tup.port,
+            remote_unauth.0,
+            remote_unauth.1,
+            t0 + 5_000_000_000,
+            "trust",
+            "untrust",
+        ),
+        PersistentInbound::Denied,
+        "idle persistent-NAT lease must stay non-wildcard after PEER for another remote"
+    );
+
+    // 3. MAP + PEER coexistence for a fresh internal port on the same allocator.
+    let map_grant = alloc
+        .pin_pcp_mapping_scoped(
+            &pool_ips,
+            &pcp_peer_test_req(17, sub, 5061, None, [0x33; 12], 1, 600),
+            t0 + 6_000_000_000,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("MAP pin");
+    let peer_grant = alloc
+        .pin_pcp_mapping_scoped(
+            &pool_ips,
+            &pcp_peer_test_req(17, sub, 5061, Some((v4(198, 51, 100, 30), 8080)), [0x44; 12], 2, 600),
+            t0 + 7_000_000_000,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("PEER must coexist with MAP on distinct external port");
+    assert_ne!(map_grant.translated_port, peer_grant.translated_port);
+}
+
+#[test]
+fn pcp_peer_rejects_overloaded_port_and_enforces_quota_and_rule_boundary_20013() {
+    let pool_v4 = [Ipv4Addr::new(203, 0, 113, 82)];
+    let pool_ips = vec![IpAddr::V4(pool_v4[0])];
+    let t0 = 20_000_000_000u64;
+    let sub = v4(100, 64, 2, 10);
+
+    // A. Overloaded external port (factor=2, 1-port pool): two flows share the
+    //    only port -> PEER adoption MUST refuse to avoid port-bit UAF when F2 closes.
+    let ov_cfg = PbaConfig {
+        port_overloading_factor: 2,
+        ..PbaConfig::default()
+    };
+    let ov_alloc =
+        PortAllocator::new_with_pba_ips(Arc::from(pool_ips.as_slice()), 41000, 41000, ov_cfg);
+    let f1 = SourceNatFlowKey {
+        protocol: 17,
+        src_ip: sub,
+        src_port: 6000,
+        dst_ip: v4(198, 51, 100, 1),
+        dst_port: 443,
+        routing_scope: 0,
+    };
+    let f2 = SourceNatFlowKey {
+        dst_ip: v4(198, 51, 100, 2),
+        ..f1
+    };
+    let alloc_dyn = |a: &PortAllocator, flow: SourceNatFlowKey, ts: u64, scope: Option<PcpOutboundScope<'_>>| {
+        a.allocate(&AllocRequest {
+            flow,
+            family_addresses: PoolAddressFamily::V4(&pool_v4),
+            family_offset: 0,
+            address_persistent: false,
+            persistent: None,
+            now_ns: ts,
+            holder: NatHolder::Worker(0),
+            egress_scope: 0,
+            mint_from_zone: scope.map(|_| "trust"),
+            pcp_scope: scope,
+            excluded: None,
+        })
+    };
+    let t1 = alloc_dyn(&ov_alloc, f1, t0, None).expect("f1");
+    let t2 = alloc_dyn(&ov_alloc, f2, t0 + 1, None).expect("f2 overloaded onto same port");
+    assert_eq!(t1, t2);
+    let ov_err = ov_alloc
+        .pin_pcp_mapping_scoped(
+            &pool_ips,
+            &pcp_peer_test_req(17, f1.src_ip, f1.src_port, Some((f1.dst_ip, f1.dst_port)), [0x51; 12], 2, 300),
+            t0 + 2,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(ov_err, PcpPinError::CannotProvideExternal);
+    assert!(ov_alloc.release_flow(f2, t2, t0 + 3, NatHolder::Worker(0)));
+    assert_eq!(
+        ov_alloc.shared.occupancy[0].occupied_count(),
+        1,
+        "releasing sibling f2 must keep f1's port bit occupied"
+    );
+
+    // B. Shared-pool rule/zone boundary: flow minted under rule A / zone-a MUST
+    //    NOT be adopted by a PCP PEER scoped to rule B / zone-b, but succeeds
+    //    for matching rule A / zone-a.
+    let scoped_alloc = PortAllocator::new_with_pba_ips(
+        Arc::from(pool_ips.as_slice()),
+        42000,
+        42031,
+        PbaConfig::default(),
+    );
+    let f_scoped = SourceNatFlowKey {
+        protocol: 6,
+        src_ip: sub,
+        src_port: 7000,
+        dst_ip: v4(198, 51, 100, 10),
+        dst_port: 443,
+        routing_scope: 0,
+    };
+    let t_scoped = alloc_dyn(
+        &scoped_alloc,
+        f_scoped,
+        t0,
+        Some(PcpOutboundScope {
+            rule_set: "rs",
+            rule_name: "rule-a",
+            to_zone: "zone-a",
+        }),
+    )
+    .expect("mint scoped flow");
+    let peer_req = pcp_peer_test_req(
+        6,
+        f_scoped.src_ip,
+        f_scoped.src_port,
+        Some((f_scoped.dst_ip, f_scoped.dst_port)),
+        [0x52; 12],
+        2,
+        300,
+    );
+    assert_eq!(
+        scoped_alloc.pin_pcp_mapping_scoped(
+            &pool_ips,
+            &peer_req,
+            t0 + 1,
+            None,
+            Some("zone-b".into()),
+            Some("rs/rule-b".into()),
+            None,
+        ),
+        Err(PcpPinError::CannotProvideExternal),
+        "mismatched rule/zone must not adopt flow across shared-pool boundary"
+    );
+    let ok_grant = scoped_alloc
+        .pin_pcp_mapping_scoped(
+            &pool_ips,
+            &peer_req,
+            t0 + 2,
+            None,
+            Some("zone-a".into()),
+            Some("rs/rule-a".into()),
+            None,
+        )
+        .expect("matching rule/zone adopts live flow");
+    assert_eq!(ok_grant.translated_port, t_scoped.port);
+
+    // C. Per-subscriber quota enforcement on adoption path (`MAX_PERSISTENT_LEASES_PER_SOURCE`).
+    let quota_alloc = PortAllocator::new_with_pba_ips(
+        Arc::from(pool_ips.as_slice()),
+        10000,
+        20000,
+        PbaConfig::default(),
+    );
+    for i in 0..MAX_PERSISTENT_LEASES_PER_SOURCE {
+        let mut nonce = [0u8; 12];
+        nonce[0] = (i & 0xff) as u8;
+        nonce[1] = (i >> 8) as u8;
+        quota_alloc
+            .pin_pcp_mapping_scoped(
+                &pool_ips,
+                &pcp_peer_test_req(17, sub, 10000 + i as u16, None, nonce, 1, 600),
+                t0,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("fill subscriber persistent lease quota");
+    }
+    let f_over = SourceNatFlowKey {
+        protocol: 17,
+        src_ip: sub,
+        src_port: 30000,
+        dst_ip: v4(198, 51, 100, 50),
+        dst_port: 53,
+        routing_scope: 0,
+    };
+    let _ = alloc_dyn(&quota_alloc, f_over, t0 + 1, None)
+        .expect("mint dynamic flow beyond PCP lease quota");
+    let q_err = quota_alloc
+        .pin_pcp_mapping_scoped(
+            &pool_ips,
+            &pcp_peer_test_req(17, f_over.src_ip, f_over.src_port, Some((f_over.dst_ip, f_over.dst_port)), [0x99; 12], 2, 300),
+            t0 + 2,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(q_err, PcpPinError::QuotaExceeded);
+}
+
+#[test]
+fn pcp_peer_pba_hold_preserves_block_accounting_until_unpin_or_expiry_20013() {
+    let pool_v4 = [Ipv4Addr::new(203, 0, 113, 83)];
+    let pool_ips = vec![IpAddr::V4(pool_v4[0])];
+    let sub = v4(100, 64, 3, 10);
+    let t0 = 30_000_000_000u64;
+
+    // Test BOTH `active_block_timeout_ns == 0` AND `> 0`: adopting a PBA flow
+    // into PCP PEER keeps the block ACTIVE until unpin/expiry, never leaking
+    // the block and never emitting a premature `BlockFree` while PEER is live.
+    for active_timeout_ns in [0u64, 10 * 1_000_000_000u64] {
+        let cfg = PbaConfig {
+            block_size: 64,
+            max_blocks_per_host: 2,
+            active_block_timeout_ns: active_timeout_ns,
+            block_hold_down_ns: 0,
+            port_overloading_factor: 1,
+            ..PbaConfig::default()
+        };
+        let alloc =
+            PortAllocator::new_with_pba_ips(Arc::from(pool_ips.as_slice()), 44000, 44127, cfg);
+        let flow = SourceNatFlowKey {
+            protocol: 17,
+            src_ip: sub,
+            src_port: 9000,
+            dst_ip: v4(198, 51, 100, 77),
+            dst_port: 443,
+            routing_scope: 0,
+        };
+        let tup = alloc
+            .allocate(&AllocRequest {
+                flow,
+                family_addresses: PoolAddressFamily::V4(&pool_v4),
+                family_offset: 0,
+                address_persistent: false,
+                persistent: None,
+                now_ns: t0,
+                holder: NatHolder::Worker(0),
+                egress_scope: 0,
+                mint_from_zone: None,
+                pcp_scope: None,
+                excluded: None,
+            })
+            .expect("PBA alloc");
+        let _ = alloc.drain_nat_logs(64);
+        let nonce = [0x66; 12];
+        let grant = alloc
+            .pin_pcp_mapping_scoped(
+                &pool_ips,
+                &pcp_peer_test_req(17, flow.src_ip, flow.src_port, Some((flow.dst_ip, flow.dst_port)), nonce, 2, 120),
+                t0 + 1_000_000_000,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("PCP PEER adopts PBA flow");
+        assert_eq!(grant.translated_port, tup.port);
+
+        // Close dynamic flow while PCP PEER is still alive.
+        assert!(alloc.release_flow(flow, tup, t0 + 2_000_000_000, NatHolder::Worker(0)));
+        let _ = alloc.sweep_pba_expired(t0 + 30 * 1_000_000_000);
+        assert_eq!(
+            alloc.pba_snapshot().pba_active_blocks,
+            1,
+            "PBA block must stay ACTIVE while adopted PCP PEER lease is live (timeout={active_timeout_ns})"
+        );
+        assert!(
+            alloc.drain_nat_logs(64).is_empty(),
+            "no premature BlockFree while PCP PEER lease is live"
+        );
+
+        // Unpin the PCP PEER lease: PBA hold releases -> block frees cleanly.
+        let key = PersistentSourceKey {
+            protocol: 17,
+            src_ip: flow.src_ip,
+            src_port: flow.src_port,
+            routing_scope: 0,
+            remote: Some((flow.dst_ip, flow.dst_port)),
+        };
+        assert!(alloc.unpin_pcp_mapping(key, Some(nonce), None, t0 + 40 * 1_000_000_000));
+        if active_timeout_ns > 0 {
+            let _ = alloc.sweep_pba_expired(t0 + 60 * 1_000_000_000);
+        }
+        assert_eq!(
+            alloc.pba_snapshot().pba_active_blocks,
+            0,
+            "PBA block must release after PCP PEER unpin (timeout={active_timeout_ns})"
+        );
+        assert_eq!(alloc.shared.occupancy[0].occupied_count(), 0);
+        let logs = alloc.drain_nat_logs(64);
+        assert!(
+            logs.iter().any(|ev| ev.kind == super::super::pba::NatLogKind::BlockFree),
+            "BlockFree must emit once PCP PEER releases PBA block"
+        );
+        assert!(alloc.audit_consistency("pba-pcp").violations.is_empty());
+    }
 }

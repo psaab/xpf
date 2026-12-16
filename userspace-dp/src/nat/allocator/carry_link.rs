@@ -398,11 +398,31 @@ fn apply_single_target_reserve(
     }
 }
 
+impl PortAllocatorLiveState {
+    /// #20066: restore a carried persistent-NAT lease's complete permission
+    /// buckets while keeping `persistent_address_only_owners` in lockstep.
+    pub(super) fn restore_persistent_permissions(
+        &mut self,
+        key: PersistentSourceKey,
+        permissions: super::PersistentPermissions,
+    ) {
+        let Some(lease) = self.persistent_by_source.get(&key).copied() else {
+            return;
+        };
+        self.remove_persistent_address_only_owner(key, lease);
+        self.persistent_permissions.insert(key, permissions);
+        self.add_persistent_address_only_owner(key, lease);
+    }
+}
+
 impl PortAllocator {
     /// #20066: record a persistent-NAT permission grant on `self` and propagate
     /// it to every live carry target holding `key` (strict DAG `prev -> target`
     /// order; called with `self.live` held and NO flow shard lock held).
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "#20066: permission grant carries explicit zone/scope/epoch fields"
+    )]
     pub(super) fn record_and_propagate_persistent_permission_locked(
         &self,
         live: &mut PortAllocatorLiveState,
@@ -421,6 +441,34 @@ impl PortAllocator {
             mint_from_zone,
             permit_epoch,
         );
+        self.propagate_persistent_permission_to_carry_targets_locked(
+            live,
+            key,
+            permit,
+            flow,
+            egress_scope,
+            mint_from_zone,
+            permit_epoch,
+        );
+    }
+
+    /// #20066: propagate an already-recorded persistent-NAT permission grant
+    /// from `self` to every live carry target holding `key` (used after
+    /// `commit_pat` drops `__shard` while `self.live` is still held).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "#20066: permission grant carries explicit zone/scope/epoch fields"
+    )]
+    pub(super) fn propagate_persistent_permission_to_carry_targets_locked(
+        &self,
+        live: &mut PortAllocatorLiveState,
+        key: PersistentSourceKey,
+        permit: PersistentNatPermit,
+        flow: SourceNatFlowKey,
+        egress_scope: u32,
+        mint_from_zone: Option<&str>,
+        permit_epoch: u64,
+    ) {
         if live.carry_targets.is_empty() {
             return;
         }
@@ -720,5 +768,125 @@ impl PortAllocator {
         for (target, _, _) in targets {
             target.carry_persistent_nat_clear_fences_locked(live, now_ns);
         }
+    }
+}
+
+/// #10190: the exact PAT reverse identity used by the same-allocator
+/// cross-domain guard. PAT allocations normally need only the per-address
+/// bitmap, but an address-only reservation keys the full reverse tuple
+/// (including the remote endpoint). Keeping this compact key in a count map
+/// gives address-only admission an O(1) PAT-domain lookup without changing
+/// the bitmap's address/port semantics.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(super) struct PatReverseKey {
+    pub(super) protocol: u8,
+    pub(super) translated_ip: IpAddr,
+    pub(super) translated_port: u16,
+    pub(super) dst_ip: IpAddr,
+    pub(super) dst_port: u16,
+}
+
+impl PatReverseKey {
+    pub(super) fn for_flow(flow: &SourceNatFlowKey, translated: TranslatedTuple) -> Self {
+        Self {
+            protocol: flow.protocol,
+            translated_ip: translated.ip,
+            translated_port: translated.port,
+            dst_ip: flow.dst_ip,
+            dst_port: flow.dst_port,
+        }
+    }
+}
+
+/// Owns the PAT reverse-identity map and its broad-scope count indexes.
+/// Keeping these maps behind one mutation seam prevents an exact owner from
+/// being published without also updating the prefix indexes used by imports.
+#[derive(Debug, Default)]
+pub(super) struct ReverseIdentityIndex {
+    pub(super) pat_owners: FxHashMap<PatReverseKey, u32>,
+    pub(super) pat_owners_by_base: FxHashMap<ReverseIdentityBaseKey, u32>,
+    pub(super) pat_owners_by_host: FxHashMap<ReverseIdentityHostKey, u32>,
+}
+
+impl ReverseIdentityIndex {
+    pub(super) fn publish_pat(&mut self, flow: &SourceNatFlowKey, translated: TranslatedTuple) {
+        let key = PatReverseKey::for_flow(flow, translated);
+        let count = self.pat_owners.entry(key).or_insert(0);
+        *count = count.saturating_add(1);
+
+        let base = ReverseIdentityBaseKey {
+            protocol: key.protocol,
+            translated_ip: key.translated_ip,
+            translated_port: key.translated_port,
+        };
+        let host = ReverseIdentityHostKey {
+            base,
+            dst_ip: key.dst_ip,
+        };
+        let count = self.pat_owners_by_base.entry(base).or_insert(0);
+        *count = count.saturating_add(1);
+        let count = self.pat_owners_by_host.entry(host).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+
+    pub(super) fn retract_pat(&mut self, flow: &SourceNatFlowKey, translated: TranslatedTuple) {
+        let key = PatReverseKey::for_flow(flow, translated);
+        let Some(count) = self.pat_owners.get_mut(&key) else {
+            return;
+        };
+        if *count <= 1 {
+            self.pat_owners.remove(&key);
+        } else {
+            *count -= 1;
+        }
+
+        let base = ReverseIdentityBaseKey {
+            protocol: key.protocol,
+            translated_ip: key.translated_ip,
+            translated_port: key.translated_port,
+        };
+        let host = ReverseIdentityHostKey {
+            base,
+            dst_ip: key.dst_ip,
+        };
+        if let Some(count) = self.pat_owners_by_base.get_mut(&base) {
+            if *count <= 1 {
+                self.pat_owners_by_base.remove(&base);
+            } else {
+                *count -= 1;
+            }
+        }
+        if let Some(count) = self.pat_owners_by_host.get_mut(&host) {
+            if *count <= 1 {
+                self.pat_owners_by_host.remove(&host);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    pub(super) fn owns_wire_identity(
+        &self,
+        flow: &SourceNatFlowKey,
+        translated: TranslatedTuple,
+    ) -> bool {
+        self.pat_owners
+            .contains_key(&PatReverseKey::for_flow(flow, translated))
+    }
+
+    pub(super) fn owns_exact(&self, key: &PatReverseKey) -> bool {
+        self.pat_owners.contains_key(key)
+    }
+
+    pub(super) fn owns_host(&self, key: &ReverseIdentityHostKey) -> bool {
+        self.pat_owners_by_host.contains_key(key)
+    }
+
+    pub(super) fn owns_base(&self, key: &ReverseIdentityBaseKey) -> bool {
+        self.pat_owners_by_base.contains_key(key)
+    }
+
+    pub(super) fn base_owner_count(&self, key: &ReverseIdentityBaseKey) -> u32 {
+        self.pat_owners_by_base.get(key).copied().unwrap_or(0)
     }
 }

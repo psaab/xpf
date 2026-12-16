@@ -176,6 +176,92 @@ impl PcpLeaseMeta {
     }
 }
 
+/// Compact zero-allocation FNV-1a tags identifying the originating source-NAT
+/// rule and destination zone of a dynamically minted flow so PCP `PEER`
+/// adoption enforces shared-pool rule/zone boundaries without heap allocation (#20013).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct PcpOriginTags {
+    pub(super) rule_selector_tag: u64,
+    pub(super) rule_name_tag: u64,
+    pub(super) to_zone_tag: u64,
+}
+
+impl PcpOriginTags {
+    #[inline]
+    fn fnv1a_nonzero(s: &str) -> u64 {
+        if s.is_empty() {
+            return 0;
+        }
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in s.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        if h == 0 { 1 } else { h }
+    }
+
+    #[inline]
+    fn fnv1a_pair_nonzero(a: &str, b: &str) -> u64 {
+        if a.is_empty() {
+            return Self::fnv1a_nonzero(b);
+        }
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &byte in a.as_bytes() {
+            h ^= u64::from(byte);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= u64::from(b'/');
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        for &byte in b.as_bytes() {
+            h ^= u64::from(byte);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        if h == 0 { 1 } else { h }
+    }
+
+    #[inline]
+    pub(super) fn from_outbound(scope: Option<PcpOutboundScope<'_>>) -> Self {
+        let Some(scope) = scope else {
+            return Self::default();
+        };
+        Self {
+            rule_selector_tag: Self::fnv1a_pair_nonzero(scope.rule_set, scope.rule_name),
+            rule_name_tag: Self::fnv1a_nonzero(scope.rule_name),
+            to_zone_tag: Self::fnv1a_nonzero(scope.to_zone),
+        }
+    }
+
+    #[inline]
+    pub(super) fn matches_allowed(
+        &self,
+        allowed_to_zone: Option<&str>,
+        allowed_rule: Option<&str>,
+    ) -> bool {
+        if let Some(to_zone) = allowed_to_zone {
+            if !to_zone.is_empty()
+                && self.to_zone_tag != 0
+                && self.to_zone_tag != Self::fnv1a_nonzero(to_zone)
+            {
+                return false;
+            }
+        }
+        if let Some(want_rule) = allowed_rule {
+            if !want_rule.is_empty() && (self.rule_selector_tag != 0 || self.rule_name_tag != 0) {
+                let want_tag = Self::fnv1a_nonzero(want_rule);
+                let matched = if want_rule.contains('/') {
+                    self.rule_selector_tag == want_tag
+                } else {
+                    self.rule_name_tag == want_tag || self.rule_selector_tag == want_tag
+                };
+                if !matched {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
 /// Control-plane request to pin (or renew/adopt) a PCP mapping in a pool allocator.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PcpPinRequest {
@@ -406,97 +492,38 @@ impl PortAllocator {
             remote: req.remote,
         };
 
-        // Fast-check existing lease / live dynamic flow (RFC 6887 §12.3 PEER) /
-        // clear-fence / pressure GC before claiming any new port bit.
-        let mut pba_detach: Option<(SourceNatFlowKey, TranslatedTuple, usize)> = None;
-        let adopted_result: Option<Result<PcpPinGrant, PcpPinError>> = {
-            let mut live = self.lock_live();
-            self.reclaim_expired_pcp_key_locked(&mut live, key, now_ns);
-            if imported {
-                live.prune_expired_persistent_nat_clear_fences(now_ns);
-                if live.persistent_nat_import_is_clear_fenced(&key, now_ns) {
-                    return Err(PcpPinError::AlreadyPinned);
+        // #20013 (RFC 6887 §12.2-12.3): for local PCP PEER (`!imported && req.remote.is_some()`),
+        // peek the live flow table BEFORE locking `live` so any PBA/overload hold
+        // conversion runs in `#19244` lock order (never holding `live` while locking
+        // PBA shards). Never adopt or mutate a `remote == None` persistent-NAT or
+        // PCP `MAP` lease.
+        let mut pcp_peer_candidate: Option<(SourceNatFlowKey, usize, u16, bool)> = None;
+        if let Some((remote_ip, remote_port)) = req.remote.filter(|_| !imported) {
+            let flow_key = SourceNatFlowKey {
+                protocol: req.protocol,
+                src_ip: req.internal_ip,
+                src_port: req.internal_port,
+                dst_ip: remote_ip,
+                dst_port: remote_port,
+                routing_scope: req.routing_scope,
+            };
+            let peek = {
+                let shard = self.shared.flows.shard_guard(&flow_key);
+                shard.map.get(&flow_key).copied()
+            };
+            if let Some(flow_alloc) = peek {
+                if flow_alloc.address_only
+                    || flow_alloc.deterministic
+                    || flow_alloc.persistent_key.is_some_and(|pk| pk != key)
+                {
+                    return Err(PcpPinError::CannotProvideExternal);
                 }
-            }
-            if let Some(existing) = live.persistent_by_source.get(&key).copied() {
-                if !existing.revoked {
-                    return self.renew_or_adopt_existing_pcp_locked(
-                        &mut live,
-                        key,
-                        existing,
-                        req,
-                        lifetime_ns,
-                        expires_at_ns,
-                        imported,
-                        allowed_egress_scope,
-                        allowed_to_zone,
-                        allowed_rule,
-                    );
-                }
-                return Err(PcpPinError::NoResources);
-            }
-            // #20013 (RFC 6887 §12.2-12.3): local PEER for an existing connection
-            // MUST inspect the live flow table (and any non-PCP remote-less
-            // persistent-NAT lease) and adopt that exact external endpoint instead
-            // of minting a second port. HA standby imports (`imported == true`)
-            // carry authoritative per-key records and skip live-flow adoption so
-            // MAP + PEER leases coexist across failover (#19733).
-            if let Some((remote_ip, remote_port)) = req.remote.filter(|_| !imported) {
-                let flow_key = SourceNatFlowKey {
-                    protocol: req.protocol,
-                    src_ip: req.internal_ip,
-                    src_port: req.internal_port,
-                    dst_ip: remote_ip,
-                    dst_port: remote_port,
-                    routing_scope: req.routing_scope,
-                };
-                let existing_flow = {
-                    let mut shard = self.shared.flows.get_mut_shard(&flow_key);
-                    shard.map.get_mut(&flow_key).map(|slot| {
-                        let copy = *slot;
-                        if !copy.address_only
-                            && !copy.deterministic
-                            && copy.persistent_key.is_none()
-                        {
-                            // Validate PREFER_FAILURE before mutating `slot`.
-                            let prefer_fail_mismatch = req.prefer_failure
-                                && (is_reserved_pcp_port(req.suggested_port)
-                                    || (req.suggested_port != 0
-                                        && req.suggested_port != copy.translated.port)
-                                    || req
-                                        .suggested_ip
-                                        .is_some_and(|ip| ip != copy.translated.ip));
-                            if !prefer_fail_mismatch {
-                                slot.persistent_key = Some(key);
-                            }
-                        }
-                        copy
-                    })
-                };
-                if let Some(flow_alloc) = existing_flow {
-                    if flow_alloc.address_only || flow_alloc.deterministic {
+                if flow_alloc.persistent_key.is_none() {
+                    if !flow_alloc.origin_pcp_scope.matches_allowed(
+                        allowed_to_zone.as_deref(),
+                        allowed_rule.as_deref(),
+                    ) {
                         return Err(PcpPinError::CannotProvideExternal);
-                    }
-                    if let Some(existing_pkey) = flow_alloc.persistent_key {
-                        if let Some(existing_lease) =
-                            live.persistent_by_source.get(&existing_pkey).copied()
-                        {
-                            if !existing_lease.revoked {
-                                return self.renew_or_adopt_existing_pcp_locked(
-                                    &mut live,
-                                    existing_pkey,
-                                    existing_lease,
-                                    req,
-                                    lifetime_ns,
-                                    expires_at_ns,
-                                    imported,
-                                    allowed_egress_scope,
-                                    allowed_to_zone,
-                                    allowed_rule,
-                                );
-                            }
-                        }
-                        return Err(PcpPinError::NoResources);
                     }
                     if req.prefer_failure
                         && (is_reserved_pcp_port(req.suggested_port)
@@ -508,91 +535,164 @@ impl PortAllocator {
                     {
                         return Err(PcpPinError::CannotProvideExternal);
                     }
-                    // Adopt the ordinary dynamic flow into a PCP PEER lease without
-                    // claiming a second port bit. `slot.persistent_key = Some(key)`
-                    // was stamped above while holding `live` and `shard`.
-                    let lease = PersistentLease {
-                        translated: flow_alloc.translated,
-                        incarnation: 0,
-                        addr_index: flow_alloc.addr_index,
-                        expires_at_ns,
-                        timeout_ns: lifetime_ns,
-                        active_flows: 1,
-                        inbound_flows: 0,
-                        completed_flows: 0,
-                        activation_saw_completion: false,
-                        activation_previous_expires_at_ns: 0,
-                        activation_had_previous_lease: false,
-                        activation_previous_timeout_ns: 0,
-                        deterministic: false,
-                        deterministic_identity: None,
-                        address_only: false,
-                        imported,
-                        revoked: false,
-                        pcp_pinned: true,
+                    // Run pressure GC before adopting if at lease/flow cap.
+                    let need_gc = {
+                        let live = self.lock_live();
+                        live.persistent_source_at_lease_cap(&key)
+                            || (self.shared.max_tracked_flows > 0
+                                && live.persistent_by_source.len()
+                                    >= self.shared.max_tracked_flows)
                     };
-                    let _ = live.insert_persistent_lease(key, lease);
-                    let pcp_incarnation = next_pcp_pin_incarnation();
-                    live.pcp_metadata.insert(
+                    if need_gc {
+                        self.gc_expired_chunked(now_ns, ALLOCATION_GC_BUDGET);
+                    }
+                    // Convert unshared dynamic flow into a PBA PCP hold (rejects
+                    // overloaded ports shared by >1 remote and keeps `blk.active_ports`
+                    // held in PBA mode until this PCP lease retires).
+                    let held_pba_block = match self.try_convert_flow_to_pcp_hold(
+                        &flow_key,
+                        flow_alloc.addr_index,
+                        flow_alloc.translated.port,
+                    ) {
+                        Ok(held) => held,
+                        Err(()) => return Err(PcpPinError::CannotProvideExternal),
+                    };
+                    pcp_peer_candidate = Some((
+                        flow_key,
+                        flow_alloc.addr_index,
+                        flow_alloc.translated.port,
+                        held_pba_block,
+                    ));
+                }
+            }
+        }
+
+        // Fast-check existing lease / live dynamic flow adoption (RFC 6887 §12.3
+        // PEER) / clear-fence before claiming any new port bit.
+        let mut rollback_hold = pcp_peer_candidate;
+        let mut adopted_hairpin_remove: Option<(SourceNatFlowKey, TranslatedTuple)> = None;
+        let adopted_result: Option<Result<PcpPinGrant, PcpPinError>> = {
+            let mut live = self.lock_live();
+            self.reclaim_expired_pcp_key_locked(&mut live, key, now_ns);
+            if imported {
+                live.prune_expired_persistent_nat_clear_fences(now_ns);
+                if live.persistent_nat_import_is_clear_fenced(&key, now_ns) {
+                    return Err(PcpPinError::AlreadyPinned);
+                }
+            }
+            if let Some(existing) = live.persistent_by_source.get(&key).copied() {
+                if !existing.revoked {
+                    let res = self.renew_or_adopt_existing_pcp_locked(
+                        &mut live,
                         key,
-                        PcpLeaseMeta {
-                            nonce: req.nonce,
-                            opcode: req.opcode,
-                            filters: req.filters.clone(),
-                            expires_at_ns,
-                            allowed_egress_scope,
-                            allowed_to_zone: allowed_to_zone.clone(),
-                            allowed_rule: allowed_rule.clone(),
-                            incarnation: pcp_incarnation,
-                        },
+                        existing,
+                        req,
+                        lifetime_ns,
+                        expires_at_ns,
+                        imported,
+                        allowed_egress_scope,
+                        allowed_to_zone,
+                        allowed_rule,
                     );
-                    self.sync_pcp_pinned_count_locked(&live);
-                    pba_detach = Some((flow_key, flow_alloc.translated, flow_alloc.addr_index));
-                    Some(Ok(PcpPinGrant {
+                    Some(res)
+                } else {
+                    Some(Err(PcpPinError::NoResources))
+                }
+            } else if let Some((flow_key, expected_ai, expected_port, held_pba_block)) =
+                pcp_peer_candidate
+            {
+                let mut shard = self.shared.flows.get_mut_shard(&flow_key);
+                if let Some(slot) = shard.map.get_mut(&flow_key) {
+                    let flow_alloc = *slot;
+                    let rev = ReverseIdentityBaseKey {
+                        protocol: req.protocol,
                         translated_ip: flow_alloc.translated.ip,
                         translated_port: flow_alloc.translated.port,
-                        addr_index: flow_alloc.addr_index,
-                        created: false,
-                        incarnation: pcp_incarnation,
-                    }))
-                } else {
-                    let remote_less_key = PersistentSourceKey {
-                        remote: None,
-                        ..key
                     };
-                    self.reclaim_expired_pcp_key_locked(&mut live, remote_less_key, now_ns);
-                    if let Some(existing) =
-                        live.persistent_by_source.get(&remote_less_key).copied()
+                    if flow_alloc.address_only
+                        || flow_alloc.deterministic
+                        || flow_alloc.persistent_key.is_some()
+                        || flow_alloc.addr_index != expected_ai
+                        || flow_alloc.translated.port != expected_port
+                        || !flow_alloc.origin_pcp_scope.matches_allowed(
+                            allowed_to_zone.as_deref(),
+                            allowed_rule.as_deref(),
+                        )
+                        || live.reverse_identities.base_owner_count(&rev) != 1
+                        || live.persistent_by_translated.contains_key(&rev)
+                        || live.address_only_owner_counts_by_base.contains_key(&rev)
                     {
-                        if !existing.revoked
-                            && !existing.pcp_pinned
-                            && !existing.address_only
-                            && !existing.deterministic
-                        {
-                            return self.renew_or_adopt_existing_pcp_locked(
-                                &mut live,
-                                remote_less_key,
-                                existing,
-                                req,
-                                lifetime_ns,
-                                expires_at_ns,
-                                imported,
-                                allowed_egress_scope,
-                                allowed_to_zone,
-                                allowed_rule,
-                            );
+                        Some(Err(PcpPinError::CannotProvideExternal))
+                    } else if live.persistent_source_at_lease_cap(&key) {
+                        Some(Err(PcpPinError::QuotaExceeded))
+                    } else if self.shared.max_tracked_flows > 0
+                        && live.persistent_by_source.len() >= self.shared.max_tracked_flows
+                    {
+                        Some(Err(PcpPinError::NoResources))
+                    } else {
+                        slot.persistent_key = Some(key);
+                        let lease = PersistentLease {
+                            translated: flow_alloc.translated,
+                            incarnation: 0,
+                            addr_index: flow_alloc.addr_index,
+                            expires_at_ns,
+                            timeout_ns: lifetime_ns,
+                            active_flows: 1,
+                            inbound_flows: 0,
+                            completed_flows: 0,
+                            activation_saw_completion: false,
+                            activation_previous_expires_at_ns: 0,
+                            activation_had_previous_lease: false,
+                            activation_previous_timeout_ns: 0,
+                            deterministic: false,
+                            deterministic_identity: None,
+                            address_only: false,
+                            imported,
+                            revoked: false,
+                            pcp_pinned: true,
+                        };
+                        let _ = live.insert_persistent_lease(key, lease);
+                        if held_pba_block {
+                            live.pba_held_pcp_leases.insert(key);
                         }
+                        let pcp_incarnation = next_pcp_pin_incarnation();
+                        live.pcp_metadata.insert(
+                            key,
+                            PcpLeaseMeta {
+                                nonce: req.nonce,
+                                opcode: req.opcode,
+                                filters: req.filters.clone(),
+                                expires_at_ns,
+                                allowed_egress_scope,
+                                allowed_to_zone: allowed_to_zone.clone(),
+                                allowed_rule: allowed_rule.clone(),
+                                incarnation: pcp_incarnation,
+                            },
+                        );
+                        self.sync_pcp_pinned_count_locked(&live);
+                        rollback_hold = None;
+                        adopted_hairpin_remove = Some((flow_key, flow_alloc.translated));
+                        Some(Ok(PcpPinGrant {
+                            translated_ip: flow_alloc.translated.ip,
+                            translated_port: flow_alloc.translated.port,
+                            addr_index: flow_alloc.addr_index,
+                            created: false,
+                            incarnation: pcp_incarnation,
+                        }))
                     }
+                } else {
                     None
                 }
             } else {
                 None
             }
         };
+        if let Some((flow_key, ai, port, held_pba_block)) = rollback_hold {
+            self.rollback_pcp_hold(&flow_key, ai, port, held_pba_block);
+        }
         if let Some(res) = adopted_result {
-            if let Some((flow_key, translated, addr_index)) = pba_detach {
+            if let Some((flow_key, translated)) = adopted_hairpin_remove {
                 self.remove_hairpin_live_entry(&flow_key, translated);
-                self.detach_pba_for_pcp_adoption(&flow_key, addr_index, translated.port, now_ns);
             }
             return res;
         }
@@ -1027,6 +1127,18 @@ impl PortAllocator {
         }
         let idle = existing.active_flows == 0 && existing.inbound_flows == 0;
         if idle {
+            if live.pba_held_pcp_leases.remove(&key) {
+                live.pending_pba_unlinks
+                    .push(super::pba_bridge::DeferredPbaUnlink::PcpHoldRelease {
+                        sub_key: super::pba::PbaSubscriberKey {
+                            ip: key.src_ip,
+                            routing_scope: key.routing_scope,
+                        },
+                        addr_index: existing.addr_index,
+                        port: existing.translated.port,
+                        now_ns,
+                    });
+            }
             if let Some(retired) = lease_table::retire_idle_lease_locked(&mut live, &key) {
                 self.sync_pcp_pinned_count_locked(&live);
                 drop(live);
@@ -1238,6 +1350,7 @@ impl PortAllocator {
                 promotion_timeout_ns,
                 holders: holder.bit(),
                 shared_held: holder.is_shared_authority(),
+                origin_pcp_scope: PcpOriginTags::default(),
             },
         );
         live.record_pat_owner(&flow, translated);

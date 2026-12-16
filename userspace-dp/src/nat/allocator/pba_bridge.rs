@@ -76,11 +76,22 @@ pub(crate) struct AllocatorAuditSummary {
 /// locks are NEVER acquired while `PortAllocatorLiveState` or `LiveFlowShard`
 /// is held (#19244 deadlock prevention).
 #[derive(Clone, Copy, Debug)]
-pub(super) struct DeferredPbaUnlink {
-    pub(super) flow: SourceNatFlowKey,
-    pub(super) addr_index: usize,
-    pub(super) port: u16,
-    pub(super) port_quarantine: UnlinkPortQuarantine,
+pub(super) enum DeferredPbaUnlink {
+    FlowUnlink {
+        flow: SourceNatFlowKey,
+        translated_ip: IpAddr,
+        addr_index: usize,
+        port: u16,
+        port_quarantine: UnlinkPortQuarantine,
+    },
+    /// #20013: release a PBA block port reference held by an adopted PCP PEER
+    /// lease upon unpin/expiry/revocation.
+    PcpHoldRelease {
+        sub_key: PbaSubscriberKey,
+        addr_index: usize,
+        port: u16,
+        now_ns: u64,
+    },
 }
 
 impl PortAllocator {
@@ -148,8 +159,9 @@ impl PortAllocator {
         if !self.has_pba_or_overload() {
             return false;
         }
-        live.pending_pba_unlinks.push(DeferredPbaUnlink {
+        live.pending_pba_unlinks.push(DeferredPbaUnlink::FlowUnlink {
             flow: *flow,
+            translated_ip: existing.translated.ip,
             addr_index: existing.addr_index,
             port: existing.translated.port,
             port_quarantine,
@@ -304,16 +316,94 @@ impl PortAllocator {
             .can_accept_synced_overload(sub_key, addr_index, port, remote)
     }
 
-    /// #20013: detach an ordinary dynamic PBA / overloaded-PAT flow from PBA
-    /// accounting after a PCP PEER request adopts its live tuple into a PCP
-    /// lease (called strictly after dropping `live`/`flows`, never frees the
-    /// occupancy bit because the PCP lease now owns it).
-    pub(super) fn detach_pba_for_pcp_adoption(
+    /// #19964: atomically claim one synced-overload slot before locking `live`
+    /// so concurrent synced imports cannot both pass `remotes.len() < factor`.
+    pub(super) fn try_claim_synced_overload(
         &self,
         flow: &SourceNatFlowKey,
         addr_index: usize,
         port: u16,
+    ) -> bool {
+        if !self.has_pba_or_overload() {
+            return false;
+        }
+        let sub_key = PbaSubscriberKey {
+            ip: flow.src_ip,
+            routing_scope: flow.routing_scope,
+        };
+        let remote: RemoteEndpoint = (flow.protocol, flow.dst_ip, flow.dst_port);
+        self.shared
+            .pba
+            .try_claim_synced_overload(sub_key, addr_index, port, remote)
+    }
+
+    /// #19964: roll back a pre-claimed synced-overload slot when the subsequent
+    /// `live` reservation returned `Conflict` or `AlreadyReserved`. If rollback
+    /// emptied `overloaded_ports` (last sibling concurrently closed) and no
+    /// live PAT/persistent owner remains in `live`, frees the occupancy bit.
+    pub(super) fn rollback_synced_overload(
+        &self,
+        flow: &SourceNatFlowKey,
+        translated_ip: IpAddr,
+        addr_index: usize,
+        port: u16,
         now_ns: u64,
+    ) {
+        let sub_key = PbaSubscriberKey {
+            ip: flow.src_ip,
+            routing_scope: flow.routing_scope,
+        };
+        let remote: RemoteEndpoint = (flow.protocol, flow.dst_ip, flow.dst_port);
+        let emptied = self
+            .shared
+            .pba
+            .rollback_synced_overload(sub_key, addr_index, port, remote, now_ns);
+        if emptied && !self.live_owns_port_base(flow.protocol, translated_ip, port) {
+            self.free_unstamped_translated_port_at(addr_index, port, now_ns);
+        }
+    }
+
+    /// #19964: return `true` iff any live PAT flow or persistent lease in `live`
+    /// still owns `(protocol, translated_ip, port)`. Called strictly outside PBA
+    /// shard locks to guard occupancy-bit freeing against release-vs-sync races.
+    fn live_owns_port_base(&self, protocol: u8, translated_ip: IpAddr, port: u16) -> bool {
+        let rev = ReverseIdentityBaseKey {
+            protocol,
+            translated_ip,
+            translated_port: port,
+        };
+        let live = self.read_live();
+        live.reverse_identities.owns_base(&rev) || live.persistent_by_translated.contains_key(&rev)
+    }
+
+    /// #20013: convert an unshared dynamic flow into a PCP-held port reference
+    /// before locking `live`. Rejects overloaded ports (`Err(())`).
+    pub(super) fn try_convert_flow_to_pcp_hold(
+        &self,
+        flow: &SourceNatFlowKey,
+        addr_index: usize,
+        port: u16,
+    ) -> Result<bool, ()> {
+        if !self.has_pba_or_overload() {
+            return Ok(false);
+        }
+        let sub_key = PbaSubscriberKey {
+            ip: flow.src_ip,
+            routing_scope: flow.routing_scope,
+        };
+        let remote: RemoteEndpoint = (flow.protocol, flow.dst_ip, flow.dst_port);
+        self.shared
+            .pba
+            .try_convert_flow_to_pcp_hold(sub_key, addr_index, port, remote)
+    }
+
+    /// #20013: undo `try_convert_flow_to_pcp_hold` if `live` validation fails.
+    pub(super) fn rollback_pcp_hold(
+        &self,
+        flow: &SourceNatFlowKey,
+        addr_index: usize,
+        port: u16,
+        held_pba_block: bool,
     ) {
         if !self.has_pba_or_overload() {
             return;
@@ -323,17 +413,9 @@ impl PortAllocator {
             routing_scope: flow.routing_scope,
         };
         let remote: RemoteEndpoint = (flow.protocol, flow.dst_ip, flow.dst_port);
-        if self.shared.pba.is_enabled() {
-            let _ = self
-                .shared
-                .pba
-                .release_pba_port(sub_key, addr_index, port, remote, now_ns, true);
-        } else {
-            let _ = self
-                .shared
-                .pba
-                .release_dynamic_pat_port(sub_key, addr_index, port, remote);
-        }
+        self.shared
+            .pba
+            .rollback_pcp_hold(sub_key, addr_index, port, remote, held_pba_block);
     }
 
     /// Reconcile an HA-synced `reserve_flow` reservation with PBA / overloaded
@@ -361,49 +443,75 @@ impl PortAllocator {
     /// Complete a deferred PBA / overloaded-PAT unlink AFTER `live` and
     /// `LiveFlowShard` locks have been released (#19244 lock-order invariant).
     pub(super) fn finish_deferred_pba_unlink(&self, deferred: Option<DeferredPbaUnlink>) {
-        let Some(d) = deferred else {
+        let Some(action) = deferred else {
             return;
         };
-        let sub_key = PbaSubscriberKey {
-            ip: d.flow.src_ip,
-            routing_scope: d.flow.routing_scope,
-        };
-        let remote: RemoteEndpoint = (d.flow.protocol, d.flow.dst_ip, d.flow.dst_port);
-        let (unlink_now_ns, skip_hold_down) = match d.port_quarantine {
-            UnlinkPortQuarantine::StampAt(ns) => (ns, false),
-            UnlinkPortQuarantine::UnstampedAt(ns) => (ns, false),
-            UnlinkPortQuarantine::GenerationTeardown => (0, true),
-        };
-        let should_free = if self.shared.pba.is_enabled() {
-            self.shared.pba.release_pba_port(
+        match action {
+            DeferredPbaUnlink::PcpHoldRelease {
                 sub_key,
-                d.addr_index,
-                d.port,
-                remote,
-                unlink_now_ns,
-                skip_hold_down,
-            )
-        } else {
-            self.shared
-                .pba
-                .release_dynamic_pat_port(sub_key, d.addr_index, d.port, remote)
-        };
-        if !should_free {
-            return;
-        }
-        match d.port_quarantine {
-            UnlinkPortQuarantine::StampAt(now_ns) if now_ns != 0 => {
-                if let Some(tag) = Self::quarantine_stamp_tag_for_flow(&d.flow) {
-                    self.free_translated_port_with_tag_at(d.addr_index, d.port, now_ns, tag);
+                addr_index,
+                port,
+                now_ns,
+            } => {
+                self.shared
+                    .pba
+                    .release_pba_pcp_hold(sub_key, addr_index, port, now_ns);
+            }
+            DeferredPbaUnlink::FlowUnlink {
+                flow,
+                translated_ip,
+                addr_index,
+                port,
+                port_quarantine,
+            } => {
+                let sub_key = PbaSubscriberKey {
+                    ip: flow.src_ip,
+                    routing_scope: flow.routing_scope,
+                };
+                let remote: RemoteEndpoint = (flow.protocol, flow.dst_ip, flow.dst_port);
+                let (unlink_now_ns, skip_hold_down) = match port_quarantine {
+                    UnlinkPortQuarantine::StampAt(ns) => (ns, false),
+                    UnlinkPortQuarantine::UnstampedAt(ns) => (ns, false),
+                    UnlinkPortQuarantine::GenerationTeardown => (0, true),
+                };
+                let should_free = if self.shared.pba.is_enabled() {
+                    self.shared.pba.release_pba_port(
+                        sub_key,
+                        addr_index,
+                        port,
+                        remote,
+                        unlink_now_ns,
+                        skip_hold_down,
+                    )
                 } else {
-                    self.free_unstamped_translated_port_at(d.addr_index, d.port, now_ns);
+                    self.shared
+                        .pba
+                        .release_dynamic_pat_port(sub_key, addr_index, port, remote)
+                };
+                if !should_free {
+                    return;
                 }
-            }
-            UnlinkPortQuarantine::StampAt(_) | UnlinkPortQuarantine::GenerationTeardown => {
-                self.free_unstamped_translated_port_at(d.addr_index, d.port, 0);
-            }
-            UnlinkPortQuarantine::UnstampedAt(now_ns) => {
-                self.free_unstamped_translated_port_at(d.addr_index, d.port, now_ns);
+                // #19964: belt-and-suspenders guard against release-vs-sync port-bit
+                // UAF — never clear the occupancy bit if another live PAT flow or
+                // persistent lease still owns `(protocol, translated_ip, port)`.
+                if self.live_owns_port_base(flow.protocol, translated_ip, port) {
+                    return;
+                }
+                match port_quarantine {
+                    UnlinkPortQuarantine::StampAt(now_ns) if now_ns != 0 => {
+                        if let Some(tag) = Self::quarantine_stamp_tag_for_flow(&flow) {
+                            self.free_translated_port_with_tag_at(addr_index, port, now_ns, tag);
+                        } else {
+                            self.free_unstamped_translated_port_at(addr_index, port, now_ns);
+                        }
+                    }
+                    UnlinkPortQuarantine::StampAt(_) | UnlinkPortQuarantine::GenerationTeardown => {
+                        self.free_unstamped_translated_port_at(addr_index, port, 0);
+                    }
+                    UnlinkPortQuarantine::UnstampedAt(now_ns) => {
+                        self.free_unstamped_translated_port_at(addr_index, port, now_ns);
+                    }
+                }
             }
         }
     }
@@ -428,6 +536,7 @@ impl PortAllocator {
         now_ns: u64,
         holder: NatHolder,
         excluded: Option<&dyn Fn(usize, u16) -> bool>,
+        pcp_scope: Option<super::PcpOutboundScope<'_>>,
     ) -> Result<TranslatedTuple, super::super::source::SourceNatFailureReason> {
         // 1. Check idempotent flow reuse on the flow shard WITHOUT locking `live`.
         {
@@ -523,6 +632,7 @@ impl PortAllocator {
                         promotion_timeout_ns: None,
                         holders: holder.bit(),
                         shared_held: holder.is_shared_authority(),
+                        origin_pcp_scope: super::pcp::PcpOriginTags::from_outbound(pcp_scope),
                     };
                     if !live.carry_targets.is_empty() {
                         if !self.shared.flows.admit_one(self.shared.max_tracked_flows) {
@@ -594,6 +704,7 @@ impl PortAllocator {
         now_ns: u64,
         holder: NatHolder,
         excluded: Option<&dyn Fn(usize, u16) -> bool>,
+        pcp_scope: Option<super::PcpOutboundScope<'_>>,
     ) -> Option<TranslatedTuple> {
         if self.shared.pba.is_enabled() || self.shared.pba.config().effective_overload_factor() <= 1
         {
@@ -655,6 +766,7 @@ impl PortAllocator {
                         promotion_timeout_ns: None,
                         holders: holder.bit(),
                         shared_held: holder.is_shared_authority(),
+                        origin_pcp_scope: super::pcp::PcpOriginTags::from_outbound(pcp_scope),
                     };
                     if !live.carry_targets.is_empty() {
                         if !self.shared.flows.admit_one(self.shared.max_tracked_flows) {

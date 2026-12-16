@@ -145,6 +145,8 @@ mod pba;
 mod pba_bridge;
 #[cfg(test)]
 mod pba_tests;
+#[cfg(test)]
+mod pba_tests_fold;
 mod pcp;
 mod quarantine_tag;
 
@@ -1064,6 +1066,9 @@ struct LiveAllocation {
     /// the synced session yet (or after a worker reaps / dies while shared
     /// authority still holds the row).
     shared_held: bool,
+    /// #20013: zero-allocation FNV-1a tags of the originating rule and destination
+    /// zone so PCP PEER adoption enforces shared-pool rule/zone boundaries.
+    origin_pcp_scope: pcp::PcpOriginTags,
 }
 
 impl LiveAllocation {
@@ -1182,117 +1187,7 @@ pub(super) enum PersistentAddressOnlyOwnerKey {
     AnyWildcard(ReverseIdentityBaseKey),
 }
 
-/// #10190: the exact PAT reverse identity used by the same-allocator
-/// cross-domain guard. PAT allocations normally need only the per-address
-/// bitmap, but an address-only reservation keys the full reverse tuple
-/// (including the remote endpoint). Keeping this compact key in a count map
-/// gives address-only admission an O(1) PAT-domain lookup without changing
-/// the bitmap's address/port semantics.
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-struct PatReverseKey {
-    protocol: u8,
-    translated_ip: IpAddr,
-    translated_port: u16,
-    dst_ip: IpAddr,
-    dst_port: u16,
-}
-
-impl PatReverseKey {
-    fn for_flow(flow: &SourceNatFlowKey, translated: TranslatedTuple) -> Self {
-        Self {
-            protocol: flow.protocol,
-            translated_ip: translated.ip,
-            translated_port: translated.port,
-            dst_ip: flow.dst_ip,
-            dst_port: flow.dst_port,
-        }
-    }
-}
-
-/// Owns the PAT reverse-identity map and its broad-scope count indexes.
-/// Keeping these maps behind one mutation seam prevents an exact owner from
-/// being published without also updating the prefix indexes used by imports.
-#[derive(Debug, Default)]
-struct ReverseIdentityIndex {
-    pat_owners: FxHashMap<PatReverseKey, u32>,
-    pat_owners_by_base: FxHashMap<ReverseIdentityBaseKey, u32>,
-    pat_owners_by_host: FxHashMap<ReverseIdentityHostKey, u32>,
-}
-
-impl ReverseIdentityIndex {
-    fn publish_pat(&mut self, flow: &SourceNatFlowKey, translated: TranslatedTuple) {
-        let key = PatReverseKey::for_flow(flow, translated);
-        let count = self.pat_owners.entry(key).or_insert(0);
-        *count = count.saturating_add(1);
-
-        let base = ReverseIdentityBaseKey {
-            protocol: key.protocol,
-            translated_ip: key.translated_ip,
-            translated_port: key.translated_port,
-        };
-        let host = ReverseIdentityHostKey {
-            base,
-            dst_ip: key.dst_ip,
-        };
-        let count = self.pat_owners_by_base.entry(base).or_insert(0);
-        *count = count.saturating_add(1);
-        let count = self.pat_owners_by_host.entry(host).or_insert(0);
-        *count = count.saturating_add(1);
-    }
-
-    fn retract_pat(&mut self, flow: &SourceNatFlowKey, translated: TranslatedTuple) {
-        let key = PatReverseKey::for_flow(flow, translated);
-        let Some(count) = self.pat_owners.get_mut(&key) else {
-            return;
-        };
-        if *count <= 1 {
-            self.pat_owners.remove(&key);
-        } else {
-            *count -= 1;
-        }
-
-        let base = ReverseIdentityBaseKey {
-            protocol: key.protocol,
-            translated_ip: key.translated_ip,
-            translated_port: key.translated_port,
-        };
-        let host = ReverseIdentityHostKey {
-            base,
-            dst_ip: key.dst_ip,
-        };
-        if let Some(count) = self.pat_owners_by_base.get_mut(&base) {
-            if *count <= 1 {
-                self.pat_owners_by_base.remove(&base);
-            } else {
-                *count -= 1;
-            }
-        }
-        if let Some(count) = self.pat_owners_by_host.get_mut(&host) {
-            if *count <= 1 {
-                self.pat_owners_by_host.remove(&host);
-            } else {
-                *count -= 1;
-            }
-        }
-    }
-
-    fn owns_wire_identity(&self, flow: &SourceNatFlowKey, translated: TranslatedTuple) -> bool {
-        self.pat_owners
-            .contains_key(&PatReverseKey::for_flow(flow, translated))
-    }
-
-    fn owns_exact(&self, key: &PatReverseKey) -> bool {
-        self.pat_owners.contains_key(key)
-    }
-
-    fn owns_host(&self, key: &ReverseIdentityHostKey) -> bool {
-        self.pat_owners_by_host.contains_key(key)
-    }
-
-    fn owns_base(&self, key: &ReverseIdentityBaseKey) -> bool {
-        self.pat_owners_by_base.contains_key(key)
-    }
-}
+use carry_link::{PatReverseKey, ReverseIdentityIndex};
 
 /// #17099: single source for the NAT64 BIB idle-lease lifetime. Every
 /// NAT64 mint/reserve/import site uses this constant instead of spelling
@@ -1475,6 +1370,8 @@ pub(super) struct PortAllocatorLiveState {
     carry_targets: Vec<carry_link::CarryTarget>,
     /// #19582: PCP-pinned mapping metadata (nonce, opcode, FILTER list, deadline).
     pub(super) pcp_metadata: FxHashMap<PersistentSourceKey, PcpLeaseMeta>,
+    /// #20013: PCP PEER leases holding a PBA block port reference until retirement.
+    pub(super) pba_held_pcp_leases: FxHashSet<PersistentSourceKey>,
     /// #19581 C4: deferred PBA unlinks drained by `LiveWriteGuard::drop` (#19244).
     pending_pba_unlinks: Vec<pba_bridge::DeferredPbaUnlink>,
     gc_counter: u32,
@@ -1716,22 +1613,19 @@ impl PortAllocatorLiveState {
         );
         self.persistent_permissions.remove(key);
         self.pcp_metadata.remove(key);
+        if self.pba_held_pcp_leases.remove(key) {
+            self.pending_pba_unlinks
+                .push(pba_bridge::DeferredPbaUnlink::PcpHoldRelease {
+                    sub_key: pba::PbaSubscriberKey {
+                        ip: key.src_ip,
+                        routing_scope: key.routing_scope,
+                    },
+                    addr_index: lease.addr_index,
+                    port: lease.translated.port,
+                    now_ns: lease.expires_at_ns,
+                });
+        }
         Some(lease)
-    }
-
-    /// #20066: restore a carried persistent-NAT lease's complete permission
-    /// buckets while keeping `persistent_address_only_owners` in lockstep.
-    pub(super) fn restore_persistent_permissions(
-        &mut self,
-        key: PersistentSourceKey,
-        permissions: PersistentPermissions,
-    ) {
-        let Some(lease) = self.persistent_by_source.get(&key).copied() else {
-            return;
-        };
-        self.remove_persistent_address_only_owner(key, lease);
-        self.persistent_permissions.insert(key, permissions);
-        self.add_persistent_address_only_owner(key, lease);
     }
 
     pub(super) fn record_persistent_permission_with_zones(
@@ -3695,6 +3589,7 @@ impl PortAllocator {
                 promotion_timeout_ns: None,
                 holders: NatHolder::Untracked.bit(),
                 shared_held: false,
+                origin_pcp_scope: pcp::PcpOriginTags::default(),
             },
             usize::MAX,
         );
@@ -4525,6 +4420,7 @@ impl PortAllocator {
                 now_ns,
                 holder,
                 excluded,
+                pcp_scope,
             );
         }
 
@@ -4634,6 +4530,7 @@ impl PortAllocator {
                         promotion_timeout_ns: None,
                         holders: holder.bit(),
                         shared_held: holder.is_shared_authority(),
+                        origin_pcp_scope: pcp::PcpOriginTags::from_outbound(pcp_scope),
                     };
                     if !live.carry_targets.is_empty() {
                         // #19314: during a live pool-edit carry window, reserve
@@ -4735,7 +4632,7 @@ impl PortAllocator {
             && !persistent_nat
             && !self.has_pcp_pins()
             && let Some(reused) = self.try_allocate_overloaded_pat(
-                flow, family_addresses, family_offset, now_ns, holder, excluded,
+                flow, family_addresses, family_offset, now_ns, holder, excluded, pcp_scope,
             )
         {
             return Ok(reused);
@@ -4955,6 +4852,7 @@ impl PortAllocator {
                     promotion_timeout_ns: None,
                     holders: holder.bit(),
                     shared_held: holder.is_shared_authority(),
+                    origin_pcp_scope: pcp::PcpOriginTags::from_outbound(pcp_scope),
                 },
             );
             live.record_pat_owner(&flow, translated);
@@ -5201,6 +5099,7 @@ impl PortAllocator {
                             promotion_timeout_ns: None,
                             holders: holder.bit(),
                             shared_held: holder.is_shared_authority(),
+                            origin_pcp_scope: pcp::PcpOriginTags::from_outbound(pcp_scope),
                         };
                         if let Err(kind) = self.try_propagate_carry_mint_locked(
                             &mut live,
@@ -5232,6 +5131,17 @@ impl PortAllocator {
                     }
                     commit_pat(&mut live, &mut __shard, abs, translated, persistent_key);
                     drop(__shard);
+                    if let Some(key) = persistent_key {
+                        self.propagate_persistent_permission_to_carry_targets_locked(
+                            &mut live,
+                            key,
+                            persistent_nat_permit,
+                            flow,
+                            egress_scope,
+                            mint_from_zone,
+                            persistent_permit_epoch,
+                        );
+                    }
                     drop(live);
                     if persistent_key.is_none() {
                         self.record_dynamic_pat_if_tracked(&flow, abs, port);
@@ -5687,6 +5597,7 @@ impl PortAllocator {
                         promotion_timeout_ns: None,
                         holders: holder.bit(),
                         shared_held: holder.is_shared_authority(),
+                        origin_pcp_scope: pcp::PcpOriginTags::from_outbound(pcp_scope),
                     };
                     if let Err(kind) = self.try_propagate_carry_mint_locked(
                         &mut live,
@@ -5713,6 +5624,17 @@ impl PortAllocator {
                 }
                 commit_pat(&mut live, &mut __shard, abs, translated, persistent_key);
                 drop(__shard);
+                if let Some(key) = persistent_key {
+                    self.propagate_persistent_permission_to_carry_targets_locked(
+                        &mut live,
+                        key,
+                        persistent_nat_permit,
+                        flow,
+                        egress_scope,
+                        mint_from_zone,
+                        persistent_permit_epoch,
+                    );
+                }
                 drop(live);
                 if persistent_key.is_none() {
                     self.record_dynamic_pat_if_tracked(&flow, abs, port);
@@ -5843,6 +5765,7 @@ impl PortAllocator {
                         promotion_timeout_ns,
                         holders: holder.bit(),
                         shared_held: holder.is_shared_authority(),
+                        origin_pcp_scope: pcp::PcpOriginTags::default(),
                     },
                 );
                 live.record_pat_owner(&flow, translated);
@@ -6586,6 +6509,18 @@ impl PortAllocator {
                 );
             }
             if remove_lease {
+                if live.pba_held_pcp_leases.remove(&key) {
+                    live.pending_pba_unlinks
+                        .push(pba_bridge::DeferredPbaUnlink::PcpHoldRelease {
+                            sub_key: pba::PbaSubscriberKey {
+                                ip: key.src_ip,
+                                routing_scope: key.routing_scope,
+                            },
+                            addr_index: existing.addr_index,
+                            port: translated.port,
+                            now_ns,
+                        });
+                }
                 live.remove_persistent_lease(&key);
                 self.sync_pcp_pinned_count_locked(live);
                 // #6041: an address-only lease holds no pool port bit — only a
@@ -6775,6 +6710,7 @@ impl PortAllocator {
                 promotion_timeout_ns: None,
                 holders: holder.bit(),
                 shared_held: holder.is_shared_authority(),
+                origin_pcp_scope: pcp::PcpOriginTags::default(),
             };
             if !live.carry_targets.is_empty() {
                 drop(__shard);
@@ -6943,6 +6879,7 @@ impl PortAllocator {
                 promotion_timeout_ns,
                 holders: holder.bit(),
                 shared_held: holder.is_shared_authority(),
+                origin_pcp_scope: pcp::PcpOriginTags::default(),
             },
         );
         live.record_pat_owner(&flow, lease.translated);
@@ -7264,6 +7201,7 @@ impl PortAllocator {
                 promotion_timeout_ns: None,
                 holders: holder.bit(),
                 shared_held: holder.is_shared_authority(),
+                origin_pcp_scope: pcp::PcpOriginTags::default(),
             };
             if !live.carry_targets.is_empty() {
                 drop(__shard);
@@ -8091,7 +8029,7 @@ impl PortAllocator {
         capture_previous_holders: bool,
         previous_snapshot: &mut Option<SourceNatReservationSnapshot>,
     ) -> bool {
-        self.reserve_flow_maybe_persistent_inner(
+        self.reserve_flow_maybe_persistent_with_carry(
             flow,
             translated,
             addr_index,
@@ -8130,6 +8068,12 @@ impl PortAllocator {
         carry_propagation: carry_link::CarryPropagation,
         out_terminal: Option<&mut bool>,
     ) -> RevalidationReserveResult {
+        // #19964: atomically pre-claim one synced-overload slot strictly BEFORE
+        // locking `live`/`flows` (#19244 lock order), eliminating check-then-act
+        // TOCTOU under concurrent imports at `port-overloading-factor`.
+        let claimed_overload = !deterministic
+            && persistent.is_none()
+            && self.try_claim_synced_overload(&flow, addr_index, translated.port);
         let res = self.reserve_flow_maybe_persistent_inner(
             flow,
             translated,
@@ -8146,10 +8090,15 @@ impl PortAllocator {
             previous_snapshot,
             carry_propagation,
             out_terminal,
+            claimed_overload,
         );
         if res == RevalidationReserveResult::InsertedNew && persistent.is_none() {
             self.record_hairpin_live_entry(&flow, translated);
-            self.reconcile_pba_synced_reserve(&flow, addr_index, translated.port, now_ns);
+            if !claimed_overload {
+                self.reconcile_pba_synced_reserve(&flow, addr_index, translated.port, now_ns);
+            }
+        } else if claimed_overload {
+            self.rollback_synced_overload(&flow, translated.ip, addr_index, translated.port, now_ns);
         }
         res
     }
@@ -8332,15 +8281,11 @@ impl PortAllocator {
         previous_snapshot: &mut Option<SourceNatReservationSnapshot>,
         carry_propagation: carry_link::CarryPropagation,
         mut out_terminal: Option<&mut bool>,
+        allow_overloaded_bit: bool,
     ) -> RevalidationReserveResult {
         if addr_index >= self.shared.occupancy.len() {
             return RevalidationReserveResult::Conflict;
         }
-        // #19964: query PBA/overload eligibility strictly before acquiring
-        // `live`/`flows` to preserve `#19244` lock order.
-        let allow_overloaded_bit = !deterministic
-            && persistent.is_none()
-            && self.can_accept_synced_overload(&flow, addr_index, translated.port);
         let mut live = self.capture_and_replace(&flow, capture_previous_holders);
         // A refresh of the same synced flow: if it already holds this exact
         // translated tuple, it is reserved — nothing to do. A changed tuple is
@@ -8626,6 +8571,7 @@ impl PortAllocator {
                     promotion_timeout_ns,
                     holders: holder.bit(),
                     shared_held: holder.is_shared_authority(),
+                    origin_pcp_scope: pcp::PcpOriginTags::default(),
                 };
                 if !self.shared.flows.try_insert_in_shard(
                     &mut live.shard,
@@ -8842,6 +8788,7 @@ impl PortAllocator {
             promotion_timeout_ns: None,
             holders: holder.bit(),
             shared_held: holder.is_shared_authority(),
+            origin_pcp_scope: pcp::PcpOriginTags::default(),
         };
         self.shared
             .flows
@@ -9456,6 +9403,7 @@ impl PortAllocator {
             promotion_timeout_ns,
             holders: holder.bit(),
             shared_held: holder.is_shared_authority(),
+            origin_pcp_scope: pcp::PcpOriginTags::default(),
         };
         self.shared
             .flows
@@ -10069,6 +10017,7 @@ impl PortAllocator {
                 promotion_timeout_ns: None,
                 holders: holder.bit(),
                 shared_held: holder.is_shared_authority(),
+                origin_pcp_scope: pcp::PcpOriginTags::default(),
             },
         );
         self.shared
@@ -10201,6 +10150,7 @@ impl PortAllocator {
                 promotion_timeout_ns: None,
                 holders: holder.bit(),
                 shared_held: holder.is_shared_authority(),
+                origin_pcp_scope: pcp::PcpOriginTags::default(),
             };
             if !live.carry_targets.is_empty() {
                 if !self.shared.flows.admit_one(self.shared.max_tracked_flows) {
@@ -10571,6 +10521,7 @@ impl PortAllocator {
                         promotion_timeout_ns: None,
                         holders: holder.bit(),
                         shared_held: holder.is_shared_authority(),
+                        origin_pcp_scope: pcp::PcpOriginTags::default(),
                     };
                     let pinfo = Some(carry_link::CarryPersistentInfo {
                         key,
@@ -10636,6 +10587,7 @@ impl PortAllocator {
                             promotion_timeout_ns: None,
                             holders: holder.bit(),
                             shared_held: holder.is_shared_authority(),
+                            origin_pcp_scope: pcp::PcpOriginTags::default(),
                         };
                         match self.try_propagate_carry_mint_locked(
                             &mut live,
@@ -10767,6 +10719,7 @@ impl PortAllocator {
             promotion_timeout_ns,
             holders: holder.bit(),
             shared_held: holder.is_shared_authority(),
+            origin_pcp_scope: pcp::PcpOriginTags::default(),
         };
         let mut __shard = self.shared.flows.get_mut_shard(&flow);
         self.shared

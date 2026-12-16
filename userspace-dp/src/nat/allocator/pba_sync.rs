@@ -70,30 +70,34 @@ impl PbaEngine {
                                     sub_key,
                                     self.config.block_hold_down_ns,
                                     now_ns,
+                                    blk.imported,
                                     &self.next_generation,
                                 )
                             })
                         {
                             blk.generation = blk_gen;
                             if immediate_free {
-                                freed_total += 1;
-                                self.block_frees_total.fetch_add(1, Ordering::Relaxed);
-                                pending_logs.push(NatLogEvent::new(
-                                    NatLogKind::BlockFree,
-                                    sub_key.ip,
-                                    blk.external_ip,
-                                    sub_key.routing_scope,
-                                    blk.port_low,
-                                    blk.port_high,
-                                    0,
-                                    now_ns,
-                                ));
+                                if !blk.imported {
+                                    freed_total += 1;
+                                    self.block_frees_total.fetch_add(1, Ordering::Relaxed);
+                                    pending_logs.push(NatLogEvent::new(
+                                        NatLogKind::BlockFree,
+                                        sub_key.ip,
+                                        blk.external_ip,
+                                        sub_key.routing_scope,
+                                        blk.port_low,
+                                        blk.port_high,
+                                        0,
+                                        now_ns,
+                                    ));
+                                }
                                 sub.blocks.swap_remove(i);
                                 continue;
                             } else {
                                 blk.state = PBA_STATE_HOLD_DOWN;
-                                blk.hold_down_until_ns =
-                                    now_ns.saturating_add(self.config.block_hold_down_ns);
+                                blk.hold_down_until_ns = now_ns
+                                    .saturating_add(self.config.block_hold_down_ns)
+                                    .min(MAX_HOLD_DOWN_UNTIL_NS);
                             }
                         }
                     }
@@ -184,17 +188,21 @@ impl PbaEngine {
             }
         }
         for (sub_key, blk) in abandoned_blocks {
-            self.block_frees_total.fetch_add(1, Ordering::Relaxed);
-            self.log_ring.emit(NatLogEvent::new(
-                NatLogKind::BlockFree,
-                sub_key.ip,
-                blk.external_ip,
-                sub_key.routing_scope,
-                blk.port_low,
-                blk.port_high,
-                0,
-                now_ns,
-            ));
+            // #20018: only emit authoritative RFC 8158 BlockFree for locally
+            // owned blocks (never for HA-imported standby copies).
+            if !blk.imported {
+                self.block_frees_total.fetch_add(1, Ordering::Relaxed);
+                self.log_ring.emit(NatLogEvent::new(
+                    NatLogKind::BlockFree,
+                    sub_key.ip,
+                    blk.external_ip,
+                    sub_key.routing_scope,
+                    blk.port_low,
+                    blk.port_high,
+                    0,
+                    now_ns,
+                ));
+            }
             if !self.config.enabled() {
                 continue;
             }
@@ -216,47 +224,17 @@ impl PbaEngine {
             let Some(grid) = self.grids.get(new_ai) else {
                 continue;
             };
-            let quarantined = grid.quarantine_overlapping_range(
-                blk.port_low,
-                blk.port_high,
-                sub_key,
-                quarantine_until,
-                blk.imported,
-                &self.next_generation,
-            );
-            for (new_bi, lo, hi, blk_gen, owner, until_ns, created) in quarantined {
-                let shard = &self.shards[owner.shard_index()];
-                let mut subs = shard.subscribers.lock().unwrap_or_else(|e| e.into_inner());
-                let sub = subs.entry(owner).or_default();
-                if created {
-                    sub.blocks.push(PbaBlock {
-                        addr_index: new_ai,
-                        block_idx: new_bi,
-                        external_ip: blk.external_ip,
-                        port_low: lo,
-                        port_high: hi,
-                        generation: blk_gen,
-                        active_ports: 0,
-                        last_active_ns: now_ns,
-                        hold_down_until_ns: until_ns,
-                        state: PBA_STATE_HOLD_DOWN,
-                        imported: blk.imported,
-                    });
-                } else if let Some(existing) = sub
-                    .blocks
-                    .iter_mut()
-                    .find(|b| b.addr_index == new_ai && b.block_idx == new_bi)
-                {
-                    existing.hold_down_until_ns = existing.hold_down_until_ns.max(until_ns);
-                    existing.imported &= blk.imported;
-                }
-            }
+            // #20018: install non-reclaimable geometry-change quarantine so NO
+            // subscriber (including prior owners) can reclaim merged ports before
+            // `max(T_i)` expires, without creating bogus shard blocks or duplicate
+            // BlockFree events.
+            grid.quarantine_overlapping_range(blk.port_low, blk.port_high, quarantine_until);
         }
     }
 
     /// #20018: carry undrained attribution logs and emit explicit `BlockFree`
-    /// records for all old blocks when a pool edit replaces every IP address
-    /// (`index_map.is_empty()`).
+    /// records for all locally owned old blocks when a pool edit replaces every
+    /// IP address (`index_map.is_empty()`).
     pub(crate) fn carry_logs_and_abandon_from(&self, prev: &PbaEngine, now_ns: u64) {
         self.log_ring.carry_from(&prev.log_ring);
         if !prev.config.enabled() {
@@ -266,17 +244,19 @@ impl PbaEngine {
             let subs = shard.subscribers.lock().unwrap_or_else(|e| e.into_inner());
             for (&sub_key, sub) in subs.iter() {
                 for blk in &sub.blocks {
-                    self.block_frees_total.fetch_add(1, Ordering::Relaxed);
-                    self.log_ring.emit(NatLogEvent::new(
-                        NatLogKind::BlockFree,
-                        sub_key.ip,
-                        blk.external_ip,
-                        sub_key.routing_scope,
-                        blk.port_low,
-                        blk.port_high,
-                        0,
-                        now_ns,
-                    ));
+                    if !blk.imported {
+                        self.block_frees_total.fetch_add(1, Ordering::Relaxed);
+                        self.log_ring.emit(NatLogEvent::new(
+                            NatLogKind::BlockFree,
+                            sub_key.ip,
+                            blk.external_ip,
+                            sub_key.routing_scope,
+                            blk.port_low,
+                            blk.port_high,
+                            0,
+                            now_ns,
+                        ));
+                    }
                 }
             }
         }
@@ -741,11 +721,18 @@ impl PbaEngine {
             }
         }
         let mut grid_owned = 0usize;
-        let mut grid_quarantined = 0usize;
+        let mut grid_hold_down = 0usize;
         for grid in &self.grids {
             let g = grid.inner.lock().unwrap_or_else(|e| e.into_inner());
             grid_owned += g.owned_count;
-            grid_quarantined += g.quarantined_count;
+            // Non-reclaimable geometry-change `Quarantined` slots (#20018) do
+            // not belong to any single subscriber shard; reconcile `HoldDown`
+            // slots 1:1 with subscriber shard `PBA_STATE_HOLD_DOWN` blocks.
+            grid_hold_down += g
+                .slots
+                .iter()
+                .filter(|s| matches!(s.state, GridSlotState::HoldDown { .. }))
+                .count();
         }
         if grid_owned != shard_active_total {
             violations.push(NatAuditViolation {
@@ -758,14 +745,14 @@ impl PbaEngine {
                 ),
             });
         }
-        if grid_quarantined != shard_quarantined_total {
+        if grid_hold_down != shard_quarantined_total {
             violations.push(NatAuditViolation {
                 check: "pba-quarantined-count-drift".to_string(),
                 pool_name: pool_name.to_string(),
                 object: NatAuditObjectKey::PoolAggregate,
                 detail: format!(
-                    "grid quarantined_count={} != subscriber shard quarantined={}",
-                    grid_quarantined, shard_quarantined_total
+                    "grid hold_down_count={} != subscriber shard quarantined={}",
+                    grid_hold_down, shard_quarantined_total
                 ),
             });
         }

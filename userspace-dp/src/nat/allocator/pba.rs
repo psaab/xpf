@@ -189,6 +189,8 @@ pub(crate) struct PbaSubscriberState {
     pub(crate) overloaded_ports: FxHashMap<(usize, u16), Vec<RemoteEndpoint>>,
     /// Active flows across all ports for this subscriber.
     pub(crate) active_flows: u32,
+    /// #20013: count of PBA block ports currently held by adopted PCP PEER leases.
+    pub(crate) pcp_held_ports: u32,
     /// Last second a quota-exceeded event was logged for this subscriber (1/s rate limit).
     pub(crate) last_quota_log_sec: u64,
 }
@@ -196,7 +198,10 @@ pub(crate) struct PbaSubscriberState {
 impl PbaSubscriberState {
     #[inline]
     fn is_empty(&self) -> bool {
-        self.blocks.is_empty() && self.overloaded_ports.is_empty() && self.active_flows == 0
+        self.blocks.is_empty()
+            && self.overloaded_ports.is_empty()
+            && self.active_flows == 0
+            && self.pcp_held_ports == 0
     }
 }
 
@@ -219,7 +224,7 @@ impl PbaSubscriberShard {
 
 #[path = "pba_grid.rs"]
 mod grid;
-pub(super) use grid::{GridSlotState, PbaAddrGrid};
+pub(super) use grid::{ClaimedSlotPrev, GridSlotState, MAX_HOLD_DOWN_UNTIL_NS, PbaAddrGrid};
 
 /// Structured object identity for a NAT consistency audit finding so two-pass
 /// reconciliation correlates the exact affected pool aggregate, PBA grid slot,
@@ -667,7 +672,7 @@ impl PbaEngine {
                                 .blocks
                                 .iter()
                                 .any(|b| b.addr_index == ai && b.state == PBA_STATE_HOLD_DOWN);
-                        if let Some((block_idx, lo, hi, blk_gen, expired_prev)) =
+                        if let Some((block_idx, lo, hi, blk_gen, prev_kind)) =
                             self.grids[ai].claim_block(
                                 sub_key,
                                 owner_has_hd,
@@ -676,58 +681,87 @@ impl PbaEngine {
                                 &self.next_generation,
                             )
                         {
-                            if let Some((prev_owner, plo, phi)) = expired_prev {
+                            if let ClaimedSlotPrev::StolenExpired {
+                                prev_owner,
+                                lo: plo,
+                                hi: phi,
+                                imported: prev_imported,
+                            } = prev_kind
+                            {
+                                // Always prune `prev_owner`'s shard even when the stolen
+                                // hold-down slot was HA-imported, while gating BlockFree
+                                // emission on `!prev_imported` (#20017).
                                 stolen_prev = Some((prev_owner, ai, block_idx));
-                                self.block_frees_total.fetch_add(1, Ordering::Relaxed);
-                                pending_logs.push(NatLogEvent::new(
-                                    NatLogKind::BlockFree,
-                                    prev_owner.ip,
-                                    self.pool_ips[ai],
-                                    prev_owner.routing_scope,
-                                    plo,
-                                    phi,
-                                    0,
-                                    now_ns,
-                                ));
+                                if !prev_imported {
+                                    self.block_frees_total.fetch_add(1, Ordering::Relaxed);
+                                    pending_logs.push(NatLogEvent::new(
+                                        NatLogKind::BlockFree,
+                                        prev_owner.ip,
+                                        self.pool_ips[ai],
+                                        prev_owner.routing_scope,
+                                        plo,
+                                        phi,
+                                        0,
+                                        now_ns,
+                                    ));
+                                }
                             }
-                            claimed = Some((ai, block_idx, lo, hi, blk_gen));
+                            claimed = Some((ai, block_idx, lo, hi, blk_gen, prev_kind));
                             break;
                         }
                     }
-                    if let Some((ai, block_idx, lo, hi, blk_gen)) = claimed {
+                    if let Some((ai, block_idx, lo, hi, blk_gen, prev_kind)) = claimed {
                         let ext_ip = self.pool_ips[ai];
                         if let Some(port) =
                             claim_free_in_block(&occupancy[ai], ai, lo, hi, seed, rejected)
                         {
-                            sub.blocks.push(PbaBlock {
-                                addr_index: ai,
-                                block_idx,
-                                external_ip: ext_ip,
-                                port_low: lo,
-                                port_high: hi,
-                                generation: blk_gen,
-                                active_ports: 1,
-                                last_active_ns: now_ns,
-                                hold_down_until_ns: 0,
-                                state: PBA_STATE_ACTIVE,
-                                imported: false,
-                            });
+                            let mut reused_in_place = false;
+                            if prev_kind == ClaimedSlotPrev::ReclaimedOwn {
+                                if let Some(existing) = sub
+                                    .blocks
+                                    .iter_mut()
+                                    .find(|b| b.addr_index == ai && b.block_idx == block_idx)
+                                {
+                                    existing.generation = blk_gen;
+                                    existing.active_ports = 1;
+                                    existing.last_active_ns = now_ns;
+                                    existing.hold_down_until_ns = 0;
+                                    existing.state = PBA_STATE_ACTIVE;
+                                    existing.imported = false;
+                                    reused_in_place = true;
+                                }
+                            }
+                            if !reused_in_place {
+                                sub.blocks.push(PbaBlock {
+                                    addr_index: ai,
+                                    block_idx,
+                                    external_ip: ext_ip,
+                                    port_low: lo,
+                                    port_high: hi,
+                                    generation: blk_gen,
+                                    active_ports: 1,
+                                    last_active_ns: now_ns,
+                                    hold_down_until_ns: 0,
+                                    state: PBA_STATE_ACTIVE,
+                                    imported: false,
+                                });
+                                self.block_allocs_total.fetch_add(1, Ordering::Relaxed);
+                                pending_logs.push(NatLogEvent::new(
+                                    NatLogKind::BlockAlloc,
+                                    sub_key.ip,
+                                    ext_ip,
+                                    sub_key.routing_scope,
+                                    lo,
+                                    hi,
+                                    0,
+                                    now_ns,
+                                ));
+                            }
                             sub.overloaded_ports
                                 .entry((ai, port))
                                 .or_default()
                                 .push(remote);
                             sub.active_flows = sub.active_flows.saturating_add(1);
-                            self.block_allocs_total.fetch_add(1, Ordering::Relaxed);
-                            pending_logs.push(NatLogEvent::new(
-                                NatLogKind::BlockAlloc,
-                                sub_key.ip,
-                                ext_ip,
-                                sub_key.routing_scope,
-                                lo,
-                                hi,
-                                0,
-                                now_ns,
-                            ));
                             PbaAllocOutcome::Allocated {
                                 addr_index: ai,
                                 port,
@@ -740,8 +774,12 @@ impl PbaEngine {
                                 sub_key,
                                 0,
                                 now_ns,
+                                false,
                                 &self.next_generation,
                             );
+                            if prev_kind == ClaimedSlotPrev::ReclaimedOwn {
+                                sub.blocks.retain(|b| !(b.addr_index == ai && b.block_idx == block_idx));
+                            }
                             self.grid_exhaustions_total.fetch_add(1, Ordering::Relaxed);
                             PbaAllocOutcome::GridExhausted
                         }
@@ -873,28 +911,32 @@ impl PbaEngine {
                                         sub_key,
                                         self.config.block_hold_down_ns,
                                         now_ns,
+                                        blk.imported,
                                         &self.next_generation,
                                     )
                                 })
                             {
                                 blk.generation = blk_gen;
                                 if immediate_free {
-                                    self.block_frees_total.fetch_add(1, Ordering::Relaxed);
-                                    pending_logs.push(NatLogEvent::new(
-                                        NatLogKind::BlockFree,
-                                        sub_key.ip,
-                                        blk.external_ip,
-                                        sub_key.routing_scope,
-                                        blk.port_low,
-                                        blk.port_high,
-                                        0,
-                                        now_ns,
-                                    ));
+                                    if !blk.imported {
+                                        self.block_frees_total.fetch_add(1, Ordering::Relaxed);
+                                        pending_logs.push(NatLogEvent::new(
+                                            NatLogKind::BlockFree,
+                                            sub_key.ip,
+                                            blk.external_ip,
+                                            sub_key.routing_scope,
+                                            blk.port_low,
+                                            blk.port_high,
+                                            0,
+                                            now_ns,
+                                        ));
+                                    }
                                     remove_idx = Some(i);
                                 } else {
                                     blk.state = PBA_STATE_HOLD_DOWN;
-                                    blk.hold_down_until_ns =
-                                        now_ns.saturating_add(self.config.block_hold_down_ns);
+                                    blk.hold_down_until_ns = now_ns
+                                        .saturating_add(self.config.block_hold_down_ns)
+                                        .min(MAX_HOLD_DOWN_UNTIL_NS);
                                 }
                             }
                         }
@@ -948,9 +990,20 @@ impl PbaEngine {
                     }
                     if blk.state == PBA_STATE_HOLD_DOWN {
                         if let Some(grid) = self.grids.get(addr_index) {
-                            if let Some(blk_gen) =
-                                grid.reclaim_hold_down(blk.block_idx, sub_key, &self.next_generation)
-                            {
+                            if blk.imported {
+                                // #20017: on standby, reactivate the imported block
+                                // WITHOUT bumping `next_generation` so the primary's
+                                // authoritative ACTIVE/reassigned PBA sync record is
+                                // never rejected by a synthetic standby generation.
+                                if grid.reactivate_imported_hold_down(blk.block_idx, sub_key) {
+                                    blk.state = PBA_STATE_ACTIVE;
+                                    blk.hold_down_until_ns = 0;
+                                }
+                            } else if let Some(blk_gen) = grid.reclaim_hold_down(
+                                blk.block_idx,
+                                sub_key,
+                                &self.next_generation,
+                            ) {
                                 blk.generation = blk_gen;
                                 blk.state = PBA_STATE_ACTIVE;
                                 blk.hold_down_until_ns = 0;
@@ -960,6 +1013,214 @@ impl PbaEngine {
                     break;
                 }
             }
+        }
+    }
+
+    /// #19964: atomically claim one synced-overload slot on `(addr_index, port)`
+    /// BEFORE acquiring `PortAllocatorLiveState`/`LiveFlowShard` locks, closing
+    /// the check-then-act TOCTOU window under concurrent synced imports at the
+    /// `port-overloading-factor` boundary.
+    pub(crate) fn try_claim_synced_overload(
+        &self,
+        sub_key: PbaSubscriberKey,
+        addr_index: usize,
+        port: u16,
+        remote: RemoteEndpoint,
+    ) -> bool {
+        let factor = self.config.effective_overload_factor() as usize;
+        if factor <= 1 {
+            return false;
+        }
+        let shard = &self.shards[sub_key.shard_index()];
+        let mut subs = shard.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(sub) = subs.get_mut(&sub_key) else {
+            return false;
+        };
+        let Some(remotes) = sub.overloaded_ports.get_mut(&(addr_index, port)) else {
+            return false;
+        };
+        if remotes.is_empty() || remotes.len() >= factor || remotes.contains(&remote) {
+            return false;
+        }
+        remotes.push(remote);
+        sub.active_flows = sub.active_flows.saturating_add(1);
+        true
+    }
+
+    /// #19964: roll back a pre-claimed synced-overload slot when the subsequent
+    /// `live` reservation returned `Conflict` or `AlreadyReserved`. Returns
+    /// `true` iff removing `remote` emptied `overloaded_ports[(addr_index, port)]`
+    /// (meaning all sibling flows concurrently closed and the caller should check
+    /// whether the occupancy bit can now be freed).
+    pub(crate) fn rollback_synced_overload(
+        &self,
+        sub_key: PbaSubscriberKey,
+        addr_index: usize,
+        port: u16,
+        remote: RemoteEndpoint,
+        now_ns: u64,
+    ) -> bool {
+        if self.config.enabled() {
+            self.release_pba_port(sub_key, addr_index, port, remote, now_ns, false)
+        } else {
+            self.release_dynamic_pat_port(sub_key, addr_index, port, remote)
+        }
+    }
+
+    /// #20013: convert an unshared dynamic flow on `(addr_index, port)` into a
+    /// PCP-held port reference before `pin_pcp_mapping_inner` acquires `live`.
+    /// Rejects (`Err(())`) if another sibling flow currently shares the port
+    /// under `port-overloading-factor > 1`. Removes `(addr_index, port)` from
+    /// `overloaded_ports` so no future flow can overload the PCP-pinned port,
+    /// while keeping `blk.active_ports` unchanged (in PBA mode) until the PCP
+    /// lease actually retires via `release_pba_pcp_hold`.
+    pub(crate) fn try_convert_flow_to_pcp_hold(
+        &self,
+        sub_key: PbaSubscriberKey,
+        addr_index: usize,
+        port: u16,
+        remote: RemoteEndpoint,
+    ) -> Result<bool, ()> {
+        if !self.config.enabled() && self.config.effective_overload_factor() <= 1 {
+            return Ok(false);
+        }
+        let shard = &self.shards[sub_key.shard_index()];
+        let mut subs = shard.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(sub) = subs.get_mut(&sub_key) else {
+            return Ok(false);
+        };
+        let removed_remote = if let Some(remotes) = sub.overloaded_ports.get(&(addr_index, port)) {
+            if remotes.len() > 1 || (remotes.len() == 1 && remotes[0] != remote) {
+                return Err(());
+            }
+            if remotes.len() == 1 {
+                sub.overloaded_ports.remove(&(addr_index, port));
+                sub.active_flows = sub.active_flows.saturating_sub(1);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let holds_pba_block = self.config.enabled()
+            && removed_remote
+            && sub
+                .blocks
+                .iter()
+                .any(|b| b.addr_index == addr_index && b.contains_port(port));
+        if holds_pba_block {
+            sub.pcp_held_ports = sub.pcp_held_ports.saturating_add(1);
+        } else if sub.is_empty() {
+            subs.remove(&sub_key);
+        }
+        Ok(holds_pba_block)
+    }
+
+    /// #20013: undo `try_convert_flow_to_pcp_hold` when `live` validation fails.
+    pub(crate) fn rollback_pcp_hold(
+        &self,
+        sub_key: PbaSubscriberKey,
+        addr_index: usize,
+        port: u16,
+        remote: RemoteEndpoint,
+        held_pba_block: bool,
+    ) {
+        if !self.config.enabled() && self.config.effective_overload_factor() <= 1 {
+            return;
+        }
+        let shard = &self.shards[sub_key.shard_index()];
+        let mut subs = shard.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+        let sub = subs.entry(sub_key).or_default();
+        let remotes = sub.overloaded_ports.entry((addr_index, port)).or_default();
+        if !remotes.contains(&remote) {
+            remotes.push(remote);
+            sub.active_flows = sub.active_flows.saturating_add(1);
+        }
+        if held_pba_block {
+            sub.pcp_held_ports = sub.pcp_held_ports.saturating_sub(1);
+        }
+    }
+
+    /// #20013: release a PBA block port reference held by an adopted PCP PEER
+    /// lease when that lease finally unpins or expires, running the normal
+    /// `active_ports == 0` -> `HoldDown`/`BlockFree` lifecycle.
+    pub(crate) fn release_pba_pcp_hold(
+        &self,
+        sub_key: PbaSubscriberKey,
+        addr_index: usize,
+        port: u16,
+        now_ns: u64,
+    ) {
+        if !self.config.enabled() {
+            return;
+        }
+        let mut pending_logs: Vec<NatLogEvent> = Vec::new();
+        {
+            let shard = &self.shards[sub_key.shard_index()];
+            let mut subs = shard.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(sub) = subs.get_mut(&sub_key) {
+                sub.pcp_held_ports = sub.pcp_held_ports.saturating_sub(1);
+                let mut remove_idx = None;
+                for (i, blk) in sub.blocks.iter_mut().enumerate() {
+                    if blk.addr_index == addr_index && blk.contains_port(port) {
+                        blk.active_ports = blk.active_ports.saturating_sub(1);
+                        if now_ns > 0 {
+                            blk.last_active_ns = now_ns;
+                        }
+                        if self.config.active_block_timeout_ns == 0
+                            && blk.active_ports == 0
+                            && blk.state == PBA_STATE_ACTIVE
+                        {
+                            if let Some((blk_gen, immediate_free)) =
+                                self.grids.get(blk.addr_index).and_then(|g| {
+                                    g.transition_to_hold_down(
+                                        blk.block_idx,
+                                        sub_key,
+                                        self.config.block_hold_down_ns,
+                                        now_ns,
+                                        blk.imported,
+                                        &self.next_generation,
+                                    )
+                                })
+                            {
+                                blk.generation = blk_gen;
+                                if immediate_free {
+                                    if !blk.imported {
+                                        self.block_frees_total.fetch_add(1, Ordering::Relaxed);
+                                        pending_logs.push(NatLogEvent::new(
+                                            NatLogKind::BlockFree,
+                                            sub_key.ip,
+                                            blk.external_ip,
+                                            sub_key.routing_scope,
+                                            blk.port_low,
+                                            blk.port_high,
+                                            0,
+                                            now_ns,
+                                        ));
+                                    }
+                                    remove_idx = Some(i);
+                                } else {
+                                    blk.state = PBA_STATE_HOLD_DOWN;
+                                    blk.hold_down_until_ns = now_ns
+                                        .saturating_add(self.config.block_hold_down_ns)
+                                        .min(MAX_HOLD_DOWN_UNTIL_NS);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+                if let Some(i) = remove_idx {
+                    sub.blocks.swap_remove(i);
+                }
+                if sub.is_empty() {
+                    subs.remove(&sub_key);
+                }
+            }
+        }
+        for ev in pending_logs {
+            self.log_ring.emit(ev);
         }
     }
 

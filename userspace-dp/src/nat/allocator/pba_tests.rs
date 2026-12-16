@@ -675,6 +675,7 @@ fn audit_consistency_excludes_address_only_flows_but_catches_missing_pat_bit_198
         promotion_timeout_ns: None,
         holders: 0,
         shared_held: false,
+        origin_pcp_scope: super::pcp::PcpOriginTags::default(),
     };
     assert!(alloc.shared.flows.try_insert_in_shard(&mut shard, pat_flow, rec, 64));
     assert_eq!(alloc.shared.flows.counts(), (1, 1));

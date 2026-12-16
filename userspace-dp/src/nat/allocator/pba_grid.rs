@@ -5,6 +5,10 @@
 
 use super::*;
 
+/// Maximum stored `until_ns` for any `HoldDown`/`Quarantined` slot so it never
+/// collides with the `u64::MAX` sentinel ("all slots Owned") in `full_until_ns` (#20162).
+pub(super) const MAX_HOLD_DOWN_UNTIL_NS: u64 = u64::MAX - 1;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::nat::allocator) enum GridSlotState {
     Free,
@@ -13,6 +17,25 @@ pub(in crate::nat::allocator) enum GridSlotState {
         prev_owner: PbaSubscriberKey,
         until_ns: u64,
         /// True when installed via HA import and not yet promoted on RG activation (#20017).
+        imported: bool,
+    },
+    /// #20018: non-reclaimable geometry-change quarantine blocking ALL
+    /// subscribers until `until_ns` expires. Never belongs to a single
+    /// subscriber shard and never emits a duplicate `BlockFree`.
+    Quarantined {
+        until_ns: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ClaimedSlotPrev {
+    Fresh,
+    ReclaimedOwn,
+    ReclaimedQuarantine,
+    StolenExpired {
+        prev_owner: PbaSubscriberKey,
+        lo: u16,
+        hi: u16,
         imported: bool,
     },
 }
@@ -93,8 +116,11 @@ impl PbaAddrGrid {
         }
         let mut min_until = u64::MAX;
         for slot in &g.slots {
-            if let GridSlotState::HoldDown { until_ns, .. } = slot.state {
-                min_until = min_until.min(until_ns);
+            match slot.state {
+                GridSlotState::HoldDown { until_ns, .. } | GridSlotState::Quarantined { until_ns } => {
+                    min_until = min_until.min(until_ns);
+                }
+                GridSlotState::Free | GridSlotState::Owned(_) => {}
             }
         }
         g.min_hold_down_until_ns = min_until;
@@ -105,10 +131,10 @@ impl PbaAddrGrid {
         let n = g.slots.len();
         let hint = if n == 0 || (g.owned_count == n && g.quarantined_count == 0) {
             u64::MAX
-        } else if g.owned_count + g.quarantined_count < n {
+        } else if g.owned_count + g.quarantined_count < n || g.min_hold_down_until_ns == 0 {
             0
         } else {
-            g.min_hold_down_until_ns.max(1)
+            g.min_hold_down_until_ns.min(MAX_HOLD_DOWN_UNTIL_NS)
         };
         self.full_until_ns.store(hint, Ordering::Release);
     }
@@ -166,13 +192,14 @@ impl PbaAddrGrid {
                 until_ns,
                 ..
             } => now_ns < until_ns && Some(prev_owner) != requester,
+            GridSlotState::Quarantined { until_ns } => now_ns < until_ns,
         }
     }
 
-    /// Claim one free (or expired hold-down) block slot that has zero occupied
-    /// ports in `occupancy` (preserving coexistence with `#19582` PCP pins).
-    /// Uses `full_until_ns` for a lock-free O(1) fast rejection when no slot is
-    /// claimable (#20162).
+    /// Claim one free (or expired hold-down / expired quarantine) block slot
+    /// that has zero occupied ports in `occupancy` (preserving coexistence with
+    /// `#19582` PCP pins). Uses `full_until_ns` for a lock-free O(1) fast
+    /// rejection when no slot is claimable (#20162).
     pub(super) fn claim_block(
         &self,
         owner: PbaSubscriberKey,
@@ -180,7 +207,7 @@ impl PbaAddrGrid {
         occupancy: &AddressOccupancy,
         now_ns: u64,
         next_gen: &CacheAlignedAtomicU64,
-    ) -> Option<(usize, u16, u16, u64, Option<(PbaSubscriberKey, u16, u16)>)> {
+    ) -> Option<(usize, u16, u16, u64, ClaimedSlotPrev)> {
         let full_until = self.full_until_ns.load(Ordering::Acquire);
         if full_until == u64::MAX || (!owner_has_hold_down && now_ns < full_until) {
             return None;
@@ -201,8 +228,8 @@ impl PbaAddrGrid {
             self.claim_slot_visits.fetch_add(1, Ordering::Relaxed);
             let idx = (start + off) % n;
             let (lo, hi) = self.block_range(idx);
-            let expired_prev = match g.slots[idx].state {
-                GridSlotState::Free => None,
+            let (prev_kind, prev_until) = match g.slots[idx].state {
+                GridSlotState::Free => (ClaimedSlotPrev::Fresh, None),
                 GridSlotState::Owned(_) => continue,
                 GridSlotState::HoldDown {
                     prev_owner,
@@ -212,7 +239,23 @@ impl PbaAddrGrid {
                     if prev_owner != owner && now_ns < until_ns {
                         continue;
                     }
-                    Some((prev_owner, until_ns, imported))
+                    let kind = if prev_owner == owner {
+                        ClaimedSlotPrev::ReclaimedOwn
+                    } else {
+                        ClaimedSlotPrev::StolenExpired {
+                            prev_owner,
+                            lo,
+                            hi,
+                            imported,
+                        }
+                    };
+                    (kind, Some(until_ns))
+                }
+                GridSlotState::Quarantined { until_ns } => {
+                    if now_ns < until_ns {
+                        continue;
+                    }
+                    (ClaimedSlotPrev::ReclaimedQuarantine, Some(until_ns))
                 }
             };
             if any_occupied_in_range(occupancy, lo, hi) {
@@ -220,17 +263,10 @@ impl PbaAddrGrid {
             }
             let blk_gen = next_gen.fetch_add(1, Ordering::Relaxed) + 1;
             let mut need_recompute = false;
-            let freed_event = if let Some((prev, prev_until, prev_imported)) = expired_prev {
+            if let Some(until_ns) = prev_until {
                 g.quarantined_count = g.quarantined_count.saturating_sub(1);
-                need_recompute = prev_until <= g.min_hold_down_until_ns || g.quarantined_count == 0;
-                if prev != owner && !prev_imported {
-                    Some((prev, lo, hi))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+                need_recompute = until_ns <= g.min_hold_down_until_ns || g.quarantined_count == 0;
+            }
             g.slots[idx] = PbaGridSlot {
                 state: GridSlotState::Owned(owner),
                 generation: blk_gen,
@@ -241,24 +277,33 @@ impl PbaAddrGrid {
             }
             self.refresh_full_hint(&g);
             g.cursor = (idx + 1) % n;
-            return Some((idx, lo, hi, blk_gen, freed_event));
+            return Some((idx, lo, hi, blk_gen, prev_kind));
         }
         None
     }
 
+    /// Transition an `Owned(owner)` slot to `HoldDown` (or `Free` when
+    /// `hold_down_ns == 0`). When `imported == true` (standby block, #20017),
+    /// preserves the peer's generation floor and `imported: true` flag without
+    /// bumping `next_gen`.
     pub(super) fn transition_to_hold_down(
         &self,
         block_idx: usize,
         owner: PbaSubscriberKey,
         hold_down_ns: u64,
         now_ns: u64,
+        imported: bool,
         next_gen: &CacheAlignedAtomicU64,
     ) -> Option<(u64, bool)> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if block_idx >= g.slots.len() || g.slots[block_idx].state != GridSlotState::Owned(owner) {
             return None;
         }
-        let blk_gen = next_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let blk_gen = if imported {
+            g.slots[block_idx].generation
+        } else {
+            next_gen.fetch_add(1, Ordering::Relaxed) + 1
+        };
         g.owned_count = g.owned_count.saturating_sub(1);
         if hold_down_ns == 0 {
             g.slots[block_idx].state = GridSlotState::Free;
@@ -266,17 +311,50 @@ impl PbaAddrGrid {
             self.refresh_full_hint(&g);
             Some((blk_gen, true))
         } else {
-            let until_ns = now_ns.saturating_add(hold_down_ns);
+            let until_ns = now_ns
+                .saturating_add(hold_down_ns)
+                .min(MAX_HOLD_DOWN_UNTIL_NS);
             g.slots[block_idx].state = GridSlotState::HoldDown {
                 prev_owner: owner,
                 until_ns,
-                imported: false,
+                imported,
             };
             g.slots[block_idx].generation = blk_gen;
             g.quarantined_count += 1;
             g.min_hold_down_until_ns = g.min_hold_down_until_ns.min(until_ns);
             self.refresh_full_hint(&g);
             Some((blk_gen, false))
+        }
+    }
+
+    /// #20017: reactivate an HA-imported hold-down block on standby when a
+    /// synced flow arrives before the primary's ACTIVE PBA lease record,
+    /// preserving the peer's generation without bumping `next_gen`.
+    pub(super) fn reactivate_imported_hold_down(
+        &self,
+        block_idx: usize,
+        owner: PbaSubscriberKey,
+    ) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if block_idx >= g.slots.len() {
+            return false;
+        }
+        match g.slots[block_idx].state {
+            GridSlotState::HoldDown {
+                prev_owner,
+                until_ns,
+                imported: true,
+            } if prev_owner == owner => {
+                g.slots[block_idx].state = GridSlotState::Owned(owner);
+                g.quarantined_count = g.quarantined_count.saturating_sub(1);
+                g.owned_count += 1;
+                if until_ns <= g.min_hold_down_until_ns || g.quarantined_count == 0 {
+                    Self::recompute_min_hold_down(&mut g);
+                }
+                self.refresh_full_hint(&g);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -323,14 +401,14 @@ impl PbaAddrGrid {
             return Vec::new();
         }
         let mut freed = Vec::new();
+        let mut any_changed = false;
         for idx in 0..g.slots.len() {
-            if let GridSlotState::HoldDown {
-                prev_owner,
-                until_ns,
-                imported,
-            } = g.slots[idx].state
-            {
-                if now_ns >= until_ns {
+            match g.slots[idx].state {
+                GridSlotState::HoldDown {
+                    prev_owner,
+                    until_ns,
+                    imported,
+                } if now_ns >= until_ns => {
                     // #20017: only locally authoritative hold-down expiries bump
                     // generation; standby expiry of an imported hold-down preserves
                     // the peer's generation floor so a renewed ACTIVE always wins.
@@ -346,10 +424,17 @@ impl PbaAddrGrid {
                     g.quarantined_count = g.quarantined_count.saturating_sub(1);
                     let (lo, hi) = self.block_range(idx);
                     freed.push((prev_owner, idx, lo, hi, imported));
+                    any_changed = true;
                 }
+                GridSlotState::Quarantined { until_ns } if now_ns >= until_ns => {
+                    g.slots[idx].state = GridSlotState::Free;
+                    g.quarantined_count = g.quarantined_count.saturating_sub(1);
+                    any_changed = true;
+                }
+                _ => {}
             }
         }
-        if !freed.is_empty() {
+        if any_changed {
             Self::recompute_min_hold_down(&mut g);
             self.refresh_full_hint(&g);
         }
@@ -378,7 +463,7 @@ impl PbaAddrGrid {
         }
         let cur = g.slots[block_idx];
         let cur_owner = match cur.state {
-            GridSlotState::Free => None,
+            GridSlotState::Free | GridSlotState::Quarantined { .. } => None,
             GridSlotState::Owned(o) => Some(o),
             GridSlotState::HoldDown { prev_owner, .. } => Some(prev_owner),
         };
@@ -407,17 +492,23 @@ impl PbaAddrGrid {
                     None
                 }
             }
+            GridSlotState::Quarantined { until_ns } => {
+                g.quarantined_count = g.quarantined_count.saturating_sub(1);
+                need_recompute = until_ns <= g.min_hold_down_until_ns;
+                None
+            }
             GridSlotState::Free => None,
         };
         g.slots[block_idx].generation = generation;
         if state == PBA_STATE_HOLD_DOWN {
+            let clamped_until = hold_down_until_ns.min(MAX_HOLD_DOWN_UNTIL_NS);
             g.slots[block_idx].state = GridSlotState::HoldDown {
                 prev_owner: owner,
-                until_ns: hold_down_until_ns,
+                until_ns: clamped_until,
                 imported,
             };
             g.quarantined_count += 1;
-            g.min_hold_down_until_ns = g.min_hold_down_until_ns.min(hold_down_until_ns);
+            g.min_hold_down_until_ns = g.min_hold_down_until_ns.min(clamped_until);
         } else {
             g.slots[block_idx].state = GridSlotState::Owned(owner);
             g.owned_count += 1;
@@ -476,20 +567,20 @@ impl PbaAddrGrid {
         }
     }
 
-    /// #20018: quarantine new-geometry slots overlapping `[port_low..=port_high]`
-    /// after a block-size change so previously quarantined ports cannot be
-    /// immediately reassigned. Returns `(block_idx, lo, hi, gen, owner, until, created)`.
+    /// #20018: install non-reclaimable geometry-change quarantine on every
+    /// new-geometry slot overlapping `[port_low..=port_high]` so NO subscriber
+    /// (including any prior owner) can reclaim merged ports before `max(T_i)`
+    /// expires. Does not bind to any subscriber shard or emit duplicate `BlockFree`.
     pub(super) fn quarantine_overlapping_range(
         &self,
         port_low: u16,
         port_high: u16,
-        owner: PbaSubscriberKey,
         until_ns: u64,
-        imported: bool,
-        next_gen: &CacheAlignedAtomicU64,
-    ) -> Vec<(usize, u16, u16, u64, PbaSubscriberKey, u64, bool)> {
+    ) {
+        let clamped_until = until_ns.min(MAX_HOLD_DOWN_UNTIL_NS);
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = Vec::new();
+        let mut changed = false;
+        let mut need_recompute = false;
         for idx in 0..g.slots.len() {
             let (lo, hi) = self.block_range(idx);
             if hi < port_low || lo > port_high {
@@ -497,50 +588,32 @@ impl PbaAddrGrid {
             }
             match g.slots[idx].state {
                 GridSlotState::Free => {
-                    let blk_gen = next_gen.fetch_add(1, Ordering::Relaxed) + 1;
-                    g.slots[idx] = PbaGridSlot {
-                        state: GridSlotState::HoldDown {
-                            prev_owner: owner,
-                            until_ns,
-                            imported,
-                        },
-                        generation: blk_gen,
+                    g.slots[idx].state = GridSlotState::Quarantined {
+                        until_ns: clamped_until,
                     };
                     g.quarantined_count += 1;
-                    g.min_hold_down_until_ns = g.min_hold_down_until_ns.min(until_ns);
-                    out.push((idx, lo, hi, blk_gen, owner, until_ns, true));
+                    g.min_hold_down_until_ns = g.min_hold_down_until_ns.min(clamped_until);
+                    changed = true;
                 }
-                GridSlotState::HoldDown {
-                    prev_owner,
-                    until_ns: cur_until,
-                    imported: cur_imported,
-                } => {
-                    if until_ns > cur_until {
-                        g.slots[idx].state = GridSlotState::HoldDown {
-                            prev_owner,
-                            until_ns,
-                            imported: cur_imported && imported,
+                GridSlotState::Quarantined { until_ns: cur_until } => {
+                    if clamped_until > cur_until {
+                        g.slots[idx].state = GridSlotState::Quarantined {
+                            until_ns: clamped_until,
                         };
                         if cur_until <= g.min_hold_down_until_ns {
-                            Self::recompute_min_hold_down(&mut g);
+                            need_recompute = true;
                         }
-                        out.push((
-                            idx,
-                            lo,
-                            hi,
-                            g.slots[idx].generation,
-                            prev_owner,
-                            until_ns,
-                            false,
-                        ));
+                        changed = true;
                     }
                 }
-                GridSlotState::Owned(_) => {}
+                GridSlotState::HoldDown { .. } | GridSlotState::Owned(_) => {}
             }
         }
-        if !out.is_empty() {
+        if need_recompute {
+            Self::recompute_min_hold_down(&mut g);
+        }
+        if changed {
             self.refresh_full_hint(&g);
         }
-        out
     }
 }
