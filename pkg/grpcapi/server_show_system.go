@@ -46,6 +46,7 @@ import (
 var (
 	coreDumpDirs    = []string{"/var/crash", "/var/lib/systemd/coredump"}
 	thermalZoneGlob = "/sys/class/thermal/thermal_zone*/temp"
+	powerSupplyGlob = "/sys/class/power_supply/*/status"
 )
 
 // showVersion renders daemon version, hostname, kernel, and uptime.
@@ -181,10 +182,18 @@ func (s *Server) showAlarms(buf *strings.Builder) {
 	}
 }
 
-// showChassisEnvironment renders thermal-zone temperatures and the
-// system uptime + load average.
+// showChassisEnvironment renders thermal-zone temperatures, power supplies,
+// system uptime, load average, and memory via the shared renderer (#20469).
 func (s *Server) showChassisEnvironment(buf *strings.Builder) {
-	thermalZones, _ := filepath.Glob(thermalZoneGlob)
+	RenderChassisEnvironment(buf, thermalZoneGlob, powerSupplyGlob)
+}
+
+// RenderChassisEnvironment renders `show chassis environment` using the
+// canonical termsafe.SanitizeForDisplay rule for thermal-zone and power-supply
+// sysfs strings (#20469). Shared by gRPC and the console CLI so the two
+// surfaces cannot diverge.
+func RenderChassisEnvironment(buf *strings.Builder, thermalGlob, powerGlob string) {
+	thermalZones, _ := filepath.Glob(thermalGlob)
 	if len(thermalZones) > 0 {
 		fmt.Fprintln(buf, "Temperature:")
 		for _, tz := range thermalZones {
@@ -205,6 +214,23 @@ func (s *Server) showChassisEnvironment(buf *strings.Builder) {
 		}
 		fmt.Fprintln(buf)
 	}
+
+	powerFiles, _ := filepath.Glob(powerGlob)
+	if len(powerFiles) > 0 {
+		fmt.Fprintln(buf, "Power supplies:")
+		for _, pf := range powerFiles {
+			name := filepath.Base(filepath.Dir(pf))
+			status, err := os.ReadFile(pf)
+			if err != nil {
+				continue
+			}
+			fmt.Fprintf(buf, "  %-20s %s\n",
+				termsafe.SanitizeForDisplay(name),
+				termsafe.SanitizeForDisplay(strings.TrimSpace(string(status))))
+		}
+		fmt.Fprintln(buf)
+	}
+
 	var sysinfo unix.Sysinfo_t
 	if err := unix.Sysinfo(&sysinfo); err == nil {
 		days := sysinfo.Uptime / 86400
@@ -215,6 +241,21 @@ func (s *Server) showChassisEnvironment(buf *strings.Builder) {
 			float64(sysinfo.Loads[0])/65536.0,
 			float64(sysinfo.Loads[1])/65536.0,
 			float64(sysinfo.Loads[2])/65536.0)
+		fmt.Fprintf(buf, "Total RAM: %s, Free: %s\n",
+			formatEnvBytes(sysinfo.Totalram), formatEnvBytes(sysinfo.Freeram))
+	}
+}
+
+func formatEnvBytes(b uint64) string {
+	switch {
+	case b >= 1<<30:
+		return fmt.Sprintf("%.1fG", float64(b)/float64(1<<30))
+	case b >= 1<<20:
+		return fmt.Sprintf("%.1fM", float64(b)/float64(1<<20))
+	case b >= 1<<10:
+		return fmt.Sprintf("%.1fK", float64(b)/float64(1<<10))
+	default:
+		return fmt.Sprintf("%dB", b)
 	}
 }
 
@@ -560,7 +601,13 @@ func (s *Server) showSystemLicense(cfg *config.Config, buf *strings.Builder) {
 }
 
 func (s *Server) showCoreDumps(cfg *config.Config, buf *strings.Builder) {
-	dirs := coreDumpDirs
+	RenderCoreDumps(buf, coreDumpDirs)
+}
+
+// RenderCoreDumps renders `show system core-dumps` using
+// termsafe.SanitizeForDisplay on filenames (#20469). Shared by gRPC and the
+// console CLI so the two surfaces cannot diverge.
+func RenderCoreDumps(buf *strings.Builder, dirs []string) {
 	var found bool
 	for _, dir := range dirs {
 		entries, err := os.ReadDir(dir)

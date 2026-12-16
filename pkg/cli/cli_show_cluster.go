@@ -3,7 +3,6 @@ package cli
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -15,6 +14,7 @@ import (
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	dpformat "github.com/psaab/xpf/pkg/dataplane/userspace/format"
 	"github.com/psaab/xpf/pkg/devicemap"
+	"github.com/psaab/xpf/pkg/grpcapi"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -425,64 +425,13 @@ func (c *CLI) showChassisClusterIPMonitoringStatus() error {
 	return nil
 }
 
-// showChassisEnvironment shows system temperature and power info.
-
+// showChassisEnvironment shows system temperature and power info via the
+// shared renderer in pkg/grpcapi so console and remote views cannot diverge
+// (#20469).
 func (c *CLI) showChassisEnvironment() error {
-	// Thermal zones
-	thermalZones, _ := filepath.Glob(thermalZoneGlob)
-	if len(thermalZones) > 0 {
-		fmt.Println("Temperature:")
-		for _, tz := range thermalZones {
-			data, err := os.ReadFile(tz)
-			if err != nil {
-				continue
-			}
-			millideg, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
-			if err != nil {
-				continue
-			}
-			// Read type for zone name
-			typeFile := filepath.Join(filepath.Dir(tz), "type")
-			name := filepath.Base(filepath.Dir(tz))
-			if typeData, err := os.ReadFile(typeFile); err == nil {
-				name = strings.TrimSpace(string(typeData))
-			}
-			fmt.Printf("  %-30s %s C\n", sanitizeTerminalText(name), formatMilliCelsius(millideg))
-		}
-		fmt.Println()
-	}
-
-	// Power supply
-	powerFiles, _ := filepath.Glob(powerSupplyGlob)
-	if len(powerFiles) > 0 {
-		fmt.Println("Power supplies:")
-		for _, pf := range powerFiles {
-			name := filepath.Base(filepath.Dir(pf))
-			status, err := os.ReadFile(pf)
-			if err != nil {
-				continue
-			}
-			fmt.Printf("  %-20s %s\n", sanitizeTerminalText(name),
-				sanitizeTerminalText(strings.TrimSpace(string(status))))
-		}
-		fmt.Println()
-	}
-
-	// System uptime and load
-	var sysinfo unix.Sysinfo_t
-	if err := unix.Sysinfo(&sysinfo); err == nil {
-		days := sysinfo.Uptime / 86400
-		hours := (sysinfo.Uptime % 86400) / 3600
-		mins := (sysinfo.Uptime % 3600) / 60
-		fmt.Printf("System uptime: %d days, %d:%02d\n", days, hours, mins)
-		fmt.Printf("Load average: %.2f %.2f %.2f\n",
-			float64(sysinfo.Loads[0])/65536.0,
-			float64(sysinfo.Loads[1])/65536.0,
-			float64(sysinfo.Loads[2])/65536.0)
-		fmt.Printf("Total RAM: %s, Free: %s\n",
-			fmtBytes(sysinfo.Totalram), fmtBytes(sysinfo.Freeram))
-	}
-
+	var buf strings.Builder
+	grpcapi.RenderChassisEnvironment(&buf, thermalZoneGlob, powerSupplyGlob)
+	fmt.Print(buf.String())
 	return nil
 }
 

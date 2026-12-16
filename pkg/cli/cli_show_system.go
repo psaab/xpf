@@ -17,6 +17,7 @@ import (
 	"github.com/psaab/xpf/pkg/configstore"
 	"github.com/psaab/xpf/pkg/dataplane/mgmtview"
 	dpformat "github.com/psaab/xpf/pkg/dataplane/userspace/format"
+	"github.com/psaab/xpf/pkg/grpcapi"
 	"github.com/psaab/xpf/pkg/sysinfo"
 	"github.com/psaab/xpf/pkg/sysservices"
 	"github.com/psaab/xpf/pkg/upgrade"
@@ -218,29 +219,9 @@ func (c *CLI) showSystemBuffersDetail() error {
 }
 
 func (c *CLI) showCoreDumps() error {
-	dirs := coreDumpDirs
-	var found bool
-	for _, dir := range dirs {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			continue
-		}
-		for _, e := range entries {
-			info, err := e.Info()
-			if err != nil {
-				continue
-			}
-			if !found {
-				fmt.Printf("%-40s %-20s %10s\n", "Name", "Date", "Size")
-				found = true
-			}
-			fmt.Printf("%-40s %-20s %10d\n", sanitizeTerminalText(e.Name()),
-				info.ModTime().Format("2006-01-02 15:04:05"), info.Size())
-		}
-	}
-	if !found {
-		fmt.Println("No core dumps found")
-	}
+	var buf strings.Builder
+	grpcapi.RenderCoreDumps(&buf, coreDumpDirs)
+	fmt.Print(buf.String())
 	return nil
 }
 
