@@ -22,10 +22,12 @@ pub(super) use cross_binding::{
     resolve_local_routing_decision, resolve_prepared_routing_decision,
 };
 pub(super) use fill_budget::{
-    cos_fill_frame_admission_exceeded, cos_fill_frame_ecn_pressure,
+    cos_fill_frame_admission_exceeded_for_class, cos_fill_frame_ecn_pressure_for_class,
 };
 #[cfg(test)]
 pub(super) use fill_budget::{
+    cos_fill_frame_admission_exceeded, cos_fill_frame_best_effort_quiet_ceiling,
+    cos_fill_frame_best_effort_slot_cap, cos_fill_frame_ecn_pressure,
     cos_fill_frame_non_strict_high_ceiling, cos_fill_frame_queue_cap,
     cos_fill_frame_queue_headroom_min, cos_fill_frame_slot_budget,
     cos_fill_frame_slot_shared_limit, cos_fill_frame_strict_high_reserve,

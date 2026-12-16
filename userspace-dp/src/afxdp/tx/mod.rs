@@ -61,7 +61,8 @@ use super::cos::COS_MIN_BURST_BYTES;
 use super::cos::{
     PreparedRoutingDecision, Step1Action,
     apply_cos_admission_ecn_policy_with_fill_pressure, cos_admission_limits_fused,
-    cos_fill_frame_admission_exceeded, cos_fill_frame_ecn_pressure, cos_flow_bucket_index,
+    cos_fill_frame_admission_exceeded_for_class, cos_fill_frame_ecn_pressure_for_class,
+    cos_flow_bucket_index,
     cos_item_fill_slot, cos_item_flow_key, cos_queue_drain_all, cos_queue_is_empty,
     cos_queue_push_back, cos_queue_restore_front, drain_shaped_tx, ensure_cos_interface_runtime,
     mark_cos_queue_runnable, publish_committed_queue_vtime, publish_cos_exact_backlog,

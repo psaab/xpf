@@ -473,7 +473,12 @@ pub(in crate::afxdp) fn account_cos_queue_fill_frame_insert(
     if let Some(slot) = fill_slot {
         queue.hot.pinned_fill_frames = queue.hot.pinned_fill_frames.saturating_add(1);
         if let Some(ledger) = queue.fill_ledger.as_ref() {
-            ledger.inc_pinned(slot);
+            let is_be = super::fill_budget::cos_fill_frame_queue_is_best_effort(
+                queue.config.priority,
+                queue.config.guarantee_enabled,
+                queue.config.exact,
+            );
+            ledger.inc_pinned_classified(slot, is_be);
         }
     }
 }
@@ -493,7 +498,12 @@ pub(in crate::afxdp) fn account_cos_queue_fill_frame_remove(
                 "pinned_fill_frames remove past 0 (queue_id={}, slot={slot})",
                 queue.queue_id(),
             );
-            ledger.dec_pinned(slot);
+            let is_be = super::fill_budget::cos_fill_frame_queue_is_best_effort(
+                queue.config.priority,
+                queue.config.guarantee_enabled,
+                queue.config.exact,
+            );
+            ledger.dec_pinned_classified(slot, is_be);
         }
         queue.hot.pinned_fill_frames = queue.hot.pinned_fill_frames.saturating_sub(1);
     }
@@ -511,16 +521,21 @@ impl Drop for CoSQueueRuntime {
         let Some(ledger) = self.fill_ledger.as_ref() else {
             return;
         };
+        let is_be = super::fill_budget::cos_fill_frame_queue_is_best_effort(
+            self.config.priority,
+            self.config.guarantee_enabled,
+            self.config.exact,
+        );
         for item in &self.hot.items {
             if let Some(slot) = cos_item_fill_slot(item) {
-                ledger.dec_pinned(slot);
+                ledger.dec_pinned_classified(slot, is_be);
             }
         }
         if let Some(ff) = self.flow_fair_state.as_ref() {
             for bucket in &ff.flow_bucket_items {
                 for item in bucket {
                     if let Some(slot) = cos_item_fill_slot(item) {
-                        ledger.dec_pinned(slot);
+                        ledger.dec_pinned_classified(slot, is_be);
                     }
                 }
             }

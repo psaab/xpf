@@ -9,6 +9,10 @@ struct CosFillSlotEntry {
     slot: Cell<u32>,
     rx_fill_frames: Cell<u32>,
     pinned_frames: Cell<u32>,
+    /// #20095: subset of `pinned_frames` held by best-effort (non-strict-high,
+    /// non-guaranteed, non-exact) queues, isolating guaranteed/exact admission
+    /// and ECN accounting from best-effort backlog.
+    best_effort_pinned_frames: Cell<u32>,
 }
 
 impl CosFillSlotEntry {
@@ -17,14 +21,21 @@ impl CosFillSlotEntry {
             slot: Cell::new(0),
             rx_fill_frames: Cell::new(0),
             pinned_frames: Cell::new(0),
+            best_effort_pinned_frames: Cell::new(0),
         }
     }
 
-    fn with_raw_values(slot: u32, rx_fill_frames: u32, pinned_frames: u32) -> Self {
+    fn with_raw_values(
+        slot: u32,
+        rx_fill_frames: u32,
+        pinned_frames: u32,
+        best_effort_pinned_frames: u32,
+    ) -> Self {
         Self {
             slot: Cell::new(slot),
             rx_fill_frames: Cell::new(rx_fill_frames),
             pinned_frames: Cell::new(pinned_frames),
+            best_effort_pinned_frames: Cell::new(best_effort_pinned_frames),
         }
     }
 }
@@ -78,6 +89,7 @@ impl CosFillFrameLedger {
             entry.slot.set(slot);
             entry.rx_fill_frames.set(cap);
             entry.pinned_frames.set(0);
+            entry.best_effort_pinned_frames.set(0);
             self.len.set((n + 1) as u8);
             return;
         }
@@ -88,26 +100,52 @@ impl CosFillFrameLedger {
     /// pinned_frames)` for `slot`. If `slot` was not pre-registered (or was
     /// lazily inserted by `inc_pinned` with the `0` unset-capacity sentinel),
     /// populates `fallback_rx_fill_frames.max(1)`.
+    #[cfg(test)]
     #[inline]
     pub(in crate::afxdp) fn ensure_slot_state(
         &self,
         slot: u32,
         fallback_rx_fill_frames: u32,
     ) -> (u32, u32) {
-        let (cap, pinned, _) =
-            self.ensure_slot_state_with_handle(slot, fallback_rx_fill_frames);
+        let (cap, pinned, _, _) =
+            self.ensure_slot_state_full(slot, fallback_rx_fill_frames);
         (cap, pinned)
+    }
+
+    /// #20095: Hot-path lookup returning `(rx_fill_frames, total_pinned,
+    /// best_effort_pinned)` for `slot` with zero extra scans.
+    #[inline]
+    pub(in crate::afxdp) fn ensure_slot_state_with_be(
+        &self,
+        slot: u32,
+        fallback_rx_fill_frames: u32,
+    ) -> (u32, u32, u32) {
+        let (cap, pinned, be_pinned, _) =
+            self.ensure_slot_state_full(slot, fallback_rx_fill_frames);
+        (cap, pinned, be_pinned)
     }
 
     /// Fused lookup returning `(rx_fill_frames, pinned_frames, inline_handle)`
     /// and priming `last_idx` so the immediately following `inc_pinned(slot)`
     /// (or `inc_pinned_with_handle`) avoids a duplicate linear scan.
+    #[cfg(test)]
     #[inline]
     pub(in crate::afxdp) fn ensure_slot_state_with_handle(
         &self,
         slot: u32,
         fallback_rx_fill_frames: u32,
     ) -> (u32, u32, Option<u8>) {
+        let (cap, pinned, _, handle) =
+            self.ensure_slot_state_full(slot, fallback_rx_fill_frames);
+        (cap, pinned, handle)
+    }
+
+    #[inline]
+    fn ensure_slot_state_full(
+        &self,
+        slot: u32,
+        fallback_rx_fill_frames: u32,
+    ) -> (u32, u32, u32, Option<u8>) {
         let n = usize::from(self.len.get());
         let hint = usize::from(self.last_idx.get());
         if hint < n {
@@ -118,7 +156,12 @@ impl CosFillFrameLedger {
                     cap = fallback_rx_fill_frames.max(1);
                     entry.rx_fill_frames.set(cap);
                 }
-                return (cap, entry.pinned_frames.get(), Some(hint as u8));
+                return (
+                    cap,
+                    entry.pinned_frames.get(),
+                    entry.best_effort_pinned_frames.get(),
+                    Some(hint as u8),
+                );
             }
         }
         for (idx, entry) in self.inline[..n].iter().enumerate() {
@@ -129,7 +172,12 @@ impl CosFillFrameLedger {
                     cap = fallback_rx_fill_frames.max(1);
                     entry.rx_fill_frames.set(cap);
                 }
-                return (cap, entry.pinned_frames.get(), Some(idx as u8));
+                return (
+                    cap,
+                    entry.pinned_frames.get(),
+                    entry.best_effort_pinned_frames.get(),
+                    Some(idx as u8),
+                );
             }
         }
         self.ensure_slot_state_cold(slot, fallback_rx_fill_frames.max(1))
@@ -156,8 +204,16 @@ impl CosFillFrameLedger {
     }
 
     /// Record one `FillOnSlot(slot)` frame entering a CoS queue.
+    #[cfg(test)]
     #[inline]
     pub(in crate::afxdp) fn inc_pinned(&self, slot: u32) {
+        self.inc_pinned_classified(slot, false);
+    }
+
+    /// #20095: Record one `FillOnSlot(slot)` frame entering a CoS queue,
+    /// tracking best-effort occupancy separately from guaranteed/exact classes.
+    #[inline]
+    pub(in crate::afxdp) fn inc_pinned_classified(&self, slot: u32, is_best_effort: bool) {
         let n = usize::from(self.len.get());
         let hint = usize::from(self.last_idx.get());
         if hint < n {
@@ -166,6 +222,11 @@ impl CosFillFrameLedger {
                 entry
                     .pinned_frames
                     .set(entry.pinned_frames.get().saturating_add(1));
+                if is_best_effort {
+                    entry
+                        .best_effort_pinned_frames
+                        .set(entry.best_effort_pinned_frames.get().saturating_add(1));
+                }
                 return;
             }
         }
@@ -175,16 +236,28 @@ impl CosFillFrameLedger {
                 entry
                     .pinned_frames
                     .set(entry.pinned_frames.get().saturating_add(1));
+                if is_best_effort {
+                    entry
+                        .best_effort_pinned_frames
+                        .set(entry.best_effort_pinned_frames.get().saturating_add(1));
+                }
                 return;
             }
         }
-        self.inc_pinned_cold(slot);
+        self.inc_pinned_cold(slot, is_best_effort);
     }
 
     /// Record one `FillOnSlot(slot)` frame leaving a CoS queue (dequeue,
     /// settle, drop, demote, reset, or runtime drop).
+    #[cfg(test)]
     #[inline]
     pub(in crate::afxdp) fn dec_pinned(&self, slot: u32) {
+        self.dec_pinned_classified(slot, false);
+    }
+
+    /// #20095: Record one `FillOnSlot(slot)` frame leaving a CoS queue.
+    #[inline]
+    pub(in crate::afxdp) fn dec_pinned_classified(&self, slot: u32, is_best_effort: bool) {
         let n = usize::from(self.len.get());
         let hint = usize::from(self.last_idx.get());
         if hint < n {
@@ -196,6 +269,16 @@ impl CosFillFrameLedger {
                     "CosFillFrameLedger::dec_pinned underflow for slot {slot}"
                 );
                 entry.pinned_frames.set(prev.saturating_sub(1));
+                if is_best_effort {
+                    let prev_be = entry.best_effort_pinned_frames.get();
+                    debug_assert!(
+                        prev_be > 0,
+                        "CosFillFrameLedger::dec_pinned best-effort underflow for slot {slot}"
+                    );
+                    entry
+                        .best_effort_pinned_frames
+                        .set(prev_be.saturating_sub(1));
+                }
                 return;
             }
         }
@@ -208,10 +291,20 @@ impl CosFillFrameLedger {
                     "CosFillFrameLedger::dec_pinned underflow for slot {slot}"
                 );
                 entry.pinned_frames.set(prev.saturating_sub(1));
+                if is_best_effort {
+                    let prev_be = entry.best_effort_pinned_frames.get();
+                    debug_assert!(
+                        prev_be > 0,
+                        "CosFillFrameLedger::dec_pinned best-effort underflow for slot {slot}"
+                    );
+                    entry
+                        .best_effort_pinned_frames
+                        .set(prev_be.saturating_sub(1));
+                }
                 return;
             }
         }
-        self.dec_pinned_cold(slot);
+        self.dec_pinned_cold(slot, is_best_effort);
     }
 
     /// Current CoS-pinned RX fill frame count for `slot`.
@@ -255,7 +348,7 @@ impl CosFillFrameLedger {
             entry.rx_fill_frames.set(cap);
             return;
         }
-        overflow.push(CosFillSlotEntry::with_raw_values(slot, cap, 0));
+        overflow.push(CosFillSlotEntry::with_raw_values(slot, cap, 0, 0));
     }
 
     #[cold]
@@ -264,16 +357,17 @@ impl CosFillFrameLedger {
         &self,
         slot: u32,
         fallback_cap: u32,
-    ) -> (u32, u32, Option<u8>) {
+    ) -> (u32, u32, u32, Option<u8>) {
         let n = usize::from(self.len.get());
         if n < COS_FILL_LEDGER_INLINE_SLOTS {
             let entry = &self.inline[n];
             entry.slot.set(slot);
             entry.rx_fill_frames.set(fallback_cap);
             entry.pinned_frames.set(0);
+            entry.best_effort_pinned_frames.set(0);
             self.len.set((n + 1) as u8);
             self.last_idx.set(n as u8);
-            return (fallback_cap, 0, Some(n as u8));
+            return (fallback_cap, 0, 0, Some(n as u8));
         }
         let mut overflow = self.overflow.borrow_mut();
         if let Some(entry) = overflow.iter().find(|entry| entry.slot.get() == slot) {
@@ -282,24 +376,31 @@ impl CosFillFrameLedger {
                 cap = fallback_cap;
                 entry.rx_fill_frames.set(cap);
             }
-            return (cap, entry.pinned_frames.get(), None);
+            return (
+                cap,
+                entry.pinned_frames.get(),
+                entry.best_effort_pinned_frames.get(),
+                None,
+            );
         }
-        overflow.push(CosFillSlotEntry::with_raw_values(slot, fallback_cap, 0));
-        (fallback_cap, 0, None)
+        overflow.push(CosFillSlotEntry::with_raw_values(slot, fallback_cap, 0, 0));
+        (fallback_cap, 0, 0, None)
     }
 
     #[cold]
     #[inline(never)]
-    fn inc_pinned_cold(&self, slot: u32) {
+    fn inc_pinned_cold(&self, slot: u32, is_best_effort: bool) {
         // Store `0` as the "unset capacity" sentinel so a subsequent
         // `ensure_slot_state` fills in the real fallback `rx_fill_frames`
         // rather than pinning capacity at `1`.
+        let be_init = u32::from(is_best_effort);
         let n = usize::from(self.len.get());
         if n < COS_FILL_LEDGER_INLINE_SLOTS {
             let entry = &self.inline[n];
             entry.slot.set(slot);
             entry.rx_fill_frames.set(0);
             entry.pinned_frames.set(1);
+            entry.best_effort_pinned_frames.set(be_init);
             self.len.set((n + 1) as u8);
             return;
         }
@@ -308,14 +409,19 @@ impl CosFillFrameLedger {
             entry
                 .pinned_frames
                 .set(entry.pinned_frames.get().saturating_add(1));
+            if is_best_effort {
+                entry
+                    .best_effort_pinned_frames
+                    .set(entry.best_effort_pinned_frames.get().saturating_add(1));
+            }
             return;
         }
-        overflow.push(CosFillSlotEntry::with_raw_values(slot, 0, 1));
+        overflow.push(CosFillSlotEntry::with_raw_values(slot, 0, 1, be_init));
     }
 
     #[cold]
     #[inline(never)]
-    fn dec_pinned_cold(&self, slot: u32) {
+    fn dec_pinned_cold(&self, slot: u32, is_best_effort: bool) {
         let overflow = self.overflow.borrow();
         if let Some(entry) = overflow.iter().find(|entry| entry.slot.get() == slot) {
             let prev = entry.pinned_frames.get();
@@ -324,6 +430,16 @@ impl CosFillFrameLedger {
                 "CosFillFrameLedger::dec_pinned underflow for overflow slot {slot}"
             );
             entry.pinned_frames.set(prev.saturating_sub(1));
+            if is_best_effort {
+                let prev_be = entry.best_effort_pinned_frames.get();
+                debug_assert!(
+                    prev_be > 0,
+                    "CosFillFrameLedger::dec_pinned best-effort underflow for overflow slot {slot}"
+                );
+                entry
+                    .best_effort_pinned_frames
+                    .set(prev_be.saturating_sub(1));
+            }
             return;
         }
         debug_assert!(

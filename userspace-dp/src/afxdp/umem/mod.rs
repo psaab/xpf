@@ -110,6 +110,11 @@ impl WorkerUmem {
         &self.inner.area
     }
 
+    #[cfg(test)]
+    pub(super) fn area_mut(&mut self) -> Option<&mut MmapArea> {
+        Rc::get_mut(&mut self.inner).map(|inner| &mut inner.area)
+    }
+
     pub(super) fn umem(&self) -> std::cell::Ref<'_, Umem> {
         self.inner.umem.borrow()
     }

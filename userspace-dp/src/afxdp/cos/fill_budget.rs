@@ -150,6 +150,7 @@ pub(in crate::afxdp) const fn cos_fill_frame_admission_exceeded(
 /// `strict-high` (`priority == 0`) ignores low-priority shared-pool occupancy
 /// so best-effort congestion cannot falsely ECN-mark quiet control traffic.
 /// Caller checks drop flags first so doomed fill-frame drops are never marked.
+#[cfg(test)]
 #[inline]
 pub(in crate::afxdp) const fn cos_fill_frame_ecn_pressure(
     rx_fill_frames: u32,
@@ -170,8 +171,128 @@ pub(in crate::afxdp) const fn cos_fill_frame_ecn_pressure(
     slot_pinned_fill_frames >= shared_ecn
 }
 
+/// #20095: Returns `true` for best-effort (non-`strict-high`, non-guaranteed,
+/// non-exact) queues that share the lower best-effort sub-cap so their backlog
+/// cannot starve guaranteed/exact classes down to the 16-frame quiet headroom.
+#[inline]
+pub(in crate::afxdp) const fn cos_fill_frame_queue_is_best_effort(
+    queue_priority: u8,
+    guarantee_enabled: bool,
+    exact: bool,
+) -> bool {
+    queue_priority != COS_FILL_FRAME_STRICT_HIGH_PRIORITY && !guarantee_enabled && !exact
+}
+
+/// #20095: Aggregate fill-frame cap for backlogged best-effort queues on one
+/// ingress slot (`min(queue_cap, slot_shared_limit)`; 512 frames at ring=1024).
+/// A single uncontended best-effort queue still reaches its full `queue_cap`,
+/// while any number of flooded best-effort queues leave `slot_shared_limit -
+/// best_effort_quiet_ceiling` (320 frames at ring=1024) exclusively reserved
+/// for guaranteed/exact classes.
+#[inline]
+pub(in crate::afxdp) const fn cos_fill_frame_best_effort_slot_cap(rx_fill_frames: u32) -> u32 {
+    let qcap = cos_fill_frame_queue_cap(rx_fill_frames);
+    let shared = cos_fill_frame_slot_shared_limit(rx_fill_frames);
+    if qcap < shared { qcap } else { shared }
+}
+
+/// #20095: Aggregate fill-frame ceiling reachable by quiet best-effort queues
+/// (`best_effort_slot_cap + quiet_headroom`, clamped to `non_strict_high_ceiling`;
+/// 576 frames at ring=1024).
+#[inline]
+pub(in crate::afxdp) const fn cos_fill_frame_best_effort_quiet_ceiling(
+    rx_fill_frames: u32,
+) -> u32 {
+    let non_sh = cos_fill_frame_non_strict_high_ceiling(rx_fill_frames);
+    let shared = cos_fill_frame_slot_shared_limit(rx_fill_frames);
+    let quiet = non_sh.saturating_sub(shared);
+    let cap = cos_fill_frame_best_effort_slot_cap(rx_fill_frames).saturating_add(quiet);
+    if cap < non_sh { cap } else { non_sh }
+}
+
+/// #20095: Guarantee-aware UMEM fill-frame admission predicate.
+///
+/// Enforces every `#19311` per-queue, `strict-high`-reserve, and slot-budget
+/// ceiling, and additionally caps aggregate best-effort occupancy
+/// (`slot_best_effort_pinned`) at `best_effort_slot_cap` /
+/// `best_effort_quiet_ceiling` so best-effort backlog cannot crowd out
+/// guaranteed/exact (`guarantee_enabled || exact`) classes.
+#[inline]
+pub(in crate::afxdp) const fn cos_fill_frame_admission_exceeded_for_class(
+    rx_fill_frames: u32,
+    queue_priority: u8,
+    guarantee_enabled: bool,
+    exact: bool,
+    queue_pinned_fill_frames: u32,
+    slot_pinned_fill_frames: u32,
+    slot_best_effort_pinned: u32,
+) -> bool {
+    if cos_fill_frame_admission_exceeded(
+        rx_fill_frames,
+        queue_priority,
+        queue_pinned_fill_frames,
+        slot_pinned_fill_frames,
+    ) {
+        return true;
+    }
+    if cos_fill_frame_queue_is_best_effort(queue_priority, guarantee_enabled, exact) {
+        let be_limit = if queue_pinned_fill_frames < cos_fill_frame_queue_headroom_min(rx_fill_frames)
+        {
+            cos_fill_frame_best_effort_quiet_ceiling(rx_fill_frames)
+        } else {
+            cos_fill_frame_best_effort_slot_cap(rx_fill_frames)
+        };
+        if slot_best_effort_pinned >= be_limit {
+            return true;
+        }
+    }
+    false
+}
+
+/// #20095: Guarantee-aware fill-frame ECN pressure predicate.
+///
+/// - Own-queue pressure (`queue_pinned >= queue_cap * 2 / 3`) applies to all classes.
+/// - `strict-high` ignores shared occupancy.
+/// - Guaranteed/exact queues ignore best-effort occupancy (`slot_pinned -
+///   slot_best_effort_pinned`), so best-effort backlog never falsely CE-marks
+///   quiet guaranteed/exact ECT traffic while multi-queue guaranteed saturation
+///   still gets ECN backoff before `slot_shared_limit`.
+/// - Best-effort queues react to both `slot_pinned >= shared_ecn` and
+///   `slot_best_effort_pinned >= best_effort_slot_cap * 2 / 3`.
+#[inline]
+pub(in crate::afxdp) const fn cos_fill_frame_ecn_pressure_for_class(
+    rx_fill_frames: u32,
+    queue_priority: u8,
+    guarantee_enabled: bool,
+    exact: bool,
+    queue_pinned_fill_frames: u32,
+    slot_pinned_fill_frames: u32,
+    slot_best_effort_pinned: u32,
+) -> bool {
+    let queue_ecn = (cos_fill_frame_queue_cap(rx_fill_frames) * 2) / 3;
+    let queue_ecn = if queue_ecn > 0 { queue_ecn } else { 1 };
+    if queue_pinned_fill_frames >= queue_ecn {
+        return true;
+    }
+    if queue_priority == COS_FILL_FRAME_STRICT_HIGH_PRIORITY {
+        return false;
+    }
+    let shared_ecn = (cos_fill_frame_slot_shared_limit(rx_fill_frames) * 2) / 3;
+    let shared_ecn = if shared_ecn > 0 { shared_ecn } else { 1 };
+    if cos_fill_frame_queue_is_best_effort(queue_priority, guarantee_enabled, exact) {
+        let be_ecn = (cos_fill_frame_best_effort_slot_cap(rx_fill_frames) * 2) / 3;
+        let be_ecn = if be_ecn > 0 { be_ecn } else { 1 };
+        slot_pinned_fill_frames >= shared_ecn || slot_best_effort_pinned >= be_ecn
+    } else {
+        let guaranteed_pinned = slot_pinned_fill_frames.saturating_sub(slot_best_effort_pinned);
+        guaranteed_pinned >= shared_ecn
+    }
+}
+
 // Compile-time pins for default ring=1024 (rx_fill_frames=2048) and tiny pools.
 const _: () = assert!(cos_fill_frame_queue_cap(2048) == 512);
+const _: () = assert!(cos_fill_frame_best_effort_slot_cap(2048) == 512);
+const _: () = assert!(cos_fill_frame_best_effort_quiet_ceiling(2048) == 576);
 const _: () = assert!(cos_fill_frame_slot_shared_limit(2048) == 896);
 const _: () = assert!(cos_fill_frame_non_strict_high_ceiling(2048) == 960);
 const _: () = assert!(cos_fill_frame_strict_high_reserve(2048) == 64);

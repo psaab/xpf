@@ -2620,21 +2620,27 @@ fn enqueue_cos_item_on_resolved_queue(
     };
     let (fill_frame_exceeded, fill_frame_ecn_pressure) =
         if let Some(fill_slot) = cos_item_fill_slot(&item) {
-            let (slot_rx_fill_frames, slot_pinned) = umem_ref
+            let (slot_rx_fill_frames, slot_pinned, slot_be_pinned) = umem_ref
                 .fill_ledger_ref()
-                .ensure_slot_state(fill_slot, fallback_rx_fill_frames);
-            let exceeded = cos_fill_frame_admission_exceeded(
+                .ensure_slot_state_with_be(fill_slot, fallback_rx_fill_frames);
+            let exceeded = cos_fill_frame_admission_exceeded_for_class(
                 slot_rx_fill_frames,
                 queue.config.priority,
+                queue.config.guarantee_enabled,
+                queue.config.exact,
                 queue.hot.pinned_fill_frames,
                 slot_pinned,
+                slot_be_pinned,
             );
             let ecn_pressure = !exceeded
-                && cos_fill_frame_ecn_pressure(
+                && cos_fill_frame_ecn_pressure_for_class(
                     slot_rx_fill_frames,
                     queue.config.priority,
+                    queue.config.guarantee_enabled,
+                    queue.config.exact,
                     queue.hot.pinned_fill_frames,
                     slot_pinned,
+                    slot_be_pinned,
                 );
             (exceeded, ecn_pressure)
         } else {
@@ -2963,3 +2969,7 @@ mod cos_synthetic_qid_19310_tests;
 #[cfg(test)]
 #[path = "cos_umem_frame_admission_19311_tests.rs"]
 mod cos_umem_frame_admission_19311_tests;
+
+#[cfg(test)]
+#[path = "cos_fill_budget_isolation_20095_tests.rs"]
+mod cos_fill_budget_isolation_20095_tests;
