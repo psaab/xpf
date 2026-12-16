@@ -772,7 +772,7 @@ func (m *Manager) ApplyWithPreserved(interfaces []InterfaceConfig, preserved map
 	// VLAN sub-interfaces (wan0.50) only get .network files.
 	expected := make(map[string]bool)
 	for _, ifc := range interfaces {
-		if ifc.MACAddress != "" && !ifc.Unmanaged {
+		if ifc.MACAddress != "" && !ifc.Unmanaged && !ifc.IsBridge {
 			expected[filePrefix+ifc.Name+".link"] = true
 		}
 		if ifc.IsBond || ifc.IsBridge {
@@ -899,7 +899,7 @@ func (m *Manager) ApplyWithPreserved(interfaces []InterfaceConfig, preserved map
 		// Skip unmanaged interfaces — the daemon's linksetup handles their
 		// naming at startup. Writing .link files for unmanaged interfaces would
 		// override the FPC-aware naming (e.g. ge-7-0-X on node1).
-		if ifc.MACAddress != "" && !ifc.Unmanaged {
+		if ifc.MACAddress != "" && !ifc.Unmanaged && !ifc.IsBridge {
 			linkPath := filepath.Join(m.networkDir, filePrefix+ifc.Name+".link")
 			write(ifc.Name, linkPath, m.generateLink(ifc))
 		}
@@ -1433,7 +1433,12 @@ func unitTokenError(field, value string) error {
 // token. pkg/routing owns the actual VRF device via netlink; do not validate
 // this marker as a systemd VRF= value.
 func renderedUnitTokenError(ifc InterfaceConfig) error {
-	if ifc.MACAddress != "" && !ifc.Unmanaged {
+	if ifc.IsBridge && ifc.MACAddress != "" {
+		if err := unitTokenError("MACAddress", ifc.MACAddress); err != nil {
+			return err
+		}
+	}
+	if ifc.MACAddress != "" && !ifc.Unmanaged && !ifc.IsBridge {
 		if ifc.OriginalName == "" {
 			if err := unitTokenError("MACAddress", ifc.MACAddress); err != nil {
 				return err
@@ -1551,6 +1556,9 @@ func (m *Manager) generateBridgeNetdev(ifc InterfaceConfig) string {
 	b.WriteString("[NetDev]\n")
 	fmt.Fprintf(&b, "Name=%s\n", ifc.Name)
 	b.WriteString("Kind=bridge\n")
+	if ifc.MACAddress != "" {
+		fmt.Fprintf(&b, "MACAddress=%s\n", ifc.MACAddress)
+	}
 	if ifc.Description != "" {
 		fmt.Fprintf(&b, "Description=%s\n", sanitizeUnitValue(ifc.Description))
 	}

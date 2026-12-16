@@ -15,13 +15,7 @@ import (
 const virtualIRBIfindexBase = 60000
 
 func deriveBVIMAC19575(bdName string, bdOrdinal int) string {
-	var h uint32 = 0x811c9dc5
-	for i := 0; i < len(bdName); i++ {
-		h ^= uint32(bdName[i])
-		h *= 0x01000193
-	}
-	id := uint16(bdOrdinal + 1)
-	return fmt.Sprintf("02:bf:bd:%02x:%02x:%02x", byte(id>>8), byte(id&0xff), byte(h&0xff))
+	return config.DeriveBridgeDomainBVIMAC(bdName, bdOrdinal)
 }
 
 func virtualIRBIfindex19575(irbName string, bdOrdinal int) int {

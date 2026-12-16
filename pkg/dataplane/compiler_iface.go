@@ -399,8 +399,18 @@ func isConfiguredVLANSubInterface(name string, cfg *config.Config) bool {
 			continue
 		}
 		for _, unit := range effective.Units {
-			if unit != nil && unit.VlanID == vid {
+			if unit == nil {
+				continue
+			}
+			if unit.VlanID == vid {
 				return true
+			}
+			if !unit.Disable && unit.FamilyBridge && unit.BridgeMode != "access" {
+				for _, mvid := range unit.BridgeVLANMembers {
+					if mvid == vid {
+						return true
+					}
+				}
 			}
 		}
 	}
@@ -1022,19 +1032,13 @@ type bridgeMemberVLAN struct {
 	bridge    string
 }
 
-// bridgeDomainMemberVLANs enumerates the explicit bridge-domain members
-// that resolve to a configured tagged VLAN unit, using the same identity
-// rules buildBridgeDomainModels uses for BridgeMaster (explicit member
-// only, VID owned by exactly that domain, tagging enabled, unit present).
-// The list is sorted by subName so creation order is deterministic
-// despite Go map/range order over interfaces and domains.
-func bridgeDomainMemberVLANs(cfg *config.Config) []bridgeMemberVLAN {
-	if cfg == nil {
-		return nil
-	}
+// bridgeDomainVIDOwners maps each configured bridge-domain VLAN ID to its
+// owning bridge domain name, marking any VID claimed by multiple domains as
+// ambiguous.
+func bridgeDomainVIDOwners(bds []*config.BridgeDomainConfig) (map[int]string, map[int]bool) {
 	vidDomain := make(map[int]string)
 	ambiguousVID := make(map[int]bool)
-	for _, bd := range cfg.BridgeDomains {
+	for _, bd := range bds {
 		if bd == nil {
 			continue
 		}
@@ -1046,6 +1050,20 @@ func bridgeDomainMemberVLANs(cfg *config.Config) []bridgeMemberVLAN {
 			}
 		}
 	}
+	return vidDomain, ambiguousVID
+}
+
+// bridgeDomainMemberVLANs enumerates the explicit bridge-domain members
+// that resolve to a configured tagged VLAN unit, using the same identity
+// rules buildBridgeDomainModels uses for BridgeMaster (explicit member
+// only, VID owned by exactly that domain, tagging enabled, unit present).
+// The list is sorted by subName so creation order is deterministic
+// despite Go map/range order over interfaces and domains.
+func bridgeDomainMemberVLANs(cfg *config.Config) []bridgeMemberVLAN {
+	if cfg == nil {
+		return nil
+	}
+	vidDomain, ambiguousVID := bridgeDomainVIDOwners(cfg.BridgeDomains)
 	rethToPhysical := cfg.RethToPhysical()
 	bySub := make(map[string]bridgeMemberVLAN)
 	for _, bd := range cfg.BridgeDomains {
@@ -1101,6 +1119,74 @@ func bridgeDomainMemberVLANs(cfg *config.Config) []bridgeMemberVLAN {
 				subName:   subName,
 				memberRef: raw,
 				bridge:    bridgeName,
+			}
+		}
+	}
+	// #20005: also collect enabled `family bridge` VLAN-member units whose
+	// BridgeVLANMembers map unambiguously to a bridge domain so br-<bd> has
+	// real enslaved RETH/member ports for failover GARP/NA transmission.
+	ifNames := make([]string, 0, len(cfg.Interfaces.Interfaces))
+	for name := range cfg.Interfaces.Interfaces {
+		ifNames = append(ifNames, name)
+	}
+	sort.Strings(ifNames)
+	for _, ifName := range ifNames {
+		ifc := cfg.Interfaces.Interfaces[ifName]
+		if ifc == nil || ifc.Disable {
+			continue
+		}
+		effective := ifc
+		effectiveName := ifName
+		memberBase := ifName
+		if ifc.RedundantParent != "" {
+			if localPhys, ok := rethToPhysical[ifc.RedundantParent]; ok && localPhys != ifName {
+				continue // remote cluster node's RETH physical member
+			}
+			if parent := cfg.Interfaces.Interfaces[ifc.RedundantParent]; parent != nil {
+				if parent.Disable {
+					continue
+				}
+				effective = parent
+				effectiveName = ifc.RedundantParent
+			}
+		} else if physical, ok := rethToPhysical[ifName]; ok {
+			memberBase = physical
+		}
+		if !effective.TaggingEnabled() {
+			continue
+		}
+		unitNums := make([]int, 0, len(effective.Units))
+		for n := range effective.Units {
+			unitNums = append(unitNums, n)
+		}
+		sort.Ints(unitNums)
+		physName := config.LinuxIfName(memberBase)
+		for _, uNum := range unitNums {
+			u := effective.Units[uNum]
+			if u == nil || u.Disable || !u.FamilyBridge || u.BridgeMode == "access" || len(u.BridgeVLANMembers) == 0 {
+				continue
+			}
+			for _, vid := range u.BridgeVLANMembers {
+				if vid < 1 || vid > 4094 || ambiguousVID[vid] {
+					continue
+				}
+				bdName, ok := vidDomain[vid]
+				if !ok {
+					continue
+				}
+				subName := fmt.Sprintf("%s.%d", physName, vid)
+				if _, dup := bySub[subName]; dup {
+					continue
+				}
+				bySub[subName] = bridgeMemberVLAN{
+					physName:  physName,
+					cfgName:   effectiveName,
+					unitNum:   uNum,
+					vlanID:    vid,
+					subName:   subName,
+					memberRef: fmt.Sprintf("%s.%d", effectiveName, uNum),
+					bridge:    "br-" + bdName,
+				}
 			}
 		}
 	}
@@ -2297,75 +2383,16 @@ func buildFabricBondModels(cfg *config.Config, result *CompileResult, seen map[s
 }
 
 // buildBridgeDomainModels emits bridge .netdev/.network entries for each bridge
-// domain and sets BridgeMaster only on its explicitly configured VLAN members.
+// domain and sets BridgeMaster on its configured bridge-domain members (both
+// explicit bd.Members and `family bridge` VLAN/access members, #11387/#20005).
 func buildBridgeDomainModels(cfg *config.Config, result *CompileResult, seen map[string]bool) {
-	// Bridge domains: generate bridge .netdev + .network entries and set
-	// BridgeMaster on the exact (Linux interface, VID) member pairs. VID alone
-	// is not an identity: a different trunk's same-numbered unit must never be
-	// implicitly attached (#11387). Tolerant compilation can retain ambiguous
-	// legacy configs; quarantine every VID shared by different domains there.
-	vidDomain := make(map[int]string)
-	ambiguousVID := make(map[int]bool)
-	for _, bd := range cfg.BridgeDomains {
-		if bd == nil {
-			continue
-		}
-		for _, vid := range bd.VlanIDs {
-			if owner, ok := vidDomain[vid]; ok && owner != bd.Name {
-				ambiguousVID[vid] = true
-			} else {
-				vidDomain[vid] = bd.Name
-			}
-		}
-	}
-	rethToPhysical := cfg.RethToPhysical()
 	memberToBridge := make(map[string]string)
-	for _, bd := range cfg.BridgeDomains {
-		if bd == nil {
-			continue
-		}
-		bridgeName := "br-" + bd.Name
-		for _, raw := range bd.Members {
-			ref := cfg.SplitInterfaceUnitRef(raw)
-			if !ref.HasUnit {
-				continue
-			}
-			unitNumber, _, err := config.CanonicalLogicalUnit(ref.UnitTok)
-			if err != nil {
-				continue
-			}
-			ifc := cfg.Interfaces.Interfaces[ref.Base]
-			if ifc == nil {
-				continue
-			}
-			effective := ifc
-			memberBase := ref.Base
-			if ifc.RedundantParent != "" {
-				if parent := cfg.Interfaces.Interfaces[ifc.RedundantParent]; parent != nil {
-					effective = parent
-				}
-			} else if physical, ok := rethToPhysical[ref.Base]; ok {
-				// Networkd emits RETH VLAN subinterfaces under the local
-				// physical member's Linux name.
-				memberBase = physical
-			}
-			if !effective.TaggingEnabled() {
-				continue
-			}
-			unit := effective.Units[unitNumber]
-			if unit == nil {
-				continue
-			}
-			vid := unit.VlanID
-			if vid < 1 || vid > 4094 || ambiguousVID[vid] || vidDomain[vid] != bd.Name {
-				continue
-			}
-			memberName := fmt.Sprintf("%s.%d", config.LinuxIfName(memberBase), vid)
-			memberToBridge[memberName] = bridgeName
-		}
+	for _, m := range bridgeDomainMemberVLANs(cfg) {
+		memberToBridge[m.subName] = m.bridge
 	}
+	accessMemberToBridge := bridgeDomainAccessMembers(cfg)
 
-	for _, bd := range cfg.BridgeDomains {
+	for bdIdx, bd := range cfg.BridgeDomains {
 		if bd == nil {
 			continue
 		}
@@ -2411,8 +2438,17 @@ func buildBridgeDomainModels(cfg *config.Config, result *CompileResult, seen map
 			}
 		}
 
+		// #20005: stamp the shared deterministic BVI MAC (matching userspace-dp's
+		// BridgeDomainSnapshot.BviMAC) onto br-<bd> so failover GARP/NA frames
+		// never advertise a random per-node kernel bridge MAC.
+		var bridgeMAC string
+		if bd.RoutingInterface != "" || bd.BviMAC != "" {
+			bridgeMAC = config.BridgeDomainEffectiveBVIMAC(bd, bdIdx)
+		}
+
 		result.ManagedInterfaces = append(result.ManagedInterfaces, networkd.InterfaceConfig{
 			Name:               bridgeName,
+			MACAddress:         bridgeMAC,
 			IsBridge:           true,
 			Addresses:          addrs,
 			PrimaryAddress:     primaryAddr,
@@ -2427,10 +2463,14 @@ func buildBridgeDomainModels(cfg *config.Config, result *CompileResult, seen map
 		})
 	}
 
-	// Attach only explicitly named, configured VLAN netdevs. Passing non-IP
+	// Attach configured bridge-domain VLAN/access member netdevs. Passing non-IP
 	// frames to the kernel remains necessary for ARP/LLDP; this allowlist is
-	// what bounds the kernel bridge's L2 flood domain.
+	// what bounds the kernel bridge's L2 flood domain (#11387/#20005).
 	for i, mi := range result.ManagedInterfaces {
+		if bridge, ok := accessMemberToBridge[mi.Name]; ok {
+			result.ManagedInterfaces[i].BridgeMaster = bridge
+			continue
+		}
 		if !isConfiguredVLANSubInterface(mi.Name, cfg) {
 			continue
 		}
@@ -2438,7 +2478,55 @@ func buildBridgeDomainModels(cfg *config.Config, result *CompileResult, seen map
 			result.ManagedInterfaces[i].BridgeMaster = bridge
 		}
 	}
+}
 
+// bridgeDomainAccessMembers maps untagged `family bridge` access-mode member
+// Linux netdevs to their unambiguous owning "br-<bd>" bridge (#20005).
+func bridgeDomainAccessMembers(cfg *config.Config) map[string]string {
+	if cfg == nil || len(cfg.BridgeDomains) == 0 || cfg.Interfaces.Interfaces == nil {
+		return nil
+	}
+	vidDomain, ambiguousVID := bridgeDomainVIDOwners(cfg.BridgeDomains)
+	rethToPhysical := cfg.RethToPhysical()
+	out := make(map[string]string)
+	for ifName, ifc := range cfg.Interfaces.Interfaces {
+		if ifc == nil || ifc.Disable {
+			continue
+		}
+		effective := ifc
+		memberBase := ifName
+		if ifc.RedundantParent != "" {
+			if localPhys, ok := rethToPhysical[ifc.RedundantParent]; ok && localPhys != ifName {
+				continue
+			}
+			if parent := cfg.Interfaces.Interfaces[ifc.RedundantParent]; parent != nil {
+				if parent.Disable {
+					continue
+				}
+				effective = parent
+			}
+		} else if physical, ok := rethToPhysical[ifName]; ok {
+			memberBase = physical
+		}
+		if effective.TaggingEnabled() {
+			continue
+		}
+		for _, u := range effective.Units {
+			if u == nil || u.Disable || !u.FamilyBridge || u.BridgeMode != "access" {
+				continue
+			}
+			for _, vid := range u.BridgeVLANMembers {
+				if vid < 1 || vid > 4094 || ambiguousVID[vid] {
+					continue
+				}
+				if bdName, ok := vidDomain[vid]; ok {
+					out[config.LinuxIfName(memberBase)] = "br-" + bdName
+					break
+				}
+			}
+		}
+	}
+	return out
 }
 
 // fillRoutingInstanceVRFNames fills an empty networkd VRFName for every

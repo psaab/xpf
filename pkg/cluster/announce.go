@@ -63,22 +63,25 @@ func EffectiveAnnounceBurstCount(configured int) (count int, clamped bool) {
 }
 
 // AnnounceTargets builds the FULL ordered target set for rgID in cfg:
-// VIPs (via the #17140 single walk Config.RethVIPsForRG), then the
+// VIPs (via the #17140 single walk Config.RethVIPsForRG), then bridge-domain
+// IRB gateways whose RETH members belong to rgID (#20005), then the
 // per-unit router link-locals (#17049 Config.RouterLinkLocalPlacements),
 // then the proxy-ARP/NDP pool addresses (RG via Config.RefRG — the
 // #17086 SSOT behind daemon's proxyARPRedundancyGroupFor). Order is
-// deterministic: interfaces sorted, addresses in walk order, router-LL
-// in placement order, pool in configured order. Pool breadth is NOT
-// truncated here; SendAnnounceTargets enforces PoolAnnounceMaxAddresses
-// with fair-share per-family budgeting (#19475) so a parity test sees the
-// identical full set both modes would attempt.
+// deterministic: interfaces sorted, addresses in walk order, IRB gateways
+// sorted by bridge device, router-LL in placement order, pool in configured
+// order. Pool breadth is NOT truncated here; SendAnnounceTargets enforces
+// PoolAnnounceMaxAddresses with fair-share per-family budgeting (#19475) so a
+// parity test sees the identical full set both modes would attempt.
 func AnnounceTargets(cfg *config.Config, rgID int, probeDerive func(*net.IPNet) (net.IP, bool)) []AnnounceTarget {
 	if cfg == nil || rgID <= 0 {
 		return nil
 	}
 	burst, _, _ := AnnounceBurstCount(cfg, rgID)
+	rethVIPs := cfg.RethVIPsForRG(rgID)
 	var targets []AnnounceTarget
-	targets = append(targets, AnnounceTargetsFromVIPMap(cfg.RethVIPsForRG(rgID), burst, probeDerive)...)
+	targets = append(targets, AnnounceTargetsFromVIPMap(rethVIPs, burst, probeDerive)...)
+	targets = append(targets, bridgeIRBAnnounceTargetsDeduped(cfg, rgID, burst, rethVIPs)...)
 	for _, p := range cfg.RouterLinkLocalPlacements(rgID) {
 		targets = append(targets, AnnounceTarget{Iface: p.Netdev, IP: p.Addr, Kind: AnnounceRouterLL, Burst: burst})
 	}
@@ -86,16 +89,51 @@ func AnnounceTargets(cfg *config.Config, rgID int, probeDerive func(*net.IPNet) 
 	return targets
 }
 
-// NonVIPAnnounceTargets returns AnnounceTargets minus the VIP kind: the
-// set legacy VRRP mode must send from the daemon on RG activation,
-// because pkg/vrrp already announces the VIPs itself (#17052).
+// NonVIPAnnounceTargets returns AnnounceTargets minus the RETH VIP targets
+// owned by pkg/vrrp: the set legacy VRRP mode must send from the daemon on RG
+// activation (#17052/#20005), comprising bridge-domain IRB gateways over RETH
+// members (which pkg/vrrp never announces), router link-locals, and pool
+// targets.
 func NonVIPAnnounceTargets(cfg *config.Config, rgID int) []AnnounceTarget {
-	all := AnnounceTargets(cfg, rgID, nil)
-	out := all[:0]
-	for _, t := range all {
-		if t.Kind != AnnounceVIP {
-			out = append(out, t)
+	if cfg == nil || rgID <= 0 {
+		return nil
+	}
+	burst, _, _ := AnnounceBurstCount(cfg, rgID)
+	var targets []AnnounceTarget
+	targets = append(targets, bridgeIRBAnnounceTargetsDeduped(cfg, rgID, burst, cfg.RethVIPsForRG(rgID))...)
+	for _, p := range cfg.RouterLinkLocalPlacements(rgID) {
+		targets = append(targets, AnnounceTarget{Iface: p.Netdev, IP: p.Addr, Kind: AnnounceRouterLL, Burst: burst})
+	}
+	targets = append(targets, PoolAnnounceTargets(cfg, rgID)...)
+	return targets
+}
+
+// bridgeIRBAnnounceTargetsDeduped builds GARP/NA targets for bridge-domain IRB
+// gateways whose RETH members belong to rgID (#20005), skipping any (iface, IP)
+// already present in rethVIPs.
+func bridgeIRBAnnounceTargetsDeduped(cfg *config.Config, rgID, burst int, rethVIPs map[string][]string) []AnnounceTarget {
+	irbMap := cfg.BridgeIRBGatewaysForRG(rgID)
+	if len(irbMap) == 0 {
+		return nil
+	}
+	raw := AnnounceTargetsFromVIPMap(irbMap, burst, nil)
+	if len(rethVIPs) == 0 || len(raw) == 0 {
+		return raw
+	}
+	type ifaceIP struct {
+		iface string
+		ip    string
+	}
+	seen := make(map[ifaceIP]struct{})
+	for _, t := range AnnounceTargetsFromVIPMap(rethVIPs, burst, nil) {
+		seen[ifaceIP{iface: t.Iface, ip: t.IP.String()}] = struct{}{}
+	}
+	out := raw[:0]
+	for _, t := range raw {
+		if _, dup := seen[ifaceIP{iface: t.Iface, ip: t.IP.String()}]; dup {
+			continue
 		}
+		out = append(out, t)
 	}
 	return out
 }

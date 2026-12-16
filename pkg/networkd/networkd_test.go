@@ -486,6 +486,30 @@ func TestGenerateBridgeNetdev_WithMTU(t *testing.T) {
 	}
 }
 
+func TestGenerateBridgeNetdev_WithMACAddress_20005(t *testing.T) {
+	dir := t.TempDir()
+	m := &Manager{networkDir: dir}
+	ifc := InterfaceConfig{
+		Name:       "br-bd10",
+		IsBridge:   true,
+		MACAddress: "02:bf:bd:00:01:42",
+	}
+	got := m.generateBridgeNetdev(ifc)
+	if !strings.Contains(got, "Kind=bridge\n") {
+		t.Fatalf("missing Kind=bridge:\n%s", got)
+	}
+	if !strings.Contains(got, "MACAddress=02:bf:bd:00:01:42\n") {
+		t.Fatalf("missing deterministic bridge MACAddress= in [NetDev]:\n%s", got)
+	}
+	_ = m.Apply([]InterfaceConfig{ifc})
+	if _, err := os.Stat(filepath.Join(dir, filePrefix+"br-bd10.netdev")); err != nil {
+		t.Fatalf("missing br-bd10.netdev: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, filePrefix+"br-bd10.link")); !os.IsNotExist(err) {
+		t.Fatalf("bridge with MACAddress must not emit a .link file (err=%v)", err)
+	}
+}
+
 func TestGenerateNetwork_BridgeMaster(t *testing.T) {
 	m := New()
 	ifc := InterfaceConfig{

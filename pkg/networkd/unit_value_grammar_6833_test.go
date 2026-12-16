@@ -63,7 +63,7 @@ func TestNetworkdUnitInterpolationInventory_10718(t *testing.T) {
 		"Mode":             {"mode": 1},
 		"LACPTransmitRate": {"rate": 1},
 		"OriginalName":     {"spec.OriginalName": 1},
-		"MACAddress":       {"spec.MACAddress": 1},
+		"MACAddress":       {"spec.MACAddress": 1, "ifc.MACAddress": 1},
 		"BitsPerSecond":    {"speed": 1},
 		"Duplex":           {"spec.Duplex": 1},
 		"Bond":             {"ifc.BondMaster": 1},

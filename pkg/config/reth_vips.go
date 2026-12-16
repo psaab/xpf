@@ -192,3 +192,212 @@ func sortedRethIfNames(c *Config) []string {
 	sort.Strings(names)
 	return names
 }
+
+// DeriveBridgeDomainBVIMAC returns the deterministic locally-administered BVI
+// MAC address for a bridge domain at slice ordinal bdOrdinal in
+// cfg.BridgeDomains (#19575 / #20005). Both the userspace-dp L2 BVI snapshot
+// and the Linux kernel bridge netdev ("br-<bd>") share this exact derivation so
+// failover GARP/NA frames emitted from br-<bd> advertise the identical MAC
+// that userspace-dp terminates on every cluster node.
+func DeriveBridgeDomainBVIMAC(bdName string, bdOrdinal int) string {
+	var h uint32 = 0x811c9dc5
+	for i := 0; i < len(bdName); i++ {
+		h ^= uint32(bdName[i])
+		h *= 0x01000193
+	}
+	id := uint16(bdOrdinal + 1)
+	return fmt.Sprintf("02:bf:bd:%02x:%02x:%02x", byte(id>>8), byte(id&0xff), byte(h&0xff))
+}
+
+// BridgeDomainEffectiveBVIMAC returns the deterministic BVI MAC for bd at
+// bdOrdinal in cfg.BridgeDomains: bd.BviMAC if explicitly configured,
+// otherwise DeriveBridgeDomainBVIMAC(bd.Name, bdOrdinal) (#20005).
+func BridgeDomainEffectiveBVIMAC(bd *BridgeDomainConfig, bdOrdinal int) string {
+	if bd == nil || bd.Name == "" {
+		return ""
+	}
+	if bd.BviMAC != "" {
+		return bd.BviMAC
+	}
+	return DeriveBridgeDomainBVIMAC(bd.Name, bdOrdinal)
+}
+
+// BridgeIRBGatewaysByRG returns, for every positive redundancy group, the IRB
+// gateway addresses (CIDR strings) per Linux bridge device ("br-<bd>") whose
+// bridge domain contains at least one enabled member owned by that RG (#20005).
+//
+// Membership is derived from both explicit `bridge-domains <bd> interface`
+// entries and `family bridge` VLAN-member units whose VLAN intersects
+// `bd.VlanIDs`, using RethRGOwners / RefRGFromOwners so RETH units, physical
+// RETH members, and structurally owned redundant interfaces resolve through
+// the single #17086 ownership predicate. Disabled IRB interfaces/units,
+// disabled bridge members, and non-HA bridge domains contribute nothing.
+//
+// Kept separate from RethVIPsByRG because IRB gateway addresses live on the
+// bridge device managed by networkd/interface reconcile rather than being
+// added/deleted as VRRP or direct-mode RETH VIPs.
+func (c *Config) BridgeIRBGatewaysByRG() map[int]map[string][]string {
+	if c == nil || len(c.BridgeDomains) == 0 || c.Interfaces.Interfaces == nil {
+		return nil
+	}
+	rgOwners := c.RethRGOwners()
+	if len(rgOwners) == 0 {
+		return nil
+	}
+	ifNames := sortedRethIfNames(c)
+
+	var result map[int]map[string][]string
+	for _, bd := range c.BridgeDomains {
+		if bd == nil || bd.Name == "" || bd.RoutingInterface == "" {
+			continue
+		}
+		irbAddrs := c.enabledIRBUnitAddresses(bd.RoutingInterface)
+		if len(irbAddrs) == 0 {
+			continue
+		}
+		rgs := c.bridgeDomainMemberRGs(bd, rgOwners, ifNames)
+		if len(rgs) == 0 {
+			continue
+		}
+		bridgeName := "br-" + bd.Name
+		for _, rgID := range rgs {
+			if result == nil {
+				result = make(map[int]map[string][]string)
+			}
+			rgMap := result[rgID]
+			if rgMap == nil {
+				rgMap = make(map[string][]string)
+				result[rgID] = rgMap
+			}
+			rgMap[bridgeName] = append(rgMap[bridgeName], irbAddrs...)
+		}
+	}
+	for _, rgMap := range result {
+		for bridgeName, addrs := range rgMap {
+			rgMap[bridgeName] = DedupeVRRPVIPs(addrs)
+		}
+	}
+	return result
+}
+
+// BridgeIRBGatewaysForRG returns the IRB gateway addresses (CIDR strings) per
+// Linux bridge device ("br-<bd>") owned by rgID via its bridge-domain RETH
+// members (#20005).
+func (c *Config) BridgeIRBGatewaysForRG(rgID int) map[string][]string {
+	if c == nil || rgID <= 0 {
+		return nil
+	}
+	return c.BridgeIRBGatewaysByRG()[rgID]
+}
+
+func (c *Config) enabledIRBUnitAddresses(routingIface string) []string {
+	ref := c.SplitInterfaceUnitRef(routingIface)
+	if !ref.HasUnit {
+		return nil
+	}
+	unitNum, _, err := CanonicalLogicalUnit(ref.UnitTok)
+	if err != nil {
+		return nil
+	}
+	irbIfc := c.Interfaces.Interfaces[ref.Base]
+	if irbIfc == nil || irbIfc.Disable {
+		return nil
+	}
+	unit := irbIfc.Units[unitNum]
+	if unit == nil || unit.Disable || len(unit.Addresses) == 0 {
+		return nil
+	}
+	return unit.Addresses
+}
+
+func (c *Config) bridgeMemberDisabled(memberRef string) bool {
+	ref := c.SplitInterfaceUnitRef(memberRef)
+	ifc := c.Interfaces.Interfaces[ref.Base]
+	if ifc == nil {
+		return false
+	}
+	if ifc.Disable {
+		return true
+	}
+	var parent *InterfaceConfig
+	if ifc.RedundantParent != "" {
+		parent = c.Interfaces.Interfaces[ifc.RedundantParent]
+		if parent != nil && parent.Disable {
+			return true
+		}
+	}
+	if !ref.HasUnit {
+		return false
+	}
+	unitNum, _, err := CanonicalLogicalUnit(ref.UnitTok)
+	if err != nil {
+		return false
+	}
+	if u := ifc.Units[unitNum]; u != nil && u.Disable {
+		return true
+	}
+	if parent != nil {
+		if u := parent.Units[unitNum]; u != nil && u.Disable {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Config) bridgeDomainMemberRGs(bd *BridgeDomainConfig, rgOwners map[string]int, sortedIfNames []string) []int {
+	rgSet := make(map[int]struct{})
+	for _, memberRef := range bd.Members {
+		if memberRef == "" || c.bridgeMemberDisabled(memberRef) {
+			continue
+		}
+		if rg, owned := c.RefRGFromOwners(memberRef, rgOwners); owned && rg > 0 {
+			rgSet[rg] = struct{}{}
+		}
+	}
+	if len(bd.VlanIDs) > 0 {
+		bdVlans := make(map[int]bool, len(bd.VlanIDs))
+		for _, v := range bd.VlanIDs {
+			bdVlans[v] = true
+		}
+		for _, ifName := range sortedIfNames {
+			ifc := c.Interfaces.Interfaces[ifName]
+			if ifc == nil || ifc.Disable {
+				continue
+			}
+			rg, owned := c.RefRGFromOwners(ifName, rgOwners)
+			if !owned || rg <= 0 {
+				continue
+			}
+			if ifc.RedundantParent != "" {
+				if parent := c.Interfaces.Interfaces[ifc.RedundantParent]; parent != nil && parent.Disable {
+					continue
+				}
+			}
+			for _, u := range ifc.Units {
+				if u == nil || u.Disable || !u.FamilyBridge {
+					continue
+				}
+				matched := false
+				for _, vid := range u.BridgeVLANMembers {
+					if bdVlans[vid] {
+						matched = true
+						break
+					}
+				}
+				if matched {
+					rgSet[rg] = struct{}{}
+					break
+				}
+			}
+		}
+	}
+	if len(rgSet) == 0 {
+		return nil
+	}
+	rgs := make([]int, 0, len(rgSet))
+	for rg := range rgSet {
+		rgs = append(rgs, rg)
+	}
+	sort.Ints(rgs)
+	return rgs
+}
