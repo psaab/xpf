@@ -95,6 +95,8 @@ type qinqUnitStack struct {
 	invalidInner       bool     // sticky invalid inner tag / inner-range / inner VID 0
 	outerZero          bool     // outer tag had VID 0 (untagged sentinel; illegal with inner)
 	missingFlexible    bool     // stacked QinQ requires flexible-vlan-tagging on parent
+	duplicateOuter     bool     // #20121: multiple outer VLAN tag statements on one unit
+	duplicateInner     bool     // #20121: multiple inner VLAN tag statements on one unit
 }
 
 // qinqFinding records one (interface, unit) whose canonical stack carries
@@ -114,6 +116,18 @@ func (f qinqFinding) message() string {
 			"only `vlan-tags outer [0x8100.]<vid>` and `vlan-tags outer [tpid.]<vid> inner [0x8100.]<vid>` "+
 			"are supported; remove unsupported extra/invalid token(s) (#16433, #19587)",
 			f.iface, f.unit, strings.Join(f.stack.invalid, "`, `"))
+	}
+	if !f.stack.invalidInner && (f.stack.duplicateOuter || f.stack.duplicateInner) {
+		var parts []string
+		if f.stack.duplicateOuter {
+			parts = append(parts, fmt.Sprintf("outer (`%s`)", strings.Join(f.stack.outer, "`, `")))
+		}
+		if f.stack.duplicateInner {
+			parts = append(parts, fmt.Sprintf("inner (`%s`)", strings.Join(f.stack.inner, "`, `")))
+		}
+		return fmt.Sprintf("interfaces %s unit %s: duplicate VLAN tag statements for %s — "+
+			"delete the old `vlan-tags`/`vlan-id`/`inner-vlan-id` statement so only one outer and at most one inner tag remain (#20121)",
+			f.iface, f.unit, strings.Join(parts, " and "))
 	}
 	if len(f.stack.standaloneNon8021Q) > 0 && len(f.stack.inner) == 0 {
 		return fmt.Sprintf("interfaces %s unit %s: unsupported standalone non-802.1Q `vlan-tags` statement `%s` — "+
@@ -321,63 +335,81 @@ func unitVLANStack(unit *Node) qinqUnitStack {
 	return st
 }
 
-// collectQinQFromInterfacesNode records every (interface, unit) under one
-// "interfaces" hierarchy node whose canonical VLAN stack carries an
-// unsupported inner tag — or a malformed `vlan-tags` statement (#16433) —
-// into out, keyed by interface+unit so a finding present in more than one
-// node view is reported once.
-func collectQinQFromInterfacesNode(ifacesNode *Node, out map[string]qinqFinding) {
-	if ifacesNode == nil {
-		return
+// collectQinQFromInterfacesNodes records every (interface, unit) across all
+// "interfaces" hierarchy roots in one node view whose canonical VLAN stack
+// carries an unsupported inner tag, a malformed `vlan-tags` statement (#16433),
+// or duplicate outer/inner VLAN tag statements (#20121) into out, keyed by
+// interface+unit so a finding present in more than one node view is reported
+// once.
+func collectQinQFromInterfacesNodes(ifacesNodes []*Node, out map[string]qinqFinding) {
+	type ifaceAgg struct {
+		hasFlexible bool
+		unitOrder   []string
+		unitStacks  map[string]qinqUnitStack
 	}
-	for _, iface := range ifacesNode.Children {
-		ifName := iface.Name()
-		if ifName == "" {
+	ifaceOrder := make([]string, 0)
+	byIface := make(map[string]*ifaceAgg)
+	for _, ifacesNode := range ifacesNodes {
+		if ifacesNode == nil {
 			continue
 		}
-		// #14436: expand a packed instance tail so a unit packed onto
-		// the interface Keys (`ge-0/0/0 bandwidth 1g unit 0 vlan-id 10
-		// inner-vlan-id 20 ...`) is checked like its braced twin.
-		// #14436/#14683: enumerate units via interfaceUnitsOf (#17222),
-		// mirroring compileInterfaces: a packed instance tail on the
-		// interface line and the two-level hierarchical form
-		// `unit { 0 { ... } }` are both enumerated. Merging
-		// duplicate-unit statements matches the gate's prior
-		// keyed-union behaviour (and validateVLANMapAST).
-		hasFlexibleTagging := iface.FindChild("flexible-vlan-tagging") != nil
-		for _, k := range iface.Keys[1:] {
-			if k == "flexible-vlan-tagging" {
-				hasFlexibleTagging = true
-				break
-			}
-		}
-		unitOrder := make([]string, 0)
-		unitStacks := make(map[string]qinqUnitStack)
-		for _, unitInst := range interfaceUnitsOf(iface) {
-			unit := unitInst.node
-			// The packed unit form itself may carry vlan leaves on its
-			// own Keys tail; expand those into children for the stack.
-			if unitBody := packedBody(unit, refInterfaceUnit.resolve()); unitBody != nil {
-				unit = unitBody
-			}
-			st := unitVLANStack(unit)
-			prev, seen := unitStacks[unitInst.name]
-			if !seen {
-				unitOrder = append(unitOrder, unitInst.name)
-				unitStacks[unitInst.name] = st
+		for _, iface := range ifacesNode.Children {
+			ifName := iface.Name()
+			if ifName == "" {
 				continue
 			}
-			prev.outer = append(prev.outer, st.outer...)
-			prev.inner = append(prev.inner, st.inner...)
-			prev.invalid = append(prev.invalid, st.invalid...)
-			prev.standaloneNon8021Q = append(prev.standaloneNon8021Q, st.standaloneNon8021Q...)
-			prev.invalidInner = prev.invalidInner || st.invalidInner
-			prev.outerZero = prev.outerZero || st.outerZero
-			prev.missingFlexible = prev.missingFlexible || st.missingFlexible
-			unitStacks[unitInst.name] = prev
+			agg, seen := byIface[ifName]
+			if !seen {
+				agg = &ifaceAgg{unitStacks: make(map[string]qinqUnitStack)}
+				byIface[ifName] = agg
+				ifaceOrder = append(ifaceOrder, ifName)
+			}
+			if iface.FindChild("flexible-vlan-tagging") != nil {
+				agg.hasFlexible = true
+			}
+			for _, k := range iface.Keys[1:] {
+				if k == "flexible-vlan-tagging" {
+					agg.hasFlexible = true
+					break
+				}
+			}
+			for _, unitInst := range interfaceUnitsOf(iface) {
+				unit := unitInst.node
+				// The packed unit form itself may carry vlan leaves on its
+				// own Keys tail; expand those into children for the stack.
+				if unitBody := packedBody(unit, refInterfaceUnit.resolve()); unitBody != nil {
+					unit = unitBody
+				}
+				st := unitVLANStack(unit)
+				prev, useen := agg.unitStacks[unitInst.name]
+				if !useen {
+					agg.unitOrder = append(agg.unitOrder, unitInst.name)
+					agg.unitStacks[unitInst.name] = st
+					continue
+				}
+				prev.outer = append(prev.outer, st.outer...)
+				prev.inner = append(prev.inner, st.inner...)
+				prev.invalid = append(prev.invalid, st.invalid...)
+				prev.standaloneNon8021Q = append(prev.standaloneNon8021Q, st.standaloneNon8021Q...)
+				prev.invalidInner = prev.invalidInner || st.invalidInner
+				prev.outerZero = prev.outerZero || st.outerZero
+				prev.missingFlexible = prev.missingFlexible || st.missingFlexible
+				prev.duplicateOuter = prev.duplicateOuter || st.duplicateOuter
+				prev.duplicateInner = prev.duplicateInner || st.duplicateInner
+				agg.unitStacks[unitInst.name] = prev
+			}
 		}
-		for _, unitName := range unitOrder {
-			st := unitStacks[unitName]
+	}
+	for _, ifName := range ifaceOrder {
+		agg := byIface[ifName]
+		for _, unitName := range agg.unitOrder {
+			st := agg.unitStacks[unitName]
+			if len(st.outer) > 1 {
+				st.duplicateOuter = true
+			}
+			if len(st.inner) > 1 {
+				st.duplicateInner = true
+			}
 			if len(st.inner) > 0 {
 				// Paired with an inner tag: non-0x8100 outer TPID is a stacked
 				// QinQ tag rather than an unsupported standalone S-tag (#19725).
@@ -385,13 +417,14 @@ func collectQinQFromInterfacesNode(ifacesNode *Node, out map[string]qinqFinding)
 			}
 			// #19587/#19725: valid 802.1ad QinQ stacks (outer 1..4094 + single inner
 			// 1..4094 under `flexible-vlan-tagging`) are supported end-to-end.
-			// Reject malformed `vlan-tags`, standalone non-0x8100 outer TPIDs,
-			// sticky invalid inner tags, inner without positive outer, or QinQ
-			// without `flexible-vlan-tagging`.
-			if len(st.inner) > 0 && !st.invalidInner && len(st.outer) > 0 && !st.outerZero && !hasFlexibleTagging {
+			// Reject malformed `vlan-tags`, duplicate outer/inner tag statements (#20121),
+			// standalone non-0x8100 outer TPIDs, sticky invalid inner tags, inner without
+			// positive outer, or QinQ without `flexible-vlan-tagging`.
+			if len(st.inner) > 0 && !st.invalidInner && len(st.outer) > 0 && !st.outerZero && !agg.hasFlexible {
 				st.missingFlexible = true
 			}
 			if len(st.invalid) == 0 && len(st.standaloneNon8021Q) == 0 && !st.invalidInner && !st.missingFlexible &&
+				!st.duplicateOuter && !st.duplicateInner &&
 				(len(st.inner) == 0 || (len(st.outer) > 0 && !st.outerZero)) {
 				continue
 			}
@@ -408,6 +441,8 @@ func collectQinQFromInterfacesNode(ifacesNode *Node, out map[string]qinqFinding)
 			finding.stack.invalidInner = finding.stack.invalidInner || st.invalidInner
 			finding.stack.outerZero = finding.stack.outerZero || st.outerZero
 			finding.stack.missingFlexible = finding.stack.missingFlexible || st.missingFlexible
+			finding.stack.duplicateOuter = finding.stack.duplicateOuter || st.duplicateOuter
+			finding.stack.duplicateInner = finding.stack.duplicateInner || st.duplicateInner
 			out[key] = finding
 		}
 	}
@@ -431,9 +466,7 @@ func collectQinQFromInterfacesNode(ifacesNode *Node, out map[string]qinqFinding)
 // `interfaces {}` stanza that compileSections still compiles.
 func collectQinQFindings(tree *ConfigTree, out map[string]qinqFinding) {
 	for _, view := range effectiveNodeViews(tree, gateNodeViewOpts{ExpandRanges: true, Fallback: true}) {
-		for _, ifaces := range view.FindChildren("interfaces") {
-			collectQinQFromInterfacesNode(ifaces, out)
-		}
+		collectQinQFromInterfacesNodes(view.FindChildren("interfaces"), out)
 	}
 }
 

@@ -138,7 +138,10 @@ func vlanTagsNodeParts(n *Node) (outerRaw string, hasOuter bool, innerRaw string
 
 // applyUnitVlanTags19587 compiles `vlan-tags outer [tpid.]<vid> [inner [tpid.]<vid>]`
 // statements on a unit into unit.VlanID, unit.InnerVlanID, and unit.OuterTPID.
-// Existing `vlan-id` takes first-wins precedence for VlanID if already set.
+// Duplicate outer/inner tag statements are rejected in strict mode by
+// validateQinQVLANStackAST (#20121); in lenient mode, later valid `vlan-tags`
+// statements supersede earlier `vlan-tags` statements (last-wins) so a re-set
+// `vlan-tags` does not leave the superseded tag active.
 func applyUnitVlanTags19587(
 	unit *InterfaceUnit,
 	unitNode *Node,
@@ -147,8 +150,8 @@ func applyUnitVlanTags19587(
 	opts compileOpts,
 	warnings *[]string,
 ) (skipUnit bool, err error) {
-	outerSeen := unitNode.FindChild("vlan-id") != nil
-	innerSeen := unitNode.FindChild("inner-vlan-id") != nil
+	hasVlanID := unitNode.FindChild("vlan-id") != nil
+	hasInnerVlanID := unitNode.FindChild("inner-vlan-id") != nil
 	for _, vtNode := range unitNode.FindChildren("vlan-tags") {
 		outerRaw, hasOuter, innerRaw, hasInner, ok := vlanTagsNodeParts(vtNode)
 		if !ok {
@@ -166,12 +169,9 @@ func applyUnitVlanTags19587(
 				}
 				return false, fmt.Errorf("%s", msg)
 			}
-			if !outerSeen {
+			if !hasVlanID {
 				unit.VlanID = vid
-				if tpid != 0 {
-					unit.OuterTPID = tpid
-				}
-				outerSeen = true
+				unit.OuterTPID = tpid
 			} else if tpid != 0 && unit.OuterTPID == 0 {
 				unit.OuterTPID = tpid
 			}
@@ -188,9 +188,8 @@ func applyUnitVlanTags19587(
 				}
 				return false, fmt.Errorf("%s", msg)
 			}
-			if !innerSeen {
+			if !hasInnerVlanID {
 				unit.InnerVlanID = vid
-				innerSeen = true
 			}
 		}
 	}
