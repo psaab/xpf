@@ -652,19 +652,28 @@ func (r *Runner) Run(opts Options) (err error) {
 
 	// Initialize a fresh journal entry.
 	if j.State == StateInit {
-		floor, ferr := loadHighWaterFloor(r.cfg.BinaryFloorPath)
-		if ferr != nil {
-			return fmt.Errorf("read binary anti-rollback floor: %w", ferr)
-		}
+		// Always validate the staged .package-version before STOP — even when
+		// XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1 waives the monotonic floor
+		// comparison — so a corrupt, symlinked, or unorderable stamp fails
+		// closed pre-cut instead of stranding StateStarted at COMMIT (#20475).
 		packageVersion, perr := readStagedPackageVersion(srcDir)
 		if perr != nil {
 			return fmt.Errorf("read staged Debian package version: %w", perr)
 		}
-		if ferr := floor.checkForward("binary upgrade target", packageVersion, "STOP"); ferr != nil {
-			if cerr := r.clearJournal(); cerr != nil {
-				return fmt.Errorf("%w; failed to clear INIT journal: %v", ferr, cerr)
+		if BinaryFloorDowngradeOverrideEnabled() {
+			r.logf("WARNING binary anti-rollback floor check overridden (%s=1); allowing below-floor binary cut",
+				BinaryFloorDowngradeOverrideEnv)
+		} else {
+			floor, ferr := loadHighWaterFloor(r.cfg.BinaryFloorPath)
+			if ferr != nil {
+				return fmt.Errorf("read binary anti-rollback floor: %w", ferr)
 			}
-			return ferr
+			if ferr := floor.checkForward("binary upgrade target", packageVersion, "STOP"); ferr != nil {
+				if cerr := r.clearJournal(); cerr != nil {
+					return fmt.Errorf("%w; failed to clear INIT journal: %v", ferr, cerr)
+				}
+				return ferr
+			}
 		}
 	}
 	if j.State == StateInit {

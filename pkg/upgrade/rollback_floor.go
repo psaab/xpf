@@ -138,6 +138,18 @@ func (f highWaterFloor) advance(version string) error {
 	return nil
 }
 
+// BinaryFloorDowngradeOverrideEnv is the explicit operator override honored by
+// both the Debian maintainer scripts and the Go binary-channel publish/cut
+// gates (#20475). Only the exact value "1" enables the override.
+const BinaryFloorDowngradeOverrideEnv = "XPF_ALLOW_BINARY_FLOOR_DOWNGRADE"
+
+// BinaryFloorDowngradeOverrideEnabled reports whether the operator explicitly
+// authorized bypassing the binary anti-rollback floor via
+// XPF_ALLOW_BINARY_FLOOR_DOWNGRADE=1 (#20475).
+func BinaryFloorDowngradeOverrideEnabled() bool {
+	return os.Getenv(BinaryFloorDowngradeOverrideEnv) == "1"
+}
+
 // CheckBinaryFloorAt checks candidate against the binary-channel
 // floor persisted at floorPath — the publish-time half of the
 // anti-rollback floor for the postinst auto-cut. The publish path
@@ -145,6 +157,12 @@ func (f highWaterFloor) advance(version string) error {
 // dpkg-query rather than a package-embedded identity, so the
 // replayed old package cannot supply a spoofed caller version.
 func CheckBinaryFloorAt(floorPath, candidate string) error {
+	if BinaryFloorDowngradeOverrideEnabled() {
+		fmt.Fprintf(os.Stderr,
+			"xpf: WARNING binary anti-rollback floor check overridden (%s=1).\n",
+			BinaryFloorDowngradeOverrideEnv)
+		return nil
+	}
 	f, err := loadHighWaterFloor(floorPath)
 	if err != nil {
 		return fmt.Errorf("read binary anti-rollback floor: %w", err)
@@ -273,6 +291,11 @@ func (r *Runner) binaryPackageVersionForJournal(j *Journal) (string, error) {
 func (r *Runner) advanceBinaryFloor(j *Journal) error {
 	floor, err := loadHighWaterFloor(r.cfg.BinaryFloorPath)
 	if err != nil {
+		if BinaryFloorDowngradeOverrideEnabled() {
+			r.logf("WARNING binary anti-rollback floor advance skipped (%s=1): %v",
+				BinaryFloorDowngradeOverrideEnv, err)
+			return nil
+		}
 		return err
 	}
 	version, err := r.binaryPackageVersionForJournal(j)
@@ -281,6 +304,11 @@ func (r *Runner) advanceBinaryFloor(j *Journal) error {
 	}
 	if version == "" {
 		if floor.Enrolled {
+			if BinaryFloorDowngradeOverrideEnabled() {
+				r.logf("WARNING binary anti-rollback floor advance skipped (%s=1): target %s has no Debian package version",
+					BinaryFloorDowngradeOverrideEnv, j.TargetVersion)
+				return nil
+			}
 			return fmt.Errorf("cannot commit binary target %s without a Debian package version while "+
 				"anti-rollback floor %s is enrolled at %s", j.TargetVersion, floor.Path, floor.Version)
 		}
