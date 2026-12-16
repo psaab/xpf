@@ -216,7 +216,20 @@ incus() {
 		[[ "$MOCK_READY_CALLS" -gt "$MOCK_READY_AFTER" ]] && return 0
 		return 1
 	fi
+	# #20253: active identity probe (`show system rollback` and
+	# `show configuration | display set`) for promotion-aware recovery.
+	if [[ "$*" == *"-c show system rollback"* ]]; then
+		[[ "${MOCK_RB_LIST_RC:-0}" -eq 0 ]] || return "${MOCK_RB_LIST_RC}"
+		printf '%s\n' "${MOCK_RB_LIST:-  rollback 1: 2026-12-16 00:00:00 UTC}"
+		return 0
+	fi
+	if [[ "$*" == *"-c show configuration | display set"* ]]; then
+		[[ "${MOCK_ACTIVE_CFG_RC:-0}" -eq 0 ]] || return "${MOCK_ACTIVE_CFG_RC}"
+		printf '%s\n' "${MOCK_ACTIVE_CFG:-set system host-name fw0}"
+		return 0
+	fi
 	# The rollback session: consume the heredoc on stdin, emit a transcript.
+	MOCK_ROLLBACK_CALLS=$(( ${MOCK_ROLLBACK_CALLS:-0} + 1 ))
 	cat >/dev/null
 	case "$MOCK_ROLLBACK_TRANSCRIPT" in
 	ok)
@@ -702,6 +715,78 @@ if grep -Eq '^COS_IFINDEX[[:space:]]*\?=[[:space:]]*auto$' "$MAKEFILE_PATH" &&
 	ok "#11769 Makefile defaults COS_IFINDEX ?= auto and forwards COS_IFACE to both fairness gates"
 else
 	bad "#11769 Makefile COS_IFINDEX/COS_IFACE wiring drifted"
+fi
+
+# ── #20253: promotion-aware Phase-2 recovery ──────────────────────────
+MOCK_RB_LIST_RC=0
+MOCK_ACTIVE_CFG_RC=0
+MOCK_RB_LIST="  rollback 1: 2026-12-16 01:00:00 UTC"
+MOCK_ACTIVE_CFG="set system host-name fw0-good"
+PRE_ID=$(cos_capture_active_identity "fake:vm")
+if [[ -n "$PRE_ID" && ${#PRE_ID} -eq 64 ]]; then
+	ok "#20253 cos_capture_active_identity returns 64-hex digest"
+else
+	bad "#20253 cos_capture_active_identity returned invalid digest: '$PRE_ID'"
+fi
+
+# Case 1: Pre-promotion failure — rollback list & active config unchanged.
+# Recovery MUST skip rollback 1 | commit so pre-apply active config is kept.
+RECOV_MSG=$(mktemp)
+MOCK_ROLLBACK_CALLS=0
+MOCK_ROLLBACK_TRANSCRIPT="ok"
+cos_recover_failed_phase2 "fake:vm" "$PRE_ID" >"$RECOV_MSG" 2>&1; rc=$?
+msg=$(cat "$RECOV_MSG")
+if [[ "$rc" -eq 0 && "$MOCK_ROLLBACK_CALLS" -eq 0 ]] && grep -q "skipping rollback 1" <<<"$msg"; then
+	ok "#20253 pre-promotion failure skips rollback 1 and preserves pre-apply config"
+else
+	bad "#20253 pre-promotion failure mishandled: rc=$rc calls=$MOCK_ROLLBACK_CALLS msg=$msg"
+fi
+
+# Case 2: Post-promotion failure — rollback history advanced (even if config text
+# were re-applied) -> recovery MUST run rollback 1 | commit.
+MOCK_ROLLBACK_CALLS=0
+MOCK_ROLLBACK_TRANSCRIPT="ok"
+MOCK_RB_LIST="  rollback 1: 2026-12-16 01:05:00 UTC"
+cos_recover_failed_phase2 "fake:vm" "$PRE_ID" >"$RECOV_MSG" 2>&1; rc=$?
+msg=$(cat "$RECOV_MSG")
+if [[ "$rc" -eq 0 && "$MOCK_ROLLBACK_CALLS" -eq 1 ]] && grep -q "live state reverted" <<<"$msg"; then
+	ok "#20253 post-promotion failure (rollback history advanced) runs verified rollback 1"
+else
+	bad "#20253 post-promotion failure mishandled: rc=$rc calls=$MOCK_ROLLBACK_CALLS msg=$msg"
+fi
+
+# Case 3: Post-promotion failure where active config tree changed -> rollback 1.
+MOCK_ROLLBACK_CALLS=0
+MOCK_RB_LIST="  rollback 1: 2026-12-16 01:00:00 UTC"
+MOCK_ACTIVE_CFG="set system host-name fw0-new-cos"
+cos_recover_failed_phase2 "fake:vm" "$PRE_ID" >"$RECOV_MSG" 2>&1; rc=$?
+if [[ "$rc" -eq 0 && "$MOCK_ROLLBACK_CALLS" -eq 1 ]]; then
+	ok "#20253 post-promotion failure (active config changed) runs rollback 1"
+else
+	bad "#20253 post-promotion active-config change mishandled: rc=$rc calls=$MOCK_ROLLBACK_CALLS"
+fi
+
+# Case 4: Unreachable daemon during post-failure probe -> skip blind rollback 1
+# and escalate to MANUAL INTERVENTION REQUIRED.
+MOCK_ROLLBACK_CALLS=0
+MOCK_RB_LIST_RC=1
+cos_recover_failed_phase2 "fake:vm" "$PRE_ID" >"$RECOV_MSG" 2>&1; rc=$?
+msg=$(cat "$RECOV_MSG")
+if [[ "$rc" -ne 0 && "$MOCK_ROLLBACK_CALLS" -eq 0 ]] && grep -q "MANUAL INTERVENTION REQUIRED" <<<"$msg"; then
+	ok "#20253 unreachable post-failure probe skips blind rollback 1 and escalates"
+else
+	bad "#20253 unreachable probe mishandled: rc=$rc calls=$MOCK_ROLLBACK_CALLS msg=$msg"
+fi
+MOCK_RB_LIST_RC=0
+rm -f "$RECOV_MSG"
+
+# Case 5: apply-cos-config.sh Phase-2 wiring pins: snapshots PRE_APPLY_IDENTITY
+# before Phase 2 and routes BOTH Phase-2 failure branches via cos_recover_failed_phase2.
+if grep -q 'PRE_APPLY_IDENTITY="\$(cos_capture_active_identity "\$TARGET")"' "$APPLY" &&
+	[[ $(grep -Fc 'cos_recover_failed_phase2 "$TARGET" "$PRE_APPLY_IDENTITY"' "$APPLY") -eq 2 ]]; then
+	ok "#20253 apply-cos-config.sh snapshots pre-apply identity and uses cos_recover_failed_phase2 in both Phase-2 failure paths"
+else
+	bad "#20253 apply-cos-config.sh Phase-2 recovery wiring missing or incomplete"
 fi
 
 echo

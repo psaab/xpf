@@ -294,10 +294,17 @@ if ! cos_refuse_catchall_less "$CHECK_OUT" "$SETS_TMP"; then
 fi
 
 # ---- Phase 2: atomic commit ----
-# Delete + set are in ONE transaction. If `commit` fails, the
-# candidate config is discarded and live state is unchanged —
-# specifically the destructive deletes are NOT committed without the
-# compensating sets.
+# Delete + set are in ONE transaction. Snapshot active config + rollback
+# history identity BEFORE committing so that if Phase 2 fails or drops a
+# marker (#20253), recovery only runs `rollback 1 | commit` when promotion
+# actually occurred; on a pre-promotion failure active state is unchanged and
+# running `rollback 1` would wrongly revert to an older commit.
+PRE_APPLY_IDENTITY=""
+if ! PRE_APPLY_IDENTITY="$(cos_capture_active_identity "$TARGET")"; then
+	echo "error: failed to capture pre-apply active config identity on $TARGET before phase-2 commit" >&2
+	echo "no live state changed (refused before commit)" >&2
+	exit 4
+fi
 APPLY_OUT=$(mktemp)
 if ! incus_run exec "$TARGET" -- /usr/local/sbin/cli > "$APPLY_OUT" 2>&1 <<EOF
 configure
@@ -322,25 +329,18 @@ then
 	echo "---- cli output ----" >&2
 	cat "$APPLY_OUT" >&2
 	echo "---- end cli output ----" >&2
-	# commit-check passed but commit itself failed: this is rare
-	# (usually a transient daemon / commit-hook issue). The candidate
-	# is already discarded by the failed commit, so live state is
-	# the pre-apply state. For extra safety try `rollback 1 | commit`
-	# to roll forward onto the last good committed config — if the
-	# pre-apply state itself was wedged, this will repair it.
-	echo "attempting rollback 1 | commit to restore last-good state..." >&2
-	cos_rollback_one "$TARGET" || true
+	cos_recover_failed_phase2 "$TARGET" "$PRE_APPLY_IDENTITY" || true
 	exit 5
 fi
 # #6440: as in phase 1, the exit status alone proves nothing. Require the
 # markers for BOTH verbs that must have landed for CoS to be applied.
 if ! cos_require_markers "commit on $TARGET" "$APPLY_OUT" \
 	"$COS_MARKER_LOAD_MERGE" "$COS_MARKER_COMMIT"; then
-	echo "the CoS apply did NOT land; rolling forward to the last good state..." >&2
-	# `|| true` so a failed rollback does not let `set -e` pre-empt the
-	# phase-specific exit code below; cos_rollback_one has already reported
-	# MANUAL INTERVENTION REQUIRED on that path.
-	cos_rollback_one "$TARGET" || true
+	# `|| true` so an unverified/failed recovery does not let `set -e`
+	# pre-empt the phase-specific exit code below; cos_recover_failed_phase2
+	# has already reported whether pre-apply state was preserved, rolled back,
+	# or requires MANUAL INTERVENTION REQUIRED.
+	cos_recover_failed_phase2 "$TARGET" "$PRE_APPLY_IDENTITY" || true
 	exit 5
 fi
 

@@ -241,6 +241,69 @@ CLIEOF
 	return 1
 }
 
+# cos_capture_active_identity <target>
+#
+# #20253: capture a canonical SHA-256 digest of the target's live active
+# configuration and rollback history (`show system rollback` + `show
+# configuration | display set`) via `cli -c` (so exit status is meaningful).
+# Prints the 64-hex digest on stdout and returns 0 on success, or returns 1 if
+# either CLI readback fails.
+cos_capture_active_identity() {
+	local target="$1"
+	local rb_out cfg_out
+	rb_out=$(mktemp)
+	cfg_out=$(mktemp)
+	if ! incus_run exec "$target" -- /usr/local/sbin/cli -c "show system rollback" \
+		>"$rb_out" 2>/dev/null; then
+		rm -f "$rb_out" "$cfg_out"
+		return 1
+	fi
+	if ! incus_run exec "$target" -- /usr/local/sbin/cli -c "show configuration | display set" \
+		>"$cfg_out" 2>/dev/null; then
+		rm -f "$rb_out" "$cfg_out"
+		return 1
+	fi
+	{
+		printf 'ROLLBACK\n'
+		cat "$rb_out"
+		printf '\nCONFIG\n'
+		cat "$cfg_out"
+		printf '\n'
+	} | sha256sum | awk '{print $1}'
+	local rc=${PIPESTATUS[0]}
+	rm -f "$rb_out" "$cfg_out"
+	return "$rc"
+}
+
+# cos_recover_failed_phase2 <target> <pre_identity>
+#
+# #20253: recover safely after a Phase-2 commit failure or missing commit
+# marker. Only run `rollback 1 | commit` when active config / rollback history
+# is proven to have advanced past <pre_identity>. On a pre-promotion rejection
+# (state identical to <pre_identity>), rollback 1 would revert to an OLDER
+# committed config; skip it so the pre-apply active config stays untouched.
+# When the post-failure probe cannot determine promotion state (e.g. daemon
+# unreachable), refuse a blind rollback 1 and escalate.
+cos_recover_failed_phase2() {
+	local target="$1"
+	local pre_identity="${2:-}"
+	if [[ -z "$pre_identity" ]]; then
+		echo "WARN: no pre-apply active config identity recorded; skipping blind rollback 1 — MANUAL INTERVENTION REQUIRED" >&2
+		return 1
+	fi
+	local post_identity=""
+	if ! post_identity="$(cos_capture_active_identity "$target")" || [[ -z "$post_identity" ]]; then
+		echo "WARN: unable to verify whether phase-2 commit promoted on $target; skipping blind rollback 1 — MANUAL INTERVENTION REQUIRED" >&2
+		return 1
+	fi
+	if [[ "$post_identity" == "$pre_identity" ]]; then
+		echo "phase-2 commit did not promote (active configuration and rollback history unchanged); skipping rollback 1 to preserve pre-apply config" >&2
+		return 0
+	fi
+	echo "phase-2 commit promoted before failing (active/rollback state changed); running rollback 1 | commit to restore pre-apply config..." >&2
+	cos_rollback_one "$target"
+}
+
 # ===========================================================================
 # #13070 (D10-15): the canonical 12-port CoS schedule, in ONE place.
 #
