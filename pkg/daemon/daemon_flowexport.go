@@ -572,7 +572,11 @@ func (d *Daemon) reconcileFlowExporters(cfg *config.Config) bool {
 	if cfg == nil {
 		return false
 	}
-	d.updateFlowRoutingSnapshot(cfg)
+	if configHasFlowExport(cfg) {
+		d.updateFlowRoutingSnapshot(cfg)
+	} else {
+		d.flowRoutingSnap.Store(nil)
+	}
 	d.flowDPIAppNames.Store(appid.NewDPIAppNameTable(cfg))
 	if d.eventReader == nil || d.daemonCtx == nil {
 		return false

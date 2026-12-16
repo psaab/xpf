@@ -293,23 +293,35 @@ func (d *Daemon) actuateLearnedRouteRefresh(ctx context.Context) bool {
 	prepEpoch := d.routingApplyEpoch.Load()
 	var preparedCarveouts routing.PreparedNextTableCarveouts
 	var preparedCfg *config.Config
-	if carveoutDirty && d.routing != nil && d.store != nil {
+	var preparedFlowSnap *flowRoutingSnapshot
+	var preparedFlowCfg *config.Config
+	if d.store != nil {
 		if preCfg := d.store.ActiveConfig(); preCfg != nil {
-			if hasConfiguredNextTableRoute(preCfg) {
-				routes, ingressIfaces := nextTableApplyInputs(preCfg)
-				prep, err := d.routing.PrepareNextTableCarveouts(routes, preCfg.RoutingInstances, ingressIfaces)
-				if err != nil {
-					d.routeListenerCarveoutDirty.Store(true)
-					slog.Warn("route listener: next-table carve-out prepare failed — staying dirty for retry",
-						"err", err)
-					return false
+			if carveoutDirty && d.routing != nil {
+				if hasConfiguredNextTableRoute(preCfg) {
+					routes, ingressIfaces := nextTableApplyInputs(preCfg)
+					prep, err := d.routing.PrepareNextTableCarveouts(routes, preCfg.RoutingInstances, ingressIfaces)
+					if err != nil {
+						d.routeListenerCarveoutDirty.Store(true)
+						slog.Warn("route listener: next-table carve-out prepare failed — staying dirty for retry",
+							"err", err)
+						return false
+					}
+					preparedCarveouts = prep
+					preparedCfg = preCfg
+				} else if d.routing.NextTableCarveoutsMayExist() {
+					// Zero-leak transition with lingering carve-outs: schedule a
+					// zero-desired teardown under applySem without dumping routes.
+					preparedCfg = preCfg
 				}
-				preparedCarveouts = prep
-				preparedCfg = preCfg
-			} else if d.routing.NextTableCarveoutsMayExist() {
-				// Zero-leak transition with lingering carve-outs: schedule a
-				// zero-desired teardown under applySem without dumping routes.
-				preparedCfg = preCfg
+			}
+			// #20277 / #20347: build the flow-export routing snapshot (including
+			// any dynamic learned-route dump) OUTSIDE applySem so large routing
+			// tables never eat HA transfer pre-activation's 500ms applySem budget
+			// (#19426), and skip completely when flow export is unconfigured.
+			if configHasFlowExport(preCfg) {
+				preparedFlowSnap = d.buildFlowRoutingSnapshot(preCfg)
+				preparedFlowCfg = preCfg
 			}
 		}
 	}
@@ -328,6 +340,27 @@ func (d *Daemon) actuateLearnedRouteRefresh(ctx context.Context) bool {
 		// Nothing committed yet: nothing to republish, and the first commit
 		// will publish anyway. Converged.
 		return true
+	}
+	// #20277 / #20347: publish the off-lock flow-export routing snapshot only
+	// when active config and routingApplyEpoch still match the prepare phase;
+	// if a commit raced, stay dirty (preserving routeListenerCarveoutDirty so a
+	// concurrent non-routing commit cannot drop a pending carve-out refresh) so
+	// the next coalesced sweep rebuilds cleanly.
+	if preparedFlowSnap != nil {
+		if cfg != preparedFlowCfg || d.routingApplyEpoch.Load() != prepEpoch {
+			if carveoutDirty {
+				d.routeListenerCarveoutDirty.Store(true)
+			}
+			return false
+		}
+		d.flowRoutingSnap.Store(preparedFlowSnap)
+	} else if configHasFlowExport(cfg) {
+		if carveoutDirty {
+			d.routeListenerCarveoutDirty.Store(true)
+		}
+		return false
+	} else {
+		d.flowRoutingSnap.Store(nil)
 	}
 	// #17971 / #19426: converge the next-table main-table exception band
 	// differentially BEFORE republishing the helper FIB snapshot. If a commit

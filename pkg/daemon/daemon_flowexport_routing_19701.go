@@ -8,6 +8,7 @@ import (
 
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/flowexport"
+	"github.com/psaab/xpf/pkg/routing"
 )
 
 // maxFlowRoutingSnapshotRoutes bounds the number of forwarding prefixes kept
@@ -16,8 +17,9 @@ import (
 const maxFlowRoutingSnapshotRoutes = 4096
 
 type flowRoutePrefix struct {
-	prefix  netip.Prefix
-	nextHop net.IP
+	prefix     netip.Prefix
+	nextHop    net.IP
+	preference int
 }
 
 type flowRoutingTable struct {
@@ -32,6 +34,30 @@ type flowRoutingSnapshot struct {
 	unitToVRF map[string]uint32
 	bareToVRF map[string]uint32
 	tables    map[uint32]*flowRoutingTable
+}
+
+// configHasFlowExport reports whether cfg configures any flow-monitoring or
+// sampling flow-server stanza that consumes flowRoutingSnap (#20277, #20347).
+// Used to skip learned-route snapshot dumps when flow export is unconfigured.
+func configHasFlowExport(cfg *config.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	if fm := cfg.Services.FlowMonitoring; fm != nil && (fm.Version9 != nil || fm.VersionIPFIX != nil) {
+		return true
+	}
+	if cfg.ForwardingOptions.Sampling != nil {
+		for _, inst := range cfg.ForwardingOptions.Sampling.Instances {
+			if inst == nil {
+				continue
+			}
+			if (inst.FamilyInet != nil && len(inst.FamilyInet.FlowServers) > 0) ||
+				(inst.FamilyInet6 != nil && len(inst.FamilyInet6.FlowServers) > 0) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (d *Daemon) updateFlowRoutingSnapshot(cfg *config.Config) {
@@ -73,11 +99,15 @@ func (d *Daemon) buildFlowRoutingSnapshot(cfg *config.Config) *flowRoutingSnapsh
 			if pfx.Addr().Is6() != isV6 {
 				continue
 			}
-			nh := selectStaticNextHop(sr.NextHops, isV6)
+			routePref := sr.Preference
+			if !sr.HasPreference && routePref <= 0 {
+				routePref = config.DefaultStaticRoutePreference
+			}
+			nh, nhPref := selectStaticNextHop(sr.NextHops, isV6, routePref)
 			if nh == nil {
 				continue
 			}
-			entry := flowRoutePrefix{prefix: pfx, nextHop: nh}
+			entry := flowRoutePrefix{prefix: pfx, nextHop: nh, preference: nhPref}
 			if isV6 {
 				t.v6Routes = append(t.v6Routes, entry)
 			} else {
@@ -158,30 +188,39 @@ func (d *Daemon) buildFlowRoutingSnapshot(cfg *config.Config) *flowRoutingSnapsh
 				if totalRoutes >= maxFlowRoutingSnapshotRoutes {
 					break
 				}
-				if er.Discard || !er.Prefix.IsValid() || len(er.NextHops) == 0 {
+				if !er.Prefix.IsValid() {
 					continue
 				}
 				pfx := er.Prefix.Masked()
 				var nh net.IP
-				for _, hop := range er.NextHops {
-					if !hop.Address.IsValid() {
+				if !er.Discard {
+					if len(er.NextHops) == 0 {
 						continue
 					}
-					if hop.Address.Is6() != pfx.Addr().Is6() {
+					for _, hop := range er.NextHops {
+						if !hop.Address.IsValid() {
+							continue
+						}
+						if hop.Address.Is6() != pfx.Addr().Is6() {
+							continue
+						}
+						nh = net.IP(hop.Address.AsSlice())
+						break
+					}
+					if nh == nil {
 						continue
 					}
-					nh = net.IP(hop.Address.AsSlice())
-					break
-				}
-				if nh == nil {
-					continue
 				}
 				var vrfID uint32
 				if er.TableID > 0 && er.TableID != 254 && er.TableID != 255 {
 					vrfID = uint32(er.TableID)
 				}
+				pref := er.Preference
+				if pref <= 0 {
+					pref = routing.DefaultEphemeralPreference
+				}
 				t := ensureTable(vrfID)
-				entry := flowRoutePrefix{prefix: pfx, nextHop: nh}
+				entry := flowRoutePrefix{prefix: pfx, nextHop: nh, preference: pref}
 				if pfx.Addr().Is6() {
 					t.v6Routes = append(t.v6Routes, entry)
 				} else {
@@ -192,41 +231,43 @@ func (d *Daemon) buildFlowRoutingSnapshot(cfg *config.Config) *flowRoutingSnapsh
 		}
 	}
 
-	// Sort each table's prefixes longest-first for deterministic LPM.
+	// Sort each table's prefixes longest-first, breaking same-prefix ties by
+	// lowest route preference (best administrative distance, #20277).
 	for _, t := range snap.tables {
 		sort.SliceStable(t.v4Routes, func(i, j int) bool {
-			return t.v4Routes[i].prefix.Bits() > t.v4Routes[j].prefix.Bits()
+			if t.v4Routes[i].prefix.Bits() != t.v4Routes[j].prefix.Bits() {
+				return t.v4Routes[i].prefix.Bits() > t.v4Routes[j].prefix.Bits()
+			}
+			return t.v4Routes[i].preference < t.v4Routes[j].preference
 		})
 		sort.SliceStable(t.v6Routes, func(i, j int) bool {
-			return t.v6Routes[i].prefix.Bits() > t.v6Routes[j].prefix.Bits()
+			if t.v6Routes[i].prefix.Bits() != t.v6Routes[j].prefix.Bits() {
+				return t.v6Routes[i].prefix.Bits() > t.v6Routes[j].prefix.Bits()
+			}
+			return t.v6Routes[i].preference < t.v6Routes[j].preference
 		})
 	}
 	return snap
 }
 
-func selectStaticNextHop(nhs []config.NextHopEntry, isV6 bool) net.IP {
+func selectStaticNextHop(nhs []config.NextHopEntry, isV6 bool, routePref int) (net.IP, int) {
 	var best net.IP
 	bestPref := int(^uint(0) >> 1)
-	bestHasPref := true
 	for _, nh := range nhs {
 		ip := parseFamilyIP(nh.Address, isV6)
 		if ip == nil {
 			continue
 		}
-		if !nh.HasPreference {
-			if best == nil || bestHasPref {
-				best = ip
-				bestHasPref = false
-			}
-			continue
+		pref := routePref
+		if nh.HasPreference {
+			pref = nh.Preference
 		}
-		if best == nil || (bestHasPref && nh.Preference < bestPref) {
+		if best == nil || pref < bestPref {
 			best = ip
-			bestPref = nh.Preference
-			bestHasPref = true
+			bestPref = pref
 		}
 	}
-	return best
+	return best, bestPref
 }
 
 func parseFamilyIP(raw string, isV6 bool) net.IP {
