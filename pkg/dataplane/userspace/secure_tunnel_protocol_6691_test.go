@@ -56,7 +56,7 @@ const preSecureTunnelProtocolVersion = 4
 // 89 includes #19587's QinQ, lt-* loopback pair, and GRE sequence number fields.
 // 90 includes #19576's RFC 7348 VXLAN overlay encap/decap, PMTU, and BGP EVPN FDB snapshots & control verbs.
 // 91 includes #19734's SourceNATRuleSnapshot.RuleSet (`rule_set`) wire field for shared-pool PCP rule binding.
-const secureTunnelSnapshotProtocolVersion = 91
+const secureTunnelSnapshotProtocolVersion = 92
 
 // preV5HelperAcceptsSnapshot models the exact-equality version gate a pre-v5
 // helper applies before touching any dataplane state

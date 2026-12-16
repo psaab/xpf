@@ -2009,6 +2009,7 @@ func validateConfig(cfg *Config, includeJunosHostWarnings bool) []string {
 	warnings = append(warnings, dhcpServerRelayOverlapWarnings(cfg)...)
 
 	warnings = append(warnings, validateHostInboundZoneLevelDHCPWarnings(cfg)...)
+	warnings = append(warnings, validateHostInboundPCPWarnings(cfg)...)
 	warnings = append(warnings, validateHostInboundOverrideReplaceWarnings(cfg)...)
 	warnings = append(warnings, validateHostInboundCrossScopeExceptWarnings(cfg)...)
 	warnings = append(warnings, validateDeviceMapHostInboundLifelineWarnings11365(cfg)...)

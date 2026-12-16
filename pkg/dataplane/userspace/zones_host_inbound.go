@@ -40,6 +40,9 @@ type ZoneHostInboundView struct {
 	// ProtocolsExcept (#15671): raw `protocols X except` tokens of
 	// the effective set, for Rust ND-withdrawal parity.
 	ProtocolsExcept []string
+	// PCPListenPort (#20011): configured `security nat pcp listen-port` when
+	// PCP is enabled (0 = default UDP/5351).
+	PCPListenPort uint16
 	// MulticastRules is the expanded family/group dimension of Protocols.
 	MulticastRules []config.HostInboundMulticastRule
 	V4Addrs        []string // bare host IPv4 addresses (no prefix)
@@ -760,12 +763,14 @@ func buildZoneHostInboundViewsFromSnaps(cfg *config.Config, snaps []InterfaceSna
 		// matching the lifeline interface.
 		v4, ingressDenyV4 := splitLifelineShared(v4, lifelineShared)
 		v6, ingressDenyV6 := splitLifelineShared(v6, lifelineShared)
+		pcpListenPort := configPCPListenPort(cfg)
 		view := ZoneHostInboundView{
 			Zone:                 g.zone,
 			Interfaces:           ifaces,
 			SystemServices:       g.svc,
 			Protocols:            g.proto,
 			ProtocolsExcept:      g.except,
+			PCPListenPort:        pcpListenPort,
 			MulticastRules:       config.HostInboundMulticastRules(g.proto),
 			V4Addrs:              v4,
 			V6Addrs:              v6,

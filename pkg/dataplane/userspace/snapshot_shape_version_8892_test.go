@@ -263,7 +263,10 @@ const (
 	// v90 -> v91 (#19734): SourceNATRuleSnapshot.RuleSet moved from `json:"-"` to
 	// `json:"rule_set,omitempty"` so shared-pool PCP grants bind to their
 	// originating `<rule_set>/<name>` rule and outside zone.
-	snapshotShapeGolden8892 = "06e03b27061c9a44184dac142edd46679fd3e5a79a540c74a25799fee4bff1e9"
+	// v91 -> v92 (#20011): ConfigSnapshot.PCPListenPort serialized as
+	// `json:"pcp_listen_port,omitempty"` so Rust AF_XDP host-inbound honors
+	// custom `security nat pcp listen-port` in lockstep with nftables.
+	snapshotShapeGolden8892 = "0868679b0a13d8fe299a5a5c22e5162c1b329348f56d2a1b14c30fb53403094f"
 	// v13 BUMPED (issue 9412) against the SAME digest. The TCP close class
 	// crosses the HA session-sync path, and the old behaviour is the defect it
 	// fixes, so the v9 rule requires the bump. The session-sync messages are not
@@ -789,7 +792,8 @@ const (
 	// and drops overlay traffic, so ProtocolVersion and golden move together
 	// (89 -> 90).
 	// v90 -> v91 (#19734): SourceNATRuleSnapshot.RuleSet serialized as `rule_set,omitempty`.
-	snapshotShapeVersion8892 = 91
+	// v91 -> v92 (#20011): ConfigSnapshot.PCPListenPort serialized as `pcp_listen_port,omitempty`.
+	snapshotShapeVersion8892 = 92
 )
 
 func TestSnapshotShapeIsPinnedToProtocolVersion8892(t *testing.T) {

@@ -109,6 +109,7 @@ func toNftViews(views []dpuserspace.ZoneHostInboundView) []xnft.HostInboundZoneV
 			SystemServices:       v.SystemServices,
 			Protocols:            v.Protocols,
 			ProtocolsExcept:      v.ProtocolsExcept,
+			PCPListenPort:        v.PCPListenPort,
 			MulticastRules:       v.MulticastRules,
 			V4Addrs:              v.V4Addrs,
 			V6Addrs:              v.V6Addrs,

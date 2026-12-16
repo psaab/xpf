@@ -1497,10 +1497,11 @@ pub(super) fn populate_interfaces(
             empty_zone_host_inbound_sentinels.remove(&iface.ifindex);
             state.ifindex_host_inbound.insert(
                 iface.ifindex,
-                crate::afxdp::forwarding::zone_host_inbound_from_tokens_except(
+                crate::afxdp::forwarding::zone_host_inbound_from_tokens_with_pcp_port(
                     &iface.host_inbound_system_services,
                     &iface.host_inbound_protocols,
                     &iface.host_inbound_protocols_except,
+                    snapshot.pcp_listen_port,
                 ),
             );
         }

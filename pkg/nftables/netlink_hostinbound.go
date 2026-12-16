@@ -965,7 +965,7 @@ func hostInboundMatchFragments(v HostInboundZoneView, f nlFamily) []hiFragment {
 	for _, s := range v.SystemServices {
 		for _, sub := range config.HostInboundServiceTokenExpansion(s) {
 			reject := sub == "ident-reset"
-			for _, frag := range renderHIMatchFragments(config.HostInboundServiceMatch(sub, family), f) {
+			for _, frag := range renderHIMatchFragments(config.HostInboundServiceMatchWithPCPPort(sub, family, v.PCPListenPort), f) {
 				frag.reject = reject
 				add(frag)
 			}

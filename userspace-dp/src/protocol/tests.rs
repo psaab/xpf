@@ -3863,6 +3863,7 @@ fn wire_invariant_default_specimens() {
             cold_path_sample_mask: Some(22),
             content_digest: "16132-digest".into(),
             geoip: Some(populated_geoip.clone()),
+            pcp_listen_port: 5555,
             mpls: Some(populated_mpls_config.clone()),
             // #17134: populated typed userspace subtree so the
             // shared_umem wire keys are pinned by this fixture and the

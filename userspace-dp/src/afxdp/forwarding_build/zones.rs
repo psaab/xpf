@@ -129,9 +129,10 @@ pub(super) fn populate_zones(snapshot: &ConfigSnapshot, state: &mut ForwardingSt
         // Lifeline interfaces (fxp0/em0/fab*) are exempt because they never reach
         // the AF_XDP local-delivery classifier (#3682). SSOT:
         // docs/host-inbound-service-matrix.md.
-        state
-            .zone_host_inbound
-            .insert(zone.id, zone_host_inbound_from_snapshot(zone));
+        state.zone_host_inbound.insert(
+            zone.id,
+            zone_host_inbound_from_snapshot(zone, snapshot.pcp_listen_port),
+        );
         // #3618: one per-zone `reject`-reply rate-limit bucket per KNOWN zone,
         // keyed by the SAME validated zone id. Before #3618 a single
         // process-global bucket rate-limited every generated reject, so a

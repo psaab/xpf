@@ -77,6 +77,7 @@ func TestHostInboundNftRenderGoldenByteIdentical(t *testing.T) {
 		"netconf":           {{"tcp dport 830"}, {"tcp dport 830"}},
 		"netconf-ssh":       {{"tcp dport { 22, 830 }"}, {"tcp dport { 22, 830 }"}},
 		"ntp":               {{"udp dport 123"}, {"udp dport 123"}},
+		"pcp":               {{"udp dport 5351"}, {"udp dport 5351"}},
 		"ping":              {{"icmp type echo-request"}, {"icmpv6 type echo-request"}},
 		"r-exec":            {{"tcp dport 512"}, {"tcp dport 512"}},
 		"r-login":           {{"tcp dport 513"}, {"tcp dport 513"}},

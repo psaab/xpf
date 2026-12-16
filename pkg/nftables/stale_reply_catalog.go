@@ -95,7 +95,9 @@ type StaleReplyGuardPorts struct {
 func HostInboundStaleReplyCatalog(family string) StaleReplyGuardPorts {
 	tcpSet := map[uint16]bool{}
 	udpSet := map[uint16]bool{}
-	tokens := config.HostInboundAllExpansionServices()
+	// #20011: include xpf-only "pcp" (excluded from Junos `system-services all`
+	// expansion) so stale-reply guards cover UDP/5351 alongside Junos services.
+	tokens := append(append([]string(nil), config.HostInboundAllExpansionServices()...), "pcp")
 	for _, tok := range tokens {
 		for _, m := range config.HostInboundServiceMatch(tok, family) {
 			switch m.Proto {
@@ -429,7 +431,7 @@ func staleReplyViewAdmit(v HostInboundZoneView, family string) staleReplyAdmit {
 	var a staleReplyAdmit
 	for _, token := range v.SystemServices {
 		for _, expanded := range config.HostInboundServiceTokenExpansion(token) {
-			for _, m := range config.HostInboundServiceMatch(expanded, family) {
+			for _, m := range config.HostInboundServiceMatchWithPCPPort(expanded, family, v.PCPListenPort) {
 				if m.Reject {
 					continue
 				}

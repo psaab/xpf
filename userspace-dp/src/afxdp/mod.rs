@@ -2097,3 +2097,6 @@ mod tests_gre_seq_continuity_20100;
 #[cfg(test)]
 #[path = "tests_wg_nondefault_underlay_rg_20227.rs"]
 mod tests_wg_nondefault_underlay_rg_20227;
+#[cfg(test)]
+#[path = "tests_host_inbound_pcp_20011.rs"]
+mod tests_host_inbound_pcp_20011;

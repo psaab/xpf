@@ -4271,7 +4271,7 @@ func hostInboundMatchSet(v dpuserspace.ZoneHostInboundView, family string) []hos
 	for _, s := range v.SystemServices {
 		for _, sub := range config.HostInboundServiceTokenExpansion(s) {
 			action := hostInboundServiceAction(sub)
-			for _, m := range hostInboundServiceMatches(sub, family) {
+			for _, m := range renderHostInboundMatches(config.HostInboundServiceMatchWithPCPPort(sub, family, v.PCPListenPort), family) {
 				add(m, action)
 			}
 		}

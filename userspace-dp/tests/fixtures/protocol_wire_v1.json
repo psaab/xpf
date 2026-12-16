@@ -1130,6 +1130,7 @@
     "no_ipv6_reject_zero_hop_limit": true,
     "node_id": 0,
     "nptv6_rules": [],
+    "pcp_listen_port": 5555,
     "permit_epoch": 16132,
     "pmech_inventory": {
       "complete": true,

@@ -1076,6 +1076,14 @@ pub(crate) struct ConfigSnapshot {
     /// forwarding state or resetting sessions.
     #[serde(rename = "geoip", default, skip_serializing_if = "Option::is_none")]
     pub geoip: Option<GeoIPTableSnapshot>,
+    /// #20011: configured `security nat pcp listen-port` when PCP is enabled
+    /// (0 = default UDP/5351).
+    #[serde(
+        rename = "pcp_listen_port",
+        default,
+        skip_serializing_if = "is_zero_u16"
+    )]
+    pub pcp_listen_port: u16,
     /// #19583: L7 DPI engine configuration (enable, packet/byte budget,
     /// pending-appid mode, built-in protocol ID bindings, custom signatures).
     #[serde(

@@ -406,7 +406,11 @@ use super::tailscale::{TailscaleControlRequest, TailscaleControlResponse};
 //
 // v90 -> v91 (#19734): SourceNATRuleSnapshot carries `rule_set` so shared-pool
 // PCP grants bind to their originating `<rule_set>/<name>` rule and outside zone.
-pub(crate) const CONFIG_SNAPSHOT_PROTOCOL_VERSION: i32 = 91;
+//
+// v91 -> v92 (#20011): ConfigSnapshot carries `pcp_listen_port` so Rust AF_XDP
+// host-inbound admission honors custom `security nat pcp listen-port` in lockstep
+// with nftables (and keeps UDP/5351 closed when PCP is moved to a custom port).
+pub(crate) const CONFIG_SNAPSHOT_PROTOCOL_VERSION: i32 = 92;
 
 /// #16589: hard cap on lease rows in ONE paged lease-export response.
 /// Sized so even a worst-case row (many permitted remotes) stays far

@@ -470,7 +470,7 @@ func viewsForZone(cfg *config.Config, zone string) []ZoneHostInboundView {
 // (Reject). Family-scoped via the SSOT.
 func hostInboundViewAdmit(v ZoneHostInboundView, proto uint8, dstPort int, icmpType *uint8, family string) (token, kind string, admitted bool) {
 	for _, s := range v.SystemServices {
-		for _, m := range config.HostInboundServiceMatch(s, family) {
+		for _, m := range config.HostInboundServiceMatchWithPCPPort(s, family, v.PCPListenPort) {
 			if !m.Reject && l4MatchAdmits(m, proto, dstPort, icmpType) {
 				return s, "system-services", true
 			}

@@ -143,6 +143,11 @@ var KnownHostInboundSystemServices = map[string]bool{
 	"appqoe":            true,
 	"high-availability": true,
 	"gre":               true,
+	// #20011: xpf-only RFC 6887 PCP host-inbound service (UDP/5351 default, or
+	// configured `security nat pcp listen-port`). Excluded from Junos
+	// `system-services all` via HostInboundNonJunosSystemServices so `all`
+	// never widens past Juniper's YANG enumeration.
+	"pcp": true,
 }
 
 // KnownHostInboundProtocols is the canonical set of recognized
@@ -271,6 +276,7 @@ func HostInboundAllExpansionProtocols() []string {
 // #3486 parity test asserts the two sets are equal.
 var HostInboundNonJunosSystemServices = map[string]bool{
 	"gre":    true,
+	"pcp":    true,
 	"r-exec": true,
 	"rexec":  true,
 }
@@ -835,9 +841,21 @@ func HostInboundServiceMatch(token, family string) []L4Match {
 		return []L4Match{hiUDPRange(33434, 33523)}
 	case "gre":
 		return []L4Match{hiIPProto(47)}
+	case "pcp":
+		return []L4Match{hiUDP(defaultPCPListenPort)}
 	default:
 		return nil
 	}
+}
+
+// HostInboundServiceMatchWithPCPPort returns HostInboundServiceMatch(token, family),
+// substituting pcpListenPort when token is "pcp" and a non-zero custom PCP
+// listen-port is configured (#20011).
+func HostInboundServiceMatchWithPCPPort(token, family string, pcpListenPort uint16) []L4Match {
+	if token == "pcp" && pcpListenPort > 0 {
+		return []L4Match{hiUDP(pcpListenPort)}
+	}
+	return HostInboundServiceMatch(token, family)
 }
 
 // hostInboundL4MatchesIntersect reports whether two L4 tuples admit any common

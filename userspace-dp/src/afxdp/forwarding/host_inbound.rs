@@ -56,11 +56,15 @@ const ICMP6_ECHO_REQUEST: u8 = 128;
 /// global (id 0) ingress zone, which the classifier admits by design. The zone
 /// id used as the key MUST be the same validated id `populate_zones` accepted
 /// (caller passes it), so the two maps stay aligned.
-pub(in crate::afxdp) fn zone_host_inbound_from_snapshot(zone: &ZoneSnapshot) -> ZoneHostInbound {
-    zone_host_inbound_from_tokens_except(
+pub(in crate::afxdp) fn zone_host_inbound_from_snapshot(
+    zone: &ZoneSnapshot,
+    pcp_listen_port: u16,
+) -> ZoneHostInbound {
+    zone_host_inbound_from_tokens_with_pcp_port(
         &zone.host_inbound_system_services,
         &zone.host_inbound_protocols,
         &zone.host_inbound_protocols_except,
+        pcp_listen_port,
     )
 }
 
@@ -95,6 +99,27 @@ pub(in crate::afxdp) fn zone_host_inbound_from_tokens_except(
     hi.ndp_excluded = protocols_except
         .iter()
         .any(|t| t.trim().eq_ignore_ascii_case("ndp"));
+    hi
+}
+
+/// #20011: build a [`ZoneHostInbound`] with an explicit PCP listen port override
+/// (when `pcp_listen_port > 0` and `"pcp"` is explicitly admitted in `services`).
+pub(in crate::afxdp) fn zone_host_inbound_from_tokens_with_pcp_port(
+    services: &[String],
+    protocols: &[String],
+    protocols_except: &[String],
+    pcp_listen_port: u16,
+) -> ZoneHostInbound {
+    let mut hi = zone_host_inbound_from_tokens_except(services, protocols, protocols_except);
+    if pcp_listen_port > 0
+        && pcp_listen_port != 5351
+        && services
+            .iter()
+            .any(|s| s.trim().eq_ignore_ascii_case("pcp"))
+    {
+        hi.udp_ports.remove(&5351);
+        hi.udp_ports.insert(pcp_listen_port);
+    }
     hi
 }
 
@@ -170,20 +195,25 @@ const KNOWN_SYSTEM_SERVICE_TOKENS: &[&str] = &[
     // system-service), so it is EXCLUDED from the `all` expansion below via
     // HOST_INBOUND_NON_JUNOS_SERVICES.
     "gre",
+    // #20011: `pcp` is an xpf EXTENSION (RFC 6887 PCP, UDP/5351 default),
+    // EXCLUDED from Junos `system-services all` via
+    // HOST_INBOUND_NON_JUNOS_SERVICES.
+    "pcp",
 ];
 
 /// xpf-only `system-services` tokens — the Rust mirror of the Go SSOT
-/// config.HostInboundNonJunosSystemServices (#3226). Junos scopes
+/// config.HostInboundNonJunosSystemServices (#3226, #20011). Junos scopes
 /// `system-services all` to the DEFINED system services, and its service list
 /// carries no raw IP protocol; xpf additionally accepts `gre` (IP protocol 47)
-/// because operator configs list it there, and `r-exec`/`rexec` (tcp/512),
+/// because operator configs list it there, `pcp` (RFC 6887 PCP, UDP/5351),
+/// and `r-exec`/`rexec` (tcp/512),
 /// which Juniper's host-inbound list does not document at all and which — unlike
 /// the port-neutral xpf spellings webapi-*/netconf-ssh — opens a port no other
 /// token opens. Folding an xpf-only token into the `all` expansion would make
 /// `all` open a protocol or port Junos's `all` never opens, so these are
 /// excluded from the expansion and must be listed explicitly. Keep in lockstep
 /// with the Go set (the #3486 parity test guards this).
-const HOST_INBOUND_NON_JUNOS_SERVICES: &[&str] = &["gre", "r-exec", "rexec"];
+const HOST_INBOUND_NON_JUNOS_SERVICES: &[&str] = &["gre", "pcp", "r-exec", "rexec"];
 
 /// Recognized JUNOS `system-services` tokens xpf has no authoritative listening
 /// tuple to admit for — the Rust mirror of the Go SSOT
@@ -446,6 +476,12 @@ fn classify_system_service(token: &str, hi: &mut ZoneHostInbound) {
         // ha-cluster config wan zone). Treat it as IP protocol 47.
         "gre" => {
             hi.ip_protocols.insert(47);
+        }
+        // #20011: xpf-only RFC 6887 PCP service (UDP/5351 default, dual-family;
+        // excluded from Junos `system-services all` via
+        // HOST_INBOUND_NON_JUNOS_SERVICES).
+        "pcp" => {
+            hi.udp_ports.insert(5351);
         }
         // Unknown / unmapped service token: ignore (fail-closed).
         _ => {}

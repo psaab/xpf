@@ -594,10 +594,10 @@ const (
 	// ControlRequest.EvpnDomains, ControlResponse.{VxlanVteps,EvpnEntries}).
 	//
 	// v90 -> v91 (#19734): SourceNATRuleSnapshot carries `rule_set` on the wire
-	// so the helper binds shared-pool PCP grants to their originating
-	// `<rule_set>/<name>` selector and outside zone rather than the first rule
-	// referencing the pool. Exact equality fences v90 helpers that ignore it.
-	ProtocolVersion = 91
+	// for shared-pool PCP grant selector attribution.
+	// v91 -> v92 (#20011): ConfigSnapshot carries `pcp_listen_port` so Rust
+	// AF_XDP host-inbound honors custom `security nat pcp listen-port`.
+	ProtocolVersion = 92
 
 	// MinProtocolMultiZoneScopedPolicy is the FIRST snapshot protocol version
 	// that can represent a multi-zone scoped global policy — the plural
@@ -1425,9 +1425,9 @@ type ConfigSnapshot struct {
 	// whose flow-cache and session-policy decisions were made for the old
 	// content leaves those decisions fresh.
 	ContentDigest string `json:"content_digest,omitempty"`
-	// GeoIP (#19584) carries compiled country/ASN prefix tables for lock-free
-	// multibit tries in the Rust helper.
-	GeoIP *GeoIPTableSnapshot `json:"geoip,omitempty"`
+	// GeoIP (#19584) carries compiled country/ASN prefix tables for lock-free tries.
+	GeoIP         *GeoIPTableSnapshot `json:"geoip,omitempty"`
+	PCPListenPort uint16              `json:"pcp_listen_port,omitempty"` // #20011
 	// #19575: native userspace L2 bridge domains and stateless L2 filters.
 	BridgeDomains []BridgeDomainSnapshot `json:"bridge_domains,omitempty"`
 	L2Filters     []L2FilterSnapshot     `json:"l2_filters,omitempty"`

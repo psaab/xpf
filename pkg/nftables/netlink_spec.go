@@ -41,6 +41,7 @@ type HostInboundZoneView struct {
 	SystemServices       []string
 	Protocols            []string
 	ProtocolsExcept      []string // #15671: raw except tokens
+	PCPListenPort        uint16   // #20011: configured PCP UDP listen port (0 = default 5351)
 	MulticastRules       []config.HostInboundMulticastRule
 	V4Addrs              []string
 	V6Addrs              []string

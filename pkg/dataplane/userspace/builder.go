@@ -298,6 +298,7 @@ func buildSnapshotWithSchedulerStateAndNATCountersAndFailClosedProvider(cfg *con
 		// #16841: `system internet-options no-ipv6-reject-zero-hop-limit`
 		// admits hop-limit-0 IPv6 to local addresses (default: drop).
 		NoIPv6RejectZeroHopLimit: cfg.System.InternetOptions != nil && cfg.System.InternetOptions.NoIPv6RejectZeroHopLimit,
+		PCPListenPort:            configPCPListenPort(cfg),
 		Policies:                 policies,
 		PolicyRematchExtensive:   cfg.Security.PolicyRematchExtensive,
 		// #3303: thread feedOverlay into the NAT builders so a NAT rule scoped
@@ -639,4 +640,16 @@ func clusterNodeID(cfg *config.Config) uint8 {
 		return 0
 	}
 	return 1
+}
+
+// configPCPListenPort returns the configured `security nat pcp listen-port`
+// when PCP is enabled and not disabled, or 0 for default UDP/5351 (#20011).
+func configPCPListenPort(cfg *config.Config) uint16 {
+	if cfg == nil || cfg.Security.NAT.PCP == nil || !cfg.Security.NAT.PCP.Enabled || cfg.Security.NAT.PCP.Disable {
+		return 0
+	}
+	if cfg.Security.NAT.PCP.ListenPort <= 0 || cfg.Security.NAT.PCP.ListenPort > 65535 {
+		return 0
+	}
+	return uint16(cfg.Security.NAT.PCP.ListenPort)
 }
