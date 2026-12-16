@@ -112,6 +112,8 @@ class CaptureIperfActiveFwTests(unittest.TestCase):
         status_probe_timeout: int | None = None,
         family: str = "6",
         tcpdump_banner_mode: str = "text",
+        cluster_env: str | None = None,
+        extra_args: list[str] | None = None,
         stdin_text: str | None = None,
         check_stdin: bool = False,
         run_timeout: int = 15,
@@ -158,14 +160,14 @@ class CaptureIperfActiveFwTests(unittest.TestCase):
                     case "$*" in
                       *"show chassis cluster status"*)
                         case "$vm" in
-                          *:xpf-userspace-fw0)
+                          *fw0)
                             if [[ "${{FW0_SLEEP_SEC:-0}}" -gt 0 ]]; then
                               exec sleep "$FW0_SLEEP_SEC"
                             fi
                             cat "$FW0_STATUS_FILE"
                             exit "$FW0_STATUS_RC"
                             ;;
-                          *:xpf-userspace-fw1)
+                          *fw1)
                             if [[ "${{FW1_SLEEP_SEC:-0}}" -gt 0 ]]; then
                               exec sleep "$FW1_SLEEP_SEC"
                             fi
@@ -238,17 +240,23 @@ class CaptureIperfActiveFwTests(unittest.TestCase):
                 env["TMPDIR"] = os.environ["TMPDIR"]
             if status_probe_timeout is not None:
                 env["STATUS_PROBE_TIMEOUT"] = str(status_probe_timeout)
+            if cluster_env is not None:
+                env["BPFRX_CLUSTER_ENV"] = cluster_env
+
+            cmd = [
+                str(CAPTURE_IPERF),
+                "--family",
+                family,
+                "--duration",
+                "1",
+                "--artifact-dir",
+                str(artifact_dir),
+            ]
+            if extra_args:
+                cmd.extend(extra_args)
 
             proc = subprocess.run(
-                [
-                    str(CAPTURE_IPERF),
-                    "--family",
-                    family,
-                    "--duration",
-                    "1",
-                    "--artifact-dir",
-                    str(artifact_dir),
-                ],
+                cmd,
                 env=env,
                 input=stdin_text,
                 capture_output=True,
@@ -1094,6 +1102,105 @@ class CaptureIperfActiveFwTests(unittest.TestCase):
             any("iperf3 " in line for line in res.incus_lines),
             f"iperf3 must not run when target tcpdump fails: {res.incus_lines}",
         )
+
+    # ---- BPFRX_CLUSTER_ENV identity consistency (#20410) -----------------
+
+    def test_tcp_cluster_env_family4_derives_consistent_tcp_identities(self) -> None:
+        fw0 = _status(
+            "node0",
+            [
+                (0, [("node0", 200, "primary"), ("node1", 100, "secondary")]),
+                (1, [("node0", 200, "primary"), ("node1", 100, "secondary")]),
+            ],
+        )
+        fw1 = _status(
+            "node1",
+            [
+                (0, [("node1", 100, "secondary"), ("node0", 200, "primary")]),
+                (1, [("node1", 100, "secondary"), ("node0", 200, "primary")]),
+            ],
+        )
+        res = self._run_capture(
+            fw0_status=fw0,
+            fw1_status=fw1,
+            family="4",
+            cluster_env="test/incus/tcp-userspace-cluster.env",
+        )
+        self.assertEqual(res.proc.returncode, 0, res.proc.stderr)
+        self.assertTrue(res.incus_lines)
+        for line in res.incus_lines:
+            self.assertNotIn("loss:", line, f"cross-cluster loss ref leaked: {line}")
+            self.assertNotIn("xpf-userspace-", line, f"loss fw leaked: {line}")
+            self.assertNotIn("cluster-userspace-host", line, f"loss client leaked: {line}")
+        self.assertIn("exec tcp:xpf-tcp-fw0 -- cli -c show chassis cluster status", res.incus_lines)
+        self.assertIn("exec tcp:xpf-tcp-fw1 -- cli -c show chassis cluster status", res.incus_lines)
+        self.assertTrue(
+            any("exec tcp:cluster-tcp-host -- iperf3 -c 172.16.80.210" in l for l in res.incus_lines),
+            f"expected tcp client targeting tcp v4 IP: {res.incus_lines}",
+        )
+        self.assertTrue(
+            any("exec tcp:xpf-tcp-target -- timeout " in l for l in res.incus_lines),
+            f"expected target capture on tcp:xpf-tcp-target: {res.incus_lines}",
+        )
+        self.assertEqual(res.grpcurl_lines, [])
+        self.assertIn("project=tcp\n", res.summary)
+        self.assertIn("active_firewall=xpf-tcp-fw0\n", res.summary)
+        self.assertIn("active_firewall_ref=tcp:xpf-tcp-fw0\n", res.summary)
+        self.assertIn("client=tcp:cluster-tcp-host\n", res.summary)
+        self.assertIn("target_instance=tcp:xpf-tcp-target\n", res.summary)
+        self.assertIn("target=172.16.80.210\n", res.summary)
+
+    def test_tcp_cluster_env_family6_avoids_loss_grpc_server_and_uses_tcp_target(
+        self,
+    ) -> None:
+        fw0 = _status("node0", [(1, [("node0", 100, "secondary")])])
+        fw1 = _status("node1", [(1, [("node1", 200, "primary")])])
+        res = self._run_capture(
+            fw0_status=fw0,
+            fw1_status=fw1,
+            family="6",
+            cluster_env="test/incus/tcp-userspace-cluster.env",
+        )
+        self.assertEqual(res.proc.returncode, 0, res.proc.stderr)
+        self.assertEqual(
+            res.grpcurl_lines,
+            [],
+            f"tcp family 6 must not call loss gRPC capture server: {res.grpcurl_lines}",
+        )
+        for line in res.incus_lines:
+            self.assertNotIn("loss:", line, f"cross-cluster loss ref leaked: {line}")
+        self.assertTrue(
+            any(
+                "exec tcp:cluster-tcp-host -- iperf3 -6 -c 2001:559:8585:80::210" in l
+                for l in res.incus_lines
+            ),
+            f"expected tcp client targeting tcp v6 IP: {res.incus_lines}",
+        )
+        self.assertTrue(
+            any("exec tcp:xpf-tcp-target -- timeout " in l for l in res.incus_lines),
+            f"expected target-side tcpdump on tcp:xpf-tcp-target: {res.incus_lines}",
+        )
+        self.assertIn("project=tcp\n", res.summary)
+        self.assertIn("active_firewall_ref=tcp:xpf-tcp-fw1\n", res.summary)
+        self.assertIn("client=tcp:cluster-tcp-host\n", res.summary)
+        self.assertIn("target_instance=tcp:xpf-tcp-target\n", res.summary)
+        self.assertIn("target=2001:559:8585:80::210\n", res.summary)
+        self.assertNotIn("172.16.80.200:50051", res.summary)
+
+    def test_conflicting_project_flag_with_tcp_env_fails_closed_before_incus(self) -> None:
+        fw0 = _status("node0", [(1, [("node0", 200, "primary")])])
+        fw1 = _status("node1", [(1, [("node1", 100, "secondary")])])
+        res = self._run_capture(
+            fw0_status=fw0,
+            fw1_status=fw1,
+            family="4",
+            cluster_env="test/incus/tcp-userspace-cluster.env",
+            extra_args=["--project", "loss"],
+        )
+        self.assertEqual(res.proc.returncode, 2)
+        self.assertIn("conflicting --project 'loss'", res.proc.stderr)
+        self.assertEqual(res.incus_lines, [], "must not run incus on project/env conflict")
+        self._assert_no_capture_side_effects(res)
 
 
 if __name__ == "__main__":

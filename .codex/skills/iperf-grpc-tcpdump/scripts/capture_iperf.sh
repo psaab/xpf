@@ -13,13 +13,13 @@ Options:
   --bpf-filter EXPR         Capture filter. Default: port 5201
   --artifact-dir DIR        Output directory. Default: /tmp/iperf-grpc-tcpdump-<timestamp>
   --capture-server HOST:PORT
-                            gRPC endpoint. Default for family 6: 172.16.80.200:50051; family 4 captures on the target.
-  --capture-interface IFACE Capture interface (family 6: gRPC server, family 4: target instance). Default: eth0
-  --target-instance VM      IPv4 target capture instance. Default: MOUSE_TARGET_NAME from the cluster env
-  --client INSTANCE         Client instance. Default: cluster-userspace-host
-  --fw0 INSTANCE            Firewall node0 instance. Default: xpf-userspace-fw0
-  --fw1 INSTANCE            Firewall node1 instance. Default: xpf-userspace-fw1
-  --project NAME            Incus project/prefix. Default: loss
+                            gRPC endpoint. Default on loss family 6: 172.16.80.200:50051; other clusters/family 4 capture on the target instance.
+  --capture-interface IFACE Capture interface (gRPC server or target instance). Default: eth0
+  --target-instance VM      Target capture instance. Default: MOUSE_TARGET_NAME from the cluster env
+  --client INSTANCE         Client instance. Default: CLUSTER_LAN_HOST_NAME from the cluster env
+  --fw0 INSTANCE            Firewall node0 instance. Default: FW0_NAME from the cluster env
+  --fw1 INSTANCE            Firewall node1 instance. Default: FW1_NAME from the cluster env
+  --project NAME            Incus project/prefix. Default: INCUS_REMOTE from the cluster env (fallback: loss)
   --help                    Show this help.
 EOF
 }
@@ -328,11 +328,18 @@ BPF_FILTER="port 5201"
 ARTIFACT_DIR=""
 CAPTURE_SERVER=""
 CAPTURE_INTERFACE="eth0"
-CLIENT_VM="cluster-userspace-host"
-FW0_VM="xpf-userspace-fw0"
-FW1_VM="xpf-userspace-fw1"
-PROJECT="loss"
-TARGET_VM="${MOUSE_TARGET_NAME}"
+ENV_PROJECT="${INCUS_REMOTE:-loss}"
+CLIENT_VM="${CLUSTER_LAN_HOST_NAME:-cluster-userspace-host}"
+FW0_VM="${FW0_NAME:-xpf-userspace-fw0}"
+FW1_VM="${FW1_NAME:-xpf-userspace-fw1}"
+PROJECT="$ENV_PROJECT"
+TARGET_VM="${MOUSE_TARGET_NAME:-xpf-mouse-target}"
+PROJECT_SET=0
+CLIENT_SET=0
+FW0_SET=0
+FW1_SET=0
+TARGET_SET=0
+TARGET_VM_SET=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -340,16 +347,16 @@ while [[ $# -gt 0 ]]; do
     --parallel) PARALLEL="${2:-}"; shift 2 ;;
     --duration) DURATION="${2:-}"; shift 2 ;;
     --cport) CPORT="${2:-}"; shift 2 ;;
-    --target) TARGET="${2:-}"; shift 2 ;;
+    --target) TARGET="${2:-}"; TARGET_SET=1; shift 2 ;;
     --bpf-filter) BPF_FILTER="${2:-}"; shift 2 ;;
     --artifact-dir) ARTIFACT_DIR="${2:-}"; shift 2 ;;
     --capture-server) CAPTURE_SERVER="${2:-}"; shift 2 ;;
     --capture-interface) CAPTURE_INTERFACE="${2:-}"; shift 2 ;;
-    --client) CLIENT_VM="${2:-}"; shift 2 ;;
-    --fw0) FW0_VM="${2:-}"; shift 2 ;;
-    --target-instance) TARGET_VM="${2:-}"; shift 2 ;;
-    --fw1) FW1_VM="${2:-}"; shift 2 ;;
-    --project) PROJECT="${2:-}"; shift 2 ;;
+    --client) CLIENT_VM="${2:-}"; CLIENT_SET=1; shift 2 ;;
+    --fw0) FW0_VM="${2:-}"; FW0_SET=1; shift 2 ;;
+    --target-instance) TARGET_VM="${2:-}"; TARGET_VM_SET=1; shift 2 ;;
+    --fw1) FW1_VM="${2:-}"; FW1_SET=1; shift 2 ;;
+    --project) PROJECT="${2:-}"; PROJECT_SET=1; shift 2 ;;
     --help|-h) usage; exit 0 ;;
     *)
       echo "unknown option: $1" >&2
@@ -365,6 +372,17 @@ done
   exit 2
 }
 
+if [[ "$PROJECT_SET" == "1" && -n "${INCUS_REMOTE:-}" && "$PROJECT" != "$INCUS_REMOTE" ]]; then
+  USE_TARGET_CAPTURE_CHECK=0
+  if [[ "$FAMILY" == "4" || ( -z "$CAPTURE_SERVER" && "$PROJECT" != "loss" ) ]]; then
+    USE_TARGET_CAPTURE_CHECK=1
+  fi
+  if [[ "$FW0_SET" != "1" || "$FW1_SET" != "1" || "$CLIENT_SET" != "1" || "$TARGET_SET" != "1" || ( "$USE_TARGET_CAPTURE_CHECK" == "1" && "$TARGET_VM_SET" != "1" ) ]]; then
+    echo "conflicting --project '${PROJECT}' with sourced cluster env remote '${INCUS_REMOTE}' (BPFRX_CLUSTER_ENV=${BPFRX_CLUSTER_ENV:-default}): set matching BPFRX_CLUSTER_ENV or pass explicit --fw0/--fw1/--client/--target/--target-instance overrides" >&2
+    exit 2
+  fi
+fi
+
 require_cmd incus
 require_cmd iperf3
 require_cmd python3
@@ -377,8 +395,12 @@ if [[ -z "$TARGET" ]]; then
     TARGET="$IPERF_TARGET6"
   fi
 fi
-if [[ "$FAMILY" == "6" && -z "$CAPTURE_SERVER" ]]; then
+if [[ "$FAMILY" == "6" && -z "$CAPTURE_SERVER" && "$PROJECT" == "loss" ]]; then
   CAPTURE_SERVER="172.16.80.200:50051"
+fi
+USE_TARGET_CAPTURE=0
+if [[ "$FAMILY" == "4" || -z "$CAPTURE_SERVER" ]]; then
+  USE_TARGET_CAPTURE=1
 fi
 [[ -z "$CAPTURE_SERVER" ]] || require_cmd grpcurl
 
@@ -434,10 +456,10 @@ if [[ -n "$CAPTURE_SERVER" ]]; then
   ) >"$SERVER_OUT" 2>&1 &
   CAP_PID=$!
 else
-  printf 'not started: IPv4 target-side capture is in target-tcpdump.txt\n' >"$SERVER_OUT"
+  printf 'not started: target-side capture is in target-tcpdump.txt\n' >"$SERVER_OUT"
 fi
 
-if [[ "$FAMILY" == "4" ]]; then
+if [[ "$USE_TARGET_CAPTURE" == "1" ]]; then
   if ! incus exec "${PROJECT}:${TARGET_VM}" -- sh -c 'command -v tcpdump >/dev/null 2>&1' </dev/null; then
     echo "target capture requires tcpdump on ${PROJECT}:${TARGET_VM}" >&2
     exit 1
@@ -462,7 +484,7 @@ if [[ "$FAMILY" == "4" ]]; then
     exit 1
   fi
 else
-  printf 'not started: IPv6 target capture is in server-grpc.txt\n' >"$TARGET_OUT"
+  printf 'not started: gRPC target capture is in server-grpc.txt\n' >"$TARGET_OUT"
 fi
 
 (
@@ -495,7 +517,7 @@ wait_bg "$WAN_PID"
 
 incus exec "${PROJECT}:${ACTIVE_FW}" -- cli -c 'show chassis cluster data-plane statistics' </dev/null >"$FW_STATS_AFTER"
 
-if [[ "$FAMILY" == "4" ]]; then
+if [[ "$USE_TARGET_CAPTURE" == "1" ]]; then
   WIRE_CAPTURE="target-tcpdump.txt"
 else
   WIRE_CAPTURE="server-grpc.txt"
@@ -503,12 +525,16 @@ fi
 
 {
   echo "artifacts=$ARTIFACT_DIR"
+  echo "project=$PROJECT"
   echo "active_firewall=$ACTIVE_FW"
+  echo "active_firewall_ref=${PROJECT}:${ACTIVE_FW}"
   echo "firewall_lan_if=$FW_LAN_IF"
   echo "firewall_wan_if=$FW_WAN_IF"
   echo "firewall_tcpdump_note=fw-lan.txt/fw-wan.txt are in-VM tcpdump and blind to AF_XDP fast-path flows (#16111); empty files do not prove the flow was absent - use ${WIRE_CAPTURE} plus fw-stats deltas"
   echo "client=${PROJECT}:${CLIENT_VM}"
+  echo "target_instance=${PROJECT}:${TARGET_VM}"
   echo "target=$TARGET"
+  [[ -n "$CAPTURE_SERVER" ]] && echo "capture_server=$CAPTURE_SERVER"
   echo "family=$FAMILY"
   echo "parallel=$PARALLEL"
   echo "duration=$DURATION"
