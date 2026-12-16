@@ -574,7 +574,7 @@ pub(super) fn apply_snapshot(
     // into `build_reconcile_forwarding` in the orchestrator's pre-teardown
     // stage.
     let mut fds = fds;
-    let new_forwarding = std::mem::take(&mut fds.forwarding);
+    let mut new_forwarding = std::mem::take(&mut fds.forwarding);
 
     coord.validation = ValidationState {
         snapshot_installed: true,
@@ -649,6 +649,7 @@ pub(super) fn apply_snapshot(
     // snapshot-wide ServerState mutex excludes sync_session for the whole
     // reconcile) and is exactly what #7209 makes reachable, which is why the
     // filter must move rather than be dropped as dead.
+    coord.gre_seq_cache.adopt_forwarding(&mut new_forwarding);
     coord.forwarding = new_forwarding;
     coord.lease_export_captures.clear();
     coord.set_ipsec_tunnel_rows_from_snapshot(snapshot);

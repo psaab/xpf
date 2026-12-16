@@ -473,6 +473,9 @@ pub struct Coordinator {
     pub(crate) lb: Arc<crate::lb::LbEngine>,
     /// #19808: Shared pluggable PktIo / bond / GSO / Tunnel-GRO runtime.
     pub(crate) pktio: Arc<crate::pktio::runtime::PktIoRuntime>,
+    /// #20100: Control-plane RFC 2890 GRE sequence cache retained across
+    /// reconciles, link flaps, and HA takeovers.
+    pub(in crate::afxdp) gre_seq_cache: crate::afxdp::types::GreSeqCache,
     /// #7209: shared behind one `Arc` so a session-domain handle can hold the
     /// SAME manager the coordinator mutates through, rather than a snapshot of
     /// it. Every `SessionManager` method already takes `&self` — its maps are
@@ -866,6 +869,7 @@ impl Coordinator {
             neighbors,
             lb,
             pktio,
+            gre_seq_cache: crate::afxdp::types::GreSeqCache::new(),
             sessions,
             forwarding,
             fabric_plan_replan_required: false,

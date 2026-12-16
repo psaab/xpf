@@ -188,11 +188,23 @@ pub(super) fn populate_tunnel_endpoints(
             state.tunnel_endpoints_down.insert(endpoint.id);
         }
         if endpoint.sequence_numbers && kind == TunnelKind::Gre {
+            let ident = crate::afxdp::types::GreSeqIdentity {
+                outer_family,
+                source,
+                destination,
+                key: endpoint.key,
+            };
+            let seq_state = state
+                .parity
+                .gre_seq_by_identity
+                .entry(ident)
+                .or_insert_with(|| std::sync::Arc::new(crate::afxdp::types::GreSequenceState::new()))
+                .clone();
             state
                 .parity
                 .gre_seq_states
                 .entry(endpoint.id)
-                .or_insert_with(|| std::sync::Arc::new(crate::afxdp::types::GreSequenceState::new()));
+                .or_insert(seq_state);
         }
         // #5193 (A1-b7-F1): ids are unique by the preflight above, but two rows
         // can still name one ifindex (two logical names resolved to the same

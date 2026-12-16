@@ -22,32 +22,40 @@ pub(super) fn populate_parity_extensions(
     populate_loopback_peers(snapshot, state);
 }
 
-/// Carry over `Arc<GreSequenceState>` only when `(id, source, destination, key)`
-/// is unchanged and the tunnel remained administratively/link up across the
-/// reload (a tunnel endpoint reconfiguration or down->up flap resets sequence
-/// numbers cleanly).
+/// Carry over `Arc<GreSequenceState>` across reloads, tunnel link flaps, and
+/// tunnel ID renumbering whenever `(outer_family, source, destination, key)`
+/// matches (#20100). A remote RFC 2890 / Linux `ip_gre` `iseq` receiver retains
+/// its expected `i_seqno` across local link flaps, so resetting TX seq to 0
+/// blackholes the tunnel until the counter catches up.
 fn carry_over_gre_seq_states(state: &mut ForwardingState, previous: Option<&ForwardingState>) {
     let Some(prev) = previous else {
         return;
     };
-    for (&id, seq_state) in &prev.parity.gre_seq_states {
-        if !state.parity.gre_seq_states.contains_key(&id) {
+    let mut carried: Vec<(u16, crate::afxdp::types::GreSeqIdentity, Arc<crate::afxdp::types::GreSequenceState>)> =
+        Vec::new();
+    for (&id, new_ep) in &state.tunnel_endpoints {
+        if new_ep.kind != TunnelKind::Gre || !state.parity.gre_seq_states.contains_key(&id) {
             continue;
         }
-        let (Some(old_ep), Some(new_ep)) = (
-            prev.tunnel_endpoints.get(&id),
-            state.tunnel_endpoints.get(&id),
-        ) else {
-            continue;
-        };
-        let same_identity = old_ep.source == new_ep.source
-            && old_ep.destination == new_ep.destination
-            && old_ep.key == new_ep.key;
-        let stayed_up = !prev.egress_link_down.contains(&old_ep.logical_ifindex)
-            && !state.egress_link_down.contains(&new_ep.logical_ifindex);
-        if same_identity && stayed_up {
-            state.parity.gre_seq_states.insert(id, Arc::clone(seq_state));
+        let ident = crate::afxdp::types::GreSeqIdentity::from_endpoint(new_ep);
+        let prev_state = prev
+            .parity
+            .gre_seq_states
+            .get(&id)
+            .filter(|_| {
+                prev.tunnel_endpoints
+                    .get(&id)
+                    .map(crate::afxdp::types::GreSeqIdentity::from_endpoint)
+                    == Some(ident)
+            })
+            .or_else(|| prev.parity.gre_seq_by_identity.get(&ident));
+        if let Some(seq_state) = prev_state {
+            carried.push((id, ident, Arc::clone(seq_state)));
         }
+    }
+    for (id, ident, seq_state) in carried {
+        state.parity.gre_seq_states.insert(id, Arc::clone(&seq_state));
+        state.parity.gre_seq_by_identity.insert(ident, seq_state);
     }
 }
 

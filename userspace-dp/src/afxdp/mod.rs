@@ -2091,3 +2091,6 @@ mod tests_mpls_sync_19810;
 #[cfg(test)]
 #[path = "tests_qinq_wcmp_19726.rs"]
 mod tests_qinq_wcmp_19726;
+#[cfg(test)]
+#[path = "tests_gre_seq_continuity_20100.rs"]
+mod tests_gre_seq_continuity_20100;

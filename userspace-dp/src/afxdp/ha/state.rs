@@ -122,6 +122,18 @@ impl crate::afxdp::Coordinator {
                 }
             }
         }
+        // #20100: advance RFC 2890 GRE TX sequence counters for newly activated
+        // HA redundancy groups BEFORE publishing the active `rg_runtime` so the
+        // first post-takeover packet can never carry a zero/behind sequence
+        // number against a strict Linux `ip_gre` `iseq` receiver.
+        if !activated_rgs.is_empty() {
+            let live_runtime = self.ha.runtime_reader().load();
+            self.gre_seq_cache.advance_for_activated_rgs(
+                &activated_rgs,
+                &self.forwarding,
+                Some(live_runtime.forwarding()),
+            );
+        }
         let state = Arc::new(state);
         self.ha.rg_runtime.store(Arc::clone(&state));
         // #19575 / #19994: propagate lease-aware HA RG state to the shared L2 runtime and
@@ -476,5 +488,33 @@ impl crate::afxdp::Coordinator {
     /// Returns the monotonic timestamp (secs) of the last HA flow cache flush.
     pub fn last_cache_flush_at(&self) -> u64 {
         self.last_cache_flush_at.load(Ordering::Relaxed)
+    }
+
+    /// Record a peer-synced (or restart-persisted) RFC 2890 GRE TX sequence
+    /// high-water mark onto this coordinator's cache and live forwarding state (#20100).
+    #[cfg(test)]
+    pub(in crate::afxdp) fn sync_gre_tx_seq(
+        &self,
+        ident: crate::afxdp::types::GreSeqIdentity,
+        peer_tx_seq: u32,
+    ) {
+        let live_runtime = self.ha.runtime_reader().load();
+        self.gre_seq_cache.sync_peer_tx_seq(
+            ident,
+            peer_tx_seq,
+            &self.forwarding,
+            Some(live_runtime.forwarding()),
+        );
+    }
+
+    /// Snapshot live RFC 2890 GRE TX sequence counters keyed by stable tunnel
+    /// identity for HA sync or helper restart persistence (#20100).
+    #[cfg(test)]
+    pub(in crate::afxdp) fn snapshot_gre_tx_seqs(
+        &self,
+    ) -> Vec<(crate::afxdp::types::GreSeqIdentity, u32)> {
+        let live_runtime = self.ha.runtime_reader().load();
+        self.gre_seq_cache
+            .snapshot_tx_seqs(&self.forwarding, Some(live_runtime.forwarding()))
     }
 }

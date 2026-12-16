@@ -349,7 +349,7 @@ impl super::Coordinator {
         // preflight above. Passing it into the full forwarding build reuses
         // that parse while keeping all other build checks in their original
         // order.
-        let new_forwarding = match build_forwarding_state_with_preparsed_policy_previous_and_dynamic(
+        let mut new_forwarding = match build_forwarding_state_with_preparsed_policy_previous_and_dynamic(
             snapshot,
             &self.policy_counters,
             &self.nat_counters,
@@ -599,6 +599,7 @@ impl super::Coordinator {
         // #19034: the fabric links a cached FabricRedirect took its MACs
         // from, judged against the final set after the preserved-link merge.
         let old_fabrics = self.forwarding.fabrics.clone();
+        self.gre_seq_cache.adopt_forwarding(&mut new_forwarding);
         self.forwarding = new_forwarding;
         self.lease_export_captures.clear();
         self.set_ipsec_tunnel_rows_from_snapshot(snapshot);

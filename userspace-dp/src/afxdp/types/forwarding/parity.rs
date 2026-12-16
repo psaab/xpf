@@ -10,7 +10,7 @@
 // within one 64-byte cache line.
 
 use super::super::*;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// Precomputed power-of-2 weighted ECMP bucket table (#19587).
 /// Empty for single-path routes (zero allocation). For multi-path routes,
@@ -92,6 +92,11 @@ pub(in crate::afxdp) struct LoopbackPeerEndpoint {
 #[derive(Debug, Default)]
 struct AlignedGreTxSeq {
     tx_seq: AtomicU32,
+    /// #20100: distinguishes an uninitialized standby (`tx_seq == 0`, never
+    /// emitted or synced) from a live counter that wrapped back to 0 so
+    /// syncing a peer counter in `[0x8000_0000, 0xFFFF_FFFF]` is accepted
+    /// unconditionally without signed-modular rejection.
+    tx_initialized: AtomicBool,
 }
 
 #[repr(align(64))]
@@ -108,6 +113,34 @@ struct AlignedGreRxSeq {
 
 const GRE_RX_SEQ_INIT_BIT: u64 = 1u64 << 32;
 
+/// #20100: forward TX sequence headroom applied on HA RG activation / failover
+/// so a promoted node's first GRE packet never falls behind a remote RFC 2890 /
+/// Linux `ip_gre` `iseq` receiver's retained `i_seqno` (absorbs >1M unsynced
+/// in-flight packets while consuming <0.05% of the signed 2^31 forward window).
+pub(in crate::afxdp) const GRE_HA_TAKEOVER_SEQ_HEADROOM: u32 = 1 << 20;
+
+/// Stable tunnel-identity key for carrying over RFC 2890 GRE sequence state
+/// across link flaps, tunnel ID renumbering, full reconciles, and HA sync (#20100).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::afxdp) struct GreSeqIdentity {
+    pub(in crate::afxdp) outer_family: i32,
+    pub(in crate::afxdp) source: IpAddr,
+    pub(in crate::afxdp) destination: IpAddr,
+    pub(in crate::afxdp) key: u32,
+}
+
+impl GreSeqIdentity {
+    #[inline]
+    pub(in crate::afxdp) fn from_endpoint(ep: &crate::afxdp::TunnelEndpoint) -> Self {
+        Self {
+            outer_family: ep.outer_family,
+            source: ep.source,
+            destination: ep.destination,
+            key: ep.key,
+        }
+    }
+}
+
 /// Per-tunnel RFC 2890 GRE sequence number counter and decap ordering tracker.
 /// TX and RX state reside on distinct 64-byte cache lines to eliminate false
 /// sharing between TX encap and RX decap workers across cores (#19587).
@@ -123,10 +156,86 @@ impl GreSequenceState {
         Self::default()
     }
 
+    #[cfg(test)]
+    pub(in crate::afxdp) fn with_initial_tx_seq(initial_tx_seq: u32) -> Self {
+        Self {
+            tx: AlignedGreTxSeq {
+                tx_seq: AtomicU32::new(initial_tx_seq),
+                tx_initialized: AtomicBool::new(true),
+            },
+            rx: AlignedGreRxSeq::default(),
+        }
+    }
+
     /// Allocate the next monotonic RFC 2890 TX sequence number (0, 1, 2, ...).
     #[inline]
     pub(in crate::afxdp) fn next_tx_seq(&self) -> u32 {
+        if !self.tx.tx_initialized.load(Ordering::Relaxed) {
+            self.tx.tx_initialized.store(true, Ordering::Release);
+        }
         self.tx.tx_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Read the current next-to-emit TX sequence number.
+    #[inline]
+    pub(in crate::afxdp) fn current_tx_seq(&self) -> u32 {
+        self.tx.tx_seq.load(Ordering::Acquire)
+    }
+
+    /// Monotonically advance `tx_seq` to at least `floor` using RFC 2890 signed
+    /// 32-bit modular comparison so concurrent TX workers never rewind (#20100).
+    /// When the local TX state is uninitialized (e.g. cold standby receiving a
+    /// peer counter in `[0x8000_0000, 0xFFFF_FFFF]`), accept `floor`
+    /// unconditionally.
+    pub(in crate::afxdp) fn advance_tx_seq_at_least(&self, floor: u32) -> u32 {
+        loop {
+            let initialized = self.tx.tx_initialized.load(Ordering::Acquire);
+            let cur = self.tx.tx_seq.load(Ordering::Acquire);
+            if initialized && (floor.wrapping_sub(cur) as i32) <= 0 {
+                return cur;
+            }
+            if self
+                .tx
+                .tx_seq
+                .compare_exchange_weak(cur, floor, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.tx.tx_initialized.store(true, Ordering::Release);
+                return floor;
+            }
+        }
+    }
+
+    /// Advance `tx_seq` ahead of both the local counter and any peer-synced
+    /// high-water by `headroom` on HA RG activation/failover (#20100).
+    pub(in crate::afxdp) fn advance_tx_seq_for_ha_takeover(
+        &self,
+        synced_peer_tx_seq: Option<u32>,
+        headroom: u32,
+    ) -> u32 {
+        loop {
+            let initialized = self.tx.tx_initialized.load(Ordering::Acquire);
+            let cur = self.tx.tx_seq.load(Ordering::Acquire);
+            let mut base = cur;
+            if let Some(peer) = synced_peer_tx_seq {
+                if !initialized || (peer.wrapping_sub(base) as i32) > 0 {
+                    base = peer;
+                }
+            }
+            let target = base.wrapping_add(headroom);
+            if initialized && target == cur {
+                return cur;
+            }
+            if self
+                .tx
+                .tx_seq
+                .compare_exchange_weak(cur, target, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.tx.tx_initialized.store(true, Ordering::Release);
+                return target;
+            }
+        }
     }
 
     /// Validate and advance the RFC 2890 RX sequence window using modular
@@ -207,6 +316,9 @@ pub(in crate::afxdp) struct ParityForwardingExt {
     pub(in crate::afxdp) loopback_peers: FastMap<i32, LoopbackPeerEndpoint>,
     /// RFC 2890 GRE sequence states keyed by `tunnel_endpoint_id`.
     pub(in crate::afxdp) gre_seq_states: FastMap<u16, Arc<GreSequenceState>>,
+    /// RFC 2890 GRE sequence states indexed by stable tunnel identity so
+    /// reloads, link flaps, and ID renumbering retain monotonic sequence space (#20100).
+    pub(in crate::afxdp) gre_seq_by_identity: FastMap<GreSeqIdentity, Arc<GreSequenceState>>,
     /// Precomputed 256-slot static WCMP bucket tables built post-`sort_routes`
     /// and keyed by `(table_name_hash, sorted_route_index)` so same-preference
     /// QNH metric-tier rows on the same prefix never collide, while
@@ -322,5 +434,220 @@ impl ParityForwardingExt {
             return None;
         }
         self.wcmp_v6.get(&(Self::table_name_hash(table), route_idx))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct GreSeqCacheEntry {
+    state: Arc<GreSequenceState>,
+    synced_peer_tx_seq: Option<u32>,
+}
+
+/// Control-plane cache retaining per-identity RFC 2890 GRE sequence state and
+/// HA peer-synced high-water marks across full reconciles, tunnel flaps, and
+/// RG promotions (#20100). Never touched on the AF_XDP packet fast path.
+#[derive(Debug, Default)]
+pub(in crate::afxdp) struct GreSeqCache {
+    entries: std::sync::Mutex<FastMap<GreSeqIdentity, GreSeqCacheEntry>>,
+}
+
+impl GreSeqCache {
+    pub(in crate::afxdp) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reattach cached `Arc<GreSequenceState>` handles onto a newly built
+    /// `ForwardingState` so full reconciles (`reconcile(None)` -> `Some`),
+    /// tunnel flaps, and pre-snapshot peer syncs preserve monotonic TX/RX
+    /// sequence continuity (#20100).
+    pub(in crate::afxdp) fn adopt_forwarding(&self, forwarding: &mut ForwardingState) {
+        if forwarding.parity.gre_seq_states.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut replacements: Vec<(u16, GreSeqIdentity, Arc<GreSequenceState>)> = Vec::new();
+        for (&id, ep) in &forwarding.tunnel_endpoints {
+            if ep.kind != TunnelKind::Gre {
+                continue;
+            }
+            let Some(new_state) = forwarding.parity.gre_seq_states.get(&id) else {
+                continue;
+            };
+            let ident = GreSeqIdentity::from_endpoint(ep);
+            if let Some(existing) = guard.get(&ident) {
+                let new_tx = new_state.current_tx_seq();
+                existing.state.advance_tx_seq_at_least(new_tx);
+                replacements.push((id, ident, Arc::clone(&existing.state)));
+            } else {
+                guard.insert(
+                    ident,
+                    GreSeqCacheEntry {
+                        state: Arc::clone(new_state),
+                        synced_peer_tx_seq: None,
+                    },
+                );
+            }
+        }
+        for (id, ident, state) in replacements {
+            forwarding.parity.gre_seq_states.insert(id, Arc::clone(&state));
+            forwarding.parity.gre_seq_by_identity.insert(ident, state);
+        }
+    }
+
+    /// Record a peer-synced (or persisted) GRE TX sequence high-water mark and
+    /// advance any live sequence state for `ident` monotonically (#20100).
+    #[cfg(test)]
+    pub(in crate::afxdp) fn sync_peer_tx_seq(
+        &self,
+        ident: GreSeqIdentity,
+        peer_tx_seq: u32,
+        forwarding: &ForwardingState,
+        live_forwarding: Option<&ForwardingState>,
+    ) {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = guard.entry(ident).or_insert_with(|| {
+            let state = forwarding
+                .parity
+                .gre_seq_by_identity
+                .get(&ident)
+                .or_else(|| {
+                    live_forwarding.and_then(|lf| lf.parity.gre_seq_by_identity.get(&ident))
+                })
+                .cloned()
+                .unwrap_or_else(|| Arc::new(GreSequenceState::with_initial_tx_seq(peer_tx_seq)));
+            GreSeqCacheEntry {
+                state,
+                synced_peer_tx_seq: Some(peer_tx_seq),
+            }
+        });
+        entry.synced_peer_tx_seq = Some(match entry.synced_peer_tx_seq {
+            Some(prev) if (peer_tx_seq.wrapping_sub(prev) as i32) <= 0 => prev,
+            _ => peer_tx_seq,
+        });
+        entry.state.advance_tx_seq_at_least(peer_tx_seq);
+        if let Some(live) = forwarding.parity.gre_seq_by_identity.get(&ident) {
+            if !Arc::ptr_eq(live, &entry.state) {
+                live.advance_tx_seq_at_least(peer_tx_seq);
+            }
+        }
+        if let Some(live) = live_forwarding.and_then(|lf| lf.parity.gre_seq_by_identity.get(&ident))
+        {
+            if !Arc::ptr_eq(live, &entry.state) {
+                live.advance_tx_seq_at_least(peer_tx_seq);
+            }
+        }
+    }
+
+    /// Export current `(GreSeqIdentity, tx_seq)` snapshots for HA sync or
+    /// restart persistence (#20100).
+    #[cfg(test)]
+    pub(in crate::afxdp) fn snapshot_tx_seqs(
+        &self,
+        forwarding: &ForwardingState,
+        live_forwarding: Option<&ForwardingState>,
+    ) -> Vec<(GreSeqIdentity, u32)> {
+        let guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut out: FastMap<GreSeqIdentity, u32> = FastMap::default();
+        for (&ident, entry) in guard.iter() {
+            out.insert(ident, entry.state.current_tx_seq());
+        }
+        for (&ident, seq) in &forwarding.parity.gre_seq_by_identity {
+            let tx = seq.current_tx_seq();
+            out.entry(ident)
+                .and_modify(|cur| {
+                    if (tx.wrapping_sub(*cur) as i32) > 0 {
+                        *cur = tx;
+                    }
+                })
+                .or_insert(tx);
+        }
+        if let Some(live) = live_forwarding {
+            for (&ident, seq) in &live.parity.gre_seq_by_identity {
+                let tx = seq.current_tx_seq();
+                out.entry(ident)
+                    .and_modify(|cur| {
+                        if (tx.wrapping_sub(*cur) as i32) > 0 {
+                            *cur = tx;
+                        }
+                    })
+                    .or_insert(tx);
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// Advance TX sequence numbers for all GRE endpoints owned by newly
+    /// activated HA redundancy groups BEFORE publishing the active HA state,
+    /// ensuring the first post-takeover packet is never behind a remote Linux
+    /// `ip_gre` `iseq` receiver's retained `i_seqno` (#20100).
+    pub(in crate::afxdp) fn advance_for_activated_rgs(
+        &self,
+        activated_rgs: &[i32],
+        forwarding: &ForwardingState,
+        live_forwarding: Option<&ForwardingState>,
+    ) {
+        if activated_rgs.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut advanced_idents: FastMap<GreSeqIdentity, u32> = FastMap::default();
+        let mut visit = |fwd: &ForwardingState| {
+            for (&id, ep) in &fwd.tunnel_endpoints {
+                if ep.kind != TunnelKind::Gre {
+                    continue;
+                }
+                let ep_rg_active =
+                    ep.redundancy_group > 0 && activated_rgs.contains(&ep.redundancy_group);
+                let outer_rg_active = fwd
+                    .tunnel_outer_egress_rgs
+                    .get(&id)
+                    .is_some_and(|rg| *rg > 0 && activated_rgs.contains(rg));
+                if !ep_rg_active && !outer_rg_active {
+                    continue;
+                }
+                let Some(seq_state) = fwd.parity.gre_seq_states.get(&id) else {
+                    continue;
+                };
+                let ident = GreSeqIdentity::from_endpoint(ep);
+                if let Some(&target) = advanced_idents.get(&ident) {
+                    seq_state.advance_tx_seq_at_least(target);
+                    continue;
+                }
+                let synced_peer = guard.get(&ident).and_then(|e| e.synced_peer_tx_seq);
+                let new_tx = seq_state
+                    .advance_tx_seq_for_ha_takeover(synced_peer, GRE_HA_TAKEOVER_SEQ_HEADROOM);
+                if let Some(entry) = guard.get_mut(&ident) {
+                    if !Arc::ptr_eq(&entry.state, seq_state) {
+                        entry.state.advance_tx_seq_at_least(new_tx);
+                    }
+                    entry.synced_peer_tx_seq = Some(new_tx);
+                } else {
+                    guard.insert(
+                        ident,
+                        GreSeqCacheEntry {
+                            state: Arc::clone(seq_state),
+                            synced_peer_tx_seq: Some(new_tx),
+                        },
+                    );
+                }
+                advanced_idents.insert(ident, new_tx);
+            }
+        };
+        visit(forwarding);
+        if let Some(live) = live_forwarding {
+            visit(live);
+        }
     }
 }
