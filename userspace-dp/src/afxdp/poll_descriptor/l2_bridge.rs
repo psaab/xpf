@@ -104,6 +104,7 @@ pub(super) fn enqueue_l2_tx_target_split(
     ingress_live.tx_errors.fetch_add(1, Ordering::Relaxed);
     l2_runtime
         .stats
+        .local()
         .no_members_dropped
         .fetch_add(1, Ordering::Relaxed);
     recycle(target.frame_bytes);
@@ -298,7 +299,10 @@ pub(in crate::afxdp) fn try_handle_l2_ingress(
             untagged_frame,
             ..
         } => {
-            let cap_slice = untagged_frame.as_deref().unwrap_or(raw_frame);
+            let cap_slice = untagged_frame
+                .as_ref()
+                .map(|b| b.as_slice())
+                .unwrap_or(raw_frame);
             obs_batch.capture_bvi_in(irb_ifindex, ingress_queue_id, cap_slice);
             handle_bvi_terminate_arp_local(worker_ctx, irb_ifindex, raw_frame, untagged_frame)
         }
@@ -309,14 +313,17 @@ fn handle_bvi_terminate_arp_local(
     worker_ctx: &WorkerContext<'_>,
     irb_ifindex: i32,
     raw_frame: &[u8],
-    untagged_frame: Option<Vec<u8>>,
+    untagged_frame: Option<PooledBuffer>,
 ) -> L2PollOutcome {
     if try_learn_bvi_arp_or_ndp(worker_ctx, irb_ifindex, raw_frame) {
+        if let Some(buf) = untagged_frame {
+            recycle(buf);
+        }
         return L2PollOutcome::Consumed;
     }
     L2PollOutcome::BviTerminate {
         irb_ifindex,
-        untagged_frame,
+        untagged_frame: untagged_frame.map(Vec::from),
     }
 }
 

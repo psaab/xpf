@@ -999,7 +999,7 @@ fn l2_static_mac_replacement_in_full_shard_retries_after_sweep_19659() {
     let state1 = build_l2_state(&snap1, &runtime);
     runtime.reconcile_state(&state1, 1_000);
     assert_eq!(runtime.fib.len(), fib::L2_FIB_SHARD_MAX_LOAD);
-    assert_eq!(runtime.stats.learn_full.load(Ordering::Relaxed), 0);
+    assert_eq!(runtime.stats.snapshot().learn_full, 0);
 
     // Replace the last static MAC with a distinct same-shard MAC while shard 0 is full.
     let removed_mac = shard_macs[fib::L2_FIB_SHARD_MAX_LOAD - 1];
@@ -1033,7 +1033,7 @@ fn l2_static_mac_replacement_in_full_shard_retries_after_sweep_19659() {
     }
     assert_eq!(runtime.fib.len(), fib::L2_FIB_SHARD_MAX_LOAD);
     assert_eq!(
-        runtime.stats.learn_full.load(Ordering::Relaxed),
+        runtime.stats.snapshot().learn_full,
         0,
         "full-shard replacement that fits after sweep must not count learn_full"
     );
@@ -1086,7 +1086,7 @@ fn l2_static_mac_replacement_in_full_shard_retries_after_sweep_19659() {
         runtime.fib.lookup(bd_id, extra_macs[0]).is_some(),
         "configured static MAC must evict dynamic entry in full shard"
     );
-    assert_eq!(runtime.stats.learn_full.load(Ordering::Relaxed), 0);
+    assert_eq!(runtime.stats.snapshot().learn_full, 0);
 
     // Adding a 385th active static to the same full-of-statics shard must increment learn_full.
     let mut snap4 = snap3;
@@ -1100,7 +1100,7 @@ fn l2_static_mac_replacement_in_full_shard_retries_after_sweep_19659() {
     let state4 = build_l2_state(&snap4, &runtime);
     runtime.reconcile_state(&state4, 4_000);
     assert_eq!(
-        runtime.stats.learn_full.load(Ordering::Relaxed),
+        runtime.stats.snapshot().learn_full,
         1,
         "overflowing a shard full of active statics must increment learn_full"
     );

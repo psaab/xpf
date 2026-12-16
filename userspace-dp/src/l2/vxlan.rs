@@ -1053,13 +1053,13 @@ pub(crate) fn evaluate_vxlan_decap(
         .learn(bd.bd_id, fields.src_mac, overlay_ep, now_ns)
     {
         L2LearnOutcome::Learned => {
-            runtime.stats.learned.fetch_add(1, Ordering::Relaxed);
+            runtime.stats.local().learned.fetch_add(1, Ordering::Relaxed);
         }
         L2LearnOutcome::Moved { .. } => {
-            runtime.stats.moved.fetch_add(1, Ordering::Relaxed);
+            runtime.stats.local().moved.fetch_add(1, Ordering::Relaxed);
         }
         L2LearnOutcome::TableFull => {
-            runtime.stats.learn_full.fetch_add(1, Ordering::Relaxed);
+            runtime.stats.local().learn_full.fetch_add(1, Ordering::Relaxed);
         }
         L2LearnOutcome::Refreshed
         | L2LearnOutcome::StaticProtected
@@ -1092,7 +1092,7 @@ pub(crate) fn evaluate_vxlan_decap(
                     learned_neighbor: hint,
                 };
             }
-            runtime.stats.bvi_punt.fetch_add(1, Ordering::Relaxed);
+            runtime.stats.local().bvi_punt.fetch_add(1, Ordering::Relaxed);
             let untagged =
                 strip_outer_vlan_for_bvi(inner_frame).unwrap_or_else(|| inner_frame.to_vec());
             return VxlanDecapAction::BviTerminate {
@@ -1138,7 +1138,7 @@ pub(crate) fn evaluate_vxlan_decap(
                             };
                         }
                     }
-                    runtime.stats.bvi_punt.fetch_add(1, Ordering::Relaxed);
+                    runtime.stats.local().bvi_punt.fetch_add(1, Ordering::Relaxed);
                     let untagged = strip_outer_vlan_for_bvi(inner_frame)
                         .unwrap_or_else(|| inner_frame.to_vec());
                     return VxlanDecapAction::BviTerminate {
@@ -1158,7 +1158,7 @@ pub(crate) fn evaluate_vxlan_decap(
                             &ha_active,
                         ) {
                             Ok(target) => {
-                                runtime.stats.known_unicast.fetch_add(1, Ordering::Relaxed);
+                                runtime.stats.local().known_unicast.fetch_add(1, Ordering::Relaxed);
                                 VxlanDecapAction::UnicastLocalTx(target)
                             }
                             Err((reason, _)) => {
@@ -1173,7 +1173,7 @@ pub(crate) fn evaluate_vxlan_decap(
     }
 
     // 3. BUM / unknown-unicast flood to LOCAL bridge ports ONLY (strict overlay split-horizon!).
-    runtime.stats.flooded.fetch_add(1, Ordering::Relaxed);
+    runtime.stats.local().flooded.fetch_add(1, Ordering::Relaxed);
     let mut bvi_punt: Option<L2BviPunt> = None;
     let mut bvi_overlay_reply: Option<(u16, u32, IpAddr, Vec<u8>, Option<L2BviNeighborHint>)> =
         None;
@@ -1192,7 +1192,7 @@ pub(crate) fn evaluate_vxlan_decap(
                     ip: IpAddr::V6(na.target_ip),
                     mac: na.target_mac,
                 });
-            runtime.stats.bvi_punt.fetch_add(1, Ordering::Relaxed);
+            runtime.stats.local().bvi_punt.fetch_add(1, Ordering::Relaxed);
             bvi_punt = Some(L2BviPunt {
                 irb_ifindex: bvi.irb_ifindex,
                 bd_id: bd.bd_id,
@@ -1213,7 +1213,7 @@ pub(crate) fn evaluate_vxlan_decap(
             continue;
         }
         if targets.len() >= MAX_BUM_FLOOD_MEMBERS {
-            runtime.stats.flood_capped.fetch_add(1, Ordering::Relaxed);
+            runtime.stats.local().flood_capped.fetch_add(1, Ordering::Relaxed);
             break;
         }
         match prepare_egress_member(l2_state, bd, member, inner_frame, now_ns, &ha_active) {
@@ -1229,6 +1229,7 @@ pub(crate) fn evaluate_vxlan_decap(
     if !targets.is_empty() {
         runtime
             .stats
+            .local()
             .flood_copies
             .fetch_add(targets.len() as u64, Ordering::Relaxed);
     }
@@ -1253,9 +1254,10 @@ fn try_build_bvi_overlay_control_reply(
         let reply = build_untagged_arp_reply_for_bvi(req, bvi.mac, req.target_ip);
         runtime
             .stats
+            .local()
             .bvi_arp_replied
             .fetch_add(1, Ordering::Relaxed);
-        runtime.stats.bvi_punt.fetch_add(1, Ordering::Relaxed);
+        runtime.stats.local().bvi_punt.fetch_add(1, Ordering::Relaxed);
         let hint = Some(L2BviNeighborHint {
             irb_ifindex: bvi.irb_ifindex,
             ip: IpAddr::V4(req.sender_ip),
@@ -1269,9 +1271,10 @@ fn try_build_bvi_overlay_control_reply(
         let reply = build_untagged_ndp_advert_for_bvi(ns, bvi.mac);
         runtime
             .stats
+            .local()
             .bvi_arp_replied
             .fetch_add(1, Ordering::Relaxed);
-        runtime.stats.bvi_punt.fetch_add(1, Ordering::Relaxed);
+        runtime.stats.local().bvi_punt.fetch_add(1, Ordering::Relaxed);
         let hint = (!ns.src_ip.is_unspecified()).then_some(L2BviNeighborHint {
             irb_ifindex: bvi.irb_ifindex,
             ip: IpAddr::V6(ns.src_ip),

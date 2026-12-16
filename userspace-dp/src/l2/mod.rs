@@ -36,7 +36,7 @@ use crate::afxdp::binding_state::BindingLiveState;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 pub(crate) use acl::{L2AclCounter, L2AclPolicer, L2AclState, L2PolicerSpec};
@@ -89,9 +89,19 @@ pub(crate) struct L2StatsSnapshot {
     pub(crate) bvi_arp_replied: u64,
 }
 
-/// Lock-free atomic L2 dataplane counters shared across workers and scraped by status/metrics.
+/// #20413: Number of cache-line-aligned per-worker L2 stat shards.
+pub(crate) const L2_STATS_SHARDS: usize = 64;
+
+static NEXT_L2_STATS_SHARD: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static L2_STATS_SHARD_IDX: usize =
+        NEXT_L2_STATS_SHARD.fetch_add(1, Ordering::Relaxed) & (L2_STATS_SHARDS - 1);
+}
+
+/// One worker-private cache-line-aligned counter shard (eliminates cross-core MESI RFO bouncing).
+#[repr(align(64))]
 #[derive(Debug, Default)]
-pub(crate) struct L2AtomicStats {
+pub(crate) struct L2StatsShard {
     pub(crate) known_unicast: AtomicU64,
     pub(crate) flooded: AtomicU64,
     pub(crate) flood_copies: AtomicU64,
@@ -113,58 +123,98 @@ pub(crate) struct L2AtomicStats {
     pub(crate) bvi_arp_replied: AtomicU64,
 }
 
+const _: () = assert!(std::mem::align_of::<L2StatsShard>() >= 64);
+const _: () = assert!(std::mem::size_of::<L2StatsShard>() % 64 == 0);
+
+/// Per-worker sharded lock-free L2 dataplane counters (#20413).
+/// Hot-path updates touch only the calling thread's 64-byte-aligned shard;
+/// cold status/metrics scrapes sum across all shards with zero drift.
+#[derive(Debug)]
+pub(crate) struct L2AtomicStats {
+    shards: Box<[L2StatsShard; L2_STATS_SHARDS]>,
+}
+
+impl Default for L2AtomicStats {
+    fn default() -> Self {
+        let mut vec = Vec::with_capacity(L2_STATS_SHARDS);
+        for _ in 0..L2_STATS_SHARDS {
+            vec.push(L2StatsShard::default());
+        }
+        Self {
+            shards: vec
+                .into_boxed_slice()
+                .try_into()
+                .expect("exact L2_STATS_SHARDS length"),
+        }
+    }
+}
+
 impl L2AtomicStats {
+    #[inline(always)]
+    pub(crate) fn local(&self) -> &L2StatsShard {
+        let idx = L2_STATS_SHARD_IDX.with(|&i| i);
+        &self.shards[idx]
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_thread_shard_index() -> usize {
+        L2_STATS_SHARD_IDX.with(|&i| i)
+    }
+
     #[inline]
     pub(crate) fn snapshot(&self) -> L2StatsSnapshot {
-        L2StatsSnapshot {
-            known_unicast: self.known_unicast.load(Ordering::Relaxed),
-            flooded: self.flooded.load(Ordering::Relaxed),
-            flood_copies: self.flood_copies.load(Ordering::Relaxed),
-            flood_capped: self.flood_capped.load(Ordering::Relaxed),
-            hairpin_dropped: self.hairpin_dropped.load(Ordering::Relaxed),
-            split_horizon_dropped: self.split_horizon_dropped.load(Ordering::Relaxed),
-            no_members_dropped: self.no_members_dropped.load(Ordering::Relaxed),
-            learned: self.learned.load(Ordering::Relaxed),
-            moved: self.moved.load(Ordering::Relaxed),
-            aged: self.aged.load(Ordering::Relaxed),
-            learn_full: self.learn_full.load(Ordering::Relaxed),
-            acl_dropped: self.acl_dropped.load(Ordering::Relaxed),
-            acl_policed_dropped: self.acl_policed_dropped.load(Ordering::Relaxed),
-            ha_inactive_dropped: self.ha_inactive_dropped.load(Ordering::Relaxed),
-            vlan_rewrite_errors: self.vlan_rewrite_errors.load(Ordering::Relaxed),
-            mtu_dropped: self.mtu_dropped.load(Ordering::Relaxed),
-            bvi_punt: self.bvi_punt.load(Ordering::Relaxed),
-            bvi_inject: self.bvi_inject.load(Ordering::Relaxed),
-            bvi_arp_replied: self.bvi_arp_replied.load(Ordering::Relaxed),
+        let mut out = L2StatsSnapshot::default();
+        for s in self.shards.iter() {
+            out.known_unicast += s.known_unicast.load(Ordering::Relaxed);
+            out.flooded += s.flooded.load(Ordering::Relaxed);
+            out.flood_copies += s.flood_copies.load(Ordering::Relaxed);
+            out.flood_capped += s.flood_capped.load(Ordering::Relaxed);
+            out.hairpin_dropped += s.hairpin_dropped.load(Ordering::Relaxed);
+            out.split_horizon_dropped += s.split_horizon_dropped.load(Ordering::Relaxed);
+            out.no_members_dropped += s.no_members_dropped.load(Ordering::Relaxed);
+            out.learned += s.learned.load(Ordering::Relaxed);
+            out.moved += s.moved.load(Ordering::Relaxed);
+            out.aged += s.aged.load(Ordering::Relaxed);
+            out.learn_full += s.learn_full.load(Ordering::Relaxed);
+            out.acl_dropped += s.acl_dropped.load(Ordering::Relaxed);
+            out.acl_policed_dropped += s.acl_policed_dropped.load(Ordering::Relaxed);
+            out.ha_inactive_dropped += s.ha_inactive_dropped.load(Ordering::Relaxed);
+            out.vlan_rewrite_errors += s.vlan_rewrite_errors.load(Ordering::Relaxed);
+            out.mtu_dropped += s.mtu_dropped.load(Ordering::Relaxed);
+            out.bvi_punt += s.bvi_punt.load(Ordering::Relaxed);
+            out.bvi_inject += s.bvi_inject.load(Ordering::Relaxed);
+            out.bvi_arp_replied += s.bvi_arp_replied.load(Ordering::Relaxed);
         }
+        out
     }
 
     #[inline]
     pub(crate) fn inc_drop(&self, reason: L2DropReason) {
+        let s = self.local();
         match reason {
             L2DropReason::Hairpin => {
-                self.hairpin_dropped.fetch_add(1, Ordering::Relaxed);
+                s.hairpin_dropped.fetch_add(1, Ordering::Relaxed);
             }
             L2DropReason::SplitHorizon => {
-                self.split_horizon_dropped.fetch_add(1, Ordering::Relaxed);
+                s.split_horizon_dropped.fetch_add(1, Ordering::Relaxed);
             }
             L2DropReason::NoMembers => {
-                self.no_members_dropped.fetch_add(1, Ordering::Relaxed);
+                s.no_members_dropped.fetch_add(1, Ordering::Relaxed);
             }
             L2DropReason::AclDiscard => {
-                self.acl_dropped.fetch_add(1, Ordering::Relaxed);
+                s.acl_dropped.fetch_add(1, Ordering::Relaxed);
             }
             L2DropReason::AclPolicer => {
-                self.acl_policed_dropped.fetch_add(1, Ordering::Relaxed);
+                s.acl_policed_dropped.fetch_add(1, Ordering::Relaxed);
             }
             L2DropReason::HaInactive => {
-                self.ha_inactive_dropped.fetch_add(1, Ordering::Relaxed);
+                s.ha_inactive_dropped.fetch_add(1, Ordering::Relaxed);
             }
             L2DropReason::VlanRewrite | L2DropReason::Malformed => {
-                self.vlan_rewrite_errors.fetch_add(1, Ordering::Relaxed);
+                s.vlan_rewrite_errors.fetch_add(1, Ordering::Relaxed);
             }
             L2DropReason::MtuExceeded => {
-                self.mtu_dropped.fetch_add(1, Ordering::Relaxed);
+                s.mtu_dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -804,6 +854,7 @@ impl SharedL2Runtime {
             .sweep_stale_static_and_retry_deferred(epoch, now_ns, &ordered);
         if failures > 0 {
             self.stats
+                .local()
                 .learn_full
                 .fetch_add(failures as u64, Ordering::Relaxed);
         }
@@ -925,7 +976,7 @@ impl SharedL2Runtime {
     pub(crate) fn sweep_aged(&self, now_ns: u64) -> usize {
         let removed = self.fib.sweep_aged(now_ns);
         if removed > 0 {
-            self.stats.aged.fetch_add(removed as u64, Ordering::Relaxed);
+            self.stats.local().aged.fetch_add(removed as u64, Ordering::Relaxed);
         }
         removed
     }

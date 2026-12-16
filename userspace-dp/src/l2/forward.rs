@@ -74,8 +74,8 @@ pub(crate) enum L2IngressAction {
     BviTerminate {
         irb_ifindex: i32,
         bd_id: u16,
-        /// Untagged Ethernet frame bytes when an outer VLAN tag was stripped for IRB L3.
-        untagged_frame: Option<Vec<u8>>,
+        /// Untagged Ethernet frame bytes when an outer VLAN tag was stripped for IRB L3 (#20413 pooled).
+        untagged_frame: Option<PooledBuffer>,
     },
     /// Unicast ARP Request or IPv6 NDP NS addressed directly to the BVI MAC:
     /// transmit the synthesized reply back out the ingress member and learn neighbor.
@@ -219,7 +219,24 @@ pub(super) fn prepare_egress_member(
     })
 }
 
-/// Strip one outer 802.1Q/802.1ad tag from `raw_frame` if present (for BVI L3 termination).
+/// Strip one outer 802.1Q/802.1ad tag from `raw_frame` into a [`PooledBuffer`]
+/// (zero per-packet heap allocation once warmed, #20413).
+#[inline]
+pub(crate) fn strip_outer_vlan_for_bvi_pooled(raw_frame: &[u8]) -> Option<PooledBuffer> {
+    if raw_frame.len() < 18 {
+        return None;
+    }
+    let et = u16::from_be_bytes([raw_frame[12], raw_frame[13]]);
+    if et != ETHERTYPE_VLAN && et != ETHERTYPE_VLAN_8021AD {
+        return None;
+    }
+    let mut untagged = checkout_with_capacity(raw_frame.len() - 4);
+    untagged.buf.extend_from_slice(&raw_frame[..12]);
+    untagged.buf.extend_from_slice(&raw_frame[16..]);
+    Some(untagged)
+}
+
+/// Strip one outer 802.1Q/802.1ad tag from `raw_frame` if present (cold/capture callers).
 pub(crate) fn strip_outer_vlan_for_bvi(raw_frame: &[u8]) -> Option<Vec<u8>> {
     if raw_frame.len() < 18 {
         return None;
@@ -255,8 +272,8 @@ fn try_build_bvi_control_reply(
         let untagged = build_untagged_arp_reply_for_bvi(req, bvi.mac, req.target_ip);
         match prepare_egress_member(l2_state, bd, ingress_member, &untagged, now_ns, ha_active) {
             Ok(target) => {
-                runtime.stats.bvi_arp_replied.fetch_add(1, Ordering::Relaxed);
-                runtime.stats.bvi_punt.fetch_add(1, Ordering::Relaxed);
+                runtime.stats.local().bvi_arp_replied.fetch_add(1, Ordering::Relaxed);
+                runtime.stats.local().bvi_punt.fetch_add(1, Ordering::Relaxed);
                 let hint = Some(L2BviNeighborHint {
                     irb_ifindex: bvi.irb_ifindex,
                     ip: IpAddr::V4(req.sender_ip),
@@ -277,8 +294,8 @@ fn try_build_bvi_control_reply(
         let untagged = build_untagged_ndp_advert_for_bvi(ns, bvi.mac);
         match prepare_egress_member(l2_state, bd, ingress_member, &untagged, now_ns, ha_active) {
             Ok(target) => {
-                runtime.stats.bvi_arp_replied.fetch_add(1, Ordering::Relaxed);
-                runtime.stats.bvi_punt.fetch_add(1, Ordering::Relaxed);
+                runtime.stats.local().bvi_arp_replied.fetch_add(1, Ordering::Relaxed);
+                runtime.stats.local().bvi_punt.fetch_add(1, Ordering::Relaxed);
                 let hint = (!ns.src_ip.is_unspecified()).then_some(L2BviNeighborHint {
                     irb_ifindex: bvi.irb_ifindex,
                     ip: IpAddr::V6(ns.src_ip),
@@ -386,13 +403,13 @@ fn check_ingress_acl(
 fn record_learn_outcome(runtime: &SharedL2Runtime, outcome: L2LearnOutcome) {
     match outcome {
         L2LearnOutcome::Learned => {
-            runtime.stats.learned.fetch_add(1, Ordering::Relaxed);
+            runtime.stats.local().learned.fetch_add(1, Ordering::Relaxed);
         }
         L2LearnOutcome::Moved { .. } => {
-            runtime.stats.moved.fetch_add(1, Ordering::Relaxed);
+            runtime.stats.local().moved.fetch_add(1, Ordering::Relaxed);
         }
         L2LearnOutcome::TableFull => {
-            runtime.stats.learn_full.fetch_add(1, Ordering::Relaxed);
+            runtime.stats.local().learn_full.fetch_add(1, Ordering::Relaxed);
         }
         L2LearnOutcome::Refreshed
         | L2LearnOutcome::StaticProtected
@@ -441,11 +458,11 @@ fn evaluate_l2_unicast(
                 ha_active,
             ));
         }
-        runtime.stats.bvi_punt.fetch_add(1, Ordering::Relaxed);
+        runtime.stats.local().bvi_punt.fetch_add(1, Ordering::Relaxed);
         return Some(L2IngressAction::BviTerminate {
             irb_ifindex,
             bd_id: bd.bd_id,
-            untagged_frame: strip_outer_vlan_for_bvi(raw_frame),
+            untagged_frame: strip_outer_vlan_for_bvi_pooled(raw_frame),
         });
     }
 
@@ -484,7 +501,7 @@ fn evaluate_l2_unicast(
             }
             // RFC 7348 §6.1: strip local bridge-domain 802.1Q tag before VXLAN encap.
             let inner_buf = strip_local_vlan_for_vxlan_pooled(raw_frame);
-            runtime.stats.known_unicast.fetch_add(1, Ordering::Relaxed);
+            runtime.stats.local().known_unicast.fetch_add(1, Ordering::Relaxed);
             return Some(L2IngressAction::UnicastVxlan {
                 bd_id: bd.bd_id,
                 vni,
@@ -499,7 +516,7 @@ fn evaluate_l2_unicast(
     Some(
         match prepare_egress_member(l2_state, bd, dst_member, raw_frame, now_ns, ha_active) {
             Ok(target) => {
-                runtime.stats.known_unicast.fetch_add(1, Ordering::Relaxed);
+                runtime.stats.local().known_unicast.fetch_add(1, Ordering::Relaxed);
                 L2IngressAction::UnicastTx(target)
             }
             Err((reason, _)) => {
@@ -544,11 +561,11 @@ fn handle_bvi_unicast(
             learned_neighbor,
         };
     }
-    runtime.stats.bvi_punt.fetch_add(1, Ordering::Relaxed);
+    runtime.stats.local().bvi_punt.fetch_add(1, Ordering::Relaxed);
     L2IngressAction::BviTerminate {
         irb_ifindex: bvi.irb_ifindex,
         bd_id: bd.bd_id,
-        untagged_frame: strip_outer_vlan_for_bvi(raw_frame),
+        untagged_frame: strip_outer_vlan_for_bvi_pooled(raw_frame),
     }
 }
 
@@ -563,7 +580,7 @@ fn evaluate_l2_bum_flood(
     now_ns: u64,
     ha_active: &impl Fn(i32) -> bool,
 ) -> L2IngressAction {
-    runtime.stats.flooded.fetch_add(1, Ordering::Relaxed);
+    runtime.stats.local().flooded.fetch_add(1, Ordering::Relaxed);
 
     let bvi_punt = if is_bum_dst {
         build_bvi_punt_for_bum(
@@ -595,7 +612,7 @@ fn evaluate_l2_bum_flood(
             continue;
         }
         if targets.len() >= MAX_BUM_FLOOD_MEMBERS {
-            runtime.stats.flood_capped.fetch_add(1, Ordering::Relaxed);
+            runtime.stats.local().flood_capped.fetch_add(1, Ordering::Relaxed);
             break;
         }
         match prepare_egress_member(l2_state, bd, member, raw_frame, now_ns, ha_active) {
@@ -614,7 +631,7 @@ fn evaluate_l2_bum_flood(
         {
             for &remote_vtep in vteps.iter() {
                 if targets.len() + vxlan_targets.len() >= MAX_BUM_FLOOD_MEMBERS {
-                    runtime.stats.flood_capped.fetch_add(1, Ordering::Relaxed);
+                    runtime.stats.local().flood_capped.fetch_add(1, Ordering::Relaxed);
                     break;
                 }
                 vxlan_targets.push((bd.bd_id, vx.vni, remote_vtep));
@@ -630,6 +647,7 @@ fn evaluate_l2_bum_flood(
     if total_copies > 0 {
         runtime
             .stats
+            .local()
             .flood_copies
             .fetch_add(total_copies as u64, Ordering::Relaxed);
     }
@@ -674,7 +692,7 @@ fn build_bvi_punt_for_bum(
         });
     }
 
-    runtime.stats.bvi_punt.fetch_add(1, Ordering::Relaxed);
+    runtime.stats.local().bvi_punt.fetch_add(1, Ordering::Relaxed);
     Some(L2BviPunt {
         irb_ifindex: bvi.irb_ifindex,
         bd_id: bd.bd_id,
@@ -710,7 +728,7 @@ pub(crate) fn evaluate_l3_to_bvi_egress(
 
     let mut dst_mac = [0u8; 6];
     dst_mac.copy_from_slice(&routed_frame[0..6]);
-    runtime.stats.bvi_inject.fetch_add(1, Ordering::Relaxed);
+    runtime.stats.local().bvi_inject.fetch_add(1, Ordering::Relaxed);
 
     if (dst_mac[0] & 0x01) == 0
         && let Some((dst_ep, is_static)) = runtime.fib.lookup(bd.bd_id, dst_mac)
@@ -725,7 +743,7 @@ pub(crate) fn evaluate_l3_to_bvi_egress(
             {
                 return L3ToBviAction::Drop(reason);
             }
-            runtime.stats.known_unicast.fetch_add(1, Ordering::Relaxed);
+            runtime.stats.local().known_unicast.fetch_add(1, Ordering::Relaxed);
             return L3ToBviAction::UnicastVxlan {
                 bd_id: bd.bd_id,
                 vni,
@@ -742,7 +760,7 @@ pub(crate) fn evaluate_l3_to_bvi_egress(
                 &ha_active,
             ) {
                 Ok(target) => {
-                    runtime.stats.known_unicast.fetch_add(1, Ordering::Relaxed);
+                    runtime.stats.local().known_unicast.fetch_add(1, Ordering::Relaxed);
                     L3ToBviAction::UnicastTx(target)
                 }
                 Err((L2DropReason::MtuExceeded, mtu)) => {
@@ -757,13 +775,13 @@ pub(crate) fn evaluate_l3_to_bvi_egress(
         }
     }
 
-    runtime.stats.flooded.fetch_add(1, Ordering::Relaxed);
+    runtime.stats.local().flooded.fetch_add(1, Ordering::Relaxed);
     let mut targets: SmallVec<[L2TxTarget; 8]> = SmallVec::new();
     let mut vxlan_targets: SmallVec<[(u16, u32, IpAddr); 4]> = SmallVec::new();
     let mut min_exceeded_mtu: Option<usize> = None;
     for member in &bd.members {
         if targets.len() >= MAX_BUM_FLOOD_MEMBERS {
-            runtime.stats.flood_capped.fetch_add(1, Ordering::Relaxed);
+            runtime.stats.local().flood_capped.fetch_add(1, Ordering::Relaxed);
             break;
         }
         match prepare_egress_member(l2_state, bd, member, routed_frame, now_ns, &ha_active) {
@@ -782,7 +800,7 @@ pub(crate) fn evaluate_l3_to_bvi_egress(
         {
             for &remote_vtep in vteps.iter() {
                 if targets.len() + vxlan_targets.len() >= MAX_BUM_FLOOD_MEMBERS {
-                    runtime.stats.flood_capped.fetch_add(1, Ordering::Relaxed);
+                    runtime.stats.local().flood_capped.fetch_add(1, Ordering::Relaxed);
                     break;
                 }
                 vxlan_targets.push((bd.bd_id, vx.vni, remote_vtep));
@@ -799,6 +817,7 @@ pub(crate) fn evaluate_l3_to_bvi_egress(
     }
     runtime
         .stats
+        .local()
         .flood_copies
         .fetch_add((targets.len() + vxlan_targets.len()) as u64, Ordering::Relaxed);
     L3ToBviAction::FloodTx {

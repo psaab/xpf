@@ -184,3 +184,156 @@ fn multi_vlan_bridge_domain_isolates_fdb_and_bum_flooding_per_vlan_20028() {
         other => panic!("expected UnicastTx within VLAN 100, got {other:?}"),
     }
 }
+
+#[test]
+fn l2_stats_sharded_per_worker_zero_alloc_bvi_strip_and_lockfree_fib_cache_20413() {
+    use crate::afxdp::cos::redirect_pool::recycle;
+    use crate::protocol::{BridgeDomainSnapshot, BridgeMemberSnapshot, InterfaceSnapshot};
+    use std::sync::Arc;
+
+    // 1. Structural alignment pin for cache-line isolation of per-worker stat shards.
+    assert!(std::mem::align_of::<L2StatsShard>() >= 64);
+    assert_eq!(std::mem::size_of::<L2StatsShard>() % 64, 0);
+
+    // 2. Multi-thread worker stat updates hit distinct shards and sum with zero drift.
+    let stats = Arc::new(L2AtomicStats::default());
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let s = Arc::clone(&stats);
+        handles.push(std::thread::spawn(move || {
+            let shard_idx = L2AtomicStats::current_thread_shard_index();
+            for _ in 0..250 {
+                s.local().known_unicast.fetch_add(1, Ordering::Relaxed);
+            }
+            shard_idx
+        }));
+    }
+    let mut shard_indices = Vec::new();
+    for h in handles {
+        shard_indices.push(h.join().unwrap());
+    }
+    shard_indices.sort_unstable();
+    shard_indices.dedup();
+    assert_eq!(
+        shard_indices.len(),
+        4,
+        "4 distinct worker threads must map to 4 distinct 64B-aligned stat shards"
+    );
+    assert_eq!(stats.snapshot().known_unicast, 1000);
+
+    // 3. Tagged IRB BVI termination reuses PooledBuffer with ZERO per-packet heap allocs.
+    let bvi_mac = [0x02, 0x00, 0x5e, 0x00, 0x01, 0x10];
+    let host_mac = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01];
+    let snap = ConfigSnapshot {
+        interfaces: vec![InterfaceSnapshot {
+            name: "irb.100".into(),
+            ifindex: 500,
+            hardware_addr: "02:00:5e:00:01:10".into(),
+            ..Default::default()
+        }],
+        bridge_domains: vec![BridgeDomainSnapshot {
+            name: "bd100".into(),
+            vlan_ids: vec![100],
+            routing_interface: "irb.100".into(),
+            members: vec![BridgeMemberSnapshot {
+                name: "ge-0/0/1.0".into(),
+                ifindex: 11,
+                bind_ifindex: 11,
+                vlan_id: 100,
+                native_vlan_id: 0,
+                mtu: 1500,
+                redundancy_group: 0,
+                split_horizon_group: 0,
+                filter_input: String::new(),
+                filter_output: String::new(),
+                link_up: Some(true),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let rt = SharedL2Runtime::new();
+    let state = build_l2_state(&snap, &rt);
+    let tagged_to_bvi = eth_frame(bvi_mac, host_mac, Some(100), 64);
+    let t0 = 5_000_000_000u64;
+
+    // Warm up pool with one tagged BVI frame and recycle it.
+    let warm_ptr = match evaluate_l2_ingress(&state, &rt, 11, 100, &tagged_to_bvi, t0, |_| true) {
+        L2IngressAction::BviTerminate {
+            untagged_frame: Some(buf),
+            ..
+        } => {
+            let p = buf.buf.as_ptr();
+            assert_eq!(buf.len(), tagged_to_bvi.len() - 4);
+            recycle(buf);
+            p
+        }
+        other => panic!("expected BviTerminate with pooled untagged frame, got {other:?}"),
+    };
+    // 500 consecutive tagged frames to the IRB MAC must reuse the exact same pooled allocation.
+    for i in 1..=500u64 {
+        match evaluate_l2_ingress(&state, &rt, 11, 100, &tagged_to_bvi, t0 + i * 1_000, |_| true) {
+            L2IngressAction::BviTerminate {
+                untagged_frame: Some(buf),
+                ..
+            } => {
+                assert_eq!(
+                    buf.buf.as_ptr(),
+                    warm_ptr,
+                    "tagged IRB termination must reuse pooled buffer with zero heap allocation"
+                );
+                recycle(buf);
+            }
+            other => panic!("unexpected BviTerminate outcome at iter {i}: {other:?}"),
+        }
+    }
+
+    // 4. Epoch-validated thread-local FDB cache avoids shard read locks in steady state
+    //    and invalidates immediately on move/delete.
+    let fib = ShardedL2Fib::new();
+    let ep1 = L2Endpoint::LocalPort {
+        ifindex: 11,
+        bind_ifindex: 11,
+        vlan_id: 100,
+        redundancy_group: 0,
+        split_horizon_group: 0,
+    };
+    let ep2 = L2Endpoint::LocalPort {
+        ifindex: 12,
+        bind_ifindex: 12,
+        vlan_id: 100,
+        redundancy_group: 0,
+        split_horizon_group: 0,
+    };
+    let mac1 = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+    let mac2 = [0x02, 0x11, 0x22, 0x33, 0x44, 0x66];
+    let _ = fib.learn(1, mac1, ep1, t0);
+    let _ = fib.learn(1, mac2, ep2, t0);
+    // Warm both entries in the thread-local L1 cache at the settled mut_epoch.
+    assert_eq!(fib.lookup(1, mac1), Some((ep1, false)));
+    assert_eq!(fib.lookup(1, mac2), Some((ep2, false)));
+
+    let reads_before = fib.shard_read_locks_for_test();
+    for i in 1..=500u64 {
+        assert_eq!(
+            fib.learn(1, mac1, ep1, t0 + i * 1_000),
+            super::fib::L2LearnOutcome::Refreshed
+        );
+        assert_eq!(fib.lookup(1, mac2), Some((ep2, false)));
+    }
+    assert_eq!(
+        fib.shard_read_locks_for_test(),
+        reads_before,
+        "steady-state known-unicast learn+lookup must hit thread-local L1 cache with zero shard RwLock RMWs"
+    );
+
+    // Station move and delete bump mut_epoch and invalidate the local cache immediately.
+    assert!(matches!(
+        fib.learn(1, mac2, ep1, t0 + 600_000),
+        super::fib::L2LearnOutcome::Moved { .. }
+    ));
+    assert_eq!(fib.lookup(1, mac2), Some((ep1, false)));
+    assert!(fib.delete(1, mac2));
+    assert_eq!(fib.lookup(1, mac2), None);
+}
