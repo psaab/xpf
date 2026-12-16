@@ -96,6 +96,16 @@ func TestEventFrameGoldensDecode17131(t *testing.T) {
 		if !d.AppTimeoutLogStated {
 			t.Fatal("#17780: Rust session_update golden must decode its stated app-timeout/log marker")
 		}
+		if d.AppID != 0x1958 {
+			t.Fatalf("#19583/#20448: AppID = %#x, want 0x1958", d.AppID)
+		}
+		if len(payload) < 3 || payload[len(payload)-3] != 1 || payload[len(payload)-2] != 0x58 || payload[len(payload)-1] != 0x19 {
+			t.Fatalf("#19583/#20448: trailing [stated, app_id_lo, app_id_hi] = %x, want 015819", payload[len(payload)-3:])
+		}
+		if legacy, ok := decodeSessionEvent(payload[:len(payload)-2]); !ok || !legacy.AppTimeoutLogStated || legacy.AppID != 0 {
+			t.Fatalf("#19583/#20448: omitting 2-byte app_id trailer must still decode with AppID=0 (ok=%v stated=%v app_id=%#x)",
+				ok, legacy.AppTimeoutLogStated, legacy.AppID)
+		}
 		if d.RTFlowSessionID != 0x5EED1713 {
 			t.Fatalf("RTFlowSessionID = %#x, want 0x5eed1713", d.RTFlowSessionID)
 		}

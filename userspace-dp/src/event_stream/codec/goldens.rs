@@ -13,7 +13,11 @@
 //!   place of rule/term, so rule_id/term_id are unwritten for this kind.
 //! * session frames: NAT64/snat_v4 trailing slot is zero (specimen is
 //!   not NAT64; FLAG_NAT64 gates the value).
-//! * session_update: written slots the Go decoder intentionally does not
+//! * session_update: exercises the `#19583` trailing `app_id` u16 LE slot
+//!   with nonzero `0x1958` (the `app_id == 0` omission branch and its
+//!   long-`rule_id` reservation boundary are verified by
+//!   `test_session_update_app_id_trailer_and_rule_id_boundary_20448` and the
+//!   Go golden subtest); written slots the Go decoder intentionally does not
 //!   surface (disposition, next-hop) are byte-pinned in Go instead.
 //! * rt_flow_create: [56:64] volume/reason slots unwritten by the create
 //!   encoder (a create has no volume or close reason yet).
@@ -107,9 +111,11 @@ fn golden_key_v4() -> SessionKey {
     }
 }
 
+const GOLDEN_SESSION_UPDATE_APP_ID: u16 = 0x1958;
+
 fn specimen_session_update() -> EventFrame {
     let zones: FxHashMap<String, u32> = FxHashMap::default();
-    EventFrame::encode_session_update_with_handshake_state(
+    EventFrame::encode_session_update_with_handshake_and_app_id(
         171_310_1,
         &golden_key_v4(),
         &golden_decision(),
@@ -123,6 +129,7 @@ fn specimen_session_update() -> EventFrame {
         0x1122_3344_5566_7788,
         111_111,
         222_222,
+        GOLDEN_SESSION_UPDATE_APP_ID,
     )
 }
 
@@ -309,6 +316,139 @@ fn test_event_frame_goldens_match_go_testdata_17131() {
             golden.trim(),
             "#17131: {name} frame no longer matches the golden the Go decoder is pinned to; \
              if this layout change is intentional, regenerate with XPF_WRITE_GOLDEN=1 and update the Go decoder in the same commit"
+        );
+    }
+}
+
+#[test]
+fn test_session_update_app_id_trailer_and_rule_id_boundary_20448() {
+    let zones: FxHashMap<String, u32> = FxHashMap::default();
+    let key = golden_key_v4();
+    let decision = golden_decision();
+    let base_meta = golden_metadata();
+
+    // 1. Conditional app_id omission vs nonzero 2-byte LE trailer.
+    let zero_frame = EventFrame::encode_session_update_with_handshake_and_app_id(
+        171_310_1,
+        &key,
+        &decision,
+        &base_meta,
+        &zones,
+        true,
+        0x5EED_1713,
+        2,
+        3,
+        Some(true),
+        0x1122_3344_5566_7788,
+        111_111,
+        222_222,
+        0,
+    );
+    let nonzero_frame = specimen_session_update();
+    let z = zero_frame.as_bytes();
+    let nz = nonzero_frame.as_bytes();
+    assert_eq!(
+        nz.len(),
+        z.len() + 2,
+        "nonzero app_id must append exactly 2 trailer bytes (#20448)"
+    );
+    assert_eq!(
+        &nz[FRAME_HEADER_SIZE..z.len()],
+        &z[FRAME_HEADER_SIZE..],
+        "payload prefix before the app_id trailer must be byte-identical (#20448)"
+    );
+    assert_eq!(
+        &nz[nz.len() - 2..],
+        &GOLDEN_SESSION_UPDATE_APP_ID.to_le_bytes(),
+        "trailing 2 bytes must carry app_id in little-endian (#20448)"
+    );
+
+    // 2. Exact long-rule-ID boundary where `app_id_trailer = 2` decides
+    // whether `rule_id` fits in `EVENT_FRAME_CAPACITY` or falls back to 0.
+    const BASE_TRAILER: usize = 1 + 1 + 8 + 4 + 8 + 8 + 1;
+    let mut empty_rule_meta = base_meta.clone();
+    empty_rule_meta.policy_counter = None;
+    let empty_zero = EventFrame::encode_session_update_with_handshake_and_app_id(
+        1,
+        &key,
+        &decision,
+        &empty_rule_meta,
+        &zones,
+        true,
+        0x5EED_1713,
+        2,
+        3,
+        Some(true),
+        0x1122_3344_5566_7788,
+        111_111,
+        222_222,
+        0,
+    );
+    let prefix_off = (empty_zero.len as usize - FRAME_HEADER_SIZE) - 2 - BASE_TRAILER;
+    let max_fit_zero = EVENT_FRAME_CAPACITY - FRAME_HEADER_SIZE - (prefix_off + 2 + BASE_TRAILER);
+    let max_fit_nonzero = max_fit_zero - 2;
+
+    let encode_with_rule_len = |rule_len: usize, app_id: u16| {
+        let rule_id = "r".repeat(rule_len);
+        let mut meta = base_meta.clone();
+        meta.policy_counter = Some(Arc::new(crate::policy::PolicyRuleCounter::with_rule_id(
+            &rule_id,
+        )));
+        EventFrame::encode_session_update_with_handshake_and_app_id(
+            1,
+            &key,
+            &decision,
+            &meta,
+            &zones,
+            true,
+            0x5EED_1713,
+            2,
+            3,
+            Some(true),
+            0x1122_3344_5566_7788,
+            111_111,
+            222_222,
+            app_id,
+        )
+    };
+
+    // At max_fit_nonzero, BOTH app_id==0 and nonzero app_id preserve rule_id.
+    let fit_nz = encode_with_rule_len(max_fit_nonzero, GOLDEN_SESSION_UPDATE_APP_ID);
+    assert_eq!(fit_nz.len as usize, EVENT_FRAME_CAPACITY);
+    let fit_nz_payload = &fit_nz.as_bytes()[FRAME_HEADER_SIZE..];
+    assert_eq!(
+        u16::from_le_bytes([fit_nz_payload[prefix_off], fit_nz_payload[prefix_off + 1]]) as usize,
+        max_fit_nonzero
+    );
+    assert_eq!(
+        &fit_nz_payload[fit_nz_payload.len() - 2..],
+        &GOLDEN_SESSION_UPDATE_APP_ID.to_le_bytes()
+    );
+
+    // At max_fit_nonzero + 1 and + 2, app_id==0 still carries rule_id, while
+    // nonzero app_id must fall back to rule_id_len=0 and still carry app_id.
+    for extra in [1usize, 2usize] {
+        let len = max_fit_nonzero + extra;
+        let f_zero = encode_with_rule_len(len, 0);
+        let p_zero = &f_zero.as_bytes()[FRAME_HEADER_SIZE..];
+        assert_eq!(
+            u16::from_le_bytes([p_zero[prefix_off], p_zero[prefix_off + 1]]) as usize,
+            len,
+            "app_id==0 must keep rule_id at len={len} (#20448)"
+        );
+
+        let f_nz = encode_with_rule_len(len, GOLDEN_SESSION_UPDATE_APP_ID);
+        assert!(f_nz.len as usize <= EVENT_FRAME_CAPACITY);
+        let p_nz = &f_nz.as_bytes()[FRAME_HEADER_SIZE..];
+        assert_eq!(
+            u16::from_le_bytes([p_nz[prefix_off], p_nz[prefix_off + 1]]),
+            0,
+            "nonzero app_id must fall back to rule_id_len=0 when rule_id+trailer exceeds capacity at len={len} (#20448)"
+        );
+        assert_eq!(
+            &p_nz[p_nz.len() - 2..],
+            &GOLDEN_SESSION_UPDATE_APP_ID.to_le_bytes(),
+            "app_id trailer must remain intact after rule_id fallback at len={len} (#20448)"
         );
     }
 }
