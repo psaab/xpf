@@ -1376,7 +1376,8 @@ func (s *Store) recoverPendingConfirmLocked(rawActiveHash string) error {
 		if perr != nil {
 			s.noteActivePersistFailureLocked("confirm_recovery_rollback", perr)
 			s.confirmResolvePendingPersist = true
-			if !rec.PrevAbsent && activeWriteAttempted && isPostRenameDurabilityFailure(perr) {
+			if (!rec.PrevAbsent && activeWriteAttempted && isPostRenameDurabilityFailure(perr)) ||
+				(rec.PrevAbsent && isPostRemoveDurabilityFailure(perr)) {
 				s.saveRollbackFiles()
 			} else {
 				s.rollbackPersistDelayed = true
@@ -1983,6 +1984,16 @@ func (s *Store) retryActiveConfigPersistLocked(backoff time.Duration) {
 			slog.Error("active config cannot be persisted: it serializes past the read ceiling, so no retry can succeed; persistence stays degraded until a smaller config is applied",
 				"err", err, "issue", "#9617")
 		} else {
+			// #20335: when a deferred rollback retry reaches the post-unlink
+			// or post-rename durability boundary (active.json already removed
+			// or replaced on disk, only parent-directory fsync failed),
+			// persist the shifted rollback ladder now so a restart before the
+			// next retry heals does not lose the shifted slot.
+			if s.rollbackPersistDelayed &&
+				((s.activeAbsent && isPostRemoveDurabilityFailure(err)) ||
+					(!s.activeAbsent && isPostRenameDurabilityFailure(err))) {
+				s.saveRollbackFiles()
+			}
 			slog.Warn("active config persist retry failed", "err", err, "retry_in", backoff*2)
 		}
 	}

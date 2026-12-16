@@ -28,6 +28,15 @@ func isPostRenameDurabilityFailure(err error) bool {
 	return errors.As(err, &e)
 }
 
+// isPostRemoveDurabilityFailure reports whether err is fsatomic's
+// post-unlink directory-fsync failure (#20335). At that point the file is
+// already absent from the namespace (a restart observes absent active.json),
+// unlike a pre-unlink failure where the file remains in place.
+func isPostRemoveDurabilityFailure(err error) bool {
+	var e *fsatomic.PostRemoveSyncError
+	return errors.As(err, &e)
+}
+
 // Rollback/archive persistence seams (#3441, following the #1916
 // pkg/api/tls_test.go pattern). Production code must never mutate these;
 // tests override them to record durability calls (so a test fails RED if a
@@ -1666,16 +1675,19 @@ func (s *Store) PromoteRollback(gen uint64) (prevCfg *config.Config, ok bool) {
 		// rollback target durably (clearConfirmResolutionPendingLocked).
 		s.noteActivePersistFailureLocked("auto_rollback", perr)
 		s.confirmResolvePendingPersist = true
-		if !prevAbsentRollback && isPostRenameDurabilityFailure(perr) {
-			// #15190 / #19480: a post-rename durability failure already made
-			// the reverted active.json visible on disk, so persist the shifted
-			// ladder immediately to stay bound to it across a crash.
+		if (!prevAbsentRollback && isPostRenameDurabilityFailure(perr)) ||
+			(prevAbsentRollback && isPostRemoveDurabilityFailure(perr)) {
+			// #15190 / #19480 / #20335: a post-rename or post-unlink durability
+			// failure already made the reverted active state (new or absent
+			// active.json) visible in the namespace, so persist the shifted
+			// ladder immediately to stay bound to it across a restart.
 			s.saveRollbackFiles()
 		} else {
-			// #15190 / #19480: on a pre-rename active write (or deleteActive)
-			// failure, disk still holds the unconfirmed active.json. Defer
-			// saving the shifted ladder until persist retry lands the rollback
-			// target durably so a pre-heal restart keeps its readable ladder.
+			// #15190 / #19480: on a pre-rename active write (or pre-unlink
+			// deleteActive) failure, disk still holds the unconfirmed
+			// active.json. Defer saving the shifted ladder until persist retry
+			// lands the rollback target durably so a pre-heal restart keeps its
+			// readable ladder.
 			s.rollbackPersistDelayed = true
 		}
 	} else {

@@ -74,6 +74,26 @@ import (
 	"syscall"
 )
 
+// PostRemoveSyncError reports a RemoveDurable failure that happened AFTER
+// the unlink completed (or confirmed the file absent) — the parent-directory
+// fsync failed (#20335). At this point the file is ALREADY absent from the
+// namespace (a reader, or a process restart, sees it missing); only its
+// durability across power loss is unknown. Callers that keep sidecar/rollback
+// state aligned with the visible namespace distinguish this via errors.As from
+// a pre-unlink failure where the file remains present.
+type PostRemoveSyncError struct {
+	// Path is the target path whose unlink completed before dir fsync failed.
+	Path string
+	// Err is the underlying directory-fsync error.
+	Err error
+}
+
+func (e *PostRemoveSyncError) Error() string {
+	return fmt.Sprintf("sync dir after remove %s: %v", e.Path, e.Err)
+}
+
+func (e *PostRemoveSyncError) Unwrap() error { return e.Err }
+
 // PostRenameSyncError reports a WriteFileDurable failure that happened
 // AFTER the rename succeeded — the parent-directory fsync failed (#5185).
 // At this point the NEW content is already visible in the namespace (a
@@ -299,7 +319,7 @@ func RemoveDurable(path string) (existed bool, err error) {
 		existed = true
 	}
 	if err := afterRemoveSyncDir(filepath.Dir(path)); err != nil {
-		return existed, fmt.Errorf("sync dir after remove %s: %w", path, err)
+		return existed, &PostRemoveSyncError{Path: path, Err: err}
 	}
 	return existed, nil
 }
