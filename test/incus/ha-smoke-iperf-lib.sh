@@ -9,11 +9,73 @@ source "${HA_SMOKE_IPERF_LIB_DIR}/ha-assurance-lib.sh"
 # shellcheck source=test/incus/iperf-throughput-lib.sh
 source "${HA_SMOKE_IPERF_LIB_DIR}/iperf-throughput-lib.sh"
 
+# ha_smoke_wall_now: sample wall clock on CLUSTER_LAN_HOST so transition epoch
+# brackets share iperf3's own clock (start.timestamp.timemillisecs) with zero
+# cross-host skew (#19400, #20154).
+ha_smoke_wall_now() {
+	local now=""
+	if [[ -n "${CLUSTER_LAN_HOST:-}" ]]; then
+		now=$(incus exec "$CLUSTER_LAN_HOST" -- date +%s.%N 2>/dev/null || true)
+	fi
+	if [[ "$now" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+		printf '%s\n' "$now"
+		return 0
+	fi
+	now=$(date +%s.%N 2>/dev/null || true)
+	if [[ "$now" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+		printf '%s\n' "$now"
+	else
+		date +%s
+	fi
+}
+
+# _ha_smoke_epoch_to_rel <local-jsonl> <epoch> [fallback]: convert a LAN-host
+# wall-clock epoch to seconds relative to the JSONL start.timestamp.
+_ha_smoke_epoch_to_rel() {
+	python3 - "$1" "$2" "${3:-}" <<'PY'
+import json, sys
+path, ep_s, fb = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    ep = float(ep_s)
+except ValueError:
+    print(fb)
+    raise SystemExit(0)
+start_epoch = None
+try:
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            ev = json.loads(line)
+            if ev.get("event") == "start":
+                ts = ev.get("data", {}).get("timestamp", {})
+                if isinstance(ts.get("timemillisecs"), (int, float)):
+                    start_epoch = float(ts["timemillisecs"]) / 1000.0
+                elif isinstance(ts.get("timesecs"), (int, float)):
+                    start_epoch = float(ts["timesecs"])
+                break
+except Exception:
+    pass
+if start_epoch is None:
+    print(fb)
+else:
+    print(f"{max(0.0, ep - start_epoch):.3f}")
+PY
+}
+
 # ha_smoke_iperf_verdicts <remote-log> <duration> <streams> <min-gbps> <event-1-sec> <event-2-sec>
 # Capture the tracked client's JSON stream once, then emit one anchored
-# throughput cell, one whole-run interval verdict, and one stream verdict per
-# recorded transition. Each output line starts with PASS or FAIL for the
-# caller's existing result-cell adapter.
+# throughput cell, one collapse cell, one whole-run interval verdict, and one
+# stream verdict per recorded transition. Each output line starts with PASS,
+# COST, VOID, or FAIL for the caller's result-cell adapter.
+#
+# #20154: when HA_SMOKE_TRANSITION_POLICY is set (`crash` for double-failover
+# and chained-crash; `planned` for active-active), transitions are judged with
+# wall-clock-bracketed same-clock anchors (HA_SMOKE_EVENT{1,2}_EPOCH_{BEFORE,AFTER})
+# and --straggler-cost (3s COST / 10s FAIL + --resume-event-sec for crashes;
+# explicit --planned-move scoring for planned moves) instead of the retired
+# integer [T+1, T+3] crash oracle.
 # shellcheck disable=SC2154 # ha_metrics_gate assignments are materialized by eval below.
 ha_smoke_iperf_verdicts() {
 	if [[ $# -ne 6 ]]; then
@@ -25,8 +87,19 @@ ha_smoke_iperf_verdicts() {
 	local work_dir local_log metrics_file producer gate_output gate_error
 	local capture_error metrics_error verdict reason event_number stream_zero_budget
 	local oracle_output oracle_error line status message
+	local policy="${HA_SMOKE_TRANSITION_POLICY:-}"
+	local clock_off="${HA_SMOKE_CLIENT_CLOCK_OFFSET:-0}"
+	local clock_rtt="${HA_SMOKE_CLIENT_CLOCK_RTT:-0.05}"
 	local -a oracle_lines=()
 	local -a events=("$5" "$6")
+	local -a ep_before=("${HA_SMOKE_EVENT1_EPOCH_BEFORE:-}" "${HA_SMOKE_EVENT2_EPOCH_BEFORE:-}")
+	local -a ep_after=("${HA_SMOKE_EVENT1_EPOCH_AFTER:-}" "${HA_SMOKE_EVENT2_EPOCH_AFTER:-}")
+	local -a prod_args=()
+	local -a t_interval_lines=()
+	local -a t_stream_lines=()
+	local -a t_anchor_at=("" "")
+	local -a t_anchor_unc=("" "")
+	local -a parse_args=()
 
 	work_dir=$(mktemp -d "${TMPDIR:-/var/worktrees/.cache/tmpdir}/ha-smoke-iperf.XXXXXX") || {
 		printf 'FAIL iperf3 throughput: cannot create temporary metrics directory\n'
@@ -54,10 +127,90 @@ ha_smoke_iperf_verdicts() {
 		: >"$local_log"
 	fi
 
+	# Run per-transition oracle first so crash-mode resolved anchors feed the
+	# metrics producer's --event-sec and --resume-event-sec windows (#19206, #20154).
+	for event_number in 1 2; do
+		local idx=$((event_number - 1))
+		: >"$oracle_error"
+		parse_args=(--failover-check --json-stream --streams "$streams"
+			--min-throughput-gbps "$min_gbps" --crash-at "${events[$((event_number - 1))]}")
+		if [[ "$policy" == crash || "$policy" == planned ]]; then
+			parse_args+=(--straggler-cost --emit-metrics)
+			if [[ -n "${ep_before[$idx]}" ]]; then
+				parse_args+=(--crash-epoch "${ep_before[$idx]}"
+					--client-clock-offset "$clock_off"
+					--client-clock-rtt "$clock_rtt")
+				if [[ -n "${ep_after[$idx]}" ]]; then
+					parse_args+=(--crash-epoch-after "${ep_after[$idx]}")
+				fi
+			fi
+		fi
+		oracle_lines=()
+		if oracle_output=$(python3 "${HA_SMOKE_IPERF_LIB_DIR}/iperf3_sum_parse.py" \
+			"${parse_args[@]}" <"$local_log" 2>"$oracle_error"); then
+			while IFS= read -r line; do
+				[[ -n "$line" ]] || continue
+				case "$line" in
+				METRIC\ crash_at_s=*)
+					t_anchor_at[$idx]="${line#METRIC crash_at_s=}"
+					;;
+				METRIC\ crash_anchor_uncertainty_s=*)
+					t_anchor_unc[$idx]="${line#METRIC crash_anchor_uncertainty_s=}"
+					;;
+				METRIC\ *) ;;
+				*) oracle_lines+=("$line") ;;
+				esac
+			done <<<"$oracle_output"
+		fi
+
+		if (( ${#oracle_lines[@]} != 2 )); then
+			message=$(tail -n 1 "$oracle_error")
+			[[ -n "$message" ]] || message="failover oracle did not return both verdicts"
+			t_interval_lines[$idx]="FAIL ${message}"
+			t_stream_lines[$idx]="FAIL ${message}"
+		else
+			t_interval_lines[$idx]="${oracle_lines[0]}"
+			t_stream_lines[$idx]="${oracle_lines[1]}"
+		fi
+	done
+
+	if [[ "$policy" == crash ]]; then
+		local ev_sec unc_val
+		for event_number in 1 2; do
+			local idx=$((event_number - 1))
+			if [[ -n "${t_anchor_at[$idx]}" ]]; then
+				unc_val="${t_anchor_unc[$idx]:-0}"
+				ev_sec=$(ha_crash_event_sec "${t_anchor_at[$idx]},${unc_val}" "$local_log" "${events[$idx]}")
+				prod_args+=(--event-sec "$ev_sec" --resume-event-sec "${t_anchor_at[$idx]},${unc_val}")
+			else
+				prod_args+=(--event-sec "${events[$idx]}")
+			fi
+		done
+		prod_args+=(--event-window-sec 3)
+	elif [[ "$policy" == planned ]]; then
+		local p_b p_a p_spec
+		for event_number in 1 2; do
+			local idx=$((event_number - 1))
+			if [[ -n "${ep_before[$idx]}" ]]; then
+				p_b=$(_ha_smoke_epoch_to_rel "$local_log" "${ep_before[$idx]}" "${events[$idx]}")
+				if [[ -n "${ep_after[$idx]}" ]]; then
+					p_a=$(_ha_smoke_epoch_to_rel "$local_log" "${ep_after[$idx]}" "$p_b")
+					p_spec="${p_b},${p_a}"
+				else
+					p_spec="$p_b"
+				fi
+			else
+				p_spec="${events[$idx]}"
+			fi
+			prod_args+=(--planned-move "transition${event_number}=${p_spec}")
+		done
+		prod_args+=(--event-window-sec 3)
+	else
+		prod_args=(--event-sec "${events[0]}" --event-sec "${events[1]}" --event-window-sec 3)
+	fi
+
 	metrics_error=""
-	if ! python3 "$producer" "$local_log" \
-		--event-sec "${events[0]}" --event-sec "${events[1]}" \
-		--event-window-sec 3 >"$metrics_file" 2>"${work_dir}/producer.err"; then
+	if ! python3 "$producer" "$local_log" "${prod_args[@]}" >"$metrics_file" 2>"${work_dir}/producer.err"; then
 		metrics_error=$(tail -n 1 "${work_dir}/producer.err")
 		[[ -n "$metrics_error" ]] || metrics_error="JSON metrics producer failed"
 	fi
@@ -84,6 +237,29 @@ ha_smoke_iperf_verdicts() {
 			printf 'FAIL iperf3 interval collapse detected: %s\n' "${collapse_reason:-collapse_detected=true}"
 		else
 			printf 'PASS iperf3 interval collapse not detected\n'
+		fi
+		# #20154: explicit planned-move scoring (H11) for planned-move smokes
+		# (e.g. test-active-active.sh) rather than inheriting crash-straggler assumptions.
+		if [[ "$policy" == planned ]]; then
+			local pm_lines pm_line
+			if pm_lines=$(python3 - "$metrics_file" <<'PY'
+import json, sys
+moves = json.load(open(sys.argv[1], encoding="utf-8")).get("planned_moves")
+if not isinstance(moves, list) or len(moves) != 2:
+    raise SystemExit(2)
+for i, m in enumerate(moves, 1):
+    v = m.get("verdict", "FAIL")
+    r = m.get("text") or m.get("reason") or "planned move verdict missing"
+    print(f"{v} iperf3 planned transition {i}: {r}")
+PY
+			); then
+				while IFS= read -r pm_line; do
+					[[ -n "$pm_line" ]] && printf '%s\n' "$pm_line"
+				done <<<"$pm_lines"
+			else
+				printf 'FAIL iperf3 planned transition 1: planned-move metrics missing or malformed\n'
+				printf 'FAIL iperf3 planned transition 2: planned-move metrics missing or malformed\n'
+			fi
 		fi
 		if [[ "$completed" == true ]]; then
 			printf 'PASS iperf3 completed successfully\n'
@@ -113,40 +289,21 @@ ha_smoke_iperf_verdicts() {
 	fi
 
 	for event_number in 1 2; do
-		: >"$oracle_error"
-		if oracle_output=$(python3 "${HA_SMOKE_IPERF_LIB_DIR}/iperf3_sum_parse.py" \
-			--failover-check --json-stream --streams "$streams" \
-			--min-throughput-gbps "$min_gbps" --crash-at "${events[$((event_number - 1))]}" \
-			<"$local_log" 2>"$oracle_error"); then
-			mapfile -t oracle_lines <<<"$oracle_output"
-		else
-			oracle_lines=()
-		fi
-
-		if (( ${#oracle_lines[@]} != 2 )); then
-			message=$(tail -n 1 "$oracle_error")
-			[[ -n "$message" ]] || message="failover oracle did not return both verdicts"
-			if (( event_number == 1 )); then
-				printf 'FAIL iperf3 intervals: %s\n' "$message"
-			fi
-			printf 'FAIL iperf3 transition %s streams: %s\n' "$event_number" "$message"
-			continue
-		fi
-
+		local idx=$((event_number - 1))
 		if (( event_number == 1 )); then
-			line="${oracle_lines[0]}"
+			line="${t_interval_lines[$idx]}"
 			status="${line%% *}"
 			message="${line#* }"
-			if [[ "$status" != PASS && "$status" != FAIL ]]; then
+			if [[ "$status" != PASS && "$status" != FAIL && "$status" != VOID ]]; then
 				status=FAIL
 				message="unrecognized failover interval verdict: $line"
 			fi
 			printf '%s iperf3 intervals: %s\n' "$status" "$message"
 		fi
-		line="${oracle_lines[1]}"
+		line="${t_stream_lines[$idx]}"
 		status="${line%% *}"
 		message="${line#* }"
-		if [[ "$status" != PASS && "$status" != FAIL ]]; then
+		if [[ "$status" != PASS && "$status" != COST && "$status" != VOID && "$status" != FAIL ]]; then
 			status=FAIL
 			message="unrecognized transition stream verdict: $line"
 		fi

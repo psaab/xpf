@@ -2043,9 +2043,9 @@ else
 fi
 
 # ── #19206: H1 --event-sec aligns to crash bucket (round-half-up fallback) ───
-event_sec_src="$(awk '$0 == "ha_crash_event_sec() {" {f = 1} f {print} f && $0 == "}" {exit}' "$FAILOVER")"
+event_sec_src="$(awk '$0 == "ha_crash_event_sec() {" {f = 1} f {print} f && $0 == "}" {exit}' "${SCRIPT_DIR}/iperf-throughput-lib.sh")"
 [[ -n "$event_sec_src" ]] \
-	|| bad "#19206: could not extract ha_crash_event_sec from test-failover.sh"
+	|| bad "#19206: could not extract ha_crash_event_sec from iperf-throughput-lib.sh"
 run_crash_event_sec() { # <resume_spec> <fallback failover_at_seconds> [iperf_log]
 	(
 		set -euo pipefail

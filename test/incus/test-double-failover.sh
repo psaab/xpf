@@ -84,6 +84,7 @@ trap 'failover_stop_main_iperf "$PIDFILE" "$IPERF_TARGET" "$IPERF_PORT" "$IPERF_
 
 PASS=0
 FAIL=0
+COST=0
 # #18614: a cell that could not be judged (the clock precondition's VOID). It
 # is neither a pass nor a fail, and a run with one exits 2, so a direct run is
 # as honest as the harness-result.sh row.
@@ -92,6 +93,7 @@ ERRORS=()
 
 info()  { echo "==> $*"; }
 pass()  { echo "  PASS  $*"; PASS=$((PASS + 1)); }
+cost()  { echo "  COST  $*"; PASS=$((PASS + 1)); COST=$((COST + 1)); }
 fail()  { echo "  FAIL  $*"; FAIL=$((FAIL + 1)); ERRORS+=("$*"); }
 void()  { echo "  VOID  $*"; VOID=$((VOID + 1)); }
 
@@ -238,9 +240,12 @@ info "Crashing fw0 (sysrq reboot — unclean shutdown, tests worst-case failover
 # forwards SIGTERM to the (dead) remote session — only the SIGKILL
 # follow-up reliably reaps the local client (measured 47min/38min hangs
 # on test-failover.sh before the bound was added).
-# Record the transition against the iperf3 JSON stream's monotonic seconds.
+# Record same-clock (CLUSTER_LAN_HOST) wall-clock brackets for #20154 alongside
+# the fallback integer offset.
 FAILOVER_EVENTS+=("$((SECONDS - IPERF_START_SECONDS))")
+EVENT1_EPOCH_BEFORE=$(ha_smoke_wall_now)
 { timeout -k 5 10 incus exec "$FW0" -- bash -c 'echo b > /proc/sysrq-trigger' || true; } 2>/dev/null
+EVENT1_EPOCH_AFTER=$(ha_smoke_wall_now)
 
 # Wait for fw1 to detect failure and become primary
 sleep 5
@@ -364,9 +369,11 @@ fi
 
 info "Crashing fw1 (sysrq reboot — second failover, fw0 must take over)"
 
-# Same timeout -k rationale as the fw0 crash above (#1880).
+# Same timeout -k rationale and same-clock brackets as the fw0 crash above (#1880, #20154).
 FAILOVER_EVENTS+=("$((SECONDS - IPERF_START_SECONDS))")
+EVENT2_EPOCH_BEFORE=$(ha_smoke_wall_now)
 { timeout -k 5 10 incus exec "$FW1" -- bash -c 'echo b > /proc/sysrq-trigger' || true; } 2>/dev/null
+EVENT2_EPOCH_AFTER=$(ha_smoke_wall_now)
 
 # Wait for fw0 to detect failure and become primary
 sleep 5
@@ -400,11 +407,20 @@ done
 if [[ "${#FAILOVER_EVENTS[@]}" -ne 2 ]]; then
 	fail "iperf3 failover oracle expected two transition events, observed ${#FAILOVER_EVENTS[@]}"
 else
-	oracle_output=$(ha_smoke_iperf_verdicts "$LOG" "$IPERF_DURATION" "$IPERF_STREAMS" \
-		"$MIN_THROUGHPUT" "${FAILOVER_EVENTS[@]}")
+	oracle_output=$(
+		HA_SMOKE_TRANSITION_POLICY=crash \
+		HA_SMOKE_EVENT1_EPOCH_BEFORE="${EVENT1_EPOCH_BEFORE:-}" \
+		HA_SMOKE_EVENT1_EPOCH_AFTER="${EVENT1_EPOCH_AFTER:-}" \
+		HA_SMOKE_EVENT2_EPOCH_BEFORE="${EVENT2_EPOCH_BEFORE:-}" \
+		HA_SMOKE_EVENT2_EPOCH_AFTER="${EVENT2_EPOCH_AFTER:-}" \
+		ha_smoke_iperf_verdicts "$LOG" "$IPERF_DURATION" "$IPERF_STREAMS" \
+			"$MIN_THROUGHPUT" "${FAILOVER_EVENTS[@]}"
+	)
 	while IFS= read -r verdict; do
 		case "$verdict" in
 		PASS\ *) pass "${verdict#PASS }" ;;
+		COST\ *) cost "${verdict#COST }" ;;
+		VOID\ *) void "${verdict#VOID }" ;;
 		FAIL\ *) fail "${verdict#FAIL }" ;;
 		*)       fail "iperf3 oracle: unexpected verdict '${verdict}'" ;;
 		esac
@@ -417,7 +433,9 @@ failover_stop_main_iperf "$PIDFILE" "$IPERF_TARGET" "$IPERF_PORT" "$IPERF_STREAM
 
 echo
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-echo "  Double failover test: $PASS passed, $FAIL failed"
+cost_suffix=""
+(( ${COST:-0} > 0 )) && cost_suffix=", ${COST} cost"
+echo "  Double failover test: $PASS passed, $FAIL failed${cost_suffix:-}"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 
 if [[ $FAIL -gt 0 ]]; then

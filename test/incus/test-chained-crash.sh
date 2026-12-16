@@ -73,6 +73,8 @@ MIN_THROUGHPUT=1.0      # Gbps — iperf3 must report at least this
 
 PASS=0
 FAIL=0
+COST=0
+VOID=0
 ERRORS=()
 LOG="/tmp/iperf3-chained-crash.log"
 PIDFILE="/tmp/iperf3-chained-crash.pid"
@@ -85,6 +87,8 @@ main_iperf_running() {
 
 info()  { echo "==> $*"; }
 pass()  { echo "  PASS  $*"; PASS=$((PASS + 1)); }
+cost()  { echo "  COST  $*"; PASS=$((PASS + 1)); COST=$((COST + 1)); }
+void()  { echo "  VOID  $*"; VOID=$((VOID + 1)); }
 fail()  { echo "  FAIL  $*"; FAIL=$((FAIL + 1)); ERRORS+=("$*"); }
 die()   { echo "FATAL: $*" >&2; exit 2; }
 
@@ -374,7 +378,9 @@ fi
 info "Phase 1: Hard-reset fw0 (incus stop --force) — fw1 must take over"
 
 FAILOVER_EVENTS+=("$((SECONDS - IPERF_START_SECONDS))")
+EVENT1_EPOCH_BEFORE=$(ha_smoke_wall_now)
 incus stop --force "$FW0" 2>/dev/null || true
+EVENT1_EPOCH_AFTER=$(ha_smoke_wall_now)
 
 # Wait for fw1 to take over
 takeover_time=$(wait_for_node_primary fw1_is_primary "$TAKEOVER_TIMEOUT" || true)
@@ -480,7 +486,9 @@ fi
 info "Phase 3: Hard-reset fw1 (incus stop --force) — fw0 must take over"
 
 FAILOVER_EVENTS+=("$((SECONDS - IPERF_START_SECONDS))")
+EVENT2_EPOCH_BEFORE=$(ha_smoke_wall_now)
 incus stop --force "$FW1" 2>/dev/null || true
+EVENT2_EPOCH_AFTER=$(ha_smoke_wall_now)
 
 # Wait for fw0 to take over
 takeover_time=$(wait_for_node_primary fw0_is_primary "$TAKEOVER_TIMEOUT" || true)
@@ -582,11 +590,20 @@ done
 if [[ "${#FAILOVER_EVENTS[@]}" -ne 2 ]]; then
 	fail "iperf3 failover oracle expected two transition events, observed ${#FAILOVER_EVENTS[@]}"
 else
-	oracle_output=$(ha_smoke_iperf_verdicts "$LOG" "$IPERF_DURATION" "$IPERF_STREAMS" \
-		"$MIN_THROUGHPUT" "${FAILOVER_EVENTS[@]}")
+	oracle_output=$(
+		HA_SMOKE_TRANSITION_POLICY=crash \
+		HA_SMOKE_EVENT1_EPOCH_BEFORE="${EVENT1_EPOCH_BEFORE:-}" \
+		HA_SMOKE_EVENT1_EPOCH_AFTER="${EVENT1_EPOCH_AFTER:-}" \
+		HA_SMOKE_EVENT2_EPOCH_BEFORE="${EVENT2_EPOCH_BEFORE:-}" \
+		HA_SMOKE_EVENT2_EPOCH_AFTER="${EVENT2_EPOCH_AFTER:-}" \
+		ha_smoke_iperf_verdicts "$LOG" "$IPERF_DURATION" "$IPERF_STREAMS" \
+			"$MIN_THROUGHPUT" "${FAILOVER_EVENTS[@]}"
+	)
 	while IFS= read -r verdict; do
 		case "$verdict" in
 		PASS\ *) pass "${verdict#PASS }" ;;
+		COST\ *) cost "${verdict#COST }" ;;
+		VOID\ *) void "${verdict#VOID }" ;;
 		FAIL\ *) fail "${verdict#FAIL }" ;;
 		*)       fail "iperf3 oracle: unexpected verdict '${verdict}'" ;;
 		esac
@@ -599,7 +616,9 @@ failover_stop_main_iperf "$PIDFILE" "$IPERF_TARGET" "$IPERF_PORT" "$IPERF_STREAM
 
 echo
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-echo "  Chained crash test: $PASS passed, $FAIL failed"
+cost_suffix=""
+(( ${COST:-0} > 0 )) && cost_suffix=", ${COST} cost"
+echo "  Chained crash test: $PASS passed, $FAIL failed${cost_suffix:-}"
 echo "  (fw0 crash → fw1 takeover → fw0 rejoin → fw1 crash → fw0 takeover → fw1 rejoin)"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 
@@ -610,4 +629,9 @@ if [[ $FAIL -gt 0 ]]; then
 		echo "  - $err"
 	done
 	exit 1
+fi
+if [[ $VOID -gt 0 ]]; then
+	echo
+	echo "  ${VOID} cell(s) VOID: the run is not a pass (see the VOID lines above)"
+	exit 2
 fi

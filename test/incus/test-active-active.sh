@@ -76,10 +76,14 @@ main_iperf_running() {
 
 PASS=0
 FAIL=0
+COST=0
+VOID=0
 ERRORS=()
 
 info()  { echo "==> $*"; }
 pass()  { echo "  PASS  $*"; PASS=$((PASS + 1)); }
+cost()  { echo "  COST  $*"; PASS=$((PASS + 1)); COST=$((COST + 1)); }
+void()  { echo "  VOID  $*"; VOID=$((VOID + 1)); }
 fail()  { echo "  FAIL  $*"; FAIL=$((FAIL + 1)); ERRORS+=("$*"); }
 
 die() { echo "FATAL: $*" >&2; exit 2; }
@@ -178,7 +182,9 @@ fi
 info "Phase 2: Failover RG1 (WAN) to node1 — creating active/active split"
 
 FAILOVER_EVENTS+=("$((SECONDS - IPERF_START_SECONDS))")
+EVENT1_EPOCH_BEFORE=$(ha_smoke_wall_now)
 incus exec "$FW0" -- cli -c 'request chassis cluster failover redundancy-group 1' 2>/dev/null || true
+EVENT1_EPOCH_AFTER=$(ha_smoke_wall_now)
 sleep "$SETTLE_WAIT"
 
 # Verify RG split: RG1 on fw1, RG2 on fw0
@@ -238,7 +244,9 @@ fi
 info "Phase 4: Failover RG1 (WAN) back to node0 — reunifying all RGs"
 
 FAILOVER_EVENTS+=("$((SECONDS - IPERF_START_SECONDS))")
+EVENT2_EPOCH_BEFORE=$(ha_smoke_wall_now)
 incus exec "$FW0" -- cli -c 'request chassis cluster failover redundancy-group 1 node 0' 2>/dev/null || true
+EVENT2_EPOCH_AFTER=$(ha_smoke_wall_now)
 sleep "$SETTLE_WAIT"
 
 # Verify all RGs back on fw0
@@ -276,11 +284,20 @@ done
 if [[ "${#FAILOVER_EVENTS[@]}" -ne 2 ]]; then
 	fail "iperf3 failover oracle expected two transition events, observed ${#FAILOVER_EVENTS[@]}"
 else
-	oracle_output=$(ha_smoke_iperf_verdicts "$LOG" "$IPERF_DURATION" "$IPERF_STREAMS" \
-		"$MIN_THROUGHPUT" "${FAILOVER_EVENTS[@]}")
+	oracle_output=$(
+		HA_SMOKE_TRANSITION_POLICY=planned \
+		HA_SMOKE_EVENT1_EPOCH_BEFORE="${EVENT1_EPOCH_BEFORE:-}" \
+		HA_SMOKE_EVENT1_EPOCH_AFTER="${EVENT1_EPOCH_AFTER:-}" \
+		HA_SMOKE_EVENT2_EPOCH_BEFORE="${EVENT2_EPOCH_BEFORE:-}" \
+		HA_SMOKE_EVENT2_EPOCH_AFTER="${EVENT2_EPOCH_AFTER:-}" \
+		ha_smoke_iperf_verdicts "$LOG" "$IPERF_DURATION" "$IPERF_STREAMS" \
+			"$MIN_THROUGHPUT" "${FAILOVER_EVENTS[@]}"
+	)
 	while IFS= read -r verdict; do
 		case "$verdict" in
 		PASS\ *) pass "${verdict#PASS }" ;;
+		COST\ *) cost "${verdict#COST }" ;;
+		VOID\ *) void "${verdict#VOID }" ;;
 		FAIL\ *) fail "${verdict#FAIL }" ;;
 		*)       fail "iperf3 oracle: unexpected verdict '${verdict}'" ;;
 		esac
@@ -291,7 +308,9 @@ failover_stop_main_iperf "$PIDFILE" "$IPERF_TARGET" "$IPERF_PORT" "$IPERF_STREAM
 
 echo ""
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-echo "  Results: ${PASS} passed, ${FAIL} failed"
+cost_suffix=""
+(( ${COST:-0} > 0 )) && cost_suffix=", ${COST} cost"
+echo "  Results: ${PASS} passed, ${FAIL} failed${cost_suffix:-}"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 
 if [[ ${FAIL} -gt 0 ]]; then
@@ -301,4 +320,9 @@ if [[ ${FAIL} -gt 0 ]]; then
 		echo "  - $e"
 	done
 	exit 1
+fi
+if [[ ${VOID} -gt 0 ]]; then
+	echo ""
+	echo "  ${VOID} cell(s) VOID: the run is not a pass (see the VOID lines above)"
+	exit 2
 fi
