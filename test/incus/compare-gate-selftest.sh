@@ -1004,19 +1004,32 @@ else
 	printf 'SKIP: chmod 000 unreadable-file tests require non-root UID\n'
 fi
 
-setup_window conn-tracked-baseline-pass valid full
+# #20157: without an explicit tracked-failure allowlist or failing same-run
+# off-path control, an identical baseline/PR/control FAIL must NOT pass.
+setup_window conn-untracked-baseline-void valid full
 write_connectivity_log "$BASE/connectivity/connectivity.log" tracked-fail
 write_connectivity_log "$PR/connectivity/connectivity.log" tracked-fail
 write_connectivity_log "$CONTROL/connectivity/connectivity.log" tracked-fail
 run_gate
-assert_judged PASS 'identical tracked baseline connectivity failure across all cells stays PASS'
-ok 'identical tracked baseline connectivity failure emits PASS'
+assert_judged VOID 'identical untracked baseline connectivity failure fails closed to VOID (#20157)' 'baseline has untracked connectivity FAIL cell(s):'
+ok 'identical untracked baseline connectivity failure emits VOID instead of PASS'
+
+TRACKED_LIST_20157="$T/tracked-connectivity-fails.txt"
+printf 'cluster: fw0 → fw1 fabric\n' >"$TRACKED_LIST_20157"
+
+setup_window conn-tracked-baseline-pass valid full
+write_connectivity_log "$BASE/connectivity/connectivity.log" tracked-fail
+write_connectivity_log "$PR/connectivity/connectivity.log" tracked-fail
+write_connectivity_log "$CONTROL/connectivity/connectivity.log" tracked-fail
+XPF_TRACKED_CONNECTIVITY_FAILS="$TRACKED_LIST_20157" run_gate
+assert_judged PASS 'identical explicitly tracked baseline connectivity failure across all cells stays PASS'
+ok 'identical explicitly tracked baseline connectivity failure emits PASS'
 
 setup_window conn-pr-dup-fail-regression valid full
 write_connectivity_log "$BASE/connectivity/connectivity.log" tracked-fail
 write_connectivity_log "$PR/connectivity/connectivity.log" tracked-fail-dup
 write_connectivity_log "$CONTROL/connectivity/connectivity.log" tracked-fail
-run_gate
+XPF_TRACKED_CONNECTIVITY_FAILS="$TRACKED_LIST_20157" run_gate
 assert_judged FAIL 'duplicate FAIL cell count increase in PR emits FAIL' 'connectivity failures worsened vs baseline:'
 ok 'duplicate FAIL cell count increase in PR detected by Counter subtraction'
 

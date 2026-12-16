@@ -91,6 +91,16 @@ if [[ -z "$GATE_ID" ]]; then
 	echo "XPF_GATE_ID is required" >&2
 	exit 2
 fi
+TRACKED_CONNECTIVITY_FAILS=${XPF_TRACKED_CONNECTIVITY_FAILS:-}
+if [[ -n "$TRACKED_CONNECTIVITY_FAILS" ]] && [[ ! -f "$TRACKED_CONNECTIVITY_FAILS" || ! -r "$TRACKED_CONNECTIVITY_FAILS" ]]; then
+	echo "XPF_TRACKED_CONNECTIVITY_FAILS must be a readable regular file: $TRACKED_CONNECTIVITY_FAILS" >&2
+	exit 77
+fi
+OFFPATH_CONTROL_FILE=${XPF_OFFPATH_CONTROL_FILE:-}
+if [[ -n "$OFFPATH_CONTROL_FILE" ]] && [[ ! -f "$OFFPATH_CONTROL_FILE" || ! -r "$OFFPATH_CONTROL_FILE" ]]; then
+	echo "XPF_OFFPATH_CONTROL_FILE must be a readable regular file: $OFFPATH_CONTROL_FILE" >&2
+	exit 77
+fi
 mkdir -p "$OUT"
 
 # Reject aliased or duplicate cell directories pre-verdict so a caller cannot
@@ -294,11 +304,14 @@ fi
 # The decision file is not printed until harness_result_emit has committed
 # its shard; a refused or failed emit therefore cannot leave verdict output.
 rm -f "$OUT/gate-decision.txt"
-if python3 -I - "$BASELINE_OUT" "$PR_OUT" "$CONTROL_OUT" "$OUT/gate-decision.txt" "$REPEAT_PR_OUT" "$REPEAT_CONTROL_OUT" <<'PY'
+if python3 -I - "$BASELINE_OUT" "$PR_OUT" "$CONTROL_OUT" "$OUT/gate-decision.txt" "$REPEAT_PR_OUT" "$REPEAT_CONTROL_OUT" "$TRACKED_CONNECTIVITY_FAILS" "$OFFPATH_CONTROL_FILE" <<'PY'
 import collections,csv,pathlib,re,statistics,sys
 baseline,pr,control,out=map(pathlib.Path,sys.argv[1:5])
 repeat_pr=pathlib.Path(sys.argv[5]) if sys.argv[5] else None
 repeat_control=pathlib.Path(sys.argv[6]) if sys.argv[6] else None
+tracked_fails_path=pathlib.Path(sys.argv[7]) if sys.argv[7] else None
+offpath_arg=sys.argv[8] if len(sys.argv)>8 else ''
+offpath_control_path=pathlib.Path(offpath_arg) if offpath_arg else (pr/'offpath-control.txt')
 has_repeat=(repeat_pr is not None and repeat_control is not None)
 issues=[]
 voids=[]
@@ -620,9 +633,62 @@ if base_keys:
             f'fresh master control: missing baseline cluster connectivity cell(s): {missing_ctrl_keys[:3]}'
         )
 
-new_pr_fails=pf-bf
+def fail_cell_key(desc):
+    return cluster_cell_key(desc) if desc.startswith('cluster:') else desc.strip()
+
+tracked_keys=set()
+if tracked_fails_path is not None:
+    try:
+        for raw_line in tracked_fails_path.read_text(errors='replace').splitlines():
+            s=raw_line.strip()
+            if not s or s.startswith('#'):
+                continue
+            tracked_keys.add(fail_cell_key(s))
+    except OSError as e:
+        voids.append(f'cannot read tracked connectivity fail list {tracked_fails_path}: {e}')
+
+offpath_failed_keys=set()
+offpath_passed_keys=set()
+if offpath_control_path.exists() and not offpath_control_path.is_file():
+    voids.append(f'off-path control path is not a regular file: {offpath_control_path}')
+elif offpath_control_path.is_file():
+    try:
+        for lineno,raw_line in enumerate(offpath_control_path.read_text(errors='replace').splitlines(),start=1):
+            s=raw_line.strip()
+            if not s or s.startswith('#'):
+                continue
+            parts=s.split(None,1)
+            if len(parts)!=2 or parts[0] not in ('OFFPATH_FAIL','OFFPATH_PASS'):
+                voids.append(f'invalid off-path control record {offpath_control_path}:{lineno}: {s!r}')
+                continue
+            key=fail_cell_key(parts[1].strip())
+            if parts[0]=='OFFPATH_FAIL':
+                offpath_failed_keys.add(key)
+            else:
+                offpath_passed_keys.add(key)
+    except OSError as e:
+        voids.append(f'cannot read off-path control record {offpath_control_path}: {e}')
+offpath_excused_keys=offpath_failed_keys-offpath_passed_keys
+
+# #20157: only explicitly tracked product-failure keys (from
+# XPF_TRACKED_CONNECTIVITY_FAILS, empty by default matching "None active" in
+# docs/regression-test-matrix.md) or cells proved failing off-path in the same
+# run may be excused relative to baseline. Untracked baseline FAILs invalidate
+# the baseline (VOID) instead of silently excusing PR FAILs as PASS/MATCH.
+excused_keys=tracked_keys|offpath_excused_keys
+untracked_base_fails=[d for d in base_conn['fail_cells'] if fail_cell_key(d) not in excused_keys]
+if untracked_base_fails:
+    voids.append(f'baseline has untracked connectivity FAIL cell(s): {sorted(untracked_base_fails)}')
+
+tracked_bf=collections.Counter(d for d in base_conn['fail_cells'] if fail_cell_key(d) in tracked_keys and fail_cell_key(d) not in offpath_excused_keys)
+tracked_pf=collections.Counter(d for d in pr_conn['fail_cells'] if fail_cell_key(d) in tracked_keys and fail_cell_key(d) not in offpath_excused_keys)
+tracked_cf=collections.Counter(d for d in ctrl_conn['fail_cells'] if fail_cell_key(d) in tracked_keys and fail_cell_key(d) not in offpath_excused_keys)
+unexcused_pf=collections.Counter(d for d in pr_conn['fail_cells'] if fail_cell_key(d) not in excused_keys)
+unexcused_cf=collections.Counter(d for d in ctrl_conn['fail_cells'] if fail_cell_key(d) not in excused_keys)
+
+new_pr_fails=unexcused_pf+(tracked_pf-tracked_bf)
 new_pr_cluster_fails=collections.Counter({k:v for k,v in new_pr_fails.items() if k.startswith('cluster:')})
-new_ctrl_fails=cf-bf
+new_ctrl_fails=unexcused_cf+(tracked_cf-tracked_bf)
 
 pcmp=pr/'connectivity-comparison.txt'
 pcmp_state='PASS'
