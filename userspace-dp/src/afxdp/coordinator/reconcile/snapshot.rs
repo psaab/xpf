@@ -662,6 +662,23 @@ pub(super) fn apply_snapshot(
     coord
         .neighbors
         .replace_manager_keys(coord.forwarding.neighbors.keys().copied().collect());
+    // #20081: re-seed `coord.neighbors.dynamic` from the held `coord.forwarding.neighbors`
+    // table BEFORE `bring_up_workers` restarts the netlink monitor, so its first
+    // kernel dump cannot launder a refused spoofed MAC `A` into a locally
+    // confirmed dynamic entry on an emptied map.
+    let held_seed: Vec<(i32, IpAddr, NeighborEntry, bool)> = coord
+        .forwarding
+        .neighbors
+        .iter()
+        .map(|(&(ifindex, ip), &entry)| {
+            let permanent = coord.forwarding.parity.is_permanent_neighbor(&(ifindex, ip));
+            (ifindex, ip, entry, permanent)
+        })
+        .collect();
+    coord
+        .neighbors
+        .dynamic
+        .seed_held_neighbors_if_absent(&held_seed);
     coord.neighbors.set_monitored_ifindexes(
         &snapshot.interfaces,
         coord

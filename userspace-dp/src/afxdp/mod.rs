@@ -945,6 +945,9 @@ mod tests_neighbor_ipv6_verify_20079;
 #[path = "tests_static_arp_delete_20080.rs"]
 mod tests_static_arp_delete_20080;
 #[cfg(test)]
+#[path = "tests_reconcile_spoof_launder_20081.rs"]
+mod tests_reconcile_spoof_launder_20081;
+#[cfg(test)]
 #[path = "tests_demotion_window_fib_18637.rs"]
 mod tests_demotion_window_fib_18637;
 #[cfg(test)]

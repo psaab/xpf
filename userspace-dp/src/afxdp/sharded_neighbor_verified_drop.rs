@@ -13,7 +13,7 @@
 //! `dynamic_neighbors` (`G2`) while keeping permanent static ARP/ND rows strictly
 //! authoritative.
 
-use super::{FastMap, ShardedNeighborMap, shard_idx};
+use super::{FastMap, NeighborEntry, NeighborRecord, ShardedNeighborMap, shard_idx};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -165,5 +165,33 @@ impl ShardedNeighborMap {
         self.verified_dropped_macs
             .store(Arc::new(FastMap::default()));
         self.has_verified_drops.store(0, Ordering::Release);
+    }
+
+    /// #20081: re-seed `dynamic_neighbors` from held `forwarding.neighbors`
+    /// bindings after full reconcile teardown and BEFORE the restarted neighbor
+    /// monitor executes its initial `RTM_GETNEIGH` dump. Without this seed, the
+    /// emptied dynamic map accepts a spoofed kernel MAC `A` as a first-learn
+    /// locally confirmed entry during the dump, allowing subsequent updates to
+    /// launder `A` past the `#13951`/`#16555` fence.
+    pub(crate) fn seed_held_neighbors_if_absent(
+        &self,
+        entries: &[(i32, IpAddr, NeighborEntry, bool)],
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        self.with_all_shards(|bulk| {
+            for &(ifindex, ip, entry, permanent) in entries {
+                let key = (ifindex, ip);
+                let idx = shard_idx(&key);
+                if permanent {
+                    bulk.guards[idx].insert(key, NeighborRecord::permanent(entry));
+                } else {
+                    bulk.guards[idx]
+                        .entry(key)
+                        .or_insert_with(|| NeighborRecord::authoritative(entry));
+                }
+            }
+        });
     }
 }
