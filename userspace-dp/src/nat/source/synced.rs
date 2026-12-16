@@ -608,6 +608,9 @@ fn reserve_synced_source_nat_allocation_with_holder(
     // a covered pool rule's NPTv6 view owns refuses here. Genuine
     // NPTv6-bit and static-provenance rewrites skip this and keep the
     // #15191 no-reservation success below.
+    let synced_to_zone = synced_zones
+        .map(|(_, tz)| tz)
+        .filter(|tz| !tz.is_empty());
     if !nat.nptv6
         && domains.source_nat_static != Some(true)
         && rules.iter().any(|r| {
@@ -615,7 +618,7 @@ fn reserve_synced_source_nat_allocation_with_holder(
                 && nptv6_owns_wire_identity(
                     r.nptv6_externals.as_deref().map(|v| &v[..]),
                     rewrite_src,
-                    None,
+                    synced_to_zone,
                 )
         })
     {
@@ -737,6 +740,7 @@ fn reserve_synced_source_nat_allocation_with_holder(
                 flow,
                 rewrite_src,
                 nat,
+                synced_to_zone,
                 now_ns,
                 holder,
                 capture_previous_holders,
@@ -873,6 +877,7 @@ fn reserve_synced_source_nat_allocation_with_holder(
             flow,
             rewrite_src,
             nat,
+            synced_to_zone,
             now_ns,
             holder,
             capture_previous_holders,
@@ -911,6 +916,7 @@ fn reserve_synced_interface_identity(
     flow: SourceNatFlowKey,
     rewrite_src: IpAddr,
     nat: NatDecision,
+    to_zone: Option<&str>,
     now_ns: u64,
     holder: NatHolder,
     capture_previous_holders: bool,
@@ -927,15 +933,15 @@ fn reserve_synced_interface_identity(
         return false;
     };
     let translated_port = nat.rewrite_src_port.unwrap_or(flow.src_port);
-    // #16015 fold: an interface-domain import whose address sits inside
-    // an installed NPTv6 external prefix (carried on the interface rule
-    // itself or a sibling pool rule) collides with the stateless
-    // NPTv6 publish at the preserved port — refuse before booking.
+    // #16015 fold / #20288: an interface-domain import whose address sits inside
+    // an installed NPTv6 external prefix covering the session's destination zone
+    // collides with the stateless NPTv6 publish at the preserved port — refuse
+    // before booking.
     if rules.iter().any(|r| {
         nptv6_owns_wire_identity(
             r.nptv6_externals.as_deref().map(|v| &v[..]),
             rewrite_src,
-            None,
+            to_zone,
         )
     }) {
         crate::nat::INTERFACE_SNAT_SYNC_IDENTITY_CONFLICT_DROPS.fetch_add(1, Ordering::Relaxed);
@@ -1152,6 +1158,7 @@ fn reserve_synced_on_first_pool_owner<'a>(
             Some((fz, tz)) if !fz.is_empty() && !tz.is_empty() => (fz, tz),
             _ => (rule.from_zone.as_str(), rule.to_zone.as_str()),
         };
+        let eff_to_zone_opt = (!eff_to_zone.is_empty()).then_some(eff_to_zone);
         let flow_egress_scope = rule.persistent_rule_scope(
             eff_from_zone,
             eff_to_zone,
@@ -1260,6 +1267,31 @@ fn reserve_synced_on_first_pool_owner<'a>(
             }
             #[cfg(test)]
             crate::nat::gap_barrier_11478::fire_at_capture_gap(capture_previous_holders);
+            // #15145 / #20285: ask peer/static/interface/NPTv6 ownership BEFORE
+            // reserving so a refusal never mutates the allocator or evicts this
+            // flow's incumbent. The post-reserve recheck below stays for races.
+            {
+                let pre = TranslatedTuple {
+                    ip: rewrite_src,
+                    port: flow.src_port,
+                };
+                if stop_at_first_owner
+                    && (peer_owns_wire_identity(rule, flow, pre)
+                        || super::nat64_ports::iface_owns_for_pool(iface_allocs, flow, pre)
+                        || static_owns_wire_identity(
+                            rule.static_externals.as_deref(),
+                            pre.ip,
+                            pre.port,
+                        )
+                        || nptv6_owns_wire_identity(
+                            rule.nptv6_externals.as_deref().map(|v| &v[..]),
+                            pre.ip,
+                            eff_to_zone_opt,
+                        ))
+                {
+                    return SyncedReserveOutcome::Refused;
+                }
+            }
             let mut incumbent_snapshot = None;
             if let Ok(translated) = rule.pool_allocator.reserve_address_only_maybe_persistent(
                 flow,
@@ -1272,75 +1304,6 @@ fn reserve_synced_on_first_pool_owner<'a>(
                 &mut incumbent_snapshot,
             ) {
                 *previous_holders = incumbent_snapshot.clone();
-                // #8115 R2: the identity the ACTIVE node chose may be one a
-                // LOCAL flow already owns in a PEER pool. `reserve_address_only`
-                // checks only THIS allocator's `address_only_owners`, so the
-                // import succeeded against a map that cannot see the peer, and
-                // the coordinator would then publish it and let the reverse-map
-                // insert displace the local owner.
-                //
-                // Refusing is not a new policy invented here — it is the policy
-                // this function ALREADY applies to the same conflict inside one
-                // allocator (a taken bit / an owned token returns `Refused` two
-                // lines below). It is also observable by construction: `Refused`
-                // is `may_publish() == false`, which the caller turns into
-                // `SyncedImportOutcome::RejectedReserve` and counts on
-                // `xpf_userspace_synced_import_reserve_refused_total`, whose
-                // help text already says those flows will not survive a
-                // failover. That counter is what makes fail-loud the better half
-                // of the trade (#8101), and it is why "surface the conflict
-                // rather than silently reserve" needs no new disposition.
-                //
-                // PASS 1 ONLY, and that gate is the whole design constraint.
-                // `stop_at_first_owner` is what distinguishes the two passes,
-                // and PASS 2 — reached when the zone pair CANNOT be resolved —
-                // must stay byte-identical. That is an HA node's entire first
-                // sync, before any snapshot is applied: there is no way to
-                // reproduce the active's rule choice, so the only available
-                // question is which rule's pool contains the address. Refusing
-                // there rejects EVERY import on such a node.
-                //
-                // Measured, not reasoned: without this gate the change reds
-                // `pass2_still_falls_through_a_refusing_owner_6979_f1`,
-                // `coordinator_pre_publish_reserve_uses_the_workers_zone_pair_6600`
-                // and two #6211 "frees both allocators" cells. #6979 F1 already
-                // knew PASS 2 accepts into the wrong allocator — its own comment
-                // measures the three-step latent loss — and left it deliberately
-                // for exactly this reason.
-                //
-                // Within PASS 1 the address is fixed by the WIRE, so no sibling
-                // rule can reach a different one and there is nothing to fall
-                // through to.
-                // #14368: a static external covering the imported tuple
-                // publishes it unconditionally; refuse on PASS 1 alongside
-                // the peer-pool check (same gate, same reason it is gated).
-                // #15145: ask peer/static/interface ownership BEFORE the
-                // reserve completes the refusal path — reserving first evicts
-                // this flow's incumbent, and the post-reserve rollback below
-                // removes only the replacement. The tuple is the wire's
-                // preserved identity: (rewrite_src, flow.src_port).
-                {
-                    let pre = TranslatedTuple {
-                        ip: rewrite_src,
-                        port: flow.src_port,
-                    };
-                    if stop_at_first_owner
-                        && (peer_owns_wire_identity(rule, flow, pre)
-                            || super::nat64_ports::iface_owns_for_pool(iface_allocs, flow, pre)
-                            || static_owns_wire_identity(
-                                rule.static_externals.as_deref(),
-                                pre.ip,
-                                pre.port,
-                            )
-                            || nptv6_owns_wire_identity(
-                                rule.nptv6_externals.as_deref().map(|v| &v[..]),
-                                pre.ip,
-                                None,
-                            ))
-                    {
-                        return SyncedReserveOutcome::Refused;
-                    }
-                }
                 if stop_at_first_owner
                     && (peer_owns_wire_identity(rule, flow, translated)
                         || super::nat64_ports::iface_owns_for_pool(iface_allocs, flow, translated)
@@ -1352,7 +1315,7 @@ fn reserve_synced_on_first_pool_owner<'a>(
                         || nptv6_owns_wire_identity(
                             rule.nptv6_externals.as_deref().map(|v| &v[..]),
                             translated.ip,
-                            None,
+                            eff_to_zone_opt,
                         ))
                 {
                     let snapshot = incumbent_snapshot.clone();
@@ -1494,7 +1457,7 @@ fn reserve_synced_on_first_pool_owner<'a>(
                 || nptv6_owns_wire_identity(
                     rule.nptv6_externals.as_deref().map(|v| &v[..]),
                     translated.ip,
-                    None,
+                    eff_to_zone_opt,
                 ))
         {
             return SyncedReserveOutcome::Refused;
@@ -1530,7 +1493,7 @@ fn reserve_synced_on_first_pool_owner<'a>(
                     || nptv6_owns_wire_identity(
                         rule.nptv6_externals.as_deref().map(|v| &v[..]),
                         translated.ip,
-                        None,
+                        eff_to_zone_opt,
                     ))
             {
                 let snapshot = incumbent_snapshot.clone();
