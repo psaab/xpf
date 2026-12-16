@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strconv"
@@ -795,6 +796,25 @@ func completionCursor(line []rune, pos int) (string, int32) {
 	return text, int32(len(text))
 }
 
+// remoteCompletionSuffix returns the portion of name that follows the
+// already-typed partial, guarding against slice-bounds panics when a server
+// candidate or common prefix is shorter than or does not start with partial
+// (for example, `show f zzzzz<TAB>` where cmdtree returns unfiltered `f`
+// matches whose common prefix "f" is shorter than "zzzzz") (#20243, #2288).
+func remoteCompletionSuffix(name, partial string) (string, bool) {
+	if len(partial) > len(name) || !strings.HasPrefix(name, partial) {
+		return "", false
+	}
+	return name[len(partial):], true
+}
+
+func (rc *remoteCompleter) helpWriter() io.Writer {
+	if rc != nil && rc.ctl != nil && rc.ctl.rl != nil {
+		return rc.ctl.rl.Stdout()
+	}
+	return io.Discard
+}
+
 func (rc *remoteCompleter) Do(line []rune, pos int) ([][]rune, int) {
 	if rc.helpWritten {
 		rc.helpWritten = false
@@ -836,7 +856,10 @@ func (rc *remoteCompleter) Do(line []rune, pos int) ([][]rune, int) {
 	sort.Strings(resp.Candidates)
 
 	if len(resp.Candidates) == 1 {
-		suffix := resp.Candidates[0][len(partial):]
+		suffix, ok := remoteCompletionSuffix(resp.Candidates[0], partial)
+		if !ok {
+			return nil, 0
+		}
 		return [][]rune{[]rune(suffix + " ")}, len(partial)
 	}
 
@@ -853,11 +876,11 @@ func (rc *remoteCompleter) Do(line []rune, pos int) ([][]rune, int) {
 		}
 		candidates[i] = cmdtree.Candidate{Name: name, Desc: desc}
 	}
-	cmdtree.WriteHelp(rc.ctl.rl.Stdout(), candidates)
+	cmdtree.WriteHelp(rc.helpWriter(), candidates)
 
 	cp := cmdtree.CommonPrefix(resp.Candidates)
-	suffix := cp[len(partial):]
-	if suffix == "" {
+	suffix, ok := remoteCompletionSuffix(cp, partial)
+	if !ok || suffix == "" {
 		return nil, 0
 	}
 	return [][]rune{[]rune(suffix)}, len(partial)
