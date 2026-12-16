@@ -39,7 +39,6 @@ import (
 	"github.com/psaab/xpf/pkg/ipsec"
 	"github.com/psaab/xpf/pkg/k8s"
 	"github.com/psaab/xpf/pkg/lb"
-	"github.com/psaab/xpf/pkg/lcp"
 	"github.com/psaab/xpf/pkg/lldp"
 	"github.com/psaab/xpf/pkg/logging"
 	"github.com/psaab/xpf/pkg/natpoolalarm"
@@ -127,7 +126,7 @@ type Daemon struct {
 	fwdMgrOnce      sync.Once
 	fwdMgr          atomic.Pointer[forwarding.Manager]
 
-	// #19808: CNI ephemeral port manager, NIC crash-recovery journal, LCP TAP mirror, K8s reconciler.
+	// #19808: CNI ephemeral port manager, NIC crash-recovery journal, K8s reconciler.
 	cniMgrOnce           sync.Once
 	cniMgr               *daemonCNIPortManager
 	cniUnixMu            sync.Mutex
@@ -136,11 +135,6 @@ type Daemon struct {
 	nicJournalMu         sync.Mutex
 	nicJournalOpts       dpuserspace.NICJournalOptions
 	nicJournal           *dpuserspace.NICJournalController
-	lcpMu                sync.Mutex
-	lcpMgr               *lcp.Manager
-	lcpMirrored          map[uint16]lcp.PortSpec
-	lcpOpener            lcp.TapOpener
-	lcpSink              lcp.RawTxSink
 	k8sMu                sync.Mutex
 	k8sPolicyApplyMu     sync.Mutex
 	k8sServiceSyncMu     sync.Mutex

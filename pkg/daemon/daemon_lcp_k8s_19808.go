@@ -2,11 +2,9 @@ package daemon
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/netip"
 	"os"
 	"sort"
@@ -16,9 +14,6 @@ import (
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/k8s"
 	"github.com/psaab/xpf/pkg/lb"
-	"github.com/psaab/xpf/pkg/lcp"
-	"github.com/vishvananda/netlink"
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -26,242 +21,24 @@ const (
 	k8sLBAgentTTL  = 120
 )
 
-// daemonLCPRawTxSink forwards TAP-originated control-plane Ethernet frames
-// from mirrored LCP interfaces into the live userspace dataplane via the
-// verbatim `pktio_inject_l2` control verb (#19808).
-type daemonLCPRawTxSink struct {
-	d *Daemon
-}
+// errLCPMirrorNotWired is returned when XPF_LCP_MIRROR_SPECS is configured while
+// bidirectional LCP TAP mirroring lacks a production PktIO port source and
+// Rust-to-Go dataplane punt channel (#20272).
+var errLCPMirrorNotWired = errors.New("lcp: XPF_LCP_MIRROR_SPECS is unsupported until a production PktIO port source and dataplane punt channel are wired")
 
-func (s *daemonLCPRawTxSink) TxRawBatch(frames []lcp.RawFrame) error {
-	if s == nil || s.d == nil || len(frames) == 0 {
-		return nil
-	}
-	dp := s.d.dataplane()
-	if dp == nil {
-		return nil
-	}
-	us := unwrapUserspaceManager(dp)
-	if us == nil {
-		return nil
-	}
-	var errs []error
-	for _, f := range frames {
-		if len(f.Data) == 0 {
-			continue
-		}
-		if err := us.InjectLCPRawFrame(f.PortID, f.Data); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
-}
-
-// ApplyLCPMirrors reconciles the daemon's live LCP TAP mirror set against specs.
-// Zero overhead when specs is empty and no mirrors are active. Releases d.lcpMu
-// before calling mgr.Close() so blocking TAP pump teardown never stalls readers.
-func (d *Daemon) ApplyLCPMirrors(specs []lcp.PortSpec) error {
+// initLCPMirrorsFromEnv refuses XPF_LCP_MIRROR_SPECS fail-closed so the daemon
+// never creates non-functional LCP TAP mirrors without a live bidirectional
+// punt/inject dataplane path (#20272). Zero overhead when unset.
+func (d *Daemon) initLCPMirrorsFromEnv() error {
 	if d == nil {
 		return nil
-	}
-	d.lcpMu.Lock()
-	if len(specs) == 0 {
-		mgr := d.lcpMgr
-		d.lcpMgr = nil
-		d.lcpMirrored = nil
-		d.lcpMu.Unlock()
-		if mgr == nil {
-			return nil
-		}
-		return mgr.Close()
-	}
-	defer d.lcpMu.Unlock()
-
-	if d.lcpMgr == nil {
-		sink := d.lcpSink
-		if sink == nil {
-			sink = &daemonLCPRawTxSink{d: d}
-		}
-		d.lcpMgr = lcp.NewManager(sink, d.lcpOpener)
-		d.lcpMirrored = make(map[uint16]lcp.PortSpec)
-	}
-
-	desired := make(map[uint16]lcp.PortSpec, len(specs))
-	for _, sp := range specs {
-		desired[sp.PortID] = sp
-	}
-
-	var errs []error
-	for portID := range d.lcpMirrored {
-		if _, keep := desired[portID]; !keep {
-			if err := d.lcpMgr.UnmirrorPort(portID); err != nil {
-				errs = append(errs, err)
-			}
-			delete(d.lcpMirrored, portID)
-		}
-	}
-	for _, sp := range specs {
-		if prev, exists := d.lcpMirrored[sp.PortID]; exists && lcpSpecEqual(prev, sp) {
-			continue
-		} else if exists {
-			if err := d.lcpMgr.UnmirrorPort(sp.PortID); err != nil {
-				errs = append(errs, err)
-				continue
-			}
-			delete(d.lcpMirrored, sp.PortID)
-		}
-		if err := d.lcpMgr.MirrorPort(sp); err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		d.lcpMirrored[sp.PortID] = sp
-	}
-	return errors.Join(errs...)
-}
-
-// LCPManager returns the daemon's active LCP TAP mirror manager (nil when unconfigured).
-func (d *Daemon) LCPManager() *lcp.Manager {
-	if d == nil {
-		return nil
-	}
-	d.lcpMu.Lock()
-	defer d.lcpMu.Unlock()
-	return d.lcpMgr
-}
-
-// PuntLCPFrame delivers a dataplane control-plane frame to the mirrored Linux
-// TAP twin for logical interface ifID (no-op when LCP mirroring is inactive).
-func (d *Daemon) PuntLCPFrame(ifID uint16, frame []byte) error {
-	mgr := d.LCPManager()
-	if mgr == nil {
-		return nil
-	}
-	return mgr.PuntFrame(ifID, frame)
-}
-
-// SetLCPPortCarrier propagates a physical port carrier transition to its
-// mirrored Linux TAP twin (no-op when LCP mirroring is inactive).
-func (d *Daemon) SetLCPPortCarrier(portID uint16, up bool) error {
-	mgr := d.LCPManager()
-	if mgr == nil {
-		return nil
-	}
-	return mgr.SetCarrier(portID, up)
-}
-
-// SetLCPPortCarrierByName resolves a mirrored port by physical interface name
-// and updates its Linux TAP carrier state.
-func (d *Daemon) SetLCPPortCarrierByName(ifName string, up bool) error {
-	if d == nil || ifName == "" {
-		return nil
-	}
-	d.lcpMu.Lock()
-	mgr := d.lcpMgr
-	var (
-		portID uint16
-		found  bool
-	)
-	for id, sp := range d.lcpMirrored {
-		if sp.Name == ifName {
-			portID = id
-			found = true
-			break
-		}
-	}
-	d.lcpMu.Unlock()
-	if mgr == nil || !found {
-		return nil
-	}
-	return mgr.SetCarrier(portID, up)
-}
-
-// updateLCPCarrierFromLinkUpdate bridges live RTNL physical interface carrier
-// notifications from the always-on transit-gate link watcher into mirrored LCP
-// TAP twins (zero overhead when LCP mirroring is unconfigured) (#19808).
-func (d *Daemon) updateLCPCarrierFromLinkUpdate(update netlink.LinkUpdate) {
-	if d == nil || update.Link == nil {
-		return
-	}
-	if d.LCPManager() == nil {
-		return
-	}
-	attrs := update.Link.Attrs()
-	if attrs == nil || attrs.Name == "" {
-		return
-	}
-	up := false
-	if update.Header.Type != unix.RTM_DELLINK {
-		if attrs.RawFlags&unix.IFF_LOWER_UP != 0 || attrs.OperState == netlink.OperUp {
-			up = true
-		} else if attrs.OperState == netlink.OperUnknown && attrs.Flags&net.FlagUp != 0 {
-			up = true
-		}
-	}
-	if err := d.SetLCPPortCarrierByName(attrs.Name, up); err != nil {
-		slog.Debug("lcp: carrier update skipped", "ifname", attrs.Name, "up", up, "err", err)
-	}
-}
-
-// initLCPMirrorsFromEnv applies optional LCP TAP mirror specs from
-// XPF_LCP_MIRROR_SPECS (JSON array of lcp.PortSpec) at startup. Zero overhead
-// when unset.
-func (d *Daemon) initLCPMirrorsFromEnv() {
-	if d == nil {
-		return
 	}
 	raw := strings.TrimSpace(os.Getenv("XPF_LCP_MIRROR_SPECS"))
 	if raw == "" {
-		return
+		return nil
 	}
-	var specs []lcp.PortSpec
-	if err := json.Unmarshal([]byte(raw), &specs); err != nil {
-		slog.Warn("lcp: invalid XPF_LCP_MIRROR_SPECS JSON", "err", err)
-		return
-	}
-	if err := d.ApplyLCPMirrors(specs); err != nil {
-		slog.Warn("lcp: failed to apply initial TAP mirror specs", "err", err)
-	}
-}
-
-func (d *Daemon) stopLCPMirrors() {
-	if d == nil {
-		return
-	}
-	d.lcpMu.Lock()
-	mgr := d.lcpMgr
-	d.lcpMgr = nil
-	d.lcpMirrored = nil
-	d.lcpMu.Unlock()
-	if mgr != nil {
-		if err := mgr.Close(); err != nil {
-			slog.Warn("shutdown: lcp TAP mirror manager close returned error", "err", err)
-		}
-	}
-}
-
-func lcpSpecEqual(a, b lcp.PortSpec) bool {
-	if a.PortID != b.PortID || a.IfID != b.IfID || a.Name != b.Name ||
-		a.TapName != b.TapName || a.MAC != b.MAC || a.MTU != b.MTU ||
-		len(a.Addrs) != len(b.Addrs) || len(a.Subifs) != len(b.Subifs) {
-		return false
-	}
-	for i := range a.Addrs {
-		if a.Addrs[i] != b.Addrs[i] {
-			return false
-		}
-	}
-	for i := range a.Subifs {
-		if a.Subifs[i].IfID != b.Subifs[i].IfID || a.Subifs[i].VID != b.Subifs[i].VID ||
-			a.Subifs[i].MTU != b.Subifs[i].MTU || len(a.Subifs[i].Addrs) != len(b.Subifs[i].Addrs) {
-			return false
-		}
-		for j := range a.Subifs[i].Addrs {
-			if a.Subifs[i].Addrs[j] != b.Subifs[i].Addrs[j] {
-				return false
-			}
-		}
-	}
-	return true
+	slog.Error("lcp: refusing to create half-wired TAP mirrors from XPF_LCP_MIRROR_SPECS", "err", errLCPMirrorNotWired)
+	return errLCPMirrorNotWired
 }
 
 // --- Kubernetes API Watcher & Reconciler Wiring ---

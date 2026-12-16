@@ -819,11 +819,7 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 	budget.runStep("bmp-stop", shutdownBMPStopCap, 0, func() {
 		d.stopBMP()
 	})
-	// Stop LCP TAP mirrors, K8s reconciler, and finish NIC journal in separate
-	// bounded legs (#19808).
-	budget.runStep("lcp-stop", shutdownBMPStopCap, 0, func() {
-		d.stopLCPMirrors()
-	})
+	// Stop K8s reconciler and finish NIC journal in separate bounded legs (#19808, #20272).
 	budget.runStep("k8s-stop", shutdownRoutingCloseCap, 0, func() {
 		d.stopK8sReconciler()
 	})

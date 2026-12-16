@@ -1,16 +1,11 @@
 package daemon
 
 import (
-	"bufio"
 	"context"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,212 +19,18 @@ import (
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	"github.com/psaab/xpf/pkg/k8s"
 	"github.com/psaab/xpf/pkg/lb"
-	"github.com/psaab/xpf/pkg/lcp"
 	"github.com/psaab/xpf/pkg/nicjournal"
-	"github.com/vishvananda/netlink"
-	"golang.org/x/sys/unix"
 )
 
-type daemonFakeTap struct {
-	mu      sync.Mutex
-	name    string
-	rxCh    chan []byte
-	written [][]byte
-	closed  bool
-	up      bool
-	carrier []bool
-}
-
-func newDaemonFakeTap(name string) *daemonFakeTap {
-	return &daemonFakeTap{name: name, rxCh: make(chan []byte, 8)}
-}
-
-func (f *daemonFakeTap) Name() string         { return f.name }
-func (f *daemonFakeTap) SetMAC([6]byte) error { return nil }
-func (f *daemonFakeTap) SetMTU(int) error     { return nil }
-func (f *daemonFakeTap) Up() error            { f.mu.Lock(); f.up = true; f.mu.Unlock(); return nil }
-func (f *daemonFakeTap) SetCarrier(up bool) error {
-	f.mu.Lock()
-	f.carrier = append(f.carrier, up)
-	f.mu.Unlock()
-	return nil
-}
-func (f *daemonFakeTap) AddAddr(netip.Prefix) error { return nil }
-func (f *daemonFakeTap) DelAddr(netip.Prefix) error { return nil }
-func (f *daemonFakeTap) EnsureVLANSubif(uint16, int, []netip.Prefix) error {
-	return nil
-}
-func (f *daemonFakeTap) Read(p []byte) (int, error) {
-	b, ok := <-f.rxCh
-	if !ok {
-		return 0, lcp.ErrShutdown
+func TestDaemonLCPMirrorEnvRefusedUntilWired20272(t *testing.T) {
+	d := &Daemon{}
+	t.Setenv("XPF_LCP_MIRROR_SPECS", "")
+	if err := d.initLCPMirrorsFromEnv(); err != nil {
+		t.Fatalf("unset XPF_LCP_MIRROR_SPECS must be a no-op, got %v", err)
 	}
-	return copy(p, b), nil
-}
-func (f *daemonFakeTap) Write(p []byte) (int, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.closed {
-		return 0, lcp.ErrShutdown
-	}
-	cp := append([]byte(nil), p...)
-	f.written = append(f.written, cp)
-	return len(p), nil
-}
-func (f *daemonFakeTap) Shutdown() {
-	f.mu.Lock()
-	if !f.closed {
-		f.closed = true
-		close(f.rxCh)
-	}
-	f.mu.Unlock()
-}
-func (f *daemonFakeTap) Close() error {
-	f.Shutdown()
-	return nil
-}
-
-func shortUnixTempDir19808(t *testing.T) string {
-	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "xpf-19808-*")
-	if err != nil {
-		return t.TempDir()
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	return dir
-}
-
-func TestDaemonLCPMirrorApplyPuntRealSocketInjectCarrierAndUpdate19808(t *testing.T) {
-	// Exercise the REAL production daemonLCPRawTxSink -> userspace.Manager.InjectLCPRawFrame
-	// over a real Unix control socket proving exact Ethernet frame bytes arrive via
-	// pktio_inject_l2 (no fake sink bypass!), PLUS carrier transitions & spec update/removal.
-	sockPath := filepath.Join(shortUnixTempDir19808(t), "dp-ctrl.sock")
-	ln, err := net.Listen("unix", sockPath)
-	if err != nil {
-		t.Fatalf("net.Listen: %v", err)
-	}
-	defer ln.Close()
-
-	injectedCh := make(chan dpuserspace.PktIOInjectL2Request, 4)
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				line, err := bufio.NewReader(c).ReadBytes('\n')
-				if err != nil {
-					return
-				}
-				var req dpuserspace.ControlRequest
-				if err := json.Unmarshal(line, &req); err != nil {
-					return
-				}
-				if req.Type == "pktio_inject_l2" && req.PktIOInjectL2 != nil {
-					injectedCh <- *req.PktIOInjectL2
-				}
-				out, _ := json.Marshal(dpuserspace.ControlResponse{OK: true})
-				_, _ = c.Write(append(out, '\n'))
-			}(conn)
-		}
-	}()
-
-	usMgr := dpuserspace.NewPktIOControlSocketManagerForTest(sockPath)
-
-	var tapMu sync.Mutex
-	taps := map[string]*daemonFakeTap{}
-	d := &Daemon{
-		// Leave lcpSink nil so production daemonLCPRawTxSink is exercised!
-		lcpOpener: func(name string) (lcp.TapDevice, error) {
-			tap := newDaemonFakeTap(name)
-			tapMu.Lock()
-			taps[name] = tap
-			tapMu.Unlock()
-			return tap, nil
-		},
-	}
-	d.setDataplane(usMgr)
-
-	// Empty spec is a zero-overhead no-op.
-	if err := d.ApplyLCPMirrors(nil); err != nil {
-		t.Fatalf("ApplyLCPMirrors(nil): %v", err)
-	}
-	if d.LCPManager() != nil {
-		t.Fatal("expected nil LCPManager when unconfigured")
-	}
-
-	spec1 := lcp.PortSpec{PortID: 1, IfID: 10, Name: "eth0", TapName: "lcp-eth0", MTU: 1500}
-	spec2 := lcp.PortSpec{PortID: 2, IfID: 20, Name: "eth1", TapName: "lcp-eth1", MTU: 1500}
-	if err := d.ApplyLCPMirrors([]lcp.PortSpec{spec1, spec2}); err != nil {
-		t.Fatalf("ApplyLCPMirrors: %v", err)
-	}
-	if d.LCPManager() == nil {
-		t.Fatal("expected non-nil LCPManager after ApplyLCPMirrors")
-	}
-
-	// Punt a control-plane frame from dataplane -> TAP via Daemon.PuntLCPFrame.
-	ethFrame := make([]byte, 64)
-	ethFrame[0], ethFrame[1], ethFrame[2], ethFrame[3], ethFrame[4], ethFrame[5] = 0xff, 0xff, 0xff, 0xff, 0xff, 0xff
-	ethFrame[12], ethFrame[13] = 0x08, 0x06 // ARP
-	ethFrame[14], ethFrame[15] = 0xde, 0xad
-	if err := d.PuntLCPFrame(10, ethFrame); err != nil {
-		t.Fatalf("PuntLCPFrame: %v", err)
-	}
-	tapMu.Lock()
-	tap0 := taps["lcp-eth0"]
-	tapMu.Unlock()
-	tap0.mu.Lock()
-	writtenCount := len(tap0.written)
-	tap0.mu.Unlock()
-	if writtenCount != 1 {
-		t.Fatalf("expected 1 punted frame on TAP, got %d", writtenCount)
-	}
-
-	// Inject from TAP -> daemonLCPRawTxSink -> Unix control socket -> verify exact hex bytes!
-	tap0.rxCh <- ethFrame
-	select {
-	case got := <-injectedCh:
-		if got.PortID != 1 || got.FrameHex != hex.EncodeToString(ethFrame) {
-			t.Fatalf("unexpected pktio_inject_l2 frame: port=%d len=%d", got.PortID, len(got.FrameHex))
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for verbatim pktio_inject_l2 frame over Unix socket")
-	}
-
-	// RTNL link update propagates carrier transitions to mirrored TAP.
-	d.updateLCPCarrierFromLinkUpdate(netlink.LinkUpdate{
-		Header: unix.NlMsghdr{Type: unix.RTM_NEWLINK},
-		Link: &netlink.Device{LinkAttrs: netlink.LinkAttrs{
-			Name:      "eth0",
-			OperState: netlink.OperUp,
-			RawFlags:  unix.IFF_LOWER_UP,
-		}},
-	})
-	d.updateLCPCarrierFromLinkUpdate(netlink.LinkUpdate{
-		Header: unix.NlMsghdr{Type: unix.RTM_DELLINK},
-		Link:   &netlink.Device{LinkAttrs: netlink.LinkAttrs{Name: "eth0"}},
-	})
-	tap0.mu.Lock()
-	carriers := append([]bool(nil), tap0.carrier...)
-	tap0.mu.Unlock()
-	if len(carriers) < 2 || !carriers[len(carriers)-2] || carriers[len(carriers)-1] {
-		t.Fatalf("expected [..., true, false] carrier transitions on lcp-eth0, got %v", carriers)
-	}
-
-	// Update spec1 MTU and remove spec2 cleanly.
-	spec1Updated := spec1
-	spec1Updated.MTU = 9000
-	if err := d.ApplyLCPMirrors([]lcp.PortSpec{spec1Updated}); err != nil {
-		t.Fatalf("ApplyLCPMirrors update/remove: %v", err)
-	}
-	// Empty slice releases d.lcpMu before Close() and clears manager cleanly.
-	if err := d.ApplyLCPMirrors(nil); err != nil {
-		t.Fatalf("ApplyLCPMirrors(nil) close: %v", err)
-	}
-	if d.LCPManager() != nil {
-		t.Fatal("expected nil LCPManager after ApplyLCPMirrors(nil)")
+	t.Setenv("XPF_LCP_MIRROR_SPECS", `[{"port_id":1,"if_id":10,"name":"eth0","tap_name":"lcp-eth0","mtu":1500}]`)
+	if err := d.initLCPMirrorsFromEnv(); !errors.Is(err, errLCPMirrorNotWired) {
+		t.Fatalf("expected errLCPMirrorNotWired when XPF_LCP_MIRROR_SPECS is set, got %v", err)
 	}
 }
 
