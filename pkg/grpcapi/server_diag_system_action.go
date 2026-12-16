@@ -910,8 +910,12 @@ func (s *Server) SystemAction(ctx context.Context, req *pb.SystemActionRequest) 
 		return &pb.SystemActionResponse{Message: fmt.Sprintf("Configuration lock cleared (was held by %s)", holder)}, nil
 
 	case "clear-arp":
-		out, err := combinedOutputTimeoutUnlimited(ctx, "ip", "-4", "neigh", "flush", "all")
+		out, err := runNeighFlush(ctx, "-4")
 		if err != nil {
+			if errors.Is(err, errNeighFlushBusy) {
+				return nil, status.Error(codes.ResourceExhausted,
+					"neighbor cache flush concurrency limit reached; retry shortly")
+			}
 			return nil, status.Errorf(codes.Internal, "flush ARP: %s", strings.TrimSpace(string(out)))
 		}
 		return &pb.SystemActionResponse{Message: "ARP cache cleared"}, nil
@@ -925,8 +929,12 @@ func (s *Server) SystemAction(ctx context.Context, req *pb.SystemActionRequest) 
 		}, nil
 
 	case "clear-ipv6-neighbors":
-		out, err := combinedOutputTimeoutUnlimited(ctx, "ip", "-6", "neigh", "flush", "all")
+		out, err := runNeighFlush(ctx, "-6")
 		if err != nil {
+			if errors.Is(err, errNeighFlushBusy) {
+				return nil, status.Error(codes.ResourceExhausted,
+					"neighbor cache flush concurrency limit reached; retry shortly")
+			}
 			return nil, status.Errorf(codes.Internal, "flush IPv6 neighbors: %s", strings.TrimSpace(string(out)))
 		}
 		return &pb.SystemActionResponse{Message: "IPv6 neighbor cache cleared"}, nil

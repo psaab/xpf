@@ -39,8 +39,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/diagcmd"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
+	"github.com/psaab/xpf/pkg/optopic"
 )
 
 func newDiagForkServer(t *testing.T) *Server {
@@ -133,36 +135,43 @@ func TestNonForkingSystemInfoTypeIsNotGated6552(t *testing.T) {
 
 // unboundedForkExemption names one deliberate use of an unbounded exec helper,
 // keyed by the pair that survives line drift: the file and the enclosing
-// top-level declaration.
+// top-level declaration. When actions is non-empty, each listed SystemAction
+// key is verified against pkg/optopic's SSOT permission tier so a rationale's
+// privilege claim cannot drift from the registry (#20467).
 type unboundedForkExemption struct {
-	file   string
-	fn     string // enclosing FuncDecl name, or "<package-scope>" for a var initializer
-	callee string
-	why    string
+	file    string
+	fn      string // enclosing FuncDecl name, or "<package-scope>" for a var initializer
+	callee  string
+	why     string
+	actions []string
+	perm    config.LoginClassPermission
 }
 
 // declaredUnboundedForks is the complete allowlist. Anything else that reaches
 // an unbounded exec helper in pkg/grpcapi is a bug, not a choice.
 var declaredUnboundedForks = []unboundedForkExemption{
-	{"exec_timeout.go", "outputTimeout", "diagcmd.OutputTimeout",
-		"the limited wrapper — it holds a slot across this call"},
-	{"exec_timeout.go", "combinedOutputTimeout", "diagcmd.CombinedOutputTimeout",
-		"the limited wrapper — it holds a slot across this call"},
-	{"exec_timeout.go", "combinedOutputTimeoutUnlimited", "diagcmd.CombinedOutputTimeout",
-		"delegates to the shared diagcmd implementation (#17203)"},
-	{"exec_timeout.go", "runTimeout", "diagcmd.RunTimeout",
-		"delegates to the shared diagcmd implementation (#17203)"},
-	{"server_diag_ping.go", "streamDiagCmd", "exec.CommandContext",
-		"Ping/Traceroute acquire diagLimiter themselves before reaching this (#5057)"},
-	{"server_diag_system_action.go", "<package-scope>", "runTimeout",
-		"schedulePowerAction / scheduleStopDaemon: a CONFIRMED reboot/halt/poweroff " +
+	{file: "exec_timeout.go", fn: "outputTimeout", callee: "diagcmd.OutputTimeout",
+		why: "the limited wrapper — it holds a slot across this call"},
+	{file: "exec_timeout.go", fn: "combinedOutputTimeout", callee: "diagcmd.CombinedOutputTimeout",
+		why: "the limited wrapper — it holds a slot across this call"},
+	{file: "exec_timeout.go", fn: "defaultNeighFlushExec", callee: "diagcmd.CombinedOutputTimeout",
+		why:     "ip -4/-6 neigh flush: state-changing operator actions behind PermClear, bounded by dedicated neighFlushLimiter (cap 2) instead of diagLimiter (#20467)",
+		actions: []string{"clear-arp", "clear-ipv6-neighbors"},
+		perm:    config.PermClear},
+	{file: "exec_timeout.go", fn: "combinedOutputTimeoutUnlimited", callee: "diagcmd.CombinedOutputTimeout",
+		why: "delegates to the shared diagcmd implementation (#17203)"},
+	{file: "exec_timeout.go", fn: "runTimeout", callee: "diagcmd.RunTimeout",
+		why: "delegates to the shared diagcmd implementation (#17203)"},
+	{file: "server_diag_ping.go", fn: "streamDiagCmd", callee: "exec.CommandContext",
+		why: "Ping/Traceroute acquire diagLimiter themselves before reaching this (#5057)"},
+	{file: "server_diag_system_action.go", fn: "<package-scope>", callee: "runTimeout",
+		why: "schedulePowerAction / scheduleStopDaemon: a CONFIRMED reboot/halt/power-off " +
 			"or zeroize daemon-stop must not be refused because the diagnostic " +
-			"budget is busy; both are behind the maintenance authz tier"},
-	{"server_diag_system_action.go", "<package-scope>", "combinedOutputTimeoutUnlimited",
-		"reset stop verification (is-active poll): confirming the post-reset daemon stop must not be refused by diagnostic backpressure"},
-	{"server_diag_system_action.go", "SystemAction", "combinedOutputTimeoutUnlimited",
-		"ip -4/-6 neigh flush: state-changing operator actions behind PermControl, " +
-			"not diagnostics — cheap, and refusing them under diagnostic load is a regression"},
+			"budget is busy; both are behind the PermMaint authz tier",
+		actions: []string{"reboot", "halt", "power-off", "zeroize"},
+		perm:    config.PermMaint},
+	{file: "server_diag_system_action.go", fn: "<package-scope>", callee: "combinedOutputTimeoutUnlimited",
+		why: "reset stop verification (is-active poll): confirming the post-reset daemon stop must not be refused by diagnostic backpressure"},
 	// #16138: the zeroize userdel/passwd and Kea stop/verify forks moved
 	// with the wipe into pkg/factoryreset (which owns its uncapped,
 	// time-bounded exec helper there); they no longer fork from this
@@ -296,6 +305,80 @@ func TestNoUnboundedForkOutsideTheDeclaredExemptions6552(t *testing.T) {
 				"  Remove it — a stale allowlist entry silently widens the next real one.",
 				e.file, e.fn, e.callee, e.why)
 		}
+		for _, action := range e.actions {
+			entry, ok := optopic.LookupSystemAction(action)
+			if !ok {
+				t.Errorf("declared exemption %s %s() cites unknown optopic SystemAction %q (#20467)",
+					e.file, e.fn, action)
+				continue
+			}
+			if entry.Permission != e.perm {
+				t.Errorf("declared exemption %s %s() claims action %q is behind %v, but pkg/optopic prices it at %v (#20467)",
+					e.file, e.fn, action, e.perm, entry.Permission)
+			}
+		}
+	}
+}
+
+// TestNeighFlushUsesDedicatedLimiterNotDiagLimiter20467 verifies that clear-arp
+// and clear-ipv6-neighbors (priced at PermClear) are bounded by their dedicated
+// neighFlushLimiter rather than running uncapped, while remaining insulated
+// from diagLimiter saturation (#20467).
+func TestNeighFlushUsesDedicatedLimiterNotDiagLimiter20467(t *testing.T) {
+	s := newDiagForkServer(t)
+
+	cases := []struct {
+		action   string
+		wantFlag string
+	}{
+		{action: "clear-arp", wantFlag: "-4"},
+		{action: "clear-ipv6-neighbors", wantFlag: "-6"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.action, func(t *testing.T) {
+			orig := neighFlushLimiter
+			origExec := neighFlushExec
+			t.Cleanup(func() {
+				neighFlushLimiter = orig
+				neighFlushExec = origExec
+			})
+
+			var gotFlags []string
+			neighFlushExec = func(_ context.Context, familyFlag string) ([]byte, error) {
+				gotFlags = append(gotFlags, familyFlag)
+				return nil, nil
+			}
+
+			neighFlushLimiter = diagcmd.NewLimiter(1)
+			rel, err := neighFlushLimiter.Acquire()
+			if err != nil {
+				t.Fatalf("pre-acquire neighFlushLimiter: %v", err)
+			}
+
+			_, err = s.SystemAction(context.Background(), &pb.SystemActionRequest{Action: tc.action})
+			if !isResourceExhausted(err) {
+				rel()
+				t.Fatalf("SystemAction(%q) with saturated neighFlushLimiter: err = %v, want ResourceExhausted", tc.action, err)
+			}
+			if len(gotFlags) != 0 {
+				rel()
+				t.Fatalf("SystemAction(%q) invoked neighFlushExec while saturated: %v", tc.action, gotFlags)
+			}
+			rel()
+
+			// Diagnostic saturation alone must NOT refuse neighbor flushes.
+			diagRel := withSaturatedDiagLimiter(t)
+			defer diagRel()
+			if _, err := s.SystemAction(context.Background(), &pb.SystemActionRequest{Action: tc.action}); err != nil {
+				t.Fatalf("SystemAction(%q) with saturated diagLimiter failed: %v (must use dedicated neighFlushLimiter)", tc.action, err)
+			}
+			if len(gotFlags) != 1 || gotFlags[0] != tc.wantFlag {
+				t.Fatalf("SystemAction(%q) familyFlags = %v, want [%q]", tc.action, gotFlags, tc.wantFlag)
+			}
+			if got := neighFlushLimiter.InFlight(); got != 0 {
+				t.Fatalf("neighFlushLimiter.InFlight() = %d after SystemAction(%q), want 0", got, tc.action)
+			}
+		})
 	}
 }
 

@@ -1395,8 +1395,10 @@ contract.
   half-zeroized box that left root unlocked is worse than a slow one),
   the factory-reset Kea stop/verify queries (the lease wipe cannot be
   refused by diagnostic backpressure), and the `ip -4/-6 neigh flush`
-  pair (state-changing operator actions behind `PermControl`, not
-  diagnostics).
+  pair (`clear-arp`, `clear-ipv6-neighbors`: state-changing operator
+  actions behind `PermClear`, isolated from `diagLimiter` on their own
+  `neighFlushLimiter` cap of 2 so diagnostic load cannot block clears
+  while clear-only principals cannot spawn unbounded forks, #20467).
   `TestNoUnboundedForkOutsideTheDeclaredExemptions6552` walks every
   non-test file in the package and fails BOTH on an undeclared
   unbounded fork and on a declared exemption whose site no longer

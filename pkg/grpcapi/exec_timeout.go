@@ -58,9 +58,11 @@ const requestExecWaitDelay = diagcmd.RequestExecWaitDelay
 //   - the zeroize account teardown (userdel / passwd -l root). Zeroize must
 //     run to completion; a half-zeroized box that left root unlocked because
 //     the diagnostic semaphore was busy is strictly worse than a slow one.
-//   - the ip neigh flush pair. State-changing operator actions behind
-//     PermControl, not diagnostics; they are cheap and must not be refused
-//     under diagnostic load.
+//   - the ip neigh flush pair (`clear-arp`, `clear-ipv6-neighbors`). State-
+//     changing operator actions behind PermClear, not diagnostics; they use a
+//     dedicated neighFlushLimiter (cap 2) rather than diagLimiter so
+//     diagnostic backpressure cannot block neighbor clears while clear-only
+//     principals cannot spawn unbounded concurrent forks (#20467).
 //
 // diagLimiter (declared in server_diag_ping.go) is the shared
 // diagcmd.DefaultLimiter, so these forks and ping/traceroute — on both the
@@ -121,6 +123,32 @@ func combinedOutputTimeout(ctx context.Context, name string, args ...string) ([]
 	}
 	defer release()
 	return diagcmd.CombinedOutputTimeout(ctx, name, args...)
+}
+
+// neighFlushLimiter bounds concurrent `ip -4/-6 neigh flush all` forks behind
+// PermClear independently of diagLimiter so diagnostic load cannot block
+// operator clears while clear-only principals cannot fork without bound (#20467).
+var neighFlushLimiter = diagcmd.NewLimiter(2)
+
+var errNeighFlushBusy = errors.New("neighbor cache flush concurrency limit reached")
+
+// neighFlushExec is the package-internal runner for `ip -4/-6 neigh flush all`,
+// overridable in tests so unit tests never mutate host neighbor tables (#20467).
+var neighFlushExec = defaultNeighFlushExec
+
+func defaultNeighFlushExec(ctx context.Context, familyFlag string) ([]byte, error) {
+	return diagcmd.CombinedOutputTimeout(ctx, "ip", familyFlag, "neigh", "flush", "all")
+}
+
+// runNeighFlush executes `ip <familyFlag> neigh flush all` under
+// neighFlushLimiter and the request-path timeout (#20467).
+func runNeighFlush(ctx context.Context, familyFlag string) ([]byte, error) {
+	release, err := neighFlushLimiter.Acquire()
+	if err != nil {
+		return nil, errNeighFlushBusy
+	}
+	defer release()
+	return neighFlushExec(ctx, familyFlag)
 }
 
 // combinedOutputTimeoutUnlimited is combinedOutputTimeout without the
