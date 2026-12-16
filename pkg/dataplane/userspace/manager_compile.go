@@ -468,6 +468,9 @@ func (m *Manager) Compile(cfg *config.Config) (*dataplane.CompileResult, error) 
 		}
 		m.mu.Unlock()
 	}
+	if applyErr == nil {
+		m.reconcileConfiguredStaticKernelNeighbors(cfg, snap.Interfaces)
+	}
 	return compiled, applyErr
 }
 
