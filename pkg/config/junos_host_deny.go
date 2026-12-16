@@ -547,6 +547,24 @@ func containsZone(zs []string, z string) bool {
 	return false
 }
 
+// junosHostMatchHasUnprojectableGeoASNL7 reports whether m carries any GeoIP
+// country, ASN, or L7 dynamic-application/category predicate that the kernel
+// junos-host nftables projection cannot represent (#20003).
+func junosHostMatchHasUnprojectableGeoASNL7(m PolicyMatch) bool {
+	return len(m.SourceCountries) > 0 ||
+		len(m.DestinationCountries) > 0 ||
+		m.SourceCountryExcluded ||
+		m.DestinationCountryExcluded ||
+		len(m.SourceASNs) > 0 ||
+		len(m.DestinationASNs) > 0 ||
+		m.SourceASNExcluded ||
+		m.DestinationASNExcluded ||
+		len(m.UnknownCountries) > 0 ||
+		len(m.UnknownASNs) > 0 ||
+		len(m.DynamicApplications) > 0 ||
+		len(m.ApplicationCategories) > 0
+}
+
 // junosHostProjectTerm resolves one policy's match into a representable term. A
 // scheduler-gated policy, a feed-tainted / non-static source or destination, an
 // un-reducible application, or an application scoped to an IPsec/ident exempt
@@ -625,6 +643,15 @@ func junosHostProjectTerm(cfg *Config, key string, p *Policy, feedBound map[stri
 	// static rule (§6.2). A permit is no exception: rendered as an always-on
 	// return it would carve later denies outside its window.
 	if p.SchedulerName != "" {
+		t.representable = false
+	}
+	// #20003: GeoIP country, ASN, and L7 dynamic-application/category matches
+	// cannot be projected onto the static kernel host-inbound chain. Mark the
+	// term unrepresentable so a country/ASN/L7-scoped deny cannot widen into a
+	// wildcard zone drop and a scoped permit cannot carve a later deny; the
+	// whole-program gate withholds the kernel program and retains the commit
+	// warning.
+	if junosHostMatchHasUnprojectableGeoASNL7(p.Match) {
 		t.representable = false
 	}
 	// Source resolution (static-only, feed-untainted).

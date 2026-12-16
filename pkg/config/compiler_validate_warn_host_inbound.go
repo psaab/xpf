@@ -636,6 +636,12 @@ func junosHostPolicyStricterThanCoarseGate(action PolicyAction, m PolicyMatch) (
 	if junosHostAddrScoped(m.DestinationAddresses) || m.DestinationAddressExcluded {
 		return true, "destination-restricted permit"
 	}
+	// #20003: a permit narrowed by GeoIP country, ASN, or L7 dynamic-application/
+	// category is stricter than the coarse kernel host-inbound gate, which cannot
+	// evaluate those dimensions.
+	if junosHostMatchHasUnprojectableGeoASNL7(m) {
+		return true, "geo/ASN/L7-restricted permit"
+	}
 	return false, ""
 }
 
