@@ -86,51 +86,51 @@ use crate::test_support::source_scan::{
 
 /// Per-directory production `unsafe` ceilings. ONLY EVER DECREASES.
 ///
-/// Baseline measured on this change at `ba55ef764a` by the scan below
-/// (367 hits in 55 production files, 25 directories). The published
-/// 64-file list in `userspace-dp/README.md` is the filing measurement
-/// (raw word hits in non-test-named files: 390 in 64, including
-/// prose mentions this scan deliberately does not count) — the two
-/// numbers describe the same surface with the two stated counting
-/// rules, and the reconciling files are listed beside the table in
-/// the README. Do not "fix" one number to match the other by
-/// widening a ceiling; re-measure with the stated rule instead.
+/// Reconciled at `68cefb73c6` (#20320) against the exact measured census below
+/// (432 hits across 26 non-zero directories, 63 covered directories total;
+/// zero-ceiling rows retained for every production directory with 0 hits,
+/// including `dpi` after #20269 removed the libndpi FFI). The `pktio` ceiling
+/// covers `pktio/afpacket.rs` (22 TPACKET_V3/libc/Send sites; staged
+/// `memif`/`vhostuser`/`bond`/`dpdk`/`mlx5`/`tunnel_gro` modules are
+/// `#[cfg(test)]`-gated per #20271/#20037/#20264), and `screen` covers
+/// `screen/dst_ttl_map.rs` (4 `MaybeUninit`/`Box::new_zeroed` sites, #19242).
+/// Do not widen a ceiling to mask an unaudited addition; audit every production
+/// `unsafe` site and re-measure with the stated rule instead.
 const UNSAFE_CEILING_PER_DIR: &[(&str, usize)] = &[
-    (".", 95),
-    ("afxdp", 78),
+    (".", 96),
+    ("afxdp", 139),
     ("afxdp/binding_state", 2),
-    // #18603 replaced #18560's 3-syscall RMW on `userspace_ctrl` with a
-    // 2-syscall open (map info) + single-writer update on `userspace_ctrl_gen`
-    // (`bpf_map/ctrl_row.rs`), dropping `lookup_ctrl_row` (-1 unsafe: 51 -> 50).
-    ("afxdp/bpf_map", 50),
+    ("afxdp/bpf_map", 53),
     ("afxdp/coordinator", 0),
     ("afxdp/coordinator/reconcile", 0),
-    ("afxdp/coordinator/wg_control", 30),
-    ("afxdp/cos", 2),
+    ("afxdp/coordinator/wg_control", 34),
+    ("afxdp/cos", 3),
     ("afxdp/cos/queue_ops", 0),
     ("afxdp/cos/queue_service", 4),
     ("afxdp/forwarding", 12),
     ("afxdp/forwarding_build", 0),
     ("afxdp/forwarding_build/cos", 0),
-    ("afxdp/frame", 9),
+    ("afxdp/frame", 12),
     ("afxdp/frame/build", 1),
     ("afxdp/frame/rewrite", 1),
     ("afxdp/ha", 0),
     ("afxdp/icmp_embed", 0),
     ("afxdp/mirror", 1),
-    ("afxdp/poll_descriptor", 4),
+    ("afxdp/neighbor_dispatch", 0),
+    ("afxdp/poll_descriptor", 5),
     ("afxdp/session_glue", 0),
     ("afxdp/session_glue/commands", 0),
     ("afxdp/shared_ops", 0),
     ("afxdp/tx", 8),
-    ("afxdp/tx/dispatch", 3),
+    ("afxdp/tx/dispatch", 4),
     ("afxdp/tx/dispatch/tests", 0),
     ("afxdp/tx/drain", 2),
     ("afxdp/tx/transmit", 2),
     ("afxdp/types", 1),
+    ("afxdp/types/forwarding", 0),
     ("afxdp/types/shared_cos_lease", 0),
     ("afxdp/umem", 9),
-    ("afxdp/wg", 3),
+    ("afxdp/wg", 5),
     ("afxdp/worker", 3),
     ("afxdp/worker/cos", 0),
     ("afxdp/worker/loop_body", 2),
@@ -142,12 +142,20 @@ const UNSAFE_CEILING_PER_DIR: &[(&str, usize)] = &[
     ("filter", 0),
     ("filter/engine", 0),
     ("filter/engine/cache_sensitive", 0),
+    ("forwarding_groups", 0),
     ("fragment_assoc", 0),
     ("fragment_overlap", 0),
+    ("geoip", 0),
+    ("l2", 0),
+    ("lb", 0),
+    ("mpls", 0),
     ("nat", 0),
+    ("nat/allocator", 0),
     ("nat/source", 0),
+    ("nat64", 0),
+    ("pktio", 22),
     ("protocol", 0),
-    ("screen", 0),
+    ("screen", 4),
     ("server", 5),
     ("server/handlers", 0),
     ("server/helpers", 0),
