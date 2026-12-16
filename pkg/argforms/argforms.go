@@ -1,8 +1,10 @@
 package argforms
 
 import (
+	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/psaab/xpf/pkg/cmdtree"
 	"github.com/psaab/xpf/pkg/config"
@@ -217,43 +219,98 @@ func ShowTextFormsFor(base, topic, filter string) ([]string, bool) {
 	return showTextForms(base, topic, filter)
 }
 
-func showTextForms(base, topic, filter string) ([]string, bool) {
+func appendUniqueForms(lead []string, rest []string) []string {
+	seen := make(map[string]bool, len(lead)+len(rest))
+	out := make([]string, 0, len(lead)+len(rest))
+	for _, f := range lead {
+		if f != "" && !seen[f] {
+			seen[f] = true
+			out = append(out, f)
+		}
+	}
+	for _, f := range rest {
+		if f != "" && !seen[f] {
+			seen[f] = true
+			out = append(out, f)
+		}
+	}
+	return out
+}
 
-	// Filter-carried selectors: the topic is exact and the Filter holds
-	// the argument the operator typed (an interface name, a zone-pair
-	// filter text, a session-log filter line). Where the on-box grammar
-	// names the selector with a keyword the reconstruction uses it;
-	// otherwise the filter follows the command as the on-box line does.
-	switch topic {
-	case "bridge-domains", "bridge-mac-table":
-		name := strings.TrimSpace(filter)
-		if name == "" {
-			return ChargeForms(base), true
-		}
-		if !isSingleBridgeDomainToken19575(name) {
-			return nil, false
-		}
-		return CanonicalForms(base+" "+name, base)
-	case "ethernet-switching-table", "evpn-database":
-		name := strings.TrimSpace(filter)
-		if name == "" {
-			return ChargeForms(base), true
-		}
-		if !isSingleBridgeDomainToken19575(name) {
-			return nil, false
-		}
-		return CanonicalForms(base+" bridge-domain "+name, base)
-	case "interfaces-detail", "interfaces-extensive", "interfaces-queue":
+func decodeBridgeDomainFilter(base, filter string) ([]string, bool) {
+	name := strings.TrimSpace(filter)
+	if name == "" {
+		return ChargeForms(base), true
+	}
+	if !isSingleBridgeDomainToken19575(name) {
+		return nil, false
+	}
+	return CanonicalForms(base+" "+name, base)
+}
+
+func decodeBridgeDomainKeywordFilter(base, filter string) ([]string, bool) {
+	name := strings.TrimSpace(filter)
+	if name == "" {
+		return ChargeForms(base), true
+	}
+	if !isSingleBridgeDomainToken19575(name) {
+		return nil, false
+	}
+	return CanonicalForms(base+" bridge-domain "+name, base)
+}
+
+func decodeOptionalCanonicalFilter(base, filter string) ([]string, bool) {
+	if filter == "" {
+		return ChargeForms(base), true
+	}
+	return CanonicalForms(base+" "+filter, base)
+}
+
+func decodeRequiredCanonicalFilter(base, filter string) ([]string, bool) {
+	if filter == "" {
+		return nil, false
+	}
+	return CanonicalForms(base+" "+filter, base)
+}
+
+func decodeVerbatimFilter(base, filter string) ([]string, bool) {
+	if filter == "" {
+		return ChargeForms(base), true
+	}
+	return appendUniqueForms([]string{base + " " + filter}, ChargeForms(base)), true
+}
+
+// showTextFilterDecoders maps every exact ShowText topic whose gRPC handler
+// consumes req.Filter onto its command-form decoder (#20366). Keeping this as a
+// single map exported via ShowTextFilterTopics allows pkg/grpcapi's AST census
+// to verify bidirectional coverage against server_show.go so new Filter
+// consumers cannot silently fall back to bare ChargeForms(base).
+var showTextFilterDecoders = map[string]func(base, filter string) ([]string, bool){
+	"bridge-domains":           decodeBridgeDomainFilter,
+	"bridge-mac-table":         decodeBridgeDomainFilter,
+	"ethernet-switching-table": decodeBridgeDomainKeywordFilter,
+	"evpn-database":            decodeBridgeDomainKeywordFilter,
+	"interfaces-detail":        decodeOptionalCanonicalFilter,
+	"interfaces-extensive":     decodeOptionalCanonicalFilter,
+	"interfaces-queue":         decodeOptionalCanonicalFilter,
+	"interfaces-statistics": func(base, filter string) ([]string, bool) {
+		// #20366: server_show_interfaces_text.go filters kernel interfaces by
+		// exact name match. Reject whitespace-bearing filters (fail closed for
+		// restricted classes) and judge both `show interfaces statistics <if>`
+		// and `show interfaces <if> statistics` alongside the bare charge.
 		if filter == "" {
 			return ChargeForms(base), true
 		}
-		return CanonicalForms(base+" "+filter, base)
-	case "route-instance":
-		if filter == "" {
+		if strings.IndexFunc(filter, unicode.IsSpace) >= 0 {
 			return nil, false
 		}
-		return CanonicalForms(base+" "+filter, base)
-	case "zones-detail":
+		return appendUniqueForms(
+			[]string{base + " " + filter, "show interfaces " + filter + " statistics"},
+			ChargeForms(base),
+		), true
+	},
+	"route-instance": decodeRequiredCanonicalFilter,
+	"zones-detail": func(base, filter string) ([]string, bool) {
 		// #16472: the filter is a bare zone NAME (cmd/cli SplitModifiers
 		// selector), so the executed line is the canonicalisable
 		// `show security zones <zone> detail`; judging it through
@@ -267,43 +324,58 @@ func showTextForms(base, topic, filter string) ([]string, bool) {
 			return nil, false
 		}
 		return CanonicalForms("show security zones "+filter+" detail", base)
-	case "policies-detail", "policies-hit-count",
-		"chassis-cluster-data-plane-flows", "security-log":
+	},
+	"policies-detail": func(base, filter string) ([]string, bool) {
 		if filter == "" {
 			return ChargeForms(base), true
 		}
-		// #16472: policies-detail / policies-hit-count filters are the
-		// `from-zone X to-zone Y` selector text cmd/cli's
-		// parsePolicyShowQuery admits (server_show_policies_text.go's
-		// parseZoneFilter rejects anything else). Reconstruct the
-		// console's selector-first spelling — `show security policies
-		// from-zone X to-zone Y detail` — and judge it through
-		// CanonicalForms, so the anchored base deny
-		// (`^show security policies$`) that denies the filtered
-		// console line denies here too; a filter the handler would
-		// reject is unnameable and denies for a restricted class.
-		// The remaining topics (flows, security-log) keep the verbatim
-		// free-text spelling: their filters are not zone selectors.
-		if topic == "policies-detail" || topic == "policies-hit-count" {
-			view := "detail"
-			if topic == "policies-hit-count" {
-				view = "hit-count"
-			}
-			return PoliciesFilterForms(base, view, filter)
+		return PoliciesFilterForms(base, "detail", filter)
+	},
+	"policies-hit-count": func(base, filter string) ([]string, bool) {
+		if filter == "" {
+			return ChargeForms(base), true
 		}
-		forms := []string{base + " " + filter}
-		for _, f := range ChargeForms(base) {
-			dup := false
-			for _, g := range forms {
-				if g == f {
-					dup = true
-				}
-			}
-			if !dup {
-				forms = append(forms, f)
-			}
+		return PoliciesFilterForms(base, "hit-count", filter)
+	},
+	"chassis-cluster-data-plane-statistics": func(base, filter string) ([]string, bool) {
+		// #20366: mirrors ParseSessionDeltaLossProbeFilter and
+		// cliterm.ClusterSubsystemView — only `loss-baseline` and
+		// `loss-since <token>` are valid filters; any other non-empty filter
+		// fails closed so malformed probe strings cannot bypass restrictions.
+		if filter == "" {
+			return ChargeForms(base), true
 		}
-		return forms, true
+		parts := strings.Fields(filter)
+		switch {
+		case len(parts) == 1 && parts[0] == "loss-baseline":
+			return appendUniqueForms([]string{base + " loss-baseline"}, ChargeForms(base)), true
+		case len(parts) == 2 && parts[0] == "loss-since":
+			return appendUniqueForms([]string{base + " loss-since " + parts[1]}, ChargeForms(base)), true
+		default:
+			return nil, false
+		}
+	},
+	"chassis-cluster-data-plane-flows": decodeVerbatimFilter,
+	"security-log":                     decodeVerbatimFilter,
+}
+
+// ShowTextFilterTopics returns the sorted list of exact ShowText topics that
+// have Filter argument decoders registered in showTextFilterDecoders (#20366).
+func ShowTextFilterTopics() []string {
+	out := make([]string, 0, len(showTextFilterDecoders))
+	for topic := range showTextFilterDecoders {
+		out = append(out, topic)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func showTextForms(base, topic, filter string) ([]string, bool) {
+	// Filter-carried selectors: the topic is exact and the Filter holds
+	// the argument the operator typed (an interface name, a zone-pair
+	// filter text, a session-log filter line, or a loss-probe selector).
+	if dec, ok := showTextFilterDecoders[topic]; ok {
+		return dec(base, filter)
 	}
 
 	// Topics with no packed parameter: the bare charge is the command.
