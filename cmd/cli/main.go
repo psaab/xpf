@@ -466,14 +466,6 @@ func queryConfigModeStatus(client pb.BpfrxServiceClient) (*pb.GetConfigModeStatu
 	return st, true
 }
 
-// confirmPending reports whether a commit-confirmed rollback is armed, using a
-// BOUNDED context (#5649, C181-C13). On timeout/error it returns false so the
-// prompt proceeds without the advisory line.
-func confirmPending(client pb.BpfrxServiceClient) bool {
-	st, ok := queryConfigModeStatus(client)
-	return ok && st.GetConfirmPending()
-}
-
 // checkConfigModePrompt runs the bounded pre-prompt GetConfigModeStatus poll
 // (#5649, #19340). When the daemon positively reports InConfigMode == false
 // (for example after a daemon restart or `clear system config-lock`), it clears
