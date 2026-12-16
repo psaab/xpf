@@ -2789,6 +2789,16 @@ func checkVRRPGroupTrackShape(vg *Node, nodePath string, lenient bool) ([]string
 				}
 			}
 		}
+		// #20534: mirror parseVRRPGroups' #17227 packed reader on `tr.Keys`
+		// so one-line `track-interface <if> priority-cost <n>;` cannot bypass
+		// the strict 1..254 range check.
+		for i := 2; i+1 < len(tr.Keys); i++ {
+			if tr.Keys[i] == "priority-cost" {
+				if err := costCheck(tr.Keys[i+1], "priority-cost"); err != nil {
+					return nil, err
+				}
+			}
+		}
 	}
 	for _, tpc := range vg.FindChildren("track-priority-cost") {
 		if len(tpc.Keys) > 1 {
