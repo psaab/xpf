@@ -208,6 +208,10 @@ type CLI struct {
 	// field rather than a parameter because dispatchOperational has five
 	// callers and the suffix is relevant to exactly one of them.
 	pendingPipeSuffix string
+	// pipeOrigStdout records the outermost real stdout before dispatchWithPipe
+	// swaps os.Stdout to an internal filter pipe (#20141), so binary output
+	// guards can still tell whether the real terminal sits behind the pipe.
+	pipeOrigStdout *os.File
 	// renderSnapshots15995 carries the deep-copy tree snapshots the
 	// authorization gate priced for the in-flight config-read dispatch
 	// (#15995 fold): handlers render from these exact snapshots so the

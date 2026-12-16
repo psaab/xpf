@@ -214,6 +214,10 @@ func (c *CLI) dispatchWithPipe(cmd, pipeType, pipeArg string) error {
 	if err != nil {
 		return fmt.Errorf("pipe: %w", err)
 	}
+	prevPipeOrigStdout := c.pipeOrigStdout
+	if c.pipeOrigStdout == nil {
+		c.pipeOrigStdout = origStdout
+	}
 	os.Stdout = w
 
 	// The filter runs concurrently with the command: it reads the command's
@@ -242,6 +246,7 @@ func (c *CLI) dispatchWithPipe(cmd, pipeType, pipeArg string) error {
 	defer func() {
 		w.Close()
 		os.Stdout = origStdout
+		c.pipeOrigStdout = prevPipeOrigStdout
 		<-done
 	}()
 

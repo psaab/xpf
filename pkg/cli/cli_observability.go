@@ -13,6 +13,7 @@ import (
 	"github.com/psaab/xpf/pkg/config"
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	"github.com/psaab/xpf/pkg/termsafe"
+	"golang.org/x/sys/unix"
 )
 
 type cliObservabilityProvider interface {
@@ -281,6 +282,54 @@ func applyMatchingFilterTokens(req *dpuserspace.CaptureControlRequest, expr stri
 	return nil
 }
 
+// dataplaneCaptureWriterIsTTY probes whether the capture output writer is an
+// interactive terminal. It uses TCGETS (not os.ModeCharDevice, so /dev/null is
+// not mistaken for a terminal) and is a package var so unit tests can simulate
+// TTY stdout without requiring a PTY device (#20141).
+var dataplaneCaptureWriterIsTTY = writerIsTerminal
+
+func writerIsTerminal(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok || f == nil {
+		return false
+	}
+	_, err := unix.IoctlGetTermios(int(f.Fd()), unix.TCGETS)
+	return err == nil
+}
+
+// validateDataplaneCaptureOutput refuses raw binary PCAP/PCAPNG streaming onto
+// an interactive terminal (#20141, #7389): captured packet payloads can carry
+// attacker-controlled terminal escape sequences, whereas sanitizing the stream
+// would corrupt the binary capture format. Redirected output (file/pipe) stays
+// byte-exact.
+func validateDataplaneCaptureOutput(out io.Writer, format string) error {
+	if (format == "pcap" || format == "pcapng") && dataplaneCaptureWriterIsTTY(out) {
+		return fmt.Errorf("refusing to write raw binary %s capture to a terminal; redirect stdout to a file or pipe, or use `format text`", format)
+	}
+	return nil
+}
+
+// validateDataplaneCaptureDest refuses raw binary PCAP/PCAPNG capture both
+// when stdout (or the real pre-pipe stdout behind dispatchWithPipe) is a TTY
+// and when a Junos CLI text pipe filter (such as `| no-more`, `| match`, or
+// `| count`) is active (#20141). CLI pipe filters temporarily swap os.Stdout
+// to an internal pipe and forward line-split bytes back to the real terminal,
+// which would otherwise bypass a bare os.Stdout TTY check and corrupt the
+// binary stream.
+func (c *CLI) validateDataplaneCaptureDest(format string) error {
+	if format != "pcap" && format != "pcapng" {
+		return nil
+	}
+	if c != nil && c.pendingPipeSuffix != "" {
+		return fmt.Errorf("refusing to write raw binary %s capture through CLI pipe %q; redirect stdout to a file outside the CLI or use `format text`", format, c.pendingPipeSuffix)
+	}
+	dest := io.Writer(os.Stdout)
+	if c != nil && c.pipeOrigStdout != nil {
+		dest = c.pipeOrigStdout
+	}
+	return validateDataplaneCaptureOutput(dest, format)
+}
+
 func buildDataplaneCaptureWriter(
 	out io.Writer,
 	parsed dataplaneCaptureArgs,
@@ -288,6 +337,9 @@ func buildDataplaneCaptureWriter(
 	effectiveSnaplen uint32,
 	linkType uint16,
 ) (func(dpuserspace.CapturePacketWire) error, func(captured, dropped, delivered uint64, drainErr error) error, error) {
+	if err := validateDataplaneCaptureOutput(out, parsed.format); err != nil {
+		return nil, nil, err
+	}
 	switch parsed.format {
 	case "pcapng":
 		pw := dpuserspace.NewPCAPNGStreamWriter(out, effectiveSnaplen)
@@ -413,6 +465,9 @@ func (c *CLI) handleMonitorTrafficDataplane(args []string) error {
 	}
 	linkType, err := dpuserspace.CaptureDirectionLinkType(parsed.direction, parsed.format != "pcap")
 	if err != nil {
+		return err
+	}
+	if err := c.validateDataplaneCaptureDest(parsed.format); err != nil {
 		return err
 	}
 	obs, err := c.observabilityProvider()
