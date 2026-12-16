@@ -184,14 +184,16 @@ func renderPlaintextUnadjudicatedAdvisory(findings []plaintextTunnelFinding, w p
 
 // forEachZoneInterfaceMemberAST calls fn(zoneName, memberRef) for every
 // interface reference named by a `security zones security-zone <z> interfaces
-// ...` stanza, across every AST shape.
+// ...` OR `security zones functional-zone management interfaces ...` (#15668,
+// #20204) stanza, across every AST shape.
 //
-// Membership is read through zoneInterfaceStanzaMembers — the flattener
-// compileZones itself uses — for the reason stated at the top of this file: a
-// bracketed `interfaces [ a b ]` list arrives bracket-stripped with the tail
-// NESTED under the first member (#2419/#5248), and a second, independent
-// reader of that shape is exactly how a member gets silently dropped. Reading
-// only `iface.Name()` would see the FIRST member and miss every one after it.
+// Membership is read through zoneInterfaceStanzaMembers and
+// managementFunctionalZoneInstances15668 — the same walkers compileZones itself
+// uses — for the reason stated at the top of this file: a bracketed
+// `interfaces [ a b ]` list arrives bracket-stripped with the tail NESTED under
+// the first member (#2419/#5248), and a second, independent reader of that
+// shape is exactly how a member gets silently dropped. Reading only
+// `iface.Name()` would see the FIRST member and miss every one after it.
 //
 // It iterates EVERY top-level `security` node and EVERY `zones` sibling with
 // forEachChild rather than FindChild (#3562): parseStatements APPENDS a
@@ -218,6 +220,25 @@ func forEachZoneInterfaceMemberAST(nodes []*Node, fn func(zone, member string)) 
 							continue
 						}
 						fn(inst.name, member)
+					}
+				}
+			}
+			// #15668 / #20204: compileZones folds `functional-zone management`
+			// into sec.Zones["management"]; enumerate its interface members too
+			// so tunnels bound there are classified as zoned.
+			for _, mgmt := range managementFunctionalZoneInstances15668(zones) {
+				if mgmt == nil {
+					continue
+				}
+				for _, prop := range mgmt.Children {
+					if prop.Name() != "interfaces" {
+						continue
+					}
+					for _, member := range zoneInterfaceStanzaMembers(prop) {
+						if member == "" {
+							continue
+						}
+						fn("management", member)
 					}
 				}
 			}

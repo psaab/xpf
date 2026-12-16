@@ -81,6 +81,11 @@ func collectZoneNamesAST(securityNode *Node, out map[string]struct{}) {
 			}
 			out[inst.name] = struct{}{}
 		}
+		// #15668 / #20204: functional-zone management compiles into
+		// sec.Zones["management"]; include it in the AST zone-name census.
+		if len(managementFunctionalZoneInstances15668(zonesNode)) > 0 {
+			out["management"] = struct{}{}
+		}
 	}
 }
 
