@@ -30,6 +30,8 @@ source "${SCRIPT_DIR}/cluster-env.sh"
 source "${SCRIPT_DIR}/deploy-lib.sh"
 # shellcheck source=test/incus/cos-apply-lib.sh
 source "${SCRIPT_DIR}/cos-apply-lib.sh"
+# shellcheck source=test/incus/pnat-lib.sh
+source "${SCRIPT_DIR}/pnat-lib.sh"
 
 LAN_CLIENT="${LAN_CLIENT:-$CLUSTER_LAN_HOST}"
 TARGET="${TARGET:-$IPERF_TARGET4}"
@@ -132,7 +134,7 @@ exit
 quit
 EOF
 	cos_require_markers "arm apply on $PRIMARY" /tmp/cnt8447.out "$COS_MARKER_COMMIT" \
-		|| { echo "COMMIT-FAILED 0 0 0"; return; }
+		|| { echo "COMMIT-FAILED 0 ERR ERR ABSENT ABSENT ABSENT ABSENT"; return; }
 	# ASSERT THE FIXTURE IS WHAT WE THINK IT IS. A passing commit marker says
 	# the session committed, NOT that this arm's stanza is in the running
 	# config -- and an arm whose persistent-nat did not take looks exactly like
@@ -152,24 +154,31 @@ EOF
 			f && /persistent-nat/ { print "yes"; exit }
 			f && d <= 0 { exit }')"
 	if [ "$persistent" = 1 ] && [ "$seen" != yes ]; then
-		echo "FIXTURE-NOT-APPLIED 0 0 0"; return
+		echo "FIXTURE-NOT-APPLIED 0 ERR ERR ABSENT ABSENT ABSENT ABSENT"; return
 	fi
 	if [ "$persistent" = 0 ] && [ "$seen" = yes ]; then
-		echo "FIXTURE-CONTAMINATED 0 0 0"; return
+		echo "FIXTURE-CONTAMINATED 0 ERR ERR ABSENT ABSENT ABSENT ABSENT"; return
 	fi
 	fw_cli "$PRIMARY" "clear security flow session" >/dev/null 2>&1 || true
-	local mc0 mc1 c0 m0 u0 n0 c1 m1 u1 n1
+	local mc0 mc1 c0 m0 u0 n0 c1 m1 u1 n1 sess_out sess_rc=0
 	mc0="$(match_counters)"; read -r c0 m0 u0 n0 <<<"$mc0"
 	incus exec "$LAN_CLIENT" -- bash -c \
 		"nohup iperf3 --forceflush --connect-timeout 5000 -B ${POOL_SRC} -t 20 -c ${TARGET} -p ${POOL_PORT} -P 2 >/tmp/cnt-iperf.log 2>&1 &" || true
 	sleep 10
-	n="$(fw_cli "$PRIMARY" "show security flow session source-prefix ${POOL_SRC}" | grep -c "^Session ID:" || true)"
-	pn="$(fw_cli "$PRIMARY" "show security flow session source-prefix ${POOL_SRC}" | grep -c "${POOL_ADDR}" || true)"
+	sess_out="$(fw_cli "$PRIMARY" "show security flow session source-prefix ${POOL_SRC}")" || sess_rc=$?
+	if [ "$sess_rc" -ne 0 ] || [ -z "${sess_out//[[:space:]]/}" ]; then
+		n="ERR"; pn="ERR"
+	else
+		n="$(printf '%s\n' "$sess_out" | grep -c "^Session ID:" || true)"
+		pn="$(printf '%s\n' "$sess_out" | grep -c "${POOL_ADDR}" || true)"
+	fi
 	read -r adm dec <<<"$(counters)"
 	mc1="$(match_counters)"; read -r c1 m1 u1 n1 <<<"$mc1"
 	incus exec "$LAN_CLIENT" -- pkill -9 -f "iperf3.*-B ${POOL_SRC}" 2>/dev/null || true
 	if [ "$c0" = ABSENT ] || [ "$c1" = ABSENT ]; then
 		echo "${n:-0} ${pn:-0} ${adm:-ERR} ${dec:-ERR} ABSENT ABSENT ABSENT ABSENT"
+	elif [ "$c0" = ERR ] || [ "$c1" = ERR ] || ! _pnat_is_nonneg_int "$c0" || ! _pnat_is_nonneg_int "$c1"; then
+		echo "${n:-0} ${pn:-0} ${adm:-ERR} ${dec:-ERR} ERR ERR ERR ERR"
 	else
 		echo "${n:-0} ${pn:-0} ${adm:-ERR} ${dec:-ERR} $((c1-c0)) $((m1-m0)) $((u1-u0)) $((n1-n0))"
 	fi
@@ -185,38 +194,7 @@ printf "$fmt" "PERSISTENT-NAT" "$p_n" "$p_pn" "$p_adm" "$p_dec" "$p_dc" "$p_dm" 
 
 echo
 echo "======================================"
-if [ "${c_pn:-0}" -eq 0 ] 2>/dev/null; then
-	echo "VOID: the PLAIN-pool control installed no pool-translated session, so traffic"
-	echo "  did not reach the NAT path at all and 'both zero' below would say nothing."
-elif [ "${p_n}" = FIXTURE-NOT-APPLIED ] || [ "${c_n}" = FIXTURE-CONTAMINATED ]; then
-	echo "VOID: the arm's config was not what it claimed (${p_n}/${c_n}). An arm whose"
-	echo "  persistent-nat did not take is indistinguishable from persistent-nat working."
-elif [ "${p_adm}" = ERR ] || [ "${p_adm}" = ABSENT ]; then
-	echo "VOID: could not read the counters (${p_adm}). The deployed helper may predate"
-	echo "  them, or the pool row is absent from the REST surface."
-elif [ "${p_dec:-0}" -gt 0 ] 2>/dev/null; then
-	echo "ANSWER: DECLINED AT ADMISSION (declined=${p_dec}, admitted=${p_adm})."
-	echo "  allocate_translation saw the flow and refused it. The defect is in the"
-	echo "  persistent-NAT admission path."
-elif [ "${p_adm:-0}" -gt 0 ] 2>/dev/null; then
-	echo "ANSWER: ADMITTED, THEN TORN DOWN (admitted=${p_adm}, declined=${p_dec})."
-	echo "  The allocator installed the translation and something downstream removed"
-	echo "  it. The defect is NOT in the admission path."
-else
-	echo "ANSWER: NEITHER — both admission counters are zero while the control"
-	echo "  installed ${c_pn} pool-translated session(s). allocate_translation is never"
-	echo "  reached with persistent_nat set."
-	echo
-	if [ "${p_dc}" = ABSENT ]; then
-		echo "  Rule-match quartet: ABSENT (helper predates it) — cannot say WHERE."
-	elif [ "${p_dc:-0}" -eq 0 ] 2>/dev/null; then
-		echo "  AND consulted=0: no packet REACHED source-NAT during the persistent arm"
-		echo "  (control arm saw ${c_dc}). The defect is upstream of source-NAT entirely,"
-		echo "  and this issue is not a NAT bug."
-	else
-		echo "  BUT consulted=${p_dc}: packets DID reach source-NAT and it answered"
-		echo "  matched=${p_dm} unavailable=${p_du} no_match=${p_dn}. The decision is IN"
-		echo "  the match path, between rule match and the allocator call."
-	fi
-fi
+pnat_counter_read_8447_verdict \
+	"$c_n" "$c_pn" "$c_adm" "$c_dec" "$c_dc" "$c_dm" "$c_du" "$c_dn" \
+	"$p_n" "$p_pn" "$p_adm" "$p_dec" "$p_dc" "$p_dm" "$p_du" "$p_dn"
 echo "======================================"

@@ -42,6 +42,8 @@ source "${SCRIPT_DIR}/cluster-env.sh"
 source "${SCRIPT_DIR}/deploy-lib.sh"
 # shellcheck source=test/incus/cos-apply-lib.sh
 source "${SCRIPT_DIR}/cos-apply-lib.sh"
+# shellcheck source=test/incus/pnat-lib.sh
+source "${SCRIPT_DIR}/pnat-lib.sh"
 
 LAN_CLIENT="${LAN_CLIENT:-$CLUSTER_LAN_HOST}"
 TARGET="${TARGET:-$IPERF_TARGET4}"
@@ -189,7 +191,8 @@ incus exec "$LAN_CLIENT" -- bash -lc \
 
 echo
 printf '%-6s %-10s %-12s %-28s %s\n' "t(s)" "sessions" "bindings" "translated to" "our binding (src -> natport)"
-FIRST_SEEN=""; LAST_SEEN=""; ANY_SESSION=0
+FIRST_SEEN=""; LAST_SEEN=""; ANY_SESSION=0; ANY_POOL_XLAT=0; LAST_XLAT=""
+VALID_SESS_READS=0; VALID_TBL_READS=0
 t=0
 while [ "$t" -lt "$POLL_SECS" ]; do
 	# COUNT THIS PROBE'S FLOW, NOT EVERY SESSION MENTIONING THE CLIENT.
@@ -198,19 +201,35 @@ while [ "$t" -lt "$POLL_SECS" ]; do
 	# "sessions" on a run where the probe's own TCP flow produced none — a
 	# count that looks like evidence while measuring something else. Scope it
 	# to the destination and protocol this probe actually generates.
-	sess="$(fw_cli "$PRIMARY" "show security flow session destination-prefix ${TARGET}" 2>/dev/null \
-		| grep -F "$SRC_IP" | grep -c "tcp" || true)"
-	tbl="$(fw_cli "$PRIMARY" "show security nat source persistent-nat-table" 2>/dev/null)"
-	nb="$(printf '%s\n' "$tbl" | awk '/^Total persistent NAT bindings:/ {print $5; exit} /^No persistent NAT bindings/ {print 0; exit}')"
-	ours="$(printf '%s\n' "$tbl" | awk -v ip="$SRC_IP" '$1 == ip {print $1" -> "$4; exit}')"
-	# CONTROL: which address did the session actually get translated to? A
-	# "no binding" verdict is only about persistent NAT if the POOL rule
-	# matched at all — an interface-translated session (reth0.80's own
-	# 172.16.80.8) would explain the absent binding without implicating the
-	# mint path, and the two are indistinguishable from a session COUNT.
-	xlat="$(fw_cli "$PRIMARY" "show security flow session destination-prefix ${TARGET}" 2>/dev/null \
-		| grep -A2 -F "$SRC_IP" | awk '/Out:/ {print $4}' | head -1)"
-	[ "${sess:-0}" -gt 0 ] && ANY_SESSION=1
+	sess_out=""; sess_rc=0
+	sess_out="$(fw_cli "$PRIMARY" "show security flow session destination-prefix ${TARGET}")" || sess_rc=$?
+	if [ "$sess_rc" -eq 0 ] && [ -n "${sess_out//[[:space:]]/}" ]; then
+		VALID_SESS_READS=$((VALID_SESS_READS + 1))
+		sess="$(printf '%s\n' "$sess_out" | grep -F "$SRC_IP" | grep -c "tcp" || true)"
+		xlat="$(printf '%s\n' "$sess_out" | grep -A2 -F "$SRC_IP" | awk '/Out:/ {print $4}' | head -1)"
+	else
+		sess="ERR"
+		xlat=""
+	fi
+	tbl=""; tbl_rc=0
+	tbl="$(fw_cli "$PRIMARY" "show security nat source persistent-nat-table")" || tbl_rc=$?
+	if [ "$tbl_rc" -eq 0 ] && printf '%s\n' "$tbl" | grep -Eq '^(Total persistent NAT bindings:|No persistent NAT bindings)'; then
+		VALID_TBL_READS=$((VALID_TBL_READS + 1))
+		nb="$(printf '%s\n' "$tbl" | awk '/^Total persistent NAT bindings:/ {print $5; exit} /^No persistent NAT bindings/ {print 0; exit}')"
+		ours="$(printf '%s\n' "$tbl" | awk -v ip="$SRC_IP" '$1 == ip {print $1" -> "$4; exit}')"
+	else
+		nb="ERR"
+		ours=""
+	fi
+	if _pnat_is_nonneg_int "${sess:-}" && [ "${sess}" -gt 0 ]; then
+		ANY_SESSION=1
+	fi
+	if [ -n "$xlat" ]; then
+		LAST_XLAT="$xlat"
+		case "$xlat" in
+			"${POOL_ADDR}/"*|"${POOL_ADDR}") ANY_POOL_XLAT=1 ;;
+		esac
+	fi
 	if [ -n "$ours" ]; then
 		[ -z "$FIRST_SEEN" ] && FIRST_SEEN="$t"
 		LAST_SEEN="$t"
@@ -221,17 +240,7 @@ done
 
 echo
 echo "======================================"
-if [ -n "$FIRST_SEEN" ]; then
-	echo "VERDICT C: the binding WAS minted — first observed at t=${FIRST_SEEN}s, last at t=${LAST_SEEN}s."
-	echo "  '#8341: the active minted no binding' is therefore an artifact of WHEN the"
-	echo "  query was taken, not of minting. The defect is downstream of the allocator."
-elif [ "$ANY_SESSION" = 1 ]; then
-	echo "VERDICT B: sessions for $SRC_IP existed but NO binding appeared at any tick."
-	echo "  The flow reaches the NAT path and persistent-NAT declines to mint. The"
-	echo "  current story holds, and the mint path is where to look."
-else
-	echo "VERDICT A: no session for $SRC_IP at any tick, so no binding could be minted."
-	echo "  The packet never reached the NAT path — the defect is upstream of the"
-	echo "  allocator entirely, and neither the mint path nor #8405's GARP is implicated."
-fi
+pnat_mint_observability_8341_verdict \
+	"$FIRST_SEEN" "$LAST_SEEN" "$ANY_SESSION" "$ANY_POOL_XLAT" \
+	"$VALID_SESS_READS" "$VALID_TBL_READS" "$SRC_IP" "$POOL_ADDR" "$LAST_XLAT"
 echo "======================================"
