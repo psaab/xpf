@@ -552,6 +552,135 @@ else
 	fail=$((fail + 1)); printf 'FAIL %-34s -> fatal WIRE_GATE missing or malformed: rc=%s output=%s\n' "GATE_FATAL_LEDGER" "$die_rc" "$die_out"
 fi
 
+# --- #20504: Phase 0 LAN posture must honor reth1's replacing override -------
+#
+# In docs/ha-cluster-*.conf, reth1 declares a per-interface host-inbound stanza
+# that REPLACES the zone-level lan stanza (#6515). Phase 0 must query lan/ssh,
+# lan/ping, and lan/telnet with reth1 so override drift stops the run at Phase 0
+# (VOID, exit 2) instead of reaching wire probes and reporting product FAILs.
+posture_tmp_base="${TMPDIR:-/var/worktrees/.cache/tmpdir}"
+mkdir -p "$posture_tmp_base"
+POSTURE_TMP="$(mktemp -d "${posture_tmp_base}/hi-posture-20504.XXXXXX")"
+mkdir -p "$POSTURE_TMP/bin" "$POSTURE_TMP/locks/xpf-cluster-state"
+cat >"$POSTURE_TMP/bin/incus" <<'POSTURE_INCUS'
+#!/usr/bin/env bash
+set -uo pipefail
+case "${1:-}" in
+	list)
+		arg2="${2:-}"
+		if [[ "$arg2" == *: ]]; then name="${3:-}"; else name="${arg2#*:}"; fi
+		printf '[{"name":"%s","type":"virtual-machine"}]\n' "$name"
+		exit 0
+		;;
+	info)
+		printf 'Status: RUNNING\n'
+		exit 0
+		;;
+	exec)
+		shift
+		shift || true
+		[[ "${1:-}" == "--" ]] && shift || true
+		cmd="$*"
+		if [[ "$cmd" == *"/proc/sys/kernel/random/boot_id"* ]]; then
+			printf '00000000-0000-0000-0000-000000000001\n'
+			exit 0
+		fi
+		if [[ "$cmd" == *"apt"* || "$cmd" == *"dpkg"* || "$cmd" == *"systemctl"* || "$cmd" == *"xpf-vm-target"* || "$cmd" == *"xpf-testguard-mark-vm"* || "$cmd" == *"mkdir -p /usr/local/bin /usr/local/sbin /etc/systemd/system"* ]]; then
+			exit 0
+		fi
+		if [[ "$cmd" == *"show configuration security zones | display set"* ]]; then
+			cat "$HI_POSTURE_ZONES_FILE"
+			exit 0
+		fi
+		if [[ "$cmd" == *"show configuration interfaces | display set"* ]]; then
+			cat <<'IFACES'
+set interfaces reth1 unit 0 family inet address 10.0.61.1/24
+set interfaces reth1 unit 0 family inet6 address 2001:559:8585:cf01::1/64
+set interfaces reth0 unit 50 family inet address 172.16.50.8/24
+set interfaces reth0 unit 50 family inet6 address 2001:559:8585:50::8/64
+set interfaces reth0 unit 80 family inet address 172.16.80.8/24
+set interfaces reth0 unit 80 family inet6 address 2001:559:8585:80::8/64
+IFACES
+			exit 0
+		fi
+		# Any command past Phase 0 (e.g. listener setup) signals Phase 0 passed!
+		printf 'REACHED_POST_PHASE0 %s\n' "$cmd" >>"$HI_POSTURE_TRACE"
+		exit 99
+		;;
+	*)
+		exit 0
+		;;
+esac
+POSTURE_INCUS
+chmod +x "$POSTURE_TMP/bin/incus"
+
+run_posture_case() {
+	local name="$1" expect="$2" zones="$3"
+	local zf="$POSTURE_TMP/${name}.zones" tr="$POSTURE_TMP/${name}.trace" out="$POSTURE_TMP/${name}.out" rc=0
+	printf '%s\n' "$zones" >"$zf"
+	: >"$tr"
+	env -i \
+		PATH="$POSTURE_TMP/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+		HOME="${HOME:-/root}" \
+		XPF_WITH_CLUSTER_TEST_MODE=1 \
+		XPF_WITH_CLUSTER_TEST_ROOT="$POSTURE_TMP/locks" \
+		XPF_CLUSTER_BUILD_PROBE=0 \
+		XPF_CLUSTER_APT_QUIET=0 \
+		XPF_CLUSTER_LOCK="$POSTURE_TMP/locks/xpf-cluster.lock" \
+		XPF_CLUSTER_OWNER="$POSTURE_TMP/locks/xpf-cluster.owner" \
+		XPF_CLUSTER_EPOCH="$POSTURE_TMP/locks/xpf-cluster-state/epoch" \
+		HI_POSTURE_ZONES_FILE="$zf" \
+		HI_POSTURE_TRACE="$tr" \
+		bash "${SCRIPT_DIR}/test-host-inbound.sh" >"$out" 2>&1 || rc=$?
+	case "$expect" in
+	void)
+		if [[ "$rc" -eq 2 ]] && [[ ! -s "$tr" ]] &&
+			grep -q 'WIRE_GATE test-host-inbound VOID reason=harness-void' "$out" &&
+			grep -q 'zone posture precondition failed' "$out"; then
+			pass=$((pass + 1)); printf 'ok   %-34s -> Phase 0 VOID before wire probes (#20504)\n' "$name"
+		else
+			fail=$((fail + 1)); printf 'FAIL %-34s -> expected Phase 0 VOID (rc=%s, post_phase0=%s)\n%s\n' "$name" "$rc" "$(cat "$tr")" "$(cat "$out")"
+		fi
+		;;
+	pass_phase0)
+		if [[ -s "$tr" ]] && ! grep -q 'zone posture precondition failed' "$out"; then
+			pass=$((pass + 1)); printf 'ok   %-34s -> Phase 0 passed into listener setup (#20504)\n' "$name"
+		else
+			fail=$((fail + 1)); printf 'FAIL %-34s -> expected Phase 0 pass (rc=%s)\n%s\n' "$name" "$rc" "$(cat "$out")"
+		fi
+		;;
+	esac
+}
+
+ZONES_BASE_WAN='set security zones security-zone wan interfaces reth0.50
+set security zones security-zone wan interfaces reth0.80
+set security zones security-zone wan host-inbound-traffic system-services ping
+set security zones security-zone lan host-inbound-traffic system-services ssh
+set security zones security-zone lan host-inbound-traffic system-services ping'
+
+# Drifted reth1 omits ssh (zone still has ssh) -> MUST VOID at Phase 0
+run_posture_case "POSTURE_RETH1_OMITS_SSH_VOIDS" void "${ZONES_BASE_WAN}
+set security zones security-zone lan interfaces reth1 host-inbound-traffic system-services ping
+set security zones security-zone lan interfaces reth1 host-inbound-traffic system-services dhcp"
+
+# Drifted reth1 adds telnet (zone omits telnet) -> MUST VOID at Phase 0
+run_posture_case "POSTURE_RETH1_ADDS_TELNET_VOIDS" void "${ZONES_BASE_WAN}
+set security zones security-zone lan interfaces reth1 host-inbound-traffic system-services ssh
+set security zones security-zone lan interfaces reth1 host-inbound-traffic system-services ping
+set security zones security-zone lan interfaces reth1 host-inbound-traffic system-services telnet"
+
+# Drifted reth1 omits ping (zone still has ping) -> MUST VOID at Phase 0
+run_posture_case "POSTURE_RETH1_OMITS_PING_VOIDS" void "${ZONES_BASE_WAN}
+set security zones security-zone lan interfaces reth1 host-inbound-traffic system-services ssh"
+
+# Aligned reth1 override (ssh + ping, no telnet) -> Phase 0 passes
+run_posture_case "POSTURE_RETH1_ALIGNED_PASSES" pass_phase0 "${ZONES_BASE_WAN}
+set security zones security-zone lan interfaces reth1 host-inbound-traffic system-services ssh
+set security zones security-zone lan interfaces reth1 host-inbound-traffic system-services ping
+set security zones security-zone lan interfaces reth1 host-inbound-traffic system-services dhcp"
+
+rm -rf "$POSTURE_TMP"
+
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [[ "$fail" -eq 0 ]]

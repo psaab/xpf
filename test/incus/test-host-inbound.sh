@@ -343,13 +343,22 @@ info "read $(grep -c . <<<"$ZONE_SETS") zone and $(grep -c . <<<"$IFACE_SETS") i
 # an expectation table that has silently gone stale reports a clean pass while
 # asserting the wrong thing.
 info "Phase 0: zone posture the matrix depends on"
-pscore "posture lan/ssh" "$(hi_zone_service_verdict "$ZONE_SETS" lan ssh PRESENT)"
-pscore "posture lan/ping" "$(hi_zone_service_verdict "$ZONE_SETS" lan ping PRESENT)"
+# #20504: every LAN probe enters on reth1 (or reth1.0), whose per-interface
+# host-inbound stanza REPLACES the zone-level lan stanza (#6515). Query the
+# effective interface scope so override drift VOIDs at Phase 0 instead of
+# running wire probes and scoring config drift as a product FAIL.
+LAN_POSTURE_IFACE="reth1"
+if grep -qE '^set security zones security-zone lan interfaces reth1\.0( |$)' <<<"$ZONE_SETS" &&
+	! grep -qE '^set security zones security-zone lan interfaces reth1( |$)' <<<"$ZONE_SETS"; then
+	LAN_POSTURE_IFACE="reth1.0"
+fi
+pscore "posture lan/${LAN_POSTURE_IFACE} ssh" "$(hi_zone_service_verdict "$ZONE_SETS" lan ssh PRESENT "$LAN_POSTURE_IFACE")"
+pscore "posture lan/${LAN_POSTURE_IFACE} ping" "$(hi_zone_service_verdict "$ZONE_SETS" lan ping PRESENT "$LAN_POSTURE_IFACE")"
 pscore "posture wan/ping" "$(hi_zone_service_verdict "$ZONE_SETS" wan ping PRESENT)"
 pscore "posture wan/ssh" "$(hi_zone_service_verdict "$ZONE_SETS" wan ssh ABSENT)"
 pscore "posture wan/reth0.50 ssh" "$(hi_zone_service_verdict "$ZONE_SETS" wan ssh ABSENT reth0.50)"
 pscore "posture wan/reth0.80 ssh" "$(hi_zone_service_verdict "$ZONE_SETS" wan ssh ABSENT reth0.80)"
-pscore "posture lan/telnet" "$(hi_zone_service_verdict "$ZONE_SETS" lan telnet ABSENT)"
+pscore "posture lan/${LAN_POSTURE_IFACE} telnet" "$(hi_zone_service_verdict "$ZONE_SETS" lan telnet ABSENT "$LAN_POSTURE_IFACE")"
 pscore "posture wan/telnet" "$(hi_zone_service_verdict "$ZONE_SETS" wan telnet ABSENT)"
 # #9637: every probe arrives on the LAN host's segment, reth1. The ssh cells
 # below are scored against that zone's posture, so the zone must own reth1.
