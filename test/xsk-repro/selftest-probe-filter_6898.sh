@@ -142,6 +142,15 @@ check_wiring() {
 			return 1
 		fi
 	done
+	if ! strip_comments "$_cw_c2" | grep -q 'load_xdp(sec_ifindex, &sec_map_fd' \
+		|| ! strip_comments "$_cw_c2" | grep -q 'bpf_map_update_elem(sec_map_fd, &skey, &sval, 0)'; then
+		echo "FAIL: libbpf_xsk_shared_test.c must use a per-interface XSKMAP (sec_map_fd) for secondary socket (#20446)"
+		return 1
+	fi
+	if strip_comments "$_cw_c2" | grep -q 'bpf_map_update_elem(map_fd, &skey, &sval, 0)'; then
+		echo "FAIL: libbpf_xsk_shared_test.c overwrites owner map_fd with secondary skey (#20446)"
+		return 1
+	fi
 	_cw_rs_marker=$(sed -n 's/^const PROBE_MARKER: &\[u8\] = b"\([^"]*\)";$/\1/p' "$_cw_rs" | head -1)
 	_cw_c_marker=$(sed -n 's/^#define XSK_PROBE_MARKER[[:space:]]*"\([^"]*\)"$/\1/p' "$_cw_hdr" | head -1)
 	if [ -z "$_cw_rs_marker" ] || [ "$_cw_rs_marker" != "$_cw_c_marker" ]; then
@@ -371,6 +380,7 @@ int rx(void) { return xsk_umem_desc_is_probe(0, 0, 0, 0); }
 EOF
 		cat > "$_st_tmp/libbpf_xsk_shared_test.c" <<'EOF'
 int rx(void) { return xsk_umem_desc_is_probe(0, 0, 0, 0); }
+void wire(void) { load_xdp(sec_ifindex, &sec_map_fd, &sec_obj); bpf_map_update_elem(sec_map_fd, &skey, &sval, 0); }
 EOF
 	}
 	_expect_wiring_fail() {
@@ -435,6 +445,13 @@ EOF
 	_seed_good
 	printf '%s\n' '#define XSK_PROBE_MARKER "drifted-marker"' > "$_st_tmp/xsk_probe.h"
 	_expect_wiring_fail "drifted C/Rust marker fails naming drift" "marker drift"
+
+	_seed_good
+	cat > "$_st_tmp/libbpf_xsk_shared_test.c" <<'EOF'
+int rx(void) { return xsk_umem_desc_is_probe(0, 0, 0, 0); }
+void wire(void) { bpf_map_update_elem(map_fd, &skey, &sval, 0); }
+EOF
+	_expect_wiring_fail "shared-map secondary overwrite fails naming #20446" "sec_map_fd"
 
 	cleanup_tmpdir
 	echo "  selftest-probe-filter selftest: $ok passed, $bad failed"

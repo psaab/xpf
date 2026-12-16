@@ -84,7 +84,7 @@ static int xsk_reports_zerocopy(int fd)
     return (opts.flags & XDP_OPTIONS_ZEROCOPY) != 0;
 }
 
-static int load_xdp(int ifindex, int *map_fd_out)
+static int load_xdp(int ifindex, int *map_fd_out, struct bpf_object **obj_out)
 {
     /* #4906 HC-025: load from the compiled-in object bytes, not a predictable
      * /tmp path (no symlink/TOCTOU, no chance of loading a substituted object
@@ -92,11 +92,23 @@ static int load_xdp(int ifindex, int *map_fd_out)
     struct bpf_object *obj =
         bpf_object__open_mem(xdp_pass_redirect_o, xdp_pass_redirect_o_len, NULL);
     if (!obj) { fprintf(stderr, "open_mem failed\n"); return -1; }
-    if (bpf_object__load(obj)) { fprintf(stderr, "load failed\n"); return -1; }
+    if (bpf_object__load(obj)) {
+        fprintf(stderr, "load failed\n");
+        bpf_object__close(obj);
+        return -1;
+    }
     struct bpf_program *prog = bpf_object__find_program_by_name(obj, "xdp_redirect_xsk");
-    if (!prog) { fprintf(stderr, "prog not found\n"); return -1; }
+    if (!prog) {
+        fprintf(stderr, "prog not found\n");
+        bpf_object__close(obj);
+        return -1;
+    }
     struct bpf_map *map = bpf_object__find_map_by_name(obj, "xsk_map");
-    if (!map) { fprintf(stderr, "map not found\n"); return -1; }
+    if (!map) {
+        fprintf(stderr, "map not found\n");
+        bpf_object__close(obj);
+        return -1;
+    }
     *map_fd_out = bpf_map__fd(map);
     int prog_fd = bpf_program__fd(prog);
     /* #4906 HC-101: never replace an XDP program already on the interface. */
@@ -108,27 +120,37 @@ static int load_xdp(int ifindex, int *map_fd_out)
                     "replace it (would clobber the firewall dataplane)\n");
         else
             fprintf(stderr, "attach failed: %s\n", strerror(-err));
+        bpf_object__close(obj);
         return -1;
     }
+    *obj_out = obj;
     return prog_fd;
 }
 
 /*
- * #4906 HC-101 / #6289 M1: detach only our own program, and only if it is still
- * ours, on both interfaces we attached to. XDP_FLAGS_REPLACE + old_prog_fd makes
- * the kernel refuse if something else now owns the hook. Shared by the normal
- * exit path AND the early umem/alloc-failure exits so a failed setup never leaks
- * our attached program on the owner (and possibly secondary) interface.
+ * #4906 HC-101 / #6289 M1 / #20446: detach only our own program, and only if
+ * it is still ours, on both interfaces we attached to (using each interface's
+ * own prog_fd so per-interface XSKMAP instances detach cleanly), then close
+ * both bpf_objects. Shared by the normal exit path AND early error exits.
  */
-static void detach_ours(int ifindex, int sec_ifindex, int sec_attached,
-                        int prog_fd)
+static void detach_ours(int ifindex, int prog_fd, struct bpf_object *owner_obj,
+                        int sec_ifindex, int sec_prog_fd,
+                        struct bpf_object *sec_obj)
 {
-    LIBBPF_OPTS(bpf_xdp_attach_opts, dopts, .old_prog_fd = prog_fd);
-    if (bpf_xdp_detach(ifindex, XDP_FLAGS_REPLACE, &dopts))
-        fprintf(stderr, "  owner XDP detach skipped/failed — hook not ours\n");
-    if (sec_attached &&
-        bpf_xdp_detach(sec_ifindex, XDP_FLAGS_REPLACE, &dopts))
-        fprintf(stderr, "  secondary XDP detach skipped/failed — hook not ours\n");
+    if (prog_fd >= 0) {
+        LIBBPF_OPTS(bpf_xdp_attach_opts, dopts, .old_prog_fd = prog_fd);
+        if (bpf_xdp_detach(ifindex, XDP_FLAGS_REPLACE, &dopts))
+            fprintf(stderr, "  owner XDP detach skipped/failed — hook not ours\n");
+    }
+    if (sec_prog_fd >= 0) {
+        LIBBPF_OPTS(bpf_xdp_attach_opts, sdopts, .old_prog_fd = sec_prog_fd);
+        if (bpf_xdp_detach(sec_ifindex, XDP_FLAGS_REPLACE, &sdopts))
+            fprintf(stderr, "  secondary XDP detach skipped/failed — hook not ours\n");
+    }
+    if (sec_obj)
+        bpf_object__close(sec_obj);
+    if (owner_obj)
+        bpf_object__close(owner_obj);
 }
 
 /*
@@ -187,9 +209,10 @@ static int prime_fill(struct xsk_ring_prod *fill, int base, int count,
 
 static unsigned long test_phase(const char *label, const char *iface,
     int queue, const char *secondary_iface, int secondary_queue,
-    int map_fd, int use_copy, int duration_secs, struct xsk_umem *umem,
-    struct xsk_ring_prod *umem_fill, struct xsk_ring_cons *umem_comp,
-    void *umem_area, unsigned long *secondary_rx_out)
+    int map_fd, int sec_map_fd, int use_copy, int duration_secs,
+    struct xsk_umem *umem, struct xsk_ring_prod *umem_fill,
+    struct xsk_ring_cons *umem_comp, void *umem_area,
+    unsigned long *secondary_rx_out)
 {
     printf("\n=== %s ===\n", label);
     (void)umem_fill;
@@ -270,16 +293,18 @@ static unsigned long test_phase(const char *label, const char *iface,
         }
     }
 
-    /* Register both sockets in the xskmap so packets on their respective queues
-     * are redirected to them. */
+    /* Register both sockets in their respective per-interface XSKMAPs so
+     * matching queue numbers across two interfaces never overwrite each other
+     * (#20446). */
     __u32 key = queue, val = xsk_fd;
     bpf_map_update_elem(map_fd, &key, &val, 0);
-    printf("  xskmap[%u] = fd %d\n", key, xsk_fd);
+    printf("  owner xskmap[%u] = fd %d (map_fd=%d)\n", key, xsk_fd, map_fd);
     __u32 skey = secondary_queue;
     if (secondary_xsk) {
         __u32 sval = secondary_fd;
-        bpf_map_update_elem(map_fd, &skey, &sval, 0);
-        printf("  xskmap[%u] = fd %d (secondary)\n", skey, secondary_fd);
+        bpf_map_update_elem(sec_map_fd, &skey, &sval, 0);
+        printf("  secondary xskmap[%u] = fd %d (map_fd=%d)\n",
+               skey, secondary_fd, sec_map_fd);
     }
 
     /* Prime the per-socket fill rings from DISJOINT halves of the shared UMEM so
@@ -342,7 +367,7 @@ static unsigned long test_phase(const char *label, const char *iface,
     /* Cleanup */
     bpf_map_delete_elem(map_fd, &key);
     if (secondary_xsk)
-        bpf_map_delete_elem(map_fd, &skey);
+        bpf_map_delete_elem(sec_map_fd, &skey);
     if (secondary_xsk)
         xsk_socket__delete(secondary_xsk);
     xsk_socket__delete(xsk);
@@ -448,6 +473,16 @@ int main(int argc, char **argv)
             fprintf(stderr, "secondary interface %s not found\n", secondary_iface);
             return 1;
         }
+        /* #20446: a single (interface, queue) tuple maps to one XSKMAP key, so
+         * binding both owner and secondary to identical (ifindex, queue) would
+         * overwrite the owner's registration. Refuse up front. */
+        if (sec_ifindex == ifindex && secondary_queue == queue) {
+            fprintf(stderr,
+                    "cannot bind owner and secondary sockets to the same "
+                    "(interface=%s, queue=%d): XSKMAP key collision\n",
+                    iface, queue);
+            return 1;
+        }
     }
 
     printf("=== xsk_socket__create_shared test ===\n");
@@ -476,29 +511,31 @@ int main(int argc, char **argv)
                "expecting marker \"%s\")\n", XSK_PROBE_MARKER);
     }
 
-    /* Load XDP program (attaches to the owner interface). Capture prog_fd so we
-     * can (a) attach the same program to a distinct secondary interface and
-     * (b) detach only our own program on exit (#4906 HC-101). */
-    int map_fd;
-    int prog_fd = load_xdp(ifindex, &map_fd);
+    /* Load XDP program for the owner interface. When the secondary is on a
+     * distinct interface, load a separate XDP program + XSKMAP instance for it
+     * (#20446) so matching RX queue IDs (e.g. both queue 0) never collide in a
+     * shared queue-only XSKMAP, while still sharing the single UMEM. */
+    int map_fd = -1;
+    struct bpf_object *owner_obj = NULL;
+    int prog_fd = load_xdp(ifindex, &map_fd, &owner_obj);
     if (prog_fd < 0) {
         xsk_stop_peer_probe_generator(child);
         return 1;
     }
 
-    /* #4906 HC-095: for a secondary on a DIFFERENT interface, that interface
-     * needs the redirect program too, otherwise the secondary socket can never
-     * receive and the test would falsely FAIL. Attach with UPDATE_IF_NOEXIST so
-     * we never clobber an existing program there. */
-    int sec_attached = 0;
+    int sec_map_fd = map_fd;
+    int sec_prog_fd = -1;
+    struct bpf_object *sec_obj = NULL;
     if (sec_ifindex && sec_ifindex != ifindex) {
-        int e = bpf_xdp_attach(sec_ifindex, prog_fd, XDP_FLAGS_UPDATE_IF_NOEXIST, NULL);
-        if (e)
-            fprintf(stderr,
-                    "  secondary iface XDP attach failed/busy (%s); secondary "
-                    "may not receive\n", strerror(-e));
-        else
-            sec_attached = 1;
+        sec_prog_fd = load_xdp(sec_ifindex, &sec_map_fd, &sec_obj);
+        if (sec_prog_fd < 0) {
+            fprintf(stderr, "secondary iface %s XDP load/attach failed\n",
+                    secondary_iface);
+            xsk_stop_peer_probe_generator(child);
+            detach_ours(ifindex, prog_fd, owner_obj,
+                        sec_ifindex, sec_prog_fd, sec_obj);
+            return 1;
+        }
     }
 
     /* Create UMEM */
@@ -510,7 +547,8 @@ int main(int argc, char **argv)
     if (!umem_area) {
         fprintf(stderr, "umem_area alloc failed\n");
         xsk_stop_peer_probe_generator(child);
-        detach_ours(ifindex, sec_ifindex, sec_attached, prog_fd);
+        detach_ours(ifindex, prog_fd, owner_obj,
+                    sec_ifindex, sec_prog_fd, sec_obj);
         return 1;
     }
     struct xsk_ring_prod umem_fill;
@@ -530,7 +568,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "umem create failed\n");
         xsk_stop_peer_probe_generator(child);
         free(umem_area);
-        detach_ours(ifindex, sec_ifindex, sec_attached, prog_fd);
+        detach_ours(ifindex, prog_fd, owner_obj,
+                    sec_ifindex, sec_prog_fd, sec_obj);
         return 1;
     }
     printf("umem created\n");
@@ -538,17 +577,17 @@ int main(int argc, char **argv)
     /* Phase 1: create_shared */
     unsigned long secondary_rx = 0;
     unsigned long rx1 = test_phase("Phase 1: create_shared (initial)",
-        iface, queue, secondary_iface, secondary_queue, map_fd, use_copy,
-        probe_cfg.duration_secs, umem,
+        iface, queue, secondary_iface, secondary_queue, map_fd, sec_map_fd,
+        use_copy, probe_cfg.duration_secs, umem,
         &umem_fill, &umem_comp, umem_area, &secondary_rx);
 
     /* #4906 HC-001: only signal a real child (guarded inside helper on child > 0). */
     xsk_stop_peer_probe_generator(child);
 
-    /* #4906 HC-101 / #6289 M1: detach only our own program, and only if still
-     * ours, on both interfaces we attached to (see detach_ours — the same path
-     * the early umem/alloc-failure exits take). */
-    detach_ours(ifindex, sec_ifindex, sec_attached, prog_fd);
+    /* #4906 HC-101 / #6289 M1 / #20446: detach only our own program(s), and
+     * only if still ours, on both interfaces we attached to. */
+    detach_ours(ifindex, prog_fd, owner_obj,
+                sec_ifindex, sec_prog_fd, sec_obj);
     xsk_umem__delete(umem);
     free(umem_area);
 

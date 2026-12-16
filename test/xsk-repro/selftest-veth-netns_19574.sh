@@ -281,5 +281,51 @@ else
 	printf '%s\n' "$out" | sed 's/^/      /' >&2
 fi
 
+# --- Cell 6 (#20446): two-interface shared-UMEM with EQUAL queue IDs (0 and 0) ---
+run_ip_setup ip -n "$DUT_NS" link add veth-dut2 numrxqueues 1 numtxqueues 1 type veth \
+	peer name veth-peer2 numrxqueues 1 numtxqueues 1 netns "$PEER_NS"
+run_ip_setup ip -n "$DUT_NS" addr add 10.200.196.1/24 dev veth-dut2
+run_ip_setup ip -n "$PEER_NS" addr add 10.200.196.2/24 dev veth-peer2
+run_ip_setup ip -n "$DUT_NS" link set veth-dut2 up
+run_ip_setup ip -n "$PEER_NS" link set veth-peer2 up
+DUT2_MAC=$(ip -n "$DUT_NS" -o link show veth-dut2 | awk '{for(i=1;i<=NF;i++) if($i=="link/ether") print $(i+1)}')
+if [ -z "$DUT2_MAC" ]; then
+	note_fail "could not read MAC of veth-dut2"
+else
+	run_ip_setup ip -n "$PEER_NS" neigh replace 10.200.196.1 lladdr "$DUT2_MAC" dev veth-peer2 nud permanent
+	ip netns exec "$PEER_NS" python3 -c '
+import socket, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+while True:
+    for dst in ("10.200.195.1", "10.200.196.1"):
+        try:
+            s.sendto(b"xsk-test-probe", (dst, 9999))
+        except OSError:
+            pass
+    time.sleep(0.02)
+' &
+	BG_PID=$!
+	out=$(ip netns exec "$DUT_NS" "$HERE/libbpf-xsk-shared-test" veth-dut 0 veth-dut2 0 copy --duration-secs 1 2>&1)
+	rc=$?
+	stop_bg
+	if [ "$rc" -eq 0 ] \
+		&& printf '%s\n' "$out" | grep -qE 'RESULT: PASS[[:space:]]+owner_rx=[1-9][0-9]*[[:space:]]+secondary_rx=[1-9][0-9]*'; then
+		note_pass "C libbpf-xsk-shared-test PASS cross-interface equal queues (0, 0): owner_rx>0 and secondary_rx>0 (#20446)"
+	else
+		note_fail "C libbpf-xsk-shared-test cross-interface equal queues (0, 0) failed (rc=$rc)"
+		printf '%s\n' "$out" | sed 's/^/      /' >&2
+	fi
+
+	# Same interface + same queue must be refused up front as XSKMAP key collision.
+	out=$(ip netns exec "$DUT_NS" "$HERE/libbpf-xsk-shared-test" veth-dut 0 veth-dut 0 copy --duration-secs 1 2>&1)
+	rc=$?
+	if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q 'XSKMAP key collision'; then
+		note_pass "C libbpf-xsk-shared-test refuses same-interface same-queue XSKMAP key collision (#20446)"
+	else
+		note_fail "C libbpf-xsk-shared-test did not refuse same-interface same-queue (rc=$rc)"
+		printf '%s\n' "$out" | sed 's/^/      /' >&2
+	fi
+fi
+
 echo "xsk-repro veth netns gate: $pass passed, $fail failed"
 [ "$fail" -eq 0 ] && [ "$pass" -gt 0 ]
