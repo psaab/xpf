@@ -124,6 +124,18 @@ DURATION=${MOUSE_LATENCY_DURATION:-60} # per-rep probe seconds
 WALL_CAP=$((6*3600)) # seconds, plan §4.7
 
 mkdir -p "$OUT_ROOT"
+# #20216: reset any stale matrix artifacts when reusing an existing OUT_ROOT
+# (such as the documented fixed /tmp/xpf-100e100m-* roots) and stamp every
+# rep + run-manifest.json with this invocation's unique RUN_ID so stale reps
+# or cells from a prior run can never leak into summary.json.
+MATRIX_RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+RUN_MANIFEST="${OUT_ROOT}/run-manifest.json"
+rm -rf "${OUT_ROOT:?}"/cell_N* "${OUT_ROOT}/preflight" "${OUT_ROOT}/summary.json" "$RUN_MANIFEST"
+python3 - "$RUN_MANIFEST" "$MATRIX_RUN_ID" <<'PY'
+import json, sys
+with open(sys.argv[1], "w") as f:
+    json.dump({"run_id": sys.argv[2], "cells": {}}, f, indent=2)
+PY
 
 # Prioritized cell order: gate cells first, then remaining M=10 cells,
 # then everything else.
@@ -267,10 +279,26 @@ run_cell() {
             WALL_CAP_HIT=1
             return 0
         fi
-        local rep_dir="${cell_dir}/rep_$(printf '%02d' $total)"
+        local rep_name="rep_$(printf '%02d' $total)"
+        local rep_dir="${cell_dir}/${rep_name}"
         mkdir -p "$rep_dir"
+        printf '%s\n' "$MATRIX_RUN_ID" > "${rep_dir}/.matrix-run-id"
         echo "  cell N=$N M=$M rep=$total ..."
         "${SCRIPT_DIR}/test-mouse-latency.sh" "$N" "$M" "$DURATION" "$rep_dir" || true
+        # Re-stamp after test-mouse-latency.sh (which cleans its rep_dir) and
+        # register this exact rep in run-manifest.json for the aggregator.
+        printf '%s\n' "$MATRIX_RUN_ID" > "${rep_dir}/.matrix-run-id"
+        python3 - "$RUN_MANIFEST" "cell_N${N}_M${M}" "$rep_name" <<'PY'
+import json, sys
+path, cell, rep = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(path) as f:
+    data = json.load(f)
+reps = data.setdefault("cells", {}).setdefault(cell, [])
+if rep not in reps:
+    reps.append(rep)
+with open(path, "w") as f:
+    json.dump(data, f, indent=2)
+PY
         if rep_is_valid "$rep_dir"; then
             valid=$((valid + 1))
         fi
@@ -292,6 +320,7 @@ done
 echo "Matrix complete; running aggregator..."
 python3 "${SCRIPT_DIR}/mouse_latency_aggregate.py" \
     --root "$OUT_ROOT" \
+    --run-manifest "$RUN_MANIFEST" \
     --out "${OUT_ROOT}/summary.json" \
     --gate-elephants "${MOUSE_LATENCY_GATE_ELEPHANTS:-128}" \
     --gate-mice "${MOUSE_LATENCY_GATE_MICE:-10}" \

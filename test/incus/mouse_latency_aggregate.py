@@ -163,15 +163,43 @@ def has_invalid_marker(rep_dir: str) -> bool:
     return False
 
 
-def load_cell_reps(cell_dir: str) -> List[dict]:
-    """Load all rep_*/probe.json, applying orchestrator INVALID markers."""
+def _read_rep_run_id(rep_dir: str) -> Optional[str]:
+    """Return the invocation run_id stamped in `.matrix-run-id`, or None."""
+    stamp_path = os.path.join(rep_dir, ".matrix-run-id")
+    if not os.path.isfile(stamp_path):
+        return None
+    try:
+        with open(stamp_path) as f:
+            val = f.read().strip()
+    except OSError:
+        return None
+    return val or None
+
+
+def load_cell_reps(
+    cell_dir: str,
+    *,
+    allowed_reps: Optional[List[str]] = None,
+    expected_run_id: Optional[str] = None,
+) -> List[dict]:
+    """Load rep_*/probe.json, applying orchestrator INVALID markers and run-id scope (#20216)."""
     if not os.path.isdir(cell_dir):
         return []
+    if allowed_reps is not None:
+        entries = sorted(e for e in allowed_reps if e.startswith("rep_"))
+    else:
+        entries = [e for e in sorted(os.listdir(cell_dir)) if e.startswith("rep_")]
     reps: List[dict] = []
-    for entry in sorted(os.listdir(cell_dir)):
-        if not entry.startswith("rep_"):
-            continue
+    for entry in entries:
         rep_dir = os.path.join(cell_dir, entry)
+        if not os.path.isdir(rep_dir):
+            reps.append({
+                "validity": {"ok": False, "reasons": ["missing-rep-dir"]},
+                "rtt_us": {},
+                "totals": {},
+            })
+            continue
+        rep_run_id = _read_rep_run_id(rep_dir)
         probe_path = os.path.join(rep_dir, "probe.json")
         # Always collect orchestrator INVALID-* marker reasons first,
         # regardless of probe.json availability (R2 HIGH 1 partial).
@@ -180,24 +208,34 @@ def load_cell_reps(cell_dir: str) -> List[dict]:
             for m in os.listdir(rep_dir)
             if m.startswith("INVALID-")
         )
+        if expected_run_id is not None and rep_run_id != expected_run_id:
+            marker_reasons.append(
+                f"mixed-run-id: expected={expected_run_id} got={rep_run_id or '<none>'}"
+            )
         if not os.path.isfile(probe_path):
             reasons = ["no-probe-json"] + marker_reasons
-            reps.append({
+            rep_obj: dict = {
                 "validity": {"ok": False, "reasons": reasons},
                 "rtt_us": {},
                 "totals": {},
-            })
+            }
+            if rep_run_id is not None:
+                rep_obj["_matrix_run_id"] = rep_run_id
+            reps.append(rep_obj)
             continue
         with open(probe_path) as f:
             try:
                 rep = json.load(f)
             except json.JSONDecodeError:
                 reasons = ["bad-json"] + marker_reasons
-                reps.append({
+                rep_obj = {
                     "validity": {"ok": False, "reasons": reasons},
                     "rtt_us": {},
                     "totals": {},
-                })
+                }
+                if rep_run_id is not None:
+                    rep_obj["_matrix_run_id"] = rep_run_id
+                reps.append(rep_obj)
                 continue
         manifest_path = os.path.join(rep_dir, "manifest.json")
         if os.path.isfile(manifest_path):
@@ -206,6 +244,8 @@ def load_cell_reps(cell_dir: str) -> List[dict]:
                     rep["manifest"] = json.load(f)
             except json.JSONDecodeError:
                 pass
+        if rep_run_id is not None:
+            rep["_matrix_run_id"] = rep_run_id
         if marker_reasons:
             v = rep.setdefault("validity", {"ok": False, "reasons": []})
             v["ok"] = False
@@ -296,6 +336,12 @@ def summarize_cell(reps: List[dict], representative_percentile: str = "p99") -> 
     }
     if representative_percentile != "p99":
         summary[f"iqr_{representative_percentile}_across_reps"] = None
+    run_ids = sorted({r.get("_matrix_run_id") for r in reps if "_matrix_run_id" in r})
+    has_unstamped = any("_matrix_run_id" not in r for r in reps)
+    if len(run_ids) > 1 or (len(run_ids) >= 1 and has_unstamped):
+        summary["run_ids"] = run_ids + (["<unstamped>"] if has_unstamped else [])
+        summary["status"] = "INCONSISTENT-RUN-IDS"
+        return summary
     target_pairs = _unique_target_pairs(valid)
     if len(target_pairs) == 1:
         # #8259: the gate needs to know where the two flows terminated.
@@ -525,22 +571,79 @@ def decide(
     return verdict
 
 
-def discover_cells(root: str) -> Dict[CellKey, List[dict]]:
-    """Find all cell_N{n}_M{m}/ directories under root and load reps."""
+def _parse_cell_dirname(entry: str) -> Optional[CellKey]:
+    if not entry.startswith("cell_N"):
+        return None
+    try:
+        _, rest = entry.split("cell_N", 1)
+        n_str, m_part = rest.split("_M", 1)
+        return (int(n_str), int(m_part))
+    except (ValueError, IndexError):
+        return None
+
+
+def detect_mixed_run_ids(cells: Dict[CellKey, List[dict]]) -> Optional[str]:
+    """Return an error message if reps across cells carry conflicting `.matrix-run-id` stamps."""
+    stamped: set[str] = set()
+    unstamped = False
+    for reps in cells.values():
+        for r in reps:
+            rid = r.get("_matrix_run_id")
+            if rid:
+                stamped.add(rid)
+            else:
+                unstamped = True
+    if len(stamped) > 1 or (len(stamped) >= 1 and unstamped):
+        found = sorted(stamped) + (["<unstamped>"] if unstamped else [])
+        return (
+            f"mixed-run-ids across matrix artifacts ({found}); refusing to "
+            "aggregate reps from multiple invocations into one verdict"
+        )
+    return None
+
+
+def discover_cells(
+    root: str,
+    *,
+    run_manifest_path: Optional[str] = None,
+) -> Dict[CellKey, List[dict]]:
+    """Find cell_N{n}_M{m}/ directories under root and load reps.
+
+    When `run_manifest_path` is provided — or `<root>/run-manifest.json`
+    exists — load ONLY the manifest-listed cells and reps and verify each
+    rep's `.matrix-run-id` against the manifest's `run_id` (#20216).
+    """
     if not os.path.isdir(root):
         return {}
-    out: Dict[CellKey, List[dict]] = {}
+    manifest_file = run_manifest_path
+    if manifest_file is None:
+        candidate = os.path.join(root, "run-manifest.json")
+        if os.path.isfile(candidate):
+            manifest_file = candidate
+    if manifest_file is not None:
+        with open(manifest_file) as f:
+            manifest = json.load(f)
+        run_id = manifest.get("run_id")
+        cells_map = manifest.get("cells") or {}
+        out: Dict[CellKey, List[dict]] = {}
+        for entry in sorted(cells_map.keys()):
+            key = _parse_cell_dirname(entry)
+            if key is None:
+                continue
+            allowed = list(cells_map[entry] or [])
+            out[key] = load_cell_reps(
+                os.path.join(root, entry),
+                allowed_reps=allowed,
+                expected_run_id=run_id,
+            )
+        return out
+
+    out = {}
     for entry in sorted(os.listdir(root)):
-        if not entry.startswith("cell_N"):
+        key = _parse_cell_dirname(entry)
+        if key is None:
             continue
-        try:
-            _, rest = entry.split("cell_N", 1)
-            n_str, m_part = rest.split("_M", 1)
-            n = int(n_str)
-            m = int(m_part)
-        except (ValueError, IndexError):
-            continue
-        out[(n, m)] = load_cell_reps(os.path.join(root, entry))
+        out[key] = load_cell_reps(os.path.join(root, entry))
     return out
 
 
@@ -598,6 +701,11 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--root", required=True)
     p.add_argument("--out", required=True)
+    p.add_argument(
+        "--run-manifest",
+        default=None,
+        help="Optional run-manifest.json restricting aggregation to one invocation's cells/reps (#20216).",
+    )
     p.add_argument("--gate-elephants", type=int, default=128)
     p.add_argument("--gate-mice", type=int, default=10)
     p.add_argument("--threshold-ratio", type=float, default=2.0)
@@ -608,19 +716,26 @@ def main() -> int:
     )
     args = p.parse_args()
 
-    cells = discover_cells(args.root)
+    cells = discover_cells(args.root, run_manifest_path=args.run_manifest)
     representative_percentile = GATE_PERCENTILE_TO_RTT_KEY[args.gate_percentile]
     summaries = {
         key: summarize_cell(reps, representative_percentile=representative_percentile)
         for key, reps in cells.items()
     }
-    verdict = decide(
-        summaries,
-        gate_elephants=args.gate_elephants,
-        gate_mice=args.gate_mice,
-        threshold_ratio=args.threshold_ratio,
-        gate_percentile=args.gate_percentile,
-    )
+    mixed_err = detect_mixed_run_ids(cells)
+    if mixed_err is not None:
+        verdict = {
+            "verdict": "INSUFFICIENT-DATA",
+            "reason": mixed_err,
+        }
+    else:
+        verdict = decide(
+            summaries,
+            gate_elephants=args.gate_elephants,
+            gate_mice=args.gate_mice,
+            threshold_ratio=args.threshold_ratio,
+            gate_percentile=args.gate_percentile,
+        )
 
     with open(args.out, "w") as f:
         json.dump(

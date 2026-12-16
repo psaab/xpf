@@ -773,5 +773,101 @@ class RightCensoringAggregateTests(unittest.TestCase):
         self.assertEqual(m["totals"]["errors"], 300)
 
 
+class RunIsolationAndManifestTests20216(unittest.TestCase):
+    """#20216: rerun into an occupied out_root must never mix stale reps."""
+
+    def _write_rep(self, cell_dir: str, rep_name: str, p99: int, run_id: str | None = None) -> None:
+        rep_dir = os.path.join(cell_dir, rep_name)
+        os.makedirs(rep_dir, exist_ok=True)
+        probe = {
+            "validity": {"ok": True, "reasons": []},
+            "rtt_us": {"p50": p99 // 2, "p95": p99, "p99": p99, "p999": p99 * 2},
+            "totals": {"attempted": 10000, "completed": 10000, "errors": 0, "error_rate": 0.0, "achieved_rps_total": 1000.0},
+        }
+        with open(os.path.join(rep_dir, "probe.json"), "w") as f:
+            json.dump(probe, f)
+        if run_id is not None:
+            with open(os.path.join(rep_dir, ".matrix-run-id"), "w") as f:
+                f.write(run_id + "\n")
+
+    def test_manifest_excludes_stale_higher_index_reps_and_stale_cells(self) -> None:
+        import subprocess
+        import sys
+        agg_script = os.path.join(os.path.dirname(__file__), "mouse_latency_aggregate.py")
+
+        with tempfile.TemporaryDirectory(prefix="mouse-matrix-iso-") as root:
+            # Simulate leftover reps 10..14 from a previous 15-rep run with huge p99
+            for cell_name, new_p99 in [("cell_N0_M10", 400), ("cell_N128_M10", 500)]:
+                cdir = os.path.join(root, cell_name)
+                for idx in range(10):
+                    self._write_rep(cdir, f"rep_{idx:02d}", new_p99, run_id="run-new")
+                for idx in range(10, 15):
+                    self._write_rep(cdir, f"rep_{idx:02d}", 999999, run_id="run-old")
+            # Leftover cell from a previous run
+            stale_cell = os.path.join(root, "cell_N8_M10")
+            for idx in range(10):
+                self._write_rep(stale_cell, f"rep_{idx:02d}", 888888, run_id="run-old")
+
+            manifest = {
+                "run_id": "run-new",
+                "cells": {
+                    "cell_N0_M10": [f"rep_{i:02d}" for i in range(10)],
+                    "cell_N128_M10": [f"rep_{i:02d}" for i in range(10)],
+                },
+            }
+            manifest_path = os.path.join(root, "run-manifest.json")
+            with open(manifest_path, "w") as f:
+                json.dump(manifest, f)
+
+            out_json = os.path.join(root, "summary.json")
+            proc = subprocess.run(
+                [sys.executable, agg_script, "--root", root, "--run-manifest", manifest_path, "--out", out_json],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
+            with open(out_json) as f:
+                data = json.load(f)
+            self.assertEqual(data["verdict"]["verdict"], "PASS")
+            self.assertEqual(set(data["summaries"].keys()), {"N0_M10", "N128_M10"})
+            self.assertEqual(data["summaries"]["N128_M10"]["n_reps_total"], 10)
+            self.assertEqual(data["summaries"]["N128_M10"]["n_reps_valid"], 10)
+            self.assertEqual(data["summaries"]["N128_M10"]["median_rep"]["p99_us"], 500)
+
+    def test_mixed_run_ids_without_manifest_fail_closed_insufficient_data(self) -> None:
+        import subprocess
+        import sys
+        agg_script = os.path.join(os.path.dirname(__file__), "mouse_latency_aggregate.py")
+
+        with tempfile.TemporaryDirectory(prefix="mouse-matrix-mixed-") as root:
+            for cell_name, p99 in [("cell_N0_M10", 400), ("cell_N128_M10", 500)]:
+                cdir = os.path.join(root, cell_name)
+                for idx in range(10):
+                    self._write_rep(cdir, f"rep_{idx:02d}", p99, run_id="run-new")
+            # Contaminate one higher-index rep from an older invocation
+            self._write_rep(os.path.join(root, "cell_N128_M10"), "rep_10", 500, run_id="run-old")
+
+            out_json = os.path.join(root, "summary.json")
+            proc = subprocess.run(
+                [sys.executable, agg_script, "--root", root, "--out", out_json],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 2, f"expected exit 2 on mixed runs, got {proc.returncode}")
+            with open(out_json) as f:
+                data = json.load(f)
+            self.assertEqual(data["verdict"]["verdict"], "INSUFFICIENT-DATA")
+            self.assertIn("mixed-run-ids", data["verdict"]["reason"])
+
+    def test_matrix_script_resets_out_root_and_writes_run_manifest(self) -> None:
+        with open(os.path.join(os.path.dirname(__file__), "test-mouse-latency-matrix.sh")) as f:
+            matrix_src = f.read()
+        self.assertIn('rm -rf "${OUT_ROOT:?}"/cell_N*', matrix_src)
+        self.assertIn(".matrix-run-id", matrix_src)
+        self.assertIn('--run-manifest "$RUN_MANIFEST"', matrix_src)
+
+
 if __name__ == "__main__":
     unittest.main()
