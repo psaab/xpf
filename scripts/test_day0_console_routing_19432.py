@@ -132,6 +132,58 @@ def check_unit_channel_contract(unit_text: str) -> list[str]:
     return problems
 
 
+_UNIT_BASENAME = "xpf-day0-config.service"
+_DEBIAN_BUILD_DIRS = frozenset({"xpf", "xpf-appliance", "tmp", ".debhelper"})
+
+
+def find_day0_unit_sources(root: Path) -> list[str]:
+    """Return non-ignored source paths named xpf-day0-config.service (#20573).
+
+    In a git checkout, consult `git ls-files --cached --others --exclude-standard`
+    so debhelper build outputs ignored by `debian/.gitignore` (such as
+    `debian/xpf/usr/lib/systemd/system/xpf-day0-config.service` left behind by
+    `make deb`) do not trigger false duplicate-unit failures, while both
+    tracked and newly added non-ignored duplicates are still caught.
+    Falls back to a build-tree-filtered filesystem walk outside git.
+    """
+    tops = ("scripts", "debian", "etc")
+    existing = [top for top in tops if (root / top).is_dir()]
+    if not existing:
+        return []
+    probe = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        check=False,
+    )
+    if probe.returncode == 0 and probe.stdout.strip() == "true":
+        res = subprocess.run(
+            [
+                "git", "-C", str(root), "ls-files", "-z",
+                "--cached", "--others", "--exclude-standard",
+                "--", *existing,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True,
+        )
+        paths = [
+            p for p in res.stdout.decode("utf-8", errors="surrogateescape").split("\0")
+            if p and Path(p).name == _UNIT_BASENAME
+        ]
+        return sorted(set(paths))
+
+    found: list[str] = []
+    for top in existing:
+        for p in (root / top).rglob(_UNIT_BASENAME):
+            rel = p.relative_to(root)
+            if rel.parts[0] == "debian" and len(rel.parts) > 1 and rel.parts[1] in _DEBIAN_BUILD_DIRS:
+                continue
+            found.append(str(rel))
+    return sorted(found)
+
+
 def _write_exec(path: Path, content: str) -> None:
     path.write_text(content, encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
@@ -170,13 +222,9 @@ class Day0ConsoleRoutingTests(unittest.TestCase):
         self.assertEqual(len(problems), 2, problems)
 
     def test_deb_and_bake_install_this_exact_single_unit(self):
-        # No duplicate unit file anywhere in packaging or scripts.
-        found = sorted(
-            str(p.relative_to(_ROOT))
-            for top in ("scripts", "debian", "etc")
-            if (_ROOT / top).is_dir()
-            for p in (_ROOT / top).rglob("xpf-day0-config.service")
-        )
+        # No duplicate unit file anywhere in tracked/non-ignored packaging or
+        # scripts (#20573: ignore retained debhelper build trees under debian/).
+        found = find_day0_unit_sources(_ROOT)
         self.assertEqual(found, ["scripts/image/xpf-day0-config.service"])
 
         rules = _RULES.read_text(encoding="utf-8")
@@ -194,6 +242,53 @@ class Day0ConsoleRoutingTests(unittest.TestCase):
         bake = _BAKE.read_text(encoding="utf-8")
         self.assertNotIn("xpf-day0-config.service:/", bake)
         self.assertIn("apt-get install", bake)
+
+    def test_unit_census_ignores_debian_build_tree_but_catches_duplicates(self):
+        """Regression for #20573: make deb leaves debian/xpf/ in place."""
+        with tempfile.TemporaryDirectory(prefix="xpf-day0-20573.") as td:
+            root = Path(td)
+            src = root / "scripts" / "image" / _UNIT_BASENAME
+            src.parent.mkdir(parents=True)
+            src.write_text("[Unit]\n", encoding="utf-8")
+            (root / "debian").mkdir()
+            (root / "debian" / ".gitignore").write_text(
+                (_ROOT / "debian" / ".gitignore").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            # Retained dpkg-buildpackage tree from `make deb`.
+            built = root / "debian" / "xpf" / "usr" / "lib" / "systemd" / "system" / _UNIT_BASENAME
+            built.parent.mkdir(parents=True)
+            built.write_text("[Unit]\n", encoding="utf-8")
+
+            # Fallback (non-git) walk ignores debian/xpf/ and passes.
+            self.assertEqual(
+                find_day0_unit_sources(root),
+                ["scripts/image/xpf-day0-config.service"],
+            )
+
+            # Real git worktree respecting debian/.gitignore ignores debian/xpf/.
+            subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
+            subprocess.run(
+                ["git", "-C", str(root), "add",
+                 "scripts/image/xpf-day0-config.service", "debian/.gitignore"],
+                check=True,
+            )
+            self.assertEqual(
+                find_day0_unit_sources(root),
+                ["scripts/image/xpf-day0-config.service"],
+            )
+
+            # A genuine duplicate source unit must still be caught.
+            dup = root / "etc" / "systemd" / "system" / _UNIT_BASENAME
+            dup.parent.mkdir(parents=True)
+            dup.write_text("[Unit]\n", encoding="utf-8")
+            self.assertEqual(
+                find_day0_unit_sources(root),
+                [
+                    "etc/systemd/system/xpf-day0-config.service",
+                    "scripts/image/xpf-day0-config.service",
+                ],
+            )
 
     def test_validate_scenario_qemu_and_journal_consumers(self):
         src = _VALIDATE.read_text(encoding="utf-8")
