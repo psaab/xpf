@@ -1394,12 +1394,13 @@ func (vi *vrrpInstance) resignForShutdown() {
 func (vi *vrrpInstance) stop() {
 	close(vi.stopCh)
 
-	// Close descriptors to unblock receiver syscalls, but keep the pointer/fd
-	// fields stable for the retired instance's lifetime. The receiver goroutines
-	// are not separately joined; clearing these fields would race receiver()'s
-	// vi.conn and receiverAfPacket()'s vi.afPacketFD reads.
-	vi.closeSocketDescriptors()
+	// #20237: wait for run() to finish (including a MASTER's VIP removal and
+	// RFC 5798 priority-0 resignation burst) BEFORE closing descriptors so
+	// graceful stop transmits priority-0 adverts on open sockets. Then close
+	// descriptors to unblock receiver syscalls while keeping pointer/fd fields
+	// stable for receiver goroutines that are not separately joined.
 	<-vi.stopped
+	vi.closeSocketDescriptors()
 	// #6177: the run loop has exited. Anything armed after its final release
 	// (or armed against an instance that was never MASTER) will never be
 	// reported by the loop, so report it here rather than leaving the caller's
