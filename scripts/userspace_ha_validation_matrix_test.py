@@ -916,6 +916,83 @@ class UserspaceHANeighborNoPermanentArpTests(unittest.TestCase):
             "scripts/userspace-ha-validation.sh must not contain neighbor mutation or nud permanent",
         )
 
+    def test_validate_cell_enforces_floor_after_marginal_retry_20401(self) -> None:
+        src = VALIDATOR.read_text(encoding="utf-8")
+        # Extract validate_threshold and validate_cell verbatim from the validator.
+        fn_blocks = []
+        for fn_name in ("validate_threshold", "validate_cell"):
+            m = re.search(rf"^{fn_name}\(\) \{{.*?\n\}}", src, re.M | re.S)
+            self.assertIsNotNone(m, f"{fn_name} not found in {VALIDATOR}")
+            fn_blocks.append(m.group(0))
+        funcs = "\n\n".join(fn_blocks)
+
+        def run_sequence(seq: list[float], minimum: float = 18.0) -> tuple[subprocess.CompletedProcess[str], int]:
+            with tempfile.TemporaryDirectory() as tmp:
+                seq_file = Path(tmp) / "seq.txt"
+                idx_file = Path(tmp) / "idx.txt"
+                summary = Path(tmp) / "summary.txt"
+                seq_file.write_text("\n".join(f"{v:.3f}" for v in seq) + "\n", encoding="utf-8")
+                idx_file.write_text("0\n", encoding="utf-8")
+                harness = textwrap.dedent(
+                    f"""\
+                    set -euo pipefail
+                    RUNS=1
+                    MARGINAL_GBPS_EPSILON=0.25
+                    summary_file={shlex.quote(str(summary))}
+                    : > "$summary_file"
+                    info() {{ :; }}
+                    die() {{ echo "$*" >&2; exit 1; }}
+                    run_iperf_json() {{
+                        local n
+                        n=$(cat {shlex.quote(str(idx_file))})
+                        n=$((n + 1))
+                        echo "$n" > {shlex.quote(str(idx_file))}
+                    }}
+                    iperf_metrics() {{
+                        local n val
+                        n=$(cat {shlex.quote(str(idx_file))})
+                        val=$(sed -n "${{n}}p" {shlex.quote(str(seq_file))})
+                        echo "$val"
+                    }}
+                    parse_gbps() {{ echo "$1"; }}
+                    format_metrics_line() {{ echo "avg=$1"; }}
+                    validate_sustained_iperf() {{ :; }}
+                    {funcs}
+                    validate_cell "ipv4-push" "192.0.2.1" "4" "push" "{minimum}" "5201"
+                    """
+                )
+                res = subprocess.run(
+                    ["bash", "-c", harness],
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    check=False,
+                )
+                attempts = int(idx_file.read_text(encoding="utf-8").strip())
+                return res, attempts
+
+        # 17.9 twice against 18.0 floor must FAIL after 2 attempts (#20401).
+        res_fail2, att_fail2 = run_sequence([17.9, 17.9])
+        self.assertNotEqual(res_fail2.returncode, 0, "two marginal 17.9 Gbps attempts must fail")
+        self.assertEqual(att_fail2, 2)
+        self.assertIn("below threshold: 17.900 < 18.000 Gbps", res_fail2.stderr)
+
+        # 17.9 then 18.0 passes on the permitted retry.
+        res_ok2, att_ok2 = run_sequence([17.9, 18.0])
+        self.assertEqual(res_ok2.returncode, 0, res_ok2.stderr)
+        self.assertEqual(att_ok2, 2)
+
+        # 17.7 (below 18.0 - 0.25) fails immediately on attempt 1 with no retry.
+        res_fail1, att_fail1 = run_sequence([17.7, 18.5])
+        self.assertNotEqual(res_fail1.returncode, 0)
+        self.assertEqual(att_fail1, 1)
+        self.assertIn("below threshold: 17.700 < 18.000 Gbps", res_fail1.stderr)
+
+        # 18.0 passes immediately on attempt 1.
+        res_ok1, att_ok1 = run_sequence([18.0])
+        self.assertEqual(res_ok1.returncode, 0, res_ok1.stderr)
+        self.assertEqual(att_ok1, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

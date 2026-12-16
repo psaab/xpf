@@ -1005,7 +1005,10 @@ PY
 					attempt=2
 					continue
 				fi
-				break
+				# #20401: enforce the actual minimum after the single marginal retry;
+				# a second below-threshold result must fail rather than silently pass
+				# at MIN_GBPS - MARGINAL_GBPS_EPSILON.
+				validate_threshold "$gbps" "$min_gbps" "$label" "$i"
 			fi
 			printf '%s run %s: %s Gbps %s\n' "$label" "$i" "$gbps" "$metrics_line" | tee -a "$summary_file"
 			validate_threshold "$gbps" "$min_gbps" "$label" "$i"
