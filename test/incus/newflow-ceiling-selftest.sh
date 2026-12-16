@@ -505,6 +505,17 @@ for flag in --src-bind --target-ip; do
 	fi
 done
 
+# #20508: harness must verify generator.json accounting identity
+# (`attempted == established + refused + timed_out + other_errors`) and report
+# a distinct accounting-identity refusal message.
+if grep -q 'generator accounting mismatch' "$HARNESS" \
+	&& grep -q 'generator report failed accounting identity' "$HARNESS"; then
+	pass=$((pass + 1))
+	printf 'ok   %-32s -> harness enforces generator.json accounting identity with distinct refusal\n' HARNESS_ACCOUNTING_IDENTITY
+else
+	fail=$((fail + 1))
+	printf 'FAIL %-32s -> harness missing generator.json accounting identity check or distinct refusal message\n' HARNESS_ACCOUNTING_IDENTITY
+fi
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [[ "$fail" -eq 0 ]]

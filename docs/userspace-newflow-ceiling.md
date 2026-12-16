@@ -540,9 +540,9 @@ Per cell, under `artifacts/newflow-ceiling/<UTC>/rate-<N>/`:
 6. `accept_ratio >= 0.95` against the REQUESTED rate (not the achieved one —
    achieved/achieved is ~1 by construction and gates nothing).
 7. `generator.json` accounts for every attempt:
-   `attempted == established + refused + timed_out + other_errors`. Check this
-   BY HAND — the harness does not assert it, it reads only
-   `established_per_sec`.
+   `attempted == established + refused + timed_out + other_errors`.
+   `newflow-ceiling-harness.sh` asserts this identity alongside
+   `established_per_sec > 0` and refuses any cell whose report disagrees.
 
 **The ceiling** is the highest cell that came back `VALID` and unsaturated,
 followed by a higher cell that came back `VALID` and saturated. A sweep with

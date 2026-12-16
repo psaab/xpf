@@ -84,15 +84,11 @@ struct SinkConfig {
     close: CloseMode,
 }
 
-/// Cumulative outcome counters. Every attempt lands in exactly one bucket, so
+/// Cumulative outcome counters. Every attempt passes through `execute_attempt`
+/// and lands in exactly one bucket, so
 /// `attempted == established + refused + timed_out + other_errors` holds by
-/// construction here.
-///
-/// NOTHING CHECKS IT. An earlier version of this comment said "the harness
-/// asserts that identity"; the harness never reads `attempted` at all — it
-/// reads only `established_per_sec`, as a liveness check. The identity is a
-/// property of this file, not a verified cross-check, and saying otherwise
-/// invited a reader to trust a gate that does not exist.
+/// construction and is also verified by `newflow-ceiling-harness.sh` when
+/// validating `generator.json` (#20508).
 #[derive(Default)]
 struct Counters {
     attempted: AtomicU64,
@@ -300,6 +296,28 @@ fn classify(err: &std::io::Error, c: &Counters) {
         }
     }
 }
+
+/// Execute one connection attempt and bucket its outcome (#20508).
+/// Both `run_client` and unit tests drive this function so any mutation that
+/// drops `classify` or skips an outcome counter fails `report_accounts_for_every_attempt`.
+fn execute_attempt<F>(counters: &Counters, close: CloseMode, connect_fn: F)
+where
+    F: FnOnce() -> std::io::Result<TcpStream>,
+{
+    counters.attempted.fetch_add(1, Ordering::Relaxed);
+    match connect_fn() {
+        Ok(stream) => {
+            counters.established.fetch_add(1, Ordering::Relaxed);
+            if close == CloseMode::Rst {
+                set_linger_zero(stream.as_raw_fd());
+            } else {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+            drop(stream);
+        }
+        Err(e) => classify(&e, counters),
+    }
+}
 fn connect_tcp(
     target: SocketAddr,
     source: Option<IpAddr>,
@@ -359,19 +377,9 @@ fn run_client(cfg: ClientConfig) -> i32 {
                 }
                 let port = dst_port_for(cfg.dst_port_low, cfg.dst_port_high, idx, n);
                 let addr = SocketAddr::new(cfg.target, port);
-                counters.attempted.fetch_add(1, Ordering::Relaxed);
-                match connect_tcp(addr, cfg.source_bind, cfg.connect_timeout) {
-                    Ok(stream) => {
-                        counters.established.fetch_add(1, Ordering::Relaxed);
-                        if cfg.close == CloseMode::Rst {
-                            set_linger_zero(stream.as_raw_fd());
-                        } else {
-                            let _ = stream.shutdown(Shutdown::Both);
-                        }
-                        drop(stream);
-                    }
-                    Err(e) => classify(&e, &counters),
-                }
+                execute_attempt(&counters, cfg.close, || {
+                    connect_tcp(addr, cfg.source_bind, cfg.connect_timeout)
+                });
                 n = n.wrapping_add(1);
             }
         }));
@@ -679,20 +687,32 @@ mod tests {
 
     #[test]
     fn report_accounts_for_every_attempt() {
-        // The harness checks this identity: an attempt that fell into no
-        // bucket would let a failing run look partly successful.
+        // Drive the real production attempt + classification path across all
+        // four outcome buckets (#20508). Skipping `classify` or omitting any
+        // outcome increment fails both this unit test and the harness check on
+        // `generator.json`.
         let c = Counters::default();
-        c.attempted.store(100, Ordering::Relaxed);
-        c.established.store(70, Ordering::Relaxed);
-        c.refused.store(20, Ordering::Relaxed);
-        c.timed_out.store(7, Ordering::Relaxed);
-        c.other_errors.store(3, Ordering::Relaxed);
-        let out = render_report(&c, Duration::from_secs(10), 10, 4, CloseMode::Rst);
-        assert!(out.contains("\"schema\":\"newflow-gen/v1\""));
-        assert!(out.contains("\"attempted\":100"));
-        assert!(out.contains("\"established\":70"));
-        assert!(out.contains("\"established_per_sec\":7.0"));
-        assert!(out.contains("\"close\":\"rst\""));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = thread::spawn(move || listener.accept().unwrap());
+
+        execute_attempt(&c, CloseMode::Rst, || TcpStream::connect(addr));
+        let _ = acceptor.join().unwrap();
+        execute_attempt(&c, CloseMode::Rst, || {
+            Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+        });
+        execute_attempt(&c, CloseMode::Rst, || {
+            Err(std::io::Error::from(std::io::ErrorKind::TimedOut))
+        });
+        execute_attempt(&c, CloseMode::Rst, || {
+            Err(std::io::Error::new(std::io::ErrorKind::Other, "synthetic"))
+        });
+
+        assert_eq!(c.attempted.load(Ordering::Relaxed), 4);
+        assert_eq!(c.established.load(Ordering::Relaxed), 1);
+        assert_eq!(c.refused.load(Ordering::Relaxed), 1);
+        assert_eq!(c.timed_out.load(Ordering::Relaxed), 1);
+        assert_eq!(c.other_errors.load(Ordering::Relaxed), 1);
         assert_eq!(
             c.established.load(Ordering::Relaxed)
                 + c.refused.load(Ordering::Relaxed)
@@ -700,6 +720,16 @@ mod tests {
                 + c.other_errors.load(Ordering::Relaxed),
             c.attempted.load(Ordering::Relaxed)
         );
+
+        let out = render_report(&c, Duration::from_secs(10), 10, 4, CloseMode::Rst);
+        assert!(out.contains("\"schema\":\"newflow-gen/v1\""));
+        assert!(out.contains("\"attempted\":4"));
+        assert!(out.contains("\"established\":1"));
+        assert!(out.contains("\"refused\":1"));
+        assert!(out.contains("\"timed_out\":1"));
+        assert!(out.contains("\"other_errors\":1"));
+        assert!(out.contains("\"established_per_sec\":0.1"));
+        assert!(out.contains("\"close\":\"rst\""));
     }
 
     #[test]

@@ -307,15 +307,30 @@ PY
     # different question — "did the generator run at all" — and must never
     # degrade to 0, because a silent 0 would disable the underdrive gate from
     # the other side.
-    # Parse the generator report for both liveness (`established_per_sec > 0`)
-    # and the generator's own traffic interval (`offer_elapsed_s` / `elapsed_s`),
+    # Parse the generator report for liveness (`established_per_sec > 0`),
+    # accounting identity (`attempted == sum(outcome buckets)`, #20508), and
+    # the generator's own traffic interval (`offer_elapsed_s` / `elapsed_s`),
     # excluding outer `incus exec` / `incus list` / startup overhead (#20213).
-    if ! gen_elapsed_s="$(python3 -c '
+    gen_rc=0
+    gen_elapsed_s="$(python3 -c '
 import json, sys
 d = json.load(open(sys.argv[1]))
 v = float(d["established_per_sec"])
 if v <= 0:
     raise SystemExit("generator established no connections")
+attempted = int(d["attempted"])
+outcomes = (
+    int(d["established"])
+    + int(d["refused"])
+    + int(d["timed_out"])
+    + int(d["other_errors"])
+)
+if attempted != outcomes:
+    print(
+        f"generator accounting mismatch: attempted={attempted} != outcomes={outcomes}",
+        file=sys.stderr,
+    )
+    raise SystemExit(3)
 tw = d.get("offer_elapsed_s")
 if tw is None:
     tw = d.get("elapsed_s")
@@ -323,7 +338,14 @@ tw = float(tw)
 if tw <= 0:
     raise SystemExit("generator reported non-positive traffic window")
 print(f"{tw:.6f}")
-' "$cell/generator.json")"; then
+' "$cell/generator.json")" || gen_rc=$?
+    if [[ "$gen_rc" -eq 3 ]]; then
+        echo "  generator report failed accounting identity" \
+             "(attempted != established + refused + timed_out + other_errors)" \
+             "— cell refused, see $cell/generator.json" >&2
+        overall_rc=1
+        continue
+    elif [[ "$gen_rc" -ne 0 ]]; then
         echo "  generator report unparseable or reported zero established" \
              "connections — cell refused, see $cell/generator.json" >&2
         overall_rc=1
