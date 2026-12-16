@@ -500,6 +500,11 @@ pub(crate) struct BindingStatus {
     /// see absent→false.
     #[serde(rename = "hugepage_backed", default)]
     pub hugepage_backed: bool,
+    /// Whether this specific binding's flow export hit the per-binding cap
+    /// so flow steering can scope degraded GC per interface instead of
+    /// globally (#20058). Additive + `default`: old readers see absent→false.
+    #[serde(rename = "flow_worker_map_truncated", default)]
+    pub flow_worker_map_truncated: bool,
     /// Process-wide UMEM bytes that fell back to standard pages (#10729
     /// X1-09). Identical on every bound row — take max, not sum. Additive.
     #[serde(rename = "umem_fallback_bytes_total", default)]

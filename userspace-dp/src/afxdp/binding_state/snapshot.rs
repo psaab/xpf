@@ -37,6 +37,7 @@ impl BindingLiveState {
             zero_copy: bind_mode.is_zerocopy(),
             socket_fd: self.socket_fd.load(Ordering::Relaxed),
             hugepage_backed: self.hugepage_backed.load(Ordering::Relaxed),
+            flow_worker_map_truncated: self.flow_worker_map.load().truncated,
             umem_fallback_bytes_total: super::super::umem::umem_fallback_bytes_total(),
             socket_ifindex: self.socket_ifindex.load(Ordering::Relaxed),
             socket_queue_id: self.socket_queue_id.load(Ordering::Relaxed),

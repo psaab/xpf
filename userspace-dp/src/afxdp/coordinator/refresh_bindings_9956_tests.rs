@@ -328,6 +328,38 @@ fn hugepage_backing_round_trips_live_to_status_to_zero_10729() {
     assert_eq!(value["umem_fallback_bytes_total"], 7);
 }
 
+/// #20058: per-binding `flow_worker_map_truncated` round-trips
+/// live → snapshot → copy → `BindingStatus`, clears on unbound slot,
+/// and serializes under the exact Go wire key.
+#[test]
+fn flow_worker_map_truncated_round_trips_live_to_status_to_zero_20058() {
+    let live = crate::afxdp::binding_state::BindingLiveState::new();
+    assert!(
+        !live.snapshot().flow_worker_map_truncated,
+        "unset live state must snapshot as non-truncated"
+    );
+    live.publish_flow_worker_map(Vec::new(), true);
+    let snap = live.snapshot();
+    assert!(
+        snap.flow_worker_map_truncated,
+        "snapshot must carry live flow_worker_map truncation flag"
+    );
+    let mut status = crate::protocol::BindingStatus::default();
+    copy_live_snapshot(&mut status, snap);
+    assert!(
+        status.flow_worker_map_truncated,
+        "copy_live_snapshot must propagate flow_worker_map_truncated"
+    );
+    let value = serde_json::to_value(&status).expect("serialize BindingStatus");
+    assert_eq!(value["flow_worker_map_truncated"], true);
+
+    zero_unbound_slot(&mut status);
+    assert!(
+        !status.flow_worker_map_truncated,
+        "zero_unbound_slot must clear flow_worker_map_truncated"
+    );
+}
+
 #[test]
 fn transit_drop_counters_round_trip_batch_to_status_to_reset_15941() {
     let mut batch = crate::afxdp::BatchCounters::default();

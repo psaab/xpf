@@ -1663,6 +1663,7 @@ pub(crate) struct BindingLiveSnapshot {
     pub(crate) zero_copy: bool,
     pub(crate) socket_fd: c_int,
     pub(crate) hugepage_backed: bool,
+    pub(crate) flow_worker_map_truncated: bool,
     pub(crate) umem_fallback_bytes_total: u64,
     pub(crate) socket_ifindex: i32,
     pub(crate) socket_queue_id: u32,
