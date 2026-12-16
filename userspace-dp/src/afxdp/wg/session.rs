@@ -48,23 +48,23 @@ pub(crate) const REPLAY_WINDOW: u64 = (RING_BLOCKS as u64 - 1) * BLOCK_BITS; // 
 /// Standard WireGuard peer replay window (Linux / upstream wireguard-go).
 /// Used by `safe_tx_batch_max` when sizing concurrent multi-worker TX batches
 /// against peers that still run an 8,128-counter window.
-#[allow(dead_code)] // #19592: shared fast-path helper for batched TX sizing & Tailscale (#19578)
+#[cfg(test)]
 pub(crate) const STANDARD_PEER_REPLAY_WINDOW: u64 = 8_128;
 
 /// Hard per-batch ceiling for concurrent TX nonce reservation (bounds per-worker
 /// scratch arena and worst-case nonce displacement).
-#[allow(dead_code)] // #19592: shared fast-path helper for batched TX sizing & Tailscale (#19578)
+#[cfg(test)]
 pub(crate) const WG_TX_BATCH_CEILING: usize = 256;
 
 /// Nonce headroom reserved for control-thread / slow-path sends (keepalives,
 /// staged packets) sharing the same session `tx_counter`.
-#[allow(dead_code)] // #19592: shared fast-path helper for batched TX sizing & Tailscale (#19578)
+#[cfg(test)]
 pub(crate) const WG_SLOW_PATH_NONCE_RESERVE: u64 = 256;
 
 /// Largest safe per-worker TX batch size for `max_workers` concurrent
 /// encrypters sharing one session against a peer whose replay window is
 /// `remote_replay_window`: guarantees `max_workers * batch - 1 + slow_reserve <= window`.
-#[allow(dead_code)] // #19592: shared fast-path helper for batched TX sizing & Tailscale (#19578)
+#[cfg(test)]
 #[inline]
 pub(crate) const fn safe_tx_batch_max(max_workers: usize, remote_replay_window: u64) -> usize {
     if max_workers == 0 || remote_replay_window <= WG_SLOW_PATH_NONCE_RESERVE {
@@ -397,7 +397,6 @@ impl WgSession {
 
     /// Atomically reserve a contiguous batch `[start, start + count)` of
     /// outbound counter values in one atomic operation (#19592).
-    #[allow(dead_code)] // #19592: shared fast-path hook for batched TX & Tailscale (#19578)
     #[inline]
     pub(crate) fn reserve_tx_counter_batch(&self, count: u64) -> Option<u64> {
         reserve_counter_batch(&self.tx_counter, count)
@@ -505,7 +504,6 @@ impl WgSession {
 
     /// Zero-copy in-place decrypt of `ciphertext_and_tag`: leaves the
     /// authenticated plaintext at `ciphertext_and_tag[..n]`.
-    #[allow(dead_code)] // #19592: shared fast-path hook for zero-TUN decap & Tailscale (#19578)
     #[inline]
     pub(crate) fn decrypt_payload_in_place(
         &self,

@@ -727,6 +727,10 @@ pub(super) fn apply_snapshot(
         coord.last_s5_reinject_status = slow_path.reinject_status();
         Some(slow_path)
     } else {
+        // #20307: a fresh TUN generation starts with no prior reconcile attempt
+        // so a later day-2 commit back to a previously attempted MTU is never
+        // skipped by a stale per-Coordinator marker from a retired TUN.
+        coord.last_slow_path_mtu_reconciled = 0;
         // #2408: size the slow-path TUN to the largest configured
         // data-interface MTU so reinjected jumbo frames are not dropped on
         // the TUN egress (default kernel TUN MTU is 1500).
@@ -1511,6 +1515,64 @@ mod slow_path_mtu_tests {
             coord.last_slow_path_mtu_reconciled, 9000,
             "the dedup field records the reconcile attempt"
         );
+    }
+
+    #[test]
+    fn recreated_slow_path_tun_resets_mtu_reconcile_marker_20307() {
+        let mut coord = Coordinator::new();
+        let slow1 = Arc::new(SlowPathReinjector::new_without_worker(1500));
+        coord.slow_path = Some(slow1);
+        // First reconcile raises 1500 -> 9000 and records last_slow_path_mtu_reconciled = 9000.
+        let mut calls = 0usize;
+        let programmed = reconcile_preserved_slow_path_mtu(
+            coord.slow_path.as_ref().unwrap(),
+            9000,
+            &mut coord.last_slow_path_mtu_reconciled,
+            |_dev, _mtu| {
+                calls += 1;
+                Ok(())
+            },
+        );
+        assert!(programmed);
+        assert_eq!(calls, 2);
+        assert_eq!(coord.last_slow_path_mtu_reconciled, 9000);
+
+        // Retiring the slow-path TUN (preserve_slow_path = false) must clear the
+        // per-TUN dedup marker so a fresh 1500 TUN accepts a later desired 9000.
+        coord.stop_inner(false);
+        assert_eq!(coord.last_slow_path_mtu_reconciled, 0);
+
+        let slow2 = Arc::new(SlowPathReinjector::new_without_worker(1500));
+        coord.slow_path = Some(slow2);
+        let mut calls2 = 0usize;
+        let programmed2 = reconcile_preserved_slow_path_mtu(
+            coord.slow_path.as_ref().unwrap(),
+            9000,
+            &mut coord.last_slow_path_mtu_reconciled,
+            |_dev, _mtu| {
+                calls2 += 1;
+                Ok(())
+            },
+        );
+        assert!(
+            programmed2,
+            "recreated 1500 TUN must program desired 9000 instead of skipping on stale marker (#20307)"
+        );
+        assert_eq!(calls2, 2);
+        assert_eq!(coord.slow_path.as_ref().unwrap().status().live_mtu, 9000);
+
+        // Stable repeated reconcile at 9000 remains deduplicated (zero extra calls).
+        let programmed3 = reconcile_preserved_slow_path_mtu(
+            coord.slow_path.as_ref().unwrap(),
+            9000,
+            &mut coord.last_slow_path_mtu_reconciled,
+            |_dev, _mtu| {
+                calls2 += 1;
+                Ok(())
+            },
+        );
+        assert!(!programmed3);
+        assert_eq!(calls2, 2);
     }
 }
 

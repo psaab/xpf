@@ -50,7 +50,9 @@
 
 use super::allowed_ips::AllowedIps;
 use super::counters::WgCounters;
-use super::demux::{DemuxDirectory, DemuxTable};
+#[cfg(test)]
+use super::demux::DemuxDirectory;
+use super::demux::DemuxTable;
 use super::framing::{encode_data_header, parse_data_header};
 // PendingHandshake is defined alongside the handshake orchestration in
 // handshake_session.rs (same `wg` module); the engine struct holds a map of
@@ -1866,17 +1868,10 @@ impl WgEngine {
             .is_some_and(|s| s.peer_pubkey != *pubkey)
     }
 
-    /// #19578/#19626: lock-free check whether `pubkey` currently has a usable,
-    /// non-expired transport session (either Noise-negotiated or pre-seeded).
-    pub(crate) fn peer_has_active_session(&self, pubkey: &[u8; 32]) -> bool {
-        self.peer_has_usable_session(pubkey, self.now_ns())
-    }
-
-    /// #19592: shared fast-path keypair install hook (ready for Tailscale
-    /// #19578 and external Noise/key-exchange drivers). Installs a direct
+    /// #19592: test-only fast-path keypair install hook. Installs a direct
     /// pre-expanded `ring` SIMD `WgSession` into the lock-free `ArcSwap` demux
     /// map and the peer's 3-slot keypair lifecycle.
-    #[allow(dead_code)] // #19592: shared fast-path keypair hook for Tailscale (#19578)
+    #[cfg(test)]
     pub(crate) fn install_raw_session(
         &self,
         pubkey: &[u8; 32],
@@ -2278,10 +2273,10 @@ impl WgEngine {
         self.finish_decap_post_aead(session, &table, now_ns, hdr.counter, &mut out[..n])
     }
 
-    /// #19592 / #19783: batched hot-path decap over a worker RX burst. Loads
+    /// #19592 / #19783: test-only batched decap helper over an RX burst. Loads
     /// the lock-free demux directory, peer table, and clock ONCE for the
     /// entire burst.
-    #[allow(dead_code)] // #19592: shared batched RX fast-path hook for worker bursts & Tailscale (#19578)
+    #[cfg(test)]
     pub(crate) fn try_decap_batch_into(
         &self,
         records: &[&[u8]],
@@ -2346,7 +2341,7 @@ impl WgEngine {
         self.finish_decap_post_aead(session, &table, now_ns, counter, &mut payload[..n])
     }
 
-    #[allow(dead_code)] // #19592: called by batched try_decap_batch_into
+    #[cfg(test)]
     #[inline]
     fn decap_with_snapshots(
         &self,

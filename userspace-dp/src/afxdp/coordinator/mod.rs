@@ -1394,13 +1394,7 @@ impl Coordinator {
         &self.session_domain
     }
 
-    pub(crate) fn coalesce_wg_inner_batch(
-        &self,
-        inner_packets: Vec<crate::pktio::PktBuf>,
-    ) -> Vec<crate::pktio::PktBuf> {
-        crate::afxdp::wg::decap::coalesce_wg_inner_batch(&self.forwarding, inner_packets)
-    }
-
+    #[cfg(test)]
     pub(crate) fn coalesce_wg_inner_batch_with_worker(
         &self,
         worker_gro: &mut crate::pktio::runtime::WorkerTunnelGro,
@@ -2105,6 +2099,9 @@ impl Coordinator {
         let retired_slow_path = self.slow_path.take();
         self.publish_reinject_target();
         if !preserve_slow_path {
+            // #20307: retiring the slow-path TUN retires its per-generation
+            // MTU reconcile dedup marker too.
+            self.last_slow_path_mtu_reconciled = 0;
             if let Some(slow) = retired_slow_path {
                 // #19323: synchronously stop and join all 4 slow-path worker
                 // threads before returning, even if a concurrent 9506 socket
