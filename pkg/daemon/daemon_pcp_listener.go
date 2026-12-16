@@ -19,8 +19,9 @@ const (
 // pcpListenerState owns optional listener binding seams and bounded rebind
 // retry state for unresolved or transiently failing PCP UDP bindings (#19871).
 type pcpListenerState struct {
-	listenFn      func(pcp.ListenBinding) (*net.UDPConn, error)
-	retryInterval time.Duration
+	listenFn       func(pcp.ListenBinding) (*net.UDPConn, error)
+	announceSendFn func(pcp.ListenBinding, *net.UDPConn, *net.UDPAddr, []byte) error
+	retryInterval  time.Duration
 
 	mu               sync.Mutex
 	cfg              *config.Config
@@ -44,6 +45,13 @@ func (b *daemonPCPBackend) listenerListenFn() func(pcp.ListenBinding) (*net.UDPC
 		return nil
 	}
 	return b.listener.listenFn
+}
+
+func (b *daemonPCPBackend) listenerAnnounceSendFn() func(pcp.ListenBinding, *net.UDPConn, *net.UDPAddr, []byte) error {
+	if b == nil || b.listener == nil {
+		return nil
+	}
+	return b.listener.announceSendFn
 }
 
 func (b *daemonPCPBackend) listenerRetryRunning() bool {
@@ -217,6 +225,12 @@ func (b *daemonPCPBackend) ensureListenerRetry(
 // reconcilePCPListenerRetry runs one rebind attempt for unresolved/failed
 // desired bindings under d.pcpMu. Returns true when converged or stopped.
 func (d *Daemon) reconcilePCPListenerRetry(runCtx context.Context) bool {
+	var startupAnnounceLn *pcp.Listener
+	defer func() {
+		if startupAnnounceLn != nil {
+			d.emitPCPStateLossAnnounceOn(startupAnnounceLn, "startup", time.Now())
+		}
+	}()
 	d.pcpMu.Lock()
 	defer d.pcpMu.Unlock()
 	if runCtx.Err() != nil || d.pcpShuttingDown.Load() || d.pcpSrv == nil || d.pcpBackend == nil {
@@ -240,6 +254,7 @@ func (d *Daemon) reconcilePCPListenerRetry(runCtx context.Context) bool {
 			d.pcpLn = nil
 			d.pcpBindingsKey = ""
 		}
+		d.pcpBackend.activeListener.Store(nil)
 		d.pcpDesiredBindings = len(unresolved)
 		d.pcpFailedBindings = 0
 		d.pcpUnresolvedBindings = len(unresolved)
@@ -257,6 +272,9 @@ func (d *Daemon) reconcilePCPListenerRetry(runCtx context.Context) bool {
 			slog.Warn("pcp: failed to create reconciling UDP listener", "err", err)
 			return false
 		}
+		if fn := d.pcpBackend.listenerAnnounceSendFn(); fn != nil {
+			ln.SetAnnounceSendFn(fn)
+		}
 		ln.Start(context.Background())
 		createdNew = true
 	}
@@ -272,8 +290,16 @@ func (d *Daemon) reconcilePCPListenerRetry(runCtx context.Context) bool {
 		if !createdNew {
 			d.pcpLn = nil
 		}
-	} else if createdNew {
-		d.pcpLn = ln
+		d.pcpBackend.activeListener.Store(nil)
+	} else {
+		if createdNew {
+			d.pcpLn = ln
+		}
+		d.pcpBackend.activeListener.Store(d.pcpLn)
+		if !d.pcpStartupAnnounced {
+			d.pcpStartupAnnounced = true
+			startupAnnounceLn = d.pcpLn
+		}
 	}
 	if len(failed) == 0 && !retryableUnresolved {
 		d.pcpBindingsKey = bindKey

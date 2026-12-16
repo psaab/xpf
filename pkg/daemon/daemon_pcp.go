@@ -80,6 +80,11 @@ type daemonPCPBackend struct {
 	trackedHelperGen  atomic.Uint64
 	afterRenewPinHook func()
 	listener          *pcpListenerState
+	// #20180: lock-free snapshot of the active Listener so helper-generation
+	// resets can emit RFC 6887 §14.1.3 unsolicited ANNOUNCE responses from any
+	// caller (pre-check hook, async notifier, or reconcilePCP) without locking
+	// d.pcpMu.
+	activeListener atomic.Pointer[pcp.Listener]
 }
 
 type pcpPinMeta struct {
@@ -174,16 +179,17 @@ func (b *daemonPCPBackend) reconcileHelperGeneration(srv *pcp.Server, now time.T
 		return
 	}
 	b.genMu.Lock()
-	defer b.genMu.Unlock()
 	curGen := genClient.HelperGeneration()
 	tracked := b.trackedHelperGen.Load()
 	if tracked == curGen {
+		b.genMu.Unlock()
 		return
 	}
 	if tracked == 0 {
 		if srv != nil {
 			b.trackedHelperGen.Store(curGen)
 		}
+		b.genMu.Unlock()
 		return
 	}
 	slog.Warn("pcp: userspace helper generation changed; resetting leases and epoch",
@@ -191,12 +197,24 @@ func (b *daemonPCPBackend) reconcileHelperGeneration(srv *pcp.Server, now time.T
 	if srv == nil {
 		b.resetPins()
 		b.trackedHelperGen.Store(curGen)
+		b.genMu.Unlock()
 		return
 	}
 	srv.Reset(now, func() {
 		b.resetPins()
 		b.trackedHelperGen.Store(curGen)
 	})
+	// Release b.genMu strictly BEFORE AnnounceStateLoss / srv.Epoch (which
+	// invokes runPreCheck -> reconcileHelperGeneration and performs UDP I/O)
+	// so helper-generation reset can never self-deadlock or block under lock
+	// (#20180).
+	b.genMu.Unlock()
+	if ln := b.activeListener.Load(); ln != nil {
+		if sent := ln.AnnounceStateLoss(now); sent > 0 {
+			slog.Info("pcp: emitted unsolicited RFC 6887 ANNOUNCE after helper state loss",
+				"datagrams", sent, "epoch", srv.Epoch(now), "new_gen", curGen)
+		}
+	}
 }
 
 func (b *daemonPCPBackend) IsInside(ifID uint16) bool {
@@ -1122,15 +1140,29 @@ func (d *Daemon) reconcilePCPHelperGenerationNow() {
 	}
 }
 
+func (d *Daemon) emitPCPStateLossAnnounceOn(ln *pcp.Listener, reason string, now time.Time) {
+	if ln == nil {
+		return
+	}
+	if sent := ln.AnnounceStateLoss(now); sent > 0 {
+		slog.Info("pcp: emitted unsolicited RFC 6887 ANNOUNCE",
+			"reason", reason, "datagrams", sent)
+	}
+}
+
 // reconcilePCP starts, updates, or stops the RFC 6887 PCP server based on the
 // compiled `security nat pcp` configuration (#19582).
 func (d *Daemon) reconcilePCP(cfg *config.Config) {
-	// Join any cancelled listener-rebind retry loop AFTER releasing d.pcpMu to
-	// avoid lock-order inversion with reconcilePCPListenerRetry (#19871).
+	// Join any cancelled listener-rebind retry loop and emit any cold-startup
+	// unsolicited ANNOUNCE AFTER releasing d.pcpMu (#19871, #20180).
 	var waitListenerRetry chan struct{}
+	var startupAnnounceLn *pcp.Listener
 	defer func() {
 		if waitListenerRetry != nil {
 			<-waitListenerRetry
+		}
+		if startupAnnounceLn != nil {
+			d.emitPCPStateLossAnnounceOn(startupAnnounceLn, "startup", time.Now())
 		}
 	}()
 
@@ -1154,9 +1186,13 @@ func (d *Daemon) reconcilePCP(cfg *config.Config) {
 			d.pcpLn = nil
 			d.pcpBindingsKey = ""
 		}
+		if d.pcpBackend != nil {
+			d.pcpBackend.activeListener.Store(nil)
+		}
 		d.pcpDesiredBindings = 0
 		d.pcpFailedBindings = 0
 		d.pcpUnresolvedBindings = 0
+		d.pcpStartupAnnounced = false
 		if d.pcpSrv != nil {
 			d.pcpSrv.StopExpiry()
 			d.pcpSrv.Clear(netip.Addr{}, time.Now())
@@ -1225,6 +1261,7 @@ func (d *Daemon) reconcilePCP(cfg *config.Config) {
 			d.pcpLn = nil
 			d.pcpBindingsKey = ""
 		}
+		d.pcpBackend.activeListener.Store(nil)
 		d.pcpDesiredBindings = len(unresolved)
 		d.pcpFailedBindings = 0
 		d.pcpUnresolvedBindings = len(unresolved)
@@ -1259,6 +1296,9 @@ func (d *Daemon) reconcilePCP(cfg *config.Config) {
 			slog.Warn("pcp: failed to initialize UDP listener", "err", err)
 			return
 		}
+		if fn := d.pcpBackend.listenerAnnounceSendFn(); fn != nil {
+			ln.SetAnnounceSendFn(fn)
+		}
 		ln.Start(context.Background())
 		createdNew = true
 	}
@@ -1275,8 +1315,16 @@ func (d *Daemon) reconcilePCP(cfg *config.Config) {
 		if !createdNew {
 			d.pcpLn = nil
 		}
-	} else if createdNew {
-		d.pcpLn = ln
+		d.pcpBackend.activeListener.Store(nil)
+	} else {
+		if createdNew {
+			d.pcpLn = ln
+		}
+		d.pcpBackend.activeListener.Store(d.pcpLn)
+		if !d.pcpStartupAnnounced {
+			d.pcpStartupAnnounced = true
+			startupAnnounceLn = d.pcpLn
+		}
 	}
 	if len(failed) == 0 && !retryableUnresolved {
 		d.pcpBindingsKey = bindKey
@@ -1298,8 +1346,10 @@ func (d *Daemon) stopPCP() {
 	d.pcpDesiredBindings = 0
 	d.pcpFailedBindings = 0
 	d.pcpUnresolvedBindings = 0
+	d.pcpStartupAnnounced = false
 	var listenerRetryDone chan struct{}
 	if backend != nil {
+		backend.activeListener.Store(nil)
 		listenerRetryDone = backend.stopListenerRetryAsync()
 	}
 	d.pcpMu.Unlock()

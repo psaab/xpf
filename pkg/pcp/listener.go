@@ -57,14 +57,17 @@ type Listener struct {
 	nowFn    func() time.Time
 	listenFn func(ListenBinding) (*net.UDPConn, error)
 
-	mu      sync.Mutex
-	closed  bool
-	started bool
-	runCtx  context.Context
-	cancel  context.CancelFunc
-	active  map[listenBindingKey]*activeListenBinding
-	order   []listenBindingKey
-	wg      sync.WaitGroup
+	mu                  sync.Mutex
+	closed              bool
+	started             bool
+	runCtx              context.Context
+	cancel              context.CancelFunc
+	active              map[listenBindingKey]*activeListenBinding
+	order               []listenBindingKey
+	wg                  sync.WaitGroup
+	announceSendFn      func(ListenBinding, *net.UDPConn, *net.UDPAddr, []byte) error
+	lastAnnounce        time.Time
+	announceMinInterval time.Duration
 }
 
 // NewListener binds UDP sockets for the provided bindings and prepares the
