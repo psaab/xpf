@@ -14,6 +14,7 @@
 package grpcapi
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -23,11 +24,13 @@ import (
 
 	"github.com/psaab/xpf/pkg/cmdtree"
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/dataplane"
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 	dpformat "github.com/psaab/xpf/pkg/dataplane/userspace/format"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
 	"github.com/psaab/xpf/pkg/nicstats"
 	"github.com/psaab/xpf/pkg/ra"
+	"github.com/psaab/xpf/pkg/termsafe"
 	"github.com/vishvananda/netlink"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -37,7 +40,57 @@ var (
 	netlinkLinkListGRPC = netlink.LinkList
 	netlinkAddrListGRPC = netlink.AddrList
 	readNICStatsGRPC    = nicstats.Read
+	readLinkSpeedGRPC   = readLinkSpeedSysfs
+	readLinkDuplexGRPC  = readLinkDuplexSysfs
 )
+
+func readLinkSpeedSysfs(ifaceName string) int {
+	data, err := os.ReadFile("/sys/class/net/" + ifaceName + "/speed")
+	if err != nil {
+		return 0
+	}
+	spd, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || spd <= 0 {
+		return 0
+	}
+	return spd
+}
+
+func readLinkDuplexSysfs(ifaceName string) string {
+	data, err := os.ReadFile("/sys/class/net/" + ifaceName + "/duplex")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+// formatLinkSpeedGRPC matches pkg/cli/link.go formatSpeed (#10843, #20550):
+// exact multiples of 1000 render as integer Gbps, non-integer gigabit speeds
+// (e.g. 2500 Mbps) render one decimal truncated with integer math ("2.5Gbps"),
+// and sub-gigabit speeds render in Mbps.
+func formatLinkSpeedGRPC(mbps int) string {
+	if mbps >= 1000 {
+		if mbps%1000 == 0 {
+			return fmt.Sprintf("%dGbps", mbps/1000)
+		}
+		return fmt.Sprintf("%d.%dGbps", mbps/1000, (mbps%1000)/100)
+	}
+	return fmt.Sprintf("%dMbps", mbps)
+}
+
+// formatLinkDuplexGRPC matches pkg/cli/link.go formatDuplex (#10843, #20550):
+// missing or unrecognized sysfs duplex reports "Unknown" rather than
+// fabricating "Full-duplex".
+func formatLinkDuplexGRPC(duplex string) string {
+	switch strings.ToLower(strings.TrimSpace(duplex)) {
+	case "full":
+		return "Full-duplex"
+	case "half":
+		return "Half-duplex"
+	default:
+		return "Unknown"
+	}
+}
 
 // kernelToAuthoredMap builds a kernel-ifname -> authored-Junos-name reverse map
 // from the active config, mirroring pkg/cli/cli_show_interfaces_shared.go so
@@ -167,24 +220,12 @@ func (s *Server) showInterfacesExtensive(cfg *config.Config, filter string, buf 
 					dispName, ru.Unit, rethName, ru.Unit)
 			}
 		}
-		// Speed/duplex from sysfs
+		// Speed/duplex from sysfs (#10843, #20550)
 		var linkExtras []string
-		if data, err := os.ReadFile("/sys/class/net/" + attrs.Name + "/speed"); err == nil {
-			if spd, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && spd > 0 {
-				if spd >= 1000 {
-					linkExtras = append(linkExtras, fmt.Sprintf("Speed: %dGbps", spd/1000))
-				} else {
-					linkExtras = append(linkExtras, fmt.Sprintf("Speed: %dMbps", spd))
-				}
-			}
+		if spd := readLinkSpeedGRPC(attrs.Name); spd > 0 {
+			linkExtras = append(linkExtras, "Speed: "+formatLinkSpeedGRPC(spd))
 		}
-		duplexStr := "Full-duplex"
-		if data, err := os.ReadFile("/sys/class/net/" + attrs.Name + "/duplex"); err == nil {
-			d := strings.TrimSpace(string(data))
-			if d == "half" {
-				duplexStr = "Half-duplex"
-			}
-		}
+		duplexStr := formatLinkDuplexGRPC(readLinkDuplexGRPC(attrs.Name))
 		linkExtras = append(linkExtras, "Link-mode: "+duplexStr)
 		fmt.Fprintf(buf, "  Link-level type: %s, MTU: %d, %s\n", attrs.EncapType, attrs.MTU, strings.Join(linkExtras, ", "))
 		if len(attrs.HardwareAddr) > 0 {
@@ -202,9 +243,13 @@ func (s *Server) showInterfacesExtensive(cfg *config.Config, filter string, buf 
 			fmt.Fprintf(buf, "    Errors: %d, Drops: %d, Carrier: %d, Collisions: %d\n",
 				st.TxErrors, st.TxDropped, st.TxCarrierErrors, st.Collisions)
 		}
-		// BPF traffic counters (XDP/TC level)
+		// BPF traffic counters (XDP/TC level) (#10112, #10843, #20550)
 		if s.dp != nil && s.dp.IsLoaded() {
-			if ctrs, err := s.dp.ReadInterfaceCounters(attrs.Index); err == nil && (ctrs.RxPackets > 0 || ctrs.TxPackets > 0) {
+			if ctrs, err := s.dp.ReadInterfaceCounters(attrs.Index); err != nil {
+				if !errors.Is(err, dataplane.ErrInterfaceCountersNotApplicable) {
+					fmt.Fprintf(buf, "  warning: BPF interface counter read failed for %s: %v\n", dispName, err)
+				}
+			} else {
 				fmt.Fprintf(buf, "  BPF statistics:\n")
 				fmt.Fprintf(buf, "    Input:  %d packets, %d bytes\n", ctrs.RxPackets, ctrs.RxBytes)
 				fmt.Fprintf(buf, "    Output: %d packets, %d bytes\n", ctrs.TxPackets, ctrs.TxBytes)
@@ -212,16 +257,25 @@ func (s *Server) showInterfacesExtensive(cfg *config.Config, filter string, buf 
 		}
 		// Hardware NIC driver drop counters (ETHTOOL_GSTATS / ethtool -S, #19588)
 		writeExtensiveHWDrops(buf, readNICStatsGRPC(attrs.Name))
-		addrs, _ := netlinkAddrListGRPC(link, netlink.FAMILY_ALL)
-		for _, a := range addrs {
-			fmt.Fprintf(buf, "  Address: %s\n", a.IPNet)
+		addrs, err := netlinkAddrListGRPC(link, netlink.FAMILY_ALL)
+		if err != nil {
+			fmt.Fprintf(buf, "  Addresses unavailable: %v\n", err)
+		} else {
+			for _, a := range addrs {
+				fmt.Fprintf(buf, "  Address: %s\n", a.IPNet)
+			}
 		}
 		fmt.Fprintln(buf)
 	}
 
 	// #4328: bondless reth aggregates have no kernel netdev — append them.
 	if cfg != nil {
-		writeRethDetail(buf, cfg, rethMaps, filter, found)
+		if writeRethDetail(buf, cfg, rethMaps, filter, found) {
+			found = true
+		}
+	}
+	if filter != "" && !found {
+		fmt.Fprintf(buf, "Interface %s not found\n", termsafe.SanitizeForDisplay(filter))
 	}
 	return nil
 }
@@ -302,24 +356,15 @@ func (s *Server) showInterfacesDetail(cfg *config.Config, filter string, buf *st
 			linkType = "Ethernet"
 		}
 		speedStr := ""
-		if data, err := os.ReadFile("/sys/class/net/" + attrs.Name + "/speed"); err == nil {
-			if spd, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && spd > 0 {
-				if spd >= 1000 {
-					speedStr = fmt.Sprintf(", Speed: %dGbps", spd/1000)
-				} else {
-					speedStr = fmt.Sprintf(", Speed: %dMbps", spd)
-				}
-			}
+		if spd := readLinkSpeedGRPC(attrs.Name); spd > 0 {
+			speedStr = ", Speed: " + formatLinkSpeedGRPC(spd)
 		}
 		duplexStr := ""
-		if data, err := os.ReadFile("/sys/class/net/" + attrs.Name + "/duplex"); err == nil {
-			d := strings.TrimSpace(string(data))
-			switch d {
-			case "full":
-				duplexStr = ", Duplex: Full-duplex"
-			case "half":
-				duplexStr = ", Duplex: Half-duplex"
-			}
+		switch strings.ToLower(readLinkDuplexGRPC(attrs.Name)) {
+		case "full":
+			duplexStr = ", Duplex: Full-duplex"
+		case "half":
+			duplexStr = ", Duplex: Half-duplex"
 		}
 		fmt.Fprintf(buf, "  Link-level type: %s, MTU: %d%s%s\n", linkType, attrs.MTU, speedStr, duplexStr)
 		if len(attrs.HardwareAddr) > 0 {
@@ -346,8 +391,10 @@ func (s *Server) showInterfacesDetail(cfg *config.Config, filter string, buf *st
 					dispName, ru.Unit, rethName, ru.Unit)
 			}
 		}
-		addrs, _ := netlinkAddrListGRPC(link, netlink.FAMILY_ALL)
-		if len(addrs) > 0 {
+		addrs, err := netlinkAddrListGRPC(link, netlink.FAMILY_ALL)
+		if err != nil {
+			fmt.Fprintf(buf, "    Addresses unavailable: %v\n", err)
+		} else if len(addrs) > 0 {
 			fmt.Fprintf(buf, "    Addresses:\n")
 			for _, a := range addrs {
 				fmt.Fprintf(buf, "      %s\n", a.IPNet)
@@ -367,7 +414,12 @@ func (s *Server) showInterfacesDetail(cfg *config.Config, filter string, buf *st
 
 	// #4328: bondless reth aggregates + absent-device members.
 	if cfg != nil {
-		writeRethDetail(buf, cfg, rethMaps, filter, found)
+		if writeRethDetail(buf, cfg, rethMaps, filter, found) {
+			found = true
+		}
+	}
+	if filter != "" && !found {
+		fmt.Fprintf(buf, "Interface %s not found\n", termsafe.SanitizeForDisplay(filter))
 	}
 	return nil
 }

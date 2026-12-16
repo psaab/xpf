@@ -294,23 +294,13 @@ func (s *Server) ShowInterfacesDetail(_ context.Context, req *pb.ShowInterfacesD
 		}
 		linkType := "Ethernet"
 		var linkExtras []string
-		if raw, err := os.ReadFile("/sys/class/net/" + kernelLookup + "/speed"); err == nil {
-			var mbps int
-			if _, err := fmt.Sscanf(strings.TrimSpace(string(raw)), "%d", &mbps); err == nil && mbps > 0 {
-				if mbps >= 1000 {
-					linkExtras = append(linkExtras, fmt.Sprintf("Speed: %dGbps", mbps/1000))
-				} else {
-					linkExtras = append(linkExtras, fmt.Sprintf("Speed: %dMbps", mbps))
-				}
-			}
+		if spd := readLinkSpeedGRPC(kernelLookup); spd > 0 {
+			linkExtras = append(linkExtras, "Speed: "+formatLinkSpeedGRPC(spd))
 		}
-		if raw, err := os.ReadFile("/sys/class/net/" + kernelLookup + "/duplex"); err == nil {
-			d := strings.TrimSpace(string(raw))
-			if d == "full" {
-				linkExtras = append(linkExtras, "Link-mode: Full-duplex")
-			} else if d == "half" {
-				linkExtras = append(linkExtras, "Link-mode: Half-duplex")
-			}
+		if d := readLinkDuplexGRPC(kernelLookup); d == "full" {
+			linkExtras = append(linkExtras, "Link-mode: Full-duplex")
+		} else if d == "half" {
+			linkExtras = append(linkExtras, "Link-mode: Half-duplex")
 		}
 		speedStr := ""
 		if len(linkExtras) > 0 {
