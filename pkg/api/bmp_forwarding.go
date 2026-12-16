@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/psaab/xpf/pkg/bmp"
+	"github.com/psaab/xpf/pkg/cmdtree"
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/forwarding"
 )
@@ -195,8 +196,8 @@ func (s *Server) forwardingExplainHandler(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "src and dst must be the same address family")
 		return
 	}
-	proto, ok := parseForwardingProto(body.Proto)
-	if !ok {
+	proto, err := cmdtree.ParseForwardingProto(body.Proto)
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid protocol "+body.Proto)
 		return
 	}
@@ -279,25 +280,10 @@ func (s *Server) forwardingMgr() *forwarding.Manager {
 	return s.forwardingMgrFn()
 }
 
+// parseForwardingProto delegates to cmdtree.ParseForwardingProto so REST
+// handlers and command-arg authz share the exact canonical protocol table with
+// console, remote CLI, and gRPC (#20372).
 func parseForwardingProto(p string) (uint8, bool) {
-	switch strings.ToLower(strings.TrimSpace(p)) {
-	case "", "tcp":
-		return 6, true
-	case "udp":
-		return 17, true
-	case "icmp":
-		return 1, true
-	case "icmpv6", "icmp6":
-		return 58, true
-	case "gre":
-		return 47, true
-	case "esp":
-		return 50, true
-	default:
-		n, err := strconv.Atoi(p)
-		if err != nil || n < 0 || n > 255 {
-			return 0, false
-		}
-		return uint8(n), true
-	}
+	proto, err := cmdtree.ParseForwardingProto(p)
+	return proto, err == nil
 }

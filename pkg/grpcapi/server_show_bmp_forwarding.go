@@ -1,7 +1,7 @@
 package grpcapi
 
-// gRPC ShowText handlers for RFC 7854 BMP receiver and Intent-Based Weighted
-// Forwarding Groups (#19579):
+// gRPC ShowText handlers and shared text renderers for RFC 7854 BMP receiver
+// and Intent-Based Weighted Forwarding Groups (#19579, #20372):
 //   - "bmp", "bmp-sessions", "bmp-provenance"
 //   - "forwarding-groups", "forwarding-groups:<group>"
 //   - "forwarding-policy", "forwarding-policy:<policy>"
@@ -9,11 +9,11 @@ package grpcapi
 
 import (
 	"fmt"
-	"net/netip"
-	"strconv"
 	"strings"
 	"time"
 
+	"github.com/psaab/xpf/pkg/bmp"
+	"github.com/psaab/xpf/pkg/cmdtree"
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/forwarding"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
@@ -28,11 +28,19 @@ func (s *Server) showBMP(sub string, buf *strings.Builder) {
 		return
 	}
 	includeProv := sub == "provenance"
-	st := s.bmpStatusFn(includeProv, 256)
+	RenderBMP(s.bmpStatusFn(includeProv, 256), sub, buf)
+}
+
+// RenderBMP renders `show routing bmp [sessions | provenance]` using
+// termsafe.SanitizeForDisplay on sender-controlled strings (Error, SysName,
+// SysDescr) (#20372). Shared by gRPC and console CLI so both surfaces render
+// identically.
+func RenderBMP(st bmp.StatusSnapshot, sub string, buf *strings.Builder) {
 	if !st.Configured {
 		buf.WriteString("BMP receiver: not configured\n")
 		return
 	}
+	includeProv := sub == "provenance"
 	fmt.Fprintf(buf, "BMP receiver:\n")
 	fmt.Fprintf(buf, "  Listen:        %s\n", st.Listen)
 	fmt.Fprintf(buf, "  Table:         %s\n", st.Table)
@@ -91,10 +99,19 @@ func (s *Server) showForwardingGroups(filterName string, buf *strings.Builder) e
 		buf.WriteString("No forwarding groups configured\n")
 		return nil
 	}
-	st := s.forwardingMgrFn().State()
+	if !RenderForwardingGroups(s.forwardingMgrFn().State(), filterName, buf) {
+		return status.Errorf(codes.NotFound, "forwarding group %q not found", filterName)
+	}
+	return nil
+}
+
+// RenderForwardingGroups renders `show forwarding-groups [<group-name>]`
+// (#20372). Returns false only when filterName is non-empty and matched no
+// configured group.
+func RenderForwardingGroups(st forwarding.StateSnapshot, filterName string, buf *strings.Builder) bool {
 	if len(st.Groups) == 0 {
 		buf.WriteString("No forwarding groups configured\n")
-		return nil
+		return true
 	}
 	matched := 0
 	for _, g := range st.Groups {
@@ -127,10 +144,7 @@ func (s *Server) showForwardingGroups(filterName string, buf *strings.Builder) e
 				m.Name, nh, iface, m.Weight, m.Admin, m.Health, m.State, m.SharePct, cov)
 		}
 	}
-	if filterName != "" && matched == 0 {
-		return status.Errorf(codes.NotFound, "forwarding group %q not found", filterName)
-	}
-	return nil
+	return filterName == "" || matched > 0
 }
 
 func (s *Server) showForwardingPolicy(filterName string, buf *strings.Builder) error {
@@ -138,10 +152,19 @@ func (s *Server) showForwardingPolicy(filterName string, buf *strings.Builder) e
 		buf.WriteString("No forwarding policies configured\n")
 		return nil
 	}
-	st := s.forwardingMgrFn().State()
+	if !RenderForwardingPolicy(s.forwardingMgrFn().State(), filterName, buf) {
+		return status.Errorf(codes.NotFound, "forwarding policy %q not found", filterName)
+	}
+	return nil
+}
+
+// RenderForwardingPolicy renders `show forwarding-policy [<policy-name>]`
+// (#20372). Returns false only when filterName is non-empty and matched no
+// configured policy.
+func RenderForwardingPolicy(st forwarding.StateSnapshot, filterName string, buf *strings.Builder) bool {
 	if len(st.Policies) == 0 {
 		buf.WriteString("No forwarding policies configured\n")
-		return nil
+		return true
 	}
 	matched := 0
 	for _, p := range st.Policies {
@@ -159,106 +182,12 @@ func (s *Server) showForwardingPolicy(filterName string, buf *strings.Builder) e
 			fmt.Fprintf(buf, "  %-20s %-20s %d\n", t.Term, t.Group, t.Hits)
 		}
 	}
-	if filterName != "" && matched == 0 {
-		return status.Errorf(codes.NotFound, "forwarding policy %q not found", filterName)
-	}
-	return nil
+	return filterName == "" || matched > 0
 }
 
-func (s *Server) showTestForwarding(req *pb.ShowTextRequest, buf *strings.Builder) (*pb.ShowTextResponse, error) {
-	rest := strings.TrimPrefix(req.Topic, "test-forwarding:")
-	var iface, srcStr, dstStr, protoStr, app string
-	var sport, dport uint16
-	var sportSet bool
-	seen := map[string]bool{}
-	for _, kv := range strings.Split(rest, ",") {
-		if kv == "" {
-			continue
-		}
-		k, v, ok := strings.Cut(kv, "=")
-		if !ok || v == "" || seen[k] {
-			return nil, status.Errorf(codes.InvalidArgument, "invalid test-forwarding selector %q", kv)
-		}
-		seen[k] = true
-		switch k {
-		case "interface":
-			iface = v
-		case "source-ip":
-			srcStr = v
-		case "destination-ip":
-			dstStr = v
-		case "protocol":
-			protoStr = v
-		case "source-port":
-			n, err := strconv.Atoi(v)
-			if err != nil || n < 0 || n > 65535 {
-				return nil, status.Errorf(codes.InvalidArgument, "invalid source-port %q", v)
-			}
-			sport, sportSet = uint16(n), true
-		case "destination-port":
-			n, err := strconv.Atoi(v)
-			if err != nil || n < 0 || n > 65535 {
-				return nil, status.Errorf(codes.InvalidArgument, "invalid destination-port %q", v)
-			}
-			dport = uint16(n)
-		case "application":
-			app = v
-		default:
-			return nil, status.Errorf(codes.InvalidArgument, "unknown test-forwarding selector %q", k)
-		}
-	}
-	if iface == "" || srcStr == "" || dstStr == "" {
-		return nil, status.Errorf(codes.InvalidArgument, "test forwarding requires interface, source-ip, and destination-ip")
-	}
-	src, err := netip.ParseAddr(srcStr)
-	if err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "invalid source-ip %q: %v", srcStr, err)
-	}
-	dst, err := netip.ParseAddr(dstStr)
-	if err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "invalid destination-ip %q: %v", dstStr, err)
-	}
-	proto := uint8(6)
-	switch strings.ToLower(protoStr) {
-	case "", "tcp":
-		proto = 6
-	case "udp":
-		proto = 17
-	case "icmp":
-		proto = 1
-	case "icmpv6", "icmp6":
-		proto = 58
-	default:
-		n, err := strconv.Atoi(protoStr)
-		if err != nil || n < 0 || n > 255 {
-			return nil, status.Errorf(codes.InvalidArgument, "invalid protocol %q", protoStr)
-		}
-		proto = uint8(n)
-	}
-	if s.forwardingMgrFn == nil || s.forwardingMgrFn() == nil {
-		if s.store != nil {
-			if cfg := s.store.ActiveConfig(); cfg != nil && len(cfg.Interfaces.Interfaces) > 0 {
-				if _, ok := config.ResolveForwardingInterface(cfg, iface); !ok {
-					return nil, status.Errorf(codes.InvalidArgument, "unknown interface %q", iface)
-				}
-			}
-		}
-		buf.WriteString("Decision: fib (no forwarding groups configured)\n")
-		return &pb.ShowTextResponse{Output: buf.String()}, nil
-	}
-	ex, err := s.forwardingMgrFn().Explain(forwarding.ExplainRequest{
-		Interface:   iface,
-		Src:         src,
-		Dst:         dst,
-		Proto:       proto,
-		SrcPort:     sport,
-		DstPort:     dport,
-		SrcPortSet:  sportSet,
-		Application: app,
-	})
-	if err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "%v", err)
-	}
+// RenderTestForwardingExplain renders `test forwarding` explain output
+// identically for gRPC and console CLI (#20372).
+func RenderTestForwardingExplain(ex forwarding.ExplainResult, buf *strings.Builder) {
 	fmt.Fprintf(buf, "Interface: %s\n", ex.Interface)
 	if ex.Policy != "" {
 		fmt.Fprintf(buf, "Policy:    %s (term=%s group=%s)\n", ex.Policy, ex.Term, ex.Group)
@@ -282,5 +211,38 @@ func (s *Server) showTestForwarding(req *pb.ShowTextRequest, buf *strings.Builde
 		fmt.Fprintf(buf, "  %s %-14s state=%-8s share=%3d%% candidate=%-5v elig=%-22s %s\n",
 			mark, m.Name, m.State, m.SharePct, m.Candidate, m.EligReason, m.Why)
 	}
+}
+
+func (s *Server) showTestForwarding(req *pb.ShowTextRequest, buf *strings.Builder) (*pb.ShowTextResponse, error) {
+	rest := strings.TrimPrefix(req.Topic, "test-forwarding:")
+	spec, err := cmdtree.ParseTestForwardingTopic(rest)
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "%v", err)
+	}
+	if s.forwardingMgrFn == nil || s.forwardingMgrFn() == nil {
+		if s.store != nil {
+			if cfg := s.store.ActiveConfig(); cfg != nil && len(cfg.Interfaces.Interfaces) > 0 {
+				if _, ok := config.ResolveForwardingInterface(cfg, spec.Interface); !ok {
+					return nil, status.Errorf(codes.InvalidArgument, "unknown interface %q", spec.Interface)
+				}
+			}
+		}
+		buf.WriteString("Decision: fib (no forwarding groups configured)\n")
+		return &pb.ShowTextResponse{Output: buf.String()}, nil
+	}
+	ex, err := s.forwardingMgrFn().Explain(forwarding.ExplainRequest{
+		Interface:   spec.Interface,
+		Src:         spec.Src,
+		Dst:         spec.Dst,
+		Proto:       spec.Proto,
+		SrcPort:     spec.SrcPort,
+		DstPort:     spec.DstPort,
+		SrcPortSet:  spec.SrcPortSet,
+		Application: spec.Application,
+	})
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "%v", err)
+	}
+	RenderTestForwardingExplain(ex, buf)
 	return &pb.ShowTextResponse{Output: buf.String()}, nil
 }
