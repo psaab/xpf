@@ -17,7 +17,13 @@ import (
 	dpuserspace "github.com/psaab/xpf/pkg/dataplane/userspace"
 )
 
-const captureStreamWriteDeadline = 5 * time.Second
+const (
+	captureStreamWriteDeadline = 5 * time.Second
+	captureTrailerCaptured     = "X-XPF-Capture-Captured"
+	captureTrailerDropped      = "X-XPF-Capture-Dropped"
+	captureTrailerStatus       = "X-XPF-Capture-Status"
+	captureTrailerError        = "X-XPF-Capture-Error"
+)
 
 type userspaceObservabilityProvider interface {
 	CaptureStart(req dpuserspace.CaptureControlRequest) (*dpuserspace.CaptureControlResponse, error)
@@ -265,6 +271,23 @@ func flushAndClearDeadline(rc *http.ResponseController, flusher http.Flusher) er
 	return nil
 }
 
+func sanitizeCaptureTrailerValue(raw string) string {
+	const maxLen = 256
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			b.WriteByte(' ')
+		} else {
+			b.WriteRune(r)
+		}
+		if b.Len() >= maxLen {
+			break
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
 func streamCapturePackets(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -277,7 +300,18 @@ func streamCapturePackets(
 	dw := &deadlineArmingWriter{w: w, rc: rc, d: captureStreamWriteDeadline}
 	flusher, _ := w.(http.Flusher)
 
-	var writePacket func(dpuserspace.CapturePacketWire) error
+	// Announce completion trailers before flushing headers so both PCAPNG and
+	// classic PCAP clients can detect worker-ring drops and mid-stream drain
+	// aborts without relying on out-of-band logs (#20051).
+	w.Header().Add("Trailer", captureTrailerCaptured)
+	w.Header().Add("Trailer", captureTrailerDropped)
+	w.Header().Add("Trailer", captureTrailerStatus)
+	w.Header().Add("Trailer", captureTrailerError)
+
+	var (
+		writePacket  func(dpuserspace.CapturePacketWire) error
+		pcapngWriter *dpuserspace.PCAPNGStreamWriter
+	)
 	if parsed.format == "pcap" {
 		w.Header().Set("Content-Type", "application/vnd.tcpdump.pcap")
 		w.Header().Set("Content-Disposition", `attachment; filename="xpf-capture.pcap"`)
@@ -298,6 +332,7 @@ func streamCapturePackets(
 				return
 			}
 		}
+		pcapngWriter = pw
 		writePacket = pw.WritePacket
 	}
 	if err := flushAndClearDeadline(rc, flusher); err != nil {
@@ -308,38 +343,87 @@ func streamCapturePackets(
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 
-	var written uint64
+	var (
+		written       uint64
+		capturedTotal uint64
+		droppedTotal  uint64
+		drainErr      error
+		writeErr      error
+		status        = "complete"
+	)
+
+loop:
 	for {
 		if ctx.Err() != nil {
-			return
+			status = "cancelled"
+			break
 		}
 		drained, err := obs.CaptureDrain(sessionID, 256)
 		if err != nil {
-			return
+			drainErr = err
+			status = "aborted"
+			break
+		}
+		if drained.CapturedTotal > capturedTotal {
+			capturedTotal = drained.CapturedTotal
+		}
+		if drained.DroppedTotal > droppedTotal {
+			droppedTotal = drained.DroppedTotal
 		}
 		for _, pkt := range drained.Packets {
 			if err := writePacket(pkt); err != nil {
-				return
+				writeErr = err
+				status = "aborted"
+				break loop
 			}
 			written++
 			if parsed.maxPkts > 0 && written >= parsed.maxPkts {
-				_ = flushAndClearDeadline(rc, flusher)
-				return
+				break loop
 			}
 		}
 		if len(drained.Packets) > 0 {
 			if err := flushAndClearDeadline(rc, flusher); err != nil {
-				return
+				writeErr = err
+				status = "aborted"
+				break
 			}
 		}
 		if !drained.Armed && drained.PendingPackets == 0 {
-			return
+			break
 		}
 		select {
 		case <-ctx.Done():
-			return
+			status = "cancelled"
+			break loop
 		case <-ticker.C:
 		}
+	}
+
+	if pcapngWriter != nil && writeErr == nil {
+		var comment string
+		if drainErr != nil {
+			comment = "capture aborted: " + sanitizeCaptureTrailerValue(drainErr.Error())
+		} else if status == "cancelled" {
+			comment = "capture cancelled"
+		}
+		_ = pcapngWriter.WriteInterfaceStats(dpuserspace.PCAPNGInterfaceStats{
+			InterfaceID: 0,
+			Received:    capturedTotal + droppedTotal,
+			Dropped:     droppedTotal,
+			Delivered:   written,
+			Comment:     comment,
+		})
+	}
+	if writeErr == nil {
+		_ = flushAndClearDeadline(rc, flusher)
+	}
+	w.Header().Set(captureTrailerCaptured, strconv.FormatUint(capturedTotal, 10))
+	w.Header().Set(captureTrailerDropped, strconv.FormatUint(droppedTotal, 10))
+	w.Header().Set(captureTrailerStatus, status)
+	if drainErr != nil {
+		w.Header().Set(captureTrailerError, sanitizeCaptureTrailerValue(drainErr.Error()))
+	} else if writeErr != nil {
+		w.Header().Set(captureTrailerError, sanitizeCaptureTrailerValue(writeErr.Error()))
 	}
 }
 

@@ -287,33 +287,53 @@ func buildDataplaneCaptureWriter(
 	kernelIface string,
 	effectiveSnaplen uint32,
 	linkType uint16,
-) (func(dpuserspace.CapturePacketWire) error, error) {
+) (func(dpuserspace.CapturePacketWire) error, func(captured, dropped, delivered uint64, drainErr error) error, error) {
 	switch parsed.format {
 	case "pcapng":
 		pw := dpuserspace.NewPCAPNGStreamWriter(out, effectiveSnaplen)
 		if err := pw.WriteHeader(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if err := pw.WriteInterface(linkType, parsed.iface); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return pw.WritePacket, nil
+		finish := func(captured, dropped, delivered uint64, drainErr error) error {
+			var comment string
+			if drainErr != nil {
+				comment = fmt.Sprintf("capture aborted: %v", drainErr)
+			}
+			return pw.WriteInterfaceStats(dpuserspace.PCAPNGInterfaceStats{
+				InterfaceID: 0,
+				Received:    captured + dropped,
+				Dropped:     dropped,
+				Delivered:   delivered,
+				Comment:     comment,
+			})
+		}
+		return pw.WritePacket, finish, nil
 	case "pcap":
 		pw := dpuserspace.NewPCAPStreamWriter(out, effectiveSnaplen, uint32(linkType))
 		if err := pw.WriteHeader(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return pw.WritePacket, nil
+		finish := func(captured, dropped, _ uint64, drainErr error) error {
+			if dropped > 0 || drainErr != nil {
+				fmt.Fprintf(os.Stderr, "capture summary: %d packets captured (%d dropped in worker rings)\n", captured, dropped)
+			}
+			return nil
+		}
+		return pw.WritePacket, finish, nil
 	default:
 		fmt.Fprintf(out, "Capturing AF_XDP fast-path packets on %s (dir=%s snaplen=%d count=%d timeout=%ds, Ctrl+C to stop)...\n",
 			termsafe.SanitizeForDisplay(kernelIface), parsed.direction, effectiveSnaplen, parsed.count, parsed.timeoutSecs)
-		return func(p dpuserspace.CapturePacketWire) error {
+		writePkt := func(p dpuserspace.CapturePacketWire) error {
 			raw, _ := hex.DecodeString(p.DataHex)
 			ts := time.Unix(int64(p.TsSec), int64(p.TsNsec)).UTC().Format("15:04:05.000000000")
 			fmt.Fprintf(out, "%s %s q=%d dir=%s len=%d/%d link=%d\n",
 				ts, termsafe.SanitizeForDisplay(p.Interface), p.QueueID, p.Direction, len(raw), p.OrigLen, p.LinkType)
 			return nil
-		}, nil
+		}
+		return writePkt, nil, nil
 	}
 }
 
@@ -323,14 +343,35 @@ func streamDataplaneCaptureLoop(
 	sessionID uint64,
 	parsed dataplaneCaptureArgs,
 	writePkt func(dpuserspace.CapturePacketWire) error,
+	onFinish ...func(captured, dropped, delivered uint64, drainErr error) error,
 ) error {
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
-	var printed uint64
+	var (
+		printed       uint64
+		capturedTotal uint64
+		droppedTotal  uint64
+	)
+	finish := func(drainErr error) error {
+		for _, fn := range onFinish {
+			if fn != nil {
+				if ferr := fn(capturedTotal, droppedTotal, printed, drainErr); ferr != nil && drainErr == nil {
+					return ferr
+				}
+			}
+		}
+		return drainErr
+	}
 	for {
 		drained, err := obs.CaptureDrain(sessionID, 256)
 		if err != nil {
-			return err
+			return finish(err)
+		}
+		if drained.CapturedTotal > capturedTotal {
+			capturedTotal = drained.CapturedTotal
+		}
+		if drained.DroppedTotal > droppedTotal {
+			droppedTotal = drained.DroppedTotal
 		}
 		for _, pkt := range drained.Packets {
 			if err := writePkt(pkt); err != nil {
@@ -339,23 +380,23 @@ func streamDataplaneCaptureLoop(
 			printed++
 			if parsed.count > 0 && printed >= parsed.count {
 				if parsed.format == "text" {
-					fmt.Printf("\n%d packets captured (%d dropped in worker rings)\n", drained.CapturedTotal, drained.DroppedTotal)
+					fmt.Printf("\n%d packets captured (%d dropped in worker rings)\n", capturedTotal, droppedTotal)
 				}
-				return nil
+				return finish(nil)
 			}
 		}
 		if !drained.Armed && drained.PendingPackets == 0 {
 			if parsed.format == "text" {
-				fmt.Printf("\n%d packets captured (%d dropped in worker rings)\n", drained.CapturedTotal, drained.DroppedTotal)
+				fmt.Printf("\n%d packets captured (%d dropped in worker rings)\n", capturedTotal, droppedTotal)
 			}
-			return nil
+			return finish(nil)
 		}
 		select {
 		case <-ctx.Done():
 			if parsed.format == "text" {
 				fmt.Println()
 			}
-			return nil
+			return finish(nil)
 		case <-ticker.C:
 		}
 	}
@@ -422,11 +463,11 @@ func (c *CLI) handleMonitorTrafficDataplane(args []string) error {
 	if effectiveSnaplen == 0 {
 		effectiveSnaplen = uint32(parsed.snaplen)
 	}
-	writePkt, err := buildDataplaneCaptureWriter(os.Stdout, parsed, kernelIface, effectiveSnaplen, linkType)
+	writePkt, finish, err := buildDataplaneCaptureWriter(os.Stdout, parsed, kernelIface, effectiveSnaplen, linkType)
 	if err != nil {
 		return err
 	}
-	return streamDataplaneCaptureLoop(ctx, obs, sessionID, parsed, writePkt)
+	return streamDataplaneCaptureLoop(ctx, obs, sessionID, parsed, writePkt, finish)
 }
 
 func (c *CLI) handleRequestSecurityPacketTrace(args []string) error {

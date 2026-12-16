@@ -144,3 +144,72 @@ func TestPCAPNGInitialIDBAndDirectionLinkType(t *testing.T) {
 		t.Fatalf("all with allowMixed=true = (%d, %v), want (%d, nil)", lt, err, LinkTypeEthernet)
 	}
 }
+
+func TestPCAPNGWriteInterfaceStatsBlock_20051(t *testing.T) {
+	var buf bytes.Buffer
+	w := NewPCAPNGStreamWriter(&buf, 256)
+	if err := w.WriteInterface(LinkTypeEthernet, "ge-0/0/0"); err != nil {
+		t.Fatalf("WriteInterface: %v", err)
+	}
+	if err := w.WriteInterfaceStats(PCAPNGInterfaceStats{
+		InterfaceID: 0,
+		TimestampNs: 1700000001_500000000,
+		Received:    5002,
+		Dropped:     5000,
+		Delivered:   2,
+		Comment:     "capture aborted: helper EOF",
+	}); err != nil {
+		t.Fatalf("WriteInterfaceStats: %v", err)
+	}
+
+	raw := buf.Bytes()
+	var isbBody []byte
+	for off := 0; off < len(raw); {
+		btype := binary.LittleEndian.Uint32(raw[off : off+4])
+		blen := int(binary.LittleEndian.Uint32(raw[off+4 : off+8]))
+		if blen < 12 || blen%4 != 0 || off+blen > len(raw) {
+			t.Fatalf("invalid block length %d at %d", blen, off)
+		}
+		if btype == pcapngBlockISB {
+			isbBody = raw[off+8 : off+blen-4]
+		}
+		off += blen
+	}
+	if isbBody == nil {
+		t.Fatalf("missing ISB block (0x00000005) in PCAPNG output")
+	}
+	if len(isbBody) < 12 {
+		t.Fatalf("ISB body too short: %d", len(isbBody))
+	}
+	if ifaceID := binary.LittleEndian.Uint32(isbBody[0:4]); ifaceID != 0 {
+		t.Fatalf("ISB interface_id = %d, want 0", ifaceID)
+	}
+	var gotRecv, gotDrop, gotDeliv uint64
+	var gotComment string
+	for off := 12; off+4 <= len(isbBody); {
+		code := binary.LittleEndian.Uint16(isbBody[off : off+2])
+		olen := int(binary.LittleEndian.Uint16(isbBody[off+2 : off+4]))
+		off += 4
+		if code == pcapngOptEnd {
+			break
+		}
+		val := isbBody[off : off+olen]
+		switch code {
+		case pcapngOptComm:
+			gotComment = string(val)
+		case pcapngOptIsbIfRecv:
+			gotRecv = binary.LittleEndian.Uint64(val)
+		case pcapngOptIsbIfDrop:
+			gotDrop = binary.LittleEndian.Uint64(val)
+		case pcapngOptIsbDeliv:
+			gotDeliv = binary.LittleEndian.Uint64(val)
+		}
+		off += olen + (4-(olen%4))%4
+	}
+	if gotRecv != 5002 || gotDrop != 5000 || gotDeliv != 2 {
+		t.Fatalf("ISB counters = (recv=%d, drop=%d, deliv=%d), want (5002, 5000, 2)", gotRecv, gotDrop, gotDeliv)
+	}
+	if gotComment != "capture aborted: helper EOF" {
+		t.Fatalf("ISB comment = %q, want %q", gotComment, "capture aborted: helper EOF")
+	}
+}

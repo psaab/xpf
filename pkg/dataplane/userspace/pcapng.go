@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 )
 
 const (
@@ -15,17 +16,21 @@ const (
 	// LinkTypeRaw is LINKTYPE_RAW (101) for bare IP tunnel-inner frames.
 	LinkTypeRaw uint16 = 101
 
-	pcapNanoMagic   uint32 = 0xa1b23c4d
-	pcapngBlockSHB  uint32 = 0x0a0d0d0a
-	pcapngBlockIDB  uint32 = 0x00000001
-	pcapngBlockEPB  uint32 = 0x00000006
-	pcapngBOMagic   uint32 = 0x1a2b3c4d
-	pcapngOptEnd    uint16 = 0
-	pcapngOptComm   uint16 = 1
-	pcapngOptIfName uint16 = 2
-	pcapngOptFlags  uint16 = 2
-	pcapngOptApp    uint16 = 4
-	pcapngOptTsRes  uint16 = 9
+	pcapNanoMagic      uint32 = 0xa1b23c4d
+	pcapngBlockSHB     uint32 = 0x0a0d0d0a
+	pcapngBlockIDB     uint32 = 0x00000001
+	pcapngBlockISB     uint32 = 0x00000005
+	pcapngBlockEPB     uint32 = 0x00000006
+	pcapngBOMagic      uint32 = 0x1a2b3c4d
+	pcapngOptEnd       uint16 = 0
+	pcapngOptComm      uint16 = 1
+	pcapngOptIfName    uint16 = 2
+	pcapngOptFlags     uint16 = 2
+	pcapngOptApp       uint16 = 4
+	pcapngOptIsbIfRecv uint16 = 4
+	pcapngOptIsbIfDrop uint16 = 5
+	pcapngOptIsbDeliv  uint16 = 8
+	pcapngOptTsRes     uint16 = 9
 )
 
 // CaptureDirectionLinkType validates a capture direction string and returns
@@ -162,6 +167,57 @@ func (pw *PCAPNGStreamWriter) WritePacket(pkt CapturePacketWire) error {
 		}
 	}
 	return pw.writeEPB(ifaceID, pkt, ifaceName, data)
+}
+
+// PCAPNGInterfaceStats carries cumulative capture statistics emitted in a
+// standard PCAPNG Interface Statistics Block (block type 0x00000005, #20051).
+type PCAPNGInterfaceStats struct {
+	InterfaceID uint32
+	TimestampNs uint64
+	Received    uint64 // isb_ifrecv (option 4)
+	Dropped     uint64 // isb_ifdrop (option 5)
+	Delivered   uint64 // isb_usrdeliv (option 8)
+	Comment     string // opt_comment (option 1), e.g. drain abort reason
+}
+
+// WriteInterfaceStats emits a standard PCAPNG Interface Statistics Block (ISB)
+// recording cumulative received, ring-dropped, and delivered packet counts plus
+// an optional completion/abort comment (#20051).
+func (pw *PCAPNGStreamWriter) WriteInterfaceStats(stats PCAPNGInterfaceStats) error {
+	if err := pw.WriteHeader(); err != nil {
+		return err
+	}
+	if pw.nextIface == 0 {
+		if err := pw.WriteInterface(LinkTypeEthernet, "any"); err != nil {
+			return err
+		}
+	}
+	if stats.InterfaceID >= pw.nextIface {
+		return fmt.Errorf("pcapng ISB interface ID %d out of range (have %d interfaces)", stats.InterfaceID, pw.nextIface)
+	}
+	tsNs := stats.TimestampNs
+	if tsNs == 0 {
+		tsNs = uint64(time.Now().UnixNano())
+	}
+	tsHigh := uint32(tsNs >> 32)
+	tsLow := uint32(tsNs & 0xffffffff)
+
+	var body bytes.Buffer
+	_ = binary.Write(&body, binary.LittleEndian, stats.InterfaceID)
+	_ = binary.Write(&body, binary.LittleEndian, tsHigh)
+	_ = binary.Write(&body, binary.LittleEndian, tsLow)
+	if stats.Comment != "" {
+		writePCAPNGOption(&body, pcapngOptComm, []byte(stats.Comment))
+	}
+	var u64 [8]byte
+	binary.LittleEndian.PutUint64(u64[:], stats.Received)
+	writePCAPNGOption(&body, pcapngOptIsbIfRecv, u64[:])
+	binary.LittleEndian.PutUint64(u64[:], stats.Dropped)
+	writePCAPNGOption(&body, pcapngOptIsbIfDrop, u64[:])
+	binary.LittleEndian.PutUint64(u64[:], stats.Delivered)
+	writePCAPNGOption(&body, pcapngOptIsbDeliv, u64[:])
+	writePCAPNGEndOpt(&body)
+	return writePCAPNGBlock(pw.w, pcapngBlockISB, body.Bytes())
 }
 
 func (pw *PCAPNGStreamWriter) writeIDB(linkType uint16, name string) error {
