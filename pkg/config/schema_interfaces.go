@@ -158,23 +158,26 @@ var schemaInterfaces = &schemaNode{desc: "Interface configuration", wildcard: &s
 			children:      nil,
 		},
 		// inner-vlan-id stays typed (range-validated) so a malformed value
-		// still reports a clean error, but a well-formed inner tag is
-		// HARD-REJECTED at commit by the #5879 canonical per-physical-
-		// interface QinQ gate (validateQinQVLANStackAST, compiler_interfaces_
-		// qinq.go — the #2354 honest-posture gate, generalized to the
-		// aggregate stack across every spelling and both cluster-node views):
-		// the AF_XDP dataplane does not enforce QinQ / stacked-VLAN transit,
-		// so committing an inner tag would be a false promise. The modern
-		// `vlan-tags outer/inner` spelling is intentionally NOT a setSchema
-		// leaf (advertising an unsupported feature would mislead) — the same
-		// gate rejects it. Single 802.1Q tagging via vlan-id is supported.
+		// reports a clean error, and the aggregate per-physical-interface QinQ
+		// gate (validateQinQVLANStackAST, compiler_interfaces_qinq.go, #5879,
+		// #19587, #19725) validates the combined stack across both spellings
+		// (`vlan-id`+`inner-vlan-id` and `vlan-tags outer/inner`) and both
+		// cluster-node views: valid IEEE 802.1ad QinQ stacks (outer 1..4094 +
+		// single inner 1..4094 under `flexible-vlan-tagging`) commit and
+		// forward end-to-end in the userspace dataplane (#19587), while
+		// invalid stacks (missing `flexible-vlan-tagging`, inner without a
+		// positive outer VID, `inner-list`/`inner-range`, malformed `vlan-tags`,
+		// or standalone non-0x8100 outer TPIDs) are HARD-REJECTED at strict
+		// commit. `vlan-tags` carries multi-clause `outer [tpid.]<vid> inner
+		// [tpid.]<vid>` grammar parsed and validated by
+		// compiler_interfaces_qinq.go rather than a single-arg setSchema leaf.
 		//
 		// input-vlan-map / output-vlan-map (per-unit VLAN push/pop/swap
-		// rewrite) are likewise intentionally NOT setSchema leaves: xpf has
-		// no vlan-map consumer, so the rewrite never happens. They are
-		// HARD-REJECTED at commit by the #6178 honesty gate
-		// (validateVLANMapAST, compiler_interfaces_vlanmap.go) rather than
-		// advertised and silently dropped.
+		// rewrite) are intentionally NOT setSchema leaves: xpf has no vlan-map
+		// consumer, so the rewrite never happens. They remain HARD-REJECTED at
+		// commit by the #6178 honesty gate (validateVLANMapAST,
+		// compiler_interfaces_vlanmap.go) rather than advertised and silently
+		// dropped.
 		"inner-vlan-id": {
 			desc:          "Inner VLAN ID (802.1ad QinQ C-TAG)",
 			args:          1,

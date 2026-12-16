@@ -795,13 +795,15 @@ func compileTreeWithDerivedObserver18771(tree *ConfigTree, opts compileOpts, nod
 		return nil, nil, unitAliasErr
 	}
 
-	// #5879: canonical per-physical-interface QinQ / stacked-VLAN honesty
-	// gate — see compiler_interfaces_qinq.go. Runs PRE-expansion beside the
-	// tunnel/zone/table-id/unit-alias union gates: it expands the candidate
-	// once per cluster node itself (node0 AND node1) so the accept/reject
-	// verdict is identical on both nodes and a peer-only-group or
-	// `vlan-tags`-spelled inner tag is caught. Strict hard-rejects an
-	// unsupported inner tag; lenient warns (#1960).
+	// #5879/#19587/#19725: canonical per-physical-interface QinQ / stacked-VLAN
+	// validation gate — see compiler_interfaces_qinq.go. Runs PRE-expansion
+	// beside the tunnel/zone/table-id/unit-alias union gates: it expands the
+	// candidate once per cluster node itself (node0 AND node1) so the
+	// accept/reject verdict is identical on both nodes. Valid outer (1..4094) +
+	// single inner (1..4094) stacks under `flexible-vlan-tagging` commit
+	// cleanly; strict hard-rejects invalid/incomplete QinQ stacks, malformed
+	// `vlan-tags` (`inner-list`/`inner-range`), and standalone non-0x8100 outer
+	// TPIDs, while lenient warns (#1960).
 	qinqWarnings, qinqErr := validateQinQVLANStackAST(tree, opts.lenientQinQVLANStack)
 	if qinqErr != nil {
 		return nil, nil, qinqErr

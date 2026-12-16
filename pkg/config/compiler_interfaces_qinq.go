@@ -6,45 +6,31 @@ import (
 	"strings"
 )
 
-// compiler_interfaces_qinq.go carries the #5879 canonical per-physical-
-// interface QinQ (stacked-VLAN) honesty gate (#14683: two-level unit form;
-// #16433: `vlan-tags` closed world).
+// compiler_interfaces_qinq.go carries the #5879/#19587/#19725 canonical
+// per-physical-interface QinQ (stacked-VLAN) validation gate (#14683:
+// two-level unit form; #16433: `vlan-tags` closed world).
 //
-// Background (#2354): the AF_XDP shim's parse_l2 unwinds exactly ONE VLAN
-// tag, so xpf cannot represent a double-tagged (802.1ad S-tag + 802.1Q
-// C-tag) frame consistently. A committed inner / second tag is a silent
-// functional lie: the frame keeps eth_proto=0x8100, the dispatch `_` arm
-// XDP_PASSes it to the kernel forwarding path, and it is never firewalled.
-// #2354 rejected the one obvious spelling — a per-unit `inner-vlan-id`
-// leaf — at commit.
+// History & current posture (#19587, #19725, #20325):
+// Originally (#2354/#5879) the AF_XDP shim unwound only one VLAN tag and every
+// inner tag was hard-rejected. #19587 implemented IEEE 802.1ad QinQ transit
+// end-to-end (opt-in XDP `QINQ_ENABLED` steering, 22-byte stacked header
+// parse/rewrite, distinct synthetic LogicalOnly ifindexes). Valid stacked QinQ
+// units — an outer VID in 1..4094 paired with a single inner VID in 1..4094 on
+// a parent interface with `flexible-vlan-tagging`, spelled via either
+// `vlan-id`+`inner-vlan-id` or `vlan-tags outer [tpid.]<vid> inner
+// [tpid.]<vid>` — now commit cleanly.
 //
-// #5879: that gate validated a LOCAL statement SHAPE (a literal
-// `inner-vlan-id` leaf on the committing node's own expansion), not the
-// AGGREGATE effective per-physical-interface VLAN stack. Two classes of
-// unsupported QinQ therefore bypassed it:
-//
-//  1. A DIFFERENT inner-tag spelling. `vlan-tags outer <x> inner <y>` (the
-//     modern Junos stacked-VLAN syntax) is not in setSchema and has no
-//     compiler consumer, so it parse-accepts and is silently dropped — the
-//     #2354 gate never looked at `vlan-tags`. The inner half can even be
-//     SPLIT across two set statements (`vlan-tags outer 100` +
-//     `vlan-tags inner 200`), so no single leaf is the recognizable
-//     `inner-vlan-id` the old gate keyed on.
-//  2. A PEER-ONLY node view. An `inner-vlan-id` (or `vlan-tags inner`)
-//     living under `groups node1` + `apply-groups "${node}"` never
-//     materializes when the candidate is compiled for node0, so a commit
-//     ON node0 accepted a stack that renders unsupported QinQ on node1 — an
-//     active/standby posture disagreement (the standby silently PASSes to
-//     the kernel what the primary firewalls, a zone-policy bypass on one
-//     node of the pair).
-//
-// This gate builds the canonical inner/outer tag stack per (interface,
-// unit) from BOTH the `vlan-id`/`inner-vlan-id` and the `vlan-tags outer/
-// inner` spellings (combined onto one statement OR split across several),
-// and evaluates it against the effective view for EVERY cluster node — the
-// node0 AND node1 `${node}`/apply-groups expansions — so a QinQ stack split
-// across spellings, statements, or a peer-only group is caught on whichever
-// node commits. Any INNER (second) tag is unsupported.
+// This gate builds the canonical outer/inner tag stack per (interface, unit)
+// across BOTH spellings (combined onto one statement OR split across several)
+// and evaluates it against the effective view for EVERY cluster node (node0
+// AND node1 `${node}`/apply-groups + interface-range expansions) so the
+// accept/reject verdict is HA-symmetric. It HARD-REJECTS invalid or
+// unsupported stacks:
+//   - inner tag without a positive outer tag (`1..4094`, including outer 0)
+//   - valid outer+inner QinQ stack without `flexible-vlan-tagging` on the parent
+//   - malformed `vlan-tags`, `inner-list`, `inner-range`, `inner-vlan-id-range`,
+//     or invalid VIDs/TPIDs (#16433)
+//   - standalone non-0x8100 outer TPID without a paired inner tag (#19725)
 //
 // #14683: the collector enumerates units with namedInstances (the same
 // helper compileInterfaces uses), so the two-level hierarchical form
@@ -449,8 +435,10 @@ func collectQinQFromInterfacesNodes(ifacesNodes []*Node, out map[string]qinqFind
 }
 
 // collectQinQFindings records every (interface, unit) whose canonical
-// stack carries an unsupported inner tag into out, across the aggregate
-// effective view for every cluster node the #5879 invariant requires:
+// VLAN stack violates the #5879/#16433/#19587/#19725 QinQ admission contract
+// (invalid/malformed `vlan-tags`, standalone non-0x8100 outer TPID, inner tag
+// without a positive outer tag, or QinQ stack missing `flexible-vlan-tagging`)
+// across the aggregate effective view for every cluster node:
 // the concrete VLAN stack the compiler would render after
 // `${node}`/apply-groups expansion and interface-range expansion.
 //

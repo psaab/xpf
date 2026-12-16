@@ -1025,22 +1025,18 @@ type compileOpts struct {
 	// boot while new strict commits reject them.
 	lenientForwardingFilters bool
 
-	// lenientQinQVLANStack (#5879, #16433) downgrades the canonical
-	// per-physical-interface QinQ / stacked-VLAN honesty gate
-	// (validateQinQVLANStackAST: an aggregate inner/second VLAN tag spelled
-	// `inner-vlan-id` OR `vlan-tags inner`/`inner-*`, or a `vlan-tags`
-	// statement that is not exactly `outer <vid>` (#16433), possibly split
-	// across statements or contributed by a peer-only group) from a hard
-	// error to a warning on the tolerant load
-	// / peer-sync paths. The AF_XDP dataplane unwinds a single VLAN tag, so
-	// an inner tag was already silently dropped on every binary up to this
-	// gate; an already-persisted or peer-synced config may carry one, and an
-	// upgrading / receiving node must still boot through it (warn) rather
-	// than fail-closed-on-load (#1960 class). Commit / commit-check stay
-	// strict — a new operator edit whose stacked-VLAN stack the dataplane
-	// cannot honour is rejected loudly. Same doctrine as
-	// lenientUnsupportedInterfaceStanzas (#2008 H9/H10), whose QinQ half this
-	// gate subsumes.
+	// lenientQinQVLANStack (#5879, #16433, #19587, #19725) downgrades the
+	// canonical per-physical-interface QinQ / stacked-VLAN validation gate
+	// (validateQinQVLANStackAST) from a hard error to a warning on the
+	// tolerant load / peer-sync paths. Valid 802.1ad QinQ stacks (outer
+	// 1..4094 + single inner 1..4094 under `flexible-vlan-tagging`, spelled
+	// via `vlan-id`+`inner-vlan-id` or `vlan-tags outer/inner`) are supported
+	// end-to-end (#19587); invalid or unsupported stacks (missing
+	// `flexible-vlan-tagging`, inner tag without a positive outer tag,
+	// `inner-list`/`inner-range`, malformed `vlan-tags`, or standalone
+	// non-0x8100 outer TPIDs, possibly split across statements or contributed
+	// by a peer-only group) fail strict commit / commit-check and warn on
+	// tolerant load / peer-sync so an upgrading node still boots (#1960).
 	lenientQinQVLANStack bool
 
 	// lenientVLANMap (#6178) downgrades the input-vlan-map / output-vlan-map
