@@ -401,20 +401,42 @@ func (m *Manager) buildGracefulShutdownWithdrawBatchesLocked(in GracefulShutdown
 			ifaceNames = append(ifaceNames, name)
 		}
 		sort.Strings(ifaceNames)
-		var igpLines []string
-		for _, name := range ifaceNames {
-			entry := byIface[name]
-			sort.Strings(entry.ospf)
-			sort.Strings(entry.ospfv3)
-			igpLines = append(igpLines, "interface "+name)
-			igpLines = append(igpLines, entry.ospf...)
-			igpLines = append(igpLines, entry.ospfv3...)
-			if entry.isis {
-				igpLines = append(igpLines, "no ip router isis xpf", "no ipv6 router isis xpf")
+		if includeAll {
+			// #20115: in degraded/forceAll mode, AllOwned \ AllDemoted can
+			// include peer-owned interfaces that FRR never configured. Because
+			// `vtysh -c` fails-stop on CMD_WARNING_CONFIG_FAILED, isolate each
+			// interface/protocol withdrawal into its own batch so an absent
+			// early line never aborts withdrawal of later live IGP adjacencies.
+			for _, name := range ifaceNames {
+				entry := byIface[name]
+				sort.Strings(entry.ospf)
+				sort.Strings(entry.ospfv3)
+				for _, cmd := range entry.ospf {
+					batches = append(batches, []string{"interface " + name, cmd, "exit"})
+				}
+				for _, cmd := range entry.ospfv3 {
+					batches = append(batches, []string{"interface " + name, cmd, "exit"})
+				}
+				if entry.isis {
+					batches = append(batches, []string{"interface " + name, "no ip router isis xpf", "no ipv6 router isis xpf", "exit"})
+				}
 			}
-			igpLines = append(igpLines, "exit")
+		} else {
+			var igpLines []string
+			for _, name := range ifaceNames {
+				entry := byIface[name]
+				sort.Strings(entry.ospf)
+				sort.Strings(entry.ospfv3)
+				igpLines = append(igpLines, "interface "+name)
+				igpLines = append(igpLines, entry.ospf...)
+				igpLines = append(igpLines, entry.ospfv3...)
+				if entry.isis {
+					igpLines = append(igpLines, "no ip router isis xpf", "no ipv6 router isis xpf")
+				}
+				igpLines = append(igpLines, "exit")
+			}
+			batches = append(batches, igpLines)
 		}
-		batches = append(batches, igpLines)
 	}
 
 	// Section 3: #19109 RIP (`router rip[ vrf <vrf>]`).

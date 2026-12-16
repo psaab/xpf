@@ -416,24 +416,127 @@ func TestGracefulShutdownWithdrawCleanVsDegradedStandby19109(t *testing.T) {
 			AllDemoted:     allDemoted,
 		})
 		got := exec.ShutdownBatchesSnapshot()
-		// All 4 sections (BGP, IGP, RIP, IFNAME statics) must execute even when
-		// section 1 returned a vtysh error.
-		if len(got) != 4 {
-			t.Fatalf("degraded standby section isolation ran %d batches (%q), want all 4 sections", len(got), got)
+		// All 4 sections (BGP, isolated per-interface/protocol IGP batches per
+		// #20115, RIP, IFNAME statics) must execute in order even when section 1
+		// returned a vtysh error.
+		if len(got) < 5 {
+			t.Fatalf("degraded standby section isolation ran %d batches (%q), want BGP + isolated IGP + RIP + statics", len(got), got)
 		}
 		if !strings.HasPrefix(got[0][0], "router bgp ") {
 			t.Errorf("batch 0 = %q, want BGP section first", got[0])
 		}
-		if !strings.HasPrefix(got[1][0], "interface ") {
-			t.Errorf("batch 1 = %q, want interface-mode IGP section second", got[1])
+		igpEnd := 1
+		for igpEnd < len(got) && strings.HasPrefix(got[igpEnd][0], "interface ") {
+			igpEnd++
 		}
-		if !strings.HasPrefix(got[2][0], "router rip") {
-			t.Errorf("batch 2 = %q, want RIP section third", got[2])
+		if igpEnd == 1 {
+			t.Fatalf("expected isolated interface-mode IGP batches after BGP, got %q", got)
 		}
-		if !strings.HasPrefix(got[3][0], "no ip") {
-			t.Errorf("batch 3 = %q, want IFNAME static section fourth", got[3])
+		if igpEnd+2 != len(got) {
+			t.Fatalf("unexpected trailing batch count after %d IGP batches: total=%d (%q)", igpEnd-1, len(got), got)
+		}
+		if !strings.HasPrefix(got[igpEnd][0], "router rip") {
+			t.Errorf("batch %d = %q, want RIP section after IGP", igpEnd, got[igpEnd])
+		}
+		if !strings.HasPrefix(got[igpEnd+1][0], "no ip") {
+			t.Errorf("batch %d = %q, want IFNAME static section last", igpEnd+1, got[igpEnd+1])
 		}
 	})
+}
+
+// TestGracefulShutdownWithdrawDegradedIGPIsolation20115 verifies that in
+// degraded or forceAll mode, each interface/protocol IGP withdrawal runs in its
+// own vtysh batch so a CMD_WARNING_CONFIG_FAILED on an absent lexicographically
+// earlier interface (or sibling protocol on the same interface) never aborts
+// withdrawal of later live OSPF/OSPFv3/IS-IS adjacencies (#20115).
+func TestGracefulShutdownWithdrawDegradedIGPIsolation20115(t *testing.T) {
+	allOwned, _, allDemoted := shutdownWithdrawTestFixtures19109()
+
+	for _, tc := range []struct {
+		name     string
+		degraded bool
+		removeCf bool
+	}{
+		{name: "degraded flag isolates IGP batches", degraded: true},
+		{name: "unreadable frr.conf forceAll isolates IGP batches", removeCf: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			confPath := filepath.Join(t.TempDir(), "frr.conf")
+			exec := &RecordingExecutor{
+				ShutdownBatchErrFn: func(lines []string) error {
+					// Simulate FRR vtysh fail-stop when ge-0-0-1's OSPF area is absent.
+					joined := strings.Join(lines, "\n")
+					if strings.Contains(joined, "interface ge-0-0-1") && strings.Contains(joined, "no ip ospf area") {
+						return errors.New("CMD_WARNING_CONFIG_FAILED: ge-0-0-1 ospf area absent")
+					}
+					return nil
+				},
+			}
+			m := NewForTest(confPath, exec)
+			if err := m.ApplyFull(allDemoted); err != nil {
+				t.Fatalf("ApplyFull: %v", err)
+			}
+			if tc.degraded {
+				m.degraded.Store(true)
+			}
+			if tc.removeCf {
+				if err := os.Remove(confPath); err != nil {
+					t.Fatalf("remove frr.conf: %v", err)
+				}
+				// Replace with a directory so readFRRConfNoFollow19532 fails
+				// with a real non-ENOENT read error (even under root) and sets
+				// forceAll=true.
+				if err := os.Mkdir(confPath, 0o700); err != nil {
+					t.Fatalf("mkdir frr.conf: %v", err)
+				}
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			m.StopWithGracefulWithdraw(ctx, &GracefulShutdownWithdrawInput{
+				AllOwned:       allOwned,
+				PreResignOwned: allDemoted,
+				AllDemoted:     allDemoted,
+			})
+
+			batches := exec.ShutdownBatchesSnapshot()
+			// Verify every IGP batch targets exactly one interface and that
+			// later live interfaces AND sibling OSPFv3 on ge-0-0-1 executed in
+			// separate batches after the failing ge-0-0-1 OSPF batch.
+			var sawLiveOSPF2, sawLiveOSPF4, sawSiblingOSPFv3, sawLiveISIS bool
+			for _, b := range batches {
+				if len(b) == 0 || !strings.HasPrefix(b[0], "interface ") {
+					continue
+				}
+				ifaceCount := 0
+				for _, line := range b {
+					if strings.HasPrefix(line, "interface ") {
+						ifaceCount++
+					}
+				}
+				if ifaceCount != 1 {
+					t.Fatalf("degraded IGP batch combined %d interfaces (%q); an absent early interface would abort later ones (#20115)", ifaceCount, b)
+				}
+				joined := strings.Join(b, "\n")
+				if strings.Contains(joined, "interface ge-0-0-1\nno ipv6 ospf6 area 0.0.0.0") {
+					sawSiblingOSPFv3 = true
+				}
+				if strings.Contains(joined, "interface ge-0-0-2.50\nno ip ospf area 0.0.0.0") {
+					sawLiveOSPF2 = true
+				}
+				if strings.Contains(joined, "interface ge-0-0-4\nno ip ospf area 0.0.0.1") {
+					sawLiveOSPF4 = true
+				}
+				if strings.Contains(joined, "interface lo0\nno ip router isis xpf") {
+					sawLiveISIS = true
+				}
+			}
+			if !sawSiblingOSPFv3 || !sawLiveOSPF2 || !sawLiveOSPF4 || !sawLiveISIS {
+				t.Fatalf("missing isolated live IGP withdrawals after ge-0-0-1 OSPF error: siblingV3=%v ospf2=%v ospf4=%v isis=%v batches=%q",
+					sawSiblingOSPFv3, sawLiveOSPF2, sawLiveOSPF4, sawLiveISIS, batches)
+			}
+		})
+	}
 }
 
 // TestGracefulShutdownWithdrawCooperatesWithOwedNHT19109 pins that an owed
