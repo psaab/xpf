@@ -10,12 +10,60 @@ let interfaces = [];
 let ratesData = { total: [], interfaces: {} };
 let selected = null;
 
+// Shared authenticated API fetch gate (#20135): caps overlapping /api/v1/*
+// requests across app.js (pollFast/pollSlow) and features.js (pollFeatures) to
+// 2 in-flight per tab so legitimate Basic-auth dashboard bursts stay strictly
+// below the server's 5-in-flight bcrypt verifier cap (even with two open tabs).
+function getApiFetchGate() {
+  const root = typeof globalThis === 'object' && globalThis ? globalThis : null;
+  if (root && root.__xpfApiFetchGate) return root.__xpfApiFetchGate;
+  const MAX_CONCURRENT = 2;
+  let active = 0;
+  const waiters = [];
+  const drain = () => {
+    while (active < MAX_CONCURRENT && waiters.length > 0) {
+      waiters.shift()();
+    }
+  };
+  const gate = {
+    run(fn) {
+      return new Promise((resolve, reject) => {
+        const start = () => {
+          active += 1;
+          Promise.resolve()
+            .then(fn)
+            .then(
+              (v) => { active -= 1; drain(); resolve(v); },
+              (e) => { active -= 1; drain(); reject(e); },
+            );
+        };
+        if (active < MAX_CONCURRENT) start();
+        else waiters.push(start);
+      });
+    },
+  };
+  if (root) root.__xpfApiFetchGate = gate;
+  return gate;
+}
+
+const API_FETCH_TIMEOUT_MS = 4000;
+
 async function apiGet(path) {
-  const r = await fetch(path, { cache: 'no-store', credentials: 'same-origin' });
-  if (!r.ok) throw new Error(path + ': HTTP ' + r.status);
-  const j = await r.json();
-  if (j && Object.prototype.hasOwnProperty.call(j, 'data')) return j.data;
-  return j;
+  return getApiFetchGate().run(async () => {
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), API_FETCH_TIMEOUT_MS) : null;
+    try {
+      const opts = { cache: 'no-store', credentials: 'same-origin' };
+      if (controller) opts.signal = controller.signal;
+      const r = await fetch(path, opts);
+      if (!r.ok) throw new Error(path + ': HTTP ' + r.status);
+      const j = await r.json();
+      if (j && Object.prototype.hasOwnProperty.call(j, 'data')) return j.data;
+      return j;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  });
 }
 
 // fetchHealth parses structured /health payloads even on HTTP 503 so degraded
@@ -461,11 +509,30 @@ async function pollSlow() {
   );
 }
 
+let fastPollInFlight = false;
+let fastPollQueued = false;
+
+async function runPollFast() {
+  if (fastPollInFlight) {
+    fastPollQueued = true;
+    return;
+  }
+  fastPollInFlight = true;
+  try {
+    do {
+      fastPollQueued = false;
+      await pollFast();
+    } while (fastPollQueued);
+  } finally {
+    fastPollInFlight = false;
+  }
+}
+
 function setWindow(w) {
   activeWindow = w;
   $('win-10m').classList.toggle('active', w === '10m');
   $('win-24h').classList.toggle('active', w === '24h');
-  pollFast();
+  runPollFast();
 }
 
 $('win-10m').addEventListener('click', () => setWindow('10m'));
@@ -485,5 +552,5 @@ function loop(fn, ms) {
   document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });
 }
 
-loop(pollFast, 2000);
+loop(runPollFast, 2000);
 loop(pollSlow, 5000);

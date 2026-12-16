@@ -47,7 +47,11 @@
 // (dynamicAuthMiddleware's pass-through) never consults the tracker at all —
 // there is no credential to fail — so local automation on an open loopback
 // listener is untouched. A loopback listener WITH api-auth is throttled like
-// any other: success resets, so correct credentials never notice.
+// any other: success clears observed failures, while overlapping in-flight
+// verifications per (source, account) or global Basic username remain capped
+// at authThrottleAccountFailures (5) to bound concurrent bcrypt CPU (#10825,
+// #20135). Built-in clients such as the Web UI dashboard bound concurrent
+// authenticated fan-out strictly below this cap.
 package api
 
 import (

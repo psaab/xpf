@@ -7,20 +7,59 @@
   const FETCH_TIMEOUT_MS = 4000;
   const MAX_EPHEMERAL_ROUTE_ROWS = 500;
 
+  // Share the per-tab authenticated API concurrency gate initialized by app.js
+  // (or create it lazily if loaded standalone) so overlapping pollFast +
+  // pollSlow + pollFeatures bursts stay strictly below the server's 5-in-flight
+  // Basic-auth verifier cap (#20135). Timeout starts after acquiring a slot so
+  // queued requests never burn FETCH_TIMEOUT_MS while waiting.
+  function getApiFetchGate() {
+    const root = typeof globalThis === 'object' && globalThis ? globalThis : null;
+    if (root && root.__xpfApiFetchGate) return root.__xpfApiFetchGate;
+    const MAX_CONCURRENT = 2;
+    let active = 0;
+    const waiters = [];
+    const drain = () => {
+      while (active < MAX_CONCURRENT && waiters.length > 0) {
+        waiters.shift()();
+      }
+    };
+    const gate = {
+      run(fn) {
+        return new Promise((resolve, reject) => {
+          const start = () => {
+            active += 1;
+            Promise.resolve()
+              .then(fn)
+              .then(
+                (v) => { active -= 1; drain(); resolve(v); },
+                (e) => { active -= 1; drain(); reject(e); },
+              );
+          };
+          if (active < MAX_CONCURRENT) start();
+          else waiters.push(start);
+        });
+      },
+    };
+    if (root) root.__xpfApiFetchGate = gate;
+    return gate;
+  }
+
   async function fetchData(path) {
-    const controller = typeof AbortController === 'function' ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS) : null;
-    try {
-      const opts = { cache: 'no-store', credentials: 'same-origin' };
-      if (controller) opts.signal = controller.signal;
-      const resp = await fetch(path, opts);
-      if (!resp.ok) throw new Error(path + ': HTTP ' + resp.status);
-      const body = await resp.json();
-      if (body && Object.prototype.hasOwnProperty.call(body, 'data')) return body.data;
-      return body;
-    } finally {
-      if (timer !== null) clearTimeout(timer);
-    }
+    return getApiFetchGate().run(async () => {
+      const controller = typeof AbortController === 'function' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS) : null;
+      try {
+        const opts = { cache: 'no-store', credentials: 'same-origin' };
+        if (controller) opts.signal = controller.signal;
+        const resp = await fetch(path, opts);
+        if (!resp.ok) throw new Error(path + ': HTTP ' + resp.status);
+        const body = await resp.json();
+        if (body && Object.prototype.hasOwnProperty.call(body, 'data')) return body.data;
+        return body;
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+      }
+    });
   }
 
   function makeEl(tag, cls, text) {

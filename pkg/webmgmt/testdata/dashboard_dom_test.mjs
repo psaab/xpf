@@ -77,6 +77,9 @@ function loadApp(fetchImpl) {
     document,
     fetch: fetchImpl,
     setInterval: () => 0,
+    setTimeout,
+    clearTimeout,
+    AbortController,
     encodeURIComponent,
     Number, String, Boolean, Array, Object, Math, Map, Set, Promise, Error, Date,
     console,
@@ -446,4 +449,151 @@ function okJSON(data) {
   assert.match(f2.get('cni-route-table').allText(), /ephemeral route data unavailable.*HTTP 403/);
 }
 
-console.log('ALL WebUI DOM behavioral tests PASSED (#19765-#19770, #19772, #19773, #19775, #19776, #20194, #20360)');
+// #20135: Combined pollFast + pollSlow + pollFeatures fan-out must stay bounded below the 5-in-flight auth cap
+{
+  const byId = new Map(htmlIds.map((id) => [id, new FakeEl('div', id)]));
+  byId.get('degraded').hidden = true;
+  byId.get('if-detail').hidden = true;
+  const visListeners = [];
+  const doc = {
+    hidden: true,
+    getElementById: (id) => {
+      const e = byId.get(id);
+      assert.ok(e, 'missing index.html id: ' + id);
+      return e;
+    },
+    createElement: (tag) => new FakeEl(tag),
+    createElementNS: (_ns, tag) => new FakeEl(tag),
+    addEventListener: (ev, fn) => { if (ev === 'visibilitychange') visListeners.push(fn); },
+  };
+  let activeAuth = 0;
+  let peakAuth = 0;
+  let totalAuth = 0;
+  const sharedCtx = vm.createContext({
+    document: doc,
+    fetch: async (url) => {
+      const isAuthed = url.startsWith('/api/v1/');
+      if (isAuthed) {
+        totalAuth += 1;
+        activeAuth += 1;
+        if (activeAuth > peakAuth) peakAuth = activeAuth;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      if (isAuthed) activeAuth -= 1;
+      if (url === '/health') return okJSON({ status: 'ok' });
+      if (url === '/api/v1/interfaces' || url === '/api/v1/security/nat/pools' || url === '/api/v1/routes' ||
+          url === '/api/v1/state/lb/agents' || url === '/api/v1/routing/ephemeral/sources' ||
+          url === '/api/v1/routing/ephemeral/routes') {
+        return okJSON([]);
+      }
+      if (url.startsWith('/api/v1/rates')) return okJSON({ total: [], interfaces: {} });
+      if (url === '/api/v1/security/vrrp') return okJSON({ instances: [] });
+      if (url === '/api/v1/services/flow-exporters') return okJSON({ collectors: [] });
+      return okJSON({});
+    },
+    setInterval: () => 0,
+    setTimeout,
+    clearTimeout,
+    AbortController,
+    encodeURIComponent,
+    Number, String, Boolean, Array, Object, Math, Map, Set, Promise, Error, Date,
+    console,
+  });
+  vm.runInContext(appJS, sharedCtx, { filename: 'app.js' });
+  vm.runInContext(featuresJS, sharedCtx, { filename: 'features.js' });
+
+  // Trigger all 3 pollers (pollFast, pollSlow, pollFeatures) at the exact same instant.
+  doc.hidden = false;
+  for (const fn of visListeners) fn();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+
+  assert.equal(totalAuth, 16, 'expected all 16 authenticated dashboard /api/v1/* endpoints to complete');
+  assert.ok(peakAuth >= 1 && peakAuth <= 2, 'peak concurrent authenticated fetches = ' + peakAuth + ', must be <= 2 (< 5 auth throttle cap)');
+  assert.equal(byId.get('conn').textContent, 'live');
+}
+
+// #20135 review fold: 2 stalled apiGet calls must abort on timeout and release gate slots (no deadlock),
+// and repeated rapid setWindow clicks must coalesce instead of growing waiters unboundedly.
+{
+  const byId = new Map(htmlIds.map((id) => [id, new FakeEl('div', id)]));
+  byId.get('degraded').hidden = true;
+  byId.get('if-detail').hidden = true;
+  let featuresVis = null;
+  const doc = {
+    hidden: true,
+    getElementById: (id) => {
+      const e = byId.get(id);
+      assert.ok(e, 'missing index.html id: ' + id);
+      return e;
+    },
+    createElement: (tag) => new FakeEl(tag),
+    createElementNS: (_ns, tag) => new FakeEl(tag),
+    addEventListener: (ev, fn) => { if (ev === 'visibilitychange') featuresVis = fn; },
+  };
+  let stallRemaining = 2;
+  let fastStatusCalls = 0;
+  let lbCalls = 0;
+  const fastTimeout = (fn, ms) => setTimeout(fn, ms >= 4000 ? 15 : ms);
+  const ctx = vm.createContext({
+    document: doc,
+    fetch: (url, opts) => {
+      if (url === '/api/v1/security/bgp-stall' || (url === '/api/v1/routing/bgp?type=summary' && stallRemaining > 0) || (url === '/api/v1/routing/ospf' && stallRemaining > 0)) {
+        stallRemaining -= 1;
+        return new Promise((_resolve, reject) => {
+          assert.ok(opts && opts.signal, 'apiGet must pass AbortController signal to fetch');
+          opts.signal.addEventListener('abort', () => {
+            const err = new Error('aborted');
+            err.name = 'AbortError';
+            reject(err);
+          });
+        });
+      }
+      if (url === '/api/v1/status') fastStatusCalls += 1;
+      if (url === '/api/v1/state/lb') lbCalls += 1;
+      if (url === '/health') return Promise.resolve(okJSON({ status: 'ok' }));
+      if (url === '/api/v1/interfaces' || url === '/api/v1/security/nat/pools' || url === '/api/v1/routes' ||
+          url === '/api/v1/state/lb/agents' || url === '/api/v1/routing/ephemeral/sources' ||
+          url === '/api/v1/routing/ephemeral/routes') {
+        return Promise.resolve(okJSON([]));
+      }
+      if (url.startsWith('/api/v1/rates')) return Promise.resolve(okJSON({ total: [], interfaces: {} }));
+      if (url === '/api/v1/security/vrrp') return Promise.resolve(okJSON({ instances: [] }));
+      if (url === '/api/v1/services/flow-exporters') return Promise.resolve(okJSON({ collectors: [] }));
+      return Promise.resolve(okJSON({}));
+    },
+    setInterval: () => 0,
+    setTimeout: fastTimeout,
+    clearTimeout,
+    AbortController,
+    encodeURIComponent,
+    Number, String, Boolean, Array, Object, Math, Map, Set, Promise, Error, Date,
+    console,
+  });
+  vm.runInContext(appJS, ctx, { filename: 'app.js' });
+  vm.runInContext(featuresJS, ctx, { filename: 'features.js' });
+
+  // Launch 2 stalled apiGet calls filling both gate slots, alongside pollFast + features.
+  doc.hidden = false;
+  const p1 = ctx.apiGet('/api/v1/routing/bgp?type=summary').catch(() => 'timed-out');
+  const p2 = ctx.apiGet('/api/v1/routing/ospf').catch(() => 'timed-out');
+  const pFast = ctx.runPollFast();
+  if (featuresVis) featuresVis();
+  const [r1, r2] = await Promise.all([p1, p2, pFast]);
+  await new Promise((resolve) => setTimeout(resolve, 60));
+
+  assert.equal(r1, 'timed-out');
+  assert.equal(r2, 'timed-out');
+  assert.ok(fastStatusCalls >= 1, 'pollFast must recover after stalled apiGet slots time out');
+  assert.ok(lbCalls >= 1, 'features.js must recover after stalled apiGet slots time out');
+
+  // Rapidly spam setWindow 10 times while a poll is running; coalescing must cap extra polls to <= 2.
+  const beforeSpam = fastStatusCalls;
+  for (let i = 0; i < 10; i++) {
+    ctx.setWindow(i % 2 === 0 ? '24h' : '10m');
+  }
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  const spamDelta = fastStatusCalls - beforeSpam;
+  assert.ok(spamDelta >= 1 && spamDelta <= 2, '10 rapid setWindow clicks must coalesce to <= 2 polls, got ' + spamDelta);
+}
+
+console.log('ALL WebUI DOM behavioral tests PASSED (#19765-#19770, #19772, #19773, #19775, #19776, #20135, #20194, #20360)');
