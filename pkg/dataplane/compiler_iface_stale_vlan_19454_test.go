@@ -688,8 +688,9 @@ func TestStripUnmanagedInterfacesStaleVLANFallbackOnLinkDelError19454(t *testing
 //     branch immediately leaks into ManagedInterfaces (RED-on-revert).
 //   - Protected parents (fxp*, em*, fab*, LocalFabricMember, FabricMembers,
 //     Fabric1Interface, ControlInterface bare/unit with VlanID!=Number,
-//     System.ManagementInterface, #1922 lifeline, double-dotted child of a
-//     protected dotted link) are untouched.
+//     #1922 lifeline, double-dotted child of a protected dotted link) are
+//     untouched, while the unsettable System.ManagementInterface field does
+//     not silently shield an unprotected parent (#20354).
 //   - Lenient-loaded #14574 ensuredVLANIfindexes and outer 802.1Q VLANs with
 //     local stacked children (QinQ inner VLAN or IPVLAN) are untouched, while
 //     a foreign-ns link with a colliding ParentIndex does NOT block deletion.
@@ -899,6 +900,7 @@ func TestStripUnmanagedInterfacesPreservesProtectedAndNonXpfDottedLinks19454(t *
 		"ge-0-0-1.77": true,
 		"ge-0-0-2.99": true,
 		"ge-0-0-3.78": true,
+		"mgmt9.100":   true,
 	}
 	if len(deleted) != len(wantDeleted) {
 		t.Fatalf("deleted = %v, want exactly %v", deleted, wantDeleted)

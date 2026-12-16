@@ -1785,6 +1785,7 @@ func buildInterfaceNetworkdModels(cfg *config.Config, result *CompileResult, see
 	// interfaces reaching applyEthtool.
 	ensureEthtoolForcedLoaded()
 	physPlans := planPhysDesired(cfg)
+	protectedMgmt := resolveProtectedMgmtSet()
 
 	// Collect managed interface info for networkd config generation.
 	// Iterate over configured interfaces (not zones) to get a clean
@@ -2124,7 +2125,7 @@ func buildInterfaceNetworkdModels(cfg *config.Config, result *CompileResult, see
 					subName := fmt.Sprintf("%s.%d", linuxName, unit.VlanID)
 					if unit.InnerVlanID > 0 {
 						outerMTU := vlanParentMTU(effectiveCfg, linuxName, physPlans)
-						ensureQinQOuterCarrierNetworkdModel20120(cfg, result, seen, ifCfg, effectiveCfg, linuxName, unit.VlanID, outerMTU, mgmtVRFName)
+						ensureQinQOuterCarrierNetworkdModel20120(cfg, result, seen, ifCfg, effectiveCfg, linuxName, unit.VlanID, outerMTU, mgmtVRFName, protectedMgmt)
 						subName = config.QinQSubInterfaceName(linuxName, unit.VlanID, unit.InnerVlanID)
 					}
 					if !seen[subName] {
@@ -2166,7 +2167,7 @@ func buildInterfaceNetworkdModels(cfg *config.Config, result *CompileResult, see
 							KeepAddresses:      (isVRRPReth || unitCarriesStandaloneVRRP(unit)) && !unitDisabled,
 							KeepForeignStatic:  unitCarriesStandaloneVRRP(unit) && !unitDisabled,
 							VRFName:            mgmtVRFName,
-							RequiredForOnline:  isExplicitMgmtOnline(cfg.System.ManagementInterface, subName),
+							RequiredForOnline:  isProtectedMgmtOnline(protectedMgmt, subName),
 						})
 					}
 				}
@@ -2295,7 +2296,7 @@ func buildInterfaceNetworkdModels(cfg *config.Config, result *CompileResult, see
 					KeepAddresses: (isVRRPReth || interfaceCarriesStandaloneVRRP(effectiveCfg)) && !rowDisabled,
 					// #15061: standalone VIPs are foreign to networkd.
 					KeepForeignStatic: interfaceCarriesStandaloneVRRP(effectiveCfg) && !rowDisabled,
-					RequiredForOnline: isExplicitMgmtOnline(cfg.System.ManagementInterface, linuxName),
+					RequiredForOnline: isProtectedMgmtOnline(protectedMgmt, linuxName),
 				})
 			}
 		}
@@ -2303,16 +2304,47 @@ func buildInterfaceNetworkdModels(cfg *config.Config, result *CompileResult, see
 	fillDHCPv6PDTargetKeep19359(cfg, result)
 }
 
-// isExplicitMgmtOnline reports whether linuxName matches an explicitly
-// configured system.management-interface (or a VLAN child of it) so
-// pkg/networkd preserves systemd's default RequiredForOnline=yes (#19356).
-func isExplicitMgmtOnline(mgmtIf, linuxName string) bool {
-	mgmt := strings.TrimSpace(mgmtIf)
-	if mgmt == "" {
+// resolveProtectedMgmtSet snapshots the #1922 protected management lifeline set
+// registered by the daemon via SetProtectedInterfaceResolver, normalized to
+// Linux interface names (#20354).
+func resolveProtectedMgmtSet() map[string]bool {
+	if protectedInterfaceResolver == nil {
+		return nil
+	}
+	raw := protectedInterfaceResolver()
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(raw))
+	for name, ok := range raw {
+		if !ok {
+			continue
+		}
+		name = strings.TrimSpace(name)
+		if name != "" {
+			out[config.LinuxIfName(name)] = true
+		}
+	}
+	return out
+}
+
+// isProtectedMgmtOnline reports whether linuxName matches an active protected
+// management lifeline interface (or a VLAN child of it) from the daemon's
+// #1922 protected-set resolver so pkg/networkd preserves systemd's default
+// RequiredForOnline=yes (#19356/#20354).
+func isProtectedMgmtOnline(protectedMgmt map[string]bool, linuxName string) bool {
+	if len(protectedMgmt) == 0 || linuxName == "" {
 		return false
 	}
-	mgmtLinux := config.LinuxIfName(mgmt)
-	return linuxName == mgmtLinux || strings.HasPrefix(linuxName, mgmtLinux+".")
+	if protectedMgmt[linuxName] {
+		return true
+	}
+	for mgmt := range protectedMgmt {
+		if strings.HasPrefix(linuxName, mgmt+".") {
+			return true
+		}
+	}
+	return false
 }
 
 // buildFabricBondModels emits networkd bond + member entries for multi-member

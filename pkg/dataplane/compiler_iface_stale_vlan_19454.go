@@ -15,9 +15,9 @@ import (
 
 // buildProtectedVLANParents returns the set of Linux interface names whose
 // unconfigured VLAN children must never be deleted or stripped by
-// stripUnmanagedInterfaces (#19454). It covers daemon-owned devices (VRFs,
-// tunnels, bridges, fabric overlays, and the #1922 protected lifeline set),
-// system management-interface, and cluster control/heartbeat/fabric parents.
+// stripUnmanagedInterfaces (#19454/#20354). It covers daemon-owned devices
+// (VRFs, tunnels, bridges, fabric overlays, and the #1922 protected lifeline
+// set) and cluster control/heartbeat/fabric parents.
 func buildProtectedVLANParents(cfg *config.Config, daemonOwned map[string]bool) map[string]bool {
 	protected := make(map[string]bool, len(daemonOwned))
 	addName := func(raw string) {
@@ -44,9 +44,6 @@ func buildProtectedVLANParents(cfg *config.Config, daemonOwned map[string]bool) 
 	}
 	if cfg == nil {
 		return protected
-	}
-	if cfg.System.ManagementInterface != "" {
-		addRole(cfg.System.ManagementInterface)
 	}
 	if cc := cfg.Chassis.Cluster; cc != nil {
 		addRole(cc.ControlInterface)

@@ -8,23 +8,40 @@ import (
 	"github.com/psaab/xpf/pkg/networkd"
 )
 
-// TestNetworkdExplicitManagementRequiredForOnline19356 pins the dataplane
-// compiler's wiring of System.ManagementInterface into
-// networkd.InterfaceConfig.RequiredForOnline (#19356):
-//   - an explicit system management-interface (whole link or specific VLAN
-//     child) marks only the matching active link RequiredForOnline=true;
+// TestNetworkdProtectedLifelineRequiredForOnline20354 pins the dataplane
+// compiler's reachable RequiredForOnline wiring (#19356/#20354):
+//   - active non-fxp0 management links surfaced by the daemon's #1922
+//     protected-interface resolver (whole link or specific VLAN child) set
+//     RequiredForOnline=true;
 //   - sibling VLAN children, data links, and HA control/fabric links stay
-//     RequiredForOnline=false (so networkd emits RequiredForOnline=no).
-func TestNetworkdExplicitManagementRequiredForOnline19356(t *testing.T) {
+//     RequiredForOnline=false (so networkd emits RequiredForOnline=no);
+//   - populating the deferred/unsettable cfg.System.ManagementInterface field
+//     alone does NOT silently activate RequiredForOnline.
+func TestNetworkdProtectedLifelineRequiredForOnline20354(t *testing.T) {
+	oldProt := protectedInterfaceResolver
+	t.Cleanup(func() { SetProtectedInterfaceResolver(oldProt) })
+	SetProtectedInterfaceResolver(func() map[string]bool {
+		return map[string]bool{"enp5s0.100": true, "em0": false}
+	})
+
 	cfg := &config.Config{}
+	// Even if populated in memory, the deferred System.ManagementInterface field
+	// must not be a hidden RequiredForOnline trigger (#20354).
 	cfg.System.ManagementInterface = "mgmt0.100"
 	cfg.Interfaces.Interfaces = map[string]*config.InterfaceConfig{
-		"mgmt0": {
-			Name:        "mgmt0",
+		"enp5s0": {
+			Name:        "enp5s0",
 			VlanTagging: true,
 			Units: map[int]*config.InterfaceUnit{
 				100: {Number: 100, VlanID: 100, Addresses: []string{"192.0.2.10/24"}},
 				200: {Number: 200, VlanID: 200, Addresses: []string{"192.0.2.20/24"}},
+			},
+		},
+		"mgmt0": {
+			Name:        "mgmt0",
+			VlanTagging: true,
+			Units: map[int]*config.InterfaceUnit{
+				100: {Number: 100, VlanID: 100, Addresses: []string{"192.0.2.30/24"}},
 			},
 		},
 		"ge-0/0/0": {
@@ -41,9 +58,10 @@ func TestNetworkdExplicitManagementRequiredForOnline19356(t *testing.T) {
 		},
 	}
 	result := &CompileResult{ifCache: map[string]*net.Interface{
-		"mgmt0":    {Index: 1, Name: "mgmt0", HardwareAddr: net.HardwareAddr{0x02, 0, 0, 0, 0, 1}},
-		"ge-0-0-0": {Index: 2, Name: "ge-0-0-0", HardwareAddr: net.HardwareAddr{0x02, 0, 0, 0, 0, 2}},
-		"em0":      {Index: 3, Name: "em0", HardwareAddr: net.HardwareAddr{0x02, 0, 0, 0, 0, 3}},
+		"enp5s0":   {Index: 1, Name: "enp5s0", HardwareAddr: net.HardwareAddr{0x02, 0, 0, 0, 0, 1}},
+		"mgmt0":    {Index: 2, Name: "mgmt0", HardwareAddr: net.HardwareAddr{0x02, 0, 0, 0, 0, 2}},
+		"ge-0-0-0": {Index: 3, Name: "ge-0-0-0", HardwareAddr: net.HardwareAddr{0x02, 0, 0, 0, 0, 3}},
+		"em0":      {Index: 4, Name: "em0", HardwareAddr: net.HardwareAddr{0x02, 0, 0, 0, 0, 4}},
 	}}
 	buildInterfaceNetworkdModels(cfg, result, map[string]bool{})
 
@@ -52,10 +70,10 @@ func TestNetworkdExplicitManagementRequiredForOnline19356(t *testing.T) {
 		models[m.Name] = m
 	}
 
-	if !models["mgmt0.100"].RequiredForOnline {
-		t.Errorf("mgmt0.100 RequiredForOnline = false, want true")
+	if !models["enp5s0.100"].RequiredForOnline {
+		t.Errorf("enp5s0.100 (protected lifeline) RequiredForOnline = false, want true")
 	}
-	for _, name := range []string{"mgmt0", "mgmt0.200", "ge-0-0-0", "em0"} {
+	for _, name := range []string{"enp5s0", "enp5s0.200", "mgmt0", "mgmt0.100", "ge-0-0-0", "em0"} {
 		if models[name].RequiredForOnline {
 			t.Errorf("%s RequiredForOnline = true, want false", name)
 		}

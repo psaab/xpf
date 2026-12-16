@@ -103,7 +103,9 @@ Triggers `networkctl reload` only when files actually changed.
   `RequiredForOnline=no` for every non-management, disabled, unmanaged,
   VLAN-parent, or bond/bridge-member interface (alongside `MTUBytes=` for
   MAC-less logical/VLAN links), while keeping active out-of-band management
-  (`fxp0`/`fxp0.*` or `InterfaceConfig.RequiredForOnline=true`) at systemd's
+  (`fxp0`/`fxp0.*` — including a management NIC mapped to `fxp0` via
+  `set chassis device-map` — or a `#1922` protected lifeline interface
+  signaled via `InterfaceConfig.RequiredForOnline=true`) at systemd's
   default `RequiredForOnline=yes` (aligned with bootstrap `10-xpf-fxp0.network`).
   Shipped systemd units (`xpfd.service`, `xpf-kernel-promote.service`, boot
   barriers, and day-0/slot units) never depend on `network-online.target` or

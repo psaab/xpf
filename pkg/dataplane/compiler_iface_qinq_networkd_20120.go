@@ -43,7 +43,7 @@ func hasSingleTagUnitOnOuterVID20120(effectiveCfg *config.InterfaceConfig, outer
 // managed and UP with no unit addresses while each inner QinQ unit emits its
 // own dedicated stacked inner .network row.
 func ensureQinQOuterCarrierNetworkdModel20120(
-	cfg *config.Config,
+	_ *config.Config,
 	result *CompileResult,
 	seen map[string]bool,
 	ifCfg, effectiveCfg *config.InterfaceConfig,
@@ -51,6 +51,7 @@ func ensureQinQOuterCarrierNetworkdModel20120(
 	outerVID int,
 	outerMTU int,
 	mgmtVRFName string,
+	protectedMgmt map[string]bool,
 ) {
 	if hasSingleTagUnitOnOuterVID20120(effectiveCfg, outerVID) {
 		return
@@ -66,6 +67,6 @@ func ensureQinQOuterCarrierNetworkdModel20120(
 		Disable:           qinQOuterCarrierDisabled(ifCfg, effectiveCfg, outerVID),
 		MTU:               outerMTU,
 		VRFName:           mgmtVRFName,
-		RequiredForOnline: isExplicitMgmtOnline(cfg.System.ManagementInterface, outerName),
+		RequiredForOnline: isProtectedMgmtOnline(protectedMgmt, outerName),
 	})
 }

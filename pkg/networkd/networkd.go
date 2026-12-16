@@ -361,10 +361,12 @@ type InterfaceConfig struct {
 	KeepForeignStatic bool
 
 	// RequiredForOnline opts an active non-fxp0 management interface
-	// (such as an explicit `system management-interface`) into keeping
-	// systemd's default RequiredForOnline=yes instead of emitting
-	// RequiredForOnline=no (#19356). Canonical fxp0 / fxp0.* rows already
-	// stay eligible when active, enabled, non-VLAN-parent, and unenslaved.
+	// (such as a #1922 protected bootstrap lifeline NIC wired via
+	// dataplane.SetProtectedInterfaceResolver) into keeping systemd's default
+	// RequiredForOnline=yes instead of emitting RequiredForOnline=no
+	// (#19356/#20354). Canonical fxp0 / fxp0.* rows (including NICs mapped to
+	// fxp0 via `set chassis device-map`) already stay eligible when active,
+	// enabled, non-VLAN-parent, and unenslaved.
 	RequiredForOnline bool
 }
 
