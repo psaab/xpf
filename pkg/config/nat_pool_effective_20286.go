@@ -25,13 +25,13 @@ func sourceNATPoolExcludeIntervals(excludes []string) []sourceNATPoolAddressInte
 
 func sourceNATPoolExcludeIntervalOf(raw string) (sourceNATPoolAddressInterval, bool) {
 	s := strings.TrimSpace(raw)
-	if s == "" {
+	if s == "" || PoolAddressHasZoneScope(s) {
 		return sourceNATPoolAddressInterval{}, false
 	}
 	if loStr, hiStr, ok := strings.Cut(s, " to "); ok {
 		lo, e1 := netip.ParseAddr(strings.TrimSpace(loStr))
 		hi, e2 := netip.ParseAddr(strings.TrimSpace(hiStr))
-		if e1 != nil || e2 != nil || lo.Is4() != hi.Is4() || lo.Compare(hi) > 0 {
+		if e1 != nil || e2 != nil || lo.Zone() != "" || hi.Zone() != "" || lo.Is4() != hi.Is4() || lo.Compare(hi) > 0 {
 			return sourceNATPoolAddressInterval{}, false
 		}
 		return sourceNATPoolRangeInterval(lo, hi), true
@@ -39,7 +39,7 @@ func sourceNATPoolExcludeIntervalOf(raw string) (sourceNATPoolAddressInterval, b
 	if prefix, err := netip.ParsePrefix(s); err == nil {
 		return sourceNATPoolPrefixInterval(prefix), true
 	}
-	if addr, err := netip.ParseAddr(s); err == nil {
+	if addr, err := netip.ParseAddr(s); err == nil && addr.Zone() == "" {
 		return sourceNATPoolRangeInterval(addr, addr), true
 	}
 	return sourceNATPoolAddressInterval{}, false
@@ -179,6 +179,40 @@ func sourceNATPoolEffectiveUniqueAddressCount(pool *NATPool) uint64 {
 	remaining := subtractSourceNATPoolIntervals(memberIvs, exclIvs)
 	var total uint64
 	for _, iv := range remaining {
+		total = checkedAddU64(total, sourceNATPoolIntervalSize(iv))
+	}
+	return total
+}
+
+// sourceNATPoolEffectiveUniqueAddressCountForFamily computes the unique
+// expanded address count for one address family ("v4" or "v6") AFTER
+// subtracting pool.ExcludeAddresses (#20286, #16600).
+func sourceNATPoolEffectiveUniqueAddressCountForFamily(pool *NATPool, family string) uint64 {
+	if pool == nil {
+		return 0
+	}
+	wantWidth := 4
+	if family == "v6" {
+		wantWidth = 16
+	} else if family != "v4" {
+		return 0
+	}
+	var memberIvs []sourceNATPoolAddressInterval
+	for _, m := range SourceNATPoolMembers(pool) {
+		if iv, ok := sourceNATPoolAddressIntervalOf(m); ok && iv.width == wantWidth {
+			memberIvs = append(memberIvs, iv)
+		}
+	}
+	if len(memberIvs) == 0 {
+		return 0
+	}
+	memberIvs = mergeSourceNATPoolIntervals(memberIvs)
+	exclIvs := sourceNATPoolExcludeIntervals(pool.ExcludeAddresses)
+	if len(exclIvs) > 0 {
+		memberIvs = subtractSourceNATPoolIntervals(memberIvs, exclIvs)
+	}
+	var total uint64
+	for _, iv := range memberIvs {
 		total = checkedAddU64(total, sourceNATPoolIntervalSize(iv))
 	}
 	return total

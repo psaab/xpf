@@ -132,7 +132,9 @@ func DeterministicPoolEnforcedWithRef(pool *NATPool, ref DeterministicPoolRefSta
 		if ref.NAT64Installable || (ref.NAT64Any && !ref.SNAT) {
 			return false
 		}
-		return SourceNATPoolDeterministicV4AddressCount(pool, false) > 0
+		// #20286: subtract excluded IPv4 hosts so a dual-stack pool whose IPv4
+		// members are all excluded is not reported as deterministic-enforced.
+		return SourceNATPoolDeterministicV4AddressCount(pool, false) > sourceNATPoolExcludedV4Hosts(pool)
 	case bits == 128 && ip.To4() == nil && (ones == 32 || ones == 64):
 		if !ref.NAT64Installable || ref.SNAT {
 			return false

@@ -177,10 +177,13 @@ func validateExcludeSpec(spec string) error {
 	if s == "" {
 		return fmt.Errorf("empty exclude address")
 	}
+	if PoolAddressHasZoneScope(s) {
+		return fmt.Errorf("zone-scoped exclude address %q is not supported", spec)
+	}
 	if loStr, hiStr, ok := strings.Cut(s, " to "); ok {
 		lo, err1 := netip.ParseAddr(strings.TrimSpace(loStr))
 		hi, err2 := netip.ParseAddr(strings.TrimSpace(hiStr))
-		if err1 != nil || err2 != nil || lo.Is4() != hi.Is4() || lo.Compare(hi) > 0 {
+		if err1 != nil || err2 != nil || lo.Zone() != "" || hi.Zone() != "" || lo.Is4() != hi.Is4() || lo.Compare(hi) > 0 {
 			return fmt.Errorf("invalid exclude address range %q", spec)
 		}
 		return nil
@@ -188,7 +191,7 @@ func validateExcludeSpec(spec string) error {
 	if _, err := netip.ParsePrefix(s); err == nil {
 		return nil
 	}
-	if _, err := netip.ParseAddr(s); err == nil {
+	if addr, err := netip.ParseAddr(s); err == nil && addr.Zone() == "" {
 		return nil
 	}
 	return fmt.Errorf("invalid exclude address or prefix %q", spec)

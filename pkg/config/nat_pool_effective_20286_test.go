@@ -106,4 +106,65 @@ func TestSourceNATPoolExcludeEffectiveGatesAndCapacity20286(t *testing.T) {
 			t.Fatalf("SourceNATPoolReportableAddresses = (%d, %q), want (2, \"\")", count, reason)
 		}
 	})
+
+	t.Run("zone-scoped-and-malformed-exclude-rejected-and-invalid-pool", func(t *testing.T) {
+		for _, badExclude := range []string{"fe80::1%eth0", "fe80::1%eth0 to fe80::2%eth0", "not-an-ip"} {
+			tree := buildTree(t, []string{
+				"set security zones security-zone trust",
+				"set security zones security-zone untrust",
+				"set security nat source pool p1 address 2001:db8::/126",
+				"set security nat source pool p1 exclude " + badExclude,
+				"set security nat source rule-set rs1 from zone trust",
+				"set security nat source rule-set rs1 to zone untrust",
+				"set security nat source rule-set rs1 rule r1 match source-address 2001:db8:1::/64",
+				"set security nat source rule-set rs1 rule r1 then source-nat pool p1",
+			})
+			if _, err := CompileConfig(tree); err == nil {
+				t.Fatalf("expected strict commit to reject bad/zone-scoped exclude %q", badExclude)
+			}
+			cfg, err := CompileConfigLenient(tree)
+			if err != nil {
+				t.Fatalf("CompileConfigLenient(%q): %v", badExclude, err)
+			}
+			pool := cfg.Security.NAT.SourcePools["p1"]
+			if reason := SourceNATPoolUnusableReason(pool); reason != "invalid_pool" {
+				t.Fatalf("SourceNATPoolUnusableReason(%q) = %q, want invalid_pool", badExclude, reason)
+			}
+		}
+	})
+
+	t.Run("dual-stack-pool-with-v4-fully-excluded-fails-family-gate-and-deterministic", func(t *testing.T) {
+		tree := buildTree(t, []string{
+			"set security zones security-zone trust",
+			"set security zones security-zone untrust",
+			"set security nat source pool pdual address 203.0.113.10/32",
+			"set security nat source pool pdual address 2001:db8::10/128",
+			"set security nat source pool pdual exclude 203.0.113.10/32",
+			"set security nat source rule-set rs1 from zone trust",
+			"set security nat source rule-set rs1 to zone untrust",
+			"set security nat source rule-set rs1 rule r1 match source-address 10.0.0.0/24",
+			"set security nat source rule-set rs1 rule r1 then source-nat pool pdual",
+		})
+		_, err := CompileConfig(tree)
+		if err == nil {
+			t.Fatalf("expected dual-stack pool with all IPv4 addresses excluded to fail #16600 family gate")
+		}
+		if !strings.Contains(err.Error(), "WrongAddressFamily") {
+			t.Fatalf("error %q must report WrongAddressFamily", err.Error())
+		}
+
+		// DeterministicPoolEnforcedWithRef must return false when all IPv4 hosts
+		// in a dual-stack deterministic pool are excluded.
+		detPool := &NATPool{
+			Addresses:        []string{"203.0.113.10/32", "2001:db8::10/128"},
+			ExcludeAddresses: []string{"203.0.113.10/32"},
+			Deterministic: &DeterministicNATConfig{
+				BlockSize:   64,
+				HostAddress: "10.0.0.0/24",
+			},
+		}
+		if DeterministicPoolEnforcedWithRef(detPool, DeterministicPoolRefState{SNAT: true}) {
+			t.Fatalf("DeterministicPoolEnforcedWithRef must be false when all IPv4 hosts are excluded")
+		}
+	})
 }

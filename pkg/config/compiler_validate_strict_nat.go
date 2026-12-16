@@ -2118,6 +2118,13 @@ func validateSourceNATPoolFamilyStrict(cfg *Config) error {
 					break
 				}
 			}
+			// #20286: in a dual-stack pool where exclusions remove every
+			// address of the rule's family, the pool has no usable address for
+			// that family even though the other family remains non-empty.
+			if hasFamily && len(pool.ExcludeAddresses) > 0 &&
+				sourceNATPoolEffectiveUniqueAddressCountForFamily(pool, family) == 0 {
+				hasFamily = false
+			}
 			if hasFamily {
 				continue
 			}
@@ -5252,8 +5259,15 @@ func SourceNATPoolUnusableReason(pool *NATPool) string {
 			break
 		}
 	}
-	// #20286: if every valid member is subtracted by ExcludeAddresses, the
-	// runtime pool allocator has 0 usable addresses and stamps EmptyPool.
+	// #20286: malformed or zone-scoped exclude entries fail pool parse in Rust
+	// (InvalidPool); report the same wire reason on lenient load, and report
+	// empty_pool when every valid member is subtracted by valid exclusions.
+	for _, ex := range pool.ExcludeAddresses {
+		if validateExcludeSpec(ex) != nil {
+			reason = "invalid_pool"
+			break
+		}
+	}
 	if reason == "" && len(pool.ExcludeAddresses) > 0 && sourceNATPoolEffectiveUniqueAddressCount(pool) == 0 {
 		reason = "empty_pool"
 	}
