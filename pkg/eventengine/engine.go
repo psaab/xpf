@@ -1417,6 +1417,38 @@ func (e *Engine) validatePlantClass(a plannedAction) error {
 	return nil
 }
 
+// validateStagedCandidatePlantClass adjudicates the full post-staging
+// candidate (after group inheritance and interface-range expansion, including
+// deny-configuration regexes and the #16080 credential surcharge) against the
+// recorded planting class before CommitCheckAs or system promotion (#20000).
+func (e *Engine) validateStagedCandidatePlantClass(a plannedAction) error {
+	e.mu.Lock()
+	enforce := e.enforcePlantClass
+	cfg := e.authzCfg
+	e.mu.Unlock()
+	if !enforce {
+		return nil
+	}
+	if a.plantClass == "" {
+		return errBatch("legacy change-configuration payload has no planting class")
+	}
+	if a.plantClass == config.EventPlantClassSuperuser {
+		return nil
+	}
+	if cfg == nil {
+		return errBatch("planting class %q cannot be resolved without an authorization snapshot", a.plantClass)
+	}
+	candidate := e.store.CandidateTree()
+	if candidate == nil {
+		return errBatch("planting class %q cannot adjudicate expanded candidate without candidate tree", a.plantClass)
+	}
+	active := e.store.ActiveTree()
+	if err := config.AuthorizeExpandedCandidate(cfg, a.plantClass, candidate, active); err != nil {
+		return errBatch("planting class %q refused expanded candidate: %v", a.plantClass, err)
+	}
+	return nil
+}
+
 // applyOnce is the transactional batch (#2139): enter configure (the candidate
 // IS the rollback), apply every planned op, validate the WHOLE candidate with
 // CommitCheck, then commit. ANY failure discards the candidate (ExitConfigure)
@@ -1495,6 +1527,17 @@ func (e *Engine) applyOnce(ctx context.Context, a plannedAction) error {
 	// detects any intervening PromoteRollback or SyncApplyGated reset instead
 	// of mistaking a wiped candidate==active for a #15022 no-op (#19262).
 	stagedGen := e.store.CandidateGeneration()
+
+	// #20000: adjudicate the expanded post-staging candidate (groups,
+	// apply-groups, interface-ranges, deny-configuration, and #16080
+	// credential surcharge) against the planting class before CommitCheckAs
+	// or system-authority promotion.
+	if err := e.validateStagedCandidatePlantClass(a); err != nil {
+		e.counters.plantClassInvalid.Add(1)
+		slog.Warn("event-options: remediation refused by expanded planting-class authorization (#20000)",
+			"policy", a.policyName, "plant-class", a.plantClass, "err", err)
+		return err
+	}
 
 	// Validate the whole candidate before committing so a bad batch discards
 	// cleanly instead of relying on Commit's failure path.
