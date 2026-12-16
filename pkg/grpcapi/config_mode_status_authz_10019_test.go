@@ -24,8 +24,9 @@ import (
 //     invariant says every entry mirrors the CLI price of the command
 //     reaching the RPC. PermConfig violated the file's own invariant.
 //   - The shipped CLI polls this RPC pre-prompt in config-mode sessions
-//     ONLY (cmd/cli/main.go:217 gates confirmPending on c.configMode,
-//     which requires PermConfig to enter) — so the poll characterizes
+//     ONLY (cmd/cli/main.go gates checkConfigModePrompt on c.configMode,
+//     which requires PermConfig to enter, via bounded queryConfigModeStatus) —
+//     so the poll characterizes
 //     the RPC as a status read, but proves nothing about view-tier
 //     consumption. The tier evidence is the survey below, not this poll.
 //   - Every neighboring status/show method's coarse entry on this surface
