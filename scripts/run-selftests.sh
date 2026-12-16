@@ -787,6 +787,10 @@ run_bash test/incus/selftest-census-selftest.sh
 # fixture git repos (size >1 MiB, banned types, allowlist, stale rows, vacuous
 # empty-repo guard). POSIX sh, hermetic.
 run_shell scripts/tracked-artefact-census-selftest.sh
+# #18343, #20397: connectivity MTR RETH-VIP checker fixtures (IPv4 + IPv6).
+run_bash test/incus/connectivity-mtr-selftest.sh
+# #19591, #20397: NDR benchmark harness hermetic --selftest core.
+run_bash scripts/ndr-bench.sh --selftest
 
 # -- harness reachability census (#8302) --
 #

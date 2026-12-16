@@ -95,15 +95,15 @@ FAIL=0
 note_fail() { echo "  FAIL: $*" >&2; FAIL=$((FAIL + 1)); }
 note_pass() { echo "  PASS: $*"; }
 
-SELFTEST_GLOBS="test/incus/*-selftest.sh test/xsk-repro/selftest*.sh test/routing/selftest*.sh test/mutation/selftest*.sh test/daemon/selftest*.sh test/nftables/*selftest*.sh scripts/*selftest*.sh scripts/docs/*selftest*.sh test/image/*-test.sh test/debian/*-test.sh"
+SELFTEST_GLOBS="test/incus/*-selftest.sh test/xsk-repro/selftest*.sh test/routing/selftest*.sh test/mutation/selftest*.sh test/daemon/selftest*.sh test/fabricsegment/selftest*.sh test/nftables/*selftest*.sh scripts/*selftest*.sh scripts/docs/*selftest*.sh test/image/*-test.sh test/debian/*-test.sh"
 PY_GLOBS="scripts/image/test_*.py scripts/dist/test_*.py scripts/deploy/test_*.py scripts/test_*.py scripts/*_test.py scripts/lib/test_*.py"
-ODD_SET="scripts/dist/selftest.sh scripts/image/test-grow-root.sh test/incus/wire-policy-deny.sh test/incus/wire-appmatch-twins.sh test/incus/wire-zone-matrix.sh test/incus/wire-hostinbound-deny.sh test/incus/wire-conntrack-lifecycle.sh test/incus/wire-routing-separation.sh test/incus/wire-nat-frag-needed.sh test/incus/t12-g2-9506.sh test/incus/iperf-matrix.sh"
+ODD_SET="scripts/dist/selftest.sh scripts/image/test-grow-root.sh scripts/ndr-bench.sh test/incus/wire-policy-deny.sh test/incus/wire-appmatch-twins.sh test/incus/wire-zone-matrix.sh test/incus/wire-hostinbound-deny.sh test/incus/wire-conntrack-lifecycle.sh test/incus/wire-routing-separation.sh test/incus/wire-nat-frag-needed.sh test/incus/t12-g2-9506.sh test/incus/iperf-matrix.sh"
 POSITIVE_CONTROL="test/incus/harness-result-selftest.sh"
 
 runner_code=$(sed 's/#.*//' "$RUNNER")
 
 # ── 1. discovery: every self-test invoked ──
-echo "selftest census: discovery over 10 globs"
+echo "selftest census: discovery over 11 globs"
 discovered=""
 discovered_n=0
 set -f
@@ -183,7 +183,9 @@ else
 		note_fail "odd-set members no longer registered in §4 (remove the declaration):$odd_stale"
 	fi
 	if [ -z "$odd_extra" ] && [ -z "$odd_stale" ]; then
-		note_pass "§4 odd-name set is exactly the 10 declared"
+		odd_n=0
+		for _odd in $ODD_SET; do odd_n=$((odd_n + 1)); done
+		note_pass "§4 odd-name set is exactly the $odd_n declared"
 	fi
 fi
 

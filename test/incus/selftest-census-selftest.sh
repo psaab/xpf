@@ -38,7 +38,7 @@ n=0
 stamp_clean() {
 	local fix="$1"
 	mkdir -p "$fix/test/incus" "$fix/test/xsk-repro" "$fix/test/routing" \
-		"$fix/test/mutation" "$fix/test/daemon" "$fix/test/nftables" "$fix/scripts/docs" "$fix/scripts/image" \
+		"$fix/test/mutation" "$fix/test/daemon" "$fix/test/fabricsegment" "$fix/test/nftables" "$fix/scripts/docs" "$fix/scripts/image" \
 		"$fix/scripts/dist" "$fix/scripts/deploy" "$fix/scripts/lib" "$fix/test/image" \
 		"$fix/test/debian"
 	echo '#!/bin/sh' >"$fix/test/incus/a-selftest.sh"
@@ -60,7 +60,10 @@ stamp_clean() {
 		arm='--self''test)'
 		printf '#!/usr/bin/env bash\ncase "$1" in\n%s exit 0 ;;\nesac\n' "$arm" >"$fix/test/incus/$w.sh"
 	done
+	arm='--self''test)'
+	printf '#!/usr/bin/env bash\ncase "$1" in\n%s exit 0 ;;\nesac\n' "$arm" >"$fix/scripts/ndr-bench.sh"
 	echo '#!/bin/sh' >"$fix/test/daemon/selftest-a.sh"
+	echo '#!/bin/sh' >"$fix/test/fabricsegment/selftest-a.sh"
 	echo '#!/bin/sh' >"$fix/test/nftables/selftest-kernel-leg.sh"
 	echo '#!/bin/sh' >"$fix/test/nftables/kernel-probes-selftest.sh"
 	for d in image dist deploy; do
@@ -77,10 +80,12 @@ run_shell test/xsk-repro/selftest-a.sh
 run_shell test/routing/selftest-a.sh
 run_shell test/mutation/selftest-a.sh
 run_shell test/daemon/selftest-a.sh
+run_shell test/fabricsegment/selftest-a.sh
 run_bash scripts/selftest-a.sh
 run_bash scripts/docs/selftest-a.sh
 run_shell scripts/dist/selftest.sh
 run_shell scripts/image/test-grow-root.sh
+run_bash scripts/ndr-bench.sh --selftest
 run_bash test/image/day0-configdb-guard-test.sh
 run_shell test/debian/postinst-test.sh
 run_shell test/debian/postrm-test.sh
@@ -314,6 +319,29 @@ else
 	case "$out" in
 	*"test/incus/wire-new-arm.sh"*) ok "registered-but-undeclared arm script fails, naming the file" ;;
 	*) bad "undeclared-arm failure did not name the file: $out" ;;
+	esac
+fi
+
+# ── 6f. (#20397) dropping fabricsegment or ndr-bench registration fails by name ──
+n=$((n + 1)); fix="$WORK/f$n"; mkdir -p "$fix"; stamp_clean "$fix"
+sed -i '/test\/fabricsegment\/selftest-a.sh/d' "$fix/runner.sh"
+if out=$(run_census "$fix"); then
+	bad "unregistered fabricsegment selftest passed the census (#20397)"
+else
+	case "$out" in
+	*"test/fabricsegment/selftest-a.sh"*) ok "unregistered fabricsegment selftest fails, naming the file (#20397)" ;;
+	*) bad "unregistered fabricsegment failure did not name the file: $out" ;;
+	esac
+fi
+
+n=$((n + 1)); fix="$WORK/f$n"; mkdir -p "$fix"; stamp_clean "$fix"
+sed -i '/scripts\/ndr-bench.sh/d' "$fix/runner.sh"
+if out=$(run_census "$fix"); then
+	bad "unregistered ndr-bench --selftest passed the census (#20397)"
+else
+	case "$out" in
+	*"scripts/ndr-bench.sh"*) ok "unregistered ndr-bench --selftest fails, naming the file (#20397)" ;;
+	*) bad "unregistered ndr-bench failure did not name the file: $out" ;;
 	esac
 fi
 
