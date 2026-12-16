@@ -236,7 +236,9 @@ class CoSPortGridTests(unittest.TestCase):
                 "APPLY_COS_CONFIG": str(fake_apply),
                 "APPLY_LOG": str(apply_log),
                 "ARTIFACT_ROOT": str(artifact_root),
+                "COS_IFINDEX": "14",
                 "INCUS_LOG": str(incus_log),
+                "METRICS_URL": "http://127.0.0.1:1/metrics",
                 "SWEEP": str(fake_sweep),
             }
             env.update(extra_env)
@@ -248,7 +250,11 @@ class CoSPortGridTests(unittest.TestCase):
                 check=False,
                 timeout=5,
             )
-            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                result.returncode,
+                0,
+                f"stdout={result.stdout!r} stderr={result.stderr!r}",
+            )
             return apply_log.read_text(encoding="utf-8").splitlines()
 
 
