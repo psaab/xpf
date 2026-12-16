@@ -531,7 +531,7 @@ func (m *Manager) renderBGP16125(b *strings.Builder, bgp *config.BGPConfig, vali
 					"vrf", sanitizeFRRValue(vrfName), "evpn_neighbors", len(evpnNeighbors))
 			}
 		} else {
-			renderBGPL2VPNEVPN19576(b, bgp, evpnNeighbors)
+			m.renderBGPL2VPNEVPN19576(b, bgp, evpnNeighbors, globalExportChain, globalImportChain, policyOptions, carvedSingles, carvedComposed)
 		}
 
 		b.WriteString("exit\n!\n")
