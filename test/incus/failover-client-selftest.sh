@@ -218,10 +218,23 @@ else
 fi
 
 
-# #18567: the post-failback pool probe verdict and its port.
+# #18567, #20247: the post-failback pool probe verdict and its port.
 for cell in \
 	"pass|[  5]   0.00-2.00   sec  1.2 GBytes  5.1 Gbits/sec  receiver
 iperf Done." \
+	"pass|[  5]   0.00-6.00   sec   640 KBytes   874 Kbits/sec  receiver
+iperf Done." \
+	"pass|[SUM]   0.00-6.00   sec   100 MBytes   140 Mbits/sec  receiver
+iperf Done." \
+	"fail|[  5]   0.00-6.00   sec  0.00 Bytes  0.00 bits/sec    0             sender
+[  5]   0.00-6.00   sec  0.00 Bytes  0.00 bits/sec                  receiver
+
+iperf Done." \
+	"fail|[  5]   0.00-6.00   sec   256 Bytes   341 bits/sec  receiver
+iperf Done." \
+	"fail|[  5]   0.00-6.00   sec  1.2 GBytes  5.1 Gbits/sec    0             sender
+iperf Done." \
+	"fail|iperf Done." \
 	"busy|iperf3: error - the server is busy running a test. try again later" \
 	"fail|iperf3: error - unable to connect to server - server may have stopped running or not be running: Connection timed out" \
 	"fail|[  5]   0.00-1.00   sec   640 KBytes  5.24 Mbits/sec  receiver

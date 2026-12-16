@@ -347,16 +347,78 @@ failover_wait_pool_probe() {
 }
 
 # failover_pool_probe_verdict <probe-log-text>
-#   Scores the #8280 post-failback pool-mode iperf3 probe (#18567). Prints
-#   `pass` when the client finished (`iperf Done`), `busy` when the server
-#   answered "the server is busy", and `fail` otherwise. A busy reply crossed
-#   the firewall on the probe's own TCP control connection, so the pool-NAT
-#   handshake worked, but the probe measured nothing: the caller reports it
-#   as VOID, never as the #8341 data-path FAIL and never as a PASS.
+#   Scores the #8280 post-failback pool-mode iperf3 probe (#18567, #20247).
+#   Prints `pass` only when the client finished (`iperf Done`) AND the parsed
+#   `receiver` summary transferred at least FAILOVER_POOL_PROBE_MIN_BYTES
+#   (default 65536 bytes, positive bitrate) — so a completed control exchange
+#   whose data stream moved zero or near-zero bytes cannot pass the #8341
+#   data-path gate. Prints `busy` when the server answered "the server is
+#   busy" (caller maps to VOID), and `fail` otherwise.
 failover_pool_probe_verdict() {
 	local log="$1"
+	local min_bytes="${FAILOVER_POOL_PROBE_MIN_BYTES:-65536}"
+	case "$min_bytes" in ''|*[!0-9]*) min_bytes=65536 ;; esac
+	(( 10#$min_bytes >= 1 )) || min_bytes=65536
 	if grep -q 'iperf Done' <<<"$log"; then
-		echo pass
+		if LC_ALL=C awk -v min_bytes="$min_bytes" '
+			function byte_mult(u) {
+				if (u == "Bytes" || u == "Byte") return 1
+				if (u == "KBytes") return 1024
+				if (u == "MBytes") return 1024 * 1024
+				if (u == "GBytes") return 1024 * 1024 * 1024
+				if (u == "TBytes") return 1024 * 1024 * 1024 * 1024
+				return -1
+			}
+			function bit_mult(u) {
+				if (u == "bits/sec") return 1
+				if (u == "Kbits/sec") return 1000
+				if (u == "Mbits/sec") return 1000 * 1000
+				if (u == "Gbits/sec") return 1000 * 1000 * 1000
+				if (u == "Tbits/sec") return 1000 * 1000 * 1000 * 1000
+				return -1
+			}
+			{
+				sub(/\r$/, "")
+				if ($NF != "receiver") next
+				sec_i = 0
+				for (i = 1; i <= NF; i++) {
+					if ($i == "sec") { sec_i = i; break }
+				}
+				if (sec_i == 0 || sec_i + 4 > NF) next
+				t_val = $(sec_i + 1)
+				t_unit = $(sec_i + 2)
+				b_val = $(sec_i + 3)
+				b_unit = $(sec_i + 4)
+				if (t_val !~ /^[0-9]+(\.[0-9]+)?$/ || b_val !~ /^[0-9]+(\.[0-9]+)?$/) next
+				tm = byte_mult(t_unit)
+				bm = bit_mult(b_unit)
+				if (tm < 0 || bm < 0) next
+				bytes = (t_val + 0) * tm
+				bps = (b_val + 0) * bm
+				if ($0 ~ /^[[:space:]]*\[SUM\]/) {
+					has_sum = 1
+					sum_bytes = bytes
+					sum_bps = bps
+				} else {
+					has_stream = 1
+					stream_bytes += bytes
+					stream_bps += bps
+				}
+			}
+			END {
+				if (has_sum) {
+					exit !(sum_bytes >= min_bytes && sum_bps > 0)
+				}
+				if (has_stream) {
+					exit !(stream_bytes >= min_bytes && stream_bps > 0)
+				}
+				exit 1
+			}
+		' <<<"$log"; then
+			echo pass
+		else
+			echo fail
+		fi
 	elif grep -q 'the server is busy' <<<"$log"; then
 		echo busy
 	else
