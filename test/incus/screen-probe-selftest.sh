@@ -154,8 +154,40 @@ check_eq "the longer prefix-sharing name is its own family, not part of ours" 99
 	"$(printf '%s' "$PROM_BEFORE" | screen_probe_extract_metric xpf_screen_drops_by_reason_total_bytes)"
 check_eq "an absent family is empty, not 0" "" \
 	"$(printf 'xpf_other_total 1\n' | screen_probe_extract_metric xpf_screen_drops_by_reason_total)"
-check_eq "a non-integer sample is empty, not a guess" "" \
+check_eq "an integral scientific-notation sample parses as an exact integer (#20214)" 42 \
 	"$(printf 'xpf_screen_drops_total 4.2e+01\n' | screen_probe_extract_metric xpf_screen_drops_total)"
+check_eq "Prometheus 1e+06 counter renders exact integer 1000000 (#20214)" 1000000 \
+	"$(printf 'xpf_screen_drops_total 1e+06\n' | screen_probe_extract_metric xpf_screen_drops_total)"
+check_eq "Prometheus 1.000001e+06 counter renders exact integer 1000001 (#20214)" 1000001 \
+	"$(printf 'xpf_screen_drops_total 1.000001e+06\n' | screen_probe_extract_metric xpf_screen_drops_total)"
+check_eq "labeled family with one high-valued e-notation label sums accurately (#20214)" 1500007 \
+	"$(printf 'xpf_screen_drops_by_reason_total{reason="syn-flood"} 1.5e+06\nxpf_screen_drops_by_reason_total{reason="tear-drop"} 7\n' | screen_probe_extract_metric xpf_screen_drops_by_reason_total)"
+check_eq "delta across 1e+06 to 1.000001e+06 produces exact delta 1 (#20214)" 1 \
+	"$(screen_probe_delta \
+		"$(printf 'xpf_screen_drops_total 1e+06\n' | screen_probe_extract_metric xpf_screen_drops_total)" \
+		"$(printf 'xpf_screen_drops_total 1.000001e+06\n' | screen_probe_extract_metric xpf_screen_drops_total)")"
+check "end-to-end verdict at >=1e6 counter scale is DROPPED, not VOID (#20214)" DROPPED \
+	"$(screen_probe_verdict armed \
+		"$(printf 'xpf_screen_drops_by_reason_total{reason="syn-flood"} 1e+06\nxpf_screen_drops_by_reason_total{reason="tear-drop"} 2\n' | screen_probe_extract_metric xpf_screen_drops_by_reason_total)" \
+		"$(printf 'xpf_screen_drops_by_reason_total{reason="syn-flood"} 1e+06\nxpf_screen_drops_by_reason_total{reason="tear-drop"} 3\n' | screen_probe_extract_metric xpf_screen_drops_by_reason_total)" \
+		"$(printf 'xpf_screen_drops_total 1.000003e+06\n' | screen_probe_extract_metric xpf_screen_drops_total)" \
+		"$(printf 'xpf_screen_drops_total 1.000004e+06\n' | screen_probe_extract_metric xpf_screen_drops_total)")"
+check_eq "a fractional decimal sample is empty, not rounded (#20214)" "" \
+	"$(printf 'xpf_screen_drops_total 4.25e+01\n' | screen_probe_extract_metric xpf_screen_drops_total)"
+check_eq "a plain fractional sample is empty, not rounded (#20214)" "" \
+	"$(printf 'xpf_screen_drops_total 3.14\n' | screen_probe_extract_metric xpf_screen_drops_total)"
+check_eq "a negative-exponent fractional sample is empty (#20214)" "" \
+	"$(printf 'xpf_screen_drops_total 1e-02\n' | screen_probe_extract_metric xpf_screen_drops_total)"
+check_eq "a negative sample is empty (#20214)" "" \
+	"$(printf 'xpf_screen_drops_total -1\n' | screen_probe_extract_metric xpf_screen_drops_total)"
+check_eq "NaN sample is empty (#20214)" "" \
+	"$(printf 'xpf_screen_drops_total NaN\n' | screen_probe_extract_metric xpf_screen_drops_total)"
+check_eq "+Inf sample is empty (#20214)" "" \
+	"$(printf 'xpf_screen_drops_total +Inf\n' | screen_probe_extract_metric xpf_screen_drops_total)"
+check_eq "out-of-bounds exponent sample fails closed (#20214)" "" \
+	"$(printf 'xpf_screen_drops_total 1e+20\n' | screen_probe_extract_metric xpf_screen_drops_total)"
+check_eq "one malformed label still poisons the whole family (#20214)" "" \
+	"$(printf 'xpf_screen_drops_by_reason_total{reason="syn-flood"} 1e+06\nxpf_screen_drops_by_reason_total{reason="tear-drop"} 1.5\n' | screen_probe_extract_metric xpf_screen_drops_by_reason_total)"
 check_eq "an empty exposition is empty" "" \
 	"$(printf '' | screen_probe_extract_metric xpf_screen_drops_total)"
 

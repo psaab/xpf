@@ -90,18 +90,53 @@ screen_probe_delta() {
 #   aggregate xpf_screen_drops_total, the per-reason family and any longer
 #   name from standing in for one another.
 #
+#   #20214: Prometheus text exposition formats float64 CounterValue samples
+#   via Go strconv 'g' shortest, switching to scientific notation at 1e6
+#   (e.g. `1e+06`, `1.000001e+06`, `1.5e+06`). Accept nonnegative integer-
+#   valued decimal/exponent forms without rounding fractional values,
+#   enforce exact IEEE-754 integer / bash-arithmetic bounds (<= 2^53 - 1),
+#   and emit plain base-10 integers so screen_probe_delta stays exact.
+#
 #   Fail-closed on shape, in the same direction as screen_probe_delta: an
 #   absent family and an unparseable one both print nothing. Neither is 0.
 screen_probe_extract_metric() {
 	local metric="${1-}"
 	awk -v m="$metric" '
+		function parse_nonneg_int(tok,   parts, mant, expn, dparts, intp, fracp, digits, shift, n, val, i) {
+			if (tok !~ /^[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$/) return -1
+			expn = 0
+			n = split(tok, parts, /[eE]/)
+			mant = parts[1]
+			if (n == 2) {
+				if (length(parts[2]) > 6) return -1
+				expn = parts[2] + 0
+			}
+			n = split(mant, dparts, /\./)
+			intp = dparts[1]
+			fracp = (n == 2 ? dparts[2] : "")
+			digits = intp fracp
+			shift = expn - length(fracp)
+			if (digits ~ /^0+$/) return 0
+			sub(/^0+/, "", digits)
+			while (substr(digits, length(digits), 1) == "0") {
+				digits = substr(digits, 1, length(digits) - 1)
+				shift++
+			}
+			if (shift < 0) return -1
+			if (length(digits) + shift > 16) return -1
+			for (i = 0; i < shift; i++) digits = digits "0"
+			val = digits + 0
+			if (val > 9007199254740991) return -1
+			return val
+		}
 		$1 ~ /^#/ { next }
 		index($1, m) == 1 && (length($1) == length(m) || substr($1, length(m) + 1, 1) == "{") {
-			if ($2 !~ /^[0-9]+$/) { bad = 1; next }
-			sum += $2
+			v = parse_nonneg_int($2)
+			if (v < 0 || sum + v > 9007199254740991) { bad = 1; next }
+			sum += v
 			found = 1
 		}
-		END { if (!bad && found) print sum }
+		END { if (!bad && found) printf "%.0f\n", sum }
 	'
 }
 
