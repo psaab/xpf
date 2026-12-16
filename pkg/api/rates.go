@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/psaab/xpf/pkg/config"
@@ -39,11 +40,26 @@ const (
 	// scan failed so Total marks active sessions unavailable instead of
 	// publishing a partial or fabricated zero count (#19775).
 	RateActiveSessionsUnavailable = -1
-	// rateSessionCountTimeout bounds each per-tick SessionCountContext scan
-	// strictly below RateSampleInterval so a slow session-table walk degrades
-	// active sessions to unavailable without stalling 1s interface rate ticks
-	// (#19775).
+	// rateSessionCountTimeout bounds how long a single 1s rate tick waits on an
+	// in-flight SessionCountContext scan so a slow session-table walk never
+	// stalls 1s interface rate ticks (#19775, #20160).
 	rateSessionCountTimeout = 750 * time.Millisecond
+	// rateSessionCountActiveTTL caps background SessionCountContext walks to at
+	// most once per sessionGaugeTTL (3s) while a rates reader is active, matching
+	// /metrics (#4162, #20160).
+	rateSessionCountActiveTTL = sessionGaugeTTL
+	// rateSessionCountIdleTTL backs off background SessionCountContext walks
+	// when no rates consumer has queried RateHistory recently (#20160).
+	rateSessionCountIdleTTL = 15 * time.Second
+	// rateSessionCountReaderActiveWindow keeps the active TTL engaged after a
+	// Query/QueryAt call before relaxing back to rateSessionCountIdleTTL.
+	rateSessionCountReaderActiveWindow = 60 * time.Second
+	// rateSessionCountSlowTimeout bounds a single background walk so large
+	// tables (>750ms) still complete and publish a live session count instead of
+	// timing out on every 1s tick (#20160).
+	rateSessionCountSlowTimeout = 10 * time.Second
+	// rateSessionCountMaxTTL caps adaptive backoff after slow walks.
+	rateSessionCountMaxTTL = 30 * time.Second
 )
 
 // RateCounterSource identifies which counter source populated Rx/Tx counters on
@@ -227,6 +243,19 @@ func (se *rateSeries) flushMinute() {
 	se.accHasValidSessions = false
 }
 
+type rateSessionCache struct {
+	mu          sync.Mutex
+	inFlight    bool
+	hasValue    bool
+	count       int
+	sampledAt   time.Time
+	lastErrAt   time.Time
+	retryAfter  time.Time
+	lastWalkDur time.Duration
+	waitBudget  time.Duration
+	slowTimeout time.Duration
+}
+
 // RateHistory maintains bounded fixed-size in-memory 1s (10m) and 1m (24h)
 // rolling rate histories across all interfaces plus an aggregate total.
 type RateHistory struct {
@@ -241,6 +270,8 @@ type RateHistory struct {
 	prevTime          time.Time
 	nowFn             func() time.Time
 	sampled           bool
+	lastQueryUnixNano atomic.Int64
+	sessionCache      rateSessionCache
 }
 
 func (h *RateHistory) setClock(fn func() time.Time) {
@@ -514,6 +545,7 @@ func (h *RateHistory) QueryAt(now time.Time, window time.Duration, iface string)
 	if applyCutoff {
 		asOf = ref.Unix()
 		cutoffUnix = asOf - int64(window/time.Second)
+		h.lastQueryUnixNano.Store(ref.UnixNano())
 	}
 
 	useMinutes := window > RateSecondSamples*time.Second
@@ -754,6 +786,132 @@ func (s *Server) collectRateRows(cfg *config.Config, links []netlink.Link) []Rat
 	return rows
 }
 
+func (h *RateHistory) sessionCountTTL(now time.Time, lastWalkDur time.Duration) time.Duration {
+	ttl := rateSessionCountIdleTTL
+	if lastQ := h.lastQueryUnixNano.Load(); lastQ > 0 {
+		age := now.Sub(time.Unix(0, lastQ))
+		if age >= 0 && age <= rateSessionCountReaderActiveWindow {
+			ttl = rateSessionCountActiveTTL
+		}
+	}
+	if adaptive := lastWalkDur * 4; adaptive > ttl {
+		ttl = adaptive
+	}
+	if ttl > rateSessionCountMaxTTL {
+		ttl = rateSessionCountMaxTTL
+	}
+	return ttl
+}
+
+// sampleActiveSessions returns the active session count for this rate tick
+// using a TTL + single-in-flight cache (#20160). Fast tables complete within
+// the per-tick wait budget; slow large tables continue in the single background
+// walk up to rateSessionCountSlowTimeout without stalling 1s interface rate
+// ticks or repeatedly discarding partial progress every second.
+func (s *Server) sampleActiveSessions(ctx context.Context, now time.Time) (activeSessions int, aborted bool) {
+	cache := &s.rateHistory.sessionCache
+	if s.dp == nil || !s.dp.IsLoaded() {
+		cache.mu.Lock()
+		cache.hasValue = false
+		cache.count = 0
+		cache.retryAfter = time.Time{}
+		cache.mu.Unlock()
+		return 0, false
+	}
+	cache.mu.Lock()
+	effectiveTTL := s.rateHistory.sessionCountTTL(now, cache.lastWalkDur)
+	if cache.hasValue && !now.Before(cache.sampledAt) && now.Sub(cache.sampledAt) < effectiveTTL {
+		cnt := cache.count
+		cache.mu.Unlock()
+		return cnt, false
+	}
+	if cache.inFlight {
+		cnt := RateActiveSessionsUnavailable
+		if cache.hasValue && !now.Before(cache.sampledAt) && now.Sub(cache.sampledAt) < 2*effectiveTTL {
+			cnt = cache.count
+		}
+		cache.mu.Unlock()
+		return cnt, false
+	}
+	if !cache.retryAfter.IsZero() && !now.Before(cache.lastErrAt) && now.Before(cache.retryAfter) {
+		cache.mu.Unlock()
+		return RateActiveSessionsUnavailable, false
+	}
+
+	waitBudget := cache.waitBudget
+	if waitBudget <= 0 {
+		waitBudget = rateSessionCountTimeout
+	}
+	slowTimeout := cache.slowTimeout
+	if slowTimeout <= 0 {
+		slowTimeout = rateSessionCountSlowTimeout
+	}
+	done := make(chan struct{})
+	cache.inFlight = true
+	dp := s.dp
+	cache.mu.Unlock()
+
+	walkCtx, walkCancel := context.WithTimeout(ctx, slowTimeout)
+	s.rateSamplerWG.Add(1)
+	go func() {
+		defer s.rateSamplerWG.Done()
+		defer walkCancel()
+		started := time.Now()
+		v4, v6, err := dp.SessionCountContext(walkCtx)
+		dur := time.Since(started)
+		completedAt := now.Add(dur)
+
+		cache.mu.Lock()
+		cache.inFlight = false
+		if err == nil {
+			cache.hasValue = true
+			cache.count = v4 + v6
+			cache.sampledAt = completedAt
+			cache.lastWalkDur = dur
+			cache.retryAfter = time.Time{}
+		} else if ctx.Err() == nil {
+			cache.hasValue = false
+			cache.count = 0
+			cache.lastWalkDur = dur
+			cache.lastErrAt = completedAt
+			cache.retryAfter = completedAt.Add(s.rateHistory.sessionCountTTL(completedAt, dur))
+		}
+		close(done)
+		cache.mu.Unlock()
+	}()
+
+	timer := time.NewTimer(waitBudget)
+	defer timer.Stop()
+	select {
+	case <-done:
+		if ctx.Err() != nil {
+			return 0, true
+		}
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		if cache.hasValue {
+			return cache.count, false
+		}
+		return RateActiveSessionsUnavailable, false
+	case <-ctx.Done():
+		// Wait for the cancelled SessionCountContext goroutine to exit so
+		// callers never race on dataplane state after sampleRatesTick returns.
+		<-done
+		return 0, true
+	case <-timer.C:
+		if ctx.Err() != nil {
+			<-done
+			return 0, true
+		}
+		cache.mu.Lock()
+		defer cache.mu.Unlock()
+		if cache.hasValue && !now.Before(cache.sampledAt) && now.Sub(cache.sampledAt) < 2*effectiveTTL {
+			return cache.count, false
+		}
+		return RateActiveSessionsUnavailable, false
+	}
+}
+
 func (s *Server) sampleRatesTick(ctx context.Context, now time.Time) {
 	if s.rateHistory == nil {
 		return
@@ -774,25 +932,8 @@ func (s *Server) sampleRatesTick(ctx context.Context, now time.Time) {
 		}
 	}
 
-	activeSessions := 0
-	if s.dp != nil && s.dp.IsLoaded() {
-		// Use a per-tick bounded cancellable SessionCountContext so mid-walk
-		// iterator errors or slow scans never publish partial counts or stall
-		// 1s interface rate ticks, and Server.Wait() cancels an in-flight scan
-		// promptly (#19775, #12609).
-		scanCtx, scanCancel := context.WithTimeout(ctx, rateSessionCountTimeout)
-		v4, v6, err := s.dp.SessionCountContext(scanCtx)
-		scanCancel()
-		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			activeSessions = RateActiveSessionsUnavailable
-		} else {
-			activeSessions = v4 + v6
-		}
-	}
-	if ctx.Err() != nil {
+	activeSessions, aborted := s.sampleActiveSessions(ctx, now)
+	if aborted || ctx.Err() != nil {
 		return
 	}
 	s.rateHistory.Observe(now, rows, activeSessions)
