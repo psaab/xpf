@@ -651,7 +651,7 @@ func (s *Server) dispatch(h Header, body []byte) (terminate bool, parseErr bool)
 		}
 		s.stats.PeerUps++
 		s.setPeerLocked(pp.Address, pp.AS, true, now)
-		s.tracker.PeerUp(now)
+		s.tracker.PeerUpBit(bit, now)
 		return false, false
 	case TypePeerDown:
 		if _, err := ParsePeerDown(body[PerPeerHeaderLen:]); err != nil {
@@ -683,12 +683,12 @@ func (s *Server) dispatch(h Header, body []byte) (terminate bool, parseErr bool)
 			} else {
 				s.stats.PrePolicyEmpty++
 			}
-			s.tracker.Activity(now)
+			// Never reset initial-dump settle on ignored pre-policy noise (#20044).
 			return false, false
 		}
 		if bit == 0 {
 			s.stats.Unbound++
-			s.tracker.Activity(now)
+			// Never reset initial-dump settle on ignored unbound-peer noise (#20044).
 			return false, false
 		}
 		for _, ch := range changes {
@@ -696,7 +696,8 @@ func (s *Server) dispatch(h Header, body []byte) (terminate bool, parseErr bool)
 			s.tracker.Route(ch.Prefix, bit, ch.Withdraw, now)
 		}
 		if len(changes) == 0 {
-			s.tracker.Activity(now)
+			// Empty post-policy BGP UPDATE is RFC 4724 End-of-RIB (#20044).
+			s.tracker.EndOfRIB(bit, now)
 		}
 		return false, false
 	}

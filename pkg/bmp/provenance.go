@@ -156,6 +156,9 @@ type Tracker struct {
 	building  *store
 	lastMsg   time.Time
 	sawPeerUp bool
+	upBits    uint32
+	eorBits   uint32
+	eorAllAt  time.Time
 
 	live        *store
 	published   *forwarding.EligTable
@@ -307,6 +310,9 @@ func (t *Tracker) Provenance(bitToAddr map[uint32]netip.Addr, limit int) []Prove
 func (t *Tracker) Connected(now time.Time) {
 	t.building = newStore(t.hint(), t.maxPerPeer)
 	t.sawPeerUp = false
+	t.upBits = 0
+	t.eorBits = 0
+	t.eorAllAt = time.Time{}
 	t.lastMsg = now
 }
 
@@ -324,6 +330,9 @@ func (t *Tracker) hint() int {
 func (t *Tracker) Disconnected(now time.Time) {
 	t.building = nil
 	t.sawPeerUp = false
+	t.upBits = 0
+	t.eorBits = 0
+	t.eorAllAt = time.Time{}
 	t.dirty = false
 	t.dirtySince = time.Time{}
 	if t.published != nil && t.state != forwarding.EligExpired {
@@ -336,9 +345,38 @@ func (t *Tracker) Disconnected(now time.Time) {
 
 // PeerUp marks that at least one monitored BGP session came up on this feed.
 func (t *Tracker) PeerUp(now time.Time) {
+	t.PeerUpBit(0, now)
+}
+
+// PeerUpBit marks a BGP session up on this feed. When bit != 0 during an
+// initial rebuild, it requires an End-of-RIB marker from that peer before
+// EoR-driven initial publication can fire (preventing partial dumps while a
+// second peer is still dumping) (#20044).
+func (t *Tracker) PeerUpBit(bit uint32, now time.Time) {
 	t.sawPeerUp = true
 	if t.building != nil {
 		t.lastMsg = now
+		if bit != 0 {
+			t.upBits |= bit
+			t.eorBits &^= bit
+			t.eorAllAt = time.Time{}
+		}
+	}
+}
+
+// EndOfRIB records a post-policy empty BGP UPDATE (RFC 4724 End-of-RIB) for a
+// bound peer bit during initial rebuild. Once every up monitored peer has sent
+// End-of-RIB, initial publication completes after one settle grace window even
+// if subsequent route updates keep arriving faster than settle (#20044).
+func (t *Tracker) EndOfRIB(bit uint32, now time.Time) {
+	if t.building == nil || bit == 0 {
+		return
+	}
+	t.sawPeerUp = true
+	t.upBits |= bit
+	t.eorBits |= bit
+	if (t.upBits&t.eorBits) == t.upBits && t.eorAllAt.IsZero() {
+		t.eorAllAt = now
 	}
 }
 
@@ -364,6 +402,13 @@ func (t *Tracker) PeerDown(bit uint32, now time.Time) {
 	t.lastMsg = now
 	if t.building != nil {
 		t.building.peerDown(bit)
+		t.upBits &^= bit
+		t.eorBits &^= bit
+		if t.upBits == 0 {
+			t.eorAllAt = time.Time{}
+		} else if (t.upBits&t.eorBits) == t.upBits && t.eorAllAt.IsZero() {
+			t.eorAllAt = now
+		}
 		return
 	}
 	if t.live != nil {
@@ -381,6 +426,13 @@ func (t *Tracker) Retarget(removed uint32, now time.Time) bool {
 	}
 	if t.building != nil {
 		t.building.peerDown(removed)
+		t.upBits &^= removed
+		t.eorBits &^= removed
+		if t.upBits == 0 {
+			t.eorAllAt = time.Time{}
+		} else if (t.upBits&t.eorBits) == t.upBits && t.eorAllAt.IsZero() {
+			t.eorAllAt = now
+		}
 	}
 	if t.live != nil {
 		t.live.peerDown(removed)
@@ -421,11 +473,19 @@ func (t *Tracker) Route(p netip.Prefix, bit uint32, withdraw bool, now time.Time
 // Tick advances lifecycle timers and returns true if the published table or
 // state changed.
 func (t *Tracker) Tick(now time.Time) bool {
-	if t.building != nil && t.sawPeerUp && now.Sub(t.lastMsg) >= t.settle {
-		t.live = t.building
-		t.building = nil
-		t.publish(now)
-		return true
+	if t.building != nil && t.sawPeerUp {
+		quietSettled := now.Sub(t.lastMsg) >= t.settle
+		eorSettled := !t.eorAllAt.IsZero() && t.upBits != 0 &&
+			(t.upBits&t.eorBits) == t.upBits && now.Sub(t.eorAllAt) >= t.settle
+		if quietSettled || eorSettled {
+			t.live = t.building
+			t.building = nil
+			t.upBits = 0
+			t.eorBits = 0
+			t.eorAllAt = time.Time{}
+			t.publish(now)
+			return true
+		}
 	}
 	if t.building == nil && t.dirty && t.live != nil && t.state == forwarding.EligFresh &&
 		(now.Sub(t.lastMsg) >= t.settle || (!t.dirtySince.IsZero() && now.Sub(t.dirtySince) >= t.maxDirtyAge)) {
