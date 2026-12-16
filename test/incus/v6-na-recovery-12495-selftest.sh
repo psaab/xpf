@@ -587,13 +587,32 @@ exec)
 		"ping6 -c 1"*) echo ok ;;
 		"ping6 -c 5"*) echo "5 packets transmitted, ${V6NA_STUB_TRANSIT:-5} received, 0% packet loss" ;;
 		*"ip -6 neigh show"*)
-			if [[ "$(cat "$V6NA_STUB_STATE")" == node1 ]]; then
-				echo "2001:559:8585:ef00::1 dev eth0 lladdr 02:bf:72:16:01:00 REACHABLE"
-				echo "fe80::bf72:16:2 dev eth0 lladdr 02:bf:72:16:01:00 REACHABLE"
-			else
-				echo "2001:559:8585:ef00::1 dev eth0 lladdr 02:bf:72:16:02:00 REACHABLE"
-				echo "fe80::bf72:16:2 dev eth0 lladdr 02:bf:72:16:02:00 REACHABLE"
-			fi ;;
+			mac="02:bf:72:16:02:00"
+			[[ "$(cat "$V6NA_STUB_STATE")" == node1 ]] && mac="02:bf:72:16:01:00"
+			vip_addr="${V6NA_STUB_VIP:-2001:559:8585:cf01::1}"
+			[[ "${V6NA_STUB_VIP_MODE:-normal}" == wrong-addr ]] && vip_addr="2001:559:8585:ef00::1"
+			gw_addr="fe80::bf72:16:2"
+			emit_vip() {
+				if [[ "${V6NA_STUB_VIP_MODE:-normal}" == missing-after-base && "$(cat "$V6NA_STUB_STATE")" == node1 ]]; then
+					return 0
+				fi
+				echo "${vip_addr} dev eth0 lladdr ${mac} REACHABLE"
+			}
+			emit_gw() {
+				echo "${gw_addr} dev eth0 lladdr ${mac} REACHABLE"
+			}
+			case "$*" in
+			*"ip -6 neigh show "*"ip -6 neigh show "*)
+				emit_vip
+				emit_gw
+				;;
+			*"${gw_addr}"*)
+				emit_gw
+				;;
+			*)
+				emit_vip
+				;;
+			esac ;;
 		*"tcpdump: listening on"*) echo "tcpdump: listening on eth0, link-type EN10MB (Ethernet), snapshot length 262144 bytes" ;;
 		*nohup\ tcpdump*) : ;;
 		"pkill -x tcpdump") : ;;
@@ -1045,5 +1064,51 @@ check_rg node0-primary-split-fw1 fw1 node0 "$BLK_FW1_N0"
 check_rg dual-hold-empty fw0 "" "$BLK_HOLD"
 check_rg multi-rg-scoped fw0 node1 "$BLK_MULTI"
 check_rg empty-status fw0 "" ""
+
+# ── #20515: address-faithful neighbour attribution (never positional) ──
+# 1. Wrong-address VIP row (ef00::1 returned when cf01::1 is configured):
+#    must NOT satisfy cf01::1 baseline or flip -> VOID (rc 2, UNPRIMED).
+V6NA_STUB_VIP="$VIP" V6NA_STUB_VIP_MODE=wrong-addr \
+	run_gate wrong-vip-addr 5 2 "$STUB/fake.pcap" 'VIP-ENTRY: UNPRIMED'
+# 2. Missing VIP row post-failover while gateway flips to node1 MAC:
+#    must NOT borrow gateway MAC as VIP -> VOID (rc 2, STALE with LIVE-NA + OK
+#    transit) and neigh.txt must record `none unknown` for VIP rather than the
+#    gateway's new MAC.
+V6NA_STUB_VIP="$VIP" V6NA_STUB_VIP_MODE=missing-after-base \
+	run_gate missing-vip-row 5 2 "$STUB/fake.pcap" 'VIP-ENTRY: STALE'
+missing_dest="$(find "$STUB/missing-vip-row/logs" -maxdepth 1 -type d -name 'v6na-12495-*' | head -1)"
+if [[ -n "$missing_dest" && -s "$missing_dest/neigh.txt" ]] &&
+	grep -q "NEIGH ${VIP} none unknown" "$missing_dest/neigh.txt" &&
+	! grep -q "NEIGH ${VIP} 02:bf:72:16:01:00" "$missing_dest/neigh.txt"; then
+	ok "gate missing-vip-row: absent VIP recorded as 'none unknown', never gateway MAC (#20515)"
+else
+	bad "gate missing-vip-row: VIP timeline borrowed gateway MAC or omitted 'none unknown' (#20515)"
+	[[ -n "$missing_dest" && -f "$missing_dest/neigh.txt" ]] && sed 's/^/      /' "$missing_dest/neigh.txt" >&2
+fi
+
+# Direct unit tests for v6na_parse_neigh_row (#20515)
+check_nr() { # <name> <addr> <dev> <want> <raw>
+	local name="$1" addr="$2" dev="$3" want="$4" raw="$5" got
+	got="$(v6na_parse_neigh_row "$addr" "$dev" "$raw")"
+	if [[ "$got" == "$want" ]]; then
+		ok "neigh-parser $name: $got"
+	else
+		bad "neigh-parser $name: got '$got', want '$want'"
+	fi
+}
+check_nr exact-match "$VIP" eth0 "02:bf:72:16:01:00 REACHABLE" \
+	"${VIP} dev eth0 lladdr 02:BF:72:16:01:00 REACHABLE"
+check_nr canonical-expanded "$VIP" eth0 "02:bf:72:16:01:00 STALE" \
+	"2001:0559:8585:cf01:0:0:0:1 dev eth0 lladdr 02:bf:72:16:01:00 STALE"
+check_nr wrong-address "$VIP" eth0 "none unknown" \
+	"2001:559:8585:ef00::1 dev eth0 lladdr 02:bf:72:16:01:00 REACHABLE"
+check_nr wrong-device "$VIP" eth0 "none unknown" \
+	"${VIP} dev eth1 lladdr 02:bf:72:16:01:00 REACHABLE"
+check_nr missing-row "$VIP" eth0 "none unknown" ""
+check_nr failed-no-lladdr "$VIP" eth0 "none FAILED" \
+	"${VIP} dev eth0 FAILED"
+check_nr duplicate-ambiguous "$VIP" eth0 "none ambiguous" \
+	"${VIP} dev eth0 lladdr 02:bf:72:16:01:00 REACHABLE"$'\n'"${VIP} dev eth0 lladdr 02:bf:72:16:02:00 STALE"
+
 echo "RESULTS: ${PASS} passed, ${FAIL} failed"
 [[ "$FAIL" -eq 0 ]]

@@ -59,6 +59,86 @@ v6na_mac_norm() {
 	esac
 }
 
+# v6na_parse_neigh_row <want-addr> <want-dev> <raw-ip-neigh-output>
+#
+# #20515: parse `ip -6 neigh show <addr>` output by matching the row's actual
+# IPv6 address (canonicalized) and interface (`dev <want-dev>` when given),
+# never by output position. Prints exactly "<lladdr|none> <state|unknown|ambiguous>".
+#   - 0 matching rows  -> "none unknown"
+#   - >1 matching rows -> "none ambiguous"
+#   - 1 matching row   -> "<lladdr|none> <nud-state|unknown>"
+v6na_parse_neigh_row() {
+	local want_addr="${1:-}" want_dev="${2:-}" raw="${3:-}"
+	awk -v want_addr="$want_addr" -v want_dev="$want_dev" '
+		function canon_v6(ip,   halves, n, left, right, nl, nr, missing, i, groups, ng, out) {
+			ip = tolower(ip)
+			sub(/%.*/, "", ip)
+			if (ip !~ /^[0-9a-f:]+$/) return ""
+			n = split(ip, halves, "::")
+			if (n > 2) return ""
+			ng = 0
+			if (n == 2) {
+				nl = (halves[1] == "" ? 0 : split(halves[1], left, ":"))
+				nr = (halves[2] == "" ? 0 : split(halves[2], right, ":"))
+				missing = 8 - nl - nr
+				if (missing < 1) return ""
+				for (i = 1; i <= nl; i++) groups[++ng] = left[i]
+				for (i = 1; i <= missing; i++) groups[++ng] = "0"
+				for (i = 1; i <= nr; i++) groups[++ng] = right[i]
+			} else {
+				nl = split(ip, left, ":")
+				if (nl != 8) return ""
+				for (i = 1; i <= 8; i++) groups[++ng] = left[i]
+			}
+			out = ""
+			for (i = 1; i <= 8; i++) {
+				if (groups[i] !~ /^[0-9a-f]{1,4}$/) return ""
+				while (length(groups[i]) < 4) groups[i] = "0" groups[i]
+				out = (i == 1 ? groups[i] : out ":" groups[i])
+			}
+			return out
+		}
+		BEGIN {
+			w_canon = canon_v6(want_addr)
+			matches = 0
+			m_ll = "none"
+			m_state = "unknown"
+		}
+		NF {
+			r_canon = canon_v6($1)
+			if (w_canon == "" || r_canon != w_canon) next
+			dev = ""
+			ll = "none"
+			state = "unknown"
+			for (i = 2; i <= NF; i++) {
+				if ($i == "dev" && i < NF) {
+					dev = $(i + 1)
+					i++
+				} else if ($i == "lladdr" && i < NF) {
+					ll = tolower($(i + 1))
+					i++
+				}
+			}
+			if (want_dev != "" && dev != want_dev) next
+			if ($NF ~ /^(REACHABLE|STALE|DELAY|PROBE|FAILED|INCOMPLETE|PERMANENT|NOARP|NONE)$/) {
+				state = $NF
+			}
+			matches++
+			m_ll = ll
+			m_state = state
+		}
+		END {
+			if (matches == 1) {
+				printf "%s %s\n", m_ll, m_state
+			} else if (matches > 1) {
+				print "none ambiguous"
+			} else {
+				print "none unknown"
+			}
+		}
+	' <<<"$raw"
+}
+
 # v6na_first_matching <events-file> <t0-ms> <window-ms> <awk-pattern>
 #   Print the FIRST event line whose timestamp is within [t0, t0+window] and
 #   whose fields (from the event verb on) match the awk pattern, or nothing.

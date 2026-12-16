@@ -258,24 +258,27 @@ incus exec "$CLUSTER_LAN_HOST" -- ping6 -c 1 -W 2 "$LAN_VIP6" </dev/null >/dev/n
 	die_void "baseline ping6 to the LAN VIP ${LAN_VIP6} failed — the v6 service is not healthy pre-failover, so a post-failover observation would not be attributable to the transition"
 
 # ── 2. Baseline + capture ───────────────────────────────────────────────
-neigh_sample() { # one line pair, appended to the timeline by the caller
-	incus exec "$CLUSTER_LAN_HOST" -- sh -c "ip -6 neigh show $LAN_VIP6; ip -6 neigh show $GW_LL" </dev/null 2>/dev/null
+# #20515: query VIP and gateway separately and match each row by its actual
+# IPv6 address and device via v6na_parse_neigh_row (never positional head/tail),
+# so a missing or wrong-address VIP row can never borrow the gateway MAC.
+neigh_query_one() { # <addr>
+	incus exec "$CLUSTER_LAN_HOST" -- ip -6 neigh show "$1" </dev/null 2>/dev/null || true
 }
-norm_neigh() { # <addr> <raw-line> — emit "<ms> NEIGH <addr> <lladdr|none> <state>"
-	local addr="$1" raw="$2" ll state
-	ll="$(printf '%s\n' "$raw" | sed -n 's/.* lladdr \([^ ]*\).*/\1/p' | head -1)"
-	state="$(printf '%s\n' "$raw" | awk '{print $NF}')"
-	[[ -n "$ll" ]] || ll=none
-	[[ -n "$state" ]] || state=unknown
-	printf '%s NEIGH %s %s %s\n' "$(date +%s%3N)" "$addr" "$ll" "$state"
+norm_neigh() { # <addr> <raw-output> — emit "<ms> NEIGH <addr> <lladdr|none> <state>"
+	local addr="$1" raw="$2" parsed
+	parsed="$(v6na_parse_neigh_row "$addr" "$LAN_IF" "$raw")"
+	printf '%s NEIGH %s %s\n' "$(date +%s%3N)" "$addr" "$parsed"
 }
-BASE_RAW="$(neigh_sample)"
-BASE_VIP_LINE="$(printf '%s\n' "$BASE_RAW" | head -1)"
-BASE_GW_LINE="$(printf '%s\n' "$BASE_RAW" | tail -1)"
-norm_neigh "$LAN_VIP6" "$BASE_VIP_LINE" >>"$T/neigh.txt"
-norm_neigh "$GW_LL" "$BASE_GW_LINE" >>"$T/neigh.txt"
-BASE_VIP_MAC="$(printf '%s\n' "$BASE_VIP_LINE" | sed -n 's/.* lladdr \([^ ]*\).*/\1/p')"
-BASE_GW_MAC="$(printf '%s\n' "$BASE_GW_LINE" | sed -n 's/.* lladdr \([^ ]*\).*/\1/p')"
+BASE_VIP_RAW="$(neigh_query_one "$LAN_VIP6")"
+BASE_GW_RAW="$(neigh_query_one "$GW_LL")"
+BASE_VIP_PARSED="$(v6na_parse_neigh_row "$LAN_VIP6" "$LAN_IF" "$BASE_VIP_RAW")"
+BASE_GW_PARSED="$(v6na_parse_neigh_row "$GW_LL" "$LAN_IF" "$BASE_GW_RAW")"
+printf '%s NEIGH %s %s\n' "$(date +%s%3N)" "$LAN_VIP6" "$BASE_VIP_PARSED" >>"$T/neigh.txt"
+printf '%s NEIGH %s %s\n' "$(date +%s%3N)" "$GW_LL" "$BASE_GW_PARSED" >>"$T/neigh.txt"
+BASE_VIP_MAC="${BASE_VIP_PARSED%% *}"
+[[ "$BASE_VIP_MAC" != none ]] || BASE_VIP_MAC=""
+BASE_GW_MAC="${BASE_GW_PARSED%% *}"
+[[ "$BASE_GW_MAC" != none ]] || BASE_GW_MAC=""
 cell "baseline: ${LAN_VIP6} -> ${BASE_VIP_MAC:-<no entry>}; ${GW_LL} -> ${BASE_GW_MAC:-<no entry>}"
 
 incus exec "$CLUSTER_LAN_HOST" -- sh -c \
@@ -376,9 +379,8 @@ fi
 # ── 4. Sample the neighbor timeline through the window ──────────────────
 POLL_N=$(( V6_NA_WINDOW_MS / V6_NA_POLL_MS ))
 for ((i = 0; i < POLL_N; i++)); do
-	raw="$(neigh_sample)"
-	norm_neigh "$LAN_VIP6" "$(printf '%s\n' "$raw" | head -1)" >>"$T/neigh.txt"
-	norm_neigh "$GW_LL" "$(printf '%s\n' "$raw" | tail -1)" >>"$T/neigh.txt"
+	norm_neigh "$LAN_VIP6" "$(neigh_query_one "$LAN_VIP6")" >>"$T/neigh.txt"
+	norm_neigh "$GW_LL" "$(neigh_query_one "$GW_LL")" >>"$T/neigh.txt"
 	sleep "$(awk -v ms="$V6_NA_POLL_MS" 'BEGIN { printf "%.3f", ms / 1000 }')"
 done
 
