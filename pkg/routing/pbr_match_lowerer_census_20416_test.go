@@ -87,6 +87,15 @@ func TestPBRFilterMatchLowererCensus20416(t *testing.T) {
 	}
 
 	termType := reflect.TypeOf(config.FirewallFilterTerm{})
+	seen := make(map[string]bool, termType.NumField())
+	for i := range termType.NumField() {
+		seen[termType.Field(i).Name] = true
+	}
+	for name := range nonMatchFields {
+		if !seen[name] {
+			t.Fatalf("stale entry %q in nonMatchFields (no longer on config.FirewallFilterTerm)", name)
+		}
+	}
 	for i := range termType.NumField() {
 		f := termType.Field(i)
 		if nonMatchFields[f.Name] || f.Name == "SourceAddresses" {

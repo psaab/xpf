@@ -43,59 +43,80 @@ func TestLo0FilterMatchLowererCensus20416(t *testing.T) {
 
 	pl := map[string]*config.PrefixList{
 		"pl-v4": {Name: "pl-v4", Prefixes: []string{"198.51.100.0/24"}},
+		"pl-v6": {Name: "pl-v6", Prefixes: []string{"2001:db8:1::/48"}},
 	}
-
-	baseTerm := func() *config.FirewallFilterTerm {
-		return &config.FirewallFilterTerm{
-			Name:            "base",
-			SourceAddresses: []string{"192.0.2.1/32"},
-			Action:          config.FilterActionAccept,
-		}
-	}
-	baseDTO := toNftLo0Term(baseTerm(), pl)
-	baseOracle := strings.Join(nftRulesFromTerm(baseTerm(), "ip", pl), "\n")
 
 	termType := reflect.TypeOf(config.FirewallFilterTerm{})
+	seen := make(map[string]bool, termType.NumField())
 	for i := range termType.NumField() {
-		f := termType.Field(i)
-		if nonMatchFields[f.Name] {
-			continue
+		seen[termType.Field(i).Name] = true
+	}
+	for name := range nonMatchFields {
+		if !seen[name] {
+			t.Fatalf("stale entry %q in nonMatchFields (no longer on config.FirewallFilterTerm)", name)
 		}
-		if f.Name == "SourceAddresses" {
-			// Already exercised as the baseline predicate.
-			continue
-		}
+	}
 
-		t.Run(f.Name, func(t *testing.T) {
-			term := baseTerm()
-			fv := reflect.ValueOf(term).Elem().Field(i)
-			populateLo0CensusField(t, f.Name, fv)
+	families := []struct {
+		family   string
+		baseSrc  string
+		destAddr string
+		plName   string
+	}{
+		{family: "ip", baseSrc: "192.0.2.1/32", destAddr: "198.51.100.2/32", plName: "pl-v4"},
+		{family: "ip6", baseSrc: "2001:db8::1/128", destAddr: "2001:db8:1::2/128", plName: "pl-v6"},
+	}
 
-			dto := toNftLo0Term(term, pl)
-			oracleRules := nftRulesFromTerm(term, "ip", pl)
-			oracleText := strings.Join(oracleRules, "\n")
-
-			// Netlink side: must differ from baseline DTO (either carries the
-			// predicate field or sets a refusal marker).
-			if reflect.DeepEqual(dto, baseDTO) {
-				t.Fatalf("toNftLo0Term silently dropped FirewallFilterTerm.%s (DTO identical to baseline accept)", f.Name)
+	for _, fam := range families {
+		t.Run(fam.family, func(t *testing.T) {
+			baseTerm := func() *config.FirewallFilterTerm {
+				return &config.FirewallFilterTerm{
+					Name:            "base",
+					SourceAddresses: []string{fam.baseSrc},
+					Action:          config.FilterActionAccept,
+				}
 			}
-			// Text oracle side: must differ from baseline oracle rule (either
-			// renders a predicate or emits a refusal sentinel).
-			if oracleText == baseOracle {
-				t.Fatalf("nftRulesFromTerm silently dropped FirewallFilterTerm.%s (oracle output identical to baseline %q)", f.Name, baseOracle)
+			baseDTO := toNftLo0Term(baseTerm(), pl)
+			baseOracle := strings.Join(nftRulesFromTerm(baseTerm(), fam.family, pl), "\n")
+
+			for i := range termType.NumField() {
+				f := termType.Field(i)
+				if nonMatchFields[f.Name] || f.Name == "SourceAddresses" {
+					continue
+				}
+
+				t.Run(f.Name, func(t *testing.T) {
+					term := baseTerm()
+					fv := reflect.ValueOf(term).Elem().Field(i)
+					populateLo0CensusField(t, f.Name, fv, fam.destAddr, fam.plName)
+
+					dto := toNftLo0Term(term, pl)
+					oracleRules := nftRulesFromTerm(term, fam.family, pl)
+					oracleText := strings.Join(oracleRules, "\n")
+
+					// Netlink side: must differ from baseline DTO (either carries the
+					// predicate field or sets a refusal marker).
+					if reflect.DeepEqual(dto, baseDTO) {
+						t.Fatalf("toNftLo0Term(%s) silently dropped FirewallFilterTerm.%s (DTO identical to baseline accept)", fam.family, f.Name)
+					}
+					// Text oracle side: must differ from baseline oracle rule (either
+					// renders a predicate or emits a refusal sentinel).
+					if oracleText == baseOracle {
+						t.Fatalf("nftRulesFromTerm(%s) silently dropped FirewallFilterTerm.%s (oracle output identical to baseline %q)", fam.family, f.Name, baseOracle)
+					}
+				})
 			}
 		})
 	}
 }
 
-func populateLo0CensusField(t *testing.T, fieldName string, fv reflect.Value) {
+func populateLo0CensusField(t *testing.T, fieldName string, fv reflect.Value, destAddr, plName string) {
 	t.Helper()
 	switch fieldName {
 	case "DestAddresses":
-		fv.Set(reflect.ValueOf([]string{"198.51.100.2/32"}))
+		fv.Set(reflect.ValueOf([]string{destAddr}))
 	case "SourcePrefixLists", "DestPrefixLists":
-		fv.Set(reflect.ValueOf([]config.PrefixListRef{{Name: "pl-v4"}}))
+		fv.Set(reflect.ValueOf([]config.PrefixListRef{{Name: plName}}))
 	case "DSCPs":
 		fv.Set(reflect.ValueOf([]string{"ef"}))
 	case "Protocols":
