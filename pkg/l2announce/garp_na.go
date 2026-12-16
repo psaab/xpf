@@ -156,6 +156,9 @@ func SendGratuitousARPBurstGated(iface string, ip net.IP, count int, stillValid 
 	if stillValid == nil {
 		return fmt.Errorf("l2announce: GARP burst on %s requires a non-nil BurstStillValid predicate (#17158)", iface)
 	}
+	if !stillValid() {
+		return nil
+	}
 	if count <= 0 {
 		count = 1
 	}
@@ -185,10 +188,19 @@ func SendGratuitousARPBurstGated(iface string, ip net.IP, count int, stillValid 
 	}
 	copy(addr.Addr[:], []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff})
 
-	// Send first pair synchronously (immediate).
+	// Send first pair synchronously (immediate), fenced immediately before each
+	// raw send so a mid-call abdication stops before emitting frames (#20438).
+	if !stillValid() {
+		unix.Close(fd)
+		return nil
+	}
 	if err := unix.Sendto(fd, reqPkt, 0, &addr); err != nil {
 		unix.Close(fd)
 		return fmt.Errorf("sendto request: %w", err)
+	}
+	if !stillValid() {
+		unix.Close(fd)
+		return nil
 	}
 	if err := unix.Sendto(fd, repPkt, 0, &addr); err != nil {
 		unix.Close(fd)
@@ -484,6 +496,9 @@ func SendGratuitousIPv6BurstGated(iface string, ip net.IP, count int, stillValid
 	if stillValid == nil {
 		return fmt.Errorf("l2announce: IPv6 NA burst on %s requires a non-nil BurstStillValid predicate (#17158)", iface)
 	}
+	if !stillValid() {
+		return nil
+	}
 	if count <= 0 {
 		count = 1
 	}
@@ -512,6 +527,9 @@ func SendProxyGratuitousIPv6BurstGated(iface string, targetIP net.IP, count int,
 	if stillValid == nil {
 		return fmt.Errorf("l2announce: proxy IPv6 NA burst on %s requires a non-nil BurstStillValid predicate (#17158)", iface)
 	}
+	if !stillValid() {
+		return nil
+	}
 	if count <= 0 {
 		count = 1
 	}
@@ -539,6 +557,9 @@ func sendUnsolicitedIPv6NABurstGated(iface string, ifi *net.Interface, target ne
 	if stillValid == nil {
 		return fmt.Errorf("l2announce: IPv6 NA burst on %s requires a non-nil BurstStillValid predicate (#17158)", iface)
 	}
+	if !stillValid() {
+		return nil
+	}
 	fd, err := linuxsock.Socket(unix.AF_PACKET, unix.SOCK_RAW, int(htons(unix.ETH_P_IPV6)))
 	if err != nil {
 		return fmt.Errorf("raw socket: %w", err)
@@ -551,7 +572,12 @@ func sendUnsolicitedIPv6NABurstGated(iface string, ifi *net.Interface, target ne
 	}
 	copy(addr.Addr[:], []byte{0x33, 0x33, 0x00, 0x00, 0x00, 0x01})
 
-	// Send first NA synchronously (immediate).
+	// Send first NA synchronously (immediate), fenced immediately before send
+	// so a mid-call abdication stops before emitting frames (#20438).
+	if !stillValid() {
+		unix.Close(fd)
+		return nil
+	}
 	if err := unix.Sendto(fd, pkt, 0, &addr); err != nil {
 		unix.Close(fd)
 		return fmt.Errorf("sendto: %w", err)

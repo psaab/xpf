@@ -188,9 +188,10 @@ func poolFamilyBudgets(v4Total, v6Total, maxTotal int) (v4Budget, v6Budget int) 
 // SendAnnounceTargets emits the frame sequence for targets in order:
 // VIP v4 = GARP burst + gateway probe, VIP v6 / router-LL = NA burst,
 // pool v4 = single GARP, pool v6 = single proxy NA. stillValid gates
-// follow-up frames (inside the gated senders) and, for pool targets, is
-// consulted before each send so a mid-announce abdication stops rather
-// than lies (#8405). Pool breadth is truncated at
+// every target (VIP GARP/NA, gateway ARP probe, router-LL NA, and pool
+// targets) before each send as well as follow-up frames inside the gated
+// senders, so a mid-sweep abdication stops all remaining announcements
+// rather than lying (#8405, #20438). Pool breadth is truncated at
 // PoolAnnounceMaxAddresses attempted sends across both families using
 // work-conserving fair-share per-family budgets (#19475), so a large IPv4
 // proxy-ARP block compiled ahead of proxy-NDP cannot starve IPv6 (or vice
@@ -213,6 +214,9 @@ func SendAnnounceTargets(targets []AnnounceTarget, stillValid BurstStillValid, s
 	for _, t := range targets {
 		switch t.Kind {
 		case AnnounceVIP:
+			if stillValid != nil && !stillValid() {
+				return res
+			}
 			if t.IP.To4() != nil {
 				// Probe fires even when the GARP burst errors (both
 				// historic engines did this): the probe is an
@@ -225,6 +229,9 @@ func SendAnnounceTargets(targets []AnnounceTarget, stillValid BurstStillValid, s
 					res.Sent++
 				}
 				if t.ProbeIP != nil {
+					if stillValid != nil && !stillValid() {
+						return res
+					}
 					if err := sender.probe()(t.Iface, t.IP.To4(), t.ProbeIP); err != nil {
 						slog.Warn("announce: ARP probe failed", "iface", t.Iface, "gw", t.ProbeIP, "err", err)
 					} else {
@@ -240,6 +247,9 @@ func SendAnnounceTargets(targets []AnnounceTarget, stillValid BurstStillValid, s
 				res.Sent++
 			}
 		case AnnounceRouterLL:
+			if stillValid != nil && !stillValid() {
+				return res
+			}
 			if err := sender.na()(t.Iface, t.IP, t.Burst, stillValid); err != nil {
 				slog.Warn("announce: router link-local NA failed", "iface", t.Iface, "ip", t.IP, "err", err)
 				res.noteErr(err)
