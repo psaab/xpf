@@ -375,6 +375,12 @@ func (d *Daemon) startCGNATLoopsWithHooks(ctx context.Context, hooks *cgnatLoopH
 	}()
 }
 
+// cgnatStopJoinBudget bounds how long stopCGNAT waits for both the CGNAT
+// replication loop and NATAttributionExporter.Run's final flush before closing
+// sockets (#20417). Package var so unit tests can exercise timeout bounds
+// deterministically without sleeping 2 s.
+var cgnatStopJoinBudget = 2 * time.Second
+
 func (d *Daemon) stopCGNAT() {
 	if d == nil {
 		return
@@ -391,9 +397,33 @@ func (d *Daemon) stopCGNAT() {
 		cancel()
 	}
 	if done != nil {
+		budget := cgnatStopJoinBudget
+		if budget <= 0 {
+			budget = 2 * time.Second
+		}
+		timer := time.NewTimer(budget)
+		defer timer.Stop()
+		timedOut := false
 		select {
 		case <-done:
-		case <-time.After(2 * time.Second):
+		case <-timer.C:
+			timedOut = true
+		}
+		// #20417: join NATAttributionExporter.Run within the same shutdown
+		// budget BEFORE exp.Close() so queued final records flush on open
+		// collector sockets rather than vanishing against nil conn lists.
+		if !timedOut && exp != nil {
+			if expDone := exp.Done(); expDone != nil {
+				select {
+				case <-expDone:
+				case <-timer.C:
+					timedOut = true
+				}
+			}
+		}
+		if timedOut {
+			slog.Warn("cgnat: timed out waiting for CGNAT loop and NAT attribution exporter final flush before closing sockets (#20417)",
+				"timeout", budget)
 		}
 	}
 	if exp != nil {

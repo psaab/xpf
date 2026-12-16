@@ -425,19 +425,28 @@ func (e *NATAttributionExporter) Enqueue(ev NATAttributionEvent) bool {
 	}
 }
 
+// Done returns a channel that is closed after Run finishes draining queued
+// events and closing collector sockets (#20417).
+func (e *NATAttributionExporter) Done() <-chan struct{} {
+	if e == nil {
+		return nil
+	}
+	return e.doneCh
+}
+
 // Run drains queued events in batches and delivers them to configured IPFIX and
 // syslog sinks until ctx is cancelled.
 func (e *NATAttributionExporter) Run(ctx context.Context) {
-	defer close(e.doneCh)
+	defer e.stopOnce.Do(func() { close(e.doneCh) })
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 
 	batch := make([]NATAttributionEvent, 0, 64)
-	flush := func() {
+	flush := func(allowRedial bool) {
 		if len(batch) == 0 {
 			return
 		}
-		e.FlushBatch(batch)
+		e.flushBatch(batch, allowRedial)
 		batch = batch[:0]
 	}
 
@@ -449,11 +458,14 @@ func (e *NATAttributionExporter) Run(ctx context.Context) {
 				case ev := <-e.eventsCh:
 					batch = append(batch, ev)
 					if len(batch) >= 64 {
-						flush()
+						flush(false)
 					}
 				default:
-					flush()
+					flush(false)
 					e.mu.Lock()
+					e.closed = true
+					e.dialGen++
+					e.dialInFlight = false
 					e.closeConnsLocked()
 					e.mu.Unlock()
 					return
@@ -462,11 +474,11 @@ func (e *NATAttributionExporter) Run(ctx context.Context) {
 		case ev := <-e.eventsCh:
 			batch = append(batch, ev)
 			if len(batch) >= 64 {
-				flush()
+				flush(true)
 			}
 		case <-ticker.C:
 			e.maybeScheduleRedial()
-			flush()
+			flush(true)
 		}
 	}
 }
@@ -488,6 +500,10 @@ func (e *NATAttributionExporter) Close() {
 // FlushBatch synchronously encodes and transmits a batch of attribution events,
 // returning `(ipfixDatagramsSent, syslogRecordsSent)`.
 func (e *NATAttributionExporter) FlushBatch(events []NATAttributionEvent) (int, int) {
+	return e.flushBatch(events, true)
+}
+
+func (e *NATAttributionExporter) flushBatch(events []NATAttributionEvent, allowRedial bool) (int, int) {
 	if len(events) == 0 {
 		return 0, 0
 	}
@@ -513,7 +529,7 @@ func (e *NATAttributionExporter) FlushBatch(events []NATAttributionEvent) (int, 
 	}
 	e.mu.Unlock()
 
-	if missingIPFIX > 0 || missingSyslog > 0 {
+	if allowRedial && (missingIPFIX > 0 || missingSyslog > 0) {
 		e.maybeScheduleRedial()
 	}
 
