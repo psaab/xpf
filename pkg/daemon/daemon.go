@@ -16,6 +16,7 @@ import (
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sync/semaphore"
 
+	"github.com/psaab/xpf/pkg/appid"
 	"github.com/psaab/xpf/pkg/bmp"
 	"github.com/psaab/xpf/pkg/clockskew"
 	"github.com/psaab/xpf/pkg/cluster"
@@ -763,6 +764,10 @@ type Daemon struct {
 	// metadata enrichment (next-hop, ingress VRF ID, local AS) without hot-path
 	// netlink syscalls (#19701).
 	flowRoutingSnap atomic.Pointer[flowRoutingSnapshot]
+	// flowDPIAppNames caches the apply-time L7 DPI AppID -> name table so
+	// EventReader flow-export callbacks resolve protocols-file and custom L7
+	// names without disk I/O under flowStateMu (#20130).
+	flowDPIAppNames atomic.Pointer[appid.DPIAppNameTable]
 	// #9166: single-flight lifecycle of the autonomous flow-exporter build
 	// retry. reconcileFlowExporters runs only from the apply tail and the boot
 	// block, so before this the retry cadence was "the next commit" — which on

@@ -171,6 +171,53 @@ func protocolsFileRulesForConfig(cfg *config.Config) []ProtocolsFileRule {
 	return rules
 }
 
+// DPIAppNameTable is an immutable, apply-time-built lookup table mapping
+// dataplane-stamped L7 DPI AppIDs (built-in, custom, and protocols-file) to
+// display application names (#20130). EventReader flow-export callbacks read
+// from this table in O(1) without touching the filesystem or re-parsing
+// protocols-file under flowStateMu.
+type DPIAppNameTable struct {
+	names map[config.AssignedAppID]string
+}
+
+// NewDPIAppNameTable builds an immutable DPI AppID -> name lookup table from
+// cfg, preserving ResolveDPIAppName precedence (built-in > custom >
+// protocols-file).
+func NewDPIAppNameTable(cfg *config.Config) *DPIAppNameTable {
+	names := make(map[config.AssignedAppID]string, len(builtinL7ByID))
+	for _, r := range protocolsFileRulesForConfig(cfg) {
+		if r.AppID != 0 && r.AppName != "" {
+			if _, exists := names[r.AppID]; !exists {
+				names[r.AppID] = r.AppName
+			}
+		}
+	}
+	for _, c := range CustomL7Assignments(cfg) {
+		if c.AppID != 0 && c.Name != "" {
+			names[c.AppID] = c.Name
+		}
+	}
+	for id, p := range builtinL7ByID {
+		names[id] = p.Name
+	}
+	return &DPIAppNameTable{names: names}
+}
+
+// Lookup resolves appID from the precomputed table with zero filesystem I/O
+// or allocations. A nil receiver falls back to built-in L7 DPI protocol names.
+func (t *DPIAppNameTable) Lookup(appID config.AssignedAppID) string {
+	if appID == 0 {
+		return ""
+	}
+	if t != nil {
+		return t.names[appID]
+	}
+	if p, ok := builtinL7ByID[appID]; ok {
+		return p.Name
+	}
+	return ""
+}
+
 // ResolveDPIAppName resolves a dataplane-stamped L7 DPI app_id (either a
 // built-in L7 protocol ID or a configured custom L7 signature ID) back to its
 // display application name. Returns "" if appID is not a DPI L7 ID.

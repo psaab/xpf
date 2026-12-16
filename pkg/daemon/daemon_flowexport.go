@@ -572,6 +572,7 @@ func (d *Daemon) reconcileFlowExporters(cfg *config.Config) bool {
 		return false
 	}
 	d.updateFlowRoutingSnapshot(cfg)
+	d.flowDPIAppNames.Store(appid.NewDPIAppNameTable(cfg))
 	if d.eventReader == nil || d.daemonCtx == nil {
 		return false
 	}
@@ -1151,15 +1152,15 @@ func (d *Daemon) trackFlowOpen(rec logging.EventRecord) {
 }
 
 // resolveFlowExportAppName resolves the IPFIX applicationName (IE 96) for a
-// session event, falling back to L7 DPI catalog resolution when the raw frame
-// carries a DPI AppID (#19583).
+// session event from the immutable apply-time DPI table (#19583, #20130),
+// performing zero filesystem I/O on the EventReader callback path.
 func (d *Daemon) resolveFlowExportAppName(rec logging.EventRecord) string {
 	if rec.AppID != 0 && (rec.AppName == "" || rec.AppName == "UNKNOWN") {
-		var cfg *config.Config
-		if d != nil && d.store != nil {
-			cfg = d.store.ActiveConfig()
+		var tbl *appid.DPIAppNameTable
+		if d != nil {
+			tbl = d.flowDPIAppNames.Load()
 		}
-		if name := appid.ResolveDPIAppName(cfg, config.AssignedAppID(rec.AppID)); name != "" {
+		if name := tbl.Lookup(config.AssignedAppID(rec.AppID)); name != "" {
 			return name
 		}
 	}
