@@ -394,9 +394,23 @@ func interfaceUnitConfigPaths(candidate string) ([]string, bool) {
 	return []string{"interfaces " + base + " unit " + canonUnit}, true
 }
 
+// builtinRouteTables is the single source of truth for non-configured built-in
+// routing table completions shared between `show route table` emission
+// (tree.go) and per-candidate authorization (dynKindRouteTable) (#20375).
+var builtinRouteTables = []string{"inet.0", "inet6.0", "mpls.0"}
+
+func isBuiltinRouteTable(candidate string) bool {
+	for _, tbl := range builtinRouteTables {
+		if candidate == tbl {
+			return true
+		}
+	}
+	return false
+}
+
 // dynamicCandidateConfigPaths resolves one dynamic candidate to its canonical
 // owning configuration path(s), bare subtree root, and whether it is a
-// non-configured built-in literal (such as inet.0/inet6.0).
+// non-configured built-in literal (such as inet.0/inet6.0/mpls.0).
 func dynamicCandidateConfigPaths(
 	cfg *config.Config,
 	kind dynamicCandidateKind,
@@ -436,7 +450,7 @@ func dynamicCandidateConfigPaths(
 	case dynKindRoutingInstance:
 		return []string{"routing-instances " + candidate}, "routing-instances", false, true
 	case dynKindRouteTable:
-		if candidate == "inet.0" || candidate == "inet6.0" {
+		if isBuiltinRouteTable(candidate) {
 			return nil, "", true, true
 		}
 		if ri, found := strings.CutSuffix(candidate, ".inet.0"); found && ri != "" {

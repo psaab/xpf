@@ -633,9 +633,10 @@ var OperationalTree = map[string]*Node{
 			"detail":  {Desc: "Display detailed output"},
 			"summary": {Desc: "Show routing table statistics"},
 			"table": {Desc: "Show routes in named routing table", RequiresValue: true, DynamicFn: func(cfg *config.Config) []string {
-				// Include main tables plus mpls.0 and per-instance tables. #4866:
-				// routingInstanceTableNames nil-skips tolerated nil RI entries.
-				return append([]string{"inet.0", "inet6.0", "mpls.0"}, routingInstanceTableNames(cfg)...)
+				// Include built-in main tables (SSOT builtinRouteTables, #20375)
+				// plus per-instance tables. #4866: routingInstanceTableNames
+				// nil-skips tolerated nil RI entries.
+				return append(append([]string(nil), builtinRouteTables...), routingInstanceTableNames(cfg)...)
 			}},
 			"protocol": {Desc: "Show routes learned from named protocol", RequiresValue: true, DynamicFn: func(_ *config.Config) []string {
 				return config.RouteProtocolNames()
