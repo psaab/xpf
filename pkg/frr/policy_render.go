@@ -1004,9 +1004,11 @@ func renderNextPolicyTarget(body string, sequence int) string {
 }
 
 // uniquePolicySourceProtocols returns the unique FRR source-protocol matches
-// in first-seen order. Normalize before dedup so Junos "direct" and FRR
-// "connected" produce one sequence; retaining order keeps rendered output
-// deterministic. An empty set stays empty for emitVariantsForCommunities' "" sentinel.
+// in first-seen order. Normalize and expand via CanonicalSourceProtocols so
+// Junos "direct"/"connected" produce one sequence and generic "ospf" expands
+// to both "ospf" and "ospf6" without duplicating explicit "ospf2"/"ospf3"
+// (#20201); retaining order keeps rendered output deterministic. An empty set
+// stays empty for emitVariantsForCommunities' "" sentinel.
 func uniquePolicySourceProtocols(protos []string) []string {
 	if len(protos) == 0 {
 		return nil
@@ -1014,12 +1016,13 @@ func uniquePolicySourceProtocols(protos []string) []string {
 	seen := make(map[string]struct{}, len(protos))
 	unique := make([]string, 0, len(protos))
 	for _, proto := range protos {
-		proto = config.CanonicalSourceProtocol(proto)
-		if _, exists := seen[proto]; exists {
-			continue
+		for _, kw := range config.CanonicalSourceProtocols(proto) {
+			if _, exists := seen[kw]; exists {
+				continue
+			}
+			seen[kw] = struct{}{}
+			unique = append(unique, kw)
 		}
-		seen[proto] = struct{}{}
-		unique = append(unique, proto)
 	}
 	return unique
 }

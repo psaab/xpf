@@ -23,15 +23,25 @@ func TestRouteMapSequenceCount_ProtoDimension_12066(t *testing.T) {
 		},
 		{
 			"three-protocols",
-			&PolicyStatement{Terms: []*PolicyTerm{{Name: "t", FromProtocols: []string{"bgp", "ospf", "direct"}}}},
+			&PolicyStatement{Terms: []*PolicyTerm{{Name: "t", FromProtocols: []string{"bgp", "ospf2", "direct"}}}},
 			3,
+		},
+		{
+			"generic-ospf-expands-to-ospf-and-ospf6-20201",
+			&PolicyStatement{Terms: []*PolicyTerm{{Name: "t", FromProtocols: []string{"ospf"}}}},
+			2,
+		},
+		{
+			"generic-ospf-dedupes-with-ospf2-and-ospf3-20201",
+			&PolicyStatement{Terms: []*PolicyTerm{{Name: "t", FromProtocols: []string{"ospf", "ospf2", "ospf3"}}}},
+			2,
 		},
 		{
 			"proto-cross-product", // 2 pl x 2 proto x 2 comm = 8
 			&PolicyStatement{Terms: []*PolicyTerm{{
 				Name:          "t",
 				PrefixList:    []string{"a", "b"},
-				FromProtocols: []string{"bgp", "ospf"},
+				FromProtocols: []string{"bgp", "ospf2"},
 				FromCommunity: []string{"c1", "c2"},
 			}}},
 			8,
@@ -40,7 +50,7 @@ func TestRouteMapSequenceCount_ProtoDimension_12066(t *testing.T) {
 			"proto-family-split", // mixed v4+v6 route-filters x 2 proto = 4
 			&PolicyStatement{Terms: []*PolicyTerm{{
 				Name:          "t",
-				FromProtocols: []string{"bgp", "ospf"},
+				FromProtocols: []string{"bgp", "ospf2"},
 				RouteFilters:  []*RouteFilter{{Prefix: "10.0.0.0/8"}, {Prefix: "2001:db8::/32"}},
 			}}},
 			4,
@@ -48,8 +58,8 @@ func TestRouteMapSequenceCount_ProtoDimension_12066(t *testing.T) {
 		{
 			"proto-sum-over-terms", // 2 + 3 = 5
 			&PolicyStatement{Terms: []*PolicyTerm{
-				{Name: "t1", FromProtocols: []string{"bgp", "ospf"}},
-				{Name: "t2", FromProtocols: []string{"bgp", "ospf", "static"}},
+				{Name: "t1", FromProtocols: []string{"bgp", "ospf2"}},
+				{Name: "t2", FromProtocols: []string{"bgp", "ospf2", "static"}},
 			}},
 			5,
 		},
@@ -124,7 +134,7 @@ func TestPolicyProtoSeqAdmissionRejectsNearCeiling_12066(t *testing.T) {
 	}
 
 	term := *termWithoutProtocol
-	term.FromProtocols = []string{"bgp", "ospf"}
+	term.FromProtocols = []string{"bgp", "ospf2"}
 	policy := &PolicyStatement{Name: "PROTO-BIG", Terms: []*PolicyTerm{&term}}
 	cfg := &Config{}
 	cfg.PolicyOptions.PolicyStatements = map[string]*PolicyStatement{"PROTO-BIG": policy}

@@ -177,12 +177,17 @@ func policyCanOriginateBGP16890(ps *PolicyStatement) bool {
 			continue
 		}
 		for _, raw := range term.FromProtocols {
-			source, ok := FRRRoutingProtocolKeyword(raw)
-			if !ok || source == "bgp" {
+			sources, ok := PolicyFromProtocolKeywords(raw)
+			if !ok {
 				continue
 			}
-			if families, ok := RedistributionSourceFamilies(source); ok && families != 0 {
-				return true
+			for _, source := range sources {
+				if source == "bgp" {
+					continue
+				}
+				if families, ok := RedistributionSourceFamilies(source); ok && families != 0 {
+					return true
+				}
 			}
 		}
 	}

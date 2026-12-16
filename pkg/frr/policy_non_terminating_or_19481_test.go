@@ -460,7 +460,7 @@ func TestNonTerminatingVariantCountMatchesEmissionWithDanglingAndMixedFamily1948
 			name: "distinct-protocols-expand-to-two",
 			term: &config.PolicyTerm{
 				Name:          "t1",
-				FromProtocols: []string{"bgp", "ospf"},
+				FromProtocols: []string{"bgp", "ospf2"},
 				ASPathPrepend: []string{"65001"},
 			},
 			wantVariants: 2,

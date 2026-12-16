@@ -1107,6 +1107,20 @@ func termCanAcceptForRedist14698(term *config.PolicyTerm) bool {
 	return !(term.Action == "reject" && !term.NextPolicy)
 }
 
+// redistTermProtoMatches20201 reports whether a policy term's `from protocol`
+// token matches target FRR protocol proto (after generic-OSPF expansion, so
+// `from protocol ospf` matches both `ospf` and `ospf6`, while `ospf2` matches
+// only `ospf` and `ospf3`/`ospf6` match only `ospf6`, #20201).
+func redistTermProtoMatches20201(rawToken, targetProto string) bool {
+	targetProto = normalizedRedistProtocol(targetProto)
+	for _, kw := range config.CanonicalSourceProtocols(rawToken) {
+		if normalizedRedistProtocol(kw) == targetProto {
+			return true
+		}
+	}
+	return false
+}
+
 // redistFilterPermitDominated14698 reports whether enrolling proto
 // for ps would attach a source the policy can never permit through
 // that source's filtered map, in the #14698 reject-only sense: proto
@@ -1130,7 +1144,7 @@ func redistFilterPermitDominated14698(ps *config.PolicyStatement, proto string) 
 			continue
 		}
 		for _, p := range term.FromProtocols {
-			if normalizedRedistProtocol(p) == proto {
+			if redistTermProtoMatches20201(p, proto) {
 				namedByReject = true
 			}
 		}
@@ -1146,7 +1160,7 @@ func redistFilterPermitDominated14698(ps *config.PolicyStatement, proto string) 
 			return false
 		}
 		for _, p := range term.FromProtocols {
-			if normalizedRedistProtocol(p) == proto {
+			if redistTermProtoMatches20201(p, proto) {
 				return false
 			}
 		}
@@ -1202,34 +1216,36 @@ func redistProtocolsFiltered(ps *config.PolicyStatement, self, node string, expa
 		if !termCanAcceptForRedist14698(term) {
 			continue
 		}
-		for _, proto := range term.FromProtocols {
+		for _, rawProto := range term.FromProtocols {
 			// #14698: gate explicit tokens through the same
 			// knownRedistProtocol allowlist the bare-export branch
 			// uses; unknown lenient-path tokens enrol nothing
 			// (normalizedRedistProtocol alone would pass them raw).
-			if !knownRedistProtocol(proto) {
+			if !knownRedistProtocol(rawProto) {
 				continue
 			}
-			proto = normalizedRedistProtocol(proto)
-			// #15011: explicit tokens are filtered exactly like the
-			// no-from expansion below — self excluded and
-			// redistSourceFitsNode required — whenever a render
-			// node is in hand. redistProtocols passes self/node
-			// both "" so the explicit-only set (map definitions
-			// and the collision guard, where no node exists) is
-			// unchanged. Without this, a mixed policy (an explicit
-			// `from protocol bgp` term plus a no-from term) merged
-			// its unfiltered explicit set back in via
-			// redistProtocolsForNode, rendering FRR-invalid
-			// `redistribute bgp` under router bgp / `ospf6`
-			// under IPv4 and failing the whole managed reload.
-			if self != "" && proto == self {
-				continue
+			for _, proto := range config.CanonicalSourceProtocols(rawProto) {
+				proto = normalizedRedistProtocol(proto)
+				// #15011: explicit tokens are filtered exactly like the
+				// no-from expansion below — self excluded and
+				// redistSourceFitsNode required — whenever a render
+				// node is in hand. redistProtocols passes self/node
+				// both "" so the explicit-only set (map definitions
+				// and the collision guard, where no node exists) is
+				// unchanged. Without this, a mixed policy (an explicit
+				// `from protocol bgp` term plus a no-from term) merged
+				// its unfiltered explicit set back in via
+				// redistProtocolsForNode, rendering FRR-invalid
+				// `redistribute bgp` under router bgp / `ospf6`
+				// under IPv4 and failing the whole managed reload.
+				if self != "" && proto == self {
+					continue
+				}
+				if !redistSourceFitsNode(proto, node) {
+					continue
+				}
+				seen[proto] = true
 			}
-			if !redistSourceFitsNode(proto, node) {
-				continue
-			}
-			seen[proto] = true
 		}
 	}
 	// Only the enumeration site (redistributeEntriesAt, via
@@ -1278,7 +1294,7 @@ func redistPolicyForProtocol(ps *config.PolicyStatement, proto string) *config.P
 		}
 		applies := len(term.FromProtocols) == 0
 		for _, source := range term.FromProtocols {
-			if normalizedRedistProtocol(source) == proto {
+			if redistTermProtoMatches20201(source, proto) {
 				applies = true
 				break
 			}
@@ -2052,26 +2068,37 @@ func (m *Manager) redistributeEntriesAt(export string, po *config.PolicyOptionsC
 					if !knownRedistProtocol(rawProto) {
 						continue
 					}
-					proto := normalizedRedistProtocol(rawProto)
-					// Skip a policy term that matches the enclosing
-					// protocol's own routes — `redistribute ospf
-					// route-map X` under `router ospf` is self-
-					// redistribution and FRR rejects it (#2943).
-					if self != "" && proto == self {
-						skipped = true
-						continue
+					expanded := config.CanonicalSourceProtocols(rawProto)
+					matchedAny := false
+					for _, kw := range expanded {
+						proto := normalizedRedistProtocol(kw)
+						// Skip a policy term that matches the enclosing
+						// protocol's own routes — `redistribute ospf
+						// route-map X` under `router ospf` is self-
+						// redistribution and FRR rejects it (#2943).
+						if self != "" && proto == self {
+							skipped = true
+							continue
+						}
+						// #9510: a term whose source is outside the enclosing
+						// router's address family is dropped here, at the use
+						// site. The same policy stays valid under a router
+						// whose grammar lists that source.
+						if !redistSourceFitsNode(proto, node) {
+							if len(expanded) == 1 {
+								slog.Warn("FRR redistribute policy term skipped: source protocol is not in this router's address family",
+									"policy", export, "protocol", self, "source", proto)
+							}
+							skipped = true
+							continue
+						}
+						protocols[proto] = true
+						matchedAny = true
 					}
-					// #9510: a term whose source is outside the enclosing
-					// router's address family is dropped here, at the use
-					// site. The same policy stays valid under a router
-					// whose grammar lists that source.
-					if !redistSourceFitsNode(proto, node) {
+					if !matchedAny && len(expanded) > 1 {
 						slog.Warn("FRR redistribute policy term skipped: source protocol is not in this router's address family",
-							"policy", export, "protocol", self, "source", proto)
-						skipped = true
-						continue
+							"policy", export, "protocol", self, "source", normalizedRedistProtocol(rawProto))
 					}
-					protocols[proto] = true
 				}
 			}
 			if hasNoFromTerm {

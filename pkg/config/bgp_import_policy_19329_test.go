@@ -218,7 +218,7 @@ func TestBGPImportComposedChainNonBGPOmissionPassesStrictBound19329(t *testing.T
 			PolicyOptions: PolicyOptionsConfig{
 				PolicyStatements: map[string]*PolicyStatement{
 					"A": {Name: "A", Terms: mkNonBGPTerms("static", 3500)},
-					"B": {Name: "B", Terms: mkNonBGPTerms("ospf", 3500)},
+					"B": {Name: "B", Terms: mkNonBGPTerms("ospf2", 3500)},
 				},
 			},
 			Protocols: ProtocolsConfig{

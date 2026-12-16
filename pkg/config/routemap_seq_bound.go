@@ -55,15 +55,29 @@ func CanonicalSourceProtocol(proto string) string {
 	return proto
 }
 
+// CanonicalSourceProtocols expands a Junos `from protocol` token into the FRR
+// source-protocol keyword(s) rendered by route-map sequences (#20201): generic
+// `ospf` expands to ["ospf", "ospf6"], while version-specific `ospf2` remains
+// ["ospf"] and `ospf3`/`ospf6` remain ["ospf6"]. Unknown lenient-path tokens
+// fall back to the raw value so sequence accounting matches the renderer.
+func CanonicalSourceProtocols(proto string) []string {
+	if keywords, ok := PolicyFromProtocolKeywords(proto); ok {
+		return keywords
+	}
+	return []string{proto}
+}
+
 // uniqueCanonicalProtocolCount counts the distinct source-protocol matches
-// after alias normalization, matching pkg/frr's sequence expansion.
+// after alias and generic-OSPF expansion, matching pkg/frr's sequence expansion.
 func uniqueCanonicalProtocolCount(protos []string) int {
 	if len(protos) == 0 {
 		return 0
 	}
 	seen := make(map[string]struct{}, len(protos))
 	for _, proto := range protos {
-		seen[CanonicalSourceProtocol(proto)] = struct{}{}
+		for _, kw := range CanonicalSourceProtocols(proto) {
+			seen[kw] = struct{}{}
+		}
 	}
 	return len(seen)
 }

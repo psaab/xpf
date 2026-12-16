@@ -52,7 +52,7 @@ func TestPolicyProtoSeqOneSequencePerProtocol_12066(t *testing.T) {
 				Terms: []*config.PolicyTerm{
 					{
 						Name:          "t1",
-						FromProtocols: []string{"bgp", "ospf", "direct"},
+						FromProtocols: []string{"bgp", "ospf2", "direct"},
 						Action:        "accept",
 					},
 				},
@@ -113,7 +113,7 @@ func TestPolicyProtoSeqCrossProduct_12066(t *testing.T) {
 				Terms: []*config.PolicyTerm{
 					{
 						Name:          "t1",
-						FromProtocols: []string{"bgp", "ospf"},
+						FromProtocols: []string{"bgp", "ospf2"},
 						FromCommunity: []string{"c1", "c2"},
 						Action:        "accept",
 					},
@@ -163,7 +163,7 @@ func TestPolicyProtoSeqFamilySplit_12066(t *testing.T) {
 				Terms: []*config.PolicyTerm{
 					{
 						Name:          "t1",
-						FromProtocols: []string{"bgp", "ospf"},
+						FromProtocols: []string{"bgp", "ospf2"},
 						RouteFilters: []*config.RouteFilter{
 							{Prefix: "10.0.0.0/8", MatchType: "exact"},
 							{Prefix: "2001:db8::/32", MatchType: "exact"},

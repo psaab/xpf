@@ -734,7 +734,7 @@ func TestCombinedRouteFilterPrefixListSequenceBoundAgreement_19330(t *testing.T)
 				},
 				PrefixList:    []string{"V4A", "V6A", "MIX"},
 				FromCommunity: []string{"C1", "C2"},
-				FromProtocols: []string{"bgp", "ospf"},
+				FromProtocols: []string{"bgp", "ospf2"},
 			},
 			want: 8,
 		},

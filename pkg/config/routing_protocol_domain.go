@@ -64,6 +64,25 @@ func FRRRoutingProtocolKeyword(token string) (string, bool) {
 	}
 }
 
+// PolicyFromProtocolKeywords maps a Junos routing-policy `from protocol` token
+// to every FRR source-protocol keyword it matches (#20201).
+//
+// In Junos routing policies, generic `ospf` matches BOTH OSPFv2 (`ospf`) and
+// OSPFv3 (`ospf6`), whereas `ospf2` matches OSPFv2 only and `ospf3`/`ospf6`
+// match OSPFv3 only. Every other token expands to the single keyword returned
+// by FRRRoutingProtocolKeyword.
+func PolicyFromProtocolKeywords(token string) ([]string, bool) {
+	switch strings.ToLower(strings.TrimSpace(token)) {
+	case "ospf":
+		return []string{"ospf", "ospf6"}, true
+	default:
+		if kw, ok := FRRRoutingProtocolKeyword(token); ok {
+			return []string{kw}, true
+		}
+		return nil, false
+	}
+}
+
 // RoutingProtocolResolvable reports whether a routing-policy `from protocol`
 // token names a protocol the FRR renderer can emit.
 func RoutingProtocolResolvable(token string) bool {

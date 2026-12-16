@@ -82,6 +82,7 @@ func TestISISRedistributePolicyUsesTheIsisdGrammar9666(t *testing.T) {
 	got := isisBlock9666(t, &config.ISISConfig{NET: "49.0001.1921.6800.1001.00", Level: "level-2", Export: []string{"to-isis"}}, po)
 	want := []string{
 		" redistribute ipv4 ospf level-2 route-map to-isis-ospf-xpf-redist-isis-v4",
+		" redistribute ipv6 ospf6 level-2 route-map to-isis-ospf6-xpf-redist-isis-v6",
 		" redistribute ipv4 static level-2 route-map to-isis-static-xpf-redist-isis-v4",
 		" redistribute ipv6 static level-2 route-map to-isis-static-xpf-redist-isis-v6",
 	}

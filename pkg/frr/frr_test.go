@@ -1528,11 +1528,13 @@ func TestGeneratePolicyOptionsMultiProtocol(t *testing.T) {
 
 	got := m.generatePolicyOptions(po)
 
-	// "direct" maps to FRR "connected"; all three must render.
+	// "direct" maps to FRR "connected", and generic "ospf" expands to both
+	// OSPFv2 ("ospf") and OSPFv3 ("ospf6") (#20201); all four must render.
 	checks := []string{
 		"route-map EXPORT-ALL permit 10",
 		"match source-protocol bgp",
 		"match source-protocol ospf",
+		"match source-protocol ospf6",
 		"match source-protocol connected",
 	}
 	for _, want := range checks {
@@ -1540,9 +1542,9 @@ func TestGeneratePolicyOptionsMultiProtocol(t *testing.T) {
 			t.Errorf("missing %q in:\n%s", want, got)
 		}
 	}
-	// Sanity: exactly three match lines (no extra, none dropped).
-	if n := strings.Count(got, "match source-protocol "); n != 3 {
-		t.Errorf("got %d match source-protocol lines, want 3:\n%s", n, got)
+	// Sanity: exactly four match lines (no extra, none dropped).
+	if n := strings.Count(got, "match source-protocol "); n != 4 {
+		t.Errorf("got %d match source-protocol lines, want 4:\n%s", n, got)
 	}
 }
 

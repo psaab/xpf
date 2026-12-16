@@ -267,8 +267,11 @@ func TestBGPDefinedExportOspfFilteredNotUnfiltered14586(t *testing.T) {
 	assertRedistSet14586(t, "router bgp", top, []string{
 		" redistribute ospf route-map leak-ospf-ospf-xpf-redist",
 	})
-	// ospf is IPv4-only: nothing in the IPv6 family.
-	assertRedistSet14586(t, "address-family ipv6 unicast", af6, nil)
+	// #20201: Junos generic `from protocol ospf` matches both OSPFv2 and OSPFv3,
+	// so address-family ipv6 unicast enrolls the filtered ospf6 map as well.
+	assertRedistSet14586(t, "address-family ipv6 unicast", af6, []string{
+		"  redistribute ospf6 route-map leak-ospf-ospf6-xpf-redist",
+	})
 	if strings.Contains(got, " redistribute ospf\n") || strings.Contains(got, "  redistribute ospf\n") {
 		t.Errorf("ROUTE LEAK: unfiltered redistribute ospf must not render:\n%s", got)
 	}
