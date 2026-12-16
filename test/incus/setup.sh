@@ -590,13 +590,25 @@ cmd_deploy() {
 	# it execs xpf-userspace-dp from a search path that includes
 	# filepath.Dir(os.Args[0]) — i.e. /usr/local/sbin/xpf-userspace-dp next to
 	# the daemon (pkg/dataplane/userspace/process.go findBinary). Without it the
-	# standalone VM comes up with no dataplane (#1962). Mirror the cluster-setup
-	# guard: skip cleanly if no Rust toolchain is present.
+	# standalone VM comes up with no dataplane (#1962, #20592).
+	local helper_deployed=0
 	if [[ -x "$HOME/.cargo/bin/cargo" || -n "$(command -v cargo 2>/dev/null)" ]]; then
 		info "Building xpf-userspace-dp helper..."
 		make -C "$PROJECT_ROOT" build-userspace-dp
+		[[ -f "$PROJECT_ROOT/xpf-userspace-dp" ]] || die "build-userspace-dp succeeded but $PROJECT_ROOT/xpf-userspace-dp is missing"
+		helper_deployed=1
+	elif [[ -f "$PROJECT_ROOT/xpf-userspace-dp" ]]; then
+		if [[ "${XPF_DEPLOY_REUSE_HELPER:-0}" == "1" ]]; then
+			warn "Rust toolchain not found; reusing existing local xpf-userspace-dp (XPF_DEPLOY_REUSE_HELPER=1)"
+			helper_deployed=1
+		else
+			die "Rust toolchain not found and existing $PROJECT_ROOT/xpf-userspace-dp may be stale; install cargo or set XPF_DEPLOY_REUSE_HELPER=1 to reuse it"
+		fi
+	elif [[ "${XPF_DEPLOY_ALLOW_NO_HELPER:-0}" == "1" ]]; then
+		warn "Rust toolchain not found and $PROJECT_ROOT/xpf-userspace-dp absent; proceeding without dataplane helper (XPF_DEPLOY_ALLOW_NO_HELPER=1)"
+		helper_deployed=0
 	else
-		warn "Rust toolchain not found; skipping xpf-userspace-dp build"
+		die "xpf-userspace-dp not found locally ($PROJECT_ROOT/xpf-userspace-dp) and Rust toolchain is absent; install cargo or set XPF_DEPLOY_ALLOW_NO_HELPER=1 for config-only deploy"
 	fi
 
 	# #1864/#6493 pre-flight: prove the NEW binary's embedded AF_XDP shim is
@@ -658,14 +670,14 @@ cmd_deploy() {
 
 	# Push the Rust AF_XDP helper next to xpfd (see the findBinary search path
 	# above), then verify the on-VM sha256 and root UID. Without it,
-	# the standalone VM comes up with no dataplane (#1962).
-	if [[ -f "$PROJECT_ROOT/xpf-userspace-dp" ]]; then
+	# the standalone VM comes up with no dataplane (#1962, #20592).
+	if [[ "$helper_deployed" == 1 ]]; then
 		info "Pushing xpf-userspace-dp to $INSTANCE_NAME..."
 		incus file push "$PROJECT_ROOT/xpf-userspace-dp" "$INSTANCE_NAME/usr/local/sbin/xpf-userspace-dp" --uid 0 --gid 0 --mode 0755
 		deploy_verify_pushed_sha "$INSTANCE_NAME" "$PROJECT_ROOT/xpf-userspace-dp" /usr/local/sbin/xpf-userspace-dp xpf-userspace-dp
 		deploy_verify_pushed_uid "$INSTANCE_NAME" /usr/local/sbin/xpf-userspace-dp xpf-userspace-dp
 	else
-		warn "xpf-userspace-dp not found locally ($PROJECT_ROOT/xpf-userspace-dp); helper not pushed — xpfd will have no dataplane"
+		warn "xpf-userspace-dp not pushed (XPF_DEPLOY_ALLOW_NO_HELPER=1) — xpfd will have no dataplane"
 	fi
 
 	# Push test config if it exists
@@ -693,17 +705,25 @@ cmd_deploy() {
 	incus exec "$INSTANCE_NAME" -- systemctl enable --now xpf-input-closed.service
 	incus exec "$INSTANCE_NAME" -- systemctl enable --now xpfd
 
-	# Backstop (#2176): assert the LIVE xpfd is the binary we just pushed and the
-	# effective ExecStart is the base-unit path — a HARD failure if a version pin
-	# survived or systemd is launching stale code.
+	# Backstop (#2176, #20592): assert the LIVE xpfd and xpf-userspace-dp helper
+	# are the binaries we just pushed and the effective ExecStart is the base-unit
+	# path — a HARD failure if a version pin survived, the helper failed to start,
+	# or systemd is launching stale code.
 	deploy_verify_running_xpfd "$INSTANCE_NAME" "$PROJECT_ROOT/xpfd"
+	if [[ "$helper_deployed" == 1 ]]; then
+		deploy_verify_running_xpf_userspace_dp "$INSTANCE_NAME" "$PROJECT_ROOT/xpf-userspace-dp"
+	fi
 
 	# Suppress management interface default route so FRR-managed routes take effect.
 	# The permanent fix is UseRoutes=false in networkd, but on existing VMs the
 	# kernel DHCP route may already be installed.
 	incus exec "$INSTANCE_NAME" -- ip route del default via 10.0.100.1 dev enp5s0 2>/dev/null || true
 
-	info "Deploy complete. Service started via systemd."
+	if [[ "$helper_deployed" == 1 ]]; then
+		info "Deploy complete. Service and xpf-userspace-dp helper started and verified via systemd."
+	else
+		warn "Deploy complete WITHOUT xpf-userspace-dp helper (XPF_DEPLOY_ALLOW_NO_HELPER=1; dataplane helper was not deployed or verified)."
+	fi
 	info "  Logs:    $0 logs"
 	info "  Status:  $0 status"
 	info "  SSH:     $0 ssh"
