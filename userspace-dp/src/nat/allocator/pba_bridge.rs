@@ -180,6 +180,28 @@ impl PortAllocator {
         self.shared.pba.drain_logs(max)
     }
 
+    pub(crate) fn requeue_nat_log_front(&self, ev: NatLogEvent) -> bool {
+        self.shared.pba.requeue_log_front(ev)
+    }
+
+    pub(crate) fn promote_imported_pba_leases(&self) -> u64 {
+        self.shared.pba.promote_imported_leases()
+    }
+
+    pub(crate) fn carry_pba_logs_and_abandon_from(&self, prev: &PortAllocator, now_ns: u64) {
+        if self.same_allocator(prev) {
+            return;
+        }
+        self.shared
+            .pba
+            .carry_logs_and_abandon_from(&prev.shared.pba, now_ns);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_pba_claim_slot_visits(&self) -> u64 {
+        self.shared.pba.debug_claim_slot_visits()
+    }
+
     pub(crate) fn snapshot_interim_nat_logs(&self, now_ns: u64) -> Vec<NatLogEvent> {
         self.shared.pba.snapshot_interim_events(now_ns)
     }
@@ -259,6 +281,59 @@ impl PortAllocator {
             flow.src_ip,
             flow.src_port,
         );
+    }
+
+    /// #19964: check outside `live`/`flows` whether `flow` may share an already-
+    /// occupied port bit under `port-overloading-factor > 1`.
+    pub(super) fn can_accept_synced_overload(
+        &self,
+        flow: &SourceNatFlowKey,
+        addr_index: usize,
+        port: u16,
+    ) -> bool {
+        if self.shared.pba.config().effective_overload_factor() <= 1 {
+            return false;
+        }
+        let sub_key = PbaSubscriberKey {
+            ip: flow.src_ip,
+            routing_scope: flow.routing_scope,
+        };
+        let remote: RemoteEndpoint = (flow.protocol, flow.dst_ip, flow.dst_port);
+        self.shared
+            .pba
+            .can_accept_synced_overload(sub_key, addr_index, port, remote)
+    }
+
+    /// #20013: detach an ordinary dynamic PBA / overloaded-PAT flow from PBA
+    /// accounting after a PCP PEER request adopts its live tuple into a PCP
+    /// lease (called strictly after dropping `live`/`flows`, never frees the
+    /// occupancy bit because the PCP lease now owns it).
+    pub(super) fn detach_pba_for_pcp_adoption(
+        &self,
+        flow: &SourceNatFlowKey,
+        addr_index: usize,
+        port: u16,
+        now_ns: u64,
+    ) {
+        if !self.has_pba_or_overload() {
+            return;
+        }
+        let sub_key = PbaSubscriberKey {
+            ip: flow.src_ip,
+            routing_scope: flow.routing_scope,
+        };
+        let remote: RemoteEndpoint = (flow.protocol, flow.dst_ip, flow.dst_port);
+        if self.shared.pba.is_enabled() {
+            let _ = self
+                .shared
+                .pba
+                .release_pba_port(sub_key, addr_index, port, remote, now_ns, true);
+        } else {
+            let _ = self
+                .shared
+                .pba
+                .release_dynamic_pat_port(sub_key, addr_index, port, remote);
+        }
     }
 
     /// Reconcile an HA-synced `reserve_flow` reservation with PBA / overloaded
@@ -759,15 +834,19 @@ impl PortAllocator {
                 if meta.expires_at_ns <= now_ns || !meta.permits_inbound(remote_ip, remote_port) {
                     continue;
                 }
-            } else if let Some(perms) = live.persistent_permissions.get(key) {
-                // Respect EIF/endpoint-filtering permissions on persistent leases
-                // (target-host / target-host-port) when non-empty.
+            } else {
+                // #20066: fail closed when a non-PCP persistent lease has no
+                // recorded permission bucket (matching persistent inbound lookup),
+                // and enforce endpoint-filtering permissions on present scopes.
+                let Some(perms) = live.persistent_permissions.get(key) else {
+                    continue;
+                };
                 let allowed = perms.scopes.values().any(|s| {
                     s.any_remote
                         || s.remotes.contains(&(remote_ip, 0))
                         || s.remotes.contains(&(remote_ip, remote_port))
                 });
-                if !perms.scopes.is_empty() && !allowed {
+                if perms.scopes.is_empty() || !allowed {
                     continue;
                 }
             }

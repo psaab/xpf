@@ -21,22 +21,24 @@ impl PbaEngine {
                 .get(ai)
                 .copied()
                 .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-            for (prev_owner, block_idx, lo, hi) in
+            for (prev_owner, block_idx, lo, hi, imported) in
                 grid.release_expired_hold_down(now_ns, &self.next_generation)
             {
                 freed_total += 1;
-                self.block_frees_total.fetch_add(1, Ordering::Relaxed);
                 expired_to_prune.push((prev_owner, ai, block_idx));
-                pending_logs.push(NatLogEvent::new(
-                    NatLogKind::BlockFree,
-                    prev_owner.ip,
-                    ext_ip,
-                    prev_owner.routing_scope,
-                    lo,
-                    hi,
-                    0,
-                    now_ns,
-                ));
+                if !imported {
+                    self.block_frees_total.fetch_add(1, Ordering::Relaxed);
+                    pending_logs.push(NatLogEvent::new(
+                        NatLogKind::BlockFree,
+                        prev_owner.ip,
+                        ext_ip,
+                        prev_owner.routing_scope,
+                        lo,
+                        hi,
+                        0,
+                        now_ns,
+                    ));
+                }
             }
         }
         for (owner, ai, block_idx) in expired_to_prune {
@@ -111,34 +113,46 @@ impl PbaEngine {
         freed_total
     }
 
-    /// Carry active/quarantined PBA block ownership across a config reload
-    /// (`reseed_retained_from`, C7/R2-4). Copies block ownership ONLY (with
-    /// `active_ports = 0` and NO `overloaded_ports`) and runs BEFORE the
-    /// carried-flow replay loop so `reconcile_pba_synced_reserve` populates
-    /// `overloaded_ports`, `active_flows`, and `blk.active_ports` strictly for
-    /// flows accepted into `self.shared.flows`.
+    /// Carry active/quarantined PBA block ownership and undrained RFC 8158
+    /// attribution records across a config reload (`reseed_retained_from`,
+    /// C7/R2-4, #20018). Always migrates pending `log_ring` records first.
+    /// When `block_size` is unchanged, copies matching block ownership ONLY
+    /// (with `active_ports = 0` and NO `overloaded_ports`) and emits explicit
+    /// `BlockFree` records for blocks whose IP/range disappeared. When geometry
+    /// changes (`block_size` differs or PBA is disabled), emits explicit
+    /// `BlockFree` records for abandoned blocks and quarantines overlapping
+    /// new-geometry slots for previously active/hold-down ranges so quarantined
+    /// ports are never immediately reassigned.
     pub(crate) fn reseed_from(&self, prev: &PbaEngine, now_ns: u64) {
-        if !self.config.enabled() || self.config.block_size != prev.config.block_size {
+        self.log_ring.carry_from(&prev.log_ring);
+        if !prev.config.enabled() {
             return;
         }
+        let same_geometry =
+            self.config.enabled() && self.config.block_size == prev.config.block_size;
         let mut carried_blocks: Vec<(PbaSubscriberKey, PbaBlock)> = Vec::new();
+        let mut abandoned_blocks: Vec<(PbaSubscriberKey, PbaBlock)> = Vec::new();
         for shard in prev.shards.iter() {
             let subs = shard.subscribers.lock().unwrap_or_else(|e| e.into_inner());
             for (&sub_key, sub) in subs.iter() {
                 for blk in &sub.blocks {
-                    if let Some(new_ai) = self.index_of_ip(blk.external_ip) {
-                        if let Some(new_bi) = self
-                            .grids
-                            .get(new_ai)
-                            .and_then(|g| g.block_index_for_range(blk.port_low, blk.port_high))
-                        {
-                            let mut c = *blk;
-                            c.addr_index = new_ai;
-                            c.block_idx = new_bi;
-                            c.active_ports = 0;
-                            carried_blocks.push((sub_key, c));
+                    if same_geometry {
+                        if let Some(new_ai) = self.index_of_ip(blk.external_ip) {
+                            if let Some(new_bi) = self
+                                .grids
+                                .get(new_ai)
+                                .and_then(|g| g.block_index_for_range(blk.port_low, blk.port_high))
+                            {
+                                let mut c = *blk;
+                                c.addr_index = new_ai;
+                                c.block_idx = new_bi;
+                                c.active_ports = 0;
+                                carried_blocks.push((sub_key, c));
+                                continue;
+                            }
                         }
                     }
+                    abandoned_blocks.push((sub_key, *blk));
                 }
             }
         }
@@ -152,6 +166,7 @@ impl PbaEngine {
                         gen_val,
                         blk.state,
                         blk.hold_down_until_ns,
+                        blk.imported,
                     )
                     .is_ok()
                 {
@@ -168,6 +183,140 @@ impl PbaEngine {
                 }
             }
         }
+        for (sub_key, blk) in abandoned_blocks {
+            self.block_frees_total.fetch_add(1, Ordering::Relaxed);
+            self.log_ring.emit(NatLogEvent::new(
+                NatLogKind::BlockFree,
+                sub_key.ip,
+                blk.external_ip,
+                sub_key.routing_scope,
+                blk.port_low,
+                blk.port_high,
+                0,
+                now_ns,
+            ));
+            if !self.config.enabled() {
+                continue;
+            }
+            let quarantine_until = if blk.state == PBA_STATE_HOLD_DOWN
+                && blk.hold_down_until_ns > now_ns
+            {
+                blk.hold_down_until_ns
+            } else if blk.state == PBA_STATE_ACTIVE && self.config.block_hold_down_ns > 0 {
+                now_ns.saturating_add(self.config.block_hold_down_ns)
+            } else {
+                0
+            };
+            if quarantine_until <= now_ns {
+                continue;
+            }
+            let Some(new_ai) = self.index_of_ip(blk.external_ip) else {
+                continue;
+            };
+            let Some(grid) = self.grids.get(new_ai) else {
+                continue;
+            };
+            let quarantined = grid.quarantine_overlapping_range(
+                blk.port_low,
+                blk.port_high,
+                sub_key,
+                quarantine_until,
+                blk.imported,
+                &self.next_generation,
+            );
+            for (new_bi, lo, hi, blk_gen, owner, until_ns, created) in quarantined {
+                let shard = &self.shards[owner.shard_index()];
+                let mut subs = shard.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+                let sub = subs.entry(owner).or_default();
+                if created {
+                    sub.blocks.push(PbaBlock {
+                        addr_index: new_ai,
+                        block_idx: new_bi,
+                        external_ip: blk.external_ip,
+                        port_low: lo,
+                        port_high: hi,
+                        generation: blk_gen,
+                        active_ports: 0,
+                        last_active_ns: now_ns,
+                        hold_down_until_ns: until_ns,
+                        state: PBA_STATE_HOLD_DOWN,
+                        imported: blk.imported,
+                    });
+                } else if let Some(existing) = sub
+                    .blocks
+                    .iter_mut()
+                    .find(|b| b.addr_index == new_ai && b.block_idx == new_bi)
+                {
+                    existing.hold_down_until_ns = existing.hold_down_until_ns.max(until_ns);
+                    existing.imported &= blk.imported;
+                }
+            }
+        }
+    }
+
+    /// #20018: carry undrained attribution logs and emit explicit `BlockFree`
+    /// records for all old blocks when a pool edit replaces every IP address
+    /// (`index_map.is_empty()`).
+    pub(crate) fn carry_logs_and_abandon_from(&self, prev: &PbaEngine, now_ns: u64) {
+        self.log_ring.carry_from(&prev.log_ring);
+        if !prev.config.enabled() {
+            return;
+        }
+        for shard in prev.shards.iter() {
+            let subs = shard.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+            for (&sub_key, sub) in subs.iter() {
+                for blk in &sub.blocks {
+                    self.block_frees_total.fetch_add(1, Ordering::Relaxed);
+                    self.log_ring.emit(NatLogEvent::new(
+                        NatLogKind::BlockFree,
+                        sub_key.ip,
+                        blk.external_ip,
+                        sub_key.routing_scope,
+                        blk.port_low,
+                        blk.port_high,
+                        0,
+                        now_ns,
+                    ));
+                }
+            }
+        }
+    }
+
+    /// #20109: re-queue an undelivered RFC 8158 attribution event back to the
+    /// front of this pool's ring.
+    pub(crate) fn requeue_log_front(&self, ev: NatLogEvent) -> bool {
+        self.log_ring.requeue_front(ev)
+    }
+
+    /// #20016: promote all HA-imported PBA blocks to locally authoritative on
+    /// full RG activation so subsequent exports replicate inherited ACTIVE and
+    /// HOLD_DOWN blocks back to a returning peer while keeping pre-activation
+    /// standby non-echo intact.
+    pub(crate) fn promote_imported_leases(&self) -> u64 {
+        if !self.config.enabled() {
+            return 0;
+        }
+        for grid in &self.grids {
+            grid.promote_imported_slots();
+        }
+        let mut promoted = 0u64;
+        for shard in self.shards.iter() {
+            let mut subs = shard.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+            for sub in subs.values_mut() {
+                for blk in &mut sub.blocks {
+                    if blk.imported {
+                        blk.imported = false;
+                        promoted += 1;
+                    }
+                }
+            }
+        }
+        promoted
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_claim_slot_visits(&self) -> u64 {
+        self.grids.iter().map(|g| g.claim_slot_visits()).sum()
     }
 
     /// Stream RFC 8158 `block-active` interim events directly from active blocks
@@ -319,9 +468,14 @@ impl PbaEngine {
             } else {
                 0
             };
-            let Ok(displaced) =
-                grid.import_slot(block_idx, sub_key, rec.generation, rec.state, hd_until)
-            else {
+            let Ok(displaced) = grid.import_slot(
+                block_idx,
+                sub_key,
+                rec.generation,
+                rec.state,
+                hd_until,
+                true,
+            ) else {
                 continue;
             };
             // R2-3: advance local generation floor so post-failover local
@@ -497,6 +651,33 @@ impl PbaEngine {
             natlog_events_emitted_total: self.log_ring.emitted_total(),
             natlog_events_dropped_total: self.log_ring.dropped_total(),
         }
+    }
+
+    /// #19964: return `true` iff `(addr_index, port)` is already owned by
+    /// `sub_key` under `port-overloading-factor > 1`, has room below the
+    /// configured factor, and does not already carry `remote`.
+    /// Must be called outside `PortAllocatorLiveState` / `LiveFlowShard` locks
+    /// to preserve `#19244` lock ordering.
+    pub(crate) fn can_accept_synced_overload(
+        &self,
+        sub_key: PbaSubscriberKey,
+        addr_index: usize,
+        port: u16,
+        remote: RemoteEndpoint,
+    ) -> bool {
+        let factor = self.config.effective_overload_factor() as usize;
+        if factor <= 1 {
+            return false;
+        }
+        let shard = &self.shards[sub_key.shard_index()];
+        let subs = shard.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(sub) = subs.get(&sub_key) else {
+            return false;
+        };
+        let Some(remotes) = sub.overloaded_ports.get(&(addr_index, port)) else {
+            return false;
+        };
+        !remotes.is_empty() && remotes.len() < factor && !remotes.contains(&remote)
     }
 
     /// Audit internal PBA grid <-> subscriber shard consistency.

@@ -24,7 +24,7 @@ pub(crate) use super::natlog::{CacheAlignedAtomicU64, NatLogEvent, NatLogKind, N
 use super::occupancy::{AddressOccupancy, pat_mix};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Number of cache-line-aligned subscriber shards (power of 2).
@@ -217,334 +217,9 @@ impl PbaSubscriberShard {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GridSlotState {
-    Free,
-    Owned(PbaSubscriberKey),
-    HoldDown {
-        prev_owner: PbaSubscriberKey,
-        until_ns: u64,
-    },
-}
-
-#[derive(Clone, Copy, Debug)]
-struct PbaGridSlot {
-    state: GridSlotState,
-    generation: u64,
-}
-
-#[derive(Debug)]
-struct PbaAddrGridInner {
-    slots: Vec<PbaGridSlot>,
-    cursor: usize,
-    owned_count: usize,
-    quarantined_count: usize,
-}
-
-/// Per-pool-address block grid (locked only when allocating/releasing/sweeping a block,
-/// never on per-packet port allocation inside an already-owned block).
-#[derive(Debug)]
-#[repr(align(64))]
-pub(super) struct PbaAddrGrid {
-    port_low: u16,
-    block_size: u16,
-    inner: Mutex<PbaAddrGridInner>,
-}
-
-const _: () = assert!(std::mem::align_of::<PbaAddrGrid>() == 64);
-
-impl PbaAddrGrid {
-    fn new(port_low: u16, port_high: u16, block_size: u16) -> Self {
-        let num_blocks = if block_size == 0 || port_high < port_low {
-            0
-        } else {
-            ((u32::from(port_high) - u32::from(port_low) + 1) / u32::from(block_size)) as usize
-        };
-        let slots = vec![
-            PbaGridSlot {
-                state: GridSlotState::Free,
-                generation: 0,
-            };
-            num_blocks
-        ];
-        Self {
-            port_low,
-            block_size,
-            inner: Mutex::new(PbaAddrGridInner {
-                slots,
-                cursor: 0,
-                owned_count: 0,
-                quarantined_count: 0,
-            }),
-        }
-    }
-
-    #[inline]
-    fn block_range(&self, block_idx: usize) -> (u16, u16) {
-        let lo = self.port_low + (block_idx as u16).saturating_mul(self.block_size);
-        let hi = lo.saturating_add(self.block_size.saturating_sub(1));
-        (lo, hi)
-    }
-
-    fn block_index_for_port(&self, port: u16) -> Option<usize> {
-        if self.block_size == 0 || port < self.port_low {
-            return None;
-        }
-        Some(((u32::from(port) - u32::from(self.port_low)) / u32::from(self.block_size)) as usize)
-    }
-
-    fn block_index_for_range(&self, port_low: u16, port_high: u16) -> Option<usize> {
-        if self.block_size == 0 || port_low < self.port_low || port_high < port_low {
-            return None;
-        }
-        let span = u32::from(port_high) - u32::from(port_low) + 1;
-        if span != u32::from(self.block_size) {
-            return None;
-        }
-        let offset = u32::from(port_low) - u32::from(self.port_low);
-        if !offset.is_multiple_of(u32::from(self.block_size)) {
-            return None;
-        }
-        Some((offset / u32::from(self.block_size)) as usize)
-    }
-
-    /// Bidirectional `#19582` PCP coexistence check: returns `true` iff `port`
-    /// lies inside a block currently owned or actively quarantined for a
-    /// subscriber other than `requester`.
-    fn is_port_owned_by_other(
-        &self,
-        port: u16,
-        requester: Option<PbaSubscriberKey>,
-        now_ns: u64,
-    ) -> bool {
-        let Some(idx) = self.block_index_for_port(port) else {
-            return false;
-        };
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(slot) = g.slots.get(idx) else {
-            return false;
-        };
-        match slot.state {
-            GridSlotState::Free => false,
-            GridSlotState::Owned(owner) => Some(owner) != requester,
-            GridSlotState::HoldDown {
-                prev_owner,
-                until_ns,
-            } => now_ns < until_ns && Some(prev_owner) != requester,
-        }
-    }
-
-    /// Claim one free (or expired hold-down) block slot that has zero occupied
-    /// ports in `occupancy` (preserving coexistence with `#19582` PCP pins).
-    fn claim_block(
-        &self,
-        owner: PbaSubscriberKey,
-        occupancy: &AddressOccupancy,
-        now_ns: u64,
-        next_gen: &CacheAlignedAtomicU64,
-    ) -> Option<(usize, u16, u16, u64, Option<(PbaSubscriberKey, u16, u16)>)> {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let n = g.slots.len();
-        if n == 0 {
-            return None;
-        }
-        let start = g.cursor % n;
-        for off in 0..n {
-            let idx = (start + off) % n;
-            let (lo, hi) = self.block_range(idx);
-            let expired_prev = match g.slots[idx].state {
-                GridSlotState::Free => None,
-                GridSlotState::Owned(_) => continue,
-                GridSlotState::HoldDown {
-                    prev_owner,
-                    until_ns,
-                } => {
-                    if prev_owner != owner && now_ns < until_ns {
-                        continue;
-                    }
-                    Some(prev_owner)
-                }
-            };
-            if any_occupied_in_range(occupancy, lo, hi) {
-                continue;
-            }
-            let blk_gen = next_gen.fetch_add(1, Ordering::Relaxed) + 1;
-            let freed_event = if let Some(prev) = expired_prev {
-                g.quarantined_count = g.quarantined_count.saturating_sub(1);
-                if prev != owner {
-                    Some((prev, lo, hi))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            g.slots[idx] = PbaGridSlot {
-                state: GridSlotState::Owned(owner),
-                generation: blk_gen,
-            };
-            g.owned_count += 1;
-            g.cursor = (idx + 1) % n;
-            return Some((idx, lo, hi, blk_gen, freed_event));
-        }
-        None
-    }
-
-    fn transition_to_hold_down(
-        &self,
-        block_idx: usize,
-        owner: PbaSubscriberKey,
-        hold_down_ns: u64,
-        now_ns: u64,
-        next_gen: &CacheAlignedAtomicU64,
-    ) -> Option<(u64, bool)> {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if block_idx >= g.slots.len() || g.slots[block_idx].state != GridSlotState::Owned(owner) {
-            return None;
-        }
-        let blk_gen = next_gen.fetch_add(1, Ordering::Relaxed) + 1;
-        g.owned_count = g.owned_count.saturating_sub(1);
-        if hold_down_ns == 0 {
-            g.slots[block_idx].state = GridSlotState::Free;
-            g.slots[block_idx].generation = blk_gen;
-            Some((blk_gen, true))
-        } else {
-            g.slots[block_idx].state = GridSlotState::HoldDown {
-                prev_owner: owner,
-                until_ns: now_ns.saturating_add(hold_down_ns),
-            };
-            g.slots[block_idx].generation = blk_gen;
-            g.quarantined_count += 1;
-            Some((blk_gen, false))
-        }
-    }
-
-    fn reclaim_hold_down(&self, block_idx: usize, owner: PbaSubscriberKey) -> bool {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if block_idx >= g.slots.len() {
-            return false;
-        }
-        match g.slots[block_idx].state {
-            GridSlotState::HoldDown { prev_owner, .. } if prev_owner == owner => {
-                g.slots[block_idx].state = GridSlotState::Owned(owner);
-                g.quarantined_count = g.quarantined_count.saturating_sub(1);
-                g.owned_count += 1;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn release_expired_hold_down(
-        &self,
-        now_ns: u64,
-        next_gen: &CacheAlignedAtomicU64,
-    ) -> Vec<(PbaSubscriberKey, usize, u16, u16)> {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut freed = Vec::new();
-        for idx in 0..g.slots.len() {
-            if let GridSlotState::HoldDown {
-                prev_owner,
-                until_ns,
-            } = g.slots[idx].state
-            {
-                if now_ns >= until_ns {
-                    let blk_gen = next_gen.fetch_add(1, Ordering::Relaxed) + 1;
-                    g.slots[idx] = PbaGridSlot {
-                        state: GridSlotState::Free,
-                        generation: blk_gen,
-                    };
-                    g.quarantined_count = g.quarantined_count.saturating_sub(1);
-                    let (lo, hi) = self.block_range(idx);
-                    freed.push((prev_owner, idx, lo, hi));
-                }
-            }
-        }
-        freed
-    }
-
-    /// Import a replicated slot. Enforces strict generation ordering (`generation >
-    /// slot.generation`, or `generation == slot.generation` only for same-owner
-    /// refresh). Returns `Ok(Some(displaced_owner))` if another subscriber's
-    /// shard must have `(addr_index, block_idx)` pruned to avoid duplicate ownership.
-    fn import_slot(
-        &self,
-        block_idx: usize,
-        owner: PbaSubscriberKey,
-        generation: u64,
-        state: u8,
-        hold_down_until_ns: u64,
-    ) -> Result<Option<PbaSubscriberKey>, ()> {
-        if generation == 0 || (state != PBA_STATE_ACTIVE && state != PBA_STATE_HOLD_DOWN) {
-            return Err(());
-        }
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if block_idx >= g.slots.len() {
-            return Err(());
-        }
-        let cur = g.slots[block_idx];
-        let cur_owner = match cur.state {
-            GridSlotState::Free => None,
-            GridSlotState::Owned(o) => Some(o),
-            GridSlotState::HoldDown { prev_owner, .. } => Some(prev_owner),
-        };
-        if generation < cur.generation {
-            return Err(());
-        }
-        if generation == cur.generation && cur_owner.is_some_and(|o| o != owner) {
-            return Err(());
-        }
-        let displaced = match cur.state {
-            GridSlotState::Owned(o) => {
-                g.owned_count = g.owned_count.saturating_sub(1);
-                if o != owner { Some(o) } else { None }
-            }
-            GridSlotState::HoldDown { prev_owner, .. } => {
-                g.quarantined_count = g.quarantined_count.saturating_sub(1);
-                if prev_owner != owner {
-                    Some(prev_owner)
-                } else {
-                    None
-                }
-            }
-            GridSlotState::Free => None,
-        };
-        g.slots[block_idx].generation = generation;
-        if state == PBA_STATE_HOLD_DOWN {
-            g.slots[block_idx].state = GridSlotState::HoldDown {
-                prev_owner: owner,
-                until_ns: hold_down_until_ns,
-            };
-            g.quarantined_count += 1;
-        } else {
-            g.slots[block_idx].state = GridSlotState::Owned(owner);
-            g.owned_count += 1;
-        }
-        Ok(displaced)
-    }
-
-    /// Clear a slot directly to `Free` (used when replacing/pruning imported
-    /// state on full-set empty sync flush).
-    fn clear_imported_slot(&self, block_idx: usize, expected_owner: PbaSubscriberKey) -> bool {
-        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if block_idx >= g.slots.len() {
-            return false;
-        }
-        match g.slots[block_idx].state {
-            GridSlotState::Owned(o) if o == expected_owner => {
-                g.owned_count = g.owned_count.saturating_sub(1);
-                g.slots[block_idx].state = GridSlotState::Free;
-                true
-            }
-            GridSlotState::HoldDown { prev_owner, .. } if prev_owner == expected_owner => {
-                g.quarantined_count = g.quarantined_count.saturating_sub(1);
-                g.slots[block_idx].state = GridSlotState::Free;
-                true
-            }
-            _ => false,
-        }
-    }
-}
+#[path = "pba_grid.rs"]
+mod grid;
+pub(super) use grid::{GridSlotState, PbaAddrGrid};
 
 /// Structured object identity for a NAT consistency audit finding so two-pass
 /// reconciliation correlates the exact affected pool aggregate, PBA grid slot,
@@ -905,7 +580,12 @@ impl PbaEngine {
                     ) else {
                         continue;
                     };
-                    if self.grids[blk.addr_index].reclaim_hold_down(blk.block_idx, sub_key) {
+                    if let Some(blk_gen) = self.grids[blk.addr_index].reclaim_hold_down(
+                        blk.block_idx,
+                        sub_key,
+                        &self.next_generation,
+                    ) {
+                        blk.generation = blk_gen;
                         blk.state = PBA_STATE_ACTIVE;
                         blk.hold_down_until_ns = 0;
                         blk.last_active_ns = now_ns;
@@ -977,12 +657,20 @@ impl PbaEngine {
                     let start_rel = existing_rel
                         .unwrap_or_else(|| (sub_key.shard_hash() as usize) % family_len);
                     let attempts = if address_persistent { 1 } else { family_len };
+                    let sub_has_hold_down =
+                        sub.blocks.iter().any(|b| b.state == PBA_STATE_HOLD_DOWN);
                     let mut claimed = None;
                     for off in 0..attempts {
                         let ai = family_offset + ((start_rel + off) % family_len);
+                        let owner_has_hd = sub_has_hold_down
+                            && sub
+                                .blocks
+                                .iter()
+                                .any(|b| b.addr_index == ai && b.state == PBA_STATE_HOLD_DOWN);
                         if let Some((block_idx, lo, hi, blk_gen, expired_prev)) =
                             self.grids[ai].claim_block(
                                 sub_key,
+                                owner_has_hd,
                                 &occupancy[ai],
                                 now_ns,
                                 &self.next_generation,
@@ -1144,13 +832,11 @@ impl PbaEngine {
             let Some(sub) = subs.get_mut(&sub_key) else {
                 return true;
             };
-            sub.active_flows = sub.active_flows.saturating_sub(1);
             let free_bit = if let Some(remotes) = sub.overloaded_ports.get_mut(&(addr_index, port))
             {
                 if let Some(pos) = remotes.iter().position(|r| *r == remote) {
                     remotes.swap_remove(pos);
-                } else {
-                    let _ = remotes.pop();
+                    sub.active_flows = sub.active_flows.saturating_sub(1);
                 }
                 if !remotes.is_empty() {
                     false
@@ -1159,6 +845,7 @@ impl PbaEngine {
                     true
                 }
             } else {
+                sub.active_flows = sub.active_flows.saturating_sub(1);
                 true
             };
             if free_bit {
@@ -1261,7 +948,10 @@ impl PbaEngine {
                     }
                     if blk.state == PBA_STATE_HOLD_DOWN {
                         if let Some(grid) = self.grids.get(addr_index) {
-                            if grid.reclaim_hold_down(blk.block_idx, sub_key) {
+                            if let Some(blk_gen) =
+                                grid.reclaim_hold_down(blk.block_idx, sub_key, &self.next_generation)
+                            {
+                                blk.generation = blk_gen;
                                 blk.state = PBA_STATE_ACTIVE;
                                 blk.hold_down_until_ns = 0;
                             }
@@ -1354,17 +1044,17 @@ impl PbaEngine {
         let Some(sub) = subs.get_mut(&sub_key) else {
             return true;
         };
-        sub.active_flows = sub.active_flows.saturating_sub(1);
         if let Some(remotes) = sub.overloaded_ports.get_mut(&(addr_index, port)) {
             if let Some(pos) = remotes.iter().position(|r| *r == remote) {
                 remotes.swap_remove(pos);
-            } else {
-                let _ = remotes.pop();
+                sub.active_flows = sub.active_flows.saturating_sub(1);
             }
             if !remotes.is_empty() {
                 return false;
             }
             sub.overloaded_ports.remove(&(addr_index, port));
+        } else {
+            sub.active_flows = sub.active_flows.saturating_sub(1);
         }
         if sub.is_empty() {
             subs.remove(&sub_key);

@@ -282,10 +282,8 @@ impl NatLogRing {
         self.emit(ev);
     }
 
-    /// Non-blocking emit. Refusal events (`QuotaExceeded`, `PoolExhausted`) may
-    /// occupy at most half the shard so they never evict block lifecycle records.
-    /// Hashes all 16 bytes of subscriber IPv6 address + routing scope.
-    pub(crate) fn emit(&self, ev: NatLogEvent) {
+    #[inline]
+    fn shard_index_for(ev: &NatLogEvent) -> usize {
         let lo = u64::from_le_bytes([
             ev.sub_ip_v6[0],
             ev.sub_ip_v6[1],
@@ -310,7 +308,14 @@ impl NatLogRing {
             lo ^ hi.rotate_left(17)
                 ^ u64::from(ev.routing_scope).wrapping_mul(0x9e37_79b9_7f4a_7c15),
         );
-        let shard = &self.shards[(key_hash as usize) & (NATLOG_SHARDS - 1)];
+        (key_hash as usize) & (NATLOG_SHARDS - 1)
+    }
+
+    /// Non-blocking emit. Refusal events (`QuotaExceeded`, `PoolExhausted`) may
+    /// occupy at most half the shard so they never evict block lifecycle records.
+    /// Hashes all 16 bytes of subscriber IPv6 address + routing scope.
+    pub(crate) fn emit(&self, ev: NatLogEvent) {
+        let shard = &self.shards[Self::shard_index_for(&ev)];
         let is_refusal = ev.kind_enum().is_some_and(NatLogKind::is_refusal);
         let cap = if is_refusal {
             NATLOG_SHARD_CAP / 2
@@ -338,6 +343,71 @@ impl NatLogRing {
         }
         q.push_back(ev);
         self.emitted.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// #20109: re-queue an undelivered event at the front of its shard without
+    /// double-counting `emitted` (control-plane write-failure recovery). If the
+    /// shard is full, counts the terminal drop and returns `false`.
+    pub(crate) fn requeue_front(&self, ev: NatLogEvent) -> bool {
+        let shard = &self.shards[Self::shard_index_for(&ev)];
+        let is_refusal = ev.kind_enum().is_some_and(NatLogKind::is_refusal);
+        let mut q = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() >= NATLOG_SHARD_CAP {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            if is_refusal {
+                self.dropped_refusals.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.dropped_records.fetch_add(1, Ordering::Relaxed);
+            }
+            return false;
+        }
+        q.push_front(ev);
+        true
+    }
+
+    /// #20018: carry all undrained attribution records and monotonic telemetry
+    /// counters from a predecessor pool allocator's ring across a pool edit.
+    pub(crate) fn carry_from(&self, prev: &NatLogRing) {
+        self.emitted
+            .fetch_add(prev.emitted.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.dropped
+            .fetch_add(prev.dropped.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.dropped_records.fetch_add(
+            prev.dropped_records.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        self.dropped_refusals.fetch_add(
+            prev.dropped_refusals.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        for idx in 0..NATLOG_SHARDS {
+            let drained: Vec<NatLogEvent> = {
+                let mut prev_q = prev.shards[idx]
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                prev_q.drain(..).collect()
+            };
+            if drained.is_empty() {
+                continue;
+            }
+            let mut next_q = self.shards[idx]
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for ev in drained {
+                if next_q.len() >= NATLOG_SHARD_CAP {
+                    self.dropped.fetch_add(1, Ordering::Relaxed);
+                    if ev.kind_enum().is_some_and(NatLogKind::is_refusal) {
+                        self.dropped_refusals.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        self.dropped_records.fetch_add(1, Ordering::Relaxed);
+                    }
+                    continue;
+                }
+                next_q.push_back(ev);
+            }
+        }
     }
 
     /// Drain up to `max` buffered attribution events into a Vec (control-plane
