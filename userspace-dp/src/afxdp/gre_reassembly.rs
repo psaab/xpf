@@ -147,6 +147,9 @@ struct FragEntry {
     frag_count: usize,
     upper_protocol: u8,
     v6_ext_len: usize,
+    /// Bitmask (`1 << ecn`) of 2-bit ECN values seen across all admitted
+    /// constituent fragments (RFC 3168 §5.3 / Linux `ip_frag_ecn_table`, #20313).
+    ecn_mask: u8,
 }
 impl FragEntry {
     fn new(now_ns: u64) -> Self {
@@ -162,8 +165,41 @@ impl FragEntry {
             frag_count: 0,
             upper_protocol: 0,
             v6_ext_len: 0,
+            ecn_mask: 0,
         }
     }
+}
+
+const IPFRAG_ECN_NOT_ECT: u8 = 1 << 0;
+const IPFRAG_ECN_ECT_1: u8 = 1 << 1;
+const IPFRAG_ECN_ECT_0: u8 = 1 << 2;
+const IPFRAG_ECN_CE: u8 = 1 << 3;
+
+/// RFC 3168 §5.3 / Linux `ip_frag_ecn_table` fragment ECN combiner (#20313).
+/// Returns `None` when any fragment carries CE (`0b11`) while another carries
+/// Not-ECT (`0b00`), signalling a mandatory reassembly drop; otherwise returns
+/// the combined 2-bit ECN value preserving any CE mark from non-head fragments.
+#[inline]
+fn combine_frag_ecn(ecn_mask: u8) -> Option<u8> {
+    if ecn_mask == 0 {
+        return Some(0);
+    }
+    if (ecn_mask & IPFRAG_ECN_CE) != 0 {
+        if (ecn_mask & IPFRAG_ECN_NOT_ECT) != 0 {
+            return None;
+        }
+        return Some(0x03);
+    }
+    if (ecn_mask & IPFRAG_ECN_NOT_ECT) != 0 {
+        return Some(0x00);
+    }
+    if (ecn_mask & IPFRAG_ECN_ECT_1) != 0 {
+        return Some(0x01);
+    }
+    if (ecn_mask & IPFRAG_ECN_ECT_0) != 0 {
+        return Some(0x02);
+    }
+    Some(0)
 }
 
 /// Per-worker bounded pool. One worker owns one pool; no locking is needed
@@ -180,6 +216,7 @@ struct FragInfo {
     payload_start: usize,
     payload_end: usize,
     upper_protocol: u8,
+    ecn: u8,
 }
 
 fn parse_fragment(frame: &[u8], meta: UserspaceDpMeta) -> Option<FragInfo> {
@@ -234,6 +271,7 @@ fn parse_fragment_with_protocol(
                 payload_start: l3.checked_add(ihl)?,
                 payload_end: l3.checked_add(total_len)?,
                 upper_protocol,
+                ecn: ip[1] & 0x03,
             })
         }
         libc::AF_INET6 => {
@@ -294,6 +332,7 @@ fn parse_fragment_with_protocol(
                             payload_start: off.checked_add(8)?,
                             payload_end: datagram_end,
                             upper_protocol,
+                            ecn: (*frame.get(l3 + 1)? >> 4) & 0x03,
                         });
                     }
                     n if IPV6_GENERIC_EXT_HEADERS.contains(&n) => {
@@ -389,9 +428,13 @@ fn ranges_cover(ranges: &[(usize, usize)], total: usize) -> bool {
 }
 
 fn build_complete(entry: &FragEntry, total: usize) -> Option<(Vec<u8>, UserspaceDpMeta)> {
+    let Some(combined_ecn) = combine_frag_ecn(entry.ecn_mask) else {
+        counted_drop();
+        return None;
+    };
     match entry.first_meta?.addr_family as i32 {
-        libc::AF_INET => build_complete_v4(entry, total),
-        libc::AF_INET6 => build_complete_v6(entry, total),
+        libc::AF_INET => build_complete_v4(entry, total, combined_ecn),
+        libc::AF_INET6 => build_complete_v6(entry, total, combined_ecn),
         _ => None,
     }
 }
@@ -399,6 +442,7 @@ fn build_complete(entry: &FragEntry, total: usize) -> Option<(Vec<u8>, Userspace
 fn build_complete_v4(
     entry: &FragEntry,
     total_payload: usize,
+    combined_ecn: u8,
 ) -> Option<(Vec<u8>, UserspaceDpMeta)> {
     let mut meta = entry.first_meta?;
     let head = entry.head_header.as_ref()?;
@@ -412,6 +456,8 @@ fn build_complete_v4(
     frame.extend_from_slice(head);
     frame.extend_from_slice(entry.buf.get(..total_payload)?);
     let l3 = entry.l2.len();
+    // #20313: stamp RFC 3168 §5.3 combined ECN into TOS before header checksum.
+    frame[l3 + 1] = (frame[l3 + 1] & 0xfc) | (combined_ecn & 0x03);
     frame[l3 + 2..l3 + 4].copy_from_slice(&(total_len as u16).to_be_bytes());
     // Clear MF and fragment offset, keep DF/reserved as authored.
     let field = u16::from_be_bytes([frame[l3 + 6], frame[l3 + 7]]) & 0xc000;
@@ -444,6 +490,7 @@ fn build_complete_v4(
 fn build_complete_v6(
     entry: &FragEntry,
     total_payload: usize,
+    combined_ecn: u8,
 ) -> Option<(Vec<u8>, UserspaceDpMeta)> {
     let mut meta = entry.first_meta?;
     let head = entry.head_header.as_ref()?;
@@ -458,6 +505,8 @@ fn build_complete_v6(
     frame.extend_from_slice(head);
     frame.extend_from_slice(entry.buf.get(..total_payload)?);
     let l3 = entry.l2.len();
+    // #20313: stamp RFC 3168 §5.3 combined ECN into Traffic Class low 2 bits.
+    frame[l3 + 1] = (frame[l3 + 1] & 0xcf) | ((combined_ecn & 0x03) << 4);
     frame[l3 + 4..l3 + 6].copy_from_slice(&(payload_len as u16).to_be_bytes());
     meta.protocol = entry.upper_protocol;
     meta.pkt_len = frame.len() as u16;
@@ -679,6 +728,7 @@ impl GreReassembler {
         } else if entry.upper_protocol == 0 {
             entry.upper_protocol = info.upper_protocol;
         }
+        entry.ecn_mask |= 1u8 << (info.ecn & 0x03);
         if entry.buf.len() < end {
             entry.buf.resize(end, 0);
         }
@@ -740,5 +790,186 @@ fn patch_v6_next_header_to_protocol(head: &mut [u8], protocol: u8) {
             }
             _ => return,
         }
+    }
+}
+
+#[cfg(test)]
+mod ecn_tests_20313 {
+    use super::*;
+
+    fn make_v4_frag(
+        ident: u16,
+        tos: u8,
+        proto: u8,
+        offset_bytes: usize,
+        more: bool,
+        payload: &[u8],
+    ) -> (Vec<u8>, UserspaceDpMeta) {
+        let total_len = (20 + payload.len()) as u16;
+        let mut pkt = vec![0u8; 14 + 20 + payload.len()];
+        pkt[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        let l3 = 14;
+        pkt[l3] = 0x45;
+        pkt[l3 + 1] = tos;
+        pkt[l3 + 2..l3 + 4].copy_from_slice(&total_len.to_be_bytes());
+        pkt[l3 + 4..l3 + 6].copy_from_slice(&ident.to_be_bytes());
+        let frag_word = ((offset_bytes / 8) as u16) | if more { 0x2000 } else { 0 };
+        pkt[l3 + 6..l3 + 8].copy_from_slice(&frag_word.to_be_bytes());
+        pkt[l3 + 8] = 64;
+        pkt[l3 + 9] = proto;
+        pkt[l3 + 12..l3 + 16].copy_from_slice(&[198, 51, 100, 1]);
+        pkt[l3 + 16..l3 + 20].copy_from_slice(&[198, 51, 100, 2]);
+        let sum = crate::afxdp::frame::checksum16(&pkt[l3..l3 + 20]);
+        pkt[l3 + 10..l3 + 12].copy_from_slice(&sum.to_be_bytes());
+        pkt[l3 + 20..].copy_from_slice(payload);
+
+        let mut meta = UserspaceDpMeta::default();
+        meta.addr_family = libc::AF_INET as u8;
+        meta.l3_offset = 14;
+        meta.pkt_len = pkt.len() as u16;
+        meta.flow_src_addr[..4].copy_from_slice(&[198, 51, 100, 1]);
+        meta.flow_dst_addr[..4].copy_from_slice(&[198, 51, 100, 2]);
+        meta.ingress_ifindex = 7;
+        (pkt, meta)
+    }
+
+    fn make_v6_frag(
+        ident: u32,
+        tc: u8,
+        flow_label: u32,
+        proto: u8,
+        offset_bytes: usize,
+        more: bool,
+        payload: &[u8],
+    ) -> (Vec<u8>, UserspaceDpMeta) {
+        let payload_len = (8 + payload.len()) as u16;
+        let mut pkt = vec![0u8; 14 + 40 + 8 + payload.len()];
+        pkt[12..14].copy_from_slice(&0x86ddu16.to_be_bytes());
+        let l3 = 14;
+        let vtf = (6u32 << 28) | ((tc as u32) << 20) | (flow_label & 0x000f_ffff);
+        pkt[l3..l3 + 4].copy_from_slice(&vtf.to_be_bytes());
+        pkt[l3 + 4..l3 + 6].copy_from_slice(&payload_len.to_be_bytes());
+        pkt[l3 + 6] = 44; // Fragment header
+        pkt[l3 + 7] = 64;
+        let src: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let dst: [u8; 16] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        pkt[l3 + 8..l3 + 24].copy_from_slice(&src);
+        pkt[l3 + 24..l3 + 40].copy_from_slice(&dst);
+        let frag = l3 + 40;
+        pkt[frag] = proto;
+        pkt[frag + 1] = 0;
+        let word = ((offset_bytes as u16) & 0xfff8) | if more { 1 } else { 0 };
+        pkt[frag + 2..frag + 4].copy_from_slice(&word.to_be_bytes());
+        pkt[frag + 4..frag + 8].copy_from_slice(&ident.to_be_bytes());
+        pkt[frag + 8..].copy_from_slice(payload);
+
+        let mut meta = UserspaceDpMeta::default();
+        meta.addr_family = libc::AF_INET6 as u8;
+        meta.l3_offset = 14;
+        meta.pkt_len = pkt.len() as u16;
+        meta.flow_src_addr = src;
+        meta.flow_dst_addr = dst;
+        meta.ingress_ifindex = 7;
+        (pkt, meta)
+    }
+
+    #[test]
+    fn reassembly_combine_frag_ecn_matrix_20313() {
+        assert_eq!(combine_frag_ecn(IPFRAG_ECN_NOT_ECT), Some(0));
+        assert_eq!(combine_frag_ecn(IPFRAG_ECN_ECT_1), Some(1));
+        assert_eq!(combine_frag_ecn(IPFRAG_ECN_ECT_0), Some(2));
+        assert_eq!(combine_frag_ecn(IPFRAG_ECN_CE), Some(3));
+        assert_eq!(combine_frag_ecn(IPFRAG_ECN_ECT_0 | IPFRAG_ECN_CE), Some(3));
+        assert_eq!(combine_frag_ecn(IPFRAG_ECN_ECT_1 | IPFRAG_ECN_CE), Some(3));
+        assert_eq!(
+            combine_frag_ecn(IPFRAG_ECN_ECT_0 | IPFRAG_ECN_ECT_1 | IPFRAG_ECN_CE),
+            Some(3)
+        );
+        assert_eq!(combine_frag_ecn(IPFRAG_ECN_NOT_ECT | IPFRAG_ECN_ECT_0), Some(0));
+        assert_eq!(combine_frag_ecn(IPFRAG_ECN_NOT_ECT | IPFRAG_ECN_ECT_1), Some(0));
+        assert_eq!(combine_frag_ecn(IPFRAG_ECN_NOT_ECT | IPFRAG_ECN_CE), None);
+        assert_eq!(
+            combine_frag_ecn(IPFRAG_ECN_NOT_ECT | IPFRAG_ECN_ECT_0 | IPFRAG_ECN_CE),
+            None
+        );
+        assert_eq!(
+            combine_frag_ecn(IPFRAG_ECN_NOT_ECT | IPFRAG_ECN_ECT_1 | IPFRAG_ECN_CE),
+            None
+        );
+    }
+
+    #[test]
+    fn ipv4_gre_and_wg_reassembly_preserves_tail_ce_and_recomputes_hdr_sum_20313() {
+        for proto in [crate::ip_proto::PROTO_GRE, crate::ip_proto::PROTO_UDP] {
+            let mut pool = GreReassembler::default();
+            // Head carries DSCP 0x2e (EF) + ECT(0) (0b10 -> 0xba); tail carries CE (0b11 -> 0xbb).
+            let (head, hmeta) = make_v4_frag(0x1234, 0xba, proto, 0, true, &[0x11; 16]);
+            let (tail, tmeta) = make_v4_frag(0x1234, 0xbb, proto, 16, false, &[0x22; 8]);
+            assert!(
+                pool.offer_for_protocol(&head, hmeta, 100, proto, OfferAdmission::Head)
+                    .is_none()
+            );
+            let (out, ometa) = pool
+                .offer_for_protocol(&tail, tmeta, 101, proto, OfferAdmission::Tail)
+                .expect("reassembled v4 datagram");
+            assert_eq!(out[14 + 1], 0xbb, "DSCP preserved and CE promoted for proto={proto}");
+            assert_eq!(
+                crate::afxdp::gre::outer_ecn_bits(&out, ometa),
+                Some(0x03),
+                "decap outer_ecn_bits must observe CE"
+            );
+            // Recomputed IPv4 header sum must validate to 0.
+            assert_eq!(crate::afxdp::frame::checksum16(&out[14..34]), 0);
+        }
+    }
+
+    #[test]
+    fn ipv6_gre_and_wg_reassembly_preserves_tail_ce_and_flow_label_20313() {
+        for proto in [crate::ip_proto::PROTO_GRE, crate::ip_proto::PROTO_UDP] {
+            let mut pool = GreReassembler::default();
+            let flow_label = 0x5_a3c9;
+            // Head: DSCP 0x2e (0xb8) | ECT(0) (0x02) = 0xba; Tail: CE (0xbb).
+            let (head, hmeta) = make_v6_frag(0xdead_beef, 0xba, flow_label, proto, 0, true, &[0xaa; 16]);
+            let (tail, tmeta) = make_v6_frag(0xdead_beef, 0xbb, flow_label, proto, 16, false, &[0xbb; 8]);
+            assert!(
+                pool.offer_for_protocol(&head, hmeta, 100, proto, OfferAdmission::Head)
+                    .is_none()
+            );
+            let (out, ometa) = pool
+                .offer_for_protocol(&tail, tmeta, 101, proto, OfferAdmission::Tail)
+                .expect("reassembled v6 datagram");
+            let vtf = u32::from_be_bytes([out[14], out[15], out[16], out[17]]);
+            assert_eq!((vtf >> 20) & 0xff, 0xbb, "v6 TC must carry DSCP + CE");
+            assert_eq!(vtf & 0x000f_ffff, flow_label, "v6 flow label must be preserved");
+            assert_eq!(crate::afxdp::gre::outer_ecn_bits(&out, ometa), Some(0x03));
+        }
+    }
+
+    #[test]
+    fn reassembly_drops_mixed_not_ect_and_ce_v4_and_v6_20313() {
+        let _guard = gre_outer_frag_counter_test_lock();
+        let before = GRE_OUTER_FRAG_DROPS.load(Ordering::Relaxed);
+        let mut pool = GreReassembler::default();
+
+        // v4: head CE + tail Not-ECT -> drop
+        let (h1, hm1) = make_v4_frag(0x2001, 0x03, crate::ip_proto::PROTO_GRE, 0, true, &[1; 16]);
+        let (t1, tm1) = make_v4_frag(0x2001, 0x00, crate::ip_proto::PROTO_GRE, 16, false, &[2; 8]);
+        assert!(pool.offer_for_protocol(&h1, hm1, 100, crate::ip_proto::PROTO_GRE, OfferAdmission::Head).is_none());
+        assert!(pool.offer_for_protocol(&t1, tm1, 101, crate::ip_proto::PROTO_GRE, OfferAdmission::Tail).is_none());
+
+        // v4: head Not-ECT + tail CE -> drop
+        let (h2, hm2) = make_v4_frag(0x2002, 0x00, crate::ip_proto::PROTO_UDP, 0, true, &[1; 16]);
+        let (t2, tm2) = make_v4_frag(0x2002, 0x03, crate::ip_proto::PROTO_UDP, 16, false, &[2; 8]);
+        assert!(pool.offer_for_protocol(&h2, hm2, 100, crate::ip_proto::PROTO_UDP, OfferAdmission::Head).is_none());
+        assert!(pool.offer_for_protocol(&t2, tm2, 101, crate::ip_proto::PROTO_UDP, OfferAdmission::Tail).is_none());
+
+        // v6: head Not-ECT + tail CE -> drop
+        let (h3, hm3) = make_v6_frag(0x3001, 0x00, 0x1234, crate::ip_proto::PROTO_GRE, 0, true, &[1; 16]);
+        let (t3, tm3) = make_v6_frag(0x3001, 0x03, 0x1234, crate::ip_proto::PROTO_GRE, 16, false, &[2; 8]);
+        assert!(pool.offer_for_protocol(&h3, hm3, 100, crate::ip_proto::PROTO_GRE, OfferAdmission::Head).is_none());
+        assert!(pool.offer_for_protocol(&t3, tm3, 101, crate::ip_proto::PROTO_GRE, OfferAdmission::Tail).is_none());
+
+        let after = GRE_OUTER_FRAG_DROPS.load(Ordering::Relaxed);
+        assert_eq!(after - before, 3, "all three mixed Not-ECT/CE datagrams must be counted drops");
     }
 }
