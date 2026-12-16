@@ -168,7 +168,11 @@ func validateEventOptionsWithinAST(nodes []*Node, lenient bool) ([]string, error
 	// event-options {} is not bypassed.
 	err := forEachChild(nodes, "event-options", func(eo *Node) error {
 		for _, pInst := range namedInstances(eo.FindChildren("policy")) {
-			for _, w := range pInst.node.FindChildren("within") {
+			// #20124: expand fully packed policy tails using the exact schema view
+			// compileEventOptions consumes so packed `within` clauses cannot bypass
+			// the #3751/#16654 strict gates.
+			policyNode := packedBody(pInst.node, eventOptionsPackedPolicySchema)
+			for _, w := range policyNode.FindChildren("within") {
 				if err := validateEventWithinClause(pInst.name, w, emit); err != nil {
 					return err
 				}

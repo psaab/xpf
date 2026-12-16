@@ -268,7 +268,11 @@ func validateEventOptionsInertAST(nodes []*Node, lenient bool) ([]string, error)
 			}
 		}
 		for _, pInst := range namedInstances(eo.FindChildren("policy")) {
-			if err := validateEventPolicyInert14660(pInst.name, pInst.node, permittedPolicy, permittedThen, permittedChangeConfig, knownEvents, emit); err != nil {
+			// #20124: expand fully packed policy tails (`policy p events ... then ...`)
+			// using the exact schema view compileEventOptions consumes so packed and
+			// braced spellings receive identical #14660 gate enforcement.
+			policyNode := packedBody(pInst.node, eventOptionsPackedPolicySchema)
+			if err := validateEventPolicyInert14660(pInst.name, policyNode, permittedPolicy, permittedThen, permittedChangeConfig, knownEvents, emit); err != nil {
 				return err
 			}
 		}
