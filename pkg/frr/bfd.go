@@ -147,16 +147,19 @@ func (s *bfdSection) render() string {
 				"peer", sanitizeFRRValue(p.address))
 			continue
 		}
+		// #20322: emit operands in FRR 10.7.1 bfdd's canonical show-running-config
+		// order (`peer X multihop local-address L vrf V`) so frr-reload.py --test
+		// converges with an empty diff instead of deleting/re-adding the peer.
 		suffix := ""
+		if p.multihop {
+			suffix += " multihop local-address " + sanitizeFRRValue(p.localAddress)
+		}
 		if p.vrfName != "" {
 			// Render belt (#5557): sanitize the routing-instance name like the
 			// `router ... vrf` and static-route vrf clauses. A leniently-loaded
 			// control character in the instance name would otherwise inject a
 			// standalone line into the managed `bfd` block.
 			suffix += " vrf " + sanitizeFRRValue(p.vrfName)
-		}
-		if p.multihop {
-			suffix += " multihop local-address " + sanitizeFRRValue(p.localAddress)
 		}
 		fmt.Fprintf(&b, " peer %s%s\n", p.address, suffix)
 		renderBFDTimers16813(&b, p.interval, p.multiplier)

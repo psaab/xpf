@@ -206,13 +206,16 @@ func TestBGPBFDMultihopNoLocalAddress15135(t *testing.T) {
 		t.Errorf("VRF multihop peer without local-address must be omitted, got:\n%s", s.render())
 	}
 
-	// Control: VRF multihop WITH a valid local-address still renders
-	// the full keyed line.
+	// Control: VRF multihop WITH a valid local-address renders in FRR 10.7.1
+	// bfdd canonical order (`peer X multihop local-address L vrf V`, #20322).
 	s2 := newBFDSection()
 	s2.addPeer(bfdPeer{address: "10.255.0.21", vrfName: "vrf-blue", interval: 400, multiplier: 5, multihop: true, localAddress: "10.255.0.1"})
-	wantLine := " peer 10.255.0.21 vrf vrf-blue multihop local-address 10.255.0.1\n"
+	wantLine := " peer 10.255.0.21 multihop local-address 10.255.0.1 vrf vrf-blue\n"
 	if !strings.Contains(s2.render(), wantLine) {
 		t.Errorf("VRF multihop peer with local-address must render %q, got:\n%s", wantLine, s2.render())
+	}
+	if strings.Contains(s2.render(), "vrf vrf-blue multihop") {
+		t.Errorf("VRF multihop peer must not put vrf before multihop (#20322), got:\n%s", s2.render())
 	}
 
 	// Control: single-hop (non-multihop) bare peer is untouched.
