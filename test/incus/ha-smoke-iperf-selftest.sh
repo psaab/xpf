@@ -305,6 +305,84 @@ for spec in \
 	fi
 done
 
+# ── #20404: test-chained-crash.sh Phase 4 invokes check_session_sync for fw1 takeover-ready ──
+
+run_20404_phase4() {
+	local mode="$1"
+	local d="$WORK/20404-$mode"
+	mkdir -p "$d"
+	printf '0\n' >"$d/polls"
+	local out rc=0
+	out=$(
+		exec 2>&1
+		source "${SCRIPT_DIR}/deploy-lib.sh"
+		eval "$(awk '/^check_session_sync\(\) \{/{f=1} f{print} f&&/^\}$/{exit}' "${SCRIPT_DIR}/test-chained-crash.sh")"
+		PASS=0; FAIL=0; ERRORS=()
+		info() { echo "INFO: $*"; }
+		pass() { echo "PASS_CELL: $*"; PASS=$((PASS + 1)); }
+		fail() { echo "FAIL_CELL: $*"; FAIL=$((FAIL + 1)); ERRORS+=("$*"); }
+		sleep() { :; }
+		FW0="fw0"; FW1="fw1"; CLUSTER_LAN_HOST="lan"; IPERF_TARGET="172.16.80.200"
+		VM_RESTART_WAIT=1; TAKEOVER_WAIT=2
+		wait_for_xpfd() { echo 1; }
+		fw0_is_primary() { return 0; }
+		check_no_dual_active() { pass "$1: no dual-active"; }
+		instance_running() { return 0; }
+		incus() {
+			local inst="$2"
+			if [[ "$*" == *"show chassis cluster status"* ]]; then
+				local p
+				p=$(cat "$d/polls")
+				p=$((p + 1))
+				printf '%s\n' "$p" >"$d/polls"
+				local tr1="yes"
+				if [[ "$mode" == "rg1_not_ready" ]]; then
+					tr1="no (session sync startup hold)"
+				elif [[ "$mode" == "converges_on_poll2" && "$p" -le 2 ]]; then
+					tr1="no (bulk sync in progress)"
+				fi
+				cat <<EOF
+Redundancy group: 0 , Failover count: 0
+node1  100      secondary      no       no       None
+  Takeover ready: yes
+node0  200      primary        no       no       None
+Redundancy group: 1 , Failover count: 0
+node1  100      secondary      no       no       None
+  Takeover ready: ${tr1}
+node0  200      primary        no       no       None
+Redundancy group: 2 , Failover count: 0
+node1  100      secondary      no       no       None
+  Takeover ready: yes
+node0  200      primary        no       no       None
+EOF
+				return 0
+			fi
+			return 0
+		}
+		phase4_code=$(awk '/^# Phase 4: Restart fw1/,/^# ── Wait for iperf3/{if (!/^# ── Wait for iperf3/) print}' "${SCRIPT_DIR}/test-chained-crash.sh")
+		eval "$phase4_code"
+		echo "SUMMARY PASS=$PASS FAIL=$FAIL"
+	) || rc=$?
+	CASE_OUT_20404="$out"
+}
+
+run_20404_phase4 rg1_not_ready
+if grep -Fq 'FAIL_CELL: phase4: fw1: not takeover-ready for every RG' <<<"$CASE_OUT_20404" &&
+	grep -Fq 'SUMMARY PASS=' <<<"$CASE_OUT_20404" &&
+	grep -Fq 'FAIL=1' <<<"$CASE_OUT_20404"; then
+	ok "#20404 test-chained-crash Phase 4 fails when fw1 RG0=yes but RG1=no (sync hold)"
+else
+	bad "#20404 Phase 4 rg1_not_ready unexpected: $CASE_OUT_20404"
+fi
+
+run_20404_phase4 converges_on_poll2
+if grep -Fq 'PASS_CELL: phase4: fw1: takeover ready for every RG (sync established)' <<<"$CASE_OUT_20404" &&
+	grep -Fq 'FAIL=0' <<<"$CASE_OUT_20404"; then
+	ok "#20404 test-chained-crash Phase 4 waits and passes once fw1 is takeover-ready for every RG"
+else
+	bad "#20404 Phase 4 converges_on_poll2 unexpected: $CASE_OUT_20404"
+fi
+
 echo "----------------------------------------"
 echo "ha-smoke-iperf selftest: $PASS passed, $FAIL failed"
 [[ "$FAIL" -eq 0 ]]

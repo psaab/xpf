@@ -207,18 +207,21 @@ check_no_dual_active() {
 	fi
 }
 
-# Check session sync status on a node (#19522: every RG must be takeover-ready)
+# Check session sync status on a node (#19522, #20404: every RG must be takeover-ready).
+# Optional 3rd arg <max_wait> enables bounded polling (default 1 = single shot).
 check_session_sync() {
-	local label="$1" inst="$2"
-	local sync_status
-	sync_status=$(incus exec "$inst" -- cli -c 'show chassis cluster status' 2>/dev/null || true)
-	if printf '%s\n' "$sync_status" | deploy_takeover_ready_every_rg; then
-		pass "$label: takeover ready for every RG (sync established)"
-		return 0
-	else
-		fail "$label: not takeover-ready for every RG"
-		return 1
-	fi
+	local label="$1" inst="$2" max_wait="${3:-1}"
+	local i sync_status
+	for (( i = 1; i <= max_wait; i++ )); do
+		sync_status=$(incus exec "$inst" -- cli -c 'show chassis cluster status' 2>/dev/null || true)
+		if printf '%s\n' "$sync_status" | deploy_takeover_ready_every_rg; then
+			pass "$label: takeover ready for every RG (sync established)"
+			return 0
+		fi
+		(( i < max_wait )) && sleep 1
+	done
+	fail "$label: not takeover-ready for every RG"
+	return 1
 }
 
 cleanup() {
@@ -551,6 +554,11 @@ fi
 
 # Check no dual-active
 check_no_dual_active "phase4"
+
+# #20404: verify fw1 actually reaches takeover-ready on every RG after rejoin
+# (sync hold released), matching Phase 2's fw0 readiness bar via check_session_sync.
+info "Phase 4: Waiting for fw1 'Takeover ready: yes' on every RG (max ${TAKEOVER_WAIT}s)"
+check_session_sync "phase4: fw1" "$FW1" "$TAKEOVER_WAIT" || true
 
 # Verify both nodes are healthy
 for inst in "$FW0" "$FW1"; do
