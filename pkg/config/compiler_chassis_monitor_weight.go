@@ -222,17 +222,31 @@ func validateMonitorWeightTokensAST(nodes []*Node, lenient bool) ([]string, erro
 		return nil
 	}
 
+	// #15036/#20453: duplicate detection is per canonical redundancy-group
+	// ID (matching compileChassis' strconv.Atoi #6543 fold) and spans every
+	// repeated or canonically aliased RG block across all chassis stanzas.
+	seenIfMonByRG := make(map[string]map[string]bool)
+	seenIPByRG := make(map[string]map[string]bool)
 	for _, chassis := range chassisNodes(nodes) {
 		cluster := normalizedClusterNode(chassis)
 		if cluster == nil {
 			continue
 		}
 		for _, rgInst := range namedInstances(cluster.FindChildren("redundancy-group")) {
-			// #15036: duplicate detection is per redundancy-group and
-			// spans every statement in its (possibly multi-block,
-			// #6543-folded) body, so both maps live outside the child loop.
-			seenIfMon := make(map[string]bool)
-			seenIP := make(map[string]bool)
+			rgKey := rgInst.name
+			if id, err := strconv.Atoi(rgInst.name); err == nil {
+				rgKey = strconv.Itoa(id)
+			}
+			seenIfMon := seenIfMonByRG[rgKey]
+			if seenIfMon == nil {
+				seenIfMon = make(map[string]bool)
+				seenIfMonByRG[rgKey] = seenIfMon
+			}
+			seenIP := seenIPByRG[rgKey]
+			if seenIP == nil {
+				seenIP = make(map[string]bool)
+				seenIPByRG[rgKey] = seenIP
+			}
 			for _, child := range redundancyGroupBody(rgInst.node) {
 				switch child.Name() {
 				case "interface-monitor":
