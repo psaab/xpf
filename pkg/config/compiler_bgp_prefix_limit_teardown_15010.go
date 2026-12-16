@@ -153,24 +153,71 @@ func (t bgpPrefixLimitTarget15010) set(limit int, td bgpPrefixLimitTeardown15010
 // applyPrefixLimitFull15010 is applyPrefixLimit11793 plus the teardown
 // action. clearWhenAbsent mirrors the 11793 contract: group scope clears
 // on absent, neighbor scope preserves the inherited group model when it
-// supplies no prefix-limit of its own. On the tolerant path a malformed
-// override warns and preserves the ENTIRE inherited model (maximum and
-// teardown), so a bad line can neither remove the cap nor silently flip
-// its action.
+// supplies no prefix-limit of its own. On the tolerant path an
+// unsupported sibling child (such as legacy drop-excess/hide-excess)
+// warns and is ignored while independently valid maximum/teardown
+// siblings are still applied (#20451), whereas a missing/malformed
+// maximum or malformed teardown warns and preserves any inherited model
+// so a bad line can neither remove an existing cap nor silently flip its
+// action.
 func applyPrefixLimitFull15010(famNode *Node, target bgpPrefixLimitTarget15010, clearWhenAbsent bool, scope string, opts compileOpts, warnings *[]string) error {
-	limit, td, err := parsePrefixLimitFull15010(famNode)
-	if err != nil {
-		msg := fmt.Sprintf("%s: %v", scope, err)
-		if !opts.lenientBGPPrefixLimit11793 {
-			return fmt.Errorf("%s", msg)
+	if !opts.lenientBGPPrefixLimit11793 {
+		limit, td, err := parsePrefixLimitFull15010(famNode)
+		if err != nil {
+			return fmt.Errorf("%s: %v", scope, err)
 		}
-		if warnings != nil {
-			*warnings = append(*warnings, msg+" (downgraded to warning on tolerant path; inherited maximum retained)")
+		if td.present || clearWhenAbsent {
+			target.set(limit, td)
 		}
 		return nil
 	}
-	if td.present || clearWhenAbsent {
-		target.set(limit, td)
+
+	var td bgpPrefixLimitTeardown15010
+	unicast := famNode.FindChild("unicast")
+	var pl *Node
+	if unicast != nil {
+		pl = unicast.FindChild("prefix-limit")
 	}
+	if pl == nil {
+		if clearWhenAbsent {
+			target.set(0, td)
+		}
+		return nil
+	}
+	td.present = true
+
+	if err := validatePrefixLimitChildren15010(pl); err != nil {
+		if warnings != nil {
+			*warnings = append(*warnings, fmt.Sprintf("%s: %v (downgraded to warning on tolerant path; unsupported child ignored)", scope, err))
+		}
+	}
+
+	limit, _, err := parsePrefixLimit(famNode)
+	if err != nil {
+		if warnings != nil {
+			*warnings = append(*warnings, fmt.Sprintf("%s: %v (downgraded to warning on tolerant path; inherited maximum retained)", scope, err))
+		}
+		return nil
+	}
+
+	if tdn := pl.FindChild("teardown"); tdn != nil {
+		parsed, err := parseTeardownTokens15010(gatherLeafTailTokens(tdn))
+		if err != nil {
+			if *target.maximum > 0 {
+				if warnings != nil {
+					*warnings = append(*warnings, fmt.Sprintf("%s: %v (downgraded to warning on tolerant path; inherited maximum retained)", scope, err))
+				}
+				return nil
+			}
+			if warnings != nil {
+				*warnings = append(*warnings, fmt.Sprintf("%s: %v (downgraded to warning on tolerant path; teardown ignored; valid maximum applied)", scope, err))
+			}
+		} else {
+			parsed.present = true
+			td = parsed
+		}
+	}
+
+	target.set(limit, td)
 	return nil
 }

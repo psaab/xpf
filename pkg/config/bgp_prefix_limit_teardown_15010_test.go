@@ -1,6 +1,7 @@
 package config
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -172,4 +173,85 @@ func TestBGPPrefixLimitTeardownTolerantPreserves15010(t *testing.T) {
 	if n.PrefixLimitInet != 4000 || !n.PrefixLimitTeardownInet || n.PrefixLimitTeardownPctInet != 80 || n.PrefixLimitIdleTimeoutInet != 20 {
 		t.Fatalf("tolerant preserved = %+v, want group 4000 teardown 80/20", n)
 	}
+}
+
+// TestBGPPrefixLimitTolerantDropHideExcessKeepsValidMaximum_20451 verifies
+// that on tolerant load, legacy drop-excess/hide-excess beside a valid
+// maximum warns about the unsupported child without erasing the valid cap
+// at group scope or uncapped neighbor scope, while preserving strict
+// rejection and inherited-cap retention.
+func TestBGPPrefixLimitTolerantDropHideExcessKeepsValidMaximum_20451(t *testing.T) {
+	for _, kw := range []string{"drop-excess", "hide-excess"} {
+		t.Run("group_"+kw, func(t *testing.T) {
+			tree := flatTreeFromSets(t,
+				"set protocols bgp local-as 65001",
+				"set protocols bgp group external peer-as 65002",
+				"set protocols bgp group external family inet unicast prefix-limit maximum 1000",
+				"set protocols bgp group external family inet unicast prefix-limit "+kw,
+				"set protocols bgp group external neighbor 10.0.0.2",
+			)
+			if _, err := CompileConfig(tree); err == nil {
+				t.Fatalf("strict compile accepted group %s", kw)
+			}
+			cfg, err := CompileConfigLenient(tree)
+			if err != nil {
+				t.Fatalf("lenient compile failed: %v", err)
+			}
+			n := cfg.Protocols.BGP.Neighbors[0]
+			if n.PrefixLimitInet != 1000 {
+				t.Fatalf("group %s erased valid maximum: got %d, want 1000", kw, n.PrefixLimitInet)
+			}
+			found := false
+			for _, w := range cfg.Warnings {
+				if strings.Contains(w, kw) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("expected warning naming %q, got %v", kw, cfg.Warnings)
+			}
+		})
+
+		t.Run("uncapped_neighbor_"+kw, func(t *testing.T) {
+			tree := flatTreeFromSets(t,
+				"set protocols bgp local-as 65001",
+				"set protocols bgp group external peer-as 65002",
+				"set protocols bgp group external neighbor 10.0.0.2 family inet unicast prefix-limit maximum 2500",
+				"set protocols bgp group external neighbor 10.0.0.2 family inet unicast prefix-limit "+kw,
+			)
+			if _, err := CompileConfig(tree); err == nil {
+				t.Fatalf("strict compile accepted neighbor %s", kw)
+			}
+			cfg, err := CompileConfigLenient(tree)
+			if err != nil {
+				t.Fatalf("lenient compile failed: %v", err)
+			}
+			n := cfg.Protocols.BGP.Neighbors[0]
+			if n.PrefixLimitInet != 2500 {
+				t.Fatalf("uncapped neighbor %s erased valid maximum: got %d, want 2500", kw, n.PrefixLimitInet)
+			}
+		})
+	}
+
+	t.Run("neighbor_drop_excess_only_retains_inherited_group_cap", func(t *testing.T) {
+		tree := flatTreeFromSets(t,
+			"set protocols bgp local-as 65001",
+			"set protocols bgp group external peer-as 65002",
+			"set protocols bgp group external family inet unicast prefix-limit maximum 4000",
+			"set protocols bgp group external family inet unicast prefix-limit teardown 80 idle-timeout 20",
+			"set protocols bgp group external neighbor 10.0.0.2 family inet unicast prefix-limit drop-excess",
+		)
+		if _, err := CompileConfig(tree); err == nil {
+			t.Fatal("strict compile accepted neighbor drop-excess")
+		}
+		cfg, err := CompileConfigLenient(tree)
+		if err != nil {
+			t.Fatalf("lenient compile failed: %v", err)
+		}
+		n := cfg.Protocols.BGP.Neighbors[0]
+		if n.PrefixLimitInet != 4000 || !n.PrefixLimitTeardownInet || n.PrefixLimitTeardownPctInet != 80 || n.PrefixLimitIdleTimeoutInet != 20 {
+			t.Fatalf("inherited group model lost: got %+v, want 4000 teardown 80/20", n)
+		}
+	})
 }
