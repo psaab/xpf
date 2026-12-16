@@ -426,4 +426,90 @@ grep -Fq "SRIOV_FABRIC_PARENT requires VF_FABRIC_VLAN" "$FABRIC_OUTPUT" \
 	|| fail "missing-VLAN init called Incus after its harmless availability probe"
 ok "SR-IOV fabric without VF_FABRIC_VLAN fails before Incus mutations"
 
+# #20153: cos-be-contention-harness must resolve TARGET_IP and host refs AFTER
+# cluster-env.sh loads BPFRX_CLUSTER_ENV (tcp/udp/loss) rather than freezing
+# loss's .202 beforehand, while still letting an explicit TARGET_IP override win.
+COS_CONT_DIR="${SEQ_TMP}/cos-be-contention-20153"
+mkdir -p "${COS_CONT_DIR}/bin"
+cat >"${COS_CONT_DIR}/bin/incus" <<'INCUS'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${INCUS_CALLS:?}"
+exit 0
+INCUS
+chmod +x "${COS_CONT_DIR}/bin/incus"
+cat >"${COS_CONT_DIR}/target-services-stub.sh" <<'TS'
+#!/usr/bin/env bash
+printf 'TARGET_V4=%s ARGS=%s\n' "${TARGET_V4:-}" "$*" > "${PRECHECK_OUT:?}"
+exit 0
+TS
+chmod +x "${COS_CONT_DIR}/target-services-stub.sh"
+cat >"${COS_CONT_DIR}/validator-stub.py" <<'VAL'
+#!/usr/bin/env python3
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+summary = {
+    "verdict": "PASS",
+    "cells": [{"label": "exact5202-vs-5200", "verdict": "PASS"}],
+}
+(root / "summary.json").write_text(json.dumps(summary) + "\n")
+sys.exit(0)
+VAL
+chmod +x "${COS_CONT_DIR}/validator-stub.py"
+
+run_cos_cont_case() {
+	local label="$1"
+	local env_val="$2"
+	local explicit_target="$3"
+	local want_ip="$4"
+	local want_host="$5"
+	local want_fw="$6"
+	local case_dir="${COS_CONT_DIR}/${label}"
+	mkdir -p "${case_dir}/art"
+	local precheck_file="${case_dir}/precheck.txt"
+	local incus_log="${case_dir}/incus.log"
+	: >"$incus_log"
+	local -a env_cmd=(
+		env -i
+		"PATH=${COS_CONT_DIR}/bin:${PATH}"
+		"INCUS_CALLS=${incus_log}"
+		"PRECHECK_OUT=${precheck_file}"
+		"TARGET_SERVICES=${COS_CONT_DIR}/target-services-stub.sh"
+		"VALIDATOR=${COS_CONT_DIR}/validator-stub.py"
+		"ARTIFACT_ROOT=${case_dir}/art"
+		"USE_SG_INCUS_ADMIN=0"
+		"APPLY_CONFIG=0"
+		"ACTIVE_FW=${want_fw}"
+		"DURATION=1"
+		"DURING_CAPTURE_AFTER_SEC=0"
+		"BETWEEN_PHASE_SLEEP_SEC=0"
+		"CELL_FILTER=exact5202-vs-5200"
+	)
+	if [[ -n "$env_val" ]]; then
+		env_cmd+=("BPFRX_CLUSTER_ENV=${env_val}")
+	fi
+	if [[ -n "$explicit_target" ]]; then
+		env_cmd+=("TARGET_IP=${explicit_target}")
+	fi
+	"${env_cmd[@]}" bash "${SCRIPT_DIR}/cos-be-contention-harness.sh" >/dev/null 2>&1 \
+		|| fail "cos-be-contention-harness (${label}) exited non-zero"
+	local got_precheck got_env got_cmd
+	got_precheck="$(cat "$precheck_file")"
+	[[ "$got_precheck" == "TARGET_V4=${want_ip} ARGS=check 5200 5202 5210 5211" ]] \
+		|| fail "cos-be-contention-harness (${label}) precheck got '${got_precheck}', want TARGET_V4=${want_ip}"
+	got_env="$(cat "${case_dir}/art/measurement-environment.txt")"
+	[[ "$got_env" == "$(printf 'target_v4=%s\nlan_generator=%s' "$want_ip" "$want_host")" ]] \
+		|| fail "cos-be-contention-harness (${label}) measurement-environment.txt got '${got_env}'"
+	got_cmd="$(cat "${case_dir}/art/exact5202-vs-5200/baseline/exact-iperf.cmd")"
+	grep -Fq -- "-c ${want_ip} " <<<"$got_cmd" \
+		|| fail "cos-be-contention-harness (${label}) iperf cmd missing '-c ${want_ip}': ${got_cmd}"
+	grep -Fq -- "exec ${want_host} --" "$incus_log" \
+		|| fail "cos-be-contention-harness (${label}) incus never targeted ${want_host}"
+	ok "cos-be-contention-harness (${label}): target=${want_ip} host=${want_host}"
+}
+
+run_cos_cont_case "tcp" "${SCRIPT_DIR}/tcp-userspace-cluster.env" "" "172.16.80.210" "tcp:cluster-tcp-host" "tcp:xpf-tcp-fw0"
+run_cos_cont_case "udp" "${SCRIPT_DIR}/udp-userspace-cluster.env" "" "172.16.80.211" "udp:cluster-udp-host" "udp:xpf-udp-fw0"
+run_cos_cont_case "tcp-override" "${SCRIPT_DIR}/tcp-userspace-cluster.env" "172.16.80.250" "172.16.80.250" "tcp:cluster-tcp-host" "tcp:xpf-tcp-fw0"
+run_cos_cont_case "default-loss" "" "" "172.16.80.202" "loss:cluster-userspace-host" "loss:xpf-userspace-fw0"
+
 echo "ALL ${PASS} CASES PASS"

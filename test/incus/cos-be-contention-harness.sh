@@ -26,14 +26,6 @@ cos_gate_exit() {
     exit "$status"
 }
 trap cos_gate_exit EXIT
-ENV_FILE="${ENV_FILE:-$ROOT_DIR/test/incus/loss-userspace-cluster.env}"
-if [[ ! -f "$ENV_FILE" ]]; then
-    echo "cos-be-contention-harness: env file not found: $ENV_FILE" >&2
-    exit 2
-fi
-# shellcheck disable=SC1090
-source "$ENV_FILE"
-TARGET_IP="${TARGET_IP:-${IPERF_TARGET4:-172.16.80.202}}"
 # #13070 (D10-15): the incus CLI wrapper comes from the shared CoS
 # schedule + wrapper library instead of a harness-local copy.
 # shellcheck source=cos-apply-lib.sh
@@ -42,6 +34,7 @@ if [[ -z "${APPLY_COS_CONFIG:-}" ]]; then
     APPLY_COS_CONFIG="$ROOT_DIR/test/incus/apply-cos-config.sh"
 fi
 VALIDATOR="${VALIDATOR:-$ROOT_DIR/test/incus/cos_be_contention_validate.py}"
+TARGET_SERVICES="${TARGET_SERVICES:-$ROOT_DIR/test/incus/target-services.sh}"
 
 
 DURATION="${DURATION:-8}"
@@ -67,22 +60,31 @@ ROOT_SHAPE_BPS="${ROOT_SHAPE_BPS:-25000000000}"
 IPERF_EXTRA_ARGS="${IPERF_EXTRA_ARGS:-}"
 SKIP_TARGET_PRECHECK="${SKIP_TARGET_PRECHECK:-0}"
 
+# #20153: resolve cluster env once via cluster-env.sh before deriving
+# TARGET_IP or host refs so BPFRX_CLUSTER_ENV (tcp/udp/loss) selects its own
+# target instead of freezing loss's .202 beforehand. Preserve legacy ENV_FILE
+# only when BPFRX_CLUSTER_ENV is unset.
+if [[ -n "${ENV_FILE:-}" && ! -v BPFRX_CLUSTER_ENV ]]; then
+    BPFRX_CLUSTER_ENV="$ENV_FILE"
+fi
 # shellcheck source=cluster-env.sh
-source "$ROOT_DIR/test/incus/cluster-env.sh"
+source "$ROOT_DIR/test/incus/cluster-env.sh" || exit 2
+TARGET_IP="${TARGET_IP:-${IPERF_TARGET4:-}}"
+if [[ -z "$TARGET_IP" ]]; then
+    echo "cos-be-contention-harness: TARGET_IP unset and IPERF_TARGET4 not set by cluster-env.sh" >&2
+    exit 2
+fi
 if [[ "${COS_GATE_SELFTEST:-0}" == "1" ]]; then
     echo "COS_GATE cos-be-contention-harness PASS reason=-- cells_failed=0"
     COS_GATE_EMITTED=1
     exit 0
 fi
 if [[ "$SKIP_TARGET_PRECHECK" != "1" ]]; then
-    TARGET_V4="$TARGET_IP" "$ROOT_DIR/test/incus/target-services.sh" \
+    TARGET_V4="$TARGET_IP" "$TARGET_SERVICES" \
         check 5200 5202 5210 5211 || exit 1
 fi
 
-REMOTE_PREFIX="${INCUS_REMOTE:+${INCUS_REMOTE}:}"
-FW0="${REMOTE_PREFIX}${VM0}"
-FW1="${REMOTE_PREFIX}${VM1}"
-HOST="${REMOTE_PREFIX}${LAN_HOST}"
+HOST="${CLUSTER_LAN_HOST}"
 APPLY_TARGET_VM="${APPLY_TARGET_VM:-$FW0}"
 ACTIVE_FW="${ACTIVE_FW:-}"
 
@@ -124,10 +126,6 @@ printf 'target_v4=%s\nlan_generator=%s\n' "$TARGET_IP" "$HOST" > "$ARTIFACT_ROOT
 log() {
     printf '==> %s\n' "$*"
 }
-
-# #13070 (D10-15): source the shared CoS schedule + incus wrapper library.
-# shellcheck source=cos-apply-lib.sh
-source "$ROOT_DIR/test/incus/cos-apply-lib.sh"
 
 # run_incus used to be a harness-local `sg incus-admin` wrapper; it now
 # delegates to the shared cos-apply-lib.sh wrappers. The
