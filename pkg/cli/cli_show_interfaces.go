@@ -167,7 +167,7 @@ func (c *CLI) showInterfaces(args []string) error {
 	var logicals []logicalIface
 
 	for ifaceName, zone := range ifaceZone {
-		if filterName != "" && !strings.HasPrefix(ifaceName, filterName) {
+		if !cmdtree.InterfaceSummaryFilterMatches(filterName, ifaceName) {
 			continue
 		}
 		parts := strings.SplitN(ifaceName, ".", 2)
