@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -853,6 +854,65 @@ class UserspaceClusterLocks19559Tests(unittest.TestCase):
             doc_text = ha_doc.read_text(encoding="utf-8")
             self.assertNotIn("2. push the current branch to GitHub", doc_text)
             self.assertIn("xpf_assert_cluster_build_unchanged", doc_text)
+
+    def test_native_gre_arm_supported_runtime_arms_primary_vm_20575(self) -> None:
+        gre_script = PROJECT_ROOT / "scripts" / "userspace-native-gre-validation.sh"
+        src = gre_script.read_text(encoding="utf-8")
+        m = re.search(r"^arm_supported_runtime\(\) \{.*?\n\}", src, re.M | re.S)
+        self.assertIsNotNone(m, f"arm_supported_runtime not found in {gre_script}")
+        fn_body = m.group(0)
+
+        for primary_vm, standby_vm in (("loss:fw1", "loss:fw0"), ("loss:fw0", "loss:fw1")):
+            with self.subTest(primary_vm=primary_vm):
+                with tempfile.TemporaryDirectory() as tmp:
+                    calls_file = Path(tmp) / "calls.txt"
+                    armed_file = Path(tmp) / "armed.txt"
+                    harness = textwrap.dedent(
+                        f"""\
+                        set -euo pipefail
+                        FW0="loss:fw0"
+                        FW1="loss:fw1"
+                        PREFERRED_ACTIVE_RGS="1 2"
+                        GRE_OUTER_REMOTE="172.16.80.1"
+                        info() {{ :; }}
+                        die() {{ echo "$*" >&2; exit 1; }}
+                        primary_vm_for_rg() {{ echo "{primary_vm}"; }}
+                        derive_outer_dev() {{ echo "ge-0-0-1"; }}
+                        wait_for_userspace_vm() {{
+                            local vm="$1"
+                            [[ -f "{armed_file}" && "$(cat "{armed_file}")" == "$vm" ]]
+                        }}
+                        run_vm() {{
+                            local vm="$1"
+                            shift
+                            printf '%s|%s\\n' "$vm" "$*" >> "{calls_file}"
+                            if [[ "$*" == *"userspace forwarding arm"* ]]; then
+                                printf '%s' "$vm" > "{armed_file}"
+                            fi
+                        }}
+                        {fn_body}
+                        arm_supported_runtime
+                        printf 'ACTIVE_FW=%s\\n' "$ACTIVE_FW"
+                        """
+                    )
+                    res = subprocess.run(
+                        ["bash", "-c", harness],
+                        text=True,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        check=False,
+                    )
+                    self.assertEqual(res.returncode, 0, f"stderr:\n{res.stderr}")
+                    self.assertIn(f"ACTIVE_FW={primary_vm}", res.stdout)
+                    calls = calls_file.read_text(encoding="utf-8").splitlines()
+                    self.assertTrue(
+                        any(c.startswith(f"{primary_vm}|") and "forwarding arm" in c for c in calls),
+                        f"expected forwarding arm on {primary_vm}, got: {calls}",
+                    )
+                    self.assertFalse(
+                        any(c.startswith(f"{standby_vm}|") for c in calls),
+                        f"must never arm standby {standby_vm}, got: {calls}",
+                    )
 
 
 if __name__ == "__main__":

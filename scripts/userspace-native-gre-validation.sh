@@ -413,7 +413,9 @@ arm_supported_runtime() {
 		info "active userspace firewall: ${ACTIVE_FW}"
 		return 0
 	fi
-	run_vm "$FW0" 'cli -c "request chassis cluster data-plane userspace forwarding arm" >/tmp/userspace-native-gre-arm.out'
+	# #20575: force-arm the resolved RG primary VM we are waiting on, not hardcoded FW0.
+	info "forcing userspace arm on ${primary_vm}"
+	run_vm "$primary_vm" 'cli -c "request chassis cluster data-plane userspace forwarding arm" >/tmp/userspace-native-gre-arm.out'
 	wait_for_userspace_vm "$primary_vm" || die "userspace runtime did not arm on ${primary_vm}"
 	ACTIVE_FW="$primary_vm"
 	OUTER_DEV="$(derive_outer_dev "$ACTIVE_FW")"
