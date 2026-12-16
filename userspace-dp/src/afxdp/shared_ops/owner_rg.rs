@@ -166,6 +166,13 @@ fn stamp_demoted_peer_egress_ifindex(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static BEFORE_DEMOTE_ENTRY_LOCK_20310:
+        std::cell::RefCell<Option<Box<dyn FnOnce(&SessionKey)>>> =
+        std::cell::RefCell::new(None);
+}
+
 pub(in crate::afxdp) fn demote_shared_owner_rgs(
     shared_sessions: &Arc<ShardedSharedSessions>,
     shared_nat_sessions: &Arc<Mutex<FastMap<SessionKey, SyncedSessionEntry>>>,
@@ -180,10 +187,22 @@ pub(in crate::afxdp) fn demote_shared_owner_rgs(
     }
     let mut demoted_entries = Vec::new();
     for key in owner_rg_session_keys(&shared_owner_rg_indexes.sessions, owner_rgs) {
+        #[cfg(test)]
+        BEFORE_DEMOTE_ENTRY_LOCK_20310.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook(&key);
+            }
+        });
         shared_sessions.with_entry_mut(&key, |entry| {
             let Some(entry) = entry else {
                 return;
             };
+            // #20310: re-check current owner_rg_id under this row's shard lock;
+            // sharding decoupled the index snapshot above from row mutation, so
+            // a concurrent publish moving `key` to an active RG must survive.
+            if !owner_rgs.contains(&entry.metadata.owner_rg_id) {
+                return;
+            }
             if entry.origin.is_local_tun_origin() || entry.origin.is_transient_local_seed() {
                 return;
             }
@@ -212,6 +231,9 @@ pub(in crate::afxdp) fn demote_shared_owner_rgs(
         let mut sessions = lock_shared_recover(shared_nat_sessions);
         for key in owner_rg_session_keys(&shared_owner_rg_indexes.nat_sessions, owner_rgs) {
             if let Some(entry) = sessions.get_mut(&key) {
+                if !owner_rgs.contains(&entry.metadata.owner_rg_id) {
+                    continue;
+                }
                 if entry.origin.is_local_tun_origin() || entry.origin.is_transient_local_seed() {
                     continue;
                 }
@@ -225,6 +247,9 @@ pub(in crate::afxdp) fn demote_shared_owner_rgs(
         for key in owner_rg_session_keys(&shared_owner_rg_indexes.forward_wire_sessions, owner_rgs)
         {
             if let Some(entry) = sessions.get_mut(&key) {
+                if !owner_rgs.contains(&entry.metadata.owner_rg_id) {
+                    continue;
+                }
                 if entry.origin.is_local_tun_origin() || entry.origin.is_transient_local_seed() {
                     continue;
                 }
@@ -940,14 +965,6 @@ pub(in crate::afxdp) fn owner_rg_session_keys(
         }
     }
     keys.into_iter().collect()
-}
-
-pub(in crate::afxdp) fn owner_rg_session_keys_serialized(
-    _sessions: &Arc<ShardedSharedSessions>,
-    index: &Arc<Mutex<OwnerRgSessionIndex>>,
-    owner_rgs: &[i32],
-) -> Vec<SessionKey> {
-    owner_rg_session_keys(index, owner_rgs)
 }
 
 /// Maintain the reverse-prewarm owner-RG index across one entry transition:
