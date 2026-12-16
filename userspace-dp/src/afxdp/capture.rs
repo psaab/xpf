@@ -465,9 +465,31 @@ impl CaptureFilter {
                 self.matches_l4_ports(data, l4_off, proto)
             }
             super::ExtChainOutcome::NoNextHeader => self.proto == 59 && !self.has_port_filter(),
-            super::ExtChainOutcome::NonFirstFragment
-            | super::ExtChainOutcome::Truncated
-            | super::ExtChainOutcome::OverLimit => false,
+            super::ExtChainOutcome::NonFirstFragment => {
+                // #20425: parity with IPv4 (#19688) — protocol-only captures keep
+                // non-initial IPv6 fragments whose Fragment Next Header names an
+                // unambiguous terminal protocol matching `self.proto`, while port
+                // filters and further-extension-header chains still fail closed.
+                if self.has_port_filter() {
+                    return false;
+                }
+                let Some(frag_nh) = walk
+                    .first_non_atomic_fragment
+                    .or(walk.fragment)
+                    .and_then(|f| f.bytes)
+                    .map(|b| b[0])
+                else {
+                    return false;
+                };
+                if frag_nh == 51 {
+                    return self.proto == 0 || self.proto == 51;
+                }
+                if super::ipv6_ext_header_is_traversable(frag_nh) || frag_nh == 59 {
+                    return false;
+                }
+                self.proto == 0 || frag_nh == self.proto
+            }
+            super::ExtChainOutcome::Truncated | super::ExtChainOutcome::OverLimit => false,
         }
     }
 

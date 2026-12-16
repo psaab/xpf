@@ -132,7 +132,9 @@ pub(in crate::afxdp) fn stage_mpls_ingress(
         } => {
             let frame = pooled[..len].to_vec();
             crate::afxdp::cos::redirect_pool::recycle(pooled);
-            let next_meta = build_disposed_ip_meta(meta, &frame, l2_len, is_ipv6);
+            let Some(next_meta) = build_disposed_ip_meta(meta, &frame, l2_len, is_ipv6) else {
+                return MplsStageOutcome::HandledRecycle;
+            };
             MplsStageOutcome::DisposeToIp {
                 meta: next_meta,
                 frame,
@@ -694,12 +696,13 @@ fn extract_inner_src_ip(frame: &[u8], inner_offset: usize) -> Option<IpAddr> {
 }
 
 /// Refreshes `UserspaceDpMeta` L3/L4/DSCP/port fields from the popped inner IP frame.
-fn build_disposed_ip_meta(
+/// Returns `None` (fail closed) on malformed or unresolved IPv6 extension chains (#20002).
+pub(in crate::afxdp) fn build_disposed_ip_meta(
     meta: UserspaceDpMeta,
     frame: &[u8],
     l2_len: usize,
     is_ipv6: bool,
-) -> UserspaceDpMeta {
+) -> Option<UserspaceDpMeta> {
     let mut next = meta;
     next.addr_family = if is_ipv6 {
         libc::AF_INET6 as u8
@@ -713,39 +716,69 @@ fn build_disposed_ip_meta(
     next.flow_src_port = 0;
     next.flow_dst_port = 0;
 
-    let l4_off = if is_ipv6 {
-        if frame.len() >= l2_len + 40 {
-            let tc = ((frame[l2_len] & 0x0f) << 4) | (frame[l2_len + 1] >> 4);
-            next.dscp = tc >> 2;
-            next.protocol = frame[l2_len + 6];
-            next.flow_src_addr.copy_from_slice(&frame[l2_len + 8..l2_len + 24]);
-            next.flow_dst_addr.copy_from_slice(&frame[l2_len + 24..l2_len + 40]);
+    let (l4_off, payload_off, l3_end, is_non_first_frag) = if is_ipv6 {
+        if frame.len() < l2_len + 40 {
+            return None;
         }
-        l2_len + 40
+        let trimmed = crate::afxdp::frame::packet_trimmed_len(
+            &frame[l2_len..],
+            libc::AF_INET6 as u8,
+        )?;
+        let end = l2_len.checked_add(trimmed)?;
+        let tc = ((frame[l2_len] & 0x0f) << 4) | (frame[l2_len + 1] >> 4);
+        next.dscp = tc >> 2;
+        let (protocol, rel_l4, rel_payload) = crate::afxdp::frame::parse_inner_protocol_and_offsets(
+            &frame[l2_len..end],
+            libc::AF_INET6 as u8,
+        )?;
+        next.protocol = protocol;
+        next.flow_src_addr
+            .copy_from_slice(&frame[l2_len + 8..l2_len + 24]);
+        next.flow_dst_addr
+            .copy_from_slice(&frame[l2_len + 24..l2_len + 40]);
+        let non_first = protocol == crate::session::SHIM_PROTO_FRAGMENT_NO_L4;
+        (
+            l2_len + usize::from(rel_l4),
+            l2_len + usize::from(rel_payload),
+            end,
+            non_first,
+        )
     } else {
-        let mut ihl = 20usize;
-        if frame.len() >= l2_len + 20 {
-            ihl = (((frame[l2_len] & 0x0f) as usize) * 4).max(20);
-            next.dscp = frame[l2_len + 1] >> 2;
-            next.protocol = frame[l2_len + 9];
-            next.flow_src_addr = [0u8; 16];
-            next.flow_dst_addr = [0u8; 16];
-            next.flow_src_addr[..4].copy_from_slice(&frame[l2_len + 12..l2_len + 16]);
-            next.flow_dst_addr[..4].copy_from_slice(&frame[l2_len + 16..l2_len + 20]);
+        if frame.len() < l2_len + 20 {
+            return None;
         }
-        l2_len + ihl
+        let ihl = (((frame[l2_len] & 0x0f) as usize) * 4).max(20);
+        if frame.len() < l2_len + ihl {
+            return None;
+        }
+        let non_first = (frame[l2_len + 6] & 0x1f) != 0 || frame[l2_len + 7] != 0;
+        next.dscp = frame[l2_len + 1] >> 2;
+        next.protocol = if non_first {
+            crate::session::SHIM_PROTO_FRAGMENT_NO_L4
+        } else {
+            frame[l2_len + 9]
+        };
+        next.flow_src_addr = [0u8; 16];
+        next.flow_dst_addr = [0u8; 16];
+        next.flow_src_addr[..4].copy_from_slice(&frame[l2_len + 12..l2_len + 16]);
+        next.flow_dst_addr[..4].copy_from_slice(&frame[l2_len + 16..l2_len + 20]);
+        (l2_len + ihl, l2_len + ihl, frame.len(), non_first)
     };
     next.l4_offset = l4_off as u16;
-    next.payload_offset = l4_off as u16;
+    next.payload_offset = payload_off as u16;
 
-    if (next.protocol == 6 || next.protocol == 17) && frame.len() >= l4_off + 4 {
+    if !is_non_first_frag && (next.protocol == 6 || next.protocol == 17) && l3_end >= l4_off + 4 {
         next.flow_src_port = u16::from_be_bytes([frame[l4_off], frame[l4_off + 1]]);
         next.flow_dst_port = u16::from_be_bytes([frame[l4_off + 2], frame[l4_off + 3]]);
-        if next.protocol == 6 && frame.len() >= l4_off + 14 {
-            next.tcp_flags = frame[l4_off + 13];
+        if next.protocol == 6 {
+            if l3_end >= l4_off + 14 {
+                next.tcp_flags = frame[l4_off + 13];
+            } else {
+                next.tcp_flags_unknown = 1;
+            }
         }
     }
-    next
+    Some(next)
 }
 
 /// Extracts destination IPv4/IPv6 address from a frame at `l3_off` with zero allocations.

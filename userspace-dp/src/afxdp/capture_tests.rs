@@ -439,8 +439,10 @@ fn capture_ipv6_extension_header_protocol_and_port_filters_19687() {
     addr_only.host = CapturePrefixFilter::parse("2001:db8:2::/48").unwrap();
     assert!(addr_only.matches_l2(truncated));
 
-    // Non-initial IPv6 fragment whose payload begins with port 5353 must be rejected
-    // by port filters, while address-only filter still matches.
+    // #20425: Non-initial IPv6 fragment whose Fragment NH=17 (UDP) and payload
+    // begins with port 5353 must be rejected by port filters, KEPT by a
+    // protocol-only UDP filter (parity with IPv4 #19688), rejected by a
+    // mismatched protocol filter (TCP=6), and kept by address-only filters.
     let mut non_first_v6_frag = Vec::new();
     non_first_v6_frag.extend_from_slice(&[0x60, 0, 0, 0]);
     non_first_v6_frag.extend_from_slice(&16u16.to_be_bytes());
@@ -455,8 +457,25 @@ fn capture_ipv6_extension_header_protocol_and_port_filters_19687() {
     non_first_v6_frag.extend_from_slice(&5353u16.to_be_bytes());
     non_first_v6_frag.extend_from_slice(&[0, 0, 0, 0]);
     assert!(!port_only.matches_inner_ip(&non_first_v6_frag));
-    assert!(!proto_f.matches_inner_ip(&non_first_v6_frag));
+    assert!(proto_f.matches_inner_ip(&non_first_v6_frag));
     assert!(addr_only.matches_inner_ip(&non_first_v6_frag));
+
+    let mut tcp_proto_f = CaptureFilter::default();
+    tcp_proto_f.proto = 6;
+    assert!(!tcp_proto_f.matches_inner_ip(&non_first_v6_frag));
+
+    let mut proto_and_port = CaptureFilter::default();
+    proto_and_port.proto = 17;
+    proto_and_port.dst_port = 5353;
+    assert!(!proto_and_port.matches_inner_ip(&non_first_v6_frag));
+
+    // Conservative fail-closed: Fragment NH=60 (Destination Options) cannot reveal
+    // the terminal transport protocol on a later fragment, so proto-only must not match.
+    let mut ext_after_frag = non_first_v6_frag.clone();
+    ext_after_frag[40] = 60; // DestOpts after Fragment header
+    assert!(!proto_f.matches_inner_ip(&ext_after_frag));
+    assert!(!tcp_proto_f.matches_inner_ip(&ext_after_frag));
+    assert!(addr_only.matches_inner_ip(&ext_after_frag));
 
     // IPv6 Authentication Header (NH=51) before UDP must match `proto=51`
     // without a port filter while rejecting port filters.

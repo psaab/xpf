@@ -1346,8 +1346,18 @@ pub(super) fn flowless_no_route_requires_nat_translation(
                 egress_ifindex,
             ))
     };
-    // #19246: deduplicate across the five ifindex maps with zero heap
-    // allocation by skipping keys already covered by an earlier map.
+    // #19246/#20221: deduplicate across the five ifindex maps with zero heap allocation.
+    any_unique_egress_ifindex(forwarding, check_egress)
+}
+
+/// #19246/#20221: visit each distinct egress ifindex across the five interface
+/// maps at most once with zero heap allocation, returning `true` on first match.
+#[cold]
+#[inline(never)]
+fn any_unique_egress_ifindex(
+    forwarding: &ForwardingState,
+    mut check_egress: impl FnMut(i32) -> bool,
+) -> bool {
     for &egress_ifindex in forwarding.ifindex_to_config_name.keys() {
         if check_egress(egress_ifindex) {
             return true;
@@ -1406,10 +1416,11 @@ pub(super) fn flowless_no_route_requires_nat_translation(
     false
 }
 
-/// #11066: a flow-backed NoRoute packet may be reinjected only if every NAT
-/// direction that has not already been applied is ruled out. Unlike the
-/// flowless fence, the L4 tuple is known, so scoped source-NAT rules are probed
-/// against the exact protocol and ports without minting allocator state.
+/// #11066/#20221: a flow-backed NoRoute packet may be reinjected only if every NAT
+/// direction that has not already been applied is ruled out. Hoists ingress-only
+/// destination probes once per packet, short-circuits DNAT-only configs, and
+/// visits each unique egress ifindex across the five maps at most once (parity
+/// with the #19246 flowless twin).
 #[cold]
 #[inline(never)]
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
@@ -1435,94 +1446,65 @@ pub(super) fn flowbacked_no_route_requires_nat_translation(
         return false;
     }
 
-    let mut has_egress_identity = false;
-    for &egress_ifindex in forwarding
-        .ifindex_to_config_name
-        .keys()
-        .chain(forwarding.ifindex_to_routing_instance.keys())
-        .chain(forwarding.ifindex_to_zone_id.keys())
-        .chain(forwarding.ifindex_unambiguous_zone_id.keys())
-        .chain(forwarding.egress.keys())
+    // #20221: destination-side probes (inbound NPTv6, static DNAT, DNAT table)
+    // depend only on ingress scope. Evaluate once before any egress scan.
+    if destination_untranslated
+        && flowbacked_ingress_destination_nat_requires_translation(
+            forwarding,
+            flow,
+            meta,
+            packet_icmp,
+            ingress_zone_override,
+            fabric_ingress_scope_ifindex,
+        )
     {
-        has_egress_identity = true;
-        if flowbacked_requires_nat_translation_on_egress(
-            forwarding,
-            flow,
-            source_nat_dst_ip,
-            source_nat_dst_port,
-            meta,
-            packet_icmp,
-            ingress_zone_override,
-            fabric_ingress_scope_ifindex,
-            from_zone_id,
-            egress_ifindex,
-            source_untranslated,
-            destination_untranslated,
-        ) {
-            return true;
-        }
+        return true;
     }
 
-    if !has_egress_identity || forwarding.egress.is_empty() {
-        // As in the flowless gate, an absent egress row cannot prove that the
-        // kernel's later route won't select an interface-scoped source rule.
-        return flowbacked_requires_nat_translation_on_egress(
-            forwarding,
-            flow,
-            source_nat_dst_ip,
-            source_nat_dst_port,
-            meta,
-            packet_icmp,
-            ingress_zone_override,
-            fabric_ingress_scope_ifindex,
-            from_zone_id,
-            0,
-            source_untranslated,
-            destination_untranslated,
-        ) || (source_untranslated
-            && (!forwarding.source_nat_rules.is_empty()
-                || !forwarding.static_nat.is_empty()
-                || !forwarding.nptv6.is_empty()));
+    // Remaining checks depend strictly on source-side NAT tables.
+    if !source_untranslated
+        || (forwarding.source_nat_rules.is_empty()
+            && forwarding.static_nat.is_empty()
+            && forwarding.nptv6.is_empty())
+    {
+        return false;
     }
-    false
-}
+    if forwarding.egress.is_empty() {
+        return true;
+    }
 
-#[cold]
-#[inline(never)]
-#[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
-fn flowbacked_requires_nat_translation_on_egress(
-    forwarding: &ForwardingState,
-    flow: &SessionFlow,
-    source_nat_dst_ip: IpAddr,
-    source_nat_dst_port: u16,
-    meta: UserspaceDpMeta,
-    packet_icmp: Option<(u8, u8)>,
-    ingress_zone_override: Option<u32>,
-    fabric_ingress_scope_ifindex: Option<i32>,
-    from_zone_id: u32,
-    egress_ifindex: i32,
-    source_untranslated: bool,
-    destination_untranslated: bool,
-) -> bool {
     let from_zone = forwarding
         .zone_id_to_name
         .get(&from_zone_id)
         .map_or("", String::as_str);
-    let to_zone_id = forwarding.egress_zone_id(egress_ifindex);
-    let to_zone = forwarding
-        .zone_id_to_name
-        .get(&to_zone_id)
-        .map_or("", String::as_str);
-    if source_untranslated {
-        if let IpAddr::V6(mut src_v6) = flow.src_ip {
-            if !matches!(
-                forwarding
-                    .nptv6
-                    .translate_outbound_result(&mut src_v6, to_zone),
-                crate::nptv6::Nptv6Translation::NoMatch
-            ) {
+    let has_nptv6_v6 = !forwarding.nptv6.is_empty() && matches!(flow.src_ip, IpAddr::V6(_));
+    let has_static_snat =
+        !forwarding.static_nat.is_empty() && forwarding.static_nat.has_any_snat_for_src(flow.src_ip);
+    let has_source_rules = !forwarding.source_nat_rules.is_empty();
+    if !has_nptv6_v6 && !has_static_snat && !has_source_rules {
+        return false;
+    }
+
+    any_unique_egress_ifindex(forwarding, |egress_ifindex| {
+        let to_zone_id = forwarding.egress_zone_id(egress_ifindex);
+        let to_zone = forwarding
+            .zone_id_to_name
+            .get(&to_zone_id)
+            .map_or("", String::as_str);
+        if has_nptv6_v6 {
+            if let IpAddr::V6(mut src_v6) = flow.src_ip
+                && !matches!(
+                    forwarding
+                        .nptv6
+                        .translate_outbound_result(&mut src_v6, to_zone),
+                    crate::nptv6::Nptv6Translation::NoMatch
+                )
+            {
                 return true;
             }
+        }
+        if !has_static_snat && !has_source_rules {
+            return false;
         }
         let nat_scope = crate::afxdp::forwarding::nat_scope_ctx_for_flow(
             forwarding,
@@ -1532,82 +1514,92 @@ fn flowbacked_requires_nat_translation_on_egress(
             egress_ifindex,
             flow.forward_key.routing_domain,
         );
-        if forwarding
-            .static_nat
-            .match_snat_with_counter_scoped(
-                flow.src_ip,
-                flow.forward_key.src_port,
-                Some(flow.forward_key.protocol),
-                Some(source_nat_dst_ip),
-                to_zone,
-                nat_scope.egress_ifname,
-                nat_scope.egress_routing_instance,
-            )
-            .is_some()
-            || crate::nat::source_nat_tuple_translation_possible(
-                &forwarding.source_nat_rules,
-                &nat_scope,
-                from_zone,
-                to_zone,
-                flow.src_ip,
-                source_nat_dst_ip,
-                meta.protocol,
-                flow.forward_key.src_port,
-                source_nat_dst_port,
-            )
-        {
+        (has_static_snat
+            && forwarding
+                .static_nat
+                .match_snat_with_counter_scoped(
+                    flow.src_ip,
+                    flow.forward_key.src_port,
+                    Some(flow.forward_key.protocol),
+                    Some(source_nat_dst_ip),
+                    to_zone,
+                    nat_scope.egress_ifname,
+                    nat_scope.egress_routing_instance,
+                )
+                .is_some())
+            || (has_source_rules
+                && crate::nat::source_nat_tuple_translation_possible(
+                    &forwarding.source_nat_rules,
+                    &nat_scope,
+                    from_zone,
+                    to_zone,
+                    flow.src_ip,
+                    source_nat_dst_ip,
+                    meta.protocol,
+                    flow.forward_key.src_port,
+                    source_nat_dst_port,
+                ))
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn flowbacked_ingress_destination_nat_requires_translation(
+    forwarding: &ForwardingState,
+    flow: &SessionFlow,
+    meta: UserspaceDpMeta,
+    packet_icmp: Option<(u8, u8)>,
+    ingress_zone_override: Option<u32>,
+    fabric_ingress_scope_ifindex: Option<i32>,
+) -> bool {
+    if forwarding.nptv6.is_empty()
+        && forwarding.static_nat.is_empty()
+        && forwarding.dnat_table.is_empty()
+    {
+        return false;
+    }
+    let ingress = prerouting_ingress_scope(
+        forwarding,
+        meta.ingress_ifindex as i32,
+        meta.ingress_vlan_id,
+        ingress_zone_override,
+        fabric_ingress_scope_ifindex,
+    );
+    if let IpAddr::V6(mut dst_v6) = flow.dst_ip {
+        if !matches!(
+            forwarding
+                .nptv6
+                .translate_inbound_result(&mut dst_v6, ingress.zone_name),
+            crate::nptv6::Nptv6Translation::NoMatch
+        ) {
             return true;
         }
     }
-
-    if destination_untranslated {
-        let ingress = prerouting_ingress_scope(
-            forwarding,
-            meta.ingress_ifindex as i32,
-            meta.ingress_vlan_id,
-            ingress_zone_override,
-            fabric_ingress_scope_ifindex,
-        );
-        if let IpAddr::V6(mut dst_v6) = flow.dst_ip {
-            if !matches!(
-                forwarding
-                    .nptv6
-                    .translate_inbound_result(&mut dst_v6, ingress.zone_name),
-                crate::nptv6::Nptv6Translation::NoMatch
-            ) {
-                return true;
-            }
-        }
-        if forwarding
-            .static_nat
-            .match_dnat_with_counter_scoped(
+    forwarding
+        .static_nat
+        .match_dnat_with_counter_scoped(
+            flow.dst_ip,
+            flow.forward_key.dst_port,
+            Some(flow.src_ip),
+            ingress.zone_name,
+            ingress.ifname,
+            ingress.routing_instance,
+        )
+        .is_some()
+        || forwarding
+            .dnat_table
+            .lookup_with_counter_scoped(
+                meta.protocol,
+                flow.src_ip,
                 flow.dst_ip,
+                flow.forward_key.src_port,
                 flow.forward_key.dst_port,
-                Some(flow.src_ip),
                 ingress.zone_name,
                 ingress.ifname,
                 ingress.routing_instance,
+                packet_icmp,
             )
             .is_some()
-            || forwarding
-                .dnat_table
-                .lookup_with_counter_scoped(
-                    meta.protocol,
-                    flow.src_ip,
-                    flow.dst_ip,
-                    flow.forward_key.src_port,
-                    flow.forward_key.dst_port,
-                    ingress.zone_name,
-                    ingress.ifname,
-                    ingress.routing_instance,
-                    packet_icmp,
-                )
-                .is_some()
-        {
-            return true;
-        }
-    }
-    false
 }
 
 /// #10679: Identify same-family NAT rules that could match using only the

@@ -499,16 +499,15 @@ fn packet_ip_ttl_or_hoplimit(frame: &[u8], l3_offset: usize, addr_family: u8) ->
 
 /// Refresh ALL `UserspaceDpMeta` fields for the peer `lt-*` ingress pass from
 /// the rewritten 14-byte-Ethernet frame and peer logical interface state.
-fn refresh_loopback_peer_meta(
+/// Returns `None` (fail closed) on unresolved/truncated IPv6 extension chains (#20002).
+pub(in crate::afxdp) fn refresh_loopback_peer_meta(
     forwarding: &ForwardingState,
     src_meta: UserspaceDpMeta,
     out: &[u8],
     peer: LoopbackPeerEndpoint,
     next_hops: u8,
-) -> UserspaceDpMeta {
+) -> Option<UserspaceDpMeta> {
     let l3_offset: usize = 14;
-    let l4_offset = crate::afxdp::frame::frame_l4_offset(out, src_meta.addr_family)
-        .unwrap_or(l3_offset);
     let mut peer_meta = src_meta;
     peer_meta.ingress_ifindex = peer.peer_ifindex as u32;
     peer_meta.ingress_vlan_id = 0;
@@ -525,7 +524,6 @@ fn refresh_loopback_peer_meta(
         .copied()
         .unwrap_or(0);
     peer_meta.l3_offset = l3_offset as u16;
-    peer_meta.l4_offset = l4_offset as u16;
     peer_meta.pkt_len = out.len() as u16;
     peer_meta.dscp_rewrite = 0;
     peer_meta.fabric_ingress_ifindex = 0;
@@ -535,7 +533,7 @@ fn refresh_loopback_peer_meta(
     peer_meta.flow_dst_port = 0;
     peer_meta.tcp_flags = 0;
     peer_meta.tcp_flags_unknown = 0;
-    match src_meta.addr_family as i32 {
+    let (l4_offset, walked_payload_offset) = match src_meta.addr_family as i32 {
         libc::AF_INET if out.len() >= l3_offset + 20 => {
             peer_meta.dscp = out[l3_offset + 1] >> 2;
             let raw_proto = out[l3_offset + 9];
@@ -551,38 +549,67 @@ fn refresh_loopback_peer_meta(
             }
             peer_meta.flow_src_addr[..4].copy_from_slice(&out[l3_offset + 12..l3_offset + 16]);
             peer_meta.flow_dst_addr[..4].copy_from_slice(&out[l3_offset + 16..l3_offset + 20]);
+            let l4 = crate::afxdp::frame::frame_l4_offset(out, src_meta.addr_family)
+                .unwrap_or(l3_offset);
+            (l4, None)
         }
         libc::AF_INET6 if out.len() >= l3_offset + 40 => {
+            let trimmed = crate::afxdp::frame::packet_trimmed_len(
+                &out[l3_offset..],
+                libc::AF_INET6 as u8,
+            )?;
+            let end = l3_offset.checked_add(trimmed)?;
             peer_meta.dscp = ((out[l3_offset] & 0x0f) << 2) | (out[l3_offset + 1] >> 6);
-            peer_meta.protocol = out[l3_offset + 6];
-            peer_meta.flow_src_addr.copy_from_slice(&out[l3_offset + 8..l3_offset + 24]);
-            peer_meta.flow_dst_addr.copy_from_slice(&out[l3_offset + 24..l3_offset + 40]);
+            // #20002: walk IPv6 extension headers via the canonical inner-L4 parser
+            // so terminal protocol, l4_offset, and payload_offset stay coherent.
+            let (proto, rel_l4, rel_payload) = crate::afxdp::frame::parse_inner_protocol_and_offsets(
+                &out[l3_offset..end],
+                libc::AF_INET6 as u8,
+            )?;
+            peer_meta.protocol = proto;
+            peer_meta
+                .flow_src_addr
+                .copy_from_slice(&out[l3_offset + 8..l3_offset + 24]);
+            peer_meta
+                .flow_dst_addr
+                .copy_from_slice(&out[l3_offset + 24..l3_offset + 40]);
+            (
+                l3_offset + usize::from(rel_l4),
+                Some(l3_offset + usize::from(rel_payload)),
+            )
         }
-        _ => {}
-    }
+        libc::AF_INET | libc::AF_INET6 => return None,
+        _ => (
+            crate::afxdp::frame::frame_l4_offset(out, src_meta.addr_family).unwrap_or(l3_offset),
+            None,
+        ),
+    };
+    peer_meta.l4_offset = l4_offset as u16;
     let payload_offset = match peer_meta.protocol {
         PROTO_TCP if out.len() >= l4_offset + 20 => {
             peer_meta.flow_src_port = u16::from_be_bytes([out[l4_offset], out[l4_offset + 1]]);
             peer_meta.flow_dst_port = u16::from_be_bytes([out[l4_offset + 2], out[l4_offset + 3]]);
             peer_meta.tcp_flags = out[l4_offset + 13];
             let tcp_hdr_len = ((out[l4_offset + 12] >> 4) as usize * 4).max(20);
-            (l4_offset + tcp_hdr_len).min(out.len())
+            walked_payload_offset.unwrap_or((l4_offset + tcp_hdr_len).min(out.len()))
         }
         PROTO_TCP => {
             peer_meta.tcp_flags_unknown = 1;
-            l4_offset.min(out.len())
+            walked_payload_offset.unwrap_or(l4_offset.min(out.len()))
         }
         PROTO_UDP if out.len() >= l4_offset + 8 => {
             peer_meta.flow_src_port = u16::from_be_bytes([out[l4_offset], out[l4_offset + 1]]);
             peer_meta.flow_dst_port = u16::from_be_bytes([out[l4_offset + 2], out[l4_offset + 3]]);
-            (l4_offset + 8).min(out.len())
+            walked_payload_offset.unwrap_or((l4_offset + 8).min(out.len()))
         }
-        PROTO_ICMP | PROTO_ICMPV6 if out.len() >= l4_offset + 8 => (l4_offset + 8).min(out.len()),
-        _ => l4_offset.min(out.len()),
+        PROTO_ICMP | PROTO_ICMPV6 if out.len() >= l4_offset + 8 => {
+            walked_payload_offset.unwrap_or((l4_offset + 8).min(out.len()))
+        }
+        _ => walked_payload_offset.unwrap_or(l4_offset.min(out.len())),
     };
     peer_meta.payload_offset = payload_offset as u16;
     peer_meta.meta_flags = LOOPBACK_REINJECT_INGRESS_FLAG | (next_hops & LOOPBACK_HOP_COUNT_MASK);
-    peer_meta
+    Some(peer_meta)
 }
 
 #[inline]
@@ -724,17 +751,32 @@ pub(in crate::afxdp) fn prepare_loopback_peer_reinject(
                 {
                     redirect_pool::recycle(out);
                     let mut reinjects = smallvec::SmallVec::new();
+                    let mut all_ok = true;
                     for (seg, _commit) in segments {
-                        let peer_meta =
-                            refresh_loopback_peer_meta(forwarding, src_meta, &seg, peer, next_hops);
-                        reinjects.push(LoopbackReinjectFrame {
-                            frame: seg,
-                            meta: peer_meta,
-                            peer_ifindex: peer.peer_ifindex,
-                            hop_count: next_hops,
-                        });
+                        if let Some(peer_meta) =
+                            refresh_loopback_peer_meta(forwarding, src_meta, &seg, peer, next_hops)
+                        {
+                            reinjects.push(LoopbackReinjectFrame {
+                                frame: seg,
+                                meta: peer_meta,
+                                peer_ifindex: peer.peer_ifindex,
+                                hop_count: next_hops,
+                            });
+                        } else {
+                            redirect_pool::recycle(seg);
+                            all_ok = false;
+                        }
                     }
-                    return LoopbackTransitOutcome::ReinjectSegments(reinjects);
+                    if all_ok {
+                        return LoopbackTransitOutcome::ReinjectSegments(reinjects);
+                    }
+                    for r in reinjects {
+                        redirect_pool::recycle(r.frame);
+                    }
+                    LOOPBACK_DROP_COUNTERS
+                        .build_failed
+                        .fetch_add(1, Ordering::Relaxed);
+                    return LoopbackTransitOutcome::DroppedBuildFailed;
                 }
                 for (seg, _) in segments {
                     redirect_pool::recycle(seg);
@@ -754,20 +796,34 @@ pub(in crate::afxdp) fn prepare_loopback_peer_reinject(
                 {
                     redirect_pool::recycle(out);
                     let mut reinjects = smallvec::SmallVec::new();
+                    let mut all_ok = true;
                     for frag in fragments {
                         let mut pooled = redirect_pool::checkout_with_capacity(frag.len());
                         pooled.extend_from_slice(&frag);
-                        let peer_meta = refresh_loopback_peer_meta(
+                        if let Some(peer_meta) = refresh_loopback_peer_meta(
                             forwarding, src_meta, &pooled, peer, next_hops,
-                        );
-                        reinjects.push(LoopbackReinjectFrame {
-                            frame: pooled,
-                            meta: peer_meta,
-                            peer_ifindex: peer.peer_ifindex,
-                            hop_count: next_hops,
-                        });
+                        ) {
+                            reinjects.push(LoopbackReinjectFrame {
+                                frame: pooled,
+                                meta: peer_meta,
+                                peer_ifindex: peer.peer_ifindex,
+                                hop_count: next_hops,
+                            });
+                        } else {
+                            redirect_pool::recycle(pooled);
+                            all_ok = false;
+                        }
                     }
-                    return LoopbackTransitOutcome::ReinjectSegments(reinjects);
+                    if all_ok {
+                        return LoopbackTransitOutcome::ReinjectSegments(reinjects);
+                    }
+                    for r in reinjects {
+                        redirect_pool::recycle(r.frame);
+                    }
+                    LOOPBACK_DROP_COUNTERS
+                        .build_failed
+                        .fetch_add(1, Ordering::Relaxed);
+                    return LoopbackTransitOutcome::DroppedBuildFailed;
                 }
             }
         }
@@ -780,7 +836,14 @@ pub(in crate::afxdp) fn prepare_loopback_peer_reinject(
         return LoopbackTransitOutcome::DroppedMtu { next_hop_mtu };
     }
 
-    let peer_meta = refresh_loopback_peer_meta(forwarding, src_meta, &out, peer, next_hops);
+    let Some(peer_meta) = refresh_loopback_peer_meta(forwarding, src_meta, &out, peer, next_hops)
+    else {
+        redirect_pool::recycle(out);
+        LOOPBACK_DROP_COUNTERS
+            .build_failed
+            .fetch_add(1, Ordering::Relaxed);
+        return LoopbackTransitOutcome::DroppedBuildFailed;
+    };
     LoopbackTransitOutcome::Reinject(LoopbackReinjectFrame {
         frame: out,
         meta: peer_meta,

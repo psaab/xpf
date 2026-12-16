@@ -165,20 +165,11 @@ pub(super) struct RewriteDescriptor {
     pub(super) nptv6: bool,
     // populated for future flow-cache fast-path TX
     pub(super) apply_nat_on_fabric: bool,
-    /// #13077: queue this flow's packets were last actually served on.
-    /// Seeded in `FlowCache::insert` from `tx_selection.queue_id` and
-    /// mutated in place on every served cache hit with the effective
-    /// (possibly BA-reclassified) queue, because a `ba_reclassify` flow
-    /// deliberately serves successive packets on different queues while
-    /// `tx_selection.queue_id` stays frozen at seed time. Unlike every
-    /// other descriptor field this is NOT constant for the session's
-    /// lifetime, and it is read only by the debug scan
-    /// (`active_flow_debug_entries`), never by the rewrite path. `None`
-    /// until a queue is known (deny entries, queue-less tx selections);
-    /// the scan falls back to `tx_selection.queue_id` only then, so
-    /// telemetry never invents a queue. Living on the descriptor (not the
-    /// entry) lets the hit path store it through the entry borrow it
-    /// already holds — no second cache scan on the hot path.
+    /// #13077/#20414: initial CoS queue snapshot copied into
+    /// `DestOwnerMemo::last_queue_id` (`Cell<Option<u8>>`) on `FlowCache::insert`.
+    /// Live cache-hit updates write to `DestOwnerMemo::last_queue_id` via sound
+    /// `Cell` interior mutability (`FlowCacheEntry::set_last_queue_id`), and
+    /// `active_flow_debug_entries` reads `FlowCacheEntry::last_queue_id()`.
     pub(super) last_queue_id: Option<u8>,
 }
 
@@ -494,10 +485,13 @@ pub(super) struct FlowNeighborLearnMemo {
 /// Uses `Cell` because the hit path holds the entry by shared reference.
 #[derive(Clone)]
 pub(super) struct DestOwnerMemo {
-    dest_owner: std::cell::Cell<(u64, std::net::IpAddr, i32)>,
-    egress_meta: std::cell::Cell<(u64, i32, u32)>,
-    transit_class_ok: std::cell::Cell<(u64, u32)>,
-    neighbor_learn: std::cell::Cell<FlowNeighborLearnMemo>,
+    pub(super) dest_owner: std::cell::Cell<(u64, std::net::IpAddr, i32)>,
+    pub(super) egress_meta: std::cell::Cell<(u64, i32, u32)>,
+    pub(super) transit_class_ok: std::cell::Cell<(u64, u32)>,
+    pub(super) neighbor_learn: std::cell::Cell<FlowNeighborLearnMemo>,
+    /// #20414: interior-mutable served queue telemetry (replaces unsound raw-ptr
+    /// write to `RewriteDescriptor::last_queue_id` on the shared-ref hit path).
+    pub(super) last_queue_id: std::cell::Cell<Option<u8>>,
 }
 
 impl Default for DestOwnerMemo {
@@ -511,6 +505,7 @@ impl Default for DestOwnerMemo {
             egress_meta: std::cell::Cell::new((0, 0, 0)),
             transit_class_ok: std::cell::Cell::new((0, 0)),
             neighbor_learn: std::cell::Cell::new(FlowNeighborLearnMemo::default()),
+            last_queue_id: std::cell::Cell::new(None),
         }
     }
 }
@@ -522,6 +517,18 @@ impl Default for DestOwnerMemo {
 pub(super) const NEIGHBOR_SHARD_NONE: u16 = u16::MAX;
 
 impl FlowCacheEntry {
+    /// #20414: sound interior-mutable update for the latest served queue id on
+    /// the flow-cache hit path (`&FlowCacheEntry`).
+    #[inline]
+    pub(super) fn set_last_queue_id(&self, queue_id: Option<u8>) {
+        self.dest_owner_memo.last_queue_id.set(queue_id);
+    }
+
+    #[inline]
+    pub(super) fn last_queue_id(&self) -> Option<u8> {
+        self.dest_owner_memo.last_queue_id.get()
+    }
+
     /// #18534: the destination connected-owner RG the HA validator's
     /// destination-owner arm judges for this cached flow
     /// (`connected_owner_rg_for_target_in_table(forwarding, target, table)`).
@@ -1750,8 +1757,8 @@ impl FlowCache {
             // gauge/estimator derived from them). The seed is only the
             // fallback for an entry never stamped with a served queue.
             let effective_queue_id = entry
-                .descriptor
-                .last_queue_id
+                .last_queue_id()
+                .or(entry.descriptor.last_queue_id)
                 .or(entry.descriptor.tx_selection.queue_id);
             if let Some(queue_id) = effective_queue_id {
                 let key = (entry.descriptor.egress_ifindex, queue_id);
@@ -2370,6 +2377,7 @@ impl FlowCache {
         // its first cache hit refreshes it. A re-inserted (re-resolved)
         // entry carries no stale served stamp from the previous decision.
         entry.descriptor.last_queue_id = entry.descriptor.tx_selection.queue_id;
+        entry.dest_owner_memo.last_queue_id.set(None);
         // Clear neighbor-learn / egress / transit-class memos on (re-)insert so
         // a recycled/cloned entry never carries stale per-flow state, while
         // preserving `dest_owner` (keyed on `(publish_epoch, target)`, which

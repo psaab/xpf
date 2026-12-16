@@ -758,6 +758,15 @@ impl StaticNatTable {
             .is_some_and(|indexed| indexed.iter().any(|(port, _)| port.is_some()))
     }
 
+    /// #20221: O(1) exact + rare-block pre-check for any static SNAT rule
+    /// (whole-address 1:1, port-mapped, or prefix block) matching `src_ip`.
+    #[inline]
+    pub(crate) fn has_any_snat_for_src(&self, src_ip: IpAddr) -> bool {
+        self.snat_by_src.contains_key(&src_ip)
+            || self.snat.contains_key(&(src_ip, None))
+            || self.blocks.iter().any(|block| block.internal.contains(src_ip))
+    }
+
     /// #19246: egress-dependent SNAT half of [`flowless_l4_translation_possible`],
     /// split out so `NoRoute` flowless probing can hoist egress-independent
     /// destination checks out of its egress-ifindex loop without losing

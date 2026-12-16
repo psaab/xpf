@@ -687,7 +687,7 @@ pub(super) fn build_vxlan_bvi_inner_meta(
     next.flow_src_port = 0;
     next.flow_dst_port = 0;
 
-    let (l4_off, l3_end, is_non_first_frag) = if is_ipv6 {
+    let (l4_off, payload_off, l3_end, is_non_first_frag) = if is_ipv6 {
         if inner_eth.len() < l3_off + 40 || (inner_eth[l3_off] >> 4) != 6 {
             return None;
         }
@@ -699,12 +699,26 @@ pub(super) fn build_vxlan_bvi_inner_meta(
         }
         let tc = ((inner_eth[l3_off] & 0x0f) << 4) | (inner_eth[l3_off + 1] >> 4);
         next.dscp = tc >> 2;
-        next.protocol = inner_eth[l3_off + 6];
+        // #20002: walk the IPv6 extension-header chain via the canonical inner-L4
+        // parser so DestOpts/HbH/Routing headers never hide TCP/UDP from policy
+        // or filters, non-first fragments get SHIM_PROTO_FRAGMENT_NO_L4, and
+        // unresolved/truncated chains fail closed.
+        let (protocol, rel_l4, rel_payload) = crate::afxdp::frame::parse_inner_protocol_and_offsets(
+            &inner_eth[l3_off..end],
+            libc::AF_INET6 as u8,
+        )?;
+        next.protocol = protocol;
         next.flow_src_addr
             .copy_from_slice(&inner_eth[l3_off + 8..l3_off + 24]);
         next.flow_dst_addr
             .copy_from_slice(&inner_eth[l3_off + 24..l3_off + 40]);
-        (l3_off + 40, end, false)
+        let non_first = protocol == crate::session::SHIM_PROTO_FRAGMENT_NO_L4;
+        (
+            l3_off + usize::from(rel_l4),
+            l3_off + usize::from(rel_payload),
+            end,
+            non_first,
+        )
     } else {
         if inner_eth.len() < l3_off + 20 || (inner_eth[l3_off] >> 4) != 4 {
             return None;
@@ -726,10 +740,10 @@ pub(super) fn build_vxlan_bvi_inner_meta(
         next.flow_dst_addr = [0u8; 16];
         next.flow_src_addr[..4].copy_from_slice(&inner_eth[l3_off + 12..l3_off + 16]);
         next.flow_dst_addr[..4].copy_from_slice(&inner_eth[l3_off + 16..l3_off + 20]);
-        (l3_off + ihl, end, non_first)
+        (l3_off + ihl, l3_off + ihl, end, non_first)
     };
     next.l4_offset = l4_off as u16;
-    next.payload_offset = l4_off as u16;
+    next.payload_offset = payload_off as u16;
     if !is_non_first_frag && (next.protocol == 6 || next.protocol == 17) {
         if l3_end >= l4_off + 4 {
             next.flow_src_port = u16::from_be_bytes([inner_eth[l4_off], inner_eth[l4_off + 1]]);

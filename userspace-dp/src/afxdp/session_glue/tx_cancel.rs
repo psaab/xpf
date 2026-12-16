@@ -67,16 +67,62 @@ now_ns: u64,) {
     // itself canonicalises translated aliases and derives the companion
     // from the entry's own decision, so the reverse-only case tears
     // down both halves (whichever exist) exactly once.
-    let canonical = sessions
+    // #20088: prefer a local FORWARD entry over a local reverse entry even when
+    // a reply-direction RST passes the reverse key as `forward_key`. Otherwise
+    // `canonical` selects the reverse entry while the forward companion exists
+    // locally, causing `delete_terminal_filtered_session` to release the forward
+    // persistent-NAT inbound hold AND the `reverse_only` branch below to release
+    // it a second time.
+    let first_hit = sessions
         .entry_with_origin(forward_key)
-        .map(|hit| (forward_key.clone(), hit))
-        .or_else(|| {
-            sessions
-                .entry_with_origin(&reverse_key)
-                .map(|hit| (reverse_key.clone(), hit))
-        });
+        .map(|hit| (forward_key.clone(), hit));
+    let second_hit = if reverse_key != *forward_key {
+        sessions
+            .entry_with_origin(&reverse_key)
+            .map(|hit| (reverse_key.clone(), hit))
+    } else {
+        None
+    };
+    let (canonical, local_forward_present) = match (first_hit, second_hit) {
+        (Some(a), Some(b)) => {
+            if !a.1.1.is_reverse {
+                (Some(a), true)
+            } else if !b.1.1.is_reverse {
+                // #20088: only promote `second_hit` when it is the verified
+                // forward companion of `first_hit` (matching reverse key under
+                // `b.decision.nat` and compatible session_id) so tuple reuse by
+                // an unrelated Flow B is never torn down.
+                let a_sid = sessions.session_id_for(&a.0);
+                let b_sid = sessions.session_id_for(&b.0);
+                let same_incarnation = a_sid == 0 || b_sid == 0 || a_sid == b_sid;
+                let companion_matches =
+                    reverse_session_key(&b.0, b.1.0.nat) == a.0 && same_incarnation;
+                if companion_matches {
+                    (Some(b), true)
+                } else {
+                    (Some(a), false)
+                }
+            } else {
+                (Some(a), false)
+            }
+        }
+        (Some(a), None) => {
+            let is_fwd = !a.1.1.is_reverse;
+            (Some(a), is_fwd)
+        }
+        (None, Some(b)) => {
+            let is_fwd = !b.1.1.is_reverse;
+            (Some(b), is_fwd)
+        }
+        (None, None) => (None, false),
+    };
     if let Some((canonical_key, (decision, metadata, origin))) = canonical {
-        let reverse_only = metadata.is_reverse;
+        let reverse_only = metadata.is_reverse && !local_forward_present;
+        let rev_session_id = if reverse_only {
+            sessions.session_id_for(&canonical_key)
+        } else {
+            0
+        };
         delete_terminal_filtered_session(
             sessions,
             current.bpf_maps.session_map.handle(),
@@ -101,66 +147,130 @@ now_ns: u64,) {
             worker_id,
         );
         if reverse_only {
-            // Idempotence (fold 4): this compensating release runs ONLY
-            // here — canonical resolved to the reverse entry, so the
-            // forward half was already gone BEFORE the pair teardown
-            // above and no forward half existed for it to release. A
-            // both-halves teardown never reaches this branch (canonical
-            // is the forward entry), so the persistent-inbound lease
-            // hold — released inside the untracked call below via the
-            // reconstructed forward decision's rewrite_dst — drops
-            // exactly once. The allocator's release_persistent_inbound
-            // also saturates at zero, so a raced duplicate cannot
-            // underflow the hold.
             let fwd_key = reverse_session_key(&canonical_key, decision.nat);
-            let fwd_nat = decision.nat.reverse(
-                canonical_key.src_ip,
-                canonical_key.dst_ip,
-                canonical_key.src_port,
-                canonical_key.dst_port,
-            );
-            // Restrict the reconstruction assert to the source-NAT
-            // shape it actually proves: the reverse decision carries a
-            // source rewrite (its rewrite_src is the DNAT'd/original
-            // source the un-reverse maps back). A valid reverse entry
-            // with NO source rewrite (plain / DNAT-only companion) has
-            // nothing to plug into rewrite_src, and asserting the pool
-            // tuple there would reject a legitimate session.
-            if decision.nat.rewrite_src.is_some() {
-                debug_assert_eq!(
-                    (fwd_nat.rewrite_src, fwd_nat.rewrite_src_port),
-                    (Some(canonical_key.dst_ip), Some(canonical_key.dst_port)),
-                    "reconstructed forward NAT must equal the forward \
-                     decision (pool tuple on the reverse entry's dst)"
-                );
+            // #20088: distinguish a split-RSS reverse-only worker (where the
+            // forward half is live in `shared_sessions` / on its owning worker)
+            // from a true reverse-only survivor (forward absent everywhere).
+            let shared_fwd_removal = if fwd_key != canonical_key {
+                remove_shared_session_if(
+                    shared_sessions,
+                    shared_nat_sessions,
+                    shared_forward_wire_sessions,
+                    shared_owner_rg_indexes,
+                    &fwd_key,
+                    |entry| {
+                        !entry.metadata.is_reverse
+                            && reverse_session_key(&fwd_key, entry.decision.nat) == canonical_key
+                            && (rev_session_id == 0
+                                || entry.session_id == 0
+                                || entry.session_id == rev_session_id)
+                    },
+                )
+            } else {
+                SharedRemoval::Absent
+            };
+            match shared_fwd_removal {
+                SharedRemoval::Removed(removed_fwd) => {
+                    // Forward half lived in shared state (split-RSS owner on a
+                    // sibling worker): release shared forward authority once,
+                    // drop BPF steering/conntrack for the forward key, emit the
+                    // single logical forward Close delta, and replicate deletion
+                    // to the owning sibling worker.
+                    crate::afxdp::shared_ops::release_removed_shared_forward_authority(
+                        forwarding,
+                        &removed_fwd,
+                        now_ns,
+                    );
+                    let del_res = delete_session_map_entry_for_removed_session_with_origin_and_id(
+                        current.bpf_maps.session_map.handle(),
+                        &fwd_key,
+                        removed_fwd.decision,
+                        &removed_fwd.metadata,
+                        removed_fwd.origin,
+                        current.bpf_maps.conntrack_v4_fd,
+                        current.bpf_maps.conntrack_v6_fd,
+                        removed_fwd.session_id,
+                    );
+                    if del_res == crate::afxdp::bpf_map::ConntrackDeleteResult::GateBusy {
+                        sessions.defer_conntrack_delete(crate::session::DeferredConntrackDelete {
+                            key: fwd_key.clone(),
+                            session_id: removed_fwd.session_id,
+                        });
+                    }
+                    sessions.emit_close_delta_with_snapshot(
+                        fwd_key.clone(),
+                        removed_fwd.decision,
+                        removed_fwd.metadata.clone(),
+                        removed_fwd.origin,
+                        false,
+                        removed_fwd.session_id,
+                        Default::default(),
+                    );
+                    if removed_fwd.session_id != 0 {
+                        let _ = replicate_session_delete_conditional(
+                            peer_worker_commands,
+                            worker_commands_by_id,
+                            forwarding,
+                            &fwd_key,
+                            removed_fwd.decision.nat,
+                            false,
+                            now_ns,
+                            removed_fwd.session_id,
+                            None,
+                            0,
+                        );
+                    } else {
+                        let _ = replicate_session_delete_repairing(
+                            peer_worker_commands,
+                            worker_commands_by_id,
+                            forwarding,
+                            &fwd_key,
+                            removed_fwd.decision.nat,
+                            false,
+                            now_ns,
+                        );
+                    }
+                }
+                SharedRemoval::Declined => {
+                    // A different/newer incarnation now owns `fwd_key` in
+                    // `shared_sessions`; never drop its shared state or NAT lease.
+                }
+                SharedRemoval::Absent => {
+                    // True reverse-only survivor (forward absent both locally
+                    // and in shared state): run compensating untracked release
+                    // with no synthetic Close.
+                    let fwd_nat = decision.nat.reverse(
+                        canonical_key.src_ip,
+                        canonical_key.dst_ip,
+                        canonical_key.src_port,
+                        canonical_key.dst_port,
+                    );
+                    if decision.nat.rewrite_src.is_some() {
+                        debug_assert_eq!(
+                            (fwd_nat.rewrite_src, fwd_nat.rewrite_src_port),
+                            (Some(canonical_key.dst_ip), Some(canonical_key.dst_port)),
+                            "reconstructed forward NAT must equal the forward \
+                             decision (pool tuple on the reverse entry's dst)"
+                        );
+                    }
+                    crate::nat::release_synced_source_nat_allocation_untracked(
+                        &forwarding.iface_nat_allocators,
+                        &forwarding.source_nat_rules,
+                        &fwd_key,
+                        fwd_nat,
+                        false,
+                        now_ns,
+                    );
+                    crate::nat64::release_nat64_allocation_for_worker(
+                        &forwarding.nat64,
+                        &fwd_key,
+                        fwd_nat,
+                        false,
+                        now_ns,
+                        worker_id,
+                    );
+                }
             }
-            // The reservation may have been taken untracked (the
-            // coordinator import path holds no worker bit — see
-            // release.rs's Untracked contract and delete_synced.rs's
-            // untracked-release precedent): the for-worker release
-            // would clear a bit nobody holds and leak the port, so the
-            // untracked twin frees it.
-            crate::nat::release_synced_source_nat_allocation_untracked(
-                &forwarding.iface_nat_allocators,
-                &forwarding.source_nat_rules,
-                &fwd_key,
-                fwd_nat,
-                false,
-                now_ns,
-            );
-            crate::nat64::release_nat64_allocation_for_worker(
-                &forwarding.nat64,
-                &fwd_key,
-                fwd_nat,
-                false,
-                now_ns,
-                worker_id,
-            );
-            // No synthetic Close: the forward half left silently (its
-            // own reap owns its close accounting), and the reverse
-            // half's close is suppressed by design. Manufacturing a
-            // forward Close here would double-report a flow the peer
-            // never saw close through this teardown.
         }
     } else {
         // No live entry on either half (already reaped this tick):
