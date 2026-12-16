@@ -24,12 +24,16 @@ import (
 // TestDenyConfigurationIsReachableThroughAStore_8597 is the cell the stale
 // comment said could not exist.
 //
-// It drives the store-reading wrapper `c.checkConfigRegex`, not the store-free
-// `checkConfigRegexWith` every other cell in this package uses — so it binds
-// the WIRING: ActiveConfig is read, the session's class is the one evaluated,
-// and the edit path comes from the store rather than from the caller.
+// It drives the live store-reading gate `c.checkConfigMutationGates19259` and
+// `c.dispatchConfig` (#20376), not the store-free `checkConfigRegexWith` every
+// other cell in this package uses — so it binds the WIRING: ActiveConfig is
+// read, the session's class is the one evaluated, and the edit path comes from
+// the store rather than from the caller.
 func TestDenyConfigurationIsReachableThroughAStore_8597(t *testing.T) {
 	store := denyClassStore7172(t)
+	if err := store.EnterConfigure(); err != nil {
+		t.Fatalf("EnterConfigure: %v", err)
+	}
 
 	// Non-vacuity, first: the committed config must actually carry the
 	// deny-configuration rule. If cut 6's retirement were ever reverted, the
@@ -54,18 +58,23 @@ func TestDenyConfigurationIsReachableThroughAStore_8597(t *testing.T) {
 
 	c := &CLI{store: store, userClass: "limited"}
 
-	// The denied mutation, refused through the store path.
-	if err := c.checkConfigRegex("set system host-name pwned"); err == nil {
+	// The denied mutation, refused through the live store gate and dispatchConfig.
+	if err := c.checkConfigMutationGates19259("set system host-name pwned"); err == nil {
 		t.Fatal("a `set system host-name` matching the committed class's " +
 			"deny-configuration was ALLOWED when the decision was reached through the " +
-			"store. Every existing cell for this gate calls checkConfigRegexWith " +
-			"directly, so nothing bound ActiveConfig -> class -> decision (#8597/K48)")
+			"store (#8597/K48, #20376)")
+	}
+	if err := c.dispatchConfig("set system host-name pwned"); err == nil {
+		t.Fatal("dispatchConfig allowed a denied `set system host-name` mutation (#8597, #20376)")
 	}
 
-	// And the over-reach half, through the same path: an unrelated mutation
+	// And the over-reach half, through the same live path: an unrelated mutation
 	// must still be permitted, or the gate denies everything for this class.
-	if err := c.checkConfigRegex("set system domain-name example.net"); err != nil {
-		t.Errorf("an unrelated mutation was refused through the store path: %v", err)
+	if err := c.checkConfigMutationGates19259("set system domain-name example.net"); err != nil {
+		t.Errorf("an unrelated mutation was refused through the live store gate: %v", err)
+	}
+	if err := c.dispatchConfig("set system domain-name example.net"); err != nil {
+		t.Errorf("dispatchConfig refused an unrelated mutation: %v", err)
 	}
 }
 
@@ -92,12 +101,13 @@ func TestStoreEditPathReachesTheConfigGate_8597(t *testing.T) {
 	}
 
 	c := &CLI{store: store, userClass: "limited"}
-	if err := c.checkConfigRegex("set host-name pwned"); err == nil {
-		t.Fatal("`edit system` + `set host-name pwned` was allowed. The typed remainder " +
+	if err := c.checkConfigMutationGates19259("set host-name pwned"); err == nil {
+		t.Fatal("`edit system` + `set host-name pwned` was allowed by live gate. The typed remainder " +
 			"does not match the deny on its own — only the RESOLVED path does — so the " +
-			"wrapper must take the edit path from the store. Navigating with `edit` is " +
-			"the ordinary way to work, which makes this the bypass an operator finds " +
-			"without trying (#8597/K48)")
+			"gate must take the edit path from the store (#8597/K48, #20376)")
+	}
+	if err := c.dispatchConfig("set host-name pwned"); err == nil {
+		t.Fatal("dispatchConfig allowed `edit system` + `set host-name pwned` (#8597, #20376)")
 	}
 }
 

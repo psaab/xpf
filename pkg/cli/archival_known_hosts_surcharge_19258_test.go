@@ -57,24 +57,24 @@ func TestCLIArchivalAndSSHKnownHostsFenced19258(t *testing.T) {
 		"deactivate security",
 	}
 	for _, line := range denied {
-		if err := c.checkConfigRegex(line); err == nil {
-			t.Errorf("CLI checkConfigRegex(%q) ALLOWED for [view configure] (#19258)", line)
+		if err := c.checkConfigMutationGates19259(line); err == nil {
+			t.Errorf("CLI checkConfigMutationGates19259(%q) ALLOWED for [view configure] (#19258, #20376)", line)
 		}
 	}
 
 	// Edit cursor under `edit system` and `edit security`.
 	store.SetEditPath([]string{"system"})
-	if err := c.checkConfigRegex("set archival configuration transfer-on-commit"); err == nil {
-		t.Error("CLI [edit system] set archival ALLOWED (#19258)")
+	if err := c.checkConfigMutationGates19259("set archival configuration transfer-on-commit"); err == nil {
+		t.Error("CLI [edit system] set archival ALLOWED (#19258, #20376)")
 	}
 	store.SetEditPath([]string{"security"})
-	if err := c.checkConfigRegex("set ssh-known-hosts host h ed25519-key AAAAC3NzaC1lZDI1NTE5AAAAITest"); err == nil {
-		t.Error("CLI [edit security] set ssh-known-hosts ALLOWED (#19258)")
+	if err := c.checkConfigMutationGates19259("set ssh-known-hosts host h ed25519-key AAAAC3NzaC1lZDI1NTE5AAAAITest"); err == nil {
+		t.Error("CLI [edit security] set ssh-known-hosts ALLOWED (#19258, #20376)")
 	}
 	store.SetEditPath(nil)
 
 	// Non-fenced sibling stays allowed.
-	if err := c.checkConfigRegex("set security zones security-zone trust description ok"); err != nil {
+	if err := c.checkConfigMutationGates19259("set security zones security-zone trust description ok"); err != nil {
 		t.Fatalf("CLI non-fenced security zones set refused: %v", err)
 	}
 
@@ -103,8 +103,8 @@ func TestCLIArchivalAndSSHKnownHostsFenced19258(t *testing.T) {
 	if err := store.SetFromInput("groups G system archival configuration transfer-on-commit"); err != nil {
 		t.Fatalf("seed group: %v", err)
 	}
-	if err := c.checkConfigRegexGroups14981("set apply-groups G"); err == nil {
-		t.Error("CLI set apply-groups targeting archival group ALLOWED (#19258)")
+	if err := c.checkConfigMutationGates19259("set apply-groups G"); err == nil {
+		t.Error("CLI set apply-groups targeting archival group ALLOWED (#19258, #20376)")
 	} else if !strings.Contains(err.Error(), "permission denied") || !strings.Contains(err.Error(), "19258") {
 		t.Errorf("CLI set apply-groups wrong error provenance: %v", err)
 	}
@@ -126,7 +126,7 @@ func TestCLIArchivalAndSSHKnownHostsFenced19258(t *testing.T) {
 	su := New(store, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	su.userClass = ClassRootDefault
 	for _, line := range denied {
-		if err := su.checkConfigRegex(line); err != nil {
+		if err := su.checkConfigMutationGates19259(line); err != nil {
 			t.Errorf("super-user refused %q: %v", line, err)
 		}
 	}

@@ -34,50 +34,11 @@ import (
 // ordinary way operators work. The gate therefore matches the RESOLVED path —
 // edit path plus typed remainder — and never the typed fragment.
 
-// checkConfigRegex enforces deny-configuration against a config-mode line.
-//
-// Mirrors checkCommandRegex's posture exactly, and deliberately so: fail closed
-// on a class whose regex does not compile, and scope every refusal to classes
-// that actually configured regexes so an unrestricted operator's typo still
-// gets its ordinary error rather than a permission denial.
-//
-// It does NOT canonicalize. Configuration paths are not abbreviated the way
-// operational commands are — the config grammar's prefix handling lives in the
-// store's parser, and a path is matched as written against a regex the operator
-// wrote against the same grammar. The edit-path resolution above is the
-// normalization this side needs.
-func (c *CLI) checkConfigRegex(line string) error {
-	class := c.UserClass()
-	if class == "" {
-		return nil
-	}
-	var cfg *config.Config
-	var editPath []string
-	if c.store != nil {
-		cfg = c.store.ActiveConfig()
-		editPath = c.store.GetEditPath()
-	}
-	if !config.IsConfigMutationLine19259(editPath, line) {
-		return nil
-	}
-	restricted, err := config.ConfigClassHasMutationRestriction19259(cfg, class)
-	if err != nil {
-		return err
-	}
-	if !restricted {
-		return nil
-	}
-	var candidate *config.ConfigTree
-	if c.store != nil {
-		// #16784: price subtree verbs against the pre-mutation candidate.
-		candidate = c.store.CandidateTree()
-	}
-	return checkConfigRegexWithCandidate(cfg, class, editPath, line, candidate)
-}
-
 // checkConfigMutationGates19259 runs both literal/subtree mutation authz and
 // expanded-tree mutation authz using a SINGLE CandidateTree() clone, and skips
 // cloning altogether on unrestricted classes or non-mutating lines (#19259).
+// It enforces deny-configuration / allow-configuration against resolved
+// edit-path + typed lines, failing closed on invalid regexes.
 func (c *CLI) checkConfigMutationGates19259(line string) error {
 	class := c.UserClass()
 	if class == "" {
@@ -162,44 +123,4 @@ func (c *CLI) checkExpandedConfigRegex14981() error {
 	}
 	cfg := c.store.ActiveConfig()
 	return config.AuthorizeExpandedCandidate(cfg, c.UserClass(), c.store.CandidateTree(), c.store.ActiveTree())
-}
-
-// checkConfigRegexGroups14981 runs the expanded adjudication when a
-// config-mode line touches groups/apply-groups, interfaces interface-range,
-// or a member interface in a candidate carrying groups/ranges (#14981, #19259).
-func (c *CLI) checkConfigRegexGroups14981(line string) error {
-	class := c.UserClass()
-	if c.store == nil || class == "" {
-		return nil
-	}
-	editPath := c.store.GetEditPath()
-	if !config.IsConfigMutationLine19259(editPath, line) {
-		return nil
-	}
-	cfg := c.store.ActiveConfig()
-	restricted, err := config.ConfigClassHasMutationRestriction19259(cfg, class)
-	if err != nil {
-		return err
-	}
-	if !restricted {
-		return nil
-	}
-	return config.AuthorizeConfigMutationExpanded(
-		cfg,
-		class,
-		editPath,
-		line,
-		c.store.CandidateTree(),
-	)
-}
-
-// configRegexesFrom resolves the `*-configuration` allow/deny pair in force for
-// class.
-//
-// #7172 cut 6 turned the ALLOW half on and moved the whole decision into
-// pkg/config, so this gate, the operational gate and the gRPC gate all read one
-// implementation. The deny-only scoping comment that used to live here is gone
-// with the scoping.
-func configRegexesFrom(cfg *config.Config, class string) (config.CompiledLoginRegexes, bool, error) {
-	return config.ConfigurationLoginRegexesFor(cfg, class)
 }

@@ -79,7 +79,10 @@ func TestCLISetApplyGroupsDenied14981(t *testing.T) {
 		t.Fatalf("seed group: %v", err)
 	}
 	c := &CLI{store: store, userClass: "limited"}
-	if err := c.checkConfigRegexGroups14981("set apply-groups G"); err == nil {
-		t.Fatal("CLI set apply-groups with a denied group body was ALLOWED (#14981)")
+	if err := c.checkConfigMutationGates19259("set apply-groups G"); err == nil {
+		t.Fatal("CLI live mutation gate allowed set apply-groups with a denied group body (#14981, #20376)")
+	}
+	if err := c.dispatchConfig("set apply-groups G"); err == nil {
+		t.Fatal("CLI dispatchConfig allowed set apply-groups with a denied group body (#14981, #20376)")
 	}
 }
