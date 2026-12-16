@@ -1062,19 +1062,14 @@ func validatePortMirroringIngressAliasStrict(cfg *Config) error {
 	return nil
 }
 
-// validatePortMirroringIngressInterfaceDefinedStrict (#19202) hard-rejects, at
-// commit / commit-check, a `forwarding-options port-mirroring instance <I>
+// validatePortMirroringIngressInterfaceDefinedStrict (#19202, #20233) hard-rejects,
+// at commit / commit-check, a `forwarding-options port-mirroring instance <I>
 // input ingress interface <if>` naming an interface or logical unit that is not
-// defined under `interfaces` (nor materialized as lo0 / an IPsec secure-tunnel
-// bind-interface / an interface-level tunnel's implicit unit 0). Without this
-// gate, typos and absorbed multi-leaf tokens committed cleanly and silently
-// dropped at runtime in the mirror snapshot builder.
-//
-// Declared-ness is judged through the shared declaredInterfaceIndex +
-// unresolvedInterfaceRef helpers so Junos (`ge-0/0/0.0`) and Linux
-// (`ge-0-0-0.0`) spellings, bare interfaces, logical/VLAN units, RETHs, and
-// legitimately dotted declared names all stay legal. Instances are walked in
-// sorted name order so the first-reported error is deterministic.
+// materialized in the dataplane interface snapshot (undeclared interface or
+// unit, loopback `lo0`/`lo0.0`, IRB `irb`/`irb.<n>`, unzoned bind-only `st*`,
+// or bare `st0` under dotted `bind-interface st0.0`). Shares
+// portMirroringRefDefined with the output gate (#19485) so ingress and output
+// stay 1:1 with buildMirrorConfigSnapshots's ifindex resolution.
 func validatePortMirroringIngressInterfaceDefinedStrict(cfg *Config) error {
 	if cfg == nil || cfg.ForwardingOptions.PortMirroring == nil {
 		return nil
@@ -1098,7 +1093,7 @@ func validatePortMirroringIngressInterfaceDefinedStrict(cfg *Config) error {
 			if input == "" {
 				continue
 			}
-			if ok, reason := portMirroringIngressRefDefined19202(cfg, declared, input); !ok {
+			if ok, reason := portMirroringRefDefined(cfg, declared, input, "ingress"); !ok {
 				return fmt.Errorf("forwarding-options port-mirroring instance %q: input ingress interface %q is not defined (%s); define it under `interfaces` in the same commit (#19202)",
 					name, input, reason)
 			}
@@ -1136,7 +1131,7 @@ func validatePortMirroringOutputInterfaceDefinedStrict(cfg *Config) error {
 		if inst == nil || inst.Output == "" {
 			continue
 		}
-		if ok, reason := portMirroringOutputRefDefined(cfg, declared, inst.Output); !ok {
+		if ok, reason := portMirroringRefDefined(cfg, declared, inst.Output, "output"); !ok {
 			return fmt.Errorf("forwarding-options port-mirroring instance %q: output interface %q is not defined (%s); define it under `interfaces` in the same commit (#19485)",
 				name, inst.Output, reason)
 		}
@@ -1144,27 +1139,28 @@ func validatePortMirroringOutputInterfaceDefinedStrict(cfg *Config) error {
 	return nil
 }
 
-// portMirroringOutputRefDefined (#19485) reports whether `ref` names an
+// portMirroringRefDefined (#19485, #20233) reports whether `ref` names an
 // interface or logical unit that buildInterfaceSnapshotsFrom +
-// buildMirrorConfigSnapshots can resolve to a live kernel ifindex:
+// buildMirrorConfigSnapshots can resolve to a live kernel ifindex for either
+// port-mirroring ingress or output:
 //   - rejects loopback (`lo0`/`lo0.0`/`lo`) and IRB (`irb`/`irb.<n>`), which
 //     snapshotLinuxName does not materialize as mirror-capable kernel netdevs;
-//   - rejects unitless tunnel implicit `.0` (`gr-0/0/0.0` without authored
-//     `unit 0`), since buildInterfaceSnapshotsFrom emits only the bare row;
+//   - admits unitless interface-level tunnel implicit `.0` ONLY when the
+//     tunnel carries a source or WireGuard mode (#19339);
 //   - admits stanza-less bind-interface-only secure tunnels (`st0.0`/`st0`)
 //     ONLY when authored in a non-quarantined security zone and matching the
 //     synthesized row's Name or LinuxName (#7949 / #13100).
-func portMirroringOutputRefDefined(cfg *Config, declared map[string]*InterfaceConfig, ref string) (bool, string) {
+func portMirroringRefDefined(cfg *Config, declared map[string]*InterfaceConfig, ref, role string) (bool, string) {
 	s := splitInterfaceRefWithDeclared(func(n string) bool {
 		_, ok := declared[n]
 		return ok
 	}, ref)
 	base := s.Base
 	if IsLoopbackIfName(base) || base == "lo" {
-		return false, "loopback interface is not a valid port-mirroring output interface"
+		return false, "loopback interface is not a valid port-mirroring " + role + " interface"
 	}
 	if base == "irb" {
-		return false, "IRB interface is not materialized as a kernel netdev for port-mirroring output"
+		return false, "IRB interface is not materialized as a kernel netdev for port-mirroring " + role
 	}
 	reason := unresolvedInterfaceRef(declared, ref)
 	if reason == "" {
@@ -1218,35 +1214,6 @@ func portMirroringZonedBindOnlySecureTunnel(cfg *Config, ref string, s Interface
 		}
 	}
 	return false
-}
-
-func portMirroringIngressRefDefined19202(cfg *Config, declared map[string]*InterfaceConfig, ref string) (bool, string) {
-	reason := unresolvedInterfaceRef(declared, ref)
-	if reason == "" {
-		return true, ""
-	}
-	if ref == "lo0" || ref == "lo0.0" {
-		return true, ""
-	}
-	if _, bound := cfg.SecureTunnelNetdevForRef(ref); bound {
-		return true, ""
-	}
-	s := splitInterfaceRefWithDeclared(func(n string) bool {
-		_, ok := declared[n]
-		return ok
-	}, ref)
-	if !s.HasUnit {
-		if _, unitZeroBound := cfg.SecureTunnelNetdevForRef(ref + ".0"); unitZeroBound {
-			return true, ""
-		}
-		return false, reason
-	}
-	if unitNum, _, err := CanonicalLogicalUnit(s.UnitTok); err == nil && unitNum == 0 {
-		if ifc := declared[s.Base]; ifc != nil && ifc.Tunnel != nil && !ifc.AuthoredUnits {
-			return true, ""
-		}
-	}
-	return false, reason
 }
 
 // validateSamplingSourceAddressesStrict rejects source-address values that

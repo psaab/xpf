@@ -512,7 +512,6 @@ func TestPortMirroringIngressUndefinedRefRejected19202(t *testing.T) {
 		{"junos_unit", "ge-0/0/0.0"},
 		{"linux_dash_unit", "ge-0-0-0.0"},
 		{"bare_interface", "ge-0/0/0"},
-		{"materialized_lo0", "lo0.0"},
 	}
 	for _, tc := range twins {
 		t.Run("defined_twin_"+tc.name, func(t *testing.T) {
