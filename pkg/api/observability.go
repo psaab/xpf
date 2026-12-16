@@ -310,6 +310,9 @@ func streamCapturePackets(
 
 	var written uint64
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		drained, err := obs.CaptureDrain(sessionID, 256)
 		if err != nil {
 			return

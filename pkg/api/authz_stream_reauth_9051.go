@@ -1,7 +1,9 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"log/slog"
 	"net/http"
 	"time"
@@ -109,6 +111,98 @@ func (s *Server) watchReadAuthorization(r *http.Request, required config.LoginCl
 		case <-t.C:
 			slog.Warn("api: read re-auth watcher did not exit within its bound after the request ended",
 				"method", r.Method, "path", r.URL.Path, "bound", readWatcherExitBound18994)
+		}
+	}
+	return r.WithContext(ctx), stop
+}
+
+// restStreamingMutationRoutes lists mutating routes whose handlers hold the
+// connection open streaming data after pass-2 authorization (#20050). Ordinary
+// synchronous mutations (including config commits) are excluded so they are not
+// re-priced while mutating state.
+var restStreamingMutationRoutes = map[string]bool{
+	"POST /api/v1/capture": true,
+}
+
+// snapshotBufferedBody copies the already-buffered request body so a
+// background re-authorization watcher can re-evaluate command-argument regexes
+// without racing with the handler consuming r.Body (#20050).
+func snapshotBufferedBody(r *http.Request) []byte {
+	if r == nil || r.Body == nil || r.Body == http.NoBody {
+		return nil
+	}
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		return raw
+	}
+	r.Body = io.NopCloser(bytes.NewReader(raw))
+	return raw
+}
+
+// watchMutationAuthorization mirrors watchReadAuthorization for streaming
+// mutating endpoints such as POST /api/v1/capture (#20050). It retains an
+// immutable copy of the already-buffered request body and periodically
+// re-evaluates the live config, credential, passwd identity, coarse permission,
+// and operational command regexes, cancelling the request context on any
+// revocation so the handler stops streaming and disarms the capture session.
+func (s *Server) watchMutationAuthorization(
+	r *http.Request,
+	ri *requestIdentity,
+	required config.LoginClassPermission,
+) (*http.Request, func()) {
+	rawBody := snapshotBufferedBody(r)
+	ctx, cancel := context.WithCancel(r.Context())
+	done := make(chan struct{})
+	interval := readReauthInterval9051
+	watcherExited := make(chan struct{})
+	baseProbe := r.Clone(ctx)
+	go func() {
+		defer close(watcherExited)
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				probe := baseProbe.Clone(ctx)
+				if len(rawBody) > 0 {
+					probe.Body = io.NopCloser(bytes.NewReader(rawBody))
+					probe.ContentLength = int64(len(rawBody))
+				} else {
+					probe.Body = http.NoBody
+					probe.ContentLength = 0
+				}
+				cfg, p := s.reauthorizeInputs(probe, ri)
+				err := authz.Authorize(cfg, p, required)
+				if err == nil {
+					err = s.authorizeRESTCommand(probe, cfg, p)
+				}
+				if err != nil {
+					slog.Warn("api: terminating a streaming mutation whose principal is no "+
+						"longer authorized (#20050)",
+						"method", baseProbe.Method, "path", baseProbe.URL.Path,
+						"principal", p.String(),
+						"required", authz.PermissionName(required), "err", err)
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	stop := func() {
+		close(done)
+		cancel()
+		t := time.NewTimer(readWatcherExitBound18994)
+		defer t.Stop()
+		select {
+		case <-watcherExited:
+		case <-t.C:
+			slog.Warn("api: mutation re-auth watcher did not exit within its bound after the request ended",
+				"method", baseProbe.Method, "path", baseProbe.URL.Path, "bound", readWatcherExitBound18994)
 		}
 	}
 	return r.WithContext(ctx), stop

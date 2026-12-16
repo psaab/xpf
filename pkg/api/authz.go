@@ -1477,6 +1477,11 @@ func (s *Server) mutationAuthzGuard(next http.Handler) http.Handler {
 				"principal", p.String(), "required", authz.PermissionName(required))
 		}
 		r = r.WithContext(context.WithValue(r.Context(), authorizedMutationPrincipalKey{}, p))
+		if restStreamingMutationRoutes[route] {
+			var stop func()
+			r, stop = s.watchMutationAuthorization(r, ri, required)
+			defer stop()
+		}
 		next.ServeHTTP(w, r)
 	})
 }
