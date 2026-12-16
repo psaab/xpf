@@ -30,6 +30,7 @@ ha_smoke_iperf_verdicts() {
 
 	work_dir=$(mktemp -d "${TMPDIR:-/var/worktrees/.cache/tmpdir}/ha-smoke-iperf.XXXXXX") || {
 		printf 'FAIL iperf3 throughput: cannot create temporary metrics directory\n'
+		printf 'FAIL iperf3 interval collapse: cannot create temporary metrics directory\n'
 		printf 'FAIL iperf3 completion: cannot create temporary metrics directory\n'
 		printf 'FAIL iperf3 intervals: cannot create temporary metrics directory\n'
 		printf 'FAIL iperf3 transition 1 streams: cannot create temporary metrics directory\n'
@@ -77,6 +78,13 @@ ha_smoke_iperf_verdicts() {
 			printf 'FAIL iperf3 whole-run per-stream zero intervals (%s, limit %s via HA_SMOKE_MAX_STREAM_ZERO_INTERVALS; %s affected stream(s); %s total): %s\n' \
 				"$stream_zero_intervals_outside_events_total" "$stream_zero_budget" "$zero_streams_outside_events_total" "$stream_zero_intervals_total" "$reason"
 		fi
+		# #20256: judge collapse_detected identically to test-failover.sh so a
+		# post-transition sustained tail collapse cannot pass all three sibling smokes.
+		if [[ "$collapse_detected" == true ]]; then
+			printf 'FAIL iperf3 interval collapse detected: %s\n' "${collapse_reason:-collapse_detected=true}"
+		else
+			printf 'PASS iperf3 interval collapse not detected\n'
+		fi
 		if [[ "$completed" == true ]]; then
 			printf 'PASS iperf3 completed successfully\n'
 		elif awk -v observed="$observed_end_sec" -v duration="$duration" -v avg="$avg_gbps" -v min="$min_gbps" \
@@ -99,6 +107,7 @@ ha_smoke_iperf_verdicts() {
 		fi
 		[[ -n "$reason" ]] || reason="JSON-stream metrics were unavailable or invalid"
 		printf 'FAIL iperf3 throughput: JSON metrics unavailable: %s\n' "$reason"
+		printf 'FAIL iperf3 interval collapse: JSON metrics unavailable: %s\n' "$reason"
 		printf 'FAIL iperf3 completion: JSON metrics unavailable: %s\n' "$reason"
 		printf 'FAIL iperf3 client interrupt: JSON metrics unavailable: %s\n' "$reason"
 	fi
