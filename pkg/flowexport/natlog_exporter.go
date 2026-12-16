@@ -2,12 +2,18 @@ package flowexport
 
 import (
 	"context"
+	"log/slog"
 	"net"
 	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
+)
+
+const (
+	defaultNATLogDialRetryBase = 1 * time.Second
+	defaultNATLogDialRetryMax  = 30 * time.Second
 )
 
 // NATAttributionExporter asynchronously exports RFC 8158 CGNAT block lifecycle
@@ -22,8 +28,18 @@ type NATAttributionExporter struct {
 	syslogAddrs  []string
 	ipfixConns   []net.Conn
 	syslogConns  []net.Conn
+	ipfixByAddr  map[string]net.Conn
+	syslogByAddr map[string]net.Conn
 	syslogHook   func(string)
 	dialGen      uint64
+	dialInFlight bool
+	closed       bool
+	nextRetryAt  time.Time
+	retryBackoff time.Duration
+	retryBase    time.Duration
+	retryMax     time.Duration
+	dialFn       func(network, address string, timeout time.Duration) (net.Conn, error)
+	nowFn        func() time.Time
 	lastTemplate time.Time
 	seq          atomic.Uint32
 
@@ -35,6 +51,7 @@ type NATAttributionExporter struct {
 	sentSyslog atomic.Uint64
 	dropped    atomic.Uint64
 	sendFailed atomic.Uint64
+	dialFailed atomic.Uint64
 }
 
 // NATAttributionStats snapshots exporter counters for Prometheus / CLI.
@@ -43,6 +60,7 @@ type NATAttributionStats struct {
 	SentSyslog uint64
 	Dropped    uint64
 	SendFailed uint64
+	DialFailed uint64
 }
 
 // NewNATAttributionExporter creates a bounded non-blocking RFC 8158 exporter.
@@ -54,10 +72,103 @@ func NewNATAttributionExporter(hostname string, obsDomainID uint32, queueSize in
 		queueSize = 4096
 	}
 	return &NATAttributionExporter{
-		hostname:    hostname,
-		obsDomainID: obsDomainID,
-		eventsCh:    make(chan NATAttributionEvent, queueSize),
-		doneCh:      make(chan struct{}),
+		hostname:     hostname,
+		obsDomainID:  obsDomainID,
+		ipfixByAddr:  make(map[string]net.Conn),
+		syslogByAddr: make(map[string]net.Conn),
+		retryBase:    defaultNATLogDialRetryBase,
+		retryMax:     defaultNATLogDialRetryMax,
+		eventsCh:     make(chan NATAttributionEvent, queueSize),
+		doneCh:       make(chan struct{}),
+	}
+}
+
+func (e *NATAttributionExporter) now() time.Time {
+	if e.nowFn != nil {
+		return e.nowFn()
+	}
+	return time.Now()
+}
+
+func (e *NATAttributionExporter) dial(network, address string, timeout time.Duration) (net.Conn, error) {
+	e.mu.RLock()
+	fn := e.dialFn
+	e.mu.RUnlock()
+	if fn != nil {
+		return fn(network, address, timeout)
+	}
+	return net.DialTimeout(network, address, timeout)
+}
+
+func (e *NATAttributionExporter) retryBoundsLocked() (time.Duration, time.Duration) {
+	base := e.retryBase
+	if base <= 0 {
+		base = defaultNATLogDialRetryBase
+	}
+	maxD := e.retryMax
+	if maxD < base {
+		maxD = defaultNATLogDialRetryMax
+		if maxD < base {
+			maxD = base
+		}
+	}
+	return base, maxD
+}
+
+func (e *NATAttributionExporter) missingCollectorsLocked() (missingIPFIX, missingSyslog []string) {
+	for _, addr := range e.ipfixAddrs {
+		if e.ipfixByAddr[addr] == nil {
+			missingIPFIX = append(missingIPFIX, addr)
+		}
+	}
+	for _, addr := range e.syslogAddrs {
+		if e.syslogByAddr[addr] == nil {
+			missingSyslog = append(missingSyslog, addr)
+		}
+	}
+	return missingIPFIX, missingSyslog
+}
+
+func (e *NATAttributionExporter) rebuildConnSlicesLocked() {
+	if len(e.ipfixByAddr) == 0 {
+		e.ipfixConns = nil
+	} else {
+		conns := make([]net.Conn, 0, len(e.ipfixByAddr))
+		for _, addr := range e.ipfixAddrs {
+			if c := e.ipfixByAddr[addr]; c != nil {
+				conns = append(conns, c)
+			}
+		}
+		e.ipfixConns = conns
+	}
+	if len(e.syslogByAddr) == 0 {
+		e.syslogConns = nil
+	} else {
+		conns := make([]net.Conn, 0, len(e.syslogByAddr))
+		for _, addr := range e.syslogAddrs {
+			if c := e.syslogByAddr[addr]; c != nil {
+				conns = append(conns, c)
+			}
+		}
+		e.syslogConns = conns
+	}
+}
+
+func pruneRemovedConnsLocked(conns map[string]net.Conn, keep []string) {
+	if len(conns) == 0 {
+		return
+	}
+	keepSet := make(map[string]struct{}, len(keep))
+	for _, a := range keep {
+		keepSet[a] = struct{}{}
+	}
+	for addr, c := range conns {
+		if _, ok := keepSet[addr]; !ok {
+			if c != nil {
+				_ = c.Close()
+			}
+			delete(conns, addr)
+		}
 	}
 }
 
@@ -97,29 +208,57 @@ func normalizeCollectorList(addrs []string) []string {
 
 // SetCollectors updates IPFIX and syslog UDP targets. Diffs target sets before
 // closing/re-dialing and performs UDP socket setup asynchronously so unrelated
-// config commits never re-dial or stall (Seat 2 #13).
+// config commits never re-dial or stall (Seat 2 #13). When the normalized lists
+// are unchanged but one or more configured collectors still lack a live socket
+// after a prior dial failure, it retries dialing the missing targets (#20170).
 func (e *NATAttributionExporter) SetCollectors(ipfixAddrs, syslogAddrs []string) {
 	normIPFIX := normalizeCollectorList(ipfixAddrs)
 	normSyslog := normalizeCollectorList(syslogAddrs)
 
 	e.mu.Lock()
-	if slices.Equal(e.ipfixAddrs, normIPFIX) && slices.Equal(e.syslogAddrs, normSyslog) {
+	if e.closed {
 		e.mu.Unlock()
+		return
+	}
+	if slices.Equal(e.ipfixAddrs, normIPFIX) && slices.Equal(e.syslogAddrs, normSyslog) {
+		missingIPFIX, missingSyslog := e.missingCollectorsLocked()
+		if (len(missingIPFIX) == 0 && len(missingSyslog) == 0) || e.dialInFlight {
+			e.mu.Unlock()
+			return
+		}
+		e.nextRetryAt = time.Time{}
+		e.dialInFlight = true
+		gen := e.dialGen
+		e.mu.Unlock()
+		go e.dialMissingCollectors(gen, missingIPFIX, missingSyslog)
 		return
 	}
 	e.ipfixAddrs = normIPFIX
 	e.syslogAddrs = normSyslog
 	e.dialGen++
 	gen := e.dialGen
+	e.retryBackoff = 0
+	e.nextRetryAt = time.Time{}
 	if len(normIPFIX) == 0 && len(normSyslog) == 0 {
+		e.dialInFlight = false
 		e.closeConnsLocked()
 		e.mu.Unlock()
 		return
 	}
+	pruneRemovedConnsLocked(e.ipfixByAddr, normIPFIX)
+	pruneRemovedConnsLocked(e.syslogByAddr, normSyslog)
+	e.rebuildConnSlicesLocked()
+	missingIPFIX, missingSyslog := e.missingCollectorsLocked()
+	if len(missingIPFIX) == 0 && len(missingSyslog) == 0 {
+		e.dialInFlight = false
+		e.mu.Unlock()
+		return
+	}
+	e.dialInFlight = true
 	e.mu.Unlock()
 
 	// Dial UDP sockets asynchronously so callers never stall on DNS/network.
-	go e.dialCollectorsAsync(gen, normIPFIX, normSyslog)
+	go e.dialMissingCollectors(gen, missingIPFIX, missingSyslog)
 }
 
 // SetCollectorsSync synchronously updates UDP collectors (useful for unit tests
@@ -129,45 +268,122 @@ func (e *NATAttributionExporter) SetCollectorsSync(ipfixAddrs, syslogAddrs []str
 	normSyslog := normalizeCollectorList(syslogAddrs)
 
 	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return
+	}
 	e.ipfixAddrs = normIPFIX
 	e.syslogAddrs = normSyslog
 	e.dialGen++
 	gen := e.dialGen
+	e.retryBackoff = 0
+	e.nextRetryAt = time.Time{}
+	e.closeConnsLocked()
+	e.dialInFlight = true
 	e.mu.Unlock()
 
-	e.dialCollectorsAsync(gen, normIPFIX, normSyslog)
+	e.dialMissingCollectors(gen, normIPFIX, normSyslog)
 }
 
-func (e *NATAttributionExporter) dialCollectorsAsync(gen uint64, ipfixAddrs, syslogAddrs []string) {
-	var newIPFIX, newSyslog []net.Conn
+func (e *NATAttributionExporter) dialMissingCollectors(gen uint64, ipfixAddrs, syslogAddrs []string) {
+	dialedIPFIX := make(map[string]net.Conn, len(ipfixAddrs))
+	dialedSyslog := make(map[string]net.Conn, len(syslogAddrs))
+	anyFailed := false
 	for _, addr := range ipfixAddrs {
-		c, err := net.DialTimeout("udp", addr, 2*time.Second)
-		if err == nil {
-			newIPFIX = append(newIPFIX, c)
+		c, err := e.dial("udp", addr, 2*time.Second)
+		if err != nil {
+			anyFailed = true
+			count := e.dialFailed.Add(1)
+			slog.Warn("flowexport: NAT attribution collector dial failed",
+				"protocol", "ipfix", "addr", addr, "err", err, "dial_failed", count)
+			continue
 		}
+		dialedIPFIX[addr] = c
 	}
 	for _, addr := range syslogAddrs {
-		c, err := net.DialTimeout("udp", addr, 2*time.Second)
-		if err == nil {
-			newSyslog = append(newSyslog, c)
+		c, err := e.dial("udp", addr, 2*time.Second)
+		if err != nil {
+			anyFailed = true
+			count := e.dialFailed.Add(1)
+			slog.Warn("flowexport: NAT attribution collector dial failed",
+				"protocol", "syslog", "addr", addr, "err", err, "dial_failed", count)
+			continue
 		}
+		dialedSyslog[addr] = c
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.dialGen != gen {
-		// Superseded by a newer SetCollectors call; close freshly dialed sockets.
-		for _, c := range newIPFIX {
+	if e.dialGen != gen || e.closed {
+		// Superseded by a newer SetCollectors/Close call; close freshly dialed sockets.
+		for _, c := range dialedIPFIX {
 			_ = c.Close()
 		}
-		for _, c := range newSyslog {
+		for _, c := range dialedSyslog {
 			_ = c.Close()
 		}
 		return
 	}
-	e.closeConnsLocked()
-	e.ipfixConns = newIPFIX
-	e.syslogConns = newSyslog
-	e.lastTemplate = time.Time{}
+	e.dialInFlight = false
+	if e.ipfixByAddr == nil {
+		e.ipfixByAddr = make(map[string]net.Conn, len(dialedIPFIX))
+	}
+	if e.syslogByAddr == nil {
+		e.syslogByAddr = make(map[string]net.Conn, len(dialedSyslog))
+	}
+	for addr, c := range dialedIPFIX {
+		if prev := e.ipfixByAddr[addr]; prev != nil {
+			_ = prev.Close()
+		}
+		e.ipfixByAddr[addr] = c
+	}
+	for addr, c := range dialedSyslog {
+		if prev := e.syslogByAddr[addr]; prev != nil {
+			_ = prev.Close()
+		}
+		e.syslogByAddr[addr] = c
+	}
+	e.rebuildConnSlicesLocked()
+	if len(dialedIPFIX) > 0 {
+		e.lastTemplate = time.Time{}
+	}
+	missingIPFIX, missingSyslog := e.missingCollectorsLocked()
+	if anyFailed || len(missingIPFIX) > 0 || len(missingSyslog) > 0 {
+		base, maxD := e.retryBoundsLocked()
+		if e.retryBackoff <= 0 {
+			e.retryBackoff = base
+		} else {
+			e.retryBackoff *= 2
+			if e.retryBackoff > maxD {
+				e.retryBackoff = maxD
+			}
+		}
+		e.nextRetryAt = e.now().Add(e.retryBackoff)
+	} else {
+		e.retryBackoff = 0
+		e.nextRetryAt = time.Time{}
+	}
+}
+
+func (e *NATAttributionExporter) maybeScheduleRedial() {
+	e.mu.Lock()
+	if e.closed || e.dialInFlight {
+		e.mu.Unlock()
+		return
+	}
+	missingIPFIX, missingSyslog := e.missingCollectorsLocked()
+	if len(missingIPFIX) == 0 && len(missingSyslog) == 0 {
+		e.mu.Unlock()
+		return
+	}
+	if !e.nextRetryAt.IsZero() && e.now().Before(e.nextRetryAt) {
+		e.mu.Unlock()
+		return
+	}
+	e.dialInFlight = true
+	gen := e.dialGen
+	e.mu.Unlock()
+
+	go e.dialMissingCollectors(gen, missingIPFIX, missingSyslog)
 }
 
 // HasCollectors reports whether any IPFIX or syslog collector is configured.
@@ -181,11 +397,17 @@ func (e *NATAttributionExporter) HasCollectors() bool {
 }
 
 func (e *NATAttributionExporter) closeConnsLocked() {
-	for _, c := range e.ipfixConns {
-		_ = c.Close()
+	for addr, c := range e.ipfixByAddr {
+		if c != nil {
+			_ = c.Close()
+		}
+		delete(e.ipfixByAddr, addr)
 	}
-	for _, c := range e.syslogConns {
-		_ = c.Close()
+	for addr, c := range e.syslogByAddr {
+		if c != nil {
+			_ = c.Close()
+		}
+		delete(e.syslogByAddr, addr)
 	}
 	e.ipfixConns = nil
 	e.syslogConns = nil
@@ -243,6 +465,7 @@ func (e *NATAttributionExporter) Run(ctx context.Context) {
 				flush()
 			}
 		case <-ticker.C:
+			e.maybeScheduleRedial()
 			flush()
 		}
 	}
@@ -255,7 +478,9 @@ func (e *NATAttributionExporter) Close() {
 		return
 	}
 	e.mu.Lock()
+	e.closed = true
 	e.dialGen++
+	e.dialInFlight = false
 	e.closeConnsLocked()
 	e.mu.Unlock()
 }
@@ -266,12 +491,14 @@ func (e *NATAttributionExporter) FlushBatch(events []NATAttributionEvent) (int, 
 	if len(events) == 0 {
 		return 0, 0
 	}
-	now := time.Now().UTC()
+	now := e.now().UTC()
 	e.mu.Lock()
 	hostname := e.hostname
 	obsDomain := e.obsDomainID
 	ipfixConns := append([]net.Conn(nil), e.ipfixConns...)
 	syslogConns := append([]net.Conn(nil), e.syslogConns...)
+	missingIPFIX := len(e.ipfixAddrs) - len(ipfixConns)
+	missingSyslog := len(e.syslogAddrs) - len(syslogConns)
 	hook := e.syslogHook
 	needTemplates := len(ipfixConns) > 0 && (e.lastTemplate.IsZero() || now.Sub(e.lastTemplate) >= 60*time.Second)
 	if needTemplates {
@@ -285,6 +512,10 @@ func (e *NATAttributionExporter) FlushBatch(events []NATAttributionEvent) (int, 
 		e.seq.Add(uint32(len(events)))
 	}
 	e.mu.Unlock()
+
+	if missingIPFIX > 0 || missingSyslog > 0 {
+		e.maybeScheduleRedial()
+	}
 
 	ipfixSent := 0
 	if len(ipfixConns) > 0 {
@@ -307,6 +538,15 @@ func (e *NATAttributionExporter) FlushBatch(events []NATAttributionEvent) (int, 
 				}
 			}
 		}
+		if missingIPFIX > 0 {
+			nPkts := len(pkts)
+			if nPkts == 0 {
+				nPkts = len(events)
+			}
+			e.sendFailed.Add(uint64(missingIPFIX * nPkts))
+		}
+	} else if missingIPFIX > 0 {
+		e.sendFailed.Add(uint64(missingIPFIX * len(events)))
 	}
 
 	syslogSent := 0
@@ -326,6 +566,9 @@ func (e *NATAttributionExporter) FlushBatch(events []NATAttributionEvent) (int, 
 			}
 		}
 	}
+	if missingSyslog > 0 {
+		e.sendFailed.Add(uint64(missingSyslog * len(events)))
+	}
 	return ipfixSent, syslogSent
 }
 
@@ -339,5 +582,6 @@ func (e *NATAttributionExporter) Stats() NATAttributionStats {
 		SentSyslog: e.sentSyslog.Load(),
 		Dropped:    e.dropped.Load(),
 		SendFailed: e.sendFailed.Load(),
+		DialFailed: e.dialFailed.Load(),
 	}
 }
