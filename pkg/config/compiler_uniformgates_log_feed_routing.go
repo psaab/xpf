@@ -431,6 +431,21 @@ func runUniformGatesLogFeedRouting(tree *ConfigTree, cfg *Config, opts compileOp
 		}
 	}
 
+	// #20113: pairwise and cross-family collisions between generated BGP
+	// composed chains and direction-aware BGP import aliases in final
+	// rendered name space (e.g. [A B] vs [A-B] both deriving
+	// A-B-xpf-bgp-in-xpf-chain). Strict rejects at commit/commit-check;
+	// tolerant load downgrades to a warning (#1960), where pkg/frr's
+	// pre-write render belts remain the fail-closed backstop.
+	if err := validateBGPGeneratedChainCollisionStrict20113(cfg); err != nil {
+		if opts.lenientPolicyReservedChainName {
+			cfg.Warnings = append(cfg.Warnings,
+				fmt.Sprintf("colliding generated BGP route-map chain (downgraded to warning on tolerant path): %v", err))
+		} else {
+			return err
+		}
+	}
+
 	// #16866 gate5 R1: reserved RIP-gate prefix-list namespace.
 	// pkg/frr generates `xpf-rip-<inst>-grp-<n>[-v6]` gates into
 	// FRR's flat prefix-list namespace; an operator prefix-list

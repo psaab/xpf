@@ -96,6 +96,11 @@ var degradedRetryDelays = []time.Duration{
 // to distinguish degraded from hard failure. (#1880)
 var ErrFRRReloadDegraded = errors.New("frr reload degraded: additive vtysh -f fallback applied, stale-config removal deferred")
 
+// ErrFRRRenderRefused marks a deterministic pre-write render-belt refusal
+// (such as a route-map or prefix-list namespace collision) where no FRR
+// config was written and no degraded retry was armed (#20113).
+var ErrFRRRenderRefused = errors.New("frr render refused before write")
+
 // Manager handles FRR config generation and state queries.
 type Manager struct {
 	frrConf string
@@ -736,128 +741,136 @@ func (m *Manager) applyFull(fc *FullConfig, current func() bool) error {
 		return nil
 	}
 	if err := checkBGPDuplicates(fc.BGP); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrFRRRenderRefused, err)
 	}
 	for _, inst := range fc.Instances {
 		if err := checkBGPDuplicates(inst.BGP); err != nil {
-			return fmt.Errorf("routing instance %q: %w", inst.Name, err)
+			return fmt.Errorf("%w: routing instance %q: %w", ErrFRRRenderRefused, inst.Name, err)
 		}
 	}
 
-	// #12065 render-side belt: each source protocol gets a derived route-map
-	// name ending in the reserved suffix. Refuse tolerant-load collisions with
-	// an operator policy-statement before FRR can merge their sequences.
-	if fc.PolicyOptions != nil {
-		// #10129: run the narrowed-alias collision belt on every render path.
-		// Tolerant load, peer-sync, and rollback must fail closed rather than
-		// let FRR merge an alias with an operator or generated route-map.
-		if err := narrowedAliasCollision10129(fc); err != nil {
-			return err
-		}
-		if err := redistChainMapCollision15156(fc); err != nil {
-			return err
-		}
-		if err := redistProtocolMapCollision(fc.PolicyOptions); err != nil {
-			return err
-		}
-		if err := redistVariantMapCollision16864(fc); err != nil {
-			return err
-		}
-		// #15158: the cluster bare-redistribute guard map shares FRR's
-		// flat route-map namespace; an operator policy-statement with
-		// that exact name would fuse with it on a tolerant load.
-		if fc.ClusterMode {
-			if _, ok := fc.PolicyOptions.PolicyStatements[clusterNull0DenyRouteMap15158]; ok {
-				return fmt.Errorf("policy-statement %q collides with the generated cluster Null0 guard route-map; FRR merges same-named route-maps — refusing to render", clusterNull0DenyRouteMap15158)
-			}
-			for name := range fc.PolicyOptions.PolicyStatements {
-				if frrName(name) == clusterNull0DenyRouteMap15158 && name != clusterNull0DenyRouteMap15158 {
-					return fmt.Errorf("policy-statement %q renders as %q, colliding with the generated cluster Null0 guard route-map; FRR merges same-named route-maps — refusing to render", name, clusterNull0DenyRouteMap15158)
-				}
-			}
-		}
-		// expanded node-fitting set; guard those names too.
-		referencedNodes := redistReferencedNodes14380(fc)
-		for _, nodes := range referencedNodes {
-			for _, nd := range nodes {
-				if err := redistProtocolMapCollisionForNodes(fc.PolicyOptions, nd[0], nd[1]); err != nil {
-					return err
-				}
-			}
-		}
-		if err := qualifiedNextHopMetricCollision11447(fc.PolicyOptions, buildQNHMetricSet11447(fc, fc.PolicyOptions), referencedNodes); err != nil {
-			return err
-		}
-		// #5277 render-side belt: refuse to render when a composed BGP
-		// policy-chain route-map name collides with an operator policy-statement
-		// or another chain (FRR merges same-named route-maps → silent filter
-		// change). Fail the whole apply CLOSED on the tolerant load / peer-sync
-		// / rollback path, matching the redistProtocolMapCollision posture above.
-		if err := bgpComposedChainCollision(fc); err != nil {
-			return err
-		}
-		// #19329 render-side belt: refuse to render when a direction-aware BGP
-		// import route-map alias collides with an operator policy-statement,
-		// reserved generated map, distinct import chain, composed chain, or
-		// narrowed alias in final frrName space.
-		if err := bgpImportAliasCollision19329(fc); err != nil {
-			return err
-		}
-		// #12068 render-side belt: refuse to render when an operator
-		// prefix-list name intrudes on the reserved inline route-filter
-		// prefix-list namespace (`-xpf-inline-`). FRR merges same-named
-		// prefix-lists → a silent routing-policy widen/narrow, so fail the
-		// whole apply CLOSED (FRR keeps its last-good config).
-		if err := inlinePrefixListNameCollision(fc.PolicyOptions); err != nil {
-			return err
-		}
-		// #16866 gate5 R1 belt, same posture: operator
-		// prefix-lists in the reserved generated-RIP-gate
-		// namespace would merge with a gate list.
-		if err := ripGateNameCollision16866(fc.PolicyOptions); err != nil {
-			return err
-		}
-		// #7625 render-side belt, same posture: the reserved emptied-chain deny
-		// route-map must not fuse with an operator policy-statement of that exact
-		// name — a merge could pull permit sequences into the deny and reopen the
-		// unfiltered-direction hole the deny exists to close.
-		if err := emptiedChainDenyCollision(fc); err != nil {
-			return err
-		}
-		// #15157 render-side belt, same posture: the generated Junos
-		// default-export map must not fuse with an operator policy of
-		// that exact name.
-		if err := bgpDefaultExportCollision15157(fc); err != nil {
-			return err
-		}
-		// #15008 render-side belt, same posture: community-lists share
-		// FRR's flat namespace, so two operator names normalizing to one
-		// FRR name — or an operator name forging a generated delete
-		// backing — would fuse lists and silently alter a policy.
-		if err := communityListCollision(fc.PolicyOptions); err != nil {
-			return err
-		}
-		// #16867 render-side belt, same posture: frrName aliases unsafe
-		// and overlong (>128-byte) names, so a literal alias spelling and
-		// its raw source name would render as one FRR object and silently
-		// fuse two distinct policies. The commit gate reserves the alias
-		// marker; a tolerant-path pair fails the apply CLOSED here.
-		if err := frrNameAliasCollision(fc.PolicyOptions); err != nil {
-			return err
-		}
-		// #16867 Gate5 cross-family belt, same posture: the bounded
-		// alias erases generated-family suffix separation, so a composed
-		// BGP chain final and a per-source redist final (and narrowed /
-		// QNH / fixed generated finals) can coincide across families —
-		// a collision no per-family guard compares. Refuse before any
-		// write or reload; FRR keeps its last-good config.
-		if err := emittedRouteMapFinalCollision16867(fc); err != nil {
-			return err
-		}
+	if err := checkPreRenderCollisions20113(fc); err != nil {
+		return fmt.Errorf("%w: %w", ErrFRRRenderRefused, err)
 	}
 
 	section, overlays := m.buildManagedSectionWithQNH11447(fc)
 	return m.commitManagedSectionIf(section, overlays, current)
+}
+
+// checkPreRenderCollisions20113 runs every deterministic pre-write collision
+// belt before buildManagedSectionWithQNH11447 / commitManagedSectionIf so
+// applyFull wraps any refusal with ErrFRRRenderRefused (#20113).
+func checkPreRenderCollisions20113(fc *FullConfig) error {
+	if fc == nil || fc.PolicyOptions == nil {
+		return nil
+	}
+	// #10129: run the narrowed-alias collision belt on every render path.
+	// Tolerant load, peer-sync, and rollback must fail closed rather than
+	// let FRR merge an alias with an operator or generated route-map.
+	if err := narrowedAliasCollision10129(fc); err != nil {
+		return err
+	}
+	if err := redistChainMapCollision15156(fc); err != nil {
+		return err
+	}
+	if err := redistProtocolMapCollision(fc.PolicyOptions); err != nil {
+		return err
+	}
+	if err := redistVariantMapCollision16864(fc); err != nil {
+		return err
+	}
+	// #15158: the cluster bare-redistribute guard map shares FRR's
+	// flat route-map namespace; an operator policy-statement with
+	// that exact name would fuse with it on a tolerant load.
+	if fc.ClusterMode {
+		if _, ok := fc.PolicyOptions.PolicyStatements[clusterNull0DenyRouteMap15158]; ok {
+			return fmt.Errorf("policy-statement %q collides with the generated cluster Null0 guard route-map; FRR merges same-named route-maps — refusing to render", clusterNull0DenyRouteMap15158)
+		}
+		for name := range fc.PolicyOptions.PolicyStatements {
+			if frrName(name) == clusterNull0DenyRouteMap15158 && name != clusterNull0DenyRouteMap15158 {
+				return fmt.Errorf("policy-statement %q renders as %q, colliding with the generated cluster Null0 guard route-map; FRR merges same-named route-maps — refusing to render", name, clusterNull0DenyRouteMap15158)
+			}
+		}
+	}
+	// expanded node-fitting set; guard those names too.
+	referencedNodes := redistReferencedNodes14380(fc)
+	for _, nodes := range referencedNodes {
+		for _, nd := range nodes {
+			if err := redistProtocolMapCollisionForNodes(fc.PolicyOptions, nd[0], nd[1]); err != nil {
+				return err
+			}
+		}
+	}
+	if err := qualifiedNextHopMetricCollision11447(fc.PolicyOptions, buildQNHMetricSet11447(fc, fc.PolicyOptions), referencedNodes); err != nil {
+		return err
+	}
+	// #5277 render-side belt: refuse to render when a composed BGP
+	// policy-chain route-map name collides with an operator policy-statement
+	// or another chain (FRR merges same-named route-maps → silent filter
+	// change). Fail the whole apply CLOSED on the tolerant load / peer-sync
+	// / rollback path, matching the redistProtocolMapCollision posture above.
+	if err := bgpComposedChainCollision(fc); err != nil {
+		return err
+	}
+	// #19329 render-side belt: refuse to render when a direction-aware BGP
+	// import route-map alias collides with an operator policy-statement,
+	// reserved generated map, distinct import chain, composed chain, or
+	// narrowed alias in final frrName space.
+	if err := bgpImportAliasCollision19329(fc); err != nil {
+		return err
+	}
+	// #12068 render-side belt: refuse to render when an operator
+	// prefix-list name intrudes on the reserved inline route-filter
+	// prefix-list namespace (`-xpf-inline-`). FRR merges same-named
+	// prefix-lists → a silent routing-policy widen/narrow, so fail the
+	// whole apply CLOSED (FRR keeps its last-good config).
+	if err := inlinePrefixListNameCollision(fc.PolicyOptions); err != nil {
+		return err
+	}
+	// #16866 gate5 R1 belt, same posture: operator
+	// prefix-lists in the reserved generated-RIP-gate
+	// namespace would merge with a gate list.
+	if err := ripGateNameCollision16866(fc.PolicyOptions); err != nil {
+		return err
+	}
+	// #7625 render-side belt, same posture: the reserved emptied-chain deny
+	// route-map must not fuse with an operator policy-statement of that exact
+	// name — a merge could pull permit sequences into the deny and reopen the
+	// unfiltered-direction hole the deny exists to close.
+	if err := emptiedChainDenyCollision(fc); err != nil {
+		return err
+	}
+	// #15157 render-side belt, same posture: the generated Junos
+	// default-export map must not fuse with an operator policy of
+	// that exact name.
+	if err := bgpDefaultExportCollision15157(fc); err != nil {
+		return err
+	}
+	// #15008 render-side belt, same posture: community-lists share
+	// FRR's flat namespace, so two operator names normalizing to one
+	// FRR name — or an operator name forging a generated delete
+	// backing — would fuse lists and silently alter a policy.
+	if err := communityListCollision(fc.PolicyOptions); err != nil {
+		return err
+	}
+	// #16867 render-side belt, same posture: frrName aliases unsafe
+	// and overlong (>128-byte) names, so a literal alias spelling and
+	// its raw source name would render as one FRR object and silently
+	// fuse two distinct policies. The commit gate reserves the alias
+	// marker; a tolerant-path pair fails the apply CLOSED here.
+	if err := frrNameAliasCollision(fc.PolicyOptions); err != nil {
+		return err
+	}
+	// #16867 Gate5 cross-family belt, same posture: the bounded
+	// alias erases generated-family suffix separation, so a composed
+	// BGP chain final and a per-source redist final (and narrowed /
+	// QNH / fixed generated finals) can coincide across families —
+	// a collision no per-family guard compares. Refuse before any
+	// write or reload; FRR keeps its last-good config.
+	if err := emittedRouteMapFinalCollision16867(fc); err != nil {
+		return err
+	}
+	return nil
 }
 
 // collectAllBGPAcceptDefault builds the GLOBAL union (default instance + every

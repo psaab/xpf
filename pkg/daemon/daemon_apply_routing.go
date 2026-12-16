@@ -258,6 +258,9 @@ func (d *Daemon) applyFRRFull(cfg *config.Config, commitOverlay []config.RouteOv
 	if frr.IsFRRReloadPyMissing(err) {
 		return fmt.Errorf("FRR reload degraded and cannot converge: frr-pythontools is not installed, so stale-config removal is NOT happening (permit removals unenforced until it is installed; degraded retry armed): %w", err)
 	}
+	if errors.Is(err, frr.ErrFRRRenderRefused) {
+		return fmt.Errorf("FRR apply refused before write (deterministic configuration collision; no retry armed — rename a colliding policy or object): %w", err)
+	}
 	return fmt.Errorf("FRR reload did not fully converge (change not yet fully in effect; degraded retry armed): %w", err)
 }
 
