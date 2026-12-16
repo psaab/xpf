@@ -108,11 +108,22 @@ if [ "${g}" = FAILED ] && [ -n "${STUB_HANG_MARK:-}" ]; then
 	sleep 60
 fi
 for t in shim_walk_and_userspace_walk_agree_over_a_corpus shim_walk_is_not_more_permissive shim_ipv6_ext_walk_matches_userspace_walker; do
-	echo "test afxdp::frame::tests_shim_ext_parity::${t} ... ${g}"
+	if [ "${g}" = FAILED ] && [ "${STUB_UNTRACKED_FAIL:-0}" = "1" ]; then
+		echo "test afxdp::frame::tests_shim_ext_parity::${t} ... ok"
+	else
+		echo "test afxdp::frame::tests_shim_ext_parity::${t} ... ${g}"
+	fi
 done
 for t in shim_walk_corpus_negative_control shim_ext_parity_negative_control_unchanged_classifications; do
-	echo "test afxdp::frame::tests_shim_ext_parity::${t} ... ok"
+	if [ "${g}" = FAILED ] && [ "${STUB_CONTROL_FAIL:-0}" = "1" ] && [ "${t}" = "shim_walk_corpus_negative_control" ]; then
+		echo "test afxdp::frame::tests_shim_ext_parity::${t} ... FAILED"
+	else
+		echo "test afxdp::frame::tests_shim_ext_parity::${t} ... ok"
+	fi
 done
+if [ "${g}" = FAILED ] && [ "${STUB_UNTRACKED_FAIL:-0}" = "1" ]; then
+	echo "test afxdp::frame::tests_shim_ext_parity::untracked_helper_test ... FAILED"
+fi
 [ "${g}" = ok ] && exit 0
 echo "[l3=0] stub divergence"
 exit 101
@@ -324,6 +335,49 @@ else
 			failc "C  ROWS=${bad}: exit=${rc}, cargo log $([ -e "${WORK}/rowsbad.cargo.log" ] && echo present || echo absent), lock $([ -e "${WORK}/rowsbad.lock" ] && echo taken || echo untouched)"
 		fi
 	done
+fi
+
+# --- D: (#20514) untracked-test-only failure with all named guards ok fails ---
+if ! repo="$(sandbox untracked fixed)"; then
+	failc "D  untracked-only failure: fixture rewrite failed"
+	sed 's/^/      /' "${WORK}/untracked.rewrite.err" | tail -12
+else
+	(
+		export PATH="${WORK}/untracked.bin:${PATH}" TMPDIR="${WORK}/untracked.tmp" ROWS=2
+		export STUB_REPO="${repo}" STUB_PRISTINE="${WORK}/untracked.pristine" STUB_LOG="${WORK}/untracked.cargo.log"
+		export STUB_UNTRACKED_FAIL=1
+		timeout 120 bash "${repo}/test/mutation/shim-ext-parity-acceptance.sh"
+	) >"${WORK}/untracked.out" 2>&1
+	rc=$?
+	out="${WORK}/untracked.out"
+	why=""
+	[ "${rc}" -eq 1 ] || why+=" expected exit=1 got=${rc};"
+	grep -q "UNATTRIBUTED RED" "${out}" || why+=" missing UNATTRIBUTED RED diagnostic;"
+	grep -q "FAIL (unattributed red: all guards ok)" "${out}" || why+=" missing row accounting FAIL (unattributed red);"
+	grep -q "PASS (red as required)" "${out}" && why+=" falsely scored PASS (red as required);"
+	grep -q "acceptance FAIL" "${out}" || why+=" missing acceptance FAIL banner;"
+	if [ -z "${why}" ]; then
+		pass "D  untracked-only cargo failure with all 3 named guards ok scores FAIL (unattributed red), never PASS (#20514)"
+	else
+		failc "D  untracked-only failure:${why}"
+		tail -15 "${out}" | sed 's/^/      /'
+	fi
+
+	# D0: control-moved remains distinct from unattributed red.
+	(
+		export PATH="${WORK}/untracked.bin:${PATH}" TMPDIR="${WORK}/untracked.tmp" ROWS=2
+		export STUB_REPO="${repo}" STUB_PRISTINE="${WORK}/untracked.pristine" STUB_LOG="${WORK}/untracked.ctrl.log"
+		export STUB_CONTROL_FAIL=1
+		timeout 120 bash "${repo}/test/mutation/shim-ext-parity-acceptance.sh"
+	) >"${WORK}/ctrlfail.out" 2>&1
+	rc_ctrl=$?
+	if [ "${rc_ctrl}" -eq 1 ] && grep -q "FAIL (control moved)" "${WORK}/ctrlfail.out" &&
+		! grep -q "UNATTRIBUTED RED" "${WORK}/ctrlfail.out"; then
+		pass "D0 control-moved failure stays distinct from unattributed red (#20514)"
+	else
+		failc "D0 control-moved failure: exit=${rc_ctrl}"
+		tail -12 "${WORK}/ctrlfail.out" | sed 's/^/      /'
+	fi
 fi
 
 [ "${fails}" -eq 0 ] && { echo "shim-ext-parity acceptance selftest: all cells pass"; exit 0; }

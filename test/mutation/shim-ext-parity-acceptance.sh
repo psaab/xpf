@@ -362,6 +362,26 @@ run() {
     fi
   done
 
+  # #20514: count named guard failures directly instead of trusting cargo rc
+  # alone. `test_gate tests_shim_ext_parity` runs every test in the module, so
+  # an unrelated untracked test failing while all 3 named GUARDS are `ok` must
+  # never score a `red` row as `PASS (red as required)`.
+  local guards_failed=0
+  for (( i = 0; i < ${#GUARDS[@]}; i++ )); do
+    if [ "${cols[$i]}" = "FAILED" ]; then
+      guards_failed=$((guards_failed + 1))
+    fi
+  done
+
+  if [ ${trc} -ne 0 ] && [ "${guards_failed}" -eq 0 ]; then
+    echo "      ^^ UNATTRIBUTED RED (cargo rc=${trc} with all ${#GUARDS[@]} named guard(s) ok) — an untracked test failed; this row proves nothing about the named guards (#20514)"
+    return 4
+  fi
+  if [ ${trc} -eq 0 ] && [ "${guards_failed}" -gt 0 ]; then
+    echo "      ^^ INCONSISTENT CARGO EXIT (cargo rc=0 with ${guards_failed} named guard(s) FAILED) (#20514)"
+    return 4
+  fi
+
   if [ ${trc} -ne 0 ]; then
     local why; why="$(explain)"
     if [ -z "${why}" ]; then
@@ -626,6 +646,8 @@ row() {  # row <mutator> <red|survive> <label>
                echo "      ^^ BUILD FAILED — this row proves nothing about the guards"; rc=1 ;;
     *:3)       outcome="FAIL (control moved)"
                echo "      ^^ CONTROL MOVED — this row proves nothing about the guards"; rc=1 ;;
+    *:4)       outcome="FAIL (unattributed red: all guards ok)"
+               echo "      ^^ UNATTRIBUTED RED — cargo failed without tripping any named guard (#20514)"; rc=1 ;;
     *)         outcome="FAIL (outcome ${got} for ${want})"
                echo "      ^^ unexpected outcome ${got} for expectation ${want}"; rc=1 ;;
   esac
