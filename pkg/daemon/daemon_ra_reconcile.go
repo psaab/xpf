@@ -55,6 +55,14 @@ func (d *Daemon) reconcileClusterRAServices(reason string) {
 	if d.pdHostInboundNeedsRefresh() {
 		d.reconcilePDHostInbound(reason)
 	}
+	// #20144: replicate active RG-owned PD PIOs to the HA peer (deduplicated by
+	// session-sync instance and digest) so failover to a node with a distinct
+	// delegation deprecates this node's predecessor prefix.
+	if d.store != nil {
+		if cfg := d.store.ActiveConfig(); cfg != nil && cfg.Chassis.Cluster != nil {
+			d.publishActiveRGPDPIOs(cfg)
+		}
+	}
 }
 
 func (d *Daemon) reconcileClusterRAServicesLocked(reason string) {
@@ -400,6 +408,7 @@ func (d *Daemon) reassertDeadRASendersOnce(ctx context.Context) {
 		if d.pdHostInboundNeedsRefresh() {
 			d.reconcilePDHostInboundHeld(cfg, "dead-sender-reassert")
 		}
+		d.publishActiveRGPDPIOs(cfg)
 		return
 	}
 	raConfigs := d.buildRAConfigs(cfg)

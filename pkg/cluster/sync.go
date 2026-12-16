@@ -1312,6 +1312,9 @@ type SessionSync struct {
 	pbaRxIncarnation         *peerIncarnationState
 	pbaRxEpoch               uint64
 	pbaRxBuf                 []userspace.PBABlockSyncWire
+	// OnPeerPDPIOReceived is called when the peer sends its active RG-scoped
+	// DHCPv6-PD RA prefix snapshot (#20144).
+	OnPeerPDPIOReceived func([]PeerPDPIOEntry)
 	// OnRethNeighborsReceived is called when a full-set RETH neighbor snapshot
 	// arrives from the peer (#18621). Serialized by rethNeighApplyMu so
 	// callback order matches fullSetSeqGuard commit order.
@@ -2180,6 +2183,8 @@ type SessionSync struct {
 	rethNeighSeqCounter atomic.Uint64
 	// #20174: peer LB health-agent snapshot full-set sequence counter.
 	lbAgentSeqCounter atomic.Uint64
+	// #20144: peer RG-scoped DHCPv6-PD PIO handoff full-set sequence counter.
+	pdPIOSeqCounter atomic.Uint64
 
 	recvSeqMu                 sync.Mutex
 	ipsecRecvSeq              fullSetSeqGuard
@@ -2188,6 +2193,9 @@ type SessionSync struct {
 	persistentNatLeaseRecvSeq fullSetSeqGuard
 	rethNeighRecvSeq          fullSetSeqGuard
 	lbAgentRecvSeq            fullSetSeqGuard
+	pdPIORecvSeq              fullSetSeqGuard
+	pdPIOMu                   sync.Mutex
+	peerPDPIOs                map[string]peerPDPIORecord
 	// #10018: lease full-set commit and callback order must match the
 	// high-water mark order across the two fabric receive loops. Decode is
 	// performed without this lock, then the commit advances the guard and

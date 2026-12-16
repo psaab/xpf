@@ -249,6 +249,9 @@ var syncMsgDescriptors = []syncMsgDescriptor{
 	{id: syncMsgPBABlockLease, name: "PBABlockLease", encoderMax: maxSyncPayload, maxLen: maxSyncPayload},
 	// #20174: HA LB health-agent overlay snapshot (type 56).
 	growableCap(syncMsgLBAgentState, "LBAgentState", maxLBAgentSyncPayload),
+	// #20144: peer RG-scoped DHCPv6-PD PIO handoff snapshot (type 57; strict
+	// exact-length decoder matches fixedCap under #18116).
+	fixedCap(syncMsgPDPIOSync, "PDPIOSync", maxPDPIOSyncPayload),
 }
 
 var syncPayloadCapsByType = func() map[uint8]int {

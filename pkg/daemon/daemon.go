@@ -2072,7 +2072,11 @@ type Daemon struct {
 	pdAddrDirty             atomic.Bool   // #19761: true while latest reconcileDHCPv6PDAddresses returned converged=false
 	pdHostInboundSeq        atomic.Uint64 // #20001: incremented whenever reconcileDHCPv6PDAddresses adds/removes a PD LAN address
 	pdHostInboundAppliedSeq atomic.Uint64 // #20001: highest pdHostInboundSeq covered by a successful applyHostInboundFilter
-	raApplyFn               func([]*config.RAInterfaceConfig) error
+	// #20144: dedup state for pushing active RG-owned PD PIOs to the HA peer.
+	pdPIOSyncMu       sync.Mutex
+	lastSentPDPIOHash string
+	lastSentPDPIOSync *cluster.SessionSync
+	raApplyFn         func([]*config.RAInterfaceConfig) error
 	// raStatusFn supplies live sender source addresses so ownership changes can
 	// silently stop a sender even after its RA config was removed. Nil means
 	// use d.ra.Status.

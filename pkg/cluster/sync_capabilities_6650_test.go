@@ -299,6 +299,7 @@ func liveSyncMessageTypesExcept(under int) []syncMessageType {
 		{syncMsgRethNeighbors, "RethNeighbors"},
 		{syncMsgPBABlockLease, "PBABlockLease"},
 		{syncMsgLBAgentState, "LBAgentState"},
+		{syncMsgPDPIOSync, "PDPIOSync"},
 	}
 	out := make([]syncMessageType, 0, len(all))
 	for _, m := range all {

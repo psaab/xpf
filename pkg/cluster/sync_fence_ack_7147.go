@@ -229,6 +229,10 @@ const (
 	// RETH prefixes so standby takeovers start warm with zero cold ARP/ND
 	// misses. Senders withhold type 54 until this bit is advertised.
 	capFlag2RethNeighborSync uint8 = 1 << 5
+	// capFlag2PDPIOSync (#20144): the peer accepts syncMsgPDPIOSync (type 57)
+	// carrying RG-scoped DHCPv6-PD PIO handoffs for RFC 9096 §3.5 failover
+	// deprecation. Senders withhold type 57 until this bit is advertised.
+	capFlag2PDPIOSync uint8 = 1 << 6
 )
 
 // localCapabilityFlags is what this build advertises. It is a compile-time
@@ -238,11 +242,11 @@ const (
 const localCapabilityFlags = capFlagFenceAck | capFlagPeerDeleteOwnership | capFlagPurgeRetirementForwardOnly | capFlagInstallTableIdentity | capFlagConfigAncestry | capFlagConfigEpochReverseTag | capFlagIpsecTunnelDiscriminator
 
 // localCapabilityFlags2 is what this build advertises in the second
-// capability byte (#16756, extended by #16877, #16880, #17099, and #19302),
-// appended after the wire-version field in syncMsgPeerCapabilities.
+// capability byte (#16756, extended by #16877, #16880, #17099, #19302, #18621,
+// and #20144), appended after the wire-version field in syncMsgPeerCapabilities.
 // Compile-time for the same reason as localCapabilityFlags: a property of the
 // binary, not runtime state.
-const localCapabilityFlags2 = capFlag2ConfigApplyAck | capFlag2PersistentNatLeaseProvenance | capFlag2PrimaryLiveness | capFlag2PersistentNatLeaseTypedPool | capFlag2NonTCPAppReplyPromotion | capFlag2RethNeighborSync
+const localCapabilityFlags2 = capFlag2ConfigApplyAck | capFlag2PersistentNatLeaseProvenance | capFlag2PrimaryLiveness | capFlag2PersistentNatLeaseTypedPool | capFlag2NonTCPAppReplyPromotion | capFlag2RethNeighborSync | capFlag2PDPIOSync
 
 // FenceResult is what the local fence handler reports about what it achieved.
 // It is the daemon's answer to "how many RGs did you just drive to
@@ -514,6 +518,13 @@ func (s *SessionSync) NonTCPAppReplyPromotionCapable() bool {
 // peerCapabilitiesLearned() and withhold RETH neighbor frames until learned.
 func (s *SessionSync) RethNeighborSyncCapable() bool {
 	return s != nil && uint8(s.peerIncarnationState().peerCapabilityFlags2.Load())&capFlag2RethNeighborSync != 0
+}
+
+// PDPIOSyncCapable reports whether the current peer advertised support for
+// syncMsgPDPIOSync (type 57, #20144). Callers must pair this with
+// peerCapabilitiesLearned() and withhold PD PIO frames until learned.
+func (s *SessionSync) PDPIOSyncCapable() bool {
+	return s != nil && uint8(s.peerIncarnationState().peerCapabilityFlags2.Load())&capFlag2PDPIOSync != 0
 }
 
 func (s *SessionSync) storePeerCapabilityFlags2(flags uint32) {

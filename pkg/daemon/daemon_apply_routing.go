@@ -90,6 +90,8 @@ func (d *Daemon) applyServicesReconcile(cfg *config.Config) (error, error) {
 	// avoid re-acquiring applySem or duplicating the nft host-inbound install.
 	if isCluster {
 		d.reconcileClusterRAServicesLocked("commit")
+		// #20144: publish active RG PD PIOs outside raReconcileMu after commit.
+		d.publishActiveRGPDPIOs(cfg)
 	}
 
 	// 6. Apply IPsec config

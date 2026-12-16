@@ -351,6 +351,9 @@ func (d *Daemon) wireSessionSyncConfigCallbacks(ss *cluster.SessionSync) {
 	// #20174: replicate LB health-agent leases and backend drains to the HA peer
 	// so failover never resurrects drained/dead backends from static seeds.
 	d.wireLBAgentPeerSyncCallbacks(ss)
+	// #20144: peer RG-scoped DHCPv6-PD PIO handoff so failover deprecates the
+	// predecessor primary's delegated prefix with PreferredLifetime=0.
+	d.wirePeerPDPIOSyncCallbacks(ss)
 
 	// #18648: bind this SessionSync's initial CurrentConfigGen() to the
 	// currently published store activeGen before ss.Start() can stamp any
@@ -382,6 +385,9 @@ func (d *Daemon) wireSessionSyncConfigCallbacks(ss *cluster.SessionSync) {
 			d.nudgeRethNeighborSyncImmediate()
 		} else {
 			d.clearStandbyNeighborsCache()
+		}
+		if ss.PDPIOSyncCapable() {
+			d.invalidatePDPIOSyncCache()
 		}
 		d.syncLocalLBAgentsToPeer()
 	}
@@ -470,6 +476,9 @@ func (d *Daemon) wireSessionSyncPeerCallbacks(ss *cluster.SessionSync) {
 		// #20174: nudge a full LB health-agent set re-push (including empty
 		// sets) on peer reconnect so standby converges immediately.
 		d.syncLocalLBAgentsToPeer()
+		// #20144: force a fresh PD PIO handoff push after peer reconnect so a
+		// restarted standby learns active RG prefixes before takeover.
+		d.invalidatePDPIOSyncCache()
 		d.reconcileConfigSyncToPeer("peer-connect")
 	}
 

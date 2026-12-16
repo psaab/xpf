@@ -284,6 +284,15 @@ func (d *Daemon) buildRAConfigs(cfg *config.Config) []*config.RAInterfaceConfig 
 		}
 	}
 
+	// #20144: in HA cluster mode, merge peer-advertised RG-scoped PD prefixes
+	// that this node does not actively serve as PreferredLifetime=0 deprecation
+	// PIOs (bounded to RFC 9096 §3.5 7200s) so LAN hosts stop preferring the
+	// predecessor primary's prefix after failover without a RouterLifetime=0
+	// goodbye killing the shared default router.
+	if cfg.Chassis.Cluster != nil {
+		d.mergePeerDeprecatedPDPIOs(cfg, timeNowForRA(), activePrefixesByRA, raByIface, &result)
+	}
+
 	// Detect explicitly configured link-local addresses on RA interfaces.
 	// If a user configures e.g. fe80::face/64 on a RETH interface (or on a
 	// VLAN subinterface), the RA sender should bind to that address instead
