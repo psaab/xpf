@@ -479,6 +479,8 @@ fn project_status_inner(state: &mut ServerState, consume_cos_sojourn_window: boo
     state.status.time_exceeded_rate_limited_total = state.afxdp.time_exceeded_rate_limited_total();
     state.status.packet_too_big_rate_limited_total =
         state.afxdp.packet_too_big_rate_limited_total();
+    state.status.loopback_mtu_exceeded_drops_total =
+        state.afxdp.loopback_mtu_exceeded_drops_total();
     state.status.reject_rate_limited_total = state.afxdp.reject_rate_limited_total();
     // The per-key dynamic_neighbors dump is a high-cardinality
     // (ifindex,ip)-labelled debug surface used only by the #1782 cold-start

@@ -1100,6 +1100,13 @@ impl super::Coordinator {
         )
     }
 
+    /// #20192: packets dropped because they exceeded an `lt-*` pair's MTU.
+    pub fn loopback_mtu_exceeded_drops_total(&self) -> u64 {
+        crate::afxdp::loopback_pair::loopback_drop_counters()
+            .mtu_exceeded
+            .load(Ordering::Relaxed)
+    }
+
     /// #2472: locally-generated policy/filter `reject` replies (TCP RST or
     /// ICMP/ICMPv6 administratively-prohibited unreachable) dropped because the
     /// per-reason token bucket was empty. This is in ADDITION to the SYN-cookie

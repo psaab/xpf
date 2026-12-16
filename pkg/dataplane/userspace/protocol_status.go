@@ -1021,9 +1021,10 @@ type ProcessStatus struct {
 	// xpf_userspace_packet_too_big_rate_limited_total, and
 	// xpf_userspace_reject_rate_limited_total. Omitempty for wire compat with
 	// older helpers (defaults to 0).
-	TimeExceededRateLimitedTotal uint64 `json:"time_exceeded_rate_limited_total,omitempty"`
-	PacketTooBigRateLimitedTotal uint64 `json:"packet_too_big_rate_limited_total,omitempty"`
-	RejectRateLimitedTotal       uint64 `json:"reject_rate_limited_total,omitempty"`
+	TimeExceededRateLimitedTotal  uint64 `json:"time_exceeded_rate_limited_total,omitempty"`
+	PacketTooBigRateLimitedTotal  uint64 `json:"packet_too_big_rate_limited_total,omitempty"`
+	LoopbackMtuExceededDropsTotal uint64 `json:"loopback_mtu_exceeded_drops_total,omitempty"`
+	RejectRateLimitedTotal        uint64 `json:"reject_rate_limited_total,omitempty"`
 	// #1769: on-demand neighbor-resolver telemetry. The resolver fires
 	// when a MissingNeighbor negative-cache fast-fail nudges a wedged dst
 	// (single-key RTM_GETNEIGH + epoch-guarded cache or probe-on-stale).

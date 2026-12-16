@@ -625,6 +625,7 @@ pub(crate) fn run() -> Result<(), String> {
             gre_decap_transport_egress_refusals_total: 0,
             time_exceeded_rate_limited_total: 0,
             packet_too_big_rate_limited_total: 0,
+            loopback_mtu_exceeded_drops_total: 0,
             reject_rate_limited_total: 0,
             dynamic_neighbor_keys: Vec::new(),
             neighbor_resolver_queue_depth: 0,

@@ -1081,6 +1081,10 @@ pub(crate) struct ProcessStatus {
     pub time_exceeded_rate_limited_total: u64,
     #[serde(rename = "packet_too_big_rate_limited_total", default)]
     pub packet_too_big_rate_limited_total: u64,
+    /// #20192: packets dropped because their rewritten L3 length exceeded the
+    /// egress `lt-*` loopback pair MTU and could not be segmented/fragmented.
+    #[serde(rename = "loopback_mtu_exceeded_drops_total", default)]
+    pub loopback_mtu_exceeded_drops_total: u64,
     #[serde(rename = "reject_rate_limited_total", default)]
     pub reject_rate_limited_total: u64,
     /// #1782 cold-start capture instrumentation. Debug dump of every key

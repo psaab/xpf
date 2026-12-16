@@ -51,6 +51,7 @@ pub(in crate::afxdp) struct LoopbackDropCounters {
     pub(in crate::afxdp) build_failed: AtomicU64,
     pub(in crate::afxdp) queue_full: AtomicU64,
     pub(in crate::afxdp) time_exceeded_generated: AtomicU64,
+    pub(in crate::afxdp) ptb_generated: AtomicU64,
 }
 
 static LOOPBACK_DROP_COUNTERS: LoopbackDropCounters = LoopbackDropCounters {
@@ -62,6 +63,7 @@ static LOOPBACK_DROP_COUNTERS: LoopbackDropCounters = LoopbackDropCounters {
     build_failed: AtomicU64::new(0),
     queue_full: AtomicU64::new(0),
     time_exceeded_generated: AtomicU64::new(0),
+    ptb_generated: AtomicU64::new(0),
 };
 
 #[inline]
@@ -245,13 +247,28 @@ pub(in crate::afxdp) fn try_intercept_pending_loopback_forward(
             let _ = enqueue_worker_loopback_reinject(next.frame, next.meta);
             true
         }
+        LoopbackTransitOutcome::ReinjectSegments(segments) => {
+            for next in segments {
+                let _ = enqueue_worker_loopback_reinject(next.frame, next.meta);
+            }
+            true
+        }
         LoopbackTransitOutcome::DroppedTtlExpired => {
             maybe_enqueue_loopback_time_exceeded(forwarding, ingress_binding, src_frame, src_meta);
             true
         }
+        LoopbackTransitOutcome::DroppedMtu { next_hop_mtu } => {
+            maybe_enqueue_loopback_ptb(
+                forwarding,
+                ingress_binding,
+                src_frame,
+                src_meta,
+                next_hop_mtu,
+            );
+            true
+        }
         LoopbackTransitOutcome::DroppedAdminDown
         | LoopbackTransitOutcome::DroppedHopLimit
-        | LoopbackTransitOutcome::DroppedMtu
         | LoopbackTransitOutcome::DroppedHaInactive
         | LoopbackTransitOutcome::DroppedBuildFailed => true,
     }
@@ -274,6 +291,9 @@ fn maybe_enqueue_loopback_time_exceeded(
         src_meta.ingress_vlan_id,
     )
     .unwrap_or(src_meta.ingress_ifindex as i32);
+    if forwarding.parity.loopback_peer(logical_ingress).is_some() {
+        return;
+    }
     let reply = match src_meta.addr_family as i32 {
         libc::AF_INET => {
             crate::afxdp::icmp::build_local_time_exceeded_v4(src_frame, src_meta, logical_ingress, forwarding)
@@ -309,8 +329,124 @@ fn maybe_enqueue_loopback_time_exceeded(
             overlap_admissions: None,
             enqueue_ns: 0,
         });
+    crate::afxdp::tx::bound_pending_tx_local(ingress_binding);
     LOOPBACK_DROP_COUNTERS
         .time_exceeded_generated
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+/// Emit ICMPv4 Type 3 Code 4 (Fragmentation Needed) or ICMPv6 Type 2 Code 0
+/// (Packet Too Big) back onto `ingress_binding` when an oversized packet cannot
+/// fit an `lt-*` pair MTU (#20192). Mirrors the build-before-consume per-zone
+/// rate-limit ordering of `compute_forwarded_egress_ptb_with_dynamic_and_dscp`.
+fn maybe_enqueue_loopback_ptb(
+    forwarding: &ForwardingState,
+    ingress_binding: &mut BindingWorker,
+    src_frame: &[u8],
+    src_meta: UserspaceDpMeta,
+    next_hop_mtu: u16,
+) {
+    let Some(l3) = crate::afxdp::frame::frame_l3_offset(src_frame).or_else(|| {
+        crate::afxdp::frame::nibble_trusted_stamp(src_frame, src_meta.l3_offset, src_meta.addr_family)
+    }) else {
+        return;
+    };
+    // #20192: IPv4 Fragmentation Needed is only valid when DF=1; a DF=0 packet
+    // that could not be fragmented (e.g. IP options or already fragmented) must
+    // drop silently without emitting a false Frag-Needed error.
+    if src_meta.addr_family as i32 == libc::AF_INET
+        && !src_frame.get(l3 + 6).is_some_and(|b| (b & 0x40) != 0)
+    {
+        return;
+    }
+    if crate::afxdp::icmp_ptb::ptb_reply_suppressed(src_frame, src_meta, l3, forwarding) {
+        return;
+    }
+    let logical_ingress = crate::afxdp::forwarding::resolve_ingress_logical_ifindex(
+        forwarding,
+        src_meta.ingress_ifindex as i32,
+        src_meta.ingress_vlan_id,
+    )
+    .unwrap_or(src_meta.ingress_ifindex as i32);
+    // #20192: never emit virtual `lt-*` MACs onto a physical binding's raw TX
+    // queue when an intermediate `lt-*` hop drops an oversized packet.
+    if forwarding.parity.loopback_peer(logical_ingress).is_some() {
+        return;
+    }
+    let reply = match src_meta.addr_family as i32 {
+        libc::AF_INET => crate::afxdp::icmp_ptb::build_frag_needed_v4(
+            src_frame,
+            src_meta,
+            logical_ingress,
+            forwarding,
+            next_hop_mtu,
+        ),
+        libc::AF_INET6 => crate::afxdp::icmp_ptb::build_packet_too_big_v6(
+            src_frame,
+            src_meta,
+            logical_ingress,
+            forwarding,
+            next_hop_mtu as u32,
+        ),
+        _ => None,
+    };
+    let Some(bytes) = reply else {
+        return;
+    };
+    let ingress_zone_id = forwarding
+        .ifindex_to_zone_id
+        .get(&logical_ingress)
+        .or_else(|| forwarding.ifindex_to_zone_id.get(&ingress_binding.ifindex))
+        .copied()
+        .unwrap_or(0);
+    let src_ip = match src_meta.addr_family as i32 {
+        libc::AF_INET if src_frame.len() >= l3 + 20 => Some(IpAddr::V4(Ipv4Addr::new(
+            src_frame[l3 + 12],
+            src_frame[l3 + 13],
+            src_frame[l3 + 14],
+            src_frame[l3 + 15],
+        ))),
+        libc::AF_INET6 if src_frame.len() >= l3 + 40 => {
+            let mut b = [0u8; 16];
+            b.copy_from_slice(&src_frame[l3 + 8..l3 + 24]);
+            Some(IpAddr::V6(Ipv6Addr::from(b)))
+        }
+        _ => None,
+    };
+    if !crate::afxdp::icmp_ratelimit::allow_generated_error_zoned(
+        forwarding,
+        crate::afxdp::icmp_ratelimit::GeneratedErrorReason::PacketTooBig,
+        ingress_zone_id,
+        src_ip,
+    ) {
+        return;
+    }
+    let mut pooled = redirect_pool::checkout_with_capacity(bytes.len());
+    pooled.extend_from_slice(&bytes);
+    let proto = if src_meta.addr_family as i32 == libc::AF_INET6 {
+        PROTO_ICMPV6
+    } else {
+        PROTO_ICMP
+    };
+    ingress_binding
+        .tx_pipeline
+        .pending_tx_local
+        .push_back(TxRequest {
+            bytes: pooled,
+            expected_ports: None,
+            expected_addr_family: src_meta.addr_family,
+            expected_protocol: proto,
+            flow_key: None,
+            egress_ifindex: logical_ingress,
+            cos_queue_id: None,
+            dscp_rewrite: None,
+            mirror_clone: false,
+            overlap_admissions: None,
+            enqueue_ns: 0,
+        });
+    crate::afxdp::tx::bound_pending_tx_local(ingress_binding);
+    LOOPBACK_DROP_COUNTERS
+        .ptb_generated
         .fetch_add(1, Ordering::Relaxed);
 }
 
@@ -332,14 +468,18 @@ pub(in crate::afxdp) enum LoopbackTransitOutcome {
     NotLoopback,
     /// Re-inject the rewritten frame on the peer `lt-*` ingress interface.
     Reinject(LoopbackReinjectFrame),
+    /// Re-inject segmented TCP or fragmented non-DF IPv4 frames fitting the
+    /// `lt-*` pair MTU (#20192).
+    ReinjectSegments(smallvec::SmallVec<[LoopbackReinjectFrame; 4]>),
     /// Dropped because this end or the peer end is administratively disabled.
     DroppedAdminDown,
     /// Dropped because IPv4 TTL or IPv6 Hop Limit would expire (`<= 1`).
     DroppedTtlExpired,
     /// Dropped by the strict loop hop guard (`hop_count >= MAX_LOOPBACK_HOPS`).
     DroppedHopLimit,
-    /// Dropped because L3 packet length exceeds the `lt-*` pair MTU.
-    DroppedMtu,
+    /// Dropped because L3 packet length exceeds the `lt-*` pair MTU (carries
+    /// clamped next-hop MTU for ICMPv4 Frag Needed / ICMPv6 PTB emission).
+    DroppedMtu { next_hop_mtu: u16 },
     /// Dropped because the owning HA redundancy group is inactive.
     DroppedHaInactive,
     /// Dropped because frame rewrite or inner metadata derivation failed.
@@ -398,7 +538,17 @@ fn refresh_loopback_peer_meta(
     match src_meta.addr_family as i32 {
         libc::AF_INET if out.len() >= l3_offset + 20 => {
             peer_meta.dscp = out[l3_offset + 1] >> 2;
-            peer_meta.protocol = out[l3_offset + 9];
+            let raw_proto = out[l3_offset + 9];
+            // #20192: non-first IPv4 fragments carry no L4 header; stamp the
+            // fragment sentinel (matching tunnel.rs) so raw payload bytes are
+            // never misread as L4 ports or TCP flags.
+            let is_non_first_frag = (out[l3_offset + 6] & 0x1f) != 0 || out[l3_offset + 7] != 0;
+            if is_non_first_frag {
+                peer_meta.protocol = crate::session::SHIM_PROTO_FRAGMENT_NO_L4;
+                peer_meta.tcp_flags_unknown = u8::from(raw_proto == PROTO_TCP);
+            } else {
+                peer_meta.protocol = raw_proto;
+            }
             peer_meta.flow_src_addr[..4].copy_from_slice(&out[l3_offset + 12..l3_offset + 16]);
             peer_meta.flow_dst_addr[..4].copy_from_slice(&out[l3_offset + 16..l3_offset + 20]);
         }
@@ -417,6 +567,10 @@ fn refresh_loopback_peer_meta(
             peer_meta.tcp_flags = out[l4_offset + 13];
             let tcp_hdr_len = ((out[l4_offset + 12] >> 4) as usize * 4).max(20);
             (l4_offset + tcp_hdr_len).min(out.len())
+        }
+        PROTO_TCP => {
+            peer_meta.tcp_flags_unknown = 1;
+            l4_offset.min(out.len())
         }
         PROTO_UDP if out.len() >= l4_offset + 8 => {
             peer_meta.flow_src_port = u16::from_be_bytes([out[l4_offset], out[l4_offset + 1]]);
@@ -537,17 +691,95 @@ pub(in crate::afxdp) fn prepare_loopback_peer_reinject(
     };
     out.truncate(built_len);
 
-    // Enforce configured `lt-*` pair L3 MTU after rewrite/NAT.
+    // Enforce configured `lt-*` pair L3 MTU after rewrite/NAT (#20192):
+    // 1. Segment eligible TCP to `peer.mtu` via the shared TCP segmenter.
+    // 2. Fragment DF-clear IPv4 datagrams to `peer.mtu` via RFC 791 helper.
+    // 3. Otherwise drop, count `mtu_exceeded`, and emit ICMPv4 Frag Needed /
+    //    ICMPv6 Packet Too Big advertising `clamp_next_hop_mtu(peer.mtu, family)`.
     let l3_len = built_len.saturating_sub(14);
+    let next_hops = current_hops.saturating_add(1);
     if peer.mtu > 0 && l3_len > peer.mtu {
+        if src_meta.protocol == PROTO_TCP
+            && !lb_decision.nat.nat64
+            && lb_decision.resolution.tunnel_endpoint_id == 0
+        {
+            let mut seg_decision = lb_decision;
+            seg_decision.resolution.route_mtu = peer.mtu.min(u32::MAX as usize) as u32;
+            if let Some(segments) =
+                crate::afxdp::frame::segment_forwarded_tcp_frames_from_frame_with_dscp(
+                    src_frame,
+                    build_meta,
+                    &seg_decision,
+                    forwarding,
+                    false,
+                    None,
+                    None,
+                    None,
+                )
+            {
+                if !segments.is_empty()
+                    && segments
+                        .iter()
+                        .all(|(seg, _)| seg.len().saturating_sub(14) <= peer.mtu)
+                {
+                    redirect_pool::recycle(out);
+                    let mut reinjects = smallvec::SmallVec::new();
+                    for (seg, _commit) in segments {
+                        let peer_meta =
+                            refresh_loopback_peer_meta(forwarding, src_meta, &seg, peer, next_hops);
+                        reinjects.push(LoopbackReinjectFrame {
+                            frame: seg,
+                            meta: peer_meta,
+                            peer_ifindex: peer.peer_ifindex,
+                            hop_count: next_hops,
+                        });
+                    }
+                    return LoopbackTransitOutcome::ReinjectSegments(reinjects);
+                }
+                for (seg, _) in segments {
+                    redirect_pool::recycle(seg);
+                }
+            }
+        }
+        if src_meta.addr_family as i32 == libc::AF_INET
+            && out.get(14 + 6).is_some_and(|b| (b & 0x40) == 0)
+        {
+            if let Some(fragments) =
+                crate::afxdp::outer_frag::fragment_outer_ipv4_frame(&out, 14, peer.mtu)
+            {
+                if !fragments.is_empty()
+                    && fragments
+                        .iter()
+                        .all(|frag| frag.len().saturating_sub(14) <= peer.mtu)
+                {
+                    redirect_pool::recycle(out);
+                    let mut reinjects = smallvec::SmallVec::new();
+                    for frag in fragments {
+                        let mut pooled = redirect_pool::checkout_with_capacity(frag.len());
+                        pooled.extend_from_slice(&frag);
+                        let peer_meta = refresh_loopback_peer_meta(
+                            forwarding, src_meta, &pooled, peer, next_hops,
+                        );
+                        reinjects.push(LoopbackReinjectFrame {
+                            frame: pooled,
+                            meta: peer_meta,
+                            peer_ifindex: peer.peer_ifindex,
+                            hop_count: next_hops,
+                        });
+                    }
+                    return LoopbackTransitOutcome::ReinjectSegments(reinjects);
+                }
+            }
+        }
         redirect_pool::recycle(out);
         LOOPBACK_DROP_COUNTERS
             .mtu_exceeded
             .fetch_add(1, Ordering::Relaxed);
-        return LoopbackTransitOutcome::DroppedMtu;
+        let next_hop_mtu =
+            crate::afxdp::icmp_ptb::clamp_next_hop_mtu(peer.mtu, src_meta.addr_family);
+        return LoopbackTransitOutcome::DroppedMtu { next_hop_mtu };
     }
 
-    let next_hops = current_hops.saturating_add(1);
     let peer_meta = refresh_loopback_peer_meta(forwarding, src_meta, &out, peer, next_hops);
     LoopbackTransitOutcome::Reinject(LoopbackReinjectFrame {
         frame: out,
@@ -688,12 +920,26 @@ pub(in crate::afxdp) fn forward_across_loopback_chain(
                 hops = next.hop_count;
                 visited.push(next.peer_ifindex);
             }
+            LoopbackTransitOutcome::ReinjectSegments(mut segments) => {
+                let mut iter = segments.drain(..);
+                if let Some(first) = iter.next() {
+                    cur_frame.clear();
+                    cur_frame.extend_from_slice(&first.frame);
+                    redirect_pool::recycle(first.frame);
+                    cur_meta = first.meta;
+                    hops = first.hop_count;
+                    visited.push(first.peer_ifindex);
+                }
+                for rest in iter {
+                    redirect_pool::recycle(rest.frame);
+                }
+            }
             other => {
                 let reason = match other {
                     LoopbackTransitOutcome::DroppedAdminDown => "admin_down",
                     LoopbackTransitOutcome::DroppedTtlExpired => "ttl_expired",
                     LoopbackTransitOutcome::DroppedHopLimit => "hop_limit_exceeded",
-                    LoopbackTransitOutcome::DroppedMtu => "mtu_exceeded",
+                    LoopbackTransitOutcome::DroppedMtu { .. } => "mtu_exceeded",
                     LoopbackTransitOutcome::DroppedHaInactive => "ha_inactive",
                     _ => "build_failed",
                 };
