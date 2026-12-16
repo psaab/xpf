@@ -91,6 +91,11 @@ pub(super) struct PendingNeighPacket {
     /// retry from `retry_pending_neigh` increments this. Capped by
     /// `PROBE_SCHEDULE_NS.len()`.
     pub(super) probe_attempts: u8,
+    /// #20063: canonical session DPI application ID captured at park time so
+    /// deferred-neighbor retry sees the matched session's AppID even on
+    /// forward-wire-alias, cross-VRF reverse, or non-first fragment hits where
+    /// `flow_key` differs from the canonical session key (or is `None`).
+    pub(super) dpi_app_id: u16,
     /// #10917: the validated fabric zone stamp is needed by the retry-time
     /// fragment-overlap key, which must use the same routing domain as inline
     /// fabric-ingress siblings.

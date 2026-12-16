@@ -190,6 +190,7 @@ fn retry_pending_neigh_bridges_resolved_irb_packet_to_member_port_20159() {
             flow_key: None,
             queued_ns,
             probe_attempts: 0,
+            dpi_app_id: 0,
         },
     );
     bindings[0].pending_neigh_schedule.arm(

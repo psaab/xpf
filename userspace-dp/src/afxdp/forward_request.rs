@@ -213,8 +213,67 @@ pub(super) fn build_live_forward_request_from_frame(
     )
 }
 
+/// #20063: Stamp a driving session's L7 DPI application and category IDs onto
+/// `TermMatchExtra` for the TX-selection / output-filter walk, matching the
+/// session-hit input walk in `poll_descriptor/filter.rs`.
+#[inline]
+pub(in crate::afxdp) fn stamp_term_match_extra_dpi(
+    extra: &mut crate::filter::TermMatchExtra<'_>,
+    forwarding: &ForwardingState,
+    dpi_app_id: u16,
+) {
+    if forwarding.has_dpi && dpi_app_id != 0 {
+        extra.dpi_app_id = dpi_app_id;
+        extra.dpi_category_id = forwarding.dpi_catalog.category_id_for_app(dpi_app_id);
+    }
+}
+
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 pub(super) fn build_live_forward_request_from_frame_with_dynamic(
+    binding_lookup: &WorkerBindingLookup,
+    current_binding_index: usize,
+    ingress_ident: &BindingIdentity,
+    desc: XdpDesc,
+    frame: &[u8],
+    meta: UserspaceDpMeta,
+    decision: &SessionDecision,
+    forwarding: &ForwardingState,
+    flow: Option<&SessionFlow>,
+    fabric_ingress_zone: Option<u32>,
+    apply_nat_on_fabric: bool,
+    now_ns: u64,
+    event_stream: Option<&crate::event_stream::EventStreamWorkerHandle>,
+    hints: Option<PendingForwardHints>,
+    precomputed_tx_selection: Option<&CachedTxSelectionDescriptor>,
+    reject_reply: Option<ForwardRejectReply<'_>>,
+    nat64_reverse: Option<Nat64ReverseInfo>,
+    dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
+) -> Option<PendingForwardRequest> {
+    build_live_forward_request_from_frame_with_dynamic_and_dpi(
+        binding_lookup,
+        current_binding_index,
+        ingress_ident,
+        desc,
+        frame,
+        meta,
+        decision,
+        forwarding,
+        flow,
+        fabric_ingress_zone,
+        apply_nat_on_fabric,
+        now_ns,
+        event_stream,
+        hints,
+        precomputed_tx_selection,
+        reject_reply,
+        nat64_reverse,
+        dynamic_neighbors,
+        0,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "#20063: threads session dpi_app_id into TX-selection TermMatchExtra")]
+pub(super) fn build_live_forward_request_from_frame_with_dynamic_and_dpi(
     binding_lookup: &WorkerBindingLookup,
     current_binding_index: usize,
     ingress_ident: &BindingIdentity,
@@ -241,6 +300,7 @@ pub(super) fn build_live_forward_request_from_frame_with_dynamic(
     // that produced `decision` supplies it here.
     nat64_reverse: Option<Nat64ReverseInfo>,
     dynamic_neighbors: Option<&Arc<ShardedNeighborMap>>,
+    dpi_app_id: u16,
 ) -> Option<PendingForwardRequest> {
     let hints = hints.unwrap_or_default();
     // #6308/#6345: `resolve_forward_target_ifindex` keeps the `tx_ifindex`
@@ -453,18 +513,19 @@ pub(super) fn build_live_forward_request_from_frame_with_dynamic(
             } else {
                 None
             };
+            let mut extra = crate::afxdp::frame::term_match_extra_from_frame(frame, meta);
+            stamp_term_match_extra_dpi(&mut extra, forwarding, dpi_app_id);
             resolve_cos_tx_selection_at_prenat_with_logical(
                 forwarding,
                 decision.resolution.egress_ifindex,
                 meta,
                 tx_selection_wire_key.as_ref(),
                 ingress_flow_key,
-                // #2362 fold B: build the fragment-safe per-packet match inputs
-                // from the live frame so a `from { tcp-flags ... } then
-                // forwarding-class X` (or is-fragment / icmp-type) output filter
-                // selects the class on exactly the authored packets on the
-                // TX-selection / CoS leg, not every packet of the flow.
-                crate::afxdp::frame::term_match_extra_from_frame(frame, meta),
+                // #2362 fold B / #20063: build fragment-safe per-packet match
+                // inputs from the live frame plus the driving session's DPI
+                // application/category IDs so input deferred policers, CoS/DSCP
+                // actions, and output-filter dynamic-application terms match.
+                extra,
                 now_ns,
                 flowless_wire_flow.as_ref().map(|f| &f.forward_key),
                 flowless_ingress_flow.as_ref().map(|flow| &flow.forward_key),
@@ -551,6 +612,38 @@ pub(super) fn evaluate_lladdrless_egress_output_filter(
     event_stream: Option<&crate::event_stream::EventStreamWorkerHandle>,
     reject_reply: Option<ForwardRejectReply<'_>>,
 ) -> bool {
+    evaluate_lladdrless_egress_output_filter_with_dpi(
+        ingress_ident,
+        frame,
+        meta,
+        decision,
+        forwarding,
+        flow,
+        fabric_ingress_zone,
+        now_ns,
+        event_stream,
+        reject_reply,
+        0,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "#20063: threads session dpi_app_id into lladdrless output-filter evaluation"
+)]
+pub(super) fn evaluate_lladdrless_egress_output_filter_with_dpi(
+    ingress_ident: &BindingIdentity,
+    frame: &[u8],
+    meta: UserspaceDpMeta,
+    decision: &SessionDecision,
+    forwarding: &ForwardingState,
+    flow: Option<&SessionFlow>,
+    fabric_ingress_zone: Option<u32>,
+    now_ns: u64,
+    event_stream: Option<&crate::event_stream::EventStreamWorkerHandle>,
+    reject_reply: Option<ForwardRejectReply<'_>>,
+    dpi_app_id: u16,
+) -> bool {
     let non_first_fragment = flow.is_none() && frame_is_non_first_fragment(frame, meta);
     let fallback_flow;
     let tx_selection_flow = if flow.is_some() {
@@ -592,13 +685,15 @@ pub(super) fn evaluate_lladdrless_egress_output_filter(
     } else {
         None
     };
+    let mut extra = crate::afxdp::frame::term_match_extra_from_frame(frame, meta);
+    stamp_term_match_extra_dpi(&mut extra, forwarding, dpi_app_id);
     let cos = resolve_cos_tx_selection_at_prenat_with_logical(
         forwarding,
         decision.resolution.egress_ifindex,
         meta,
         tx_selection_wire_key.as_ref(),
         ingress_flow_key,
-        crate::afxdp::frame::term_match_extra_from_frame(frame, meta),
+        extra,
         now_ns,
         flowless_wire_flow.as_ref().map(|f| &f.forward_key),
         flowless_ingress_flow.as_ref().map(|flow| &flow.forward_key),

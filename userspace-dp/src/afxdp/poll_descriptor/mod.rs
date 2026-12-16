@@ -3417,6 +3417,11 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 let mut flow_cache_install_failed = false;
                 // #19583: late-binding L7 DPI CoS overrides `(cos_queue_id, dscp_rewrite)`.
                 let mut dpi_cos_override: (Option<u8>, Option<u8>) = (None, None);
+                // #20063: canonical matched-session DPI application ID captured from
+                // `&resolved.key` (hit), `&flow.forward_key` (miss), or fragment
+                // association `session_key` so TX-selection / lladdrless / pending_neigh
+                // never miss DPI on forward-wire-alias, cross-VRF reverse, or fragments.
+                let mut session_dpi_app_id: u16 = 0;
                 // #2218: the matched pre-routing DNAT/static-DNAT rule's
                 // per-rule hit counter, hoisted to the outer (post-resolution)
                 // scope so BOTH the inner miss-block install sites (LocalMiss,
@@ -4345,6 +4350,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                     continue;
                                 }
                             }
+                            session_dpi_app_id = sessions.dpi_state_for(&resolved.key).0;
                             // #19645: once L7 DPI finalizes on a forward
                             // session whose pinned forwarding-group decision is
                             // still awaiting app classification, run the
@@ -9943,6 +9949,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                     continue;
                                                 }
                                             }
+                                            session_dpi_app_id =
+                                                sessions.dpi_state_for(&flow.forward_key).0;
                                             // #19645: if DPI finalized already on Packet 1
                                             // (e.g. QUIC Initial / DNS / single-packet L7),
                                             // run the forwarding-group re-walk immediately;
@@ -10629,7 +10637,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         decision
                         }
                     }
-                } else if let Some((hit, sessionless_local_passthrough)) = packet_frame
+                } else if let Some(((hit, sessionless_local_passthrough), assoc_dpi_app_id)) =
+                    packet_frame
                     .get(verified_l3_or_stamp(packet_frame, meta.l3_offset, meta.addr_family)..)
                     .and_then(|l3| {
                         // #2562: NAT64 forward non-first fragment fast path. A
@@ -10652,6 +10661,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                         // Here `ingress_zone_override` is still the RAW stamp (the
                         // RG-gated shadow is bound later, in the miss arm), which
                         // is the same value the install captured.
+                        let frag_dpi_app_id = std::cell::Cell::new(0u16);
                         let frag_authority = frag_ingress_authority_with_nat_scope(
                             worker_ctx.forwarding,
                             meta,
@@ -10665,11 +10675,15 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             frag_authority,
                             now_ns,
                             |session_key, session_id| {
-                                (sessions.session_id_for(session_key) == session_id
+                                let alive = (sessions.session_id_for(session_key) == session_id
                                     && sessions.has_session_hit_at(session_key, now_ns))
                                     || worker_ctx.shared_sessions.with_entry(session_key, |entry| {
                                         entry.is_some_and(|entry| entry.session_id == session_id)
-                                    })
+                                    });
+                                if alive && worker_ctx.forwarding.has_dpi {
+                                    frag_dpi_app_id.set(sessions.dpi_state_for(session_key).0);
+                                }
+                                alive
                             },
                             worker_ctx.ha_state,
                             now_secs,
@@ -10693,7 +10707,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                 frag_authority,
                                 now_ns,
                                 |session_key, session_id| {
-                                    (sessions.session_id_for(session_key) == session_id
+                                    let alive = (sessions.session_id_for(session_key) == session_id
                                         && sessions.has_session_hit_at(session_key, now_ns))
                                         || worker_ctx.shared_sessions.with_entry(
                                             session_key,
@@ -10702,15 +10716,21 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                     entry.session_id == session_id
                                                 })
                                             },
-                                        )
+                                        );
+                                    if alive && worker_ctx.forwarding.has_dpi {
+                                        frag_dpi_app_id.set(sessions.dpi_state_for(session_key).0);
+                                    }
+                                    alive
                                 },
                                 worker_ctx.ha_state,
                                 now_secs,
                             )
                         })
+                        .map(|hit| (hit, frag_dpi_app_id.get()))
                     })
                 {
                     fragment_association_hit = true;
+                    session_dpi_app_id = assoc_dpi_app_id;
                     // #5798 (required-fix #4): an association HIT may inherit the
                     // first fragment's STATEFUL zone-policy permit + NAT
                     // translation + egress route — but it must NOT inherit
@@ -12859,41 +12879,45 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     let packet_source_mac: Option<[u8; 6]> = packet_frame
                         .get(6..12)
                         .and_then(|bytes| bytes.try_into().ok());
-                    if let Some(mut request) = build_live_forward_request_from_frame_with_dynamic(
-                        worker_ctx.binding_lookup,
-                        binding_index,
-                        &worker_ctx.ident,
-                        desc,
-                        packet_frame,
-                        meta,
-                        &decision,
-                        worker_ctx.forwarding,
-                        flow.as_ref(),
-                        session_ingress_zone,
-                        apply_nat_on_fabric,
-                        now_ns,
-                        worker_ctx.event_stream,
-                        None,
-                        None,
-                        // #3608: give the transit forward path the ingress TX
-                        // pipeline so an output-filter `then reject` emits the
-                        // active reply instead of a silent drop.
-                        Some(ForwardRejectReply {
-                            tx_pipeline: &mut binding.tx_pipeline,
-                            counters: telemetry.counters,
-                        }),
-                        // #5606: thread the matched session's NAT64 reverse info
-                        // (original v6 src/dst) — captured from `resolved.metadata`
-                        // in the session-hit resolve above — onto the request. The
-                        // reverse (v4->v6) reply of a NAT64 flow hits the
-                        // pre-installed reverse companion whose metadata carries
-                        // this; the TX dispatcher's `build_nat64_forwarded_frame`
-                        // AF_INET branch requires it to translate the reply back to
-                        // IPv6 (with `None` it returns `None` and drops the reply).
-                        // `None` for every non-NAT64 flow.
-                        session_nat64_reverse,
-                        Some(worker_ctx.dynamic_neighbors),
-                    ) {
+                    let tx_dpi_app_id = session_dpi_app_id;
+                    if let Some(mut request) =
+                        build_live_forward_request_from_frame_with_dynamic_and_dpi(
+                            worker_ctx.binding_lookup,
+                            binding_index,
+                            &worker_ctx.ident,
+                            desc,
+                            packet_frame,
+                            meta,
+                            &decision,
+                            worker_ctx.forwarding,
+                            flow.as_ref(),
+                            session_ingress_zone,
+                            apply_nat_on_fabric,
+                            now_ns,
+                            worker_ctx.event_stream,
+                            None,
+                            None,
+                            // #3608: give the transit forward path the ingress TX
+                            // pipeline so an output-filter `then reject` emits the
+                            // active reply instead of a silent drop.
+                            Some(ForwardRejectReply {
+                                tx_pipeline: &mut binding.tx_pipeline,
+                                counters: telemetry.counters,
+                            }),
+                            // #5606: thread the matched session's NAT64 reverse info
+                            // (original v6 src/dst) — captured from `resolved.metadata`
+                            // in the session-hit resolve above — onto the request. The
+                            // reverse (v4->v6) reply of a NAT64 flow hits the
+                            // pre-installed reverse companion whose metadata carries
+                            // this; the TX dispatcher's `build_nat64_forwarded_frame`
+                            // AF_INET branch requires it to translate the reply back to
+                            // IPv6 (with `None` it returns `None` and drops the reply).
+                            // `None` for every non-NAT64 flow.
+                            session_nat64_reverse,
+                            Some(worker_ctx.dynamic_neighbors),
+                            tx_dpi_app_id,
+                        )
+                    {
                         // #19226: the packet passed every ingress, policy, TTL,
                         // and egress output-filter / CoS policer gate and is
                         // now committed to TX. Replay the deferred Owner hit
@@ -13749,7 +13773,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                         missing_neighbor_slow_path_decision = Some(decision);
                                         break 'missing_neighbor StageOutcome::Continue(());
                                     }
-                                    if !evaluate_lladdrless_egress_output_filter(
+                                    if !evaluate_lladdrless_egress_output_filter_with_dpi(
                                         &worker_ctx.ident,
                                         packet_frame,
                                         meta,
@@ -13763,6 +13787,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             tx_pipeline: &mut binding.tx_pipeline,
                                             counters: telemetry.counters,
                                         }),
+                                        session_dpi_app_id,
                                     ) {
                                         record_exception(
                                             worker_ctx.recent_exceptions,
@@ -15779,6 +15804,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                     flow_key: pending_flow_key,
                                                     queued_ns: now_ns,
                                                     probe_attempts: 0,
+                                                    dpi_app_id: session_dpi_app_id,
                                                 },
                                             );
                                             // #7156: arm the deadline queue in

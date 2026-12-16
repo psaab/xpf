@@ -98,6 +98,7 @@
                     flow_key: None,
                     queued_ns,
                     probe_attempts: 0,
+                    dpi_app_id: 0,
                 },
             );
         }
@@ -485,6 +486,7 @@
                         // queued "now" so nothing times out during the run.
                         queued_ns: 1_000_000_000,
                         probe_attempts: 0,
+                        dpi_app_id: 0,
                     },
                 );
             }
@@ -657,6 +659,7 @@
                 flow_key: Some(test_session_key(12345, 443)),
                 queued_ns: 0,
                 probe_attempts: 0,
+                dpi_app_id: 0,
             },
         );
 
@@ -785,6 +788,7 @@
                 flow_key: Some(test_session_key(12345, 443)),
                 queued_ns: 0,
                 probe_attempts: 0,
+                dpi_app_id: 0,
             },
         );
         retry_pending_neigh(
@@ -857,6 +861,7 @@
                 queued_ns: 0,
                 // All probes already fired; the dst never resolved.
                 probe_attempts: PROBE_SCHEDULE_NS.len() as u8,
+                dpi_app_id: 0,
             },
         );
 
@@ -1008,6 +1013,7 @@
                 flow_key: Some(test_session_key(12345, 443)),
                 queued_ns,
                 probe_attempts: 0,
+                dpi_app_id: 0,
             },
         );
 
@@ -1114,6 +1120,7 @@
                 flow_key: Some(test_session_key(12345, 443)),
                 queued_ns: 0,
                 probe_attempts: PROBE_SCHEDULE_NS.len() as u8,
+                dpi_app_id: 0,
             },
         );
 
@@ -1226,6 +1233,7 @@
                 flow_key: None,
                 queued_ns: 1_000_000_000,
                 probe_attempts: 0,
+                dpi_app_id: 0,
             },
         );
         bindings
@@ -1434,6 +1442,7 @@
                 flow_key: Some(flow_key),
                 queued_ns: QUEUED,
                 probe_attempts: 0,
+                dpi_app_id: 0,
             },
         );
         // Blue is GONE from the registry (removed/re-homed while pending).
@@ -1488,6 +1497,7 @@
                 flow_key: Some(flow_key),
                 queued_ns: QUEUED,
                 probe_attempts: 0,
+                dpi_app_id: 0,
             },
         );
         // Blue present: the retry serves.
@@ -1690,6 +1700,7 @@
                 flow_key: None,
                 queued_ns: 1_000_000_000,
                 probe_attempts: 0,
+                dpi_app_id: 0,
             },
         );
         // Cap pending_tx_prepared to 1 and pre-fill it with an existing entry.

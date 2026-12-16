@@ -233,6 +233,7 @@ fn lt_pending_neigh_resolve_and_timeout_conserve_tx_pool_19995() {
             flow_key: None,
             queued_ns: 1_000_000,
             probe_attempts: 0,
+            dpi_app_id: 0,
             fabric_ingress_zone: None,
         }
     };

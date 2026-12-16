@@ -163,7 +163,9 @@ use pptp_drain::run_pptp_control_drain;
 // #13075 (D4-12): conntrack-refresh slice + fabric/WG drains extracted
 // from `worker_loop` (ct_slice.rs). Loop-local.
 mod ct_slice;
-use ct_slice::{PendingNeighTimer, ct_slice_needed, run_ct_slice, run_pending_neigh_timer};
+use ct_slice::{
+    PendingNeighTimer, ct_slice_needed, run_ct_slice, run_pending_neigh_timer_with_sessions,
+};
 
 // #13075 (D4-12): the 1,243 LOC of inline #[cfg(test)] modules that used
 // to trail this file live in tests.rs (excluded from the audit LOC count
@@ -1386,7 +1388,7 @@ pub(crate) fn worker_loop(
         // at the same 100 ms cadence, packet-independent: a parked
         // representative dispatches within one cadence of its hop
         // landing in the node neighbor map even when no binding sees RX.
-        let pending_timer_fired = run_pending_neigh_timer(
+        let pending_timer_fired = run_pending_neigh_timer_with_sessions(
             &mut pending_neigh_timer,
             &mut bindings,
             &binding_lookup,
@@ -1397,6 +1399,7 @@ pub(crate) fn worker_loop(
             loop_now_ns,
             event_stream.as_ref(),
             &recent_exceptions,
+            Some(&sessions),
         );
         // #7201: a command backlog IS work. `apply_worker_commands` drains at
         // most `WORKER_COMMAND_DRAIN_BUDGET` per pass so the AF_XDP rings get

@@ -1978,8 +1978,10 @@ mod neighbor_dispatch;
 use neighbor_dispatch::{
     PendingNeighAdmission, learn_dynamic_neighbor_after_admission_with_logical,
     learn_dynamic_neighbor_from_packet_with_logical, pending_neigh_admission,
-    pending_neigh_flow_key, record_pending_neigh_admission_drop, retry_pending_neigh,
+    pending_neigh_flow_key, record_pending_neigh_admission_drop, retry_pending_neigh_with_sessions,
 };
+#[cfg(test)]
+use neighbor_dispatch::retry_pending_neigh;
 // `learn_dynamic_neighbor*` / `pair_write_needed` are only referenced
 // by tests in afxdp/forwarding/tests.rs and afxdp/tests.rs; gate the
 // imports behind cfg(test) so non-test builds don't trip
@@ -2003,7 +2005,9 @@ use disposition::{
 mod forward_request;
 use forward_request::{
     ForwardRejectReply, build_live_forward_request_from_frame_with_dynamic,
-    evaluate_lladdrless_egress_output_filter, should_install_local_reverse_session,
+    build_live_forward_request_from_frame_with_dynamic_and_dpi,
+    evaluate_lladdrless_egress_output_filter, evaluate_lladdrless_egress_output_filter_with_dpi,
+    should_install_local_reverse_session,
 };
 #[cfg(test)]
 use forward_request::build_live_forward_request_from_frame;

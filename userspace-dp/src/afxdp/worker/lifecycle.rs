@@ -211,7 +211,7 @@ pub(super) fn poll_binding(
         if !binding.pending_neigh.is_empty() {
             let area = UmemAreaHandle::from_umem(&binding.umem);
             let mut counters = BatchCounters::default();
-            retry_pending_neigh(
+            retry_pending_neigh_with_sessions(
                 binding,
                 left,
                 binding_index,
@@ -228,6 +228,7 @@ pub(super) fn poll_binding(
                 &mut counters,
                 recent_exceptions,
                 dbg,
+                Some(&*sessions),
             );
             counters.flush(&binding.live);
         }
@@ -316,7 +317,7 @@ pub(super) fn poll_binding(
             // Without this, buffered SYN packets wait until the next
             // RX packet arrives (TCP retransmit ~1s) instead of being
             // retried as soon as the netlink monitor resolves ARP.
-            retry_pending_neigh(
+            retry_pending_neigh_with_sessions(
                 binding,
                 left,
                 binding_index,
@@ -333,6 +334,7 @@ pub(super) fn poll_binding(
                 &mut counters,
                 recent_exceptions,
                 dbg,
+                Some(&*sessions),
             );
             binding
                 .neigh_probe_budget
@@ -607,7 +609,7 @@ pub(super) fn poll_binding(
             break;
         }
     }
-    retry_pending_neigh(
+    retry_pending_neigh_with_sessions(
         binding,
         left,
         binding_index,
@@ -624,6 +626,7 @@ pub(super) fn poll_binding(
         &mut counters,
         recent_exceptions,
         dbg,
+        Some(&*sessions),
     );
     binding
         .neigh_probe_budget

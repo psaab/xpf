@@ -1420,6 +1420,7 @@ fn flowless_neighbor_dispatch_applies_output_filter_fc_and_dscp_19309() {
         flow_key: None,
         queued_ns: 0,
         probe_attempts: 0,
+        dpi_app_id: 0,
     };
     bindings[0].pending_neigh.insert((11, next_hop), pending);
 

@@ -90,6 +90,7 @@ fn flush_with_telemetry(
             flow_key,
             queued_ns,
             probe_attempts: 0,
+            dpi_app_id: 0,
         },
     );
     bindings[0].pending_neigh_schedule.arm(

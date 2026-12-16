@@ -73,6 +73,7 @@ impl PendingNeighTimer {
 /// Drive one timer pending-neighbor retry pass over every binding.
 /// Returns true when the cadence fired (the caller may count it as
 /// work for idle regulation); false when gated off.
+#[cfg(test)]
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 pub(super) fn run_pending_neigh_timer(
     timer: &mut PendingNeighTimer,
@@ -85,6 +86,35 @@ pub(super) fn run_pending_neigh_timer(
     now_ns: u64,
     event_stream: Option<&crate::event_stream::EventStreamWorkerHandle>,
     recent_exceptions: &Arc<Mutex<ExceptionEventRing>>,
+) -> bool {
+    run_pending_neigh_timer_with_sessions(
+        timer,
+        bindings,
+        binding_lookup,
+        mirror_targets,
+        forwarding,
+        dynamic_neighbors,
+        neighbor_resolver,
+        now_ns,
+        event_stream,
+        recent_exceptions,
+        None,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "#20063: threads worker SessionTable into pending-neighbor retry")]
+pub(super) fn run_pending_neigh_timer_with_sessions(
+    timer: &mut PendingNeighTimer,
+    bindings: &mut [BindingWorker],
+    binding_lookup: &WorkerBindingLookup,
+    mirror_targets: &MirrorTargetMap,
+    forwarding: &ForwardingState,
+    dynamic_neighbors: &Arc<ShardedNeighborMap>,
+    neighbor_resolver: Option<&Arc<NeighborResolver>>,
+    now_ns: u64,
+    event_stream: Option<&crate::event_stream::EventStreamWorkerHandle>,
+    recent_exceptions: &Arc<Mutex<ExceptionEventRing>>,
+    sessions: Option<&SessionTable>,
 ) -> bool {
     if timer.last_retry_ns.is_none() {
         timer.last_retry_ns = Some(now_ns);
@@ -109,7 +139,7 @@ pub(super) fn run_pending_neigh_timer(
         let Some((binding, right)) = rest.split_first_mut() else {
             continue;
         };
-        retry_pending_neigh(
+        retry_pending_neigh_with_sessions(
             binding,
             left,
             idx,
@@ -126,6 +156,7 @@ pub(super) fn run_pending_neigh_timer(
             &mut timer.counters,
             recent_exceptions,
             &mut timer.dbg,
+            sessions,
         );
         binding
             .neigh_probe_budget

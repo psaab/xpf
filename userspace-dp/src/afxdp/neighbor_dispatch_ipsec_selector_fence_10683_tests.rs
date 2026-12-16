@@ -101,6 +101,7 @@ fn retry_pending_neighbor_rechecks_selector_after_nat_10683() {
             flow_key: None,
             queued_ns,
             probe_attempts: 0,
+            dpi_app_id: 0,
         },
     );
     bindings[0].pending_neigh_schedule.arm(

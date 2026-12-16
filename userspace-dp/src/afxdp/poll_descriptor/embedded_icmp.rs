@@ -523,6 +523,14 @@ pub(super) fn queue_prebuilt_embedded_icmp_error(
     let mut extra =
         crate::afxdp::frame::term_match_extra_from_frame(&rewritten_frame, wire_forward_meta);
     extra.ports_unknown = true;
+    if worker_ctx.forwarding.has_dpi {
+        let (dpi_app_id, _, _) = sessions.dpi_state_for(budget_key);
+        crate::afxdp::forward_request::stamp_term_match_extra_dpi(
+            &mut extra,
+            worker_ctx.forwarding,
+            dpi_app_id,
+        );
+    }
     let icmp_decision = SessionDecision {
         resolution: icmp_resolution,
         nat: NatDecision::default(),

@@ -203,6 +203,7 @@ fn flush_one(
         flow_key,
         queued_ns: 0,
         probe_attempts: 0,
+        dpi_app_id: 0,
     };
     // The flush reads the packet from UMEM (`area.slice(desc.addr, desc.len)`),
     // NOT from `frame`. Without this copy the flush parses a zero-filled frame,
@@ -441,6 +442,7 @@ fn flush_oversized_pending_tcp(
         flow_key: Some(flow_key),
         queued_ns: 0,
         probe_attempts: 0,
+        dpi_app_id: 0,
     };
     bindings[0]
         .pending_neigh
@@ -793,6 +795,7 @@ fn deferred_neighbor_retry_rechecks_transit_source_martian_11074() {
         flow_key: Some(flow_key),
         queued_ns,
         probe_attempts: 0,
+        dpi_app_id: 0,
     };
     pkt.decision.resolution.disposition = ForwardingDisposition::MissingNeighbor;
     bindings[0].pending_neigh.insert(key, pkt);
@@ -1023,6 +1026,7 @@ fn flush_guard_15954(
         flow_key: Some(flow_key),
         queued_ns: 0,
         probe_attempts: 0,
+        dpi_app_id: 0,
     };
     bindings[0]
         .pending_neigh

@@ -67,6 +67,7 @@ fn lan_to_xfrmi_timeout_does_not_arm_the_dead_host_cache_6710() {
                 queued_ns: 0,
                 // Every probe already fired; an xfrmi never resolves.
                 probe_attempts: PROBE_SCHEDULE_NS.len() as u8,
+                dpi_app_id: 0,
             },
         );
 

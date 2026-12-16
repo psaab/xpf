@@ -176,6 +176,7 @@ fn retry_pending_neigh_imposes_mpls_on_labelled_route_19972() {
             flow_key: None,
             queued_ns,
             probe_attempts: 0,
+            dpi_app_id: 0,
         },
     );
     bindings[0].pending_neigh_schedule.arm(

@@ -1072,6 +1072,7 @@ fn sub1280_retry_pending_neigh_delivers_gre_outer_frags_and_overlap_19530() {
             flow_key: None,
             queued_ns,
             probe_attempts: 0,
+            dpi_app_id: 0,
         },
     );
     bindings[0].pending_neigh_schedule.arm(

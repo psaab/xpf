@@ -1713,6 +1713,7 @@ fn missing_neighbor_ttl1_and_drop_gate_leaves_session_unmutated_19226() {
             flow_key: None,
             queued_ns: base_ns,
             probe_attempts: 0,
+            dpi_app_id: 0,
         },
     );
     let dup = fx.send_client_segment(

@@ -209,8 +209,49 @@ fn pending_neighbor_mac(
     lookup_neighbor_entry(forwarding, Some(dynamic_neighbors), key.0, key.1).map(|entry| entry.mac)
 }
 
+#[cfg(test)]
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 pub(super) fn retry_pending_neigh(
+    binding: &mut BindingWorker,
+    left: &mut [BindingWorker],
+    binding_index: usize,
+    right: &mut [BindingWorker],
+    binding_lookup: &WorkerBindingLookup,
+    mirror_targets: &MirrorTargetMap,
+    forwarding: &ForwardingState,
+    dynamic_neighbors: &Arc<ShardedNeighborMap>,
+    neighbor_resolver: Option<&Arc<NeighborResolver>>,
+    now_ns: u64,
+    area: &MmapArea,
+    shared_recycles: &mut Vec<(u32, u64)>,
+    event_stream: Option<&crate::event_stream::EventStreamWorkerHandle>,
+    counters: &mut BatchCounters,
+    recent_exceptions: &Arc<Mutex<ExceptionEventRing>>,
+    dbg: &mut DebugPollCounters,
+) {
+    retry_pending_neigh_with_sessions(
+        binding,
+        left,
+        binding_index,
+        right,
+        binding_lookup,
+        mirror_targets,
+        forwarding,
+        dynamic_neighbors,
+        neighbor_resolver,
+        now_ns,
+        area,
+        shared_recycles,
+        event_stream,
+        counters,
+        recent_exceptions,
+        dbg,
+        None,
+    );
+}
+
+#[expect(clippy::too_many_arguments, reason = "#20063: threads worker SessionTable for deferred-neighbor DPI filter matching")]
+pub(super) fn retry_pending_neigh_with_sessions(
     binding: &mut BindingWorker,
     left: &mut [BindingWorker],
     binding_index: usize,
@@ -238,6 +279,7 @@ pub(super) fn retry_pending_neigh(
     counters: &mut BatchCounters,
     recent_exceptions: &Arc<Mutex<ExceptionEventRing>>,
     dbg: &mut DebugPollCounters,
+    sessions: Option<&SessionTable>,
 ) {
     if binding.pending_neigh.is_empty() {
         return;
@@ -856,11 +898,26 @@ pub(super) fn retry_pending_neigh(
             }
             retry_overlap_admissions_10659 = Some(Box::new(admissions));
         }
-        // #2362 fold B: this is the ARP/NDP-resolved retransmit of a real
-        // buffered transit frame — build the fragment-safe per-packet match
-        // inputs from that frame so an output filter's tcp-flags / is-fragment /
-        // icmp-type term matches the same packet it would on the immediate path.
-        let cos_extra = crate::afxdp::frame::term_match_extra_from_frame(source_frame, pkt.meta);
+        // #2362 fold B / #20063: this is the ARP/NDP-resolved retransmit of a
+        // real buffered transit frame — build the fragment-safe per-packet match
+        // inputs from that frame and stamp the driving session's DPI app/category
+        // IDs so dynamic-application terms and deferred input policers match on
+        // the deferred-neighbor path identically to the immediate path.
+        let mut cos_extra = crate::afxdp::frame::term_match_extra_from_frame(source_frame, pkt.meta);
+        if forwarding.has_dpi {
+            let dpi_app_id = if pkt.dpi_app_id != 0 {
+                pkt.dpi_app_id
+            } else {
+                sessions
+                    .and_then(|s| pkt.flow_key.as_ref().map(|k| s.dpi_state_for(k).0))
+                    .unwrap_or(0)
+            };
+            crate::afxdp::forward_request::stamp_term_match_extra_dpi(
+                &mut cos_extra,
+                forwarding,
+                dpi_app_id,
+            );
+        }
         // #3642: this is the ARP/NDP-resolved retransmit of a buffered transit
         // frame — the egress output filter must match the POST-NAT on-wire tuple.
         // Derive the egress wire key from the pre-NAT buffered key + this frame's

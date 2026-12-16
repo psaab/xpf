@@ -66,6 +66,7 @@ fn parked_packet(frame_len: usize) -> PendingNeighPacket {
         flow_key: None,
         queued_ns: QUEUED_NS,
         probe_attempts: 0,
+        dpi_app_id: 0,
     }
 }
 

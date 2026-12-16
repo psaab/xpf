@@ -56,6 +56,8 @@ use cos_classify::{enqueue_prepared_into_cos, enqueue_prepared_local_run_ensured
 
 #[cfg(test)]
 pub(in crate::afxdp) mod test_support;
+#[cfg(test)]
+mod cos_dpi_filter_20063_tests;
 
 #[cfg(test)]
 use super::cos::COS_MIN_BURST_BYTES;
