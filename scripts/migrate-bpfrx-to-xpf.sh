@@ -112,8 +112,8 @@ if [ -f /usr/local/sbin/bpfrx-userspace-dp ]; then
     info "Removing old /usr/local/sbin/bpfrx-userspace-dp"
     rm -f /usr/local/sbin/bpfrx-userspace-dp
 fi
-pkill -9 bpfrx-userspace-dp 2>/dev/null || true
-pkill -9 xpf-userspace-dp 2>/dev/null || true
+pkill -9 -x bpfrx-userspace 2>/dev/null || true
+pkill -9 -x xpf-userspace-d 2>/dev/null || true
 
 # --- Migrate nftables table ---
 if nft list table inet bpfrx_dp_rst &>/dev/null 2>&1; then

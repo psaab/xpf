@@ -651,8 +651,8 @@ cmd_deploy() {
 	incus exec "$INSTANCE_NAME" -- systemctl stop xpfd 2>/dev/null || true
 	incus exec "$INSTANCE_NAME" -- xpfd cleanup 2>/dev/null || true
 	incus exec "$INSTANCE_NAME" -- pkill -9 xpfd 2>/dev/null || true
-	incus exec "$INSTANCE_NAME" -- pkill -9 xpf-userspace-dp 2>/dev/null || true
-	incus exec "$INSTANCE_NAME" -- pkill -9 bpfrx-userspace-dp 2>/dev/null || true
+	incus exec "$INSTANCE_NAME" -- pkill -9 -x xpf-userspace-d 2>/dev/null || true
+	incus exec "$INSTANCE_NAME" -- pkill -9 -x bpfrx-userspace 2>/dev/null || true
 	incus exec "$INSTANCE_NAME" -- pkill -9 cli 2>/dev/null || true
 	sleep 1
 

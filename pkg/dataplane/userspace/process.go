@@ -559,13 +559,14 @@ func (m *Manager) ensureProcessLocked(cfg config.UserspaceConfig) (retErr error)
 			"deleted", deleted)
 	}
 	pollMode := effectivePollMode(cfg)
-	cmd := helperBinaryCommand(binary,
+	cmd, cleanupExecLink := prepareHelperBinaryCommand(binary, filepath.Dir(cfg.ControlSocket),
 		"--control-socket", cfg.ControlSocket,
 		"--state-file", cfg.StateFile,
 		"--workers", fmt.Sprintf("%d", cfg.Workers),
 		"--ring-entries", fmt.Sprintf("%d", cfg.RingEntries),
 		"--poll-mode", pollMode,
 	)
+	defer cleanupExecLink()
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
@@ -807,11 +808,11 @@ func openValidatedBinary(explicit string) (*os.File, error) {
 }
 
 // helperBinaryCommand executes the file held open by openValidatedBinary.
-// ExtraFiles maps it to fd 3 in the child; Linux resolves /proc/self/fd/3
-// directly to that inode. Args[0] remains the resolved pathname for the
-// helper's existing argv[0] behavior.
+// ExtraFiles maps it to fd 3 in the child; Linux resolves the named symlink to
+// /proc/self/fd/3 directly to that inode while setting /proc/<pid>/comm from
+// the helper's basename instead of "3" (#17881, #20570).
 func helperBinaryCommand(binary *os.File, args ...string) *exec.Cmd {
-	cmd := exec.Command("/proc/self/fd/3", args...)
+	cmd := exec.Command(sharedHelperExecLink(binary.Name()), args...)
 	cmd.Args[0] = binary.Name()
 	cmd.ExtraFiles = []*os.File{binary}
 	return cmd
