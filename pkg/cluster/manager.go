@@ -307,7 +307,6 @@ type Manager struct {
 	// participating in that ordering (no goroutine Stop() waits on ever takes
 	// monStartMu), mirroring hbStartMu / StartHeartbeat (#4033).
 	monStartMu sync.Mutex
-	garpCounts map[int]int // rgID -> gratuitous ARP count from config
 	history    *EventHistory
 
 	// kernelUpgradeHold, when set, unconditionally holds this node SECONDARY in
@@ -1146,7 +1145,6 @@ func NewManager(nodeID, clusterID int) *Manager {
 		groups:                         make(map[int]*RedundancyGroupState),
 		monitorWeights:                 make(map[monitorKey]int),
 		eventCh:                        make(chan ClusterEvent, 64),
-		garpCounts:                     make(map[int]int),
 		peerGroups:                     make(map[int]PeerGroupState),
 		transferOverrides:              make(map[int]transferOverride),
 		peerTransferCommitGraceUntil:   make(map[int]time.Time),

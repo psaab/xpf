@@ -4,12 +4,11 @@ import (
 	"testing"
 
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/l2announce"
 )
 
 // garpRG builds an RG with an explicit gratuitous-arp-count. A count of 0 means
-// "no explicit count" — UpdateConfig only writes m.garpCounts when the count is
-// positive, so a 0 leaves the RG on the default GARP burst (3, applied by the
-// VRRP/daemon consumers when the map entry is absent).
+// "no explicit count" — AnnounceBurstCount falls back to the default burst (3).
 func garpRG(id, garpCount int) *config.RedundancyGroup {
 	return &config.RedundancyGroup{
 		ID:                 id,
@@ -18,58 +17,86 @@ func garpRG(id, garpCount int) *config.RedundancyGroup {
 	}
 }
 
-// TestGARPCountsPurgedOnRGRemoval_6027 pins the map-lifecycle fix for #6027:
-// when an RG is REMOVED from config, the manager's per-RG m.garpCounts entry
-// must be purged in the same removed-RG cleanup loop that already clears
-// monitorWeights and the group. Otherwise a same-id RG remove/re-add where the
-// re-added config omits an explicit gratuitous-arp-count inherits the PRIOR
-// incarnation's count instead of the default.
-//
-// This is the third same-id-re-add gap in this loop: #5990 fixed the
-// ip-monitor ipState/ipDebts/ipThresholdState; this fixes garpCounts.
-//
-// Fail-on-revert: remove `delete(m.garpCounts, id)` from UpdateConfig's
-// removed-RG loop. After removal the stale garpCounts[1]==7 survives (the
-// "PURGED" assertion goes RED), and after a same-id re-add with no explicit
-// count the stale 7 is still present instead of an absent entry (the "default"
-// assertion goes RED).
-func TestGARPCountsPurgedOnRGRemoval_6027(t *testing.T) {
+func fullConfigWithCluster(cc *config.ClusterConfig) *config.Config {
+	return &config.Config{
+		Chassis: config.ChassisConfig{
+			Cluster: cc,
+		},
+		Interfaces: config.InterfacesConfig{
+			Interfaces: map[string]*config.InterfaceConfig{
+				"reth0": {
+					Name:            "reth0",
+					RedundancyGroup: 1,
+					Units: map[int]*config.InterfaceUnit{
+						0: {Number: 0, Addresses: []string{"10.0.0.1/24"}},
+					},
+				},
+				"ge-0/0/0": {
+					Name:            "ge-0/0/0",
+					RedundantParent: "reth0",
+				},
+			},
+		},
+	}
+}
+
+// TestAnnounceBurstCountLifecycle_6027_20543 pins GARP burst-count derivation
+// through the real production consumer AnnounceBurstCount and AnnounceTargets
+// (#20543 removed the dead write-only Manager.garpCounts map that #6027 had
+// previously inspected). Across RG add (explicit count), RG removal, same-ID
+// re-add with default count, and over-clamp values, AnnounceBurstCount and the
+// emitted VIP AnnounceTargets must reflect the current config without latching
+// prior incarnations.
+func TestAnnounceBurstCountLifecycle_6027_20543(t *testing.T) {
 	m := NewManager(0, 1)
 
-	// --- Add RG 1 with an explicit non-default GARP count. ---
-	m.UpdateConfig(makeConfig(garpRG(1, 7)))
+	// Add RG 1 with an explicit non-default GARP count.
+	addCC := makeConfig(garpRG(1, 7))
+	m.UpdateConfig(addCC)
 	drainEvents(m, 4)
 
-	if got, ok := m.garpCounts[1]; !ok || got != 7 {
-		t.Fatalf("after add: garpCounts[1] = (%d, present=%v), want (7, true)", got, ok)
+	addCfg := fullConfigWithCluster(addCC)
+	if count, configured, clamped := AnnounceBurstCount(addCfg, 1); count != 7 || configured != 7 || clamped {
+		t.Fatalf("after add: AnnounceBurstCount = (%d, %d, %v), want (7, 7, false)", count, configured, clamped)
+	}
+	if targets := AnnounceTargets(addCfg, 1, nil); len(targets) != 1 || targets[0].Burst != 7 {
+		t.Fatalf("after add: AnnounceTargets = %+v, want 1 target with Burst=7", targets)
 	}
 
-	// --- REMOVE RG 1 from config. The removed-RG cleanup loop must purge
-	// the per-RG GARP count alongside monitorWeights and the group. ---
-	m.UpdateConfig(makeConfig())
+	// Remove RG 1 from config: AnnounceBurstCount falls back to default.
+	rmCC := makeConfig()
+	m.UpdateConfig(rmCC)
 	drainEvents(m, 4)
-
 	if m.GroupState(1) != nil {
 		t.Fatalf("RG 1 should be gone after removal, still present")
 	}
-	if got, ok := m.garpCounts[1]; ok {
-		t.Fatalf("garpCounts[1] not purged on RG removal (#6027): got %d, want absent", got)
+	rmCfg := fullConfigWithCluster(rmCC)
+	if count, configured, clamped := AnnounceBurstCount(rmCfg, 1); count != l2announce.DefaultAnnounceBurstCount || configured != l2announce.DefaultAnnounceBurstCount || clamped {
+		t.Fatalf("after remove: AnnounceBurstCount = (%d, %d, %v), want (%d, %d, false)",
+			count, configured, clamped, l2announce.DefaultAnnounceBurstCount, l2announce.DefaultAnnounceBurstCount)
 	}
 
-	// --- RE-ADD the SAME RG id with NO explicit gratuitous-arp-count. ---
-	// Because UpdateConfig only writes garpCounts for a positive count, the
-	// entry must stay ABSENT so the consumer falls back to the default burst.
-	// Without the purge, the stale garpCounts[1]==7 survives here and the
-	// re-added RG wrongly inherits the prior incarnation's count.
-	m.UpdateConfig(makeConfig(garpRG(1, 0)))
+	// Re-add RG 1 with no explicit gratuitous-arp-count: must use default burst.
+	readdCC := makeConfig(garpRG(1, 0))
+	m.UpdateConfig(readdCC)
 	drainEvents(m, 4)
-
 	if m.GroupState(1) == nil {
 		t.Fatalf("RG 1 should be present after re-add")
 	}
-	if got, ok := m.garpCounts[1]; ok {
-		t.Fatalf("after same-id re-add with no explicit count: garpCounts[1] = %d "+
-			"(stale from prior incarnation), want absent so the default GARP "+
-			"count is used (#6027)", got)
+	readdCfg := fullConfigWithCluster(readdCC)
+	if count, configured, clamped := AnnounceBurstCount(readdCfg, 1); count != l2announce.DefaultAnnounceBurstCount || configured != l2announce.DefaultAnnounceBurstCount || clamped {
+		t.Fatalf("after same-id re-add with default: AnnounceBurstCount = (%d, %d, %v), want (%d, %d, false)",
+			count, configured, clamped, l2announce.DefaultAnnounceBurstCount, l2announce.DefaultAnnounceBurstCount)
+	}
+	if targets := AnnounceTargets(readdCfg, 1, nil); len(targets) != 1 || targets[0].Burst != l2announce.DefaultAnnounceBurstCount {
+		t.Fatalf("after re-add: AnnounceTargets = %+v, want 1 target with Burst=%d", targets, l2announce.DefaultAnnounceBurstCount)
+	}
+
+	// Over-limit count must clamp to GratuitousARPBurstClamp and report clamped=true.
+	over := config.GratuitousARPBurstClamp + 25
+	clampedCfg := fullConfigWithCluster(makeConfig(garpRG(1, over)))
+	if count, configured, clamped := AnnounceBurstCount(clampedCfg, 1); count != config.GratuitousARPBurstClamp || configured != over || !clamped {
+		t.Fatalf("over-limit: AnnounceBurstCount = (%d, %d, %v), want (%d, %d, true)",
+			count, configured, clamped, config.GratuitousARPBurstClamp, over)
 	}
 }

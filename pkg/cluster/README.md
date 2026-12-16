@@ -175,13 +175,13 @@ Applying a committed timing change to the live heartbeat (rather than
 only reporting the divergence) is #7164's `ApplyCommittedHeartbeatTiming`,
 called from the daemon apply path.
 
-**Deleting a heartbeat/control/GARP stanza reverts it (#15669).**
+**Deleting a heartbeat/control stanza reverts it (#15669).**
 `UpdateConfig` writes the desired values from the config as authored on
 every commit: an unset `heartbeat-interval` / `heartbeat-threshold`
-reverts to `DefaultHeartbeatInterval` / `DefaultHeartbeatThreshold`, an
-unset `control-interface` clears `m.controlInterface`, and an RG that no
-longer authors a positive `gratuitous-arp-count` loses its `garpCounts`
-entry (absent = default burst). Writing only on a positive / non-empty
+reverts to `DefaultHeartbeatInterval` / `DefaultHeartbeatThreshold` and an
+unset `control-interface` clears `m.controlInterface` (GARP burst counts are
+derived directly from the active config via `AnnounceBurstCount` — the
+write-only `Manager.garpCounts` map was removed in #20543). Writing only on a positive / non-empty
 value latched the last committed value forever. The reverted timing is
 picked up by the same #7164 divergence check, so a deletion restarts a
 running heartbeat onto the defaults just as a changed value does.
@@ -4542,18 +4542,13 @@ rather than inheriting a stale down/hold-down state. A KEPT RG whose
 ip-monitoring or targets merely changed is NOT purged here —
 `reconcileRGIPDebts` owns that reconcile per-poll.
 
-**Purge per-RG GARP count on RG removal (#6027).** `UpdateConfig` writes
-`m.garpCounts[rg.ID]` ONLY when the config sets a positive
-`gratuitous-arp-count`; the consumers (`pkg/vrrp`, `pkg/daemon`) treat an
-absent entry as the default burst (3). The removal loop now
-`delete(m.garpCounts, id)` alongside `monitorWeights` and `m.groups`, so a
-same-id RG remove/re-add where the re-add omits an explicit count does not
-inherit the prior incarnation's stale count — the entry stays absent and the
-default applies. This is the third same-id-re-add map-lifecycle gap closed in
-this loop, after the #5990 ip-monitor `ipState`/`ipDebts`/`ipThresholdState`
-purge. The per-RG cleanup-on-removal maps are: `holdTimer` (stopped, #5245),
-`monitorWeights` (interface + re-derivable ip debt), `garpCounts` (#6027), and
-the group itself.
+**Per-RG GARP count derived directly from config (#6027 / #20543).**
+`Manager.garpCounts` became write-only once `triggerGARP` stopped reading it;
+#20543 removed the dead map so no stale per-RG GARP state can be retained on
+`Manager`, and `AnnounceBurstCount` reads `cfg.Chassis.Cluster.RedundancyGroups`
+directly on every announce. The per-RG cleanup-on-removal maps are: `holdTimer`
+(stopped, #5245), `monitorWeights` (interface + re-derivable ip debt), and the
+group itself.
 
 `LinkAttrsUp` is exported because the same carrier-aware read is needed
 outside the monitor loop:

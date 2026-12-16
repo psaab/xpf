@@ -176,7 +176,7 @@ func TestEveryRGKeyedMapIsPurgedOnRemoval8435(t *testing.T) {
 	for _, f := range fields {
 		found[f.name] = true
 	}
-	for _, want := range []string{"groups", "monitorWeights", "garpCounts", "transferOverrides"} {
+	for _, want := range []string{"groups", "monitorWeights", "transferOverrides"} {
 		if !found[want] {
 			t.Fatalf("the reflection enumeration did not find Manager.%s, which IS "+
 				"an RG-keyed map. The scan is broken, not the tree — a clean result "+

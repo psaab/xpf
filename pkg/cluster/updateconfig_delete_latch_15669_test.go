@@ -3,6 +3,8 @@ package cluster
 import (
 	"testing"
 	"time"
+
+	"github.com/psaab/xpf/pkg/l2announce"
 )
 
 // #15669: deleting heartbeat-interval, heartbeat-threshold,
@@ -40,8 +42,8 @@ func TestUpdateConfigUnsetRevertsHeartbeatControlGARP15669(t *testing.T) {
 	if m.controlInterface != "em0" {
 		t.Fatalf("after set: controlInterface = %q, want %q", m.controlInterface, "em0")
 	}
-	if got, ok := m.garpCounts[1]; !ok || got != 7 {
-		t.Fatalf("after set: garpCounts[1] = (%d, present=%v), want (7, true)", got, ok)
+	if got, _, _ := AnnounceBurstCount(fullConfigWithCluster(set), 1); got != 7 {
+		t.Fatalf("after set: AnnounceBurstCount = %d, want 7", got)
 	}
 
 	// --- Delete every knob: same RG, no gratuitous-arp-count, and the
@@ -62,9 +64,9 @@ func TestUpdateConfigUnsetRevertsHeartbeatControlGARP15669(t *testing.T) {
 		t.Errorf("after unset: controlInterface = %q, want %q (deleted control-interface latched)",
 			m.controlInterface, "")
 	}
-	if got, ok := m.garpCounts[1]; ok {
-		t.Errorf("after unset: garpCounts[1] = %d, want absent so the default burst applies "+
-			"(deleted gratuitous-arp-count latched)", got)
+	if got, _, _ := AnnounceBurstCount(fullConfigWithCluster(unset), 1); got != l2announce.DefaultAnnounceBurstCount {
+		t.Errorf("after unset: AnnounceBurstCount = %d, want default %d",
+			got, l2announce.DefaultAnnounceBurstCount)
 	}
 
 	// --- Control: a changed nonzero timing still registers as diverged
@@ -112,7 +114,7 @@ func TestUpdateConfigUnsetRevertsHeartbeatControlGARP15669(t *testing.T) {
 		t.Errorf("after re-set: hbInterval=%v hbThreshold=%d controlInterface=%q, want 250ms/9/em0",
 			m.hbInterval, m.hbThreshold, m.controlInterface)
 	}
-	if got, ok := m.garpCounts[1]; !ok || got != 7 {
-		t.Errorf("after re-set: garpCounts[1] = (%d, present=%v), want (7, true)", got, ok)
+	if got, _, _ := AnnounceBurstCount(fullConfigWithCluster(set), 1); got != 7 {
+		t.Errorf("after re-set: AnnounceBurstCount = %d, want 7", got)
 	}
 }

@@ -116,14 +116,6 @@ func (m *Manager) updateConfig(cfg *config.ClusterConfig, source clusterConfigUp
 					delete(m.monitorWeights, k)
 				}
 			}
-			// Purge the per-RG GARP count so a same-id re-add that omits an
-			// explicit gratuitous-arp-count does not inherit this incarnation's
-			// stale count (#6027). garpCounts is only WRITTEN when the config
-			// sets a positive count, so a re-add with no explicit count relies
-			// on the map entry being absent to fall back to the default. The
-			// third same-id-re-add map-lifecycle gap in this loop after #5990
-			// (ip-monitor ipState/ipDebts/ipThresholdState).
-			delete(m.garpCounts, id)
 			// #8435: the FOURTH same-id-re-add map-lifecycle gap in this loop.
 			//
 			// transferOverrides is armed between
@@ -410,18 +402,6 @@ func (m *Manager) updateConfig(cfg *config.ClusterConfig, source clusterConfigUp
 		m.takeoverHoldTime = DefaultTakeoverHoldTime
 	}
 
-	// Store GARP counts and update monitor groups.
-	// #15669: delete the entry when the RG no longer authors a positive
-	// count, mirroring the removed-RG purge (#6027). Writing only on a
-	// positive count latched the last committed burst for a group that
-	// had deleted gratuitous-arp-count; an absent entry is the default.
-	for _, rg := range cfg.RedundancyGroups {
-		if rg.GratuitousARPCount > 0 {
-			m.garpCounts[rg.ID] = rg.GratuitousARPCount
-		} else {
-			delete(m.garpCounts, rg.ID)
-		}
-	}
 	// Reconcile installed interface-monitor debt against the new desired
 	// monitor set BEFORE electing, so a monitor the operator just removed or
 	// changed cannot strand this node with stale weight debt (#5080).
