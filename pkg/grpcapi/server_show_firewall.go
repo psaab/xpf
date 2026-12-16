@@ -104,7 +104,7 @@ func (s *Server) writeFirewallNotEnforcingWarning(buf *strings.Builder) {
 // as the original).
 func (s *Server) showFirewall(cfg *config.Config, buf *strings.Builder) {
 	s.writeFirewallStaleCounterWarning(buf)
-	hasFilters := cfg != nil && (len(cfg.Firewall.FiltersInet) > 0 || len(cfg.Firewall.FiltersInet6) > 0)
+	hasFilters := firewallshow.HasAnyFilters(cfg)
 	if !hasFilters {
 		buf.WriteString("No firewall filters configured\n")
 		return
@@ -260,6 +260,7 @@ func (s *Server) showFirewall(cfg *config.Config, buf *strings.Builder) {
 	}
 	printFilters("inet", cfg.Firewall.FiltersInet)
 	printFilters("inet6", cfg.Firewall.FiltersInet6)
+	printFilters("bridge", cfg.Firewall.FiltersBridge)
 	if readErr != nil {
 		fmt.Fprintf(buf, "warning: filter counter read failed (hit counts may be incomplete): %v\n", readErr)
 	}
@@ -619,6 +620,9 @@ func (s *Server) showFirewallFilter(req *pb.ShowTextRequest, cfg *config.Config,
 			} else if f, ok := cfg.Firewall.FiltersInet6[filterName]; ok {
 				filter = f
 				family = "inet6"
+			} else if f, ok := cfg.Firewall.FiltersBridge[filterName]; ok {
+				filter = f
+				family = "bridge"
 			}
 		case "inet":
 			filter = cfg.Firewall.FiltersInet[filterName]
@@ -626,6 +630,9 @@ func (s *Server) showFirewallFilter(req *pb.ShowTextRequest, cfg *config.Config,
 		case "inet6":
 			filter = cfg.Firewall.FiltersInet6[filterName]
 			family = "inet6"
+		case "bridge":
+			filter = cfg.Firewall.FiltersBridge[filterName]
+			family = "bridge"
 		default:
 			fmt.Fprintf(buf, "invalid family: %s\n", requestedFamily)
 			return &pb.ShowTextResponse{Output: buf.String()}, nil
@@ -708,10 +715,13 @@ func (s *Server) showFirewallFilter(req *pb.ShowTextRequest, cfg *config.Config,
 				}
 				for cloneName := range cloneHas16464 {
 					var cloneFilter *config.FirewallFilter
-					if family == "inet" {
+					switch family {
+					case "inet":
 						cloneFilter = cfg.Firewall.FiltersInet[cloneName]
-					} else {
+					case "inet6":
 						cloneFilter = cfg.Firewall.FiltersInet6[cloneName]
+					case "bridge":
+						cloneFilter = cfg.Firewall.FiltersBridge[cloneName]
 					}
 					if cloneFilter == nil {
 						continue

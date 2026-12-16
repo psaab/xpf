@@ -604,12 +604,13 @@ func PoliciesFilterForms(base, view, filter string) ([]string, bool) {
 
 // FirewallFilterForms decodes `firewall-filter:<name>[:<family>]` (and the
 // effective twin) the way showFirewallFilter does: the LAST colon splits
-// the family, and only inet/inet6 are families the handler honours.
+// the family, and inet/inet6 (plus bridge for non-effective raw views, #20284)
+// are the families the handler honours.
 func FirewallFilterForms(topic, prefix, base string, effective bool) ([]string, bool) {
 	rest := strings.TrimPrefix(topic, prefix)
 	name, family := rest, ""
 	if idx := strings.LastIndex(rest, ":"); idx > 0 {
-		if fam := rest[idx+1:]; fam == "inet" || fam == "inet6" {
+		if fam := rest[idx+1:]; fam == "inet" || fam == "inet6" || (!effective && fam == "bridge") {
 			name, family = rest[:idx], fam
 		}
 	}
