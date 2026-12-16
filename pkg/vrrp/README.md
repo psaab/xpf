@@ -1094,20 +1094,56 @@ both shapes plus a control, and `reth_rg_ssot_6781_test.go` asserts they still
 read it from one place (neither collector may compare `.RedundancyGroup` or
 name-test for `"reth"` itself).
 
-### Advert capacity — per-family VIP cardinality (#6779)
+### Advert capacity — per-family VIP cardinality and effective MTU (#6779, #19453)
 
 RFC 5798 §5.2.4 makes an advertisement's "Count IPvX Addr" a single byte, so
-one advert carries at most **255** addresses of a family. `Marshal` REFUSES an
-out-of-range count rather than truncating it (#5090). Combined with the IPv6
-link-local prepend above, the ceiling on **configured** VIPs is:
+one advert carries at most **255** wire addresses of a family. `Marshal`
+REFUSES an out-of-range count rather than truncating it (#5090). In addition,
+#19453 enforces an **MTU-derived unfragmented advertisement ceiling**: an IPv6
+VRRP advertisement larger than the interface L3 MTU would be fragmented by the
+kernel with Next-Header 44, which peers drop, and an IPv4 advertisement sent
+with `DF` fails `EMSGSIZE`.
 
-| Family | Configured VIP ceiling | Why |
-|---|---|---|
-| IPv4 | 255 (`MaxAdvertAddrCount`) | no prepend — every slot is a configured VIP |
-| IPv6 | 254 (`MaxAdvertAddrCount - 1`) | slot 0 is the mandatory link-local prepend |
+For a link with L3 MTU `M` (`VRRPAdvertPacketLen` /
+`MaxVRRPVirtualAddressesForMTU` in
+`pkg/config/compiler_validate_strict_vrrp_vipcount.go`,
+`MaxConfiguredVIPs` / `MaxConfiguredVIPsForMTU` in `pkg/vrrp/packet.go`, and
+`checkAdvertCapacity` / `checkAdvertCapacityForMTU` in
+`pkg/vrrp/advert_capacity.go`):
 
-`MaxConfiguredVIPs(isIPv6)` (`packet.go`) derives both from
-`MaxAdvertAddrCount`, so the subtraction lives in one place.
+- **IPv4 packet length:** `20 (IPv4 hdr) + 8 (VRRPv3 hdr) + 4 * N` bytes ->
+  `min(255, floor((M - 28) / 4))`.
+- **IPv6 packet length:** `40 (IPv6 hdr) + 8 (VRRPv3 hdr) + 16 * (N + 1)` bytes
+  (slot 0 is the mandatory link-local prepend) ->
+  `min(254, floor((M - 48) / 16) - 1)`.
+
+| Family | Wire ceiling | Default 1500-byte MTU ceiling | Why |
+|---|---|---|---|
+| IPv4 | 255 (`MaxAdvertAddrCount`) | 255 (`20 + 8 + 255*4 = 1048 <= 1500`) | no prepend; shrinks only on sub-1048 MTUs |
+| IPv6 | 254 (`MaxAdvertAddrCount - 1`) | **89** (`40 + 8 + 90*16 = 1488 <= 1500`; 90 -> 1504 > 1500) | slot 0 is the mandatory link-local prepend; 90+ VIPs are rejected at default 1500 MTU while higher interface MTUs permit more up to 254 |
+
+Effective MTU selection (`vrrpEffectiveParentMTU`, `vrrpEffectiveUnitMTU`, and
+`vrrpEffectiveUntaggedRethMTU` in
+`pkg/config/compiler_validate_strict_vrrp_vipcount.go`) inspects only the
+interface's own `ifc.MTU` and `ifc.Units` (never RETH member interfaces),
+defaulting to `DefaultVRRPEffectiveMTU` (1500) when unset:
+
+- **`irb` SVIs:** independent logical units (`unit.MTU` > `ifc.MTU` > 1500).
+- **Non-`irb` parent MTU (`vrrpEffectiveParentMTU`):** first zone-referenced
+  enabled untagged non-tunnel unit with `MTU > 0`; if no enabled untagged
+  non-tunnel unit is zone-referenced, the lowest-numbered enabled untagged
+  non-tunnel unit with `MTU > 0`; otherwise `ifc.MTU` (defaulting to 1500).
+- **Tagged VLAN units (`unit.VlanID > 0`):** `unit.MTU` clamped to
+  `effectiveParent` (falling back to `effectiveParent` when unset).
+- **Non-`irb` untagged units:** zone-referenced units or units with
+  `unit.MTU <= 0` use `effectiveParent`; otherwise `unit.MTU`.
+- **Untagged RETHs (`vrrpEffectiveUntaggedRethMTU`):** `parentMTU` if `> 0`,
+  else the lowest-numbered enabled untagged non-tunnel unit with `MTU > 0`,
+  else 1500.
+
+`MaxConfiguredVIPs(isIPv6)` (`packet.go`) derives the wire ceiling from
+`MaxAdvertAddrCount`, and `MaxConfiguredVIPsForMTU(isIPv6, mtu)` (`packet.go`)
+applies the effective-MTU bound on top.
 
 **Canonical VIP-set identity (#11482, #17150).** Virtual addresses are an ordered set:
 the first spelling of each canonical address/prefix identity is retained, and
@@ -1126,35 +1162,51 @@ exclusion key is the `net.IP` lookup form `10.0.0.1` (#2516); a mapped
 prefix below /96 has no v4 prefix equivalent and parses as the same v4
 host identity (`10.0.0.1/32`), so actuation and GARP agree it is IPv4.
 
-**Why an oversized set was more than a malformed packet.** `sendAdvert`
-discards a `Marshal` failure at `slog.Debug`, and `becomeMaster` claimed the
-VIP set and published MASTER **before** calling it. An oversized family
-therefore produced an owner that advertised **nothing**: the peer's
-`masterDownTimer` expired and it promoted too — both nodes answering ARP for
-the same VIPs — or, with the same config synced to both nodes, no node could
-advertise and the VIPs were stranded. Note the failure is *silent* at a default
-log level, so it presented as an unexplained dual-master.
+**Why an oversized set was more than a malformed packet.** A `Marshal` or
+MTU-size failure prevents the owner from advertising on the wire, so the peer's
+`masterDownTimer` expires and it promotes too — both nodes answering ARP/NDP
+for the same VIPs — or, with the same config synced to both nodes, no node can
+advertise and the VIPs are stranded.
 
-Three layers now close it, and the cap is enforced at each:
+Four enforcement layers now close both wire-count and MTU-derived overflow:
 
 1. **Commit** — `validateVRRPVIPCountStrict` (`pkg/config`) hard-rejects an
-   over-capacity set at `commit` / `commit-check`, covering BOTH VIP sources:
-   explicit `vrrp-group ... virtual-address`, and the RETH-derived instances
-   where a redundancy-group interface's own unit addresses become the
+   over-capacity set against `MaxVRRPVirtualAddressesForMTU` (e.g. 90 IPv6 VIPs
+   at default 1500 MTU) at `commit` / `commit-check`, covering BOTH VIP
+   sources: explicit `vrrp-group ... virtual-address`, and the RETH-derived
+   instances where a redundancy-group interface's own unit addresses become the
    advertised set (`CollectRethInstances`). Per #1960 no-brick the tolerant
    load / peer-sync path downgrades it to a warning
    (`opts.lenientVRRPVIPCount`).
 2. **Instance construction** — `UpdateInstances` refuses to build an
-   instance whose VIP set cannot advertise, same doctrine as the #4573 VRID
-   guard, so a leniently-loaded config leaves the group out of the election
-   rather than seating a silent non-advertiser.
-3. **Ownership** — `becomeMaster` consults `vi.getAdvertCapacityErr()` and returns
-   false **before** `setState`/`addVIPs`, so the VIPs are never claimed. This is
-   the #5082 "do not claim what you cannot back" rule applied to the advert
-   instead of to VIP actuation. The predicate is initialized in `newInstance`
-   and recomputed under `vi.mu` on each in-place VIP-set update (#10780), so the
+   instance whose VIP set cannot advertise within the link's wire and MTU
+   limits, same doctrine as the #4573 VRID guard, so a leniently-loaded config
+   leaves the group out of the election rather than seating a silent
+   non-advertiser.
+3. **Ownership promotion (`becomeMaster`)** — `becomeMaster` performs a first
+   capacity check via `vi.getAdvertCapacityErr()` and returns false **before**
+   `setState`/`addVIPs` so an already-invalid set claims nothing. To close the
+   TOCTOU window against a concurrent `updateInterfaceMTU` or
+   `updateVIPsWithMTU` demotion (#19453), `becomeMaster` performs a **second**
+   capacity re-check under `vi.vipMu` (after transient `setState(StateMaster)`
+   and strictly **before** `addVIPsLocked`): if invalidated, it immediately
+   reverts to `StateBackup`, emits the event, and returns false without adding
+   any VIP. The predicate is initialized in `newInstance` and recomputed under
+   `vi.mu` on each in-place VIP-set or MTU update (#10780, #19453), so the
    ~97ms RETH retry path pays a nil check and an operator-facing `Error` is
-   logged only on the configuration change, not on every retry.
+   logged only on the configuration or MTU transition, not on every retry.
+4. **Runtime MTU demotion (`updateInterfaceMTU` / `demoteMasterForCapacityLocked`)**
+   — when an interface's live L3 MTU drops at runtime (observed via netlink
+   link updates or in-place VIP+MTU updates) below the size needed for an active
+   MASTER's configured VIPs, `updateInterfaceMTU` (`instance_vipupdate.go`)
+   acquires `vipMu`, removes all VIPs (`removeVIPsLocked`), transitions
+   fail-closed to `StateBackup` before publishing BACKUP, signals `mtuStateCh`
+   so the run loop reconciles timers, and surfaces any VIP removal error via
+   `surfaceStaleVIP`. When MTU later recovers, `updateInterfaceMTU` clears
+   `advertCapacityErr` and signals `mtuStateCh` so `stepBackup` re-arms
+   `masterDownTimer`. In addition, `sendPacket` / `sendPacketIPv6` refuse to
+   emit an advert whose L3 packet size exceeds the cached interface MTU (with
+   `IPV6_DONTFRAG=1` set best-effort on IPv6 raw sockets).
 
 Because `pkg/vrrp` imports `pkg/config` and never the reverse, the cap is
 necessarily spelled in both packages

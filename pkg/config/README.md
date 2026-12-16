@@ -1318,34 +1318,52 @@ strict path (warned tolerant) because xpf auto-derives the virtual-router
 link-local (#5089) with no per-group override. Garbage literals that parse
 as neither CIDR nor IP remain the #7577 empty gate's concern.
 
-**VRRP virtual-address count must fit one advertisement (#6779):** RFC 5798
-§5.2.4 makes an advertisement's "Count IPvX Addr" a single byte, so one advert
-carries at most 255 addresses of a family — 254 for IPv6, where §6.1 reserves
-the first slot for the mandatory link-local address `pkg/vrrp`
-`sendPacketIPv6` prepends. `pkg/vrrp` `Marshal` REFUSES an out-of-range count
-rather than truncating it (#5090), and `sendAdvert` discards that error at
-`slog.Debug`, so an oversized set made EVERY advert fail — **after**
-`becomeMaster` had already claimed the VIPs and published MASTER. The node then
-owned the addresses while emitting nothing: the peer stopped hearing a master,
-promoted itself, and both answered for the same addresses; with the same config
-synced to both nodes, the addresses were stranded with no advertising owner.
-`validateVRRPVIPCountStrict`
-(`compiler_validate_strict_vrrp_vipcount.go`) rejects such a set at commit,
-covering BOTH VIP sources: the explicit `vrrp-group ... virtual-address` list,
-and the RETH-derived instances where a redundancy-group interface's own unit
-addresses BECOME the advertised set (`CollectRethInstances`) — a gate walking
-only `unit.VRRPGroups` would miss the RETH path entirely. It mirrors
-`CollectRethInstances`' early return, so `no-reth-vrrp` / `private-rg-election`
-(no synthesized RETH VRRP instance) is not rejected. The tolerant load/peer-sync
-path downgrades to a warning (`lenientVRRPVIPCount`, #1960 no-brick); the
-`pkg/vrrp` runtime guards independently refuse to build the instance
-(`UpdateInstances`) and refuse to claim MASTER (`becomeMaster`), so a
-leniently-loaded oversized set is held out of the election rather than seated as
-a silent non-advertiser. The cap is spelled in both packages
-(`MaxVRRPVirtualAddressesIPv4/IPv6` here, `MaxConfiguredVIPs` there) because
-`pkg/vrrp` imports `pkg/config` and not the reverse; they are bound by a
-behavioural agreement test in `pkg/vrrp` that measures what the real `Marshal`
-accepts rather than pinning either side to a literal. Same doctrine as #4826.
+**VRRP virtual-address count must fit one unfragmented advertisement (#6779, #19453):**
+RFC 5798 §5.2.4 makes an advertisement's "Count IPvX Addr" a single byte, so
+one advert carries at most 255 wire addresses of a family — 254 configured VIPs
+for IPv6, where §6.1 reserves slot 0 for the mandatory link-local address
+`pkg/vrrp` `sendPacketIPv6` prepends. `pkg/vrrp` `Marshal` REFUSES an
+out-of-range count rather than truncating it (#5090). On top of the wire-format
+ceiling, #19453 enforces an **MTU-derived unfragmented packet ceiling**
+(`DefaultVRRPEffectiveMTU = 1500`, `VRRPAdvertPacketLen`,
+`MaxVRRPVirtualAddressesForMTU` in `compiler_validate_strict_vrrp_vipcount.go`):
+
+- **IPv4:** `20 + 8 + 4*N <= MTU` -> `min(255, floor((MTU - 28) / 4))` (255 at
+  1500 MTU; shrinks only on sub-1048 MTUs).
+- **IPv6:** `40 + 8 + 16*(N+1) <= MTU` -> `min(254, floor((MTU - 48) / 16) - 1)`
+  (**89** configured VIPs at default 1500 MTU; 90 yields 1504 bytes and is
+  rejected, while higher interface MTUs permit more up to the 254 wire ceiling).
+
+Effective MTU is derived from the interface's own `ifc.MTU` and `ifc.Units`
+(`vrrpEffectiveParentMTU`, `vrrpEffectiveUnitMTU`, `vrrpEffectiveUntaggedRethMTU`):
+`irb` SVIs use `unit.MTU` > `ifc.MTU` > 1500; non-`irb` parent MTU prefers the
+first zone-referenced (else lowest-numbered) enabled untagged non-tunnel unit
+MTU > 0 else `ifc.MTU`; tagged VLAN units (`unit.VlanID > 0`) clamp `unit.MTU`
+to `effectiveParent`; untagged RETHs check `parentMTU` before unit MTU.
+
+Even though `sendAdvert` now records per-family TX failure counters, status
+errors, and rate-limited warnings (#20341), a MASTER that cannot emit valid
+unfragmented adverts still holds VIPs while advertising nothing on the wire —
+causing the peer to promote (dual-master) or stranding the VIPs with no
+advertising owner. `validateVRRPVIPCountStrict`
+(`compiler_validate_strict_vrrp_vipcount.go`) rejects over-capacity sets
+against `MaxVRRPVirtualAddressesForMTU` at commit, covering BOTH VIP sources:
+explicit `vrrp-group ... virtual-address`, and RETH-derived instances where a
+redundancy-group interface's own unit addresses become the advertised set
+(`CollectRethInstances`). It mirrors `CollectRethInstances`' early return, so
+`no-reth-vrrp` / `private-rg-election` (no synthesized RETH VRRP instance) is
+not rejected. The tolerant load/peer-sync path downgrades to a warning
+(`lenientVRRPVIPCount`, #1960 no-brick); the `pkg/vrrp` runtime guards
+independently refuse to build the instance (`UpdateInstances`), refuse to claim
+MASTER (`becomeMaster`, with both a pre-`setState` check and a post-`setState`
+TOCTOU re-check under `vipMu` before VIP addition), and demote + withdraw VIPs
+fail-closed on live MTU drops (`updateInterfaceMTU` /
+`demoteMasterForCapacityLocked`, #19453). The wire ceilings are spelled in both
+packages (`MaxVRRPVirtualAddressesIPv4/IPv6` here, `MaxConfiguredVIPs` /
+`MaxConfiguredVIPsForMTU` in `pkg/vrrp/packet.go`) because `pkg/vrrp` imports
+`pkg/config` and not the reverse; they are bound by a behavioural agreement
+test in `pkg/vrrp` that measures what the real `Marshal` accepts rather than
+pinning either side to a literal. Same doctrine as #4826.
 
 Canonical CIDR aliases within a desired set are treated as one VIP (#11482):
 collection retains the first spelling, and strict capacity validation counts

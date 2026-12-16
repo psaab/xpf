@@ -63,12 +63,13 @@ func ifaceMTU(iface *net.Interface) int {
 // the behaviour of every VIP-less instance in one step; that belongs in its
 // own change rather than riding along with this fix.
 //
-// Why this is fatal rather than degraded: sendAdvert discards the Marshal error
-// at slog.Debug, so the failure is silent on a default log level. A node that
-// has claimed ownership and cannot advertise holds the VIPs while emitting
-// nothing — the peer's masterDownTimer expires and it promotes too, so both
-// nodes answer ARP for the same VIP (dual-master), or, if the peer shares the
-// same unsendable config, the VIP is stranded with no advertising owner.
+// Why this is fatal rather than degraded: even though sendAdvert surfaces TX
+// failures via per-family counters and rate-limited warnings (#20341), a node
+// that has claimed ownership and cannot emit a legal unfragmented advert holds
+// the VIPs while putting nothing on the wire — the peer's masterDownTimer
+// expires and it promotes too, so both nodes answer ARP/NDP for the same VIP
+// (dual-master), or, if the peer shares the same unsendable config, the VIP is
+// stranded with no advertising owner.
 //
 // The check is per-family and ANY failing configured family fails the whole
 // instance: the families share one VRID and one ownership claim, so a family
