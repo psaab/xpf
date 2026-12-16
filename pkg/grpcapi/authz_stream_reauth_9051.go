@@ -139,6 +139,12 @@ func (w *authzRecvStream) RecvMsg(m any) error {
 	} else {
 		err = w.ServerStream.RecvMsg(m)
 	}
+	if !already {
+		disarmErr := disarmPrimaryBodyTimeout(w.baseCtx)
+		if err == nil && disarmErr != nil {
+			return status.FromContextError(disarmErr).Err()
+		}
+	}
 	if err != nil {
 		return err
 	}

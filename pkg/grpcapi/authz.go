@@ -472,9 +472,14 @@ func emptyStreamRequest17175(fullMethod string) any {
 // RecvMsg exactly once (the generated wrapper) before the body, so
 // the full verdict lands before any handler logic runs.
 func (s *Server) principalStreamInterceptor(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-	if err := disarmPrimaryBodyTimeout(ss.Context()); err != nil {
+	if err := ss.Context().Err(); err != nil {
 		return status.FromContextError(err).Err()
 	}
+	// Keep the #20139 pre-decode body budget and timeout armed until the
+	// stream's first RecvMsg completes in authzRecvStream (or the stream
+	// returns early), so stalled partial-body streaming RPCs cannot bypass
+	// primaryBodyGate before RecvMsg.
+	defer disarmPrimaryBodyTimeout(ss.Context())
 	authorizedCtx, err := s.authorizeStreamOpenContext(ss.Context(), info.FullMethod)
 	if err != nil {
 		return err

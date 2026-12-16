@@ -249,15 +249,24 @@ func (s *Server) primaryInTapHandle(ctx context.Context, info *tap.Info) (contex
 			return nil, status.Error(codes.Unavailable, "connection closing due to idle timeout")
 		}
 	}
-	return newPrimaryBodyTimeoutCtx(ctx, primaryBodyReceiveTimeout), nil
+	// #20139: bound concurrent in-flight pre-decode request bodies per UID and
+	// globally (with a root/superuser reserve) BEFORE grpc-go registers the
+	// stream, grants WINDOW_UPDATEs, or allocates recvAndDecompress buffers.
+	releaseBody, admitted := s.primaryBodyGateFor().tryAcquire(p)
+	if !admitted {
+		return nil, status.Error(codes.ResourceExhausted, "in-flight request body limit reached; retry shortly")
+	}
+	return newPrimaryBodyTimeoutCtx(ctx, primaryBodyReceiveTimeout, releaseBody), nil
 }
 
 type primaryBodyTimeoutKey struct{}
 
 // primaryBodyTimeoutCtx enforces a disarmable pre-body receive timeout on the
 // transport stream context without shortening the parent RPC's Deadline() once
-// disarmed. Mirrors fabricBodyTimeoutCtx (#19221) while keeping the primary
-// and fabric stacks completely decoupled.
+// disarmed, and releases the #20139 primaryBodyGate slot exactly once when the
+// pre-decode phase ends (disarm, timeout, or parent cancel). Mirrors
+// fabricBodyTimeoutCtx (#19221) while keeping the primary and fabric stacks
+// completely decoupled.
 type primaryBodyTimeoutCtx struct {
 	parent     context.Context
 	done       chan struct{}
@@ -265,22 +274,32 @@ type primaryBodyTimeoutCtx struct {
 	err        error
 	timer      *time.Timer
 	stopParent func() bool
+	onRelease  func()
 	disarmed   bool
 }
 
-func newPrimaryBodyTimeoutCtx(parent context.Context, timeout time.Duration) context.Context {
-	if parent == nil || parent.Err() != nil || timeout <= 0 {
+func newPrimaryBodyTimeoutCtx(parent context.Context, timeout time.Duration, onRelease func()) context.Context {
+	if parent == nil || parent.Err() != nil {
+		if onRelease != nil {
+			onRelease()
+		}
+		return parent
+	}
+	if timeout <= 0 && onRelease == nil {
 		return parent
 	}
 	c := &primaryBodyTimeoutCtx{
-		parent: parent,
-		done:   make(chan struct{}),
+		parent:    parent,
+		done:      make(chan struct{}),
+		onRelease: onRelease,
 	}
 	c.mu.Lock()
 	c.stopParent = context.AfterFunc(parent, func() {
 		c.finish(parent.Err())
 	})
-	c.timer = time.AfterFunc(timeout, c.onTimeout)
+	if timeout > 0 {
+		c.timer = time.AfterFunc(timeout, c.onTimeout)
+	}
 	c.mu.Unlock()
 	return c
 }
@@ -310,7 +329,12 @@ func (c *primaryBodyTimeoutCtx) disarm() error {
 	c.mu.Lock()
 	if c.err != nil {
 		err := c.err
+		rel := c.onRelease
+		c.onRelease = nil
 		c.mu.Unlock()
+		if rel != nil {
+			rel()
+		}
 		return err
 	}
 	if c.disarmed {
@@ -320,9 +344,14 @@ func (c *primaryBodyTimeoutCtx) disarm() error {
 	c.disarmed = true
 	timer := c.timer
 	c.timer = nil
+	rel := c.onRelease
+	c.onRelease = nil
 	c.mu.Unlock()
 	if timer != nil {
 		timer.Stop()
+	}
+	if rel != nil {
+		rel()
 	}
 	return nil
 }
@@ -337,10 +366,15 @@ func (c *primaryBodyTimeoutCtx) onTimeout() {
 	stopParent := c.stopParent
 	c.stopParent = nil
 	c.timer = nil
+	rel := c.onRelease
+	c.onRelease = nil
 	close(c.done)
 	c.mu.Unlock()
 	if stopParent != nil {
 		stopParent()
+	}
+	if rel != nil {
+		rel()
 	}
 }
 
@@ -357,10 +391,15 @@ func (c *primaryBodyTimeoutCtx) finish(err error) {
 	timer := c.timer
 	c.timer = nil
 	c.stopParent = nil
+	rel := c.onRelease
+	c.onRelease = nil
 	close(c.done)
 	c.mu.Unlock()
 	if timer != nil {
 		timer.Stop()
+	}
+	if rel != nil {
+		rel()
 	}
 }
 

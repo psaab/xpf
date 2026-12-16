@@ -989,6 +989,12 @@ func (s *Server) buildPrimaryServer() *grpc.Server {
 	// request — never metadata — so #5883's strip cannot change its verdict.
 	unary := append([]grpc.UnaryServerInterceptor{s.principalUnaryInterceptor}, loopbackUnary...)
 	stream := append([]grpc.StreamServerInterceptor{s.principalStreamInterceptor}, loopbackStream...)
+	s.setPrimaryBodyGate(newPrimaryBodyGate(
+		primaryMaxInFlightBodiesTotal,
+		primaryInFlightBodyRootReserve,
+		primaryMaxInFlightBodiesPerUID,
+		primaryMaxInFlightBodiesUnattributed,
+	))
 	return grpc.NewServer(
 		grpc.MaxHeaderListSize(primaryMaxHeaderListSize),
 		grpc.MaxRecvMsgSize(maxRecvMsgSize),
