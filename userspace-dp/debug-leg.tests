@@ -2976,6 +2976,12 @@ xpf-userspace-dp	fragment_overlap::tests::nat64_protocols_do_not_union_completio
 xpf-userspace-dp	fragment_overlap::tests::nat64_tcp_udp_trains_with_colliding_truncated_ids_complete_10861
 xpf-userspace-dp	fragment_overlap::tests::post_nat_sender_quota_is_per_tenant_14127
 xpf-userspace-dp	fragment_overlap::tests::translated_key_nat64_truncation_collision_9950
+xpf-userspace-dp	fuzz_targets::corpus_smoke::replay_icmp_v4_short_total_len_1_to_27_no_panic
+xpf-userspace-dp	fuzz_targets::corpus_smoke::replay_seed_corpus_filter_rewrite
+xpf-userspace-dp	fuzz_targets::corpus_smoke::replay_seed_corpus_fragments
+xpf-userspace-dp	fuzz_targets::corpus_smoke::replay_seed_corpus_icmp_embedded
+xpf-userspace-dp	fuzz_targets::corpus_smoke::replay_seed_corpus_parse_packet
+xpf-userspace-dp	fuzz_targets::corpus_smoke::replay_seed_corpus_tunnels
 xpf-userspace-dp	lb::dnat::concurrency_tests::dnat_raced_ack_cannot_erase_fin_and_reset_remains_terminal_v4_and_v6_19857
 xpf-userspace-dp	lb::dnat::concurrency_tests::dnat_stale_reverse_completion_cannot_mutate_replacement_generation_v4_and_v6_19858
 xpf-userspace-dp	lb::dnat::concurrency_tests::dnat_timestamp_update_is_monotonic_across_worker_skew_v4_and_v6_19856

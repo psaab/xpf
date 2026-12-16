@@ -21,8 +21,16 @@ from pathlib import Path
 from typing import Iterable, Mapping, Sequence
 
 FAMILY_TOKENS = ("frame", "nat", "session", "checksum")
+# #20402: seed-corpus fuzz replays lack the four family-name tokens above, yet
+# they are the crate's fuzz-derived no-panic oracle and must run in the
+# overflow-checked debug leg. Select the module explicitly by prefix.
+FAMILY_MODULE_PREFIXES = ("fuzz_targets::corpus_smoke::",)
 MAX_ARG_BYTES = 1 << 20
 TARGET_KINDS = ("bin", "test")
+
+
+def is_family_path(path: str) -> bool:
+    return any(token in path for token in FAMILY_TOKENS) or path.startswith(FAMILY_MODULE_PREFIXES)
 
 
 class CensusError(RuntimeError):
@@ -274,7 +282,7 @@ def validate(root: Path, listed: set[tuple[str, str]], ignored: set[tuple[str, s
         raise CensusError("registries overlap: a target-qualified path appears in more than one registry")
     live = set(listed)
     runnable = live - ignored
-    family = {key for key in live if any(token in key[1] for token in FAMILY_TOKENS)}
+    family = {key for key in live if is_family_path(key[1])}
     family_ignored = family & ignored
     family_runnable = family & runnable
     # #19163: every drift equation is evaluated before failing. Raising on the
@@ -340,9 +348,10 @@ def run_self_test() -> None:
         empty = parse_list_output("noise\n", "fixture", "--list")
     assert empty == set()
     assert "warning:" in warning.getvalue()
-    assert any(token in "afxdp::frame::tests::ok" for token in FAMILY_TOKENS)
-    assert not any(token in "afxdp::control::tests::ok" for token in FAMILY_TOKENS)
-    assert any(token in "afxdp::coordinator::tests::poll_timeout" for token in FAMILY_TOKENS)
+    assert is_family_path("afxdp::frame::tests::ok")
+    assert not is_family_path("afxdp::control::tests::ok")
+    assert is_family_path("afxdp::coordinator::tests::poll_timeout")
+    assert is_family_path("fuzz_targets::corpus_smoke::replay_seed_corpus_parse_packet")
     print("debug-leg census self-test: parser/classifier positive controls PASS")
 
 

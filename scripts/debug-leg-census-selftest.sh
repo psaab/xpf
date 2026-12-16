@@ -240,6 +240,63 @@ expect_fail "duplicate registry entry" "duplicate target/path" duplicate_registr
 expect_fail "unsorted registry" "registry is unsorted" unsorted_registry
 expect_fail "duplicate target path" "target collision" duplicate_target_path
 
+# #20402: seed-corpus fuzz replays must be selected into the overflow-checked
+# debug leg even though their paths carry none of the four family tokens.
+unregistered_corpus_smoke() {
+	python3 - "$1/census.json" <<'PY'
+import json
+import sys
+path = sys.argv[1]
+data = json.load(open(path, encoding="utf-8"))
+data["targets"][0]["listed"].append("fuzz_targets::corpus_smoke::replay_seed_corpus_parse_packet")
+json.dump(data, open(path, "w", encoding="utf-8"), separators=(",", ":"))
+PY
+}
+expect_fail "unregistered fuzz_targets::corpus_smoke replay (#20402)" \
+	"fuzz_targets::corpus_smoke::replay_seed_corpus_parse_packet" \
+	unregistered_corpus_smoke
+
+d=$(mk_fixture) || exit 1
+python3 - "$d/census.json" "$d/debug-leg.tests" <<'PY'
+import json, sys
+census_path, reg_path = sys.argv[1:]
+data = json.load(open(census_path, encoding="utf-8"))
+cell = "fuzz_targets::corpus_smoke::replay_seed_corpus_parse_packet"
+data["targets"][0]["listed"].append(cell)
+json.dump(data, open(census_path, "w", encoding="utf-8"), separators=(",", ":"))
+lines = open(reg_path, encoding="utf-8").read().splitlines()
+lines.append(f"fixture-bin\t{cell}")
+lines.sort()
+open(reg_path, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+PY
+if run_fixture "$d" >"$d/out" 2>&1; then
+	ok "registered fuzz_targets::corpus_smoke replay passes (#20402)"
+else
+	bad "registered fuzz_targets::corpus_smoke replay failed (#20402): $(cat "$d/out")"
+fi
+rm -rf "$d"
+
+if python3 - "$REPO_ROOT" <<'PY'
+import re, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+src = (root / "userspace-dp/src/fuzz_targets.rs").read_text(encoding="utf-8")
+tests = re.findall(r"#\[test\]\s*fn\s+([A-Za-z0-9_]+)\s*\(", src)
+assert len(tests) >= 6, f"expected >=6 corpus_smoke tests, found {tests}"
+reg_lines = (root / "userspace-dp/debug-leg.tests").read_text(encoding="utf-8").splitlines()
+assert reg_lines == sorted(reg_lines), "userspace-dp/debug-leg.tests is not sorted"
+reg_set = set(reg_lines)
+missing = [f"xpf-userspace-dp\tfuzz_targets::corpus_smoke::{t}" for t in tests
+           if f"xpf-userspace-dp\tfuzz_targets::corpus_smoke::{t}" not in reg_set]
+assert not missing, f"missing corpus_smoke cells in userspace-dp/debug-leg.tests: {missing}"
+PY
+then
+	ok "all userspace-dp/src/fuzz_targets.rs corpus_smoke tests are enrolled in sorted userspace-dp/debug-leg.tests (#20402)"
+else
+	bad "userspace-dp/debug-leg.tests missing corpus_smoke enrollments (#20402)"
+fi
+
 echo ""
 echo "debug-leg census self-test: $PASS passed, $FAILN failed"
 [ "$FAILN" -eq 0 ]
