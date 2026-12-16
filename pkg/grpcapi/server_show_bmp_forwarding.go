@@ -17,6 +17,7 @@ import (
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/forwarding"
 	pb "github.com/psaab/xpf/pkg/grpcapi/xpfv1"
+	"github.com/psaab/xpf/pkg/termsafe"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -36,13 +37,15 @@ func (s *Server) showBMP(sub string, buf *strings.Builder) {
 	fmt.Fprintf(buf, "  Listen:        %s\n", st.Listen)
 	fmt.Fprintf(buf, "  Table:         %s\n", st.Table)
 	if st.Error != "" {
-		fmt.Fprintf(buf, "  Error:         %s\n", st.Error)
+		fmt.Fprintf(buf, "  Error:         %s\n", termsafe.SanitizeForDisplay(st.Error))
 		return
 	}
 	fmt.Fprintf(buf, "  Connected:     %v\n", st.Stats.Connected)
 	fmt.Fprintf(buf, "  Provenance:    %s (%d prefixes)\n", st.State, st.PrefixCount)
-	if st.Stats.SysName != "" {
-		fmt.Fprintf(buf, "  Sender:        %s (%s)\n", st.Stats.SysName, st.Stats.SysDescr)
+	if st.Stats.SysName != "" || st.Stats.SysDescr != "" {
+		fmt.Fprintf(buf, "  Sender:        %s (%s)\n",
+			termsafe.SanitizeForDisplay(st.Stats.SysName),
+			termsafe.SanitizeForDisplay(st.Stats.SysDescr))
 	}
 	fmt.Fprintf(buf, "  Messages:      %d (routes=%d peer-ups=%d peer-downs=%d parse-errors=%d rejected=%d idle-drops=%d)\n",
 		st.Stats.Messages, st.Stats.Routes, st.Stats.PeerUps, st.Stats.PeerDowns,
