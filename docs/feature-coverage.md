@@ -708,14 +708,20 @@ the userspace dataplane admission boundary is in
   `archive-sites`) is accepted for Junos compatibility but **not implemented**
   and raises a commit advisory saying so (#7146) — xpf does not rotate or
   archive these files.
-- **NetFlow v9 / IPFIX**: 1-in-N sampling (IPFIX advertises the rate to
-  collectors via a sampler Options Template — Set ID 3, template 258,
-  `selectorAlgorithm`/`samplingPacketInterval`/`samplingPacketSpace`, scoped by
-  the group's Observation Domain ID; #3748. Note: xpf samples 1-in-N at
-  session-record granularity, so a collector scales the record COUNT by N but
-  must not multiply per-record volume — each record carries the full
-  per-session byte/packet counts. Active-timeout interim records are deferred,
-  #3748 sub-part a), per-collector write-health
+- **NetFlow v9 / IPFIX**: 1-in-N flow-granularity sampling (for sampled
+  groups with `SamplingRate > 1`, IPFIX advertises the rate to collectors via
+  a sampler Options Template — Set ID 3, template 258, RFC 7014
+  flow-selection IEs `flowSelectorAlgorithm` (390) / `samplingFlowInterval`
+  (396) / `samplingFlowSpacing` (397), scoped by `observationDomainId` (149);
+  `#3748`/`#5312`, replacing the removed PSAMP packet-selection IEs
+  304/305/306. Note: xpf samples 1-in-N at session-record granularity, so a
+  collector scales the flow population by N and must not multiply per-record
+  volume — each record carries the full per-session byte/packet counts.
+  Active-timeout interim delta records (`flow-active-timeout`, emitting
+  `FlowEndReasonActive`) are implemented for both IPFIX and NetFlow v9 via
+  the shared `FlowTracker`, `#15655`/`#15946`/`#16303`, with interim + final +
+  close-remainder deltas summing to the session total — see
+  `pkg/flowexport/README.md`), per-collector write-health
   (`show flow-monitoring statistics`, REST `/api/v1/services/flow-exporters`,
   `xpf_flow_export_collector_*` Prometheus metrics — a collector going
   unreachable surfaces write_failures + a state-change warn, #2464).
