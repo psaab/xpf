@@ -22,6 +22,9 @@ func (s *Server) renderMPLSInterfaces(cfg *config.Config, buf *strings.Builder) 
 	var liveIfaces []string
 	if live := mgmtview.FetchLiveMPLSStatus(s.dp); live != nil {
 		liveIfaces = live.Interfaces
+		if liveIfaces == nil {
+			liveIfaces = []string{}
+		}
 	}
 	buf.WriteString(routing.FormatMPLSInterfaces(cfg, liveIfaces))
 }

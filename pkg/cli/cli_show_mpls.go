@@ -61,6 +61,9 @@ func (c *CLI) showMPLSInterfaces() error {
 	var liveIfaces []string
 	if live := mgmtview.FetchLiveMPLSStatus(c.dp); live != nil {
 		liveIfaces = live.Interfaces
+		if liveIfaces == nil {
+			liveIfaces = []string{}
+		}
 	}
 	fmt.Print(routing.FormatMPLSInterfaces(cfg, liveIfaces))
 	return nil

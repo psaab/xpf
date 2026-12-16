@@ -1,13 +1,19 @@
 package routing
 
 import (
+	"errors"
 	"fmt"
+	"net"
 	"sort"
 	"strings"
 
 	"github.com/psaab/xpf/pkg/config"
 	"github.com/psaab/xpf/pkg/termsafe"
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
+
+var mplsInterfaceLinkByNameFn = netlink.LinkByName
 
 // MPLSLabelRow is one LFIB entry rendered by `show mpls label-table` and
 // `show route table mpls.0`.
@@ -164,8 +170,15 @@ func FormatMPLSLSPs(cfg *config.Config) string {
 	return b.String()
 }
 
-// FormatMPLSInterfaces renders `show mpls interface` with terminal display sanitization.
+// FormatMPLSInterfaces renders `show mpls interface` with terminal display
+// sanitization and real operational state derived from live dataplane
+// membership plus kernel link state (#20436). A nil liveIfaces slice indicates
+// that live dataplane status could not be fetched (reported as "Dataplane
+// unavailable" rather than "Up"); a non-nil slice represents an authoritative
+// live dataplane list.
 func FormatMPLSInterfaces(cfg *config.Config, liveIfaces []string) string {
+	liveAvailable := liveIfaces != nil
+	liveSet := make(map[string]bool, len(liveIfaces))
 	set := make(map[string]struct{})
 	if cfg != nil && cfg.Protocols.MPLS != nil {
 		for _, name := range cfg.Protocols.MPLS.Interfaces {
@@ -177,6 +190,13 @@ func FormatMPLSInterfaces(cfg *config.Config, liveIfaces []string) string {
 	for _, name := range liveIfaces {
 		if name != "" {
 			set[name] = struct{}{}
+			liveSet[name] = true
+			liveSet[config.LinuxIfName(name)] = true
+			if cfg != nil {
+				if resolved := cfg.ResolveKernelIfName(name); resolved != "" {
+					liveSet[resolved] = true
+				}
+			}
 		}
 	}
 	ifaces := make([]string, 0, len(set))
@@ -186,14 +206,82 @@ func FormatMPLSInterfaces(cfg *config.Config, liveIfaces []string) string {
 	sort.Strings(ifaces)
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "MPLS interfaces: %d enabled\n", len(ifaces))
+	fmt.Fprintf(&b, "MPLS interfaces: %d configured/active\n", len(ifaces))
 	if len(ifaces) == 0 {
 		b.WriteString("  (no MPLS-enabled interfaces)\n")
 		return b.String()
 	}
-	fmt.Fprintf(&b, "  %-20s %-10s\n", "Interface", "State")
+	fmt.Fprintf(&b, "  %-20s %-24s\n", "Interface", "State")
 	for _, name := range ifaces {
-		fmt.Fprintf(&b, "  %-20s %-10s\n", termsafe.SanitizeForDisplay(name), "Up")
+		inLive := liveSet[name] || liveSet[config.LinuxIfName(name)]
+		if !inLive && cfg != nil {
+			if resolved := cfg.ResolveKernelIfName(name); resolved != "" {
+				inLive = liveSet[resolved]
+			}
+		}
+		state := mplsInterfaceOperationalState(cfg, name, liveAvailable, inLive)
+		fmt.Fprintf(&b, "  %-20s %-24s\n", termsafe.SanitizeForDisplay(name), state)
 	}
 	return b.String()
+}
+
+func mplsInterfaceOperationalState(cfg *config.Config, name string, liveAvailable, inLive bool) string {
+	if !liveAvailable {
+		return "Dataplane unavailable"
+	}
+	present, up, err := lookupMPLSInterfaceLinkState(cfg, name)
+	if err != nil {
+		return "Unknown"
+	}
+	if !present {
+		return "Not present"
+	}
+	if !up {
+		return "Down"
+	}
+	if !inLive {
+		return "Down (not active)"
+	}
+	return "Up"
+}
+
+func lookupMPLSInterfaceLinkState(cfg *config.Config, name string) (present bool, up bool, err error) {
+	candidates := make([]string, 0, 4)
+	addCand := func(c string) {
+		if c == "" {
+			return
+		}
+		for _, existing := range candidates {
+			if existing == c {
+				return
+			}
+		}
+		candidates = append(candidates, c)
+	}
+	if cfg != nil {
+		addCand(cfg.ResolveKernelIfName(name))
+	}
+	addCand(config.LinuxIfName(name))
+	if strings.HasSuffix(name, ".0") {
+		addCand(config.LinuxIfName(strings.TrimSuffix(name, ".0")))
+	}
+	addCand(name)
+
+	for _, cand := range candidates {
+		link, lerr := mplsInterfaceLinkByNameFn(cand)
+		if lerr == nil && link != nil {
+			attrs := link.Attrs()
+			isUp := attrs != nil &&
+				attrs.Flags&net.FlagUp != 0 &&
+				attrs.OperState != netlink.OperDown &&
+				attrs.OperState != netlink.OperLowerLayerDown
+			return true, isUp, nil
+		}
+		var nf netlink.LinkNotFoundError
+		if errors.As(lerr, &nf) || errors.Is(lerr, unix.ENODEV) {
+			continue
+		}
+		return false, false, lerr
+	}
+	return false, false, nil
 }
