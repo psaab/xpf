@@ -394,6 +394,12 @@ def reduce_events(
     # Per-TID off-CPU state.
     off_start_ns: dict[int, int] = {}
     off_state: dict[int, str] = {}
+    # #20215: track worker schedule-out / schedule-in observability so a
+    # per-thread (`perf record -t`) trace that observes switch-outs without
+    # any schedule-ins cannot silently reduce to zero off-CPU and yield OUT.
+    switch_out_events = 0
+    switch_in_events = 0
+    closed_intervals = 0
 
     # Monotonicity guard: perf-script is time-ordered, but we still defend.
     prev_perf_ts_ns: int = -1
@@ -434,6 +440,8 @@ def reduce_events(
             # meant to measure.  Closing on schedule-in captures both
             # voluntary sleeps (woken, then scheduled) and involuntary
             # preemptions (runnable the whole time, later rescheduled).
+            if next_pid in worker_tids:
+                switch_in_events += 1
             if next_pid in worker_tids and next_pid in off_start_ns:
                 t_off = off_start_ns[next_pid]
                 delta_ns = t_event_wall_ns - t_off
@@ -452,6 +460,7 @@ def reduce_events(
                     off_start_ns.pop(next_pid, None)
                     off_state.pop(next_pid, None)
                 else:
+                    closed_intervals += 1
                     b = block_for_timestamp(t_off, boundaries_ns)
                     if 0 <= b < N_BLOCKS:
                         bi = bucket_index_for_ns(delta_ns)
@@ -471,6 +480,7 @@ def reduce_events(
             # tagged with its exit state (S/D/... = voluntary, R/R+ =
             # involuntary preemption).
             if prev_pid in worker_tids:
+                switch_out_events += 1
                 off_start_ns[prev_pid] = t_event_wall_ns
                 off_state[prev_pid] = prev_state
         elif event == "sched:sched_wakeup":
@@ -487,6 +497,15 @@ def reduce_events(
                 if 0 <= b < N_BLOCKS:
                     runtime_by_block[b] += rn
         # Other sched:* events: ignored.
+
+    if switch_out_events > 0 and closed_intervals == 0:
+        print(
+            f"NOTE: unobservable off-CPU closure: observed {switch_out_events} "
+            f"worker sched_switch switch-out(s) with 0 closed intervals "
+            f"(switch_in_events={switch_in_events}); capture likely lacked "
+            f"system-wide sched_switch (-a)",
+            file=warn_stream,
+        )
 
     # Emit 12 JSONL blocks.
     for b in range(N_BLOCKS):
@@ -536,6 +555,10 @@ def reduce_events(
             # Blocks may legitimately be [1, 30] s (see load_boundaries_ns),
             # so 12 blocks can span far more or less than 60 s.
             "block_span_ns": block_duration_ns,
+            # #20215: run-level interval closure observability counters.
+            "switch_out_events": switch_out_events,
+            "switch_in_events": switch_in_events,
+            "closed_intervals": closed_intervals,
         }
         # HIGH-2: stamp every emitted line with the drift-halt sentinel
         # so the classifier can emit SUSPECT without a separate marker.

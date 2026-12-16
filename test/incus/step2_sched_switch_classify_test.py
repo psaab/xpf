@@ -277,6 +277,39 @@ class TestClassifyInsufficientEvidence(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(meta["verdict"], "OUT")
 
+    def test_switch_out_only_with_passing_stat_runtime_is_insufficient_not_out_20215(self):
+        # #20215: per-thread perf captures record worker switch-outs without
+        # schedule-ins, reducing to 0 off-CPU even while stat_runtime passes.
+        # Classifier MUST emit INSUFFICIENT (rc=2), never OUT.
+        off_times = [0] * 12
+        shape_vals = [float(b + 1) for b in range(12)]
+        hist = _hist_blocks_with_shape3to6(shape_vals)
+        off = _off_cpu_blocks(off_times, stat=["PASS"] * 12)
+        for blk in off:
+            blk["switch_out_events"] = 57971
+            blk["switch_in_events"] = 0
+            blk["closed_intervals"] = 0
+        rc, meta, diag = _run_classifier_with_diag(hist, off)
+        self.assertEqual(rc, 2)
+        self.assertEqual(meta["verdict"], "INSUFFICIENT")
+        self.assertEqual(diag["switch_out_events"], 57971)
+        self.assertEqual(diag["closed_intervals"], 0)
+        self.assertIn("unobservable off-CPU intervals", diag["reason"])
+
+    def test_positive_control_closed_intervals_yield_valid_verdict_20215(self):
+        off_times = [1_000_000 for _ in range(12)]
+        shape_vals = [float(b + 1) for b in range(12)]
+        hist = _hist_blocks_with_shape3to6(shape_vals)
+        off = _off_cpu_blocks(off_times, stat=["PASS"] * 12)
+        for blk in off:
+            blk["switch_out_events"] = 200
+            blk["switch_in_events"] = 200
+            blk["closed_intervals"] = 200
+        rc, meta, diag = _run_classifier_with_diag(hist, off)
+        self.assertEqual(rc, 0)
+        self.assertEqual(meta["verdict"], "OUT")
+        self.assertEqual(diag["closed_intervals"], 200)
+
 
 class TestClassifyMetaSchema(unittest.TestCase):
     def test_meta_json_schema(self):

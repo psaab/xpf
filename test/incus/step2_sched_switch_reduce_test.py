@@ -864,5 +864,57 @@ class TestPerfScriptParse(unittest.TestCase):
         self.assertEqual(ev2[3]["runtime_ns"], 9876)
 
 
+class TestUnobservableSwitchInGuard20215(unittest.TestCase):
+    def test_switch_out_only_trace_emits_zero_closed_and_warning_20215(self):
+        # Mirror per-thread `perf record -t` output: worker appears as prev_pid
+        # (switch-out) and has passing sched_stat_runtime, but never as next_pid.
+        t0 = 1_700_000_000_000_000_000
+        boundaries = [t0 + i * 5_000_000_000 for i in range(13)]
+        events = [
+            (
+                "sched:sched_switch",
+                12345,
+                t0 + 1_000_000,
+                {"prev_pid": 12345, "prev_state": "R", "next_pid": 0},
+            ),
+            (
+                "sched:sched_switch",
+                12345,
+                t0 + 2_000_000,
+                {"prev_pid": 12345, "prev_state": "S", "next_pid": 0},
+            ),
+            (
+                "sched:sched_stat_runtime",
+                12345,
+                t0 + 3_000_000,
+                {"runtime_ns": 5_000_000_000},
+            ),
+        ]
+        out = io.StringIO()
+        warn = io.StringIO()
+        R.reduce_events(
+            events=events,
+            worker_tids={12345},
+            boundaries_ns=boundaries,
+            perf_start_ns=t0,
+            out_stream=out,
+            warn_stream=warn,
+        )
+        blocks = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(blocks), 12)
+        self.assertEqual(blocks[0]["stat_runtime_check"], "PASS")
+        self.assertEqual(blocks[0]["switch_out_events"], 2)
+        self.assertEqual(blocks[0]["switch_in_events"], 0)
+        self.assertEqual(blocks[0]["closed_intervals"], 0)
+        self.assertEqual(sum(blocks[0]["buckets"]), 0)
+        self.assertIn("unobservable off-CPU closure", warn.getvalue())
+
+    def test_capture_script_uses_system_wide_perf_record_a_20215(self):
+        cap_src = (_HERE / "step2-sched-switch-capture.sh").read_text(encoding="utf-8")
+        self.assertIn("-a \\\\", cap_src)
+        self.assertNotIn("-t '$WORKER_TIDS'", cap_src)
+        self.assertNotIn('-t "$TID"', cap_src)
+
+
 if __name__ == "__main__":
     unittest.main()

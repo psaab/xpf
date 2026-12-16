@@ -143,7 +143,9 @@ g8_preflight() {
 		fi
 		rm -f /tmp/smoke.data
 		# Keep perf stderr visible; it is valuable context on failure.
-		perf record -e sched:sched_switch -t "$TID" -o /tmp/smoke.data -- sleep 1
+		# System-wide (-a) is required so sched_switch captures BOTH worker
+		# switch-outs (prev_pid=worker) and switch-ins (next_pid=worker) (#20215).
+		perf record -a -e sched:sched_switch -o /tmp/smoke.data -- sleep 1
 		test -s /tmp/smoke.data
 	' 2>&1 | sed "s|^|  |"; then
 		log "  perf record smoke OK"
@@ -249,10 +251,10 @@ incus_exec "$FW" bash -c "
 	set -e
 	rm -f /tmp/sched-switch.perf.data
 	perf record \\
+	    -a \\
 	    -e sched:sched_switch \\
 	    -e sched:sched_stat_runtime \\
 	    -e sched:sched_wakeup \\
-	    -t '$WORKER_TIDS' \\
 	    --call-graph=fp \\
 	    -o /tmp/sched-switch.perf.data \\
 	    -- sleep 60

@@ -324,7 +324,21 @@ def main(argv: list[str] | None = None) -> int:
     no_runtime = all(
         b.get("stat_runtime_check") == "WARN" for b in off_cpu_blocks
     )
-    if suspect_reason is None and no_off_cpu and no_runtime:
+    switch_out_events = max(
+        (int(b.get("switch_out_events", 0)) for b in off_cpu_blocks), default=0
+    )
+    closed_intervals = max(
+        (int(b.get("closed_intervals", 0)) for b in off_cpu_blocks), default=0
+    )
+    unobservable_closure = switch_out_events > 0 and closed_intervals == 0
+    if suspect_reason is None and unobservable_closure:
+        verdict = "INSUFFICIENT"
+        reason = (
+            f"unobservable off-CPU intervals: observed {switch_out_events} worker "
+            f"switch-out event(s) with 0 closed intervals (no worker schedule-in "
+            f"events captured); refusing a definitive OUT"
+        )
+    elif suspect_reason is None and no_off_cpu and no_runtime:
         verdict = "INSUFFICIENT"
         reason = (
             "no scheduler evidence: all 12 blocks have zero off-CPU buckets "
@@ -390,6 +404,8 @@ def main(argv: list[str] | None = None) -> int:
         "duty_out_pct": DUTY_OUT_PCT,
         "nominal_window_ns": NOMINAL_WINDOW_NS,
         "window_ns": window_ns,
+        "switch_out_events": switch_out_events,
+        "closed_intervals": closed_intervals,
     }
     # Sibling files: <report>.md -> <report>.meta.json + <report>.diag.json.
     meta_path = args.out.parent / (args.out.stem + ".meta.json")
