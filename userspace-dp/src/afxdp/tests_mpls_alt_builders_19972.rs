@@ -32,6 +32,18 @@ fn forwarding_with_labelled_v4(mtu: usize, labels: &[u32]) -> ForwardingState {
             primary_v6: None,
         },
     );
+    forwarding.routes_v4.insert(
+        "inet.0".to_string(),
+        vec![RouteEntryV4::single(
+            PrefixV4::from_net("10.50.0.0/16".parse().unwrap()),
+            EGRESS,
+            0,
+            Some(Ipv4Addr::new(192, 0, 2, 1)),
+            false,
+            String::new(),
+            0,
+        )],
+    );
     let mut builder = MplsLfibBuilder::new();
     builder.add_imposition_v4(
         0,

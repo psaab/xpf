@@ -292,7 +292,7 @@ func CategoryForApp(cfg *config.Config, appName string, appID config.AssignedApp
 	}
 	trimmedName := strings.TrimSpace(appName)
 	if appID == 0 {
-		if p, ok := LookupBuiltinL7Protocol(trimmedName); ok {
+		if p, ok := builtinL7ByName[strings.ToLower(trimmedName)]; ok {
 			return p.Category
 		}
 	}

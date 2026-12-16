@@ -1,5 +1,5 @@
 # source	class	isolation	proof
-cmd/xpf-cni/cni_test.go	netlink	per-test-netns	per-test-netns-primitive;testguard-run
+cmd/xpf-cni/cni_reexec_20564_test.go	netlink	per-test-netns	per-test-netns-primitive;testguard-run
 pkg/cluster/sync_loopback_18038_test.go	netlink	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run
 pkg/daemon/cluster_vrf_retry_kernel_12168_test.go	netlink	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run
 pkg/daemon/config_apply_marker_12210_test.go	netlink	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run
@@ -127,7 +127,9 @@ pkg/nftables/unleased_dhcp_packet_10751_test.go	netlink+nft	private-net+mount	pa
 pkg/nftables/zerohop_predicates_18746_test.go	nft	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run
 pkg/nftables/zoned_dhcp_lease_window_11577_test.go	netlink+nft	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run
 pkg/ra/sender_linklocal_test.go	netlink	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run
+pkg/routing/ephemeral_kernel_drift_20055_test.go	netlink	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run
 pkg/routing/evpn_local_export_19809_test.go	netlink	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run
+pkg/routing/evpn_local_twin_20024_test.go	netlink	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run
 pkg/routing/fibimport_ipv4_mapped_19219_test.go	ip	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run
 pkg/routing/next_table_carveout_kernel_17971_test.go	ip	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run
 pkg/routing/next_table_kernel_16614_test.go	ip	private-net+mount	package-TestMain:testguard.ExitIfUnsafe;testguard-run

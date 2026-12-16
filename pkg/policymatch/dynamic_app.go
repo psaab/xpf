@@ -331,7 +331,8 @@ func resolveCustomAppBaseProto(cfg *config.Config, qApp string) string {
 
 // resolveDynamicAppCategories returns the DPI categories that match qApp in
 // userspace-dp/src/policy_dpi.rs (#20111):
-//   - Built-in L7 protocols and aliases resolve via pkg/appid.CategoryForApp.
+//   - Built-in L7 protocols resolve via pkg/appid.CategoryForApp, with alias/
+//     prefix fallback via pkg/appid.LookupBuiltinL7Protocol.
 //   - Custom applications resolve their explicit category (or "custom" default
 //     via pkg/appid.CategoryForApp) AND fall back to their base L7 protocol's
 //     default category when one is configured, mirroring policy_dpi.rs:136-154.
@@ -351,6 +352,8 @@ func resolveDynamicAppCategories(cfg *config.Config, qApp string) []string {
 	}
 	if cat := appid.CategoryForApp(cfg, qApp, 0); cat != "" {
 		appendUnique(cat)
+	} else if p, ok := appid.LookupBuiltinL7Protocol(qApp); ok {
+		appendUnique(p.Category)
 	}
 	if bp := resolveCustomAppBaseProto(cfg, qApp); bp != "" {
 		if p, ok := appid.LookupBuiltinL7Protocol(bp); ok {
