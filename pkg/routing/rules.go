@@ -48,9 +48,10 @@ const previousNextTableRulePriority = 32000
 // legacyNextTableRulePriority is the pre-#11319 next-table band.
 const legacyNextTableRulePriority = 100
 
-// maxNextTableRules caps admitted route/ingress pairs, not physical rule count.
-// Each pair installs a target lookup and unreachable shadow; the cap is shared
-// with config validation and the userspace FIB mirror.
+// maxNextTableRules is the legacy 100-slot span retained only for clearing
+// pre-#11319 and #11319 next-table cleanup priority windows (#20278). #19587
+// lifted the legacy 100-entry next-table admission cap across validation,
+// userspace FIB publication, and the kernel applier.
 const maxNextTableRules = config.NextTableRuleWindow
 
 // ribGroupRulePriority is the LEGACY base priority for the pre-#3876
@@ -155,6 +156,29 @@ func (n *nextTableManager) Apply(routes []*config.StaticRoute, instances []*conf
 		tableIDs[inst.Name] = inst.TableID
 	}
 
+	// Preserve deterministic IPv4-first ordering across apply passes (#6583).
+	routes = nextTableFamilyOrdered(routes)
+
+	// #20278: if the kernel already has the exact desired lookup/shadow rule
+	// set (and no legacy/stale rules), skip clear() and per-rule RuleAdd churn
+	// so unchanged applies perform zero full-band replacement work.
+	var errs []error
+	var installedLeakRoutes []*config.StaticRoute
+	if unchanged, eligible := nextTableAlreadyInstalled20278(n.ops, routes, tableIDs, ingressIfaces); unchanged {
+		installedLeakRoutes = eligible
+		definedInstances := make(map[string]struct{}, len(tableIDs))
+		for name := range tableIDs {
+			definedInstances[name] = struct{}{}
+		}
+		admittedLeakRoutes := nextTableAdmittedRoutes(installedLeakRoutes, tableIDs, len(ingressIfaces))
+		if len(admittedLeakRoutes) > 0 {
+			if err := n.reconcileMainCarveoutsForInstances(routes, admittedLeakRoutes, instances, definedInstances, ingressIfaces); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
 	// Clear this manager's rules in the shared current LPM range, the prior
 	// #11319 next-table range (32000-32099), and the pre-#11319 range
 	// (100-199). The current shared range is ownership-filtered so it leaves
@@ -178,15 +202,9 @@ func (n *nextTableManager) Apply(routes []*config.StaticRoute, instances []*conf
 	// with no signal to the daemon apply loop. This mirrors the #3430 PBR
 	// pattern (aggregate + errors.Join) already used below. The clear error,
 	// if any, is the first aggregated entry.
-	var errs []error
 	if clearErr != nil {
 		errs = append(errs, clearErr)
 	}
-
-	// Preserve the established IPv4-first order for the next-table admission
-	// cap. Rule priority itself is derived from prefix length below, so this
-	// ordering only decides which leaks survive an over-cap configuration.
-	routes = nextTableFamilyOrdered(routes)
 
 	// #9420 fail-closed gate. An empty ingress set means we cannot scope the
 	// rules to the instance that authored the leak; installing them unscoped is
@@ -206,7 +224,6 @@ func (n *nextTableManager) Apply(routes []*config.StaticRoute, instances []*conf
 
 	// #19587 lifted the legacy 100-slot global next-table cap in lockstep with
 	// config validation and userspace FIB publication.
-	var installedLeakRoutes []*config.StaticRoute
 	for _, sr := range routes {
 		if sr == nil || sr.NoInstall || sr.NextTable == "" {
 			continue

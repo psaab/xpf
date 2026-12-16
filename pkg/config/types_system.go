@@ -1198,10 +1198,10 @@ const (
 	// before the kernel main rule. Current shadows are prefix-derived inside
 	// the shared leak-priority range. This remains for stale-rule cleanup.
 	NextTableMissTerminatorPriority = 32765
-	// NextTableRuleWindow caps admission units, not physical kernel rules.
-	// Each admitted leak consumes one unit per default-instance ingress
-	// interface (#9810) and expands to a target lookup and shadow. The applier,
-	// commit-time gate, and userspace FIB mirror share this cap.
+	// NextTableRuleWindow is the legacy 100-slot span retained for clearing
+	// pre-#11319 and #11319 next-table priority bands (#20278). #19587 lifted
+	// the legacy 100-entry next-table admission cap across validation,
+	// userspace FIB publication, and the kernel applier.
 	NextTableRuleWindow = 100
 )
 

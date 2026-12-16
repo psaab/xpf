@@ -471,15 +471,17 @@ same family and priority and does not validate DSCP/action fields.
   Connected (gateway-less) main routes remain excluded: the importer rejects
   them and their parity needs the RG-ownership-aware connected set (#15742).
 
-  The `maxNextTableRules` admission cap remains separate from priority
-  assignment. Its eligible routes are drawn down IPv4-first (#6583), with
-  `nextTableFamilyOrdered` preserving the caller's order within each family.
-  The userspace FIB mirrors this cap and family order
-  (`pkg/dataplane/userspace/routes.go`: `addRoutes("inet.0", …)` then
-  `addRoutes("inet6.0", …)`), so kernel and FIB admit the same route set.
+  #19587 lifted the legacy 100-entry next-table admission cap in lockstep
+  across strict commit validation, userspace FIB publication, and the kernel
+  next-table applier (#20278). `nextTableFamilyOrdered` still orders eligible
+  routes IPv4-first (#6583) for deterministic installation, and unchanged
+  applies short-circuit via `nextTableAlreadyInstalled20278` with zero
+  `RuleDel`/`RuleAdd` netlink churn (avoiding full-band replacement).
+  `maxNextTableRules` (`config.NextTableRuleWindow` = 100) is retained solely
+  for clearing the legacy pre-#11319 and #11319 priority windows.
   Each admitted next-table route expands to a scoped target lookup and
   unreachable shadow per default-instance ingress interface; slot-0 static
-  exceptions do not consume admission slots. Rib-group lookups use the fourth
+  exceptions are reconciled independently. Rib-group lookups use the fourth
   priority slot.
 
   Rib-group admission is bounded independently for IPv4 and IPv6 (#11442):

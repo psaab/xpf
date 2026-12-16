@@ -9,25 +9,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// TestNextTableApplyCapAggregatesDegradedError is the #6467 fail-on-revert
-// guard. When the next-table leak set exceeds the hard cap
-// (config.NextTableRuleWindow), nextTableManager.Apply MUST aggregate a
-// degraded error naming how many leaks were dropped — NOT a bare slog.Warn.
-//
-// Before #6467 the cap did `slog.Warn(...); break` with no `errs = append(...)`,
-// so Apply returned nil and reported SUCCESS while silently truncating the leak
-// set. That diverged the kernel (which drops leak #101+) from the userspace FIB
-// (which mirrored ALL config next-table leaks uncapped), so a slow-path packet
-// matching leak #101+ resolved in the target VRF in userspace but the main
-// table in the kernel — a security-relevant kernel/dataplane verdict split with
-// no operator signal. This mirrors the rib-group (TestRibGroupRulesPriorityCap)
-// and PBR (TestPBRApplyCapBoundary) over-limit guards.
-//
-// RED-on-revert: reverting the cap block to the pre-#6467 `slog.Warn(...); break`
-// (dropping the `errs = append(...)`) makes Apply return nil, so the first
-// assertion fails with a clean t.Fatal (not a compile error — keep the loop
-// index and drop-count feeding the Warn if neutralizing to reproduce master).
-func TestNextTableApplyCapAggregatesDegradedError(t *testing.T) {
+// TestNextTableApplyInstallsBeyondLegacyWindow19587 verifies the post-#19587
+// next-table contract (#20278): #19587 lifted the legacy 100-entry admission cap
+// in lockstep across strict validation, userspace FIB publication, and the
+// kernel applier, so >100 eligible leaks apply cleanly within the prefix-derived
+// priority range.
+func TestNextTableApplyInstallsBeyondLegacyWindow19587(t *testing.T) {
 	mkRoutes := func(n int) []*config.StaticRoute {
 		routes := make([]*config.StaticRoute, n)
 		for i := 0; i < n; i++ {
@@ -55,10 +42,9 @@ func TestNextTableApplyCapAggregatesDegradedError(t *testing.T) {
 	assertNextTableLookupsInRange16614(t, ops)
 }
 
-// TestNextTableApplyUnderCapNoError is the companion no-false-positive guard:
-// exactly at the cap (and below) Apply returns nil and installs every leak, so
-// the #6467 degraded error only fires on genuine over-subscription.
-func TestNextTableApplyUnderCapNoError(t *testing.T) {
+// TestNextTableApplyAtLegacyWindowInstallsAll verifies that exactly
+// NextTableRuleWindow eligible leaks install cleanly with two rules per leak.
+func TestNextTableApplyAtLegacyWindowInstallsAll(t *testing.T) {
 	mkRoutes := func(n int) []*config.StaticRoute {
 		routes := make([]*config.StaticRoute, n)
 		for i := 0; i < n; i++ {
@@ -83,21 +69,10 @@ func TestNextTableApplyUnderCapNoError(t *testing.T) {
 	}
 }
 
-// TestNextTableApplyDroppedCountCountsOnlyEligible is the #6467-fold guard for
-// the degraded-error drop count. The applier skips a next-table route with an
-// unknown target instance (no prio++), so such a route never consumes a window
-// slot and is NOT a "dropped leak". The "N not leaked" figure must therefore
-// count only ELIGIBLE routes past the cap (known instance + parseable CIDR), not
-// every next-table route in the tail.
-//
-// Layout: the window's worth of valid routes fill the window, then the tail
-// carries 50 valid + 30 dangling routes. The cap fires with 50 eligible +
-// 30 ineligible past it, so the accurate drop count is 50, not 80.
-//
-// RED-on-revert: reverting the dropped-count scan to `if rem.NextTable != ""`
-// (counting all next-table routes in the tail) makes the error say "80", so the
-// "50" assertion fails and the "not 80" assertion fails.
-func TestNextTableApplyDroppedCountCountsOnlyEligible(t *testing.T) {
+// TestNextTableApplySkipsUnknownInstanceRoutesBeyondLegacyWindow verifies that
+// >100 eligible leaks install cleanly while unknown-instance next-table routes
+// are skipped without error (#19587, #20278).
+func TestNextTableApplySkipsUnknownInstanceRoutesBeyondLegacyWindow(t *testing.T) {
 	instances := []*config.RoutingInstanceConfig{{Name: "dmz-vr", TableID: 101}}
 
 	var routes []*config.StaticRoute
@@ -136,20 +111,10 @@ func TestNextTableApplyDroppedCountCountsOnlyEligible(t *testing.T) {
 	}
 }
 
-// TestNextTableApplyDroppedCountExcludesMalformedCIDR binds the net.ParseCIDR
-// half of the dropped-count eligibility scan (its sibling above only exercises
-// the unknown-instance half). A DEFINED-instance next-table route with an
-// UNPARSEABLE destination past the cap installs no ip rule (the applier's
-// top-of-loop net.ParseCIDR gate skips it) and must NOT be counted as a
-// "dropped leak".
-//
-// Layout: the window's worth of valid routes fill the window, then the tail
-// carries 50 valid + 1 malformed-CIDR (defined-instance) route. The accurate
-// eligible drop count is 50, not 51.
-//
-// RED-on-revert: removing ONLY the net.ParseCIDR check in the dropped-count scan
-// makes the count 51, so the "; 50 next-table route(s) beyond " assertion fails.
-func TestNextTableApplyDroppedCountExcludesMalformedCIDR(t *testing.T) {
+// TestNextTableApplySkipsMalformedCIDRBeyondLegacyWindow verifies that
+// >100 valid leaks install cleanly while a malformed-CIDR next-table route is
+// skipped without breaking the valid routes (#19587, #20278).
+func TestNextTableApplySkipsMalformedCIDRBeyondLegacyWindow(t *testing.T) {
 	instances := []*config.RoutingInstanceConfig{{Name: "dmz-vr", TableID: 101}}
 
 	var routes []*config.StaticRoute

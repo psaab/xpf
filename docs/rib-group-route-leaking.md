@@ -361,15 +361,15 @@ silently no-op — for the cases Phase 1 cannot fully realize:
   main). Phase 1 leaks only into the main table; a non-main import target is not
   yet installed.
 
-### Strict rejection — route-leak admission-cap over-subscription (#5854)
+### Strict rejection — rib-group admission-cap over-subscription (#5854, #19587, #20278)
 
 The applier assigns next-table and interface-route rib-group leaks
-prefix-derived priorities in the shared `[30000, 31000)` range, while
-independent admission caps bound installed entries: 100 next-table
-route/ingress pairs (each expands to a two-rule target-lookup/unreachable-shadow
-pair, with independently eligible static exceptions) and
-`config.MaxRibGroupLeakRules` (1000 connected-prefix rules). These caps are not
-priority slots or separate per-kind priority bands. A config that exceeds a
+prefix-derived priorities in the shared `[30000, 31000)` range. `#19587` lifted
+the legacy 100-entry next-table admission cap in lockstep across strict commit
+validation, userspace FIB publication, and the kernel applier (with unchanged
+applies short-circuiting via differential reconciliation in `#20278`).
+`config.MaxRibGroupLeakRules` (1000 connected-prefix rules per family) remains
+the hard-enforced rib-group admission cap. A rib-group config that exceeds the
 cap used to commit green with only a **warning**
 (`validateRoutingRuleWindowWarnings`); the reconciler then silently stopped at
 the limit and returned success, so the committed generation **claimed routes
@@ -428,12 +428,13 @@ leaks and 0 ghosts.
 The shared priority base and range size are defined in `pkg/config`
 (`NextTableRulePriorityBase`, `RouteLeakRulePriorityWindow`) so the kernel
 managers, strict config validation, and userspace FIB use the same formula.
-`NextTableRuleWindow` is the separate 100-entry next-table admission cap
-(counted once per route/ingress pair); the rib-group admission cap remains 1000.
+`NextTableRuleWindow` (100) is retained only as the legacy cleanup span for
+pre-#11319 and #11319 priority bands after `#19587` lifted the next-table
+admission cap (#20278); the rib-group admission cap remains 1000 per family.
 The rib-group admission cap `config.MaxRibGroupLeakRules` and the exact-suffix
 rib-name matcher `config.RibInstanceFromName` are defined once in `pkg/config`
 (`rib_instance.go`); `pkg/routing` imports them, so the commit-time gate and the
-runtime applier cannot disagree (#16203). Neither cap determines prefix
+runtime applier cannot disagree (#16203). Neither constant determines prefix
 priorities.
 
 ### Ingress scope on the next-table leak rules (#9420)
@@ -578,14 +579,10 @@ forwarding route*:
   commit-check; downgraded to a warning on the tolerant load / peer-sync paths
   (`opts.lenientNextTableRefs`, #1960 no-brick) so an already-persisted or
   peer-synced legacy config still boots.
-- `buildRouteSnapshots` no longer publishes a per-instance `next-table` into the
-  userspace FIB (`perInstance` guard in `addRoutes`). GLOBAL `next-table` IS
-  programmed via `ip rule` and stays published so the Rust FIB can
-  cross-reference the target table — but the config-static path now caps the
-  GLOBAL next-table leaks it publishes at `config.NextTableRuleWindow`, the same
-  window the applier installs, so the FIB never carries a leak past the cap that
-  the kernel dropped (#6467). A leniently-loaded legacy per-instance
-  `next-table` is thus inert on **both** planes.
+- `buildRouteSnapshots` publishes global and per-instance `next-table` leaks
+  into the userspace FIB with commit-time cycle detection and a 4-hop recursion
+  bound (`#19587`), lifting the legacy `config.NextTableRuleWindow` 100-entry
+  cap in lockstep with the kernel applier (`#20278`).
 
 Supporting per-instance `next-table` for real is a **feature**, not a bug fix:
 the kernel `ip rule` the applier programs is a global destination-only

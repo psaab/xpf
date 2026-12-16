@@ -80,9 +80,9 @@ func mkNextTableCfg(n int) *Config {
 // FAIL-ON-REVERT: reverting validateRoutingRuleWindowsStrict to always return
 // nil (the pre-#5854 warn-only behaviour) turns the over-limit sub-tests RED.
 func TestRoutingRuleWindowsStrictGate_5854(t *testing.T) {
-	t.Run("next-table at limit passes", func(t *testing.T) {
-		if err := validateRoutingRuleWindowsStrict(mkNextTableCfg(maxNextTableRules)); err != nil {
-			t.Fatalf("%d next-table routes must pass, got %v", maxNextTableRules, err)
+	t.Run("next-table at legacy window passes", func(t *testing.T) {
+		if err := validateRoutingRuleWindowsStrict(mkNextTableCfg(NextTableRuleWindow)); err != nil {
+			t.Fatalf("%d next-table routes must pass, got %v", NextTableRuleWindow, err)
 		}
 	})
 
@@ -138,16 +138,14 @@ func TestRoutingRuleWindowsStrictGate_5854(t *testing.T) {
 }
 
 // nextTableOverLimitSets returns flat `set` commands for 101 next-table static
-// routes (one over the 100-entry admission cap) all pointing at a DEFINED
-// routing-instance, so the #5693 next-table definedness gate passes and the
-// #5854 admission-cap gate is the one that fires. One unclaimed unit (N=1,
-// #9810) keeps this a genuine overflow cell rather than an N=0 reject.
+// routes (exceeding the legacy pre-#19587 100-entry window) all pointing at a
+// DEFINED routing-instance, verifying #19587 admits >100 next-table routes.
 func nextTableOverLimitSets() []string {
 	sets := []string{
 		"set routing-instances vr instance-type virtual-router",
 		"set interfaces ge-0/0/0 unit 0",
 	}
-	for i := 0; i <= maxNextTableRules; i++ { // 0..100 => 101 distinct routes
+	for i := 0; i <= NextTableRuleWindow; i++ { // 0..100 => 101 distinct routes
 		sets = append(sets, fmt.Sprintf(
 			"set routing-options static route 10.%d.%d.0/24 next-table vr.inet.0", i/256, i%256))
 	}

@@ -5,54 +5,11 @@ import (
 	"strings"
 )
 
-// maxNextTableRules is the local alias for the shared next-table admission
-// cap. Both rule kinds use the same destination-leak priority range, whose
-// priorities are assigned by descending prefix length; these limits instead
-// bound how many route/ingress pairs each manager admits:
-//
-//   - next-table: NextTableRuleWindow pairs. Each admitted pair installs a
-//     target lookup and unreachable shadow; the eligible route count is
-//     floor(window/N), with N from the shared resolver (#9810).
-//   - rib-group:  MaxRibGroupLeakRules connected-prefix rules per family
-//     (defined in rib_instance.go, shared with pkg/routing — #16203).
-//
-// The shared [NextTableRulePriorityBase, +RouteLeakRulePriorityWindow) range
-// is wide enough for IPv6 prefixes and is independent of either admission cap.
-const maxNextTableRules = NextTableRuleWindow
-
-// nextTableRouteCount counts the static routes (global inet + inet6) that carry
-// a next-table VRF-leak target. Since #9420 the applier
-// (pkg/routing.nextTableManager) consumes one admission slot per
-// default-instance ingress interface — one route/ingress pair, expanded to a
-// two-rule sequence — drawn down leak-atomically. The cap cost of a config is
-// this count times len(DefaultInstanceIngressIfaces(cfg)) (#9810 SYN-WIN-01).
-
-// The count stays CONSERVATIVE: it includes leaks the applier would skip
-// (unknown target, unparseable CIDR). That is safe on the strict path because
-// #5693 rejects undefined targets ahead of this gate and ValidateRouteDestination
-// (#2448, via the #1319 schema gate, strict-before-compile on the store commit
-// and peer-pipeline paths for every static block) rejects unparseable
-// destinations ahead of it — so every counted leak is eligible; on the lenient
-// path an over-count only over-warns, the fail-safe direction.
-// Routes explicitly marked `no-install` are not counted because the applier
-// skips them.
-func nextTableRouteCount(cfg *Config) int {
-	if cfg == nil {
-		return 0
-	}
-	n := 0
-	for _, sr := range cfg.RoutingOptions.StaticRoutes {
-		if sr != nil && !sr.NoInstall && sr.NextTable != "" {
-			n++
-		}
-	}
-	for _, sr := range cfg.RoutingOptions.Inet6StaticRoutes {
-		if sr != nil && !sr.NoInstall && sr.NextTable != "" {
-			n++
-		}
-	}
-	return n
-}
+// #19587 / #20278: next-table route leaking no longer enforces the legacy
+// 100-pair admission cap (resolved directly in userspace FIB with commit-time
+// cycle detection and a 4-hop recursion bound, and installed uncapped by the
+// kernel applier). Only rib-group connected-prefix leaks retain the per-family
+// MaxRibGroupLeakRules (1000) admission cap below.
 
 // ribGroupImportsMain mirrors pkg/routing.ribGroupLeaksIntoMain and
 // resolveRibTable: only an import that resolves to the selected main RIB
@@ -129,30 +86,14 @@ func ribGroupLeakPrefixCount(cfg *Config) (inet, inet6 int) {
 }
 
 // validateRoutingRuleWindowsStrict hard-rejects a config that would exceed the
-// next-table or interface-routes rib-group admission caps (#5854).
+// interface-routes rib-group per-family admission cap (MaxRibGroupLeakRules,
+// 1000 connected-prefix rules per family; #5854, #11442, #16203).
 //
-// The applier admits up to 100 next-table route/ingress pairs; each admitted
-// pair installs a two-rule sequence. Rib-group installs up to 1000
-// for both kinds are assigned independently from the shared prefix-derived
-// range. A route beyond an admission cap is never installed. A config
-// exceeding a cap used to commit green while the reconciler silently stopped
-// at its cap and returned success: the committed generation CLAIMED routes the
-// kernel never programs.
-// The result is a blackhole / asymmetric routing / silent inter-VRF leak loss
-// with no operator-visible signal, because truncation was previously only a
-// WARNING (ValidateConfig, the pre-#5854 warn-only path).
-//
-// This gate makes over-subscription an operator-visible COMMIT ERROR on the
-// strict path (CompileConfig — interactive / gRPC commit + commit-check). The
-// call site (runUniformGates) downgrades it to a WARNING on tolerant load /
-// peer-sync paths (opts.lenientRoutingRuleWindows) so an ALREADY-committed or
-// peer-synced generation that predates this rejection still boots (#1960
-// fail-closed-on-load class); the applier's admission caps keep excess rules
-// inert. Next-table is reported before rib-group; an overflowing IPv4 family
-// is reported before IPv6 so the first-reported cap error is deterministic.
-//
-// The cap sizes come from the shared maxNextTableRules / MaxRibGroupLeakRules
-// constants in this package (pkg/routing imports them — #16203).
+// #19587 / #20278 lifted the legacy 100-pair next-table admission cap across
+// strict validation, userspace FIB publication, and the kernel applier.
+// Strict on commit / commit-check; downgraded to a warning on tolerant load /
+// peer-sync (opts.lenientRoutingRuleWindows, #1960 no-brick). IPv4 is checked
+// before IPv6 for a deterministic first error.
 func validateRoutingRuleWindowsStrict(cfg *Config) error {
 	if cfg == nil {
 		return nil

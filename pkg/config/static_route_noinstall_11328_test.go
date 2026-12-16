@@ -89,13 +89,19 @@ func TestStaticRouteNoInstallIsStickyAcrossMergedBlocks11328(t *testing.T) {
 	}
 }
 
-func TestNoInstallNextTableDoesNotConsumeWindowCount11328(t *testing.T) {
-	cfg := &Config{}
-	cfg.RoutingOptions.StaticRoutes = []*StaticRoute{
-		{Destination: "10.99.0.0/16", NextTable: "blue", NoInstall: true},
-		{Destination: "10.100.0.0/16", NextTable: "blue"},
+func TestNoInstallNextTableRouteMarkedNoInstall11328(t *testing.T) {
+	c := compileSetStrict(t,
+		"set routing-instances blue instance-type virtual-router",
+		"set routing-options static route 10.99.0.0/16 next-table blue.inet.0",
+		"set routing-options static route 10.99.0.0/16 no-install",
+		"set routing-options static route 10.100.0.0/16 next-table blue.inet.0",
+	)
+	r1 := findStaticRoute3871(t, c.RoutingOptions.StaticRoutes, "10.99.0.0/16")
+	r2 := findStaticRoute3871(t, c.RoutingOptions.StaticRoutes, "10.100.0.0/16")
+	if !r1.NoInstall || r1.NextTable != "blue" {
+		t.Fatalf("r1 = %+v, want NoInstall=true NextTable=blue", r1)
 	}
-	if got := nextTableRouteCount(cfg); got != 1 {
-		t.Fatalf("next-table route count = %d, want only the installable route", got)
+	if r2.NoInstall || r2.NextTable != "blue" {
+		t.Fatalf("r2 = %+v, want NoInstall=false NextTable=blue", r2)
 	}
 }
