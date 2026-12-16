@@ -296,8 +296,9 @@ func cidrListHasIP18606(list []string, ip net.IP) bool {
 // controlLinkState18606 returns the rendered address/selection state of the
 // control-link netdev. It follows ResolveKernelIfName's exact-declared-
 // interface precedence (#8994) before splitting a genuine unit ref (#9821).
-// A unit-0 suffix that resolves to the bare device uses its aggregate; secure
-// tunnel units remain separate netdevs.
+// A unit-0 suffix that resolves to the bare device uses its aggregate; VLAN-
+// tagged units (including unit 0 with VlanID > 0, #20205) and secure tunnel
+// units resolve to per-unit netdevs and use that unit's own rendered state.
 func controlLinkState18606(cfg *config.Config, ref string) controlLinkAddrs18606 {
 	if cfg == nil {
 		return controlLinkAddrs18606{}
@@ -322,8 +323,11 @@ func controlLinkState18606(cfg *config.Config, ref string) controlLinkAddrs18606
 	if ifc == nil {
 		return controlLinkAddrs18606{}
 	}
-	if split.HasUnit && (unit != 0 || config.IsSecureTunnelIfName(split.Base)) {
-		return controlLinkUnitState18606(ifc.Units[unit])
+	if split.HasUnit {
+		u := ifc.Units[unit]
+		if unit != 0 || config.IsSecureTunnelIfName(split.Base) || (u != nil && u.VlanID > 0) {
+			return controlLinkUnitState18606(u)
+		}
 	}
 	return controlLinkInterfaceState18606(cfg, ifc)
 }
