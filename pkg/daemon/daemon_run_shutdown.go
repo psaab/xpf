@@ -40,15 +40,17 @@ const applyCloseoutDrainTimeout = 2500 * time.Millisecond
 //     applySem drain (2.5s), bounded run wg.Wait (0.75s), IPsec capture divert
 //     removal (0.25s). Strictly reserves shutdownHACriticalReserve (13.0s) so
 //     hung pre-fence waits can never starve Tier 2.
-//   - Tier 2 (max 13.0s == 13.0s reserve): HA-critical fail-closed & ownership
-//     release core — transit close (0.25s), rg_active clear (0.75s, #19093),
-//     Kea stop (2.5s, #6787), kernel proxy-ARP/NDP withdraw (0.25s, #19324),
-//     planned-shutdown resign (0.15s, #18540), RA clear/withdraw (0.25s),
-//     direct VIP removal (0.25s), VRRP stop (0.35s), cluster stop (0.35s),
-//     session-sync flush (0.45s), FRR writer stops (pin-retry 0.1s + ipmon
-//     0.15s) + FRR stop (2.5s, #19083), policy scheduler latch/cancel +
-//     bounded join (0.15s, #5308/#8526), final stats (0.1s) + dataplane
-//     Close/Teardown (4.25s — covers full 2s+2s+Kill userspace helper stop),
+//   - Tier 2 (max 13.0s == 13.0s reserve, 23 budgeted steps, #20351):
+//     HA-critical fail-closed & ownership release core — transit close (0.15s),
+//     rg_active clear (0.55s, #19093), Kea stop (2.5s, #6787), kernel
+//     proxy-ARP/NDP withdraw (0.2s, #19324), planned-shutdown resign (0.1s,
+//     #18540), RA clear/withdraw (0.15s), direct VIP removal (0.15s), DHCPv6-PD
+//     stop (0.15s), VRRP stop (0.25s), cluster stop (0.25s), session-sync flush
+//     (0.35s), FRR writer stops (pin-retry 0.1s + ipmon 0.1s + LB 0.1s + EVPN
+//     exporter 0.15s) + FRR stop (2.5s, #19083), policy scheduler latch/cancel
+//   - bounded join (0.1s, #5308/#8526), CNI unix/ports stop (0.15s + 0.3s),
+//     final stats (0.1s), dataplane Close/Teardown (4.25s — covers full
+//     2s+2s+Kill userspace helper stop), NIC-journal finish (0.15s, #19808),
 //     and reset helper state sweep (0.2s, fail-closed dirty mark if
 //     dataplane-stop timed out, #10769).
 //   - Tier 3 (remainder of 17.0s): best-effort background worker joins, SNMP,
@@ -70,24 +72,31 @@ const (
 	shutdownHACriticalReserve = shutdownTotalBudget - shutdownTier1Max // 13.0s
 
 	// Tier 2: HA-critical fail-closed, failover resign, ownership release,
-	// session sync flush, FRR cleanup (#19083), and dataplane/helper stop
-	// (sum = 13.0s == shutdownHACriticalReserve).
-	shutdownTransitCloseCap     = 250 * time.Millisecond
-	shutdownRGClearCap          = 750 * time.Millisecond
+	// session sync flush, FRR cleanup (#19083), CNI/LB/EVPN teardown, hitless
+	// NIC-journal handoff (#19808), and dataplane/helper stop
+	// (all 23 Tier-2 steps sum to 13.0s == shutdownHACriticalReserve, #20351).
+	shutdownTransitCloseCap     = 150 * time.Millisecond
+	shutdownRGClearCap          = 550 * time.Millisecond
 	shutdownKeaStopCap          = 2500 * time.Millisecond
-	shutdownProxyARPWithdrawCap = 250 * time.Millisecond
-	shutdownResignCap           = 150 * time.Millisecond
-	shutdownRAStopCap           = 250 * time.Millisecond
-	shutdownDirectVIPCap        = 250 * time.Millisecond
-	shutdownVRRPStopCap         = 350 * time.Millisecond
-	shutdownClusterStopCap      = 350 * time.Millisecond
-	shutdownSessionSyncCap      = 450 * time.Millisecond
+	shutdownProxyARPWithdrawCap = 200 * time.Millisecond
+	shutdownResignCap           = 100 * time.Millisecond
+	shutdownRAStopCap           = 150 * time.Millisecond
+	shutdownDirectVIPCap        = 150 * time.Millisecond
+	shutdownDHCPv6PDStopCap     = 150 * time.Millisecond
+	shutdownVRRPStopCap         = 250 * time.Millisecond
+	shutdownClusterStopCap      = 250 * time.Millisecond
+	shutdownSessionSyncCap      = 350 * time.Millisecond
 	shutdownPinRetryStopCap     = 100 * time.Millisecond
-	shutdownIPMonStopCap        = 150 * time.Millisecond
+	shutdownIPMonStopCap        = 100 * time.Millisecond
+	shutdownLBStopCap           = 100 * time.Millisecond
+	shutdownEVPNExporterStopCap = 150 * time.Millisecond
 	shutdownFRRStopCap          = 2500 * time.Millisecond
-	shutdownSchedulerStopCap    = 150 * time.Millisecond
+	shutdownSchedulerStopCap    = 100 * time.Millisecond
+	shutdownCNIUnixStopCap      = 150 * time.Millisecond
+	shutdownCNIPortsStopCap     = 300 * time.Millisecond
 	shutdownFinalStatsCap       = 100 * time.Millisecond
 	shutdownDataplaneStopCap    = 4250 * time.Millisecond
+	shutdownNICJournalCap       = 150 * time.Millisecond
 	shutdownResetSweepCap       = 200 * time.Millisecond
 	shutdownTier2Max            = shutdownTransitCloseCap +
 		shutdownRGClearCap +
@@ -96,15 +105,21 @@ const (
 		shutdownResignCap +
 		shutdownRAStopCap +
 		shutdownDirectVIPCap +
+		shutdownDHCPv6PDStopCap +
 		shutdownVRRPStopCap +
 		shutdownClusterStopCap +
 		shutdownSessionSyncCap +
 		shutdownPinRetryStopCap +
 		shutdownIPMonStopCap +
+		shutdownLBStopCap +
+		shutdownEVPNExporterStopCap +
 		shutdownFRRStopCap +
 		shutdownSchedulerStopCap +
+		shutdownCNIUnixStopCap +
+		shutdownCNIPortsStopCap +
 		shutdownFinalStatsCap +
 		shutdownDataplaneStopCap +
+		shutdownNICJournalCap +
 		shutdownResetSweepCap
 
 	// Tier 3: Best-effort background worker joins, telemetry exporters,
@@ -129,6 +144,41 @@ const (
 	shutdownFlowSteeringStopCap = 800 * time.Millisecond
 	shutdownTunablesRestoreCap  = 1200 * time.Millisecond
 )
+
+// shutdownTier2StepSpec pairs one Tier-2 shutdown step name with its declared
+// worst-case cap (#20351). shutdown_tier2_census_20351_test.go AST-verifies
+// 1:1 parity between this table and every step executed between the Tier-2
+// and Tier-3 headers in runShutdownSequence.
+type shutdownTier2StepSpec struct {
+	name string
+	cap  time.Duration
+}
+
+var shutdownTier2StepCaps = []shutdownTier2StepSpec{
+	{name: "transit-close", cap: shutdownTransitCloseCap},
+	{name: "rg-active-clear", cap: shutdownRGClearCap},
+	{name: "kea-shutdown", cap: shutdownKeaStopCap},
+	{name: "proxy-arp-withdraw", cap: shutdownProxyARPWithdrawCap},
+	{name: "cluster-resign", cap: shutdownResignCap},
+	{name: "ra-stop", cap: shutdownRAStopCap},
+	{name: "direct-vip-remove", cap: shutdownDirectVIPCap},
+	{name: "dhcpv6-pd-rg-remove", cap: shutdownDHCPv6PDStopCap},
+	{name: "vrrp-stop", cap: shutdownVRRPStopCap},
+	{name: "cluster-stop", cap: shutdownClusterStopCap},
+	{name: "session-sync-stop", cap: shutdownSessionSyncCap},
+	{name: "pin-retry-stop", cap: shutdownPinRetryStopCap},
+	{name: "ipmon-stop", cap: shutdownIPMonStopCap},
+	{name: "lb-stop", cap: shutdownLBStopCap},
+	{name: "evpn-exporter-stop", cap: shutdownEVPNExporterStopCap},
+	{name: "frr-stop", cap: shutdownFRRStopCap},
+	{name: "policy-scheduler-stop", cap: shutdownSchedulerStopCap},
+	{name: "cni-unix-stop", cap: shutdownCNIUnixStopCap},
+	{name: "cni-ports-stop", cap: shutdownCNIPortsStopCap},
+	{name: "dataplane-final-stats", cap: shutdownFinalStatsCap},
+	{name: "dataplane-stop", cap: shutdownDataplaneStopCap},
+	{name: "nic-journal-finish", cap: shutdownNICJournalCap},
+	{name: "reset-helper-state-sweep", cap: shutdownResetSweepCap},
+}
 
 // clampBudget returns the duration a shutdown step may spend: at most stepCap
 // and never more than remaining. Non-positive remaining or stepCap returns 0.
@@ -597,10 +647,11 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 		})
 	}
 
-	// #19359: remove any RG-owned ProtoDHCPv6PD-stamped LAN addresses in BOTH
-	// direct-VIP and VRRP cluster modes (vrrpMgr.Stop only removes VRRP VIPs).
+	// #19359, #20351: remove any RG-owned ProtoDHCPv6PD-stamped LAN addresses
+	// in BOTH direct-VIP and VRRP cluster modes (vrrpMgr.Stop only removes
+	// VRRP VIPs).
 	if haMode && cfg != nil && cfg.Chassis.Cluster != nil {
-		budget.runStep("dhcpv6-pd-rg-remove", shutdownDirectVIPCap, 0, func() {
+		budget.runStep("dhcpv6-pd-rg-remove", shutdownDHCPv6PDStopCap, 0, func() {
 			for _, rg := range cfg.Chassis.Cluster.RedundancyGroups {
 				if rg == nil {
 					continue
@@ -647,16 +698,16 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 		})
 	}
 	if d.lb != nil {
-		budget.runStep("lb-stop", shutdownIPMonStopCap, 0, func() {
+		budget.runStep("lb-stop", shutdownLBStopCap, 0, func() {
 			d.stopLBAgentPeerSync()
 			d.lb.Stop()
 		})
 	}
-	// #19809: retire exported local EVPN FDBs in Tier 2 BEFORE frr-stop so FRR
-	// withdraws EVPN Type-2 routes cleanly before exiting and no export loop
-	// contends with dataplane-stop.
+	// #19809, #20351: retire exported local EVPN FDBs in Tier 2 BEFORE frr-stop
+	// so FRR withdraws EVPN Type-2 routes cleanly before exiting and no export
+	// loop contends with dataplane-stop.
 	if d.evpnExporter != nil {
-		budget.runStep("evpn-exporter-stop", shutdownLLDPStopCap, 0, func() {
+		budget.runStep("evpn-exporter-stop", shutdownEVPNExporterStopCap, 0, func() {
 			d.evpnExporter.Stop()
 		})
 	}
@@ -691,21 +742,26 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 	d.shutdownSchedulerBudgetArmed.Store(false)
 	budget.observe("policy-scheduler-stop", d.shutdownSchedulerJoined.Load())
 
-	// #19808: stop CNI Unix listener and (on non-hitless exit) detach ephemeral
-	// CNI pod ports & routes BEFORE dataplane teardown and routing-close,
-	// reserving Tier-2 budget for final-stats, dataplane-stop, and reset sweep.
+	// #19808, #20351: stop CNI Unix listener and (on non-hitless exit) detach
+	// ephemeral CNI pod ports & routes BEFORE dataplane teardown and
+	// routing-close, reserving Tier-2 budget for final-stats, dataplane-stop,
+	// hitless NIC journal finish, and reset sweep.
 	resetReserve := time.Duration(0)
 	if d.isResetting() {
 		resetReserve = shutdownResetSweepCap
 	}
-	cniReserve := shutdownFinalStatsCap + shutdownDataplaneStopCap + resetReserve
+	journalReserve := time.Duration(0)
+	if hitless {
+		journalReserve = shutdownNICJournalCap
+	}
+	cniReserve := shutdownFinalStatsCap + shutdownDataplaneStopCap + journalReserve + resetReserve
 	if d.hasActiveCNIUnixSocket() {
-		budget.runStep("cni-unix-stop", shutdownBMPStopCap, cniReserve, func() {
+		budget.runStep("cni-unix-stop", shutdownCNIUnixStopCap, cniReserve, func() {
 			d.stopCNIUnixSocket()
 		})
 	}
 	if d.hasActiveCNIManager() {
-		budget.runStep("cni-ports-stop", shutdownRoutingCloseCap, cniReserve, func() {
+		budget.runStep("cni-ports-stop", shutdownCNIPortsStopCap, cniReserve, func() {
 			d.stopCNIPorts(hitless)
 		})
 	}
@@ -718,7 +774,7 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 				logFinalStats(ready, rt.Telemetry())
 			})
 		}
-		dataplaneStopped = budget.runStep("dataplane-stop", shutdownDataplaneStopCap, resetReserve, func() {
+		dataplaneStopped = budget.runStep("dataplane-stop", shutdownDataplaneStopCap, journalReserve+resetReserve, func() {
 			if hitless {
 				// Hitless: preserve pinned BPF maps and XDP links instead of
 				// tearing them down (#9847); on the userspace dataplane, Close()
@@ -736,10 +792,15 @@ func (d *Daemon) runShutdownSequence(shutdownApplyCtx context.Context, wg *sync.
 		})
 	}
 	if hitless {
-		// #19808: unconditionally stamp the sub-millisecond hitless handoff marker
-		// in Tier 2 (never gated by best-effort Tier-3 budget) so the next boot
-		// adopts pinned XDP journal entries instead of detaching them.
-		d.finishNICJournalOnShutdown(context.Background(), true)
+		// #19808, #20351: stamp the hitless handoff marker in Tier 2 under a
+		// budgeted step so a slow fsync cannot overrun Tier 2 or starve reset
+		// cleanup, while staying inside the guaranteed Tier-2 reserve.
+		journalBudget := budget.stepBudget(shutdownNICJournalCap, resetReserve)
+		budget.runStepWithDuration("nic-journal-finish", journalBudget, func() {
+			jCtx, jCancel := context.WithTimeout(context.Background(), journalBudget)
+			defer jCancel()
+			d.finishNICJournalOnShutdown(jCtx, true)
+		})
 	}
 
 	// #10769 d05-F6 / #19108: on a reset shutdown, remove the helper's final
