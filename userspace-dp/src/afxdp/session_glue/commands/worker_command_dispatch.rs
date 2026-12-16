@@ -7,6 +7,7 @@ pub(in crate::afxdp::session_glue) struct WorkerCommandDispatchContext<'a> {
     pub(in crate::afxdp::session_glue) forwarding: &'a ForwardingState,
     pub(in crate::afxdp::session_glue) ha_state: &'a BTreeMap<i32, HAGroupRuntime>,
     pub(in crate::afxdp::session_glue) dynamic_neighbors: &'a Arc<ShardedNeighborMap>,
+    pub(in crate::afxdp::session_glue) shared_sessions: Option<&'a ShardedSharedSessions>,
     pub(in crate::afxdp::session_glue) worker_id: u32,
     pub(in crate::afxdp::session_glue) now_ns: u64,
     pub(in crate::afxdp::session_glue) now_secs: u64,

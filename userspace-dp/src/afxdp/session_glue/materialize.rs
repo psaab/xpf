@@ -805,19 +805,114 @@ pub(in crate::afxdp) fn materialize_current_shared_under_permit(
         sessions.carry_close_progress(&replica_key, carried_close, now_ns);
     }
     if materialized {
-        // #19583: adopt any HA-synced L7 DPI `app_id` onto the newly materialized
-        // local `SessionEntry` so post-failover mid-stream packets bypass DPI
-        // immediately without touching any global lock on the fast path.
-        let synced_app_id = shared_sessions.synced_app_id(&replica_key);
-        if synced_app_id != 0 {
-            sessions.seed_dpi_app_id_for_key(&replica_key, synced_app_id);
+        // #19583 / #19978: adopt any HA-synced OR sibling-worker-finalized L7
+        // DPI state (including FinalizedUnknown and CoS overrides) onto the
+        // newly materialized local `SessionEntry` so post-failover and
+        // split-RSS reply packets bypass DPI without touching any global lock.
+        // Guard against 5-tuple-reuse ABA by requiring `session_id == 0` (HA
+        // wildcard) or exact incarnation match.
+        if let Some(dpi_state) = shared_sessions.synced_dpi_state(&replica_key)
+            && dpi_state.finalized
+            && (dpi_state.session_id == 0 || dpi_state.session_id == replica_session_id)
+        {
+            if dpi_state.app_id != 0 {
+                // `seed_dpi_app_id_for_key` sets `DPI_AUX_FINALIZED` + `app_id`
+                // without emitting a duplicate HA `SessionDeltaKind::Update`.
+                sessions.seed_dpi_app_id_for_key(&replica_key, dpi_state.app_id);
+                if dpi_state.cos_queue_id.is_some() || dpi_state.dscp_rewrite.is_some() {
+                    sessions.dpi.set_rehydrated_cos_override(
+                        replica_session_id,
+                        (dpi_state.cos_queue_id, dpi_state.dscp_rewrite),
+                    );
+                }
+            } else {
+                // `app_id == 0` (`FinalizedUnknown`): `record_dpi_finalization`
+                // never emits an HA delta when `app_id == 0`.
+                sessions.record_dpi_finalization(
+                    &replica_key,
+                    None,
+                    0,
+                    dpi_state.cos_queue_id,
+                    dpi_state.dscp_rewrite,
+                );
+            }
         }
-        // #19645/#19648: hydrate any shared forwarding-group decision onto the
-        // materialized worker session so multi-worker RSS and HA failover keep
-        // member TX accounting and late-DPI re-steering intact.
+        // #19645/#19648/#20176: hydrate any shared forwarding-group decision
+        // onto the materialized worker session; if an HA-imported forward
+        // session has no local pin yet, re-evaluate local forwarding-group
+        // policy (preferring the peer's member when usable) so failover keeps
+        // member egress and TX accounting intact without trusting peer IDs.
         let synced_fg_dec = shared_sessions.fwd_group_decision(&replica_key);
         if synced_fg_dec != 0 {
             sessions.set_fwd_group_decision(&replica_key, synced_fg_dec);
+        } else if !replica_metadata.is_reverse
+            && forwarding.forwarding_groups.is_configured()
+            && replica_decision.resolution.disposition != ForwardingDisposition::LocalDelivery
+        {
+            let synced_app_id = shared_sessions.synced_app_id(&replica_key);
+            let ingress_ifindex = if replica_metadata.ingress_ifindex > 0
+                && forwarding
+                    .forwarding_groups
+                    .has_policy_for_ifindex(replica_metadata.ingress_ifindex as i32)
+            {
+                Some(replica_metadata.ingress_ifindex as i32)
+            } else {
+                forwarding.forwarding_groups.policy_ifindex_for_zone(
+                    |ifx| forwarding.ifindex_to_zone_id.get(&ifx).copied(),
+                    replica_metadata.ingress_zone,
+                )
+            };
+            if let Some(ingress_ifindex) = ingress_ifindex {
+                let target = replica_decision
+                    .nat
+                    .rewrite_dst
+                    .unwrap_or(replica_key.dst_ip);
+                let app_id = if synced_app_id != 0 {
+                    synced_app_id as u32
+                } else if !forwarding.has_dpi {
+                    forwarding.app_catalog.lookup_admitted(
+                        replica_key.protocol,
+                        replica_key.src_port,
+                        replica_key.dst_port,
+                        false,
+                        None,
+                    ) as u32
+                } else {
+                    0
+                };
+                let app_final = synced_app_id != 0 || !forwarding.has_dpi;
+                let pkt = crate::forwarding_groups::PacketTuple {
+                    ingress_ifindex,
+                    src_ip: replica_key.src_ip,
+                    dst_ip: target,
+                    proto: replica_key.protocol,
+                    src_port: replica_key.src_port,
+                    dst_port: replica_key.dst_port,
+                    app_id,
+                };
+                let peer_egress = replica_metadata
+                    .peer_egress_ifindex
+                    .map(|n| n.get())
+                    .unwrap_or(replica_decision.resolution.egress_ifindex);
+                let validated_peer_egress = if peer_egress > 0
+                    && forwarding.egress.get(&peer_egress).is_some_and(|e| {
+                        replica_metadata.egress_zone == 0 || e.zone_id == replica_metadata.egress_zone
+                    }) {
+                    peer_egress
+                } else {
+                    0
+                };
+                if let Some(out) = forwarding.forwarding_groups.evaluate_for_ha_import(
+                    &pkt,
+                    validated_peer_egress,
+                    replica_decision.resolution.next_hop,
+                    app_final,
+                ) && !out.decision.is_undecided()
+                {
+                    sessions.set_fwd_group_decision(&replica_key, out.decision.0);
+                    shared_sessions.set_fwd_group_decision(&replica_key, out.decision.0);
+                }
+            }
         }
         if let Some((inc_decision, inc_metadata, _)) = incumbent_entry
             && !inc_metadata.is_reverse

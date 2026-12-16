@@ -204,6 +204,7 @@ pub(in crate::afxdp) fn try_reverse_embedded_icmp_error(
             let resolved_key = reverse.hit.key.as_ref(&reverse.flow.forward_key);
             crate::afxdp::session_glue::reverse_reply_resolution(
                 sessions,
+                Some(worker_ctx.shared_sessions),
                 worker_ctx.forwarding,
                 worker_ctx.ha_state,
                 worker_ctx.dynamic_neighbors,

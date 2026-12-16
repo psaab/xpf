@@ -562,14 +562,54 @@ impl GeoTable {
         Self::try_build(snap.generation, &c4, &c6, &a4, &a6)
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn has_country(&self) -> bool {
         self.country_v4.is_some() || self.country_v6.is_some()
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub(crate) fn has_asn(&self) -> bool {
         self.asn_v4.is_some() || self.asn_v6.is_some()
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_country_v4(&self) -> bool {
+        self.country_v4.is_some()
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_country_v6(&self, addr: Ipv6Addr) -> bool {
+        self.country_v6.is_some()
+            || (transition_v4(&addr.octets()).is_some() && self.country_v4.is_some())
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_country_for(&self, ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(_) => self.has_country_v4(),
+            IpAddr::V6(v6) => self.has_country_v6(v6),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_asn_v4(&self) -> bool {
+        self.asn_v4.is_some()
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_asn_v6(&self, addr: Ipv6Addr) -> bool {
+        self.asn_v6.is_some()
+            || (transition_v4(&addr.octets()).is_some() && self.asn_v4.is_some())
+    }
+
+    #[inline(always)]
+    pub(crate) fn has_asn_for(&self, ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(_) => self.has_asn_v4(),
+            IpAddr::V6(v6) => self.has_asn_v6(v6),
+        }
     }
 
     #[inline(always)]
@@ -688,16 +728,44 @@ impl GeoTableHandle {
     }
 }
 
-/// Evaluate a country constraint against a loaded `GeoTable`.
-///
-/// Fail-closed contract:
-/// - If `!constrained`, returns `true` (unconstrained).
-/// - If `set.is_empty()` while `constrained` (orphan excluded flag or empty
-///   set), returns `false` in BOTH positive and excluded modes.
-/// - If `!geo.has_country()` (no country DB loaded) OR `cc == COUNTRY_UNKNOWN`
-///   (lookup miss or missing-family DB), returns `false` unconditionally in
-///   BOTH positive and excluded/except modes.
+/// Action-aware country constraint evaluation (#20047):
+/// - If `!constrained`, returns `true`.
+/// - If `set.is_empty()` while constrained (orphan excluded flag), returns `false`.
+/// - If `!has_db` (country database not loaded for this address family):
+///   returns `fail_closed_match` (`true` for deny/reject/discard so a geo blocklist
+///   cannot fail open to a later permit; `false` for permit/accept so a geo allowlist
+///   cannot admit without data).
+/// - If `cc == COUNTRY_UNKNOWN` (database loaded, address unmapped such as RFC1918):
+///   returns `fail_closed_match && excluded` (unmapped addresses do not match permit
+///   rules or positive deny rules, but do match negated `deny *-except` rules).
 /// - Otherwise returns `set.contains(&cc) ^ excluded`.
+#[inline(always)]
+pub(crate) fn country_constraint_matches_for_action(
+    has_db: bool,
+    constrained: bool,
+    excluded: bool,
+    set: &[u16],
+    cc: u16,
+    fail_closed_match: bool,
+) -> bool {
+    if !constrained {
+        return true;
+    }
+    if set.is_empty() {
+        return false;
+    }
+    if !has_db {
+        return fail_closed_match;
+    }
+    if cc == COUNTRY_UNKNOWN {
+        return fail_closed_match && excluded;
+    }
+    set.contains(&cc) ^ excluded
+}
+
+/// Evaluate a country constraint against a loaded `GeoTable` (permit/conservative
+/// no-match polarity).
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn country_constraint_matches(
     geo: &GeoTable,
@@ -706,19 +774,38 @@ pub(crate) fn country_constraint_matches(
     set: &[u16],
     cc: u16,
 ) -> bool {
+    country_constraint_matches_for_action(geo.has_country(), constrained, excluded, set, cc, false)
+}
+
+/// Action-aware ASN constraint evaluation (#20047).
+/// Mirrors [`country_constraint_matches_for_action`].
+#[inline(always)]
+pub(crate) fn asn_constraint_matches_for_action(
+    has_db: bool,
+    constrained: bool,
+    excluded: bool,
+    set: &[u32],
+    asn: u32,
+    fail_closed_match: bool,
+) -> bool {
     if !constrained {
         return true;
     }
-    if set.is_empty() || !geo.has_country() || cc == COUNTRY_UNKNOWN {
+    if set.is_empty() {
         return false;
     }
-    set.contains(&cc) ^ excluded
+    if !has_db {
+        return fail_closed_match;
+    }
+    if asn == ASN_UNKNOWN {
+        return fail_closed_match && excluded;
+    }
+    set.contains(&asn) ^ excluded
 }
 
-/// Evaluate an ASN constraint against a loaded `GeoTable`.
-/// Same fail-closed contract as [`country_constraint_matches`]: an unknown ASN
-/// (`ASN_UNKNOWN`, whether from lookup miss or unloaded/missing-family DB)
-/// fails closed (`false`) in BOTH positive and excluded/except modes.
+/// Evaluate an ASN constraint against a loaded `GeoTable` (permit/conservative
+/// no-match polarity).
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn asn_constraint_matches(
     geo: &GeoTable,
@@ -727,11 +814,5 @@ pub(crate) fn asn_constraint_matches(
     set: &[u32],
     asn: u32,
 ) -> bool {
-    if !constrained {
-        return true;
-    }
-    if set.is_empty() || !geo.has_asn() || asn == ASN_UNKNOWN {
-        return false;
-    }
-    set.contains(&asn) ^ excluded
+    asn_constraint_matches_for_action(geo.has_asn(), constrained, excluded, set, asn, false)
 }

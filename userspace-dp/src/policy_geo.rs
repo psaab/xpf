@@ -2,7 +2,8 @@
 //! `policy.rs` to keep `policy.rs` modular.
 
 use crate::geoip::{
-    asn_constraint_matches, country_constraint_matches, pack_country_code, GeoTableHandle,
+    asn_constraint_matches_for_action, country_constraint_matches_for_action, pack_country_code,
+    GeoTableHandle,
 };
 use crate::policy::SnapshotIntegrityError;
 use crate::PolicyRuleSnapshot;
@@ -84,52 +85,62 @@ impl PolicyGeoMatch {
     }
 
     #[inline]
-    pub(crate) fn matches(
+    pub(crate) fn matches_for_action(
         &self,
         geo_handle: &GeoTableHandle,
         src_ip: IpAddr,
         dst_ip: IpAddr,
+        fail_closed_match: bool,
     ) -> bool {
         let geo = geo_handle.load();
         if self.source_country_constrained {
             let cc = geo.country(src_ip);
-            if !country_constraint_matches(
-                &geo,
+            if !country_constraint_matches_for_action(
+                geo.has_country_for(src_ip),
                 true,
                 self.source_country_excluded,
                 &self.source_countries,
                 cc,
+                fail_closed_match,
             ) {
                 return false;
             }
         }
         if self.destination_country_constrained {
             let cc = geo.country(dst_ip);
-            if !country_constraint_matches(
-                &geo,
+            if !country_constraint_matches_for_action(
+                geo.has_country_for(dst_ip),
                 true,
                 self.destination_country_excluded,
                 &self.destination_countries,
                 cc,
+                fail_closed_match,
             ) {
                 return false;
             }
         }
         if self.source_asn_constrained {
             let asn = geo.asn(src_ip);
-            if !asn_constraint_matches(&geo, true, self.source_asn_excluded, &self.source_asns, asn)
-            {
+            if !asn_constraint_matches_for_action(
+                geo.has_asn_for(src_ip),
+                true,
+                self.source_asn_excluded,
+                &self.source_asns,
+                asn,
+                fail_closed_match,
+            ) {
                 return false;
             }
         }
         if self.destination_asn_constrained {
             let asn = geo.asn(dst_ip);
-            if !asn_constraint_matches(
-                &geo,
+            if !asn_constraint_matches_for_action(
+                geo.has_asn_for(dst_ip),
                 true,
                 self.destination_asn_excluded,
                 &self.destination_asns,
                 asn,
+                fail_closed_match,
             ) {
                 return false;
             }

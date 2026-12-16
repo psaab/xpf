@@ -501,7 +501,6 @@ pub(crate) struct CompiledGroup {
     pub(crate) name: String,
     pub(crate) fallback_drop: bool,
     pub(crate) gated: bool,
-    #[cfg(test)]
     pub(crate) members: Vec<u16>,
     pub(crate) buckets4: Vec<u16>,
     pub(crate) buckets6: Vec<u16>,
@@ -742,7 +741,6 @@ impl CompiledForwardingProgram {
                 name: g.name.clone(),
                 fallback_drop: g.fallback == FallbackAction::Drop,
                 gated: g.gated,
-                #[cfg(test)]
                 members: g_members,
                 buckets4,
                 buckets6,
@@ -819,6 +817,135 @@ impl CompiledForwardingProgram {
             }
         }
         None
+    }
+
+    #[inline]
+    pub(crate) fn has_policy_for_ifindex(&self, ifindex: i32) -> bool {
+        self.policy_for_ifindex(ifindex).is_some()
+    }
+
+    /// #20176: find any locally attached forwarding-policy ingress ifindex that
+    /// belongs to `zone_id` when an HA-imported session's peer ingress ifindex
+    /// differs numerically from this node's local ifindex.
+    #[inline]
+    pub(crate) fn policy_ifindex_for_zone(
+        &self,
+        zone_of: impl Fn(i32) -> Option<u32>,
+        zone_id: u32,
+    ) -> Option<i32> {
+        if zone_id == 0 {
+            return None;
+        }
+        for &(ifx, _) in &self.ifindex_policies {
+            if zone_of(ifx) == Some(zone_id) {
+                return Some(ifx);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub(crate) fn is_decision_usable(
+        &self,
+        dec: FwdDecision,
+        dst: IpAddr,
+        elig: &EligTableStore,
+    ) -> bool {
+        self.member_usable(dec, dst, elig)
+    }
+
+    /// #19983: if `dec` pins a forwarding-group member that is still usable
+    /// (live & BMP-eligible, including draining), return its `(egress_ifindex,
+    /// next_hop)` so stale-generation re-resolution stays pinned to the member
+    /// rather than falling back to ordinary FIB.
+    #[inline]
+    pub(crate) fn pinned_member_if_usable(
+        &self,
+        dec: FwdDecision,
+        dst: IpAddr,
+        elig: &EligTableStore,
+    ) -> Option<(i32, Option<IpAddr>)> {
+        let member_id = dec.member_id()?;
+        if !self.member_usable(dec, dst, elig) {
+            return None;
+        }
+        self.member(member_id)
+            .map(|m| (m.egress_ifindex, m.next_hop))
+    }
+
+    /// #20176 (X09-F6): evaluate local forwarding-group policy for an HA-synced
+    /// or promoted session without trusting opaque peer numeric member IDs.
+    /// When the matched local group contains a usable member whose `next_hop`
+    /// or validated `egress_ifindex` matches the peer's chosen egress, preserve
+    /// that exact uplink; otherwise select via the local group's policy walk.
+    pub(crate) fn evaluate_for_ha_import(
+        &self,
+        pkt: &PacketTuple,
+        peer_egress_ifindex: i32,
+        peer_next_hop: Option<IpAddr>,
+        app_final: bool,
+        elig: &EligTableStore,
+    ) -> Option<EvalOutcome> {
+        if !pkt.same_family() {
+            return None;
+        }
+        let pol = self.policy_for_ifindex(pkt.ingress_ifindex)?;
+        let term = self.match_term(pol, pkt)?;
+        let Some(g_idx) = term.group_index else {
+            let dec = FwdDecision::pack(DECISION_USE_FIB, !pol.has_apps || app_final);
+            return Some(EvalOutcome {
+                verdict: ForwardingVerdict::Fib,
+                decision: dec,
+                updated_pin: true,
+            });
+        };
+        if let Some(g) = self.groups.get(g_idx) {
+            // #20176: two-pass peer uplink preservation so dual-gateway
+            // same-ifindex members never alias gateway A onto gateway B:
+            // Pass 1: exact `next_hop` match across all usable members.
+            if peer_next_hop.is_some() {
+                for &mid in &g.members {
+                    let candidate = FwdDecision::pack(mid, !pol.has_apps || app_final);
+                    if !self.member_usable(candidate, pkt.dst_ip, elig) {
+                        continue;
+                    }
+                    if self.member(mid).is_some_and(|m| m.next_hop == peer_next_hop) {
+                        return Some(EvalOutcome {
+                            verdict: self.verdict_for(candidate),
+                            decision: candidate,
+                            updated_pin: true,
+                        });
+                    }
+                }
+            }
+            // Pass 2: `egress_ifindex` fallback only when `peer_next_hop` is
+            // absent or the member itself carries no explicit next-hop.
+            if peer_egress_ifindex > 0 {
+                for &mid in &g.members {
+                    let candidate = FwdDecision::pack(mid, !pol.has_apps || app_final);
+                    if !self.member_usable(candidate, pkt.dst_ip, elig) {
+                        continue;
+                    }
+                    if self.member(mid).is_some_and(|m| {
+                        m.egress_ifindex == peer_egress_ifindex
+                            && (peer_next_hop.is_none() || m.next_hop.is_none())
+                    }) {
+                        return Some(EvalOutcome {
+                            verdict: self.verdict_for(candidate),
+                            decision: candidate,
+                            updated_pin: true,
+                        });
+                    }
+                }
+            }
+        }
+        let raw = self.select_from_term(term, pkt, elig);
+        let dec = FwdDecision::pack(raw, !pol.has_apps || app_final);
+        Some(EvalOutcome {
+            verdict: self.verdict_for(dec),
+            decision: dec,
+            updated_pin: true,
+        })
     }
 
     #[inline]

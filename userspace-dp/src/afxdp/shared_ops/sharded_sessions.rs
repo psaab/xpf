@@ -20,6 +20,22 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) const SHARED_SESSION_SHARDS: usize = 64;
 
+/// #19978 / #20177: compact shared L7 DPI verdict stored in the 64-way sharded
+/// `synced_app_ids` side-table so both HA imports AND local split-RSS sibling
+/// workers adopt the forward worker's finalized verdict and CoS overrides
+/// without re-judging reply packets alone. `session_id` (0 = HA wildcard)
+/// prevents 5-tuple-reuse ABA adoption of a prior incarnation's verdict.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SyncedDpiState {
+    pub(crate) session_id: u64,
+    pub(crate) app_id: u16,
+    pub(crate) finalized: bool,
+    pub(crate) cos_queue_id: Option<u8>,
+    pub(crate) dscp_rewrite: Option<u8>,
+}
+
+const _: () = assert!(std::mem::size_of::<SyncedDpiState>() == 16);
+
 /// #18792: 64-way sharded primary shared-session table.
 pub(crate) struct ShardedSharedSessions {
     shards: crate::sharded::ShardedMap<
@@ -27,13 +43,14 @@ pub(crate) struct ShardedSharedSessions {
         Mutex<FastMap<SessionKey, SyncedSessionEntry>>,
         SHARED_SESSION_SHARDS,
     >,
-    /// #19583: 64-way sharded peer-synced L7 DPI `app_id` side-table keyed by
-    /// `SessionKey`. Touched ONLY on HA session-sync import and cold-path
-    /// worker lazy materialization — NEVER on the established packet fast path.
-    /// Automatically pruned alongside `shards` on remove/clear (zero cliff-wipe).
+    /// #19583 / #19978: 64-way sharded L7 DPI finalized verdict side-table
+    /// keyed by `SessionKey`. Touched ONLY on HA session-sync import, local
+    /// DPI finalization, and cold-path worker lazy materialization — NEVER on
+    /// the established finalized packet fast path. Automatically pruned
+    /// alongside `shards` on remove/clear (zero cliff-wipe).
     synced_app_ids: crate::sharded::ShardedMap<
         SessionKey,
-        Mutex<FastMap<SessionKey, u16>>,
+        Mutex<FastMap<SessionKey, SyncedDpiState>>,
         SHARED_SESSION_SHARDS,
     >,
     /// #19645/#19648: 64-way sharded forwarding-group `FwdDecision` side-table
@@ -93,7 +110,51 @@ impl ShardedSharedSessions {
             return;
         }
         let mut guard = lock_shared_recover(self.synced_app_ids.shard_for(key).get());
-        guard.insert(key.clone(), app_id);
+        guard.insert(
+            key.clone(),
+            SyncedDpiState {
+                session_id: 0,
+                app_id,
+                finalized: true,
+                cos_queue_id: None,
+                dscp_rewrite: None,
+            },
+        );
+    }
+
+    /// #19978 / #20177: publish a locally finalized L7 DPI verdict (including
+    /// `FinalizedUnknown` with `app_id == 0` and optional CoS overrides) into
+    /// the shared side-table so split-RSS sibling workers adopt the forward
+    /// worker's verdict before inspecting reply traffic. `session_id` binds the
+    /// verdict to the exact session incarnation to prevent 5-tuple-reuse ABA.
+    #[inline]
+    pub(crate) fn set_synced_dpi_verdict(
+        &self,
+        key: &SessionKey,
+        session_id: u64,
+        app_id: u16,
+        cos_queue_id: Option<u8>,
+        dscp_rewrite: Option<u8>,
+    ) {
+        let mut guard = lock_shared_recover(self.synced_app_ids.shard_for(key).get());
+        guard.insert(
+            key.clone(),
+            SyncedDpiState {
+                session_id,
+                app_id,
+                finalized: true,
+                cos_queue_id,
+                dscp_rewrite,
+            },
+        );
+    }
+
+    /// #19978: look up any finalized L7 DPI verdict published by another worker
+    /// or HA import for `key`.
+    #[inline]
+    pub(crate) fn synced_dpi_state(&self, key: &SessionKey) -> Option<SyncedDpiState> {
+        let guard = lock_shared_recover(self.synced_app_ids.shard_for(key).get());
+        guard.get(key).copied()
     }
 
     /// #19583: look up any HA-synced L7 `app_id` for `key` (0 if absent).
@@ -101,7 +162,7 @@ impl ShardedSharedSessions {
     #[inline]
     pub(crate) fn synced_app_id(&self, key: &SessionKey) -> u16 {
         let guard = lock_shared_recover(self.synced_app_ids.shard_for(key).get());
-        guard.get(key).copied().unwrap_or(0)
+        guard.get(key).map(|s| s.app_id).unwrap_or(0)
     }
 
     /// #19583: remove any synced L7 `app_id` entry when `key` is removed.
@@ -195,6 +256,9 @@ impl ShardedSharedSessions {
     }
 
     /// Insert into an ALREADY-LOCKED shard guard, updating exact atomic `len`.
+    /// #19978: when replacing a prior session incarnation (different `session_id`)
+    /// on the same 5-tuple, evict stale DPI and forwarding-group side-table rows
+    /// to prevent 5-tuple-reuse ABA adoption.
     #[inline]
     pub(crate) fn insert_in_shard(
         &self,
@@ -202,6 +266,14 @@ impl ShardedSharedSessions {
         key: SessionKey,
         entry: SyncedSessionEntry,
     ) -> Option<SyncedSessionEntry> {
+        let new_sid = entry.session_id;
+        let incumbent_replaced = shard
+            .get(&key)
+            .is_some_and(|p| p.session_id != new_sid);
+        if incumbent_replaced {
+            self.remove_synced_app_id(&key);
+            self.remove_fwd_group_decision(&key);
+        }
         let prev = shard.insert(key, entry);
         if prev.is_none() {
             self.len.get().fetch_add(1, Ordering::AcqRel);

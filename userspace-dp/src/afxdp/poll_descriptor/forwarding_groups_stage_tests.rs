@@ -1388,9 +1388,12 @@ fn flow_cache_hit_worker_id_sharding_and_poll_wiring_19648() {
         ),
         "miss fast path must gate on forwarding_groups.is_configured() before app_catalog lookup (#19645)"
     );
+    let dpi_stage_src = include_str!("dpi_stage.rs");
     assert!(
-        poll_src.contains("ForwardingGroupRewalkOutcome::Drop(dec)")
-            && poll_src.contains("DECISION_USE_DROP"),
+        poll_src.contains("dpi_stage::run_session_hit_dpi_and_fwd_groups(")
+            && poll_src.contains("dpi_stage::run_session_miss_dpi_and_fwd_groups(")
+            && dpi_stage_src.contains("ForwardingGroupRewalkOutcome::Drop(dec)")
+            && dpi_stage_src.contains("DECISION_USE_DROP"),
         "hit/miss late-DPI Drop must tear down and guard against drop-pinned forwarding (#19645)"
     );
     let fc_hit_src = include_str!("flow_cache_hit.rs");

@@ -43,6 +43,31 @@
 // specific changes live here and are covered by its tests).
 
 use super::reject_reply::enqueue_filter_reject_reply;
+
+/// #20065 / #20087: fold `geoip_epoch` into a 64-bit revalidation generation
+/// when the active filter/policy snapshot uses GeoIP criteria.
+///
+/// - When `!uses_geo || geoip_epoch == 0`, returns `config_generation`
+///   unchanged so non-GeoIP deployments pay zero revalidation churn.
+/// - When `uses_geo && geoip_epoch > 0`, packs `(geoip_epoch, config_generation)`
+///   into a non-zero generation that changes on every live GeoIP reload AND
+///   every config commit, forcing established static-filter and zone-policy
+///   stamps to re-judge against the live `GeoTable` without resetting still-
+///   permitted sessions.
+#[inline(always)]
+pub(super) fn compose_geo_revalidation_gen(
+    config_generation: u64,
+    geoip_epoch: u64,
+    uses_geo: bool,
+) -> u64 {
+    if !uses_geo || geoip_epoch == 0 {
+        config_generation
+    } else {
+        let hi = (geoip_epoch & 0xFFFF_FFFF).max(1);
+        let lo = config_generation & 0xFFFF_FFFF;
+        (hi << 32) | lo
+    }
+}
 use super::worker::WorkerTxPipeline;
 use super::*;
 use crate::afxdp::frame::term_match_extra_from_frame;

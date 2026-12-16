@@ -66,7 +66,9 @@ pub(in crate::afxdp) use refresh_owner_rgs::{
 #[cfg(test)]
 pub(in crate::afxdp::session_glue) use refresh_owner_rgs::handle_refresh_owner_rgs;
 pub(in crate::afxdp::session_glue) use upsert_local::handle_upsert_local;
+#[cfg(test)]
 pub(in crate::afxdp::session_glue) use upsert_synced::handle_upsert_synced;
+pub(in crate::afxdp::session_glue) use upsert_synced::handle_upsert_synced_with_shared;
 pub(super) use worker_command_dispatch::{WorkerCommandDispatchContext, dispatch_worker_commands};
 pub(in crate::afxdp::session_glue) use worker_command_drain::take_worker_command_slice;
 pub(in crate::afxdp::session_glue) use worker_command_helpers::{

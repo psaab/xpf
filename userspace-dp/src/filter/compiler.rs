@@ -357,6 +357,9 @@ fn parse_filter_table(
             geo_table: state.geo_table.clone(),
             terms,
         };
+        if filter.has_geo_match_terms {
+            state.has_geo_match_terms = true;
+        }
         state.filters.insert(key, Arc::new(filter));
     }
     Ok(())

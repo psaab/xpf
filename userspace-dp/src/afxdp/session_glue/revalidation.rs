@@ -984,12 +984,13 @@ pub(in crate::afxdp) fn apply_session_import_repairs(
                 // #15950: repairs must install the replica transform, not
                 // the raw shared origin (else no NAT holder bit and
                 // DeleteSynced is refused as locally-owned).
-                commands::handle_upsert_synced(
+                commands::handle_upsert_synced_with_shared(
                     sessions,
                     session_map,
                     forwarding,
                     ha_state,
                     dynamic_neighbors,
+                    Some(shared_sessions),
                     crate::afxdp::shared_ops::synced_replica_entry(&entry),
                     now_ns,
                     now_secs,

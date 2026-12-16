@@ -1131,9 +1131,12 @@ pub(super) fn adopt_rotated_forwarding(
 
     *forwarding = new_forwarding;
     if geoip_rotated {
-        // #19584: live GeoIP DB reload — clear per-binding flow caches so
-        // stateless filters with GeoIP/ASN terms observe the new tries
-        // immediately without resetting established sessions.
+        // #19584 / #20065 / #20087: live GeoIP DB reload — clear per-binding
+        // flow caches so established flows re-enter the session-hit path where
+        // the advanced `geoip_epoch` (folded into `filter_revalidation_gen`
+        // and `policy_revalidation_gen` when GeoIP rules exist) re-judges
+        // static filters and zone policy against the new tries without mass-
+        // resetting still-permitted sessions.
         for binding in bindings.iter_mut() {
             binding.flow.flow_cache.invalidate_all();
         }

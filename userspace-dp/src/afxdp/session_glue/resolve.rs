@@ -659,6 +659,7 @@ adopted_recovery: Option<AdoptedRecovery>,) -> Option<ResolvedFlowSessionDecisio
         let mut raw_looked_up_disposition: Option<ForwardingDisposition> = None;
         decision.resolution = reverse_reply_resolution(
             sessions,
+            Some(shared.sessions),
             forwarding,
             ha_state,
             dynamic_neighbors,
@@ -1644,6 +1645,7 @@ pub(in crate::afxdp) fn is_demotion_window_fib_skew_non_forwarding(
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 pub(in crate::afxdp) fn reverse_reply_resolution(
     sessions: &SessionTable,
+    shared_sessions: Option<&ShardedSharedSessions>,
     forwarding: &ForwardingState,
     ha_state: &BTreeMap<i32, HAGroupRuntime>,
     dynamic_neighbors: &Arc<ShardedNeighborMap>,
@@ -1693,21 +1695,61 @@ pub(in crate::afxdp) fn reverse_reply_resolution(
             refreshed
         }
     } else if forwarding_stale {
-        lookup_forwarding_resolution_for_session_without_cache(
-            forwarding,
-            dynamic_neighbors,
-            flow,
-            decision,
-        )
-        .resolution
+        if let Some(fg_res) =
+            crate::afxdp::poll_descriptor::forwarding_groups_stage::resolve_forwarding_group_for_hit(
+                sessions,
+                shared_sessions,
+                forwarding,
+                ha_state,
+                dynamic_neighbors,
+                now_secs,
+                resolved,
+                resolved_key,
+                hit_origin,
+                flow,
+                decision,
+                resolution_target,
+                true,
+            )
+        {
+            fg_res
+        } else {
+            lookup_forwarding_resolution_for_session_without_cache(
+                forwarding,
+                dynamic_neighbors,
+                flow,
+                decision,
+            )
+            .resolution
+        }
     } else if hit_origin.is_peer_synced() {
-        lookup_forwarding_resolution_for_synced_session(
-            forwarding,
-            dynamic_neighbors,
-            flow,
-            decision,
-        )
-        .resolution
+        if let Some(fg_res) =
+            crate::afxdp::poll_descriptor::forwarding_groups_stage::resolve_forwarding_group_for_hit(
+                sessions,
+                shared_sessions,
+                forwarding,
+                ha_state,
+                dynamic_neighbors,
+                now_secs,
+                resolved,
+                resolved_key,
+                hit_origin,
+                flow,
+                decision,
+                resolution_target,
+                false,
+            )
+        {
+            fg_res
+        } else {
+            lookup_forwarding_resolution_for_synced_session(
+                forwarding,
+                dynamic_neighbors,
+                flow,
+                decision,
+            )
+            .resolution
+        }
     } else {
         lookup_forwarding_resolution_for_session(forwarding, dynamic_neighbors, flow, decision)
             .resolution

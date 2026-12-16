@@ -33,4 +33,9 @@ use super::*;
 pub(crate) struct WorkerFlowCacheState {
     pub(crate) flow_cache: FlowCache,
     pub(crate) lb_flow_cache: crate::lb::WorkerLbFlowCache,
+    /// #19984: last observed `ForwardingGroupEngine::epoch()`; when it advances
+    /// (member disabled, link down, or BMP eligibility withdrawal), the
+    /// binding invalidates `flow_cache` once per batch so pinned flows enter
+    /// the session-hit path and re-decide without requiring a config commit.
+    pub(crate) last_fwd_group_epoch: u64,
 }

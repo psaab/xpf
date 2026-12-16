@@ -1248,6 +1248,7 @@ xpf-userspace-dp	afxdp::poll_descriptor::cookie_reply::tests::native_syn_cookie_
 xpf-userspace-dp	afxdp::poll_descriptor::cookie_reply::tests::stamp_shaped_native_syn_cookie_reply_still_enqueues_syn_ack_12319
 xpf-userspace-dp	afxdp::poll_descriptor::cookie_reply::tests::syn_cookie_reply_enqueues_host_generated_frame_without_transit_policy_metadata
 xpf-userspace-dp	afxdp::poll_descriptor::debug_log_throttle::debug_log_throttle_tests::session_miss_debug_log_capped_at_ten
+xpf-userspace-dp	afxdp::poll_descriptor::dpi_fwdgrp_wave2_tests::policy_revalidation_preserves_sni_flow_and_sessionless_declines_20035
 xpf-userspace-dp	afxdp::poll_descriptor::filter::filter_revalidation_7212_tests::a_cross_domain_reverse_hit_keeps_the_forward_stamped_native_identity_11324
 xpf-userspace-dp	afxdp::poll_descriptor::filter::filter_revalidation_7212_tests::a_deny_verdict_does_not_re_stamp_the_session_7212
 xpf-userspace-dp	afxdp::poll_descriptor::filter::filter_revalidation_7212_tests::a_fresh_per_packet_pbr_nat_alias_hit_steers_reverse_without_revoking_11324

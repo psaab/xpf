@@ -133,6 +133,7 @@ fn empty_tcp_packets_do_not_exhaust_dpi_budget_and_ssh_deny_still_enforces_19979
             protocol: PROTO_TCP,
             src_port: 45000,
             dst_port: 22,
+            packet_icmp: None,
             packet_len: 100,
             now_ns: 1_000_000,
             initial_policy_counter_idx: 0,

@@ -1200,6 +1200,7 @@ fn run_stage_seeded(
     let mut flow_state = WorkerFlowCacheState {
         flow_cache: FlowCache::new(),
         lb_flow_cache: crate::lb::WorkerLbFlowCache::default(),
+        last_fwd_group_epoch: 0,
     };
     flow_state.flow_cache.insert(entry);
     flow_state.flow_cache.held_compare_only = seed.held_compare_only;

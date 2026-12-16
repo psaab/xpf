@@ -39,6 +39,20 @@ pub(crate) struct CompiledDynamicAppMatch {
     pub(crate) cat_names_lower: Vec<String>,
 }
 
+/// #20112 (N42-F3): strip `sni:` or `host:` case-insensitively so mixed-case
+/// dynamic-application tokens accepted by the Go compiler (e.g. `SNI:host`,
+/// `HOST:host`) compile identically to lowercase prefixes in the dataplane.
+#[inline]
+fn strip_host_prefix_ascii_ci(s: &str) -> Option<&str> {
+    if s.len() >= 4 && s.as_bytes()[..4].eq_ignore_ascii_case(b"sni:") {
+        Some(&s[4..])
+    } else if s.len() >= 5 && s.as_bytes()[..5].eq_ignore_ascii_case(b"host:") {
+        Some(&s[5..])
+    } else {
+        None
+    }
+}
+
 impl CompiledDynamicAppMatch {
     pub(crate) fn compile(
         dynamic_applications: &[String],
@@ -64,10 +78,7 @@ impl CompiledDynamicAppMatch {
                 out.app_match_unknown = true;
                 continue;
             }
-            if let Some(hp) = trimmed
-                .strip_prefix("sni:")
-                .or_else(|| trimmed.strip_prefix("host:"))
-            {
+            if let Some(hp) = strip_host_prefix_ascii_ci(trimmed) {
                 if let Some(parsed) = HostPattern::parse(hp) {
                     out.host_patterns.push(parsed);
                 }
@@ -234,6 +245,58 @@ impl PolicyState {
         self.has_dynamic_app_rules
     }
 
+    /// #20035: whether any rule applicable to `(from_zone_id, to_zone_id)`
+    /// carries an `sni:`/`host:` dynamic-application pattern. Used when
+    /// revalidating an established flow on a replica that did not retain the
+    /// original SNI/Host string so an unrelated commit does not falsely revoke
+    /// a host-permitted session.
+    pub(crate) fn zone_pair_has_host_dynamic_rules(
+        &self,
+        from_zone_id: u32,
+        to_zone_id: u32,
+    ) -> bool {
+        if !self.has_dynamic_app_rules {
+            return false;
+        }
+        let has_host = |idx: usize| -> bool {
+            self.rules
+                .get(idx)
+                .is_some_and(|r| !r.compiled_dpi.host_patterns.is_empty())
+        };
+        let pair_key = zone_pair_key(from_zone_id, to_zone_id);
+        if self
+            .zone_pair_index
+            .get(&pair_key)
+            .is_some_and(|v| v.iter().copied().any(has_host))
+        {
+            return true;
+        }
+        if self
+            .from_any_index
+            .get(&to_zone_id)
+            .is_some_and(|v| v.iter().copied().any(has_host))
+        {
+            return true;
+        }
+        if self
+            .to_any_index
+            .get(&from_zone_id)
+            .is_some_and(|v| v.iter().copied().any(has_host))
+        {
+            return true;
+        }
+        if self.both_any_indices.iter().copied().any(has_host) {
+            return true;
+        }
+        self.global_indices.iter().copied().any(|idx| {
+            self.rules.get(idx).is_some_and(|r| {
+                r.global_from_zone.matches(from_zone_id)
+                    && r.global_to_zone.matches(to_zone_id)
+                    && !r.compiled_dpi.host_patterns.is_empty()
+            })
+        })
+    }
+
     /// Zero-allocation Junos tier walk once L7 classification finalizes
     /// (classified OR `FinalizedUnknown`).
     ///
@@ -256,6 +319,7 @@ impl PolicyState {
         protocol: u8,
         src_port: u16,
         dst_port: u16,
+        packet_icmp: Option<(u8, u8)>,
         app_id: u16,
         category_id: u16,
         proto: L7Proto,
@@ -263,6 +327,7 @@ impl PolicyState {
         packet_len: u64,
         now_ns: u64,
         initial_policy_counter_idx: u32,
+        count_hits: bool,
     ) -> Option<DynamicPolicyMatch<'a>> {
         if !self.has_dynamic_app_rules || from_zone_id == 0 || to_zone_id == 0 {
             return None;
@@ -277,7 +342,13 @@ impl PolicyState {
                 return None;
             }
             if !self.rule_l3_l4_matches_for_dpi(
-                rule, src_ip, dst_ip, protocol, src_port, dst_port,
+                rule,
+                src_ip,
+                dst_ip,
+                protocol,
+                src_port,
+                dst_port,
+                packet_icmp,
             ) {
                 return None;
             }
@@ -285,7 +356,8 @@ impl PolicyState {
                 return None;
             }
             let handle = counter_handle(idx);
-            if rule.has_dynamic_app_match() || handle != initial_policy_counter_idx {
+            if count_hits && (rule.has_dynamic_app_match() || handle != initial_policy_counter_idx)
+            {
                 rule.hit_counter.add(packet_len);
             }
             Some(DynamicPolicyMatch {
@@ -359,7 +431,7 @@ impl PolicyState {
         }
 
         // Tier 4: implicit default policy (fail-closed when default is deny).
-        if initial_policy_counter_idx != DEFAULT_POLICY_COUNTER_IDX {
+        if count_hits && initial_policy_counter_idx != DEFAULT_POLICY_COUNTER_IDX {
             self.default_counter.add(packet_len);
         }
         Some(DynamicPolicyMatch {

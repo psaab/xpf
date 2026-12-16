@@ -138,6 +138,18 @@ pub(crate) struct DpiWorkerState {
     mask: usize,
     touch_seq: u64,
     reasm: HandshakeReasmPool,
+    /// #20167: admitted non-dynamic security-policy CoS overrides bound by
+    /// `session_id` at admission (immune to positional `policy_counter_idx`
+    /// churn across commits and dynamic-app CoS theft).
+    policy_cos_overrides: rustc_hash::FxHashMap<u64, (Option<u8>, Option<u8>)>,
+    /// #20177: one-shot HA-synced CoS rehydration cache (including `(None, None)`
+    /// misses) keyed by `session_id` so non-CoS finalized flows never re-walk
+    /// policy per packet or emit duplicate HA deltas.
+    rehydrated_cos_overrides: rustc_hash::FxHashMap<u64, (Option<u8>, Option<u8>)>,
+    /// #20035: observed SNI / HTTP Host retained per `session_id` (only when
+    /// non-empty) so config-commit revalidation accurately preserves or revokes
+    /// `sni:`/`host:`-permitted flows.
+    observed_hosts: rustc_hash::FxHashMap<u64, InlineHostBuf>,
     pub(crate) stats: DpiWorkerStats,
 }
 
@@ -156,6 +168,9 @@ impl DpiWorkerState {
             mask: cap - 1,
             touch_seq: 0,
             reasm: HandshakeReasmPool::with_capacity(reasm_cap),
+            policy_cos_overrides: rustc_hash::FxHashMap::default(),
+            rehydrated_cos_overrides: rustc_hash::FxHashMap::default(),
+            observed_hosts: rustc_hash::FxHashMap::default(),
             stats: DpiWorkerStats::default(),
         }
     }
@@ -251,6 +266,15 @@ impl DpiWorkerState {
         if session_id == 0 {
             return;
         }
+        if !self.policy_cos_overrides.is_empty() {
+            self.policy_cos_overrides.remove(&session_id);
+        }
+        if !self.rehydrated_cos_overrides.is_empty() {
+            self.rehydrated_cos_overrides.remove(&session_id);
+        }
+        if !self.observed_hosts.is_empty() {
+            self.observed_hosts.remove(&session_id);
+        }
         let Some(mut hole) = self.find_slot(session_id) else {
             return;
         };
@@ -276,6 +300,75 @@ impl DpiWorkerState {
             }
             scan = (scan + 1) & self.mask;
         }
+    }
+
+    /// #20167: persist an admitted non-dynamic security-policy CoS override.
+    #[inline]
+    pub(crate) fn set_policy_cos_override(
+        &mut self,
+        session_id: u64,
+        cos: (Option<u8>, Option<u8>),
+    ) {
+        if session_id != 0 && (cos.0.is_some() || cos.1.is_some()) {
+            self.policy_cos_overrides.insert(session_id, cos);
+        }
+    }
+
+    /// #20167: read an admitted non-dynamic security-policy CoS override.
+    #[inline]
+    pub(crate) fn policy_cos_override(&self, session_id: u64) -> Option<(Option<u8>, Option<u8>)> {
+        if self.policy_cos_overrides.is_empty() || session_id == 0 {
+            return None;
+        }
+        self.policy_cos_overrides.get(&session_id).copied()
+    }
+
+    /// #20177: record the one-shot HA CoS rehydration outcome (including `(None, None)`).
+    #[inline]
+    pub(crate) fn set_rehydrated_cos_override(
+        &mut self,
+        session_id: u64,
+        cos: (Option<u8>, Option<u8>),
+    ) {
+        if session_id != 0 {
+            self.rehydrated_cos_overrides.insert(session_id, cos);
+        }
+    }
+
+    /// #20177: check whether HA CoS rehydration already ran for `session_id`.
+    #[inline]
+    pub(crate) fn rehydrated_cos_override(
+        &self,
+        session_id: u64,
+    ) -> Option<(Option<u8>, Option<u8>)> {
+        if self.rehydrated_cos_overrides.is_empty() || session_id == 0 {
+            return None;
+        }
+        self.rehydrated_cos_overrides.get(&session_id).copied()
+    }
+
+    /// #20035: retain the observed SNI / HTTP Host for `session_id`.
+    #[inline]
+    pub(crate) fn set_observed_host(&mut self, session_id: u64, host: InlineHostBuf) {
+        if session_id != 0 && !host.is_empty() {
+            self.observed_hosts.insert(session_id, host);
+        }
+    }
+
+    /// #20035: recover the observed SNI / HTTP Host for `session_id`, if any.
+    #[inline]
+    pub(crate) fn observed_host(&self, session_id: u64) -> InlineHostBuf {
+        if !self.observed_hosts.is_empty() && session_id != 0 {
+            if let Some(h) = self.observed_hosts.get(&session_id) {
+                return *h;
+            }
+        }
+        if session_id != 0 {
+            if let Some(idx) = self.find_slot(session_id) {
+                return self.slots[idx].host;
+            }
+        }
+        InlineHostBuf::empty()
     }
 
     /// Look up the resolved L7 `(app_id, category_id, proto, host)` for a session.

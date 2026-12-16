@@ -1015,6 +1015,7 @@ fn refresh_owner_rgs_gap_packet_self_heals_and_fails_closed_19027() {
     };
     let resolved_active = reverse_reply_resolution(
         &active_sessions,
+        None,
         &forwarding,
         &ha_active,
         &neighbors,
@@ -1037,6 +1038,7 @@ fn refresh_owner_rgs_gap_packet_self_heals_and_fails_closed_19027() {
 
     let resolved_inactive = reverse_reply_resolution(
         &active_sessions,
+        None,
         &forwarding,
         &ha_inactive,
         &neighbors,

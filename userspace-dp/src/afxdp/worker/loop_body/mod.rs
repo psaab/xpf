@@ -1054,7 +1054,7 @@ pub(crate) fn worker_loop(
             session_import_repair_pending,
         );
         let command_results = if should_apply {
-            apply_worker_commands_with_refresh_sweep(
+            crate::afxdp::session_glue::apply_worker_commands_with_refresh_sweep_and_shared(
                 &commands,
                 &mut sessions,
                 session_map.handle(),
@@ -1063,6 +1063,7 @@ pub(crate) fn worker_loop(
                 &forwarding,
                 ha_runtime.as_ref(),
                 &dynamic_neighbors,
+                Some(&shared_sessions),
                 worker_id,
                 &mut command_scratch,
                 &mut refresh_owner_rgs_sweep,

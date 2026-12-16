@@ -672,6 +672,20 @@ pub(in crate::afxdp) fn commit_zone_counter_prune(state: &ForwardingState) {
     state
         .l2_runtime
         .reconcile_state(&state.l2, crate::afxdp::monotonic_nanos());
+    // #20164 (X04-F2): rebind retained forwarding-group interface names ONLY
+    // on committed apply so an aborted/uncommitted candidate build never
+    // mutates the live `previous.forwarding_groups` engine.
+    commit_forwarding_groups_rebind(state);
+}
+
+/// #20164 (X04-F2): re-resolve retained forwarding-group interface names
+/// against the committed `ForwardingState` so recreated netdevs recover
+/// policy/member ifindex bindings automatically on link refresh.
+pub(in crate::afxdp) fn commit_forwarding_groups_rebind(state: &ForwardingState) {
+    state.forwarding_groups.rebind_interfaces(
+        |name| super::coordinator::resolve_forwarding_ifindex_in_state(state, name),
+        |ifx| super::coordinator::has_forwarding_egress_in_state(state, ifx),
+    );
 }
 
 /// #7010: the DESTRUCTIVE half of the policy / NAT hit-counter reconcile —

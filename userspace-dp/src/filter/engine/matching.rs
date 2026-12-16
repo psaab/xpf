@@ -227,7 +227,9 @@ pub(in crate::filter) trait AddrFamily {
     fn src_nets(term: &FilterTerm) -> &[Self::Prefix];
     fn dst_nets(term: &FilterTerm) -> &[Self::Prefix];
     fn country(geo: &crate::geoip::GeoTable, addr: Self::Addr) -> u16;
+    fn has_country(geo: &crate::geoip::GeoTable, addr: Self::Addr) -> bool;
     fn asn(geo: &crate::geoip::GeoTable, addr: Self::Addr) -> u32;
+    fn has_asn(geo: &crate::geoip::GeoTable, addr: Self::Addr) -> bool;
 }
 
 pub(in crate::filter) struct V4Family;
@@ -249,8 +251,16 @@ impl AddrFamily for V4Family {
         geo.country_v4(addr)
     }
     #[inline(always)]
+    fn has_country(geo: &crate::geoip::GeoTable, _addr: Ipv4Addr) -> bool {
+        geo.has_country_v4()
+    }
+    #[inline(always)]
     fn asn(geo: &crate::geoip::GeoTable, addr: Ipv4Addr) -> u32 {
         geo.asn_v4(addr)
+    }
+    #[inline(always)]
+    fn has_asn(geo: &crate::geoip::GeoTable, _addr: Ipv4Addr) -> bool {
+        geo.has_asn_v4()
     }
 }
 
@@ -270,68 +280,89 @@ impl AddrFamily for V6Family {
         geo.country_v6(addr)
     }
     #[inline(always)]
+    fn has_country(geo: &crate::geoip::GeoTable, addr: Ipv6Addr) -> bool {
+        geo.has_country_v6(addr)
+    }
+    #[inline(always)]
     fn asn(geo: &crate::geoip::GeoTable, addr: Ipv6Addr) -> u32 {
         geo.asn_v6(addr)
     }
+    #[inline(always)]
+    fn has_asn(geo: &crate::geoip::GeoTable, addr: Ipv6Addr) -> bool {
+        geo.has_asn_v6(addr)
+    }
 }
 
-/// #19584: evaluate a filter term's GeoIP country and ASN constraints.
-/// Never called unless `term.geo.enabled` is true. Fails closed when no
-/// `GeoTable` is attached or no DB is loaded.
+/// #19584 / #20047: evaluate a filter term's GeoIP country and ASN constraints.
+/// Never called unless `term.geo.enabled` is true. Action-aware fail-closed:
+/// when no DB is loaded for the packet's address family, discard/reject terms
+/// match (`fail_closed_match == true`) so blocklists cannot fail open to a
+/// later accept, while accept/non-discard terms return `false`.
 #[inline(always)]
 fn geo_terms_match<F: AddrFamily>(
     geo_match: &TermGeoMatch,
     src_ip: F::Addr,
     dst_ip: F::Addr,
     geo: Option<&crate::geoip::GeoTable>,
+    fail_closed_match: bool,
 ) -> bool {
     let Some(table) = geo else {
-        return false;
+        if !fail_closed_match {
+            return false;
+        }
+        return (!geo_match.source_country_constrained || !geo_match.source_countries.is_empty())
+            && (!geo_match.dest_country_constrained || !geo_match.dest_countries.is_empty())
+            && (!geo_match.source_asn_constrained || !geo_match.source_asns.is_empty())
+            && (!geo_match.dest_asn_constrained || !geo_match.dest_asns.is_empty());
     };
     if geo_match.source_country_constrained {
         let cc = F::country(table, src_ip);
-        if !crate::geoip::country_constraint_matches(
-            table,
+        if !crate::geoip::country_constraint_matches_for_action(
+            F::has_country(table, src_ip),
             true,
             geo_match.source_country_except,
             &geo_match.source_countries,
             cc,
+            fail_closed_match,
         ) {
             return false;
         }
     }
     if geo_match.dest_country_constrained {
         let cc = F::country(table, dst_ip);
-        if !crate::geoip::country_constraint_matches(
-            table,
+        if !crate::geoip::country_constraint_matches_for_action(
+            F::has_country(table, dst_ip),
             true,
             geo_match.dest_country_except,
             &geo_match.dest_countries,
             cc,
+            fail_closed_match,
         ) {
             return false;
         }
     }
     if geo_match.source_asn_constrained {
         let asn = F::asn(table, src_ip);
-        if !crate::geoip::asn_constraint_matches(
-            table,
+        if !crate::geoip::asn_constraint_matches_for_action(
+            F::has_asn(table, src_ip),
             true,
             geo_match.source_asn_except,
             &geo_match.source_asns,
             asn,
+            fail_closed_match,
         ) {
             return false;
         }
     }
     if geo_match.dest_asn_constrained {
         let asn = F::asn(table, dst_ip);
-        if !crate::geoip::asn_constraint_matches(
-            table,
+        if !crate::geoip::asn_constraint_matches_for_action(
+            F::has_asn(table, dst_ip),
             true,
             geo_match.dest_asn_except,
             &geo_match.dest_asns,
             asn,
+            fail_closed_match,
         ) {
             return false;
         }
@@ -379,8 +410,12 @@ pub(in crate::filter) fn term_matches_family<F: AddrFamily>(
     if !per_packet_l4_matches(term, protocol, extra) {
         return false;
     }
-    if term.geo.enabled && !geo_terms_match::<F>(&term.geo, src_ip, dst_ip, extra.geo) {
-        return false;
+    if term.geo.enabled {
+        let fail_closed_match =
+            matches!(term.action, FilterAction::Discard | FilterAction::Reject(_));
+        if !geo_terms_match::<F>(&term.geo, src_ip, dst_ip, extra.geo, fail_closed_match) {
+            return false;
+        }
     }
     true
 }

@@ -564,6 +564,22 @@ impl DpiCatalog {
         self.app_id_to_category.get(&app_id).copied().unwrap_or(0)
     }
 
+    /// #20035: reverse-map a built-in DPI `app_id` back to its [`L7Proto`]
+    /// without heap allocation so post-commit policy revalidation can re-judge
+    /// finalized sessions against protocol-scoped dynamic-application rules.
+    #[inline]
+    pub(crate) fn proto_for_app(&self, app_id: u16) -> L7Proto {
+        if app_id == 0 {
+            return L7Proto::Unknown;
+        }
+        for (i, &id) in self.builtin_app_ids.iter().enumerate() {
+            if id == app_id {
+                return L7Proto::ALL[i];
+            }
+        }
+        L7Proto::Unknown
+    }
+
     pub(crate) fn resolve_app_id_by_name(&self, name: &str) -> Option<u16> {
         let lower = name.trim().to_ascii_lowercase();
         if let Some(&id) = self.app_id_by_name.get(&lower) {

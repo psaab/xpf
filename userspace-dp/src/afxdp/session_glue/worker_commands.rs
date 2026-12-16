@@ -273,6 +273,7 @@ fn dispatch_transition_debt_op(
 /// Worker-loop entry point that routes `RefreshOwnerRGS` (both in-band and
 /// #9720 transition debt) into the loop-owned budgeted [`RefreshOwnerRgsSweep`]
 /// cursor instead of running an O(table) scan inside one command pass (#19027).
+#[cfg(test)]
 #[expect(clippy::too_many_arguments, reason = "#17200: wide dataplane signature; census in docs/log/17200.md")]
 pub(in crate::afxdp) fn apply_worker_commands_with_refresh_sweep(
     commands: &Arc<crate::afxdp::WorkerCommandQueue>,
@@ -292,6 +293,37 @@ pub(in crate::afxdp) fn apply_worker_commands_with_refresh_sweep(
     // deque keeps its allocation (the producers hold the lock; they were paying
     // to regrow it from zero capacity on every pass) and this buffer keeps its
     // own. Entered empty and left empty — the dispatch loop below drains it.
+    scratch: &mut VecDeque<WorkerCommand>,
+    refresh_sweep: &mut RefreshOwnerRgsSweep,
+) -> WorkerCommandResults {
+    apply_worker_commands_with_refresh_sweep_and_shared(
+        commands,
+        sessions,
+        session_map,
+        conntrack_v4_fd,
+        conntrack_v6_fd,
+        forwarding,
+        ha_state,
+        dynamic_neighbors,
+        None,
+        worker_id,
+        scratch,
+        refresh_sweep,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "#17200/#20176: worker command pass with optional shared_sessions")]
+pub(in crate::afxdp) fn apply_worker_commands_with_refresh_sweep_and_shared(
+    commands: &Arc<crate::afxdp::WorkerCommandQueue>,
+    sessions: &mut SessionTable,
+    session_map: SteeringMap<'_>,
+    conntrack_v4_fd: c_int,
+    conntrack_v6_fd: c_int,
+    forwarding: &ForwardingState,
+    ha_state: &BTreeMap<i32, HAGroupRuntime>,
+    dynamic_neighbors: &Arc<ShardedNeighborMap>,
+    shared_sessions: Option<&ShardedSharedSessions>,
+    worker_id: u32,
     scratch: &mut VecDeque<WorkerCommand>,
     refresh_sweep: &mut RefreshOwnerRgsSweep,
 ) -> WorkerCommandResults {
@@ -349,6 +381,7 @@ pub(in crate::afxdp) fn apply_worker_commands_with_refresh_sweep(
             forwarding,
             ha_state,
             dynamic_neighbors,
+            shared_sessions,
             worker_id,
             now_ns,
             now_secs,

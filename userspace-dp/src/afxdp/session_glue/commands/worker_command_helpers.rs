@@ -2,7 +2,7 @@ use super::super::*;
 use super::worker_command_dispatch::WorkerCommandDispatchContext;
 use super::{
     DeleteOrigin, handle_delete_synced_conditional, handle_delete_synced_with_guard,
-    handle_demote_owner_rgs, handle_upsert_synced,
+    handle_demote_owner_rgs, handle_upsert_synced_with_shared,
 };
 
 /// Keep the terminal-transition purge side effect beside the delegated
@@ -54,12 +54,13 @@ pub(in crate::afxdp::session_glue) fn handle_upsert_synced_command(
         ctx.stale_replay_dropped_keys.push(entry.key);
     } else {
         let key = entry.key.clone();
-        handle_upsert_synced(
+        handle_upsert_synced_with_shared(
             ctx.sessions,
             ctx.session_map,
             ctx.forwarding,
             ctx.ha_state,
             ctx.dynamic_neighbors,
+            ctx.shared_sessions,
             entry,
             ctx.now_ns,
             ctx.now_secs,

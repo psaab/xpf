@@ -60,6 +60,9 @@ pub(crate) struct LateBindingPolicyContext {
     pub(crate) protocol: u8,
     pub(crate) src_port: u16,
     pub(crate) dst_port: u16,
+    /// #19977: ICMP/ICMPv6 `(type, code)` when the hitting packet is ICMP so
+    /// typed ICMP permits (e.g. `junos-icmp-ping`) match during late binding.
+    pub(crate) packet_icmp: Option<(u8, u8)>,
     pub(crate) packet_len: u64,
     pub(crate) now_ns: u64,
     pub(crate) initial_policy_counter_idx: u32,
@@ -88,6 +91,7 @@ pub(crate) fn evaluate_late_binding_policy<'a>(
         ctx.protocol,
         ctx.src_port,
         ctx.dst_port,
+        ctx.packet_icmp,
         verdict.app_id,
         verdict.category_id,
         verdict.proto,
@@ -95,6 +99,7 @@ pub(crate) fn evaluate_late_binding_policy<'a>(
         ctx.packet_len,
         ctx.now_ns,
         ctx.initial_policy_counter_idx,
+        true,
     ) else {
         return LateBindingResult::default();
     };

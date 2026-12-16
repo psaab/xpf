@@ -123,12 +123,39 @@ fn ha_resolution_carry_disabled_for_test() -> bool {
 /// forward scan to fix them up. HA enforcement still happens at
 /// packet time via flow cache validation
 /// (`enforce_ha_resolution_snapshot`).
+#[cfg(test)]
 pub(in crate::afxdp::session_glue) fn handle_upsert_synced(
     sessions: &mut SessionTable,
     session_map: SteeringMap<'_>,
     forwarding: &ForwardingState,
     ha_state: &BTreeMap<i32, HAGroupRuntime>,
     dynamic_neighbors: &Arc<ShardedNeighborMap>,
+    entry: SyncedSessionEntry,
+    now_ns: u64,
+    now_secs: u64,
+    worker_id: u32,
+) {
+    handle_upsert_synced_with_shared(
+        sessions,
+        session_map,
+        forwarding,
+        ha_state,
+        dynamic_neighbors,
+        None,
+        entry,
+        now_ns,
+        now_secs,
+        worker_id,
+    );
+}
+
+pub(in crate::afxdp::session_glue) fn handle_upsert_synced_with_shared(
+    sessions: &mut SessionTable,
+    session_map: SteeringMap<'_>,
+    forwarding: &ForwardingState,
+    ha_state: &BTreeMap<i32, HAGroupRuntime>,
+    dynamic_neighbors: &Arc<ShardedNeighborMap>,
+    shared_sessions: Option<&ShardedSharedSessions>,
     mut entry: SyncedSessionEntry,
     now_ns: u64,
     now_secs: u64,
@@ -148,6 +175,13 @@ pub(in crate::afxdp::session_glue) fn handle_upsert_synced(
     // #19191: this node's HA judgment of the import, stated below when the
     // import stores an unenforced local candidate.
     let mut local_ha_rederivation = None;
+    // #20176 (X09-F6): local forwarding-group pin and peer-synced L7 app_id
+    // resolved from `shared_sessions` (HA import side-table) before worker install.
+    let mut synced_fwd_group_decision = crate::forwarding_groups::FwdDecision::UNDECIDED;
+    let synced_app_id = shared_sessions
+        .map(|s| s.synced_app_id(&key))
+        .filter(|&id| id != 0)
+        .unwrap_or_else(|| sessions.dpi_state_for(&key).0);
     if !entry.metadata.is_reverse {
         // #9752 round 3: resolve with the EFFECTIVE stamp. A (0,0) re-import
         // over a stamped stored entry is an old sender's resend, and the
@@ -207,13 +241,33 @@ pub(in crate::afxdp::session_glue) fn handle_upsert_synced(
         } else {
             entry.metadata.peer_egress_ifindex = None;
         }
-        let raw_resolved = lookup_forwarding_resolution_for_session_without_cache(
+        let fg_synced = crate::afxdp::poll_descriptor::forwarding_groups_stage::resolve_forwarding_group_for_synced_session(
             forwarding,
+            ha_state,
             dynamic_neighbors,
+            now_secs,
             &flow,
+            &entry.metadata,
             entry.decision,
-        )
-        .resolution;
+            peer_resolution,
+            false,
+            synced_app_id,
+        );
+        let raw_resolved = if let Some((fg_dec, fg_res_opt)) = fg_synced {
+            synced_fwd_group_decision = fg_dec;
+            fg_res_opt
+        } else {
+            None
+        }
+        .unwrap_or_else(|| {
+            lookup_forwarding_resolution_for_session_without_cache(
+                forwarding,
+                dynamic_neighbors,
+                &flow,
+                entry.decision,
+            )
+            .resolution
+        });
         let new_owner = owner_rg_for_resolution(forwarding, raw_resolved);
         if new_owner > 0 {
             entry.metadata.owner_rg_id = new_owner;
@@ -611,6 +665,15 @@ pub(in crate::afxdp::session_glue) fn handle_upsert_synced(
                 )
             {
                 super::super::worker_commands::note_worker_synced_nat_reserve_refused();
+            }
+        }
+        if synced_app_id != 0 {
+            sessions.seed_dpi_app_id_for_key(&key, synced_app_id);
+        }
+        if !synced_fwd_group_decision.is_undecided() {
+            sessions.set_fwd_group_decision(&key, synced_fwd_group_decision.0);
+            if let Some(shared) = shared_sessions {
+                shared.set_fwd_group_decision(&key, synced_fwd_group_decision.0);
             }
         }
         // #15153 (B11-01): re-derive the PPTP association from the pair the

@@ -1535,6 +1535,10 @@ pub(crate) struct FilterState {
     /// #19584: shared lock-free GeoIP lookup table handle cloned into every
     /// compiled `Filter` so live `update_geoip` reloads take effect atomically.
     pub(crate) geo_table: crate::geoip::GeoTableHandle,
+    /// #20065: true iff any compiled filter in this snapshot contains GeoIP
+    /// country or ASN match terms (guards folding `geoip_epoch` into
+    /// `filter_revalidation_gen` without adding churn to non-GeoIP configs).
+    pub(crate) has_geo_match_terms: bool,
 }
 
 impl FilterState {

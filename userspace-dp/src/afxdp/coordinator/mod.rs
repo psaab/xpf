@@ -1048,44 +1048,13 @@ impl Coordinator {
     /// stop_for_link_cycle, so a retry builds with previous = the new
     /// generation (allocator/WG/counter carry) instead of a default.
     pub(crate) fn resolve_forwarding_ifindex(&self, name: &str) -> Option<i32> {
-        if name.is_empty() {
-            return None;
-        }
-        for (&ifidx, cfg_name) in &self.forwarding.ifindex_to_config_name {
-            if cfg_name == name {
-                return Some(ifidx);
-            }
-        }
-        for (&ifidx, linux_name) in &self.forwarding.ifindex_to_name {
-            if linux_name == name {
-                return Some(ifidx);
-            }
-        }
-        if let Some((base, "0")) = name.split_once('.') {
-            for (&ifidx, cfg_name) in &self.forwarding.ifindex_to_config_name {
-                if cfg_name == base {
-                    return Some(ifidx);
-                }
-            }
-            let linux_base = base.replace('/', "-");
-            for (&ifidx, linux_name) in &self.forwarding.ifindex_to_name {
-                if linux_name == &linux_base || linux_name == base {
-                    return Some(ifidx);
-                }
-            }
-        }
-        None
+        resolve_forwarding_ifindex_in_state(&self.forwarding, name)
     }
 
     /// Reports whether `ifindex` has a usable forwarding egress table entry or
     /// native tunnel endpoint (#19646).
     pub(crate) fn has_forwarding_egress_ifindex(&self, ifindex: i32) -> bool {
-        ifindex > 0
-            && (self.forwarding.egress.contains_key(&ifindex)
-                || self
-                    .forwarding
-                    .tunnel_endpoint_by_ifindex
-                    .contains_key(&ifindex))
+        has_forwarding_egress_in_state(&self.forwarding, ifindex)
     }
 
     pub(crate) fn stop_preserving_forwarding(&mut self) {
@@ -3317,6 +3286,49 @@ fn build_mirror_target_map(
         out.insert(ident, binding_live.clone());
     }
     out
+}
+
+/// #20164: resolve a Junos config interface name or Linux netdev name (including
+/// unit-0 `.0` fallback) to its current logical ifindex inside `forwarding`.
+pub(crate) fn resolve_forwarding_ifindex_in_state(
+    forwarding: &ForwardingState,
+    name: &str,
+) -> Option<i32> {
+    if name.is_empty() {
+        return None;
+    }
+    for (&ifidx, cfg_name) in &forwarding.ifindex_to_config_name {
+        if cfg_name == name {
+            return Some(ifidx);
+        }
+    }
+    for (&ifidx, linux_name) in &forwarding.ifindex_to_name {
+        if linux_name == name {
+            return Some(ifidx);
+        }
+    }
+    if let Some((base, "0")) = name.split_once('.') {
+        for (&ifidx, cfg_name) in &forwarding.ifindex_to_config_name {
+            if cfg_name == base {
+                return Some(ifidx);
+            }
+        }
+        let linux_base = base.replace('/', "-");
+        for (&ifidx, linux_name) in &forwarding.ifindex_to_name {
+            if linux_name == &linux_base || linux_name == base {
+                return Some(ifidx);
+            }
+        }
+    }
+    None
+}
+
+/// Reports whether `ifindex` has a usable forwarding egress table entry or
+/// native tunnel endpoint inside `forwarding` (#19646 / #20164).
+pub(crate) fn has_forwarding_egress_in_state(forwarding: &ForwardingState, ifindex: i32) -> bool {
+    ifindex > 0
+        && (forwarding.egress.contains_key(&ifindex)
+            || forwarding.tunnel_endpoint_by_ifindex.contains_key(&ifindex))
 }
 
 #[cfg(test)]

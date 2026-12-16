@@ -80,7 +80,7 @@ pub(super) use restamp::*;
 pub(super) use retire::release_removed_shared_forward_authority;
 use retire::*;
 pub(super) use reverse_synth::*;
-pub(crate) use sharded_sessions::{SHARED_SESSION_SHARDS, ShardedSharedSessions};
+pub(crate) use sharded_sessions::{SHARED_SESSION_SHARDS, ShardedSharedSessions, SyncedDpiState};
 #[cfg(test)]
 pub(crate) use sharded_sessions::ShardedTestGuard;
 pub(super) use store::*;

@@ -414,11 +414,19 @@ fn d14_zone_gate(
         input.inner_packet.len() as u64,
         l4_present,
     );
-    if !matches!(policy.action, crate::policy::PolicyAction::Permit) {
+    if !matches!(policy.action, crate::policy::PolicyAction::Permit) || policy.pending_appid {
+        // #19999 (N37-F1): the stateless IPsec-inner gate has no session table
+        // and no L7 DPI stage, so a dynamic-application rule's provisional
+        // Permit (`pending_appid == true`, even when the rule itself is Deny/
+        // Reject) can never be adjudicated later and MUST fail closed here.
         return Err(IpsecInnerDecision::Deny {
             request_id: input.descriptor.map(|descriptor| descriptor.request_id).unwrap_or_default(),
             connection_id: input.descriptor.map(|descriptor| descriptor.connection_id).unwrap_or_default(),
-            stage: "d15_zone_policy",
+            stage: if policy.pending_appid {
+                "d15_zone_policy_pending_appid"
+            } else {
+                "d15_zone_policy"
+            },
             reason: reason::LEGACY_POLICY_DENY,
             policy_id: policy.policy_id,
         });

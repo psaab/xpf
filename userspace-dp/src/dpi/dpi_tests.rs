@@ -569,6 +569,7 @@ fn dpi_late_binding_policy_deny_and_cos_pbr_steering() {
         protocol: PROTO_TCP,
         src_port: 49000,
         dst_port: 443, // SSH hidden on port 443!
+        packet_icmp: None,
         packet_len: 128,
         now_ns: 1_000_000,
         initial_policy_counter_idx: 0,

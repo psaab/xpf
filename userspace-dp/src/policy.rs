@@ -1959,6 +1959,10 @@ pub(crate) struct PolicyState {
     /// #19583: true iff any rule carries `dynamic-application` or
     /// `application-category` match conditions.
     pub(crate) has_dynamic_app_rules: bool,
+    /// #20167 / #20177: true iff any rule carries `then forwarding-class` so
+    /// established hits and HA-failover CoS rehydration skip work in O(1) when
+    /// no policy CoS override is configured.
+    pub(crate) has_policy_cos_overrides: bool,
     /// #19583: true iff L7 DPI is enabled in the paired `DpiCatalog` snapshot.
     /// When false, any rule carrying `dynamic-application` /
     /// `application-category` fails closed (never silently widens to match-all).
@@ -2043,6 +2047,7 @@ impl Default for PolicyState {
             has_junos_host_rules: false,
             has_scheduled_rules: false,
             has_dynamic_app_rules: false,
+            has_policy_cos_overrides: false,
             dpi_enabled: false,
             scheduler_lease: Arc::new(SchedulerHeartbeatLease::default()),
             geo_table: crate::geoip::GeoTableHandle::new(),
@@ -2089,8 +2094,8 @@ impl PolicyState {
         self.has_junos_host_rules
     }
 
-    /// #19583: L3 + L4 precondition check for late-binding dynamic-application
-    /// re-evaluation (`policy_dpi.rs`).
+    /// #19583 / #19977: L3 + L4 precondition check for late-binding
+    /// dynamic-application re-evaluation (`policy_dpi.rs`).
     #[inline]
     pub(crate) fn rule_l3_l4_matches_for_dpi(
         &self,
@@ -2100,15 +2105,40 @@ impl PolicyState {
         protocol: u8,
         src_port: u16,
         dst_port: u16,
+        packet_icmp: Option<(u8, u8)>,
     ) -> bool {
         if rule
             .compiled_apps
-            .matches(protocol, src_port, dst_port, None, true)
+            .matches(protocol, src_port, dst_port, packet_icmp, true)
             .is_none()
         {
             return false;
         }
         rule_l3_matches(rule, self, src_ip, dst_ip)
+    }
+
+    /// #20167 (X05-F4): look up a matched non-dynamic rule's optional
+    /// `then routing-instance` and `then forwarding-class` overrides by its
+    /// 1-based `policy_counter_idx`. Dynamic-app rules are excluded so
+    /// provisional L3/L4 hits cannot steal a dynamic rule's CoS/PBR override.
+    #[inline]
+    pub(crate) fn rule_overrides_by_counter_idx(
+        &self,
+        counter_idx: u32,
+    ) -> (Option<&str>, Option<&str>) {
+        let Some(idx) = counter_idx.checked_sub(1) else {
+            return (None, None);
+        };
+        let Some(rule) = self.rules.get(idx as usize) else {
+            return (None, None);
+        };
+        if rule.has_dynamic_app_match() {
+            return (None, None);
+        }
+        (
+            rule.pbr_routing_instance.as_deref(),
+            rule.cos_forwarding_class.as_deref(),
+        )
     }
 
     #[inline]
@@ -2886,6 +2916,7 @@ pub(crate) fn parse_policy_state_with_counters_and_functional(
         has_junos_host_rules: false,
         has_scheduled_rules: false,
         has_dynamic_app_rules: false,
+        has_policy_cos_overrides: false,
         dpi_enabled: false,
         scheduler_lease: Arc::new(SchedulerHeartbeatLease::default()),
         geo_table: crate::geoip::GeoTableHandle::new(),
@@ -3298,6 +3329,7 @@ pub(crate) fn parse_policy_state_with_counters_and_functional(
         };
         let idx = state.rules.len();
         state.has_dynamic_app_rules |= rule.has_dynamic_app_match();
+        state.has_policy_cos_overrides |= rule.cos_forwarding_class.is_some();
         // #9570: a rule is GLOBAL only when BOTH structural sides carry the
         // `junos-global` sentinel, which is the only shape the Go builder emits
         // for a `security policies global` rule (walkPolicyRuleSlots). This was
@@ -5184,7 +5216,10 @@ fn rule_l3_matches(rule: &PolicyRule, state: &PolicyState, src_ip: IpAddr, dst_i
         return false;
     }
     if rule.geo.enabled {
-        return rule.geo.matches(&state.geo_table, src_ip, dst_ip);
+        let fail_closed_match = matches!(rule.action, PolicyAction::Deny | PolicyAction::Reject);
+        return rule
+            .geo
+            .matches_for_action(&state.geo_table, src_ip, dst_ip, fail_closed_match);
     }
     true
 }

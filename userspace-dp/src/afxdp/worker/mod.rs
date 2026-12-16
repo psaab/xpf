@@ -702,6 +702,7 @@ impl BindingWorker {
             flow: WorkerFlowCacheState {
                 flow_cache: FlowCache::new_for_binding(binding.ifindex),
                 lb_flow_cache: crate::lb::WorkerLbFlowCache::default(),
+                last_fwd_group_epoch: 0,
             },
             // #1620: cold-path histogram worker-local state; default
             // zero-initialized. ns_per_tsc_q32 / wrapper_ns_baseline /
@@ -873,6 +874,7 @@ impl BindingWorker {
             flow: WorkerFlowCacheState {
                 flow_cache: FlowCache::new_for_binding(root_ifindex),
                 lb_flow_cache: crate::lb::WorkerLbFlowCache::default(),
+                last_fwd_group_epoch: 0,
             },
             // #1620: cold-path histogram worker-local state; default
             // zero-initialized. ns_per_tsc_q32 / wrapper_ns_baseline /
@@ -1041,6 +1043,7 @@ impl BindingWorker {
             flow: WorkerFlowCacheState {
                 flow_cache: FlowCache::new_for_binding(ifindex),
                 lb_flow_cache: crate::lb::WorkerLbFlowCache::default(),
+                last_fwd_group_epoch: 0,
             },
             // #1620: cold-path histogram worker-local state; default
             // zero-initialized. ns_per_tsc_q32 / wrapper_ns_baseline /

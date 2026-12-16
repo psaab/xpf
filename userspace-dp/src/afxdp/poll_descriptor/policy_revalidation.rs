@@ -330,25 +330,29 @@ pub(super) enum FromZoneSource {
 /// which direction's packet triggered it. Every evaluated field (tuple, ports,
 /// protocol, zones) is sourced from the forward entry; the reverse pair is
 /// never adjudicated as its own pair (GATE 1's reason, structural).
-struct PolicyJudgmentInput {
+pub(super) struct PolicyJudgmentInput {
     /// Its NAT (post-translation dst, #9382) and egress.
-    decision: SessionDecision,
+    pub(super) decision: SessionDecision,
     /// Its recorded zones (the `RecordedZone` fallback) and fabric flag.
-    metadata: SessionMetadata,
+    pub(super) metadata: SessionMetadata,
     /// The JUDGED protocol — the forward key's, never the triggering packet's
     /// (under NAT64 the reply's family differs from the judgment's).
-    protocol: u8,
+    pub(super) protocol: u8,
     /// Original forward source selectors plus forward-wire destination tuple.
     /// Policy runs after destination NAT and BEFORE source NAT (Junos order,
     /// #9382), so the source is the pre-SNAT original — #12867: never the
     /// translated tuple a forward-wire alias packet carries on the wire.
-    src_ip: IpAddr,
-    dst_ip: IpAddr,
+    pub(super) src_ip: IpAddr,
+    pub(super) dst_ip: IpAddr,
     /// Original forward source port; forward-wire destination port.
-    src_port: u16,
-    dst_port: u16,
-    from_source: FromZoneSource,
-    now_ns: u64,
+    pub(super) src_port: u16,
+    pub(super) dst_port: u16,
+    pub(super) from_source: FromZoneSource,
+    pub(super) now_ns: u64,
+    /// #20035: optional `(app_id, finalized, observed_host)` from
+    /// `SessionTable` / `ShardedSharedSessions` so dynamic-application rules
+    /// re-judge established sessions against their known L7 identity and host.
+    pub(super) dpi_state: Option<(u16, bool, crate::dpi::InlineHostBuf)>,
 }
 
 /// #12867: does this forward arrival carry the decision's own TRANSLATED
@@ -2533,9 +2537,12 @@ pub(in crate::afxdp) fn source_nat_revocation_for_test(
 
 /// Outcome of the cold judgment. Stamping lives with the caller: PERMIT-only,
 /// never on decline or revoke (fail-closed).
-enum ZonePolicyJudgment {
+pub(super) enum ZonePolicyJudgment {
     /// Still permitted: the caller re-stamps the hit entry.
     Permit,
+    /// #20035: matched a dynamic-application rule while the session's L7 DPI is
+    /// not yet finalized; caller arms `pending_appid` so DPI finalization runs.
+    PendingAppId,
     /// Declined (unresolvable identity, ICMP-type-armed): keep flowing, stamp
     /// nothing.
     Decline,
@@ -2550,7 +2557,7 @@ enum ZonePolicyJudgment {
 /// still forwarding — `Deny` or `Reject`, #9381 — and the caller revokes. `None`
 /// is the answer for every packet but one per session per generation.
 #[inline]
-fn resolution_is_locally_forwarding(resolution: ForwardingResolution) -> bool {
+pub(super) fn resolution_is_locally_forwarding(resolution: ForwardingResolution) -> bool {
     matches!(
         resolution.disposition,
         ForwardingDisposition::ForwardCandidate | ForwardingDisposition::MissingNeighbor
@@ -2589,7 +2596,7 @@ fn revocation_for_hit(
 }
 
 #[inline]
-fn policy_kind_for_resolution(resolution: ForwardingResolution) -> PolicyRevalidationKind {
+pub(super) fn policy_kind_for_resolution(resolution: ForwardingResolution) -> PolicyRevalidationKind {
     if resolution.disposition == ForwardingDisposition::FabricRedirect {
         PolicyRevalidationKind::RecordedEgress
     } else if resolution_is_locally_forwarding(resolution) {
@@ -2643,6 +2650,7 @@ pub(super) fn revalidate_zone_policy_on_session_hit(
         origin,
         policy_source_key,
         false,
+        None,
     )
 }
 
@@ -2686,6 +2694,7 @@ pub(super) fn revalidate_zone_policy_on_session_hit_with_demotion_window(
     // forward pair against live zone policy (so Deny/Reject revokes
     // immediately) without rebinding egress zone or stamping on Permit.
     demotion_window_stored_pair_only: bool,
+    shared_sessions: Option<&crate::afxdp::shared_ops::ShardedSharedSessions>,
 ) -> Option<PolicyRevocation> {
     let flow = flow?;
     // #10507 packet-time provenance fence, single probe. Evaluated before
@@ -2700,6 +2709,7 @@ pub(super) fn revalidate_zone_policy_on_session_hit_with_demotion_window(
             conntrack_v6_fd,
             forwarding,
             sessions,
+            shared_sessions,
             session_key,
             gate,
             gate_current,
@@ -2811,6 +2821,12 @@ pub(super) fn revalidate_zone_policy_on_session_hit_with_demotion_window(
                     vlan: meta.ingress_vlan_id,
                 }
             };
+            let sessionless_dpi = super::dpi_stage::resolve_session_dpi_state_for_revalidation(
+                sessions,
+                shared_sessions,
+                policy_source_key.unwrap_or(&flow.forward_key),
+                Some(session_key),
+            );
             return sessionless_zone_policy_verdict(
                 forwarding,
                 decision,
@@ -2821,6 +2837,7 @@ pub(super) fn revalidate_zone_policy_on_session_hit_with_demotion_window(
                 origin,
                 now_ns,
                 policy_source_key,
+                sessionless_dpi,
             );
         }
         PolicyRevalidationTarget::Stale(k) => k.clone(),
@@ -2893,6 +2910,12 @@ pub(super) fn revalidate_zone_policy_on_session_hit_with_demotion_window(
             }
         },
         now_ns,
+        dpi_state: super::dpi_stage::resolve_session_dpi_state_for_revalidation(
+            sessions,
+            shared_sessions,
+            &canonical_key,
+            Some(session_key),
+        ),
     };
     // ICMP's packet-scoped policy decline remains unchanged, but obsolete NAT
     // is revoked first because it is independent of the packet type.
@@ -2907,6 +2930,10 @@ pub(super) fn revalidate_zone_policy_on_session_hit_with_demotion_window(
         };
     }
     match zone_policy_deny_on_session_hit(forwarding, &input) {
+        ZonePolicyJudgment::PendingAppId => {
+            sessions.mark_dpi_pending_appid(&canonical_key);
+            None
+        }
         ZonePolicyJudgment::Permit => {
             if demotion_window_stored_pair_only {
                 return None;
@@ -3296,6 +3323,7 @@ fn sessionless_zone_policy_verdict(
     // forward-wire alias (`source_nat_validation_key`, #12187). Without it a
     // translated arrival has no policy identity — see below.
     policy_source_key: Option<&SessionKey>,
+    dpi_state: Option<(u16, bool, crate::dpi::InlineHostBuf)>,
 ) -> Option<PolicyRevocation> {
     // The caller supplies authoritative FORWARD data. A reverse hit never
     // reaches this helper with its swapped row; the reverse arm resolves its
@@ -3337,9 +3365,12 @@ fn sessionless_zone_policy_verdict(
         dst_port: flow.forward_key.dst_port,
         from_source,
         now_ns,
+        dpi_state,
     };
     match zone_policy_deny_on_session_hit(forwarding, &input) {
-        ZonePolicyJudgment::Permit | ZonePolicyJudgment::Decline => None,
+        ZonePolicyJudgment::Permit
+        | ZonePolicyJudgment::Decline
+        | ZonePolicyJudgment::PendingAppId => None,
         ZonePolicyJudgment::Revoke => Some(PolicyRevocation {
             canonical_key: None,
             decision: input.decision,
@@ -3473,6 +3504,7 @@ fn reverse_hit_zone_policy(
     conntrack_v6_fd: std::os::raw::c_int,
     forwarding: &ForwardingState,
     sessions: &mut SessionTable,
+    shared_sessions: Option<&crate::afxdp::shared_ops::ShardedSharedSessions>,
     session_key: &SessionKey,
     gate: PolicyGateAnswer,
     reverse_current: PolicyGateCurrent,
@@ -3587,6 +3619,12 @@ fn reverse_hit_zone_policy(
             };
             let mut fwd_meta = meta;
             fwd_meta.protocol = fwd_key.protocol;
+            let rev_dpi_state = super::dpi_stage::resolve_session_dpi_state_for_revalidation(
+                sessions,
+                shared_sessions,
+                &fwd_key,
+                Some(session_key),
+            );
             if !forward_route_stale {
                 let mut revocation = sessionless_zone_policy_verdict(
                     forwarding,
@@ -3603,6 +3641,7 @@ fn reverse_hit_zone_policy(
                     // the companion row itself is keyed on its translated
                     // tuple, which must fail closed rather than be judged.
                     None,
+                    rev_dpi_state,
                 )?;
                 // The local forward companion is authoritative, so this uses
                 // the ordinary pair-revocation shape rather than drop-only.
@@ -3619,8 +3658,13 @@ fn reverse_hit_zone_policy(
                 dst_port: fwd_key.dst_port,
                 from_source,
                 now_ns,
+                dpi_state: rev_dpi_state,
             };
             return match zone_policy_deny_on_session_hit(forwarding, &input) {
+                ZonePolicyJudgment::PendingAppId => {
+                    sessions.mark_dpi_pending_appid(&fwd_key);
+                    None
+                }
                 ZonePolicyJudgment::Permit => {
                     if !stored_pair_only
                         && input.decision.resolution.disposition
@@ -3840,6 +3884,12 @@ fn reverse_hit_zone_policy(
         dst_port: fwd_key.dst_port,
         from_source,
         now_ns,
+        dpi_state: super::dpi_stage::resolve_session_dpi_state_for_revalidation(
+            sessions,
+            shared_sessions,
+            &fwd_key,
+            Some(session_key),
+        ),
     };
     if forwarding
         .policy
@@ -3856,6 +3906,10 @@ fn reverse_hit_zone_policy(
         };
     }
     match zone_policy_deny_on_session_hit(forwarding, &input) {
+        ZonePolicyJudgment::PendingAppId => {
+            sessions.mark_dpi_pending_appid(&fwd_key);
+            None
+        }
         ZonePolicyJudgment::Permit => {
             if stored_pair_only {
                 return None;
@@ -3957,7 +4011,7 @@ fn reverse_hit_zone_policy(
 /// failure, fail-CLOSED instead of fail-OPEN.
 #[cold]
 #[inline(never)]
-fn zone_policy_deny_on_session_hit(
+pub(super) fn zone_policy_deny_on_session_hit(
     forwarding: &ForwardingState,
     input: &PolicyJudgmentInput,
 ) -> ZonePolicyJudgment {
@@ -4125,18 +4179,21 @@ fn zone_policy_deny_on_session_hit(
         None,
         input.now_ns,
     );
-    // #9381: the revoke predicate is PERMIT-or-not, mirroring admission.
-    // `permits` spells it positively, so `Reject` and any future action
-    // fail closed instead of inheriting the permit arm.
-    if super::hit_policy::permits(&query, &forwarding.policy).is_ok() {
-        // Still permitted. Nothing counted, nothing logged, the session and its
-        // NAT translation untouched. The CALLER re-stamps on this exit — and
-        // only on this exit — so no later packet of this generation re-derives
-        // the same verdict.
-        return ZonePolicyJudgment::Permit;
+    // #9381 / #20035: check the full PolicyEvaluationResult so a provisional
+    // dynamic-application Permit (`pending_appid == true`) is re-adjudicated
+    // against a finalized session's known `app_id` instead of stamping fresh.
+    let result = crate::policy::evaluate_policy_query(&forwarding.policy, &query);
+    if !matches!(result.action, crate::policy::PolicyAction::Permit) {
+        return ZonePolicyJudgment::Revoke;
     }
-    // DENY or REJECT: deliberately NOT re-stamped — see the header.
-    ZonePolicyJudgment::Revoke
+    if result.pending_appid {
+        return super::dpi_stage::rejudge_pending_appid_for_revalidation(
+            forwarding,
+            &query,
+            input.dpi_state,
+        );
+    }
+    ZonePolicyJudgment::Permit
 }
 
 /// The exact stale-hit verdict exposed to sibling tests without exposing the
@@ -4168,10 +4225,13 @@ pub(super) fn zone_policy_verdict_for_test(
         dst_port: flow.forward_key.dst_port,
         from_source,
         now_ns,
+        dpi_state: None,
     };
     match zone_policy_deny_on_session_hit(forwarding, &input) {
         ZonePolicyJudgment::Permit => ZonePolicyVerdictForTest::Permit,
-        ZonePolicyJudgment::Revoke => ZonePolicyVerdictForTest::Revoke,
+        ZonePolicyJudgment::PendingAppId | ZonePolicyJudgment::Revoke => {
+            ZonePolicyVerdictForTest::Revoke
+        }
         ZonePolicyJudgment::Decline => ZonePolicyVerdictForTest::Decline,
     }
 }

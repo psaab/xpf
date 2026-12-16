@@ -70,9 +70,14 @@ pub(super) fn canonical_forward_dpi_context(
     if !metadata.is_reverse {
         let policy_dst_ip = decision.nat.rewrite_dst.unwrap_or(key.dst_ip);
         let policy_dst_port = decision.nat.rewrite_dst_port.unwrap_or(key.dst_port);
+        // #19978: compute the exact reverse companion key (NAT44/NAT66/NAT64)
+        // so forward finalization also publishes the reverse key into
+        // `ShardedSharedSessions` for split-RSS Worker B materialization.
+        let rev_key = crate::session::reverse_session_key(key, decision.nat);
+        let companion_key = (rev_key != *key).then_some(rev_key);
         return CanonicalDpiContext {
             forward_key: key.clone(),
-            companion_key: None,
+            companion_key,
             from_zone_id: metadata.ingress_zone,
             to_zone_id: metadata.egress_zone,
             policy_src_ip: key.src_ip,
@@ -110,98 +115,7 @@ pub(super) fn canonical_forward_dpi_context(
     }
 }
 
-/// Extract the L4 payload slice from a raw Ethernet frame clamped strictly to
-/// the IP-declared datagram end (stripping Ethernet padding) and honoring
-/// `meta.l4_offset` so IPv6 extension headers are traversed cleanly.
-#[inline]
-pub(super) fn extract_l4_payload_from_frame<'a>(
-    frame: &'a [u8],
-    meta: UserspaceDpMeta,
-    protocol: u8,
-) -> &'a [u8] {
-    let l3_offset = usize::from(meta.l3_offset);
-    if l3_offset >= frame.len() {
-        return &[];
-    }
-    let l3 = &frame[l3_offset..];
-    let is_v6 = meta.addr_family == libc::AF_INET6 as u8;
-    let declared_end = if !is_v6 {
-        if l3.len() < 20 {
-            return &[];
-        }
-        let total_len = u16::from_be_bytes([l3[2], l3[3]]) as usize;
-        if total_len < 20 {
-            return &[];
-        }
-        l3_offset.saturating_add(total_len).min(frame.len())
-    } else {
-        if l3.len() < 40 {
-            return &[];
-        }
-        let payload_len = u16::from_be_bytes([l3[4], l3[5]]) as usize;
-        l3_offset
-            .saturating_add(40)
-            .saturating_add(payload_len)
-            .min(frame.len())
-    };
-    let l4_abs = if usize::from(meta.l4_offset) > l3_offset {
-        usize::from(meta.l4_offset)
-    } else if !is_v6 {
-        let ihl = ((l3[0] & 0x0f) as usize) * 4;
-        if ihl < 20 {
-            return &[];
-        }
-        l3_offset.saturating_add(ihl)
-    } else {
-        l3_offset.saturating_add(40)
-    };
-    if l4_abs >= declared_end {
-        return &[];
-    }
-    let l4 = &frame[l4_abs..declared_end];
-    match protocol {
-        6 => {
-            if l4.len() < 20 {
-                return &[];
-            }
-            let doff = ((l4[12] >> 4) as usize) * 4;
-            if doff < 20 || doff > l4.len() {
-                return &[];
-            }
-            &l4[doff..]
-        }
-        17 => {
-            if l4.len() <= 8 {
-                return &[];
-            }
-            &l4[8..]
-        }
-        _ => &[],
-    }
-}
-
-/// Resolve a late-binding `then forwarding-class <name>` override into the
-/// concrete egress CoS queue ID and optional DSCP rewrite code-point.
-fn resolve_dpi_cos_override(
-    forwarding: &ForwardingState,
-    egress_ifindex: i32,
-    fc_name: &str,
-) -> (Option<u8>, Option<u8>) {
-    let queue_id = forwarding
-        .cos
-        .interfaces
-        .get(&egress_ifindex)
-        .and_then(|iface| iface.queue_by_forwarding_class.get(fc_name).copied())
-        .or_else(|| forwarding.cos.forwarding_class_queue.get(fc_name).copied());
-    let dscp_rewrite = queue_id.and_then(|q| {
-        forwarding
-            .cos
-            .lp_rewrite
-            .get(&egress_ifindex)
-            .and_then(|rw| rw.dscp_rewrite_by_queue_lp.get(&(q, 0)).copied())
-    });
-    (queue_id, dscp_rewrite)
-}
+pub(super) use super::dpi_stage::{extract_l4_payload_from_frame, resolve_dpi_cos_override};
 
 /// Resolve a late-binding `then routing-instance <name>` PBR steering override
 /// using the HA-judged session resolution path (respecting `#19171`).
@@ -258,10 +172,15 @@ pub(crate) fn resolve_dpi_pbr_override(
     }
 }
 
+use super::dpi_stage::{
+    adopt_shared_dpi_verdict, persist_local_dpi_verdict, publish_shared_dpi_verdict,
+};
+
 /// Apply finalized DPI verdict + late-binding policy/CoS/PBR re-evaluation.
 #[allow(clippy::too_many_arguments)]
 fn apply_finalized_dpi_verdict(
     sessions: &mut SessionTable,
+    shared_sessions: Option<&crate::afxdp::shared_ops::ShardedSharedSessions>,
     forwarding: &ForwardingState,
     dynamic_neighbors: &Arc<ShardedNeighborMap>,
     ha_state: &std::collections::BTreeMap<i32, HAGroupRuntime>,
@@ -269,15 +188,21 @@ fn apply_finalized_dpi_verdict(
     conntrack_v6_fd: c_int,
     canonical: &CanonicalDpiContext,
     is_reverse: bool,
+    session_id: u64,
     flow: &SessionFlow,
     decision: SessionDecision,
     initial_policy_counter_idx: u32,
+    packet_icmp: Option<(u8, u8)>,
     packet_len: u64,
     now_ns: u64,
     now_secs: u64,
     verdict: crate::dpi::DpiVerdict,
     was_pending_appid: bool,
+    defer_ha_delta: bool,
 ) -> DpiHookDisposition {
+    if !verdict.host.is_empty() {
+        sessions.dpi.set_observed_host(session_id, verdict.host);
+    }
     if verdict.app_id != 0 {
         let _ = restamp_bpf_conntrack_app_id(
             conntrack_v4_fd,
@@ -286,10 +211,30 @@ fn apply_finalized_dpi_verdict(
             verdict.app_id,
         );
     }
-    if !was_pending_appid && !forwarding.policy.has_dynamic_app_rules() {
-        sessions.record_dpi_finalization(
-            &canonical.forward_key,
-            canonical.companion_key.as_ref(),
+    // #19977 (N09-F2): never run transit zone-pair late binding for
+    // LocalDelivery (host-bound) sessions (including split-RSS reverse rows
+    // holding only the reverse LocalDelivery entry) or non-pending sessions.
+    let is_local_delivery = decision.resolution.disposition == ForwardingDisposition::LocalDelivery
+        || (is_reverse
+            && sessions
+                .entry_with_origin_quiet(&canonical.forward_key)
+                .is_some_and(|(d, _, _)| {
+                    d.resolution.disposition == ForwardingDisposition::LocalDelivery
+                }));
+    if is_local_delivery || !was_pending_appid || !forwarding.policy.has_dynamic_app_rules() {
+        persist_local_dpi_verdict(
+            sessions,
+            canonical,
+            session_id,
+            verdict.app_id,
+            None,
+            None,
+            defer_ha_delta,
+        );
+        publish_shared_dpi_verdict(
+            shared_sessions,
+            canonical,
+            session_id,
             verdict.app_id,
             None,
             None,
@@ -307,6 +252,7 @@ fn apply_finalized_dpi_verdict(
         protocol: canonical.forward_key.protocol,
         src_port: canonical.policy_src_port,
         dst_port: canonical.policy_dst_port,
+        packet_icmp,
         packet_len,
         now_ns,
         initial_policy_counter_idx,
@@ -314,9 +260,19 @@ fn apply_finalized_dpi_verdict(
     let lb = evaluate_late_binding_policy(&forwarding.policy, &forwarding.dpi_catalog, &ctx, &verdict);
     match lb.action {
         LateBindingAction::Unchanged => {
-            sessions.record_dpi_finalization(
-                &canonical.forward_key,
-                canonical.companion_key.as_ref(),
+            persist_local_dpi_verdict(
+                sessions,
+                canonical,
+                session_id,
+                verdict.app_id,
+                None,
+                None,
+                defer_ha_delta,
+            );
+            publish_shared_dpi_verdict(
+                shared_sessions,
+                canonical,
+                session_id,
                 verdict.app_id,
                 None,
                 None,
@@ -387,9 +343,29 @@ fn apply_finalized_dpi_verdict(
                 }
                 None => (None, None),
             };
-            sessions.record_dpi_finalization(
-                &canonical.forward_key,
-                canonical.companion_key.as_ref(),
+            // #20177 (X09-F7): apply late PBR decision update BEFORE
+            // `record_dpi_finalization` emits the HA `SessionDeltaKind::Update`.
+            if let Some((new_res, tbl_domain, tbl_check)) = pbr_override {
+                sessions.update_decision_for_dpi_pbr(
+                    &canonical.forward_key,
+                    new_res,
+                    tbl_domain,
+                    tbl_check,
+                );
+            }
+            persist_local_dpi_verdict(
+                sessions,
+                canonical,
+                session_id,
+                verdict.app_id,
+                cos_queue_id,
+                dscp_rewrite,
+                defer_ha_delta,
+            );
+            publish_shared_dpi_verdict(
+                shared_sessions,
+                canonical,
+                session_id,
                 verdict.app_id,
                 cos_queue_id,
                 dscp_rewrite,
@@ -411,10 +387,12 @@ fn apply_finalized_dpi_verdict(
 }
 
 /// Inspect one packet for an installed session when DPI is enabled.
+#[cfg(test)]
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn inspect_session_packet_dpi(
     sessions: &mut SessionTable,
+    shared_sessions: Option<&crate::afxdp::shared_ops::ShardedSharedSessions>,
     forwarding: &ForwardingState,
     dynamic_neighbors: &Arc<ShardedNeighborMap>,
     ha_state: &std::collections::BTreeMap<i32, HAGroupRuntime>,
@@ -431,6 +409,50 @@ pub(super) fn inspect_session_packet_dpi(
     now_secs: u64,
     pending_appid_hint: bool,
 ) -> DpiHookDisposition {
+    inspect_session_packet_dpi_with_ha_defer(
+        sessions,
+        shared_sessions,
+        forwarding,
+        dynamic_neighbors,
+        ha_state,
+        conntrack_v4_fd,
+        conntrack_v6_fd,
+        key,
+        flow,
+        decision,
+        metadata,
+        session_id,
+        frame,
+        meta,
+        now_ns,
+        now_secs,
+        pending_appid_hint,
+        false,
+    )
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn inspect_session_packet_dpi_with_ha_defer(
+    sessions: &mut SessionTable,
+    shared_sessions: Option<&crate::afxdp::shared_ops::ShardedSharedSessions>,
+    forwarding: &ForwardingState,
+    dynamic_neighbors: &Arc<ShardedNeighborMap>,
+    ha_state: &std::collections::BTreeMap<i32, HAGroupRuntime>,
+    conntrack_v4_fd: c_int,
+    conntrack_v6_fd: c_int,
+    key: &SessionKey,
+    flow: &SessionFlow,
+    decision: SessionDecision,
+    metadata: &SessionMetadata,
+    session_id: u64,
+    frame: &[u8],
+    meta: UserspaceDpMeta,
+    now_ns: u64,
+    now_secs: u64,
+    pending_appid_hint: bool,
+    defer_ha_delta: bool,
+) -> DpiHookDisposition {
     if !forwarding.has_dpi {
         return DpiHookDisposition::Continue {
             cos_queue_id: None,
@@ -438,9 +460,67 @@ pub(super) fn inspect_session_packet_dpi(
         };
     }
     let canonical = canonical_forward_dpi_context(key, decision, metadata);
-    let (entry_app_id, entry_finalized, entry_pending) = sessions.dpi_state_for(&canonical.forward_key);
-    if entry_finalized || entry_app_id != 0 {
+    let (mut entry_app_id, mut entry_finalized, mut entry_pending) =
+        sessions.dpi_state_for(&canonical.forward_key);
+    if metadata.is_reverse && !entry_finalized && entry_app_id == 0 {
+        let (rev_app, rev_fin, rev_pend) = sessions.dpi_state_for(key);
+        entry_app_id = rev_app;
+        entry_finalized = rev_fin;
+        entry_pending |= rev_pend;
+    }
+    let pending_appid = entry_pending || pending_appid_hint;
+    let is_l7_transport = matches!(
+        canonical.forward_key.protocol,
+        crate::ip_proto::PROTO_TCP | crate::ip_proto::PROTO_UDP
+    );
+    // #19978: never acquire `shared_sessions` shard locks on non-TCP/UDP flows
+    // (ICMP/GRE/ESP) that are not awaiting pending AppID resolution.
+    if !is_l7_transport && !pending_appid {
         let (cos_queue_id, dscp_rewrite) = sessions.dpi_cos_for(&canonical.forward_key);
+        return DpiHookDisposition::Continue {
+            cos_queue_id,
+            dscp_rewrite,
+        };
+    }
+    // #19978: adopt a sibling worker's finalized verdict from `shared_sessions`
+    // only when `session_id == 0` (HA wildcard) or exact incarnation match
+    // (preventing 5-tuple-reuse ABA), without emitting duplicate HA deltas.
+    if !entry_finalized
+        && entry_app_id == 0
+        && let Some(shared_dpi) = shared_sessions.and_then(|s| {
+            s.synced_dpi_state(&canonical.forward_key)
+                .or_else(|| metadata.is_reverse.then(|| s.synced_dpi_state(key)).flatten())
+        })
+        && shared_dpi.finalized
+        && (shared_dpi.session_id == 0 || shared_dpi.session_id == session_id)
+    {
+        adopt_shared_dpi_verdict(
+            sessions,
+            &canonical,
+            key,
+            metadata.is_reverse,
+            session_id,
+            shared_dpi,
+        );
+        sessions.dpi.stats.flows_bypassed_finalized =
+            sessions.dpi.stats.flows_bypassed_finalized.saturating_add(1);
+        return DpiHookDisposition::Continue {
+            cos_queue_id: shared_dpi.cos_queue_id,
+            dscp_rewrite: shared_dpi.dscp_rewrite,
+        };
+    }
+    if entry_finalized || entry_app_id != 0 {
+        let (cos_queue_id, dscp_rewrite) = super::dpi_stage::resolve_finalized_dpi_cos(
+            sessions,
+            forwarding,
+            &canonical,
+            key,
+            decision,
+            metadata,
+            session_id,
+            entry_app_id,
+            now_ns,
+        );
         sessions.dpi.stats.flows_bypassed_finalized =
             sessions.dpi.stats.flows_bypassed_finalized.saturating_add(1);
         return DpiHookDisposition::Continue {
@@ -448,19 +528,37 @@ pub(super) fn inspect_session_packet_dpi(
             dscp_rewrite,
         };
     }
-    let pending_appid = entry_pending || pending_appid_hint;
-    let payload = extract_l4_payload_from_frame(frame, meta, canonical.forward_key.protocol);
-    let outcome = sessions.dpi.inspect_packet_with_session_state(
-        &forwarding.dpi_catalog,
-        session_id,
-        entry_app_id,
-        entry_finalized,
-        canonical.forward_key.protocol,
-        canonical.policy_src_port,
-        canonical.policy_dst_port,
-        payload,
-        pending_appid,
-    );
+    let (payload, outcome) = if !is_l7_transport {
+        // #19977: non-TCP/UDP flows (ICMP, GRE, ESP) carry no L7 payload;
+        // finalize immediately as Unknown when pending_appid so late-binding
+        // evaluates with real ICMP type/code instead of staying Pending.
+        let outcome = DpiPacketOutcome::FinalizedNow {
+            verdict: crate::dpi::DpiVerdict {
+                proto: crate::dpi::L7Proto::Unknown,
+                app_id: 0,
+                category_id: 0,
+                finalized: true,
+                custom_match: false,
+                host: crate::dpi::InlineHostBuf::empty(),
+            },
+            was_pending_appid: true,
+        };
+        (&[][..], outcome)
+    } else {
+        let payload = extract_l4_payload_from_frame(frame, meta, canonical.forward_key.protocol);
+        let outcome = sessions.dpi.inspect_packet_with_session_state(
+            &forwarding.dpi_catalog,
+            session_id,
+            entry_app_id,
+            entry_finalized,
+            canonical.forward_key.protocol,
+            canonical.policy_src_port,
+            canonical.policy_dst_port,
+            payload,
+            pending_appid,
+        );
+        (payload, outcome)
+    };
     match outcome {
         DpiPacketOutcome::Disabled | DpiPacketOutcome::AlreadyFinalized { .. } => {
             let (cos_queue_id, dscp_rewrite) = sessions.dpi_cos_for(&canonical.forward_key);
@@ -487,6 +585,7 @@ pub(super) fn inspect_session_packet_dpi(
             was_pending_appid,
         } => apply_finalized_dpi_verdict(
             sessions,
+            shared_sessions,
             forwarding,
             dynamic_neighbors,
             ha_state,
@@ -494,14 +593,17 @@ pub(super) fn inspect_session_packet_dpi(
             conntrack_v6_fd,
             &canonical,
             metadata.is_reverse,
+            session_id,
             flow,
             decision,
             metadata.policy_counter_idx,
+            super::policy_packet_icmp(frame, meta),
             frame.len() as u64,
             now_ns,
             now_secs,
             verdict,
             was_pending_appid || entry_pending,
+            defer_ha_delta,
         ),
     }
 }
@@ -998,6 +1100,7 @@ mod dpi_tests_reverse_pbr {
         };
         let disp = inspect_session_packet_dpi(
             &mut sessions,
+            Some(&coordinator.session_domain.sessions.synced),
             &forwarding,
             &dynamic_neighbors,
             &ha_state,
@@ -1061,6 +1164,7 @@ mod dpi_tests_reverse_pbr {
         };
         let disp2 = inspect_session_packet_dpi(
             &mut sessions,
+            Some(&coordinator.session_domain.sessions.synced),
             &forwarding,
             &dynamic_neighbors,
             &ha_state,
@@ -1218,6 +1322,7 @@ mod dpi_tests_reverse_pbr {
             };
             let disp = inspect_session_packet_dpi(
                 sessions,
+                None,
                 &forwarding,
                 &dynamic_neighbors,
                 &ha_state,
@@ -1262,6 +1367,7 @@ mod dpi_tests_reverse_pbr {
             build_ipv4_tcp_eth_frame(client_ip, server_ip, 55003, 443, 0x18, &[0x17, 0x03, 0x03]);
         let disp_bypass = inspect_session_packet_dpi(
             &mut sessions,
+            None,
             &forwarding,
             &dynamic_neighbors,
             &ha_state,
@@ -1315,6 +1421,7 @@ mod dpi_tests_reverse_pbr {
         };
         let disp_pending_deny = inspect_session_packet_dpi(
             &mut sessions,
+            None,
             &deny_forwarding,
             &dynamic_neighbors,
             &ha_state,

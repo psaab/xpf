@@ -2674,6 +2674,7 @@ fn zone_policy_sessionless_snat_alias_uses_original_or_fails_closed_12867() {
             SessionOrigin::SyncImport,
             1_100_000_000,
             Some(&case.original),
+            None,
         )
         .is_none(),
         "the sessionless alias must match its original-source permit"
@@ -2692,6 +2693,7 @@ fn zone_policy_sessionless_snat_alias_uses_original_or_fails_closed_12867() {
             from_source,
             SessionOrigin::SyncImport,
             1_100_000_000,
+            None,
             None,
         )
         .is_some_and(|revocation| revocation.canonical_key.is_none()),
