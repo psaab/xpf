@@ -141,12 +141,14 @@ func TestRunV6RenewalCycleLeaseExpiryDuringT1Wait19282(t *testing.T) {
 		t.Fatalf("deprecated PDs = %+v, want [%s with PreferredLifetime=0]", deps, pd.Prefix)
 	}
 
-	// Subsequent parent ctx cancellation with committed == nil must never panic.
+	// Subsequent parent ctx cancellation with committed == nil must never panic
+	// and retains unexpired deprecated PDs with PreferredLifetime=0 (#20382).
 	cancel()
 	m.cleanupV6OnCancel(key, "wan0", committed)
-	if deps := m.DeprecatedDelegatedPrefixesForRA(); len(deps) != 0 {
-		t.Fatalf("deprecated PDs after cleanupV6OnCancel = %+v, want empty", deps)
+	if deps := m.DeprecatedDelegatedPrefixesForRA(); len(deps) != 1 || deps[0].Prefix != pd.Prefix || deps[0].PreferredLifetime != 0 {
+		t.Fatalf("deprecated PDs after cleanupV6OnCancel = %+v, want [%s with PreferredLifetime=0]", deps, pd.Prefix)
 	}
+	m.StopAll()
 }
 
 func TestRunV6RenewalCycleLeaseExpiryDuringT2Wait19282(t *testing.T) {
@@ -474,9 +476,10 @@ func TestRunV6RenewalCycleParentCancelDuringT1AndT2Wait19282(t *testing.T) {
 			if live := m.DelegatedPrefixes(); len(live) != 0 {
 				t.Fatalf("live PDs after cancel = %+v, want empty", live)
 			}
-			if deps := m.DeprecatedDelegatedPrefixesForRA(); len(deps) != 0 {
-				t.Fatalf("deprecated PDs after cancel = %+v, want empty", deps)
+			if deps := m.DeprecatedDelegatedPrefixesForRA(); len(deps) != 1 || deps[0].PreferredLifetime != 0 {
+				t.Fatalf("deprecated PDs after cancel = %+v, want 1 entry with PreferredLifetime=0 (#20382)", deps)
 			}
+			defer m.StopAll()
 			if !recompileArmed(m) {
 				t.Fatal("parent cancel clearing held PD must arm recompile")
 			}

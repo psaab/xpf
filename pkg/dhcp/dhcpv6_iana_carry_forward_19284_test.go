@@ -1583,9 +1583,10 @@ func TestRunV6RenewalCycleParentCancelDuringRebindExchange19284(t *testing.T) {
 	if live := m.DelegatedPrefixes(); len(live) != 0 {
 		t.Fatalf("live PDs after cancel = %+v, want empty", live)
 	}
-	if deps := m.DeprecatedDelegatedPrefixesForRA(); len(deps) != 0 {
-		t.Fatalf("deprecated PDs after cancel = %+v, want empty", deps)
+	if deps := m.DeprecatedDelegatedPrefixesForRA(); len(deps) != 1 || deps[0].PreferredLifetime != 0 {
+		t.Fatalf("deprecated PDs after cancel = %+v, want 1 entry with PreferredLifetime=0 (#20382)", deps)
 	}
+	defer m.StopAll()
 	if !recompileArmed(m) {
 		t.Fatal("parent cancel clearing held PD during REBIND must arm recompile")
 	}

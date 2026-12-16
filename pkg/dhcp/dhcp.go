@@ -310,6 +310,7 @@ func (m *Manager) pruneExpiredDeprecatedForIfaceLocked(iface string, now time.Ti
 	}
 	if len(kept) == 0 {
 		delete(m.deprecatedPDs, iface)
+		m.stopDeprecatedPDPruneTimerLocked(iface)
 	} else {
 		m.deprecatedPDs[iface] = kept
 	}
@@ -356,6 +357,7 @@ func (m *Manager) clearDeprecatedForLiveLocked(iface string, live []DelegatedPre
 	}
 	if len(kept) == 0 {
 		delete(m.deprecatedPDs, iface)
+		m.stopDeprecatedPDPruneTimerLocked(iface)
 	} else {
 		m.deprecatedPDs[iface] = kept
 	}
@@ -368,97 +370,7 @@ func (m *Manager) clearDeprecatedForLiveLocked(iface string, live []DelegatedPre
 // prefixes without an RA target are skipped. Returns true if m.deprecatedPDs
 // changed. Caller holds m.mu.
 func (m *Manager) recordDeprecatedPDsLocked(iface string, departed []DelegatedPrefix, now time.Time) bool {
-	changed := m.pruneExpiredDeprecatedForIfaceLocked(iface, now)
-	if len(departed) == 0 {
-		return changed
-	}
-	opts := m.v6RAOptsLocked(iface)
-	if opts == nil || opts.RAIface == "" {
-		return changed
-	}
-	if m.deprecatedPDs == nil {
-		m.deprecatedPDs = make(map[string][]deprecatedPD)
-	}
-	deps := m.deprecatedPDs[iface]
-	for _, old := range departed {
-		if !old.Prefix.IsValid() {
-			continue
-		}
-		var depValid time.Duration
-		if exp := old.ExpiresAt(); !exp.IsZero() {
-			// Truncate exact remaining time down to whole seconds so
-			// now.Add(depValid) never overshoots old.ExpiresAt() (RFC 9096 L-15).
-			remValid := exp.Sub(now)
-			if remValid <= 0 {
-				continue // naturally expired; hosts already timed it out
-			}
-			depValid = min(remValid, maxDeprecatedPDValidLifetime)
-		} else if old.ValidLifetime > 0 {
-			depValid = min(old.ValidLifetime, maxDeprecatedPDValidLifetime)
-		} else {
-			depValid = maxDeprecatedPDValidLifetime
-		}
-		depValid = depValid / time.Second * time.Second
-		if depValid <= 0 {
-			continue
-		}
-		masked := old.Prefix.Masked()
-		entry := deprecatedPD{
-			dp: DelegatedPrefix{
-				Interface:         iface,
-				Prefix:            masked,
-				PreferredLifetime: 0,
-				ValidLifetime:     depValid,
-				Obtained:          now,
-				Pinned:            old.Pinned,
-			},
-			raIface:    opts.RAIface,
-			subPrefLen: opts.PDSubLen,
-		}
-		newExp := entry.dp.ExpiresAt()
-		updated := false
-		for i := range deps {
-			if deps[i].dp.Prefix == masked && deps[i].raIface == opts.RAIface && deps[i].subPrefLen == opts.PDSubLen {
-				// Never extend an existing deprecation window on repeated
-				// withdrawals, and preserve Pinned if either record was pinned.
-				pinned := deps[i].dp.Pinned || entry.dp.Pinned
-				if oldExp := deps[i].dp.ExpiresAt(); oldExp.IsZero() || (!newExp.IsZero() && newExp.Before(oldExp)) {
-					entry.dp.Pinned = pinned
-					deps[i] = entry
-					changed = true
-				} else if pinned && !deps[i].dp.Pinned {
-					deps[i].dp.Pinned = true
-					changed = true
-				}
-				updated = true
-				break
-			}
-		}
-		if !updated {
-			deps = append(deps, entry)
-			changed = true
-		}
-	}
-	for len(deps) > maxDeprecatedPDsPerIface {
-		// Evict the earliest-expiring entry so memory stays bounded.
-		evictIdx := 0
-		evictExp := deps[0].dp.ExpiresAt()
-		for i := 1; i < len(deps); i++ {
-			exp := deps[i].dp.ExpiresAt()
-			if evictExp.IsZero() || (!exp.IsZero() && exp.Before(evictExp)) {
-				evictIdx = i
-				evictExp = exp
-			}
-		}
-		deps = append(deps[:evictIdx], deps[evictIdx+1:]...)
-		changed = true
-	}
-	if len(deps) == 0 {
-		delete(m.deprecatedPDs, iface)
-	} else {
-		m.deprecatedPDs[iface] = deps
-	}
-	return changed
+	return m.recordDeprecatedPDsWithOptsLocked(iface, departed, m.v6RAOptsLocked(iface), now)
 }
 
 // reconcileDeprecatedPDsLocked un-deprecates any prefix in livePDs and records
@@ -559,15 +471,17 @@ func (m *Manager) pruneDelegatedFor(iface string, committed []DelegatedPrefix, n
 
 // Manager manages DHCP clients for multiple interfaces.
 type Manager struct {
-	mu            sync.Mutex
-	clients       map[clientKey]*dhcpClient
-	leases        map[clientKey]*Lease
-	delegatedPDs  map[string][]DelegatedPrefix // interface name -> delegated prefixes
-	deprecatedPDs map[string][]deprecatedPD    // interface name -> withdrawn/replaced PDs retained for PreferredLifetime=0 RA (#19266)
-	duids         map[string]dhcpv6.DUID       // interface name -> cached DUID
-	duidTypes     map[string]string            // interface name -> "duid-ll" or "duid-llt"
-	v4opts        map[string]*DHCPv4Options    // interface name -> DHCPv4 options
-	v6opts        map[string]*DHCPv6Options    // interface name -> DHCPv6 options
+	mu                    sync.Mutex
+	clients               map[clientKey]*dhcpClient
+	leases                map[clientKey]*Lease
+	delegatedPDs          map[string][]DelegatedPrefix    // interface name -> delegated prefixes
+	deprecatedPDs         map[string][]deprecatedPD       // interface name -> withdrawn/replaced PDs retained for PreferredLifetime=0 RA (#19266)
+	deprecatedPruneTimers map[string]deprecatedPruneTimer // interface name -> expiry prune timer after client stop (#20382)
+	deprecatedPruneSeq    uint64                          // monotonic generation token for deprecatedPruneTimers (#20382)
+	duids                 map[string]dhcpv6.DUID          // interface name -> cached DUID
+	duidTypes             map[string]string               // interface name -> "duid-ll" or "duid-llt"
+	v4opts                map[string]*DHCPv4Options       // interface name -> DHCPv4 options
+	v6opts                map[string]*DHCPv6Options       // interface name -> DHCPv6 options
 	// adoptedV6RAOpts holds DHCPv6 RA/PD metadata (RAIface, PDSubLen,
 	// PinnedPrefixes) staged by AdoptPersistedLeases before Reconcile runs
 	// (#18989), so buildRAConfigs -> DelegatedPrefixesForRA/PinnedPrefixesForRA
@@ -1280,9 +1194,7 @@ func (m *Manager) finishClient(key clientKey, dc *dhcpClient) {
 	delete(m.leases, key)
 	var hadPDOrDep bool
 	if key.family == AFInet6 {
-		hadPDOrDep = len(m.delegatedPDs[key.iface]) > 0 || len(m.deprecatedPDs[key.iface]) > 0
-		delete(m.delegatedPDs, key.iface)
-		delete(m.deprecatedPDs, key.iface)
+		hadPDOrDep = m.deprecateClientPDsOnStopLocked(key.iface, nil, dhcpTimeNow())
 	}
 	fenced := m.resetFenced
 	m.mu.Unlock()
@@ -1484,6 +1396,7 @@ func (m *Manager) StopAll() {
 	}
 
 	m.mu.Lock()
+	m.stopAllDeprecatedPDPruneTimersLocked()
 	clear(m.deprecatedPDs)
 	if m.recompileTimer != nil {
 		m.recompileTimer.Stop()
@@ -1528,6 +1441,7 @@ func (m *Manager) FenceForReset() {
 	}
 
 	m.mu.Lock()
+	m.stopAllDeprecatedPDPruneTimersLocked()
 	clear(m.deprecatedPDs)
 	if m.recompileTimer != nil {
 		m.recompileTimer.Stop()
@@ -1744,6 +1658,7 @@ func (m *Manager) QuiesceBegin() {
 		m.recompileTimer.Stop()
 		m.recompileTimer = nil
 	}
+	m.stopAllDeprecatedPDPruneTimersLocked()
 	m.mu.Unlock()
 }
 

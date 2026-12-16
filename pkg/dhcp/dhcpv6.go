@@ -84,10 +84,8 @@ func (m *Manager) cleanupV6OnCancel(key clientKey, ifaceName string, committed *
 		m.removeAddress(ifaceName, committed)
 	}
 	m.mu.Lock()
-	hadPDOrDep := len(m.delegatedPDs[ifaceName]) > 0 || len(m.deprecatedPDs[ifaceName]) > 0
 	delete(m.leases, key)
-	delete(m.delegatedPDs, ifaceName)
-	delete(m.deprecatedPDs, ifaceName)
+	hadPDOrDep := m.deprecateClientPDsOnStopLocked(ifaceName, nil, dhcpTimeNow())
 	m.mu.Unlock()
 	m.deletePersistedLease(key)
 	if hadPDOrDep {
@@ -578,12 +576,7 @@ func (m *Manager) runV6RenewalCycle(ctx context.Context, ifaceName string, key c
 				// fresh Solicit (#2994). Bound ONLY the wire exchange by T2
 				// (renewCtx) while post-Reply RA observation uses leaseCtx so
 				// a valid Reply received near T2 is never discarded (#19284).
-				renewCtx := leaseCtx
-				cancelRenew := func() {}
-				if !stateless && plan.hasT2 {
-					renewBudget := remainingTimerCapped(plan.t2At, renewNow, plan.t2Cap)
-					renewCtx, cancelRenew = context.WithTimeout(leaseCtx, renewBudget)
-				}
+				renewCtx, cancelRenew := v6RenewExchangeContext(leaseCtx, renewNow, stateless, plan, (*committedPDs))
 				renewed, rerr := m.v6ExchangeWithRA(renewCtx, leaseCtx, ifaceName, exchangeRenew, (*committed), (*committedPDs))
 				cancelRenew()
 				if rerr == nil {
@@ -684,8 +677,12 @@ func (m *Manager) runV6RenewalCycle(ctx context.Context, ifaceName string, key c
 		}
 
 		// T2 rebind attempt — REBIND (multicast, no server DUID) (#2994),
-		// bounded by the absolute lease deadline.
-		renewed, rerr := m.v6Exchange(leaseCtx, ifaceName, exchangeRebind, (*committed), (*committedPDs))
+		// bounded by the earliest of absolute lease expiry, shortest unexpired
+		// delegated PD expiry, or v6RebindMRT for infinite leases (#20383).
+		rebindCtx, cancelRebind := v6RebindExchangeContext(leaseCtx, m.now(), stateless, plan, (*committedPDs))
+		renewed, rerr := m.v6ExchangeWithRA(rebindCtx, leaseCtx, ifaceName, exchangeRebind, (*committed), (*committedPDs))
+		rebindTimedOut := rebindCtx.Err() != nil
+		cancelRebind()
 		if rerr == nil {
 			step := m.commitV6RenewalResult(ctx, leaseCtx, ifaceName, key, exchangeRebind, plan, &tracker, renewed, committed, committedPDs, leaseExpiryAt, leaseExpiryPending)
 			cancelLease()
@@ -706,6 +703,9 @@ func (m *Manager) runV6RenewalCycle(ctx context.Context, ifaceName string, key c
 			(*leaseExpiryPending) = false
 			cancelLease()
 			break
+		}
+		if rebindTimedOut && len(*committedPDs) > 0 {
+			(*committedPDs), _ = m.pruneDelegatedFor(ifaceName, (*committedPDs), m.now())
 		}
 		if errors.Is(rerr, errV6AddrInvalidated) {
 			// #5927: explicit invalidation on REBIND — deconfigure before re-acquire.
@@ -810,9 +810,6 @@ func (m *Manager) doDHCPv6WithRA(exchangeCtx, raCtx context.Context, ifaceName s
 	}
 	defer client.Close()
 
-	exCtx, cancel := context.WithTimeout(exchangeCtx, 30*time.Second)
-	defer cancel()
-
 	m.mu.Lock()
 	v6opts := m.v6opts[ifaceName]
 	m.mu.Unlock()
@@ -821,6 +818,8 @@ func (m *Manager) doDHCPv6WithRA(exchangeCtx, raCtx context.Context, ifaceName s
 	mods := m.buildDHCPv6Modifiers(ifaceName, v6opts)
 
 	stateless := v6opts != nil && v6opts.Stateless
+	exCtx, cancel := v6ExchangeContext(exchangeCtx, mode, stateless)
+	defer cancel()
 
 	// Stateless mode: send Information-Request (no IA_NA/IA_PD). There is
 	// no lease binding, so renew/rebind collapse to the same refresh.

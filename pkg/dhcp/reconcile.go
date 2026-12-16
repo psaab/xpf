@@ -88,6 +88,19 @@ func (m *Manager) Reconcile(specs []ClientSpec) {
 		m.mu.Unlock()
 		return
 	}
+	// Snapshot prior v6 RA options before overwriting/pruning m.v6opts so any
+	// stopped or restarted DHCPv6-PD client transitions its live PDs into
+	// PreferredLifetime=0 deprecation against its departing RA target (#20382).
+	var oldV6Opts map[string]*DHCPv6Options
+	if len(m.delegatedPDs) > 0 {
+		oldV6Opts = make(map[string]*DHCPv6Options, len(m.delegatedPDs))
+		for iface := range m.delegatedPDs {
+			if opts := m.v6RAOptsLocked(iface); opts != nil {
+				oldV6Opts[iface] = opts
+			}
+		}
+	}
+
 	// Install the desired option state first so fingerprint comparison
 	// below sees the new config identity. Running clients re-read the
 	// option maps mid-cycle, but any client observing changed options
@@ -113,6 +126,7 @@ func (m *Manager) Reconcile(specs []ClientSpec) {
 			m.v6opts[key.iface] = s.V6
 		}
 	}
+	var deprecatedOnStop bool
 	for key, dc := range m.clients {
 		if _, ok := desired[key]; !ok {
 			stops = append(stops, stopEntry{key, dc, "removed from config"})
@@ -120,6 +134,23 @@ func (m *Manager) Reconcile(specs []ClientSpec) {
 		}
 		if dc.fingerprint != m.configFingerprintLocked(key) {
 			stops = append(stops, stopEntry{key, dc, "client options changed"})
+		}
+	}
+	for _, s := range stops {
+		if s.key.family == AFInet6 {
+			if m.deprecateClientPDsOnStopLocked(s.key.iface, oldV6Opts[s.key.iface], dhcpTimeNow()) {
+				deprecatedOnStop = true
+			}
+		}
+	}
+	// Also deprecate live PDs whose DHCPv6 client was removed from desired even
+	// if no client goroutine was registered yet (e.g. adopted persisted PD
+	// removed before Start).
+	for iface, oldOpts := range oldV6Opts {
+		if _, ok := desired[clientKey{iface: iface, family: AFInet6}]; !ok {
+			if m.deprecateClientPDsOnStopLocked(iface, oldOpts, dhcpTimeNow()) {
+				deprecatedOnStop = true
+			}
 		}
 	}
 	// Prune option state for every key absent from desired, regardless
@@ -148,6 +179,9 @@ func (m *Manager) Reconcile(specs []ClientSpec) {
 	pruned := m.pruneOrphanLeasesLocked(desired)
 	m.mu.Unlock()
 
+	if deprecatedOnStop {
+		m.scheduleRecompile()
+	}
 	m.cleanupPrunedOrphans(pruned)
 
 	for _, s := range stops {

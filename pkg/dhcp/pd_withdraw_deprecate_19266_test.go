@@ -607,34 +607,36 @@ func TestDeprecatedPDAbandonLeaseAndClientTeardownRecompile19266(t *testing.T) {
 		t.Fatalf("deprecated after abandonLeaseAfterExpiry = %+v, want only livePD (3540s)", deps)
 	}
 
-	// Client stop via finishClient with lease==nil and non-empty deprecatedPDs
-	// must clear deprecatedPDs AND arm recompile (#19266 Round 1 MAJOR #4).
+	// #20382: per-client stop via finishClient retains unexpired deprecatedPDs
+	// (with PreferredLifetime=0) so LAN RA does not drop the PIO or re-affirm a
+	// departed PD-only prefix; full StopAll() clears deprecatedPDs cleanly.
 	dc := &dhcpClient{cancel: func() {}, done: make(chan struct{})}
 	m.mu.Lock()
 	m.clients[key] = dc
 	m.mu.Unlock()
 	m.finishClient(key, dc)
-	if !recompileArmed(m) {
-		t.Fatal("finishClient clearing deprecatedPDs (with lease==nil) must arm recompile")
-	}
 	disarmRecompile(m)
-	if got := m.DeprecatedDelegatedPrefixesForRA(); len(got) != 0 {
-		t.Fatalf("deprecated after finishClient = %+v, want empty", got)
+	if got := m.DeprecatedDelegatedPrefixesForRA(); len(got) != 1 || got[0].Prefix != livePD.Prefix || got[0].PreferredLifetime != 0 {
+		t.Fatalf("deprecated after finishClient = %+v, want livePD retained with PreferredLifetime=0", got)
 	}
 
-	// Inline ctx.Done() teardown (cleanupV6OnCancel) holding deprecatedPDs must
-	// also clear deprecatedPDs AND arm recompile.
+	// Inline ctx.Done() teardown (cleanupV6OnCancel) holding live PDs must
+	// transition them to deprecatedPDs AND arm recompile (#20382).
 	m.mu.Lock()
-	m.recordDeprecatedPDsLocked("wan0", []DelegatedPrefix{livePD}, clk.now())
+	m.delegatedPDs["wan0"] = []DelegatedPrefix{livePD}
 	m.mu.Unlock()
 	disarmRecompile(m)
 	m.cleanupV6OnCancel(key, "wan0", nil)
 	if !recompileArmed(m) {
-		t.Fatal("cleanupV6OnCancel clearing deprecatedPDs must arm recompile")
+		t.Fatal("cleanupV6OnCancel transitioning live PD to deprecated must arm recompile")
 	}
 	disarmRecompile(m)
+	if got := m.DeprecatedDelegatedPrefixesForRA(); len(got) != 1 || got[0].Prefix != livePD.Prefix || got[0].PreferredLifetime != 0 {
+		t.Fatalf("deprecated after cleanupV6OnCancel = %+v, want livePD retained with PreferredLifetime=0", got)
+	}
+	m.StopAll()
 	if got := m.DeprecatedDelegatedPrefixesForRA(); len(got) != 0 {
-		t.Fatalf("deprecated after cleanupV6OnCancel = %+v, want empty", got)
+		t.Fatalf("deprecated after StopAll = %+v, want empty", got)
 	}
 }
 
@@ -692,14 +694,19 @@ func TestDeprecatedPDBoundedMemoryAndCleanShutdown19266(t *testing.T) {
 		t.Errorf("most recently departed prefix %s missing after cap eviction", newestDeparted)
 	}
 
-	// Clean shutdown (finishClient) must clear deprecatedPDs.
+	// Per-client stop retains bounded deprecatedPDs for PreferredLifetime=0 RA
+	// (#20382); full manager StopAll clears deprecatedPDs on daemon shutdown.
 	dc := &dhcpClient{cancel: func() {}, done: make(chan struct{})}
 	m.mu.Lock()
 	m.clients[key] = dc
 	m.mu.Unlock()
 	m.finishClient(key, dc)
 	disarmRecompile(m)
+	if got := m.DeprecatedDelegatedPrefixesForRA(); len(got) != maxDeprecatedPDsPerIface {
+		t.Fatalf("deprecated after finishClient = %d, want bounded %d retained", len(got), maxDeprecatedPDsPerIface)
+	}
+	m.StopAll()
 	if got := m.DeprecatedDelegatedPrefixesForRA(); len(got) != 0 {
-		t.Fatalf("deprecated after finishClient = %+v, want empty", got)
+		t.Fatalf("deprecated after StopAll = %+v, want empty", got)
 	}
 }

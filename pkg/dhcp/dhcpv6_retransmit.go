@@ -42,6 +42,13 @@ const (
 	// jitter on SOL_MAX_RT = 3960s) so nclient6's internal retry timer never
 	// fires before our per-step context and resends a stale OptElapsedTime.
 	v6ClientStepTimeout = 2 * time.Hour
+
+	// v6SolicitExchangeTimeout and v6StatelessExchangeTimeout cap SOLICIT and
+	// stateless Information-Request (neither has a finite RFC 8415 MRC/MRD).
+	// Stateful RENEW/REBIND/REQUEST are bounded by T2, lease expiry, and
+	// REQ_MAX_RC=10 respectively (#20383).
+	v6SolicitExchangeTimeout   = 30 * time.Second
+	v6StatelessExchangeTimeout = 30 * time.Second
 )
 
 // v6RetransmitPolicy parameterizes RFC 8415 §15 exponential backoff and timing
@@ -301,6 +308,20 @@ func v6SendAndRead(
 	return nil, nclient6.ErrNoResponse
 }
 
+// v6ExchangeContext returns the exchange-level context for a DHCPv6 wire
+// exchange (#20383). Stateless Information-Request has no RFC 8415 MRC/MRD and
+// keeps the 30s timeout; stateful RENEW, REBIND, REQUEST, and SOLICIT->REQUEST
+// inherit exchangeCtx directly so RENEW runs to T2 with REN_MAX_RT=600s, REBIND
+// runs to lease expiry with REB_MAX_RT=600s, and REQUEST can reach REQ_MAX_RC=10.
+// The SOLICIT phase itself is bounded by v6SolicitExchangeTimeout inside
+// v6Acquire so an unanswered initial acquisition still retries cleanly.
+func v6ExchangeContext(exchangeCtx context.Context, _ dhcpExchangeMode, stateless bool) (context.Context, context.CancelFunc) {
+	if stateless {
+		return context.WithTimeout(exchangeCtx, v6StatelessExchangeTimeout)
+	}
+	return exchangeCtx, func() {}
+}
+
 // v6Acquire attempts rapid commit first and otherwise collects Advertises
 // during the first RT for RFC 8415 Preference selection (#10858). Preference
 // 255 or a valid rapid-commit Reply is accepted immediately. If no valid
@@ -308,8 +329,12 @@ func v6SendAndRead(
 // retransmits the SAME SOLICIT (constant TransactionID, monotonically updated
 // OptElapsedTime, RFC 8415 §15/§16.1/§18.2.1/§21.9) on the same socket and
 // accepts the first valid Advertise or rapid-commit Reply immediately (#19383).
+// Only the SOLICIT phase carries the 30s MRD so a subsequent REQUEST can reach
+// REQ_MAX_RC=10 without a premature 30s cutoff (#20383).
 func v6Acquire(ctx context.Context, client *nclient6.Client, modifiers []dhcpv6.Modifier) (*dhcpv6.Message, error) {
-	return v6AcquireWithPolicy(ctx, client, modifiers, v6SolicitRetransmitPolicy(), v6RequestRetransmitPolicy())
+	solPolicy := v6SolicitRetransmitPolicy()
+	solPolicy.mrd = v6SolicitExchangeTimeout
+	return v6AcquireWithPolicy(ctx, client, modifiers, solPolicy, v6RequestRetransmitPolicy())
 }
 
 // v6AcquireWithPolicy runs v6Acquire with explicit SOLICIT and REQUEST
@@ -416,4 +441,91 @@ func v6AcquireWithPolicy(
 		func(resp *dhcpv6.Message) bool {
 			return v6ReplyMatches(request, resp, best.Options.ServerID())
 		}, requestPolicy)
+}
+
+// earliestUnexpiredPDExpiry returns the shortest positive remaining duration
+// until an unexpired delegated prefix expires at now, or (0, false) if none
+// have a finite future expiry (#20383).
+func earliestUnexpiredPDExpiry(pds []DelegatedPrefix, now time.Time) (time.Duration, bool) {
+	var (
+		earliest time.Duration
+		found    bool
+	)
+	for _, dp := range pds {
+		exp := dp.ExpiresAt()
+		if exp.IsZero() {
+			continue
+		}
+		rem := exp.Sub(now)
+		if rem <= 0 {
+			continue
+		}
+		if !found || rem < earliest {
+			earliest = rem
+			found = true
+		}
+	}
+	return earliest, found
+}
+
+// v6RenewExchangeContext derives the wire-exchange context for a stateful
+// DHCPv6 RENEW attempt (#20383). It bounds RENEW by the earliest of:
+//   - leaseCtx (when plan.finiteExp),
+//   - T2 remaining time (when plan.hasT2),
+//   - earliest unexpired delegated PD's ExpiresAt() so a longer-lived IA_NA
+//     does not starve shorter-lived IA_PD expiry pruning, and
+//   - v6RenewMRT when !plan.hasT2 && !plan.finiteExp so infinite-lifetime
+//     leases cannot hang RENEW indefinitely.
+func v6RenewExchangeContext(leaseCtx context.Context, now time.Time, stateless bool, plan v6RenewalPlan, pds []DelegatedPrefix) (context.Context, context.CancelFunc) {
+	if stateless {
+		return leaseCtx, func() {}
+	}
+	var (
+		budget    time.Duration
+		hasBudget bool
+	)
+	if plan.hasT2 {
+		budget = remainingTimerCapped(plan.t2At, now, plan.t2Cap)
+		hasBudget = true
+	} else if !plan.finiteExp {
+		budget = v6RenewMRT
+		hasBudget = true
+	}
+	if pdRem, ok := earliestUnexpiredPDExpiry(pds, now); ok && (!hasBudget || pdRem < budget) {
+		budget = pdRem
+		hasBudget = true
+	}
+	if !hasBudget {
+		return leaseCtx, func() {}
+	}
+	return context.WithTimeout(leaseCtx, budget)
+}
+
+// v6RebindExchangeContext derives the wire-exchange context for a stateful
+// DHCPv6 REBIND attempt (#20383). It bounds REBIND by the earliest of:
+//   - leaseCtx (when plan.finiteExp),
+//   - earliest unexpired delegated PD's ExpiresAt() so a longer-lived IA_NA
+//     cannot starve shorter-lived IA_PD expiry pruning, and
+//   - v6RebindMRT when !plan.finiteExp so the #19284 infinite-lease pacing
+//     branch and RA/PD expiry wakes remain reachable.
+func v6RebindExchangeContext(leaseCtx context.Context, now time.Time, stateless bool, plan v6RenewalPlan, pds []DelegatedPrefix) (context.Context, context.CancelFunc) {
+	if stateless {
+		return leaseCtx, func() {}
+	}
+	var (
+		budget    time.Duration
+		hasBudget bool
+	)
+	if !plan.finiteExp {
+		budget = v6RebindMRT
+		hasBudget = true
+	}
+	if pdRem, ok := earliestUnexpiredPDExpiry(pds, now); ok && (!hasBudget || pdRem < budget) {
+		budget = pdRem
+		hasBudget = true
+	}
+	if !hasBudget {
+		return leaseCtx, func() {}
+	}
+	return context.WithTimeout(leaseCtx, budget)
 }

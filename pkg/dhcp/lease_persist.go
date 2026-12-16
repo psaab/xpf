@@ -737,7 +737,13 @@ func (m *Manager) pruneOrphanLeasesLocked(desired map[clientKey]ClientSpec) []pr
 		if _, ok := desired[k6]; ok {
 			continue
 		}
-		delete(m.deprecatedPDs, iface)
+		// #20382: keep unexpired deprecated PDs after client removal so RA
+		// emits PreferredLifetime=0 until their bounded deprecation window
+		// elapses; prune only entries already past expiry.
+		m.pruneExpiredDeprecatedForIfaceLocked(iface, now)
+		if len(m.deprecatedPDs[iface]) == 0 {
+			m.stopDeprecatedPDPruneTimerLocked(iface)
+		}
 	}
 	for iface := range m.adoptedV6RAOpts {
 		k6 := clientKey{iface: iface, family: AFInet6}
