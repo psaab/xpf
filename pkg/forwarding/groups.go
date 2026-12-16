@@ -584,6 +584,7 @@ type Manager struct {
 	nextMemberID uint16
 	memberIDs    map[string]uint16
 	tableIDs     map[string]uint8
+	eligBits     map[string]map[netip.Addr]uint32
 
 	adminOverrides map[MemberRef]adminOverride
 	linkHealth     map[string]bool
@@ -611,6 +612,7 @@ func NewManager() *Manager {
 		nextMemberID:   MemberBaseID,
 		memberIDs:      make(map[string]uint16),
 		tableIDs:       make(map[string]uint8),
+		eligBits:       make(map[string]map[netip.Addr]uint32),
 		adminOverrides: make(map[MemberRef]adminOverride),
 		linkHealth:     make(map[string]bool),
 		eligViews:      make(map[string]*EligView),
@@ -758,13 +760,16 @@ func (m *Manager) ApplyConfig(cfg ProgramConfig) error {
 	for k, v := range m.tableIDs {
 		nextTableIDs[k] = v
 	}
-	prog, recycledSlots, err := m.compileWithConfigLocked(cfg, nextTableIDs)
+	nextEligBits := cloneEligBitsMap(m.eligBits)
+	prog, recycledSlots, err := m.compileWithConfigLocked(cfg, nextTableIDs, nextEligBits)
 	if err != nil {
 		m.mu.Unlock()
 		return err
 	}
+	scrubRemovedEligBitsLocked(m.eligBits, prog.EligTargets, m.eligViews)
 	m.cfg = cfg
 	m.tableIDs = nextTableIDs
+	m.eligBits = nextEligBits
 	m.program.Store(prog)
 	cbTargets := m.onTargetsChanged
 	targetsCopy := cloneAllTargets(prog.EligTargets)
@@ -836,7 +841,7 @@ func (m *Manager) SetLinkHealth(iface string, up bool) {
 		return
 	}
 	m.linkHealth[iface] = up
-	prog, _, err := m.compileWithConfigLocked(m.cfg, m.tableIDs)
+	prog, _, err := m.compileWithConfigLocked(m.cfg, m.tableIDs, m.eligBits)
 	shouldPush := false
 	if err == nil {
 		m.program.Store(prog)
@@ -986,7 +991,7 @@ func (m *Manager) UpdateMemberRuntime(
 	}
 
 	shouldPush := false
-	if prog, _, err := m.compileWithConfigLocked(m.cfg, m.tableIDs); err == nil {
+	if prog, _, err := m.compileWithConfigLocked(m.cfg, m.tableIDs, m.eligBits); err == nil {
 		m.program.Store(prog)
 		shouldPush = m.onProgramChanged != nil
 	}
@@ -1033,7 +1038,7 @@ func (m *Manager) allocMemberIDLocked(group string, ms MemberSpec) (uint16, erro
 	return id, nil
 }
 
-func (m *Manager) compileWithConfigLocked(cfg ProgramConfig, nextTableIDs map[string]uint8) (*compiledProgram, map[uint8]bool, error) {
+func (m *Manager) compileWithConfigLocked(cfg ProgramConfig, nextTableIDs map[string]uint8, nextEligBits map[string]map[netip.Addr]uint32) (*compiledProgram, map[uint8]bool, error) {
 	prog := &compiledProgram{
 		GroupByName: make(map[string]int, len(cfg.Groups)),
 		MemberByID:  make(map[uint16]*compiledMember),
@@ -1088,22 +1093,11 @@ func (m *Manager) compileWithConfigLocked(cfg ProgramConfig, nextTableIDs map[st
 		}
 	}
 
-	for tbl, addrs := range tableTargets {
-		if len(addrs) > EligMaxTargets {
-			return nil, nil, fmt.Errorf("routing table %q exceeds maximum %d BGP eligibility targets (%d)",
-				tbl, EligMaxTargets, len(addrs))
-		}
-		sorted := make([]netip.Addr, 0, len(addrs))
-		for a := range addrs {
-			sorted = append(sorted, a)
-		}
-		sort.Slice(sorted, func(i, j int) bool { return sorted[i].Less(sorted[j]) })
-		bits := make(map[netip.Addr]uint32, len(sorted))
-		for i, a := range sorted {
-			bits[a] = uint32(1) << uint(i)
-		}
-		prog.EligTargets[tbl] = bits
+	eligTargets, err := allocStableEligBitsLocked(nextEligBits, tableTargets)
+	if err != nil {
+		return nil, nil, err
 	}
+	prog.EligTargets = eligTargets
 
 	for gi, g := range cfg.Groups {
 		tbl := g.RoutingTable

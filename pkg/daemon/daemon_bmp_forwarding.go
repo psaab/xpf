@@ -71,6 +71,17 @@ func (d *Daemon) forwardingManager() *forwarding.Manager {
 				return ov
 			},
 		)
+		mgr.SetTargetsCallback(func(table string, targets map[netip.Addr]uint32) {
+			if d.bmpShuttingDown.Load() {
+				return
+			}
+			d.bmpMu.Lock()
+			srv := d.bmpSrv
+			d.bmpMu.Unlock()
+			if srv != nil && srv.Table() == table {
+				srv.SetTargets(targets)
+			}
+		})
 		d.fwdMgr.Store(mgr)
 	})
 	return d.fwdMgr.Load()
