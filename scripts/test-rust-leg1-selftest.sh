@@ -9,9 +9,9 @@
 #      the recipe's last line exits nonzero naming every failed leg.
 #
 # Both parts use the recipe exactly as make runs it: `make -n test-rust`
-# (its two prerequisites excluded), continuation lines joined, run line by
-# line with each line in its own `sh -c`, stopping at the first line that
-# exits nonzero. Both manifest spellings (`--manifest-path`, and the census's
+# (no blocking prerequisites before Leg 0, #20188), continuation lines joined,
+# run line by line with each line in its own `sh -c`, stopping at the first
+# line that exits nonzero. Both manifest spellings (`--manifest-path`, and the
 # `--manifest`) are swapped to a fixture crate, and a cell checks that no line
 # still names the real crate. Every run keeps its state (TMPDIR, where the
 # failed-legs record lives) in a private directory.
@@ -27,9 +27,10 @@
 # can be told to fail:
 #   - all green: every leg runs, in order, and the recipe passes;
 #   - each leg failing alone (leg 0, leg 1, the leg-2 census, the leg-2 debug
-#     argv, leg 3): every leg still runs, the summary names exactly that leg,
-#     the stub's own diagnostic is there, and the recipe fails;
-#   - all failing: all five are named;
+#     argv, leg 3, leg 4 lint-rust-baseline, leg 5 check-userspace-dt-needed):
+#     every leg still runs, the summary names exactly that leg, the stub's own
+#     diagnostic is there, and the recipe fails;
+#   - all failing: all seven are named;
 #   - mutations: each leg line removed (the all-green witness must notice),
 #     each leg's failure record removed (its isolated failure must stop the
 #     recipe early and go unnamed), and the summary exiting 0.
@@ -81,7 +82,7 @@ RS
 recipe_for() {
 	local out=$1
 	shift
-	make -s -n -o lint-rust-baseline -o check-userspace-dt-needed -C "$top" test-rust "$@" 2>/dev/null |
+	make -s -n -C "$top" test-rust "$@" 2>/dev/null |
 		awk '/\\$/ { sub(/\\$/, ""); printf "%s", $0; next } { print }' |
 		sed -e "s|--manifest-path userspace-dp/Cargo.toml|--manifest-path $fx/Cargo.toml|g" \
 			-e "s|--manifest userspace-dp/Cargo.toml|--manifest $fx/Cargo.toml|g" >"$out"
@@ -144,6 +145,26 @@ if [[ " ${STUB_FAIL:-} " == *" census "* ]]; then
 fi
 exit 0
 STUB
+cat >"$stub/lint" <<'STUB'
+#!/usr/bin/env bash
+# Stub rust-lint-baseline (#20188 selftest).
+echo lint >>"$STUB_WITNESS"
+if [[ " ${STUB_FAIL:-} " == *" lint "* ]]; then
+	echo "lint-stub: lint failing as asked (#19133 selftest)" >&2
+	exit 1
+fi
+exit 0
+STUB
+cat >"$stub/dt-needed" <<'STUB'
+#!/usr/bin/env bash
+# Stub check-userspace-dt-needed (#20188 selftest).
+echo dt-needed >>"$STUB_WITNESS"
+if [[ " ${STUB_FAIL:-} " == *" dt-needed "* ]]; then
+	echo "dt-needed-stub: dt-needed failing as asked (#19133 selftest)" >&2
+	exit 1
+fi
+exit 0
+STUB
 printf 'stub-libxdp-archive\n' >"$stub/libxdp.a"
 printf 'Name: libxdp\nVersion: 1.5.5\n' >"$stub/libxdp.pc"
 printf 'Name: libbpf\nVersion: 1.5.0\n' >"$stub/libbpf.pc"
@@ -157,36 +178,52 @@ case "\$*" in
 	*) exit 1 ;;
 esac
 STUB
-chmod +x "$stub/cargo" "$stub/census" "$stub/pkg-config"
+chmod +x "$stub/cargo" "$stub/census" "$stub/lint" "$stub/dt-needed" "$stub/pkg-config"
 
 recipe_for "$tmp/recipe-real" CARGO="$stub/cargo"
+first_cmd=$(awk '!/^[[:space:]]*#/ { print; exit }' "$tmp/recipe-real")
+if [[ "$first_cmd" == rm\ -f* ]]; then
+	ok "prerequisites (#20188): make -n test-rust starts directly with recipe (no blocking prerequisites before Leg 0)"
+else
+	bad "prerequisites (#20188): make -n test-rust emitted prerequisite commands before rm -f: [$first_cmd]"
+fi
 if grep -q 'userspace-dp/Cargo.toml' "$tmp/recipe-real"; then
 	bad "manifest: a recipe line still names userspace-dp/Cargo.toml after both spellings were swapped: $(grep -c 'userspace-dp/Cargo.toml' "$tmp/recipe-real") line(s)"
 else
 	ok "manifest: no recipe line names the real crate once --manifest-path and --manifest are swapped"
 fi
 census_re='python3 scripts/debug-leg-census\.py'
+lint_re='python3 scripts/rust-lint-baseline\.py'
+dt_re='make --no-print-directory CARGO="[^"]*" check-userspace-dt-needed'
 wrapper_re='userspace-dp/build_support/dp-cargo\.sh'
 n_census=$(grep -cE "$census_re" "$tmp/recipe-real" || true)
+n_lint=$(grep -cE "$lint_re" "$tmp/recipe-real" || true)
+n_dt=$(grep -cE "$dt_re" "$tmp/recipe-real" || true)
 n_wrapper=$(grep -cE "$wrapper_re" "$tmp/recipe-real" || true)
-sed -E -e "s|$census_re|$stub/census|g" "$tmp/recipe-real" >"$tmp/recipe"
+sed -E \
+	-e "s|$census_re|$stub/census|g" \
+	-e "s|$lint_re|$stub/lint|g" \
+	-e "s|$dt_re|$stub/dt-needed|g" \
+	"$tmp/recipe-real" >"$tmp/recipe"
 cells=$(sed -n 's/.*for cell in \([^;]*\); do.*/\1/p' "$tmp/recipe")
-if [[ "$n_census" -ne 1 || "$n_wrapper" -lt 5 || -z "$cells" ]] ||
-	grep -qE "$census_re" "$tmp/recipe"; then
-	bad "stubs: expected 1 census call (found $n_census), dp-cargo.sh per leg command (found $n_wrapper) and the leg-3 cell list; Part B would not be hermetic"
+if [[ "$n_census" -ne 1 || "$n_lint" -ne 1 || "$n_dt" -ne 1 || "$n_wrapper" -lt 6 || -z "$cells" ]] ||
+	grep -qE "$census_re|$lint_re|$dt_re" "$tmp/recipe"; then
+	bad "stubs: expected 1 census ($n_census), 1 lint ($n_lint), 1 dt-needed ($n_dt), >=6 dp-cargo.sh ($n_wrapper), and leg-3 cell list; Part B would not be hermetic"
 	echo "test-rust selftest: ${pass} passed, ${fail} failed"
 	exit 1
 fi
 
-all_legs="leg0 leg1 census leg2-argv leg3-list leg3"
+all_legs="leg0 leg1 census leg2-argv leg3-list leg3 lint dt-needed"
 declare -A label=(
 	[leg0]="Leg 0: cargo check --benches"
 	[leg1]="Leg 1: release suite (--bins --tests)"
 	[census]="Leg 2: debug-leg census"
 	[leg2-argv]="Leg 2: debug argv"
 	[leg3]="Leg 3: debug-log cells"
+	[lint]="Leg 4: lint-rust-baseline"
+	[dt-needed]="Leg 5: check-userspace-dt-needed"
 )
-failable="leg0 leg1 census leg2-argv leg3"
+failable="leg0 leg1 census leg2-argv leg3 lint dt-needed"
 
 n=0
 # stub_run <recipe> <name> <STUB_FAIL>: runs the recipe under the stubs into
@@ -233,7 +270,7 @@ done
 stub_run "$tmp/recipe" all-red "$failable"
 want=$(for leg in $failable; do echo "${label[$leg]}"; done)
 if [[ "$rc" -ne 0 && "$(witness all-red)" == "$all_legs" && "$(named all-red)" == "$want" ]]; then
-	ok "all failing: every leg ran and all five are named, in order"
+	ok "all failing: every leg ran and all seven are named, in order"
 else
 	bad "all failing: rc=$rc witness=[$(witness all-red)] named=[$(named all-red | tr '\n' '|')]"
 fi
@@ -247,6 +284,8 @@ leg_line() {
 	census) grep -n -F "$stub/census" "$tmp/recipe" ;;
 	leg2-argv) grep -n -e 'debug-leg.tests' "$tmp/recipe" ;;
 	leg3) grep -n -e '--features debug-log' "$tmp/recipe" ;;
+	lint) grep -n -F "$stub/lint" "$tmp/recipe" ;;
+	dt-needed) grep -n -F "$stub/dt-needed" "$tmp/recipe" ;;
 	esac | cut -d: -f1
 }
 for leg in $failable; do

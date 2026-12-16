@@ -743,14 +743,17 @@ test-race-dp:
 # is what gates these cells, and a second release-feature build
 # would double the cold cost for no additional oracle.
 DEBUG_LOG_CELLS_16439 := afxdp::worker::loop_body::debug_report::policy_revoked_sessions_fold_tests::accumulate_carries_policy_revoked_sessions_10021 afxdp::tx::dispatch::tests::enqueue_failure::direct_tx_tuple_mismatch_recycles_frame_exactly_once afxdp::tx::dispatch::tests::enqueue_failure::direct_tx_pat_translation_is_not_a_tuple_mismatch_9782 afxdp::tx::dispatch::tests::segmentation::segmentation_pat_translation_survives_expected_ports_9782 afxdp::worker::loop_body::debug_report::shared_umem_debug_report_19419_tests::shared_umem_idle_and_cross_nic_emit_no_false_frame_leak_19419 afxdp::worker::loop_body::debug_report::shared_umem_debug_report_19419_tests::shared_umem_and_private_real_leak_emit_exact_frame_leak_19419 afxdp::worker::loop_body::debug_report::rx_wake_diag_19854_tests::rx_wake_poll_classifier_and_rendered_diag_cover_all_outcomes_19854
-# #19133: one file per `make` run (each recipe line is its own `sh -c` whose
-# parent is make, so $PPID names the run) where each failed leg records itself.
+# #19133, #20188: one file per `make` run (each recipe line is its own `sh -c`
+# whose parent is make, so $PPID names the run) where each failed leg records
+# itself. `lint-rust-baseline` and `check-userspace-dt-needed` are recorded
+# recipe legs (Legs 4 and 5) rather than Make prerequisites so a lint-baseline
+# failure can never suppress Legs 0-3.
 TEST_RUST_LEGS_FAILED = "$${TMPDIR:-/var/worktrees/.cache/tmpdir}/xpf-test-rust-failed-legs.$$PPID"
-test-rust: lint-rust-baseline check-userspace-dt-needed
-
-	# #19133: EVERY leg runs. A failed leg records itself instead of stopping
-	# make, so a red leg can no longer hide the legs after it, and the last
-	# line exits nonzero naming every failed leg.
+test-rust:
+	# #19133, #20188: EVERY leg runs. A failed leg records itself instead of
+	# stopping make, so a red leg (including lint-rust-baseline) can no longer
+	# hide the legs after it, and the last line exits nonzero naming every
+	# failed leg.
 	# scripts/test-rust-leg1-selftest.sh pins this (make test-rust-leg1-lib).
 	@rm -f $(TEST_RUST_LEGS_FAILED)
 	# Leg 0: compile bench invariants only; benches are never executed.
@@ -771,6 +774,13 @@ test-rust: lint-rust-baseline check-userspace-dt-needed
 	# Leg 3 (#16439): debug-log-only cells, exact-named and listed first.
 	CARGO="$(CARGO)" sh -c 'set -eu; listed="$$(userspace-dp/build_support/dp-cargo.sh test --manifest-path userspace-dp/Cargo.toml --features debug-log --bin xpf-userspace-dp -- --list)"; for cell in $(DEBUG_LOG_CELLS_16439); do count=$$(printf "%s\n" "$$listed" | grep -c -F -x "$$cell: test" || true); if [ "$$count" != "1" ]; then echo "test-rust Leg 3 (#16439): expected exactly one listed debug-log cell $$cell, found $$count" >&2; exit 1; fi; done; userspace-dp/build_support/dp-cargo.sh test --manifest-path userspace-dp/Cargo.toml --features debug-log --bin xpf-userspace-dp -- --test-threads=1 --exact $(DEBUG_LOG_CELLS_16439)' \
 		|| echo "Leg 3: debug-log cells" >>$(TEST_RUST_LEGS_FAILED)
+	# Leg 4 (#20188): rustc lint baseline ratchet (recorded leg so a new
+	# diagnostic does not stop make before Legs 0-3 run).
+	CARGO="$(CARGO)" userspace-dp/build_support/dp-cargo.sh --exec python3 scripts/rust-lint-baseline.py \
+		|| echo "Leg 4: lint-rust-baseline" >>$(TEST_RUST_LEGS_FAILED)
+	# Leg 5 (#20188): static snapshot provenance and DT_NEEDED boundary.
+	make --no-print-directory CARGO="$(CARGO)" check-userspace-dt-needed \
+		|| echo "Leg 5: check-userspace-dt-needed" >>$(TEST_RUST_LEGS_FAILED)
 	@if [ -s $(TEST_RUST_LEGS_FAILED) ]; then echo "test-rust: FAILED legs:" >&2; sed 's/^/  /' $(TEST_RUST_LEGS_FAILED) >&2; rm -f $(TEST_RUST_LEGS_FAILED); exit 1; fi; rm -f $(TEST_RUST_LEGS_FAILED); echo "test-rust: every leg passed"
 
 
