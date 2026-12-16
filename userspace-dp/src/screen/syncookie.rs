@@ -38,10 +38,6 @@ const SYN_COOKIE_SECRET_RIGHT_DOMAIN: u64 = u64::from_be_bytes(*b"xpf-sck1");
 const SYN_COOKIE_CACHE_LEFT_DOMAIN: u64 = u64::from_be_bytes(*b"xpf-scv0");
 const SYN_COOKIE_CACHE_RIGHT_DOMAIN: u64 = u64::from_be_bytes(*b"xpf-scv1");
 const SYN_COOKIE_ZONE_TAG_LABEL: &[u8] = b"xpf-syncookie\x00zone-tag\x00v1\x00";
-#[cfg(not(test))]
-pub(super) const SYN_COOKIE_STANDBY_ACK_VALIDATION_RATE_LIMIT_PER_SEC: u32 = 4096;
-#[cfg(test)]
-pub(super) const SYN_COOKIE_STANDBY_ACK_VALIDATION_RATE_LIMIT_PER_SEC: u32 = 8;
 /// #13952/#14324: maximum FAILED SYN-cookie ACK MAC attempts per client key
 /// and worker per second, including the initial bucket burst (up to 1040
 /// failed attempts during a 64-second cookie epoch). Charged only after a
@@ -51,20 +47,17 @@ pub(super) const SYN_COOKIE_FAILED_ATTEMPT_RATE_LIMIT_PER_SEC: u32 = 16;
 #[cfg(test)]
 pub(super) const SYN_COOKIE_FAILED_ATTEMPT_RATE_LIMIT_PER_SEC: u32 = 256;
 
-/// #9902 F-023: flood-ACTIVE SYN-cookie ACK validation budget, per worker per
-/// zone (a separate `TokenBucket` from the standby one: standby sizes
-/// rare-miss opportunism on an idle zone, while active is the flood regime
-/// where legitimate session-miss ACKs — returning handshakes — concentrate, so
-/// sharing standby's 4096/s fail-closed would drop legitimate handshakes under
-/// moderate floods).
+/// #9902/#13700/#14324/#20283: flood-ACTIVE post-MAC failed-ACK classification
+/// budget, per worker per zone.
 ///
-/// PROVISIONAL POLICY, explicitly unmeasured: validation costs on the order of
-/// tens of nanoseconds (epoch math plus one or two SipHash MACs), so 65536/s
-/// caps the flood's validation work at single-digit milliseconds of CPU per
-/// worker core per second while leaving headroom for legitimate handshake
-/// bursts. A follow-up with production measurements may tune it. This shared
-/// budget CAN reject legitimate handshakes once spent — that is the fail-closed
-/// tradeoff, and why the value sits far above standby's.
+/// SipHash-2-4 MAC validation runs BEFORE this budget for every plausible-epoch
+/// session-miss ACK (the 2-of-32 wire-epoch prefilter rejects 15/16 of random
+/// ACKs before any MAC) so spoofed forgeries can NEVER starve a valid returning
+/// cookie (#13700/#14324). Only failed MACs in locally-active mode charge this
+/// bucket: once spent, further invalid ACKs are classified as
+/// `ActiveBudgetExceeded` (`syn_cookie_active_budget_drops` / `"syn-cookie"`)
+/// instead of `Invalid` (`syn_cookie_ack_invalid` / `"syn-cookie-invalid"`).
+/// Valid cookies never consume this budget and are never rejected by it.
 #[cfg(not(test))]
 pub(super) const SYN_COOKIE_ACTIVE_ACK_VALIDATION_RATE_LIMIT_PER_SEC: u32 = 65536;
 #[cfg(test)]

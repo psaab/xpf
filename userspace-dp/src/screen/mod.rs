@@ -293,7 +293,6 @@ use scan::{IpSweepTracker, PortScanTracker};
 #[cfg(test)]
 use syn_rate::SynRateSketch;
 use syncookie::SYN_COOKIE_ACTIVE_ACK_VALIDATION_RATE_LIMIT_PER_SEC;
-use syncookie::SYN_COOKIE_STANDBY_ACK_VALIDATION_RATE_LIMIT_PER_SEC;
 #[cfg(test)]
 use syncookie::SYN_COOKIE_FAILED_ATTEMPT_RATE_LIMIT_PER_SEC;
 use zone::{SynFloodGate, ZoneScreenState};
@@ -341,6 +340,8 @@ pub(crate) struct ScreenState {
     syn_cookie_epoch_clock_mono_secs: u64,
     #[cfg(test)]
     syn_cookie_full_epoch_override: Option<u64>,
+    #[cfg(test)]
+    syn_cookie_mac_evals: u64,
     // Advanced screen trackers (shared across all zones since they track per-IP)
     port_scan: PortScanTracker,
     ip_sweep: IpSweepTracker,
@@ -461,6 +462,8 @@ impl ScreenState {
             syn_cookie_epoch_clock_mono_secs: u64::MAX,
             #[cfg(test)]
             syn_cookie_full_epoch_override: None,
+            #[cfg(test)]
+            syn_cookie_mac_evals: 0,
             port_scan: PortScanTracker::default(),
             ip_sweep: IpSweepTracker::default(),
             last_cleanup_secs: 0,
@@ -815,22 +818,9 @@ impl ScreenState {
         self.syn_cookie_full_epoch_override = Some(full_epoch);
     }
 
-    /// #13700: standby SYN-cookie invalid-MAC budget check — the per-zone
-    /// `TokenBucket` now lives on `ZoneScreenState`. An absent zone (no profile)
-    /// returns `true` (limited), preserving the pre-#4969 `unwrap_or(true)`.
-    fn standby_syn_cookie_ack_validation_limited(&mut self, zone: &str, now_ns: u64) -> bool {
-        self.zones
-            .get_mut(zone)
-            .map(|z| {
-                z.syn_cookie_standby_ack_counter
-                    .admit_is_over(now_ns, SYN_COOKIE_STANDBY_ACK_VALIDATION_RATE_LIMIT_PER_SEC)
-            })
-            .unwrap_or(true)
-    }
-
-    /// #13700: flood-ACTIVE invalid-MAC budget check. The per-zone `TokenBucket`
-    /// lives on `ZoneScreenState`, separate from the standby one. An absent
-    /// zone returns `true` (limited), matching the standby helper.
+    /// #13700/#20283: flood-ACTIVE post-MAC invalid-ACK classification check.
+    /// Charged only after a failed MAC while locally active; distinguishes
+    /// `Invalid` vs `ActiveBudgetExceeded`.
     fn active_syn_cookie_ack_validation_limited(&mut self, zone: &str, now_ns: u64) -> bool {
         self.zones
             .get_mut(zone)
@@ -1688,9 +1678,16 @@ impl ScreenState {
         let tuple = SynCookieTuple::from_packet(pkt);
         // #9173: the cookie is checked against the key for ITS OWN period
         // (SynCookieKeyRing::validates).
-        let ring = &self.syn_cookie_key_ring;
-        let validated = SynCookieCodec::cookie_full_epoch(current_epoch, cookie_isn)
-            .is_some_and(|epoch| ring.validates(legacy_codec, tuple, zone_tag, epoch, cookie_isn));
+        let validated = SynCookieCodec::cookie_full_epoch(current_epoch, cookie_isn).is_some_and(
+            |epoch| {
+                #[cfg(test)]
+                {
+                    self.syn_cookie_mac_evals = self.syn_cookie_mac_evals.wrapping_add(1);
+                }
+                self.syn_cookie_key_ring
+                    .validates(legacy_codec, tuple, zone_tag, epoch, cookie_isn)
+            },
+        );
         if validated {
             // #14324: a valid cookie NEVER charges the failed-attempt
             // budget and is never refused by it. Charging valid ACKs
@@ -1727,14 +1724,13 @@ impl ScreenState {
                 SynCookieAckVerdict::Invalid
             }
         } else {
-            // Failed MACs consume the per-key failed-attempt sketch and
-            // the standby zone-wide budget; valid cookies above never
-            // touch either. Standby remains fail-open regardless.
-            let _ = self
-                .zones
-                .get_mut(zone)
-                .is_none_or(|zstate| zstate.syn_cookie_ack_attempt_limited(pkt, now_ns));
-            let _ = self.standby_syn_cookie_ack_validation_limited(zone, now_ns);
+            // #20283: Standby remains fail-open (NotApplicable) with no dead
+            // zone-wide standby limiter. Still record the failed MAC in the
+            // shared per-key attempt sketch so a flooding key's history
+            // survives standby -> active failover (#13952/#14324).
+            if let Some(zstate) = self.zones.get_mut(zone) {
+                zstate.record_syn_cookie_ack_failed_attempt(pkt, now_ns);
+            }
             SynCookieAckVerdict::NotApplicable
         }
     }
@@ -1753,26 +1749,12 @@ impl ScreenState {
         self.zones.len()
     }
 
-    /// #3607: whole tokens still available in a zone's standby SYN-cookie ACK
-    /// validation budget. Test seam replacing the old `RateCounter::count`
-    /// accessor: `0` means the budget is fully spent for this instant.
+    /// #20283: cumulative number of SipHash MAC validations actually invoked
+    /// by `validate_syn_cookie_ack_on_session_miss`. Test seam to verify
+    /// audit-mode and wire-epoch prefilter short-circuits before MAC work.
     #[cfg(test)]
-    fn syn_cookie_standby_ack_available(&self, zone: &str) -> u64 {
-        self.zones
-            .get(zone)
-            .map(|z| z.syn_cookie_standby_ack_counter.available_tokens())
-            .unwrap_or(0)
-    }
-
-    /// #3607: true if a zone's standby SYN-cookie ACK budget bucket has never
-    /// been charged — i.e. the validate path rejected the ACK BEFORE reaching
-    /// the standby limiter, so no SipHash budget was spent. Test seam.
-    #[cfg(test)]
-    fn syn_cookie_standby_ack_untouched(&self, zone: &str) -> bool {
-        self.zones
-            .get(zone)
-            .map(|z| z.syn_cookie_standby_ack_counter.is_cold())
-            .unwrap_or(true)
+    fn syn_cookie_mac_evals(&self) -> u64 {
+        self.syn_cookie_mac_evals
     }
 
     /// #9902 F-023: whole tokens still available in a zone's flood-ACTIVE
@@ -1896,3 +1878,6 @@ mod tests_20061_syn_cookie_zone_ceiling;
 #[cfg(test)]
 #[path = "tests_20062_syn_src_spread_saturation.rs"]
 mod tests_20062_syn_src_spread_saturation;
+#[cfg(test)]
+#[path = "tests_20283_syn_cookie_ack_budget.rs"]
+mod tests_20283_syn_cookie_ack_budget;

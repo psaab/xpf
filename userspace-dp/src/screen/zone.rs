@@ -149,14 +149,11 @@ pub(super) struct ZoneScreenState {
     /// !alarm_without_drop` (`over_alarm && !over_attack` is unreachable when
     /// `alarm_threshold >= attack_threshold`, including the Junos default).
     pub(super) syn_alarm_last_emit_per_dst: Option<BoundedDstTtlMap>,
-    /// #3607 standby SYN-cookie ACK validation budget (`TokenBucket`).
-    pub(super) syn_cookie_standby_ack_counter: TokenBucket,
-    /// #9902 F-023 flood-ACTIVE SYN-cookie ACK validation budget (`TokenBucket`).
-    /// Separate from the standby budget: the standby arm validates rare misses
-    /// opportunistically (fail-open), while the active arm validates every
-    /// session-miss ACK during a flood (fail-closed) — one bucket would couple
-    /// background misses to flood defense. Per worker per zone, like all screen
-    /// budgets: aggregate allowance scales with workers and zones.
+    /// #9902/#14324/#20283 flood-ACTIVE post-MAC failed-ACK classification
+    /// budget (`TokenBucket`). Charged ONLY on failed MACs while locally
+    /// active to distinguish `Invalid` vs `ActiveBudgetExceeded` drop
+    /// attribution; valid cookies never touch it and standby has no separate
+    /// zone-wide limiter.
     pub(super) syn_cookie_active_ack_counter: TokenBucket,
     /// #2446 per-zone SYN-cookie profile generation. Bumped by `update_profiles`
     /// whenever a zone's SYN-cookie-relevant profile fields (`syn_cookie`,
@@ -263,7 +260,6 @@ impl ZoneScreenState {
             syn_cookie_active_until_secs: 0,
             syn_cookie_active_per_dst,
             syn_alarm_last_emit_per_dst,
-            syn_cookie_standby_ack_counter: TokenBucket::default(),
             syn_cookie_active_ack_counter: TokenBucket::default(),
             syn_cookie_profile_gen: 0,
             syn_cookie_zone_tag: syn_cookie_zone_tag(zone),
@@ -433,6 +429,25 @@ impl ZoneScreenState {
                     super::syncookie::SYN_COOKIE_FAILED_ATTEMPT_RATE_LIMIT_PER_SEC,
                 )
             })
+    }
+
+    /// #20283: record a post-MAC failed ACK attempt from the fail-open standby
+    /// arm into the shared per-key failed-attempt sketch so a key's failure
+    /// history survives standby -> active failover.
+    pub(super) fn record_syn_cookie_ack_failed_attempt(
+        &mut self,
+        pkt: &ScreenPacketInfo,
+        now_ns: u64,
+    ) {
+        if let Some(sketch) = self.syn_cookie_ack_attempt_sketch.as_mut() {
+            sketch.increment_cookie_client_key(
+                &pkt.src_ip,
+                &pkt.dst_ip,
+                pkt.dst_port,
+                now_ns,
+                super::syncookie::SYN_COOKIE_FAILED_ATTEMPT_RATE_LIMIT_PER_SEC,
+            );
+        }
     }
 
     /// #4112 F18: ICMP flood admission. (1) the per-DESTINATION count-min

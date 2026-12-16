@@ -4840,10 +4840,10 @@ fn syn_cookie_audit_zone_does_not_validate_standby_ack_12874() {
         0,
         "audit zone must not populate the validated-client whitelist"
     );
-    assert!(
-        astate.syn_cookie_standby_ack_untouched("trust"),
-        "audit zone must not spend standby validation budget (limiter/MAC) \
-         on an ACK it is configured only to observe"
+    assert_eq!(
+        astate.syn_cookie_mac_evals(),
+        0,
+        "audit zone must not perform SipHash MAC work on an ACK it is configured only to observe"
     );
 
     // Audit zone, locally-active leg: an inherited latch must not turn the
@@ -5028,9 +5028,10 @@ fn syn_cookie_standby_ack_prefilter_skips_implausible_epoch_bits() {
         SynCookieAckVerdict::NotApplicable,
         "inactive peers should reject ACKs outside the epoch window before MAC work"
     );
-    assert!(
-        peer.syn_cookie_standby_ack_untouched("trust"),
-        "wire-epoch prefilter must not spend standby validation budget"
+    assert_eq!(
+        peer.syn_cookie_mac_evals(),
+        0,
+        "wire-epoch prefilter must skip SipHash MAC work for implausible epoch bits"
     );
 }
 
@@ -5057,19 +5058,17 @@ fn syn_cookie_standby_ack_validation_is_rate_limited() {
     bad_ack.tcp_ack =
         (((41u32 & SYN_COOKIE_EPOCH_MASK) << SYN_COOKIE_EPOCH_SHIFT) | 0x1234).wrapping_add(1);
 
-    // #3607: the standby budget is now a monotonic-ns TOKEN BUCKET. Drain the
-    // whole budget at ONE instant — a bogus-but-plausible ACK still spends a
-    // SipHash (then fails the crypto check → NotApplicable), so every event
-    // consumes a token.
+    // #13700/#14324/#20283: standby failed MACs charge the shared per-key
+    // failed-attempt sketch (fail-open NotApplicable) without touching the
+    // active zone budget and never starve a legitimate returning cookie ACK.
     let base_ns = 128 * NS;
-    for _ in 0..SYN_COOKIE_STANDBY_ACK_VALIDATION_RATE_LIMIT_PER_SEC {
+    for _ in 0..16 {
         assert_eq!(
             peer.validate_syn_cookie_ack_on_session_miss("trust", 7, &bad_ack, base_ns, 128),
             SynCookieAckVerdict::NotApplicable
         );
     }
-    // The instantaneous budget is fully spent.
-    assert_eq!(peer.syn_cookie_standby_ack_available("trust"), 0);
+    assert!(peer.syn_cookie_active_ack_untouched("trust"));
 
     let valid_cookie = syn_cookie_codec().mint_isn(
         SynCookieTuple::from_packet(&syn),
@@ -5123,13 +5122,13 @@ fn syn_cookie_standby_failed_macs_do_not_starve_valid_ack_13700() {
     bad_ack.tcp_ack =
         (((41u32 & SYN_COOKIE_EPOCH_MASK) << SYN_COOKIE_EPOCH_SHIFT) | 0x1234).wrapping_add(1);
     let base_ns = 128 * NS;
-    for _ in 0..SYN_COOKIE_STANDBY_ACK_VALIDATION_RATE_LIMIT_PER_SEC {
+    for _ in 0..32 {
         assert_eq!(
             peer.validate_syn_cookie_ack_on_session_miss("trust", 7, &bad_ack, base_ns, 128),
             SynCookieAckVerdict::NotApplicable
         );
     }
-    assert_eq!(peer.syn_cookie_standby_ack_available("trust"), 0);
+    assert!(peer.syn_cookie_active_ack_untouched("trust"));
     let valid_cookie = syn_cookie_codec().mint_isn(
         SynCookieTuple::from_packet(&syn),
         syn_cookie_zone_tag("trust"),
@@ -10198,22 +10197,15 @@ fn syn_cookie_active_spend_leaves_standby_budget_full_9902() {
         );
     }
     assert_eq!(state.syn_cookie_active_ack_available("trust"), 0);
-    assert!(
-        state.syn_cookie_standby_ack_untouched("trust"),
-        "active-path validations must not spend the standby budget"
-    );
-    // Flood over at the same instant: the standby arm validates from its own
-    // full budget.
+    // Flood over at the same instant: the standby arm still validates a valid
+    // cookie ACK even after the active failed-MAC bucket was drained.
     state.force_syn_cookie_active_for_test("trust", 100);
     assert_eq!(
         state.validate_syn_cookie_ack_on_session_miss("trust", 7, &valid_ack, base_ns, 128),
         SynCookieAckVerdict::Validated,
-        "standby validation must draw on its own untouched budget"
+        "standby validation must succeed after active failed-MAC bucket exhaustion"
     );
-    assert!(
-        state.syn_cookie_standby_ack_untouched("trust"),
-        "valid standby ACK must not charge the failed-MAC bucket"
-    );
+    assert_eq!(state.syn_cookie_active_ack_available("trust"), 0);
 
 }
 /// #9902 F-023 (standby→active): spending the standby budget leaves the active
@@ -10240,16 +10232,15 @@ fn syn_cookie_standby_spend_leaves_active_budget_full_9902() {
     bad_ack.tcp_ack =
         (((41u32 & SYN_COOKIE_EPOCH_MASK) << SYN_COOKIE_EPOCH_SHIFT) | 0x1234).wrapping_add(1);
     let base_ns = 128 * NS;
-    for _ in 0..SYN_COOKIE_STANDBY_ACK_VALIDATION_RATE_LIMIT_PER_SEC {
+    for _ in 0..32 {
         assert_eq!(
             state.validate_syn_cookie_ack_on_session_miss("trust", 7, &bad_ack, base_ns, 128),
             SynCookieAckVerdict::NotApplicable
         );
     }
-    assert_eq!(state.syn_cookie_standby_ack_available("trust"), 0);
     assert!(
         state.syn_cookie_active_ack_untouched("trust"),
-        "standby-path validations must not spend the active budget"
+        "standby-path failed MACs must not spend the active failed-MAC bucket"
     );
     // Flood starts at the same instant: the active arm validates from its own
     // full budget.
