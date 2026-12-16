@@ -1717,40 +1717,40 @@ fn atomic_host_reply_rate_limiter_monotonic_and_no_underflow_19214() {
     assert_eq!(lim.try_admit_at(100, 60), Some(100));
     assert_eq!(lim.try_admit_at(100, 40), Some(100));
     assert_eq!(lim.try_admit_at(100, 10), None);
-    assert_eq!(lim.packets_in_window.load(Ordering::Relaxed), 2);
-    assert_eq!(lim.bytes_in_window.load(Ordering::Relaxed), 100);
+    assert_eq!(lim.global.packets_in_window.load(Ordering::Relaxed), 2);
+    assert_eq!(lim.global.bytes_in_window.load(Ordering::Relaxed), 100);
 
     // Advance to second 101: window resets and admits 1 packet (80 bytes).
     assert_eq!(lim.try_admit_at(101, 80), Some(101));
-    assert_eq!(lim.window_sec.load(Ordering::Relaxed), 101);
-    assert_eq!(lim.packets_in_window.load(Ordering::Relaxed), 1);
-    assert_eq!(lim.bytes_in_window.load(Ordering::Relaxed), 80);
+    assert_eq!(lim.global.window_sec.load(Ordering::Relaxed), 101);
+    assert_eq!(lim.global.packets_in_window.load(Ordering::Relaxed), 1);
+    assert_eq!(lim.global.bytes_in_window.load(Ordering::Relaxed), 80);
 
     // Lagging worker with older timestamp 100 must NOT roll window_sec back or
     // zero active counters for second 101.
     assert_eq!(lim.try_admit_at(100, 100), None); // 80 + 100 > 150 byte cap
-    assert_eq!(lim.window_sec.load(Ordering::Relaxed), 101);
-    assert_eq!(lim.packets_in_window.load(Ordering::Relaxed), 1);
-    assert_eq!(lim.bytes_in_window.load(Ordering::Relaxed), 80);
+    assert_eq!(lim.global.window_sec.load(Ordering::Relaxed), 101);
+    assert_eq!(lim.global.packets_in_window.load(Ordering::Relaxed), 1);
+    assert_eq!(lim.global.bytes_in_window.load(Ordering::Relaxed), 80);
 
     // Second 101 still admits a 60-byte packet (80 + 60 <= 150) using the
     // monotonic active window (101), proving the rollback above did not corrupt
     // packets_in_window.
     assert_eq!(lim.try_admit_at(100, 60), Some(101));
-    assert_eq!(lim.packets_in_window.load(Ordering::Relaxed), 2);
-    assert_eq!(lim.bytes_in_window.load(Ordering::Relaxed), 140);
+    assert_eq!(lim.global.packets_in_window.load(Ordering::Relaxed), 2);
+    assert_eq!(lim.global.bytes_in_window.load(Ordering::Relaxed), 140);
 
     // Roll over to second 102, then invoke a stale refund for second 101 AND an
     // over-sized refund for second 102 when counters are 0: neither may wrap to
     // u64::MAX, and second 102 must remain usable.
     assert_eq!(lim.try_admit_at(102, 200), None); // exceeds 150 byte cap on fresh window
-    assert_eq!(lim.window_sec.load(Ordering::Relaxed), 102);
-    assert_eq!(lim.packets_in_window.load(Ordering::Relaxed), 0);
-    assert_eq!(lim.bytes_in_window.load(Ordering::Relaxed), 0);
+    assert_eq!(lim.global.window_sec.load(Ordering::Relaxed), 102);
+    assert_eq!(lim.global.packets_in_window.load(Ordering::Relaxed), 0);
+    assert_eq!(lim.global.bytes_in_window.load(Ordering::Relaxed), 0);
     lim.refund(101, 80);
     lim.refund(102, 80);
-    assert_eq!(lim.packets_in_window.load(Ordering::Relaxed), 0);
-    assert_eq!(lim.bytes_in_window.load(Ordering::Relaxed), 0);
+    assert_eq!(lim.global.packets_in_window.load(Ordering::Relaxed), 0);
+    assert_eq!(lim.global.bytes_in_window.load(Ordering::Relaxed), 0);
     assert_eq!(lim.try_admit_at(102, 100), Some(102));
 }
 
@@ -2560,4 +2560,249 @@ fn back_to_back_drop_and_recreate_never_overlaps_19323() {
             "generation {generation} drop must join all 4 workers before returning (#19323)"
         );
     }
+}
+
+#[test]
+fn host_reply_single_source_flood_cannot_starve_other_peers_20106() {
+    let mut attacker_v4 = [0u8; 64];
+    attacker_v4[0] = 0x45;
+    attacker_v4[12..16].copy_from_slice(&[198, 51, 100, 99]);
+    attacker_v4[16..20].copy_from_slice(&[203, 0, 113, 1]);
+
+    // Pick a legitimate peer whose source bucket differs from attacker_v4.
+    let mut legit_v4 = attacker_v4;
+    let attacker_bucket = host_reply_source_bucket(&attacker_v4);
+    let mut octet = 1u8;
+    loop {
+        legit_v4[12..16].copy_from_slice(&[192, 0, 2, octet]);
+        if host_reply_source_bucket(&legit_v4) != attacker_bucket {
+            break;
+        }
+        octet = octet.wrapping_add(1);
+    }
+    let legit_bucket = host_reply_source_bucket(&legit_v4);
+
+    // Pick an IPv6 /64 prefix whose bucket is disjoint from both IPv4 buckets
+    // so the test cannot flake on a 1/128 seeded hash collision.
+    let mut attacker_v6 = [0u8; 64];
+    attacker_v6[0] = 0x60;
+    let mut prefix_tail = 1u16;
+    let v6_bucket = loop {
+        attacker_v6[8..14].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0xde, 0xad]);
+        attacker_v6[14..16].copy_from_slice(&prefix_tail.to_be_bytes());
+        let b = host_reply_source_bucket(&attacker_v6);
+        if b != attacker_bucket && b != legit_bucket {
+            break b;
+        }
+        prefix_tail = prefix_tail.wrapping_add(1);
+    };
+
+    // Deterministic fixed-clock verification: immune to 1s wall-clock rollovers.
+    const FIXED_SEC: u64 = 10_000;
+    let lim = AtomicHostReplyRateLimiter::new_with_per_src_at(20, 1024 * 1024, 4, 1024 * 1024, FIXED_SEC);
+    for _ in 0..4 {
+        assert!(lim.try_admit_bucket_at(FIXED_SEC, attacker_bucket, 64).is_some());
+    }
+    for _ in 0..10 {
+        assert!(lim.try_admit_bucket_at(FIXED_SEC, attacker_bucket, 64).is_none());
+    }
+    // Single-source flood cap must leave global budget intact for genuine peers.
+    for _ in 0..4 {
+        assert!(lim.try_admit_bucket_at(FIXED_SEC, legit_bucket, 64).is_some());
+    }
+    // IPv6 /64 aggregation: rotating IIDs within one /64 map to the exact same
+    // source bucket and hit the 4-pps per-source cap together.
+    for iid in 1u8..=4 {
+        attacker_v6[23] = iid;
+        assert_eq!(host_reply_source_bucket(&attacker_v6), v6_bucket);
+        assert!(lim.try_admit_bucket_at(FIXED_SEC, v6_bucket, 64).is_some());
+    }
+    attacker_v6[23] = 5;
+    assert_eq!(host_reply_source_bucket(&attacker_v6), v6_bucket);
+    assert!(lim.try_admit_bucket_at(FIXED_SEC, v6_bucket, 64).is_none());
+
+    // End-to-end reinjector wiring smoke check (large global cap, 4-pps per-source cap,
+    // fresh reinjector so wall-clock window starts cleanly).
+    let reinjector = SlowPathReinjector::new_without_worker(1500);
+    reinjector.set_host_reply_rate_limit_for_test(100, 1024 * 1024);
+    reinjector.set_host_reply_per_source_rate_limit_for_test(4, 1024 * 1024);
+    let mut admitted_attacker = 0usize;
+    let mut rejected_attacker = 0usize;
+    for _ in 0..14 {
+        match reinjector.try_enqueue_host_reply_slice(&attacker_v4) {
+            Ok(EnqueueOutcome::Accepted) => admitted_attacker += 1,
+            Ok(EnqueueOutcome::RateLimited) => rejected_attacker += 1,
+            Ok(_) => panic!("unexpected EnqueueOutcome variant for attacker packet"),
+            Err(err) => panic!("unexpected enqueue error for attacker packet: {err}"),
+        }
+    }
+    assert!(admitted_attacker >= 4, "expected >=4 attacker accepts, got {admitted_attacker}");
+    assert!(rejected_attacker >= 6, "expected attacker flood throttling, got {rejected_attacker}");
+    for _ in 0..4 {
+        assert!(matches!(
+            reinjector.try_enqueue_host_reply_slice(&legit_v4),
+            Ok(EnqueueOutcome::Accepted)
+        ));
+    }
+}
+
+#[test]
+fn pooled_and_direct_d11_submit_map_rate_limit_to_admit_full_20318() {
+    let core = ReinjectCore::new_shared();
+    core.announce_epochs("run-20318", 1, 1, true, &[(1, 1)]);
+    let reinjector = SlowPathReinjector::new_without_worker_with_core(1500, core.clone());
+    reinjector.ipsec_inner_transport().publish_workers([0]);
+
+    // Allow only 1 packet per second on the adjudicated limiter.
+    reinjector.set_adjudicated_rate_limit_for_test(1, 1024 * 1024);
+
+    let make_pkt = |req_id: u64| -> SubmitFrame {
+        let mut bytes = vec![0u8; 40];
+        bytes[0] = 0x45;
+        bytes[9] = 17;
+        SubmitFrame {
+            lease: ReinjectLease {
+                permit_epoch: 1,
+                queue_epoch: 1,
+                queue_number: 1,
+                request_id: req_id,
+            },
+            flow_tag: 1,
+            flags: 0,
+            origin: crate::slowpath_reinject_9506::CaptureOrigin {
+                family: crate::slowpath_reinject_9506::ORIGIN_INET,
+                hook: crate::slowpath_reinject_9506::ORIGIN_FORWARD,
+                owned_ifindex: 7,
+                owner: "xpf-test".to_string(),
+                stn: "st0.0".to_string(),
+                valid: true,
+            },
+            bytes,
+            snapshot_generation: 1,
+            config_generation: 1,
+            fib_generation: 1,
+            zone_id: 1,
+            if_id: 1,
+            pmech_inventory_generation: 1,
+            pmech_inventory_fib_generation: 1,
+            pmech_policy_identity: [0x11; 32],
+            deadline_mono_ns: crate::afxdp::monotonic_nanos() + 500_000_000,
+            deadline_clock_id: 1,
+        }
+    };
+
+    // First pooled submit consumes the 1-pps budget and succeeds.
+    let pool = reinjector.ipsec_inner_transport().pool().clone();
+    let encoded1 = crate::slowpath_reinject_9506::encode_submit_batch(&[make_pkt(101)]);
+    let pooled1 = match crate::slowpath_reinject_9506::decode_submit_batch_into_pool(&encoded1, &pool)
+        .expect("decode 1")
+    {
+        crate::slowpath_reinject_9506::PooledSubmitDecode::Complete(mut v) => v.remove(0),
+        _ => panic!("unexpected exhaustion"),
+    };
+    let d1 = reinjector.submit_ipsec_inner_v1_pooled(pooled1, 1);
+    assert!(d1.admitted, "first pooled submit must succeed");
+
+    // Second pooled submit hits the rate limiter -> must return ADMIT_FULL (never ADMIT_BAD_LEASE)
+    // and release its slab back to the pool.
+    let free_before_p2 = pool.free_count();
+    let encoded2 = crate::slowpath_reinject_9506::encode_submit_batch(&[make_pkt(102)]);
+    let pooled2 = match crate::slowpath_reinject_9506::decode_submit_batch_into_pool(&encoded2, &pool)
+        .expect("decode 2")
+    {
+        crate::slowpath_reinject_9506::PooledSubmitDecode::Complete(mut v) => v.remove(0),
+        _ => panic!("unexpected exhaustion"),
+    };
+    assert_eq!(pool.free_count(), free_before_p2 - 1);
+    let d2 = reinjector.submit_ipsec_inner_v1_pooled(pooled2, 1);
+    assert!(!d2.admitted);
+    assert_eq!(
+        d2.reason,
+        crate::slowpath_reinject_9506::ADMIT_FULL,
+        "pooled limiter refusal must map through single-source table to ADMIT_FULL (#20318)"
+    );
+    assert_eq!(
+        pool.free_count(),
+        free_before_p2,
+        "refused pooled slab must be released"
+    );
+
+    // Direct non-pooled twin must enforce the exact same limiter and return ADMIT_FULL too.
+    let d3 = reinjector.submit_adjudicated_frame_for_connection(make_pkt(103), 1);
+    assert!(!d3.admitted);
+    assert_eq!(
+        d3.reason,
+        crate::slowpath_reinject_9506::ADMIT_FULL,
+        "non-pooled V1 twin must also enforce adjudicated limiter and return ADMIT_FULL (#20318)"
+    );
+}
+
+#[test]
+fn pooled_d11_submit_keeps_single_slab_copy_and_matching_descriptor_20531() {
+    let core = ReinjectCore::new_shared();
+    core.announce_epochs("run-20531", 1, 1, true, &[(1, 1)]);
+    let reinjector = SlowPathReinjector::new_without_worker_with_core(1500, core.clone());
+    reinjector.ipsec_inner_transport().publish_workers([0]);
+
+    let mut payload = vec![0u8; 1200];
+    payload[0] = 0x45;
+    payload[2..4].copy_from_slice(&(1200u16).to_be_bytes());
+    payload[9] = 17;
+    payload[20..28].copy_from_slice(&[0x12, 0x34, 0x00, 0x35, 0x04, 0x9c, 0x00, 0x00]);
+    for (i, b) in payload[28..].iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(31);
+    }
+    let sf = SubmitFrame {
+        lease: ReinjectLease {
+            permit_epoch: 1,
+            queue_epoch: 1,
+            queue_number: 1,
+            request_id: 20531,
+        },
+        flow_tag: 7,
+        flags: 0,
+        origin: crate::slowpath_reinject_9506::CaptureOrigin {
+            family: crate::slowpath_reinject_9506::ORIGIN_INET,
+            hook: crate::slowpath_reinject_9506::ORIGIN_FORWARD,
+            owned_ifindex: 9,
+            owner: "xpf-test".to_string(),
+            stn: "st0.1".to_string(),
+            valid: true,
+        },
+        bytes: payload.clone(),
+        snapshot_generation: 1,
+        config_generation: 1,
+        fib_generation: 1,
+        zone_id: 2,
+        if_id: 3,
+        pmech_inventory_generation: 1,
+        pmech_inventory_fib_generation: 1,
+        pmech_policy_identity: [0x5a; 32],
+        deadline_mono_ns: crate::afxdp::monotonic_nanos() + 500_000_000,
+        deadline_clock_id: 1,
+    };
+    let pool = reinjector.ipsec_inner_transport().pool().clone();
+    let encoded = crate::slowpath_reinject_9506::encode_submit_batch(&[sf]);
+    let pooled = match crate::slowpath_reinject_9506::decode_submit_batch_into_pool(&encoded, &pool)
+        .expect("decode")
+    {
+        crate::slowpath_reinject_9506::PooledSubmitDecode::Complete(mut v) => v.remove(0),
+        _ => panic!("unexpected exhaustion"),
+    };
+    let orig_slab_id = pooled.slab_id;
+    let decision = reinjector.submit_ipsec_inner_v1_pooled(pooled, 1);
+    assert!(decision.admitted);
+
+    let mut double_batch = crate::afxdp::ipsec_inner_queue::IpsecInnerDoubleBatch::new();
+    let drained_count = reinjector
+        .ipsec_inner_transport()
+        .drain_worker(0, &mut double_batch);
+    assert_eq!(drained_count, 1);
+    let drained = double_batch.current();
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].slab_id, orig_slab_id);
+    assert_eq!(drained[0].len as usize, payload.len());
+    assert_eq!(drained[0].protocol, 17);
+    let slab = pool.buffer(orig_slab_id).expect("slab buffer");
+    assert_eq!(&slab[..payload.len()], payload.as_slice());
 }

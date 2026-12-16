@@ -1164,3 +1164,164 @@ fn complete_conn_wakes_immediately_on_condvar_without_1ms_sleep_19392() {
         "shutdown join took {stop_dt:?} >= 5ms (< 20ms idle probe wait); shutdown did not notify completion condvar"
     );
 }
+
+#[test]
+fn submit_conn_pooled_slab_exhaustion_counts_every_refused_row_20530() {
+    let core = open_core();
+    let target = live_target(&core);
+    let reinjector = target.load_full().unwrap();
+    let pool = reinjector.ipsec_inner_transport().pool().clone();
+
+    // Hold all slabs except 2 so a 6-row batch decodes 2 rows, hits exhaustion
+    // on row 3, and refuses ALL 6 rows with ADMIT_FULL.
+    let mut held = Vec::new();
+    while let Some(id) = pool.acquire() {
+        held.push(id);
+    }
+    for _ in 0..2 {
+        if let Some(id) = held.pop() {
+            pool.force_release(id);
+        }
+    }
+
+    let (mut client, server) = UnixStream::pair().unwrap();
+    let worker_core = core.clone();
+    let worker_target = target.clone();
+    let handle = std::thread::spawn(move || {
+        serve_submit_conn(server, &worker_core, &worker_target);
+    });
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+
+    let batch: Vec<_> = (1..=6)
+        .map(|i| {
+            let mut f = frame(500 + i, i);
+            f.flags = 0;
+            f
+        })
+        .collect();
+    let before = crate::afxdp::ipsec_inner_queue::IPSEC_INNER_SLAB_EXHAUSTED_TOTAL
+        .load(Ordering::Relaxed);
+    client
+        .write_all(&encode_message(
+            MSG_SUBMIT_BATCH,
+            &encode_submit_batch(&batch),
+        ))
+        .unwrap();
+    let (ty, payload) = read_message(&mut client).unwrap();
+    assert_eq!(ty, MSG_ADMIT);
+    let decisions = crate::slowpath_reinject_9506::decode_admit(&payload).unwrap();
+    assert_eq!(decisions.len(), 6);
+    for d in &decisions {
+        assert!(!d.admitted);
+        assert_eq!(d.reason, crate::slowpath_reinject_9506::ADMIT_FULL);
+    }
+    let after = crate::afxdp::ipsec_inner_queue::IPSEC_INNER_SLAB_EXHAUSTED_TOTAL
+        .load(Ordering::Relaxed);
+    assert!(
+        after.saturating_sub(before) >= 6,
+        "expected >= 6 refused-row increments for a 6-row exhausted batch, got delta={}",
+        after.saturating_sub(before)
+    );
+
+    // Also test try_buffer contention branch (slab acquired, buffer lock held).
+    let contended_id = held.pop().expect("at least one held slab");
+    pool.force_release(contended_id);
+    // Keep only contended_id free so acquire returns it and try_buffer fails.
+    while let Some(id) = pool.acquire() {
+        if id == contended_id {
+            pool.force_release(id);
+            break;
+        }
+        held.push(id);
+    }
+    let (lock_ready_tx, lock_ready_rx) = std::sync::mpsc::channel();
+    let hold_pool = pool.clone();
+    let locker = std::thread::spawn(move || {
+        let _buf_lock = hold_pool.buffer(contended_id).expect("hold slab mutex");
+        let _ = lock_ready_tx.send(());
+        // Hold briefly so decode_submit_batch_into_pool hits try_buffer() == None,
+        // then release so force_release() can clear the slot without blocking.
+        std::thread::sleep(Duration::from_millis(80));
+    });
+    lock_ready_rx.recv().unwrap();
+    let before_try = crate::afxdp::ipsec_inner_queue::IPSEC_INNER_SLAB_EXHAUSTED_TOTAL
+        .load(Ordering::Relaxed);
+    let batch2: Vec<_> = (1..=4)
+        .map(|i| {
+            let mut f = frame(600 + i, i);
+            f.flags = 0;
+            f
+        })
+        .collect();
+    client
+        .write_all(&encode_message(
+            MSG_SUBMIT_BATCH,
+            &encode_submit_batch(&batch2),
+        ))
+        .unwrap();
+    let (ty2, payload2) = read_message(&mut client).unwrap();
+    locker.join().unwrap();
+    assert_eq!(ty2, MSG_ADMIT);
+    let decisions2 = crate::slowpath_reinject_9506::decode_admit(&payload2).unwrap();
+    assert_eq!(decisions2.len(), 4);
+    for d in &decisions2 {
+        assert!(!d.admitted);
+        assert_eq!(d.reason, crate::slowpath_reinject_9506::ADMIT_FULL);
+    }
+    let after_try = crate::afxdp::ipsec_inner_queue::IPSEC_INNER_SLAB_EXHAUSTED_TOTAL
+        .load(Ordering::Relaxed);
+    assert!(
+        after_try.saturating_sub(before_try) >= 4,
+        "try_buffer contention on a 4-row batch must count all 4 refused rows, got delta={}",
+        after_try.saturating_sub(before_try)
+    );
+    for id in held {
+        pool.force_release(id);
+    }
+    drop(client);
+    handle.join().unwrap();
+}
+
+#[test]
+fn submit_conn_pooled_rate_limited_returns_admit_full_20318() {
+    let core = open_core();
+    let target = live_target(&core);
+    let reinjector = target.load_full().unwrap();
+    reinjector.set_adjudicated_rate_limit_for_test(1, 1024 * 1024);
+
+    let (mut client, server) = UnixStream::pair().unwrap();
+    let worker_core = core.clone();
+    let worker_target = target.clone();
+    let handle = std::thread::spawn(move || {
+        serve_submit_conn(server, &worker_core, &worker_target);
+    });
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+
+    let mut f1 = frame(701, 1);
+    f1.flags = 0;
+    let mut f2 = frame(702, 2);
+    f2.flags = 0;
+    client
+        .write_all(&encode_message(
+            MSG_SUBMIT_BATCH,
+            &encode_submit_batch(&[f1, f2]),
+        ))
+        .unwrap();
+    let (ty, payload) = read_message(&mut client).unwrap();
+    assert_eq!(ty, MSG_ADMIT);
+    let decisions = crate::slowpath_reinject_9506::decode_admit(&payload).unwrap();
+    assert_eq!(decisions.len(), 2);
+    assert!(decisions[0].admitted);
+    assert!(!decisions[1].admitted);
+    assert_eq!(
+        decisions[1].reason,
+        crate::slowpath_reinject_9506::ADMIT_FULL,
+        "pooled wire path must return ADMIT_FULL on adjudicated rate limit (#20318)"
+    );
+    drop(client);
+    handle.join().unwrap();
+}

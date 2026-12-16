@@ -214,7 +214,17 @@ pub(crate) fn pmech_deadline_admissible_at(
 
 
 
+#[cfg(test)]
 fn d11_frame_digest(frame: &SubmitFrame, run_id: &str) -> [u8; 32] {
+    d11_frame_digest_parts(&frame.bytes, &frame.lease, &frame.origin, run_id)
+}
+
+fn d11_frame_digest_parts(
+    bytes: &[u8],
+    lease: &ReinjectLease,
+    origin: &CaptureOrigin,
+    run_id: &str,
+) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(b"XPF-D11-FRAME/v1");
     hasher.update(11u32.to_be_bytes());
@@ -222,16 +232,16 @@ fn d11_frame_digest(frame: &SubmitFrame, run_id: &str) -> [u8; 32] {
         hasher.update((bytes.len() as u32).to_be_bytes());
         hasher.update(bytes);
     };
-    field(&frame.bytes);
-    field(&frame.lease.request_id.to_be_bytes());
-    field(&frame.lease.permit_epoch.to_be_bytes());
-    field(&frame.lease.queue_epoch.to_be_bytes());
-    field(&frame.lease.queue_number.to_be_bytes());
-    field(&[frame.origin.family]);
-    field(&[frame.origin.hook]);
-    field(&frame.origin.owned_ifindex.to_be_bytes());
-    field(frame.origin.owner.as_bytes());
-    field(frame.origin.stn.as_bytes());
+    field(bytes);
+    field(&lease.request_id.to_be_bytes());
+    field(&lease.permit_epoch.to_be_bytes());
+    field(&lease.queue_epoch.to_be_bytes());
+    field(&lease.queue_number.to_be_bytes());
+    field(&[origin.family]);
+    field(&[origin.hook]);
+    field(&origin.owned_ifindex.to_be_bytes());
+    field(origin.owner.as_bytes());
+    field(origin.stn.as_bytes());
     field(run_id.as_bytes());
     hasher.finalize().into()
 }
@@ -890,47 +900,51 @@ impl ReinjectCore {
             inner.terminal_tombstone_overflow = target_tombstone_overflow;
         }
     }
-    /// Validate-only admission. This intentionally never inserts an entry,
-    /// touches the worker channel, or reaches any TUN writer.
-    pub(crate) fn validate_dry_run(&self, frame: &SubmitFrame) -> AdmitDecision {
+    /// Zero-copy validate-only admission for a pooled dry-run row (#20531).
+    /// Intentionally never inserts an entry, touches the worker channel, or
+    /// reaches any TUN writer.
+    pub(crate) fn validate_dry_run_pooled(&self, row: &PooledSubmitFrame) -> AdmitDecision {
+        let lease = row.lease;
+        let origin = &row.origin;
+        let bytes_len = row.bytes_len as usize;
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let refusal = if frame.flags & !(SUBMIT_FLAG_SHADOW | SUBMIT_FLAG_DRY_RUN | SUBMIT_FLAG_FORWARD) != 0 {
+        let refusal = if row.flags & !(SUBMIT_FLAG_SHADOW | SUBMIT_FLAG_DRY_RUN | SUBMIT_FLAG_FORWARD) != 0 {
             Some(ADMIT_BAD_LEASE)
         } else if inner.shutdown {
             Some(ADMIT_SHUTDOWN)
-        } else if frame.lease.queue_number == 0 {
+        } else if lease.queue_number == 0 {
             Some(ADMIT_BAD_LEASE)
-        } else if frame.lease.request_id == 0
-            || frame.bytes.is_empty()
-            || frame.bytes.len() > SUBMIT_MAX_DATA_LEN
+        } else if lease.request_id == 0
+            || bytes_len == 0
+            || bytes_len > SUBMIT_MAX_DATA_LEN
         {
             Some(ADMIT_BAD_LEASE)
-        } else if !frame.origin.wire_valid() {
+        } else if !origin.wire_valid() {
             Some(ADMIT_BAD_LEASE)
-        } else if frame.origin.family == ORIGIN_BRIDGE {
+        } else if origin.family == ORIGIN_BRIDGE {
             Some(ADMIT_BRIDGE)
-        } else if frame.origin.hook == ORIGIN_INPUT && frame.origin.family != ORIGIN_INET {
+        } else if origin.hook == ORIGIN_INPUT && origin.family != ORIGIN_INET {
             Some(ADMIT_INPUT_HOOK)
         } else if !inner.authority.allows(
-            frame.lease.permit_epoch,
-            frame.lease.queue_number,
-            frame.lease.queue_epoch,
+            lease.permit_epoch,
+            lease.queue_number,
+            lease.queue_epoch,
         ) {
             Some(ADMIT_STALE)
-        } else if frame.snapshot_generation == 0
-            || frame.config_generation == 0
-            || frame.fib_generation == 0
+        } else if row.snapshot_generation == 0
+            || row.config_generation == 0
+            || row.fib_generation == 0
         {
             Some(ADMIT_NO_GENERATION)
-        } else if frame.if_id == 0 || frame.origin.stn.is_empty() {
+        } else if row.if_id == 0 || origin.stn.is_empty() {
             Some(ADMIT_TUNNEL_ROW_MISSING)
         } else if inner.authority.run_id.starts_with("attest-")
             && inner.terminal_tombstone_overflow
         {
             Some(ADMIT_FULL)
         } else if (inner.authority.run_id.starts_with("attest-")
-            && inner.terminal_tombstones.contains(&frame.lease.request_id))
-            || inner.entries.contains_key(&frame.lease.request_id)
+            && inner.terminal_tombstones.contains(&lease.request_id))
+            || inner.entries.contains_key(&lease.request_id)
         {
             Some(ADMIT_BAD_LEASE)
         } else if inner.entries.len() >= N_LIVE {
@@ -938,7 +952,7 @@ impl ReinjectCore {
         } else {
             None
         };
-        Self::decision(frame, refusal.is_none(), refusal.unwrap_or(ADMIT_OK))
+        Self::decision_from_parts(lease, origin, refusal.is_none(), refusal.unwrap_or(ADMIT_OK))
     }
 
     pub(crate) fn note_dry_run(&self, admitted: bool) {
@@ -950,10 +964,23 @@ impl ReinjectCore {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn refuse_non_dry_run(&self, frame: &SubmitFrame) -> AdmitDecision {
+        self.refuse_non_dry_run_parts(frame.lease, &frame.origin)
+    }
+
+    pub(crate) fn refuse_non_dry_run_pooled(&self, row: &PooledSubmitFrame) -> AdmitDecision {
+        self.refuse_non_dry_run_parts(row.lease, &row.origin)
+    }
+
+    fn refuse_non_dry_run_parts(
+        &self,
+        lease: ReinjectLease,
+        origin: &CaptureOrigin,
+    ) -> AdmitDecision {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.stats.non_dry_run_refused += 1;
-        Self::decision(frame, false, ADMIT_NON_DRY_RUN)
+        Self::decision_from_parts(lease, origin, false, ADMIT_NON_DRY_RUN)
     }
 
     pub(crate) fn refuse_shutdown(&self, frame: &SubmitFrame) -> AdmitDecision {
@@ -963,17 +990,19 @@ impl ReinjectCore {
         } else {
             inner.stats.non_dry_run_refused += 1;
         }
-        Self::decision(frame, false, ADMIT_SHUTDOWN)
+        Self::decision_from_parts(frame.lease, &frame.origin, false, ADMIT_SHUTDOWN)
     }
 
     pub(crate) fn close_permit(&self, permit_epoch: u64) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.authority.close_permit(permit_epoch);
     }
+    #[cfg(test)]
     pub(crate) fn admit(&self, frame: &SubmitFrame) -> AdmitDecision {
         self.admit_with_class_owner(frame, None, 0, false)
     }
 
+    #[cfg(test)]
     pub(crate) fn admit_for_connection(
         &self,
         frame: &SubmitFrame,
@@ -982,6 +1011,7 @@ impl ReinjectCore {
         self.admit_with_class_owner(frame, None, connection_id, false)
     }
 
+    #[cfg(test)]
     pub(crate) fn admit_with_class(
         &self,
         frame: &SubmitFrame,
@@ -990,6 +1020,7 @@ impl ReinjectCore {
         self.admit_with_class_owner(frame, class, 0, false)
     }
 
+    #[cfg(test)]
     pub(crate) fn admit_p2_with_class(
         &self,
         frame: &SubmitFrame,
@@ -998,6 +1029,7 @@ impl ReinjectCore {
         self.admit_with_class_owner(frame, Some(class), 0, true)
     }
 
+    #[cfg(test)]
     pub(crate) fn admit_with_class_owner(
         &self,
         frame: &SubmitFrame,
@@ -1005,37 +1037,90 @@ impl ReinjectCore {
         connection_id: u64,
         enforce_p2_deadline: bool,
     ) -> AdmitDecision {
-        let id = frame.lease.request_id;
+        self.admit_parts_with_class_owner(
+            frame.lease,
+            frame.flow_tag,
+            frame.flags,
+            &frame.origin,
+            &frame.bytes,
+            frame.deadline_mono_ns,
+            frame.deadline_clock_id,
+            class,
+            connection_id,
+            enforce_p2_deadline,
+        )
+    }
+
+    /// Zero-copy admission for a pooled D11 frame (#20531): validates and
+    /// hashes `bytes` directly from the borrowed slab slice without
+    /// materializing a `Vec<u8>`.
+    pub(crate) fn admit_pooled_with_class_owner(
+        &self,
+        row: &PooledSubmitFrame,
+        bytes: &[u8],
+        class: Option<AdmissionClass>,
+        connection_id: u64,
+        enforce_p2_deadline: bool,
+    ) -> AdmitDecision {
+        self.admit_parts_with_class_owner(
+            row.lease,
+            row.flow_tag,
+            row.flags,
+            &row.origin,
+            bytes,
+            row.deadline_mono_ns,
+            row.deadline_clock_id,
+            class,
+            connection_id,
+            enforce_p2_deadline,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admit_parts_with_class_owner(
+        &self,
+        lease: ReinjectLease,
+        flow_tag: u64,
+        flags: u8,
+        origin: &CaptureOrigin,
+        bytes: &[u8],
+        deadline_mono_ns: u64,
+        deadline_clock_id: u8,
+        class: Option<AdmissionClass>,
+        connection_id: u64,
+        enforce_p2_deadline: bool,
+    ) -> AdmitDecision {
+        let id = lease.request_id;
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if frame.flags & !(SUBMIT_FLAG_SHADOW | SUBMIT_FLAG_DRY_RUN | SUBMIT_FLAG_FORWARD) != 0 {
+        if flags & !(SUBMIT_FLAG_SHADOW | SUBMIT_FLAG_DRY_RUN | SUBMIT_FLAG_FORWARD) != 0 {
             if let Some(class) = class {
                 Self::record_refusal(&mut inner.stats, class);
             }
-            return Self::decision(frame, false, ADMIT_BAD_LEASE);
+            return Self::decision_from_parts(lease, origin, false, ADMIT_BAD_LEASE);
         }
-        if frame.flags & SUBMIT_FLAG_DRY_RUN != 0 {
+        if flags & SUBMIT_FLAG_DRY_RUN != 0 {
             inner.stats.non_dry_run_refused += 1;
             if let Some(class) = class {
                 Self::record_refusal(&mut inner.stats, class);
             }
-            return Self::decision(frame, false, ADMIT_NON_DRY_RUN);
+            return Self::decision_from_parts(lease, origin, false, ADMIT_NON_DRY_RUN);
         }
         let refusal = if inner.shutdown {
             Some(ADMIT_SHUTDOWN)
-        } else if frame.lease.queue_number == 0 {
+        } else if lease.queue_number == 0 {
             Some(ADMIT_BAD_LEASE)
-        } else if id == 0 || frame.bytes.is_empty() || frame.bytes.len() > SUBMIT_MAX_DATA_LEN {
+        } else if id == 0 || bytes.is_empty() || bytes.len() > SUBMIT_MAX_DATA_LEN {
             Some(ADMIT_BAD_LEASE)
-        } else if !frame.origin.wire_valid() {
+        } else if !origin.wire_valid() {
             Some(ADMIT_BAD_LEASE)
-        } else if frame.origin.family == ORIGIN_BRIDGE {
+        } else if origin.family == ORIGIN_BRIDGE {
             Some(ADMIT_BRIDGE)
-        } else if frame.origin.hook == ORIGIN_INPUT {
+        } else if origin.hook == ORIGIN_INPUT {
             Some(ADMIT_INPUT_HOOK)
         } else if !inner.authority.allows(
-            frame.lease.permit_epoch,
-            frame.lease.queue_number,
-            frame.lease.queue_epoch,
+            lease.permit_epoch,
+            lease.queue_number,
+            lease.queue_epoch,
         ) {
             Some(ADMIT_STALE)
         } else if inner.authority.run_id.starts_with("attest-")
@@ -1056,28 +1141,28 @@ impl ReinjectCore {
             if let Some(class) = class {
                 Self::record_refusal(&mut inner.stats, class);
             }
-            return Self::decision(frame, false, reason);
+            return Self::decision_from_parts(lease, origin, false, reason);
         }
         let now = Instant::now();
-        let frame_digest = d11_frame_digest(frame, &inner.authority.run_id);
+        let frame_digest = d11_frame_digest_parts(bytes, &lease, origin, &inner.authority.run_id);
         if enforce_p2_deadline
             && !pmech_deadline_admissible_at(
-                frame.deadline_mono_ns,
-                frame.deadline_clock_id,
+                deadline_mono_ns,
+                deadline_clock_id,
                 crate::afxdp::monotonic_nanos(),
             )
         {
             if let Some(class) = class {
                 Self::record_refusal(&mut inner.stats, class);
             }
-            return Self::decision(frame, false, ADMIT_BAD_LEASE);
+            return Self::decision_from_parts(lease, origin, false, ADMIT_BAD_LEASE);
         }
         inner.entries.insert(
             id,
             Entry {
-                lease: frame.lease,
-                origin: frame.origin.clone(),
-                flow_tag: frame.flow_tag,
+                lease,
+                origin: origin.clone(),
+                flow_tag,
                 connection_id,
                 frame_digest,
                 since: now,
@@ -1087,34 +1172,17 @@ impl ReinjectCore {
         );
         inner
             .flow_order
-            .entry(frame.flow_tag)
+            .entry(flow_tag)
             .or_default()
             .push_back(id);
         if let Some(class) = class {
             Self::record_admission(&mut inner.stats, class);
         }
-        Self::decision(frame, true, ADMIT_OK)
+        Self::decision_from_parts(lease, origin, true, ADMIT_OK)
     }
 
     pub(crate) fn refuse_full_pooled(&self, row: &PooledSubmitFrame) -> AdmitDecision {
-        let frame = SubmitFrame {
-            lease: row.lease,
-            flow_tag: row.flow_tag,
-            flags: row.flags,
-            origin: row.origin.clone(),
-            bytes: Vec::new(),
-            snapshot_generation: row.snapshot_generation,
-            config_generation: row.config_generation,
-            fib_generation: row.fib_generation,
-            zone_id: row.zone_id,
-            if_id: row.if_id,
-            pmech_inventory_generation: row.pmech_inventory_generation,
-            pmech_inventory_fib_generation: row.pmech_inventory_fib_generation,
-            pmech_policy_identity: row.pmech_policy_identity,
-            deadline_mono_ns: row.deadline_mono_ns,
-            deadline_clock_id: row.deadline_clock_id,
-        };
-        Self::decision(&frame, false, ADMIT_FULL)
+        Self::decision_from_parts(row.lease, &row.origin, false, ADMIT_FULL)
     }
 
     /// Record a no-target submit refusal (stats only; no entry is created).
@@ -1126,20 +1194,26 @@ impl ReinjectCore {
             inner.stats.non_dry_run_refused += 1;
         }
     }
-    fn decision(frame: &SubmitFrame, admitted: bool, reason: u8) -> AdmitDecision {
+    fn decision_from_parts(
+        lease: ReinjectLease,
+        origin: &CaptureOrigin,
+        admitted: bool,
+        reason: u8,
+    ) -> AdmitDecision {
         AdmitDecision {
-            request_id: frame.lease.request_id,
-            permit_epoch: frame.lease.permit_epoch,
-            queue_epoch: frame.lease.queue_epoch,
-            queue_number: frame.lease.queue_number,
-            family: frame.origin.family,
-            hook: frame.origin.hook,
-            owned_ifindex: frame.origin.owned_ifindex,
+            request_id: lease.request_id,
+            permit_epoch: lease.permit_epoch,
+            queue_epoch: lease.queue_epoch,
+            queue_number: lease.queue_number,
+            family: origin.family,
+            hook: origin.hook,
+            owned_ifindex: origin.owned_ifindex,
             admitted,
             reason,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn submit_batch(&self, frames: &[SubmitFrame]) -> Vec<AdmitDecision> {
         frames.iter().map(|frame| self.admit(frame)).collect()
     }
@@ -1914,6 +1988,11 @@ pub(crate) enum PooledSubmitDecode {
     SlabExhausted {
         decoded: Vec<PooledSubmitFrame>,
         undecoded: Vec<AdmitDecision>,
+        /// #20530: how many exhaustion increments `pool.acquire()` already
+        /// emitted for this batch (1 on `acquire() == None`, 0 on
+        /// `try_buffer() == None`) so the server adds the exact delta to equal
+        /// `decoded.len() + undecoded.len()` refused frames.
+        acquire_already_counted: u64,
     },
 }
 
@@ -2002,6 +2081,7 @@ pub(crate) fn decode_submit_batch_into_pool(
     let mut out = Vec::with_capacity(n);
     let mut exhausted_first: Option<AdmitDecision> = None;
     let mut exhausted_at: Option<usize> = None;
+    let mut acquire_already_counted: u64 = 0;
     let result = (|| {
         for _ in 0..n {
             let request_id = c.u64()?;
@@ -2048,6 +2128,7 @@ pub(crate) fn decode_submit_batch_into_pool(
                 && (family == ORIGIN_INET || family == ORIGIN_BRIDGE)
                 && (hook == ORIGIN_FORWARD || hook == ORIGIN_INPUT);
             let Some(slab_id) = pool.acquire() else {
+                acquire_already_counted = 1;
                 exhausted_at = Some(out.len());
                 exhausted_first = Some(AdmitDecision {
                     request_id,
@@ -2189,6 +2270,7 @@ pub(crate) fn decode_submit_batch_into_pool(
     Ok(PooledSubmitDecode::SlabExhausted {
         decoded: out,
         undecoded,
+        acquire_already_counted,
     })
 }
 pub(crate) fn encode_cancel(scope: &CancelScope) -> Vec<u8> {

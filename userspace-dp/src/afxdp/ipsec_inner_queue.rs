@@ -76,6 +76,12 @@ pub(crate) mod reason {
     // fail-closed drop), only returned Rust-internally so callers and
     // tests can distinguish contention from genuine depth exhaustion.
     pub(crate) const WORKER_QUEUE_BUSY: u8 = 61;
+    // #20318: Rust-internal adjudicated rate-limit refusal. Outside the closed
+    // §4.1 wire set; mapped by `ipsec_inner_admit_reason` to capacity
+    // `ADMIT_FULL` (VOID) so pooled and non-pooled paths share one source of
+    // truth and never misclassify rate-limiting as contract-violation
+    // `ADMIT_BAD_LEASE` (FAIL).
+    pub(crate) const RATE_LIMITED: u8 = 62;
     pub(crate) const VERDICT_UNCERTAIN: u8 = 48;
     pub(crate) const SLAB_EXHAUSTED: u8 = 49;
     pub(crate) const LEASE_EPOCH: u8 = 50;
@@ -99,6 +105,16 @@ pub(crate) static IPSEC_INNER_VERDICT_QUEUE_FULL_TOTAL: AtomicU64 = AtomicU64::n
 /// via `BoundedInbox`).
 pub(crate) static IPSEC_INNER_VERDICT_QUEUE_POISON_RECOVERIES_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub(crate) static IPSEC_INNER_SLAB_EXHAUSTED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// #20530: record `count` IPsec-inner frames refused due to slab exhaustion
+/// (or slab-buffer contention) so the per-frame Prometheus metric matches the
+/// actual number of refused frames across a pooled submit batch.
+#[inline]
+pub(crate) fn record_slab_exhausted_frames(count: u64) {
+    if count > 0 {
+        IPSEC_INNER_SLAB_EXHAUSTED_TOTAL.fetch_add(count, Ordering::Relaxed);
+    }
+}
 /// #17286 (R4-Q10-01): slab buffer mutex poison recoveries across all slab
 /// accessors and release paths. Incremented once per poison event (`clear_poison`
 /// restores the unpoisoned fast path).

@@ -135,28 +135,10 @@ fn submit_pooled_row(
     connection_id: u64,
 ) -> AdmitDecision {
     if row.flags & SUBMIT_FLAG_DRY_RUN != 0 {
-        let bytes = pool
-            .buffer(row.slab_id)
-            .map(|s| s[..row.bytes_len as usize].to_vec())
-            .unwrap_or_default();
+        // #20531: dry-run validation only needs metadata + bytes_len; release
+        // the slab immediately without materializing a Vec<u8>.
         pool.force_release(row.slab_id);
-        reinjector.validate_dry_run_frame(crate::slowpath_reinject_9506::SubmitFrame {
-            lease: row.lease,
-            flow_tag: row.flow_tag,
-            flags: row.flags,
-            origin: row.origin.clone(),
-            bytes,
-            snapshot_generation: row.snapshot_generation,
-            config_generation: row.config_generation,
-            fib_generation: row.fib_generation,
-            zone_id: row.zone_id,
-            if_id: row.if_id,
-            pmech_inventory_generation: row.pmech_inventory_generation,
-            pmech_inventory_fib_generation: row.pmech_inventory_fib_generation,
-            pmech_policy_identity: row.pmech_policy_identity,
-            deadline_mono_ns: row.deadline_mono_ns,
-            deadline_clock_id: row.deadline_clock_id,
-        })
+        reinjector.validate_dry_run_pooled(&row)
     } else {
         reinjector.submit_ipsec_inner_v1_pooled(row, connection_id)
     }
@@ -226,7 +208,18 @@ fn serve_submit_conn_with_running(
                             .into_iter()
                             .map(|row| submit_pooled_row(reinjector, &pool, row, connection_id))
                             .collect(),
-                        Ok(PooledSubmitDecode::SlabExhausted { decoded, undecoded }) => {
+                        Ok(PooledSubmitDecode::SlabExhausted {
+                            decoded,
+                            undecoded,
+                            acquire_already_counted,
+                        }) => {
+                            // #20530: count every refused frame in the batch
+                            // once so the 'frames refused' metric matches the
+                            // exact number of ADMIT_FULL decisions emitted.
+                            let total_refused = (decoded.len() + undecoded.len()) as u64;
+                            crate::afxdp::ipsec_inner_queue::record_slab_exhausted_frames(
+                                total_refused.saturating_sub(acquire_already_counted),
+                            );
                             let mut decisions: Vec<AdmitDecision> = decoded
                                 .into_iter()
                                 .map(|row: PooledSubmitFrame| {

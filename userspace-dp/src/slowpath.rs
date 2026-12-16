@@ -1,12 +1,23 @@
+#[path = "slowpath_host_reply_limiter.rs"]
+mod host_reply_limiter;
+
+#[cfg(test)]
+use host_reply_limiter::host_reply_source_bucket;
+use host_reply_limiter::{
+    AtomicHostReplyRateLimiter, HOST_REPLY_RATE_LIMIT_BYTES_PER_SEC,
+    HOST_REPLY_RATE_LIMIT_PACKETS_PER_SEC,
+};
 use crate::afxdp::ipsec_inner_queue::{
     IPSEC_INNER_STN_MAX, IpsecInnerDescriptor, IpsecInnerVerdict, IpsecInnerWorkerTransport,
     reason as ipsec_reason,
 };
 use crate::io_uring_write::WriteResult;
+#[cfg(test)]
+use crate::slowpath_reinject_9506::SubmitFrame;
 use crate::slowpath_reinject_9506::{
     ADMIT_BAD_LEASE, ADMIT_FULL, ADMIT_SHUTDOWN, ADMIT_STALE, AdmissionClass, AdmitDecision,
-    ReinjectCore, ReinjectLease, ReinjectStatusSnapshot, SUBMIT_FLAG_DRY_RUN, SubmitFrame,
-    TransferVerdict, classify_leased_write,
+    ReinjectCore, ReinjectLease, ReinjectStatusSnapshot, SUBMIT_FLAG_DRY_RUN, TransferVerdict,
+    classify_leased_write,
 };
 use std::ffi::CString;
 use std::fs::OpenOptions;
@@ -35,10 +46,6 @@ const DEFAULT_QUEUE_DEPTH: usize = 16_384;
 const HOST_REPLY_QUEUE_DEPTH: usize = 2_048;
 const DEFAULT_RATE_LIMIT_PACKETS_PER_SEC: u64 = 1_000_000;
 const DEFAULT_RATE_LIMIT_BYTES_PER_SEC: u64 = 4 * 1024 * 1024 * 1024;
-/// #19214: conservative lock-free rate limits for unverified interface-SNAT
-/// reply candidates (`xpf-usp2`), evaluated before allocating a `Vec<u8>`.
-const HOST_REPLY_RATE_LIMIT_PACKETS_PER_SEC: u64 = 10_000;
-const HOST_REPLY_RATE_LIMIT_BYTES_PER_SEC: u64 = 16 * 1024 * 1024;
 const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
 const IFF_TUN: libc::c_short = 0x0001;
 const IFF_MULTI_QUEUE: libc::c_short = 0x0100;
@@ -155,115 +162,6 @@ fn rate_limiter_index(queue: PacketQueue) -> usize {
             unreachable!(
                 "HostReply uses AtomicHostReplyRateLimiter via try_enqueue_host_reply_slice"
             )
-        }
-    }
-}
-
-/// #19214: lock-free per-second window rate limiter for `SlowPathOutlet::HostReply`.
-/// Evaluated BEFORE `frame[l3..].to_vec()` so an external WAN flood targeting an
-/// interface-SNAT IP cannot allocate heap memory or contend on any global mutex.
-struct AtomicHostReplyRateLimiter {
-    max_packets_per_sec: AtomicU64,
-    max_bytes_per_sec: AtomicU64,
-    window_sec: AtomicU64,
-    packets_in_window: AtomicU64,
-    bytes_in_window: AtomicU64,
-}
-
-impl AtomicHostReplyRateLimiter {
-    fn new(max_packets_per_sec: u64, max_bytes_per_sec: u64) -> Self {
-        let now_sec = crate::afxdp::monotonic_nanos() / 1_000_000_000;
-        Self::new_at(max_packets_per_sec, max_bytes_per_sec, now_sec)
-    }
-
-    fn new_at(max_packets_per_sec: u64, max_bytes_per_sec: u64, initial_sec: u64) -> Self {
-        Self {
-            max_packets_per_sec: AtomicU64::new(max_packets_per_sec),
-            max_bytes_per_sec: AtomicU64::new(max_bytes_per_sec),
-            window_sec: AtomicU64::new(initial_sec),
-            packets_in_window: AtomicU64::new(0),
-            bytes_in_window: AtomicU64::new(0),
-        }
-    }
-
-    #[inline]
-    fn try_admit(&self, bytes: u64) -> Option<u64> {
-        let now_sec = crate::afxdp::monotonic_nanos() / 1_000_000_000;
-        self.try_admit_at(now_sec, bytes)
-    }
-
-    #[inline]
-    fn try_admit_at(&self, now_sec: u64, bytes: u64) -> Option<u64> {
-        let mut cur_sec = self.window_sec.load(Ordering::Acquire);
-        if now_sec > cur_sec {
-            if self
-                .window_sec
-                .compare_exchange(cur_sec, now_sec, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                self.packets_in_window.store(0, Ordering::Release);
-                self.bytes_in_window.store(0, Ordering::Release);
-                cur_sec = now_sec;
-            } else {
-                cur_sec = self.window_sec.load(Ordering::Acquire);
-            }
-        }
-        let active_sec = cur_sec.max(now_sec);
-        let max_pkts = self.max_packets_per_sec.load(Ordering::Relaxed);
-        let max_bytes = self.max_bytes_per_sec.load(Ordering::Relaxed);
-        // Read-only fast-reject avoids MESI write-invalidation thrash under flood.
-        if self.packets_in_window.load(Ordering::Relaxed) >= max_pkts
-            || self
-                .bytes_in_window
-                .load(Ordering::Relaxed)
-                .saturating_add(bytes)
-                > max_bytes
-        {
-            return None;
-        }
-        // Bounded CAS reservation never overshoots and never needs wrapping fetch_sub.
-        if self
-            .packets_in_window
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                (v < max_pkts).then_some(v + 1)
-            })
-            .is_err()
-        {
-            return None;
-        }
-        if self
-            .bytes_in_window
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                let next = v.saturating_add(bytes);
-                (next <= max_bytes).then_some(next)
-            })
-            .is_err()
-        {
-            if self.window_sec.load(Ordering::Acquire) == active_sec {
-                let _ =
-                    self.packets_in_window
-                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                            Some(v.saturating_sub(1))
-                        });
-            }
-            return None;
-        }
-        Some(active_sec)
-    }
-
-    #[inline]
-    fn refund(&self, window_sec: u64, bytes: u64) {
-        if self.window_sec.load(Ordering::Acquire) == window_sec {
-            let _ = self
-                .packets_in_window
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                    Some(v.saturating_sub(1))
-                });
-            let _ = self
-                .bytes_in_window
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                    Some(v.saturating_sub(bytes))
-                });
         }
     }
 }
@@ -955,34 +853,86 @@ fn handshake_step(a: OutletInit, b: OutletInit, timed_out: bool) -> HandshakePol
     HandshakePoll::Wait
 }
 
+#[cfg(test)]
 fn ipsec_inner_descriptor(
     frame: &SubmitFrame,
     slab_id: u32,
     worker_set_generation: u64,
     connection_id: u64,
 ) -> IpsecInnerDescriptor {
-    let bytes = &frame.bytes;
+    ipsec_inner_descriptor_parts(
+        &frame.bytes,
+        frame.lease,
+        frame.flow_tag,
+        frame.flags,
+        &frame.origin,
+        frame.snapshot_generation,
+        frame.config_generation,
+        frame.fib_generation,
+        frame.zone_id,
+        frame.if_id,
+        frame.pmech_inventory_generation,
+        frame.pmech_inventory_fib_generation,
+        frame.pmech_policy_identity,
+        frame.deadline_mono_ns,
+        slab_id,
+        worker_set_generation,
+        connection_id,
+    )
+}
+
+fn ipsec_inner_descriptor_pooled(
+    row: &crate::slowpath_reinject_9506::PooledSubmitFrame,
+    bytes: &[u8],
+    worker_set_generation: u64,
+    connection_id: u64,
+) -> IpsecInnerDescriptor {
+    ipsec_inner_descriptor_parts(
+        bytes,
+        row.lease,
+        row.flow_tag,
+        row.flags,
+        &row.origin,
+        row.snapshot_generation,
+        row.config_generation,
+        row.fib_generation,
+        row.zone_id,
+        row.if_id,
+        row.pmech_inventory_generation,
+        row.pmech_inventory_fib_generation,
+        row.pmech_policy_identity,
+        row.deadline_mono_ns,
+        row.slab_id,
+        worker_set_generation,
+        connection_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ipsec_inner_descriptor_parts(
+    bytes: &[u8],
+    lease: ReinjectLease,
+    flow_tag: u64,
+    flags: u8,
+    origin: &crate::slowpath_reinject_9506::CaptureOrigin,
+    snapshot_generation: u64,
+    config_generation: u64,
+    fib_generation: u32,
+    zone_id: u32,
+    if_id: u32,
+    pmech_inventory_generation: u64,
+    pmech_inventory_fib_generation: u32,
+    pmech_policy_identity: [u8; 32],
+    deadline_mono_ns: u64,
+    slab_id: u32,
+    worker_set_generation: u64,
+    connection_id: u64,
+) -> IpsecInnerDescriptor {
     let (inner_family, inner_eth_proto) = match bytes.first().map(|byte| byte >> 4) {
         Some(4) => (libc::AF_INET as u8, 0x0800),
         Some(6) => (libc::AF_INET6 as u8, 0x86dd),
         _ => (0, 0),
     };
-    // #17164: the shared tunnel-inner parser (GRE/WG/IPsec) is the
-    // single source for (protocol, rel_l4_offset, payload_offset). The
-    // former private copy over `packet_rel_l4_offset_and_protocol`
-    // diverged: short UDP was admitted with payload == L4 instead of
-    // failing closed (the shared parser returns None, mapped to
-    // (0,0,0) here), ICMP got payload == L4 instead of L4+8, and the
-    // TCP arm carried a rustc-flagged unreachable `6 => None`. The
-    // shared parser already resolves the #15787 fragment-no-L4
-    // sentinel (255, payload == L4) and walks HbH/AH chains, so
-    // non-first fragments and extension-headed inners keep their
-    // admitted verdicts; AH identity needs no exception here because
-    // it is resolved downstream (`flowless_effective_protocol`,
-    // ipsec_inner.rs). Unlike the GRE/WG decap paths this descriptor
-    // path does not trim to the IP-declared length first: the slab
-    // holds exactly the decrypted inner datagram and the descriptor's
-    // `len` is its byte length.
     let (rel_l4_offset, protocol, payload_offset) = if inner_family == 0 {
         (0, 0, 0)
     } else {
@@ -994,13 +944,13 @@ fn ipsec_inner_descriptor(
         }
     };
     let mut stn = [0u8; IPSEC_INNER_STN_MAX];
-    let stn_len = frame.origin.stn.len().min(IPSEC_INNER_STN_MAX);
-    stn[..stn_len].copy_from_slice(&frame.origin.stn.as_bytes()[..stn_len]);
+    let stn_len = origin.stn.len().min(IPSEC_INNER_STN_MAX);
+    stn[..stn_len].copy_from_slice(&origin.stn.as_bytes()[..stn_len]);
     IpsecInnerDescriptor {
         slab_id,
         len: bytes.len() as u32,
-        tunnel_if_id: frame.if_id,
-        stn_ifindex: frame.origin.owned_ifindex,
+        tunnel_if_id: if_id,
+        stn_ifindex: origin.owned_ifindex,
         stn,
         stn_len: stn_len as u8,
         inner_family,
@@ -1009,27 +959,27 @@ fn ipsec_inner_descriptor(
         rel_l4_offset,
         payload_offset,
         logical_ifindex: 0,
-        rx_queue_index: frame.lease.queue_number as u32,
-        flow_tag: frame.flow_tag,
-        advisory_zone_id: frame.zone_id,
-        advisory_if_id: frame.if_id,
+        rx_queue_index: lease.queue_number as u32,
+        flow_tag,
+        advisory_zone_id: zone_id,
+        advisory_if_id: if_id,
         expected_routing_domain: 0,
         expected_fib_table: 254,
-        permit_epoch: frame.lease.permit_epoch,
-        queue_number: frame.lease.queue_number,
-        queue_epoch: frame.lease.queue_epoch,
-        snapshot_generation: frame.snapshot_generation,
-        config_generation: frame.config_generation,
-        fib_generation: frame.fib_generation,
-        pmech_inventory_generation: frame.pmech_inventory_generation,
-        pmech_inventory_fib_generation: frame.pmech_inventory_fib_generation,
-        pmech_policy_identity: frame.pmech_policy_identity,
+        permit_epoch: lease.permit_epoch,
+        queue_number: lease.queue_number,
+        queue_epoch: lease.queue_epoch,
+        snapshot_generation,
+        config_generation,
+        fib_generation,
+        pmech_inventory_generation,
+        pmech_inventory_fib_generation,
+        pmech_policy_identity,
         phase_epoch: 0,
         worker_set_generation,
-        request_id: frame.lease.request_id,
+        request_id: lease.request_id,
         connection_id,
-        flags: frame.flags,
-        deadline_mono_ns: frame.deadline_mono_ns,
+        flags,
+        deadline_mono_ns,
         enqueue_ns: 0,
     }
 }
@@ -1662,7 +1612,9 @@ impl SlowPathReinjector {
                 .fetch_add(packet_len, Ordering::Relaxed);
             return Ok(EnqueueOutcome::MtuExceeded);
         }
-        let Some(window_sec) = self.host_reply_limiter.try_admit(packet_len) else {
+        let Some((window_sec, src_bucket, src_window_sec)) =
+            self.host_reply_limiter.try_admit_for_packet(l3_bytes)
+        else {
             status.dropped_packets.fetch_add(1, Ordering::Relaxed);
             status
                 .dropped_bytes
@@ -1682,7 +1634,12 @@ impl SlowPathReinjector {
             Ok(()) => Ok(EnqueueOutcome::Accepted),
             Err(TrySendError::Full(msg)) => {
                 let req = msg.into_packet();
-                self.host_reply_limiter.refund(window_sec, packet_len);
+                self.host_reply_limiter.refund_bucket(
+                    window_sec,
+                    src_bucket,
+                    src_window_sec,
+                    packet_len,
+                );
                 status.queued_packets.fetch_sub(1, Ordering::Relaxed);
                 status.dropped_packets.fetch_add(1, Ordering::Relaxed);
                 status
@@ -1693,7 +1650,12 @@ impl SlowPathReinjector {
             }
             Err(TrySendError::Disconnected(msg)) => {
                 let req = msg.into_packet();
-                self.host_reply_limiter.refund(window_sec, packet_len);
+                self.host_reply_limiter.refund_bucket(
+                    window_sec,
+                    src_bucket,
+                    src_window_sec,
+                    packet_len,
+                );
                 status.queued_packets.fetch_sub(1, Ordering::Relaxed);
                 status.dropped_packets.fetch_add(1, Ordering::Relaxed);
                 status
@@ -1713,17 +1675,33 @@ impl SlowPathReinjector {
         max_bytes_per_sec: u64,
     ) {
         self.host_reply_limiter
-            .max_packets_per_sec
-            .store(max_packets_per_sec, Ordering::Relaxed);
+            .set_limits_for_test(max_packets_per_sec, max_bytes_per_sec);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_host_reply_per_source_rate_limit_for_test(
+        &self,
+        per_src_packets_per_sec: u64,
+        per_src_bytes_per_sec: u64,
+    ) {
         self.host_reply_limiter
-            .max_bytes_per_sec
-            .store(max_bytes_per_sec, Ordering::Relaxed);
-        self.host_reply_limiter
-            .packets_in_window
-            .store(0, Ordering::Relaxed);
-        self.host_reply_limiter
-            .bytes_in_window
-            .store(0, Ordering::Relaxed);
+            .set_per_source_limits_for_test(per_src_packets_per_sec, per_src_bytes_per_sec);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_adjudicated_rate_limit_for_test(
+        &self,
+        max_packets_per_sec: u64,
+        max_bytes_per_sec: u64,
+    ) {
+        let mut lim = crate::sync_util::lock_tolerant(
+            &self.limiters[rate_limiter_index(PacketQueue::Adjudicated)],
+        );
+        lim.max_packets_per_sec = max_packets_per_sec;
+        lim.max_bytes_per_sec = max_bytes_per_sec;
+        lim.packet_tokens = max_packets_per_sec as f64;
+        lim.byte_tokens = max_bytes_per_sec as f64;
+        lim.last_refill = Instant::now();
     }
 
     /// #9506 S9.5 permit join: hand one worker-adjudicated WouldPermit
@@ -1922,16 +1900,17 @@ impl SlowPathReinjector {
             }
         }
     }
-    /// Admit one leased adjudicated frame. V1 submits enter the Rust
-    /// IPsec-inner transport and never create a TUN `PacketRequest`.
-    /// Validate-only socket path never allocates a `PacketRequest` or touches
-    /// the worker channel/TUN.
-    pub(crate) fn validate_dry_run_frame(&self, frame: SubmitFrame) -> AdmitDecision {
-        let mut decision = self.reinject_core.validate_dry_run(&frame);
+    /// Zero-copy validate-only admission for a pooled dry-run row (#20531).
+    /// Never allocates a `Vec<u8>` or touches the worker channel/TUN.
+    pub(crate) fn validate_dry_run_pooled(
+        &self,
+        row: &crate::slowpath_reinject_9506::PooledSubmitFrame,
+    ) -> AdmitDecision {
+        let mut decision = self.reinject_core.validate_dry_run_pooled(row);
         if decision.admitted
             && !crate::slowpath_reinject_9506::pmech_deadline_admissible_at(
-                frame.deadline_mono_ns,
-                frame.deadline_clock_id,
+                row.deadline_mono_ns,
+                row.deadline_clock_id,
                 crate::afxdp::monotonic_nanos(),
             )
         {
@@ -1939,7 +1918,7 @@ impl SlowPathReinjector {
             decision.reason = ADMIT_BAD_LEASE;
         }
         if decision.admitted {
-            let packet_len = frame.bytes.len() as u64;
+            let packet_len = row.bytes_len as u64;
             let live_mtu = self.status_adjudicated.live_mtu.load(Ordering::Relaxed);
             if live_mtu > 0 && packet_len > live_mtu as u64 {
                 decision.admitted = false;
@@ -1948,29 +1927,32 @@ impl SlowPathReinjector {
                 let allowed = crate::sync_util::lock_tolerant(
                     &self.limiters[rate_limiter_index(PacketQueue::Adjudicated)],
                 )
-                .would_allow(frame.bytes.len());
+                .would_allow(row.bytes_len as usize);
                 if !allowed {
                     decision.admitted = false;
-                    decision.reason = ADMIT_BAD_LEASE;
+                    decision.reason = Self::ipsec_inner_admit_reason(ipsec_reason::RATE_LIMITED);
                 }
             }
         }
         self.reinject_core.note_dry_run(decision.admitted);
         decision
     }
-    /// #17169 B3: single source of truth for the IPsec-inner transport
-    /// refusal -> ADMIT wire-reason map, shared by the non-pooled and
-    /// pooled V1 submit paths so the production pooled path cannot
-    /// drift from the hermetically tested non-pooled map.
+
+    /// #17169 B3 / #20318: single source of truth for the IPsec-inner
+    /// transport and capacity refusal -> ADMIT wire-reason map, shared by the
+    /// non-pooled and pooled V1 submit paths so the production pooled path
+    /// cannot drift from the hermetically tested non-pooled map.
     fn ipsec_inner_admit_reason(reason: u8) -> u8 {
         match reason {
             ipsec_reason::STALE_GENERATION => ADMIT_STALE,
             ipsec_reason::EVALUATOR_UNAVAILABLE => ADMIT_SHUTDOWN,
-            // #15151: BUSY (61) is Rust-internal, never on the wire;
-            // map it to the same fail-closed ADMIT_FULL drop as FULL.
+            // #15151 / #20318: BUSY (61) and RATE_LIMITED (62) are Rust-internal,
+            // never emitted directly on the wire; map all capacity refusals to
+            // ADMIT_FULL so Go classifies them as VOID rather than contract FAIL.
             ipsec_reason::WORKER_QUEUE_FULL
             | ipsec_reason::WORKER_QUEUE_BUSY
-            | ipsec_reason::SLAB_EXHAUSTED => ADMIT_FULL,
+            | ipsec_reason::SLAB_EXHAUSTED
+            | ipsec_reason::RATE_LIMITED => ADMIT_FULL,
             _ => ADMIT_BAD_LEASE,
         }
     }
@@ -1978,6 +1960,7 @@ impl SlowPathReinjector {
     /// D11/V1 admission: copy the Go-owned submit bytes into a bounded slab
     /// and hand the descriptor to the Rust worker transport. V1 never enters
     /// q0 and never asks Rust to permit a frame.
+    #[cfg(test)]
     fn submit_ipsec_inner_v1(&self, frame: SubmitFrame, connection_id: u64) -> AdmitDecision {
         let mut decision = self.reinject_core.admit_with_class_owner(
             &frame,
@@ -2001,14 +1984,36 @@ impl SlowPathReinjector {
             decision.reason = reason;
         };
 
+        let adjudicated_limiter = &self.limiters[rate_limiter_index(PacketQueue::Adjudicated)];
+        let allowed = crate::sync_util::lock_tolerant(adjudicated_limiter).allow(frame.bytes.len());
+        if !allowed {
+            refuse(
+                &mut decision,
+                Self::ipsec_inner_admit_reason(ipsec_reason::RATE_LIMITED),
+                "rate limited",
+            );
+            return decision;
+        }
+
         let pool = self.ipsec_inner_transport.pool();
         let Some(slab_id) = pool.acquire() else {
-            refuse(&mut decision, ADMIT_FULL, "ipsec-inner slab exhausted");
+            crate::sync_util::lock_tolerant(adjudicated_limiter).refund(frame.bytes.len());
+            refuse(
+                &mut decision,
+                Self::ipsec_inner_admit_reason(ipsec_reason::SLAB_EXHAUSTED),
+                "ipsec-inner slab exhausted",
+            );
             return decision;
         };
         let Some(mut slab) = pool.try_buffer(slab_id) else {
             pool.force_release(slab_id);
-            refuse(&mut decision, ADMIT_FULL, "ipsec-inner slab unavailable");
+            crate::afxdp::ipsec_inner_queue::record_slab_exhausted_frames(1);
+            crate::sync_util::lock_tolerant(adjudicated_limiter).refund(frame.bytes.len());
+            refuse(
+                &mut decision,
+                Self::ipsec_inner_admit_reason(ipsec_reason::SLAB_EXHAUSTED),
+                "ipsec-inner slab unavailable",
+            );
             return decision;
         };
         slab.clear();
@@ -2022,6 +2027,7 @@ impl SlowPathReinjector {
             connection_id,
         );
         if let Err(reason) = self.ipsec_inner_transport.admit_descriptor(descriptor) {
+            crate::sync_util::lock_tolerant(adjudicated_limiter).refund(frame.bytes.len());
             refuse(
                 &mut decision,
                 Self::ipsec_inner_admit_reason(reason),
@@ -2031,10 +2037,12 @@ impl SlowPathReinjector {
         decision
     }
 
+    #[cfg(test)]
     pub(crate) fn submit_adjudicated_frame(&self, frame: SubmitFrame) -> AdmitDecision {
         self.submit_adjudicated_frame_for_connection(frame, 0)
     }
 
+    #[cfg(test)]
     pub(crate) fn submit_adjudicated_frame_for_connection(
         &self,
         frame: SubmitFrame,
@@ -2048,84 +2056,87 @@ impl SlowPathReinjector {
         self.submit_ipsec_inner_v1(frame, connection_id)
     }
 
-    /// Pooled V1 submit: the socket decoder has already copied the packet
-    /// bytes into `pooled.slab_id`, so this path must not copy them again
-    /// into a second slab. On core refusal the slab is released here; on
-    /// transport refusal `admit_descriptor` has already released it; on
-    /// success the descriptor (and slab) is owned by the worker transport.
+    /// Pooled V1 submit (#20531 / #20318): the socket decoder has already
+    /// copied the packet bytes into `pooled.slab_id`; this path borrows the
+    /// slab slice directly for digest/length/header parsing with zero second
+    /// `Vec<u8>` materialization or memcpy, and routes every refusal through
+    /// `Self::ipsec_inner_admit_reason`. On core/limiter refusal the slab is
+    /// released here; on transport refusal `admit_descriptor` has already
+    /// released it; on success the descriptor (and slab) is owned by the
+    /// worker transport.
     pub(crate) fn submit_ipsec_inner_v1_pooled(
         &self,
         pooled: crate::slowpath_reinject_9506::PooledSubmitFrame,
         connection_id: u64,
     ) -> AdmitDecision {
         let pool = self.ipsec_inner_transport.pool().clone();
-        let bytes = pool
-            .buffer(pooled.slab_id)
-            .map(|slab| slab[..pooled.bytes_len as usize].to_vec())
-            .unwrap_or_default();
-        let frame = SubmitFrame {
-            lease: pooled.lease,
-            flow_tag: pooled.flow_tag,
-            flags: pooled.flags,
-            origin: pooled.origin.clone(),
-            bytes,
-            snapshot_generation: pooled.snapshot_generation,
-            config_generation: pooled.config_generation,
-            fib_generation: pooled.fib_generation,
-            zone_id: pooled.zone_id,
-            if_id: pooled.if_id,
-            pmech_inventory_generation: pooled.pmech_inventory_generation,
-            pmech_inventory_fib_generation: pooled.pmech_inventory_fib_generation,
-            pmech_policy_identity: pooled.pmech_policy_identity,
-            deadline_mono_ns: pooled.deadline_mono_ns,
-            deadline_clock_id: pooled.deadline_clock_id,
-        };
-        if frame.flags & SUBMIT_FLAG_DRY_RUN != 0 {
+        if pooled.flags & SUBMIT_FLAG_DRY_RUN != 0 {
             pool.force_release(pooled.slab_id);
             self.reinject_core
                 .record_class_refused(AdmissionClass::Adjudicated);
-            return self.reinject_core.refuse_non_dry_run(&frame);
+            return self.reinject_core.refuse_non_dry_run_pooled(&pooled);
         }
-        let mut decision = self.reinject_core.admit_with_class_owner(
-            &frame,
-            Some(AdmissionClass::Adjudicated),
-            connection_id,
-            true,
-        );
+        let bytes_len = pooled.bytes_len as usize;
+        let (mut decision, descriptor) = {
+            let slab_guard = pool.buffer(pooled.slab_id);
+            let bytes: &[u8] = slab_guard
+                .as_deref()
+                .and_then(|s| s.get(..bytes_len))
+                .unwrap_or(&[]);
+            let decision = self.reinject_core.admit_pooled_with_class_owner(
+                &pooled,
+                bytes,
+                Some(AdmissionClass::Adjudicated),
+                connection_id,
+                true,
+            );
+            let descriptor = if decision.admitted {
+                Some(ipsec_inner_descriptor_pooled(
+                    &pooled,
+                    bytes,
+                    self.ipsec_inner_transport.authority().generation(),
+                    connection_id,
+                ))
+            } else {
+                None
+            };
+            (decision, descriptor)
+        };
         if !decision.admitted {
             pool.force_release(pooled.slab_id);
             return decision;
         }
         let adjudicated_limiter = &self.limiters[rate_limiter_index(PacketQueue::Adjudicated)];
-        let allowed = crate::sync_util::lock_tolerant(adjudicated_limiter).allow(frame.bytes.len());
+        let allowed = crate::sync_util::lock_tolerant(adjudicated_limiter).allow(bytes_len);
         if !allowed {
             pool.force_release(pooled.slab_id);
-            self.reinject_core.refuse_queued_for(
+            let _ = self.reinject_core.refuse_queued_for(
                 connection_id,
-                &frame.lease,
+                &pooled.lease,
                 "rate limited".to_string(),
             );
             self.reinject_core
                 .record_class_refused(AdmissionClass::Adjudicated);
             decision.admitted = false;
-            decision.reason = ADMIT_BAD_LEASE;
+            decision.reason = Self::ipsec_inner_admit_reason(ipsec_reason::RATE_LIMITED);
             return decision;
         }
 
-        let descriptor = ipsec_inner_descriptor(
-            &frame,
-            pooled.slab_id,
-            self.ipsec_inner_transport.authority().generation(),
-            connection_id,
-        );
+        let Some(descriptor) = descriptor else {
+            pool.force_release(pooled.slab_id);
+            crate::sync_util::lock_tolerant(adjudicated_limiter).refund(bytes_len);
+            decision.admitted = false;
+            decision.reason = ADMIT_BAD_LEASE;
+            return decision;
+        };
         if let Err(reason) = self.ipsec_inner_transport.admit_descriptor(descriptor) {
             let admit_reason = Self::ipsec_inner_admit_reason(reason);
             let _ = self.reinject_core.refuse_queued_for(
                 connection_id,
-                &frame.lease,
+                &pooled.lease,
                 "ipsec-inner transport refused".to_string(),
             );
-            crate::sync_util::lock_tolerant(adjudicated_limiter).refund(frame.bytes.len());
+            crate::sync_util::lock_tolerant(adjudicated_limiter).refund(bytes_len);
             self.reinject_core
                 .record_class_refused(AdmissionClass::Adjudicated);
             decision.admitted = false;
