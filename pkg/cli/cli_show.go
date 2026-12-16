@@ -285,14 +285,14 @@ func (c *CLI) handleShow(args []string) error {
 		// #14687: a dangling `filter` selector must error, not widen to the
 		// all-filters listing the RBAC gate did not judge.
 		if len(args) >= 2 && args[1] == "filter" && len(args) < 3 {
-			return fmt.Errorf("usage: show firewall filter <name> [family inet|inet6] [effective]")
+			return fmt.Errorf("usage: show firewall filter <name> [family inet|inet6|bridge] [effective]")
 		}
 		// #15719: repeated `effective`/`family` tokens are ignored or
 		// last-wins here (firewallArgsHaveWord / firewallFamilyArg), so
 		// the executed render differs from the canonical string the
 		// RBAC gate judged. Reject duplicates.
 		if firewallArgCount(args, "effective") > 1 || firewallArgCount(args, "family") > 1 {
-			return fmt.Errorf("usage: show firewall filter <name> [family inet|inet6] [effective]")
+			return fmt.Errorf("usage: show firewall filter <name> [family inet|inet6|bridge] [effective]")
 		}
 		if firewallArgsHaveWord(args, "effective") {
 			family := firewallFamilyArg(args)
@@ -305,7 +305,7 @@ func (c *CLI) handleShow(args []string) error {
 			family := ""
 			if len(args) >= 4 && args[3] == "family" {
 				if len(args) < 5 {
-					return fmt.Errorf("usage: show firewall filter <name> family inet|inet6")
+					return fmt.Errorf("usage: show firewall filter <name> family inet|inet6|bridge")
 				}
 				family = args[4]
 			}

@@ -333,7 +333,7 @@ func (c *ctl) handleShow(args []string) error {
 		// #14687: a dangling `filter` selector must error, not widen to the
 		// all-filters listing.
 		if len(args) >= 2 && args[1] == "filter" && len(args) < 3 {
-			return fmt.Errorf("usage: show firewall filter <name> [family inet|inet6] [effective]")
+			return fmt.Errorf("usage: show firewall filter <name> [family inet|inet6|bridge] [effective]")
 		}
 		if firewallArgsContain(args, "effective") {
 			family := firewallFamilyValue(args)
@@ -354,7 +354,7 @@ func (c *ctl) handleShow(args []string) error {
 			topic := "firewall-filter:" + args[2]
 			if len(args) >= 4 && args[3] == "family" {
 				if len(args) < 5 {
-					return fmt.Errorf("usage: show firewall filter <name> family inet|inet6")
+					return fmt.Errorf("usage: show firewall filter <name> family inet|inet6|bridge")
 				}
 				topic += ":" + args[4]
 			}

@@ -585,23 +585,25 @@ var OperationalTree = map[string]*Node{
 				if cfg == nil {
 					return nil
 				}
-				names := make([]string, 0, len(cfg.Firewall.FiltersInet)+len(cfg.Firewall.FiltersInet6))
-				for n, filter := range cfg.Firewall.FiltersInet {
-					if filter == nil {
-						continue
-					}
-					if source, _ := filter.SuppressedMemberFBF11321(); source == "" {
-						names = append(names, n)
+				names := make([]string, 0, len(cfg.Firewall.FiltersInet)+len(cfg.Firewall.FiltersInet6)+len(cfg.Firewall.FiltersBridge))
+				seen := make(map[string]struct{}, len(cfg.Firewall.FiltersInet)+len(cfg.Firewall.FiltersInet6)+len(cfg.Firewall.FiltersBridge))
+				addMap := func(m map[string]*config.FirewallFilter) {
+					for n, filter := range m {
+						if filter == nil {
+							continue
+						}
+						if source, _ := filter.SuppressedMemberFBF11321(); source != "" {
+							continue
+						}
+						if _, dup := seen[n]; !dup {
+							seen[n] = struct{}{}
+							names = append(names, n)
+						}
 					}
 				}
-				for n, filter := range cfg.Firewall.FiltersInet6 {
-					if filter == nil {
-						continue
-					}
-					if source, _ := filter.SuppressedMemberFBF11321(); source == "" {
-						names = append(names, n)
-					}
-				}
+				addMap(cfg.Firewall.FiltersInet)
+				addMap(cfg.Firewall.FiltersInet6)
+				addMap(cfg.Firewall.FiltersBridge)
 				return names
 			},
 				// #9505: `family <f>` and `effective` are read anywhere after the
@@ -613,7 +615,7 @@ var OperationalTree = map[string]*Node{
 				Options: true,
 				Children: map[string]*Node{
 					"effective": {Desc: "Show the effective (compiled) filter the dataplane receives"},
-					"family":    {Desc: "Address family (inet, inet6)", ValueType: ValueIdentifier},
+					"family":    {Desc: "Address family (inet, inet6, bridge)", ValueType: ValueIdentifier},
 				}},
 		}},
 		"flow-monitoring": {Desc: "Show flow monitoring/NetFlow configuration", Children: map[string]*Node{

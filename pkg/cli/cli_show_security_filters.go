@@ -3,7 +3,6 @@ package cli
 import (
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/psaab/xpf/pkg/config"
@@ -28,7 +27,7 @@ func (c *CLI) showFirewallFilters() error {
 		return nil
 	}
 
-	if len(cfg.Firewall.FiltersInet) == 0 && len(cfg.Firewall.FiltersInet6) == 0 {
+	if !firewallshow.HasAnyFilters(cfg) {
 		fmt.Println("No firewall filters configured")
 		return nil
 	}
@@ -138,10 +137,13 @@ func (c *CLI) showFirewallFilters() error {
 				// (same-ordinal clone term) into the source total.
 				for cloneName := range cloneHas16464 {
 					var cloneFilter *config.FirewallFilter
-					if family == "inet" {
+					switch family {
+					case "inet":
 						cloneFilter = cfg.Firewall.FiltersInet[cloneName]
-					} else {
+					case "inet6":
 						cloneFilter = cfg.Firewall.FiltersInet6[cloneName]
+					case "bridge":
+						cloneFilter = cfg.Firewall.FiltersBridge[cloneName]
 					}
 					if cloneFilter == nil {
 						continue
@@ -199,30 +201,13 @@ func (c *CLI) showFirewallFilters() error {
 	}
 
 	// Sort filter names for deterministic output (matches compiler order)
-	inetNames := make([]string, 0, len(cfg.Firewall.FiltersInet))
-	for name, filter := range cfg.Firewall.FiltersInet {
-		if filter == nil {
-			continue
-		}
-		if source, _ := filter.SuppressedMemberFBF11321(); source == "" {
-			inetNames = append(inetNames, name)
-		}
-	}
-	sort.Strings(inetNames)
-
-	inet6Names := make([]string, 0, len(cfg.Firewall.FiltersInet6))
-	for name, filter := range cfg.Firewall.FiltersInet6 {
-		if filter == nil {
-			continue
-		}
-		if source, _ := filter.SuppressedMemberFBF11321(); source == "" {
-			inet6Names = append(inet6Names, name)
-		}
-	}
-	sort.Strings(inet6Names)
+	inetNames := firewallshow.SortedFilterNames(cfg.Firewall.FiltersInet)
+	inet6Names := firewallshow.SortedFilterNames(cfg.Firewall.FiltersInet6)
+	bridgeNames := firewallshow.SortedFilterNames(cfg.Firewall.FiltersBridge)
 
 	showFilters("inet", cfg.Firewall.FiltersInet, inetNames)
 	showFilters("inet6", cfg.Firewall.FiltersInet6, inet6Names)
+	showFilters("bridge", cfg.Firewall.FiltersBridge, bridgeNames)
 	if readErr != nil {
 		fmt.Printf("warning: filter counter read failed (hit counts may be incomplete): %v\n", readErr)
 	}
@@ -240,7 +225,7 @@ func (c *CLI) showFirewallFilter(name, requestedFamily string) error {
 	}
 
 	requestedFamily = strings.TrimSpace(requestedFamily)
-	if requestedFamily != "" && requestedFamily != "inet" && requestedFamily != "inet6" {
+	if requestedFamily != "" && requestedFamily != "inet" && requestedFamily != "inet6" && requestedFamily != "bridge" {
 		fmt.Printf("invalid family: %s\n", requestedFamily)
 		return nil
 	}
@@ -254,6 +239,9 @@ func (c *CLI) showFirewallFilter(name, requestedFamily string) error {
 	case "inet6":
 		filter = cfg.Firewall.FiltersInet6[name]
 		family = "inet6"
+	case "bridge":
+		filter = cfg.Firewall.FiltersBridge[name]
+		family = "bridge"
 	default:
 		if f, ok := cfg.Firewall.FiltersInet[name]; ok {
 			filter = f
@@ -261,6 +249,9 @@ func (c *CLI) showFirewallFilter(name, requestedFamily string) error {
 		} else if f, ok := cfg.Firewall.FiltersInet6[name]; ok {
 			filter = f
 			family = "inet6"
+		} else if f, ok := cfg.Firewall.FiltersBridge[name]; ok {
+			filter = f
+			family = "bridge"
 		}
 	}
 	if filter == nil {
@@ -352,10 +343,13 @@ func (c *CLI) showFirewallFilter(name, requestedFamily string) error {
 		}
 		for cloneName := range cloneHas16464 {
 			var cloneFilter *config.FirewallFilter
-			if family == "inet" {
+			switch family {
+			case "inet":
 				cloneFilter = cfg.Firewall.FiltersInet[cloneName]
-			} else {
+			case "inet6":
 				cloneFilter = cfg.Firewall.FiltersInet6[cloneName]
+			case "bridge":
+				cloneFilter = cfg.Firewall.FiltersBridge[cloneName]
 			}
 			if cloneFilter == nil {
 				continue

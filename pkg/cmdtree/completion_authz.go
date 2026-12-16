@@ -535,6 +535,13 @@ func firewallFilterConfigPaths(cfg *config.Config, candidate string) []string {
 			add("firewall family inet6 filter " + candidate)
 		}
 	}
+	if f := cfg.Firewall.FiltersBridge[candidate]; f != nil {
+		if f.OriginFamily != "" {
+			add("firewall family " + f.OriginFamily + " filter " + candidate)
+		} else {
+			add("firewall family bridge filter " + candidate)
+		}
+	}
 	return paths
 }
 
