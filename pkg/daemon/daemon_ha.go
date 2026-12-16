@@ -1346,6 +1346,9 @@ func (d *Daemon) applyRG0OwnershipTransition(newState cluster.NodeState, demotio
 		if cc := d.clusterConfig(); cc != nil && cc.DHCPLeaseSync && d.dhcpServer != nil && d.getSessionSync() != nil {
 			d.nudgeDHCPLeaseSync()
 		}
+		// #20010: on RG0 primary promotion, nudge a PCP lease+epoch snapshot so
+		// the peer converges on the newly promoted primary's PCP state.
+		d.nudgePCPLeaseSync()
 		d.nudgeEVPNLocalExport()
 
 	case cluster.StateSecondary, cluster.StateSecondaryHold:
@@ -2617,6 +2620,9 @@ func (d *Daemon) applyRethServicesForRGWithEpoch(rgID int, expectedEpoch uint64)
 	// leases and only adds on the next cycle — it never deletes on the
 	// strength of a not-yet-written lease (daemon_ddns.go nudge note).
 	d.nudgeDDNSReconcile()
+	// #20010: on RG MASTER takeover, nudge PCP lease+epoch snapshot sync so the
+	// peer receives any leases retained across failover.
+	d.nudgePCPLeaseSync()
 	// #2691 P2: a MASTER takeover changes which RG scopes this node may
 	// publish for Surface A too — nudge it to (re)publish its RG records.
 	d.nudgeSurfaceADDNSReconcile()

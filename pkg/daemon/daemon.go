@@ -515,6 +515,7 @@ type Daemon struct {
 	pcpUnresolvedBindings int
 	pcpStartupAnnounced   bool
 	pcpIfIndexFn          func(dev string) (uint16, bool)
+	pcpHASync             pcpHASyncState
 	// #19581: CGNAT RFC 8158 attribution logging & HA PBA lease sync lifecycle.
 	cgnatMu             sync.Mutex
 	cgnatShuttingDown   atomic.Bool

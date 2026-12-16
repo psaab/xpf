@@ -85,6 +85,11 @@ type daemonPCPBackend struct {
 	// caller (pre-check hook, async notifier, or reconcilePCP) without locking
 	// d.pcpMu.
 	activeListener atomic.Pointer[pcp.Listener]
+	// #20010/#20180: optional HA posture hooks; pure standbys withhold
+	// Epoch=0 unsolicited ANNOUNCE datagrams and primary helper resets nudge a
+	// fresh PCP snapshot to the peer.
+	canAnnounceFn   func() bool
+	onHelperResetFn func()
 }
 
 type pcpPinMeta struct {
@@ -204,16 +209,24 @@ func (b *daemonPCPBackend) reconcileHelperGeneration(srv *pcp.Server, now time.T
 		b.resetPins()
 		b.trackedHelperGen.Store(curGen)
 	})
-	// Release b.genMu strictly BEFORE AnnounceStateLoss / srv.Epoch (which
-	// invokes runPreCheck -> reconcileHelperGeneration and performs UDP I/O)
-	// so helper-generation reset can never self-deadlock or block under lock
-	// (#20180).
+	// Snapshot HA posture hooks under b.genMu and release b.genMu strictly
+	// BEFORE AnnounceStateLoss / srv.Epoch (which invokes runPreCheck ->
+	// reconcileHelperGeneration and performs UDP I/O) so helper-generation
+	// reset can never self-deadlock, block under lock, or race reconcilePCP
+	// (#20180, #20010).
+	canAnnounce := b.canAnnounceFn
+	onReset := b.onHelperResetFn
 	b.genMu.Unlock()
-	if ln := b.activeListener.Load(); ln != nil {
-		if sent := ln.AnnounceStateLoss(now); sent > 0 {
-			slog.Info("pcp: emitted unsolicited RFC 6887 ANNOUNCE after helper state loss",
-				"datagrams", sent, "epoch", srv.Epoch(now), "new_gen", curGen)
+	if canAnnounce == nil || canAnnounce() {
+		if ln := b.activeListener.Load(); ln != nil {
+			if sent := ln.AnnounceStateLoss(now); sent > 0 {
+				slog.Info("pcp: emitted unsolicited RFC 6887 ANNOUNCE after helper state loss",
+					"datagrams", sent, "epoch", srv.Epoch(now), "new_gen", curGen)
+			}
 		}
+	}
+	if onReset != nil {
+		onReset()
 	}
 }
 
@@ -1157,9 +1170,19 @@ func (d *Daemon) reconcilePCP(cfg *config.Config) {
 	// unsolicited ANNOUNCE AFTER releasing d.pcpMu (#19871, #20180).
 	var waitListenerRetry chan struct{}
 	var startupAnnounceLn *pcp.Listener
+	var startHASync, nudgeHASync, stopHASync bool
 	defer func() {
 		if waitListenerRetry != nil {
 			<-waitListenerRetry
+		}
+		if stopHASync {
+			d.stopPCPHASyncWorkers()
+		}
+		if startHASync {
+			d.startPCPHASync()
+			if nudgeHASync {
+				d.nudgePCPLeaseSync()
+			}
 		}
 		if startupAnnounceLn != nil {
 			d.emitPCPStateLossAnnounceOn(startupAnnounceLn, "startup", time.Now())
@@ -1194,10 +1217,12 @@ func (d *Daemon) reconcilePCP(cfg *config.Config) {
 		d.pcpUnresolvedBindings = 0
 		d.pcpStartupAnnounced = false
 		if d.pcpSrv != nil {
+			d.pcpSrv.SetSyncHook(nil)
 			d.pcpSrv.StopExpiry()
 			d.pcpSrv.Clear(netip.Addr{}, time.Now())
 			d.pcpSrv = nil
 		}
+		stopHASync = true
 		if d.pcpBackend != nil {
 			d.pcpBackend.updateConfig(cfg, nil)
 			if d.pcpBackend.pendingUnpinCount() > 0 {
@@ -1224,19 +1249,30 @@ func (d *Daemon) reconcilePCP(cfg *config.Config) {
 	if d.pcpBackend == nil {
 		d.pcpBackend = newDaemonPCPBackend(d.pcpDPClient)
 	}
+	d.pcpBackend.genMu.Lock()
+	d.pcpBackend.canAnnounceFn = func() bool { return !d.pcpLeaseSyncIsPureStandby() }
+	d.pcpBackend.onHelperResetFn = func() {
+		if !d.pcpLeaseSyncIsPureStandby() {
+			d.nudgePCPLeaseSync()
+		}
+	}
+	d.pcpBackend.genMu.Unlock()
 	d.pcpBackend.reportUnresolvedBindings(unresolved)
 	d.pcpBackend.updateConfig(cfg, insideMeta)
 	d.pcpBackend.recordListenerInsideMeta(cfg, insideMeta)
 	d.pcpBackend.startUnpinRetryLoop(context.Background())
 	if d.pcpSrv == nil {
 		d.pcpSrv = pcp.New(resolved, d.pcpBackend, time.Now())
+		nudgeHASync = true
 	} else {
 		d.pcpSrv.SetConfig(resolved)
 	}
+	startHASync = true
 	// #19737: fence PCP leases/epoch to userspace helper generation both
 	// synchronously on every PCP operation and asynchronously on helper exit/start.
 	srvRef := d.pcpSrv
 	backendRef := d.pcpBackend
+	srvRef.SetSyncHook(d.handleLocalPCPSyncEvent)
 	srvRef.SetPreCheckHook(func(now time.Time) {
 		backendRef.reconcileHelperGeneration(srvRef, now)
 	})
@@ -1321,7 +1357,7 @@ func (d *Daemon) reconcilePCP(cfg *config.Config) {
 			d.pcpLn = ln
 		}
 		d.pcpBackend.activeListener.Store(d.pcpLn)
-		if !d.pcpStartupAnnounced {
+		if !d.pcpStartupAnnounced && !d.pcpLeaseSyncIsPureStandby() {
 			d.pcpStartupAnnounced = true
 			startupAnnounceLn = d.pcpLn
 		}
@@ -1352,7 +1388,11 @@ func (d *Daemon) stopPCP() {
 		backend.activeListener.Store(nil)
 		listenerRetryDone = backend.stopListenerRetryAsync()
 	}
+	if srv != nil {
+		srv.SetSyncHook(nil)
+	}
 	d.pcpMu.Unlock()
+	d.stopPCPHASyncWorkers()
 	if listenerRetryDone != nil {
 		<-listenerRetryDone
 	}

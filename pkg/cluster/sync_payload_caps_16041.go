@@ -252,6 +252,8 @@ var syncMsgDescriptors = []syncMsgDescriptor{
 	// #20144: peer RG-scoped DHCPv6-PD PIO handoff snapshot (type 57; strict
 	// exact-length decoder matches fixedCap under #18116).
 	fixedCap(syncMsgPDPIOSync, "PDPIOSync", maxPDPIOSyncPayload),
+	// #20010: HA PCP lease and epoch replication (type 58).
+	{id: syncMsgPCPLeaseSync, name: "PCPLeaseSync", encoderMax: maxSyncPayload, maxLen: maxSyncPayload},
 }
 
 var syncPayloadCapsByType = func() map[uint8]int {

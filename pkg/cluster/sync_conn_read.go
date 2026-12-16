@@ -479,6 +479,8 @@ func (s *SessionSync) handleMessage(conn net.Conn, msgType uint8, payload []byte
 		return s.handleLBAgentState(conn, payload)
 	case syncMsgPDPIOSync:
 		return s.handlePDPIOSync(conn, payload)
+	case syncMsgPCPLeaseSync:
+		return s.handlePCPLeaseSync(conn, payload)
 	}
 	return false
 }

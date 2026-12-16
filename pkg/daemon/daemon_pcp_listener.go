@@ -296,7 +296,7 @@ func (d *Daemon) reconcilePCPListenerRetry(runCtx context.Context) bool {
 			d.pcpLn = ln
 		}
 		d.pcpBackend.activeListener.Store(d.pcpLn)
-		if !d.pcpStartupAnnounced {
+		if !d.pcpStartupAnnounced && !d.pcpLeaseSyncIsPureStandby() {
 			d.pcpStartupAnnounced = true
 			startupAnnounceLn = d.pcpLn
 		}

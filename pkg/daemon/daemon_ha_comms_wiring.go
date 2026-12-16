@@ -354,6 +354,9 @@ func (d *Daemon) wireSessionSyncConfigCallbacks(ss *cluster.SessionSync) {
 	// #20144: peer RG-scoped DHCPv6-PD PIO handoff so failover deprecates the
 	// predecessor primary's delegated prefix with PreferredLifetime=0.
 	d.wirePeerPDPIOSyncCallbacks(ss)
+	// #20010: replicate RFC 6887 PCP lease mutations and epoch snapshots over
+	// SessionSync asynchronously (never blocking SessionSync.receiveLoop).
+	d.wirePCPLeaseSyncCallbacks(ss)
 
 	// #18648: bind this SessionSync's initial CurrentConfigGen() to the
 	// currently published store activeGen before ss.Start() can stamp any
@@ -388,6 +391,9 @@ func (d *Daemon) wireSessionSyncConfigCallbacks(ss *cluster.SessionSync) {
 		}
 		if ss.PDPIOSyncCapable() {
 			d.invalidatePDPIOSyncCache()
+		}
+		if ss.PCPLeaseSyncCapable() {
+			d.nudgePCPLeaseSync()
 		}
 		d.syncLocalLBAgentsToPeer()
 	}
@@ -479,6 +485,9 @@ func (d *Daemon) wireSessionSyncPeerCallbacks(ss *cluster.SessionSync) {
 		// #20144: force a fresh PD PIO handoff push after peer reconnect so a
 		// restarted standby learns active RG prefixes before takeover.
 		d.invalidatePDPIOSyncCache()
+		// #20010: nudge a full PCP lease+epoch snapshot push on peer reconnect
+		// so standby holds idle mappings and monotonic epoch continuity.
+		d.nudgePCPLeaseSync()
 		d.reconcileConfigSyncToPeer("peer-connect")
 	}
 

@@ -233,6 +233,10 @@ const (
 	// carrying RG-scoped DHCPv6-PD PIO handoffs for RFC 9096 §3.5 failover
 	// deprecation. Senders withhold type 57 until this bit is advertised.
 	capFlag2PDPIOSync uint8 = 1 << 6
+	// capFlag2PCPLeaseSync (#20010): the peer accepts syncMsgPCPLeaseSync
+	// (type 58) carrying RFC 6887 PCP lease mutations and epoch snapshots.
+	// Senders withhold type 58 until this bit is advertised.
+	capFlag2PCPLeaseSync uint8 = 1 << 7
 )
 
 // localCapabilityFlags is what this build advertises. It is a compile-time
@@ -243,10 +247,10 @@ const localCapabilityFlags = capFlagFenceAck | capFlagPeerDeleteOwnership | capF
 
 // localCapabilityFlags2 is what this build advertises in the second
 // capability byte (#16756, extended by #16877, #16880, #17099, #19302, #18621,
-// and #20144), appended after the wire-version field in syncMsgPeerCapabilities.
-// Compile-time for the same reason as localCapabilityFlags: a property of the
-// binary, not runtime state.
-const localCapabilityFlags2 = capFlag2ConfigApplyAck | capFlag2PersistentNatLeaseProvenance | capFlag2PrimaryLiveness | capFlag2PersistentNatLeaseTypedPool | capFlag2NonTCPAppReplyPromotion | capFlag2RethNeighborSync | capFlag2PDPIOSync
+// #20144, and #20010), appended after the wire-version field in
+// syncMsgPeerCapabilities. Compile-time for the same reason as
+// localCapabilityFlags: a property of the binary, not runtime state.
+const localCapabilityFlags2 = capFlag2ConfigApplyAck | capFlag2PersistentNatLeaseProvenance | capFlag2PrimaryLiveness | capFlag2PersistentNatLeaseTypedPool | capFlag2NonTCPAppReplyPromotion | capFlag2RethNeighborSync | capFlag2PDPIOSync | capFlag2PCPLeaseSync
 
 // FenceResult is what the local fence handler reports about what it achieved.
 // It is the daemon's answer to "how many RGs did you just drive to
@@ -525,6 +529,13 @@ func (s *SessionSync) RethNeighborSyncCapable() bool {
 // peerCapabilitiesLearned() and withhold PD PIO frames until learned.
 func (s *SessionSync) PDPIOSyncCapable() bool {
 	return s != nil && uint8(s.peerIncarnationState().peerCapabilityFlags2.Load())&capFlag2PDPIOSync != 0
+}
+
+// PCPLeaseSyncCapable reports whether the current peer advertised support for
+// syncMsgPCPLeaseSync (type 58, #20010). Callers must pair this with
+// peerCapabilitiesLearned() and withhold PCP lease frames until learned.
+func (s *SessionSync) PCPLeaseSyncCapable() bool {
+	return s != nil && uint8(s.peerIncarnationState().peerCapabilityFlags2.Load())&capFlag2PCPLeaseSync != 0
 }
 
 func (s *SessionSync) storePeerCapabilityFlags2(flags uint32) {

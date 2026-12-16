@@ -62,11 +62,23 @@ func (s *Server) ImportSyncLease(now time.Time, rec SyncLease) bool {
 	var existingGrant PinGrant
 	var existingPool string
 	var existingRule string
+	var staleGrant PinGrant
+	var staleEv LeaseEvent
+	var replacedStale bool
 	hasExisting := existing != nil
 	if hasExisting {
-		existingGrant = existing.grant
-		existingPool = existing.pool
-		existingRule = existing.rule
+		if existing.grant.ExtAddr.Unmap() != extAddr || existing.grant.ExtPort != rec.External.Port() {
+			// Primary reassigned this internal tuple to a new external mapping;
+			// unpin the obsolete local pin before installing the new one (#20010).
+			staleGrant, staleEv = s.unlinkLocked(existing, LeaseDeleted)
+			delete(s.leases, key)
+			hasExisting = false
+			replacedStale = true
+		} else {
+			existingGrant = existing.grant
+			existingPool = existing.pool
+			existingRule = existing.rule
+		}
 	}
 	startGen := s.resetGen
 	s.mu.Unlock()
@@ -76,6 +88,11 @@ func (s *Server) ImportSyncLease(now time.Time, rec SyncLease) bool {
 		delete(s.inFlight, key)
 		s.mu.Unlock()
 	}()
+
+	if replacedStale && s.backend != nil {
+		s.backend.Unpin(staleGrant)
+		s.backend.Log(staleEv)
+	}
 
 	if hasExisting {
 		renewRule := rec.Rule
@@ -113,7 +130,7 @@ func (s *Server) ImportSyncLease(now time.Time, rec SyncLease) bool {
 			cur.filters = filtersCopy
 			cur.lifetimeSec = rec.RemainingSec
 			newExp := now.Add(time.Duration(rec.RemainingSec) * time.Second)
-			if newExp.After(cur.expires) {
+			if !newExp.Equal(cur.expires) {
 				cur.expires = newExp
 				s.expiry.fix(cur)
 			}
@@ -193,6 +210,98 @@ func (s *Server) ImportSyncLease(now time.Time, rec SyncLease) bool {
 		s.backend.Log(LeaseEvent{Kind: LeaseSynced, Lease: info})
 	}
 	return true
+}
+
+// DeleteSyncLease removes an HA-replicated lease whose primary deleted,
+// expired, or cleared it (#20010). It unpins the local dataplane entry and
+// updates epoch monotonicity without invoking s.syncHook so bidirectional HA
+// sync never echo-loops.
+func (s *Server) DeleteSyncLease(now time.Time, rec SyncLease) bool {
+	if !rec.Internal.IsValid() {
+		return false
+	}
+	inAddr := rec.Internal.Addr().Unmap()
+	var remoteKey netip.AddrPort
+	if rec.Opcode == OpPeer {
+		remoteKey = rec.Remote
+	}
+	key := leaseKey{vrf: rec.VRF, proto: rec.Proto, inAddr: inAddr, inPort: rec.Internal.Port(), remote: remoteKey}
+
+	s.mu.Lock()
+	if rec.Epoch > s.epochLocked(now) {
+		s.epoch = now.Add(-time.Duration(rec.Epoch) * time.Second)
+	}
+	if s.inFlight[key] {
+		s.mu.Unlock()
+		return false
+	}
+	existing := s.leases[key]
+	if existing == nil {
+		s.mu.Unlock()
+		return false
+	}
+	grant, ev := s.unlinkLocked(existing, LeaseDeleted)
+	delete(s.leases, key)
+	s.mu.Unlock()
+
+	if s.backend != nil {
+		s.backend.Unpin(grant)
+		s.backend.Log(ev)
+	}
+	s.stats.synced.Add(1)
+	return true
+}
+
+// PruneSyncLeases removes any active local leases whose key is absent from an
+// authoritative complete HA peer snapshot (#20010). It unpins stale dataplane
+// entries without invoking s.syncHook so bidirectional HA sync never loops.
+func (s *Server) PruneSyncLeases(now time.Time, keep []SyncLease) int {
+	keepSet := make(map[leaseKey]struct{}, len(keep))
+	for _, rec := range keep {
+		if !rec.Internal.IsValid() {
+			continue
+		}
+		var remoteKey netip.AddrPort
+		if rec.Opcode == OpPeer {
+			remoteKey = rec.Remote
+		}
+		k := leaseKey{
+			vrf:    rec.VRF,
+			proto:  rec.Proto,
+			inAddr: rec.Internal.Addr().Unmap(),
+			inPort: rec.Internal.Port(),
+			remote: remoteKey,
+		}
+		keepSet[k] = struct{}{}
+	}
+
+	s.mu.Lock()
+	var toUnpin []PinGrant
+	var toLog []LeaseEvent
+	for k, l := range s.leases {
+		if _, ok := keepSet[k]; ok || s.inFlight[k] {
+			continue
+		}
+		grant, ev := s.unlinkLocked(l, LeaseDeleted)
+		toUnpin = append(toUnpin, grant)
+		toLog = append(toLog, ev)
+		delete(s.leases, k)
+	}
+	s.mu.Unlock()
+
+	if len(toUnpin) == 0 {
+		return 0
+	}
+	if s.backend != nil {
+		for _, g := range toUnpin {
+			s.backend.Unpin(g)
+		}
+		for _, ev := range toLog {
+			s.backend.Log(ev)
+		}
+	}
+	s.stats.synced.Add(uint64(len(toUnpin)))
+	return len(toUnpin)
 }
 
 // Stats returns a snapshot of server counters and active gauge values.

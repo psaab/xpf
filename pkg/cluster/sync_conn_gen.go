@@ -1642,6 +1642,7 @@ func (s *SessionSync) fullSetGuardsLocked() []*fullSetSeqGuard {
 		&s.rethNeighRecvSeq,
 		&s.lbAgentRecvSeq,
 		&s.pdPIORecvSeq,
+		&s.pcpLeaseRecvSeq,
 	}
 }
 

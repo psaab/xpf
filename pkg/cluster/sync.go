@@ -1312,6 +1312,10 @@ type SessionSync struct {
 	pbaRxIncarnation         *peerIncarnationState
 	pbaRxEpoch               uint64
 	pbaRxBuf                 []userspace.PBABlockSyncWire
+	// OnPCPLeaseSync is called when an HA PCP lease upsert/delete/snapshot frame
+	// arrives from the peer (#20010). Serialized by pcpLeaseApplyMu in strict
+	// wire sequence order.
+	OnPCPLeaseSync func(msg PCPLeaseSyncMsg)
 	// OnPeerPDPIOReceived is called when the peer sends its active RG-scoped
 	// DHCPv6-PD RA prefix snapshot (#20144).
 	OnPeerPDPIOReceived func([]PeerPDPIOEntry)
@@ -2185,6 +2189,8 @@ type SessionSync struct {
 	lbAgentSeqCounter atomic.Uint64
 	// #20144: peer RG-scoped DHCPv6-PD PIO handoff full-set sequence counter.
 	pdPIOSeqCounter atomic.Uint64
+	// #20010: HA PCP lease/epoch replication sequence counter.
+	pcpLeaseSeqCounter atomic.Uint64
 
 	recvSeqMu                 sync.Mutex
 	ipsecRecvSeq              fullSetSeqGuard
@@ -2194,6 +2200,8 @@ type SessionSync struct {
 	rethNeighRecvSeq          fullSetSeqGuard
 	lbAgentRecvSeq            fullSetSeqGuard
 	pdPIORecvSeq              fullSetSeqGuard
+	pcpLeaseRecvSeq           fullSetSeqGuard
+	pcpLeaseApplyMu           sync.Mutex
 	pdPIOMu                   sync.Mutex
 	peerPDPIOs                map[string]peerPDPIORecord
 	// #10018: lease full-set commit and callback order must match the

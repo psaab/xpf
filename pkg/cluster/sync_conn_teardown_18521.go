@@ -871,6 +871,8 @@ func syncMsgName(t uint8) string {
 		return "lb_agent_state"
 	case syncMsgPDPIOSync:
 		return "pd_pio_sync"
+	case syncMsgPCPLeaseSync:
+		return "pcp_lease_sync"
 	case syncMsgFailover:
 		return "failover"
 	case syncMsgFailoverAck:
