@@ -301,6 +301,7 @@ use crate::ip_proto::{PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP};
 mod checksum;
 mod frames;
 mod icmp;
+mod reseed_report;
 mod reserve;
 mod state;
 mod translate;
@@ -310,6 +311,8 @@ pub(crate) use checksum::*;
 pub(crate) use frames::*;
 #[allow(unused_imports)]
 pub(crate) use icmp::*;
+#[cfg(test)]
+pub(crate) use reseed_report::{nat64_dropped_binding_note, nat64_pool_change_summary};
 pub(crate) use reserve::*;
 pub(crate) use state::*;
 pub(crate) use translate::*;
@@ -336,6 +339,9 @@ mod tests;
 
 #[cfg(test)]
 mod icmp_error_first_frag_19441_tests;
+
+#[cfg(test)]
+mod tests_20224_20290_20291_20440;
 
 /// #9069: every NAT64 recompute arm applies the codebase's ONE zero-checksum
 /// rule, and applies it only where that rule says to.

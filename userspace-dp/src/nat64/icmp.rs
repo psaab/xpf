@@ -433,8 +433,19 @@ pub(super) fn translate_icmpv4_message_to_icmpv6(
         }
         ICMP_DEST_UNREACHABLE | ICMP_TIME_EXCEEDED | ICMP_PARAMETER_PROBLEM => {
             let (v6_type, v6_code) = map_icmpv4_error_to_icmpv6(icmpv4_type, icmpv4_code)?;
+            // #20291: RFC 7915 §4.2 requires ICMPv4 Protocol Unreachable
+            // (type 3, code 2) -> ICMPv6 Parameter Problem (type 4, code 1)
+            // with Pointer set to 6 (offset of the IPv6 base header's Next
+            // Header field). Other mapped error types keep a zero
+            // rest-of-header (ICMPv4 Parameter Problem pointer remapping
+            // remains best-effort zero, mirroring the documented v6->v4 policy).
+            let rest_of_header = if icmpv4_type == ICMP_DEST_UNREACHABLE && icmpv4_code == 2 {
+                6u32.to_be_bytes()
+            } else {
+                [0, 0, 0, 0]
+            };
             write_icmpv6_error_with_embedded(
-                dst, src, v6_type, v6_code, [0, 0, 0, 0], embedded,
+                dst, src, v6_type, v6_code, rest_of_header, embedded,
             )
         }
         _ => None,
@@ -796,6 +807,21 @@ pub(super) fn recompute_l4_checksum_after_nat64_v6_to_v4(packet: &mut [u8], prot
         _ => {}
     }
     Some(())
+}
+
+/// #20290: validate an inbound ICMPv4 message checksum (no pseudo-header).
+/// A valid one's-complement checksum folds to 0 when summed over the entire
+/// message including its checksum field.
+#[inline]
+pub(super) fn icmpv4_checksum_valid(icmp4: &[u8]) -> bool {
+    icmp4.len() >= 4 && checksum16(icmp4) == 0
+}
+
+/// #20290: validate an inbound ICMPv6 message checksum over the IPv6
+/// pseudo-header (RFC 4443 §2.3 / RFC 7915 §5).
+#[inline]
+pub(super) fn icmpv6_checksum_valid(src: Ipv6Addr, dst: Ipv6Addr, icmp6: &[u8]) -> bool {
+    icmp6.len() >= 4 && checksum16_ipv6_pseudo(src, dst, PROTO_ICMPV6, icmp6) == 0
 }
 
 /// Recompute L4 checksum after IPv4→IPv6 translation.

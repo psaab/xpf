@@ -688,6 +688,15 @@ pub(super) fn write_v6_to_v4_translate(
 
     // Translate the L4 region into the output and learn its final length.
     let l4_len = if l4_protocol == PROTO_ICMPV6 {
+        // #20290: RFC 7915 §5 — validate the inbound ICMPv6 checksum over the
+        // original IPv6 pseudo-header before rewriting/recomputing, so a
+        // corrupted ICMPv6 echo or error is dropped rather than emitted with a
+        // freshly valid ICMPv4 checksum.
+        let orig_src_v6 = Ipv6Addr::from(<[u8; 16]>::try_from(packet.get(8..24)?).ok()?);
+        let orig_dst_v6 = Ipv6Addr::from(<[u8; 16]>::try_from(packet.get(24..40)?).ok()?);
+        if !icmpv6_checksum_valid(orig_src_v6, orig_dst_v6, l4_payload) {
+            return None;
+        }
         // The embedded (quoted) original packet is the RETURN-direction packet:
         // its addresses are the outer error's addresses swapped, so v6->v4 the
         // embedded src maps to `dst_v4` and the embedded dst maps to `snat_v4`.
@@ -1086,6 +1095,12 @@ pub(super) fn write_v4_to_v6_translate(
     let l4_off = 40 + frag_hdr_len;
     let l4_dst = dst.get_mut(l4_off..)?;
     let l4_len = if protocol == PROTO_ICMP {
+        // #20290: validate the inbound ICMPv4 checksum before translating and
+        // generating a fresh ICMPv6 checksum, so corrupted echoes or errors
+        // (e.g. a damaged MTU word) are dropped instead of laundered valid.
+        if !icmpv4_checksum_valid(l4_payload) {
+            return None;
+        }
         // The embedded (quoted) original packet is the RETURN-direction packet:
         // its addresses are the outer error's addresses swapped. v4->v6 the
         // embedded src (our SNAT pool v4) maps to the original v6 client
