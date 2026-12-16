@@ -104,6 +104,7 @@ delete)
     ;;
 create)
     [ -n "${MOCK_CREATE_RC:-}" ] && exit "$MOCK_CREATE_RC"
+    [ -n "${MOCK_CREATE_FAIL_LABEL:-}" ] && [ "$label" = "$MOCK_CREATE_FAIL_LABEL" ] && exit 1
     n=$(cat "$NV/nextid" 2>/dev/null || echo 16)
     id=$(printf '%04X' "$n")
     echo "$((n + 1))" > "$NV/nextid"
@@ -849,6 +850,105 @@ class FullNvramLoss19409Tests(_SlotsBase):
         self.assertIn("WARNING", res.stderr)
         self.assertEqual(self.recorded(),
                          {"front": a, "slot": "xpf-A", "order": f"{a},{b}"})
+
+    def test_full_nvram_loss_transient_slot_b_create_failure_recovers_next_boot(self):
+        """Regression for #20484: transient xpf-B create failure must not clobber recorded xpf-B."""
+        self.seed_recorded("0008", "xpf-B", "0008,0007,0000")
+        self.seed([UBUNTU], "0000")
+        # Boot 1: xpf-B is staged on ESP, but efibootmgr --create transiently fails for xpf-B.
+        self.env_extra["MOCK_CREATE_FAIL_LABEL"] = "xpf-B"
+        res1 = self.run_slots()
+        a = self.ids_for("xpf-A")[0]
+        self.assertEqual(self.ids_for("xpf-B"), [])
+        self.assertEqual(self.order(), [a, "0000"])
+        self.assertIn("without overwriting recorded xpf-B promotion", res1.stderr)
+        # Durable promotion state must NOT be overwritten with xpf-A.
+        self.assertEqual(self.recorded(),
+                         {"front": "0008", "slot": "xpf-B",
+                          "order": "0008,0007,0000"})
+
+        # Boot 2: NVRAM create succeeds again -> xpf-B is created and promoted back to front.
+        self.env_extra.pop("MOCK_CREATE_FAIL_LABEL", None)
+        res2 = self.run_slots()
+        b = self.ids_for("xpf-B")[0]
+        self.assertEqual(self.order(), [b, a, "0000"])
+        self.assertIn("completing interrupted NVRAM recovery", res2.stderr)
+        self.assertEqual(self.recorded(),
+                         {"front": b, "slot": "xpf-B",
+                          "order": f"{b},{a},0000"})
+
+    def test_interrupted_recovery_after_slot_a_create_recovers_slot_b_next_boot(self):
+        """Regression for #20484: interruption after xpf-A create must not pin xpf-A."""
+        # Simulate NVRAM left after a partial/killed first recovery run where
+        # only xpf-A was created and prepended ahead of Ubuntu, while recorded
+        # state still shows xpf-B and xpf-B is staged on ESP.
+        self.seed_recorded("0008", "xpf-B", "0008,0007,0000")
+        self.seed(["0007|xpf-A|\\EFI\\xpf-A\\shimx64.efi", UBUNTU], "0007,0000")
+        res = self.run_slots()
+        b = self.ids_for("xpf-B")[0]
+        self.assertEqual(self.order(), [b, "0007", "0000"])
+        self.assertIn("completing interrupted NVRAM recovery", res.stderr)
+        self.assertEqual(self.recorded(),
+                         {"front": b, "slot": "xpf-B",
+                          "order": f"{b},0007,0000"})
+
+    def test_full_nvram_loss_bootorder_failure_recovers_recorded_slot_b_next_boot(self):
+        """Regression for #20484: transient --bootorder failure finishes recovery next boot."""
+        shell = "0005|UEFI Shell|\\EFI\\shell.efi"
+        self.seed_recorded("0008", "xpf-B", "0008,0007,0005")
+        self.seed(["0008|xpf-B|\\EFI\\xpf-B\\shimx64.efi", shell], "0005")
+        self.env_extra["MOCK_BOOTORDER_RC"] = "1"
+        self.run_slots()
+        a = self.ids_for("xpf-A")[0]
+        # Boot 1 prepended xpf-A into BootOrder while --bootorder failed to put 0008 first.
+        self.assertEqual(self.order(), [a, "0005"])
+        self.assertEqual(self.recorded(),
+                         {"front": "0008", "slot": "xpf-B",
+                          "order": "0008,0007,0005"})
+        # Boot 2: --bootorder succeeds; 0008 was not in PRE_ORDER so recovery completes.
+        self.env_extra.pop("MOCK_BOOTORDER_RC", None)
+        res2 = self.run_slots()
+        self.assertEqual(self.order(), ["0008", a, "0005"])
+        self.assertIn("completing interrupted NVRAM recovery", res2.stderr)
+        self.assertEqual(self.recorded(),
+                         {"front": "0008", "slot": "xpf-B",
+                          "order": f"0008,{a},0005"})
+
+    def test_true_full_nvram_loss_bootorder_failure_keeps_slot_b_leading_next_boot(self):
+        """Regression for #20484: true full NVRAM loss + --bootorder failure keeps xpf-B first."""
+        # Neither xpf-A nor xpf-B exists in NVRAM (true full wipe). Because
+        # efibootmgr --create prepends, creating xpf-A first and xpf-B second
+        # leaves BootOrder as B,A,0000 even when --bootorder fails (or on kill
+        # after the second create), so Boot 2 preserves xpf-B instead of
+        # overwriting uefi-bootorder-front with xpf-A.
+        self.seed_recorded("0008", "xpf-B", "0008,0007,0000")
+        self.seed([UBUNTU], "0000")
+        self.env_extra["MOCK_BOOTORDER_RC"] = "1"
+        self.run_slots()
+        a = self.ids_for("xpf-A")[0]
+        b = self.ids_for("xpf-B")[0]
+        self.assertEqual(self.order(), [b, a, "0000"])
+        self.assertEqual(self.recorded().get("slot"), "xpf-B")
+
+        # Boot 2: --bootorder works; xpf-B stays first and recorded slot stays xpf-B.
+        self.env_extra.pop("MOCK_BOOTORDER_RC", None)
+        self.run_slots()
+        self.assertEqual(self.order(), [b, a, "0000"])
+        self.assertEqual(self.recorded(),
+                         {"front": b, "slot": "xpf-B",
+                          "order": f"{b},{a},0000"})
+
+    def test_operator_reorder_to_slot_a_with_slot_b_in_bootorder_is_preserved(self):
+        """Negative control (#20484): deliberate operator switch to xpf-A is preserved."""
+        self.seed_recorded("0008", "xpf-B", "0008,0007,0000")
+        self.seed(["0007|xpf-A|\\EFI\\xpf-A\\shimx64.efi",
+                   "0008|xpf-B|\\EFI\\xpf-B\\shimx64.efi", UBUNTU],
+                  "0007,0008,0000")
+        self.run_slots()
+        self.assertEqual(self.order(), ["0007", "0008", "0000"])
+        self.assertEqual(self.recorded(),
+                         {"front": "0007", "slot": "xpf-A",
+                          "order": "0007,0008,0000"})
 
 
 class NonFatalDegradeTests(_SlotsBase):

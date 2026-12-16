@@ -190,6 +190,18 @@ read_recorded_front() {
     return 0
 }
 
+# in_order <comma-order> <Boot#### id> : true iff id is non-empty and in order
+# (case-insensitive on 4-hex Boot#### IDs).
+in_order() {
+    [ -n "$2" ] || return 1
+    _io_order=$(printf '%s' "$1" | tr 'a-f' 'A-F')
+    _io_id=$(printf '%s' "$2" | tr 'a-f' 'A-F')
+    case ",$_io_order," in
+        *,"$_io_id",*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 # build_bootorder <current-order> <front-id> [extra-front-id ...]
 # Emits a clean, deduplicated comma-separated BootOrder with the valid
 # 4-hex front id(s) first, followed by the remaining valid 4-hex entries
@@ -331,14 +343,36 @@ for pre_id in "$PRE_A" "$PRE_B"; do
     esac
 done
 
+# Read durable recorded front BEFORE registration so full-NVRAM recovery can
+# register the promoted slot first and avoid clobbering it on partial runs
+# (#20484).
+read_recorded_front
+
 # Refresh stale slot loaders BEFORE registration verifies them (#15089):
 # a slot whose shim was just updated on disk must be the loader NVRAM
 # (re)registration points at. Non-fatal on failure — registration and
 # boot proceed on the existing copies ("degraded, not bricked").
 sync_ab_slots || log "WARNING: A/B slot loader refresh incomplete (non-fatal; continuing to registration)"
 
-register_slot xpf-A || true
-register_slot xpf-B || true
+if [ -z "$PRE_HAS_XPF" ]; then
+    # efibootmgr --create PREPENDS each newly created entry to BootOrder.
+    # Under full NVRAM loss, register the non-recorded slot first and the
+    # recorded slot second (#20484): if interrupted after the first create,
+    # the recorded slot is absent from PRE_ORDER and recovered by the
+    # INCOMPLETE_REC_SLOT guard on the next boot; if interrupted after the
+    # second create or on a transient --bootorder failure, the recorded slot
+    # already leads BootOrder (REC,OTHER,...).
+    if [ "$REC_SLOT" = "xpf-B" ]; then
+        register_slot xpf-A || true
+        register_slot xpf-B || true
+    else
+        register_slot xpf-B || true
+        register_slot xpf-A || true
+    fi
+else
+    register_slot xpf-A || true
+    register_slot xpf-B || true
+fi
 
 # --- normalize BootOrder ---
 A_ID=$(slot_id xpf-A)
@@ -352,25 +386,94 @@ ORDER=$(efibootmgr | sed -nE 's/^BootOrder: (.*)$/\1/p')
 if [ -z "$ORDER" ]; then
     log "WARNING: could not read BootOrder; leaving it unchanged (no destructive reseed)"
 elif [ -n "$LED_SLOT" ]; then
-    # An xpf slot was the promoted default before this run — keep THAT slot in
-    # front (re-assert in case a --create reshuffled BootOrder), preserving the
-    # rest non-destructively. NEVER force A-first over a promoted B.
-    LEAD_ID=$(slot_id "$LED_SLOT")
-    if [ -n "$LEAD_ID" ]; then
-        REST=$(echo "$ORDER" | tr ',' '\n' | grep -vxF "$LEAD_ID" | paste -sd, -)
-        NEW="$LEAD_ID"
-        [ -n "$REST" ] && NEW="$NEW,$REST"
-        if [ "$NEW" != "$ORDER" ]; then
-            log "preserving promoted slot $LED_SLOT as default: $NEW (was: $ORDER)"
-            if efibootmgr --quiet --bootorder "$NEW" 2>/dev/null; then
-                ORDER="$NEW"
-            else
-                log "WARNING: failed to re-assert promoted default (non-fatal)"
-            fi
-        else
-            log "promoted slot $LED_SLOT already leads BootOrder; preserving"
+    # Check whether this pre-run leader is actually an incomplete full-NVRAM
+    # recovery of the OTHER recorded slot (#20484): e.g., a prior run suffered
+    # a transient efibootmgr --create/--bootorder failure or was killed after
+    # creating xpf-A before restoring recorded xpf-B. Only when the recorded
+    # slot was absent from PRE_ORDER (never when both slots were present in
+    # PRE_ORDER and the operator reordered them) do we finish recovering it.
+    INCOMPLETE_REC_SLOT=""
+    if [ -n "$REC_SLOT" ] && [ "$REC_SLOT" != "$LED_SLOT" ]; then
+        REC_PRE_ID=""
+        [ "$REC_SLOT" = "xpf-A" ] && REC_PRE_ID="$PRE_A"
+        [ "$REC_SLOT" = "xpf-B" ] && REC_PRE_ID="$PRE_B"
+        if ! in_order "$PRE_ORDER" "$REC_PRE_ID"; then
+            INCOMPLETE_REC_SLOT="$REC_SLOT"
         fi
-        record_front "$LEAD_ID" "$LED_SLOT" "$ORDER"
+    fi
+
+    if [ -n "$INCOMPLETE_REC_SLOT" ]; then
+        REC_ID=$(slot_id "$INCOMPLETE_REC_SLOT")
+        LEAD_ID=$(slot_id "$LED_SLOT")
+        if [ -n "$REC_ID" ]; then
+            NEW=$(build_bootorder "$ORDER" "$REC_ID" "$LEAD_ID")
+            if [ "$NEW" != "$ORDER" ]; then
+                log "completing interrupted NVRAM recovery: restoring recorded front $INCOMPLETE_REC_SLOT ($REC_ID) ahead of $LED_SLOT: $NEW (was: $ORDER)"
+                if efibootmgr --quiet --bootorder "$NEW" 2>/dev/null; then
+                    ORDER="$NEW"
+                    record_front "$REC_ID" "$INCOMPLETE_REC_SLOT" "$ORDER"
+                else
+                    log "WARNING: failed to restore recorded front $INCOMPLETE_REC_SLOT (non-fatal; preserving recorded state)"
+                fi
+            else
+                log "completing interrupted NVRAM recovery: recorded front $INCOMPLETE_REC_SLOT ($REC_ID) already leads BootOrder: $ORDER"
+                record_front "$REC_ID" "$INCOMPLETE_REC_SLOT" "$ORDER"
+            fi
+        elif [ -f "$ESP_ROOT/EFI/${INCOMPLETE_REC_SLOT}/${SHIM_EFI}" ]; then
+            # Recorded slot is staged on ESP, so registration still failed
+            # transiently. Keep the surviving slot bootable without
+            # overwriting the durable recorded promotion.
+            if [ -n "$LEAD_ID" ]; then
+                REST=$(echo "$ORDER" | tr ',' '\n' | grep -vxF "$LEAD_ID" | paste -sd, -)
+                NEW="$LEAD_ID"
+                [ -n "$REST" ] && NEW="$NEW,$REST"
+                if [ "$NEW" != "$ORDER" ]; then
+                    if efibootmgr --quiet --bootorder "$NEW" 2>/dev/null; then
+                        ORDER="$NEW"
+                    else
+                        log "WARNING: failed to re-assert temporary fallback $LED_SLOT (non-fatal)"
+                    fi
+                fi
+            fi
+            log "WARNING: recovery of recorded front $INCOMPLETE_REC_SLOT still pending (staged on ESP, registration failed); keeping $LED_SLOT bootable without overwriting recorded $INCOMPLETE_REC_SLOT promotion"
+        else
+            # Recorded slot is no longer staged on ESP: accept LED_SLOT cleanly.
+            if [ -n "$LEAD_ID" ]; then
+                REST=$(echo "$ORDER" | tr ',' '\n' | grep -vxF "$LEAD_ID" | paste -sd, -)
+                NEW="$LEAD_ID"
+                [ -n "$REST" ] && NEW="$NEW,$REST"
+                if [ "$NEW" != "$ORDER" ]; then
+                    log "preserving slot $LED_SLOT (recorded $INCOMPLETE_REC_SLOT unstaged on ESP): $NEW (was: $ORDER)"
+                    if efibootmgr --quiet --bootorder "$NEW" 2>/dev/null; then
+                        ORDER="$NEW"
+                    else
+                        log "WARNING: failed to re-assert default $LED_SLOT (non-fatal)"
+                    fi
+                fi
+                record_front "$LEAD_ID" "$LED_SLOT" "$ORDER"
+            fi
+        fi
+    else
+        # An xpf slot was the promoted default before this run — keep THAT slot in
+        # front (re-assert in case a --create reshuffled BootOrder), preserving the
+        # rest non-destructively. NEVER force A-first over a promoted B.
+        LEAD_ID=$(slot_id "$LED_SLOT")
+        if [ -n "$LEAD_ID" ]; then
+            REST=$(echo "$ORDER" | tr ',' '\n' | grep -vxF "$LEAD_ID" | paste -sd, -)
+            NEW="$LEAD_ID"
+            [ -n "$REST" ] && NEW="$NEW,$REST"
+            if [ "$NEW" != "$ORDER" ]; then
+                log "preserving promoted slot $LED_SLOT as default: $NEW (was: $ORDER)"
+                if efibootmgr --quiet --bootorder "$NEW" 2>/dev/null; then
+                    ORDER="$NEW"
+                else
+                    log "WARNING: failed to re-assert promoted default (non-fatal)"
+                fi
+            else
+                log "promoted slot $LED_SLOT already leads BootOrder; preserving"
+            fi
+            record_front "$LEAD_ID" "$LED_SLOT" "$ORDER"
+        fi
     fi
 elif [ -n "$PRE_HAS_XPF" ] && [ -n "$PRE_FRONT" ] && \
         is_distributor_entry "$PRE_FRONT"; then
@@ -498,6 +601,7 @@ else
         SEED_ID=""
         OTHER_ID=""
         SEED_REASON="fresh"
+        PRESERVE_RECORDED=""
         if [ "$REC_SLOT" = "xpf-B" ]; then
             if [ -n "$B_ID" ]; then
                 SEED_SLOT="xpf-B"
@@ -505,10 +609,22 @@ else
                 OTHER_ID="$A_ID"
                 SEED_REASON="recovery"
             elif [ -n "$A_ID" ]; then
-                log "WARNING: full NVRAM recovery wanted recorded front xpf-B, but xpf-B slot id is unavailable; falling back to xpf-A ($A_ID)"
-                SEED_SLOT="xpf-A"
-                SEED_ID="$A_ID"
-                SEED_REASON="fallback"
+                if [ -f "$ESP_ROOT/EFI/xpf-B/${SHIM_EFI}" ]; then
+                    # xpf-B IS staged on the ESP, so registration failed
+                    # transiently (#20484): leave xpf-A bootable for this
+                    # cycle without overwriting the durable xpf-B promotion
+                    # record so the next boot completes xpf-B recovery.
+                    log "WARNING: full NVRAM recovery wanted recorded front xpf-B (staged on ESP), but xpf-B registration failed transiently; leaving xpf-A ($A_ID) bootable without overwriting recorded xpf-B promotion"
+                    SEED_SLOT="xpf-A"
+                    SEED_ID="$A_ID"
+                    SEED_REASON="transient-fallback"
+                    PRESERVE_RECORDED=1
+                else
+                    log "WARNING: full NVRAM recovery wanted recorded front xpf-B, but xpf-B slot id is unavailable; falling back to xpf-A ($A_ID)"
+                    SEED_SLOT="xpf-A"
+                    SEED_ID="$A_ID"
+                    SEED_REASON="fallback"
+                fi
             else
                 log "WARNING: full NVRAM recovery wanted recorded front xpf-B, but neither xpf-B nor xpf-A slot id is available; leaving BootOrder unchanged"
             fi
@@ -519,10 +635,18 @@ else
                 OTHER_ID="$B_ID"
                 SEED_REASON="recovery"
             elif [ -n "$B_ID" ]; then
-                log "WARNING: full NVRAM recovery wanted recorded front xpf-A, but xpf-A slot id is unavailable; falling back to xpf-B ($B_ID)"
-                SEED_SLOT="xpf-B"
-                SEED_ID="$B_ID"
-                SEED_REASON="fallback"
+                if [ -f "$ESP_ROOT/EFI/xpf-A/${SHIM_EFI}" ]; then
+                    log "WARNING: full NVRAM recovery wanted recorded front xpf-A (staged on ESP), but xpf-A registration failed transiently; leaving xpf-B ($B_ID) bootable without overwriting recorded xpf-A promotion"
+                    SEED_SLOT="xpf-B"
+                    SEED_ID="$B_ID"
+                    SEED_REASON="transient-fallback"
+                    PRESERVE_RECORDED=1
+                else
+                    log "WARNING: full NVRAM recovery wanted recorded front xpf-A, but xpf-A slot id is unavailable; falling back to xpf-B ($B_ID)"
+                    SEED_SLOT="xpf-B"
+                    SEED_ID="$B_ID"
+                    SEED_REASON="fallback"
+                fi
             else
                 log "WARNING: full NVRAM recovery wanted recorded front xpf-A, but neither xpf-A nor xpf-B slot id is available; leaving BootOrder unchanged"
             fi
@@ -549,17 +673,17 @@ else
                 fi
                 if efibootmgr --quiet --bootorder "$NEW" 2>/dev/null; then
                     ORDER="$NEW"
-                    record_front "$SEED_ID" "$SEED_SLOT" "$ORDER"
+                    [ -z "$PRESERVE_RECORDED" ] && record_front "$SEED_ID" "$SEED_SLOT" "$ORDER"
                 else
                     log "WARNING: failed to seed BootOrder (non-fatal)"
                 fi
             else
                 if [ "$SEED_REASON" = "recovery" ]; then
-                    log "full NVRAM recovery: recorded front $SEED_SLOT ($SEED_ID) already leads BootOrder: $ORDER"
+                    log "full NVRAM recovery: restoring recorded front $SEED_SLOT ($SEED_ID) (already leads BootOrder: $ORDER)"
                 else
                     log "seeded slot $SEED_SLOT ($SEED_ID) already leads BootOrder: $ORDER"
                 fi
-                record_front "$SEED_ID" "$SEED_SLOT" "$ORDER"
+                [ -z "$PRESERVE_RECORDED" ] && record_front "$SEED_ID" "$SEED_SLOT" "$ORDER"
             fi
         fi
     fi
