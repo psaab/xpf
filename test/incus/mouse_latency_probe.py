@@ -218,10 +218,23 @@ async def _run_per_attempt_probe_coro(
                 if read_timeout <= 0:
                     raise asyncio.TimeoutError("attempt deadline expired before read")
                 read_started_ns = time.monotonic_ns()
-                data = await asyncio.wait_for(
-                    reader.readexactly(payload_bytes),
-                    timeout=read_timeout,
-                )
+                try:
+                    data = await asyncio.wait_for(
+                        reader.readexactly(payload_bytes),
+                        timeout=read_timeout,
+                    )
+                except asyncio.TimeoutError:
+                    # #20257: record censored echo-read wait separately from
+                    # completed read_us, floored at this phase's actual residual
+                    # `read_timeout` (not the full attempt timeout) so a long
+                    # client-side `drain_us` stall followed by a short residual
+                    # read timeout is never inflated above `drain_us`.
+                    elapsed_read_us = max(0, (time.monotonic_ns() - read_started_ns) // 1000)
+                    read_floor_us = int(round(max(0.0, read_timeout) * 1_000_000))
+                    bucket = _phase_bucket(phase_samples, "censored_read_us")
+                    if bucket is not None:
+                        bucket.append(max(elapsed_read_us, read_floor_us))
+                    raise
                 if data != payload:
                     error_counter[0] += 1
                     _record_censored_us(
@@ -355,10 +368,23 @@ async def _run_persistent_probe_coro(
                     raise asyncio.TimeoutError("attempt deadline expired before read")
                 assert reader is not None
                 read_started_ns = time.monotonic_ns()
-                data = await asyncio.wait_for(
-                    reader.readexactly(payload_bytes),
-                    timeout=read_timeout,
-                )
+                try:
+                    data = await asyncio.wait_for(
+                        reader.readexactly(payload_bytes),
+                        timeout=read_timeout,
+                    )
+                except asyncio.TimeoutError:
+                    # #20257: record censored echo-read wait separately from
+                    # completed read_us, floored at this phase's actual residual
+                    # `read_timeout` (not the full attempt timeout) so a long
+                    # client-side `drain_us` stall followed by a short residual
+                    # read timeout is never inflated above `drain_us`.
+                    elapsed_read_us = max(0, (time.monotonic_ns() - read_started_ns) // 1000)
+                    read_floor_us = int(round(max(0.0, read_timeout) * 1_000_000))
+                    bucket = _phase_bucket(phase_samples, "censored_read_us")
+                    if bucket is not None:
+                        bucket.append(max(elapsed_read_us, read_floor_us))
+                    raise
                 if data != payload:
                     error_counter[0] += 1
                     _record_censored_us(
@@ -579,6 +605,17 @@ def attribute_starvation(diag: dict) -> Optional[str]:
         phase: diag.get(phase_max_key(phase))
         for phase in ATTRIBUTION_PHASES
     }
+    censored_read_max = diag.get("max_censored_read_us")
+    if (
+        isinstance(censored_read_max, int)
+        and not isinstance(censored_read_max, bool)
+        and censored_read_max > 0
+    ):
+        existing_read = maxima.get(SERVER_SIDE_PHASE)
+        if isinstance(existing_read, int) and not isinstance(existing_read, bool):
+            maxima[SERVER_SIDE_PHASE] = max(existing_read, censored_read_max)
+        else:
+            maxima[SERVER_SIDE_PHASE] = censored_read_max
     present = {
         p: v for p, v in maxima.items()
         if isinstance(v, int) and not isinstance(v, bool)
@@ -626,6 +663,9 @@ def coroutine_diagnostic_record(
         record[phase_max_key(phase)] = (
             _max_or_none(phases.get(phase, [])) if has_completions else None
         )
+    record["max_censored_read_us"] = (
+        _max_or_none(phases.get("censored_read_us", [])) if has_completions else None
+    )
     return record
 
 
@@ -736,6 +776,7 @@ async def _run(args: argparse.Namespace) -> dict:
             "connect_us": [],
             "drain_us": [],
             "read_us": [],
+            "censored_read_us": [],
             "start_gap_us": [],
             "sleep_overshoot_us": [],
         }
