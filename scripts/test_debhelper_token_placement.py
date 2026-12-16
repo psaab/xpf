@@ -29,6 +29,7 @@ debian/xpf.postinst:48 and test_token_is_alone_on_its_line fails.
 
 from __future__ import annotations
 
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -37,15 +38,34 @@ _DEBIAN = Path(__file__).resolve().parents[1] / "debian"
 # Maintainer scripts debhelper post-processes. `.debhelper` files are
 # debhelper's own generated fragments, not sources — skip them.
 _SUFFIXES = (".postinst", ".preinst", ".postrm", ".prerm", ".config")
+# Maintainer scripts that rely on dh_installsystemd / debhelper autoscripts
+# (#20572: xpf.prerm carries the stop-on-remove hook).
+_REQUIRED_TOKEN_SCRIPTS = ("xpf.postinst", "xpf.preinst", "xpf.postrm", "xpf.prerm")
 
 
-def _maintainer_scripts() -> list[Path]:
+def _maintainer_scripts(debian_dir: Path = _DEBIAN) -> list[Path]:
     return sorted(
-        p for p in _DEBIAN.iterdir()
+        p for p in debian_dir.iterdir()
         if p.is_file()
         and p.suffix in _SUFFIXES
         and not p.name.endswith(".debhelper")
     )
+
+
+def _find_missing_required_tokens(
+    debian_dir: Path = _DEBIAN,
+    required: tuple[str, ...] = _REQUIRED_TOKEN_SCRIPTS,
+) -> list[str]:
+    problems: list[str] = []
+    for name in required:
+        path = debian_dir / name
+        if not path.is_file():
+            problems.append(f"{name} is missing under {debian_dir}")
+            continue
+        n = path.read_text(encoding="utf-8").count(_TOKEN)
+        if n != 1:
+            problems.append(f"{name} has {n} {_TOKEN} tokens, want 1")
+    return problems
 
 
 class DebhelperTokenPlacementTests(unittest.TestCase):
@@ -74,17 +94,32 @@ class DebhelperTokenPlacementTests(unittest.TestCase):
                     f"of the line as executable shell. Line: {line!r}")
 
     def test_token_present_where_required(self):
-        """postinst/postrm/preinst must still carry exactly one token.
+        """postinst/preinst/postrm/prerm must each carry exactly one token.
 
         Guards the inverse mistake: deleting the token to satisfy the
-        placement rule would silently drop the generated systemd handling.
+        placement rule would silently drop the generated systemd handling
+        (including the dh_installsystemd stop-on-remove hook in prerm).
         """
-        for name in ("xpf.postinst", "xpf.preinst", "xpf.postrm"):
-            path = _DEBIAN / name
-            if not path.is_file():
-                continue
-            n = path.read_text().count(_TOKEN)
-            self.assertEqual(n, 1, f"{name} has {n} {_TOKEN} tokens, want 1")
+        problems = _find_missing_required_tokens(_DEBIAN)
+        self.assertEqual(problems, [], "; ".join(problems))
+
+    def test_deleting_required_token_fails_guard(self):
+        """Counterfactual check (#20572): deleting any required token fails."""
+        for victim in _REQUIRED_TOKEN_SCRIPTS:
+            with tempfile.TemporaryDirectory(prefix="xpf-debhelper-20572.") as td:
+                tmp_debian = Path(td)
+                for name in _REQUIRED_TOKEN_SCRIPTS:
+                    text = (_DEBIAN / name).read_text(encoding="utf-8")
+                    if name == victim:
+                        text = text.replace(_TOKEN, "")
+                    (tmp_debian / name).write_text(text, encoding="utf-8")
+                problems = _find_missing_required_tokens(tmp_debian)
+                self.assertEqual(
+                    len(problems), 1,
+                    f"expected 1 failure when stripping {victim}, got {problems}",
+                )
+                self.assertIn(victim, problems[0])
+                self.assertIn("has 0 #DEBHELPER# tokens", problems[0])
 
 
 if __name__ == "__main__":
