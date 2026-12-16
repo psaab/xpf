@@ -563,7 +563,7 @@ to, and the REST API.
 
 The long-lived REST SSE routes `/api/v1/events/stream` and
 `/api/v1/logs/stream` re-run their full read authorization while connected.
-For example, committing `deny-commands "show log"` closes either feed on the
+For example, committing `deny-commands "show security log"` closes either feed on the
 next re-authorization check; opening the stream does not preserve an obsolete
 command-policy verdict.
 

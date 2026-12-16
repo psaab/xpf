@@ -69,7 +69,7 @@ var methodCanonicalCommand = map[string]string{
 	"GetNATSource":             "show security nat source pool",
 	"GetNATDestination":        "show security nat destination pool",
 	"GetScreen":                "show security screen statistics",
-	"GetEvents":                "show log",
+	"GetEvents":                "show security log",
 	"GetInterfaces":            "show interfaces",
 	"ShowInterfacesDetail":     "show interfaces detail",
 	"GetDHCPLeases":            "show dhcp leases",

@@ -51,7 +51,7 @@ system {
     login {
         class stream-view {
             permissions [ view ];
-            deny-commands "show log";
+            deny-commands "show security log";
         }
         user opsuser {
             class stream-view;
@@ -182,7 +182,7 @@ func TestAnAuthorizedSSEReadIsNotTerminated9051(t *testing.T) {
 
 // TestSSEReadIsTerminatedWhenShowLogIsDenied10829 covers the residual after
 // #9051 on both SSE routes. The before/after configs differ only by
-// `deny-commands "show log"`, so coarse permission stays unchanged.
+// `deny-commands "show security log"` (#20187), so coarse permission stays unchanged.
 func TestSSEReadIsTerminatedWhenShowLogIsDenied10829(t *testing.T) {
 	usePasswdFixture(t)
 	oldInterval := readReauthInterval9051
@@ -255,7 +255,7 @@ func TestSSEReadIsTerminatedWhenShowLogIsDenied10829(t *testing.T) {
 				t.Fatalf("committed fixture removed coarse view permission: %v", err)
 			}
 			if err := s.authorizeRESTCommand(r, cfg, p); err == nil ||
-				!strings.Contains(err.Error(), `denies "show log"`) {
+				!strings.Contains(err.Error(), `denies "show security log"`) {
 				t.Fatalf("committed fixture does not deny the stream's canonical command: %v", err)
 			}
 		})

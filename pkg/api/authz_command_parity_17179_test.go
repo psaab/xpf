@@ -112,33 +112,33 @@ func TestRESTGRPCArgFormParity17179(t *testing.T) {
 	cells := []cell{
 		{
 			name: "events protocol denied both", pattern: `^show security log protocol tcp$`,
-			route: "GET /api/v1/security/events", path: "/api/v1/security/events?protocol=tcp", restCmd: "show log",
+			route: "GET /api/v1/security/events", path: "/api/v1/security/events?protocol=tcp", restCmd: "show security log",
 			grpcForms: func(cfg *config.Config) ([]string, bool) {
-				return argforms.EventsForms(cfg, &pb.GetEventsRequest{Protocol: tcp}, "show log")
+				return argforms.EventsForms(cfg, &pb.GetEventsRequest{Protocol: tcp}, "show security log")
 			},
 			wantDeny: true,
 		},
 		{
 			name: "events protocol other allowed both", pattern: `^show security log protocol tcp$`,
-			route: "GET /api/v1/security/events", path: "/api/v1/security/events?protocol=udp", restCmd: "show log",
+			route: "GET /api/v1/security/events", path: "/api/v1/security/events?protocol=udp", restCmd: "show security log",
 			grpcForms: func(cfg *config.Config) ([]string, bool) {
-				return argforms.EventsForms(cfg, &pb.GetEventsRequest{Protocol: "udp"}, "show log")
+				return argforms.EventsForms(cfg, &pb.GetEventsRequest{Protocol: "udp"}, "show security log")
 			},
 			wantDeny: false,
 		},
 		{
 			name: "events zone denied both", pattern: `^show security log zone trust$`,
-			route: "GET /api/v1/security/events", path: "/api/v1/security/events?zone=" + uitoa(uint(trustID)), restCmd: "show log",
+			route: "GET /api/v1/security/events", path: "/api/v1/security/events?zone=" + uitoa(uint(trustID)), restCmd: "show security log",
 			grpcForms: func(cfg *config.Config) ([]string, bool) {
-				return argforms.EventsForms(cfg, &pb.GetEventsRequest{Zone: uint32(trustID), HasZone: true}, "show log")
+				return argforms.EventsForms(cfg, &pb.GetEventsRequest{Zone: uint32(trustID), HasZone: true}, "show security log")
 			},
 			wantDeny: true,
 		},
 		{
 			name: "events unfiltered allowed both", pattern: `^show security log zone trust$`,
-			route: "GET /api/v1/security/events", path: "/api/v1/security/events", restCmd: "show log",
+			route: "GET /api/v1/security/events", path: "/api/v1/security/events", restCmd: "show security log",
 			grpcForms: func(cfg *config.Config) ([]string, bool) {
-				return argforms.EventsForms(cfg, &pb.GetEventsRequest{}, "show log")
+				return argforms.EventsForms(cfg, &pb.GetEventsRequest{}, "show security log")
 			},
 			wantDeny: false,
 		},

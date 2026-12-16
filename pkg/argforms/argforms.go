@@ -130,11 +130,11 @@ func CanonicalFormsOf(canon []string) (base, full string, selectors []string, ch
 	return cmdtree.CanonicalForms(canon)
 }
 
-// EventsForms rebuilds `show security log …` from a GetEvents
-// request. GetEvents is charged as `show log`, but it reads the
-// security event buffer (server_show_events.go), whose on-box command
-// is `show security log [zone Z] [protocol P] [action A]`; judging the
-// bare `show log` missed every selector (#16378 fold).
+// EventsForms rebuilds `show security log …` from a GetEvents request (#16378,
+// #20187). Both unfiltered and filtered requests read the security event buffer
+// whose on-box command is `show security log [zone Z] [protocol P] [action A]`,
+// so even an empty filter is charged as `show security log` rather than the
+// daemon-log `show log` command.
 func EventsForms(cfg *config.Config, er *pb.GetEventsRequest, base string) ([]string, bool) {
 	full := "show security log"
 	if er.GetHasZone() && er.GetZone() == 0 {
@@ -154,9 +154,6 @@ func EventsForms(cfg *config.Config, er *pb.GetEventsRequest, base string) ([]st
 	}
 	if v := er.GetAction(); v != "" {
 		full += " action " + v
-	}
-	if full == "show security log" {
-		return ChargeForms(base), true
 	}
 	return CanonicalForms(full, base)
 }
