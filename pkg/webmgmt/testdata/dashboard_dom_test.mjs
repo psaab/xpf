@@ -342,4 +342,13 @@ function okJSON(data) {
   assert.equal(totalsMap['Omitted series'], '3');
 }
 
-console.log('ALL 10 WebUI DOM behavioral tests PASSED (#19765-#19770, #19772, #19773, #19775, #19776)');
+// #20360: Future-skewed rate timestamps must NOT pass isRateFresh as fresh
+{
+  const { ctx } = loadApp(async () => okJSON({}));
+  assert.equal(ctx.isRateFresh({ t: 1000 }, 1000, 1), true);
+  assert.equal(ctx.isRateFresh({ t: 997 }, 1000, 1), true);
+  assert.equal(ctx.isRateFresh({ t: 996 }, 1000, 1), false);
+  assert.equal(ctx.isRateFresh({ t: 1030 }, 1000, 1), false, 'future-skewed sample must not be treated as fresh');
+}
+
+console.log('ALL WebUI DOM behavioral tests PASSED (#19765-#19770, #19772, #19773, #19775, #19776, #20360)');

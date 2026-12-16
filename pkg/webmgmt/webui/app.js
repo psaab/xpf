@@ -113,8 +113,9 @@ function latest(ss) { return ss && ss.length ? ss[ss.length - 1] : null; }
 function isRateFresh(sample, asOf, stepSec) {
   if (!sample) return false;
   if (!asOf) return true;
+  const age = Number(asOf) - (Number(sample.t) || 0);
   const maxAge = Math.max(3, (Number(stepSec) || 1) * 2);
-  return (Number(asOf) - (Number(sample.t) || 0)) <= maxAge;
+  return age >= -maxAge && age <= maxAge;
 }
 
 function spark(ss) {

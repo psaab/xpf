@@ -59,7 +59,7 @@ func TestDashboardDOMBehavioralFixtures(t *testing.T) {
 	if err != nil {
 		t.Fatalf("missing committed DOM behavioral test %s: %v", scriptPath, err)
 	}
-	for _, issue := range []string{"#19765", "#19766", "#19767", "#19768", "#19769", "#19770", "#19772", "#19773", "#19775", "#19776"} {
+	for _, issue := range []string{"#19765", "#19766", "#19767", "#19768", "#19769", "#19770", "#19772", "#19773", "#19775", "#19776", "#20360"} {
 		if !strings.Contains(string(raw), issue) {
 			t.Errorf("%s missing behavioral test coverage for %s", scriptPath, issue)
 		}

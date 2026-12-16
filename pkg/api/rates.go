@@ -143,6 +143,20 @@ func (r *rateRing) push(s RateSample) {
 	r.start = (r.start + 1) % len(r.buf)
 }
 
+func (r *rateRing) shiftBack(delta int64) {
+	if r == nil || delta <= 0 || r.n == 0 {
+		return
+	}
+	for i := 0; i < r.n; i++ {
+		idx := (r.start + i) % len(r.buf)
+		if r.buf[idx].Time > delta {
+			r.buf[idx].Time -= delta
+		} else {
+			r.buf[idx].Time = 0
+		}
+	}
+}
+
 func (r *rateRing) last(n int) []RateSample {
 	return r.lastSince(n, 0, false)
 }
@@ -189,9 +203,27 @@ func newRateSeries() *rateSeries {
 
 func (se *rateSeries) add(s RateSample, dt float64) {
 	// Guard against backward NTP wall-clock steps creating non-monotonic 1s
-	// timestamps or duplicate/regressing 1m rollup buckets.
+	// timestamps or duplicate/regressing 1m rollup buckets without pinning a
+	// persistent future offset (#20360): rebase buffered timestamps back onto
+	// the new wall-clock epoch so s.Time keeps the real wall-clock timestamp
+	// and subsequent 1s ticks stay aligned with wall-clock cutoff and UI
+	// freshness checks.
 	if se.hasLastTime && s.Time <= se.lastTime {
-		s.Time = se.lastTime + 1
+		if s.Time > 0 {
+			stepBack := se.lastTime - s.Time + 1
+			se.seconds.shiftBack(stepBack)
+			se.minutes.shiftBack(stepBack)
+			se.lastTime = s.Time - 1
+			if se.accDt > 0 {
+				if se.lastTime > 0 {
+					se.accMinute = (se.lastTime - 1) / 60
+				} else {
+					se.accMinute = 0
+				}
+			}
+		} else {
+			s.Time = se.lastTime + 1
+		}
 	}
 	se.lastTime = s.Time
 	se.hasLastTime = true
