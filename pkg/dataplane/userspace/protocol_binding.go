@@ -48,6 +48,10 @@ type BindingStatus struct {
 	// throughput cliff) and on unbound slots. omitempty + Rust serde default
 	// keep cross-version wire safety.
 	HugepageBacked bool `json:"hugepage_backed,omitempty"`
+	// FlowWorkerMapTruncated reports whether this specific binding's flow
+	// export hit the per-binding cap so flow steering can scope degraded GC
+	// per interface instead of globally (#20058).
+	FlowWorkerMapTruncated bool `json:"flow_worker_map_truncated,omitempty"`
 	// UMEMFallbackBytesTotal is the process-wide UMEM bytes that fell back
 	// to standard pages. Identical on every bound row — take max, not sum.
 	UMEMFallbackBytesTotal   uint64 `json:"umem_fallback_bytes_total,omitempty"`

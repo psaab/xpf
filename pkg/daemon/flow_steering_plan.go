@@ -33,11 +33,13 @@ type plannedSteerMove struct {
 }
 
 type managedFlowRule struct {
-	ruleID      uint32
-	targetQueue uint32
-	steeredAt   time.Time
-	steeredSnap uint64
-	missedTicks int
+	ruleID             uint32
+	targetQueue        uint32
+	steeredAt          time.Time
+	lastActiveAt       time.Time
+	steeredSnap        uint64
+	missedTicks        int
+	truncatedIdleTicks int
 }
 
 func betterElephantObservation(cand, existing activeElephant, rule *managedFlowRule) bool {

@@ -57,6 +57,9 @@ const (
 	flowSteerMigrationGraceSnaps   = 3                       // survives first target appearance + first target delta
 	flowSteerMigrationGraceMaxWall = 3500 * time.Millisecond // wall-clock upper bound (~3.5s)
 	flowSteerMissedTicksGC         = 4                       // 4 distinct snapshots absent from FlowWorkerMap
+	flowSteerTruncatedIdleTicksGC  = 30                      // bounded idle/omitted snapshots under sustained truncation (#20058)
+	flowSteerTruncatedRuleTTL      = 30 * time.Second        // minimum elapsed idle wall time before truncated-mode GC (#20058)
+	flowSteerTruncatedBaselineTTL  = 2 * time.Minute         // prune stale omitted prevBytes entries under sustained truncation (#20058)
 	flowSteerMaxRulesPerIface      = 128
 	flowSteerMaxDeleteRetries      = 5
 	flowSteerProbeBackoffInit      = 2 * time.Second
@@ -180,6 +183,8 @@ type flowSteeringBalancer struct {
 	lastStatusMeasSeq     uint64
 	lastStatusObsSeq      uint64
 	statusSnapCount       uint64
+	truncatedSnapCount    uint64
+	truncatedActive       bool
 	managedRules          map[string]map[flowSteerTuple]*managedFlowRule
 	pendingDeletes        []pendingRuleDelete
 	ntupleOwned           map[string]bool
@@ -715,15 +720,24 @@ func (b *flowSteeringBalancer) computeTickPlan(
 		return nil, nil, 0, 0
 	}
 
-	// Build per-interface binding tables (queue_id -> worker_id) from status.Bindings.
+	// Build per-interface binding tables (queue_id -> worker_id) and per-interface
+	// truncation flags from status.Bindings (#20058).
 	bindingsByIface := make(map[string]map[uint32]uint32, len(supportedList))
 	ifaceSawAnyBinding := make(map[string]bool, len(supportedList))
+	ifaceTruncated := make(map[string]bool, len(supportedList))
+	anyPerBindingTrunc := false
 	for _, bind := range status.Bindings {
+		if bind.FlowWorkerMapTruncated {
+			anyPerBindingTrunc = true
+		}
 		phys, ok := resolveSteeringInterface(bind.Interface, supportedSet)
 		if !ok {
 			continue
 		}
 		ifaceSawAnyBinding[phys] = true
+		if bind.FlowWorkerMapTruncated {
+			ifaceTruncated[phys] = true
+		}
 		if !bind.Bound {
 			continue
 		}
@@ -733,6 +747,22 @@ func (b *flowSteeringBalancer) computeTickPlan(
 			bindingsByIface[phys] = qMap
 		}
 		qMap[bind.QueueID] = bind.WorkerID
+	}
+	if status.FlowWorkerMapTruncated && !anyPerBindingTrunc {
+		for _, iface := range supportedList {
+			ifaceTruncated[iface] = true
+		}
+	}
+	if status.FlowWorkerMapTruncated || anyPerBindingTrunc {
+		b.truncatedSnapCount++
+		if !b.truncatedActive {
+			b.truncatedActive = true
+			slog.Warn("flow-steering: FlowWorkerMap truncated; continuing planning on retained top flows with bounded GC",
+				"per_binding", anyPerBindingTrunc, "rows", len(status.FlowWorkerMap))
+		}
+	} else if b.truncatedActive {
+		b.truncatedActive = false
+		slog.Info("flow-steering: FlowWorkerMap truncation cleared", "truncated_snaps", b.truncatedSnapCount)
 	}
 
 	// Compute valid queues per interface and purge any managed rule targeting
@@ -759,17 +789,15 @@ func (b *flowSteeringBalancer) computeTickPlan(
 		}
 	}
 
-	// Guard truncated FlowWorkerMap: do NOT run GC, do NOT rebalance, and do
-	// NOT wipe b.prevBytes for omitted flows!
-	if status.FlowWorkerMapTruncated {
-		return deletesToRun, nil, planGen, curSnap
-	}
-
 	// Aggregate ObservedBytes per (iface, queueID, slot, tuple) across all
 	// forwarding rows first so co-parented VLAN / multi-VRF duplicate tuples on
-	// the same physical binding sum cleanly instead of colliding.
+	// the same physical binding sum cleanly instead of colliding. Even when
+	// FlowWorkerMap is truncated, the helper retains top-observed-bytes rows
+	// (the elephants), so we keep computing rates and planning moves (#20058).
 	aggBytes := make(map[flowSteerBaselineKey]uint64, len(status.FlowWorkerMap))
 	seenTuples := make(map[string]map[flowSteerTuple]struct{}, len(supportedList))
+	progressedTuples := make(map[string]map[flowSteerTuple]bool, len(supportedList))
+	hadPrevTuples := make(map[string]map[flowSteerTuple]bool, len(supportedList))
 
 	for _, row := range status.FlowWorkerMap {
 		// Skip cached deny/discard rows (not forwarded transit traffic).
@@ -808,9 +836,20 @@ func (b *flowSteeringBalancer) computeTickPlan(
 			at:    now,
 		}
 		prev, hadPrev := b.prevBytes[baseKey]
+		phys := baseKey.iface
+		if hadPrev {
+			if hadPrevTuples[phys] == nil {
+				hadPrevTuples[phys] = make(map[flowSteerTuple]bool)
+			}
+			hadPrevTuples[phys][baseKey.tuple] = true
+		}
 		if !hadPrev || totalBytes <= prev.bytes {
 			continue
 		}
+		if progressedTuples[phys] == nil {
+			progressedTuples[phys] = make(map[flowSteerTuple]bool)
+		}
+		progressedTuples[phys][baseKey.tuple] = true
 		dt := now.Sub(prev.at).Seconds()
 		if dt <= 0 {
 			continue
@@ -820,7 +859,6 @@ func (b *flowSteeringBalancer) computeTickPlan(
 			continue
 		}
 
-		phys := baseKey.iface
 		if observedRateByQueue[phys] == nil {
 			observedRateByQueue[phys] = make(map[uint32]map[flowSteerTuple]float64)
 		}
@@ -845,12 +883,29 @@ func (b *flowSteeringBalancer) computeTickPlan(
 			bestElephant[phys][baseKey.tuple] = cand
 		}
 	}
+	// Preserve omitted baselines on truncated interfaces so truncation never
+	// wipes rate history for omitted flows, while pruning stale omitted entries
+	// past flowSteerTruncatedBaselineTTL (#20058).
+	for k, v := range b.prevBytes {
+		if _, updated := nextPrevBytes[k]; updated {
+			continue
+		}
+		if ifaceTruncated[k.iface] && now.Sub(v.at) < flowSteerTruncatedBaselineTTL {
+			nextPrevBytes[k] = v
+		}
+	}
 	b.prevBytes = nextPrevBytes
 
 	var moveBatches []ifaceMoveBatch
 	for _, iface := range supportedList {
-		// Garbage-collect absent flows after flowSteerMissedTicksGC distinct snapshots.
-		deletesToRun = append(deletesToRun, b.collectGCRuleDeletesLocked(iface, seenTuples[iface])...)
+		// Garbage-collect absent flows (exact absence GC on complete interfaces;
+		// bounded idle/omitted expiry on truncated interfaces, #20058).
+		if ifaceTruncated[iface] {
+			deletesToRun = append(deletesToRun, b.collectTruncatedGCRuleDeletesLocked(
+				iface, seenTuples[iface], progressedTuples[iface], hadPrevTuples[iface], now)...)
+		} else {
+			deletesToRun = append(deletesToRun, b.collectGCRuleDeletesLocked(iface, seenTuples[iface], now)...)
+		}
 
 		// Prune expired ineffective-rule backoff entries.
 		if ineff := b.ineffectiveUntil[iface]; len(ineff) > 0 {
@@ -1140,6 +1195,7 @@ func (b *flowSteeringBalancer) collectInvalidQueueRuleDeletesLocked(
 func (b *flowSteeringBalancer) collectGCRuleDeletesLocked(
 	iface string,
 	seen map[flowSteerTuple]struct{},
+	now time.Time,
 ) []pendingRuleDelete {
 	rules := b.managedRules[iface]
 	if len(rules) == 0 {
@@ -1149,6 +1205,8 @@ func (b *flowSteeringBalancer) collectGCRuleDeletesLocked(
 	for tuple, rule := range rules {
 		if _, ok := seen[tuple]; ok {
 			rule.missedTicks = 0
+			rule.truncatedIdleTicks = 0
+			rule.lastActiveAt = now
 			continue
 		}
 		rule.missedTicks++
@@ -1156,7 +1214,60 @@ func (b *flowSteeringBalancer) collectGCRuleDeletesLocked(
 			toDelete = append(toDelete, tuple)
 		}
 	}
-	if len(toDelete) == 0 {
+	return b.removeManagedTuplesLocked(iface, toDelete)
+}
+
+// collectTruncatedGCRuleDeletesLocked performs safe, bounded reclamation while
+// an interface's FlowWorkerMap snapshot is truncated (#20058): short omissions
+// do not trigger immediate absence deletes, while rules whose flow has made no
+// forward byte progress for both flowSteerTruncatedIdleTicksGC snapshots and
+// flowSteerTruncatedRuleTTL wall time are reclaimed so slots never leak forever.
+func (b *flowSteeringBalancer) collectTruncatedGCRuleDeletesLocked(
+	iface string,
+	seen map[flowSteerTuple]struct{},
+	progressed map[flowSteerTuple]bool,
+	hadPrev map[flowSteerTuple]bool,
+	now time.Time,
+) []pendingRuleDelete {
+	rules := b.managedRules[iface]
+	if len(rules) == 0 {
+		return nil
+	}
+	var toDelete []flowSteerTuple
+	for tuple, rule := range rules {
+		if rule.lastActiveAt.IsZero() {
+			rule.lastActiveAt = rule.steeredAt
+			if rule.lastActiveAt.IsZero() {
+				rule.lastActiveAt = now
+			}
+		}
+		if progressed[tuple] {
+			rule.missedTicks = 0
+			rule.truncatedIdleTicks = 0
+			rule.lastActiveAt = now
+			continue
+		}
+		if _, ok := seen[tuple]; ok && !hadPrev[tuple] {
+			// First observation of this tuple since baseline reset; establish
+			// baseline before counting idle ticks.
+			rule.lastActiveAt = now
+			continue
+		}
+		rule.truncatedIdleTicks++
+		if rule.truncatedIdleTicks >= flowSteerTruncatedIdleTicksGC &&
+			now.Sub(rule.lastActiveAt) >= flowSteerTruncatedRuleTTL {
+			toDelete = append(toDelete, tuple)
+		}
+	}
+	return b.removeManagedTuplesLocked(iface, toDelete)
+}
+
+func (b *flowSteeringBalancer) removeManagedTuplesLocked(
+	iface string,
+	toDelete []flowSteerTuple,
+) []pendingRuleDelete {
+	rules := b.managedRules[iface]
+	if len(toDelete) == 0 || len(rules) == 0 {
 		return nil
 	}
 	sort.Slice(toDelete, func(i, j int) bool { return flowSteerTupleLess(toDelete[i], toDelete[j]) })
@@ -1580,11 +1691,12 @@ func (b *flowSteeringBalancer) commitInstalledRule(
 		return false
 	}
 	rules[mv.tuple] = &managedFlowRule{
-		ruleID:      ruleID,
-		targetQueue: mv.toQueue,
-		steeredAt:   now,
-		steeredSnap: snap,
-		missedTicks: 0,
+		ruleID:       ruleID,
+		targetQueue:  mv.toQueue,
+		steeredAt:    now,
+		lastActiveAt: now,
+		steeredSnap:  snap,
+		missedTicks:  0,
 	}
 	if b.installedFlowTypes[iface] == nil {
 		b.installedFlowTypes[iface] = make(map[string]bool)
