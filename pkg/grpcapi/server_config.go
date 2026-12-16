@@ -155,11 +155,23 @@ func (s *Server) ExitConfigure(ctx context.Context, _ *pb.ExitConfigureRequest) 
 	return &pb.ExitConfigureResponse{}, nil
 }
 
-func (s *Server) GetConfigModeStatus(_ context.Context, _ *pb.GetConfigModeStatusRequest) (*pb.GetConfigModeStatusResponse, error) {
+func (s *Server) GetConfigModeStatus(ctx context.Context, _ *pb.GetConfigModeStatusRequest) (*pb.GetConfigModeStatusResponse, error) {
+	sessionID := connSessionID(ctx)
+	// #20369: scope InConfigMode and Dirty to the caller's connection session
+	// (matching the console's InConfigModeForSession check) so a session whose
+	// lock was reclaimed by another entrant immediately sees InConfigMode=false
+	// and Dirty=false instead of mistaking the successor's session/candidate
+	// for its own. ConfirmPending remains global store state.
+	owned := s.store.InConfigModeForSession(sessionID)
 	st := s.store.ModeStatus()
+	if owned && !s.store.InConfigModeForSession(sessionID) {
+		owned = false
+	}
+	inConfigMode := st.InConfigMode && owned
+	dirty := inConfigMode && st.Dirty
 	return &pb.GetConfigModeStatusResponse{
-		InConfigMode:   st.InConfigMode,
-		Dirty:          st.Dirty,
+		InConfigMode:   inConfigMode,
+		Dirty:          dirty,
 		ConfirmPending: st.ConfirmPending,
 	}, nil
 }

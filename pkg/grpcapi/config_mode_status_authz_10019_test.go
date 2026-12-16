@@ -117,11 +117,23 @@ func TestViewTierServedConfigModeStatus_10019(t *testing.T) {
 			if resp == nil {
 				t.Fatal("GetConfigModeStatus returned a nil response")
 			}
-			if !resp.GetInConfigMode() {
-				t.Error("GetConfigModeStatus reports InConfigMode=false while a " +
-					"super-user session holds config mode — the served call did " +
-					"not return live facts")
+			// #20369: GetConfigModeStatus scopes InConfigMode/Dirty to the
+			// caller's own connection session; superClient owns the lock, so a
+			// separate view-tier connection must observe InConfigMode=false
+			// (not another session's lock).
+			if resp.GetInConfigMode() {
+				t.Error("GetConfigModeStatus reported InConfigMode=true to a " +
+					"non-owning view-tier connection (#20369)")
 			}
 		})
+	}
+
+	// Confirm the owning super-user connection still sees InConfigMode=true.
+	ownerResp, err := superClient.GetConfigModeStatus(callCtx(t), &pb.GetConfigModeStatusRequest{})
+	if err != nil {
+		t.Fatalf("owner GetConfigModeStatus: %v", err)
+	}
+	if !ownerResp.GetInConfigMode() {
+		t.Error("owner GetConfigModeStatus reported InConfigMode=false while holding config mode")
 	}
 }
