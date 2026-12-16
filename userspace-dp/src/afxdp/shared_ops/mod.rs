@@ -70,6 +70,8 @@ pub(crate) mod owner_rg_demote_race_20310_tests;
 #[cfg(test)]
 pub(crate) mod restamp_incarnation_fence_20309_tests;
 #[cfg(test)]
+pub(crate) mod side_table_incarnation_20311_tests;
+#[cfg(test)]
 pub(crate) mod restamp_wire_alias_19473_tests;
 #[cfg(test)]
 pub(crate) mod shared_session_wire_alias_19179_tests;

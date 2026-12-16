@@ -942,7 +942,11 @@ pub(super) fn run_session_hit_dpi_and_fwd_groups(
                     sessions.set_fwd_group_decision(&flow.forward_key, dec.0);
                     worker_ctx
                         .shared_sessions
-                        .set_fwd_group_decision(&flow.forward_key, dec.0);
+                        .set_fwd_group_decision_for_session(
+                            &flow.forward_key,
+                            resolved.session_id,
+                            dec.0,
+                        );
                 }
                 forwarding_groups_stage::ForwardingGroupRewalkOutcome::Resteered {
                     decision: dec,
@@ -990,7 +994,11 @@ pub(super) fn run_session_hit_dpi_and_fwd_groups(
                     sessions.set_fwd_group_decision(&flow.forward_key, dec.0);
                     worker_ctx
                         .shared_sessions
-                        .set_fwd_group_decision(&flow.forward_key, dec.0);
+                        .set_fwd_group_decision_for_session(
+                            &flow.forward_key,
+                            resolved.session_id,
+                            dec.0,
+                        );
                     sessions.update_decision_for_dpi_pbr(
                         &flow.forward_key,
                         new_res,
@@ -1019,7 +1027,11 @@ pub(super) fn run_session_hit_dpi_and_fwd_groups(
                     sessions.set_fwd_group_decision(&flow.forward_key, dec.0);
                     worker_ctx
                         .shared_sessions
-                        .set_fwd_group_decision(&flow.forward_key, dec.0);
+                        .set_fwd_group_decision_for_session(
+                            &flow.forward_key,
+                            resolved.session_id,
+                            dec.0,
+                        );
                     teardown_and_evict_dpi_or_fg_session(
                         sessions,
                         session_map,
@@ -1240,7 +1252,7 @@ pub(super) fn run_session_miss_dpi_and_fwd_groups(
                     sessions.set_fwd_group_decision(&flow.forward_key, dec.0);
                     worker_ctx
                         .shared_sessions
-                        .set_fwd_group_decision(&flow.forward_key, dec.0);
+                        .set_fwd_group_decision_for_session(&flow.forward_key, miss_sid, dec.0);
                 }
                 forwarding_groups_stage::ForwardingGroupRewalkOutcome::Resteered {
                     decision: dec,
@@ -1288,7 +1300,7 @@ pub(super) fn run_session_miss_dpi_and_fwd_groups(
                     sessions.set_fwd_group_decision(&flow.forward_key, dec.0);
                     worker_ctx
                         .shared_sessions
-                        .set_fwd_group_decision(&flow.forward_key, dec.0);
+                        .set_fwd_group_decision_for_session(&flow.forward_key, miss_sid, dec.0);
                     sessions.update_decision_for_dpi_pbr(
                         &flow.forward_key,
                         new_res,
@@ -1302,7 +1314,7 @@ pub(super) fn run_session_miss_dpi_and_fwd_groups(
                     sessions.set_fwd_group_decision(&flow.forward_key, dec.0);
                     worker_ctx
                         .shared_sessions
-                        .set_fwd_group_decision(&flow.forward_key, dec.0);
+                        .set_fwd_group_decision_for_session(&flow.forward_key, miss_sid, dec.0);
                     teardown_and_evict_dpi_or_fg_session(
                         sessions,
                         session_map,

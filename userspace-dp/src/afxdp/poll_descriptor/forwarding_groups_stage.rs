@@ -696,7 +696,7 @@ pub(in crate::afxdp) fn resolve_forwarding_group_for_hit(
         local_pin
     } else {
         shared_sessions
-            .map(|s| s.fwd_group_decision(resolved_key))
+            .map(|s| s.fwd_group_decision_for_session(resolved_key, resolved.aux.session_id))
             .unwrap_or(0)
     };
     let fg_dec = FwdDecision(raw_pin);
@@ -750,7 +750,7 @@ pub(in crate::afxdp) fn resolve_forwarding_group_for_hit(
             local_app
         } else {
             shared_sessions
-                .map(|s| s.synced_app_id(resolved_key))
+                .map(|s| s.synced_app_id_for_session(resolved_key, resolved.aux.session_id))
                 .unwrap_or(0)
         }
     };

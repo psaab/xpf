@@ -842,14 +842,16 @@ pub(in crate::afxdp) fn materialize_current_shared_under_permit(
         // session has no local pin yet, re-evaluate local forwarding-group
         // policy (preferring the peer's member when usable) so failover keeps
         // member egress and TX accounting intact without trusting peer IDs.
-        let synced_fg_dec = shared_sessions.fwd_group_decision(&replica_key);
+        let synced_fg_dec = shared_sessions
+            .fwd_group_decision_for_session(&replica_key, replica_session_id);
         if synced_fg_dec != 0 {
             sessions.set_fwd_group_decision(&replica_key, synced_fg_dec);
         } else if !replica_metadata.is_reverse
             && forwarding.forwarding_groups.is_configured()
             && replica_decision.resolution.disposition != ForwardingDisposition::LocalDelivery
         {
-            let synced_app_id = shared_sessions.synced_app_id(&replica_key);
+            let synced_app_id = shared_sessions
+                .synced_app_id_for_session(&replica_key, replica_session_id);
             let ingress_ifindex = if replica_metadata.ingress_ifindex > 0
                 && forwarding
                     .forwarding_groups
@@ -910,7 +912,11 @@ pub(in crate::afxdp) fn materialize_current_shared_under_permit(
                 ) && !out.decision.is_undecided()
                 {
                     sessions.set_fwd_group_decision(&replica_key, out.decision.0);
-                    shared_sessions.set_fwd_group_decision(&replica_key, out.decision.0);
+                    shared_sessions.set_fwd_group_decision_for_session(
+                        &replica_key,
+                        replica_session_id,
+                        out.decision.0,
+                    );
                 }
             }
         }

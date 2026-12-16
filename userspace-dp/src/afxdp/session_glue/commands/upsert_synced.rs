@@ -178,8 +178,9 @@ pub(in crate::afxdp::session_glue) fn handle_upsert_synced_with_shared(
     // #20176 (X09-F6): local forwarding-group pin and peer-synced L7 app_id
     // resolved from `shared_sessions` (HA import side-table) before worker install.
     let mut synced_fwd_group_decision = crate::forwarding_groups::FwdDecision::UNDECIDED;
+    let entry_session_id = entry.session_id;
     let synced_app_id = shared_sessions
-        .map(|s| s.synced_app_id(&key))
+        .map(|s| s.synced_app_id_for_session(&key, entry_session_id))
         .filter(|&id| id != 0)
         .unwrap_or_else(|| sessions.dpi_state_for(&key).0);
     if !entry.metadata.is_reverse {
@@ -673,7 +674,11 @@ pub(in crate::afxdp::session_glue) fn handle_upsert_synced_with_shared(
         if !synced_fwd_group_decision.is_undecided() {
             sessions.set_fwd_group_decision(&key, synced_fwd_group_decision.0);
             if let Some(shared) = shared_sessions {
-                shared.set_fwd_group_decision(&key, synced_fwd_group_decision.0);
+                shared.set_fwd_group_decision_for_session(
+                    &key,
+                    entry_session_id,
+                    synced_fwd_group_decision.0,
+                );
             }
         }
         // #15153 (B11-01): re-derive the PPTP association from the pair the

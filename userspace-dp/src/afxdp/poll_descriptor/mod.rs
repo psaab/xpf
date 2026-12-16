@@ -9047,10 +9047,6 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                                 &flow.forward_key,
                                                 session_fwd_group_decision.0,
                                             );
-                                            worker_ctx.shared_sessions.set_fwd_group_decision(
-                                                &flow.forward_key,
-                                                session_fwd_group_decision.0,
-                                            );
                                         }
                                     }
                                     if track_in_userspace && !forward_installed {
@@ -9299,6 +9295,20 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                                             &worker_ctx.shared_owner_rg_indexes,
                                             &forward_entry,
                                         );
+                                        // #20311: write the shared forwarding-group
+                                        // decision AFTER publishing the new row so
+                                        // in-place S1 -> S2 replacement eviction
+                                        // cannot wipe S2's own decision and the side
+                                        // entry is bound to `ct_session_id`.
+                                        if !session_fwd_group_decision.is_undecided() {
+                                            worker_ctx
+                                                .shared_sessions
+                                                .set_fwd_group_decision_for_session(
+                                                    &flow.forward_key,
+                                                    ct_session_id,
+                                                    session_fwd_group_decision.0,
+                                                );
+                                        }
                                         // #18792 Phase 2: no eager sibling `UpsertSynced`
                                         // fan-out for locally-originated forward installs —
                                         // sibling workers lazily materialize from

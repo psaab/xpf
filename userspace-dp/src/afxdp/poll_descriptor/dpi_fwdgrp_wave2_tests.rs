@@ -996,6 +996,45 @@ fn dpi_finalization_skips_local_delivery_and_preserves_icmp_type_19977() {
 /// #19978 (N09-F3): split-RSS reply worker B must adopt forward worker A's
 /// finalized SNI verdict from `ShardedSharedSessions` instead of independently
 /// judging a hostless ServerHello and tearing down the permitted flow.
+fn seed_shared_row_20311(
+    shared: &crate::afxdp::shared_ops::ShardedSharedSessions,
+    key: SessionKey,
+    decision: SessionDecision,
+    metadata: SessionMetadata,
+    origin: SessionOrigin,
+    session_id: u64,
+) {
+    shared.insert(
+        key.clone(),
+        SyncedSessionEntry {
+            key,
+            decision,
+            metadata,
+            source_nat_static: None,
+            leak_incarnation: 0,
+            origin,
+            protocol: PROTO_TCP,
+            tcp_flags: 0x18,
+            generation: 0,
+            session_id,
+            tcp_close_class: 0,
+            tcp_handshake_state: crate::session::TcpHandshakeState::Established.to_wire(),
+            rev_packets: 0,
+            fwd_packets: 1,
+            sibling_last_seen_ns: 0,
+            last_served_ns: 1_000,
+            pptp_call_ids: 0,
+            persistent_lease_hold: None,
+            created_ns: 1_000,
+            last_activity_ns: 1_000,
+            first_held_ns: 0,
+            expires_after_ns: 0,
+            seen_rg_epoch: 0,
+            materialized_workers: 0,
+        },
+    );
+}
+
 #[test]
 fn split_rss_worker_adopts_forward_dpi_verdict_19978() {
     let mut snap = crate::afxdp::test_fixtures::policy_deny_snapshot();
@@ -1049,6 +1088,8 @@ fn split_rss_worker_adopts_forward_dpi_verdict_19978() {
     };
     let fwd_meta = mk_basic_meta_w2(1, 2, 24, false);
     let rev_meta = mk_basic_meta_w2(2, 1, 12, true);
+    seed_shared_row_20311(&shared, fwd_key.clone(), fwd_dec, fwd_meta.clone(), SessionOrigin::ForwardFlow, 19978_01);
+    seed_shared_row_20311(&shared, rev_key.clone(), rev_dec, rev_meta.clone(), SessionOrigin::ReverseFlow, 19978_01);
 
     let mut worker_a = SessionTable::new();
     assert!(worker_a.install_with_protocol_with_origin(
@@ -3010,6 +3051,8 @@ fn split_rss_aba_guard_and_reverse_companion_publish_19978() {
         0x18,
     ));
     let sid_old: u64 = 9978_01;
+    seed_shared_row_20311(&shared, fwd_key.clone(), decision, fwd_meta.clone(), SessionOrigin::ForwardFlow, sid_old);
+    seed_shared_row_20311(&shared, rev_key.clone(), decision, mk_basic_meta_w2(2, 1, 12, true), SessionOrigin::ReverseFlow, sid_old);
     let ch = build_tls_client_hello_w2("allowed.example.com");
     let (ch_pkt, ch_meta) = build_ipv4_tcp_eth_w2(client, server, 52000, 443, 0x18, &ch);
     let flow = SessionFlow {

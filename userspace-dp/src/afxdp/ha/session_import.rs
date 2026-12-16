@@ -1121,7 +1121,10 @@ impl crate::afxdp::ha::SessionDomain {
     ) -> crate::afxdp::bpf_map::ConntrackPublishResult {
         let v4_fd = maps.conntrack_v4_fd.as_ref().map_or(-1, |fd| fd.fd);
         let v6_fd = maps.conntrack_v6_fd.as_ref().map_or(-1, |fd| fd.fd);
-        let app_id = self.sessions.synced.synced_app_id(&entry.key);
+        let app_id = self
+            .sessions
+            .synced
+            .synced_app_id_for_session(&entry.key, entry.session_id);
         crate::afxdp::bpf_map::publish_bpf_conntrack_entry_under_gate_with_source_nat(
             v4_fd,
             v6_fd,

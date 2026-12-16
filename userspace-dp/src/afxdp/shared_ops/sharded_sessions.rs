@@ -36,6 +36,19 @@ pub(crate) struct SyncedDpiState {
 
 const _: () = assert!(std::mem::size_of::<SyncedDpiState>() == 16);
 
+/// #20311: incarnation-scoped shared forwarding-group decision stored in the
+/// 64-way sharded `fwd_group_decisions` side-table so an in-place replacement
+/// or late stale-worker write can never leak a prior incarnation's pinned
+/// member onto a new session on the same 5-tuple (`session_id == 0` is the
+/// legacy/HA wildcard).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SyncedFwdGroupDecision {
+    pub(crate) session_id: u64,
+    pub(crate) decision: u16,
+}
+
+const _: () = assert!(std::mem::size_of::<SyncedFwdGroupDecision>() == 16);
+
 /// #18792: 64-way sharded primary shared-session table.
 pub(crate) struct ShardedSharedSessions {
     shards: crate::sharded::ShardedMap<
@@ -53,14 +66,15 @@ pub(crate) struct ShardedSharedSessions {
         Mutex<FastMap<SessionKey, SyncedDpiState>>,
         SHARED_SESSION_SHARDS,
     >,
-    /// #19645/#19648: 64-way sharded forwarding-group `FwdDecision` side-table
-    /// keyed by forward `SessionKey`. Touched ONLY on session miss install,
-    /// late-DPI re-walk, and cold-path sibling materialization / HA import —
-    /// NEVER on the established packet fast path. Automatically pruned on
-    /// remove/clear alongside `shards`.
+    /// #19645/#19648/#20311: 64-way sharded incarnation-scoped forwarding-group
+    /// `FwdDecision` side-table keyed by forward `SessionKey`. Touched ONLY on
+    /// session miss install, late-DPI re-walk, and cold-path sibling
+    /// materialization / HA import — NEVER on the established packet fast path.
+    /// Automatically pruned on remove/clear and incarnation-changing replacement
+    /// alongside `shards`.
     fwd_group_decisions: crate::sharded::ShardedMap<
         SessionKey,
-        Mutex<FastMap<SessionKey, u16>>,
+        Mutex<FastMap<SessionKey, SyncedFwdGroupDecision>>,
         SHARED_SESSION_SHARDS,
     >,
     len: crate::sharded::PaddedShard<AtomicUsize>,
@@ -122,11 +136,13 @@ impl ShardedSharedSessions {
         );
     }
 
-    /// #19978 / #20177: publish a locally finalized L7 DPI verdict (including
-    /// `FinalizedUnknown` with `app_id == 0` and optional CoS overrides) into
-    /// the shared side-table so split-RSS sibling workers adopt the forward
-    /// worker's verdict before inspecting reply traffic. `session_id` binds the
-    /// verdict to the exact session incarnation to prevent 5-tuple-reuse ABA.
+    /// #19978 / #20177 / #20311: publish a locally finalized L7 DPI verdict
+    /// (including `FinalizedUnknown` with `app_id == 0` and optional CoS
+    /// overrides) into the shared side-table so split-RSS sibling workers adopt
+    /// the forward worker's verdict before inspecting reply traffic.
+    /// `session_id` binds the verdict to the exact session incarnation; when
+    /// nonzero, acquires the primary row shard first (preserving shard -> side
+    /// lock order) and declines stale writes against a newer incarnation.
     #[inline]
     pub(crate) fn set_synced_dpi_verdict(
         &self,
@@ -136,6 +152,18 @@ impl ShardedSharedSessions {
         cos_queue_id: Option<u8>,
         dscp_rewrite: Option<u8>,
     ) {
+        let _row_guard = if session_id != 0 {
+            let shard = self.lock_shard_for(key);
+            if !shard
+                .get(key)
+                .is_some_and(|e| e.session_id == 0 || e.session_id == session_id)
+            {
+                return;
+            }
+            Some(shard)
+        } else {
+            None
+        };
         let mut guard = lock_shared_recover(self.synced_app_ids.shard_for(key).get());
         guard.insert(
             key.clone(),
@@ -158,11 +186,25 @@ impl ShardedSharedSessions {
     }
 
     /// #19583: look up any HA-synced L7 `app_id` for `key` (0 if absent).
-    /// Called only on cold-path worker materialization / BPF mirror publish.
+    /// Test-only wildcard wrapper; production callers use `synced_app_id_for_session`.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn synced_app_id(&self, key: &SessionKey) -> u16 {
         let guard = lock_shared_recover(self.synced_app_ids.shard_for(key).get());
         guard.get(key).map(|s| s.app_id).unwrap_or(0)
+    }
+
+    /// #20311: incarnation-scoped lookup of a synced L7 `app_id` for `key`.
+    /// Returns 0 when the stored verdict belongs to a different nonzero
+    /// `session_id`.
+    #[inline]
+    pub(crate) fn synced_app_id_for_session(&self, key: &SessionKey, session_id: u64) -> u16 {
+        let guard = lock_shared_recover(self.synced_app_ids.shard_for(key).get());
+        guard
+            .get(key)
+            .filter(|s| s.session_id == 0 || session_id == 0 || s.session_id == session_id)
+            .map(|s| s.app_id)
+            .unwrap_or(0)
     }
 
     /// #19583: remove any synced L7 `app_id` entry when `key` is removed.
@@ -172,25 +214,71 @@ impl ShardedSharedSessions {
         guard.remove(key);
     }
 
-    /// #19645/#19648: record or clear a forwarding-group `FwdDecision` for
-    /// `key` so sibling workers (split-RSS) and HA failover hydrate the
-    /// session's pinned member decision on materialization (cold path only).
+    /// #19645/#19648/#20311: record or clear an incarnation-scoped shared
+    /// forwarding-group `FwdDecision` for `(key, session_id)`. When `session_id`
+    /// is nonzero, acquires the primary row shard first (preserving shard ->
+    /// side lock order) and declines stale writes against a newer incarnation.
     #[inline]
-    pub(crate) fn set_fwd_group_decision(&self, key: &SessionKey, dec: u16) {
+    pub(crate) fn set_fwd_group_decision_for_session(
+        &self,
+        key: &SessionKey,
+        session_id: u64,
+        dec: u16,
+    ) {
+        let _row_guard = if session_id != 0 {
+            let shard = self.lock_shard_for(key);
+            if !shard
+                .get(key)
+                .is_some_and(|e| e.session_id == 0 || e.session_id == session_id)
+            {
+                return;
+            }
+            Some(shard)
+        } else {
+            None
+        };
         let mut guard = lock_shared_recover(self.fwd_group_decisions.shard_for(key).get());
         if dec == 0 {
             guard.remove(key);
         } else {
-            guard.insert(key.clone(), dec);
+            guard.insert(
+                key.clone(),
+                SyncedFwdGroupDecision {
+                    session_id,
+                    decision: dec,
+                },
+            );
         }
     }
 
-    /// #19645/#19648: look up any shared forwarding-group `FwdDecision` for
-    /// `key` (0 if absent). Called only on cold-path worker materialization.
+    /// #19645/#19648: test-only wildcard helper (session_id = 0); production
+    /// callers use `set_fwd_group_decision_for_session`.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn set_fwd_group_decision(&self, key: &SessionKey, dec: u16) {
+        self.set_fwd_group_decision_for_session(key, 0, dec);
+    }
+
+    /// #20311: incarnation-scoped lookup of a shared forwarding-group
+    /// `FwdDecision` for `(key, session_id)` (0 if absent or owned by a
+    /// different nonzero incarnation).
+    #[inline]
+    pub(crate) fn fwd_group_decision_for_session(&self, key: &SessionKey, session_id: u64) -> u16 {
+        let guard = lock_shared_recover(self.fwd_group_decisions.shard_for(key).get());
+        guard
+            .get(key)
+            .filter(|s| s.session_id == 0 || session_id == 0 || s.session_id == session_id)
+            .map(|s| s.decision)
+            .unwrap_or(0)
+    }
+
+    /// #19645/#19648: test-only wildcard lookup of any shared forwarding-group
+    /// `FwdDecision` for `key` (0 if absent); production callers use
+    /// `fwd_group_decision_for_session`.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn fwd_group_decision(&self, key: &SessionKey) -> u16 {
-        let guard = lock_shared_recover(self.fwd_group_decisions.shard_for(key).get());
-        guard.get(key).copied().unwrap_or(0)
+        self.fwd_group_decision_for_session(key, 0)
     }
 
     /// #19645/#19648: remove any shared forwarding-group `FwdDecision` when
@@ -267,9 +355,15 @@ impl ShardedSharedSessions {
         entry: SyncedSessionEntry,
     ) -> Option<SyncedSessionEntry> {
         let new_sid = entry.session_id;
-        let incumbent_replaced = shard
-            .get(&key)
-            .is_some_and(|p| p.session_id != new_sid);
+        // #19978 / #20311: evict stale DPI and forwarding-group side-table rows
+        // whenever an in-place insert replaces a prior incarnation (different
+        // session_id, or different NAT/direction identity on session_id == 0 HA
+        // imports).
+        let incumbent_replaced = shard.get(&key).is_some_and(|p| {
+            p.session_id != new_sid
+                || p.decision.nat != entry.decision.nat
+                || p.metadata.is_reverse != entry.metadata.is_reverse
+        });
         if incumbent_replaced {
             self.remove_synced_app_id(&key);
             self.remove_fwd_group_decision(&key);
