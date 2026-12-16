@@ -76,9 +76,9 @@ func TestDHCPServerInterfaceRefWarnings9407(t *testing.T) {
 			want: "interface reth9.0 names no configured interface",
 		},
 		{
-			name: "the consequence names Kea and the whole family (#15206)",
+			name: "all-phantom family reports render-belt drop and no valid interfaces remaining (#20561)",
 			body: "interface reth9.0;",
-			want: "Kea will be given a device name the kernel does not have; Kea refuses to load the rendered file, so every pool of the dhcp-local-server family stops serving, not just this segment",
+			want: "the render belt drops this unresolved interface from the rendered Kea config with a warning log; no valid interfaces remain in dhcp-local-server, so this segment and the family receive no leases",
 		},
 	}
 	for _, tc := range cases {
@@ -93,10 +93,61 @@ func TestDHCPServerInterfaceRefWarnings9407(t *testing.T) {
 			if len(got) == 0 {
 				t.Fatalf("no #15206 advisory; want one carrying %q", tc.want)
 			}
-			if joined := strings.Join(got, "\n"); !strings.Contains(joined, tc.want) {
+			joined := strings.Join(got, "\n")
+			if !strings.Contains(joined, tc.want) {
 				t.Fatalf("advisory %q does not carry %q", joined, tc.want)
 			}
+			if strings.Contains(joined, "Kea refuses to load the rendered file") {
+				t.Fatalf("advisory %q falsely claims whole-family Kea load failure despite render belt", joined)
+			}
 		})
+	}
+}
+
+// TestDHCPServerInterfaceRefWarningsMixedHealthyGroup_20561 verifies that
+// when a healthy group survives alongside a phantom interface in the same
+// family, the advisory reports that only the phantom segment gets no leases
+// while surviving groups keep serving, and never claims a whole-family outage.
+func TestDHCPServerInterfaceRefWarningsMixedHealthyGroup_20561(t *testing.T) {
+	text := keaIfaces9407 + `
+system {
+    services {
+        dhcp-local-server {
+            group healthy { interface reth1.0; }
+            group phantom { interface reth9.0; }
+        }
+    }
+}
+`
+	tree, perrs := NewParser(text).Parse()
+	if len(perrs) > 0 {
+		t.Fatalf("fixture must parse: %v", perrs)
+	}
+	cfg, err := CompileConfigLenient(tree)
+	if err != nil {
+		t.Fatalf("fixture must lenient-compile: %v", err)
+	}
+	var got []string
+	for _, w := range ValidateConfig(cfg) {
+		if strings.Contains(w, "#15206") {
+			got = append(got, w)
+		}
+	}
+	if len(got) != 1 {
+		t.Fatalf("expected 1 #15206 advisory, got %d: %v", len(got), got)
+	}
+	want := "the render belt drops this unresolved interface from the rendered Kea config with a warning log, so this segment gets no leases while surviving dhcp-local-server groups keep serving"
+	if !strings.Contains(got[0], want) {
+		t.Fatalf("advisory %q does not contain %q", got[0], want)
+	}
+	for _, forbidden := range []string{
+		"Kea will be given a device name",
+		"Kea refuses to load the rendered file",
+		"every pool of the dhcp-local-server family stops serving",
+	} {
+		if strings.Contains(got[0], forbidden) {
+			t.Fatalf("mixed-group advisory %q must not contain %q", got[0], forbidden)
+		}
 	}
 }
 
