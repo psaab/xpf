@@ -1101,16 +1101,24 @@ func (s *realKernelSystem) purgeCandidatePayload(candidateVersion string) error 
 	// POSSIBLY-INSTALLED and include the package, so a real purge is attempted
 	// and the sweep stays gated behind the confirmed-absent re-query below
 	// (#5428).
+	// #20485: share one overall deadline across pre-query, apt-get purge, and
+	// post-query so the entire pass stays strictly below xpf-kernel-promote's
+	// TimeoutStartSec=120.
+	purgeCtx, purgeCancel := context.WithTimeout(context.Background(), kernelAptPurgeTimeout)
+	defer purgeCancel()
 	var installed []string
 	for _, p := range candPkgs {
-		ok, qerr := s.pkgInstalled(p)
+		ok, qerr := s.pkgInstalledCtx(purgeCtx, p)
+		if purgeCtx.Err() != nil {
+			return fmt.Errorf("purge un-promoted candidate %s: dpkg-query budget exceeded: %w", candidateVersion, purgeCtx.Err())
+		}
 		if qerr != nil || ok {
 			installed = append(installed, p)
 		}
 	}
 	if len(installed) > 0 {
-		args := append([]string{"purge", "-y", "--allow-change-held-packages"}, installed...)
-		if err := s.aptGetCmd(args...); err != nil {
+		args := append([]string{"purge", "-y", "--allow-change-held-packages", "-o", "DPkg::Lock::Timeout=0"}, installed...)
+		if err := s.aptGetPurgeCmd(purgeCtx, args...); err != nil {
 			// The purge FAILED (dpkg lock, held-package refusal, a
 			// maintainer-script error, ...). dpkg still records these packages
 			// as installed. Deleting their /boot + /lib/modules payload now
@@ -1132,7 +1140,7 @@ func (s *realKernelSystem) purgeCandidatePayload(candidateVersion string) error 
 		// still-installed so the sweep is skipped (#5428).
 		var stillInstalled []string
 		for _, p := range installed {
-			ok, qerr := s.pkgInstalled(p)
+			ok, qerr := s.pkgInstalledCtx(purgeCtx, p)
 			if qerr != nil || ok {
 				stillInstalled = append(stillInstalled, p)
 			}
@@ -1189,7 +1197,7 @@ func dpkgStatusInstalled(status string) bool {
 // non-nil error so destructive callers fail SAFE as possibly-installed
 // (#5428).
 func dpkgStatusWord(pkg string) (string, error) {
-	out, err := captureCmd("dpkg-query", "-W", "-f=${db:Status-Status}", pkg)
+	out, err := captureCmdTimeout(kernelNVRAMTimeout, "dpkg-query", "-W", "-f=${db:Status-Status}", pkg)
 	if err != nil {
 		if dpkgQueryAbsent(err) {
 			return "", nil
