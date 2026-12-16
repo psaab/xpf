@@ -198,10 +198,12 @@ var managerMethodClasses = map[string]string{
 	"ArmCoverageSnapshot": "catG",
 	// #19110 F4: a read of the m.mu-protected generic-fallback record; it
 	// touches no registry map and needs no armed state.
-	"UnintendedGenericXDP": "catG",
-	"DetachDebt":           "catG",
-	"HostDivergence":       "catG",
-	"DetachTC":             "catG", // reads only the construction link map
+	"UnintendedGenericXDP":            "catG",
+	"DetachDebt":                      "catG",
+	"HostDivergence":                  "catG",
+	"CommitHostDivergenceConverged":   "catG",
+	"RecordPostCompileHostDivergence": "catG",
+	"DetachTC":                        "catG", // reads only the construction link map
 	// DetachXDP's single label is category G (its direct access is the
 	// construction link map) with the class-3-LIKE delegation target
 	// setXDPAttachedFlag: scoped lookups, cleanup always runs, NO gate.
@@ -257,8 +259,8 @@ func TestManager_PreArmMethodMatrix(t *testing.T) {
 			}
 		}
 	}
-	if len(inventory) != 145 {
-		t.Fatalf("exported *Manager method inventory = %d, want 145", len(inventory))
+	if len(inventory) != 147 {
+		t.Fatalf("exported *Manager method inventory = %d, want 147", len(inventory))
 	}
 	for name := range inventory {
 		if _, ok := managerMethodClasses[name]; !ok {

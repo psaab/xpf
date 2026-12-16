@@ -100,12 +100,14 @@ func (m *Manager) inheritHostDivergence(result *CompileResult) {
 	}
 }
 
-// clearHostDivergence records that an apply COMPLETED, so the host and the
-// dataplane agree again and the retained evidence must stop firing.
+// clearHostDivergence records that an apply COMPLETED (the dataplane helper
+// accepted the snapshot), so the host and the dataplane agree again and the
+// retained evidence must stop firing (#8285/#20461).
 //
-// Called only from the success tail of a compile. Clearing anywhere else — on
-// an abort, or at the head of an apply — would drop the fact while it is still
-// true, which is the defect this file exists to fix, inverted.
+// Called only from the accepted-snapshot boundary (CommitHostDivergenceConverged).
+// Clearing earlier — on an abort, at the head of an apply, or at the shim
+// compile tail before snapshot publication — would drop the fact while it is
+// still true.
 func (m *Manager) clearHostDivergence() {
 	if m == nil {
 		return
@@ -113,6 +115,28 @@ func (m *Manager) clearHostDivergence() {
 	m.hostDivergence.mu.Lock()
 	m.hostDivergence.actions = nil
 	m.hostDivergence.mu.Unlock()
+}
+
+// CommitHostDivergenceConverged clears retained host divergence once the
+// dataplane helper has accepted the full-build snapshot (#20461).
+func (m *Manager) CommitHostDivergenceConverged() {
+	m.clearHostDivergence()
+}
+
+// RecordPostCompileHostDivergence retains any host mutations performed by
+// result (merged with any previously retained divergence) when a post-shim
+// step fails before the helper accepts the snapshot — or when snapshot
+// publication is deferred — and annotates a non-nil err with the active host
+// mutation summary (#8285/#20461).
+func (m *Manager) RecordPostCompileHostDivergence(result *CompileResult, err error) error {
+	if m == nil {
+		return err
+	}
+	if result != nil {
+		m.inheritHostDivergence(result)
+		m.recordHostDivergence(result)
+	}
+	return annotateHostMutationOnAbort(result, err)
 }
 
 // debugHostDivergence reports the retained classes (test-only).

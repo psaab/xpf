@@ -180,13 +180,20 @@ func TestCompileUserspaceShimWiresHostDivergence8285(t *testing.T) {
 	}
 
 	// Non-vacuity FIRST: a missing call would make every ordering check below
-	// pass for free.
-	for _, name := range []string{"CompileConfig", "inheritHostDivergence", "clearHostDivergence", "abortAfterHostMutation"} {
+	// pass for free. #20461: clearHostDivergence must NOT run at the shim
+	// compile tail — clearing happens only once the helper accepts the
+	// snapshot via CommitHostDivergenceConverged.
+	for _, name := range []string{"CompileConfig", "inheritHostDivergence", "abortAfterHostMutation"} {
 		if _, ok := line[name]; !ok {
 			t.Fatalf("CompileUserspaceShim does not call %s — #8285's retained abort "+
 				"evidence is unwired, so a retry after an aborted apply reports a bare "+
 				"failure while the box is still diverged", name)
 		}
+	}
+	if clearLine, ok := line["clearHostDivergence"]; ok {
+		t.Fatalf("CompileUserspaceShim calls clearHostDivergence at line %d — "+
+			"clearing before helper snapshot acceptance drops divergence on later "+
+			"publish failures (#20461)", clearLine)
 	}
 	if line["inheritHostDivergence"] < line["CompileConfig"] {
 		t.Fatal("inheritHostDivergence runs BEFORE CompileConfig, so it stamps a result " +
@@ -196,10 +203,5 @@ func TestCompileUserspaceShimWiresHostDivergence8285(t *testing.T) {
 		t.Fatalf("inheritHostDivergence (line %d) runs AFTER the first abort site (line "+
 			"%d), so the aborts it exists for cannot see the retained divergence",
 			line["inheritHostDivergence"], line["abortAfterHostMutation"])
-	}
-	if line["clearHostDivergence"] < line["abortAfterHostMutation"] {
-		t.Fatalf("clearHostDivergence (line %d) runs before the abort sites (line %d) — "+
-			"it must be on the SUCCESS tail, or it drops the evidence while it is still "+
-			"true", line["clearHostDivergence"], line["abortAfterHostMutation"])
 	}
 }

@@ -388,10 +388,17 @@ func (m *Manager) Compile(cfg *config.Config) (*dataplane.CompileResult, error) 
 		result, err = m.bpfShim.CompileUserspaceShim(cfg, preflightSnapshot)
 	}
 	if err != nil {
+		m.mu.Lock()
+		m.hostDivergenceEpoch++
+		m.mu.Unlock()
 		return nil, err
 	}
 	if !snapshotPreflightDone {
-		return nil, fmt.Errorf("userspace: compiler did not run config snapshot preflight")
+		m.mu.Lock()
+		m.hostDivergenceEpoch++
+		err := m.recordPrePublishHostDivergence(result, fmt.Errorf("userspace: compiler did not run config snapshot preflight"))
+		m.mu.Unlock()
+		return nil, err
 	}
 	// #19110 F4: the attach pass just ran; recompute which RETH data members
 	// it left in unintended generic XDP mode (a takeover-readiness reason).
@@ -412,7 +419,11 @@ func (m *Manager) Compile(cfg *config.Config) (*dataplane.CompileResult, error) 
 		m.routeOverlaySnapshot(), m.feedSnapshotOverlay(), result.NATCounterIDs, schedulerFailClosed, m.rgPrimaryNow(),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("userspace: build config snapshot: %w", err)
+		m.mu.Lock()
+		m.hostDivergenceEpoch++
+		err = m.recordPrePublishHostDivergence(result, fmt.Errorf("userspace: build config snapshot: %w", err))
+		m.mu.Unlock()
+		return nil, err
 	}
 	m.reconcileNICJournalAfterCompile(snap)
 	stampCaptureAuthority(snap, epochProvider)
@@ -449,6 +460,7 @@ func (m *Manager) Compile(cfg *config.Config) (*dataplane.CompileResult, error) 
 	snap.clearZonesAuthorized = snap.ClearZones
 	snap.clearInterfacesAuthorized = snap.ClearInterfaces
 	snap.fullBuild = true
+	snap.hostDivergenceEpoch = m.hostDivergenceEpoch
 	m.mu.Unlock()
 	compiled, applyErr := m.applyCompiledSnapshot(cfg, result, snap, ucfg, caps)
 	// #15937 round-5: no stamp commit here. Acceptance accounting lives
@@ -472,6 +484,28 @@ func (m *Manager) Compile(cfg *config.Config) (*dataplane.CompileResult, error) 
 		m.reconcileConfiguredStaticKernelNeighbors(cfg, snap.Interfaces)
 	}
 	return compiled, applyErr
+}
+
+// recordPrePublishHostDivergence retains host-mutation evidence on bpfShim and
+// annotates err when a post-shim apply step fails before helper acceptance
+// (#20461).
+func (m *Manager) recordPrePublishHostDivergence(result *dataplane.CompileResult, err error) error {
+	if m == nil || m.bpfShim == nil {
+		return err
+	}
+	return m.bpfShim.RecordPostCompileHostDivergence(result, err)
+}
+
+// commitHostDivergenceIfCurrentLocked clears retained host divergence only when
+// a full-build snapshot at or newer than m.hostDivergenceEpoch converges on the
+// helper. Caller holds m.mu (#20461).
+func (m *Manager) commitHostDivergenceIfCurrentLocked(snap *ConfigSnapshot) {
+	if m == nil || m.bpfShim == nil || snap == nil || !snap.fullBuild {
+		return
+	}
+	if snap.hostDivergenceEpoch >= m.hostDivergenceEpoch {
+		m.bpfShim.CommitHostDivergenceConverged()
+	}
 }
 
 // applyCompiledSnapshot is everything Compile does after the XDP shim is
@@ -551,12 +585,32 @@ func (m *Manager) applyCompiledSnapshot(
 	snap *ConfigSnapshot,
 	ucfg config.UserspaceConfig,
 	caps UserspaceCapabilities,
-) (*dataplane.CompileResult, error) {
+) (compiled *dataplane.CompileResult, retErr error) {
 	if err := validateSnapshotL2FiltersRepresentable20535(snap); err != nil {
+		m.mu.Lock()
+		m.hostDivergenceEpoch++
+		err = m.recordPrePublishHostDivergence(result, err)
+		m.mu.Unlock()
 		return nil, err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	prevLastSnapshot := m.lastSnapshot
+	publishedToHelper := false
+	// Registered AFTER defer m.mu.Unlock() so LIFO runs while m.mu is still held (#20461).
+	defer func() {
+		if retErr != nil && !publishedToHelper {
+			if m.lastSnapshot == prevLastSnapshot {
+				m.hostDivergenceEpoch++
+			}
+			retErr = m.recordPrePublishHostDivergence(result, retErr)
+		} else if retErr == nil && result != nil && result.SnapshotPublishDeferred {
+			// XSK startup deferred apply_snapshot; keep host divergence
+			// retained (with m.hostDivergenceEpoch == snap.hostDivergenceEpoch)
+			// until a full-build convergence boundary lands it (#20461).
+			_ = m.recordPrePublishHostDivergence(result, nil)
+		}
+	}()
 	// #9684: snap was built outside m.mu, so a partial update can have run after
 	// it sampled its sections. Re-sample what that update may have moved, before
 	// anything below reads the snapshot.
@@ -814,6 +868,7 @@ func (m *Manager) applyCompiledSnapshot(
 	if err := m.publishPreparedSnapshotPrehashedLocked(&publishSnap, &status, samePlanRefresh, publishHash, publishHashOK); err != nil {
 		return result, err
 	}
+	publishedToHelper = true
 	// apply_snapshot succeeded, so the scheduler state carried by this full
 	// snapshot is now the state the helper enforces. Keep the applied/show cache
 	// behind every pre-publish failure and advance it only at this boundary.

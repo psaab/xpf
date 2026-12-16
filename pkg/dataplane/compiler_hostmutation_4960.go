@@ -60,6 +60,14 @@ func (r *CompileResult) markHostMutated(action string) {
 	r.hostMutations[action] = true
 }
 
+// MarkHostMutated records that a live host-state change was performed during
+// this compile. Exported alongside HostMutated so callers across the dataplane
+// boundary (such as pkg/dataplane/userspace) can participate in the #4960/#8285
+// divergence contract.
+func (r *CompileResult) MarkHostMutated(action string) {
+	r.markHostMutated(action)
+}
+
 // HostMutated reports whether this compile changed live host state.
 //
 // Exported because the decision to annotate an error belongs to the caller that

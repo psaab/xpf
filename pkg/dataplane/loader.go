@@ -386,9 +386,8 @@ func (m *Manager) CompileUserspaceShim(cfg *config.Config, beforeMutation ...fun
 	// shape here is unchanged, which keeps the #5275 canary's guarantee that the
 	// logged report is a LIVE proof rather than a stashed one.
 	m.ProveArmCoverage(result).LogArmCoverage("post-attach", m.nextApplyGeneration())
-
-	// #8285: ONLY the success tail may clear this (see hostdivergence_8285.go).
-	m.clearHostDivergence()
+	// #20461: do not clear host divergence here; CommitHostDivergenceConverged
+	// runs once the userspace helper accepts the full-build snapshot.
 	m.markVLANSubInterfaces(result)
 	m.lastCompile = result
 	m.recordApplyResult(ApplyResultFromCompileResult(result))

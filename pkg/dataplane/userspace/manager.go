@@ -834,6 +834,11 @@ type Manager struct {
 	// latch is set; generation inequality alone is not sufficient because FIB
 	// bumps advance lastSnapshot.Generation without publishing a full snapshot.
 	pendingFullSnapshotMetadata bool
+	// hostDivergenceEpoch (#20461) increments on every failed Compile (shim or
+	// post-shim pre-publish) under m.mu so a stale full-build snapshot landing
+	// asynchronously cannot clear host divergence recorded by a newer failed
+	// Compile.
+	hostDivergenceEpoch uint64
 	// appliedSnapshot is the config + generation the helper is currently
 	// enforcing, as tracked by successful full or retained-snapshot publishes
 	// and status-loop catch-up via markAppliedSnapshotLocked. It is NOT the

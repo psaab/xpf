@@ -401,6 +401,7 @@ func (m *Manager) requestApplySnapshotInternalLocked(snap *ConfigSnapshot, statu
 		// this point. Partials (fullBuild=false) never move it.
 		if snap.fullBuild {
 			m.commitExpectedPolicyCountFromLandedSnapshot(snap)
+			m.commitHostDivergenceIfCurrentLocked(snap)
 		}
 		return nil
 	}
@@ -426,6 +427,7 @@ func (m *Manager) requestApplySnapshotInternalLocked(snap *ConfigSnapshot, statu
 		m.recordSchedulerSnapshotAppliedLocked(snap)
 		if snap.fullBuild {
 			m.commitExpectedPolicyCountFromLandedSnapshot(snap)
+			m.commitHostDivergenceIfCurrentLocked(snap)
 		}
 	}
 	if isSnapshotContentConflict(err) && m.generation < snap.Generation {

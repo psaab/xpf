@@ -120,6 +120,7 @@ func (m *Manager) syncSnapshotLocked() error {
 		// the stamp follows its reported policy count even when the
 		// original Compile returned a tail error or lost its response.
 		m.reconcileExpectedPolicyCountFromStatusLocked()
+		m.commitHostDivergenceIfCurrentLocked(m.lastSnapshot)
 		if hashOK {
 			m.lastSnapshotHash = hash
 		}
@@ -289,6 +290,7 @@ func (m *Manager) syncSnapshotLocked() error {
 		// published state, so this is a successful convergence boundary for its
 		// scheduler metadata even though no control request is needed.
 		m.commitPolicySchedulerActiveStateFromSnapshotLocked(m.lastSnapshot)
+		m.commitHostDivergenceIfCurrentLocked(m.lastSnapshot)
 		m.notifyPolicySnapshotCommitterLocked(m.lastSnapshot.Generation)
 		m.replayPendingForwardingGroupsLocked()
 		return nil

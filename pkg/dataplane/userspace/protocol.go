@@ -1431,16 +1431,12 @@ type ConfigSnapshot struct {
 	// #19575: native userspace L2 bridge domains and stateless L2 filters.
 	BridgeDomains []BridgeDomainSnapshot `json:"bridge_domains,omitempty"`
 	L2Filters     []L2FilterSnapshot     `json:"l2_filters,omitempty"`
-	// fullBuild (#15937) marks a snapshot produced by the full builder in
-	// THIS Manager incarnation (set at the build site, re-affirmed by
-	// Manager.Compile). The send-site stamp arm exempts full builds —
-	// they are ground truth, already validated by the builder invariant —
-	// and enforces the stamp only on partial-publisher clones. Unexported:
-	// never on the wire, never in the content hash; a retained clone
-	// keeps it only while it still IS the last full build's struct, and
-	// partial publishers that rebuild policy sections re-derive content
-	// under the stamp instead. See snapshot_policy_invariant.go.
-	fullBuild bool
+	// fullBuild (#15937) marks a snapshot produced by the full builder in THIS
+	// Manager incarnation (re-affirmed by Manager.Compile). Unexported: never
+	// on the wire or in the content hash; partial publishers clear it via
+	// stripSingleUseCommitMetadata. See snapshot_policy_invariant.go.
+	fullBuild           bool
+	hostDivergenceEpoch uint64 // #20461: Compile epoch at build; guarded by Manager.mu
 	// clearPoliciesAuthorized / clearZonesAuthorized / clearInterfacesAuthorized
 	// (#19349): unexported build-origin provenance flags set ONLY by
 	// Manager.Compile on a full build when that section was legitimately empty
