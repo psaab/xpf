@@ -662,7 +662,14 @@ func buildInterfaceSnapshotsFrom(cfg *config.Config, liveXfrm map[string]bool) [
 				}
 			}
 			addresses = mergeInterfaceAddressSnapshots(addresses, buildConfiguredAddressSnapshots(unit.Addresses, unit.PrimaryAddressForFamily(false), unit.PrimaryAddressForFamily(true)))
-			if ifaceDisabled || unit.Disable {
+			// #19998: clear addresses only when the unit or its owning RETH is
+			// disabled cluster-wide. A node-local RETH member disable fails the
+			// RG to the healthy peer, so the peer-owned RETH unit must retain
+			// its configured addresses for bare-gateway and peer-owned connected
+			// prefix coverage while AdminDisabled keeps local RX fenced.
+			unitClusterDisabled := iface.Disable || unit.Disable ||
+				(iface.RedundantParent != "" && cfg.Interfaces.Interfaces[iface.RedundantParent] != nil && cfg.Interfaces.Interfaces[iface.RedundantParent].Disable)
+			if unitClusterDisabled {
 				addresses = nil
 			}
 			// #19424: a unit owning a dedicated tunnel netdev distinct from

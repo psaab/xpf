@@ -30,7 +30,15 @@ func connectedPrefixesForInterface(iface InterfaceSnapshot) ([]string, []string)
 	// #19308: management-VRF interfaces (fxp*/em*/fab*) live exclusively in
 	// kernel table 999 (vrf-mgmt) and must never emit connected routes or
 	// gatewayNetworks into default inet.0/inet6.0.
-	if iface.AdminDisabled || isManagementVRFInterface(iface) {
+	// #19998: a peer-owned RETH whose only disable is its node-local member
+	// (AdminDisabled && ConnectedRGPeerOwned && RedundancyGroup > 0) stays
+	// active on the peer node and must retain its connected prefixes for
+	// gatewayNetworks coverage in routes.go (never emitted as local connected
+	// routes because ConnectedRGPeerOwned continues after addGatewayNetworks).
+	if isManagementVRFInterface(iface) {
+		return nil, nil
+	}
+	if iface.AdminDisabled && !(iface.ConnectedRGPeerOwned && iface.RedundancyGroup > 0) {
 		return nil, nil
 	}
 	var v4 []string

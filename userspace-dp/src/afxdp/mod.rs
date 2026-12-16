@@ -960,6 +960,9 @@ mod tests_wcmp_survivor_pin_20103;
 #[path = "tests_qinq_disabled_fence_20315.rs"]
 mod tests_qinq_disabled_fence_20315;
 #[cfg(test)]
+#[path = "tests_reth_local_member_disable_19998.rs"]
+mod tests_reth_local_member_disable_19998;
+#[cfg(test)]
 #[path = "tests_demotion_window_fib_18637.rs"]
 mod tests_demotion_window_fib_18637;
 #[cfg(test)]

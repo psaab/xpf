@@ -996,6 +996,53 @@ pub(super) fn populate_interfaces(
                     .entry(iface.ifindex)
                     .or_default()
                     .insert(iface.zone.clone());
+                // #19998: retain peer-owned connected prefixes (and bare-gateway
+                // coverage in `connected_*_peer_owned`) while continuing to fence
+                // local delivery (`local_v4`/`local_v6`) and local RX.
+                if !is_management_vrf_interface(iface)
+                    && iface.routing_domain != crate::session::QUARANTINED_ROUTING_DOMAIN
+                {
+                    let tunnel_endpoint_id = state
+                        .tunnel_endpoint_by_ifindex
+                        .get(&iface.ifindex)
+                        .copied()
+                        .unwrap_or(0);
+                    let (connected_table_v4, connected_table_v6) =
+                        connected_route_tables(&iface.routing_instance);
+                    for addr in &iface.addresses {
+                        let net = addr.address.parse::<IpNet>().map_err(|_| {
+                            crate::policy::SnapshotIntegrityError::InterfaceAddressUnparseable {
+                                interface: iface.name.clone(),
+                                address: addr.address.clone(),
+                            }
+                        })?;
+                        match net {
+                            IpNet::V4(v4) => {
+                                let row = ConnectedRouteV4 {
+                                    prefix: PrefixV4::from_net(v4),
+                                    host: v4.addr(),
+                                    ifindex: iface.ifindex,
+                                    tunnel_endpoint_id,
+                                    table: connected_table_v4.clone(),
+                                };
+                                state.connected_v4_peer_owned.push(row.clone());
+                                state.connected_v4.push(row);
+                            }
+                            IpNet::V6(v6) => {
+                                let row = ConnectedRouteV6 {
+                                    prefix: PrefixV6::from_net(v6),
+                                    host: v6.addr(),
+                                    scope: addr.scope,
+                                    ifindex: iface.ifindex,
+                                    tunnel_endpoint_id,
+                                    table: connected_table_v6.clone(),
+                                };
+                                state.connected_v6_peer_owned.push(row.clone());
+                                state.connected_v6.push(row);
+                            }
+                        }
+                    }
+                }
             } else {
                 admin_disabled_link_down_ifindexes.insert(iface.ifindex);
             }
