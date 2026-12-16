@@ -102,10 +102,6 @@ fixture_probe_indices() {
     printf '0\n1\n'
 }
 
-fixture_probe_directions() {
-    printf 'lan-to-peer\npeer-to-lan\n'
-}
-
 # ---- r6 observer inventory -------------------------------------------------
 # The fixture already proves that nft diversion and NFQUEUE handles exist.
 # These observers keep the stronger claims separate:
@@ -1348,38 +1344,42 @@ PY
     expect "T12 has no local rebuild fallback when the manifest is missing" \
         "unknown" "$missing_sha"
     rm -rf "$manifest_fixture"
-    cell_verdict() {
-        local fence="$1" divert="$2" fixture="$3" sha="$4"
-        if [[ "$sha" != MATCH/both ]]; then
-            printf 'VOID\tenv-void\n'
-        elif [[ "$fixture" != 1 ]]; then
-            printf 'VOID\tenv-void\n'
-        else
-            # Static selftest inputs do not include packet/workload evidence.
-            printf 'VOID\tmeasurement-not-run\n'
-        fi
-    }
-    expect "missing SA is VOID" "VOID" "$(cell_verdict 1 1 0 MATCH/both | cut -f1)"
-    expect "missing divert is VOID" "VOID" "$(cell_verdict 1 0 0 MATCH/both | cut -f1)"
+    # #20594: drive real production G2 precondition/decision predicates,
+    # D11 arm validator/CLI builder, and 7-field row formatter instead of
+    # selftest-local stubs and literal comparisons.
+    pre_no_sa="$(t12_g2_precondition_reason 1 1 0 1 1 1 1 MATCH 1)"
+    expect "missing SA names fw0-live-XFRM-SA precondition (#20594)" "1" \
+        "$( [[ "$pre_no_sa" == missing-precondition:*fw0-live-XFRM-SA* ]] && echo 1 || echo 0 )"
+    pre_no_divert="$(t12_g2_precondition_reason 1 1 1 1 0 1 1 MATCH 1)"
+    expect "missing divert names xpf_ipsec_divert precondition (#20594)" "1" \
+        "$( [[ "$pre_no_divert" == missing-precondition:*xpf_ipsec_divert* ]] && echo 1 || echo 0 )"
+    expect "missing divert cell verdict is VOID with divert precondition (#20594)" \
+        "VOID	${pre_no_divert}" "$(t12_g2_divert_cell_decision 0 "$pre_no_divert")"
     expect "unattested binary is VOID" "0" "$(d11_exe_allowed MISMATCH)"
     expect "unavailable binary is VOID" "0" "$(d11_exe_allowed UNAVAILABLE)"
     expect "attested binary is allowed" "1" "$(d11_exe_allowed MATCH)"
-    expect "complete fixture awaits measurement" "VOID" "$(cell_verdict 1 1 1 MATCH/both | cut -f1)"
+    pre_complete="$(t12_g2_precondition_reason 1 1 1 1 1 1 1 MATCH 1)"
+    expect "complete fixture clears G2 precondition string (#20594)" "" "$pre_complete"
+    expect "complete fixture fence cell awaits exact pinhole measurement (#20594)" \
+        "VOID	measurement-incomplete:exact-armed-pinhole-set" "$(t12_g2_fence_cell_decision 1 "${pre_complete:-harness-void}")"
+    expect "complete fixture divert cell awaits exact provenance measurement (#20594)" \
+        "VOID	measurement-incomplete:exact-provenance-rule-set" "$(t12_g2_divert_cell_decision 1 "${pre_complete:-harness-void}")"
     d11_run_id="attest-0123456789abcdef0123456789abcdef"
     d11_permit_epoch=41
     d11_marker_hex=00112233445566778899aabbccddeeff
-    d11_action="userspace-attest:arm:${d11_run_id}:${d11_permit_epoch}:${d11_marker_hex}"
-    expect "D11 arm action has exact wire prefix" \
-        "userspace-attest:arm:" "${d11_action%%${d11_run_id}*}"
-    expect "D11 run id is attest plus 32 lowercase hex" "1" \
-        "$( [[ "$d11_run_id" =~ ^attest-[0-9a-f]{32}$ ]] && echo 1 || echo 0 )"
-    expect "D11 selector is exactly 16 bytes" "32" "${#d11_marker_hex}"
-    expect "D11 malformed run id is refused" "0" \
-        "$( [[ "attest-0123" =~ ^attest-[0-9a-f]{32}$ ]] && echo 1 || echo 0 )"
-    expect "D11 zero permit epoch is refused" "0" \
-        "$( [[ "$d11_permit_epoch" == 0 ]] && echo 1 || echo 0 )"
-    expect "D11 short selector is refused" "0" \
-        "$( [[ ${#d11_marker_hex} == 16 ]] && echo 1 || echo 0 )"
+    d11_cmd="$(d11_arm_cli_cmd "$d11_run_id" "$d11_permit_epoch" "$d11_marker_hex")"
+    expect "D11 arm validator accepts valid run_id, positive epoch, 32-hex marker (#20594)" "1" \
+        "$(d11_arm_params_valid "$d11_run_id" "$d11_permit_epoch" "$d11_marker_hex" && echo 1 || echo 0)"
+    expect "D11 arm CLI builder names selected run_id and permit_epoch (#20594)" "1" \
+        "$( [[ "$d11_cmd" == *"--d11-phase arm --d11-run-id ${d11_run_id} --d11-permit-epoch ${d11_permit_epoch} --d11-marker-hex ${d11_marker_hex}" ]] && echo 1 || echo 0 )"
+    expect "D11 arm validator refuses malformed run_id (#20594)" "0" \
+        "$(d11_arm_params_valid "attest-0123" "$d11_permit_epoch" "$d11_marker_hex" && echo 1 || echo 0)"
+    expect "D11 arm validator refuses zero permit epoch (#20594)" "0" \
+        "$(d11_arm_params_valid "$d11_run_id" 0 "$d11_marker_hex" && echo 1 || echo 0)"
+    expect "D11 arm validator refuses short 16-hex selector (#20594)" "0" \
+        "$(d11_arm_params_valid "$d11_run_id" "$d11_permit_epoch" "0011223344556677" && echo 1 || echo 0)"
+    expect "D11 arm CLI builder fails closed on invalid epoch (#20594)" "0" \
+        "$(d11_arm_cli_cmd "$d11_run_id" 0 "$d11_marker_hex" >/dev/null 2>&1 && echo 1 || echo 0)"
     marker_a="$(d11_new_marker_hex)"
     marker_b="$(d11_new_marker_hex)"
     expect "D11 marker is per-run 32 lowercase hex" "1" \
@@ -1397,16 +1397,13 @@ PY
     noarg_status=0
     env -u XPF_CLUSTER_LOCK_HELD "$0" >/dev/null 2>&1 || noarg_status=$?
     expect "no-arg live mode requires cluster lock" "2" "$noarg_status"
-    expect "D11 arm action names the selected run" "1" \
-        "$( [[ "$d11_action" == *":${d11_run_id}:"* ]] && echo 1 || echo 0 )"
-    expect "bad divert is VOID" "VOID" "$(cell_verdict 1 0 1 MATCH/both | cut -f1)"
-    cell_shape() {
-        local label="$1"
-        shift
-        if [[ "$#" == 7 ]]; then ok "$label"; else bad "$label (argc=$# want=7)"; fi
-    }
-    cell_shape "VRF cell has seven fields" vrf sec pred obs VOID reason metrics
-    cell_shape "G2 shape row has seven fields" g2 sec pred obs VOID reason metrics
+    row_tmp="$(mktemp)"
+    D11_ROWS_FILE="$row_tmp" d11_row d11_reattest_arm 'r6 §6.4' 'pred' 'obs' VOID 'env-void' 'cell_failed=1'
+    expect "d11_row production formatter writes 7 tab-separated fields (#20594)" "7" \
+        "$(awk -F'\t' 'NR==1 { print NF }' "$row_tmp")"
+    expect "t12_format_cell_row production formatter writes 7 tab-separated fields (#20594)" "7" \
+        "$(t12_format_cell_row t12_9506_vrf_refusal 'r6 §5.2.5a' 'pred' 'obs' VOID 'reason' 'metrics' | awk -F'\t' '{ print NF }')"
+    rm -f "$row_tmp"
     expect "single-node stN fixture is incomplete" "0" \
         "$(if both_nodes_present 1 0; then echo 1; else echo 0; fi)"
     expect "single-node SA fixture is incomplete" "0" \
@@ -1415,8 +1412,6 @@ PY
         "$(if both_nodes_present 1 1; then echo 1; else echo 0; fi)"
     expect "traffic probes cover even and odd tunnel owners" "0 1" \
         "$(fixture_probe_indices | paste -sd ' ' -)"
-    expect "traffic probes cover both decrypted directions" "lan-to-peer peer-to-lan" \
-        "$(fixture_probe_directions | paste -sd ' ' -)"
     parser_dir="$(mktemp -d)"
     cat >"$parser_dir/witness-check.py" <<'PY'
 import json, re, sys
@@ -2097,9 +2092,8 @@ for idx, line in enumerate(lines, 1):
         continue
     if "D11_CONTROL id=" in line:
         ctl_lines.append(idx)
-    if 'remote "$NODE0" "$arm_cmd0"' in line or '--d11-phase arm' in line:
-        if not arm_lines:
-            arm_lines.append(idx)
+    if 'remote "$NODE0" "$arm_cmd0"' in line:
+        arm_lines.append(idx)
     if 'pre_metrics0="$RUNTIME_METRICS_FILE"' in line:
         pre_lines.append(idx)
     if "D11_FLOW id=" in line:
@@ -2396,11 +2390,7 @@ run_fixture_measure() {
     return 0
 }
 
-d11_row() {
-    local gate="$1" section="$2" predicate="$3" observed="$4" verdict="$5" reason="$6" metrics="$7"
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-        "$gate" "$section" "$predicate" "$observed" "$verdict" "$reason" "$metrics" >>"$D11_ROWS_FILE"
-}
+# d11_row lives in test/incus/t12-g2-9506-helpers.sh (sourced at top of file).
 
 d11_metric_delta() {
     local before0="$1" after0="$2" before1="$3" after1="$4" run_id="$5" metric="$6" reason="${7:-}"
@@ -2484,14 +2474,14 @@ run_d11_reattest() {
     local status0_ready="$RUNTIME_STATUS_FILE" metrics0_ready="$RUNTIME_METRICS_FILE"
     local run0_ready="$RUNTIME_RUN_ID" gen0_ready="$RUNTIME_GENERATION" state0_ready="$RUNTIME_PERMIT_STATE" go_epoch0_ready="$RUNTIME_PERMIT_EPOCH"
     if [[ "$RUNTIME_S5_AVAILABLE" == 1 && "$RUNTIME_SOCKET_READY" == 1 &&
-          "$RUNTIME_PERMIT_OPEN" == 1 && "$epoch0" =~ ^[1-9][0-9]*$ ]]; then
+          "$RUNTIME_PERMIT_OPEN" == 1 ]] && d11_arm_params_valid "$D11_RUN_ID" "$epoch0" "$D11_MARKER_HEX"; then
         ready0=1
     fi
     observe_runtime "$NODE1" "$ARCHIVE_DIR" d11-fw1-ready
     local status1_ready="$RUNTIME_STATUS_FILE" metrics1_ready="$RUNTIME_METRICS_FILE"
     local run1_ready="$RUNTIME_RUN_ID" gen1_ready="$RUNTIME_GENERATION" state1_ready="$RUNTIME_PERMIT_STATE" go_epoch1_ready="$RUNTIME_PERMIT_EPOCH"
     if [[ "$RUNTIME_S5_AVAILABLE" == 1 && "$RUNTIME_SOCKET_READY" == 1 &&
-          "$RUNTIME_PERMIT_OPEN" == 1 && "$epoch1" =~ ^[1-9][0-9]*$ ]]; then
+          "$RUNTIME_PERMIT_OPEN" == 1 ]] && d11_arm_params_valid "$D11_RUN_ID" "$epoch1" "$D11_MARKER_HEX"; then
         ready1=1
     fi
     if expected_node0="$(d11_expected_node_id "$NODE0" 2>/dev/null)" &&
@@ -2556,9 +2546,11 @@ run_d11_reattest() {
     printf 'D11_CONTROL id=41102 direction=peer-to-lan inner=%s\n' "$d11_inner0" >>"$D11_TRAFFIC"
     fix9506_remote "$FIX9506_PEER_REF" "ping -c 1 -W 2 -e 41102 -s 32 -I $d11_inner0 $LAN_HOST_IP" >>"$D11_TRAFFIC" 2>&1 || :
 
-    if [[ "$epoch0" =~ ^[1-9][0-9]*$ && "$epoch1" =~ ^[1-9][0-9]*$ ]]; then
-        remote "$NODE0" "/usr/local/sbin/cli --d11-reattest --d11-phase arm --d11-run-id $D11_RUN_ID --d11-permit-epoch $epoch0 --d11-marker-hex $D11_MARKER_HEX" >"$D11_ARM0" 2>&1 && arm0=1
-        remote "$NODE1" "/usr/local/sbin/cli --d11-reattest --d11-phase arm --d11-run-id $D11_RUN_ID --d11-permit-epoch $epoch1 --d11-marker-hex $D11_MARKER_HEX" >"$D11_ARM1" 2>&1 && arm1=1
+    local arm_cmd0="" arm_cmd1=""
+    if arm_cmd0="$(d11_arm_cli_cmd "$D11_RUN_ID" "$epoch0" "$D11_MARKER_HEX")" &&
+       arm_cmd1="$(d11_arm_cli_cmd "$D11_RUN_ID" "$epoch1" "$D11_MARKER_HEX")"; then
+        remote "$NODE0" "$arm_cmd0" >"$D11_ARM0" 2>&1 && arm0=1
+        remote "$NODE1" "$arm_cmd1" >"$D11_ARM1" 2>&1 && arm1=1
     fi
     # Re-read both authorities after the arm RPC and snapshot pre_metrics right
     # before sending ONLY the four marked D11_FLOW probes.
@@ -3147,8 +3139,7 @@ emit_cell() {
     printf 'T12_G2_CELL gate=%s section=%s predicate=%s observed=%s verdict=%s reason=%s\n' \
         "$gate" "$section" "$predicate" "$observed" "$verdict" "${reason:---}"
     if [[ "$CELL_BUFFER_ONLY" == 1 ]]; then
-        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-            "$gate" "$section" "$predicate" "$observed" "$verdict" "$reason" "$metrics" >>"$CELL_ROWS_FILE"
+        t12_format_cell_row "$gate" "$section" "$predicate" "$observed" "$verdict" "$reason" "$metrics" >>"$CELL_ROWS_FILE"
         return 0
     fi
     CELL_COUNT=$((CELL_COUNT + 1))
@@ -3177,45 +3168,33 @@ emit_cell() {
 # If a required fixture/SAs is absent, every packet/overhead claim is a VOID,
 # with the exact missing inputs carried in the reason.  Fence-only shape is
 # still independently observable, but never promoted into a traffic claim.
-missing=""
-[[ "$has_st_fw0" == 1 ]] || missing="${missing:+$missing,}fw0-owned-stN"
-[[ "$has_st_fw1" == 1 ]] || missing="${missing:+$missing,}fw1-owned-stN"
-[[ "$has_sa_fw0" == 1 ]] || missing="${missing:+$missing,}fw0-live-XFRM-SA"
-[[ "$has_sa_fw1" == 1 ]] || missing="${missing:+$missing,}fw1-live-XFRM-SA"
-[[ "$has_divert" == 1 ]] || missing="${missing:+$missing,}xpf_ipsec_divert"
-[[ "$F0_READ" == 1 ]] || missing="${missing:+$missing,}fw0-nft-unavailable"
-[[ "$F1_READ" == 1 ]] || missing="${missing:+$missing,}fw1-nft-unavailable"
-[[ "$EXE_CHECK" == MATCH ]] || missing="${missing:+$missing,}exe-attestation-${EXE_CHECK}-requires-MATCH"
-[[ "$T12_FIXTURE_RESTORE_OK" == 1 ]] || missing="${missing:+$missing,}t12-fixture-restore-failed"
-if [[ -n "$missing" ]]; then
-    PREASON="missing-precondition:${missing} (r6 §5.1/§5.2 real-SA routed-inet fixture unavailable; unreadable ruleset observers are not treated as absence)"
-else
-    PREASON=""
-fi
+PREASON="$(t12_g2_precondition_reason "$has_st_fw0" "$has_st_fw1" "$has_sa_fw0" "$has_sa_fw1" "$has_divert" "$F0_READ" "$F1_READ" "$EXE_CHECK" "$T12_FIXTURE_RESTORE_OK")"
 LIVE_REASON="${PREASON:-harness-void}"
 if [[ "$D11_REATTEST" != 1 ]]; then
     # Ordinary T12/G2 measurement cells are intentionally bypassed in
     # reattestation mode. The D11 fixture and marker run have their own
     # bounded four-row ledger and must not be followed by fresh mutations.
 # r6 §5.2 cells.
+IFS=$'\t' read -r fence_verdict fence_reason <<<"$(t12_g2_fence_cell_decision "$has_fence" "$LIVE_REASON")"
 if [[ "$has_fence" == 1 ]]; then
     emit_cell t12_9506_fence_shape 'r6 §5.2.1' 'inet+bridge fence exact shape/policy DROP' \
-        "both nodes readable; structural fence observer=$T12_STATIC_FENCE; dynamic armed pinholes and prohibited-name absence were not parsed" VOID \
-        "measurement-incomplete:exact-armed-pinhole-set" \
+        "both nodes readable; structural fence observer=$T12_STATIC_FENCE; dynamic armed pinholes and prohibited-name absence were not parsed" "$fence_verdict" \
+        "$fence_reason" \
         "cell_failed=1 fence_chain_exact=0 fence_structural=$T12_STATIC_FENCE fence_both_nodes=1 pinholes_validated=0"
 else
     emit_cell t12_9506_fence_shape 'r6 §5.2.1' 'inet+bridge fence exact shape/policy DROP' \
-        'xpf_transit_barrier absent from observed ruleset or observer unavailable' VOID "$LIVE_REASON" \
+        'xpf_transit_barrier absent from observed ruleset or observer unavailable' "$fence_verdict" "$fence_reason" \
         "cell_failed=1 fence_chain_exact=0 fence_structural=$T12_STATIC_FENCE fence_both_nodes=0 pinholes_validated=0"
 fi
+IFS=$'\t' read -r divert_verdict divert_reason <<<"$(t12_g2_divert_cell_decision "$has_divert" "$LIVE_REASON")"
 if [[ "$has_divert" == 1 ]]; then
     emit_cell t12_9506_divert_order 'r6 §5.2.2-§5.2.3' 'divert chains at P_divert before filter fence; four provenance classes' \
-        "queue classes counted ($F0_IF/$F0_II/$F0_BF/$F0_BI); structural observer divert=$T12_STATIC_DIVERT order=$T12_STATIC_ORDER, but exact per-rule provenance/PF binds/same-priority-chain absence were not parsed" VOID \
-        "measurement-incomplete:exact-provenance-rule-set" \
+        "queue classes counted ($F0_IF/$F0_II/$F0_BF/$F0_BI); structural observer divert=$T12_STATIC_DIVERT order=$T12_STATIC_ORDER, but exact per-rule provenance/PF binds/same-priority-chain absence were not parsed" "$divert_verdict" \
+        "$divert_reason" \
         "cell_failed=1 divert_table=1 divert_structural=$T12_STATIC_DIVERT order_structural=$T12_STATIC_ORDER provenance_classes=0 priority_divert=-175 priority_fence=0"
 else
     emit_cell t12_9506_divert_order 'r6 §5.2.2-§5.2.3' 'divert chains at P_divert before filter fence; four provenance classes' \
-        'xpf_ipsec_divert absent from observed ruleset or observer unavailable' VOID "$LIVE_REASON" \
+        'xpf_ipsec_divert absent from observed ruleset or observer unavailable' "$divert_verdict" "$divert_reason" \
         "cell_failed=1 divert_table=0 divert_structural=$T12_STATIC_DIVERT order_structural=$T12_STATIC_ORDER provenance_classes=0 priority_divert=0 priority_fence=0"
 fi
 if [[ "$has_q0" == 1 && "$T12_TRAFFIC_PACKETS" -gt 0 ]]; then

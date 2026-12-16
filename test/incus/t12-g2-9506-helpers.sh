@@ -61,6 +61,74 @@ d11_sum_node_deltas() {
     printf '%s\n' "$((10#$d0 + 10#$d1))"
 }
 
+# #20594: production D11 arm-parameter validator and CLI command builder,
+# shared by run_d11_reattest and --selftest so selftest refusal cells execute
+# the exact production decision path instead of local literal comparisons.
+d11_arm_params_valid() {
+    local run_id="${1:-}" permit_epoch="${2:-}" marker_hex="${3:-}"
+    [[ "$run_id" =~ ^attest-[0-9a-f]{32}$ ]] || return 1
+    [[ "$permit_epoch" =~ ^[1-9][0-9]*$ ]] || return 1
+    [[ "$marker_hex" =~ ^[0-9a-f]{32}$ ]] || return 1
+    return 0
+}
+
+d11_arm_cli_cmd() {
+    local run_id="${1:-}" permit_epoch="${2:-}" marker_hex="${3:-}"
+    d11_arm_params_valid "$run_id" "$permit_epoch" "$marker_hex" || return 1
+    printf '/usr/local/sbin/cli --d11-reattest --d11-phase arm --d11-run-id %s --d11-permit-epoch %s --d11-marker-hex %s\n' \
+        "$run_id" "$permit_epoch" "$marker_hex"
+}
+
+# #20594: shared 7-field TSV row formatter used by both emit_cell and d11_row.
+t12_format_cell_row() {
+    local gate="$1" section="$2" predicate="$3" observed="$4" verdict="$5" reason="$6" metrics="$7"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$gate" "$section" "$predicate" "$observed" "$verdict" "$reason" "$metrics"
+}
+
+d11_row() {
+    t12_format_cell_row "$@" >>"$D11_ROWS_FILE"
+}
+
+# #20594: production G2 precondition and cell-reason evaluators shared by the
+# live G2 cell emitters and --selftest (replacing the selftest-only cell_verdict
+# stub).
+t12_g2_precondition_reason() {
+    local has_st_fw0="${1:-0}" has_st_fw1="${2:-0}" has_sa_fw0="${3:-0}" has_sa_fw1="${4:-0}"
+    local has_divert="${5:-0}" f0_read="${6:-0}" f1_read="${7:-0}" exe_check="${8:-}" restore_ok="${9:-0}"
+    local missing=""
+    [[ "$has_st_fw0" == 1 ]] || missing="${missing:+$missing,}fw0-owned-stN"
+    [[ "$has_st_fw1" == 1 ]] || missing="${missing:+$missing,}fw1-owned-stN"
+    [[ "$has_sa_fw0" == 1 ]] || missing="${missing:+$missing,}fw0-live-XFRM-SA"
+    [[ "$has_sa_fw1" == 1 ]] || missing="${missing:+$missing,}fw1-live-XFRM-SA"
+    [[ "$has_divert" == 1 ]] || missing="${missing:+$missing,}xpf_ipsec_divert"
+    [[ "$f0_read" == 1 ]] || missing="${missing:+$missing,}fw0-nft-unavailable"
+    [[ "$f1_read" == 1 ]] || missing="${missing:+$missing,}fw1-nft-unavailable"
+    [[ "$exe_check" == MATCH ]] || missing="${missing:+$missing,}exe-attestation-${exe_check}-requires-MATCH"
+    [[ "$restore_ok" == 1 ]] || missing="${missing:+$missing,}t12-fixture-restore-failed"
+    if [[ -n "$missing" ]]; then
+        printf 'missing-precondition:%s (r6 §5.1/§5.2 real-SA routed-inet fixture unavailable; unreadable ruleset observers are not treated as absence)\n' "$missing"
+    fi
+}
+
+t12_g2_fence_cell_decision() {
+    local has_fence="${1:-0}" live_reason="${2:-harness-void}"
+    if [[ "$has_fence" == 1 ]]; then
+        printf 'VOID\tmeasurement-incomplete:exact-armed-pinhole-set\n'
+    else
+        printf 'VOID\t%s\n' "$live_reason"
+    fi
+}
+
+t12_g2_divert_cell_decision() {
+    local has_divert="${1:-0}" live_reason="${2:-harness-void}"
+    if [[ "$has_divert" == 1 ]]; then
+        printf 'VOID\tmeasurement-incomplete:exact-provenance-rule-set\n'
+    else
+        printf 'VOID\t%s\n' "$live_reason"
+    fi
+}
+
 d11_join_fields() {
     # Join parser: ledger0 ledger1 run status0 status1 traffic expected0 expected1.
     # Single source for the live path and --selftest negatives. Prints:
