@@ -265,20 +265,38 @@ func resolveBGPSecretFiles(scope string, bgp *BGPConfig, fail func(error) error)
 // secretfile checks, validates it against validate (#10825 minimum length /
 // stored-verifier format), hashes plaintext into an $xpf-bcrypt$ verifier, and
 // zeroes the raw byte buffer before returning.
+//
+// #20336: reuse the cached $xpf-bcrypt$ verifier across repeated compiles
+// (including clustered local/peer views under Store.mu) whenever the file still
+// passes every secretfile security check and validation with identical content
+// digest. Any permission/ownership/symlink failure, validation failure, or
+// content rotation immediately invalidates the entry and re-hashes once.
 func loadAndHashAPIAuthSecretFile(what, path string, validate func(string) error) (string, error) {
 	rawBytes, err := secretfile.LoadBytesWithOptions(what, path, secretfile.Options{})
 	if err != nil {
+		sharedAPIAuthFileVerifierCache.delete(path)
 		return "", err
 	}
 	defer secretfile.ZeroBytes(rawBytes)
 	raw := string(rawBytes)
 	if err := validate(raw); err != nil {
+		sharedAPIAuthFileVerifierCache.delete(path)
 		return "", fmt.Errorf("%s %q: %w", what, path, err)
 	}
+	if isStoredAPIAuthSecret(raw) {
+		sharedAPIAuthFileVerifierCache.delete(path)
+		return raw, nil
+	}
+	digest := sharedAPIAuthFileVerifierCache.digest(path, rawBytes)
+	if cached, ok := sharedAPIAuthFileVerifierCache.lookup(path, digest); ok {
+		return cached, nil
+	}
+	apiAuthFileBcryptCount.Add(1)
 	hashed, err := HashAPIAuthSecret(raw)
 	if err != nil {
 		return "", fmt.Errorf("%s %q: hash secret: %w", what, path, err)
 	}
+	sharedAPIAuthFileVerifierCache.store(path, digest, hashed)
 	return hashed, nil
 }
 
