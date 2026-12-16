@@ -211,6 +211,7 @@ xpf-userspace-dp	afxdp::coordinator::wg_control::tests::poll_timeout_ms_clamps_a
 xpf-userspace-dp	afxdp::coordinator::wg_control::tests::populate_send_cmsg_encodes_pktinfo_and_tos_variants_19237
 xpf-userspace-dp	afxdp::coordinator::wg_control::tests::steered_port_uncovered_host_inbound_still_forwarded_10597
 xpf-userspace-dp	afxdp::coordinator::wg_control::tests::steered_port_uncovered_transit_is_dropped_not_written_10527
+xpf-userspace-dp	afxdp::coordinator::wg_control::tests::tailscale_socket_vrf_bind_is_fail_closed_20093
 xpf-userspace-dp	afxdp::coordinator::wg_control::tests::wg_apply_combine_sets_ipv4_ce_and_recomputes_checksum
 xpf-userspace-dp	afxdp::coordinator::wg_control::tests::wg_control_inbound_local_dst_filter_and_pinned_emit_19237
 xpf-userspace-dp	afxdp::coordinator::wg_control::tests::wg_control_loop_end_to_end_pins_configured_source_19237

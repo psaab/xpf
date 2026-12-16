@@ -1079,3 +1079,33 @@ fn decapped_ts0_packet_denied_by_global_security_policy_20261() {
         "global policy deny MUST deny decapsulated ts0 packet in real Rust pipeline (#20261)"
     );
 }
+
+#[test]
+fn tailscale_vrf_bind_device_unconditional_prefix_and_fail_closed_20093() {
+    use super::handshake::tailscale_vrf_bind_device;
+
+    assert_eq!(tailscale_vrf_bind_device(""), None);
+    assert_eq!(tailscale_vrf_bind_device("main"), None);
+    assert_eq!(tailscale_vrf_bind_device("default"), None);
+    assert_eq!(
+        tailscale_vrf_bind_device("blue").as_deref(),
+        Some("vrf-blue")
+    );
+    // Canonical unconditional prefix matching pkg/routing/vrf.go:VRFDeviceName (#16664/#20093).
+    assert_eq!(
+        tailscale_vrf_bind_device("vrf-cust").as_deref(),
+        Some("vrf-vrf-cust")
+    );
+
+    // Missing VRF netdev must fail closed (never bind unbound default-VRF sockets).
+    let missing = bind_tailscale_control_udp(0, None, None, "20093-missing-vrf");
+    assert!(
+        missing.sock4.is_none() && missing.sock6.is_none(),
+        "missing VRF device must leave both Tailscale control sockets unbound (#20093)"
+    );
+    let prefixed = bind_tailscale_control_udp(0, None, None, "vrf-cust");
+    assert!(
+        prefixed.sock4.is_none() && prefixed.sock6.is_none(),
+        "instance named vrf-cust must require vrf-vrf-cust and fail closed when absent (#20093)"
+    );
+}

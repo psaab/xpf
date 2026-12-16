@@ -2857,6 +2857,35 @@ fn wg_socket_vrf_bind_failure_is_not_swallowed_10196() {
     );
 }
 
+/// #20093: Tailscale twin of #10196 — a requested VRF device bind failure must
+/// return Err (ENODEV) and NEVER fall back to an unbound default-VRF socket,
+/// while a real device pins SO_BINDTODEVICE verbatim.
+#[test]
+fn tailscale_socket_vrf_bind_is_fail_closed_20093() {
+    let v4_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+    let err4 = bind_tailscale_reuseport_udp(v4_addr, Some("vrf-20093-does-not-exist"))
+        .expect_err("missing VRF device must fail Tailscale v4 control bind");
+    assert_eq!(
+        err4.raw_os_error(),
+        Some(libc::ENODEV),
+        "missing SO_BINDTODEVICE target must surface ENODEV on v4, got {err4}"
+    );
+    let v6_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
+    let err6 = bind_tailscale_reuseport_udp(v6_addr, Some("vrf-20093-does-not-exist"))
+        .expect_err("missing VRF device must fail Tailscale v6 control bind");
+    assert_eq!(
+        err6.raw_os_error(),
+        Some(libc::ENODEV),
+        "missing SO_BINDTODEVICE target must surface ENODEV on v6, got {err6}"
+    );
+    let sock = bind_tailscale_reuseport_udp(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        Some("lo"),
+    )
+    .expect("bind Tailscale control socket to loopback device");
+    assert_eq!(socket_bound_device_10196(&sock), "lo");
+}
+
 /// #10196: only IPv6 capability failures are eligible for the v4 fallback;
 /// EINVAL from device pinning or final bind remains fatal.
 #[test]

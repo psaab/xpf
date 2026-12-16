@@ -602,63 +602,90 @@ impl TailscaleControlSockets {
     }
 }
 
+/// #20093: map a Junos routing-instance name to its kernel VRF master device
+/// using the canonical unconditional `vrf-` prefix rule (`pkg/routing/vrf.go`:
+/// `VRFDeviceName`). An instance literally named `"vrf-cust"` resolves to
+/// `"vrf-vrf-cust"`, never `"vrf-cust"`. Empty / `"main"` / `"default"` map to
+/// `None` (default routing table).
+pub(super) fn tailscale_vrf_bind_device(routing_instance: &str) -> Option<String> {
+    if routing_instance.is_empty() || routing_instance == "main" || routing_instance == "default" {
+        None
+    } else {
+        Some(format!("vrf-{routing_instance}"))
+    }
+}
+
 /// Bind a non-blocking UDP socket with `SO_REUSEADDR` + `SO_REUSEPORT` (plus
-/// `IPV6_V6ONLY = 1` for IPv6 and best-effort `SO_BINDTODEVICE` when a VRF
-/// routing-instance is configured) via the shared `wg_control::sock` boundary.
-fn bind_reuseport_udp(addr: SocketAddr, vrf_dev: Option<&str>) -> Option<UdpSocket> {
-    crate::afxdp::coordinator::bind_tailscale_reuseport_udp(addr, vrf_dev).ok()
+/// `IPV6_V6ONLY = 1` for IPv6 and fail-closed `SO_BINDTODEVICE` when a VRF
+/// routing-instance is configured, `#20093`) via the shared `wg_control::sock`
+/// boundary.
+fn bind_reuseport_udp(addr: SocketAddr, vrf_dev: Option<&str>) -> std::io::Result<UdpSocket> {
+    crate::afxdp::coordinator::bind_tailscale_reuseport_udp(addr, vrf_dev)
+}
+
+fn bind_family_control_udp(
+    explicit: Option<IpAddr>,
+    unspecified: IpAddr,
+    listen_port: u16,
+    vrf_dev: Option<&str>,
+) -> Option<UdpSocket> {
+    let err = if let Some(ip) = explicit {
+        match bind_reuseport_udp(SocketAddr::new(ip, listen_port), vrf_dev) {
+            Ok(sock) => return Some(sock),
+            Err(err)
+                if vrf_dev.is_some()
+                    && matches!(err.raw_os_error(), Some(libc::ENODEV | libc::EPERM)) =>
+            {
+                err
+            }
+            Err(_) => match bind_reuseport_udp(SocketAddr::new(unspecified, listen_port), vrf_dev) {
+                Ok(sock) => return Some(sock),
+                Err(err) => err,
+            },
+        }
+    } else {
+        match bind_reuseport_udp(SocketAddr::new(unspecified, listen_port), vrf_dev) {
+            Ok(sock) => return Some(sock),
+            Err(err) => err,
+        }
+    };
+    eprintln!(
+        "tailscale-wg-ctrl: fail-closed UDP bind failed (addr={}, port={}, vrf={:?}): {}",
+        explicit.unwrap_or(unspecified),
+        listen_port,
+        vrf_dev,
+        err
+    );
+    None
 }
 
 /// Bind dual-stack IPv4 and IPv6 outer UDP control sockets on `listen_port` with
 /// `SO_REUSEADDR` + `SO_REUSEPORT` (NEVER silently falling back to `:0` when
-/// `listen_port > 0`, #19608/#19617/#19618). Each family binds independently
-/// (explicit address or wildcard) so pinning one family never disables the
-/// other (#20023).
+/// `listen_port > 0`, #19608/#19617/#19618, and NEVER silently dropping VRF
+/// binding into the default VRF on `ENODEV`/`EPERM`, #20093). Each family binds
+/// independently (explicit address or wildcard) so pinning one family never
+/// disables the other (#20023).
 pub(super) fn bind_tailscale_control_udp(
     listen_port: u16,
     transport_addr: Option<Ipv4Addr>,
     transport_addr6: Option<Ipv6Addr>,
     routing_instance: &str,
 ) -> TailscaleControlSockets {
-    let vrf_name = if routing_instance.is_empty()
-        || routing_instance == "main"
-        || routing_instance == "default"
-    {
-        None
-    } else if routing_instance.starts_with("vrf-") {
-        Some(routing_instance.to_string())
-    } else {
-        Some(format!("vrf-{routing_instance}"))
-    };
+    let vrf_name = tailscale_vrf_bind_device(routing_instance);
     let vrf_dev = vrf_name.as_deref();
 
-    let sock4 = if let Some(v4) = transport_addr {
-        bind_reuseport_udp(SocketAddr::new(IpAddr::V4(v4), listen_port), vrf_dev).or_else(|| {
-            bind_reuseport_udp(
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), listen_port),
-                vrf_dev,
-            )
-        })
-    } else {
-        bind_reuseport_udp(
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), listen_port),
-            vrf_dev,
-        )
-    };
-
-    let sock6 = if let Some(v6) = transport_addr6 {
-        bind_reuseport_udp(SocketAddr::new(IpAddr::V6(v6), listen_port), vrf_dev).or_else(|| {
-            bind_reuseport_udp(
-                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), listen_port),
-                vrf_dev,
-            )
-        })
-    } else {
-        bind_reuseport_udp(
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), listen_port),
-            vrf_dev,
-        )
-    };
+    let sock4 = bind_family_control_udp(
+        transport_addr.map(IpAddr::V4),
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        listen_port,
+        vrf_dev,
+    );
+    let sock6 = bind_family_control_udp(
+        transport_addr6.map(IpAddr::V6),
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        listen_port,
+        vrf_dev,
+    );
 
     TailscaleControlSockets { sock4, sock6 }
 }

@@ -419,31 +419,22 @@ fn bind_v6_inner(
     Ok(sock)
 }
 
-/// #19608/#19617/#19618: Bind a non-blocking Tailscale outer UDP control socket
-/// with `SO_REUSEADDR` + `SO_REUSEPORT` (and `IPV6_V6ONLY = 1` for IPv6 so
+/// #19608/#19617/#19618/#20093: Bind a non-blocking Tailscale outer UDP control
+/// socket with `SO_REUSEADDR` + `SO_REUSEPORT` (and `IPV6_V6ONLY = 1` for IPv6 so
 /// separate v4/v6 sockets share `listen_port` with Go's DISCO/STUN socket).
+/// A requested `bind_device` is fail-closed (mirroring `#10196` for WireGuard):
+/// `SO_BINDTODEVICE` errors (`ENODEV`, `EPERM`, etc.) return `Err` and never
+/// silently fall back to an unbound socket in the default VRF.
 pub(crate) fn bind_tailscale_reuseport_udp(
     addr: SocketAddr,
     bind_device: Option<&str>,
 ) -> io::Result<UdpSocket> {
-    let bind_once = |dev: Option<&str>| -> io::Result<UdpSocket> {
-        match addr {
-            SocketAddr::V4(v4) => bind_v4_inner(*v4.ip(), v4.port(), dev, true, true, false),
-            SocketAddr::V6(v6) => bind_v6_inner(*v6.ip(), v6.port(), dev, true, true, true, false)
-                .map_err(V6BindError::into_io_error),
+    match addr {
+        SocketAddr::V4(v4) => bind_v4_inner(*v4.ip(), v4.port(), bind_device, true, true, false),
+        SocketAddr::V6(v6) => {
+            bind_v6_inner(*v6.ip(), v6.port(), bind_device, true, true, true, false)
+                .map_err(V6BindError::into_io_error)
         }
-    };
-    match bind_once(bind_device) {
-        Ok(s) => Ok(s),
-        Err(err)
-            if bind_device.is_some()
-                && matches!(err.raw_os_error(), Some(libc::ENODEV | libc::EPERM)) =>
-        {
-            // Best-effort VRF binding in lab/unprivileged test namespaces without
-            // a kernel VRF netdev: retry without SO_BINDTODEVICE.
-            bind_once(None)
-        }
-        Err(err) => Err(err),
     }
 }
 
