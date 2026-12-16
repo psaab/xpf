@@ -393,6 +393,7 @@ pub(crate) fn handle_stream(
     // response write fails.
     let mut drained_delta_slots: Vec<u32> = Vec::new();
     let mut drained_delta_workers: Vec<u32> = Vec::new();
+    let mut drained_nat_logs: Vec<(String, crate::nat::NatLogEvent)> = Vec::new();
 
     // #7209: THE VERBS SERVED WITHOUT `state.lock()`.
     //
@@ -970,9 +971,12 @@ pub(crate) fn handle_stream(
                 request.pba_sync_snapshot_end,
                 &mut response,
             ),
-            "nat_log_drain" => {
-                cgnat::nat_log_drain(&mut guard, request.nat_log_drain_max, &mut response)
-            }
+            "nat_log_drain" => cgnat::nat_log_drain(
+                &mut guard,
+                request.nat_log_drain_max,
+                &mut response,
+                &mut drained_nat_logs,
+            ),
             "nat_log_interim" => cgnat::nat_log_interim(
                 &mut guard,
                 request.nat_log_interim_cursor,
@@ -1151,7 +1155,8 @@ pub(crate) fn handle_stream(
         let arm_loss = !response.session_deltas.is_empty()
             && (!drained_delta_slots.is_empty() || !drained_delta_workers.is_empty());
         let cancel_paged_export = response.session_export_more && response.session_export_seq != 0;
-        if arm_loss || cancel_paged_export {
+        let requeue_nat_logs = !drained_nat_logs.is_empty();
+        if arm_loss || cancel_paged_export || requeue_nat_logs {
             let guard = lock_server_state_recover(&state);
             if !guard.quarantined_after_panic {
                 if arm_loss {
@@ -1168,6 +1173,12 @@ pub(crate) fn handle_stream(
                     guard
                         .afxdp
                         .abandon_owner_rg_export_by_sequence(response.session_export_seq);
+                }
+                if requeue_nat_logs {
+                    // #20109: preserve drained RFC 8158 attribution records on
+                    // response encode/write/flush failure so a timed-out or
+                    // closed client never causes silent attribution loss.
+                    guard.afxdp.requeue_nat_logs(drained_nat_logs);
                 }
             }
         }

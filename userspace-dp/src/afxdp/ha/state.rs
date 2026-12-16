@@ -283,6 +283,7 @@ impl crate::afxdp::Coordinator {
                 .all(|group| group.is_forwarding_active(now_secs))
         {
             self.promote_imported_persistent_nat_leases();
+            self.promote_imported_pba_leases();
         }
         // #2120: the activated rg_epochs bump (and the node-level
         // rg_epochs[0] edge) moved to update_ha_state BEFORE

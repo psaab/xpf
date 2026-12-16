@@ -955,3 +955,114 @@ fn nat_audit_reports_consistent_for_address_only_no_translation_pool_19843() {
     assert_eq!(report.allocated_ports, 0);
     assert!(report.violations.is_empty());
 }
+
+#[test]
+fn nat_ha_rg_activation_promotes_imported_pba_leases_only_when_all_rgs_active_20016() {
+    let mut coord = Coordinator::new();
+    let snap = SourceNATRuleSnapshot {
+        rule_set: "rs-pba".into(),
+        name: "r-pba".into(),
+        from_zone: "trust".into(),
+        to_zone: "untrust".into(),
+        pool_name: "pba-pool".into(),
+        pool_addresses: vec!["203.0.113.10/32".into()],
+        port_low: 10000,
+        port_high: 10255,
+        pba_block_size: 64,
+        pba_max_blocks_per_host: 2,
+        pba_block_hold_down_secs: 60,
+        ..Default::default()
+    };
+    coord.forwarding.source_nat_rules = parse_source_nat_rules(&[snap]);
+
+    let now_ns = monotonic_nanos();
+    let imported = (
+        "pba-pool".to_string(),
+        PbaBlockSyncRecord {
+            subscriber_ip: IpAddr::V4(Ipv4Addr::new(100, 64, 0, 10)),
+            routing_scope: 0,
+            external_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
+            port_low: 10000,
+            port_high: 10063,
+            generation: 5,
+            remaining_active_ns: 0,
+            remaining_hold_down_ns: 0,
+            state: 1,
+        },
+    );
+    assert_eq!(
+        coord
+            .import_pba_leases_at(&[imported], false, false, now_ns)
+            .unwrap(),
+        1
+    );
+    assert!(
+        coord.export_pba_leases_paged(0, 100).0.is_empty(),
+        "imported lease must stay non-authoritative while standby"
+    );
+
+    // Seed two inactive RGs.
+    coord
+        .update_ha_state(&[
+            crate::HAGroupStatus {
+                rg_id: 1,
+                active: false,
+                ..Default::default()
+            },
+            crate::HAGroupStatus {
+                rg_id: 2,
+                active: false,
+                ..Default::default()
+            },
+        ])
+        .unwrap();
+
+    // Partial activation (only RG1 active): must NOT promote node-wide imported leases.
+    let now_secs = monotonic_nanos() / 1_000_000_000;
+    coord
+        .update_ha_state(&[
+            crate::HAGroupStatus {
+                rg_id: 1,
+                active: true,
+                watchdog_timestamp: now_secs + 60,
+                ..Default::default()
+            },
+            crate::HAGroupStatus {
+                rg_id: 2,
+                active: false,
+                ..Default::default()
+            },
+        ])
+        .unwrap();
+    assert!(
+        coord.export_pba_leases_paged(0, 100).0.is_empty(),
+        "partial RG activation must not promote node-wide imported PBA leases"
+    );
+
+    // Full activation (all RGs active): MUST promote imported PBA leases so they re-export.
+    coord
+        .update_ha_state(&[
+            crate::HAGroupStatus {
+                rg_id: 1,
+                active: true,
+                watchdog_timestamp: now_secs + 60,
+                ..Default::default()
+            },
+            crate::HAGroupStatus {
+                rg_id: 2,
+                active: true,
+                watchdog_timestamp: now_secs + 60,
+                ..Default::default()
+            },
+        ])
+        .unwrap();
+    let (exported, _, _) = coord.export_pba_leases_paged(0, 100);
+    assert_eq!(
+        exported.len(),
+        1,
+        "full RG activation must promote imported PBA leases for re-export"
+    );
+    assert_eq!(exported[0].0, "pba-pool");
+    assert_eq!(exported[0].1.generation, 5);
+    assert_eq!(exported[0].1.port_low, 10000);
+}

@@ -382,6 +382,57 @@ impl Coordinator {
         Ok(imported)
     }
 
+    /// #20016: promote all HA-imported PBA block leases to locally authoritative
+    /// on full RG activation so subsequent exports replicate inherited ACTIVE
+    /// and HOLD_DOWN blocks back to a returning peer.
+    pub(crate) fn promote_imported_pba_leases(&self) -> u64 {
+        let mut seen = HashSet::new();
+        let mut promoted = 0u64;
+        for rule in &self.forwarding.source_nat_rules {
+            if !is_cgnat_pool_rule(rule) || !rule.pool_allocator.is_pba_enabled() {
+                continue;
+            }
+            if !seen.insert(rule.pool_allocator.debug_shared_identity()) {
+                continue;
+            }
+            promoted += rule.pool_allocator.promote_imported_pba_leases();
+        }
+        promoted
+    }
+
+    /// #20109: re-queue an undelivered `nat_log_drain` batch back to the front
+    /// of each contributing pool's `NatLogRing` on control-response write error.
+    /// Logs a warning for any record that could not be re-queued (e.g. removed
+    /// pool or full shard).
+    pub(crate) fn requeue_nat_logs(&self, batch: Vec<(String, NatLogEvent)>) -> usize {
+        if batch.is_empty() {
+            return 0;
+        }
+        let mut by_pool: HashMap<&str, &crate::nat::SourceNatRule> = HashMap::new();
+        for rule in &self.forwarding.source_nat_rules {
+            if is_cgnat_pool_rule(rule) {
+                by_pool.entry(rule.pool_name.as_str()).or_insert(rule);
+            }
+        }
+        let mut lost = 0usize;
+        for (pool_name, ev) in batch.into_iter().rev() {
+            if let Some(rule) = by_pool.get(pool_name.as_str()) {
+                if !rule.pool_allocator.requeue_nat_log_front(ev) {
+                    lost += 1;
+                }
+            } else {
+                lost += 1;
+            }
+        }
+        if lost > 0 {
+            eprintln!(
+                "xpf-dp: nat_log_drain write failure could not requeue {} attribution record(s) (#20109)",
+                lost
+            );
+        }
+        lost
+    }
+
     /// Drain non-blocking RFC 8158 attribution events from every distinct pool
     /// allocator's sharded event ring, returning `(events, emitted_total, dropped_total)`.
     ///

@@ -142,13 +142,19 @@ pub(super) fn pba_sync_import(
     }
 }
 
-pub(super) fn nat_log_drain(guard: &mut ServerState, max: u32, response: &mut ControlResponse) {
+pub(super) fn nat_log_drain(
+    guard: &mut ServerState,
+    max: u32,
+    response: &mut ControlResponse,
+    drained_nat_logs: &mut Vec<(String, crate::nat::NatLogEvent)>,
+) {
     let (events, emitted, dropped) = guard.afxdp.drain_nat_logs(max as usize);
     let clock = ClockPair::sample();
     response.nat_log_events = events
-        .into_iter()
-        .map(|(pool, ev)| nat_log_to_wire(pool, ev, clock))
+        .iter()
+        .map(|(pool, ev)| nat_log_to_wire(pool.clone(), *ev, clock))
         .collect();
+    *drained_nat_logs = events;
     response.nat_log_emitted = emitted;
     response.nat_log_dropped = dropped;
 }
@@ -353,12 +359,118 @@ mod tests {
         assert_eq!(test_resp.nat_log_events[0].port_low, 1024);
 
         let mut drain_resp = ok_resp();
-        nat_log_drain(&mut state, 128, &mut drain_resp);
+        let mut drained = Vec::new();
+        nat_log_drain(&mut state, 128, &mut drain_resp, &mut drained);
         assert!(drain_resp.ok);
         assert_eq!(drain_resp.nat_log_events.len(), 64);
         for (idx, ev) in drain_resp.nat_log_events.iter().enumerate() {
             assert_eq!(ev.kind, "block-alloc");
             assert_eq!(ev.port_low, 3000 + idx as u16);
         }
+    }
+
+    #[test]
+    fn nat_log_drain_requeues_batch_on_closed_client_socket_without_duplication_20109() {
+        use crate::SourceNATRuleSnapshot;
+        use crate::afxdp::Coordinator;
+        use crate::nat::parse_source_nat_rules;
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+
+        let ok_resp = || ControlResponse {
+            ok: true,
+            ..Default::default()
+        };
+
+        let mut coord = Coordinator::new();
+        coord.install_test_source_nat_rules(parse_source_nat_rules(&[SourceNATRuleSnapshot {
+            name: "pba-r1".to_string(),
+            from_zone: "trust".to_string(),
+            to_zone: "untrust".to_string(),
+            pool_name: "pba-requeue".to_string(),
+            pool_addresses: vec!["198.51.100.1/32".to_string()],
+            port_low: 1024,
+            port_high: 1151,
+            pba_block_size: 4,
+            pba_max_blocks_per_host: 4,
+            ..Default::default()
+        }]));
+        for i in 0..4u16 {
+            coord.emit_nat_log_event_for_test(
+                0,
+                NatLogEvent::new(
+                    NatLogKind::BlockAlloc,
+                    IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+                    IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+                    0,
+                    4000 + i,
+                    4000 + i,
+                    0,
+                    2_000_000 + u64::from(i),
+                ),
+            );
+        }
+        let session_domain = coord.session_domain().clone();
+        let server = ServerState {
+            status: crate::ProcessStatus::default(),
+            snapshot: None,
+            afxdp: coord,
+            state_writer: Arc::new(crate::state_writer::StateWriter::new()),
+            quarantined_after_panic: false,
+            snapshot_policy_mismatch_total: 0,
+        };
+
+        let shared = Arc::new(Mutex::new(server));
+        let running = Arc::new(AtomicBool::new(true));
+        let state_file = std::env::temp_dir()
+            .join(format!("xpf-natlog-20109-{}.json", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+
+        // 1. Client sends nat_log_drain and immediately closes its read/write
+        //    socket so `write_control_response` fails with BrokenPipe.
+        let (mut client_bad, server_bad) = UnixStream::pair().expect("unix pair");
+        writeln!(
+            client_bad,
+            "{{\"type\":\"nat_log_drain\",\"nat_log_drain_max\":16,\"suppress_status\":true}}"
+        )
+        .expect("write req");
+        drop(client_bad);
+        let err = super::super::handle_stream(
+            server_bad,
+            &state_file,
+            shared.clone(),
+            running.clone(),
+            session_domain,
+            super::super::SocketMode::Main,
+        );
+        assert!(err.is_err(), "closed client socket must fail response write");
+
+        // 2. Subsequent healthy drain MUST receive all 4 preserved records in
+        //    FIFO order with zero double-counting of `emitted`.
+        let mut ok = ok_resp();
+        let mut drained = Vec::new();
+        {
+            let mut guard = shared.lock().expect("lock server");
+            nat_log_drain(&mut guard, 16, &mut ok, &mut drained);
+        }
+        assert_eq!(ok.nat_log_events.len(), 4);
+        assert_eq!(ok.nat_log_emitted, 4);
+        assert_eq!(ok.nat_log_dropped, 0);
+        for (i, ev) in ok.nat_log_events.iter().enumerate() {
+            assert_eq!(ev.port_low, 4000 + i as u16);
+        }
+
+        // 3. After confirmed delivery, a follow-up drain returns 0 events.
+        let mut empty = ok_resp();
+        let mut drained2 = Vec::new();
+        {
+            let mut guard = shared.lock().expect("lock server");
+            nat_log_drain(&mut guard, 16, &mut empty, &mut drained2);
+        }
+        assert!(empty.nat_log_events.is_empty());
+        let _ = std::fs::remove_file(&state_file);
     }
 }
