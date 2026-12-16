@@ -510,6 +510,12 @@ harness_adapt_mouse_latency() {
 			printf 'VOID\taggregate reported %s but printed no ratio — the headline metric is missing from the report\t\t\t\n' "$verdict"
 			return 0
 		fi
+		# #20580 (F-160 parity): PASS text from a non-zero exit contradicts
+		# the process status; record VOID instead of banking PASS.
+		if [[ "$verdict" == PASS && "$rc" != 0 ]]; then
+			printf 'VOID\taggregate reported PASS but the harness exited rc=%s — the report and exit status disagree\t\t\t\n' "$rc"
+			return 0
+		fi
 		printf '%s\t\tratio\tlower-better\t%s\n' "$verdict" "$metrics"
 		;;
 	*)
@@ -539,6 +545,10 @@ harness_adapt_selftest() {
 	local metrics="legs_passed=$p legs_skipped=$s legs_failed=$f"
 	if ((f > 0)); then
 		printf 'FAIL\t\tlegs_failed\tlower-better\t%s\n' "$metrics"
+	elif [[ "$rc" != 0 ]]; then
+		# #20580 (F-160 parity): 0 failed with non-zero exit disagrees with
+		# the process status; VOID instead of banking PASS.
+		printf 'VOID\trunner summary reported %s passed, 0 failed but exited rc=%s — the summary and exit status disagree\t\t\t\n' "$p" "$rc"
 	else
 		printf 'PASS\t\tlegs_passed\thigher-better\t%s\n' "$metrics"
 	fi
@@ -571,7 +581,15 @@ harness_adapt_iperf_throughput() {
 		return 0
 	fi
 	case "$line" in
-	PASS*) printf 'PASS\t\tthroughput_gbps\thigher-better\tthroughput_gbps=%s\n' "$gbps" ;;
+	PASS*)
+		# #20580 (F-160 parity): PASS text with non-zero exit disagrees with
+		# the process status; VOID instead of banking PASS.
+		if [[ "$rc" != 0 ]]; then
+			printf 'VOID\tiperf-throughput reported PASS but the harness exited rc=%s — the summary and exit status disagree\t\t\t\n' "$rc"
+			return 0
+		fi
+		printf 'PASS\t\tthroughput_gbps\thigher-better\tthroughput_gbps=%s\n' "$gbps"
+		;;
 	*) printf 'FAIL\t\tthroughput_gbps\thigher-better\tthroughput_gbps=%s\n' "$gbps" ;;
 	esac
 }

@@ -981,6 +981,8 @@ expect_field "iperf FAIL 'too low' -> FAIL (a real measured regression)" iperf-t
 expect_field "iperf FAIL 'too low' records the measured rate" iperf-throughput 1 5 "throughput_gbps=12.0"
 printf 'PASS iperf3 throughput: 23.1 Gbps (>= 23 Gbps)\n' >"$LOG"
 expect_field "iperf PASS -> PASS" iperf-throughput 0 1 PASS
+expect_field "iperf PASS with rc=3 -> VOID (#20580)" iperf-throughput 3 1 VOID
+expect_field "iperf PASS rc=3 VOID reason names rc (#20580)" iperf-throughput 3 2 "iperf-throughput reported PASS but the harness exited rc=3 — the summary and exit status disagree"
 printf 'nothing here\n' >"$LOG"
 expect_field "iperf with no verdict line -> VOID" iperf-throughput 1 1 VOID
 
@@ -1011,6 +1013,8 @@ expect_field "mouse FAIL (exit 1) -> FAIL, NOT VOID" mouse-latency 1 1 FAIL
 expect_field "mouse headline is the ratio, lower-better" mouse-latency 1 4 lower-better
 printf '**Verdict:** PASS\n  ratio = 1.20 (p99_us loaded 120 us / idle 100 us); threshold <= 2.0\n' >"$LOG"
 expect_field "mouse PASS -> PASS" mouse-latency 0 1 PASS
+expect_field "mouse PASS with rc=3 -> VOID (#20580)" mouse-latency 3 1 VOID
+expect_field "mouse PASS rc=3 VOID reason names rc (#20580)" mouse-latency 3 2 "aggregate reported PASS but the harness exited rc=3 — the report and exit status disagree"
 printf '**Verdict:** INSUFFICIENT-DATA\n  reason: 3 of 5 reps voided\n' >"$LOG"
 expect_field "mouse INSUFFICIENT-DATA -> VOID" mouse-latency 2 1 VOID
 printf 'the aggregator crashed\n' >"$LOG"
@@ -1019,6 +1023,8 @@ expect_field "mouse with no verdict line -> VOID" mouse-latency 1 1 VOID
 # ── 6. selftest runner ───────────────────────────────────────────────
 printf '  passed=41  skipped=3  failed=0\n' >"$LOG"
 expect_field "selftest all-green -> PASS" selftest 0 1 PASS
+expect_field "selftest all-green with rc=3 -> VOID (#20580)" selftest 3 1 VOID
+expect_field "selftest all-green rc=3 VOID reason names rc (#20580)" selftest 3 2 "runner summary reported 41 passed, 0 failed but exited rc=3 — the summary and exit status disagree"
 printf '  passed=39  skipped=3  failed=2\n' >"$LOG"
 expect_field "selftest with failed legs -> FAIL" selftest 1 1 FAIL
 printf '  passed=0  skipped=0  failed=0\n' >"$LOG"
@@ -1377,17 +1383,47 @@ rc=$?
 	bad "run wrapper: FAIL + emit failure exited $rc, expected 1"
 [[ "$out" == *"NO ROW WRITTEN"* ]] && ok "run wrapper: FAIL + emit failure still prints the marker" ||
 	bad "run wrapper: FAIL + emit failure printed no marker"
-# rc preservation past 1 (the composite recipes distinguish 1/3/else): a PASS
-# verdict with a foreign rc keeps that rc, mirroring the adapter-refusal path.
+# rc preservation past 1 (the composite recipes distinguish 1/3/else): a FAIL
+# verdict with a distinct non-VOID rc keeps that rc on emit failure.
 mkfake <<'FAKE'
 #!/usr/bin/env bash
-echo "  passed=3  skipped=0  failed=0"
+echo "  passed=3  skipped=0  failed=1"
 exit 3
 FAKE
 out=$(harness_result_run --ledger "$WORK/not-a-ledger-dir" --hermetic --env testenv --gate fake-emitfail-rc3 --adapter selftest -- "$WORK/fake-gate.sh" 2>&1)
 rc=$?
-[[ "$rc" == "3" ]] && ok "run wrapper: PASS verdict + rc 3 + emit failure keeps rc 3" ||
+[[ "$rc" == "3" ]] && ok "run wrapper: FAIL verdict + rc 3 + emit failure keeps rc 3" ||
 	bad "run wrapper: rc-3 emit failure exited $rc, expected 3"
+
+# #20580: PASS-shaped output with non-zero rc must record VOID (never PASS)
+# across selftest, mouse-latency, and iperf-throughput adapters.
+LEDGER_20580="$WORK/ledger-20580.d"
+mkdir -p "$LEDGER_20580"
+for case_spec in \
+	"selftest|  passed=3  skipped=0  failed=0" \
+	"mouse-latency|**Verdict:** PASS
+  ratio = 1.05" \
+	"iperf-throughput|PASS iperf3 throughput: 22.4 Gbps (>= 15.0 Gbps)"; do
+	adp="${case_spec%%|*}"
+	body="${case_spec#*|}"
+	cat >"$WORK/fake-gate.sh" <<FAKE
+#!/usr/bin/env bash
+printf '%s\n' '$body'
+exit 3
+FAKE
+	chmod +x "$WORK/fake-gate.sh"
+	wrc=0
+	harness_result_run --ledger "$LEDGER_20580" --hermetic --env testenv --gate "gate-20580-${adp}" --adapter "$adp" -- "$WORK/fake-gate.sh" >/dev/null 2>&1 || wrc=$?
+	row_v=$(python3 -c 'import glob, json, sys
+rows = [json.load(open(p)) for p in glob.glob(sys.argv[1] + "/*.json")]
+m = [r for r in rows if r.get("gate") == sys.argv[2]]
+print(m[-1]["verdict"] if m else "MISSING")' "$LEDGER_20580" "gate-20580-${adp}")
+	if [[ "$wrc" -eq 2 && "$row_v" == "VOID" ]]; then
+		ok "#20580 run wrapper: ${adp} PASS-text + rc=3 records VOID and exits 2"
+	else
+		bad "#20580 run wrapper: ${adp} PASS-text + rc=3 got wrc=$wrc verdict=$row_v (want wrc=2 VOID)"
+	fi
+done
 
 # ── Cluster mode. `incus` is mocked as a shell function, so this stays
 # hermetic: deploy_running_xpfd_sha256 calls `incus` and a function shadows the
