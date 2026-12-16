@@ -919,14 +919,37 @@ if [[ "$with_git" -eq 1 ]]; then
 	fi
 fi
 if [[ "$sync" -eq 1 ]]; then
-	sync_rc=0
-	(cd "$top" && git ls-files -z -co --exclude-standard |
-		tar --null -cf - -T - ${git_root:+-C "$git_root" .git}) 9>&- |
-		incus exec "$runner" -- python3 -I -c "$lane_py" sync /work/ "${name}" 9>&- || sync_rc=$?
+	# #20574: filter out unstaged tracked deletions (paths still in the git
+	# index that no longer exist on disk) before tar while keeping dangling
+	# symlinks (os.path.lexists). Whole-tree replacement on the runner then
+	# propagates the deletion cleanly, while genuine local archive failures
+	# stay distinct from runner-side #19134 refusals.
+	tar_rc=0
+	remote_rc=0
+	set +e
+	(
+		set -euo pipefail
+		cd "$top"
+		git ls-files -z -co --exclude-standard |
+			python3 -I -c 'import os,sys
+for p in sys.stdin.buffer.read().split(b"\0"):
+    if p and os.path.lexists(p):
+        sys.stdout.buffer.write(p + b"\0")' |
+			tar --null -cf - -T - ${git_root:+-C "$git_root" .git}
+	) 9>&- |
+		incus exec "$runner" -- python3 -I -c "$lane_py" sync /work/ "${name}" 9>&-
+	pipe_rc=("${PIPESTATUS[@]}")
+	set -e
+	tar_rc="${pipe_rc[0]:-0}"
+	remote_rc="${pipe_rc[1]:-0}"
 	cleanup_git_root
 	trap - EXIT INT TERM
-	if [[ "$sync_rc" -ne 0 ]]; then
+	if [[ "$remote_rc" -ne 0 ]]; then
 		echo "vm-test-run: could not prepare, decide on, or safely clean ${base} on ${runner}; refusing rather than risk testing a stale build (#19134)" >&2
+		exit 2
+	fi
+	if [[ "$tar_rc" -ne 0 ]]; then
+		echo "vm-test-run: local archive failed while syncing ${top} to ${runner}:${base} (rc ${tar_rc}); refusing rather than risk testing an incomplete tree (#20574)" >&2
 		exit 2
 	fi
 	# testguard-run.sh runs Go tests in a private network namespace with no

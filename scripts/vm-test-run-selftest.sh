@@ -1354,5 +1354,71 @@ else
 fi
 reset_state
 
+# ── #20574: unstaged tracked deletions/renames sync cleanly; local tar error distinct ──
+u_repo="$tmp/repo-20574"
+mkdir -p "$u_repo" "$tmp/work/lane20574/src" "$tmp/work/lane20574/tmp"
+git init -q "$u_repo"
+git -C "$u_repo" config user.email test@invalid
+git -C "$u_repo" config user.name test
+echo keep >"$u_repo/keep.txt"
+echo gone >"$u_repo/gone.txt"
+echo orig >"$u_repo/oldname.txt"
+ln -s nonexistent-target "$u_repo/dangling.lnk"
+git -C "$u_repo" add keep.txt gone.txt oldname.txt dangling.lnk
+git -C "$u_repo" commit -q -m init
+
+# Baseline sync captures all 4 tracked paths including the dangling symlink.
+u_rc=0
+(cd "$u_repo" && env PATH="$tmp/bin:$PATH" MOCK_ROOT="$tmp" MOCK_SYNC_CAPTURE="$tmp/u20574-base.tar" \
+	bash "$script" --runner mock:runner --name lane20574 -- 'true') >"$tmp/u20574-base.out" 2>&1 || u_rc=$?
+base_list=$(tar -tf "$tmp/u20574-base.tar" 2>/dev/null | sort | tr '\n' ' ')
+if [[ "$u_rc" == 0 && "$base_list" == "dangling.lnk gone.txt keep.txt oldname.txt " ]]; then
+	ok "#20574: baseline sync archives tracked files and dangling symlink"
+else
+	bad "#20574: baseline sync failed (rc=$u_rc list='$base_list'): $(cat "$tmp/u20574-base.out")"
+fi
+
+# Unstaged rm + unstaged mv (no git rm / git add): must sync cleanly with removed paths omitted.
+rm "$u_repo/gone.txt"
+mv "$u_repo/oldname.txt" "$u_repo/newname.txt"
+u_rc=0
+(cd "$u_repo" && env PATH="$tmp/bin:$PATH" MOCK_ROOT="$tmp" MOCK_SYNC_CAPTURE="$tmp/u20574-del.tar" \
+	bash "$script" --runner mock:runner --name lane20574 -- 'true') >"$tmp/u20574-del.out" 2>&1 || u_rc=$?
+del_list=$(tar -tf "$tmp/u20574-del.tar" 2>/dev/null | sort | tr '\n' ' ')
+if [[ "$u_rc" == 0 && "$del_list" == "dangling.lnk keep.txt newname.txt " ]]; then
+	ok "#20574: unstaged tracked deletion and rename sync cleanly and omit removed paths"
+else
+	bad "#20574: unstaged deletion/rename failed (rc=$u_rc list='$del_list'): $(cat "$tmp/u20574-del.out")"
+fi
+
+# Real local tar error (unreadable file, non-root): distinct local archive refusal, not #19134 runner error.
+if [[ "$(id -u)" -ne 0 ]]; then
+	echo secret >"$u_repo/unreadable.txt"
+	chmod 000 "$u_repo/unreadable.txt"
+	u_rc=0
+	(cd "$u_repo" && env PATH="$tmp/bin:$PATH" MOCK_ROOT="$tmp" MOCK_SYNC_CAPTURE="$tmp/u20574-err.tar" \
+		bash "$script" --runner mock:runner --name lane20574 -- 'true') >"$tmp/u20574-tarerr.out" 2>&1 || u_rc=$?
+	chmod 0644 "$u_repo/unreadable.txt"
+	rm -f "$u_repo/unreadable.txt"
+	if [[ "$u_rc" == 2 ]] && grep -q 'local archive failed while syncing' "$tmp/u20574-tarerr.out" &&
+		! grep -q '#19134' "$tmp/u20574-tarerr.out"; then
+		ok "#20574: genuine local tar error fails closed with local-archive diagnostic (not #19134)"
+	else
+		bad "#20574: genuine local tar error (rc=$u_rc): $(cat "$tmp/u20574-tarerr.out")"
+	fi
+fi
+
+# Fail-on-revert mutant: dropping os.path.lexists breaks unstaged deletion sync again.
+if mutant no-lexists-filter 's/if p and os\.path\.lexists(p):/if p:/'; then
+	u_rc=0
+	(cd "$u_repo" && env PATH="$tmp/bin:$PATH" MOCK_ROOT="$tmp" MOCK_SYNC_CAPTURE="$tmp/u20574-mut.tar" \
+		bash "$tmp/no-lexists-filter.sh" --runner mock:runner --name lane20574 -- 'true') >"$tmp/u20574-mut.out" 2>&1 || u_rc=$?
+	if [[ "$u_rc" == 2 ]]; then
+		ok "mutation no-lexists-filter: unstaged tracked deletion fails sync again (rc=2)"
+	else
+		bad "mutation no-lexists-filter: expected rc=2, got $u_rc: $(cat "$tmp/u20574-mut.out")"
+	fi
+fi
+
 echo "vm-test-run selftest: ${pass} passed, ${fail} failed, ${skip} skipped"
 [[ "$fail" -eq 0 ]]
