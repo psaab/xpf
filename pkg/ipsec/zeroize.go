@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 
 	"github.com/psaab/xpf/pkg/configstore"
@@ -29,12 +30,30 @@ func CheckConnStateEmpty(path string) error {
 	if err != nil {
 		return fmt.Errorf("ipsec: cannot prove connection state %s is empty: %w", path, err)
 	}
-	if len(st.Loaded) != 0 || len(st.Pending) != 0 || len(st.PendingChanged) != 0 ||
-		len(st.PendingReinitiate) != 0 || len(st.PendingCandidate) != 0 || len(st.Fingerprints) != 0 ||
-		len(st.ActiveRemotePeers) != 0 {
+	if !st.isEmpty() {
 		return fmt.Errorf("ipsec: connection state %s still contains loaded connections or pending IPsec work", path)
 	}
 	return nil
+}
+
+// isEmpty reports whether every durable field in connState is empty/zero so a
+// newly added debt field cannot silently bypass CheckConnStateEmpty (#20452).
+func (st connState) isEmpty() bool {
+	v := reflect.ValueOf(st)
+	for i := 0; i < v.NumField(); i++ {
+		f := v.Field(i)
+		switch f.Kind() {
+		case reflect.Slice, reflect.Map:
+			if f.Len() != 0 {
+				return false
+			}
+		default:
+			if !f.IsZero() {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // EraseConnStateIfEmpty removes only a trusted-empty state file after its
