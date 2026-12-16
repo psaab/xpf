@@ -318,37 +318,52 @@ func renderStaticRouteWithISISDistanceGuard17735(m *Manager, sr *config.StaticRo
 
 // frrClasslessOperatorPrefixes extracts renderable configured static prefixes
 // in the same FRR table/family whose effective distance beats DHCP's 200.
+// Scans both StaticRoutes and Inet6StaticRoutes and filters by actual parsed
+// prefix family so bare-block IPv6 statics protect against more-specific
+// learned RA-RIO / DHCPv6 prefixes (#20230).
 func frrClasslessOperatorPrefixes(fc *FullConfig, dr DHCPRoute) []netip.Prefix {
 	if fc == nil {
 		return nil
 	}
-	staticRoutes := fc.StaticRoutes
-	if dr.IsIPv6 {
-		staticRoutes = fc.Inet6StaticRoutes
-	}
+	var primary, secondary []*config.StaticRoute
 	if dr.VRF != "" {
-		staticRoutes = nil
 		for _, inst := range fc.Instances {
 			if inst.Name != dr.VRF {
 				continue
 			}
-			if dr.IsIPv6 {
-				staticRoutes = inst.Inet6StaticRoutes
-			} else {
-				staticRoutes = inst.StaticRoutes
-			}
+			primary = inst.StaticRoutes
+			secondary = inst.Inet6StaticRoutes
 			break
 		}
+	} else {
+		primary = fc.StaticRoutes
+		secondary = fc.Inet6StaticRoutes
 	}
-	out := make([]netip.Prefix, 0, len(staticRoutes))
-	for _, sr := range staticRoutes {
-		if sr == nil || !staticRouteBeatsDHCP(sr) {
-			continue
-		}
-		if p, err := netip.ParsePrefix(sr.Destination); err == nil {
-			out = append(out, p.Masked())
+	out := make([]netip.Prefix, 0, len(primary)+len(secondary))
+	seen := make(map[netip.Prefix]struct{}, len(primary)+len(secondary))
+	collect := func(routes []*config.StaticRoute) {
+		for _, sr := range routes {
+			if sr == nil || !staticRouteBeatsDHCP(sr) || config.StaticRouteNextHopFamilyMismatchReason(sr) != "" {
+				continue
+			}
+			p, err := netip.ParsePrefix(sr.Destination)
+			if err != nil {
+				continue
+			}
+			isV6 := p.Addr().Is6() && !p.Addr().Is4In6()
+			if isV6 != dr.IsIPv6 {
+				continue
+			}
+			masked := p.Masked()
+			if _, dup := seen[masked]; dup {
+				continue
+			}
+			seen[masked] = struct{}{}
+			out = append(out, masked)
 		}
 	}
+	collect(primary)
+	collect(secondary)
 	return out
 }
 
@@ -963,34 +978,27 @@ func renderDHCPDefaults(b *strings.Builder, fc *FullConfig) {
 	// unchanged.
 	hasV4Default := map[string]bool{}
 	hasV6Default := map[string]bool{}
-	for _, sr := range fc.StaticRoutes {
-		if sr.Destination == "0.0.0.0/0" && staticRouteBeatsDHCP(sr) {
-			hasV4Default[""] = true
-			break
+	markStaticDefaults := func(vrf string, routes []*config.StaticRoute) {
+		for _, sr := range routes {
+			if sr == nil || !staticRouteBeatsDHCP(sr) || config.StaticRouteNextHopFamilyMismatchReason(sr) != "" {
+				continue
+			}
+			switch sr.Destination {
+			case "0.0.0.0/0":
+				hasV4Default[vrf] = true
+			case "::/0":
+				hasV6Default[vrf] = true
+			}
 		}
 	}
-	for _, sr := range fc.Inet6StaticRoutes {
-		if sr.Destination == "::/0" && staticRouteBeatsDHCP(sr) {
-			hasV6Default[""] = true
-			break
-		}
-	}
+	markStaticDefaults("", fc.StaticRoutes)
+	markStaticDefaults("", fc.Inet6StaticRoutes)
 	for _, inst := range fc.Instances {
 		if inst.Name == "" {
 			continue
 		}
-		for _, sr := range inst.StaticRoutes {
-			if sr.Destination == "0.0.0.0/0" && staticRouteBeatsDHCP(sr) {
-				hasV4Default[inst.Name] = true
-				break
-			}
-		}
-		for _, sr := range inst.Inet6StaticRoutes {
-			if sr.Destination == "::/0" && staticRouteBeatsDHCP(sr) {
-				hasV6Default[inst.Name] = true
-				break
-			}
-		}
+		markStaticDefaults(inst.Name, inst.StaticRoutes)
+		markStaticDefaults(inst.Name, inst.Inet6StaticRoutes)
 	}
 	wrote := false
 	for _, dr := range fc.DHCPRoutes {
