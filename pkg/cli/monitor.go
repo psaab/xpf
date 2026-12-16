@@ -54,6 +54,49 @@ func sanitizeTraceFilename(name string) error {
 	return nil
 }
 
+// traceFilenamesCollide reports whether two bare flow-trace basenames under
+// traceLogDir could collide during active writes or `.N` generation rotation
+// (exact match, or one name equals the other's `.N` archive generation)
+// (#20557).
+func traceFilenamesCollide(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	return isArchiveGenerationOf(a, b) || isArchiveGenerationOf(b, a)
+}
+
+func isArchiveGenerationOf(candidate, base string) bool {
+	rest, ok := strings.CutPrefix(candidate, base+".")
+	if !ok || rest == "" {
+		return false
+	}
+	n, err := strconv.Atoi(rest)
+	return err == nil && n >= 1
+}
+
+// checkTraceFileCollisionWithTraceoptions refuses a console flow-monitor
+// filename that collides with the committed `security flow traceoptions file`
+// basename (or its rotated `.N` archive generations), preventing console
+// rotation from renaming and unlinking the inode the persistent traceoptions
+// writer is still writing to (#20557).
+func (c *CLI) checkTraceFileCollisionWithTraceoptions(name string) error {
+	if c == nil || c.store == nil || name == "" {
+		return nil
+	}
+	cfg := c.store.ActiveConfig()
+	if cfg == nil || cfg.Security.Flow.Traceoptions == nil {
+		return nil
+	}
+	persistent := cfg.Security.Flow.Traceoptions.File
+	if traceFilenamesCollide(name, persistent) {
+		return fmt.Errorf("trace filename %q collides with committed security flow traceoptions file %q; choose a distinct filename", name, persistent)
+	}
+	return nil
+}
+
 // openTraceFile opens the flow-trace file inside traceLogDir with restrictive
 // permissions. The dedicated 0700 trace directory is created first, the name is
 // sanitized (basename only), the file is opened O_NOFOLLOW so a pre-planted
@@ -209,12 +252,13 @@ func effectiveMonitorTraceRotation(maxSize int64, maxFiles int) (int64, int) {
 // effectiveMonitorTraceRotation to the persistent traceoptions defaults
 // (10 MiB x 3) so rotation is always bounded.
 type traceWriter struct {
-	dir      string
-	name     string
-	maxSize  int64
-	maxFiles int
-	f        *os.File
-	written  int64
+	dir          string
+	name         string
+	maxSize      int64
+	maxFiles     int
+	f            *os.File
+	written      int64
+	beforeRotate func() error
 }
 
 func newTraceWriter(name string, f *os.File, maxSize int64, maxFiles int) *traceWriter {
@@ -230,6 +274,11 @@ func newTraceWriter(name string, f *os.File, maxSize int64, maxFiles int) *trace
 // the active file past maxSize. The byte budget includes the trailing newline.
 func (w *traceWriter) writeLine(line string) error {
 	if w.maxSize > 0 && w.written > 0 && w.written+int64(len(line))+1 > w.maxSize {
+		if w.beforeRotate != nil {
+			if err := w.beforeRotate(); err != nil {
+				return err
+			}
+		}
 		nf, err := rotateTraceFile(w.dir, w.f, w.name, w.maxFiles)
 		if err != nil {
 			return err
@@ -501,6 +550,9 @@ func (c *CLI) handleMonitorSecurityFlowFile(args []string) error {
 		fmt.Printf("error: %v\n", err)
 		return nil
 	}
+	if err := c.checkTraceFileCollisionWithTraceoptions(args[0]); err != nil {
+		return err
+	}
 	filename := args[0]
 	// Seed from current state so existing size/files/match survive a command
 	// that only changes one option, falling back to the bounded 10 MiB x 3
@@ -753,6 +805,11 @@ func (c *CLI) handleMonitorSecurityFlowStart() error {
 	// Snapshot the rotation limits for the writer (#3379, #19457), applying
 	// the bounded 10 MiB x 3 defaults if either limit is unset.
 	traceName := c.monitorFlow.filename
+	if err := c.checkTraceFileCollisionWithTraceoptions(traceName); err != nil {
+		c.monitorFlow.active = false
+		c.monitorFlow.mu.Unlock()
+		return err
+	}
 	maxSize, maxFiles := effectiveMonitorTraceRotation(c.monitorFlow.fileSize, c.monitorFlow.files)
 
 	// Open trace file inside /var/log with a sanitized basename, O_NOFOLLOW,
@@ -776,6 +833,9 @@ func (c *CLI) handleMonitorSecurityFlowStart() error {
 	// configured size/files rotation so the trace cannot grow unbounded under
 	// a deny storm or a broad filter (#3379).
 	writer := newTraceWriter(traceName, logFile, maxSize, maxFiles)
+	writer.beforeRotate = func() error {
+		return c.checkTraceFileCollisionWithTraceoptions(traceName)
+	}
 	go func() {
 		defer writer.close()
 		var gaps logging.EventGapTracker
