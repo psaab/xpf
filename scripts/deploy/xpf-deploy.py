@@ -1926,10 +1926,11 @@ def _require_validated_fetch(sign, out, names, ver, fetch_one,
     """#9325: refuse to fetch an image whose SIGNED provenance sidecar says it
     was not validated, before the image itself is downloaded.
 
-    A `--skip-validate` bake signs `validated: false`, and publish.py refuses
-    to publish such an image -- but that is one chokepoint, and a signed image
-    reaches a host through any mirror or copy. The sidecar is covered by the
-    signed SHA256SUMS, so it is read from VERIFIED bytes.
+    Since #9920, bake/sign tooling refuses to sign a `--skip-validate` bake
+    (`validated: false`), and publish.py independently refuses it too -- but a
+    legacy or externally signed image with `validated: false` can still reach a
+    host through any mirror or copy. The sidecar is covered by the signed
+    SHA256SUMS, so it is read from VERIFIED bytes.
 
     - listed, `validated: true`: proceed.
     - listed, anything else: refuse unless --allow-unvalidated.
@@ -3520,9 +3521,10 @@ def cmd_image_roll(args):
     print(f"   signed image bytes: {expected_qcow2} sha256={expected_sha256}")
 
 
-    # #9325: the same signed sidecar says whether the image passed the in-guest
-    # verify-dataplane gate. A --skip-validate bake signs `validated: false`, and
-    # this roll is about to replace both nodes' forwarding path with it.
+    # #9325 / #9920: the same verified sidecar says whether the image passed
+    # the in-guest verify-dataplane gate. Current bake/sign tooling refuses to
+    # sign `validated: false`, and this check independently blocks any legacy
+    # or externally signed `validated: false` artifact before rolling nodes.
     v_state, v_reason = _validation_verdict(new_img)
     if v_state == "absent":
         print(f"==> WARNING: {v_reason}")

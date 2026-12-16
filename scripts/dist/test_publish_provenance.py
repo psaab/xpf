@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Unit tests for #4904 A — publish REFUSES a --skip-validate (unvalidated)
-image.
+"""Unit tests for #4904 A / #5815 — publish REFUSES unvalidated or unpinned
+image sets.
 
-A `--skip-validate` bake still produces a fully signed manifest/signature set
-that is byte-shape-indistinguishable from a validated release, so the
-fail-closed publish gate would ship a dev/emergency image that never booted or
-verified the dataplane. bake.py now binds a signed `validated: true|false`
-field into the xpf-<ver>.manifest provenance sidecar (covered by the signed
-xpf-<ver>.SHA256SUMS); publish.gate_provenance REQUIRES validated: true.
+Since #9920, sign.py's assert_bake_set already refuses to sign a bake recording
+validated != true (--skip-validate) or base_image_pinned != true
+(XPF_ALLOW_UNPINNED_BASE=1) when signing keys are configured.
+publish.gate_provenance remains an independent defense-in-depth gate at the
+publish boundary for legacy or externally/manually signed sets: it reads
+`validated` and `base_image_pinned` from the checksum-bound xpf-<ver>.manifest
+sidecar (covered by the signed xpf-<ver>.SHA256SUMS) and REQUIRES both to be
+`true`.
 
 These tests build a real minisign-signed image set with a throwaway key (SKIP
 if minisign is absent) and drive publish.gate_provenance directly. On revert

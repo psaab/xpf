@@ -648,19 +648,15 @@ def gate_provenance(dist, versions, pub):
     verify-dataplane validation gate OR whose Ubuntu base was not anchored to a
     reviewed trust-anchor digest.
 
-    A --skip-validate bake still produces a fully signed manifest/signature set
-    that is byte-shape-indistinguishable from a validated release, so the
-    fail-closed publish gate would happily ship a dev/emergency image that never
-    booted or verified the dataplane. bake.py now binds a signed `validated:
-    true|false` provenance field into the xpf-<ver>.manifest sidecar (covered by
-    the signed xpf-<ver>.SHA256SUMS, #5042); this gate REQUIRES validated: true.
-
-    Symmetrically (#5815), an XPF_ALLOW_UNPINNED_BASE=1 dev bake signs
-    `base_image_pinned: false` into that same sidecar — its own authenticated
-    metadata says the Ubuntu base was NOT anchored to a reviewed digest (#4904
-    B). This gate ALSO REQUIRES base_image_pinned: true, so a signed-but-unpinned
-    image cannot be released via the normal path. There is deliberately no
-    override — a signed unpinned image is not releasable.
+    Since #9920, sign.py's assert_bake_set refuses to sign a bake whose
+    xpf-<ver>.manifest records validated != true (--skip-validate) or
+    base_image_pinned != true (XPF_ALLOW_UNPINNED_BASE=1), so current bake
+    tooling dies unsigned when signing keys are configured (unsigned dev output
+    only when keyless). This gate remains defense-in-depth at the publish
+    boundary against legacy or externally/manually signed sets: bake.py records
+    `validated: true|false` and `base_image_pinned: true|false` in the
+    xpf-<ver>.manifest sidecar (covered by xpf-<ver>.SHA256SUMS, #5042), and
+    publish REQUIRES both to be `true` (#4904 A, #5815) with no override.
 
     #6500 adds the third leg: the signed record must say what the image
     actually SHIPS. The manifest must carry `guest_kernel` (the kernel the
@@ -708,14 +704,14 @@ def gate_provenance(dist, versions, pub):
                 "the #4904 provenance field). Refusing to publish an "
                 "UNVALIDATED image with a release signature. Re-bake WITHOUT "
                 "--skip-validate.")
-        # #5815: the signed sidecar also asserts whether the Ubuntu base was
-        # anchored to a reviewed trust-anchor digest (base_image_pinned, #4904
-        # B). An XPF_ALLOW_UNPINNED_BASE=1 dev bake signs base_image_pinned:
-        # false — its OWN authenticated metadata says the base is not pinned —
-        # yet is otherwise byte-shape-identical to a release. Enforce it here
-        # symmetrically with validated (already-authenticated field, no new
-        # trust surface). Fail-CLOSED on a MISSING key too: an old/tampered
-        # sidecar that does not assert pinning is NOT publishable.
+        # #5815 / #9920: the verified sidecar also asserts whether the Ubuntu
+        # base was anchored to a reviewed trust-anchor digest
+        # (base_image_pinned, #4904 B). Current bake/sign tooling refuses to
+        # sign base_image_pinned: false (#9920), and this gate independently
+        # enforces base_image_pinned == true as defense-in-depth for legacy or
+        # externally signed sets (symmetrically with validated). Fail-CLOSED on
+        # a MISSING key too: an old/tampered sidecar that does not assert
+        # pinning is NOT publishable.
         base_pinned = fields.get("base_image_pinned")
         if base_pinned != "true":
             die(f"image set {ver} provenance says base_image_pinned="

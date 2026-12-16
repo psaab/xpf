@@ -50,32 +50,38 @@ A pin mismatch aborts the bake. An UNPINNED release (e.g. an `XPF_BASE_RELEASE`
 override or `XPF_UBUNTU_AUTODISCOVER=1` with no matching pin) is refused unless
 you set `XPF_ALLOW_UNPINNED_BASE=1` (a non-publishable dev bake) or supply a
 reviewed `XPF_BASE_SHA256=<digest>`. The authenticated base digest + source URL
-+ `base_image_pinned` flag are bound into the signed `xpf-<ver>.manifest`.
++ `base_image_pinned` flag are recorded in `xpf-<ver>.manifest` (and bound into
+the signed `xpf-<ver>.SHA256SUMS` on a release-signable bake).
 
-**`--skip-validate` is marked non-publishable (#4904 A).** It omits the
-in-guest boot matrix, but the bake still runs the mandatory offline image-seal
-check (#6547). The signed `xpf-<ver>.manifest` remains `validated: false` (a
-full bake records `validated: true`), and the direct bake signer applies the
-same strict `assert_bake_set` gate as `sign-manifest`, so it refuses to create
-a signature for the skipped bake. With no signing key, the result is unsigned.
-`scripts/dist/publish.py` also refuses any image whose provenance is not
-`validated: true`, so an unvalidated dev/emergency image cannot pass the
-fail-closed publish boundary. The deploy side reads the same signed field
+**`--skip-validate` is marked non-publishable (#4904 A, #9920).** It omits the
+in-guest boot matrix, though the bake still runs the mandatory offline
+image-seal check (#6547). `xpf-<ver>.manifest` records `validated: false` (a
+full bake records `validated: true`). Since `#9920`, `bake.py`'s signing step
+applies the same strict `sign.assert_bake_set` gate as `sign-manifest`: when
+`XPF_SIGN_SECKEY` is configured, signing refuses `validated != true` and the
+bake exits after artifact generation with `image signing FAILED`, producing no
+signature. With no signing key configured, the dev bake completes unsigned.
+As defense-in-depth against legacy or externally signed sets,
+`scripts/dist/publish.py` also refuses any image whose verified provenance is
+not `validated: true`, and the deploy side reads the same verified field
 (#9325): `xpf-deploy.py fetch` refuses to download, and `image-roll` refuses
 to roll, an image whose sidecar records `validated: false` unless
-`--allow-unvalidated` is passed, so a dev image that reaches a host outside the
-publish boundary is not installed or rolled silently.
+`--allow-unvalidated` is passed, so an unvalidated image reaching a host
+outside the publish boundary is not installed or rolled silently.
 
 **An `XPF_ALLOW_UNPINNED_BASE=1` (unpinned) bake is likewise non-publishable
-(#5815).** Such a bake signs `base_image_pinned: false` into the same
-`xpf-<ver>.manifest` — its own authenticated metadata says the Ubuntu base was
-NOT anchored to a reviewed trust-anchor digest. `scripts/dist/publish.py`'s
-`gate_provenance` REQUIRES `base_image_pinned: true` symmetrically with
-`validated: true`, so a fully signed but unpinned dev image cannot be released
-via the normal gate (there is no `--allow-unpinned` override — that is the
-point). The check is fail-CLOSED on a MISSING `base_image_pinned` key too: an
-old or tampered sidecar that does not assert pinning is refused rather than
-default-allowed.
+(#5815, #9920).** Such a bake records `base_image_pinned: false` in
+`xpf-<ver>.manifest` — its provenance says the Ubuntu base was NOT anchored to
+a reviewed trust-anchor digest. Since `#9920`, `sign.assert_bake_set` refuses
+`base_image_pinned != true` symmetrically with `validated != true`, so with
+`XPF_SIGN_SECKEY` configured the bake fails at the signing step (`image signing
+FAILED`) and produces no signed manifest; with no signing key configured, the
+output is unsigned. As defense-in-depth for legacy or externally signed sets,
+`scripts/dist/publish.py`'s `gate_provenance` independently REQUIRES
+`base_image_pinned: true` symmetrically with `validated: true` (there is no
+`--allow-unpinned` override — that is the point). The check is fail-CLOSED on
+a MISSING `base_image_pinned` key too: an old or tampered sidecar that does
+not assert pinning is refused rather than default-allowed.
 
 ---
 
