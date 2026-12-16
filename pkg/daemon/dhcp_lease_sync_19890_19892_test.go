@@ -397,7 +397,6 @@ func TestPushDHCPLeasesMultiPoolSameSubnetStableNoSpinLoop19890(t *testing.T) {
 	}
 	applier.setResult(1, []dhcpserver.LeaseScopeAuthority{
 		{Family: 4, CIDR: "10.0.2.0/24", RGID: 1, Generation: 1, Served: true, Applied: true},
-		{Family: 4, CIDR: "10.0.2.0/24", RGID: 1, Generation: 1, Served: true, Applied: true},
 	}, true)
 
 	d.pushDHCPLeasesOnce(context.Background(), true)
@@ -434,8 +433,8 @@ func TestFilterPostStartSeedLeasesMultiPoolSameSubnet19891(t *testing.T) {
 			}}},
 		}
 		scopes := dhcpLeaseScopeAuthorities(cfg, 4, 1, true, map[int]bool{1: true})
-		if len(scopes) != 2 {
-			t.Fatalf("expected 2 duplicate CIDR scopes for multi-pool config, got %+v", scopes)
+		if len(scopes) != 1 {
+			t.Fatalf("#20236: expected 1 deduplicated CIDR scope for multi-pool same-subnet config, got %+v", scopes)
 		}
 		leases := []dhcpserver.SyncLease{
 			{Family: 4, Address: "10.0.2.25", HWAddress: "aa:bb:cc:dd:ee:01"},

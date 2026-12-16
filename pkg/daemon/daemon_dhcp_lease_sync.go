@@ -1352,6 +1352,7 @@ func dhcpLeaseScopeAuthorities(cfg *config.Config, family int, generation uint64
 	}
 	owners := cfg.RethRGOwners()
 	var scopes []dhcpserver.LeaseScopeAuthority
+	seen := make(map[string]struct{})
 	for _, group := range groups {
 		if group == nil || group.MembersFiltered {
 			continue
@@ -1384,9 +1385,15 @@ func dhcpLeaseScopeAuthorities(cfg *config.Config, family int, generation uint64
 			if err != nil {
 				continue
 			}
+			cidr := network.String()
+			key := fmt.Sprintf("%d|%s", rgID, cidr)
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
 			scopes = append(scopes, dhcpserver.LeaseScopeAuthority{
 				Family:     family,
-				CIDR:       network.String(),
+				CIDR:       cidr,
 				RGID:       rgID,
 				Generation: generation,
 				Served:     masters[rgID],
