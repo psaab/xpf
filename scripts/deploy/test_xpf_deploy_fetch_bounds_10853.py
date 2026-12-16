@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -157,9 +158,10 @@ class DownloadCeilingTests(unittest.TestCase):
                 body = b"x" * 4096
                 self.send_response(200)
                 if self.path == "/chunked":
-                    # Omit Content-Length: curl --max-filesize alone cannot
-                    # bound this chunked response; the child file-size limit
-                    # must stop it before the temp grows past the cap.
+                    # Omit Content-Length. Modern curl (>= 8.4) enforces
+                    # --max-filesize mid-stream; older curl cannot, so
+                    # DownloadCeilingTests also isolates RLIMIT_FSIZE by
+                    # stripping --max-filesize (#20491).
                     self.send_header("Transfer-Encoding", "chunked")
                 else:
                     self.send_header("Content-Length", str(len(body)))
@@ -229,6 +231,127 @@ class DownloadCeilingTests(unittest.TestCase):
                                     max_bytes=32, max_time=5)
             self.assertFalse(os.path.exists(dst))
             self.assertEqual(os.listdir(temp), [])
+
+    @staticmethod
+    def _strip_max_filesize(argv):
+        out = []
+        it = iter(argv)
+        for tok in it:
+            if tok == "--max-filesize":
+                next(it, None)
+                continue
+            out.append(tok)
+        return out
+
+    def test_fetch_file_limit_enforces_rlimit_fsize_directly(self):
+        """Direct oracle for sign.fetch_file_limit (#20491)."""
+        for bad in (0, -1):
+            with self.assertRaises(sign.SignError):
+                sign.fetch_file_limit(bad)
+
+        with tempfile.TemporaryDirectory(prefix="xpf-20491-rlimit.") as temp:
+            out_path = os.path.join(temp, "probe.bin")
+            # Child verifies the soft RLIMIT_FSIZE and writes 4096 bytes in a
+            # loop (first write(2) from offset 0 may short-write up to the
+            # 32-byte limit; the subsequent write past offset 32 triggers
+            # SIGXFSZ / EFBIG). Exit with sentinel 42 iff EFBIG is raised so a
+            # failed `assert soft == 32` (exit 1) can never masquerade as pass.
+            code = (
+                "import errno, os, resource, sys\n"
+                "soft, _ = resource.getrlimit(resource.RLIMIT_FSIZE)\n"
+                "assert soft == 32, f'got soft={soft}'\n"
+                "fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
+                "buf = memoryview(b'A' * 4096)\n"
+                "sent = 0\n"
+                "try:\n"
+                "    while sent < len(buf):\n"
+                "        n = os.write(fd, buf[sent:])\n"
+                "        if n <= 0:\n"
+                "            sys.exit(2)\n"
+                "        sent += n\n"
+                "except OSError as exc:\n"
+                "    if exc.errno == errno.EFBIG:\n"
+                "        sys.exit(42)\n"
+                "    raise\n"
+                "finally:\n"
+                "    os.close(fd)\n"
+            )
+            res = subprocess.run(
+                [sys.executable, "-c", code, out_path],
+                preexec_fn=sign.fetch_file_limit(32),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+            self.assertIn(
+                res.returncode, (-signal.SIGXFSZ, 42),
+                f"expected SIGXFSZ or EFBIG sentinel (42), got rc={res.returncode} "
+                f"stderr={res.stderr.decode(errors='replace')!r}",
+            )
+            self.assertTrue(os.path.exists(out_path), "child never wrote to output file")
+            written = os.path.getsize(out_path)
+            self.assertGreater(written, 0)
+            self.assertLessEqual(written, 32)
+
+            # Respects a stricter inherited soft limit rather than raising it.
+            tighter_code = (
+                "import resource, sys\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "import sign\n"
+                "_, hard = resource.getrlimit(resource.RLIMIT_FSIZE)\n"
+                "resource.setrlimit(resource.RLIMIT_FSIZE, (16, hard))\n"
+                "sign.fetch_file_limit(64)()\n"
+                "soft, _ = resource.getrlimit(resource.RLIMIT_FSIZE)\n"
+                "assert soft == 16, f'soft raised to {soft}'\n"
+            )
+            tighter = subprocess.run(
+                [sys.executable, "-c", tighter_code, str(_DIST)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(tighter.returncode, 0, tighter.stderr)
+
+    def test_download_to_enforces_rlimit_fsize_without_curl_max_filesize(self):
+        """Isolate preexec_fn=fetch_file_limit from curl >= 8.4 --max-filesize (#20491).
+
+        Stripping --max-filesize emulates pre-8.4 curl on chunked responses:
+        without preexec_fn=sign.fetch_file_limit(max_bytes) in xpf-deploy.py,
+        curl downloads the full 4096-byte body and this test fails.
+        """
+        orig_argv = sign.curl_fetch_argv
+
+        def no_max_filesize(*args, **kwargs):
+            return self._strip_max_filesize(orig_argv(*args, **kwargs))
+
+        with tempfile.TemporaryDirectory(prefix="xpf-20491-rlimit-dl.") as temp:
+            dst = os.path.join(temp, "xpf-1.2.3.qcow2")
+            with mock.patch.object(sign, "curl_fetch_argv", side_effect=no_max_filesize):
+                with self.assertRaises(SystemExit):
+                    deploy._download_to(self.base + "/chunked", dst, temp,
+                                        max_bytes=32, max_time=5)
+            self.assertFalse(os.path.exists(dst))
+            self.assertEqual(os.listdir(temp), [])
+
+            opt_dst = os.path.join(temp, "xpf-1.2.3.qcow2.minisig")
+            with mock.patch.object(sign, "curl_fetch_argv", side_effect=no_max_filesize):
+                ok = deploy._download_optional_to(
+                    self.base + "/chunked", opt_dst, temp,
+                    max_bytes=32, max_time=5)
+            self.assertFalse(ok)
+            self.assertFalse(os.path.exists(opt_dst))
+            self.assertEqual(os.listdir(temp), [])
+
+            # Positive control: with both --max-filesize stripped AND
+            # fetch_file_limit neutralized, curl downloads the full 4096 bytes,
+            # proving the refusal above came solely from preexec_fn.
+            ctrl_dst = os.path.join(temp, "control.qcow2")
+            with mock.patch.object(sign, "curl_fetch_argv", side_effect=no_max_filesize), \
+                    mock.patch.object(sign, "fetch_file_limit", return_value=None):
+                deploy._download_to(self.base + "/chunked", ctrl_dst, temp,
+                                    max_bytes=32, max_time=5)
+            self.assertEqual(os.path.getsize(ctrl_dst), 4096)
 
     def test_http_redirect_cannot_downgrade_protocol(self):
         with tempfile.TemporaryDirectory(prefix="xpf-10853-redirect.") as temp:
