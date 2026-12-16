@@ -39,6 +39,10 @@ func (s *Server) interfacesHandler(w http.ResponseWriter, _ *http.Request) {
 			Name:           ifName,
 			Zone:           binding.Zone,
 			ZoneQuarantine: restInterfaceZoneQuarantine(binding),
+			// #20361: default Unavailable true and clear it only after a
+			// successful dataplane counter read so absent netdevs and unloaded
+			// dataplanes never present unread zeros as authoritative idle counts.
+			Unavailable: true,
 		}
 		if err == nil {
 			is.Ifindex = iface.Index
@@ -54,6 +58,7 @@ func (s *Server) interfacesHandler(w http.ResponseWriter, _ *http.Request) {
 					is.RxBytes = ctrs.RxBytes
 					is.TxPackets = ctrs.TxPackets
 					is.TxBytes = ctrs.TxBytes
+					is.Unavailable = false
 				case errors.Is(err, dataplane.ErrInterfaceCountersNotApplicable):
 					// #19503: design-unbound non-AF_XDP interfaces and logical
 					// VLAN children have no per-interface userspace counter

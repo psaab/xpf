@@ -109,13 +109,15 @@ type InterfaceStats struct {
 	// non-ethtool devices.
 	HWDrops *nicstats.HWDrops `json:"hw_drops,omitempty"`
 	// Unavailable is true when per-interface dataplane counters are not
-	// available for this row — either because the read FAILED (#3464) or
-	// because userspace per-interface counters do not apply to this interface
+	// available for this row — because the dataplane is unloaded or the kernel
+	// netdev is absent (#20361), because the read FAILED (#3464), or because
+	// userspace per-interface counters do not apply to this interface
 	// (design-unbound non-AF_XDP netdev or logical VLAN child; #19503). The
 	// counter fields above are then left at 0 and are NOT authoritative, so a
-	// real idle bound interface stays distinguishable. Omitted (false) when
-	// counters read successfully. Both REST surfaces (/stats/interfaces and
-	// /interfaces) set it uniformly, mirroring gRPC InterfaceInfo.unavailable.
+	// real idle bound interface stays distinguishable. Omitted (false) only
+	// when counters read successfully. Both REST surfaces (/stats/interfaces
+	// and /interfaces) honor this contract, mirroring gRPC
+	// InterfaceInfo.unavailable.
 	Unavailable bool `json:"unavailable,omitempty"`
 	// ZoneQuarantine is a presence-safe structured zone-binding quarantine
 	// verdict (#19565), mirroring ZoneInfo.Quarantine (#10531) and gRPC
