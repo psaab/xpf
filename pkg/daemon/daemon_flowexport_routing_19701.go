@@ -20,20 +20,54 @@ type flowRoutePrefix struct {
 	prefix     netip.Prefix
 	nextHop    net.IP
 	preference int
+	isStatic   bool
 }
 
 type flowRoutingTable struct {
-	v4Routes []flowRoutePrefix
-	v6Routes []flowRoutePrefix
-	v4Local  []netip.Prefix
-	v6Local  []netip.Prefix
-	localAS  uint32
+	v4Routes          []flowRoutePrefix
+	v6Routes          []flowRoutePrefix
+	v4Local           []netip.Prefix
+	v6Local           []netip.Prefix
+	localAS           uint32
+	hasDynamicRouting bool
+	dynamicIncomplete bool
 }
 
 type flowRoutingSnapshot struct {
-	unitToVRF map[string]uint32
-	bareToVRF map[string]uint32
-	tables    map[uint32]*flowRoutingTable
+	unitToVRF           map[string]uint32
+	bareToVRF           map[string]uint32
+	tables              map[uint32]*flowRoutingTable
+	dynamicImportFailed bool
+}
+
+// flowLearnedRouteImport indirection allows deterministic dynamic-RIB snapshot
+// tests without touching host kernel routing tables (#20347).
+var flowLearnedRouteImport = routing.ImportLearnedRoutes
+
+func dynamicProtocolPreference(proto string) (int, bool) {
+	switch proto {
+	case "ospf":
+		return 10, true
+	case "isis":
+		return 15, true
+	case "rip":
+		return 100, true
+	case "bgp":
+		return 170, true
+	default:
+		return 0, false
+	}
+}
+
+func protocolsHaveDynamicRouting(p config.ProtocolsConfig) bool {
+	return p.BGP != nil || p.OSPF != nil || p.OSPFv3 != nil || p.ISIS != nil || p.RIP != nil
+}
+
+func instanceHasDynamicRouting(ri *config.RoutingInstanceConfig) bool {
+	if ri == nil {
+		return false
+	}
+	return ri.BGP != nil || ri.OSPF != nil || ri.OSPFv3 != nil || ri.ISIS != nil || ri.RIP != nil
 }
 
 // configHasFlowExport reports whether cfg configures any flow-monitoring or
@@ -107,7 +141,7 @@ func (d *Daemon) buildFlowRoutingSnapshot(cfg *config.Config) *flowRoutingSnapsh
 			if nh == nil {
 				continue
 			}
-			entry := flowRoutePrefix{prefix: pfx, nextHop: nh, preference: nhPref}
+			entry := flowRoutePrefix{prefix: pfx, nextHop: nh, preference: nhPref, isStatic: true}
 			if isV6 {
 				t.v6Routes = append(t.v6Routes, entry)
 			} else {
@@ -120,10 +154,12 @@ func (d *Daemon) buildFlowRoutingSnapshot(cfg *config.Config) *flowRoutingSnapsh
 	// Default routing table (VRF ID 0).
 	defTable := ensureTable(0)
 	defTable.localAS = cfg.RoutingOptions.AutonomousSystem
+	defTable.hasDynamicRouting = protocolsHaveDynamicRouting(cfg.Protocols)
 	addStaticRoutes(defTable, cfg.RoutingOptions.StaticRoutes, false)
 	addStaticRoutes(defTable, cfg.RoutingOptions.Inet6StaticRoutes, true)
 
 	// Per-routing-instance VRF tables.
+	var instanceTables []int
 	for _, ri := range cfg.RoutingInstances {
 		if ri == nil {
 			continue
@@ -135,7 +171,11 @@ func (d *Daemon) buildFlowRoutingSnapshot(cfg *config.Config) *flowRoutingSnapsh
 		if vrfID == 0 {
 			continue
 		}
+		instanceTables = append(instanceTables, int(vrfID))
 		t := ensureTable(vrfID)
+		if instanceHasDynamicRouting(ri) {
+			t.hasDynamicRouting = true
+		}
 		if ri.AutonomousSystem > 0 {
 			t.localAS = ri.AutonomousSystem
 		} else {
@@ -231,6 +271,61 @@ func (d *Daemon) buildFlowRoutingSnapshot(cfg *config.Config) *flowRoutingSnapsh
 		}
 	}
 
+	// #20347: incorporate kernel-selected dynamic routing protocol entries
+	// (BGP/OSPF/IS-IS/RIP) into the snapshot so cold-cache lookups never emit
+	// a shadowed static gateway over a more-specific dynamic route. On import
+	// failure or route-cap truncation, mark the dynamic snapshot incomplete so
+	// cache-miss lookups fail closed (omit NextHopIP) instead of asserting an
+	// unverified static route.
+	if flowLearnedRouteImport != nil {
+		learned, err := flowLearnedRouteImport(routing.LearnedRouteTableIDs(instanceTables))
+		if err != nil {
+			snap.dynamicImportFailed = true
+		} else {
+			for _, lr := range learned {
+				pref, ok := dynamicProtocolPreference(lr.Protocol)
+				if !ok {
+					continue
+				}
+				var vrfID uint32
+				if lr.TableID > 0 && lr.TableID != 254 && lr.TableID != 255 {
+					vrfID = uint32(lr.TableID)
+				}
+				t := ensureTable(vrfID)
+				t.hasDynamicRouting = true
+				if totalRoutes >= maxFlowRoutingSnapshotRoutes {
+					t.dynamicIncomplete = true
+					continue
+				}
+				pfx, err := netip.ParsePrefix(strings.TrimSpace(lr.Destination))
+				if err != nil {
+					continue
+				}
+				pfx = pfx.Masked()
+				isV6 := pfx.Addr().Is6()
+				var nh net.IP
+				if !lr.Discard && !lr.Reject {
+					for _, rawNH := range lr.NextHops {
+						if ip := parseFamilyIP(rawNH, isV6); ip != nil {
+							nh = ip
+							break
+						}
+					}
+					if nh == nil {
+						continue
+					}
+				}
+				entry := flowRoutePrefix{prefix: pfx, nextHop: nh, preference: pref, isStatic: false}
+				if isV6 {
+					t.v6Routes = append(t.v6Routes, entry)
+				} else {
+					t.v4Routes = append(t.v4Routes, entry)
+				}
+				totalRoutes++
+			}
+		}
+	}
+
 	// Sort each table's prefixes longest-first, breaking same-prefix ties by
 	// lowest route preference (best administrative distance, #20277).
 	for _, t := range snap.tables {
@@ -271,6 +366,10 @@ func selectStaticNextHop(nhs []config.NextHopEntry, isV6 bool, routePref int) (n
 }
 
 func parseFamilyIP(raw string, isV6 bool) net.IP {
+	// Kernel-learned next-hops from routing.ImportLearnedRoutes carry an
+	// egress-device scope suffix ("<gw>@<netdev>", e.g. "198.51.100.1@ge-0-0-0"
+	// or "fe80::1@ge-0-0-0"); strip the suffix before parsing (#20347).
+	raw, _, _ = strings.Cut(strings.TrimSpace(raw), "@")
 	ip := net.ParseIP(strings.TrimSpace(raw))
 	if ip == nil {
 		return nil
@@ -376,6 +475,16 @@ func (s *flowRoutingSnapshot) lookupNextHop(vrfID uint32, dst net.IP, isV6 bool)
 			// Connected local subnet beats an equal-or-less-specific static
 			// route (e.g. directly-connected /24 or /64 beats static /0).
 			if bestLocalBits >= r.prefix.Bits() {
+				return nil
+			}
+			// #20347: do not assert an unverified static-route gateway as
+			// authoritative on a FIB-cache miss when dynamic routing is active
+			// or the dynamic RIB snapshot is incomplete; leave NextHopIP unset
+			// until the asynchronous FIB lookup populates the cache.
+			if r.isStatic && (t.hasDynamicRouting || t.dynamicIncomplete || s.dynamicImportFailed) {
+				return nil
+			}
+			if !r.isStatic && (t.dynamicIncomplete || s.dynamicImportFailed) {
 				return nil
 			}
 			return r.nextHop
