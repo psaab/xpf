@@ -50,7 +50,7 @@ func (c *xpfCollector) initUserspaceMPLSDescriptors() {
 	)
 	c.userspaceMPLSLFIBEntries = prometheus.NewDesc(
 		"xpf_mpls_lfib_entries",
-		"Current number of operator-installed MPLS LFIB entries.",
+		"Current number of MPLS LFIB entries (static operator-installed and dynamic LDP/BGP-LU labels).",
 		nil, nil,
 	)
 	c.userspaceMPLSLabelPacketsTotal = prometheus.NewDesc(

@@ -119,3 +119,54 @@ func TestTailscalePeersMetricConnectivityStates19626(t *testing.T) {
 		}
 	}
 }
+
+// TestTailscaleDisabledEmitsZeroEnabledGauge20359 pins the #20359 contract:
+// when Tailscale is disabled, xpf_tailscale_enabled emits 0 (matching its HELP
+// promise so `xpf_tailscale_enabled == 0` alerts can fire) while active-only
+// runtime series remain omitted.
+func TestTailscaleDisabledEmitsZeroEnabledGauge20359(t *testing.T) {
+	srv := NewServer(Config{
+		TailscaleStatusFn: func() tailscale.Status {
+			return tailscale.Status{
+				Enabled:   false,
+				Interface: "ts0",
+			}
+		},
+	})
+	reg := prometheus.NewPedanticRegistry()
+	if err := reg.Register(newCollector(srv)); err != nil {
+		t.Fatalf("Register collector: %v", err)
+	}
+	mfs, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	var foundEnabled bool
+	for _, mf := range mfs {
+		switch mf.GetName() {
+		case "xpf_tailscale_enabled":
+			foundEnabled = true
+			if len(mf.GetMetric()) != 1 {
+				t.Fatalf("xpf_tailscale_enabled metric count = %d, want 1", len(mf.GetMetric()))
+			}
+			m := mf.GetMetric()[0]
+			if got := m.GetGauge().GetValue(); got != 0 {
+				t.Errorf("xpf_tailscale_enabled = %v, want 0 when disabled", got)
+			}
+			var iface string
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == "interface" {
+					iface = lp.GetValue()
+				}
+			}
+			if iface != "ts0" {
+				t.Errorf("xpf_tailscale_enabled interface label = %q, want ts0", iface)
+			}
+		case "xpf_tailscale_peers", "xpf_tailscale_ha_active", "xpf_tailscale_routes":
+			t.Errorf("active-only metric %q must not emit when Tailscale is disabled", mf.GetName())
+		}
+	}
+	if !foundEnabled {
+		t.Fatal("expected xpf_tailscale_enabled{interface=\"ts0\"} = 0 when Tailscale is disabled")
+	}
+}

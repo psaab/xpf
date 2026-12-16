@@ -72,12 +72,13 @@ func (c *xpfCollector) emitTailscaleMetrics(ch chan<- prometheus.Metric) {
 		return
 	}
 	st := c.deps.tailscaleStatusFn()
-	if !st.Enabled {
-		return
-	}
 	iface := st.Interface
 	if iface == "" {
 		iface = "ts0"
+	}
+	if !st.Enabled {
+		c.emitConstMetric(ch, c.tailscaleEnabled, prometheus.GaugeValue, 0.0, iface)
+		return
 	}
 	haActive := 0.0
 	if st.HAActive {
