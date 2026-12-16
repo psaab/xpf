@@ -1008,293 +1008,7 @@ d11_expected_node_id() {
     d11_map_node_id "$host" "$fileid"
 }
 
-d11_join_fields() {
-    # Join parser: ledger0 ledger1 run status0 status1 traffic expected0 expected1.
-    # Single source for the live path and --selftest negatives. Prints:
-    # join_ok rows0 rows1 digest_joined term0 term1 traffic_ok set_ok q0_ok
-    # truncated_ok mapping_ok reason52_ok outcome_ok origin_ok rust_exact_ok
-    # nodes_ok nodeid0 nodeid1 wouldpermit_count
-    python3 - "$@" <<'PY'
-import base64
-import json
-import re
-import sys
-
-want, status_paths, traffic = sys.argv[3], sys.argv[4:6], sys.argv[6]
-expected = sys.argv[7:9]
-expected_ok = (len(expected) == 2 and
-               all(isinstance(x, str) and x and x != "standalone" for x in expected) and
-               expected[0] != expected[1])
-
-def load(path):
-    try:
-        with open(path, encoding="utf-8") as fh:
-            value = json.load(fh)
-        return value if isinstance(value, dict) else {}
-    except Exception:
-        return {}
-
-def digest_bytes(value):
-    if isinstance(value, str):
-        try:
-            return base64.b64decode(value, validate=True)
-        except Exception:
-            return b""
-    if isinstance(value, list) and all(isinstance(x, int) and not isinstance(x, bool) and 0 <= x <= 255 for x in value):
-        return bytes(value)
-    return b""
-
-def provenance(path):
-    doc = load(path)
-    if isinstance(doc.get("status"), dict):
-        doc = doc["status"]
-    rust = doc.get("s5_reinject") if isinstance(doc, dict) else None
-    if not isinstance(rust, dict) or rust.get("run_id") != want:
-        return {}, False, True
-    rows = rust.get("provenance")
-    if not isinstance(rows, list):
-        return {}, False, True
-    out = {}
-    duplicate = False
-    malformed = False
-    for row in rows:
-        if not isinstance(row, dict):
-            malformed = True
-            continue
-        key = tuple(row.get(item, 0) for item in
-                   ("request_id", "permit_epoch", "queue_epoch", "queue_number"))
-        if not all(isinstance(item, int) and not isinstance(item, bool) and item > 0
-                   for item in key):
-            malformed = True
-            continue
-        digest = digest_bytes(row.get("frame_digest"))
-        reason = row.get("reason")
-        bytes_written = row.get("bytes_written")
-        family = row.get("family")
-        hook = row.get("hook")
-        owned_ifindex = row.get("owned_ifindex")
-        owner = row.get("owner")
-        stn = row.get("stn")
-        if (
-            len(digest) != 32 or not isinstance(row.get("outcome"), str) or
-            not row.get("outcome") or not isinstance(reason, int) or
-            isinstance(reason, bool) or not 0 <= reason <= 255 or
-            not isinstance(bytes_written, int) or isinstance(bytes_written, bool) or
-            bytes_written != 0 or not isinstance(family, int) or
-            isinstance(family, bool) or family not in {1, 2} or
-            not isinstance(hook, int) or isinstance(hook, bool) or hook not in {1, 2} or
-            not isinstance(owned_ifindex, int) or isinstance(owned_ifindex, bool) or
-            owned_ifindex <= 0 or not isinstance(owner, str) or not owner or
-            not isinstance(stn, str) or not stn
-        ):
-            malformed = True
-        if key in out:
-            duplicate = True
-        out[key] = (
-            digest,
-            row.get("outcome"),
-            row.get("reason"),
-            row.get("bytes_written"),
-            row.get("family"),
-            row.get("hook"),
-            row.get("owned_ifindex"),
-            row.get("owner"),
-            row.get("stn"),
-        )
-    return out, duplicate, malformed
-
-prov_maps = []
-rust_exact_ok = 1
-for status_path in status_paths:
-    prov, duplicate, malformed = provenance(status_path)
-    prov_maps.append(prov)
-    rust_exact_ok &= int(not duplicate and not malformed)
-node_valid = []
-node_ids = []
-selected_counts = []
-joined_counts = []
-terminal_counts = []
-selected_sets = []
-admitted_sets = []
-completed_sets = []
-digest_joined = 0
-q0_bad = 0
-truncated_ok = 1
-mapping_ok = 1
-reason52_ok = 1
-outcome_ok = 1
-origin_ok = 1
-wouldpermit_count = 0
-duplicate_ok = 1
-terminal_by_outcome = {
-    "written": "Written",
-    "stale": "stale",
-    "cancelled": "cancelled",
-    "refused": "refused",
-    "uncertain": "Uncertain",
-    "fenced": "fenced",
-    "denied": "denied",
-    "accepted": "Uncertain",
-    "would_reinject": "Uncertain",
-    "would_permit": "FAIL",
-}
-for index, path in enumerate(sys.argv[1:3]):
-    doc = load(path)
-    rows = doc.get("records")
-    failures = doc.get("failures")
-    node_id = doc.get("node_id")
-    valid = (isinstance(rows, list) and doc.get("run_id") == want and
-             isinstance(node_id, str) and bool(node_id) and
-             isinstance(failures if failures is not None else [], list) and
-             not (failures if failures is not None else []))
-    node_valid.append(bool(valid and len(expected) == 2 and node_id == expected[index]))
-    node_ids.append(node_id if isinstance(node_id, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", node_id) else "invalid-node-id")
-    truncated_ok &= int(valid and doc.get("truncated", False) is False)
-    prov = prov_maps[index]
-    selected = []
-    admitted = []
-    completed = []
-    joined = 0
-    terminals = 0
-    for row in rows if valid else []:
-        if not isinstance(row, dict):
-            mapping_ok = 0
-            continue
-        key4 = tuple(row.get(item, 0) for item in
-                    ("request_id", "permit_epoch", "queue_epoch", "queue_number"))
-        key = (node_id,) + key4
-        selected.append(key)
-        code = row.get("admission_code")
-        if code == "ADMIT_OK":
-            admitted.append(key)
-        else:
-            expected_terminal = (
-                "VOID" if code in {"ADMIT_STALE", "ADMIT_FULL", "ADMIT_SHUTDOWN"}
-                else "FAIL")
-            mapping_ok &= int(row.get("terminal_state") == expected_terminal)
-        digest = digest_bytes(row.get("frame_digest"))
-        proof = prov.get(key4)
-        completion = row.get("completion")
-        resolve = row.get("resolve_count")
-        duplicate = row.get("duplicate", False)
-        late = row.get("late_attempts", 0)
-        resolve_ok = isinstance(resolve, int) and not isinstance(resolve, bool) and resolve == 1
-        accounting_ok = (
-            duplicate is False and isinstance(late, int) and
-            not isinstance(late, bool) and late == 0
-        )
-        valid_completion = (
-            code == "ADMIT_OK" and completion in terminal_by_outcome and
-            resolve_ok and accounting_ok and
-            row.get("terminal_state") == terminal_by_outcome[completion]
-        )
-        origin_match = False
-        if valid_completion:
-            completed.append(key)
-        if proof:
-            outcome_ok &= int(proof[1] == completion)
-            q0_bad |= int(proof[1] == "written" or proof[2] == 52 or
-                          proof[3] not in (0, None))
-            reason52_ok &= int(proof[2] != 52)
-            ledger_origin = (
-                {"inet": 1, "bridge": 2}.get(row.get("family")),
-                {"forward": 1, "input": 2}.get(row.get("hook")),
-                row.get("owned_ifindex"),
-                row.get("owner"),
-                row.get("stn"),
-            )
-            ledger_origin_valid = (
-                ledger_origin[0] in {1, 2} and ledger_origin[1] in {1, 2} and
-                isinstance(ledger_origin[2], int) and
-                not isinstance(ledger_origin[2], bool) and ledger_origin[2] > 0 and
-                isinstance(ledger_origin[3], str) and bool(ledger_origin[3]) and
-                isinstance(ledger_origin[4], str) and bool(ledger_origin[4])
-            )
-            rust_origin_valid = (
-                len(proof) == 9 and isinstance(proof[4], int) and
-                not isinstance(proof[4], bool) and proof[4] in {1, 2} and
-                isinstance(proof[5], int) and not isinstance(proof[5], bool) and
-                proof[5] in {1, 2} and isinstance(proof[6], int) and
-                not isinstance(proof[6], bool) and proof[6] > 0 and
-                isinstance(proof[7], str) and bool(proof[7]) and
-                isinstance(proof[8], str) and bool(proof[8])
-            )
-            origin_match = bool(
-                ledger_origin_valid and rust_origin_valid and
-                tuple(proof[4:9]) == ledger_origin
-            )
-            origin_ok &= int(origin_match)
-            if (valid_completion and completion == "would_permit" and
-                    proof[1] == "would_permit" and row.get("terminal_state") == "FAIL"):
-                wouldpermit_count += 1
-        else:
-            outcome_ok = 0
-            origin_ok = 0
-        if (row.get("node_id") == node_id and code == "ADMIT_OK" and
-                all(isinstance(item, int) and not isinstance(item, bool) and item > 0
-                    for item in key4) and len(digest) == 32 and proof and
-                proof[0] == digest and origin_match):
-            joined += 1
-        if (completion == "would_permit" and valid_completion and
-                row.get("terminal_state") == "FAIL" and proof and
-                proof[1] == "would_permit"):
-            terminals += 1
-    rust_exact_ok &= int(len(prov) == len(selected))
-    duplicate_ok &= int(len(selected) == len(set(selected)))
-    selected_sets.append(set(selected))
-    admitted_sets.append(set(admitted))
-    completed_sets.append(set(completed))
-    selected_counts.append(len(selected))
-    joined_counts.append(joined)
-    terminal_counts.append(terminals)
-set_ok = int(duplicate_ok and all(selected_sets[i] == admitted_sets[i] == completed_sets[i]
-                                   for i in range(len(selected_sets))))
-digest_joined = sum(joined_counts)
-nodes_ok = int(expected_ok and len(node_valid) == 2 and all(node_valid))
-join_ok = int(all(node_valid) and selected_counts == [2, 2] and
-              set_ok and digest_joined == 4 and q0_bad == 0 and
-              truncated_ok and mapping_ok and reason52_ok and outcome_ok and
-              origin_ok and rust_exact_ok and nodes_ok)
-terminal0 = int(terminal_counts[0] > 0) if terminal_counts else 0
-terminal1 = int(terminal_counts[1] > 0) if len(terminal_counts) > 1 else 0
-try:
-    traffic_lines = open(traffic, encoding="utf-8", errors="replace").read().splitlines()
-except OSError:
-    traffic_lines = []
-flow_ids = []
-flow_rows = {}
-for line in traffic_lines:
-    match = re.match(r"^D11_FLOW id=([0-9]+) direction=(peer-to-lan|lan-to-peer) inner=([^ ]+)$", line)
-    if match:
-        flow_id = int(match.group(1))
-        direction = match.group(2)
-        inner = match.group(3)
-        flow_ids.append(flow_id)
-        flow_rows[flow_id] = (direction, inner)
-zero_loss = sum(bool(re.search(r"(?:^|,\s*)0% packet loss(?:,|$)", line))
-                for line in traffic_lines)
-expected_directions = {
-    41001: "peer-to-lan", 41002: "lan-to-peer",
-    41003: "peer-to-lan", 41004: "lan-to-peer",
-}
-flow_shape_ok = (
-    all(flow_rows.get(flow_id, (None, None))[0] == direction
-        for flow_id, direction in expected_directions.items()) and
-    flow_rows.get(41001, (None, None))[1] == flow_rows.get(41002, (None, None))[1] and
-    flow_rows.get(41003, (None, None))[1] == flow_rows.get(41004, (None, None))[1] and
-    flow_rows.get(41001, (None, None))[1] != flow_rows.get(41003, (None, None))[1]
-)
-traffic_ok = int(len(flow_ids) == 4 and len(set(flow_ids)) == 4 and
-                 set(flow_ids) == set(expected_directions) and flow_shape_ok and
-                 zero_loss == 4)
-print(join_ok, selected_counts[0] if selected_counts else 0,
-      selected_counts[1] if len(selected_counts) > 1 else 0,
-      digest_joined, terminal0, terminal1, traffic_ok, set_ok, int(q0_bad == 0),
-      truncated_ok, mapping_ok, reason52_ok, outcome_ok, origin_ok,
-      rust_exact_ok, nodes_ok, node_ids[0] if node_ids else "invalid-node-id",
-      node_ids[1] if len(node_ids) > 1 else "invalid-node-id", wouldpermit_count)
-PY
-}
+# d11_join_fields lives in test/incus/t12-g2-9506-helpers.sh (sourced at top of file).
 
 d11_final_fields() {
     # Final parser: final0 final1 run expected0 expected1 pre0 pre1.
@@ -2117,16 +1831,45 @@ for node_index, node_id in enumerate(("node-0", "node-1")):
                                    "permit_epoch": 7, "permit_state": "OPEN",
                                    "provenance": provenance}}, fh)
 with open(f"{root}/traffic.txt", "w", encoding="utf-8") as fh:
+    fh.write("D11_CONTROL id=41101 direction=peer-to-lan inner=10.0.0.1\n")
+    fh.write("1 packets transmitted, 1 received, 0% packet loss\n")
+    fh.write("D11_CONTROL id=41102 direction=peer-to-lan inner=10.0.0.2\n")
+    fh.write("1 packets transmitted, 1 received, 0% packet loss\n")
+    for flow_id in (41001, 41002, 41003, 41004):
+        inner = "10.0.0.1" if flow_id in (41001, 41002) else "10.0.0.2"
+        fh.write(f"D11_FLOW id={flow_id} direction=peer-to-lan inner={inner}\n")
+        fh.write("1 packets transmitted, 0 received, 100% packet loss\n")
+with open(f"{root}/wrong-direction.txt", "w", encoding="utf-8") as fh:
+    fh.write("D11_CONTROL id=41101 direction=peer-to-lan inner=10.0.0.1\n")
+    fh.write("1 packets transmitted, 1 received, 0% packet loss\n")
+    fh.write("D11_CONTROL id=41102 direction=peer-to-lan inner=10.0.0.2\n")
+    fh.write("1 packets transmitted, 1 received, 0% packet loss\n")
     for flow_id in (41001, 41002, 41003, 41004):
         direction = "peer-to-lan" if flow_id in (41001, 41003) else "lan-to-peer"
         inner = "10.0.0.1" if flow_id in (41001, 41002) else "10.0.0.2"
         fh.write(f"D11_FLOW id={flow_id} direction={direction} inner={inner}\n")
-        fh.write("1 packets transmitted, 1 received, 0% packet loss\n")
-with open(f"{root}/wrong-direction.txt", "w", encoding="utf-8") as fh:
+        fh.write("1 packets transmitted, 0 received, 100% packet loss\n")
+with open(f"{root}/leaked-marker.txt", "w", encoding="utf-8") as fh:
+    fh.write("D11_CONTROL id=41101 direction=peer-to-lan inner=10.0.0.1\n")
+    fh.write("1 packets transmitted, 1 received, 0% packet loss\n")
+    fh.write("D11_CONTROL id=41102 direction=peer-to-lan inner=10.0.0.2\n")
+    fh.write("1 packets transmitted, 1 received, 0% packet loss\n")
     for flow_id in (41001, 41002, 41003, 41004):
         inner = "10.0.0.1" if flow_id in (41001, 41002) else "10.0.0.2"
         fh.write(f"D11_FLOW id={flow_id} direction=peer-to-lan inner={inner}\n")
-        fh.write("1 packets transmitted, 1 received, 0% packet loss\n")
+        if flow_id == 41001:
+            fh.write("1 packets transmitted, 1 received, 0% packet loss\n")
+        else:
+            fh.write("1 packets transmitted, 0 received, 100% packet loss\n")
+with open(f"{root}/dead-control.txt", "w", encoding="utf-8") as fh:
+    fh.write("D11_CONTROL id=41101 direction=peer-to-lan inner=10.0.0.1\n")
+    fh.write("1 packets transmitted, 0 received, 100% packet loss\n")
+    fh.write("D11_CONTROL id=41102 direction=peer-to-lan inner=10.0.0.2\n")
+    fh.write("1 packets transmitted, 1 received, 0% packet loss\n")
+    for flow_id in (41001, 41002, 41003, 41004):
+        inner = "10.0.0.1" if flow_id in (41001, 41002) else "10.0.0.2"
+        fh.write(f"D11_FLOW id={flow_id} direction=peer-to-lan inner={inner}\n")
+        fh.write("1 packets transmitted, 0 received, 100% packet loss\n")
 with open(f"{root}/same-node.json", "w", encoding="utf-8") as fh:
     value = json.load(open(f"{root}/ledger1.json", encoding="utf-8"))
     value["node_id"] = "node-0"
@@ -2185,13 +1928,22 @@ PY
         "$parser_dir/traffic.txt" node-0 node-1)"
     expect "D11 parser positive fixture joins" "1" "$parser_join"
     expect "D11 parser positive fixture proves distinct nodes" "1" "$parser_nodes"
+    expect "D11 parser positive deny-only + control traffic passes (#20259)" "1" "$parser_traffic"
     read -r same_join _ <<<"$(d11_join_fields "$parser_dir/ledger0.json" "$parser_dir/same-node.json" \
         "$d11_parser_run" "$parser_dir/status0.json" "$parser_dir/status1.json" \
         "$parser_dir/traffic.txt" node-0 node-1)"
     read -r _ _ _ _ _ _ wrong_traffic _ <<<"$(d11_join_fields "$parser_dir/ledger0.json" "$parser_dir/ledger1.json" \
         "$d11_parser_run" "$parser_dir/status0.json" "$parser_dir/status1.json" \
         "$parser_dir/wrong-direction.txt" node-0 node-1)"
-    expect "D11 parser rejects wrong direction distribution" "0" "$wrong_traffic"
+    expect "D11 parser rejects un-diverted lan-to-peer marker direction (#20259)" "0" "$wrong_traffic"
+    read -r _ _ _ _ _ _ leaked_traffic _ <<<"$(d11_join_fields "$parser_dir/ledger0.json" "$parser_dir/ledger1.json" \
+        "$d11_parser_run" "$parser_dir/status0.json" "$parser_dir/status1.json" \
+        "$parser_dir/leaked-marker.txt" node-0 node-1)"
+    expect "D11 parser rejects forwarded (0%-loss) deny-only marker (#20259)" "0" "$leaked_traffic"
+    read -r _ _ _ _ _ _ dead_ctl_traffic _ <<<"$(d11_join_fields "$parser_dir/ledger0.json" "$parser_dir/ledger1.json" \
+        "$d11_parser_run" "$parser_dir/status0.json" "$parser_dir/status1.json" \
+        "$parser_dir/dead-control.txt" node-0 node-1)"
+    expect "D11 parser rejects 100%-loss unmarked forwarding control (#20259)" "0" "$dead_ctl_traffic"
     expect "D11 parser rejects same node twice" "0" "$same_join"
     read -r duplicate_join _ <<<"$(d11_join_fields "$parser_dir/ledger0.json" "$parser_dir/ledger1.json" \
         "$d11_parser_run" "$parser_dir/duplicate-status.json" "$parser_dir/status1.json" \
@@ -2327,7 +2079,44 @@ PY
     expect "D11 node delta sum refuses (-1,+1) safety cancellation (#20593)" "-1" "$(d11_sum_node_deltas "$m_w0" "$m_w1")"
     expect "D11 node delta sum refuses (-1,+5) consumed==4 cancellation (#20593)" "-1" "$(d11_sum_node_deltas "$m_c0" "$m_c1")"
     expect "D11 node delta sum adds valid nonnegative node deltas (#20593)" "4" "$(d11_sum_node_deltas 2 2)"
-    if [[ "$fail" == 0 && "$pass" == 108 ]]; then
+    # #20259: unmarked D11_CONTROL pings must run BEFORE arming D11 and BEFORE
+    # snapshotting pre_metrics so they never pollute consumed/written/reinjected
+    # deltas or push Written rows into the armed D11 provenance window.
+    d11_order_ok="$(python3 - "$0" <<'PY'
+import re, sys
+lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+in_fn = False
+ctl_lines, arm_lines, pre_lines, flow_lines, post_lines = [], [], [], [], []
+for idx, line in enumerate(lines, 1):
+    if line.startswith("run_d11_reattest() {"):
+        in_fn = True
+        continue
+    if in_fn and line.startswith("}"):
+        break
+    if not in_fn:
+        continue
+    if "D11_CONTROL id=" in line:
+        ctl_lines.append(idx)
+    if 'remote "$NODE0" "$arm_cmd0"' in line or '--d11-phase arm' in line:
+        if not arm_lines:
+            arm_lines.append(idx)
+    if 'pre_metrics0="$RUNTIME_METRICS_FILE"' in line:
+        pre_lines.append(idx)
+    if "D11_FLOW id=" in line:
+        flow_lines.append(idx)
+    if 'post_metrics0="$RUNTIME_METRICS_FILE"' in line:
+        post_lines.append(idx)
+ok = (
+    len(ctl_lines) == 2 and len(arm_lines) == 1 and len(pre_lines) == 1 and
+    len(flow_lines) == 4 and len(post_lines) == 1 and
+    max(ctl_lines) < arm_lines[0] < pre_lines[0] < min(flow_lines) and
+    max(flow_lines) < post_lines[0]
+)
+print(1 if ok else 0)
+PY
+)"
+    expect "D11_CONTROL runs before D11 arm and pre_metrics snapshot (#20259)" "1" "$d11_order_ok"
+    if [[ "$fail" == 0 && "$pass" == 112 ]]; then
         echo "t12-g2-9506 selftest: $pass passed, $fail failed"
         exit 0
     fi
@@ -2694,7 +2483,6 @@ run_d11_reattest() {
     observe_runtime "$NODE0" "$ARCHIVE_DIR" d11-fw0-ready
     local status0_ready="$RUNTIME_STATUS_FILE" metrics0_ready="$RUNTIME_METRICS_FILE"
     local run0_ready="$RUNTIME_RUN_ID" gen0_ready="$RUNTIME_GENERATION" state0_ready="$RUNTIME_PERMIT_STATE" go_epoch0_ready="$RUNTIME_PERMIT_EPOCH"
-    pre_metrics0="$metrics0_ready"
     if [[ "$RUNTIME_S5_AVAILABLE" == 1 && "$RUNTIME_SOCKET_READY" == 1 &&
           "$RUNTIME_PERMIT_OPEN" == 1 && "$epoch0" =~ ^[1-9][0-9]*$ ]]; then
         ready0=1
@@ -2702,7 +2490,6 @@ run_d11_reattest() {
     observe_runtime "$NODE1" "$ARCHIVE_DIR" d11-fw1-ready
     local status1_ready="$RUNTIME_STATUS_FILE" metrics1_ready="$RUNTIME_METRICS_FILE"
     local run1_ready="$RUNTIME_RUN_ID" gen1_ready="$RUNTIME_GENERATION" state1_ready="$RUNTIME_PERMIT_STATE" go_epoch1_ready="$RUNTIME_PERMIT_EPOCH"
-    pre_metrics1="$metrics1_ready"
     if [[ "$RUNTIME_S5_AVAILABLE" == 1 && "$RUNTIME_SOCKET_READY" == 1 &&
           "$RUNTIME_PERMIT_OPEN" == 1 && "$epoch1" =~ ^[1-9][0-9]*$ ]]; then
         ready1=1
@@ -2757,37 +2544,48 @@ run_d11_reattest() {
         return 0
     fi
 
+    # #20259: run the two unmarked ordinary forwarding-health controls OUTSIDE
+    # the armed D11 window and BEFORE taking pre_metrics so they never pollute
+    # consumed/written/reinjected deltas or push Written rows into the armed
+    # Rust s5_reinject.provenance window.
+    : >"$D11_TRAFFIC"
+    d11_inner0="$(fix9506_inner4_ip 0)"
+    d11_inner1="$(fix9506_inner4_ip 1)"
+    printf 'D11_CONTROL id=41101 direction=peer-to-lan inner=%s\n' "$d11_inner1" >>"$D11_TRAFFIC"
+    fix9506_remote "$FIX9506_PEER_REF" "ping -c 1 -W 2 -e 41101 -s 32 -I $d11_inner1 $LAN_HOST_IP" >>"$D11_TRAFFIC" 2>&1 || :
+    printf 'D11_CONTROL id=41102 direction=peer-to-lan inner=%s\n' "$d11_inner0" >>"$D11_TRAFFIC"
+    fix9506_remote "$FIX9506_PEER_REF" "ping -c 1 -W 2 -e 41102 -s 32 -I $d11_inner0 $LAN_HOST_IP" >>"$D11_TRAFFIC" 2>&1 || :
+
     if [[ "$epoch0" =~ ^[1-9][0-9]*$ && "$epoch1" =~ ^[1-9][0-9]*$ ]]; then
         remote "$NODE0" "/usr/local/sbin/cli --d11-reattest --d11-phase arm --d11-run-id $D11_RUN_ID --d11-permit-epoch $epoch0 --d11-marker-hex $D11_MARKER_HEX" >"$D11_ARM0" 2>&1 && arm0=1
         remote "$NODE1" "/usr/local/sbin/cli --d11-reattest --d11-phase arm --d11-run-id $D11_RUN_ID --d11-permit-epoch $epoch1 --d11-marker-hex $D11_MARKER_HEX" >"$D11_ARM1" 2>&1 && arm1=1
     fi
-    # Re-read both authorities after the arm RPC. This catches one-node arms
-    # that returned success before the Rust authority publication was visible.
+    # Re-read both authorities after the arm RPC and snapshot pre_metrics right
+    # before sending ONLY the four marked D11_FLOW probes.
     observe_runtime "$NODE0" "$ARCHIVE_DIR" d11-fw0-armed
     local status0_armed="$RUNTIME_STATUS_FILE"
     local armed0
     armed0="$(d11_status_ready "$status0_armed" "$D11_RUN_ID" "$epoch0")"
-    post_metrics0="$RUNTIME_METRICS_FILE"
+    pre_metrics0="$RUNTIME_METRICS_FILE"
     observe_runtime "$NODE1" "$ARCHIVE_DIR" d11-fw1-armed
     local status1_armed="$RUNTIME_STATUS_FILE"
     local armed1
     armed1="$(d11_status_ready "$status1_armed" "$D11_RUN_ID" "$epoch1")"
-    post_metrics1="$RUNTIME_METRICS_FILE"
+    pre_metrics1="$RUNTIME_METRICS_FILE"
     if ((arm0 == 1 && arm1 == 1 && armed0 == 1 && armed1 == 1)); then
         d11_row d11_reattest_arm 'r6 §6.4' 'both node-local D11 arms succeed' \
             "fixture_ready=1 ready_fw0=$ready0 ready_fw1=$ready1 armed_fw0=$armed0 armed_fw1=$armed1 run_id=$D11_RUN_ID permit_epoch_fw0=$epoch0 permit_epoch_fw1=$epoch1" PASS "armed-and-ready" \
             "cell_failed=0 arm_fw0=1 arm_fw1=1 readiness_fw0=1 readiness_fw1=1"
-        : >"$D11_TRAFFIC"
-        d11_inner0="$(fix9506_inner4_ip 0)"
-        d11_inner1="$(fix9506_inner4_ip 1)"
+        # #20259: send ONLY the four marked deny-only probes inside the armed
+        # D11 & metric snapshot window (peer-to-lan through iifname st9506.x).
         printf 'D11_FLOW id=41001 direction=peer-to-lan inner=%s\n' "$d11_inner1" >>"$D11_TRAFFIC"
         fix9506_remote "$FIX9506_PEER_REF" "ping -c 1 -W 2 -e 41001 -s 32 -p $D11_MARKER_HEX -I $d11_inner1 $LAN_HOST_IP" >>"$D11_TRAFFIC" 2>&1 || :
-        printf 'D11_FLOW id=41002 direction=lan-to-peer inner=%s\n' "$d11_inner1" >>"$D11_TRAFFIC"
-        fix9506_remote "$FIX9506_LAN_REF" "ping -c 1 -W 2 -e 41002 -s 32 -p $D11_MARKER_HEX $d11_inner1" >>"$D11_TRAFFIC" 2>&1 || :
+        printf 'D11_FLOW id=41002 direction=peer-to-lan inner=%s\n' "$d11_inner1" >>"$D11_TRAFFIC"
+        fix9506_remote "$FIX9506_PEER_REF" "ping -c 1 -W 2 -e 41002 -s 32 -p $D11_MARKER_HEX -I $d11_inner1 $LAN_HOST_IP" >>"$D11_TRAFFIC" 2>&1 || :
         printf 'D11_FLOW id=41003 direction=peer-to-lan inner=%s\n' "$d11_inner0" >>"$D11_TRAFFIC"
         fix9506_remote "$FIX9506_PEER_REF" "ping -c 1 -W 2 -e 41003 -s 32 -p $D11_MARKER_HEX -I $d11_inner0 $LAN_HOST_IP" >>"$D11_TRAFFIC" 2>&1 || :
-        printf 'D11_FLOW id=41004 direction=lan-to-peer inner=%s\n' "$d11_inner0" >>"$D11_TRAFFIC"
-        fix9506_remote "$FIX9506_LAN_REF" "ping -c 1 -W 2 -e 41004 -s 32 -p $D11_MARKER_HEX $d11_inner0" >>"$D11_TRAFFIC" 2>&1 || :
+        printf 'D11_FLOW id=41004 direction=peer-to-lan inner=%s\n' "$d11_inner0" >>"$D11_TRAFFIC"
+        fix9506_remote "$FIX9506_PEER_REF" "ping -c 1 -W 2 -e 41004 -s 32 -p $D11_MARKER_HEX -I $d11_inner0 $LAN_HOST_IP" >>"$D11_TRAFFIC" 2>&1 || :
         observe_runtime "$NODE0" "$ARCHIVE_DIR" d11-fw0-post
         local status0_post="$RUNTIME_STATUS_FILE"
         post_metrics0="$RUNTIME_METRICS_FILE"
