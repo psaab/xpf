@@ -40,6 +40,7 @@ CLI_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 # Build a proper Debian package with the same staged-member layout consumed by
 # deploy_manifest_sha_from_deb. The hashes are from the bytes dpkg-deb packs.
 mkdir -p "$T/pkg/DEBIAN" "$T/pkg/usr/local/share/xpf/staged"
+chmod 0755 "$T/pkg/DEBIAN"
 cat >"$T/pkg/DEBIAN/control" <<EOF
 Package: xpf
 Version: $VERSION
@@ -52,6 +53,21 @@ printf 'selftest userspace helper payload\n' >"$T/pkg/usr/local/share/xpf/staged
 XPFD_SHA="$(sha256sum "$T/pkg/usr/local/share/xpf/staged/xpfd" | cut -d' ' -f1)"
 HELPER_SHA="$(sha256sum "$T/pkg/usr/local/share/xpf/staged/xpf-userspace-dp" | cut -d' ' -f1)"
 dpkg-deb --build "$T/pkg" "$T/fixture.deb" >/dev/null
+
+mkdir -p "$T/pkg-ctrl/DEBIAN" "$T/pkg-ctrl/usr/local/share/xpf/staged"
+chmod 0755 "$T/pkg-ctrl/DEBIAN"
+cat >"$T/pkg-ctrl/DEBIAN/control" <<EOF
+Package: xpf
+Version: 9.9.0+gmaster
+Architecture: amd64
+Maintainer: selftest <noreply@example.invalid>
+Description: compare-gate hermetic master control fixture
+EOF
+printf 'selftest master control xpfd payload\n' >"$T/pkg-ctrl/usr/local/share/xpf/staged/xpfd"
+printf 'selftest master control helper payload\n' >"$T/pkg-ctrl/usr/local/share/xpf/staged/xpf-userspace-dp"
+CTRL_RUN_SHA="$(sha256sum "$T/pkg-ctrl/usr/local/share/xpf/staged/xpfd" | cut -d' ' -f1)"
+CTRL_HELPER_SHA="$(sha256sum "$T/pkg-ctrl/usr/local/share/xpf/staged/xpf-userspace-dp" | cut -d' ' -f1)"
+dpkg-deb --build "$T/pkg-ctrl" "$T/control-fixture.deb" >/dev/null
 
 write_identity_record() {
 	local idx="$1" host="$2"
@@ -576,6 +592,19 @@ EOF
 	esac
 }
 
+MASTER_SHA_A=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+MASTER_SHA_B=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+write_control_identity() {
+	local out="$1" sha="$2" ver="${3:-9.9.0+gmaster}"
+	{
+		printf 'package=%s\n' "$T/control-fixture.deb"
+		printf 'node0=%s source_sha=%s manifest_sha=%s running_sha=%s cli_sha=%s helper_sha=%s deb_version=%s xpfd_version=working-%s\n' \
+			"$NODE0_REF" "$sha" "$CTRL_RUN_SHA" "$CTRL_RUN_SHA" "$CLI_SHA" "$CTRL_HELPER_SHA" "$ver" "$ver"
+		printf 'node1=%s source_sha=%s manifest_sha=%s running_sha=%s cli_sha=%s helper_sha=%s deb_version=%s xpfd_version=working-%s\n' \
+			"$NODE1_REF" "$sha" "$CTRL_RUN_SHA" "$CTRL_RUN_SHA" "$CLI_SHA" "$CTRL_HELPER_SHA" "$ver" "$ver"
+	} >"$out"
+}
+
 setup_window() {
 	local name="$1" identity_kind="$2" measurement="$3"
 	RUN="$T/$name"
@@ -598,6 +627,7 @@ setup_window() {
 	write_connectivity_log "$CONTROL/connectivity/connectivity.log" pass
 	printf 'verdict=PASS\n' >"$PR/connectivity-comparison.txt"
 	write_identity_variant "$PR/deployed-identity.txt" "$identity_kind"
+	write_control_identity "$CONTROL/deployed-identity.txt" "$MASTER_SHA_A"
 }
 
 run_gate() {
@@ -749,7 +779,9 @@ setup_repeat_dirs() {
 	write_summary "$CONTROL2/throughput/summary.tsv" full
 	printf 'throughput_rc=0\n' >"$PR2/throughput-result.txt"
 	printf 'throughput_rc=0\n' >"$CONTROL2/throughput-result.txt"
+	printf 'post_health_rc=0\n' >"$PR2/post-health-result.txt"
 	write_valid_identity "$PR2/deployed-identity.txt"
+	write_control_identity "$CONTROL2/deployed-identity.txt" "$MASTER_SHA_A"
 }
 
 run_gate_repeat() {
@@ -1252,21 +1284,7 @@ else
 fi
 assert_rejected_before_verdict 'aliased pair-2 dir (symlink repeat_control -> control)'
 
-# (d) Control deployed-identity.txt validation:
-MASTER_SHA_A=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-MASTER_SHA_B=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-CTRL_RUN_SHA=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
-CTRL_HELPER_SHA=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
-write_control_identity() {
-	local out="$1" sha="$2" ver="${3:-9.9.0+gmaster}"
-	{
-		printf 'node0=%s source_sha=%s manifest_sha=%s running_sha=%s cli_sha=%s helper_sha=%s deb_version=%s xpfd_version=working-%s\n' \
-			"$NODE0_REF" "$sha" "$CTRL_RUN_SHA" "$CTRL_RUN_SHA" "$CLI_SHA" "$CTRL_HELPER_SHA" "$ver" "$ver"
-		printf 'node1=%s source_sha=%s manifest_sha=%s running_sha=%s cli_sha=%s helper_sha=%s deb_version=%s xpfd_version=working-%s\n' \
-			"$NODE1_REF" "$sha" "$CTRL_RUN_SHA" "$CTRL_RUN_SHA" "$CLI_SHA" "$CTRL_HELPER_SHA" "$ver" "$ver"
-	} >"$out"
-}
-
+# (d) Control deployed-identity.txt validation (#20586: mandatory, never optional):
 setup_window retr-ctrl-id-valid valid full
 setup_repeat_dirs
 write_control_identity "$CONTROL/deployed-identity.txt" "$MASTER_SHA_A" "9.9.0+gctrl1"
@@ -1290,6 +1308,7 @@ assert_rejected_before_verdict 'control2 source_sha != control1 source_sha'
 setup_window retr-ctrl-id-asymmetric valid full
 setup_repeat_dirs
 write_control_identity "$CONTROL/deployed-identity.txt" "$MASTER_SHA_A"
+rm -f "$CONTROL2/deployed-identity.txt"
 run_gate_repeat
 assert_rejected_before_verdict 'control deployed-identity present on pair 1 only in 2-arm mode'
 

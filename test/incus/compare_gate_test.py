@@ -116,15 +116,21 @@ def _write_identity(
     helper_sha: str,
     deb_version: str,
     runtime_version: str,
+    package_path: pathlib.Path | str | None = None,
 ) -> None:
-    lines = [
-        f"node0={NODE0_REF} source_sha={source_sha} manifest_sha={xpfd_sha} "
-        f"running_sha={xpfd_sha} cli_sha={CLI_SHA} helper_sha={helper_sha} "
-        f"deb_version={deb_version} xpfd_version={runtime_version}",
-        f"node1={NODE1_REF} source_sha={source_sha} manifest_sha={xpfd_sha} "
-        f"running_sha={xpfd_sha} cli_sha={CLI_SHA} helper_sha={helper_sha} "
-        f"deb_version={deb_version} xpfd_version={runtime_version}",
-    ]
+    lines = []
+    if package_path is not None:
+        lines.append(f"package={package_path}")
+    lines.extend(
+        [
+            f"node0={NODE0_REF} source_sha={source_sha} manifest_sha={xpfd_sha} "
+            f"running_sha={xpfd_sha} cli_sha={CLI_SHA} helper_sha={helper_sha} "
+            f"deb_version={deb_version} xpfd_version={runtime_version}",
+            f"node1={NODE1_REF} source_sha={source_sha} manifest_sha={xpfd_sha} "
+            f"running_sha={xpfd_sha} cli_sha={CLI_SHA} helper_sha={helper_sha} "
+            f"deb_version={deb_version} xpfd_version={runtime_version}",
+        ]
+    )
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -158,6 +164,7 @@ class CompareGateBase(unittest.TestCase):
             helper_sha=ctrl_helper,
             deb_version=CTRL_VERSION,
             runtime_version=CTRL_RUNTIME,
+            package_path=ctrl_deb,
         )
         out.mkdir()
         ledger.mkdir()
@@ -394,6 +401,151 @@ class StickyConnectivityFailOverPrNoFlowTests20405(CompareGateBase):
             self.assertIn("F-158", proc2.stdout)
             self.assertNotIn("FAIL:", proc2.stdout)
             self.assertEqual(shards2[-1]["verdict"], "VOID")
+
+
+class ControlIdentityAndPair2HealthTests20586(CompareGateBase):
+    def _add_repeat(self, tmp: pathlib.Path, win: dict) -> tuple[pathlib.Path, pathlib.Path]:
+        pr2 = tmp / "pr2"
+        ctrl2 = tmp / "ctrl2"
+        for d in (pr2, ctrl2):
+            _write_summary(d / "throughput" / "summary.tsv")
+            (d / "throughput-result.txt").write_text("throughput_rc=0\n", encoding="utf-8")
+        (pr2 / "post-health-result.txt").write_text("post_health_rc=0\n", encoding="utf-8")
+        _write_identity(
+            pr2 / "deployed-identity.txt",
+            source_sha=PR_SHA,
+            xpfd_sha=str(win["pr_xpfd"]),
+            helper_sha=str(win["pr_helper"]),
+            deb_version=PR_VERSION,
+            runtime_version=PR_RUNTIME,
+        )
+        _write_identity(
+            ctrl2 / "deployed-identity.txt",
+            source_sha=CTRL_SHA,
+            xpfd_sha=str(win["ctrl_xpfd"]),
+            helper_sha=str(win["ctrl_helper"]),
+            deb_version=CTRL_VERSION,
+            runtime_version=CTRL_RUNTIME,
+            package_path=win["ctrl_deb"],
+        )
+        return pr2, ctrl2
+
+    def test_missing_control_identity_rejected_pre_verdict(self) -> None:
+        """#20586: missing control deployed-identity.txt must exit 77 with zero ledger shards."""
+        with tempfile.TemporaryDirectory() as td:
+            win = self._make_window(pathlib.Path(td))
+            (pathlib.Path(win["ctrl"]) / "deployed-identity.txt").unlink()
+            proc, shards = self._run_gate(win)
+            self.assertEqual(proc.returncode, 77)
+            self.assertNotIn("verdict=", proc.stdout)
+            self.assertEqual(shards, [])
+
+    def test_missing_control_deb_attestation_rejected_pre_verdict(self) -> None:
+        """#20586: control identity without XPF_CONTROL_DEB or package= header must reject pre-verdict."""
+        with tempfile.TemporaryDirectory() as td:
+            win = self._make_window(pathlib.Path(td))
+            _write_identity(
+                pathlib.Path(win["ctrl"]) / "deployed-identity.txt",
+                source_sha=CTRL_SHA,
+                xpfd_sha=str(win["ctrl_xpfd"]),
+                helper_sha=str(win["ctrl_helper"]),
+                deb_version=CTRL_VERSION,
+                runtime_version=CTRL_RUNTIME,
+                package_path=None,
+            )
+            proc, shards = self._run_gate(win)
+            self.assertEqual(proc.returncode, 77)
+            self.assertIn("missing pinned master deb", proc.stderr)
+            self.assertNotIn("verdict=", proc.stdout)
+            self.assertEqual(shards, [])
+
+    def test_empty_manifest_sha_with_package_header_does_not_shift_fields(self) -> None:
+        """#20586: non-whitespace IFS delimiter prevents empty manifest_sha shifting package_path left."""
+        with tempfile.TemporaryDirectory() as td:
+            win = self._make_window(pathlib.Path(td))
+            ctrl_id = pathlib.Path(win["ctrl"]) / "deployed-identity.txt"
+            ctrl_id.write_text(
+                f"package={win['ctrl_deb']}\n"
+                f"node0={NODE0_REF} source_sha={CTRL_SHA} running_sha={win['ctrl_xpfd']} "
+                f"cli_sha={CLI_SHA} helper_sha={win['ctrl_helper']} "
+                f"deb_version={CTRL_VERSION} xpfd_version={CTRL_RUNTIME}\n"
+                f"node1={NODE1_REF} source_sha={CTRL_SHA} running_sha={win['ctrl_xpfd']} "
+                f"cli_sha={CLI_SHA} helper_sha={win['ctrl_helper']} "
+                f"deb_version={CTRL_VERSION} xpfd_version={CTRL_RUNTIME}\n",
+                encoding="utf-8",
+            )
+            proc, shards = self._run_gate(win)
+            self.assertEqual(proc.returncode, 77)
+            self.assertIn("missing manifest_sha", proc.stderr)
+            self.assertEqual(shards, [])
+
+    def test_stale_control_running_sha_mismatch_manifest_rejected(self) -> None:
+        """#20586: control running PR binary (running_sha != manifest_sha) rejected pre-verdict."""
+        with tempfile.TemporaryDirectory() as td:
+            win = self._make_window(pathlib.Path(td))
+            ctrl_id = pathlib.Path(win["ctrl"]) / "deployed-identity.txt"
+            ctrl_id.write_text(
+                f"package={win['ctrl_deb']}\n"
+                f"node0={NODE0_REF} source_sha={CTRL_SHA} manifest_sha={win['ctrl_xpfd']} "
+                f"running_sha={win['pr_xpfd']} cli_sha={CLI_SHA} helper_sha={win['ctrl_helper']} "
+                f"deb_version={CTRL_VERSION} xpfd_version={CTRL_RUNTIME}\n"
+                f"node1={NODE1_REF} source_sha={CTRL_SHA} manifest_sha={win['ctrl_xpfd']} "
+                f"running_sha={win['pr_xpfd']} cli_sha={CLI_SHA} helper_sha={win['ctrl_helper']} "
+                f"deb_version={CTRL_VERSION} xpfd_version={CTRL_RUNTIME}\n",
+                encoding="utf-8",
+            )
+            proc, shards = self._run_gate(win)
+            self.assertEqual(proc.returncode, 77)
+            self.assertIn("stale control binary", proc.stderr)
+            self.assertEqual(shards, [])
+
+    def test_control_deb_manifest_attestation_passes_on_match_and_rejects_mismatch(self) -> None:
+        """#20586: XPF_CONTROL_DEB attests running/helper hashes against pinned master deb."""
+        with tempfile.TemporaryDirectory() as td:
+            win = self._make_window(pathlib.Path(td))
+            proc_ok, shards_ok = self._run_gate(
+                win, extra_env={"XPF_CONTROL_DEB": str(win["ctrl_deb"])}
+            )
+            self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
+            self.assertIn("verdict=PASS", proc_ok.stdout)
+            self.assertEqual(shards_ok[-1]["verdict"], "PASS")
+
+            # Pointing XPF_CONTROL_DEB at the PR deb (mismatched staged bytes) rejects pre-verdict.
+            _write_identity(
+                pathlib.Path(win["ctrl"]) / "deployed-identity.txt",
+                source_sha=CTRL_SHA,
+                xpfd_sha=str(win["ctrl_xpfd"]),
+                helper_sha=str(win["ctrl_helper"]),
+                deb_version=CTRL_VERSION,
+                runtime_version=CTRL_RUNTIME,
+                package_path=None,
+            )
+            proc_bad, shards_bad = self._run_gate(
+                win, extra_env={"XPF_CONTROL_DEB": str(win["pr_deb"])}
+            )
+            self.assertEqual(proc_bad.returncode, 77)
+            self.assertIn("does not match its pinned master deb", proc_bad.stderr)
+            self.assertEqual(len(shards_bad), len(shards_ok))
+
+    def test_pair2_pr_post_health_missing_voids_and_failure_fails(self) -> None:
+        """#20586: missing pair-2 PR post-health VOIDs; non-zero pair-2 PR post-health FAILs."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = pathlib.Path(td)
+            win = self._make_window(tmp)
+            pr2, ctrl2 = self._add_repeat(tmp, win)
+            (pr2 / "post-health-result.txt").unlink()
+            proc_missing, shards_missing = self._run_gate(win, extra_args=[str(pr2), str(ctrl2)])
+            self.assertEqual(proc_missing.returncode, 0, proc_missing.stderr)
+            self.assertIn("verdict=VOID", proc_missing.stdout)
+            self.assertIn("missing result record", proc_missing.stdout)
+            self.assertEqual(shards_missing[-1]["verdict"], "VOID")
+
+            (pr2 / "post-health-result.txt").write_text("post_health_rc=1\n", encoding="utf-8")
+            proc_fail, shards_fail = self._run_gate(win, extra_args=[str(pr2), str(ctrl2)])
+            self.assertEqual(proc_fail.returncode, 0, proc_fail.stderr)
+            self.assertIn("verdict=FAIL", proc_fail.stdout)
+            self.assertIn("repeat PR post-throughput forwarding health failed", proc_fail.stdout)
+            self.assertEqual(shards_fail[-1]["verdict"], "FAIL")
 
 
 if __name__ == "__main__":

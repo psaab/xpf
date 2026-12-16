@@ -86,6 +86,15 @@ if [[ -n "$REPEAT_PR_OUT" && -z "$REPEAT_PR_DEB" ]]; then
 	REPEAT_PR_DEB="$PR_DEB"
 	REPEAT_PR_DEB_VERSION="$PR_DEB_VERSION"
 fi
+CONTROL_DEB=${XPF_CONTROL_DEB:-}
+REPEAT_CONTROL_DEB=${XPF_REPEAT_CONTROL_DEB:-}
+if [[ -z "$REPEAT_CONTROL_OUT" && -n "$REPEAT_CONTROL_DEB" ]]; then
+	echo "XPF_REPEAT_CONTROL_DEB requires repeat_pr_out and repeat_control_out" >&2
+	exit 77
+fi
+if [[ -n "$REPEAT_CONTROL_OUT" && -z "$REPEAT_CONTROL_DEB" ]]; then
+	REPEAT_CONTROL_DEB="$CONTROL_DEB"
+fi
 GATE_ID=${XPF_GATE_ID:-}
 if [[ -z "$GATE_ID" ]]; then
 	echo "XPF_GATE_ID is required" >&2
@@ -163,7 +172,11 @@ import pathlib, sys
 required = ("running_sha", "helper_sha", "deb_version", "source_sha")
 expected_hosts = (sys.argv[2], sys.argv[3])
 records = {}
+package_path = ""
 for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
+    if line.startswith("package="):
+        package_path = line.split("=", 1)[1].strip()
+        continue
     node = None
     if line.startswith("node0="):
         node = 0
@@ -197,7 +210,13 @@ for node in (0, 1):
 if records[0]["node0"] == records[1]["node1"]:
     raise SystemExit("node identity records name the same host")
 for node in (0, 1):
-    print("\t".join(records[node][k] for k in required))
+    vals = [records[node][k] for k in required]
+    vals.append(records[node].get("manifest_sha", ""))
+    vals.append(package_path)
+    for v in vals:
+        if "|" in v or "\n" in v or "\r" in v:
+            raise SystemExit(f"illegal delimiter or control char in node{node} identity value")
+    print("|".join(vals))
 PY
 	); then
 		echo "unparsable $label deployed identity evidence: $identity" >&2
@@ -209,8 +228,10 @@ PY
 		echo "$label deployed identity evidence must yield exactly two node records" >&2
 		exit 77
 	fi
-	IFS=$'\t' read -r PARSED_RUN_SHA0 PARSED_RUN_HELPER0 PARSED_DEB_VERSION0 PARSED_SOURCE_SHA0 <<<"${ids[0]}"
-	IFS=$'\t' read -r PARSED_RUN_SHA1 PARSED_RUN_HELPER1 PARSED_DEB_VERSION1 PARSED_SOURCE_SHA1 <<<"${ids[1]}"
+	# Non-whitespace IFS delimiter ('|') prevents bash from collapsing adjacent
+	# empty fields (e.g. empty manifest_sha before package_path) and shifting columns.
+	IFS='|' read -r PARSED_RUN_SHA0 PARSED_RUN_HELPER0 PARSED_DEB_VERSION0 PARSED_SOURCE_SHA0 PARSED_MANIFEST_SHA0 PARSED_PACKAGE_PATH <<<"${ids[0]}"
+	IFS='|' read -r PARSED_RUN_SHA1 PARSED_RUN_HELPER1 PARSED_DEB_VERSION1 PARSED_SOURCE_SHA1 PARSED_MANIFEST_SHA1 _ <<<"${ids[1]}"
 }
 
 validate_pr_identity() {
@@ -250,10 +271,20 @@ validate_pr_identity() {
 }
 
 validate_control_identity() {
-	local label="$1" cell_out="$2" forbidden_sha="$3"
+	local label="$1" cell_out="$2" forbidden_sha="$3" ctrl_deb="${4:-}"
 	parse_deployed_identity "$label" "$cell_out/deployed-identity.txt"
+	if [[ -z "$PARSED_MANIFEST_SHA0" || -z "$PARSED_MANIFEST_SHA1" ]]; then
+		echo "$label identity evidence missing manifest_sha" >&2
+		exit 77
+	fi
+	if [[ "$PARSED_RUN_SHA0" != "$PARSED_MANIFEST_SHA0" ||
+		"$PARSED_RUN_SHA1" != "$PARSED_MANIFEST_SHA1" ]]; then
+		echo "$label running_sha does not match its manifest_sha (stale control binary)" >&2
+		exit 77
+	fi
 	if [[ "$PARSED_RUN_SHA0" != "$PARSED_RUN_SHA1" ||
 		"$PARSED_RUN_HELPER0" != "$PARSED_RUN_HELPER1" ||
+		"$PARSED_MANIFEST_SHA0" != "$PARSED_MANIFEST_SHA1" ||
 		"$PARSED_DEB_VERSION0" != "$PARSED_DEB_VERSION1" ||
 		"$PARSED_SOURCE_SHA0" != "$PARSED_SOURCE_SHA1" ]]; then
 		echo "$label identity evidence disagrees between node0 and node1" >&2
@@ -261,6 +292,39 @@ validate_control_identity() {
 	fi
 	if [[ "$PARSED_SOURCE_SHA0" == "$forbidden_sha" ]]; then
 		echo "$label identity source_sha matches PR_SHA ($forbidden_sha): control cannot be the PR build" >&2
+		exit 77
+	fi
+	local deb="${ctrl_deb:-$PARSED_PACKAGE_PATH}"
+	if [[ -z "$deb" ]]; then
+		echo "$label identity evidence missing pinned master deb (set XPF_CONTROL_DEB or package= header)" >&2
+		exit 77
+	fi
+	if [[ -n "$ctrl_deb" && -n "$PARSED_PACKAGE_PATH" ]]; then
+		local resolved_env resolved_hdr
+		resolved_env=$(readlink -f "$ctrl_deb" 2>/dev/null || printf '%s' "$ctrl_deb")
+		resolved_hdr=$(readlink -f "$PARSED_PACKAGE_PATH" 2>/dev/null || printf '%s' "$PARSED_PACKAGE_PATH")
+		if [[ "$resolved_env" != "$resolved_hdr" ]]; then
+			echo "$label XPF_CONTROL_DEB ($ctrl_deb) disagrees with deployed-identity package= ($PARSED_PACKAGE_PATH)" >&2
+			exit 77
+		fi
+	fi
+	if [[ ! -f "$deb" || ! -r "$deb" ]]; then
+		echo "$label pinned master deb is not a readable regular file: $deb" >&2
+		exit 77
+	fi
+	local ctrl_xpfd_sha ctrl_helper_sha
+	if ! ctrl_xpfd_sha=$(deploy_manifest_sha_from_deb "$deb" xpfd); then
+		echo "cannot read xpfd manifest SHA from $label pinned deb: $deb" >&2
+		exit 77
+	fi
+	if ! ctrl_helper_sha=$(deploy_manifest_sha_from_deb "$deb" xpf-userspace-dp); then
+		echo "cannot read xpf-userspace-dp manifest SHA from $label pinned deb: $deb" >&2
+		exit 77
+	fi
+	if [[ "$PARSED_RUN_SHA0" != "$ctrl_xpfd_sha" ||
+		"$PARSED_MANIFEST_SHA0" != "$ctrl_xpfd_sha" ||
+		"$PARSED_RUN_HELPER0" != "$ctrl_helper_sha" ]]; then
+		echo "$label identity evidence does not match its pinned master deb ($deb)" >&2
 		exit 77
 	fi
 	VALIDATED_CONTROL_SOURCE_SHA="$PARSED_SOURCE_SHA0"
@@ -277,25 +341,15 @@ if [[ -n "$REPEAT_PR_OUT" ]]; then
 	validate_pr_identity "repeat PR" "$REPEAT_PR_OUT" "$REPEAT_PR_DEB" "$REPEAT_PR_DEB_VERSION" "$PR_SHA"
 fi
 
-ctrl1_has_id=0
-[[ -e "$CONTROL_OUT/deployed-identity.txt" ]] && ctrl1_has_id=1
-ctrl2_has_id=0
-if [[ -n "$REPEAT_CONTROL_OUT" && -e "$REPEAT_CONTROL_OUT/deployed-identity.txt" ]]; then
-	ctrl2_has_id=1
-fi
-if [[ -n "$REPEAT_CONTROL_OUT" && "$ctrl1_has_id" -ne "$ctrl2_has_id" ]]; then
-	echo "control deployed-identity.txt must be present on both control dirs or neither in 2-arm mode" >&2
-	exit 77
-fi
-if [[ "$ctrl1_has_id" -eq 1 ]]; then
-	validate_control_identity "fresh master control" "$CONTROL_OUT" "$PR_SHA"
-	ctrl1_source_sha="$VALIDATED_CONTROL_SOURCE_SHA"
-	if [[ "$ctrl2_has_id" -eq 1 ]]; then
-		validate_control_identity "repeat fresh master control" "$REPEAT_CONTROL_OUT" "$PR_SHA"
-		if [[ "$VALIDATED_CONTROL_SOURCE_SHA" != "$ctrl1_source_sha" ]]; then
-			echo "repeat fresh master control source_sha ($VALIDATED_CONTROL_SOURCE_SHA) differs from pair-1 control ($ctrl1_source_sha)" >&2
-			exit 77
-		fi
+# #20586: control deployed-identity.txt is mandatory for every control arm
+# (never optional), attested against manifest_sha and its pinned master deb.
+validate_control_identity "fresh master control" "$CONTROL_OUT" "$PR_SHA" "$CONTROL_DEB"
+ctrl1_source_sha="$VALIDATED_CONTROL_SOURCE_SHA"
+if [[ -n "$REPEAT_CONTROL_OUT" ]]; then
+	validate_control_identity "repeat fresh master control" "$REPEAT_CONTROL_OUT" "$PR_SHA" "$REPEAT_CONTROL_DEB"
+	if [[ "$VALIDATED_CONTROL_SOURCE_SHA" != "$ctrl1_source_sha" ]]; then
+		echo "repeat fresh master control source_sha ($VALIDATED_CONTROL_SOURCE_SHA) differs from pair-1 control ($ctrl1_source_sha)" >&2
+		exit 77
 	fi
 fi
 
@@ -810,7 +864,9 @@ if not voids:
     pr_post_health=rc_file(pr,'post-health-result.txt')
     if not voids and pr_post_health!=0:
         issues.append('post-throughput PR forwarding health failed')
-    if not voids and has_repeat and (repeat_pr/'post-health-result.txt').exists():
+    # #20586: pair-2 PR post-health is mandatory in 2-arm mode (missing -> VOID,
+    # non-zero -> FAIL), matching pair-1 PR post-health.
+    if not voids and has_repeat:
         repeat_pr_post_health=rc_file(repeat_pr,'post-health-result.txt')
         if not voids and repeat_pr_post_health!=0:
             issues.append('repeat PR post-throughput forwarding health failed')
