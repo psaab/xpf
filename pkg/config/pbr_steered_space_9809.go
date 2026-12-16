@@ -92,10 +92,11 @@ func PBRDirectionSteers(literal []string, refs []PrefixListRef, pls map[string]*
 }
 
 // RoutingInstanceMemberUnit is one interface unit a routing-instance member
-// reference binds, with its configured addresses.
+// reference binds, with its configured addresses and unit-level disable state.
 type RoutingInstanceMemberUnit struct {
 	Ref       string // "<base>.<unit>"
 	Addresses []string
+	Disable   bool
 }
 
 // RoutingInstanceMemberUnits resolves a routing-instance `interface` member to
@@ -143,7 +144,11 @@ func RoutingInstanceMemberUnits(cfg *Config, member string) []RoutingInstanceMem
 		if unit == nil {
 			continue
 		}
-		out = append(out, RoutingInstanceMemberUnit{Ref: key, Addresses: unit.Addresses})
+		out = append(out, RoutingInstanceMemberUnit{
+			Ref:       key,
+			Addresses: unit.Addresses,
+			Disable:   unit.Disable,
+		})
 	}
 	return out
 }

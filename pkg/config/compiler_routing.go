@@ -3675,7 +3675,12 @@ func RoutingInstanceConnectedPrefixes(cfg *Config) map[string][]string {
 				continue
 			}
 			// #9809: every configured unit of a bare member, as the FIB binds it.
+			// #20228: unit-level disable suppresses connected-prefix derivation
+			// just like interface-level disable.
 			for _, mu := range RoutingInstanceMemberUnits(cfg, member) {
+				if mu.Disable {
+					continue
+				}
 				for _, addr := range mu.Addresses {
 					if prefix, _, ok := ConnectedNetworkPrefix(addr); ok {
 						prefixes = append(prefixes, prefix)

@@ -57,3 +57,81 @@ func TestDisabledMemberExcludedFromConnectedDerivation11463(t *testing.T) {
 		t.Fatalf("enabled-member control RibGroupConnectedPrefixes[dmz-vr] = %q, want [10.0.30.0/24]", got)
 	}
 }
+
+// TestDisabledUnitExcludedFromConnectedDerivation_20228 verifies that
+// unit-level disable excludes that unit's subnet from rib-group connected
+// prefix derivation for both explicit unit members and bare-interface
+// fan-down while preserving enabled sibling units.
+func TestDisabledUnitExcludedFromConnectedDerivation_20228(t *testing.T) {
+	src := `
+interfaces {
+    ge-0/0/1 {
+        vlan-tagging;
+        unit 10 {
+            vlan-id 10;
+            disable;
+            family inet { address 10.20.10.1/24; }
+        }
+        unit 20 {
+            vlan-id 20;
+            family inet { address 10.20.20.1/24; }
+        }
+    }
+    ge-0/0/2 {
+        unit 0 {
+            disable;
+            family inet { address 10.20.30.1/24; }
+        }
+    }
+}
+routing-options {
+    rib-groups {
+        leak-rg {
+            import-rib [ tenant-bare.inet.0 inet.0 ];
+        }
+        leak-unit-rg {
+            import-rib [ tenant-unit.inet.0 inet.0 ];
+        }
+    }
+}
+routing-instances {
+    tenant-bare {
+        instance-type virtual-router;
+        interface ge-0/0/1;
+        routing-options {
+            interface-routes { rib-group inet leak-rg; }
+        }
+    }
+    tenant-unit {
+        instance-type virtual-router;
+        interface ge-0/0/2.0;
+        routing-options {
+            interface-routes { rib-group inet leak-unit-rg; }
+        }
+    }
+}
+`
+	tree, errs := NewParser(src).Parse()
+	if len(errs) != 0 {
+		t.Fatalf("parse: %v", errs)
+	}
+	cfg, err := CompileConfig(tree)
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+
+	// Bare fan-down skips disabled unit 10 (10.20.10.0/24) and keeps enabled unit 20 (10.20.20.0/24).
+	if got := RoutingInstanceConnectedPrefixes(cfg)["tenant-bare"]; !reflect.DeepEqual(got, []string{"10.20.20.0/24"}) {
+		t.Fatalf("RoutingInstanceConnectedPrefixes[tenant-bare] = %q, want [10.20.20.0/24]", got)
+	}
+	if got := RibGroupConnectedPrefixes(cfg)["tenant-bare"]; !reflect.DeepEqual(got, []string{"10.20.20.0/24"}) {
+		t.Fatalf("RibGroupConnectedPrefixes[tenant-bare] = %q, want [10.20.20.0/24]", got)
+	}
+	// Explicit disabled unit member publishes no connected prefix or rib-group leak rule.
+	if got := RoutingInstanceConnectedPrefixes(cfg)["tenant-unit"]; len(got) != 0 {
+		t.Fatalf("RoutingInstanceConnectedPrefixes[tenant-unit] = %q, want empty", got)
+	}
+	if got := RibGroupConnectedPrefixes(cfg)["tenant-unit"]; len(got) != 0 {
+		t.Fatalf("RibGroupConnectedPrefixes[tenant-unit] = %q, want empty", got)
+	}
+}
