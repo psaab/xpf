@@ -205,6 +205,7 @@ type Sink struct {
 	corrupt           uint64
 	foreign           uint64
 	flows             uint64
+	rxDrops           uint64 // kernel/socket receive-queue overflow drops reported by RxBackend (#20149)
 	lossIndeterminate uint32 // atomic bool: 1 if reorder/gap tracking horizon was exceeded
 
 	activeStart int64 // atomic unix nanos
@@ -231,7 +232,19 @@ func (s *Sink) Reorder() uint64         { return atomic.LoadUint64(&s.reorder) }
 func (s *Sink) Corrupt() uint64         { return atomic.LoadUint64(&s.corrupt) }
 func (s *Sink) Foreign() uint64         { return atomic.LoadUint64(&s.foreign) }
 func (s *Sink) FlowsSeen() uint64       { return atomic.LoadUint64(&s.flows) }
+func (s *Sink) RxDrops() uint64         { return atomic.LoadUint64(&s.rxDrops) }
 func (s *Sink) LossIndeterminate() bool { return atomic.LoadUint32(&s.lossIndeterminate) != 0 }
+
+// SampleRxDrops drains any newly reported receive-queue overflow drops from
+// s.rx (when it implements RxDropReporter) and returns the cumulative total.
+func (s *Sink) SampleRxDrops() uint64 {
+	if rep, ok := s.rx.(RxDropReporter); ok {
+		if d, err := rep.DrainRxDrops(); (err == nil || d > 0) && d > 0 {
+			atomic.AddUint64(&s.rxDrops, d)
+		}
+	}
+	return atomic.LoadUint64(&s.rxDrops)
+}
 
 func (s *Sink) Latency() LatencyStats {
 	s.latMu.Lock()
@@ -401,6 +414,13 @@ func decLoss(ptr *uint64) {
 // Run receives frames until dur elapses, ctx is cancelled, or the receive
 // backend returns a permanent error.
 func (s *Sink) Run(ctx context.Context, dur time.Duration) error {
+	// Clear any pre-trial kernel socket drops accumulated before Run begins,
+	// and always collect final trial drops on return (#20149).
+	if rep, ok := s.rx.(RxDropReporter); ok {
+		_, _ = rep.DrainRxDrops()
+	}
+	defer s.SampleRxDrops()
+
 	if dur > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, dur)

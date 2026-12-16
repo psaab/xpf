@@ -24,15 +24,26 @@ const afPacketMaxDiscardPerRecv = 64
 // (physical NIC or veth) for line-rate L2 frame injection and capture.
 // Requires root or CAP_NET_RAW.
 type AFPacketBackend struct {
-	mu         sync.RWMutex
-	closing    atomic.Bool
-	fd         int
-	closed     bool
-	sll        unix.SockaddrLinklayer
-	rxBuf      []byte
-	maxDiscard int
-	recvmsg    func(fd int, p, oob []byte, flags int) (int, int, int, unix.Sockaddr, error)
-	closeFD    func(fd int) error
+	mu           sync.RWMutex
+	closing      atomic.Bool
+	fd           int
+	closed       bool
+	sll          unix.SockaddrLinklayer
+	rxBuf        []byte
+	maxDiscard   int
+	pendingDrops atomic.Uint64
+	enobufs      atomic.Uint64
+	recvmsg      func(fd int, p, oob []byte, flags int) (int, int, int, unix.Sockaddr, error)
+	getStats     func(fd int) (unix.TpacketStats, error)
+	closeFD      func(fd int) error
+}
+
+func defaultAFPacketStats(fd int) (unix.TpacketStats, error) {
+	st, err := unix.GetsockoptTpacketStats(fd, unix.SOL_PACKET, unix.PACKET_STATISTICS)
+	if err != nil || st == nil {
+		return unix.TpacketStats{}, err
+	}
+	return *st, nil
 }
 
 func htons(v uint16) uint16 {
@@ -142,6 +153,9 @@ func (a *AFPacketBackend) Recv(fn func(frame []byte, rxNanos int64)) (int, error
 			continue
 		}
 		if err != nil {
+			if errors.Is(err, syscall.ENOBUFS) {
+				a.enobufs.Add(1)
+			}
 			if isTransientAFPacketReadErr(err) {
 				return 0, nil
 			}
@@ -166,6 +180,44 @@ func (a *AFPacketBackend) Recv(fn func(frame []byte, rxNanos int64)) (int, error
 	return 0, nil
 }
 
+func (a *AFPacketBackend) sampleStatsLocked() error {
+	if a.closed || (a.fd < 0 && a.getStats == nil) {
+		return nil
+	}
+	fn := a.getStats
+	if fn == nil {
+		fn = defaultAFPacketStats
+	}
+	st, err := fn(a.fd)
+	if err != nil {
+		return err
+	}
+	if st.Drops > 0 {
+		a.pendingDrops.Add(uint64(st.Drops))
+	}
+	return nil
+}
+
+// DrainRxDrops reads PACKET_STATISTICS on the AF_PACKET socket (which resets
+// the kernel's per-socket tp_drops counter) and returns accumulated receive
+// drops since the previous call (#20149). If PACKET_STATISTICS reports zero
+// drops while ENOBUFS was observed on Recvmsg, the ENOBUFS count is returned
+// so receive-side overflow is never silently lost.
+func (a *AFPacketBackend) DrainRxDrops() (uint64, error) {
+	a.mu.RLock()
+	var err error
+	if !a.closed {
+		err = a.sampleStatsLocked()
+	}
+	a.mu.RUnlock()
+	drops := a.pendingDrops.Swap(0)
+	enobufs := a.enobufs.Swap(0)
+	if drops == 0 && enobufs > 0 {
+		drops = enobufs
+	}
+	return drops, err
+}
+
 func (a *AFPacketBackend) Close() error {
 	a.closing.Store(true)
 	a.mu.Lock()
@@ -173,6 +225,8 @@ func (a *AFPacketBackend) Close() error {
 	if a.closed {
 		return nil
 	}
+	// Preserve any unread kernel tp_drops before closing the socket fd.
+	_ = a.sampleStatsLocked()
 	a.closed = true
 	if a.closeFD != nil {
 		return a.closeFD(a.fd)

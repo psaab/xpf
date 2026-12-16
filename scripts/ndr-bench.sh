@@ -1553,6 +1553,58 @@ EOF
 		fail=1
 	fi
 
+	# Test 24 (#20149): AF_PACKET sinkDrops>0 reports sink-limited / sink-bound (never DUT lossy).
+	cat >"$tmp/sink_drop.sh" <<'EOF'
+#!/usr/bin/env bash
+tmp=$1; shift
+for _ in $(seq 1 250); do [ -f "$tmp/probe24" ] && break; sleep 0.02; done
+[ -f "$tmp/probe24" ] || exit 1
+pps=$(cat "$tmp/probe24"); rm -f "$tmp/probe24"
+if [ "$pps" -gt 600 ]; then
+	v=$((pps - 50))
+	printf '{"recvPackets":%d,"validPackets":%d,"dup":0,"corrupt":0,"loss":50,"sinkDrops":50}\n' "$v" "$v"
+else
+	printf '{"recvPackets":%d,"validPackets":%d,"dup":0,"corrupt":0,"loss":0,"sinkDrops":0}\n' "$pps" "$pps"
+fi
+EOF
+	chmod +x "$tmp/sink_drop.sh"
+	cat >"$tmp/gen_rec.sh" <<'EOF'
+#!/usr/bin/env bash
+tmp=$1; shift; pps=0
+while [ $# -gt 0 ]; do case $1 in -pps) pps=$2; shift 2;; *) shift;; esac; done
+printf '%s\n' "$pps" >"$tmp/probe24.tmp" && mv "$tmp/probe24.tmp" "$tmp/probe24"
+printf '{"size":"64","sentPackets":%d,"seconds":1}\n' "$pps"
+EOF
+	chmod +x "$tmp/gen_rec.sh"
+	"$self" \
+		--sink "$tmp/sink_drop.sh $tmp -json" \
+		--gen  "$tmp/gen_rec.sh $tmp -pps {PPS} -json" \
+		--profiles "64" --targets "0" --min 0 --max 1000 --max-iterations 10 --settle 0 \
+		--json-out "$tmp/out24a.json" --quiet
+	if jq -e '.results[0] | .sink_bound == true and .stop_reason == "sink-bound" and (.probes[0].verdict == "sink-limited") and (.probes[0].sinkDrops == 50) and (.probes | any(.verdict == "clean" and .sinkDrops == 0))' "$tmp/out24a.json" >/dev/null; then
+		printf "PASS  %-42s stop_reason=sink-bound sinkDrops=50\n" "N63-F1 sinkDrops reports sink-limited"
+	else
+		echo "FAIL  N63-F1 sinkDrops check failed: $(jq -c '.results[0] | {sink_bound,stop_reason,p0:.probes[0]}' "$tmp/out24a.json")" >&2
+		fail=1
+	fi
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":950,\"validPackets\":950,\"dup\":0,\"corrupt\":0,\"loss\":50,\"sinkDrops\":50,\"lossIndeterminate\":true}' -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" --targets "0" --min 0 --max 1000 --max-iterations 1 --settle 0 \
+		--json-out "$tmp/out24b.json" --quiet
+	"$self" \
+		--sink "$tmp/custom_sink.sh $tmp '{\"recvPackets\":950,\"validPackets\":949,\"dup\":0,\"corrupt\":1,\"loss\":50,\"sinkDrops\":50}' -json" \
+		--gen  "$tmp/fixed64_gen.sh $tmp -pps {PPS} -json" \
+		--profiles "64" --targets "0" --min 0 --max 1000 --max-iterations 1 --settle 0 \
+		--json-out "$tmp/out24c.json" --quiet
+	if jq -e '.results[0].probes[0] | .verdict == "sink-limited" and .sinkDrops == 50' "$tmp/out24b.json" >/dev/null \
+		&& jq -e '.results[0].probes[0] | .verdict == "lossy" and .corrupt == 1' "$tmp/out24c.json" >/dev/null; then
+		printf "PASS  %-42s indet+drops=sink-limited corrupt=lossy\n" "N63-F1 sinkDrops precedence guards"
+	else
+		echo "FAIL  N63-F1 sinkDrops precedence check failed" >&2
+		fail=1
+	fi
+
 	if [ "$fail" -eq 0 ]; then
 		echo "ndr-bench selftest: ALL CHECKS PASSED"
 	else
@@ -1745,6 +1797,7 @@ probe_once() {
 		and num_or_absent("foreignPackets")
 		and num_or_absent("reorder")
 		and num_or_absent("loss")
+		and num_or_absent("sinkDrops")
 		and (
 			(has("latency") | not)
 			or (.latency == null)
@@ -1770,6 +1823,7 @@ probe_once() {
 		and int_or_absent("foreignPackets")
 		and int_or_absent("reorder")
 		and int_or_absent("loss")
+		and int_or_absent("sinkDrops")
 		and (
 			(has("latency") | not)
 			or (.latency == null)
@@ -1783,7 +1837,7 @@ probe_once() {
 	jq -s -e '.[0] | (has("lossIndeterminate") | not) or (.lossIndeterminate == null) or ((.lossIndeterminate | type) == "boolean")' "$TMP/sink.json" >/dev/null 2>&1 \
 		|| die "sink JSON at ${pps} pps has non-boolean lossIndeterminate"
 
-	if jq -s -e '.[0] | .lossIndeterminate == true' "$TMP/sink.json" >/dev/null 2>&1; then
+	if jq -s -e '.[0] | .lossIndeterminate == true and ((.sinkDrops // 0) <= 0)' "$TMP/sink.json" >/dev/null 2>&1; then
 		die "sink reported indeterminate loss at ${pps} pps (reorder/gap tracking horizon exceeded)"
 	fi
 
@@ -1795,10 +1849,10 @@ probe_once() {
 		fi
 	fi
 
-	local sent secs has_valid valid has_recv recv dup corrupt foreign reorder loss
+	local sent secs has_valid valid has_recv recv dup corrupt foreign reorder loss sink_drops
 	local lat_present lat_cnt lat_neg p50 p99 p999
 	read -r sent secs <<<"$(jq -s -r '.[0] | "\(.sentPackets) \(.seconds)"' "$TMP/gen.json")"
-	read -r has_valid valid has_recv recv dup corrupt foreign reorder loss lat_present lat_cnt lat_neg p50 p99 p999 <<<"$(jq -s -r '
+	read -r has_valid valid has_recv recv dup corrupt foreign reorder loss sink_drops lat_present lat_cnt lat_neg p50 p99 p999 <<<"$(jq -s -r '
 		.[0] | [
 			(if .validPackets != null then 1 else 0 end),
 			(if .validPackets != null then .validPackets else 0 end),
@@ -1809,6 +1863,7 @@ probe_once() {
 			(if .foreign != null then .foreign elif .foreignPackets != null then .foreignPackets else 0 end),
 			(.reorder // 0),
 			(.loss // 0),
+			(.sinkDrops // 0),
 			(if .latency != null and (.latency | type) == "object" then 1 else 0 end),
 			(if .latency != null and (.latency | type) == "object" then (.latency.count // 0) else 0 end),
 			(if .latency != null and (.latency | type) == "object" then (.latency.negative // 0) else 0 end),
@@ -1840,10 +1895,10 @@ probe_once() {
 
 	local count_err
 	count_err=$(awk -v pps="$pps" -v sent="$sent" -v secs="$secs" -v valid="$valid" -v dup="$dup" \
-	    -v corrupt="$corrupt" -v foreign="$foreign" -v reorder="$reorder" -v loss="$loss" \
+	    -v corrupt="$corrupt" -v foreign="$foreign" -v reorder="$reorder" -v loss="$loss" -v sink_drops="$sink_drops" \
 	    -v lat_cnt="$lat_cnt" -v lat_neg="$lat_neg" '
 	BEGIN {
-		if (sent < 0 || secs < 0 || valid < 0 || dup < 0 || corrupt < 0 || foreign < 0 || reorder < 0 || loss < 0 || lat_cnt < 0 || lat_neg < 0) {
+		if (sent < 0 || secs < 0 || valid < 0 || dup < 0 || corrupt < 0 || foreign < 0 || reorder < 0 || loss < 0 || sink_drops < 0 || lat_cnt < 0 || lat_neg < 0) {
 			printf "negative counter(s) in probe report"
 			exit 0
 		}
@@ -1873,7 +1928,7 @@ probe_once() {
 	# and %.15g for lossPct to preserve small nonzero losses (e.g. 1 in 1e9) in
 	# machine-readable outputs without premature display rounding.
 	PROBE_OUT=$(awk -v sent="$sent" -v secs="$secs" -v valid="$valid" -v dup="$dup" \
-	    -v corrupt="$corrupt" -v reorder="$reorder" -v loss="$loss" \
+	    -v corrupt="$corrupt" -v reorder="$reorder" -v loss="$loss" -v sink_drops="$sink_drops" \
 	    -v pps="$pps" -v tol="$tol" -v gtol="$GEN_TOLERANCE" \
 	    -v lat_present="$lat_present" -v lat_cnt="$lat_cnt" -v lat_neg="$lat_neg" \
 	    -v p50="$p50" -v p99="$p99" -v p999="$p999" '
@@ -1886,7 +1941,9 @@ probe_once() {
 		achieved = (secs > 0) ? (sent / secs) : 0.0
 		if (pps > 0 && (sent <= 0 || secs <= 0 || achieved <= 0)) verdict = "gen-limited"
 		else if (achieved < pps * (1.0 - gtol/100.0))             verdict = "gen-limited"
-		else if (corrupt > 0 || (tol == 0 && total_loss > 0) || lossPct > tol) verdict = "lossy"
+		else if (corrupt > 0)                                     verdict = "lossy"
+		else if (sink_drops > 0)                                  verdict = "sink-limited"
+		else if ((tol == 0 && total_loss > 0) || lossPct > tol)   verdict = "lossy"
 		else                                                      verdict = "clean"
 		p_has_null = (p50 == "null" || p99 == "null" || p999 == "null")
 		p_has_neg = (!p_has_null && ((p50 + 0) < 0 || (p99 + 0) < 0 || (p999 + 0) < 0))
@@ -1920,16 +1977,16 @@ probe_once() {
 			p99_s = "null"
 			p999_s = "null"
 		}
-		printf "%s %.15g %.0f %.0f %.0f %.0f %.0f %.0f %.0f %s %s %s %.0f %.0f %s %s %s\n",
+		printf "%s %.15g %.0f %.0f %.0f %.0f %.0f %.0f %.0f %s %s %s %.0f %.0f %s %s %s %.0f\n",
 			verdict, lossPct, achieved, sent, valid, total_loss, denom, corrupt, reorder,
-			p50_s, p99_s, p999_s, lat_cnt, lat_neg, lat_avail, lat_skew, lat_reason
+			p50_s, p99_s, p999_s, lat_cnt, lat_neg, lat_avail, lat_skew, lat_reason, sink_drops
 	}')
 }
 
 run_search() {
 	local profile=$1 tol=$2
 	local lo=$LO_INIT hi=$HI_INIT best_req=0 best_ach=0
-	local gen_bound=false ceiling_met=false lossless_ceiling=false floor_failed=false
+	local gen_bound=false sink_bound=false ceiling_met=false lossless_ceiling=false floor_failed=false
 	local has_passing_probe=false converged=false stop_reason=""
 	local iter=0
 	local best_p50="null" best_p99="null" best_p999="null" best_loss_pct="0" best_loss="0" best_loss_denom="0"
@@ -1942,14 +1999,14 @@ run_search() {
 		local rate=$1 cur_iter=$2
 		local worst="clean" t
 		local verdict lossPct achieved sent valid loss loss_denom corrupt reorder p50 p99 p999
-		local lat_cnt lat_neg lat_avail lat_skew lat_reason
+		local lat_cnt lat_neg lat_avail lat_skew lat_reason sink_drops
 		local rep_ach=0 rep_min_ach="" rep_p50="null" rep_p99="null" rep_p999="null" rep_loss="-1" rep_loss_pkts=0 rep_loss_denom=0 rep_zero_loss=1
 		local rep_lat_cnt=0 rep_lat_neg=0 rep_lat_avail=false rep_lat_skew=false rep_lat_reason="none"
 		local rep_any_skew=false rep_any_unavail=false rep_first_unavail_reason=""
 		local rep_sum_lat_cnt=0 rep_sum_lat_neg=0
 		for ((t = 1; t <= REPEAT; t++)); do
 			probe_once "$profile" "$tol" "$rate"
-			read -r verdict lossPct achieved sent valid loss loss_denom corrupt reorder p50 p99 p999 lat_cnt lat_neg lat_avail lat_skew lat_reason <<<"$PROBE_OUT"
+			read -r verdict lossPct achieved sent valid loss loss_denom corrupt reorder p50 p99 p999 lat_cnt lat_neg lat_avail lat_skew lat_reason sink_drops <<<"$PROBE_OUT"
 			if [ "$loss" != "0" ] || [ "$corrupt" != "0" ]; then
 				rep_zero_loss=0
 			fi
@@ -2003,13 +2060,17 @@ run_search() {
 				--argjson latAvailable "$lat_avail" \
 				--argjson latSkewed "$lat_skew" \
 				--arg latReason "$lat_reason" \
+				--argjson sinkDrops "$sink_drops" \
 				--arg verdict "$verdict" \
-				'{iteration:$iter,pps:$pps,trial:$trial,achievedPps:$achievedPps,sentPackets:$sentPackets,validPackets:$validPackets,loss:$loss,lossDenom:$lossDenom,corrupt:$corrupt,reorder:$reorder,lossPct:$lossPct,p50Ns:$p50Ns,p99Ns:$p99Ns,p999Ns:$p999Ns,latencyCount:$latCount,latencyNegative:$latNegative,latencyAvailable:$latAvailable,latencySkewed:$latSkewed,latencyUnavailableReason:(if $latReason == "none" then null else $latReason end),verdict:$verdict}' >>"$probes_file"
+				'{iteration:$iter,pps:$pps,trial:$trial,achievedPps:$achievedPps,sentPackets:$sentPackets,validPackets:$validPackets,loss:$loss,lossDenom:$lossDenom,sinkDrops:$sinkDrops,corrupt:$corrupt,reorder:$reorder,lossPct:$lossPct,p50Ns:$p50Ns,p99Ns:$p99Ns,p999Ns:$p999Ns,latencyCount:$latCount,latencyNegative:$latNegative,latencyAvailable:$latAvailable,latencySkewed:$latSkewed,latencyUnavailableReason:(if $latReason == "none" then null else $latReason end),verdict:$verdict}' >>"$probes_file"
 			local take=0
 			if [ "$verdict" = "gen-limited" ]; then
 				worst="gen-limited"
 				take=1
-			elif [ "$verdict" = "lossy" ] && [ "$worst" != "gen-limited" ]; then
+			elif [ "$verdict" = "sink-limited" ] && [ "$worst" != "gen-limited" ]; then
+				worst="sink-limited"
+				take=1
+			elif [ "$verdict" = "lossy" ] && [ "$worst" != "gen-limited" ] && [ "$worst" != "sink-limited" ]; then
 				if [ "$worst" != "lossy" ]; then
 					worst="lossy"
 					take=1
@@ -2065,6 +2126,7 @@ run_search() {
 		else
 			floor_failed=true
 			[ "$verdict" = "gen-limited" ] && gen_bound=true
+			[ "$verdict" = "sink-limited" ] && sink_bound=true
 		fi
 	fi
 
@@ -2094,6 +2156,9 @@ run_search() {
 				else
 					hi=$lo
 				fi
+				;;
+			sink-limited)
+				sink_bound=true
 				;;
 		esac
 	fi
@@ -2125,10 +2190,17 @@ run_search() {
 				gen-limited)
 					hi=$mid
 					gen_bound=true
+					sink_bound=false
+					;;
+				sink-limited)
+					hi=$mid
+					sink_bound=true
+					gen_bound=false
 					;;
 				*)
 					hi=$mid
 					gen_bound=false
+					sink_bound=false
 					;;
 			esac
 		done
@@ -2155,6 +2227,8 @@ run_search() {
 		stop_reason="iteration-limit"
 	elif [ "$gen_bound" = "true" ]; then
 		stop_reason="generator-bound"
+	elif [ "$sink_bound" = "true" ]; then
+		stop_reason="sink-bound"
 	elif [ "$has_passing_probe" = "true" ] && [ "$bracket_met" = "true" ]; then
 		converged=true
 		stop_reason="converged"
@@ -2174,6 +2248,7 @@ run_search() {
 		--argjson req_mpps "$req_mpps" \
 		--argjson iters "$iter" \
 		--argjson gen_bound "$gen_bound" \
+		--argjson sink_bound "$sink_bound" \
 		--argjson ceiling_met "$ceiling_met" \
 		--argjson lossless "$lossless_ceiling" \
 		--argjson floor_failed "$floor_failed" \
@@ -2207,6 +2282,7 @@ run_search() {
 			requested_rate_mpps: $req_mpps,
 			iterations: $iters,
 			generator_bound: $gen_bound,
+			sink_bound: $sink_bound,
 			ceiling_met: $ceiling_met,
 			lossless_ceiling: $lossless,
 			floor_failed: $floor_failed,

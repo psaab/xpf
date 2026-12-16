@@ -45,6 +45,7 @@ type sinkReport struct {
 	RecvBytes         uint64                  `json:"recvBytes"`
 	Loss              uint64                  `json:"loss"`
 	LossIndeterminate bool                    `json:"lossIndeterminate,omitempty"`
+	SinkDrops         uint64                  `json:"sinkDrops,omitempty"`
 	Dup               uint64                  `json:"dup"`
 	Reorder           uint64                  `json:"reorder"`
 	Corrupt           uint64                  `json:"corrupt"`
@@ -323,6 +324,9 @@ func runSinkWithBackend(
 			rep.RecvPackets, rep.ValidPackets, rep.Loss, rep.LossPct, rep.Dup, rep.Reorder, rep.Corrupt, rep.Foreign, rep.Latency.P99,
 		)
 	}
+	if rep.SinkDrops > 0 {
+		plain = strings.TrimSuffix(plain, "\n") + fmt.Sprintf(" sinkDrops=%d\n", rep.SinkDrops)
+	}
 	return sink, emitOutput(stdout, jsonOut, rep, plain)
 }
 
@@ -532,6 +536,7 @@ func buildSinkReport(backend string, sink *trafficgen.Sink) sinkReport {
 		RecvBytes:         sink.Bytes(),
 		Loss:              sink.Loss(),
 		LossIndeterminate: sink.LossIndeterminate(),
+		SinkDrops:         sink.RxDrops(),
 		Dup:               sink.Dup(),
 		Reorder:           sink.Reorder(),
 		Corrupt:           sink.Corrupt(),

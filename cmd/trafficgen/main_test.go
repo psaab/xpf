@@ -715,3 +715,42 @@ func TestLoopbackSessionPreservesBothConcurrentErrors(t *testing.T) {
 		}
 	})
 }
+
+type dropReportingRxBackend struct {
+	drops []uint64
+	idx   int
+}
+
+func (b *dropReportingRxBackend) Recv(_ func(frame []byte, rxNanos int64)) (int, error) {
+	return 0, nil
+}
+
+func (b *dropReportingRxBackend) Close() error { return nil }
+
+func (b *dropReportingRxBackend) DrainRxDrops() (uint64, error) {
+	if b.idx >= len(b.drops) {
+		return 0, nil
+	}
+	v := b.drops[b.idx]
+	b.idx++
+	return v, nil
+}
+
+func TestCLISinkReportEmitsSinkDrops20149(t *testing.T) {
+	rx := &dropReportingRxBackend{drops: []uint64{10, 42}}
+	var out bytes.Buffer
+	sink, err := runSinkWithBackend(context.Background(), rx, "afpacket", 10*time.Millisecond, true, &out)
+	if err != nil {
+		t.Fatalf("runSinkWithBackend: %v", err)
+	}
+	if sink.RxDrops() != 42 {
+		t.Fatalf("sink.RxDrops()=%d want 42", sink.RxDrops())
+	}
+	var rep sinkReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatalf("unmarshal sinkReport: %v\nraw=%s", err, out.String())
+	}
+	if rep.SinkDrops != 42 {
+		t.Fatalf("rep.SinkDrops=%d want 42", rep.SinkDrops)
+	}
+}

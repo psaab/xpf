@@ -22,3 +22,11 @@ type RxBackend interface {
 	Recv(fn func(frame []byte, rxNanos int64)) (int, error)
 	Close() error
 }
+
+// RxDropReporter is an optional interface implemented by receive backends
+// (such as AFPacketBackend) that can report kernel/socket receive-queue
+// overflow drops (#20149). DrainRxDrops returns drops accumulated since the
+// previous call and resets the backend's delta counter.
+type RxDropReporter interface {
+	DrainRxDrops() (uint64, error)
+}
