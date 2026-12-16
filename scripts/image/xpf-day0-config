@@ -305,13 +305,24 @@ try_device() {
 		umount "$MNT"
 		return 1
 	fi
+	# Enforce the MAX_CONF_BYTES sentinel BEFORE stripping #junos-config
+	# (#20209): safe_read_medium caps at MAX_CONF_BYTES+1 and returns 0, so
+	# stripping the 14-byte header first would drop a truncated MAX+1 prefix
+	# back under MAX_CONF_BYTES and let an oversize config install truncated.
+	local raw_size size
+	raw_size=$(stat -c %s "$tmpconf" 2>/dev/null || echo 0)
+	if [ "$raw_size" -le 0 ] || [ "$raw_size" -gt "$MAX_CONF_BYTES" ]; then
+		warn "$conf size $raw_size out of bounds (1..$MAX_CONF_BYTES) — skipping $dev"
+		rm -f "$tmpconf"
+		umount "$MNT"
+		return 1
+	fi
 	if ! strip_junos_config_header "$tmpconf"; then
 		warn "could not strip #junos-config header from $conf copy — skipping $dev"
 		rm -f "$tmpconf"
 		umount "$MNT"
 		return 1
 	fi
-	local size
 	size=$(stat -c %s "$tmpconf" 2>/dev/null || echo 0)
 	if [ "$size" -le 0 ] || [ "$size" -gt "$MAX_CONF_BYTES" ]; then
 		warn "$conf size $size out of bounds (1..$MAX_CONF_BYTES) — skipping $dev"

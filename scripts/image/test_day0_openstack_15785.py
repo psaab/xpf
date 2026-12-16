@@ -291,6 +291,50 @@ class JunosHeaderTests(_Base):
         self.assertIsNone(self.installed())
         self.assertFalse((self.xpf_dir / ".day0-config-applied").exists())
 
+    def test_oversize_junos_header_config_is_rejected_not_truncated(self):
+        """Regression for #20209: oversize header-bearing input must never install."""
+        xpfd_called = self.tmp / "xpfd-called"
+        self.xpfd.write_text(
+            f'#!/bin/sh\ntouch "{xpfd_called}"\nexit 0\n'
+        )
+        self.xpfd.chmod(0o755)
+        header = "#junos-config\n"
+        body = CONF.format(name="oversize-header")
+        max_bytes = 4 * 1024 * 1024
+        # Pad to MAX_CONF_BYTES + 64 with trailing comments so a truncated
+        # MAX+1 prefix minus the 14-byte header would otherwise be valid and
+        # strictly below MAX_CONF_BYTES.
+        pad_len = max_bytes + 64 - len(header) - len(body)
+        oversize = header + body + ("# " + "x" * 77 + "\n") * (pad_len // 80) + "x" * (pad_len % 80)
+        self.assertGreater(len(oversize.encode("utf-8")), max_bytes)
+        self.add_blkid(cidata=["/dev/vdc"])
+        self.add_medium("/dev/vdc", {"user-data": oversize})
+        res = self.run_main()
+        self.assertIn("out of bounds", res.stderr)
+        self.assertFalse(
+            xpfd_called.exists(),
+            "oversize header-bearing config must be rejected before xpfd check-config",
+        )
+        self.assertIsNone(self.installed())
+        self.assertFalse((self.xpf_dir / ".day0-config-applied").exists())
+
+    def test_exact_max_bytes_junos_header_config_still_installs(self):
+        """Regression for #20209: exact MAX_CONF_BYTES with header still passes."""
+        header = "#junos-config\n"
+        body = CONF.format(name="exact-boundary")
+        max_bytes = 4 * 1024 * 1024
+        pad_len = max_bytes - len(header) - len(body)
+        exact = header + body + (" " * pad_len)
+        self.assertEqual(len(exact.encode("utf-8")), max_bytes)
+        self.add_blkid(cidata=["/dev/vdc"])
+        self.add_medium("/dev/vdc", {"user-data": exact})
+        self.run_main()
+        installed = self.installed()
+        self.assertIsNotNone(installed)
+        self.assertNotIn("#junos-config", installed)
+        self.assertEqual(self.installed_hostname(), "exact-boundary")
+        self.assertTrue((self.xpf_dir / ".day0-config-applied").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
