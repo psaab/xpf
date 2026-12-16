@@ -1189,24 +1189,7 @@ func (p *CapturePipeline) Poll(now time.Time) int {
 	p.mu.Unlock()
 	resolved := 0
 	if p.submitter != nil {
-		var (
-			completions []ReinjectCompletion
-			err         error
-		)
-		if nb, ok := p.submitter.(nonBlockingReinjectDrainer); ok {
-			completions, err = nb.TryDrainReinjectCompletions(256, hasPending)
-		} else {
-			completions, err = p.submitter.DrainReinjectCompletions(64)
-		}
-		if err != nil {
-			resolved += p.failPending("completion drain error")
-		} else {
-			for _, completion := range completions {
-				if p.resolveCompletion(completion) {
-					resolved++
-				}
-			}
-		}
+		resolved += p.drainReadyCompletions(hasPending)
 	}
 	var expired []*pendingReinject
 	p.mu.Lock()
