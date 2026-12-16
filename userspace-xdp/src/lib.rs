@@ -574,11 +574,12 @@ static USERSPACE_INGRESS_DOMAINS: HashMap<UserspaceIngressDomainKey, u32> =
 static USERSPACE_WG_INGRESS_ZONES: HashMap<UserspaceWgIngressZoneKey, u32> =
     HashMap::with_max_entries(65_536, 0);
 
-// #15789: per-ingress-zone LAND screen disposition (see `land`). Keyed by
-// the StableZoneID zone id the WG ingress-zone map already resolves; the
-// value is a LAND_SCREEN_* byte. An absent row fails closed to DROP, so a
-// pre-#15789 control plane (which never publishes this map) keeps the
-// #13953 unconditional-drop behaviour until the new sync runs.
+// #15789/#20319: per-ingress-zone LAND screen disposition (see `land`). Keyed
+// by the StableZoneID zone id resolved from `userspace_wg_ingress_zones`; the
+// value is a LAND_SCREEN_* byte. An unresolved zone (absent/0 in
+// `userspace_wg_ingress_zones`) fails closed to DROP regardless of this map.
+// For a resolved zone (zone_id != 0), an absent row defaults to byte 0
+// (`LAND_SCREEN_PASS`, matching an unscreened / LAND-off zone).
 #[map(name = "userspace_land_screen")]
 static USERSPACE_LAND_SCREEN: HashMap<u32, u8> = HashMap::with_max_entries(65536, 0);
 
@@ -1843,11 +1844,12 @@ fn degraded_ctrl_disabled_action(ctx: &XdpContext, ctrl: &UserspaceCtrl) -> Resu
     if is_tagged_only_vid0_firewall_owned_destination(ingress_iface_flags, &parsed, ingress_domain) {
         return drop_degraded_transit(ctrl, USERSPACE_FALLBACK_REASON_TAGGED_ONLY_LOCAL_DROP);
     }
-    // #13953/#15789/#15854: the ctrl-disabled local/control pass is
+    // #13953/#15789/#15854/#20319: the ctrl-disabled local/control pass is
     // terminal like every healthy kernel-pass arm, so the same
     // outlined profile-gated LAND gate applies (see `land_gate`):
     // DROP drops, ALARM counts and falls through to the local/control
-    // decision below, absent fails closed to DROP.
+    // decision below, resolved-absent defaults to PASS, and an unresolved
+    // zone (zone_id == 0) fails closed to DROP.
     if parsed.addr_family != AF_MPLS && land_gate(&parsed, ingress_ifindex) {
         return drop_degraded_transit(ctrl, USERSPACE_FALLBACK_REASON_LAND_DROP);
     }
@@ -3527,7 +3529,10 @@ pub extern "C" fn xpf_global_is_local_destination(pkt: *const ParsedPacket, doma
                 })
                 .is_some() as u32
         },
-        _ => 1,
+        // #20445: non-IP families (notably AF_MPLS) are transit unless
+        // explicitly proved local; never fall through to local-control pass
+        // in degraded modes.
+        _ => 0,
     }
 }
 

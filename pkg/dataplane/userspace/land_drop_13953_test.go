@@ -163,13 +163,29 @@ func TestUserspaceXDPLandProfileGated15789(t *testing.T) {
 				// Resolved zone, absent row: the shim reads PASS (the
 				// Go sync publishes explicit rows for screened zones;
 				// absence under a resolved zone is the LAND-off shape).
-				// Unresolved zones fail closed — covered by the
-				// pre-existing TestUserspaceXDPLandSessionMissDropped13953,
-				// which seeds no zone row at all.
+				// Unresolved zones fail closed — covered by the next
+				// case and TestUserspaceXDPLandSessionMissDropped13953.
 				seedZone(t, coll, 0, false)
 			},
 			wantAction:  xdpActionPass,
 			absentStats: []string{"land_drop", "land_alarm", "transit_drop"},
+		},
+		{
+			name: "unresolved zone (zone_id == 0) drops even when another zone publishes PASS (#20319)",
+			seed: func(t *testing.T, coll *ebpf.Collection) {
+				updateUserspaceXDPTestLocalV6(t, coll, local6)
+				// Seed an explicit PASS row for zoneID, and explicitly seed
+				// zone 0 (quarantined / unzoned / colliding ingress) for the
+				// arrival interface. The shim must ignore any land_screen row
+				// and fail closed to DROP.
+				updateUserspaceXDPTestMap(t, coll, mapNameUserspaceLandScreen, zoneID, landScreenPass)
+				updateUserspaceXDPTestMap(t, coll, mapNameUserspaceWgIngressZones, userspaceWGIngressZoneKey{
+					Ifindex: userspaceXDPTestRunIfindex(t), VLANID: userspaceWGUnTaggedVLANID,
+				}, uint32(0))
+			},
+			wantAction:  xdpActionDrop,
+			wantStats:   []string{"land_drop", "transit_drop"},
+			absentStats: []string{"pass_to_kernel", "land_alarm"},
 		},
 	}
 

@@ -6,15 +6,13 @@ import (
 	"github.com/psaab/xpf/pkg/config"
 )
 
-// #15789: the Go sync must publish the ingress zone's resolved
+// #15789/#20319: the Go sync must publish the ingress zone's resolved
 // ScreenProfile.land / alarm-without-drop posture into
 // userspace_land_screen so the XDP shim honours it on its terminal
 // kernel-pass arms. FAIL-ON-REVERT: reverting
-// buildUserspaceLandScreenEntries to publish nothing (the #13953
-// unconditional-drop world, where the map stays empty and every zone
-// reads absent=fail-closed-drop) makes the disabled and audit rows
-// below RED — those zones would drop LAND packets their profile says
-// to pass or alarm-only.
+// buildUserspaceLandScreenEntries to publish nothing drops screened
+// LAND-enforcing zones (resolved + absent reads PASS) and breaks audit
+// accounting.
 func TestBuildUserspaceLandScreenEntries15789(t *testing.T) {
 	snap := &ConfigSnapshot{
 		Screens: []ScreenProfileSnapshot{
@@ -58,9 +56,63 @@ func TestBuildUserspaceLandScreenEntries15789(t *testing.T) {
 		t.Errorf("entries = %v, want exactly 6 rows", got)
 	}
 
-	// Nil snapshot publishes nothing; every zone reads absent at the
-	// shim and fails closed to drop (the #13953 skew posture).
+	// Nil snapshot publishes nothing; paired with an empty
+	// userspace_wg_ingress_zones map, every arrival is unresolved
+	// (zone_id == 0) and fails closed to DROP at the shim.
 	if got := buildUserspaceLandScreenEntries(nil); len(got) != 0 {
 		t.Errorf("nil snapshot entries = %v, want empty", got)
+	}
+}
+
+// #20319: verify the resolved-absent vs fail-closed quarantine contract in
+// buildUserspaceLandScreenEntries:
+//   - an unscreened resolved zone omits a land_screen row (resolved + absent =
+//     LAND_SCREEN_PASS at the shim, matching the worker's no-screen posture);
+//   - a non-colliding DroppedEnforcementChild zone receives an explicit
+//     landScreenDrop row as defense in depth (in addition to its unzoned
+//     zone_id == 0 fail-closed isolation);
+//   - a DroppedEnforcementChild zone colliding with a surviving zone does NOT
+//     overwrite the survivor's published disposition.
+func TestBuildUserspaceLandScreenEntriesQuarantineAndUnscreened20319(t *testing.T) {
+	poisonedID := config.StableZoneID("poisoned-zone")
+	unscreenedID := config.StableZoneID("unscreened-zone")
+	passID := config.StableZoneID("survivor-pass")
+
+	snap := &ConfigSnapshot{
+		Zones: []ZoneSnapshot{
+			{Name: "unscreened-zone", ID: unscreenedID},
+			{Name: "survivor-pass", ID: passID},
+		},
+		Screens: []ScreenProfileSnapshot{
+			{Zone: "survivor-pass", Land: false, SynFin: true},
+		},
+		Config: &config.Config{
+			Security: config.SecurityConfig{
+				Zones: map[string]*config.ZoneConfig{
+					"unscreened-zone": {Name: "unscreened-zone"},
+					"survivor-pass":   {Name: "survivor-pass"},
+					"poisoned-zone":   {Name: "poisoned-zone", DroppedEnforcementChild: true},
+				},
+			},
+		},
+	}
+
+	got := buildUserspaceLandScreenEntries(snap)
+	if _, exists := got[unscreenedID]; exists {
+		t.Errorf("unscreened-zone should omit land_screen row (resolved-absent = PASS), got %d", got[unscreenedID])
+	}
+	if v, ok := got[passID]; !ok || v != landScreenPass {
+		t.Errorf("survivor-pass = (%d, %v), want (landScreenPass, true)", v, ok)
+	}
+	if v, ok := got[poisonedID]; !ok || v != landScreenDrop {
+		t.Errorf("poisoned-zone = (%d, %v), want (landScreenDrop, true): non-colliding DroppedEnforcementChild must get explicit DROP row", v, ok)
+	}
+
+	// If a DroppedEnforcementChild zone collides with a surviving zone's ID,
+	// the survivor's row must remain intact.
+	snap.Zones = append(snap.Zones, ZoneSnapshot{Name: "colliding-survivor", ID: poisonedID})
+	gotWithSurvivor := buildUserspaceLandScreenEntries(snap)
+	if _, exists := gotWithSurvivor[poisonedID]; exists {
+		t.Errorf("colliding survivor's ID must not be poisoned with a DROP row, got %d", gotWithSurvivor[poisonedID])
 	}
 }

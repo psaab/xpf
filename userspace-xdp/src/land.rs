@@ -13,15 +13,19 @@
 //! the ingress zone's resolved screen profile, published per zone into
 //! `userspace_land_screen` by the Go control plane:
 //!
+//! * `LAND_SCREEN_PASS` (0) or absent row for a resolved zone (`zone_id != 0`)
+//!   — LAND check disabled (or unscreened zone); let the caller's normal
+//!   kernel-pass arm proceed.
 //! * `LAND_SCREEN_DROP` (1) — drop at the shim (`land_drop` counter).
 //! * `LAND_SCREEN_ALARM` (2) — count `land_alarm` and let the caller's
 //!   normal kernel-pass arm proceed (audit mode: alarm without drop).
-//! * absent / 0 — the zone has no resolved screen profile with the LAND
-//!   posture decided (no screen configured, or a pre-#15789 control
-//!   plane that never publishes the map). The shim stays fail-closed
-//!   and drops, preserving the #13953 guarantee on version skew: an
-//!   old Go binary leaves every zone absent, so the shim behaves
-//!   exactly as #13953 shipped until the new sync runs.
+//! * unresolved ingress zone (`zone_id == 0` in `userspace_wg_ingress_zones`,
+//!   e.g. unzoned, quarantined, dropped-enforcement-child, or conflicting
+//!   interface ownership) — always fail closed to DROP regardless of
+//!   `userspace_land_screen`. (Note: a pre-#15789 control plane that already
+//!   populates `userspace_wg_ingress_zones` without `userspace_land_screen`
+//!   leaves resolved zones absent -> PASS; only unresolved zones drop
+//!   unconditionally.)
 //!
 //! The address test itself is unchanged and identical for both families:
 //! `ParsedPacket` stores IPv4 addresses in the first four bytes of a
@@ -50,13 +54,14 @@ pub fn is_land(src_addr: &[u8; 16], dst_addr: &[u8; 16]) -> bool {
 /// What the shim does with a LAND packet for one ingress zone.
 ///
 /// `zone_known` says the ingress zone resolved (a WG ingress-zone row
-/// named a non-zero zone). Only then does a published byte decide:
-/// PASS (LAND disabled) and ALARM both let the packet proceed — ALARM
-/// additionally counts `land_alarm` — and DROP drops. An unresolved
-/// zone ignores the byte and fails closed to Drop, so a stale
-/// land_screen row for another zone can never admit a packet whose
-/// own zone is unknown, and a pre-#15789 control plane (no rows at
-/// all) keeps the #13953 unconditional-drop behaviour.
+/// named a non-zero zone). Only then does the byte from
+/// `userspace_land_screen` (defaulting to `LAND_SCREEN_PASS` (0) when no row
+/// is present) decide: PASS (LAND disabled / unscreened) and ALARM both let
+/// the packet proceed — ALARM additionally counts `land_alarm` — and DROP
+/// (or any unrecognized non-zero value) drops. An unresolved zone
+/// (`zone_known == false`) ignores the byte and fails closed to Drop, so an
+/// unzoned, quarantined, or dropped-enforcement-child interface can never
+/// admit a LAND packet even if another zone publishes PASS.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LandDisposition {
     /// Pass to the kernel unscreened (LAND disabled for this zone).
