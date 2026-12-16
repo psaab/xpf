@@ -324,3 +324,7 @@ jobs:
         run: make clippy-rust
       - name: Rust warning ratchet (#17190)
         run: make lint-rust-baseline
+      - name: Check standalone cargo-fuzz crate (#20189)
+        env:
+          CARGO: cargo
+        run: make fuzz-check

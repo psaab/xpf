@@ -14,6 +14,9 @@ members = ["."]
 default = ["fuzz-harness"]
 debug-log = []
 fuzz-harness = []
+dpdk = []
+mlx5 = []
+libndpi = []
 
 [lib]
 name = "xpf_userspace_dp_fuzz"
@@ -37,7 +40,8 @@ rustc-hash = "2.1"
 sha2 = "0.10"
 slab = "0.4"
 smallvec = "1.13"
-snow = "0.10"
+snow = { version = "0.10", features = ["risky-raw-split"] }
+ring = "0.17"
 blake2 = "0.10"
 curve25519-dalek = "4.1"
 getrandom = "0.2"

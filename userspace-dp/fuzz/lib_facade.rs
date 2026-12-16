@@ -12,11 +12,23 @@
 #[path = "../src/afxdp/mod.rs"]
 mod afxdp;
 #[cfg(feature = "fuzz-harness")]
+#[path = "../src/dpi/mod.rs"]
+mod dpi;
+#[cfg(feature = "fuzz-harness")]
 #[path = "../src/event_stream/mod.rs"]
 mod event_stream;
 #[cfg(feature = "fuzz-harness")]
+#[path = "../src/pktio/mod.rs"]
+mod pktio;
+#[cfg(feature = "fuzz-harness")]
 #[path = "../src/filter/mod.rs"]
 mod filter;
+#[cfg(feature = "fuzz-harness")]
+#[path = "../src/forwarding_groups/mod.rs"]
+mod forwarding_groups;
+#[cfg(feature = "fuzz-harness")]
+#[path = "../src/geoip/mod.rs"]
+mod geoip;
 #[cfg(feature = "fuzz-harness")]
 #[path = "../src/fragment_assoc/mod.rs"]
 mod fragment_assoc;
@@ -33,6 +45,15 @@ mod io_uring_write;
 #[path = "../src/ip_proto.rs"]
 mod ip_proto;
 #[cfg(feature = "fuzz-harness")]
+#[path = "../src/l2/mod.rs"]
+mod l2;
+#[cfg(feature = "fuzz-harness")]
+#[path = "../src/lb/mod.rs"]
+mod lb;
+#[cfg(feature = "fuzz-harness")]
+#[path = "../src/mpls/mod.rs"]
+mod mpls;
+#[cfg(feature = "fuzz-harness")]
 #[path = "../src/nat/mod.rs"]
 mod nat;
 #[cfg(feature = "fuzz-harness")]
@@ -44,6 +65,12 @@ mod nptv6;
 #[cfg(feature = "fuzz-harness")]
 #[path = "../src/policy.rs"]
 mod policy;
+#[cfg(feature = "fuzz-harness")]
+#[path = "../src/policy_geo.rs"]
+mod policy_geo;
+#[cfg(feature = "fuzz-harness")]
+#[path = "../src/policy_dpi.rs"]
+mod policy_dpi;
 #[cfg(feature = "fuzz-harness")]
 #[path = "../src/prefix.rs"]
 mod prefix;

@@ -816,6 +816,12 @@ clippy-rust:
 lint-rust-baseline:
 	CARGO="$(CARGO)" userspace-dp/build_support/dp-cargo.sh --exec python3 scripts/rust-lint-baseline.py
 
+# #20189: verify the standalone cargo-fuzz workspace (lib_facade.rs + all five
+# fuzz_targets binaries) resolves and type-checks against userspace-dp/src.
+.PHONY: fuzz-check
+fuzz-check:
+	CARGO="$(CARGO)" userspace-dp/build_support/dp-cargo.sh check --manifest-path userspace-dp/fuzz/Cargo.toml --all-targets
+
 
 # #10204: prove the release helper's static snapshot provenance and dynamic
 # dependency boundary on every Rust gate. The map must come from a fresh
