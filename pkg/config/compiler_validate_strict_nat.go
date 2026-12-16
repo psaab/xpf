@@ -951,6 +951,11 @@ func validateDestinationNATAddressesStrict(cfg *Config) error {
 			if rule == nil {
 				continue
 			}
+			// #20218: enforce the same-family pool check for destination-address-name
+			// matches even when no literal destination-address is present.
+			if err := validateDNATDestinationAddressNameFamily20218(cfg, rs.Name, rule); err != nil {
+				return err
+			}
 			// Mirror the builder's destination-address gathering (#16143
 			// accessor).
 			destAddrs := append([]string(nil), rule.Match.DestinationAddressList()...)
