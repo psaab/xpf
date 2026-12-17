@@ -333,8 +333,15 @@ var passwdColon = []byte{':'}
 // parity claim is unaffected, and /etc/passwd is root-owned, so an
 // attacker-chosen row is not a reachable input. This is comment accuracy, not a
 // defect (#6706 review r7 F5).
+// countPasswdColons is a test seam for verifying linear single-pass colon
+// counting across multi-chunk passwd rows (#20861).
+var countPasswdColons = func(b []byte) int {
+	return bytes.Count(b, passwdColon)
+}
+
 func readPasswdRow(rd *bufio.Reader) (row string, whole bool, err error) {
 	var acc []byte
+	colons := 0
 	isPrefix := true
 	for isPrefix {
 		chunk, more, rerr := rd.ReadLine()
@@ -348,7 +355,8 @@ func readPasswdRow(rd *bufio.Reader) (row string, whole bool, err error) {
 		// ReadLine's slice is only valid until the next read, so this copy is
 		// load-bearing rather than idiomatic tidiness.
 		acc = append(acc, chunk...)
-		if bytes.Count(acc, passwdColon) >= passwdRowColons {
+		colons += countPasswdColons(chunk)
+		if colons >= passwdRowColons {
 			break
 		}
 	}

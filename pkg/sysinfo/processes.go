@@ -51,11 +51,16 @@ func parseCPUSample(data []byte) (cpuSample, bool) {
 // fields are in the denominator; iowait/steal count toward neither
 // bucket but dilute both, matching top's interval view.
 func cpuPercents(a, b cpuSample) (userPct, sysPct, idlePct float64) {
+	u, s, i, _ := cpuPercentsValid(a, b)
+	return u, s, i
+}
+
+func cpuPercentsValid(a, b cpuSample) (userPct, sysPct, idlePct float64, ok bool) {
 	dt := b.total() - a.total()
 	if dt <= 0 {
-		return 0, 0, 0
+		return 0, 0, 0, false
 	}
-	return (b.busy() - a.busy()) / dt * 100, (b.sys() - a.sys()) / dt * 100, (b.idle - a.idle) / dt * 100
+	return (b.busy() - a.busy()) / dt * 100, (b.sys() - a.sys()) / dt * 100, (b.idle - a.idle) / dt * 100, true
 }
 
 var (
@@ -66,25 +71,25 @@ var (
 // cpuInterval is the sampling interval for the CPU delta.
 const cpuInterval = 500 * time.Millisecond
 
-func sampleCPUInterval() (userPct, sysPct, idlePct float64) {
+func sampleCPUInterval() (userPct, sysPct, idlePct float64, ok bool) {
 	first, err := readProcStat()
 	if err != nil {
-		return 0, 0, 0
+		return 0, 0, 0, false
 	}
 	a, ok := parseCPUSample(first)
 	if !ok {
-		return 0, 0, 0
+		return 0, 0, 0, false
 	}
 	cpuSleep(cpuInterval)
 	second, err := readProcStat()
 	if err != nil {
-		return 0, 0, 0
+		return 0, 0, 0, false
 	}
 	b, ok := parseCPUSample(second)
 	if !ok {
-		return 0, 0, 0
+		return 0, 0, 0, false
 	}
-	return cpuPercents(a, b)
+	return cpuPercentsValid(a, b)
 }
 
 // WriteProcessesSummary writes the Junos-style process summary shared by the
@@ -148,7 +153,7 @@ func WriteProcessesSummary(w io.Writer, psOutput []byte) {
 		memUsed = memTotal - memAvailable
 	}
 
-	userPct, sysPct, idlePct := sampleCPUInterval()
+	userPct, sysPct, idlePct, cpuOK := sampleCPUInterval()
 
 	var running, sleeping, stopped, zombie int
 	if entries, err := os.ReadDir("/proc"); err == nil {
@@ -185,7 +190,11 @@ func WriteProcessesSummary(w io.Writer, psOutput []byte) {
 	fmt.Fprintf(w, "load averages: %s  %s    %s\n", loadAvg, uptimeStr, time.Now().Format("15:04:05"))
 	fmt.Fprintf(w, "%d processes: %d running, %d sleeping, %d stopped, %d zombie\n",
 		totalTasks, running, sleeping, stopped, zombie)
-	fmt.Fprintf(w, "CPU: %.1f%% user, %.1f%% system, %.1f%% idle\n", userPct, sysPct, idlePct)
+	if cpuOK {
+		fmt.Fprintf(w, "CPU: %.1f%% user, %.1f%% system, %.1f%% idle\n", userPct, sysPct, idlePct)
+	} else {
+		fmt.Fprintln(w, "CPU: unavailable (interval sampling failed)")
+	}
 	fmt.Fprintf(w, "Mem: %s Active, %s Buf, %s Cached, %s Free\n",
 		formatBytes(memUsed), formatBytes(memBuffers), formatBytes(memCached), formatBytes(memFree))
 	fmt.Fprintf(w, "Swap: %s Total, %s Free\n\n", formatBytes(swapTotal), formatBytes(swapFree))

@@ -39,9 +39,10 @@ const maxBufferedLine = 64 * 1024
 // -- the sanitizer would be the thing mangling the text. Holding a partial
 // line until its newline (or the bound) keeps runes intact.
 type SanitizingWriter struct {
-	mu  sync.Mutex
-	w   io.Writer
-	buf []byte
+	mu              sync.Mutex
+	w               io.Writer
+	buf             []byte
+	pendingRendered string
 }
 
 // NewSanitizingWriter returns a writer that sanitizes each line before passing
@@ -53,17 +54,34 @@ func NewSanitizingWriter(w io.Writer) *SanitizingWriter {
 // Write buffers p and emits every COMPLETE line, sanitized.
 //
 // On success, it reports len(p): all input is consumed even though the
-// sanitized output can have a different length. On a downstream error, n
-// counts input bytes from p whose lines were emitted successfully. The
-// unconsumed part of p is not retained, so a caller can retry p[n:] without
-// duplicating earlier output. Any still-pending bytes buffered by earlier
-// calls remain available for the retry.
+// sanitized output can have a different length. On a downstream error:
+//   - If the downstream writer accepted zero bytes of the failing line, n
+//     counts only earlier completed input lines and the unconsumed part of p
+//     is not retained, so retrying p[n:] emits the failing line once.
+//   - If the downstream writer accepted a partial prefix of the failing line
+//     before returning an error (#20834), the unwritten rendered suffix is
+//     retained internally and that line's input bytes are counted in n so
+//     retrying p[n:] (and/or calling Flush) drains the suffix and processes
+//     the remaining input without duplicating the accepted prefix.
 func (s *SanitizingWriter) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.drainPendingRendered(); err != nil {
+		return 0, err
+	}
 	buffered := len(s.buf)
 	s.buf = append(s.buf, p...)
 	consumed := 0
+
+	advance := func(lineLen int) {
+		if buffered >= lineLen {
+			buffered -= lineLen
+		} else {
+			consumed += lineLen - buffered
+			buffered = 0
+		}
+		s.buf = s.buf[lineLen:]
+	}
 
 	for {
 		i := indexByte(s.buf, '\n')
@@ -71,17 +89,15 @@ func (s *SanitizingWriter) Write(p []byte) (int, error) {
 			break
 		}
 		line := s.buf[:i+1]
-		if err := s.emit(line); err != nil {
+		partial, err := s.emit(line)
+		if err != nil {
+			if partial {
+				advance(len(line))
+			}
 			s.buf = s.buf[:buffered]
 			return consumed, err
 		}
-		if buffered >= len(line) {
-			buffered -= len(line)
-		} else {
-			consumed += len(line) - buffered
-			buffered = 0
-		}
-		s.buf = s.buf[len(line):]
+		advance(len(line))
 	}
 
 	if len(s.buf) >= maxBufferedLine {
@@ -92,25 +108,62 @@ func (s *SanitizingWriter) Write(p []byte) (int, error) {
 		suffixStart := incompleteUTF8Suffix(s.buf)
 		line := s.buf[:suffixStart]
 		if len(line) > 0 {
-			if err := s.emit(line); err != nil {
+			partial, err := s.emit(line)
+			if err != nil {
+				if partial {
+					advance(len(line))
+				}
 				s.buf = s.buf[:buffered]
 				return consumed, err
 			}
-			if buffered >= len(line) {
-				buffered -= len(line)
-			} else {
-				consumed += len(line) - buffered
-				buffered = 0
-			}
+			advance(len(line))
 		}
-		s.buf = append([]byte(nil), s.buf[suffixStart:]...)
+		s.buf = append([]byte(nil), s.buf...)
 	}
 	return len(p), nil
 }
 
-func (s *SanitizingWriter) emit(line []byte) error {
-	_, err := io.WriteString(s.w, SanitizeBlockForDisplay(string(line)))
-	return err
+func (s *SanitizingWriter) drainPendingRendered() error {
+	if s.pendingRendered == "" {
+		return nil
+	}
+	nw, err := io.WriteString(s.w, s.pendingRendered)
+	if nw > 0 {
+		if nw >= len(s.pendingRendered) {
+			s.pendingRendered = ""
+		} else {
+			s.pendingRendered = s.pendingRendered[nw:]
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if s.pendingRendered != "" {
+		return io.ErrShortWrite
+	}
+	return nil
+}
+
+func (s *SanitizingWriter) emit(line []byte) (partial bool, err error) {
+	rendered := SanitizeBlockForDisplay(string(line))
+	nw, err := io.WriteString(s.w, rendered)
+	if err != nil {
+		if nw > 0 {
+			if nw < len(rendered) {
+				s.pendingRendered = rendered[nw:]
+			}
+			return true, err
+		}
+		return false, err
+	}
+	if nw < len(rendered) {
+		if nw > 0 {
+			s.pendingRendered = rendered[nw:]
+			return true, io.ErrShortWrite
+		}
+		return false, io.ErrShortWrite
+	}
+	return false, nil
 }
 
 // incompleteUTF8Suffix returns the start of a trailing byte sequence that is
@@ -142,12 +195,22 @@ func incompleteUTF8Suffix(b []byte) int {
 func (s *SanitizingWriter) Flush() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.drainPendingRendered(); err != nil {
+		return err
+	}
 	if len(s.buf) == 0 {
 		return nil
 	}
 	line := s.buf
+	partial, err := s.emit(line)
+	if err != nil {
+		if partial {
+			s.buf = nil
+		}
+		return err
+	}
 	s.buf = nil
-	return s.emit(line)
+	return nil
 }
 
 func indexByte(b []byte, c byte) int {

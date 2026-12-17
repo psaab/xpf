@@ -199,6 +199,12 @@ func ParsePingOptions(args []string) (PingRequestOptions, error) {
 				}
 				return PingRequestOptions{}, fmt.Errorf("ping: invalid size %q: must be a number", value)
 			}
+			// #20827: Reject negative sizes before any wire int32 narrowing
+			// (e.g. -4294967295 would otherwise narrow to positive int32(1) on
+			// 64-bit remote clients). Explicit 0 remains allowed (SizeSet=true).
+			if n < 0 {
+				return PingRequestOptions{}, fmt.Errorf("ping: invalid size %q: must be non-negative", value)
+			}
 			if n > MaxPingSize {
 				n = MaxPingSize
 			}

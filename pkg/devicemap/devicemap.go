@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/psaab/xpf/pkg/config"
+	"github.com/psaab/xpf/pkg/linkstate"
 	"github.com/psaab/xpf/pkg/netname"
 	"github.com/vishvananda/netlink"
 )
@@ -487,7 +488,10 @@ func EnumeratePresentNICs() ([]PresentNIC, error) {
 			if len(a.PermHWAddr) != 0 {
 				nic.PermMAC = a.PermHWAddr.String()
 			}
-			nic.LinkUp = a.OperState == netlink.OperUp || a.Flags&1 != 0 // IFF_UP
+			// #20833: Use the shared carrier-state predicate (linkstate.Up) so
+			// an admin-up but OperDown NIC reports down, while OperUnknown still
+			// falls back to net.FlagUp.
+			nic.LinkUp = linkstate.Up(a)
 		} else {
 			nic.IdentityUnread = true
 			slog.Warn("device-map: NIC identity read failed; permanent MAC is UNKNOWN. "+
