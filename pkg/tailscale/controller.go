@@ -57,11 +57,8 @@ type RouteManager interface {
 type DiscoSender func(to netip.AddrPort, payload []byte) error
 
 type pendingStandbyCleanup struct {
-	gen            uint64
-	ctrl           ControlClient
-	nodePub        Key
-	withdrawRoutes bool
-	deregister     bool
+	gen     uint64
+	remotes []*pendingRemoteCleanup
 }
 
 type learnedEndpoint struct {
@@ -116,6 +113,7 @@ type Controller struct {
 	standbyReadinessErr  string
 	pendingCleanup       *pendingStandbyCleanup
 	pendingRelease       *pendingDataplaneRelease
+	pendingCoordCleanups []*pendingRemoteCleanup
 	ackedRegCfg          *config.TailscaleConfig
 	ackedNodePub         Key
 	ackedEndpoints       []netip.AddrPort
@@ -251,7 +249,13 @@ func (c *Controller) needsActiveReconcileLocked() bool {
 	if !c.registered || (c.dp != nil && !c.dataplaneActive) {
 		return true
 	}
-	return c.ackedRegCfg == nil || registrationConfigChanged(c.ackedRegCfg, c.cfg)
+	if c.ackedRegCfg == nil || registrationConfigChanged(c.ackedRegCfg, c.cfg) {
+		return true
+	}
+	if !prefixesEqual(c.advertised, c.cfg.EffectiveAdvertisePrefixes()) {
+		return true
+	}
+	return false
 }
 
 // RetryActiveReconcile re-attempts active reconciliation under opMu only if the
@@ -289,20 +293,48 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 	wasRegistered := c.registered
 	wasDPActive := c.dataplaneActive
 	wasHAActive := c.haActive
+	var supersededPromotionClients []ControlClient
+	var keepAfterPromote []ControlClient
 	if haActive && (!wasHAActive || c.pendingCleanup != nil) {
 		c.haGen++
+		if c.pendingCleanup != nil {
+			// Move ALL non-empty standby cleanup obligations into
+			// pendingCoordCleanups without early-fencing against stale
+			// pre-reconcileIdentity nodePub; fencePendingCoordCleanupsLocked
+			// only retires matching targets AFTER Register/UpdateRoutes
+			// succeeds (#20712).
+			for _, r := range c.pendingCleanup.remotes {
+				if r.empty() {
+					continue
+				}
+				var replaced ControlClient
+				c.pendingCoordCleanups, replaced = appendUniqueRemoteCleanup(c.pendingCoordCleanups, r)
+				if replaced != nil {
+					supersededPromotionClients = append(supersededPromotionClients, replaced)
+				}
+			}
+		}
 		c.pendingCleanup = nil
+	}
+	if len(supersededPromotionClients) > 0 {
+		keepAfterPromote = c.liveControlClientsLocked()
 	}
 	var existingPendingRelease *pendingDataplaneRelease
 	if c.pendingRelease != nil {
-		cp := *c.pendingRelease
-		existingPendingRelease = &cp
+		existingPendingRelease = c.pendingRelease.clone()
 	}
 	curHAGen := c.haGen
 	var existingPending *pendingStandbyCleanup
 	if !haActive && c.pendingCleanup != nil && c.pendingCleanup.gen == curHAGen {
-		cp := *c.pendingCleanup
-		existingPending = &cp
+		existingPending = c.pendingCleanup.clone()
+	}
+	var pendingCoordForStandby []*pendingRemoteCleanup
+	if !haActive && len(c.pendingCoordCleanups) > 0 {
+		pendingCoordForStandby = make([]*pendingRemoteCleanup, len(c.pendingCoordCleanups))
+		for i, p := range c.pendingCoordCleanups {
+			pendingCoordForStandby[i] = p.clone()
+		}
+		c.pendingCoordCleanups = nil
 	}
 	ackedRegCfg := cloneTailscaleConfig(c.ackedRegCfg)
 	ackedNodePub := c.ackedNodePub
@@ -322,49 +354,49 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 	c.haActive = haActive
 	c.lastErr = ""
 	c.mu.Unlock()
+	if len(supersededPromotionClients) > 0 {
+		closeUniqueControlClients(keepAfterPromote, supersededPromotionClients...)
+	}
 
 	// HA STANDBY GATE: never write state-dir, register, or advertise routes from standby!
 	if !haActive {
 		var demoteErrs []string
-		var (
-			cleanupCtrl    ControlClient
-			cleanupPub     Key
-			needWithdraw   bool
-			needDeregister bool
-		)
+		var standbyRemotes []*pendingRemoteCleanup
+		var replacedStandbyClients []ControlClient
+		addStandbyRemote := func(item *pendingRemoteCleanup) {
+			if item.empty() {
+				return
+			}
+			var rep ControlClient
+			standbyRemotes, rep = appendUniqueRemoteCleanup(standbyRemotes, item)
+			if rep != nil {
+				replacedStandbyClients = append(replacedStandbyClients, rep)
+			}
+		}
 		if wasRegistered && ctrl != nil && !curID.nodePub.IsZero() {
-			cleanupCtrl = ctrl
-			cleanupPub = curID.nodePub
-			needWithdraw = len(prevAdvertised) > 0
-			needDeregister = nextCfg.Ephemeral || (ackedRegCfg != nil && ackedRegCfg.Ephemeral)
-		} else if existingPending != nil && existingPending.ctrl != nil && !existingPending.nodePub.IsZero() {
-			cleanupCtrl = existingPending.ctrl
-			cleanupPub = existingPending.nodePub
-			needWithdraw = existingPending.withdrawRoutes
-			needDeregister = existingPending.deregister
-		}
-		if cleanupCtrl != nil && !cleanupPub.IsZero() {
-			if needWithdraw {
-				if _, err := cleanupCtrl.UpdateRoutes(ctx, RouteUpdateRequest{
-					PublicKeyHex:     cleanupPub.Hex(),
-					AdvertisedRoutes: nil,
-				}); err != nil {
-					demoteErrs = append(demoteErrs, fmt.Sprintf("withdraw routes: %s", SanitizeError(err.Error())))
-				} else {
-					needWithdraw = false
-				}
+			pub := ackedNodePub
+			if pub.IsZero() {
+				pub = curID.nodePub
 			}
-			if needDeregister {
-				dctx, dcancel := boundedContext(ctx, stopDeregisterTimeout)
-				err := cleanupCtrl.Deregister(dctx, cleanupPub.Hex())
-				dcancel()
-				if err != nil {
-					demoteErrs = append(demoteErrs, fmt.Sprintf("deregister: %s", SanitizeError(err.Error())))
-				} else {
-					needDeregister = false
-				}
+			addStandbyRemote(&pendingRemoteCleanup{
+				serverURL:      ctrlURL,
+				proto:          ctrlProto,
+				ctrl:           ctrl,
+				nodePub:        pub,
+				withdrawRoutes: len(prevAdvertised) > 0,
+				deregister:     nextCfg.Ephemeral || (ackedRegCfg != nil && ackedRegCfg.Ephemeral),
+			})
+		}
+		if existingPending != nil {
+			for _, r := range existingPending.remotes {
+				addStandbyRemote(r)
 			}
 		}
+		for _, r := range pendingCoordForStandby {
+			addStandbyRemote(r)
+		}
+		remainingStandbyRemotes, drainedStandbyClients, rErrs := executeRemoteCleanups(ctx, standbyRemotes)
+		demoteErrs = append(demoteErrs, rErrs...)
 		var dpStatus *dpuserspace.TailscaleStatusWire
 		if existingPendingRelease != nil {
 			if existingPendingRelease.releaseDP && dp != nil {
@@ -384,13 +416,16 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 					existingPendingRelease.withdrawRoutes = false
 				}
 			}
+			remPendingRel, drainedRelClients, relRemErrs := executeRemoteCleanups(ctx, existingPendingRelease.remotes)
+			demoteErrs = append(demoteErrs, relRemErrs...)
+			existingPendingRelease.remotes = remPendingRel
+			drainedStandbyClients = append(drainedStandbyClients, drainedRelClients...)
 			c.mu.Lock()
 			if c.pendingRelease != nil && c.pendingRelease.gen == existingPendingRelease.gen {
-				if !existingPendingRelease.releaseDP && !existingPendingRelease.withdrawRoutes {
+				if !existingPendingRelease.hasWork() {
 					c.pendingRelease = nil
 				} else {
-					cp := *existingPendingRelease
-					c.pendingRelease = &cp
+					c.pendingRelease = existingPendingRelease.clone()
 				}
 			}
 			c.mu.Unlock()
@@ -454,17 +489,24 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 		clear(c.peerDERPActive)
 		clear(c.lastAuthKeyHash[:])
 		if c.haGen == curHAGen {
-			if (needWithdraw || needDeregister) && cleanupCtrl != nil && !cleanupPub.IsZero() {
+			if len(remainingStandbyRemotes) > 0 {
 				c.pendingCleanup = &pendingStandbyCleanup{
-					gen:            curHAGen,
-					ctrl:           cleanupCtrl,
-					nodePub:        cleanupPub,
-					withdrawRoutes: needWithdraw,
-					deregister:     needDeregister,
+					gen:     curHAGen,
+					remotes: remainingStandbyRemotes,
 				}
 			} else {
 				c.pendingCleanup = nil
 			}
+		}
+		keepClients := make([]ControlClient, 0, 1+len(remainingStandbyRemotes))
+		if c.control != nil {
+			keepClients = append(keepClients, c.control)
+		}
+		if c.pendingCleanup != nil {
+			keepClients = append(keepClients, remoteCleanupClients(c.pendingCleanup.remotes)...)
+		}
+		if c.pendingRelease != nil {
+			keepClients = append(keepClients, remoteCleanupClients(c.pendingRelease.remotes)...)
 		}
 		if dpStatus != nil {
 			c.lastDPStatus = dpStatus
@@ -473,6 +515,7 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 			c.lastErr = SanitizeError(strings.Join(demoteErrs, "; "))
 			c.mu.Unlock()
 			closeDERPTransport(oldDERP)
+			closeUniqueControlClients(keepClients, append(drainedStandbyClients, replacedStandbyClients...)...)
 			closeIdleControlClient(ctrl)
 			return fmt.Errorf("tailscale standby demotion incomplete: %s", strings.Join(demoteErrs, "; "))
 		}
@@ -481,9 +524,16 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 		}
 		c.mu.Unlock()
 		closeDERPTransport(oldDERP)
+		closeUniqueControlClients(keepClients, append(drainedStandbyClients, replacedStandbyClients...)...)
 		closeIdleControlClient(ctrl)
 		return nil
 	}
+
+	// Capture pre-identity-reconcile registration ownership so a simultaneous
+	// coordinator switch + StateDir/Ephemeral identity change still retires the
+	// old coordinator under the previous identity (#20712).
+	prevRegistered := wasRegistered
+	prevNodePub := curID.nodePub
 
 	// Active node: reconcile identity storage explicitly across cold start,
 	// ephemeral->persistent transitions, and StateDir switches (#19614).
@@ -523,15 +573,56 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 		}
 	}
 
-	// Active node: initialize control client if login-server or protocol changed.
-	if ctrl == nil || ctrlURL != nextCfg.LoginServer || ctrlProto != nextCfg.ControlProtocol {
+	// Active node: initialize a fresh control client if login-server, protocol,
+	// or identity changed, or if the current client is retained by a deferred
+	// remote cleanup queue so configureControlClient never mutates keys on a
+	// retained client (#20712).
+	c.mu.Lock()
+	ctrlRetained := c.isClientRetainedLocked(ctrl)
+	c.mu.Unlock()
+	var failedOldCleanup *pendingRemoteCleanup
+	if ctrl == nil || ctrlURL != nextCfg.LoginServer || ctrlProto != nextCfg.ControlProtocol || (identityChanged && ctrl != nil) || ctrlRetained {
 		oldCtrl := ctrl
+		oldURL := ctrlURL
+		oldProto := ctrlProto
+		oldRegCfg := ackedRegCfg
+		oldNodePub := ackedNodePub
+		if oldNodePub.IsZero() {
+			oldNodePub = prevNodePub
+		}
+		// #20712: before switching away from an acknowledged live coordinator,
+		// retire its advertised routes or ephemeral registration through the
+		// original client and previous identity with a bounded switch budget so
+		// an unreachable old coordinator never exhausts the caller's deadline
+		// before Register on the new coordinator.
+		if oldCtrl != nil && prevRegistered && !oldNodePub.IsZero() {
+			needOldDereg := oldRegCfg != nil && oldRegCfg.Ephemeral
+			needOldWithdraw := !needOldDereg && len(prevAdvertised) > 0
+			if needOldDereg || needOldWithdraw {
+				oldCleanup := &pendingRemoteCleanup{
+					serverURL:      oldURL,
+					proto:          oldProto,
+					ctrl:           oldCtrl,
+					nodePub:        oldNodePub,
+					withdrawRoutes: needOldWithdraw,
+					deregister:     needOldDereg,
+				}
+				sctx, scancel := boundedSwitchCleanupContext(ctx)
+				errs := executeRemoteCleanup(sctx, oldCleanup)
+				scancel()
+				if len(errs) > 0 && !oldCleanup.empty() {
+					failedOldCleanup = oldCleanup
+				}
+			}
+		}
+
 		ctrl = controlNewFn(nextCfg.LoginServer)
 		wasRegistered = false
 		ackedRegCfg = nil
 		ackedNodePub = Key{}
 		ackedEndpoints = nil
 		var oldDERP DERPTransport
+		var replacedOldClient ControlClient
 		c.mu.Lock()
 		c.control = ctrl
 		c.controlServerURL = nextCfg.LoginServer
@@ -544,11 +635,14 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 		c.ackedRegCfg = nil
 		c.ackedNodePub.Zero()
 		c.ackedEndpoints = nil
+		c.advertised = nil
+		if failedOldCleanup != nil {
+			c.pendingCoordCleanups, replacedOldClient = appendUniqueRemoteCleanup(c.pendingCoordCleanups, failedOldCleanup)
+		}
+		keepClients := c.liveControlClientsLocked()
 		c.mu.Unlock()
 		closeDERPTransport(oldDERP)
-		if oldCtrl != nil && oldCtrl != ctrl {
-			closeControlClient(oldCtrl)
-		}
+		closeUniqueControlClients(keepClients, replacedOldClient, oldCtrl)
 	}
 	configureControlClient(ctrl, nextCfg.ControlProtocol, curID, ctrlTLS, c.signalMapUpdate)
 
@@ -604,7 +698,9 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 
 	// Record remote registration ownership IMMEDIATELY after Register/UpdateRoutes
 	// succeeds (before helper claim) so a subsequent dataplane claim failure never
-	// forgets remote ownership when Stop or HA demotion runs (#19624).
+	// forgets remote ownership when Stop or HA demotion runs (#19624). Also fence
+	// any queued old-coordinator cleanup matching this newly acknowledged target
+	// ONLY after Register/UpdateRoutes succeeds (#20712).
 	c.mu.Lock()
 	c.registered = true
 	if needReregister {
@@ -614,7 +710,12 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 	}
 	c.lastAuthKeyHash = authKeyHash
 	c.advertised = advertised
+	fencedAfterReg := c.fencePendingCoordCleanupsLocked(nextCfg.LoginServer, nextCfg.ControlProtocol, curID.nodePub)
+	keepAfterReg := c.liveControlClientsLocked()
 	c.mu.Unlock()
+	if len(fencedAfterReg) > 0 {
+		closeUniqueControlClients(keepAfterReg, fencedAfterReg...)
+	}
 
 	// Registration succeeded: NOW claim active AF_XDP fast path (never before auth!).
 	var dpStatus *dpuserspace.TailscaleStatusWire
@@ -630,16 +731,50 @@ func (c *Controller) reconcileOp(ctx context.Context, cfg *config.TailscaleConfi
 		dpStatus = st
 	}
 
+	var fencedReleaseClients []ControlClient
 	c.mu.Lock()
 	c.dataplaneActive = dp != nil
 	c.claimedLogicalIdx = claimedLogicalIdx
+	if c.pendingRelease != nil {
+		for _, r := range c.pendingRelease.remotes {
+			if r.empty() {
+				if r != nil && r.ctrl != nil {
+					fencedReleaseClients = append(fencedReleaseClients, r.ctrl)
+				}
+				continue
+			}
+			// Fence only when the replacement registered the same (coordinator,
+			// proto, nodePub); preserve obligations for any OTHER coordinator in
+			// pendingCoordCleanups so the prior coordinator is still retired (#20718).
+			if r.matchesTarget(c.controlServerURL, c.controlProto, curID.nodePub) {
+				fencedReleaseClients = append(fencedReleaseClients, r.ctrl)
+			} else {
+				var rep ControlClient
+				c.pendingCoordCleanups, rep = appendUniqueRemoteCleanup(c.pendingCoordCleanups, r)
+				if rep != nil {
+					fencedReleaseClients = append(fencedReleaseClients, rep)
+				}
+			}
+		}
+	}
 	c.pendingRelease = nil
 	if dpStatus != nil {
 		c.lastDPStatus = dpStatus
 	}
+	keepAfterClaim := c.liveControlClientsLocked()
 	c.mu.Unlock()
+	if len(fencedReleaseClients) > 0 {
+		closeUniqueControlClients(keepAfterClaim, fencedReleaseClients...)
+	}
 
-	return c.applyMapOp(nextCfg, mapResp, true)
+	mapErr := c.applyMapOp(nextCfg, mapResp, true)
+	// Drain pre-existing deferred old-coordinator cleanups AFTER healthy B's
+	// registration and map sync complete, skipping any entry that already failed
+	// in this same reconcileOp call and respecting per-entry backoff (#20712).
+	if ctx == nil || ctx.Err() == nil {
+		_ = c.retryPendingCoordCleanupsOp(ctx, failedOldCleanup, true)
+	}
+	return mapErr
 }
 
 // SyncMap polls the control plane for peer/route updates and syncs them into
@@ -688,7 +823,11 @@ func (c *Controller) SyncMap(ctx context.Context) error {
 		c.recordError(err)
 		return err
 	}
-	return c.applyMapOp(cfg, mapResp, true)
+	err = c.applyMapOp(cfg, mapResp, true)
+	if err == nil && (ctx == nil || ctx.Err() == nil) {
+		_ = c.retryPendingCoordCleanupsOp(ctx, nil, true)
+	}
+	return err
 }
 
 // DrainAndProcessPunts drains punted DISCO/STUN/handshake/DERP-egress frames
@@ -816,210 +955,6 @@ func (c *Controller) DrainAndProcessPuntsContext(ctx context.Context, max uint32
 		c.opMu.Unlock()
 	}
 	return processed, errors.Join(sendErrs...)
-}
-
-// HasPendingStandbyCleanup reports whether an earlier HA demotion left remote
-// coordinator route withdrawal or deregistration incomplete (#19625).
-func (c *Controller) HasPendingStandbyCleanup() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return !c.haActive && c.pendingCleanup != nil && c.pendingCleanup.gen == c.haGen
-}
-
-// RetryPendingStandbyCleanup retries generation-bound remote standby cleanup
-// owed from an earlier failed HA demotion, refusing to run if the node has
-// since promoted to a newer HA epoch (#19625).
-func (c *Controller) RetryPendingStandbyCleanup(ctx context.Context) error {
-	c.opMu.Lock()
-	defer c.opMu.Unlock()
-
-	c.mu.Lock()
-	if c.haActive || c.pendingCleanup == nil || c.pendingCleanup.gen != c.haGen {
-		c.mu.Unlock()
-		return nil
-	}
-	pending := *c.pendingCleanup
-	c.mu.Unlock()
-
-	var errs []string
-	if pending.withdrawRoutes && pending.ctrl != nil && !pending.nodePub.IsZero() {
-		if _, err := pending.ctrl.UpdateRoutes(ctx, RouteUpdateRequest{
-			PublicKeyHex:     pending.nodePub.Hex(),
-			AdvertisedRoutes: nil,
-		}); err != nil {
-			errs = append(errs, fmt.Sprintf("withdraw routes: %s", SanitizeError(err.Error())))
-		} else {
-			pending.withdrawRoutes = false
-		}
-	}
-	if pending.deregister && pending.ctrl != nil && !pending.nodePub.IsZero() {
-		dctx, dcancel := boundedContext(ctx, stopDeregisterTimeout)
-		err := pending.ctrl.Deregister(dctx, pending.nodePub.Hex())
-		dcancel()
-		if err != nil {
-			errs = append(errs, fmt.Sprintf("deregister: %s", SanitizeError(err.Error())))
-		} else {
-			pending.deregister = false
-		}
-	}
-	closeIdleControlClient(pending.ctrl)
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.haActive || c.haGen != pending.gen {
-		return nil
-	}
-	if pending.withdrawRoutes || pending.deregister {
-		cp := pending
-		c.pendingCleanup = &cp
-		c.lastErr = SanitizeError(strings.Join(errs, "; "))
-		return fmt.Errorf("tailscale standby cleanup retry incomplete: %s", strings.Join(errs, "; "))
-	}
-	c.pendingCleanup = nil
-	c.lastErr = ""
-	return nil
-}
-
-// Stop shuts down the Tailscale controller, releases the AF_XDP UDP claim,
-// deregisters ephemeral nodes with a bounded context, and zeroizes key material.
-func (c *Controller) Stop(ctx context.Context) error {
-	c.opMu.Lock()
-	defer c.opMu.Unlock()
-	return c.stopOp(ctx)
-}
-
-func (c *Controller) stopOp(ctx context.Context) error {
-	c.mu.Lock()
-	cfg := cloneTailscaleConfig(c.cfg)
-	ctrl := c.control
-	dp := c.dp
-	routes := c.routes
-	registered := c.registered
-	nodePub := c.nodePub
-	advertised := append([]netip.Prefix(nil), c.advertised...)
-	var pending *pendingStandbyCleanup
-	if c.pendingCleanup != nil {
-		cp := *c.pendingCleanup
-		pending = &cp
-	}
-	var pendingRel *pendingDataplaneRelease
-	if c.pendingRelease != nil {
-		cp := *c.pendingRelease
-		pendingRel = &cp
-	}
-	c.mu.Unlock()
-
-	if cfg == nil && pendingRel != nil {
-		return c.retryPendingReleaseOp(ctx)
-	}
-
-	if registered && ctrl != nil && cfg != nil && !nodePub.IsZero() {
-		dctx, dcancel := boundedContext(ctx, stopDeregisterTimeout)
-		if cfg.Ephemeral {
-			_ = ctrl.Deregister(dctx, nodePub.Hex())
-		} else if len(advertised) > 0 || len(cfg.EffectiveAdvertisePrefixes()) > 0 {
-			_, _ = ctrl.UpdateRoutes(dctx, RouteUpdateRequest{
-				PublicKeyHex:     nodePub.Hex(),
-				AdvertisedRoutes: nil,
-			})
-		}
-		dcancel()
-	} else if pending != nil && pending.ctrl != nil && !pending.nodePub.IsZero() {
-		dctx, dcancel := boundedContext(ctx, stopDeregisterTimeout)
-		if pending.withdrawRoutes {
-			_, _ = pending.ctrl.UpdateRoutes(dctx, RouteUpdateRequest{
-				PublicKeyHex:     pending.nodePub.Hex(),
-				AdvertisedRoutes: nil,
-			})
-		}
-		if pending.deregister {
-			_ = pending.ctrl.Deregister(dctx, pending.nodePub.Hex())
-		}
-		dcancel()
-	}
-	var stopErrs []string
-	needReleaseRetry := false
-	needRouteRetry := false
-	if dp != nil && cfg != nil {
-		if _, err := dp.TailscaleClaim(dpuserspace.TailscaleClaimRequest{
-			Interface: cfg.Interface,
-			Release:   true,
-		}); err != nil {
-			needReleaseRetry = true
-			stopErrs = append(stopErrs, fmt.Sprintf("release dataplane: %s", SanitizeError(err.Error())))
-		}
-	}
-	if routes != nil && cfg != nil {
-		if err := routes.SyncTailscaleRoutes(cfg.Interface, cfg.RoutingInstance, nil); err != nil {
-			needRouteRetry = true
-			stopErrs = append(stopErrs, fmt.Sprintf("withdraw routes: %s", SanitizeError(err.Error())))
-		}
-	}
-
-	c.mu.Lock()
-	c.registered = false
-	c.dataplaneActive = false
-	c.claimedLogicalIdx = 0
-	c.haActive = false
-	c.haGen++
-	c.standbyTakeoverReady = false
-	c.standbyReadinessErr = ""
-	c.pendingCleanup = nil
-	if (needReleaseRetry || needRouteRetry) && cfg != nil {
-		c.pendingRelease = &pendingDataplaneRelease{
-			gen:             c.haGen,
-			iface:           cfg.Interface,
-			routingInstance: cfg.RoutingInstance,
-			releaseDP:       needReleaseRetry,
-			withdrawRoutes:  needRouteRetry,
-		}
-		c.lastErr = SanitizeError(strings.Join(stopErrs, "; "))
-	} else {
-		c.pendingRelease = nil
-	}
-	c.ackedRegCfg = nil
-	c.ackedNodePub.Zero()
-	c.ackedEndpoints = nil
-	c.cfg = nil
-	c.control = nil
-	c.controlServerURL = ""
-	c.controlProto = ""
-	var oldDERP DERPTransport
-	if !c.derpExplicit {
-		oldDERP = c.derpTransport
-		c.derpTransport = nil
-	}
-	c.peers = nil
-	c.derpRegions = nil
-	c.hasPacketFilter = false
-	c.packetFilter = nil
-	clear(c.learnedEndpoints)
-	clear(c.mapEndpoints)
-	clear(c.peerDERPActive)
-	c.selfIPs = nil
-	c.advertised = nil
-	c.acceptedRoutes = nil
-	c.lastDPStatus = nil
-	c.reflexiveAddr = netip.AddrPort{}
-	c.machinePriv.Zero()
-	c.machinePub.Zero()
-	c.nodePriv.Zero()
-	c.discoPriv.Zero()
-	c.nodePub.Zero()
-	c.discoPub.Zero()
-	c.identityPersisted = false
-	c.identityStateDir = ""
-	clear(c.lastAuthKeyHash[:])
-	clear(c.pendingSTUN)
-	c.mu.Unlock()
-	closeDERPTransport(oldDERP)
-	if ctrl != nil {
-		closeControlClient(ctrl)
-	}
-	if len(stopErrs) > 0 {
-		return fmt.Errorf("tailscale stop incomplete: %s", strings.Join(stopErrs, "; "))
-	}
-	return nil
 }
 
 func (c *Controller) applyMapOp(cfg *config.TailscaleConfig, m *MapResponse, fromExternalMap bool) error {

@@ -367,9 +367,42 @@ func (j *Journal) ForgetCoalesce(ifname string) error {
 	})
 }
 
+// nicIdentityStatus classifies a live interface-index check against a journaled
+// NicSnapshot (#20673, #20675).
+type nicIdentityStatus int
+
+const (
+	nicIdentityMatch nicIdentityStatus = iota
+	nicIdentityReplaced
+	nicIdentityAbsent
+	nicIdentityIndeterminate
+)
+
+// verifyLiveIdentity compares the live kernel ifindex of snap.Ifname against
+// snap.Ifindex, distinguishing a confirmed same-device match, a confirmed
+// replacement (different ifindex), confirmed absence (ENOENT), and an
+// indeterminate lookup failure (transient sysfs I/O or parse error) so
+// transient errors never discard recovery records and clean restores never
+// mutate a replacement NIC reusing the same name (#20673, #20675).
+func (j *Journal) verifyLiveIdentity(snap NicSnapshot) (nicIdentityStatus, error) {
+	idx, err := j.ops.Ifindex(snap.Ifname)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENOENT) {
+			return nicIdentityAbsent, nil
+		}
+		return nicIdentityIndeterminate, fmt.Errorf("read live ifindex for %s: %w", snap.Ifname, err)
+	}
+	if idx != snap.Ifindex {
+		return nicIdentityReplaced, nil
+	}
+	return nicIdentityMatch, nil
+}
+
 // Restore restores a single interface's original settings. On partial failure,
 // only successfully restored fields are cleared so failed fields remain
-// journaled for retry.
+// journaled for retry. Verifies live ifindex before mutating hardware so a
+// replacement NIC reusing the same name never inherits retired settings
+// (#20673).
 func (j *Journal) Restore(ifname string) RestoreReport {
 	var snap NicSnapshot
 	var found bool
@@ -384,6 +417,17 @@ func (j *Journal) Restore(ifname string) RestoreReport {
 	}
 	if !found {
 		return RestoreReport{Ifname: ifname, Action: ActionDroppedRecreated}
+	}
+
+	status, idErr := j.verifyLiveIdentity(snap)
+	switch status {
+	case nicIdentityReplaced, nicIdentityAbsent:
+		if err := j.commitRemaining(snap, nil); err != nil {
+			return RestoreReport{Ifname: ifname, Action: ActionFailed, Hint: RestoreHint(snap), Err: err}
+		}
+		return RestoreReport{Ifname: ifname, Action: ActionDroppedRecreated}
+	case nicIdentityIndeterminate:
+		return RestoreReport{Ifname: ifname, Action: ActionFailed, Hint: RestoreHint(snap), Err: idErr}
 	}
 
 	rep, remaining := j.applyRestore(snap)
@@ -434,6 +478,32 @@ func (j *Journal) RestoreAllContext(ctx context.Context) []RestoreReport {
 			})
 			continue
 		}
+		status, idErr := j.verifyLiveIdentity(snap)
+		switch status {
+		case nicIdentityReplaced, nicIdentityAbsent:
+			if err := j.commitRemaining(snap, nil); err != nil {
+				reports = append(reports, RestoreReport{
+					Ifname: snap.Ifname,
+					Action: ActionFailed,
+					Hint:   RestoreHint(snap),
+					Err:    err,
+				})
+			} else {
+				reports = append(reports, RestoreReport{
+					Ifname: snap.Ifname,
+					Action: ActionDroppedRecreated,
+				})
+			}
+			continue
+		case nicIdentityIndeterminate:
+			reports = append(reports, RestoreReport{
+				Ifname: snap.Ifname,
+				Action: ActionFailed,
+				Hint:   RestoreHint(snap),
+				Err:    idErr,
+			})
+			continue
+		}
 		rep, remaining := j.applyRestoreContext(ctx, snap)
 		if err := j.commitRemaining(snap, remaining); err != nil && rep.Err == nil {
 			rep.Action = ActionFailed
@@ -456,6 +526,7 @@ func (j *Journal) AdoptForHitless(prevPID int, prevStart uint64) (int, error) {
 		return 0, fmt.Errorf("nicjournal: read proc starttime for pid %d: %w", pid, err)
 	}
 	adopted := 0
+	var indeterminateErrs []error
 	err = j.withFileLock(true, func() error {
 		if err := j.loadLocked(); err != nil {
 			return err
@@ -469,10 +540,16 @@ func (j *Journal) AdoptForHitless(prevPID int, prevStart uint64) (int, error) {
 			if prevPID > 0 && (snap.PID != prevPID || (prevStart != 0 && snap.PIDStart != prevStart)) {
 				continue
 			}
-			idx, idxErr := j.ops.Ifindex(ifname)
-			if idxErr != nil || idx != snap.Ifindex {
+			status, idErr := j.verifyLiveIdentity(snap)
+			switch status {
+			case nicIdentityReplaced, nicIdentityAbsent:
 				delete(staged, ifname)
 				changed = true
+				continue
+			case nicIdentityIndeterminate:
+				// Retain the journal entry untouched on transient sysfs/read
+				// errors so a subsequent retry can adopt or restore it (#20675).
+				indeterminateErrs = append(indeterminateErrs, idErr)
 				continue
 			}
 			snap.PID = pid
@@ -490,7 +567,13 @@ func (j *Journal) AdoptForHitless(prevPID int, prevStart uint64) (int, error) {
 		j.entries = staged
 		return nil
 	})
-	return adopted, err
+	if err != nil {
+		return adopted, err
+	}
+	if len(indeterminateErrs) > 0 {
+		return adopted, errors.Join(indeterminateErrs...)
+	}
+	return adopted, nil
 }
 
 // RecoverStale sweeps entries left behind by dead daemons (SIGKILL/panic) and
@@ -522,12 +605,23 @@ func (j *Journal) RecoverStale() []RestoreReport {
 			})
 			continue
 		}
-		idx, err := j.ops.Ifindex(snap.Ifname)
-		if err != nil || idx != snap.Ifindex {
+		status, idErr := j.verifyLiveIdentity(snap)
+		switch status {
+		case nicIdentityReplaced, nicIdentityAbsent:
 			_ = j.commitRemaining(snap, nil)
 			reports = append(reports, RestoreReport{
 				Ifname: snap.Ifname,
 				Action: ActionDroppedRecreated,
+			})
+			continue
+		case nicIdentityIndeterminate:
+			// Retain indeterminate entries in the journal for retry instead of
+			// discarding saved original NIC settings (#20675).
+			reports = append(reports, RestoreReport{
+				Ifname: snap.Ifname,
+				Action: ActionFailed,
+				Hint:   RestoreHint(snap),
+				Err:    idErr,
 			})
 			continue
 		}

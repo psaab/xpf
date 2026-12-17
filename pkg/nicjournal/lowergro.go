@@ -72,6 +72,13 @@ type LowerGROOps interface {
 	SetFeatures(ifname string, features []string, enable bool) error
 }
 
+// ContextLowerGROOps is optionally implemented by LowerGROOps backends that
+// honor a caller-provided context deadline/cancellation during lower-device
+// feature restoration (#20688).
+type ContextLowerGROOps interface {
+	SetFeaturesContext(ctx context.Context, ifname string, features []string, enable bool) error
+}
+
 var groOffloadNames = []string{"rx-gro", "rx-gro-hw", "rx-lro"}
 
 var groOffloadFlag = map[string]string{
@@ -101,8 +108,18 @@ func DecideGROOffloads(have map[string]FeatureState) (turnOff, stuck []string) {
 // first, deduplicated, bounded to depth 16 / 64 nodes). stranded is true when
 // ifName is a VLAN whose parent resides in another network namespace.
 func LowerDevices(sysNetRoot, ifName string) (lower []string, stranded bool) {
+	lower, stranded, _ = discoverLowerDevices(sysNetRoot, ifName)
+	return lower, stranded
+}
+
+// discoverLowerDevices walks /sys/class/net/<ifName>/lower_* recursively and
+// additionally reports whether the observation was complete (every queued
+// sysfs directory read succeeded without hitting BFS bounds) so Reconcile can
+// release departed lower holds safely without dropping holds on transient
+// sysfs read errors (#20679).
+func discoverLowerDevices(sysNetRoot, ifName string) (lower []string, stranded, complete bool) {
 	if ValidateIfname(ifName) != nil {
-		return nil, false
+		return nil, false, false
 	}
 	if sysNetRoot == "" {
 		sysNetRoot = "/sys/class/net"
@@ -111,16 +128,19 @@ func LowerDevices(sysNetRoot, ifName string) (lower []string, stranded bool) {
 		dev   string
 		depth int
 	}
+	complete = true
 	seen := map[string]bool{ifName: true}
 	queue := []item{{dev: ifName, depth: 0}}
 	for len(queue) > 0 && len(lower) < maxLowerBFSNodes {
 		cur := queue[0]
 		queue = queue[1:]
 		if cur.depth >= maxLowerBFSDepth {
+			complete = false
 			continue
 		}
 		entries, err := os.ReadDir(filepath.Join(sysNetRoot, cur.dev))
 		if err != nil {
+			complete = false
 			continue
 		}
 		var names []string
@@ -137,15 +157,22 @@ func LowerDevices(sysNetRoot, ifName string) (lower []string, stranded bool) {
 			stranded = true
 		}
 		for _, name := range names {
-			if seen[name] || len(lower) >= maxLowerBFSNodes {
+			if seen[name] {
 				continue
+			}
+			if len(lower) >= maxLowerBFSNodes {
+				complete = false
+				break
 			}
 			seen[name] = true
 			lower = append(lower, name)
 			queue = append(queue, item{dev: name, depth: cur.depth + 1})
 		}
 	}
-	return lower, stranded
+	if len(queue) > 0 {
+		complete = false
+	}
+	return lower, stranded, complete
 }
 
 func hasHiddenVLANParent(sysNetRoot, dev string) bool {
@@ -232,7 +259,7 @@ func (g *LowerGROGuard) Reconcile(ifName, xdpMode string) []LowerGROFinding {
 		g.Release(ifName)
 		return nil
 	}
-	lower, stranded := LowerDevices(g.sysNetRoot, ifName)
+	lower, stranded, complete := discoverLowerDevices(g.sysNetRoot, ifName)
 	var findings []LowerGROFinding
 	if stranded {
 		findings = append(findings, LowerGROFinding{
@@ -242,12 +269,38 @@ func (g *LowerGROGuard) Reconcile(ifName, xdpMode string) []LowerGROFinding {
 			FixCmd:   "ethtool -K <lower-device> gro off lro off",
 		})
 	}
-	if len(lower) == 0 || g.ops == nil {
-		return findings
-	}
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
+
+	// Reconcile departed lower devices whenever topology discovery completed
+	// authoritatively (#20679): drop stale per-port references and restore a
+	// departed lower's GRO/LRO once its last referencing upper leaves.
+	if complete {
+		if devs := g.portHolds[ifName]; len(devs) > 0 {
+			observed := make(map[string]struct{}, len(lower))
+			for _, dev := range lower {
+				observed[dev] = struct{}{}
+			}
+			var departed []string
+			for dev := range devs {
+				if _, stillPresent := observed[dev]; !stillPresent {
+					departed = append(departed, dev)
+				}
+			}
+			sort.Strings(departed)
+			for _, dev := range departed {
+				_ = g.releaseOneLocked(context.Background(), ifName, devs, dev)
+			}
+			if len(devs) == 0 {
+				delete(g.portHolds, ifName)
+			}
+		}
+	}
+
+	if len(lower) == 0 || g.ops == nil {
+		return findings
+	}
 	if g.portHolds[ifName] == nil {
 		g.portHolds[ifName] = make(map[string]struct{})
 	}
@@ -326,37 +379,82 @@ func (g *LowerGROGuard) Reconcile(ifName, xdpMode string) []LowerGROFinding {
 // lower device's features when its last referencing upper port closes. If
 // hardware restoration fails, the hold and journal entry are retained.
 func (g *LowerGROGuard) Release(ifName string) {
+	_ = g.ReleaseContext(context.Background(), ifName)
+}
+
+// ReleaseContext is the context-bounded form of Release (#20688). It checks
+// ctx before starting each lower device's restoration and forwards ctx to
+// ContextLowerGROOps when implemented, leaving any unstarted or cancelled
+// holds and journal entries intact for retry/crash recovery.
+func (g *LowerGROGuard) ReleaseContext(ctx context.Context, ifName string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	devs := g.portHolds[ifName]
 	if len(devs) == 0 {
-		return
+		return nil
 	}
+	ordered := make([]string, 0, len(devs))
 	for dev := range devs {
-		h, ok := g.holds[dev]
-		if !ok {
-			delete(devs, dev)
-			continue
-		}
-		if h.refs > 1 {
-			h.refs--
-			delete(devs, dev)
-			continue
-		}
-		if g.ops != nil {
-			if err := g.ops.SetFeatures(dev, h.turned, true); err != nil {
-				continue // retain hold & journal entry for retry/crash-recovery
+		ordered = append(ordered, dev)
+	}
+	sort.Strings(ordered)
+	var firstErr error
+	for _, dev := range ordered {
+		if err := ctx.Err(); err != nil {
+			if firstErr == nil {
+				firstErr = err
 			}
+			break
 		}
-		delete(g.holds, dev)
-		delete(devs, dev)
-		if g.journal != nil {
-			_ = g.journal.ForgetFeatures(dev, h.turned)
+		if err := g.releaseOneLocked(ctx, ifName, devs, dev); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			if ctx.Err() != nil {
+				break
+			}
 		}
 	}
 	if len(devs) == 0 {
 		delete(g.portHolds, ifName)
 	}
+	return firstErr
+}
+
+// releaseOneLocked releases ifName's hold on dev under g.mu, restoring dev's
+// features when its last referencing upper port releases. Returns an error
+// when hardware restoration fails (retaining hold and journal state).
+func (g *LowerGROGuard) releaseOneLocked(ctx context.Context, _ string, devs map[string]struct{}, dev string) error {
+	h, ok := g.holds[dev]
+	if !ok {
+		delete(devs, dev)
+		return nil
+	}
+	if h.refs > 1 {
+		h.refs--
+		delete(devs, dev)
+		return nil
+	}
+	if g.ops != nil {
+		var err error
+		if cops, hasCtx := g.ops.(ContextLowerGROOps); hasCtx {
+			err = cops.SetFeaturesContext(ctx, dev, h.turned, true)
+		} else {
+			err = g.ops.SetFeatures(dev, h.turned, true)
+		}
+		if err != nil {
+			return err // retain hold & journal entry for retry/crash-recovery
+		}
+	}
+	delete(g.holds, dev)
+	delete(devs, dev)
+	if g.journal != nil {
+		_ = g.journal.ForgetFeatures(dev, h.turned)
+	}
+	return nil
 }
 
 func formatGROOffCmd(dev string, names []string) string {
@@ -677,6 +775,12 @@ func (o *LinuxLowerGROOps) GetFeatures(ifname string) (map[string]FeatureState, 
 }
 
 func (o *LinuxLowerGROOps) SetFeatures(ifname string, features []string, enable bool) error {
+	return o.SetFeaturesContext(context.Background(), ifname, features, enable)
+}
+
+// SetFeaturesContext runs ethtool -K bounded by ctx (and ethtoolTimeout) so
+// shutdown deadlines bound every lower-device restoration (#20688).
+func (o *LinuxLowerGROOps) SetFeaturesContext(ctx context.Context, ifname string, features []string, enable bool) error {
 	if err := ValidateIfname(ifname); err != nil {
 		return err
 	}
@@ -700,5 +804,5 @@ func (o *LinuxLowerGROOps) SetFeatures(ifname string, features []string, enable 
 	if len(args) == 2 {
 		return nil
 	}
-	return runEthtool(args...)
+	return runEthtoolContext(ctx, args...)
 }
