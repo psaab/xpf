@@ -36,6 +36,7 @@ func compileSections(tree *ConfigTree, cfg *Config, opts compileOpts) error {
 	// — a failed compile publishes no marker.
 	var heldAAA []string
 	mplsIdx := newMPLSCompileIndex(nil)
+	lbIdx := newLBCompileIndex()
 	for _, node := range tree.Children {
 		switch node.Name() {
 		case "security":
@@ -78,7 +79,7 @@ func compileSections(tree *ConfigTree, cfg *Config, opts compileOpts) error {
 			}
 		case "services":
 			cfg.recordUserIdentification(node)
-			if err := compileServices(node, &cfg.Services, &cfg.Warnings); err != nil {
+			if err := compileServicesWithIndex(node, &cfg.Services, &cfg.Warnings, lbIdx); err != nil {
 				return fmt.Errorf("services: %w", err)
 			}
 		case "forwarding-options":

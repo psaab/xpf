@@ -21,6 +21,15 @@ func ParseSchedulerTimeOfDay(raw string) (time.Time, error) {
 		}
 		return time.Parse("15:04", raw)
 	case 2:
+		// Reject fractional seconds ('.' or ',') that Go's time.Parse accepts
+		// implicitly even though the layout omits them and the runtime
+		// truncates to integer seconds (#20852), while preserving 1-digit hour
+		// inputs currently accepted by time.Parse.
+		lastColon := strings.LastIndexByte(raw, ':')
+		sec := raw[lastColon+1:]
+		if len(sec) != 2 || sec[0] < '0' || sec[0] > '9' || sec[1] < '0' || sec[1] > '9' {
+			return time.Time{}, fmt.Errorf("expected HH:MM:SS")
+		}
 		return time.Parse("15:04:05", raw)
 	default:
 		return time.Time{}, fmt.Errorf("expected HH:MM or HH:MM:SS")

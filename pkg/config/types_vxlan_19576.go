@@ -36,4 +36,6 @@ type EVPNConfig struct {
 	DefaultGateway     string   `json:"default_gateway,omitempty"`
 	MulticastMode      string   `json:"multicast_mode,omitempty"`
 	invalidEVPNOptions []string
+	extendedVNISet     map[uint32]struct{}
+	extendedVNISetLen  int
 }

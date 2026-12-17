@@ -140,6 +140,18 @@ func validateGeoIPStrict(cfg *Config) error {
 		if au.Provider == "ipinfo" && au.ASNURL != "" {
 			return fmt.Errorf("services geoip auto-update asn-url: provider \"ipinfo\" uses a single combined country+ASN database and does not support a separate asn-url")
 		}
+		// #20763: reject checksums for products that the selected provider
+		// never downloads (downgraded to a warning on tolerant loads).
+		willDownloadCountry, willDownloadASN := GeoIPPlannedProducts(au)
+		if au.Provider == "ipinfo" && au.ASNSHA256 != "" {
+			return fmt.Errorf("services geoip auto-update asn-sha256: provider \"ipinfo\" downloads a single combined country+ASN database (use sha256 to verify the combined file; asn-sha256 has no planned ASN transfer) (#20763)")
+		}
+		if !willDownloadCountry && au.SHA256 != "" {
+			return fmt.Errorf("services geoip auto-update sha256: no country download is planned for provider %q without url (use asn-sha256 for the planned ASN download) (#20763)", au.Provider)
+		}
+		if !willDownloadASN && au.ASNSHA256 != "" {
+			return fmt.Errorf("services geoip auto-update asn-sha256: no ASN download is planned for provider %q without asn-url (#20763)", au.Provider)
+		}
 		// #19815: validate per-product token prerequisites for every planned
 		// built-in endpoint left without an explicit URL override.
 		token := au.APIToken.Reveal()
@@ -178,6 +190,23 @@ func validateGeoIPStrict(cfg *Config) error {
 	return nil
 }
 
+// GeoIPPlannedProducts reports whether an auto-update configuration plans to
+// download the country (or combined) database and/or a separate ASN database,
+// matching pkg/geoip.Manager's RefreshNow selection (#20763).
+func GeoIPPlannedProducts(au *GeoIPAutoUpdateConfig) (willDownloadCountry, willDownloadASN bool) {
+	if au == nil {
+		return false, false
+	}
+	switch au.Provider {
+	case "ipinfo":
+		return true, false
+	case "custom":
+		return au.URL != "", au.ASNURL != ""
+	default:
+		return true, true
+	}
+}
+
 // validateGeoIPDownloadDestinations rejects configurations where two separate
 // auto-updated GeoIP products (country and ASN) resolve to the same destination
 // path (#19714). Combined local files (no dual download) and IPinfo combined
@@ -187,11 +216,7 @@ func validateGeoIPDownloadDestinations(g *GeoIPConfig) error {
 		return nil
 	}
 	au := g.AutoUpdate
-	if au.Provider == "ipinfo" {
-		return nil
-	}
-	willDownloadCountry := au.Provider != "custom" || au.URL != ""
-	willDownloadASN := au.Provider != "custom" || au.ASNURL != ""
+	willDownloadCountry, willDownloadASN := GeoIPPlannedProducts(au)
 	if !willDownloadCountry || !willDownloadASN {
 		return nil
 	}

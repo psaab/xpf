@@ -5,7 +5,13 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync/atomic"
 )
+
+// evpnVNIComparisons counts EVPN extended-vni-list lookup/comparison steps
+// during assembly and BridgeDomainEVPNEnabled queries so tests can verify O(V)
+// assembly and O(1) membership lookups (#20924).
+var evpnVNIComparisons atomic.Int64
 
 const (
 	minVXLANVNI19576 = 1
@@ -75,6 +81,14 @@ func applyBridgeVXLANChild19576(bdName string, vx *BridgeVXLANConfig, child *Nod
 		for _, raw := range multiLeafAuthoredValues(child) {
 			v := strings.TrimSpace(raw)
 			if v != "" {
+				// #20741: canonicalize accepted VTEP addresses (including
+				// unmapping IPv4-mapped IPv6 spellings like ::ffff:192.0.2.2)
+				// before dedup and storage so snapshot lowering and Rust
+				// build.rs see the same IPv4/IPv6 address family that strict
+				// validation approved.
+				if addr, err := parseStrictVTEPAddr19576(v); err == nil {
+					v = addr.String()
+				}
 				vx.StaticRemoteVTEPs = appendUniqueString(vx.StaticRemoteVTEPs, v)
 			}
 		}
@@ -84,6 +98,9 @@ func applyBridgeVXLANChild19576(bdName string, vx *BridgeVXLANConfig, child *Nod
 		}
 	case "source-address":
 		if v := strings.TrimSpace(nodeVal(child)); v != "" {
+			if addr, err := parseStrictVTEPAddr19576(v); err == nil {
+				v = addr.String()
+			}
 			vx.SourceAddress = v
 		}
 	case "underlay-routing-instance":
@@ -155,7 +172,20 @@ func compileProtocolsEVPN19576(node *Node, proto *ProtocolsConfig, lenient bool,
 						}
 						continue
 					}
-					ev.ExtendedVNIList = appendUniqueUint32_19576(ev.ExtendedVNIList, uint32(n))
+					if ev.extendedVNISet == nil || ev.extendedVNISetLen != len(ev.ExtendedVNIList) {
+						ev.extendedVNISet = make(map[uint32]struct{}, len(ev.ExtendedVNIList)+1)
+						for _, existing := range ev.ExtendedVNIList {
+							ev.extendedVNISet[existing] = struct{}{}
+						}
+						ev.extendedVNISetLen = len(ev.ExtendedVNIList)
+					}
+					vni := uint32(n)
+					evpnVNIComparisons.Add(1)
+					if _, dup := ev.extendedVNISet[vni]; !dup {
+						ev.extendedVNISet[vni] = struct{}{}
+						ev.ExtendedVNIList = append(ev.ExtendedVNIList, vni)
+						ev.extendedVNISetLen = len(ev.ExtendedVNIList)
+					}
 				}
 			case "default-gateway":
 				if v := strings.ToLower(strings.TrimSpace(nodeVal(child))); v != "" {
@@ -310,7 +340,13 @@ func BridgeDomainEVPNEnabled(cfg *Config, bd *BridgeDomainConfig) bool {
 		if ev.ExtendedVNIAll {
 			return true
 		}
+		if ev.extendedVNISet != nil && ev.extendedVNISetLen == len(ev.ExtendedVNIList) {
+			evpnVNIComparisons.Add(1)
+			_, ok := ev.extendedVNISet[bd.VXLAN.VNI]
+			return ok
+		}
 		for _, v := range ev.ExtendedVNIList {
+			evpnVNIComparisons.Add(1)
 			if v == bd.VXLAN.VNI {
 				return true
 			}
@@ -494,13 +530,4 @@ func SplitVXLANInterfaceUnitRef(ref string) (string, int, error) {
 		return "", 0, fmt.Errorf("invalid logical unit %q: %w", unitStr, err)
 	}
 	return base, unitNum, nil
-}
-
-func appendUniqueUint32_19576(slice []uint32, v uint32) []uint32 {
-	for _, existing := range slice {
-		if existing == v {
-			return slice
-		}
-	}
-	return append(slice, v)
 }

@@ -7,11 +7,53 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 )
+
+// lbBackendIndexInserts counts canonical-address map insertions during
+// load-balancer VIP compilation so tests can verify O(N) scaling across split
+// services/VIP fragments (#20920).
+var lbBackendIndexInserts atomic.Int64
+
+// lbCompileIndex retains per-VIP canonical backend address maps for the
+// duration of services assembly and is discarded before returning *Config
+// (#20920).
+type lbCompileIndex struct {
+	byVIP map[string]map[string]*LoadBalancerBackend
+}
+
+func newLBCompileIndex() *lbCompileIndex {
+	return &lbCompileIndex{byVIP: make(map[string]map[string]*LoadBalancerBackend)}
+}
+
+func (idx *lbCompileIndex) backendMapForVIP(vip *LoadBalancerVIP) map[string]*LoadBalancerBackend {
+	if idx == nil {
+		m := make(map[string]*LoadBalancerBackend, len(vip.Backends))
+		for _, b := range vip.Backends {
+			lbBackendIndexInserts.Add(1)
+			m[b.Address] = b
+		}
+		return m
+	}
+	m := idx.byVIP[vip.Name]
+	if m == nil {
+		m = make(map[string]*LoadBalancerBackend, len(vip.Backends))
+		for _, b := range vip.Backends {
+			lbBackendIndexInserts.Add(1)
+			m[b.Address] = b
+		}
+		idx.byVIP[vip.Name] = m
+	}
+	return m
+}
 
 const defaultLBBackendWeight = 100
 
 func compileLoadBalancer(lbNode *Node, svc *ServicesConfig) error {
+	return compileLoadBalancerWithIndex(lbNode, svc, nil)
+}
+
+func compileLoadBalancerWithIndex(lbNode *Node, svc *ServicesConfig, lbIdx *lbCompileIndex) error {
 	if lbNode == nil {
 		return nil
 	}
@@ -37,7 +79,7 @@ func compileLoadBalancer(lbNode *Node, svc *ServicesConfig) error {
 			}
 			svc.LoadBalancer.VIPs[vipName] = vip
 		}
-		if err := compileLoadBalancerVIP(vipInst.node, vip); err != nil {
+		if err := compileLoadBalancerVIPWithIndex(vipInst.node, vip, lbIdx); err != nil {
 			return err
 		}
 	}
@@ -45,10 +87,11 @@ func compileLoadBalancer(lbNode *Node, svc *ServicesConfig) error {
 }
 
 func compileLoadBalancerVIP(vipNode *Node, vip *LoadBalancerVIP) error {
-	backendsByAddr := make(map[string]*LoadBalancerBackend, len(vip.Backends))
-	for _, b := range vip.Backends {
-		backendsByAddr[b.Address] = b
-	}
+	return compileLoadBalancerVIPWithIndex(vipNode, vip, nil)
+}
+
+func compileLoadBalancerVIPWithIndex(vipNode *Node, vip *LoadBalancerVIP, lbIdx *lbCompileIndex) error {
+	backendsByAddr := lbIdx.backendMapForVIP(vip)
 	for _, prop := range vipNode.Children {
 		switch prop.Name() {
 		case "address":
@@ -128,6 +171,7 @@ func compileLoadBalancerVIP(vipNode *Node, vip *LoadBalancerVIP) error {
 						Address: canon,
 						Weight:  defaultLBBackendWeight,
 					}
+					lbBackendIndexInserts.Add(1)
 					backendsByAddr[canon] = be
 					vip.Backends = append(vip.Backends, be)
 				}

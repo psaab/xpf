@@ -1251,6 +1251,10 @@ func compileDynamicAddress(node *Node, sec *SecurityConfig) error {
 }
 
 func compileServices(node *Node, svc *ServicesConfig, warnings *[]string) error {
+	return compileServicesWithIndex(node, svc, warnings, nil)
+}
+
+func compileServicesWithIndex(node *Node, svc *ServicesConfig, warnings *[]string, lbIdx *lbCompileIndex) error {
 	for _, fmNode := range node.FindChildren("flow-monitoring") {
 		if err := compileFlowMonitoring(fmNode, svc); err != nil {
 			return err
@@ -1267,7 +1271,7 @@ func compileServices(node *Node, svc *ServicesConfig, warnings *[]string) error 
 		}
 	}
 	for _, lbNode := range node.FindChildren("load-balancer") {
-		if err := compileLoadBalancer(lbNode, svc); err != nil {
+		if err := compileLoadBalancerWithIndex(lbNode, svc, lbIdx); err != nil {
 			return err
 		}
 	}
