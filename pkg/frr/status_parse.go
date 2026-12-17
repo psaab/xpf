@@ -33,12 +33,43 @@ import (
 	"github.com/psaab/xpf/pkg/routing"
 )
 
-// RIPRouteEntry represents a RIP route.
+// RIPRouteEntry represents a RIP route parsed from FRR's `show ip rip`.
+// From carries the route's peer/source column; Interface is populated only when
+// the FRR table supplies an observed interface column (#20859).
 type RIPRouteEntry struct {
 	Network   string
 	NextHop   string
 	Metric    string
+	From      string
 	Interface string
+}
+
+func isRIPRouteCode(tok string) bool {
+	if len(tok) < 4 || tok[1] != '(' || tok[len(tok)-1] != ')' {
+		return false
+	}
+	c := tok[0]
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+func parseRIPHeaderColumns(fields []string) (fromIdx, ifaceIdx int) {
+	fromIdx, ifaceIdx = -1, -1
+	col := 0
+	for i := 0; i < len(fields); i++ {
+		name := strings.ToLower(fields[i])
+		if name == "next" && i+1 < len(fields) && strings.EqualFold(fields[i+1], "hop") {
+			name = "next hop"
+			i++
+		}
+		switch name {
+		case "from":
+			fromIdx = col
+		case "interface", "iface":
+			ifaceIdx = col
+		}
+		col++
+	}
+	return fromIdx, ifaceIdx
 }
 
 // GetRIPRoutes queries FRR for RIP routes.
@@ -48,26 +79,70 @@ func (m *Manager) GetRIPRoutes(ctx context.Context) ([]RIPRouteEntry, error) {
 		return nil, err
 	}
 	var routes []RIPRouteEntry
+	fromIdx := 3
+	ifaceIdx := -1
+	inLegend := false
+	pendingNet := ""
+	lastNet := ""
 	lines := strings.Split(output, "\n")
 	for _, line := range lines {
-		fields := strings.Fields(line)
-		if len(fields) < 3 {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "%") {
 			continue
 		}
-		// Skip headers
-		if fields[0] == "Network" || strings.HasPrefix(line, "Codes") || strings.HasPrefix(line, " ") && len(fields) < 3 {
+		if strings.HasPrefix(trimmed, "Codes:") || strings.HasPrefix(trimmed, "Sub-codes:") {
+			inLegend = true
 			continue
 		}
-		r := RIPRouteEntry{Network: fields[0]}
-		if len(fields) >= 2 {
-			r.NextHop = fields[1]
+		fields := strings.Fields(trimmed)
+		if len(fields) == 0 {
+			continue
 		}
-		if len(fields) >= 3 {
-			r.Metric = fields[2]
+		if fields[0] == "Network" {
+			fromIdx, ifaceIdx = parseRIPHeaderColumns(fields)
+			inLegend = false
+			pendingNet = ""
+			continue
 		}
-		if len(fields) >= 4 {
-			r.Interface = fields[3]
+		if inLegend || strings.HasPrefix(trimmed, "(") {
+			continue
 		}
+		if isRIPRouteCode(fields[0]) {
+			fields = fields[1:]
+			if len(fields) == 1 {
+				pendingNet = fields[0]
+				continue
+			}
+			pendingNet = ""
+			if len(fields) < 3 {
+				continue
+			}
+		} else {
+			indented := strings.HasPrefix(line, "  ") || strings.HasPrefix(line, "\t")
+			if indented && pendingNet != "" {
+				fields = append([]string{pendingNet}, fields...)
+				pendingNet = ""
+			} else if indented && lastNet != "" && !strings.Contains(fields[0], "/") {
+				fields = append([]string{lastNet}, fields...)
+			} else {
+				pendingNet = ""
+			}
+			if len(fields) < 3 {
+				continue
+			}
+		}
+		r := RIPRouteEntry{
+			Network: fields[0],
+			NextHop: fields[1],
+			Metric:  fields[2],
+		}
+		if fromIdx >= 0 && len(fields) > fromIdx {
+			r.From = fields[fromIdx]
+		}
+		if ifaceIdx >= 0 && len(fields) > ifaceIdx {
+			r.Interface = fields[ifaceIdx]
+		}
+		lastNet = r.Network
 		routes = append(routes, r)
 	}
 	return routes, nil

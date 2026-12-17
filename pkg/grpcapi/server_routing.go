@@ -635,10 +635,25 @@ func (s *Server) GetRIPStatus(ctx context.Context, _ *pb.GetRIPStatusRequest) (*
 	if len(routes) == 0 {
 		b.WriteString("No RIP routes\n")
 	} else {
-		fmt.Fprintf(&b, "  %-20s %-18s %-8s %s\n", "Network", "Next Hop", "Metric", "Interface")
+		hasInterface := false
 		for _, r := range routes {
-			fmt.Fprintf(&b, "  %-20s %-18s %-8s %s\n",
-				termsafe.SanitizeRowForDisplay(r.Network, r.NextHop, r.Metric, r.Interface)...)
+			if r.Interface != "" {
+				hasInterface = true
+				break
+			}
+		}
+		if hasInterface {
+			fmt.Fprintf(&b, "  %-20s %-18s %-8s %-18s %s\n", "Network", "Next Hop", "Metric", "From", "Interface")
+			for _, r := range routes {
+				fmt.Fprintf(&b, "  %-20s %-18s %-8s %-18s %s\n",
+					termsafe.SanitizeRowForDisplay(r.Network, r.NextHop, r.Metric, r.From, r.Interface)...)
+			}
+		} else {
+			fmt.Fprintf(&b, "  %-20s %-18s %-8s %s\n", "Network", "Next Hop", "Metric", "From")
+			for _, r := range routes {
+				fmt.Fprintf(&b, "  %-20s %-18s %-8s %s\n",
+					termsafe.SanitizeRowForDisplay(r.Network, r.NextHop, r.Metric, r.From)...)
+			}
 		}
 	}
 	return &pb.GetRIPStatusResponse{Output: b.String()}, nil

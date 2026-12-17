@@ -239,8 +239,13 @@ Network            Next Hop         Metric From            Tag Time
 	if len(routes) < 2 {
 		t.Fatalf("GetRIPRoutes: got %d routes, want at least 2", len(routes))
 	}
-	if routes[0].Network != "10.0.0.0/24" {
-		t.Errorf("routes[0].Network = %q, want 10.0.0.0/24", routes[0].Network)
+	if routes[0].Network != "10.0.0.0/24" || routes[0].NextHop != "10.0.0.1" ||
+		routes[0].Metric != "1" || routes[0].From != "192.168.1.1" || routes[0].Interface != "" {
+		t.Errorf("routes[0] = %+v, want Network=10.0.0.0/24 NextHop=10.0.0.1 Metric=1 From=192.168.1.1 Interface=\"\"", routes[0])
+	}
+	if routes[1].Network != "10.1.0.0/24" || routes[1].NextHop != "10.1.0.1" ||
+		routes[1].Metric != "2" || routes[1].From != "192.168.1.2" || routes[1].Interface != "" {
+		t.Errorf("routes[1] = %+v, want Network=10.1.0.0/24 NextHop=10.1.0.1 Metric=2 From=192.168.1.2 Interface=\"\"", routes[1])
 	}
 	if fake.vtyshCalls != 1 {
 		t.Errorf("Vtysh calls = %d, want 1", fake.vtyshCalls)

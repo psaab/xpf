@@ -576,10 +576,25 @@ func (c *CLI) showRIP() error {
 		fmt.Println("No RIP routes")
 		return nil
 	}
-	fmt.Printf("  %-20s %-18s %-8s %s\n", "Network", "Next Hop", "Metric", "Interface")
+	hasInterface := false
+	for _, r := range routes {
+		if r.Interface != "" {
+			hasInterface = true
+			break
+		}
+	}
+	if hasInterface {
+		fmt.Printf("  %-20s %-18s %-8s %-18s %s\n", "Network", "Next Hop", "Metric", "From", "Interface")
+		for _, r := range routes {
+			fmt.Printf("  %-20s %-18s %-8s %-18s %s\n",
+				termsafe.SanitizeRowForDisplay(r.Network, r.NextHop, r.Metric, r.From, r.Interface)...)
+		}
+		return nil
+	}
+	fmt.Printf("  %-20s %-18s %-8s %s\n", "Network", "Next Hop", "Metric", "From")
 	for _, r := range routes {
 		fmt.Printf("  %-20s %-18s %-8s %s\n",
-			termsafe.SanitizeRowForDisplay(r.Network, r.NextHop, r.Metric, r.Interface)...)
+			termsafe.SanitizeRowForDisplay(r.Network, r.NextHop, r.Metric, r.From)...)
 	}
 	return nil
 }
