@@ -240,6 +240,19 @@ func (s *Server) DeleteSyncLease(now time.Time, rec SyncLease) bool {
 		s.mu.Unlock()
 		return false
 	}
+	// Reject an obsolete delete for a different lease incarnation (#20638).
+	var zeroNonce Nonce
+	if rec.Nonce != zeroNonce && existing.nonce != rec.Nonce {
+		s.mu.Unlock()
+		return false
+	}
+	if rec.External.IsValid() {
+		existingExt := netip.AddrPortFrom(existing.grant.ExtAddr, existing.grant.ExtPort)
+		if existingExt != rec.External {
+			s.mu.Unlock()
+			return false
+		}
+	}
 	grant, ev := s.unlinkLocked(existing, LeaseDeleted)
 	delete(s.leases, key)
 	s.mu.Unlock()
@@ -250,6 +263,44 @@ func (s *Server) DeleteSyncLease(now time.Time, rec SyncLease) bool {
 	}
 	s.stats.synced.Add(1)
 	return true
+}
+
+// queueSyncLocked records an HA sync mutation in strict commit order while s.mu
+// is held, without performing any backend I/O or invoking user callbacks under
+// s.mu (#20638).
+func (s *Server) queueSyncLocked(ev SyncEvent) {
+	if s.syncHook == nil {
+		return
+	}
+	s.syncSeq++
+	ev.Seq = s.syncSeq
+	s.syncPending = append(s.syncPending, ev)
+}
+
+// flushSyncEvents delivers queued HA sync mutations in exact commit order under
+// s.syncEmitMu (strictly outside s.mu and before slow backend Unpin/Log I/O),
+// preventing a delayed Clear/Expire callback from reordering behind a subsequent
+// recreation of the same key (#20638).
+func (s *Server) flushSyncEvents() {
+	s.syncEmitMu.Lock()
+	defer s.syncEmitMu.Unlock()
+	for {
+		s.mu.Lock()
+		if len(s.syncPending) == 0 {
+			s.mu.Unlock()
+			return
+		}
+		batch := s.syncPending
+		s.syncPending = nil
+		hook := s.syncHook
+		s.mu.Unlock()
+		if hook == nil {
+			return
+		}
+		for _, ev := range batch {
+			hook(ev)
+		}
+	}
 }
 
 // PruneSyncLeases removes any active local leases whose key is absent from an

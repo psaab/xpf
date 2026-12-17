@@ -3,6 +3,7 @@ package pcp
 import (
 	"fmt"
 	"io"
+	"net/netip"
 	"sort"
 	"strings"
 	"time"
@@ -75,39 +76,205 @@ func FormatStats(w io.Writer, st *Stats) {
 	}
 }
 
+// LeaseDisplay holds the compact value fields needed to sort and render one
+// active PCP mapping row without allocating or cloning filter slices
+// (#20789, #20923).
+type LeaseDisplay struct {
+	Opcode      uint8
+	Proto       uint8
+	VRF         uint32
+	Internal    netip.AddrPort
+	External    netip.AddrPort
+	Remote      netip.AddrPort
+	FilterCount int
+	Client      netip.Addr
+	Expires     time.Time
+}
+
+// LeaseDisplaySnapshot carries a bounded sorted prefix of active PCP mappings
+// together with the exact total active lease count (#20789).
+type LeaseDisplaySnapshot struct {
+	Total int
+	Rows  []LeaseDisplay
+}
+
+// Display projects a full LeaseInfo into its compact display representation.
+func (l LeaseInfo) Display() LeaseDisplay {
+	return LeaseDisplay{
+		Opcode:      l.Opcode,
+		Proto:       l.Proto,
+		VRF:         l.VRF,
+		Internal:    l.Internal,
+		External:    l.External,
+		Remote:      l.Remote,
+		FilterCount: len(l.Filters),
+		Client:      l.Client,
+		Expires:     l.Expires,
+	}
+}
+
+// CompareLeaseDisplay defines the single canonical ordering shared across local
+// CLI and remote gRPC PCP mapping tables (#20923): VRF, numeric Internal IP,
+// Internal port, Proto, numeric External IP, External port, numeric Remote IP,
+// Remote port, Opcode, and numeric Client IP.
+func CompareLeaseDisplay(a, b LeaseDisplay) int {
+	if a.VRF != b.VRF {
+		if a.VRF < b.VRF {
+			return -1
+		}
+		return 1
+	}
+	if c := a.Internal.Addr().Compare(b.Internal.Addr()); c != 0 {
+		return c
+	}
+	if a.Internal.Port() != b.Internal.Port() {
+		if a.Internal.Port() < b.Internal.Port() {
+			return -1
+		}
+		return 1
+	}
+	if a.Proto != b.Proto {
+		if a.Proto < b.Proto {
+			return -1
+		}
+		return 1
+	}
+	if c := a.External.Addr().Compare(b.External.Addr()); c != 0 {
+		return c
+	}
+	if a.External.Port() != b.External.Port() {
+		if a.External.Port() < b.External.Port() {
+			return -1
+		}
+		return 1
+	}
+	if c := a.Remote.Addr().Compare(b.Remote.Addr()); c != 0 {
+		return c
+	}
+	if a.Remote.Port() != b.Remote.Port() {
+		if a.Remote.Port() < b.Remote.Port() {
+			return -1
+		}
+		return 1
+	}
+	if a.Opcode != b.Opcode {
+		if a.Opcode < b.Opcode {
+			return -1
+		}
+		return 1
+	}
+	return a.Client.Compare(b.Client)
+}
+
+// CompareLeaseInfo compares two LeaseInfo values using the canonical
+// CompareLeaseDisplay ordering (#20923).
+func CompareLeaseInfo(a, b LeaseInfo) int {
+	return CompareLeaseDisplay(a.Display(), b.Display())
+}
+
+// SelectSmallestLeaseDisplays selects the smallest `limit` rows from a slice
+// of LeaseInfo using a bounded max-heap and canonical CompareLeaseDisplay
+// ordering (#20789, #20923).
+func SelectSmallestLeaseDisplays(leases []LeaseInfo, limit int) LeaseDisplaySnapshot {
+	total := len(leases)
+	if total == 0 {
+		return LeaseDisplaySnapshot{}
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	if total <= limit {
+		rows := make([]LeaseDisplay, total)
+		for i, l := range leases {
+			rows[i] = l.Display()
+		}
+		sort.Slice(rows, func(i, j int) bool {
+			return CompareLeaseDisplay(rows[i], rows[j]) < 0
+		})
+		return LeaseDisplaySnapshot{Total: total, Rows: rows}
+	}
+	h := make([]LeaseDisplay, 0, limit)
+	for _, l := range leases {
+		d := l.Display()
+		if len(h) < limit {
+			h = append(h, d)
+			for i := len(h) - 1; i > 0; {
+				p := (i - 1) / 2
+				if CompareLeaseDisplay(h[i], h[p]) <= 0 {
+					break
+				}
+				h[i], h[p] = h[p], h[i]
+				i = p
+			}
+			continue
+		}
+		if CompareLeaseDisplay(d, h[0]) >= 0 {
+			continue
+		}
+		h[0] = d
+		for i := 0; ; {
+			left := 2*i + 1
+			if left >= len(h) {
+				break
+			}
+			largest := left
+			if right := left + 1; right < len(h) && CompareLeaseDisplay(h[right], h[left]) > 0 {
+				largest = right
+			}
+			if CompareLeaseDisplay(h[largest], h[i]) <= 0 {
+				break
+			}
+			h[i], h[largest] = h[largest], h[i]
+			i = largest
+		}
+	}
+	sort.Slice(h, func(i, j int) bool {
+		return CompareLeaseDisplay(h[i], h[j]) < 0
+	})
+	return LeaseDisplaySnapshot{Total: total, Rows: h}
+}
+
+// FormatLeasesHeader writes the shared active PCP mappings table header (#20923).
+func FormatLeasesHeader(w io.Writer, total int) {
+	fmt.Fprintf(w, "Active PCP Mappings (%d):\n", total)
+	fmt.Fprintf(w, "  %-6s %-5s %-4s %-22s %-22s %-22s %-8s %s\n",
+		"OPCODE", "PROTO", "VRF", "INTERNAL", "EXTERNAL", "REMOTE/FILTERS", "TTL", "CLIENT")
+}
+
+// FormatLeaseDisplayRow renders a single PCP mapping row using the shared
+// formatting contract across local CLI and remote gRPC views (#20923).
+func FormatLeaseDisplayRow(l LeaseDisplay, now time.Time) string {
+	rem := l.Expires.Sub(now).Truncate(time.Second)
+	if rem < 0 {
+		rem = 0
+	}
+	scope := "*"
+	if l.Remote.IsValid() {
+		scope = l.Remote.String()
+	} else if l.FilterCount > 0 {
+		scope = fmt.Sprintf("%d filter(s)", l.FilterCount)
+	}
+	return fmt.Sprintf("  %-6s %-5d %-4d %-22s %-22s %-22s %-8s %s\n",
+		OpcodeName(l.Opcode), l.Proto, l.VRF,
+		l.Internal.String(), l.External.String(), scope,
+		rem.String(), l.Client.String())
+}
+
 // FormatLeases writes a sorted table of active PCP mappings for `show security nat pcp mappings`.
 func FormatLeases(w io.Writer, leases []LeaseInfo, now time.Time) {
 	if len(leases) == 0 {
 		fmt.Fprintln(w, "No active PCP mappings")
 		return
 	}
-	sorted := append([]LeaseInfo(nil), leases...)
-	sort.Slice(sorted, func(i, j int) bool {
-		if sorted[i].VRF != sorted[j].VRF {
-			return sorted[i].VRF < sorted[j].VRF
-		}
-		if sorted[i].Internal.String() != sorted[j].Internal.String() {
-			return sorted[i].Internal.String() < sorted[j].Internal.String()
-		}
-		return sorted[i].Proto < sorted[j].Proto
+	rows := make([]LeaseDisplay, len(leases))
+	for i, l := range leases {
+		rows[i] = l.Display()
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		return CompareLeaseDisplay(rows[i], rows[j]) < 0
 	})
-	fmt.Fprintf(w, "Active PCP Mappings (%d):\n", len(sorted))
-	fmt.Fprintf(w, "  %-6s %-5s %-4s %-22s %-22s %-22s %-8s %s\n",
-		"OPCODE", "PROTO", "VRF", "INTERNAL", "EXTERNAL", "REMOTE/FILTERS", "TTL", "CLIENT")
-	for _, l := range sorted {
-		rem := l.Expires.Sub(now).Truncate(time.Second)
-		if rem < 0 {
-			rem = 0
-		}
-		scope := "*"
-		if l.Remote.IsValid() {
-			scope = l.Remote.String()
-		} else if len(l.Filters) > 0 {
-			scope = fmt.Sprintf("%d filter(s)", len(l.Filters))
-		}
-		fmt.Fprintf(w, "  %-6s %-5d %-4d %-22s %-22s %-22s %-8s %s\n",
-			OpcodeName(l.Opcode), l.Proto, l.VRF,
-			l.Internal.String(), l.External.String(), scope,
-			rem.String(), l.Client.String())
+	FormatLeasesHeader(w, len(rows))
+	for _, r := range rows {
+		io.WriteString(w, FormatLeaseDisplayRow(r, now))
 	}
 }

@@ -71,6 +71,7 @@ var grpcConfigFuncWiring = map[string]string{
 	"RatesFn":                     "SetRatesFn",
 	"PCPStatsFn":                  "SetPCPCallbacks",
 	"PCPLeasesFn":                 "SetPCPCallbacks",
+	"PCPLeasesBoundedFn":          "rpc-only: bounded gRPC summary/mappings preview snapshot (#20789); local console renders full table via PCPLeasesFn",
 	"PCPClearFn":                  "SetPCPCallbacks",
 	"NATConsistencyFn":            "SetCGNATCallbacks",
 	"NATTestLoggingFn":            "SetCGNATCallbacks",

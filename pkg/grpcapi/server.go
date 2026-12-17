@@ -183,13 +183,14 @@ type Config struct {
 	// for `show interfaces rates [1s|1m]`.
 	RatesFn func(window time.Duration, iface string) RatesSnapshot
 	// #19582: RFC 6887 PCP v2 server callbacks for remote CLI ShowText & SystemAction.
-	PCPStatsFn       func() *pcp.Stats
-	PCPLeasesFn      func() []pcp.LeaseInfo
-	PCPClearFn       func(netip.Addr) int
-	LBStateFn        func() lb.StateSnapshot // #19580
-	LBAgentsFn       func() []lb.AgentInfo   // #19580
-	NATConsistencyFn func() (*dpuserspace.NATConsistencyReportWire, error)
-	NATTestLoggingFn func() (string, error)
+	PCPStatsFn         func() *pcp.Stats
+	PCPLeasesFn        func() []pcp.LeaseInfo
+	PCPLeasesBoundedFn func(limit int) pcp.LeaseDisplaySnapshot
+	PCPClearFn         func(netip.Addr) int
+	LBStateFn          func() lb.StateSnapshot // #19580
+	LBAgentsFn         func() []lb.AgentInfo   // #19580
+	NATConsistencyFn   func() (*dpuserspace.NATConsistencyReportWire, error)
+	NATTestLoggingFn   func() (string, error)
 	// #846: atomic commit+apply callbacks. The daemon holds its
 	// apply semaphore across configstore.Commit, applyConfig, and
 	// (for gRPC) syncConfigToPeer, so two concurrent committers
@@ -299,6 +300,7 @@ type Server struct {
 	ddnsOwnedRecordsFn          func() []dhcpserver.DDNSOwnedRecordView
 	pcpStatsFn                  func() *pcp.Stats
 	pcpLeasesFn                 func() []pcp.LeaseInfo
+	pcpLeasesBoundedFn          func(limit int) pcp.LeaseDisplaySnapshot
 	pcpClearFn                  func(netip.Addr) int
 	natConsistencyFn            func() (*dpuserspace.NATConsistencyReportWire, error)
 	natTestLoggingFn            func() (string, error)
@@ -485,6 +487,7 @@ func NewServer(addr string, cfg Config) *Server {
 		ddnsOwnedRecordsFn:          cfg.DDNSOwnedRecordsFn,
 		pcpStatsFn:                  cfg.PCPStatsFn,
 		pcpLeasesFn:                 cfg.PCPLeasesFn,
+		pcpLeasesBoundedFn:          cfg.PCPLeasesBoundedFn,
 		pcpClearFn:                  cfg.PCPClearFn,
 		natConsistencyFn:            cfg.NATConsistencyFn,
 		natTestLoggingFn:            cfg.NATTestLoggingFn,

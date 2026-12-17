@@ -231,6 +231,7 @@ type SyncLease struct {
 
 // SyncEvent is delivered to the optional HA sync hook on lease mutations.
 type SyncEvent struct {
+	Seq   uint64
 	Kind  LeaseEventKind
 	Lease SyncLease
 }
@@ -336,21 +337,26 @@ type expiryLoopState struct {
 // Server is one RFC 6887 PCP v2 server state machine.
 // All exported methods are safe for concurrent use.
 type Server struct {
-	mu           sync.Mutex
-	cfg          Config
-	backend      Backend
-	syncHook     func(SyncEvent)
-	preCheckHook func(time.Time)
-	leases       map[leaseKey]*lease
-	inFlight     map[leaseKey]bool
-	perSub       map[subKey]int
-	expiry       leaseHeap
-	clients      map[clientBucketKey]*list.Element
-	clientLRU    *list.List
-	global       bucket
-	epoch        time.Time
-	resetGen     uint64
-	expiryLoop   expiryLoopState
+	mu              sync.Mutex
+	syncEmitMu      sync.Mutex
+	cfg             Config
+	backend         Backend
+	syncHook        func(SyncEvent)
+	syncSeq         uint64
+	syncPending     []SyncEvent
+	preCheckHook    func(time.Time)
+	leases          map[leaseKey]*lease
+	inFlight        map[leaseKey]bool
+	perSub          map[subKey]int
+	expiry          leaseHeap
+	clients         map[clientBucketKey]*list.Element
+	clientLRU       *list.List
+	global          bucket
+	epoch           time.Time
+	resetGen        uint64
+	expiryLoop      expiryLoopState
+	displayConverts atomic.Uint64
+	fullConverts    atomic.Uint64
 
 	stats struct {
 		requests, announce, mapN, peer                                                  atomic.Uint64
@@ -383,6 +389,9 @@ func New(cfg Config, backend Backend, now time.Time) *Server {
 func (s *Server) SetSyncHook(fn func(SyncEvent)) {
 	s.mu.Lock()
 	s.syncHook = fn
+	if fn == nil {
+		s.syncPending = nil
+	}
 	s.mu.Unlock()
 }
 
@@ -476,7 +485,6 @@ func (s *Server) Reset(now time.Time, swap func()) int {
 func (s *Server) Clear(inside netip.Addr, now time.Time) int {
 	s.runPreCheck(now)
 	s.mu.Lock()
-	var syncEvents []SyncEvent
 	var toUnpin []PinGrant
 	var toLog []LeaseEvent
 	epoch := s.epochLocked(now)
@@ -485,9 +493,7 @@ func (s *Server) Clear(inside netip.Addr, now time.Time) int {
 		if inside.IsValid() && !inside.IsUnspecified() && l.key.inAddr != inside.Unmap() {
 			continue
 		}
-		if s.syncHook != nil {
-			syncEvents = append(syncEvents, SyncEvent{Kind: LeaseCleared, Lease: l.syncRecord(now, epoch)})
-		}
+		s.queueSyncLocked(SyncEvent{Kind: LeaseCleared, Lease: l.syncRecord(now, epoch)})
 		grant, ev := s.unlinkLocked(l, LeaseCleared)
 		toUnpin = append(toUnpin, grant)
 		toLog = append(toLog, ev)
@@ -498,9 +504,9 @@ func (s *Server) Clear(inside netip.Addr, now time.Time) int {
 		s.epoch = now
 		s.resetGen++
 	}
-	hook := s.syncHook
 	s.mu.Unlock()
 
+	s.flushSyncEvents()
 	if s.backend != nil {
 		for _, g := range toUnpin {
 			s.backend.Unpin(g)
@@ -510,11 +516,6 @@ func (s *Server) Clear(inside netip.Addr, now time.Time) int {
 		}
 	}
 	s.stats.cleared.Add(uint64(n))
-	if hook != nil {
-		for _, ev := range syncEvents {
-			hook(ev)
-		}
-	}
 	return n
 }
 
@@ -536,7 +537,6 @@ func (s *Server) unlinkLocked(l *lease, kind LeaseEventKind) (PinGrant, LeaseEve
 func (s *Server) Expire(now time.Time) int {
 	s.runPreCheck(now)
 	s.mu.Lock()
-	var syncEvents []SyncEvent
 	var toUnpin []PinGrant
 	var toLog []LeaseEvent
 	epoch := s.epochLocked(now)
@@ -552,9 +552,7 @@ func (s *Server) Expire(now time.Time) int {
 			deferred = append(deferred, l)
 			continue
 		}
-		if s.syncHook != nil {
-			syncEvents = append(syncEvents, SyncEvent{Kind: LeaseExpired, Lease: l.syncRecord(now, epoch)})
-		}
+		s.queueSyncLocked(SyncEvent{Kind: LeaseExpired, Lease: l.syncRecord(now, epoch)})
 		grant, ev := s.unlinkLocked(l, LeaseExpired)
 		toUnpin = append(toUnpin, grant)
 		toLog = append(toLog, ev)
@@ -577,9 +575,9 @@ func (s *Server) Expire(now time.Time) int {
 		s.clientLRU.Remove(back)
 		delete(s.clients, b.key)
 	}
-	hook := s.syncHook
 	s.mu.Unlock()
 
+	s.flushSyncEvents()
 	if s.backend != nil {
 		for _, g := range toUnpin {
 			s.backend.Unpin(g)
@@ -589,11 +587,6 @@ func (s *Server) Expire(now time.Time) int {
 		}
 	}
 	s.stats.expired.Add(uint64(n))
-	if hook != nil {
-		for _, ev := range syncEvents {
-			hook(ev)
-		}
-	}
 	return n
 }
 
@@ -666,6 +659,7 @@ func (s *Server) Leases() []LeaseInfo {
 	for _, l := range s.leases {
 		out = append(out, l.info())
 	}
+	s.fullConverts.Add(uint64(len(out)))
 	return out
 }
 
@@ -1014,7 +1008,6 @@ func (s *Server) handleMapping(now time.Time, req *Request, client netip.Addr, c
 		s.mu.Lock()
 		var toUnpin []PinGrant
 		var toLog []LeaseEvent
-		var syncEvents []SyncEvent
 		for k, l := range s.leases {
 			if l.opcode != OpMap || l.key.vrf != sub.VRF || l.key.inAddr != target {
 				continue
@@ -1025,17 +1018,15 @@ func (s *Server) handleMapping(now time.Time, req *Request, client netip.Addr, c
 			if l.nonce != req.Nonce {
 				continue
 			}
-			if s.syncHook != nil {
-				syncEvents = append(syncEvents, SyncEvent{Kind: LeaseDeleted, Lease: l.syncRecord(now, epoch)})
-			}
+			s.queueSyncLocked(SyncEvent{Kind: LeaseDeleted, Lease: l.syncRecord(now, epoch)})
 			grant, ev := s.unlinkLocked(l, LeaseDeleted)
 			toUnpin = append(toUnpin, grant)
 			toLog = append(toLog, ev)
 			delete(s.leases, k)
 		}
-		hook := s.syncHook
 		s.mu.Unlock()
 
+		s.flushSyncEvents()
 		for _, g := range toUnpin {
 			s.backend.Unpin(g)
 		}
@@ -1043,11 +1034,6 @@ func (s *Server) handleMapping(now time.Time, req *Request, client netip.Addr, c
 			s.backend.Log(ev)
 		}
 		s.stats.deleted.Add(uint64(len(toUnpin)))
-		if hook != nil {
-			for _, ev := range syncEvents {
-				hook(ev)
-			}
-		}
 		return s.reply(req, Response{
 			Epoch:        epoch,
 			ExternalPort: req.SuggestedPort,
@@ -1092,22 +1078,15 @@ func (s *Server) handleMapping(now time.Time, req *Request, client netip.Addr, c
 			s.mu.Unlock()
 			return s.errorReplyLifetime(req, ResultNotAuthorized, epoch, rem)
 		}
-		var syncEv *SyncEvent
-		if s.syncHook != nil {
-			ev := SyncEvent{Kind: LeaseDeleted, Lease: existing.syncRecord(now, epoch)}
-			syncEv = &ev
-		}
+		s.queueSyncLocked(SyncEvent{Kind: LeaseDeleted, Lease: existing.syncRecord(now, epoch)})
 		grant, logEv := s.unlinkLocked(existing, LeaseDeleted)
 		delete(s.leases, key)
-		hook := s.syncHook
 		s.mu.Unlock()
 
+		s.flushSyncEvents()
 		s.backend.Unpin(grant)
 		s.backend.Log(logEv)
 		s.stats.deleted.Add(1)
-		if syncEv != nil && hook != nil {
-			hook(*syncEv)
-		}
 		return s.reply(req, Response{
 			Epoch:        epoch,
 			ExternalPort: req.SuggestedPort,
@@ -1162,22 +1141,15 @@ func (s *Server) handleMapping(now time.Time, req *Request, client netip.Addr, c
 		// lease, retire the stale lease and fall through to create a compliant
 		// replacement under the current NAT authority (respecting PREFER_FAILURE).
 		if existing.rule != sub.Rule || existing.pool != sub.Pool {
-			var syncEv *SyncEvent
-			hook := s.syncHook
-			if hook != nil {
-				ev := SyncEvent{Kind: LeaseCleared, Lease: existing.syncRecord(now, epoch)}
-				syncEv = &ev
-			}
+			s.queueSyncLocked(SyncEvent{Kind: LeaseCleared, Lease: existing.syncRecord(now, epoch)})
 			oldGrant, oldLog := s.unlinkLocked(existing, LeaseCleared)
 			delete(s.leases, key)
 			s.mu.Unlock()
 
+			s.flushSyncEvents()
 			s.backend.Unpin(oldGrant)
 			s.backend.Log(oldLog)
 			s.stats.cleared.Add(1)
-			if syncEv != nil && hook != nil {
-				hook(*syncEv)
-			}
 
 			s.mu.Lock()
 			if s.resetGen != startGen || s.leases[key] != nil {
@@ -1243,9 +1215,7 @@ func (s *Server) handleMapping(now time.Time, req *Request, client netip.Addr, c
 				staleSelectorOrTuple := st == PinCannotProvideExternal || st == PinNoResources
 				var dropGrant *PinGrant
 				var dropLog *LeaseEvent
-				var dropSync *SyncEvent
 				var dropKind LeaseEventKind
-				hook := s.syncHook
 				cur := s.leases[key]
 				sameGen := s.resetGen == startGen
 				if cur != nil && sameGen && (!cur.expires.After(now) || staleSelectorOrTuple) {
@@ -1253,10 +1223,7 @@ func (s *Server) handleMapping(now time.Time, req *Request, client netip.Addr, c
 					if cur.expires.After(now) {
 						dropKind = LeaseCleared
 					}
-					if hook != nil {
-						ev := SyncEvent{Kind: dropKind, Lease: cur.syncRecord(now, epoch)}
-						dropSync = &ev
-					}
+					s.queueSyncLocked(SyncEvent{Kind: dropKind, Lease: cur.syncRecord(now, epoch)})
 					g, ev := s.unlinkLocked(cur, dropKind)
 					dropGrant = &g
 					dropLog = &ev
@@ -1268,15 +1235,13 @@ func (s *Server) handleMapping(now time.Time, req *Request, client netip.Addr, c
 				}
 				s.mu.Unlock()
 				if dropGrant != nil {
+					s.flushSyncEvents()
 					s.backend.Unpin(*dropGrant)
 					s.backend.Log(*dropLog)
 					if dropKind == LeaseExpired {
 						s.stats.expired.Add(1)
 					} else {
 						s.stats.cleared.Add(1)
-					}
-					if dropSync != nil && hook != nil {
-						hook(*dropSync)
 					}
 				}
 				if !reallocate {
@@ -1306,21 +1271,14 @@ func (s *Server) handleMapping(now time.Time, req *Request, client netip.Addr, c
 				cur.expires = now.Add(time.Duration(lifetime) * time.Second)
 				s.expiry.fix(cur)
 				info := cur.info()
-				var syncEv *SyncEvent
-				if s.syncHook != nil {
-					ev := SyncEvent{Kind: LeaseRefreshed, Lease: cur.syncRecord(now, epoch)}
-					syncEv = &ev
-				}
-				hook := s.syncHook
+				s.queueSyncLocked(SyncEvent{Kind: LeaseRefreshed, Lease: cur.syncRecord(now, epoch)})
 				extPort := cur.grant.ExtPort
 				extAddr := cur.grant.ExtAddr
 				s.mu.Unlock()
 
+				s.flushSyncEvents()
 				s.stats.refreshed.Add(1)
 				s.backend.Log(LeaseEvent{Kind: LeaseRefreshed, Lease: info})
-				if syncEv != nil && hook != nil {
-					hook(*syncEv)
-				}
 				return s.reply(req, Response{
 					Lifetime:     lifetime,
 					Epoch:        epoch,
@@ -1410,23 +1368,16 @@ func (s *Server) handleMapping(now time.Time, req *Request, client netip.Addr, c
 	s.perSub[sk]++
 	heap.Push(&s.expiry, l)
 	info := l.info()
-	var syncEv *SyncEvent
-	if s.syncHook != nil {
-		ev := SyncEvent{Kind: LeaseCreated, Lease: l.syncRecord(now, epoch)}
-		syncEv = &ev
-	}
-	hook := s.syncHook
+	s.queueSyncLocked(SyncEvent{Kind: LeaseCreated, Lease: l.syncRecord(now, epoch)})
 	s.mu.Unlock()
 
+	s.flushSyncEvents()
 	if grant.Created {
 		s.stats.created.Add(1)
 	} else {
 		s.stats.adopted.Add(1)
 	}
 	s.backend.Log(LeaseEvent{Kind: LeaseCreated, Lease: info})
-	if syncEv != nil && hook != nil {
-		hook(*syncEv)
-	}
 	return s.reply(req, Response{
 		Lifetime:     lifetime,
 		Epoch:        epoch,

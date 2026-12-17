@@ -1456,6 +1456,18 @@ func (d *Daemon) PCPLeases() []pcp.LeaseInfo {
 	return srv.LeasesAt(time.Now())
 }
 
+// PCPLeasesBounded returns at most `limit` canonical-ordered PCP mapping rows
+// alongside the exact active total without materializing the full table (#20789).
+func (d *Daemon) PCPLeasesBounded(limit int) pcp.LeaseDisplaySnapshot {
+	d.pcpMu.Lock()
+	srv := d.pcpSrv
+	d.pcpMu.Unlock()
+	if srv == nil {
+		return pcp.LeaseDisplaySnapshot{}
+	}
+	return srv.LeasesDisplayAt(time.Now(), limit)
+}
+
 // PCPClear clears active PCP leases for `clear security nat pcp [address <ip>]`.
 // Each cleared lease is individually unpinned by srv.Clear (which removes its
 // token from daemonPCPBackend.pinMetaByID on RPC success), so concurrent MAP

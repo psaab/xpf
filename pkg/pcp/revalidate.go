@@ -29,7 +29,6 @@ func (s *Server) RevalidateLeases(now time.Time, valid func(LeaseValidation) boo
 	}
 	s.runPreCheck(now)
 	s.mu.Lock()
-	var syncEvents []SyncEvent
 	var toUnpin []PinGrant
 	var toLog []LeaseEvent
 	epoch := s.epochLocked(now)
@@ -48,9 +47,7 @@ func (s *Server) RevalidateLeases(now time.Time, valid func(LeaseValidation) boo
 		if valid(lv) {
 			continue
 		}
-		if s.syncHook != nil {
-			syncEvents = append(syncEvents, SyncEvent{Kind: LeaseCleared, Lease: l.syncRecord(now, epoch)})
-		}
+		s.queueSyncLocked(SyncEvent{Kind: LeaseCleared, Lease: l.syncRecord(now, epoch)})
 		grant, ev := s.unlinkLocked(l, LeaseCleared)
 		toUnpin = append(toUnpin, grant)
 		toLog = append(toLog, ev)
@@ -61,9 +58,9 @@ func (s *Server) RevalidateLeases(now time.Time, valid func(LeaseValidation) boo
 		s.epoch = now
 		s.resetGen++
 	}
-	hook := s.syncHook
 	s.mu.Unlock()
 
+	s.flushSyncEvents()
 	if s.backend != nil {
 		for _, g := range toUnpin {
 			s.backend.Unpin(g)
@@ -73,10 +70,5 @@ func (s *Server) RevalidateLeases(now time.Time, valid func(LeaseValidation) boo
 		}
 	}
 	s.stats.cleared.Add(uint64(n))
-	if hook != nil {
-		for _, ev := range syncEvents {
-			hook(ev)
-		}
-	}
 	return n
 }

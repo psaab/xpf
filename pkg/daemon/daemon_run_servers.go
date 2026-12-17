@@ -248,9 +248,10 @@ func (d *Daemon) grpcServerConfig(eventBuf *logging.EventBuffer, fwdSampler *fwd
 		// #9902 F-026: active NAT pool-exhaustion alarms.
 		NATPoolExhaustionAlarmsFn: d.natPoolExhaustionAlarms,
 		// #19582: RFC 6887 PCP server accessors for remote CLI.
-		PCPStatsFn:  d.PCPStats,
-		PCPLeasesFn: d.PCPLeases,
-		PCPClearFn:  d.PCPClear,
+		PCPStatsFn:         d.PCPStats,
+		PCPLeasesFn:        d.PCPLeases,
+		PCPLeasesBoundedFn: d.PCPLeasesBounded,
+		PCPClearFn:         d.PCPClear,
 		// #19581: CGNAT live consistency audit & RFC 8158 test-logging.
 		NATConsistencyFn: d.AuditNATConsistency,
 		NATTestLoggingFn: d.TestNATLogging,
