@@ -2,7 +2,9 @@ package api
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"sort"
@@ -28,6 +30,10 @@ const (
 	// MaxRateInterfaces bounds the number of tracked interface series so
 	// dynamic/churning subinterfaces cannot grow memory without bound (#19588).
 	MaxRateInterfaces = 512
+	// MaxRatesPageSize caps the number of interface series returned in a single
+	// paged GET /api/v1/rates response so even full 24h (1440-sample) pages stay
+	// well under the Go SDK's 64 MiB generic response limit (#20722).
+	MaxRatesPageSize = 64
 	// MaxRateAggregateInterfaces bounds lightweight aggregate-only counter
 	// baselines beyond MaxRateInterfaces so traffic on interfaces past the
 	// detailed-history cap still enters Total without allocating 2040-sample
@@ -97,6 +103,8 @@ type RatesResponse struct {
 	UnavailableInterfaces []string                `json:"unavailable_interfaces,omitempty"`
 	PartialTotal          bool                    `json:"partial_total,omitempty"`
 	OmittedInterfaces     int                     `json:"omitted_interfaces,omitempty"`
+	PageSize              int                     `json:"page_size,omitempty"`
+	NextPageToken         string                  `json:"next_page_token,omitempty"`
 }
 
 // RateCounters is a raw cumulative counter snapshot for one interface on a tick.
@@ -645,10 +653,58 @@ func (h *RateHistory) Query(window time.Duration, iface string) RatesResponse {
 	return h.QueryAt(time.Time{}, window, iface)
 }
 
+const ratesPageTokenPrefix = "v1:"
+
+func encodeRatesPageToken(lastIface string) string {
+	return ratesPageTokenPrefix + base64.RawURLEncoding.EncodeToString([]byte(lastIface))
+}
+
+func decodeRatesPageToken(tok string) (string, error) {
+	raw, ok := strings.CutPrefix(tok, ratesPageTokenPrefix)
+	if !ok || raw == "" {
+		return "", errors.New("invalid page_token")
+	}
+	b, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil || len(b) == 0 {
+		return "", errors.New("invalid page_token")
+	}
+	if encodeRatesPageToken(string(b)) != tok {
+		return "", errors.New("non-canonical page_token")
+	}
+	return string(b), nil
+}
+
 // QueryAt returns samples within window ending at now (or the configured
 // clock / latest observation time if now is zero), excluding stale samples
 // whose timestamps predate the requested window (#19773).
 func (h *RateHistory) QueryAt(now time.Time, window time.Duration, iface string) RatesResponse {
+	out, _ := h.QueryAtPage(now, window, iface, 0, "")
+	return out
+}
+
+// QueryAtPage returns one page of interface series when pageSize > 0 (clamped
+// to MaxRatesPageSize) resuming strictly after pageToken, or the full unpaged
+// response when pageSize == 0 and pageToken == "" (#20722). On continuation
+// pages (pageToken != ""), Total is omitted so callers reassemble Total once
+// from page 1 while keeping each page bounded well below 64 MiB.
+func (h *RateHistory) QueryAtPage(now time.Time, window time.Duration, iface string, pageSize int, pageToken string) (RatesResponse, error) {
+	if pageSize < 0 {
+		return RatesResponse{}, fmt.Errorf("invalid page_size %d", pageSize)
+	}
+	if pageToken != "" && pageSize == 0 {
+		return RatesResponse{}, errors.New("page_token requires page_size > 0")
+	}
+	var afterIface string
+	if pageToken != "" {
+		var err error
+		afterIface, err = decodeRatesPageToken(pageToken)
+		if err != nil {
+			return RatesResponse{}, err
+		}
+	}
+	if pageSize > MaxRatesPageSize {
+		pageSize = MaxRatesPageSize
+	}
 	if window < time.Second {
 		window = 10 * time.Minute
 	}
@@ -694,24 +750,42 @@ func (h *RateHistory) QueryAt(now time.Time, window time.Duration, iface string)
 		return se.seconds.lastSince(count, cutoffUnix, applyCutoff)
 	}
 
+	names := make([]string, 0, len(h.ifs))
+	for name := range h.ifs {
+		if iface != "" && name != iface && !strings.HasPrefix(name, iface+".") {
+			continue
+		}
+		if afterIface != "" && name <= afterIface {
+			continue
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	var nextToken string
+	if pageSize > 0 && len(names) > pageSize {
+		names = names[:pageSize]
+		nextToken = encodeRatesPageToken(names[len(names)-1])
+	}
+
+	var total []RateSample
+	if afterIface == "" {
+		total = pick(h.total)
+	}
+
 	out := RatesResponse{
 		Sampled:           h.sampled,
 		AsOf:              asOf,
 		Window:            window.String(),
 		StepSec:           stepSec,
-		Total:             pick(h.total),
-		Interfaces:        make(map[string][]RateSample, len(h.ifs)),
+		Total:             total,
+		Interfaces:        make(map[string][]RateSample, len(names)),
 		PartialTotal:      h.partialTotal,
 		OmittedInterfaces: h.omittedInterfaces,
+		PageSize:          pageSize,
+		NextPageToken:     nextToken,
 	}
 
-	names := make([]string, 0, len(h.ifs))
-	for name := range h.ifs {
-		if iface == "" || name == iface || strings.HasPrefix(name, iface+".") {
-			names = append(names, name)
-		}
-	}
-	sort.Strings(names)
 	for _, name := range names {
 		se := h.ifs[name]
 		out.Interfaces[name] = pick(se)
@@ -719,7 +793,7 @@ func (h *RateHistory) QueryAt(now time.Time, window time.Duration, iface string)
 			out.UnavailableInterfaces = append(out.UnavailableInterfaces, name)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // RateHistory returns the server's rolling rate history store.
@@ -1093,7 +1167,29 @@ func (s *Server) sampleRatesTick(ctx context.Context, now time.Time) {
 	s.rateHistory.Observe(now, rows, activeSessions)
 }
 
-// ratesHandler answers GET /api/v1/rates?window=10m|24h[&interface=X] (#19588).
+// RatesSnapshotPage exposes paged rolling rate history to handlers and tests (#20722).
+func (s *Server) RatesSnapshotPage(window time.Duration, iface string, pageSize int, pageToken string) (RatesResponse, error) {
+	if s == nil || s.rateHistory == nil {
+		if pageSize < 0 {
+			return RatesResponse{}, fmt.Errorf("invalid page_size %d", pageSize)
+		}
+		if pageToken != "" {
+			if pageSize == 0 {
+				return RatesResponse{}, errors.New("page_token requires page_size > 0")
+			}
+			if _, err := decodeRatesPageToken(pageToken); err != nil {
+				return RatesResponse{}, err
+			}
+		}
+		if pageSize > MaxRatesPageSize {
+			pageSize = MaxRatesPageSize
+		}
+		return RatesResponse{Window: window.String(), StepSec: 1, Interfaces: map[string][]RateSample{}, PageSize: pageSize}, nil
+	}
+	return s.rateHistory.QueryAtPage(time.Time{}, window, iface, pageSize, pageToken)
+}
+
+// ratesHandler answers GET /api/v1/rates?window=10m|24h[&interface=X][&page_size=N&page_token=T] (#19588, #20722).
 func (s *Server) ratesHandler(w http.ResponseWriter, r *http.Request) {
 	window := 10 * time.Minute
 	if v := r.URL.Query().Get("window"); v != "" {
@@ -1104,8 +1200,19 @@ func (s *Server) ratesHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		window = d
 	}
+	pageSize, ok := queryIntStrict(r, "page_size", 0)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid page_size: "+r.URL.Query().Get("page_size"))
+		return
+	}
+	pageToken := r.URL.Query().Get("page_token")
 	iface := r.URL.Query().Get("interface")
-	writeOK(w, s.RatesSnapshot(window, iface))
+	snap, err := s.RatesSnapshotPage(window, iface, pageSize, pageToken)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeOK(w, snap)
 }
 
 // flowExportTestHandler answers POST /api/v1/flows/export/test (#19588),

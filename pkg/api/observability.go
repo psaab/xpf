@@ -19,10 +19,19 @@ import (
 
 const (
 	captureStreamWriteDeadline = 5 * time.Second
-	captureTrailerCaptured     = "X-XPF-Capture-Captured"
-	captureTrailerDropped      = "X-XPF-Capture-Dropped"
-	captureTrailerStatus       = "X-XPF-Capture-Status"
-	captureTrailerError        = "X-XPF-Capture-Error"
+
+	// CaptureTrailerCaptured, CaptureTrailerDropped, CaptureTrailerStatus, and
+	// CaptureTrailerError are the HTTP completion trailer names emitted by
+	// POST /api/v1/capture for both PCAPNG and classic PCAP streams (#20051, #20611).
+	CaptureTrailerCaptured = "X-XPF-Capture-Captured"
+	CaptureTrailerDropped  = "X-XPF-Capture-Dropped"
+	CaptureTrailerStatus   = "X-XPF-Capture-Status"
+	CaptureTrailerError    = "X-XPF-Capture-Error"
+
+	captureTrailerCaptured = CaptureTrailerCaptured
+	captureTrailerDropped  = CaptureTrailerDropped
+	captureTrailerStatus   = CaptureTrailerStatus
+	captureTrailerError    = CaptureTrailerError
 )
 
 type userspaceObservabilityProvider interface {

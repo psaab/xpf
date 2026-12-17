@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/psaab/xpf/pkg/api"
 	"github.com/psaab/xpf/pkg/bmp"
@@ -186,8 +187,226 @@ func (c *Client) BridgeDomains(ctx context.Context, nameFilter string) (api.Brid
 	return out, err
 }
 
-// CaptureStream starts an in-dataplane AF_XDP capture and returns the raw PCAPNG/PCAP
-// stream and response Content-Type. Caller must close the returned ReadCloser.
+// CaptureStats carries terminal completion metadata parsed from HTTP trailers
+// emitted by POST /api/v1/capture after the body reaches EOF (#20611).
+// TrailersPresent is false for legacy servers that omit X-XPF-Capture-* trailers.
+type CaptureStats struct {
+	Status          string
+	Captured        uint64
+	Dropped         uint64
+	Error           string
+	TrailersPresent bool
+}
+
+// CaptureResult holds the buffered capture payload, response Content-Type, and
+// terminal completion stats parsed from HTTP trailers (#20611).
+type CaptureResult struct {
+	Data        []byte
+	ContentType string
+	Stats       CaptureStats
+}
+
+// CaptureTerminalError is returned when a capture stream terminates with a
+// non-complete HTTP trailer status (e.g. "aborted" or "cancelled"), missing
+// announced status trailer, or malformed trailer metadata (#20611).
+type CaptureTerminalError struct {
+	Status          string
+	Message         string
+	Captured        uint64
+	Dropped         uint64
+	TrailersPresent bool
+}
+
+func (e *CaptureTerminalError) Error() string {
+	status := e.Status
+	if status == "" {
+		status = "unknown"
+	}
+	if e.Message != "" {
+		return fmt.Sprintf("capture %s (captured=%d dropped=%d): %s", status, e.Captured, e.Dropped, e.Message)
+	}
+	return fmt.Sprintf("capture %s (captured=%d dropped=%d)", status, e.Captured, e.Dropped)
+}
+
+// CaptureReader wraps a capture HTTP response body so completion trailers
+// (X-XPF-Capture-Status/Captured/Dropped/Error) are retained and validated once
+// the stream reaches EOF (#20611). It implements io.ReadCloser.
+type CaptureReader struct {
+	resp        *http.Response
+	contentType string
+
+	mu        sync.Mutex
+	finalized bool
+	stats     CaptureStats
+	termErr   error
+}
+
+// ContentType returns the capture response MIME Content-Type.
+func (r *CaptureReader) ContentType() string {
+	if r == nil {
+		return ""
+	}
+	return r.contentType
+}
+
+// Stats returns the parsed capture completion trailers. It is populated once
+// Read reaches EOF (or a terminal trailer error).
+func (r *CaptureReader) Stats() CaptureStats {
+	if r == nil {
+		return CaptureStats{}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.stats
+}
+
+// CaptureStatsFromReader extracts parsed completion stats from a reader
+// returned by CaptureStream.
+func CaptureStatsFromReader(rc io.ReadCloser) (CaptureStats, bool) {
+	cr, ok := rc.(*CaptureReader)
+	if !ok || cr == nil {
+		return CaptureStats{}, false
+	}
+	return cr.Stats(), true
+}
+
+func (r *CaptureReader) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	if r.finalized {
+		err := r.termErr
+		r.mu.Unlock()
+		return 0, err
+	}
+	r.mu.Unlock()
+
+	n, err := r.resp.Body.Read(p)
+	if err == io.EOF {
+		termErr := r.finalize()
+		return n, termErr
+	}
+	return n, err
+}
+
+func (r *CaptureReader) Close() error {
+	if r == nil || r.resp == nil || r.resp.Body == nil {
+		return nil
+	}
+	return r.resp.Body.Close()
+}
+
+func captureTrailerLookup(resp *http.Response, key string) (val string, present bool, announced bool) {
+	canon := http.CanonicalHeaderKey(key)
+	if resp.Trailer != nil {
+		if _, ok := resp.Trailer[canon]; ok {
+			announced = true
+		}
+		if v := strings.TrimSpace(resp.Trailer.Get(key)); v != "" {
+			return v, true, announced
+		}
+	}
+	if resp.Header != nil {
+		if v := strings.TrimSpace(resp.Header.Get(key)); v != "" {
+			return v, true, announced
+		}
+	}
+	return "", false, announced
+}
+
+func (r *CaptureReader) finalize() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.finalized {
+		return r.termErr
+	}
+	r.finalized = true
+
+	statusRaw, statusPres, statusAnn := captureTrailerLookup(r.resp, api.CaptureTrailerStatus)
+	capRaw, capPres, capAnn := captureTrailerLookup(r.resp, api.CaptureTrailerCaptured)
+	dropRaw, dropPres, dropAnn := captureTrailerLookup(r.resp, api.CaptureTrailerDropped)
+	errRaw, errPres, errAnn := captureTrailerLookup(r.resp, api.CaptureTrailerError)
+
+	announced := statusAnn || capAnn || dropAnn || errAnn
+	anyValue := statusPres || capPres || dropPres || errPres
+	if !announced && !anyValue {
+		r.stats = CaptureStats{TrailersPresent: false}
+		r.termErr = io.EOF
+		return r.termErr
+	}
+
+	status := strings.ToLower(statusRaw)
+	stats := CaptureStats{
+		Status:          status,
+		Error:           errRaw,
+		TrailersPresent: true,
+	}
+
+	var parseErrs []string
+	if capPres {
+		v, err := strconv.ParseUint(capRaw, 10, 64)
+		if err != nil {
+			parseErrs = append(parseErrs, fmt.Sprintf("invalid %s=%q", api.CaptureTrailerCaptured, capRaw))
+		} else {
+			stats.Captured = v
+		}
+	}
+	if dropPres {
+		v, err := strconv.ParseUint(dropRaw, 10, 64)
+		if err != nil {
+			parseErrs = append(parseErrs, fmt.Sprintf("invalid %s=%q", api.CaptureTrailerDropped, dropRaw))
+		} else {
+			stats.Dropped = v
+		}
+	}
+	r.stats = stats
+
+	if len(parseErrs) > 0 {
+		msg := strings.Join(parseErrs, "; ")
+		if errRaw != "" {
+			msg = errRaw + " (" + msg + ")"
+		}
+		r.termErr = &CaptureTerminalError{
+			Status:          status,
+			Message:         msg,
+			Captured:        stats.Captured,
+			Dropped:         stats.Dropped,
+			TrailersPresent: true,
+		}
+		return r.termErr
+	}
+	if status == "" {
+		msg := errRaw
+		if msg == "" {
+			msg = "missing terminal capture status trailer"
+		}
+		r.termErr = &CaptureTerminalError{
+			Status:          "incomplete",
+			Message:         msg,
+			Captured:        stats.Captured,
+			Dropped:         stats.Dropped,
+			TrailersPresent: true,
+		}
+		return r.termErr
+	}
+	if status != "complete" || errRaw != "" {
+		r.termErr = &CaptureTerminalError{
+			Status:          status,
+			Message:         errRaw,
+			Captured:        stats.Captured,
+			Dropped:         stats.Dropped,
+			TrailersPresent: true,
+		}
+		return r.termErr
+	}
+	r.termErr = io.EOF
+	return r.termErr
+}
+
+// CaptureStream starts an in-dataplane AF_XDP capture and returns a terminal-aware
+// *CaptureReader (as io.ReadCloser) and response Content-Type. On EOF the reader
+// validates HTTP completion trailers so mid-stream classic-PCAP/PCAPNG aborts
+// surface as *CaptureTerminalError and captured/dropped counts are accessible via
+// (*CaptureReader).Stats() / CaptureStatsFromReader (#20611). Caller must close
+// the returned ReadCloser.
 func (c *Client) CaptureStream(ctx context.Context, req CaptureRequest) (io.ReadCloser, string, error) {
 	payload, err := json.Marshal(req)
 	if err != nil {
@@ -218,25 +437,39 @@ func (c *Client) CaptureStream(ctx context.Context, req CaptureRequest) (io.Read
 		}
 		return nil, "", &APIError{Status: resp.StatusCode, Message: strings.TrimSpace(string(raw))}
 	}
-	return resp.Body, resp.Header.Get("Content-Type"), nil
+	ct := resp.Header.Get("Content-Type")
+	return &CaptureReader{resp: resp, contentType: ct}, ct, nil
 }
 
-// Capture runs a bounded AF_XDP packet capture and returns the full PCAPNG/PCAP payload bytes
-// and Content-Type.
-func (c *Client) Capture(ctx context.Context, req CaptureRequest) ([]byte, string, error) {
+// CaptureWithStats runs a bounded AF_XDP packet capture and returns the full
+// PCAPNG/PCAP payload bytes, Content-Type, and parsed completion trailer stats
+// (captured/dropped counts and trailer presence, #20611).
+func (c *Client) CaptureWithStats(ctx context.Context, req CaptureRequest) (CaptureResult, error) {
 	rc, ct, err := c.CaptureStream(ctx, req)
 	if err != nil {
-		return nil, "", err
+		return CaptureResult{}, err
 	}
 	defer rc.Close()
 	raw, err := io.ReadAll(io.LimitReader(rc, maxResponseBytes+1))
+	stats, _ := CaptureStatsFromReader(rc)
 	if err != nil {
-		return nil, ct, err
+		return CaptureResult{ContentType: ct, Stats: stats}, err
 	}
 	if len(raw) > maxResponseBytes {
-		return nil, ct, fmt.Errorf("capture stream exceeds %d MiB limit", maxResponseBytes>>20)
+		return CaptureResult{ContentType: ct, Stats: stats}, fmt.Errorf("capture stream exceeds %d MiB limit", maxResponseBytes>>20)
 	}
-	return raw, ct, nil
+	return CaptureResult{Data: raw, ContentType: ct, Stats: stats}, nil
+}
+
+// Capture runs a bounded AF_XDP packet capture and returns the full PCAPNG/PCAP payload bytes
+// and Content-Type. Mid-stream aborts reported via HTTP completion trailers return
+// *CaptureTerminalError (#20611).
+func (c *Client) Capture(ctx context.Context, req CaptureRequest) ([]byte, string, error) {
+	res, err := c.CaptureWithStats(ctx, req)
+	if err != nil {
+		return nil, res.ContentType, err
+	}
+	return res.Data, res.ContentType, nil
 }
 
 // TraceStatus fetches the current dataplane per-packet stage trace state and records.
@@ -267,22 +500,80 @@ func (c *Client) ControlProfile(ctx context.Context, req ProfileRequest) (dpuser
 	return out, err
 }
 
+const maxRatesPages = 256
+
 // Rates fetches rolling interface and aggregate throughput rate history (e.g. window "10m" or "24h").
+// It requests bounded per-interface pages and stitches continuation pages so full 24h
+// all-interface histories (up to MaxRateInterfaces × RateMinuteSamples) stay within
+// the generic 64 MiB per-response body guard (#20722).
 func (c *Client) Rates(ctx context.Context, window, iface string) (api.RatesResponse, error) {
-	var out api.RatesResponse
-	q := url.Values{}
-	if strings.TrimSpace(window) != "" {
-		q.Set("window", strings.TrimSpace(window))
+	var (
+		combined   api.RatesResponse
+		pageToken  string
+		seenTokens = make(map[string]struct{})
+		unavailSet = make(map[string]struct{})
+	)
+	for pageNum := 0; pageNum < maxRatesPages; pageNum++ {
+		q := url.Values{}
+		if w := strings.TrimSpace(window); w != "" {
+			q.Set("window", w)
+		}
+		if f := strings.TrimSpace(iface); f != "" {
+			q.Set("interface", f)
+		}
+		q.Set("page_size", strconv.Itoa(api.MaxRatesPageSize))
+		if pageToken != "" {
+			q.Set("page_token", pageToken)
+		}
+		path := "/api/v1/rates?" + q.Encode()
+
+		var page api.RatesResponse
+		if _, err := c.do(ctx, http.MethodGet, path, nil, &page); err != nil {
+			return api.RatesResponse{}, err
+		}
+		if pageNum == 0 {
+			combined = page
+			if combined.Interfaces == nil && page.Interfaces != nil {
+				combined.Interfaces = make(map[string][]api.RateSample, len(page.Interfaces))
+			}
+			for _, u := range page.UnavailableInterfaces {
+				unavailSet[u] = struct{}{}
+			}
+		} else {
+			if len(page.Interfaces) > 0 {
+				if combined.Interfaces == nil {
+					combined.Interfaces = make(map[string][]api.RateSample, len(page.Interfaces))
+				}
+				for name, series := range page.Interfaces {
+					combined.Interfaces[name] = series
+				}
+			}
+			for _, u := range page.UnavailableInterfaces {
+				if _, ok := unavailSet[u]; !ok {
+					unavailSet[u] = struct{}{}
+					combined.UnavailableInterfaces = append(combined.UnavailableInterfaces, u)
+				}
+			}
+			if page.PartialTotal {
+				combined.PartialTotal = true
+			}
+			if page.OmittedInterfaces > combined.OmittedInterfaces {
+				combined.OmittedInterfaces = page.OmittedInterfaces
+			}
+		}
+
+		if page.NextPageToken == "" {
+			combined.PageSize = 0
+			combined.NextPageToken = ""
+			return combined, nil
+		}
+		if _, dup := seenTokens[page.NextPageToken]; dup {
+			return api.RatesResponse{}, fmt.Errorf("rates pagination loop: duplicate page_token %q", page.NextPageToken)
+		}
+		seenTokens[page.NextPageToken] = struct{}{}
+		pageToken = page.NextPageToken
 	}
-	if strings.TrimSpace(iface) != "" {
-		q.Set("interface", strings.TrimSpace(iface))
-	}
-	path := "/api/v1/rates"
-	if enc := q.Encode(); enc != "" {
-		path += "?" + enc
-	}
-	_, err := c.do(ctx, http.MethodGet, path, nil, &out)
-	return out, err
+	return api.RatesResponse{}, fmt.Errorf("rates pagination exceeded %d pages", maxRatesPages)
 }
 
 // NATPoolStats fetches source NAT pool ephemeral port occupancy and utilization.
