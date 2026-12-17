@@ -184,7 +184,12 @@ pub(crate) fn ensure_process_timer_calibrated() {
 }
 
 /// Read the calibrated profiling clock at the START of a stage span.
-#[inline]
+///
+/// Outlined (`#[cold] #[inline(never)]`) so disarmed hot-path call sites in
+/// `poll_binding_process_descriptor_in_view` and `stage_flow_cache_hit` never
+/// inline `clock_gettime` / `timespec` stack slots or `lfence; rdtscp`.
+#[cold]
+#[inline(never)]
 pub(in crate::afxdp) fn stage_timer_start(source: ClockSource) -> u64 {
     if source == ClockSource::Tsc {
         sample_tsc_start()
@@ -194,7 +199,11 @@ pub(in crate::afxdp) fn stage_timer_start(source: ClockSource) -> u64 {
 }
 
 /// Read the calibrated profiling clock at the END of a stage span.
-#[inline]
+///
+/// Outlined (`#[cold] #[inline(never)]`) for the same stack-frame and I-cache
+/// reasons as [`stage_timer_start`].
+#[cold]
+#[inline(never)]
 pub(in crate::afxdp) fn stage_timer_end(source: ClockSource) -> u64 {
     if source == ClockSource::Tsc {
         sample_tsc_end()
@@ -358,12 +367,14 @@ impl BatchStageAccumulator {
         }
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn start_span(&self) -> u64 {
         stage_timer_start(self.clock_source)
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn end_span(&mut self, stage: ProfileStage, start_tick: u64, packets: u64) {
         if packets == 0 {
             return;

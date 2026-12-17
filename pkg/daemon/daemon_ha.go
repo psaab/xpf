@@ -741,6 +741,11 @@ func (d *Daemon) handleClusterEventMerged(ctx context.Context, ev cluster.Cluste
 	if clusterOwnershipEdge {
 		d.recordSNMPRethRGTransition(ev.GroupID, isPrimary)
 		d.nudgeRethNeighborSyncImmediate()
+		if isPrimary {
+			if ss := d.getSessionSync(); ss != nil {
+				ss.NotifyPrimaryPromotion()
+			}
+		}
 	}
 	if isPrimary {
 		// #16270 (option a): synchronously republish connected-RG
@@ -2059,6 +2064,11 @@ func (d *Daemon) reconcileRGState() {
 		// RA/DHCP service reconciliation (#93): VRRP transitions drive services
 		// here. Direct-VIP mode already drove the same ownership edge above.
 		if tr.Changed {
+			if tr.Active {
+				if ss := d.getSessionSync(); ss != nil {
+					ss.NotifyPrimaryPromotion()
+				}
+			}
 			if !noRethVRRP {
 				if tr.Active {
 					d.applyRethServicesForRG(rgID)

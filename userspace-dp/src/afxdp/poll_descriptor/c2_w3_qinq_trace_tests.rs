@@ -980,7 +980,8 @@ fn trace_decision_defers_drop_cos_and_slow_path_20049() {
         None,
         Some(&flow),
         false,
-    );
+    )
+    .map(Box::new);
     batch.trace_decision_drop(
         &mut b1,
         &decision,
@@ -1004,7 +1005,8 @@ fn trace_decision_defers_drop_cos_and_slow_path_20049() {
         None,
         Some(&flow),
         false,
-    );
+    )
+    .map(Box::new);
     batch.trace_decision_slow_path_buffered(
         &mut b2,
         &decision,
@@ -1027,7 +1029,8 @@ fn trace_decision_defers_drop_cos_and_slow_path_20049() {
         None,
         Some(&flow),
         false,
-    );
+    )
+    .map(Box::new);
     batch.trace_decision_with_cos(
         &mut b3,
         &decision,

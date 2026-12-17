@@ -504,14 +504,14 @@ var knownUnbounded = map[string]string{
 	// Both multiplies in sync_conn_sweep.go use runtime-derived scan seconds,
 	// never a raw config value: primaryLivenessScanIntervalForTimeout clamps
 	// to [initialPrimaryLivenessScanIntervalSeconds=1,
-	// maxPrimaryLivenessScanIntervalSeconds=10]. requestedScanSeconds (:35)
+	// maxPrimaryLivenessScanIntervalSeconds=60]. requestedScanSeconds (:35)
 	// reaches sweepWakeScanIntervalSeconds only via wakeSyncSweepForInterval
 	// from that clamp or the 1s initial, and its CAS-min only ever lowers it;
 	// scanSeconds (:70) is stored only from that clamp, the 1s initial, or
-	// minimumLivenessScanInterval (min of 10, clamped per-session values, and
-	// pending, itself only ever clamped or initial). Max 10s cannot overflow.
+	// minimumLivenessScanInterval (min of 60, clamped per-session values, and
+	// pending, itself only ever clamped or initial). Max 60s cannot overflow.
 	// The pinned count is 2: StartSyncSweep and capSweepIntervalForLiveness.
-	"pkg/cluster/sync_conn_sweep.go": "scan seconds clamped to [1,10] by primaryLivenessScanIntervalForTimeout; CAS-min only lowers",
+	"pkg/cluster/sync_conn_sweep.go": "scan seconds clamped to [1,60] by primaryLivenessScanIntervalForTimeout; CAS-min only lowers",
 	// RFC 6887 wire lifetimes are uint32 seconds (max 0xffffffff ~= 136.1y <
 	// MaxDurationSeconds ~= 292.4y), so time.Duration(u32)*time.Second cannot
 	// overflow int64 nanoseconds.

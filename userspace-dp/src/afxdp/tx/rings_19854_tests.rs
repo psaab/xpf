@@ -234,3 +234,216 @@ fn tx_kick_preserves_sendto_errno_across_clock_failure_20817() {
         "#20817: unexpected sendto errno must survive a subsequent clock errno overwrite"
     );
 }
+
+#[test]
+fn zerocopy_maybe_wake_tx_backlog_threshold_and_rate_limit() {
+    let (_rx_sock, tx_sock) = UnixDatagram::pair().expect("create UnixDatagram pair");
+    let mut binding = BindingWorker::new_for_mirror_test(7, 1, 11, 0);
+    binding.xsk.tx = crate::xsk_ffi::RingTx::new_for_test(tx_sock.as_raw_fd(), 64);
+    binding
+        .live
+        .bind_mode
+        .store(XskBindMode::ZeroCopy.as_u8(), Ordering::Relaxed);
+
+    let t0 = 20_000_000u64;
+    binding.timers.last_tx_wake_ns = t0;
+    binding.timers.last_tx_completion_ns = t0 + TX_WAKE_MIN_INTERVAL_NS;
+
+    // Just below threshold (255) with active completions & !needs_wakeup():
+    // stays suppressed even past TX_WAKE_MIN_INTERVAL_NS and with pending descriptors.
+    binding.tx_pipeline.outstanding_tx = ZEROCOPY_TX_BACKLOG_WAKE_THRESHOLD - 1;
+    binding.tx_pipeline.tx_pending_kick_descriptors = 16;
+    let t_past_interval = t0 + TX_WAKE_MIN_INTERVAL_NS * 2;
+    maybe_wake_tx(&mut binding, false, t_past_interval);
+    assert_eq!(
+        binding.telemetry.dbg_sendto_calls, 0,
+        "outstanding_tx below ZEROCOPY_TX_BACKLOG_WAKE_THRESHOLD must stay suppressed"
+    );
+
+    // At threshold (256) with ZERO new pending kick descriptors, even past
+    // TX_WAKE_MIN_INTERVAL_NS: must stay suppressed (no zero-descriptor storm).
+    binding.tx_pipeline.outstanding_tx = ZEROCOPY_TX_BACKLOG_WAKE_THRESHOLD;
+    binding.tx_pipeline.tx_pending_kick_descriptors = 0;
+    binding.timers.last_tx_completion_ns = t_past_interval - 1_000;
+    maybe_wake_tx(&mut binding, false, t_past_interval);
+    assert_eq!(
+        binding.telemetry.dbg_sendto_calls, 0,
+        "zero-descriptor backlog past TX_WAKE_MIN_INTERVAL_NS must not fire sendto()"
+    );
+
+    // At threshold (256) with pending descriptors > 0, still within
+    // TX_WAKE_MIN_INTERVAL_NS: rate-limited.
+    binding.tx_pipeline.tx_pending_kick_descriptors = 16;
+    let t_too_soon = t0 + TX_WAKE_MIN_INTERVAL_NS - 1;
+    maybe_wake_tx(&mut binding, false, t_too_soon);
+    assert_eq!(
+        binding.telemetry.dbg_sendto_calls, 0,
+        "backlog wake must remain rate-limited within TX_WAKE_MIN_INTERVAL_NS"
+    );
+
+    // At threshold (256) with pending descriptors > 0 and past
+    // TX_WAKE_MIN_INTERVAL_NS, even with recent completions
+    // (< ZEROCOPY_TX_STALL_WAKE_NS): fires sendto() once and drains pending count.
+    binding.timers.last_tx_completion_ns = t_past_interval - 1_000;
+    maybe_wake_tx(&mut binding, false, t_past_interval);
+    assert_eq!(
+        binding.telemetry.dbg_sendto_calls, 1,
+        "outstanding_tx >= ZEROCOPY_TX_BACKLOG_WAKE_THRESHOLD with pending descriptors past interval must kick"
+    );
+    assert_eq!(binding.timers.last_tx_wake_ns, t_past_interval);
+    assert_eq!(binding.tx_pipeline.tx_pending_kick_descriptors, 0);
+
+    // Immediately after firing, even a larger backlog with new pending
+    // descriptors stays rate-limited until TX_WAKE_MIN_INTERVAL_NS elapses again.
+    binding.tx_pipeline.outstanding_tx = ZEROCOPY_TX_BACKLOG_WAKE_THRESHOLD * 4;
+    binding.tx_pipeline.tx_pending_kick_descriptors = 32;
+    let t_still_limited = t_past_interval + TX_WAKE_MIN_INTERVAL_NS - 1;
+    binding.timers.last_tx_completion_ns = t_still_limited;
+    maybe_wake_tx(&mut binding, false, t_still_limited);
+    assert_eq!(
+        binding.telemetry.dbg_sendto_calls, 1,
+        "backlog wake must stay rate-limited after firing"
+    );
+
+    // Once TX_WAKE_MIN_INTERVAL_NS elapses again with pending descriptors > 0,
+    // fires a second kick.
+    let t_next_kick = t_past_interval + TX_WAKE_MIN_INTERVAL_NS;
+    binding.timers.last_tx_completion_ns = t_next_kick;
+    maybe_wake_tx(&mut binding, false, t_next_kick);
+    assert_eq!(
+        binding.telemetry.dbg_sendto_calls, 2,
+        "backlog wake must fire again after TX_WAKE_MIN_INTERVAL_NS with pending descriptors"
+    );
+}
+
+#[test]
+fn zerocopy_tx_wake_due_gates_zero_descriptor_needs_wakeup_on_interval() {
+    let t0 = 40_000_000u64;
+
+    // 1) needs_wakeup() with newly submitted descriptors (> 0) kicks immediately
+    //    even 1 ns after the prior kick.
+    assert!(
+        zerocopy_tx_wake_due(true, 1, false, 1, t0, t0, t0 + 1),
+        "needs_wakeup with pending kick descriptors > 0 must wake immediately"
+    );
+
+    // 2) needs_wakeup() with ZERO newly submitted descriptors within
+    //    TX_WAKE_MIN_INTERVAL_NS suppresses redundant zero-descriptor sendto().
+    assert!(
+        !zerocopy_tx_wake_due(true, 0, false, 64, t0, t0, t0 + 1),
+        "needs_wakeup with 0 pending kick descriptors within TX_WAKE_MIN_INTERVAL_NS must suppress sendto()"
+    );
+    assert!(
+        !zerocopy_tx_wake_due(
+            true,
+            0,
+            false,
+            ZEROCOPY_TX_BACKLOG_WAKE_THRESHOLD * 2,
+            t0,
+            t0 + TX_WAKE_MIN_INTERVAL_NS - 1,
+            t0 + TX_WAKE_MIN_INTERVAL_NS - 1,
+        ),
+        "needs_wakeup with 0 pending kick descriptors 1 ns before interval must stay suppressed"
+    );
+
+    // 3) Once TX_WAKE_MIN_INTERVAL_NS elapses, zero-descriptor needs_wakeup() wakes.
+    assert!(
+        zerocopy_tx_wake_due(
+            true,
+            0,
+            false,
+            64,
+            t0,
+            t0 + TX_WAKE_MIN_INTERVAL_NS,
+            t0 + TX_WAKE_MIN_INTERVAL_NS,
+        ),
+        "needs_wakeup with 0 pending kick descriptors must wake once TX_WAKE_MIN_INTERVAL_NS elapses"
+    );
+
+    // 4) Safety-net periodic_stall_wake still fires for zero-descriptor
+    //    outstanding_tx once completions stall >= ZEROCOPY_TX_STALL_WAKE_NS.
+    assert!(
+        zerocopy_tx_wake_due(
+            false,
+            0,
+            false,
+            8,
+            t0,
+            t0,
+            t0 + ZEROCOPY_TX_STALL_WAKE_NS,
+        ),
+        "periodic stall safety net must still wake when completions stall"
+    );
+}
+
+#[test]
+fn zerocopy_tx_kick_retryable_errno_retries_next_tick_without_50us_suppression() {
+    for retry_errno in [libc::EAGAIN, libc::ENOBUFS] {
+        let mut binding = BindingWorker::new_for_mirror_test(7, 1, 11, 0);
+        let t0 = 60_000_000u64;
+        binding.timers.last_tx_wake_ns = t0;
+        binding.timers.last_tx_completion_ns = t0;
+        binding.tx_pipeline.outstanding_tx = 16;
+        binding.tx_pipeline.tx_pending_kick_descriptors = 16;
+
+        // First kick fails with retryable EAGAIN / ENOBUFS:
+        // - returns false (so maybe_wake_tx_fields does NOT advance last_tx_wake_ns)
+        // - drains tx_pending_kick_descriptors to 0
+        // - arms tx_kick_retry_needed = true so the very next tick retries
+        //   immediately instead of waiting TX_WAKE_MIN_INTERVAL_NS (50 us).
+        let ok = execute_tx_kick_sendto_with_clock(
+            || (-1, retry_errno),
+            || t0 + 10,
+            &mut binding.telemetry,
+            &binding.live,
+            &mut binding.tx_pipeline,
+        );
+        assert!(!ok, "retryable errno {retry_errno} must return false");
+        assert_eq!(binding.timers.last_tx_wake_ns, t0);
+        assert_eq!(binding.tx_pipeline.tx_pending_kick_descriptors, 0);
+        assert!(
+            binding.tx_pipeline.tx_kick_retry_needed,
+            "retryable errno {retry_errno} must arm tx_kick_retry_needed"
+        );
+
+        // Next tick (only 1 ns after t0, 0 newly submitted descriptors, even with
+        // !needs_wakeup()): MUST stay wakeup-eligible (not suppressed for 50 us).
+        assert!(
+            zerocopy_tx_wake_due(
+                false,
+                binding.tx_pipeline.tx_pending_kick_descriptors,
+                binding.tx_pipeline.tx_kick_retry_needed,
+                binding.tx_pipeline.outstanding_tx,
+                binding.timers.last_tx_wake_ns,
+                binding.timers.last_tx_completion_ns,
+                t0 + 1,
+            ),
+            "retryable errno {retry_errno} must not suppress next-tick retry for 50 us"
+        );
+
+        // Subsequent successful sendto() clears tx_kick_retry_needed and advances
+        // last_tx_wake_ns, restoring normal zero-descriptor suppression.
+        let ok2 = execute_tx_kick_sendto_with_clock(
+            || (0, 0),
+            || t0 + 20,
+            &mut binding.telemetry,
+            &binding.live,
+            &mut binding.tx_pipeline,
+        );
+        assert!(ok2);
+        binding.timers.last_tx_wake_ns = binding.timers.last_tx_wake_ns.max(t0 + 20);
+        assert!(!binding.tx_pipeline.tx_kick_retry_needed);
+        assert!(
+            !zerocopy_tx_wake_due(
+                true,
+                0,
+                binding.tx_pipeline.tx_kick_retry_needed,
+                binding.tx_pipeline.outstanding_tx,
+                binding.timers.last_tx_wake_ns,
+                t0 + 20,
+                t0 + 21,
+            ),
+            "after retry succeeds, zero-descriptor suppression within 50 us resumes"
+        );
+    }
+}

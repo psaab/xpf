@@ -934,6 +934,7 @@ fn build_live_forward_request_from_frame_output_filter_reject_sends_rst_3608() {
         in_flight_prepared_recycles: InFlightPreparedRecycles::default(),
         in_flight_untracked_tx: FastSet::default(),
         tx_pending_kick_descriptors: 0,
+        tx_kick_retry_needed: false,
         defer_tx_kick: false,
         deferred_tx_kick_pending: false,
     };
@@ -1143,6 +1144,7 @@ fn output_filter_reject_carries_the_configured_icmp_code_6854() {
         in_flight_prepared_recycles: InFlightPreparedRecycles::default(),
         in_flight_untracked_tx: FastSet::default(),
         tx_pending_kick_descriptors: 0,
+        tx_kick_retry_needed: false,
         defer_tx_kick: false,
         deferred_tx_kick_pending: false,
     };
@@ -1223,6 +1225,7 @@ fn output_filter_reject_carries_the_configured_icmp_code_6854() {
         in_flight_prepared_recycles: InFlightPreparedRecycles::default(),
         in_flight_untracked_tx: FastSet::default(),
         tx_pending_kick_descriptors: 0,
+        tx_kick_retry_needed: false,
         defer_tx_kick: false,
         deferred_tx_kick_pending: false,
     };

@@ -13,7 +13,7 @@
 use super::*;
 use crate::afxdp::cos::redirect_pool::{self, PooledBuffer};
 use crate::afxdp::frame::build_forwarded_frame_into_from_frame;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -72,14 +72,18 @@ pub(in crate::afxdp) fn loopback_drop_counters() -> &'static LoopbackDropCounter
 }
 
 thread_local! {
+    /// Destructor-free per-worker queued length counter so `has_worker_loopback_reinject()`
+    /// compiles to a single `fs:` TLS load with zero `RefCell::borrow()`, zero cross-core
+    /// atomics, zero `.bss` false sharing, and zero thread-exit leak.
+    static WORKER_LOOPBACK_QUEUED_LEN: Cell<usize> = const { Cell::new(0) };
     static WORKER_LOOPBACK_QUEUE: RefCell<VecDeque<(PooledBuffer, UserspaceDpMeta)>> =
         const { RefCell::new(VecDeque::new()) };
 }
 
 /// Fast O(1) check for queued `lt-*` reinject frames on the current worker.
-#[inline]
+#[inline(always)]
 pub(in crate::afxdp) fn has_worker_loopback_reinject() -> bool {
-    WORKER_LOOPBACK_QUEUE.with(|q| !q.borrow().is_empty())
+    WORKER_LOOPBACK_QUEUED_LEN.with(|n| n.get() != 0)
 }
 
 /// Push a peer-bound pooled virtual loopback frame onto this worker's
@@ -99,6 +103,7 @@ pub(in crate::afxdp) fn enqueue_worker_loopback_reinject(
             return false;
         }
         q.push_back((frame, meta));
+        WORKER_LOOPBACK_QUEUED_LEN.with(|n| n.set(q.len()));
         true
     })
 }
@@ -107,34 +112,48 @@ pub(in crate::afxdp) fn enqueue_worker_loopback_reinject(
 /// without invoking ordinary tail admission or queue-full accounting (#20623).
 #[inline]
 fn push_front_worker_loopback_reinject(frame: PooledBuffer, meta: UserspaceDpMeta) {
-    WORKER_LOOPBACK_QUEUE.with(|q| q.borrow_mut().push_front((frame, meta)));
+    WORKER_LOOPBACK_QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        q.push_front((frame, meta));
+        WORKER_LOOPBACK_QUEUED_LEN.with(|n| n.set(q.len()));
+    });
 }
 
 /// Pop the next queued pooled virtual loopback frame for this worker's poll
 /// loop. Hop count is carried per-packet in `meta.meta_flags`.
 #[inline]
 pub(in crate::afxdp) fn pop_worker_loopback_reinject() -> Option<(PooledBuffer, UserspaceDpMeta)> {
-    WORKER_LOOPBACK_QUEUE.with(|q| q.borrow_mut().pop_front())
+    WORKER_LOOPBACK_QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        let item = q.pop_front();
+        if item.is_some() {
+            WORKER_LOOPBACK_QUEUED_LEN.with(|n| n.set(q.len()));
+        }
+        item
+    })
 }
 
-/// Drain up to `MAX_LOOPBACK_DRAIN_PER_TICK` queued `lt-*` frames into
-/// `binding`'s TX-pool descriptors (zero per-packet heap allocations via
-/// `redirect_pool::recycle`), registering each descriptor address in
-/// `binding.scratch.pmech_injected_replay_addrs` so the poll epilogue returns
-/// it to `free_tx_frames` instead of the RX fill ring (#19587).
-pub(in crate::afxdp) fn stage_worker_loopback_descs(
+/// Drain up to `MAX_LOOPBACK_DRAIN_PER_TICK` queued `lt-*` frames into a
+/// caller-owned reusable scratch `Vec` (`binding.scratch.scratch_loopback_descs`,
+/// zero stack footprint and zero heap allocation when unused), registering each
+/// descriptor address in `binding.scratch.pmech_injected_replay_addrs` so the
+/// poll epilogue returns it to `free_tx_frames` instead of the RX fill ring
+/// (#19587).
+#[cold]
+#[inline(never)]
+pub(in crate::afxdp) fn stage_worker_loopback_descs_into(
+    out: &mut Vec<(XdpDesc, UserspaceDpMeta)>,
     free_tx_frames: &mut VecDeque<u64>,
     injected_replay_addrs: &mut Vec<u64>,
     area: &UmemAreaHandle,
     validation: ValidationState,
     held_pass: bool,
-) -> smallvec::SmallVec<[(XdpDesc, UserspaceDpMeta); 32]> {
-    let mut loopback_descs: smallvec::SmallVec<[(XdpDesc, UserspaceDpMeta); 32]> =
-        smallvec::SmallVec::new();
+) {
+    out.clear();
     if held_pass || !has_worker_loopback_reinject() {
-        return loopback_descs;
+        return;
     }
-    while loopback_descs.len() < MAX_LOOPBACK_DRAIN_PER_TICK {
+    while out.len() < MAX_LOOPBACK_DRAIN_PER_TICK {
         let Some((frame, mut meta)) = pop_worker_loopback_reinject() else {
             break;
         };
@@ -169,7 +188,7 @@ pub(in crate::afxdp) fn stage_worker_loopback_descs(
         meta.config_generation = validation.config_generation;
         meta.fib_generation = validation.fib_generation;
         injected_replay_addrs.push(addr);
-        loopback_descs.push((
+        out.push((
             XdpDesc {
                 addr,
                 len: frame_len,
@@ -178,7 +197,27 @@ pub(in crate::afxdp) fn stage_worker_loopback_descs(
             meta,
         ));
     }
-    loopback_descs
+}
+
+/// Test compatibility wrapper returning staged loopback descriptors by value.
+#[cfg(test)]
+pub(in crate::afxdp) fn stage_worker_loopback_descs(
+    free_tx_frames: &mut VecDeque<u64>,
+    injected_replay_addrs: &mut Vec<u64>,
+    area: &UmemAreaHandle,
+    validation: ValidationState,
+    held_pass: bool,
+) -> Vec<(XdpDesc, UserspaceDpMeta)> {
+    let mut out = Vec::new();
+    stage_worker_loopback_descs_into(
+        &mut out,
+        free_tx_frames,
+        injected_replay_addrs,
+        area,
+        validation,
+        held_pass,
+    );
+    out
 }
 
 /// Drain any leftover queued frames on the current thread (used by unit tests
@@ -190,6 +229,7 @@ pub(in crate::afxdp) fn clear_worker_loopback_reinject_for_test() {
         while let Some((buf, _)) = q.pop_front() {
             redirect_pool::recycle(buf);
         }
+        WORKER_LOOPBACK_QUEUED_LEN.with(|n| n.set(0));
     });
 }
 

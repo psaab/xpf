@@ -91,6 +91,11 @@ pub(in crate::afxdp) struct WorkerTxPipeline {
     /// immediately; under `needs_wakeup == false` zerocopy polls it
     /// accumulates exactly the per-kick batch the kernel will see.
     pub(crate) tx_pending_kick_descriptors: u32,
+    /// Set `true` when a zerocopy TX kick `sendto(2)` fails with a retryable
+    /// errno (`EAGAIN`/`EWOULDBLOCK`/`ENOBUFS`) so the next tick retries
+    /// immediately instead of suppressing for `TX_WAKE_MIN_INTERVAL_NS`.
+    /// Cleared on the next successful `sendto(2)` (`rc >= 0`).
+    pub(crate) tx_kick_retry_needed: bool,
     /// Phase 3: armed across `drain_pending_tx` so post-commit batch kicks
     /// coalesce into at most one `maybe_wake_tx(..., false, now_ns)` at drain
     /// exit (backpressure kicks still fire immediately). Standalone callers
@@ -148,6 +153,7 @@ impl WorkerTxPipeline {
             in_flight_prepared_recycles: InFlightPreparedRecycles::default(),
             in_flight_untracked_tx: FastSet::default(),
             tx_pending_kick_descriptors: 0,
+            tx_kick_retry_needed: false,
             defer_tx_kick: false,
             deferred_tx_kick_pending: false,
         }

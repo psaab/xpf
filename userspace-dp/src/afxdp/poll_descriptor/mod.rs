@@ -104,7 +104,7 @@ mod no_syn_check_in_tunnel_19462_tests;
 #[path = "persistent_inbound_hold_16619_tests.rs"]
 mod persistent_inbound_hold_16619_tests;
 mod batch_memo;
-pub(in crate::afxdp) use batch_memo::BatchHaTable;
+pub(in crate::afxdp) use batch_memo::{BatchFeatureFlags, BatchHaTable};
 use batch_memo::BatchIngressMemo;
 mod pmech_replay;
 #[cfg(test)]
@@ -1239,13 +1239,18 @@ pub(super) fn poll_binding_process_descriptor_in_view(
     binding.scratch.scratch_rst_trigger_keeps.clear();
     let injected_addr = injected_desc.as_ref().map(|(desc, _)| desc.addr);
     binding.scratch.pmech_injected_replay_addrs.clear();
-    let loopback_descs = crate::afxdp::loopback_pair::stage_worker_loopback_descs(
-        &mut binding.tx_pipeline.free_tx_frames,
-        &mut binding.scratch.pmech_injected_replay_addrs,
-        area,
-        validation,
-        pass.held_pass,
-    );
+    let batch_features = BatchFeatureFlags::from_forwarding(worker_ctx.forwarding);
+    binding.scratch.scratch_loopback_descs.clear();
+    if !pass.held_pass && crate::afxdp::loopback_pair::has_worker_loopback_reinject() {
+        crate::afxdp::loopback_pair::stage_worker_loopback_descs_into(
+            &mut binding.scratch.scratch_loopback_descs,
+            &mut binding.tx_pipeline.free_tx_frames,
+            &mut binding.scratch.pmech_injected_replay_addrs,
+            area,
+            validation,
+            pass.held_pass,
+        );
+    }
     let mut loopback_next = 0usize;
     let pmech_directory = crate::session::PMechSessionDirectory::global();
     // #18560: a held pass runs only the parked packets, under the view they
@@ -1320,8 +1325,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
             (held.desc, Some(held.meta), held.is_injected, true)
         } else if let Some((desc, meta)) = injected_desc.take() {
             (desc, Some(meta), true, false)
-        } else if loopback_next < loopback_descs.len() {
-            let (desc, meta) = loopback_descs[loopback_next];
+        } else if loopback_next < binding.scratch.scratch_loopback_descs.len() {
+            let (desc, meta) = binding.scratch.scratch_loopback_descs[loopback_next];
             loopback_next += 1;
             (desc, Some(meta), true, false)
         } else if rx_batch_idx < rx_batch_len
@@ -1466,7 +1471,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 // Vyukov MPSC SlowRxRing, non-collecting LACP members drop data
                 // frames before bridging, and `native_ingress_memo` sees the
                 // post-bond logical ifindex. Zero overhead when `!has_bonds()`.
-                let bond_logical_override = if !is_injected {
+                let bond_logical_override = if !is_injected && batch_features.has_bonds() {
                     match crate::afxdp::bond_stage::stage_bond_rx_gate(
                         worker_ctx.forwarding,
                         meta.ingress_ifindex as i32,
@@ -1486,10 +1491,10 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 };
                 // #19575: native userspace L2 switching & IRB/BVI termination.
                 // Zero-overhead fast bypass when no bridge domains are configured
-                // (`l2.has_bridge_domains == false` is a single predicted-not-taken branch).
+                // (hoisted in `batch_features` once per RX batch).
                 let mut bvi_untagged_frame = l2_bridge::PooledBviFrame::none();
                 let mut bvi_ingress_ifindex: Option<i32> = None;
-                if !is_injected && worker_ctx.forwarding.l2.has_bridge_domains {
+                if !is_injected && batch_features.has_bridge_domains() {
                     match l2_bridge::try_handle_l2_ingress_with_limiter(
                         left,
                         binding.ifindex,
@@ -1598,7 +1603,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 let (qinq_has_inner, mut qinq_inner_vlan_id, mut qinq_logical_override) =
                     if !is_injected
                         && bvi_ingress_ifindex.is_none()
-                        && !worker_ctx.forwarding.parity.qinq_to_logical.is_empty()
+                        && batch_features.has_qinq_ingress()
                     {
                         match crate::afxdp::frame::qinq::parse_ethernet_tags(pre_decap_frame) {
                             Some(tags) if tags.inner_vlan_id > 0 => (
@@ -1691,7 +1696,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 // ForwardingState + inline EtherType check before cold stage call.
                 let mut mpls_disposed: Option<(UserspaceDpMeta, Vec<u8>, Option<(String, u32)>)> =
                     None;
-                if worker_ctx.forwarding.has_mpls
+                if batch_features.has_mpls()
                     && !is_injected
                     && crate::mpls::is_mpls_frame_inline(raw_frame)
                 {
@@ -1751,7 +1756,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 )> = None;
                 if !is_injected
                     && !fabric_link_ingress
-                    && worker_ctx.forwarding.has_vxlan
+                    && batch_features.has_vxlan()
                     && meta.protocol == libc::IPPROTO_UDP as u8
                 {
                     match vxlan_stage::try_handle_vxlan_ingress_with_filter(
@@ -1829,6 +1834,8 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                     (mpls_meta, Some(mpls_frame), false)
                 } else if is_injected {
                     (meta, Some(pre_decap_frame.to_vec()), false)
+                } else if !batch_features.has_gre_decap() {
+                    (meta, None, false)
                 } else {
                     let stage = {
                         let mut input_filter_allows =
@@ -1907,7 +1914,10 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 // plaintext is adjudicated under the tunnel's logical ingress
                 // zone instead of being written to the wgN TUN for the kernel
                 // to forward with no zone policy at all.
-                if !is_injected && owned_packet_frame.is_none() {
+                if !is_injected
+                    && owned_packet_frame.is_none()
+                    && batch_features.has_wg_or_tailscale()
+                {
                     let mut wg_buffered = false;
                     let (wg_meta, wg_frame, wg_filter_drop) = {
                         let mut input_filter_allows =
@@ -3240,11 +3250,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                 // SYN-cookie checks. #19975: SYN-cookie ACK deferral runs
                 // lazily inside `stage_lb_intercept` ONLY after a VIP match
                 // on an uncached non-SYN TCP ACK.
-                if worker_ctx
-                    .forwarding
-                    .lb
-                    .as_ref()
-                    .is_some_and(|lb| lb.has_vips())
+                if batch_features.has_lb_vips()
                     && !input_filter_denied_before_screens
                     && deferred_syn_cookie_challenge.is_none()
                     && !parsed_l3_info.is_any_frag
@@ -3346,6 +3352,7 @@ pub(super) fn poll_binding_process_descriptor_in_view(
                             qinq_logical_override,
                             stamped_routing_domain: Some(flow.forward_key.routing_domain),
                             batch_ha: Some(&batch_ha),
+                            batch_features: Some(batch_features),
                             policy_hit_coalescer: Some(&mut policy_hit_coalescer),
                             zone_traffic_coalescer: Some(&mut zone_traffic_coalescer),
                             parsed_l3_info,

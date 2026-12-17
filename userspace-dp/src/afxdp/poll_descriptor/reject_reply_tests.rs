@@ -18,6 +18,7 @@ fn tx_pipeline(max_pending_tx: usize, free_frames: usize) -> WorkerTxPipeline {
         in_flight_prepared_recycles: crate::afxdp::InFlightPreparedRecycles::default(),
         in_flight_untracked_tx: FastSet::default(),
         tx_pending_kick_descriptors: 0,
+        tx_kick_retry_needed: false,
         defer_tx_kick: false,
         deferred_tx_kick_pending: false,
     }

@@ -636,6 +636,39 @@ pub(in crate::afxdp) fn maybe_wake_tx_or_defer_fields(
     maybe_wake_tx_fields(live, xsk, timers, telemetry, tx_pipeline, true, now_ns);
 }
 
+/// Pure predicate for whether a zerocopy TX ring needs a `sendto()` wakeup.
+///
+/// Gating `needs_wakeup()` and `backlog_wake` on `tx_pending_kick_descriptors > 0`
+/// (with `TX_WAKE_MIN_INTERVAL_NS` as the zero-descriptor fallback) eliminates
+/// redundant zero-descriptor `sendto()` storms while mlx5's NAPI window holds
+/// `XDP_RING_NEED_WAKEUP` set. A prior retryable `sendto()` failure
+/// (`tx_kick_retry_needed` from `EAGAIN`/`EWOULDBLOCK`/`ENOBUFS`) bypasses the
+/// 50 us suppression so the next tick retries immediately whenever
+/// `outstanding_tx > 0`. `periodic_stall_wake` stays intact as the 500 us
+/// safety net when completions stall.
+#[inline]
+pub(in crate::afxdp) fn zerocopy_tx_wake_due(
+    needs_wakeup: bool,
+    tx_pending_kick_descriptors: u32,
+    tx_kick_retry_needed: bool,
+    outstanding_tx: u32,
+    last_tx_wake_ns: u64,
+    last_tx_completion_ns: u64,
+    now_ns: u64,
+) -> bool {
+    let retry_wake = tx_kick_retry_needed && outstanding_tx > 0;
+    let since_tx_wake = now_ns.saturating_sub(last_tx_wake_ns);
+    let needs_wakeup_due = needs_wakeup
+        && (tx_pending_kick_descriptors > 0 || since_tx_wake >= TX_WAKE_MIN_INTERVAL_NS);
+    let backlog_wake = tx_pending_kick_descriptors > 0
+        && outstanding_tx >= ZEROCOPY_TX_BACKLOG_WAKE_THRESHOLD
+        && since_tx_wake >= TX_WAKE_MIN_INTERVAL_NS;
+    let periodic_stall_wake = outstanding_tx > 0
+        && since_tx_wake >= TX_WAKE_MIN_INTERVAL_NS
+        && now_ns.saturating_sub(last_tx_completion_ns) >= ZEROCOPY_TX_STALL_WAKE_NS;
+    retry_wake || needs_wakeup_due || backlog_wake || periodic_stall_wake
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::afxdp) fn maybe_wake_tx_fields(
     live: &BindingLiveState,
@@ -647,21 +680,24 @@ pub(in crate::afxdp) fn maybe_wake_tx_fields(
     now_ns: u64,
 ) {
     let bind_mode = XskBindMode::from_u8(live.bind_mode.load(Ordering::Relaxed));
-    let backlog_wake = tx_pipeline.outstanding_tx >= ZEROCOPY_TX_BACKLOG_WAKE_THRESHOLD
-        && now_ns.saturating_sub(timers.last_tx_wake_ns) >= TX_WAKE_MIN_INTERVAL_NS;
-    let periodic_stall_wake = tx_pipeline.outstanding_tx > 0
-        && now_ns.saturating_sub(timers.last_tx_wake_ns) >= TX_WAKE_MIN_INTERVAL_NS
-        && now_ns.saturating_sub(timers.last_tx_completion_ns) >= ZEROCOPY_TX_STALL_WAKE_NS;
-    if !bind_mode.is_zerocopy()
-        || xsk.tx.needs_wakeup()
-        || force
-        || backlog_wake
-        || periodic_stall_wake
-    {
+    let should_wake = if force || !bind_mode.is_zerocopy() {
+        true
+    } else {
+        zerocopy_tx_wake_due(
+            xsk.tx.needs_wakeup(),
+            tx_pipeline.tx_pending_kick_descriptors,
+            tx_pipeline.tx_kick_retry_needed,
+            tx_pipeline.outstanding_tx,
+            timers.last_tx_wake_ns,
+            timers.last_tx_completion_ns,
+            now_ns,
+        )
+    };
+    if should_wake {
         // Use a direct sendto() syscall (not any wrapper) so we can
         // observe errno and feed the #825 kick-latency telemetry.
         let fd = xsk.tx.as_raw_fd();
-        execute_tx_kick_sendto_with_clock(
+        let succeeded = execute_tx_kick_sendto_with_clock(
             || {
                 let rc = unsafe {
                     libc::sendto(
@@ -689,13 +725,19 @@ pub(in crate::afxdp) fn maybe_wake_tx_fields(
             live,
             tx_pipeline,
         );
-        timers.last_tx_wake_ns = timers.last_tx_wake_ns.max(now_ns);
+        if succeeded {
+            timers.last_tx_wake_ns = timers.last_tx_wake_ns.max(now_ns);
+        }
     }
 }
 
 /// #20817: Execute a TX kick `sendto` while preserving its immediately
 /// captured errno across the post-kick `clock_gettime` timestamp read and
 /// latency recording. Parameterized for deterministic fault-injection tests.
+///
+/// Returns `true` iff `sendto` succeeded (`rc >= 0`). Sets
+/// `tx_pipeline.tx_kick_retry_needed` on retryable errors
+/// (`EAGAIN`/`EWOULDBLOCK`/`ENOBUFS`) and clears it on success.
 #[inline(always)]
 pub(in crate::afxdp) fn execute_tx_kick_sendto_with_clock<FSend, FClock>(
     mut do_sendto: FSend,
@@ -703,7 +745,8 @@ pub(in crate::afxdp) fn execute_tx_kick_sendto_with_clock<FSend, FClock>(
     telemetry: &mut crate::afxdp::worker::WorkerTelemetry,
     live: &BindingLiveState,
     tx_pipeline: &mut crate::afxdp::worker::WorkerTxPipeline,
-) where
+) -> bool
+where
     FSend: FnMut() -> (isize, i32),
     FClock: FnMut() -> u64,
 {
@@ -733,7 +776,14 @@ pub(in crate::afxdp) fn execute_tx_kick_sendto_with_clock<FSend, FClock>(
         record_kick_latency(&live.owner_profile_owner, delta_ns);
     }
     if rc < 0 {
+        tx_pipeline.tx_kick_retry_needed = sendto_errno == libc::EAGAIN
+            || sendto_errno == libc::EWOULDBLOCK
+            || sendto_errno == libc::ENOBUFS;
         record_tx_kick_sendto_errno(sendto_errno, telemetry, live, tx_pipeline);
+        false
+    } else {
+        tx_pipeline.tx_kick_retry_needed = false;
+        true
     }
 }
 
@@ -1298,70 +1348,6 @@ mod tests {
             binding.tx_pipeline.pending_fill_frames,
             VecDeque::from(vec![8192u64, 12288, 16384]),
             "only the free-slot prefix must be popped; remainder stays in FIFO order"
-        );
-    }
-
-    #[test]
-    fn zerocopy_maybe_wake_tx_backlog_threshold_and_rate_limit() {
-        let mut binding = BindingWorker::new_for_mirror_test(7, 1, 11, 0);
-        binding
-            .live
-            .bind_mode
-            .store(XskBindMode::ZeroCopy.as_u8(), Ordering::Relaxed);
-        // Silence expected EBADF stderr from test fd = -1.
-        binding.telemetry.dbg_sendto_err = 5;
-
-        let t0 = 20_000_000u64;
-        binding.timers.last_tx_wake_ns = t0;
-        binding.timers.last_tx_completion_ns = t0 + TX_WAKE_MIN_INTERVAL_NS;
-
-        // Just below threshold (255) with active completions & !needs_wakeup():
-        // stays suppressed even past TX_WAKE_MIN_INTERVAL_NS.
-        binding.tx_pipeline.outstanding_tx = ZEROCOPY_TX_BACKLOG_WAKE_THRESHOLD - 1;
-        let t_past_interval = t0 + TX_WAKE_MIN_INTERVAL_NS * 2;
-        maybe_wake_tx(&mut binding, false, t_past_interval);
-        assert_eq!(
-            binding.telemetry.dbg_sendto_calls, 0,
-            "outstanding_tx below ZEROCOPY_TX_BACKLOG_WAKE_THRESHOLD must stay suppressed"
-        );
-
-        // At threshold (256), still within TX_WAKE_MIN_INTERVAL_NS: rate-limited.
-        binding.tx_pipeline.outstanding_tx = ZEROCOPY_TX_BACKLOG_WAKE_THRESHOLD;
-        let t_too_soon = t0 + TX_WAKE_MIN_INTERVAL_NS - 1;
-        maybe_wake_tx(&mut binding, false, t_too_soon);
-        assert_eq!(
-            binding.telemetry.dbg_sendto_calls, 0,
-            "backlog wake must remain rate-limited within TX_WAKE_MIN_INTERVAL_NS"
-        );
-
-        // At threshold (256) and past TX_WAKE_MIN_INTERVAL_NS, even with recent
-        // completions (< ZEROCOPY_TX_STALL_WAKE_NS): fires sendto() once.
-        binding.timers.last_tx_completion_ns = t_past_interval - 1_000;
-        maybe_wake_tx(&mut binding, false, t_past_interval);
-        assert_eq!(
-            binding.telemetry.dbg_sendto_calls, 1,
-            "outstanding_tx >= ZEROCOPY_TX_BACKLOG_WAKE_THRESHOLD past interval must kick"
-        );
-        assert_eq!(binding.timers.last_tx_wake_ns, t_past_interval);
-
-        // Immediately after firing, even a larger backlog stays rate-limited
-        // until TX_WAKE_MIN_INTERVAL_NS elapses again.
-        binding.tx_pipeline.outstanding_tx = ZEROCOPY_TX_BACKLOG_WAKE_THRESHOLD * 4;
-        let t_still_limited = t_past_interval + TX_WAKE_MIN_INTERVAL_NS - 1;
-        binding.timers.last_tx_completion_ns = t_still_limited;
-        maybe_wake_tx(&mut binding, false, t_still_limited);
-        assert_eq!(
-            binding.telemetry.dbg_sendto_calls, 1,
-            "backlog wake must stay rate-limited after firing"
-        );
-
-        // Once TX_WAKE_MIN_INTERVAL_NS elapses again, fires a second kick.
-        let t_next_kick = t_past_interval + TX_WAKE_MIN_INTERVAL_NS;
-        binding.timers.last_tx_completion_ns = t_next_kick;
-        maybe_wake_tx(&mut binding, false, t_next_kick);
-        assert_eq!(
-            binding.telemetry.dbg_sendto_calls, 2,
-            "backlog wake must fire again after TX_WAKE_MIN_INTERVAL_NS"
         );
     }
 

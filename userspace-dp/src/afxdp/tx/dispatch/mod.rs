@@ -3329,9 +3329,11 @@ fn nat64_v6_egress_mtu_with_dynamic(
 }
 
 mod cache_hit_gate;
-pub(in crate::afxdp) use cache_hit_gate::flow_cache_hit_requires_pending_forward_with_hints;
+pub(in crate::afxdp) use cache_hit_gate::flow_cache_hit_requires_pending_forward_with_features;
 #[cfg(test)]
-pub(in crate::afxdp) use cache_hit_gate::flow_cache_hit_requires_pending_forward;
+pub(in crate::afxdp) use cache_hit_gate::{
+    flow_cache_hit_requires_pending_forward, flow_cache_hit_requires_pending_forward_with_hints,
+};
 
 #[inline(always)]
 fn forwarded_tcp_may_need_segmentation(

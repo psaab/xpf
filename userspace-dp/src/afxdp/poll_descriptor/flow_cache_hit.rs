@@ -183,6 +183,7 @@ pub(super) struct FlowCacheHitHints<'a> {
     pub(super) qinq_logical_override: Option<i32>,
     pub(super) stamped_routing_domain: Option<u32>,
     pub(super) batch_ha: Option<&'a super::BatchHaTable<'a>>,
+    pub(super) batch_features: Option<super::BatchFeatureFlags>,
     pub(super) policy_hit_coalescer: Option<&'a mut crate::policy::PolicyHitCoalescer>,
     pub(super) zone_traffic_coalescer:
         Option<&'a mut crate::afxdp::zone_counters::BatchZoneTrafficCoalescer>,
@@ -1137,17 +1138,21 @@ pub(super) fn stage_flow_cache_hit(
             // #20932: route established-flow TX through LAG/LACP member hashing
             // and distributing gate, bypassing stale `target_binding_index` when
             // bonds are active so failover/non-distributing members take effect
-            // immediately. Zero overhead when `!has_bonds()`.
-            let has_bonds = worker_ctx
-                .forwarding
-                .pktio
-                .as_ref()
-                .is_some_and(|p| p.has_bonds());
-            let target_ifindex = crate::afxdp::bond_stage::resolve_bond_tx_ifindex(
-                worker_ctx.forwarding,
-                raw_target_ifindex,
-                packet_frame,
-            );
+            // immediately. Hoisted via `BatchFeatureFlags`: zero atomic loads per
+            // packet when `!has_bonds()`.
+            let batch_features = hints
+                .batch_features
+                .unwrap_or_else(|| super::BatchFeatureFlags::from_forwarding(worker_ctx.forwarding));
+            let has_bonds = batch_features.has_bonds();
+            let target_ifindex = if has_bonds {
+                crate::afxdp::bond_stage::resolve_bond_tx_ifindex(
+                    worker_ctx.forwarding,
+                    raw_target_ifindex,
+                    packet_frame,
+                )
+            } else {
+                raw_target_ifindex
+            };
             if has_bonds && target_ifindex <= 0 {
                 scratch.scratch_recycle.push(desc.addr);
                 return FlowCacheOutcome::Consumed;
@@ -1210,7 +1215,7 @@ pub(super) fn stage_flow_cache_hit(
                 crate::afxdp::tx::forwarded_egress_mtu(&cached_decision, worker_ctx.forwarding)
             });
             let requires_pending_forward =
-                crate::afxdp::tx::flow_cache_hit_requires_pending_forward_with_hints(
+                crate::afxdp::tx::flow_cache_hit_requires_pending_forward_with_features(
                     packet_frame,
                     meta,
                     &cached_decision,
@@ -1221,6 +1226,7 @@ pub(super) fn stage_flow_cache_hit(
                         .valid
                         .then_some(hints.parsed_l3_info.ip_declared_len),
                     Some((flow.forward_key.dst_ip, flow.forward_key.routing_domain)),
+                    batch_features,
                 );
             if inline_target.is_some() && owned_packet_frame.is_none() && !requires_pending_forward
             {
@@ -1382,8 +1388,12 @@ pub(super) fn stage_flow_cache_hit(
             // with unchanged ingress ifindex, VLAN, MAC, refresh window, and
             // shard_mac_epoch (#18533). For stacked QinQ units (#19728), key
             // memo, on-link validation, and insertion on the synthetic unit.
+            let has_qinq_egress = hints.batch_features.map_or_else(
+                || !worker_ctx.forwarding.parity.qinq_egress.is_empty(),
+                super::BatchFeatureFlags::has_qinq_egress,
+            );
             let qinq_override = hints.qinq_logical_override.or_else(|| {
-                if !worker_ctx.forwarding.parity.qinq_egress.is_empty() {
+                if has_qinq_egress {
                     hints
                         .logical_ingress_ifindex
                         .filter(|&ifx| worker_ctx.forwarding.parity.qinq_egress_tag(ifx).is_some())

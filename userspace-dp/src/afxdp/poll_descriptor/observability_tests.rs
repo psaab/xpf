@@ -271,7 +271,7 @@ fn live_trace_records_policy_id_and_egress_zone_on_cold_and_cached_hits_19682() 
     .expect("start cached");
     trace_flow_cache_hit_cold(
         &obs,
-        b_cached,
+        Box::new(b_cached),
         &cache,
         10,
         &sessions,
@@ -500,7 +500,7 @@ fn flow_cache_trace_reports_ttl_expiry_policer_drop_and_unknown_truthfully_19685
         .expect("start trace");
         trace_flow_cache_hit_cold(
             &obs,
-            b,
+            Box::new(b),
             &cache,
             10,
             &sessions,
@@ -885,4 +885,22 @@ fn flow_cache_hit_attributes_lookup_filter_and_rewrite_separately_19689() {
     assert_eq!(flt.packets, 1);
     assert_eq!(rw.calls, 1, "inline rewrite must be charged to Rewrite");
     assert_eq!(rw.packets, 1);
+}
+
+#[test]
+fn poll_batch_obs_and_boxed_trace_builder_stack_footprint_pinned() {
+    // Option<Box<PacketTraceBuilder>> must stay niche-optimized to a single
+    // pointer width (8 bytes on 64-bit) instead of 696 bytes on stack.
+    assert_eq!(
+        core::mem::size_of::<Option<Box<PacketTraceBuilder>>>(),
+        core::mem::size_of::<usize>(),
+        "Option<Box<PacketTraceBuilder>> must be a single pointer on stack"
+    );
+    // PollBatchObs boxes BatchStageAccumulator only when armed so the
+    // per-RX-batch stack state stays <= 32 bytes (down from 232 bytes).
+    assert!(
+        core::mem::size_of::<PollBatchObs<'_>>() <= 32,
+        "PollBatchObs<'_> size {} exceeds 32-byte stack budget",
+        core::mem::size_of::<PollBatchObs<'_>>()
+    );
 }

@@ -1599,9 +1599,10 @@ type SessionSync struct {
 	// consumed by whichever of the sweep loop (syncSweep) or the next reconnect
 	// (handleNewConnection) runs first.
 	forceResync       atomic.Bool
-	lastNewCounter    uint64
-	lastClosedCounter uint64
-	lastSweepEmpty    bool
+	lastNewCounter             uint64
+	lastClosedCounter          uint64
+	lastSweepEmpty             bool
+	primaryPromotionSweepReset atomic.Bool
 	// testSweepNow overrides the monotonic-seconds reading the sweep
 	// watermarks against (nil = live clock). Test-only; production never
 	// sets it. Per-instance (not a package hook) so parallel tests cannot

@@ -38,15 +38,22 @@ pub(super) enum FlowCacheTraceOutcome {
 /// Borrowed per-RX-batch observability state.
 ///
 /// When `obs` is `None` or `mask == 0`, every method collapses to a single
-/// predicted-not-taken branch with zero `Arc` refcount traffic and zero
-/// stack-accumulator initialization.
+/// predicted-not-taken branch with zero `Arc` refcount traffic, zero heap
+/// allocations, and <= 32 bytes on the poll-loop stack (`BatchStageAccumulator`
+/// is boxed inside `#[cold] begin_profile_batch_cold` only when profiling is
+/// armed).
 pub(in crate::afxdp) struct PollBatchObs<'a> {
     obs: Option<&'a ObservabilityHub>,
-    mask: u8,
-    prof: Option<BatchStageAccumulator>,
-    worker_id: u32,
+    prof: Option<Box<BatchStageAccumulator>>,
     now_ns: u64,
+    worker_id: u32,
+    mask: u8,
 }
+
+const _: () = assert!(
+    core::mem::size_of::<Option<Box<PacketTraceBuilder>>>() == core::mem::size_of::<usize>()
+);
+const _: () = assert!(core::mem::size_of::<PollBatchObs<'_>>() <= 32);
 
 impl<'a> PollBatchObs<'a> {
     #[inline]
@@ -64,16 +71,16 @@ impl<'a> PollBatchObs<'a> {
         };
         Self {
             obs,
-            mask,
             prof,
-            worker_id,
             now_ns,
+            worker_id,
+            mask,
         }
     }
 
     #[inline]
     pub(super) fn start_stage(&self) -> u64 {
-        match self.prof.as_ref() {
+        match self.prof.as_deref() {
             Some(p) => p.start_span(),
             None => 0,
         }
@@ -81,14 +88,14 @@ impl<'a> PollBatchObs<'a> {
 
     #[inline]
     pub(super) fn end_stage(&mut self, stage: ProfileStage, start_tick: u64, packets: u64) {
-        if let Some(p) = self.prof.as_mut() {
+        if let Some(p) = self.prof.as_deref_mut() {
             p.end_span(stage, start_tick, packets);
         }
     }
 
     #[inline]
     pub(super) fn profile_acc_mut(&mut self) -> Option<&mut BatchStageAccumulator> {
-        self.prof.as_mut()
+        self.prof.as_deref_mut()
     }
 
     #[inline]
@@ -179,7 +186,7 @@ impl<'a> PollBatchObs<'a> {
         ingress_zone_override: Option<u32>,
         flow: Option<&SessionFlow>,
         was_decapped: bool,
-    ) -> Option<PacketTraceBuilder> {
+    ) -> Option<Box<PacketTraceBuilder>> {
         if (self.mask & OBS_BIT_TRACE) == 0 {
             return None;
         }
@@ -200,56 +207,40 @@ impl<'a> PollBatchObs<'a> {
     }
 
     #[inline]
-    pub(super) fn trace_screen_drop(&self, pkt_trace: &mut Option<PacketTraceBuilder>) {
-        if let (Some(mut t), Some(obs)) = (pkt_trace.take(), self.obs) {
-            t.record_screen(false, 1);
-            t.record_drop(TraceDropReason::ScreenDrop);
-            obs.commit_trace(t, self.now_ns);
+    pub(super) fn trace_screen_drop(&self, pkt_trace: &mut Option<Box<PacketTraceBuilder>>) {
+        if let (Some(t), Some(obs)) = (pkt_trace.take(), self.obs) {
+            trace_screen_drop_cold(obs, t, self.now_ns);
         }
     }
 
     #[inline]
-    pub(super) fn trace_screen_pass(pkt_trace: &mut Option<PacketTraceBuilder>) {
-        if let Some(t) = pkt_trace.as_mut() {
-            t.record_screen(true, 0);
+    pub(super) fn trace_screen_pass(pkt_trace: &mut Option<Box<PacketTraceBuilder>>) {
+        if let Some(t) = pkt_trace.as_deref_mut() {
+            trace_screen_pass_cold(t);
         }
     }
 
     #[inline]
-    pub(super) fn trace_input_filter_pass(pkt_trace: &mut Option<PacketTraceBuilder>) {
-        if let Some(t) = pkt_trace.as_mut() {
-            t.record_input_filter(TraceStageOutcome::Permit, 0, 0);
+    pub(super) fn trace_input_filter_pass(pkt_trace: &mut Option<Box<PacketTraceBuilder>>) {
+        if let Some(t) = pkt_trace.as_deref_mut() {
+            trace_input_filter_pass_cold(t);
         }
     }
 
     #[inline]
     pub(super) fn trace_input_filter_drop(
         &self,
-        pkt_trace: &mut Option<PacketTraceBuilder>,
+        pkt_trace: &mut Option<Box<PacketTraceBuilder>>,
         action: crate::filter::FilterAction,
         session_hit_id: Option<u64>,
     ) {
-        if let (Some(mut t), Some(obs)) = (pkt_trace.take(), self.obs) {
-            if let Some(sid) = session_hit_id {
-                t.record_session(true, sid, false);
-            }
-            let (outcome, reason) = match action {
-                crate::filter::FilterAction::Reject(_) => (
-                    TraceStageOutcome::Reject,
-                    TraceDropReason::InputFilterReject,
-                ),
-                crate::filter::FilterAction::Discard | crate::filter::FilterAction::Accept => {
-                    (TraceStageOutcome::Deny, TraceDropReason::InputFilterDiscard)
-                }
-            };
-            t.record_input_filter(outcome, 0, 0);
-            t.record_drop(reason);
-            obs.commit_trace(t, self.now_ns);
+        if let (Some(t), Some(obs)) = (pkt_trace.take(), self.obs) {
+            trace_input_filter_drop_cold(obs, t, action, session_hit_id, self.now_ns);
         }
     }
 
     #[inline]
-    pub(super) fn trace_martian_drop(&self, pkt_trace: &mut Option<PacketTraceBuilder>) {
+    pub(super) fn trace_martian_drop(&self, pkt_trace: &mut Option<Box<PacketTraceBuilder>>) {
         self.trace_drop(pkt_trace, TraceDropReason::MartianDrop);
     }
 
@@ -259,12 +250,11 @@ impl<'a> PollBatchObs<'a> {
     #[inline]
     pub(super) fn trace_drop(
         &self,
-        pkt_trace: &mut Option<PacketTraceBuilder>,
+        pkt_trace: &mut Option<Box<PacketTraceBuilder>>,
         reason: TraceDropReason,
     ) {
-        if let (Some(mut t), Some(obs)) = (pkt_trace.take(), self.obs) {
-            t.record_drop(reason);
-            obs.commit_trace(t, self.now_ns);
+        if let (Some(t), Some(obs)) = (pkt_trace.take(), self.obs) {
+            trace_drop_cold(obs, t, reason, self.now_ns);
         }
     }
 
@@ -272,7 +262,7 @@ impl<'a> PollBatchObs<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn trace_flow_cache_hit(
         &self,
-        pkt_trace: &mut Option<PacketTraceBuilder>,
+        pkt_trace: &mut Option<Box<PacketTraceBuilder>>,
         flow_cache: &FlowCache,
         physical_ingress_ifindex: i32,
         sessions: &SessionTable,
@@ -298,7 +288,7 @@ impl<'a> PollBatchObs<'a> {
     #[inline]
     pub(super) fn trace_decision(
         &self,
-        pkt_trace: &mut Option<PacketTraceBuilder>,
+        pkt_trace: &mut Option<Box<PacketTraceBuilder>>,
         decision: &SessionDecision,
         flow: Option<&SessionFlow>,
         sessions: &SessionTable,
@@ -322,7 +312,7 @@ impl<'a> PollBatchObs<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn trace_decision_with_cos(
         &self,
-        pkt_trace: &mut Option<PacketTraceBuilder>,
+        pkt_trace: &mut Option<Box<PacketTraceBuilder>>,
         decision: &SessionDecision,
         flow: Option<&SessionFlow>,
         sessions: &SessionTable,
@@ -353,7 +343,7 @@ impl<'a> PollBatchObs<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn trace_decision_drop(
         &self,
-        pkt_trace: &mut Option<PacketTraceBuilder>,
+        pkt_trace: &mut Option<Box<PacketTraceBuilder>>,
         decision: &SessionDecision,
         flow: Option<&SessionFlow>,
         sessions: &SessionTable,
@@ -384,7 +374,7 @@ impl<'a> PollBatchObs<'a> {
     #[inline]
     pub(super) fn trace_decision_slow_path_buffered(
         &self,
-        pkt_trace: &mut Option<PacketTraceBuilder>,
+        pkt_trace: &mut Option<Box<PacketTraceBuilder>>,
         decision: &SessionDecision,
         flow: Option<&SessionFlow>,
         sessions: &SessionTable,
@@ -411,23 +401,35 @@ impl<'a> PollBatchObs<'a> {
     #[inline]
     pub(super) fn finish(self) {
         if let (Some(prof), Some(obs)) = (self.prof, self.obs) {
-            obs.flush_profile_batch(prof, self.worker_id);
+            finish_profile_batch_cold(obs, prof, self.worker_id);
         }
     }
 }
 
+#[cold]
 #[inline(never)]
 fn begin_profile_batch_cold(
     obs: Option<&ObservabilityHub>,
     batch_seq: &mut u64,
     now_ns: u64,
-) -> Option<BatchStageAccumulator> {
+) -> Option<Box<BatchStageAccumulator>> {
     let obs = obs?;
     let seq = *batch_seq;
     *batch_seq = seq.wrapping_add(1);
-    obs.maybe_begin_profile_batch(seq, now_ns)
+    obs.maybe_begin_profile_batch(seq, now_ns).map(Box::new)
 }
 
+#[cold]
+#[inline(never)]
+fn finish_profile_batch_cold(
+    obs: &ObservabilityHub,
+    prof: Box<BatchStageAccumulator>,
+    worker_id: u32,
+) {
+    obs.flush_profile_batch(*prof, worker_id);
+}
+
+#[cold]
 #[inline(never)]
 fn capture_rx_cold(
     obs: &ObservabilityHub,
@@ -448,6 +450,7 @@ fn capture_rx_cold(
     );
 }
 
+#[cold]
 #[inline(never)]
 fn capture_tunnel_in_cold(
     obs: &ObservabilityHub,
@@ -472,6 +475,7 @@ fn capture_tunnel_in_cold(
     }
 }
 
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn start_trace_cold(
@@ -486,7 +490,7 @@ fn start_trace_cold(
     ingress_zone_override: Option<u32>,
     flow: Option<&SessionFlow>,
     was_decapped: bool,
-) -> Option<PacketTraceBuilder> {
+) -> Option<Box<PacketTraceBuilder>> {
     PacketTraceBuilder::start_from_flow(
         obs,
         now_ns,
@@ -500,13 +504,73 @@ fn start_trace_cold(
         flow,
         was_decapped,
     )
+    .map(Box::new)
 }
 
+#[cold]
+#[inline(never)]
+fn trace_screen_drop_cold(obs: &ObservabilityHub, mut t: Box<PacketTraceBuilder>, now_ns: u64) {
+    t.record_screen(false, 1);
+    t.record_drop(TraceDropReason::ScreenDrop);
+    obs.commit_trace(*t, now_ns);
+}
+
+#[cold]
+#[inline(never)]
+fn trace_screen_pass_cold(t: &mut PacketTraceBuilder) {
+    t.record_screen(true, 0);
+}
+
+#[cold]
+#[inline(never)]
+fn trace_input_filter_pass_cold(t: &mut PacketTraceBuilder) {
+    t.record_input_filter(TraceStageOutcome::Permit, 0, 0);
+}
+
+#[cold]
+#[inline(never)]
+fn trace_input_filter_drop_cold(
+    obs: &ObservabilityHub,
+    mut t: Box<PacketTraceBuilder>,
+    action: crate::filter::FilterAction,
+    session_hit_id: Option<u64>,
+    now_ns: u64,
+) {
+    if let Some(sid) = session_hit_id {
+        t.record_session(true, sid, false);
+    }
+    let (outcome, reason) = match action {
+        crate::filter::FilterAction::Reject(_) => (
+            TraceStageOutcome::Reject,
+            TraceDropReason::InputFilterReject,
+        ),
+        crate::filter::FilterAction::Discard | crate::filter::FilterAction::Accept => {
+            (TraceStageOutcome::Deny, TraceDropReason::InputFilterDiscard)
+        }
+    };
+    t.record_input_filter(outcome, 0, 0);
+    t.record_drop(reason);
+    obs.commit_trace(*t, now_ns);
+}
+
+#[cold]
+#[inline(never)]
+fn trace_drop_cold(
+    obs: &ObservabilityHub,
+    mut t: Box<PacketTraceBuilder>,
+    reason: TraceDropReason,
+    now_ns: u64,
+) {
+    t.record_drop(reason);
+    obs.commit_trace(*t, now_ns);
+}
+
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn trace_flow_cache_hit_cold(
     obs: &ObservabilityHub,
-    mut t: PacketTraceBuilder,
+    mut t: Box<PacketTraceBuilder>,
     flow_cache: &FlowCache,
     physical_ingress_ifindex: i32,
     sessions: &SessionTable,
@@ -592,7 +656,7 @@ fn trace_flow_cache_hit_cold(
             // Never silently manufacture Forward when outcome/entry is unknown (#19685).
         }
     }
-    obs.commit_trace(t, now_ns);
+    obs.commit_trace(*t, now_ns);
 }
 
 #[cfg(test)]
@@ -608,15 +672,26 @@ fn trace_decision_cold(
     now_ns: u64,
 ) {
     trace_decision_cold_inner(
-        obs, t, decision, flow, sessions, session_hit, policy_trace, 0, None, false, now_ns,
+        obs,
+        Box::new(t),
+        decision,
+        flow,
+        sessions,
+        session_hit,
+        policy_trace,
+        0,
+        None,
+        false,
+        now_ns,
     );
 }
 
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn trace_decision_cold_inner(
     obs: &ObservabilityHub,
-    mut t: PacketTraceBuilder,
+    mut t: Box<PacketTraceBuilder>,
     decision: &SessionDecision,
     flow: Option<&SessionFlow>,
     sessions: &SessionTable,
@@ -640,7 +715,7 @@ fn trace_decision_cold_inner(
                 );
             }
             t.record_drop(reason);
-            obs.commit_trace(t, now_ns);
+            obs.commit_trace(*t, now_ns);
         }
         return;
     };
@@ -699,7 +774,7 @@ fn trace_decision_cold_inner(
             cos_queue,
         );
     }
-    obs.commit_trace(t, now_ns);
+    obs.commit_trace(*t, now_ns);
 }
 
 #[cfg(test)]

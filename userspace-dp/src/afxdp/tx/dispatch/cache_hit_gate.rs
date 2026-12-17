@@ -14,49 +14,66 @@ use super::{
     forwarded_egress_mtu_decision, frame_l3_offset,
 };
 
+use crate::afxdp::poll_descriptor::BatchFeatureFlags;
+
 /// Shared encapsulation check forcing a flow-cache hit onto the pending-forward
-/// dispatcher (#20429).
+/// dispatcher (#20429), gated by the per-batch [`BatchFeatureFlags`] bitmask so
+/// plain L3 forwarding collapses all four encapsulation/detour checks into a
+/// single register bit-test with zero atomic loads.
 #[inline(always)]
-pub(in crate::afxdp) fn flow_cache_hit_encap_requires_pending_forward(
+pub(in crate::afxdp) fn flow_cache_hit_encap_requires_pending_forward_with_features(
     decision: &SessionDecision,
     forwarding: &ForwardingState,
     mpls_dst: Option<(std::net::IpAddr, u32)>,
+    features: BatchFeatureFlags,
 ) -> bool {
-    if forwarding
-        .tailscale
-        .matches_egress_ifindex_in(forwarding, decision.resolution.egress_ifindex)
-        || forwarding
+    if !features.has_any_encap_detour() {
+        return false;
+    }
+    if features.has_tailscale()
+        && forwarding
+            .tailscale
+            .matches_egress_ifindex_in(forwarding, decision.resolution.egress_ifindex)
+    {
+        return true;
+    }
+    if features.has_qinq_egress()
+        && forwarding
             .parity
             .qinq_egress_tag(decision.resolution.egress_ifindex)
             .is_some()
-        || forwarding
+    {
+        return true;
+    }
+    if features.has_loopback_peers()
+        && forwarding
             .parity
             .loopback_peer(decision.resolution.egress_ifindex)
             .is_some()
     {
         return true;
     }
-    if forwarding.has_mpls {
-        if let Some((dst_ip, routing_domain)) = mpls_dst {
-            if crate::afxdp::mpls_stage::decision_has_mpls_imposition(
-                decision,
-                dst_ip,
-                routing_domain,
-                forwarding,
-            ) {
-                return true;
-            }
-        }
+    if features.has_mpls()
+        && let Some((dst_ip, routing_domain)) = mpls_dst
+        && crate::afxdp::mpls_stage::decision_has_mpls_imposition(
+            decision,
+            dst_ip,
+            routing_domain,
+            forwarding,
+        )
+    {
+        return true;
     }
     false
 }
 
 /// Live-path decision for whether a flow-cache hit must detour to
-/// `enqueue_pending_forwards` (#20429). Preserves the hot path's memoized
-/// `egress_mtu` and pre-parsed `parsed_l3_ip_len` shortcut while sharing every
-/// encapsulation guard with `flow_cache_hit_requires_pending_forward`.
+/// `enqueue_pending_forwards` (#20429), using batch-hoisted
+/// [`BatchFeatureFlags`] to eliminate per-packet atomic loads and collapse
+/// encapsulation checks on the established-flow fast path.
 #[inline(always)]
-pub(in crate::afxdp) fn flow_cache_hit_requires_pending_forward_with_hints(
+#[allow(clippy::too_many_arguments)]
+pub(in crate::afxdp) fn flow_cache_hit_requires_pending_forward_with_features(
     frame: &[u8],
     meta: impl Into<ForwardPacketMeta>,
     decision: &SessionDecision,
@@ -64,8 +81,11 @@ pub(in crate::afxdp) fn flow_cache_hit_requires_pending_forward_with_hints(
     egress_mtu: usize,
     parsed_l3_ip_len: Option<u16>,
     mpls_dst: Option<(std::net::IpAddr, u32)>,
+    features: BatchFeatureFlags,
 ) -> bool {
-    if flow_cache_hit_encap_requires_pending_forward(decision, forwarding, mpls_dst) {
+    if flow_cache_hit_encap_requires_pending_forward_with_features(
+        decision, forwarding, mpls_dst, features,
+    ) {
         return true;
     }
     if let Some(ip_declared_len) = parsed_l3_ip_len {
@@ -80,6 +100,31 @@ pub(in crate::afxdp) fn flow_cache_hit_requires_pending_forward_with_hints(
         }
     }
     flow_cache_hit_requires_pending_forward_with_mtu(frame, meta, decision, egress_mtu)
+}
+
+/// Test-facing wrapper that derives [`BatchFeatureFlags`] directly from
+/// `forwarding` while sharing the exact live-path gate above (#20429).
+#[cfg(test)]
+#[inline(always)]
+pub(in crate::afxdp) fn flow_cache_hit_requires_pending_forward_with_hints(
+    frame: &[u8],
+    meta: impl Into<ForwardPacketMeta>,
+    decision: &SessionDecision,
+    forwarding: &ForwardingState,
+    egress_mtu: usize,
+    parsed_l3_ip_len: Option<u16>,
+    mpls_dst: Option<(std::net::IpAddr, u32)>,
+) -> bool {
+    flow_cache_hit_requires_pending_forward_with_features(
+        frame,
+        meta,
+        decision,
+        forwarding,
+        egress_mtu,
+        parsed_l3_ip_len,
+        mpls_dst,
+        BatchFeatureFlags::from_forwarding(forwarding),
+    )
 }
 
 /// Whether a cache hit can skip the pending-forward dispatcher.

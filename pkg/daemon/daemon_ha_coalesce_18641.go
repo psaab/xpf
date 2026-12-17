@@ -293,6 +293,9 @@ func (d *Daemon) handleClusterPromotionBatch(ctx context.Context, events []clust
 		// #18621, #20344: match handleClusterEvent's RG-transition immediate
 		// RETH-neighbor push contract once per coalesced promotion batch.
 		d.nudgeRethNeighborSyncImmediate()
+		if ss := d.getSessionSync(); ss != nil {
+			ss.NotifyPrimaryPromotion()
+		}
 		d.scheduleFRRHAReconcile("cluster-state")
 		d.scheduleConnectedRGRepublish("cluster-state")
 		d.scheduleIPMonGating("cluster-state")

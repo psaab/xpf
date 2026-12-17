@@ -548,6 +548,7 @@ fn tx_pipeline() -> WorkerTxPipeline {
         in_flight_prepared_recycles: crate::afxdp::InFlightPreparedRecycles::default(),
         in_flight_untracked_tx: FastSet::default(),
         tx_pending_kick_descriptors: 0,
+        tx_kick_retry_needed: false,
         defer_tx_kick: false,
         deferred_tx_kick_pending: false,
     }
@@ -591,6 +592,7 @@ fn scratch() -> WorkerScratch {
         scratch_rst_trigger_keeps: Vec::new(),
         scratch_filter_revoked_keys: Vec::new(),
         pmech_injected_replay_addrs: Vec::new(),
+        scratch_loopback_descs: Vec::new(),
         gre_seq_by_egress_ifindex: None,
     }
 }

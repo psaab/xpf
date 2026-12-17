@@ -149,6 +149,11 @@ pub(in crate::afxdp) struct WorkerScratch {
     /// keeping that capacity.
     pub(crate) scratch_filter_revoked_keys: Vec<SessionKey>,
     pub(crate) pmech_injected_replay_addrs: Vec<u64>,
+    /// Reusable staging buffer for drained virtual loopback (`lt-*`) descriptors,
+    /// replacing the 3,600-byte per-batch `SmallVec` stack allocation in
+    /// `poll_binding_process_descriptor_in_view`. Stays zero-capacity (zero heap
+    /// allocation) whenever no `lt-*` reinject traffic runs.
+    pub(in crate::afxdp) scratch_loopback_descs: Vec<(XdpDesc, UserspaceDpMeta)>,
     /// #20099: cached `logical_ifindex -> Arc<GreSequenceState>` index mirrored
     /// from `ForwardingState.parity.gre_seq_by_egress_ifindex` on config change
     /// (`None` when no sequence-numbered GRE tunnel is configured).
@@ -197,6 +202,7 @@ impl WorkerScratch {
                 RX_BATCH_SIZE as usize * Self::REVOKED_KEYS_PER_DESCRIPTOR,
             ),
             pmech_injected_replay_addrs: Vec::new(),
+            scratch_loopback_descs: Vec::new(),
             gre_seq_by_egress_ifindex: None,
         }
     }

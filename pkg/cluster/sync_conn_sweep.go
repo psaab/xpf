@@ -319,9 +319,30 @@ func (s *SessionSync) SetReceiverSessionTimeoutProfile(profile ReceiverSessionTi
 	s.wakeSyncSweepForInterval(initialPrimaryLivenessScanIntervalSeconds)
 }
 
+// NotifyPrimaryPromotion resets the adaptive primary-liveness scan interval
+// from its 60s steady-state cap back to 1s, marks the next syncSweep to clear
+// any standby lastSweepEmpty latch, and wakes StartSyncSweep so a newly
+// promoted primary refreshes promoted short-timeout sessions promptly instead
+// of sleeping up to 60s after failover.
+func (s *SessionSync) NotifyPrimaryPromotion() {
+	if s == nil {
+		return
+	}
+	s.primaryLivenessScanIntervalMu.Lock()
+	s.primaryLivenessScanIntervalSeconds.Store(initialPrimaryLivenessScanIntervalSeconds)
+	if pending := s.pendingPrimaryLivenessScanIntervalSeconds; pending == 0 ||
+		initialPrimaryLivenessScanIntervalSeconds < pending {
+		s.pendingPrimaryLivenessScanIntervalSeconds = initialPrimaryLivenessScanIntervalSeconds
+	}
+	s.pendingPrimaryLivenessScanGeneration++
+	s.primaryLivenessScanIntervalMu.Unlock()
+	s.primaryPromotionSweepReset.Store(true)
+	s.wakeSyncSweepForInterval(initialPrimaryLivenessScanIntervalSeconds)
+}
+
 const (
 	initialPrimaryLivenessScanIntervalSeconds = uint64(1)
-	maxPrimaryLivenessScanIntervalSeconds     = uint64(10)
+	maxPrimaryLivenessScanIntervalSeconds     = uint64(60)
 	maxPrimaryLivenessIntervalSeconds         = uint64(60 * 60)
 	primaryLivenessOSPFProtocol               = uint8(89)
 )
@@ -653,6 +674,9 @@ func (s *SessionSync) syncSweep() int {
 		s.redriveAgedBulk()
 	}
 	now := s.sweepNow()
+	if s.primaryPromotionSweepReset.Swap(false) {
+		s.lastSweepEmpty = false
+	}
 
 	livenessThreshold := s.lastPrimaryLivenessSweepTime
 	livenessCapable := s.PrimaryLivenessCapable()
