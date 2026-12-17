@@ -1105,3 +1105,126 @@ fn l2_static_mac_replacement_in_full_shard_retries_after_sweep_19659() {
         "overflowing a shard full of active statics must increment learn_full"
     );
 }
+
+#[test]
+fn l2_reconcile_uses_indexed_membership_and_single_limits_publication_20785() {
+    use super::build::build_l2_state;
+    use crate::protocol::{BridgeDomainSnapshot, BridgeMemberSnapshot, ConfigSnapshot};
+
+    let mut snap = ConfigSnapshot::default();
+    for i in 0..256usize {
+        snap.bridge_domains.push(BridgeDomainSnapshot {
+            name: format!("bd-{i:03}"),
+            vlan_ids: vec![(i + 1) as i32],
+            mac_table_size: 8192,
+            mac_aging_seconds: 300,
+            members: vec![BridgeMemberSnapshot {
+                name: format!("ge-0/0/1.{}", i + 1),
+                ifindex: 1000 + i as i32,
+                bind_ifindex: 10,
+                vlan_id: (i + 1) as i32,
+                mtu: 1500,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+    }
+
+    let runtime = SharedL2Runtime::new();
+    let state = build_l2_state(&snap, &runtime);
+    runtime.fib.reset_reconcile_counters_for_test();
+    runtime.reconcile_state(&state, 1_000);
+
+    // Adding all 256 new domains from empty must publish AT MOST ONE replacement
+    // limits map (never 256 successive clones).
+    assert_eq!(
+        runtime.fib.limits_map_publications_for_test(),
+        1,
+        "256 newly added bridge domains must publish one batched limits map (#20785)"
+    );
+
+    // Populate 4,096 dynamic FDB entries concentrated in the LAST domain plus
+    // 16 entries in the first domain (which we will later remove).
+    let last_bd = state.domains[255].bd_id;
+    let first_bd = state.domains[0].bd_id;
+    let ep = L2Endpoint::LocalPort {
+        ifindex: 1255,
+        bind_ifindex: 10,
+        vlan_id: 256,
+        redundancy_group: 0,
+        split_horizon_group: 0,
+    };
+    let mut learned_last = 0usize;
+    for k in 0..4096u32 {
+        let mac = [
+            0x02,
+            0xaa,
+            ((k >> 16) & 0xff) as u8,
+            ((k >> 8) & 0xff) as u8,
+            (k & 0xff) as u8,
+            0x01,
+        ];
+        if matches!(
+            runtime.fib.learn(last_bd, mac, ep, 2_000),
+            fib::L2LearnOutcome::Learned
+                | fib::L2LearnOutcome::Refreshed
+                | fib::L2LearnOutcome::Moved { .. }
+        ) {
+            learned_last += 1;
+        }
+    }
+    assert_eq!(learned_last, 4096);
+    for k in 0..16u32 {
+        let mac = [0x02, 0xbb, 0, 0, k as u8, 0x02];
+        let _ = runtime.fib.learn(first_bd, mac, ep, 2_000);
+    }
+    assert_eq!(runtime.fib.len(), 4096 + 16);
+
+    // Steady-state reconcile with all 256 domains unchanged:
+    // - exactly 1 indexed membership check per occupied FDB row (4,112 total, NOT 4,112 * 256)
+    // - 0 limits-map publications (in-place atomic updates only).
+    runtime.fib.reset_reconcile_counters_for_test();
+    runtime.reconcile_state(&state, 3_000);
+    assert_eq!(
+        runtime.fib.retain_membership_checks_for_test(),
+        (4096 + 16) as u64,
+        "retain_domains must perform exactly one indexed check per occupied FDB row"
+    );
+    assert_eq!(
+        runtime.fib.limits_map_publications_for_test(),
+        0,
+        "steady-state reconcile with unchanged domains must publish 0 replacement limits maps"
+    );
+
+    // Remove the first domain and reconcile:
+    // - exactly 1 indexed check per occupied row
+    // - 1 limits-map publication
+    // - removed domain's 16 rows pruned, surviving last_bd retains all 4,096 rows
+    //   and its Arc counter stays intact (continuing to enforce mac_table_size).
+    snap.bridge_domains.remove(0);
+    snap.bridge_domains[254].mac_table_size = 4097;
+    let state2 = build_l2_state(&snap, &runtime);
+    runtime.fib.reset_reconcile_counters_for_test();
+    runtime.reconcile_state(&state2, 4_000);
+    assert_eq!(
+        runtime.fib.retain_membership_checks_for_test(),
+        (4096 + 16) as u64
+    );
+    assert_eq!(runtime.fib.limits_map_publications_for_test(), 1);
+    assert_eq!(runtime.fib.len(), 4096);
+    assert!(runtime.fib.lookup(first_bd, [0x02, 0xbb, 0, 0, 0, 0x02]).is_none());
+    assert!(runtime.fib.lookup(last_bd, [0x02, 0xaa, 0, 0, 0, 0x01]).is_some());
+
+    // Survivor counter preserved: 4097th entry succeeds, 4098th hits the 4097 cap!
+    let extra1 = [0x02, 0xcc, 0, 0, 0, 1];
+    let extra2 = [0x02, 0xcc, 0, 0, 0, 2];
+    assert_eq!(
+        runtime.fib.learn(last_bd, extra1, ep, 5_000),
+        fib::L2LearnOutcome::Learned
+    );
+    assert_eq!(
+        runtime.fib.learn(last_bd, extra2, ep, 5_000),
+        fib::L2LearnOutcome::TableFull,
+        "surviving domain must retain its live dynamic entry count across reconciliation"
+    );
+}

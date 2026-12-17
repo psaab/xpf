@@ -965,7 +965,9 @@ pub(crate) fn reconcile_status_bindings_with_policy_state(
         // A disarmed reconcile is a stop/teardown — always successful.
         return Ok(());
     }
-    let snapshot = state.snapshot.clone();
+    // #20883: borrow `state.snapshot` directly instead of deep-cloning the full
+    // owned `ConfigSnapshot` under the ServerState lock for this synchronous
+    // coordinator call.
     let ring_entries = state.status.ring_entries;
     let mut bindings = std::mem::take(&mut state.status.bindings);
     // #3789: propagate the reconcile outcome. A pre-teardown abort
@@ -973,7 +975,7 @@ pub(crate) fn reconcile_status_bindings_with_policy_state(
     // forwarding + generation live (#2440/#2484); the caller uses the
     // Err to fail closed instead of persisting a rejected snapshot.
     let result = state.afxdp.reconcile_with_policy_state(
-        snapshot.as_ref(),
+        state.snapshot.as_ref(),
         &mut bindings,
         ring_entries,
         policy_state,
@@ -1489,3 +1491,7 @@ mod status_wiring_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "status_20883_tests.rs"]
+mod status_20883_tests;

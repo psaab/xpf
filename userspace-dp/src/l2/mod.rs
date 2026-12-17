@@ -691,8 +691,13 @@ impl SharedL2Runtime {
     /// prune removed bridge domains, prune VNI-mismatched live EVPN overlays (#19662),
     /// and prune deleted ACL counters/policers.
     pub(crate) fn reconcile_state(&self, state: &L2State, now_ns: u64) {
-        let valid_bds: Vec<u16> = state.domains.iter().map(|d| d.bd_id).collect();
-        self.fib.retain_domains(&valid_bds);
+        self.fib.retain_domains_and_sync_limits(
+            &state.domain_by_id,
+            state
+                .domains
+                .iter()
+                .map(|d| (d.bd_id, d.mac_table_size, d.mac_aging_ns)),
+        );
         let active_names: Vec<&str> = state.domains.iter().map(|d| d.name.as_str()).collect();
         {
             let mut guard = self.bd_ids.write().unwrap_or_else(|e| e.into_inner());
@@ -762,10 +767,14 @@ impl SharedL2Runtime {
         let mut deferred_static: Vec<(u16, u16, [u8; 6], L2Endpoint)> = Vec::new();
         let mut deferred_bvi: Vec<(u16, u16, [u8; 6], L2Endpoint)> = Vec::new();
 
+        self.fib.sync_domain_limits(
+            state
+                .domains
+                .iter()
+                .map(|d| (d.bd_id, d.mac_table_size, d.mac_aging_ns)),
+        );
         for bd in &state.domains {
             let multi_vlan = bd.is_multi_vlan();
-            self.fib
-                .set_domain_limits(bd.bd_id, bd.mac_table_size, bd.mac_aging_ns);
             if let Some(vx) = &bd.vxlan
                 && vx.evpn_enabled
             {

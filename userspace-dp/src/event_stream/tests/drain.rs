@@ -484,3 +484,155 @@ fn test_pause_start_clears_drain_poison_2875() {
         "MSG_PAUSE must clear stale drain poison (#2875)"
     );
 }
+
+#[test]
+fn test_failed_nonblocking_setup_does_not_publish_connected_and_stops_bounded_20823() {
+    use std::io::{self, Read};
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::AtomicBool;
+
+    let dir = std::env::temp_dir().join(format!(
+        "xpf-evstream-nonblock-20823-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock_path = dir.join("events.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    // 1. Failing set_nonblocking must never publish connected and must allow
+    //    prompt stop/join without blocking on control-frame reads.
+    let shared = Arc::new(EventStreamShared::new());
+    let (_tx, rx) = mpsc::sync_channel::<EventFrame>(4);
+    let attempts = Arc::new(AtomicU64::new(0));
+    let fail_mode = Arc::new(AtomicBool::new(true));
+
+    let h_shared = shared.clone();
+    let h_attempts = attempts.clone();
+    let h_fail = fail_mode.clone();
+    let h_path = sock_path.to_string_lossy().into_owned();
+    let handle = thread::spawn(move || {
+        connection::io_thread_main_with_setup(rx, h_shared, h_path, |stream| {
+            h_attempts.fetch_add(1, Ordering::Relaxed);
+            if h_fail.load(Ordering::Acquire) {
+                Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "injected set_nonblocking failure",
+                ))
+            } else {
+                stream.set_nonblocking(true)
+            }
+        });
+    });
+
+    // Wait for at least one failed setup attempt.
+    let start = Instant::now();
+    while attempts.load(Ordering::Relaxed) == 0 && start.elapsed() < Duration::from_secs(2) {
+        let _ = listener.accept();
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        attempts.load(Ordering::Relaxed) >= 1,
+        "expected at least one connection setup attempt"
+    );
+    assert!(
+        !shared.connected.load(Ordering::Acquire),
+        "connected must stay false when set_nonblocking fails (#20823)"
+    );
+
+    // Stop must complete promptly (never wedged in a blocking read).
+    shared.stop.store(true, Ordering::Release);
+    let (done_tx, done_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = handle.join();
+        let _ = done_tx.send(());
+    });
+    assert!(
+        done_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+        "I/O thread stop must stay bounded after failed nonblocking setup (#20823)"
+    );
+
+    // 2. When nonblocking setup succeeds on a fresh listener, connected becomes
+    //    true and ordinary frames flow cleanly.
+    drop(listener);
+    let sock_path2 = dir.join("events2.sock");
+    let listener2 = UnixListener::bind(&sock_path2).unwrap();
+    listener2.set_nonblocking(true).unwrap();
+
+    let shared2 = Arc::new(EventStreamShared::new());
+    let (tx2, rx2) = mpsc::sync_channel::<EventFrame>(4);
+    let h_shared2 = shared2.clone();
+    let h_path2 = sock_path2.to_string_lossy().into_owned();
+    let handle2 = thread::spawn(move || {
+        connection::io_thread_main_with_setup(rx2, h_shared2, h_path2, |stream| {
+            stream.set_nonblocking(true)
+        });
+    });
+
+    let mut accepted = None;
+    let accept_start = Instant::now();
+    while accepted.is_none() && accept_start.elapsed() < Duration::from_secs(2) {
+        if let Ok((s, _)) = listener2.accept() {
+            s.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            accepted = Some(s);
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let mut server_conn = accepted.expect("listener accepted second connection");
+    let conn_start = Instant::now();
+    while !shared2.connected.load(Ordering::Acquire) && conn_start.elapsed() < Duration::from_secs(2)
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        shared2.connected.load(Ordering::Acquire),
+        "connected must be published once set_nonblocking succeeds"
+    );
+    let frame = replay_seq_frame(1);
+    tx2.send(frame.clone()).unwrap();
+    let mut got = vec![0u8; frame.as_bytes().len()];
+    server_conn.read_exact(&mut got).unwrap();
+    assert_eq!(got, frame.as_bytes());
+
+    shared2.stop.store(true, Ordering::Release);
+    drop(tx2);
+    drop(server_conn);
+    handle2.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_write_all_backpressured_enforces_expired_deadline_before_write_20825() {
+    use std::io::Read;
+
+    let (mut daemon_side, helper_side) = std::os::unix::net::UnixStream::pair().unwrap();
+    helper_side.set_nonblocking(true).unwrap();
+    daemon_side.set_nonblocking(true).unwrap();
+
+    let shared = Arc::new(EventStreamShared::new());
+    let frame = replay_seq_frame(1);
+
+    // 1. Already-expired deadline on an immediately writable socket must return
+    //    TimedOut and write ZERO bytes.
+    let expired = Instant::now() - Duration::from_millis(1);
+    let err = write_all_backpressured(&helper_side, frame.as_bytes(), &shared, expired)
+        .expect_err("expired deadline must fail even on a writable socket (#20825)");
+    assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+
+    let mut probe = [0u8; 64];
+    match daemon_side.read(&mut probe) {
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+        other => panic!("expected zero bytes written on expired deadline, got {other:?}"),
+    }
+
+    // 2. Live deadline control: same frame succeeds and all bytes arrive intact.
+    let live = Instant::now() + Duration::from_secs(5);
+    write_all_backpressured(&helper_side, frame.as_bytes(), &shared, live)
+        .expect("live deadline must write the frame");
+    daemon_side.set_nonblocking(false).unwrap();
+    let mut got = vec![0u8; frame.as_bytes().len()];
+    daemon_side.read_exact(&mut got).unwrap();
+    assert_eq!(got, frame.as_bytes());
+}

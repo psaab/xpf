@@ -26,6 +26,9 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
+#[path = "fib_limits.rs"]
+mod fib_limits;
+
 /// Number of cache-line-padded shards (power of two).
 pub(crate) const L2_FIB_NUM_SHARDS: usize = 64;
 
@@ -666,6 +669,10 @@ pub(crate) struct ShardedL2Fib {
     static_epoch_gen: AtomicU64,
     #[cfg(test)]
     shard_read_locks_for_test: AtomicU64,
+    #[cfg(test)]
+    retain_membership_checks_for_test: AtomicU64,
+    #[cfg(test)]
+    limits_map_publications_for_test: AtomicU64,
 }
 
 impl Default for ShardedL2Fib {
@@ -712,6 +719,10 @@ impl ShardedL2Fib {
             static_epoch_gen: AtomicU64::new(0),
             #[cfg(test)]
             shard_read_locks_for_test: AtomicU64::new(0),
+            #[cfg(test)]
+            retain_membership_checks_for_test: AtomicU64::new(0),
+            #[cfg(test)]
+            limits_map_publications_for_test: AtomicU64::new(0),
         }
     }
 
@@ -725,54 +736,29 @@ impl ShardedL2Fib {
         self.shard_read_locks_for_test.load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
+    pub(crate) fn retain_membership_checks_for_test(&self) -> u64 {
+        self.retain_membership_checks_for_test
+            .load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn limits_map_publications_for_test(&self) -> u64 {
+        self.limits_map_publications_for_test
+            .load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_reconcile_counters_for_test(&self) {
+        self.retain_membership_checks_for_test
+            .store(0, Ordering::Relaxed);
+        self.limits_map_publications_for_test
+            .store(0, Ordering::Relaxed);
+    }
+
     /// Allocate a fresh monotonic epoch for atomic mark-and-sweep static MAC reconciliation.
     pub(crate) fn next_static_epoch(&self) -> u64 {
         self.static_epoch_gen.fetch_add(1, Ordering::AcqRel) + 1
-    }
-
-    /// Update or insert per-domain limits without resetting live dynamic/static occupancy counts.
-    pub(crate) fn set_domain_limits(&self, bd_id: u16, max_entries: usize, aging_ns: u64) {
-        if bd_id == 0 {
-            return;
-        }
-        let clamped_max = if max_entries == 0 {
-            DEFAULT_MAC_TABLE_SIZE
-        } else {
-            max_entries
-        }
-        .min(u32::MAX as usize) as u32;
-        let effective_aging = if aging_ns == 0 {
-            DEFAULT_MAC_AGING_NS
-        } else {
-            aging_ns
-        };
-        let _mu = self.limits_write_mu.lock().unwrap_or_else(|e| e.into_inner());
-        let cur = self.limits.load();
-        if let Some(existing) = cur.get(&bd_id) {
-            existing.max_entries.store(clamped_max, Ordering::Relaxed);
-            existing.aging_ns.store(effective_aging, Ordering::Relaxed);
-            return;
-        }
-        let mut next = (**cur).clone();
-        next.insert(
-            bd_id,
-            Arc::new(DomainLimitsEntry::new(max_entries, aging_ns)),
-        );
-        self.limits.store(Arc::new(next));
-    }
-
-    fn ensure_domain_entry(&self, bd_id: u16) -> Arc<DomainLimitsEntry> {
-        let cur = self.limits.load();
-        if let Some(entry) = cur.get(&bd_id) {
-            return Arc::clone(entry);
-        }
-        self.set_domain_limits(bd_id, DEFAULT_MAC_TABLE_SIZE, DEFAULT_MAC_AGING_NS);
-        let after = self.limits.load();
-        Arc::clone(
-            after
-                .get(&bd_id)
-                .expect("domain entry inserted by set_domain_limits"),
-        )
     }
 
     /// Steady-state lock-free unicast MAC lookup via epoch-validated thread-local
@@ -1190,29 +1176,6 @@ impl ShardedL2Fib {
                 removed += delta;
             }
         }
-        removed
-    }
-
-    /// Retain only entries whose bridge domain is in `valid_bds`.
-    pub(crate) fn retain_domains(&self, valid_bds: &[u16]) -> usize {
-        let limits_map = self.limits.load();
-        let mut removed = 0;
-        for shard in self.shards.iter() {
-            let mut guard = shard.lock.write().unwrap_or_else(|e| e.into_inner());
-            let delta = guard.delete_where(&limits_map, |s| {
-                let bd = (s.key >> 48) as u16;
-                !valid_bds.contains(&bd)
-            });
-            if delta > 0 {
-                self.bump_mut_epoch();
-                removed += delta;
-            }
-        }
-        let _mu = self.limits_write_mu.lock().unwrap_or_else(|e| e.into_inner());
-        let cur = self.limits.load();
-        let mut next = (**cur).clone();
-        next.retain(|bd, _| valid_bds.contains(bd));
-        self.limits.store(Arc::new(next));
         removed
     }
 

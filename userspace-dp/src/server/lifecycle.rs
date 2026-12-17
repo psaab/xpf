@@ -66,6 +66,60 @@ fn raise_sysctl(path: &str, target: i64) {
     }
 }
 
+// Host-global socket buffer sysctls raised for AF_XDP copy mode (#2970/#20809).
+const SOCKBUF_SYSCTL_PATHS: [&str; 4] = [
+    "/proc/sys/net/core/rmem_default",
+    "/proc/sys/net/core/rmem_max",
+    "/proc/sys/net/core/wmem_default",
+    "/proc/sys/net/core/wmem_max",
+];
+
+/// #20809: parse CLI arguments and validate socket paths BEFORE writing any
+/// host-global socket-buffer sysctls so a rejected invocation never leaves
+/// host-wide side effects behind. Valid launches preserve raise-only tuning.
+fn parse_and_validate_then_tune_sockbufs<F>(
+    parse: F,
+    sysctl_paths: &[&str],
+) -> Result<Args, String>
+where
+    F: FnOnce() -> Result<Args, String>,
+{
+    let args = parse()?;
+    validate_socket_paths(&args.control_socket, &args.state_file)?;
+    for sysctl in sysctl_paths {
+        raise_sysctl(sysctl, SOCKBUF_TARGET);
+    }
+    Ok(args)
+}
+
+/// #20812: unconditionally run guarded stale-socket cleanup on shutdown even
+/// when final state persistence fails, returning the original persistence error
+/// without masking panic quarantine.
+fn finalize_shutdown_state_and_sockets(
+    write_result: Result<(), String>,
+    socket_paths: &[(&str, &str)],
+    quarantined: bool,
+) -> Result<(), String> {
+    // Shutdown cleanup mirrors the startup guard: remove only our own stale
+    // sockets, never a non-socket object (#2974). Keep the existing
+    // best-effort posture — a cleanup failure logs a warning and does not
+    // fail shutdown.
+    for &(label, path) in socket_paths {
+        if let Err(e) = remove_stale_socket(path) {
+            eprintln!("xpf-userspace-dp: {label} socket cleanup {path}: {e}");
+        }
+    }
+    if quarantined {
+        if let Err(ref e) = write_result {
+            eprintln!(
+                "xpf-userspace-dp: final state write failed during quarantined shutdown: {e}"
+            );
+        }
+        return Err("shut down quarantined after a handler panic; restart required".to_string());
+    }
+    write_result
+}
+
 // Target for the host-global NAPI busy-poll sysctls (#20532). Applied ONLY
 // when explicitly opted in via `--claim-host-tunables` in `PollMode::BusyPoll`,
 // raise-only (never lowering a higher operator value), and restored on drop.
@@ -426,20 +480,10 @@ pub(crate) fn run() -> Result<(), String> {
     // must too, or `systemctl kill -s HUP xpfd` still drops transit.
     ignore_sighup()?;
     eprintln!("xpf-userspace-dp: SIGHUP ignored (no reload-on-HUP; use commit via xpfd)");
-    // Increase socket buffer ceilings — needed for AF_XDP copy mode to avoid
-    // drops when the kernel backlog is large. Raise-only: never lower a value
-    // the Go control plane (64 MiB) or an operator already set higher (#2970).
-    // Cover both rmem and wmem to match the Go side.
-    for sysctl in &[
-        "/proc/sys/net/core/rmem_default",
-        "/proc/sys/net/core/rmem_max",
-        "/proc/sys/net/core/wmem_default",
-        "/proc/sys/net/core/wmem_max",
-    ] {
-        raise_sysctl(sysctl, SOCKBUF_TARGET);
-    }
-    let args = parse_args()?;
-    validate_socket_paths(&args.control_socket, &args.state_file)?;
+    // #20809: parse CLI args and validate socket paths BEFORE raising any
+    // host-global socket buffer ceilings (#2970) so rejected invocations never
+    // mutate host tunables.
+    let args = parse_and_validate_then_tune_sockbufs(parse_args, &SOCKBUF_SYSCTL_PATHS)?;
     // #20532: host-global NAPI busy_poll/busy_read writes are gated on explicit
     // --claim-host-tunables opt-in, raise-only, and captured/restored on exit.
     let _busy_poll_guard = BusyPollSysctlGuard::apply(args.poll_mode, args.claim_host_tunables);
@@ -1011,28 +1055,7 @@ pub(crate) fn run() -> Result<(), String> {
         project_status(&mut guard);
     }
     afxdp::remove_kernel_rst_suppression();
-    write_state(&args.state_file, &state)?;
-    // Shutdown cleanup mirrors the startup guard: remove only our own stale
-    // sockets, never a non-socket object (#2974). Keep the existing
-    // best-effort posture — a cleanup failure logs a warning and does not
-    // fail shutdown.
-    if let Err(e) = remove_stale_socket(&reinject_submit_socket) {
-        eprintln!("xpf-userspace-dp: reinject submit socket cleanup {reinject_submit_socket}: {e}");
-    }
-    if let Err(e) = remove_stale_socket(&reinject_complete_socket) {
-        eprintln!(
-            "xpf-userspace-dp: reinject complete socket cleanup {reinject_complete_socket}: {e}"
-        );
-    }
-    if let Err(e) = remove_stale_socket(&args.control_socket) {
-        eprintln!(
-            "xpf-userspace-dp: control socket cleanup {}: {e}",
-            args.control_socket
-        );
-    }
-    if let Err(e) = remove_stale_socket(&session_socket) {
-        eprintln!("xpf-userspace-dp: session socket cleanup {session_socket}: {e}");
-    }
+    let write_result = write_state(&args.state_file, &state);
     // GPT-4: a quarantined shutdown exits NONZERO so the supervisor restarts
     // into clean state (`superviseHelper` treats any unexpected exit as a
     // crash). A poisoned-at-shutdown lock reads as quarantined too — suspect
@@ -1040,11 +1063,20 @@ pub(crate) fn run() -> Result<(), String> {
     // #17201: recovered-state read; a poisoned lock still has
     // `quarantined_after_panic` set by `lock_server_state_recover`, so
     // recovering preserves the fail-closed (nonzero-exit) outcome.
-    let quarantined = crate::server::helpers::lock_server_state_recover(&state).quarantined_after_panic;
-    if quarantined {
-        return Err("shut down quarantined after a handler panic; restart required".to_string());
-    }
-    Ok(())
+    // #20812: always run guarded socket cleanup before returning any terminal
+    // persistence error or quarantine error.
+    let quarantined =
+        crate::server::helpers::lock_server_state_recover(&state).quarantined_after_panic;
+    finalize_shutdown_state_and_sockets(
+        write_result,
+        &[
+            ("reinject submit", &reinject_submit_socket),
+            ("reinject complete", &reinject_complete_socket),
+            ("control", &args.control_socket),
+            ("session", &session_socket),
+        ],
+        quarantined,
+    )
 }
 
 /// #9172 (V031): what one `accept()` result tells an accept loop to do.
@@ -1317,6 +1349,14 @@ fn validate_ring_entries_arg(val: &str) -> Result<usize, String> {
 }
 
 pub(crate) fn parse_args() -> Result<Args, String> {
+    parse_args_from(env::args().skip(1))
+}
+
+fn parse_args_from<I, S>(raw_args: I) -> Result<Args, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
     // #9003: default under /run/xpf, NOT under the temp directory. The control
     // socket carries the WireGuard local private key and every per-peer
     // preshared key in cleartext, and a default of
@@ -1334,7 +1374,7 @@ pub(crate) fn parse_args() -> Result<Args, String> {
     let mut poll_mode = PollMode::BusyPoll;
     let mut claim_host_tunables = false;
 
-    let mut args = env::args().skip(1);
+    let mut args = raw_args.into_iter().map(Into::into);
     while let Some(arg) = args.next() {
         let val = args
             .next()
@@ -1818,6 +1858,10 @@ mod peer_uid_refusal_9171_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "lifecycle_startup_shutdown_20809_20812_tests.rs"]
+mod lifecycle_startup_shutdown_20809_20812_tests;
 
 #[cfg(test)]
 #[path = "lifecycle_accept_step_tests_9172.rs"]

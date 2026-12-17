@@ -14,6 +14,17 @@ pub(super) fn io_thread_main(
     shared: Arc<EventStreamShared>,
     socket_path: String,
 ) {
+    io_thread_main_with_setup(rx, shared, socket_path, |stream| stream.set_nonblocking(true));
+}
+
+pub(super) fn io_thread_main_with_setup<F>(
+    rx: mpsc::Receiver<EventFrame>,
+    shared: Arc<EventStreamShared>,
+    socket_path: String,
+    mut configure_nonblocking: F,
+) where
+    F: FnMut(&UnixStream) -> io::Result<()>,
+{
     let mut replay_buf: VecDeque<EventFrame> = VecDeque::with_capacity(REPLAY_BUFFER_CAPACITY);
     let mut ctrl_read_buf: Vec<u8> = Vec::with_capacity(128);
 
@@ -23,7 +34,21 @@ pub(super) fn io_thread_main(
             Some(s) => s,
             None => break, // stop requested during connect
         };
-        stream.set_nonblocking(true).ok();
+        // #20823: nonblocking mode is mandatory before publishing `connected`
+        // so the replay writer and steady-state control reader can never enter
+        // a blocking syscall that prevents `EventStreamSender::stop` from
+        // joining the I/O thread. On failure, close the stream and enter the
+        // existing paced retry without publishing `connected`.
+        if let Err(e) = configure_nonblocking(&stream) {
+            eprintln!(
+                "xpf-event-stream: failed to set nonblocking mode on {socket_path}: {e}; retrying"
+            );
+            drop(stream);
+            if !shared.stop.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(100));
+            }
+            continue;
+        }
         // #5267: `connected` stays set BEFORE `replay_buffered`. It gates only
         // the LOSSLESS producer path (`send_lossless_encoded` fails closed when
         // clear); deferring it past the non-gap replay window would make every
@@ -260,6 +285,16 @@ pub(super) fn write_all_backpressured(
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "event stream stop requested during replay/drain write",
+            ));
+        }
+        // #20825: enforce the shared whole-pass replay/drain deadline BEFORE
+        // every write attempt (including the first attempt and after positive
+        // partial writes) so an expired budget never emits bytes on a writable
+        // socket or overruns the pass budget across retained frames.
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "event stream replay/drain write deadline exceeded",
             ));
         }
         match (&*stream).write(&bytes[written..]) {
