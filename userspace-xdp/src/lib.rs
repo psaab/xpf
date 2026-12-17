@@ -684,9 +684,38 @@ static USERSPACE_CPUMAP: CpuMap = CpuMap::with_max_entries(256, 0);
 
 #[xdp]
 pub fn xdp_userspace_prog(ctx: XdpContext) -> u32 {
-    match try_xdp_userspace(&ctx) {
+    let Some(ctrl) = USERSPACE_CTRL.get(0) else {
+        return xdp_action::XDP_DROP;
+    };
+    if ctrl.enabled == 0 || ctrl.metadata_version != USERSPACE_META_VERSION as u32 {
+        return match degraded_ctrl_disabled_action(&ctx, ctrl) {
+            Ok(ret) => ret,
+            Err(_) => xdp_action::XDP_DROP,
+        };
+    }
+    match try_xdp_userspace(&ctx, ctrl) {
         Ok(ret) => ret,
         Err(_) => xdp_action::XDP_DROP,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CtrlSnapshot<'a> {
+    raw: &'a UserspaceCtrl,
+    flags: u32,
+}
+
+impl<'a> CtrlSnapshot<'a> {
+    /// Snapshot `ctrl.flags` exactly once via a volatile load so every
+    /// downstream decision in the packet pass (UDP WG payload peek, WG steer,
+    /// trace/branch gating, fast-transit bypass, degraded/GRE paths) observes
+    /// one consistent flag word without map-memory reloads or TOCTOU double-fetches.
+    #[inline(always)]
+    fn load(raw: &'a UserspaceCtrl) -> Self {
+        Self {
+            raw,
+            flags: unsafe { core::ptr::read_volatile(&raw.flags) },
+        }
     }
 }
 
@@ -695,11 +724,8 @@ pub fn xdp_userspace_prog(ctx: XdpContext) -> u32 {
 // `xdp_userspace_prog`, and the #8249 stack guard's entry-plus-deepest
 // model then double-counts it against the GRE-inner subprogram.
 #[inline(never)]
-fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
-    let ctrl = USERSPACE_CTRL.get(0).ok_or(0i64)?;
-    if ctrl.enabled == 0 || ctrl.metadata_version != USERSPACE_META_VERSION as u32 {
-        return degraded_ctrl_disabled_action(ctx, ctrl);
-    }
+fn try_xdp_userspace(ctx: &XdpContext, ctrl_map: &UserspaceCtrl) -> Result<u32, i64> {
+    let ctrl = CtrlSnapshot::load(ctrl_map);
 
     let data = ctx.data();
     let data_end = ctx.data_end();
@@ -784,12 +810,24 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
     }
 
     let parsed = match eth_proto {
-        ETH_P_IP if !outer_stag || inner_qinq => {
-            parse_ipv4(data, data_end, vlan_id, vlan_pcp, vlan_present, l3_offset)
-        }
-        ETH_P_IPV6 if !outer_stag || inner_qinq => {
-            parse_ipv6(data, data_end, vlan_id, vlan_pcp, vlan_present, l3_offset)
-        }
+        ETH_P_IP if !outer_stag || inner_qinq => parse_ipv4(
+            data,
+            data_end,
+            vlan_id,
+            vlan_pcp,
+            vlan_present,
+            l3_offset,
+            ctrl.flags,
+        ),
+        ETH_P_IPV6 if !outer_stag || inner_qinq => parse_ipv6(
+            data,
+            data_end,
+            vlan_id,
+            vlan_pcp,
+            vlan_present,
+            l3_offset,
+            ctrl.flags,
+        ),
         ETH_P_MPLS_UC | ETH_P_MPLS_MC if !outer_stag || inner_qinq => Some(parse_mpls(
             eth_proto,
             vlan_id,
@@ -859,16 +897,18 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
     let rx_queue = RawRxQueue::from_ctx_field(unsafe { (*ctx.ctx).rx_queue_index });
     let rx_queue_index = rx_queue.for_trace();
     let selected_queue = rx_queue_index;
-    record_trace(
-        ctrl.flags,
-        ingress_ifindex,
-        rx_queue_index,
-        selected_queue,
-        u32::MAX,
-        USERSPACE_TRACE_STAGE_RECEIVED,
-        0,
-        &parsed,
-    );
+    if (ctrl.flags & USERSPACE_CTRL_FLAG_TRACE) != 0 {
+        record_trace(
+            ctrl.flags,
+            ingress_ifindex,
+            rx_queue_index,
+            selected_queue,
+            u32::MAX,
+            USERSPACE_TRACE_STAGE_RECEIVED,
+            0,
+            &parsed,
+        );
+    }
     // #15854: binding + heartbeat readiness is one outlined
     // subprogram (`binding_ready_slot` below): it resolves the slot,
     // checks the READY flag, reads the heartbeat and applies the
@@ -882,7 +922,7 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
     // pkg/dataplane/userspace_xdp_gate_verdict.json, with hashes in
     // pkg/dataplane/userspace_xdp_manifest.json; regenerate with
     // `make generate-userspace-xdp` (which runs cmd/shimverify).
-    let ready = binding_ready_slot(ingress_ifindex, rx_queue, ctrl.heartbeat_timeout_ms);
+    let ready = binding_ready_slot(ingress_ifindex, rx_queue, ctrl.raw.heartbeat_timeout_ms);
     let ready_code = (ready >> 32) as u32;
     let ready_slot = ready as u32;
     if ready_code != 0 {
@@ -945,7 +985,7 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
     let mut redirect_origin = USERSPACE_BRANCH_ARM_MAX;
     if !bridge_port {
     let wg_steer_candidate = (ctrl.flags & USERSPACE_CTRL_FLAG_WG_RX) != 0
-        && wg_steer_to_kernel_lazy(ctrl, &parsed, ingress_ifindex);
+        && wg_steer_to_kernel_lazy(ctrl.raw, &parsed, ingress_ifindex);
     // Only packets that would be stolen by the WG steer need an early session
     // lookup. All other packets retain the existing later lookup and avoid extra
     // map work on the early-fallback path.
@@ -1164,7 +1204,11 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
                     // through interface_nat_v* instead of userspace_local_v*.
                     let wg_port_admitted = wg_rx_enabled
                         && parsed.protocol == PROTO_UDP
-                        && wg_port_is_steered(parsed.flow_dst_port, &ctrl.wg_ports, ctrl.wg_port_count)
+                        && wg_port_is_steered(
+                            parsed.flow_dst_port,
+                            &ctrl.raw.wg_ports,
+                            ctrl.raw.wg_port_count,
+                        )
                         && wg_zone_admits_packet(&parsed, ingress_ifindex, false);
                     let wg_worker_claim = wg_worker_claims_record(
                         wg_rx_enabled,
@@ -1277,12 +1321,14 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
         return drop_degraded_transit(ctrl, USERSPACE_FALLBACK_REASON_META_BOUNDS);
     }
 
-    // #7176 (C179-019) ALIGNMENT: this is a plain aligned store through a
-    // *mut UserspaceDpMeta (align_of == 8, from `config_generation: u64`),
-    // while the consumer reads the same bytes back with `read_unaligned` and
-    // documents that it makes no alignment assumption
-    // (userspace-dp/src/afxdp/frame/inspect.rs). The two sides disagree on
-    // paper. They do not disagree in practice HERE, and this records why.
+    // #7176 (C179-019) ALIGNMENT: `meta_slot` is formed as
+    // `&mut MaybeUninit<UserspaceDpMeta>` (never `&mut UserspaceDpMeta` over
+    // uninitialized XDP headroom) and initialized via `MaybeUninit::write`
+    // (align_of == 8, from `config_generation: u64`), while the consumer reads
+    // the same bytes back with `read_unaligned` and documents that it makes no
+    // alignment assumption (userspace-dp/src/afxdp/frame/inspect.rs). The two
+    // sides disagree on paper. They do not disagree in practice HERE, and this
+    // records why.
     //
     // The invariant this store depends on:
     //     meta_ptr == xdp->data - size_of::<UserspaceDpMeta>()
@@ -1332,7 +1378,8 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
     // frame, and the entry frame is 80% of the 512-byte combined-stack budget
     // the GRE classification chain has to fit inside. See the function's own
     // header for the measurement.
-    write_userspace_meta(meta_ptr, &parsed, ingress_ifindex, rx_queue_index);
+    let meta_slot = unsafe { &mut *(meta_ptr as *mut mem::MaybeUninit<UserspaceDpMeta>) };
+    let meta = write_userspace_meta(meta_slot, &parsed, ingress_ifindex, rx_queue_index);
     // Stored AFTER the call, not passed into it, so the call fits BPF's
     // five-argument limit WITHOUT packing either interface coordinate into a
     // wider word. #5173 exists because nothing rejects a REDUCTION of that
@@ -1341,10 +1388,8 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
     // arguments and the cheap scalar is the one that moves. It is written
     // after rather than before because the callee's whole-struct store would
     // otherwise overwrite it.
-    unsafe {
-        core::ptr::addr_of_mut!((*meta_ptr).pkt_len)
-            .write((if data_end > data { data_end - data } else { 0 }).min(u16::MAX as usize) as u16);
-    }
+    meta.pkt_len =
+        (if data_end > data { data_end - data } else { 0 }).min(u16::MAX as usize) as u16;
 
     if (ctrl.flags & USERSPACE_CTRL_FLAG_TRACE) != 0 {
         record_trace(
@@ -1434,58 +1479,79 @@ fn try_xdp_userspace(ctx: &XdpContext) -> Result<u32, i64> {
 ///
 /// `stack_margin_8249_test.go` pins the resulting margin so this cannot erode
 /// silently back to the eight bytes it started at.
-fn write_userspace_meta(
-    meta_ptr: *mut UserspaceDpMeta,
+fn write_userspace_meta<'a>(
+    meta: &'a mut mem::MaybeUninit<UserspaceDpMeta>,
     parsed: &ParsedPacket,
     ingress_ifindex: u32,
     rx_queue_index: u32,
-) {
+) -> &'a mut UserspaceDpMeta {
+    // Initialize fixed/zero fields first via `MaybeUninit::write` without
+    // reading `parsed` or forming an `&mut UserspaceDpMeta` over uninitialized
+    // headroom, then copy each dynamic field from `parsed` directly into the
+    // initialized `meta` (`&mut`, noalias). LLVM eliminates dead zero stores
+    // and streams load/store pairs with zero stack spills across `parsed` or
+    // the generation map lookup below.
+    let meta = meta.write(UserspaceDpMeta {
+        magic: USERSPACE_META_MAGIC,
+        version: USERSPACE_META_VERSION,
+        length: mem::size_of::<UserspaceDpMeta>() as u16,
+        ingress_ifindex,
+        rx_queue_index,
+        ingress_vlan_id: 0,
+        ingress_pcp: 0,
+        ingress_vlan_present: 0,
+        ingress_zone: 0,
+        routing_table: 0,
+        l3_offset: 0,
+        l4_offset: 0,
+        payload_offset: 0,
+        // Overwritten by the caller immediately after this store — see
+        // the note at the call site for why it is not an argument.
+        pkt_len: 0,
+        addr_family: 0,
+        protocol: 0,
+        tcp_flags: 0,
+        meta_flags: 0,
+        dscp: 0,
+        dscp_rewrite: 0xff,
+        tcp_flags_unknown: 0,
+        reserved: 0,
+        flow_src_port: 0,
+        flow_dst_port: 0,
+        flow_src_addr: [0; 16],
+        flow_dst_addr: [0; 16],
+        config_generation: 0,
+        fib_generation: 0,
+        reserved2: 0,
+    });
+    meta.ingress_vlan_id = parsed.vlan_id;
+    meta.ingress_pcp = parsed.vlan_pcp;
+    meta.ingress_vlan_present = parsed.vlan_present as u8;
+    meta.l3_offset = parsed.l3_offset;
+    meta.l4_offset = parsed.l4_offset;
+    meta.payload_offset = parsed.payload_offset;
+    meta.addr_family = parsed.addr_family;
+    meta.protocol = parsed.protocol;
+    meta.tcp_flags = parsed.tcp_flags;
+    meta.dscp = parsed.dscp;
+    // #16007: a TCP first fragment with declared L4 < 14 stamps
+    // flags=0 as UNKNOWN. Only that arm sets tcp_flags_unknown;
+    // truncated/partial first fragments whose flags byte is in
+    // the declared datagram remain known.
+    meta.tcp_flags_unknown = parsed.tcp_flags_unknown as u8;
+    meta.flow_src_port = parsed.flow_src_port;
+    meta.flow_dst_port = parsed.flow_dst_port;
+    meta.flow_src_addr = parsed.src_addr;
+    meta.flow_dst_addr = parsed.dst_addr;
     // #18603: read the helper-owned generation row only on redirected packets
     // (0 ns on PASS/DROP/local/degraded). Fail closed to (0, 0) on impossible
-    // array miss so a redirected packet can never carry uninitialized stamps.
-    let (config_generation, fib_generation) = match USERSPACE_CTRL_GEN.get(0) {
-        Some(ctrl_gen) => (ctrl_gen.config_generation, ctrl_gen.fib_generation),
-        None => (0, 0),
-    };
-    unsafe {
-        *meta_ptr = UserspaceDpMeta {
-            magic: USERSPACE_META_MAGIC,
-            version: USERSPACE_META_VERSION,
-            length: mem::size_of::<UserspaceDpMeta>() as u16,
-            ingress_ifindex,
-            rx_queue_index,
-            ingress_vlan_id: parsed.vlan_id,
-            ingress_pcp: parsed.vlan_pcp,
-            ingress_vlan_present: parsed.vlan_present as u8,
-            ingress_zone: 0,
-            routing_table: 0,
-            l3_offset: parsed.l3_offset,
-            l4_offset: parsed.l4_offset,
-            payload_offset: parsed.payload_offset,
-            // Overwritten by the caller immediately after this store — see
-            // the note at the call site for why it is not an argument.
-            pkt_len: 0,
-            addr_family: parsed.addr_family,
-            protocol: parsed.protocol,
-            tcp_flags: parsed.tcp_flags,
-            meta_flags: 0,
-            dscp: parsed.dscp,
-            dscp_rewrite: 0xff,
-            // #16007: a TCP first fragment with declared L4 < 14 stamps
-            // flags=0 as UNKNOWN. Only that arm sets tcp_flags_unknown;
-            // truncated/partial first fragments whose flags byte is in
-            // the declared datagram remain known.
-            tcp_flags_unknown: parsed.tcp_flags_unknown as u8,
-            reserved: 0,
-            flow_src_port: parsed.flow_src_port,
-            flow_dst_port: parsed.flow_dst_port,
-            flow_src_addr: parsed.src_addr,
-            flow_dst_addr: parsed.dst_addr,
-            config_generation,
-            fib_generation,
-            reserved2: 0,
-        };
+    // array miss (already zeroed above) so a redirected packet can never carry
+    // uninitialized stamps.
+    if let Some(ctrl_gen) = USERSPACE_CTRL_GEN.get(0) {
+        meta.config_generation = ctrl_gen.config_generation;
+        meta.fib_generation = ctrl_gen.fib_generation;
     }
+    meta
 }
 
 /// #8249: the inner-session lookup, shared by the v4 and v6 GRE classifiers.
@@ -1779,7 +1845,9 @@ fn binding_ready_slot(
     slot as u64
 }
 
-fn degraded_ctrl_disabled_action(ctx: &XdpContext, ctrl: &UserspaceCtrl) -> Result<u32, i64> {
+#[inline(never)]
+fn degraded_ctrl_disabled_action(ctx: &XdpContext, ctrl_map: &UserspaceCtrl) -> Result<u32, i64> {
+    let ctrl = CtrlSnapshot::load(ctrl_map);
     // #13632: disabled control must not parse or pass any frame from an
     // interface the shim does not adjudicate. Raw-L3 source octets can look
     // like any Ethernet ethertype, so delaying the #8279 authority check
@@ -1818,8 +1886,24 @@ fn degraded_ctrl_disabled_action(ctx: &XdpContext, ctrl: &UserspaceCtrl) -> Resu
         return drop_degraded_transit(ctrl, USERSPACE_FALLBACK_REASON_STAG_DROP);
     }
     let parsed = match eth_proto {
-        ETH_P_IP => parse_ipv4(data, data_end, vlan_id, vlan_pcp, vlan_present, l3_offset),
-        ETH_P_IPV6 => parse_ipv6(data, data_end, vlan_id, vlan_pcp, vlan_present, l3_offset),
+        ETH_P_IP => parse_ipv4(
+            data,
+            data_end,
+            vlan_id,
+            vlan_pcp,
+            vlan_present,
+            l3_offset,
+            USERSPACE_CTRL_FLAG_WG_RX,
+        ),
+        ETH_P_IPV6 => parse_ipv6(
+            data,
+            data_end,
+            vlan_id,
+            vlan_pcp,
+            vlan_present,
+            l3_offset,
+            USERSPACE_CTRL_FLAG_WG_RX,
+        ),
         ETH_P_MPLS_UC | ETH_P_MPLS_MC => Some(parse_mpls(
             eth_proto,
             vlan_id,
@@ -1878,6 +1962,11 @@ fn userspace_ingress_metadata(ctx: &XdpContext) -> (u32, u8) {
 
 #[inline(always)]
 fn lookup_ingress_iface_flags(ifindex: u32) -> u8 {
+    if let Some(&v) = USERSPACE_INGRESS_IFACES_FAST.get(ifindex) {
+        if v != 0 {
+            return v & !USERSPACE_INGRESS_IFACE_FAST_VALID;
+        }
+    }
     xpf_global_lookup_ingress_iface_flags(ifindex) as u8
 }
 
@@ -1932,7 +2021,9 @@ pub extern "C" fn xpf_global_fast_transit_bypass_applies(
     if bloom.populated == 0 {
         return 0;
     }
-    (!local_bloom::local_bloom_may_contain(&bloom.words, pkt.addr_family, &pkt.dst_addr)) as u32
+    let (dst_lo, dst_hi) = parsed_dst_words(pkt);
+    (!local_bloom::local_bloom_may_contain_words(&bloom.words, pkt.addr_family, dst_lo, dst_hi))
+        as u32
 }
 
 // #14842: resolve the routing domain per (ifindex, wire VLAN). Untagged
@@ -2029,7 +2120,7 @@ fn pass_non_ip_l2_direct() -> u32 {
 }
 
 #[inline(always)]
-fn pass_local_control(ctrl: &UserspaceCtrl, reason: u32) -> Result<u32, i64> {
+fn pass_local_control(ctrl: CtrlSnapshot<'_>, reason: u32) -> Result<u32, i64> {
     Ok(xpf_global_pass_local_control_action(ctrl.flags, reason))
 }
 
@@ -2044,7 +2135,7 @@ pub extern "C" fn xpf_global_pass_local_control_action(ctrl_flags: u32, reason: 
 
 #[inline(always)]
 fn is_degraded_local_or_control(
-    ctrl: &UserspaceCtrl,
+    ctrl: CtrlSnapshot<'_>,
     data: usize,
     data_end: usize,
     parsed: &ParsedPacket,
@@ -2169,7 +2260,7 @@ fn is_degraded_local_or_control(
     // so a candidate with a live REDIRECT session kernel-passes here
     // but not on the healthy path — pre-existing, declared divergence.
     let wg_steer_candidate = (ctrl.flags & USERSPACE_CTRL_FLAG_WG_RX) != 0
-        && wg_steer_to_kernel(ctrl, parsed, ingress_ifindex, ingress_domain);
+        && wg_steer_to_kernel(ctrl.raw, parsed, ingress_ifindex, ingress_domain);
     // #14327: native GRE declines the general local pass
     // (`gre_classify::degraded_general_local_pass_applies`).
     let native_gre =
@@ -2210,7 +2301,7 @@ fn is_degraded_local_or_control(
 }
 
 #[inline(always)]
-fn drop_degraded_transit(ctrl: &UserspaceCtrl, reason: u32) -> Result<u32, i64> {
+fn drop_degraded_transit(ctrl: CtrlSnapshot<'_>, reason: u32) -> Result<u32, i64> {
     Ok(xpf_global_drop_degraded_transit_action(ctrl.flags, reason))
 }
 
@@ -2400,7 +2491,7 @@ pub extern "C" fn xpf_global_record_trace_packed(
 /// Deliver IP packets to the kernel via cpumap redirect when available on
 /// zero-copy AF_XDP paths. Falls back to XDP_PASS when cpumap is not enabled.
 #[inline(always)]
-fn cpumap_or_pass(ctrl: &UserspaceCtrl) -> u32 {
+fn cpumap_or_pass(ctrl: CtrlSnapshot<'_>) -> u32 {
     xpf_global_cpumap_or_pass(ctrl.flags)
 }
 
@@ -2416,7 +2507,7 @@ pub extern "C" fn xpf_global_cpumap_or_pass(ctrl_flags: u32) -> u32 {
     xdp_action::XDP_PASS
 }
 
-#[repr(C)]
+#[repr(C, align(8))]
 #[derive(Clone, Copy)]
 struct ParsedPacket {
     dst_v4: u32,
@@ -2470,6 +2561,25 @@ struct ParsedPacket {
 }
 
 const _: [(); 64] = [(); mem::size_of::<ParsedPacket>()];
+const _: () = assert!(mem::align_of::<ParsedPacket>() == 8);
+const _: () = assert!(mem::offset_of!(ParsedPacket, src_addr) % 8 == 0);
+const _: () = assert!(mem::offset_of!(ParsedPacket, dst_addr) % 8 == 0);
+
+#[inline(always)]
+fn parsed_src_words(pkt: &ParsedPacket) -> (u64, u64) {
+    // Safety: `ParsedPacket` is `align(8)` and `src_addr` is pinned at an
+    // 8-byte-aligned offset (16).
+    let words = unsafe { &*(pkt.src_addr.as_ptr() as *const [u64; 2]) };
+    (u64::from_le(words[0]), u64::from_le(words[1]))
+}
+
+#[inline(always)]
+fn parsed_dst_words(pkt: &ParsedPacket) -> (u64, u64) {
+    // Safety: `ParsedPacket` is `align(8)` and `dst_addr` is pinned at an
+    // 8-byte-aligned offset (32).
+    let words = unsafe { &*(pkt.dst_addr.as_ptr() as *const [u64; 2]) };
+    (u64::from_le(words[0]), u64::from_le(words[1]))
+}
 
 impl ParsedPacket {
     /// #19575: minimal metadata carrier for non-IP / ARP / QinQ frames on
@@ -2576,6 +2686,54 @@ fn parse_l2(data: usize, data_end: usize) -> Option<(u16, u16, u8, bool, bool, u
 /// `0x9100` outer followed by `0x8100` inner. Leaves triple-tagged frames with
 /// `eth_proto` still a VLAN TPID so the caller's `is_vlan_tpid` guard drops
 /// them fail-closed.
+#[inline(never)]
+fn parse_qinq_second_tag_slow(
+    data: usize,
+    data_end: usize,
+    eth_vlan_packed: u64,
+    l3_pcp_present: u64,
+) -> u64 {
+    let eth_proto = (eth_vlan_packed & 0xffff) as u16;
+    let vlan_id = ((eth_vlan_packed >> 16) & 0xffff) as u16;
+    let l3_offset = (l3_pcp_present & 0xffff) as u16;
+    let vlan_pcp = ((l3_pcp_present >> 16) & 0xff) as u8;
+    let vlan_present = ((l3_pcp_present >> 24) & 1) != 0;
+
+    if vlan_present && eth_proto == ETH_P_8021Q {
+        let Some(inner) = (unsafe { read_bytes(data, data_end, l3_offset as usize, 4) }) else {
+            return 0;
+        };
+        let inner_proto = u16::from_be_bytes([inner[2], inner[3]]);
+        return (1u64 << 63)
+            | (inner_proto as u64)
+            | ((vlan_id as u64) << 16)
+            | ((vlan_pcp as u64) << 48);
+    }
+    if !vlan_present && eth_proto == ETH_P_9100 {
+        let Some(outer) = (unsafe { read_bytes(data, data_end, l3_offset as usize, 4) }) else {
+            return 0;
+        };
+        let outer_tci = u16::from_be_bytes([outer[0], outer[1]]);
+        let after_outer = u16::from_be_bytes([outer[2], outer[3]]);
+        if after_outer != ETH_P_8021Q {
+            return 0;
+        }
+        let next_off = l3_offset + mem::size_of::<VlanHdr>() as u16;
+        let Some(inner) = (unsafe { read_bytes(data, data_end, next_off as usize, 4) }) else {
+            return 0;
+        };
+        let inner_proto = u16::from_be_bytes([inner[2], inner[3]]);
+        let next_vid = outer_tci & 0x0fff;
+        let next_pcp = ((outer_tci >> 13) & 0x07) as u8;
+        return (1u64 << 63)
+            | (1u64 << 32)
+            | (inner_proto as u64)
+            | ((next_vid as u64) << 16)
+            | ((next_pcp as u64) << 48);
+    }
+    0
+}
+
 #[inline(always)]
 fn parse_qinq_second_tag(
     data: usize,
@@ -2586,36 +2744,27 @@ fn parse_qinq_second_tag(
     vlan_present: bool,
     l3_offset: u16,
 ) -> Option<(u16, u16, u8, bool, u16)> {
-    if vlan_present && eth_proto == ETH_P_8021Q {
-        let inner = unsafe { read_bytes(data, data_end, l3_offset as usize, 4) }?;
-        let inner_proto = u16::from_be_bytes([inner[2], inner[3]]);
-        return Some((
-            inner_proto,
-            vlan_id,
-            vlan_pcp,
-            true,
-            l3_offset + mem::size_of::<VlanHdr>() as u16,
-        ));
+    let packed = parse_qinq_second_tag_slow(
+        data,
+        data_end,
+        (eth_proto as u64) | ((vlan_id as u64) << 16),
+        (l3_offset as u64) | ((vlan_pcp as u64) << 16) | ((vlan_present as u64) << 24),
+    );
+    if (packed >> 63) == 0 {
+        return None;
     }
-    if !vlan_present && eth_proto == ETH_P_9100 {
-        let outer = unsafe { read_bytes(data, data_end, l3_offset as usize, 4) }?;
-        let outer_tci = u16::from_be_bytes([outer[0], outer[1]]);
-        let after_outer = u16::from_be_bytes([outer[2], outer[3]]);
-        if after_outer != ETH_P_8021Q {
-            return None;
-        }
-        let next_off = l3_offset + mem::size_of::<VlanHdr>() as u16;
-        let inner = unsafe { read_bytes(data, data_end, next_off as usize, 4) }?;
-        let inner_proto = u16::from_be_bytes([inner[2], inner[3]]);
-        return Some((
-            inner_proto,
-            outer_tci & 0x0fff,
-            ((outer_tci >> 13) & 0x07) as u8,
-            true,
-            next_off + mem::size_of::<VlanHdr>() as u16,
-        ));
-    }
-    None
+    let advance = if ((packed >> 32) & 1) != 0 {
+        2 * (mem::size_of::<VlanHdr>() as u16)
+    } else {
+        mem::size_of::<VlanHdr>() as u16
+    };
+    Some((
+        (packed & 0xffff) as u16,
+        ((packed >> 16) & 0xffff) as u16,
+        ((packed >> 48) & 0xff) as u8,
+        true,
+        l3_offset + advance,
+    ))
 }
 
 #[inline(always)]
@@ -2626,6 +2775,7 @@ fn parse_ipv4(
     vlan_pcp: u8,
     vlan_present: bool,
     l3_offset: u16,
+    ctrl_flags: u32,
 ) -> Option<ParsedPacket> {
     let iph = unsafe { read_bytes(data, data_end, l3_offset as usize, 20) }?;
     let version_ihl = iph[0];
@@ -2700,6 +2850,19 @@ fn parse_ipv4(
                     parse_l4(data, data_end, l4_offset, protocol, data_end)?
                 }
             }
+        } else if protocol == PROTO_UDP && (ctrl_flags & USERSPACE_CTRL_FLAG_WG_RX) == 0 {
+            if l4_end < l4_offset as usize + 8 {
+                return None;
+            }
+            let bytes = unsafe { read_bytes(data, data_end, l4_offset as usize, 8) }?;
+            (
+                l4_offset.checked_add(8)?,
+                0,
+                u16::from_be_bytes([bytes[0], bytes[1]]),
+                u16::from_be_bytes([bytes[2], bytes[3]]),
+                0,
+                false,
+            )
         } else {
             parse_l4(data, data_end, l4_offset, protocol, l4_end)?
         };
@@ -2711,8 +2874,8 @@ fn parse_ipv4(
     let tcp_flags_unknown = first_fragment
         && protocol == PROTO_TCP
         && l4_end < l4_offset as usize + 14;
-    let src_bytes = unsafe { read_bytes(data, data_end, l3_offset as usize + 12, 4) }?;
-    let dst_bytes = unsafe { read_bytes(data, data_end, l3_offset as usize + 16, 4) }?;
+    let src_bytes = &iph[12..16];
+    let dst_bytes = &iph[16..20];
     let mut src_addr = [0u8; 16];
     src_addr[..4].copy_from_slice(src_bytes);
     let mut dst_addr = [0u8; 16];
@@ -2752,80 +2915,77 @@ fn parse_ipv6(
     vlan_pcp: u8,
     vlan_present: bool,
     l3_offset: u16,
+    ctrl_flags: u32,
 ) -> Option<ParsedPacket> {
     let ip6 = unsafe { read_bytes(data, data_end, l3_offset as usize, 40) }?;
     let version_priority = ip6[0];
     if (version_priority >> 4) != 6 {
         return None;
     }
-    let protocol = ip6[6];
-    let offset = l3_offset.checked_add(mem::size_of::<Ipv6Hdr>() as u16)?;
+    let first_protocol = ip6[6];
+    let start_offset = l3_offset.checked_add(mem::size_of::<Ipv6Hdr>() as u16)?;
 
-    // #4555: the shared walk, executed verbatim by userspace-dp's parity
-    // corpus (`ipv6_ext_walk.rs` is pulled in there through a module-path
-    // attribute — described, not spelled; see that file's module comment for
-    // why — and driven on real buffers), so its advance arithmetic and bounds
-    // revalidation are observed rather than asserted about the source text.
-    let walk = ipv6_ext_walk::walk_ipv6_ext_headers(data, data_end, l3_offset, protocol, offset)?;
-    // #16038: fail closed on walk exhaustion. An exhausted walk is still
-    // holding a traversable extension-header type as `protocol` with no
-    // resolved L4; feeding it to `parse_l4`'s catch-all (ports 0/0) and then
-    // to the destination-qualified kernel-PASS arms (early-filter multicast/
-    // link-local, degraded local/control, session-miss local-destination,
-    // and the ctrl-disabled twin) would hand an unscreened packet to the
-    // kernel. Returning `None` here lands on the same drop every truncated
-    // header already takes: healthy -> PARSE_FAIL transit drop, degraded ->
-    // transit drop (never `is_degraded_local_or_control`, which is only
-    // consulted with a parsed packet). Resolved chains — including
-    // No-Next-Header and ESP terminals — are unaffected.
-    if walk.exhausted {
-        return None;
-    }
-    let wire_protocol = walk.protocol;
-    // #13959: a non-first fragment's bytes after the Fragment header are
-    // payload, not the extension header named by its Next Header. The walker
-    // stops there and carries this flag to the parser; use the sentinel so
-    // `parse_l4` cannot interpret payload bytes as transport fields.
-    //
-    // A non-first fragment requires an extension header, and the chain starts
-    // at `ip6[6]`. A terminal initial protocol therefore cannot be a fragment,
-    // so ordinary IPv6 takes the direct branch and pays nothing for the
-    // per-CPU scratch used to communicate the fragment sighting.
-    let protocol = if eh_class(ip6[6]) == EH_CLASS_TERMINAL {
-        walk.protocol
-    } else {
-        // FAIL CLOSED. The slot outlives the packet, so a write we did not make
-        // leaves the PREVIOUS packet's value in it on this CPU — and a stale
-        // `true` would sentinel an ordinary flow into a zero-ported
-        // unknown-protocol one. Both map operations are therefore checked, and
-        // either failing is treated as "this may be a fragment": the sentinel
-        // makes the packet a guaranteed session miss that falls through to the
-        // AF_XDP redirect, where the full dataplane adjudicates it. That defers,
-        // it does not drop.
-        let wrote = if let Some(p) = USERSPACE_V6FRAG_SCRATCH.get_ptr_mut(0) {
-            unsafe { *p = walk.non_first_fragment as u8 };
-            true
+    let (offset, protocol, wire_protocol, fragment_seen) =
+        if eh_class(first_protocol) == EH_CLASS_TERMINAL {
+            (start_offset, first_protocol, first_protocol, false)
         } else {
-            false
+            // #4555: the shared walk, executed verbatim by userspace-dp's parity
+            // corpus (`ipv6_ext_walk.rs` is pulled in there through a module-path
+            // attribute — described, not spelled; see that file's module comment for
+            // why — and driven on real buffers), so its advance arithmetic and bounds
+            // revalidation are observed rather than asserted about the source text.
+            let walk = ipv6_ext_walk::walk_ipv6_ext_headers(
+                data,
+                data_end,
+                l3_offset,
+                first_protocol,
+                start_offset,
+            )?;
+            // #16038: fail closed on walk exhaustion.
+            if walk.exhausted {
+                return None;
+            }
+            // FAIL CLOSED. The slot outlives the packet, so a write we did not make
+            // leaves the PREVIOUS packet's value in it on this CPU — and a stale
+            // `true` would sentinel an ordinary flow into a zero-ported
+            // unknown-protocol one. Both map operations are therefore checked, and
+            // either failing is treated as "this may be a fragment".
+            let wrote = if let Some(p) = USERSPACE_V6FRAG_SCRATCH.get_ptr_mut(0) {
+                unsafe { *p = walk.non_first_fragment as u8 };
+                true
+            } else {
+                false
+            };
+            let seen = USERSPACE_V6FRAG_SCRATCH.get(0).copied();
+            let non_first = match (wrote, seen) {
+                (true, Some(v)) => v != 0,
+                _ => true,
+            };
+            let protocol = if non_first {
+                PROTO_FRAGMENT_NO_L4
+            } else {
+                walk.protocol
+            };
+            (walk.offset, protocol, walk.protocol, walk.fragment_seen)
         };
-        let seen = USERSPACE_V6FRAG_SCRATCH.get(0).copied();
-        let non_first = match (wrote, seen) {
-            (true, Some(v)) => v != 0,
-            _ => true,
-        };
-        if non_first {
-            PROTO_FRAGMENT_NO_L4
-        } else {
-            walk.protocol
-        }
-    };
-    let offset = walk.offset;
 
     let flow_lbl0 = ip6[1];
     let dscp = ((version_priority & 0x0f) << 2) | (flow_lbl0 >> 6);
     let payload_len = u16::from_be_bytes([ip6[4], ip6[5]]);
     let (payload_offset, tcp_flags, flow_src_port, flow_dst_port, icmp_type, mut udp_wg_transport_data) =
-        parse_l4(data, data_end, offset, protocol, data_end)?;
+        if protocol == PROTO_UDP && (ctrl_flags & USERSPACE_CTRL_FLAG_WG_RX) == 0 {
+            let bytes = unsafe { read_bytes(data, data_end, offset as usize, 8) }?;
+            (
+                offset.checked_add(8)?,
+                0,
+                u16::from_be_bytes([bytes[0], bytes[1]]),
+                u16::from_be_bytes([bytes[2], bytes[3]]),
+                0,
+                false,
+            )
+        } else {
+            parse_l4(data, data_end, offset, protocol, data_end)?
+        };
     // #10662: keep the capture-bound L4 parse EXACTLY as before. Passing a
     // declared bound through parse_l4 multiplied verifier states past the
     // kernel cap while the control build fit comfortably (current figures
@@ -2844,6 +3004,7 @@ fn parse_ipv6(
     // payload_len ends at the UDP header. Keep parsing ports and the packet,
     // but never let that out-of-datagram byte claim the packet as WG data.
     if protocol == PROTO_UDP
+        && (ctrl_flags & USERSPACE_CTRL_FLAG_WG_RX) != 0
         && !ipv6_udp_first_payload_byte_in_datagram(offset as usize, declared_end)
     {
         udp_wg_transport_data = false;
@@ -2862,7 +3023,7 @@ fn parse_ipv6(
         l3_offset,
         l4_offset: offset,
         udp_wg_transport_data,
-        is_fragment: walk.fragment_seen,
+        is_fragment: fragment_seen,
         tcp_flags_unknown: false,
         payload_offset,
         unresolved_ipv6_ext_chain: false,
@@ -3066,7 +3227,17 @@ fn parse_mpls(
 // docs/log/15854.md holds the dated history only. Do not re-inline without
 // re-measuring through cmd/shimverify.
 #[inline(always)]
+fn is_land_aligned(pkt: &ParsedPacket) -> bool {
+    let (src_lo, src_hi) = parsed_src_words(pkt);
+    let (dst_lo, dst_hi) = parsed_dst_words(pkt);
+    src_lo == dst_lo && src_hi == dst_hi
+}
+
+#[inline(always)]
 fn land_gate(pkt: &ParsedPacket, ingress_ifindex: u32) -> bool {
+    if !is_land_aligned(pkt) {
+        return false;
+    }
     xpf_global_land_gate(pkt as *const ParsedPacket, ingress_ifindex) != 0
 }
 
