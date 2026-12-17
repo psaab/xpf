@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/psaab/xpf/pkg/api"
@@ -23,10 +24,22 @@ func TestCNICheckRepairsMissingDaemonAttachment20040(t *testing.T) {
 
 	sockPath := filepath.Join(dir, "api.sock")
 	d := &daemon.Daemon{}
-	cniMgr := d.CNIManager()
+	noDPMgr := d.CNIManager()
+	capableMgr := daemon.NewCNIManagerWithPlumber(d, &recordingCNIPlumber19808{})
+	var mgrMu sync.Mutex
+	var activeMgr api.CNIManager = noDPMgr
+	setActiveMgr := func(m api.CNIManager) {
+		mgrMu.Lock()
+		activeMgr = m
+		mgrMu.Unlock()
+	}
 
 	cfg := api.Config{
-		CNIMgrFn: func() api.CNIManager { return cniMgr },
+		CNIMgrFn: func() api.CNIManager {
+			mgrMu.Lock()
+			defer mgrMu.Unlock()
+			return activeMgr
+		},
 	}
 	if myUID := os.Getuid(); myUID != 0 {
 		id := osident.ForUID(myUID)
@@ -80,8 +93,19 @@ func TestCNICheckRepairsMissingDaemonAttachment20040(t *testing.T) {
 	hostIf := "xpfpod20040"
 	b := NewLinuxBackend()
 
-	// Daemon starts empty (simulating lost attachment); ensureDaemonAttachment
-	// must detect absence via GET /api/v1/cni/ports and repair via POST /api/v1/cni/attach.
+	// #20615: repair against a no-dataplane daemon must fail closed and leave
+	// inventory empty rather than acknowledging an unplumbed pod.
+	if err := b.ensureDaemonAttachment(conf, hostIf, podIP, PodWireResult{}); err == nil {
+		t.Fatal("ensureDaemonAttachment unexpectedly succeeded against no-dataplane daemon (#20615)")
+	}
+	if len(noDPMgr.ListPorts()) != 0 {
+		t.Fatalf("expected 0 ports on no-dataplane daemon, got %+v", noDPMgr.ListPorts())
+	}
+
+	// Switch to a capable plumber-backed manager: ensureDaemonAttachment must
+	// detect absence via GET /api/v1/cni/ports and repair via POST /api/v1/cni/attach.
+	setActiveMgr(capableMgr)
+	cniMgr := capableMgr
 	if len(cniMgr.ListPorts()) != 0 {
 		t.Fatalf("expected 0 ports initially, got %d", len(cniMgr.ListPorts()))
 	}

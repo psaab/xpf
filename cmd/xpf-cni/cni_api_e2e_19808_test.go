@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/psaab/xpf/pkg/api"
@@ -24,15 +25,52 @@ func shortUnixTempDir19808(t *testing.T) string {
 	return dir
 }
 
+type recordingCNIPlumber19808 struct {
+	mu       sync.Mutex
+	attached map[string]api.CNIAttachRequest
+	detached []string
+}
+
+func (p *recordingCNIPlumber19808) AttachCNIPort(_ context.Context, req api.CNIAttachRequest) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.attached == nil {
+		p.attached = make(map[string]api.CNIAttachRequest)
+	}
+	p.attached[req.HostIf] = req
+	return nil
+}
+
+func (p *recordingCNIPlumber19808) DetachCNIPort(_ context.Context, hostIf string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.detached = append(p.detached, hostIf)
+	delete(p.attached, hostIf)
+	return nil
+}
+
 func TestCNIBackendToAPIServerDaemonEndToEnd19808(t *testing.T) {
 	d := &daemon.Daemon{}
-	cniMgr := d.CNIManager()
+	noDPMgr := d.CNIManager()
+	plumber := &recordingCNIPlumber19808{}
+	capableMgr := daemon.NewCNIManagerWithPlumber(d, plumber)
+	var mgrMu sync.Mutex
+	var activeMgr api.CNIManager = noDPMgr
+	setActiveMgr := func(m api.CNIManager) {
+		mgrMu.Lock()
+		activeMgr = m
+		mgrMu.Unlock()
+	}
 	myUID := os.Getuid()
 
 	// Use real Linux kernel SO_PEERCRED (PeerLookupFn: nil) WITH api-auth
 	// configured to prove cmd/xpf-cni authenticates locally without HTTP keys.
 	cfg := api.Config{
-		CNIMgrFn: func() api.CNIManager { return cniMgr },
+		CNIMgrFn: func() api.CNIManager {
+			mgrMu.Lock()
+			defer mgrMu.Unlock()
+			return activeMgr
+		},
 		Auth: &api.AuthConfig{
 			APIKeys: map[string]bool{"$2a$10$dummyverifier": true},
 		},
@@ -87,6 +125,23 @@ func TestCNIBackendToAPIServerDaemonEndToEnd19808(t *testing.T) {
 	}
 	podIP := netip.MustParsePrefix("10.244.2.15/24")
 	hostIf := HostIfName(conf.Name, "container-19808-abcdef", "eth0")
+
+	// #20615: a bare config-only daemon (dp == nil, no plumber) must fail
+	// closed on veth ADD with empty inventory while permitting idempotent DEL.
+	if err := backend.AttachDataplane(conf, hostIf, podIP, PodWireResult{HostIfName: hostIf}); err == nil {
+		t.Fatalf("LinuxBackend.AttachDataplane unexpectedly succeeded against no-dataplane daemon (#20615)")
+	}
+	if got := len(noDPMgr.ListPorts()); got != 0 {
+		t.Fatalf("expected 0 ports on no-dataplane daemon after rejected attach, got %d", got)
+	}
+	if err := backend.DetachDataplane(conf, hostIf); err != nil {
+		t.Fatalf("LinuxBackend.DetachDataplane failed on no-dataplane daemon: %v", err)
+	}
+
+	// Switch to a daemon CNI manager backed by an active plumber for positive
+	// end-to-end ADD / memif-rejection / idempotent DEL coverage.
+	setActiveMgr(capableMgr)
+	cniMgr := capableMgr
 
 	if err := backend.AttachDataplane(conf, hostIf, podIP, PodWireResult{HostIfName: hostIf}); err != nil {
 		t.Fatalf("LinuxBackend.AttachDataplane failed: %v", err)

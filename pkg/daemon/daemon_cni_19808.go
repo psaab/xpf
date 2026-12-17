@@ -31,12 +31,15 @@ const (
 	cniEphemeralPref     = 50
 )
 
-// cniDataplanePlumber abstracts dataplane port attach/detach so unit and
-// integration tests can verify CNI lifecycle without requiring root/AF_XDP.
-type cniDataplanePlumber interface {
+// CNIPlumber abstracts dataplane port attach/detach so tests and custom
+// backends can supply an explicit plumbing implementation (#19808, #20615).
+type CNIPlumber interface {
 	AttachCNIPort(ctx context.Context, req api.CNIAttachRequest) error
 	DetachCNIPort(ctx context.Context, hostIf string) error
 }
+
+// cniDataplanePlumber aliases CNIPlumber for internal daemon callers.
+type cniDataplanePlumber = CNIPlumber
 
 type daemonCNIPortManager struct {
 	d                 *Daemon
@@ -121,6 +124,13 @@ func newDaemonCNIPortManager(d *Daemon, plumber cniDataplanePlumber) *daemonCNIP
 		ports:             make(map[string]api.CNIPortInfo),
 		pendingRestore:    make(map[string]api.CNIPortInfo),
 	}
+}
+
+// NewCNIManagerWithPlumber constructs a daemon-backed ephemeral CNI port
+// manager with an explicit CNIPlumber implementation (#20615). A nil plumber
+// fails closed on attach unless d has a loaded, capable dataplane backend.
+func NewCNIManagerWithPlumber(d *Daemon, plumber CNIPlumber) api.CNIManager {
+	return newDaemonCNIPortManager(d, plumber)
 }
 
 // CNIManager returns the daemon's lazily-initialized ephemeral CNI port manager.
@@ -589,11 +599,14 @@ func (m *daemonCNIPortManager) plumbAttach(ctx context.Context, req api.CNIAttac
 		return m.plumber.AttachCNIPort(ctx, req)
 	}
 	if m.d == nil {
-		return nil
+		return fmt.Errorf("cni: dataplane not initialized; refusing attach of %q (#20615)", req.HostIf)
 	}
 	dp := m.d.dataplane()
 	if dp == nil {
-		return nil
+		return fmt.Errorf("cni: dataplane not loaded; refusing attach of %q (#20615)", req.HostIf)
+	}
+	if loader, ok := dp.(interface{ IsLoaded() bool }); ok && !loader.IsLoaded() {
+		return fmt.Errorf("cni: dataplane not loaded; refusing attach of %q (#20615)", req.HostIf)
 	}
 	if us := unwrapUserspaceManager(dp); us != nil {
 		// #19980: userspace-dp's PktIo runtime does not yet forward AF_PACKET

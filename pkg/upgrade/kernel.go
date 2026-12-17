@@ -42,6 +42,7 @@ package upgrade
 
 import (
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -475,10 +476,14 @@ type KernelRunner struct {
 	cfg KernelConfig
 }
 
-// NewKernelRunner builds a KernelRunner. Sys must be set.
+// NewKernelRunner builds a KernelRunner. Sys must be set and BeaconDeadline
+// must be non-negative (0 selects the 20s default).
 func NewKernelRunner(cfg KernelConfig) (*KernelRunner, error) {
 	if cfg.Sys == nil {
 		return nil, errors.New("kernel upgrade: Sys is required")
+	}
+	if cfg.BeaconDeadline < 0 {
+		return nil, fmt.Errorf("kernel upgrade: BeaconDeadline %s must not be negative", cfg.BeaconDeadline)
 	}
 	cfg.withDefaults()
 	return &KernelRunner{cfg: cfg}, nil
