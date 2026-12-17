@@ -463,6 +463,11 @@ func (d *Daemon) applyTailReconcilesWithContext(ctx context.Context, cfg *config
 	// and background DISCO/STUN punt + map sync loop.
 	d.reconcileTailscale(ctx, cfg)
 
+	// 17f. Reconcile owed L2 GARP/unsolicited-NA announcements for newly
+	// committed interface addresses, link-up recovery, and new IRB bridge
+	// members (#20936).
+	d.reconcileOwedL2Announce20936(cfg)
+
 	// 18. Refresh the DISPLAY sample of interface-monitor link state
 	// (#17132: display only; election debt is owned by pkg/cluster.Monitor).
 	if d.routing != nil && cfg.Chassis.Cluster != nil &&

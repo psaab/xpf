@@ -72,6 +72,7 @@ func (d *Daemon) transitGateWatch(refreshWake chan string) nlWatch[netlink.LinkU
 				d.markRouteListenerImmediately()
 				if update.IfInfomsg.Family != unix.AF_BRIDGE {
 					d.rssKeyReapplier().OnLinkUpdate(update)
+					d.notifyOwedL2AnnounceLinkUpdate20936(update)
 				}
 				d.updateForwardingLinkHealth(update)
 				linuxName := ""
