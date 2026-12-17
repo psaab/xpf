@@ -159,16 +159,73 @@ func CustomL7Assignments(cfg *config.Config) []CustomAppAssignment {
 	return out
 }
 
+// loadProtocolsFileFn is a test seam for counting protocols-file loads (#20872).
+var loadProtocolsFileFn = LoadProtocolsFile
+
 // protocolsFileRulesForConfig returns validated protocols-file rules when configured.
 func protocolsFileRulesForConfig(cfg *config.Config) []ProtocolsFileRule {
 	if cfg == nil || cfg.Services.AppID == nil || cfg.Services.AppID.ProtocolsFile == "" {
 		return nil
 	}
-	rules, err := LoadProtocolsFile(cfg.Services.AppID.ProtocolsFile)
+	rules, err := loadProtocolsFileFn(cfg.Services.AppID.ProtocolsFile)
 	if err != nil {
 		return nil
 	}
 	return rules
+}
+
+// ConfiguredCustomSignatureCount returns the number of configured custom L7 DPI
+// signatures across both inline `custom-application` entries and valid
+// `protocols-file` signature atoms, capped at MaxDPICustomApps and applying the
+// same collision/validity rules as dataplane lowering (#20805).
+func ConfiguredCustomSignatureCount(cfg *config.Config) int {
+	if cfg == nil || cfg.Services.AppID == nil {
+		return 0
+	}
+	customs := CustomL7Assignments(cfg)
+	idOwner := make(map[config.AssignedAppID]string, len(customs))
+	count := 0
+	for _, c := range customs {
+		if c.App == nil {
+			continue
+		}
+		if len(c.App.Hostnames) > 0 && !hasValidHostPattern(c.App.Hostnames) {
+			continue
+		}
+		if len(c.App.SNIs) > 0 && !hasValidHostPattern(c.App.SNIs) {
+			continue
+		}
+		idOwner[c.AppID] = strings.ToLower(strings.TrimSpace(c.Name))
+		count++
+	}
+	for _, r := range protocolsFileRulesForConfig(cfg) {
+		if count >= MaxDPICustomApps {
+			break
+		}
+		if r.DstIPPrefix != "" {
+			continue
+		}
+		normName := strings.ToLower(strings.TrimSpace(r.AppName))
+		if owner, exists := idOwner[r.AppID]; exists && owner != normName {
+			continue
+		}
+		if r.IPProto == 0 && r.DstPortLow == 0 && len(r.Hostnames) == 0 &&
+			len(r.SNIPatterns) == 0 && r.PayloadPrefixHex == "" {
+			continue
+		}
+		idOwner[r.AppID] = normName
+		count++
+	}
+	return count
+}
+
+func hasValidHostPattern(patterns []string) bool {
+	for _, pat := range patterns {
+		if ValidateHostPattern(pat) == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // DPIAppNameTable is an immutable, apply-time-built lookup table mapping
@@ -355,6 +412,7 @@ type DPIStats struct {
 	MaxBytes                uint32
 	PendingAction           string
 	CustomSignatures        uint32
+	HasCustomSignatures     bool
 	PacketsInspected        uint64
 	BytesInspected          uint64
 	FlowsClassified         uint64
@@ -387,7 +445,7 @@ func RenderStatistics(buf *strings.Builder, cfg *config.Config, stats *DPIStats)
 	maxPkts := DefaultDPIMaxPackets
 	maxBytes := DefaultDPIMaxBytes
 	pendingAction := "permit"
-	customCount := 0
+	customCount := ConfiguredCustomSignatureCount(cfg)
 	if cfg != nil && cfg.Services.AppID != nil {
 		if cfg.Services.AppID.MaxPackets > 0 {
 			maxPkts = cfg.Services.AppID.MaxPackets
@@ -398,7 +456,6 @@ func RenderStatistics(buf *strings.Builder, cfg *config.Config, stats *DPIStats)
 		if cfg.Services.AppID.PendingAction != "" {
 			pendingAction = cfg.Services.AppID.PendingAction
 		}
-		customCount = len(cfg.Services.AppID.CustomApps)
 	}
 	backend := "pure-rust-zero-alloc"
 	if stats != nil {
@@ -414,9 +471,6 @@ func RenderStatistics(buf *strings.Builder, cfg *config.Config, stats *DPIStats)
 		if stats.PendingAction != "" {
 			pendingAction = stats.PendingAction
 		}
-		if stats.CustomSignatures > 0 {
-			customCount = int(stats.CustomSignatures)
-		}
 	}
 
 	buf.WriteString("Application identification (AppID) L7 DPI statistics:\n")
@@ -425,7 +479,7 @@ func RenderStatistics(buf *strings.Builder, cfg *config.Config, stats *DPIStats)
 	fmt.Fprintf(buf, "  Inspection budget:           %d packets / %d bytes per flow\n", maxPkts, maxBytes)
 	fmt.Fprintf(buf, "  Pending policy action:       %s\n", termsafe.SanitizeForDisplay(pendingAction))
 	fmt.Fprintf(buf, "  Built-in L7 protocols:       %d\n", len(BuiltinL7Protocols))
-	fmt.Fprintf(buf, "  Custom L7 signatures:        %d\n", customCount)
+	fmt.Fprintf(buf, "  Custom L7 signatures:        %d configured\n", customCount)
 	buf.WriteString("\n")
 
 	if stats == nil {
@@ -435,6 +489,11 @@ func RenderStatistics(buf *strings.Builder, cfg *config.Config, stats *DPIStats)
 	}
 
 	buf.WriteString("Runtime counters:\n")
+	if stats.HasCustomSignatures || stats.CustomSignatures > 0 {
+		fmt.Fprintf(buf, "  Custom signatures loaded:    %d\n", stats.CustomSignatures)
+	} else {
+		buf.WriteString("  Custom signatures loaded:    unavailable\n")
+	}
 	fmt.Fprintf(buf, "  Packets inspected:           %d\n", stats.PacketsInspected)
 	fmt.Fprintf(buf, "  Bytes inspected:             %d\n", stats.BytesInspected)
 	fmt.Fprintf(buf, "  Flows classified:            %d\n", stats.FlowsClassified)

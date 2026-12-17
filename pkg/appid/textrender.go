@@ -31,7 +31,7 @@ func RenderStatus(buf *strings.Builder, cfg *config.Config) {
 	maxPkts := DefaultDPIMaxPackets
 	maxBytes := DefaultDPIMaxBytes
 	pendingAction := "permit"
-	customCount := 0
+	customCount := ConfiguredCustomSignatureCount(cfg)
 	if cfg != nil && cfg.Services.AppID != nil {
 		if cfg.Services.AppID.MaxPackets > 0 {
 			maxPkts = cfg.Services.AppID.MaxPackets
@@ -42,7 +42,6 @@ func RenderStatus(buf *strings.Builder, cfg *config.Config) {
 		if cfg.Services.AppID.PendingAction != "" {
 			pendingAction = cfg.Services.AppID.PendingAction
 		}
-		customCount = len(cfg.Services.AppID.CustomApps)
 	}
 
 	buf.WriteString("Application identification (AppID) status:\n")

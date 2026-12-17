@@ -27,6 +27,130 @@ func policyHasDynamicApp(pol *config.Policy) bool {
 	return pol != nil && (len(pol.Match.DynamicApplications) > 0 || len(pol.Match.ApplicationCategories) > 0)
 }
 
+// customL7AssignmentsFn is a test seam for counting appid.CustomL7Assignments
+// invocations per Match query (#20916).
+var customL7AssignmentsFn = appid.CustomL7Assignments
+
+// dynamicAppQueryMemo caches per-Match query resolution of the queried L7
+// application's canonical built-in protocol, custom-app base protocol, and
+// effective categories so many-rule / many-token misses build the sorted custom
+// assignment catalog at most once per Match call (#20916).
+type dynamicAppQueryMemo struct {
+	cfg               *config.Config
+	qApp              string
+	qIsHostEvidence   bool
+	qHostVal          string
+	qUnknown          bool
+	qCanonicalProto   string
+	customChecked     bool
+	isCustom          bool
+	assignmentsBuilt  bool
+	assignments       []appid.CustomAppAssignment
+	baseProtoResolved bool
+	baseProto         string
+	catsResolved      bool
+	cats              []string
+}
+
+func newDynamicAppQueryMemo(cfg *config.Config, qApp string) *dynamicAppQueryMemo {
+	qa := strings.TrimSpace(qApp)
+	h, isHost := stripHostPrefix(qa)
+	return &dynamicAppQueryMemo{
+		cfg:             cfg,
+		qApp:            qa,
+		qIsHostEvidence: isHost,
+		qHostVal:        h,
+		qUnknown:        isUnknownDynamicToken(qa),
+		qCanonicalProto: canonicalL7Proto(qa),
+	}
+}
+
+func (m *dynamicAppQueryMemo) isConfiguredCustom() bool {
+	if !m.customChecked {
+		m.isCustom = isConfiguredCustomApp(m.cfg, m.qApp)
+		m.customChecked = true
+	}
+	return m.isCustom
+}
+
+func (m *dynamicAppQueryMemo) getAssignments() []appid.CustomAppAssignment {
+	if !m.assignmentsBuilt {
+		m.assignments = customL7AssignmentsFn(m.cfg)
+		m.assignmentsBuilt = true
+	}
+	return m.assignments
+}
+
+func (m *dynamicAppQueryMemo) resolveBaseProto() string {
+	if m.baseProtoResolved {
+		return m.baseProto
+	}
+	m.baseProtoResolved = true
+	if m.cfg == nil || m.cfg.Services.AppID == nil || m.qApp == "" {
+		return ""
+	}
+	for _, c := range m.getAssignments() {
+		if c.App == nil {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(c.Name), m.qApp) || strings.EqualFold(strings.TrimSpace(c.App.Name), m.qApp) {
+			if p := strings.TrimSpace(c.App.Protocol); p != "" {
+				m.baseProto = canonicalL7Proto(p)
+			}
+			return m.baseProto
+		}
+	}
+	return ""
+}
+
+func (m *dynamicAppQueryMemo) resolveCategories() []string {
+	if m.catsResolved {
+		return m.cats
+	}
+	m.catsResolved = true
+	var cats []string
+	appendUnique := func(cat string) {
+		cat = strings.TrimSpace(cat)
+		if cat == "" {
+			return
+		}
+		for _, existing := range cats {
+			if strings.EqualFold(existing, cat) {
+				return
+			}
+		}
+		cats = append(cats, cat)
+	}
+	if p, ok := appid.LookupBuiltinL7Protocol(m.qApp); ok {
+		appendUnique(p.Category)
+	} else if m.cfg != nil && m.cfg.Services.AppID != nil && m.qApp != "" {
+		matchedCustom := false
+		for _, c := range m.getAssignments() {
+			if c.App != nil && strings.EqualFold(strings.TrimSpace(c.Name), m.qApp) {
+				if cat := strings.TrimSpace(c.App.Category); cat != "" {
+					appendUnique(cat)
+				} else {
+					appendUnique(appid.DefaultDPICustomCategory)
+				}
+				matchedCustom = true
+				break
+			}
+		}
+		if !matchedCustom && m.cfg.Services.AppID.ProtocolsFile != "" {
+			if cat := appid.CategoryForApp(m.cfg, m.qApp, 0); cat != "" {
+				appendUnique(cat)
+			}
+		}
+	}
+	if bp := m.resolveBaseProto(); bp != "" {
+		if p, ok := appid.LookupBuiltinL7Protocol(bp); ok {
+			appendUnique(p.Category)
+		}
+	}
+	m.cats = cats
+	return m.cats
+}
+
 // evalDynamicAppMatch evaluates a policy's L7 dynamic-application and
 // application-category constraints against optional query classification
 // evidence (#19638 / PM01), mirroring userspace-dp/src/policy_dpi.rs and
@@ -36,11 +160,25 @@ func policyHasDynamicApp(pol *config.Policy) bool {
 // ApplicationCategories so a definite mismatch (ruleMatchNo) on one dimension
 // overrides an indeterminate outcome on the other within the same rule.
 func evalDynamicAppMatch(cfg *config.Config, pol *config.Policy, qApp, qCat string) ruleMatchOutcome {
+	return evalDynamicAppMatchWithMemo(cfg, pol, qApp, qCat, nil)
+}
+
+func evalDynamicAppMatchWithMemo(cfg *config.Config, pol *config.Policy, qApp, qCat string, addressMemo *addressExpansionMemo) ruleMatchOutcome {
 	if !policyHasDynamicApp(pol) {
 		return ruleMatchYes
 	}
 	qApp = strings.TrimSpace(qApp)
 	qCat = strings.TrimSpace(qCat)
+
+	var dm *dynamicAppQueryMemo
+	if addressMemo != nil {
+		if addressMemo.dynApp == nil || addressMemo.dynApp.cfg != cfg || addressMemo.dynApp.qApp != qApp {
+			addressMemo.dynApp = newDynamicAppQueryMemo(cfg, qApp)
+		}
+		dm = addressMemo.dynApp
+	} else {
+		dm = newDynamicAppQueryMemo(cfg, qApp)
+	}
 
 	appOutcome := ruleMatchYes
 	if len(pol.Match.DynamicApplications) > 0 && !dynamicListContainsAny(pol.Match.DynamicApplications) {
@@ -49,13 +187,9 @@ func evalDynamicAppMatch(cfg *config.Config, pol *config.Policy, qApp, qCat stri
 		} else {
 			matched := false
 			hostIndeterminate := false
-			qIsHostEvidence := false
-			if _, ok := stripHostPrefix(qApp); ok {
-				qIsHostEvidence = true
-			}
-			qNoHostEvidence := !qIsHostEvidence && (canonicalL7Proto(qApp) != "" || isConfiguredCustomApp(cfg, qApp))
+			qNoHostEvidence := !dm.qIsHostEvidence && (dm.qCanonicalProto != "" || dm.isConfiguredCustom())
 			for _, pat := range pol.Match.DynamicApplications {
-				if dynamicAppTokenMatches(cfg, pat, qApp) {
+				if dynamicAppTokenMatchesWithMemo(dm, pat) {
 					matched = true
 					break
 				}
@@ -83,7 +217,7 @@ func evalDynamicAppMatch(cfg *config.Config, pol *config.Policy, qApp, qCat stri
 		if qCat != "" {
 			effCats = []string{qCat}
 		} else if qApp != "" {
-			effCats = resolveDynamicAppCategories(cfg, qApp)
+			effCats = dm.resolveCategories()
 		}
 		if len(effCats) == 0 {
 			catOutcome = ruleMatchDynamicIndeterminate
@@ -128,8 +262,12 @@ func dynamicListContainsAny(list []string) bool {
 // dynamicAppTokenMatches checks whether one authored dynamic-application token
 // matches query classification evidence qApp, mirroring policy_dpi.rs.
 func dynamicAppTokenMatches(cfg *config.Config, ruleToken, qApp string) bool {
+	return dynamicAppTokenMatchesWithMemo(newDynamicAppQueryMemo(cfg, qApp), ruleToken)
+}
+
+func dynamicAppTokenMatchesWithMemo(dm *dynamicAppQueryMemo, ruleToken string) bool {
 	rt := strings.TrimSpace(ruleToken)
-	qa := strings.TrimSpace(qApp)
+	qa := dm.qApp
 	if rt == "" || qa == "" {
 		return false
 	}
@@ -137,17 +275,17 @@ func dynamicAppTokenMatches(cfg *config.Config, ruleToken, qApp string) bool {
 		return true
 	}
 	if isUnknownDynamicToken(rt) {
-		return isUnknownDynamicToken(qa)
+		return dm.qUnknown
 	}
 	if pat, ok := stripHostPrefix(rt); ok {
-		if h, hasPfx := stripHostPrefix(qa); hasPfx {
-			return matchHostPattern(pat, h)
+		if dm.qIsHostEvidence {
+			return matchHostPattern(pat, dm.qHostVal)
 		}
 		// #20110: Never interpret protocol-only tokens (junos:HTTP), unknown/none
 		// sentinels, or configured custom app names as raw hostnames when
 		// evaluating sni:/host: patterns (prevents substring patterns like
 		// sni:*http* or sni:*cdn* from falsely matching non-host tokens).
-		if isUnknownDynamicToken(qa) || canonicalL7Proto(qa) != "" || isConfiguredCustomApp(cfg, qa) {
+		if dm.qUnknown || dm.qCanonicalProto != "" || dm.isConfiguredCustom() {
 			return false
 		}
 		return matchHostPattern(pat, qa)
@@ -156,13 +294,13 @@ func dynamicAppTokenMatches(cfg *config.Config, ruleToken, qApp string) bool {
 		return true
 	}
 	if rp := canonicalL7Proto(rt); rp != "" {
-		if rp == canonicalL7Proto(qa) {
+		if rp == dm.qCanonicalProto {
 			return true
 		}
 		// #20111: Mirror policy_dpi.rs where a flow classified as a custom app
 		// retains its underlying base L7Proto and matches rules referencing
 		// that protocol.
-		if bp := resolveCustomAppBaseProto(cfg, qa); bp != "" && rp == bp {
+		if bp := dm.resolveBaseProto(); bp != "" && rp == bp {
 			return true
 		}
 	}
@@ -315,7 +453,7 @@ func resolveCustomAppBaseProto(cfg *config.Config, qApp string) string {
 	if qa == "" {
 		return ""
 	}
-	for _, c := range appid.CustomL7Assignments(cfg) {
+	for _, c := range customL7AssignmentsFn(cfg) {
 		if c.App == nil {
 			continue
 		}

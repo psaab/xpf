@@ -2,6 +2,7 @@ package policymatch
 
 import (
 	"fmt"
+	"iter"
 	"slices"
 	"sort"
 	"strings"
@@ -136,6 +137,10 @@ func AnalyzePolicyShadowing(cfg *config.Config) []string {
 // not emit (the same exclusion globalScopeCovers applies within the global
 // list, #5720).
 func analyzeCrossTierGlobalShadowing(cfg *config.Config, pairs []*config.ZonePairPolicies, findings []string) []string {
+	return analyzeCrossTierGlobalShadowingWithSource(cfg, ConfigZonePairStanzas(cfg), findings)
+}
+
+func analyzeCrossTierGlobalShadowingWithSource(cfg *config.Config, stanzaSrc iter.Seq[ZonePairStanza], findings []string) []string {
 	// Effective (surviving) transit zone set: authored inventory minus the
 	// quarantine exclusions the snapshot builder prunes with and minus
 	// functional (host-only) zones (#16831/#19294, mirroring Rust's
@@ -172,6 +177,10 @@ func analyzeCrossTierGlobalShadowing(cfg *config.Config, pairs []*config.ZonePai
 		}
 		return out
 	}
+	var (
+		stanzasBuilt bool
+		stanzas      []ZonePairStanza
+	)
 	for _, global := range cfg.Security.GlobalPolicies {
 		if global == nil {
 			continue
@@ -196,57 +205,73 @@ func analyzeCrossTierGlobalShadowing(cfg *config.Config, pairs []*config.ZonePai
 		if total == 0 {
 			continue
 		}
-		type cover struct {
-			rule string
-			same bool // coverer shares the global's action
+		// #20788: materialize the ordered stanza/rule inventory and scrub state
+		// once per cross-tier analysis rather than rebuilding it on every
+		// concrete (from, to) pair.
+		if !stanzasBuilt {
+			stanzas = materializeZonePairStanzas(stanzaSrc)
+			stanzasBuilt = true
 		}
-		covered := make(map[[2]string]cover)
 		// #12893/#15238: first-cover wins must follow RUNTIME tier
 		// precedence (exact, then single-wildcard merged in config order,
 		// then both-any), not the lexicographical pair sort. #17075: that
-		// order is now the shared ZonePairStream (StreamTransit) — the
-		// per-pair tierOf copy and its three nested pass loops are gone.
-		stanzaSrc := ConfigZonePairStanzas(cfg)
+		// order is now the shared ZonePairStream (StreamTransit).
+		// #20850: track witnesses deterministically in ordered (from, to)
+		// traversal rather than iterating a map; record a differing-action
+		// witness explicitly so SHADOWED never cites a same-action rule.
+		coveredCount := 0
+		sameCount := 0
+		var (
+			firstRule     string
+			firstDiffRule string
+			firstDiffPair [2]string
+		)
 		for _, f := range fromSet {
 			for _, t := range toSet {
-				k := [2]string{f, t}
-				for ref := range ZonePairStream(stanzaSrc, f, t, StreamTransit) {
+				for ref := range zonePairStreamPrepared(stanzas, f, t, StreamTransit) {
 					if !policyMatchIsSuperset(ref.Policy, global) {
 						continue
 					}
-					covered[k] = cover{rule: ref.Policy.Name, same: ref.Policy.Action == global.Action}
+					coveredCount++
+					if firstRule == "" {
+						firstRule = ref.Policy.Name
+					}
+					if ref.Policy.Action == global.Action {
+						sameCount++
+					} else if firstDiffRule == "" {
+						firstDiffRule = ref.Policy.Name
+						firstDiffPair = [2]string{f, t}
+					}
 					break
 				}
 			}
 		}
-		if len(covered) == 0 {
+		if coveredCount == 0 {
 			continue
 		}
-		allSame := true
-		var firstRule string
-		for _, c := range covered {
-			if firstRule == "" {
-				firstRule = c.rule
-			}
-			if !c.same {
-				allSame = false
-			}
-		}
-		if len(covered) == total {
-			if allSame {
+		if coveredCount == total {
+			if sameCount == coveredCount {
 				findings = append(findings, fmt.Sprintf(
 					"  [global] policy %q is REDUNDANT: earlier zone-pair policies already match its entire scope with the same action (e.g. %q)",
 					global.Name, firstRule))
-			} else {
+			} else if sameCount == 0 {
 				findings = append(findings, fmt.Sprintf(
 					"  [global] policy %q is SHADOWED: earlier zone-pair policies cover its entire scope with a different action (e.g. %q)",
-					global.Name, firstRule))
+					global.Name, firstDiffRule))
+			} else {
+				findings = append(findings, fmt.Sprintf(
+					"  [global] policy %q is SHADOWED: earlier zone-pair policies cover its entire scope, including at least one with a different action (e.g. %q on %s->%s)",
+					global.Name, firstDiffRule, firstDiffPair[0], firstDiffPair[1]))
 			}
 			continue
 		}
+		witness := firstRule
+		if firstDiffRule != "" {
+			witness = firstDiffRule
+		}
 		findings = append(findings, fmt.Sprintf(
 			"  [global] policy %q is PARTIALLY SHADOWED: %d of %d zone pairs covered by earlier zone-pair policies (e.g. %q)",
-			global.Name, len(covered), total, firstRule))
+			global.Name, coveredCount, total, witness))
 	}
 	return findings
 }

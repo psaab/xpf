@@ -107,31 +107,51 @@ func zonePairStreamOrdered(src iter.Seq[ZonePairStanza], applies func(from, to s
 		// (up to 3x), and a Seq cannot be replayed. Stanzas are few (one per
 		// authored zone-pair) and StanzaRef is a small value, so this is one
 		// bounded slice, not a copy of the rule bodies.
-		var stanzas []ZonePairStanza
-		for st := range src {
-			stanzas = append(stanzas, st)
-		}
-		maxTier := 2
-		if singlePass {
-			maxTier = 0
-		}
-		for tier := 0; tier <= maxTier; tier++ {
-			for _, st := range stanzas {
-				if !applies(st.From, st.To) {
-					continue
-				}
-				stanzaTier := ZonePairPolicyFilterTier(st.From, st.To)
-				if !singlePass && stanzaTier != tier {
-					continue
-				}
-				for _, ref := range st.Rules {
-					ref.Tier = stanzaTier
-					if !yield(ref) {
-						return
-					}
+		stanzas := materializeZonePairStanzas(src)
+		yieldZonePairStanzasOrdered(stanzas, applies, singlePass, yield)
+	}
+}
+
+func materializeZonePairStanzas(src iter.Seq[ZonePairStanza]) []ZonePairStanza {
+	if src == nil {
+		return nil
+	}
+	var stanzas []ZonePairStanza
+	for st := range src {
+		stanzas = append(stanzas, st)
+	}
+	return stanzas
+}
+
+func yieldZonePairStanzasOrdered(stanzas []ZonePairStanza, applies func(from, to string) bool, singlePass bool, yield func(StanzaRef) bool) {
+	maxTier := 2
+	if singlePass {
+		maxTier = 0
+	}
+	for tier := 0; tier <= maxTier; tier++ {
+		for _, st := range stanzas {
+			if !applies(st.From, st.To) {
+				continue
+			}
+			stanzaTier := ZonePairPolicyFilterTier(st.From, st.To)
+			if !singlePass && stanzaTier != tier {
+				continue
+			}
+			for _, ref := range st.Rules {
+				ref.Tier = stanzaTier
+				if !yield(ref) {
+					return
 				}
 			}
 		}
+	}
+}
+
+func zonePairStreamPrepared(stanzas []ZonePairStanza, from, to string, mode ZonePairStreamMode) iter.Seq[StanzaRef] {
+	applies := zonePairStreamPredicate(from, to, mode)
+	singlePass := mode == StreamView && from == "" && to == ""
+	return func(yield func(StanzaRef) bool) {
+		yieldZonePairStanzasOrdered(stanzas, applies, singlePass, yield)
 	}
 }
 

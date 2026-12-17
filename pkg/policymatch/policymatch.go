@@ -2662,7 +2662,7 @@ func ruleMatchOutcomeWithMemo(cfg *config.Config, q Query, pol *config.Policy, d
 	// #19638 (PM01): L7 dynamic-application / application-category evaluation.
 	// Evaluate L7 even when geoOutcome is unresolved so a definite L7 mismatch
 	// on the same rule still eliminates it instead of returning GeoIPUnresolved.
-	dynOutcome := evalDynamicAppMatch(cfg, pol, q.DynamicApplication, q.ApplicationCategory)
+	dynOutcome := evalDynamicAppMatchWithMemo(cfg, pol, q.DynamicApplication, q.ApplicationCategory, addressMemo)
 	if dynOutcome == ruleMatchNo {
 		srcMemo.adoptCache()
 		dstMemo.adoptCache()
@@ -2704,6 +2704,8 @@ type addressExpansionMemo struct {
 	geoUnresolvedReason string
 	srcGeo              cachedGeoLookup
 	dstGeo              cachedGeoLookup
+	// #20916: query-level lazy cache for custom L7 base protocol & categories.
+	dynApp *dynamicAppQueryMemo
 }
 
 // ruleScope returns a per-rule child memo (#14337): it shares the parent's

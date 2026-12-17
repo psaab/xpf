@@ -203,7 +203,7 @@ func ResolveSessionNameWithIndex(appNames map[config.AssignedAppID]string, cfg *
 			return name
 		}
 		if cfg != nil && cfg.Services.ApplicationIdentification {
-			if name := ResolveDPIAppName(cfg, appID); name != "" {
+			if name := resolveDPIAppNameWithIndex(cfg, fallback, appID); name != "" {
 				return name
 			}
 		}
@@ -337,6 +337,28 @@ type FallbackIndex struct {
 	fullIDs map[string]config.AssignedAppID
 	fullErr error
 	fullOK  bool
+	// dpiNames caches the per-request immutable DPI AppID -> name table on
+	// first non-builtin miss so repeated file-defined session rows never reopen
+	// and reparse protocols-file per row (#20872).
+	dpiNames *DPIAppNameTable
+	dpiCfg   *config.Config
+}
+
+func resolveDPIAppNameWithIndex(cfg *config.Config, fallback *FallbackIndex, appID config.AssignedAppID) string {
+	if appID == 0 {
+		return ""
+	}
+	if p, ok := builtinL7ByID[appID]; ok {
+		return p.Name
+	}
+	if fallback != nil {
+		if fallback.dpiNames == nil || fallback.dpiCfg != cfg {
+			fallback.dpiNames = NewDPIAppNameTable(cfg)
+			fallback.dpiCfg = cfg
+		}
+		return fallback.dpiNames.Lookup(appID)
+	}
+	return ResolveDPIAppName(cfg, appID)
 }
 
 // NewFallbackIndex builds the per-request collision index for cfg. A nil cfg
