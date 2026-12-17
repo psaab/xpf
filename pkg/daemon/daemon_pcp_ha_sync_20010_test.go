@@ -267,7 +267,9 @@ func TestDaemonPCPHASyncStandbyAnnounceGateStaleInstanceAndOverflow20010(t *test
 	ssOld := cluster.NewSessionSync("127.0.0.1:0", "127.0.0.1:0", nil)
 	ssNew := cluster.NewSessionSync("127.0.0.1:0", "127.0.0.1:0", nil)
 	standby.wirePCPLeaseSyncCallbacks(ssOld)
-	standby.sessionSync = ssNew
+	standby.clusterCommsMu.Lock()
+	standby.setSessionSyncLocked(ssNew)
+	standby.clusterCommsMu.Unlock()
 	ssOld.OnPCPLeaseSync(cluster.PCPLeaseSyncMsg{
 		Op:    cluster.PCPLeaseSyncSnapshot,
 		Epoch: 9999,

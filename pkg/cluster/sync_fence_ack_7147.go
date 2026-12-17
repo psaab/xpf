@@ -245,12 +245,19 @@ const (
 	// older peer advertising only capFlag2PCPLeaseSync fall back to legacy
 	// PCPLeaseSyncSnapshotChunk (op 4).
 	capFlag3PCPLeaseSnapshotChunkMeta uint8 = 1 << 0
+	// capFlag3PCPLeaseSnapshotRequest (#20628): the peer accepts
+	// PCPLeaseSyncSnapshotRequest (op 6 inside syncMsgPCPLeaseSync) so a
+	// standby whose local userspace helper restarted can request an
+	// authoritative PCP lease+epoch snapshot over an existing healthy
+	// SessionSync stream without sending an empty standby snapshot or tripping
+	// MalformedRecordsDropped on pre-#20628 peers.
+	capFlag3PCPLeaseSnapshotRequest uint8 = 1 << 1
 )
 
 // localCapabilityFlags3 is what this build advertises in the third capability
-// byte (#20645), appended immediately after localCapabilityFlags2 in
+// byte (#20645, #20628), appended immediately after localCapabilityFlags2 in
 // syncMsgPeerCapabilities.
-const localCapabilityFlags3 = capFlag3PCPLeaseSnapshotChunkMeta
+const localCapabilityFlags3 = capFlag3PCPLeaseSnapshotChunkMeta | capFlag3PCPLeaseSnapshotRequest
 
 // localCapabilityFlags is what this build advertises. It is a compile-time
 // constant: the capability is a property of the BINARY, not of runtime
@@ -556,6 +563,13 @@ func (s *SessionSync) PCPLeaseSyncCapable() bool {
 // inventory/completion metadata for multi-frame snapshot pruning.
 func (s *SessionSync) PCPLeaseSnapshotChunkMetaCapable() bool {
 	return s != nil && uint8(s.peerIncarnationState().peerCapabilityFlags3.Load())&capFlag3PCPLeaseSnapshotChunkMeta != 0
+}
+
+// PCPLeaseSnapshotRequestCapable reports whether the current peer advertised
+// support for PCPLeaseSyncSnapshotRequest (op 6, #20628) so a standby can
+// request an authoritative PCP lease+epoch refresh after helper state loss.
+func (s *SessionSync) PCPLeaseSnapshotRequestCapable() bool {
+	return s != nil && uint8(s.peerIncarnationState().peerCapabilityFlags3.Load())&capFlag3PCPLeaseSnapshotRequest != 0
 }
 
 func (s *SessionSync) storePeerCapabilityFlags3(flags uint32) {

@@ -32,13 +32,14 @@ const (
 
 var pcpSnapshotIDGen atomic.Uint64
 
-// PCPLeaseSyncOp classifies a replicated PCP HA sync frame (#20010, #20645).
+// PCPLeaseSyncOp classifies a replicated PCP HA sync frame (#20010, #20645, #20628).
 const (
 	PCPLeaseSyncUpsert            uint8 = 1
 	PCPLeaseSyncDelete            uint8 = 2
 	PCPLeaseSyncSnapshot          uint8 = 3
 	PCPLeaseSyncSnapshotChunk     uint8 = 4 // legacy upsert-only chunk (no metadata)
 	PCPLeaseSyncSnapshotChunkMeta uint8 = 5 // metadata-bearing chunk (#20645)
+	PCPLeaseSyncSnapshotRequest   uint8 = 6 // standby-initiated authoritative snapshot request (#20628)
 )
 
 func validPCPLeaseSyncOp(op uint8) bool {
@@ -46,7 +47,8 @@ func validPCPLeaseSyncOp(op uint8) bool {
 		op == PCPLeaseSyncDelete ||
 		op == PCPLeaseSyncSnapshot ||
 		op == PCPLeaseSyncSnapshotChunk ||
-		op == PCPLeaseSyncSnapshotChunkMeta
+		op == PCPLeaseSyncSnapshotChunkMeta ||
+		op == PCPLeaseSyncSnapshotRequest
 }
 
 // PCPLeaseSyncMsg is one decoded HA PCP lease/epoch replication frame (#20010).
@@ -172,6 +174,11 @@ func encodePCPLeaseSyncMsg(msg PCPLeaseSyncMsg) ([]byte, error) {
 	if !validPCPLeaseSyncOp(msg.Op) {
 		return nil, fmt.Errorf("invalid PCP sync op %d", msg.Op)
 	}
+	if msg.Op == PCPLeaseSyncSnapshotRequest {
+		if len(msg.Leases) != 0 || msg.Epoch != 0 {
+			return nil, fmt.Errorf("invalid PCP snapshot request: epoch=%d leases=%d (want 0)", msg.Epoch, len(msg.Leases))
+		}
+	}
 	if len(msg.Leases) > maxPCPLeaseRecords {
 		return nil, fmt.Errorf("too many PCP sync leases: %d > %d", len(msg.Leases), maxPCPLeaseRecords)
 	}
@@ -222,6 +229,9 @@ func decodePCPLeaseSyncMsg(data []byte) (PCPLeaseSyncMsg, bool) {
 	epoch := binary.LittleEndian.Uint32(data[2:6])
 	count := binary.LittleEndian.Uint32(data[6:10])
 	if count > maxPCPLeaseRecords {
+		return PCPLeaseSyncMsg{}, false
+	}
+	if op == PCPLeaseSyncSnapshotRequest && (count != 0 || epoch != 0) {
 		return PCPLeaseSyncMsg{}, false
 	}
 	if count == 0 && (op == PCPLeaseSyncUpsert || op == PCPLeaseSyncDelete || op == PCPLeaseSyncSnapshotChunkMeta) {
@@ -416,6 +426,27 @@ func (s *SessionSync) QueuePCPLeaseDelete(rec pcp.SyncLease) bool {
 		Op:     PCPLeaseSyncDelete,
 		Epoch:  rec.Epoch,
 		Leases: []pcp.SyncLease{rec},
+	})
+}
+
+// QueuePCPLeaseSnapshotRequest asks the HA peer to push an authoritative
+// PCP lease+epoch snapshot over SessionSync (#20628). Withheld until the peer
+// advertises both capFlag2PCPLeaseSync and capFlag3PCPLeaseSnapshotRequest so
+// pre-#20628 peers never observe an unknown op or increment
+// MalformedRecordsDropped during rolling upgrades.
+func (s *SessionSync) QueuePCPLeaseSnapshotRequest() bool {
+	if s == nil {
+		return false
+	}
+	if !s.peerCapabilitiesLearned() || !s.PCPLeaseSyncCapable() || !s.PCPLeaseSnapshotRequestCapable() {
+		return false
+	}
+	conn := s.getActiveConn()
+	if conn == nil {
+		return false
+	}
+	return s.sendPCPLeaseSyncMsgOnConn(conn, PCPLeaseSyncMsg{
+		Op: PCPLeaseSyncSnapshotRequest,
 	})
 }
 

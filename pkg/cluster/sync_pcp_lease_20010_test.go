@@ -59,6 +59,7 @@ func TestPCPLeaseSyncWireRoundTrip20010(t *testing.T) {
 		{name: "empty_snapshot", msg: PCPLeaseSyncMsg{Op: PCPLeaseSyncSnapshot, Epoch: 4245, Leases: []pcp.SyncLease{}}},
 		{name: "snapshot_chunk_legacy", msg: PCPLeaseSyncMsg{Op: PCPLeaseSyncSnapshotChunk, Epoch: 4246, Leases: sample}},
 		{name: "snapshot_chunk_meta", msg: PCPLeaseSyncMsg{Op: PCPLeaseSyncSnapshotChunkMeta, Epoch: 4247, SnapshotID: 42, ChunkIndex: 0, ChunkTotal: 2, Leases: sample}},
+		{name: "snapshot_request", msg: PCPLeaseSyncMsg{Op: PCPLeaseSyncSnapshotRequest, Leases: []pcp.SyncLease{}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw, err := encodePCPLeaseSyncMsg(tc.msg)
@@ -182,6 +183,15 @@ func TestPCPLeaseSyncDecodeRejectsMalformed20010(t *testing.T) {
 	binary.LittleEndian.PutUint32(hugeTotalChunk[22:26], maxPCPLeaseSnapshotChunks+1)
 	emptyCountChunk := append([]byte(nil), validChunk[:pcpLeaseHeaderLen+pcpLeaseChunkMetaLen]...)
 	binary.LittleEndian.PutUint32(emptyCountChunk[6:10], 0)
+	validReq, err := encodePCPLeaseSyncMsg(PCPLeaseSyncMsg{Op: PCPLeaseSyncSnapshotRequest})
+	if err != nil {
+		t.Fatalf("encode valid snapshot request: %v", err)
+	}
+	reqNonZeroEpoch := append([]byte(nil), validReq...)
+	binary.LittleEndian.PutUint32(reqNonZeroEpoch[2:6], 1)
+	reqNonZeroCount := append([]byte(nil), validReq...)
+	binary.LittleEndian.PutUint32(reqNonZeroCount[6:10], 1)
+	reqTrailing := append(append([]byte(nil), validReq...), 0x55)
 
 	cases := []struct {
 		name string
@@ -205,6 +215,9 @@ func TestPCPLeaseSyncDecodeRejectsMalformed20010(t *testing.T) {
 		{"chunk_index_oob", oobIndexChunk},
 		{"chunk_total_exceeds_cap", hugeTotalChunk},
 		{"chunk_empty_count", emptyCountChunk},
+		{"snapshot_req_nonzero_epoch", reqNonZeroEpoch},
+		{"snapshot_req_nonzero_count", reqNonZeroCount},
+		{"snapshot_req_trailing", reqTrailing},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -464,5 +477,101 @@ func TestPCPLeaseSyncChunkedSnapshotMetadataAndRecvEpoch20645(t *testing.T) {
 	}
 	if legacyGot[0].SnapshotID != 0 || legacyGot[0].ChunkTotal != 0 {
 		t.Fatalf("legacy fallback chunk carried metadata: id=%d total=%d", legacyGot[0].SnapshotID, legacyGot[0].ChunkTotal)
+	}
+}
+
+func TestPCPLeaseSyncSnapshotRequestCapabilityAndLegacyCompat20628(t *testing.T) {
+	t.Parallel()
+
+	sender := NewSessionSync("127.0.0.1:0", "127.0.0.1:0", nil)
+	recv := NewSessionSync("127.0.0.1:0", "127.0.0.1:0", nil)
+
+	var got []PCPLeaseSyncMsg
+	recv.OnPCPLeaseSync = func(msg PCPLeaseSyncMsg) {
+		got = append(got, msg)
+	}
+
+	localConn, peerConn := net.Pipe()
+	defer localConn.Close()
+	defer peerConn.Close()
+	sender.installConn(0, localConn)
+
+	// 1. Withhold before capabilities learned.
+	if sender.QueuePCPLeaseSnapshotRequest() {
+		t.Fatal("QueuePCPLeaseSnapshotRequest must withhold before capabilities are learned")
+	}
+
+	// 2. Rolling-upgrade compat: withhold against pre-#20628 peers advertising
+	// capFlag2PCPLeaseSync (and even #20645 capFlag3PCPLeaseSnapshotChunkMeta)
+	// without capFlag3PCPLeaseSnapshotRequest.
+	sender.peerSnaps.peerSnapshotProtocol.Store(1)
+	sender.storePeerCapabilityFlags2(uint32(capFlag2PCPLeaseSync))
+	sender.storePeerCapabilityFlags3(uint32(capFlag3PCPLeaseSnapshotChunkMeta))
+	if sender.PCPLeaseSnapshotRequestCapable() {
+		t.Fatal("PCPLeaseSnapshotRequestCapable = true without capFlag3PCPLeaseSnapshotRequest")
+	}
+	if sender.QueuePCPLeaseSnapshotRequest() {
+		t.Fatal("QueuePCPLeaseSnapshotRequest must withhold for pre-#20628 peer")
+	}
+	if drops := sender.stats.MalformedRecordsDropped.Load(); drops != 0 {
+		t.Fatalf("MalformedRecordsDropped = %d after legacy withhold, want 0", drops)
+	}
+
+	// 3. Encoder rejects non-empty or non-zero-epoch snapshot request.
+	if _, err := encodePCPLeaseSyncMsg(PCPLeaseSyncMsg{Op: PCPLeaseSyncSnapshotRequest, Epoch: 7}); err == nil {
+		t.Fatal("encodePCPLeaseSyncMsg accepted non-zero epoch on snapshot request")
+	}
+	if _, err := encodePCPLeaseSyncMsg(PCPLeaseSyncMsg{
+		Op: PCPLeaseSyncSnapshotRequest,
+		Leases: []pcp.SyncLease{{
+			Opcode:   pcp.OpMap,
+			Proto:    17,
+			Internal: netip.MustParseAddrPort("100.64.0.10:5060"),
+		}},
+	}); err == nil {
+		t.Fatal("encodePCPLeaseSyncMsg accepted leases on snapshot request")
+	}
+
+	// 4. Capable peer sends op=6 over live pipe; receiver accepts, rejects
+	// replay, and withholds #16041 liveness credit when OnPCPLeaseSync is nil.
+	sender.storePeerCapabilityFlags3(uint32(capFlag3PCPLeaseSnapshotChunkMeta | capFlag3PCPLeaseSnapshotRequest))
+	if !sender.PCPLeaseSnapshotRequestCapable() {
+		t.Fatal("PCPLeaseSnapshotRequestCapable = false after storing capFlag3PCPLeaseSnapshotRequest")
+	}
+
+	done := make(chan bool, 1)
+	go func() {
+		done <- sender.QueuePCPLeaseSnapshotRequest()
+	}()
+
+	_ = peerConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var hdr [syncHeaderSize]byte
+	if _, err := io.ReadFull(peerConn, hdr[:]); err != nil {
+		t.Fatalf("read snapshot request header: %v", err)
+	}
+	if hdr[4] != syncMsgPCPLeaseSync {
+		t.Fatalf("frame type = %d, want %d", hdr[4], syncMsgPCPLeaseSync)
+	}
+	plen := binary.LittleEndian.Uint32(hdr[8:12])
+	payload := make([]byte, plen)
+	if _, err := io.ReadFull(peerConn, payload); err != nil {
+		t.Fatalf("read snapshot request payload: %v", err)
+	}
+	if !<-done {
+		t.Fatal("QueuePCPLeaseSnapshotRequest returned false for capable peer")
+	}
+
+	unhooked := NewSessionSync("127.0.0.1:0", "127.0.0.1:0", nil)
+	if unhooked.handleMessage(nil, syncMsgPCPLeaseSync, payload) {
+		t.Fatal("handleMessage returned true for snapshot request with nil OnPCPLeaseSync")
+	}
+	if !recv.handleMessage(nil, syncMsgPCPLeaseSync, payload) {
+		t.Fatal("receiver rejected valid PCPLeaseSyncSnapshotRequest")
+	}
+	if recv.handleMessage(nil, syncMsgPCPLeaseSync, payload) {
+		t.Fatal("receiver accepted replayed PCPLeaseSyncSnapshotRequest")
+	}
+	if len(got) != 1 || got[0].Op != PCPLeaseSyncSnapshotRequest || got[0].Epoch != 0 || len(got[0].Leases) != 0 {
+		t.Fatalf("received snapshot request = %+v, want 1 empty op=6 frame", got)
 	}
 }

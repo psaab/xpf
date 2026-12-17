@@ -85,11 +85,13 @@ type daemonPCPBackend struct {
 	// caller (pre-check hook, async notifier, or reconcilePCP) without locking
 	// d.pcpMu.
 	activeListener atomic.Pointer[pcp.Listener]
-	// #20010/#20180: optional HA posture hooks; pure standbys withhold
-	// Epoch=0 unsolicited ANNOUNCE datagrams and primary helper resets nudge a
-	// fresh PCP snapshot to the peer.
-	canAnnounceFn   func() bool
-	onHelperResetFn func()
+	// #20010/#20180/#20628: optional HA posture hooks; pure standbys withhold
+	// Epoch=0 unsolicited ANNOUNCE datagrams, primary helper resets nudge a
+	// fresh PCP snapshot to the peer, and standby helper resets/recoveries
+	// request an authoritative snapshot refresh from the primary.
+	canAnnounceFn       func() bool
+	onHelperResetFn     func(uint64)
+	onHelperAvailableFn func(uint64)
 }
 
 type pcpPinMeta struct {
@@ -191,10 +193,15 @@ func (b *daemonPCPBackend) reconcileHelperGeneration(srv *pcp.Server, now time.T
 		return
 	}
 	if tracked == 0 {
+		var onAvail func(uint64)
 		if srv != nil {
 			b.trackedHelperGen.Store(curGen)
+			onAvail = b.onHelperAvailableFn
 		}
 		b.genMu.Unlock()
+		if onAvail != nil && curGen != 0 {
+			onAvail(curGen)
+		}
 		return
 	}
 	slog.Warn("pcp: userspace helper generation changed; resetting leases and epoch",
@@ -226,7 +233,7 @@ func (b *daemonPCPBackend) reconcileHelperGeneration(srv *pcp.Server, now time.T
 		}
 	}
 	if onReset != nil {
-		onReset()
+		onReset(curGen)
 	}
 }
 
@@ -1141,16 +1148,7 @@ func (d *Daemon) pcpDPClient() pcpDataplaneClient {
 }
 
 func (d *Daemon) reconcilePCPHelperGenerationNow() {
-	if d == nil || d.pcpShuttingDown.Load() {
-		return
-	}
-	d.pcpMu.Lock()
-	srv := d.pcpSrv
-	backend := d.pcpBackend
-	d.pcpMu.Unlock()
-	if backend != nil {
-		backend.reconcileHelperGeneration(srv, time.Now())
-	}
+	d.reconcilePCPHelperGenerationAt(time.Now())
 }
 
 func (d *Daemon) emitPCPStateLossAnnounceOn(ln *pcp.Listener, reason string, now time.Time) {
@@ -1249,14 +1247,7 @@ func (d *Daemon) reconcilePCP(cfg *config.Config) {
 	if d.pcpBackend == nil {
 		d.pcpBackend = newDaemonPCPBackend(d.pcpDPClient)
 	}
-	d.pcpBackend.genMu.Lock()
-	d.pcpBackend.canAnnounceFn = func() bool { return !d.pcpLeaseSyncIsPureStandby() }
-	d.pcpBackend.onHelperResetFn = func() {
-		if !d.pcpLeaseSyncIsPureStandby() {
-			d.nudgePCPLeaseSync()
-		}
-	}
-	d.pcpBackend.genMu.Unlock()
+	d.wirePCPBackendHAHooks(d.pcpBackend)
 	d.pcpBackend.reportUnresolvedBindings(unresolved)
 	d.pcpBackend.updateConfig(cfg, insideMeta)
 	d.pcpBackend.recordListenerInsideMeta(cfg, insideMeta)

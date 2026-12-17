@@ -96,6 +96,9 @@ func TestCapabilitiesFlags2FixedIdentityMatrix20544(t *testing.T) {
 			if !recv.PCPLeaseSnapshotChunkMetaCapable() {
 				t.Fatal("PCPLeaseSnapshotChunkMetaCapable = false, want true")
 			}
+			if !recv.PCPLeaseSnapshotRequestCapable() {
+				t.Fatal("PCPLeaseSnapshotRequestCapable = false, want true")
+			}
 			wantID := peerProcessIdentity{boot: tc.boot, epoch: tc.epoch, token: tc.token}
 			if ac.peerIdentity != wantID {
 				t.Fatalf("decoded peerIdentity = %+v, want %+v", ac.peerIdentity, wantID)

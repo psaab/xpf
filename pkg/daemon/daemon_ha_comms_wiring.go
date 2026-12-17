@@ -395,6 +395,9 @@ func (d *Daemon) wireSessionSyncConfigCallbacks(ss *cluster.SessionSync) {
 		}
 		if ss.PCPLeaseSyncCapable() {
 			d.nudgePCPLeaseSync()
+			if ss.PCPLeaseSnapshotRequestCapable() {
+				d.nudgeStandbyPCPLeaseRefresh()
+			}
 		}
 		d.syncLocalLBAgentsToPeer()
 	}
@@ -486,9 +489,10 @@ func (d *Daemon) wireSessionSyncPeerCallbacks(ss *cluster.SessionSync) {
 		// #20144: force a fresh PD PIO handoff push after peer reconnect so a
 		// restarted standby learns active RG prefixes before takeover.
 		d.invalidatePDPIOSyncCache()
-		// #20010: nudge a full PCP lease+epoch snapshot push on peer reconnect
-		// so standby holds idle mappings and monotonic epoch continuity.
+		// #20010/#20628: nudge a full PCP lease+epoch snapshot push on peer
+		// reconnect (primary) or re-drive any pending standby refresh request.
 		d.nudgePCPLeaseSync()
+		d.nudgeStandbyPCPLeaseRefresh()
 		d.reconcileConfigSyncToPeer("peer-connect")
 	}
 
