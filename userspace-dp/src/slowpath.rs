@@ -3066,7 +3066,8 @@ where
             ring_terminal: false,
             demotion_cause: None,
         },
-        WriteResult::Transferred(_bytes, msg) => SlowPathWriteOutcome {
+        WriteResult::Transferred(_, msg)
+        | WriteResult::PartialPositioned { message: msg, .. } => SlowPathWriteOutcome {
             // Bytes already on the TUN (reaped, terminal). Drop, never re-send.
             // The ring is healthy — not a demotion.
             result: Err(msg),

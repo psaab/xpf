@@ -516,6 +516,12 @@ fn sweep_removes_dead_pid_orphan_preserves_live_and_foreign() {
     let other_dest_temp = dir.join(format!("other.json.{dead_pid}_{st}.1.tmp"));
     fs::write(&other_dest_temp, b"other dest").unwrap();
 
+    // #20820: a temp for a LONGER dotted sibling destination sharing the
+    // `state.json.` prefix with an identical dead instance suffix — out of
+    // scope and MUST survive.
+    let dotted_sibling_temp = dir.join(format!("state.json.previous.{dead_pid}_{st}.7.tmp"));
+    fs::write(&dotted_sibling_temp, b"sibling dest").unwrap();
+
     // A foreign .tmp not matching our instance format — survives.
     let foreign = dir.join("state.json.backup.tmp");
     fs::write(&foreign, b"foreign").unwrap();
@@ -544,6 +550,10 @@ fn sweep_removes_dead_pid_orphan_preserves_live_and_foreign() {
     assert!(
         other_dest_temp.exists(),
         "a temp for a different destination must be out of scope"
+    );
+    assert!(
+        dotted_sibling_temp.exists(),
+        "a longer dotted sibling destination temp (state.json.previous.*) must be preserved (#20820)"
     );
     assert!(
         foreign.exists(),

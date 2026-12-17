@@ -257,26 +257,32 @@ fn merged_ranges<F: PrefixFamily>(
         ranges.push((lo, lo + host));
     }
     ranges.sort_unstable();
-    let mut out: Vec<(F::Key, F::Key)> = Vec::with_capacity(ranges.len());
-    for (lo, hi) in ranges {
-        match out.last_mut() {
-            Some((_, prev_hi)) if lo <= prev_hi.saturating_add_one() => {
-                if hi > *prev_hi {
-                    *prev_hi = hi;
-                }
+    // Merge adjacent/overlapping intervals in place to avoid a duplicate
+    // input-sized temporary Vec, then compact disproportionately oversized
+    // retained buffers (#20795) so compiled books scale with merged count.
+    let mut write_idx = 0usize;
+    for read_idx in 0..ranges.len() {
+        let (lo, hi) = ranges[read_idx];
+        if write_idx > 0 && lo <= ranges[write_idx - 1].1.saturating_add_one() {
+            if hi > ranges[write_idx - 1].1 {
+                ranges[write_idx - 1].1 = hi;
             }
-            _ => {
-                out.push((lo, hi));
-                if out.len() > MAX_PREFIX_SET_RANGES {
-                    return Err(PrefixSetBudgetExceeded {
-                        ranges: out.len(),
-                        limit: MAX_PREFIX_SET_RANGES,
-                    });
-                }
+        } else {
+            ranges[write_idx] = (lo, hi);
+            write_idx += 1;
+            if write_idx > MAX_PREFIX_SET_RANGES {
+                return Err(PrefixSetBudgetExceeded {
+                    ranges: write_idx,
+                    limit: MAX_PREFIX_SET_RANGES,
+                });
             }
         }
     }
-    Ok((out, distinct_count))
+    ranges.truncate(write_idx);
+    if ranges.capacity() > ranges.len().saturating_mul(2).max(16) {
+        ranges.shrink_to_fit();
+    }
+    Ok((ranges, distinct_count))
 }
 
 impl<F: PrefixFamily> PrefixSet<F> {

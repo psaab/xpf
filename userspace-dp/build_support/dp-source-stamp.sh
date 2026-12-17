@@ -30,25 +30,45 @@ for dir in src csrc build_support; do
     [ -d "$DP_DIR/$dir" ] || fail "missing directory $DP_DIR/$dir"
 done
 
-manifest=$(
+tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/dp-source-stamp.XXXXXX") \
+    || fail "could not create temporary directory"
+trap 'rm -rf "$tmp_dir"' EXIT HUP INT TERM
+
+manifest_file="$tmp_dir/manifest.txt"
+list_file="$tmp_dir/list.txt"
+sorted_file="$tmp_dir/sorted.txt"
+nul_file="$tmp_dir/sorted.nul"
+
+(
     cd "$DP_DIR"
-    sha256sum -- Cargo.toml Cargo.lock rust-toolchain.toml build.rs
+    sha256sum -- Cargo.toml Cargo.lock rust-toolchain.toml build.rs >"$manifest_file" \
+        || fail "could not hash mandatory root files under $DP_DIR"
     if [ -f ../.cargo/config.toml ]; then
-        sha256sum -- ../.cargo/config.toml
+        sha256sum -- ../.cargo/config.toml >>"$manifest_file" \
+            || fail "could not hash ../.cargo/config.toml under $DP_DIR"
     fi
     # Refuse symlinks under source dirs so symlinked inputs cannot escape the stamp.
-    symlinks=$(LC_ALL=C find src csrc build_support -type l)
+    symlinks=$(LC_ALL=C find src csrc build_support -type l) \
+        || fail "could not scan symlinks under $DP_DIR"
     if [ -n "$symlinks" ]; then
-        echo "dp-source-stamp.sh (#19427): refusing symlinked source input(s): $symlinks" >&2
-        exit 1
+        fail "refusing symlinked source input(s): $symlinks"
     fi
-    # Check find exit status separately because dash has no pipefail.
-    list=$(LC_ALL=C find src csrc build_support -type f)
-    [ -n "$list" ] || exit 1
-    printf '%s\n' "$list" | LC_ALL=C sort | tr '\n' '\0' | xargs -0 sha256sum --
-) || fail "could not hash userspace-dp source inputs under $DP_DIR"
+    # #20854: stage find -> sort -> tr -> xargs through status-checked temp
+    # files (dash has no pipefail) so a partial prefix from any failing stage
+    # can NEVER pass as a valid helper source stamp.
+    LC_ALL=C find src csrc build_support -type f >"$list_file" \
+        || fail "could not enumerate source inputs under $DP_DIR"
+    [ -s "$list_file" ] || fail "no source inputs found under $DP_DIR"
+    LC_ALL=C sort <"$list_file" >"$sorted_file" \
+        || fail "could not sort source inputs under $DP_DIR"
+    [ -s "$sorted_file" ] || fail "sorted source list is empty under $DP_DIR"
+    tr '\n' '\0' <"$sorted_file" >"$nul_file" \
+        || fail "could not NUL-delimit sorted source inputs under $DP_DIR"
+    xargs -0 sha256sum -- <"$nul_file" >>"$manifest_file" \
+        || fail "could not hash enumerated source inputs under $DP_DIR"
+) || exit 1
 
-sum=$(printf '%s\n' "$manifest" | sha256sum) || fail "sha256sum failed"
+sum=$(sha256sum <"$manifest_file") || fail "sha256sum failed"
 stamp=$(printf '%.32s' "$sum")
 case $stamp in
 *[!0-9a-f]*) fail "sha256sum printed no digest: $sum" ;;

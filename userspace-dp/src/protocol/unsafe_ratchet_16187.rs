@@ -24,9 +24,11 @@
 //!     `unsafe` — `policy.rs`'s "would be unsafe", a `// SAFETY:`
 //!     comment — never counts, and adding a safety comment can never
 //!     red this ratchet;
-//!   * inline `#[cfg(test)] mod { .. }` bodies are blanked too (the
-//!     shared `blank_cfg_test_modules`), so test-only unsafe inside a
-//!     production file is not production surface;
+//!   * inline `#[cfg(test)]` / `#[cfg(all(test, ...))]` items — modules,
+//!     free functions, `impl` methods, and `impl` blocks — are blanked too
+//!     (the shared `blank_cfg_test_items`, #20751), so test-only unsafe inside
+//!     a production file is not production surface (while `#[cfg(any(test,
+//!     ...))]` remains counted as production);
 //!   * files reachable only under `#[cfg(test)]` are excluded via
 //!     `cfg_test_modules` (the #12270 declaration graph — keyed on
 //!     resolved file paths, transitively closed over `mod`/`include!`,
@@ -81,33 +83,31 @@
 //! no production code, attribute, or hot-path behaviour changes.
 
 use crate::test_support::source_scan::{
-    afxdp_rs_files, blank_cfg_test_modules, blank_comments_and_strings, cfg_test_modules,
+    afxdp_rs_files, blank_cfg_test_items, blank_comments_and_strings, cfg_test_modules,
 };
 
 /// Per-directory production `unsafe` ceilings. ONLY EVER DECREASES.
 ///
-/// Reconciled at `68cefb73c6` (#20320) against the exact measured census below
-/// (432 hits across 26 non-zero directories, 63 covered directories total;
-/// zero-ceiling rows retained for every production directory with 0 hits,
-/// including `dpi` after #20269 removed the libndpi FFI). The `pktio` ceiling
-/// covers `pktio/afpacket.rs` (22 TPACKET_V3/libc/Send sites; staged
-/// `memif`/`vhostuser`/`bond`/`dpdk`/`mlx5`/`tunnel_gro` modules are
-/// `#[cfg(test)]`-gated per #20271/#20037/#20264), and `screen` covers
-/// `screen/dst_ttl_map.rs` (4 `MaybeUninit`/`Box::new_zeroed` sites, #19242).
+/// Reconciled at `93cf45afce` (#20751) against the exact measured census below
+/// after consolidating `#[cfg(test)]`-gated item blanking (`blank_cfg_test_items`)
+/// into the shared scanner (403 production hits across 26 non-zero directories,
+/// 63 covered directories total; 29 previously misattributed `#[cfg(test)]`-gated
+/// helper occurrences removed from `.`, `afxdp`, `afxdp/bpf_map`,
+/// `afxdp/coordinator/wg_control`, `afxdp/forwarding`, `afxdp/umem`, and `pktio`).
 /// Do not widen a ceiling to mask an unaudited addition; audit every production
 /// `unsafe` site and re-measure with the stated rule instead.
 const UNSAFE_CEILING_PER_DIR: &[(&str, usize)] = &[
-    (".", 96),
-    ("afxdp", 139),
+    (".", 86),
+    ("afxdp", 135),
     ("afxdp/binding_state", 2),
-    ("afxdp/bpf_map", 53),
+    ("afxdp/bpf_map", 49),
     ("afxdp/coordinator", 0),
     ("afxdp/coordinator/reconcile", 0),
-    ("afxdp/coordinator/wg_control", 34),
+    ("afxdp/coordinator/wg_control", 31),
     ("afxdp/cos", 3),
     ("afxdp/cos/queue_ops", 0),
     ("afxdp/cos/queue_service", 4),
-    ("afxdp/forwarding", 12),
+    ("afxdp/forwarding", 11),
     ("afxdp/forwarding_build", 0),
     ("afxdp/forwarding_build/cos", 0),
     ("afxdp/frame", 12),
@@ -129,7 +129,7 @@ const UNSAFE_CEILING_PER_DIR: &[(&str, usize)] = &[
     ("afxdp/types", 1),
     ("afxdp/types/forwarding", 0),
     ("afxdp/types/shared_cos_lease", 0),
-    ("afxdp/umem", 9),
+    ("afxdp/umem", 8),
     ("afxdp/wg", 5),
     ("afxdp/worker", 3),
     ("afxdp/worker/cos", 0),
@@ -153,7 +153,7 @@ const UNSAFE_CEILING_PER_DIR: &[(&str, usize)] = &[
     ("nat/allocator", 0),
     ("nat/source", 0),
     ("nat64", 0),
-    ("pktio", 22),
+    ("pktio", 16),
     ("protocol", 0),
     ("screen", 4),
     ("server", 5),
@@ -206,7 +206,7 @@ pub(crate) fn is_word_at(bytes: &[u8], at: usize, word: &str) -> bool {
 /// asserts "the false positive is gone" would also pass if the scan
 /// were deleted.
 pub(crate) fn unsafe_count_in_source(raw: &str) -> usize {
-    let cleaned = blank_cfg_test_modules(&blank_comments_and_strings(raw));
+    let cleaned = blank_cfg_test_items(&blank_comments_and_strings(raw));
     let bytes = cleaned.as_bytes();
     let mut count = 0usize;
     let mut from = 0usize;
@@ -314,6 +314,52 @@ fn unsafe_scan_counts_code_not_prose_16187() {
             "fn prod() { unsafe { f(); } }\n#[cfg(test)]\nmod tests { fn t() { unsafe { g(); } } }",
             1,
             "production unsafe before an inline test module still counts",
+        ),
+        // --- #20751: cfg(test)-gated impl methods & free functions ---
+        (
+            "impl Foo {\n\
+                #[cfg(test)]\n\
+                pub(crate) fn helper(&self) { unsafe { a(); } unsafe { b(); } unsafe { c(); } }\n\
+                pub(crate) fn live(&self) { unsafe { d(); } }\n\
+            }",
+            1,
+            "cfg(test) impl method with 3 unsafe blocks is excluded; adjacent live method counts 1 (#20751)",
+        ),
+        (
+            "#[cfg(test)]\n\
+             fn tun_creation_usable() -> bool { unsafe { libc::open(ptr, 0) } >= 0 }\n\
+             fn prod_open() -> bool { unsafe { libc::open(ptr, 0) } >= 0 }",
+            1,
+            "cfg(test) free function is excluded; adjacent live free function counts 1 (#20751)",
+        ),
+        (
+            "#[cfg(test)]\n\
+             pub(crate) unsafe fn test_unsafe_fn() { unsafe { a(); } }\n\
+             fn live() { unsafe { b(); } }",
+            1,
+            "cfg(test) unsafe fn blanks both signature keyword and body (#20751)",
+        ),
+        (
+            "struct S {\n\
+                #[cfg(test)]\n\
+                probe: u64,\n\
+            }\n\
+            impl S { fn live(&self) { unsafe { a(); } } }",
+            1,
+            "cfg(test) struct field must not swallow enclosing struct or following live impl (#20751)",
+        ),
+        (
+            "#[cfg(test)]\n\
+             thread_local! { static PROBE: Cell<usize> = Cell::new(0); }\n\
+             fn live() { unsafe { a(); } }",
+            1,
+            "cfg(test) brace-delimited macro invocation stops at `}` without blanking following live unsafe (#20751)",
+        ),
+        (
+            "#[cfg(any(test, feature = \"fuzz-harness\"))]\n\
+             fn dual_compiled() { unsafe { a(); } }",
+            1,
+            "cfg(any(test, ...)) compiles in production under the sibling predicate and MUST count (#20751)",
         ),
     ];
     for (src, want, why) in cases {

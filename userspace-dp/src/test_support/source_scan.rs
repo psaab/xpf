@@ -402,6 +402,8 @@ pub(crate) fn blank_cfg_test_modules(src: &str) -> String {
     String::from_utf8(out).expect("blanking preserves UTF-8 boundaries")
 }
 
+pub(crate) use super::cfg_test_blanker::blank_cfg_test_items;
+
 /// is_fixture_with answers for one repo-relative path against a scanned set of
 /// test-gated module FILES (`#[cfg(test)]` and test-only `#[cfg(all(...))]`).
 ///

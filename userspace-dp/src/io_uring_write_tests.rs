@@ -397,6 +397,71 @@ fn positioned_multi_chunk() {
     assert_eq!(ring.push_calls, 2);
 }
 
+#[test]
+fn positioned_partial_then_error_or_zero_reports_confirmed_progress_20930() {
+    // 1. 6-byte positioned write: chunk 1 writes 3 bytes, chunk 2 returns -EIO.
+    //    Must report PartialPositioned with written == 3, NEVER NothingWritten.
+    let mut ring_err = FakeRing::new(vec![Ok(()), Ok(())], vec![3, -libc::EIO]);
+    let mut reg_err = InflightRegistry::new();
+    let out_err = write_all(&mut ring_err, &mut reg_err, vec![b'x'; 6], true, "state");
+    match out_err {
+        WriteResult::PartialPositioned {
+            bytes,
+            written,
+            message,
+        } => {
+            assert_eq!(bytes.len(), 6);
+            assert_eq!(written, 3, "confirmed byte count must be preserved (#20930)");
+            assert!(message.contains("write failed"), "got: {message}");
+        }
+        other => panic!("expected PartialPositioned after 3-then-error, got {other:?}"),
+    }
+    assert_eq!(reg_err.inflight_len(), 0);
+
+    // 2. 6-byte positioned write: chunk 1 writes 3 bytes, chunk 2 returns 0.
+    //    Must report PartialPositioned with written == 3, NEVER NothingWritten.
+    let mut ring_zero = FakeRing::new(vec![Ok(()), Ok(())], vec![3, 0]);
+    let mut reg_zero = InflightRegistry::new();
+    let out_zero = write_all(&mut ring_zero, &mut reg_zero, vec![b'y'; 6], true, "state");
+    match out_zero {
+        WriteResult::PartialPositioned {
+            bytes,
+            written,
+            message,
+        } => {
+            assert_eq!(bytes.len(), 6);
+            assert_eq!(written, 3, "confirmed byte count must be preserved (#20930)");
+            assert!(message.contains("short write: 0"), "got: {message}");
+        }
+        other => panic!("expected PartialPositioned after 3-then-zero, got {other:?}"),
+    }
+    assert_eq!(reg_zero.inflight_len(), 0);
+
+    // 3. 6-byte positioned write: chunk 1 writes 3 bytes, chunk 2 fails id allocation.
+    let mut ring_id = FakeRing::new(vec![Ok(())], vec![3]);
+    let mut reg_id = InflightRegistry::new();
+    reg_id.next_id = u64::MAX;
+    let out_id = write_all(&mut ring_id, &mut reg_id, vec![b'z'; 6], true, "state");
+    match out_id {
+        WriteResult::PartialPositioned {
+            bytes,
+            written,
+            message,
+        } => {
+            assert_eq!(bytes.len(), 6);
+            assert_eq!(written, 3);
+            assert!(message.contains("space exhausted"), "got: {message}");
+        }
+        other => panic!("expected PartialPositioned after 3-then-id-exhausted, got {other:?}"),
+    }
+
+    // 4. Control: 0 bytes written before error still returns NothingWritten.
+    let mut ring_first_err = FakeRing::new(vec![Ok(())], vec![-libc::EIO]);
+    let mut reg_first_err = InflightRegistry::new();
+    let out_first = write_all(&mut ring_first_err, &mut reg_first_err, vec![b'a'; 6], true, "state");
+    assert!(matches!(out_first, WriteResult::NothingWritten(_, _)));
+}
+
 // ---------------------------------------------------------------------------
 // #2478 errno classification (retained), now feeding the #5800 deferral
 // ---------------------------------------------------------------------------

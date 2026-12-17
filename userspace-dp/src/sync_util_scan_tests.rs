@@ -72,56 +72,6 @@ fn count_occurrences(haystack: &str, needle: &str) -> usize {
 
 /// Count banned hits in squashed production text. `expect` hits are
 /// returned separately so the caller can apply the counted allow-list.
-
-/// Additionally blank `#[cfg(test)]`-annotated ITEMS (fns, not just `mod`
-/// bodies, which `blank_cfg_test_modules` handles). The shared blanker
-/// only blanks inline test modules; production files also carry
-/// `#[cfg(test)] fn` helpers whose lock spellings are test-only.
-fn blank_cfg_test_items(src: &str) -> String {
-    let lines: Vec<&str> = src.lines().collect();
-    let mut removed = vec![false; lines.len()];
-    let mut i = 0;
-    while i < lines.len() {
-        let trimmed = lines[i].trim_start();
-        if trimmed.starts_with("#[cfg(test)]")
-            || trimmed.starts_with("#[cfg(any(test")
-            || trimmed.starts_with("#[cfg(all(test")
-        {
-            let mut j = i;
-            let mut depth: i32 = 0;
-            let mut started = false;
-            while j < lines.len() {
-                removed[j] = true;
-                depth += lines[j].matches('{').count() as i32;
-                depth -= lines[j].matches('}').count() as i32;
-                if lines[j].contains('{') {
-                    started = true;
-                }
-                if started && depth <= 0 {
-                    break;
-                }
-                if !started && j > i && lines[j].trim_end().ends_with(';') {
-                    break;
-                }
-                j += 1;
-            }
-            i = j + 1;
-            continue;
-        }
-        i += 1;
-    }
-    let mut out = String::new();
-    for (idx, line) in lines.iter().enumerate() {
-        if removed[idx] {
-            out.push('\n');
-        } else {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    out
-}
-
 fn banned_hits(flat: &str) -> (Vec<String>, Vec<String>) {
     let mut hard: Vec<String> = Vec::new();
     let mut expect: Vec<String> = Vec::new();
@@ -534,7 +484,7 @@ fn scan_detects_variable_mediated_and_nonliteral_unwrap_or_17201() {
 #[test]
 fn no_banned_lock_poison_shapes_in_production_17201() {
     use crate::test_support::source_scan::{
-        blank_cfg_test_modules, blank_comments_and_strings, is_fixture,
+        blank_cfg_test_items, blank_comments_and_strings, is_fixture,
     };
     let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
@@ -563,7 +513,7 @@ fn no_banned_lock_poison_shapes_in_production_17201() {
         }
         let raw = std::fs::read_to_string(path)
             .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-        let prod = blank_cfg_test_items(&blank_cfg_test_modules(&blank_comments_and_strings(&raw)));
+        let prod = blank_cfg_test_items(&blank_comments_and_strings(&raw));
         let flat = squash(&prod);
         let (hard, expect) = banned_hits(&flat);
         let (allow_hard, allow_expect) = allowances

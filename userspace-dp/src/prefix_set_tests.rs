@@ -281,6 +281,36 @@ fn ranges_memory_bound_850k_random_v6_15091() {
 }
 
 #[test]
+fn merged_adjacent_v6_prefixes_compact_retained_capacity_20795() {
+    let base: u128 = u128::from(Ipv6Addr::new(0x2001, 0xdb8, 0x10, 0, 0, 0, 0, 1));
+    let n = 65_536usize;
+    let adjacent: Vec<PrefixV6> = (0..n as u128)
+        .map(|i| p6(&format!("{}/128", Ipv6Addr::from(base + i))))
+        .collect();
+    let set = PrefixSetV6::try_from_v3_literals(adjacent).expect("adjacent /128s merge cleanly");
+    assert_eq!(set.prefix_count(), n, "distinct prefix count stays 65,536");
+    assert!(
+        set.heap_bytes() <= 1024,
+        "collapsed 1-range IPv6 set must compact retained capacity (got {} bytes, pre-fix ~2 MiB)",
+        set.heap_bytes()
+    );
+    assert!(!set.contains(Ipv6Addr::from(base - 1)));
+    assert!(set.contains(Ipv6Addr::from(base)));
+    assert!(set.contains(Ipv6Addr::from(base + (n as u128) - 1)));
+    assert!(!set.contains(Ipv6Addr::from(base + (n as u128))));
+
+    // Disjoint control: 65,536 spaced /128s remain 65,536 ranges with exact membership.
+    let disjoint: Vec<PrefixV6> = (0..n as u128)
+        .map(|i| p6(&format!("{}/128", Ipv6Addr::from(base + i * 2))))
+        .collect();
+    let disjoint_set = PrefixSetV6::try_from_v3_literals(disjoint).expect("disjoint /128s compile");
+    assert_eq!(disjoint_set.prefix_count(), n);
+    assert!(disjoint_set.contains(Ipv6Addr::from(base)));
+    assert!(!disjoint_set.contains(Ipv6Addr::from(base + 1)));
+    assert!(disjoint_set.contains(Ipv6Addr::from(base + (n as u128 - 1) * 2)));
+}
+
+#[test]
 fn ranges_budget_exceeded_is_typed_15091() {
     // MAX+1 disjoint /128s cannot merge, so the merged count
     // exceeds the budget and the fallible factory must refuse.

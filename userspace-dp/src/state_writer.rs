@@ -461,6 +461,21 @@ fn persist_with_io_uring(ring: &mut RingWriter, path: &str, data: Vec<u8>) -> Io
             let _ = fs::remove_file(&tmp);
             IoUringPersist::Retry(bytes, msg)
         }
+        WriteResult::PartialPositioned {
+            bytes,
+            written,
+            message,
+        } => {
+            // #20930: `written` bytes reached this private temp before a later
+            // chunk failed; the CQE was reaped so the buffer is terminal.
+            // Discard the partial temp and hand the full buffer back for a
+            // fresh-file synchronous rewrite.
+            let _ = fs::remove_file(&tmp);
+            IoUringPersist::Retry(
+                bytes,
+                format!("{message} (after {written} bytes written to temp)"),
+            )
+        }
         WriteResult::Transferred(bytes, msg) => {
             // Unreachable for a positioned write (a short count resumes via the
             // offset, never `Transferred`). Handle defensively: the CQE was reaped
@@ -579,12 +594,15 @@ fn temporary_path(path: &str) -> PathBuf {
 /// in `.tmp`, or a legacy bare-`<pid>.<seq>` temp from before #2957, is left
 /// untouched (a legacy temp lacking a start time can't be safely PID-reuse
 /// disambiguated, so it is not a sweep candidate under the new scheme).
-fn instance_from_temp_name(name: &str) -> Option<ProcInstance> {
+/// Parse the destination stem and embedded writer-instance (pid + start time)
+/// out of a temp file NAME produced by [`temporary_path`]. The format is
+/// `<dest_name>.<pid>_<starttime>.<seq>.tmp` (#20820).
+fn parse_temp_name(name: &str) -> Option<(&str, ProcInstance)> {
     let body = name.strip_suffix(".tmp")?;
     let mut parts = body.rsplitn(3, '.');
     let seq: &str = parts.next()?; // trailing <seq>
     let inst_str = parts.next()?; // <pid>_<starttime> immediately before <seq>
-    let stem = parts.next()?; // at least one leading stem component must exist
+    let stem = parts.next()?; // exact destination file name
     if stem.is_empty() {
         return None;
     }
@@ -600,10 +618,18 @@ fn instance_from_temp_name(name: &str) -> Option<ProcInstance> {
     if start_str.is_empty() || !start_str.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    Some(ProcInstance {
-        pid: pid_str.parse::<u32>().ok()?,
-        start_time: start_str.parse::<u64>().ok()?,
-    })
+    Some((
+        stem,
+        ProcInstance {
+            pid: pid_str.parse::<u32>().ok()?,
+            start_time: start_str.parse::<u64>().ok()?,
+        },
+    ))
+}
+
+#[cfg(test)]
+fn instance_from_temp_name(name: &str) -> Option<ProcInstance> {
+    parse_temp_name(name).map(|(_, inst)| inst)
 }
 
 /// Best-effort removal of stale `<dest>.<pid>_<starttime>.<seq>.tmp` orphans
@@ -653,10 +679,16 @@ fn sweep_stale_temps(dest: &str) {
         if !name.starts_with(&prefix) || !name.ends_with(".tmp") {
             continue;
         }
-        let inst = match instance_from_temp_name(name) {
-            Some(i) => i,
-            None => continue, // not one of our `<pid>_<starttime>.<seq>.tmp` temps
+        let (stem, inst) = match parse_temp_name(name) {
+            Some(parsed) => parsed,
+            None => continue, // not one of our `<dest>.<pid>_<starttime>.<seq>.tmp` temps
         };
+        // #20820: require exact stem equality with `dest_name` so sweeping
+        // `state.json` never touches a longer dotted sibling destination such
+        // as `state.json.previous.<pid>_<starttime>.<seq>.tmp`.
+        if stem != dest_name {
+            continue;
+        }
         if instance_is_alive(inst) {
             continue; // a live writer (possibly another helper) may still hold it
         }

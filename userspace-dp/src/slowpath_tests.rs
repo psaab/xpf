@@ -1717,41 +1717,113 @@ fn atomic_host_reply_rate_limiter_monotonic_and_no_underflow_19214() {
     assert_eq!(lim.try_admit_at(100, 60), Some(100));
     assert_eq!(lim.try_admit_at(100, 40), Some(100));
     assert_eq!(lim.try_admit_at(100, 10), None);
-    assert_eq!(lim.global.packets_in_window.load(Ordering::Relaxed), 2);
-    assert_eq!(lim.global.bytes_in_window.load(Ordering::Relaxed), 100);
+    assert_eq!(lim.global.current_packets(), 2);
+    assert_eq!(lim.global.current_bytes(), 100);
 
     // Advance to second 101: window resets and admits 1 packet (80 bytes).
     assert_eq!(lim.try_admit_at(101, 80), Some(101));
-    assert_eq!(lim.global.window_sec.load(Ordering::Relaxed), 101);
-    assert_eq!(lim.global.packets_in_window.load(Ordering::Relaxed), 1);
-    assert_eq!(lim.global.bytes_in_window.load(Ordering::Relaxed), 80);
+    assert_eq!(lim.global.current_window_sec(), 101);
+    assert_eq!(lim.global.current_packets(), 1);
+    assert_eq!(lim.global.current_bytes(), 80);
 
     // Lagging worker with older timestamp 100 must NOT roll window_sec back or
     // zero active counters for second 101.
     assert_eq!(lim.try_admit_at(100, 100), None); // 80 + 100 > 150 byte cap
-    assert_eq!(lim.global.window_sec.load(Ordering::Relaxed), 101);
-    assert_eq!(lim.global.packets_in_window.load(Ordering::Relaxed), 1);
-    assert_eq!(lim.global.bytes_in_window.load(Ordering::Relaxed), 80);
+    assert_eq!(lim.global.current_window_sec(), 101);
+    assert_eq!(lim.global.current_packets(), 1);
+    assert_eq!(lim.global.current_bytes(), 80);
 
     // Second 101 still admits a 60-byte packet (80 + 60 <= 150) using the
     // monotonic active window (101), proving the rollback above did not corrupt
     // packets_in_window.
     assert_eq!(lim.try_admit_at(100, 60), Some(101));
-    assert_eq!(lim.global.packets_in_window.load(Ordering::Relaxed), 2);
-    assert_eq!(lim.global.bytes_in_window.load(Ordering::Relaxed), 140);
+    assert_eq!(lim.global.current_packets(), 2);
+    assert_eq!(lim.global.current_bytes(), 140);
 
     // Roll over to second 102, then invoke a stale refund for second 101 AND an
     // over-sized refund for second 102 when counters are 0: neither may wrap to
     // u64::MAX, and second 102 must remain usable.
     assert_eq!(lim.try_admit_at(102, 200), None); // exceeds 150 byte cap on fresh window
-    assert_eq!(lim.global.window_sec.load(Ordering::Relaxed), 102);
-    assert_eq!(lim.global.packets_in_window.load(Ordering::Relaxed), 0);
-    assert_eq!(lim.global.bytes_in_window.load(Ordering::Relaxed), 0);
+    assert_eq!(lim.global.current_window_sec(), 102);
+    assert_eq!(lim.global.current_packets(), 0);
+    assert_eq!(lim.global.current_bytes(), 0);
     lim.refund(101, 80);
     lim.refund(102, 80);
-    assert_eq!(lim.global.packets_in_window.load(Ordering::Relaxed), 0);
-    assert_eq!(lim.global.bytes_in_window.load(Ordering::Relaxed), 0);
+    assert_eq!(lim.global.current_packets(), 0);
+    assert_eq!(lim.global.current_bytes(), 0);
     assert_eq!(lim.try_admit_at(102, 100), Some(102));
+}
+
+/// #20695: deterministic two-worker rollover pause starting from a full
+/// second-100 bucket. Worker A publishes second 101 and pauses before touching
+/// either counter; Worker B must still admit its fresh-window reply without
+/// seeing stale second-100 full counts, Worker A's resumption must preserve
+/// Worker B's reservation (accounting both replies exactly once), and a 3rd
+/// reply beyond capacity (2) must be rejected.
+#[test]
+fn host_reply_limiter_paused_rollover_never_rejects_or_erases_20695() {
+    use std::sync::{Arc, Barrier};
+
+    let lim = Arc::new(AtomicHostReplyRateLimiter::new_at(2, 200, 100));
+    // Saturate second 100 completely (2/2 packets, 200/200 bytes).
+    assert_eq!(lim.try_admit_at(100, 100), Some(100));
+    assert_eq!(lim.try_admit_at(100, 100), Some(100));
+    assert_eq!(lim.try_admit_at(100, 10), None);
+
+    let published = Arc::new(Barrier::new(2));
+    let worker_b_done = Arc::new(Barrier::new(2));
+
+    let lim_a = Arc::clone(&lim);
+    let pub_a = Arc::clone(&published);
+    let done_a = Arc::clone(&worker_b_done);
+    let handle_a = std::thread::spawn(move || {
+        lim_a
+            .global
+            .try_admit_at_with_hook(101, 50, 2, 200, || {
+                // Signal main thread that second 101 is now published, then
+                // stay paused until Worker B completes its fresh-window admit.
+                pub_a.wait();
+                done_a.wait();
+            })
+    });
+
+    // Wait until Worker A has published second 101 and is paused.
+    published.wait();
+    // Worker B arrives while Worker A is paused mid-rollover: MUST be admitted!
+    assert_eq!(
+        lim.try_admit_at(101, 60),
+        Some(101),
+        "worker B must not be rejected against stale second-100 full counters (#20695)"
+    );
+    assert_eq!(lim.global.current_packets(), 1);
+    assert_eq!(lim.global.current_bytes(), 60);
+
+    // Release Worker A: it must admit its own 50-byte reply WITHOUT erasing Worker B's.
+    worker_b_done.wait();
+    assert_eq!(
+        handle_a.join().expect("worker A joined"),
+        Some(101),
+        "worker A must admit its own fresh-window reply"
+    );
+    assert_eq!(
+        lim.global.current_packets(),
+        2,
+        "both fresh-window replies must be accounted exactly once"
+    );
+    assert_eq!(lim.global.current_bytes(), 110);
+
+    // 3rd reply in second 101 exceeds max_pkts=2 and must be rejected.
+    assert_eq!(
+        lim.try_admit_at(101, 10),
+        None,
+        "3rd reply beyond fresh-window capacity must still be rejected"
+    );
+
+    // Refund of a second-101 reservation after rollover to 102 must NOT touch 102.
+    assert_eq!(lim.try_admit_at(102, 40), Some(102));
+    lim.refund(101, 60);
+    assert_eq!(lim.global.current_packets(), 1);
+    assert_eq!(lim.global.current_bytes(), 40);
 }
 
 /// #19214: when `xpf-usp2` fails a day-2 `SIOCSIFMTU` reprogram while `xpf-usp0`

@@ -2600,7 +2600,8 @@ where
                 demotion_cause: None,
             }
         }
-        WriteResult::Transferred(_bytes, message) => LeasedWriteOutcome {
+        WriteResult::Transferred(_, message)
+        | WriteResult::PartialPositioned { message, .. } => LeasedWriteOutcome {
             verdict: TransferVerdict::Uncertain { reason: message },
             ok: false,
             ring_terminal: false,

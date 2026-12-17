@@ -164,3 +164,71 @@ fn version_line_exposes_embedded_source_stamp_19427() {
         "2"
     ]));
 }
+
+// #20854: dp-source-stamp.sh must fail loudly with no stamp on stdout if sort
+// emits a valid prefix path and then exits nonzero, while preserving content
+// sensitivity and mtime invariance under a working sort.
+#[test]
+fn dp_source_stamp_rejects_partial_sort_failure_20854() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("build_support/dp-source-stamp.sh");
+    let root = std::env::temp_dir().join(format!("xpf-stamp-20854-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dp_dir = root.join("dp");
+    let fake_bin = root.join("fake-bin");
+    std::fs::create_dir_all(dp_dir.join("src")).unwrap();
+    std::fs::create_dir_all(dp_dir.join("csrc")).unwrap();
+    std::fs::create_dir_all(dp_dir.join("build_support")).unwrap();
+    std::fs::create_dir_all(&fake_bin).unwrap();
+
+    for f in ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "build.rs"] {
+        std::fs::write(dp_dir.join(f), format!("stub {f}\n")).unwrap();
+    }
+    std::fs::write(dp_dir.join("src/a.rs"), "fn a() {}\n").unwrap();
+    std::fs::write(dp_dir.join("src/b.rs"), "fn b() {}\n").unwrap();
+
+    // 1. Baseline valid stamp succeeds and changes when content changes.
+    let ok1 = Command::new(&script).arg(&dp_dir).output().unwrap();
+    assert!(
+        ok1.status.success(),
+        "baseline stamp failed: {}",
+        String::from_utf8_lossy(&ok1.stderr)
+    );
+    let stamp1 = String::from_utf8(ok1.stdout).unwrap().trim().to_string();
+    assert_eq!(stamp1.len(), 32);
+
+    // 2. Failing sort that emits ONE complete valid path then exits 1 must FAIL
+    //    and print NO stamp on stdout.
+    let fake_sort = fake_bin.join("sort");
+    std::fs::write(&fake_sort, "#!/bin/sh\necho src/a.rs\nexit 1\n").unwrap();
+    std::fs::set_permissions(&fake_sort, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let poisoned_path = format!("{}:{orig_path}", fake_bin.display());
+    let bad = Command::new(&script)
+        .arg(&dp_dir)
+        .env("PATH", &poisoned_path)
+        .output()
+        .unwrap();
+    assert!(
+        !bad.status.success(),
+        "partial sort failure must fail dp-source-stamp.sh (#20854)"
+    );
+    assert!(
+        String::from_utf8_lossy(&bad.stdout).trim().is_empty(),
+        "failed stamp must not print any stdout digest, got {:?}",
+        String::from_utf8_lossy(&bad.stdout)
+    );
+
+    // 3. Content change updates the stamp cleanly under normal sort.
+    std::fs::write(dp_dir.join("src/b.rs"), "fn b() { let _ = 1; }\n").unwrap();
+    let ok2 = Command::new(&script).arg(&dp_dir).output().unwrap();
+    assert!(ok2.status.success());
+    let stamp2 = String::from_utf8(ok2.stdout).unwrap().trim().to_string();
+    assert_eq!(stamp2.len(), 32);
+    assert_ne!(stamp1, stamp2, "content change must alter source stamp");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

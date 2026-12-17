@@ -169,6 +169,18 @@ pub(crate) enum WriteResult {
     /// so the buffer is terminal and handed back, but re-sending the whole
     /// packet would duplicate it — the caller MUST drop, never sync-retry.
     Transferred(Vec<u8>, String),
+    /// #20930: a positioned multi-chunk write confirmed `written` (`0 < written
+    /// < len`) bytes on the fd before a later chunk failed (error, zero-byte
+    /// completion, SQE push failure, or id-space exhaustion). The CQE was
+    /// reaped (or the later chunk was never submitted), so the buffer is
+    /// terminal and handed back. Callers MUST NOT treat this as nothing having
+    /// reached the fd; a private-temp writer may discard the partial temp and
+    /// rewrite a fresh file, whereas a packet-fd caller must never retry.
+    PartialPositioned {
+        bytes: Vec<u8>,
+        written: usize,
+        message: String,
+    },
     /// The op did NOT reach a terminal state (retry-budget exhaustion or a fatal
     /// ring error). The buffer has been MOVED into the ring's registry (keyed by
     /// `id`) and stays owned there until its terminal CQE is reaped or the ring
@@ -782,15 +794,29 @@ pub(crate) fn write_all_capped(
         bytes: data,
     };
 
+    let terminal_failure = |bytes: Vec<u8>, written: usize, message: String| -> WriteResult {
+        if written > 0 {
+            WriteResult::PartialPositioned {
+                bytes,
+                written,
+                message,
+            }
+        } else {
+            WriteResult::NothingWritten(bytes, message)
+        }
+    };
+
     while offset < slot.bytes.len() {
         let id = match reg.alloc_id() {
             Some(id) => id,
             None => {
                 // Id space exhausted (invariant 3): fail closed. Nothing was
-                // submitted for this chunk, so nothing is on the fd — safe to
-                // sync-retry, and we hand the buffer back.
-                return WriteResult::NothingWritten(
+                // submitted for this chunk; report `NothingWritten` only when
+                // `offset == 0`, otherwise `PartialPositioned` carrying the
+                // confirmed byte count (#20930).
+                return terminal_failure(
                     slot.bytes,
+                    offset,
                     format!("{label} io_uring user_data space exhausted"),
                 );
             }
@@ -798,22 +824,25 @@ pub(crate) fn write_all_capped(
         slot.id = id;
         let file_offset = if positioned { Some(offset as u64) } else { None };
 
-        // A push failure means the SQE was never submitted — nothing is on the
-        // fd, so a synchronous retry from offset 0 is safe (#2477).
+        // A push failure means the current SQE was never submitted. Report
+        // `NothingWritten` only when `offset == 0`; after earlier positioned
+        // chunks succeeded, report `PartialPositioned` with `offset` (#20930).
         // Clamp to what one SQE can describe; the loop resumes at offset + n.
         let chunk_len = sqe_write_len(slot.bytes.len() - offset, max_sqe_len);
         let chunk = &slot.bytes[offset..offset + chunk_len];
         if let Err(e) = port.push_write(id, chunk, file_offset) {
-            return WriteResult::NothingWritten(slot.bytes, e);
+            return terminal_failure(slot.bytes, offset, e);
         }
 
         match reap_matching(port, reg, id, label) {
             Ok(res) => {
                 if res < 0 {
-                    // The kernel completion reported a write error: nothing was
-                    // placed on the fd, so a synchronous retry from 0 is safe.
-                    return WriteResult::NothingWritten(
+                    // Kernel completion error on this chunk. Report
+                    // `NothingWritten` only when `offset == 0`; otherwise
+                    // `PartialPositioned` with confirmed `offset` (#20930).
+                    return terminal_failure(
                         slot.bytes,
+                        offset,
                         format!(
                             "{label} io_uring write failed: {}",
                             io::Error::from_raw_os_error(-res)
@@ -821,9 +850,12 @@ pub(crate) fn write_all_capped(
                     );
                 }
                 if res == 0 {
-                    // Zero bytes transferred — safe to retry synchronously.
-                    return WriteResult::NothingWritten(
+                    // Zero bytes transferred on this chunk. Report
+                    // `NothingWritten` only when `offset == 0`; otherwise
+                    // `PartialPositioned` with confirmed `offset` (#20930).
+                    return terminal_failure(
                         slot.bytes,
+                        offset,
                         format!("{label} io_uring short write: 0"),
                     );
                 }

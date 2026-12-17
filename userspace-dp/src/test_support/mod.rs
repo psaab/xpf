@@ -3,4 +3,5 @@
 //! Declared `#[cfg(test)]`-only in `main.rs`; nothing here is compiled
 //! into production builds.
 
+mod cfg_test_blanker;
 pub(crate) mod source_scan;
