@@ -265,10 +265,25 @@ func (s *Server) DeleteSyncLease(now time.Time, rec SyncLease) bool {
 	return true
 }
 
+// LocalMutationGen returns the monotonic local lease mutation counter, which
+// increments under s.mu on every local Handle/Clear mutation independent of
+// syncHook so HA snapshot pruning can abort atomically if this node promoted
+// and admitted a new local lease mid-snapshot (#20645).
+func (s *Server) LocalMutationGen() uint64 {
+	s.mu.Lock()
+	gen := s.localMutGen
+	s.mu.Unlock()
+	return gen
+}
+
 // queueSyncLocked records an HA sync mutation in strict commit order while s.mu
 // is held, without performing any backend I/O or invoking user callbacks under
-// s.mu (#20638).
+// s.mu (#20638). Non-expiry local mutations also advance localMutGen regardless
+// of whether syncHook is installed (#20645).
 func (s *Server) queueSyncLocked(ev SyncEvent) {
+	if ev.Kind != LeaseExpired {
+		s.localMutGen++
+	}
 	if s.syncHook == nil {
 		return
 	}
@@ -307,6 +322,19 @@ func (s *Server) flushSyncEvents() {
 // authoritative complete HA peer snapshot (#20010). It unpins stale dataplane
 // entries without invoking s.syncHook so bidirectional HA sync never loops.
 func (s *Server) PruneSyncLeases(now time.Time, keep []SyncLease) int {
+	n, _ := s.pruneSyncLeasesInternal(now, keep, false, 0)
+	return n
+}
+
+// PruneSyncLeasesIfUnchanged removes stale local leases absent from keep only
+// if s.localMutGen still equals expectedLocalGen under s.mu, preventing a
+// promotion-time local lease created mid-snapshot from being pruned (#20645).
+// Returns (prunedCount, committed); committed is false when aborted.
+func (s *Server) PruneSyncLeasesIfUnchanged(now time.Time, keep []SyncLease, expectedLocalGen uint64) (int, bool) {
+	return s.pruneSyncLeasesInternal(now, keep, true, expectedLocalGen)
+}
+
+func (s *Server) pruneSyncLeasesInternal(now time.Time, keep []SyncLease, checkGen bool, expectedLocalGen uint64) (int, bool) {
 	keepSet := make(map[leaseKey]struct{}, len(keep))
 	for _, rec := range keep {
 		if !rec.Internal.IsValid() {
@@ -327,6 +355,10 @@ func (s *Server) PruneSyncLeases(now time.Time, keep []SyncLease) int {
 	}
 
 	s.mu.Lock()
+	if checkGen && s.localMutGen != expectedLocalGen {
+		s.mu.Unlock()
+		return 0, false
+	}
 	var toUnpin []PinGrant
 	var toLog []LeaseEvent
 	for k, l := range s.leases {
@@ -341,7 +373,7 @@ func (s *Server) PruneSyncLeases(now time.Time, keep []SyncLease) int {
 	s.mu.Unlock()
 
 	if len(toUnpin) == 0 {
-		return 0
+		return 0, true
 	}
 	if s.backend != nil {
 		for _, g := range toUnpin {
@@ -352,7 +384,7 @@ func (s *Server) PruneSyncLeases(now time.Time, keep []SyncLease) int {
 		}
 	}
 	s.stats.synced.Add(uint64(len(toUnpin)))
-	return len(toUnpin)
+	return len(toUnpin), true
 }
 
 // Stats returns a snapshot of server counters and active gauge values.

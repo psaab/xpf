@@ -142,7 +142,7 @@ func TestGrowableFramesSurviveReceiveLoop17093(t *testing.T) {
 	t.Run("peer capabilities +8 decodes leading fields", func(t *testing.T) {
 		ss := NewSessionSync("127.0.0.1:0", "127.0.0.1:0", nil)
 		h := newRecvHarness16041(t, ss)
-		payload := capabilityPayload17093(t, 5+bootIncarnationLen+8+8+1+8)
+		payload := capabilityPayload17093(t, 5+bootIncarnationLen+8+8+2+8)
 		staleLastRx16041(ss)
 		writeFrame16041(t, h.peer, syncMsgPeerCapabilities, payload)
 		requireFresh16041(t, ss, "capabilities +8")
@@ -168,7 +168,7 @@ func TestGrowableFramesSurviveReceiveLoop17093(t *testing.T) {
 	t.Run("peer capabilities +reserve survives", func(t *testing.T) {
 		ss := NewSessionSync("127.0.0.1:0", "127.0.0.1:0", nil)
 		h := newRecvHarness16041(t, ss)
-		payload := capabilityPayload17093(t, 5+bootIncarnationLen+8+8+1+syncExtensionReserve)
+		payload := capabilityPayload17093(t, 5+bootIncarnationLen+8+8+2+syncExtensionReserve)
 		writeFrame16041(t, h.peer, syncMsgPeerCapabilities, payload)
 		settle16041()
 		if got := ss.Stats().OversizeFramesRefused; got != 0 {
@@ -354,7 +354,7 @@ func TestSyncPayloadCapHeadroom17093(t *testing.T) {
 	// encoders' literal maxima, independent of the descriptor, so a
 	// future hand-copy back to zero headroom fails here.
 	growableWant := map[uint8]int{
-		syncMsgPeerCapabilities:  5 + bootIncarnationLen + 8 + 8 + 1,
+		syncMsgPeerCapabilities:  5 + bootIncarnationLen + 8 + 8 + 2,
 		syncMsgConfigKeyExchange: 1 + syncConfigECDHPubSize,
 		syncMsgBulkStart:         8 + bootIncarnationLen + bulkStartOwnerClaimMaxLen,
 		syncMsgBulkEnd:           8 + bootIncarnationLen,

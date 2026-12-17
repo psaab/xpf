@@ -165,10 +165,10 @@ var syncMsgDescriptors = []syncMsgDescriptor{
 	// decodeFenceAckPayload gates on >= fenceAckPayloadLen and reads
 	// the fixed 13-byte prefix; trailing bytes are skipped.
 	growableCap(syncMsgFenceAck, "FenceAck", fenceAckPayloadLen),
-	// sendCapabilities: 5 + bootIncarnationLen + epoch + token + flags2
-	// (#16756/#18032). handlePeerCapabilities is the archetypal
+	// sendCapabilities: 5 + bootIncarnationLen + epoch + token + flags2 + flags3
+	// (#16756/#18032/#20645). handlePeerCapabilities is the archetypal
 	// #2170 length-gated decoder: longer = newer peer, skip the tail.
-	growableCap(syncMsgPeerCapabilities, "PeerCapabilities", 5+bootIncarnationLen+8+8+1),
+	growableCap(syncMsgPeerCapabilities, "PeerCapabilities", 5+bootIncarnationLen+8+8+2),
 	growableCap(syncMsgClockSync, "ClockSync", 8),
 	// Version byte + X25519 public key; handleConfigKeyExchange reads
 	// payload[1:1+32] and never inspects the tail (#2170 contract).

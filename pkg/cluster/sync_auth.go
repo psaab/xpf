@@ -411,6 +411,7 @@ type authConn struct {
 	peerCapabilityFlags  uint8
 	peerSessionSyncWire  uint16
 	peerCapabilityFlags2 uint8
+	peerCapabilityFlags3 uint8
 	// lastSentConfigGen is the newest config generation written on THIS
 	// connection (#18636), raised as a max at each config write. A boot-id
 	// switch on this priming stream seeds the fresh incarnation's sent mark

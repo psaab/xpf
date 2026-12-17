@@ -359,8 +359,9 @@ func (s *SessionSync) SetScopedPolicyDeleteCapableForTesting(capable bool) {
 		flags |= uint32(capFlagScopedPolicyDelete)
 	}
 	s.peerIncarnationState().peerCapabilityFlags.Store(flags)
-	// A realistic modern peer also advertises config-apply ACK (#16756).
+	// A realistic modern peer also advertises config-apply ACK (#16756) and flags3 (#20645).
 	s.peerIncarnationState().peerCapabilityFlags2.Store(uint32(localCapabilityFlags2))
+	s.peerIncarnationState().peerCapabilityFlags3.Store(uint32(localCapabilityFlags3))
 }
 
 // ScopedDeleteJournalEntryForTesting returns the newest journaled scoped

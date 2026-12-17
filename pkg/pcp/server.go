@@ -354,6 +354,7 @@ type Server struct {
 	global          bucket
 	epoch           time.Time
 	resetGen        uint64
+	localMutGen     uint64
 	expiryLoop      expiryLoopState
 	displayConverts atomic.Uint64
 	fullConverts    atomic.Uint64

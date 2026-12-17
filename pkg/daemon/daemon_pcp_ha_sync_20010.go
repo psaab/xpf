@@ -15,7 +15,18 @@ const (
 	pcpHASyncQueueDepth   = 1024
 	pcpHASyncPendingLimit = 1024
 	pcpHASyncWarnInterval = 30 * time.Second
+	maxPCPLeaseCensusKeys = 65536
 )
+
+type pcpSnapshotChunkCensus struct {
+	recvEpoch     uint64
+	incarnation   uint64
+	snapshotID    uint64
+	chunkTotal    uint32
+	nextChunk     uint32
+	startLocalGen uint64
+	keep          []pcp.SyncLease
+}
 
 type queuedPCPLeaseSyncMsg struct {
 	msg        cluster.PCPLeaseSyncMsg
@@ -42,6 +53,7 @@ type pcpHASyncState struct {
 	inCh         chan queuedPCPLeaseSyncMsg
 	nudgeCh      chan struct{}
 	pending      []queuedPCPLeaseSyncMsg
+	chunkCensus  *pcpSnapshotChunkCensus
 	resyncNeeded bool
 	dropWarnAt   time.Time
 }
@@ -82,18 +94,34 @@ func adjustPCPLeaseRemaining(remSec uint32, enqueuedAt, now time.Time) (uint32, 
 }
 
 func clonePCPLeaseSyncMsg(msg cluster.PCPLeaseSyncMsg) cluster.PCPLeaseSyncMsg {
+	out := cluster.PCPLeaseSyncMsg{
+		Op:          msg.Op,
+		Epoch:       msg.Epoch,
+		SnapshotID:  msg.SnapshotID,
+		ChunkIndex:  msg.ChunkIndex,
+		ChunkTotal:  msg.ChunkTotal,
+		RecvEpoch:   msg.RecvEpoch,
+		Incarnation: msg.Incarnation,
+	}
 	if len(msg.Leases) == 0 {
-		return cluster.PCPLeaseSyncMsg{Op: msg.Op, Epoch: msg.Epoch}
+		return out
 	}
 	leases := make([]pcp.SyncLease, len(msg.Leases))
 	for i, rec := range msg.Leases {
 		rec.Filters = slices.Clone(rec.Filters)
 		leases[i] = rec
 	}
-	return cluster.PCPLeaseSyncMsg{
-		Op:     msg.Op,
-		Epoch:  msg.Epoch,
-		Leases: leases,
+	out.Leases = leases
+	return out
+}
+
+func pcpLeaseKeyOnly(rec pcp.SyncLease) pcp.SyncLease {
+	return pcp.SyncLease{
+		Opcode:   rec.Opcode,
+		Proto:    rec.Proto,
+		VRF:      rec.VRF,
+		Internal: rec.Internal,
+		Remote:   rec.Remote,
 	}
 }
 
@@ -141,15 +169,18 @@ func (d *Daemon) enqueuePeerPCPLeaseSync(msg cluster.PCPLeaseSyncMsg) {
 		msg:        copied,
 		receivedAt: now,
 	}
+	supersedesPrior := copied.Op == cluster.PCPLeaseSyncSnapshot ||
+		(copied.Op == cluster.PCPLeaseSyncSnapshotChunkMeta && copied.SnapshotID != 0 && copied.ChunkIndex == 0)
 	var warnDrop bool
 	d.pcpHASync.mu.Lock()
 	if d.pcpHASync.running && d.pcpHASync.inCh != nil {
 		select {
 		case d.pcpHASync.inCh <- item:
 		default:
-			if copied.Op == cluster.PCPLeaseSyncSnapshot {
-				// A complete snapshot supersedes saturated pre-snapshot deltas:
-				// drain inCh non-blockingly so the snapshot always lands (#20010).
+			if supersedesPrior {
+				// A fresh complete snapshot or chunk 0 of a new chunked snapshot
+				// supersedes saturated pre-snapshot deltas: drain inCh
+				// non-blockingly so it always lands (#20010, #20645).
 				for {
 					select {
 					case <-d.pcpHASync.inCh:
@@ -170,7 +201,7 @@ func (d *Daemon) enqueuePeerPCPLeaseSync(msg cluster.PCPLeaseSyncMsg) {
 			}
 		}
 	} else {
-		if copied.Op == cluster.PCPLeaseSyncSnapshot {
+		if supersedesPrior {
 			d.pcpHASync.pending = []queuedPCPLeaseSyncMsg{item}
 		} else if len(d.pcpHASync.pending) < pcpHASyncPendingLimit {
 			d.pcpHASync.pending = append(d.pcpHASync.pending, item)
@@ -187,10 +218,16 @@ func (d *Daemon) enqueuePeerPCPLeaseSync(msg cluster.PCPLeaseSyncMsg) {
 // local lease mutations to the async HA outbound worker without ever blocking
 // packet handling (#20010).
 func (d *Daemon) handleLocalPCPSyncEvent(ev pcp.SyncEvent) {
-	if d == nil || d.pcpShuttingDown.Load() || !d.pcpLeaseSyncOutboundGateOpen() {
+	if d == nil || d.pcpShuttingDown.Load() {
 		return
 	}
 	if ev.Kind == pcp.LeaseSynced {
+		return
+	}
+	if ev.Kind != pcp.LeaseExpired {
+		d.discardIncompletePCPLeaseCensus()
+	}
+	if !d.pcpLeaseSyncOutboundGateOpen() {
 		return
 	}
 	ev.Lease.Filters = slices.Clone(ev.Lease.Filters)
@@ -222,6 +259,9 @@ func (d *Daemon) handleLocalPCPSyncEvent(ev pcp.SyncEvent) {
 func (d *Daemon) nudgePCPLeaseSync() {
 	if d == nil || d.pcpShuttingDown.Load() {
 		return
+	}
+	if !d.pcpLeaseSyncIsPureStandby() {
+		d.discardIncompletePCPLeaseCensus()
 	}
 	d.pcpHASync.mu.Lock()
 	if d.pcpHASync.running && d.pcpHASync.nudgeCh != nil {
@@ -301,6 +341,16 @@ func (d *Daemon) stopPCPHASyncWorkers() {
 	if done != nil {
 		<-done
 	}
+	d.discardIncompletePCPLeaseCensus()
+}
+
+func (d *Daemon) discardIncompletePCPLeaseCensus() {
+	if d == nil {
+		return
+	}
+	d.pcpHASync.mu.Lock()
+	d.pcpHASync.chunkCensus = nil
+	d.pcpHASync.mu.Unlock()
 }
 
 func (d *Daemon) takePCPLeaseResyncFlag() bool {
@@ -419,7 +469,11 @@ func (d *Daemon) applyPeerPCPLeaseSyncMsg(item queuedPCPLeaseSyncMsg) {
 	now := d.pcpHASyncNow()
 	srv.SyncEpoch(msg.Epoch, now)
 	switch msg.Op {
-	case cluster.PCPLeaseSyncUpsert, cluster.PCPLeaseSyncSnapshotChunk:
+	case cluster.PCPLeaseSyncUpsert:
+		// Any live mutation after an unfinished chunked snapshot proves the
+		// previous chunk stream was interrupted; discard its partial census
+		// without pruning (#20645).
+		d.discardIncompletePCPLeaseCensus()
 		for _, rec := range msg.Leases {
 			rem, alive := adjustPCPLeaseRemaining(rec.RemainingSec, item.receivedAt, now)
 			if !alive {
@@ -428,7 +482,91 @@ func (d *Daemon) applyPeerPCPLeaseSyncMsg(item queuedPCPLeaseSyncMsg) {
 			rec.RemainingSec = rem
 			srv.ImportSyncLease(now, rec)
 		}
+	case cluster.PCPLeaseSyncSnapshotChunk:
+		// Legacy pre-#20645 un-metadata'd chunk: upsert-only, cannot prove
+		// complete census so discard any open metadata census without pruning.
+		d.discardIncompletePCPLeaseCensus()
+		for _, rec := range msg.Leases {
+			rem, alive := adjustPCPLeaseRemaining(rec.RemainingSec, item.receivedAt, now)
+			if !alive {
+				continue
+			}
+			rec.RemainingSec = rem
+			srv.ImportSyncLease(now, rec)
+		}
+	case cluster.PCPLeaseSyncSnapshotChunkMeta:
+		pureStandby := d.pcpLeaseSyncIsPureStandby()
+		var chunkStartGen uint64
+		if pureStandby && msg.ChunkIndex == 0 {
+			chunkStartGen = srv.LocalMutationGen()
+		}
+		chunkKeys := make([]pcp.SyncLease, 0, len(msg.Leases))
+		for _, rec := range msg.Leases {
+			rem, alive := adjustPCPLeaseRemaining(rec.RemainingSec, item.receivedAt, now)
+			if !alive {
+				continue
+			}
+			rec.RemainingSec = rem
+			srv.ImportSyncLease(now, rec)
+			chunkKeys = append(chunkKeys, pcpLeaseKeyOnly(rec))
+		}
+		if !pureStandby || !d.pcpLeaseSyncIsPureStandby() {
+			d.discardIncompletePCPLeaseCensus()
+			return
+		}
+		var pruneKeep []pcp.SyncLease
+		var pruneLocalGen uint64
+		d.pcpHASync.mu.Lock()
+		switch {
+		case msg.SnapshotID == 0 || msg.ChunkTotal == 0 || msg.ChunkIndex >= msg.ChunkTotal:
+			d.pcpHASync.chunkCensus = nil
+		case msg.ChunkIndex == 0:
+			if len(chunkKeys) > maxPCPLeaseCensusKeys {
+				d.pcpHASync.chunkCensus = nil
+			} else if msg.ChunkTotal == 1 {
+				d.pcpHASync.chunkCensus = nil
+				pruneKeep = chunkKeys
+				pruneLocalGen = chunkStartGen
+			} else {
+				d.pcpHASync.chunkCensus = &pcpSnapshotChunkCensus{
+					recvEpoch:     msg.RecvEpoch,
+					incarnation:   msg.Incarnation,
+					snapshotID:    msg.SnapshotID,
+					chunkTotal:    msg.ChunkTotal,
+					nextChunk:     1,
+					startLocalGen: chunkStartGen,
+					keep:          chunkKeys,
+				}
+			}
+		default:
+			c := d.pcpHASync.chunkCensus
+			if c != nil &&
+				c.recvEpoch == msg.RecvEpoch &&
+				c.incarnation == msg.Incarnation &&
+				c.snapshotID == msg.SnapshotID &&
+				c.chunkTotal == msg.ChunkTotal &&
+				c.nextChunk == msg.ChunkIndex &&
+				len(c.keep)+len(chunkKeys) <= maxPCPLeaseCensusKeys {
+				c.keep = append(c.keep, chunkKeys...)
+				c.nextChunk++
+				if c.nextChunk == c.chunkTotal {
+					pruneKeep = c.keep
+					pruneLocalGen = c.startLocalGen
+					d.pcpHASync.chunkCensus = nil
+				}
+			} else {
+				// Out-of-order, cross-disconnect, or oversized census: discard
+				// without pruning so the previous inventory persists (#20645).
+				d.pcpHASync.chunkCensus = nil
+			}
+		}
+		d.pcpHASync.mu.Unlock()
+		if pruneKeep != nil && d.pcpLeaseSyncIsPureStandby() {
+			srv.PruneSyncLeasesIfUnchanged(now, pruneKeep, pruneLocalGen)
+		}
 	case cluster.PCPLeaseSyncSnapshot:
+		d.discardIncompletePCPLeaseCensus()
+		startLocalGen := srv.LocalMutationGen()
 		liveLeases := make([]pcp.SyncLease, 0, len(msg.Leases))
 		for _, rec := range msg.Leases {
 			rem, alive := adjustPCPLeaseRemaining(rec.RemainingSec, item.receivedAt, now)
@@ -440,9 +578,10 @@ func (d *Daemon) applyPeerPCPLeaseSyncMsg(item queuedPCPLeaseSyncMsg) {
 			liveLeases = append(liveLeases, rec)
 		}
 		if d.pcpLeaseSyncIsPureStandby() {
-			srv.PruneSyncLeases(now, liveLeases)
+			srv.PruneSyncLeasesIfUnchanged(now, liveLeases, startLocalGen)
 		}
 	case cluster.PCPLeaseSyncDelete:
+		d.discardIncompletePCPLeaseCensus()
 		for _, rec := range msg.Leases {
 			srv.DeleteSyncLease(now, rec)
 		}

@@ -237,7 +237,20 @@ const (
 	// (type 58) carrying RFC 6887 PCP lease mutations and epoch snapshots.
 	// Senders withhold type 58 until this bit is advertised.
 	capFlag2PCPLeaseSync uint8 = 1 << 7
+
+	// capFlag3PCPLeaseSnapshotChunkMeta (#20645): the peer accepts
+	// PCPLeaseSyncSnapshotChunkMeta (op 5 inside syncMsgPCPLeaseSync) carrying
+	// SnapshotID/ChunkIndex/ChunkTotal completion metadata so multi-frame
+	// reconnect snapshots prune stale leases safely. Senders talking to an
+	// older peer advertising only capFlag2PCPLeaseSync fall back to legacy
+	// PCPLeaseSyncSnapshotChunk (op 4).
+	capFlag3PCPLeaseSnapshotChunkMeta uint8 = 1 << 0
 )
+
+// localCapabilityFlags3 is what this build advertises in the third capability
+// byte (#20645), appended immediately after localCapabilityFlags2 in
+// syncMsgPeerCapabilities.
+const localCapabilityFlags3 = capFlag3PCPLeaseSnapshotChunkMeta
 
 // localCapabilityFlags is what this build advertises. It is a compile-time
 // constant: the capability is a property of the BINARY, not of runtime
@@ -536,6 +549,20 @@ func (s *SessionSync) PDPIOSyncCapable() bool {
 // peerCapabilitiesLearned() and withhold PCP lease frames until learned.
 func (s *SessionSync) PCPLeaseSyncCapable() bool {
 	return s != nil && uint8(s.peerIncarnationState().peerCapabilityFlags2.Load())&capFlag2PCPLeaseSync != 0
+}
+
+// PCPLeaseSnapshotChunkMetaCapable reports whether the current peer advertised
+// support for PCPLeaseSyncSnapshotChunkMeta (op 5, #20645) carrying chunk
+// inventory/completion metadata for multi-frame snapshot pruning.
+func (s *SessionSync) PCPLeaseSnapshotChunkMetaCapable() bool {
+	return s != nil && uint8(s.peerIncarnationState().peerCapabilityFlags3.Load())&capFlag3PCPLeaseSnapshotChunkMeta != 0
+}
+
+func (s *SessionSync) storePeerCapabilityFlags3(flags uint32) {
+	if s == nil {
+		return
+	}
+	s.peerIncarnationState().peerCapabilityFlags3.Store(flags)
 }
 
 func (s *SessionSync) storePeerCapabilityFlags2(flags uint32) {

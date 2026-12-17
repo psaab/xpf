@@ -7,17 +7,20 @@ import (
 	"time"
 )
 
-// TestCapabilitiesFlags2FixedIdentityMatrix20544 pins #20544: sendCapabilities
-// must always emit the fixed-width 38-byte capabilities payload (zeroing any
-// unwired/unavailable identity fields) so a config-only or partially-wired
-// sender's flags2 lands at offset 37 and is never lost on decode.
+// TestCapabilitiesFlags2FixedIdentityMatrix20544 pins #20544/#20645:
+// sendCapabilities must always emit the fixed-width capabilities payload
+// (zeroing any unwired/unavailable identity fields) so a config-only or
+// partially-wired sender's flags2 lands at offset 37 and flags3 lands at
+// offset 38 and are never lost on decode.
 //
 // Fail-on-revert: omitting zero epoch/token in sendCapabilities places flags2
 // at offset 21 (22-byte frame) or 29 (30-byte frame); with the pre-#20544
 // receiver reading only offset 37, ConfigApplyAckCapable and all flags2
 // capabilities decode as 0 and PeerConfigStale falls back to legacy NACK-only.
 func TestCapabilitiesFlags2FixedIdentityMatrix20544(t *testing.T) {
-	const wantFrameLen = 5 + bootIncarnationLen + 8 + 8 + 1
+	const flags2Offset = 5 + bootIncarnationLen + 8 + 8
+	const flags3Offset = flags2Offset + 1
+	const wantFrameLen = flags3Offset + 1
 
 	cases := []struct {
 		name  string
@@ -61,9 +64,13 @@ func TestCapabilitiesFlags2FixedIdentityMatrix20544(t *testing.T) {
 			if len(got.payload) != wantFrameLen {
 				t.Fatalf("payload len = %d, want fixed %d", len(got.payload), wantFrameLen)
 			}
-			if got.payload[wantFrameLen-1] != localCapabilityFlags2 {
-				t.Fatalf("payload[37] = %#x, want localCapabilityFlags2 %#x",
-					got.payload[wantFrameLen-1], localCapabilityFlags2)
+			if got.payload[flags2Offset] != localCapabilityFlags2 {
+				t.Fatalf("payload[%d] = %#x, want localCapabilityFlags2 %#x",
+					flags2Offset, got.payload[flags2Offset], localCapabilityFlags2)
+			}
+			if got.payload[flags3Offset] != localCapabilityFlags3 {
+				t.Fatalf("payload[%d] = %#x, want localCapabilityFlags3 %#x",
+					flags3Offset, got.payload[flags3Offset], localCapabilityFlags3)
 			}
 
 			// Feed directly into a fresh receiver's handlePeerCapabilities.
@@ -85,6 +92,9 @@ func TestCapabilitiesFlags2FixedIdentityMatrix20544(t *testing.T) {
 			}
 			if !recv.PrimaryLivenessCapable() {
 				t.Fatal("PrimaryLivenessCapable = false, want true")
+			}
+			if !recv.PCPLeaseSnapshotChunkMetaCapable() {
+				t.Fatal("PCPLeaseSnapshotChunkMetaCapable = false, want true")
 			}
 			wantID := peerProcessIdentity{boot: tc.boot, epoch: tc.epoch, token: tc.token}
 			if ac.peerIdentity != wantID {

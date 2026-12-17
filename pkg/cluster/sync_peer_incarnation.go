@@ -61,6 +61,11 @@ type peerIncarnationState struct {
 	// frames (types 52/53); bit 4 (capFlag2NonTCPAppReplyPromotion) means it
 	// promotes imported non-TCP app-timeout rows when rev_packets > 0 (#19302).
 	peerCapabilityFlags2 atomic.Uint32
+	// peerCapabilityFlags3 holds the peer's THIRD advertised capability byte
+	// (#20645), appended after peerCapabilityFlags2 in syncMsgPeerCapabilities
+	// because flags2 is full. Bit 0 (capFlag3PCPLeaseSnapshotChunkMeta) means
+	// the peer decodes PCPLeaseSyncSnapshotChunkMeta (op 5).
+	peerCapabilityFlags3 atomic.Uint32
 	// peerSessionSyncWire holds the peer's advertised
 	// SessionSyncWireVersion (#7990), carried as a trailing u16 on
 	// syncMsgPeerCapabilities on top of #6650's version field and #7147's
@@ -205,6 +210,7 @@ func (s *SessionSync) retirePeerIncarnationLocked(seed net.Conn) {
 		snapshotProtocol = uint32(ac.peerSnapshotVersion)
 		fresh.peerCapabilityFlags.Store(uint32(ac.peerCapabilityFlags))
 		fresh.peerCapabilityFlags2.Store(uint32(ac.peerCapabilityFlags2))
+		fresh.peerCapabilityFlags3.Store(uint32(ac.peerCapabilityFlags3))
 		fresh.peerSessionSyncWire.Store(uint32(ac.peerSessionSyncWire))
 		// #18636: a config written on the priming connection went to the
 		// incarnation this switch adopts, so the authority's config-epoch

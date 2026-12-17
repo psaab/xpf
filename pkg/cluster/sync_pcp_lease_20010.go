@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"sync/atomic"
 
 	"github.com/psaab/xpf/pkg/pcp"
 )
@@ -19,34 +20,51 @@ const (
 	// transmission on capFlag2PCPLeaseSync without bumping SessionSyncWireVersion.
 	syncMsgPCPLeaseSync = 58
 
-	pcpLeaseWireVersion  uint8 = 1
-	pcpLeaseHeaderLen          = 10 // version(1) + op(1) + epoch(4) + count(4)
-	maxPCPLeaseRecords         = 65536
-	maxPCPLeaseStringLen       = 256
-	maxPCPLeaseFilters         = 64
-	pcpLeaseChunkBudget        = maxSyncPayload - 4096
+	pcpLeaseWireVersion       uint8 = 1
+	pcpLeaseHeaderLen               = 10 // version(1) + op(1) + epoch(4) + count(4)
+	pcpLeaseChunkMetaLen            = 16 // snapshotID(8) + chunkIndex(4) + chunkTotal(4)
+	maxPCPLeaseRecords              = 65536
+	maxPCPLeaseSnapshotChunks       = 1024
+	maxPCPLeaseStringLen            = 256
+	maxPCPLeaseFilters              = 64
+	pcpLeaseChunkBudget             = maxSyncPayload - 4096
 )
 
-// PCPLeaseSyncOp classifies a replicated PCP HA sync frame (#20010).
+var pcpSnapshotIDGen atomic.Uint64
+
+// PCPLeaseSyncOp classifies a replicated PCP HA sync frame (#20010, #20645).
 const (
-	PCPLeaseSyncUpsert        uint8 = 1
-	PCPLeaseSyncDelete        uint8 = 2
-	PCPLeaseSyncSnapshot      uint8 = 3
-	PCPLeaseSyncSnapshotChunk uint8 = 4
+	PCPLeaseSyncUpsert            uint8 = 1
+	PCPLeaseSyncDelete            uint8 = 2
+	PCPLeaseSyncSnapshot          uint8 = 3
+	PCPLeaseSyncSnapshotChunk     uint8 = 4 // legacy upsert-only chunk (no metadata)
+	PCPLeaseSyncSnapshotChunkMeta uint8 = 5 // metadata-bearing chunk (#20645)
 )
 
 func validPCPLeaseSyncOp(op uint8) bool {
 	return op == PCPLeaseSyncUpsert ||
 		op == PCPLeaseSyncDelete ||
 		op == PCPLeaseSyncSnapshot ||
-		op == PCPLeaseSyncSnapshotChunk
+		op == PCPLeaseSyncSnapshotChunk ||
+		op == PCPLeaseSyncSnapshotChunkMeta
 }
 
 // PCPLeaseSyncMsg is one decoded HA PCP lease/epoch replication frame (#20010).
+// Multi-frame snapshots (#20645) tag each PCPLeaseSyncSnapshotChunkMeta (op 5)
+// with a non-zero SnapshotID and 0-based (ChunkIndex, ChunkTotal) so the
+// receiver can accumulate active keys across ordered chunks and prune once on
+// complete delivery while discarding interrupted or cross-epoch partial
+// censuses. Legacy PCPLeaseSyncSnapshotChunk (op 4) carries no metadata and is
+// decoded with zero SnapshotID/ChunkIndex/ChunkTotal for rolling-upgrade compat.
 type PCPLeaseSyncMsg struct {
-	Op     uint8
-	Epoch  uint32
-	Leases []pcp.SyncLease
+	Op          uint8
+	Epoch       uint32
+	SnapshotID  uint64
+	ChunkIndex  uint32
+	ChunkTotal  uint32
+	RecvEpoch   uint64 // populated on receive by handlePCPLeaseSync (not encoded on wire)
+	Incarnation uint64 // populated on receive by handlePCPLeaseSync (not encoded on wire)
+	Leases      []pcp.SyncLease
 }
 
 func appendPCPAddr(dst []byte, addr netip.Addr) []byte {
@@ -157,10 +175,23 @@ func encodePCPLeaseSyncMsg(msg PCPLeaseSyncMsg) ([]byte, error) {
 	if len(msg.Leases) > maxPCPLeaseRecords {
 		return nil, fmt.Errorf("too many PCP sync leases: %d > %d", len(msg.Leases), maxPCPLeaseRecords)
 	}
-	buf := make([]byte, pcpLeaseHeaderLen, pcpLeaseHeaderLen+len(msg.Leases)*96)
+	headerLen := pcpLeaseHeaderLen
+	if msg.Op == PCPLeaseSyncSnapshotChunkMeta {
+		if msg.SnapshotID == 0 || msg.ChunkTotal == 0 || msg.ChunkTotal > maxPCPLeaseSnapshotChunks || msg.ChunkIndex >= msg.ChunkTotal {
+			return nil, fmt.Errorf("invalid PCP snapshot chunk metadata: id=%d index=%d total=%d",
+				msg.SnapshotID, msg.ChunkIndex, msg.ChunkTotal)
+		}
+		headerLen += pcpLeaseChunkMetaLen
+	}
+	buf := make([]byte, headerLen, headerLen+len(msg.Leases)*96)
 	buf[0] = pcpLeaseWireVersion
 	buf[1] = msg.Op
 	binary.LittleEndian.PutUint32(buf[2:6], msg.Epoch)
+	if msg.Op == PCPLeaseSyncSnapshotChunkMeta {
+		binary.LittleEndian.PutUint64(buf[10:18], msg.SnapshotID)
+		binary.LittleEndian.PutUint32(buf[18:22], msg.ChunkIndex)
+		binary.LittleEndian.PutUint32(buf[22:26], msg.ChunkTotal)
+	}
 	var written uint32
 	for _, rec := range msg.Leases {
 		next, ok := appendEncodedPCPLeaseRecord(buf, rec)
@@ -169,6 +200,9 @@ func encodePCPLeaseSyncMsg(msg PCPLeaseSyncMsg) ([]byte, error) {
 		}
 		buf = next
 		written++
+	}
+	if msg.Op == PCPLeaseSyncSnapshotChunkMeta && written == 0 {
+		return nil, fmt.Errorf("empty PCP snapshot chunk %d/%d", msg.ChunkIndex, msg.ChunkTotal)
 	}
 	binary.LittleEndian.PutUint32(buf[6:10], written)
 	return buf, nil
@@ -190,15 +224,29 @@ func decodePCPLeaseSyncMsg(data []byte) (PCPLeaseSyncMsg, bool) {
 	if count > maxPCPLeaseRecords {
 		return PCPLeaseSyncMsg{}, false
 	}
-	if count == 0 && (op == PCPLeaseSyncUpsert || op == PCPLeaseSyncDelete) {
+	if count == 0 && (op == PCPLeaseSyncUpsert || op == PCPLeaseSyncDelete || op == PCPLeaseSyncSnapshotChunkMeta) {
 		return PCPLeaseSyncMsg{}, false
 	}
+	off := pcpLeaseHeaderLen
+	var snapshotID uint64
+	var chunkIndex, chunkTotal uint32
+	if op == PCPLeaseSyncSnapshotChunkMeta {
+		if len(data) < pcpLeaseHeaderLen+pcpLeaseChunkMetaLen {
+			return PCPLeaseSyncMsg{}, false
+		}
+		snapshotID = binary.LittleEndian.Uint64(data[10:18])
+		chunkIndex = binary.LittleEndian.Uint32(data[18:22])
+		chunkTotal = binary.LittleEndian.Uint32(data[22:26])
+		if snapshotID == 0 || chunkTotal == 0 || chunkTotal > maxPCPLeaseSnapshotChunks || chunkIndex >= chunkTotal {
+			return PCPLeaseSyncMsg{}, false
+		}
+		off += pcpLeaseChunkMetaLen
+	}
 	// Minimum record bytes: 2+4+4+4+12+2+2+1+1+1+1+1 = 35 bytes.
-	if uint64(count)*35 > uint64(len(data)-pcpLeaseHeaderLen) {
+	if uint64(count)*35 > uint64(len(data)-off) {
 		return PCPLeaseSyncMsg{}, false
 	}
 	leases := make([]pcp.SyncLease, 0, count)
-	off := pcpLeaseHeaderLen
 	for i := uint32(0); i < count; i++ {
 		if off+26 > len(data) {
 			return PCPLeaseSyncMsg{}, false
@@ -290,7 +338,51 @@ func decodePCPLeaseSyncMsg(data []byte) (PCPLeaseSyncMsg, bool) {
 	if off != len(data) {
 		return PCPLeaseSyncMsg{}, false
 	}
-	return PCPLeaseSyncMsg{Op: op, Epoch: epoch, Leases: leases}, true
+	return PCPLeaseSyncMsg{
+		Op:         op,
+		Epoch:      epoch,
+		SnapshotID: snapshotID,
+		ChunkIndex: chunkIndex,
+		ChunkTotal: chunkTotal,
+		Leases:     leases,
+	}, true
+}
+
+func (s *SessionSync) sendEncodedPCPLeaseSyncOnConn(conn net.Conn, base []byte) bool {
+	if s == nil || conn == nil {
+		return false
+	}
+	if len(base)+fullSetSeqTrailerLen > maxSyncPayload {
+		slog.Warn("cluster sync: refusing oversize PCP lease sync payload",
+			"bytes", len(base)+fullSetSeqTrailerLen, "cap", maxSyncPayload)
+		s.stats.MalformedRecordsDropped.Add(1)
+		return false
+	}
+	seq := s.pcpLeaseSeqCounter.Add(1)
+	payload := appendFullSetSeq(base, s.syncEpoch, seq)
+	s.writeMu.Lock()
+	err := s.writeFrameLocked(conn, syncMsgPCPLeaseSync, payload, nil)
+	s.writeMu.Unlock()
+	if err != nil {
+		slog.Warn("cluster sync: PCP lease sync send error", "err", err)
+		s.stats.Errors.Add(1)
+		s.disconnectConn(conn, "pcp lease sync write failed", err)
+		return false
+	}
+	return true
+}
+
+func (s *SessionSync) sendPCPLeaseSyncMsgOnConn(conn net.Conn, msg PCPLeaseSyncMsg) bool {
+	if s == nil || conn == nil {
+		return false
+	}
+	base, err := encodePCPLeaseSyncMsg(msg)
+	if err != nil {
+		slog.Warn("cluster sync: refusing invalid PCP lease sync payload", "err", err)
+		s.stats.MalformedRecordsDropped.Add(1)
+		return false
+	}
+	return s.sendEncodedPCPLeaseSyncOnConn(conn, base)
 }
 
 func (s *SessionSync) sendPCPLeaseSyncMsg(msg PCPLeaseSyncMsg) bool {
@@ -304,30 +396,7 @@ func (s *SessionSync) sendPCPLeaseSyncMsg(msg PCPLeaseSyncMsg) bool {
 	if conn == nil {
 		return false
 	}
-	base, err := encodePCPLeaseSyncMsg(msg)
-	if err != nil {
-		slog.Warn("cluster sync: refusing invalid PCP lease sync payload", "err", err)
-		s.stats.MalformedRecordsDropped.Add(1)
-		return false
-	}
-	if len(base)+fullSetSeqTrailerLen > maxSyncPayload {
-		slog.Warn("cluster sync: refusing oversize PCP lease sync payload",
-			"bytes", len(base)+fullSetSeqTrailerLen, "cap", maxSyncPayload)
-		s.stats.MalformedRecordsDropped.Add(1)
-		return false
-	}
-	seq := s.pcpLeaseSeqCounter.Add(1)
-	payload := appendFullSetSeq(base, s.syncEpoch, seq)
-	s.writeMu.Lock()
-	err = s.writeFrameLocked(conn, syncMsgPCPLeaseSync, payload, nil)
-	s.writeMu.Unlock()
-	if err != nil {
-		slog.Warn("cluster sync: PCP lease sync send error", "err", err)
-		s.stats.Errors.Add(1)
-		s.disconnectConn(conn, "pcp lease sync write failed", err)
-		return false
-	}
-	return true
+	return s.sendPCPLeaseSyncMsgOnConn(conn, msg)
 }
 
 // QueuePCPLeaseUpsert sends a single created/adopted/refreshed PCP lease to
@@ -352,15 +421,24 @@ func (s *SessionSync) QueuePCPLeaseDelete(rec pcp.SyncLease) bool {
 
 // QueuePCPLeaseSnapshot sends the full active PCP lease set and current epoch
 // to the HA peer (chunking safely under maxSyncPayload when needed, #20010).
-// Single-frame snapshots carry PCPLeaseSyncSnapshot so a pure standby can
-// prune leases deleted during a disconnect; multi-frame snapshots carry
-// PCPLeaseSyncSnapshotChunk so earlier chunks never prune later chunks.
+// Single-frame snapshots carry PCPLeaseSyncSnapshot; multi-frame snapshots pin
+// a single active connection for all chunks (preventing dual-fabric chunk
+// reordering) and emit PCPLeaseSyncSnapshotChunkMeta (op 5) when the peer
+// advertises capFlag3PCPLeaseSnapshotChunkMeta, falling back to legacy
+// PCPLeaseSyncSnapshotChunk (op 4) during rolling upgrades (#20645).
 func (s *SessionSync) QueuePCPLeaseSnapshot(epoch uint32, leases []pcp.SyncLease) bool {
 	if s == nil {
 		return false
 	}
+	if !s.peerCapabilitiesLearned() || !s.PCPLeaseSyncCapable() {
+		return false
+	}
+	conn := s.getActiveConn()
+	if conn == nil {
+		return false
+	}
 	if len(leases) == 0 {
-		return s.sendPCPLeaseSyncMsg(PCPLeaseSyncMsg{Op: PCPLeaseSyncSnapshot, Epoch: epoch})
+		return s.sendPCPLeaseSyncMsgOnConn(conn, PCPLeaseSyncMsg{Op: PCPLeaseSyncSnapshot, Epoch: epoch})
 	}
 	const maxChunkLeases = 4096
 	if len(leases) <= maxChunkLeases {
@@ -369,44 +447,82 @@ func (s *SessionSync) QueuePCPLeaseSnapshot(epoch uint32, leases []pcp.SyncLease
 			Epoch:  epoch,
 			Leases: leases,
 		}); err == nil && len(probe)+fullSetSeqTrailerLen <= maxSyncPayload {
-			return s.sendPCPLeaseSyncMsg(PCPLeaseSyncMsg{
-				Op:     PCPLeaseSyncSnapshot,
-				Epoch:  epoch,
-				Leases: leases,
-			})
+			return s.sendEncodedPCPLeaseSyncOnConn(conn, probe)
 		}
 	}
-	var chunk []pcp.SyncLease
-	chunkBytes := pcpLeaseHeaderLen + fullSetSeqTrailerLen
+	useChunkMeta := s.PCPLeaseSnapshotChunkMetaCapable()
+	baseChunkOverhead := pcpLeaseHeaderLen + fullSetSeqTrailerLen
+	if useChunkMeta {
+		baseChunkOverhead += pcpLeaseChunkMetaLen
+	}
+	var chunks [][]pcp.SyncLease
+	var cur []pcp.SyncLease
+	chunkBytes := baseChunkOverhead
 	var recBuf []byte
-	flush := func() bool {
-		if len(chunk) == 0 {
-			return true
-		}
-		ok := s.sendPCPLeaseSyncMsg(PCPLeaseSyncMsg{
-			Op:     PCPLeaseSyncSnapshotChunk,
-			Epoch:  epoch,
-			Leases: chunk,
-		})
-		chunk = chunk[:0]
-		chunkBytes = pcpLeaseHeaderLen + fullSetSeqTrailerLen
-		return ok
-	}
 	for _, rec := range leases {
 		var ok bool
 		recBuf, ok = appendEncodedPCPLeaseRecord(recBuf[:0], rec)
 		if !ok {
 			continue
 		}
-		if len(chunk) > 0 && (len(chunk) >= maxChunkLeases || chunkBytes+len(recBuf) > pcpLeaseChunkBudget) {
-			if !flush() {
+		if baseChunkOverhead+len(recBuf) > pcpLeaseChunkBudget {
+			slog.Warn("cluster sync: skipping oversize PCP lease record", "bytes", len(recBuf))
+			continue
+		}
+		if len(cur) > 0 && (len(cur) >= maxChunkLeases || chunkBytes+len(recBuf) > pcpLeaseChunkBudget) {
+			chunks = append(chunks, cur)
+			cur = nil
+			chunkBytes = baseChunkOverhead
+		}
+		cur = append(cur, rec)
+		chunkBytes += len(recBuf)
+	}
+	if len(cur) > 0 {
+		chunks = append(chunks, cur)
+	}
+	if len(chunks) == 0 {
+		return s.sendPCPLeaseSyncMsgOnConn(conn, PCPLeaseSyncMsg{Op: PCPLeaseSyncSnapshot, Epoch: epoch})
+	}
+	if len(chunks) == 1 {
+		return s.sendPCPLeaseSyncMsgOnConn(conn, PCPLeaseSyncMsg{
+			Op:     PCPLeaseSyncSnapshot,
+			Epoch:  epoch,
+			Leases: chunks[0],
+		})
+	}
+	if !useChunkMeta {
+		for _, chunk := range chunks {
+			if !s.sendPCPLeaseSyncMsgOnConn(conn, PCPLeaseSyncMsg{
+				Op:     PCPLeaseSyncSnapshotChunk,
+				Epoch:  epoch,
+				Leases: chunk,
+			}) {
 				return false
 			}
 		}
-		chunk = append(chunk, rec)
-		chunkBytes += len(recBuf)
+		return true
 	}
-	return flush()
+	if len(chunks) > maxPCPLeaseSnapshotChunks {
+		slog.Warn("cluster sync: refusing PCP lease snapshot exceeding chunk cap",
+			"chunks", len(chunks), "cap", maxPCPLeaseSnapshotChunks)
+		s.stats.MalformedRecordsDropped.Add(1)
+		return false
+	}
+	snapshotID := pcpSnapshotIDGen.Add(1)
+	total := uint32(len(chunks))
+	for i, chunk := range chunks {
+		if !s.sendPCPLeaseSyncMsgOnConn(conn, PCPLeaseSyncMsg{
+			Op:         PCPLeaseSyncSnapshotChunkMeta,
+			Epoch:      epoch,
+			SnapshotID: snapshotID,
+			ChunkIndex: uint32(i),
+			ChunkTotal: total,
+			Leases:     chunk,
+		}) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *SessionSync) handlePCPLeaseSync(conn net.Conn, payload []byte) bool {
@@ -444,6 +560,8 @@ func (s *SessionSync) handlePCPLeaseSync(conn net.Conn, payload []byte) bool {
 		s.pcpLeaseApplyMu.Unlock()
 		return false
 	}
+	msg.RecvEpoch = commitEpoch
+	msg.Incarnation = incarnation
 	s.OnPCPLeaseSync(msg)
 	s.pcpLeaseApplyMu.Unlock()
 	return true

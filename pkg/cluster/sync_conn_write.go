@@ -1123,7 +1123,7 @@ func (s *SessionSync) localProcessIdentity() peerProcessIdentity {
 // The receiver's 0-means-incapable default already fails closed.
 func (s *SessionSync) sendCapabilities(conn net.Conn) {
 	v := s.localSnapshotProtocol.Load()
-	var buf [5 + bootIncarnationLen + 8 + 8 + 1]byte
+	var buf [5 + bootIncarnationLen + 8 + 8 + 2]byte
 	binary.LittleEndian.PutUint16(buf[:2], uint16(v))
 	buf[2] = localCapabilityFlags
 	// #7990: the sender's session-sync WIRE version, as a trailing u16 under
@@ -1156,6 +1156,7 @@ func (s *SessionSync) sendCapabilities(conn net.Conn) {
 	binary.LittleEndian.PutUint64(buf[5+bootIncarnationLen:5+bootIncarnationLen+8], identity.epoch)
 	binary.LittleEndian.PutUint64(buf[5+bootIncarnationLen+8:5+bootIncarnationLen+8+8], identity.token)
 	buf[5+bootIncarnationLen+8+8] = localCapabilityFlags2
+	buf[5+bootIncarnationLen+8+8+1] = localCapabilityFlags3
 	s.writeMu.Lock()
 	err := s.writeFrameLocked(conn, syncMsgPeerCapabilities, buf[:], nil)
 	s.writeMu.Unlock()

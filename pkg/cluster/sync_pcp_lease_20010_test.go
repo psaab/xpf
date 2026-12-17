@@ -57,7 +57,8 @@ func TestPCPLeaseSyncWireRoundTrip20010(t *testing.T) {
 		{name: "delete", msg: PCPLeaseSyncMsg{Op: PCPLeaseSyncDelete, Epoch: 4243, Leases: sample[1:]}},
 		{name: "snapshot", msg: PCPLeaseSyncMsg{Op: PCPLeaseSyncSnapshot, Epoch: 4244, Leases: sample}},
 		{name: "empty_snapshot", msg: PCPLeaseSyncMsg{Op: PCPLeaseSyncSnapshot, Epoch: 4245, Leases: []pcp.SyncLease{}}},
-		{name: "snapshot_chunk", msg: PCPLeaseSyncMsg{Op: PCPLeaseSyncSnapshotChunk, Epoch: 4246, Leases: sample}},
+		{name: "snapshot_chunk_legacy", msg: PCPLeaseSyncMsg{Op: PCPLeaseSyncSnapshotChunk, Epoch: 4246, Leases: sample}},
+		{name: "snapshot_chunk_meta", msg: PCPLeaseSyncMsg{Op: PCPLeaseSyncSnapshotChunkMeta, Epoch: 4247, SnapshotID: 42, ChunkIndex: 0, ChunkTotal: 2, Leases: sample}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw, err := encodePCPLeaseSyncMsg(tc.msg)
@@ -152,6 +153,36 @@ func TestPCPLeaseSyncDecodeRejectsMalformed20010(t *testing.T) {
 		t.Fatalf("encode missing-ext snapshot: %v", err)
 	}
 
+	validChunk, err := encodePCPLeaseSyncMsg(PCPLeaseSyncMsg{
+		Op:         PCPLeaseSyncSnapshotChunkMeta,
+		Epoch:      100,
+		SnapshotID: 7,
+		ChunkIndex: 0,
+		ChunkTotal: 2,
+		Leases: []pcp.SyncLease{{
+			Opcode:       pcp.OpMap,
+			Proto:        17,
+			Internal:     netip.MustParseAddrPort("100.64.0.10:5060"),
+			External:     netip.MustParseAddrPort("198.51.100.10:41000"),
+			Client:       netip.MustParseAddr("100.64.0.10"),
+			RemainingSec: 300,
+			Epoch:        100,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("encode valid chunk fixture: %v", err)
+	}
+	zeroSnapIDChunk := append([]byte(nil), validChunk...)
+	binary.LittleEndian.PutUint64(zeroSnapIDChunk[10:18], 0)
+	zeroTotalChunk := append([]byte(nil), validChunk...)
+	binary.LittleEndian.PutUint32(zeroTotalChunk[22:26], 0)
+	oobIndexChunk := append([]byte(nil), validChunk...)
+	binary.LittleEndian.PutUint32(oobIndexChunk[18:22], 2)
+	hugeTotalChunk := append([]byte(nil), validChunk...)
+	binary.LittleEndian.PutUint32(hugeTotalChunk[22:26], maxPCPLeaseSnapshotChunks+1)
+	emptyCountChunk := append([]byte(nil), validChunk[:pcpLeaseHeaderLen+pcpLeaseChunkMetaLen]...)
+	binary.LittleEndian.PutUint32(emptyCountChunk[6:10], 0)
+
 	cases := []struct {
 		name string
 		data []byte
@@ -168,6 +199,12 @@ func TestPCPLeaseSyncDecodeRejectsMalformed20010(t *testing.T) {
 		{"bad_opcode", badOpcode},
 		{"zero_life_upsert", zeroLifeUpsert},
 		{"missing_ext_snapshot", missingExtSnapshot},
+		{"short_chunk_meta", validChunk[:pcpLeaseHeaderLen+pcpLeaseChunkMetaLen-1]},
+		{"chunk_zero_snapshot_id", zeroSnapIDChunk},
+		{"chunk_zero_total", zeroTotalChunk},
+		{"chunk_index_oob", oobIndexChunk},
+		{"chunk_total_exceeds_cap", hugeTotalChunk},
+		{"chunk_empty_count", emptyCountChunk},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -290,5 +327,142 @@ func TestPCPLeaseSyncHandleMessageOrderingAndLivePipe20010(t *testing.T) {
 	}
 	if got[2].Epoch != 888 || len(got[2].Leases) != 1 || got[2].Leases[0].External != lease.External {
 		t.Fatalf("snapshot message mismatch: %+v", got[2])
+	}
+}
+
+func TestPCPLeaseSyncChunkedSnapshotMetadataAndRecvEpoch20645(t *testing.T) {
+	t.Parallel()
+
+	sender := NewSessionSync("127.0.0.1:0", "127.0.0.1:0", nil)
+	recv := NewSessionSync("127.0.0.1:0", "127.0.0.1:0", nil)
+
+	var got []PCPLeaseSyncMsg
+	recv.OnPCPLeaseSync = func(msg PCPLeaseSyncMsg) {
+		got = append(got, msg)
+	}
+
+	localConn, peerConn := net.Pipe()
+	defer localConn.Close()
+	defer peerConn.Close()
+	sender.installConn(0, localConn)
+	sender.peerSnaps.peerSnapshotProtocol.Store(1)
+	sender.storePeerCapabilityFlags2(uint32(capFlag2PCPLeaseSync))
+	sender.storePeerCapabilityFlags3(uint32(capFlag3PCPLeaseSnapshotChunkMeta))
+
+	const totalLeases = 4097
+	leases := make([]pcp.SyncLease, totalLeases)
+	for i := 0; i < totalLeases; i++ {
+		leases[i] = pcp.SyncLease{
+			Opcode:       pcp.OpMap,
+			Proto:        17,
+			Rule:         "rs1/r1",
+			Pool:         "cgnat",
+			Nonce:        pcp.Nonce{byte(i >> 8), byte(i)},
+			Internal:     netip.AddrPortFrom(netip.AddrFrom4([4]byte{100, 64, byte(i >> 8), byte(i)}), uint16(1000+(i%50000))),
+			External:     netip.AddrPortFrom(netip.AddrFrom4([4]byte{198, 51, 100, byte((i % 200) + 1)}), uint16(10000+(i%50000))),
+			Client:       netip.AddrFrom4([4]byte{100, 64, byte(i >> 8), byte(i)}),
+			RemainingSec: 600,
+			Epoch:        9001,
+		}
+	}
+
+	readFrame := func() (uint8, []byte) {
+		t.Helper()
+		_ = peerConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		var hdr [syncHeaderSize]byte
+		if _, err := io.ReadFull(peerConn, hdr[:]); err != nil {
+			t.Fatalf("read frame header: %v", err)
+		}
+		plen := binary.LittleEndian.Uint32(hdr[8:12])
+		payload := make([]byte, plen)
+		if _, err := io.ReadFull(peerConn, payload); err != nil {
+			t.Fatalf("read frame payload: %v", err)
+		}
+		return hdr[4], payload
+	}
+
+	done := make(chan bool, 1)
+	go func() {
+		done <- sender.QueuePCPLeaseSnapshot(9001, leases)
+	}()
+
+	var payloads [][]byte
+	for i := 0; i < 2; i++ {
+		mt, pl := readFrame()
+		if mt != syncMsgPCPLeaseSync {
+			t.Fatalf("frame[%d] type = %d, want %d", i, mt, syncMsgPCPLeaseSync)
+		}
+		payloads = append(payloads, pl)
+	}
+	if !<-done {
+		t.Fatal("QueuePCPLeaseSnapshot(4097) returned false")
+	}
+
+	for i, pl := range payloads {
+		if !recv.handleMessage(nil, syncMsgPCPLeaseSync, pl) {
+			t.Fatalf("receiver rejected chunk[%d]", i)
+		}
+	}
+	if len(got) != 2 {
+		t.Fatalf("received %d chunk messages, want 2", len(got))
+	}
+	if got[0].Op != PCPLeaseSyncSnapshotChunkMeta || got[1].Op != PCPLeaseSyncSnapshotChunkMeta {
+		t.Fatalf("ops = (%d, %d), want SnapshotChunkMeta", got[0].Op, got[1].Op)
+	}
+	if got[0].SnapshotID == 0 || got[0].SnapshotID != got[1].SnapshotID {
+		t.Fatalf("snapshot IDs = (%d, %d), want matching non-zero", got[0].SnapshotID, got[1].SnapshotID)
+	}
+	if got[0].ChunkIndex != 0 || got[0].ChunkTotal != 2 || len(got[0].Leases) != 4096 {
+		t.Fatalf("chunk 0 metadata = idx=%d total=%d len=%d, want 0/2/4096",
+			got[0].ChunkIndex, got[0].ChunkTotal, len(got[0].Leases))
+	}
+	if got[1].ChunkIndex != 1 || got[1].ChunkTotal != 2 || len(got[1].Leases) != 1 {
+		t.Fatalf("chunk 1 metadata = idx=%d total=%d len=%d, want 1/2/1",
+			got[1].ChunkIndex, got[1].ChunkTotal, len(got[1].Leases))
+	}
+	epochBefore := got[1].RecvEpoch
+
+	// Re-prime / disconnect bumps RecvEpoch so receiver can fence cross-disconnect chunks.
+	recv.resetRecvGen()
+	rawSmall, err := encodePCPLeaseSyncMsg(PCPLeaseSyncMsg{Op: PCPLeaseSyncSnapshot, Epoch: 9002, Leases: leases[:1]})
+	if err != nil {
+		t.Fatalf("encode small snapshot: %v", err)
+	}
+	if !recv.handleMessage(nil, syncMsgPCPLeaseSync, appendFullSetSeq(rawSmall, 99, 1)) {
+		t.Fatal("receiver rejected snapshot after resetRecvGen")
+	}
+	if got[2].RecvEpoch <= epochBefore {
+		t.Fatalf("RecvEpoch did not advance after resetRecvGen: before=%d after=%d", epochBefore, got[2].RecvEpoch)
+	}
+
+	// Rolling-upgrade fallback: peer advertising capFlag2PCPLeaseSync WITHOUT
+	// capFlag3PCPLeaseSnapshotChunkMeta receives legacy op=4 (no metadata).
+	sender.storePeerCapabilityFlags3(0)
+	var legacyGot []PCPLeaseSyncMsg
+	recvLegacy := NewSessionSync("127.0.0.1:0", "127.0.0.1:0", nil)
+	recvLegacy.OnPCPLeaseSync = func(msg PCPLeaseSyncMsg) {
+		legacyGot = append(legacyGot, msg)
+	}
+	doneLegacy := make(chan bool, 1)
+	go func() {
+		doneLegacy <- sender.QueuePCPLeaseSnapshot(9003, leases)
+	}()
+	for i := 0; i < 2; i++ {
+		mt, pl := readFrame()
+		if mt != syncMsgPCPLeaseSync {
+			t.Fatalf("legacy frame[%d] type = %d, want %d", i, mt, syncMsgPCPLeaseSync)
+		}
+		if !recvLegacy.handleMessage(nil, syncMsgPCPLeaseSync, pl) {
+			t.Fatalf("legacy receiver rejected chunk[%d]", i)
+		}
+	}
+	if !<-doneLegacy {
+		t.Fatal("QueuePCPLeaseSnapshot(4097) legacy fallback returned false")
+	}
+	if len(legacyGot) != 2 || legacyGot[0].Op != PCPLeaseSyncSnapshotChunk || legacyGot[1].Op != PCPLeaseSyncSnapshotChunk {
+		t.Fatalf("legacy fallback ops = %+v, want 2 legacy PCPLeaseSyncSnapshotChunk (op 4) frames", legacyGot)
+	}
+	if legacyGot[0].SnapshotID != 0 || legacyGot[0].ChunkTotal != 0 {
+		t.Fatalf("legacy fallback chunk carried metadata: id=%d total=%d", legacyGot[0].SnapshotID, legacyGot[0].ChunkTotal)
 	}
 }

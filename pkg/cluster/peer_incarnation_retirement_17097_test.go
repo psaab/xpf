@@ -312,7 +312,7 @@ func TestFullDisconnectRetiresEveryIncarnationField17097(t *testing.T) {
 // epoch-raise, and full-disconnect cells cover each trigger behaviorally.
 func TestIncarnationScopedFieldsLiveInPeerIncarnationState17097(t *testing.T) {
 	names := []string{
-		"peerCapabilityFlags", "peerCapabilityFlags2", "peerSessionSyncWire",
+		"peerCapabilityFlags", "peerCapabilityFlags2", "peerCapabilityFlags3", "peerSessionSyncWire",
 		"peerHeartbeatAckEver", "peerClockOffset",
 		"deleteSuppressionWarned", "purgeRetirementSuppressionWarned",
 		"scopedPolicySuppressionWarned", "installTableSuppressionWarned",

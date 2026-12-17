@@ -220,17 +220,23 @@ func (s *SessionSync) handlePeerCapabilities(conn net.Conn, payload []byte) bool
 	// (5+boot+8+1), read the trailing byte while keeping exact pre-#16756
 	// lengths (2, 3, 5, 21, 29, 37) at flags2 = 0.
 	const flags2FixedOffset = 5 + bootIncarnationLen + 8 + 8
+	const flags3FixedOffset = flags2FixedOffset + 1
 	var peerFlags2 uint8
+	var peerFlags3 uint8
 	switch {
 	case len(payload) > flags2FixedOffset:
 		peerFlags2 = payload[flags2FixedOffset]
+		if len(payload) > flags3FixedOffset {
+			peerFlags3 = payload[flags3FixedOffset]
+		}
 	case len(payload) == 5+1 || len(payload) == 5+bootIncarnationLen+1 || len(payload) == 5+bootIncarnationLen+8+1:
 		peerFlags2 = payload[len(payload)-1]
 	}
 	oldFlags2 := s.peerIncarnationState().peerCapabilityFlags2.Load()
+	oldFlags3 := s.peerIncarnationState().peerCapabilityFlags3.Load()
 	capabilityChanged := oldProto != uint32(peerProto) ||
 		oldFlags != uint32(peerFlags) || oldWire != uint32(peerWire) ||
-		oldFlags2 != uint32(peerFlags2)
+		oldFlags2 != uint32(peerFlags2) || oldFlags3 != uint32(peerFlags3)
 	// noteConn runs for every frame (as before): it may PROMOTE a
 	// pending-retirement connection to current (#9818), so it must
 	// precede the membership gate below — gating first would leave
@@ -255,6 +261,7 @@ func (s *SessionSync) handlePeerCapabilities(conn net.Conn, payload []byte) bool
 		ac.peerCapabilityFlags = peerFlags
 		ac.peerSessionSyncWire = peerWire
 		ac.peerCapabilityFlags2 = peerFlags2
+		ac.peerCapabilityFlags3 = peerFlags3
 	}
 	s.peerSnaps.peerSnapshotProtocolWriteMu.Lock()
 	if s.peerSnaps.peerSnapshotProtocol.Load() != uint32(peerProto) {
@@ -265,6 +272,7 @@ func (s *SessionSync) handlePeerCapabilities(conn net.Conn, payload []byte) bool
 	// an explicit legacy advertisement from a disconnected/unknown peer.
 	s.peerIncarnationState().peerCapabilityFlags.Store(uint32(peerFlags))
 	s.storePeerCapabilityFlags2(uint32(peerFlags2))
+	s.storePeerCapabilityFlags3(uint32(peerFlags3))
 	s.peerIncarnationState().peerSessionSyncWire.Store(uint32(peerWire))
 	s.peerSnaps.peerSnapshotProtocol.Store(uint32(peerProto))
 	s.peerSnaps.peerSnapshotProtocolWriteMu.Unlock()
