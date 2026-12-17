@@ -99,6 +99,7 @@ var restRouteCommand = map[string]string{
 	"GET /api/v1/security/vrrp":                        "show vrrp",
 	"GET /api/v1/interfaces":                           "show interfaces",
 	"GET /api/v1/cni/ports":                            "show interfaces",
+	"GET /api/v1/cni/capabilities":                     "show interfaces",
 	"GET /api/v1/interfaces/detail":                    "show interfaces detail",
 	"GET /api/v1/rates":                                "show interfaces rates",
 	"GET /api/v1/state/bridge-domains":                 "show bridge domain",

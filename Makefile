@@ -394,36 +394,87 @@ test-frrconf-root:
 # (<root>/Test<Name><random>/001/control.sock) stays under 107 octets; the
 # executed `go test` canary in scripts/sunpath-canary (checked by
 # scripts/scratch-pinning-selftest.sh) proves it.
+MEMLOCK_REGISTRY ?= pkg/memlockcensus/registry.go
 .PHONY: test-memlock-guards
 test-memlock-guards:
 	@if [ "$$(id -u)" != "0" ]; then \
 		echo "test-memlock-guards: runs only in the disposable VM lane (make vm-test-root); the workstation lane strips privileges via unshare and sudo cannot substitute."; \
 		exit 1; \
 	fi
-# This leg scans plain-text RUN records; pin text output against GOFLAGS=-json.
-	@pkgs=$$(sed -n 's/.*File: "\([^"]*\)".*/\1/p' pkg/memlockcensus/registry.go \
+# This leg scans plain-text RUN and terminal PASS records per package; pin text
+# output against GOFLAGS=-json and pin short mode off against GOFLAGS=-short (#12599, #20867).
+	@pkgs=$$(sed -n 's/.*File: "\([^"]*\)".*/\1/p' "$(MEMLOCK_REGISTRY)" \
 		| xargs -n1 dirname | sort -u | sed 's#^#./#'); \
 	if [ -z "$$pkgs" ]; then \
-		echo "test-memlock-guards: derived NO packages from pkg/memlockcensus/registry.go."; \
+		echo "test-memlock-guards: derived NO packages from $(MEMLOCK_REGISTRY)."; \
 		echo "  The row format changed and this target would have run nothing while"; \
 		echo "  reporting success."; \
 		exit 1; \
 	fi; \
-	echo "test-memlock-guards: packages $$pkgs"; \
-	out=$$(mkdir -p /wtgt && TMPDIR=/wtgt GOTMPDIR=/wtgt XPF_REQUIRE_MEMLOCK_GUARDS=1 $(GO) test -json=false -count=1 -v $$pkgs ./pkg/memlockcensus/ 2>&1); \
-	status=$$?; \
-	echo "$$out"; \
-	missing=''; \
-	for n in $$(sed -n 's/.*Test: "\(Test[A-Za-z0-9_]*\)".*/\1/p' pkg/memlockcensus/registry.go | sort -u); do \
-		echo "$$out" | grep -q "^=== RUN   $$n$$" || missing="$$missing $$n"; \
+	pairs=$$(sed -n 's/.*File: "\([^"]*\)", Test: "\([^"]*\)".*/\1:\2/p' "$(MEMLOCK_REGISTRY)"); \
+	if [ -z "$$pairs" ]; then \
+		echo "test-memlock-guards: derived NO registry rows from $(MEMLOCK_REGISTRY)."; \
+		exit 1; \
+	fi; \
+	helper_rows=''; helper_count=0; test_count=0; \
+	for pair in $$pairs; do \
+		t=$${pair#*:}; \
+		case "$$t" in \
+			Test*) test_count=$$((test_count + 1)) ;; \
+			*) helper_count=$$((helper_count + 1)); helper_rows="$$helper_rows $$pair" ;; \
+		esac; \
 	done; \
+	if [ "$$test_count" -eq 0 ]; then \
+		echo "test-memlock-guards: derived NO Test* guards from $(MEMLOCK_REGISTRY)."; \
+		exit 1; \
+	fi; \
+	echo "test-memlock-guards: packages $$pkgs"; \
+	mkdir -p /wtgt; \
+	status=0; missing=''; not_passed=''; passed_count=0; \
+	for pkg in $$pkgs; do \
+		pkg_dir=$${pkg#./}; \
+		out=$$(TMPDIR=/wtgt GOTMPDIR=/wtgt XPF_REQUIRE_MEMLOCK_GUARDS=1 $(GO) test -json=false -short=false -count=1 -v "$$pkg" 2>&1); \
+		rc=$$?; \
+		printf '%s\n' "$$out"; \
+		if [ "$$rc" -ne 0 ] && [ "$$status" -eq 0 ]; then status=$$rc; fi; \
+		pkg_tests=''; \
+		for pair in $$pairs; do \
+			f=$${pair%%:*}; t=$${pair#*:}; \
+			case "$$t" in Test*) ;; *) continue ;; esac; \
+			if [ "$${f%/*}" = "$$pkg_dir" ]; then \
+				pkg_tests="$$pkg_tests $$t"; \
+			fi; \
+		done; \
+		pkg_tests=$$(printf '%s\n' $$pkg_tests | sort -u); \
+		for n in $$pkg_tests; do \
+			if ! printf '%s\n' "$$out" | grep -q "^=== RUN   $$n$$"; then \
+				missing="$$missing $$pkg:$$n"; \
+			elif printf '%s\n' "$$out" | grep -qE "^[[:space:]]*--- SKIP: $$n( \(|/)" || ! printf '%s\n' "$$out" | grep -q "^--- PASS: $$n ("; then \
+				not_passed="$$not_passed $$pkg:$$n"; \
+			else \
+				passed_count=$$((passed_count + 1)); \
+			fi; \
+		done; \
+	done; \
+	census_out=$$(TMPDIR=/wtgt GOTMPDIR=/wtgt XPF_REQUIRE_MEMLOCK_GUARDS=1 $(GO) test -json=false -short=false -count=1 -v ./pkg/memlockcensus/ 2>&1); \
+	census_rc=$$?; \
+	printf '%s\n' "$$census_out"; \
+	if [ "$$census_rc" -ne 0 ] && [ "$$status" -eq 0 ]; then status=$$census_rc; fi; \
+	if [ "$$helper_count" -gt 0 ]; then \
+		echo "test-memlock-guards: helper-only registry rows ($$helper_count, exercised via package callers):$$helper_rows"; \
+	fi; \
 	if [ -n "$$missing" ]; then \
 		echo "test-memlock-guards: these REGISTERED guards did not run:$$missing"; \
 		echo "  A guard that cannot run is indistinguishable from a guard that passes."; \
 		exit 1; \
 	fi; \
-	if [ $$status -ne 0 ]; then exit $$status; fi; \
-	echo "test-memlock-guards: every registered guard executed."
+	if [ -n "$$not_passed" ]; then \
+		echo "test-memlock-guards: these REGISTERED guards did not PASS (skipped or incomplete):$$not_passed"; \
+		echo "  A skipped or incomplete guard is not a passing guard (#20867)."; \
+		exit 1; \
+	fi; \
+	if [ "$$status" -ne 0 ]; then exit "$$status"; fi; \
+	echo "test-memlock-guards: every registered guard executed ($$passed_count Test guards passed; $$helper_count helper-only rows reported separately)."
 
 # Go suite. Invocation preserved exactly from the pre-#4006 `test` target.
 # #7494: behavioural coverage for the shim's own control flow, via

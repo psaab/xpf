@@ -1305,6 +1305,7 @@ func NewServer(cfg Config) *Server {
 	mux.HandleFunc("POST /api/v1/cni/attach", s.cniAttachHandler)
 	mux.HandleFunc("POST /api/v1/cni/detach", s.cniDetachHandler)
 	mux.HandleFunc("GET /api/v1/cni/ports", s.cniPortsHandler)
+	mux.HandleFunc("GET /api/v1/cni/capabilities", s.cniCapabilitiesHandler)
 	mux.HandleFunc("POST /api/v1/trace", s.tracePostHandler)
 	mux.HandleFunc("GET /api/v1/dataplane/profile", s.profileGetHandler)
 	mux.HandleFunc("POST /api/v1/dataplane/profile", s.profilePostHandler)

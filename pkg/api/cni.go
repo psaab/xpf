@@ -53,6 +53,23 @@ type CNIPortInfo struct {
 	AttachedAt time.Time `json:"attached_at"`
 }
 
+// CNICapabilities advertises live CNI attach capability reported by
+// GET /api/v1/cni/capabilities (#20622). Active host CNI conflist publication
+// and DaemonSet provider readiness gate on Ready == true and the configured
+// mode appearing in SupportedModes.
+type CNICapabilities struct {
+	Ready          bool     `json:"ready"`
+	SupportedModes []string `json:"supported_modes"`
+	Reason         string   `json:"reason,omitempty"`
+}
+
+// CNICapabilityProvider is optionally implemented by a CNIManager to advertise
+// live CNI attach capability. Managers that do not implement it fail closed
+// (Ready=false, SupportedModes=[]).
+type CNICapabilityProvider interface {
+	CNICapabilities() CNICapabilities
+}
+
 // CNIManager is the daemon-owned ephemeral CNI port lifecycle service.
 type CNIManager interface {
 	AttachPort(ctx context.Context, req CNIAttachRequest) (CNIPortInfo, error)
@@ -230,6 +247,27 @@ func (s *Server) cniPortsHandler(w http.ResponseWriter, _ *http.Request) {
 		ports = []CNIPortInfo{}
 	}
 	writeOK(w, ports)
+}
+
+// GET /api/v1/cni/capabilities — advertise live CNI attach capability (#20622).
+func (s *Server) cniCapabilitiesHandler(w http.ResponseWriter, _ *http.Request) {
+	mgr := s.cniManager()
+	if mgr == nil {
+		writeError(w, http.StatusServiceUnavailable, "cni port manager not initialized")
+		return
+	}
+	caps := CNICapabilities{
+		Ready:          false,
+		SupportedModes: []string{},
+		Reason:         "cni capability reporting unavailable",
+	}
+	if cp, ok := mgr.(CNICapabilityProvider); ok {
+		caps = cp.CNICapabilities()
+		if caps.SupportedModes == nil {
+			caps.SupportedModes = []string{}
+		}
+	}
+	writeOK(w, caps)
 }
 
 // unixPeerIdentity resolves the local peer UID of an AF_UNIX connection via

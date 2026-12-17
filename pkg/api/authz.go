@@ -180,6 +180,7 @@ var restReadPermissions = map[string]config.LoginClassPermission{
 	"GET /api/v1/state/bmp":                            config.PermView,
 	"GET /api/v1/state/forwarding":                     config.PermView,
 	"GET /api/v1/cni/ports":                            config.PermView,
+	"GET /api/v1/cni/capabilities":                     config.PermView,
 }
 
 var restMutationPermissions = map[string]config.LoginClassPermission{

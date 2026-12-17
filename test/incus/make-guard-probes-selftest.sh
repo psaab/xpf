@@ -211,6 +211,113 @@ else
 	bad "test-memlock-guards expected failure when go rejects argv, got 0: $out"
 fi
 
+# ── 5–8. #20867: package-qualified PASS, -short=false pin, top-level/subtest SKIP rejection, helper-only summary ──
+REG_20867="$FIX/registry-20867.go"
+cat > "$REG_20867" <<'EOF'
+package memlockcensus
+var Registry = []Site{
+	{File: "pkg/alpha/a_test.go", Test: "TestGuardAlpha"},
+	{File: "pkg/beta/b_test.go", Test: "TestGuardBeta"},
+	{File: "pkg/beta/helper_test.go", Test: "newHelperBeta"},
+}
+EOF
+
+GO_20867="$FIX/go-20867"
+cat > "$GO_20867" <<'EOF'
+#!/bin/sh
+has_json=0; has_short=0; pkg=""
+for arg do
+	[ "$arg" = "-json=false" ] && has_json=1
+	[ "$arg" = "-short=false" ] && has_short=1
+	pkg="$arg"
+done
+if [ "$has_json" -ne 1 ] || [ "$has_short" -ne 1 ]; then
+	echo "FAIL: missing -json=false ($has_json) or -short=false ($has_short)" >&2
+	exit 23
+fi
+case "${CASE_20867}:$pkg" in
+	pass:./pkg/alpha)
+		printf '=== RUN   TestGuardAlpha\n--- PASS: TestGuardAlpha (0.00s)\n=== RUN   TestGuardAlphaExtra\n--- SKIP: TestGuardAlphaExtra (0.00s)\nPASS\nok  \tpkg/alpha\t0.001s\n'
+		;;
+	pass:./pkg/beta)
+		printf '=== RUN   TestGuardBeta\n--- PASS: TestGuardBeta (0.00s)\nPASS\nok  \tpkg/beta\t0.001s\n'
+		;;
+	topskip:./pkg/alpha)
+		printf '=== RUN   TestGuardAlpha\n--- SKIP: TestGuardAlpha (0.00s)\nPASS\nok  \tpkg/alpha\t0.001s\n'
+		;;
+	topskip:./pkg/beta)
+		printf '=== RUN   TestGuardBeta\n--- PASS: TestGuardBeta (0.00s)\nPASS\nok  \tpkg/beta\t0.001s\n'
+		;;
+	subskip:./pkg/alpha)
+		printf '=== RUN   TestGuardAlpha\n=== RUN   TestGuardAlpha/sub\n    --- SKIP: TestGuardAlpha/sub (0.00s)\n--- PASS: TestGuardAlpha (0.00s)\nPASS\nok  \tpkg/alpha\t0.001s\n'
+		;;
+	subskip:./pkg/beta)
+		printf '=== RUN   TestGuardBeta\n--- PASS: TestGuardBeta (0.00s)\nPASS\nok  \tpkg/beta\t0.001s\n'
+		;;
+	wrongpkg:./pkg/alpha)
+		printf '=== RUN   TestGuardBeta\n--- PASS: TestGuardBeta (0.00s)\nPASS\nok  \tpkg/alpha\t0.001s\n'
+		;;
+	wrongpkg:./pkg/beta)
+		printf '=== RUN   TestGuardAlpha\n--- PASS: TestGuardAlpha (0.00s)\nPASS\nok  \tpkg/beta\t0.001s\n'
+		;;
+	missing:./pkg/alpha)
+		printf 'PASS\nok  \tpkg/alpha\t0.001s\n'
+		;;
+	missing:./pkg/beta)
+		printf '=== RUN   TestGuardBeta\n--- PASS: TestGuardBeta (0.00s)\nPASS\nok  \tpkg/beta\t0.001s\n'
+		;;
+	*)
+		printf 'PASS\nok  \t%s\t0.001s\n' "$pkg"
+		;;
+esac
+exit 0
+EOF
+chmod +x "$GO_20867"
+
+run_20867() {
+	# shellcheck disable=SC1007  # MAKEFLAGS= clears inherited make flags
+	(cd "$ROOT" && CASE_20867="$1" GOFLAGS="-short -json" MAKEFLAGS= \
+		PATH="$FIX:$PATH" make test-memlock-guards GO="$GO_20867" MEMLOCK_REGISTRY="$REG_20867" 2>&1)
+}
+
+out=$(run_20867 pass); rc=$?
+if [ "$rc" -eq 0 ] &&
+	printf '%s\n' "$out" | grep -q 'helper-only registry rows (1' &&
+	printf '%s\n' "$out" | grep -q 'pkg/beta/helper_test.go:newHelperBeta' &&
+	printf '%s\n' "$out" | grep -q 'every registered guard executed (2 Test guards passed; 1 helper-only rows reported separately)'; then
+	ok "test-memlock-guards: pins -short=false under GOFLAGS=-short, ignores prefix-sibling SKIP, and reports helper-only rows separately"
+else
+	bad "test-memlock-guards #20867 pass control failed (rc=$rc): $out"
+fi
+
+out=$(run_20867 topskip); rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q 'did not PASS' && printf '%s\n' "$out" | grep -q './pkg/alpha:TestGuardAlpha'; then
+	ok "test-memlock-guards: top-level RUN+SKIP with exit 0 fails closed"
+else
+	bad "test-memlock-guards #20867 top-level SKIP should fail (rc=$rc): $out"
+fi
+
+out=$(run_20867 subskip); rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q 'did not PASS' && printf '%s\n' "$out" | grep -q './pkg/alpha:TestGuardAlpha'; then
+	ok "test-memlock-guards: indented subtest SKIP under passing parent fails closed"
+else
+	bad "test-memlock-guards #20867 subtest SKIP should fail (rc=$rc): $out"
+fi
+
+out=$(run_20867 wrongpkg); rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q './pkg/alpha:TestGuardAlpha' && printf '%s\n' "$out" | grep -q './pkg/beta:TestGuardBeta'; then
+	ok "test-memlock-guards: wrong-package PASS is rejected (package-qualified)"
+else
+	bad "test-memlock-guards #20867 wrong-package PASS should fail (rc=$rc): $out"
+fi
+
+out=$(run_20867 missing); rc=$?
+if [ "$rc" -ne 0 ] && printf '%s\n' "$out" | grep -q 'did not run' && printf '%s\n' "$out" | grep -q './pkg/alpha:TestGuardAlpha'; then
+	ok "test-memlock-guards: missing RUN line remains fatal"
+else
+	bad "test-memlock-guards #20867 missing RUN should fail (rc=$rc): $out"
+fi
+
 echo
 echo "  make-guard probes selftest: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ] || exit 1

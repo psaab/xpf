@@ -606,6 +606,65 @@ func (m *daemonCNIPortManager) plumbAttach(ctx context.Context, req api.CNIAttac
 	return nil
 }
 
+// CNICapabilities advertises live CNI attach capability so the Kubernetes
+// DaemonSet readiness probe and conflist publisher never activate an
+// unsupported veth provider (#20622).
+func (m *daemonCNIPortManager) CNICapabilities() api.CNICapabilities {
+	if m == nil {
+		return api.CNICapabilities{
+			Ready:          false,
+			SupportedModes: []string{},
+			Reason:         "cni port manager not initialized",
+		}
+	}
+	if m.shuttingDown.Load() {
+		return api.CNICapabilities{
+			Ready:          false,
+			SupportedModes: []string{},
+			Reason:         api.ErrCNIShuttingDown.Error(),
+		}
+	}
+	if m.plumber != nil {
+		return api.CNICapabilities{
+			Ready:          true,
+			SupportedModes: []string{"veth"},
+		}
+	}
+	if m.d == nil {
+		return api.CNICapabilities{
+			Ready:          false,
+			SupportedModes: []string{},
+			Reason:         "dataplane not initialized",
+		}
+	}
+	dp := m.d.dataplane()
+	if dp == nil {
+		return api.CNICapabilities{
+			Ready:          false,
+			SupportedModes: []string{},
+			Reason:         "dataplane not loaded",
+		}
+	}
+	if loader, ok := dp.(interface{ IsLoaded() bool }); ok && !loader.IsLoaded() {
+		return api.CNICapabilities{
+			Ready:          false,
+			SupportedModes: []string{},
+			Reason:         "dataplane not loaded",
+		}
+	}
+	if unwrapUserspaceManager(dp) != nil {
+		return api.CNICapabilities{
+			Ready:          false,
+			SupportedModes: []string{},
+			Reason:         "userspace dataplane CNI veth forwarding and gateway ARP/ND are not wired (#19980)",
+		}
+	}
+	return api.CNICapabilities{
+		Ready:          true,
+		SupportedModes: []string{"veth"},
+	}
+}
+
 func (m *daemonCNIPortManager) plumbDetach(ctx context.Context, hostIf string) error {
 	if m.plumber != nil {
 		return m.plumber.DetachCNIPort(ctx, hostIf)

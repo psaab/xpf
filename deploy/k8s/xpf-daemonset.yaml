@@ -84,7 +84,10 @@ spec:
               CNI_BIN_SRC="${XPF_CNI_BIN_SRC:-/opt/cni/bin/xpf-cni}"
               CNI_BIN_DST="${XPF_CNI_BIN_DST:-/host/opt/cni/bin}"
               CNI_CONF_TMPL="${XPF_CNI_CONF_TMPL:-/usr/share/xpf/cni/10-xpf.conflist}"
-              CNI_CONF_DST="${XPF_CNI_CONF_DST:-/host/etc/cni/net.d}"
+              # Stage rendered conflist outside /host/etc/cni/net.d; active host
+              # CNI publication is gated on xpfd advertising working attach
+              # capability via GET /api/v1/cni/capabilities (#20622).
+              CNI_CONF_DST="${XPF_CNI_CONF_DST:-/run/xpf/cni-staged}"
               SA_DIR="${XPF_K8S_SA_DIR:-/var/run/secrets/kubernetes.io/serviceaccount}"
 
               pod_cidr="${XPF_NODE_POD_CIDR:-}"
@@ -176,6 +179,7 @@ spec:
               esac
 
               # Atomic binary replacement avoids ETXTBSY if kubelet is invoking xpf-cni.
+              mkdir -p "$CNI_BIN_DST" "$CNI_CONF_DST"
               install -m 0755 "$CNI_BIN_SRC" "$CNI_BIN_DST/.xpf-cni.tmp"
               mv -f "$CNI_BIN_DST/.xpf-cni.tmp" "$CNI_BIN_DST/xpf-cni"
               sed \
@@ -198,8 +202,8 @@ spec:
           volumeMounts:
             - name: cni-bin
               mountPath: /host/opt/cni/bin
-            - name: cni-conf
-              mountPath: /host/etc/cni/net.d
+            - name: run-xpf
+              mountPath: /run/xpf
       containers:
         - name: xpfd
           image: ghcr.io/psaab/xpf:v0.1.0
@@ -224,9 +228,96 @@ spec:
               memory: 2Gi
           readinessProbe:
             exec:
-              command: ["/bin/sh", "-c", "test -S /run/xpf/api.sock"]
+              command:
+                - /bin/sh
+                - -eu
+                - -c
+                - |
+                  SOCK="${XPF_CNI_SOCKET:-/run/xpf/api.sock}"
+                  STAGED="${XPF_CNI_STAGED_CONF:-/run/xpf/cni-staged/10-xpf.conflist}"
+                  ACTIVE_DIR="${XPF_CNI_ACTIVE_DIR:-/host/etc/cni/net.d}"
+                  ACTIVE="${ACTIVE_DIR}/10-xpf.conflist"
+
+                  if [ ! -S "$SOCK" ]; then
+                    echo "CNI provider unavailable: socket ${SOCK} not present" >&2
+                    exit 1
+                  fi
+                  if [ ! -r "$STAGED" ]; then
+                    echo "CNI provider unavailable: staged conflist ${STAGED} not present" >&2
+                    exit 1
+                  fi
+                  if command -v python3 >/dev/null 2>&1; then
+                    python3 - "$SOCK" "$STAGED" "$ACTIVE_DIR" "$ACTIVE" <<'PY'
+                  import http.client, json, os, socket, sys
+
+                  sock_path, staged_path, active_dir, active_path = sys.argv[1:5]
+                  with open(staged_path, "rb") as f:
+                      staged_bytes = f.read()
+                  conf = json.loads(staged_bytes.decode("utf-8"))
+                  plugins = conf.get("plugins") or []
+                  mode = ((plugins[0].get("mode") if plugins and isinstance(plugins[0], dict) else "") or "veth").strip().lower()
+
+                  class UnixHTTPConnection(http.client.HTTPConnection):
+                      def connect(self):
+                          s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                          s.settimeout(5)
+                          s.connect(sock_path)
+                          self.sock = s
+
+                  conn = UnixHTTPConnection("xpf", timeout=5)
+                  try:
+                      conn.request("GET", "/api/v1/cni/capabilities")
+                      resp = conn.getresponse()
+                      body = resp.read()
+                  finally:
+                      conn.close()
+                  if resp.status != 200:
+                      sys.stderr.write(f"CNI provider unavailable: capabilities HTTP {resp.status}: {body.decode('utf-8', 'replace').strip()}\n")
+                      sys.exit(1)
+                  env = json.loads(body.decode("utf-8"))
+                  data = env.get("data") or {}
+                  ready = bool(env.get("success")) and bool(data.get("ready"))
+                  modes = [str(m).strip().lower() for m in (data.get("supported_modes") or [])]
+                  if not ready or mode not in modes:
+                      reason = str(data.get("reason") or f"mode {mode!r} not in supported_modes={modes}")
+                      sys.stderr.write(f"CNI provider unavailable: {reason}\n")
+                      sys.exit(1)
+                  os.makedirs(active_dir, exist_ok=True)
+                  existing = None
+                  if os.path.exists(active_path):
+                      with open(active_path, "rb") as f:
+                          existing = f.read()
+                  if existing != staged_bytes:
+                      tmp_path = os.path.join(active_dir, ".10-xpf.conflist.tmp")
+                      with open(tmp_path, "wb") as f:
+                          f.write(staged_bytes)
+                      os.replace(tmp_path, active_path)
+                  PY
+                  elif command -v curl >/dev/null 2>&1; then
+                    caps=$(curl -fsS --max-time 5 --unix-socket "$SOCK" http://xpf/api/v1/cni/capabilities)
+                    mode=$(tr -d '\n\r ' < "$STAGED" | sed -nE 's/.*"mode":"([^"]+)".*/\1/p')
+                    [ -n "$mode" ] || mode="veth"
+                    compact=$(printf '%s' "$caps" | tr -d '\n\r ')
+                    case "$compact" in
+                      *'"success":true'*'"ready":true'*'"supported_modes":['*"\"${mode}\""*']'*)
+                        mkdir -p "$ACTIVE_DIR"
+                        if ! cmp -s "$STAGED" "$ACTIVE" 2>/dev/null; then
+                          cp "$STAGED" "${ACTIVE_DIR}/.10-xpf.conflist.tmp"
+                          mv -f "${ACTIVE_DIR}/.10-xpf.conflist.tmp" "$ACTIVE"
+                        fi
+                        ;;
+                      *)
+                        echo "CNI provider unavailable: ${caps}" >&2
+                        exit 1
+                        ;;
+                    esac
+                  else
+                    echo "CNI provider unavailable: neither python3 nor curl available to query capabilities" >&2
+                    exit 1
+                  fi
             initialDelaySeconds: 5
             periodSeconds: 10
+            timeoutSeconds: 5
           livenessProbe:
             exec:
               command: ["/bin/sh", "-c", "test -S /run/xpf/api.sock"]
@@ -235,6 +326,8 @@ spec:
           volumeMounts:
             - name: run-xpf
               mountPath: /run/xpf
+            - name: cni-conf
+              mountPath: /host/etc/cni/net.d
             - name: lib-modules
               mountPath: /lib/modules
               readOnly: true

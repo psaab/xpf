@@ -466,7 +466,7 @@ command by editing cmdtree.
 | `cmd/cli/` | Remote Junos-style CLI client binary (connects via gRPC) |
 | `cmd/shim-manifest/` | Build tool recomputing the userspace-xdp source-to-object freshness manifest (#4977) |
 | `cmd/shimverify/` | Build-time kernel BPF verifier gate for userspace-xdp shim candidate objects (#1864) |
-| `cmd/xpf-cni/` | Spec-compliant Kubernetes CNI plugin (`ADD`/`DEL`/`CHECK`/`VERSION`) wiring `veth`/`memif` pod interfaces (#19590) |
+| `cmd/xpf-cni/` | Spec-compliant Kubernetes CNI plugin (`ADD`/`DEL`/`CHECK`/`VERSION`); `memif` is rejected (#20037), userspace `veth` attach fails closed until AF_PACKET pod RX forwarding and gateway ARP/ND are wired (#19980), and DaemonSet conflist activation/readiness gates on `GET /api/v1/cni/capabilities` (#20622) |
 | `cmd/trafficgen/` | Self-validating multi-backend packet generator and counting sink CLI with HDR latency histograms |
 | `cmd/tsswarm/` | Multi-peer Tailscale fleet load/fairness benchmark and counting-sink CLI (#19578) |
 | `cmd/xpfd/` | Firewall control-plane daemon main binary |
