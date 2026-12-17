@@ -216,12 +216,39 @@ helper_pid() {
     printf '%s' "$pid"
 }
 
+# #20838: record an explicit REFUSED analysis for any aborted/refused cell
+# attempt so a reused $ARTIFACT_ROOT/rate-<r> directory can never leave a
+# previous run's VALID analysis.json/analysis.txt beside fresh failures.
+record_refused_cell() {
+    local cell_dir="$1"
+    local rate_val="$2"
+    local reason="$3"
+    python3 - "$cell_dir" "$rate_val" "$reason" <<'PY'
+import json, pathlib, sys
+cell_dir, rate_val, reason = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+payload = {
+    "verdict": "INVALID",
+    "status": "REFUSED",
+    "offered_flows_per_sec": float(rate_val),
+    "reasons": [reason],
+}
+(cell_dir / "analysis.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+(cell_dir / "analysis.txt").write_text(
+    f"verdict: INVALID (REFUSED)\noffered: {rate_val}/s\nreason: {reason}\n",
+    encoding="utf-8",
+)
+PY
+}
+
 # --- rate sweep -----------------------------------------------------------
 overall_rc=0
 IFS=',' read -r -a RATE_LIST <<< "$RATES"
 for rate in "${RATE_LIST[@]}"; do
     cell="$ARTIFACT_ROOT/rate-$rate"
     mkdir -p "$cell"
+    # #20838: purge any prior run's analysis files before touching this cell so
+    # an early refusal never leaves stale VALID artifacts behind.
+    rm -f "$cell/analysis.json" "$cell/analysis.txt"
     echo "=== cell: offered ${rate} new flows/sec for ${DURATION}s ==="
 
     # Quiesce so the before-snapshot is not still absorbing the previous
@@ -230,6 +257,7 @@ for rate in "${RATE_LIST[@]}"; do
 
     if ! pid_before="$(helper_pid)"; then
         echo "  helper pid not readable before the cell — cell refused" >&2
+        record_refused_cell "$cell" "$rate" "helper pid not readable before the cell"
         overall_rc=1
         continue
     fi
@@ -253,12 +281,14 @@ for rate in "${RATE_LIST[@]}"; do
     if ! pid_after="$(helper_pid)"; then
         echo "  helper pid not readable after the cell (helper died?) —" \
              "cell refused" >&2
+        record_refused_cell "$cell" "$rate" "helper pid not readable after the cell"
         overall_rc=1
         continue
     fi
 
     if [[ $gen_rc -ne 0 ]]; then
         echo "  generator exited $gen_rc — cell refused, see $cell/generator.err" >&2
+        record_refused_cell "$cell" "$rate" "generator exited $gen_rc"
         overall_rc=1
         continue
     fi
@@ -343,11 +373,13 @@ print(f"{tw:.6f}")
         echo "  generator report failed accounting identity" \
              "(attempted != established + refused + timed_out + other_errors)" \
              "— cell refused, see $cell/generator.json" >&2
+        record_refused_cell "$cell" "$rate" "generator report failed accounting identity"
         overall_rc=1
         continue
     elif [[ "$gen_rc" -ne 0 ]]; then
         echo "  generator report unparseable or reported zero established" \
              "connections — cell refused, see $cell/generator.json" >&2
+        record_refused_cell "$cell" "$rate" "generator report unparseable or zero established connections"
         overall_rc=1
         continue
     fi

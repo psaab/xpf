@@ -1187,13 +1187,16 @@ harness_result_emit() {
 			HR_MEASUREMENT_SCOPE="$measurement_scope" \
 			HR_LEDGER="$ledger" \
 			python3 - <<'PY'
-import json, os, pathlib, sys
+import json, math, os, pathlib, sys
 
 def num(s):
     try:
         return int(s)
     except ValueError:
-        return float(s)
+        val = float(s)
+        if not math.isfinite(val):
+            raise ValueError(f"non-finite numeric value: {s!r}")
+        return val
 
 metrics = {}
 for tok in os.environ.get("HR_METRICS", "").split():
@@ -1226,6 +1229,11 @@ def opt(name):
     return v if v else None
 
 duration = os.environ.get("HR_DURATION", "")
+try:
+    duration_val = num(duration) if duration else None
+except ValueError:
+    print(f"REFUSED: duration_s has non-numeric or non-finite value '{duration}'", file=sys.stderr)
+    raise SystemExit(2)
 row = {
     "schema": int(os.environ["HR_SCHEMA"]),
     # A per-run identity, so no two rows are ever byte-identical.
@@ -1266,7 +1274,7 @@ row = {
     "running_helper_exe_sha256_peer": opt("HR_RUN_HELPER_EXE_PEER"),
     "helper_exe_check": opt("HR_HELPER_EXE_CHECK"),
     "helper_exe_scope": opt("HR_HELPER_EXE_SCOPE"),
-    "duration_s": num(duration) if duration else None,
+    "duration_s": duration_val,
     "artifacts": opt("HR_ARTIFACTS"),
     "adapter": opt("HR_ADAPTER"),
     "node": opt("HR_NODE"),
@@ -1283,7 +1291,7 @@ row = {
 # separators without spaces and ensure_ascii=False keep the row compact; json
 # escapes every newline, so a row is always exactly one physical line even when
 # a void_reason contains one.
-line = json.dumps(row, separators=(",", ":"), ensure_ascii=False)
+line = json.dumps(row, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 assert "\n" not in line
 
 # Write the shard HERE rather than handing the line back to the shell: this is

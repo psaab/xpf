@@ -450,24 +450,32 @@ def read_summary(cell,name,pr_noflow_voids=None):
         voids.append(f'{name}: cannot parse {path}: {e}')
         return {}
 
-def parse_rc_file(path,required=True):
+def parse_rc_file(path,required=True,expected_key=None):
     if not path.is_file():
         if required:
             voids.append(f'missing result record {path}')
         return None,None
     try:
-        raw=path.read_text(errors='replace').strip()
+        lines=[ln.strip() for ln in path.read_text(errors='replace').splitlines() if ln.strip()]
+        if len(lines)!=1:
+            raise ValueError(f'expected 1 non-empty record line, found {len(lines)}')
+        raw=lines[0]
         if '=' not in raw:
             raise ValueError("missing '=' delimiter")
-        return int(raw.split('=',1)[1]),None
+        key,val=raw.split('=',1)
+        key=key.strip()
+        val=val.strip()
+        if expected_key is not None and key!=expected_key:
+            raise ValueError(f'expected record key {expected_key!r}, got {key!r}')
+        return int(val),None
     except Exception as e:
         err=f'invalid result record {path}: {e}'
         if required:
             voids.append(err)
         return None,err
 
-def rc_file(cell,path):
-    val,_=parse_rc_file(cell/path,required=True)
+def rc_file(cell,path,expected_key=None):
+    val,_=parse_rc_file(cell/path,required=True,expected_key=expected_key)
     return val
 
 def inspect_connectivity(cell,name):
@@ -488,7 +496,7 @@ def inspect_connectivity(cell,name):
         res['hard_voids'].append(f'{name}: missing connectivity record {log_path}')
         return res
 
-    conn_rc,rc_err=parse_rc_file(cell/'connectivity-result.txt',required=False)
+    conn_rc,rc_err=parse_rc_file(cell/'connectivity-result.txt',required=False,expected_key='connectivity_rc')
     if rc_err is not None:
         res['hard_voids'].append(f'{name}: {rc_err}')
     elif conn_rc==77:
@@ -709,8 +717,24 @@ if tracked_fails_path is not None:
     except OSError as e:
         voids.append(f'cannot read tracked connectivity fail list {tracked_fails_path}: {e}')
 
+# #20654: reviewed allowlist of documented "Known environment rows" cells
+# eligible for off-path control excusal (docs/regression-test-matrix.md §Known
+# environment rows, docs/close-all-issues-plan.md §6.4 F1). Internal cluster
+# cells (fabric, heartbeat, xpfd service, LAN/RETH VIP) are never eligible.
+OFFPATH_ELIGIBLE_ENV_KEYS={
+    fail_cell_key('cluster: fw0 → WAN gateway'),
+    fail_cell_key('cluster: LAN host → WAN gateway cross-zone'),
+    fail_cell_key('cluster: LAN host → internet'),
+    fail_cell_key('cluster: LAN host → internet IPv6'),
+    fail_cell_key('cluster: mtr LAN→WAN gateway'),
+    fail_cell_key('cluster: mtr LAN→internet IPv4'),
+    fail_cell_key('cluster: mtr LAN→internet IPv6'),
+    fail_cell_key('cluster: NTP health'),
+}
+
 offpath_failed_keys=set()
 offpath_passed_keys=set()
+offpath_ineligible_voids=[]
 if offpath_control_path.exists() and not offpath_control_path.is_file():
     voids.append(f'off-path control path is not a regular file: {offpath_control_path}')
 elif offpath_control_path.is_file():
@@ -724,6 +748,12 @@ elif offpath_control_path.is_file():
                 voids.append(f'invalid off-path control record {offpath_control_path}:{lineno}: {s!r}')
                 continue
             key=fail_cell_key(parts[1].strip())
+            if key not in OFFPATH_ELIGIBLE_ENV_KEYS:
+                offpath_ineligible_voids.append(
+                    f'off-path control cell {key!r} at {offpath_control_path}:{lineno} '
+                    f'is outside the documented known-environment eligibility list (#20654)'
+                )
+                continue
             if parts[0]=='OFFPATH_FAIL':
                 offpath_failed_keys.add(key)
             else:
@@ -731,6 +761,8 @@ elif offpath_control_path.is_file():
     except OSError as e:
         voids.append(f'cannot read off-path control record {offpath_control_path}: {e}')
 offpath_excused_keys=offpath_failed_keys-offpath_passed_keys
+if offpath_ineligible_voids:
+    pr_ordinary_voids.extend(offpath_ineligible_voids)
 
 # #20157: only explicitly tracked product-failure keys (from
 # XPF_TRACKED_CONNECTIVITY_FAILS, empty by default matching "None active" in
@@ -832,9 +864,9 @@ else:
 # A complete measured set is a precondition; an absent/invalid sample is VOID,
 # not a passing zero and not a product regression.
 if not voids:
-    if rc_file(baseline,'throughput-result.txt')!=0:
+    if rc_file(baseline,'throughput-result.txt',expected_key='throughput_rc')!=0:
         voids.append(f'{baseline.name}: throughput runner did not complete successfully')
-    pr_tp_rc=rc_file(pr,'throughput-result.txt')
+    pr_tp_rc=rc_file(pr,'throughput-result.txt',expected_key='throughput_rc')
     if not voids and pr_tp_rc==77:
         voids.append(f'{pr.name}: throughput runner exited rc=77 (F-158 lock-contention invocation VOID)')
     elif not voids and pr_tp_rc!=0:
@@ -844,10 +876,10 @@ if not voids:
             pr_throughput_incomplete=True
         else:
             voids.append(msg)
-    if rc_file(control,'throughput-result.txt')!=0:
+    if rc_file(control,'throughput-result.txt',expected_key='throughput_rc')!=0:
         voids.append('fresh master control throughput runner did not complete successfully')
     if has_repeat:
-        rep_pr_tp_rc=rc_file(repeat_pr,'throughput-result.txt')
+        rep_pr_tp_rc=rc_file(repeat_pr,'throughput-result.txt',expected_key='throughput_rc')
         if not voids and rep_pr_tp_rc==77:
             voids.append('repeat PR throughput runner exited rc=77 (F-158 lock-contention invocation VOID)')
         elif not voids and rep_pr_tp_rc!=0:
@@ -857,21 +889,21 @@ if not voids:
                 pr_throughput_incomplete=True
             else:
                 voids.append(msg)
-        if rc_file(repeat_control,'throughput-result.txt')!=0:
+        if rc_file(repeat_control,'throughput-result.txt',expected_key='throughput_rc')!=0:
             voids.append('repeat fresh master control throughput runner did not complete successfully')
-    if rc_file(baseline,'post-health-result.txt')!=0:
+    if rc_file(baseline,'post-health-result.txt',expected_key='post_health_rc')!=0:
         voids.append('baseline post-throughput forwarding health did not pass')
-    pr_post_health=rc_file(pr,'post-health-result.txt')
+    pr_post_health=rc_file(pr,'post-health-result.txt',expected_key='post_health_rc')
     if not voids and pr_post_health!=0:
         issues.append('post-throughput PR forwarding health failed')
     # #20586: pair-2 PR post-health is mandatory in 2-arm mode (missing -> VOID,
     # non-zero -> FAIL), matching pair-1 PR post-health.
     if not voids and has_repeat:
-        repeat_pr_post_health=rc_file(repeat_pr,'post-health-result.txt')
+        repeat_pr_post_health=rc_file(repeat_pr,'post-health-result.txt',expected_key='post_health_rc')
         if not voids and repeat_pr_post_health!=0:
             issues.append('repeat PR post-throughput forwarding health failed')
     if not voids and has_repeat and (repeat_control/'post-health-result.txt').exists():
-        if rc_file(repeat_control,'post-health-result.txt')!=0:
+        if rc_file(repeat_control,'post-health-result.txt',expected_key='post_health_rc')!=0:
             voids.append('repeat fresh master control post-throughput forwarding health did not pass')
 
 lines=[]
@@ -1020,9 +1052,32 @@ if [[ "$verdict" == VOID ]]; then
 		--helper-exe-scope cluster --duration-s 120 --artifacts "$OUT" \
 		--measurement-scope cluster --deb-version "$PR_DEB_VERSION" --node "$FW0" --node-peer "$FW1" || exit $?
 else
-	metrics=$(python3 -I - "$BASELINE_OUT/throughput/summary.tsv" "$PR_OUT/throughput/summary.tsv" "$CONTROL_OUT/throughput/summary.tsv" "${REPEAT_PR_OUT:+$REPEAT_PR_OUT/throughput/summary.tsv}" "${REPEAT_CONTROL_OUT:+$REPEAT_CONTROL_OUT/throughput/summary.tsv}" <<'PY'
+	# #20810: a FAIL comparison with an incomplete/empty PR throughput cell
+	# (sticky connectivity FAIL over PR throughput abort) must still publish
+	# its FAIL ledger shard and print gate-decision.txt instead of raising
+	# ValueError on empty receiver_bps/retransmits.
+	metrics_info=$(python3 -I - "$BASELINE_OUT/throughput/summary.tsv" "$PR_OUT/throughput/summary.tsv" "$CONTROL_OUT/throughput/summary.tsv" "${REPEAT_PR_OUT:+$REPEAT_PR_OUT/throughput/summary.tsv}" "${REPEAT_CONTROL_OUT:+$REPEAT_CONTROL_OUT/throughput/summary.tsv}" <<'PY'
 import csv,statistics,sys
-read=lambda p:{r['cell']:r for r in csv.DictReader(open(p),delimiter='\t')}
+def read(p):
+    try:
+        with open(p) as fh:
+            return {r['cell']:r for r in csv.DictReader(fh,delimiter='\t')}
+    except OSError:
+        return {}
+def parse_int(table,cell,col):
+    r=table.get(cell)
+    if not r:
+        return None
+    raw=(r.get(col) or '').strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+def parse_series(table,cells,col):
+    vals=[parse_int(table,n,col) for n in cells]
+    return vals if all(v is not None for v in vals) else None
 fmt=lambda x: str(int(x)) if float(x).is_integer() else f'{float(x):.2f}'.rstrip('0').rstrip('.')
 def mq3(xs):
     o=sorted(xs)
@@ -1033,36 +1088,61 @@ has_repeat=bool(sys.argv[4] and sys.argv[5])
 p2=read(sys.argv[4]) if has_repeat else None
 c2=read(sys.argv[5]) if has_repeat else None
 items=[]
+has_pr_v4_median=False
 for v in (4,6):
     ns=[f'multi-v{v}-r{i}' for i in range(1,6)]
-    p1r=[int(p[n]['retransmits']) for n in ns]
-    c1r=[int(c[n]['retransmits']) for n in ns]
-    pm1,pq1=mq3(p1r)
-    cm1,cq1=mq3(c1r)
-    items.extend(((f'multi_v{v}_baseline_receiver_median_bps',int(statistics.median(int(b[n]['receiver_bps']) for n in ns))),
-                  (f'multi_v{v}_pr_receiver_median_bps',int(statistics.median(int(p[n]['receiver_bps']) for n in ns))),
-                  (f'multi_v{v}_control_receiver_median_bps',int(statistics.median(int(c[n]['receiver_bps']) for n in ns))),
-                  (f'multi_v{v}_pr_retransmits',sum(p1r)),
-                  (f'multi_v{v}_control_retransmits',sum(c1r)),
-                  (f'multi_v{v}_pr_retransmits_median',fmt(pm1)),
-                  (f'multi_v{v}_pr_retransmits_q3',fmt(pq1)),
-                  (f'multi_v{v}_control_retransmits_median',fmt(cm1)),
-                  (f'multi_v{v}_control_retransmits_q3',fmt(cq1))))
+    b_bps=parse_series(b,ns,'receiver_bps')
+    p_bps=parse_series(p,ns,'receiver_bps')
+    c_bps=parse_series(c,ns,'receiver_bps')
+    p1r=parse_series(p,ns,'retransmits')
+    c1r=parse_series(c,ns,'retransmits')
+    if b_bps is not None:
+        items.append((f'multi_v{v}_baseline_receiver_median_bps',int(statistics.median(b_bps))))
+    if p_bps is not None:
+        items.append((f'multi_v{v}_pr_receiver_median_bps',int(statistics.median(p_bps))))
+        if v==4:
+            has_pr_v4_median=True
+    if c_bps is not None:
+        items.append((f'multi_v{v}_control_receiver_median_bps',int(statistics.median(c_bps))))
+    if p1r is not None:
+        pm1,pq1=mq3(p1r)
+        items.extend(((f'multi_v{v}_pr_retransmits',sum(p1r)),
+                      (f'multi_v{v}_pr_retransmits_median',fmt(pm1)),
+                      (f'multi_v{v}_pr_retransmits_q3',fmt(pq1))))
+    if c1r is not None:
+        cm1,cq1=mq3(c1r)
+        items.extend(((f'multi_v{v}_control_retransmits',sum(c1r)),
+                      (f'multi_v{v}_control_retransmits_median',fmt(cm1)),
+                      (f'multi_v{v}_control_retransmits_q3',fmt(cq1))))
     if has_repeat:
-        p2r=[int(p2[n]['retransmits']) for n in ns]
-        c2r=[int(c2[n]['retransmits']) for n in ns]
-        pm2,pq2=mq3(p2r)
-        poolm,poolq=mq3(c1r+c2r)
-        items.extend(((f'multi_v{v}_pr2_retransmits_median',fmt(pm2)),
-                      (f'multi_v{v}_pr2_retransmits_q3',fmt(pq2)),
-                      (f'multi_v{v}_control_pooled_retransmits_median',fmt(poolm)),
-                      (f'multi_v{v}_control_pooled_retransmits_q3',fmt(poolq))))
+        p2r=parse_series(p2,ns,'retransmits')
+        c2r=parse_series(c2,ns,'retransmits')
+        if p2r is not None:
+            pm2,pq2=mq3(p2r)
+            items.extend(((f'multi_v{v}_pr2_retransmits_median',fmt(pm2)),
+                          (f'multi_v{v}_pr2_retransmits_q3',fmt(pq2))))
+        if c1r is not None and c2r is not None:
+            poolm,poolq=mq3(c1r+c2r)
+            items.extend(((f'multi_v{v}_control_pooled_retransmits_median',fmt(poolm)),
+                          (f'multi_v{v}_control_pooled_retransmits_q3',fmt(poolq))))
+if has_pr_v4_median:
+    headline='multi_v4_pr_receiver_median_bps'
+    direction='higher-better'
+else:
+    items.append(('pr_throughput_complete',0))
+    headline='pr_throughput_complete'
+    direction='higher-better'
+print(headline)
+print(direction)
 print(' '.join(f'{k}={v}' for k,v in items))
 PY
 )
+	headline_metric=$(printf '%s\n' "$metrics_info" | sed -n '1p')
+	headline_direction=$(printf '%s\n' "$metrics_info" | sed -n '2p')
+	metrics=$(printf '%s\n' "$metrics_info" | sed -n '3p')
 	harness_result_emit --gate "$GATE_ID" --env loss-userspace-cluster \
-		--verdict "$verdict" --headline-metric multi_v4_pr_receiver_median_bps \
-		--headline-direction higher-better --metrics "$metrics" \
+		--verdict "$verdict" --headline-metric "$headline_metric" \
+		--headline-direction "$headline_direction" --metrics "$metrics" \
 		--build-git-sha "$PR_SHA" --build-exe-sha256 "$pr_xpfd_sha" \
 		--running-exe-sha256 "$pr_run_sha0" --running-exe-sha256-peer "$pr_run_sha1" \
 		--exe-check MATCH --build-helper-exe-sha256 "$pr_helper_sha" \

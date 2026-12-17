@@ -189,6 +189,11 @@ def load_cell_reps(
         entries = sorted(e for e in allowed_reps if e.startswith("rep_"))
     else:
         entries = [e for e in sorted(os.listdir(cell_dir)) if e.startswith("rep_")]
+    any_complete_marker = any(
+        os.path.isfile(os.path.join(cell_dir, e, ".rep-complete"))
+        for e in entries
+        if os.path.isdir(os.path.join(cell_dir, e))
+    )
     reps: List[dict] = []
     for entry in entries:
         rep_dir = os.path.join(cell_dir, entry)
@@ -212,6 +217,16 @@ def load_cell_reps(
             marker_reasons.append(
                 f"mixed-run-id: expected={expected_run_id} got={rep_run_id or '<none>'}"
             )
+        # #20681: require .rep-complete for current-format runs (manifest-scoped,
+        # run-id-tagged, or sibling reps emitting .rep-complete) while staying
+        # compatible with wholly unlabelled legacy fixtures.
+        require_complete = (
+            expected_run_id is not None
+            or rep_run_id is not None
+            or any_complete_marker
+        )
+        if require_complete and not os.path.isfile(os.path.join(rep_dir, ".rep-complete")):
+            marker_reasons.append("incomplete-rep: missing .rep-complete")
         if not os.path.isfile(probe_path):
             reasons = ["no-probe-json"] + marker_reasons
             rep_obj: dict = {
@@ -421,6 +436,16 @@ def decide(
     gate_percentile: str = "p99_us",
 ) -> dict:
     """Compute the mouse-latency gate verdict for the requested cell."""
+    # #20894: nonpositive gate dimensions are invalid; gate_elephants=0 would
+    # compare the idle cell against itself with ratio=1.0 and zero competing load.
+    if gate_elephants <= 0 or gate_mice <= 0:
+        return {
+            "verdict": "INSUFFICIENT-DATA",
+            "reason": (
+                f"invalid nonpositive gate dimensions: "
+                f"gate_elephants={gate_elephants}, gate_mice={gate_mice} (#20894)"
+            ),
+        }
     gate_loaded = summaries.get((gate_elephants, gate_mice))
     gate_idle = summaries.get((0, gate_mice))
     if gate_loaded is None or gate_idle is None:
@@ -505,6 +530,21 @@ def decide(
             "reason": (
                 "gate probe config mismatch: "
                 f"loaded={loaded_probe_config}, idle={idle_probe_config}"
+            ),
+        }
+    # #20896: loaded and idle mouse samples must target the SAME mouse
+    # destination before dividing loaded/idle latency; keep legacy support only
+    # when both cells are wholly unlabelled (both mouse_target is None).
+    loaded_mouse_target = gate_loaded.get("mouse_target")
+    idle_mouse_target = gate_idle.get("mouse_target")
+    if (loaded_mouse_target is not None or idle_mouse_target is not None) and (
+        loaded_mouse_target != idle_mouse_target
+    ):
+        return {
+            "verdict": "INSUFFICIENT-DATA",
+            "reason": (
+                "gate mouse target mismatch: "
+                f"loaded={loaded_mouse_target!r}, idle={idle_mouse_target!r} (#20896)"
             ),
         }
     loaded_median = gate_loaded.get("median_rep") or {}
@@ -715,6 +755,10 @@ def main() -> int:
         default="p99_us",
     )
     args = p.parse_args()
+    if args.gate_elephants <= 0:
+        p.error(f"--gate-elephants must be positive (got {args.gate_elephants}) (#20894)")
+    if args.gate_mice <= 0:
+        p.error(f"--gate-mice must be positive (got {args.gate_mice}) (#20894)")
 
     cells = discover_cells(args.root, run_manifest_path=args.run_manifest)
     representative_percentile = GATE_PERCENTILE_TO_RTT_KEY[args.gate_percentile]

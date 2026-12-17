@@ -107,6 +107,7 @@ import argparse
 from datetime import date, datetime, timezone
 import hashlib
 import json
+import math
 import re
 
 import statistics
@@ -350,8 +351,15 @@ def lint_row(row: object, lineno: int) -> List[str]:
         errs.append(f"line {lineno}: metrics is not an object")
         return errs
     for k, v in metrics.items():
-        if isinstance(v, bool) or not isinstance(v, (int, float)):
-            errs.append(f"line {lineno}: metric {k!r} has non-numeric value {v!r}")
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            errs.append(f"line {lineno}: metric {k!r} has non-numeric or non-finite value {v!r}")
+    duration_s = row.get("duration_s")
+    if duration_s is not None and (
+        isinstance(duration_s, bool)
+        or not isinstance(duration_s, (int, float))
+        or not math.isfinite(duration_s)
+    ):
+        errs.append(f"line {lineno}: duration_s has non-numeric or non-finite value {duration_s!r}")
     if verdict in ("PASS", "FAIL"):
         if not metrics:
             errs.append(f"line {lineno}: {verdict} row with an empty metrics map")
@@ -370,7 +378,11 @@ def lint_row(row: object, lineno: int) -> List[str]:
 
 
 def _canonical(row: Dict) -> str:
-    return json.dumps(row, sort_keys=True, separators=(",", ":"))
+    return json.dumps(row, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _reject_nonfinite_json_constant(token: str) -> None:
+    raise ValueError(f"non-finite JSON constant {token!r} is forbidden (#20886)")
 
 
 def _exe_check_grandfathered(row: Dict) -> bool:
@@ -411,7 +423,7 @@ def lint_ledger(text: str) -> List[str]:
             continue
         seen += 1
         try:
-            row = json.loads(line)
+            row = json.loads(line, parse_constant=_reject_nonfinite_json_constant)
         except ValueError as exc:
             problems.append(f"line {lineno}: not parseable as JSON ({exc})")
             continue
@@ -917,7 +929,7 @@ def parse_ledger(text: str) -> List[Dict]:
         if not line.strip():
             continue
         try:
-            row = json.loads(line)
+            row = json.loads(line, parse_constant=_reject_nonfinite_json_constant)
         except ValueError as exc:
             raise LedgerError(f"line {lineno}: not parseable as JSON ({exc})") from exc
         errs = lint_row(row, lineno)
@@ -1110,30 +1122,31 @@ def compare(
     result["headline_direction"] = direction
 
     # The baseline: GREEN rows only (PASS -- never FAIL, never VOID), at the
-    # same env, carrying the SAME headline metric. A row measuring something
-    # else is not a prior measurement of this.
+    # same env, carrying the SAME headline metric (#20880: headline_metric
+    # equality, never secondary-metric membership). A row whose headline was
+    # something else does not enter this headline's baseline.
     greens = [
         r
         for r in prior
-        if r.get("verdict") == "PASS" and headline in (r.get("metrics") or {})
+        if r.get("verdict") == "PASS"
+        and r.get("headline_metric") == headline
+        and headline in (r.get("metrics") or {})
     ]
     baseline = greens[-k:] if k > 0 else []
     result["baseline_n"] = len(baseline)
     result["baseline_ts"] = [r.get("ts") for r in baseline]
 
-    # #9922 F-086: FAIL rows inside the baseline window. They never ENTER the
-    # band (see above), but a comparator that judges only the newest row lets
-    # a gate failing every other run read as a clean WITHIN-BAND. Surfaced
-    # here so the aggregate and the render show them. The window starts at
-    # the oldest baseline member; below the K floor there is no baseline, so
-    # the window is the whole prior history at this env.
-    window_start = baseline[0].get("ts") if baseline else None
+    # #9922 F-086 / #20814: FAIL rows inside the baseline window. They never
+    # ENTER the band, but surface every FAIL at this gate/env/scope regardless
+    # of whether the failed run recorded the current headline metric (e.g.
+    # rate-less early aborts). Apply the oldest-green boundary only once K
+    # eligible greens establish a window; below K, count the whole prior history.
+    window_start = baseline[0].get("ts") if (len(baseline) >= k and baseline) else None
     wfails = [
         r
         for r in prior
         if r.get("verdict") == "FAIL"
         and r.get("env") == resolved_env
-        and headline in (r.get("metrics") or {})
         and (window_start is None or r.get("ts", "") >= window_start)
     ]
     result["window_fails"] = len(wfails)
@@ -1279,7 +1292,7 @@ def compare_all(
     for pair in pairs:
         scopes = {_measurement_scope(r) for r in rows_by_pair[pair]}
         scope = "cluster" if "cluster" in scopes else "hermetic"
-        res = compare(rows, pair[0], pair[1], k, measurement_scope=scope)
+        res = compare(rows_by_pair[pair], pair[0], pair[1], k, measurement_scope=scope)
         if not include_oneshot and is_oneshot_pr_gate(pair[0]):
             archived_oneshot[pair] = res
         else:

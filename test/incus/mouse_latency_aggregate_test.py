@@ -776,7 +776,7 @@ class RightCensoringAggregateTests(unittest.TestCase):
 class RunIsolationAndManifestTests20216(unittest.TestCase):
     """#20216: rerun into an occupied out_root must never mix stale reps."""
 
-    def _write_rep(self, cell_dir: str, rep_name: str, p99: int, run_id: str | None = None) -> None:
+    def _write_rep(self, cell_dir: str, rep_name: str, p99: int, run_id: str | None = None, complete: bool = True) -> None:
         rep_dir = os.path.join(cell_dir, rep_name)
         os.makedirs(rep_dir, exist_ok=True)
         probe = {
@@ -789,6 +789,9 @@ class RunIsolationAndManifestTests20216(unittest.TestCase):
         if run_id is not None:
             with open(os.path.join(rep_dir, ".matrix-run-id"), "w") as f:
                 f.write(run_id + "\n")
+        if complete:
+            with open(os.path.join(rep_dir, ".rep-complete"), "w") as f:
+                f.write("ok\n")
 
     def test_manifest_excludes_stale_higher_index_reps_and_stale_cells(self) -> None:
         import subprocess
@@ -867,6 +870,165 @@ class RunIsolationAndManifestTests20216(unittest.TestCase):
         self.assertIn('rm -rf "${OUT_ROOT:?}"/cell_N*', matrix_src)
         self.assertIn(".matrix-run-id", matrix_src)
         self.assertIn('--run-manifest "$RUN_MANIFEST"', matrix_src)
+
+    def test_zero_or_negative_gate_elephants_refused_20894(self) -> None:
+        idle = summarize_cell(
+            [self._make_rep(400, mouse_target="10.0.0.1", elephant_target="10.0.0.2") for _ in range(10)]
+        )
+        # Only idle cell present, gate_elephants=0 must NOT compare idle against itself.
+        v0 = decide({(0, 10): idle}, gate_elephants=0, gate_mice=10)
+        self.assertEqual(v0["verdict"], "INSUFFICIENT-DATA")
+        self.assertIn("nonpositive", v0["reason"])
+
+        # Positive load requested with no loaded cell -> INSUFFICIENT-DATA.
+        vpos = decide({(0, 10): idle}, gate_elephants=128, gate_mice=10)
+        self.assertEqual(vpos["verdict"], "INSUFFICIENT-DATA")
+
+        # Distinct healthy loaded + idle cells pass.
+        loaded = summarize_cell(
+            [self._make_rep(500, mouse_target="10.0.0.1", elephant_target="10.0.0.2") for _ in range(10)]
+        )
+        vok = decide({(0, 10): idle, (128, 10): loaded}, gate_elephants=128, gate_mice=10)
+        self.assertEqual(vok["verdict"], "PASS")
+
+    def test_mismatched_mouse_targets_across_loaded_and_idle_rejected_20896(self) -> None:
+        idle_ab = summarize_cell(
+            [self._make_rep(400, mouse_target="10.0.0.1", elephant_target="10.0.0.2") for _ in range(10)]
+        )
+        loaded_cb = summarize_cell(
+            [self._make_rep(500, mouse_target="10.0.0.3", elephant_target="10.0.0.2") for _ in range(10)]
+        )
+        v_mismatch = decide({(0, 10): idle_ab, (128, 10): loaded_cb}, gate_elephants=128, gate_mice=10)
+        self.assertEqual(v_mismatch["verdict"], "INSUFFICIENT-DATA")
+        self.assertIn("mouse target mismatch", v_mismatch["reason"])
+
+        # Legacy wholly unlabelled cells (both mouse_target None) stay supported.
+        idle_none = summarize_cell([self._make_rep(400) for _ in range(10)])
+        loaded_none = summarize_cell([self._make_rep(500) for _ in range(10)])
+        v_legacy = decide({(0, 10): idle_none, (128, 10): loaded_none}, gate_elephants=128, gate_mice=10)
+        self.assertEqual(v_legacy["verdict"], "PASS")
+
+        # Same mouse==elephant inside a cell stays VOID-NOT-ATTRIBUTABLE.
+        loaded_aa = summarize_cell(
+            [self._make_rep(500, mouse_target="10.0.0.1", elephant_target="10.0.0.1") for _ in range(10)]
+        )
+        v_aa = decide({(0, 10): idle_ab, (128, 10): loaded_aa}, gate_elephants=128, gate_mice=10)
+        self.assertEqual(v_aa["verdict"], "VOID-NOT-ATTRIBUTABLE")
+
+    def test_matrix_requires_rep_complete_and_marks_nonzero_child_invalid_20681(self) -> None:
+        with open(os.path.join(os.path.dirname(__file__), "test-mouse-latency-matrix.sh")) as f:
+            matrix_src = f.read()
+        with open(os.path.join(os.path.dirname(__file__), "test-mouse-latency.sh")) as f:
+            rep_src = f.read()
+        self.assertIn(".rep-complete", rep_src)
+        self.assertIn(".rep-complete", matrix_src)
+        self.assertIn("INVALID-child-exit-rc", matrix_src)
+        self.assertIn("ABORTED-INVALID-GATE-CONFIG", matrix_src)
+        self.assertIn("preflight rep did not complete", matrix_src)
+
+    def test_interrupted_child_after_probe_collection_invalidated_and_insufficient_20681(self) -> None:
+        """#20681: 9 complete reps + 1 child that writes valid probe.json then exits
+        nonzero (no .rep-complete) must be rejected by load_cell_reps and fail closed
+        with INSUFFICIENT-DATA when min_valid_reps=10."""
+        import subprocess
+        import sys
+        agg_script = os.path.join(os.path.dirname(__file__), "mouse_latency_aggregate.py")
+
+        with tempfile.TemporaryDirectory(prefix="mouse-incomplete-20681-") as root:
+            for cell_name, p99, incomplete_last in [
+                ("cell_N0_M10", 400, False),
+                ("cell_N128_M10", 500, True),
+            ]:
+                cdir = os.path.join(root, cell_name)
+                for idx in range(10):
+                    rep_dir = os.path.join(cdir, f"rep_{idx:02d}")
+                    os.makedirs(rep_dir, exist_ok=True)
+                    probe = {
+                        "validity": {"ok": True, "reasons": []},
+                        "rtt_us": {"p50": p99 // 2, "p95": p99, "p99": p99, "p999": p99 * 2},
+                        "totals": {"attempted": 10000, "completed": 10000, "errors": 0, "error_rate": 0.0, "achieved_rps_total": 1000.0},
+                    }
+                    with open(os.path.join(rep_dir, "probe.json"), "w") as f:
+                        json.dump(probe, f)
+                    with open(os.path.join(rep_dir, ".matrix-run-id"), "w") as f:
+                        f.write("run-20681\n")
+                    if not (incomplete_last and idx == 9):
+                        with open(os.path.join(rep_dir, ".rep-complete"), "w") as f:
+                            f.write("ok\n")
+
+            loaded = load_cell_reps(
+                os.path.join(root, "cell_N128_M10"), expected_run_id="run-20681"
+            )
+            self.assertEqual(len(loaded), 10)
+            self.assertEqual(len(select_valid_reps(loaded)), 9)
+            self.assertFalse(loaded[9]["validity"]["ok"])
+            self.assertIn("incomplete-rep: missing .rep-complete", loaded[9]["validity"]["reasons"])
+
+            manifest_path = os.path.join(root, "run-manifest.json")
+            with open(manifest_path, "w") as f:
+                json.dump({
+                    "run_id": "run-20681",
+                    "cells": {
+                        "cell_N0_M10": [f"rep_{i:02d}" for i in range(10)],
+                        "cell_N128_M10": [f"rep_{i:02d}" for i in range(10)],
+                    },
+                }, f)
+            out_json = os.path.join(root, "summary.json")
+            proc = subprocess.run(
+                [sys.executable, agg_script, "--root", root, "--run-manifest", manifest_path, "--out", out_json],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            with open(out_json) as f:
+                data = json.load(f)
+            self.assertEqual(data["verdict"]["verdict"], "INSUFFICIENT-DATA")
+            self.assertEqual(data["summaries"]["N128_M10"]["n_reps_valid"], 9)
+
+    def test_matrix_rep_loop_rejects_and_replaces_nonzero_child_20681(self) -> None:
+        """#20681: execute the matrix's child-exit + .rep-complete handling with a
+        stub child that writes valid probe.json then exits 137 on rep_09, ensuring
+        INVALID-child-exit-rc137 is stamped and rep_09 is not counted valid."""
+        import subprocess
+        matrix_path = os.path.join(os.path.dirname(__file__), "test-mouse-latency-matrix.sh")
+        with tempfile.TemporaryDirectory(prefix="mouse-matrix-exec-20681-") as td:
+            driver = f"""
+set -euo pipefail
+eval "$(sed -n '/^rep_is_valid()/,/^}}/p' {matrix_path!r})"
+rep_dir={os.path.join(td, "rep_09")!r}
+mkdir -p "$rep_dir"
+cat > "$rep_dir/probe.json" <<'JSON'
+{{"validity": {{"ok": true, "reasons": []}}, "rtt_us": {{"p99": 500}}, "totals": {{"attempted": 1000, "error_rate": 0.0}}}}
+JSON
+child_rc=0
+( exit 137 ) || child_rc=$?
+if (( child_rc != 0 )); then
+    printf 'child exited rc=%s\\n' "$child_rc" > "${{rep_dir}}/INVALID-child-exit-rc${{child_rc}}"
+fi
+if rep_is_valid "$rep_dir"; then
+    echo "UNEXPECTED_VALID"
+    exit 1
+fi
+echo "REJECTED_OK"
+"""
+            proc = subprocess.run(["bash", "-c", driver], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+            self.assertIn("REJECTED_OK", proc.stdout)
+            self.assertTrue(os.path.isfile(os.path.join(td, "rep_09", "INVALID-child-exit-rc137")))
+
+    @staticmethod
+    def _make_rep(p99_us: float, mouse_target=None, elephant_target=None) -> dict:
+        rep = {
+            "validity": {"ok": True, "reasons": []},
+            "rtt_us": {"p50": p99_us * 0.5, "p95": p99_us * 0.8, "p99": p99_us, "p999": p99_us * 1.1},
+            "totals": {"attempted": 1000, "succeeded": 1000, "errors": 0, "error_rate": 0.0},
+            "probe_config": {"connection_mode": "short", "min_interval_ms": 0.0},
+        }
+        if mouse_target is not None or elephant_target is not None:
+            rep["manifest"] = {
+                "mouse_target": mouse_target,
+                "elephant_target": elephant_target,
+            }
+        return rep
 
 
 if __name__ == "__main__":

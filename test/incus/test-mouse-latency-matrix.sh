@@ -123,6 +123,19 @@ json.dump({
 DURATION=${MOUSE_LATENCY_DURATION:-60} # per-rep probe seconds
 WALL_CAP=$((6*3600)) # seconds, plan §4.7
 
+# #20894: validate gate dimensions before scheduling any preflight or reps.
+# Zero or negative gate_elephants would compare the idle cell against itself.
+GATE_ELEPHANTS="${MOUSE_LATENCY_GATE_ELEPHANTS:-128}"
+GATE_MICE="${MOUSE_LATENCY_GATE_MICE:-10}"
+if ! [[ "$GATE_ELEPHANTS" =~ ^[1-9][0-9]*$ ]]; then
+    abort_matrix ABORTED-INVALID-GATE-CONFIG \
+        "MOUSE_LATENCY_GATE_ELEPHANTS must be a positive integer (got '${GATE_ELEPHANTS}') (#20894)"
+fi
+if ! [[ "$GATE_MICE" =~ ^[1-9][0-9]*$ ]]; then
+    abort_matrix ABORTED-INVALID-GATE-CONFIG \
+        "MOUSE_LATENCY_GATE_MICE must be a positive integer (got '${GATE_MICE}') (#20894)"
+fi
+
 mkdir -p "$OUT_ROOT"
 # #20216: reset any stale matrix artifacts when reusing an existing OUT_ROOT
 # (such as the documented fixed /tmp/xpf-100e100m-* roots) and stamp every
@@ -176,11 +189,19 @@ echo "Running echo-server preflight..."
 # probe driver's M=1 floor that would always INVALIDATE on
 # min-attempts. 60s costs us 60s once, vs. losing the validity
 # verdict entirely.
-"${SCRIPT_DIR}/test-mouse-latency.sh" 0 1 60 "$PREFLIGHT_DIR" || true
+preflight_rc=0
+"${SCRIPT_DIR}/test-mouse-latency.sh" 0 1 60 "$PREFLIGHT_DIR" || preflight_rc=$?
 
-# R2 fresh MED 2: orchestrator INVALIDates by writing a marker file
-# and exiting 0; preflight must check the marker file too, not just
-# the orchestrator exit code.
+# R2 fresh MED 2 & #20681: orchestrator INVALIDates by writing a marker file
+# and exiting 0, OR may die nonzero after writing probe.json before `.rep-complete`.
+if (( preflight_rc != 0 )); then
+    ls "$PREFLIGHT_DIR" >&2 || true
+    abort_matrix ABORTED-PREFLIGHT-INVALID "preflight rep exited rc=${preflight_rc}"
+fi
+if [[ ! -f "${PREFLIGHT_DIR}/.rep-complete" ]]; then
+    ls "$PREFLIGHT_DIR" >&2 || true
+    abort_matrix ABORTED-PREFLIGHT-INVALID "preflight rep did not complete (.rep-complete missing)"
+fi
 if compgen -G "${PREFLIGHT_DIR}/INVALID-*" > /dev/null 2>&1; then
     ls "$PREFLIGHT_DIR" >&2
     abort_matrix ABORTED-PREFLIGHT-INVALID "preflight rep was invalidated"
@@ -235,11 +256,14 @@ fi
 echo "preflight OK"
 
 rep_is_valid() {
-    # Combine: probe.json validity AND no INVALID-* marker file (the
-    # orchestrator writes those for HA transitions, RG flaps, elephant
-    # collapse, client saturation, etc.).
+    # Combine: probe.json validity, completion marker (#20681), AND no INVALID-*
+    # marker file (the orchestrator writes those for HA transitions, RG flaps,
+    # elephant collapse, client saturation, or nonzero child exit).
     local rep_dir="$1"
     if compgen -G "${rep_dir}/INVALID-*" > /dev/null 2>&1; then
+        return 1
+    fi
+    if [[ ! -f "${rep_dir}/.rep-complete" ]]; then
         return 1
     fi
     if [[ ! -f "${rep_dir}/probe.json" ]]; then
@@ -284,7 +308,19 @@ run_cell() {
         mkdir -p "$rep_dir"
         printf '%s\n' "$MATRIX_RUN_ID" > "${rep_dir}/.matrix-run-id"
         echo "  cell N=$N M=$M rep=$total ..."
-        "${SCRIPT_DIR}/test-mouse-latency.sh" "$N" "$M" "$DURATION" "$rep_dir" || true
+        local rep_rc=0
+        "${SCRIPT_DIR}/test-mouse-latency.sh" "$N" "$M" "$DURATION" "$rep_dir" || rep_rc=$?
+        # #20681: a child that exits nonzero or without its .rep-complete marker
+        # was interrupted before post-probe collapse/saturation/HA checks ran;
+        # stamp an explicit INVALID-* marker BEFORE manifest registration so
+        # neither rep_is_valid nor the aggregator can count it as a valid rep.
+        if [[ "$rep_rc" -ne 0 ]]; then
+            printf 'child exited nonzero (rc=%d) before completing postconditions\n' "$rep_rc" \
+                > "${rep_dir}/INVALID-child-exit-rc${rep_rc}"
+        elif [[ ! -f "${rep_dir}/.rep-complete" ]] && ! compgen -G "${rep_dir}/INVALID-*" > /dev/null 2>&1; then
+            printf 'child exited 0 without .rep-complete marker\n' \
+                > "${rep_dir}/INVALID-incomplete-rep"
+        fi
         # Re-stamp after test-mouse-latency.sh (which cleans its rep_dir) and
         # register this exact rep in run-manifest.json for the aggregator.
         printf '%s\n' "$MATRIX_RUN_ID" > "${rep_dir}/.matrix-run-id"
@@ -322,7 +358,7 @@ python3 "${SCRIPT_DIR}/mouse_latency_aggregate.py" \
     --root "$OUT_ROOT" \
     --run-manifest "$RUN_MANIFEST" \
     --out "${OUT_ROOT}/summary.json" \
-    --gate-elephants "${MOUSE_LATENCY_GATE_ELEPHANTS:-128}" \
-    --gate-mice "${MOUSE_LATENCY_GATE_MICE:-10}" \
+    --gate-elephants "${GATE_ELEPHANTS}" \
+    --gate-mice "${GATE_MICE}" \
     --threshold-ratio "${MOUSE_LATENCY_GATE_THRESHOLD_RATIO:-2.0}" \
     --gate-percentile "${MOUSE_LATENCY_GATE_PERCENTILE:-p99_us}"

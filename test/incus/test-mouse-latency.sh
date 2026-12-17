@@ -698,4 +698,8 @@ manifest = {
 print(json.dumps(manifest, indent=2))
 ' > "${OUT_DIR}/manifest.json"
 
+# #20681: write an explicit completion marker AFTER every postcondition
+# (collapse, saturation, HA/RG state, manifest write) has finished cleanly.
+printf 'complete\n' > "${OUT_DIR}/.rep-complete"
+
 echo "REP OK"

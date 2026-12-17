@@ -584,6 +584,96 @@ class HermeticRevertProofTests20588(unittest.TestCase):
         self.assertNotEqual(proc_bad.returncode, 0)
         self.assertIn("does not exist", proc_bad.stderr)
 
+class Campaign3CompareGateTests(CompareGateBase):
+    def test_post_health_rejects_mismatched_key_20649(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = pathlib.Path(td)
+            win = self._make_window(tmp)
+            pr_health = pathlib.Path(win["pr"]) / "post-health-result.txt"
+            # #20649: copying throughput_rc=0 into post-health-result.txt must VOID.
+            pr_health.write_text("throughput_rc=0\n", encoding="utf-8")
+            proc, shards = self._run_gate(win)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("verdict=VOID", proc.stdout)
+            self.assertIn("expected record key 'post_health_rc'", proc.stdout)
+            self.assertEqual(shards[-1]["verdict"], "VOID")
+
+            # Duplicate lines must VOID.
+            pr_health.write_text("post_health_rc=0\npost_health_rc=0\n", encoding="utf-8")
+            proc_dup, shards_dup = self._run_gate(win)
+            self.assertEqual(proc_dup.returncode, 0, proc_dup.stderr)
+            self.assertIn("verdict=VOID", proc_dup.stdout)
+            self.assertEqual(shards_dup[-1]["verdict"], "VOID")
+
+            # Restoring post_health_rc=0 passes; post_health_rc=1 fails.
+            pr_health.write_text("post_health_rc=0\n", encoding="utf-8")
+            proc_ok, shards_ok = self._run_gate(win)
+            self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
+            self.assertIn("verdict=PASS", proc_ok.stdout)
+            self.assertEqual(shards_ok[-1]["verdict"], "PASS")
+
+            pr_health.write_text("post_health_rc=1\n", encoding="utf-8")
+            proc_fail, shards_fail = self._run_gate(win)
+            self.assertEqual(proc_fail.returncode, 0, proc_fail.stderr)
+            self.assertIn("verdict=FAIL", proc_fail.stdout)
+            self.assertEqual(shards_fail[-1]["verdict"], "FAIL")
+
+            # #20649: connectivity-result.txt also rejects mismatched key.
+            pr_health.write_text("post_health_rc=0\n", encoding="utf-8")
+            pr_conn_rc = pathlib.Path(win["pr"]) / "connectivity-result.txt"
+            pr_conn_rc.write_text("throughput_rc=0\n", encoding="utf-8")
+            proc_conn, shards_conn = self._run_gate(win)
+            self.assertEqual(proc_conn.returncode, 0, proc_conn.stderr)
+            self.assertIn("verdict=VOID", proc_conn.stdout)
+            self.assertIn("expected record key 'connectivity_rc'", proc_conn.stdout)
+            self.assertEqual(shards_conn[-1]["verdict"], "VOID")
+
+    def test_offpath_control_cannot_excuse_fabric_cell_20654(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = pathlib.Path(td)
+            win = self._make_window(tmp)
+            _write_connectivity(
+                pathlib.Path(win["pr"]) / "connectivity" / "connectivity.log",
+                ["cluster: fw0 → fw1 fabric (10.99.13.2)"],
+            )
+            offpath = pathlib.Path(win["pr"]) / "offpath-control.txt"
+            offpath.write_text(
+                "OFFPATH_FAIL cluster: fw0 → fw1 fabric (10.99.13.2)\n",
+                encoding="utf-8",
+            )
+            proc, shards = self._run_gate(win)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("verdict=FAIL", proc.stdout)
+            self.assertIn("fw0 → fw1 fabric", proc.stdout)
+            self.assertEqual(shards[-1]["verdict"], "FAIL")
+
+    def test_failed_pr_throughput_with_empty_bps_still_publishes_fail_ledger_20810(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = pathlib.Path(td)
+            win = self._make_window(tmp)
+            _write_connectivity(
+                pathlib.Path(win["pr"]) / "connectivity" / "connectivity.log",
+                ["cluster: fw0 → fw1 fabric (10.99.13.2)"],
+            )
+            # Corrupt one PR multi-stream row to command_rc=1 with empty receiver_bps.
+            pr_tsv = pathlib.Path(win["pr"]) / "throughput" / "summary.tsv"
+            lines = pr_tsv.read_text(encoding="utf-8").splitlines()
+            new_lines = []
+            for ln in lines:
+                if ln.startswith("multi-v4-r1\t"):
+                    cols = ln.split("\t")
+                    cols[1] = "1"   # command_rc
+                    cols[2] = ""    # receiver_bps empty
+                    cols[3] = ""    # receiver_bytes empty
+                    new_lines.append("\t".join(cols))
+                else:
+                    new_lines.append(ln)
+            pr_tsv.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+            proc, shards = self._run_gate(win)
+            self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
+            self.assertIn("verdict=FAIL", proc.stdout)
+            self.assertEqual(shards[-1]["verdict"], "FAIL", "FAIL ledger shard must still be published (#20810)")
+
 
 if __name__ == "__main__":
     unittest.main()

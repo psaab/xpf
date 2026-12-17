@@ -315,6 +315,8 @@ class AttributionNamesEverySaturatedSite(unittest.TestCase):
                 write_blocked=0,
                 nat_acq=1_000_000,
                 nat_blocked=100_000,
+                pub_acq=200_000,
+                pub_blocked=0,
                 workers=six_even_workers(100_000),
             ),
         )
@@ -1019,6 +1021,9 @@ class ScrapeParsing(unittest.TestCase):
         later = SCRAPE.replace(
             'xpf_userspace_source_nat_pool_allocations_total{pool="lab-pool",rule="snat"} 987654',
             'xpf_userspace_source_nat_pool_allocations_total{pool="lab-pool",rule="snat"} 1587654',
+        ).replace(
+            'xpf_userspace_shared_session_publish_lock_acquisitions_total 3000000',
+            'xpf_userspace_shared_session_publish_lock_acquisitions_total 3600000',
         )
         for worker, before_n, after_n in (
             ("0", 170000, 370000),
@@ -1046,8 +1051,8 @@ class ScrapeParsing(unittest.TestCase):
         # Outer wall-clock snapshot window includes 1.5s of incus list + startup overhead
         # (11.5s total vs 10.0s actual traffic window): without --traffic-window,
         # accept_ratio drops to 10/11.5 = 0.8696 (< 0.95 -> false INCONCLUSIVE).
-        before = snap(100.0, allocations=0, workers=six_even_workers(0))
-        after = snap(111.5, allocations=installs, workers=six_even_workers(installs))
+        before = snap(100.0, allocations=0, pub_acq=0, workers=six_even_workers(0))
+        after = snap(111.5, allocations=installs, pub_acq=installs, workers=six_even_workers(installs))
 
         naive = analyze(before, after, offered_flows_per_sec=rate)
         self.assertEqual(naive.verdict, INCONCLUSIVE)
@@ -1064,7 +1069,7 @@ class ScrapeParsing(unittest.TestCase):
         self.assertAlmostEqual(aligned.accept_ratio, 1.0, places=6)
 
         # Adding even more outer orchestration delay (e.g. +5s) must not move accept_ratio.
-        after_more_delay = snap(116.5, allocations=installs, workers=six_even_workers(installs))
+        after_more_delay = snap(116.5, allocations=installs, pub_acq=installs, workers=six_even_workers(installs))
         aligned_more = analyze(
             before,
             after_more_delay,
@@ -1088,6 +1093,56 @@ class ScrapeParsing(unittest.TestCase):
         self.assertEqual(inf_tw.verdict, INVALID)
         ninf_tw = analyze(before, after, offered_flows_per_sec=1000.0, traffic_window_s=float("-inf"))
         self.assertEqual(ninf_tw.verdict, INVALID)
+
+    def test_partial_worker_scrape_rejected_as_invalid_20700(self):
+        before = snap(0.0, allocations=0, pub_acq=0, workers={"0": 500})
+        after = snap(10.0, allocations=3000, pub_acq=3000, workers={"0": 1500, "1": 1000, "2": 1000})
+        a = analyze(before, after, offered_flows_per_sec=300.0)
+        self.assertEqual(a.verdict, INVALID)
+        self.assertTrue(any("worker set changed" in r for r in a.reasons), a.reasons)
+
+        before_full = snap(0.0, allocations=0, pub_acq=0, workers={"0": 500, "1": 1000, "2": 1000})
+        a_one = analyze(before_full, after, offered_flows_per_sec=100.0)
+        self.assertEqual(a_one.active_workers, 1)
+        self.assertEqual(a_one.verdict, INCONCLUSIVE)
+
+        after_bal = snap(10.0, allocations=3000, pub_acq=3000, workers={"0": 1500, "1": 2000, "2": 2000})
+        a_ok = analyze(before_full, after_bal, offered_flows_per_sec=300.0, min_active_workers=3)
+        self.assertEqual(a_ok.verdict, VALID, a_ok.reasons)
+
+    def test_zero_publish_acquisitions_refused_20900(self):
+        before = snap(0.0, allocations=0, pub_acq=100, workers=six_even_workers(0))
+        after_flat = snap(10.0, allocations=10_000, pub_acq=100, workers=six_even_workers(10_000))
+        a_flat = analyze(before, after_flat)
+        self.assertEqual(a_flat.verdict, INVALID)
+        self.assertTrue(any("publish_shared_session" in r for r in a_flat.reasons), a_flat.reasons)
+
+        after_live = snap(10.0, allocations=10_000, pub_acq=10_100, pub_blocked=0, workers=six_even_workers(10_000))
+        a_ok = analyze(before, after_live)
+        self.assertEqual(a_ok.verdict, VALID, a_ok.reasons)
+
+    def test_harness_refused_rerun_clears_stale_valid_analysis_20838(self):
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        harness = Path(__file__).with_name("newflow-ceiling-harness.sh")
+        src = harness.read_text(encoding="utf-8")
+        self.assertIn('rm -f "$cell/analysis.json" "$cell/analysis.txt"', src)
+        self.assertIn("record_refused_cell", src)
+        with tempfile.TemporaryDirectory() as td:
+            cell = Path(td) / "rate-1000"
+            cell.mkdir()
+            (cell / "analysis.json").write_text('{"verdict": "VALID"}\n', encoding="utf-8")
+            (cell / "analysis.txt").write_text("verdict: VALID\n", encoding="utf-8")
+            fn_body = src.split("record_refused_cell() {", 1)[1].split("\nPY\n}\n", 1)[0]
+            fn_def = "set -euo pipefail\nrecord_refused_cell() {" + fn_body + "\nPY\n}\n"
+            res = subprocess.run(
+                ["bash", "-c", fn_def + f'record_refused_cell "{cell}" 1000 "generator exited 1"'],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(res.returncode, 0)
+            self.assertNotIn('"VALID"', (cell / "analysis.json").read_text())
+            self.assertIn("REFUSED", (cell / "analysis.txt").read_text())
 
 
 if __name__ == "__main__":

@@ -2172,5 +2172,125 @@ class LintCommitCompletenessUnit19545(unittest.TestCase):
         self.assertIn("restored verbatim at feature-tip", msg)
 
 
+class Campaign3LedgerRegressionTests(unittest.TestCase):
+    def _row(self, ts, *, gate="loss-smoke", env="loss-userspace-cluster", verdict="PASS",
+             headline="throughput_gbps", direction="higher-better", metrics=None, run_id=None):
+        if metrics is None:
+            metrics = {headline: 10.0}
+        return {
+            "schema": 1,
+            "run_id": run_id or f"r-{ts}-{gate}-{env}",
+            "ts": ts,
+            "gate": gate,
+            "env": env,
+            "verdict": verdict,
+            "void_reason": "",
+            "headline_metric": headline,
+            "headline_direction": direction,
+            "metrics": metrics,
+            "build_git_sha": "deadbeef",
+            "build_exe_sha256": "a" * 64,
+            "exe_check": "MATCH",
+            "measurement_scope": "cluster",
+        }
+
+    def test_secondary_metric_does_not_enter_headline_baseline_20880(self):
+        # 3 throughput-headline greens carrying secondary cells_passed + 1 cells_passed headline -> NO-BASELINE.
+        rows = [
+            self._row("2026-12-01T00:00:01Z", headline="throughput_gbps",
+                      metrics={"throughput_gbps": 20.0, "cells_passed": 30}),
+            self._row("2026-12-01T00:00:02Z", headline="throughput_gbps",
+                      metrics={"throughput_gbps": 20.5, "cells_passed": 30}),
+            self._row("2026-12-01T00:00:03Z", headline="throughput_gbps",
+                      metrics={"throughput_gbps": 20.2, "cells_passed": 30}),
+            self._row("2026-12-01T00:00:04Z", headline="cells_passed",
+                      metrics={"cells_passed": 30}),
+        ]
+        res = compare(rows, "loss-smoke", "loss-userspace-cluster", k=3)
+        self.assertEqual(res["outcome"], NO_BASELINE)
+        self.assertEqual(res["baseline_n"], 0)
+
+        # 3 genuine cells_passed-headline greens establish the band.
+        rows_real = [
+            self._row("2026-12-01T00:00:01Z", headline="cells_passed", metrics={"cells_passed": 30}),
+            self._row("2026-12-01T00:00:02Z", headline="cells_passed", metrics={"cells_passed": 30}),
+            self._row("2026-12-01T00:00:03Z", headline="cells_passed", metrics={"cells_passed": 30}),
+            self._row("2026-12-01T00:00:04Z", headline="cells_passed", metrics={"cells_passed": 30}),
+        ]
+        res2 = compare(rows_real, "loss-smoke", "loss-userspace-cluster", k=3)
+        self.assertEqual(res2["outcome"], WITHIN_BAND)
+        self.assertEqual(res2["baseline_n"], 3)
+
+    def test_window_fails_count_rateless_and_early_aborts_20814(self):
+        # 1) Rate-less FAIL (cells_failed headline, no throughput_gbps) inside 3 greens.
+        rows_mid = [
+            self._row("2026-12-01T00:00:01Z", metrics={"throughput_gbps": 20.0}),
+            self._row("2026-12-01T00:00:02Z", verdict="FAIL", headline="cells_failed",
+                      direction="lower-better", metrics={"cells_failed": 1}),
+            self._row("2026-12-01T00:00:03Z", metrics={"throughput_gbps": 20.1}),
+            self._row("2026-12-01T00:00:04Z", metrics={"throughput_gbps": 20.2}),
+            self._row("2026-12-01T00:00:05Z", metrics={"throughput_gbps": 20.1}),
+        ]
+        res_mid = compare(rows_mid, "loss-smoke", "loss-userspace-cluster", k=3)
+        self.assertEqual(res_mid["window_fails"], 1)
+
+        # 2) FAIL before 2 greens (below K=3 floor -> whole prior history counted).
+        rows_early = [
+            self._row("2026-12-01T00:00:01Z", verdict="FAIL", metrics={"throughput_gbps": 1.0}),
+            self._row("2026-12-01T00:00:02Z", metrics={"throughput_gbps": 20.0}),
+            self._row("2026-12-01T00:00:03Z", metrics={"throughput_gbps": 20.1}),
+            self._row("2026-12-01T00:00:04Z", metrics={"throughput_gbps": 20.2}),
+        ]
+        res_early = compare(rows_early, "loss-smoke", "loss-userspace-cluster", k=3)
+        self.assertEqual(res_early["window_fails"], 1)
+
+        # 3) Once K=3 greens establish a later window, an older FAIL before the window is excluded.
+        rows_aged_out = [
+            self._row("2026-12-01T00:00:01Z", verdict="FAIL", metrics={"throughput_gbps": 1.0}),
+            self._row("2026-12-01T00:00:02Z", metrics={"throughput_gbps": 20.0}),
+            self._row("2026-12-01T00:00:03Z", metrics={"throughput_gbps": 20.1}),
+            self._row("2026-12-01T00:00:04Z", metrics={"throughput_gbps": 20.2}),
+            self._row("2026-12-01T00:00:05Z", metrics={"throughput_gbps": 20.3}),
+        ]
+        res_aged = compare(rows_aged_out, "loss-smoke", "loss-userspace-cluster", k=3)
+        self.assertEqual(res_aged["window_fails"], 0)
+
+    def test_nonfinite_metrics_rejected_on_read_and_lint_20886(self):
+        import ledger_compare as lc
+        bad_row = self._row("2026-12-01T00:00:01Z", metrics={"throughput_gbps": float("inf")})
+        errs = lint_row(bad_row, 1)
+        self.assertTrue(any("non-finite" in e for e in errs), errs)
+
+        bad_json = json.dumps(self._row("2026-12-01T00:00:01Z", metrics={"throughput_gbps": 1.0})).replace("1.0", "Infinity")
+        with self.assertRaises(LedgerError):
+            lc.parse_ledger(bad_json)
+
+        bad_nan = json.dumps(self._row("2026-12-01T00:00:01Z", metrics={"throughput_gbps": 1.0})).replace("1.0", "NaN")
+        with self.assertRaises(LedgerError):
+            lc.parse_ledger(bad_nan)
+
+    def test_compare_all_visits_each_input_row_once_20889(self):
+        import ledger_compare as lc
+        rows = [
+            self._row("2026-12-01T00:00:01Z", gate="g1", env="e1"),
+            self._row("2026-12-01T00:00:02Z", gate="g1", env="e2"),
+            self._row("2026-12-01T00:00:03Z", gate="g2", env="e1"),
+            self._row("2026-12-01T00:00:04Z", gate="pr999-test", env="e1"),
+        ]
+        submitted = []
+        orig_compare = lc.compare
+
+        def spy_compare(r, *a, **kw):
+            submitted.append(len(r))
+            return orig_compare(r, *a, **kw)
+
+        with patch.object(lc, "compare", side_effect=spy_compare):
+            out = compare_all(rows)
+        self.assertEqual(sum(submitted), len(rows),
+                         f"expected O(N) total rows submitted ({len(rows)}), got {submitted}")
+        self.assertIn(("g1", "e1"), out["pairs"])
+        self.assertIn(("pr999-test", "e1"), out["archived_oneshot"])
+
+
 if __name__ == "__main__":
     unittest.main()

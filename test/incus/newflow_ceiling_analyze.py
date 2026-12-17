@@ -458,9 +458,32 @@ def analyze(
     # --- worker distribution (needed for the rate below) -------------------------------------------------
     before_workers = before.get("workers", {}) or {}
     after_workers = after.get("workers", {}) or {}
+    # #20700: require identical non-empty worker sets across before/after
+    # scrapes so a newly visible worker's lifetime counter is never treated as
+    # window installs (after - 0). Normalize keys to str before lookup.
+    before_map = {str(w): v for w, v in before_workers.items()}
+    after_map = {str(w): v for w, v in after_workers.items()}
+    before_keys = set(before_map)
+    after_keys = set(after_map)
+    if not before_keys or not after_keys:
+        result.verdict = INVALID
+        result.reasons.append(
+            "worker new-flow install series missing from before or after scrape (#20700)"
+        )
+        return result
+    if before_keys != after_keys:
+        only_before = sorted(before_keys - after_keys)
+        only_after = sorted(after_keys - before_keys)
+        result.verdict = INVALID
+        result.reasons.append(
+            f"worker set changed between before and after scrapes "
+            f"(only_before={only_before}, only_after={only_after}); cannot treat "
+            "newly visible workers' lifetime counters as fresh window installs (#20700)"
+        )
+        return result
     installs: Dict[str, int] = {}
-    for worker in sorted(set(before_workers) | set(after_workers), key=str):
-        delta = int(after_workers.get(worker, 0)) - int(before_workers.get(worker, 0))
+    for worker in sorted(before_map):
+        delta = int(after_map[worker]) - int(before_map[worker])
         if delta < 0:
             result.verdict = INVALID
             result.reasons.append(
@@ -468,7 +491,7 @@ def analyze(
                 "the helper restarted mid-window"
             )
             return result
-        installs[str(worker)] = delta
+        installs[worker] = delta
     result.worker_installs = installs
     total_installs = sum(installs.values())
     result.active_workers = sum(1 for v in installs.values() if v > 0)
@@ -550,6 +573,19 @@ def analyze(
         # different remedy (drain rate vs. lock sharding). Keyed on the
         # WINDOW MEAN, never on the lifetime high-water.
         result.culprits.append("replicate_session_upsert_queue_backlog")
+
+    # #20900: docs/userspace-newflow-ceiling.md checklist requires positive
+    # acquisitions at the still-live publish_shared_session site before
+    # certifying a window VALID (do not reintroduce requirements on the retired
+    # replication path).
+    publish_site = next((s for s in result.sites if s.name == "publish_shared_session"), None)
+    if publish_site is None or publish_site.acquisitions_delta <= 0:
+        result.verdict = INVALID
+        result.reasons.append(
+            "publish_shared_session had zero measured acquisitions during the window; "
+            "the shared-table publish leg was not observed (#20900)"
+        )
+        return result
 
     # --- things that bound BEFORE the install path did -----------------------
     # These downgrade to INCONCLUSIVE rather than INVALID: the run happened
