@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/psaab/xpf/pkg/config"
 )
 
 // maxFeedRetryAfter caps how far into the future an untrusted server's
@@ -88,8 +90,11 @@ func parseRetryAfter(raw string, now time.Time) (time.Duration, bool) {
 		if secs < 0 {
 			return 0, false
 		}
+		if secs > config.MaxDurationSeconds || secs > int64(maxFeedRetryAfter/time.Second) {
+			return maxFeedRetryAfter, true
+		}
 		d := time.Duration(secs) * time.Second
-		if secs > int64(maxFeedRetryAfter/time.Second) || d > maxFeedRetryAfter {
+		if d > maxFeedRetryAfter {
 			d = maxFeedRetryAfter
 		}
 		return d, true
@@ -108,42 +113,47 @@ func parseRetryAfter(raw string, now time.Time) (time.Duration, bool) {
 }
 
 // classifyFeedFailure separates transient boot/network/5xx errors from
-// rate-limited (429) and non-transient (4xx/config/content) failures (#20380).
-func classifyFeedFailure(err error) (feedFailureClass, time.Duration) {
+// rate-limited (429) and non-transient (4xx/config/content) failures (#20380,
+// #20835). The third return value preserves whether a syntactically valid
+// Retry-After header was present, distinguishing Retry-After: 0 from an absent
+// header.
+func classifyFeedFailure(err error) (feedFailureClass, time.Duration, bool) {
 	if err == nil {
-		return feedFailureNone, 0
+		return feedFailureNone, 0, false
 	}
 	var statusErr *feedHTTPStatusError
 	if errors.As(err, &statusErr) {
 		switch {
 		case statusErr.statusCode == http.StatusTooManyRequests:
-			if statusErr.hasRetryAfter && statusErr.retryAfter > 0 {
-				return feedFailureRateLimited, statusErr.retryAfter
+			if statusErr.hasRetryAfter {
+				return feedFailureRateLimited, statusErr.retryAfter, true
 			}
-			return feedFailureRateLimited, 0
+			return feedFailureRateLimited, 0, false
 		case statusErr.statusCode == http.StatusRequestTimeout || statusErr.statusCode >= 500:
-			if statusErr.hasRetryAfter && statusErr.retryAfter > 0 {
-				return feedFailureTransient, statusErr.retryAfter
+			if statusErr.hasRetryAfter {
+				return feedFailureTransient, statusErr.retryAfter, true
 			}
-			return feedFailureTransient, 0
+			return feedFailureTransient, 0, false
 		default:
 			// 4xx (other than 408/429) and other unexpected non-5xx codes are non-transient.
-			return feedFailureNonTransient, 0
+			return feedFailureNonTransient, 0, false
 		}
 	}
 	var nonTrans *feedNonTransientError
 	if errors.As(err, &nonTrans) {
-		return feedFailureNonTransient, 0
+		return feedFailureNonTransient, 0, false
 	}
-	return feedFailureTransient, 0
+	return feedFailureTransient, 0, false
 }
 
 // firstFetchRetryDecision determines how refreshLoop should schedule the next
-// fetch for fs (#19281, #20380). Transient failures before the first snapshot
-// installs retain fast exponential backoff (respecting Retry-After as a floor
-// on 503); 429 honors Retry-After (or falls back to update-interval if absent);
-// non-transient 4xx/parse/config failures and acknowledgement-gated shrink
-// refusals return to the normal steady-state update-interval.
+// fetch for fs (#19281, #20380, #20835). Transient failures before the first
+// snapshot installs retain fast exponential backoff (respecting Retry-After as
+// a floor on 503); 429 honors a present Retry-After (including literal 0,
+// floored by exponential backoff) and falls back to update-interval only when
+// the header is absent; non-transient 4xx/parse/config failures and
+// acknowledgement-gated shrink refusals return to the normal steady-state
+// update-interval.
 func (m *Manager) firstFetchRetryDecision(fs *feedState) (firstFetchRetryMode, time.Duration, feedFailureClass) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -158,15 +168,16 @@ func (m *Manager) firstFetchRetryDecision(fs *feedState) (firstFetchRetryMode, t
 	case feedFailureNonTransient:
 		return firstFetchModeSteady, 0, feedFailureNonTransient
 	case feedFailureRateLimited:
-		if fs.lastRetryAfter > 0 {
-			// #20380: Floor 429 Retry-After by the exponential backoff schedule
-			// so small/sub-second server delays cannot hot-loop while large
-			// server delays (e.g. Retry-After: 3600) are honored verbatim.
+		if fs.lastHasRetryAfter {
+			// #20380/#20835: Floor 429 Retry-After (including 0) by the
+			// exponential backoff schedule so small/zero server delays cannot
+			// hot-loop while large server delays (e.g. Retry-After: 3600) are
+			// honored verbatim.
 			return firstFetchModeBackoffWithFloor, fs.lastRetryAfter, feedFailureRateLimited
 		}
 		return firstFetchModeSteady, 0, feedFailureRateLimited
 	case feedFailureTransient:
-		if fs.lastRetryAfter > 0 {
+		if fs.lastHasRetryAfter && fs.lastRetryAfter > 0 {
 			return firstFetchModeBackoffWithFloor, fs.lastRetryAfter, feedFailureTransient
 		}
 		return firstFetchModeBackoff, 0, feedFailureTransient

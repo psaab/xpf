@@ -293,13 +293,20 @@ refill:
 	}
 	replaced := false
 	for _, item := range drained {
+		// #20855: increment queueDepth BEFORE sending on e.actions so a waiting
+		// actionWorker that receives the handed-off item immediately cannot
+		// decrement queueDepth ahead of the producer's increment and expose -1.
+		e.counters.queueDepth.Add(1)
 		select {
 		case e.actions <- item:
-			e.counters.queueDepth.Add(1)
+			if e.afterRefillSendFn != nil {
+				e.afterRefillSendFn()
+			}
 			if item.policyName == a.policyName {
 				replaced = true
 			}
 		default:
+			e.counters.queueDepth.Add(-1)
 			if item.policyName != a.policyName {
 				e.counters.droppedQueueFull.Add(1)
 				if item.budgetReplay {
@@ -312,4 +319,14 @@ refill:
 		droppedReplays++
 	}
 	return replaced, evicted, hasEvicted, droppedReplays
+}
+
+// queueDepth returns the current number of actions queued in e.actions under
+// producer serialization (enqueueMu) so Stats never observes a transient
+// mid-drain zero or a negative depth on worker handoff (#20855).
+func (e *Engine) queueDepth() int64 {
+	e.enqueueMu.Lock()
+	n := int64(len(e.actions))
+	e.enqueueMu.Unlock()
+	return n
 }

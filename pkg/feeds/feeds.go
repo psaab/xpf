@@ -230,6 +230,7 @@ type feedState struct {
 	shrinkRefused           bool
 	lastFailureClass        feedFailureClass
 	lastRetryAfter          time.Duration
+	lastHasRetryAfter       bool
 	shrinkRefusalCount      uint64
 	shrinkRefusalID         uint64
 	shrinkCandidateHash     [32]byte
@@ -1939,6 +1940,7 @@ func (m *Manager) commitSnapshotLocked(fs *feedState, res fetchResult, priorHigh
 	fs.lastError = ""
 	fs.lastFailureClass = feedFailureNone
 	fs.lastRetryAfter = 0
+	fs.lastHasRetryAfter = false
 	fs.staleSince = time.Time{}
 	fs.invalidLines = res.invalidLines
 	fs.invalidDigest = res.invalidDigest
@@ -2137,7 +2139,7 @@ func (m *Manager) recordFailureLocked(fs *feedState, ferr error) feedFailureTran
 	}
 	now := m.now()
 	fs.lastError = redactFeedURLInError9164(ferr.Error(), fs.url)
-	fs.lastFailureClass, fs.lastRetryAfter = classifyFeedFailure(ferr)
+	fs.lastFailureClass, fs.lastRetryAfter, fs.lastHasRetryAfter = classifyFeedFailure(ferr)
 	transition := feedFailureTransition{
 		current:      true,
 		lastError:    fs.lastError,

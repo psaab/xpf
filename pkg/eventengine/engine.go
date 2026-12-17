@@ -491,7 +491,8 @@ type Engine struct {
 	// into the freed slots and assert the fix serializes it. nil in production —
 	// supersede is not a hot path (it fires only on a full-queue overflow), so a
 	// single nil-check is negligible.
-	afterDrainFn func()
+	afterDrainFn      func()
+	afterRefillSendFn func()
 
 	// beforeCandidateCheckFn is a test-only seam (#19262). When non-nil,
 	// applyOnce invokes it after CommitCheckAs and before
@@ -1157,7 +1158,7 @@ func (e *Engine) Stats() Stats {
 		PendingDeferred:     e.counters.pendingDeferred.Load(),
 		AttributesInvalid:   e.counters.attributesInvalid.Load(),
 		PlantClassInvalid:   e.counters.plantClassInvalid.Load(),
-		QueueDepth:          e.counters.queueDepth.Load(),
+		QueueDepth:          e.queueDepth(),
 	}
 }
 
@@ -1175,13 +1176,23 @@ func (e *Engine) actionWorker() {
 	}
 }
 
+// policyByNameCompareHook is an optional test-only seam that counts name
+// comparisons performed by policyByNameLocked (#20925).
+var policyByNameCompareHook func()
+
 // policyByNameLocked returns the live policy with the given name, or nil.
-// Caller holds e.mu.
+// Caller holds e.mu. Uses e.policyOrder for O(1) resolution (#20925).
 func (e *Engine) policyByNameLocked(name string) *config.EventPolicy {
-	for _, pol := range e.policies {
-		if pol != nil && pol.Name == name {
-			return pol
-		}
+	idx, ok := e.policyOrder[name]
+	if !ok || idx < 0 || idx >= len(e.policies) {
+		return nil
+	}
+	pol := e.policies[idx]
+	if policyByNameCompareHook != nil {
+		policyByNameCompareHook()
+	}
+	if pol != nil && pol.Name == name {
+		return pol
 	}
 	return nil
 }

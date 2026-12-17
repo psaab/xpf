@@ -202,6 +202,7 @@ type Monitor struct {
 	// Separate from `active` because the eligibility sets differ (exhaustion
 	// watches every referenced pool class; utilization only PAT).
 	lastSeq          uint64
+	lastUtilSeq      uint64
 	exhBaseline      map[string]*exhBaseline
 	activeExhaustion map[string]*exhAlarmState
 	// stale marks held alarms as showing unfresh data (#10902): set on every
@@ -328,8 +329,19 @@ func (m *Monitor) evaluate() {
 		m.setStale(true)
 		return
 	}
-	// Coherent fresh data: held alarms are current again.
-	m.setStale(false)
+	// #20648: A repeated nonzero StatusSequence means the helper has not
+	// published a new status sample since the previous tick. Retain stale
+	// state and prior utilization LastSample timestamps instead of presenting
+	// an unchanged cached view as freshly sampled. Sequence 0 (legacy/synthetic
+	// views) always counts as fresh.
+	freshUtilSample := view.StatusSequence == 0 || view.StatusSequence != m.lastUtilizationSeq()
+	if freshUtilSample {
+		if view.StatusSequence != 0 {
+			m.setLastUtilizationSeq(view.StatusSequence)
+		}
+		// Coherent fresh data: held alarms are current again.
+		m.setStale(false)
+	}
 
 	cfg := view.Config
 	// Fail-closed nil config: clear every active alarm and return.
@@ -494,7 +506,8 @@ func (m *Monitor) evaluate() {
 			m.clear(poolName, "utilization below clear-threshold", &pct)
 		case raised:
 			// Held above clear: refresh the displayed pct and thresholds only, no syslog.
-			m.updatePct(poolName, pct, alarmCfg.RaiseThreshold, alarmCfg.ClearThreshold)
+			// Advance LastSample only when this tick carries a fresh publication (#20648).
+			m.updatePct(poolName, pct, alarmCfg.RaiseThreshold, alarmCfg.ClearThreshold, freshUtilSample)
 		}
 	}
 
@@ -642,15 +655,31 @@ func (m *Monitor) clearAll(reason string) {
 
 // updatePct refreshes the displayed pct and thresholds for an already-raised
 // pool that stays above the clear threshold. No transition → no syslog.
-func (m *Monitor) updatePct(poolName string, pct uint64, raiseThr, clearThr int) {
+// When freshSample is false (repeated nonzero StatusSequence), lastSample is
+// preserved so cached rereads never advance the observation clock (#20648).
+func (m *Monitor) updatePct(poolName string, pct uint64, raiseThr, clearThr int, freshSample bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if st, ok := m.active[poolName]; ok {
 		st.pct = pct
 		st.raiseThr = raiseThr
 		st.clearThr = clearThr
-		st.lastSample = m.nowFn()
+		if freshSample {
+			st.lastSample = m.nowFn()
+		}
 	}
+}
+
+func (m *Monitor) lastUtilizationSeq() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.lastUtilSeq
+}
+
+func (m *Monitor) setLastUtilizationSeq(seq uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.lastUtilSeq = seq
 }
 
 // lastExhaustionSeq returns the newest status sequence the exhaustion pass

@@ -122,10 +122,13 @@ type etagScope struct {
 }
 
 type fileStamp struct {
-	path    string
-	size    int64
-	modTime int64
-	valid   bool
+	path     string
+	size     int64
+	modTime  int64
+	dev      uint64
+	ino      uint64
+	hasInode bool
+	valid    bool
 }
 
 func statFileStamp(path string) fileStamp {
@@ -136,12 +139,14 @@ func statFileStamp(path string) fileStamp {
 	if err != nil {
 		return fileStamp{path: path}
 	}
-	return fileStamp{
+	out := fileStamp{
 		path:    path,
 		size:    st.Size(),
 		modTime: st.ModTime().UnixNano(),
 		valid:   true,
 	}
+	fillFileStampIdentity(st, &out)
+	return out
 }
 
 // Manager owns the active GeoIP databases, compiles dataplane prefix snapshots,
@@ -992,13 +997,6 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 		aETag = ""
 		aETagURL = ""
 	}
-	type pendingETag struct {
-		update bool
-		etag   string
-		url    string
-		scope  etagScope
-		stamp  fileStamp
-	}
 	var pendCountry, pendASN pendingETag
 	commitETags := func() {
 		if !pendCountry.update && !pendASN.update {
@@ -1052,35 +1050,9 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 		if err != nil {
 			firstErr = err
 		} else {
-			newStamp := statFileStamp(countryDest)
-			// #20045: On confirmed 304 / identical-SHA up-to-date verification,
-			// refresh on-disk mtime so subsequent restarts see the confirmed
-			// freshness age instead of re-downloading immediately. Preserve
-			// m.countryStamp when already loaded from the same file so
-			// needsReload() does not trigger a redundant reload.
-			if res.NotModified && newStamp.valid && os.Chtimes(countryDest, now, now) == nil {
-				if updated := statFileStamp(countryDest); updated.valid {
-					m.mu.Lock()
-					if m.countryStamp == cCurStamp {
-						m.countryStamp = updated
-					}
-					if m.asn == m.country && m.asnStamp == cCurStamp {
-						m.asnStamp = updated
-					}
-					m.mu.Unlock()
-					newStamp = updated
-				}
-			}
-			// #20046: Stage ETag update and commit only after reloadFromDisk
-			// confirms the downloaded file loads cleanly.
-			pendCountry = pendingETag{
-				update: true,
-				etag:   res.ETag,
-				url:    res.URL,
-				scope:  cScope,
-				stamp:  newStamp,
-			}
-			if !res.NotModified {
+			var reload bool
+			pendCountry, reload = m.finalizeRefreshDownload(countryDest, true, cCurStamp, cScope, res, now)
+			if reload {
 				changed = true
 			}
 		}
@@ -1105,25 +1077,9 @@ func (m *Manager) RefreshNow(ctx context.Context) error {
 					firstErr = err
 				}
 			} else {
-				newStamp := statFileStamp(asnDest)
-				if res.NotModified && newStamp.valid && os.Chtimes(asnDest, now, now) == nil {
-					if updated := statFileStamp(asnDest); updated.valid {
-						m.mu.Lock()
-						if m.asnStamp == aCurStamp {
-							m.asnStamp = updated
-						}
-						m.mu.Unlock()
-						newStamp = updated
-					}
-				}
-				pendASN = pendingETag{
-					update: true,
-					etag:   res.ETag,
-					url:    res.URL,
-					scope:  aScope,
-					stamp:  newStamp,
-				}
-				if !res.NotModified {
+				var reload bool
+				pendASN, reload = m.finalizeRefreshDownload(asnDest, false, aCurStamp, aScope, res, now)
+				if reload {
 					changed = true
 				}
 			}

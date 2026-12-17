@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -299,8 +300,13 @@ func parseFeed(r io.Reader) (fetchResult, error) {
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		// Overlong line (bufio.ErrTooLong) or transport read error mid-stream.
-		// Treat the entire read as failed — never install a truncated set.
+		// #20832: An overlong line (bufio.ErrTooLong) is a deterministic content
+		// violation, not a transient transport failure; classify it as
+		// non-transient so initial acquisition does not fast-retry it. Genuine
+		// mid-stream transport read errors remain unclassified (transient).
+		if errors.Is(err, bufio.ErrTooLong) {
+			return fetchResult{}, wrapNonTransientError(fmt.Errorf("read body: %w", err))
+		}
 		return fetchResult{}, fmt.Errorf("read body: %w", err)
 	}
 	if cr.n > maxFeedBodyBytes {
