@@ -868,6 +868,10 @@ func (d *Daemon) syncForwardingLinkHealthWithConfig(mgr *forwarding.Manager, cfg
 	if mgr == nil {
 		return
 	}
+	memberIfaces := mgr.MemberInterfaces()
+	if len(memberIfaces) == 0 {
+		return
+	}
 	lister := d.linkStateList
 	if lister == nil {
 		lister = netlink.LinkList
@@ -885,15 +889,20 @@ func (d *Daemon) syncForwardingLinkHealthWithConfig(mgr *forwarding.Manager, cfg
 			byName[attrs.Name] = linkOperUp(attrs)
 		}
 	}
-	for _, mIface := range mgr.MemberInterfaces() {
+	// Collect all member health observations from this census and apply in a
+	// single batch so forwarding groups recompile and republish at most once
+	// per census (#20775).
+	updates := make(map[string]bool, len(memberIfaces))
+	for _, mIface := range memberIfaces {
 		if up, ok := matchKernelLinkHealth(cfg, mIface, byName); ok {
-			mgr.SetLinkHealth(mIface, up)
+			updates[mIface] = up
 		} else {
 			// Treat an interface absent from the kernel link census as down
 			// so a dropped RTM_DELLINK never leaves a vanished member live (#20169).
-			mgr.SetLinkHealth(mIface, false)
+			updates[mIface] = false
 		}
 	}
+	mgr.SetLinkHealthBatch(updates)
 }
 
 func (d *Daemon) resyncForwardingLinkHealth() {
